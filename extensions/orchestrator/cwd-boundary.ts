@@ -617,6 +617,24 @@ const PI_BASH_SPILL_LOG_RE = /^\/tmp\/pi-bash-[^/]+\.log$/;
 const SAFE_DEV_PATH_RE = /^\/dev\/(null|stdin|stdout|stderr|zero|urandom|random|fd\/\d+)$/;
 
 /**
+ * True when `dirPath` resolves to a directory containing a `SKILL.md` regular file
+ * whose canonical path stays inside that directory (prevents spoofing a skill dir
+ * with a `SKILL.md` symlink pointing elsewhere).
+ */
+function isSkillDirectory(dirPath: string, baseCwd: string, homeDir: string): boolean {
+  try {
+    const canonDir = resolveCanonicalPath(dirPath, baseCwd, homeDir);
+    if (!statSync(canonDir).isDirectory()) return false;
+    const manifestPath = join(canonDir, "SKILL.md");
+    if (!statSync(manifestPath).isFile()) return false;
+    const canonManifest = resolveCanonicalPath(manifestPath, baseCwd, homeDir);
+    return isPathInsideFolder(canonManifest, canonDir);
+  } catch {
+    return false;
+  }
+}
+
+/**
  * Read-only Pi internal paths exempt ONLY for the `read` tool so installed skills,
  * Pi harness docs, and truncated tool-output spill logs remain usable under `deny`/`ask`.
  * Never exempt for `write`, `edit`, `bash`, `subagent`, or `coms_peer_spawn`.
@@ -637,43 +655,62 @@ export function isReadOnlyPiInternalPath(
   const canonHome = resolveCanonicalPath(homeDir, homeDir, homeDir);
 
   const canonPiConfigRoot = resolveCanonicalPath(PI_CONFIG_ROOT, PI_CONFIG_ROOT, homeDir);
-  const skillRoots = [
-    join(canonAgentDir, "skills"),
-    join(canonAgentDir, "git"),
-    join(canonAgentDir, "npm", "node_modules", "pi-orchestrator-config", "skills"),
-    join(canonHome, ".agents", "skills"),
-    join(canonPiConfigRoot, "skills"),
+  const baseCwd = cwd ?? homeDir;
+  const lexicalAbs = rawCleanPath ? resolve(baseCwd, expandHomePath(rawCleanPath, homeDir)) : null;
+
+  const symlinkSkillRoots: Array<{ lexicalRoot: string; root: string }> = [
+    { lexicalRoot: join(lexicalAgentDir, "skills"), root: join(canonAgentDir, "skills") },
+    {
+      lexicalRoot: join(lexicalAgentDir, "npm", "node_modules", "pi-orchestrator-config", "skills"),
+      root: join(canonAgentDir, "npm", "node_modules", "pi-orchestrator-config", "skills"),
+    },
+    { lexicalRoot: join(lexicalHome, ".agents", "skills"), root: join(canonHome, ".agents", "skills") },
+    { lexicalRoot: join(PI_CONFIG_ROOT, "skills"), root: join(canonPiConfigRoot, "skills") },
   ];
-  const allowedReadRoots = [
-    ...skillRoots,
-    join(canonAgentDir, "install"),
-    join(canonAgentDir, "npm", "node_modules", "@earendil-works", "pi-coding-agent", "docs"),
-    join(canonAgentDir, "npm", "node_modules", "@earendil-works", "pi-coding-agent", "examples"),
-    join(canonPiConfigRoot, "node_modules", "@earendil-works", "pi-coding-agent", "docs"),
-    join(canonPiConfigRoot, "node_modules", "@earendil-works", "pi-coding-agent", "examples"),
+  const allowedReadRoots: Array<{ lexicalRoot: string; root: string }> = [
+    ...symlinkSkillRoots,
+    { lexicalRoot: join(lexicalAgentDir, "git"), root: join(canonAgentDir, "git") },
+    { lexicalRoot: join(lexicalAgentDir, "install"), root: join(canonAgentDir, "install") },
+    {
+      lexicalRoot: join(lexicalAgentDir, "npm", "node_modules", "@earendil-works", "pi-coding-agent", "docs"),
+      root: join(canonAgentDir, "npm", "node_modules", "@earendil-works", "pi-coding-agent", "docs"),
+    },
+    {
+      lexicalRoot: join(lexicalAgentDir, "npm", "node_modules", "@earendil-works", "pi-coding-agent", "examples"),
+      root: join(canonAgentDir, "npm", "node_modules", "@earendil-works", "pi-coding-agent", "examples"),
+    },
+    {
+      lexicalRoot: join(PI_CONFIG_ROOT, "node_modules", "@earendil-works", "pi-coding-agent", "docs"),
+      root: join(canonPiConfigRoot, "node_modules", "@earendil-works", "pi-coding-agent", "docs"),
+    },
+    {
+      lexicalRoot: join(PI_CONFIG_ROOT, "node_modules", "@earendil-works", "pi-coding-agent", "examples"),
+      root: join(canonPiConfigRoot, "node_modules", "@earendil-works", "pi-coding-agent", "examples"),
+    },
   ];
 
-  for (const root of allowedReadRoots) {
-    const canonRoot = resolveCanonicalPath(root, homeDir, homeDir);
-    if (isPathInsideFolder(canonicalTarget, canonRoot)) return true;
+  for (const entry of allowedReadRoots) {
+    const canonRoot = resolveCanonicalPath(entry.root, homeDir, homeDir);
+    if (!isPathInsideFolder(canonicalTarget, canonRoot)) continue;
+    // When a skill/doc root itself is symlinked, require the requested path to go
+    // through the configured root so direct reads of its external destination stay guarded.
+    if (
+      canonRoot === entry.root ||
+      (lexicalAbs !== null &&
+        (isPathInsideFolder(lexicalAbs, entry.lexicalRoot) || isPathInsideFolder(lexicalAbs, entry.root)))
+    ) {
+      return true;
+    }
   }
 
-  // Allow read-only access to symlinked individual skills inside read-only skill roots
+  // Allow read-only access to symlinked individual skill directories inside dedicated skill roots
   // (e.g. `~/.agents/skills/rex/SKILL.md -> ~/dotfiles/.agents/skills/rex/SKILL.md`),
-  // while blocking `..` traversal out of the skill root and nested symlink re-escapes (#1753).
-  if (rawCleanPath) {
-    const baseCwd = cwd ?? homeDir;
-    const lexicalAbs = resolve(baseCwd, expandHomePath(rawCleanPath, homeDir));
-    const candidateSkillRoots = new Set<string>([
-      join(lexicalAgentDir, "skills"),
-      join(lexicalAgentDir, "git"),
-      join(lexicalAgentDir, "npm", "node_modules", "pi-orchestrator-config", "skills"),
-      join(lexicalHome, ".agents", "skills"),
-      join(PI_CONFIG_ROOT, "skills"),
-    ]);
-    for (const root of skillRoots) {
-      candidateSkillRoots.add(root);
-      candidateSkillRoots.add(resolveCanonicalPath(root, homeDir, homeDir));
+  // while blocking `..` traversal, arbitrary file/non-skill symlinks, and nested re-escapes (#1753).
+  if (lexicalAbs !== null) {
+    const candidateSkillRoots = new Set<string>();
+    for (const entry of symlinkSkillRoots) {
+      candidateSkillRoots.add(entry.lexicalRoot);
+      candidateSkillRoots.add(entry.root);
     }
 
     for (const skillRoot of candidateSkillRoots) {
@@ -687,7 +724,7 @@ export function isReadOnlyPiInternalPath(
         try {
           if (lstatSync(cur).isSymbolicLink()) {
             const canonLink = resolveCanonicalPath(cur, baseCwd, homeDir);
-            if (isPathInsideFolder(canonicalTarget, canonLink)) {
+            if (isSkillDirectory(canonLink, baseCwd, homeDir) && isPathInsideFolder(canonicalTarget, canonLink)) {
               defaultLog.debug("read_only_symlinked_skill_allowed", {
                 skillRoot,
                 symlinkPath: cur,
@@ -695,12 +732,17 @@ export function isReadOnlyPiInternalPath(
               });
               return true;
             }
-            defaultLog.debug("read_only_symlinked_skill_nested_escape_blocked", {
+            defaultLog.debug("read_only_symlinked_skill_rejected", {
               skillRoot,
               symlinkPath: cur,
               canonLink,
               canonicalTarget,
             });
+            break;
+          }
+          // Stop descending once inside a regular skill directory so symlinks nested
+          // inside a regular skill can never escape the workspace boundary.
+          if (isSkillDirectory(cur, baseCwd, homeDir)) {
             break;
           }
         } catch {
@@ -710,14 +752,20 @@ export function isReadOnlyPiInternalPath(
     }
   }
 
-  // Session spill logs under ~/.pi/agent/sessions/.../local/*.log
-  const sessionsRoot = resolveCanonicalPath(join(canonAgentDir, "sessions"), homeDir, homeDir);
-  if (
-    isPathInsideFolder(canonicalTarget, sessionsRoot) &&
-    canonicalTarget.includes(`${sep}local${sep}`) &&
-    canonicalTarget.endsWith(".log")
-  ) {
-    return true;
+  // Session spill logs under ~/.pi/agent/sessions/.../<session>/local/*.log
+  const rawSessionsRoot = join(canonAgentDir, "sessions");
+  const lexicalSessionsRoot = join(lexicalAgentDir, "sessions");
+  const canonSessionsRoot = resolveCanonicalPath(rawSessionsRoot, homeDir, homeDir);
+  const sessionsViaConfiguredRoot =
+    canonSessionsRoot === rawSessionsRoot ||
+    (lexicalAbs !== null &&
+      (isPathInsideFolder(lexicalAbs, lexicalSessionsRoot) || isPathInsideFolder(lexicalAbs, rawSessionsRoot)));
+  if (sessionsViaConfiguredRoot && isPathInsideFolder(canonicalTarget, canonSessionsRoot)) {
+    const relSegments = relative(canonSessionsRoot, canonicalTarget).split(sep).filter(Boolean);
+    const localIdx = relSegments.indexOf("local");
+    if (localIdx >= 1 && localIdx === relSegments.length - 2 && relSegments[relSegments.length - 1]!.endsWith(".log")) {
+      return true;
+    }
   }
 
   return false;
