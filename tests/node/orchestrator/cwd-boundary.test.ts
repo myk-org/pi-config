@@ -515,3 +515,197 @@ describe("cwd boundary helpers & bash outside-cwd target scanning", () => {
     assert.ok(nestedDynFallback.unresolved.length > 0);
   });
 });
+
+describe("read-only access to symlinked skill roots and symlinked skills (#1753)", () => {
+  it("allows read (and blocks write/edit/bash) when ~/.agents/skills itself is a symlinked root", async () => {
+    const { dir, home, repo } = setupSandbox();
+    const externalSkills = join(dir, "dotfiles", "skills");
+    mkdirSync(join(externalSkills, "alpha"), { recursive: true });
+    writeFileSync(join(externalSkills, "alpha", "SKILL.md"), "# alpha skill\n");
+    mkdirSync(join(home, ".agents"), { recursive: true });
+    symlinkSync(externalSkills, join(home, ".agents", "skills"));
+
+    const env: NodeJS.ProcessEnv = {};
+    const skillPath = join(home, ".agents", "skills", "alpha", "SKILL.md");
+    assert.equal(
+      await evaluateCwdBoundaryAccess({
+        toolName: "read",
+        input: { path: skillPath },
+        cwd: repo,
+        mode: "deny",
+        homeDir: home,
+        env,
+      }),
+      undefined,
+    );
+    assert.equal(
+      await evaluateCwdBoundaryAccess({
+        toolName: "read",
+        input: { path: "~/.agents/skills/alpha/SKILL.md" },
+        cwd: repo,
+        mode: "deny",
+        homeDir: home,
+        env,
+      }),
+      undefined,
+    );
+    for (const toolName of ["write", "edit"] as const) {
+      assert.equal(
+        (
+          await evaluateCwdBoundaryAccess({
+            toolName,
+            input: { path: skillPath },
+            cwd: repo,
+            mode: "deny",
+            homeDir: home,
+            env,
+          })
+        )?.block,
+        true,
+        `${toolName} on symlinked skill root must be blocked`,
+      );
+    }
+    assert.equal(
+      (
+        await evaluateCwdBoundaryAccess({
+          toolName: "bash",
+          input: { command: `cat ${skillPath}` },
+          cwd: repo,
+          mode: "deny",
+          homeDir: home,
+          env,
+        })
+      )?.block,
+      true,
+    );
+  });
+
+  it("allows read on symlinked individual skill dirs while blocking writes, traversal, nested escapes, and direct reads", async () => {
+    const { dir, home, repo, sibling } = setupSandbox();
+    const externalRoot = join(dir, "external");
+    const externalRex = join(externalRoot, "rex");
+    const externalPiSkill = join(externalRoot, "pi-skill");
+    mkdirSync(externalRex, { recursive: true });
+    mkdirSync(externalPiSkill, { recursive: true });
+    writeFileSync(join(externalRex, "SKILL.md"), "# rex skill\n");
+    writeFileSync(join(externalPiSkill, "SKILL.md"), "# pi skill\n");
+    writeFileSync(join(home, ".agents-secret.txt"), "secret");
+    mkdirSync(join(home, ".agents", "skills"), { recursive: true });
+    writeFileSync(join(home, ".agents", "secret.txt"), "secret");
+
+    // Nested escaping symlink inside the symlinked skill dir pointing to another outside dir
+    symlinkSync(join(sibling, "secret.txt"), join(externalRex, "escape"));
+
+    // Individual skill symlinks under ~/.agents/skills and ~/.pi/agent/skills
+    symlinkSync(externalRex, join(home, ".agents", "skills", "rex"));
+    symlinkSync(externalPiSkill, join(home, ".pi", "agent", "skills", "pi-skill"));
+
+    const env: NodeJS.ProcessEnv = {};
+    const rexPath = join(home, ".agents", "skills", "rex", "SKILL.md");
+
+    // 1. Allowed for `read` (absolute, tilde, and ~/.pi/agent/skills)
+    assert.equal(
+      await evaluateCwdBoundaryAccess({
+        toolName: "read",
+        input: { path: rexPath },
+        cwd: repo,
+        mode: "deny",
+        homeDir: home,
+        env,
+      }),
+      undefined,
+    );
+    assert.equal(
+      await evaluateCwdBoundaryAccess({
+        toolName: "read",
+        input: { path: "~/.agents/skills/rex/SKILL.md" },
+        cwd: repo,
+        mode: "deny",
+        homeDir: home,
+        env,
+      }),
+      undefined,
+    );
+    assert.equal(
+      await evaluateCwdBoundaryAccess({
+        toolName: "read",
+        input: { path: "~/.pi/agent/skills/pi-skill/SKILL.md" },
+        cwd: repo,
+        mode: "deny",
+        homeDir: home,
+        env,
+      }),
+      undefined,
+    );
+
+    // 2. Blocked for write / edit / bash / ls / grep / find
+    for (const [toolName, input] of [
+      ["write", { path: rexPath }],
+      ["edit", { path: rexPath }],
+      ["ls", { path: join(home, ".agents", "skills", "rex") }],
+      ["grep", { path: join(home, ".agents", "skills", "rex"), pattern: "rex" }],
+      ["find", { path: join(home, ".agents", "skills", "rex") }],
+      ["bash", { command: `cat ${rexPath}` }],
+    ] as const) {
+      assert.equal(
+        (
+          await evaluateCwdBoundaryAccess({
+            toolName,
+            input: input as Record<string, unknown>,
+            cwd: repo,
+            mode: "deny",
+            homeDir: home,
+            env,
+          })
+        )?.block,
+        true,
+        `${toolName} on symlinked skill dir must be blocked`,
+      );
+    }
+
+    // 3. `..` traversal out of the skill root is blocked even for `read`
+    assert.equal(
+      (
+        await evaluateCwdBoundaryAccess({
+          toolName: "read",
+          input: { path: "~/.agents/skills/rex/../../secret.txt" },
+          cwd: repo,
+          mode: "deny",
+          homeDir: home,
+          env,
+        })
+      )?.block,
+      true,
+    );
+
+    // 4. Nested escaping symlink inside a symlinked skill dir is blocked even for `read`
+    assert.equal(
+      (
+        await evaluateCwdBoundaryAccess({
+          toolName: "read",
+          input: { path: "~/.agents/skills/rex/escape" },
+          cwd: repo,
+          mode: "deny",
+          homeDir: home,
+          env,
+        })
+      )?.block,
+      true,
+    );
+
+    // 5. Direct read of `<external>/rex/SKILL.md` without going through `~/.agents/skills/` is blocked
+    assert.equal(
+      (
+        await evaluateCwdBoundaryAccess({
+          toolName: "read",
+          input: { path: join(externalRex, "SKILL.md") },
+          cwd: repo,
+          mode: "deny",
+          homeDir: home,
+          env,
+        })
+      )?.block,
+      true,
+    );
+  });
+});
