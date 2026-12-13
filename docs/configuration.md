@@ -1313,7 +1313,7 @@ Elision never rewrites user messages, assistant prose, thinking/reasoning blocks
 
 | Parameter | Type | Default | Environment variable | Description | Effect |
 |---|---|---|---|---|---|
-| `pre_compaction_elision_keep_turns` | integer `1`-`50` | `6` | `PI_PRE_COMPACTION_ELISION_KEEP_TURNS` | Number of most recent user turns kept completely intact. | Every assistant/tool exchange inside the last N user turns is never elided. |
+| `pre_compaction_elision_keep_turns` | integer `1`-`50` | `6` | `PI_PRE_COMPACTION_ELISION_KEEP_TURNS` | Number of most recent user turns kept completely intact. | Every assistant/tool exchange inside the last N user turns is never elided below 90% usage; at `>= 90%` emergency high-water pressure, the protected window tightens to the latest 1 user turn (and at most the last 2 assistant steps inside a single long multi-step turn) so runaway runs cannot snowball past 100%. |
 
 ### `pre_compaction_elision_min_chars`
 
@@ -1325,7 +1325,7 @@ Elision never rewrites user messages, assistant prose, thinking/reasoning blocks
 
 | Parameter | Type | Default | Environment variable | Description | Effect |
 |---|---|---|---|---|---|
-| `auto_compact_threshold_pct` | integer `0` or `20`-`99` | `0` | `PI_AUTO_COMPACT_THRESHOLD_PCT` | Opt-in context window usage percentage that triggers LLM auto-compaction on `agent_settled`. | `0` disables percentage-based auto-compaction and leaves Pi's default token reserve (`compaction.reserveTokens`) in charge. Values `20`-`99` trigger `ctx.compact()` on `agent_settled` (Pi's final settled boundary after mechanical `pre_compaction_elision` runs on `turn_end` and any retries or queued follow-ups finish) whenever context usage reaches `>= N%`, skipping aborted runs, pending follow-ups, oneshot runs (`pi -p` / `--mode json`), and subagent children (`PI_SUBAGENT_CHILD=1`), and suppressing immediate repeat attempts until usage drops below the threshold, grows by at least 10 percentage points above the post-compaction floor, or the session resets. Values `1`-`19`, `<0`, `>99`, and non-integers are rejected. |
+| `auto_compact_threshold_pct` | integer `0` or `20`-`99` | `0` | `PI_AUTO_COMPACT_THRESHOLD_PCT` | Opt-in context window usage percentage that triggers LLM auto-compaction on `agent_settled`. | `0` disables percentage-based auto-compaction and leaves Pi's default token reserve (`compaction.reserveTokens`) in charge. Values `20`-`99` trigger `ctx.compact()` on `agent_settled` (Pi's final settled boundary after mechanical `pre_compaction_elision` runs on `turn_end` and any retries or queued follow-ups finish) whenever context usage reaches `>= N%`, skipping aborted runs, oneshot runs (`pi -p` / `--mode json`), and subagent children (`PI_SUBAGENT_CHILD=1`), deferring and logging `auto_compact_deferred_pending_messages` while pending follow-up/steering messages exist until they drain, and suppressing immediate repeat attempts until usage drops below the threshold, grows by at least 10 percentage points above the post-compaction floor, or the session resets. Separately, a fail-soft compaction input-budget guard (`compaction-guard.ts`) runs on `session_before_compact` across all triggers (`manual`, `threshold`, `overflow`) to keep summarization payloads within a safe input budget (`<= 65%` of `contextWindow`) so output/thinking tokens are never starved. Values `1`-`19`, `<0`, `>99`, and non-integers are rejected. |
 
 ### `auto_afk_minutes`
 
