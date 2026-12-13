@@ -4,7 +4,7 @@
  */
 import assert from "node:assert/strict";
 import { execFileSync, spawn, type ChildProcess } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, watch, writeFileSync } from "node:fs";
 import net from "node:net";
 import { join } from "node:path";
 import { after, afterEach, describe, it } from "node:test";
@@ -417,6 +417,51 @@ describe("coms-peer-supervisor graceful RPC shutdown (#1488)", { concurrency: fa
 				assert.match(calls, new RegExp(`rm -f -- ${fakeCid}`));
 				assert.equal(JSON.parse(readFileSync(statePath, "utf-8")).shutdownMode, "signal");
 			} finally { server.close(); }
+		}
+	});
+
+	it("handles immediate SIGTERM as soon as Podman peer state file appears without exitCode null or orphaned container (#1756)", async () => {
+		const repoDir = createTmp("pod-sigterm-r-");
+		initTempGitRepo(repoDir);
+
+		for (let i = 0; i < 3; i++) {
+			const tmpHome = createTmp(`pod-sigterm-h-${i}-`), binDir = createTmp(`pod-sigterm-b-${i}-`);
+			const comsDir = join(tmpHome, ".pi", "coms"), peersDir = join(comsDir, "peers"), podmanLog = join(tmpHome, "podman.log");
+			const cname = `ctr-race-${i}`, project = "demo", fakeCid = `${i}fedcba9`.repeat(8);
+			const stateFileName = `${cname}@${project}.json`, statePath = join(peersDir, stateFileName);
+			mkdirSync(peersDir, { recursive: true });
+			writeFakePodman(binDir, podmanLog, fakeCid);
+
+			const sup = spawnSupervisor([cname, "--project", project, "--cwd", repoDir, "--sandbox", "podman", "--image", "localhost/pi-peer:111122223333"], tmpHome, comsDir, binDir, 2_000);
+			const exitPromise = new Promise<{ code: number | null; signal: NodeJS.Signals | null }>((resolve) => {
+				sup.once("exit", (code, signal) => resolve({ code, signal }));
+			});
+
+			let sigtermSent = false;
+			const sendImmediateSigterm = () => {
+				if (sigtermSent || !existsSync(statePath)) return;
+				sigtermSent = true;
+				sup.kill("SIGTERM");
+			};
+			const watcher = watch(peersDir, (_event, filename) => {
+				if (!filename || filename === stateFileName) sendImmediateSigterm();
+			});
+			try {
+				sendImmediateSigterm();
+				assert.equal(await waitFor(() => { sendImmediateSigterm(); return sigtermSent; }, 8_000), true);
+				assert.deepEqual(await exitPromise, { code: 0, signal: null });
+			} finally {
+				watcher.close();
+			}
+
+			const calls = readFileSync(podmanLog, "utf-8");
+			assert.match(calls, new RegExp(`stop -t \\d+ -- ${fakeCid}`));
+			assert.match(calls, new RegExp(`rm -f -- ${fakeCid}`));
+			const state = JSON.parse(readFileSync(statePath, "utf-8"));
+			assert.equal(state.containerId, fakeCid);
+			assert.equal(state.shutdownMode, "signal");
+			assert.equal(state.stopSignal, "SIGTERM");
+			assert.ok(state.exitedAt);
 		}
 	});
 });
