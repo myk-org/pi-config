@@ -105,43 +105,66 @@ export function resolveContainedProjectDir(projectsDir: string, project: string)
 	return target;
 }
 
+export type BoundedJsonReadResult =
+	| { ok: true; data: unknown; dev: number; ino: number }
+	| {
+		ok: false;
+		error: string;
+		reason: "symlink_not_allowed" | "not_regular_file" | "file_too_large" | "syntax_error" | "io_error";
+		code?: string;
+		dev?: number;
+		ino?: number;
+	};
+
 /**
  * Read and JSON-parse a regular, non-symlink, size-bounded file without blocking on FIFOs/devices.
  * Uses `O_NOFOLLOW | O_NONBLOCK` where supported plus `fstatSync().isFile()` and bounded `readSync`.
+ * Returns `dev`/`ino` from the opened file descriptor's `fstatSync` so callers can re-verify identity before unlinking.
  */
 export function readBoundedRegularJsonFile(
 	filePath: string,
 	maxBytes = MAX_REGISTRY_ENTRY_BYTES,
-): { ok: true; data: unknown } | { ok: false; error: string; code?: string } {
+): BoundedJsonReadResult {
 	let fd: number | null = null;
 	try {
 		// Pre-check lstat so platforms without O_NOFOLLOW (e.g. Windows) still reject symlinks.
 		const lst = fs.lstatSync(filePath);
-		if (lst.isSymbolicLink()) return { ok: false, error: "symlink_not_allowed" };
-		if (!lst.isFile()) return { ok: false, error: "not_regular_file" };
+		if (lst.isSymbolicLink()) return { ok: false, error: "symlink_not_allowed", reason: "symlink_not_allowed" };
+		if (!lst.isFile()) return { ok: false, error: "not_regular_file", reason: "not_regular_file" };
 		const flags =
 			fs.constants.O_RDONLY |
 			(fs.constants.O_NOFOLLOW ?? 0) |
 			(fs.constants.O_NONBLOCK ?? 0);
 		fd = fs.openSync(filePath, flags);
 		const st = fs.fstatSync(fd);
-		if (!st.isFile()) return { ok: false, error: "not_regular_file" };
-		if (st.size > maxBytes) return { ok: false, error: "file_too_large" };
+		if (!st.isFile()) return { ok: false, error: "not_regular_file", reason: "not_regular_file" };
+		if (st.size > maxBytes) return { ok: false, error: "file_too_large", reason: "file_too_large" };
 		const buf = Buffer.allocUnsafe(maxBytes + 1);
 		let total = 0;
 		while (total <= maxBytes) {
 			const n = fs.readSync(fd, buf, total, buf.length - total, null);
 			if (n === 0) break;
 			total += n;
-			if (total > maxBytes) return { ok: false, error: "file_too_large" };
+			if (total > maxBytes) return { ok: false, error: "file_too_large", reason: "file_too_large" };
 		}
-		const data = JSON.parse(buf.subarray(0, total).toString("utf-8"));
-		return { ok: true, data };
+		try {
+			const data = JSON.parse(buf.subarray(0, total).toString("utf-8"));
+			return { ok: true, data, dev: st.dev, ino: st.ino };
+		} catch (parseErr: unknown) {
+			return {
+				ok: false,
+				error: parseErr instanceof Error ? parseErr.message : String(parseErr),
+				reason: "syntax_error",
+				dev: st.dev,
+				ino: st.ino,
+			};
+		}
 	} catch (error: unknown) {
 		const code = typeof (error as NodeJS.ErrnoException)?.code === "string"
 			? (error as NodeJS.ErrnoException).code
 			: undefined;
-		return { ok: false, error: error instanceof Error ? error.message : String(error), code };
+		const reason = code === "ELOOP" ? "symlink_not_allowed" : "io_error";
+		return { ok: false, error: error instanceof Error ? error.message : String(error), reason, code };
 	} finally {
 		if (fd !== null) {
 			try { fs.closeSync(fd); } catch { /* ignore */ }
@@ -770,103 +793,217 @@ export class ComsRegistry {
 	}
 
 	/**
+	 * Resolve `endpoint` strictly inside `this.socketsDir()` (no path traversal or symlink escape).
+	 * On Windows, permits only `\\.\pipe\pi-coms-<id>` named pipes. Returns the canonical endpoint
+	 * path or `null` if the endpoint is forged/outside `socketsDir()`.
+	 */
+	resolveContainedSocketEndpoint(endpoint: string, platform: NodeJS.Platform = process.platform): string | null {
+		if (typeof endpoint !== "string" || !endpoint || endpoint.includes("\0")) return null;
+		if (platform === "win32") {
+			return /^\\\\\.\\pipe\\pi-coms-[^\\/\0]+$/.test(endpoint) ? endpoint : null;
+		}
+		const socketsDir = this.socketsDir();
+		const socketsResolved = path.resolve(socketsDir);
+		let socketsReal: string;
+		try {
+			if (!fs.statSync(socketsResolved).isDirectory()) return null;
+			socketsReal = fs.realpathSync(socketsResolved);
+		} catch (err: unknown) {
+			if ((err as NodeJS.ErrnoException)?.code !== "ENOENT") return null;
+			try {
+				socketsReal = path.join(fs.realpathSync(this.comsDir), "sockets");
+			} catch {
+				socketsReal = socketsResolved;
+			}
+		}
+		const resolvedEp = path.resolve(endpoint);
+		const epDir = path.dirname(resolvedEp);
+		const base = path.basename(resolvedEp);
+		if (!base || base === "." || base === ".." || !base.endsWith(".sock") || base.includes("/") || base.includes("\\")) {
+			return null;
+		}
+		let epDirReal: string;
+		try {
+			epDirReal = fs.realpathSync(epDir);
+		} catch {
+			epDirReal = epDir;
+		}
+		if (epDirReal !== socketsReal && epDir !== socketsResolved && epDir !== socketsReal) return null;
+		const canonical = path.join(socketsReal, base);
+		// Reject symlinks at the socket or its `.ping` sibling so probing never escapes `socketsDir()`.
+		for (const candidate of [canonical, `${canonical}.ping`]) {
+			try {
+				if (fs.lstatSync(candidate).isSymbolicLink()) return null;
+			} catch { /* ENOENT is fine */ }
+		}
+		return canonical;
+	}
+
+	/**
+	 * Re-verify directory containment and `dev`/`ino` identity immediately before unlinking a
+	 * registry `.json` file so TOCTOU symlink/file swaps never unlink unintended targets (#1748).
+	 */
+	unlinkContainedEntryIfUnchanged(
+		project: string,
+		fileName: string,
+		expectedDev: number,
+		expectedIno: number,
+	): boolean {
+		if (
+			!fileName ||
+			fileName === "." ||
+			fileName === ".." ||
+			fileName.includes("/") ||
+			fileName.includes("\\") ||
+			fileName.includes("\0")
+		) {
+			return false;
+		}
+		const agentsDir = this.resolveContainedAgentsDir(project);
+		if (!agentsDir) return false;
+		const fp = path.join(agentsDir, fileName);
+		try {
+			const st = fs.lstatSync(fp);
+			if (st.isSymbolicLink() || !st.isFile() || st.dev !== expectedDev || st.ino !== expectedIno) {
+				log.debug("startup_prune_unlink_identity_mismatch", { project, file: fileName });
+				return false;
+			}
+			fs.unlinkSync(fp);
+			return true;
+		} catch {
+			return false;
+		}
+	}
+
+	/**
 	 * Startup registry & orphan-socket cleanup (replaces module-global `pruneStaleRegistry`).
-	 * Removes entries with missing pid/endpoint/socket or dead `.ping` socket, and removes
-	 * orphan `.sock` / `.sock.ping` files that have no matching registry entry after a fresh rescan.
+	 * Uses contained directory checks, non-blocking bounded regular-file reads (never blocking on
+	 * FIFOs or traversing symlinked `agents/`), `socketsDir()` endpoint validation, and `dev`/`ino`
+	 * verification before every `unlinkSync`.
 	 */
 	async pruneStaleStartup(): Promise<void> {
-		const projectsDir = this.projectsDir();
-		if (!fs.existsSync(projectsDir)) return;
-		let dirs: string[];
-		try { dirs = fs.readdirSync(projectsDir); } catch { return; }
-
+		const projects = this.listProjects();
 		const allEndpoints = new Set<string>();
-		const probeTasks: Array<Promise<void>> = [];
+		const probeTasks: Array<() => Promise<void>> = [];
 
-		for (const proj of dirs) {
+		for (const proj of projects) {
+			const agentsDir = this.resolveContainedAgentsDir(proj);
+			if (!agentsDir) continue;
+			let files: string[];
 			try {
-				const projDir = path.join(projectsDir, proj);
-				if (!fs.lstatSync(projDir).isDirectory()) continue;
-				const agentsDir = path.join(projDir, "agents");
-				if (!fs.existsSync(agentsDir)) continue;
-				for (const file of fs.readdirSync(agentsDir)) {
-					if (!file.endsWith(".json")) continue;
-					const fp = path.join(agentsDir, file);
-					try {
-						const data = JSON.parse(fs.readFileSync(fp, "utf-8"));
-						if (typeof data?.pid !== "number") {
-							try { fs.unlinkSync(fp); } catch { /* ignore */ }
-							continue;
-						}
-						const endpoint = data?.endpoint;
-						if (typeof endpoint !== "string" || !endpoint) {
-							try { fs.unlinkSync(fp); } catch { /* ignore */ }
-							continue;
-						}
-						if (process.platform !== "win32" && !fs.existsSync(endpoint)) {
-							try { fs.unlinkSync(fp); } catch { /* ignore */ }
-							continue;
-						}
-						allEndpoints.add(endpoint);
-						const pingEndpoint = `${endpoint}.ping`;
-						probeTasks.push(
-							probePingForStartupPrune(pingEndpoint).then(async (shouldUnlink) => {
-								if (!shouldUnlink) return;
-								// A just-booted peer's main socket is already listening while its ping worker thread starts up.
-								if (await probeAlive(endpoint, STARTUP_PING_TIMEOUT_MS)) return;
-								try { fs.unlinkSync(fp); } catch { /* ignore */ }
-							}),
-						);
-					} catch (e: unknown) {
-						const code = (e as NodeJS.ErrnoException)?.code;
-						if (code === "ESRCH" || e instanceof SyntaxError) {
-							try { fs.unlinkSync(fp); } catch { /* ignore */ }
-						}
-					}
-				}
+				files = fs.readdirSync(agentsDir);
 			} catch {
-				/* skip unreadable project directory */
+				continue;
+			}
+			for (const file of files) {
+				if (!file.endsWith(".json")) continue;
+				const fp = path.join(agentsDir, file);
+				const res = readBoundedRegularJsonFile(fp);
+				if (!res.ok) {
+					if (res.reason === "syntax_error" && typeof res.dev === "number" && typeof res.ino === "number") {
+						this.unlinkContainedEntryIfUnchanged(proj, file, res.dev, res.ino);
+					} else {
+						// Never unlink non-regular files (FIFOs, dirs), symlinks, oversized files, or I/O errors.
+						log.debug("startup_prune_entry_skipped", { project: proj, file, reason: res.reason });
+					}
+					continue;
+				}
+				const data = res.data as Record<string, unknown> | null;
+				if (!data || typeof data !== "object" || Array.isArray(data)) {
+					this.unlinkContainedEntryIfUnchanged(proj, file, res.dev, res.ino);
+					continue;
+				}
+				if (typeof data.pid !== "number") {
+					this.unlinkContainedEntryIfUnchanged(proj, file, res.dev, res.ino);
+					continue;
+				}
+				const rawEndpoint = data.endpoint;
+				if (typeof rawEndpoint !== "string" || !rawEndpoint) {
+					this.unlinkContainedEntryIfUnchanged(proj, file, res.dev, res.ino);
+					continue;
+				}
+				const containedEndpoint = this.resolveContainedSocketEndpoint(rawEndpoint);
+				if (!containedEndpoint) {
+					log.warn("startup_prune_forged_endpoint_skipped", { project: proj, file });
+					continue;
+				}
+				if (process.platform !== "win32" && !fs.existsSync(containedEndpoint)) {
+					this.unlinkContainedEntryIfUnchanged(proj, file, res.dev, res.ino);
+					continue;
+				}
+				allEndpoints.add(containedEndpoint);
+				const pingEndpoint = `${containedEndpoint}.ping`;
+				const expectedDev = res.dev;
+				const expectedIno = res.ino;
+				probeTasks.push(async () => {
+					// Re-check symlink containment right before probing.
+					if (!this.resolveContainedSocketEndpoint(containedEndpoint)) return;
+					const shouldUnlink = await probePingForStartupPrune(pingEndpoint);
+					if (!shouldUnlink) return;
+					// A just-booted peer's main socket is already listening while its ping worker thread starts up.
+					if (await probeAlive(containedEndpoint, STARTUP_PING_TIMEOUT_MS)) return;
+					this.unlinkContainedEntryIfUnchanged(proj, file, expectedDev, expectedIno);
+				});
 			}
 		}
 
-		// Cleanup orphan sockets (no matching registry entry)
+		// Cleanup orphan sockets (no matching contained registry entry)
 		const socketsDir = this.socketsDir();
-		if (fs.existsSync(socketsDir)) {
+		let socketsReal: string | null = null;
+		try {
+			if (fs.statSync(socketsDir).isDirectory()) {
+				socketsReal = fs.realpathSync(socketsDir);
+			}
+		} catch { /* no socketsDir */ }
+		if (socketsReal) {
 			try {
-				const orphanCandidates: Array<{ sp: string; parentEndpoint: string }> = [];
-				for (const sf of fs.readdirSync(socketsDir)) {
+				const orphanCandidates: Array<{ sp: string; parentEndpoint: string; dev: number; ino: number }> = [];
+				for (const sf of fs.readdirSync(socketsReal)) {
 					if (!sf.endsWith(".sock") && !sf.endsWith(".sock.ping")) continue;
-					const sp = path.join(socketsDir, sf);
+					const sp = path.join(socketsReal, sf);
+					let st: fs.Stats;
+					try {
+						st = fs.lstatSync(sp);
+					} catch {
+						continue;
+					}
+					if (st.isSymbolicLink() || st.isDirectory()) continue;
 					const parentEndpoint = sf.endsWith(".sock.ping") ? sp.slice(0, -5) : sp;
 					if (!allEndpoints.has(parentEndpoint)) {
-						orphanCandidates.push({ sp, parentEndpoint });
+						orphanCandidates.push({ sp, parentEndpoint, dev: st.dev, ino: st.ino });
 					}
 				}
 				if (orphanCandidates.length > 0) {
-					// One fresh registry scan across all orphan candidates so concurrently registered peers survive
-					// without rescanning once per orphan socket.
-					let currentDirs: string[] = [];
-					try { currentDirs = fs.readdirSync(projectsDir); } catch { /* ignore */ }
-					for (const p of currentDirs) {
+					// One fresh contained registry scan across all orphan candidates so concurrently
+					// registered peers survive without blocking on FIFOs or following symlinks.
+					for (const p of this.listProjects()) {
+						const ad = this.resolveContainedAgentsDir(p);
+						if (!ad) continue;
+						let files: string[];
 						try {
-							const pd = path.join(projectsDir, p);
-							if (!fs.lstatSync(pd).isDirectory()) continue;
-							const ad = path.join(pd, "agents");
-							if (!fs.existsSync(ad)) continue;
-							for (const f of fs.readdirSync(ad)) {
-								if (!f.endsWith(".json")) continue;
-								try {
-									const d = JSON.parse(fs.readFileSync(path.join(ad, f), "utf-8"));
-									if (typeof d?.endpoint === "string" && d.endpoint) {
-										allEndpoints.add(d.endpoint);
-									}
-								} catch { /* ignore */ }
+							files = fs.readdirSync(ad);
+						} catch {
+							continue;
+						}
+						for (const f of files) {
+							if (!f.endsWith(".json")) continue;
+							const r = readBoundedRegularJsonFile(path.join(ad, f));
+							if (!r.ok || !r.data || typeof r.data !== "object" || Array.isArray(r.data)) continue;
+							const ep = (r.data as Record<string, unknown>).endpoint;
+							if (typeof ep === "string" && ep) {
+								const containedEp = this.resolveContainedSocketEndpoint(ep);
+								if (containedEp) allEndpoints.add(containedEp);
 							}
-						} catch { /* ignore */ }
+						}
 					}
-					for (const { sp, parentEndpoint } of orphanCandidates) {
+					for (const { sp, parentEndpoint, dev, ino } of orphanCandidates) {
 						if (!allEndpoints.has(parentEndpoint)) {
-							try { fs.unlinkSync(sp); } catch { /* ignore */ }
+							try {
+								const st = fs.lstatSync(sp);
+								if (!st.isSymbolicLink() && !st.isDirectory() && st.dev === dev && st.ino === ino) {
+									fs.unlinkSync(sp);
+								}
+							} catch { /* ignore */ }
 						}
 					}
 				}
@@ -875,8 +1012,8 @@ export class ComsRegistry {
 			}
 		}
 
-		if (probeTasks.length > 0) {
-			await Promise.allSettled(probeTasks);
+		for (let i = 0; i < probeTasks.length; i += PROBE_CONCURRENCY) {
+			await Promise.allSettled(probeTasks.slice(i, i + PROBE_CONCURRENCY).map((fn) => fn()));
 		}
 		log.debug("startup_prune_complete", { comsDir: this.comsDir, probed: probeTasks.length });
 	}

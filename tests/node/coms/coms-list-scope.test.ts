@@ -7,11 +7,13 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { afterEach, describe, it, type TestContext } from "node:test";
-import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
+import * as net from "node:net";
+import { dirname, join, resolve } from "node:path";
+import { pathToFileURL } from "node:url";
 
 import { createComsPeerRuntime, type ComsPeerRuntime, type ComsPeerStopOptions } from "../../../extensions/coms/coms-p2p.js";
-import { ComsRegistry, MAX_REGISTRY_ENTRY_BYTES, isRegistryEntryAlive, isVerifiedComsContainer, type RegistryEntry } from "../../../extensions/coms/coms-registry.js";
+import { ComsRegistry, MAX_REGISTRY_ENTRY_BYTES, isRegistryEntryAlive, isVerifiedComsContainer, readBoundedRegularJsonFile, type RegistryEntry } from "../../../extensions/coms/coms-registry.js";
 import { registerComs as registerComsWrapper } from "../../../extensions/coms/coms-wrapper.js";
 import { clearLogLevelCache, getPiLogPath, setGlobalSessionId } from "../../../extensions/shared/file-logger.js";
 import { resetSessionBridge } from "../../../extensions/shared/session-bridge.js";
@@ -842,6 +844,192 @@ describe("coms_list scoping, containment, liveness, and schema contract (#1748)"
 			if (savedParent === undefined) delete process.env.__PI_PARENT_SESSION_ID; else process.env.__PI_PARENT_SESSION_ID = savedParent;
 			if (savedLevel === undefined) delete process.env.PI_LOG_COMS; else process.env.PI_LOG_COMS = savedLevel;
 			clearLogLevelCache();
+		}
+	});
+
+	it("pruneStaleStartup skips symlinked agents directories without deleting external files", async (t) => {
+		const { root, comsDir } = setupWorkspace("coms-prune-sym-agents-");
+		const reg = new ComsRegistry(comsDir);
+		reg.ensureProjectDirs("proj-ok");
+		const outsideAgents = join(root, "outside-agents");
+		mkdirSync(outsideAgents, { recursive: true });
+		const externalFile = join(outsideAgents, "victim.json");
+		writeFileSync(externalFile, "{corrupt json that would be unlinked if traversed");
+		mkdirSync(join(reg.projectsDir(), "proj-sym"), { recursive: true });
+		if (!trySymlinkOrSkip(t, outsideAgents, join(reg.projectsDir(), "proj-sym", "agents"))) return;
+		// Add an orphan socket so Pass 2's fresh rescan also runs across projects
+		writeFileSync(join(reg.socketsDir(), "orphan.sock"), "");
+
+		await reg.pruneStaleStartup();
+		assert.equal(existsSync(externalFile), true);
+	});
+
+	it("pruneStaleStartup skips FIFO registry entries without blocking", (t) => {
+		if (process.platform === "win32") {
+			t.skip("POSIX FIFO test is not applicable on Windows");
+			return;
+		}
+		const { comsDir } = setupWorkspace("coms-prune-fifo-");
+		const reg = new ComsRegistry(comsDir);
+		reg.ensureProjectDirs("proj-a");
+		const fifoPath = join(reg.projectAgentsDir("proj-a"), "trap-fifo.json");
+		const mk = spawnSync("mkfifo", [fifoPath], { stdio: "ignore" });
+		assert.equal(mk.status, 0, "mkfifo must create a real FIFO fixture");
+		assert.equal(lstatSync(fifoPath).isFIFO(), true);
+		// Add an orphan socket so both Pass 1 and Pass 2 scan `proj-a/agents`
+		writeFileSync(join(reg.socketsDir(), "orphan-fifo.sock"), "");
+
+		const regUrl = pathToFileURL(resolve("extensions/coms/coms-registry.ts")).href;
+		const script = `
+			import { ComsRegistry } from ${JSON.stringify(regUrl)};
+			const reg = new ComsRegistry(${JSON.stringify(comsDir)});
+			await reg.pruneStaleStartup();
+		`;
+		const child = spawnSync(process.execPath, ["--import", "tsx", "-e", script], {
+			timeout: 10_000,
+			encoding: "utf-8",
+		});
+		assert.equal(child.signal, null, `pruneStaleStartup hung on FIFO: ${child.stderr}`);
+		assert.equal(child.status, 0, `pruneStaleStartup failed: ${child.stderr}`);
+		assert.equal(lstatSync(fifoPath).isFIFO(), true, "FIFO must be skipped without unlinking");
+	});
+
+	it("pruneStaleStartup preserves oversized registry JSON files", async () => {
+		const { comsDir, repoB } = setupWorkspace("coms-prune-big-");
+		const reg = new ComsRegistry(comsDir);
+		reg.ensureProjectDirs("proj-a");
+		const bigFile = join(reg.projectAgentsDir("proj-a"), "oversized.json");
+		const ep = makePortableEndpoint(reg, "oversized");
+		writeFileSync(bigFile, JSON.stringify(makeEntry({ coms_session_id: "oversized", purpose: "x".repeat(70_000), endpoint: ep, cwd: repoB })));
+
+		await reg.pruneStaleStartup();
+		assert.equal(existsSync(bigFile), true);
+	});
+
+	it("pruneStaleStartup preserves symlinked registry JSON files", async (t) => {
+		const { root, comsDir } = setupWorkspace("coms-prune-sym-file-");
+		const reg = new ComsRegistry(comsDir);
+		reg.ensureProjectDirs("proj-a");
+		const outsideTarget = join(root, "outside-bad.json");
+		writeFileSync(outsideTarget, "{invalid json");
+		const linkPath = join(reg.projectAgentsDir("proj-a"), "link.json");
+		if (!trySymlinkOrSkip(t, outsideTarget, linkPath)) return;
+
+		await reg.pruneStaleStartup();
+		assert.equal(lstatSync(linkPath).isSymbolicLink(), true);
+		assert.equal(existsSync(outsideTarget), true);
+	});
+
+	it("pruneStaleStartup unlinks corrupt regular registry JSON files", async () => {
+		const { comsDir } = setupWorkspace("coms-prune-corrupt-");
+		const reg = new ComsRegistry(comsDir);
+		reg.ensureProjectDirs("proj-a");
+		const corruptFile = join(reg.projectAgentsDir("proj-a"), "corrupt.json");
+		writeFileSync(corruptFile, "{not valid json");
+
+		await reg.pruneStaleStartup();
+		assert.equal(existsSync(corruptFile), false);
+	});
+
+	it("pruneStaleStartup skips probing forged endpoints outside socketsDir", async (t) => {
+		if (process.platform === "win32") {
+			t.skip("Unix domain socket listener test is POSIX-only");
+			return;
+		}
+		const { root, comsDir, repoB } = setupWorkspace("coms-prune-forged-ep-");
+		const reg = new ComsRegistry(comsDir);
+		reg.ensureProjectDirs("proj-a");
+		const externalSock = join(root, "outside.sock");
+		const externalPing = `${externalSock}.ping`;
+		let externalHits = 0;
+		const srvMain = net.createServer((s) => { externalHits += 1; s.destroy(); });
+		const srvPing = net.createServer((s) => { externalHits += 1; s.destroy(); });
+		await new Promise<void>((r) => srvMain.listen(externalSock, r));
+		await new Promise<void>((r) => srvPing.listen(externalPing, r));
+		try {
+			reg.writeEntryAtomic(makeEntry({ coms_session_id: "forged-ep", name: "forged", endpoint: externalSock, cwd: repoB }), "proj-a");
+			await reg.pruneStaleStartup();
+			assert.equal(externalHits, 0, "must never probe sockets outside socketsDir()");
+			assert.equal(existsSync(externalSock), true);
+			assert.equal(existsSync(externalPing), true);
+		} finally {
+			await new Promise<void>((r) => srvMain.close(() => r()));
+			await new Promise<void>((r) => srvPing.close(() => r()));
+		}
+	});
+
+	it("unlinkContainedEntryIfUnchanged refuses unlink when inode changes before deletion", async (t) => {
+		const { root, comsDir } = setupWorkspace("coms-prune-toctou-");
+		const reg = new ComsRegistry(comsDir);
+		reg.ensureProjectDirs("proj-a");
+		const filePath = join(reg.projectAgentsDir("proj-a"), "swap.json");
+		writeFileSync(filePath, "{corrupt");
+		const firstRead = readBoundedRegularJsonFile(filePath);
+		assert.equal(firstRead.ok, false);
+		assert.equal(firstRead.reason, "syntax_error");
+		assert.equal(typeof firstRead.dev, "number");
+		assert.equal(typeof firstRead.ino, "number");
+
+		// Atomically replace with a fresh file (new inode) simulating a concurrent peer restart
+		const tmpPath = `${filePath}.replacement`;
+		writeFileSync(tmpPath, JSON.stringify(makeEntry({ coms_session_id: "swap", name: "fresh" })));
+		renameSync(tmpPath, filePath);
+		assert.equal(reg.unlinkContainedEntryIfUnchanged("proj-a", "swap.json", firstRead.dev!, firstRead.ino!), false);
+		assert.equal(existsSync(filePath), true);
+
+		// Replacing with a symlink must also refuse unlinking
+		const replacementStat = lstatSync(filePath);
+		unlinkSync(filePath);
+		const outsideTarget = join(root, "outside-target.json");
+		writeFileSync(outsideTarget, "{}");
+		if (!trySymlinkOrSkip(t, outsideTarget, filePath)) return;
+		assert.equal(reg.unlinkContainedEntryIfUnchanged("proj-a", "swap.json", replacementStat.dev, replacementStat.ino), false);
+		assert.equal(lstatSync(filePath).isSymbolicLink(), true);
+		assert.equal(existsSync(outsideTarget), true);
+	});
+
+	it("pruneStaleStartup removes orphan sockets not referenced by contained registry entries", async (t) => {
+		if (process.platform === "win32") {
+			t.skip("Unix orphan socket cleanup is POSIX-only");
+			return;
+		}
+		const { root, comsDir, repoB } = setupWorkspace("coms-prune-orphan-");
+		const reg = new ComsRegistry(comsDir);
+		reg.ensureProjectDirs("proj-ok");
+
+		// 1. Live peer with listening socket + contained registry entry -> socket MUST survive
+		const liveSock = reg.makeEndpoint("live-keep");
+		const livePing = `${liveSock}.ping`;
+		const srvLive = net.createServer((s) => s.destroy());
+		const srvPing = net.createServer((s) => s.destroy());
+		await new Promise<void>((r) => srvLive.listen(liveSock, r));
+		await new Promise<void>((r) => srvPing.listen(livePing, r));
+		try {
+			reg.writeEntryAtomic(makeEntry({ coms_session_id: "live-keep", name: "live-keep", endpoint: liveSock, cwd: repoB }), "proj-ok");
+
+			// 2. Orphan socket referenced ONLY via a symlinked agents dir -> symlinked dir must NOT protect it
+			const orphanSock = reg.makeEndpoint("orphan-via-symlink");
+			writeFileSync(orphanSock, "");
+			const outsideAgents = join(root, "outside-orphan-agents");
+			mkdirSync(outsideAgents, { recursive: true });
+			writeFileSync(join(outsideAgents, "fake.json"), JSON.stringify(makeEntry({ coms_session_id: "fake", endpoint: orphanSock, cwd: repoB })));
+			mkdirSync(join(reg.projectsDir(), "proj-sym-orphan"), { recursive: true });
+			if (!trySymlinkOrSkip(t, outsideAgents, join(reg.projectsDir(), "proj-sym-orphan", "agents"))) return;
+
+			// 3. Symlinked .sock inside socketsDir -> must NOT be unlinked
+			const outsideTarget = join(root, "outside-sock-target");
+			writeFileSync(outsideTarget, "");
+			const symSock = join(reg.socketsDir(), "sym-do-not-unlink.sock");
+			if (!trySymlinkOrSkip(t, outsideTarget, symSock)) return;
+
+			await reg.pruneStaleStartup();
+			assert.equal(existsSync(liveSock), true);
+			assert.equal(existsSync(orphanSock), false);
+			assert.equal(lstatSync(symSock).isSymbolicLink(), true);
+			assert.equal(existsSync(outsideTarget), true);
+		} finally {
+			await new Promise<void>((r) => srvLive.close(() => r()));
+			await new Promise<void>((r) => srvPing.close(() => r()));
 		}
 	});
 });
