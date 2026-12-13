@@ -1495,11 +1495,12 @@ export function getSettingEnvValue(key: string): AnySettingValue | undefined {
 export function resolveSetting(
   cwd: string,
   key: string,
-  options?: { audit?: boolean },
+  options?: { audit?: boolean; verifyFresh?: boolean },
 ): ResolvedSetting | null {
   const def = SETTINGS_KEYS[key];
   if (!def) return null;
   const audit = options?.audit === true;
+  const verifyFresh = options?.verifyFresh === true;
 
   if (key === "outside_cwd_access") {
     const envVal = parseOutsideCwdMode(process.env.PI_OUTSIDE_CWD_ACCESS);
@@ -1511,8 +1512,8 @@ export function resolveSetting(
       value = envVal;
       source = "E";
     } else {
-      const projectLayer = readCachedLayer("project", cwd);
-      const globalLayer = readCachedLayer("global", cwd);
+      const projectLayer = readCachedLayer("project", cwd, verifyFresh);
+      const globalLayer = readCachedLayer("global", cwd, verifyFresh);
       const projectMode = parseOutsideCwdMode((projectLayer.parsed as Record<string, unknown>)[key]);
       const globalMode = parseOutsideCwdMode((globalLayer.parsed as Record<string, unknown>)[key]);
       const pEff: OutsideCwdAccessMode = projectMode ?? "allow";
@@ -1540,7 +1541,7 @@ export function resolveSetting(
   }
 
   if (!def.global_only) {
-    const projectLayer = readCachedLayer("project", cwd);
+    const projectLayer = readCachedLayer("project", cwd, verifyFresh);
     const projectVal = (projectLayer.parsed as Record<string, unknown>)[key];
     if (projectVal !== undefined) {
       if (audit) log.debug("resolved setting", { key, source: "project", path: projectLayer.file });
@@ -1554,7 +1555,7 @@ export function resolveSetting(
     return { value: envVal as AnySettingValue, source: "E" };
   }
 
-  const globalLayer = readCachedLayer("global", cwd);
+  const globalLayer = readCachedLayer("global", cwd, verifyFresh);
   const globalVal = (globalLayer.parsed as Record<string, unknown>)[key];
   if (globalVal !== undefined) {
     if (isDefaultSettingValue(def, globalVal)) {

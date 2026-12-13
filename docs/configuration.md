@@ -1402,6 +1402,24 @@ export PI_TURN_SNAPSHOTS=false
 export PI_QA_OVERLAY_SHORTCUT=""
 ```
 
+## Desktop Notifications
+
+### `desktop_notifications`
+
+| Parameter | Type | Default | Environment variable | Description | Effect |
+|---|---|---|---|---|---|
+| `desktop_notifications` | boolean | `true` | `PI_DESKTOP_NOTIFICATIONS` | Enables Linux desktop notifications via `notify-send` when action is required, a task completes, or an async agent finishes. | Set globally in `~/.pi/pi-config-settings.json` to configure the default across all projects, override per repository in `.pi/pi-config-settings.json` (both muting a noisy repo when globally on and enabling a specific repo when globally off; linked worktrees inherit the main checkout's project setting), or override for a shell/session with `PI_DESKTOP_NOTIFICATIONS=0\|1`. Follows standard `Project > Env > Global > Default` resolution. Subagent children (`PI_SUBAGENT_CHILD=1`) never emit desktop notifications. Changes saved via `/pi-config-settings`, `settings_set`, or PiDash Settings take effect immediately. |
+
+```json
+{
+  "desktop_notifications": false
+}
+```
+
+```bash
+export PI_DESKTOP_NOTIFICATIONS=0
+```
+
 ## Environment-only Process Flag
 
 ### `PI_SUBAGENT_CHILD`

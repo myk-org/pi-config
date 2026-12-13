@@ -15,7 +15,7 @@ import { createServer, type ViteDevServer } from "vite";
 import * as pidashReact from "../../../extensions/pidash/pidash-ui/node_modules/react/index.js";
 import { act, createElement } from "../../../extensions/pidash/pidash-ui/node_modules/react/index.js";
 import { createRoot, type Root } from "../../../extensions/pidash/pidash-ui/node_modules/react-dom/client.js";
-import { buildSettingsPayload } from "../../../extensions/pidash/browser-ops.ts";
+import { applySetting, buildSettingsPayload } from "../../../extensions/pidash/browser-ops.ts";
 import {
   buildSettingsCategories,
   filterSettingsKeys,
@@ -29,8 +29,11 @@ import { isolatedGitEnv } from "../helpers/isolated-env.js";
 describe("PiDash settings payload scope isolation (#1473)", () => {
   let projectDir: string;
   let globalDir: string;
+  let savedDesktopNotificationsEnv: string | undefined;
 
   beforeEach(() => {
+    savedDesktopNotificationsEnv = process.env.PI_DESKTOP_NOTIFICATIONS;
+    delete process.env.PI_DESKTOP_NOTIFICATIONS;
     projectDir = makeTempDir("pidash-1473-proj-");
     execFileSync("git", ["init", "-q", projectDir], { env: isolatedGitEnv() });
     mkdirSync(join(projectDir, ".pi"), { recursive: true });
@@ -41,6 +44,8 @@ describe("PiDash settings payload scope isolation (#1473)", () => {
 
   afterEach(() => {
     setGlobalSettingsPath(null);
+    if (savedDesktopNotificationsEnv === undefined) delete process.env.PI_DESKTOP_NOTIFICATIONS;
+    else process.env.PI_DESKTOP_NOTIFICATIONS = savedDesktopNotificationsEnv;
     clearSettingsCache();
     rmSync(projectDir, { recursive: true, force: true });
     rmSync(globalDir, { recursive: true, force: true });
@@ -105,6 +110,47 @@ describe("PiDash settings payload scope isolation (#1473)", () => {
     assert.equal(getCopyableSettingValue(dcoKey, false), "true");
     assert.equal(getCopyableSettingValue(provKey, false), "google");
     assert.equal(getCopyableSettingValue(snapKey, false), "true");
+  });
+
+  it("surfaces desktop_notifications in UI category with default true (#1731)", () => {
+    const initialGlobal = buildSettingsPayload(projectDir, "global");
+    const initialKey = initialGlobal.keys.find((k) => k.key === "desktop_notifications");
+    assert.ok(initialKey);
+    assert.equal(initialKey.group, "UI");
+    assert.equal(initialKey.type, "bool");
+    assert.equal(initialKey.default, true);
+    assert.equal(initialKey.globalOnly, undefined);
+    assert.equal(initialKey.terminalOnly, undefined);
+    assert.equal(initialKey.effective, true);
+    assert.equal(initialKey.source, "D");
+  });
+
+  it("inherits global desktop_notifications false into project scope (#1731)", () => {
+    assert.equal(applySetting(projectDir, "global", "desktop_notifications", false).ok, true);
+    const afterGlobalOff = buildSettingsPayload(projectDir, "project").keys.find(
+      (k) => k.key === "desktop_notifications",
+    )!;
+    assert.equal(afterGlobalOff.effective, false);
+    assert.equal(afterGlobalOff.source, "G");
+  });
+
+  it("isolates project desktop_notifications override from global scope (#1731)", () => {
+    assert.equal(applySetting(projectDir, "global", "desktop_notifications", false).ok, true);
+    assert.equal(applySetting(projectDir, "project", "desktop_notifications", true).ok, true);
+
+    const projOverride = buildSettingsPayload(projectDir, "project").keys.find(
+      (k) => k.key === "desktop_notifications",
+    )!;
+    assert.equal(projOverride.stored, true);
+    assert.equal(projOverride.effective, true);
+    assert.equal(projOverride.source, "P");
+
+    const globalIsolated = buildSettingsPayload(projectDir, "global").keys.find(
+      (k) => k.key === "desktop_notifications",
+    )!;
+    assert.equal(globalIsolated.stored, false);
+    assert.equal(globalIsolated.effective, false);
+    assert.equal(globalIsolated.source, "G");
   });
 });
 

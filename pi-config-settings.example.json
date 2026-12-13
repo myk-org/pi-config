@@ -62,5 +62,6 @@
   "auto_afk_minutes": 0,
   "magic_keywords": true,
   "turn_snapshots": true,
-  "qa_overlay_shortcut": "alt+q"
+  "qa_overlay_shortcut": "alt+q",
+  "desktop_notifications": true
 }

@@ -91,7 +91,7 @@ export function buildWorktreeFooterTooltip(
 export function registerStatusLine(
   pi: ExtensionAPI,
   IN_CONTAINER: boolean,
-  terminalNotify: (title: string, body: string) => void,
+  terminalNotify: (title: string, body: string, cwd?: string) => void,
   deps?: StatusLineDeps,
 ): void {
   if (process.env.PI_SUBAGENT_CHILD === "1") return;
@@ -426,8 +426,8 @@ export function registerStatusLine(
 
   // ── Desktop notifications — notify when pi is truly idle ─────────────
 
-  pi.on("agent_settled", async () => {
-    terminalNotify("pi", "Task completed");
+  pi.on("agent_settled", async (_event, ctx) => {
+    terminalNotify("pi", "Task completed", ctx?.cwd || lastCtx?.cwd);
   });
 
 }
