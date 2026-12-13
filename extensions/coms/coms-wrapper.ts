@@ -1702,7 +1702,7 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
             exposure: "codemode",
             namespace: TOOL_NAMESPACES.coms,
             annotations: READ_ONLY_LOCAL_ANNOTATIONS,
-            description: "List live peers from the registry (name, project, busy/idle, queue, context, pid). Defaults to this project; pass project:\"*\" for all. Works when coms is inactive.",
+            description: "List live peers from the registry (name, project, busy/idle, queue, context, pid). Defaults to this project; pass project:\"*\" for all. Works when coms is inactive. Address peers in coms_send by name (this project preferred; cross-project fallback) or by session_id from coms_list.",
             parameters: Type.Object({
                 project: Type.Optional(Type.String({ description: "Project namespace, or \"*\" for all (default: this project)" })),
                 name: Type.Optional(Type.String({ description: "Filter to this peer name" })),

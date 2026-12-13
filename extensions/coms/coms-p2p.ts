@@ -50,7 +50,7 @@ import { Worker } from "node:worker_threads";
 import { getSetting } from "../orchestrator/project-settings.js";
 import { createLogger } from "../shared/logger.js";
 import { setLogFilePrefix } from "../shared/file-logger.js";
-import { ComsRegistry, probeAlive, probeStaleSocket, resolveComsDir, type RegistryEntry } from "./coms-registry.js";
+import { ComsRegistry, fitRegistryEntry, isRegistryEntryAlive, isValidProjectNamespace, parseRegistryWorkload, probeAlive, probeStaleSocket, readBoundedRegularJsonFile, resolveComsDir, type RegistryEntry } from "./coms-registry.js";
 import { isPeerBusy, isPeerSandboxed, peerRuntimeIcon } from "./coms-registry-core.js";
 import { isUserMessageDuringInbound, computeMixedTurn } from "./mixed-turn.js";
 import { buildQueuePreview, clearLocalQueue, type QueueRecoveryItem, type QueueRecoveryPreview } from "./queue-recovery.js";
@@ -1407,6 +1407,7 @@ export function createComsPeerRuntime(
 			: PENDING_SPAWN_TTL_MS;
 
 	function pendingSpawnKey(proj: string, peerName: string): string | null {
+		if (typeof proj !== "string" || typeof peerName !== "string") return null;
 		const cleanName = peerName.trim();
 		if (!cleanName) return null;
 		return `${proj.trim() || "default"}::${cleanName}`;
@@ -1558,14 +1559,19 @@ export function createComsPeerRuntime(
 				const filePath = path.join(dir, filename);
 				if (eventType === "rename" && !fs.existsSync(filePath)) return;
 				try {
-					const entry = JSON.parse(fs.readFileSync(filePath, "utf-8")) as RegistryEntry;
-					if (!entry || !entry.coms_session_id || !entry.name) return;
-					if (eventType === "rename" && !entry.endpoint) return;
+					const res = readBoundedRegularJsonFile(filePath);
+					if (!res.ok || !res.data || typeof res.data !== "object" || Array.isArray(res.data)) return;
+					const entry = res.data as RegistryEntry;
+					if (typeof entry.coms_session_id !== "string" || !entry.coms_session_id) return;
+					if (typeof entry.name !== "string" || !entry.name) return;
+					if (eventType === "rename" && (typeof entry.endpoint !== "string" || !entry.endpoint)) return;
 					if (entry.coms_session_id === identity.coms_session_id) return;
 					if (consumePendingSpawnedPeer(proj, entry.name, entry.instance_id)) {
 						emitPeerJoinedNotification(entry, proj, true, true);
 					}
-				} catch { /* ignore transient/partial read */ }
+				} catch (err) {
+					log.debug("cross_project_watch_entry_error", { project: proj, file: filename, error: err instanceof Error ? err.message : String(err) });
+				}
 			});
 			watcher.on("error", (err) => {
 				log.warn("cross_project_spawn_watcher_error", { project: proj, error: err instanceof Error ? err.message : String(err) });
@@ -1961,6 +1967,10 @@ export function createComsPeerRuntime(
 				...(instanceId ? { instance_id: instanceId } : {}),
 			};
 			registry.writeEntryAtomic(live, identity.project);
+			const liveFit = fitRegistryEntry(live);
+			if (liveFit.truncated) {
+				identity.purpose = liveFit.entry.purpose;
+			}
 			lastReportedBusy = busy;
 			void updatePingWorkerCard({ workloadCounts: workload?.counts ?? null, tasksSummary: workload?.tasksSummary, busy });
 		} catch (err) {
@@ -2020,11 +2030,11 @@ export function createComsPeerRuntime(
 		let storePath = peerTaskStorePaths.get(sid);
 		if (!storePath) {
 			const regFile = registry.registryFilePath(identity.project, sid);
-			try {
-				const entry = JSON.parse(fs.readFileSync(regFile, "utf-8")) as RegistryEntry;
-				storePath = resolvePeerTaskStorePath(entry);
+			const res = readBoundedRegularJsonFile(regFile);
+			if (res.ok && res.data && typeof res.data === "object") {
+				storePath = resolvePeerTaskStorePath(res.data as RegistryEntry);
 				if (storePath) peerTaskStorePaths.set(sid, storePath);
-			} catch { /* missing or unreadable — treat as no known store */ }
+			}
 		}
 		const count = countUnfinishedComsOriginTasks(storePath, identity.coms_session_id);
 		if (count === null) {
@@ -2215,31 +2225,33 @@ export function createComsPeerRuntime(
 	function isPeerConfirmedExited(sid: string): boolean {
 		if (!identity) return true;
 		const regFile = registry.registryFilePath(identity.project, sid);
-		try {
-			const raw = fs.readFileSync(regFile, "utf-8");
-			const entry = JSON.parse(raw) as RegistryEntry;
-			const heartbeatMs = typeof entry.heartbeat_at === "string" ? Date.parse(entry.heartbeat_at) : Number.NaN;
-			if (Number.isFinite(heartbeatMs) && Date.now() - heartbeatMs > PEER_HEARTBEAT_STALE_MS) {
-				return true;
-			}
-			const checkPid =
-				typeof entry.host_pid === "number" && entry.host_pid > 0
-					? entry.host_pid
-					: !entry.container && typeof entry.pid === "number" && entry.pid > 0
-						? entry.pid
-						: null;
-			if (checkPid !== null) {
-				try {
-					process.kill(checkPid, 0);
-					return false;
-				} catch (err) {
-					return (err as NodeJS.ErrnoException)?.code === "ESRCH";
-				}
-			}
-			return !Number.isFinite(heartbeatMs);
-		} catch (err) {
-			return (err as NodeJS.ErrnoException)?.code === "ENOENT";
+		const res = readBoundedRegularJsonFile(regFile);
+		if (!res.ok) {
+			return res.code === "ENOENT";
 		}
+		if (!res.data || typeof res.data !== "object" || Array.isArray(res.data)) {
+			return false;
+		}
+		const entry = res.data as RegistryEntry;
+		const heartbeatMs = typeof entry.heartbeat_at === "string" ? Date.parse(entry.heartbeat_at) : Number.NaN;
+		if (Number.isFinite(heartbeatMs) && Date.now() - heartbeatMs > PEER_HEARTBEAT_STALE_MS) {
+			return true;
+		}
+		const checkPid =
+			typeof entry.host_pid === "number" && entry.host_pid > 0
+				? entry.host_pid
+				: !entry.container && typeof entry.pid === "number" && entry.pid > 0
+					? entry.pid
+					: null;
+		if (checkPid !== null) {
+			try {
+				process.kill(checkPid, 0);
+				return false;
+			} catch (err) {
+				return (err as NodeJS.ErrnoException)?.code === "ESRCH";
+			}
+		}
+		return !Number.isFinite(heartbeatMs);
 	}
 
 	function announcePeerLeft(sid: string, fallbackName?: string, opts?: { expectedLeave?: boolean }): boolean {
@@ -3601,18 +3613,64 @@ export function createComsPeerRuntime(
 			...(instanceId ? { instance_id: instanceId } : {}),
 		};
 		let registryFile: string;
+		let normalizedPurpose = purpose;
 		try {
-			registryFile = registry.writeEntryAtomic(entry, project);
+			// Fit against the worst-case live snapshot shape (including heartbeat_at, busy,
+			// queue_depth, context_used_pct, and workload) so a peer never starts only to fail
+			// every subsequent writeLiveRegistry() heartbeat (#1748).
+			const liveProbe: RegistryEntry = {
+				...entry,
+				context_used_pct: 100,
+				queue_depth: 999_999,
+				busy: true,
+				heartbeat_at: entry.started_at,
+				workload: { agents: 999_999, tasks: 999_999, crons: 999_999 },
+			};
+			const liveFit = fitRegistryEntry(liveProbe);
+			const startupEntry: RegistryEntry = liveFit.truncated
+				? { ...entry, purpose: liveFit.entry.purpose }
+				: entry;
+			if (liveFit.truncated) {
+				log.warn("coms_registry_entry_purpose_truncated", {
+					project,
+					sessionId: entry.coms_session_id,
+					originalLength: entry.purpose.length,
+					truncatedLength: liveFit.entry.purpose.length,
+				});
+			}
+			registryFile = registry.writeEntryAtomic(startupEntry, project);
+			normalizedPurpose = startupEntry.purpose;
 		} catch (err) {
 			ctx.ui?.notify?.(`📡 coms: registry write failed — ${err instanceof Error ? err.message : String(err)}`, "error");
-			try { server?.close(); } catch { /* ignore */ }
+			// Close main server, destroy accepted sockets, and unlink endpoint synchronously
+			// BEFORE awaiting ping-worker exit so a concurrent retry cannot have its socket unlinked (#1748).
+			const activeServer = server;
+			server = null;
+			if (activeServer) {
+				try {
+					for (const connection of connections) connection.destroy();
+					connections.clear();
+					(activeServer as net.Server & { closeAllConnections?: () => void }).closeAllConnections?.();
+					activeServer.close();
+					activeServer.unref();
+				} catch { /* ignore */ }
+			}
+			if (process.platform !== "win32") {
+				try { fs.unlinkSync(endpoint); } catch { /* ignore */ }
+			}
+			if (pingWorker) {
+				const worker = pingWorker;
+				pingWorker = null;
+				pingWorkerReady = false;
+				try { await stopPingWorker(worker); } catch { /* ignore */ }
+			}
 			return null;
 		}
 
 		identity = {
 			coms_session_id: comsSessionId,
 			name,
-			purpose,
+			purpose: normalizedPurpose,
 			color,
 			project,
 			explicit,
@@ -3698,7 +3756,7 @@ export function createComsPeerRuntime(
 				? [...peerCards.values()]
 					.map(card => `● ${card.name} (${card.model})${card.purpose ? ` — ${card.purpose}` : ""}`)
 					.join("\n")
-				: "(none yet — you are the first peer)";
+				: "(none in this project yet — use coms_list(project=\"*\") or coms_peers(project=\"*\") for other projects)";
 			const headless = isHeadlessOrSupervisedPeer(currentCtx ?? ctx);
 			const headlessLine = headless ? `\n- ${HEADLESS_PEER_ASK_USER_GUIDANCE}` : "";
 			const welcomeMsg = `📡 Connected to coms · You are "${identity.name}" on project "${identity.project}"
@@ -3735,13 +3793,17 @@ Do not respond to this message.`;
 		}
 
 		const upsertPeerFromEntry = (entry: RegistryEntry, opts: { refreshOnUpdate: boolean; requireEndpoint: boolean }): void => {
-			if (!entry || !entry.coms_session_id) return;
-			if (opts.requireEndpoint && !entry.endpoint) return;
+			if (!entry || typeof entry.coms_session_id !== "string" || !entry.coms_session_id) return;
+			if (typeof entry.name !== "string" || !entry.name) return;
+			if (opts.requireEndpoint && (typeof entry.endpoint !== "string" || !entry.endpoint)) return;
 			const resolvedStorePath = resolvePeerTaskStorePath(entry);
 			if (resolvedStorePath) peerTaskStorePaths.set(entry.coms_session_id, resolvedStorePath);
 			else if (entry.task_store_path === null) peerTaskStorePaths.delete(entry.coms_session_id);
 			if (peerCards.has(entry.coms_session_id)) {
 				const existing = peerCards.get(entry.coms_session_id)!;
+				existing.name = entry.name || existing.name;
+				existing.purpose = entry.purpose ?? existing.purpose;
+				existing.color = entry.color || existing.color;
 				existing.endpoint = entry.endpoint || existing.endpoint;
 				existing.context_used_pct = entry.context_used_pct ?? existing.context_used_pct;
 				existing.queue_depth = entry.queue_depth ?? existing.queue_depth;
@@ -3802,9 +3864,13 @@ Do not respond to this message.`;
 				if (eventType === "rename") {
 					if (fs.existsSync(filePath)) {
 						try {
-							const entry = JSON.parse(fs.readFileSync(filePath, "utf-8")) as RegistryEntry;
-							upsertPeerFromEntry(entry, { refreshOnUpdate: true, requireEndpoint: true });
-						} catch {}
+							const res = readBoundedRegularJsonFile(filePath);
+							if (res.ok && res.data && typeof res.data === "object" && !Array.isArray(res.data)) {
+								upsertPeerFromEntry(res.data as RegistryEntry, { refreshOnUpdate: true, requireEndpoint: true });
+							}
+						} catch (err) {
+							log.debug("fs_watch_rename_entry_error", { file: filename, error: err instanceof Error ? err.message : String(err) });
+						}
 					} else {
 						if (peerCards.has(sessionId)) {
 							const card = peerCards.get(sessionId);
@@ -3832,9 +3898,13 @@ Do not respond to this message.`;
 					}
 				} else if (eventType === "change") {
 					try {
-						const entry = JSON.parse(fs.readFileSync(filePath, "utf-8")) as RegistryEntry;
-						upsertPeerFromEntry(entry, { refreshOnUpdate: false, requireEndpoint: false });
-					} catch {}
+						const res = readBoundedRegularJsonFile(filePath);
+						if (res.ok && res.data && typeof res.data === "object" && !Array.isArray(res.data)) {
+							upsertPeerFromEntry(res.data as RegistryEntry, { refreshOnUpdate: false, requireEndpoint: false });
+						}
+					} catch (err) {
+						log.debug("fs_watch_change_entry_error", { file: filename, error: err instanceof Error ? err.message : String(err) });
+					}
 				}
 			});
 			log.info("fs_watch_started", agentsDir);
@@ -4604,7 +4674,12 @@ Do not respond to this message.`;
 			include_explicit: Type.Optional(Type.Boolean({ description: "Include agents launched with --explicit. Default false." })),
 		}),
 		async execute(_callId, params) {
-			const projectFilter = params.project ?? identity?.project ?? "default";
+			const defaultProject = identity?.project ?? "default";
+			// Preserve non-empty project names verbatim so padded namespaces match coms_start (#1748).
+			const rawProject = typeof params?.project === "string" ? params.project : "";
+			const projectFilter = rawProject.length > 0 ? rawProject : defaultProject;
+			const scanAll = projectFilter === "*";
+			const includeExplicit = params?.include_explicit === true;
 
 			// Drop cards whose socket is gone BEFORE listing, but only announce departure when
 			// the peer is confirmed exited so a live peer transiently rebinding its socket in
@@ -4619,37 +4694,95 @@ Do not respond to this message.`;
 					log.debug("coms_list_socket_missing_peer_still_alive", { peer: card?.name ?? deadId, sid: deadId, endpoint: card?.endpoint });
 				}
 			}
-			// Read from peerCards — no pinging needed
-			const agents = [...peerCards.entries()]
-				.filter(([sid]) => identity && sid !== identity.coms_session_id)
-				.map(([sid, card]) => ({
-					name: card.name,
-					session_id: sid,
-					purpose: card.purpose,
-					model: card.model,
-					cwd: "",
-					project: identity?.project ?? "default",
-					alive: true,
-					context_used_pct: card.context_used_pct,
-					queue_depth: card.queue_depth ?? 0,
-					busy: isPeerBusy(card),
-					workload: card.workload ?? null,
-					container: card.container ?? null,
-					color: card.color,
-				}));
 
+			let targetProjects: string[];
+			if (scanAll) {
+				targetProjects = registry.listProjects().sort();
+			} else if (isValidProjectNamespace(projectFilter)) {
+				targetProjects = [projectFilter];
+			} else {
+				log.warn("coms_list_invalid_project", { project: projectFilter });
+				targetProjects = [];
+			}
+
+			const seenSessions = new Set<string>();
+			const agents: Array<{
+				name: string;
+				session_id: string;
+				purpose: string;
+				model: string;
+				cwd: string;
+				project: string;
+				alive: boolean;
+				context_used_pct: number | null;
+				queue_depth: number;
+				busy: boolean;
+				workload: PeerWorkloadCounts | null;
+				container: string | null;
+				color: string;
+			}> = [];
+
+			// Read live registry entries across the requested project scope (no network ping needed),
+			// keeping registry identity authoritative and merging live same-project peerCards status (#1748).
+			for (const proj of targetProjects) {
+				for (const entry of registry.readEntries(proj)) {
+					if (typeof entry.name !== "string" || !entry.name) continue;
+					if (identity && entry.coms_session_id === identity.coms_session_id) continue;
+					if (seenSessions.has(entry.coms_session_id)) continue;
+					if (!includeExplicit && entry.explicit === true) continue;
+					if (!isRegistryEntryAlive(entry)) continue;
+					seenSessions.add(entry.coms_session_id);
+					const card = proj === identity?.project ? peerCards.get(entry.coms_session_id) : undefined;
+					const workload = card !== undefined ? (card.workload ?? null) : parseRegistryWorkload(entry.workload);
+					const rawBusy = card?.busy ?? entry.busy ?? false;
+					const entryContainer = typeof entry.container === "string" && entry.container.trim() ? entry.container.trim() : null;
+					const rawCtx = card?.context_used_pct ?? entry.context_used_pct;
+					const contextUsedPct = typeof rawCtx === "number" && Number.isFinite(rawCtx) ? Math.round(rawCtx) : null;
+					const rawQueue = card?.queue_depth ?? entry.queue_depth;
+					const queueDepth = typeof rawQueue === "number" && Number.isFinite(rawQueue) && rawQueue >= 0 ? Math.trunc(rawQueue) : 0;
+					agents.push({
+						name: entry.name,
+						session_id: entry.coms_session_id,
+						purpose: typeof entry.purpose === "string" ? entry.purpose : (card?.purpose ?? ""),
+						model: typeof entry.model === "string" && entry.model ? entry.model : (card?.model ?? ""),
+						cwd: typeof entry.cwd === "string" ? entry.cwd : "",
+						project: proj,
+						alive: true,
+						context_used_pct: contextUsedPct,
+						queue_depth: queueDepth,
+						busy: isPeerBusy({ busy: rawBusy, workload }),
+						workload,
+						container: card !== undefined ? (card.container ?? null) : entryContainer,
+						color: typeof entry.color === "string" && entry.color ? entry.color : (card?.color ?? ""),
+					});
+				}
+			}
+
+			agents.sort((a, b) => (a.project === b.project ? a.name.localeCompare(b.name) : a.project.localeCompare(b.project)));
+			log.debug("coms_list", { project: projectFilter, include_explicit: includeExplicit, count: agents.length });
+
+			const showProject = scanAll || projectFilter !== defaultProject;
 			const busyCount = agents.filter((a) => isPeerBusy(a)).length;
 			const busyHeader = busyCount > 0 ? ` (${busyCount} busy)` : "";
+			const safeFilter = sanitizePeerText(projectFilter, 120);
 			const lines = agents.length === 0
-				? "No peer agents found."
+				? (scanAll
+					? "No peer agents found."
+					: `No peer agents found in project "${safeFilter}". Pass project="*" to scan all projects.`)
 				: agents.map((a) => {
+					const safeName = sanitizePeerText(a.name, 80);
+					const safeProj = sanitizePeerText(a.project, 120);
+					const safeModel = sanitizePeerText(a.model, 80);
+					const safePurpose = sanitizePeerText(a.purpose, 120);
+					const safeSessionId = sanitizePeerText(a.session_id, 64);
+					const projStr = showProject ? ` [${safeProj}]` : "";
 					const ctxStr = a.context_used_pct != null ? ` ${a.context_used_pct}%` : " ?%";
 					const live = a.alive ? "●" : "✗";
 					const queueStr = formatQueueStr(a.queue_depth);
 					const busyStr = formatBusyStr(a.busy);
 					const agentsCount = typeof a.workload?.agents === "number" && a.workload.agents > 0 ? a.workload.agents : 0;
 					const agentsStr = agentsCount > 0 ? ` ⏳${agentsCount}` : "";
-					return `${live} ${a.name} (${a.model})${ctxStr}${queueStr}${busyStr}${agentsStr}${a.purpose ? ` — ${a.purpose}` : ""}`;
+					return `${live} ${safeName}${projStr} (${safeModel})${ctxStr}${queueStr}${busyStr}${agentsStr} [id:${safeSessionId}]${safePurpose ? ` — ${safePurpose}` : ""}`;
 				}).join("\n");
 
 			return {
@@ -4658,7 +4791,7 @@ Do not respond to this message.`;
 			};
 		},
 		renderCall(args, theme) {
-			const proj = (args as any).project;
+			const proj = typeof (args as any)?.project === "string" ? sanitizePeerText((args as any).project, 120) : "";
 			const filter = proj ? ` ${proj}` : "";
 			return new Text(
 				theme.fg("toolTitle", theme.bold("coms_list")) + theme.fg("dim", filter),
@@ -4668,15 +4801,20 @@ Do not respond to this message.`;
 		renderResult(result, options, theme) {
 			const details = result.details as any;
 			const agents: any[] = details?.agents ?? [];
+			const showProject = details?.project === "*" || agents.some((a) => a.project && a.project !== (identity?.project ?? "default"));
 			const busyCount = agents.filter((a) => isPeerBusy(a)).length;
 			const header = theme.fg("accent", `📡 ${agents.length} peer(s)${busyCount > 0 ? ` (${busyCount} busy)` : ""}`);
 			const rows = agents.map((a) => {
 				const dot = a.alive ? theme.fg("success", "●") : theme.fg("error", "✗");
+				const safeName = sanitizePeerText(a.name, 80);
+				const safeProj = a.project ? sanitizePeerText(a.project, 120) : "";
+				const safeModel = sanitizePeerText(a.model, 80);
+				const projPart = showProject && safeProj ? ` ${theme.fg("dim", `[${safeProj}]`)}` : "";
 				const pct = a.context_used_pct != null ? `${a.context_used_pct}%` : "?%";
 				const busy = isPeerBusy(a) ? ` ${theme.fg("warning", "⚙busy")}` : "";
 				const agentsCount = typeof a.workload?.agents === "number" && a.workload.agents > 0 ? a.workload.agents : 0;
 				const agentsPart = agentsCount > 0 ? ` ${theme.fg("accent", `⏳${agentsCount}`)}` : "";
-				return `${dot} ${theme.fg("accent", a.name)} ${theme.fg("dim", a.model)} ${theme.fg("warning", pct)}${busy}${agentsPart}`;
+				return `${dot} ${theme.fg("accent", safeName)}${projPart} ${theme.fg("dim", safeModel)} ${theme.fg("warning", pct)}${busy}${agentsPart}`;
 			}).join("\n");
 			if (options.expanded) {
 				return new Text(agents.length === 0 ? header : header + "\n" + rows, 0, 0);
@@ -4704,7 +4842,7 @@ Do not respond to this message.`;
 			"- `priority=true`: jump peer's queued backlog for urgent messages.\n\n" +
 			"⚠️ DO NOT call this to REPLY to a `[from <peer>]` inbound — your final assistant text auto-sends as the reply.",
 		parameters: Type.Object({
-			target: Type.String({ description: "Peer name (this project) or session_id (global)." }),
+			target: Type.String({ description: "Peer name (this project preferred; falls back across projects) or session_id (global)." }),
 			prompt: Type.String({ description: "Prompt to send." }),
 			conversation_id: Type.Optional(Type.String()),
 			response_schema: Type.Optional(Type.Any({ description: "Optional JSON Schema for expected reply." })),
