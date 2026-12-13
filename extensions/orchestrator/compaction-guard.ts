@@ -663,7 +663,7 @@ export function guardCompactionMessages(
 ): CompactionTargetGuardResult {
   const safeBudget = Math.max(0, Math.floor(budgetTokens));
   const beforeTokens = estimateSerializedConversationTokens(messages);
-  if (messages.length === 0 || beforeTokens <= safeBudget || safeBudget < MIN_GUARD_CONVERSATION_TOKENS) {
+  if (messages.length === 0 || beforeTokens <= safeBudget) {
     return {
       trimmed: false,
       stage: 0,
@@ -677,17 +677,31 @@ export function guardCompactionMessages(
   }
 
   // Stage 1: mechanical elision of bulky toolResult / toolCall / thinking / bashExecution.
+  // Stage 1 never drops messages, so it runs safely even when overhead leaves a budget below
+  // `MIN_GUARD_CONVERSATION_TOKENS` (reducing payload size without risking an empty array).
   const stage1 = runStage1Elision(messages);
   const afterStage1Tokens = estimateSerializedConversationTokens(stage1.messages);
-  if (afterStage1Tokens <= safeBudget) {
-    messages.splice(0, messages.length, ...stage1.messages);
+  if (afterStage1Tokens <= safeBudget || safeBudget < MIN_GUARD_CONVERSATION_TOKENS) {
+    if (stage1.elidedBlocks > 0) {
+      messages.splice(0, messages.length, ...stage1.messages);
+      return {
+        trimmed: true,
+        stage: 1,
+        beforeTokens,
+        afterTokens: afterStage1Tokens,
+        budgetTokens: safeBudget,
+        elidedBlocks: stage1.elidedBlocks,
+        cappedBlocks: 0,
+        trimmedMessages: 0,
+      };
+    }
     return {
-      trimmed: true,
-      stage: 1,
+      trimmed: false,
+      stage: 0,
       beforeTokens,
-      afterTokens: afterStage1Tokens,
+      afterTokens: beforeTokens,
       budgetTokens: safeBudget,
-      elidedBlocks: stage1.elidedBlocks,
+      elidedBlocks: 0,
       cappedBlocks: 0,
       trimmedMessages: 0,
     };
@@ -889,6 +903,70 @@ export function guardCompactionMessages(
   };
 }
 
+function logTargetGuardOutcome(params: {
+  log: Logger;
+  reason?: string;
+  target: "messagesToSummarize" | "turnPrefixMessages";
+  contextWindow: number;
+  budget: CompactionBudgetBreakdown;
+  result: CompactionTargetGuardResult;
+  messageCount: number;
+  previousSummaryTrimmed: boolean;
+}): void {
+  const { log, reason, target, contextWindow, budget, result, messageCount, previousSummaryTrimmed } = params;
+
+  if (result.trimmed) {
+    log.info("compaction_guard_trimmed", {
+      reason,
+      target,
+      stage: result.stage,
+      beforeTokens: result.beforeTokens,
+      afterTokens: result.afterTokens,
+      budgetTokens: result.budgetTokens,
+      contextWindow,
+      elidedBlocks: result.elidedBlocks,
+      cappedBlocks: result.cappedBlocks,
+      trimmedMessages: result.trimmedMessages,
+      previousSummaryTrimmed,
+    });
+  }
+
+  if (result.afterTokens <= result.budgetTokens) {
+    if (!result.trimmed && messageCount > 0) {
+      log.debug("compaction_guard_within_budget", {
+        reason,
+        target,
+        estimatedTokens: result.beforeTokens,
+        budgetTokens: result.budgetTokens,
+        contextWindow,
+      });
+    }
+    return;
+  }
+
+  // Still over budget because fixed prompt + customInstructions left fewer than
+  // `MIN_GUARD_CONVERSATION_TOKENS`: `session_before_compact` cannot mutate caller
+  // `customInstructions` and must never empty a non-empty message array.
+  const action = result.trimmed ? "stage1_only" : "pass_through";
+  log.warn("compaction_guard_budget_exhausted_by_overhead", {
+    reason,
+    target,
+    contextWindow,
+    maxPromptTokens: budget.maxPromptTokens,
+    overheadTokens: budget.overheadTokens,
+    conversationBudgetTokens: budget.conversationBudgetTokens,
+    action,
+  });
+  log.debug("compaction_guard_skipped_budget_exhausted", {
+    reason,
+    target,
+    estimatedTokens: result.afterTokens,
+    budgetTokens: result.budgetTokens,
+    contextWindow,
+    action,
+  });
+}
+
 /**
  * Guard a Pi `CompactionPreparation` object in-place before Pi passes it to `compact()`.
  * Handles both `messagesToSummarize` and split-turn `turnPrefixMessages` independently.
@@ -965,57 +1043,17 @@ export function guardCompactionPreparation(
       fixedOverheadChars + previousSummaryLen,
       budgetRatio,
     );
-    const budgetExhausted = budget.conversationBudgetTokens < MIN_GUARD_CONVERSATION_TOKENS;
-    if (budgetExhausted) {
-      // Explicit pass-through: `session_before_compact` cannot mutate caller `customInstructions`
-      // and must never empty a non-empty message array (emptying `messagesToSummarize` on a split
-      // turn causes Pi to skip history summarization). Leave messages untouched and log diagnostics.
-      log.warn("compaction_guard_budget_exhausted_by_overhead", {
-        reason: opts.reason,
-        target: "messagesToSummarize",
-        contextWindow,
-        maxPromptTokens: budget.maxPromptTokens,
-        overheadTokens: budget.overheadTokens,
-        conversationBudgetTokens: budget.conversationBudgetTokens,
-        action: "pass_through",
-      });
-    }
     messagesResult = guardCompactionMessages(preparation.messagesToSummarize, budget.conversationBudgetTokens);
-    if (budgetExhausted) {
-      log.debug("compaction_guard_skipped_budget_exhausted", {
-        reason: opts.reason,
-        target: "messagesToSummarize",
-        estimatedTokens: messagesResult.beforeTokens,
-        budgetTokens: messagesResult.budgetTokens,
-        contextWindow,
-        action: "pass_through",
-      });
-    } else if (messagesResult.trimmed) {
-      log.info("compaction_guard_trimmed", {
-        reason: opts.reason,
-        target: "messagesToSummarize",
-        stage: messagesResult.stage,
-        beforeTokens: messagesResult.beforeTokens,
-        afterTokens: messagesResult.afterTokens,
-        budgetTokens: messagesResult.budgetTokens,
-        contextWindow,
-        elidedBlocks: messagesResult.elidedBlocks,
-        cappedBlocks: messagesResult.cappedBlocks,
-        trimmedMessages: messagesResult.trimmedMessages,
-        previousSummaryTrimmed,
-      });
-    } else if (
-      preparation.messagesToSummarize.length > 0 &&
-      messagesResult.beforeTokens <= messagesResult.budgetTokens
-    ) {
-      log.debug("compaction_guard_within_budget", {
-        reason: opts.reason,
-        target: "messagesToSummarize",
-        estimatedTokens: messagesResult.beforeTokens,
-        budgetTokens: messagesResult.budgetTokens,
-        contextWindow,
-      });
-    }
+    logTargetGuardOutcome({
+      log,
+      reason: opts.reason,
+      target: "messagesToSummarize",
+      contextWindow,
+      budget,
+      result: messagesResult,
+      messageCount: preparation.messagesToSummarize.length,
+      previousSummaryTrimmed,
+    });
   }
 
   let turnPrefixResult: CompactionTargetGuardResult | undefined;
@@ -1029,57 +1067,19 @@ export function guardCompactionPreparation(
       TURN_PREFIX_OVERHEAD_CHARS + customInstructionsLen,
       budgetRatio,
     );
-    const budgetExhausted = budget.conversationBudgetTokens < MIN_GUARD_CONVERSATION_TOKENS;
-    if (budgetExhausted) {
-      // Explicit pass-through when fixed prompt + customInstructions exhaust the prefix budget.
-      log.warn("compaction_guard_budget_exhausted_by_overhead", {
-        reason: opts.reason,
-        target: "turnPrefixMessages",
-        contextWindow,
-        maxPromptTokens: budget.maxPromptTokens,
-        overheadTokens: budget.overheadTokens,
-        conversationBudgetTokens: budget.conversationBudgetTokens,
-        action: "pass_through",
-      });
-    }
     turnPrefixResult = guardCompactionMessages(preparation.turnPrefixMessages, budget.conversationBudgetTokens, {
       preserveTurnOpeningMessage: true,
     });
-    if (budgetExhausted) {
-      log.debug("compaction_guard_skipped_budget_exhausted", {
-        reason: opts.reason,
-        target: "turnPrefixMessages",
-        estimatedTokens: turnPrefixResult.beforeTokens,
-        budgetTokens: turnPrefixResult.budgetTokens,
-        contextWindow,
-        action: "pass_through",
-      });
-    } else if (turnPrefixResult.trimmed) {
-      log.info("compaction_guard_trimmed", {
-        reason: opts.reason,
-        target: "turnPrefixMessages",
-        stage: turnPrefixResult.stage,
-        beforeTokens: turnPrefixResult.beforeTokens,
-        afterTokens: turnPrefixResult.afterTokens,
-        budgetTokens: turnPrefixResult.budgetTokens,
-        contextWindow,
-        elidedBlocks: turnPrefixResult.elidedBlocks,
-        cappedBlocks: turnPrefixResult.cappedBlocks,
-        trimmedMessages: turnPrefixResult.trimmedMessages,
-        previousSummaryTrimmed: false,
-      });
-    } else if (
-      preparation.turnPrefixMessages.length > 0 &&
-      turnPrefixResult.beforeTokens <= turnPrefixResult.budgetTokens
-    ) {
-      log.debug("compaction_guard_within_budget", {
-        reason: opts.reason,
-        target: "turnPrefixMessages",
-        estimatedTokens: turnPrefixResult.beforeTokens,
-        budgetTokens: turnPrefixResult.budgetTokens,
-        contextWindow,
-      });
-    }
+    logTargetGuardOutcome({
+      log,
+      reason: opts.reason,
+      target: "turnPrefixMessages",
+      contextWindow,
+      budget,
+      result: turnPrefixResult,
+      messageCount: preparation.turnPrefixMessages.length,
+      previousSummaryTrimmed,
+    });
   }
 
   return {
