@@ -529,11 +529,27 @@ describe("PiDash daemon state & loopback /api/* sessionCostUsd exposure (#1769)"
       assert.equal(matchA.sessionCostUsd, 1.5);
       assert.deepEqual(matchA.sessionUsageTotals, totalsA);
 
-      // 2. /api/status excludes subagentChild from activeCostUsd so subagent spend is never double-counted
+      // 2. /api/status excludes ephemeral subagentChild (no sessionFile — rolled up into parent)
+      // while including persisted subagentChild (non-empty sessionFile — skipped by parent recording)
       registerPidashSession(
         srv.piClients,
         { send() {} },
-        { sessionId: "s-sub", pid: 43, cwd, subagentChild: true, subagentAgent: "worker", parentSessionId: "s-a", sessionCostUsd: 0.99 },
+        { sessionId: "s-sub-ephemeral", pid: 43, cwd, subagentChild: true, subagentAgent: "worker", parentSessionId: "s-a", sessionCostUsd: 0.99 },
+        () => {},
+      );
+      registerPidashSession(
+        srv.piClients,
+        { send() {} },
+        {
+          sessionId: "s-sub-persisted",
+          pid: 45,
+          cwd,
+          subagentChild: true,
+          subagentAgent: "reviewer",
+          parentSessionId: "s-a",
+          sessionFile: path.join(cwd, "sub-persisted.jsonl"),
+          sessionCostUsd: 0.75,
+        },
         () => {},
       );
       registerPidashSession(
@@ -553,20 +569,20 @@ describe("PiDash daemon state & loopback /api/* sessionCostUsd exposure (#1769)"
         execVersionCmd: async () => null,
       });
 
-      // Loopback caller sees supervised peer cost, excludes subagentChild double-count: 1.5 + 2.25 + 5.0 = 8.75
+      // Loopback caller sees supervised peer + persisted subagent cost, excludes ephemeral subagent: 1.5 + 2.25 + 0.75 + 5.0 = 9.5
       const localRes = await invokeApi(router, `/api/status?cwd=${encodeURIComponent(cwd)}`);
       assert.equal(localRes.statusCode, 200);
-      assert.equal(localRes.body.sessions.activeCostUsd, 8.75);
+      assert.equal(localRes.body.sessions.activeCostUsd, 9.5);
       const localPeer = localRes.body.sessions.sessions.find((s: SessionInfo) => s.sessionId === "s-peer");
       assert.equal(localPeer.sessionCostUsd, 5.0);
 
-      // Remote caller on non-loopback bind must NOT see supervised peer spend or include it in activeCostUsd (1.5 + 2.25 = 3.75)
+      // Remote caller on non-loopback bind must NOT see supervised peer spend or include it in activeCostUsd (1.5 + 2.25 + 0.75 = 4.5)
       const remoteRes = await invokeApi(router, `/api/status?cwd=${encodeURIComponent(cwd)}`, {
         remoteAddress: "192.168.1.50",
         host: "192.168.1.10:19190",
       });
       assert.equal(remoteRes.statusCode, 200);
-      assert.equal(remoteRes.body.sessions.activeCostUsd, 3.75);
+      assert.equal(remoteRes.body.sessions.activeCostUsd, 4.5);
       const remotePeer = remoteRes.body.sessions.sessions.find((s: SessionInfo) => s.sessionId === "s-peer");
       assert.ok(remotePeer);
       assert.equal("sessionCostUsd" in remotePeer, false);

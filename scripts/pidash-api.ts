@@ -3114,15 +3114,22 @@ export function createPidashApiRouter(deps: PidashApiDeps) {
               active: activeSessions.length,
               afk: activeSessions.filter((s) => s.afkActive === true).length,
               subagents: activeSessions.filter((s) => s.subagentChild === true).length,
+              // Exclude only ephemeral (`--no-session`, empty `sessionFile`) subagent children whose
+              // spend is rolled up into the parent via `appendSessionUsage`. Persisted subagent
+              // children (`persistSession: true`, non-empty `sessionFile`) keep their own transcript
+              // and are skipped by parent usage recording, so they remain included here.
               activeCostUsd: activeSessions.reduce(
-                (sum, s) =>
-                  sum +
-                  (s.subagentChild !== true &&
-                  typeof s.sessionCostUsd === "number" &&
-                  Number.isFinite(s.sessionCostUsd) &&
-                  s.sessionCostUsd > 0
-                    ? s.sessionCostUsd
-                    : 0),
+                (sum, s) => {
+                  const isEphemeralSubagent =
+                    s.subagentChild === true && !(typeof s.sessionFile === "string" && s.sessionFile.trim().length > 0);
+                  if (isEphemeralSubagent) return sum;
+                  return (
+                    sum +
+                    (typeof s.sessionCostUsd === "number" && Number.isFinite(s.sessionCostUsd) && s.sessionCostUsd > 0
+                      ? s.sessionCostUsd
+                      : 0)
+                  );
+                },
                 0,
               ),
               sessions: allSessions,
