@@ -1919,10 +1919,121 @@ const SAFE_READ_BINARIES = new Set([
   "shasum", "diff", "cmp", "test", "[", "find",
 ]);
 
-/** `find` action flags that mutate files or spawn arbitrary commands (force fail-closed). */
+/** `find` action/traversal/file-list flags that mutate, follow symlinks, or read extra paths (force fail-closed). */
 const FIND_MUTATING_FLAGS = new Set([
   "-delete", "-exec", "-execdir", "-ok", "-okdir", "-fls", "-fprint", "-fprint0", "-fprintf",
+  "-follow", "-files0-from", "--files0-from",
 ]);
+
+/** Env vars that can hijack command lookup or runtime execution when prefixed on a command. */
+const EXEC_HIJACK_ENV_VARS = new Set([
+  "PATH", "LD_PRELOAD", "LD_LIBRARY_PATH", "DYLD_INSERT_LIBRARIES", "DYLD_LIBRARY_PATH",
+  "PYTHONPATH", "PYTHONSTARTUP", "NODE_OPTIONS", "BASH_ENV", "ENV", "ZDOTDIR",
+  "PERL5OPT", "PERL5LIB", "RUBYOPT", "RUBYLIB", "UV_PYTHON",
+]);
+
+const HAS_DOTDOT_SEGMENT_RE = /(?:^|[/\\])\.\.(?:$|[/\\])/;
+
+const TRUSTED_SYSTEM_BIN_DIRS = [
+  "/usr/bin",
+  "/bin",
+  "/usr/local/bin",
+  "/opt/homebrew/bin",
+  "/usr/sbin",
+  "/sbin",
+];
+
+/**
+ * Walk path components in POSIX kernel order so `symlink/..` resolves `symlink`
+ * before ascending `..` (unlike Node's lexical `path.resolve()`).
+ */
+function resolvePathThroughSymlinks(rawPath: string, baseCwd: string, homeDir: string): string {
+  // Expand leading `~` without `path.join()` because `path.join()` lexically collapses `..`
+  // before we can resolve symlinked ancestors in POSIX kernel order (#1780).
+  const normalized = normalizeToolPath(rawPath);
+  const expanded =
+    normalized === "~"
+      ? homeDir
+      : normalized.startsWith("~/") || normalized.startsWith("~\\")
+        ? `${homeDir.replace(/[/\\]+$/, "")}/${normalized.slice(2)}`
+        : normalized;
+  const rawParts = expanded.split(/[/\\]+/);
+  let cur = expanded.startsWith("/") || expanded.startsWith("\\") ? sep : resolve(baseCwd);
+  for (const part of rawParts) {
+    if (!part || part === ".") continue;
+    if (part === "..") {
+      try {
+        cur = realpathSync(cur);
+      } catch {
+        // Ancestor does not exist on disk; fall back to lexical parent.
+      }
+      cur = dirname(cur);
+      continue;
+    }
+    cur = join(cur, part);
+  }
+  return cur;
+}
+
+/** True if `rawTok` contains any unquoted, unescaped shell glob or brace metacharacter (`*`, `?`, `[`, `{`). */
+function hasUnquotedGlobChars(rawTok: string): boolean {
+  let quote: "'" | '"' | null = null;
+  for (let i = 0; i < rawTok.length; i++) {
+    const ch = rawTok[i]!;
+    if (quote === "'") {
+      if (ch === "'") quote = null;
+      continue;
+    }
+    if (quote === '"') {
+      if (ch === "\\" && i + 1 < rawTok.length) {
+        i++;
+        continue;
+      }
+      if (ch === '"') quote = null;
+      continue;
+    }
+    if (ch === "\\" && i + 1 < rawTok.length) {
+      i++;
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+      continue;
+    }
+    if (ch === "*" || ch === "?" || ch === "[" || (ch === "{" && rawTok[i - 1] !== "$")) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * True ONLY when `unqArgv0` is a bare command name (resolved from system PATH) or an
+ * absolute binary inside a standard system/toolchain bin dir outside `boundaryRoot`.
+ * Rejects workspace/relative executables like `./cat`, `./env`, `./python3`, or `/tmp/cat`.
+ */
+function isTrustedCommandInvocation(
+  unqArgv0: string,
+  boundaryRoot: string,
+  homeDir: string,
+  activeCwd: string,
+): boolean {
+  if (!unqArgv0) return false;
+  if (!unqArgv0.includes("/") && !unqArgv0.includes("\\")) return true;
+  const expanded = expandHomePath(unqArgv0, homeDir);
+  if (!expanded.startsWith("/")) return false;
+  const effective = HAS_DOTDOT_SEGMENT_RE.test(expanded)
+    ? resolvePathThroughSymlinks(expanded, activeCwd, homeDir)
+    : expanded;
+  const canon = resolveCanonicalPath(effective, activeCwd, homeDir);
+  if (isPathInsideFolder(canon, boundaryRoot)) return false;
+  const trustedDirs = [
+    ...TRUSTED_SYSTEM_BIN_DIRS,
+    resolveCanonicalPath(join(homeDir, ".local", "bin"), homeDir, homeDir),
+    resolveCanonicalPath(join(homeDir, ".cargo", "bin"), homeDir, homeDir),
+  ];
+  return trustedDirs.some((dir) => isPathInsideFolder(canon, dir));
+}
 
 /** Output/write/directory-changing flags whose target path MUST remain fail-closed (`readExecOnly: false`). */
 const WRITE_TARGET_FLAGS = new Set([
@@ -2045,12 +2156,12 @@ const UV_RUN_BOOL_FLAGS = new Set([
 ]);
 const UV_RUN_NON_PATH_VALUE_FLAGS = new Set([
   ...UV_GLOBAL_VALUE_FLAGS,
-  "-p", "--python", "--extra", "--no-extra", "--group", "--no-group", "--only-group",
+  "--extra", "--no-extra", "--group", "--no-group", "--only-group",
   "--package", "--python-platform", "--index", "--default-index", "-i", "--index-url",
   "--extra-index-url", "--index-strategy", "--keyring-provider", "-P", "--upgrade-package",
   "--upgrade-group", "--resolution", "--prerelease", "--link-mode", "--no-editable-package",
 ]);
-const UV_RUN_PATH_CHECK_VALUE_FLAGS = new Set(["-w", "--with", "-f", "--find-links"]);
+const UV_RUN_PATH_CHECK_VALUE_FLAGS = new Set(["-w", "--with", "-f", "--find-links", "-p", "--python"]);
 const UV_RUN_MUTATING_PATH_FLAGS = new Set([
   "--directory", "--project", "--with-editable", "--cache-dir", "--config-file",
   "--env-file", "--python-install-dir",
@@ -2322,32 +2433,44 @@ export function scanBashOutsideCwdTargets(
           isRedirect = true;
         } else if (!seenCommand) {
           // Leading env assignments (`FOO=bar cmd ...`) and wrapper binaries (`env`, `timeout`, `sudo`)
-          if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(rawTok)) {
+          const envAssign = /^([A-Za-z_][A-Za-z0-9_]*)=/.exec(rawTok);
+          if (envAssign) {
+            if (EXEC_HIJACK_ENV_VARS.has(envAssign[1]!)) {
+              cmdForceMutating = true;
+            }
             continue;
           }
           const unqArgv0 = stripOuterQuotes(rawTok);
           const base = unqArgv0.split("/").pop() ?? "";
-          if (SHELL_WRAPPERS.has(base)) {
+          const trustedCmd = isTrustedCommandInvocation(unqArgv0, boundaryRoot, homeDir, activeCwd);
+          if (trustedCmd && SHELL_WRAPPERS.has(base)) {
+            if (base === "sudo") cmdForceMutating = true;
             continue;
           }
           // Skip argv[0] itself (e.g. `/usr/bin/python3`, `~/.local/bin/uv`, `~/.pi/agent/skills/.../tool.sh`)
           seenCommand = true;
           cmdBase = base;
-          foreignExecStage = FOREIGN_EXEC_SPECS[base] ?? null;
-          // If argv[0] directly invokes an executable inside an installed skill root, mark
-          // `executesExternalScript` so non-write arguments referencing sibling skill files work
-          // while non-skill binaries like `/usr/bin/rm` remain strictly fail-closed.
+          foreignExecStage = trustedCmd ? (FOREIGN_EXEC_SPECS[base] ?? null) : null;
+          // Local/untrusted executables (e.g. `./cat`, `./env`, `./python3`, `/tmp/cat`) must NEVER
+          // inherit reader/runner readExecOnly exemptions based on basename alone (#1780).
           const expandedArgv0 = expandKnownVars(unqArgv0, vars, dynamicVars);
-          if (!DYNAMIC_EXPANSION_RE.test(expandedArgv0) && looksLikePathToken(expandedArgv0)) {
-            const resolvedArgv0 = resolve(activeCwd, expandHomePath(expandedArgv0, homeDir));
-            const canonArgv0 = resolveCanonicalPath(resolvedArgv0, activeCwd, homeDir);
-            if (
-              !isPathInsideFolder(canonArgv0, boundaryRoot) &&
-              isInstalledSkillPath(canonArgv0, env, homeDir, resolvedArgv0, activeCwd)
-            ) {
-              executesExternalScript = true;
-              seenScriptPositional = true;
-            }
+          const argv0IsInstalledSkill =
+            !DYNAMIC_EXPANSION_RE.test(expandedArgv0) &&
+            !HAS_DOTDOT_SEGMENT_RE.test(expandedArgv0) &&
+            looksLikePathToken(expandedArgv0) &&
+            (() => {
+              const resolvedArgv0 = resolve(activeCwd, expandHomePath(expandedArgv0, homeDir));
+              const canonArgv0 = resolveCanonicalPath(resolvedArgv0, activeCwd, homeDir);
+              return (
+                !isPathInsideFolder(canonArgv0, boundaryRoot) &&
+                isInstalledSkillPath(canonArgv0, env, homeDir, resolvedArgv0, activeCwd)
+              );
+            })();
+          if (argv0IsInstalledSkill) {
+            executesExternalScript = true;
+            seenScriptPositional = true;
+          } else if (!trustedCmd) {
+            cmdForceMutating = true;
           }
           continue;
         } else if (pendingArgs.length > 0) {
@@ -2618,25 +2741,60 @@ export function scanBashOutsideCwdTargets(
 
               if (isSearchMode) {
                 const isSafeSearchReader = SAFE_READ_BINARIES.has(cmdBase);
-                if (!endOfOptions && (unqTok === "-e" || unqTok === "--regexp")) {
+                // Fail closed on symlink-following or ripgrep preprocessor flags (`rg --pre`/`--pre-glob`/`-L`/`--follow`,
+                // `grep -R`/`--dereference-recursive`).
+                if (!endOfOptions && unqTok.startsWith("-")) {
+                  if (
+                    cmdBase === "rg" &&
+                    (unqTok === "--pre" ||
+                      unqTok.startsWith("--pre=") ||
+                      unqTok === "--pre-glob" ||
+                      unqTok.startsWith("--pre-glob=") ||
+                      unqTok === "-L" ||
+                      unqTok === "--follow" ||
+                      (/^-[a-zA-Z]+$/.test(unqTok) && unqTok.includes("L")))
+                  ) {
+                    cmdForceMutating = true;
+                    if (unqTok === "--pre" || unqTok === "--pre-glob") {
+                      pendingArgs.push(handlePathCheckNonPathValue);
+                      continue;
+                    }
+                    if (unqTok.startsWith("--pre=") || unqTok.startsWith("--pre-glob=")) {
+                      const outcome = handlePathCheckNonPathValue(rawTok.slice(rawTok.indexOf("=") + 1));
+                      if (outcome.kind === "skip") continue;
+                      candidate = outcome.value;
+                      candidateFromPathFlag = true;
+                      candidateReadExecOnly = false;
+                    } else {
+                      continue;
+                    }
+                  } else if (
+                    (cmdBase === "grep" || cmdBase === "egrep" || cmdBase === "fgrep") &&
+                    (unqTok === "-R" ||
+                      unqTok === "--dereference-recursive" ||
+                      (/^-[a-zA-Z]+$/.test(unqTok) && unqTok.includes("R")))
+                  ) {
+                    cmdForceMutating = true;
+                    continue;
+                  }
+                }
+                if (candidate !== null) {
+                  // Preprocessor path candidate already extracted above.
+                } else if (!endOfOptions && (unqTok === "-e" || unqTok === "--regexp")) {
                   seenSearchPattern = true;
                   pendingArgs.push("skip");
                   continue;
-                }
-                if (!endOfOptions && (/^-e./.test(unqTok) || unqTok.startsWith("--regexp="))) {
+                } else if (!endOfOptions && (/^-e./.test(unqTok) || unqTok.startsWith("--regexp="))) {
                   seenSearchPattern = true;
                   continue;
-                }
-                if (!endOfOptions && (unqTok === "-f" || unqTok === "--file")) {
+                } else if (!endOfOptions && (unqTok === "-f" || unqTok === "--file")) {
                   seenSearchPattern = true;
                   pendingArgs.push(isSafeSearchReader ? "read-exec-path" : "path");
                   continue;
-                }
-                if (!endOfOptions && SEARCH_NON_PATH_VALUE_FLAGS.has(unqTok)) {
+                } else if (!endOfOptions && SEARCH_NON_PATH_VALUE_FLAGS.has(unqTok)) {
                   pendingArgs.push("skip");
                   continue;
-                }
-                if (!endOfOptions && rawTok.startsWith("-")) {
+                } else if (!endOfOptions && rawTok.startsWith("-")) {
                   const eq = rawTok.indexOf("=");
                   if (eq === -1) continue;
                   const flagName = stripOuterQuotes(rawTok.slice(0, eq));
@@ -2888,11 +3046,72 @@ export function scanBashOutsideCwdTargets(
                     continue;
                   }
                 }
-                if (cmdBase === "find" && FIND_MUTATING_FLAGS.has(unqTok)) {
-                  cmdForceMutating = true;
-                  continue;
+                // `find` uses `-o`/`-or` as boolean OR (never `--output`), plus mutating/dereference/file-list actions.
+                if (cmdBase === "find") {
+                  if (unqTok === "-o" || unqTok === "-or") {
+                    continue;
+                  }
+                  if (unqTok.startsWith("-files0-from=") || unqTok.startsWith("--files0-from=")) {
+                    cmdForceMutating = true;
+                    candidate = rawTok.slice(rawTok.indexOf("=") + 1);
+                    candidateFromPathFlag = true;
+                    candidateReadExecOnly = false;
+                  } else if (
+                    FIND_MUTATING_FLAGS.has(unqTok) ||
+                    unqTok === "-L" ||
+                    unqTok === "-H" ||
+                    (/^-[a-zA-Z]+$/.test(unqTok) && /[LH]/.test(unqTok))
+                  ) {
+                    cmdForceMutating = true;
+                    continue;
+                  }
                 }
-                if (cmdBase === "dd" && /^(?:if|of)=.+$/.test(unqTok)) {
+                // Dereference & file-list flags on safe read utilities must fail closed (#1780).
+                if (candidate === null && !endOfOptions && unqTok.startsWith("-") && SAFE_READ_BINARIES.has(cmdBase)) {
+                  const isDereferenceFlag =
+                    (cmdBase === "ls" || cmdBase === "stat" || cmdBase === "file" || cmdBase === "diff") &&
+                    (unqTok === "-L" ||
+                      unqTok === "-H" ||
+                      unqTok === "--dereference" ||
+                      unqTok === "--dereference-command-line" ||
+                      unqTok === "--dereference-command-line-symlink-to-dir" ||
+                      unqTok === "--follow" ||
+                      (/^-[a-zA-Z]+$/.test(unqTok) && /[LH]/.test(unqTok)));
+                  const isRecursiveDiff =
+                    cmdBase === "diff" &&
+                    (unqTok === "-r" || unqTok === "--recursive" || (/^-[a-zA-Z]+$/.test(unqTok) && unqTok.includes("r")));
+                  const isFileListFlag =
+                    (cmdBase === "file" &&
+                      (unqTok === "-f" ||
+                        unqTok === "--files-from" ||
+                        unqTok.startsWith("--files-from=") ||
+                        (unqTok.startsWith("-f") && unqTok.length > 2) ||
+                        (/^-[a-zA-Z]+$/.test(unqTok) && unqTok.includes("f")))) ||
+                    (cmdBase === "wc" && (unqTok === "--files0-from" || unqTok.startsWith("--files0-from="))) ||
+                    ((cmdBase === "md5sum" || cmdBase === "sha256sum" || cmdBase === "shasum") &&
+                      (unqTok === "-c" || unqTok === "--check" || (/^-[a-zA-Z]+$/.test(unqTok) && unqTok.includes("c"))));
+                  if (isDereferenceFlag || isRecursiveDiff || isFileListFlag) {
+                    cmdForceMutating = true;
+                    if (unqTok === "-f" || unqTok === "--files-from" || unqTok === "--files0-from") {
+                      pendingArgs.push("path");
+                      continue;
+                    }
+                    if (unqTok.startsWith("--files-from=") || unqTok.startsWith("--files0-from=")) {
+                      candidate = rawTok.slice(rawTok.indexOf("=") + 1);
+                      candidateFromPathFlag = true;
+                      candidateReadExecOnly = false;
+                    } else if (cmdBase === "file" && unqTok.startsWith("-f") && unqTok.length > 2) {
+                      candidate = rawTok.startsWith("-f") ? rawTok.slice(2) : unqTok.slice(2);
+                      candidateFromPathFlag = true;
+                      candidateReadExecOnly = false;
+                    } else {
+                      continue;
+                    }
+                  }
+                }
+                if (candidate !== null) {
+                  // Candidate already extracted above with fail-closed `candidateReadExecOnly = false`.
+                } else if (cmdBase === "dd" && /^(?:if|of)=.+$/.test(unqTok)) {
                   candidate = rawTok.slice(rawTok.indexOf("=") + 1);
                   candidateFromPathFlag = true;
                   candidateReadExecOnly = false;
@@ -3026,7 +3245,17 @@ export function scanBashOutsideCwdTargets(
         continue;
       }
 
-      const resolvedPath = resolve(activeCwd, expandHomePath(varExpanded, homeDir));
+      const hasDotDot = HAS_DOTDOT_SEGMENT_RE.test(varExpanded);
+      const hasGlob = hasUnquotedGlobChars(candidate);
+      if (hasDotDot || hasGlob) {
+        // Parent `..` segments (which can escape across symlink ancestors) and unquoted
+        // shell wildcards (which can expand to escaping symlinks) never get readExecOnly (#1780).
+        candidateReadExecOnly = false;
+      }
+
+      const resolvedPath = hasDotDot
+        ? resolvePathThroughSymlinks(varExpanded, activeCwd, homeDir)
+        : resolve(activeCwd, expandHomePath(varExpanded, homeDir));
       const canon = resolveCanonicalPath(resolvedPath, activeCwd, homeDir);
       if (SAFE_DEV_PATH_RE.test(canon)) continue;
       if (isPathInsideFolder(canon, boundaryRoot)) continue;
@@ -3101,19 +3330,22 @@ function collectOutsideTargets(
   ) => {
     const clean = normalizeToolPath(rawPath);
     if (!clean) return;
-    const canon = resolveCanonicalPath(clean, cwd, homeDir);
+    const effectivePath = HAS_DOTDOT_SEGMENT_RE.test(clean)
+      ? resolvePathThroughSymlinks(clean, cwd, homeDir)
+      : clean;
+    const canon = resolveCanonicalPath(effectivePath, cwd, homeDir);
     if (isPathInsideFolder(canon, boundaryRoot)) return;
     const escapingSymlink = findEscapingSymlinkInCwd(clean, cwd, boundaryRoot, homeDir);
     if (isAllowedByOutsideAllowlists(canon, escapingSymlink, allowlists, cwd, boundaryRoot, homeDir)) return;
     if (
       readExemption === "pi-internal" &&
-      isReadOnlyPiInternalPath(canon, env, homeDir, clean, cwd, loadedSkillPins, onMatchedLoadedSkillPin)
+      isReadOnlyPiInternalPath(canon, env, homeDir, effectivePath, cwd, loadedSkillPins, onMatchedLoadedSkillPin)
     ) {
       return;
     }
     if (
       readExemption === "installed-skill" &&
-      isInstalledSkillPath(canon, env, homeDir, clean, cwd)
+      isInstalledSkillPath(canon, env, homeDir, effectivePath, cwd)
     ) {
       log.debug("cwd_boundary_installed_skill_read_exec_allowed", {
         tool: toolName,

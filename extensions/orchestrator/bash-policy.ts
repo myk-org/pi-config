@@ -1724,12 +1724,14 @@ export function unquotedSegments(
   // The index of the first segment in the current `&&`/`||` chain. A trailing
   // `&` backgrounds the whole chain, not just the command beside it.
   let chainStart = 0;
+  let prevUnescapedChar: string | null = null;
   const chainLen = () => segments.length;
   for (let i = 0; i < command.length; i++) {
     const ch = command[i];
     if (quote) {
       if (doubleQuoteEscapes && quote === '"' && ch === "\\" && i + 1 < command.length) {
         i++;
+        prevUnescapedChar = null;
         continue;
       }
       if (ch === quote) quote = null;
@@ -1737,16 +1739,20 @@ export function unquotedSegments(
       // An unterminated quote is not recovered from here either — bash reports
       // one and runs nothing, and the caller fails closed when no directory
       // can be resolved.
+      prevUnescapedChar = null;
       continue;
     }
     if (backslashEscapes && ch === "\\" && command[i + 1]) {
       // An escaped character is part of a word: `weird\&name` is one directory
-      // name, not a name followed by a background operator.
+      // name, not a name followed by a background operator. Clear `prevUnescapedChar`
+      // so an escaped `\>` before `|` cannot suppress the pipeline boundary.
       i++;
+      prevUnescapedChar = null;
       continue;
     }
     if (ch === "'" || ch === '"') {
       quote = ch;
+      prevUnescapedChar = null;
       continue;
     }
     // A separator is a single "&&", "||", ";", "|", or newline; "(" and ")"
@@ -1759,6 +1765,7 @@ export function unquotedSegments(
       conditional = true;
       i++;
       start = i + 1;
+      prevUnescapedChar = null;
     } else if (ch === "\n") {
       // An unterminated quote cannot survive a line break in practice; drop the
       // state so one stray apostrophe cannot blind the directory parser for the
@@ -1771,14 +1778,19 @@ export function unquotedSegments(
       conditional = false;
       start = i + 1;
       chainStart = chainLen();
+      prevUnescapedChar = null;
     } else if (ch === ";") {
       push(i, start, conditional);
       conditional = false;
       start = i + 1;
       chainStart = chainLen();
+      prevUnescapedChar = null;
     } else if (ch === "|") {
-      // `>|` is the noclobber overwrite redirection operator, not a pipeline pipe.
-      if (command[i - 1] === ">") continue;
+      // Unescaped `>|` is the noclobber overwrite redirection operator, not a pipeline pipe.
+      if (prevUnescapedChar === ">") {
+        prevUnescapedChar = ch;
+        continue;
+      }
       // Every pipeline component runs in a subshell of its own, so a directory
       // change on the left of the pipe does not reach the right. Marking it
       // backgrounded is exactly the same rule as a trailing ampersand.
@@ -1786,13 +1798,17 @@ export function unquotedSegments(
       conditional = false;
       start = i + 1;
       chainStart = chainLen();
+      prevUnescapedChar = null;
     } else if (ch === "&") {
-      // `2>&1`, `>&2`, `<&3`, `&>`, and `&>>` are redirections, not background `&`.
+      // Unescaped `2>&1`, `>&2`, `<&3`, `&>`, and `&>>` are redirections, not background `&`.
       const redirect =
-        command[i - 1] === ">" ||
-        command[i - 1] === "<" ||
-        (command[i + 1] === ">" && command[i - 1] !== "&");
-      if (redirect) continue;
+        prevUnescapedChar === ">" ||
+        prevUnescapedChar === "<" ||
+        (command[i + 1] === ">" && prevUnescapedChar !== "&");
+      if (redirect) {
+        prevUnescapedChar = ch;
+        continue;
+      }
       const isDouble = command[i + 1] === "&";
       push(i, start, conditional, !isDouble);
       if (!isDouble) {
@@ -1801,8 +1817,10 @@ export function unquotedSegments(
       conditional = false;
       start = i + 1;
       chainStart = chainLen();
+      prevUnescapedChar = null;
     } else if (ch === "(") {
       depth++;
+      prevUnescapedChar = null;
     } else if (ch === ")") {
       if (depth > 0) {
         // The closing paren ends the segment it belongs to; only what follows
@@ -1812,6 +1830,9 @@ export function unquotedSegments(
         start = i + 1;
         conditional = false;
       }
+      prevUnescapedChar = null;
+    } else {
+      prevUnescapedChar = ch;
     }
   }
   push(command.length, start, conditional);

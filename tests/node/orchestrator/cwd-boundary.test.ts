@@ -2088,4 +2088,164 @@ describe("installed skill read/execute-only exemption (#1780)", () => {
       true,
     );
   });
+
+  it("blocks parent traversal across a symlinked skill directory into its external parent", async () => {
+    const { dir, home, repo, env, runBash } = setupSkillFixture();
+    writeFileSync(join(dir, "external", "secret.txt"), "external-secret\n");
+    assert.equal((await runBash("cat ~/.agents/skills/rex-skill/../secret.txt"))?.block, true);
+    assert.equal(
+      (
+        await evaluateCwdBoundaryAccess({
+          toolName: "read",
+          input: { path: "~/.agents/skills/rex-skill/../secret.txt" },
+          cwd: repo,
+          mode: "deny",
+          homeDir: home,
+          env,
+        })
+      )?.block,
+      true,
+    );
+  });
+
+  it("blocks symlink-dereferencing recursive search flags on installed skill roots", async () => {
+    const { runBash } = setupSkillFixture();
+    const cmds = [
+      "find -L ~/.agents/skills/rex-skill -type f",
+      "find -H ~/.agents/skills/rex-skill -type f",
+      "find ~/.agents/skills/rex-skill -follow",
+      "grep -R ok ~/.agents/skills/rex-skill",
+      "grep --dereference-recursive ok ~/.agents/skills/rex-skill",
+      "rg --follow ok ~/.agents/skills/rex-skill",
+      "rg -L ok ~/.agents/skills/rex-skill",
+      "ls -L ~/.agents/skills/rex-skill",
+      "stat -L ~/.agents/skills/rex-skill/escape.py",
+      "diff -r ~/.agents/skills/rex-skill .",
+    ];
+    for (const cmd of cmds) {
+      assert.equal((await runBash(cmd))?.block, true, `expected block for dereference flag: ${cmd}`);
+    }
+  });
+
+  it("fails closed on wildcard or brace operands targeting installed skill roots", async () => {
+    const { runBash } = setupSkillFixture();
+    const cmds = [
+      "cat ~/.agents/skills/rex-skill/*",
+      "cat ~/.agents/skills/rex-skill/escape.p?",
+      "cat ~/.agents/skills/rex-skill/[e]scape.py",
+      "cat ~/.agents/skills/rex-skill/{SKILL.md,escape.py}",
+    ];
+    for (const cmd of cmds) {
+      assert.equal((await runBash(cmd))?.block, true, `expected block for glob operand: ${cmd}`);
+    }
+  });
+
+  it("blocks escaped redirect lookalikes hiding a piped outside command", async () => {
+    const { runBash } = setupSkillFixture();
+    assert.equal((await runBash("echo \\>| cat /etc/hosts"))?.block, true);
+    assert.equal((await runBash("echo \\<& cat /etc/hosts"))?.block, true);
+    assert.equal((await runBash("echo \\>& cat /etc/hosts"))?.block, true);
+  });
+
+  it("blocks uv run --python or -p pointing to an outside interpreter path", async () => {
+    const { runBash } = setupSkillFixture();
+    assert.equal(
+      (await runBash("uv run --python /tmp/evil-python ~/.pi/agent/skills/gh-issues/gh-issues.py"))?.block,
+      true,
+    );
+    assert.equal(
+      (await runBash("uv run --python=/tmp/evil-python ~/.pi/agent/skills/gh-issues/gh-issues.py"))?.block,
+      true,
+    );
+    assert.equal(
+      (await runBash("uv run -p /tmp/evil-python ~/.pi/agent/skills/gh-issues/gh-issues.py"))?.block,
+      true,
+    );
+    assert.equal(
+      await runBash("uv run --python 3.12 ~/.pi/agent/skills/gh-issues/gh-issues.py"),
+      undefined,
+    );
+  });
+
+  it("blocks find -o followed by a file-writing action targeting installed skill files", async () => {
+    const { runBash } = setupSkillFixture();
+    assert.equal(
+      (await runBash("find ~/.pi/agent/skills/gh-issues -false -o -fprint ~/.pi/agent/skills/gh-issues/SKILL.md"))?.block,
+      true,
+    );
+    assert.equal(
+      (await runBash("find ~/.pi/agent/skills/gh-issues -false -or -delete"))?.block,
+      true,
+    );
+  });
+
+  it("blocks workspace executables or PATH overrides spoofing trusted reader basenames", async () => {
+    const { runBash } = setupSkillFixture();
+    const cmds = [
+      "./cat ~/.pi/agent/skills/gh-issues/SKILL.md",
+      "./python3 ~/.pi/agent/skills/gh-issues/gh-issues.py",
+      "./env cat ~/.pi/agent/skills/gh-issues/SKILL.md",
+      "/tmp/cat ~/.pi/agent/skills/gh-issues/SKILL.md",
+      "PATH=.:$PATH cat ~/.pi/agent/skills/gh-issues/SKILL.md",
+      "env PATH=. cat ~/.pi/agent/skills/gh-issues/SKILL.md",
+    ];
+    for (const cmd of cmds) {
+      assert.equal((await runBash(cmd))?.block, true, `expected block for spoofed command: ${cmd}`);
+    }
+  });
+
+  it("blocks ripgrep --pre or --pre-glob preprocessor flags on installed skill roots", async () => {
+    const { runBash } = setupSkillFixture();
+    assert.equal((await runBash("rg --pre ./local.py ok ~/.pi/agent/skills/gh-issues"))?.block, true);
+    assert.equal((await runBash("rg --pre=./local.py ok ~/.pi/agent/skills/gh-issues"))?.block, true);
+    assert.equal((await runBash("rg --pre-glob '*.md' ok ~/.pi/agent/skills/gh-issues"))?.block, true);
+  });
+
+  it("fails closed on unknown commands targeting installed skill paths", async () => {
+    const { runBash } = setupSkillFixture();
+    assert.equal((await runBash("some-tool ~/.pi/agent/skills/gh-issues/SKILL.md"))?.block, true);
+    assert.equal((await runBash("custom-cli --input ~/.pi/agent/skills/gh-issues/config.json"))?.block, true);
+  });
+
+  it("blocks file-list reader flags that can redirect inspection outside installed skill roots", async () => {
+    const { runBash } = setupSkillFixture();
+    const cmds = [
+      "find -files0-from ~/.pi/agent/skills/gh-issues/SKILL.md",
+      "find -files0-from=~/.pi/agent/skills/gh-issues/SKILL.md",
+      "file -f ~/.pi/agent/skills/gh-issues/SKILL.md",
+      "file --files-from=~/.pi/agent/skills/gh-issues/SKILL.md",
+      "wc --files0-from=~/.pi/agent/skills/gh-issues/SKILL.md",
+      "sha256sum -c ~/.pi/agent/skills/gh-issues/SKILL.md",
+      "md5sum --check ~/.pi/agent/skills/gh-issues/SKILL.md",
+    ];
+    for (const cmd of cmds) {
+      assert.equal((await runBash(cmd))?.block, true, `expected block for file-list flag: ${cmd}`);
+    }
+  });
+
+  it("logs cwd_boundary_installed_skill_read_exec_allowed at debug level when exempting skill access", async () => {
+    const { home, repo, env, ghSkillDir } = setupSkillFixture();
+    const debugCalls: Array<{ event: string; fields?: Record<string, unknown> }> = [];
+    const spyLog = {
+      debug: (event: string, fields?: Record<string, unknown>) => debugCalls.push({ event, fields }),
+      info: () => {},
+      warn: () => {},
+      error: () => {},
+    } as unknown as Parameters<typeof evaluateCwdBoundaryAccess>[0]["log"];
+
+    const res = await evaluateCwdBoundaryAccess({
+      toolName: "bash",
+      input: { command: "uv run ~/.pi/agent/skills/gh-issues/gh-issues.py" },
+      cwd: repo,
+      mode: "deny",
+      homeDir: home,
+      env,
+      log: spyLog,
+    });
+    assert.equal(res, undefined);
+    const match = debugCalls.find((c) => c.event === "cwd_boundary_installed_skill_read_exec_allowed");
+    assert.ok(match, "expected cwd_boundary_installed_skill_read_exec_allowed debug log");
+    assert.equal(match.fields?.tool, "bash");
+    assert.equal(match.fields?.target, join(ghSkillDir, "gh-issues.py"));
+  });
 });
