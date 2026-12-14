@@ -51,6 +51,12 @@ import {
 import { createLogger } from "../shared/logger.js";
 import { extractToolContentText } from "../shared/pidash-transcript-reducer.js";
 import {
+  hasAnySessionUsage,
+  scanSessionUsage,
+  sessionUsageTotalsEqual,
+  type SessionUsageTotals,
+} from "../shared/session-usage.js";
+import {
   markHumanRelayedImagePrompt,
   markHumanRelayedPrompt,
   resolveBridgeSessionKey,
@@ -344,6 +350,16 @@ export function replaySessionHistory(wsClient: any, ctx: any, pushBuffered: (ev:
       historyCount++;
     }
     if (historyCount > 0) log.debug(`loaded ${historyCount} entries from session history`);
+    const { usageTotals } = scanSessionUsage(entries);
+    if (hasAnySessionUsage(usageTotals)) {
+      try {
+        wsClient.send(JSON.stringify({
+          type: "update_info",
+          sessionCostUsd: usageTotals.cost,
+          sessionUsageTotals: usageTotals,
+        }));
+      } catch {}
+    }
   } catch (e: any) {
     log.debug(`session history load error: ${e.message}`);
   }
@@ -902,7 +918,88 @@ export function registerPidash(
   let gitStatusScanSeq = 0;
   let sessionEpoch = 0;
   let lastSessionFile = "";
+  let lastSessionUsageTotals: SessionUsageTotals | null = null;
+  let lastUsageCacheKey: {
+    sessionId: string | undefined;
+    leafId: string | null | undefined;
+    entryCount: number | undefined;
+  } | null = null;
   const commandHandlerRegistry = new Map<string, (args: string, ctx: any) => Promise<void> | void>();
+
+  function getUsageCacheKey(sm: any): {
+    sessionId: string | undefined;
+    leafId: string | null | undefined;
+    entryCount: number | undefined;
+  } {
+    return {
+      sessionId: sm?.getSessionId?.(),
+      leafId: sm?.getLeafId?.(),
+      entryCount: typeof sm?.getEntryCount === "function" ? sm.getEntryCount() : undefined,
+    };
+  }
+
+  function readSessionUsage(ctx: any): {
+    sessionCostUsd: number;
+    sessionUsageTotals: SessionUsageTotals;
+    cacheKey: {
+      sessionId: string | undefined;
+      leafId: string | null | undefined;
+      entryCount: number | undefined;
+    };
+  } {
+    const sm = ctx?.sessionManager;
+    const cacheKey = getUsageCacheKey(sm);
+    const entries = sm?.getEntries?.() || [];
+    const { usageTotals } = scanSessionUsage(entries);
+    return {
+      sessionCostUsd: usageTotals.cost,
+      sessionUsageTotals: usageTotals,
+      cacheKey,
+    };
+  }
+
+  function publishSessionUsage(
+    ctx: any,
+    usageOpts: { reason?: string } = {},
+  ): void {
+    if (client.shuttingDown || !client.connected || !ctx) return;
+    try {
+      const sm = ctx.sessionManager;
+      const nextKey = getUsageCacheKey(sm);
+      if (
+        lastUsageCacheKey !== null &&
+        lastSessionUsageTotals !== null &&
+        nextKey.entryCount !== undefined &&
+        lastUsageCacheKey.entryCount === nextKey.entryCount &&
+        lastUsageCacheKey.sessionId === nextKey.sessionId &&
+        lastUsageCacheKey.leafId === nextKey.leafId
+      ) {
+        return;
+      }
+      const { sessionCostUsd, sessionUsageTotals, cacheKey } = readSessionUsage(ctx);
+      lastUsageCacheKey = cacheKey;
+      if (sessionUsageTotalsEqual(lastSessionUsageTotals, sessionUsageTotals)) return;
+      lastSessionUsageTotals = sessionUsageTotals;
+      log.debug("session_usage_updated", {
+        reason: usageOpts.reason ?? "update",
+        sessionCostUsd,
+        input: sessionUsageTotals.input,
+        output: sessionUsageTotals.output,
+        cacheRead: sessionUsageTotals.cacheRead,
+        cacheWrite: sessionUsageTotals.cacheWrite,
+      });
+      client.send({
+        type: "update_info",
+        sessionCostUsd,
+        sessionUsageTotals,
+      });
+    } catch (e: any) {
+      log.warn("session_usage_scan_failed", {
+        reason: usageOpts.reason ?? "update",
+        error: e?.message || String(e),
+      });
+    }
+  }
 
   function publishWorktreeSummary(summary: WorktreeSummary, expectedEpoch?: number): void {
     if (client.shuttingDown || !client.connected) return;
@@ -947,6 +1044,10 @@ export function registerPidash(
     trailTokenSavings = data.tokenSavings;
     log.debug("trail_savings_received", { tokenSavings: trailTokenSavings });
     client.send({ type: "update_info", trailTokenSavings });
+  });
+
+  pi.events.on("pidash:usage-recorded", () => {
+    publishSessionUsage(client.lastCtx, { reason: "usage_recorded" });
   });
 
   pi.events.on("pidash:afk-state", (data: any) => {
@@ -1759,6 +1860,9 @@ export function registerPidash(
           : undefined;
       const currentSessionFile = ctx.sessionManager?.getSessionFile?.() || ctx.sessionFile || "";
       lastSessionFile = currentSessionFile;
+      const initialUsage = readSessionUsage(ctx);
+      lastSessionUsageTotals = initialUsage.sessionUsageTotals;
+      lastUsageCacheKey = initialUsage.cacheKey;
       const reg = JSON.stringify({
         type: "register",
         pid: process.pid,
@@ -1802,6 +1906,8 @@ export function registerPidash(
         ...(projectRoot ? { projectRoot } : {}),
         ...(projectSlug ? { projectSlug } : {}),
         trailTokenSavings,
+        sessionCostUsd: initialUsage.sessionCostUsd,
+        sessionUsageTotals: initialUsage.sessionUsageTotals,
         afkActive,
         ...(afkActive && afkReason ? { afkReason } : {}),
         ...(afkActive && afkActivatedAt !== undefined ? { afkActivatedAt } : {}),
@@ -1844,6 +1950,8 @@ export function registerPidash(
       lastWorktreeSummary = null;
       lastWorktreeDirtyScanAt = 0;
       lastStatusPollAt = 0;
+      lastSessionUsageTotals = null;
+      lastUsageCacheKey = null;
       gitStatusScanSeq++;
     },
 
@@ -2030,13 +2138,22 @@ export function registerPidash(
       client.send({ type: "update_info", ...pidashModelInfo(event.model) });
     });
 
-    // Sync thinking level on every turn
-    pi.on("turn_end", () => {
+    // Sync thinking level and cumulative session cost on every turn
+    pi.on("turn_end", (_event: any, ctx: any) => {
       if (client.shuttingDown || !client.connected) return;
       try {
         const level = (pi as any).getThinkingLevel?.();
         if (level) client.send({ type: "update_info", thinkingLevel: level });
       } catch {}
+      publishSessionUsage(ctx ?? client.lastCtx, { reason: "turn_end" });
+    });
+
+    pi.on("agent_end", (_event: any, ctx: any) => {
+      publishSessionUsage(ctx ?? client.lastCtx, { reason: "agent_end" });
+    });
+
+    pi.on("session_compact", (_event: any, ctx: any) => {
+      publishSessionUsage(ctx ?? client.lastCtx, { reason: "session_compact" });
     });
 
     // Track diff viewer port
@@ -2216,6 +2333,7 @@ export function registerPidash(
         return;
       }
       if (!canConnectCtx(ctx)) return;
+      publishSessionUsage(ctx, { reason: "periodic" });
       const now = Date.now();
       const policy = getPeriodicStatusPolicy(ctx, registrationEnv, {
         tuiIntervalMs: periodicStatusTickMs,
@@ -2332,6 +2450,9 @@ export function registerPidash(
       });
       const nextSessionFile = switchCtx.sessionManager?.getSessionFile?.() || switchCtx.sessionFile || "";
       lastSessionFile = nextSessionFile;
+      const switchUsage = readSessionUsage(switchCtx);
+      lastSessionUsageTotals = switchUsage.sessionUsageTotals;
+      lastUsageCacheKey = switchUsage.cacheKey;
       statuspagePort = null;
       statuspageSlug = null;
       client.send({
@@ -2351,6 +2472,8 @@ export function registerPidash(
         statuspagePort: null,
         statuspageSlug: null,
         trailTokenSavings,
+        sessionCostUsd: switchUsage.sessionCostUsd,
+        sessionUsageTotals: switchUsage.sessionUsageTotals,
         afkActive,
         afkReason: afkReason ?? null,
         afkActivatedAt: afkActivatedAt ?? null,
@@ -2468,6 +2591,7 @@ export function registerPidash(
         oldLeafId: event?.oldLeafId ?? null,
         timestamp: Date.now(),
       });
+      publishSessionUsage(ctx ?? client.lastCtx, { reason: "session_tree" });
     }
   });
 
