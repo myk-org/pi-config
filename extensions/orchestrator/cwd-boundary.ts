@@ -44,6 +44,7 @@ import {
 } from "./bash-policy.js";
 import {
   getCachedSettingsLayers,
+  getSettingsPath,
   type OutsideCwdAccessMode,
   resolveEffectiveOutsideCwdAccess,
   updateSettingsTransaction,
@@ -245,9 +246,12 @@ export function addOutsideCwdAllowlistEntry(
     if (current.includes(trimmed)) {
       return { ok: true, scope };
     }
-    const res = updateSettingsTransaction(cwd, scope, [
-      { key, value: [...current, trimmed], expected: { exists: hadKey, value: hadKey ? scopeObj[key] : undefined } },
-    ]);
+    const res = updateSettingsTransaction(
+      cwd,
+      scope,
+      [{ key, value: [...current, trimmed], expected: { exists: hadKey, value: hadKey ? scopeObj[key] : undefined } }],
+      scope === "project" ? { targetFilePath: getSettingsPath(cwd) } : undefined,
+    );
     if (res.ok) {
       log.info("outside_cwd_allowlist_added", { key, scope, entry: trimmed });
       return { ok: true, scope };
@@ -508,13 +512,18 @@ export function syncExistingOutsideSymlinksToAllowlist(
     }
 
     const merged = [...currentProject, ...added];
-    const res = updateSettingsTransaction(cwd, "project", [
-      {
-        key: "outside_symlinks_cwd_allowlist",
-        value: merged,
-        expected: { exists: hadKey, value: hadKey ? projectObj.outside_symlinks_cwd_allowlist : undefined },
-      },
-    ]);
+    const res = updateSettingsTransaction(
+      cwd,
+      "project",
+      [
+        {
+          key: "outside_symlinks_cwd_allowlist",
+          value: merged,
+          expected: { exists: hadKey, value: hadKey ? projectObj.outside_symlinks_cwd_allowlist : undefined },
+        },
+      ],
+      { targetFilePath: getSettingsPath(cwd) },
+    );
     if (res.ok) {
       log.info("outside_symlinks_auto_populated", { cwd, addedCount: added.length, total: merged.length });
       return { added, total: merged.length };

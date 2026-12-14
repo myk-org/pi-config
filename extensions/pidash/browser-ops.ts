@@ -45,11 +45,11 @@ import {
 import {
   SETTINGS_KEYS,
   clearSettingsCache,
+  getFilePathForScope,
   getHostResources,
-  getSettingsPath,
   loadGlobalSettings,
-  loadProjectSettings,
   loadSettingsSourceSnapshot,
+  parseSettingsFile,
   resolveSettingForScope,
   updateSetting,
   validateSetting,
@@ -107,8 +107,9 @@ export function buildSettingsPayload(cwd: string, scope: unknown): SettingsPaylo
   try {
     clearSettingsCache();
     const snapshot = loadSettingsSourceSnapshot(cwd);
+    const projectWritePath = scope === "project" ? getFilePathForScope("project", cwd) : undefined;
     const stored = (
-      scope === "project" ? loadProjectSettings(cwd) : loadGlobalSettings()
+      scope === "project" ? parseSettingsFile(projectWritePath!) : loadGlobalSettings()
     ) as Record<string, unknown>;
     const keys: SettingsKeyPayload[] = Object.entries(SETTINGS_KEYS).map(([key, def]) => {
       const resolved = resolveSettingForScope(cwd, key, scope, snapshot);
@@ -137,7 +138,7 @@ export function buildSettingsPayload(cwd: string, scope: unknown): SettingsPaylo
       scope,
       keys,
       hostResources: getHostResources(),
-      settingsPath: scope === "project" ? getSettingsPath(cwd) : undefined,
+      settingsPath: projectWritePath,
     };
   } catch (e: any) {
     log.warn("settings_payload_failed", { scope, error: e?.message });

@@ -1505,3 +1505,88 @@ def test_out_of_tree_linked_worktree_inherits_main_checkout(_nested_settings: Pa
     _write_project_settings(worktree, {"dco": False})
     assert get_setting("dco", cwd=wt_sub) is False
     assert get_setting("advisor_enabled", cwd=wt_sub) is True
+
+
+def test_posix_unrelated_temp_env_does_not_stop_walk_up(
+    _nested_settings: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    if os.name == "nt":
+        pytest.skip("POSIX-only TEMP parity test")
+    parent = _nested_settings / "parent"
+    _init_repo(parent)
+    _write_project_settings(parent, {"dco": True})
+    nested = parent / "nested"
+    _init_repo(nested)
+
+    monkeypatch.setenv("TMPDIR", str(_nested_settings))
+    monkeypatch.setenv("TEMP", str(parent))
+    assert get_setting("dco", cwd=nested) is True
+
+
+def test_ancestor_read_does_not_migrate_parent_legacy_jsonc(_nested_settings: Path) -> None:
+    parent = _nested_settings / "parent"
+    _init_repo(parent)
+    parent_pi = parent / ".pi"
+    parent_pi.mkdir()
+    legacy = parent_pi / "pi-config-settings.jsonc"
+    legacy.write_text('{"dco": true}\n', encoding="utf-8")
+
+    nested = parent / "nested"
+    _init_repo(nested)
+
+    assert get_setting("dco", cwd=nested) is False
+    assert legacy.exists()
+    assert not (parent_pi / "pi-config-settings.json").exists()
+
+
+def test_worktree_inside_dot_pi_sandbox_does_not_inherit_outside_main_checkout(_nested_settings: Path) -> None:
+    main_repo = _nested_settings / "main-repo"
+    _init_repo(main_repo)
+    _write_project_settings(main_repo, {"dco": True, "allow_push_to_protected_branches": True})
+
+    sandbox_wt = _nested_settings / "host" / ".pi" / "sandboxes" / "peer-1" / "wt"
+    sandbox_wt.parent.mkdir(parents=True, exist_ok=True)
+    subprocess.run(
+        ["git", "worktree", "add", "-q", "-b", "feat/sb", str(sandbox_wt)],
+        cwd=main_repo,
+        check=True,
+        capture_output=True,
+    )
+
+    assert get_setting("dco", cwd=sandbox_wt) is False
+    assert get_setting("allow_push_to_protected_branches", cwd=sandbox_wt) is False
+
+
+def test_starting_directly_at_tmpdir_or_ceiling_does_not_load_stop_settings(
+    _nested_settings: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    stop_dir = _nested_settings / "stop-dir"
+    _write_project_settings(stop_dir, {"dco": True})
+
+    monkeypatch.setenv("TMPDIR", str(stop_dir))
+    assert get_setting("dco", cwd=stop_dir) is False
+
+    monkeypatch.delenv("TMPDIR")
+    monkeypatch.setenv("GIT_CEILING_DIRECTORIES", str(stop_dir))
+    assert get_setting("dco", cwd=stop_dir) is False
+
+
+def test_ancestor_inheritance_emits_debug_log(
+    _nested_settings: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    parent = _nested_settings / "parent"
+    _init_repo(parent)
+    _write_project_settings(parent, {"dco": True, "outside_cwd_access": "deny"})
+    nested = parent / "nested"
+    _init_repo(nested)
+
+    with caplog.at_level(logging.DEBUG, logger="myk_pi_tools.settings.commands"):
+        assert get_setting("dco", cwd=nested) is True
+        assert get_setting("outside_cwd_access", cwd=nested) == "deny"
+
+    messages = [r.getMessage() for r in caplog.records if r.levelno == logging.DEBUG]
+    assert any("setting_inherited_from_ancestor key=dco" in m for m in messages)
+    assert any("setting_inherited_from_ancestor key=outside_cwd_access" in m for m in messages)

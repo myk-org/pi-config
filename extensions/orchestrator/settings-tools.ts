@@ -745,7 +745,7 @@ export function registerSettingsTools(pi: ExtensionAPI): void {
             });
           }
 
-          const result = updateSettingsTransaction(cwd, scope, mutations);
+          const result = updateSettingsTransaction(cwd, scope, mutations, { expectedFilePath: scopeFile });
 
           if (!result.ok) {
             if (result.reason === "conflict" && attempt < MAX_CONFLICT_REPROMPTS) {

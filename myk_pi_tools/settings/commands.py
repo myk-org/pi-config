@@ -281,10 +281,11 @@ def _migrate_legacy_settings(settings_dir: Path, scope: str = "project") -> None
     log.info("settings_legacy_jsonc_migrated path=%s", legacy)
 
 
-def _find_settings_file(directory: Path, scope: str = "project") -> Path | None:
-    """Find the settings file, migrating a legacy `.jsonc` away first. Scope defaults to
+def _find_settings_file(directory: Path, scope: str = "project", *, migrate: bool = True) -> Path | None:
+    """Find the settings file, optionally migrating a legacy `.jsonc` away first. Scope defaults to
     `project`: only the global callers opt into the weaker tracked-file refusal."""
-    _migrate_legacy_settings(directory, scope)
+    if migrate:
+        _migrate_legacy_settings(directory, scope)
     for name in SETTINGS_FILENAMES:
         p = directory / name
         if p.is_file():
@@ -404,32 +405,36 @@ def _collect_home_stop_dirs() -> set[str]:
     return homes
 
 
-def _collect_ancestor_stop_dirs(home_stops: set[str]) -> set[str]:
-    """Collect canonical stop directories for bounded ancestor settings inheritance."""
-    stops: set[str] = set(home_stops)
+def _collect_ancestor_stop_sets() -> tuple[set[str], set[str]]:
+    """Collect canonical (temp_stops, ceiling_stops) matching Node os.tmpdir() + /tmp + GIT_CEILING_DIRECTORIES."""
+    temp_stops: set[str] = set()
+    ceiling_stops: set[str] = set()
 
-    def _add(raw: str | os.PathLike[str] | None) -> None:
+    def _add(target: set[str], raw: str | os.PathLike[str] | None) -> None:
         if raw is None:
             return
         text = os.fspath(raw).strip()
         if not text:
             return
-        stops.add(os.path.realpath(text))
+        target.add(os.path.realpath(text))
 
-    _add(tempfile.gettempdir())
-    _add(os.environ.get("TMPDIR"))
-    _add(os.environ.get("TEMP"))
-    _add(os.environ.get("TMP"))
-    _add("/tmp")
+    # Match Node os.tmpdir() selection: on POSIX use TMPDIR (or default tmpdir) plus /tmp;
+    # on Windows use TEMP or TMP (or default tmpdir). Never add unrelated env vars as stops.
+    if os.name == "nt":
+        selected_tmp = os.environ.get("TEMP") or os.environ.get("TMP") or tempfile.gettempdir()
+    else:
+        selected_tmp = os.environ.get("TMPDIR") or tempfile.gettempdir()
+    _add(temp_stops, selected_tmp)
+    _add(temp_stops, "/tmp")
 
     raw_ceiling = os.environ.get("GIT_CEILING_DIRECTORIES")
     if raw_ceiling:
         for entry in raw_ceiling.split(os.pathsep):
             trimmed = entry.strip()
             if trimmed and os.path.isabs(trimmed):
-                _add(trimmed)
+                _add(ceiling_stops, trimmed)
 
-    return stops
+    return temp_stops, ceiling_stops
 
 
 def _is_strict_ancestor_dir(ancestor: Path, descendant: Path) -> bool:
@@ -441,32 +446,57 @@ def _is_strict_ancestor_dir(ancestor: Path, descendant: Path) -> bool:
     return rel not in ("", ".") and rel != ".." and not rel.startswith(f"..{os.sep}") and not os.path.isabs(rel)
 
 
+def _classify_stop_dir(
+    directory: Path,
+    home_stops: set[str],
+    temp_stops: set[str],
+    ceiling_stops: set[str],
+) -> tuple[str, Path] | None:
+    key = str(directory)
+    if key in home_stops:
+        return ("home", directory)
+    if directory.name == ".pi":
+        return ("dot_pi", directory)
+    if directory.parent == directory:
+        return ("fs_root", directory)
+    if key in ceiling_stops:
+        return ("ceiling", directory)
+    if key in temp_stops:
+        return ("temp", directory)
+    return None
+
+
 def _walk_bounded_up(
     start_real: Path,
     home_stops: set[str],
-    climb_stop_dirs: set[str],
+    temp_stops: set[str],
+    ceiling_stops: set[str],
     visited: set[str],
     roots: list[Path],
     first_entry: Path | None = None,
-) -> None:
-    if str(start_real) in home_stops or start_real.name == ".pi" or start_real.parent == start_real:
-        return
+    *,
+    allow_start_at_stop: bool = False,
+) -> tuple[str, Path | None]:
+    start_stop = _classify_stop_dir(start_real, home_stops, temp_stops, ceiling_stops)
+    if start_stop is not None:
+        if allow_start_at_stop and start_stop[0] not in ("home", "dot_pi", "fs_root"):
+            if str(start_real) not in visited:
+                visited.add(str(start_real))
+                roots.append(first_entry if first_entry is not None else start_real)
+        return start_stop
 
     if str(start_real) not in visited:
         visited.add(str(start_real))
         roots.append(first_entry if first_entry is not None else start_real)
-    if str(start_real) in climb_stop_dirs:
-        return
 
     current = start_real
     while True:
         parent = current.parent
-        if parent == current or parent.parent == parent:
-            break
-        if parent.name == ".pi":
-            break
-        if str(parent) in climb_stop_dirs:
-            break
+        if parent == current:
+            return ("fs_root", parent)
+        parent_stop = _classify_stop_dir(parent, home_stops, temp_stops, ceiling_stops)
+        if parent_stop is not None:
+            return parent_stop
         if str(parent) not in visited:
             visited.add(str(parent))
             roots.append(parent)
@@ -474,19 +504,28 @@ def _walk_bounded_up(
 
 
 def _resolve_project_settings_roots(cwd: Path | None = None) -> list[Path]:
-    """Return ordered directories bottom-to-top from canonical `cwd` itself, with out-of-tree worktree fallback."""
+    """Return ordered directories bottom-to-top from canonical `cwd` itself, with bounded worktree fallback."""
     custom_resolver = _resolve_repo_root is not _default_resolve_repo_root
     start_dir = _resolve_repo_root(cwd) if custom_resolver else (Path(cwd) if cwd is not None else Path.cwd())
     real_start = Path(os.path.realpath(start_dir))
 
     home_stops = _collect_home_stop_dirs()
-    climb_stop_dirs = _collect_ancestor_stop_dirs(home_stops)
+    temp_stops, ceiling_stops = _collect_ancestor_stop_sets()
     roots: list[Path] = []
     visited: set[str] = set()
 
-    _walk_bounded_up(real_start, home_stops, climb_stop_dirs, visited, roots, first_entry=start_dir)
+    stop_reason, stop_boundary = _walk_bounded_up(
+        real_start,
+        home_stops,
+        temp_stops,
+        ceiling_stops,
+        visited,
+        roots,
+        first_entry=start_dir,
+        allow_start_at_stop=custom_resolver,
+    )
 
-    if not custom_resolver:
+    if not custom_resolver and roots:
         try:
             main_root = find_git_root(cwd)
         except RuntimeError:
@@ -494,8 +533,17 @@ def _resolve_project_settings_roots(cwd: Path | None = None) -> list[Path]:
 
         if main_root is not None:
             real_main = Path(os.path.realpath(main_root))
-            if str(real_main) not in visited and not _is_strict_ancestor_dir(real_main, real_start):
-                _walk_bounded_up(real_main, home_stops, climb_stop_dirs, visited, roots)
+            crosses_isolation_boundary = (
+                stop_reason in ("dot_pi", "ceiling", "temp")
+                and stop_boundary is not None
+                and not _is_strict_ancestor_dir(stop_boundary, real_main)
+            )
+            if (
+                str(real_main) not in visited
+                and not _is_strict_ancestor_dir(real_main, real_start)
+                and not crosses_isolation_boundary
+            ):
+                _walk_bounded_up(real_main, home_stops, temp_stops, ceiling_stops, visited, roots)
 
     return roots
 
@@ -940,7 +988,7 @@ def _load_settings_context(cwd: Path | None = None) -> _SettingsContext:
         if os.path.realpath(project_path) != global_real:
             project_layers.append((project_path, project))
         for anc_root in roots[1:]:
-            anc_path = _find_settings_file(anc_root / ".pi")
+            anc_path = _find_settings_file(anc_root / ".pi", migrate=False)
             if anc_path is None:
                 continue
             if os.path.realpath(anc_path) == global_real:

@@ -6,26 +6,31 @@ covers the machinery underneath: the schema source, the CLI, prompt injection, a
 
 ## Settings Files and Resolution
 
-Settings live in `.pi/pi-config-settings.json` at the repository root; a global fallback lives at
-`~/.pi/pi-config-settings.json`. Values resolve nearest project file → enclosing ancestor project
-files → environment variable → global file → default (`global_only` keys skip all project layers
-and resolve environment variable → global file → default).
+Project settings live in `.pi/pi-config-settings.json` (in `cwd`, enclosing project directories,
+or the repository root); a global fallback lives at `~/.pi/pi-config-settings.json`. Values
+resolve nearest project file → enclosing ancestor project files → environment variable → global
+file → default (`global_only` keys skip all project layers and resolve environment variable →
+global file → default).
 
 **Bottom-to-top directory inheritance:** `resolveSetting()`, `GET /api/settings`, `settings_get`,
-and `myk-pi-tools settings` walk bottom-to-top on canonical (`realpath`) directories starting from
-`cwd` itself — working identically for plain nested folders and nested git repositories (via either
-`cwd` or `git -C <nested-repo>`). Nearest settings win per key (`Y > X > ... > env > global >
-default`): if folder `Y` inside `X` defines `.pi/pi-config-settings.json`, `Y`'s keys win and
-unset keys fall back to `X`; if folder `Z` inside `X` has none, `X`'s settings apply. Out-of-tree
-linked git worktrees also append their main checkout root (and its bounded ancestors) after `cwd`'s
-directory chain when not already visited. The walk stops strictly before `$HOME` (global `~/.pi` is
+`/pi-config-settings`, PiDash Settings, and `myk-pi-tools settings` walk bottom-to-top on
+canonical (`realpath`) directories starting from `cwd` itself — working identically for plain
+nested folders and nested git repositories (via either `cwd` or `git -C <nested-repo>`). Nearest
+settings win per key (`Y > X > ... > env > global > default`): if folder `Y` inside `X` defines
+`.pi/pi-config-settings.json`, `Y`'s keys win and unset keys fall back to `X`; if folder `Z`
+inside `X` has none, `X`'s settings apply. Out-of-tree linked git worktrees also append their main
+checkout root (and its bounded ancestors) after `cwd`'s directory chain when not already visited
+and within the same isolation boundary. The walk stops strictly before `$HOME` (global `~/.pi` is
 never treated as a project layer), any `.pi` directory component (isolating `.pi/tmp/` and
-`.pi/sandboxes/`), OS temp roots (`tmpdir()`, `/tmp`), `GIT_CEILING_DIRECTORIES`, and `/`. Because
-walk-up uses canonical realpaths, a symlink inside `X` pointing to an external path walks from the
-real target and never inherits `X`'s settings. Writes (`writeSettingsFile`, `updateSetting`,
-`/pi-config-settings`, `settings_set`) and `resolveSettingForScope("project", ...)` target `cwd`
-when `cwd` itself already has a `.pi/pi-config-settings.json`, and otherwise preserve immediate
-`resolveRepoRoot(cwd)` targeting without mutating enclosing parent directories.
+`.pi/sandboxes/`), OS temp roots (`tmpdir()`, `/tmp`), `GIT_CEILING_DIRECTORIES`, and `/`.
+Ancestor reads never trigger legacy `.jsonc` migration. Because walk-up uses canonical realpaths,
+a symlink inside `X` pointing to an external path walks from the real target and never inherits
+`X`'s settings. Project-scope writes (`getFilePathForScope`, `updateSetting`, `/pi-config-settings`,
+`settings_set`) target `cwd/.pi/pi-config-settings.json` when `cwd` already owns one, otherwise
+the immediate repository root (`getSettingsPath(cwd)`), while repository-level security readers
+(`tool_permissions`, `restricted_folders`, `dangerous_command_allowlist`, `outside_cwd_allowlist`)
+remain anchored to `resolveRepoRoot(cwd)` so a subfolder setting an unrelated key cannot drop
+repository protections.
 
 **Security exception (`outside_cwd_access`):** resolves with most-restrictive-wins
 precedence (`deny > ask > allow`) across global and all enclosing project layers (plus inherited

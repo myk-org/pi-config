@@ -192,8 +192,8 @@ export function buildSettingBreakdown(
   const hasProject = !def.global_only && resolvedLayers.project[key] !== undefined;
   const hasGlobal = resolvedLayers.global[key] !== undefined;
   const hasGlobalOverride = hasGlobal && !isDefaultSettingValue(def, resolvedLayers.global[key]);
-  const envRaw = getSettingEnvValue(key);
-  const hasEnv = envRaw !== undefined;
+  let envRaw: unknown = getSettingEnvValue(key);
+  let hasEnv = envRaw !== undefined;
   const defaultVal = cloneDefaultValue(def);
 
   let source: SettingSource;
@@ -201,9 +201,13 @@ export function buildSettingBreakdown(
   if (key === "outside_cwd_access") {
     const parseMode = (v: unknown): string | null =>
       typeof v === "string" && v.trim().toLowerCase() in OUTSIDE_CWD_RANK ? v.trim().toLowerCase() : null;
-    const envMode = parseMode(envRaw);
-    const inheritedMode = parseMode(process.env.PI_CWD_BOUNDARY_MODE);
+    const envMode = parseMode(process.env.PI_OUTSIDE_CWD_ACCESS);
+    const isInheritedChild =
+      process.env.PI_SUBAGENT_CHILD === "1" || process.env.PI_COMS_SUPERVISED_PEER === "1";
+    const inheritedMode = isInheritedChild ? parseMode(process.env.PI_CWD_BOUNDARY_MODE) : null;
     if (envMode) {
+      envRaw = envMode;
+      hasEnv = true;
       source = "E";
       effectiveRaw = envMode;
     } else {
@@ -223,6 +227,8 @@ export function buildSettingBreakdown(
       }
     }
     if (inheritedMode && OUTSIDE_CWD_RANK[inheritedMode]! > OUTSIDE_CWD_RANK[String(effectiveRaw)]!) {
+      envRaw = inheritedMode;
+      hasEnv = true;
       source = "E";
       effectiveRaw = inheritedMode;
     }

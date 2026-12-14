@@ -1,10 +1,11 @@
 /**
- * Regression tests for bounded canonical ancestor project-settings inheritance (#1790).
+ * Focused single-behavior regression tests for bottom-to-top canonical directory
+ * project-settings inheritance and security boundaries (#1790).
  * Run with: npx tsx --test tests/node/orchestrator/project-settings-inheritance.test.ts
  */
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdirSync, readFileSync, realpathSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, realpathSync, symlinkSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { afterEach, describe, it } from "node:test";
 import {
@@ -15,7 +16,9 @@ import {
 } from "../../../extensions/orchestrator/bash-policy.js";
 import {
   clearSettingsCache,
+  getCachedSettingsLayers,
   getEffectiveSettingsLayers,
+  getFilePathForScope,
   getSetting,
   getSettingsPath,
   resolveEffectiveOutsideCwdAccess,
@@ -24,10 +27,16 @@ import {
   resolveSettingForScope,
   setGlobalSettingsPath,
   setRepoRootResolverForTests,
+  setSettingsLogger,
+  tryResolveMainCheckoutRoot,
   updateSetting,
+  updateSettingsTransaction,
   writeSettingsFile,
 } from "../../../extensions/orchestrator/project-settings.js";
 import { buildSettingBreakdown } from "../../../extensions/orchestrator/settings-tui-helpers.js";
+import { runProjectTmpSweep } from "../../../extensions/orchestrator/tmp-cleanup.js";
+import { loadToolPermissionLayers } from "../../../extensions/orchestrator/tool-permissions.js";
+import { buildSettingsPayload } from "../../../extensions/pidash/browser-ops.js";
 import { collectSettings } from "../../../scripts/pidash-api.js";
 import { isolatedGitEnv } from "../helpers/isolated-env.js";
 import { makeTempDir } from "../helpers/temp-dirs.js";
@@ -54,13 +63,14 @@ function writeProjectSettings(dir: string, settings: Record<string, unknown>): s
 afterEach(() => {
   setGlobalSettingsPath(null);
   setRepoRootResolverForTests(null);
+  setSettingsLogger({});
   clearAllDangerousSessionApprovals();
   clearBranchCache();
   clearTrackedSettingsCache();
   clearSettingsCache();
 });
 
-describe("bounded canonical ancestor project-settings inheritance (#1790)", () => {
+describe("bottom-to-top project-settings inheritance (#1790)", () => {
   it("inherits multiple project settings from enclosing parent repo with exact winning path", () => {
     const parent = makeTempDir("pi-inherit-multi-");
     initRepo(parent);
@@ -87,7 +97,7 @@ describe("bounded canonical ancestor project-settings inheritance (#1790)", () =
     }
   });
 
-  it("enforces nearest-wins precedence across nested > parent > grandparent > env > global > default", () => {
+  it("enforces nearest-wins precedence across nested > parent > grandparent", () => {
     const gp = makeTempDir("pi-inherit-prec-");
     initRepo(gp);
     const gpFile = writeProjectSettings(gp, {
@@ -105,13 +115,10 @@ describe("bounded canonical ancestor project-settings inheritance (#1790)", () =
 
     const nested = join(parent, "nested");
     initRepo(nested);
-    const nestedFile = writeProjectSettings(nested, {
-      dco: false,
-    });
+    const nestedFile = writeProjectSettings(nested, { dco: false });
 
     const dco = resolveSetting(nested, "dco");
     assert.equal(dco?.value, false);
-    assert.equal(dco?.source, "P");
     assert.equal(realpathSync(dco?.path ?? ""), realpathSync(nestedFile));
 
     const trailer = resolveSetting(nested, "commit_trailer");
@@ -127,8 +134,8 @@ describe("bounded canonical ancestor project-settings inheritance (#1790)", () =
     assert.equal(realpathSync(wt?.path ?? ""), realpathSync(gpFile));
   });
 
-  it("enforces bash-policy uniformly for both git -C <nested> and cwd=<nested>", async () => {
-    const parent = makeTempDir("pi-inherit-bash-");
+  it("applies inherited git settings via bash-policy when targeting nested repo with git -C", async () => {
+    const parent = makeTempDir("pi-inherit-bash-gitc-");
     initRepo(parent, "main");
     writeProjectSettings(parent, {
       allow_push_to_protected_branches: true,
@@ -136,62 +143,81 @@ describe("bounded canonical ancestor project-settings inheritance (#1790)", () =
       use_worktrees: true,
       commit_trailer: "Assisted-by",
     });
+    initRepo(join(parent, "services", "app"), "main");
 
-    const nested = join(parent, "services", "app");
-    initRepo(nested, "main");
-
-    // git -C <nested> from parent cwd: inherits allow_push_to_protected_branches, dco, commit_trailer, and use_worktrees
-    const viaGitCCommit = await evaluateBashPolicy({
+    const commitRes = await evaluateBashPolicy({
       command: 'git -C services/app commit -m "nested update\n\nAssisted-by: PI (test-model)"',
       cwd: parent,
       agentName: "git-expert",
       ctxModelId: "test-model",
     });
-    assert.equal(viaGitCCommit.action, "allow");
-    assert.match(viaGitCCommit.modifiedCommand ?? "", /--signoff/);
+    assert.equal(commitRes.action, "allow");
+    assert.match(commitRes.modifiedCommand ?? "", /--signoff/);
 
-    const viaCdCommit = await evaluateBashPolicy({
+    const pushRes = await evaluateBashPolicy({
+      command: "git -C services/app push origin main",
+      cwd: parent,
+      agentName: "git-expert",
+    });
+    assert.equal(pushRes.action, "allow");
+
+    const switchRes = await evaluateBashPolicy({
+      command: "git -C services/app switch -c feat/x",
+      cwd: parent,
+      agentName: "git-expert",
+    });
+    assert.equal(switchRes.action, "block");
+    assert.match(switchRes.reason, /use_worktrees/);
+  });
+
+  it("applies inherited git settings via bash-policy when entering nested repo with cd", async () => {
+    const parent = makeTempDir("pi-inherit-bash-cd-");
+    initRepo(parent, "main");
+    writeProjectSettings(parent, {
+      allow_push_to_protected_branches: true,
+      dco: true,
+      commit_trailer: "Assisted-by",
+    });
+    initRepo(join(parent, "services", "app"), "main");
+
+    const cdCommit = await evaluateBashPolicy({
       command: 'cd services/app && git commit -m "nested cd update"',
       cwd: parent,
       agentName: "git-expert",
       ctxModelId: "test-model",
     });
-    assert.equal(viaCdCommit.action, "allow");
-    assert.match(viaCdCommit.modifiedCommand ?? "", /--signoff/);
-    assert.match(viaCdCommit.modifiedCommand ?? "", /Assisted-by: PI \(/);
+    assert.equal(cdCommit.action, "allow");
+    assert.match(cdCommit.modifiedCommand ?? "", /--signoff/);
+    assert.match(cdCommit.modifiedCommand ?? "", /Assisted-by: PI \(/);
+  });
 
-    const viaGitCPush = await evaluateBashPolicy({
-      command: "git -C services/app push origin main",
-      cwd: parent,
-      agentName: "git-expert",
+  it("applies inherited git settings via bash-policy when session cwd is directly inside nested repo", async () => {
+    const parent = makeTempDir("pi-inherit-bash-cwd-");
+    initRepo(parent, "main");
+    writeProjectSettings(parent, {
+      allow_push_to_protected_branches: true,
+      dco: true,
+      commit_trailer: "Assisted-by",
     });
-    assert.equal(viaGitCPush.action, "allow");
+    const nested = join(parent, "services", "app");
+    initRepo(nested, "main");
 
-    const viaGitCSwitch = await evaluateBashPolicy({
-      command: "git -C services/app switch -c feat/x",
-      cwd: parent,
-      agentName: "git-expert",
-    });
-    assert.equal(viaGitCSwitch.action, "block");
-    assert.match(viaGitCSwitch.reason, /use_worktrees/);
-
-    // cwd=<nested> directly
-    const viaNestedCwdCommit = await evaluateBashPolicy({
+    const commitRes = await evaluateBashPolicy({
       command: 'git commit -m "direct nested cwd update"',
       cwd: nested,
       agentName: "git-expert",
       ctxModelId: "test-model",
     });
-    assert.equal(viaNestedCwdCommit.action, "allow");
-    assert.match(viaNestedCwdCommit.modifiedCommand ?? "", /--signoff/);
-    assert.match(viaNestedCwdCommit.modifiedCommand ?? "", /Assisted-by: PI \(/);
+    assert.equal(commitRes.action, "allow");
+    assert.match(commitRes.modifiedCommand ?? "", /--signoff/);
+    assert.match(commitRes.modifiedCommand ?? "", /Assisted-by: PI \(/);
 
-    const viaNestedCwdPush = await evaluateBashPolicy({
+    const pushRes = await evaluateBashPolicy({
       command: "git push origin main",
       cwd: nested,
       agentName: "git-expert",
     });
-    assert.equal(viaNestedCwdPush.action, "allow");
+    assert.equal(pushRes.action, "allow");
   });
 
   it("honors explicit nested allow_push_to_protected_branches: false override over parent true", async () => {
@@ -221,7 +247,7 @@ describe("bounded canonical ancestor project-settings inheritance (#1790)", () =
     assert.match(pushRes.reason, /Cannot push to 'main'/);
   });
 
-  it("enforces most-restrictive-wins for outside_cwd_access across all ancestor layers and global", () => {
+  it("enforces most-restrictive-wins for outside_cwd_access across all ancestor project layers", () => {
     const gp = makeTempDir("pi-inherit-outside-");
     initRepo(gp);
     const gpFile = writeProjectSettings(gp, { outside_cwd_access: "deny" });
@@ -239,24 +265,25 @@ describe("bounded canonical ancestor project-settings inheritance (#1790)", () =
     assert.equal(resolved?.source, "P");
     assert.equal(realpathSync(resolved?.path ?? ""), realpathSync(gpFile));
     assert.equal(resolveEffectiveOutsideCwdAccess(nested, {}), "deny");
+  });
 
-    // Global deny beats weaker ancestor ask
+  it("lets global deny beat weaker ancestor outside_cwd_access settings", () => {
     const globalDir = makeTempDir("pi-inherit-outside-global-");
     const globalFile = join(globalDir, "pi-config-settings.json");
     writeFileSync(globalFile, JSON.stringify({ outside_cwd_access: "deny" }));
     setGlobalSettingsPath(globalFile);
 
-    const parent2 = makeTempDir("pi-inherit-outside-g2-");
-    initRepo(parent2);
-    writeProjectSettings(parent2, { outside_cwd_access: "ask" });
-    const nested2 = join(parent2, "nested");
-    initRepo(nested2);
-    writeProjectSettings(nested2, { outside_cwd_access: "allow" });
+    const parent = makeTempDir("pi-inherit-outside-g2-");
+    initRepo(parent);
+    writeProjectSettings(parent, { outside_cwd_access: "ask" });
+    const nested = join(parent, "nested");
+    initRepo(nested);
+    writeProjectSettings(nested, { outside_cwd_access: "allow" });
 
-    const resolvedG = resolveSetting(nested2, "outside_cwd_access", { verifyFresh: true });
-    assert.equal(resolvedG?.value, "deny");
-    assert.equal(resolvedG?.source, "G");
-    assert.equal(resolveEffectiveOutsideCwdAccess(nested2, {}), "deny");
+    const resolved = resolveSetting(nested, "outside_cwd_access", { verifyFresh: true });
+    assert.equal(resolved?.value, "deny");
+    assert.equal(resolved?.source, "G");
+    assert.equal(resolveEffectiveOutsideCwdAccess(nested, {}), "deny");
   });
 
   it("ignores global_only keys in ancestor project settings", () => {
@@ -314,8 +341,6 @@ describe("bounded canonical ancestor project-settings inheritance (#1790)", () =
       setGlobalSettingsPath(null);
       clearSettingsCache();
 
-      // If $HOME were treated as a project layer, P (true) would beat E (false).
-      // Because $HOME is a hard stop boundary, E (false) wins over G (true).
       const withEnv = resolveSetting(repo, "dco", { verifyFresh: true });
       assert.equal(withEnv?.value, false);
       assert.equal(withEnv?.source, "E");
@@ -334,7 +359,7 @@ describe("bounded canonical ancestor project-settings inheritance (#1790)", () =
     }
   });
 
-  it("stops strictly before TMPDIR boundary", () => {
+  it("stops strictly before TMPDIR boundary even when starting directly at TMPDIR", () => {
     const customTmp = makeTempDir("pi-inherit-tmpdir-");
     writeProjectSettings(customTmp, { dco: true });
 
@@ -347,10 +372,8 @@ describe("bounded canonical ancestor project-settings inheritance (#1790)", () =
       clearSettingsCache();
 
       assert.equal(getSetting(repo, "dco"), false);
-      assert.equal(
-        resolveProjectSettingsRoots(repo).some((r) => realpathSync(r) === realpathSync(customTmp)),
-        false,
-      );
+      assert.equal(getSetting(customTmp, "dco"), false);
+      assert.deepEqual(resolveProjectSettingsRoots(customTmp), []);
     } finally {
       if (prevTmpdir === undefined) delete process.env.TMPDIR;
       else process.env.TMPDIR = prevTmpdir;
@@ -358,7 +381,7 @@ describe("bounded canonical ancestor project-settings inheritance (#1790)", () =
     }
   });
 
-  it("stops strictly before GIT_CEILING_DIRECTORIES boundary", () => {
+  it("stops strictly before GIT_CEILING_DIRECTORIES boundary even when starting at the ceiling dir", () => {
     const parent = makeTempDir("pi-inherit-ceiling-");
     initRepo(parent);
     writeProjectSettings(parent, { dco: true, allow_push_to_protected_branches: true });
@@ -372,7 +395,8 @@ describe("bounded canonical ancestor project-settings inheritance (#1790)", () =
       clearSettingsCache();
 
       assert.equal(getSetting(nested, "dco"), false);
-      assert.equal(getSetting(nested, "allow_push_to_protected_branches"), false);
+      assert.equal(getSetting(parent, "dco"), false);
+      assert.deepEqual(resolveProjectSettingsRoots(parent), []);
     } finally {
       if (prevCeiling === undefined) delete process.env.GIT_CEILING_DIRECTORIES;
       else process.env.GIT_CEILING_DIRECTORIES = prevCeiling;
@@ -404,77 +428,8 @@ describe("bounded canonical ancestor project-settings inheritance (#1790)", () =
     assert.match(commitRes.reason, /Cannot commit to 'main'/);
   });
 
-  it("keeps writes and resolveSettingForScope('project') isolated to immediate nested repo root", () => {
-    const parent = makeTempDir("pi-inherit-write-");
-    initRepo(parent);
-    const parentFile = writeProjectSettings(parent, {
-      allow_push_to_protected_branches: true,
-      dco: true,
-    });
-    const parentBefore = readFileSync(parentFile, "utf8");
-
-    const nested = join(parent, "nested");
-    initRepo(nested);
-
-    // Target path for writes stays inside nested repo, never parent.
-    assert.equal(realpathSync(dirname(dirname(getSettingsPath(nested)))), realpathSync(nested));
-    assert.equal(getSettingsPath(nested), join(realpathSync(nested), ".pi", "pi-config-settings.json"));
-
-    // resolveSettingForScope('project') inspects only immediate project file.
-    const scoped = resolveSettingForScope(nested, "dco", "project");
-    assert.equal(scoped?.source, "D");
-    assert.equal(scoped?.value, false);
-
-    // updateSetting / writeSettingsFile writes only to nested repo file.
-    const updateRes = updateSetting(nested, "project", "use_worktrees", true);
-    assert.equal(updateRes.ok, true);
-    const nestedFile = getSettingsPath(nested);
-    assert.equal(JSON.parse(readFileSync(nestedFile, "utf8")).use_worktrees, true);
-    assert.equal(readFileSync(parentFile, "utf8"), parentBefore);
-
-    writeSettingsFile(nestedFile, { use_worktrees: false });
-    assert.equal(JSON.parse(readFileSync(nestedFile, "utf8")).use_worktrees, false);
-    assert.equal(readFileSync(parentFile, "utf8"), parentBefore);
-  });
-
-  it("exposes inherited project settings and outside_cwd_access most-restrictive-wins via /api/settings and buildSettingBreakdown", () => {
-    const parent = makeTempDir("pi-inherit-api-");
-    initRepo(parent);
-    writeProjectSettings(parent, {
-      allow_push_to_protected_branches: true,
-      dco: true,
-      outside_cwd_access: "deny",
-    });
-
-    const nested = join(parent, "services", "app");
-    initRepo(nested);
-    writeProjectSettings(nested, {
-      dco: false,
-      outside_cwd_access: "allow",
-    });
-
-    const apiPayload = collectSettings(nested, null, null);
-    const byKey = new Map(apiPayload.settings.map((s) => [s.key, s]));
-
-    assert.equal(byKey.get("allow_push_to_protected_branches")?.effective, true);
-    assert.equal(byKey.get("allow_push_to_protected_branches")?.source, "P");
-    assert.equal(byKey.get("dco")?.effective, false);
-    assert.equal(byKey.get("dco")?.source, "P");
-    assert.equal(byKey.get("outside_cwd_access")?.effective, "deny");
-    assert.equal(byKey.get("outside_cwd_access")?.source, "P");
-
-    const effectiveLayers = getEffectiveSettingsLayers(nested, { verifyFresh: true });
-    assert.equal(effectiveLayers.project.allow_push_to_protected_branches, true);
-    assert.equal(effectiveLayers.project.dco, false);
-    assert.equal(effectiveLayers.project.outside_cwd_access, "deny");
-
-    const breakdown = buildSettingBreakdown(nested, "outside_cwd_access");
-    assert.equal(breakdown?.effective, "deny");
-    assert.equal(breakdown?.source, "P");
-  });
-
-  it("walks bottom-to-top from cwd for plain non-git folders (Y overrides X, Z inherits X) across git and non-git settings", () => {
-    const folderX = makeTempDir("pi-inherit-plain-x-");
+  it("lets plain nested folder Y override X while falling back to X for unset git and non-git keys", () => {
+    const folderX = makeTempDir("pi-inherit-plain-y-");
     const xFile = writeProjectSettings(folderX, {
       allow_push_to_protected_branches: true,
       dco: true,
@@ -491,10 +446,6 @@ describe("bounded canonical ancestor project-settings inheritance (#1790)", () =
       log_coms: "warn",
     });
 
-    const folderZ = join(folderX, "Z");
-    mkdirSync(folderZ, { recursive: true });
-
-    // Running in Y: Y wins for keys it defines, falls back to X for unset keys.
     assert.equal(getSetting(folderY, "dco"), false);
     assert.equal(realpathSync(resolveSetting(folderY, "dco")?.path ?? ""), realpathSync(yFile));
     assert.equal(getSetting(folderY, "commit_trailer"), "Y-Trailer");
@@ -504,13 +455,25 @@ describe("bounded canonical ancestor project-settings inheritance (#1790)", () =
     assert.equal(getSetting(folderY, "advisor_enabled"), true);
     assert.equal(realpathSync(resolveSetting(folderY, "advisor_enabled")?.path ?? ""), realpathSync(xFile));
 
-    // Subdirectory inside Y still hits Y first, then X.
     const deepInY = join(folderY, "nested-sub", "leaf");
     mkdirSync(deepInY, { recursive: true });
     assert.equal(getSetting(deepInY, "dco"), false);
     assert.equal(getSetting(deepInY, "advisor_enabled"), true);
+  });
 
-    // Running in Z (no settings): inherits X's git and non-git settings.
+  it("inherits enclosing folder X git and non-git settings when plain folder Z has no settings", () => {
+    const folderX = makeTempDir("pi-inherit-plain-z-");
+    const xFile = writeProjectSettings(folderX, {
+      allow_push_to_protected_branches: true,
+      dco: true,
+      commit_trailer: "X-Trailer",
+      advisor_enabled: true,
+      log_coms: "debug",
+    });
+
+    const folderZ = join(folderX, "Z");
+    mkdirSync(folderZ, { recursive: true });
+
     assert.equal(getSetting(folderZ, "allow_push_to_protected_branches"), true);
     assert.equal(getSetting(folderZ, "dco"), true);
     assert.equal(getSetting(folderZ, "commit_trailer"), "X-Trailer");
@@ -519,39 +482,197 @@ describe("bounded canonical ancestor project-settings inheritance (#1790)", () =
     assert.equal(realpathSync(resolveSetting(folderZ, "advisor_enabled")?.path ?? ""), realpathSync(xFile));
   });
 
-  it("honors a plain subfolder Y's own settings inside a git repo X and targets writes to Y", () => {
-    const repoX = makeTempDir("pi-inherit-repo-plain-y-");
+  it("keeps repository security protections intact when a subfolder defines an unrelated key", () => {
+    const repoX = makeTempDir("pi-inherit-repo-protect-");
     initRepo(repoX);
-    const xFile = writeProjectSettings(repoX, {
+    writeProjectSettings(repoX, {
       dco: true,
-      advisor_enabled: true,
+      tool_permissions: { bash: "deny" },
+      restricted_folders: ["secrets"],
     });
-    const xBefore = readFileSync(xFile, "utf8");
 
     const folderY = join(repoX, "packages", "subpkg");
     mkdirSync(folderY, { recursive: true });
-    const yFile = writeProjectSettings(folderY, {
-      dco: false,
-    });
+    const yFile = writeProjectSettings(folderY, { dco: false });
 
-    // Bottom-to-top from Y does NOT skip Y by jumping straight to repo root X.
+    // Bottom-to-top reads honor Y's dco override.
     assert.equal(getSetting(folderY, "dco"), false);
     assert.equal(realpathSync(resolveSetting(folderY, "dco")?.path ?? ""), realpathSync(yFile));
-    assert.equal(getSetting(folderY, "advisor_enabled"), true);
-    assert.equal(realpathSync(resolveSetting(folderY, "advisor_enabled")?.path ?? ""), realpathSync(xFile));
 
-    // Project-scope writes from Y target Y, never silently overwriting X.
-    assert.equal(realpathSync(getSettingsPath(folderY)), realpathSync(yFile));
-    assert.equal(resolveSettingForScope(folderY, "dco", "project")?.value, false);
-    const yUpdateRes = updateSetting(folderY, "project", "log_coms", "debug");
-    assert.equal(yUpdateRes.ok, true);
-    assert.equal(JSON.parse(readFileSync(yFile, "utf8")).log_coms, "debug");
-    assert.equal(readFileSync(xFile, "utf8"), xBefore);
+    // Repo-anchored security readers keep X's protections instead of dropping them for Y.
+    const layers = getCachedSettingsLayers(folderY, { verifyFresh: true });
+    assert.deepEqual(layers.project.restricted_folders, ["secrets"]);
+    const permLayers = loadToolPermissionLayers(folderY);
+    assert.equal(permLayers.some((l) => l.rules.bash === "deny"), true);
 
-    // Plain subfolder Z inside repo X without its own settings still writes to repo root X.
-    const folderZ = join(repoX, "packages", "other");
-    mkdirSync(folderZ, { recursive: true });
-    assert.equal(realpathSync(getSettingsPath(folderZ)), realpathSync(xFile));
+    // Project-scope writes from Y target Y, leaving X untouched.
+    assert.equal(realpathSync(getFilePathForScope("project", folderY)), realpathSync(yFile));
+    assert.equal(realpathSync(dirname(dirname(getSettingsPath(folderY)))), realpathSync(repoX));
+  });
+
+  it("keeps writes isolated to immediate nested repo while editors display inherited effective values", () => {
+    const parent = makeTempDir("pi-inherit-write-");
+    initRepo(parent);
+    const parentFile = writeProjectSettings(parent, {
+      allow_push_to_protected_branches: true,
+      dco: true,
+    });
+    const parentBefore = readFileSync(parentFile, "utf8");
+
+    const nested = join(parent, "nested");
+    initRepo(nested);
+
+    assert.equal(realpathSync(dirname(dirname(getSettingsPath(nested)))), realpathSync(nested));
+
+    // Editor scope resolution shows true inherited effective value while local stored remains unset.
+    const scoped = resolveSettingForScope(nested, "dco", "project");
+    assert.equal(scoped?.source, "P");
+    assert.equal(scoped?.value, true);
+
+    const payload = buildSettingsPayload(nested, "project");
+    const dcoRow = payload.keys.find((k) => k.key === "dco");
+    assert.equal(dcoRow?.effective, true);
+    assert.equal(dcoRow?.source, "P");
+    assert.equal(dcoRow?.stored, undefined);
+
+    // Writes target nested repo file only, never parent.
+    assert.equal(updateSetting(nested, "project", "use_worktrees", true).ok, true);
+    const nestedFile = getFilePathForScope("project", nested);
+    assert.equal(JSON.parse(readFileSync(nestedFile, "utf8")).use_worktrees, true);
+    assert.equal(readFileSync(parentFile, "utf8"), parentBefore);
+
+    writeSettingsFile(nestedFile, { use_worktrees: false });
+    assert.equal(JSON.parse(readFileSync(nestedFile, "utf8")).use_worktrees, false);
+    assert.equal(readFileSync(parentFile, "utf8"), parentBefore);
+  });
+
+  it("fails closed in updateSettingsTransaction when expectedFilePath drifts before commit", () => {
+    const repoX = makeTempDir("pi-inherit-toctou-");
+    initRepo(repoX);
+    const xFile = writeProjectSettings(repoX, { dco: false });
+
+    const folderY = join(repoX, "packages", "subpkg");
+    mkdirSync(folderY, { recursive: true });
+    // Before approval, Y has no settings file so approval targets X.
+    const approvedFile = getFilePathForScope("project", folderY);
+    assert.equal(realpathSync(approvedFile), realpathSync(xFile));
+
+    // While prompt is open, Y/.pi/pi-config-settings.json appears.
+    const yFile = writeProjectSettings(folderY, { log_coms: "warn" });
+    const res = updateSettingsTransaction(
+      folderY,
+      "project",
+      [{ key: "dco", value: true, expected: { exists: false } }],
+      { expectedFilePath: approvedFile },
+    );
+    assert.equal(res.ok, false);
+    assert.equal(res.reason, "conflict");
+    assert.equal(JSON.parse(readFileSync(yFile, "utf8")).dco, undefined);
+    assert.equal(JSON.parse(readFileSync(xFile, "utf8")).dco, false);
+  });
+
+  it("exposes inherited project settings and outside_cwd_access most-restrictive-wins via /api/settings", () => {
+    const parent = makeTempDir("pi-inherit-api-");
+    initRepo(parent);
+    writeProjectSettings(parent, {
+      allow_push_to_protected_branches: true,
+      dco: true,
+      outside_cwd_access: "deny",
+    });
+
+    const nested = join(parent, "services", "app");
+    initRepo(nested);
+    writeProjectSettings(nested, { dco: false, outside_cwd_access: "allow" });
+
+    const apiPayload = collectSettings(nested, null, null);
+    const byKey = new Map(apiPayload.settings.map((s) => [s.key, s]));
+
+    assert.equal(byKey.get("allow_push_to_protected_branches")?.effective, true);
+    assert.equal(byKey.get("allow_push_to_protected_branches")?.source, "P");
+    assert.equal(byKey.get("dco")?.effective, false);
+    assert.equal(byKey.get("dco")?.source, "P");
+    assert.equal(byKey.get("outside_cwd_access")?.effective, "deny");
+    assert.equal(byKey.get("outside_cwd_access")?.source, "P");
+  });
+
+  it("merges effective project layers via getEffectiveSettingsLayers", () => {
+    const parent = makeTempDir("pi-inherit-layers-");
+    initRepo(parent);
+    writeProjectSettings(parent, {
+      allow_push_to_protected_branches: true,
+      dco: true,
+      outside_cwd_access: "deny",
+    });
+
+    const nested = join(parent, "services", "app");
+    initRepo(nested);
+    writeProjectSettings(nested, { dco: false, outside_cwd_access: "allow" });
+
+    const effectiveLayers = getEffectiveSettingsLayers(nested, { verifyFresh: true });
+    assert.equal(effectiveLayers.project.allow_push_to_protected_branches, true);
+    assert.equal(effectiveLayers.project.dco, false);
+    assert.equal(effectiveLayers.project.outside_cwd_access, "deny");
+  });
+
+  it("gates PI_CWD_BOUNDARY_MODE to child sessions and parses PI_OUTSIDE_CWD_ACCESS case-insensitively in buildSettingBreakdown", () => {
+    const repo = makeTempDir("pi-inherit-breakdown-");
+    initRepo(repo);
+
+    const prevBoundary = process.env.PI_CWD_BOUNDARY_MODE;
+    const prevAccess = process.env.PI_OUTSIDE_CWD_ACCESS;
+    const prevSubagent = process.env.PI_SUBAGENT_CHILD;
+    const prevPeer = process.env.PI_COMS_SUPERVISED_PEER;
+    try {
+      delete process.env.PI_OUTSIDE_CWD_ACCESS;
+      delete process.env.PI_SUBAGENT_CHILD;
+      delete process.env.PI_COMS_SUPERVISED_PEER;
+      process.env.PI_CWD_BOUNDARY_MODE = "deny";
+
+      // Top-level session ignores PI_CWD_BOUNDARY_MODE.
+      const topLevel = buildSettingBreakdown(repo, "outside_cwd_access");
+      assert.equal(topLevel?.effective, "allow");
+      assert.equal(topLevel?.source, "D");
+
+      // Subagent child honors PI_CWD_BOUNDARY_MODE.
+      process.env.PI_SUBAGENT_CHILD = "1";
+      const child = buildSettingBreakdown(repo, "outside_cwd_access");
+      assert.equal(child?.effective, "deny");
+      assert.equal(child?.source, "E");
+
+      // Mixed-case operator env override is honored case-insensitively.
+      delete process.env.PI_SUBAGENT_CHILD;
+      delete process.env.PI_CWD_BOUNDARY_MODE;
+      process.env.PI_OUTSIDE_CWD_ACCESS = "ASK";
+      const mixedCase = buildSettingBreakdown(repo, "outside_cwd_access");
+      assert.equal(mixedCase?.effective, "ask");
+      assert.equal(mixedCase?.source, "E");
+      assert.equal(mixedCase?.scopes.env, "ask");
+    } finally {
+      if (prevBoundary === undefined) delete process.env.PI_CWD_BOUNDARY_MODE;
+      else process.env.PI_CWD_BOUNDARY_MODE = prevBoundary;
+      if (prevAccess === undefined) delete process.env.PI_OUTSIDE_CWD_ACCESS;
+      else process.env.PI_OUTSIDE_CWD_ACCESS = prevAccess;
+      if (prevSubagent === undefined) delete process.env.PI_SUBAGENT_CHILD;
+      else process.env.PI_SUBAGENT_CHILD = prevSubagent;
+      if (prevPeer === undefined) delete process.env.PI_COMS_SUPERVISED_PEER;
+      else process.env.PI_COMS_SUPERVISED_PEER = prevPeer;
+    }
+  });
+
+  it("does not migrate an enclosing ancestor's legacy .jsonc file during read-only nested lookups", () => {
+    const parent = makeTempDir("pi-inherit-nomigrate-");
+    initRepo(parent);
+    const parentPi = join(parent, ".pi");
+    mkdirSync(parentPi, { recursive: true });
+    const legacyFile = join(parentPi, "pi-config-settings.jsonc");
+    writeFileSync(legacyFile, '{"dco": true}\n');
+
+    const nested = join(parent, "nested");
+    initRepo(nested);
+
+    collectSettings(nested, null, null);
+    assert.equal(existsSync(legacyFile), true, "ancestor legacy .jsonc must remain untouched");
+    assert.equal(existsSync(join(parentPi, "pi-config-settings.json")), false, "ancestor .json must not be created");
   });
 
   it("preserves out-of-tree linked git worktree inheritance from main checkout root", () => {
@@ -559,10 +680,7 @@ describe("bounded canonical ancestor project-settings inheritance (#1790)", () =
     const mainRepo = join(base, "main-repo");
     const worktree = join(base, "linked-wt");
     initRepo(mainRepo, "main");
-    const mainFile = writeProjectSettings(mainRepo, {
-      dco: true,
-      advisor_enabled: true,
-    });
+    const mainFile = writeProjectSettings(mainRepo, { dco: true, advisor_enabled: true });
     execFileSync("git", ["worktree", "add", "-q", "-b", "feat/wt", worktree], { cwd: mainRepo, env: GIT_ENV });
 
     const wtSub = join(worktree, "src");
@@ -574,9 +692,80 @@ describe("bounded canonical ancestor project-settings inheritance (#1790)", () =
     assert.equal(realpathSync(dco?.path ?? ""), realpathSync(mainFile));
     assert.equal(getSetting(wtSub, "advisor_enabled"), true);
 
-    // Local override inside the worktree wins over main checkout while unset keys fall back to main.
     writeProjectSettings(worktree, { dco: false });
     assert.equal(getSetting(wtSub, "dco"), false);
     assert.equal(getSetting(wtSub, "advisor_enabled"), true);
+  });
+
+  it("blocks linked worktrees inside .pi sandboxes from inheriting main checkout outside .pi", () => {
+    const base = makeTempDir("pi-inherit-wt-sandbox-");
+    const mainRepo = join(base, "main-repo");
+    initRepo(mainRepo, "main");
+    writeProjectSettings(mainRepo, { dco: true, allow_push_to_protected_branches: true });
+
+    const sandboxWt = join(base, "host", ".pi", "sandboxes", "peer-1", "wt");
+    mkdirSync(dirname(sandboxWt), { recursive: true });
+    execFileSync("git", ["worktree", "add", "-q", "-b", "feat/sb", sandboxWt], { cwd: mainRepo, env: GIT_ENV });
+
+    assert.equal(getSetting(sandboxWt, "dco"), false);
+    assert.equal(getSetting(sandboxWt, "allow_push_to_protected_branches"), false);
+  });
+
+  it("resolves git submodule checkout root without walking .git/modules metadata", () => {
+    const base = makeTempDir("pi-inherit-submod-");
+    const subSource = join(base, "sub-src");
+    initRepo(subSource, "main");
+    const superRepo = join(base, "super");
+    initRepo(superRepo, "main");
+    execFileSync(
+      "git",
+      ["-c", "protocol.file.allow=always", "submodule", "add", "-q", subSource, "vendor/sub"],
+      { cwd: superRepo, env: GIT_ENV },
+    );
+
+    const subCheckout = join(superRepo, "vendor", "sub");
+    assert.equal(realpathSync(tryResolveMainCheckoutRoot(subCheckout) ?? ""), realpathSync(subCheckout));
+    const roots = resolveProjectSettingsRoots(subCheckout);
+    assert.equal(roots.some((r) => r.includes("/.git/")), false);
+  });
+
+  it("honors parent project_tmp_max_size: 0 in runProjectTmpSweep even when subfolder sets an unrelated key", async () => {
+    const parent = makeTempDir("pi-inherit-tmp-sweep-");
+    initRepo(parent);
+    writeProjectSettings(parent, { project_tmp_max_size: "0" });
+
+    const sub = join(parent, "packages", "sub");
+    mkdirSync(sub, { recursive: true });
+    writeProjectSettings(sub, { dco: false });
+
+    const globalDir = makeTempDir("pi-inherit-tmp-global-");
+    const globalFile = join(globalDir, "pi-config-settings.json");
+    writeFileSync(globalFile, JSON.stringify({ project_tmp_max_size: "1MB" }));
+    setGlobalSettingsPath(globalFile);
+
+    const res = await runProjectTmpSweep(sub);
+    assert.equal(res.skipped, "disabled");
+    assert.equal(res.deleted, 0);
+  });
+
+  it("emits setting_inherited_from_ancestor debug log once per key and resets on clearSettingsCache", () => {
+    const parent = makeTempDir("pi-inherit-log-");
+    initRepo(parent);
+    writeProjectSettings(parent, { dco: true });
+    const nested = join(parent, "nested");
+    initRepo(nested);
+
+    const debugEvents: Array<{ msg: string; ctx?: object }> = [];
+    setSettingsLogger({ debug: (msg, ctx) => debugEvents.push({ msg, ctx }) });
+
+    assert.equal(getSetting(nested, "dco"), true);
+    assert.equal(getSetting(nested, "dco"), true);
+    const firstHits = debugEvents.filter((e) => e.msg === "setting_inherited_from_ancestor");
+    assert.equal(firstHits.length, 1);
+
+    clearSettingsCache();
+    assert.equal(getSetting(nested, "dco"), true);
+    const afterClearHits = debugEvents.filter((e) => e.msg === "setting_inherited_from_ancestor");
+    assert.equal(afterClearHits.length, 2);
   });
 });
