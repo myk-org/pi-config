@@ -5136,7 +5136,8 @@ function parseGhApiRepoEndpoint(
   const noHash = trimmed.replace(/#.*$/, "");
   const qIdx = noHash.indexOf("?");
   const rawPath = (qIdx >= 0 ? noHash.slice(0, qIdx) : noHash).replace(/^\/+/, "");
-  const path = rawPath.replace(/^api\/v3\//i, "").replace(/\/+$/, "");
+  // Never strip `api/v3/` from relative endpoints: `gh api` already prepends its host API base.
+  const path = rawPath.replace(/\/+$/, "");
   return { host, path, hasQuery: qIdx >= 0 };
 }
 

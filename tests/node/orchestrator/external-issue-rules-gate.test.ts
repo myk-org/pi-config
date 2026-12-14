@@ -339,6 +339,13 @@ describe("extractInspectedIssueRuleRepos (#1776)", () => {
     );
   });
 
+  it("ignores relative endpoints prefixed with api/v3", () => {
+    assert.deepEqual(
+      extractInspectedIssueRuleRepos("gh api api/v3/repos/other/repo/contents/CONTRIBUTING.md"),
+      [],
+    );
+  });
+
   it("ignores gh api text inside echo arguments", () => {
     assert.deepEqual(
       extractInspectedIssueRuleRepos('echo "gh api repos/other/repo/contents/.github/ISSUE_TEMPLATE"'),
