@@ -1540,7 +1540,8 @@ let usageTreeOpen = false;
 let reposSectionOpen = true;
 const expandedUsageProjects = new Set();
 const expandedUsagePeerGroups = new Set();
-let lastAutoExpandedUsageTarget = "";
+let lastAutoExpandedOuterTarget = "";
+let lastAutoExpandedPeerTarget = "";
 let usageData = null;
 let usageActiveDaysScopeKey = "";
 let usageRequestSeq = 0;
@@ -3095,7 +3096,7 @@ async function fetchUsage(force) {
     const prevScopeKey = usageActiveDaysScopeKey;
     usageData = data;
     usageActiveDaysScopeKey = scopeKey;
-    autoExpandActiveUsagePath();
+    autoExpandActiveUsagePeerGroup();
     if (usageCalendarOpen && scopeKey !== prevScopeKey && !hasCustomDateRange()) {
       syncCalendarMonthToAnchor();
     }
@@ -3120,46 +3121,58 @@ function persistUsageSelection() {
   writeStorage(USAGE_SEARCH_KEY, usageSearchQuery);
 }
 
-function autoExpandActiveUsagePath() {
-  let changed = false;
-  if (usageSelectedProject && !usageTreeOpen) {
-    usageTreeOpen = true;
-    writeStorage(USAGE_TREE_OPEN_KEY, "1");
-    changed = true;
-  }
-  if (usageSelectedProject && usageSelectedSession && !expandedUsageProjects.has(usageSelectedProject)) {
-    expandedUsageProjects.add(usageSelectedProject);
-    persistExpandedUsageProjects();
-    changed = true;
-  }
+function autoExpandActiveUsagePeerGroup() {
   if (!usageSelectedProject || !usageSelectedSession) {
-    lastAutoExpandedUsageTarget = "";
-  } else if (usageData && Array.isArray(usageData.projects)) {
-    const target = `${usageSelectedProject}\0${usageSelectedSession}`;
-    if (lastAutoExpandedUsageTarget !== target) {
-      const proj = usageData.projects.find((p) => String(p.project_key || "") === usageSelectedProject);
-      if (proj) {
-        lastAutoExpandedUsageTarget = target;
-        const grouped = groupUsageProjectSessions(proj.sessions || []);
-        let peerGroupToOpen = "";
-        for (const node of grouped.nodes) {
-          if (node.peers.some((peer) => sessionKeyOf(peer) === usageSelectedSession || String(peer.session_id || "") === usageSelectedSession)) {
-            const parentExpandId = String(node.session.session_id || "").trim() || sessionKeyOf(node.session);
-            peerGroupToOpen = usageParentPeersKey(usageSelectedProject, parentExpandId);
-            break;
-          }
-        }
-        if (!peerGroupToOpen && grouped.orphanPeers.some((peer) => sessionKeyOf(peer) === usageSelectedSession || String(peer.session_id || "") === usageSelectedSession)) {
-          peerGroupToOpen = usageOrphanPeersKey(usageSelectedProject);
-        }
-        if (peerGroupToOpen && !expandedUsagePeerGroups.has(peerGroupToOpen)) {
-          expandedUsagePeerGroups.add(peerGroupToOpen);
-          persistExpandedUsagePeerGroups();
-          changed = true;
-        }
-      }
+    lastAutoExpandedPeerTarget = "";
+    return false;
+  }
+  if (!usageData || !Array.isArray(usageData.projects)) return false;
+  const proj = usageData.projects.find((p) => String(p.project_key || "") === usageSelectedProject);
+  if (!proj) return false;
+  const grouped = groupUsageProjectSessions(proj.sessions || []);
+  let peerGroupToOpen = "";
+  for (const node of grouped.nodes) {
+    if (node.peers.some((peer) => sessionKeyOf(peer) === usageSelectedSession || String(peer.session_id || "") === usageSelectedSession)) {
+      const parentExpandId = String(node.session.session_id || "").trim() || sessionKeyOf(node.session);
+      peerGroupToOpen = usageParentPeersKey(usageSelectedProject, parentExpandId);
+      break;
     }
   }
+  if (!peerGroupToOpen && grouped.orphanPeers.some((peer) => sessionKeyOf(peer) === usageSelectedSession || String(peer.session_id || "") === usageSelectedSession)) {
+    peerGroupToOpen = usageOrphanPeersKey(usageSelectedProject);
+  }
+  // Key dedup by resolved group so date-range changes moving a peer between parent and orphan
+  // groups open the new container without fighting manual collapse while the group is unchanged.
+  const target = `${usageSelectedProject}\0${usageSelectedSession}\0${peerGroupToOpen}`;
+  if (lastAutoExpandedPeerTarget === target) return false;
+  lastAutoExpandedPeerTarget = target;
+  if (peerGroupToOpen && !expandedUsagePeerGroups.has(peerGroupToOpen)) {
+    expandedUsagePeerGroups.add(peerGroupToOpen);
+    persistExpandedUsagePeerGroups();
+    return true;
+  }
+  return false;
+}
+
+function autoExpandActiveUsagePath() {
+  let changed = false;
+  const outerTarget = usageSelectedProject ? `${usageSelectedProject}\0${usageSelectedSession}` : "";
+  if (!outerTarget) {
+    lastAutoExpandedOuterTarget = "";
+  } else if (lastAutoExpandedOuterTarget !== outerTarget) {
+    lastAutoExpandedOuterTarget = outerTarget;
+    if (!usageTreeOpen) {
+      usageTreeOpen = true;
+      writeStorage(USAGE_TREE_OPEN_KEY, "1");
+      changed = true;
+    }
+    if (usageSelectedSession && !expandedUsageProjects.has(usageSelectedProject)) {
+      expandedUsageProjects.add(usageSelectedProject);
+      persistExpandedUsageProjects();
+      changed = true;
+    }
+  }
+  if (autoExpandActiveUsagePeerGroup()) changed = true;
   if (changed) applySidebarTreeStates();
 }
 

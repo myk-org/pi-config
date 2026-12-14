@@ -3762,9 +3762,13 @@ export function prepareSandboxAgentDir(opts) {
 }
 
 /**
- * Snapshot existing session transcript IDs / stems inside `sandboxDir/agent-dir/sessions`
+ * Snapshot existing session transcript IDs inside `sandboxDir/agent-dir/sessions`
  * so changing `parentPiSessionId` on sandbox reuse never re-attributes older transcripts
- * to the new owner. Reads at most the first 4 KiB of each JSONL header for `session.id`.
+ * to the new owner. Hardened against container-controlled symlink/FIFO races: verifies every
+ * directory segment with `lstatSync` (rejecting symlinks), opens leaves with
+ * `O_RDONLY | O_NOFOLLOW | O_NONBLOCK`, confirms `fstatSync(fd).isFile()`, and reads at most
+ * 4 KiB of the first JSONL header line for `session.id` (falling back to filename stem only
+ * when no valid header `id` is present).
  */
 function snapshotExistingSandboxSessionParents(sandboxDir, existingParents, ownerParentId) {
   const out = {};
@@ -3775,7 +3779,25 @@ function snapshotExistingSandboxSessionParents(sandboxDir, existingParents, owne
       }
     }
   }
-  const sessionsRoot = path.join(sandboxDir, "agent-dir", "sessions");
+  const isRealDirNoSymlink = (targetPath) => {
+    try {
+      const st = fs.lstatSync(targetPath);
+      return st.isDirectory() && !st.isSymbolicLink();
+    } catch {
+      return false;
+    }
+  };
+  const agentDir = path.join(sandboxDir, "agent-dir");
+  const sessionsRoot = path.join(agentDir, "sessions");
+  if (!isRealDirNoSymlink(agentDir) || !isRealDirNoSymlink(sessionsRoot)) {
+    return out;
+  }
+  let realSessionsRoot;
+  try {
+    realSessionsRoot = fs.realpathSync(sessionsRoot);
+  } catch {
+    return out;
+  }
   let subdirs;
   try {
     subdirs = fs.readdirSync(sessionsRoot, { withFileTypes: true });
@@ -3783,33 +3805,47 @@ function snapshotExistingSandboxSessionParents(sandboxDir, existingParents, owne
     return out;
   }
   const normalizedOwner = typeof ownerParentId === "string" ? ownerParentId.trim() : "";
+  const openFlags =
+    fs.constants.O_RDONLY |
+    (fs.constants.O_NOFOLLOW || 0) |
+    (fs.constants.O_NONBLOCK || 0);
   const recordFile = (fullPath, fileName) => {
-    const stem = fileName.endsWith(".jsonl") ? fileName.slice(0, -6) : "";
-    if (stem && !Object.prototype.hasOwnProperty.call(out, stem)) {
-      out[stem] = normalizedOwner;
-    }
+    let fd = -1;
     try {
-      const fd = fs.openSync(fullPath, "r");
-      try {
-        const buf = Buffer.alloc(4096);
-        const bytesRead = fs.readSync(fd, buf, 0, buf.length, 0);
-        const firstLine = buf.subarray(0, bytesRead).toString("utf8").split("\n", 1)[0] || "";
-        const parsed = JSON.parse(firstLine);
-        const sid = typeof parsed?.id === "string" ? parsed.id.trim() : "";
-        if (sid && !Object.prototype.hasOwnProperty.call(out, sid)) {
-          out[sid] = normalizedOwner;
-        }
-      } finally {
-        fs.closeSync(fd);
+      const parentReal = fs.realpathSync(path.dirname(fullPath));
+      if (parentReal !== realSessionsRoot && !parentReal.startsWith(`${realSessionsRoot}${path.sep}`)) {
+        return;
       }
-    } catch { /* ignore unreadable/partial transcript */ }
+      fd = fs.openSync(fullPath, openFlags);
+      const st = fs.fstatSync(fd);
+      if (!st.isFile()) return;
+      const buf = Buffer.alloc(4096);
+      const bytesRead = fs.readSync(fd, buf, 0, buf.length, 0);
+      const firstLine = buf.subarray(0, bytesRead).toString("utf8").split("\n", 1)[0] || "";
+      let sid = "";
+      try {
+        const parsed = JSON.parse(firstLine);
+        if (typeof parsed?.id === "string" && parsed.id.trim()) {
+          sid = parsed.id.trim();
+        }
+      } catch { /* partial/invalid header falls back to stem */ }
+      const stem = fileName.endsWith(".jsonl") ? fileName.slice(0, -6) : "";
+      const key = sid || stem;
+      if (key && !Object.prototype.hasOwnProperty.call(out, key)) {
+        out[key] = normalizedOwner;
+      }
+    } catch { /* ignore ELOOP, ENOENT, non-regular or unreadable transcript */ } finally {
+      if (fd >= 0) {
+        try { fs.closeSync(fd); } catch { /* ignore */ }
+      }
+    }
   };
   for (const entry of subdirs) {
     if (entry.isSymbolicLink()) continue;
     const entryPath = path.join(sessionsRoot, entry.name);
     if (entry.isFile() && entry.name.endsWith(".jsonl")) {
       recordFile(entryPath, entry.name);
-    } else if (entry.isDirectory()) {
+    } else if (entry.isDirectory() && isRealDirNoSymlink(entryPath)) {
       try {
         for (const sub of fs.readdirSync(entryPath, { withFileTypes: true })) {
           if (!sub.isSymbolicLink() && sub.isFile() && sub.name.endsWith(".jsonl")) {
@@ -4238,7 +4274,6 @@ export function prepareSandboxWorkspace(opts) {
       sourceCwd: resolvedSource,
       containerName,
       ...clonedParent,
-      parentPiSessionId: incomingParentPiSessionId,
     });
     log.info("sandbox_workspace_cloned", {
       sourceCwd: resolvedSource,

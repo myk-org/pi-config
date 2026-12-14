@@ -532,36 +532,40 @@ describe("UsagePanel collapsible UI parity (#1632)", () => {
     return base;
   }
 
-  it("exposes is_peer and parent_session_id on /api/usage session rows", async () => {
-    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-usage-peer-fields-"));
-    try {
-      const dbPath = path.join(tmpDir, "usage.db");
-      const db = new DatabaseSync(dbPath);
-      db.exec(`
-        CREATE TABLE indexed_files (
-          path TEXT PRIMARY KEY, inode INTEGER NOT NULL, mtime_ns INTEGER NOT NULL, size INTEGER NOT NULL,
-          byte_offset INTEGER NOT NULL DEFAULT 0, prefix_hash TEXT NOT NULL DEFAULT '',
-          project_key TEXT NOT NULL, project_name TEXT NOT NULL,
-          session_id TEXT NOT NULL DEFAULT '', session_cwd TEXT NOT NULL DEFAULT '',
-          session_name TEXT NOT NULL DEFAULT '', first_ts TEXT NOT NULL DEFAULT '', last_ts TEXT NOT NULL DEFAULT '',
-          source_kind TEXT NOT NULL DEFAULT 'host', is_peer INTEGER NOT NULL DEFAULT 0,
-          parent_session_id TEXT NOT NULL DEFAULT ''
-        );
-        CREATE TABLE usage_buckets (
-          file_path TEXT NOT NULL, day TEXT NOT NULL, provider TEXT NOT NULL, model TEXT NOT NULL,
-          kind TEXT NOT NULL DEFAULT 'assistant', turns INTEGER NOT NULL DEFAULT 0,
-          input_tokens INTEGER NOT NULL DEFAULT 0, output_tokens INTEGER NOT NULL DEFAULT 0,
-          cache_read_tokens INTEGER NOT NULL DEFAULT 0, cache_write_tokens INTEGER NOT NULL DEFAULT 0,
-          reasoning_tokens INTEGER NOT NULL DEFAULT 0, total_tokens INTEGER NOT NULL DEFAULT 0,
-          cost_usd REAL NOT NULL DEFAULT 0.0, PRIMARY KEY (file_path, day, provider, model, kind)
-        );
-      `);
-      db.prepare("INSERT INTO indexed_files VALUES ('/tmp/main.jsonl', 1, 1, 100, 100, '', '/workspace/pi-config', 'pi-config', 'main-uuid-1', '/workspace/pi-config', 'Main Orchestrator', '2026-05-10T09:00:00Z', '2026-05-10T09:30:00Z', 'host', 0, '')").run();
-      db.prepare("INSERT INTO indexed_files VALUES ('/tmp/peer1.jsonl', 2, 1, 100, 100, '', '/workspace/pi-config', 'pi-config', 'peer-uuid-1', '/workspace/pi-config', 'peer:feat-1778', '2026-05-10T09:05:00Z', '2026-05-10T09:20:00Z', 'sandbox', 1, 'main-uuid-1')").run();
-      db.prepare("INSERT INTO usage_buckets VALUES ('/tmp/main.jsonl', '2026-05-10', 'anthropic', 'claude-sonnet-4-5', 'assistant', 5, 500, 200, 0, 0, 0, 700, 1.00)").run();
-      db.prepare("INSERT INTO usage_buckets VALUES ('/tmp/peer1.jsonl', '2026-05-10', 'google', 'gemini-4-neon', 'peer', 3, 300, 100, 0, 0, 0, 400, 0.45)").run();
-      db.close();
+  function createPeerUsageDb(tmpDir: string): string {
+    const dbPath = path.join(tmpDir, "usage.db");
+    const db = new DatabaseSync(dbPath);
+    db.exec(`
+      CREATE TABLE indexed_files (
+        path TEXT PRIMARY KEY, inode INTEGER NOT NULL, mtime_ns INTEGER NOT NULL, size INTEGER NOT NULL,
+        byte_offset INTEGER NOT NULL DEFAULT 0, prefix_hash TEXT NOT NULL DEFAULT '',
+        project_key TEXT NOT NULL, project_name TEXT NOT NULL,
+        session_id TEXT NOT NULL DEFAULT '', session_cwd TEXT NOT NULL DEFAULT '',
+        session_name TEXT NOT NULL DEFAULT '', first_ts TEXT NOT NULL DEFAULT '', last_ts TEXT NOT NULL DEFAULT '',
+        source_kind TEXT NOT NULL DEFAULT 'host', is_peer INTEGER NOT NULL DEFAULT 0,
+        parent_session_id TEXT NOT NULL DEFAULT ''
+      );
+      CREATE TABLE usage_buckets (
+        file_path TEXT NOT NULL, day TEXT NOT NULL, provider TEXT NOT NULL, model TEXT NOT NULL,
+        kind TEXT NOT NULL DEFAULT 'assistant', turns INTEGER NOT NULL DEFAULT 0,
+        input_tokens INTEGER NOT NULL DEFAULT 0, output_tokens INTEGER NOT NULL DEFAULT 0,
+        cache_read_tokens INTEGER NOT NULL DEFAULT 0, cache_write_tokens INTEGER NOT NULL DEFAULT 0,
+        reasoning_tokens INTEGER NOT NULL DEFAULT 0, total_tokens INTEGER NOT NULL DEFAULT 0,
+        cost_usd REAL NOT NULL DEFAULT 0.0, PRIMARY KEY (file_path, day, provider, model, kind)
+      );
+    `);
+    db.prepare("INSERT INTO indexed_files VALUES ('/tmp/main.jsonl', 1, 1, 100, 100, '', '/workspace/pi-config', 'pi-config', 'main-uuid-1', '/workspace/pi-config', 'Main Orchestrator', '2026-05-10T09:00:00Z', '2026-05-10T09:30:00Z', 'host', 0, '')").run();
+    db.prepare("INSERT INTO indexed_files VALUES ('/tmp/peer1.jsonl', 2, 1, 100, 100, '', '/workspace/pi-config', 'pi-config', 'peer-uuid-1', '/workspace/pi-config', 'peer:feat-1778', '2026-05-10T09:05:00Z', '2026-05-10T09:20:00Z', 'sandbox', 1, 'main-uuid-1')").run();
+    db.prepare("INSERT INTO usage_buckets VALUES ('/tmp/main.jsonl', '2026-05-10', 'anthropic', 'claude-sonnet-4-5', 'assistant', 5, 500, 200, 0, 0, 0, 700, 1.00)").run();
+    db.prepare("INSERT INTO usage_buckets VALUES ('/tmp/peer1.jsonl', '2026-05-10', 'google', 'gemini-4-neon', 'peer', 3, 300, 100, 0, 0, 0, 400, 0.45)").run();
+    db.close();
+    return dbPath;
+  }
 
+  it("exposes is_peer flag on /api/usage session rows", async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-usage-is-peer-"));
+    try {
+      const dbPath = createPeerUsageDb(tmpDir);
       const router = createPidashApiRouter({
         getPort: () => 18281,
         getPiClients: () => new Map(),
@@ -573,8 +577,27 @@ describe("UsagePanel collapsible UI parity (#1632)", () => {
       assert.equal(res.statusCode, 200);
       const byId = new Map<string, any>(res.json.projects[0].sessions.map((s: any) => [s.session_id, s]));
       assert.equal(byId.get("main-uuid-1").is_peer, false);
-      assert.equal(byId.get("main-uuid-1").parent_session_id, "");
       assert.equal(byId.get("peer-uuid-1").is_peer, true);
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("exposes parent_session_id linkage on /api/usage session rows", async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-usage-parent-sid-"));
+    try {
+      const dbPath = createPeerUsageDb(tmpDir);
+      const router = createPidashApiRouter({
+        getPort: () => 18281,
+        getPiClients: () => new Map(),
+        getBrowserCount: () => 0,
+        getAsyncAgents: () => [],
+        usageDbPath: dbPath,
+      } as unknown as PidashApiDeps);
+      const res = await invokeRouter(router, { urlPath: "/api/usage?period=all", host: "127.0.0.1:18281" });
+      assert.equal(res.statusCode, 200);
+      const byId = new Map<string, any>(res.json.projects[0].sessions.map((s: any) => [s.session_id, s]));
+      assert.equal(byId.get("main-uuid-1").parent_session_id, "");
       assert.equal(byId.get("peer-uuid-1").parent_session_id, "main-uuid-1");
     } finally {
       fs.rmSync(tmpDir, { recursive: true, force: true });
@@ -683,5 +706,33 @@ describe("UsagePanel collapsible UI parity (#1632)", () => {
     const copyZNode = elements(treeSection, "div").find((d) => d.getAttribute("data-usage-parent-node") === `${sharedUuid}#zzzz`)!;
     assert.ok(copyANode.textContent.includes("1 peer"));
     assert.equal(copyZNode.textContent.includes("1 peer"), false);
+  });
+
+  it("opens orphan Peers group in UsagePanel when period filter hides selected peer parent", async () => {
+    const withParent = makeNestedPeersPayload();
+    const withoutParent = makeNestedPeersPayload();
+    withoutParent.projects[0].sessions = withoutParent.projects[0].sessions.filter((s) => s.session_id !== "main-uuid-1");
+    globalThis.localStorage.setItem("pidash.usage.project", "/workspace/pi-config");
+    globalThis.localStorage.setItem("pidash.usage.session", "peer-uuid-1#bbb");
+    globalThis.fetch = (async (url: any) => {
+      if (String(url).startsWith("/api/daemons")) return { ok: true, status: 200, json: async () => ({}) };
+      if (String(url).includes("period=7d")) return { ok: true, status: 200, json: async () => withoutParent };
+      return { ok: true, status: 200, json: async () => withParent };
+    }) as any;
+
+    const container = await mountPanel();
+    const treeSection = elements(container, "div").find((d) => d.getAttribute("data-testid") === "usage-section-tree")!;
+    await act(async () => {
+      (elements(treeSection, "button").find((b) => b.textContent.includes("Projects Tree")) as FakeElement).dispatchEvent(new MouseEvent("click", { bubbles: true }));
+    });
+    assert.ok(treeSection.textContent.includes("peer:feat-1778"));
+
+    // Switch to 7d where parent main-uuid-1 has no turns so peer-uuid-1 moves to orphan Peers group
+    await act(async () => {
+      (elements(container, "button").find((b) => b.textContent.trim() === "7d") as FakeElement).dispatchEvent(new MouseEvent("click", { bubbles: true }));
+    });
+    await act(async () => { await Promise.resolve(); });
+    assert.ok(treeSection.textContent.includes("Peers (2)"));
+    assert.ok(treeSection.textContent.includes("peer:feat-1778"));
   });
 });

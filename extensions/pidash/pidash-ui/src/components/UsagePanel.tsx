@@ -466,7 +466,8 @@ export function UsagePanel({ session, notify }: Props) {
   const requestSeqRef = useRef(0);
   const abortRef = useRef<AbortController | null>(null);
   const activeDaysScopeKeyRef = useRef<string>("");
-  const lastAutoExpandedSelectionRef = useRef<string>("");
+  const lastAutoExpandedOuterRef = useRef<string>("");
+  const lastAutoExpandedPeerRef = useRef<string>("");
   const hasCustomRange = Boolean(fromDay || toDay);
   const currentScopeKey = selectedProjectKey
     ? `${selectedProjectKey}\0${selectedSessionId || ""}`
@@ -487,26 +488,29 @@ export function UsagePanel({ session, notify }: Props) {
   }, [selectedProjectKey, selectedSessionId]);
 
   // Auto-expand the owning project & peer group when a peer selection is restored on reload
-  // or resolved after a data fetch/refresh, without fighting subsequent manual collapse.
+  // or moves between parent and orphan groups after a date-range filter change, without
+  // fighting subsequent manual collapse while the resolved container is unchanged.
   useEffect(() => {
     if (!selectedProjectKey || !selectedSessionId) {
-      lastAutoExpandedSelectionRef.current = "";
+      lastAutoExpandedOuterRef.current = "";
+      lastAutoExpandedPeerRef.current = "";
       return;
     }
     if (!data) return;
-    const target = `${selectedProjectKey}\0${selectedSessionId}`;
-    if (lastAutoExpandedSelectionRef.current === target) return;
     const proj = data.projects.find((p) => p.project_key === selectedProjectKey);
     if (!proj) return;
-    lastAutoExpandedSelectionRef.current = target;
 
-    setExpandedProjects((prev) => {
-      if (prev.has(selectedProjectKey)) return prev;
-      const next = new Set(prev);
-      next.add(selectedProjectKey);
-      writeLocal(STORAGE_EXPANDED_PROJECTS_KEY, JSON.stringify(Array.from(next)));
-      return next;
-    });
+    const outerTarget = `${selectedProjectKey}\0${selectedSessionId}`;
+    if (lastAutoExpandedOuterRef.current !== outerTarget) {
+      lastAutoExpandedOuterRef.current = outerTarget;
+      setExpandedProjects((prev) => {
+        if (prev.has(selectedProjectKey)) return prev;
+        const next = new Set(prev);
+        next.add(selectedProjectKey);
+        writeLocal(STORAGE_EXPANDED_PROJECTS_KEY, JSON.stringify(Array.from(next)));
+        return next;
+      });
+    }
 
     const grouped = groupUsageSessions(proj.sessions);
     let peerGroupToOpen = "";
@@ -523,6 +527,9 @@ export function UsagePanel({ session, notify }: Props) {
     ) {
       peerGroupToOpen = usageOrphanPeersKey(selectedProjectKey);
     }
+    const peerTarget = `${selectedProjectKey}\0${selectedSessionId}\0${peerGroupToOpen}`;
+    if (lastAutoExpandedPeerRef.current === peerTarget) return;
+    lastAutoExpandedPeerRef.current = peerTarget;
     if (peerGroupToOpen) {
       setExpandedPeerGroups((prev) => {
         if (prev.has(peerGroupToOpen)) return prev;

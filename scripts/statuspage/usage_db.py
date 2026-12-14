@@ -835,6 +835,33 @@ def _is_supervision_record_live(rec: dict[str, Any]) -> bool:
     return not (rec.get("stoppedAt") or rec.get("exitedAt") or rec.get("failedAt"))
 
 
+def _parse_iso_utc(raw: str) -> datetime | None:
+    """Parse an ISO-8601 timestamp (including numeric offsets or ``Z``) into a UTC datetime."""
+    s = (raw or "").strip()
+    if not s:
+        return None
+    if s.endswith(("Z", "z")):
+        s = s[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(s)
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=UTC)
+    return dt.astimezone(UTC)
+
+
+def _is_ts_before(first_ts: str, boundary_ts: str) -> bool:
+    """Return True when ``first_ts`` represents an earlier instant than ``boundary_ts``."""
+    if not first_ts or not boundary_ts:
+        return False
+    first_dt = _parse_iso_utc(first_ts)
+    boundary_dt = _parse_iso_utc(boundary_ts)
+    if first_dt is not None and boundary_dt is not None:
+        return first_dt < boundary_dt
+    return first_ts < boundary_ts
+
+
 def _registry_entry_matches_supervision_record(entry: dict[str, Any], rec: dict[str, Any]) -> bool:
     """Verify a live COMS registry entry describes the same launch as an active supervision record."""
     if not _is_supervision_record_live(rec):
@@ -845,8 +872,8 @@ def _registry_entry_matches_supervision_record(entry: dict[str, Any], rec: dict[
         return rec_inst == ent_inst
     rec_container = str(rec.get("container") or "").strip()
     ent_container = str(entry.get("container") or "").strip()
-    if rec_container and ent_container:
-        return rec_container == ent_container
+    if rec_container and ent_container and rec_container != ent_container:
+        return False
     if rec_container and not ent_container and entry.get("supervised") is not True:
         return False
     rec_sid = str(rec.get("piSessionId") or rec.get("sessionId") or "").strip()
@@ -1190,7 +1217,6 @@ def _apply_peer_attribution(
     resolved_cname = ""
     is_peer = bool(prev_is_peer or sandbox_attr is not None)
     sid = (out.get("session_id") or "").strip()
-    file_stem = Path(file_path).stem
     resolved_parent = (prev_parent_session_id or out.get("parent_session_id") or "").strip()
 
     if sandbox_attr is not None:
@@ -1212,8 +1238,19 @@ def _apply_peer_attribution(
             out["project_key"] = prev_project_key or new_pk
             out["project_name"] = prev_project_name or new_pn
 
-    # 1. Transcript-specific hints from peer_index (session_id / exact file_path) always win
-    #    over sandbox-wide current owner so reused peer names never steal historical transcripts.
+    # 1. Immutable per-transcript pin in sandbox-meta.json (`sessionParents`) wins FIRST
+    #    over live revive/supervision hints so reviving a peer from another session never
+    #    moves historical spend. Keyed strictly by `sid` (never filename stem when a valid
+    #    header ID differs) so a replaced file at the same path cannot inherit an old pin.
+    sandbox_pinned = False
+    if not resolved_parent and sandbox_attr is not None:
+        session_parents = sandbox_attr.get("session_parents")
+        if isinstance(session_parents, dict) and sid and sid in session_parents:
+            resolved_parent = str(session_parents[sid] or "").strip()
+            sandbox_pinned = True
+
+    # 2. Transcript-specific hints from peer_index (session_id / exact file_path) win over
+    #    sandbox-wide current owner unless the transcript was explicitly pinned above.
     if peer_index is not None:
         if not resolved_cname:
             by_sid: dict[str, str] = peer_index["by_session_id"]
@@ -1221,7 +1258,7 @@ def _apply_peer_attribution(
             resolved_cname = (
                 by_sid.get(sid, "") or by_path.get(file_path, "") or by_path.get(os.path.normpath(file_path), "")
             )
-        if not resolved_parent:
+        if not resolved_parent and not sandbox_pinned:
             parent_by_sid: dict[str, str] = peer_index.get("parent_by_session_id", {})
             parent_by_path: dict[str, str] = peer_index.get("parent_by_session_path", {})
             resolved_parent = (
@@ -1230,24 +1267,12 @@ def _apply_peer_attribution(
                 or parent_by_path.get(os.path.normpath(file_path), "")
             )
 
-    # 2. Sandbox-meta per-transcript pinned parents (`sessionParents`) override current sandbox owner
-    #    (including explicit "" for pre-existing unowned transcripts so a new owner never claims them).
-    if not resolved_parent and sandbox_attr is not None:
-        session_parents = sandbox_attr.get("session_parents")
-        pinned_hit = False
-        if isinstance(session_parents, dict):
-            if sid and sid in session_parents:
-                resolved_parent = str(session_parents[sid] or "").strip()
-                pinned_hit = True
-            elif file_stem and file_stem in session_parents:
-                resolved_parent = str(session_parents[file_stem] or "").strip()
-                pinned_hit = True
-        if not pinned_hit:
-            # Guard against assigning a newer owner to a transcript started strictly before ownership changed.
-            parent_updated_at = str(sandbox_attr.get("parent_updated_at") or "").strip()
-            first_ts = (out.get("first_ts") or "").strip()
-            if not (parent_updated_at and first_ts and first_ts < parent_updated_at):
-                resolved_parent = str(sandbox_attr.get("parent_session_id") or "").strip()
+    # 3. Sandbox-wide current owner fallback (only if unpinned and not older than ownership change).
+    if not resolved_parent and not sandbox_pinned and sandbox_attr is not None:
+        parent_updated_at = str(sandbox_attr.get("parent_updated_at") or "").strip()
+        first_ts = (out.get("first_ts") or "").strip()
+        if not _is_ts_before(first_ts, parent_updated_at):
+            resolved_parent = str(sandbox_attr.get("parent_session_id") or "").strip()
 
     if resolved_parent and resolved_parent == sid:
         resolved_parent = ""

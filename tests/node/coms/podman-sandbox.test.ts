@@ -529,9 +529,38 @@ describe("Sandbox workspace isolation", () => {
     assert.equal(JSON.parse(fs.readFileSync(metaPath, "utf8")).parentPiSessionId, "main-pi-uuid-1111");
   });
 
-  it("updates parentPiSessionId and snapshots older transcript owners when a new owner reuses the sandbox", () => {
-    const repo = makeTempDir("pi-repo-parent-reown-");
-    const sandboxDir = makeTempDir("pi-sb-parent-reown-");
+  it("updates parentPiSessionId in sandbox-meta.json on revive when explicitly supplied", () => {
+    const repo = makeTempDir("pi-repo-parent-revive-set-");
+    const sandboxDir = makeTempDir("pi-sb-parent-revive-set-");
+    initTempGitRepo(repo, "file.txt", "v1\n");
+    const expectedContainer = buildPeerContainerName("home__alice__git__demo", "feat-1778");
+    const metaPath = path.join(sandboxDir, "sandbox-meta.json");
+
+    const cloned = prepareSandboxWorkspace({
+      sandboxDir,
+      sourceCwd: repo,
+      project: "home__alice__git__demo",
+      cname: "feat-1778",
+      containerName: expectedContainer,
+      parentPiSessionId: "main-pi-uuid-1111",
+    });
+    const revivedNewParent = prepareSandboxWorkspace({
+      sandboxDir,
+      sourceCwd: cloned.workspaceDir,
+      project: "home__alice__git__demo",
+      cname: "feat-1778",
+      containerName: expectedContainer,
+      parentPiSessionId: "main-pi-uuid-2222",
+    });
+    assert.equal(revivedNewParent.revived, true);
+    const meta = JSON.parse(fs.readFileSync(metaPath, "utf8"));
+    assert.equal(meta.parentPiSessionId, "main-pi-uuid-2222");
+    assert.ok(typeof meta.parentUpdatedAt === "string" && meta.parentUpdatedAt.length > 0);
+  });
+
+  it("snapshots prior sandbox transcript IDs into sessionParents on owner change", () => {
+    const repo = makeTempDir("pi-repo-parent-snap-");
+    const sandboxDir = makeTempDir("pi-sb-parent-snap-");
     initTempGitRepo(repo, "file.txt", "v1\n");
     const expectedContainer = buildPeerContainerName("home__alice__git__demo", "feat-1778");
     const metaPath = path.join(sandboxDir, "sandbox-meta.json");
@@ -551,7 +580,7 @@ describe("Sandbox workspace isolation", () => {
       `${JSON.stringify({ type: "session", id: "old-peer-uuid", cwd: cloned.workspaceDir })}\n`,
     );
 
-    const revivedNewParent = prepareSandboxWorkspace({
+    prepareSandboxWorkspace({
       sandboxDir,
       sourceCwd: cloned.workspaceDir,
       project: "home__alice__git__demo",
@@ -559,12 +588,76 @@ describe("Sandbox workspace isolation", () => {
       containerName: expectedContainer,
       parentPiSessionId: "main-pi-uuid-2222",
     });
-    assert.equal(revivedNewParent.revived, true);
     const meta = JSON.parse(fs.readFileSync(metaPath, "utf8"));
-    assert.equal(meta.parentPiSessionId, "main-pi-uuid-2222");
     assert.equal(meta.sessionParents["old-peer-uuid"], "main-pi-uuid-1111");
-    assert.equal(meta.sessionParents["old-peer-file"], "main-pi-uuid-1111");
-    assert.ok(typeof meta.parentUpdatedAt === "string" && meta.parentUpdatedAt.length > 0);
+    assert.equal(Object.prototype.hasOwnProperty.call(meta.sessionParents, "old-peer-file"), false);
+  });
+
+  it("preserves parentPiSessionId on re-clone after HEAD moves when omitted", () => {
+    const repo = makeTempDir("pi-repo-parent-reclone-");
+    const sandboxDir = makeTempDir("pi-sb-parent-reclone-");
+    initTempGitRepo(repo, "file.txt", "v1\n");
+    const expectedContainer = buildPeerContainerName("home__alice__git__demo", "feat-1778");
+    const metaPath = path.join(sandboxDir, "sandbox-meta.json");
+
+    prepareSandboxWorkspace({
+      sandboxDir,
+      sourceCwd: repo,
+      project: "home__alice__git__demo",
+      cname: "feat-1778",
+      containerName: expectedContainer,
+      parentPiSessionId: "main-pi-uuid-1111",
+    });
+    // Advance source HEAD to trigger a re-clone without passing parentPiSessionId
+    fs.writeFileSync(path.join(repo, "file.txt"), "v2\n");
+    execFileSync("git", ["add", "file.txt"], { cwd: repo, env: isolatedGitEnv(), stdio: "ignore" });
+    execFileSync("git", ["commit", "-m", "v2"], { cwd: repo, env: isolatedGitEnv(), stdio: "ignore" });
+
+    const recloned = prepareSandboxWorkspace({
+      sandboxDir,
+      sourceCwd: repo,
+      project: "home__alice__git__demo",
+      cname: "feat-1778",
+      containerName: expectedContainer,
+    });
+    assert.equal(recloned.cloned, true);
+    assert.equal(JSON.parse(fs.readFileSync(metaPath, "utf8")).parentPiSessionId, "main-pi-uuid-1111");
+  });
+
+  it("skips symlinked sessions root during sandbox transcript parent snapshotting", () => {
+    const repo = makeTempDir("pi-repo-parent-sym-");
+    const sandboxDir = makeTempDir("pi-sb-parent-sym-");
+    const outsideDir = makeTempDir("pi-outside-sym-");
+    initTempGitRepo(repo, "file.txt", "v1\n");
+    const expectedContainer = buildPeerContainerName("home__alice__git__demo", "feat-1778");
+    const metaPath = path.join(sandboxDir, "sandbox-meta.json");
+
+    const cloned = prepareSandboxWorkspace({
+      sandboxDir,
+      sourceCwd: repo,
+      project: "home__alice__git__demo",
+      cname: "feat-1778",
+      containerName: expectedContainer,
+      parentPiSessionId: "main-pi-uuid-1111",
+    });
+    fs.writeFileSync(
+      path.join(outsideDir, "secret.jsonl"),
+      `${JSON.stringify({ type: "session", id: "leaked-outside-id" })}\n`,
+    );
+    const agentDir = path.join(sandboxDir, "agent-dir");
+    fs.mkdirSync(agentDir, { recursive: true });
+    fs.symlinkSync(outsideDir, path.join(agentDir, "sessions"));
+
+    prepareSandboxWorkspace({
+      sandboxDir,
+      sourceCwd: cloned.workspaceDir,
+      project: "home__alice__git__demo",
+      cname: "feat-1778",
+      containerName: expectedContainer,
+      parentPiSessionId: "main-pi-uuid-2222",
+    });
+    const meta = JSON.parse(fs.readFileSync(metaPath, "utf8"));
+    assert.equal(meta.sessionParents, undefined);
   });
 });
 

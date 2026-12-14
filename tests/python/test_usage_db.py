@@ -2714,3 +2714,188 @@ def test_usage_db_clears_previous_parent_when_replaced_transcript_has_new_sessio
     assert sess["session_id"] == "brand-new-main-id"
     assert sess["is_peer"] is False
     assert sess["parent_session_id"] == ""
+
+
+def test_usage_db_keeps_sandbox_session_parent_pin_over_revive_hint(tmp_path: Path) -> None:
+    """Sandbox sessionParents pin beats a newer reviver's peers/*.json hint on first scan or rebuild."""
+    sessions_dir = tmp_path / "sessions"
+    sessions_dir.mkdir(parents=True)
+    sandboxes_dir = tmp_path / "sandboxes"
+    sb_dir = sandboxes_dir / "pi-peer-home__alice__demo-revived-11223344"
+    sb_sess = sb_dir / "agent-dir" / "sessions" / "--workspace--"
+    sb_sess.mkdir(parents=True)
+    peers_dir = tmp_path / "coms" / "peers"
+    peers_dir.mkdir(parents=True)
+    db_path = tmp_path / "usage.db"
+
+    (sb_dir / "sandbox-meta.json").write_text(
+        json.dumps({
+            "cname": "revived",
+            "project": "home__alice__demo",
+            "sourceCwd": "/home/alice/demo",
+            "containerName": sb_dir.name,
+            "parentPiSessionId": "main-reviver",
+            "sessionParents": {"peer-orig-s1": "main-original"},
+        }),
+        encoding="utf-8",
+    )
+    (peers_dir / "revived@home__alice__demo.json").write_text(
+        json.dumps({
+            "cname": "revived",
+            "project": "home__alice__demo",
+            "container": sb_dir.name,
+            "session": "peer-orig-s1",
+            "createdBySession": "main-reviver",
+            "startedAt": "2026-05-10T12:00:00Z",
+        }),
+        encoding="utf-8",
+    )
+    (sb_sess / "peer.jsonl").write_text(
+        _session_header("peer-orig-s1", str(sb_dir / "workspace"), "2026-05-10T09:00:00Z")
+        + _assistant_turn(
+            ts="2026-05-10T09:01:00Z", provider="google", model="gemini-4-neon", inp=100, out=50, cost_total=0.25
+        ),
+        encoding="utf-8",
+    )
+
+    res = usage_db.sync_and_query_usage(
+        period="all",
+        db_path=db_path,
+        sessions_dir=sessions_dir,
+        sandboxes_dir=sandboxes_dir,
+        coms_peers_dir=peers_dir,
+        force=True,
+    )
+    assert res["projects"][0]["sessions"][0]["parent_session_id"] == "main-original"
+
+
+def test_usage_db_ignores_stem_pin_when_reused_filename_has_new_session_id(tmp_path: Path) -> None:
+    """Replaced sandbox file with a new session UUID ignores any older filename-stem pin."""
+    sessions_dir = tmp_path / "sessions"
+    sessions_dir.mkdir(parents=True)
+    sandboxes_dir = tmp_path / "sandboxes"
+    sb_dir = sandboxes_dir / "pi-peer-home__alice__demo-stem-11223344"
+    sb_sess = sb_dir / "agent-dir" / "sessions" / "--workspace--"
+    sb_sess.mkdir(parents=True)
+    db_path = tmp_path / "usage.db"
+
+    (sb_dir / "sandbox-meta.json").write_text(
+        json.dumps({
+            "cname": "stem",
+            "project": "home__alice__demo",
+            "sourceCwd": "/home/alice/demo",
+            "containerName": sb_dir.name,
+            "parentPiSessionId": "main-current",
+            "sessionParents": {"slot": "main-old"},
+        }),
+        encoding="utf-8",
+    )
+    (sb_sess / "slot.jsonl").write_text(
+        _session_header("brand-new-peer-uuid", str(sb_dir / "workspace"), "2026-05-10T12:00:00Z")
+        + _assistant_turn(
+            ts="2026-05-10T12:01:00Z", provider="google", model="gemini-4-neon", inp=100, out=50, cost_total=0.20
+        ),
+        encoding="utf-8",
+    )
+
+    res = usage_db.sync_and_query_usage(
+        period="all",
+        db_path=db_path,
+        sessions_dir=sessions_dir,
+        sandboxes_dir=sandboxes_dir,
+        coms_peers_dir=tmp_path / "empty-peers",
+        force=True,
+    )
+    assert res["projects"][0]["sessions"][0]["parent_session_id"] == "main-current"
+
+
+def test_usage_db_compares_offset_timestamps_as_utc_instants(tmp_path: Path) -> None:
+    """Transcript with numeric UTC offset earlier than parentUpdatedAt does not inherit newer owner."""
+    sessions_dir = tmp_path / "sessions"
+    sessions_dir.mkdir(parents=True)
+    sandboxes_dir = tmp_path / "sandboxes"
+    sb_dir = sandboxes_dir / "pi-peer-home__alice__demo-tz-11223344"
+    sb_sess = sb_dir / "agent-dir" / "sessions" / "--workspace--"
+    sb_sess.mkdir(parents=True)
+    db_path = tmp_path / "usage.db"
+
+    # 2026-05-10T01:30:00+02:00 is 2026-05-09T23:30:00Z, which is BEFORE 2026-05-10T00:00:00Z
+    (sb_dir / "sandbox-meta.json").write_text(
+        json.dumps({
+            "cname": "tz",
+            "project": "home__alice__demo",
+            "sourceCwd": "/home/alice/demo",
+            "containerName": sb_dir.name,
+            "parentPiSessionId": "main-new",
+            "parentUpdatedAt": "2026-05-10T00:00:00Z",
+        }),
+        encoding="utf-8",
+    )
+    (sb_sess / "tz.jsonl").write_text(
+        _session_header("tz-old-s1", str(sb_dir / "workspace"), "2026-05-10T01:30:00+02:00")
+        + _assistant_turn(
+            ts="2026-05-10T01:31:00+02:00", provider="google", model="gemini-4-neon", inp=100, out=50, cost_total=0.20
+        ),
+        encoding="utf-8",
+    )
+
+    res = usage_db.sync_and_query_usage(
+        period="all",
+        db_path=db_path,
+        sessions_dir=sessions_dir,
+        sandboxes_dir=sandboxes_dir,
+        coms_peers_dir=tmp_path / "empty-peers",
+        force=True,
+    )
+    assert res["projects"][0]["sessions"][0]["parent_session_id"] == ""
+
+
+def test_usage_db_rejects_stale_container_entry_with_mismatched_child_pid(tmp_path: Path) -> None:
+    """Stale registry entry sharing container name but differing childPid does not inherit current owner."""
+    sessions_dir = tmp_path / "sessions"
+    host_dir = sessions_dir / "--home-alice-demo--"
+    host_dir.mkdir(parents=True)
+    coms_root = tmp_path / "coms"
+    peers_dir = coms_root / "peers"
+    agents_dir = coms_root / "projects" / "home__alice__demo" / "agents"
+    peers_dir.mkdir(parents=True)
+    agents_dir.mkdir(parents=True)
+    db_path = tmp_path / "usage.db"
+
+    (peers_dir / "pod@home__alice__demo.json").write_text(
+        json.dumps({
+            "cname": "pod",
+            "project": "home__alice__demo",
+            "container": "pi-peer-home__alice__demo-pod-11112222",
+            "childPid": 5555,
+            "createdBySession": "main-current",
+            "startedAt": "2026-05-10T10:00:00Z",
+        }),
+        encoding="utf-8",
+    )
+    (agents_dir / "pod-stale.json").write_text(
+        json.dumps({
+            "name": "pod",
+            "container": "pi-peer-home__alice__demo-pod-11112222",
+            "host_pid": 4444,
+            "pi_session_id": "stale-pod-s1",
+        }),
+        encoding="utf-8",
+    )
+    (host_dir / "stale.jsonl").write_text(
+        _session_header("stale-pod-s1", "/home/alice/demo", "2026-05-10T09:00:00Z")
+        + _assistant_turn(
+            ts="2026-05-10T09:01:00Z", provider="google", model="gemini-4-neon", inp=100, out=50, cost_total=0.20
+        ),
+        encoding="utf-8",
+    )
+
+    res = usage_db.sync_and_query_usage(
+        period="all",
+        db_path=db_path,
+        sessions_dir=sessions_dir,
+        sandboxes_dir=tmp_path / "empty-sandboxes",
+        coms_peers_dir=peers_dir,
+        force=True,
+    )
+    assert res["projects"][0]["sessions"][0]["parent_session_id"] == ""

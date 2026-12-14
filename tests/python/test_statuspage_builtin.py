@@ -3757,10 +3757,8 @@ const sampleUsage = {
     assert proc.returncode == 0, f"node harness failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
 
 
-def test_usage_sidebar_renders_nested_and_orphan_peers_collapsed_by_default(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Nested peer sub-trees and orphan Peers (N) render collapsed by default."""
+def test_usage_sidebar_nests_peers_collapsed_by_default(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Nested peer sub-trees render collapsed by default under their owning main session."""
     _run_usage_sidebar_node_check(
         tmp_path,
         monkeypatch,
@@ -3772,8 +3770,25 @@ def test_usage_sidebar_renders_nested_and_orphan_peers_collapsed_by_default(
   const html = inst.getTreeHtml();
   assert.ok(html.includes("Main LLM"));
   assert.ok(html.includes("2 peers"));
-  assert.ok(html.includes("Peers (1)"));
   assert.ok(!html.includes("peer:feat-1778"));
+""",
+    )
+
+
+def test_usage_sidebar_groups_orphan_peers_collapsed_by_default(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Orphan peers render under a collapsed Peers (N) fallback group by default."""
+    _run_usage_sidebar_node_check(
+        tmp_path,
+        monkeypatch,
+        """
+  const storage = new Map([["work-status-usage-expanded-projects", JSON.stringify(["/workspace/pi-config"])]]);
+  const inst = runWithStorage(storage);
+  inst.ctx.hydratePersistedTreeStates();
+  inst.ctx.renderUsageSidebarTree(sampleUsage);
+  const html = inst.getTreeHtml();
+  assert.ok(html.includes("Peers (1)"));
   assert.ok(!html.includes("peer:solo"));
 """,
     )
@@ -3887,5 +3902,65 @@ def test_usage_sidebar_keeps_peer_under_canonical_copy_for_duplicate_parent_uuid
   const copyZ = grouped.nodes.find((n) => n.session.session_key === "dup#zzzz");
   assert.equal(copyA.peers.length, 1);
   assert.equal(copyZ.peers.length, 0);
+""",
+    )
+
+
+def test_usage_sidebar_preserves_manual_collapse_on_refresh(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Refreshing Usage does not reopen a manually collapsed tree or project."""
+    _run_usage_sidebar_node_check(
+        tmp_path,
+        monkeypatch,
+        """
+  const storage = new Map();
+  const deepSearch = "?view=usage&project=%2Fworkspace%2Fpi-config&session=peer-a%23bbb";
+  const inst = runWithStorage(storage, {
+    search: deepSearch,
+    fetch: () => Promise.resolve({ ok: true, json: () => Promise.resolve(sampleUsage) }),
+  });
+  inst.ctx.applyUrlAndStorageState(false);
+  await inst.ctx.fetchUsage(false);
+  assert.equal(storage.get("work-status-usage-tree-open"), "1");
+
+  // User manually collapses outer Usage tree and clicks Refresh
+  vm.runInContext("usageTreeOpen = false;", inst.ctx);
+  storage.set("work-status-usage-tree-open", "0");
+  await inst.ctx.fetchUsage(true);
+  assert.equal(storage.get("work-status-usage-tree-open"), "0");
+""",
+    )
+
+
+def test_usage_sidebar_opens_orphan_group_when_date_filter_hides_parent(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Changing date range so a selected peer's parent vanishes auto-opens the orphan Peers group."""
+    _run_usage_sidebar_node_check(
+        tmp_path,
+        monkeypatch,
+        """
+  const storage = new Map();
+  const withoutParent = {
+    projects: [{
+      ...sampleUsage.projects[0],
+      sessions: sampleUsage.projects[0].sessions.filter((s) => s.session_id !== "main-1"),
+    }],
+  };
+  let hideParent = false;
+  const deepSearch = "?view=usage&project=%2Fworkspace%2Fpi-config&session=peer-a%23bbb";
+  const inst = runWithStorage(storage, {
+    search: deepSearch,
+    fetch: () => Promise.resolve({ ok: true, json: () => Promise.resolve(hideParent ? withoutParent : sampleUsage) }),
+  });
+  inst.ctx.applyUrlAndStorageState(false);
+  await inst.ctx.fetchUsage(false);
+  assert.ok(inst.getTreeHtml().includes('data-usage-nested-under="main-1#aaa"'));
+
+  // Subsequent fetch filters out main-1: peer-a moves to orphan group, which must auto-open
+  hideParent = true;
+  await inst.ctx.fetchUsage(true);
+  const html = inst.getTreeHtml();
+  assert.ok(html.includes('data-usage-nested-under-project="/workspace/pi-config"'));
+  assert.ok(html.includes("peer:feat-1778"));
 """,
     )
