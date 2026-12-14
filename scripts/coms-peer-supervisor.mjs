@@ -113,6 +113,10 @@ if (hasModelFlag && !isValidPeerModelToken(rawModel)) {
 const peerProvider = rawProvider || "";
 const peerModel = rawModel || "";
 const sandbox = flag("sandbox", "off");
+if (sandbox === "podman" && Boolean(peerProvider) !== Boolean(peerModel)) {
+  process.stderr.write("coms-peer-supervisor: --sandbox podman requires both --provider and --model together\n");
+  process.exit(2);
+}
 const imageTag = flag("image", "");
 const resourceArgv = [];
 for (const rFlag of ["--cpus", "--memory", "--pids-limit"]) {
@@ -336,27 +340,6 @@ function resolveHostAgentDir() {
   return path.join(os.homedir(), ".pi", "agent");
 }
 
-/**
- * Lazily load active built-in model IDs for `provider` (used only for provider-only Podman launches
- * where `--model` is omitted so retired `modelOverrides` never forward unused host credentials) (#1770).
- * Kept in the supervisor (never `podman-peer-image.mjs`) so standalone daemons stay zero-Pi-dep.
- */
-async function loadBuiltinProviderModelIds(provider) {
-  if (typeof provider !== "string" || !provider.trim()) return new Set();
-  const normalized = provider.trim();
-  try {
-    const mod = await import("@earendil-works/pi-ai/compat");
-    const models = typeof mod?.getModels === "function" ? mod.getModels(normalized) : [];
-    const ids = new Set();
-    for (const m of models ?? []) {
-      if (typeof m?.id === "string" && m.id) ids.add(m.id);
-    }
-    return ids;
-  } catch {
-    return new Set();
-  }
-}
-
 async function startPodmanPeer() {
   if (!imageTag) {
     log.error("podman_missing_image_arg", { cname, project });
@@ -540,9 +523,6 @@ async function startPodmanPeer() {
   };
   process.on("exit", closeHostBridges);
 
-  const knownModelIds = peerProvider && !peerModel
-    ? await loadBuiltinProviderModelIds(peerProvider)
-    : undefined;
   const runArgs = buildPodmanRunArgs({
     containerName,
     imageTag,
@@ -579,7 +559,6 @@ async function startPodmanPeer() {
     session,
     ...(peerProvider ? { provider: peerProvider } : {}),
     ...(peerModel ? { model: peerModel } : {}),
-    ...(knownModelIds ? { knownModelIds } : {}),
     parentSessionId: parentSessionId || undefined,
     pidashPort,
     pidashBridgeDir: pidashBridge?.bridgeDir,

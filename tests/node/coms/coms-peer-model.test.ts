@@ -660,8 +660,14 @@ describe("Podman peer model injection (#1770)", () => {
   });
 
   it("rejects malformed provider or model values in buildPodmanRunArgs", () => {
-    assert.throws(() => buildPodmanRunArgs({ ...baseOpts, provider: "-bad" }), /Invalid Podman peer provider/);
-    assert.throws(() => buildPodmanRunArgs({ ...baseOpts, model: "bad model" }), /Invalid Podman peer model/);
+    assert.throws(
+      () => buildPodmanRunArgs({ ...baseOpts, provider: "-bad", model: "ok-model" }),
+      /Invalid Podman peer provider/,
+    );
+    assert.throws(
+      () => buildPodmanRunArgs({ ...baseOpts, provider: "ok-prov", model: "bad model" }),
+      /Invalid Podman peer model/,
+    );
   });
 
   it("forwards built-in provider credential env keys by key name (e.g. XAI_API_KEY)", () => {
@@ -801,33 +807,48 @@ describe("Podman peer model injection (#1770)", () => {
     );
   });
 
-  it("excludes retired override-only IDs on provider-only launches while keeping active known models", () => {
-    const tmp = mkTmp("podman-models-provonly-");
+  it("forwards modelOverrides credentials for extension models when modelId is given", () => {
+    const tmp = mkTmp("podman-models-ext-override-");
     const modelsJsonPath = join(tmp, "models.json");
     writeFileSync(modelsJsonPath, JSON.stringify({
       providers: {
         "my-corp": {
           headers: { "X-Shared": "${SHARED_TOKEN}" },
-          models: [{ id: "corp-v1", headers: { "X-Model": "${MODEL_V1_TOKEN}" } }],
           modelOverrides: {
-            "corp-v1": { headers: { "X-Override-Extra": "${CORP_V1_OVERRIDE_TOKEN}" } },
-            "retired-builtin": { headers: { "X-Retired": "${RETIRED_MODEL_TOKEN}" } },
-            "active-builtin": { headers: { "X-Active": "${ACTIVE_BUILTIN_TOKEN}" } },
+            "ext-custom-model": { headers: { "X-Ext": "${EXT_MODEL_TOKEN}" } },
+            "other-retired-model": { headers: { "X-Retired": "${RETIRED_MODEL_TOKEN}" } },
           },
         },
       },
     }));
 
-    // Custom provider with no known built-in catalog drops override-only IDs.
     assert.deepEqual(
-      resolveProviderPassthroughEnvKeys("my-corp", modelsJsonPath, null).sort(),
-      ["CORP_V1_OVERRIDE_TOKEN", "MODEL_V1_TOKEN", "SHARED_TOKEN"],
+      resolveProviderPassthroughEnvKeys("my-corp", modelsJsonPath, "ext-custom-model").sort(),
+      ["EXT_MODEL_TOKEN", "SHARED_TOKEN"],
     );
-    // When knownModelIds supplies active built-in catalog IDs, active override is kept while retired is excluded.
-    assert.deepEqual(
-      resolveProviderPassthroughEnvKeys("my-corp", modelsJsonPath, null, new Set(["active-builtin"])).sort(),
-      ["ACTIVE_BUILTIN_TOKEN", "CORP_V1_OVERRIDE_TOKEN", "MODEL_V1_TOKEN", "SHARED_TOKEN"],
+  });
+
+  it("rejects partial provider-only or model-only overrides in Podman sandbox launches", () => {
+    assert.throws(
+      () => buildPodmanRunArgs({ ...baseOpts, provider: "xai" }),
+      /both provider and model together/i,
     );
+    assert.throws(
+      () => buildPodmanRunArgs({ ...baseOpts, model: "grok-3" }),
+      /both provider and model together/i,
+    );
+    const partialSpawn = buildPeerSpawn("/tmp/sup.mjs", {
+      cname: "peer-a",
+      sandbox: "podman",
+      image: "localhost/pi-peer:abc",
+      provider: "xai",
+    });
+    assert.equal(partialSpawn.ok, false);
+    const supRes = spawnSync(process.execPath, [
+      SUPERVISOR_SCRIPT, "peer-a", "--sandbox", "podman", "--image", "localhost/pi-peer:abc", "--provider", "xai",
+    ], { encoding: "utf8" });
+    assert.equal(supRes.status, 2);
+    assert.match(supRes.stderr, /both --provider and --model together/i);
   });
 
   it("blocks reserved container-control env keys referenced from models.json", () => {
@@ -907,12 +928,14 @@ process.exit(0);
         PI_PEER_HOME: peerHome,
         PI_PEER_CNAME: "pod-m",
         PI_PEER_PROJECT: "proj",
+        PI_PEER_PROVIDER: "google",
         PI_PEER_MODEL: "-injected",
       }),
       encoding: "utf8",
       timeout: 10_000,
     });
     assert.equal(badEntry.status, 2);
+    assert.match(badEntry.stderr, /invalid PI_PEER_MODEL/i);
   });
 });
 

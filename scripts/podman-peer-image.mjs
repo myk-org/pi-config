@@ -737,22 +737,15 @@ const RESERVED_CONTAINER_ENV_KEYS = new Set([
  * by key name (`-e KEY`) from built-in provider mappings and optional `models.json` `$NAME`/`${NAME}`
  * references matching Pi's `provider-composer` contract:
  * - Provider `headers` are always extracted (resolved in Pi's auth layer before model headers).
- * - Model headers spread `{ ...modelOverrides[id]?.headers, ...chatDefinition?.headers }` so
- *   non-conflicting override headers are preserved and same-key custom headers win.
- * - For provider-only launches (`modelId` omitted), only `models[]` entries and `modelOverrides`
- *   keys present in `knownModelIds` are forwarded (retired or orphan override IDs are ignored).
- * Excludes reserved container-control variables (#1770).
+ * - When `modelId` is supplied, model headers spread `{ ...modelOverrides[id]?.headers, ...chatDefinition?.headers }`
+ *   so non-conflicting override headers survive for built-in, custom, and extension models alike while
+ *   same-key custom headers override them.
+ * - Excludes reserved container-control variables (#1770).
  */
-export function resolveProviderPassthroughEnvKeys(
-  provider,
-  hostModelsJsonPath = null,
-  modelId = null,
-  knownModelIds = null,
-) {
+export function resolveProviderPassthroughEnvKeys(provider, hostModelsJsonPath = null, modelId = null) {
   if (typeof provider !== "string" || !provider.trim()) return [];
   const normalized = provider.trim();
   const targetModel = typeof modelId === "string" && modelId.trim() ? modelId.trim() : null;
-  const knownSet = knownModelIds ? new Set(knownModelIds) : null;
   const mapped = Object.hasOwn(PROVIDER_ENV_PASSTHROUGH_MAP, normalized)
     ? PROVIDER_ENV_PASSTHROUGH_MAP[normalized]
     : undefined;
@@ -780,36 +773,18 @@ export function resolveProviderPassthroughEnvKeys(
         addEnvRefs(entry.apiKey); // pragma: allowlist secret
         // Pi resolves provider headers in its auth layer before merging model headers.
         addHeaderObjRefs(entry.headers);
-        const modelsList = Array.isArray(entry.models) ? entry.models : [];
-        const overridesObj =
-          entry.modelOverrides && typeof entry.modelOverrides === "object" ? entry.modelOverrides : null;
-
-        const addModelHeaders = (id, chatDef) => {
+        if (targetModel) {
+          const modelsList = Array.isArray(entry.models) ? entry.models : [];
+          const overridesObj =
+            entry.modelOverrides && typeof entry.modelOverrides === "object" ? entry.modelOverrides : null;
+          const chatDef = modelsList.find((m) => m && m.id === targetModel);
           const overrideHeaders =
-            overridesObj && Object.hasOwn(overridesObj, id) ? overridesObj[id]?.headers : undefined;
+            overridesObj && Object.hasOwn(overridesObj, targetModel) ? overridesObj[targetModel]?.headers : undefined;
           const combined = {
             ...(overrideHeaders && typeof overrideHeaders === "object" ? overrideHeaders : undefined),
             ...(chatDef?.headers && typeof chatDef.headers === "object" ? chatDef.headers : undefined),
           };
           addHeaderObjRefs(combined);
-        };
-
-        if (targetModel) {
-          const chatDef = modelsList.find((m) => m && m.id === targetModel);
-          addModelHeaders(targetModel, chatDef);
-        } else {
-          const customIds = new Set();
-          for (const modelEntry of modelsList) {
-            if (!modelEntry || typeof modelEntry.id !== "string" || customIds.has(modelEntry.id)) continue;
-            customIds.add(modelEntry.id);
-            addModelHeaders(modelEntry.id, modelEntry);
-          }
-          if (overridesObj && knownSet) {
-            for (const overrideId of Object.keys(overridesObj)) {
-              if (customIds.has(overrideId) || !knownSet.has(overrideId)) continue;
-              addModelHeaders(overrideId, undefined);
-            }
-          }
         }
       }
     } catch {
@@ -4607,13 +4582,18 @@ export function buildPodmanRunArgs(opts) {
   if (opts.session) {
     envFlags.push("-e", `PI_PEER_SESSION=${opts.session}`);
   }
-  if (opts.provider !== undefined && opts.provider !== null && opts.provider !== "") {
+  const hasProvider = opts.provider !== undefined && opts.provider !== null && opts.provider !== "";
+  const hasModel = opts.model !== undefined && opts.model !== null && opts.model !== "";
+  if (hasProvider !== hasModel) {
+    throw new Error("buildPodmanRunArgs requires both provider and model together");
+  }
+  if (hasProvider) {
     if (!isValidPeerModelToken(opts.provider)) {
       throw new Error(`Invalid Podman peer provider: "${String(opts.provider)}"`);
     }
     envFlags.push("-e", `PI_PEER_PROVIDER=${opts.provider}`);
   }
-  if (opts.model !== undefined && opts.model !== null && opts.model !== "") {
+  if (hasModel) {
     if (!isValidPeerModelToken(opts.model)) {
       throw new Error(`Invalid Podman peer model: "${String(opts.model)}"`);
     }
@@ -4637,8 +4617,8 @@ export function buildPodmanRunArgs(opts) {
   const seenPassthroughKeys = new Set();
   const effectivePassthroughKeys = [
     ...passthroughKeys,
-    ...(opts.provider
-      ? resolveProviderPassthroughEnvKeys(opts.provider, opts.hostModelsJsonPath, opts.model, opts.knownModelIds)
+    ...(hasProvider
+      ? resolveProviderPassthroughEnvKeys(opts.provider, opts.hostModelsJsonPath, opts.model)
       : []),
   ];
   for (const key of effectivePassthroughKeys) {

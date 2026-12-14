@@ -424,6 +424,7 @@ export function buildPeerSpawn(
     }
     command.push("--session", session);
   }
+  let hasProvider = false;
   if (args.provider !== undefined && args.provider !== null) {
     if (typeof args.provider !== "string" || /[\x00-\x1f\x7f]/.test(args.provider)) {
       return refuse("invalid_provider", "coms peer spawn: provider must not contain control characters");
@@ -433,9 +434,11 @@ export function buildPeerSpawn(
       if (!isValidPeerModelToken(provider)) {
         return refuse("invalid_provider", "coms peer spawn: provider must not contain whitespace, control characters, or start with '-'");
       }
+      hasProvider = true;
       command.push("--provider", provider);
     }
   }
+  let hasModel = false;
   if (args.model !== undefined && args.model !== null) {
     if (typeof args.model !== "string" || /[\x00-\x1f\x7f]/.test(args.model)) {
       return refuse("invalid_model", "coms peer spawn: model must not contain control characters");
@@ -445,10 +448,14 @@ export function buildPeerSpawn(
       if (!isValidPeerModelToken(model)) {
         return refuse("invalid_model", "coms peer spawn: model must not contain whitespace, control characters, or start with '-'");
       }
+      hasModel = true;
       command.push("--model", model);
     }
   }
   if (args.sandbox === "podman") {
+    if (hasProvider !== hasModel) {
+      return refuse("partial_podman_model", "coms peer spawn: podman sandbox requires both provider and model together");
+    }
     const image = (args.image ?? "").trim();
     if (!image || /[\x00-\x1f\s]/.test(image)) {
       return refuse("invalid_image", "coms peer spawn: podman sandbox requires a valid image tag");
