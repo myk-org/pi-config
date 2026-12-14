@@ -54,16 +54,29 @@ Never manually add a signature, including raw `$PI_MODEL`, or use a manual fallb
 
 ## Issue Creation — Pre-Flight Target-Repo Rules Check (MANDATORY)
 
-Before running `gh issue create`, **always** inspect and follow the target repository's issue templates, forms, and contribution rules. Do NOT blindly apply a generic template.
+Before running `gh issue create`, determine whether the target is the **current local repository** or an **external repository**, and follow the matching path below.
 
-### 1. Resolve Target Repository
+### 1. Resolve Target Repository & Local vs. External Scope
 
-Determine the target `<owner>/<repo>` from explicit `-R` / `--repo` (or `GH_REPO`), or from the current checkout's remote
-(`gh repo view --json nameWithOwner -q .nameWithOwner` or `git remote get-url origin`).
+Determine the target `<host>/<owner>/<repo>` from explicit `-R` / `--repo` / `GH_REPO`, or from the current checkout's local git config
+(`git remote get-url origin`, plus any `gh repo set-default` / `remote.<name>.gh-resolved` or `upstream` remote — do not make a remote `gh` call just to identify the
+local checkout).
 
-### 2. Inspect Target Repo Rules via Read-Only `gh api` (Ignore 404s)
+- **Current local repository** (explicit `-R`/`--repo`/`GH_REPO` matching `origin`'s host + `<owner>/<repo>`, or an implicit target with no `gh repo set-default` /
+  `upstream` remote pointing elsewhere):
+  - **Skip all remote `gh api` pre-flight calls** — do **NOT** call `gh api repos/<owner>/<repo>/contents/...` or `<owner>/.github` org fallback.
+  - Check local `.github/ISSUE_TEMPLATE*` (or legacy `.github/ISSUE_TEMPLATE.md` / `ISSUE_TEMPLATE.md` / `docs/ISSUE_TEMPLATE.md`) **on disk only if present**. If none
+    exist on disk, go straight to `gh issue create`.
+- **External repository** (`-R`/`--repo`/`GH_REPO` differing from `origin`'s host + `<owner>/<repo>`, an implicit target whose `gh repo set-default` or `upstream` remote
+  differs from `origin`, a different GitHub host, or no local `origin`):
+  - **Always** run Section 2 below before creating the issue. Do NOT blindly apply a generic template.
 
-Run read-only `gh api` checks **before** `gh issue create` (in a separate bash call so you read the output first — never chain `gh api` and `gh issue create` in one command):
+### 2. Inspect External Repo Rules via Read-Only `gh api` (External Repositories Only — Ignore 404s)
+
+**Applies strictly to external repositories.** Skip this entire section (including the `<owner>/.github` org fallback) when targeting the current local repository.
+
+For external repositories, run read-only `gh api` checks **before** `gh issue create` (in a separate bash call so you read the output first — never chain `gh api` and
+`gh issue create` in one command):
 
 1. **Issue templates & config:**
    - `gh api repos/<owner>/<repo>/contents/.github/ISSUE_TEMPLATE`
@@ -75,10 +88,10 @@ Run read-only `gh api` checks **before** `gh issue create` (in a separate bash c
    - `CONTRIBUTING.md`, `.github/CONTRIBUTING.md`, `docs/CONTRIBUTING.md`
    - `SECURITY.md`, `.github/SECURITY.md`
    - `AGENTS.md`, `CLAUDE.md`
-4. **Org-level community health fallback (per file type):**
+4. **Org-level community health fallback (external repos only, per file type):**
    - GitHub inherits default community health files from `<owner>/.github` per missing file type, not all-or-nothing.
-   - Always inspect the target repository first. Whenever a supported file type is missing (404) in the target repository — for example, when the repo defines its own
-     `CONTRIBUTING.md` but has no local `.github/ISSUE_TEMPLATE` or legacy `ISSUE_TEMPLATE.md` — check `<owner>/.github` for that missing file type
+   - Always inspect the external target repository first. Whenever a supported file type is missing (404) in the external target repository — for example, when the repo
+     defines its own `CONTRIBUTING.md` but has no `.github/ISSUE_TEMPLATE` or legacy `ISSUE_TEMPLATE.md` — check `<owner>/.github` for that missing file type
      (`repos/<owner>/.github/contents/.github/ISSUE_TEMPLATE`, `CONTRIBUTING.md`, `SECURITY.md`).
 
 For external repositories (`-R`/`--repo`/`GH_REPO`, a `gh repo set-default` remote differing from `origin`, a different GitHub host, or no local origin), the runtime
