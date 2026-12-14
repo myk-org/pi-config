@@ -671,13 +671,40 @@ describe("Podman peer model injection (#1770)", () => {
     assert.equal(xaiArgs.some((a: string) => a.includes("dummy-xai-val")), false);
   });
 
-  it("interpolates explicit $NAME and ${NAME} refs from models.json apiKey and headers", () => {
-    const tmp = mkTmp("podman-models-interp-");
+  it("interpolates $NAME from models.json apiKey", () => {
+    const tmp = mkTmp("podman-models-apikey-");
     const modelsJsonPath = join(tmp, "models.json");
     writeFileSync(modelsJsonPath, JSON.stringify({
       providers: {
         "my-corp": {
           apiKey: "$MY_CORP_TOKEN", // pragma: allowlist secret
+          models: [{ id: "corp-v1" }],
+        },
+      },
+    }));
+
+    assert.deepEqual(
+      resolveProviderPassthroughEnvKeys("my-corp", modelsJsonPath, "corp-v1"),
+      ["MY_CORP_TOKEN"],
+    );
+    const args = buildPodmanRunArgs({
+      ...baseOpts,
+      hostModelsJsonPath: modelsJsonPath,
+      provider: "my-corp",
+      model: "corp-v1",
+      env: { MY_CORP_TOKEN: "dummy-corp-val" }, // pragma: allowlist secret — fake fixture
+    });
+    const idx = args.indexOf("MY_CORP_TOKEN");
+    assert.ok(idx > 0 && args[idx - 1] === "-e");
+    assert.equal(args.some((a: string) => a.includes("dummy-corp-val")), false);
+  });
+
+  it("interpolates ${NAME} from models.json provider headers", () => {
+    const tmp = mkTmp("podman-models-headers-");
+    const modelsJsonPath = join(tmp, "models.json");
+    writeFileSync(modelsJsonPath, JSON.stringify({
+      providers: {
+        "my-corp": {
           headers: { "X-Proxy-Auth": "Bearer ${PROXY_AUTH_TOKEN}" },
           models: [{ id: "corp-v1" }],
         },
@@ -685,38 +712,28 @@ describe("Podman peer model injection (#1770)", () => {
     }));
 
     assert.deepEqual(
-      resolveProviderPassthroughEnvKeys("my-corp", modelsJsonPath, "corp-v1").sort(),
-      ["MY_CORP_TOKEN", "PROXY_AUTH_TOKEN"],
+      resolveProviderPassthroughEnvKeys("my-corp", modelsJsonPath, "corp-v1"),
+      ["PROXY_AUTH_TOKEN"],
     );
     const args = buildPodmanRunArgs({
       ...baseOpts,
       hostModelsJsonPath: modelsJsonPath,
       provider: "my-corp",
       model: "corp-v1",
-      env: {
-        MY_CORP_TOKEN: "dummy-corp-val", // pragma: allowlist secret — fake fixture
-        PROXY_AUTH_TOKEN: "dummy-proxy-val", // pragma: allowlist secret — fake fixture
-      },
+      env: { PROXY_AUTH_TOKEN: "dummy-proxy-val" }, // pragma: allowlist secret — fake fixture
     });
-    for (const key of ["MY_CORP_TOKEN", "PROXY_AUTH_TOKEN"]) {
-      const idx = args.indexOf(key);
-      assert.ok(idx > 0 && args[idx - 1] === "-e", `missing -e ${key}`);
-    }
-    assert.equal(args.some((a: string) => a.includes("dummy-corp-val") || a.includes("dummy-proxy-val")), false);
+    const idx = args.indexOf("PROXY_AUTH_TOKEN");
+    assert.ok(idx > 0 && args[idx - 1] === "-e");
+    assert.equal(args.some((a: string) => a.includes("dummy-proxy-val")), false);
   });
 
-  it("ignores bare literals, escaped $$/$!, and !command values in models.json", () => {
-    const tmp = mkTmp("podman-models-literals-");
+  it("ignores bare literal strings in models.json headers", () => {
+    const tmp = mkTmp("podman-models-bare-");
     const modelsJsonPath = join(tmp, "models.json");
     writeFileSync(modelsJsonPath, JSON.stringify({
       providers: {
         "my-corp": {
-          apiKey: "!echo NOT_AN_ENV_VAR", // pragma: allowlist secret
-          headers: {
-            "X-Bare-Literal": "BARE_LITERAL_HEADER",
-            "X-Escaped": "$$ESCAPED_VAR",
-            "X-Bang": "$!BANG_VAR",
-          },
+          headers: { "X-Bare-Literal": "BARE_LITERAL_HEADER" },
           models: [{ id: "corp-v1" }],
         },
       },
@@ -724,24 +741,55 @@ describe("Podman peer model injection (#1770)", () => {
     assert.deepEqual(resolveProviderPassthroughEnvKeys("my-corp", modelsJsonPath, "corp-v1"), []);
   });
 
-  it("applies Pi header precedence to forward only active credentials for the selected model", () => {
-    const tmp = mkTmp("podman-models-prec-");
+  it("ignores escaped $$ or $! tokens in models.json headers", () => {
+    const tmp = mkTmp("podman-models-escaped-");
+    const modelsJsonPath = join(tmp, "models.json");
+    writeFileSync(modelsJsonPath, JSON.stringify({
+      providers: {
+        "my-corp": {
+          headers: { "X-Escaped": "$$ESCAPED_VAR", "X-Bang": "$!BANG_VAR" },
+          models: [{ id: "corp-v1" }],
+        },
+      },
+    }));
+    assert.deepEqual(resolveProviderPassthroughEnvKeys("my-corp", modelsJsonPath, "corp-v1"), []);
+  });
+
+  it("ignores leading !command values in models.json apiKey", () => {
+    const tmp = mkTmp("podman-models-cmd-");
+    const modelsJsonPath = join(tmp, "models.json");
+    writeFileSync(modelsJsonPath, JSON.stringify({
+      providers: {
+        "my-corp": {
+          apiKey: "!echo $NOT_AN_ENV_VAR", // pragma: allowlist secret
+          models: [{ id: "corp-v1" }],
+        },
+      },
+    }));
+    assert.deepEqual(resolveProviderPassthroughEnvKeys("my-corp", modelsJsonPath, "corp-v1"), []);
+  });
+
+  it("keeps provider auth headers alongside merged override/custom headers for the selected model", () => {
+    const tmp = mkTmp("podman-models-merge-");
     const modelsJsonPath = join(tmp, "models.json");
     writeFileSync(modelsJsonPath, JSON.stringify({
       providers: {
         "my-corp": {
           headers: {
             "X-Shared": "${SHARED_TOKEN}",
-            "X-Proxy-Auth": "${PROVIDER_SHADOWED_TOKEN}",
+            "X-Proxy-Auth": "${PROVIDER_AUTH_TOKEN}",
           },
           models: [
-            { id: "corp-v1", headers: { "x-proxy-auth": "${MODEL_V1_TOKEN}" } },
-            { id: "corp-v2", headers: { "X-Model-Key": "${MODEL_V2_OTHER_TOKEN}" } },
+            { id: "corp-v1", headers: { "X-Proxy-Auth": "${MODEL_V1_TOKEN}", "X-Same": "${CUSTOM_WINS_TOKEN}" } },
+            { id: "corp-v2", headers: { "X-Other": "${MODEL_V2_OTHER_TOKEN}" } },
           ],
           modelOverrides: {
-            // Ignored because custom models[] entry "corp-v1" replaces the override.
-            "corp-v1": { headers: { "X-Override-Only": "${DISCARDED_OVERRIDE_TOKEN}" } },
-            "builtin-m": { headers: { "X-Proxy-Auth": "${BUILTIN_OVERRIDE_TOKEN}" } },
+            "corp-v1": {
+              headers: {
+                "X-Override-Extra": "${OVERRIDE_EXTRA_TOKEN}",
+                "X-Same": "${OVERRIDE_SHADOWED_TOKEN}",
+              },
+            },
           },
         },
       },
@@ -749,15 +797,11 @@ describe("Podman peer model injection (#1770)", () => {
 
     assert.deepEqual(
       resolveProviderPassthroughEnvKeys("my-corp", modelsJsonPath, "corp-v1").sort(),
-      ["MODEL_V1_TOKEN", "SHARED_TOKEN"],
-    );
-    assert.deepEqual(
-      resolveProviderPassthroughEnvKeys("my-corp", modelsJsonPath, "builtin-m").sort(),
-      ["BUILTIN_OVERRIDE_TOKEN", "SHARED_TOKEN"],
+      ["CUSTOM_WINS_TOKEN", "MODEL_V1_TOKEN", "OVERRIDE_EXTRA_TOKEN", "PROVIDER_AUTH_TOKEN", "SHARED_TOKEN"],
     );
   });
 
-  it("forwards model-specific header credentials for provider-only launches without a model", () => {
+  it("excludes retired override-only IDs on provider-only launches while keeping active known models", () => {
     const tmp = mkTmp("podman-models-provonly-");
     const modelsJsonPath = join(tmp, "models.json");
     writeFileSync(modelsJsonPath, JSON.stringify({
@@ -766,16 +810,23 @@ describe("Podman peer model injection (#1770)", () => {
           headers: { "X-Shared": "${SHARED_TOKEN}" },
           models: [{ id: "corp-v1", headers: { "X-Model": "${MODEL_V1_TOKEN}" } }],
           modelOverrides: {
-            "corp-v1": { headers: { "X-Replaced": "${REPLACED_OVERRIDE_TOKEN}" } },
-            "builtin-m": { headers: { "X-Override": "${BUILTIN_OVERRIDE_TOKEN}" } },
+            "corp-v1": { headers: { "X-Override-Extra": "${CORP_V1_OVERRIDE_TOKEN}" } },
+            "retired-builtin": { headers: { "X-Retired": "${RETIRED_MODEL_TOKEN}" } },
+            "active-builtin": { headers: { "X-Active": "${ACTIVE_BUILTIN_TOKEN}" } },
           },
         },
       },
     }));
 
+    // Custom provider with no known built-in catalog drops override-only IDs.
     assert.deepEqual(
       resolveProviderPassthroughEnvKeys("my-corp", modelsJsonPath, null).sort(),
-      ["BUILTIN_OVERRIDE_TOKEN", "MODEL_V1_TOKEN", "SHARED_TOKEN"],
+      ["CORP_V1_OVERRIDE_TOKEN", "MODEL_V1_TOKEN", "SHARED_TOKEN"],
+    );
+    // When knownModelIds supplies active built-in catalog IDs, active override is kept while retired is excluded.
+    assert.deepEqual(
+      resolveProviderPassthroughEnvKeys("my-corp", modelsJsonPath, null, new Set(["active-builtin"])).sort(),
+      ["ACTIVE_BUILTIN_TOKEN", "CORP_V1_OVERRIDE_TOKEN", "MODEL_V1_TOKEN", "SHARED_TOKEN"],
     );
   });
 

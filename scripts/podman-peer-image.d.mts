@@ -94,6 +94,7 @@ export declare function resolveProviderPassthroughEnvKeys(
   provider: string | null | undefined,
   hostModelsJsonPath?: string | null,
   modelId?: string | null,
+  knownModelIds?: Iterable<string> | null,
 ): string[];
 
 export interface BuildPaths {
@@ -148,6 +149,7 @@ export interface PodmanRunArgsOptions {
   session?: string;
   provider?: string;
   model?: string;
+  knownModelIds?: Iterable<string> | null;
   parentSessionId?: string;
   pidashHost?: string;
   pidiffHost?: string;

@@ -733,32 +733,26 @@ const RESERVED_CONTAINER_ENV_KEYS = new Set([
 ]);
 
 /**
- * Merge header maps case-insensitively (later headers override earlier headers with the same name).
- */
-function mergeHeaderMaps(...headerObjs) {
-  const merged = new Map();
-  for (const obj of headerObjs) {
-    if (!obj || typeof obj !== "object") continue;
-    for (const [k, v] of Object.entries(obj)) {
-      if (typeof v === "string") {
-        merged.set(k.toLowerCase(), v);
-      }
-    }
-  }
-  return merged;
-}
-
-/**
  * Resolve additional provider-scoped env credential keys to forward into a Podman peer container
  * by key name (`-e KEY`) from built-in provider mappings and optional `models.json` `$NAME`/`${NAME}`
- * references following Pi's header precedence (custom `models` entry overrides `modelOverrides`,
- * and model headers override same-named provider headers), excluding reserved container-control
- * variables (#1770).
+ * references matching Pi's `provider-composer` contract:
+ * - Provider `headers` are always extracted (resolved in Pi's auth layer before model headers).
+ * - Model headers spread `{ ...modelOverrides[id]?.headers, ...chatDefinition?.headers }` so
+ *   non-conflicting override headers are preserved and same-key custom headers win.
+ * - For provider-only launches (`modelId` omitted), only `models[]` entries and `modelOverrides`
+ *   keys present in `knownModelIds` are forwarded (retired or orphan override IDs are ignored).
+ * Excludes reserved container-control variables (#1770).
  */
-export function resolveProviderPassthroughEnvKeys(provider, hostModelsJsonPath = null, modelId = null) {
+export function resolveProviderPassthroughEnvKeys(
+  provider,
+  hostModelsJsonPath = null,
+  modelId = null,
+  knownModelIds = null,
+) {
   if (typeof provider !== "string" || !provider.trim()) return [];
   const normalized = provider.trim();
   const targetModel = typeof modelId === "string" && modelId.trim() ? modelId.trim() : null;
+  const knownSet = knownModelIds ? new Set(knownModelIds) : null;
   const mapped = Object.hasOwn(PROVIDER_ENV_PASSTHROUGH_MAP, normalized)
     ? PROVIDER_ENV_PASSTHROUGH_MAP[normalized]
     : undefined;
@@ -770,8 +764,9 @@ export function resolveProviderPassthroughEnvKeys(provider, hostModelsJsonPath =
       }
     }
   };
-  const addMergedHeaderRefs = (mergedMap) => {
-    for (const val of mergedMap.values()) addEnvRefs(val);
+  const addHeaderObjRefs = (headers) => {
+    if (!headers || typeof headers !== "object") return;
+    for (const val of Object.values(headers)) addEnvRefs(val);
   };
   if (typeof hostModelsJsonPath === "string" && hostModelsJsonPath.trim()) {
     try {
@@ -783,38 +778,36 @@ export function resolveProviderPassthroughEnvKeys(provider, hostModelsJsonPath =
           : null;
       if (entry && typeof entry === "object") {
         addEnvRefs(entry.apiKey); // pragma: allowlist secret
+        // Pi resolves provider headers in its auth layer before merging model headers.
+        addHeaderObjRefs(entry.headers);
         const modelsList = Array.isArray(entry.models) ? entry.models : [];
         const overridesObj =
           entry.modelOverrides && typeof entry.modelOverrides === "object" ? entry.modelOverrides : null;
 
+        const addModelHeaders = (id, chatDef) => {
+          const overrideHeaders =
+            overridesObj && Object.hasOwn(overridesObj, id) ? overridesObj[id]?.headers : undefined;
+          const combined = {
+            ...(overrideHeaders && typeof overrideHeaders === "object" ? overrideHeaders : undefined),
+            ...(chatDef?.headers && typeof chatDef.headers === "object" ? chatDef.headers : undefined),
+          };
+          addHeaderObjRefs(combined);
+        };
+
         if (targetModel) {
-          // Custom model entry replaces any built-in modelOverrides entry with the same ID.
-          let matchedCustomModel = null;
-          for (const modelEntry of modelsList) {
-            if (modelEntry && modelEntry.id === targetModel) {
-              matchedCustomModel = modelEntry;
-            }
-          }
-          const modelHeaders = matchedCustomModel
-            ? matchedCustomModel.headers
-            : (overridesObj && Object.hasOwn(overridesObj, targetModel)
-                ? overridesObj[targetModel]?.headers
-                : null);
-          addMergedHeaderRefs(mergeHeaderMaps(entry.headers, modelHeaders));
+          const chatDef = modelsList.find((m) => m && m.id === targetModel);
+          addModelHeaders(targetModel, chatDef);
         } else {
-          // Provider-only launch (--model omitted): Pi may choose any model under this provider,
-          // so forward provider headers plus effective headers for custom models and non-replaced overrides.
           const customIds = new Set();
-          addMergedHeaderRefs(mergeHeaderMaps(entry.headers));
           for (const modelEntry of modelsList) {
-            if (!modelEntry || typeof modelEntry.id !== "string") continue;
+            if (!modelEntry || typeof modelEntry.id !== "string" || customIds.has(modelEntry.id)) continue;
             customIds.add(modelEntry.id);
-            addMergedHeaderRefs(mergeHeaderMaps(entry.headers, modelEntry.headers));
+            addModelHeaders(modelEntry.id, modelEntry);
           }
-          if (overridesObj) {
+          if (overridesObj && knownSet) {
             for (const overrideId of Object.keys(overridesObj)) {
-              if (customIds.has(overrideId)) continue;
-              addMergedHeaderRefs(mergeHeaderMaps(entry.headers, overridesObj[overrideId]?.headers));
+              if (customIds.has(overrideId) || !knownSet.has(overrideId)) continue;
+              addModelHeaders(overrideId, undefined);
             }
           }
         }
@@ -4644,7 +4637,9 @@ export function buildPodmanRunArgs(opts) {
   const seenPassthroughKeys = new Set();
   const effectivePassthroughKeys = [
     ...passthroughKeys,
-    ...(opts.provider ? resolveProviderPassthroughEnvKeys(opts.provider, opts.hostModelsJsonPath, opts.model) : []),
+    ...(opts.provider
+      ? resolveProviderPassthroughEnvKeys(opts.provider, opts.hostModelsJsonPath, opts.model, opts.knownModelIds)
+      : []),
   ];
   for (const key of effectivePassthroughKeys) {
     if (seenPassthroughKeys.has(key) || explicitEnvKeys.has(key)) continue;
