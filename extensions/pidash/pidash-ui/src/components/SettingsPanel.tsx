@@ -74,6 +74,7 @@ export function SettingsPanel({ sendCmd, onMessage, notify, cwd }: Props) {
   // across worktrees/subdirs of one repo (Qodo R5).
   const settingsPathRef = useRef<string | null>(null);
   const settingsChainRef = useRef<string[] | null>(null);
+  const hasLoadedRef = useRef<boolean>(false);
   const ancestorRefreshNeededRef = useRef<boolean>(false);
 
   useEffect(() => {
@@ -116,7 +117,7 @@ export function SettingsPanel({ sendCmd, onMessage, notify, cwd }: Props) {
     }
     if (ancestorRefreshNeededRef.current) {
       ancestorRefreshNeededRef.current = false;
-      sendCmd("settings-get", { scope });
+      sendCmd("settings-get", { scope, refreshReason: "ancestor" });
     }
   };
 
@@ -149,6 +150,7 @@ export function SettingsPanel({ sendCmd, onMessage, notify, cwd }: Props) {
     // panel stayed blank until remounted (Qodo R6).
     settingsPathRef.current = null;
     settingsChainRef.current = null;
+    hasLoadedRef.current = false;
     ancestorRefreshNeededRef.current = false;
     setData(null);
     setDraft({});
@@ -167,6 +169,7 @@ export function SettingsPanel({ sendCmd, onMessage, notify, cwd }: Props) {
         const ownChain = settingsChainRef.current;
         const mine = (cwd ?? "").replace(/\/+$/, "");
         const isBroadcast = Boolean(sourceCwd);
+        const isAncestorRefresh = (ev as any).refreshReason === "ancestor";
         if (scope === "project") {
           if (!ownPath) {
             if (isBroadcast) {
@@ -181,7 +184,7 @@ export function SettingsPanel({ sendCmd, onMessage, notify, cwd }: Props) {
                   log.debug("ancestor project settings changed — deferring refresh until pending save settles", { evRoot });
                 } else {
                   log.debug("ancestor project settings changed — refreshing own effective settings", { evRoot });
-                  sendCmd("settings-get", { scope });
+                  sendCmd("settings-get", { scope, refreshReason: "ancestor" });
                 }
               } else {
                 log.debug("ignoring settings broadcast for a different inheritance chain", { evPath, ownPath });
@@ -196,16 +199,17 @@ export function SettingsPanel({ sendCmd, onMessage, notify, cwd }: Props) {
             return;
           }
         }
-        const isInitialLoad = !ownPath;
+        const isInitialLoad = !hasLoadedRef.current;
+        hasLoadedRef.current = true;
         if (evPath) settingsPathRef.current = evPath;
         if (evChain && !isBroadcast) settingsChainRef.current = evChain;
         log.debug("settings payload received", { scope, keys: (ev as any).keys?.length });
-        const hasPendingForScope = pendingOpRef.current?.scope === scope;
+        const hasPendingForScope = !isAncestorRefresh && pendingOpRef.current?.scope === scope;
         setData(ev as SettingsData);
         // Only clear unsaved drafts on initial load, an exact-chain broadcast (save on this file),
-        // or the reply acknowledging this tab's pending save — preserving drafts when another tab
-        // or an ancestor-edit refresh triggers a read-only settings-get reply.
-        if (isInitialLoad || isBroadcast || hasPendingForScope) {
+        // or the reply acknowledging this tab's pending save — never on ancestor refreshes or
+        // another tab's read-only settings-get reply.
+        if (!isAncestorRefresh && (isInitialLoad || isBroadcast || hasPendingForScope)) {
           setDraft({});
           setErrors({});
         }

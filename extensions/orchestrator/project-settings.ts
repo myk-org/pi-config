@@ -1374,7 +1374,10 @@ interface CachedLayer {
 }
 
 const layerCache = getSharedSettingsCacheStore().layerCache;
-const projectRootsCache = new Map<string, { checkedAt: number; realStart: string; dotGitKey: string; roots: string[] }>();
+const projectRootsCache = new Map<
+  string,
+  { checkedAt: number; realStart: string; dotGitKey: string; stopDirsKey: string; roots: string[] }
+>();
 const INHERITED_LOG_MAX = 512;
 const inheritedLogged = new Set<string>();
 
@@ -1745,6 +1748,19 @@ export function resolveProjectSettingsRoots(
   return roots;
 }
 
+function serializeStopSets(stops: AncestorStopSets): string {
+  const sortJoin = (set: Set<string>): string => Array.from(set).sort().join("\0");
+  return `${sortJoin(stops.homeStops)}\x01${sortJoin(stops.tempStops)}\x01${sortJoin(stops.ceilingStops)}`;
+}
+
+function isGlobalSettingsFileAlias(candidatePath: string): boolean {
+  const realCandidate = nearestRealPath(candidatePath);
+  const globalPath = getGlobalSettingsPath({ migrate: false });
+  if (realCandidate === nearestRealPath(globalPath)) return true;
+  const legacyGlobal = join(dirname(globalPath), LEGACY_SETTINGS_FILENAME);
+  return realCandidate === nearestRealPath(legacyGlobal);
+}
+
 function getCachedProjectSettingsRoots(
   cwd: string,
   verifyFresh = false,
@@ -1759,13 +1775,17 @@ function getCachedProjectSettingsRoots(
       projectRootsCache.set(cacheKey, cached);
       return cached.roots;
     }
-    // On verifyFresh, revalidate canonical start dir and nearest .git stat identity cheaply
+    // On verifyFresh, revalidate canonical start dir, canonical stop boundaries (e.g.
+    // retargeted GIT_CEILING_DIRECTORIES symlink), and nearest .git stat identity cheaply
     // without spawning git for standard checkouts / non-git dirs (#1194). For linked worktrees
     // or submodules (`.git` is a gitfile), always re-resolve fresh so metadata edits behind the
     // gitfile take effect immediately.
+    const currentRealStart = canonicalStartDir(cwd);
+    const currentStops = collectAncestorStopSets(currentRealStart, collectHomeStopDirs(env), env);
     const dotGitProbe = probeNearestDotGit(cached.roots);
     if (
-      canonicalStartDir(cwd) === cached.realStart &&
+      currentRealStart === cached.realStart &&
+      serializeStopSets(currentStops) === cached.stopDirsKey &&
       dotGitProbe.kind !== "file" &&
       dotGitProbe.key === cached.dotGitKey
     ) {
@@ -1775,13 +1795,14 @@ function getCachedProjectSettingsRoots(
     }
   }
   const realStart = canonicalStartDir(cwd);
+  const stopDirsKey = serializeStopSets(collectAncestorStopSets(realStart, collectHomeStopDirs(env), env));
   const roots = resolveProjectSettingsRoots(cwd, env, { verifyFresh });
   const dotGitKey = probeNearestDotGit(roots).key;
   if (projectRootsCache.size >= SETTINGS_CACHE_MAX) {
     const oldest = projectRootsCache.keys().next().value;
     if (oldest !== undefined) projectRootsCache.delete(oldest);
   }
-  projectRootsCache.set(cacheKey, { checkedAt: now, realStart, dotGitKey, roots });
+  projectRootsCache.set(cacheKey, { checkedAt: now, realStart, dotGitKey, stopDirsKey, roots });
   return roots;
 }
 
@@ -1789,7 +1810,6 @@ function readProjectDirLayer(
   root: string,
   allowMigrate: boolean,
   verifyFresh: boolean,
-  globalFileRealRef: { value: string | null | undefined },
 ): CachedLayer | null {
   const dir = join(root, ".pi");
   // Migrate legacy `.jsonc` only for `cwd` itself or its own repo root — never for enclosing ancestors.
@@ -1799,11 +1819,8 @@ function readProjectDirLayer(
     verifyFresh,
     allowMigrate,
   );
-  if (layer.file !== null) {
-    if (globalFileRealRef.value === undefined) {
-      globalFileRealRef.value = nearestRealPath(getGlobalSettingsPath({ migrate: false }));
-    }
-    if (nearestRealPath(layer.file) === globalFileRealRef.value) return null;
+  if (layer.file !== null && isGlobalSettingsFileAlias(layer.file)) {
+    return null;
   }
   return layer;
 }
@@ -1832,12 +1849,11 @@ function readCachedProjectLayerChain(
   const immediateRoot = roots[0] ?? resolve(cwd);
   const ownRepoRootRealRef: { value: string | undefined } = { value: undefined };
   const layers: CachedLayer[] = [];
-  const globalFileRealRef: { value: string | null | undefined } = { value: undefined };
 
   for (let i = 0; i < roots.length; i++) {
     const root = roots[i]!;
     const allowMigrate = shouldAllowAncestorMigration(cwd, root, i, ownRepoRootRealRef);
-    const layer = readProjectDirLayer(root, allowMigrate, verifyFresh, globalFileRealRef);
+    const layer = readProjectDirLayer(root, allowMigrate, verifyFresh);
     if (layer !== null) layers.push(layer);
   }
 
@@ -2020,11 +2036,10 @@ export function resolveSetting(
     const roots = getCachedProjectSettingsRoots(cwd, verifyFresh);
     const immediateRoot = roots[0] ?? resolve(cwd);
     const ownRepoRootRealRef: { value: string | undefined } = { value: undefined };
-    const globalFileRealRef: { value: string | null | undefined } = { value: undefined };
     for (let i = 0; i < roots.length; i++) {
       const root = roots[i]!;
       const allowMigrate = shouldAllowAncestorMigration(cwd, root, i, ownRepoRootRealRef);
-      const projectLayer = readProjectDirLayer(root, allowMigrate, verifyFresh, globalFileRealRef);
+      const projectLayer = readProjectDirLayer(root, allowMigrate, verifyFresh);
       if (projectLayer === null) continue;
       const projectVal = (projectLayer.parsed as Record<string, unknown>)[key];
       if (projectVal !== undefined) {
@@ -2659,7 +2674,7 @@ export function validateProjectSettingsWriteTarget(
       error: "project settings target is outside active directory boundary",
     };
   }
-  if (nearestRealPath(candidateFile) === nearestRealPath(getGlobalSettingsPath({ migrate: false }))) {
+  if (isGlobalSettingsFileAlias(candidateFile)) {
     return {
       ok: false,
       file: candidateFile,

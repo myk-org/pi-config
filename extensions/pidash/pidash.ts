@@ -1573,7 +1573,11 @@ export function registerPidash(
         if (parsed.command === "settings-get") {
           const cwd = client.lastCtx?.cwd || process.cwd();
           const payload = buildSettingsPayload(cwd, parsed.scope);
-          client.send({ type: "settings-data", ...payload });
+          client.send({
+            type: "settings-data",
+            ...(typeof parsed.refreshReason === "string" ? { refreshReason: parsed.refreshReason } : {}),
+            ...payload,
+          });
         }
         if (parsed.command === "settings-set" && parsed.key) {
           const cwd = client.lastCtx?.cwd || process.cwd();

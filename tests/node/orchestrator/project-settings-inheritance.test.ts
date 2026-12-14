@@ -890,6 +890,62 @@ describe("bottom-to-top project-settings inheritance (#1790)", () => {
     }
   });
 
+  it("recomputes outside_cwd_access immediately when a GIT_CEILING_DIRECTORIES symlink is retargeted", () => {
+    const base = makeTempDir("pi-inherit-ceil-retarget-");
+    const parent = join(base, "parent");
+    const unrelated = join(base, "unrelated");
+    initRepo(parent);
+    mkdirSync(unrelated, { recursive: true });
+    writeProjectSettings(parent, { outside_cwd_access: "deny" });
+
+    const nested = join(parent, "nested");
+    initRepo(nested);
+
+    const ceilLink = join(base, "ceil-link");
+    symlinkSync(parent, ceilLink, "dir");
+
+    const env: NodeJS.ProcessEnv = { ...process.env, GIT_CEILING_DIRECTORIES: ceilLink };
+    assert.equal(resolveEffectiveOutsideCwdAccess(nested, env), "allow");
+
+    // Retarget ceiling symlink away from parent without clearing cache: parent's deny must apply immediately.
+    rmSync(ceilLink);
+    symlinkSync(unrelated, ceilLink, "dir");
+    assert.equal(resolveEffectiveOutsideCwdAccess(nested, env), "deny");
+  });
+
+  it("excludes a project settings file symlinked to legacy global .jsonc so env overrides still win", () => {
+    const fakeHome = makeTempDir("pi-inherit-legacy-galias-");
+    const homePi = join(fakeHome, ".pi");
+    mkdirSync(homePi, { recursive: true });
+    const legacyGlobal = join(homePi, "pi-config-settings.jsonc");
+    writeFileSync(legacyGlobal, '{"dco": true}\n');
+
+    const repo = join(fakeHome, "repo");
+    initRepo(repo);
+    const repoPi = join(repo, ".pi");
+    mkdirSync(repoPi, { recursive: true });
+    symlinkSync(legacyGlobal, join(repoPi, "pi-config-settings.json"));
+
+    const prevHome = process.env.HOME;
+    const prevDco = process.env.PI_DCO;
+    try {
+      process.env.HOME = fakeHome;
+      process.env.PI_DCO = "false";
+      setGlobalSettingsPath(null);
+      clearSettingsCache();
+
+      const resolved = resolveSetting(repo, "dco", { verifyFresh: true });
+      assert.equal(resolved?.value, false);
+      assert.equal(resolved?.source, "E");
+    } finally {
+      if (prevHome === undefined) delete process.env.HOME;
+      else process.env.HOME = prevHome;
+      if (prevDco === undefined) delete process.env.PI_DCO;
+      else process.env.PI_DCO = prevDco;
+      clearSettingsCache();
+    }
+  });
+
   it("exposes inherited project settings and outside_cwd_access most-restrictive-wins via /api/settings", () => {
     const parent = makeTempDir("pi-inherit-api-");
     initRepo(parent);
