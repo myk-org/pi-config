@@ -1932,7 +1932,9 @@ const EXEC_HIJACK_ENV_VARS = new Set([
   "PERL5OPT", "PERL5LIB", "RUBYOPT", "RUBYLIB", "UV_PYTHON",
 ]);
 
-const HAS_DOTDOT_SEGMENT_RE = /(?:^|[/\\])\.\.(?:$|[/\\])/;
+const IS_WIN32 = sep === "\\";
+const PATH_SEP_SPLIT_RE = IS_WIN32 ? /[/\\]+/ : /\/+/;
+const HAS_DOTDOT_SEGMENT_RE = IS_WIN32 ? /(?:^|[/\\])\.\.(?:$|[/\\])/ : /(?:^|\/)\.\.(?:$|\/)/;
 
 const TRUSTED_SYSTEM_BIN_DIRS = [
   "/usr/bin",
@@ -1944,21 +1946,24 @@ const TRUSTED_SYSTEM_BIN_DIRS = [
 ];
 
 /**
- * Walk path components in POSIX kernel order so `symlink/..` resolves `symlink`
+ * Walk path components in OS kernel order so `symlink/..` resolves `symlink`
  * before ascending `..` (unlike Node's lexical `path.resolve()`).
+ * Uses `/` only on POSIX so literal backslashes in filenames are never split as separators.
  */
 function resolvePathThroughSymlinks(rawPath: string, baseCwd: string, homeDir: string): string {
   // Expand leading `~` without `path.join()` because `path.join()` lexically collapses `..`
-  // before we can resolve symlinked ancestors in POSIX kernel order (#1780).
+  // before we can resolve symlinked ancestors in OS kernel order (#1780).
   const normalized = normalizeToolPath(rawPath);
+  const hasHomePrefix = normalized.startsWith("~/") || (IS_WIN32 && normalized.startsWith("~\\"));
+  const strippedHome = homeDir.replace(IS_WIN32 ? /[/\\]+$/ : /\/+$/, "");
   const expanded =
     normalized === "~"
       ? homeDir
-      : normalized.startsWith("~/") || normalized.startsWith("~\\")
-        ? `${homeDir.replace(/[/\\]+$/, "")}/${normalized.slice(2)}`
+      : hasHomePrefix
+        ? `${strippedHome}${sep}${normalized.slice(2)}`
         : normalized;
-  const rawParts = expanded.split(/[/\\]+/);
-  let cur = expanded.startsWith("/") || expanded.startsWith("\\") ? sep : resolve(baseCwd);
+  const rawParts = expanded.split(PATH_SEP_SPLIT_RE);
+  let cur = expanded.startsWith("/") || (IS_WIN32 && expanded.startsWith("\\")) ? sep : resolve(baseCwd);
   for (const part of rawParts) {
     if (!part || part === ".") continue;
     if (part === "..") {
@@ -2019,7 +2024,7 @@ function isTrustedCommandInvocation(
   activeCwd: string,
 ): boolean {
   if (!unqArgv0) return false;
-  if (!unqArgv0.includes("/") && !unqArgv0.includes("\\")) return true;
+  if (!unqArgv0.includes("/") && !(IS_WIN32 && unqArgv0.includes("\\"))) return true;
   const expanded = expandHomePath(unqArgv0, homeDir);
   if (!expanded.startsWith("/")) return false;
   const effective = HAS_DOTDOT_SEGMENT_RE.test(expanded)
@@ -3330,22 +3335,34 @@ function collectOutsideTargets(
   ) => {
     const clean = normalizeToolPath(rawPath);
     if (!clean) return;
-    const effectivePath = HAS_DOTDOT_SEGMENT_RE.test(clean)
-      ? resolvePathThroughSymlinks(clean, cwd, homeDir)
-      : clean;
-    const canon = resolveCanonicalPath(effectivePath, cwd, homeDir);
+    // Native Pi tools (`read`/`write`/`edit`/`ls`/`grep`/`find`) resolve paths lexically via
+    // Node's `path.resolve()`, whereas `bash` targets are already resolved in kernel order by
+    // `scanBashOutsideCwdTargets()`. Always check the lexical destination against `boundaryRoot`
+    // so an outside symlink pointing back into `cwd` cannot hide an outside lexical path, and
+    // in-boundary lexical reads are not falsely blocked (#1780).
+    const canon = resolveCanonicalPath(clean, cwd, homeDir);
     if (isPathInsideFolder(canon, boundaryRoot)) return;
     const escapingSymlink = findEscapingSymlinkInCwd(clean, cwd, boundaryRoot, homeDir);
     if (isAllowedByOutsideAllowlists(canon, escapingSymlink, allowlists, cwd, boundaryRoot, homeDir)) return;
+    const kernelPath = HAS_DOTDOT_SEGMENT_RE.test(clean)
+      ? resolvePathThroughSymlinks(clean, cwd, homeDir)
+      : null;
+    const kernelCanon = kernelPath !== null ? resolveCanonicalPath(kernelPath, cwd, homeDir) : null;
     if (
       readExemption === "pi-internal" &&
-      isReadOnlyPiInternalPath(canon, env, homeDir, effectivePath, cwd, loadedSkillPins, onMatchedLoadedSkillPin)
+      isReadOnlyPiInternalPath(canon, env, homeDir, clean, cwd, loadedSkillPins, onMatchedLoadedSkillPin) &&
+      (kernelCanon === null ||
+        kernelCanon === canon ||
+        isReadOnlyPiInternalPath(kernelCanon, env, homeDir, kernelPath ?? undefined, cwd))
     ) {
       return;
     }
     if (
       readExemption === "installed-skill" &&
-      isInstalledSkillPath(canon, env, homeDir, effectivePath, cwd)
+      isInstalledSkillPath(canon, env, homeDir, clean, cwd) &&
+      (kernelCanon === null ||
+        kernelCanon === canon ||
+        isInstalledSkillPath(kernelCanon, env, homeDir, kernelPath ?? undefined, cwd))
     ) {
       log.debug("cwd_boundary_installed_skill_read_exec_allowed", {
         tool: toolName,

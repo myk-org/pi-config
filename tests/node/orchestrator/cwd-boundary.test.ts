@@ -2248,4 +2248,45 @@ describe("installed skill read/execute-only exemption (#1780)", () => {
     assert.equal(match.fields?.tool, "bash");
     assert.equal(match.fields?.target, join(ghSkillDir, "gh-issues.py"));
   });
+
+  it("blocks POSIX bash operands containing literal backslashes paired with parent traversal", async () => {
+    const { repo, runBash } = setupSkillFixture();
+    // On POSIX, `\` is a literal filename char, never a path separator; splitting on `\` would
+    // misclassify this outside path as staying inside `repo`.
+    const backslashEscape = `'a\\b/../../repo-other/secret.txt'`;
+    assert.equal((await runBash(`cat ${backslashEscape}`))?.block, true);
+    assert.equal((await runBash(`cat '/tmp/outside\\../${repo.split("/").pop()}/inside.txt'`))?.block, true);
+  });
+
+  it("checks lexical destination for native file tools when a symlink points back into cwd", async () => {
+    const { home, repo, sibling, env } = setupSkillFixture();
+    symlinkSync(join(repo, "sub"), join(sibling, "to-repo"));
+    // Pi's native `read` resolves lexically to `<sibling>/secret.txt` (outside cwd) even though
+    // `to-repo` points into `<repo>/sub`; guard must block it rather than resolving into cwd.
+    const outsideRes = await evaluateCwdBoundaryAccess({
+      toolName: "read",
+      input: { path: join(sibling, "to-repo", "..", "secret.txt") },
+      cwd: repo,
+      mode: "deny",
+      homeDir: home,
+      env,
+    });
+    assert.equal(outsideRes?.block, true);
+  });
+
+  it("allows in-boundary lexical native file reads when a cwd symlink precedes parent traversal", async () => {
+    const { home, repo, sibling, env } = setupSkillFixture();
+    symlinkSync(sibling, join(repo, "out-link"));
+    // Pi's native `read` resolves `out-link/../inside.txt` lexically to `<repo>/inside.txt`
+    // (inside cwd); guard must allow it rather than falsely blocking via kernel symlink walk.
+    const insideRes = await evaluateCwdBoundaryAccess({
+      toolName: "read",
+      input: { path: "out-link/../inside.txt" },
+      cwd: repo,
+      mode: "deny",
+      homeDir: home,
+      env,
+    });
+    assert.equal(insideRes, undefined);
+  });
 });
