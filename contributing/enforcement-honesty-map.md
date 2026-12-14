@@ -26,6 +26,23 @@ Declares what is actually code-enforced versus prompt-only. A tier is about
   `"overrides"`, blocks only specialists explicitly configured via non-null `agent_overrides` or when `agent_model` is
   set; under `"all"`, blocks all mapped CLI specialists. Logs deflections via `createLogger("enforcement")`
   (`specialist_delegation_blocked`)
+- External-repo issue-rules pre-flight gate (`checkExternalIssueRulesGate` in `bash-policy.ts`, wired through
+  `evaluateBashPolicy` and `enforcement.ts` `tool_result`): tracks per-session inspected external repositories keyed
+  by canonical `<host>/<owner>/<repo>` (default host `github.com`, respecting `--hostname` and `GH_HOST`; strictly
+  isolated per non-empty `sessionId`, failing closed when `sessionId` is null/blank, LRU-bounded to 64 sessions,
+  cleared on non-reload `session_shutdown`). Inspections are recorded **only post-execution in `tool_result`**
+  (`recordCompletedExternalIssueInspection`) when an unconditional, visible-output `GET` `gh api` call to
+  `repos/<owner>/<repo>/contents/<issue-rule-path>` (`.github/ISSUE_TEMPLATE`, legacy `ISSUE_TEMPLATE.md`,
+  `CONTRIBUTING.md`, `SECURITY.md`, `AGENTS.md`/`CLAUDE.md`) completes with non-empty non-error output or an explicit
+  GitHub HTTP 404 Not Found (rejecting `HEAD`, `--silent`, stdout `>/dev/null`, conditional branches, auth/network
+  failures, and org-only shortcuts). Blocks external `gh issue create`, `gh issue new`, and REST
+  `gh api repos/<owner>/<repo>/issues` POST invocations (accounting for host equality, per-segment shell branches,
+  subshells, pipelines, `cd`/`pushd`/`popd`/`env -C`, exported vs local `GH_REPO`/`GH_HOST`, `gh repo set-default`
+  `remote.<name>.gh-resolved`, and malformed/dynamic targets) until that exact target repo is inspected in a prior
+  completed command, while keeping same-repo issue creation allowed. Honest limits: GraphQL mutations (`gh api
+  graphql`) and opaque scripts are not parsed at this layer. Logs blocks, inspections, and LRU evictions via
+  `createLogger("enforcement")` (`external_issue_rules_blocked`, `external_issue_rules_inspected`,
+  `external_issue_rules_inspections_evicted`)
 - Remote script exec blocks (`checkRemoteExecBlock` in `bash-policy.ts`): blocks `curl \| bash`,
   `eval $(curl)`, nested `$(bash -c "$(curl)")`, prefix assignments (`VAR=$(curl) cmd`), and path-prefixed exec
   (`/bin/bash -c`), while allowing a safe `VAR=$(curl ...)` capture followed by an unrelated interpreter/`eval` call
