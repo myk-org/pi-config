@@ -296,10 +296,13 @@ export function registerAskUser(
         const resp = data as any;
         if (!resp || resp.id !== askId || !externalDone) return;
         if (resp.cancelled === true) {
+          autoAfkTimer.cancel();
           externalDone(null);
         } else if (typeof resp.value === "string" && resp.value.length > 0) {
+          autoAfkTimer.cancel();
           externalDone(resp.value);
         } else if (typeof resp.confirmed === "boolean") {
+          autoAfkTimer.cancel();
           externalDone(resp.confirmed ? "Yes" : "No");
         } else {
           log.warn("ask_user_browser_response_malformed", { askId });

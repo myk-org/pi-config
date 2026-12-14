@@ -108,6 +108,7 @@ function makeFakePi() {
   const eventListeners = new Map<string, Array<(payload: any) => void>>();
   const emitted: Array<{ name: string; payload: any }> = [];
   const sentMessages: Array<{ message: any; options: any }> = [];
+  const appendedEntries: Array<{ type: "custom"; customType: string; data: any }> = [];
   const tools = new Map<string, any>();
 
   const pi = {
@@ -121,6 +122,9 @@ function makeFakePi() {
     registerCommand() {},
     sendMessage(message: any, options?: any) {
       sentMessages.push({ message, options });
+    },
+    appendEntry(customType: string, data: any) {
+      appendedEntries.push({ type: "custom", customType, data });
     },
     getAllTools() {
       return [...tools.values()];
@@ -152,11 +156,11 @@ function makeFakePi() {
     return last;
   }
 
-  return { pi: pi as any, tools, emitted, sentMessages, fire };
+  return { pi: pi as any, tools, emitted, sentMessages, appendedEntries, fire };
 }
 
 function makeSessionCtx(
-  opts: { cwd: string; sessionId?: string; hasUI?: boolean; mode?: string } = { cwd: process.cwd() },
+  opts: { cwd: string; sessionId?: string; hasUI?: boolean; mode?: string; branch?: any[] } = { cwd: process.cwd() },
 ) {
   const statuses: Array<{ key: string; value: string | undefined }> = [];
   let component: any = null;
@@ -170,6 +174,7 @@ function makeSessionCtx(
     mode: opts.mode ?? "tui",
     sessionManager: {
       getSessionId: () => opts.sessionId ?? "sess-1",
+      ...(opts.branch ? { getBranch: () => opts.branch } : {}),
     },
     ui: {
       theme: fakeTheme(),
@@ -1339,5 +1344,139 @@ describe("global AFK presence and --local isolation (#1784)", () => {
 
     const revocation = await fire("before_agent_start", { prompt: "Background tick" }, harness.ctx);
     assert.equal(revocation?.message?.customType, "afk-return-revocation");
+  });
+
+  it("defers Auto-AFK timeout in sibling tab after TUI dialog keypress in another tab", async () => {
+    const timers = installFakeTimers();
+    const cwd = createTempProject({ auto_afk_minutes: 5 });
+    const a = makeFakePi();
+    const b = makeFakePi();
+    withSubagentChildEnv(undefined, () => {
+      registerAskUser(a.pi, () => {});
+      registerAskUser(b.pi, () => {});
+    });
+    const ctxA = makeSessionCtx({ cwd, sessionId: "sess-key-defer-a" });
+    const ctxB = makeSessionCtx({ cwd, sessionId: "sess-key-defer-b" });
+
+    const pA = a.tools.get("ask_user").execute("c1", { question: "Tab A?", options: ["Yes", "No"] }, undefined, undefined, ctxA.ctx);
+    const pB = b.tools.get("ask_user").execute("c2", { question: "Tab B?", options: ["One", "Two"] }, undefined, undefined, ctxB.ctx);
+    assert.equal(timers.scheduled.length, 2);
+
+    // User presses arrow key inside Tab B's dialog
+    ctxB.getComponent().handleInput("\x1b[B");
+
+    // Tab A's original timer fires — must defer rather than putting the typing user away
+    timers.scheduled[0].fn();
+    assert.equal(isAfkActive(ctxA.ctx), false);
+    assert.equal(isAfkActive(ctxB.ctx), false);
+
+    ctxA.getComponent().handleInput("\r");
+    ctxB.getComponent().handleInput("\r");
+    await Promise.all([pA, pB]);
+    timers.restore();
+  });
+
+  it("defers Auto-AFK timeout in sibling tab after verified browser dialog reply in another tab", async () => {
+    const timers = installFakeTimers();
+    const cwd = createTempProject({ auto_afk_minutes: 5 });
+    const a = makeFakePi();
+    const b = makeFakePi();
+    withSubagentChildEnv(undefined, () => {
+      registerAskUser(a.pi, () => {});
+      registerAskUser(b.pi, () => {});
+    });
+    const ctxA = makeSessionCtx({ cwd, sessionId: "sess-browser-defer-a" });
+    const ctxB = makeSessionCtx({ cwd, sessionId: "sess-browser-defer-b" });
+
+    const pA = a.tools.get("ask_user").execute("c1", { question: "Tab A?", options: ["Yes", "No"] }, undefined, undefined, ctxA.ctx);
+    const pB = b.tools.get("ask_user").execute("c2", { question: "Tab B?", options: ["Alpha", "Beta"] }, undefined, undefined, ctxB.ctx);
+    const reqB = b.emitted.find((e) => e.name === "pidash:ui-request");
+    assert.ok(reqB);
+
+    // User answers Tab B's prompt from PiDash browser
+    b.pi.events.emit("pidash:ui-response", { id: reqB.payload.id, value: "Beta" });
+    await pB;
+
+    // Tab A's original timer fires — must defer rather than putting the user away
+    timers.scheduled[0].fn();
+    assert.equal(isAfkActive(ctxA.ctx), false);
+
+    ctxA.getComponent().handleInput("\r");
+    await pA;
+    timers.restore();
+  });
+
+  it("delivers return revocation when reopening a closed session that had scoped /afk instructions", async () => {
+    const cwd = createTempProject();
+    const a1 = makeFakePi();
+    const b = makeFakePi();
+    registerAfkState(a1.pi);
+    registerAfkState(b.pi);
+    const ctxA1 = makeSessionCtx({ cwd, sessionId: "sess-reopen", branch: a1.appendedEntries });
+    const ctxB = makeSessionCtx({ cwd, sessionId: "sess-other-return" });
+
+    await a1.fire("input", { text: "/afk merge ready PRs", source: "interactive" }, ctxA1.ctx);
+    await a1.fire("session_shutdown", { reason: "exit" }, ctxA1.ctx);
+
+    // User returns in Session B while Session A is closed
+    await b.fire("input", { text: "I am back", source: "interactive" }, ctxB.ctx);
+
+    // Simulate a fresh process reopening Session A with its persisted branch entries
+    const a2 = makeFakePi();
+    registerAfkState(a2.pi);
+    const savedBranch = [...a1.appendedEntries];
+    const ctxA2 = makeSessionCtx({ cwd, sessionId: "sess-reopen", branch: savedBranch });
+    await a2.fire("session_start", { reason: "resume" }, ctxA2.ctx);
+
+    const rev = await a2.fire("before_agent_start", { prompt: "Continue" }, ctxA2.ctx);
+    assert.equal(rev?.message?.customType, "afk-return-revocation");
+    assert.match(rev?.message?.content ?? "", /immediately revoked/i);
+  });
+
+  it("steers global return revocation even after originating session switched to /afk --local", async () => {
+    const cwd = createTempProject();
+    const a = makeFakePi();
+    const b = makeFakePi();
+    registerAfkState(a.pi);
+    registerAfkState(b.pi);
+    const ctxA = makeSessionCtx({ cwd, sessionId: "sess-local-hide-a" });
+    const ctxB = makeSessionCtx({ cwd, sessionId: "sess-local-hide-b" });
+
+    await a.fire("input", { text: "/afk merge ready PRs", source: "interactive" }, ctxA.ctx);
+    await a.fire("input", { text: "/afk --local keep quiet", source: "interactive" }, ctxA.ctx);
+    await a.fire("agent_start", {}, ctxA.ctx);
+
+    await b.fire("input", { text: "I am back in B", source: "interactive" }, ctxB.ctx);
+
+    assert.equal(a.sentMessages.length, 1);
+    assert.equal(a.sentMessages[0].message.customType, "afk-return-revocation");
+    assert.deepEqual(a.sentMessages[0].options, { deliverAs: "steer" });
+    assert.equal(getAfkState(ctxA.ctx).afkScope, "local");
+  });
+
+  it("blocks in-flight tool_call proposed under stale AFK authority after user returns", async () => {
+    const cwd = createTempProject();
+    const a = makeFakePi();
+    const b = makeFakePi();
+    registerAfkState(a.pi);
+    registerAfkState(b.pi);
+    const ctxA = makeSessionCtx({ cwd, sessionId: "sess-inflight-a" });
+    const ctxB = makeSessionCtx({ cwd, sessionId: "sess-inflight-b" });
+
+    await a.fire("input", { text: "/afk merge ready PRs", source: "interactive" }, ctxA.ctx);
+    await a.fire("agent_start", {}, ctxA.ctx);
+
+    // User returns in Session B while Session A's response is mid-turn
+    await b.fire("input", { text: "I am back in B", source: "interactive" }, ctxB.ctx);
+
+    // Stale tool_call proposed in that in-flight turn must be blocked
+    const blocked = await a.fire("tool_call", { toolName: "bash", input: { command: "gh pr merge 1" } }, ctxA.ctx);
+    assert.equal(blocked?.block, true);
+    assert.match(blocked?.reason ?? "", /immediately revoked/i);
+
+    // Once the next turn starts (after steer delivery), normal tool calls are allowed again
+    await a.fire("turn_start", {}, ctxA.ctx);
+    const allowed = await a.fire("tool_call", { toolName: "bash", input: { command: "git status" } }, ctxA.ctx);
+    assert.equal(allowed, undefined);
   });
 });

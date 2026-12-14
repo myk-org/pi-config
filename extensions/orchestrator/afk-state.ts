@@ -6,15 +6,21 @@
  *   metadata to `~/.pi/afk.json` (`PI_AFK_FILE` override for tests). Other sessions sync
  *   immediately via `~/.pi/` directory watch + `statSync` freshness checks.
  * - `/afk <extra msg>` sets global presence AND keeps `<extra msg>` strictly scoped to the
- *   originating session (never persisted to `~/.pi/afk.json` or broadcast to other sessions).
+ *   originating session (never persisted to `~/.pi/afk.json` or broadcast to other sessions),
+ *   recording a durable `afk-scoped-episode` marker in the session branch so reopened chats
+ *   still revoke ended AFK instructions.
  * - `/afk --local [msg]` sets session-local AFK (`afkScope: "local"`) without touching
  *   `~/.pi/afk.json`, stripping `--local` via input transform before `prompts/afk.md` expansion.
  * - Any real human input (never synthetic extension/COMS/cron/async/reload, never `/afk ...`,
  *   never RPC or supervised headless peer input) in any interactive TUI or human-relayed browser
  *   prompt immediately clears global presence (`away: false`), revoking global AFK & any
- *   AFK-conditioned permissions across all sessions (steering active turns immediately and
- *   delivering a revocation notice on next `before_agent_start`) while leaving `--local`
- *   sessions untouched until messaged directly.
+ *   AFK-conditioned permissions across all sessions (steering active turns, blocking stale
+ *   in-flight tool calls until the next turn sees the revocation, and delivering a revocation
+ *   notice on next `before_agent_start`) while leaving `--local` sessions untouched until
+ *   messaged directly.
+ * - TUI dialog keypresses (`autoAfkTimer.reset()`) and verified browser/TUI dialog answers
+ *   (`autoAfkTimer.cancel()`) also update `lastHumanActivityAt` so older prompts in other tabs
+ *   defer rather than putting an active user away.
  * - Lifecycle events (`session_shutdown`, `session_start` new/resume/fork) clear only
  *   session-local AFK and never clear shared global presence for sibling unattended tabs.
  *
@@ -64,6 +70,8 @@ export {
 const log = createLogger("afk");
 
 const AFK_STATE_SYMBOL = Symbol.for("pi-config.afkState");
+export const AFK_SCOPED_EPISODE_ENTRY_TYPE = "afk-scoped-episode";
+export const AFK_SCOPED_EPISODE_REVOKED_ENTRY_TYPE = "afk-scoped-episode-revoked";
 
 export interface SessionAfkState {
   afkActive: boolean;
@@ -96,7 +104,7 @@ export interface AutoAfkTimerHandle {
   readonly suffix: string;
   /** Reset (re-arm) the countdown on user keypress so an active user is never timed out while still catching a later walk-away. */
   reset(): boolean;
-  /** Cancel the timer permanently on prompt resolution/dismissal; returns `true` if a running timer was cancelled. */
+  /** Cancel the timer permanently on verified prompt resolution/dismissal; returns `true` if a running timer was cancelled. */
   cancel(): boolean;
   /** Idempotent cleanup on dialog close/abort/shutdown. */
   dispose(): void;
@@ -121,6 +129,12 @@ interface SessionInternalAfkState {
   };
   /** Undelivered return-revocation notice; cleared only once delivered via steer or `before_agent_start`. */
   pendingGlobalReturnNotice?: boolean;
+  /** Episode timestamp awaiting durable revocation marker in the session branch. */
+  revokingEpisodeAt?: number;
+  /** Blocks in-flight tool calls proposed by a stale AFK-era response until the next turn sees the revocation. */
+  blockToolsUntilNextTurn?: boolean;
+  /** True once persisted branch entries have been checked for this session lifecycle. */
+  persistedEpisodeChecked?: boolean;
 }
 
 interface RegisteredAfkSession {
@@ -197,7 +211,13 @@ function pruneSessionEntryIfEmpty(key: string): void {
   if (!map) return;
   const entry = map.get(key);
   if (!entry) return;
-  if (!entry.local && !entry.global && !entry.pendingGlobalReturnNotice) {
+  if (
+    !entry.local &&
+    !entry.global &&
+    !entry.pendingGlobalReturnNotice &&
+    !entry.blockToolsUntilNextTurn &&
+    entry.revokingEpisodeAt === undefined
+  ) {
     map.delete(key);
   }
   if (map.size === 0) {
@@ -227,13 +247,19 @@ function readFreshGlobalPresence(): GlobalAfkPresence | null {
   return presence;
 }
 
-function recordSharedHumanActivity(cwd?: string): void {
+/** Record verified human activity in `~/.pi/afk.json` when Auto-AFK or global presence is in use. */
+export function recordSharedHumanActivity(cwd?: string): void {
   if (isHeadlessChildSession()) return;
   const existing = readFreshGlobalPresence();
   if (existing?.away === true) return;
   if (existing === null && getAutoAfkMinutes(cwd) <= 0) return;
 
-  const now = Math.max(Date.now(), (existing?.lastHumanActivityAt ?? 0) + 1, lastWrittenActivityAt + 1, lastTimerBaselineAt + 1);
+  const now = Math.max(
+    Date.now(),
+    (existing?.lastHumanActivityAt ?? 0) + 1,
+    lastWrittenActivityAt + 1,
+    lastTimerBaselineAt + 1,
+  );
   lastWrittenActivityAt = now;
   const written = writeGlobalAfkPresence({
     version: GLOBAL_AFK_SCHEMA_VERSION,
@@ -242,6 +268,109 @@ function recordSharedHumanActivity(cwd?: string): void {
   });
   if (written) {
     readFreshGlobalPresence();
+  }
+}
+
+function appendScopedEpisodeEntry(pi: ExtensionAPI | undefined, activatedAt: number): void {
+  if (typeof (pi as any)?.appendEntry !== "function") return;
+  try {
+    (pi as any).appendEntry(AFK_SCOPED_EPISODE_ENTRY_TYPE, { activatedAt });
+  } catch (err: any) {
+    log.debug("afk_scoped_episode_append_failed", { error: String(err?.message ?? err) });
+  }
+}
+
+function appendScopedEpisodeRevokedEntry(pi: ExtensionAPI | undefined, activatedAt: number | undefined): void {
+  if (activatedAt === undefined || typeof (pi as any)?.appendEntry !== "function") return;
+  try {
+    (pi as any).appendEntry(AFK_SCOPED_EPISODE_REVOKED_ENTRY_TYPE, { activatedAt });
+  } catch (err: any) {
+    log.debug("afk_scoped_episode_revoked_append_failed", { error: String(err?.message ?? err) });
+  }
+}
+
+/**
+ * Inspect the saved session branch for an unrevoked `afk-scoped-episode` marker so a
+ * closed-and-reopened chat still revokes saved AFK-only instructions after global return.
+ */
+function reconcilePersistedScopedEpisode(ctx: any, key: string, force = false): void {
+  const existing = getExistingAfkMap()?.get(key);
+  if (!force && existing?.persistedEpisodeChecked) return;
+
+  const sm = ctx?.sessionManager;
+  if (!sm || typeof sm.getBranch !== "function") return;
+
+  let branch: unknown;
+  try {
+    branch = sm.getBranch();
+  } catch (err: any) {
+    log.debug("afk_get_branch_failed", { sessionKey: key, error: String(err?.message ?? err) });
+    return;
+  }
+  if (!Array.isArray(branch) || branch.length === 0) return;
+
+  const revokedEpisodes = new Set<number>();
+  let sawReturnNoticeAfterEpisode = false;
+  let latestUnrevokedEpisodeAt: number | undefined;
+
+  for (let i = branch.length - 1; i >= 0; i--) {
+    const item = branch[i] as any;
+    if (!item || typeof item !== "object") continue;
+
+    if (item.type === "custom" && item.customType === AFK_SCOPED_EPISODE_REVOKED_ENTRY_TYPE) {
+      const ts = item.data?.activatedAt;
+      if (typeof ts === "number" && Number.isFinite(ts)) {
+        revokedEpisodes.add(ts);
+      }
+      continue;
+    }
+
+    if (item.type === "custom_message" && item.customType === "afk-return-revocation") {
+      sawReturnNoticeAfterEpisode = true;
+      continue;
+    }
+
+    if (item.type === "custom" && item.customType === AFK_SCOPED_EPISODE_ENTRY_TYPE) {
+      const ts = item.data?.activatedAt;
+      if (typeof ts === "number" && Number.isFinite(ts)) {
+        if (!revokedEpisodes.has(ts) && !sawReturnNoticeAfterEpisode) {
+          latestUnrevokedEpisodeAt = ts;
+        }
+      }
+      break;
+    }
+  }
+
+  if (latestUnrevokedEpisodeAt === undefined) {
+    if (existing) existing.persistedEpisodeChecked = true;
+    return;
+  }
+
+  const presence = readFreshGlobalPresence();
+  const map = getOrCreateAfkMap();
+  let entry = map.get(key);
+  if (!entry) {
+    entry = {};
+    map.set(key, entry);
+  }
+  entry.persistedEpisodeChecked = true;
+
+  if (presence?.away === true && presence.activatedAt === latestUnrevokedEpisodeAt) {
+    // Still inside the exact same global AFK episode — restore scoped-instruction tracking.
+    entry.global = {
+      activatedAt: latestUnrevokedEpisodeAt,
+      reminderInjected: entry.global?.reminderInjected ?? false,
+      hadActiveGlobalAfk: true,
+      hasScopedExtraInstructions: true,
+    };
+  } else {
+    // Saved scoped AFK episode ended while this session was closed/reopened — queue revocation.
+    entry.pendingGlobalReturnNotice = true;
+    entry.revokingEpisodeAt = latestUnrevokedEpisodeAt;
+    log.info("afk_reopened_episode_revocation_queued", {
+      sessionKey: key,
+      episodeActivatedAt: latestUnrevokedEpisodeAt,
+    });
   }
 }
 
@@ -308,7 +437,8 @@ function emitPidashAfkState(pi: ExtensionAPI | undefined, state: SessionAfkState
 
 /**
  * Reconcile a session's in-memory tracking against current global presence and return
- * its effective `SessionAfkState` (local AFK takes precedence over global presence).
+ * its effective `SessionAfkState` (local AFK takes precedence over global presence,
+ * while prior global episodes are still reconciled so returns are never hidden by `--local`).
  */
 function resolveSessionState(
   key: string,
@@ -317,6 +447,22 @@ function resolveSessionState(
   const presence = readFreshGlobalPresence();
   const map = getExistingAfkMap();
   const entry = map?.get(key);
+
+  // Always reconcile any prior global episode FIRST — even when a `--local` override is active —
+  // so switching `/afk <extra>` -> `/afk --local` never hides a subsequent global return.
+  if (entry?.global?.hadActiveGlobalAfk) {
+    const stillSameGlobalEpisode =
+      presence?.away === true && (presence.activatedAt ?? 0) === entry.global.activatedAt;
+    if (!stillSameGlobalEpisode) {
+      if (entry.global.hasScopedExtraInstructions) {
+        entry.revokingEpisodeAt = entry.global.activatedAt;
+      }
+      entry.global = undefined;
+      if (options?.markReturnNoticeOnGlobalClear !== false) {
+        entry.pendingGlobalReturnNotice = true;
+      }
+    }
+  }
 
   if (entry?.local) {
     return {
@@ -337,11 +483,6 @@ function resolveSessionState(
       liveMap.set(key, live);
     }
     if (!live.global || live.global.activatedAt !== activatedAt) {
-      // If an earlier global AFK episode ended and a new one started before revocation
-      // was delivered, preserve/queue the revocation notice so old instructions never survive.
-      if (live.global?.hadActiveGlobalAfk) {
-        live.pendingGlobalReturnNotice = true;
-      }
       live.global = {
         activatedAt,
         reminderInjected: false,
@@ -358,15 +499,7 @@ function resolveSessionState(
     };
   }
 
-  // Global presence is not away — detect away -> returned transition for revocation notice.
-  if (entry?.global?.hadActiveGlobalAfk) {
-    entry.global = undefined;
-    if (options?.markReturnNoticeOnGlobalClear !== false) {
-      entry.pendingGlobalReturnNotice = true;
-    }
-    pruneSessionEntryIfEmpty(key);
-  }
-
+  pruneSessionEntryIfEmpty(key);
   return { afkActive: false };
 }
 
@@ -374,8 +507,12 @@ function trySteerRunningSessionRevocation(reg: RegisteredAfkSession, key: string
   if (!reg.isAgentRunning) return;
   const entry = getExistingAfkMap()?.get(key);
   if (!entry?.pendingGlobalReturnNotice) return;
-  if (typeof (reg.pi as any)?.sendMessage !== "function") return;
 
+  // Block any remaining tool calls proposed by the current stale AFK-era response until
+  // the next turn_start / before_agent_start after the steering revocation is delivered.
+  entry.blockToolsUntilNextTurn = true;
+
+  if (typeof (reg.pi as any)?.sendMessage !== "function") return;
   try {
     (reg.pi as any).sendMessage(
       {
@@ -386,7 +523,8 @@ function trySteerRunningSessionRevocation(reg: RegisteredAfkSession, key: string
       { deliverAs: "steer" },
     );
     entry.pendingGlobalReturnNotice = false;
-    pruneSessionEntryIfEmpty(key);
+    appendScopedEpisodeRevokedEntry(reg.pi, entry.revokingEpisodeAt);
+    entry.revokingEpisodeAt = undefined;
     log.info("afk_return_revocation_steered", { sessionKey: key });
   } catch (err: any) {
     log.debug("afk_return_revocation_steer_failed", {
@@ -423,9 +561,9 @@ function syncRegisteredSessionsWithGlobal(excludeSessionKey?: string): void {
         emitPidashAfkState(reg.pi, state);
       }
 
-      if (!state.afkActive) {
-        trySteerRunningSessionRevocation(reg, key);
-      }
+      // Steer active turns unconditionally when a global return queued a revocation notice
+      // (including when the session currently holds a `--local` override).
+      trySteerRunningSessionRevocation(reg, key);
     } catch (err: any) {
       log.debug("global_afk_sync_session_failed", { error: String(err?.message ?? err) });
     }
@@ -573,6 +711,9 @@ export function activateAfk(
     hadActiveGlobalAfk: true,
     ...(options?.hasExtraInstructions ? { hasScopedExtraInstructions: true } : {}),
   };
+  if (options?.hasExtraInstructions) {
+    appendScopedEpisodeEntry(pi, now);
+  }
 
   const next: SessionAfkState = {
     afkActive: true,
@@ -607,6 +748,7 @@ export function deactivateAfk(
   const entry = map?.get(key);
   const hadLocal = Boolean(entry?.local);
   const hadScopedExtra = Boolean(entry?.global?.hasScopedExtraInstructions);
+  const scopedEpisodeAt = entry?.global?.activatedAt;
   const previousLocalReason = entry?.local?.reason ?? null;
   const presence = readFreshGlobalPresence();
   const globalAway = presence?.away === true;
@@ -637,7 +779,12 @@ export function deactivateAfk(
 
   let clearedGlobal = false;
   if (shouldClearGlobal) {
-    const activityAt = Math.max(Date.now(), (presence?.lastHumanActivityAt ?? 0) + 1, lastWrittenActivityAt + 1, lastTimerBaselineAt + 1);
+    const activityAt = Math.max(
+      Date.now(),
+      (presence?.lastHumanActivityAt ?? 0) + 1,
+      lastWrittenActivityAt + 1,
+      lastTimerBaselineAt + 1,
+    );
     lastWrittenActivityAt = activityAt;
     clearedGlobal = writeGlobalAfkPresence({
       version: GLOBAL_AFK_SCHEMA_VERSION,
@@ -659,6 +806,9 @@ export function deactivateAfk(
     // revocation notice even on direct user return so the next turn explicitly revokes them.
     if (clearedGlobal && hadScopedExtra) {
       entry.pendingGlobalReturnNotice = true;
+      if (scopedEpisodeAt !== undefined) {
+        entry.revokingEpisodeAt = scopedEpisodeAt;
+      }
     }
     pruneSessionEntryIfEmpty(key);
   }
@@ -726,10 +876,10 @@ export function resetAllAfkStates(): void {
  *
  * Returns an inert handle when `auto_afk_minutes === 0` (default) or already aborted.
  * Always `.unref?.()`'d and guaranteed to clear on `cancel()`, `dispose()`, `signal` abort,
- * or that session's `session_shutdown`. Call `reset()` on user keypresses to restart the
- * countdown for the full configured window. Before firing, checks `lastHumanActivityAt`
- * in `~/.pi/afk.json` and re-arms for the remaining idle window if the user interacted in
- * another session after this prompt opened.
+ * or that session's `session_shutdown`. Call `reset()` on user keypresses and `cancel()`
+ * on verified browser/TUI prompt replies to update `lastHumanActivityAt` across sessions.
+ * Before firing, checks `lastHumanActivityAt` in `~/.pi/afk.json` and re-arms for the
+ * remaining idle window if the user interacted in another session after this prompt opened.
  */
 export function startAutoAfkTimer(
   cwd: string | undefined,
@@ -823,6 +973,7 @@ export function startAutoAfkTimer(
     },
     reset: (): boolean => {
       if (!active) return false;
+      recordSharedHumanActivity(cwd);
       lastActivityBaseline = Math.max(Date.now(), readFreshGlobalPresence()?.lastHumanActivityAt ?? 0);
       lastTimerBaselineAt = Math.max(lastTimerBaselineAt, lastActivityBaseline);
       arm(delayMs);
@@ -832,6 +983,7 @@ export function startAutoAfkTimer(
     cancel: (): boolean => {
       const wasActive = cleanup();
       if (wasActive) {
+        recordSharedHumanActivity(cwd);
         log.debug("auto_afk_prompt_timer_cancelled", { sessionKey, minutes });
       }
       return wasActive;
@@ -933,7 +1085,7 @@ function classifyHumanInput(event: any, ctx: any): { human: boolean; fromHumanRe
   return { human: hasInteractiveTui(ctx), fromHumanRelayed: false };
 }
 
-/** Register shared AFK lifecycle hooks (manual `/afk` + `--local`, global presence watch, auto-exit on real user return, reminder/revocation injection, PiDash sync). */
+/** Register shared AFK lifecycle hooks (manual `/afk` + `--local`, global presence watch, auto-exit on real user return, reminder/revocation injection, in-flight tool guard, PiDash sync). */
 export function registerAfkState(pi: ExtensionAPI): void {
   const reg: RegisteredAfkSession = {
     pi,
@@ -949,8 +1101,48 @@ export function registerAfkState(pi: ExtensionAPI): void {
     reg.isAgentRunning = true;
   });
 
-  pi.on("agent_end", () => {
+  pi.on("turn_start", (_event, ctx) => {
+    const key = resolveBridgeSessionKey(ctx ?? reg.ctx);
+    const entry = getExistingAfkMap()?.get(key);
+    if (entry?.blockToolsUntilNextTurn) {
+      entry.blockToolsUntilNextTurn = false;
+      pruneSessionEntryIfEmpty(key);
+    }
+  });
+
+  pi.on("agent_end", (_event, ctx) => {
     reg.isAgentRunning = false;
+    const key = resolveBridgeSessionKey(ctx ?? reg.ctx);
+    const entry = getExistingAfkMap()?.get(key);
+    if (entry?.blockToolsUntilNextTurn) {
+      entry.blockToolsUntilNextTurn = false;
+      pruneSessionEntryIfEmpty(key);
+    }
+  });
+
+  pi.on("tool_call", (event, ctx) => {
+    reg.ctx = ctx;
+    const key = resolveBridgeSessionKey(ctx);
+    // Fresh stat check catches cross-process global returns even before fs.watch fires.
+    resolveSessionState(key, { markReturnNoticeOnGlobalClear: true });
+    const entry = getExistingAfkMap()?.get(key);
+    if (!entry) return;
+
+    if (entry.blockToolsUntilNextTurn || (reg.isAgentRunning && entry.pendingGlobalReturnNotice)) {
+      entry.blockToolsUntilNextTurn = true;
+      trySteerRunningSessionRevocation(reg, key);
+      log.info("afk_tool_call_blocked_after_return", {
+        sessionKey: key,
+        toolName: (event as any)?.toolName ?? null,
+      });
+      return {
+        block: true,
+        reason:
+          "AFK mode ended — user has returned. Blocked tool call proposed under stale AFK authority. " +
+          "Any AFK-only instructions or elevated permissions granted via `/afk` are immediately revoked. " +
+          "Resume normal interactive approval rules and present deferred decisions to the user.",
+      };
+    }
   });
 
   pi.on("input", (event, ctx) => {
@@ -1002,9 +1194,13 @@ export function registerAfkState(pi: ExtensionAPI): void {
     reg.ctx = ctx;
     ensureGlobalWatcher();
     const key = resolveBridgeSessionKey(ctx);
+    reconcilePersistedScopedEpisode(ctx, key);
     const state = resolveSessionState(key, { markReturnNoticeOnGlobalClear: true });
     const sig = stateSignature(state);
     const live = getExistingAfkMap()?.get(key);
+    if (live?.blockToolsUntilNextTurn) {
+      live.blockToolsUntilNextTurn = false;
+    }
     const hasPendingRevocation = Boolean(live?.pendingGlobalReturnNotice);
 
     if (!state.afkActive) {
@@ -1019,6 +1215,8 @@ export function registerAfkState(pi: ExtensionAPI): void {
 
       if (hasPendingRevocation && live) {
         live.pendingGlobalReturnNotice = false;
+        appendScopedEpisodeRevokedEntry(pi, live.revokingEpisodeAt);
+        live.revokingEpisodeAt = undefined;
         pruneSessionEntryIfEmpty(key);
         log.info("afk_return_revocation_injected", { sessionKey: key });
         return {
@@ -1054,6 +1252,8 @@ export function registerAfkState(pi: ExtensionAPI): void {
 
     if (hasPendingRevocation && live) {
       live.pendingGlobalReturnNotice = false;
+      appendScopedEpisodeRevokedEntry(pi, live.revokingEpisodeAt);
+      live.revokingEpisodeAt = undefined;
       markReminderInjected();
       log.info("afk_return_revocation_injected", { sessionKey: key, newAfkActive: true });
       const content = isAfkExpansionTurn
@@ -1093,8 +1293,10 @@ export function registerAfkState(pi: ExtensionAPI): void {
   pi.on("session_start", (event: any, ctx) => {
     reg.ctx = ctx;
     ensureGlobalWatcher();
+    const key = resolveBridgeSessionKey(ctx);
     const reason = event?.reason ?? "unknown";
     if (reason === "reload" || reason === "startup" || reason === "unknown") {
+      reconcilePersistedScopedEpisode(ctx, key, true);
       const state = getAfkState(ctx);
       reg.lastEmittedKey = stateSignature(state);
       if (state.afkActive) {
@@ -1107,6 +1309,7 @@ export function registerAfkState(pi: ExtensionAPI): void {
     if (reason === "new" || reason === "resume" || reason === "fork") {
       // Clear only session-local AFK; never clear shared global presence on session switches.
       const wasActive = deactivateAfk(pi, ctx, `session_${reason}`, { clearGlobal: false });
+      reconcilePersistedScopedEpisode(ctx, key, true);
       if (!wasActive) {
         const after = getAfkState(ctx);
         reg.lastEmittedKey = stateSignature(after);
