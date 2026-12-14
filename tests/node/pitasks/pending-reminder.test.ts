@@ -17,6 +17,7 @@ import {
 	selectStaleTasks,
 	staleReminderContent,
 } from "../../../extensions/pitasks/reminders.ts";
+import { getPiLogPath, setLogLevelPin } from "../../../extensions/shared/file-logger.ts";
 import registerPitasks from "../../../extensions/pitasks/index.ts";
 import {
 	publishWorkloadSources,
@@ -399,7 +400,7 @@ describe("#1767 blocked pending tasks do not trigger pending-task reminders", ()
 		assert.ok(Number.isNaN(res.oldestPendingAt));
 	});
 
-	it("counts and computes oldestPendingAt over only unblocked pending tasks in a mixed list", () => {
+	it("counts only unblocked pending tasks in activeCount for a mixed list", () => {
 		const mix = decide([
 			mkReminderTask({ id: "1", agoMs: 60 * MIN, assignee: "user" }),
 			mkReminderTask({ id: "2", agoMs: 60 * MIN, assignee: "llm", blockedBy: ["1"] }),
@@ -407,7 +408,35 @@ describe("#1767 blocked pending tasks do not trigger pending-task reminders", ()
 		]);
 		assert.equal(mix.fire, true);
 		assert.equal(mix.activeCount, 1);
+	});
+
+	it("computes oldestPendingAt from only unblocked pending tasks in a mixed list", () => {
+		const mix = decide([
+			mkReminderTask({ id: "1", agoMs: 60 * MIN, assignee: "user" }),
+			mkReminderTask({ id: "2", agoMs: 60 * MIN, assignee: "llm", blockedBy: ["1"] }),
+			mkReminderTask({ id: "3", agoMs: 20 * MIN, assignee: "llm" }),
+		]);
 		assert.equal(mix.oldestPendingAt, NOW - 20 * MIN);
+	});
+
+	it("logs pending_reminder_skipped with reason all-blocked when open LLM tasks are all blocked", () => {
+		const prevSid = (globalThis as any).__piConfigSessionId;
+		(globalThis as any).__piConfigSessionId = `pitasks-1767-all-blocked-${process.pid}`;
+		setLogLevelPin("pitasks-reminders", "debug");
+		try {
+			decide([
+				mkReminderTask({ id: "1", assignee: "user" }),
+				mkReminderTask({ id: "2", assignee: "llm", blockedBy: ["1"] }),
+			]);
+			const logPath = getPiLogPath("pitasks-reminders");
+			assert.ok(logPath, "expected resolved log path for pitasks-reminders");
+			const logContent = readFileSync(logPath, "utf8");
+			assert.match(logContent, /\[debug\] \[pitasks-reminders\] pending_reminder_skipped all-blocked/);
+		} finally {
+			setLogLevelPin("pitasks-reminders", null);
+			if (prevSid === undefined) delete (globalThis as any).__piConfigSessionId;
+			else (globalThis as any).__piConfigSessionId = prevSid;
+		}
 	});
 
 	it("does not let an old blocked task bypass the age gate for a fresh unblocked task", () => {
