@@ -5,7 +5,7 @@
  */
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, linkSync, mkdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { afterEach, describe, it } from "node:test";
 import {
@@ -937,6 +937,46 @@ describe("bottom-to-top project-settings inheritance (#1790)", () => {
       const resolved = resolveSetting(repo, "dco", { verifyFresh: true });
       assert.equal(resolved?.value, false);
       assert.equal(resolved?.source, "E");
+    } finally {
+      if (prevHome === undefined) delete process.env.HOME;
+      else process.env.HOME = prevHome;
+      if (prevDco === undefined) delete process.env.PI_DCO;
+      else process.env.PI_DCO = prevDco;
+      clearSettingsCache();
+    }
+  });
+
+  it("excludes a project settings file hard-linked to legacy global .jsonc so env overrides still win", () => {
+    const fakeHome = makeTempDir("pi-inherit-hardlink-galias-");
+    const homePi = join(fakeHome, ".pi");
+    mkdirSync(homePi, { recursive: true });
+    const legacyGlobal = join(homePi, "pi-config-settings.jsonc");
+    writeFileSync(legacyGlobal, '{"dco": true}\n');
+
+    const repo = join(fakeHome, "repo");
+    initRepo(repo);
+    const repoPi = join(repo, ".pi");
+    mkdirSync(repoPi, { recursive: true });
+    linkSync(legacyGlobal, join(repoPi, "pi-config-settings.json"));
+
+    const prevHome = process.env.HOME;
+    const prevDco = process.env.PI_DCO;
+    try {
+      process.env.HOME = fakeHome;
+      process.env.PI_DCO = "false";
+      setGlobalSettingsPath(null);
+      clearSettingsCache();
+
+      // Step 1: hard link to legacy global .jsonc must not bypass env override.
+      const beforeMigrate = resolveSetting(repo, "dco");
+      assert.equal(beforeMigrate?.value, false);
+      assert.equal(beforeMigrate?.source, "E");
+
+      // Step 2: after global migration renames .jsonc -> .jsonc.migrated, cached layer must stay clean.
+      getSetting(fakeHome, "advisor_enabled");
+      const afterMigrate = resolveSetting(repo, "dco");
+      assert.equal(afterMigrate?.value, false);
+      assert.equal(afterMigrate?.source, "E");
     } finally {
       if (prevHome === undefined) delete process.env.HOME;
       else process.env.HOME = prevHome;

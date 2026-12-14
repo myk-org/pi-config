@@ -1749,16 +1749,31 @@ export function resolveProjectSettingsRoots(
 }
 
 function serializeStopSets(stops: AncestorStopSets): string {
-  const sortJoin = (set: Set<string>): string => Array.from(set).sort().join("\0");
-  return `${sortJoin(stops.homeStops)}\x01${sortJoin(stops.tempStops)}\x01${sortJoin(stops.ceilingStops)}`;
+  return JSON.stringify([
+    Array.from(stops.homeStops).sort(),
+    Array.from(stops.tempStops).sort(),
+    Array.from(stops.ceilingStops).sort(),
+  ]);
+}
+
+function sameFileIdentity(pathA: string, pathB: string): boolean {
+  if (nearestRealPath(pathA) === nearestRealPath(pathB)) return true;
+  try {
+    const a = statSync(pathA, { bigint: true });
+    const b = statSync(pathB, { bigint: true });
+    return a.dev === b.dev && a.ino === b.ino;
+  } catch {
+    return false;
+  }
 }
 
 function isGlobalSettingsFileAlias(candidatePath: string): boolean {
-  const realCandidate = nearestRealPath(candidatePath);
   const globalPath = getGlobalSettingsPath({ migrate: false });
-  if (realCandidate === nearestRealPath(globalPath)) return true;
+  if (sameFileIdentity(candidatePath, globalPath)) return true;
   const legacyGlobal = join(dirname(globalPath), LEGACY_SETTINGS_FILENAME);
-  return realCandidate === nearestRealPath(legacyGlobal);
+  if (sameFileIdentity(candidatePath, legacyGlobal)) return true;
+  const migratedGlobal = join(dirname(globalPath), `${LEGACY_SETTINGS_FILENAME}${LEGACY_MIGRATED_SUFFIX}`);
+  return sameFileIdentity(candidatePath, migratedGlobal);
 }
 
 function getCachedProjectSettingsRoots(
@@ -1813,9 +1828,14 @@ function readProjectDirLayer(
 ): CachedLayer | null {
   const dir = join(root, ".pi");
   // Migrate legacy `.jsonc` only for `cwd` itself or its own repo root — never for enclosing ancestors.
+  // Reject global-file aliases (symlinks or hard links) BEFORE parsing/caching so global migration
+  // can never leave a cached global entry masquerading as a project layer.
   const layer = readCachedLayerByKey(
     `project\0${dir}`,
-    () => findSettingsFile(dir, allowMigrate ? undefined : { migrate: false }),
+    () => {
+      const found = findSettingsFile(dir, allowMigrate ? undefined : { migrate: false });
+      return found !== null && !isGlobalSettingsFileAlias(found) ? found : null;
+    },
     verifyFresh,
     allowMigrate,
   );
