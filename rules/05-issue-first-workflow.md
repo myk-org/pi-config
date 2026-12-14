@@ -19,15 +19,18 @@
 
 - **Branch workflow:** after user confirms, delegate to `git-expert`: `git fetch origin main` and `git checkout -b <type>/issue-<N>-<short-desc> origin/main` (`feat/`,
   `fix/`, `refactor/`, `docs/`).
-- **Issue format (`github-expert`):** include type, problem description, root cause analysis (files, functions, lines, why), proposed approach, requirements, and a `##
-  Done` checklist (`- [ ] Deliverable ...`).
-- **External-repo issue rules *(enforced)*:** before `gh issue create -R <owner>/<repo>` against an external repository (differing from the current checkout's
-  `origin` or when no local `origin` exists), `github-expert` must inspect that target repo's `.github/ISSUE_TEMPLATE`, `CONTRIBUTING.md`, `SECURITY.md`, and
-  `AGENTS.md` (or org `<owner>/.github` fallback) via read-only `gh api` in the current session — uninspected external `gh issue create` calls are mechanically
-  blocked. If `github-expert` fails closed and hands back missing required form fields, `blank_issues_enabled: false`, `contact_links` redirects, or AI-issue
-  restrictions, the orchestrator must present those exact requirements to the user via `ask_user` rather than fabricating answers or bypassing the repo's policy.
+- **Issue format (`github-expert`):** when the target repository defines no conflicting issue template or form, include type, problem description, root cause analysis
+  (files, functions, lines, why), proposed approach, requirements, and a `## Done` checklist (`- [ ] Deliverable ...`). When a target repo (or its inherited
+  `<owner>/.github` default) defines structured issue templates/forms, the target template takes precedence — do not inject unrequested sections that violate the form.
+- **External-repo issue rules *(enforced)*:** before filing an issue against an external repository (`gh issue create`, `gh issue new`, or REST
+  `gh api repos/<owner>/<repo>/issues` POST targeting a repo/host differing from `origin`, a `gh repo set-default` upstream remote, or with no local `origin`),
+  `github-expert` must complete a visible read-only `GET` `gh api` inspection of that target repo's `.github/ISSUE_TEMPLATE`, `CONTRIBUTING.md`, `SECURITY.md`, and
+  `AGENTS.md` (plus per-file-type `<owner>/.github` fallback when absent) in the current session — uninspected external issue creation is mechanically blocked. If
+  `github-expert` fails closed and hands back missing required form fields, `blank_issues_enabled: false`, `contact_links` redirects, or AI-issue restrictions, the
+  orchestrator must present those exact requirements to the user via `ask_user` rather than fabricating answers or bypassing the repo's policy.
 
 ## Tracking Progress & Completion
 
-Check off deliverables as completed; each deliverable follows `rules/20-code-review-loop.md`. Once all `## Done` boxes are checked (mark N/A or remove obsolete ones first
-— 🚨 **NEVER close an issue with unchecked deliverables**) and reviews/tests pass, close with a summary comment.
+Check off deliverables as completed; each deliverable follows `rules/20-code-review-loop.md`. For issues with a `## Done` checklist, once all `## Done` boxes are checked
+(mark N/A or remove obsolete ones first — 🚨 **NEVER close an issue with unchecked deliverables**) and reviews/tests pass, close with a summary comment; when an external
+template omits `## Done`, track deliverables via tasks or issue comments instead.

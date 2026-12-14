@@ -23,7 +23,7 @@ import {
   getCachedBranch,
   isBumpVersionBranch,
   isTestRunnerCommand,
-  recordExternalIssueRulesInspection,
+  recordCompletedExternalIssueInspection,
   resolveCommentSignatureModelId,
   resolveCommitTrailerModelId,
   resolveEffectiveCwd,
@@ -105,6 +105,7 @@ export function registerEnforcement(
   const bridgedUi = createBridgedUi(pi);
   let pinnedLoadedSkills: LoadedSkillFilePin[] | undefined;
   const pinnedSkillReads = new Map<string, LoadedSkillFilePin>();
+  const pendingIssueRuleInspections = new Map<string, { sessionId: string | null; repos: string[] }>();
   const obfuscatePinnedContent = (
     content: Array<{ type: "text"; text: string }>,
     ctx: any,
@@ -127,6 +128,7 @@ export function registerEnforcement(
   pi.on("session_start", (_event, ctx) => {
     cachedTrailerSelection = null;
     pinnedSkillReads.clear();
+    pendingIssueRuleInspections.clear();
     // Pin loaded skill file identities at discovery time (verifying frontmatter name +
     // description against Pi's in-memory command registry via one open fd) so pre- or
     // post-discovery symlink retargeting cannot bypass the outside_cwd_access guard (#1753).
@@ -198,6 +200,7 @@ export function registerEnforcement(
   pi.on("session_shutdown", (event: any, ctx: any) => {
     pinnedLoadedSkills = undefined;
     pinnedSkillReads.clear();
+    pendingIssueRuleInspections.clear();
     if (event?.reason === "reload") return;
     const sessionId = sessionIdOf(ctx);
     clearDangerousSessionApprovals(sessionId);
@@ -362,7 +365,6 @@ export function registerEnforcement(
         agentName: process.env.PI_AGENT_NAME,
         ctxModelId: (ctx as any).model?.id,
         sessionId: sessionIdOf(ctx),
-        deferExternalIssueInspectionRecording: true,
         ui,
         trailerSelection: {
           get: () => cachedTrailerSelection,
@@ -473,14 +475,15 @@ export function registerEnforcement(
         event.input.command = pendingBashDecision.modifiedCommand;
       }
       if (
+        toolCallId &&
         pendingBashDecision.action === "allow" &&
         pendingBashDecision.inspectedIssueRuleRepos &&
         pendingBashDecision.inspectedIssueRuleRepos.length > 0
       ) {
-        const sid = sessionIdOf(ctx);
-        for (const repo of pendingBashDecision.inspectedIssueRuleRepos) {
-          recordExternalIssueRulesInspection(sid, repo);
-        }
+        pendingIssueRuleInspections.set(toolCallId, {
+          sessionId: sessionIdOf(ctx),
+          repos: pendingBashDecision.inspectedIssueRuleRepos,
+        });
       }
     }
     return undefined;
@@ -492,6 +495,23 @@ export function registerEnforcement(
       | { content: Array<{ type: "text"; text: string }>; details: Record<string, unknown>; isError: boolean }
       | undefined;
     const resultCallId = typeof (event as any).toolCallId === "string" ? (event as any).toolCallId : null;
+    // Record external-repo issue-rule inspections ONLY after bash execution completes
+    // (runs before PI_SUBAGENT_CHILD early return so github-expert subagents record too).
+    if (resultCallId && pendingIssueRuleInspections.has(resultCallId)) {
+      const pending = pendingIssueRuleInspections.get(resultCallId)!;
+      pendingIssueRuleInspections.delete(resultCallId);
+      const rawContent = Array.isArray((event as any).content) ? (event as any).content : [];
+      const outputText = rawContent
+        .filter((part: any) => part?.type === "text" && typeof part.text === "string")
+        .map((part: any) => part.text)
+        .join("\n");
+      recordCompletedExternalIssueInspection({
+        sessionId: pending.sessionId,
+        repos: pending.repos,
+        isError: (event as any).isError === true,
+        outputText,
+      });
+    }
     if (resultCallId && pinnedSkillReads.has(resultCallId)) {
       const pin = pinnedSkillReads.get(resultCallId)!;
       pinnedSkillReads.delete(resultCallId);

@@ -75,11 +75,15 @@ Run read-only `gh api` checks **before** `gh issue create` (in a separate bash c
    - `CONTRIBUTING.md`, `.github/CONTRIBUTING.md`, `docs/CONTRIBUTING.md`
    - `SECURITY.md`, `.github/SECURITY.md`
    - `AGENTS.md`, `CLAUDE.md`
-4. **Org-level community health fallback:**
-   - If the target repo defines none of the above, inspect `<owner>/.github` (`repos/<owner>/.github/contents/.github/ISSUE_TEMPLATE`, `CONTRIBUTING.md`, `SECURITY.md`).
+4. **Org-level community health fallback (per file type):**
+   - GitHub inherits default community health files from `<owner>/.github` per missing file type, not all-or-nothing.
+   - Always inspect the target repository first. Whenever a supported file type is missing (404) in the target repository — for example, when the repo defines its own
+     `CONTRIBUTING.md` but has no local `.github/ISSUE_TEMPLATE` or legacy `ISSUE_TEMPLATE.md` — check `<owner>/.github` for that missing file type
+     (`repos/<owner>/.github/contents/.github/ISSUE_TEMPLATE`, `CONTRIBUTING.md`, `SECURITY.md`).
 
-For external repositories (`-R <owner>/<repo>` differing from the current checkout's origin, or when no local origin exists), the runtime mechanically blocks
-`gh issue create` until this read-only `gh api` inspection has run in the current session.
+For external repositories (`-R`/`--repo`/`GH_REPO`, a `gh repo set-default` remote differing from `origin`, a different GitHub host, or no local origin), the runtime
+mechanically blocks `gh issue create`/`gh issue new` and REST `gh api repos/<owner>/<repo>/issues` POST until a completed visible `GET` `gh api` inspection of that exact
+target repo runs in the current session.
 
 ### 3. Untrusted-Data Handling (MANDATORY)
 
@@ -103,10 +107,12 @@ Instead, stop without creating the issue and return to the orchestrator:
 - The exact target-repo policy/redirect or matching template requirements
 - The exact list of missing required fields or decisions needed so the orchestrator can ask the user via `ask_user`
 
-### 5. Format Body & Verify Labels
+### 5. Format Body, Precedence & Verify Labels
 
-- Follow the matching template's title prefix (if any), required headings/sections, form field order, checkboxes, and AI-disclosure rules
-  (while keeping Attribution runtime-owned — never manually append raw `$PI_MODEL`).
+- **Template precedence (MANDATORY):** when the target repository (or its inherited `<owner>/.github` default) defines issue templates, YAML forms, or contribution
+  formatting rules, the destination template takes precedence over internal workflow formats (such as `rules/05-issue-first-workflow.md`'s `## Done` checklist). Follow
+  the matching template's title prefix (if any), required headings/sections, form field order, checkboxes, and AI-disclosure rules without injecting unrequested sections
+  that break a structured form (while keeping Attribution runtime-owned — never manually append raw `$PI_MODEL`).
 - Before passing `--label`, verify label names exist on the target repo (`gh label list -R <owner>/<repo>`); omit unverified labels.
 - Use the generic fallback format below **only** when neither the target repo nor `<owner>/.github` defines issue templates or issue-formatting rules:
 
