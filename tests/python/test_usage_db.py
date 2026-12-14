@@ -2044,3 +2044,122 @@ def test_previously_indexed_peer_migrates_from_assistant_to_peer_kind(tmp_path: 
     )
     assert [k["kind"] for k in after_cleanup["kinds"]] == ["peer"]
     assert after_cleanup["kinds"][0]["cost_usd"] == pytest.approx(0.40)
+
+
+def test_huge_numeric_timestamp_does_not_abort_usage_sync(tmp_path: Path) -> None:
+    sessions_dir = tmp_path / "sessions"
+    host_dir = sessions_dir / "--home-alice-good--"
+    host_dir.mkdir(parents=True)
+    sandboxes_dir = tmp_path / "sandboxes"
+    sb_dir = sandboxes_dir / "pi-peer-bad-ts-77777777"
+    sb_sess = sb_dir / "agent-dir" / "sessions" / "--workspace--"
+    sb_sess.mkdir(parents=True)
+    db_path = tmp_path / "usage.db"
+
+    (host_dir / "good.jsonl").write_text(
+        _session_header("good-1", "/home/alice/good", "2026-05-10T09:00:00Z")
+        + _assistant_turn(
+            ts="2026-05-10T09:01:00Z", provider="openai", model="gpt-5", inp=100, out=50, cost_total=0.25
+        ),
+        encoding="utf-8",
+    )
+    huge_ts = 10**400
+    (sb_sess / "huge-ts.jsonl").write_text(
+        f'{{"type":"session","version":3,"id":"ts-1","timestamp":{huge_ts},"cwd":"/workspace"}}\n'
+        + _assistant_turn(
+            ts="2026-05-10T10:01:00Z", provider="google", model="gemini-4-carbon", inp=100, out=50, cost_total=0.30
+        ),
+        encoding="utf-8",
+    )
+
+    res = usage_db.sync_and_query_usage(
+        period="all",
+        db_path=db_path,
+        sessions_dir=sessions_dir,
+        sandboxes_dir=sandboxes_dir,
+        coms_peers_dir=tmp_path / "empty-peers",
+        force=True,
+    )
+    assert res["totals"]["cost_usd"] == pytest.approx(0.55)
+
+
+def test_unterminated_oversized_peer_record_respects_sync_budget(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(usage_db, "_MAX_LINE_BYTES", 512)
+    monkeypatch.setattr(usage_db, "_MAX_SANDBOX_SYNC_BYTES", 2048)
+    sessions_dir = tmp_path / "sessions"
+    sessions_dir.mkdir(parents=True)
+    sandboxes_dir = tmp_path / "sandboxes"
+    sb_dir = sandboxes_dir / "pi-peer-huge-unterm-88888888"
+    sb_sess = sb_dir / "agent-dir" / "sessions" / "--workspace--"
+    sb_sess.mkdir(parents=True)
+    db_path = tmp_path / "usage.db"
+
+    huge_file = sb_sess / "unterm.jsonl"
+    huge_file.write_bytes(b'{"type":"message","usage":"' + (b"x" * 10000))
+
+    usage_db.sync_usage_db(
+        db_path=db_path,
+        sessions_dir=sessions_dir,
+        sandboxes_dir=sandboxes_dir,
+        coms_peers_dir=tmp_path / "empty-peers",
+        force=True,
+    )
+    conn = sqlite3.connect(str(db_path))
+    try:
+        row = conn.execute("SELECT byte_offset, size FROM indexed_files WHERE path = ?", (str(huge_file),)).fetchone()
+    finally:
+        conn.close()
+    assert row is not None
+    # Advanced past budget-bounded chunk rather than re-reading from offset 0 or draining all 10000 bytes.
+    assert 0 < int(row[0]) <= 2048
+    assert int(row[1]) == int(row[0])
+
+
+def test_multiday_large_buckets_do_not_overflow_query_sum(tmp_path: Path) -> None:
+    db_path = tmp_path / "usage.db"
+    conn = usage_db._connect(db_path, readonly=False)
+    try:
+        conn.execute(
+            """
+            INSERT INTO indexed_files (
+                path, inode, mtime_ns, size, byte_offset, prefix_hash,
+                project_key, project_name, session_id, session_cwd,
+                session_name, first_ts, last_ts, source_kind, is_peer
+            ) VALUES (
+                '/sb/p.jsonl', 1, 1, 100, 100, '', '/work/demo', 'demo',
+                'p1', '/work/demo', 'peer:p1', '2026-05-10T00:00:00Z',
+                '2026-05-11T00:00:00Z', 'sandbox', 1
+            )
+            """
+        )
+        # Insert two daily buckets each at SQLite's max int64 to verify TOTAL() never overflows on read
+        max_i64 = (1 << 63) - 1
+        conn.executemany(
+            """
+            INSERT INTO usage_buckets VALUES (?, ?, 'google', 'gemini-4-carbon', 'peer', 1, ?, 0, 0, 0, 0, ?, 1.0)
+            """,
+            [("/sb/p.jsonl", "2026-05-10", max_i64, max_i64), ("/sb/p.jsonl", "2026-05-11", max_i64, max_i64)],
+        )
+    finally:
+        conn.close()
+
+    res = usage_db.query_usage(period="all", db_path=db_path)
+    assert res["totals"]["turns"] == 2
+    assert res["totals"]["input_tokens"] > max_i64
+
+
+def test_confined_open_supports_non_dirfd_platform_fallback(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    sessions_dir = tmp_path / "sessions"
+    proj_dir = sessions_dir / "--home-win-repo--"
+    proj_dir.mkdir(parents=True)
+    target = proj_dir / "s1.jsonl"
+    target.write_text(_session_header("win-1", "/home/win/repo", "2026-05-10T09:00:00Z"), encoding="utf-8")
+
+    monkeypatch.setattr(os, "supports_dir_fd", set())
+    opened = usage_db._open_confined_regular_file(sessions_dir, ("--home-win-repo--", "s1.jsonl"))
+    assert opened is not None
+    fd, st = opened
+    os.close(fd)
+    assert stat.S_ISREG(st.st_mode)

@@ -47,7 +47,8 @@ _MAX_LINE_BYTES = 8 * 1024 * 1024
 _DRAIN_CHUNK_BYTES = 64 * 1024
 _MAX_SANDBOX_SYNC_BYTES = 16 * 1024 * 1024
 _MAX_SQLITE_INT = (1 << 63) - 1
-_MAX_SAFE_INT = 10**15
+_MAX_BUCKET_INT = 10**12
+_MAX_SAFE_INT = 10**12
 _MAX_SAFE_COST_USD = 1e12
 
 _WORKTREE_PATH_RE = re.compile(r"^(?P<parent>.+?)[/\\]\.worktrees[/\\][^/\\]+(?:[/\\].*)?$")
@@ -422,7 +423,7 @@ def _safe_int(value: Any) -> int:
 def _clamp_sqlite_int(value: int) -> int:
     if value <= 0:
         return 0
-    return min(value, _MAX_SQLITE_INT)
+    return min(value, _MAX_BUCKET_INT)
 
 
 def _safe_float(value: Any) -> float:
@@ -460,8 +461,10 @@ def _normalize_timestamp(raw: Any) -> str:
         if s:
             return s
     elif isinstance(raw, (int, float)) and not isinstance(raw, bool) and raw > 0:
-        secs = raw / 1000.0 if raw > 1e11 else float(raw)
         try:
+            secs = raw / 1000.0 if raw > 1e11 else float(raw)
+            if not math.isfinite(secs):
+                return ""
             return datetime.fromtimestamp(secs, tz=UTC).isoformat(timespec="seconds")
         except (OSError, OverflowError, ValueError):
             return ""
@@ -651,36 +654,58 @@ def _open_confined_regular_file(
     root_dir: Path,
     rel_parts: tuple[str, ...],
 ) -> tuple[int, os.stat_result] | None:
-    """Open ``root_dir / rel_parts`` component-by-component with ``dir_fd`` + ``O_NOFOLLOW`` + ``O_NONBLOCK``.
+    """Open ``root_dir / rel_parts`` safely without following symlinks or blocking on FIFOs.
 
-    Verifies the opened descriptor is a regular file via ``fstat`` so a peer cannot
-    TOCTOU-swap a directory or leaf to a symlink or FIFO outside its sandbox.
+    Uses POSIX ``dir_fd`` + ``O_DIRECTORY | O_NOFOLLOW | O_NONBLOCK`` where supported,
+    falling back to path-containment + symlink checks + ``S_ISREG`` verification on
+    platforms without ``dir_fd`` support (e.g. Windows).
     """
     if not rel_parts:
         return None
-    dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
-    file_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
-    try:
-        cur_fd = os.open(str(root_dir), os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
-    except OSError as exc:
-        log.warning("read_session_file_failed path=%s error=%s", root_dir, exc)
-        return None
-    try:
-        for part in rel_parts[:-1]:
-            if not part or part in (".", "..") or os.sep in part or "/" in part:
-                return None
-            next_fd = os.open(part, dir_flags, dir_fd=cur_fd)
-            os.close(cur_fd)
-            cur_fd = next_fd
-        leaf = rel_parts[-1]
-        if not leaf or leaf in (".", "..") or os.sep in leaf or "/" in leaf:
+    for part in rel_parts:
+        if not part or part in (".", "..") or os.sep in part or "/" in part or "\\" in part:
             return None
-        file_fd = os.open(leaf, file_flags, dir_fd=cur_fd)
-    except OSError as exc:
-        log.warning("read_session_file_failed path=%s error=%s", root_dir.joinpath(*rel_parts), exc)
-        return None
-    finally:
-        os.close(cur_fd)
+
+    supports_dir_fd = (
+        os.open in getattr(os, "supports_dir_fd", set()) and hasattr(os, "O_DIRECTORY") and hasattr(os, "O_NOFOLLOW")
+    )
+    if supports_dir_fd:
+        dir_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+        file_flags = os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_NONBLOCK", 0)
+        try:
+            cur_fd = os.open(str(root_dir), os.O_RDONLY | os.O_DIRECTORY)
+        except OSError as exc:
+            log.warning("read_session_file_failed path=%s error=%s", root_dir, exc)
+            return None
+        try:
+            for part in rel_parts[:-1]:
+                next_fd = os.open(part, dir_flags, dir_fd=cur_fd)
+                os.close(cur_fd)
+                cur_fd = next_fd
+            file_fd = os.open(rel_parts[-1], file_flags, dir_fd=cur_fd)
+        except OSError as exc:
+            log.warning("read_session_file_failed path=%s error=%s", root_dir.joinpath(*rel_parts), exc)
+            return None
+        finally:
+            os.close(cur_fd)
+    else:
+        try:
+            root_real = root_dir.resolve()
+            cur_path = root_dir
+            for part in rel_parts:
+                cur_path = cur_path / part
+                if cur_path.is_symlink():
+                    log.warning("symlink_session_file_skipped path=%s", cur_path)
+                    return None
+            target_real = cur_path.resolve()
+            if not _is_under_dir(str(target_real), str(root_real)):
+                log.warning("escaped_session_file_skipped path=%s", cur_path)
+                return None
+            file_fd = os.open(str(target_real), os.O_RDONLY | getattr(os, "O_BINARY", 0))
+        except OSError as exc:
+            log.warning("read_session_file_failed path=%s error=%s", root_dir.joinpath(*rel_parts), exc)
+            return None
+
     try:
         st = os.fstat(file_fd)
         if not stat.S_ISREG(st.st_mode):
@@ -1121,14 +1146,23 @@ def _rekey_peer_deltas(
     return rekeyed
 
 
-def _read_bounded_line(fh: Any, max_line_bytes: int) -> tuple[bytes, int, bool]:
-    """Read one ``\\n``-terminated line without unbounded memory buffering.
+def _read_bounded_line(
+    fh: Any,
+    max_line_bytes: int,
+    max_drain_bytes: int | None = None,
+) -> tuple[bytes, int, bool]:
+    """Read one ``\\n``-terminated line without unbounded memory buffering or unbounded draining.
 
     Returns ``(line_bytes, consumed_bytes, oversized)``.
-    Incomplete trailing lines (no ``\\n``) return ``(b"", 0, False)``.
-    Oversized complete lines drain to ``\\n`` in bounded chunks and return ``(b"", total_len, True)``.
+    - Normal incomplete trailing lines (``<= max_line_bytes``, no ``\\n``) return ``(b"", 0, False)``.
+    - Lines exceeding ``max_line_bytes`` (with or without ``\\n``) drain up to ``max_drain_bytes``
+      in bounded chunks and return ``(b"", consumed, True)`` so ``new_offset`` advances past the
+      oversized bytes and the caller never holds the sync lock beyond its byte budget.
     """
-    chunk = fh.readline(max_line_bytes + 1)
+    read_cap = max_line_bytes + 1
+    if max_drain_bytes is not None and max_drain_bytes > 0:
+        read_cap = min(read_cap, max_drain_bytes)
+    chunk = fh.readline(read_cap)
     if not chunk:
         return b"", 0, False
     if chunk.endswith(b"\n"):
@@ -1136,15 +1170,22 @@ def _read_bounded_line(fh: Any, max_line_bytes: int) -> tuple[bytes, int, bool]:
             return chunk, len(chunk), False
         return b"", len(chunk), True
     if len(chunk) <= max_line_bytes:
+        if max_drain_bytes is not None and len(chunk) >= max_drain_bytes:
+            # Stopped by remaining sync budget before hitting '\n' on a line <= max_line_bytes;
+            # leave unconsumed so the next sync pass can read the complete line.
+            return b"", 0, False
         return b"", 0, False
     consumed = len(chunk)
-    while True:
-        more = fh.readline(_DRAIN_CHUNK_BYTES)
+    drain_limit = max_drain_bytes if max_drain_bytes is not None else _MAX_SANDBOX_SYNC_BYTES
+    while consumed < drain_limit:
+        step = min(_DRAIN_CHUNK_BYTES, drain_limit - consumed)
+        more = fh.readline(step)
         if not more:
-            return b"", 0, False
+            return b"", consumed, True
         consumed += len(more)
         if more.endswith(b"\n"):
             return b"", consumed, True
+    return b"", consumed, True
 
 
 def _parse_file_delta(
@@ -1173,15 +1214,18 @@ def _parse_file_delta(
         line_num = 0
         bytes_consumed = 0
         while True:
-            if max_bytes is not None and bytes_consumed >= max_bytes:
-                log.warning(
-                    "session_sync_byte_budget_reached path=%s offset=%d budget=%d",
-                    file_path,
-                    new_offset,
-                    max_bytes,
-                )
-                break
-            raw_line, consumed_len, oversized = _read_bounded_line(stream, _MAX_LINE_BYTES)
+            remaining_budget: int | None = None
+            if max_bytes is not None:
+                remaining_budget = max_bytes - bytes_consumed
+                if remaining_budget <= 0:
+                    log.warning(
+                        "session_sync_byte_budget_reached path=%s offset=%d budget=%d",
+                        file_path,
+                        new_offset,
+                        max_bytes,
+                    )
+                    break
+            raw_line, consumed_len, oversized = _read_bounded_line(stream, _MAX_LINE_BYTES, remaining_budget)
             if consumed_len == 0:
                 break
             new_offset += consumed_len
@@ -1599,7 +1643,7 @@ def sync_usage_db(
                                 max_bytes=sync_byte_budget,
                             )
                             new_prefix_hash = _compute_prefix_hash_fh(fh, new_offset)
-                    except (OSError, RecursionError, ValueError, MemoryError) as exc:
+                    except (OSError, RecursionError, ValueError, OverflowError, MemoryError) as exc:
                         log.warning("read_session_file_failed path=%s error=%s", file_path, exc)
                         continue
                     finally:
@@ -1738,7 +1782,7 @@ def sync_usage_db(
 
                                 if promote_to_peer:
                                     conn.execute(
-                                        """
+                                        f"""
                                         INSERT INTO usage_buckets (
                                             file_path, day, provider, model, kind, turns,
                                             input_tokens, output_tokens, cache_read_tokens,
@@ -1751,14 +1795,26 @@ def sync_usage_db(
                                         FROM usage_buckets
                                         WHERE file_path = ? AND kind = 'assistant'
                                         ON CONFLICT(file_path, day, provider, model, kind) DO UPDATE SET
-                                            turns = turns + excluded.turns,
-                                            input_tokens = input_tokens + excluded.input_tokens,
-                                            output_tokens = output_tokens + excluded.output_tokens,
-                                            cache_read_tokens = cache_read_tokens + excluded.cache_read_tokens,
-                                            cache_write_tokens = cache_write_tokens + excluded.cache_write_tokens,
-                                            reasoning_tokens = reasoning_tokens + excluded.reasoning_tokens,
-                                            total_tokens = total_tokens + excluded.total_tokens,
-                                            cost_usd = cost_usd + excluded.cost_usd
+                                            turns = MIN({_MAX_BUCKET_INT}, turns + excluded.turns),
+                                            input_tokens = MIN(
+                                                {_MAX_BUCKET_INT}, input_tokens + excluded.input_tokens
+                                            ),
+                                            output_tokens = MIN(
+                                                {_MAX_BUCKET_INT}, output_tokens + excluded.output_tokens
+                                            ),
+                                            cache_read_tokens = MIN(
+                                                {_MAX_BUCKET_INT}, cache_read_tokens + excluded.cache_read_tokens
+                                            ),
+                                            cache_write_tokens = MIN(
+                                                {_MAX_BUCKET_INT}, cache_write_tokens + excluded.cache_write_tokens
+                                            ),
+                                            reasoning_tokens = MIN(
+                                                {_MAX_BUCKET_INT}, reasoning_tokens + excluded.reasoning_tokens
+                                            ),
+                                            total_tokens = MIN(
+                                                {_MAX_BUCKET_INT}, total_tokens + excluded.total_tokens
+                                            ),
+                                            cost_usd = MIN({_MAX_SAFE_COST_USD}, cost_usd + excluded.cost_usd)
                                         """,
                                         (file_path,),
                                     )
@@ -1769,21 +1825,33 @@ def sync_usage_db(
 
                                 if deltas:
                                     conn.executemany(
-                                        """
+                                        f"""
                                         INSERT INTO usage_buckets (
                                             file_path, day, provider, model, kind, turns,
                                             input_tokens, output_tokens, cache_read_tokens,
                                             cache_write_tokens, reasoning_tokens, total_tokens, cost_usd
                                         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                                         ON CONFLICT(file_path, day, provider, model, kind) DO UPDATE SET
-                                            turns = turns + excluded.turns,
-                                            input_tokens = input_tokens + excluded.input_tokens,
-                                            output_tokens = output_tokens + excluded.output_tokens,
-                                            cache_read_tokens = cache_read_tokens + excluded.cache_read_tokens,
-                                            cache_write_tokens = cache_write_tokens + excluded.cache_write_tokens,
-                                            reasoning_tokens = reasoning_tokens + excluded.reasoning_tokens,
-                                            total_tokens = total_tokens + excluded.total_tokens,
-                                            cost_usd = cost_usd + excluded.cost_usd
+                                            turns = MIN({_MAX_BUCKET_INT}, turns + excluded.turns),
+                                            input_tokens = MIN(
+                                                {_MAX_BUCKET_INT}, input_tokens + excluded.input_tokens
+                                            ),
+                                            output_tokens = MIN(
+                                                {_MAX_BUCKET_INT}, output_tokens + excluded.output_tokens
+                                            ),
+                                            cache_read_tokens = MIN(
+                                                {_MAX_BUCKET_INT}, cache_read_tokens + excluded.cache_read_tokens
+                                            ),
+                                            cache_write_tokens = MIN(
+                                                {_MAX_BUCKET_INT}, cache_write_tokens + excluded.cache_write_tokens
+                                            ),
+                                            reasoning_tokens = MIN(
+                                                {_MAX_BUCKET_INT}, reasoning_tokens + excluded.reasoning_tokens
+                                            ),
+                                            total_tokens = MIN(
+                                                {_MAX_BUCKET_INT}, total_tokens + excluded.total_tokens
+                                            ),
+                                            cost_usd = MIN({_MAX_SAFE_COST_USD}, cost_usd + excluded.cost_usd)
                                         """,
                                         [
                                             (
@@ -2189,9 +2257,9 @@ def query_usage(
                 f.session_id, f.session_cwd, f.session_name,
                 f.first_ts, f.last_ts,
                 b.provider, b.model, {kind_select},
-                SUM(b.turns), SUM(b.input_tokens), SUM(b.output_tokens),
-                SUM(b.cache_read_tokens), SUM(b.cache_write_tokens),
-                SUM(b.reasoning_tokens), SUM(b.total_tokens), SUM(b.cost_usd)
+                TOTAL(b.turns), TOTAL(b.input_tokens), TOTAL(b.output_tokens),
+                TOTAL(b.cache_read_tokens), TOTAL(b.cache_write_tokens),
+                TOTAL(b.reasoning_tokens), TOTAL(b.total_tokens), TOTAL(b.cost_usd)
             FROM usage_buckets b
             JOIN indexed_files f ON f.path = b.file_path
             {where_sql}
