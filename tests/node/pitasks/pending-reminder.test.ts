@@ -99,6 +99,133 @@ describe("#1022 pending reminder age gate", () => {
 	});
 });
 
+function pendingTask(
+	id: string,
+	agoMs: number,
+	extra: { status?: string; assignee?: "llm" | "user"; blockedBy?: readonly (string | number)[] } = {},
+) {
+	return {
+		id,
+		status: extra.status ?? "pending",
+		assignee: extra.assignee ?? "llm",
+		blockedBy: extra.blockedBy,
+		createdAt: NOW - agoMs,
+		statusHistory: { pending_at: new Date(NOW - agoMs).toISOString() },
+	};
+}
+
+describe("#1767 pending reminder excludes blocked tasks", () => {
+	it("suppresses pending reminder when an LLM task is directly blocked by an open user task", () => {
+		const decision = decide([
+			pendingTask("34", 60 * MIN, { assignee: "user" }),
+			pendingTask("24", 30 * MIN, { blockedBy: ["34"] }),
+		]);
+		assert.equal(decision.fire, false);
+		assert.equal(decision.activeCount, 0);
+		assert.ok(Number.isNaN(decision.oldestPendingAt));
+	});
+
+	it("suppresses pending reminder across a transitive blocker chain ending at an open user task", () => {
+		const decision = decide([
+			pendingTask("34", 60 * MIN, { assignee: "user" }),
+			pendingTask("24", 45 * MIN, { blockedBy: ["34"] }),
+			pendingTask("25", 30 * MIN, { blockedBy: ["24"] }),
+		]);
+		assert.equal(decision.fire, false);
+		assert.equal(decision.activeCount, 0);
+		assert.ok(Number.isNaN(decision.oldestPendingAt));
+	});
+
+	it("fires with only the unblocked task count and oldestPendingAt when blocked and unblocked tasks coexist", () => {
+		const unblockedAt = NOW - 20 * MIN;
+		const decision = decide([
+			pendingTask("34", 90 * MIN, { assignee: "user" }),
+			pendingTask("24", 60 * MIN, { blockedBy: ["34"] }),
+			pendingTask("26", 20 * MIN),
+		]);
+		assert.equal(decision.fire, true);
+		assert.equal(decision.activeCount, 1);
+		assert.equal(decision.oldestPendingAt, unblockedAt);
+	});
+
+	it("does not let an older blocked task age-qualify a fresh unblocked task", () => {
+		const freshAt = NOW - 1 * MIN;
+		const decision = decide([
+			pendingTask("34", 90 * MIN, { assignee: "user" }),
+			pendingTask("24", 60 * MIN, { blockedBy: ["34"] }),
+			pendingTask("26", 1 * MIN),
+		]);
+		assert.equal(decision.fire, false);
+		assert.equal(decision.activeCount, 1);
+		assert.equal(decision.oldestPendingAt, freshAt);
+	});
+
+	it("treats a task whose blocker is completed as unblocked and fires", () => {
+		const decision = decide([
+			pendingTask("34", 60 * MIN, { status: "completed", assignee: "user" }),
+			pendingTask("24", 30 * MIN, { blockedBy: ["34"] }),
+		]);
+		assert.equal(decision.fire, true);
+		assert.equal(decision.activeCount, 1);
+		assert.equal(decision.oldestPendingAt, NOW - 30 * MIN);
+	});
+
+	it("treats a task whose blocker is deleted or absent as unblocked and fires", () => {
+		const softDeleted = decide([
+			pendingTask("34", 60 * MIN, { status: "deleted", assignee: "user" }),
+			pendingTask("24", 30 * MIN, { blockedBy: ["34"] }),
+		]);
+		assert.equal(softDeleted.fire, true);
+		assert.equal(softDeleted.activeCount, 1);
+
+		const hardDeleted = decide([
+			pendingTask("24", 30 * MIN, { blockedBy: ["99"] }),
+		]);
+		assert.equal(hardDeleted.fire, true);
+		assert.equal(hardDeleted.activeCount, 1);
+	});
+
+	it("still suppresses pending reminder when an LLM task is in_progress alongside an unblocked pending task", () => {
+		const decision = decide([
+			pendingTask("10", 30 * MIN, { status: "in_progress" }),
+			pendingTask("11", 30 * MIN),
+		]);
+		assert.equal(decision.fire, false);
+	});
+
+	it("suppresses the timer nudge end-to-end when the store only has blocked pending LLM tasks", async () => {
+		const at = Date.now() - 60 * MIN;
+		const h = boot([
+			{
+				id: "34",
+				subject: "Owner step",
+				description: "",
+				status: "pending",
+				assignee: "user",
+				blockedBy: [],
+				createdAt: at,
+				statusHistory: { pending_at: new Date(at).toISOString() },
+			},
+			{
+				id: "24",
+				subject: "Waiting on owner",
+				description: "",
+				status: "pending",
+				assignee: "llm",
+				blockedBy: ["34"],
+				createdAt: at,
+				statusHistory: { pending_at: new Date(at).toISOString() },
+			},
+		]);
+		try {
+			h.tick();
+			assert.equal(h.reminders().length, 0);
+		} finally {
+			await h.restore();
+		}
+	});
+});
+
 /** A task store entry whose pending_at sits `agoMs` before now. */
 function task(agoMs: number, status: string = "pending") {
 	const at = Date.now() - agoMs;
