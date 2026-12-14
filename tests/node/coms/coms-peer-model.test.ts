@@ -469,7 +469,7 @@ describe("revivePeer model preservation (#1770)", { concurrency: false }, () => 
     }
   });
 
-  it("preserves partial provider-only or model-only launch settings on revival without rewriting them", async () => {
+  it("refuses incomplete one-sided provider-only or model-only overrides on revival without guessing", async () => {
     const h = setupReviveHarness([
       { provider: "google", id: "gemini-4-carbon" },
       { provider: "openrouter", id: "meta-llama/llama-4" },
@@ -491,9 +491,8 @@ describe("revivePeer model preservation (#1770)", { concurrency: false }, () => 
         heartbeatAt: null,
         stopped: true,
       });
-      assert.equal(provOnly.ok, true);
-      assert.equal(h.spawned[0]![h.spawned[0]!.indexOf("--provider") + 1], "google");
-      assert.equal(h.spawned[0]!.includes("--model"), false);
+      assert.equal(provOnly.ok, false);
+      if (!provOnly.ok) assert.match(provOnly.reason, /incomplete saved model override/i);
 
       const modOnly = await h.registered.revivePeer({
         project: "demo",
@@ -510,9 +509,9 @@ describe("revivePeer model preservation (#1770)", { concurrency: false }, () => 
         heartbeatAt: null,
         stopped: true,
       });
-      assert.equal(modOnly.ok, true);
-      assert.equal(h.spawned[1]![h.spawned[1]!.indexOf("--model") + 1], "gemini-4-carbon");
-      assert.equal(h.spawned[1]!.includes("--provider"), false);
+      assert.equal(modOnly.ok, false);
+      if (!modOnly.ok) assert.match(modOnly.reason, /incomplete saved model override/i);
+      assert.equal(h.spawned.length, 0);
     } finally {
       h.cleanup();
     }
@@ -546,7 +545,7 @@ describe("revivePeer model preservation (#1770)", { concurrency: false }, () => 
     }
   });
 
-  it("completes a saved provider-only native override when reviving after switching to Podman", async () => {
+  it("revives a stopped native peer with saved provider/model seamlessly after switching to Podman", async () => {
     const h = setupReviveHarness(
       [{ provider: "google", id: "gemini-4-carbon" }],
       { sandbox: "podman" },
@@ -555,40 +554,11 @@ describe("revivePeer model preservation (#1770)", { concurrency: false }, () => 
       await h.initLiveRegistry();
       const res = await h.registered.revivePeer({
         project: "demo",
-        name: "prov-only-pod",
+        name: "native-to-pod",
         pid: null,
         cwd: h.root,
         purpose: "work",
         requestedProvider: "google",
-        endpoint: "",
-        busy: false,
-        queueDepth: null,
-        contextUsedPct: null,
-        startedAt: null,
-        heartbeatAt: null,
-        stopped: true,
-      });
-      assert.equal(res.ok, true);
-      assert.equal(h.spawned[0]![h.spawned[0]!.indexOf("--provider") + 1], "google");
-      assert.equal(h.spawned[0]![h.spawned[0]!.indexOf("--model") + 1], "gemini-4-carbon");
-    } finally {
-      h.cleanup();
-    }
-  });
-
-  it("completes a saved model-only native override when reviving after switching to Podman", async () => {
-    const h = setupReviveHarness(
-      [{ provider: "google", id: "gemini-4-carbon" }],
-      { sandbox: "podman" },
-    );
-    try {
-      await h.initLiveRegistry();
-      const res = await h.registered.revivePeer({
-        project: "demo",
-        name: "mod-only-pod",
-        pid: null,
-        cwd: h.root,
-        purpose: "work",
         requestedModel: "gemini-4-carbon",
         endpoint: "",
         busy: false,
@@ -599,6 +569,7 @@ describe("revivePeer model preservation (#1770)", { concurrency: false }, () => 
         stopped: true,
       });
       assert.equal(res.ok, true);
+      assert.equal(h.spawned[0]![h.spawned[0]!.indexOf("--sandbox") + 1], "podman");
       assert.equal(h.spawned[0]![h.spawned[0]!.indexOf("--provider") + 1], "google");
       assert.equal(h.spawned[0]![h.spawned[0]!.indexOf("--model") + 1], "gemini-4-carbon");
     } finally {
@@ -906,7 +877,7 @@ describe("Podman peer model injection (#1770)", () => {
     );
   });
 
-  it("rejects partial provider-only or model-only overrides in Podman sandbox launches", () => {
+  it("rejects partial provider-only or model-only overrides across spawn, supervisor, and Podman", () => {
     assert.throws(
       () => buildPodmanRunArgs({ ...baseOpts, provider: "xai" }),
       /both provider and model together/i,
@@ -915,13 +886,18 @@ describe("Podman peer model injection (#1770)", () => {
       () => buildPodmanRunArgs({ ...baseOpts, model: "grok-3" }),
       /both provider and model together/i,
     );
-    const partialSpawn = buildPeerSpawn("/tmp/sup.mjs", {
+    const partialNative = buildPeerSpawn("/tmp/sup.mjs", {
+      cname: "peer-a",
+      provider: "xai",
+    });
+    assert.equal(partialNative.ok, false);
+    const partialPodman = buildPeerSpawn("/tmp/sup.mjs", {
       cname: "peer-a",
       sandbox: "podman",
       image: "localhost/pi-peer:abc",
       provider: "xai",
     });
-    assert.equal(partialSpawn.ok, false);
+    assert.equal(partialPodman.ok, false);
     const supTmp = mkTmp("podman-partial-sup-");
     const supRes = spawnSync(process.execPath, [
       SUPERVISOR_SCRIPT, "peer-a", "--sandbox", "podman", "--image", "localhost/pi-peer:abc", "--provider", "xai",
@@ -932,7 +908,7 @@ describe("Podman peer model injection (#1770)", () => {
       timeout: 10_000,
     });
     assert.equal(supRes.status, 2);
-    assert.match(supRes.stderr, /both --provider and --model together/i);
+    assert.match(supRes.stderr, /--provider and --model must be specified together/i);
   });
 
   it("blocks reserved container-control env keys referenced from models.json", () => {

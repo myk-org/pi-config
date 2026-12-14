@@ -1371,15 +1371,14 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
             ?? (typeof latestRec?.model === "string" && latestRec.model.trim() ? latestRec.model.trim() : undefined);
 
         const reviveCwd = row.cwd || liveCtx?.cwd || process.cwd();
-        const reviveSandbox = readConfiguredSandbox(reviveCwd);
-        let effectiveReviveProvider = reviveProvider;
-        let effectiveReviveModel = reviveModel;
+        if (Boolean(reviveProvider) !== Boolean(reviveModel)) {
+            const reason = "coms peer revive: incomplete saved model override (provider and model must both be set); re-spawn the peer with an explicit model.";
+            log.error("coms_peer_revive_invalid_model", { name: row.name, project: row.project, provider: reviveProvider ?? null, model: reviveModel ?? null, reason });
+            return { ok: false, reason };
+        }
 
-        // Verify saved provider/model is still available/authenticated when liveCtx.modelRegistry exists.
-        // Native revivals preserve partial launch settings (provider-only or model-only) unchanged;
-        // Podman revivals complete partial overrides to a concrete provider+model pair so switching an
-        // operator's global sandbox setting to "podman" never strands stopped native peers (#1770).
-        if ((reviveProvider || reviveModel) && liveCtx?.modelRegistry) {
+        // Verify saved provider/model is still available/authenticated when liveCtx.modelRegistry exists (#1770).
+        if (reviveProvider && reviveModel && liveCtx?.modelRegistry) {
             const registry = liveCtx.modelRegistry as PeerModelRegistryLike;
             let pool: Array<{ provider?: string; id?: string }> = [];
             let hasPoolSource = false;
@@ -1393,59 +1392,16 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
                 }
             } catch (err: unknown) {
                 const errMsg = err instanceof Error ? err.message : String(err);
-                log.error("coms_peer_revive_invalid_model", { name: row.name, project: row.project, provider: reviveProvider ?? null, model: reviveModel ?? null, error: errMsg });
+                log.error("coms_peer_revive_invalid_model", { name: row.name, project: row.project, provider: reviveProvider, model: reviveModel, error: errMsg });
                 return { ok: false, reason: `coms peer revive: failed to query model registry (${errMsg}).` };
             }
-            let usable = false;
-            if (reviveProvider && reviveModel) {
-                usable = hasPoolSource
-                    ? pool.some((m) => String(m?.provider ?? "").trim() === reviveProvider && String(m?.id ?? "").trim() === reviveModel)
-                    : Boolean(registry.find?.(reviveProvider, reviveModel));
-            } else if (reviveProvider) {
-                usable = hasPoolSource
-                    ? pool.some((m) => String(m?.provider ?? "").trim() === reviveProvider)
-                    : true;
-            } else if (reviveModel) {
-                usable = hasPoolSource
-                    ? pool.some((m) => String(m?.id ?? "").trim() === reviveModel)
-                    : true;
-            }
+            const usable = hasPoolSource
+                ? pool.some((m) => String(m?.provider ?? "").trim() === reviveProvider && String(m?.id ?? "").trim() === reviveModel)
+                : Boolean(registry.find?.(reviveProvider, reviveModel));
             if (!usable) {
-                const label = reviveProvider && reviveModel
-                    ? `${reviveProvider}/${reviveModel}`
-                    : (reviveModel ?? reviveProvider ?? "");
-                const reason = `coms peer revive: saved model "${label}" is unknown or unavailable (credentials may have been removed).`;
-                log.error("coms_peer_revive_invalid_model", { name: row.name, project: row.project, provider: reviveProvider ?? null, model: reviveModel ?? null, reason });
+                const reason = `coms peer revive: saved model "${reviveProvider}/${reviveModel}" is unknown or unavailable (credentials may have been removed).`;
+                log.error("coms_peer_revive_invalid_model", { name: row.name, project: row.project, provider: reviveProvider, model: reviveModel, reason });
                 return { ok: false, reason };
-            }
-
-            if (reviveSandbox === "podman" && Boolean(reviveProvider) !== Boolean(reviveModel)) {
-                if (reviveModel && !reviveProvider) {
-                    const completed = resolvePeerModelOverride(reviveModel, liveCtx);
-                    if (!completed.ok || !completed.provider || !completed.model) {
-                        const reason = `coms peer revive (podman): ${completed.ok ? `cannot resolve provider for saved model "${reviveModel}"` : completed.message}`;
-                        log.error("coms_peer_revive_invalid_model", { name: row.name, project: row.project, provider: null, model: reviveModel, reason });
-                        return { ok: false, reason };
-                    }
-                    effectiveReviveProvider = completed.provider;
-                    effectiveReviveModel = completed.model;
-                } else if (reviveProvider && !reviveModel) {
-                    const activeProvider = typeof liveCtx?.model?.provider === "string" ? liveCtx.model.provider.trim() : "";
-                    const activeId = typeof liveCtx?.model?.id === "string" ? liveCtx.model.id.trim() : "";
-                    const activeMatches =
-                        activeProvider === reviveProvider
-                        && Boolean(activeId)
-                        && (!hasPoolSource || pool.some((m) => String(m?.provider ?? "").trim() === reviveProvider && String(m?.id ?? "").trim() === activeId));
-                    const pickedModel = activeMatches
-                        ? activeId
-                        : pool.find((m) => String(m?.provider ?? "").trim() === reviveProvider && typeof m?.id === "string" && m.id.trim())?.id?.trim();
-                    if (!pickedModel) {
-                        const reason = `coms peer revive (podman): cannot resolve a concrete model for saved provider "${reviveProvider}".`;
-                        log.error("coms_peer_revive_invalid_model", { name: row.name, project: row.project, provider: reviveProvider, model: null, reason });
-                        return { ok: false, reason };
-                    }
-                    effectiveReviveModel = pickedModel;
-                }
             }
         }
 
@@ -1462,8 +1418,8 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
             project: row.project,
             cwd: reviveCwd,
             session: row.piSessionId ?? undefined,
-            provider: effectiveReviveProvider,
-            model: effectiveReviveModel,
+            provider: reviveProvider,
+            model: reviveModel,
             wakeOnJoin: false,
             onSpawnFailure: releaseOwnClaim,
         });

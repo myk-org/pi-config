@@ -112,11 +112,11 @@ if (hasModelFlag && !isValidPeerModelToken(rawModel)) {
 }
 const peerProvider = rawProvider || "";
 const peerModel = rawModel || "";
-const sandbox = flag("sandbox", "off");
-if (sandbox === "podman" && Boolean(peerProvider) !== Boolean(peerModel)) {
-  process.stderr.write("coms-peer-supervisor: --sandbox podman requires both --provider and --model together\n");
+if (Boolean(peerProvider) !== Boolean(peerModel)) {
+  process.stderr.write("coms-peer-supervisor: --provider and --model must be specified together\n");
   process.exit(2);
 }
+const sandbox = flag("sandbox", "off");
 const imageTag = flag("image", "");
 const resourceArgv = [];
 for (const rFlag of ["--cpus", "--memory", "--pids-limit"]) {

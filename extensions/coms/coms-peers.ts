@@ -452,10 +452,10 @@ export function buildPeerSpawn(
       command.push("--model", model);
     }
   }
+  if (hasProvider !== hasModel) {
+    return refuse("partial_model_override", "coms peer spawn: provider and model must be specified together");
+  }
   if (args.sandbox === "podman") {
-    if (hasProvider !== hasModel) {
-      return refuse("partial_podman_model", "coms peer spawn: podman sandbox requires both provider and model together");
-    }
     const image = (args.image ?? "").trim();
     if (!image || /[\x00-\x1f\s]/.test(image)) {
       return refuse("invalid_image", "coms peer spawn: podman sandbox requires a valid image tag");
