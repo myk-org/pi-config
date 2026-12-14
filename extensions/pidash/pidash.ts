@@ -804,6 +804,8 @@ export function registerPidash(
     PI_PIDASH_PROJECT_ROOT: process.env.PI_PIDASH_PROJECT_ROOT,
     PI_PIDASH_PROJECT: process.env.PI_PIDASH_PROJECT,
     PI_PEER_PROJECT: process.env.PI_PEER_PROJECT,
+    PI_PEER_CNAME: process.env.PI_PEER_CNAME,
+    PI_PEER_PURPOSE: process.env.PI_PEER_PURPOSE,
     __PI_PARENT_SESSION_ID: process.env.__PI_PARENT_SESSION_ID,
     PI_COMS_SUPERVISED_PEER: process.env.PI_COMS_SUPERVISED_PEER,
     PI_PIDASH_HOST: process.env.PI_PIDASH_HOST,

@@ -207,6 +207,46 @@ describe("isPidashConnectableCtx & registration identity (#1470)", () => {
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  it("snapshots PI_PEER_CNAME and PI_PEER_PURPOSE into the initial PiDash register frame", async () => {
+    const dir = makeTempDir("pidash-env-purpose-");
+    const server = createServer((_req, res) => { res.end(JSON.stringify({ status: "ok" })); });
+    const sockets = new WebSocketServer({ server, path: "/ws/pi" });
+    const prevChild = process.env.PI_SUBAGENT_CHILD;
+    const prevSupervised = process.env.PI_COMS_SUPERVISED_PEER;
+    const prevCname = process.env.PI_PEER_CNAME;
+    const prevProject = process.env.PI_PEER_PROJECT;
+    const prevPurpose = process.env.PI_PEER_PURPOSE;
+    const hEnv = createHarness({ coms: true, cname: "env-worker", project: "pi-config" });
+
+    try {
+      const port = await listenHttp(server);
+      writeFileSync(join(dir, "settings.json"), JSON.stringify({ pidash_enable: true, pidash_port: port }));
+      setGlobalSettingsPath(join(dir, "settings.json"));
+      delete process.env.PI_SUBAGENT_CHILD;
+      process.env.PI_COMS_SUPERVISED_PEER = "1";
+      process.env.PI_PEER_CNAME = "env-worker";
+      process.env.PI_PEER_PROJECT = "pi-config";
+      process.env.PI_PEER_PURPOSE = "--model";
+
+      registerPidash(hEnv.pi);
+      const regP = waitForFrame(sockets, (p) => p.type === "register" && p.comsName === "env-worker");
+      hEnv.emitPi("session_start", { reason: "startup" }, makeCtx("rpc"));
+      const reg = await regP;
+      assert.equal(reg.comsPurpose, "--model");
+      assert.equal(reg.comsProject, "pi-config");
+    } finally {
+      hEnv.emitPi("session_shutdown", {}, makeCtx("rpc"));
+      await closeServer(server, sockets);
+      setGlobalSettingsPath(null);
+      restoreEnv("PI_SUBAGENT_CHILD", prevChild);
+      restoreEnv("PI_COMS_SUPERVISED_PEER", prevSupervised);
+      restoreEnv("PI_PEER_CNAME", prevCname);
+      restoreEnv("PI_PEER_PROJECT", prevProject);
+      restoreEnv("PI_PEER_PURPOSE", prevPurpose);
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });
 
 describe("pidash supervised rpc reconnect paths (#1470)", () => {
