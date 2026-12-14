@@ -9,11 +9,13 @@ import { createServer, IncomingMessage, ServerResponse } from "node:http";
 import { createRequire } from "node:module";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
+import * as net from "node:net";
 import {
   DEFAULT_BIND_ADDRESS,
   isAllowedDaemonOrigin,
   isLocalHostClient,
   isValidDaemonHostHeader,
+  normalizeIpAddress,
   parseBindAddress,
 } from "../extensions/shared/lan-host.ts";
 import { createLogger } from "../extensions/shared/logger.ts";
@@ -323,7 +325,25 @@ export function createDaemonServer(opts: DaemonServerOptions) {
     }
 
     if (url.pathname === "/api/sessions") {
-      const sessions = Array.from(piClients.values()).map((c: any) => c.session);
+      const normalizedRemote = normalizeIpAddress(req.socket?.remoteAddress);
+      const isLoopbackRemote =
+        normalizedRemote === "::1" || (net.isIPv4(normalizedRemote) && normalizedRemote.startsWith("127."));
+      const sessions = Array.from(piClients.values()).map((c: any) => {
+        const s = c.session;
+        if (
+          !isLoopbackRemote &&
+          s &&
+          typeof s === "object" &&
+          (s.supervisedPeer === true || s.localhostOnly === true) &&
+          ("sessionCostUsd" in s || "sessionUsageTotals" in s)
+        ) {
+          const copy = { ...s };
+          delete copy.sessionCostUsd;
+          delete copy.sessionUsageTotals;
+          return copy;
+        }
+        return s;
+      });
       res.writeHead(200, { "Content-Type": "application/json" });
       res.end(JSON.stringify(sessions));
       return;

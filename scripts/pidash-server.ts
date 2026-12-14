@@ -31,6 +31,7 @@ import {
   reconcileActiveAsyncAgents,
   registerPidashSession,
   resetSessionViewState,
+  sanitizeSessionForRemoteViewer,
   shouldDeliverSupervisedPeerBroadcast,
   shouldNotifyWorktreeChange,
   syncSessionRunningAsyncAgents,
@@ -118,7 +119,7 @@ function handlePiMessage(ws: any, parsed: any, getPiClient: () => any, setPiClie
   if (rejectedPiWsSet.has(ws)) return;
   if (parsed.type === "register") {
     const bridgeIdentity = piBridgeIdentityMap.get(ws) ?? null;
-    const piClient = registerPidashSession(piClients, ws, parsed, broadcastToBrowsers, { bridgeIdentity });
+    const piClient = registerPidashSession(piClients, ws, parsed, broadcastSessionAware, { bridgeIdentity });
     if (!piClient) {
       log(`rejected unauthorized /ws/pi register: sessionId=${String(parsed.sessionId || "")} container=${bridgeIdentity?.containerName ?? "none"}`);
       rejectedPiWsSet.add(ws);
@@ -141,7 +142,7 @@ function handlePiMessage(ws: any, parsed: any, getPiClient: () => any, setPiClie
   if (parsed.type === "session_info_changed" && piClient) {
     if (parsed.name !== undefined) piClient.session.name = parsed.name;
     piClient.session.lastActivity = Date.now();
-    broadcastToBrowsers({ type: "session_updated", session: piClient.session });
+    broadcastSessionAware({ type: "session_updated", session: piClient.session });
     return;
   }
 
@@ -184,7 +185,7 @@ function handlePiMessage(ws: any, parsed: any, getPiClient: () => any, setPiClie
       piClient.session.parentSessionId = parsed.parentSessionId.trim();
     }
     updatePidashSession(piClient.session, parsed);
-    broadcastToBrowsers(buildSessionUpdatedBroadcast(piClient.session, parsed));
+    broadcastSessionAware(buildSessionUpdatedBroadcast(piClient.session, parsed));
     return;
   }
 
@@ -206,6 +207,9 @@ function handlePiMessage(ws: any, parsed: any, getPiClient: () => any, setPiClie
       typeof parsed.statuspagePort === "number" && parsed.statuspagePort > 0 ? parsed.statuspagePort : null;
     piClient.session.statuspageSlug =
       typeof parsed.statuspageSlug === "string" && parsed.statuspageSlug.trim() ? parsed.statuspageSlug.trim() : null;
+    // Clear prior session's usage before applying switched session payload so costs never leak across switches.
+    piClient.session.sessionCostUsd = undefined;
+    piClient.session.sessionUsageTotals = undefined;
     updatePidashSession(piClient.session, parsed);
     if (typeof parsed.afkActive !== "boolean") {
       piClient.session.afkActive = false;
@@ -227,7 +231,13 @@ function handlePiMessage(ws: any, parsed: any, getPiClient: () => any, setPiClie
     sessionSyncAgentsMap.delete(piClient.session.sessionId);
     resetSessionViewState(piClient); // Clear viewState to prevent cross-session leakage
     clearPendingUiRequests(piClient);
-    broadcastToBrowsers({ type: "session_updated", session: piClient.session });
+    broadcastSessionAware(
+      buildSessionUpdatedBroadcast(piClient.session, {
+        ...parsed,
+        ...(piClient.session.sessionCostUsd === undefined ? { sessionCostUsd: null } : {}),
+        ...(piClient.session.sessionUsageTotals === undefined ? { sessionUsageTotals: null } : {}),
+      }),
+    );
     log(`session switched: ${piClient.session.sessionId}, cwd: ${parsed.cwd}`);
     return;
   }
@@ -252,7 +262,7 @@ function handlePiMessage(ws: any, parsed: any, getPiClient: () => any, setPiClie
     const prevRunningAsync = piClient.session.runningAsyncAgents ?? 0;
     reconcileActiveAsyncAgents(piClient, asyncRegistry.agents.values());
     if ((piClient.session.runningAsyncAgents ?? 0) !== prevRunningAsync) {
-      broadcastToBrowsers({ type: "session_updated", session: piClient.session });
+      broadcastSessionAware({ type: "session_updated", session: piClient.session });
     }
     log(`replay complete for ${piClient.session.sessionId}`);
     return;
@@ -326,7 +336,7 @@ function handlePiMessage(ws: any, parsed: any, getPiClient: () => any, setPiClie
       piClient,
       parsed.jobs,
       asyncRegistry ? asyncRegistry.agents.values() : [],
-      broadcastToBrowsers,
+      broadcastSessionAware,
     );
     if (liveSync.length > 0) sessionSyncAgentsMap.set(sid, liveSync);
     else sessionSyncAgentsMap.delete(sid);
@@ -356,7 +366,7 @@ function handlePiMessage(ws: any, parsed: any, getPiClient: () => any, setPiClie
         piClient.session.working = next.activity === "working";
         piClient.viewState.streaming = next.streaming;
         activityLog.info(`activity transition: session=${piClient.session.sessionId} ${previous.activity}->${next.activity} sequence=${next.sequence}`);
-        broadcastToBrowsers({ type: "session_updated", session: piClient.session });
+        broadcastSessionAware({ type: "session_updated", session: piClient.session });
       }
     }
 
@@ -462,7 +472,7 @@ const { piClients, browserClients, browserWatchMap, broadcastToBrowsers, sendToM
       } else {
         log(`session disconnected: ${piClient.session.sessionId} (kept as inactive)`);
       }
-      broadcastToBrowsers(event);
+      broadcastSessionAware(event);
     }, piClients);
   },
 
@@ -475,7 +485,7 @@ const { piClients, browserClients, browserWatchMap, broadcastToBrowsers, sendToM
       } else {
         log(`session errored: ${piClient.session.sessionId} (kept as inactive)`);
       }
-      broadcastToBrowsers(event);
+      broadcastSessionAware(event);
     }, piClients);
   },
 
@@ -514,7 +524,49 @@ const { piClients, browserClients, browserWatchMap, broadcastToBrowsers, sendToM
   onShutdown: () => debugLogWriter.flush(),
 });
 
-asyncRegistry = createAsyncAgentRegistry(piClients, broadcastToBrowsers);
+/**
+ * Broadcast session lifecycle events (`session_added`, `session_updated`) to all
+ * connected browsers while redacting private spend/usage fields on protected
+ * (`supervisedPeer` / `localhostOnly`) sessions for non-loopback viewers (#1769).
+ */
+function broadcastSessionAware(eventOrRaw: object | string): void {
+  if (
+    eventOrRaw &&
+    typeof eventOrRaw === "object" &&
+    "session" in eventOrRaw &&
+    (eventOrRaw as { session?: unknown }).session &&
+    typeof (eventOrRaw as { session?: unknown }).session === "object"
+  ) {
+    const ev = eventOrRaw as { session: Record<string, unknown>; [key: string]: unknown };
+    const sess = ev.session as Pick<SessionInfo, "supervisedPeer" | "localhostOnly">;
+    if (sess.supervisedPeer === true || sess.localhostOnly === true) {
+      let fullJson: string | null = null;
+      let sanitizedJson: string | null = null;
+      for (const browser of browserClients) {
+        const remoteAddr = browserRemoteAddrMap.get(browser);
+        const allowed = shouldDeliverSupervisedPeerBroadcast({ session: sess, remoteAddress: remoteAddr });
+        let data: string;
+        if (allowed) {
+          if (fullJson === null) fullJson = JSON.stringify(ev);
+          data = fullJson;
+        } else {
+          if (sanitizedJson === null) {
+            sanitizedJson = JSON.stringify({
+              ...ev,
+              session: sanitizeSessionForRemoteViewer(ev.session, remoteAddr),
+            });
+          }
+          data = sanitizedJson;
+        }
+        try { browser.send(data); } catch { browserClients.delete(browser); }
+      }
+      return;
+    }
+  }
+  broadcastToBrowsers(eventOrRaw);
+}
+
+asyncRegistry = createAsyncAgentRegistry(piClients, broadcastSessionAware);
 
 // Async agent WebSocket handler (loopback-only, validated against active sessions)
 function handleAsyncConnection(ws: any) {
