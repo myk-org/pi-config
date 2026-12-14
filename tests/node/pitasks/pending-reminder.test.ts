@@ -99,6 +99,152 @@ describe("#1022 pending reminder age gate", () => {
 	});
 });
 
+function pendingTask(
+	id: string,
+	agoMs: number,
+	extra: { status?: string; assignee?: "llm" | "user"; blockedBy?: readonly (string | number)[] } = {},
+) {
+	return {
+		id,
+		status: extra.status ?? "pending",
+		assignee: extra.assignee ?? "llm",
+		blockedBy: extra.blockedBy,
+		createdAt: NOW - agoMs,
+		statusHistory: { pending_at: new Date(NOW - agoMs).toISOString() },
+	};
+}
+
+describe("#1767 pending reminder excludes blocked tasks", () => {
+	it("suppresses pending reminder when an LLM task is directly blocked by an open user task", () => {
+		const decision = decide([
+			pendingTask("34", 60 * MIN, { assignee: "user" }),
+			pendingTask("24", 30 * MIN, { blockedBy: ["34"] }),
+		]);
+		assert.equal(decision.fire, false);
+		assert.equal(decision.activeCount, 0);
+		assert.ok(Number.isNaN(decision.oldestPendingAt));
+	});
+
+	it("suppresses pending reminder across a transitive blocker chain ending at an open user task", () => {
+		const decision = decide([
+			pendingTask("34", 60 * MIN, { assignee: "user" }),
+			pendingTask("24", 45 * MIN, { blockedBy: ["34"] }),
+			pendingTask("25", 30 * MIN, { blockedBy: ["24"] }),
+		]);
+		assert.equal(decision.fire, false);
+		assert.equal(decision.activeCount, 0);
+		assert.ok(Number.isNaN(decision.oldestPendingAt));
+	});
+
+	it("counts only unblocked pending tasks when a blocked sibling is present", () => {
+		const decision = decide([
+			pendingTask("34", 90 * MIN, { assignee: "user" }),
+			pendingTask("24", 60 * MIN, { blockedBy: ["34"] }),
+			pendingTask("26", 20 * MIN),
+		]);
+		assert.equal(decision.fire, true);
+		assert.equal(decision.activeCount, 1);
+	});
+
+	it("computes oldestPendingAt from unblocked pending tasks only", () => {
+		const unblockedAt = NOW - 20 * MIN;
+		const decision = decide([
+			pendingTask("34", 90 * MIN, { assignee: "user" }),
+			pendingTask("24", 60 * MIN, { blockedBy: ["34"] }),
+			pendingTask("26", 20 * MIN),
+		]);
+		assert.equal(decision.oldestPendingAt, unblockedAt);
+	});
+
+	it("does not let an older blocked task age-qualify a fresh unblocked task", () => {
+		const freshAt = NOW - 1 * MIN;
+		const decision = decide([
+			pendingTask("34", 90 * MIN, { assignee: "user" }),
+			pendingTask("24", 60 * MIN, { blockedBy: ["34"] }),
+			pendingTask("26", 1 * MIN),
+		]);
+		assert.equal(decision.fire, false);
+		assert.equal(decision.activeCount, 1);
+		assert.equal(decision.oldestPendingAt, freshAt);
+	});
+
+	it("fires for a pending task whose blocker is completed", () => {
+		const decision = decide([
+			pendingTask("34", 60 * MIN, { status: "completed", assignee: "user" }),
+			pendingTask("24", 30 * MIN, { blockedBy: ["34"] }),
+		]);
+		assert.equal(decision.fire, true);
+		assert.equal(decision.activeCount, 1);
+		assert.equal(decision.oldestPendingAt, NOW - 30 * MIN);
+	});
+
+	it("fires for a pending task whose blocker has status deleted", () => {
+		const decision = decide([
+			pendingTask("34", 60 * MIN, { status: "deleted", assignee: "user" }),
+			pendingTask("24", 30 * MIN, { blockedBy: ["34"] }),
+		]);
+		assert.equal(decision.fire, true);
+		assert.equal(decision.activeCount, 1);
+	});
+
+	it("fires for a pending task whose blocker ID is absent from the store", () => {
+		const decision = decide([
+			pendingTask("24", 30 * MIN, { blockedBy: ["99"] }),
+		]);
+		assert.equal(decision.fire, true);
+		assert.equal(decision.activeCount, 1);
+	});
+
+	it("still suppresses pending reminder when an LLM task is in_progress alongside an unblocked pending task", () => {
+		const decision = decide([
+			pendingTask("10", 30 * MIN, { status: "in_progress" }),
+			pendingTask("11", 30 * MIN),
+		]);
+		assert.equal(decision.fire, false);
+	});
+
+	it("still suppresses pending reminder when a blocked LLM task is in_progress alongside an eligible pending task", () => {
+		const decision = decide([
+			pendingTask("34", 60 * MIN, { assignee: "user" }),
+			pendingTask("10", 30 * MIN, { status: "in_progress", blockedBy: ["34"] }),
+			pendingTask("11", 30 * MIN),
+		]);
+		assert.equal(decision.fire, false);
+	});
+
+	it("suppresses the timer nudge end-to-end when the store only has blocked pending LLM tasks", async () => {
+		const at = Date.now() - 60 * MIN;
+		const h = boot([
+			{
+				id: "34",
+				subject: "Owner step",
+				description: "",
+				status: "pending",
+				assignee: "user",
+				blockedBy: [],
+				createdAt: at,
+				statusHistory: { pending_at: new Date(at).toISOString() },
+			},
+			{
+				id: "24",
+				subject: "Waiting on owner",
+				description: "",
+				status: "pending",
+				assignee: "llm",
+				blockedBy: ["34"],
+				createdAt: at,
+				statusHistory: { pending_at: new Date(at).toISOString() },
+			},
+		]);
+		try {
+			h.tick();
+			assert.equal(h.reminders().length, 0);
+		} finally {
+			await h.restore();
+		}
+	});
+});
+
 /** A task store entry whose pending_at sits `agoMs` before now. */
 function task(agoMs: number, status: string = "pending") {
 	const at = Date.now() - agoMs;

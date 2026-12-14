@@ -392,6 +392,7 @@ async function startPodmanPeer() {
       sourceCwd: cwd,
       project,
       cname,
+      containerName,
       hostAgentDir,
       hostGlobalGitignorePath,
       logger: log,
@@ -577,7 +578,7 @@ async function startPodmanPeer() {
     const msg = err?.stderr ? String(err.stderr).trim() : (err?.message ?? String(err));
     log.error("podman_run_failed", { containerName, imageTag, error: msg });
     writeStateRecord(
-      { childPid: null, cwd: workspacePath, container: containerName, image: imageTag, sandbox: "podman", resources: podmanResources },
+      { childPid: null, cwd: workspacePath, sourceCwd: workspaceSourceCwd, container: containerName, image: imageTag, sandbox: "podman", resources: podmanResources },
       { failedAt: new Date().toISOString(), failure: msg },
     );
     process.exit(1);
@@ -590,6 +591,7 @@ async function startPodmanPeer() {
   const getBaseFields = () => ({
     childPid: hostPid,
     cwd: workspacePath,
+    sourceCwd: workspaceSourceCwd,
     container: containerName,
     containerId,
     image: imageTag,

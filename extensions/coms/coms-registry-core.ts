@@ -75,6 +75,8 @@ export interface SupervisionRecord {
   cname?: string;
   project?: string;
   cwd?: string;
+  /** Original host source checkout/worktree path for Podman sandbox peers (#1772). */
+  sourceCwd?: string;
   purpose?: string;
   provider?: string | null;
   model?: string | null;
