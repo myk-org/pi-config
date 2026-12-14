@@ -151,16 +151,16 @@ def proc_start_id(pid):
             st = os.stat(f"/proc/{pid}")
             if st.st_uid != my_uid:
                 return None
-            stat_txt = Path(f"/proc/{pid}/stat").read_text()
+            stat_raw = Path(f"/proc/{pid}/stat").read_bytes()
         except OSError:
             return None
-        rp = stat_txt.rfind(")")
+        rp = stat_raw.rfind(b")")
         if rp == -1:
             return None
-        fields = stat_txt[rp + 2:].split()
-        if len(fields) <= 19 or fields[0] in ("Z", "X"):
+        fields = stat_raw[rp + 2:].split()
+        if len(fields) <= 19 or fields[0] in (b"Z", b"X"):
             return None
-        return fields[19]
+        return fields[19].decode("ascii", "ignore") or None
     try:
         res = subprocess.run(
             ["ps", "-o", "lstart=", "-p", str(pid)],
@@ -468,22 +468,72 @@ host_lock = read_host_lock()
 host_lock_pid = host_lock.get("pid") if host_lock else None
 primary = next((m for m in matches if m["pid"] == host_lock_pid), matches[0])
 
+def extract_ps_hub_flags(script_args):
+    # On non-/proc (macOS) extract safe scalar/boolean hub flags that never
+    # contain spaces; abort (return None) if a custom --registry path is set
+    # because flattened ps text cannot safely recover spaced registry paths.
+    extra = []
+    i = 0
+    n = len(script_args)
+    while i < n:
+        arg = script_args[i]
+        if arg == "--":
+            break
+        if not arg.startswith("--"):
+            i += 1
+            continue
+        opt, has_eq, eq_val = arg.partition("=")
+        # --registry (distinct from --register at >= 7 chars: --regis..--registry)
+        if len(opt) >= 7 and "--registry".startswith(opt):
+            return None
+        if not has_eq and len(opt) >= 6 and "--no-watch".startswith(opt):
+            extra.append("--no-watch")
+        elif not has_eq and len(opt) >= 3 and "--skip-qodo".startswith(opt):
+            extra.append("--skip-qodo")
+        elif (
+            (len(opt) >= 6 and "--refresh-interval-minutes".startswith(opt))
+            or (len(opt) >= 3 and "--watch-interval".startswith(opt))
+            or (len(opt) >= 3 and "--debounce".startswith(opt))
+        ):
+            canonical = (
+                "--refresh-interval-minutes"
+                if "--refresh-interval-minutes".startswith(opt)
+                else "--watch-interval"
+                if "--watch-interval".startswith(opt)
+                else "--debounce"
+            )
+            if has_eq:
+                val = eq_val
+            elif i + 1 < n:
+                i += 1
+                val = script_args[i]
+            else:
+                val = ""
+            if val:
+                extra.extend([canonical, val])
+        i += 1
+    return extra
+
+
 # On Linux (/proc) we have exact argv, cwd, and env and can replay them
 # verbatim. On non-/proc hosts (macOS) flattened ps output is lossy, so only
-# reconstruct the canonical hub invocation from the verified host lockfile.
+# reconstruct the canonical hub invocation from the verified host lockfile
+# plus safe scalar/boolean flags (skipping custom --registry hubs safely).
 if use_proc:
     cmd = [primary["exe"], *primary["pre_flags"], target_script,
            *primary["script_args"]]
     cwd = primary["cwd"] if primary["cwd"] and os.path.isdir(primary["cwd"]) else host_home
     env = primary["env"] if primary["env"] is not None else os.environ.copy()
 else:
+    extra_hub_flags = extract_ps_hub_flags(primary["script_args"])
     if (
         host_lock is None
         or not host_lock.get("hub")
+        or extra_hub_flags is None
         or not health_probe_confirms(primary["pid"], host_lock)
     ):
         print(
-            "warning: cannot safely reconstruct non-hub statuspage_server.py "
+            "warning: cannot safely reconstruct custom/non-hub statuspage_server.py "
             "launch settings without /proc; restart manually or run /statuspage restart",
             file=sys.stderr,
         )
@@ -495,6 +545,7 @@ else:
         "--port", str(int(host_lock["port"])),
         "--bind", str(host_lock.get("bind") or "127.0.0.1"),
         "--lockfile", host_lockfile,
+        *extra_hub_flags,
     ]
     cwd = host_home
     env = os.environ.copy()
@@ -565,8 +616,9 @@ if log_fh is not None:
     log_fh.close()
 
 # Verify the replacement stays alive, records its PID in the host lockfile,
-# and passes /api/health before reporting the deploy restart successful.
-deadline = time.monotonic() + 10.0
+# and passes /api/health within 15s (matching extensions/statuspage/statuspage.ts
+# STARTUP_WAIT_SECONDS) before reporting the deploy restart successful.
+deadline = time.monotonic() + 15.0
 while time.monotonic() < deadline:
     rc = proc.poll()
     if rc is not None:
@@ -582,9 +634,22 @@ while time.monotonic() < deadline:
         sys.exit(0)
     time.sleep(0.1)
 
+# Clean up the unhealthy replacement so a failed deploy never leaves an orphan
+# daemon holding the listening socket.
+if proc.poll() is None:
+    try:
+        proc.terminate()
+        proc.wait(timeout=2.0)
+    except (OSError, subprocess.TimeoutExpired):
+        try:
+            proc.kill()
+            proc.wait(timeout=1.0)
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+
 print(
     f"error: restarted statuspage_server.py (pid={proc.pid}) did not become "
-    "healthy within 10s; check ~/.pi/statuspage-server.log",
+    "healthy within 15s; check ~/.pi/statuspage-server.log",
     file=sys.stderr,
 )
 sys.exit(1)

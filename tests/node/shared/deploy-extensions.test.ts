@@ -1,7 +1,6 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
-import { createServer, type AddressInfo } from "node:net";
 import { copyFileSync, existsSync, mkdirSync, readFileSync, realpathSync, symlinkSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -265,7 +264,9 @@ const PS_SHIM = `#!/usr/bin/env bash
 if [ "\${1:-}" = "-ww" ]; then
   uid=\$(id -u)
   foreign=\$((uid + 1))
-  echo "\$foreign \${DEPLOY_EXT_PS_DECOY_PID} \${DEPLOY_EXT_PS_EXE} \${DEPLOY_EXT_PS_SCRIPT} --hub --port \${DEPLOY_EXT_PS_PORT} --lockfile \${DEPLOY_EXT_PS_LOCK}"
+  if [ -n "\${DEPLOY_EXT_PS_DECOY_PID:-}" ]; then
+    echo "\$foreign \${DEPLOY_EXT_PS_DECOY_PID} \${DEPLOY_EXT_PS_EXE} \${DEPLOY_EXT_PS_SCRIPT} --hub --port \${DEPLOY_EXT_PS_PORT} --lockfile \${DEPLOY_EXT_PS_LOCK}"
+  fi
   echo "\$uid \${DEPLOY_EXT_PS_HOST_PID} \${DEPLOY_EXT_PS_EXE} \${DEPLOY_EXT_PS_SCRIPT} --hub --port \${DEPLOY_EXT_PS_PORT} --lockfile \${DEPLOY_EXT_PS_LOCK}"
   exit 0
 fi
@@ -365,9 +366,11 @@ function killPid(pid: number | null): void {
   }
 }
 
-/** Extract the pid from the deploy's `   Restarted host statuspage_server.py (pid=<n>)` line. */
-function parseRestartedPid(stdout: string): number | null {
-  const match = stdout.match(/Restarted host statuspage_server\.py \(pid=(\d+)\)/);
+/** Extract the pid from the deploy's restart or error output so cleanup works even on failure. */
+function parseRestartedPid(stdout: string, stderr = ""): number | null {
+  const match =
+    stdout.match(/Restarted host statuspage_server\.py \(pid=(\d+)\)/) ??
+    stderr.match(/restarted statuspage_server\.py \(pid=(\d+)\)/);
   return match ? Number(match[1]) : null;
 }
 
@@ -392,23 +395,6 @@ function readLockJson(path: string): FakeServerLock | null {
   } catch {
     return null;
   }
-}
-
-/** Reserve a free ephemeral TCP port (bind 0, wait for listening, read port, close). */
-function pickFreePort(): Promise<number> {
-  return new Promise((resolve, reject) => {
-    const server = createServer();
-    server.once("error", reject);
-    server.listen(0, "127.0.0.1", () => {
-      const address = server.address();
-      if (address === null || typeof address !== "object") {
-        server.close(() => reject(new Error("failed to reserve a free port")));
-        return;
-      }
-      const { port } = address as AddressInfo;
-      server.close((err) => (err ? reject(err) : resolve(port)));
-    });
-  });
 }
 
 /** Direct HTTP health probe of the fake server (Node fetch ignores HTTP_PROXY). */
@@ -455,7 +441,7 @@ async function assertHostServerStoppedAndRespawned(
   try {
     assert.ok(await ready, "server never became ready");
     const res = await runDeployAsync(fixture);
-    restartedPid = parseRestartedPid(res.stdout);
+    restartedPid = parseRestartedPid(res.stdout, res.stderr);
     assert.equal(res.status, 0, res.stderr || res.stdout);
     assert.match(res.stdout, /Restarting statuspage_server\.py/);
     assert.ok(restartedPid !== null, `deploy did not restart the server: ${res.stdout}`);
@@ -485,7 +471,7 @@ async function assertServersSurviveDeploy(
       assert.ok(await server.ready, `${name}: server never became ready`);
     }
     const res = await runDeployAsync(fixture);
-    restartedPid = parseRestartedPid(res.stdout);
+    restartedPid = parseRestartedPid(res.stdout, res.stderr);
     assert.equal(res.status, 0, res.stderr || res.stdout);
     assert.match(res.stdout, /Restarting statuspage_server\.py/);
     assert.doesNotMatch(res.stdout, /Restarted host statuspage_server\.py/);
@@ -519,8 +505,16 @@ describe("development/deploy-extensions.sh statuspage restart", () => {
     try {
       assert.ok(await ready, "v1 server never became ready");
       const oldPid = child.pid ?? -1;
-      const res = await runDeployAsync(fixture);
-      const newPid = parseRestartedPid(res.stdout);
+      // Pass DEPLOY_EXT_V2_MARKER to the deploy subprocess too so non-/proc
+      // (macOS) fallbacks that inherit deploy env also write the v2 marker.
+      const res = await runDeployAsync(
+        fixture,
+        isolatedChildEnv(fixture.homeDir, {
+          RELOAD_FLAG_DEFERRED: "1",
+          DEPLOY_EXT_V2_MARKER: markerPath,
+        }),
+      );
+      const newPid = parseRestartedPid(res.stdout, res.stderr);
       restartedPid = newPid;
       assert.equal(res.status, 0, res.stderr || res.stdout);
       assert.match(res.stdout, /Restarting statuspage_server\.py/);
@@ -611,13 +605,10 @@ describe("development/deploy-extensions.sh statuspage restart", () => {
     }
   });
 
-  it("restarts host hub via ps fallback + direct health probe while bypassing HTTP_PROXY", async () => {
+  it("restarts host hub via ps fallback while bypassing HTTP_PROXY", async () => {
     const fixture = createDeployFixture();
     const serverScript = writeFakeServer(hostServerScriptPath(fixture));
     const hostLock = join(fixture.homeDir, ".pi", "statuspage-server.lock");
-    // Fixed port: the ps-fallback path respawns canonically from the lockfile,
-    // rebinding the port the old hub recorded there.
-    const port = await pickFreePort();
     const env = isolatedChildEnv(fixture.homeDir, {
       RELOAD_FLAG_DEFERRED: "1",
       PI_DEPLOY_FORCE_PS_FALLBACK: "1",
@@ -626,9 +617,50 @@ describe("development/deploy-extensions.sh statuspage restart", () => {
       HTTP_PROXY: "http://127.0.0.1:1",
       http_proxy: "http://127.0.0.1:1",
     });
-    const host = spawnServer(serverScript, ["--hub", "--port", String(port), "--lockfile", hostLock], env);
-    // Decoy: a live process listed with a FOREIGN uid in the ps shim while
-    // carrying the host lockfile — the deploy must ignore it entirely.
+    // Bind port 0 so the OS assigns an ephemeral port with zero TOCTOU race,
+    // then feed the bound port from the lockfile into the ps shim.
+    const host = spawnServer(serverScript, ["--hub", "--port", "0", "--lockfile", hostLock], env);
+    let restartedPid: number | null = null;
+    try {
+      assert.ok(await host.ready, "host server never became ready");
+      const hostPid = host.child.pid;
+      assert.ok(typeof hostPid === "number", "host server did not spawn");
+      const initialLock = readLockJson(hostLock);
+      assert.ok(initialLock !== null && typeof initialLock.port === "number", "host lockfile missing bound port");
+      const port = initialLock.port;
+      const binDir = makeTempDir("deploy-ext-psbin-");
+      writeFileSync(join(binDir, "ps"), PS_SHIM, { mode: 0o755 });
+      const res = await runDeployAsync(fixture, {
+        ...env,
+        PATH: `${binDir}:${env.PATH ?? ""}`,
+        DEPLOY_EXT_PS_HOST_PID: String(hostPid),
+        DEPLOY_EXT_PS_EXE: UV_PYTHON,
+        DEPLOY_EXT_PS_SCRIPT: serverScript,
+        DEPLOY_EXT_PS_PORT: String(port),
+        DEPLOY_EXT_PS_LOCK: hostLock,
+      });
+      restartedPid = parseRestartedPid(res.stdout, res.stderr);
+      assert.equal(res.status, 0, res.stderr || res.stdout);
+      assert.ok(restartedPid !== null && restartedPid !== hostPid, `expected new pid: ${res.stdout}`);
+      assert.ok(await waitUntil(() => exited(host.child), 3000), "host server was not stopped by the deploy");
+      const lock = readLockJson(hostLock);
+      assert.ok(lock !== null && lock.pid === restartedPid && lock.port === port && lock.hub === true);
+      assert.ok(await probeHealth(port, restartedPid), "respawned server failed /api/health");
+    } finally {
+      await killAndWait([host.child]);
+      killPid(restartedPid);
+    }
+  });
+
+  it("ignores foreign-UID processes during ps fallback restart", async () => {
+    const fixture = createDeployFixture();
+    const serverScript = writeFakeServer(hostServerScriptPath(fixture));
+    const hostLock = join(fixture.homeDir, ".pi", "statuspage-server.lock");
+    const env = isolatedChildEnv(fixture.homeDir, {
+      RELOAD_FLAG_DEFERRED: "1",
+      PI_DEPLOY_FORCE_PS_FALLBACK: "1",
+    });
+    const host = spawnServer(serverScript, ["--hub", "--port", "0", "--lockfile", hostLock], env);
     const decoy = spawnServer(serverScript, ["--no-lockfile"], env);
     let restartedPid: number | null = null;
     try {
@@ -636,8 +668,9 @@ describe("development/deploy-extensions.sh statuspage restart", () => {
       assert.ok(await decoy.ready, "decoy server never became ready");
       const hostPid = host.child.pid;
       const decoyPid = decoy.child.pid;
-      assert.ok(typeof hostPid === "number", "host server did not spawn");
-      assert.ok(typeof decoyPid === "number", "decoy server did not spawn");
+      assert.ok(typeof hostPid === "number" && typeof decoyPid === "number");
+      const initialLock = readLockJson(hostLock);
+      assert.ok(initialLock !== null && typeof initialLock.port === "number");
       const binDir = makeTempDir("deploy-ext-psbin-");
       writeFileSync(join(binDir, "ps"), PS_SHIM, { mode: 0o755 });
       const res = await runDeployAsync(fixture, {
@@ -647,26 +680,13 @@ describe("development/deploy-extensions.sh statuspage restart", () => {
         DEPLOY_EXT_PS_HOST_PID: String(hostPid),
         DEPLOY_EXT_PS_EXE: UV_PYTHON,
         DEPLOY_EXT_PS_SCRIPT: serverScript,
-        DEPLOY_EXT_PS_PORT: String(port),
+        DEPLOY_EXT_PS_PORT: String(initialLock.port),
         DEPLOY_EXT_PS_LOCK: hostLock,
       });
-      restartedPid = parseRestartedPid(res.stdout);
+      restartedPid = parseRestartedPid(res.stdout, res.stderr);
       assert.equal(res.status, 0, res.stderr || res.stdout);
-      assert.match(res.stdout, /Restarting statuspage_server\.py/);
-      assert.ok(restartedPid !== null, `deploy did not restart the server: ${res.stdout}`);
-      assert.notEqual(restartedPid, hostPid, "deploy must respawn a NEW pid");
-      assert.ok(await waitUntil(() => exited(host.child), 3000), "host server was not stopped by the deploy");
-      assert.ok(await waitForRespawnReady(fixture, restartedPid), "respawned server never booted");
+      await new Promise((resolve) => setTimeout(resolve, 200));
       assert.ok(!exited(decoy.child), "foreign-UID decoy entry must be ignored by the restart");
-      // Canonical lockfile-driven respawn: same port, hub mode, new pid owns the lockfile.
-      const lock = readLockJson(hostLock);
-      assert.ok(lock !== null, "respawned server never wrote the host lockfile");
-      assert.equal(lock.pid, restartedPid);
-      assert.equal(lock.port, port);
-      assert.equal(lock.hub, true);
-      // Health check succeeded despite the broken HTTP_PROXY (the deploy only
-      // prints the restart line after a passing direct probe); re-probe to be sure.
-      assert.ok(await probeHealth(port, restartedPid), "respawned server failed /api/health");
     } finally {
       await killAndWait([host.child, decoy.child]);
       killPid(restartedPid);
