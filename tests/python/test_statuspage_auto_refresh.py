@@ -6,6 +6,7 @@ import importlib.util
 import json
 import logging
 import os
+import re
 import sys
 import threading
 import time
@@ -956,3 +957,37 @@ def test_verify_statuspage_passes_with_auto_refresh_chip(tmp_path: Path, monkeyp
     monkeypatch.setattr(sp_verify, "_authored_open_prs", lambda _repo, _path: set())
     assert 'id="auto-refresh-status"' in rendered
     assert sp_verify.main(["--out", str(out_dir), "--repo", str(payload["repo"])]) == 0
+
+
+def test_statuspage_meta_actions_places_auto_refresh_chip_last() -> None:
+    """#status-meta-actions ends with the auto-refresh chip; runtime chips start hidden."""
+    html = (STATUSPAGE_DIR / "statuspage.html").read_text(encoding="utf-8")
+
+    actions_at = html.index('id="status-meta-actions"') + len('id="status-meta-actions"')
+    actions = html[actions_at : html.index("</div>", actions_at)]
+    assert re.findall(r'id="([^"]+)"', actions) == ["refresh", "pidash-link", "auto-refresh-status"]
+
+    for el_id in ("pidash-link", "auto-refresh-status"):
+        tag_at = html.index(f'id="{el_id}"')
+        tag = html[html.rindex("<", 0, tag_at) : html.index(">", tag_at)]
+        assert "display:none" in tag, f"#{el_id} must start hidden, got: {tag}"
+
+
+def test_statuspage_meta_actions_normalizes_shared_chip_css() -> None:
+    """Header action chips share one normalized CSS rule and keep state classes."""
+    html = (STATUSPAGE_DIR / "statuspage.html").read_text(encoding="utf-8")
+
+    shared = re.search(r"#refresh, #pidash-link, \.auto-refresh-chip \{([^}]*)\}", html)
+    assert shared is not None
+    body = re.sub(r"\s+", " ", shared.group(1)).strip()
+    for decl in (
+        "display: inline-flex;",
+        "align-items: center;",
+        "padding: 5px 10px;",
+        "border-radius: 6px;",
+        "font: 600 12px/1.25 var(--mono);",
+    ):
+        assert decl in body, f"shared chip rule missing {decl!r}: {body}"
+
+    for cls in ("active", "running", "error"):
+        assert re.search(rf"\.auto-refresh-chip\.{cls}\s*\{{", html), f"missing .auto-refresh-chip.{cls}"

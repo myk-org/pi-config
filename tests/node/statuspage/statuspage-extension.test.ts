@@ -1117,4 +1117,126 @@ describe("extensions/statuspage", () => {
     assert.equal(chip.textContent, "Auto: off");
     dom.window.close();
   });
+
+  const { JSDOM } = createRequire(import.meta.url)("jsdom") as {
+    JSDOM: new (
+      html: string,
+      options?: { url?: string; runScripts?: string; beforeParse?: (window: Record<string, unknown>) => void },
+    ) => { window: any };
+  };
+  const renderStatuspageTemplate = (): string => {
+    const initialData = {
+      generated_at: "2026-12-14T12:00:00Z",
+      repo: "acme/demo",
+      prs: [],
+      no_pr: [],
+      scratch: [],
+      merged: [],
+      coms_peers: [],
+      running_agents: [],
+      open_issues: [],
+      stage: null,
+      attention: [],
+      summary: { open: 0, qodo_approved: 0, failing_check: 0, ready_for_user: 0 },
+      daemons: {
+        pidash: { running: true, url: "http://127.0.0.1:19190", port: 19190, bind: "127.0.0.1" },
+      },
+    };
+    return fs
+      .readFileSync(path.resolve(import.meta.dirname, "../../../scripts/statuspage/statuspage.html"), "utf8")
+      .replace("__TITLE__", "acme/demo — PR status")
+      .replace("__FAVICON__", "")
+      .replace("__SHARED_THEME_CSS__", "")
+      .replace("__HEADING__", "acme/demo PR status")
+      .replace("__META__", "")
+      .replace("__DATA__", JSON.stringify(initialData).replace(/<\//g, "<\\/"))
+      .replace("__PODMAN_BUILD__", "")
+      .replace("__STAGE__", "")
+      .replace("__ATTENTION__", "")
+      .replace("__CARDS__", "")
+      .replace("__NO_PR__", "")
+      .replace("__RUNNING_AGENTS__", "")
+      .replace("__COMS_PEERS__", "")
+      .replace("__OPEN_ISSUES__", "")
+      .replace("__MERGED__", "");
+  };
+
+  it("places the auto-refresh chip after pidash-link in #status-meta-actions", () => {
+    const dom = new JSDOM(renderStatuspageTemplate(), { url: "http://127.0.0.1:47145/" });
+    const doc = dom.window.document;
+    const actions = doc.getElementById("status-meta-actions");
+    assert.ok(actions);
+    assert.deepEqual(
+      Array.from(actions.children as ArrayLike<{ id: string }>).map((el) => el.id),
+      ["refresh", "pidash-link", "auto-refresh-status"],
+    );
+    for (const elId of ["pidash-link", "auto-refresh-status"]) {
+      const el = doc.getElementById(elId);
+      assert.ok(el);
+      assert.match(el.getAttribute("style") ?? "", /display\s*:\s*none/);
+    }
+    dom.window.close();
+  });
+
+  it("normalizes shared CSS rules across header action chips", () => {
+    const dom = new JSDOM(renderStatuspageTemplate(), { url: "http://127.0.0.1:47145/" });
+    const doc = dom.window.document;
+    const rules: any[] = [];
+    for (const sheet of Array.from(doc.styleSheets as ArrayLike<{ cssRules: ArrayLike<any> }>)) {
+      for (const rule of Array.from(sheet.cssRules)) rules.push(rule);
+    }
+    const shared = rules.filter((r) => r.selectorText === "#refresh, #pidash-link, .auto-refresh-chip");
+    assert.equal(shared.length, 1);
+    assert.equal(shared[0].style.display, "inline-flex");
+    assert.equal(shared[0].style.alignItems, "center");
+    assert.equal(shared[0].style.padding, "5px 10px");
+    assert.equal(shared[0].style.borderRadius, "6px");
+    assert.equal(shared[0].style.font, "600 12px/1.25 var(--mono)");
+    for (const cls of ["active", "running", "error"]) {
+      assert.ok(
+        rules.some((r) => r.selectorText === `.auto-refresh-chip.${cls}`),
+        `missing .auto-refresh-chip.${cls} rule`,
+      );
+    }
+    dom.window.close();
+  });
+
+  it("reveals header action chips as inline-flex on runtime updates", async () => {
+    let onAutoRefresh: ((ev: { data: string }) => void) | null = null;
+    const dom = new JSDOM(renderStatuspageTemplate(), {
+      url: "http://127.0.0.1:47145/",
+      runScripts: "dangerously",
+      beforeParse(window: Record<string, unknown>) {
+        window.EventSource = class MockEventSource {
+          readyState = 1;
+          addEventListener(type: string, fn: (ev: { data: string }) => void) {
+            if (type === "auto_refresh") onAutoRefresh = fn;
+          }
+          close() {}
+        };
+        (window.EventSource as any).CLOSED = 2;
+        window.setInterval = () => 0;
+        window.fetch = async () => ({ ok: false, status: 404, json: async () => ({}) });
+      },
+    });
+    await new Promise((r) => setTimeout(r, 20));
+    const pidashLink = dom.window.document.getElementById("pidash-link");
+    assert.ok(pidashLink);
+    assert.equal(pidashLink.style.display, "inline-flex");
+    assert.ok(String(pidashLink.getAttribute("href") ?? "").includes("127.0.0.1:19190"));
+
+    const chip = dom.window.document.getElementById("auto-refresh-status");
+    assert.ok(chip);
+    const pushSse = onAutoRefresh as ((ev: { data: string }) => void) | null;
+    assert.ok(pushSse);
+    const push = (info: Record<string, unknown>) => pushSse({ data: JSON.stringify(info) });
+    push({ enabled: true, interval_minutes: 10, running: false, last_error: "", version: 1 });
+    assert.equal(chip.style.display, "inline-flex");
+    assert.match(chip.className, /(^|\s)active(\s|$)/);
+    push({ enabled: true, interval_minutes: 10, running: true, last_error: "", version: 2 });
+    assert.match(chip.className, /(^|\s)running(\s|$)/);
+    push({ enabled: true, interval_minutes: 10, running: false, last_error: "boom", version: 3 });
+    assert.match(chip.className, /(^|\s)error(\s|$)/);
+    dom.window.close();
+  });
 });
