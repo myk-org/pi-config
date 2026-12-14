@@ -168,6 +168,7 @@ export function buildSessionUpdatedBroadcast(
     comsProject?: unknown;
     afkActive?: unknown;
     afkReason?: unknown;
+    afkScope?: unknown;
     afkActivatedAt?: unknown;
     sessionCostUsd?: unknown;
     sessionUsageTotals?: unknown;
@@ -180,6 +181,7 @@ export function buildSessionUpdatedBroadcast(
     if (parsed?.comsProject === null) wire.comsProject = null;
   }
   if (parsed?.afkActive === false || parsed?.afkReason === null) wire.afkReason = null;
+  if (parsed?.afkActive === false || parsed?.afkScope === null) wire.afkScope = null;
   if (parsed?.afkActive === false || parsed?.afkActivatedAt === null) wire.afkActivatedAt = null;
   if (parsed?.sessionCostUsd === null) wire.sessionCostUsd = null;
   if (parsed?.sessionUsageTotals === null) wire.sessionUsageTotals = null;
@@ -1412,6 +1414,9 @@ function registeredSession(parsed: any): SessionInfo {
     ...(parsed.afkActive === true && (parsed.afkReason === "auto" || parsed.afkReason === "manual")
       ? { afkReason: parsed.afkReason }
       : {}),
+    ...(parsed.afkActive === true && (parsed.afkScope === "global" || parsed.afkScope === "local")
+      ? { afkScope: parsed.afkScope }
+      : {}),
     ...(parsed.afkActive === true && typeof parsed.afkActivatedAt === "number" && Number.isFinite(parsed.afkActivatedAt)
       ? { afkActivatedAt: parsed.afkActivatedAt }
       : {}),
@@ -1667,6 +1672,7 @@ export function updatePidashSession(session: SessionInfo, parsed: any): void {
     session.afkActive = parsed.afkActive;
     if (!parsed.afkActive) {
       session.afkReason = undefined;
+      session.afkScope = undefined;
       session.afkActivatedAt = undefined;
     }
   }
@@ -1675,6 +1681,11 @@ export function updatePidashSession(session: SessionInfo, parsed: any): void {
       session.afkReason = parsed.afkReason;
     } else if (parsed.afkReason === null) {
       session.afkReason = undefined;
+    }
+    if (parsed.afkScope === "global" || parsed.afkScope === "local") {
+      session.afkScope = parsed.afkScope;
+    } else if (parsed.afkScope === null) {
+      session.afkScope = undefined;
     }
     if (typeof parsed.afkActivatedAt === "number" && Number.isFinite(parsed.afkActivatedAt)) {
       session.afkActivatedAt = parsed.afkActivatedAt;
@@ -1704,6 +1715,7 @@ export function disconnectPidashSession(
   client.session.runningAsyncAgents = 0;
   client.session.afkActive = false;
   client.session.afkReason = undefined;
+  client.session.afkScope = undefined;
   client.session.afkActivatedAt = undefined;
   client.asyncStatusRunningIds = undefined;
   client.asyncStatusAnonymousCount = 0;

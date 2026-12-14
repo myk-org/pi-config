@@ -65,6 +65,29 @@ describe("prompts/afk.md (#1513)", () => {
     assert.match(body, /Defer that gated step/i);
   });
 
+  it("forbids bare global AFK presence from authorizing unattended merges", () => {
+    const raw = readFileSync(AFK_PROMPT_PATH, "utf8");
+    const { body } = parseFrontmatter<{ description?: string }>(raw);
+
+    assert.match(body, /Global away presence/i);
+    assert.match(body, /gh pr merge/i);
+  });
+
+  it("scopes extra AFK instructions strictly to the originating session", () => {
+    const raw = readFileSync(AFK_PROMPT_PATH, "utf8");
+    const { body } = parseFrontmatter<{ description?: string }>(raw);
+
+    assert.match(body, /strictly to this session/i);
+    assert.match(body, /revoked immediately/i);
+  });
+
+  it("documents the --local session-scoped AFK flag", () => {
+    const raw = readFileSync(AFK_PROMPT_PATH, "utf8");
+    const { body } = parseFrontmatter<{ description?: string }>(raw);
+
+    assert.match(body, /--local/);
+  });
+
   it("ends with the $ARGUMENTS placeholder", () => {
     const raw = readFileSync(AFK_PROMPT_PATH, "utf8");
     const { body } = parseFrontmatter<{ description?: string }>(raw);

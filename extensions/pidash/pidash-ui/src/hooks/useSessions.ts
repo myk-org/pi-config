@@ -27,6 +27,9 @@ export function mergeSessionUpdate(prev: SessionInfo, update: Partial<SessionInf
   if (merged.afkActive === false || raw.afkReason === null) {
     delete merged.afkReason;
   }
+  if (merged.afkActive === false || raw.afkScope === null) {
+    delete merged.afkScope;
+  }
   if (merged.afkActive === false || raw.afkActivatedAt === null) {
     delete merged.afkActivatedAt;
   }

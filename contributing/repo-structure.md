@@ -37,7 +37,7 @@ pi-config/
 │   ├── orchestrator/                # Orchestrator extension
 │   │   ├── index.ts                 # Main entry — imports and wires all modules
 │   │   ├── agents.ts                # Agent discovery
-│   │   ├── afk-state.ts             # Shared per-session AFK mode state (`/afk` + `auto_afk_minutes` prompt inactivity timer, TUI status badge, PiDash sync) (#1540)
+│   │   ├── afk-state.ts             # Shared global & session-local AFK state (`/afk`, `/afk --local`, `auto_afk_minutes` timer, `~/.pi/afk.json` watcher + `stat` freshness, return revocation, TUI badge, PiDash sync) (#1540, #1784)
 │   │   ├── ask-user.ts              # ask_user tool (exposure: model-only)
 │   │   ├── codemode-activation.ts   # Auto-activate Pi 1.6 codemode on session_start (respects --no-tools / --exclude-tools)
 │   │   ├── async-agents.ts          # Async background agent infrastructure (fireAndForget, group-aware delivery, onComplete callbacks, async_status tool)
@@ -171,6 +171,7 @@ pi-config/
 │   │   ├── ui-bridge.ts            # #968 bidirectional prompt bridging (select/confirm/input in TUI + browser, first answer wins; re-exports hasInteractiveTui)
 │   │   ├── pidash-transcript-reducer.ts # Pure browser-safe transcript reducer shared by pidash daemon and pidash-ui (#1398)
 │   │   ├── session-usage.ts         # Shared zero-dep cumulative session usage & USD cost scanner (`scanSessionUsage`, `formatSessionCostUsd`, `formatSessionCostTooltip`, wire normalizers) used by TUI footer (`status-bar.ts`), `pidash.ts`, `pidash-session-state.ts`, and `pidash-ui` (#1769)
+│   │   ├── afk-presence.ts          # Shared zero-dep global AFK presence (`~/.pi/afk.json`, `PI_AFK_FILE`, atomic `0o600` writes, strict presence-only whitelist, `/afk --local` parser) used by `afk-state.ts` and `scripts/pidash-api.ts` (#1784)
 │   │   ├── live-ctx.ts              # isLiveExtensionCtx / hasInteractiveTui / resolveSessionStartCtx / firstLiveExtensionCtx
 │   │   ├── session-bridge.ts        # Unified per-session globalThis[Symbol.for(...)] Map bridge (taskStore, workload, malformedRecovery, comsActive, streamLoopAborted) with auto-pruning (#1364, #1374)
 │   │   ├── file-lock.ts             # Shared cross-process file/dir locking + syncSleep

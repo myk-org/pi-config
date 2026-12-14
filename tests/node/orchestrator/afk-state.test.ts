@@ -4,13 +4,18 @@
  * properties of undefined (reading 'tokenAnsi')` against real Pi `Theme` instances).
  */
 import assert from "node:assert/strict";
+import { join } from "node:path";
 import { afterEach, beforeEach, describe, it } from "node:test";
 import {
   activateAfk,
+  getAfkState,
   isAfkActive,
   registerAfkState,
   resetAllAfkStates,
 } from "../../../extensions/orchestrator/afk-state.js";
+import { makeTempDir } from "../helpers/temp-dirs.js";
+
+const ambientAfkFile = process.env.PI_AFK_FILE;
 
 class StrictTheme {
   readonly tokenAnsi: Record<string, string>;
@@ -73,11 +78,14 @@ function makeCtx(theme: unknown, sessionId = "sess-1552") {
 }
 
 beforeEach(() => {
+  process.env.PI_AFK_FILE = join(makeTempDir("afk-state-test-"), "afk.json");
   resetAllAfkStates();
 });
 
 afterEach(() => {
   resetAllAfkStates();
+  if (ambientAfkFile === undefined) delete process.env.PI_AFK_FILE;
+  else process.env.PI_AFK_FILE = ambientAfkFile;
 });
 
 describe("renderAfkBadge theme receiver (#1552)", () => {
@@ -123,5 +131,17 @@ describe("renderAfkBadge theme receiver (#1552)", () => {
     activateAfk(pi, ctx, "manual");
 
     assert.deepEqual(statuses, [{ key: "0-afk", value: "AFK" }]);
+  });
+
+  it("renders AFK (local) badge and preserves theme receiver on /afk --local", async () => {
+    const { pi, fire } = makeFakePi();
+    registerAfkState(pi);
+    const { ctx, statuses } = makeCtx(new StrictTheme(), "sess-1552-local");
+
+    const res = await fire("input", { text: "/afk --local finish checks", source: "user" }, ctx);
+
+    assert.deepEqual(res, { action: "transform", text: "/afk finish checks" });
+    assert.equal(getAfkState(ctx).afkScope, "local");
+    assert.deepEqual(statuses, [{ key: "0-afk", value: "\x1b[33mAFK (local)\x1b[0m" }]);
   });
 });

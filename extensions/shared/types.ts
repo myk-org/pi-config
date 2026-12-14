@@ -64,10 +64,12 @@ export interface SessionInfo {
   worktreeDirtyCount?: number;
   /** True when this session's cwd is inside a linked (non-main) worktree. */
   inLinkedWorktree?: boolean;
-  /** True when session AFK mode is active (manual `/afk` or Auto-AFK prompt timeout) (#1540). */
+  /** True when session AFK mode is active (manual `/afk`, `/afk --local`, or Auto-AFK prompt timeout) (#1540, #1784). */
   afkActive?: boolean;
   /** How AFK mode was activated when `afkActive` is true. */
   afkReason?: "auto" | "manual";
+  /** Scope of active AFK mode: `"global"` (shared `~/.pi/afk.json` presence) or `"local"` (`/afk --local`) (#1784). */
+  afkScope?: "global" | "local";
   /** Epoch ms timestamp when AFK mode was activated when `afkActive` is true. */
   afkActivatedAt?: number;
   /** Live cumulative session cost in USD matching the TUI footer (`scanSessionUsage`) (#1769). */

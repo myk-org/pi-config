@@ -879,9 +879,9 @@ _INT_SETTINGS = [
         "PI_AUTO_AFK_MINUTES",
         0,
         (0, 1, 15, 1440),
-        (-1, 1441, 2.5, True, "10"),
+        (),
         ("-1", "1441", "2.5", "abc"),
-        True,
+        False,
     ),
     (
         "backup_model_failover_cooldown_minutes",

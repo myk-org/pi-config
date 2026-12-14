@@ -595,14 +595,17 @@ export function SessionSidebar({
           {s.active && s.afkActive && (
             <span
               data-afk-badge="true"
+              data-afk-scope={s.afkScope ?? "global"}
               className="shrink-0 rounded px-1 bg-amber-500/15 text-amber-700 dark:text-amber-300 font-semibold whitespace-nowrap"
               title={
-                s.afkReason === "auto"
-                  ? "AFK mode active (auto-AFK timeout)"
-                  : "AFK mode active (/afk)"
+                s.afkScope === "local"
+                  ? "Session-local AFK active (/afk --local)"
+                  : s.afkReason === "auto"
+                    ? "Global AFK mode active (auto-AFK timeout)"
+                    : "Global AFK mode active (/afk)"
               }
             >
-              AFK
+              {s.afkScope === "local" ? "AFK (local)" : "AFK"}
             </span>
           )}
           {s.container || containerName ? (

@@ -1,17 +1,39 @@
 /**
- * Shared per-session AFK mode state & Auto-AFK prompt inactivity timer (#1540).
+ * Shared global & session-local AFK mode state + Auto-AFK prompt inactivity timer (#1540, #1784).
  *
- * Activated either manually (`/afk`, preserving `prompts/afk.md` expansion) or
- * automatically when an interactive prompt (`ask_user` or a bridged prompt via
- * `ui-bridge.ts`) goes unanswered for `auto_afk_minutes` (> 0).
+ * Semantics:
+ * - Bare `/afk` and Auto-AFK (`auto_afk_minutes`, `global_only: true`) write presence-only
+ *   metadata to `~/.pi/afk.json` (`PI_AFK_FILE` override for tests). Other sessions sync
+ *   immediately via `~/.pi/` directory watch + `statSync` freshness checks.
+ * - `/afk <extra msg>` sets global presence AND keeps `<extra msg>` strictly scoped to the
+ *   originating session (never persisted to `~/.pi/afk.json` or broadcast to other sessions).
+ * - `/afk --local [msg]` sets session-local AFK (`afkScope: "local"`) without touching
+ *   `~/.pi/afk.json`, stripping `--local` via input transform before `prompts/afk.md` expansion.
+ * - Any real human input (never synthetic extension/COMS/cron/async/reload, never `/afk ...`,
+ *   never supervised headless peer RPC input) in any interactive session immediately clears
+ *   global presence (`away: false`), revoking global AFK & any AFK-conditioned permissions
+ *   across all sessions while leaving `--local` sessions untouched until messaged directly.
  *
- * Safety invariant: Auto-AFK ALWAYS discards/denies timed-out prompts and fails
- * closed on subsequent approval prompts while AFK — never auto-approving gated
- * or destructive actions. Automatically deactivates on the next real user input
- * (excluding `/afk` itself and automated COMS/async/cron follow-ups).
+ * Safety invariant: Auto-AFK ALWAYS discards/denies timed-out prompts and fails closed on
+ * subsequent approval prompts while AFK — never auto-approving gated or destructive actions.
+ * Global away presence NEVER authorizes merges, releases, or other elevated actions.
  */
 
+import * as fs from "node:fs";
+import * as path from "node:path";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import {
+  GLOBAL_AFK_SCHEMA_VERSION,
+  parseManualAfkCommand,
+  readGlobalAfkPresence,
+  resolveGlobalAfkFilePath,
+  statGlobalAfkFingerprint,
+  writeGlobalAfkPresence,
+  type AfkReason,
+  type AfkScope,
+  type GlobalAfkPresence,
+  type ParsedManualAfkCommand,
+} from "../shared/afk-presence.js";
 import { createLogger } from "../shared/logger.js";
 import {
   consumeHumanRelayedImagePrompt,
@@ -22,21 +44,40 @@ import {
 import { getSetting } from "./project-settings.js";
 import { clearSlot, setSlot } from "./status-bar.js";
 
+export {
+  GLOBAL_AFK_SCHEMA_VERSION,
+  parseManualAfkCommand,
+  readGlobalAfkPresence,
+  resolveGlobalAfkFilePath,
+  writeGlobalAfkPresence,
+  type AfkReason,
+  type AfkScope,
+  type GlobalAfkPresence,
+  type ParsedManualAfkCommand,
+};
+
 const log = createLogger("afk");
 
 const AFK_STATE_SYMBOL = Symbol.for("pi-config.afkState");
-const MANUAL_AFK_CMD_RE = /^\/afk(?:\s|$)/i;
-
-export type AfkReason = "auto" | "manual";
 
 export interface SessionAfkState {
   afkActive: boolean;
   afkReason?: AfkReason;
+  afkScope?: AfkScope;
   afkActivatedAt?: number;
   /** Auto-AFK timeout minutes that triggered this AFK session, when `afkReason === "auto"`. */
   timeoutMinutes?: number;
   /** True once the hidden AFK policy reminder has been injected for the current AFK period. */
   reminderInjected?: boolean;
+}
+
+export interface ActivateAfkOptions {
+  scope?: AfkScope;
+}
+
+export interface DeactivateAfkOptions {
+  /** Override whether global `~/.pi/afk.json` presence should also be cleared. */
+  clearGlobal?: boolean;
 }
 
 export interface AutoAfkTimerHandle {
@@ -57,7 +98,50 @@ export interface StartAutoAfkTimerOptions {
   sessionKey?: string;
 }
 
+interface SessionInternalAfkState {
+  local?: {
+    reason: AfkReason;
+    activatedAt: number;
+    reminderInjected: boolean;
+  };
+  global?: {
+    activatedAt: number;
+    reminderInjected: boolean;
+    hadActiveGlobalAfk: boolean;
+  };
+  pendingGlobalReturnNotice?: boolean;
+}
+
+interface RegisteredAfkSession {
+  pi: ExtensionAPI;
+  ctx: any;
+  lastEmittedKey: string;
+  badgeShown: boolean;
+}
+
+interface GlobalPresenceCache {
+  initialized: boolean;
+  filePath: string;
+  fingerprint: string | null;
+  presence: GlobalAfkPresence | null;
+}
+
 const activeAutoAfkTimers = new Map<string, Set<() => void>>();
+const registeredSessions = new Set<RegisteredAfkSession>();
+
+let globalCache: GlobalPresenceCache = {
+  initialized: false,
+  filePath: "",
+  fingerprint: null,
+  presence: null,
+};
+let lastWrittenActivatedAt = 0;
+let globalWatcher: fs.FSWatcher | null = null;
+let watchedDir: string | null = null;
+
+function isSupervisedOrSubagentEnv(): boolean {
+  return process.env.PI_COMS_SUPERVISED_PEER === "1" || process.env.PI_SUBAGENT_CHILD === "1";
+}
 
 function registerSessionTimer(sessionKey: string, dispose: () => void): void {
   let set = activeAutoAfkTimers.get(sessionKey);
@@ -83,19 +167,197 @@ function disposeSessionTimers(sessionKey: string): void {
   }
 }
 
-function getExistingAfkMap(): Map<string, SessionAfkState> | undefined {
+function getExistingAfkMap(): Map<string, SessionInternalAfkState> | undefined {
   const value = (globalThis as Record<symbol, unknown>)[AFK_STATE_SYMBOL];
-  return value instanceof Map ? (value as Map<string, SessionAfkState>) : undefined;
+  return value instanceof Map ? (value as Map<string, SessionInternalAfkState>) : undefined;
 }
 
-function getOrCreateAfkMap(): Map<string, SessionAfkState> {
+function getOrCreateAfkMap(): Map<string, SessionInternalAfkState> {
   const g = globalThis as Record<symbol, unknown>;
   let map = g[AFK_STATE_SYMBOL];
   if (!(map instanceof Map)) {
-    map = new Map<string, SessionAfkState>();
+    map = new Map<string, SessionInternalAfkState>();
     g[AFK_STATE_SYMBOL] = map;
   }
-  return map as Map<string, SessionAfkState>;
+  return map as Map<string, SessionInternalAfkState>;
+}
+
+function pruneSessionEntryIfEmpty(key: string): void {
+  const map = getExistingAfkMap();
+  if (!map) return;
+  const entry = map.get(key);
+  if (!entry) return;
+  if (!entry.local && !entry.global && !entry.pendingGlobalReturnNotice) {
+    map.delete(key);
+  }
+  if (map.size === 0) {
+    delete (globalThis as Record<symbol, unknown>)[AFK_STATE_SYMBOL];
+  }
+}
+
+function stateSignature(state: SessionAfkState): string {
+  if (!state.afkActive) return "inactive";
+  return `active:${state.afkScope ?? "global"}:${state.afkReason ?? "manual"}:${state.afkActivatedAt ?? 0}`;
+}
+
+/** Read fresh global presence with a lightweight `statSync` fingerprint check. */
+function readFreshGlobalPresence(): GlobalAfkPresence | null {
+  const filePath = resolveGlobalAfkFilePath();
+  const fingerprint = statGlobalAfkFingerprint(filePath);
+  if (globalCache.initialized && globalCache.filePath === filePath && globalCache.fingerprint === fingerprint) {
+    return globalCache.presence;
+  }
+  const presence = fingerprint === null ? null : readGlobalAfkPresence(filePath);
+  globalCache = {
+    initialized: true,
+    filePath,
+    fingerprint,
+    presence,
+  };
+  return presence;
+}
+
+function closeGlobalWatcher(): void {
+  if (globalWatcher) {
+    try {
+      globalWatcher.close();
+    } catch {
+      // Ignore close errors during teardown
+    }
+    globalWatcher = null;
+  }
+  watchedDir = null;
+}
+
+function ensureGlobalWatcher(): void {
+  if (registeredSessions.size === 0) return;
+  const filePath = resolveGlobalAfkFilePath();
+  const dir = path.dirname(filePath);
+  if (globalWatcher && watchedDir === dir) return;
+
+  closeGlobalWatcher();
+  if (!fs.existsSync(dir)) return;
+
+  const baseName = path.basename(filePath);
+  try {
+    const watcher = fs.watch(dir, (_eventType, filename) => {
+      if (filename && filename.toString() !== baseName) return;
+      syncRegisteredSessionsWithGlobal();
+    });
+    watcher.on("error", (err) => {
+      log.debug("global_afk_watcher_error", { dir, error: String(err?.message ?? err) });
+      if (globalWatcher === watcher) {
+        closeGlobalWatcher();
+      }
+    });
+    watcher.unref?.();
+    globalWatcher = watcher;
+    watchedDir = dir;
+    log.debug("global_afk_watcher_started", { dir, file: baseName });
+  } catch (err: any) {
+    log.debug("global_afk_watcher_unavailable", { dir, error: String(err?.message ?? err) });
+  }
+}
+
+function renderAfkBadge(ctx: any, scope?: AfkScope): string {
+  const label = scope === "local" ? "AFK (local)" : "AFK";
+  const theme = ctx?.ui?.theme;
+  return typeof theme?.fg === "function" ? theme.fg("warning", label) : label;
+}
+
+function emitPidashAfkState(pi: ExtensionAPI | undefined, state: SessionAfkState): void {
+  try {
+    pi?.events?.emit?.("pidash:afk-state", {
+      afkActive: state.afkActive,
+      afkReason: state.afkActive ? (state.afkReason ?? null) : null,
+      afkScope: state.afkActive ? (state.afkScope ?? "global") : null,
+      afkActivatedAt: state.afkActive ? (state.afkActivatedAt ?? null) : null,
+    });
+  } catch (err: any) {
+    log.debug("pidash_afk_state_emit_failed", { error: String(err?.message ?? err) });
+  }
+}
+
+/**
+ * Reconcile a session's in-memory tracking against current global presence and return
+ * its effective `SessionAfkState` (local AFK takes precedence over global presence).
+ */
+function resolveSessionState(
+  key: string,
+  options?: { markReturnNoticeOnGlobalClear?: boolean },
+): SessionAfkState {
+  const presence = readFreshGlobalPresence();
+  const map = getExistingAfkMap();
+  const entry = map?.get(key);
+
+  if (entry?.local) {
+    return {
+      afkActive: true,
+      afkReason: entry.local.reason,
+      afkScope: "local",
+      afkActivatedAt: entry.local.activatedAt,
+      reminderInjected: entry.local.reminderInjected,
+    };
+  }
+
+  if (presence?.away === true) {
+    const activatedAt = presence.activatedAt ?? 0;
+    const liveMap = getOrCreateAfkMap();
+    let live = liveMap.get(key);
+    if (!live) {
+      live = {};
+      liveMap.set(key, live);
+    }
+    if (!live.global || live.global.activatedAt !== activatedAt) {
+      live.global = {
+        activatedAt,
+        reminderInjected: false,
+        hadActiveGlobalAfk: true,
+      };
+    }
+    live.pendingGlobalReturnNotice = false;
+    return {
+      afkActive: true,
+      afkReason: presence.reason ?? "manual",
+      afkScope: "global",
+      ...(presence.activatedAt !== undefined ? { afkActivatedAt: presence.activatedAt } : {}),
+      ...(presence.reason === "auto" && presence.timeoutMinutes ? { timeoutMinutes: presence.timeoutMinutes } : {}),
+      reminderInjected: live.global.reminderInjected,
+    };
+  }
+
+  // Global presence is not away — detect away -> returned transition for revocation notice.
+  if (entry?.global?.hadActiveGlobalAfk) {
+    entry.global = undefined;
+    if (options?.markReturnNoticeOnGlobalClear !== false) {
+      entry.pendingGlobalReturnNotice = true;
+    }
+    pruneSessionEntryIfEmpty(key);
+  }
+
+  return { afkActive: false };
+}
+
+function syncRegisteredSessionsWithGlobal(excludeSessionKey?: string): void {
+  for (const reg of registeredSessions) {
+    if (!reg.ctx) continue;
+    const key = resolveBridgeSessionKey(reg.ctx);
+    if (excludeSessionKey && key === excludeSessionKey) continue;
+
+    const state = resolveSessionState(key, { markReturnNoticeOnGlobalClear: true });
+    const sig = stateSignature(state);
+    if (sig === reg.lastEmittedKey) continue;
+
+    reg.lastEmittedKey = sig;
+    if (state.afkActive) {
+      setSlot("afk", renderAfkBadge(reg.ctx, state.afkScope), reg.ctx);
+      reg.badgeShown = true;
+    } else if (reg.badgeShown) {
+      clearSlot("afk", reg.ctx);
+      reg.badgeShown = false;
+    }
+    emitPidashAfkState(reg.pi, state);
+  }
 }
 
 /** Read `auto_afk_minutes` safely for `cwd` (`0` = disabled). */
@@ -111,87 +373,202 @@ export function getAutoAfkMinutes(cwd?: string): number {
   return 0;
 }
 
-/** Snapshot of AFK state for `ctx`'s session. */
+/** Snapshot of effective AFK state for `ctx`'s session (checking global `~/.pi/afk.json` freshness). */
 export function getAfkState(ctx?: any): SessionAfkState {
   const key = resolveBridgeSessionKey(ctx);
-  const state = getExistingAfkMap()?.get(key);
-  return state?.afkActive ? { ...state } : { afkActive: false };
+  return resolveSessionState(key, { markReturnNoticeOnGlobalClear: true });
 }
 
-/** True when AFK mode is currently active for `ctx`'s session. */
+/** True when AFK mode is currently active (local or global) for `ctx`'s session. */
 export function isAfkActive(ctx?: any): boolean {
   return getAfkState(ctx).afkActive;
 }
 
-/** True when `text` invokes the `/afk` prompt command (with or without arguments). */
+/** True when `text` invokes the `/afk` prompt command (with or without `--local` / arguments). */
 export function isManualAfkCommand(text: string): boolean {
-  return MANUAL_AFK_CMD_RE.test(text.trim());
+  return parseManualAfkCommand(text) !== null;
 }
 
-function renderAfkBadge(ctx: any): string {
-  const theme = ctx?.ui?.theme;
-  return typeof theme?.fg === "function" ? theme.fg("warning", "AFK") : "AFK";
-}
-
-function emitPidashAfkState(pi: ExtensionAPI | undefined, state: SessionAfkState): void {
-  try {
-    pi?.events?.emit?.("pidash:afk-state", {
-      afkActive: state.afkActive,
-      afkReason: state.afkActive ? (state.afkReason ?? null) : null,
-      afkActivatedAt: state.afkActive ? (state.afkActivatedAt ?? null) : null,
-    });
-  } catch (err: any) {
-    log.debug("pidash_afk_state_emit_failed", { error: String(err?.message ?? err) });
+function updateRegisteredSessionCache(pi: ExtensionAPI | undefined, ctx: any, state: SessionAfkState): void {
+  const sig = stateSignature(state);
+  for (const reg of registeredSessions) {
+    if (reg.pi === pi || (reg.ctx && resolveBridgeSessionKey(reg.ctx) === resolveBridgeSessionKey(ctx))) {
+      reg.ctx = ctx;
+      reg.lastEmittedKey = sig;
+      reg.badgeShown = state.afkActive;
+    }
   }
 }
 
-/** Activate AFK mode for `ctx`'s session, update TUI footer status, and notify PiDash. */
+/** Activate AFK mode (`"global"` by default, or `"local"` for `/afk --local`), update footer, and notify PiDash. */
 export function activateAfk(
   pi: ExtensionAPI | undefined,
   ctx: any,
   reason: AfkReason,
   timeoutMinutes?: number,
+  options?: ActivateAfkOptions,
 ): SessionAfkState {
+  const scope: AfkScope = options?.scope ?? "global";
   const key = resolveBridgeSessionKey(ctx);
+  const now = Math.max(Date.now(), lastWrittenActivatedAt + 1);
+  lastWrittenActivatedAt = now;
+
+  const map = getOrCreateAfkMap();
+  let entry = map.get(key);
+  if (!entry) {
+    entry = {};
+    map.set(key, entry);
+  }
+  entry.pendingGlobalReturnNotice = false;
+
+  if (scope === "local") {
+    entry.local = {
+      reason,
+      activatedAt: now,
+      reminderInjected: false,
+    };
+    const next: SessionAfkState = {
+      afkActive: true,
+      afkReason: reason,
+      afkScope: "local",
+      afkActivatedAt: now,
+      reminderInjected: false,
+    };
+    setSlot("afk", renderAfkBadge(ctx, "local"), ctx);
+    emitPidashAfkState(pi, next);
+    updateRegisteredSessionCache(pi, ctx, next);
+    log.info("afk_activated", {
+      sessionKey: key,
+      reason,
+      scope: "local",
+      timeoutMinutes: null,
+    });
+    return { ...next };
+  }
+
+  // Global AFK: clear any prior session-local override so global return clears this session too.
+  entry.local = undefined;
+  const payload: GlobalAfkPresence = {
+    version: GLOBAL_AFK_SCHEMA_VERSION,
+    away: true,
+    reason,
+    activatedAt: now,
+    sourceSessionKey: key,
+    sourcePid: process.pid,
+    ...(reason === "auto" && typeof timeoutMinutes === "number" && timeoutMinutes > 0
+      ? { timeoutMinutes }
+      : {}),
+  };
+  writeGlobalAfkPresence(payload);
+  readFreshGlobalPresence();
+  ensureGlobalWatcher();
+
+  entry.global = {
+    activatedAt: now,
+    reminderInjected: false,
+    hadActiveGlobalAfk: true,
+  };
+
   const next: SessionAfkState = {
     afkActive: true,
     afkReason: reason,
-    afkActivatedAt: Date.now(),
+    afkScope: "global",
+    afkActivatedAt: now,
     reminderInjected: false,
-    ...(typeof timeoutMinutes === "number" && timeoutMinutes > 0 ? { timeoutMinutes } : {}),
+    ...(payload.timeoutMinutes !== undefined ? { timeoutMinutes: payload.timeoutMinutes } : {}),
   };
-  getOrCreateAfkMap().set(key, next);
-  setSlot("afk", renderAfkBadge(ctx), ctx);
+  setSlot("afk", renderAfkBadge(ctx, "global"), ctx);
   emitPidashAfkState(pi, next);
+  updateRegisteredSessionCache(pi, ctx, next);
+  syncRegisteredSessionsWithGlobal(key);
   log.info("afk_activated", {
     sessionKey: key,
     reason,
+    scope: "global",
     timeoutMinutes: next.timeoutMinutes ?? null,
   });
   return { ...next };
 }
 
-/** Deactivate AFK mode for `ctx`'s session, clear TUI footer status, and notify PiDash. */
+/** Deactivate AFK mode for `ctx`'s session (and clear global presence when appropriate), update footer, and notify PiDash. */
 export function deactivateAfk(
   pi: ExtensionAPI | undefined,
   ctx: any,
   trigger: string,
+  options?: DeactivateAfkOptions,
 ): boolean {
   const key = resolveBridgeSessionKey(ctx);
   const map = getExistingAfkMap();
-  const prev = map?.get(key);
-  if (!prev?.afkActive) return false;
+  const entry = map?.get(key);
+  const hadLocal = Boolean(entry?.local);
+  const previousLocalReason = entry?.local?.reason ?? null;
+  const presence = readFreshGlobalPresence();
+  const globalAway = presence?.away === true;
+  const previousGlobalReason = globalAway ? (presence?.reason ?? "manual") : null;
 
-  map!.delete(key);
-  if (map!.size === 0) {
-    delete (globalThis as Record<symbol, unknown>)[AFK_STATE_SYMBOL];
+  let shouldClearGlobal = false;
+  if (!isSupervisedOrSubagentEnv() && globalAway) {
+    if (options?.clearGlobal === false) {
+      shouldClearGlobal = false;
+    } else if (options?.clearGlobal === true) {
+      shouldClearGlobal = true;
+    } else if (trigger.startsWith("shutdown_")) {
+      // Only clear global presence on exit if THIS session originated it.
+      shouldClearGlobal = presence?.sourceSessionKey === key && presence?.sourcePid === process.pid;
+    } else {
+      shouldClearGlobal = true;
+    }
   }
-  clearSlot("afk", ctx);
-  emitPidashAfkState(pi, { afkActive: false });
+
+  if (trigger === "user_input" && entry?.pendingGlobalReturnNotice) {
+    entry.pendingGlobalReturnNotice = false;
+    pruneSessionEntryIfEmpty(key);
+  }
+
+  if (!hadLocal && !shouldClearGlobal) {
+    // Even if we didn't clear global presence (e.g., supervised peer shutdown), clean up
+    // this session's local tracking entry if it was tracking global state.
+    if (entry?.global && trigger.startsWith("shutdown_")) {
+      entry.global = undefined;
+      entry.pendingGlobalReturnNotice = false;
+      pruneSessionEntryIfEmpty(key);
+    }
+    return false;
+  }
+
+  if (entry) {
+    entry.local = undefined;
+    if (shouldClearGlobal || trigger === "user_input" || trigger.startsWith("shutdown_")) {
+      entry.global = undefined;
+      entry.pendingGlobalReturnNotice = false;
+    }
+    pruneSessionEntryIfEmpty(key);
+  }
+
+  if (shouldClearGlobal) {
+    writeGlobalAfkPresence({ version: GLOBAL_AFK_SCHEMA_VERSION, away: false });
+    readFreshGlobalPresence();
+  }
+
+  const afterState = resolveSessionState(key, { markReturnNoticeOnGlobalClear: false });
+  if (afterState.afkActive) {
+    setSlot("afk", renderAfkBadge(ctx, afterState.afkScope), ctx);
+  } else {
+    clearSlot("afk", ctx);
+  }
+  emitPidashAfkState(pi, afterState);
+  updateRegisteredSessionCache(pi, ctx, afterState);
+
+  if (shouldClearGlobal) {
+    syncRegisteredSessionsWithGlobal(key);
+  }
+
   log.info("afk_deactivated", {
     sessionKey: key,
     trigger,
-    previousReason: prev.afkReason ?? null,
+    clearedLocal: hadLocal,
+    clearedGlobal: shouldClearGlobal,
+    previousReason: previousLocalReason ?? previousGlobalReason,
   });
   return true;
 }
@@ -208,11 +585,20 @@ export function resetAfkState(sessionKey?: string): void {
   }
 }
 
-/** Clear all AFK state and dispose any pending prompt timers (tests / teardown). */
+/** Clear all in-memory AFK state, watchers, and pending prompt timers (tests / teardown). */
 export function resetAllAfkStates(): void {
   for (const key of [...activeAutoAfkTimers.keys()]) {
     disposeSessionTimers(key);
   }
+  closeGlobalWatcher();
+  registeredSessions.clear();
+  globalCache = {
+    initialized: false,
+    filePath: "",
+    fingerprint: null,
+    presence: null,
+  };
+  lastWrittenActivatedAt = 0;
   delete (globalThis as Record<symbol, unknown>)[AFK_STATE_SYMBOL];
 }
 
@@ -318,6 +704,8 @@ export function startAutoAfkTimer(
 const AFK_POLICY_LINES =
   "- Do not call `ask_user` while AFK.\n" +
   "- Do not ask the user anything in your reply either, and do not stop or wait on routine work.\n" +
+  "- Global AFK presence only means the user is away — it never grants elevated permissions " +
+  "(such as `gh pr merge`, releases, publishing, or destructive/external actions).\n" +
   "- Never bypass approval gates or run destructive or externally visible actions unattended " +
   "(such as releases, publishing, merging, pushing to protected branches, or filing issues). " +
   "Defer that gated step and continue any independent work.\n" +
@@ -327,7 +715,7 @@ export function buildAfkAskUserTimeoutMessage(question: string, minutes: number)
   const unit = minutes === 1 ? "minute" : "minutes";
   return (
     `Auto-AFK triggered: no user response after ${minutes} ${unit}. ` +
-    `The question ("${question}") was safely discarded (no option was selected) and session AFK mode is now active.\n\n` +
+    `The question ("${question}") was safely discarded (no option was selected) and global AFK presence is now active.\n\n` +
     `${AFK_POLICY_LINES}`
   );
 }
@@ -336,11 +724,14 @@ export function buildAfkAskUserSkippedMessage(question: string, state: SessionAf
   const origin =
     state.afkReason === "auto" && state.timeoutMinutes
       ? `auto-AFK after ${state.timeoutMinutes}m inactivity`
-      : state.afkReason === "manual"
-        ? "/afk"
-        : "active session AFK";
+      : state.afkScope === "local"
+        ? "/afk --local"
+        : state.afkReason === "manual"
+          ? "/afk"
+          : "active AFK";
+  const scopeLabel = state.afkScope === "local" ? "session-local" : "global";
   return (
-    `AFK mode is active (${origin}) — ask_user was not displayed to the user. ` +
+    `AFK mode is active (${scopeLabel}, ${origin}) — ask_user was not displayed to the user. ` +
     `Defer this question ("${question}") until the user returns.\n\n` +
     `${AFK_POLICY_LINES}`
   );
@@ -349,7 +740,7 @@ export function buildAfkAskUserSkippedMessage(question: string, state: SessionAf
 export function buildAfkDeferredApprovalNote(state: SessionAfkState): string {
   const prefix =
     state.afkReason === "auto" && state.timeoutMinutes
-      ? `Auto-AFK triggered after ${state.timeoutMinutes}m with no response: this approval prompt was safely denied (never auto-approved) and session AFK mode is now active.`
+      ? `Auto-AFK triggered after ${state.timeoutMinutes}m with no response: this approval prompt was safely denied (never auto-approved) and global AFK presence is now active.`
       : "AFK mode is active: this approval prompt was safely denied without blocking (never auto-approved).";
   return `${prefix}\n\n${AFK_POLICY_LINES}`;
 }
@@ -358,89 +749,188 @@ export function buildAfkBeforeAgentStartReminder(state: SessionAfkState): string
   const origin =
     state.afkReason === "auto" && state.timeoutMinutes
       ? `auto-AFK after ${state.timeoutMinutes}m prompt inactivity`
-      : state.afkReason === "manual"
-        ? "/afk"
-        : "active";
+      : state.afkScope === "local"
+        ? "/afk --local"
+        : state.afkReason === "manual"
+          ? "/afk"
+          : "active";
+  const scopeLabel = state.afkScope === "local" ? "session-local" : "global";
   return (
-    `[AFK mode active (${origin})]\n` +
+    `[AFK mode active (${scopeLabel}, ${origin})]\n` +
     "The user is currently AFK. Keep going with independent work:\n" +
     `${AFK_POLICY_LINES}`
   );
 }
 
-/** Register shared AFK lifecycle hooks (manual `/afk`, auto-exit on real user return, reminder injection, PiDash sync). */
+export function buildAfkReturnRevocationNotice(): string {
+  return (
+    "[AFK mode ended — user has returned]\n" +
+    "Global AFK presence was cleared by real user activity in an interactive session.\n" +
+    "- Any AFK-only instructions or elevated permissions granted via `/afk` (such as unattended merges) are immediately revoked.\n" +
+    "- Resume normal interactive approval rules and present any deferred questions or decisions."
+  );
+}
+
+function isAutomatedNonHumanInput(event: any, ctx: any): boolean {
+  const text = typeof event?.text === "string" ? event.text.trim() : "";
+  const hasImages = Array.isArray(event?.images) && event.images.length > 0;
+
+  if (event?.source === "extension") {
+    const sessionKey = resolveBridgeSessionKey(ctx);
+    const isHumanRelayed = text
+      ? hasHumanRelayedPrompt(text, sessionKey)
+      : hasImages && consumeHumanRelayedImagePrompt(sessionKey);
+    return !isHumanRelayed;
+  }
+
+  // Supervised headless peers (pi --mode rpc, PI_COMS_SUPERVISED_PEER=1), subagent children,
+  // and non-UI RPC sessions never treat automated stdin/RPC prompts as interactive human return.
+  if (isSupervisedOrSubagentEnv()) return true;
+  if (event?.source === "rpc" && ctx?.hasUI === false) return true;
+  if (ctx?.hasUI === false) return true;
+
+  return false;
+}
+
+/** Register shared AFK lifecycle hooks (manual `/afk` + `--local`, global presence watch, auto-exit on real user return, reminder/revocation injection, PiDash sync). */
 export function registerAfkState(pi: ExtensionAPI): void {
-  let lastCtx: any = null;
+  const reg: RegisteredAfkSession = {
+    pi,
+    ctx: null,
+    lastEmittedKey: "",
+    badgeShown: false,
+  };
+  registeredSessions.add(reg);
+  ensureGlobalWatcher();
 
   pi.on("input", (event, ctx) => {
-    lastCtx = ctx;
+    reg.ctx = ctx;
+    ensureGlobalWatcher();
     const text = typeof event?.text === "string" ? event.text.trim() : "";
     const hasImages = Array.isArray((event as any)?.images) && (event as any).images.length > 0;
     if (!text && !hasImages) return;
 
-    // Automated extension inputs (COMS, async agent completions, cron, reload) must NEVER
-    // deactivate AFK mode. Human-relayed browser/Discord/PiDiff prompts are marked explicitly
-    // via `markHumanRelayedPrompt` (text) or `markHumanRelayedImagePrompt` (image-only).
-    if (event?.source === "extension") {
-      const sessionKey = resolveBridgeSessionKey(ctx);
-      const isHumanRelayed = text
-        ? hasHumanRelayedPrompt(text, sessionKey)
-        : hasImages && consumeHumanRelayedImagePrompt(sessionKey);
-      if (!isHumanRelayed) {
-        log.debug("afk_input_ignored_synthetic_extension", { chars: text.length, hasImages });
+    // Automated extension inputs (COMS, async agent completions, cron, reload) and headless
+    // supervised peer inputs must NEVER deactivate global AFK presence.
+    if (isAutomatedNonHumanInput(event, ctx)) {
+      log.debug("afk_input_ignored_automated", {
+        source: (event as any)?.source ?? null,
+        chars: text.length,
+        hasImages,
+      });
+      return;
+    }
+
+    if (text) {
+      const parsed = parseManualAfkCommand(text);
+      if (parsed) {
+        if (parsed.local) {
+          activateAfk(pi, ctx, "manual", undefined, { scope: "local" });
+          const transformed = parsed.extraMessage ? `/afk ${parsed.extraMessage}` : "/afk";
+          return { action: "transform", text: transformed };
+        }
+        activateAfk(pi, ctx, "manual", undefined, { scope: "global" });
         return;
       }
     }
 
-    if (text && isManualAfkCommand(text)) {
-      activateAfk(pi, ctx, "manual");
-      return;
-    }
-
     if (isAfkActive(ctx)) {
       deactivateAfk(pi, ctx, "user_input");
+    } else {
+      // Clear any stale return revocation notice now that the user spoke directly here.
+      const key = resolveBridgeSessionKey(ctx);
+      const entry = getExistingAfkMap()?.get(key);
+      if (entry?.pendingGlobalReturnNotice) {
+        entry.pendingGlobalReturnNotice = false;
+        pruneSessionEntryIfEmpty(key);
+      }
     }
   });
 
   pi.on("before_agent_start", (event, ctx) => {
-    lastCtx = ctx;
+    reg.ctx = ctx;
+    ensureGlobalWatcher();
     const key = resolveBridgeSessionKey(ctx);
-    const live = getExistingAfkMap()?.get(key);
-    if (!live?.afkActive) return;
+    const state = resolveSessionState(key, { markReturnNoticeOnGlobalClear: true });
+    const sig = stateSignature(state);
 
-    setSlot("afk", renderAfkBadge(ctx), ctx);
+    if (!state.afkActive) {
+      if (reg.badgeShown) {
+        clearSlot("afk", ctx);
+        reg.badgeShown = false;
+      }
+      if (reg.lastEmittedKey && reg.lastEmittedKey !== sig) {
+        emitPidashAfkState(pi, state);
+      }
+      reg.lastEmittedKey = sig;
+
+      const entry = getExistingAfkMap()?.get(key);
+      if (entry?.pendingGlobalReturnNotice) {
+        entry.pendingGlobalReturnNotice = false;
+        pruneSessionEntryIfEmpty(key);
+        log.info("afk_return_revocation_injected", { sessionKey: key });
+        return {
+          message: {
+            customType: "afk-return-revocation",
+            content: buildAfkReturnRevocationNotice(),
+            display: false,
+          },
+        };
+      }
+      return;
+    }
+
+    setSlot("afk", renderAfkBadge(ctx, state.afkScope), ctx);
+    reg.badgeShown = true;
+    if (reg.lastEmittedKey !== sig) {
+      emitPidashAfkState(pi, state);
+      reg.lastEmittedKey = sig;
+    }
+
+    const live = getExistingAfkMap()?.get(key);
+    const markReminderInjected = (): void => {
+      if (!live) return;
+      if (state.afkScope === "local" && live.local) {
+        live.local.reminderInjected = true;
+      } else if (live.global) {
+        live.global.reminderInjected = true;
+      }
+    };
 
     // Avoid duplicating prompts/afk.md on the exact turn `/afk` itself expands.
     const prompt = typeof (event as any)?.prompt === "string" ? (event as any).prompt : "";
     if (prompt.includes("I am AFK.") && prompt.includes("Do not call `ask_user`")) {
-      live.reminderInjected = true;
+      markReminderInjected();
       return;
     }
 
     // Inject the hidden policy reminder once per AFK period so repeated automated
     // cron/COMS/async turns do not accumulate duplicate copies in session context.
-    if (live.reminderInjected) {
+    if (state.reminderInjected) {
       return;
     }
 
-    live.reminderInjected = true;
-    log.debug("afk_reminder_injected", { reason: live.afkReason ?? null });
+    markReminderInjected();
+    log.debug("afk_reminder_injected", { reason: state.afkReason ?? null, scope: state.afkScope ?? null });
     return {
       message: {
         customType: "afk-active-reminder",
-        content: buildAfkBeforeAgentStartReminder(live),
+        content: buildAfkBeforeAgentStartReminder(state),
         display: false,
       },
     };
   });
 
   pi.on("session_start", (event: any, ctx) => {
-    lastCtx = ctx;
+    reg.ctx = ctx;
+    ensureGlobalWatcher();
     const reason = event?.reason ?? "unknown";
-    if (reason === "reload") {
+    if (reason === "reload" || reason === "startup" || reason === "unknown") {
       const state = getAfkState(ctx);
+      reg.lastEmittedKey = stateSignature(state);
       if (state.afkActive) {
-        setSlot("afk", renderAfkBadge(ctx), ctx);
+        setSlot("afk", renderAfkBadge(ctx, state.afkScope), ctx);
+        reg.badgeShown = true;
         emitPidashAfkState(pi, state);
       }
       return;
@@ -448,8 +938,16 @@ export function registerAfkState(pi: ExtensionAPI): void {
     if (reason === "new" || reason === "resume" || reason === "fork") {
       const wasActive = deactivateAfk(pi, ctx, `session_${reason}`);
       if (!wasActive) {
-        clearSlot("afk", ctx);
-        emitPidashAfkState(pi, { afkActive: false });
+        const after = getAfkState(ctx);
+        reg.lastEmittedKey = stateSignature(after);
+        if (after.afkActive) {
+          setSlot("afk", renderAfkBadge(ctx, after.afkScope), ctx);
+          reg.badgeShown = true;
+        } else {
+          clearSlot("afk", ctx);
+          reg.badgeShown = false;
+        }
+        emitPidashAfkState(pi, after);
       }
     }
   });
@@ -458,9 +956,15 @@ export function registerAfkState(pi: ExtensionAPI): void {
     disposeSessionTimers(resolveBridgeSessionKey(ctx));
     if (event?.reason === "reload") return;
     deactivateAfk(pi, ctx, `shutdown_${event?.reason ?? "unknown"}`);
+    registeredSessions.delete(reg);
+    if (registeredSessions.size === 0) {
+      closeGlobalWatcher();
+    }
   });
 
   pi.events?.on?.("pidash:request-afk-state", () => {
-    emitPidashAfkState(pi, getAfkState(lastCtx));
+    const state = getAfkState(reg.ctx);
+    reg.lastEmittedKey = stateSignature(state);
+    emitPidashAfkState(pi, state);
   });
 }
