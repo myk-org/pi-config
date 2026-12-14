@@ -4667,23 +4667,31 @@ function normalizeInspectionSessionId(sessionId?: string | null): string | null 
   return typeof sessionId === "string" && sessionId.trim() !== "" ? sessionId.trim() : null;
 }
 
-function normalizeGitHubHost(rawHost?: string | null): string | null {
+function normalizeGitHubHost(rawHost?: string | null, defaultSchemePort?: string): string | null {
   if (rawHost === undefined || rawHost === null || rawHost.trim() === "") return DEFAULT_GITHUB_HOST;
   const cleaned = rawHost
     .trim()
     .replace(/^https?:\/\//i, "")
     .replace(/\/.*$/, "")
-    .replace(/:\d+$/, "")
     .toLowerCase();
-  if (!cleaned || cleaned.includes("..") || !VALID_HOSTNAME_RE.test(cleaned) || !cleaned.includes(".")) {
+  const portMatch = /^([^:]+):(\d+)$/.exec(cleaned);
+  const hostOnly = portMatch ? portMatch[1]! : cleaned;
+  const rawPort = portMatch ? portMatch[2]! : "";
+  if (!hostOnly || hostOnly.includes("..") || !VALID_HOSTNAME_RE.test(hostOnly) || !hostOnly.includes(".")) {
     return null;
   }
-  return cleaned;
+  if (rawPort) {
+    const portNum = Number(rawPort);
+    if (!Number.isInteger(portNum) || portNum < 1 || portNum > 65535) return null;
+    if (defaultSchemePort && rawPort === defaultSchemePort) return hostOnly;
+    return `${hostOnly}:${rawPort}`;
+  }
+  return hostOnly;
 }
 
 /**
  * Normalize a GitHub repo selector (`owner/repo`, `[host/]owner/repo`, HTTPS/SSH remote URL)
- * to canonical lowercase `<host>/<owner>/<repo>` (defaulting host to `github.com`).
+ * to canonical lowercase `<host[:port]>/<owner>/<repo>` (defaulting host to `github.com`).
  * Rejects shell expansions, traversal segments, and malformed inputs.
  */
 export function normalizeExternalRepoSlug(
@@ -4701,11 +4709,13 @@ export function normalizeExternalRepoSlug(
       if (!scp) return null;
       url = `https://${scp[1]}/${scp[2]}`;
     }
-    const urlMatch = /^(?:https?|ssh|git):\/\/(?:[^@/\s]+@)?([^/\s]+)\/(.+)$/.exec(url);
+    const urlMatch = /^(https?|ssh|git):\/\/(?:[^@/\s]+@)?([^/\s]+)\/(.+)$/i.exec(url);
     if (!urlMatch) return null;
-    const host = normalizeGitHubHost(urlMatch[1]!);
+    const scheme = urlMatch[1]!.toLowerCase();
+    const defaultPort = scheme === "https" ? "443" : scheme === "http" ? "80" : scheme === "ssh" ? "22" : undefined;
+    const host = normalizeGitHubHost(urlMatch[2]!, defaultPort);
     if (!host) return null;
-    const segments = urlMatch[2]!.split("/");
+    const segments = urlMatch[3]!.split("/");
     if (segments.length !== 2 || segments.some((s) => s.length === 0)) return null;
     const [owner, repo] = segments as [string, string];
     if (
@@ -5050,12 +5060,13 @@ function parseGhApiCall(args: string[]): ParsedGhApiCall | null {
   return { endpoint, method, hasBodyField, hasInput, silent, hostname };
 }
 
-/** Resolve `gh`'s configured default host from `GH_HOST` or `hosts.yml` (falling back to `github.com`). */
-function resolveGhDefaultHost(): string {
-  const envHost = process.env.GH_HOST?.trim();
-  if (envHost) {
-    return normalizeGitHubHost(envHost) ?? DEFAULT_GITHUB_HOST;
-  }
+/**
+ * Resolve `gh`'s configured default host from `hosts.yml` ONLY (never re-reading `process.env.GH_HOST`,
+ * because the shell scanner already seeds and tracks `GH_HOST` including `env -u GH_HOST` / `unset GH_HOST`).
+ * Matches `cli/go-gh` `auth.DefaultHost()`: uses a configured host only when exactly one host is present,
+ * otherwise defaults to `github.com`.
+ */
+function resolveGhDefaultHostFromConfig(): string {
   const ghConfigDir =
     process.env.GH_CONFIG_DIR?.trim() ||
     join(process.env.XDG_CONFIG_HOME?.trim() || join(homedir(), ".config"), "gh");
@@ -5063,7 +5074,7 @@ function resolveGhDefaultHost(): string {
     const raw = readFileSync(join(ghConfigDir, "hosts.yml"), "utf8");
     const hosts: string[] = [];
     for (const line of raw.split(/\r?\n/)) {
-      const m = /^([A-Za-z0-9.-]+):\s*(?:#.*)?$/.exec(line);
+      const m = /^([A-Za-z0-9.-]+(?::\d+)?):\s*(?:#.*)?$/.exec(line);
       if (!m) continue;
       const normalized = normalizeGitHubHost(m[1]!);
       if (normalized && !hosts.includes(normalized)) {
@@ -5071,7 +5082,6 @@ function resolveGhDefaultHost(): string {
       }
     }
     if (hosts.length === 1) return hosts[0]!;
-    if (hosts.length > 1) return hosts.includes(DEFAULT_GITHUB_HOST) ? DEFAULT_GITHUB_HOST : hosts[0]!;
   } catch {
     // Missing or unreadable hosts.yml -> default to github.com.
   }
@@ -5081,13 +5091,13 @@ function resolveGhDefaultHost(): string {
 interface ParsedGhApiRepoEndpoint {
   host: string;
   path: string;
-  hasRefParam: boolean;
+  hasQuery: boolean;
 }
 
 /**
  * Parse both relative (`repos/o/r/...`, `api/v3/repos/o/r/...`) and full absolute
  * (`https://api.github.com/repos/o/r/...`, `https://ghe.corp.com/api/v3/repos/o/r/...`)
- * `gh api` endpoints, preserving the host and whether a `ref` query parameter was passed.
+ * `gh api` endpoints, preserving non-default ports and never aliasing arbitrary `api.*` hostnames.
  */
 function parseGhApiRepoEndpoint(
   endpoint: string,
@@ -5103,44 +5113,42 @@ function parseGhApiRepoEndpoint(
     } catch {
       return null;
     }
+    const defaultPort = parsedUrl.protocol === "https:" ? "443" : "80";
+    const port = parsedUrl.port && parsedUrl.port !== defaultPort ? parsedUrl.port : "";
     let rawHost = parsedUrl.hostname.toLowerCase();
-    const rawPath = parsedUrl.pathname.replace(/^\/+/, "");
-    const hasApiV3Prefix = /^api\/v3\//i.test(rawPath);
-    if (rawHost === "api.github.com") {
+    // Only map the canonical GitHub.com REST API host (standard port) to github.com;
+    // never strip `api.` from arbitrary hostnames or drop non-default ports.
+    if (rawHost === "api.github.com" && !port) {
       rawHost = DEFAULT_GITHUB_HOST;
-    } else if (rawHost.startsWith("api.") && !hasApiV3Prefix) {
-      rawHost = rawHost.slice(4);
     }
-    const host = normalizeGitHubHost(rawHost);
+    const authority = port ? `${rawHost}:${port}` : rawHost;
+    const host = normalizeGitHubHost(authority, defaultPort);
     if (!host) return null;
+    const rawPath = parsedUrl.pathname.replace(/^\/+/, "");
     const path = rawPath.replace(/^api\/v3\//i, "").replace(/\/+$/, "");
-    const hasRefParam = Array.from(parsedUrl.searchParams.keys()).some(
-      (k) => k.toLowerCase() === "ref",
-    );
-    return { host, path, hasRefParam };
+    const hasQuery = parsedUrl.search.length > 0 || trimmed.includes("?");
+    return { host, path, hasQuery };
   }
 
-  const host = normalizeGitHubHost(fallbackHost ?? resolveGhDefaultHost());
+  const host = normalizeGitHubHost(fallbackHost ?? resolveGhDefaultHostFromConfig());
   if (!host) return null;
 
   const noHash = trimmed.replace(/#.*$/, "");
   const qIdx = noHash.indexOf("?");
   const rawPath = (qIdx >= 0 ? noHash.slice(0, qIdx) : noHash).replace(/^\/+/, "");
-  const query = qIdx >= 0 ? noHash.slice(qIdx + 1) : "";
-  const hasRefParam = query
-    ? Array.from(new URLSearchParams(query).keys()).some((k) => k.toLowerCase() === "ref")
-    : false;
   const path = rawPath.replace(/^api\/v3\//i, "").replace(/\/+$/, "");
-  return { host, path, hasRefParam };
+  return { host, path, hasQuery: qIdx >= 0 };
 }
 
 function parseGhApiInspectedRepo(args: string[], effectiveGhHost: TrackedEnvVar): string | null {
   const api = parseGhApiCall(args);
   if (!api) return null;
   // Require a visible default-branch GET call: reject HEAD, --silent, --input, mutating methods,
-  // and any -f/-F fields (which can pass `ref=<old-branch>` to the Contents API).
+  // -f/-F fields, shell expansions in the endpoint, and ANY query string (so `?ref=...` or `?$Q`
+  // cannot read stale branch/tag rules).
   if (api.silent || api.hasInput || api.hasBodyField) return null;
   if (api.method !== null && api.method.toUpperCase() !== "GET") return null;
+  if (/[$`]/.test(api.endpoint)) return null;
 
   let fallbackHost: string | null;
   if (api.hostname !== null) {
@@ -5153,8 +5161,7 @@ function parseGhApiInspectedRepo(args: string[], effectiveGhHost: TrackedEnvVar)
   }
 
   const ep = parseGhApiRepoEndpoint(api.endpoint, fallbackHost);
-  // Reject explicit `?ref=...` so reading stale templates on an old branch/tag/commit cannot unlock filing.
-  if (!ep || ep.hasRefParam) return null;
+  if (!ep || ep.hasQuery) return null;
 
   const contentsMatch = /^repos\/([^/]+)\/([^/]+)\/contents\/(.+)$/i.exec(ep.path);
   if (!contentsMatch) return null;
@@ -5785,31 +5792,54 @@ function collectGhInvocations(
 }
 
 /**
- * Extract canonical `<host>/<owner>/<repo>` target inspected by a single unambiguous,
+ * Extract canonical `<host[:port]>/<owner>/<repo>` target inspected by a single direct,
  * unconditional, visible-output default-branch `GET` `gh api repos/<owner>/<repo>/contents/<issue-rule-path>` call.
- * Rejects compound/multi-command batches so one command's exit status and output cannot credit another target.
+ * Rejects compound commands, nested shells (`bash -c`, `eval`), and command substitutions so one
+ * command's exit status and output cannot mask a failed inspection.
  */
 export function extractInspectedIssueRuleRepos(
   command: string,
   options?: { envGhHost?: string | null },
 ): string[] {
+  if (!command.trim()) return [];
   const decoded = preprocessAnsiCQuotes(command);
   const withoutHeredocs = stripHeredocBodies(decoded);
   const withoutComments = stripUnquotedShellComments(withoutHeredocs);
   const collapsed = withoutComments.replace(/\\\r?\n/g, " ");
   const nonEmptySegments = unquotedSegments(collapsed).filter((s) => s.text.trim().length > 0);
-  // Require a single shell command so tool_result exit code and output belong unambiguously to one API call.
+  // Require a single direct top-level shell segment (no chains, subshells, or pipelines).
   if (nonEmptySegments.length !== 1) return [];
+  const seg = nonEmptySegments[0]!;
+  if (seg.depth > 0 || seg.conditional || seg.backgrounded) return [];
+
+  const segText = seg.text.trim();
+  // Reject command/process substitutions (`$(...)`, `<(...)`, backticks) and shell keywords.
+  if (/^\s*(?:if|elif|else|then)\b/.test(segText)) return [];
+  if (/[$<>]\(|`/.test(segText) && extractExecutableSubstitutions(segText).length > 0) return [];
+
+  const rawWords = tokenizeShellWordsWithMeta(segText);
+  const { words: cleanWords, stdoutSuppressed } = stripUnquotedRedirections(rawWords);
+  if (stdoutSuppressed) return [];
+  const tokens = cleanWords.map((w) => w.value);
+  if (tokens.length === 0) return [];
 
   const initialGhHost =
     options?.envGhHost !== undefined ? options.envGhHost : (process.env.GH_HOST ?? null);
   const initialState = createInitialShellState(null, initialGhHost, null);
-  const invocations = collectGhInvocations(command, initialState);
-  if (invocations.length !== 1) return [];
+  const inlineCtx = extractInlineGhEnvAndCwd(tokens, initialState);
+  const rawCommandTokens = unwrapTransparentCommand(tokens);
+  if (rawCommandTokens.length === 0) return [];
 
-  const inv = invocations[0]!;
-  if (inv.conditional || inv.stdoutSuppressed) return [];
-  const repo = parseGhApiInspectedRepo(inv.ghArgs, inv.ghHost);
+  const head = basename(rawCommandTokens[0]!).toLowerCase();
+  // Never descend into nested shells (`bash -c`, `sh -c`, `eval`) for inspection credit.
+  if (SHELL_NAMES.has(head) || head === "eval") return [];
+
+  const resolvedTokens = unwrapRunnerCommand(rawCommandTokens);
+  if (resolvedTokens.length === 0 || basename(resolvedTokens[0]!).toLowerCase() !== "gh") {
+    return [];
+  }
+
+  const repo = parseGhApiInspectedRepo(resolvedTokens.slice(1), inlineCtx.ghHost);
   return repo ? [repo] : [];
 }
 
@@ -5960,7 +5990,7 @@ export function extractExternalIssueCreateTargets(
 
     const normalized = normalizeExternalRepoSlug(
       parsed.rawTarget,
-      parsed.hostOverride ?? resolveGhDefaultHost(),
+      parsed.hostOverride ?? resolveGhDefaultHostFromConfig(),
     );
     if (!normalized) {
       const key = `invalid:${parsed.source}:${parsed.rawTarget ?? ""}`;
