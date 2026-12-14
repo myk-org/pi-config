@@ -36,10 +36,10 @@ Both settings files use the same name, `pi-config-settings.json` — plain JSON.
 
 | Parameter | Type | Default | Description | Effect |
 |---|---|---|---|---|
-| Resolution order | ordered list | built-in default last | Settings resolve in this order: project file → environment variable → global file → default (`global_only` keys skip the project layer and resolve environment variable → global file → default). | Determines which value is used when the same key appears in multiple places. A global value equal to the schema default reports source `D` so badges and `only_overrides` show only real overrides. |
+| Resolution order | ordered list | built-in default last | Settings resolve in this order: nearest project file (walking bottom-to-top from `cwd`) → enclosing ancestor project files → environment variable → global file → default (`global_only` keys skip all project layers and resolve environment variable → global file → default). | Determines which value is used when the same key appears in multiple places. Both plain nested folders and nested git repositories inherit settings from enclosing parent directories on canonical realpaths (with out-of-tree linked worktrees also checking their main checkout root), stopping strictly before `$HOME`, any `.pi` directory (`.pi/tmp/`, `.pi/sandboxes/`), OS temp roots, `GIT_CEILING_DIRECTORIES`, and `/`. `outside_cwd_access` applies most-restrictive-wins (`deny > ask > allow`) across global and all enclosing project layers. Writes target `cwd` when it has its own `.pi/pi-config-settings.json`, otherwise the immediate repository root. A global value equal to the schema default reports source `D` so badges and `only_overrides` show only real overrides. |
 
 ```text
-project file -> environment variable -> global file -> default
+nearest project file -> ancestor project files -> environment variable -> global file -> default
 ```
 
 ### Editing settings without a text editor

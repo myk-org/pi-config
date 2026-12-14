@@ -34,7 +34,7 @@ import {
   type SettingsKeyDef,
   type SettingsScope,
   cloneDefaultValue,
-  getCachedSettingsLayers,
+  getEffectiveSettingsLayers,
   getFilePathForScope,
   isOrderSensitiveDeepEqual,
   readSettingsFile,
@@ -368,7 +368,7 @@ export function registerSettingsTools(pi: ExtensionAPI): void {
     }),
     async execute(_callId, params, _signal, _onUpdate, ctx) {
       const cwd = ctx.cwd || process.cwd();
-      const layers = getCachedSettingsLayers(cwd, { verifyFresh: true }) as {
+      const layers = getEffectiveSettingsLayers(cwd, { verifyFresh: true }) as {
         global: Record<string, unknown>;
         project: Record<string, unknown>;
       };

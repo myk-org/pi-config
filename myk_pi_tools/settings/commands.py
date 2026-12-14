@@ -9,6 +9,7 @@ import math
 import os
 import re
 import subprocess
+import tempfile
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -372,12 +373,131 @@ def _parse_podman_memory(raw: Any) -> str | None:
     return f"{amount}{unit}"
 
 
-def _resolve_repo_root(cwd: Path | None = None) -> Path:
+def _default_resolve_repo_root(cwd: Path | None = None) -> Path:
     """Resolve main repo root via git-common-dir (matches TS resolveRepoRoot)."""
     try:
         return find_git_root(cwd)
     except RuntimeError:
         return Path(cwd) if cwd is not None else Path.cwd()
+
+
+_resolve_repo_root = _default_resolve_repo_root
+
+
+def _collect_home_stop_dirs() -> set[str]:
+    """Collect canonical home directories so `~/.pi` is never treated as a project layer."""
+    homes: set[str] = set()
+
+    def _add(raw: str | os.PathLike[str] | None) -> None:
+        if raw is None:
+            return
+        text = os.fspath(raw).strip()
+        if not text:
+            return
+        homes.add(os.path.realpath(text))
+
+    try:
+        _add(Path.home())
+    except RuntimeError:
+        pass
+    _add(os.environ.get("HOME"))
+    return homes
+
+
+def _collect_ancestor_stop_dirs(home_stops: set[str]) -> set[str]:
+    """Collect canonical stop directories for bounded ancestor settings inheritance."""
+    stops: set[str] = set(home_stops)
+
+    def _add(raw: str | os.PathLike[str] | None) -> None:
+        if raw is None:
+            return
+        text = os.fspath(raw).strip()
+        if not text:
+            return
+        stops.add(os.path.realpath(text))
+
+    _add(tempfile.gettempdir())
+    _add(os.environ.get("TMPDIR"))
+    _add(os.environ.get("TEMP"))
+    _add(os.environ.get("TMP"))
+    _add("/tmp")
+
+    raw_ceiling = os.environ.get("GIT_CEILING_DIRECTORIES")
+    if raw_ceiling:
+        for entry in raw_ceiling.split(os.pathsep):
+            trimmed = entry.strip()
+            if trimmed and os.path.isabs(trimmed):
+                _add(trimmed)
+
+    return stops
+
+
+def _is_strict_ancestor_dir(ancestor: Path, descendant: Path) -> bool:
+    """True when canonical `ancestor` is a strict parent/ancestor of canonical `descendant`."""
+    try:
+        rel = os.path.relpath(str(descendant), str(ancestor))
+    except ValueError:
+        return False
+    return rel not in ("", ".") and rel != ".." and not rel.startswith(f"..{os.sep}") and not os.path.isabs(rel)
+
+
+def _walk_bounded_up(
+    start_real: Path,
+    home_stops: set[str],
+    climb_stop_dirs: set[str],
+    visited: set[str],
+    roots: list[Path],
+    first_entry: Path | None = None,
+) -> None:
+    if str(start_real) in home_stops or start_real.name == ".pi" or start_real.parent == start_real:
+        return
+
+    if str(start_real) not in visited:
+        visited.add(str(start_real))
+        roots.append(first_entry if first_entry is not None else start_real)
+    if str(start_real) in climb_stop_dirs:
+        return
+
+    current = start_real
+    while True:
+        parent = current.parent
+        if parent == current or parent.parent == parent:
+            break
+        if parent.name == ".pi":
+            break
+        if str(parent) in climb_stop_dirs:
+            break
+        if str(parent) not in visited:
+            visited.add(str(parent))
+            roots.append(parent)
+        current = parent
+
+
+def _resolve_project_settings_roots(cwd: Path | None = None) -> list[Path]:
+    """Return ordered directories bottom-to-top from canonical `cwd` itself, with out-of-tree worktree fallback."""
+    custom_resolver = _resolve_repo_root is not _default_resolve_repo_root
+    start_dir = _resolve_repo_root(cwd) if custom_resolver else (Path(cwd) if cwd is not None else Path.cwd())
+    real_start = Path(os.path.realpath(start_dir))
+
+    home_stops = _collect_home_stop_dirs()
+    climb_stop_dirs = _collect_ancestor_stop_dirs(home_stops)
+    roots: list[Path] = []
+    visited: set[str] = set()
+
+    _walk_bounded_up(real_start, home_stops, climb_stop_dirs, visited, roots, first_entry=start_dir)
+
+    if not custom_resolver:
+        try:
+            main_root = find_git_root(cwd)
+        except RuntimeError:
+            main_root = None
+
+        if main_root is not None:
+            real_main = Path(os.path.realpath(main_root))
+            if str(real_main) not in visited and not _is_strict_ancestor_dir(real_main, real_start):
+                _walk_bounded_up(real_main, home_stops, climb_stop_dirs, visited, roots)
+
+    return roots
 
 
 def _is_number(value: Any) -> bool:
@@ -798,25 +918,44 @@ class _SettingsContext:
     project_path: Path
     project: dict[str, Any]
     global_settings: dict[str, Any]
+    project_layers: tuple[tuple[Path, dict[str, Any]], ...]
 
 
 def _load_settings_context(cwd: Path | None = None) -> _SettingsContext:
-    """Resolve repo root and load project/global settings in a single pass."""
-    root = _resolve_repo_root(cwd)
-    pi_dir = root / ".pi"
-    project_path = _find_settings_file(pi_dir) or (pi_dir / SETTINGS_FILENAMES[0])
-    project_raw = _read_settings_raw(project_path)
-    project = _coerce_settings_dict(project_raw) if project_raw is not None else {}
-
+    """Resolve repo root and load project/global settings (including bounded ancestors) in a single pass."""
     global_path = _find_settings_file(Path.home() / ".pi", scope="global") or (
         Path.home() / ".pi" / SETTINGS_FILENAMES[0]
     )
+    global_real = os.path.realpath(global_path)
+
+    roots = _resolve_project_settings_roots(cwd)
+    root = roots[0] if roots else _resolve_repo_root(cwd)
+    pi_dir = root / ".pi"
+    project_path = _find_settings_file(pi_dir) or (pi_dir / SETTINGS_FILENAMES[0])
+    project_raw = _read_settings_raw(project_path) if roots and os.path.realpath(project_path) != global_real else None
+    project = _coerce_settings_dict(project_raw) if project_raw is not None else {}
+
+    project_layers: list[tuple[Path, dict[str, Any]]] = []
+    if roots:
+        if os.path.realpath(project_path) != global_real:
+            project_layers.append((project_path, project))
+        for anc_root in roots[1:]:
+            anc_path = _find_settings_file(anc_root / ".pi")
+            if anc_path is None:
+                continue
+            if os.path.realpath(anc_path) == global_real:
+                continue
+            anc_raw = _read_settings_raw(anc_path)
+            anc_dict = _coerce_settings_dict(anc_raw) if anc_raw is not None else {}
+            project_layers.append((anc_path, anc_dict))
+
     global_settings = _load_settings_file(global_path)
     return _SettingsContext(
         root=root,
         project_path=project_path,
         project=project,
         global_settings=global_settings,
+        project_layers=tuple(project_layers),
     )
 
 
@@ -849,9 +988,30 @@ def _resolve_outside_cwd_access(ctx: _SettingsContext) -> str:
         effective = env_val
     else:
         global_val = _extract_file_value(ctx.global_settings, "outside_cwd_access", meta)
-        project_val = _extract_file_value(ctx.project, "outside_cwd_access", meta)
         g_mode = global_val if isinstance(global_val, str) and global_val in _OUTSIDE_CWD_MODE_RANK else "allow"
-        p_mode = project_val if isinstance(project_val, str) and project_val in _OUTSIDE_CWD_MODE_RANK else "allow"
+        p_mode = "allow"
+        winning_path: Path | None = None
+        winning_idx = -1
+        for idx, (layer_path, layer_dict) in enumerate(ctx.project_layers):
+            layer_val = _extract_file_value(layer_dict, "outside_cwd_access", meta)
+            if not (isinstance(layer_val, str) and layer_val in _OUTSIDE_CWD_MODE_RANK):
+                continue
+            if winning_idx == -1 or _OUTSIDE_CWD_MODE_RANK[layer_val] > _OUTSIDE_CWD_MODE_RANK[p_mode]:
+                p_mode = layer_val
+                winning_path = layer_path
+                winning_idx = idx
+        global_wins = (
+            isinstance(global_val, str)
+            and global_val in _OUTSIDE_CWD_MODE_RANK
+            and global_val != "allow"
+            and _OUTSIDE_CWD_MODE_RANK[g_mode] >= _OUTSIDE_CWD_MODE_RANK[p_mode]
+        )
+        if not global_wins and winning_idx > 0 and winning_path is not None:
+            log.debug(
+                "setting_inherited_from_ancestor key=outside_cwd_access cwd=%s inherited_from=%s",
+                ctx.root,
+                winning_path,
+            )
         effective = g_mode if _OUTSIDE_CWD_MODE_RANK[g_mode] >= _OUTSIDE_CWD_MODE_RANK[p_mode] else p_mode
     if os.environ.get("PI_SUBAGENT_CHILD") == "1" or os.environ.get("PI_COMS_SUPERVISED_PEER") == "1":
         inherited = (os.environ.get("PI_CWD_BOUNDARY_MODE") or "").strip().lower()
@@ -864,10 +1024,10 @@ def _resolve_outside_cwd_access(ctx: _SettingsContext) -> str:
 
 
 def _resolve_key(key: str, ctx: _SettingsContext) -> SettingValue:
-    """Resolve one setting: project (skipped for global_only) → env → global → default.
+    """Resolve one setting: project (with bounded ancestors, skipped for global_only) → env → global → default.
 
     Special case: `outside_cwd_access` uses most-restrictive-wins (`deny > ask > allow`)
-    so a project setting can never weaken a stricter global or env restriction.
+    so a project setting can never weaken a stricter global, ancestor, or env restriction.
     """
     if key == "outside_cwd_access":
         return _resolve_outside_cwd_access(ctx)
@@ -875,9 +1035,17 @@ def _resolve_key(key: str, ctx: _SettingsContext) -> SettingValue:
     meta = SETTINGS_KEYS[key]
 
     if not meta.get("global_only"):
-        project_val = _extract_file_value(ctx.project, key, meta)
-        if project_val is not None:
-            return project_val
+        for idx, (layer_path, layer_dict) in enumerate(ctx.project_layers):
+            project_val = _extract_file_value(layer_dict, key, meta)
+            if project_val is not None:
+                if idx > 0:
+                    log.debug(
+                        "setting_inherited_from_ancestor key=%s cwd=%s inherited_from=%s",
+                        key,
+                        ctx.root,
+                        layer_path,
+                    )
+                return project_val
 
     env_val = _resolve_env(key, meta)
     if env_val is not None:

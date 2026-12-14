@@ -74,6 +74,7 @@ import {
   SETTINGS_KEYS,
   findSettingsFile,
   getCachedSettingsLayers,
+  getEffectiveSettingsLayers,
   getHostResources,
   getSetting,
   parseSettingsFile,
@@ -1109,7 +1110,7 @@ export function collectCrons(cwd: string) {
 }
 
 export function collectSettings(cwd: string, categoryParam: string | null, onlyOverridesParam: string | null) {
-  const layers = getCachedSettingsLayers(cwd, { verifyFresh: true }) as {
+  const layers = getEffectiveSettingsLayers(cwd, { verifyFresh: true }) as {
     global: Record<string, unknown>;
     project: Record<string, unknown>;
   };

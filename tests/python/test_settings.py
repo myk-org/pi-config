@@ -1231,3 +1231,277 @@ def test_statuspage_refresh_interval_minutes_global_only(_isolated_settings: Pat
     assert SETTINGS_KEYS[key].get("global_only") is True
     _write_project_setting(_isolated_settings, key, 2)
     assert get_setting(key, cwd=_isolated_settings) == 10
+
+
+@pytest.fixture
+def _nested_settings(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """Isolated HOME/env for nested-repo inheritance tests using real git root resolution.
+
+    Unlike `_isolated_settings`, `_resolve_repo_root` stays unpatched so nested git
+    repos resolve their own root via find_git_root and the bounded ancestor walk runs.
+    """
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setattr(Path, "home", lambda: home)
+    for env_name in ENV_BY_KEY.values():
+        monkeypatch.delenv(env_name, raising=False)
+    for extra in (
+        "PI_CWD_BOUNDARY_MODE",
+        "PI_CWD_BOUNDARY_ROOT",
+        "PI_SUBAGENT_CHILD",
+        "PI_COMS_SUPERVISED_PEER",
+        "GIT_CEILING_DIRECTORIES",
+    ):
+        monkeypatch.delenv(extra, raising=False)
+    return tmp_path
+
+
+def _init_repo(repo: Path) -> None:
+    """Real `git init` so nested repos resolve their own root instead of the parent's."""
+    repo.mkdir(parents=True, exist_ok=True)
+    subprocess.run(["git", "init", "-q", "-b", "main", str(repo)], check=True, capture_output=True)
+
+
+def _write_project_settings(repo: Path, settings: dict[str, object]) -> None:
+    pi_dir = repo / ".pi"
+    pi_dir.mkdir(parents=True, exist_ok=True)
+    (pi_dir / "pi-config-settings.json").write_text(json.dumps(settings), encoding="utf-8")
+
+
+def test_nested_repo_inherits_multiple_parent_project_settings(
+    _nested_settings: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    parent = _nested_settings / "parent"
+    _init_repo(parent)
+    _write_project_settings(
+        parent,
+        {
+            "allow_push_to_protected_branches": True,
+            "dco": True,
+            "use_worktrees": True,
+            "commit_trailer": "Co-authored-by",
+        },
+    )
+    nested = parent / "services" / "app"
+    _init_repo(nested)
+
+    expected = {
+        "allow_push_to_protected_branches": True,
+        "dco": True,
+        "use_worktrees": True,
+        "commit_trailer": "Co-authored-by",
+    }
+    for key, value in expected.items():
+        assert get_setting(key, cwd=nested) == value
+    assert get_settings(tuple(expected), cwd=nested) == expected
+
+    monkeypatch.chdir(nested)
+    result = CliRunner().invoke(cli, ["settings", "get", *expected])
+    assert result.exit_code == 0
+    assert json.loads(result.stdout) == expected
+
+
+def test_nested_repo_precedence_nearest_wins(_nested_settings: Path) -> None:
+    grandparent = _nested_settings / "grandparent"
+    _init_repo(grandparent)
+    _write_project_settings(grandparent, {"dco": True, "use_worktrees": True, "commit_trailer": "GP-Trailer"})
+
+    parent = grandparent / "parent"
+    _init_repo(parent)
+    _write_project_settings(
+        parent,
+        {"dco": True, "allow_push_to_protected_branches": True, "commit_trailer": "Parent-Trailer"},
+    )
+
+    nested = parent / "nested"
+    _init_repo(nested)
+    _write_project_settings(nested, {"dco": False})
+
+    # nested beats parent (dco), parent beats grandparent (commit_trailer)
+    assert get_setting("dco", cwd=nested) is False
+    assert get_setting("commit_trailer", cwd=nested) == "Parent-Trailer"
+    assert get_setting("allow_push_to_protected_branches", cwd=nested) is True
+    assert get_setting("use_worktrees", cwd=nested) is True
+
+
+def test_nested_repo_explicit_false_overrides_parent_true(_nested_settings: Path) -> None:
+    parent = _nested_settings / "parent"
+    _init_repo(parent)
+    _write_project_settings(parent, {"allow_push_to_protected_branches": True})
+    nested = parent / "nested"
+    _init_repo(nested)
+    _write_project_settings(nested, {"allow_push_to_protected_branches": False})
+    assert get_setting("allow_push_to_protected_branches", cwd=nested) is False
+
+
+def test_nested_repo_outside_cwd_access_most_restrictive_wins(_nested_settings: Path) -> None:
+    grandparent = _nested_settings / "grandparent"
+    _init_repo(grandparent)
+    _write_project_settings(grandparent, {"outside_cwd_access": "deny"})
+    parent = grandparent / "parent"
+    _init_repo(parent)
+    _write_project_settings(parent, {"outside_cwd_access": "ask"})
+    nested = parent / "nested"
+    _init_repo(nested)
+    _write_project_settings(nested, {"outside_cwd_access": "allow"})
+    assert get_setting("outside_cwd_access", cwd=nested) == "deny"
+
+    # Global "deny" beats weaker ancestor layers "ask"/"allow"
+    global_pi = Path.home() / ".pi"
+    global_pi.mkdir(parents=True, exist_ok=True)
+    (global_pi / "pi-config-settings.json").write_text(json.dumps({"outside_cwd_access": "deny"}), encoding="utf-8")
+    parent2 = _nested_settings / "parent2"
+    _init_repo(parent2)
+    _write_project_settings(parent2, {"outside_cwd_access": "ask"})
+    nested2 = parent2 / "nested"
+    _init_repo(nested2)
+    _write_project_settings(nested2, {"outside_cwd_access": "allow"})
+    assert get_setting("outside_cwd_access", cwd=nested2) == "deny"
+
+
+def test_nested_repo_ignores_global_only_keys_in_ancestors(_nested_settings: Path) -> None:
+    parent = _nested_settings / "parent"
+    _init_repo(parent)
+    _write_project_settings(parent, {"coms_peer_sandbox": "podman", "auto_afk_minutes": 15, "dco": True})
+    nested = parent / "nested"
+    _init_repo(nested)
+    # Ancestor global_only keys are skipped; non-global-only keys still inherit
+    assert get_setting("coms_peer_sandbox", cwd=nested) == "off"
+    assert get_setting("auto_afk_minutes", cwd=nested) == 0
+    assert get_setting("dco", cwd=nested) is True
+
+
+def test_nested_repo_stops_at_dot_pi_boundary(_nested_settings: Path) -> None:
+    enclosing = _nested_settings / "enclosing"
+    _init_repo(enclosing)
+    _write_project_settings(enclosing, {"allow_push_to_protected_branches": True, "dco": True})
+
+    for nested in (
+        enclosing / ".pi" / "tmp" / "run-1" / "subrepo",
+        enclosing / ".pi" / "sandboxes" / "peer-1" / "workspace",
+    ):
+        _init_repo(nested)
+        assert get_setting("allow_push_to_protected_branches", cwd=nested) is False
+        assert get_setting("dco", cwd=nested) is False
+
+
+def test_nested_repo_never_treats_home_as_project_layer(
+    _nested_settings: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    global_pi = Path.home() / ".pi"
+    global_pi.mkdir(parents=True, exist_ok=True)
+    (global_pi / "pi-config-settings.json").write_text(json.dumps({"dco": True}), encoding="utf-8")
+    repo = Path.home() / "my-repo"
+    _init_repo(repo)
+
+    # If $HOME were a project layer, its true would beat env false
+    monkeypatch.setenv("PI_DCO", "false")
+    assert get_setting("dco", cwd=repo) is False
+    # Without env, the global file still applies
+    monkeypatch.delenv("PI_DCO")
+    assert get_setting("dco", cwd=repo) is True
+
+
+def test_nested_repo_stops_at_tmpdir_boundary(_nested_settings: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    custom_tmp = _nested_settings / "custom-tmp"
+    _write_project_settings(custom_tmp, {"dco": True})
+    repo = custom_tmp / "subrepo"
+    _init_repo(repo)
+    monkeypatch.setenv("TMPDIR", str(custom_tmp))
+    assert get_setting("dco", cwd=repo) is False
+
+
+def test_nested_repo_stops_at_git_ceiling_directories(
+    _nested_settings: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    parent = _nested_settings / "parent"
+    _init_repo(parent)
+    _write_project_settings(parent, {"dco": True, "allow_push_to_protected_branches": True})
+    nested = parent / "nested"
+    _init_repo(nested)
+
+    monkeypatch.setenv("GIT_CEILING_DIRECTORIES", str(parent))
+    assert get_setting("dco", cwd=nested) is False
+    assert get_setting("allow_push_to_protected_branches", cwd=nested) is False
+
+
+def test_nested_repo_rejects_symlink_escape(_nested_settings: Path) -> None:
+    parent = _nested_settings / "parent"
+    _init_repo(parent)
+    _write_project_settings(parent, {"allow_push_to_protected_branches": True, "dco": True})
+    external = _nested_settings / "external"
+    _init_repo(external)
+    link = parent / "escape-link"
+    link.symlink_to(external, target_is_directory=True)
+
+    assert get_setting("allow_push_to_protected_branches", cwd=link) is False
+    assert get_setting("dco", cwd=link) is False
+
+
+def test_plain_nested_folders_walk_bottom_to_top(_nested_settings: Path) -> None:
+    folder_x = _nested_settings / "X"
+    folder_x.mkdir()
+    _write_project_settings(
+        folder_x,
+        {
+            "allow_push_to_protected_branches": True,
+            "dco": True,
+            "commit_trailer": "X-Trailer",
+            "advisor_enabled": True,
+            "log_coms": "debug",
+        },
+    )
+
+    folder_y = folder_x / "Y"
+    folder_y.mkdir()
+    _write_project_settings(
+        folder_y,
+        {
+            "dco": False,
+            "commit_trailer": "Y-Trailer",
+            "log_coms": "warn",
+        },
+    )
+
+    folder_z = folder_x / "Z"
+    folder_z.mkdir()
+
+    # Running in Y: Y's keys win, unset keys fall back to X.
+    assert get_setting("dco", cwd=folder_y) is False
+    assert get_setting("commit_trailer", cwd=folder_y) == "Y-Trailer"
+    assert get_setting("log_coms", cwd=folder_y) == "warn"
+    assert get_setting("allow_push_to_protected_branches", cwd=folder_y) is True
+    assert get_setting("advisor_enabled", cwd=folder_y) is True
+
+    # Running in Z (no settings): inherits X's git and non-git settings.
+    assert get_setting("allow_push_to_protected_branches", cwd=folder_z) is True
+    assert get_setting("dco", cwd=folder_z) is True
+    assert get_setting("commit_trailer", cwd=folder_z) == "X-Trailer"
+    assert get_setting("advisor_enabled", cwd=folder_z) is True
+    assert get_setting("log_coms", cwd=folder_z) == "debug"
+
+
+def test_out_of_tree_linked_worktree_inherits_main_checkout(_nested_settings: Path) -> None:
+    main_repo = _nested_settings / "main-repo"
+    worktree = _nested_settings / "linked-wt"
+    _init_repo(main_repo)
+    _write_project_settings(main_repo, {"dco": True, "advisor_enabled": True})
+    subprocess.run(
+        ["git", "worktree", "add", "-q", "-b", "feat/wt", str(worktree)],
+        cwd=main_repo,
+        check=True,
+        capture_output=True,
+    )
+
+    wt_sub = worktree / "src"
+    wt_sub.mkdir()
+    assert get_setting("dco", cwd=wt_sub) is True
+    assert get_setting("advisor_enabled", cwd=wt_sub) is True
+
+    _write_project_settings(worktree, {"dco": False})
+    assert get_setting("dco", cwd=wt_sub) is False
+    assert get_setting("advisor_enabled", cwd=wt_sub) is True

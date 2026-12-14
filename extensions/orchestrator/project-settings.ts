@@ -39,7 +39,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { cpus as osCpus, homedir, tmpdir, totalmem as osTotalmem } from "node:os";
-import { basename, delimiter, dirname, join, resolve, sep } from "node:path";
+import { basename, delimiter, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import stripJsonComments from "strip-json-comments";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
@@ -589,8 +589,22 @@ export function setGlobalSettingsPath(path: string | null): void {
   clearSettingsCache();
 }
 
+function resolveProjectWriteRoot(cwd: string): string {
+  if (repoRootResolverOverride === null) {
+    const resolvedCwd = resolve(cwd);
+    const homeStops = collectHomeStopDirs();
+    if (!homeStops.has(nearestRealPath(resolvedCwd)) && basename(resolvedCwd) !== ".pi") {
+      const localPi = join(resolvedCwd, ".pi");
+      if (findSettingsFile(localPi) !== null) {
+        return resolvedCwd;
+      }
+    }
+  }
+  return resolveRepoRoot(cwd);
+}
+
 export function getSettingsPath(cwd: string): string {
-  const piDir = join(resolveRepoRoot(cwd), ".pi");
+  const piDir = join(resolveProjectWriteRoot(cwd), ".pi");
   return findSettingsFile(piDir) ?? join(piDir, SETTINGS_FILENAMES[0]);
 }
 
@@ -1312,7 +1326,7 @@ export function loadGlobalSettings(): ProjectSettings {
 // ── Single coordinated layer cache ──────────────────────────────────
 
 const SETTINGS_CACHE_TTL_MS = 30_000;
-const SETTINGS_CACHE_MAX = 32;
+const SETTINGS_CACHE_MAX = 128;
 
 interface CachedLayer {
   checkedAt: number;
@@ -1326,6 +1340,16 @@ interface CachedLayer {
 }
 
 const layerCache = getSharedSettingsCacheStore().layerCache;
+const INHERITED_LOG_MAX = 512;
+const inheritedLogged = new Set<string>();
+
+function logAncestorInheritanceOnce(cwdRoot: string, key: string, inheritedFrom: string | null): void {
+  const dedupeKey = `${cwdRoot}\0${key}\0${inheritedFrom ?? ""}`;
+  if (inheritedLogged.has(dedupeKey)) return;
+  if (inheritedLogged.size >= INHERITED_LOG_MAX) inheritedLogged.clear();
+  inheritedLogged.add(dedupeKey);
+  log.debug("setting_inherited_from_ancestor", { key, cwd: cwdRoot, inheritedFrom });
+}
 
 export interface SettingsWrittenEvent {
   filePath: string;
@@ -1348,34 +1372,15 @@ export function onSettingsWritten(listener: (event: SettingsWrittenEvent) => voi
 export function clearSettingsCache(): void {
   layerCache.clear();
   warnedInvalidBoolEnvs.clear();
+  inheritedLogged.clear();
 }
 
-function readCachedLayer(scope: SettingsScope, cwd: string, verifyFresh = false): CachedLayer {
+function readCachedLayerByKey(
+  cacheKey: string,
+  resolveFile: () => string | null,
+  verifyFresh = false,
+): CachedLayer {
   const now = Date.now();
-  let cacheKey: string;
-  let resolveFile: () => string | null;
-
-  if (scope === "project") {
-    const dir = join(resolveRepoRoot(cwd), ".pi");
-    cacheKey = `project\0${dir}`;
-    resolveFile = () => findSettingsFile(dir);
-  } else if (globalSettingsPathOverride) {
-    const override = globalSettingsPathOverride;
-    cacheKey = `global-file\0${override}`;
-    resolveFile = () => (existsSync(override) ? override : null);
-  } else {
-    const home = process.env.HOME || homedir();
-    if (process.env.NODE_TEST_CONTEXT !== undefined && !isInsideTempTree(home)) {
-      const testGlobal = join(tmpdir(), `pi-config-test-global-settings-${process.pid}.json`);
-      cacheKey = `global-file\0${testGlobal}`;
-      resolveFile = () => (existsSync(testGlobal) ? testGlobal : null);
-    } else {
-      const dir = join(home, ".pi");
-      cacheKey = `global\0${dir}`;
-      resolveFile = () => findSettingsFile(dir, { scope: "global" });
-    }
-  }
-
   const cached = layerCache.get(cacheKey);
   if (!verifyFresh && cached && now - cached.checkedAt < SETTINGS_CACHE_TTL_MS) {
     layerCache.delete(cacheKey);
@@ -1430,12 +1435,210 @@ function readCachedLayer(scope: SettingsScope, cwd: string, verifyFresh = false)
   return entry;
 }
 
+function readCachedLayer(scope: SettingsScope, cwd: string, verifyFresh = false): CachedLayer {
+  if (scope === "project") {
+    const dir = join(resolveProjectWriteRoot(cwd), ".pi");
+    return readCachedLayerByKey(`project\0${dir}`, () => findSettingsFile(dir), verifyFresh);
+  }
+  if (globalSettingsPathOverride) {
+    const override = globalSettingsPathOverride;
+    return readCachedLayerByKey(
+      `global-file\0${override}`,
+      () => (existsSync(override) ? override : null),
+      verifyFresh,
+    );
+  }
+  const home = process.env.HOME || homedir();
+  if (process.env.NODE_TEST_CONTEXT !== undefined && !isInsideTempTree(home)) {
+    const testGlobal = join(tmpdir(), `pi-config-test-global-settings-${process.pid}.json`);
+    return readCachedLayerByKey(
+      `global-file\0${testGlobal}`,
+      () => (existsSync(testGlobal) ? testGlobal : null),
+      verifyFresh,
+    );
+  }
+  const dir = join(home, ".pi");
+  return readCachedLayerByKey(`global\0${dir}`, () => findSettingsFile(dir, { scope: "global" }), verifyFresh);
+}
+
+function collectHomeStopDirs(env: NodeJS.ProcessEnv = process.env): Set<string> {
+  const homes = new Set<string>();
+  const add = (dir: string | null | undefined): void => {
+    if (!dir || !dir.trim()) return;
+    homes.add(nearestRealPath(dir));
+  };
+  if (env.HOME) add(env.HOME);
+  add(homedir());
+  return homes;
+}
+
+function collectAncestorStopDirs(
+  realStart: string,
+  homeStops: Set<string>,
+  env: NodeJS.ProcessEnv = process.env,
+): Set<string> {
+  const stops = new Set<string>(homeStops);
+  const add = (dir: string | null | undefined): void => {
+    if (!dir || !dir.trim()) return;
+    stops.add(nearestRealPath(dir));
+  };
+
+  // Stop strictly before OS temp roots and active test temp ceilings.
+  add(tmpdir());
+  add("/tmp");
+  add(getTempTreeCeiling(realStart));
+
+  // Honor GIT_CEILING_DIRECTORIES (same boundary semantics as git / tryResolveMainCheckoutRoot).
+  const rawCeiling = env.GIT_CEILING_DIRECTORIES;
+  if (rawCeiling) {
+    for (const rawEntry of rawCeiling.split(delimiter)) {
+      const trimmed = rawEntry.trim();
+      if (trimmed && isAbsolute(trimmed)) add(trimmed);
+    }
+  }
+
+  return stops;
+}
+
+/** True when canonical `ancestor` is a strict ancestor directory of canonical `descendant`. */
+function isStrictAncestorDir(ancestor: string, descendant: string): boolean {
+  const rel = relative(ancestor, descendant);
+  return rel !== "" && rel !== ".." && !rel.startsWith(`..${sep}`) && !isAbsolute(rel);
+}
+
+function walkBoundedUp(
+  startReal: string,
+  homeStops: Set<string>,
+  climbStopDirs: Set<string>,
+  visited: Set<string>,
+  roots: string[],
+): void {
+  if (homeStops.has(startReal)) return;
+  if (basename(startReal) === ".pi") return;
+  if (dirname(startReal) === startReal) return;
+
+  if (!visited.has(startReal)) {
+    visited.add(startReal);
+    roots.push(startReal);
+  }
+  if (climbStopDirs.has(startReal)) return;
+
+  let current = startReal;
+  for (;;) {
+    const parent = dirname(current);
+    if (parent === current) break;
+    if (dirname(parent) === parent) break;
+    if (basename(parent) === ".pi") break;
+    if (climbStopDirs.has(parent)) break;
+    if (!visited.has(parent)) {
+      visited.add(parent);
+      roots.push(parent);
+    }
+    current = parent;
+  }
+}
+
 /**
- * Return parsed global and project settings through the coordinated layer cache
+ * Return ordered directories to search bottom-to-top for `.pi/pi-config-settings.json`,
+ * starting from canonical `cwd` itself (works for nested folders AND nested git repos alike).
+ * Stops strictly before `$HOME`, any `.pi` directory component (isolating `.pi/tmp/`
+ * and `.pi/sandboxes/`), OS temp roots, `GIT_CEILING_DIRECTORIES`, and filesystem root.
+ * Because walk-up begins from `realpathSync(cwd)` (falling back to nearest canonical path),
+ * symlinks escaping a parent directory never inherit that parent's settings.
+ *
+ * Out-of-tree linked git worktree fallback: if `cwd` is inside a linked worktree whose
+ * main checkout root was not visited in `cwd`'s directory chain (and is not an ancestor
+ * stopped by a boundary above), appends the main checkout root and its bounded ancestors.
+ */
+export function resolveProjectSettingsRoots(cwd: string, env: NodeJS.ProcessEnv = process.env): string[] {
+  const startDir = repoRootResolverOverride !== null ? resolveRepoRoot(cwd) : resolve(cwd);
+  let realStart: string;
+  try {
+    realStart = realpathSync(startDir);
+  } catch {
+    realStart = nearestRealPath(startDir);
+  }
+
+  const homeStops = collectHomeStopDirs(env);
+  const climbStopDirs = collectAncestorStopDirs(realStart, homeStops, env);
+  const roots: string[] = [];
+  const visited = new Set<string>();
+
+  walkBoundedUp(realStart, homeStops, climbStopDirs, visited, roots);
+
+  if (repoRootResolverOverride === null) {
+    const mainRoot = tryResolveMainCheckoutRoot(cwd);
+    if (mainRoot !== null) {
+      let realMain: string;
+      try {
+        realMain = realpathSync(mainRoot);
+      } catch {
+        realMain = nearestRealPath(mainRoot);
+      }
+      if (!visited.has(realMain) && !isStrictAncestorDir(realMain, realStart)) {
+        const mainClimbStops = collectAncestorStopDirs(realMain, homeStops, env);
+        walkBoundedUp(realMain, homeStops, mainClimbStops, visited, roots);
+      }
+    }
+  }
+
+  return roots;
+}
+
+function readCachedProjectLayerChain(
+  cwd: string,
+  verifyFresh = false,
+  env: NodeJS.ProcessEnv = process.env,
+): { immediateRoot: string; layers: CachedLayer[] } {
+  const roots = resolveProjectSettingsRoots(cwd, env);
+  const immediateRoot = roots[0] ?? resolve(cwd);
+  const layers: CachedLayer[] = [];
+  let globalFileReal: string | null | undefined;
+
+  for (let i = 0; i < roots.length; i++) {
+    const dir = join(roots[i]!, ".pi");
+    const layer = readCachedLayerByKey(`project\0${dir}`, () => findSettingsFile(dir), verifyFresh);
+    if (layer.file !== null) {
+      if (globalFileReal === undefined) {
+        globalFileReal = nearestRealPath(getGlobalSettingsPath());
+      }
+      if (nearestRealPath(layer.file) === globalFileReal) continue;
+    }
+    layers.push(layer);
+  }
+
+  return { immediateRoot, layers };
+}
+
+function resolveProjectOutsideCwdAccess(
+  layers: CachedLayer[],
+): { mode: OutsideCwdAccessMode | null; file: string | null; inherited: boolean } {
+  let strongest: OutsideCwdAccessMode | null = null;
+  let winningFile: string | null = null;
+  let winningIndex = -1;
+  for (let i = 0; i < layers.length; i++) {
+    const layer = layers[i]!;
+    const mode = parseOutsideCwdMode((layer.parsed as Record<string, unknown>).outside_cwd_access);
+    if (mode === null) continue;
+    if (strongest === null || OUTSIDE_CWD_RANK[mode] > OUTSIDE_CWD_RANK[strongest]) {
+      strongest = mode;
+      winningFile = layer.file;
+      winningIndex = i;
+    }
+  }
+  return { mode: strongest, file: winningFile, inherited: winningIndex > 0 };
+}
+
+/**
+ * Return parsed global and immediate project settings through the coordinated layer cache
  * (invalidated automatically on `writeSettingsFile` / `clearSettingsCache` / TTL / stat).
  * Pass `{ verifyFresh: true }` for security-sensitive authorization paths so external
  * file edits, replacements, or deletions are detected immediately via stat identity
  * (`file`, `mtimeMs`, `size`, `ino`, `dev`) while keeping JSON parsing cached when unchanged.
+ *
+ * Note: `project` reflects ONLY the immediate `resolveRepoRoot(cwd)` file so write-side
+ * CAS checks and trust-scoped allowlists never mix repos. Use `getEffectiveSettingsLayers`
+ * when displaying or inspecting inherited project settings.
  */
 export function getCachedSettingsLayers(
   cwd: string,
@@ -1446,6 +1649,40 @@ export function getCachedSettingsLayers(
     global: readCachedLayer("global", cwd, verifyFresh).parsed,
     project: readCachedLayer("project", cwd, verifyFresh).parsed,
   };
+}
+
+/**
+ * Return parsed global settings and effective project settings merged across the bounded
+ * canonical ancestor chain (`nested > parent > grandparent`, `global_only` excluded, and
+ * most-restrictive-wins for `outside_cwd_access`).
+ */
+export function getEffectiveSettingsLayers(
+  cwd: string,
+  options?: { verifyFresh?: boolean },
+): { global: ProjectSettings; project: ProjectSettings } {
+  const verifyFresh = options?.verifyFresh === true;
+  const global = readCachedLayer("global", cwd, verifyFresh).parsed;
+  const { layers } = readCachedProjectLayerChain(cwd, verifyFresh);
+
+  const merged: Record<string, unknown> = {};
+  for (const layer of layers) {
+    for (const [key, val] of Object.entries(layer.parsed as Record<string, unknown>)) {
+      if (val === undefined) continue;
+      if (key === "outside_cwd_access") continue;
+      const def = SETTINGS_KEYS[key];
+      if (!def || def.global_only) continue;
+      if (!(key in merged)) {
+        merged[key] = val;
+      }
+    }
+  }
+
+  const outsideCwd = resolveProjectOutsideCwdAccess(layers);
+  if (outsideCwd.mode !== null) {
+    merged.outside_cwd_access = outsideCwd.mode;
+  }
+
+  return { global, project: merged as ProjectSettings };
 }
 
 // ── Unified resolution & source detection ───────────────────────────
@@ -1512,20 +1749,23 @@ export function resolveSetting(
       value = envVal;
       source = "E";
     } else {
-      const projectLayer = readCachedLayer("project", cwd, verifyFresh);
+      const { immediateRoot, layers: projectLayers } = readCachedProjectLayerChain(cwd, verifyFresh);
+      const projectResolved = resolveProjectOutsideCwdAccess(projectLayers);
       const globalLayer = readCachedLayer("global", cwd, verifyFresh);
-      const projectMode = parseOutsideCwdMode((projectLayer.parsed as Record<string, unknown>)[key]);
       const globalMode = parseOutsideCwdMode((globalLayer.parsed as Record<string, unknown>)[key]);
-      const pEff: OutsideCwdAccessMode = projectMode ?? "allow";
+      const pEff: OutsideCwdAccessMode = projectResolved.mode ?? "allow";
       const gEff: OutsideCwdAccessMode = globalMode ?? "allow";
       if (OUTSIDE_CWD_RANK[gEff] >= OUTSIDE_CWD_RANK[pEff] && globalMode && globalMode !== "allow") {
         value = gEff;
         source = "G";
         filePath = globalLayer.file ?? undefined;
-      } else if (projectMode !== null) {
+      } else if (projectResolved.mode !== null) {
         value = pEff;
         source = "P";
-        filePath = projectLayer.file ?? undefined;
+        filePath = projectResolved.file ?? undefined;
+        if (projectResolved.inherited) {
+          logAncestorInheritanceOnce(immediateRoot, key, projectResolved.file);
+        }
       } else {
         value = "allow";
         source = "D";
@@ -1541,11 +1781,17 @@ export function resolveSetting(
   }
 
   if (!def.global_only) {
-    const projectLayer = readCachedLayer("project", cwd, verifyFresh);
-    const projectVal = (projectLayer.parsed as Record<string, unknown>)[key];
-    if (projectVal !== undefined) {
-      if (audit) log.debug("resolved setting", { key, source: "project", path: projectLayer.file });
-      return { value: projectVal as AnySettingValue, source: "P", path: projectLayer.file };
+    const { immediateRoot, layers: projectLayers } = readCachedProjectLayerChain(cwd, verifyFresh);
+    for (let i = 0; i < projectLayers.length; i++) {
+      const projectLayer = projectLayers[i]!;
+      const projectVal = (projectLayer.parsed as Record<string, unknown>)[key];
+      if (projectVal !== undefined) {
+        if (i > 0) {
+          logAncestorInheritanceOnce(immediateRoot, key, projectLayer.file);
+        }
+        if (audit) log.debug("resolved setting", { key, source: "project", path: projectLayer.file });
+        return { value: projectVal as AnySettingValue, source: "P", path: projectLayer.file };
+      }
     }
   }
 
@@ -1653,9 +1899,10 @@ export function resolveEffectiveOutsideCwdAccess(
   if (envOverride) {
     effective = envOverride;
   } else {
-    const layers = getCachedSettingsLayers(cwd, { verifyFresh: true });
-    const globalMode = parseOutsideCwdMode((layers.global as Record<string, unknown>).outside_cwd_access) ?? "allow";
-    const projectMode = parseOutsideCwdMode((layers.project as Record<string, unknown>).outside_cwd_access) ?? "allow";
+    const globalLayer = readCachedLayer("global", cwd, true);
+    const { layers: projectLayers } = readCachedProjectLayerChain(cwd, true, env);
+    const globalMode = parseOutsideCwdMode((globalLayer.parsed as Record<string, unknown>).outside_cwd_access) ?? "allow";
+    const projectMode = resolveProjectOutsideCwdAccess(projectLayers).mode ?? "allow";
     effective = stricterOutsideCwdMode(globalMode, projectMode);
   }
   const isInheritedChild = env.PI_SUBAGENT_CHILD === "1" || env.PI_COMS_SUPERVISED_PEER === "1";

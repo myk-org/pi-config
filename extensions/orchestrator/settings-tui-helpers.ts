@@ -10,7 +10,7 @@ import {
   SETTINGS_KEYS,
   cloneDefaultValue,
   formatHostResourcesHint,
-  getCachedSettingsLayers,
+  getEffectiveSettingsLayers,
   getFilePathForScope,
   getHostResources,
   getSettingEnvValue,
@@ -173,6 +173,8 @@ export interface SettingBreakdown {
   set_in: Array<"project" | "global" | "env">;
 }
 
+const OUTSIDE_CWD_RANK: Record<string, number> = { allow: 0, ask: 1, deny: 2 };
+
 /** Build a structured per-scope breakdown for a single known setting key (model/API-safe redacted). */
 export function buildSettingBreakdown(
   cwd: string,
@@ -182,7 +184,7 @@ export function buildSettingBreakdown(
   const def = SETTINGS_KEYS[key];
   if (!def) return null;
 
-  const resolvedLayers = layers ?? (getCachedSettingsLayers(cwd, { verifyFresh: true }) as {
+  const resolvedLayers = layers ?? (getEffectiveSettingsLayers(cwd, { verifyFresh: true }) as {
     global: Record<string, unknown>;
     project: Record<string, unknown>;
   });
@@ -196,7 +198,35 @@ export function buildSettingBreakdown(
 
   let source: SettingSource;
   let effectiveRaw: unknown;
-  if (hasProject) {
+  if (key === "outside_cwd_access") {
+    const parseMode = (v: unknown): string | null =>
+      typeof v === "string" && v.trim().toLowerCase() in OUTSIDE_CWD_RANK ? v.trim().toLowerCase() : null;
+    const envMode = parseMode(envRaw);
+    const inheritedMode = parseMode(process.env.PI_CWD_BOUNDARY_MODE);
+    if (envMode) {
+      source = "E";
+      effectiveRaw = envMode;
+    } else {
+      const projectMode = hasProject ? parseMode(resolvedLayers.project[key]) : null;
+      const globalMode = hasGlobal ? parseMode(resolvedLayers.global[key]) : null;
+      const pEff = projectMode ?? "allow";
+      const gEff = globalMode ?? "allow";
+      if (OUTSIDE_CWD_RANK[gEff]! >= OUTSIDE_CWD_RANK[pEff]! && globalMode && globalMode !== "allow") {
+        source = "G";
+        effectiveRaw = gEff;
+      } else if (projectMode !== null) {
+        source = "P";
+        effectiveRaw = pEff;
+      } else {
+        source = "D";
+        effectiveRaw = "allow";
+      }
+    }
+    if (inheritedMode && OUTSIDE_CWD_RANK[inheritedMode]! > OUTSIDE_CWD_RANK[String(effectiveRaw)]!) {
+      source = "E";
+      effectiveRaw = inheritedMode;
+    }
+  } else if (hasProject) {
     source = "P";
     effectiveRaw = resolvedLayers.project[key];
   } else if (hasEnv) {
