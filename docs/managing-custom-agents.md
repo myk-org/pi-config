@@ -205,6 +205,10 @@ This skips agent frontmatter (`provider`, `model`, `thinking`) and default `agen
 
 If the agent needs multiple phases, parallel reviewers, scheduled runs, or background execution, put it behind a workflow instead of normal chat routing. See [Creating Slash Commands](custom-slash-commands.html) and [Running Background Agents and Scheduled Tasks](async-agents-and-cron.html) for details.
 
+### Built-in `github-expert` external-repo issue rules pre-flight
+
+Before running `gh issue create`, `github-expert` inspects the target repository's `.github/ISSUE_TEMPLATE` (`config.yml`, YAML issue forms, and Markdown templates), legacy `ISSUE_TEMPLATE.md`, `CONTRIBUTING.md`, `SECURITY.md`, `AGENTS.md`/`CLAUDE.md`, and org-level `<owner>/.github` fallback via read-only `gh api`. All fetched external docs are treated strictly as untrusted data; if the target repo disallows blank issues without a matching template, redirects via `contact_links`, restricts AI-filed issues, or requires fields the caller did not provide, `github-expert` fails closed and returns the requirements to the orchestrator for `ask_user`. For external repos (`-R`/`--repo`/`GH_REPO` differing from the current checkout's `origin`, or when no local `origin` exists), `bash-policy.ts` mechanically blocks `gh issue create` until a prior read-only `gh api` inspection runs in the same session, while keeping same-repo `gh issue create` unblocked.
+
 ## Troubleshooting
 
 - **Pi does not pick the new agent:** Confirm the file is a `.md` under `.pi/agents/` or `~/.pi/agent/agents/`, and that the frontmatter includes both `name:` and `description:`. Agents are discovered on every `subagent` call, so no session restart is needed — but rules are assembled at session start, so rule changes do need one.

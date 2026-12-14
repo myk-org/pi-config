@@ -26,6 +26,16 @@ Declares what is actually code-enforced versus prompt-only. A tier is about
   `"overrides"`, blocks only specialists explicitly configured via non-null `agent_overrides` or when `agent_model` is
   set; under `"all"`, blocks all mapped CLI specialists. Logs deflections via `createLogger("enforcement")`
   (`specialist_delegation_blocked`)
+- External-repo issue-rules pre-flight gate (`checkExternalIssueRulesGate` in `bash-policy.ts`, wired through
+  `evaluateBashPolicy` / `enforcement.ts`): tracks per-session inspected external repos (normalized `<owner>/<repo>`
+  or org-level `<owner>/.github`, cleared on non-reload `session_shutdown`) when read-only `gh api` checks
+  `repos/<owner>/<repo>/contents/.github/ISSUE_TEMPLATE`, legacy `ISSUE_TEMPLATE.md`, `CONTRIBUTING.md`,
+  `SECURITY.md`, `AGENTS.md`/`CLAUDE.md`, `community/profile`, or `<owner>/.github` (recording is deferred in
+  `enforcement.ts` until downstream guards also allow). Blocks external `gh issue create` (`-R`/`--repo`/`GH_REPO`
+  differing from each invocation's effective-cwd `origin`, or when no local `origin` exists, or when the target is
+  malformed/dynamic) until inspected in a prior command in the same session, while keeping same-repo `gh issue create`
+  allowed. Logs blocks and inspections via `createLogger("enforcement")` (`external_issue_rules_blocked`,
+  `external_issue_rules_inspected`)
 - Remote script exec blocks (`checkRemoteExecBlock` in `bash-policy.ts`): blocks `curl \| bash`,
   `eval $(curl)`, nested `$(bash -c "$(curl)")`, prefix assignments (`VAR=$(curl) cmd`), and path-prefixed exec
   (`/bin/bash -c`), while allowing a safe `VAR=$(curl ...)` capture followed by an unrelated interpreter/`eval` call

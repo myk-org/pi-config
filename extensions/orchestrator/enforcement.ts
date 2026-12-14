@@ -13,14 +13,17 @@ import { READ_ONLY_LOCAL_ANNOTATIONS, TOOL_NAMESPACES } from "../shared/tool-nam
 import { createBridgedUi, hasInteractiveTui } from "../shared/ui-bridge.js";
 import { buildAfkDeferredApprovalNote, getAfkState } from "./afk-state.js";
 import {
+  checkExternalIssueRulesGate,
   checkSpecialistDelegationBlock,
   clearDangerousSessionApprovals,
+  clearExternalIssueRuleInspections,
   evaluateBashPolicy,
   evaluateFileWritePolicy,
   failedFileEditSkipMessage,
   getCachedBranch,
   isBumpVersionBranch,
   isTestRunnerCommand,
+  recordExternalIssueRulesInspection,
   resolveCommentSignatureModelId,
   resolveCommitTrailerModelId,
   resolveEffectiveCwd,
@@ -63,7 +66,7 @@ import { resolveWorktreeRoot } from "./utils.js";
 
 const log = createLogger("enforcement");
 
-export { checkSpecialistDelegationBlock, isBumpVersionBranch, getCachedBranch };
+export { checkExternalIssueRulesGate, checkSpecialistDelegationBlock, isBumpVersionBranch, getCachedBranch };
 
 /** Cached trailer selection for comma-separated commit_trailer values (reset on session_start). */
 let cachedTrailerSelection: string | null = null;
@@ -198,6 +201,7 @@ export function registerEnforcement(
     if (event?.reason === "reload") return;
     const sessionId = sessionIdOf(ctx);
     clearDangerousSessionApprovals(sessionId);
+    clearExternalIssueRuleInspections(sessionId);
     const clearedRestricted = clearRestrictedFolderSessionApprovals(sessionId);
     const clearedCwdGrants = clearCwdBoundarySessionGrants(sessionId);
     log.debug("dangerous_session_approvals_cleared", { reason: event?.reason, hasSessionId: sessionId !== null });
@@ -358,6 +362,7 @@ export function registerEnforcement(
         agentName: process.env.PI_AGENT_NAME,
         ctxModelId: (ctx as any).model?.id,
         sessionId: sessionIdOf(ctx),
+        deferExternalIssueInspectionRecording: true,
         ui,
         trailerSelection: {
           get: () => cachedTrailerSelection,
@@ -466,6 +471,16 @@ export function registerEnforcement(
       }
       if (pendingBashDecision.modifiedCommand !== undefined) {
         event.input.command = pendingBashDecision.modifiedCommand;
+      }
+      if (
+        pendingBashDecision.action === "allow" &&
+        pendingBashDecision.inspectedIssueRuleRepos &&
+        pendingBashDecision.inspectedIssueRuleRepos.length > 0
+      ) {
+        const sid = sessionIdOf(ctx);
+        for (const repo of pendingBashDecision.inspectedIssueRuleRepos) {
+          recordExternalIssueRulesInspection(sid, repo);
+        }
       }
     }
     return undefined;

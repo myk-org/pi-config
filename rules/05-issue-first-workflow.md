@@ -21,6 +21,11 @@
   `fix/`, `refactor/`, `docs/`).
 - **Issue format (`github-expert`):** include type, problem description, root cause analysis (files, functions, lines, why), proposed approach, requirements, and a `##
   Done` checklist (`- [ ] Deliverable ...`).
+- **External-repo issue rules *(enforced)*:** before `gh issue create -R <owner>/<repo>` against an external repository (differing from the current checkout's
+  `origin` or when no local `origin` exists), `github-expert` must inspect that target repo's `.github/ISSUE_TEMPLATE`, `CONTRIBUTING.md`, `SECURITY.md`, and
+  `AGENTS.md` (or org `<owner>/.github` fallback) via read-only `gh api` in the current session — uninspected external `gh issue create` calls are mechanically
+  blocked. If `github-expert` fails closed and hands back missing required form fields, `blank_issues_enabled: false`, `contact_links` redirects, or AI-issue
+  restrictions, the orchestrator must present those exact requirements to the user via `ask_user` rather than fabricating answers or bypassing the repo's policy.
 
 ## Tracking Progress & Completion
 
