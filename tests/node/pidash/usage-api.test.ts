@@ -414,6 +414,56 @@ describe("UsagePanel collapsible UI parity (#1632)", () => {
     }
   });
 
+  it("surfaces indexed Podman sandbox peer sessions on /api/usage and UsagePanel without truncating session IDs", async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-usage-podman-"));
+    try {
+      const dbPath = path.join(tmpDir, "usage.db");
+      const peerFilePath = "/home/alice/.pi/sandboxes/pi-peer-home__alice__repo-worker-1-a1b2c3d4/agent-dir/sessions/--workspace--/peer.jsonl";
+      const fullSessionId = "podman-session-uuid-1234567890-abcdef123456";
+      const db = new DatabaseSync(dbPath);
+      db.exec(`
+        CREATE TABLE indexed_files (path TEXT PRIMARY KEY, inode INTEGER NOT NULL, mtime_ns INTEGER NOT NULL, size INTEGER NOT NULL, byte_offset INTEGER NOT NULL DEFAULT 0, prefix_hash TEXT NOT NULL DEFAULT '', project_key TEXT NOT NULL, project_name TEXT NOT NULL, session_id TEXT NOT NULL DEFAULT '', session_cwd TEXT NOT NULL DEFAULT '', session_name TEXT NOT NULL DEFAULT '', first_ts TEXT NOT NULL DEFAULT '', last_ts TEXT NOT NULL DEFAULT '');
+        CREATE TABLE usage_buckets (file_path TEXT NOT NULL, day TEXT NOT NULL, provider TEXT NOT NULL, model TEXT NOT NULL, kind TEXT NOT NULL DEFAULT 'assistant', turns INTEGER NOT NULL DEFAULT 0, input_tokens INTEGER NOT NULL DEFAULT 0, output_tokens INTEGER NOT NULL DEFAULT 0, cache_read_tokens INTEGER NOT NULL DEFAULT 0, cache_write_tokens INTEGER NOT NULL DEFAULT 0, reasoning_tokens INTEGER NOT NULL DEFAULT 0, total_tokens INTEGER NOT NULL DEFAULT 0, cost_usd REAL NOT NULL DEFAULT 0.0, PRIMARY KEY (file_path, day, provider, model, kind));
+      `);
+      db.prepare("INSERT INTO indexed_files VALUES (?, 1, 1, 100, 100, '', '/home/alice/repo', 'repo', ?, '/home/alice/repo/.worktrees/feat-1', 'peer:worker-1', '2026-05-10T09:00:00Z', '2026-05-10T09:10:00Z')").run(peerFilePath, fullSessionId);
+      db.prepare("INSERT INTO usage_buckets VALUES (?, '2026-05-10', 'google', 'gemini-4-carbon', 'assistant', 3, 500, 200, 100, 0, 0, 800, 0.85)").run(peerFilePath);
+      db.close();
+
+      const router = createPidashApiRouter({ getPort: () => 18281, getPiClients: () => new Map(), getBrowserCount: () => 0, getAsyncAgents: () => [], usageDbPath: dbPath } as unknown as PidashApiDeps);
+      const res = await invokeRouter(router, { urlPath: "/api/usage?period=all", host: "127.0.0.1:18281" });
+      assert.equal(res.statusCode, 200);
+      assert.equal(res.json.projects.length, 1);
+      assert.equal(res.json.projects[0].project_key, "/home/alice/repo");
+      assert.equal(res.json.projects[0].sessions[0].session_name, "peer:worker-1");
+      assert.equal(res.json.projects[0].sessions[0].session_id, fullSessionId);
+
+      let copied = "";
+      Object.defineProperty(globalThis, "navigator", {
+        configurable: true,
+        value: { clipboard: { writeText: async (text: string) => { copied = text; } } },
+      });
+      globalThis.fetch = (async () => ({ ok: true, status: 200, json: async () => res.json })) as any;
+      const container = await mountPanel();
+      const treeSection = elements(container, "div").find((d) => d.getAttribute("data-testid") === "usage-section-tree")!;
+      await act(async () => {
+        (elements(treeSection, "button").find((b) => b.textContent.includes("Projects Tree")) as FakeElement).dispatchEvent(new MouseEvent("click", { bubbles: true }));
+      });
+      await act(async () => {
+        (elements(treeSection, "button").find((b) => b.getAttribute("aria-label") === "Toggle sessions for repo") as FakeElement).dispatchEvent(new MouseEvent("click", { bubbles: true }));
+      });
+      assert.ok(treeSection.textContent.includes("peer:worker-1"));
+      assert.ok(treeSection.textContent.includes(fullSessionId));
+
+      await act(async () => {
+        (elements(treeSection, "button").find((b) => b.getAttribute("title") === "Copy per-project usage") as FakeElement).dispatchEvent(new MouseEvent("click", { bubbles: true }));
+        await Promise.resolve();
+      });
+      assert.ok(copied.includes(`peer:worker-1 [${fullSessionId}] (/home/alice/repo/.worktrees/feat-1)`));
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
   it("supports calendar picker single/range selection, Clear, project-scoped active_days, and failed scope fetch cleanup", async () => {
     const requestedUrls: string[] = [];
     let failNext = false;

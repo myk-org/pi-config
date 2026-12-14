@@ -904,6 +904,7 @@ class StatusPageHTTPServer(ThreadingHTTPServer):
         default_skip_qodo: bool = False,
         usage_db_path: Path | None = None,
         usage_sessions_dir: Path | None = None,
+        usage_sandboxes_dir: Path | None = None,
     ) -> None:
         self.targets_lock = threading.RLock()
         loaded_targets = list(targets)
@@ -917,6 +918,7 @@ class StatusPageHTTPServer(ThreadingHTTPServer):
         self.default_skip_qodo = default_skip_qodo
         self.usage_db_path = usage_db_path
         self.usage_sessions_dir = usage_sessions_dir
+        self.usage_sandboxes_dir = usage_sandboxes_dir
         self.repos_version = 0
         self.stop_event = stop_event
         self.out_dir = str(self.targets[0].out_dir) if self.targets else ""
@@ -1382,6 +1384,7 @@ class StatusPageHandler(BaseHTTPRequestHandler):
                     active_days_session=active_days_session,
                     db_path=getattr(self.server, "usage_db_path", None),
                     sessions_dir=getattr(self.server, "usage_sessions_dir", None),
+                    sandboxes_dir=getattr(self.server, "usage_sandboxes_dir", None),
                     force=force_refresh,
                 )
             except ValueError as exc:
