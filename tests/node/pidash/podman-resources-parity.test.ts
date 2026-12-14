@@ -303,6 +303,61 @@ describe("PiDash ComsPanel & SettingsPanel resource UI parity (#1562)", () => {
     assert.match(badge?.getAttribute("title") ?? "", /8 CPUs · 16g RAM · 1024 PIDs/);
   });
 
+  it("renders active provider/model and requested-model mismatch in ComsPanel (#1770)", async () => {
+    const { container } = installReactDomShim();
+    const root = createRoot(container);
+    mounted.push(root);
+    let handler: ((ev: any) => void) | null = null;
+    await act(async () => {
+      root.render(
+        createElement(ComsPanel, {
+          sendCmd: () => {},
+          onMessage: (fn: (ev: any) => void) => {
+            handler = fn;
+            return () => {};
+          },
+          notify: () => {},
+          sessions: [],
+        }),
+      );
+    });
+    await act(async () => {
+      handler?.({
+        type: "coms-peers",
+        scope: "project",
+        ownProject: "demo",
+        self: { name: "main", project: "demo" },
+        activeSupervisedPeers: 1,
+        maxConcurrentPeers: 5,
+        allPeers: [
+          {
+            name: "carbon-peer",
+            project: "demo",
+            purpose: "bench",
+            provider: "google",
+            model: "gemini-4-neon",
+            requestedProvider: "google",
+            requestedModel: "gemini-4-carbon",
+            cwd: "/tmp/ws",
+            busy: false,
+            queueDepth: 0,
+            contextUsedPct: 12,
+            supervised: true,
+          },
+        ],
+      });
+    });
+    const modelSpan = elements(container, "span").find(
+      (el) => el.getAttribute("data-testid") === "coms-peer-model",
+    );
+    assert.equal(modelSpan?.textContent, "google/gemini-4-neon");
+    const reqSpan = elements(container, "span").find(
+      (el) => el.getAttribute("data-testid") === "coms-peer-requested-model",
+    );
+    assert.ok(reqSpan, "expected requested model mismatch badge");
+    assert.match(reqSpan.textContent, /req: google\/gemini-4-carbon/);
+  });
+
   it("renders host hardware hint in SettingsPanel when viewing Coms category", async () => {
     const { container } = installReactDomShim();
     const root = createRoot(container);

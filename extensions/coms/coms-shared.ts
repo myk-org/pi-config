@@ -519,6 +519,7 @@ export interface ComsPeerCard {
 	/** The peer's socket: without it, a vanished peer cannot be told from a live one. */
 	endpoint?: string;
 	purpose: string;
+	provider?: string;
 	model: string;
 	color: string;
 	context_used_pct?: number;
@@ -539,6 +540,7 @@ export function buildComsPeersPayload(
 		peers.push({
 			name: card.name,
 			purpose: card.purpose,
+			...(card.provider ? { provider: card.provider } : {}),
 			model: card.model,
 			busy: isPeerBusy(card),
 			queueDepth: card.queue_depth ?? 0,
@@ -559,7 +561,10 @@ export interface PidashRegistryPeerRow {
 	name: string;
 	cwd: string;
 	purpose: string;
+	provider?: string | null;
 	model?: string;
+	requestedProvider?: string | null;
+	requestedModel?: string | null;
 	endpoint: string;
 	busy: boolean;
 	queueDepth: number | null;
@@ -593,7 +598,10 @@ export function buildPidashComsPeersPayload(args: {
 		name: string;
 		project: string;
 		purpose: string;
+		provider?: string | null;
 		model: string;
+		requestedProvider?: string | null;
+		requestedModel?: string | null;
 		cwd: string;
 		busy: boolean;
 		queueDepth: number;
@@ -614,7 +622,10 @@ export function buildPidashComsPeersPayload(args: {
 		name: string;
 		project: string;
 		purpose: string;
+		provider?: string | null;
 		model: string;
+		requestedProvider?: string | null;
+		requestedModel?: string | null;
 		cwd: string;
 		busy: boolean;
 		queueDepth: number;
@@ -642,11 +653,17 @@ export function buildPidashComsPeersPayload(args: {
 		const workload = card?.workload ?? row.workload ?? null;
 		const rawBusy = card?.busy ?? row.busy ?? false;
 		const resources = row.resources ?? null;
+		const provider = row.provider || card?.provider || null;
+		const requestedProvider = row.requestedProvider || null;
+		const requestedModel = row.requestedModel || null;
 		peers.push({
 			name: row.name,
 			project: row.project,
 			purpose: row.purpose || card?.purpose || "",
+			...(provider ? { provider } : {}),
 			model: row.model || card?.model || "",
+			...(requestedProvider ? { requestedProvider } : {}),
+			...(requestedModel ? { requestedModel } : {}),
 			cwd: row.cwd || "",
 			busy: isPeerBusy({ busy: rawBusy, workload }),
 			queueDepth: card?.queue_depth ?? row.queueDepth ?? 0,
@@ -669,6 +686,7 @@ export function buildPidashComsPeersPayload(args: {
 			name: card.name,
 			project: selfProject,
 			purpose: card.purpose || "",
+			...(card.provider ? { provider: card.provider } : {}),
 			model: card.model || "",
 			cwd: "",
 			busy: isPeerBusy(card),

@@ -1953,6 +1953,17 @@ export function registerAsyncAgents(
         });
       }
     }
+    const resolvedParentModel = options?.parentModel ?? (liveCtx?.model as Model<Api> | undefined);
+    const resolvedParentModelId =
+      options?.parentModelId ??
+      (!options?.parentProvider || options.parentProvider === resolvedParentModel?.provider
+        ? resolvedParentModel?.id
+        : undefined);
+    const resolvedParentProvider =
+      options?.parentProvider ??
+      (!options?.parentModelId || options.parentModelId === resolvedParentModel?.id
+        ? (resolvedParentModel?.provider as string | undefined)
+        : undefined);
     const spec = buildSubagentChildSpec({
       mode: "async",
       agentName,
@@ -1960,9 +1971,9 @@ export function registerAsyncAgents(
       task,
       cwd,
       persistSession,
-      parentModelId: options?.parentModelId,
-      parentProvider: options?.parentProvider,
-      parentModel: options?.parentModel ?? (liveCtx?.model as Model<Api> | undefined),
+      parentModelId: resolvedParentModelId,
+      parentProvider: resolvedParentProvider,
+      parentModel: resolvedParentModel,
       modelRegistry: options?.modelRegistry ?? (liveCtx?.modelRegistry as SubagentModelRegistryLike | undefined),
       parentThinkingLevel: resolvedParentThinkingLevel,
       parentSessionId,

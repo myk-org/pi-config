@@ -431,6 +431,20 @@ export function collectPeers(deps: PidashApiDeps, projectParam: string | null, c
           ? (sup.childPid as number)
           : (row.hostPid ?? null);
       const supervised = supMatchesRow || Boolean(rowContainer);
+      const requestedProvider =
+        supMatchesRow && typeof sup?.provider === "string" && sup.provider.trim()
+          ? sup.provider.trim()
+          : null;
+      const requestedModel =
+        supMatchesRow && typeof sup?.model === "string" && sup.model.trim()
+          ? sup.model.trim()
+          : null;
+      const provider =
+        (typeof row.provider === "string" && row.provider.trim() ? row.provider.trim() : null) ??
+        requestedProvider;
+      const model =
+        (typeof row.model === "string" && row.model.trim() ? row.model.trim() : null) ??
+        requestedModel;
       const parentSessionId =
         (typeof sup?.parentSessionId === "string" && sup.parentSessionId.trim() ? sup.parentSessionId.trim() : null)
         ?? findClientParentSessionId(row, container);
@@ -443,7 +457,10 @@ export function collectPeers(deps: PidashApiDeps, projectParam: string | null, c
         queueDepth: typeof row.queueDepth === "number" ? row.queueDepth : null,
         workload: row.workload ?? null,
         cwd: row.cwd,
-        model: row.model ?? null,
+        provider,
+        model,
+        requestedProvider,
+        requestedModel,
         purpose: row.purpose,
         pid: hostPid ?? row.pid ?? null,
         hostPid,

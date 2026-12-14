@@ -30,7 +30,12 @@ export interface RegistryRow {
   pid: number | null;
   cwd: string;
   purpose: string;
+  provider?: string | null;
   model?: string;
+  /** Requested provider from host supervision metadata when spawned with `--provider`. */
+  requestedProvider?: string | null;
+  /** Requested model from host supervision metadata when spawned with `--model`. */
+  requestedModel?: string | null;
   endpoint: string;
   /** Heartbeat-refreshed live state — the closest thing to "watching" a headless peer. */
   busy: boolean;
@@ -69,6 +74,8 @@ export interface SupervisionRecord {
   project?: string;
   cwd?: string;
   purpose?: string;
+  provider?: string | null;
+  model?: string | null;
   pid?: number;
   childPid?: number | null;
   container?: string | null;

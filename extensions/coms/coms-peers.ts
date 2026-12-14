@@ -139,9 +139,13 @@ export interface PeerDetailOptions {
 export function formatPeerDetailLines(row: RegistryRow, options: PeerDetailOptions = {}): string[] {
   const age = options.heartbeatAgeSeconds ?? null;
   const origin = describePeerOrigin(row);
+  const activeModelText = row.provider && row.model
+    ? `${row.provider}/${row.model}`
+    : (row.model || (row.requestedProvider && row.requestedModel ? `${row.requestedProvider}/${row.requestedModel}` : row.requestedModel || ""));
   const lines = [
     `cwd       ${sanitizePeerText(row.cwd, 120) || "?"}`,
     `purpose   ${sanitizePeerText(row.purpose, 120) || "—"}`,
+    ...(activeModelText ? [`model     ${sanitizePeerText(activeModelText, 80)}`] : []),
     `state     ${isPeerBusy(row) ? "busy" : "idle"}${row.queueDepth ? ` · queue ${row.queueDepth}` : ""}`,
     `created   ${origin.by === "unknown" ? "unknown (no record)" : sanitizePeerText(origin.by, 40)} · via ${sanitizePeerText(origin.via, 40)}`,
     ...(row.container ? [`container ${sanitizePeerText(row.container, 64)}`] : []),
@@ -354,6 +358,11 @@ export function projectProblem(project: string): string | null {
   return null;
 }
 
+/** Validate a `--provider` or `--model` CLI token (non-empty, no control chars, whitespace, or leading `-`). */
+export function isValidPeerModelToken(value: string): boolean {
+  return value.length > 0 && value.length <= 256 && !/[\x00-\x1f\x7f\s]/.test(value) && !value.startsWith("-");
+}
+
 /** Validate a peer name and build the supervisor invocation.
  *
  *  Spawning a peer is a plain `node <supervisor> <name> …` call, which is exactly why a model could
@@ -367,6 +376,8 @@ export function buildPeerSpawn(
     cwd?: string | null;
     purpose?: string | null;
     session?: string | null;
+    provider?: string | null;
+    model?: string | null;
     sandbox?: "off" | "podman" | null;
     image?: string | null;
     cpus?: number | null;
@@ -404,6 +415,30 @@ export function buildPeerSpawn(
       return refuse("invalid_session", "coms peer spawn: session must not contain control characters");
     }
     command.push("--session", session);
+  }
+  if (args.provider !== undefined && args.provider !== null) {
+    if (typeof args.provider !== "string" || /[\x00-\x1f\x7f]/.test(args.provider)) {
+      return refuse("invalid_provider", "coms peer spawn: provider must not contain control characters");
+    }
+    const provider = args.provider.trim();
+    if (provider) {
+      if (!isValidPeerModelToken(provider)) {
+        return refuse("invalid_provider", "coms peer spawn: provider must not contain whitespace, control characters, or start with '-'");
+      }
+      command.push("--provider", provider);
+    }
+  }
+  if (args.model !== undefined && args.model !== null) {
+    if (typeof args.model !== "string" || /[\x00-\x1f\x7f]/.test(args.model)) {
+      return refuse("invalid_model", "coms peer spawn: model must not contain control characters");
+    }
+    const model = args.model.trim();
+    if (model) {
+      if (!isValidPeerModelToken(model)) {
+        return refuse("invalid_model", "coms peer spawn: model must not contain whitespace, control characters, or start with '-'");
+      }
+      command.push("--model", model);
+    }
   }
   if (args.sandbox === "podman") {
     const image = (args.image ?? "").trim();
@@ -570,6 +605,9 @@ export function listStoppedSupervisedPeers(
       ? record.piSessionId.trim()
       : (typeof record.session === "string" && record.session.trim() ? record.session.trim() : null);
 
+    const recordProvider = typeof record.provider === "string" && record.provider.trim() ? record.provider.trim() : null;
+    const recordModel = typeof record.model === "string" && record.model.trim() ? record.model.trim() : undefined;
+
     latestByKey.set(key, {
       ts,
       row: {
@@ -578,6 +616,8 @@ export function listStoppedSupervisedPeers(
         pid: null,
         cwd: typeof record.cwd === "string" ? record.cwd : "",
         purpose: typeof record.purpose === "string" ? record.purpose : "",
+        ...(recordProvider ? { provider: recordProvider, requestedProvider: recordProvider } : {}),
+        ...(recordModel ? { model: recordModel, requestedModel: recordModel } : {}),
         endpoint: "",
         busy: false,
         queueDepth: null,

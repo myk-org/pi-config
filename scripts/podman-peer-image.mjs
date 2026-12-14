@@ -553,6 +553,17 @@ const SAFE_GIT_INSPECT_FLAGS = [
 /** Strict validation pattern for deterministic Podman peer container names (`pi-peer-...`). */
 export const VALID_PEER_CONTAINER_RE = /^pi-peer-[a-z0-9][a-z0-9._-]{0,55}$/;
 
+/** Validate a `--provider` or `--model` CLI token (non-empty, no control chars, whitespace, or leading `-`). */
+export function isValidPeerModelToken(value) {
+  return (
+    typeof value === "string" &&
+    value.length > 0 &&
+    value.length <= 256 &&
+    !/[\x00-\x1f\x7f\s]/.test(value) &&
+    !value.startsWith("-")
+  );
+}
+
 export const DEFAULT_PASSTHROUGH_ENV_KEYS = [
   "GITHUB_TOKEN",
   "GH_TOKEN",
@@ -4357,6 +4368,18 @@ export function buildPodmanRunArgs(opts) {
   }
   if (opts.session) {
     envFlags.push("-e", `PI_PEER_SESSION=${opts.session}`);
+  }
+  if (opts.provider !== undefined && opts.provider !== null && opts.provider !== "") {
+    if (!isValidPeerModelToken(opts.provider)) {
+      throw new Error(`Invalid Podman peer provider: "${String(opts.provider)}"`);
+    }
+    envFlags.push("-e", `PI_PEER_PROVIDER=${opts.provider}`);
+  }
+  if (opts.model !== undefined && opts.model !== null && opts.model !== "") {
+    if (!isValidPeerModelToken(opts.model)) {
+      throw new Error(`Invalid Podman peer model: "${String(opts.model)}"`);
+    }
+    envFlags.push("-e", `PI_PEER_MODEL=${opts.model}`);
   }
   const explicitParentSessionId = typeof opts.parentSessionId === "string" ? opts.parentSessionId.trim() : "";
   const hasExplicitParentSessionId = Boolean(explicitParentSessionId) && !/[\x00-\x1f]/.test(explicitParentSessionId);

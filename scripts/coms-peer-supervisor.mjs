@@ -11,8 +11,8 @@
  * There is deliberately no lifetime: a peer lives until someone kills it.
  *
  *   node coms-peer-supervisor.mjs <cname> [--project <p>] [--cwd <dir>] [--purpose <text>]
- *     [--session <id|path>] [--agent-dir <dir>] [--sandbox <off|podman>] [--image <tag>]
- *     [--cpus <n>] [--memory <str>] [--pids-limit <n>]
+ *     [--session <id|path>] [--provider <p>] [--model <m>] [--agent-dir <dir>]
+ *     [--sandbox <off|podman>] [--image <tag>] [--cpus <n>] [--memory <str>] [--pids-limit <n>]
  *
  * State: ~/.pi/coms/peers/<cname>@<project>.json
  */
@@ -30,6 +30,7 @@ import {
   isPidAlive,
   isSelinuxEnforcing,
   isValidPeerContainerName,
+  isValidPeerModelToken,
   parseSupervisorPodmanFlags,
   prepareSandboxAgentDir,
   prepareSandboxWorkspace,
@@ -60,7 +61,7 @@ const createdBy = spawnerSessionId ? "agent" : "user";
 
 const [cname, ...rest] = process.argv.slice(2);
 if (!cname) {
-  process.stderr.write("usage: coms-peer-supervisor.mjs <cname> [--project p] [--cwd d] [--purpose text] [--agent-dir dir] [--sandbox off|podman] [--image tag] [--cpus n] [--memory str] [--pids-limit n]\n");
+  process.stderr.write("usage: coms-peer-supervisor.mjs <cname> [--project p] [--cwd d] [--purpose text] [--session id] [--provider p] [--model m] [--agent-dir dir] [--sandbox off|podman] [--image tag] [--cpus n] [--memory str] [--pids-limit n]\n");
   process.exit(2);
 }
 const flag = (name, fallback = undefined) => {
@@ -72,6 +73,8 @@ const SUPERVISOR_VALUE_FLAGS = new Set([
   "--cwd",
   "--purpose",
   "--session",
+  "--provider",
+  "--model",
   "--sandbox",
   "--image",
   "--cpus",
@@ -82,6 +85,20 @@ const project = flag("project", "default");
 const cwd = flag("cwd", process.cwd());
 const purpose = flag("purpose", "");
 const session = flag("session", "");
+const hasProviderFlag = rest.includes("--provider");
+const hasModelFlag = rest.includes("--model");
+const rawProvider = flag("provider", "");
+const rawModel = flag("model", "");
+if (hasProviderFlag && !isValidPeerModelToken(rawProvider)) {
+  process.stderr.write("coms-peer-supervisor: invalid --provider value\n");
+  process.exit(2);
+}
+if (hasModelFlag && !isValidPeerModelToken(rawModel)) {
+  process.stderr.write("coms-peer-supervisor: invalid --model value\n");
+  process.exit(2);
+}
+const peerProvider = rawProvider || "";
+const peerModel = rawModel || "";
 const sandbox = flag("sandbox", "off");
 const imageTag = flag("image", "");
 const normalizedResources = parseSupervisorPodmanFlags(rest);
@@ -226,6 +243,8 @@ function writeStateRecord(baseFields, extra = {}) {
     pid: process.pid,
     project,
     purpose,
+    ...(peerProvider ? { provider: peerProvider } : {}),
+    ...(peerModel ? { model: peerModel } : {}),
     ...(session ? { session } : {}),
     startedAt,
     ...baseFields,
@@ -273,6 +292,10 @@ function scrubPeerEnv() {
   delete env.PI_SUBAGENT_CHILD;
   delete env.PI_SUBAGENT_NAME;
   delete env.PI_COMS_SPAWN_INSTANCE_ID;
+  // Never leak the spawning parent's model env vars into the peer's commit trailers or subagents (#1770).
+  delete env.PI_MODEL;
+  delete env.PI_PROVIDER;
+  delete env.PI_PRIMARY_MODEL;
   // Mark only the spawned child process as a supervised headless COMS peer so interactive-only
   // tools like ask_user stay disabled on the peer without touching the spawner's environment.
   env.PI_COMS_SUPERVISED_PEER = "1";
@@ -512,6 +535,8 @@ async function startPodmanPeer() {
     project,
     purpose,
     session,
+    ...(peerProvider ? { provider: peerProvider } : {}),
+    ...(peerModel ? { model: peerModel } : {}),
     parentSessionId: parentSessionId || undefined,
     pidashPort,
     pidashBridgeDir: pidashBridge?.bridgeDir,
@@ -853,6 +878,8 @@ async function startPodmanPeer() {
     cid: containerId.slice(0, 12),
     hostPid,
     imageTag,
+    provider: peerProvider || null,
+    model: peerModel || null,
     resources: podmanResources,
     workspacePath,
     pidashPort,
@@ -876,6 +903,8 @@ function startNativePeer() {
   const args = ["--mode", "rpc", "--coms", "--cname", cname, "--project", project];
   if (purpose) args.push("--purpose", purpose);
   if (session) args.push("--session", session);
+  if (peerProvider) args.push("--provider", peerProvider);
+  if (peerModel) args.push("--model", peerModel);
 
   // Provisional startup slot before child spawn completes so cross-process cap checks count it immediately.
   writeSupervisorStartupSlot();
@@ -982,7 +1011,13 @@ function startNativePeer() {
   child.once("spawn", () => {
     if (childExited) return;
     writeStateRecord(baseFields());
-    log.info("native_peer_started", { cname, supervisorPid: process.pid, childPid: child.pid });
+    log.info("native_peer_started", {
+      cname,
+      supervisorPid: process.pid,
+      childPid: child.pid,
+      provider: peerProvider || null,
+      model: peerModel || null,
+    });
   });
 
   child.stderr.on("data", (data) => {
