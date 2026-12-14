@@ -1213,9 +1213,32 @@ def _parse_file_delta(
 
     def _consume(stream: Any) -> None:
         nonlocal new_offset
-        stream.seek(start_offset)
         line_num = 0
         bytes_consumed = 0
+        if start_offset > 0:
+            stream.seek(start_offset - 1)
+            prev_byte = stream.read(1)
+            if prev_byte != b"\n":
+                # Resumed mid-line inside a previously skipped oversized record; drain until '\n'
+                # (within sync byte budget) so a trailing fragment is never parsed as a standalone record.
+                drain_limit = max_bytes if max_bytes is not None else _MAX_SANDBOX_SYNC_BYTES
+                hit_newline = False
+                while bytes_consumed < drain_limit:
+                    step = min(_DRAIN_CHUNK_BYTES, drain_limit - bytes_consumed)
+                    more = stream.readline(step)
+                    if not more:
+                        break
+                    new_offset += len(more)
+                    bytes_consumed += len(more)
+                    if more.endswith(b"\n"):
+                        hit_newline = True
+                        break
+                if not hit_newline and bytes_consumed >= drain_limit:
+                    if budget_hit_out is not None:
+                        budget_hit_out.append(True)
+                    return
+        else:
+            stream.seek(0)
         while True:
             remaining_budget: int | None = None
             if max_bytes is not None:

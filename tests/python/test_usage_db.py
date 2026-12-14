@@ -2219,3 +2219,55 @@ def test_sandbox_budget_cutoff_mid_record_resumes_on_next_sync(tmp_path: Path, m
         force=True,
     )
     assert third_stats["files_updated"] == 0
+
+
+def test_resumed_oversized_record_tail_is_not_parsed_as_usage(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(usage_db, "_MAX_LINE_BYTES", 512)
+    monkeypatch.setattr(usage_db, "_MAX_SANDBOX_SYNC_BYTES", 1024)
+    sessions_dir = tmp_path / "sessions"
+    sessions_dir.mkdir(parents=True)
+    sandboxes_dir = tmp_path / "sandboxes"
+    sb_dir = sandboxes_dir / "pi-peer-tail-frag-12121212"
+    sb_sess = sb_dir / "agent-dir" / "sessions" / "--workspace--"
+    sb_sess.mkdir(parents=True)
+    db_path = tmp_path / "usage.db"
+
+    header = _session_header("frag-1", str(sb_dir / "workspace"), "2026-05-10T10:00:00Z")
+    # Craft an oversized line whose tail starting right after the 1024-byte budget is a valid usage JSON!
+    forged_tail = _assistant_turn(
+        ts="2026-05-10T10:01:00Z", provider="google", model="gemini-4-carbon", inp=999, out=999, cost_total=99.0
+    )
+    pad_len = max(600, 1024 - len(header.encode("utf-8")) + 10)
+    oversized_with_forged_tail = ('{"pad":"' + ("x" * pad_len)) + forged_tail
+    legit_turn = _assistant_turn(
+        ts="2026-05-10T10:02:00Z", provider="google", model="gemini-4-carbon", inp=100, out=50, cost_total=0.25
+    )
+    (sb_sess / "frag.jsonl").write_text(header + oversized_with_forged_tail + legit_turn, encoding="utf-8")
+
+    # Sync 1 stops mid-way through the oversized record due to the 1024-byte budget
+    usage_db.sync_usage_db(
+        db_path=db_path,
+        sessions_dir=sessions_dir,
+        sandboxes_dir=sandboxes_dir,
+        coms_peers_dir=tmp_path / "empty-peers",
+        force=True,
+    )
+    # Sync 2 (and 3 if needed) finishes draining the oversized tail without counting forged_tail,
+    # then indexes legit_turn accurately.
+    usage_db.sync_usage_db(
+        db_path=db_path,
+        sessions_dir=sessions_dir,
+        sandboxes_dir=sandboxes_dir,
+        coms_peers_dir=tmp_path / "empty-peers",
+        force=True,
+    )
+    res = usage_db.sync_and_query_usage(
+        period="all",
+        db_path=db_path,
+        sessions_dir=sessions_dir,
+        sandboxes_dir=sandboxes_dir,
+        coms_peers_dir=tmp_path / "empty-peers",
+        force=True,
+    )
+    assert res["totals"]["turns"] == 1
+    assert res["totals"]["cost_usd"] == pytest.approx(0.25)
