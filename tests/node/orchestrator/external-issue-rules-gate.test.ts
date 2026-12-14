@@ -84,20 +84,27 @@ describe("normalizeExternalRepoSlug (#1776)", () => {
     );
   });
 
-  it("rejects shell expansions, traversal segments, and malformed slugs", () => {
+  it("rejects malformed repository slugs", () => {
     for (const bad of [
       "",
       "   ",
       "only-one-segment",
       "a/b/c",
+      "owner//repo",
+      "https://github.com/owner/repo/issues",
+    ]) {
+      assert.equal(normalizeExternalRepoSlug(bad), null, `expected null for ${JSON.stringify(bad)}`);
+    }
+  });
+
+  it("rejects shell expansions or traversal segments in repository slugs", () => {
+    for (const bad of [
       "$TARGET",
       "owner/$REPO",
       "../etc/passwd",
       "owner/..",
       "./repo",
-      "owner//repo",
       "owner/repo;rm -rf /",
-      "https://github.com/owner/repo/issues",
     ]) {
       assert.equal(normalizeExternalRepoSlug(bad), null, `expected null for ${JSON.stringify(bad)}`);
     }
@@ -105,14 +112,29 @@ describe("normalizeExternalRepoSlug (#1776)", () => {
 });
 
 describe("extractInspectedIssueRuleRepos (#1776)", () => {
-  it("extracts host-qualified repos from visible GET gh api contents checks", () => {
+  let isolatedGhConfigDir: string;
+  let savedGhConfigDir: string | undefined;
+
+  beforeEach(() => {
+    isolatedGhConfigDir = makeTempDir("ext-issue-extract-ghcfg-");
+    savedGhConfigDir = process.env.GH_CONFIG_DIR;
+    process.env.GH_CONFIG_DIR = isolatedGhConfigDir;
+  });
+
+  afterEach(() => {
+    if (savedGhConfigDir === undefined) delete process.env.GH_CONFIG_DIR;
+    else process.env.GH_CONFIG_DIR = savedGhConfigDir;
+    rmSync(isolatedGhConfigDir, { recursive: true, force: true });
+  });
+
+  it("extracts host-qualified repos from default-branch GET gh api contents checks", () => {
     assert.deepEqual(
       extractInspectedIssueRuleRepos("gh api repos/Other/Repo/contents/.github/ISSUE_TEMPLATE"),
       ["github.com/other/repo"],
     );
     assert.deepEqual(
       extractInspectedIssueRuleRepos(
-        "gh api -H 'Accept: application/vnd.github.raw+json' /repos/Other/Repo/contents/.github/ISSUE_TEMPLATE/bug_report.yml?ref=main",
+        "gh api -H 'Accept: application/vnd.github.raw+json' /repos/Other/Repo/contents/.github/ISSUE_TEMPLATE/bug_report.yml",
       ),
       ["github.com/other/repo"],
     );
@@ -150,6 +172,21 @@ describe("extractInspectedIssueRuleRepos (#1776)", () => {
     );
   });
 
+  it("extracts host-qualified repos from full absolute API URLs", () => {
+    assert.deepEqual(
+      extractInspectedIssueRuleRepos(
+        "gh api https://api.github.com/repos/other/repo/contents/.github/ISSUE_TEMPLATE",
+      ),
+      ["github.com/other/repo"],
+    );
+    assert.deepEqual(
+      extractInspectedIssueRuleRepos(
+        "gh api https://ghe.corp.com/api/v3/repos/other/repo/contents/CONTRIBUTING.md",
+      ),
+      ["ghe.corp.com/other/repo"],
+    );
+  });
+
   it("captures --hostname on gh api inspections", () => {
     assert.deepEqual(
       extractInspectedIssueRuleRepos(
@@ -168,47 +205,91 @@ describe("extractInspectedIssueRuleRepos (#1776)", () => {
     );
   });
 
-  it("rejects HEAD, --silent, stdout /dev/null redirects, and community/profile endpoints", () => {
+  it("rejects Contents API reads pinned to an explicit ref", () => {
     for (const cmd of [
-      "gh api -X HEAD repos/other/repo/contents/.github/ISSUE_TEMPLATE",
-      "gh api --method=HEAD repos/other/repo/contents/CONTRIBUTING.md",
-      "gh api --silent repos/other/repo/contents/.github/ISSUE_TEMPLATE",
-      "gh api repos/other/repo/contents/.github/ISSUE_TEMPLATE >/dev/null",
-      "gh api repos/other/repo/contents/.github/ISSUE_TEMPLATE 1> /dev/null",
-      "gh api repos/other/repo/contents/.github/ISSUE_TEMPLATE &>/dev/null",
-      "gh api repos/other/repo/community/profile",
-      "gh api repos/other/.github/contents",
+      "gh api repos/other/repo/contents/.github/ISSUE_TEMPLATE?ref=old-branch",
+      "gh api https://api.github.com/repos/other/repo/contents/CONTRIBUTING.md?ref=v1.0",
+      "gh api -X GET repos/other/repo/contents/CONTRIBUTING.md -f ref=old-branch",
+      "gh api -X GET repos/other/repo/contents/CONTRIBUTING.md -F ref=old-branch",
     ]) {
       assert.deepEqual(extractInspectedIssueRuleRepos(cmd), [], `expected empty for: ${cmd}`);
     }
   });
 
-  it("rejects conditional gh api branches that might not execute", () => {
+  it("rejects HEAD gh api calls", () => {
     assert.deepEqual(
-      extractInspectedIssueRuleRepos("false && gh api repos/other/repo/contents/.github/ISSUE_TEMPLATE"),
+      extractInspectedIssueRuleRepos("gh api -X HEAD repos/other/repo/contents/.github/ISSUE_TEMPLATE"),
       [],
     );
     assert.deepEqual(
-      extractInspectedIssueRuleRepos("true || gh api repos/other/repo/contents/CONTRIBUTING.md"),
+      extractInspectedIssueRuleRepos("gh api --method=HEAD repos/other/repo/contents/CONTRIBUTING.md"),
       [],
     );
   });
 
-  it("ignores unrelated endpoints, mutating gh api calls, traversal paths, and non-gh text", () => {
+  it("rejects --silent gh api calls", () => {
+    assert.deepEqual(
+      extractInspectedIssueRuleRepos("gh api --silent repos/other/repo/contents/.github/ISSUE_TEMPLATE"),
+      [],
+    );
+  });
+
+  it("rejects gh api calls whose stdout is redirected to /dev/null", () => {
     for (const cmd of [
-      "gh api repos/other/repo/issues",
-      "gh api repos/other/repo",
+      "gh api repos/other/repo/contents/.github/ISSUE_TEMPLATE >/dev/null",
+      "gh api repos/other/repo/contents/.github/ISSUE_TEMPLATE 1> /dev/null",
+      "gh api repos/other/repo/contents/.github/ISSUE_TEMPLATE &>/dev/null",
+    ]) {
+      assert.deepEqual(extractInspectedIssueRuleRepos(cmd), [], `expected empty for: ${cmd}`);
+    }
+  });
+
+  it("rejects community/profile or empty org root listings", () => {
+    assert.deepEqual(extractInspectedIssueRuleRepos("gh api repos/other/repo/community/profile"), []);
+    assert.deepEqual(extractInspectedIssueRuleRepos("gh api repos/other/.github/contents"), []);
+  });
+
+  it("rejects multi-command batches that could mask a failed inspection", () => {
+    for (const cmd of [
+      "gh api repos/a/b/contents/.github/ISSUE_TEMPLATE; gh api repos/c/d/contents/.github/ISSUE_TEMPLATE",
+      "gh api repos/other/repo/contents/.github/ISSUE_TEMPLATE || echo fallback",
+      "false && gh api repos/other/repo/contents/.github/ISSUE_TEMPLATE",
+    ]) {
+      assert.deepEqual(extractInspectedIssueRuleRepos(cmd), [], `expected empty for: ${cmd}`);
+    }
+  });
+
+  it("ignores mutating gh api calls", () => {
+    for (const cmd of [
       "gh api -X POST repos/other/repo/contents/.github/ISSUE_TEMPLATE",
       "gh api --method=PUT repos/other/repo/contents/CONTRIBUTING.md",
       "gh api repos/other/repo/contents/CONTRIBUTING.md -f message=hi",
       "gh api repos/other/repo/contents/CONTRIBUTING.md --input payload.json",
-      "gh api repos/other/repo/contents/.github/ISSUE_TEMPLATE/../../README.md",
-      "gh api repos/other/repo/contents/.github/ISSUE_TEMPLATE --help",
-      'echo "gh api repos/other/repo/contents/.github/ISSUE_TEMPLATE"',
-      "# gh api repos/other/repo/contents/.github/ISSUE_TEMPLATE",
     ]) {
       assert.deepEqual(extractInspectedIssueRuleRepos(cmd), [], `expected empty for: ${cmd}`);
     }
+  });
+
+  it("ignores unrelated endpoints or traversal paths", () => {
+    for (const cmd of [
+      "gh api repos/other/repo/issues",
+      "gh api repos/other/repo",
+      "gh api repos/other/repo/contents/.github/ISSUE_TEMPLATE/../../README.md",
+      "gh api repos/other/repo/contents/.github/ISSUE_TEMPLATE --help",
+    ]) {
+      assert.deepEqual(extractInspectedIssueRuleRepos(cmd), [], `expected empty for: ${cmd}`);
+    }
+  });
+
+  it("ignores gh api text inside echo arguments or shell comments", () => {
+    assert.deepEqual(
+      extractInspectedIssueRuleRepos('echo "gh api repos/other/repo/contents/.github/ISSUE_TEMPLATE"'),
+      [],
+    );
+    assert.deepEqual(
+      extractInspectedIssueRuleRepos("# gh api repos/other/repo/contents/.github/ISSUE_TEMPLATE"),
+      [],
+    );
   });
 });
 
@@ -216,7 +297,7 @@ describe("recordCompletedExternalIssueInspection (#1776)", () => {
   beforeEach(() => clearAllExternalIssueRuleInspections());
   afterEach(() => clearAllExternalIssueRuleInspections());
 
-  it("records repos when GET completes with non-empty output", () => {
+  it("records a single repo when GET completes with non-empty output", () => {
     const recorded = recordCompletedExternalIssueInspection({
       sessionId: "sess-ok",
       repos: ["github.com/other/repo"],
@@ -227,7 +308,7 @@ describe("recordCompletedExternalIssueInspection (#1776)", () => {
     assert.equal(hasExternalIssueRulesInspection("sess-ok", "other/repo"), true);
   });
 
-  it("records repos when GET fails specifically with GitHub HTTP 404 Not Found", () => {
+  it("records a single repo when GET fails specifically with GitHub HTTP 404 Not Found", () => {
     const recorded = recordCompletedExternalIssueInspection({
       sessionId: "sess-404",
       repos: ["github.com/other/repo"],
@@ -236,6 +317,18 @@ describe("recordCompletedExternalIssueInspection (#1776)", () => {
     });
     assert.deepEqual(recorded, ["github.com/other/repo"]);
     assert.equal(hasExternalIssueRulesInspection("sess-404", "other/repo"), true);
+  });
+
+  it("rejects multi-repo batches so one result never credits multiple targets", () => {
+    const recorded = recordCompletedExternalIssueInspection({
+      sessionId: "sess-batch",
+      repos: ["github.com/alpha/one", "github.com/beta/two"],
+      isError: false,
+      outputText: '[{"name":"bug.yml"}]',
+    });
+    assert.deepEqual(recorded, []);
+    assert.equal(hasExternalIssueRulesInspection("sess-batch", "alpha/one"), false);
+    assert.equal(hasExternalIssueRulesInspection("sess-batch", "beta/two"), false);
   });
 
   it("does not record when output is empty or execution fails with auth, rate-limit, or network errors", () => {
@@ -260,15 +353,18 @@ describe("recordCompletedExternalIssueInspection (#1776)", () => {
   });
 });
 
-describe("checkExternalIssueRulesGate & evaluateBashPolicy (#1776)", () => {
+describe("checkExternalIssueRulesGate (#1776)", () => {
   let repoDir: string;
   let otherDir: string;
   let gheDir: string;
   let forkDir: string;
+  let nonOriginRemoteDir: string;
   let noOriginDir: string;
   let globalDir: string;
+  let ghConfigDir: string;
   let savedGhRepo: string | undefined;
   let savedGhHost: string | undefined;
+  let savedGhConfigDir: string | undefined;
   let savedRoutingEnv: string | undefined;
   let savedSubagentEnv: string | undefined;
 
@@ -278,12 +374,16 @@ describe("checkExternalIssueRulesGate & evaluateBashPolicy (#1776)", () => {
     otherDir = makeTempDir("ext-issue-other-");
     gheDir = makeTempDir("ext-issue-ghe-");
     forkDir = makeTempDir("ext-issue-fork-");
+    nonOriginRemoteDir = makeTempDir("ext-issue-nonorigin-");
     noOriginDir = makeTempDir("ext-issue-noorigin-");
     globalDir = makeTempDir("ext-issue-global-");
+    ghConfigDir = join(globalDir, "gh-config");
+    mkdirSync(ghConfigDir, { recursive: true });
 
     initRepoWithOrigin(repoDir, "https://github.com/myk-org/pi-config.git");
     initRepoWithOrigin(otherDir, "git@github.com:other/repo.git");
     initRepoWithOrigin(gheDir, "https://ghe.corp.com/myk-org/pi-config.git");
+
     initRepoWithOrigin(forkDir, "https://github.com/user-fork/pi-config.git");
     execFileSync(
       "git",
@@ -295,17 +395,27 @@ describe("checkExternalIssueRulesGate & evaluateBashPolicy (#1776)", () => {
       ["-C", forkDir, "config", "remote.upstream.gh-resolved", "base"],
       { env: isolatedGitEnv() },
     );
+
+    initRepoWithOrigin(nonOriginRemoteDir);
+    execFileSync(
+      "git",
+      ["-C", nonOriginRemoteDir, "remote", "add", "github", "https://github.com/external-org/tool.git"],
+      { env: isolatedGitEnv() },
+    );
+
     initRepoWithOrigin(noOriginDir);
 
     mkdirSync(join(repoDir, ".pi"), { recursive: true });
     setGlobalSettingsPath(join(globalDir, "pi-config-settings.json"));
     savedGhRepo = process.env.GH_REPO;
     savedGhHost = process.env.GH_HOST;
+    savedGhConfigDir = process.env.GH_CONFIG_DIR;
     savedRoutingEnv = process.env.PI_ENFORCE_AGENT_ROUTING;
     savedSubagentEnv = process.env.PI_SUBAGENT_CHILD;
     delete process.env.GH_REPO;
     delete process.env.GH_HOST;
     delete process.env.PI_SUBAGENT_CHILD;
+    process.env.GH_CONFIG_DIR = ghConfigDir;
     process.env.PI_ENFORCE_AGENT_ROUTING = "off";
     clearSettingsCache();
   });
@@ -317,6 +427,8 @@ describe("checkExternalIssueRulesGate & evaluateBashPolicy (#1776)", () => {
     else process.env.GH_REPO = savedGhRepo;
     if (savedGhHost === undefined) delete process.env.GH_HOST;
     else process.env.GH_HOST = savedGhHost;
+    if (savedGhConfigDir === undefined) delete process.env.GH_CONFIG_DIR;
+    else process.env.GH_CONFIG_DIR = savedGhConfigDir;
     if (savedRoutingEnv === undefined) delete process.env.PI_ENFORCE_AGENT_ROUTING;
     else process.env.PI_ENFORCE_AGENT_ROUTING = savedRoutingEnv;
     if (savedSubagentEnv === undefined) delete process.env.PI_SUBAGENT_CHILD;
@@ -326,6 +438,7 @@ describe("checkExternalIssueRulesGate & evaluateBashPolicy (#1776)", () => {
     rmSync(otherDir, { recursive: true, force: true });
     rmSync(gheDir, { recursive: true, force: true });
     rmSync(forkDir, { recursive: true, force: true });
+    rmSync(nonOriginRemoteDir, { recursive: true, force: true });
     rmSync(noOriginDir, { recursive: true, force: true });
     rmSync(globalDir, { recursive: true, force: true });
   });
@@ -388,8 +501,7 @@ describe("checkExternalIssueRulesGate & evaluateBashPolicy (#1776)", () => {
     assert.ok(decision && "block" in decision);
   });
 
-  it("separates github.com and enterprise hosts for identical owner/repo slugs", () => {
-    // Inspecting github.com/myk-org/pi-config must not unlock ghe.corp.com/myk-org/pi-config.
+  it("separates github.com from enterprise hosts for identical owner/repo slugs", () => {
     recordExternalIssueRulesInspection("sess-host", "github.com/myk-org/pi-config");
     const crossHostBlock = checkExternalIssueRulesGate(
       'gh issue create -R ghe.corp.com/myk-org/pi-config --title "Bug" --body "Details"',
@@ -398,7 +510,6 @@ describe("checkExternalIssueRulesGate & evaluateBashPolicy (#1776)", () => {
     );
     assert.ok(crossHostBlock && "block" in crossHostBlock);
 
-    // Same owner/repo on a different host than origin is treated as external.
     const originHostMismatch = checkExternalIssueRulesGate(
       'gh issue create -R github.com/myk-org/pi-config --title "Bug" --body "Details"',
       gheDir,
@@ -406,7 +517,6 @@ describe("checkExternalIssueRulesGate & evaluateBashPolicy (#1776)", () => {
     );
     assert.ok(originHostMismatch && "block" in originHostMismatch);
 
-    // Inspecting the exact enterprise host unlocks it.
     recordExternalIssueRulesInspection("sess-host", "ghe.corp.com/myk-org/pi-config");
     const crossHostAllow = checkExternalIssueRulesGate(
       'gh issue create -R ghe.corp.com/myk-org/pi-config --title "Bug" --body "Details"',
@@ -414,6 +524,23 @@ describe("checkExternalIssueRulesGate & evaluateBashPolicy (#1776)", () => {
       { sessionId: "sess-host" },
     );
     assert.equal(crossHostAllow, undefined);
+  });
+
+  it("respects an enterprise default host configured in gh hosts.yml for relative REST posts", () => {
+    writeFileSync(
+      join(ghConfigDir, "hosts.yml"),
+      "ghe.corp.com:\n    user: octocat\n    git_protocol: https\n",
+      "utf8",
+    );
+    const decision = checkExternalIssueRulesGate(
+      'gh api repos/myk-org/pi-config/issues -f title="Bug" -f body="Details"',
+      repoDir,
+      { sessionId: "sess-ghe-default" },
+    );
+    assert.ok(decision && "block" in decision);
+    if (decision && "block" in decision) {
+      assert.match(decision.reason, /ghe\.corp\.com\/myk-org\/pi-config/);
+    }
   });
 
   it("blocks chained inspect plus create in one command", async () => {
@@ -437,7 +564,7 @@ describe("checkExternalIssueRulesGate & evaluateBashPolicy (#1776)", () => {
     assert.ok(decision && "block" in decision);
   });
 
-  it("blocks REST gh api repos/<owner>/<repo>/issues POST targeting an external repo", () => {
+  it("blocks relative REST gh api repos/<owner>/<repo>/issues POST targeting an external repo", () => {
     for (const cmd of [
       'gh api repos/other/repo/issues -f title="Bug" -f body="Details"',
       'gh api -X POST repos/other/repo/issues --input issue.json',
@@ -446,12 +573,20 @@ describe("checkExternalIssueRulesGate & evaluateBashPolicy (#1776)", () => {
       const decision = checkExternalIssueRulesGate(cmd, repoDir, { sessionId: "sess-rest" });
       assert.ok(decision && "block" in decision, `expected block for: ${cmd}`);
     }
-
-    // Read-only GET on issues endpoint stays allowed.
     assert.equal(
       checkExternalIssueRulesGate("gh api repos/other/repo/issues", repoDir, { sessionId: "sess-rest" }),
       undefined,
     );
+  });
+
+  it("blocks full absolute API URL POST calls targeting an external repo", () => {
+    for (const cmd of [
+      'gh api https://api.github.com/repos/other/repo/issues -f title="Bug" -f body="Details"',
+      'gh api -X POST https://ghe.corp.com/api/v3/repos/myk-org/pi-config/issues -f title="Bug"',
+    ]) {
+      const decision = checkExternalIssueRulesGate(cmd, repoDir, { sessionId: "sess-abs-api" });
+      assert.ok(decision && "block" in decision, `expected block for: ${cmd}`);
+    }
   });
 
   it("blocks implicit gh issue create when gh repo set-default points outside origin", () => {
@@ -472,6 +607,18 @@ describe("checkExternalIssueRulesGate & evaluateBashPolicy (#1776)", () => {
       }),
       undefined,
     );
+  });
+
+  it("blocks implicit gh issue create in a checkout with only a non-origin GitHub remote", () => {
+    const decision = checkExternalIssueRulesGate(
+      'gh issue create --title "Bug" --body "Details"',
+      nonOriginRemoteDir,
+      { sessionId: "sess-nonorigin" },
+    );
+    assert.ok(decision && "block" in decision);
+    if (decision && "block" in decision) {
+      assert.match(decision.reason, /external-org\/tool/);
+    }
   });
 
   it("allows same-repo gh issue create variants", async () => {
@@ -511,13 +658,22 @@ describe("checkExternalIssueRulesGate & evaluateBashPolicy (#1776)", () => {
     }
   });
 
-  it("extracts external targets across exported GH_REPO, inline env, chained commands, and nested shells", () => {
+  it("extracts external targets from exported or inline GH_REPO overrides", () => {
     for (const cmd of [
       'GH_REPO=other/repo gh issue create --title "t" --body "b"',
       'env GH_REPO=Other/Repo gh issue create --title "t" --body "b"',
       'export GH_REPO=other/repo && gh issue create --title "t" --body "b"',
       'GH_REPO=other/repo; export GH_REPO; gh issue create --title "t" --body "b"',
       'set -a; GH_REPO=other/repo; gh issue create --title "t" --body "b"',
+    ]) {
+      const targets = extractExternalIssueCreateTargets(cmd, repoDir);
+      assert.equal(targets.length, 1, cmd);
+      assert.equal(targets[0]!.target, "github.com/other/repo", cmd);
+    }
+  });
+
+  it("extracts external targets inside chained commands or nested shells", () => {
+    for (const cmd of [
       'echo hi && gh issue create -R other/repo --title "t" --body "b"',
       'bash -c \'gh issue create -R other/repo --title "t" --body "b"\'',
       'url=$(gh issue create -R other/repo --title "t" --body "b")',
@@ -554,13 +710,16 @@ describe("checkExternalIssueRulesGate & evaluateBashPolicy (#1776)", () => {
     assert.ok(quotedRedirectChar && "block" in quotedRedirectChar);
   });
 
-  it("treats explicit -R as external when checkout has no origin remote while keeping implicit allowed", () => {
+  it("allows implicit gh issue create in a repo with zero remotes", () => {
     assert.equal(
       checkExternalIssueRulesGate('gh issue create --title "t" --body "b"', noOriginDir, {
         sessionId: "sess-noorigin",
       }),
       undefined,
     );
+  });
+
+  it("blocks explicit -R in a repo with zero remotes", () => {
     const ext = checkExternalIssueRulesGate(
       'gh issue create -R other/repo --title "t" --body "b"',
       noOriginDir,
@@ -584,34 +743,59 @@ describe("checkExternalIssueRulesGate & evaluateBashPolicy (#1776)", () => {
     }
   });
 
-  it("prevents conditional branches, subshells, pipelines, and trailing cd from spoofing origin or clearing GH_REPO", () => {
-    for (const cmd of [
+  it("prevents trailing cd from spoofing same-repo origin matching", () => {
+    const decision = checkExternalIssueRulesGate(
       `gh issue create -R other/repo --title "t" --body "b" && cd "${otherDir}"`,
+      repoDir,
+      { sessionId: "sess-cd-spoof" },
+    );
+    assert.ok(decision && "block" in decision);
+  });
+
+  it("prevents skipped conditional or subshell cd from granting a same-repo exemption", () => {
+    for (const cmd of [
       `false && cd "${otherDir}"; gh issue create -R other/repo --title "t" --body "b"`,
       `(cd "${otherDir}"); gh issue create -R other/repo --title "t" --body "b"`,
       `cd "${otherDir}" | gh issue create -R other/repo --title "t" --body "b"`,
-      'export GH_REPO=other/repo; false && unset GH_REPO; gh issue create --title "t" --body "b"',
-      'export GH_REPO=other/repo; (unset GH_REPO); gh issue create --title "t" --body "b"',
     ]) {
-      const decision = checkExternalIssueRulesGate(cmd, repoDir, { sessionId: "sess-branch" });
+      const decision = checkExternalIssueRulesGate(cmd, repoDir, { sessionId: "sess-branch-cd" });
       assert.ok(decision && "block" in decision, `expected block for: ${cmd}`);
     }
   });
 
-  it("tracks pushd, popd, wrapped cd, and env --chdir for effective checkout resolution", () => {
+  it("prevents skipped conditional or subshell unset from clearing GH_REPO", () => {
+    for (const cmd of [
+      'export GH_REPO=other/repo; false && unset GH_REPO; gh issue create --title "t" --body "b"',
+      'export GH_REPO=other/repo; (unset GH_REPO); gh issue create --title "t" --body "b"',
+    ]) {
+      const decision = checkExternalIssueRulesGate(cmd, repoDir, { sessionId: "sess-branch-unset" });
+      assert.ok(decision && "block" in decision, `expected block for: ${cmd}`);
+    }
+  });
+
+  it("tracks pushd or popd directory stack changes accurately", () => {
     assert.equal(
       checkExternalIssueRulesGate(
         `pushd "${otherDir}" && gh issue create -R other/repo --title "t" --body "b"`,
         repoDir,
-        { sessionId: "sess-dir" },
+        { sessionId: "sess-pushd" },
       ),
       undefined,
     );
+    const afterPopd = checkExternalIssueRulesGate(
+      `pushd "${otherDir}"; popd; gh issue create -R other/repo --title "t" --body "b"`,
+      repoDir,
+      { sessionId: "sess-pushd" },
+    );
+    assert.ok(afterPopd && "block" in afterPopd);
+  });
+
+  it("tracks wrapped command cd or env --chdir directory changes", () => {
     assert.equal(
       checkExternalIssueRulesGate(
         `command cd "${otherDir}" && gh issue create -R other/repo --title "t" --body "b"`,
         repoDir,
-        { sessionId: "sess-dir" },
+        { sessionId: "sess-wrapdir" },
       ),
       undefined,
     );
@@ -619,35 +803,31 @@ describe("checkExternalIssueRulesGate & evaluateBashPolicy (#1776)", () => {
       checkExternalIssueRulesGate(
         `env --chdir="${otherDir}" gh issue create -R other/repo --title "t" --body "b"`,
         repoDir,
-        { sessionId: "sess-dir" },
+        { sessionId: "sess-wrapdir" },
       ),
       undefined,
     );
-    const afterPopd = checkExternalIssueRulesGate(
-      `pushd "${otherDir}"; popd; gh issue create -R other/repo --title "t" --body "b"`,
-      repoDir,
-      { sessionId: "sess-dir" },
-    );
-    assert.ok(afterPopd && "block" in afterPopd);
   });
 
-  it("evaluates command substitutions against in-order directory and export state", () => {
-    const exportedBeforeSubst = checkExternalIssueRulesGate(
+  it("propagates earlier export GH_REPO into command substitutions", () => {
+    const decision = checkExternalIssueRulesGate(
       'export GH_REPO=other/repo && url="$(gh issue create --title "t" --body "b")"',
       repoDir,
-      { sessionId: "sess-subst" },
+      { sessionId: "sess-subst-env" },
     );
-    assert.ok(exportedBeforeSubst && "block" in exportedBeforeSubst);
-
-    const cdBeforeSubst = checkExternalIssueRulesGate(
-      `cd "${otherDir}" && url="$(gh issue create -R other/repo --title "t" --body "b")"`,
-      repoDir,
-      { sessionId: "sess-subst" },
-    );
-    assert.equal(cdBeforeSubst, undefined);
+    assert.ok(decision && "block" in decision);
   });
 
-  it("fails closed when sessionId is null or blank so ID-less contexts never share state", () => {
+  it("propagates earlier cd into command substitutions", () => {
+    const decision = checkExternalIssueRulesGate(
+      `cd "${otherDir}" && url="$(gh issue create -R other/repo --title "t" --body "b")"`,
+      repoDir,
+      { sessionId: "sess-subst-cd" },
+    );
+    assert.equal(decision, undefined);
+  });
+
+  it("fails closed when sessionId is null or blank", () => {
     assert.equal(recordExternalIssueRulesInspection(null, "other/repo"), false);
     assert.equal(recordExternalIssueRulesInspection("", "other/repo"), false);
     assert.equal(recordExternalIssueRulesInspection("   ", "other/repo"), false);
@@ -664,7 +844,7 @@ describe("checkExternalIssueRulesGate & evaluateBashPolicy (#1776)", () => {
     assert.equal(hasExternalIssueRulesInspection("sess-a", "other/repo"), false);
   });
 
-  it("evicts oldest session buckets past MAX_SESSION_BUCKETS and logs eviction", () => {
+  it("evicts oldest session buckets past MAX_SESSION_BUCKETS", () => {
     const tmpHome = makeTempDir("ext-issue-log-evict-");
     const prevHome = process.env.HOME;
     const prevLog = process.env.PI_LOG_ENFORCEMENT;
@@ -698,8 +878,8 @@ describe("checkExternalIssueRulesGate & evaluateBashPolicy (#1776)", () => {
     }
   });
 
-  it("logs external_issue_rules_blocked for both not-inspected and invalid targets", () => {
-    const tmpHome = makeTempDir("ext-issue-log-block-");
+  it("logs external_issue_rules_blocked on uninspected external targets", () => {
+    const tmpHome = makeTempDir("ext-issue-log-block-uninspected-");
     const prevHome = process.env.HOME;
     const prevLog = process.env.PI_LOG_ENFORCEMENT;
     const prevGlobalSid = (globalThis as any).__piConfigSessionId;
@@ -708,12 +888,9 @@ describe("checkExternalIssueRulesGate & evaluateBashPolicy (#1776)", () => {
       process.env.PI_LOG_ENFORCEMENT = "info";
       clearLogLevelCache();
       setLogLevelPin("enforcement", "info");
-      setGlobalSessionId("ext-issue-block-test");
+      setGlobalSessionId("ext-issue-block-uninspected");
 
       checkExternalIssueRulesGate('gh issue create -R other/repo --title "t" --body "b"', repoDir, {
-        sessionId: "sess-log-1",
-      });
-      checkExternalIssueRulesGate('gh issue create -R "$BAD" --title "t" --body "b"', repoDir, {
         sessionId: "sess-log-1",
       });
 
@@ -721,6 +898,37 @@ describe("checkExternalIssueRulesGate & evaluateBashPolicy (#1776)", () => {
       assert.ok(logPath);
       const body = readFileSync(logPath, "utf8");
       assert.match(body, /external_issue_rules_blocked.*not_inspected_in_session/);
+    } finally {
+      setLogLevelPin("enforcement", null);
+      clearLogLevelCache();
+      if (prevHome === undefined) delete process.env.HOME;
+      else process.env.HOME = prevHome;
+      if (prevLog === undefined) delete process.env.PI_LOG_ENFORCEMENT;
+      else process.env.PI_LOG_ENFORCEMENT = prevLog;
+      (globalThis as any).__piConfigSessionId = prevGlobalSid;
+      rmSync(tmpHome, { recursive: true, force: true });
+    }
+  });
+
+  it("logs external_issue_rules_blocked on invalid external targets", () => {
+    const tmpHome = makeTempDir("ext-issue-log-block-invalid-");
+    const prevHome = process.env.HOME;
+    const prevLog = process.env.PI_LOG_ENFORCEMENT;
+    const prevGlobalSid = (globalThis as any).__piConfigSessionId;
+    try {
+      process.env.HOME = tmpHome;
+      process.env.PI_LOG_ENFORCEMENT = "info";
+      clearLogLevelCache();
+      setLogLevelPin("enforcement", "info");
+      setGlobalSessionId("ext-issue-block-invalid");
+
+      checkExternalIssueRulesGate('gh issue create -R "$BAD" --title "t" --body "b"', repoDir, {
+        sessionId: "sess-log-2",
+      });
+
+      const logPath = getPiLogPath("enforcement");
+      assert.ok(logPath);
+      const body = readFileSync(logPath, "utf8");
       assert.match(body, /external_issue_rules_blocked.*invalid_or_dynamic_target/);
     } finally {
       setLogLevelPin("enforcement", null);
@@ -738,6 +946,8 @@ describe("checkExternalIssueRulesGate & evaluateBashPolicy (#1776)", () => {
 describe("registerEnforcement tool_result inspection lifecycle (#1776)", () => {
   let repoDir: string;
   let globalDir: string;
+  let ghConfigDir: string;
+  let savedGhConfigDir: string | undefined;
   let savedRoutingEnv: string | undefined;
   let savedSubagentEnv: string | undefined;
 
@@ -745,11 +955,15 @@ describe("registerEnforcement tool_result inspection lifecycle (#1776)", () => {
     clearAllExternalIssueRuleInspections();
     repoDir = makeTempDir("ext-issue-wire-");
     globalDir = makeTempDir("ext-issue-wire-global-");
+    ghConfigDir = join(globalDir, "gh-config");
+    mkdirSync(ghConfigDir, { recursive: true });
     initRepoWithOrigin(repoDir, "https://github.com/myk-org/pi-config.git");
     mkdirSync(join(repoDir, ".pi"), { recursive: true });
     setGlobalSettingsPath(join(globalDir, "pi-config-settings.json"));
+    savedGhConfigDir = process.env.GH_CONFIG_DIR;
     savedRoutingEnv = process.env.PI_ENFORCE_AGENT_ROUTING;
     savedSubagentEnv = process.env.PI_SUBAGENT_CHILD;
+    process.env.GH_CONFIG_DIR = ghConfigDir;
     process.env.PI_ENFORCE_AGENT_ROUTING = "off";
     delete process.env.PI_SUBAGENT_CHILD;
     clearSettingsCache();
@@ -758,6 +972,8 @@ describe("registerEnforcement tool_result inspection lifecycle (#1776)", () => {
   afterEach(() => {
     clearAllExternalIssueRuleInspections();
     setGlobalSettingsPath(null);
+    if (savedGhConfigDir === undefined) delete process.env.GH_CONFIG_DIR;
+    else process.env.GH_CONFIG_DIR = savedGhConfigDir;
     if (savedRoutingEnv === undefined) delete process.env.PI_ENFORCE_AGENT_ROUTING;
     else process.env.PI_ENFORCE_AGENT_ROUTING = savedRoutingEnv;
     if (savedSubagentEnv === undefined) delete process.env.PI_SUBAGENT_CHILD;
@@ -826,7 +1042,7 @@ describe("registerEnforcement tool_result inspection lifecycle (#1776)", () => {
     assert.equal(hasExternalIssueRulesInspection("sess-wire-2", "other/repo"), false);
   });
 
-  it("records the inspection in tool_result for subagent children on 200 or 404 responses", async () => {
+  it("records the inspection in tool_result for subagent children on 404 responses", async () => {
     process.env.PI_SUBAGENT_CHILD = "1";
     const { toolCallHandlers, toolResultHandlers } = createEnforcementHarness();
     const ctx = { cwd: repoDir, hasUI: false, sessionManager: { getSessionId: () => "sess-wire-3" } };
@@ -903,8 +1119,8 @@ describe("registerEnforcement tool_result inspection lifecycle (#1776)", () => {
   });
 });
 
-describe("agents/github-expert.md and rules/05-issue-first-workflow.md contracts (#1776)", () => {
-  it("documents pre-flight inspection, per-file-type org fallback, template precedence, untrusted data, fail closed, and verified labels", () => {
+describe("agents/github-expert.md contract (#1776)", () => {
+  it("mandates pre-flight target-repo template inspection in agents/github-expert.md", () => {
     const agentPath = resolve(import.meta.dirname, "../../../agents/github-expert.md");
     const content = readFileSync(agentPath, "utf8");
 
