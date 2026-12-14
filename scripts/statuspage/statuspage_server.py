@@ -44,6 +44,7 @@ import subprocess
 import sys
 import threading
 import time
+import uuid
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -944,6 +945,7 @@ class AutoRefreshManager:
         self._running: bool = False
         self._last_run_at: str = ""
         self._last_error: str = ""
+        self._instance_id: str = uuid.uuid4().hex
         self._version: int = 0
         self._anchor_mono: float = now_mono
         if interval > 0:
@@ -963,6 +965,7 @@ class AutoRefreshManager:
                 "last_run_at": self._last_run_at,
                 "next_run_at": self._next_run_at,
                 "last_error": self._last_error,
+                "instance_id": self._instance_id,
                 "version": self._version,
             }
 

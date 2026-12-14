@@ -355,6 +355,7 @@ def test_auto_refresh_repos_endpoint_reports_metadata(
         meta = repos_body["auto_refresh"]
         assert meta["enabled"] is True
         assert meta["interval_minutes"] == 8
+        assert isinstance(meta["instance_id"], str) and len(meta["instance_id"]) > 0
         assert isinstance(meta["version"], int)
     finally:
         stop_event.set()

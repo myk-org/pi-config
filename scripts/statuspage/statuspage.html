@@ -1685,7 +1685,9 @@ async function fetchStatus(force) {
 }
 
 let lastAutoRefreshRunAt = "";
+let lastAutoRefreshInstanceId = "";
 let lastAutoRefreshVersion = -1;
+const retiredAutoRefreshInstances = new Set();
 let autoRefreshSeenState = false;
 function renderAutoRefreshStatus(info) {
   const el = document.getElementById("auto-refresh-status");
@@ -1693,6 +1695,23 @@ function renderAutoRefreshStatus(info) {
   if (!info || typeof info !== "object") {
     el.style.display = "none";
     return;
+  }
+  const incomingInstanceId = typeof info.instance_id === "string" ? info.instance_id.trim() : "";
+  if (incomingInstanceId) {
+    if (retiredAutoRefreshInstances.has(incomingInstanceId)) {
+      return;
+    }
+    if (lastAutoRefreshInstanceId && incomingInstanceId !== lastAutoRefreshInstanceId) {
+      retiredAutoRefreshInstances.add(lastAutoRefreshInstanceId);
+      if (retiredAutoRefreshInstances.size > 32) {
+        const oldest = retiredAutoRefreshInstances.values().next().value;
+        if (oldest !== undefined) retiredAutoRefreshInstances.delete(oldest);
+      }
+      lastAutoRefreshInstanceId = incomingInstanceId;
+      lastAutoRefreshVersion = -1;
+    } else if (!lastAutoRefreshInstanceId) {
+      lastAutoRefreshInstanceId = incomingInstanceId;
+    }
   }
   const incomingVersion = typeof info.version === "number" && Number.isFinite(info.version) ? info.version : null;
   if (incomingVersion !== null && incomingVersion < lastAutoRefreshVersion) {

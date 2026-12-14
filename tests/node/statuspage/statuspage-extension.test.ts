@@ -970,4 +970,142 @@ describe("extensions/statuspage", () => {
     assert.equal(usageFetches, beforeTick + 1);
     dom.window.close();
   });
+
+  it("resets auto-refresh version tracking after a daemon restart (new instance_id) and ignores late snapshots from the old instance", async () => {
+    const _require = createRequire(import.meta.url);
+    const { JSDOM } = _require("jsdom") as {
+      JSDOM: new (
+        html: string,
+        options?: { url?: string; runScripts?: string; beforeParse?: (window: Record<string, unknown>) => void },
+      ) => { window: any };
+    };
+    const htmlPath = path.resolve(import.meta.dirname, "../../../scripts/statuspage/statuspage.html");
+    const initialData = {
+      generated_at: "2026-12-14T12:00:00Z",
+      repo: "acme/demo",
+      prs: [],
+      no_pr: [],
+      scratch: [],
+      merged: [],
+      coms_peers: [],
+      running_agents: [],
+      open_issues: [],
+      stage: null,
+      attention: [],
+      summary: { open: 0, qodo_approved: 0, failing_check: 0, ready_for_user: 0 },
+    };
+    const html = fs
+      .readFileSync(htmlPath, "utf8")
+      .replace("__TITLE__", "acme/demo — PR status")
+      .replace("__FAVICON__", "")
+      .replace("__SHARED_THEME_CSS__", "")
+      .replace("__HEADING__", "acme/demo PR status")
+      .replace("__META__", "")
+      .replace("__DATA__", JSON.stringify(initialData).replace(/<\//g, "<\\/"))
+      .replace("__PODMAN_BUILD__", "")
+      .replace("__STAGE__", "")
+      .replace("__ATTENTION__", "")
+      .replace("__CARDS__", "")
+      .replace("__NO_PR__", "")
+      .replace("__RUNNING_AGENTS__", "")
+      .replace("__COMS_PEERS__", "")
+      .replace("__OPEN_ISSUES__", "")
+      .replace("__MERGED__", "");
+
+    let onAutoRefresh: ((ev: { data: string }) => void) | null = null;
+    const dom = new JSDOM(html, {
+      url: "http://127.0.0.1:47145/",
+      runScripts: "dangerously",
+      beforeParse(window: Record<string, unknown>) {
+        window.EventSource = class MockEventSource {
+          readyState = 1;
+          addEventListener(type: string, fn: (ev: { data: string }) => void) {
+            if (type === "auto_refresh") onAutoRefresh = fn;
+          }
+          close() {}
+        };
+        (window.EventSource as any).CLOSED = 2;
+        window.setInterval = () => 0;
+        window.fetch = async (rawUrl: string) => {
+          const clean = String(rawUrl).split("?")[0];
+          if (clean === "/repos.json") {
+            return {
+              ok: true,
+              status: 200,
+              json: async () => ({
+                multi: false,
+                hub: false,
+                repos: [],
+                auto_refresh: {
+                  enabled: true,
+                  interval_minutes: 10,
+                  running: false,
+                  last_run_at: "",
+                  next_run_at: "2026-12-14T12:10:00+00:00",
+                  last_error: "",
+                  instance_id: "daemon-boot-1",
+                  version: 42,
+                },
+              }),
+            };
+          }
+          return { ok: false, status: 404, json: async () => ({}) };
+        };
+      },
+    });
+
+    await new Promise((r) => setTimeout(r, 40));
+    const chip = dom.window.document.getElementById("auto-refresh-status");
+    assert.ok(chip);
+    assert.equal(chip.textContent, "Auto: 10m");
+
+    const pushSse = onAutoRefresh as ((ev: { data: string }) => void) | null;
+    assert.ok(pushSse);
+
+    // Daemon restarts with a new instance_id and version 0 (auto-refresh disabled)
+    pushSse({
+      data: JSON.stringify({
+        enabled: false,
+        interval_minutes: 0,
+        running: false,
+        last_run_at: "",
+        next_run_at: "",
+        last_error: "",
+        instance_id: "daemon-boot-2",
+        version: 0,
+      }),
+    });
+    assert.equal(chip.textContent, "Auto: off");
+
+    // Late snapshot from the retired pre-restart daemon must not overwrite the new daemon's state
+    pushSse({
+      data: JSON.stringify({
+        enabled: true,
+        interval_minutes: 10,
+        running: false,
+        last_run_at: "",
+        next_run_at: "2026-12-14T12:10:00+00:00",
+        last_error: "",
+        instance_id: "daemon-boot-1",
+        version: 43,
+      }),
+    });
+    assert.equal(chip.textContent, "Auto: off");
+
+    // Subsequent update on the new daemon applies cleanly
+    pushSse({
+      data: JSON.stringify({
+        enabled: true,
+        interval_minutes: 5,
+        running: false,
+        last_run_at: "",
+        next_run_at: "2026-12-14T12:15:00+00:00",
+        last_error: "",
+        instance_id: "daemon-boot-2",
+        version: 1,
+      }),
+    });
+    assert.equal(chip.textContent, "Auto: 5m");
+    dom.window.close();
+  });
 });
