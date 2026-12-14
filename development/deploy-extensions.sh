@@ -127,16 +127,20 @@ parent_shell_pid = int(sys.argv[6])
 
 
 def norm_lock_path(p):
-    # Resolve parent directory symlinks (e.g. macOS /var -> /private/var or
-    # symlinked $HOME) WITHOUT dereferencing a symlink at the lockfile leaf,
+    # Match Path(p).resolve() (resolves directory symlinks BEFORE collapsing
+    # '..') while refusing to dereference a symlink at the lockfile leaf itself,
     # staying consistent with read_host_lock() and extensions/statuspage.
-    abs_p = os.path.abspath(p)
-    return os.path.join(os.path.realpath(os.path.dirname(abs_p)), os.path.basename(abs_p))
+    if os.path.islink(p):
+        return None
+    return os.path.realpath(p)
 
 
 my_uid = os.getuid()
 use_proc = Path("/proc").is_dir() and os.environ.get("PI_DEPLOY_FORCE_PS_FALLBACK") != "1"
-host_locks = {host_lockfile, resolved_host_lockfile, norm_lock_path(host_lockfile)}
+_norm_host_lock = norm_lock_path(host_lockfile)
+host_locks = {host_lockfile, resolved_host_lockfile}
+if _norm_host_lock is not None:
+    host_locks.add(_norm_host_lock)
 skip_pids = {os.getpid(), os.getppid(), parent_shell_pid}
 
 PY_EXE = re.compile(r"(^|/)python(\d+(\.\d+)*)?$")
@@ -246,9 +250,11 @@ def owns_host_lockfile(pid, proc_home, proc_cwd, lockfile_val):
     # or relative to the process's cwd.
     if lockfile_val and not lockfile_val.startswith("~"):
         if os.path.isabs(lockfile_val):
-            return lockfile_val in host_locks or norm_lock_path(lockfile_val) in host_locks
+            cand = norm_lock_path(lockfile_val)
+            return cand is not None and (lockfile_val in host_locks or cand in host_locks)
         if proc_cwd:
-            return norm_lock_path(os.path.join(proc_cwd, lockfile_val)) in host_locks
+            cand = norm_lock_path(os.path.join(proc_cwd, lockfile_val))
+            return cand is not None and cand in host_locks
         return False
     if lockfile_val.startswith("~") and lockfile_val != "~" \
             and not lockfile_val.startswith("~/"):
@@ -262,7 +268,8 @@ def owns_host_lockfile(pid, proc_home, proc_cwd, lockfile_val):
             eff = os.path.join(proc_home, lockfile_val[2:])
         else:
             eff = os.path.join(proc_home, ".pi", "statuspage-server.lock")
-        return eff in host_locks or norm_lock_path(eff) in host_locks
+        cand = norm_lock_path(eff)
+        return cand is not None and (eff in host_locks or cand in host_locks)
     lock = read_host_lock()
     return (
         lock is not None
@@ -481,10 +488,16 @@ primary = next((m for m in matches if m["pid"] == host_lock_pid), matches[0])
 def extract_ps_hub_flags(script_args):
     # On non-/proc (macOS) extract safe scalar/boolean hub flags while skipping
     # other value-taking options (e.g. --repo-dir) and validating numeric args.
-    # Return None to bail out safely if --registry is present or any numeric
-    # flag value is invalid/unparseable (e.g. flattened ps text from a spaced
-    # path containing flag-like tokens), so we never stop a working hub only to
-    # fail argparse on relaunch.
+    # Return None to bail out safely if --registry is present anywhere before --
+    # (even after an empty-string option like `--config ""`) or any numeric
+    # flag value is invalid/unparseable, so we never stop a working hub only to
+    # hide custom registries or fail argparse on relaunch.
+    for arg in script_args:
+        if arg == "--":
+            break
+        opt = arg.partition("=")[0]
+        if len(opt) >= 7 and "--registry".startswith(opt):
+            return None
     skip_val_opts = (
         "--port", "--bind", "--out", "--out-dir", "--repo-dir", "--repo-path",
         "--register", "--config", "--lockfile",
@@ -500,9 +513,6 @@ def extract_ps_hub_flags(script_args):
             i += 1
             continue
         opt, has_eq, eq_val = arg.partition("=")
-        # --registry (distinct from --register at >= 7 chars: --regis..--registry)
-        if len(opt) >= 7 and "--registry".startswith(opt):
-            return None
         if not has_eq and len(opt) >= 6 and "--no-watch".startswith(opt):
             extra.append("--no-watch")
         elif not has_eq and len(opt) >= 3 and "--skip-qodo".startswith(opt):
@@ -538,7 +548,7 @@ def extract_ps_hub_flags(script_args):
                     return None
             extra.extend([canonical, val])
         elif any(full.startswith(opt) for full in skip_val_opts):
-            if not has_eq and i + 1 < n:
+            if not has_eq and i + 1 < n and not script_args[i + 1].startswith("-"):
                 i += 1
         i += 1
     return extra
