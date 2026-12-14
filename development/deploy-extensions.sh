@@ -70,97 +70,397 @@ prune_ts() {
   done
 }
 
-# Find PIDs of host statuspage_server.py processes to restart after a deploy.
-# A process matches when its script path is the deployed package's
-# statuspage_server.py AND its --lockfile is the host lockfile
-# (~/.pi/statuspage-server.lock, literal or resolved) or, when no --lockfile
-# is given, when the host lockfile records that PID. Servers running with a
-# foreign --lockfile (sandboxes/containers) or --no-lockfile are left alone.
-# Target values reach awk via ENVIRON on the awk side of the pipe only — they
-# never appear on the ps command line and never leak into the environment.
-find_host_statuspage_pids() {
-  ps -ww -eo pid=,args= |
-  TARGET_SCRIPT="$STATUSPAGE_SCRIPT" \
-  TARGET_SCRIPT_RAW="$STATUSPAGE_SCRIPT_RAW" \
-  HOST_LOCKFILE="$HOST_LOCKFILE" \
-  RESOLVED_HOST_LOCKFILE="$RESOLVED_HOST_LOCKFILE" \
-  HOST_LOCK_PID="$HOST_LOCK_PID" \
-  awk '
-    # True when str starts with prefix and ends there or is followed by a
-    # space/tab — a token boundary, so "x.lock" never matches "x.lock.e2e".
-    function starts_with_token(str, prefix,    plen, nextc) {
-      plen = length(prefix)
-      if (plen == 0) return 0
-      if (substr(str, 1, plen) != prefix) return 0
-      if (length(str) == plen) return 1
-      nextc = substr(str, plen + 1, 1)
-      return (nextc == " " || nextc == "\t")
-    }
-    {
-      line = $0
-      sub(/^[ \t]+/, "", line)
-      if (line == "") next
-      # "<pid> <exe> <argv...>" — exe must be a python interpreter
-      if (match(line, /^[0-9]+/) == 0) next
-      pid = substr(line, 1, RLENGTH)
-      rest = substr(line, RLENGTH + 1)
-      sub(/^[ \t]+/, "", rest)
-      if (rest == "") next
-      if (match(rest, /[^ \t]+/) == 0) next
-      exe = substr(rest, RSTART, RLENGTH)
-      rest = substr(rest, RSTART + RLENGTH)
-      if (exe !~ /(^|\/)python([0-9]+(\.[0-9]+)*)?$/) next
-      gsub(/\t/, " ", rest)
-      sub(/^ +/, "", rest)
-      # Skip interpreter flags in-place (no split — the script path may
-      # contain spaces); the first plain token must be the server script.
-      # -c / -m invocations never carry a script path — reject outright.
-      script_found = 0
-      while (rest != "") {
-        sub(/^ +/, "", rest)
-        if (rest == "") break
-        if (match(rest, /[^ ]+/) == 0) break
-        tok = substr(rest, 1, RLENGTH)
-        if (tok == "-c" || tok == "-m" || tok ~ /^-c/ || tok ~ /^-m/) next
-        if (tok == "-W" || tok == "-X" || tok == "--check-hash-based-pycs") {
-          rest = substr(rest, RLENGTH + 1)
-          sub(/^ +/, "", rest)
-          if (match(rest, /[^ ]+/)) rest = substr(rest, RSTART + RLENGTH)
-          continue
-        }
-        if (substr(tok, 1, 1) == "-") { rest = substr(rest, RLENGTH + 1); continue }
-        if (starts_with_token(rest, ENVIRON["TARGET_SCRIPT"])) {
-          tail = substr(rest, length(ENVIRON["TARGET_SCRIPT"]) + 1)
-        } else if (starts_with_token(rest, ENVIRON["TARGET_SCRIPT_RAW"])) {
-          tail = substr(rest, length(ENVIRON["TARGET_SCRIPT_RAW"]) + 1)
-        } else next
-        script_found = 1
-        break
-      }
-      if (!script_found) next
-      padded = " " tail " "
-      if (index(padded, " --no-lockfile ") > 0) next
-      # Left-to-right scan so the last --lockfile occurrence wins (argparse).
-      lock_state = "none"
-      pos = 1
-      while (pos <= length(padded)) {
-        seg = substr(padded, pos)
-        p1 = index(seg, " --lockfile ")
-        p2 = index(seg, " --lockfile=")
-        if (p1 == 0 && p2 == 0) break
-        if (p1 > 0 && (p2 == 0 || p1 < p2)) vpos = pos + p1 + 11
-        else vpos = pos + p2 + 11
-        vseg = substr(padded, vpos)
-        if (vseg == "" || substr(vseg, 1, 1) == " ") lock_state = "empty"
-        else if (starts_with_token(vseg, ENVIRON["HOST_LOCKFILE"]) || starts_with_token(vseg, ENVIRON["RESOLVED_HOST_LOCKFILE"])) lock_state = "host"
-        else if (starts_with_token(vseg, "~/.pi/statuspage-server.lock")) lock_state = "tilde"
-        else lock_state = "other"
-        pos = vpos
-      }
-      if (lock_state == "host") { print pid; next }
-      if ((lock_state == "none" || lock_state == "empty" || lock_state == "tilde") && ENVIRON["HOST_LOCK_PID"] != "" && pid == ENVIRON["HOST_LOCK_PID"]) print pid
-    }
-  '
+# Restart the host statuspage_server.py so it serves the freshly deployed
+# sources. Called BEFORE the reload-flag block so it also fires when
+# deploy-all.sh invokes us mid-sequence with RELOAD_FLAG_DEFERRED=1.
+#
+# Discovery and matching live in the inline Python helper below, run via
+# `uv run --no-project python3` (never bare python3; --no-project so any cwd
+# works without touching a local .venv). Linux reads /proc directly — no `ps`
+# needed, which fixes minimal CI containers — and `ps` is only a fallback for
+# non-Linux hosts like macOS. A process matches when its argv script is the
+# deployed package's statuspage_server.py AND its effective --lockfile is the
+# host lockfile (~/.pi/statuspage-server.lock, literal or resolved); the
+# default lockfile is resolved against the process's own $HOME from
+# /proc/<pid>/environ, so a stale lockfile pid is never trusted. Foreign
+# --lockfile (sandboxes/containers) and --no-lockfile servers are left alone.
+# Matched servers are SIGTERM'd, waited on, and SIGKILL'd if stubborn — the
+# deploy FAILS (exit 1) rather than falsely reporting success while a dead
+# daemon still owns the port — then the primary one is respawned directly.
+# With no match the helper exits 0 silently: no daemon is started from nothing.
+restart_host_statuspage() {
+  local STATUSPAGE_SCRIPT STATUSPAGE_SCRIPT_RAW HOST_LOCKFILE RESOLVED_HOST_LOCKFILE
+  STATUSPAGE_SCRIPT="$RESOLVED_PKG_DIR/scripts/statuspage/statuspage_server.py"
+  STATUSPAGE_SCRIPT_RAW="$PI_PKG_DIR/scripts/statuspage/statuspage_server.py"
+  HOST_LOCKFILE="$HOME/.pi/statuspage-server.lock"
+  # Match the server side: statuspage_server.py resolve()s the lockfile path,
+  # so a symlinked ~/.pi needs the resolved form too.
+  if [ -d "$HOME/.pi" ]; then
+    RESOLVED_HOST_LOCKFILE="$(cd "$HOME/.pi" && pwd -P)/statuspage-server.lock"
+  elif [ -d "$HOME" ]; then
+    RESOLVED_HOST_LOCKFILE="$(cd "$HOME" && pwd -P)/.pi/statuspage-server.lock"
+  else
+    RESOLVED_HOST_LOCKFILE="$HOST_LOCKFILE"
+  fi
+  echo "Restarting statuspage_server.py for $PI_PKG_DIR..."
+  uv run --no-project python3 - \
+    "$STATUSPAGE_SCRIPT" "$STATUSPAGE_SCRIPT_RAW" \
+    "$HOST_LOCKFILE" "$RESOLVED_HOST_LOCKFILE" "$HOME" "$$" <<'PYEOF'
+import json
+import os
+import re
+import signal
+import subprocess
+import sys
+import time
+from pathlib import Path
+from urllib.request import urlopen
+
+target_script = sys.argv[1]
+target_script_raw = sys.argv[2]
+host_lockfile = sys.argv[3]
+resolved_host_lockfile = sys.argv[4]
+host_home = sys.argv[5]
+parent_shell_pid = int(sys.argv[6])
+
+host_locks = {host_lockfile, resolved_host_lockfile, os.path.realpath(host_lockfile)}
+skip_pids = {os.getpid(), os.getppid(), parent_shell_pid}
+
+PY_EXE = re.compile(r"(^|/)python(\d+(\.\d+)*)?$")
+# Value-taking long options of statuspage_server.py; unambiguous argparse
+# abbreviations (allow_abbrev=True) of these consume the next token too.
+VALUE_OPTS = (
+    "--port", "--bind", "--out", "--out-dir", "--repo-dir", "--repo-path",
+    "--registry", "--register", "--config", "--watch-interval", "--debounce",
+    "--refresh-interval-minutes",
+)
+
+
+def norm_path(p):
+    return os.path.realpath(p)
+
+
+def pid_alive(pid):
+    # A zombie still answers os.kill(pid, 0); on Linux count Z/X as exited.
+    if Path("/proc").is_dir():
+        try:
+            stat = Path(f"/proc/{pid}/stat").read_text()
+        except OSError:
+            return False
+        rp = stat.rfind(")")
+        return rp != -1 and stat[rp + 2:rp + 3] not in ("Z", "X")
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+
+
+def read_host_lock():
+    try:
+        if os.path.islink(host_lockfile) or not os.path.isfile(host_lockfile):
+            return None
+        with open(host_lockfile, encoding="utf-8") as fh:
+            data = json.load(fh)
+    except (OSError, ValueError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def health_probe_confirms(pid, lock):
+    # Without /proc there is no environ: trust the lockfile only when the
+    # server itself confirms live ownership — a stale, reused pid must not.
+    try:
+        port = int(lock["port"])
+    except (KeyError, TypeError, ValueError):
+        return False
+    bind = str(lock.get("bind") or "127.0.0.1")
+    if bind == "0.0.0.0":
+        probe_host = "127.0.0.1"
+    elif bind in ("::", "::0"):
+        probe_host = "[::1]"
+    elif ":" in bind and not bind.startswith("["):
+        probe_host = f"[{bind}]"
+    else:
+        probe_host = bind
+    try:
+        with urlopen(f"http://{probe_host}:{port}/api/health", timeout=1.0) as resp:
+            body = json.loads(resp.read().decode("utf-8", "replace"))
+    except (OSError, ValueError):
+        return False
+    return (
+        isinstance(body, dict)
+        and body.get("service") == "statuspage"
+        and body.get("status") == "ok"
+        and body.get("pid") == pid
+    )
+
+
+def owns_host_lockfile(pid, proc_home, proc_cwd, lockfile_val):
+    # Explicit non-tilde value: match only the host lockfile paths, absolute
+    # or relative to the process's cwd.
+    if lockfile_val and not lockfile_val.startswith("~"):
+        if os.path.isabs(lockfile_val):
+            return lockfile_val in host_locks or norm_path(lockfile_val) in host_locks
+        if proc_cwd:
+            return norm_path(os.path.join(proc_cwd, lockfile_val)) in host_locks
+        return False
+    if lockfile_val.startswith("~") and lockfile_val != "~" \
+            and not lockfile_val.startswith("~/"):
+        return False  # ~otheruser/... — never the host lockfile
+    # Default lockfile or a ~/... path: expand against the process's own HOME
+    # — never trust a stale lockfile pid when environ is readable.
+    if proc_home is not None:
+        if lockfile_val == "~":
+            eff = proc_home
+        elif lockfile_val.startswith("~/"):
+            eff = os.path.join(proc_home, lockfile_val[2:])
+        else:
+            eff = os.path.join(proc_home, ".pi", "statuspage-server.lock")
+        return eff in host_locks or norm_path(eff) in host_locks
+    lock = read_host_lock()
+    return (
+        lock is not None
+        and lock.get("pid") == pid
+        and health_probe_confirms(pid, lock)
+    )
+
+
+def iter_procs():
+    if Path("/proc").is_dir():
+        with os.scandir("/proc") as entries:
+            for entry in entries:
+                if not entry.name.isdigit():
+                    continue
+                pid = int(entry.name)
+                if pid in skip_pids:
+                    continue
+                try:
+                    raw = Path(entry.path, "cmdline").read_bytes()
+                except OSError:
+                    continue
+                # NUL split keeps spaces in paths and lockfiles verbatim.
+                argv = [a.decode("utf-8", "surrogateescape")
+                        for a in raw.split(b"\x00")]
+                if argv and argv[-1] == "":
+                    argv.pop()  # trailing NUL
+                if not argv:
+                    continue
+                try:
+                    stat = Path(entry.path, "stat").read_text()
+                except OSError:
+                    continue
+                rp = stat.rfind(")")
+                if rp != -1 and stat[rp + 2:rp + 3] in ("Z", "X"):
+                    continue  # zombie or dead
+                env = None
+                try:
+                    eraw = Path(entry.path, "environ").read_bytes()
+                    env = {}
+                    for kv in eraw.split(b"\x00"):
+                        if b"=" in kv:
+                            k, _, v = kv.partition(b"=")
+                            env[k.decode("utf-8", "surrogateescape")] = v.decode(
+                                "utf-8", "surrogateescape")
+                except OSError:
+                    pass
+                try:
+                    cwd = os.readlink(Path(entry.path, "cwd"))
+                except OSError:
+                    cwd = None
+                yield pid, argv, env, cwd
+        return
+    # No /proc (e.g. macOS): ps fallback.
+    try:
+        out = subprocess.run(
+            ["ps", "-ww", "-eo", "pid=,args="],
+            capture_output=True, text=True,
+        ).stdout
+    except OSError:
+        return
+    for line in out.splitlines():
+        m = re.match(r"\s*(\d+)\s+(.+)$", line)
+        if not m:
+            continue
+        pid = int(m.group(1))
+        if pid in skip_pids:
+            continue
+        argv = m.group(2).split()
+        if argv:
+            yield pid, argv, None, None
+
+
+def split_script_args(argv):
+    # exe must be a python interpreter; first plain token is the script.
+    if not PY_EXE.search(argv[0]):
+        return None
+    i = 1
+    while i < len(argv):
+        tok = argv[i]
+        if tok in ("-c", "-m") or tok.startswith("-c") or tok.startswith("-m"):
+            return None  # inline code / -m module — never a script run
+        if tok in ("-W", "-X", "--check-hash-based-pycs"):
+            i += 2  # flag plus its value
+            continue
+        if tok.startswith("-"):
+            i += 1
+            continue
+        return tok, argv[1:i], argv[i + 1:]
+    return None
+
+
+def parse_lockfile_flag(script_args, from_ps=False):
+    # Left-to-right argparse-compatible scan: last --lockfile wins, stop at
+    # --. Abbreviations follow allow_abbrev=True (--l..--lockfile,
+    # --no-l..--no-lockfile). On non-/proc ps fallback, any trailing non-flag
+    # token after --lockfile belongs to a spaced filename (statuspage_server.py
+    # takes no positional args), preventing "<hostLock> extra" false matches.
+    has_lockfile = False
+    lockfile_val = ""
+    no_lockfile = False
+    i = 0
+    n = len(script_args)
+    while i < n:
+        arg = script_args[i]
+        if arg == "--":
+            break
+        if not arg.startswith("--"):
+            i += 1
+            continue
+        if "=" in arg:
+            opt, eq_val = arg.split("=", 1)
+            has_eq = True
+        else:
+            opt, eq_val = arg, ""
+            has_eq = False
+        if not opt.startswith("--l") and not opt.startswith("--no-"):
+            if any(full.startswith(opt) for full in VALUE_OPTS):
+                if not has_eq:
+                    i += 1  # consume the separate value token
+            i += 1
+            continue
+        if not has_eq and len(opt) >= 6 and "--no-lockfile".startswith(opt):
+            no_lockfile = True
+        elif len(opt) >= 3 and "--lockfile".startswith(opt):
+            has_lockfile = True
+            if has_eq:
+                lockfile_val = eq_val
+            elif i + 1 < n:
+                lockfile_val = script_args[i + 1]
+                i += 1
+            else:
+                lockfile_val = ""
+            if from_ps:
+                while i + 1 < n and not script_args[i + 1].startswith("-"):
+                    i += 1
+                    lockfile_val = f"{lockfile_val} {script_args[i]}"
+        i += 1
+    return has_lockfile, lockfile_val, no_lockfile
+
+
+use_proc = Path("/proc").is_dir()
+matches = []
+for pid, argv, env, cwd in iter_procs():
+    parts = split_script_args(argv)
+    if parts is None:
+        continue
+    script, pre_flags, script_args = parts
+    if script not in (target_script, target_script_raw):
+        continue
+    has_lockfile, lockfile_val, no_lockfile = parse_lockfile_flag(
+        script_args, from_ps=not use_proc
+    )
+    if no_lockfile:
+        continue
+    proc_home = env.get("HOME") if env else None
+    if not owns_host_lockfile(
+        pid, proc_home, cwd, lockfile_val if has_lockfile else ""
+    ):
+        continue
+    matches.append({
+        "pid": pid,
+        "exe": argv[0],
+        "pre_flags": pre_flags,
+        "script_args": script_args,
+        "env": env,
+        "cwd": cwd,
+    })
+
+if not matches:
+    sys.exit(0)  # nothing was running — do not start a daemon from nothing
+
+host_lock = read_host_lock()
+host_lock_pid = host_lock.get("pid") if host_lock else None
+primary = next((m for m in matches if m["pid"] == host_lock_pid), matches[0])
+
+targets = []
+for m in matches:
+    try:
+        os.kill(m["pid"], signal.SIGTERM)
+    except ProcessLookupError:
+        continue
+    except PermissionError:
+        pass  # still watch it: never respawn against a server we cannot stop
+    targets.append(m["pid"])
+
+if not targets:
+    sys.exit(0)  # all matched processes already exited before we signaled them
+
+
+def wait_gone(pids, timeout):
+    deadline = time.monotonic() + timeout
+    while True:
+        alive = [p for p in pids if pid_alive(p)]
+        if not alive:
+            return []
+        if time.monotonic() >= deadline:
+            return alive
+        time.sleep(0.1)
+
+
+remaining = wait_gone(targets, 8.0) if targets else []
+if remaining:
+    for pid in remaining:
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except OSError:
+            pass
+    remaining = wait_gone(targets, 2.0)
+if remaining:
+    print(
+        "error: could not stop statuspage_server.py pid(s) "
+        + ", ".join(str(p) for p in remaining)
+        + " even after SIGKILL; NOT respawning to avoid a port clash",
+        file=sys.stderr,
+    )
+    sys.exit(1)
+
+cmd = [primary["exe"], *primary["pre_flags"], target_script,
+       *primary["script_args"]]
+cwd = primary["cwd"] if primary["cwd"] and os.path.isdir(primary["cwd"]) else host_home
+env = primary["env"] if primary["env"] is not None else os.environ.copy()
+try:
+    Path(host_home, ".pi").mkdir(parents=True, exist_ok=True)
+    log_fh = open(Path(host_home, ".pi", "statuspage-server.log"), "ab")
+except OSError:
+    log_fh = None
+out_sink = log_fh if log_fh is not None else subprocess.DEVNULL
+proc = subprocess.Popen(
+    cmd,
+    cwd=cwd,
+    env=env,
+    stdin=subprocess.DEVNULL,
+    stdout=out_sink,
+    stderr=out_sink,
+    start_new_session=True,
+    close_fds=True,
+)
+if log_fh is not None:
+    log_fh.close()
+print(f"   Restarted host statuspage_server.py (pid={proc.pid})")
+PYEOF
 }
 
 # Settings key definitions & Containerfile.peer (repo root)
@@ -243,48 +543,8 @@ rm -rf -- "$PI_PKG_DIR/extensions/litellm-discovery"
 
 # Restart the host statuspage_server.py so it serves the freshly deployed
 # sources. Runs BEFORE the reload-flag block so it also fires when
-# deploy-all.sh invokes us mid-sequence with RELOAD_FLAG_DEFERRED=1 — the
-# watching session re-spawns the server when it reloads.
-echo "Restarting statuspage_server.py for $PI_PKG_DIR..."
-STATUSPAGE_SCRIPT="$RESOLVED_PKG_DIR/scripts/statuspage/statuspage_server.py"
-STATUSPAGE_SCRIPT_RAW="$PI_PKG_DIR/scripts/statuspage/statuspage_server.py"
-HOST_LOCKFILE="$HOME/.pi/statuspage-server.lock"
-# Match the server side: statuspage_server.py resolve()s the lockfile path,
-# so a symlinked ~/.pi needs the resolved form too.
-if [ -d "$HOME/.pi" ]; then
-  RESOLVED_HOST_LOCKFILE="$(cd "$HOME/.pi" && pwd -P)/statuspage-server.lock"
-elif [ -d "$HOME" ]; then
-  RESOLVED_HOST_LOCKFILE="$(cd "$HOME" && pwd -P)/.pi/statuspage-server.lock"
-else
-  RESOLVED_HOST_LOCKFILE="$HOST_LOCKFILE"
-fi
-HOST_LOCK_PID=""
-if [ -f "$HOST_LOCKFILE" ] && [ ! -L "$HOST_LOCKFILE" ]; then
-  HOST_LOCK_PID="$(awk 'match($0, /"pid"[[:space:]]*:[[:space:]]*[0-9]+/) { s = substr($0, RSTART, RLENGTH); sub(/^"pid"[[:space:]]*:[[:space:]]*/, "", s); print s; exit }' "$HOST_LOCKFILE" 2>/dev/null || true)"
-fi
-STATUSPAGE_STOPPED_PIDS=""
-while IFS= read -r pid; do
-  if [ -n "$pid" ] && [ "$pid" != "$$" ] && kill "$pid" 2>/dev/null; then
-    STATUSPAGE_STOPPED_PIDS="$STATUSPAGE_STOPPED_PIDS $pid"
-  fi
-done < <(find_host_statuspage_pids)
-if [ -n "$STATUSPAGE_STOPPED_PIDS" ]; then
-  waits=0
-  while [ "$waits" -lt 15 ]; do
-    alive=0
-    for pid in $STATUSPAGE_STOPPED_PIDS; do
-      if kill -0 "$pid" 2>/dev/null; then
-        alive=1
-      fi
-    done
-    if [ "$alive" -eq 0 ]; then
-      break
-    fi
-    sleep 0.1
-    waits=$((waits + 1))
-  done
-  echo "   Stopped host statuspage_server.py (will auto-start on reload, or /statuspage restart)"
-fi
+# deploy-all.sh invokes us mid-sequence with RELOAD_FLAG_DEFERRED=1.
+restart_host_statuspage
 
 # Ask a live pi session in this checkout to reload its extensions.
 # Skipped when deploy-all.sh runs us mid-sequence — it touches the flag at the
