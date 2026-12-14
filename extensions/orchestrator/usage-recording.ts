@@ -215,6 +215,7 @@ export function appendSessionUsage(
     usage: unknown;
     note?: string;
   },
+  opts?: { emitEvent?: boolean },
 ): boolean {
   const usage = normalizeUsage(record.usage);
   if (!usage) return false;
@@ -246,15 +247,17 @@ export function appendSessionUsage(
 
   try {
     pi.appendUsage(payload);
-    try {
-      pi.events?.emit?.("pidash:usage-recorded", {
-        kind,
-        provider,
-        model,
-        costTotal: usage.cost.total,
-      });
-    } catch {
-      /* pidash listener unavailable */
+    if (opts?.emitEvent !== false) {
+      try {
+        pi.events?.emit?.("pidash:usage-recorded", {
+          kind,
+          provider,
+          model,
+          costTotal: usage.cost.total,
+        });
+      } catch {
+        /* pidash listener unavailable */
+      }
     }
     log.debug("append_usage_recorded", {
       kind,
@@ -287,15 +290,29 @@ export function appendModelUsageRecords(
   for (const rec of records) {
     if (!rec || typeof rec !== "object") continue;
     if (
-      appendSessionUsage(pi, {
-        kind: opts.kind,
-        provider: rec.provider,
-        model: rec.model,
-        usage: rec.usage,
-        note: opts.note,
-      })
+      appendSessionUsage(
+        pi,
+        {
+          kind: opts.kind,
+          provider: rec.provider,
+          model: rec.model,
+          usage: rec.usage,
+          note: opts.note,
+        },
+        { emitEvent: false },
+      )
     ) {
       appended += 1;
+    }
+  }
+  if (appended > 0) {
+    try {
+      pi?.events?.emit?.("pidash:usage-recorded", {
+        kind: opts.kind,
+        count: appended,
+      });
+    } catch {
+      /* pidash listener unavailable */
     }
   }
   return appended;

@@ -120,10 +120,10 @@ export function formatSessionCostTooltip(costUsd: number, totals?: SessionUsageT
     return `Session cost: ${costStr} (cumulative across turns, tools, compaction, subagents, crons & advisor)`;
   }
   const parts = [
-    `↑${totals.input.toLocaleString()} in`,
-    `↓${totals.output.toLocaleString()} out`,
-    `R${totals.cacheRead.toLocaleString()} cache read`,
-    `W${totals.cacheWrite.toLocaleString()} cache write`,
+    `↑${totals.input.toLocaleString("en-US")} in`,
+    `↓${totals.output.toLocaleString("en-US")} out`,
+    `R${totals.cacheRead.toLocaleString("en-US")} cache read`,
+    `W${totals.cacheWrite.toLocaleString("en-US")} cache write`,
   ];
   return `Session cost: ${costStr} · Tokens: ${parts.join(" · ")}`;
 }

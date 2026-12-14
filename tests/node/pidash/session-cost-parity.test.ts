@@ -23,7 +23,7 @@ import { act, createElement } from "../../../extensions/pidash/pidash-ui/node_mo
 import type { Root } from "../../../extensions/pidash/pidash-ui/node_modules/react-dom/client.js";
 import { createTwoLineFooterFactory } from "../../../extensions/orchestrator/status-bar.js";
 import { setGlobalSettingsPath } from "../../../extensions/orchestrator/project-settings.ts";
-import { appendSessionUsage } from "../../../extensions/orchestrator/usage-recording.js";
+import { appendModelUsageRecords, appendSessionUsage } from "../../../extensions/orchestrator/usage-recording.js";
 import { registerPidash, replaySessionHistory } from "../../../extensions/pidash/pidash.ts";
 import {
   formatSessionCostTooltip,
@@ -40,6 +40,7 @@ import { createPidashApiRouter } from "../../../scripts/pidash-api.ts";
 import {
   buildSessionUpdatedBroadcast,
   registerPidashSession,
+  sanitizeSessionForRemoteViewer,
   updatePidashSession,
   type PiClient,
 } from "../../../scripts/pidash-session-state.ts";
@@ -97,13 +98,14 @@ function makeSession(overrides: Partial<SessionInfo> = {}): SessionInfo {
 function invokeApi(
   router: ReturnType<typeof createPidashApiRouter>,
   urlPath: string,
+  opts: { remoteAddress?: string; host?: string } = {},
 ): Promise<{ statusCode: number; body: any }> {
   return new Promise((resolve) => {
     const req = {
       method: "GET",
       url: urlPath,
-      headers: { host: "127.0.0.1:19190" },
-      socket: { remoteAddress: "127.0.0.1" },
+      headers: { host: opts.host ?? "127.0.0.1:19190" },
+      socket: { remoteAddress: opts.remoteAddress ?? "127.0.0.1" },
     } as unknown as IncomingMessage;
     let statusCode = 200;
     const chunks: string[] = [];
@@ -276,19 +278,27 @@ describe("pidash.ts live sessionCostUsd emission (#1769)", () => {
     const emitHook = (name: string, event: unknown, ctx: unknown) => {
       for (const fn of handlers.get(name) ?? []) fn(event, ctx);
     };
-    const timeout = (label: string) => new Promise<never>((_, reject) => {
-      setTimeout(() => reject(new Error(`pidash did not ${label}`)), 3000).unref();
-    });
-    const waitFor = (predicate: (frame: any) => boolean) => Promise.race([
-      (async () => {
-        for (;;) {
-          const hit = frames.find(predicate);
-          if (hit) return hit;
-          await new Promise((resolve) => setTimeout(resolve, 5));
+    const frameEvents = new EventEmitter();
+    const waitFor = (predicate: (frame: any) => boolean, label = "send expected frame") =>
+      new Promise<any>((resolve, reject) => {
+        const existing = frames.find(predicate);
+        if (existing) {
+          resolve(existing);
+          return;
         }
-      })(),
-      timeout("send expected frame"),
-    ]);
+        const timer = setTimeout(() => {
+          frameEvents.off("frame", onFrame);
+          reject(new Error(`pidash did not ${label}`));
+        }, 3000);
+        timer.unref?.();
+        const onFrame = (frame: any) => {
+          if (!predicate(frame)) return;
+          clearTimeout(timer);
+          frameEvents.off("frame", onFrame);
+          resolve(frame);
+        };
+        frameEvents.on("frame", onFrame);
+      });
 
     const entries: any[] = [
       {
@@ -310,18 +320,24 @@ describe("pidash.ts live sessionCostUsd emission (#1769)", () => {
       },
       registerCommand: () => {},
       getThinkingLevel: () => "medium",
+      getSessionName: () => "test-session",
       appendUsage: (rec: any) => {
         entries.push({ type: "usage", ...rec });
       },
     } as unknown as ExtensionAPI;
 
+    let getEntriesCalls = 0;
     const ctx = {
       mode: "tui",
       cwd: dir,
       model: { id: "m1", name: "Model 1", contextWindow: 100_000 },
       sessionManager: {
-        getEntries: () => entries,
+        getEntries: () => {
+          getEntriesCalls += 1;
+          return entries;
+        },
         getEntryCount: () => entries.length,
+        getLeafId: () => `leaf-${entries.length}`,
         getSessionFile: () => path.join(dir, "s1.jsonl"),
         getSessionId: () => "s1",
       },
@@ -336,22 +352,29 @@ describe("pidash.ts live sessionCostUsd emission (#1769)", () => {
       delete process.env.PI_SUBAGENT_CHILD;
       registerPidash(pi, { port: address.port, host: "127.0.0.1" });
 
-      const connection = new Promise<void>((resolve) => {
+      const connection = new Promise<void>((resolve, reject) => {
+        const timer = setTimeout(() => reject(new Error("pidash did not connect")), 3000);
+        timer.unref?.();
         sockets.once("connection", (socket) => {
-          socket.on("message", (raw) => frames.push(JSON.parse(raw.toString())));
+          clearTimeout(timer);
+          socket.on("message", (raw) => {
+            const parsed = JSON.parse(raw.toString());
+            frames.push(parsed);
+            frameEvents.emit("frame", parsed);
+          });
           resolve();
         });
       });
 
       emitHook("session_start", { reason: "startup" }, ctx);
-      await Promise.race([connection, timeout("connect")]);
+      await connection;
 
       // 1. Register frame carries initial sessionCostUsd + sessionUsageTotals
       const reg = await waitFor((f) => f.type === "register");
       assert.equal(reg.sessionCostUsd, 0.25);
       assert.equal(reg.sessionUsageTotals.input, 1000);
 
-      // 2. turn_end emits updated cumulative cost
+      // 2. turn_end emits updated cumulative cost, and back-to-back agent_end skips rescanning unchanged entries
       entries.push({
         type: "message",
         message: {
@@ -365,19 +388,47 @@ describe("pidash.ts live sessionCostUsd emission (#1769)", () => {
         (f) => f.type === "update_info" && typeof f.sessionCostUsd === "number" && Math.abs(f.sessionCostUsd - 0.4) < 1e-9,
       );
       assert.equal(afterTurn.sessionUsageTotals.input, 1400);
+      const callsBeforeAgentEnd = getEntriesCalls;
+      emitHook("agent_end", {}, ctx);
+      assert.equal(getEntriesCalls, callsBeforeAgentEnd, "agent_end with unchanged (sessionId, leafId, entryCount) should not rescan entries");
 
-      // 3. appendSessionUsage (subagent/cron/advisor) triggers immediate pidash:usage-recorded sync
-      const appended = appendSessionUsage(pi, {
-        kind: "subagent",
-        provider: "google",
-        model: "gemini-4-neon",
-        usage: { input: 600, output: 150, cacheRead: 200, cacheWrite: 50, totalTokens: 1000, cost: { input: 0.05, output: 0.05, cacheRead: 0, cacheWrite: 0, total: 0.1 } },
-      });
-      assert.equal(appended, true);
+      // 3. appendModelUsageRecords emits a single pidash:usage-recorded event for a multi-model batch
+      const callsBeforeBatch = getEntriesCalls;
+      const batchCount = appendModelUsageRecords(
+        pi,
+        [
+          {
+            provider: "google",
+            model: "gemini-4-neon",
+            usage: { input: 300, output: 75, cacheRead: 100, cacheWrite: 25, totalTokens: 500, cost: { input: 0.025, output: 0.025, cacheRead: 0, cacheWrite: 0, total: 0.05 } },
+          },
+          {
+            provider: "anthropic",
+            model: "claude-sonnet",
+            usage: { input: 300, output: 75, cacheRead: 100, cacheWrite: 25, totalTokens: 500, cost: { input: 0.025, output: 0.025, cacheRead: 0, cacheWrite: 0, total: 0.05 } },
+          },
+        ],
+        { kind: "subagent", note: "worker" },
+      );
+      assert.equal(batchCount, 2);
       const afterUsage = await waitFor(
         (f) => f.type === "update_info" && typeof f.sessionCostUsd === "number" && Math.abs(f.sessionCostUsd - 0.5) < 1e-9,
       );
       assert.equal(afterUsage.sessionUsageTotals.input, 2000);
+      assert.equal(getEntriesCalls, callsBeforeBatch + 1, "multi-model batch should trigger only one usage scan");
+
+      // Also verify single appendSessionUsage triggers immediate sync
+      const appended = appendSessionUsage(pi, {
+        kind: "advisor",
+        provider: "google",
+        model: "gemini-4-neon",
+        usage: { input: 100, output: 20, cacheRead: 0, cacheWrite: 0, totalTokens: 120, cost: { input: 0.01, output: 0.01, cacheRead: 0, cacheWrite: 0, total: 0.02 } },
+      });
+      assert.equal(appended, true);
+      const afterAdvisor = await waitFor(
+        (f) => f.type === "update_info" && typeof f.sessionCostUsd === "number" && Math.abs(f.sessionCostUsd - 0.52) < 1e-9,
+      );
+      assert.equal(afterAdvisor.sessionUsageTotals.input, 2100);
 
       // 4. session_switch resets cost to the newly selected session's entries
       const switchedCtx = {
@@ -478,9 +529,22 @@ describe("PiDash daemon state & loopback /api/* sessionCostUsd exposure (#1769)"
       assert.equal(matchA.sessionCostUsd, 1.5);
       assert.deepEqual(matchA.sessionUsageTotals, totalsA);
 
-      // 2. /api/status
+      // 2. /api/status excludes subagentChild from activeCostUsd so subagent spend is never double-counted
+      registerPidashSession(
+        srv.piClients,
+        { send() {} },
+        { sessionId: "s-sub", pid: 43, cwd, subagentChild: true, subagentAgent: "worker", parentSessionId: "s-a", sessionCostUsd: 0.99 },
+        () => {},
+      );
+      registerPidashSession(
+        srv.piClients,
+        { send() {} },
+        { sessionId: "s-peer", pid: 44, cwd, supervisedPeer: true, comsName: "peer-1", sessionCostUsd: 5.0, sessionUsageTotals: totalsA },
+        () => {},
+      );
       const router = createPidashApiRouter({
         getPort: () => addr.port,
+        getBind: () => "0.0.0.0",
         getPiClients: () => srv.piClients,
         getBrowserCount: () => 0,
         getAsyncAgents: () => [],
@@ -488,11 +552,43 @@ describe("PiDash daemon state & loopback /api/* sessionCostUsd exposure (#1769)"
         probeLocalHttp: async () => null,
         execVersionCmd: async () => null,
       });
-      const { statusCode, body } = await invokeApi(router, `/api/status?cwd=${encodeURIComponent(cwd)}`);
-      assert.equal(statusCode, 200);
-      assert.equal(body.sessions.activeCostUsd, 3.75);
-      const statusA = body.sessions.sessions.find((s: SessionInfo) => s.sessionId === "s-a");
-      assert.equal(statusA.sessionCostUsd, 1.5);
+
+      // Loopback caller sees supervised peer cost, excludes subagentChild double-count: 1.5 + 2.25 + 5.0 = 8.75
+      const localRes = await invokeApi(router, `/api/status?cwd=${encodeURIComponent(cwd)}`);
+      assert.equal(localRes.statusCode, 200);
+      assert.equal(localRes.body.sessions.activeCostUsd, 8.75);
+      const localPeer = localRes.body.sessions.sessions.find((s: SessionInfo) => s.sessionId === "s-peer");
+      assert.equal(localPeer.sessionCostUsd, 5.0);
+
+      // Remote caller on non-loopback bind must NOT see supervised peer spend or include it in activeCostUsd (1.5 + 2.25 = 3.75)
+      const remoteRes = await invokeApi(router, `/api/status?cwd=${encodeURIComponent(cwd)}`, {
+        remoteAddress: "192.168.1.50",
+        host: "192.168.1.10:19190",
+      });
+      assert.equal(remoteRes.statusCode, 200);
+      assert.equal(remoteRes.body.sessions.activeCostUsd, 3.75);
+      const remotePeer = remoteRes.body.sessions.sessions.find((s: SessionInfo) => s.sessionId === "s-peer");
+      assert.ok(remotePeer);
+      assert.equal("sessionCostUsd" in remotePeer, false);
+      assert.equal("sessionUsageTotals" in remotePeer, false);
+
+      // sanitizeSessionForRemoteViewer strips private spend only for protected sessions on remote viewers
+      const sanitizedPeer = sanitizeSessionForRemoteViewer(
+        { sessionId: "p1", supervisedPeer: true, sessionCostUsd: 4.2, sessionUsageTotals: totalsA },
+        "10.0.0.8",
+      );
+      assert.equal("sessionCostUsd" in sanitizedPeer, false);
+      assert.equal("sessionUsageTotals" in sanitizedPeer, false);
+      const sanitizedLocalhostOnly = sanitizeSessionForRemoteViewer(
+        { sessionId: "p2", localhostOnly: true, sessionCostUsd: 1.1 },
+        "10.0.0.8",
+      );
+      assert.equal("sessionCostUsd" in sanitizedLocalhostOnly, false);
+      const sanitizedNormal = sanitizeSessionForRemoteViewer(
+        { sessionId: "n1", sessionCostUsd: 4.2 },
+        "10.0.0.8",
+      );
+      assert.equal(sanitizedNormal.sessionCostUsd, 4.2);
     } finally {
       await new Promise<void>((resolve) => srv.server.close(() => resolve()));
       rmSync(cwd, { recursive: true, force: true });

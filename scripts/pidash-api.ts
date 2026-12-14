@@ -104,6 +104,7 @@ import { MAX_SNAPSHOT_STACK } from "../extensions/orchestrator/snapshots.ts";
 import { resolveWorktreeRoot } from "../extensions/orchestrator/utils.ts";
 import {
   isLoopbackAddress,
+  sanitizeSessionForRemoteViewer,
   type ActiveAsyncAgentInfo,
   type PiClient,
 } from "./pidash-session-state.ts";
@@ -3080,7 +3081,10 @@ export function createPidashApiRouter(deps: PidashApiDeps) {
         case "/api/status": {
           const projectParam = url.searchParams.get("project");
           const sessionParam = url.searchParams.get("session");
-          const allSessions = Array.from(deps.getPiClients().values()).map((c) => c.session);
+          const rawSessions = Array.from(deps.getPiClients().values()).map((c) => c.session);
+          const allSessions = remoteCaller
+            ? rawSessions.map((s) => sanitizeSessionForRemoteViewer(s, remoteAddress))
+            : rawSessions;
           const activeSessions = allSessions.filter((s) => s.active);
 
           const [worktrees, daemons, version] = await Promise.all([
@@ -3113,7 +3117,10 @@ export function createPidashApiRouter(deps: PidashApiDeps) {
               activeCostUsd: activeSessions.reduce(
                 (sum, s) =>
                   sum +
-                  (typeof s.sessionCostUsd === "number" && Number.isFinite(s.sessionCostUsd) && s.sessionCostUsd > 0
+                  (s.subagentChild !== true &&
+                  typeof s.sessionCostUsd === "number" &&
+                  Number.isFinite(s.sessionCostUsd) &&
+                  s.sessionCostUsd > 0
                     ? s.sessionCostUsd
                     : 0),
                 0,

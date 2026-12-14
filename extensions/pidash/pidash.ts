@@ -919,41 +919,65 @@ export function registerPidash(
   let sessionEpoch = 0;
   let lastSessionFile = "";
   let lastSessionUsageTotals: SessionUsageTotals | null = null;
-  let lastUsageEntryCount: number | undefined;
+  let lastUsageCacheKey: {
+    sessionId: string | undefined;
+    leafId: string | null | undefined;
+    entryCount: number | undefined;
+  } | null = null;
   const commandHandlerRegistry = new Map<string, (args: string, ctx: any) => Promise<void> | void>();
+
+  function getUsageCacheKey(sm: any): {
+    sessionId: string | undefined;
+    leafId: string | null | undefined;
+    entryCount: number | undefined;
+  } {
+    return {
+      sessionId: sm?.getSessionId?.(),
+      leafId: sm?.getLeafId?.(),
+      entryCount: typeof sm?.getEntryCount === "function" ? sm.getEntryCount() : undefined,
+    };
+  }
 
   function readSessionUsage(ctx: any): {
     sessionCostUsd: number;
     sessionUsageTotals: SessionUsageTotals;
-    entryCount: number | undefined;
+    cacheKey: {
+      sessionId: string | undefined;
+      leafId: string | null | undefined;
+      entryCount: number | undefined;
+    };
   } {
     const sm = ctx?.sessionManager;
+    const cacheKey = getUsageCacheKey(sm);
     const entries = sm?.getEntries?.() || [];
-    const entryCount =
-      typeof sm?.getEntryCount === "function" ? sm.getEntryCount() : entries.length;
     const { usageTotals } = scanSessionUsage(entries);
     return {
       sessionCostUsd: usageTotals.cost,
       sessionUsageTotals: usageTotals,
-      entryCount,
+      cacheKey,
     };
   }
 
   function publishSessionUsage(
     ctx: any,
-    usageOpts: { reason?: string; skipIfEntryCountUnchanged?: boolean } = {},
+    usageOpts: { reason?: string } = {},
   ): void {
     if (client.shuttingDown || !client.connected || !ctx) return;
     try {
       const sm = ctx.sessionManager;
-      if (usageOpts.skipIfEntryCountUnchanged && typeof sm?.getEntryCount === "function") {
-        const count = sm.getEntryCount();
-        if (lastUsageEntryCount !== undefined && count === lastUsageEntryCount && lastSessionUsageTotals !== null) {
-          return;
-        }
+      const nextKey = getUsageCacheKey(sm);
+      if (
+        lastUsageCacheKey !== null &&
+        lastSessionUsageTotals !== null &&
+        nextKey.entryCount !== undefined &&
+        lastUsageCacheKey.entryCount === nextKey.entryCount &&
+        lastUsageCacheKey.sessionId === nextKey.sessionId &&
+        lastUsageCacheKey.leafId === nextKey.leafId
+      ) {
+        return;
       }
-      const { sessionCostUsd, sessionUsageTotals, entryCount } = readSessionUsage(ctx);
-      lastUsageEntryCount = entryCount;
+      const { sessionCostUsd, sessionUsageTotals, cacheKey } = readSessionUsage(ctx);
+      lastUsageCacheKey = cacheKey;
       if (sessionUsageTotalsEqual(lastSessionUsageTotals, sessionUsageTotals)) return;
       lastSessionUsageTotals = sessionUsageTotals;
       log.debug("session_usage_updated", {
@@ -970,7 +994,10 @@ export function registerPidash(
         sessionUsageTotals,
       });
     } catch (e: any) {
-      log.debug("session_usage_scan_failed", { error: e?.message || String(e) });
+      log.warn("session_usage_scan_failed", {
+        reason: usageOpts.reason ?? "update",
+        error: e?.message || String(e),
+      });
     }
   }
 
@@ -1835,7 +1862,7 @@ export function registerPidash(
       lastSessionFile = currentSessionFile;
       const initialUsage = readSessionUsage(ctx);
       lastSessionUsageTotals = initialUsage.sessionUsageTotals;
-      lastUsageEntryCount = initialUsage.entryCount;
+      lastUsageCacheKey = initialUsage.cacheKey;
       const reg = JSON.stringify({
         type: "register",
         pid: process.pid,
@@ -1924,7 +1951,7 @@ export function registerPidash(
       lastWorktreeDirtyScanAt = 0;
       lastStatusPollAt = 0;
       lastSessionUsageTotals = null;
-      lastUsageEntryCount = undefined;
+      lastUsageCacheKey = null;
       gitStatusScanSeq++;
     },
 
@@ -2306,7 +2333,7 @@ export function registerPidash(
         return;
       }
       if (!canConnectCtx(ctx)) return;
-      publishSessionUsage(ctx, { reason: "periodic", skipIfEntryCountUnchanged: true });
+      publishSessionUsage(ctx, { reason: "periodic" });
       const now = Date.now();
       const policy = getPeriodicStatusPolicy(ctx, registrationEnv, {
         tuiIntervalMs: periodicStatusTickMs,
@@ -2425,7 +2452,7 @@ export function registerPidash(
       lastSessionFile = nextSessionFile;
       const switchUsage = readSessionUsage(switchCtx);
       lastSessionUsageTotals = switchUsage.sessionUsageTotals;
-      lastUsageEntryCount = switchUsage.entryCount;
+      lastUsageCacheKey = switchUsage.cacheKey;
       statuspagePort = null;
       statuspageSlug = null;
       client.send({

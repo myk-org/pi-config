@@ -134,6 +134,28 @@ export function shouldDeliverSupervisedPeerBroadcast(opts: {
 }
 
 /**
+ * Redact private spend/usage telemetry (`sessionCostUsd`, `sessionUsageTotals`)
+ * from supervised or localhost-only sessions when serialized for non-loopback
+ * viewers who are not authorized to watch those sessions (#1769).
+ */
+export function sanitizeSessionForRemoteViewer<T extends object>(
+  session: T,
+  remoteAddress: string | undefined | null,
+): T {
+  const access = authorizeSupervisedPeerBrowserAccess({
+    targetSession: session as Pick<SessionInfo, "supervisedPeer" | "localhostOnly">,
+    remoteAddress,
+  });
+  if (access.allowed) return session;
+  const record = session as Record<string, unknown>;
+  if (!("sessionCostUsd" in record) && !("sessionUsageTotals" in record)) return session;
+  const sanitized = { ...record };
+  delete sanitized.sessionCostUsd;
+  delete sanitized.sessionUsageTotals;
+  return sanitized as T;
+}
+
+/**
  * Build a `session_updated` wire payload that preserves explicit `null` clears
  * for COMS identity fields across JSON serialization while keeping the
  * server-side `SessionInfo` fields as `undefined`.
