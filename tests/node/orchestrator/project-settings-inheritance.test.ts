@@ -19,6 +19,7 @@ import {
   getCachedSettingsLayers,
   getEffectiveSettingsLayers,
   getFilePathForScope,
+  getGlobalSettingsPath,
   getSetting,
   getSettingsPath,
   nearestRealPath,
@@ -968,13 +969,16 @@ describe("bottom-to-top project-settings inheritance (#1790)", () => {
       clearSettingsCache();
 
       // Step 1: hard link to legacy global .jsonc must not bypass env override.
-      const beforeMigrate = resolveSetting(repo, "dco");
+      const beforeMigrate = resolveSetting(repo, "dco", { verifyFresh: true });
       assert.equal(beforeMigrate?.value, false);
       assert.equal(beforeMigrate?.source, "E");
 
-      // Step 2: after global migration renames .jsonc -> .jsonc.migrated, cached layer must stay clean.
-      getSetting(fakeHome, "advisor_enabled");
-      const afterMigrate = resolveSetting(repo, "dco");
+      // Step 2: trigger global migration directly (.jsonc -> .jsonc.migrated), clear cache,
+      // and verify the hard-linked project file still matches the migrated global inode.
+      getGlobalSettingsPath();
+      assert.equal(existsSync(join(homePi, "pi-config-settings.jsonc.migrated")), true);
+      clearSettingsCache();
+      const afterMigrate = resolveSetting(repo, "dco", { verifyFresh: true });
       assert.equal(afterMigrate?.value, false);
       assert.equal(afterMigrate?.source, "E");
     } finally {

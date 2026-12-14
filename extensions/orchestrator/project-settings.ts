@@ -534,6 +534,10 @@ export function migrateLegacySettingsFile(dir: string, options: FindSettingsOpti
     warnLegacyOnce("symlink", "settings_legacy_jsonc_symlink_refused", legacy);
     return;
   }
+  if (scope === "project" && isGlobalSettingsFileAlias(legacy)) {
+    warnLegacyOnce("global_alias", "settings_legacy_jsonc_global_alias_refused", legacy);
+    return;
+  }
   const target = join(dir, SETTINGS_FILENAMES[0]);
   if (existsSync(target)) {
     warnLegacyOnce("ignored", "settings_legacy_jsonc_ignored", legacy);
@@ -1490,7 +1494,14 @@ function readCachedLayerByKey(
 function readCachedLayer(scope: SettingsScope, cwd: string, verifyFresh = false): CachedLayer {
   if (scope === "project") {
     const dir = join(resolveRepoRoot(cwd), ".pi");
-    return readCachedLayerByKey(`project\0${dir}`, () => findSettingsFile(dir), verifyFresh);
+    return readCachedLayerByKey(
+      `project\0${dir}`,
+      () => {
+        const found = findSettingsFile(dir);
+        return found !== null && !isGlobalSettingsFileAlias(found) ? found : null;
+      },
+      verifyFresh,
+    );
   }
   if (globalSettingsPathOverride) {
     const override = globalSettingsPathOverride;

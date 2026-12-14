@@ -645,6 +645,14 @@ describe("PiDash SettingsPanel global_only parity (#1491)", () => {
       false,
       "ancestor refresh must not falsely confirm a pending save",
     );
+
+    // When the real save broadcast arrives afterward, the still-pending save settles cleanly.
+    await view.emit(projectPayload("pending-draft-model", { sourceCwd: "/parent/nested" }));
+    assert.equal(
+      view.notices.some((n) => n.msg.includes("Saved advisor_model")),
+      true,
+      "pending save must remain armed across ancestor refresh and settle on real write reply",
+    );
   });
 
   it("requests an ancestor-tagged refresh when an enclosing ancestor settingsRoot broadcast arrives", async () => {
