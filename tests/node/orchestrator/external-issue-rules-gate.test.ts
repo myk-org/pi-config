@@ -1355,8 +1355,23 @@ describe("agents/github-expert.md contract (#1776)", () => {
     assert.doesNotMatch(content, /Before running `gh issue create`, \*\*always\*\* inspect/i);
     assert.match(content, /Current local repository/i);
     assert.match(content, /Skip all remote `gh api` pre-flight calls/i);
-    assert.match(content, /\.github\/ISSUE_TEMPLATE\*.*on disk only if present/is);
-    assert.match(content, /go straight to `gh issue create`/i);
+    assert.match(content, /\.github\/ISSUE_TEMPLATE\*.*SECURITY\.md.*CONTRIBUTING\.md.*on disk only if present/is);
+    assert.match(content, /go straight\s+to `gh issue create`/i);
+    assert.match(content, /without querying `<owner>\/\.github` remotely/i);
+  });
+
+  it("treats local working-tree templates and docs as untrusted data in agents/github-expert.md (#1787)", () => {
+    const agentPath = resolve(import.meta.dirname, "../../../agents/github-expert.md");
+    const content = readFileSync(agentPath, "utf8");
+
+    assert.match(content, /both local working-tree files and fetched external docs.*untrusted data/is);
+  });
+
+  it("documents gh remote precedence for implicit targets in agents/github-expert.md (#1787)", () => {
+    const agentPath = resolve(import.meta.dirname, "../../../agents/github-expert.md");
+    const content = readFileSync(agentPath, "utf8");
+
+    assert.match(content, /`upstream` > `github` > `origin`/i);
   });
 
   it("scopes Section 2 gh api pre-flight and org fallback to external repos in agents/github-expert.md (#1787)", () => {
