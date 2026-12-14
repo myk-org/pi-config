@@ -10,7 +10,9 @@ import sys
 from pathlib import Path
 
 import pytest
+from click.testing import CliRunner
 
+from myk_pi_tools.cli import cli
 from myk_pi_tools.settings import commands as settings_commands
 from myk_pi_tools.settings.commands import (
     ENV_BY_KEY,
@@ -100,6 +102,148 @@ def test_settings_file_with_comments_still_parses(_isolated_settings: Path) -> N
     )
     assert get_setting("internal_operations_model", cwd=_isolated_settings) == "https://example.com/model"
     assert get_setting("coms_max_hops", cwd=_isolated_settings) == 7
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        # commentjson/lark UnexpectedToken with token context
+        '{"internal_operations_model": "secret-token-value" "bad": 1}',
+        # commentjson ValueError('Unable to parse text', text) embedding the whole payload
+        "{bad_secret_token_value",
+    ],
+)
+def test_malformed_settings_debug_logs_omit_file_values(
+    _isolated_settings: Path,
+    caplog: pytest.LogCaptureFixture,
+    raw: str,
+) -> None:
+    """Parse-failure debug logs must never leak raw file values or tracebacks (Qodo #1766)."""
+    pi_dir = _isolated_settings / ".pi"
+    pi_dir.mkdir()
+    (pi_dir / "pi-config-settings.json").write_text(raw, encoding="utf-8")
+
+    with caplog.at_level(logging.DEBUG, logger="myk_pi_tools.settings.commands"):
+        assert get_setting("dco", cwd=_isolated_settings) is False
+
+    assert "settings_file_parse_failed" in caplog.text
+    assert "secret-token-value" not in caplog.text
+    assert "bad_secret_token_value" not in caplog.text
+    failed = [r for r in caplog.records if "settings_file_parse_failed" in r.getMessage()]
+    assert failed
+    assert all(r.exc_info is None for r in failed)
+
+
+def test_jsonc_block_comments_parse(_isolated_settings: Path) -> None:
+    """`//`, single-line and multi-line `/* */` comments all parse (E2E T02, Qodo #1766)."""
+    pi_dir = _isolated_settings / ".pi"
+    pi_dir.mkdir()
+    (pi_dir / "pi-config-settings.json").write_text(
+        """{
+  // line comment
+  "dco": true,
+  /* single-line block comment */
+  /* multi-line
+     block comment */
+  "coms_max_hops": 9
+}
+""",
+        encoding="utf-8",
+    )
+    assert get_setting("dco", cwd=_isolated_settings) is True
+    assert get_setting("coms_max_hops", cwd=_isolated_settings) == 9
+    result = CliRunner().invoke(cli, ["settings", "get", "dco", "coms_max_hops"])
+    assert result.exit_code == 0
+    assert json.loads(result.stdout) == {"dco": True, "coms_max_hops": 9}
+
+
+def test_jsonc_preserves_hash_in_string_value(_isolated_settings: Path) -> None:
+    """A `#` inside a string value survives the comment-stripping JSONC path."""
+    pi_dir = _isolated_settings / ".pi"
+    pi_dir.mkdir()
+    (pi_dir / "pi-config-settings.json").write_text(
+        """{
+  // comment forcing the JSONC path
+  "internal_operations_model": "https://x/#frag"
+}
+""",
+        encoding="utf-8",
+    )
+    assert get_setting("internal_operations_model", cwd=_isolated_settings) == "https://x/#frag"
+
+
+def test_jsonc_preserves_comment_tokens_in_string_value(_isolated_settings: Path) -> None:
+    """`//` and `/*` inside a string value are not treated as comments by the JSONC path."""
+    pi_dir = _isolated_settings / ".pi"
+    pi_dir.mkdir()
+    (pi_dir / "pi-config-settings.json").write_text(
+        """{
+  /* block comment forcing the JSONC path */
+  "internal_operations_model": "https://example.com/a/*b*/c"
+}
+""",
+        encoding="utf-8",
+    )
+    assert get_setting("internal_operations_model", cwd=_isolated_settings) == "https://example.com/a/*b*/c"
+
+
+def test_block_comment_does_not_merge_split_tokens(_isolated_settings: Path) -> None:
+    """A `/* */` comment is replaced by whitespace, so it cannot splice adjacent tokens into a value."""
+    pi_dir = _isolated_settings / ".pi"
+    pi_dir.mkdir()
+    (pi_dir / "pi-config-settings.json").write_text('{"dco": tr/**/ue}', encoding="utf-8")
+    assert get_setting("dco", cwd=_isolated_settings) is False
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        # A `#` line comment is not JSONC: the whole file is rejected, never half-parsed.
+        '{\n  # exclude src/*.py\n  "dco": true\n}\n',
+        # `/*` inside a `#` comment must not open a block comment either — rejection is whole-file.
+        '{\n  # glob src/*.py\n  "dco": true,\n  /* real block comment */\n  "coms_max_hops": 8\n}\n',
+    ],
+)
+def test_hash_comment_settings_rejected_matching_ts(_isolated_settings: Path, raw: str) -> None:
+    """`#` comments are rejected (TS `project-settings.ts` parity), falling back to defaults."""
+    pi_dir = _isolated_settings / ".pi"
+    pi_dir.mkdir()
+    (pi_dir / "pi-config-settings.json").write_text(raw, encoding="utf-8")
+    assert get_setting("dco", cwd=_isolated_settings) is False
+    assert get_setting("coms_max_hops", cwd=_isolated_settings) == 5
+
+
+def test_trailing_comma_settings_rejected_matching_ts(_isolated_settings: Path) -> None:
+    """Trailing commas are rejected cleanly (TS `project-settings.ts`, `podman-peer-image.mjs`,
+    `statuspage.py`, `backup-failover.ts` parity), falling back to defaults without crashing."""
+    pi_dir = _isolated_settings / ".pi"
+    pi_dir.mkdir()
+    (pi_dir / "pi-config-settings.json").write_text(
+        '{\n  "dco": true,\n}\n',
+        encoding="utf-8",
+    )
+    assert get_setting("dco", cwd=_isolated_settings) is False
+
+
+def test_unterminated_block_comment_falls_back_without_leaking_values(
+    _isolated_settings: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """An unterminated `/*` rejects the file, falls back to defaults, and never logs file values."""
+    pi_dir = _isolated_settings / ".pi"
+    pi_dir.mkdir()
+    (pi_dir / "pi-config-settings.json").write_text(
+        '{"internal_operations_model": "secret-unterminated-val", /* unterminated',
+        encoding="utf-8",
+    )
+    with caplog.at_level(logging.DEBUG, logger="myk_pi_tools.settings.commands"):
+        default = SETTINGS_KEYS["internal_operations_model"]["default"]
+        assert get_setting("internal_operations_model", cwd=_isolated_settings) == default
+    assert "settings_file_parse_failed" in caplog.text
+    assert "secret-unterminated-val" not in caplog.text
+    failed = [r for r in caplog.records if "settings_file_parse_failed" in r.getMessage()]
+    assert failed
+    assert all(r.exc_info is None for r in failed)
 
 
 def test_legacy_jsonc_settings_file_is_ignored(_isolated_settings: Path) -> None:
@@ -192,6 +336,46 @@ def test_corrupt_legacy_is_refused(
     assert not _migrated_path(pi_dir).exists()
     assert "settings_legacy_jsonc_corrupt" in caplog.text
     assert "secret-value" not in caplog.text
+
+
+@pytest.mark.parametrize(
+    "error",
+    [ValueError("boom"), RecursionError("deep"), MemoryError("oom")],
+)
+def test_migrate_legacy_settings_handles_roundtrip_errors_without_commentjson(
+    _isolated_settings: Path,
+    caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
+    error: Exception,
+) -> None:
+    """A payload round-trip failure of any kind reads as corrupt (#1765), never raises."""
+    monkeypatch.setitem(sys.modules, "commentjson", None)
+    monkeypatch.setitem(sys.modules, "lark", None)
+    monkeypatch.setitem(sys.modules, "lark.exceptions", None)
+
+    pi_dir = _isolated_settings / ".pi"
+    pi_dir.mkdir()
+    legacy = pi_dir / LEGACY_SETTINGS_FILENAME
+    legacy.write_text(json.dumps({"internal_operations_model": "from-jsonc"}), encoding="utf-8")
+
+    real_loads = json.loads
+    calls = {"n": 0}
+
+    def loads_first_call_only(text: str) -> dict[str, object]:
+        calls["n"] += 1
+        if calls["n"] == 1:
+            return real_loads(text)  # _read_legacy_settings parses the legacy file fine
+        raise error  # _migrate_legacy_settings payload verification round-trip
+
+    monkeypatch.setattr(settings_commands.json, "loads", loads_first_call_only)
+
+    with caplog.at_level(logging.WARNING, logger="myk_pi_tools.settings.commands"):
+        settings_commands._migrate_legacy_settings(pi_dir, scope="project")
+
+    assert "settings_legacy_jsonc_corrupt" in caplog.text
+    assert legacy.exists()
+    assert not (pi_dir / SETTINGS_FILENAMES[0]).exists()
+    assert not _migrated_path(pi_dir).exists()
 
 
 def test_tracked_legacy_refused_in_project_scope(
@@ -486,25 +670,103 @@ def test_plain_json_settings_do_not_import_commentjson(
         encoding="utf-8",
     )
     monkeypatch.setitem(sys.modules, "commentjson", None)
+    monkeypatch.setitem(sys.modules, "lark", None)
+    monkeypatch.setitem(sys.modules, "lark.exceptions", None)
 
     result = get_settings(("internal_operations_model", "coms_max_hops"), cwd=_isolated_settings)
     assert result == {"internal_operations_model": "https://example.com/plain", "coms_max_hops": 9}
 
 
-def test_commented_json_settings_fall_back_to_commentjson(
+def test_malformed_project_settings_falls_back_to_default(
+    _isolated_settings: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Truncated JSON is skipped (#1765): commentjson's LarkError must not escape resolution."""
+    pi_dir = _isolated_settings / ".pi"
+    pi_dir.mkdir()
+    (pi_dir / "pi-config-settings.json").write_text('{"desktop_notifications": ', encoding="utf-8")
+
+    with caplog.at_level(logging.DEBUG, logger="myk_pi_tools.settings.commands"):
+        assert get_setting("dco", cwd=_isolated_settings) is False
+    assert any(
+        record.levelno == logging.DEBUG and "settings_file_parse_failed" in record.getMessage()
+        for record in caplog.records
+    )
+
+    result = CliRunner().invoke(cli, ["settings", "get", "dco"])
+    assert result.exit_code == 0, result.output
+    assert result.exception is None
+    assert json.loads(result.stdout) == {"dco": False}
+
+
+def test_malformed_project_settings_falls_back_to_global(_isolated_settings: Path) -> None:
+    pi_dir = _isolated_settings / ".pi"
+    pi_dir.mkdir()
+    (pi_dir / "pi-config-settings.json").write_text('{"desktop_notifications": ', encoding="utf-8")
+    home_pi = Path.home() / ".pi"
+    home_pi.mkdir()
+    (home_pi / "pi-config-settings.json").write_text(json.dumps({"coms_max_hops": 9}), encoding="utf-8")
+
+    assert get_setting("coms_max_hops", cwd=_isolated_settings) == 9
+
+    result = CliRunner().invoke(cli, ["settings", "get", "coms_max_hops"])
+    assert result.exit_code == 0, result.output
+    assert result.exception is None
+    assert json.loads(result.stdout) == {"coms_max_hops": 9}
+
+
+def test_malformed_global_settings_falls_back_to_default(_isolated_settings: Path) -> None:
+    home_pi = Path.home() / ".pi"
+    home_pi.mkdir()
+    (home_pi / "pi-config-settings.json").write_text('{"desktop_notifications": ', encoding="utf-8")
+
+    assert get_setting("coms_max_hops", cwd=_isolated_settings) == 5
+
+    result = CliRunner().invoke(cli, ["settings", "get", "coms_max_hops"])
+    assert result.exit_code == 0, result.output
+    assert result.exception is None
+    assert json.loads(result.stdout) == {"coms_max_hops": 5}
+
+
+def test_commented_json_settings_parse_without_commentjson(
     _isolated_settings: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    """`//` and `/* */` comments parse via the stdlib stripper — commentjson/lark never load."""
     pi_dir = _isolated_settings / ".pi"
     pi_dir.mkdir()
     (pi_dir / "pi-config-settings.json").write_text(
-        '{\n  // comment triggers commentjson fallback\n  "coms_max_hops": 8\n}\n',
+        """{
+  // line comment
+  "dco": true,
+  /* single-line block comment */
+  /* multi-line
+     block comment */
+  "coms_max_hops": 8
+}
+""",
         encoding="utf-8",
     )
-    monkeypatch.delitem(sys.modules, "commentjson", raising=False)
+    monkeypatch.setitem(sys.modules, "commentjson", None)
+    monkeypatch.setitem(sys.modules, "lark", None)
+    monkeypatch.setitem(sys.modules, "lark.exceptions", None)
 
     assert get_setting("coms_max_hops", cwd=_isolated_settings) == 8
-    assert "commentjson" in sys.modules
+    assert get_setting("dco", cwd=_isolated_settings) is True
+
+
+def test_deeply_nested_unknown_key_does_not_drop_known_settings(_isolated_settings: Path) -> None:
+    """Qodo 61b22974: a 80-level-deep unknown key must not make the CLI drop valid settings."""
+    pi_dir = _isolated_settings / ".pi"
+    pi_dir.mkdir()
+    nested = '{"a": ' * 80 + "1" + "}" * 80
+    (pi_dir / "pi-config-settings.json").write_text(
+        f'{{"dco": true, "coms_max_hops": 9, "extra": {nested}}}',
+        encoding="utf-8",
+    )
+
+    assert get_setting("dco", cwd=_isolated_settings) is True
+    assert get_setting("coms_max_hops", cwd=_isolated_settings) == 9
 
 
 def test_retired_settings_keys_are_ignored_without_error(_isolated_settings: Path) -> None:
