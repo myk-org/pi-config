@@ -5,6 +5,7 @@ import { cn } from "@/lib/utils";
 import type { SessionInfo, TokenUsage } from "@/types";
 import type { PanelTab } from "@/components/SidePanel";
 import { formatCompactTotal, formatExactTotal } from "@/lib/format-total";
+import { formatSessionCostTooltip, formatSessionCostUsd } from "../../../../shared/session-usage.ts";
 import { createLogger } from "@/lib/create-logger";
 import { supportsReasoning, THINKING_LEVELS } from "@/lib/model-capabilities";
 import {
@@ -244,6 +245,14 @@ export function InfoBar({ session, model, tokens, send, onMessage, activePanel, 
 
   const pausedCronCount = cronTasks.tasks.filter((t) => t.paused).length;
   const activeCronCount = Math.max(0, cronTasks.count - pausedCronCount);
+  const hasSessionCost =
+    typeof session.sessionCostUsd === "number" &&
+    Number.isFinite(session.sessionCostUsd) &&
+    session.sessionCostUsd >= 0;
+  const sessionCostLabel = hasSessionCost ? formatSessionCostUsd(session.sessionCostUsd!) : null;
+  const sessionCostTooltip = hasSessionCost
+    ? formatSessionCostTooltip(session.sessionCostUsd!, session.sessionUsageTotals)
+    : undefined;
 
   return (
     <div
@@ -399,6 +408,33 @@ export function InfoBar({ session, model, tokens, send, onMessage, activePanel, 
           the model actually received last turn (fresh + cache), not the running
           turn's fresh-token count. */}
       <span className={cn("inline-flex items-center tabular-nums shrink-0 border-l border-border pl-2", pctColor)} title={`Context window usage: ${promptTokens.toLocaleString()} / ${ctxWin.toLocaleString()} tokens (${input.toLocaleString()} fresh + ${cache.toLocaleString()} cache-read${cacheWrite ? ` + ${cacheWrite.toLocaleString()} cache-write` : ""})`}>ctx {pct.toFixed(1)}%/{fk(ctxWin)}</span>
+
+      {/* Live cumulative session cost — compact mobile display (Row 2 is hidden on max-md). */}
+      {sessionCostLabel && (
+        isReadOnlySubagent ? (
+          <span
+            data-testid="pidash-session-cost-mobile"
+            className="hidden max-md:inline-flex items-center tabular-nums font-mono text-green-600 dark:text-green-400 shrink-0 border-l border-border pl-1.5"
+            title={sessionCostTooltip}
+          >
+            {sessionCostLabel}
+          </span>
+        ) : (
+          <button
+            type="button"
+            data-testid="pidash-session-cost-mobile"
+            className={cn(
+              "hidden max-md:inline-flex items-center tabular-nums font-mono shrink-0 border-l border-border pl-1.5 transition-colors cursor-pointer",
+              activePanel === "usage" ? "text-primary" : "text-green-600 dark:text-green-400 hover:underline",
+            )}
+            onClick={() => onOpenPanel?.("usage")}
+            aria-label={`Session cost ${sessionCostLabel} — click to open Usage panel`}
+            title={sessionCostTooltip}
+          >
+            {sessionCostLabel}
+          </button>
+        )
+      )}
       </div>
 
       {/* Actions zone — right-aligned via ml-auto; wraps cleanly onto a second
@@ -670,6 +706,33 @@ export function InfoBar({ session, model, tokens, send, onMessage, activePanel, 
             <span title={`Reasoning tokens: ${(tokens?.reasoning ?? 0).toLocaleString()}`}>{fk(tokens?.reasoning ?? 0)}</span>
           )}
         </span>
+
+        {/* Live cumulative session cost — matches TUI status footer ($X.XXX). */}
+        {sessionCostLabel && (
+          isReadOnlySubagent ? (
+            <span
+              data-testid="pidash-session-cost"
+              className="tabular-nums font-mono text-green-600 dark:text-green-400 shrink-0 border-l border-border pl-2.5"
+              title={sessionCostTooltip}
+            >
+              {sessionCostLabel}
+            </span>
+          ) : (
+            <button
+              type="button"
+              data-testid="pidash-session-cost"
+              className={cn(
+                "inline-flex items-center tabular-nums font-mono shrink-0 border-l border-border pl-2.5 transition-colors cursor-pointer",
+                activePanel === "usage" ? "text-primary" : "text-green-600 dark:text-green-400 hover:underline",
+              )}
+              onClick={() => onOpenPanel?.("usage")}
+              aria-label={`Session cost ${sessionCostLabel} — click to open Usage panel`}
+              title={sessionCostTooltip}
+            >
+              {sessionCostLabel}
+            </button>
+          )
+        )}
 
         {/* Trail savings — mount only when reported (no dead invisible spacer). */}
         {session.trailTokenSavings !== undefined && (

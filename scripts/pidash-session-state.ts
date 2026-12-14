@@ -24,6 +24,7 @@ import {
 } from "../extensions/shared/pidash-transcript-reducer.ts";
 import { initialActivityState } from "../extensions/pidash/activity-state.ts";
 import { createLogger } from "../extensions/shared/logger.ts";
+import { normalizeSessionCostUsd, normalizeSessionUsageTotals } from "../extensions/shared/session-usage.ts";
 
 const log = createLogger("pidash");
 
@@ -146,6 +147,8 @@ export function buildSessionUpdatedBroadcast(
     afkActive?: unknown;
     afkReason?: unknown;
     afkActivatedAt?: unknown;
+    sessionCostUsd?: unknown;
+    sessionUsageTotals?: unknown;
   },
 ): { type: "session_updated"; session: Record<string, unknown> } {
   const wire: Record<string, unknown> = { ...session };
@@ -156,6 +159,8 @@ export function buildSessionUpdatedBroadcast(
   }
   if (parsed?.afkActive === false || parsed?.afkReason === null) wire.afkReason = null;
   if (parsed?.afkActive === false || parsed?.afkActivatedAt === null) wire.afkActivatedAt = null;
+  if (parsed?.sessionCostUsd === null) wire.sessionCostUsd = null;
+  if (parsed?.sessionUsageTotals === null) wire.sessionUsageTotals = null;
   return { type: "session_updated", session: wire };
 }
 
@@ -1326,6 +1331,10 @@ export function forwardBrowserUiResponse(
 function registeredSession(parsed: any): SessionInfo {
   const activity = parsed.activity === "working" || parsed.activity === "waiting_for_input" ? parsed.activity : "idle";
   const streaming = typeof parsed.streaming === "boolean" ? parsed.streaming : false;
+  const sessionUsageTotals = normalizeSessionUsageTotals(parsed.sessionUsageTotals);
+  const sessionCostUsd =
+    normalizeSessionCostUsd(parsed.sessionCostUsd) ??
+    (sessionUsageTotals ? sessionUsageTotals.cost : undefined);
   return {
     sessionId: parsed.sessionId || `${parsed.pid}:${parsed.cwd}`,
     pid: parsed.pid,
@@ -1372,6 +1381,8 @@ function registeredSession(parsed: any): SessionInfo {
       ? { projectSlug: parsed.projectSlug.trim() }
       : {}),
     trailTokenSavings: Number.isSafeInteger(parsed.trailTokenSavings) && parsed.trailTokenSavings >= 0 ? parsed.trailTokenSavings : undefined,
+    ...(sessionCostUsd !== undefined ? { sessionCostUsd } : {}),
+    ...(sessionUsageTotals ? { sessionUsageTotals } : {}),
     worktreeCount: Number.isSafeInteger(parsed.worktreeCount) && parsed.worktreeCount >= 0 ? parsed.worktreeCount : undefined,
     worktreeDirtyCount: Number.isSafeInteger(parsed.worktreeDirtyCount) && parsed.worktreeDirtyCount >= 0 ? parsed.worktreeDirtyCount : undefined,
     inLinkedWorktree: typeof parsed.inLinkedWorktree === "boolean" ? parsed.inLinkedWorktree : undefined,
@@ -1606,6 +1617,20 @@ export function updatePidashSession(session: SessionInfo, parsed: any): void {
   if (typeof parsed.supportsImages === "boolean") session.supportsImages = parsed.supportsImages;
   if (parsed.trailTokenSavings !== undefined && Number.isSafeInteger(parsed.trailTokenSavings) && parsed.trailTokenSavings >= 0) {
     session.trailTokenSavings = parsed.trailTokenSavings;
+  }
+  const nextUsageTotals = normalizeSessionUsageTotals(parsed.sessionUsageTotals);
+  if (nextUsageTotals) {
+    session.sessionUsageTotals = nextUsageTotals;
+  } else if (parsed.sessionUsageTotals === null) {
+    session.sessionUsageTotals = undefined;
+  }
+  const nextCostUsd = normalizeSessionCostUsd(parsed.sessionCostUsd);
+  if (nextCostUsd !== undefined) {
+    session.sessionCostUsd = nextCostUsd;
+  } else if (nextUsageTotals) {
+    session.sessionCostUsd = nextUsageTotals.cost;
+  } else if (parsed.sessionCostUsd === null) {
+    session.sessionCostUsd = undefined;
   }
   if (parsed.worktreeCount !== undefined && Number.isSafeInteger(parsed.worktreeCount) && parsed.worktreeCount >= 0) {
     session.worktreeCount = parsed.worktreeCount;

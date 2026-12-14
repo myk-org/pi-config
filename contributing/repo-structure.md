@@ -170,6 +170,7 @@ pi-config/
 │   │   ├── daemon-manager.ts        # Deep shared daemon client & lifecycle manager (spawn, health, WebSocket, heartbeat, reconnect, shutdown, /start|stop|restart|status, daemon_manage tool) — shared by pidash, pidiff, and statuspage
 │   │   ├── ui-bridge.ts            # #968 bidirectional prompt bridging (select/confirm/input in TUI + browser, first answer wins; re-exports hasInteractiveTui)
 │   │   ├── pidash-transcript-reducer.ts # Pure browser-safe transcript reducer shared by pidash daemon and pidash-ui (#1398)
+│   │   ├── session-usage.ts         # Shared zero-dep cumulative session usage & USD cost scanner (`scanSessionUsage`, `formatSessionCostUsd`, `formatSessionCostTooltip`, wire normalizers) used by TUI footer (`status-bar.ts`), `pidash.ts`, `pidash-session-state.ts`, and `pidash-ui` (#1769)
 │   │   ├── live-ctx.ts              # isLiveExtensionCtx / hasInteractiveTui / resolveSessionStartCtx / firstLiveExtensionCtx
 │   │   ├── session-bridge.ts        # Unified per-session globalThis[Symbol.for(...)] Map bridge (taskStore, workload, malformedRecovery, comsActive, streamLoopAborted) with auto-pruning (#1364, #1374)
 │   │   ├── file-lock.ts             # Shared cross-process file/dir locking + syncSleep

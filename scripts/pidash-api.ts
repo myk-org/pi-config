@@ -3110,6 +3110,14 @@ export function createPidashApiRouter(deps: PidashApiDeps) {
               active: activeSessions.length,
               afk: activeSessions.filter((s) => s.afkActive === true).length,
               subagents: activeSessions.filter((s) => s.subagentChild === true).length,
+              activeCostUsd: activeSessions.reduce(
+                (sum, s) =>
+                  sum +
+                  (typeof s.sessionCostUsd === "number" && Number.isFinite(s.sessionCostUsd) && s.sessionCostUsd > 0
+                    ? s.sessionCostUsd
+                    : 0),
+                0,
+              ),
               sessions: allSessions,
             },
             peers,

@@ -13,7 +13,12 @@ import { createLogger } from "../shared/logger.js";
 
 const log = createLogger("usage-recording");
 
-export type PiAppendUsageTarget = Pick<ExtensionAPI, "appendUsage"> | null | undefined;
+export type PiAppendUsageTarget =
+  | (Pick<ExtensionAPI, "appendUsage"> & {
+      events?: { emit?: (event: string, data?: unknown) => void };
+    })
+  | null
+  | undefined;
 
 export interface ModelUsageSummary {
   provider: string;
@@ -241,6 +246,16 @@ export function appendSessionUsage(
 
   try {
     pi.appendUsage(payload);
+    try {
+      pi.events?.emit?.("pidash:usage-recorded", {
+        kind,
+        provider,
+        model,
+        costTotal: usage.cost.total,
+      });
+    } catch {
+      /* pidash listener unavailable */
+    }
     log.debug("append_usage_recorded", {
       kind,
       provider,

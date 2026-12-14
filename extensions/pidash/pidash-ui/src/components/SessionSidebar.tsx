@@ -9,6 +9,7 @@ import { sessionActivityDisplay } from "@/lib/activity-display";
 import { isPeerBusy } from "../../../../coms/coms-registry-core.ts";
 import { loadTheme, setTheme, type Theme } from "@/lib/theme";
 import { createLogger } from "@/lib/create-logger";
+import { formatSessionCostTooltip, formatSessionCostUsd } from "../../../../shared/session-usage.ts";
 import { capSessionIdSet, isSessionWaitingForInput, MAX_PERSISTED_SESSION_IDS, partitionSidebarSessions, sessionRowDisplayLabel } from "@/lib/pidash-ux-helpers";
 
 const log = createLogger("SessionSidebar");
@@ -378,6 +379,15 @@ export function SessionSidebar({
               </span>
             )}
             <span className="truncate min-w-0 flex-1">{displayLabel}</span>
+            {s.active && typeof s.sessionCostUsd === "number" && Number.isFinite(s.sessionCostUsd) && s.sessionCostUsd > 0 && (
+              <span
+                data-testid="sidebar-session-cost"
+                className="text-[9px] shrink-0 tabular-nums font-mono text-green-600 dark:text-green-400"
+                title={formatSessionCostTooltip(s.sessionCostUsd, s.sessionUsageTotals)}
+              >
+                {formatSessionCostUsd(s.sessionCostUsd)}
+              </span>
+            )}
             {modelPill && (
               <Badge
                 variant="outline"
@@ -568,6 +578,15 @@ export function SessionSidebar({
             </span>
           )}
           <span className="shrink-0">{ago(s.startedAt)}</span>
+          {s.active && typeof s.sessionCostUsd === "number" && Number.isFinite(s.sessionCostUsd) && s.sessionCostUsd > 0 && (
+            <span
+              data-testid="sidebar-session-cost"
+              className="shrink-0 tabular-nums font-mono text-green-600 dark:text-green-400"
+              title={formatSessionCostTooltip(s.sessionCostUsd, s.sessionUsageTotals)}
+            >
+              {formatSessionCostUsd(s.sessionCostUsd)}
+            </span>
+          )}
           {isWaiting && (
             <span className="shrink-0 rounded px-1 bg-cyan-500/15 text-cyan-600 dark:text-cyan-400 font-medium whitespace-nowrap">
               waiting for input

@@ -206,6 +206,9 @@ function handlePiMessage(ws: any, parsed: any, getPiClient: () => any, setPiClie
       typeof parsed.statuspagePort === "number" && parsed.statuspagePort > 0 ? parsed.statuspagePort : null;
     piClient.session.statuspageSlug =
       typeof parsed.statuspageSlug === "string" && parsed.statuspageSlug.trim() ? parsed.statuspageSlug.trim() : null;
+    // Clear prior session's usage before applying switched session payload so costs never leak across switches.
+    piClient.session.sessionCostUsd = undefined;
+    piClient.session.sessionUsageTotals = undefined;
     updatePidashSession(piClient.session, parsed);
     if (typeof parsed.afkActive !== "boolean") {
       piClient.session.afkActive = false;
