@@ -2233,18 +2233,21 @@ def test_resumed_oversized_record_tail_is_not_parsed_as_usage(tmp_path: Path, mo
     db_path = tmp_path / "usage.db"
 
     header = _session_header("frag-1", str(sb_dir / "workspace"), "2026-05-10T10:00:00Z")
-    # Craft an oversized line whose tail starting right after the 1024-byte budget is a valid usage JSON!
+    # Place forged_tail starting at the EXACT 1024-byte resume boundary so sync 2 resumes directly on `{`.
     forged_tail = _assistant_turn(
         ts="2026-05-10T10:01:00Z", provider="google", model="gemini-4-carbon", inp=999, out=999, cost_total=99.0
     )
-    pad_len = max(600, 1024 - len(header.encode("utf-8")) + 10)
-    oversized_with_forged_tail = ('{"pad":"' + ("x" * pad_len)) + forged_tail
+    prefix = '{"pad":"'
+    pad_len = 1024 - len(header.encode("utf-8")) - len(prefix)
+    assert pad_len > 512
+    oversized_with_forged_tail = prefix + ("x" * pad_len) + forged_tail
     legit_turn = _assistant_turn(
         ts="2026-05-10T10:02:00Z", provider="google", model="gemini-4-carbon", inp=100, out=50, cost_total=0.25
     )
-    (sb_sess / "frag.jsonl").write_text(header + oversized_with_forged_tail + legit_turn, encoding="utf-8")
+    frag_file = sb_sess / "frag.jsonl"
+    frag_file.write_text(header + oversized_with_forged_tail + legit_turn, encoding="utf-8")
 
-    # Sync 1 stops mid-way through the oversized record due to the 1024-byte budget
+    # Sync 1 stops mid-way through the oversized record right at byte 1024 (start of forged_tail)
     usage_db.sync_usage_db(
         db_path=db_path,
         sessions_dir=sessions_dir,
@@ -2252,6 +2255,15 @@ def test_resumed_oversized_record_tail_is_not_parsed_as_usage(tmp_path: Path, mo
         coms_peers_dir=tmp_path / "empty-peers",
         force=True,
     )
+    conn = sqlite3.connect(str(db_path))
+    try:
+        offset_after_sync1 = int(
+            conn.execute("SELECT byte_offset FROM indexed_files WHERE path = ?", (str(frag_file),)).fetchone()[0]
+        )
+    finally:
+        conn.close()
+    assert offset_after_sync1 == 1024
+    assert frag_file.read_bytes()[offset_after_sync1:].startswith(forged_tail.encode("utf-8"))
     # Sync 2 (and 3 if needed) finishes draining the oversized tail without counting forged_tail,
     # then indexes legit_turn accurately.
     usage_db.sync_usage_db(
