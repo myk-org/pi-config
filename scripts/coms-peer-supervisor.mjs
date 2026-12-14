@@ -340,13 +340,6 @@ async function startPodmanPeer() {
   const hostQodoDir = resolveHostQodoDir(os.homedir(), { logger: log });
   const hostQodoLauncher = hostQodoDir ? resolveHostQodoLauncher(hostQodoDir) : null;
 
-  // Stop any previous container with the same verified identity-hashed container name
-  // BEFORE preparing the sandbox workspace or snapshotting `agent-dir/sessions` so the
-  // old container cannot concurrently mutate files or symlinks during host inspection.
-  try {
-    execFileSync("podman", ["rm", "-f", "--", containerName], { stdio: "ignore", timeout: 15_000 });
-  } catch { /* not running */ }
-
   let workspacePath;
   let workspaceSourceCwd = cwd;
   try {
@@ -421,6 +414,13 @@ async function startPodmanPeer() {
   if (hostProjectDataDir && !prepareWorkspaceProjectDataMountpoint(workspacePath)) {
     hostProjectDataDir = null;
   }
+
+  // Stop any previous container with the same verified identity-hashed container name
+  // ONLY AFTER workspace preparation succeeds so a failed launch (e.g. non-Git cwd or
+  // failed clone) never kills an already-running peer.
+  try {
+    execFileSync("podman", ["rm", "-f", "--", containerName], { stdio: "ignore", timeout: 15_000 });
+  } catch { /* not running */ }
 
   const containerEnv = scrubPeerEnv();
   // Resolve GitHub token via host `gh auth token` if not already in env (never logged, never in argv)
