@@ -1122,7 +1122,7 @@ export function isReadOnlyPiInternalPath(
 const SHELL_OPERATORS = new Set(["|", "||", "&&", ";", "&", "(", ")", "{", "}", "!", "\n"]);
 const SHELL_WRAPPERS = new Set(["env", "sudo", "nice", "nohup", "command", "exec", "time", "builtin", "rtk"]);
 const CD_TARGET_RE = /(?:^|[;&|(\n])\s*(?:builtin\s+)?(?:cd|pushd)(?:\s+-[LP]+)*(?:\s+--)?\s+(?:"([^"]+)"|'([^']+)'|([^\s;&|)\n]+))/;
-const DYNAMIC_EXPANSION_RE = /\$\{|\$\(|`|\$[A-Za-z_@*#?0-9-]/;
+const DYNAMIC_EXPANSION_RE = /\$\{|\$\(|`|\$[A-Za-z_@*#?!$0-9-]/;
 const REDIR_OP_ONLY_RE = /^[0-9]*(?:<>|>>|>\|?|<|<&|>&|&>>?)$/;
 const REDIR_ATTACHED_RE = /^[0-9]*(?:<>|>>|>\|?|<|&>>?)(.+)$/;
 const HEREDOC_OR_HERESTRING_OP_ONLY_RE = /^[0-9]*(?:<<-?|<<<)$/;
@@ -1155,12 +1155,13 @@ function stripOuterQuotes(tok: string): string {
 }
 
 const SINGLE_PASS_VAR_RE =
-  /\$\{([A-Za-z_][A-Za-z0-9_]*)(?:(:-|-|:=)([^{}]*))?\}|\$([A-Za-z_][A-Za-z0-9_]*)/g;
+  /\$\$|\$\{([A-Za-z_][A-Za-z0-9_]*)(?:(:-|-|:=)([^{}]*))?\}|\$\{|\$([A-Za-z_][A-Za-z0-9_]*)|\$[@*#?!0-9(-]|`/g;
 
 /**
  * Single-pass variable substitution matching Bash semantics: a substituted variable value is
  * NEVER re-scanned for `$` parameter syntax (only an unexpanded `fallback` branch recurses),
- * and `hasDynamic` reports whether any unresolved/dynamic `$` expansion remained in the input.
+ * and `hasDynamic` reports whether any unresolved/dynamic `$` expansion (including `$$`, `$!`,
+ * `$?`, `$#`, `$*`, `$@`, `$-`, `$0`-`$9`, `$(`, `` ` ``, or complex `${...}`) remained.
  */
 function expandKnownVarsDetailed(
   str: string,
@@ -1184,8 +1185,12 @@ function expandKnownVarsDetailed(
     const op = m[2];
     const fallback = m[3];
     const bareName = m[4];
-    const name = bracedName ?? bareName!;
-    if (dynamicVars?.has(name)) {
+    const name = bracedName ?? bareName;
+    if (!name) {
+      // Matched `$$`, complex `${`, `$!`, `$?`, `$#`, `$*`, `$@`, `$-`, `$0`-`$9`, `$(`, or `` ` ``.
+      hasDynamic = true;
+      out += full;
+    } else if (dynamicVars?.has(name)) {
       hasDynamic = true;
       out += full;
     } else if (op) {

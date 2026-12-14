@@ -2336,4 +2336,12 @@ describe("installed skill read/execute-only exemption (#1780)", () => {
     assert.equal((await runBash(`cat '${ctrlName}'`))?.block, true);
     assert.equal((await runBash(`cat "${ctrlName}"`))?.block, true);
   });
+
+  it("blocks Bash process-ID $$ or $! special parameter expansions adjacent to known var names", async () => {
+    const { runBash } = setupSkillFixture();
+    // `$$HOME` expands to `<pid>HOME` in Bash, never `$` + `$HOME`; scanner must flag dynamic/unresolved.
+    assert.equal((await runBash('A=inside.txt; cat "$$A/file"'))?.block, true);
+    assert.equal((await runBash('cat "$$/secret"'))?.block, true);
+    assert.equal((await runBash('cat "$!/secret"'))?.block, true);
+  });
 });
