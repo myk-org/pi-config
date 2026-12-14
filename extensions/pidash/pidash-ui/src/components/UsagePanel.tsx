@@ -187,8 +187,13 @@ export function groupUsageSessions(sessions: UsageSessionRow[]): GroupedUsageSes
     nodes.push(node);
     nodeByKey.set(sKey, node);
     const sid = (s.session_id || "").trim();
-    if (sid && !mainKeyBySessionId.has(sid)) {
-      mainKeyBySessionId.set(sid, sKey);
+    if (sid) {
+      // Pick the canonical copy deterministically by period-invariant session_key ascending
+      // so period spend ordering never moves a peer group between duplicate session UUIDs.
+      const prevKey = mainKeyBySessionId.get(sid);
+      if (!prevKey || sKey < prevKey) {
+        mainKeyBySessionId.set(sid, sKey);
+      }
     }
   }
 
@@ -461,6 +466,7 @@ export function UsagePanel({ session, notify }: Props) {
   const requestSeqRef = useRef(0);
   const abortRef = useRef<AbortController | null>(null);
   const activeDaysScopeKeyRef = useRef<string>("");
+  const lastAutoExpandedSelectionRef = useRef<string>("");
   const hasCustomRange = Boolean(fromDay || toDay);
   const currentScopeKey = selectedProjectKey
     ? `${selectedProjectKey}\0${selectedSessionId || ""}`
@@ -479,6 +485,54 @@ export function UsagePanel({ session, notify }: Props) {
     writeLocal(STORAGE_PROJECT_KEY, selectedProjectKey);
     writeLocal(STORAGE_SESSION_KEY, selectedProjectKey ? selectedSessionId : "");
   }, [selectedProjectKey, selectedSessionId]);
+
+  // Auto-expand the owning project & peer group when a peer selection is restored on reload
+  // or resolved after a data fetch/refresh, without fighting subsequent manual collapse.
+  useEffect(() => {
+    if (!selectedProjectKey || !selectedSessionId) {
+      lastAutoExpandedSelectionRef.current = "";
+      return;
+    }
+    if (!data) return;
+    const target = `${selectedProjectKey}\0${selectedSessionId}`;
+    if (lastAutoExpandedSelectionRef.current === target) return;
+    const proj = data.projects.find((p) => p.project_key === selectedProjectKey);
+    if (!proj) return;
+    lastAutoExpandedSelectionRef.current = target;
+
+    setExpandedProjects((prev) => {
+      if (prev.has(selectedProjectKey)) return prev;
+      const next = new Set(prev);
+      next.add(selectedProjectKey);
+      writeLocal(STORAGE_EXPANDED_PROJECTS_KEY, JSON.stringify(Array.from(next)));
+      return next;
+    });
+
+    const grouped = groupUsageSessions(proj.sessions);
+    let peerGroupToOpen = "";
+    for (const node of grouped.nodes) {
+      if (node.peers.some((peer) => sessionKeyOf(peer) === selectedSessionId || peer.session_id === selectedSessionId)) {
+        const parentExpandId = (node.session.session_id || "").trim() || sessionKeyOf(node.session);
+        peerGroupToOpen = usageParentPeersKey(selectedProjectKey, parentExpandId);
+        break;
+      }
+    }
+    if (
+      !peerGroupToOpen &&
+      grouped.orphanPeers.some((peer) => sessionKeyOf(peer) === selectedSessionId || peer.session_id === selectedSessionId)
+    ) {
+      peerGroupToOpen = usageOrphanPeersKey(selectedProjectKey);
+    }
+    if (peerGroupToOpen) {
+      setExpandedPeerGroups((prev) => {
+        if (prev.has(peerGroupToOpen)) return prev;
+        const next = new Set(prev);
+        next.add(peerGroupToOpen);
+        persistExpandedPeerGroups(next);
+        return next;
+      });
+    }
+  }, [data, selectedProjectKey, selectedSessionId]);
 
   const fetchUsage = useCallback(
     async (
@@ -651,7 +705,8 @@ export function UsagePanel({ session, notify }: Props) {
       let peerGroupToOpen = "";
       for (const node of grouped.nodes) {
         if (node.peers.some((peer) => sessionKeyOf(peer) === sessionId || peer.session_id === sessionId)) {
-          peerGroupToOpen = usageParentPeersKey(projectKey, sessionKeyOf(node.session));
+          const parentExpandId = (node.session.session_id || "").trim() || sessionKeyOf(node.session);
+          peerGroupToOpen = usageParentPeersKey(projectKey, parentExpandId);
           break;
         }
       }
@@ -1636,7 +1691,8 @@ export function UsagePanel({ session, notify }: Props) {
                                   const sKey = sessionKeyOf(s);
                                   const peerCount = node.peers.length;
                                   const peerNoun = peerCount === 1 ? "peer" : "peers";
-                                  const peerGroupKey = usageParentPeersKey(p.project_key, sKey);
+                                  const parentExpandId = (s.session_id || "").trim() || sKey;
+                                  const peerGroupKey = usageParentPeersKey(p.project_key, parentExpandId);
                                   const peersExpanded = peerCount > 0 && expandedPeerGroups.has(peerGroupKey);
                                   return (
                                     <div key={sKey} data-usage-parent-node={sKey} className="space-y-0.5">

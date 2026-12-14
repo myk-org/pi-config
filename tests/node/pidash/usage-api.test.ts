@@ -235,11 +235,14 @@ function makeMockUsagePayload(period: string, cost: number) {
         models: [modelA],
         sessions: [
           {
+            session_key: "sess-alpha-1",
             session_id: "sess-alpha-1",
             session_name: "Alpha Session",
             session_cwd: "/workspace/alpha/.worktrees/feat-1",
             first_ts: "2026-05-30T13:00:00Z",
             last_ts: "2026-05-30T14:00:00Z",
+            is_peer: false,
+            parent_session_id: "",
             turns: 8,
             cost_usd: cost,
             total_tokens: 7400,
@@ -512,8 +515,25 @@ describe("UsagePanel collapsible UI parity (#1632)", () => {
     assert.equal(elements(container, "button").find((b) => b.getAttribute("data-cal-day") === "2026-05-10")?.getAttribute("data-active-day"), "false");
   });
 
-  it("exposes is_peer and parent_session_id on /api/usage and renders indented collapsible peer sub-trees with orphan fallback & reload persistence (#1778)", async () => {
-    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-usage-nested-peers-"));
+  function makeNestedPeersPayload() {
+    const base = makeMockUsagePayload("all", 1.7);
+    base.projects = [{
+      ...base.projects[0],
+      project_key: "/workspace/pi-config",
+      project_name: "pi-config",
+      cost_usd: 1.7,
+      sessions_count: 3,
+      sessions: [
+        { ...base.projects[0].sessions[0], session_key: "main-uuid-1#aaa", session_id: "main-uuid-1", session_name: "Main Orchestrator", cost_usd: 1.0, is_peer: false, parent_session_id: "" },
+        { ...base.projects[0].sessions[0], session_key: "peer-uuid-1#bbb", session_id: "peer-uuid-1", session_name: "peer:feat-1778", cost_usd: 0.45, is_peer: true, parent_session_id: "main-uuid-1" },
+        { ...base.projects[0].sessions[0], session_key: "peer-uuid-orphan#ccc", session_id: "peer-uuid-orphan", session_name: "peer:solo-worker", cost_usd: 0.25, is_peer: true, parent_session_id: "absent-parent-uuid" },
+      ],
+    }];
+    return base;
+  }
+
+  it("exposes is_peer and parent_session_id on /api/usage session rows", async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-usage-peer-fields-"));
     try {
       const dbPath = path.join(tmpDir, "usage.db");
       const db = new DatabaseSync(dbPath);
@@ -538,10 +558,8 @@ describe("UsagePanel collapsible UI parity (#1632)", () => {
       `);
       db.prepare("INSERT INTO indexed_files VALUES ('/tmp/main.jsonl', 1, 1, 100, 100, '', '/workspace/pi-config', 'pi-config', 'main-uuid-1', '/workspace/pi-config', 'Main Orchestrator', '2026-05-10T09:00:00Z', '2026-05-10T09:30:00Z', 'host', 0, '')").run();
       db.prepare("INSERT INTO indexed_files VALUES ('/tmp/peer1.jsonl', 2, 1, 100, 100, '', '/workspace/pi-config', 'pi-config', 'peer-uuid-1', '/workspace/pi-config', 'peer:feat-1778', '2026-05-10T09:05:00Z', '2026-05-10T09:20:00Z', 'sandbox', 1, 'main-uuid-1')").run();
-      db.prepare("INSERT INTO indexed_files VALUES ('/tmp/orphan.jsonl', 3, 1, 100, 100, '', '/workspace/pi-config', 'pi-config', 'peer-uuid-orphan', '/workspace/pi-config', 'peer:solo-worker', '2026-05-10T09:10:00Z', '2026-05-10T09:15:00Z', 'host', 1, 'absent-parent-uuid')").run();
       db.prepare("INSERT INTO usage_buckets VALUES ('/tmp/main.jsonl', '2026-05-10', 'anthropic', 'claude-sonnet-4-5', 'assistant', 5, 500, 200, 0, 0, 0, 700, 1.00)").run();
       db.prepare("INSERT INTO usage_buckets VALUES ('/tmp/peer1.jsonl', '2026-05-10', 'google', 'gemini-4-neon', 'peer', 3, 300, 100, 0, 0, 0, 400, 0.45)").run();
-      db.prepare("INSERT INTO usage_buckets VALUES ('/tmp/orphan.jsonl', '2026-05-10', 'google', 'gemini-4-neon', 'peer', 2, 200, 80, 0, 0, 0, 280, 0.25)").run();
       db.close();
 
       const router = createPidashApiRouter({
@@ -558,61 +576,112 @@ describe("UsagePanel collapsible UI parity (#1632)", () => {
       assert.equal(byId.get("main-uuid-1").parent_session_id, "");
       assert.equal(byId.get("peer-uuid-1").is_peer, true);
       assert.equal(byId.get("peer-uuid-1").parent_session_id, "main-uuid-1");
-      assert.equal(byId.get("peer-uuid-orphan").is_peer, true);
-      assert.equal(byId.get("peer-uuid-orphan").parent_session_id, "absent-parent-uuid");
-
-      globalThis.fetch = (async () => ({ ok: true, status: 200, json: async () => res.json })) as any;
-      const container = await mountPanel();
-      const treeSection = elements(container, "div").find((d) => d.getAttribute("data-testid") === "usage-section-tree")!;
-
-      // Open Projects Tree and expand pi-config
-      await act(async () => {
-        (elements(treeSection, "button").find((b) => b.textContent.includes("Projects Tree")) as FakeElement).dispatchEvent(new MouseEvent("click", { bubbles: true }));
-      });
-      await act(async () => {
-        (elements(treeSection, "button").find((b) => b.getAttribute("aria-label") === "Toggle sessions for pi-config") as FakeElement).dispatchEvent(new MouseEvent("click", { bubbles: true }));
-      });
-
-      // Peers are collapsed by default under Main Orchestrator AND under orphan Peers (1)
-      assert.ok(treeSection.textContent.includes("Main Orchestrator"));
-      assert.ok(treeSection.textContent.includes("1 peer"));
-      assert.ok(treeSection.textContent.includes("Peers (1)"));
-      assert.equal(treeSection.textContent.includes("peer:feat-1778"), false);
-      assert.equal(treeSection.textContent.includes("peer:solo-worker"), false);
-
-      // Expand Main Orchestrator's peer group
-      const parentToggle = elements(treeSection, "button").find((b) =>
-        (b.getAttribute("aria-label") || "").includes("Expand 1 peer for Main Orchestrator"),
-      )!;
-      assert.equal(parentToggle.getAttribute("aria-expanded"), "false");
-      await act(async () => { (parentToggle as FakeElement).dispatchEvent(new MouseEvent("click", { bubbles: true })); });
-      assert.ok(treeSection.textContent.includes("peer:feat-1778"));
-      assert.ok(treeSection.textContent.includes("peer-uuid-1"));
-      assert.equal(treeSection.textContent.includes("peer:solo-worker"), false);
-
-      // Click nested peer to verify Usage scoping cleanly isolates peer spend
-      await act(async () => {
-        (elements(treeSection, "button").find((b) => b.textContent.includes("peer:feat-1778")) as FakeElement).dispatchEvent(new MouseEvent("click", { bubbles: true }));
-      });
-      assert.ok(container.textContent.includes("$0.45"));
-
-      // Remount (simulate page reload): expanded peer group state persists from localStorage
-      const containerReloaded = await mountPanel();
-      const treeReloaded = elements(containerReloaded, "div").find((d) => d.getAttribute("data-testid") === "usage-section-tree")!;
-      await act(async () => {
-        (elements(treeReloaded, "button").find((b) => b.textContent.includes("Projects Tree")) as FakeElement).dispatchEvent(new MouseEvent("click", { bubbles: true }));
-      });
-      assert.ok(treeReloaded.textContent.includes("peer:feat-1778"), "expanded parent peer group must persist across reload");
-      assert.equal(treeReloaded.textContent.includes("peer:solo-worker"), false, "collapsed orphan group stays collapsed across reload");
-
-      // Expand orphan Peers (1) group
-      const orphanToggle = elements(treeReloaded, "button").find((b) => b.textContent.includes("Peers (1)"))!;
-      assert.equal(orphanToggle.getAttribute("aria-expanded"), "false");
-      await act(async () => { (orphanToggle as FakeElement).dispatchEvent(new MouseEvent("click", { bubbles: true })); });
-      assert.ok(treeReloaded.textContent.includes("peer:solo-worker"));
-      assert.ok(treeReloaded.textContent.includes("peer-uuid-orphan"));
     } finally {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
+  });
+
+  it("nests peer sessions collapsed by default under their owning main session in UsagePanel", async () => {
+    globalThis.fetch = (async () => ({ ok: true, status: 200, json: async () => makeNestedPeersPayload() })) as any;
+    const container = await mountPanel();
+    const treeSection = elements(container, "div").find((d) => d.getAttribute("data-testid") === "usage-section-tree")!;
+    await act(async () => {
+      (elements(treeSection, "button").find((b) => b.textContent.includes("Projects Tree")) as FakeElement).dispatchEvent(new MouseEvent("click", { bubbles: true }));
+    });
+    await act(async () => {
+      (elements(treeSection, "button").find((b) => b.getAttribute("aria-label") === "Toggle sessions for pi-config") as FakeElement).dispatchEvent(new MouseEvent("click", { bubbles: true }));
+    });
+    assert.ok(treeSection.textContent.includes("Main Orchestrator"));
+    assert.ok(treeSection.textContent.includes("1 peer"));
+    assert.equal(treeSection.textContent.includes("peer:feat-1778"), false);
+
+    const parentToggle = elements(treeSection, "button").find((b) =>
+      (b.getAttribute("aria-label") || "").includes("Expand 1 peer for Main Orchestrator"),
+    )!;
+    await act(async () => { (parentToggle as FakeElement).dispatchEvent(new MouseEvent("click", { bubbles: true })); });
+    assert.ok(treeSection.textContent.includes("peer:feat-1778"));
+    assert.ok(treeSection.textContent.includes("peer-uuid-1"));
+  });
+
+  it("persists UsagePanel peer group expansion across reload via localStorage", async () => {
+    globalThis.fetch = (async () => ({ ok: true, status: 200, json: async () => makeNestedPeersPayload() })) as any;
+    const container = await mountPanel();
+    const treeSection = elements(container, "div").find((d) => d.getAttribute("data-testid") === "usage-section-tree")!;
+    await act(async () => {
+      (elements(treeSection, "button").find((b) => b.textContent.includes("Projects Tree")) as FakeElement).dispatchEvent(new MouseEvent("click", { bubbles: true }));
+    });
+    await act(async () => {
+      (elements(treeSection, "button").find((b) => b.getAttribute("aria-label") === "Toggle sessions for pi-config") as FakeElement).dispatchEvent(new MouseEvent("click", { bubbles: true }));
+    });
+    await act(async () => {
+      (elements(treeSection, "button").find((b) => (b.getAttribute("aria-label") || "").includes("Expand 1 peer")) as FakeElement).dispatchEvent(new MouseEvent("click", { bubbles: true }));
+    });
+
+    const reloaded = await mountPanel();
+    const treeReloaded = elements(reloaded, "div").find((d) => d.getAttribute("data-testid") === "usage-section-tree")!;
+    await act(async () => {
+      (elements(treeReloaded, "button").find((b) => b.textContent.includes("Projects Tree")) as FakeElement).dispatchEvent(new MouseEvent("click", { bubbles: true }));
+    });
+    assert.ok(treeReloaded.textContent.includes("peer:feat-1778"));
+    assert.equal(treeReloaded.textContent.includes("peer:solo-worker"), false);
+  });
+
+  it("auto-expands the owning peer group when UsagePanel restores a selected peer on reload", async () => {
+    globalThis.localStorage.setItem("pidash.usage.project", "/workspace/pi-config");
+    globalThis.localStorage.setItem("pidash.usage.session", "peer-uuid-1#bbb");
+    globalThis.fetch = (async () => ({ ok: true, status: 200, json: async () => makeNestedPeersPayload() })) as any;
+
+    const container = await mountPanel();
+    const treeSection = elements(container, "div").find((d) => d.getAttribute("data-testid") === "usage-section-tree")!;
+    await act(async () => {
+      (elements(treeSection, "button").find((b) => b.textContent.includes("Projects Tree")) as FakeElement).dispatchEvent(new MouseEvent("click", { bubbles: true }));
+    });
+    assert.ok(treeSection.textContent.includes("peer:feat-1778"));
+    assert.ok(container.textContent.includes("$0.45"));
+  });
+
+  it("groups orphan peers under a collapsible Peers (N) node in UsagePanel", async () => {
+    globalThis.fetch = (async () => ({ ok: true, status: 200, json: async () => makeNestedPeersPayload() })) as any;
+    const container = await mountPanel();
+    const treeSection = elements(container, "div").find((d) => d.getAttribute("data-testid") === "usage-section-tree")!;
+    await act(async () => {
+      (elements(treeSection, "button").find((b) => b.textContent.includes("Projects Tree")) as FakeElement).dispatchEvent(new MouseEvent("click", { bubbles: true }));
+    });
+    await act(async () => {
+      (elements(treeSection, "button").find((b) => b.getAttribute("aria-label") === "Toggle sessions for pi-config") as FakeElement).dispatchEvent(new MouseEvent("click", { bubbles: true }));
+    });
+    const orphanToggle = elements(treeSection, "button").find((b) => b.textContent.includes("Peers (1)"))!;
+    assert.equal(orphanToggle.getAttribute("aria-expanded"), "false");
+    assert.equal(treeSection.textContent.includes("peer:solo-worker"), false);
+
+    await act(async () => { (orphanToggle as FakeElement).dispatchEvent(new MouseEvent("click", { bubbles: true })); });
+    assert.ok(treeSection.textContent.includes("peer:solo-worker"));
+    assert.ok(treeSection.textContent.includes("peer-uuid-orphan"));
+  });
+
+  it("keeps peer attachment deterministic across period spend ordering when duplicate main session UUIDs exist", async () => {
+    const payload = makeNestedPeersPayload();
+    const sharedUuid = "dup-main-uuid";
+    const template = payload.projects[0].sessions[0];
+    // Higher-cost copy has lexicographically larger session_key (#zzzz) — canonical owner must stay #aaaa
+    payload.projects[0].sessions = [
+      { ...template, session_key: `${sharedUuid}#zzzz`, session_id: sharedUuid, session_name: "Copy Z", cost_usd: 5.0, is_peer: false, parent_session_id: "" },
+      { ...template, session_key: `${sharedUuid}#aaaa`, session_id: sharedUuid, session_name: "Copy A", cost_usd: 1.0, is_peer: false, parent_session_id: "" },
+      { ...template, session_key: "peer-dup#1111", session_id: "peer-dup", session_name: "peer:child", cost_usd: 0.3, is_peer: true, parent_session_id: sharedUuid },
+    ];
+    globalThis.fetch = (async () => ({ ok: true, status: 200, json: async () => payload })) as any;
+
+    const container = await mountPanel();
+    const treeSection = elements(container, "div").find((d) => d.getAttribute("data-testid") === "usage-section-tree")!;
+    await act(async () => {
+      (elements(treeSection, "button").find((b) => b.textContent.includes("Projects Tree")) as FakeElement).dispatchEvent(new MouseEvent("click", { bubbles: true }));
+    });
+    await act(async () => {
+      (elements(treeSection, "button").find((b) => b.getAttribute("aria-label") === "Toggle sessions for pi-config") as FakeElement).dispatchEvent(new MouseEvent("click", { bubbles: true }));
+    });
+    const copyANode = elements(treeSection, "div").find((d) => d.getAttribute("data-usage-parent-node") === `${sharedUuid}#aaaa`)!;
+    const copyZNode = elements(treeSection, "div").find((d) => d.getAttribute("data-usage-parent-node") === `${sharedUuid}#zzzz`)!;
+    assert.ok(copyANode.textContent.includes("1 peer"));
+    assert.equal(copyZNode.textContent.includes("1 peer"), false);
   });
 });

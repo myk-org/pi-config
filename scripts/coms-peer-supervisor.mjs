@@ -220,6 +220,7 @@ let stateRecordWritten = false;
 function writeStateRecord(baseFields, extra = {}) {
   const state = {
     cname,
+    instanceId,
     createdBy,
     createdBySession: spawnerSessionId,
     ...(spawnerSessionId ? { parentPiSessionId: spawnerSessionId } : {}),

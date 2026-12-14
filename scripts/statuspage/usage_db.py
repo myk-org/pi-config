@@ -830,6 +830,39 @@ def _extract_parent_session_id(rec: dict[str, Any] | None) -> str:
     return ""
 
 
+def _is_supervision_record_live(rec: dict[str, Any]) -> bool:
+    """Return True only for active (non-stopped, non-exited, non-failed) supervision records."""
+    return not (rec.get("stoppedAt") or rec.get("exitedAt") or rec.get("failedAt"))
+
+
+def _registry_entry_matches_supervision_record(entry: dict[str, Any], rec: dict[str, Any]) -> bool:
+    """Verify a live COMS registry entry describes the same launch as an active supervision record."""
+    if not _is_supervision_record_live(rec):
+        return False
+    rec_inst = str(rec.get("instanceId") or rec.get("instance_id") or "").strip()
+    ent_inst = str(entry.get("instance_id") or entry.get("instanceId") or "").strip()
+    if rec_inst and ent_inst:
+        return rec_inst == ent_inst
+    rec_container = str(rec.get("container") or "").strip()
+    ent_container = str(entry.get("container") or "").strip()
+    if rec_container and ent_container:
+        return rec_container == ent_container
+    if rec_container and not ent_container and entry.get("supervised") is not True:
+        return False
+    rec_sid = str(rec.get("piSessionId") or rec.get("sessionId") or "").strip()
+    ent_sid = str(entry.get("pi_session_id") or entry.get("piSessionId") or "").strip()
+    if rec_sid and ent_sid and rec_sid != ent_sid:
+        return False
+    rec_child_pid = rec.get("childPid")
+    if isinstance(rec_child_pid, int) and rec_child_pid > 0:
+        ent_pids = {p for p in (entry.get("pid"), entry.get("host_pid")) if isinstance(p, int) and p > 0}
+        if ent_pids and rec_child_pid not in ent_pids:
+            return False
+    if rec_inst and not ent_inst and entry.get("supervised") is not True and not ent_container:
+        return False
+    return True
+
+
 def _build_peer_attribution_index(peers_dirs: list[Path]) -> dict[str, Any]:
     """Build a unified attribution index covering both native and Podman supervised peers."""
     all_records: list[dict[str, Any]] = []
@@ -837,8 +870,8 @@ def _build_peer_attribution_index(peers_dirs: list[Path]) -> dict[str, Any]:
     by_session_path: dict[str, str] = {}
     parent_by_session_id: dict[str, str] = {}
     parent_by_session_path: dict[str, str] = {}
-    parent_by_key: dict[tuple[str, str], str] = {}
-    supervised_keys: set[tuple[str, str]] = set()
+    live_records_by_key: dict[tuple[str, str], list[dict[str, Any]]] = {}
+    active_supervised_keys: set[tuple[str, str]] = set()
     coms_roots: list[Path] = []
     seen_roots: set[str] = set()
 
@@ -848,8 +881,8 @@ def _build_peer_attribution_index(peers_dirs: list[Path]) -> dict[str, Any]:
         for rec in recs:
             cname = str(rec.get("cname") or "").strip()
             proj = str(rec.get("project") or "default").strip() or "default"
-            if cname:
-                supervised_keys.add((cname, proj))
+            if cname and _is_supervision_record_live(rec):
+                active_supervised_keys.add((cname, proj))
         if peers_dir.name == "peers":
             root = peers_dir.parent
             key = str(root)
@@ -891,7 +924,7 @@ def _build_peer_attribution_index(peers_dirs: list[Path]) -> dict[str, Any]:
     sorted_records = sorted(
         all_records,
         key=lambda r: (
-            0 if (r.get("stoppedAt") or r.get("exitedAt") or r.get("failedAt")) else 1,
+            1 if _is_supervision_record_live(r) else 0,
             str(r.get("startedAt") or ""),
         ),
         reverse=True,
@@ -900,15 +933,27 @@ def _build_peer_attribution_index(peers_dirs: list[Path]) -> dict[str, Any]:
         cname = str(rec.get("cname") or "").strip()
         proj = str(rec.get("project") or "default").strip() or "default"
         parent_sid = _extract_parent_session_id(rec)
-        if cname and parent_sid:
-            parent_by_key.setdefault((cname, proj), parent_sid)
+        if cname and _is_supervision_record_live(rec):
+            live_records_by_key.setdefault((cname, proj), []).append(rec)
         _register_session_hints(cname, rec, parent_sid)
 
     for root in coms_roots:
-        for entry in _load_supervised_registry_entries(root, supervised_keys):
+        for entry in _load_supervised_registry_entries(root, active_supervised_keys):
             cname = str(entry.get("cname") or "").strip()
             proj = str(entry.get("project") or "default").strip() or "default"
-            parent_sid = _extract_parent_session_id(entry) or parent_by_key.get((cname, proj), "")
+            candidates = live_records_by_key.get((cname, proj), [])
+            matched_rec = next(
+                (r for r in candidates if _registry_entry_matches_supervision_record(entry, r)),
+                None,
+            )
+            explicitly_supervised = entry.get("supervised") is True or bool(str(entry.get("container") or "").strip())
+            if not explicitly_supervised and matched_rec is None:
+                # Name-only match against a live supervision record whose launch identity disagrees
+                # (e.g. an interactive session reusing a peer name) must not be attributed as a peer.
+                continue
+            parent_sid = _extract_parent_session_id(entry) or (
+                _extract_parent_session_id(matched_rec) if matched_rec is not None else ""
+            )
             _register_session_hints(cname, entry, parent_sid)
 
     return {
@@ -1000,8 +1045,8 @@ def _resolve_sandbox_attribution(
     *,
     sandboxes_dir: Path | None = None,
     known_slug_to_project: dict[str, tuple[str, str]] | None = None,
-) -> dict[str, str]:
-    """Resolve host ``(project_key, project_name, session_cwd, cname)`` for a Podman sandbox."""
+) -> dict[str, Any]:
+    """Resolve host ``(project_key, project_name, session_cwd, cname, parent_session_id)`` for a Podman sandbox."""
     meta = _read_json_dict_safe(sandbox_dir / "sandbox-meta.json")
     source_meta = _read_json_dict_safe(sandbox_dir / "source.json")
 
@@ -1017,6 +1062,12 @@ def _resolve_sandbox_attribution(
     cname = _pick_str(meta, source_meta, key="cname")
     project = _pick_str(meta, source_meta, key="project")
     parent_session_id = _extract_parent_session_id(meta) or _extract_parent_session_id(source_meta)
+    parent_updated_at = _pick_str(meta, key="parentUpdatedAt")
+    session_parents: dict[str, str] = {}
+    if isinstance(meta, dict) and isinstance(meta.get("sessionParents"), dict):
+        for k, v in meta["sessionParents"].items():
+            if isinstance(k, str) and k.strip() and isinstance(v, str):
+                session_parents[k.strip()] = v.strip()
     source_cwd = ""
     for src in (meta, source_meta):
         candidate = _pick_str(src, key="sourceCwd")
@@ -1059,6 +1110,8 @@ def _resolve_sandbox_attribution(
         "cname": cname,
         "default_session_name": _format_peer_label(cname),
         "parent_session_id": parent_session_id,
+        "parent_updated_at": parent_updated_at,
+        "session_parents": session_parents,
     }
 
 
@@ -1121,13 +1174,15 @@ def _apply_peer_attribution(
     prev_session_cwd: str = "",
     prev_is_peer: bool = False,
     prev_parent_session_id: str = "",
-    sandbox_attr: dict[str, str] | None = None,
+    sandbox_attr: dict[str, Any] | None = None,
     peer_index: dict[str, Any] | None = None,
 ) -> tuple[dict[str, str], bool]:
     """Unified peer attribution for BOTH Podman sandbox peers and native (``--sandbox off``) peers.
 
     - Preserves previously verified ``(project_key, project_name)`` and ``parent_session_id`` on
       existing sandbox/peer sessions so reusing a peer name never moves historical spend.
+    - Resolves transcript-specific parent hints (``peer_index`` and ``sandbox-meta.json``
+      ``sessionParents``) before falling back to sandbox-wide ``parentPiSessionId``.
     - Resolves unnamed peer sessions to ``peer:<cname>`` through one shared path.
     - Returns ``(updated_meta, is_peer)`` so supervised peer turns record ``kind = "peer"``.
     """
@@ -1135,13 +1190,14 @@ def _apply_peer_attribution(
     resolved_cname = ""
     is_peer = bool(prev_is_peer or sandbox_attr is not None)
     sid = (out.get("session_id") or "").strip()
+    file_stem = Path(file_path).stem
     resolved_parent = (prev_parent_session_id or out.get("parent_session_id") or "").strip()
 
     if sandbox_attr is not None:
-        resolved_cname = sandbox_attr.get("cname", "")
-        new_pk = sandbox_attr["project_key"]
-        new_pn = sandbox_attr["project_name"]
-        new_cwd = sandbox_attr["session_cwd"]
+        resolved_cname = str(sandbox_attr.get("cname") or "")
+        new_pk = str(sandbox_attr["project_key"])
+        new_pn = str(sandbox_attr["project_name"])
+        new_cwd = str(sandbox_attr["session_cwd"])
         if _is_verified_project_key(prev_project_key):
             out["project_key"] = prev_project_key
             out["project_name"] = prev_project_name or out["project_name"]
@@ -1155,9 +1211,9 @@ def _apply_peer_attribution(
         else:
             out["project_key"] = prev_project_key or new_pk
             out["project_name"] = prev_project_name or new_pn
-        if not resolved_parent:
-            resolved_parent = str(sandbox_attr.get("parent_session_id") or "").strip()
 
+    # 1. Transcript-specific hints from peer_index (session_id / exact file_path) always win
+    #    over sandbox-wide current owner so reused peer names never steal historical transcripts.
     if peer_index is not None:
         if not resolved_cname:
             by_sid: dict[str, str] = peer_index["by_session_id"]
@@ -1173,6 +1229,25 @@ def _apply_peer_attribution(
                 or parent_by_path.get(file_path, "")
                 or parent_by_path.get(os.path.normpath(file_path), "")
             )
+
+    # 2. Sandbox-meta per-transcript pinned parents (`sessionParents`) override current sandbox owner
+    #    (including explicit "" for pre-existing unowned transcripts so a new owner never claims them).
+    if not resolved_parent and sandbox_attr is not None:
+        session_parents = sandbox_attr.get("session_parents")
+        pinned_hit = False
+        if isinstance(session_parents, dict):
+            if sid and sid in session_parents:
+                resolved_parent = str(session_parents[sid] or "").strip()
+                pinned_hit = True
+            elif file_stem and file_stem in session_parents:
+                resolved_parent = str(session_parents[file_stem] or "").strip()
+                pinned_hit = True
+        if not pinned_hit:
+            # Guard against assigning a newer owner to a transcript started strictly before ownership changed.
+            parent_updated_at = str(sandbox_attr.get("parent_updated_at") or "").strip()
+            first_ts = (out.get("first_ts") or "").strip()
+            if not (parent_updated_at and first_ts and first_ts < parent_updated_at):
+                resolved_parent = str(sandbox_attr.get("parent_session_id") or "").strip()
 
     if resolved_parent and resolved_parent == sid:
         resolved_parent = ""
@@ -1764,14 +1839,18 @@ def sync_usage_db(
                                 pass
 
                     peer_idx = _get_peer_index() if has_peer_index_sources else None
+                    prev_sid = str(prev[8] or "") if prev is not None else ""
+                    same_session = not is_full_reindex or (
+                        bool(prev_sid) and prev_sid == (updated_meta.get("session_id") or "")
+                    )
                     updated_meta, effective_is_peer = _apply_peer_attribution(
                         updated_meta,
                         file_path=file_path,
                         prev_project_key=prev_pk if not is_full_reindex else "",
                         prev_project_name=prev_pn if not is_full_reindex else "",
                         prev_session_cwd=prev_cwd if not is_full_reindex else "",
-                        prev_is_peer=prev_is_peer,
-                        prev_parent_session_id=prev_parent_sid,
+                        prev_is_peer=prev_is_peer if same_session else False,
+                        prev_parent_session_id=prev_parent_sid if same_session else "",
                         sandbox_attr=sandbox_attr,
                         peer_index=peer_idx,
                     )

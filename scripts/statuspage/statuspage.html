@@ -58,7 +58,8 @@ __SHARED_THEME_CSS__
   .sb-chevron:hover { color: var(--text-1); background: var(--surface-hover); }
   .sb-chev-svg { display: block; flex: 0 0 auto; transition: transform 0.15s ease; }
   .sb-chevron[aria-expanded="true"] .sb-chev-svg,
-  .sb-section-btn[aria-expanded="true"] .sb-chev-svg { transform: rotate(90deg); }
+  .sb-section-btn[aria-expanded="true"] .sb-chev-svg,
+  .usage-tree-orphan-btn[aria-expanded="true"] .sb-chev-svg { transform: rotate(90deg); }
   .sb-section-btn {
     width: 100%; display: flex; align-items: center; gap: 4px; padding: 4px 6px 4px 2px;
     background: transparent; border: none; border-radius: 6px; cursor: pointer;
@@ -111,9 +112,12 @@ __SHARED_THEME_CSS__
   }
   .usage-tree-orphan-peers { display: flex; flex-direction: column; gap: 2px; margin-top: 2px; }
   .usage-tree-orphan-btn {
-    flex: 1 1 auto; min-width: 0; display: flex; align-items: center; justify-content: space-between; gap: 6px;
-    padding: 4px 7px; border-radius: 5px; border: 1px solid transparent; background: transparent;
+    width: 100%; display: flex; align-items: center; gap: 4px;
+    padding: 4px 7px 4px 2px; border-radius: 5px; border: 1px solid transparent; background: transparent;
     color: var(--text-2); text-align: left; font: 500 11px var(--mono); cursor: pointer;
+  }
+  .usage-tree-orphan-chev {
+    width: 18px; height: 18px; flex: 0 0 18px; display: inline-flex; align-items: center; justify-content: center;
   }
   .usage-tree-orphan-btn:hover { color: var(--text-1); background: var(--surface-hover); border-color: var(--border); }
   .usage-tree-empty { padding: 4px 8px; font: 11px var(--mono); color: var(--text-3); }
@@ -1536,6 +1540,7 @@ let usageTreeOpen = false;
 let reposSectionOpen = true;
 const expandedUsageProjects = new Set();
 const expandedUsagePeerGroups = new Set();
+let lastAutoExpandedUsageTarget = "";
 let usageData = null;
 let usageActiveDaysScopeKey = "";
 let usageRequestSeq = 0;
@@ -1805,8 +1810,13 @@ function groupUsageProjectSessions(sessions) {
     nodes.push(node);
     nodeByKey.set(sKey, node);
     const sid = String((s && s.session_id) || "").trim();
-    if (sid && !mainKeyBySessionId.has(sid)) {
-      mainKeyBySessionId.set(sid, sKey);
+    if (sid) {
+      // Pick the canonical copy deterministically by period-invariant session_key ascending
+      // so period spend ordering never moves a peer group between duplicate session UUIDs.
+      const prevKey = mainKeyBySessionId.get(sid);
+      if (!prevKey || sKey < prevKey) {
+        mainKeyBySessionId.set(sid, sKey);
+      }
     }
   }
   const orphanPeers = [];
@@ -2632,7 +2642,8 @@ function renderUsageSidebarTree(raw) {
               const isSessActive = activeView === "usage" && usageSelectedProject === pKey && usageSelectedSession === sKey;
               const sLabel = sessionDisplayLabel(s);
               const peerCount = node.peers.length;
-              const peerGroupKey = usageParentPeersKey(pKey, sKey);
+              const parentExpandId = String(s.session_id || "").trim() || sKey;
+              const peerGroupKey = usageParentPeersKey(pKey, parentExpandId);
               const isPeersExpanded = peerCount > 0 && expandedUsagePeerGroups.has(peerGroupKey);
               const peerNoun = peerCount === 1 ? "peer" : "peers";
               const peerBadgeHtml = peerCount > 0
@@ -2668,13 +2679,11 @@ function renderUsageSidebarTree(raw) {
                   ? `<div class="usage-tree-peers" data-usage-nested-under-project="${esc(pKey)}">${grouped.orphanPeers.map((peer) => renderPeerBtn(peer, `data-usage-nested-under-project="${esc(pKey)}"`)).join("")}</div>`
                   : "";
                 return `<div class="usage-tree-orphan-peers" data-usage-orphan-peers="${esc(pKey)}">`
-                  + `<div class="usage-tree-sess-row">`
-                  + `<button type="button" class="sb-chevron usage-tree-peer-toggle" data-usage-peer-toggle="${esc(orphanKey)}" aria-expanded="${isOrphanExpanded ? "true" : "false"}" title="${esc(isOrphanExpanded ? "Collapse peers" : `Expand ${orphanCount} ${orphanNoun}`)}">${SIDEBAR_CHEVRON_SVG}</button>`
-                  + `<button type="button" class="usage-tree-orphan-btn" data-usage-peer-toggle="${esc(orphanKey)}" aria-expanded="${isOrphanExpanded ? "true" : "false"}" title="${esc(`${orphanCount} ${orphanNoun} · ${fmtUsd(grouped.orphanPeersCostUsd)}`)}">`
+                  + `<button type="button" class="usage-tree-orphan-btn" data-usage-peer-toggle="${esc(orphanKey)}" aria-expanded="${isOrphanExpanded ? "true" : "false"}" title="${esc(`${isOrphanExpanded ? "Collapse" : "Expand"} ${orphanCount} ${orphanNoun} · ${fmtUsd(grouped.orphanPeersCostUsd)}`)}">`
+                  + `<span class="usage-tree-orphan-chev">${SIDEBAR_CHEVRON_SVG}</span>`
                   + `<span class="usage-tree-label">Peers (${orphanCount})</span>`
                   + `<span class="usage-tree-cost">${esc(fmtUsd(grouped.orphanPeersCostUsd))}</span>`
                   + `</button>`
-                  + `</div>`
                   + orphanListHtml
                   + `</div>`;
               })() : "")
@@ -3086,6 +3095,7 @@ async function fetchUsage(force) {
     const prevScopeKey = usageActiveDaysScopeKey;
     usageData = data;
     usageActiveDaysScopeKey = scopeKey;
+    autoExpandActiveUsagePath();
     if (usageCalendarOpen && scopeKey !== prevScopeKey && !hasCustomDateRange()) {
       syncCalendarMonthToAnchor();
     }
@@ -3122,24 +3132,31 @@ function autoExpandActiveUsagePath() {
     persistExpandedUsageProjects();
     changed = true;
   }
-  if (usageSelectedProject && usageSelectedSession && usageData && Array.isArray(usageData.projects)) {
-    const proj = usageData.projects.find((p) => String(p.project_key || "") === usageSelectedProject);
-    if (proj) {
-      const grouped = groupUsageProjectSessions(proj.sessions || []);
-      let peerGroupToOpen = "";
-      for (const node of grouped.nodes) {
-        if (node.peers.some((peer) => sessionKeyOf(peer) === usageSelectedSession || String(peer.session_id || "") === usageSelectedSession)) {
-          peerGroupToOpen = usageParentPeersKey(usageSelectedProject, sessionKeyOf(node.session));
-          break;
+  if (!usageSelectedProject || !usageSelectedSession) {
+    lastAutoExpandedUsageTarget = "";
+  } else if (usageData && Array.isArray(usageData.projects)) {
+    const target = `${usageSelectedProject}\0${usageSelectedSession}`;
+    if (lastAutoExpandedUsageTarget !== target) {
+      const proj = usageData.projects.find((p) => String(p.project_key || "") === usageSelectedProject);
+      if (proj) {
+        lastAutoExpandedUsageTarget = target;
+        const grouped = groupUsageProjectSessions(proj.sessions || []);
+        let peerGroupToOpen = "";
+        for (const node of grouped.nodes) {
+          if (node.peers.some((peer) => sessionKeyOf(peer) === usageSelectedSession || String(peer.session_id || "") === usageSelectedSession)) {
+            const parentExpandId = String(node.session.session_id || "").trim() || sessionKeyOf(node.session);
+            peerGroupToOpen = usageParentPeersKey(usageSelectedProject, parentExpandId);
+            break;
+          }
         }
-      }
-      if (!peerGroupToOpen && grouped.orphanPeers.some((peer) => sessionKeyOf(peer) === usageSelectedSession || String(peer.session_id || "") === usageSelectedSession)) {
-        peerGroupToOpen = usageOrphanPeersKey(usageSelectedProject);
-      }
-      if (peerGroupToOpen && !expandedUsagePeerGroups.has(peerGroupToOpen)) {
-        expandedUsagePeerGroups.add(peerGroupToOpen);
-        persistExpandedUsagePeerGroups();
-        changed = true;
+        if (!peerGroupToOpen && grouped.orphanPeers.some((peer) => sessionKeyOf(peer) === usageSelectedSession || String(peer.session_id || "") === usageSelectedSession)) {
+          peerGroupToOpen = usageOrphanPeersKey(usageSelectedProject);
+        }
+        if (peerGroupToOpen && !expandedUsagePeerGroups.has(peerGroupToOpen)) {
+          expandedUsagePeerGroups.add(peerGroupToOpen);
+          persistExpandedUsagePeerGroups();
+          changed = true;
+        }
       }
     }
   }
@@ -3346,10 +3363,20 @@ if (typeof document !== "undefined" && typeof document.addEventListener === "fun
     if (peerTreeToggle) {
       const groupKey = peerTreeToggle.getAttribute("data-usage-peer-toggle") || "";
       if (groupKey) {
+        const wasFocused = typeof document !== "undefined" && document.activeElement === peerTreeToggle;
         if (expandedUsagePeerGroups.has(groupKey)) expandedUsagePeerGroups.delete(groupKey);
         else expandedUsagePeerGroups.add(groupKey);
         persistExpandedUsagePeerGroups();
         if (usageData) renderUsageSidebarTree(usageData);
+        if (wasFocused) {
+          const listEl = document.getElementById("usage-tree-list");
+          const replacement = listEl && typeof listEl.querySelectorAll === "function"
+            ? Array.from(listEl.querySelectorAll("[data-usage-peer-toggle]")).find(
+                (el) => el.getAttribute("data-usage-peer-toggle") === groupKey,
+              )
+            : null;
+          if (replacement && typeof replacement.focus === "function") replacement.focus();
+        }
       }
       return;
     }

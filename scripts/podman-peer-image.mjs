@@ -3762,11 +3762,75 @@ export function prepareSandboxAgentDir(opts) {
 }
 
 /**
+ * Snapshot existing session transcript IDs / stems inside `sandboxDir/agent-dir/sessions`
+ * so changing `parentPiSessionId` on sandbox reuse never re-attributes older transcripts
+ * to the new owner. Reads at most the first 4 KiB of each JSONL header for `session.id`.
+ */
+function snapshotExistingSandboxSessionParents(sandboxDir, existingParents, ownerParentId) {
+  const out = {};
+  if (existingParents && typeof existingParents === "object" && !Array.isArray(existingParents)) {
+    for (const [k, v] of Object.entries(existingParents)) {
+      if (typeof k === "string" && k.trim() && typeof v === "string") {
+        out[k.trim()] = v.trim();
+      }
+    }
+  }
+  const sessionsRoot = path.join(sandboxDir, "agent-dir", "sessions");
+  let subdirs;
+  try {
+    subdirs = fs.readdirSync(sessionsRoot, { withFileTypes: true });
+  } catch {
+    return out;
+  }
+  const normalizedOwner = typeof ownerParentId === "string" ? ownerParentId.trim() : "";
+  const recordFile = (fullPath, fileName) => {
+    const stem = fileName.endsWith(".jsonl") ? fileName.slice(0, -6) : "";
+    if (stem && !Object.prototype.hasOwnProperty.call(out, stem)) {
+      out[stem] = normalizedOwner;
+    }
+    try {
+      const fd = fs.openSync(fullPath, "r");
+      try {
+        const buf = Buffer.alloc(4096);
+        const bytesRead = fs.readSync(fd, buf, 0, buf.length, 0);
+        const firstLine = buf.subarray(0, bytesRead).toString("utf8").split("\n", 1)[0] || "";
+        const parsed = JSON.parse(firstLine);
+        const sid = typeof parsed?.id === "string" ? parsed.id.trim() : "";
+        if (sid && !Object.prototype.hasOwnProperty.call(out, sid)) {
+          out[sid] = normalizedOwner;
+        }
+      } finally {
+        fs.closeSync(fd);
+      }
+    } catch { /* ignore unreadable/partial transcript */ }
+  };
+  for (const entry of subdirs) {
+    if (entry.isSymbolicLink()) continue;
+    const entryPath = path.join(sessionsRoot, entry.name);
+    if (entry.isFile() && entry.name.endsWith(".jsonl")) {
+      recordFile(entryPath, entry.name);
+    } else if (entry.isDirectory()) {
+      try {
+        for (const sub of fs.readdirSync(entryPath, { withFileTypes: true })) {
+          if (!sub.isSymbolicLink() && sub.isFile() && sub.name.endsWith(".jsonl")) {
+            recordFile(path.join(entryPath, sub.name), sub.name);
+          }
+        }
+      } catch { /* ignore */ }
+    }
+  }
+  return out;
+}
+
+/**
  * Write host-only `sandbox-meta.json` (`0o600`, never mounted into the container)
  * so host tools like `usage_db.py` can attribute sandbox sessions to the real host project
  * and owning parent Pi session.
  */
-function writeSandboxMeta(sandboxDir, { cname, project, sourceCwd, containerName, parentPiSessionId }) {
+function writeSandboxMeta(
+  sandboxDir,
+  { cname, project, sourceCwd, containerName, parentPiSessionId, sessionParents, parentUpdatedAt },
+) {
   const resolvedContainer =
     typeof containerName === "string" && containerName.trim()
       ? containerName.trim()
@@ -3775,6 +3839,10 @@ function writeSandboxMeta(sandboxDir, { cname, project, sourceCwd, containerName
     typeof parentPiSessionId === "string" && parentPiSessionId.trim()
       ? parentPiSessionId.trim()
       : "";
+  const hasSessionParents =
+    sessionParents && typeof sessionParents === "object" && Object.keys(sessionParents).length > 0;
+  const resolvedParentUpdatedAt =
+    typeof parentUpdatedAt === "string" && parentUpdatedAt.trim() ? parentUpdatedAt.trim() : "";
   writeJsonAtomic(
     path.join(sandboxDir, "sandbox-meta.json"),
     {
@@ -3783,6 +3851,8 @@ function writeSandboxMeta(sandboxDir, { cname, project, sourceCwd, containerName
       sourceCwd,
       containerName: resolvedContainer,
       ...(resolvedParentPiSessionId ? { parentPiSessionId: resolvedParentPiSessionId } : {}),
+      ...(resolvedParentUpdatedAt ? { parentUpdatedAt: resolvedParentUpdatedAt } : {}),
+      ...(hasSessionParents ? { sessionParents } : {}),
     },
     0o600,
   );
@@ -3829,6 +3899,21 @@ export function prepareSandboxWorkspace(opts) {
       }
     }
     return "";
+  };
+  const resolveMetaParentTransition = (existingMeta, nextParentId) => {
+    const prevParentId = extractMetaParentPiSessionId(existingMeta);
+    const existingSessionParents = existingMeta?.sessionParents;
+    const existingUpdatedAt =
+      typeof existingMeta?.parentUpdatedAt === "string" ? existingMeta.parentUpdatedAt.trim() : "";
+    const effectiveParentId = nextParentId || prevParentId;
+    const ownerChanged = Boolean(nextParentId && nextParentId !== prevParentId);
+    const sessionParents = ownerChanged
+      ? snapshotExistingSandboxSessionParents(sandboxDir, existingSessionParents, prevParentId)
+      : (existingSessionParents && typeof existingSessionParents === "object" && !Array.isArray(existingSessionParents)
+        ? existingSessionParents
+        : undefined);
+    const parentUpdatedAt = ownerChanged ? new Date().toISOString() : existingUpdatedAt;
+    return { parentPiSessionId: effectiveParentId, sessionParents, parentUpdatedAt };
   };
 
   let existingMarker = null;
@@ -3880,13 +3965,13 @@ export function prepareSandboxWorkspace(opts) {
       typeof existingMarker?.sourceCwd === "string" && existingMarker.sourceCwd.trim()
         ? existingMarker.sourceCwd
         : (existingMetaSourceCwd || resolvedSource);
-    const revivedParentPiSessionId = incomingParentPiSessionId || extractMetaParentPiSessionId(existingMeta);
+    const revivedParent = resolveMetaParentTransition(existingMeta, incomingParentPiSessionId);
     writeSandboxMeta(sandboxDir, {
       cname,
       project,
       sourceCwd: revivedSourceCwd,
       containerName,
-      parentPiSessionId: revivedParentPiSessionId,
+      ...revivedParent,
     });
     log.info("sandbox_workspace_revived", { workspaceDir, project, cname });
     return { workspaceDir, cloned: false, revived: true, sourceCwd: revivedSourceCwd };
@@ -3947,13 +4032,13 @@ export function prepareSandboxWorkspace(opts) {
       stagedProjectPiDirs: synced.stagedDirs,
       stagedProjectPiFiles: synced.stagedFiles,
     });
-    const reusedParentPiSessionId = incomingParentPiSessionId || extractMetaParentPiSessionId(readExistingMeta());
+    const reusedParent = resolveMetaParentTransition(readExistingMeta(), incomingParentPiSessionId);
     writeSandboxMeta(sandboxDir, {
       cname,
       project,
       sourceCwd: resolvedSource,
       containerName,
-      parentPiSessionId: reusedParentPiSessionId,
+      ...reusedParent,
     });
     log.info("sandbox_workspace_reused", { sourceCwd: resolvedSource, workspaceDir, headSha: sourceHead });
     return { workspaceDir, cloned: false, revived: false, backupPath: null, sourceCwd: resolvedSource };
@@ -4146,11 +4231,13 @@ export function prepareSandboxWorkspace(opts) {
       stagedProjectPiFiles: synced.stagedFiles,
       clonedAt: new Date().toISOString(),
     });
+    const clonedParent = resolveMetaParentTransition(readExistingMeta(), incomingParentPiSessionId);
     writeSandboxMeta(sandboxDir, {
       cname,
       project,
       sourceCwd: resolvedSource,
       containerName,
+      ...clonedParent,
       parentPiSessionId: incomingParentPiSessionId,
     });
     log.info("sandbox_workspace_cloned", {
