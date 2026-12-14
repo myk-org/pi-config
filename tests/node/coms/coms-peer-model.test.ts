@@ -671,32 +671,24 @@ describe("Podman peer model injection (#1770)", () => {
     assert.equal(xaiArgs.some((a: string) => a.includes("dummy-xai-val")), false);
   });
 
-  it("forwards interpolated $NAME/${NAME} refs for the selected model only while ignoring bare literals, other models, and reserved vars", () => {
-    const tmp = mkTmp("podman-models-json-");
+  it("interpolates explicit $NAME and ${NAME} refs from models.json apiKey and headers", () => {
+    const tmp = mkTmp("podman-models-interp-");
     const modelsJsonPath = join(tmp, "models.json");
     writeFileSync(modelsJsonPath, JSON.stringify({
       providers: {
         "my-corp": {
           apiKey: "$MY_CORP_TOKEN", // pragma: allowlist secret
-          headers: {
-            "X-Proxy-Auth": "Bearer ${PROXY_AUTH_TOKEN}",
-            "X-Bare-Literal": "BARE_LITERAL_HEADER",
-            "X-Escaped": "$$ESCAPED_VAR",
-            "X-Command": "!echo NOT_AN_ENV_VAR",
-            "X-Override-Attempt": "$PI_CODING_AGENT_DIR",
-          },
-          models: [
-            { id: "corp-v1", headers: { "X-Model-Key": "${MODEL_V1_TOKEN}", "X-Boundary": "${PI_CWD_BOUNDARY_MODE}" } },
-            { id: "corp-v2", headers: { "X-Model-Key": "${MODEL_V2_OTHER_TOKEN}" } },
-          ],
+          headers: { "X-Proxy-Auth": "Bearer ${PROXY_AUTH_TOKEN}" },
+          models: [{ id: "corp-v1" }],
         },
       },
     }));
 
-    const resolved = resolveProviderPassthroughEnvKeys("my-corp", modelsJsonPath, "corp-v1");
-    assert.deepEqual(resolved.sort(), ["MODEL_V1_TOKEN", "MY_CORP_TOKEN", "PROXY_AUTH_TOKEN"]);
-
-    const customArgs = buildPodmanRunArgs({
+    assert.deepEqual(
+      resolveProviderPassthroughEnvKeys("my-corp", modelsJsonPath, "corp-v1").sort(),
+      ["MY_CORP_TOKEN", "PROXY_AUTH_TOKEN"],
+    );
+    const args = buildPodmanRunArgs({
       ...baseOpts,
       hostModelsJsonPath: modelsJsonPath,
       provider: "my-corp",
@@ -704,23 +696,111 @@ describe("Podman peer model injection (#1770)", () => {
       env: {
         MY_CORP_TOKEN: "dummy-corp-val", // pragma: allowlist secret — fake fixture
         PROXY_AUTH_TOKEN: "dummy-proxy-val", // pragma: allowlist secret — fake fixture
-        MODEL_V1_TOKEN: "dummy-v1-val", // pragma: allowlist secret — fake fixture
-        MODEL_V2_OTHER_TOKEN: "dummy-v2-val", // pragma: allowlist secret — fake fixture
-        BARE_LITERAL_HEADER: "should-not-pass",
-        ESCAPED_VAR: "should-not-pass",
-        PI_CODING_AGENT_DIR: "/host/override",
-        PI_CWD_BOUNDARY_MODE: "deny",
       },
     });
-    for (const expectedKey of ["MY_CORP_TOKEN", "PROXY_AUTH_TOKEN", "MODEL_V1_TOKEN"]) {
-      const idx = customArgs.indexOf(expectedKey);
-      assert.ok(idx > 0 && customArgs[idx - 1] === "-e", `missing -e ${expectedKey}`);
+    for (const key of ["MY_CORP_TOKEN", "PROXY_AUTH_TOKEN"]) {
+      const idx = args.indexOf(key);
+      assert.ok(idx > 0 && args[idx - 1] === "-e", `missing -e ${key}`);
     }
-    // Other model credentials, bare literals, escaped refs, and container-control vars must never pass through.
-    for (const forbidden of ["MODEL_V2_OTHER_TOKEN", "BARE_LITERAL_HEADER", "ESCAPED_VAR", "PI_CODING_AGENT_DIR", "PI_CWD_BOUNDARY_MODE"]) {
-      assert.equal(customArgs.includes(forbidden), false, `unexpected passthrough ${forbidden}`);
-    }
-    assert.equal(customArgs.some((a: string) => a.includes("dummy-corp-val") || a.includes("dummy-proxy-val")), false);
+    assert.equal(args.some((a: string) => a.includes("dummy-corp-val") || a.includes("dummy-proxy-val")), false);
+  });
+
+  it("ignores bare literals, escaped $$/$!, and !command values in models.json", () => {
+    const tmp = mkTmp("podman-models-literals-");
+    const modelsJsonPath = join(tmp, "models.json");
+    writeFileSync(modelsJsonPath, JSON.stringify({
+      providers: {
+        "my-corp": {
+          apiKey: "!echo NOT_AN_ENV_VAR", // pragma: allowlist secret
+          headers: {
+            "X-Bare-Literal": "BARE_LITERAL_HEADER",
+            "X-Escaped": "$$ESCAPED_VAR",
+            "X-Bang": "$!BANG_VAR",
+          },
+          models: [{ id: "corp-v1" }],
+        },
+      },
+    }));
+    assert.deepEqual(resolveProviderPassthroughEnvKeys("my-corp", modelsJsonPath, "corp-v1"), []);
+  });
+
+  it("applies Pi header precedence to forward only active credentials for the selected model", () => {
+    const tmp = mkTmp("podman-models-prec-");
+    const modelsJsonPath = join(tmp, "models.json");
+    writeFileSync(modelsJsonPath, JSON.stringify({
+      providers: {
+        "my-corp": {
+          headers: {
+            "X-Shared": "${SHARED_TOKEN}",
+            "X-Proxy-Auth": "${PROVIDER_SHADOWED_TOKEN}",
+          },
+          models: [
+            { id: "corp-v1", headers: { "x-proxy-auth": "${MODEL_V1_TOKEN}" } },
+            { id: "corp-v2", headers: { "X-Model-Key": "${MODEL_V2_OTHER_TOKEN}" } },
+          ],
+          modelOverrides: {
+            // Ignored because custom models[] entry "corp-v1" replaces the override.
+            "corp-v1": { headers: { "X-Override-Only": "${DISCARDED_OVERRIDE_TOKEN}" } },
+            "builtin-m": { headers: { "X-Proxy-Auth": "${BUILTIN_OVERRIDE_TOKEN}" } },
+          },
+        },
+      },
+    }));
+
+    assert.deepEqual(
+      resolveProviderPassthroughEnvKeys("my-corp", modelsJsonPath, "corp-v1").sort(),
+      ["MODEL_V1_TOKEN", "SHARED_TOKEN"],
+    );
+    assert.deepEqual(
+      resolveProviderPassthroughEnvKeys("my-corp", modelsJsonPath, "builtin-m").sort(),
+      ["BUILTIN_OVERRIDE_TOKEN", "SHARED_TOKEN"],
+    );
+  });
+
+  it("forwards model-specific header credentials for provider-only launches without a model", () => {
+    const tmp = mkTmp("podman-models-provonly-");
+    const modelsJsonPath = join(tmp, "models.json");
+    writeFileSync(modelsJsonPath, JSON.stringify({
+      providers: {
+        "my-corp": {
+          headers: { "X-Shared": "${SHARED_TOKEN}" },
+          models: [{ id: "corp-v1", headers: { "X-Model": "${MODEL_V1_TOKEN}" } }],
+          modelOverrides: {
+            "corp-v1": { headers: { "X-Replaced": "${REPLACED_OVERRIDE_TOKEN}" } },
+            "builtin-m": { headers: { "X-Override": "${BUILTIN_OVERRIDE_TOKEN}" } },
+          },
+        },
+      },
+    }));
+
+    assert.deepEqual(
+      resolveProviderPassthroughEnvKeys("my-corp", modelsJsonPath, null).sort(),
+      ["BUILTIN_OVERRIDE_TOKEN", "MODEL_V1_TOKEN", "SHARED_TOKEN"],
+    );
+  });
+
+  it("blocks reserved container-control env keys referenced from models.json", () => {
+    const tmp = mkTmp("podman-models-reserved-");
+    const modelsJsonPath = join(tmp, "models.json");
+    writeFileSync(modelsJsonPath, JSON.stringify({
+      providers: {
+        "my-corp": {
+          headers: { "X-Agent": "$PI_CODING_AGENT_DIR" },
+          models: [{ id: "corp-v1", headers: { "X-Boundary": "${PI_CWD_BOUNDARY_MODE}" } }],
+        },
+      },
+    }));
+
+    assert.deepEqual(resolveProviderPassthroughEnvKeys("my-corp", modelsJsonPath, "corp-v1"), []);
+    const args = buildPodmanRunArgs({
+      ...baseOpts,
+      hostModelsJsonPath: modelsJsonPath,
+      provider: "my-corp",
+      model: "corp-v1",
+      env: { PI_CODING_AGENT_DIR: "/host/override", PI_CWD_BOUNDARY_MODE: "deny" },
+    });
+    assert.equal(args.includes("PI_CODING_AGENT_DIR"), false);
+    assert.equal(args.includes("PI_CWD_BOUNDARY_MODE"), false);
   });
 
   it("handles prototype-named custom providers like constructor without throwing", () => {

@@ -733,10 +733,27 @@ const RESERVED_CONTAINER_ENV_KEYS = new Set([
 ]);
 
 /**
+ * Merge header maps case-insensitively (later headers override earlier headers with the same name).
+ */
+function mergeHeaderMaps(...headerObjs) {
+  const merged = new Map();
+  for (const obj of headerObjs) {
+    if (!obj || typeof obj !== "object") continue;
+    for (const [k, v] of Object.entries(obj)) {
+      if (typeof v === "string") {
+        merged.set(k.toLowerCase(), v);
+      }
+    }
+  }
+  return merged;
+}
+
+/**
  * Resolve additional provider-scoped env credential keys to forward into a Podman peer container
  * by key name (`-e KEY`) from built-in provider mappings and optional `models.json` `$NAME`/`${NAME}`
- * references in `apiKey`, provider `headers`, and (when `modelId` is given) only the matching model's
- * `headers` / `modelOverrides`, excluding reserved container-control variables (#1770).
+ * references following Pi's header precedence (custom `models` entry overrides `modelOverrides`,
+ * and model headers override same-named provider headers), excluding reserved container-control
+ * variables (#1770).
  */
 export function resolveProviderPassthroughEnvKeys(provider, hostModelsJsonPath = null, modelId = null) {
   if (typeof provider !== "string" || !provider.trim()) return [];
@@ -753,9 +770,8 @@ export function resolveProviderPassthroughEnvKeys(provider, hostModelsJsonPath =
       }
     }
   };
-  const addHeaderRefs = (headers) => {
-    if (!headers || typeof headers !== "object") return;
-    for (const val of Object.values(headers)) addEnvRefs(val);
+  const addMergedHeaderRefs = (mergedMap) => {
+    for (const val of mergedMap.values()) addEnvRefs(val);
   };
   if (typeof hostModelsJsonPath === "string" && hostModelsJsonPath.trim()) {
     try {
@@ -767,21 +783,39 @@ export function resolveProviderPassthroughEnvKeys(provider, hostModelsJsonPath =
           : null;
       if (entry && typeof entry === "object") {
         addEnvRefs(entry.apiKey); // pragma: allowlist secret
-        addHeaderRefs(entry.headers);
+        const modelsList = Array.isArray(entry.models) ? entry.models : [];
+        const overridesObj =
+          entry.modelOverrides && typeof entry.modelOverrides === "object" ? entry.modelOverrides : null;
+
         if (targetModel) {
-          if (Array.isArray(entry.models)) {
-            for (const modelEntry of entry.models) {
-              if (modelEntry && modelEntry.id === targetModel) {
-                addHeaderRefs(modelEntry.headers);
-              }
+          // Custom model entry replaces any built-in modelOverrides entry with the same ID.
+          let matchedCustomModel = null;
+          for (const modelEntry of modelsList) {
+            if (modelEntry && modelEntry.id === targetModel) {
+              matchedCustomModel = modelEntry;
             }
           }
-          if (
-            entry.modelOverrides &&
-            typeof entry.modelOverrides === "object" &&
-            Object.hasOwn(entry.modelOverrides, targetModel)
-          ) {
-            addHeaderRefs(entry.modelOverrides[targetModel]?.headers);
+          const modelHeaders = matchedCustomModel
+            ? matchedCustomModel.headers
+            : (overridesObj && Object.hasOwn(overridesObj, targetModel)
+                ? overridesObj[targetModel]?.headers
+                : null);
+          addMergedHeaderRefs(mergeHeaderMaps(entry.headers, modelHeaders));
+        } else {
+          // Provider-only launch (--model omitted): Pi may choose any model under this provider,
+          // so forward provider headers plus effective headers for custom models and non-replaced overrides.
+          const customIds = new Set();
+          addMergedHeaderRefs(mergeHeaderMaps(entry.headers));
+          for (const modelEntry of modelsList) {
+            if (!modelEntry || typeof modelEntry.id !== "string") continue;
+            customIds.add(modelEntry.id);
+            addMergedHeaderRefs(mergeHeaderMaps(entry.headers, modelEntry.headers));
+          }
+          if (overridesObj) {
+            for (const overrideId of Object.keys(overridesObj)) {
+              if (customIds.has(overrideId)) continue;
+              addMergedHeaderRefs(mergeHeaderMaps(entry.headers, overridesObj[overrideId]?.headers));
+            }
           }
         }
       }
