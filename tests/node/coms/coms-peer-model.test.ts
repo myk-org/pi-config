@@ -671,26 +671,30 @@ describe("Podman peer model injection (#1770)", () => {
     assert.equal(xaiArgs.some((a: string) => a.includes("dummy-xai-val")), false);
   });
 
-  it("forwards custom models.json apiKey and header env refs while blocking reserved container env overrides", () => {
+  it("forwards interpolated $NAME/${NAME} refs for the selected model only while ignoring bare literals, other models, and reserved vars", () => {
     const tmp = mkTmp("podman-models-json-");
     const modelsJsonPath = join(tmp, "models.json");
     writeFileSync(modelsJsonPath, JSON.stringify({
       providers: {
         "my-corp": {
-          apiKey: "MY_CORP_TOKEN", // pragma: allowlist secret
+          apiKey: "$MY_CORP_TOKEN", // pragma: allowlist secret
           headers: {
-            "X-Proxy-Auth": "PROXY_AUTH_TOKEN",
-            "X-Override-Attempt": "PI_CODING_AGENT_DIR",
+            "X-Proxy-Auth": "Bearer ${PROXY_AUTH_TOKEN}",
+            "X-Bare-Literal": "BARE_LITERAL_HEADER",
+            "X-Escaped": "$$ESCAPED_VAR",
+            "X-Command": "!echo NOT_AN_ENV_VAR",
+            "X-Override-Attempt": "$PI_CODING_AGENT_DIR",
           },
           models: [
-            { id: "corp-v1", headers: { "X-Model-Key": "MODEL_EXTRA_TOKEN", "X-Boundary": "PI_CWD_BOUNDARY_MODE" } },
+            { id: "corp-v1", headers: { "X-Model-Key": "${MODEL_V1_TOKEN}", "X-Boundary": "${PI_CWD_BOUNDARY_MODE}" } },
+            { id: "corp-v2", headers: { "X-Model-Key": "${MODEL_V2_OTHER_TOKEN}" } },
           ],
         },
       },
     }));
 
-    const resolved = resolveProviderPassthroughEnvKeys("my-corp", modelsJsonPath);
-    assert.deepEqual(resolved.sort(), ["MODEL_EXTRA_TOKEN", "MY_CORP_TOKEN", "PROXY_AUTH_TOKEN"]);
+    const resolved = resolveProviderPassthroughEnvKeys("my-corp", modelsJsonPath, "corp-v1");
+    assert.deepEqual(resolved.sort(), ["MODEL_V1_TOKEN", "MY_CORP_TOKEN", "PROXY_AUTH_TOKEN"]);
 
     const customArgs = buildPodmanRunArgs({
       ...baseOpts,
@@ -698,20 +702,24 @@ describe("Podman peer model injection (#1770)", () => {
       provider: "my-corp",
       model: "corp-v1",
       env: {
-        MY_CORP_TOKEN: "dummy-corp-val",
-        PROXY_AUTH_TOKEN: "dummy-proxy-val",
-        MODEL_EXTRA_TOKEN: "dummy-extra-val",
+        MY_CORP_TOKEN: "dummy-corp-val", // pragma: allowlist secret — fake fixture
+        PROXY_AUTH_TOKEN: "dummy-proxy-val", // pragma: allowlist secret — fake fixture
+        MODEL_V1_TOKEN: "dummy-v1-val", // pragma: allowlist secret — fake fixture
+        MODEL_V2_OTHER_TOKEN: "dummy-v2-val", // pragma: allowlist secret — fake fixture
+        BARE_LITERAL_HEADER: "should-not-pass",
+        ESCAPED_VAR: "should-not-pass",
         PI_CODING_AGENT_DIR: "/host/override",
         PI_CWD_BOUNDARY_MODE: "deny",
       },
     });
-    for (const expectedKey of ["MY_CORP_TOKEN", "PROXY_AUTH_TOKEN", "MODEL_EXTRA_TOKEN"]) {
+    for (const expectedKey of ["MY_CORP_TOKEN", "PROXY_AUTH_TOKEN", "MODEL_V1_TOKEN"]) {
       const idx = customArgs.indexOf(expectedKey);
       assert.ok(idx > 0 && customArgs[idx - 1] === "-e", `missing -e ${expectedKey}`);
     }
-    // Container-control vars must never appear as bare host passthrough `-e KEY`.
-    assert.equal(customArgs.includes("PI_CODING_AGENT_DIR"), false);
-    assert.equal(customArgs.includes("PI_CWD_BOUNDARY_MODE"), false);
+    // Other model credentials, bare literals, escaped refs, and container-control vars must never pass through.
+    for (const forbidden of ["MODEL_V2_OTHER_TOKEN", "BARE_LITERAL_HEADER", "ESCAPED_VAR", "PI_CODING_AGENT_DIR", "PI_CWD_BOUNDARY_MODE"]) {
+      assert.equal(customArgs.includes(forbidden), false, `unexpected passthrough ${forbidden}`);
+    }
     assert.equal(customArgs.some((a: string) => a.includes("dummy-corp-val") || a.includes("dummy-proxy-val")), false);
   });
 

@@ -652,7 +652,39 @@ export const PROVIDER_ENV_PASSTHROUGH_MAP = {
   ],
 };
 
-const SAFE_ENV_KEY_RE = /^[A-Z_][A-Z0-9_]*$/;
+const SAFE_ENV_KEY_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
+
+/**
+ * Extract explicit `$NAME` and `${NAME}` environment variable references from a Pi `models.json`
+ * `apiKey` or header string (skipping leading `!command`, escaped `$$`/`$!`, and bare literals) (#1770).
+ */
+function extractInterpolatedEnvRefs(raw) {
+  if (typeof raw !== "string" || !raw || raw.startsWith("!")) return [];
+  const refs = [];
+  for (let i = 0; i < raw.length; i++) {
+    if (raw[i] !== "$") continue;
+    const next = raw[i + 1];
+    if (next === "$" || next === "!") {
+      i++;
+      continue;
+    }
+    if (next === "{") {
+      const end = raw.indexOf("}", i + 2);
+      if (end > i + 2) {
+        const name = raw.slice(i + 2, end);
+        if (SAFE_ENV_KEY_RE.test(name)) refs.push(name);
+        i = end;
+      }
+      continue;
+    }
+    const match = /^[A-Za-z_][A-Za-z0-9_]*/.exec(raw.slice(i + 1));
+    if (match) {
+      refs.push(match[0]);
+      i += match[0].length;
+    }
+  }
+  return refs;
+}
 
 /**
  * Container-control and parent-scrubbed environment keys that custom `models.json`
@@ -702,21 +734,28 @@ const RESERVED_CONTAINER_ENV_KEYS = new Set([
 
 /**
  * Resolve additional provider-scoped env credential keys to forward into a Podman peer container
- * by key name (`-e KEY`) from built-in provider mappings and optional `models.json` `apiKey` and
- * custom `headers` env refs, excluding reserved container-control variables (#1770).
+ * by key name (`-e KEY`) from built-in provider mappings and optional `models.json` `$NAME`/`${NAME}`
+ * references in `apiKey`, provider `headers`, and (when `modelId` is given) only the matching model's
+ * `headers` / `modelOverrides`, excluding reserved container-control variables (#1770).
  */
-export function resolveProviderPassthroughEnvKeys(provider, hostModelsJsonPath = null) {
+export function resolveProviderPassthroughEnvKeys(provider, hostModelsJsonPath = null, modelId = null) {
   if (typeof provider !== "string" || !provider.trim()) return [];
   const normalized = provider.trim();
+  const targetModel = typeof modelId === "string" && modelId.trim() ? modelId.trim() : null;
   const mapped = Object.hasOwn(PROVIDER_ENV_PASSTHROUGH_MAP, normalized)
     ? PROVIDER_ENV_PASSTHROUGH_MAP[normalized]
     : undefined;
   const keys = new Set(Array.isArray(mapped) ? mapped : []);
-  const addEnvRef = (raw) => {
-    const ref = typeof raw === "string" ? raw.trim() : "";
-    if (SAFE_ENV_KEY_RE.test(ref) && !RESERVED_CONTAINER_ENV_KEYS.has(ref)) {
-      keys.add(ref);
+  const addEnvRefs = (raw) => {
+    for (const ref of extractInterpolatedEnvRefs(raw)) {
+      if (!RESERVED_CONTAINER_ENV_KEYS.has(ref)) {
+        keys.add(ref);
+      }
     }
+  };
+  const addHeaderRefs = (headers) => {
+    if (!headers || typeof headers !== "object") return;
+    for (const val of Object.values(headers)) addEnvRefs(val);
   };
   if (typeof hostModelsJsonPath === "string" && hostModelsJsonPath.trim()) {
     try {
@@ -727,15 +766,22 @@ export function resolveProviderPassthroughEnvKeys(provider, hostModelsJsonPath =
           ? providers[normalized]
           : null;
       if (entry && typeof entry === "object") {
-        addEnvRef(entry.apiKey); // pragma: allowlist secret
-        if (entry.headers && typeof entry.headers === "object") {
-          for (const val of Object.values(entry.headers)) addEnvRef(val);
-        }
-        if (Array.isArray(entry.models)) {
-          for (const modelEntry of entry.models) {
-            if (modelEntry?.headers && typeof modelEntry.headers === "object") {
-              for (const val of Object.values(modelEntry.headers)) addEnvRef(val);
+        addEnvRefs(entry.apiKey); // pragma: allowlist secret
+        addHeaderRefs(entry.headers);
+        if (targetModel) {
+          if (Array.isArray(entry.models)) {
+            for (const modelEntry of entry.models) {
+              if (modelEntry && modelEntry.id === targetModel) {
+                addHeaderRefs(modelEntry.headers);
+              }
             }
+          }
+          if (
+            entry.modelOverrides &&
+            typeof entry.modelOverrides === "object" &&
+            Object.hasOwn(entry.modelOverrides, targetModel)
+          ) {
+            addHeaderRefs(entry.modelOverrides[targetModel]?.headers);
           }
         }
       }
@@ -4564,7 +4610,7 @@ export function buildPodmanRunArgs(opts) {
   const seenPassthroughKeys = new Set();
   const effectivePassthroughKeys = [
     ...passthroughKeys,
-    ...(opts.provider ? resolveProviderPassthroughEnvKeys(opts.provider, opts.hostModelsJsonPath) : []),
+    ...(opts.provider ? resolveProviderPassthroughEnvKeys(opts.provider, opts.hostModelsJsonPath, opts.model) : []),
   ];
   for (const key of effectivePassthroughKeys) {
     if (seenPassthroughKeys.has(key) || explicitEnvKeys.has(key)) continue;
