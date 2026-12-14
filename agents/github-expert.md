@@ -77,8 +77,9 @@ Determine the target `<host>/<owner>/<repo>` from explicit `-R` / `--repo` / `GH
 
 **Applies strictly to external repositories.** Skip this entire section (including the `<owner>/.github` org fallback) when targeting the current local repository.
 
-For external repositories, run read-only `gh api` checks **before** `gh issue create` (in a separate bash call so you read the output first — never chain `gh api` and
-`gh issue create` in one command):
+For external repositories, run read-only `gh api` checks **before** `gh issue create`. **Each `gh api` pre-flight check MUST be its own single-command bash call** —
+never chain or batch multiple `gh api`, `echo`, or `gh issue create` commands with `;`, `&&`, `||`, pipes, or newlines in one bash call (the runtime only credits
+single-command visible `GET` `gh api` invocations; batched calls are not credited):
 
 1. **Issue templates & config:**
    - `gh api repos/<owner>/<repo>/contents/.github/ISSUE_TEMPLATE`

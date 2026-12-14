@@ -6099,7 +6099,7 @@ export function checkExternalIssueRulesGate(
         block: true,
         reason:
           `⛔ External-repo issue creation targeting \`${displayTarget}\` is blocked until you inspect that repository's issue templates and contribution rules in this session.\n` +
-          "Run read-only `gh api` checks first (ignoring 404s, in a separate command before creating the issue):\n" +
+          "Run each read-only `gh api` check as its own separate single-command bash call (ignoring 404s; do NOT chain or batch multiple commands with `;`, `&&`, `||`, pipes, or newlines in one bash call — batched calls are not credited):\n" +
           `  gh api ${hostFlag}repos/${slug}/contents/.github/ISSUE_TEMPLATE\n` +
           `  gh api ${hostFlag}repos/${slug}/contents/CONTRIBUTING.md\n` +
           `  gh api ${hostFlag}repos/${slug}/contents/SECURITY.md\n` +

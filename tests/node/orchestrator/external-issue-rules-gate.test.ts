@@ -294,6 +294,7 @@ describe("extractInspectedIssueRuleRepos (#1776)", () => {
   it("rejects multi-command batches that could mask a failed inspection", () => {
     for (const cmd of [
       "gh api repos/a/b/contents/.github/ISSUE_TEMPLATE; gh api repos/c/d/contents/.github/ISSUE_TEMPLATE",
+      "gh api repos/other/repo/contents/.github/ISSUE_TEMPLATE\ngh api repos/other/repo/contents/CONTRIBUTING.md",
       "gh api repos/other/repo/contents/.github/ISSUE_TEMPLATE || echo fallback",
       "false && gh api repos/other/repo/contents/.github/ISSUE_TEMPLATE",
     ]) {
@@ -535,6 +536,20 @@ describe("checkExternalIssueRulesGate (#1776)", () => {
       assert.match(res.reason, /other\/repo/);
       assert.match(res.reason, /ISSUE_TEMPLATE/);
       assert.match(res.reason, /CONTRIBUTING\.md/);
+    }
+  });
+
+  it("warns against chaining or multi-line batching of gh api checks in the block hint (#1787)", () => {
+    const decision = checkExternalIssueRulesGate(
+      'gh issue create -R other/repo --title "Bug" --body "Details"',
+      repoDir,
+      { sessionId: "sess-hint-single" },
+    );
+    assert.ok(decision && "block" in decision);
+    if (decision && "block" in decision) {
+      assert.match(decision.reason, /own separate single-command bash call/i);
+      assert.match(decision.reason, /do NOT chain or batch multiple commands with `;`, `&&`, `\|\|`, pipes, or newlines/i);
+      assert.match(decision.reason, /batched calls are not credited/i);
     }
   });
 
@@ -1382,6 +1397,15 @@ describe("agents/github-expert.md contract (#1776)", () => {
     assert.match(content, /Applies strictly to external repositories/i);
     assert.match(content, /Org-level community health fallback \(external repos only, per file type\)/i);
     assert.match(content, /External repository.*Always\*\* run Section 2/is);
+  });
+
+  it("requires each external gh api pre-flight check to be a single-command bash call in agents/github-expert.md (#1787)", () => {
+    const agentPath = resolve(import.meta.dirname, "../../../agents/github-expert.md");
+    const content = readFileSync(agentPath, "utf8");
+
+    assert.match(content, /Each `gh api` pre-flight check MUST be its own single-command bash call/i);
+    assert.match(content, /never chain or batch multiple `gh api`, `echo`, or `gh issue create` commands with `;`, `&&`, `\|\|`, pipes, or newlines/i);
+    assert.match(content, /batched calls are not credited/i);
   });
 
   it("declares target-template precedence over the ## Done checklist in rules/05-issue-first-workflow.md", () => {
