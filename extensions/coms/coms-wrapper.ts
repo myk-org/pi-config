@@ -1370,8 +1370,15 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
             ?? (typeof row.model === "string" && row.model.trim() ? row.model.trim() : undefined)
             ?? (typeof latestRec?.model === "string" && latestRec.model.trim() ? latestRec.model.trim() : undefined);
 
-        // Verify saved provider/model is still available/authenticated when liveCtx.modelRegistry exists
-        // while preserving exact partial launch settings (provider-only or model-only) without rewriting (#1770).
+        const reviveCwd = row.cwd || liveCtx?.cwd || process.cwd();
+        const reviveSandbox = readConfiguredSandbox(reviveCwd);
+        let effectiveReviveProvider = reviveProvider;
+        let effectiveReviveModel = reviveModel;
+
+        // Verify saved provider/model is still available/authenticated when liveCtx.modelRegistry exists.
+        // Native revivals preserve partial launch settings (provider-only or model-only) unchanged;
+        // Podman revivals complete partial overrides to a concrete provider+model pair so switching an
+        // operator's global sandbox setting to "podman" never strands stopped native peers (#1770).
         if ((reviveProvider || reviveModel) && liveCtx?.modelRegistry) {
             const registry = liveCtx.modelRegistry as PeerModelRegistryLike;
             let pool: Array<{ provider?: string; id?: string }> = [];
@@ -1411,6 +1418,35 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
                 log.error("coms_peer_revive_invalid_model", { name: row.name, project: row.project, provider: reviveProvider ?? null, model: reviveModel ?? null, reason });
                 return { ok: false, reason };
             }
+
+            if (reviveSandbox === "podman" && Boolean(reviveProvider) !== Boolean(reviveModel)) {
+                if (reviveModel && !reviveProvider) {
+                    const completed = resolvePeerModelOverride(reviveModel, liveCtx);
+                    if (!completed.ok || !completed.provider || !completed.model) {
+                        const reason = `coms peer revive (podman): ${completed.ok ? `cannot resolve provider for saved model "${reviveModel}"` : completed.message}`;
+                        log.error("coms_peer_revive_invalid_model", { name: row.name, project: row.project, provider: null, model: reviveModel, reason });
+                        return { ok: false, reason };
+                    }
+                    effectiveReviveProvider = completed.provider;
+                    effectiveReviveModel = completed.model;
+                } else if (reviveProvider && !reviveModel) {
+                    const activeProvider = typeof liveCtx?.model?.provider === "string" ? liveCtx.model.provider.trim() : "";
+                    const activeId = typeof liveCtx?.model?.id === "string" ? liveCtx.model.id.trim() : "";
+                    const activeMatches =
+                        activeProvider === reviveProvider
+                        && Boolean(activeId)
+                        && (!hasPoolSource || pool.some((m) => String(m?.provider ?? "").trim() === reviveProvider && String(m?.id ?? "").trim() === activeId));
+                    const pickedModel = activeMatches
+                        ? activeId
+                        : pool.find((m) => String(m?.provider ?? "").trim() === reviveProvider && typeof m?.id === "string" && m.id.trim())?.id?.trim();
+                    if (!pickedModel) {
+                        const reason = `coms peer revive (podman): cannot resolve a concrete model for saved provider "${reviveProvider}".`;
+                        log.error("coms_peer_revive_invalid_model", { name: row.name, project: row.project, provider: reviveProvider, model: null, reason });
+                        return { ok: false, reason };
+                    }
+                    effectiveReviveModel = pickedModel;
+                }
+            }
         }
 
         const launchToken = Symbol(`revive:${key}`);
@@ -1424,10 +1460,10 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
             cname: row.name,
             purpose: row.purpose,
             project: row.project,
-            cwd: row.cwd || liveCtx?.cwd || process.cwd(),
+            cwd: reviveCwd,
             session: row.piSessionId ?? undefined,
-            provider: reviveProvider,
-            model: reviveModel,
+            provider: effectiveReviveProvider,
+            model: effectiveReviveModel,
             wakeOnJoin: false,
             onSpawnFailure: releaseOwnClaim,
         });

@@ -349,13 +349,16 @@ describe("resolvePeerModelOverride & coms_peer_spawn (#1770)", { concurrency: fa
 });
 
 describe("revivePeer model preservation (#1770)", { concurrency: false }, () => {
-  function setupReviveHarness(availableModels?: Array<{ provider: string; id: string }>) {
+  function setupReviveHarness(
+    availableModels?: Array<{ provider: string; id: string }>,
+    opts: { sandbox?: "off" | "podman" } = {},
+  ) {
     const root = mkTmp("coms-peer-model-revive-");
     const comsDir = join(root, "coms");
     const peersDir = join(comsDir, "peers");
     mkdirSync(peersDir, { recursive: true });
     const settingsPath = join(root, "pi-config-settings.json");
-    writeFileSync(settingsPath, JSON.stringify({ coms_peer_sandbox: "off" }));
+    writeFileSync(settingsPath, JSON.stringify({ coms_peer_sandbox: opts.sandbox ?? "off" }));
     setGlobalSettingsPath(settingsPath);
     clearSettingsCache();
     const spawned: string[][] = [];
@@ -366,7 +369,22 @@ describe("revivePeer model preservation (#1770)", { concurrency: false }, () => 
     const { pi, handlers } = makeFakePi();
     let registered!: ReturnType<typeof registerComs>;
     withSubagentChildEnv(undefined, () => {
-      registered = registerComs(pi, { comsDir, registerSignalHandlers: false, spawnProcess: spawnStub });
+      registered = registerComs(pi, {
+        comsDir,
+        registerSignalHandlers: false,
+        spawnProcess: spawnStub,
+        ...(opts.sandbox === "podman"
+          ? {
+            resolvePodmanImage: async () => ({
+              action: "run" as const,
+              imageTag: "localhost/pi-peer:test",
+              targetTag: "localhost/pi-peer:test",
+              usingFallback: false,
+              logPath: join(root, "build.log"),
+            }),
+          }
+          : {}),
+      });
     });
     const initLiveRegistry = async () => {
       if (!availableModels) return;
@@ -523,6 +541,66 @@ describe("revivePeer model preservation (#1770)", { concurrency: false }, () => 
       assert.equal(outcome.ok, false);
       if (!outcome.ok) assert.match(outcome.reason, /unknown or unavailable/i);
       assert.equal(h.spawned.length, 0);
+    } finally {
+      h.cleanup();
+    }
+  });
+
+  it("completes a saved provider-only native override when reviving after switching to Podman", async () => {
+    const h = setupReviveHarness(
+      [{ provider: "google", id: "gemini-4-carbon" }],
+      { sandbox: "podman" },
+    );
+    try {
+      await h.initLiveRegistry();
+      const res = await h.registered.revivePeer({
+        project: "demo",
+        name: "prov-only-pod",
+        pid: null,
+        cwd: h.root,
+        purpose: "work",
+        requestedProvider: "google",
+        endpoint: "",
+        busy: false,
+        queueDepth: null,
+        contextUsedPct: null,
+        startedAt: null,
+        heartbeatAt: null,
+        stopped: true,
+      });
+      assert.equal(res.ok, true);
+      assert.equal(h.spawned[0]![h.spawned[0]!.indexOf("--provider") + 1], "google");
+      assert.equal(h.spawned[0]![h.spawned[0]!.indexOf("--model") + 1], "gemini-4-carbon");
+    } finally {
+      h.cleanup();
+    }
+  });
+
+  it("completes a saved model-only native override when reviving after switching to Podman", async () => {
+    const h = setupReviveHarness(
+      [{ provider: "google", id: "gemini-4-carbon" }],
+      { sandbox: "podman" },
+    );
+    try {
+      await h.initLiveRegistry();
+      const res = await h.registered.revivePeer({
+        project: "demo",
+        name: "mod-only-pod",
+        pid: null,
+        cwd: h.root,
+        purpose: "work",
+        requestedModel: "gemini-4-carbon",
+        endpoint: "",
+        busy: false,
+        queueDepth: null,
+        contextUsedPct: null,
+        startedAt: null,
+        heartbeatAt: null,
+        stopped: true,
+      });
+      assert.equal(res.ok, true);
+      assert.equal(h.spawned[0]![h.spawned[0]!.indexOf("--provider") + 1], "google");
+      assert.equal(h.spawned[0]![h.spawned[0]!.indexOf("--model") + 1], "gemini-4-carbon");
     } finally {
       h.cleanup();
     }
@@ -844,9 +922,15 @@ describe("Podman peer model injection (#1770)", () => {
       provider: "xai",
     });
     assert.equal(partialSpawn.ok, false);
+    const supTmp = mkTmp("podman-partial-sup-");
     const supRes = spawnSync(process.execPath, [
       SUPERVISOR_SCRIPT, "peer-a", "--sandbox", "podman", "--image", "localhost/pi-peer:abc", "--provider", "xai",
-    ], { encoding: "utf8" });
+    ], {
+      cwd: supTmp,
+      env: isolatedChildEnv(supTmp, { PI_COMS_DIR: join(supTmp, "coms"), PATH: supTmp }),
+      encoding: "utf8",
+      timeout: 10_000,
+    });
     assert.equal(supRes.status, 2);
     assert.match(supRes.stderr, /both --provider and --model together/i);
   });
