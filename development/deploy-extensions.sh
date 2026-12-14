@@ -106,15 +106,16 @@ restart_host_statuspage() {
   uv run --no-project python3 - \
     "$STATUSPAGE_SCRIPT" "$STATUSPAGE_SCRIPT_RAW" \
     "$HOST_LOCKFILE" "$RESOLVED_HOST_LOCKFILE" "$HOME" "$$" <<'PYEOF'
+import http.client
 import json
 import os
 import re
 import signal
+import stat as stat_mod
 import subprocess
 import sys
 import time
 from pathlib import Path
-from urllib.request import urlopen
 
 target_script = sys.argv[1]
 target_script_raw = sys.argv[2]
@@ -123,6 +124,8 @@ resolved_host_lockfile = sys.argv[4]
 host_home = sys.argv[5]
 parent_shell_pid = int(sys.argv[6])
 
+my_uid = os.getuid()
+use_proc = Path("/proc").is_dir() and os.environ.get("PI_DEPLOY_FORCE_PS_FALLBACK") != "1"
 host_locks = {host_lockfile, resolved_host_lockfile, os.path.realpath(host_lockfile)}
 skip_pids = {os.getpid(), os.getppid(), parent_shell_pid}
 
@@ -140,27 +143,46 @@ def norm_path(p):
     return os.path.realpath(p)
 
 
-def pid_alive(pid):
-    # A zombie still answers os.kill(pid, 0); on Linux count Z/X as exited.
-    if Path("/proc").is_dir():
+def proc_start_id(pid):
+    # Return a process-incarnation token (kernel starttime ticks on Linux,
+    # ps lstart on non-/proc) or None when the process has exited / is a zombie.
+    if use_proc:
         try:
-            stat = Path(f"/proc/{pid}/stat").read_text()
+            st = os.stat(f"/proc/{pid}")
+            if st.st_uid != my_uid:
+                return None
+            stat_txt = Path(f"/proc/{pid}/stat").read_text()
         except OSError:
-            return False
-        rp = stat.rfind(")")
-        return rp != -1 and stat[rp + 2:rp + 3] not in ("Z", "X")
+            return None
+        rp = stat_txt.rfind(")")
+        if rp == -1:
+            return None
+        fields = stat_txt[rp + 2:].split()
+        if len(fields) <= 19 or fields[0] in ("Z", "X"):
+            return None
+        return fields[19]
     try:
-        os.kill(pid, 0)
-        return True
-    except ProcessLookupError:
+        res = subprocess.run(
+            ["ps", "-o", "lstart=", "-p", str(pid)],
+            capture_output=True, text=True,
+        )
+    except OSError:
+        return None
+    val = res.stdout.strip()
+    return val if res.returncode == 0 and val else None
+
+
+def pid_still_same(pid, expected_start):
+    if expected_start is None:
         return False
-    except PermissionError:
-        return True
+    cur = proc_start_id(pid)
+    return cur is not None and cur == expected_start
 
 
 def read_host_lock():
     try:
-        if os.path.islink(host_lockfile) or not os.path.isfile(host_lockfile):
+        st = os.lstat(host_lockfile)
+        if not stat_mod.S_ISREG(st.st_mode) or st.st_uid != my_uid:
             return None
         with open(host_lockfile, encoding="utf-8") as fh:
             data = json.load(fh)
@@ -170,26 +192,37 @@ def read_host_lock():
 
 
 def health_probe_confirms(pid, lock):
-    # Without /proc there is no environ: trust the lockfile only when the
-    # server itself confirms live ownership — a stale, reused pid must not.
+    # Direct HTTPConnection bypasses HTTP_PROXY/ALL_PROXY and never follows
+    # redirects, preventing proxied deploys from missing a live local daemon.
     try:
         port = int(lock["port"])
     except (KeyError, TypeError, ValueError):
         return False
-    bind = str(lock.get("bind") or "127.0.0.1")
-    if bind == "0.0.0.0":
-        probe_host = "127.0.0.1"
-    elif bind in ("::", "::0"):
-        probe_host = "[::1]"
-    elif ":" in bind and not bind.startswith("["):
-        probe_host = f"[{bind}]"
-    else:
-        probe_host = bind
-    try:
-        with urlopen(f"http://{probe_host}:{port}/api/health", timeout=1.0) as resp:
-            body = json.loads(resp.read().decode("utf-8", "replace"))
-    except (OSError, ValueError):
+    if port <= 0 or port > 65535:
         return False
+    bind = str(lock.get("bind") or "127.0.0.1").strip()
+    if bind == "0.0.0.0":
+        connect_host = "127.0.0.1"
+    elif bind in ("::", "::0", "[::]"):
+        connect_host = "::1"
+    else:
+        connect_host = bind.strip("[]")
+    conn = None
+    try:
+        conn = http.client.HTTPConnection(connect_host, port, timeout=1.0)
+        conn.request("GET", "/api/health")
+        resp = conn.getresponse()
+        if resp.status != 200:
+            return False
+        body = json.loads(resp.read(16384).decode("utf-8", "replace"))
+    except (OSError, http.client.HTTPException, ValueError):
+        return False
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except OSError:
+                pass
     return (
         isinstance(body, dict)
         and body.get("service") == "statuspage"
@@ -229,13 +262,21 @@ def owns_host_lockfile(pid, proc_home, proc_cwd, lockfile_val):
 
 
 def iter_procs():
-    if Path("/proc").is_dir():
+    if use_proc:
         with os.scandir("/proc") as entries:
             for entry in entries:
                 if not entry.name.isdigit():
                     continue
                 pid = int(entry.name)
                 if pid in skip_pids:
+                    continue
+                try:
+                    if entry.stat().st_uid != my_uid:
+                        continue
+                except OSError:
+                    continue
+                start_id = proc_start_id(pid)
+                if start_id is None:
                     continue
                 try:
                     raw = Path(entry.path, "cmdline").read_bytes()
@@ -248,13 +289,6 @@ def iter_procs():
                     argv.pop()  # trailing NUL
                 if not argv:
                     continue
-                try:
-                    stat = Path(entry.path, "stat").read_text()
-                except OSError:
-                    continue
-                rp = stat.rfind(")")
-                if rp != -1 and stat[rp + 2:rp + 3] in ("Z", "X"):
-                    continue  # zombie or dead
                 env = None
                 try:
                     eraw = Path(entry.path, "environ").read_bytes()
@@ -270,26 +304,27 @@ def iter_procs():
                     cwd = os.readlink(Path(entry.path, "cwd"))
                 except OSError:
                     cwd = None
-                yield pid, argv, env, cwd
+                yield pid, start_id, argv, env, cwd, None
         return
-    # No /proc (e.g. macOS): ps fallback.
+    # Non-/proc fallback (e.g. macOS): restrict to current UID via ps.
     try:
         out = subprocess.run(
-            ["ps", "-ww", "-eo", "pid=,args="],
+            ["ps", "-ww", "-eo", "uid=,pid=,args="],
             capture_output=True, text=True,
         ).stdout
     except OSError:
         return
     for line in out.splitlines():
-        m = re.match(r"\s*(\d+)\s+(.+)$", line)
+        m = re.match(r"\s*(\d+)\s+(\d+)\s+(.+)$", line)
         if not m:
             continue
-        pid = int(m.group(1))
-        if pid in skip_pids:
+        uid, pid, raw_args = int(m.group(1)), int(m.group(2)), m.group(3)
+        if uid != my_uid or pid in skip_pids:
             continue
-        argv = m.group(2).split()
-        if argv:
-            yield pid, argv, None, None
+        start_id = proc_start_id(pid)
+        if start_id is None:
+            continue
+        yield pid, start_id, None, None, None, raw_args
 
 
 def split_script_args(argv):
@@ -308,6 +343,36 @@ def split_script_args(argv):
             i += 1
             continue
         return tok, argv[1:i], argv[i + 1:]
+    return None
+
+
+def split_script_args_from_ps(raw_args):
+    # Space-safe script matcher for flattened ps text: strip exe and python
+    # flags, then match target_script / target_script_raw at a token boundary.
+    rest = raw_args.lstrip()
+    m = re.match(r"(\S+)(?:\s+(.*))?$", rest)
+    if not m or not PY_EXE.search(m.group(1)):
+        return None
+    exe, rest = m.group(1), (m.group(2) or "").lstrip()
+    while rest:
+        m = re.match(r"(\S+)(?:\s+(.*))?$", rest)
+        if not m:
+            return None
+        tok, tail = m.group(1), (m.group(2) or "").lstrip()
+        if tok in ("-c", "-m") or tok.startswith("-c") or tok.startswith("-m"):
+            return None
+        if tok in ("-W", "-X", "--check-hash-based-pycs"):
+            m2 = re.match(r"\S+(?:\s+(.*))?$", tail)
+            rest = (m2.group(1) or "").lstrip() if m2 else ""
+            continue
+        if tok.startswith("-"):
+            rest = tail
+            continue
+        for cand in (target_script, target_script_raw):
+            if rest == cand or (rest.startswith(cand) and rest[len(cand):len(cand) + 1].isspace()):
+                after = rest[len(cand):].strip()
+                return exe, cand, after.split() if after else []
+        return None
     return None
 
 
@@ -360,15 +425,22 @@ def parse_lockfile_flag(script_args, from_ps=False):
     return has_lockfile, lockfile_val, no_lockfile
 
 
-use_proc = Path("/proc").is_dir()
 matches = []
-for pid, argv, env, cwd in iter_procs():
-    parts = split_script_args(argv)
-    if parts is None:
-        continue
-    script, pre_flags, script_args = parts
-    if script not in (target_script, target_script_raw):
-        continue
+for pid, start_id, argv, env, cwd, raw_args in iter_procs():
+    if argv is not None:
+        parts = split_script_args(argv)
+        if parts is None:
+            continue
+        script, pre_flags, script_args = parts
+        if script not in (target_script, target_script_raw):
+            continue
+        exe = argv[0]
+    else:
+        ps_parts = split_script_args_from_ps(raw_args)
+        if ps_parts is None:
+            continue
+        exe, script, script_args = ps_parts
+        pre_flags = []
     has_lockfile, lockfile_val, no_lockfile = parse_lockfile_flag(
         script_args, from_ps=not use_proc
     )
@@ -381,7 +453,8 @@ for pid, argv, env, cwd in iter_procs():
         continue
     matches.append({
         "pid": pid,
-        "exe": argv[0],
+        "start_id": start_id,
+        "exe": exe,
         "pre_flags": pre_flags,
         "script_args": script_args,
         "env": env,
@@ -395,24 +468,58 @@ host_lock = read_host_lock()
 host_lock_pid = host_lock.get("pid") if host_lock else None
 primary = next((m for m in matches if m["pid"] == host_lock_pid), matches[0])
 
+# On Linux (/proc) we have exact argv, cwd, and env and can replay them
+# verbatim. On non-/proc hosts (macOS) flattened ps output is lossy, so only
+# reconstruct the canonical hub invocation from the verified host lockfile.
+if use_proc:
+    cmd = [primary["exe"], *primary["pre_flags"], target_script,
+           *primary["script_args"]]
+    cwd = primary["cwd"] if primary["cwd"] and os.path.isdir(primary["cwd"]) else host_home
+    env = primary["env"] if primary["env"] is not None else os.environ.copy()
+else:
+    if (
+        host_lock is None
+        or not host_lock.get("hub")
+        or not health_probe_confirms(primary["pid"], host_lock)
+    ):
+        print(
+            "warning: cannot safely reconstruct non-hub statuspage_server.py "
+            "launch settings without /proc; restart manually or run /statuspage restart",
+            file=sys.stderr,
+        )
+        sys.exit(0)
+    cmd = [
+        sys.executable,
+        target_script,
+        "--hub",
+        "--port", str(int(host_lock["port"])),
+        "--bind", str(host_lock.get("bind") or "127.0.0.1"),
+        "--lockfile", host_lockfile,
+    ]
+    cwd = host_home
+    env = os.environ.copy()
+
 targets = []
 for m in matches:
+    pid, start_id = m["pid"], m["start_id"]
+    if not pid_still_same(pid, start_id):
+        continue
     try:
-        os.kill(m["pid"], signal.SIGTERM)
+        os.kill(pid, signal.SIGTERM)
     except ProcessLookupError:
         continue
     except PermissionError:
         pass  # still watch it: never respawn against a server we cannot stop
-    targets.append(m["pid"])
+    targets.append((pid, start_id))
 
 if not targets:
     sys.exit(0)  # all matched processes already exited before we signaled them
 
 
-def wait_gone(pids, timeout):
+def wait_gone(items, timeout):
     deadline = time.monotonic() + timeout
     while True:
-        alive = [p for p in pids if pid_alive(p)]
+        alive = [(p, sid) for p, sid in items if pid_still_same(p, sid)]
         if not alive:
             return []
         if time.monotonic() >= deadline:
@@ -420,27 +527,24 @@ def wait_gone(pids, timeout):
         time.sleep(0.1)
 
 
-remaining = wait_gone(targets, 8.0) if targets else []
+remaining = wait_gone(targets, 8.0)
 if remaining:
-    for pid in remaining:
-        try:
-            os.kill(pid, signal.SIGKILL)
-        except OSError:
-            pass
-    remaining = wait_gone(targets, 2.0)
+    for pid, start_id in remaining:
+        if pid_still_same(pid, start_id):
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except OSError:
+                pass
+    remaining = wait_gone(remaining, 2.0)
 if remaining:
     print(
         "error: could not stop statuspage_server.py pid(s) "
-        + ", ".join(str(p) for p in remaining)
+        + ", ".join(str(p) for p, _ in remaining)
         + " even after SIGKILL; NOT respawning to avoid a port clash",
         file=sys.stderr,
     )
     sys.exit(1)
 
-cmd = [primary["exe"], *primary["pre_flags"], target_script,
-       *primary["script_args"]]
-cwd = primary["cwd"] if primary["cwd"] and os.path.isdir(primary["cwd"]) else host_home
-env = primary["env"] if primary["env"] is not None else os.environ.copy()
 try:
     Path(host_home, ".pi").mkdir(parents=True, exist_ok=True)
     log_fh = open(Path(host_home, ".pi", "statuspage-server.log"), "ab")
@@ -459,7 +563,31 @@ proc = subprocess.Popen(
 )
 if log_fh is not None:
     log_fh.close()
-print(f"   Restarted host statuspage_server.py (pid={proc.pid})")
+
+# Verify the replacement stays alive, records its PID in the host lockfile,
+# and passes /api/health before reporting the deploy restart successful.
+deadline = time.monotonic() + 10.0
+while time.monotonic() < deadline:
+    rc = proc.poll()
+    if rc is not None:
+        print(
+            f"error: restarted statuspage_server.py (pid={proc.pid}) exited "
+            f"with code {rc}; check ~/.pi/statuspage-server.log",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+    lock = read_host_lock()
+    if lock is not None and lock.get("pid") == proc.pid and health_probe_confirms(proc.pid, lock):
+        print(f"   Restarted host statuspage_server.py (pid={proc.pid})")
+        sys.exit(0)
+    time.sleep(0.1)
+
+print(
+    f"error: restarted statuspage_server.py (pid={proc.pid}) did not become "
+    "healthy within 10s; check ~/.pi/statuspage-server.log",
+    file=sys.stderr,
+)
+sys.exit(1)
 PYEOF
 }
 

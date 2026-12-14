@@ -1,6 +1,7 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
+import { createServer, type AddressInfo } from "node:net";
 import { copyFileSync, existsSync, mkdirSync, readFileSync, realpathSync, symlinkSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -69,11 +70,12 @@ function runDeploy(fixture: DeployFixture) {
  */
 function runDeployAsync(
   fixture: DeployFixture,
+  env: NodeJS.ProcessEnv = isolatedChildEnv(fixture.homeDir, { RELOAD_FLAG_DEFERRED: "1" }),
 ): Promise<{ status: number | null; stdout: string; stderr: string }> {
   return new Promise((resolve, reject) => {
     const child = spawn("bash", [fixture.scriptPath], {
       cwd: fixture.repoDir,
-      env: isolatedChildEnv(fixture.homeDir, { RELOAD_FLAG_DEFERRED: "1" }),
+      env,
       stdio: ["ignore", "pipe", "pipe"],
     });
     let stdout = "";
@@ -136,23 +138,148 @@ describe("development/deploy-extensions.sh copy_glob and target guards", () => {
 });
 
 /**
- * Fake statuspage_server.py replacement: prints a deterministic `READY:<pid>`
- * handshake on stdout (awaited by the tests instead of polling `ps`, which
- * does not exist in minimal CI containers) and then sleeps until killed.
+ * Fake statuspage_server.py replacement: a tiny stdlib http.server daemon that
+ * mirrors the real server's observable contract — same flags (including
+ * abbreviated --no-l via argparse), atomic lockfile write after binding,
+ * GET /api/health, lockfile removal on SIGTERM, and a deterministic
+ * `READY:<pid>` handshake on stdout (awaited by the tests instead of polling
+ * `ps`, which does not exist in minimal CI containers). Because it writes the
+ * real lockfile and serves real health responses, the deploy's post-restart
+ * health check passes on both Linux (/proc) and macOS (ps fallback) hosts.
  */
-const FAKE_SERVER_PY = `import os, time
+const FAKE_SERVER_PY = `import argparse
+import json
+import os
+import signal
+import threading
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from pathlib import Path
+
+parser = argparse.ArgumentParser()
+parser.add_argument("--port", type=int, default=0)
+parser.add_argument("--bind", default="127.0.0.1")
+parser.add_argument("--lockfile", default="")
+parser.add_argument("--hub", action="store_true")
+parser.add_argument("--no-lockfile", action="store_true")
+args, _unknown = parser.parse_known_args()
+
+
+class ReusableHTTPServer(HTTPServer):
+    allow_reuse_address = True
+
+
+class Handler(BaseHTTPRequestHandler):
+    def do_GET(self):
+        if self.path == "/api/health":
+            body = json.dumps(
+                {"service": "statuspage", "status": "ok", "pid": os.getpid()}
+            ).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+        else:
+            self.send_response(404)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+    def log_message(self, fmt, *log_args):
+        pass
+
+
+srv = ReusableHTTPServer((args.bind, args.port), Handler)
+
+if args.no_lockfile:
+    lock_path = None
+elif args.lockfile:
+    lock_path = Path(args.lockfile).expanduser().resolve()
+else:
+    lock_path = Path.home().joinpath(".pi", "statuspage-server.lock").resolve()
+
+if lock_path is not None:
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = lock_path.with_name(f"{lock_path.name}.tmp{os.getpid()}")
+    tmp.write_text(
+        json.dumps(
+            {
+                "pid": os.getpid(),
+                "port": srv.server_port,
+                "bind": args.bind,
+                "hub": bool(args.hub),
+            }
+        ),
+        encoding="utf-8",
+    )
+    os.replace(tmp, lock_path)
+
+
+def remove_lock():
+    if lock_path is None:
+        return
+    try:
+        data = json.loads(lock_path.read_text(encoding="utf-8"))
+        if data.get("pid") == os.getpid():
+            lock_path.unlink()
+    except (OSError, ValueError):
+        pass
+
+
+def handle_term(signum, frame):
+    remove_lock()
+    threading.Thread(target=srv.shutdown, daemon=True).start()
+
+
+signal.signal(signal.SIGTERM, handle_term)
+# v2-marker hook
 print(f"READY:{os.getpid()}", flush=True)
-time.sleep(60)
+try:
+    srv.serve_forever()
+finally:
+    srv.server_close()
 `;
 
 /** v2 fake: additionally appends `v2:<pid>` to $DEPLOY_EXT_V2_MARKER, proving the freshly deployed script booted. */
-const FAKE_V2_PY = `import os, time
-marker = os.environ.get("DEPLOY_EXT_V2_MARKER")
-if marker:
-    with open(marker, "a", encoding="utf-8") as fh:
-        fh.write(f"v2:{os.getpid()}\\n")
-print(f"READY:{os.getpid()}", flush=True)
-time.sleep(60)
+const FAKE_V2_PY = FAKE_SERVER_PY.replace(
+  "# v2-marker hook",
+  [
+    'marker = os.environ.get("DEPLOY_EXT_V2_MARKER")',
+    "if marker:",
+    '    with open(marker, "a", encoding="utf-8") as fh:',
+    '        fh.write(f"v2:{os.getpid()}\\n")',
+  ].join("\n"),
+);
+
+/** v2 script that exits immediately: the deploy must report the failed respawn instead of success. */
+const FAKE_V2_EXIT_1_PY = "import sys\nsys.exit(1)\n";
+
+/**
+ * Test `ps` shim for the ps-fallback test. Emits a fabricated
+ * `ps -ww -eo uid=,pid=,args=` listing: a foreign-UID decoy entry carrying the
+ * host lockfile (which must be ignored) plus the real host server entry, and
+ * answers `ps -o lstart= -p <pid>` with a per-invocation-stable token for as
+ * long as the pid is actually alive (so the deploy's kill-wait sees reaped
+ * processes as gone).
+ */
+const PS_SHIM = `#!/usr/bin/env bash
+if [ "\${1:-}" = "-ww" ]; then
+  uid=\$(id -u)
+  foreign=\$((uid + 1))
+  echo "\$foreign \${DEPLOY_EXT_PS_DECOY_PID} \${DEPLOY_EXT_PS_EXE} \${DEPLOY_EXT_PS_SCRIPT} --hub --port \${DEPLOY_EXT_PS_PORT} --lockfile \${DEPLOY_EXT_PS_LOCK}"
+  echo "\$uid \${DEPLOY_EXT_PS_HOST_PID} \${DEPLOY_EXT_PS_EXE} \${DEPLOY_EXT_PS_SCRIPT} --hub --port \${DEPLOY_EXT_PS_PORT} --lockfile \${DEPLOY_EXT_PS_LOCK}"
+  exit 0
+fi
+pid=""
+prev=""
+for a in "\$@"; do
+  if [ "\$prev" = "-p" ]; then pid="\$a"; fi
+  prev="\$a"
+done
+if [ -n "\$pid" ] && kill -0 "\$pid" 2>/dev/null; then
+  echo "Mon Jan  1 00:00:00 2024"
+  exit 0
+fi
+exit 1
 `;
 
 function hostServerScriptPath(fixture: DeployFixture): string {
@@ -252,6 +379,50 @@ function readLines(path: string): string[] {
   }
 }
 
+interface FakeServerLock {
+  pid?: unknown;
+  port?: unknown;
+  bind?: unknown;
+  hub?: unknown;
+}
+
+function readLockJson(path: string): FakeServerLock | null {
+  try {
+    return JSON.parse(readFileSync(path, "utf8")) as FakeServerLock;
+  } catch {
+    return null;
+  }
+}
+
+/** Reserve a free ephemeral TCP port (bind 0, wait for listening, read port, close). */
+function pickFreePort(): Promise<number> {
+  return new Promise((resolve, reject) => {
+    const server = createServer();
+    server.once("error", reject);
+    server.listen(0, "127.0.0.1", () => {
+      const address = server.address();
+      if (address === null || typeof address !== "object") {
+        server.close(() => reject(new Error("failed to reserve a free port")));
+        return;
+      }
+      const { port } = address as AddressInfo;
+      server.close((err) => (err ? reject(err) : resolve(port)));
+    });
+  });
+}
+
+/** Direct HTTP health probe of the fake server (Node fetch ignores HTTP_PROXY). */
+async function probeHealth(port: number, pid: number): Promise<boolean> {
+  try {
+    const res = await fetch(`http://127.0.0.1:${port}/api/health`);
+    if (!res.ok) return false;
+    const body = (await res.json()) as { service?: string; status?: string; pid?: number };
+    return body.service === "statuspage" && body.status === "ok" && body.pid === pid;
+  } catch {
+    return false;
+  }
+}
+
 /**
  * Wait until the deploy-respawned server has actually booted: the deploy
  * redirects its stdout to <home>/.pi/statuspage-server.log, where the fake
@@ -269,7 +440,9 @@ async function waitForRespawnReady(fixture: DeployFixture, pid: number): Promise
  * Spawn a host server, run the deploy, and verify the full restart contract:
  * the old process exits, the deploy prints the restart line with a NEW pid,
  * and the respawned replacement actually boots. Both the spawned child and
- * the detached respawned pid are always cleaned up.
+ * the detached respawned pid are always cleaned up. The server is spawned
+ * with --hub because the macOS ps fallback only reconstructs hub launches
+ * from the lockfile.
  */
 async function assertHostServerStoppedAndRespawned(
   fixture: DeployFixture,
@@ -277,7 +450,7 @@ async function assertHostServerStoppedAndRespawned(
   args: string[],
   env: NodeJS.ProcessEnv,
 ): Promise<void> {
-  const { child, ready } = spawnServer(serverScript, args, env);
+  const { child, ready } = spawnServer(serverScript, ["--hub", ...args], env);
   let restartedPid: number | null = null;
   try {
     assert.ok(await ready, "server never became ready");
@@ -329,7 +502,7 @@ async function assertServersSurviveDeploy(
 }
 
 describe("development/deploy-extensions.sh statuspage restart", () => {
-  it("stops and respawns an updated statuspage_server.py bound to the host --lockfile (space syntax)", async () => {
+  it("replaces running v1 host server with freshly deployed v2 script for --lockfile space syntax", async () => {
     const fixture = createDeployFixture();
     const markerPath = join(fixture.homeDir, "v2-marker.txt");
     const installedScript = writeFakeServer(hostServerScriptPath(fixture));
@@ -337,7 +510,11 @@ describe("development/deploy-extensions.sh statuspage restart", () => {
     // BEFORE respawning, so the respawned process must boot the new script.
     writeFakeServer(join(fixture.repoDir, "scripts", "statuspage", "statuspage_server.py"), FAKE_V2_PY);
     const hostLock = join(fixture.homeDir, ".pi", "statuspage-server.lock");
-    const { child, ready } = spawnServer(installedScript, ["--lockfile", hostLock], isolatedChildEnv(fixture.homeDir, { DEPLOY_EXT_V2_MARKER: markerPath }));
+    const { child, ready } = spawnServer(
+      installedScript,
+      ["--hub", "--lockfile", hostLock],
+      isolatedChildEnv(fixture.homeDir, { DEPLOY_EXT_V2_MARKER: markerPath }),
+    );
     let restartedPid: number | null = null;
     try {
       assert.ok(await ready, "v1 server never became ready");
@@ -362,32 +539,32 @@ describe("development/deploy-extensions.sh statuspage restart", () => {
     }
   });
 
-  it("stops and respawns a host server using --lockfile=<hostLock> (equals syntax)", async () => {
+  it("restarts host server using --lockfile= equals syntax", async () => {
     const fixture = createDeployFixture();
     const serverScript = writeFakeServer(hostServerScriptPath(fixture));
     const hostLock = join(fixture.homeDir, ".pi", "statuspage-server.lock");
     await assertHostServerStoppedAndRespawned(fixture, serverScript, [`--lockfile=${hostLock}`], isolatedChildEnv(fixture.homeDir));
   });
 
-  it("stops and respawns a host server with the default lockfile (no --lockfile) under host $HOME", async () => {
+  it("restarts host server using default lockfile under host HOME", async () => {
     const fixture = createDeployFixture();
     const serverScript = writeFakeServer(hostServerScriptPath(fixture));
     await assertHostServerStoppedAndRespawned(fixture, serverScript, [], isolatedChildEnv(fixture.homeDir));
   });
 
-  it("stops and respawns a host server using a tilde lockfile (~/.pi/statuspage-server.lock)", async () => {
+  it("restarts host server using tilde lockfile under host HOME", async () => {
     const fixture = createDeployFixture();
     const serverScript = writeFakeServer(hostServerScriptPath(fixture));
     await assertHostServerStoppedAndRespawned(fixture, serverScript, ["--lockfile", "~/.pi/statuspage-server.lock"], isolatedChildEnv(fixture.homeDir));
   });
 
-  it("stops and respawns a host server with an empty --lockfile= under host $HOME", async () => {
+  it("restarts host server using empty --lockfile= under host HOME", async () => {
     const fixture = createDeployFixture();
     const serverScript = writeFakeServer(hostServerScriptPath(fixture));
     await assertHostServerStoppedAndRespawned(fixture, serverScript, ["--lockfile="], isolatedChildEnv(fixture.homeDir));
   });
 
-  it("stops and respawns a host server launched via the resolved realpath when $HOME is a symlink", async () => {
+  it("restarts host server launched via resolved realpath under symlinked HOME", async () => {
     const root = makeTempDir("deploy-ext-symlink-");
     const realHome = join(root, "home-real");
     mkdirSync(realHome);
@@ -414,7 +591,89 @@ describe("development/deploy-extensions.sh statuspage restart", () => {
     await assertHostServerStoppedAndRespawned(fixture, resolvedScript, ["--lockfile", resolvedLock], isolatedChildEnv(homeLink));
   });
 
-  it("leaves isolated E2E custom --lockfile servers running", async () => {
+  it("fails deploy when replacement statuspage_server.py exits before passing health check", async () => {
+    const fixture = createDeployFixture();
+    const installedScript = writeFakeServer(hostServerScriptPath(fixture));
+    // v2 source exits immediately: the respawn must fail the deploy loudly
+    // instead of reporting success while no daemon owns the lockfile.
+    writeFakeServer(join(fixture.repoDir, "scripts", "statuspage", "statuspage_server.py"), FAKE_V2_EXIT_1_PY);
+    const hostLock = join(fixture.homeDir, ".pi", "statuspage-server.lock");
+    const { child, ready } = spawnServer(installedScript, ["--hub", "--lockfile", hostLock], isolatedChildEnv(fixture.homeDir));
+    try {
+      assert.ok(await ready, "v1 server never became ready");
+      const res = await runDeployAsync(fixture);
+      assert.notEqual(res.status, 0, "deploy must fail when the respawned server dies before health check");
+      assert.match(res.stderr, /exited with code|health/);
+      assert.doesNotMatch(res.stdout, /Restarted host statuspage_server\.py/);
+      assert.ok(await waitUntil(() => exited(child), 3000), "old server was not stopped by the deploy");
+    } finally {
+      await killAndWait([child]);
+    }
+  });
+
+  it("restarts host hub via ps fallback + direct health probe while bypassing HTTP_PROXY", async () => {
+    const fixture = createDeployFixture();
+    const serverScript = writeFakeServer(hostServerScriptPath(fixture));
+    const hostLock = join(fixture.homeDir, ".pi", "statuspage-server.lock");
+    // Fixed port: the ps-fallback path respawns canonically from the lockfile,
+    // rebinding the port the old hub recorded there.
+    const port = await pickFreePort();
+    const env = isolatedChildEnv(fixture.homeDir, {
+      RELOAD_FLAG_DEFERRED: "1",
+      PI_DEPLOY_FORCE_PS_FALLBACK: "1",
+      // Broken proxies: the deploy's direct HTTPConnection health probe must
+      // bypass them (a proxied probe would miss the live local daemon).
+      HTTP_PROXY: "http://127.0.0.1:1",
+      http_proxy: "http://127.0.0.1:1",
+    });
+    const host = spawnServer(serverScript, ["--hub", "--port", String(port), "--lockfile", hostLock], env);
+    // Decoy: a live process listed with a FOREIGN uid in the ps shim while
+    // carrying the host lockfile — the deploy must ignore it entirely.
+    const decoy = spawnServer(serverScript, ["--no-lockfile"], env);
+    let restartedPid: number | null = null;
+    try {
+      assert.ok(await host.ready, "host server never became ready");
+      assert.ok(await decoy.ready, "decoy server never became ready");
+      const hostPid = host.child.pid;
+      const decoyPid = decoy.child.pid;
+      assert.ok(typeof hostPid === "number", "host server did not spawn");
+      assert.ok(typeof decoyPid === "number", "decoy server did not spawn");
+      const binDir = makeTempDir("deploy-ext-psbin-");
+      writeFileSync(join(binDir, "ps"), PS_SHIM, { mode: 0o755 });
+      const res = await runDeployAsync(fixture, {
+        ...env,
+        PATH: `${binDir}:${env.PATH ?? ""}`,
+        DEPLOY_EXT_PS_DECOY_PID: String(decoyPid),
+        DEPLOY_EXT_PS_HOST_PID: String(hostPid),
+        DEPLOY_EXT_PS_EXE: UV_PYTHON,
+        DEPLOY_EXT_PS_SCRIPT: serverScript,
+        DEPLOY_EXT_PS_PORT: String(port),
+        DEPLOY_EXT_PS_LOCK: hostLock,
+      });
+      restartedPid = parseRestartedPid(res.stdout);
+      assert.equal(res.status, 0, res.stderr || res.stdout);
+      assert.match(res.stdout, /Restarting statuspage_server\.py/);
+      assert.ok(restartedPid !== null, `deploy did not restart the server: ${res.stdout}`);
+      assert.notEqual(restartedPid, hostPid, "deploy must respawn a NEW pid");
+      assert.ok(await waitUntil(() => exited(host.child), 3000), "host server was not stopped by the deploy");
+      assert.ok(await waitForRespawnReady(fixture, restartedPid), "respawned server never booted");
+      assert.ok(!exited(decoy.child), "foreign-UID decoy entry must be ignored by the restart");
+      // Canonical lockfile-driven respawn: same port, hub mode, new pid owns the lockfile.
+      const lock = readLockJson(hostLock);
+      assert.ok(lock !== null, "respawned server never wrote the host lockfile");
+      assert.equal(lock.pid, restartedPid);
+      assert.equal(lock.port, port);
+      assert.equal(lock.hub, true);
+      // Health check succeeded despite the broken HTTP_PROXY (the deploy only
+      // prints the restart line after a passing direct probe); re-probe to be sure.
+      assert.ok(await probeHealth(port, restartedPid), "respawned server failed /api/health");
+    } finally {
+      await killAndWait([host.child, decoy.child]);
+      killPid(restartedPid);
+    }
+  });
+
+  it("preserves isolated E2E servers using custom --lockfile paths", async () => {
     const fixture = createDeployFixture();
     const serverScript = writeFakeServer(hostServerScriptPath(fixture));
     const hostLock = join(fixture.homeDir, ".pi", "statuspage-server.lock");
@@ -432,7 +691,7 @@ describe("development/deploy-extensions.sh statuspage restart", () => {
     await assertServersSurviveDeploy(fixture, servers);
   });
 
-  it("leaves --no-lockfile and abbreviated --no-l/--no-lock opt-out servers running even when combined with --lockfile <hostLock>", async () => {
+  it("preserves servers running with --no-lockfile", async () => {
     const fixture = createDeployFixture();
     const serverScript = writeFakeServer(hostServerScriptPath(fixture));
     const hostLock = join(fixture.homeDir, ".pi", "statuspage-server.lock");
@@ -440,45 +699,60 @@ describe("development/deploy-extensions.sh statuspage restart", () => {
     const servers: Array<{ name: string; server: SpawnedServer }> = (
       [
         ["--no-lockfile", ["--no-lockfile"]],
+        ["--lockfile <hostLock> --no-lockfile", ["--lockfile", hostLock, "--no-lockfile"]],
+      ] as Array<[string, string[]]>
+    ).map(([name, args]) => ({ name, server: spawnServer(serverScript, args, env) }));
+    await assertServersSurviveDeploy(fixture, servers);
+  });
+
+  it("preserves servers running with abbreviated --no-l opt-out", async () => {
+    const fixture = createDeployFixture();
+    const serverScript = writeFakeServer(hostServerScriptPath(fixture));
+    const hostLock = join(fixture.homeDir, ".pi", "statuspage-server.lock");
+    const env = isolatedChildEnv(fixture.homeDir);
+    const servers: Array<{ name: string; server: SpawnedServer }> = (
+      [
         ["--no-l (abbreviation)", ["--no-l"]],
         ["--no-lock (abbreviation)", ["--no-lock"]],
-        ["--lockfile <hostLock> --no-lockfile", ["--lockfile", hostLock, "--no-lockfile"]],
         ["--lockfile <hostLock> --no-l", ["--lockfile", hostLock, "--no-l"]],
       ] as Array<[string, string[]]>
     ).map(([name, args]) => ({ name, server: spawnServer(serverScript, args, env) }));
     await assertServersSurviveDeploy(fixture, servers);
   });
 
-  it("leaves an isolated-HOME default-lockfile server running even when a stale host lockfile holds its reused PID", async () => {
+  it("preserves isolated-HOME default-lockfile server despite stale host lockfile PID reuse", async () => {
     const fixture = createDeployFixture();
     const serverScript = writeFakeServer(hostServerScriptPath(fixture));
     const isolatedHome = makeTempDir("deploy-ext-isohome-");
     const server = spawnServer(serverScript, [], isolatedChildEnv(isolatedHome));
-    assert.ok(await server.ready, "server never became ready");
-    const serverPid = server.child.pid;
-    assert.ok(typeof serverPid === "number", "server did not spawn");
-    // Stale host lockfile whose recorded pid happens to match the isolated
-    // server: a stale lockfile pid must never be trusted when the process's
-    // own $HOME (from /proc/<pid>/environ) says the lockfile is not the host's.
-    writeFileSync(
-      join(fixture.homeDir, ".pi", "statuspage-server.lock"),
-      JSON.stringify({ pid: serverPid, port: 47145 }, null, 2) + "\n",
-      "utf8",
-    );
+    try {
+      assert.ok(await server.ready, "server never became ready");
+      const serverPid = server.child.pid;
+      assert.ok(typeof serverPid === "number", "server did not spawn");
+      // Stale host lockfile whose recorded pid happens to match the isolated
+      // server: a stale lockfile pid must never be trusted when the process's
+      // own $HOME (from /proc/<pid>/environ) says the lockfile is not the host's.
+      writeFileSync(
+        join(fixture.homeDir, ".pi", "statuspage-server.lock"),
+        JSON.stringify({ pid: serverPid, port: 47145 }, null, 2) + "\n",
+        "utf8",
+      );
+    } catch (err) {
+      await killAndWait([server.child]);
+      throw err;
+    }
     await assertServersSurviveDeploy(fixture, [
       { name: "isolated-HOME default-lockfile server (stale host lockfile pid)", server },
     ]);
   });
 
-  it("leaves other scripts and python -c/-m invocations untouched even with --lockfile <hostLock>", async () => {
+  it("preserves other scripts passed the host lockfile", async () => {
     const fixture = createDeployFixture();
     writeFakeServer(hostServerScriptPath(fixture));
     const hostLock = join(fixture.homeDir, ".pi", "statuspage-server.lock");
     const env = isolatedChildEnv(fixture.homeDir);
     const statuspageClient = writeFakeServer(join(fixture.pkgDir, "scripts", "statuspage", "statuspage.py"));
     const outsideServer = writeFakeServer(join(makeTempDir("deploy-ext-outside-"), "statuspage_server.py"));
-    const modDir = makeTempDir("deploy-ext-mod-");
-    writeFakeServer(join(modDir, "deployextsleepmod.py"));
     const servers: Array<{ name: string; server: SpawnedServer }> = [
       {
         name: "different script: scripts/statuspage/statuspage.py",
@@ -488,6 +762,18 @@ describe("development/deploy-extensions.sh statuspage restart", () => {
         name: "statuspage_server.py outside PI_PKG_DIR",
         server: spawnServer(outsideServer, ["--lockfile", hostLock], env),
       },
+    ];
+    await assertServersSurviveDeploy(fixture, servers);
+  });
+
+  it("preserves python -c or -m invocations passed the host lockfile", async () => {
+    const fixture = createDeployFixture();
+    writeFakeServer(hostServerScriptPath(fixture));
+    const hostLock = join(fixture.homeDir, ".pi", "statuspage-server.lock");
+    const env = isolatedChildEnv(fixture.homeDir);
+    const modDir = makeTempDir("deploy-ext-mod-");
+    writeFakeServer(join(modDir, "deployextsleepmod.py"));
+    const servers: Array<{ name: string; server: SpawnedServer }> = [
       {
         name: "python -c inline code",
         server: spawnPython(["-c", FAKE_SERVER_PY.trim(), "--lockfile", hostLock], env),
@@ -500,7 +786,7 @@ describe("development/deploy-extensions.sh statuspage restart", () => {
     await assertServersSurviveDeploy(fixture, servers);
   });
 
-  it("starts nothing when no host statuspage_server.py is running", async () => {
+  it("skips restart when no host statuspage_server.py is running", async () => {
     const fixture = createDeployFixture();
     const res = await runDeployAsync(fixture);
     assert.equal(res.status, 0, res.stderr || res.stdout);
