@@ -108,6 +108,7 @@ restart_host_statuspage() {
     "$HOST_LOCKFILE" "$RESOLVED_HOST_LOCKFILE" "$HOME" "$$" <<'PYEOF'
 import http.client
 import json
+import math
 import os
 import re
 import signal
@@ -124,9 +125,18 @@ resolved_host_lockfile = sys.argv[4]
 host_home = sys.argv[5]
 parent_shell_pid = int(sys.argv[6])
 
+
+def norm_lock_path(p):
+    # Resolve parent directory symlinks (e.g. macOS /var -> /private/var or
+    # symlinked $HOME) WITHOUT dereferencing a symlink at the lockfile leaf,
+    # staying consistent with read_host_lock() and extensions/statuspage.
+    abs_p = os.path.abspath(p)
+    return os.path.join(os.path.realpath(os.path.dirname(abs_p)), os.path.basename(abs_p))
+
+
 my_uid = os.getuid()
 use_proc = Path("/proc").is_dir() and os.environ.get("PI_DEPLOY_FORCE_PS_FALLBACK") != "1"
-host_locks = {host_lockfile, resolved_host_lockfile, os.path.realpath(host_lockfile)}
+host_locks = {host_lockfile, resolved_host_lockfile, norm_lock_path(host_lockfile)}
 skip_pids = {os.getpid(), os.getppid(), parent_shell_pid}
 
 PY_EXE = re.compile(r"(^|/)python(\d+(\.\d+)*)?$")
@@ -137,10 +147,6 @@ VALUE_OPTS = (
     "--registry", "--register", "--config", "--watch-interval", "--debounce",
     "--refresh-interval-minutes",
 )
-
-
-def norm_path(p):
-    return os.path.realpath(p)
 
 
 def proc_start_id(pid):
@@ -232,13 +238,17 @@ def health_probe_confirms(pid, lock):
 
 
 def owns_host_lockfile(pid, proc_home, proc_cwd, lockfile_val):
+    # Stay consistent with read_host_lock() and extensions/statuspage: never
+    # treat a symlink at the host lockfile leaf itself as a valid host lock.
+    if os.path.islink(host_lockfile):
+        return False
     # Explicit non-tilde value: match only the host lockfile paths, absolute
     # or relative to the process's cwd.
     if lockfile_val and not lockfile_val.startswith("~"):
         if os.path.isabs(lockfile_val):
-            return lockfile_val in host_locks or norm_path(lockfile_val) in host_locks
+            return lockfile_val in host_locks or norm_lock_path(lockfile_val) in host_locks
         if proc_cwd:
-            return norm_path(os.path.join(proc_cwd, lockfile_val)) in host_locks
+            return norm_lock_path(os.path.join(proc_cwd, lockfile_val)) in host_locks
         return False
     if lockfile_val.startswith("~") and lockfile_val != "~" \
             and not lockfile_val.startswith("~/"):
@@ -252,7 +262,7 @@ def owns_host_lockfile(pid, proc_home, proc_cwd, lockfile_val):
             eff = os.path.join(proc_home, lockfile_val[2:])
         else:
             eff = os.path.join(proc_home, ".pi", "statuspage-server.lock")
-        return eff in host_locks or norm_path(eff) in host_locks
+        return eff in host_locks or norm_lock_path(eff) in host_locks
     lock = read_host_lock()
     return (
         lock is not None
@@ -469,9 +479,16 @@ host_lock_pid = host_lock.get("pid") if host_lock else None
 primary = next((m for m in matches if m["pid"] == host_lock_pid), matches[0])
 
 def extract_ps_hub_flags(script_args):
-    # On non-/proc (macOS) extract safe scalar/boolean hub flags that never
-    # contain spaces; abort (return None) if a custom --registry path is set
-    # because flattened ps text cannot safely recover spaced registry paths.
+    # On non-/proc (macOS) extract safe scalar/boolean hub flags while skipping
+    # other value-taking options (e.g. --repo-dir) and validating numeric args.
+    # Return None to bail out safely if --registry is present or any numeric
+    # flag value is invalid/unparseable (e.g. flattened ps text from a spaced
+    # path containing flag-like tokens), so we never stop a working hub only to
+    # fail argparse on relaunch.
+    skip_val_opts = (
+        "--port", "--bind", "--out", "--out-dir", "--repo-dir", "--repo-path",
+        "--register", "--config", "--lockfile",
+    )
     extra = []
     i = 0
     n = len(script_args)
@@ -508,9 +525,21 @@ def extract_ps_hub_flags(script_args):
                 i += 1
                 val = script_args[i]
             else:
-                val = ""
-            if val:
-                extra.extend([canonical, val])
+                return None
+            if canonical == "--refresh-interval-minutes":
+                if not re.fullmatch(r"\d+", val):
+                    return None
+            else:
+                try:
+                    num = float(val)
+                except ValueError:
+                    return None
+                if not math.isfinite(num) or num < 0:
+                    return None
+            extra.extend([canonical, val])
+        elif any(full.startswith(opt) for full in skip_val_opts):
+            if not has_eq and i + 1 < n:
+                i += 1
         i += 1
     return extra
 
