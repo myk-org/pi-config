@@ -41,6 +41,7 @@ import {
   readSettingsFile,
   resolveSetting,
   updateSettingsTransaction,
+  validateProjectSettingsWriteTarget,
   validateSetting,
 } from "./project-settings.js";
 import {
@@ -597,6 +598,13 @@ export function registerSettingsTools(pi: ExtensionAPI): void {
 
         let reconfirmNote: string | undefined;
         for (let attempt = 0; attempt <= MAX_CONFLICT_REPROMPTS; attempt++) {
+          if (scope === "project") {
+            const targetCheck = validateProjectSettingsWriteTarget(cwd);
+            if (!targetCheck.ok) {
+              log.warn("settings_set_project_target_refused", { key, scope, cwd, error: targetCheck.error });
+              return errorResult(`Refused: ${targetCheck.error} (${targetCheck.file}).`);
+            }
+          }
           const scopeFile = getFilePathForScope(scope, cwd);
           const approvedRealPath = nearestRealPath(scopeFile);
           const current = readSettingsFile(scopeFile);

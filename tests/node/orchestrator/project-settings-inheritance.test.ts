@@ -32,6 +32,7 @@ import {
   tryResolveMainCheckoutRoot,
   updateSetting,
   updateSettingsTransaction,
+  validateProjectSettingsWriteTarget,
   writeSettingsFile,
 } from "../../../extensions/orchestrator/project-settings.js";
 import { buildSettingBreakdown } from "../../../extensions/orchestrator/settings-tui-helpers.js";
@@ -547,16 +548,15 @@ describe("bottom-to-top project-settings inheritance (#1790)", () => {
   });
 
   it("fails closed in updateSettingsTransaction when expectedFilePath or expectedRealPath drifts before commit", () => {
-    const base = makeTempDir("pi-inherit-toctou-");
-    const targetA = join(base, "target-a");
-    const targetB = join(base, "target-b");
+    const repo = makeTempDir("pi-inherit-toctou-");
+    initRepo(repo);
+    const targetA = join(repo, "pi-a");
+    const targetB = join(repo, "pi-b");
     mkdirSync(targetA, { recursive: true });
     mkdirSync(targetB, { recursive: true });
     writeFileSync(join(targetA, "pi-config-settings.json"), JSON.stringify({ dco: false }));
     writeFileSync(join(targetB, "pi-config-settings.json"), JSON.stringify({ dco: false }));
 
-    const repo = join(base, "repo");
-    initRepo(repo);
     symlinkSync(targetA, join(repo, ".pi"), "dir");
 
     const approvedFile = getFilePathForScope("project", repo);
@@ -575,6 +575,38 @@ describe("bottom-to-top project-settings inheritance (#1790)", () => {
     assert.equal(res.ok, false);
     assert.equal(res.reason, "conflict");
     assert.equal(JSON.parse(readFileSync(join(targetB, "pi-config-settings.json"), "utf8")).dco, false);
+  });
+
+  it("refuses project-scope writes through a .pi symlink pointing to another project", () => {
+    const base = makeTempDir("pi-inherit-write-other-proj-");
+    const repoA = join(base, "repo-a");
+    const repoB = join(base, "repo-b");
+    initRepo(repoA);
+    initRepo(repoB);
+    const repoBFile = writeProjectSettings(repoB, { dco: false });
+
+    symlinkSync(join(repoB, ".pi"), join(repoA, ".pi"), "dir");
+    const res = updateSetting(repoA, "project", "dco", true);
+    assert.equal(res.ok, false);
+    assert.equal(res.reason, "invalid");
+    assert.equal(JSON.parse(readFileSync(repoBFile, "utf8")).dco, false);
+  });
+
+  it("fails validateProjectSettingsWriteTarget on isolated .pi/tmp/session without migrating legacy .jsonc", () => {
+    const repo = makeTempDir("pi-inherit-precheck-nomigrate-");
+    initRepo(repo);
+    const repoPi = join(repo, ".pi");
+    mkdirSync(repoPi, { recursive: true });
+    const legacyFile = join(repoPi, "pi-config-settings.jsonc");
+    writeFileSync(legacyFile, '{"dco": false}\n');
+
+    const isolatedSession = join(repoPi, "tmp", "session");
+    mkdirSync(isolatedSession, { recursive: true });
+
+    const check = validateProjectSettingsWriteTarget(isolatedSession);
+    assert.equal(check.ok, false);
+    assert.equal(existsSync(legacyFile), true);
+    assert.equal(existsSync(join(repoPi, "pi-config-settings.json")), false);
   });
 
   it("refuses project-scope writes into stop directories or symlinked global settings", () => {
@@ -799,7 +831,13 @@ describe("bottom-to-top project-settings inheritance (#1790)", () => {
     const subWt = join(base, "sub-wt-cfg");
     execFileSync("git", ["worktree", "add", "-q", "-b", "feat/wtcfg", subWt], { cwd: subCheckout, env: GIT_ENV });
 
-    assert.equal(realpathSync(tryResolveMainCheckoutRoot(subWt) ?? ""), realpathSync(subCheckout));
+    assert.equal(realpathSync(tryResolveMainCheckoutRoot(subWt, { verifyFresh: true }) ?? ""), realpathSync(subCheckout));
+
+    // When extensions.worktreeConfig is disabled, a stale config.worktree must NOT override config.
+    execFileSync("git", ["config", "--file", join(subCommon, "config"), "extensions.worktreeConfig", "false"], { env: GIT_ENV });
+    execFileSync("git", ["config", "--file", join(subCommon, "config"), "core.worktree", currentWorktreeCfg], { env: GIT_ENV });
+    execFileSync("git", ["config", "--file", join(subCommon, "config.worktree"), "core.worktree", "/nonexistent/stale-target"], { env: GIT_ENV });
+    assert.equal(realpathSync(tryResolveMainCheckoutRoot(subWt, { verifyFresh: true }) ?? ""), realpathSync(subCheckout));
   });
 
   it("exposes inherited project settings and outside_cwd_access most-restrictive-wins via /api/settings", () => {

@@ -1537,9 +1537,7 @@ def test_posix_temp_stop_matches_node_os_tmpdir_precedence(
     assert get_setting("dco", cwd=nested) is False
 
 
-def test_python_find_git_root_resolves_submodule_and_linked_worktree(_nested_settings: Path) -> None:
-    from myk_pi_tools.utils import _resolve_submodule_primary_checkout, find_git_root
-
+def _setup_submodule_repo(base: Path) -> tuple[Path, Path, Path]:
     git_commit = [
         "git",
         "-c",
@@ -1552,10 +1550,10 @@ def test_python_find_git_root_resolves_submodule_and_linked_worktree(_nested_set
         "-m",
         "init",
     ]
-    sub_src = _nested_settings / "sub-src"
+    sub_src = base / "sub-src"
     _init_repo(sub_src)
     subprocess.run(git_commit, cwd=sub_src, check=True, capture_output=True)
-    super_repo = _nested_settings / "super"
+    super_repo = base / "super"
     _init_repo(super_repo)
     subprocess.run(git_commit, cwd=super_repo, check=True, capture_output=True)
     subprocess.run(
@@ -1564,12 +1562,23 @@ def test_python_find_git_root_resolves_submodule_and_linked_worktree(_nested_set
         check=True,
         capture_output=True,
     )
-
     sub_checkout = super_repo / "vendor" / "sub"
-    _write_project_settings(sub_checkout, {"dco": True})
+    sub_common = super_repo / ".git" / "modules" / "vendor" / "sub"
+    return super_repo, sub_checkout, sub_common
+
+
+def test_python_find_git_root_resolves_submodule_checkout(_nested_settings: Path) -> None:
+    from myk_pi_tools.utils import find_git_root
+
+    _, sub_checkout, _ = _setup_submodule_repo(_nested_settings)
     assert os.path.realpath(find_git_root(sub_checkout)) == os.path.realpath(sub_checkout)
 
-    # Linked worktree of the submodule shares the primary submodule checkout root.
+
+def test_python_find_git_root_shares_primary_checkout_for_submodule_worktree(_nested_settings: Path) -> None:
+    from myk_pi_tools.utils import find_git_root
+
+    _, sub_checkout, _ = _setup_submodule_repo(_nested_settings)
+    _write_project_settings(sub_checkout, {"dco": True})
     sub_wt = _nested_settings / "sub-wt"
     subprocess.run(
         ["git", "worktree", "add", "-q", "-b", "feat/py-subwt", str(sub_wt)],
@@ -1580,8 +1589,11 @@ def test_python_find_git_root_resolves_submodule_and_linked_worktree(_nested_set
     assert os.path.realpath(find_git_root(sub_wt)) == os.path.realpath(sub_checkout)
     assert get_setting("dco", cwd=sub_wt) is True
 
-    # When core.worktree moves to config.worktree (extensions.worktreeConfig), primary checkout still resolves.
-    sub_common = super_repo / ".git" / "modules" / "vendor" / "sub"
+
+def test_python_find_git_root_honors_submodule_config_worktree_only_when_enabled(_nested_settings: Path) -> None:
+    from myk_pi_tools.utils import find_git_root
+
+    _, sub_checkout, sub_common = _setup_submodule_repo(_nested_settings)
     current_wt = subprocess.run(
         ["git", "config", "--file", str(sub_common / "config"), "--get", "core.worktree"],
         check=True,
@@ -1603,10 +1615,43 @@ def test_python_find_git_root_resolves_submodule_and_linked_worktree(_nested_set
         check=True,
         capture_output=True,
     )
+    sub_wt = _nested_settings / "sub-wt-cfg"
+    subprocess.run(
+        ["git", "worktree", "add", "-q", "-b", "feat/py-wtcfg", str(sub_wt)],
+        cwd=sub_checkout,
+        check=True,
+        capture_output=True,
+    )
     assert os.path.realpath(find_git_root(sub_wt)) == os.path.realpath(sub_checkout)
 
-    # Fallback to --show-toplevel when neither config.worktree nor config defines core.worktree.
-    (sub_common / "config.worktree").unlink()
+    # Disabled extensions.worktreeConfig must ignore stale config.worktree.
+    subprocess.run(
+        ["git", "config", "--file", str(sub_common / "config"), "extensions.worktreeConfig", "false"],
+        check=True,
+        capture_output=True,
+    )
+    subprocess.run(
+        ["git", "config", "--file", str(sub_common / "config"), "core.worktree", current_wt],
+        check=True,
+        capture_output=True,
+    )
+    subprocess.run(
+        ["git", "config", "--file", str(sub_common / "config.worktree"), "core.worktree", "/nonexistent/stale"],
+        check=True,
+        capture_output=True,
+    )
+    assert os.path.realpath(find_git_root(sub_wt)) == os.path.realpath(sub_checkout)
+
+
+def test_python_submodule_primary_checkout_falls_back_to_show_toplevel(_nested_settings: Path) -> None:
+    from myk_pi_tools.utils import _resolve_submodule_primary_checkout
+
+    _, sub_checkout, sub_common = _setup_submodule_repo(_nested_settings)
+    subprocess.run(
+        ["git", "config", "--file", str(sub_common / "config"), "--unset", "core.worktree"],
+        check=True,
+        capture_output=True,
+    )
     fallback_root = _resolve_submodule_primary_checkout(sub_common, str(sub_checkout))
     assert fallback_root is not None
     assert os.path.realpath(fallback_root) == os.path.realpath(sub_checkout)

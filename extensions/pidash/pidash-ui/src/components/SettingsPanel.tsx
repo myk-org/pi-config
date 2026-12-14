@@ -74,7 +74,8 @@ export function SettingsPanel({ sendCmd, onMessage, notify, cwd }: Props) {
   // across worktrees/subdirs of one repo (Qodo R5).
   const settingsPathRef = useRef<string | null>(null);
   const settingsChainRef = useRef<string[] | null>(null);
-  const ancestorRefreshRef = useRef<boolean>(false);
+  const ancestorRefreshCountRef = useRef<number>(0);
+  const ancestorRefreshNeededRef = useRef<boolean>(false);
 
   useEffect(() => {
     return () => {
@@ -114,6 +115,11 @@ export function SettingsPanel({ sendCmd, onMessage, notify, cwd }: Props) {
       log.warn("setting write failed", { key: pending.key, kind: pending.kind, error: errorText });
       notify(`Failed to ${pending.kind} ${pending.key}${errorText ? `: ${errorText}` : ""}`, "error");
     }
+    if (ancestorRefreshNeededRef.current && ancestorRefreshCountRef.current === 0) {
+      ancestorRefreshNeededRef.current = false;
+      ancestorRefreshCountRef.current += 1;
+      sendCmd("settings-get", { scope });
+    }
   };
 
   const armPending = (key: string, kind: "save" | "clear", submittedDraft?: unknown, hasSubmittedDraft = false) => {
@@ -145,7 +151,8 @@ export function SettingsPanel({ sendCmd, onMessage, notify, cwd }: Props) {
     // panel stayed blank until remounted (Qodo R6).
     settingsPathRef.current = null;
     settingsChainRef.current = null;
-    ancestorRefreshRef.current = false;
+    ancestorRefreshCountRef.current = 0;
+    ancestorRefreshNeededRef.current = false;
     setData(null);
     setDraft({});
     setErrors({});
@@ -171,10 +178,15 @@ export function SettingsPanel({ sendCmd, onMessage, notify, cwd }: Props) {
           } else if (isBroadcast && ownChain && evChain) {
             if (evChain.join("\0") !== ownChain.join("\0")) {
               const evRoot = evPath ? evPath.replace(/[/\\]\.pi[/\\][^/\\]+$/, "") : "";
-              if (evRoot && ownChain.includes(evRoot) && !pendingOpRef.current) {
-                log.debug("ancestor project settings changed — refreshing own effective settings", { evRoot });
-                ancestorRefreshRef.current = true;
-                sendCmd("settings-get", { scope });
+              if (evRoot && ownChain.includes(evRoot)) {
+                if (pendingOpRef.current || ancestorRefreshCountRef.current > 0) {
+                  ancestorRefreshNeededRef.current = true;
+                  log.debug("ancestor project settings changed — deferring refresh until in-flight op finishes", { evRoot });
+                } else {
+                  log.debug("ancestor project settings changed — refreshing own effective settings", { evRoot });
+                  ancestorRefreshCountRef.current += 1;
+                  sendCmd("settings-get", { scope });
+                }
               } else {
                 log.debug("ignoring settings broadcast for a different inheritance chain", { evPath, ownPath });
               }
@@ -191,8 +203,8 @@ export function SettingsPanel({ sendCmd, onMessage, notify, cwd }: Props) {
         if (evPath) settingsPathRef.current = evPath;
         if (evChain && !isBroadcast) settingsChainRef.current = evChain;
         log.debug("settings payload received", { scope, keys: (ev as any).keys?.length });
-        const isAncestorRefresh = !isBroadcast && ancestorRefreshRef.current;
-        if (isAncestorRefresh) ancestorRefreshRef.current = false;
+        const isAncestorRefresh = !isBroadcast && ancestorRefreshCountRef.current > 0;
+        if (isAncestorRefresh) ancestorRefreshCountRef.current -= 1;
         setData(ev as SettingsData);
         if (!isAncestorRefresh) {
           setDraft({});
@@ -200,6 +212,10 @@ export function SettingsPanel({ sendCmd, onMessage, notify, cwd }: Props) {
           // A refreshed payload is the success ack for a pending write in THIS
           // scope — never for one armed in the other scope (Qodo R2).
           if (pendingOpRef.current?.scope === scope) settlePending(true);
+        } else if (ancestorRefreshNeededRef.current && !pendingOpRef.current && ancestorRefreshCountRef.current === 0) {
+          ancestorRefreshNeededRef.current = false;
+          ancestorRefreshCountRef.current += 1;
+          sendCmd("settings-get", { scope });
         }
       }
       if (ev.type === "settings-error") {
