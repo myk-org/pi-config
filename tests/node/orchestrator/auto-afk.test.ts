@@ -7,12 +7,14 @@ import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "no
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, it } from "node:test";
 import {
+  AFK_SCOPED_EPISODE_REVOKED_ENTRY_TYPE,
   activateAfk,
   deactivateAfk,
   getAfkState,
   isAfkActive,
   parseManualAfkCommand,
   readGlobalAfkPresence,
+  recordSharedHumanActivity,
   registerAfkState,
   resetAfkState,
   resetAllAfkStates,
@@ -1088,7 +1090,8 @@ describe("global AFK presence and --local isolation (#1784)", () => {
     assert.equal(a.sentMessages[0].message.customType, "afk-return-revocation");
     assert.equal(a.sentMessages[0].message.display, false);
     assert.deepEqual(a.sentMessages[0].options, { deliverAs: "steer" });
-    // Already delivered via steer — next before_agent_start does not duplicate it
+    // Confirm steer delivery via message_start — next before_agent_start does not duplicate it
+    await a.fire("message_start", { message: a.sentMessages[0].message }, ctxA.ctx);
     await a.fire("agent_end", {}, ctxA.ctx);
     assert.equal(await a.fire("before_agent_start", { prompt: "Later turn" }, ctxA.ctx), undefined);
   });
@@ -1451,10 +1454,12 @@ describe("global AFK presence and --local isolation (#1784)", () => {
     assert.equal(a.sentMessages.length, 1);
     assert.equal(a.sentMessages[0].message.customType, "afk-return-revocation");
     assert.deepEqual(a.sentMessages[0].options, { deliverAs: "steer" });
+    assert.match(a.sentMessages[0].message.content, /earlier global `\/afk` instructions/i);
+    assert.match(a.sentMessages[0].message.content, /\/afk --local` mode remains active/i);
     assert.equal(getAfkState(ctxA.ctx).afkScope, "local");
   });
 
-  it("blocks in-flight tool_call proposed under stale AFK authority after user returns", async () => {
+  it("blocks in-flight tool_call until steered revocation actually enters model context", async () => {
     const cwd = createTempProject();
     const a = makeFakePi();
     const b = makeFakePi();
@@ -1469,14 +1474,129 @@ describe("global AFK presence and --local isolation (#1784)", () => {
     // User returns in Session B while Session A's response is mid-turn
     await b.fire("input", { text: "I am back in B", source: "interactive" }, ctxB.ctx);
 
+    // Enqueueing steer must NOT yet write the durable revoked marker
+    assert.equal(
+      a.appendedEntries.some((e) => e.customType === AFK_SCOPED_EPISODE_REVOKED_ENTRY_TYPE),
+      false,
+    );
+
     // Stale tool_call proposed in that in-flight turn must be blocked
     const blocked = await a.fire("tool_call", { toolName: "bash", input: { command: "gh pr merge 1" } }, ctxA.ctx);
     assert.equal(blocked?.block, true);
     assert.match(blocked?.reason ?? "", /immediately revoked/i);
 
-    // Once the next turn starts (after steer delivery), normal tool calls are allowed again
+    // An unrelated earlier turn_start before revocation delivery must NOT lift the block
     await a.fire("turn_start", {}, ctxA.ctx);
+    const stillBlocked = await a.fire("tool_call", { toolName: "bash", input: { command: "gh pr merge 1" } }, ctxA.ctx);
+    assert.equal(stillBlocked?.block, true);
+
+    // Only once the exact steered revocation message enters context does the block lift
+    await a.fire("message_start", { message: a.sentMessages[0].message }, ctxA.ctx);
+    assert.equal(
+      a.appendedEntries.some((e) => e.customType === AFK_SCOPED_EPISODE_REVOKED_ENTRY_TYPE),
+      true,
+    );
     const allowed = await a.fire("tool_call", { toolName: "bash", input: { command: "git status" } }, ctxA.ctx);
     assert.equal(allowed, undefined);
+  });
+
+  it("preserves pending revocation when an active run aborts before steer delivery", async () => {
+    const cwd = createTempProject();
+    const a = makeFakePi();
+    const b = makeFakePi();
+    registerAfkState(a.pi);
+    registerAfkState(b.pi);
+    const ctxA = makeSessionCtx({ cwd, sessionId: "sess-abort-steer-a" });
+    const ctxB = makeSessionCtx({ cwd, sessionId: "sess-abort-steer-b" });
+
+    await a.fire("input", { text: "/afk merge ready PRs", source: "interactive" }, ctxA.ctx);
+    await a.fire("agent_start", {}, ctxA.ctx);
+    await b.fire("input", { text: "I am back in B", source: "interactive" }, ctxB.ctx);
+
+    // Run ends (e.g. Escape) WITHOUT message_start delivering the queued steer
+    await a.fire("agent_end", {}, ctxA.ctx);
+    assert.equal(
+      a.appendedEntries.some((e) => e.customType === AFK_SCOPED_EPISODE_REVOKED_ENTRY_TYPE),
+      false,
+    );
+
+    // Next turn still delivers the revocation notice
+    const rev = await a.fire("before_agent_start", { prompt: "Next turn" }, ctxA.ctx);
+    assert.equal(rev?.message?.customType, "afk-return-revocation");
+    assert.equal(
+      a.appendedEntries.some((e) => e.customType === AFK_SCOPED_EPISODE_REVOKED_ENTRY_TYPE),
+      true,
+    );
+  });
+
+  it("clears active global AFK when a verified browser reply resolves an open ask_user prompt", async () => {
+    const cwd = createTempProject();
+    const a = makeFakePi();
+    const b = makeFakePi();
+    registerAfkState(a.pi);
+    registerAfkState(b.pi);
+    withSubagentChildEnv(undefined, () => {
+      registerAskUser(a.pi, () => {});
+    });
+    const ctxA = makeSessionCtx({ cwd, sessionId: "sess-browser-clear-a" });
+    const ctxB = makeSessionCtx({ cwd, sessionId: "sess-browser-clear-b" });
+
+    // Tab A opens ask_user before AFK
+    const pA = a.tools.get("ask_user").execute("c1", { question: "Approve?", options: ["Yes", "No"] }, undefined, undefined, ctxA.ctx);
+    const reqA = a.emitted.find((e) => e.name === "pidash:ui-request");
+    assert.ok(reqA);
+
+    // Tab B activates global AFK while Tab A's dialog is still open
+    await b.fire("input", { text: "/afk merge ready PRs", source: "interactive" }, ctxB.ctx);
+    assert.equal(readGlobalAfkPresence(isolatedAfkFile)?.away, true);
+
+    // Human answers Tab A via PiDash browser
+    a.pi.events.emit("pidash:ui-response", { id: reqA.payload.id, value: "Yes" });
+    await pA;
+
+    assert.equal(readGlobalAfkPresence(isolatedAfkFile)?.away, false);
+    assert.equal(isAfkActive(ctxB.ctx), false);
+    const revB = await b.fire("before_agent_start", { prompt: "Next turn" }, ctxB.ctx);
+    assert.equal(revB?.message?.customType, "afk-return-revocation");
+  });
+
+  it("caches persisted branch scan on inactive sessions across turns", async () => {
+    const cwd = createTempProject();
+    const a = makeFakePi();
+    registerAfkState(a.pi);
+    let getBranchCalls = 0;
+    const harness = makeSessionCtx({ cwd, sessionId: "sess-branch-cache" });
+    harness.ctx.sessionManager.getBranch = () => {
+      getBranchCalls += 1;
+      return [];
+    };
+
+    await a.fire("before_agent_start", { prompt: "turn 1" }, harness.ctx);
+    await a.fire("before_agent_start", { prompt: "turn 2" }, harness.ctx);
+    await a.fire("before_agent_start", { prompt: "turn 3" }, harness.ctx);
+
+    assert.equal(getBranchCalls, 1);
+  });
+
+  it("preserves concurrent global away when recordSharedHumanActivity runs", () => {
+    const cwd = createTempProject({ auto_afk_minutes: 5 });
+    const activatedAt = Date.now();
+    writeGlobalAfkPresence(
+      {
+        version: 1,
+        away: true,
+        reason: "manual",
+        activatedAt,
+        sourceSessionKey: "other-session",
+        sourcePid: 99999,
+      },
+      isolatedAfkFile,
+    );
+
+    recordSharedHumanActivity(cwd);
+
+    const after = readGlobalAfkPresence(isolatedAfkFile);
+    assert.equal(after?.away, true);
+    assert.equal(after?.activatedAt, activatedAt);
   });
 });

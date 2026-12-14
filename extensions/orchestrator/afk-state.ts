@@ -38,6 +38,7 @@ import {
   readGlobalAfkPresence,
   resolveGlobalAfkFilePath,
   statGlobalAfkFingerprint,
+  updateGlobalAfkPresenceLocked,
   writeGlobalAfkPresence,
   type AfkReason,
   type AfkScope,
@@ -127,14 +128,16 @@ interface SessionInternalAfkState {
     hadActiveGlobalAfk: boolean;
     hasScopedExtraInstructions?: boolean;
   };
-  /** Undelivered return-revocation notice; cleared only once delivered via steer or `before_agent_start`. */
+  /** Undelivered return-revocation notice; cleared only once actually delivered into model context. */
   pendingGlobalReturnNotice?: boolean;
+  /** True once a steering revocation message has been enqueued for the current active run. */
+  revocationSteerQueued?: boolean;
+  /** Unique delivery ID matching the currently queued steering revocation message. */
+  pendingSteerRevocationId?: number;
   /** Episode timestamp awaiting durable revocation marker in the session branch. */
   revokingEpisodeAt?: number;
-  /** Blocks in-flight tool calls proposed by a stale AFK-era response until the next turn sees the revocation. */
+  /** Blocks in-flight tool calls proposed by a stale AFK-era response until revocation reaches model context. */
   blockToolsUntilNextTurn?: boolean;
-  /** True once persisted branch entries have been checked for this session lifecycle. */
-  persistedEpisodeChecked?: boolean;
 }
 
 interface RegisteredAfkSession {
@@ -154,6 +157,7 @@ interface GlobalPresenceCache {
 
 const activeAutoAfkTimers = new Map<string, Set<() => void>>();
 const registeredSessions = new Set<RegisteredAfkSession>();
+const persistedEpisodeCheckedSessions = new Set<string>();
 
 let globalCache: GlobalPresenceCache = {
   initialized: false,
@@ -164,6 +168,7 @@ let globalCache: GlobalPresenceCache = {
 let lastWrittenActivatedAt = 0;
 let lastWrittenActivityAt = 0;
 let lastTimerBaselineAt = 0;
+let revocationDeliverySeq = 0;
 let globalWatcher: fs.FSWatcher | null = null;
 let watchedDir: string | null = null;
 
@@ -215,6 +220,7 @@ function pruneSessionEntryIfEmpty(key: string): void {
     !entry.local &&
     !entry.global &&
     !entry.pendingGlobalReturnNotice &&
+    !entry.revocationSteerQueued &&
     !entry.blockToolsUntilNextTurn &&
     entry.revokingEpisodeAt === undefined
   ) {
@@ -247,28 +253,54 @@ function readFreshGlobalPresence(): GlobalAfkPresence | null {
   return presence;
 }
 
-/** Record verified human activity in `~/.pi/afk.json` when Auto-AFK or global presence is in use. */
+/** Record verified human activity in `~/.pi/afk.json` atomically without clobbering a concurrent `away: true`. */
 export function recordSharedHumanActivity(cwd?: string): void {
   if (isHeadlessChildSession()) return;
-  const existing = readFreshGlobalPresence();
-  if (existing?.away === true) return;
-  if (existing === null && getAutoAfkMinutes(cwd) <= 0) return;
+  const cached = readFreshGlobalPresence();
+  if (cached?.away === true) return;
+  if (cached === null && getAutoAfkMinutes(cwd) <= 0) return;
 
-  const now = Math.max(
-    Date.now(),
-    (existing?.lastHumanActivityAt ?? 0) + 1,
-    lastWrittenActivityAt + 1,
-    lastTimerBaselineAt + 1,
-  );
-  lastWrittenActivityAt = now;
-  const written = writeGlobalAfkPresence({
-    version: GLOBAL_AFK_SCHEMA_VERSION,
-    away: false,
-    lastHumanActivityAt: now,
+  const updated = updateGlobalAfkPresenceLocked((current) => {
+    // Re-check under the cross-process lock so a concurrent `away: true` from another
+    // session is never overwritten by a stale dialog keypress or reply.
+    if (current?.away === true) return null;
+    if (current === null && getAutoAfkMinutes(cwd) <= 0) return null;
+    const now = Math.max(
+      Date.now(),
+      (current?.lastHumanActivityAt ?? 0) + 1,
+      lastWrittenActivityAt + 1,
+      lastTimerBaselineAt + 1,
+    );
+    lastWrittenActivityAt = now;
+    return {
+      version: GLOBAL_AFK_SCHEMA_VERSION,
+      away: false,
+      lastHumanActivityAt: now,
+    };
   });
-  if (written) {
+  if (updated) {
     readFreshGlobalPresence();
   }
+}
+
+/**
+ * Record a verified human dialog reply (e.g. PiDash browser `pidash:ui-response`):
+ * clears active global AFK presence if another session went away while the dialog was open,
+ * otherwise updates `lastHumanActivityAt` atomically under lock.
+ */
+export function recordVerifiedHumanDialogActivity(
+  pi: ExtensionAPI | undefined,
+  ctx: any,
+  trigger = "dialog_activity",
+): void {
+  if (isHeadlessChildSession()) return;
+  const presence = readFreshGlobalPresence();
+  if (presence?.away === true) {
+    deactivateAfk(pi, ctx, "user_input", { fromHumanRelayed: true, clearGlobal: true });
+    log.debug("afk_cleared_by_verified_dialog_activity", { trigger });
+    return;
+  }
+  recordSharedHumanActivity(ctx?.cwd);
 }
 
 function appendScopedEpisodeEntry(pi: ExtensionAPI | undefined, activatedAt: number): void {
@@ -276,7 +308,7 @@ function appendScopedEpisodeEntry(pi: ExtensionAPI | undefined, activatedAt: num
   try {
     (pi as any).appendEntry(AFK_SCOPED_EPISODE_ENTRY_TYPE, { activatedAt });
   } catch (err: any) {
-    log.debug("afk_scoped_episode_append_failed", { error: String(err?.message ?? err) });
+    log.error("afk_scoped_episode_append_failed", { error: String(err?.message ?? err) });
   }
 }
 
@@ -285,7 +317,7 @@ function appendScopedEpisodeRevokedEntry(pi: ExtensionAPI | undefined, activated
   try {
     (pi as any).appendEntry(AFK_SCOPED_EPISODE_REVOKED_ENTRY_TYPE, { activatedAt });
   } catch (err: any) {
-    log.debug("afk_scoped_episode_revoked_append_failed", { error: String(err?.message ?? err) });
+    log.warn("afk_scoped_episode_revoked_append_failed", { error: String(err?.message ?? err) });
   }
 }
 
@@ -294,11 +326,13 @@ function appendScopedEpisodeRevokedEntry(pi: ExtensionAPI | undefined, activated
  * closed-and-reopened chat still revokes saved AFK-only instructions after global return.
  */
 function reconcilePersistedScopedEpisode(ctx: any, key: string, force = false): void {
-  const existing = getExistingAfkMap()?.get(key);
-  if (!force && existing?.persistedEpisodeChecked) return;
+  if (!force && persistedEpisodeCheckedSessions.has(key)) return;
 
   const sm = ctx?.sessionManager;
-  if (!sm || typeof sm.getBranch !== "function") return;
+  if (!sm || typeof sm.getBranch !== "function") {
+    persistedEpisodeCheckedSessions.add(key);
+    return;
+  }
 
   let branch: unknown;
   try {
@@ -307,6 +341,7 @@ function reconcilePersistedScopedEpisode(ctx: any, key: string, force = false): 
     log.debug("afk_get_branch_failed", { sessionKey: key, error: String(err?.message ?? err) });
     return;
   }
+  persistedEpisodeCheckedSessions.add(key);
   if (!Array.isArray(branch) || branch.length === 0) return;
 
   const revokedEpisodes = new Set<number>();
@@ -342,7 +377,6 @@ function reconcilePersistedScopedEpisode(ctx: any, key: string, force = false): 
   }
 
   if (latestUnrevokedEpisodeAt === undefined) {
-    if (existing) existing.persistedEpisodeChecked = true;
     return;
   }
 
@@ -353,7 +387,6 @@ function reconcilePersistedScopedEpisode(ctx: any, key: string, force = false): 
     entry = {};
     map.set(key, entry);
   }
-  entry.persistedEpisodeChecked = true;
 
   if (presence?.away === true && presence.activatedAt === latestUnrevokedEpisodeAt) {
     // Still inside the exact same global AFK episode — restore scoped-instruction tracking.
@@ -503,29 +536,51 @@ function resolveSessionState(
   return { afkActive: false };
 }
 
+function markRevocationDelivered(pi: ExtensionAPI | undefined, key: string): void {
+  const entry = getExistingAfkMap()?.get(key);
+  if (!entry) return;
+  if (!entry.pendingGlobalReturnNotice && !entry.blockToolsUntilNextTurn && !entry.revocationSteerQueued) {
+    return;
+  }
+  entry.pendingGlobalReturnNotice = false;
+  entry.revocationSteerQueued = false;
+  entry.pendingSteerRevocationId = undefined;
+  entry.blockToolsUntilNextTurn = false;
+  appendScopedEpisodeRevokedEntry(pi, entry.revokingEpisodeAt);
+  entry.revokingEpisodeAt = undefined;
+  pruneSessionEntryIfEmpty(key);
+}
+
 function trySteerRunningSessionRevocation(reg: RegisteredAfkSession, key: string): void {
   if (!reg.isAgentRunning) return;
   const entry = getExistingAfkMap()?.get(key);
   if (!entry?.pendingGlobalReturnNotice) return;
 
   // Block any remaining tool calls proposed by the current stale AFK-era response until
-  // the next turn_start / before_agent_start after the steering revocation is delivered.
+  // the revocation message actually enters model context (confirmed via `message_start` /
+  // `context` / `before_agent_start`, never merely when enqueued).
   entry.blockToolsUntilNextTurn = true;
+  if (entry.revocationSteerQueued) return;
 
   if (typeof (reg.pi as any)?.sendMessage !== "function") return;
+  const revocationId = ++revocationDeliverySeq;
   try {
     (reg.pi as any).sendMessage(
       {
         customType: "afk-return-revocation",
-        content: buildAfkReturnRevocationNotice(),
+        content: buildAfkReturnRevocationNotice({ localStillActive: Boolean(entry.local) }),
         display: false,
+        details: { revocationId },
       },
       { deliverAs: "steer" },
     );
-    entry.pendingGlobalReturnNotice = false;
-    appendScopedEpisodeRevokedEntry(reg.pi, entry.revokingEpisodeAt);
-    entry.revokingEpisodeAt = undefined;
-    log.info("afk_return_revocation_steered", { sessionKey: key });
+    entry.revocationSteerQueued = true;
+    entry.pendingSteerRevocationId = revocationId;
+    log.info("afk_return_revocation_steered", {
+      sessionKey: key,
+      localStillActive: Boolean(entry.local),
+      revocationId,
+    });
   } catch (err: any) {
     log.debug("afk_return_revocation_steer_failed", {
       sessionKey: key,
@@ -844,6 +899,7 @@ export function deactivateAfk(
 export function resetAfkState(sessionKey?: string): void {
   const key = normalizeBridgeSessionKey(sessionKey);
   disposeSessionTimers(key);
+  persistedEpisodeCheckedSessions.delete(key);
   const map = getExistingAfkMap();
   if (!map) return;
   map.delete(key);
@@ -859,6 +915,7 @@ export function resetAllAfkStates(): void {
   }
   closeGlobalWatcher();
   registeredSessions.clear();
+  persistedEpisodeCheckedSessions.clear();
   globalCache = {
     initialized: false,
     filePath: "",
@@ -868,6 +925,7 @@ export function resetAllAfkStates(): void {
   lastWrittenActivatedAt = 0;
   lastWrittenActivityAt = 0;
   lastTimerBaselineAt = 0;
+  revocationDeliverySeq = 0;
   delete (globalThis as Record<symbol, unknown>)[AFK_STATE_SYMBOL];
 }
 
@@ -1055,7 +1113,15 @@ export function buildAfkBeforeAgentStartReminder(state: SessionAfkState): string
   );
 }
 
-export function buildAfkReturnRevocationNotice(): string {
+export function buildAfkReturnRevocationNotice(opts?: { localStillActive?: boolean }): string {
+  if (opts?.localStillActive) {
+    return (
+      "[Global AFK mode ended — user has returned elsewhere]\n" +
+      "Global AFK presence was cleared by real user activity in another interactive session.\n" +
+      "- Any earlier global `/afk` instructions or elevated permissions (such as unattended merges) are immediately revoked.\n" +
+      "- Your current session-local `/afk --local` mode remains active until the user messages this session directly (still never bypassing approval gates or destructive action guards)."
+    );
+  }
   return (
     "[AFK mode ended — user has returned]\n" +
     "Global AFK presence was cleared by real user activity in an interactive session.\n" +
@@ -1101,12 +1167,30 @@ export function registerAfkState(pi: ExtensionAPI): void {
     reg.isAgentRunning = true;
   });
 
-  pi.on("turn_start", (_event, ctx) => {
+  // Confirm steered revocation delivery only when the exact queued message enters context
+  // (never at enqueue time, never on an earlier historical revocation, and never blindly on turn_start).
+  pi.on("message_start", (event: any, ctx) => {
+    const msg = event?.message;
+    if (msg?.customType !== "afk-return-revocation") return;
     const key = resolveBridgeSessionKey(ctx ?? reg.ctx);
     const entry = getExistingAfkMap()?.get(key);
-    if (entry?.blockToolsUntilNextTurn) {
-      entry.blockToolsUntilNextTurn = false;
-      pruneSessionEntryIfEmpty(key);
+    if (!entry) return;
+    const expectedId = entry.pendingSteerRevocationId;
+    if (expectedId !== undefined && msg?.details?.revocationId !== expectedId) return;
+    markRevocationDelivered(pi, key);
+  });
+
+  pi.on("context", (event: any, ctx) => {
+    const key = resolveBridgeSessionKey(ctx ?? reg.ctx);
+    const entry = getExistingAfkMap()?.get(key);
+    const expectedId = entry?.pendingSteerRevocationId;
+    if (expectedId === undefined) return;
+    const messages = Array.isArray(event?.messages) ? event.messages : [];
+    const hasExactRevocation = messages.some(
+      (m: any) => m?.customType === "afk-return-revocation" && m?.details?.revocationId === expectedId,
+    );
+    if (hasExactRevocation) {
+      markRevocationDelivered(pi, key);
     }
   });
 
@@ -1114,7 +1198,12 @@ export function registerAfkState(pi: ExtensionAPI): void {
     reg.isAgentRunning = false;
     const key = resolveBridgeSessionKey(ctx ?? reg.ctx);
     const entry = getExistingAfkMap()?.get(key);
-    if (entry?.blockToolsUntilNextTurn) {
+    if (entry) {
+      // If the run ended (e.g. Escape/abort) before the queued steer message was delivered,
+      // clear run-scoped flags while KEEPING `pendingGlobalReturnNotice` + `revokingEpisodeAt`
+      // intact so the next turn or reopened session still delivers the revocation.
+      entry.revocationSteerQueued = false;
+      entry.pendingSteerRevocationId = undefined;
       entry.blockToolsUntilNextTurn = false;
       pruneSessionEntryIfEmpty(key);
     }
@@ -1214,15 +1303,13 @@ export function registerAfkState(pi: ExtensionAPI): void {
       reg.lastEmittedKey = sig;
 
       if (hasPendingRevocation && live) {
-        live.pendingGlobalReturnNotice = false;
-        appendScopedEpisodeRevokedEntry(pi, live.revokingEpisodeAt);
-        live.revokingEpisodeAt = undefined;
-        pruneSessionEntryIfEmpty(key);
+        const localStillActive = Boolean(live.local);
+        markRevocationDelivered(pi, key);
         log.info("afk_return_revocation_injected", { sessionKey: key });
         return {
           message: {
             customType: "afk-return-revocation",
-            content: buildAfkReturnRevocationNotice(),
+            content: buildAfkReturnRevocationNotice({ localStillActive }),
             display: false,
           },
         };
@@ -1251,14 +1338,14 @@ export function registerAfkState(pi: ExtensionAPI): void {
     const isAfkExpansionTurn = prompt.includes("I am AFK.") && prompt.includes("Do not call `ask_user`");
 
     if (hasPendingRevocation && live) {
-      live.pendingGlobalReturnNotice = false;
-      appendScopedEpisodeRevokedEntry(pi, live.revokingEpisodeAt);
-      live.revokingEpisodeAt = undefined;
+      const localStillActive = Boolean(live.local);
+      markRevocationDelivered(pi, key);
       markReminderInjected();
-      log.info("afk_return_revocation_injected", { sessionKey: key, newAfkActive: true });
+      log.info("afk_return_revocation_injected", { sessionKey: key, newAfkActive: true, localStillActive });
+      const revocationText = buildAfkReturnRevocationNotice({ localStillActive });
       const content = isAfkExpansionTurn
-        ? buildAfkReturnRevocationNotice()
-        : `${buildAfkReturnRevocationNotice()}\n\n${buildAfkBeforeAgentStartReminder(state)}`;
+        ? revocationText
+        : `${revocationText}\n\n${buildAfkBeforeAgentStartReminder(state)}`;
       return {
         message: {
           customType: isAfkExpansionTurn ? "afk-return-revocation" : "afk-active-reminder",
@@ -1326,7 +1413,9 @@ export function registerAfkState(pi: ExtensionAPI): void {
   });
 
   pi.on("session_shutdown", (event: any, ctx) => {
-    disposeSessionTimers(resolveBridgeSessionKey(ctx));
+    const key = resolveBridgeSessionKey(ctx);
+    disposeSessionTimers(key);
+    persistedEpisodeCheckedSessions.delete(key);
     // Always unregister and tear down watcher (including on reload) so old module instances
     // never retain stale ctx/pi references or leak FSWatchers.
     registeredSessions.delete(reg);

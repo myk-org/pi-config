@@ -30,6 +30,7 @@ import {
   buildAfkAskUserSkippedMessage,
   buildAfkAskUserTimeoutMessage,
   getAfkState,
+  recordVerifiedHumanDialogActivity,
   startAutoAfkTimer,
 } from "./afk-state.js";
 import {
@@ -297,12 +298,15 @@ export function registerAskUser(
         if (!resp || resp.id !== askId || !externalDone) return;
         if (resp.cancelled === true) {
           autoAfkTimer.cancel();
+          recordVerifiedHumanDialogActivity(pi, ctx, "browser_dialog_reply");
           externalDone(null);
         } else if (typeof resp.value === "string" && resp.value.length > 0) {
           autoAfkTimer.cancel();
+          recordVerifiedHumanDialogActivity(pi, ctx, "browser_dialog_reply");
           externalDone(resp.value);
         } else if (typeof resp.confirmed === "boolean") {
           autoAfkTimer.cancel();
+          recordVerifiedHumanDialogActivity(pi, ctx, "browser_dialog_reply");
           externalDone(resp.confirmed ? "Yes" : "No");
         } else {
           log.warn("ask_user_browser_response_malformed", { askId });

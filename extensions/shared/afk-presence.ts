@@ -15,6 +15,7 @@ import * as crypto from "node:crypto";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+import { acquireTokenFileLock, ensurePrivateParentDir } from "./file-lock.js";
 import { createLogger } from "./logger.js";
 
 const log = createLogger("afk");
@@ -161,21 +162,10 @@ export function readGlobalAfkPresence(filePath: string = resolveGlobalAfkFilePat
   }
 }
 
-/** Atomically write strictly sanitized global AFK presence (`0o600` temp file + rename). */
-export function writeGlobalAfkPresence(
-  presence: GlobalAfkPresence,
-  filePath: string = resolveGlobalAfkFilePath(),
-): boolean {
-  const sanitized = sanitizeGlobalAfkPresence(presence);
-  if (!sanitized) {
-    log.warn("global_afk_write_rejected_invalid_payload");
-    return false;
-  }
-
-  const dir = path.dirname(filePath);
+function writeGlobalAfkPresenceUnlocked(sanitized: GlobalAfkPresence, filePath: string): boolean {
   const tmpPath = `${filePath}.tmp.${process.pid}.${crypto.randomBytes(6).toString("hex")}`;
   try {
-    fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+    ensurePrivateParentDir(filePath);
     fs.writeFileSync(tmpPath, `${JSON.stringify(sanitized, null, 2)}\n`, { encoding: "utf8", mode: 0o600 });
     fs.chmodSync(tmpPath, 0o600);
     fs.renameSync(tmpPath, filePath);
@@ -195,4 +185,63 @@ export function writeGlobalAfkPresence(
     log.warn("global_afk_write_failed", { filePath, error: String(err?.message ?? err) });
     return false;
   }
+}
+
+/**
+ * Atomically read, transform, and write `~/.pi/afk.json` under a cross-process O_EXCL lock
+ * (`${filePath}.lock`). Return `null` from `updater` to abort without modifying the file
+ * (e.g., so dialog activity never clobbers a concurrent `away: true` episode).
+ */
+export function updateGlobalAfkPresenceLocked(
+  updater: (current: GlobalAfkPresence | null) => GlobalAfkPresence | null,
+  filePath: string = resolveGlobalAfkFilePath(),
+): boolean {
+  try {
+    ensurePrivateParentDir(filePath);
+  } catch (err: any) {
+    log.warn("global_afk_write_failed", { filePath, error: String(err?.message ?? err) });
+    return false;
+  }
+
+  const lockPath = `${filePath}.lock`;
+  let lockErrCode: string | undefined;
+  const release = acquireTokenFileLock(lockPath, {
+    attempts: 20,
+    sleepMs: 5,
+    uniqueClaim: true,
+    onError: (code) => {
+      lockErrCode = code;
+    },
+  });
+  if (!release) {
+    log.warn("global_afk_lock_failed", { filePath, lockPath, code: lockErrCode ?? "LOCK_BUSY" });
+    return false;
+  }
+
+  try {
+    const current = readGlobalAfkPresence(filePath);
+    const next = updater(current);
+    if (next === null) return false;
+    const sanitized = sanitizeGlobalAfkPresence(next);
+    if (!sanitized) {
+      log.warn("global_afk_write_rejected_invalid_payload");
+      return false;
+    }
+    return writeGlobalAfkPresenceUnlocked(sanitized, filePath);
+  } finally {
+    release();
+  }
+}
+
+/** Atomically write strictly sanitized global AFK presence (`0o600` temp file + rename under file lock). */
+export function writeGlobalAfkPresence(
+  presence: GlobalAfkPresence,
+  filePath: string = resolveGlobalAfkFilePath(),
+): boolean {
+  const sanitized = sanitizeGlobalAfkPresence(presence);
+  if (!sanitized) {
+    log.warn("global_afk_write_rejected_invalid_payload");
+    return false;
+  }
+  return updateGlobalAfkPresenceLocked(() => sanitized, filePath);
 }
