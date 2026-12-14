@@ -959,8 +959,8 @@ def test_verify_statuspage_passes_with_auto_refresh_chip(tmp_path: Path, monkeyp
     assert sp_verify.main(["--out", str(out_dir), "--repo", str(payload["repo"])]) == 0
 
 
-def test_statuspage_meta_actions_chip_order_and_shared_chip_styling() -> None:
-    """Header action chips render in order and share normalized chip styling."""
+def test_statuspage_meta_actions_places_auto_refresh_chip_last() -> None:
+    """#status-meta-actions ends with the auto-refresh chip; runtime chips start hidden."""
     html = (STATUSPAGE_DIR / "statuspage.html").read_text(encoding="utf-8")
 
     actions_at = html.index('id="status-meta-actions"') + len('id="status-meta-actions"')
@@ -971,6 +971,11 @@ def test_statuspage_meta_actions_chip_order_and_shared_chip_styling() -> None:
         tag_at = html.index(f'id="{el_id}"')
         tag = html[html.rindex("<", 0, tag_at) : html.index(">", tag_at)]
         assert "display:none" in tag, f"#{el_id} must start hidden, got: {tag}"
+
+
+def test_statuspage_meta_actions_normalizes_shared_chip_css() -> None:
+    """Header action chips share one normalized CSS rule and keep state classes."""
+    html = (STATUSPAGE_DIR / "statuspage.html").read_text(encoding="utf-8")
 
     shared = re.search(r"#refresh, #pidash-link, \.auto-refresh-chip \{([^}]*)\}", html)
     assert shared is not None

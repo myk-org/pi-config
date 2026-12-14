@@ -1118,15 +1118,13 @@ describe("extensions/statuspage", () => {
     dom.window.close();
   });
 
-  it("orders the auto-refresh chip after refresh/pidash-link and matches their chip styling", async () => {
-    const _require = createRequire(import.meta.url);
-    const { JSDOM } = _require("jsdom") as {
-      JSDOM: new (
-        html: string,
-        options?: { url?: string; runScripts?: string; beforeParse?: (window: Record<string, unknown>) => void },
-      ) => { window: any };
-    };
-    const htmlPath = path.resolve(import.meta.dirname, "../../../scripts/statuspage/statuspage.html");
+  const { JSDOM } = createRequire(import.meta.url)("jsdom") as {
+    JSDOM: new (
+      html: string,
+      options?: { url?: string; runScripts?: string; beforeParse?: (window: Record<string, unknown>) => void },
+    ) => { window: any };
+  };
+  const renderStatuspageTemplate = (): string => {
     const initialData = {
       generated_at: "2026-12-14T12:00:00Z",
       repo: "acme/demo",
@@ -1144,8 +1142,8 @@ describe("extensions/statuspage", () => {
         pidash: { running: true, url: "http://127.0.0.1:19190", port: 19190, bind: "127.0.0.1" },
       },
     };
-    const html = fs
-      .readFileSync(htmlPath, "utf8")
+    return fs
+      .readFileSync(path.resolve(import.meta.dirname, "../../../scripts/statuspage/statuspage.html"), "utf8")
       .replace("__TITLE__", "acme/demo — PR status")
       .replace("__FAVICON__", "")
       .replace("__SHARED_THEME_CSS__", "")
@@ -1161,25 +1159,30 @@ describe("extensions/statuspage", () => {
       .replace("__COMS_PEERS__", "")
       .replace("__OPEN_ISSUES__", "")
       .replace("__MERGED__", "");
+  };
 
-    // Static HTML (no script execution): chip order and hidden initial display
-    const staticDom = new JSDOM(html, { url: "http://127.0.0.1:47145/" });
-    const staticDoc = staticDom.window.document;
-    const staticActions = staticDoc.getElementById("status-meta-actions");
-    assert.ok(staticActions);
+  it("places the auto-refresh chip after pidash-link in #status-meta-actions", () => {
+    const dom = new JSDOM(renderStatuspageTemplate(), { url: "http://127.0.0.1:47145/" });
+    const doc = dom.window.document;
+    const actions = doc.getElementById("status-meta-actions");
+    assert.ok(actions);
     assert.deepEqual(
-      Array.from(staticActions.children as ArrayLike<{ id: string }>).map((el) => el.id),
+      Array.from(actions.children as ArrayLike<{ id: string }>).map((el) => el.id),
       ["refresh", "pidash-link", "auto-refresh-status"],
     );
     for (const elId of ["pidash-link", "auto-refresh-status"]) {
-      const el = staticDoc.getElementById(elId);
+      const el = doc.getElementById(elId);
       assert.ok(el);
       assert.match(el.getAttribute("style") ?? "", /display\s*:\s*none/);
     }
+    dom.window.close();
+  });
 
-    // Shared chip styling rule: CSSOM keeps the var(--mono) font shorthand verbatim
+  it("normalizes shared CSS rules across header action chips", () => {
+    const dom = new JSDOM(renderStatuspageTemplate(), { url: "http://127.0.0.1:47145/" });
+    const doc = dom.window.document;
     const rules: any[] = [];
-    for (const sheet of Array.from(staticDoc.styleSheets as ArrayLike<{ cssRules: ArrayLike<any> }>)) {
+    for (const sheet of Array.from(doc.styleSheets as ArrayLike<{ cssRules: ArrayLike<any> }>)) {
       for (const rule of Array.from(sheet.cssRules)) rules.push(rule);
     }
     const shared = rules.filter((r) => r.selectorText === "#refresh, #pidash-link, .auto-refresh-chip");
@@ -1195,11 +1198,12 @@ describe("extensions/statuspage", () => {
         `missing .auto-refresh-chip.${cls} rule`,
       );
     }
-    staticDom.window.close();
+    dom.window.close();
+  });
 
-    // Runtime: a running pidash daemon reveals the link; auto_refresh SSE reveals the chip
+  it("reveals header action chips as inline-flex on runtime updates", async () => {
     let onAutoRefresh: ((ev: { data: string }) => void) | null = null;
-    const dom = new JSDOM(html, {
+    const dom = new JSDOM(renderStatuspageTemplate(), {
       url: "http://127.0.0.1:47145/",
       runScripts: "dangerously",
       beforeParse(window: Record<string, unknown>) {
