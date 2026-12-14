@@ -1085,7 +1085,7 @@ export PI_TASK_AUTO_CLEAR_ENABLED=false
 
 | Parameter | Type | Default | Environment variable | Description | Effect |
 |---|---|---|---|---|---|
-| `task_reminder_enabled` | boolean | `true` | `PI_TASK_REMINDER_ENABLED` | Enables the periodic nudge when tasks are pending but none is in progress. | When on, a `task-focus-reminder` message is injected to restart the turn. Requires at least one active task, no `in_progress` task, and an idle agent. Set to `false` to silence it. |
+| `task_reminder_enabled` | boolean | `true` | `PI_TASK_REMINDER_ENABLED` | Enables the periodic nudge when tasks are pending but none is in progress. | When on, a `task-focus-reminder` message is injected to restart the turn. Requires at least one unblocked pending agent-assigned task, no `in_progress` task, and an idle agent. Set to `false` to silence it. |
 
 ```json
 {

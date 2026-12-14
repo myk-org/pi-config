@@ -357,3 +357,126 @@ describe("#1166 batched task GC deletions", () => {
 		}
 	});
 });
+
+describe("#1767 blocked pending tasks do not trigger pending-task reminders", () => {
+	function mkReminderTask(overrides: {
+		id: string;
+		agoMs?: number;
+		status?: string;
+		assignee?: "llm" | "user";
+		blockedBy?: string[];
+	}) {
+		const agoMs = overrides.agoMs ?? 30 * MIN;
+		const at = NOW - agoMs;
+		return {
+			id: overrides.id,
+			status: overrides.status ?? "pending",
+			assignee: overrides.assignee ?? "llm",
+			blockedBy: overrides.blockedBy ?? [],
+			createdAt: at,
+			statusHistory: { pending_at: new Date(at).toISOString() },
+		};
+	}
+
+	it("does not fire when a pending LLM task is directly blocked by an open user task", () => {
+		const res = decide([
+			mkReminderTask({ id: "1", assignee: "user" }),
+			mkReminderTask({ id: "2", assignee: "llm", blockedBy: ["1"] }),
+		]);
+		assert.equal(res.fire, false);
+		assert.equal(res.activeCount, 0);
+		assert.ok(Number.isNaN(res.oldestPendingAt));
+	});
+
+	it("does not fire for a transitive chain of pending LLM tasks blocked by an open user task", () => {
+		const res = decide([
+			mkReminderTask({ id: "34", assignee: "user" }),
+			mkReminderTask({ id: "24", assignee: "llm", blockedBy: ["34"] }),
+			mkReminderTask({ id: "25", assignee: "llm", blockedBy: ["24"] }),
+		]);
+		assert.equal(res.fire, false);
+		assert.equal(res.activeCount, 0);
+		assert.ok(Number.isNaN(res.oldestPendingAt));
+	});
+
+	it("counts and computes oldestPendingAt over only unblocked pending tasks in a mixed list", () => {
+		const mix = decide([
+			mkReminderTask({ id: "1", agoMs: 60 * MIN, assignee: "user" }),
+			mkReminderTask({ id: "2", agoMs: 60 * MIN, assignee: "llm", blockedBy: ["1"] }),
+			mkReminderTask({ id: "3", agoMs: 20 * MIN, assignee: "llm" }),
+		]);
+		assert.equal(mix.fire, true);
+		assert.equal(mix.activeCount, 1);
+		assert.equal(mix.oldestPendingAt, NOW - 20 * MIN);
+	});
+
+	it("does not let an old blocked task bypass the age gate for a fresh unblocked task", () => {
+		const freshUnblocked = decide([
+			mkReminderTask({ id: "1", agoMs: 60 * MIN, assignee: "user" }),
+			mkReminderTask({ id: "2", agoMs: 60 * MIN, assignee: "llm", blockedBy: ["1"] }),
+			mkReminderTask({ id: "3", agoMs: 1 * MIN, assignee: "llm" }),
+		]);
+		assert.equal(freshUnblocked.fire, false);
+		assert.equal(freshUnblocked.activeCount, 1);
+		assert.equal(freshUnblocked.oldestPendingAt, NOW - 1 * MIN);
+	});
+
+	it("treats a pending LLM task as unblocked once its blocker is completed", () => {
+		const completedBlocker = decide([
+			mkReminderTask({ id: "1", status: "completed", assignee: "user" }),
+			mkReminderTask({ id: "2", assignee: "llm", blockedBy: ["1"] }),
+		]);
+		assert.equal(completedBlocker.fire, true);
+		assert.equal(completedBlocker.activeCount, 1);
+	});
+
+	it("treats a pending LLM task as unblocked once its blocker is deleted", () => {
+		const deletedBlocker = decide([
+			mkReminderTask({ id: "1", status: "deleted", assignee: "user" }),
+			mkReminderTask({ id: "2", assignee: "llm", blockedBy: ["1"] }),
+		]);
+		assert.equal(deletedBlocker.fire, true);
+		assert.equal(deletedBlocker.activeCount, 1);
+	});
+
+	it("still suppresses the pending reminder when an LLM task is in_progress alongside an unblocked pending task", () => {
+		const res = decide([
+			mkReminderTask({ id: "1", status: "in_progress", assignee: "llm" }),
+			mkReminderTask({ id: "2", status: "pending", assignee: "llm" }),
+		]);
+		assert.equal(res.fire, false);
+	});
+
+	it("suppresses live timer nudges while pending LLM tasks remain blocked by an open user task", async () => {
+		const at = Date.now() - 60 * MIN;
+		const iso = new Date(at).toISOString();
+		const h = boot([
+			{
+				id: "34",
+				subject: "Merge PR",
+				description: "",
+				status: "pending",
+				assignee: "user",
+				blockedBy: [],
+				createdAt: at,
+				statusHistory: { pending_at: iso },
+			},
+			{
+				id: "24",
+				subject: "Post-merge cleanup",
+				description: "",
+				status: "pending",
+				assignee: "llm",
+				blockedBy: ["34"],
+				createdAt: at,
+				statusHistory: { pending_at: iso },
+			},
+		]);
+		try {
+			h.tick();
+			assert.equal(h.reminders().length, 0);
+		} finally {
+			await h.restore();
+		}
+	});
+});

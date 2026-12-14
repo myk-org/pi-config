@@ -108,9 +108,10 @@ export function selectStaleTasks<T extends {
 
 /** Minimal task shape the pending-age gate needs. */
 export interface ReminderTask {
-	id?: string;
+	id?: string | number;
 	status: string;
 	assignee?: string;
+	blockedBy?: readonly (string | number)[];
 	createdAt?: number;
 	statusHistory?: { pending_at?: string | null } | null;
 }
@@ -146,8 +147,9 @@ export function oldestPendingAt(active: ReminderTask[]): number {
 
 /**
  * Full decision for the pending-only reminder: no active tasks, any in_progress,
- * agent busy, busy COMS peers, repeat interval, or the oldest active task being younger than the
- * interval all suppress it. `lastReminderAt = 0` means "never reminded yet".
+ * all pending tasks blocked, agent busy, busy COMS peers, repeat interval, or the oldest
+ * unblocked pending task being younger than the interval all suppress it.
+ * `lastReminderAt = 0` means "never reminded yet".
  */
 export function decidePendingReminder(params: {
 	tasks: ReminderTask[];
@@ -159,13 +161,16 @@ export function decidePendingReminder(params: {
 }): { fire: boolean; activeCount: number; oldestPendingAt: number } {
 	const { tasks, agentBusy, busyComsPeers = false, lastReminderAt, now, threshold } = params;
 	const { active, anyInProgress } = selectActiveTasks(tasks);
-	const oldest = oldestPendingAt(active);
-	const decision = { fire: false, activeCount: active.length, oldestPendingAt: oldest };
+	const unblockedPending = selectUnblockedOpenTasks(tasks).filter((t) => t.status === "pending");
+	const oldest = oldestPendingAt(unblockedPending);
+	const decision = { fire: false, activeCount: unblockedPending.length, oldestPendingAt: oldest };
 
 	if (active.length === 0) {
 		log.debug("pending_reminder_skipped", "no-active-tasks");
 	} else if (anyInProgress) {
 		log.debug("pending_reminder_skipped", "in-progress");
+	} else if (unblockedPending.length === 0) {
+		log.debug("pending_reminder_skipped", "all-blocked");
 	} else if (agentBusy) {
 		log.debug("pending_reminder_skipped", "busy");
 	} else if (busyComsPeers) {
