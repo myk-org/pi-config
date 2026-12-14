@@ -1777,6 +1777,8 @@ export function unquotedSegments(
       start = i + 1;
       chainStart = chainLen();
     } else if (ch === "|") {
+      // `>|` is the noclobber overwrite redirection operator, not a pipeline pipe.
+      if (command[i - 1] === ">") continue;
       // Every pipeline component runs in a subshell of its own, so a directory
       // change on the left of the pipe does not reach the right. Marking it
       // backgrounded is exactly the same rule as a trailing ampersand.
@@ -1785,9 +1787,11 @@ export function unquotedSegments(
       start = i + 1;
       chainStart = chainLen();
     } else if (ch === "&") {
-      // `2>&1` and `>&2` redirect; a lone `&` backgrounds the whole chain it
-      // ends, so every segment of that chain runs in a subshell.
-      const redirect = command[i - 1] === ">";
+      // `2>&1`, `>&2`, `<&3`, `&>`, and `&>>` are redirections, not background `&`.
+      const redirect =
+        command[i - 1] === ">" ||
+        command[i - 1] === "<" ||
+        (command[i + 1] === ">" && command[i - 1] !== "&");
       if (redirect) continue;
       const isDouble = command[i + 1] === "&";
       push(i, start, conditional, !isDouble);
