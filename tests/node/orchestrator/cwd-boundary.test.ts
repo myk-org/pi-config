@@ -2317,4 +2317,23 @@ describe("installed skill read/execute-only exemption (#1780)", () => {
     assert.equal((await runBash("P='?'; cat ~/.agents/skills/rex-skill/escape.p$P"))?.block, true);
     assert.equal((await runBash("P='[e]scape.py'; cat ~/.agents/skills/rex-skill/$P"))?.block, true);
   });
+
+  it("does not re-expand literal variable references stored in a default expression value", async () => {
+    const { repo, sibling, runBash } = setupSkillFixture();
+    const repoName = repo.split("/").pop();
+    // Bash expands `${A:-x}` in a single pass to literal `$B` without re-expanding `B`.
+    // The scanner must not substitute `B` into `../repo/inside.txt` and drop the outside path.
+    assert.equal(
+      (await runBash(`A='$B'; B=../${repoName}/inside.txt; cat "${sibling}/\${A:-x}"`))?.block,
+      true,
+    );
+  });
+
+  it("preserves control characters like U+0001 in bare escaping symlink names", async () => {
+    const { repo, sibling, runBash } = setupSkillFixture();
+    const ctrlName = "\u0001escape_link";
+    symlinkSync(join(sibling, "secret.txt"), join(repo, ctrlName));
+    assert.equal((await runBash(`cat '${ctrlName}'`))?.block, true);
+    assert.equal((await runBash(`cat "${ctrlName}"`))?.block, true);
+  });
 });

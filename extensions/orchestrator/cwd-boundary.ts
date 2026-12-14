@@ -1154,31 +1154,86 @@ function stripOuterQuotes(tok: string): string {
   return tok;
 }
 
+const SINGLE_PASS_VAR_RE =
+  /\$\{([A-Za-z_][A-Za-z0-9_]*)(?:(:-|-|:=)([^{}]*))?\}|\$([A-Za-z_][A-Za-z0-9_]*)/g;
+
+/**
+ * Single-pass variable substitution matching Bash semantics: a substituted variable value is
+ * NEVER re-scanned for `$` parameter syntax (only an unexpanded `fallback` branch recurses),
+ * and `hasDynamic` reports whether any unresolved/dynamic `$` expansion remained in the input.
+ */
+function expandKnownVarsDetailed(
+  str: string,
+  vars: Map<string, string>,
+  dynamicVars?: ReadonlySet<string>,
+  depth = 0,
+): { text: string; hasDynamic: boolean } {
+  if (depth > 4) return { text: str, hasDynamic: DYNAMIC_EXPANSION_RE.test(str) };
+  let out = "";
+  let hasDynamic = false;
+  let lastIndex = 0;
+  for (const m of str.matchAll(SINGLE_PASS_VAR_RE)) {
+    const matchIdx = m.index ?? 0;
+    const gap = str.slice(lastIndex, matchIdx);
+    if (gap) {
+      if (DYNAMIC_EXPANSION_RE.test(gap)) hasDynamic = true;
+      out += gap;
+    }
+    const full = m[0]!;
+    const bracedName = m[1];
+    const op = m[2];
+    const fallback = m[3];
+    const bareName = m[4];
+    const name = bracedName ?? bareName!;
+    if (dynamicVars?.has(name)) {
+      hasDynamic = true;
+      out += full;
+    } else if (op) {
+      const val = vars.get(name);
+      if (op === "-") {
+        if (val !== undefined) {
+          out += val;
+        } else {
+          const fb = expandKnownVarsDetailed(fallback ?? "", vars, dynamicVars, depth + 1);
+          out += fb.text;
+          if (fb.hasDynamic) hasDynamic = true;
+        }
+      } else if (val !== undefined && val !== "") {
+        out += val;
+      } else if (op === ":-") {
+        const fb = expandKnownVarsDetailed(fallback ?? "", vars, dynamicVars, depth + 1);
+        out += fb.text;
+        if (fb.hasDynamic) hasDynamic = true;
+      } else {
+        hasDynamic = true;
+        out += full;
+      }
+    } else {
+      const val = vars.get(name);
+      if (val !== undefined) {
+        out += val;
+      } else {
+        hasDynamic = true;
+        out += full;
+      }
+    }
+    lastIndex = matchIdx + full.length;
+  }
+  const tail = str.slice(lastIndex);
+  if (tail) {
+    if (DYNAMIC_EXPANSION_RE.test(tail)) hasDynamic = true;
+    out += tail;
+  }
+  return { text: out, hasDynamic };
+}
+
 function expandKnownVars(
   str: string,
   vars: Map<string, string>,
   dynamicVars?: ReadonlySet<string>,
   depth = 0,
 ): string {
-  if (depth > 4) return str;
-  // Expand bash default-value forms `${VAR:-default}` and `${VAR-default}` ONLY when
-  // `name` is not a runtime-only/dynamically-assigned variable (if `dynamicVars.has(name)`,
-  // leave unexpanded so the scanner fails closed instead of substituting a safe default).
-  const withDefaults = str.replace(
-    /\$\{([A-Za-z_][A-Za-z0-9_]*)(:-|-|:=)([^{}]*)\}/g,
-    (m, name: string, op: string, fallback: string) => {
-      if (dynamicVars?.has(name)) return m;
-      const val = vars.get(name);
-      if (op === "-") {
-        return val !== undefined ? val : expandKnownVars(fallback, vars, dynamicVars, depth + 1);
-      }
-      if (val !== undefined && val !== "") return val;
-      return op === ":-" ? expandKnownVars(fallback, vars, dynamicVars, depth + 1) : m;
-    },
-  );
-  return withDefaults
-    .replace(/\$\{([A-Za-z_][A-Za-z0-9_]*)\}/g, (m, name: string) => (dynamicVars?.has(name) ? m : (vars.get(name) ?? m)))
-    .replace(/\$([A-Za-z_][A-Za-z0-9_]*)/g, (m, name: string) => (dynamicVars?.has(name) ? m : (vars.get(name) ?? m)));
+  return expandKnownVarsDetailed(str, vars, dynamicVars, depth).text;
 }
 
 function looksLikePathToken(token: string): boolean {
@@ -1988,56 +2043,92 @@ function resolvePathThroughSymlinks(rawPath: string, baseCwd: string, homeDir: s
   return cur;
 }
 
-const LITERAL_DOLLAR_SENTINEL = "\u0000";
-const LITERAL_BACKTICK_SENTINEL = "\u0001";
-
-function restoreLiteralShellChars(s: string): string {
-  return s.replaceAll(LITERAL_DOLLAR_SENTINEL, "$").replaceAll(LITERAL_BACKTICK_SENTINEL, "`");
+interface TokenPart {
+  /** `"literal"` spans (single-quoted or backslash-escaped) are never expanded; `"expand"` spans are. */
+  kind: "literal" | "expand";
+  text: string;
+  /** True when this span was outside quotes (so expanded values undergo Bash pathname expansion). */
+  unquoted: boolean;
 }
 
 interface ScannedBashToken {
-  /** Decoded token text with literal `$`/`` ` `` intact (safe for cmdBase, flags, hostTokens). */
+  /** Decoded token text verbatim (no in-band sentinel bytes; safe for cmdBase, flags, hostTokens, and control-char filenames). */
   text: string;
-  /**
-   * Same length as `text`, with literal (single-quoted or backslash-escaped) `$` and `` ` ``
-   * replaced by 1-char sentinels so `expandKnownVars` and `DYNAMIC_EXPANSION_RE` never
-   * treat literal `$` paths as variable substitutions (#1780).
-   */
-  expandableText: string;
+  /** Structured literal vs expandable spans preserving exact POSIX quoting without in-band sentinels (#1780). */
+  parts: TokenPart[];
   /** True when the input word contained an unquoted glob/brace metacharacter (`*`, `?`, `[`, `{`). */
   hasUnquotedGlob: boolean;
-  /** True when the input word contained an unquoted `$` expansion (subject to Bash pathname expansion). */
-  hasUnquotedVarExpansion: boolean;
+}
+
+function sliceTokenParts(parts: readonly TokenPart[], startOffset: number): TokenPart[] {
+  if (startOffset <= 0) return [...parts];
+  const out: TokenPart[] = [];
+  let pos = 0;
+  for (const p of parts) {
+    const end = pos + p.text.length;
+    if (end > startOffset) {
+      const sliceStart = Math.max(0, startOffset - pos);
+      out.push({ kind: p.kind, text: p.text.slice(sliceStart), unquoted: p.unquoted });
+    }
+    pos = end;
+  }
+  return out;
+}
+
+function expandTokenParts(
+  parts: readonly TokenPart[],
+  vars: Map<string, string>,
+  dynamicVars?: ReadonlySet<string>,
+): { text: string; hasDynamic: boolean; expandedUnquotedGlob: boolean } {
+  let text = "";
+  let hasDynamic = false;
+  let expandedUnquotedGlob = false;
+  for (const p of parts) {
+    if (p.kind === "literal") {
+      text += p.text;
+      continue;
+    }
+    const res = expandKnownVarsDetailed(p.text, vars, dynamicVars);
+    if (res.hasDynamic) hasDynamic = true;
+    if (p.unquoted && res.text !== p.text && /[*?[]/.test(res.text)) {
+      expandedUnquotedGlob = true;
+    }
+    text += res.text;
+  }
+  return { text, hasDynamic, expandedUnquotedGlob };
 }
 
 /**
  * POSIX-aware shell word tokenizer for `scanBashOutsideCwdTargets`:
- * - Decodes POSIX double-quoted escapes (`\\`, `\"`, `\$`, `` \` ``, `\<newline>`) while
- *   preserving literal `$`/`` ` `` in `expandableText` via sentinels so `expandKnownVars` never
- *   substitutes variables that Bash leaves literal (#1780).
- * - Leaves single-quoted spans strictly literal (encoding `$`/`` ` `` as literal in `expandableText`).
- * - Captures `hasUnquotedGlob` and `hasUnquotedVarExpansion` before quote delimiters are stripped.
+ * - Decodes POSIX double-quoted escapes (`\\`, `\"`, `\$`, `` \` ``, `\<newline>`) into
+ *   typed `"literal"` vs `"expand"` spans with ZERO in-band sentinels so control characters
+ *   like U+0001 in filenames are preserved verbatim (#1780).
+ * - Leaves single-quoted spans strictly `"literal"`.
+ * - Captures `hasUnquotedGlob` before quote delimiters are stripped.
  */
 function tokenizeBashForCwdScan(text: string): ScannedBashToken[] {
   const tokens: ScannedBashToken[] = [];
   let current = "";
-  let expandable = "";
+  let parts: TokenPart[] = [];
   let quote: "'" | '"' | null = null;
   let has = false;
   let hasUnquotedGlob = false;
-  let hasUnquotedVarExpansion = false;
 
-  const pushLiteralChar = (ch: string) => {
+  const appendPart = (kind: "literal" | "expand", ch: string, unquoted: boolean) => {
     current += ch;
-    expandable +=
-      ch === "$" ? LITERAL_DOLLAR_SENTINEL : ch === "`" ? LITERAL_BACKTICK_SENTINEL : ch;
+    const prev = parts[parts.length - 1];
+    if (prev && prev.kind === kind && prev.unquoted === unquoted) {
+      prev.text += ch;
+    } else {
+      parts.push({ kind, text: ch, unquoted });
+    }
   };
 
   for (let i = 0; i < text.length; i++) {
     const ch = text[i]!;
     if (quote === "'") {
       if (ch === "'") quote = null;
-      else pushLiteralChar(ch);
+      else appendPart("literal", ch, false);
       continue;
     }
     if (quote === '"') {
@@ -2052,13 +2143,12 @@ function tokenizeBashForCwdScan(text: string): ScannedBashToken[] {
           continue;
         }
         if (next === "\\" || next === '"' || next === "$" || next === "`") {
-          pushLiteralChar(next);
+          appendPart("literal", next, false);
           i++;
           continue;
         }
       }
-      current += ch;
-      expandable += ch;
+      appendPart("expand", ch, false);
       continue;
     }
     if (ch === "'" || ch === '"') {
@@ -2072,44 +2162,29 @@ function tokenizeBashForCwdScan(text: string): ScannedBashToken[] {
         i++;
         continue;
       }
-      pushLiteralChar(next);
+      appendPart("literal", next, true);
       has = true;
       i++;
       continue;
     }
     if (/\s/.test(ch)) {
       if (has) {
-        tokens.push({
-          text: current,
-          expandableText: expandable,
-          hasUnquotedGlob,
-          hasUnquotedVarExpansion,
-        });
+        tokens.push({ text: current, parts, hasUnquotedGlob });
       }
       current = "";
-      expandable = "";
+      parts = [];
       has = false;
       hasUnquotedGlob = false;
-      hasUnquotedVarExpansion = false;
       continue;
     }
     if (ch === "*" || ch === "?" || ch === "[" || (ch === "{" && text[i - 1] !== "$")) {
       hasUnquotedGlob = true;
     }
-    if (ch === "$") {
-      hasUnquotedVarExpansion = true;
-    }
-    current += ch;
-    expandable += ch;
+    appendPart("expand", ch, true);
     has = true;
   }
   if (has) {
-    tokens.push({
-      text: current,
-      expandableText: expandable,
-      hasUnquotedGlob,
-      hasUnquotedVarExpansion,
-    });
+    tokens.push({ text: current, parts, hasUnquotedGlob });
   }
   return tokens;
 }
@@ -2408,10 +2483,10 @@ export function scanBashOutsideCwdTargets(
       const am = /^([A-Za-z_][A-Za-z0-9_]*)=(.*)$/.exec(tok);
       if (!am) break;
       const varName = am[1]!;
-      const rawValExpandable = tokObj.expandableText.slice(varName.length + 1);
-      const valExpanded = expandKnownVars(stripOuterQuotes(rawValExpandable), vars, dynamicVars);
-      if (!DYNAMIC_EXPANSION_RE.test(valExpanded)) {
-        vars.set(varName, restoreLiteralShellChars(valExpanded));
+      const valParts = sliceTokenParts(tokObj.parts, varName.length + 1);
+      const valRes = expandTokenParts(valParts, vars, dynamicVars);
+      if (!valRes.hasDynamic) {
+        vars.set(varName, valRes.text);
         dynamicVars.delete(varName);
       } else {
         vars.delete(varName);
@@ -3312,21 +3387,21 @@ export function scanBashOutsideCwdTargets(
       if (!candidate) continue;
       if (isRedirect) candidateReadExecOnly = false;
       const unquoted = stripOuterQuotes(candidate);
-      const candidateExpandable =
+      const candidateParts: TokenPart[] =
         candidate === rawTok
-          ? tokObj.expandableText
+          ? tokObj.parts
           : rawTok.endsWith(candidate)
-            ? tokObj.expandableText.slice(tokObj.text.length - candidate.length)
-            : unquoted;
-      const varExpandedRaw = expandKnownVars(stripOuterQuotes(candidateExpandable), vars, dynamicVars);
+            ? sliceTokenParts(tokObj.parts, tokObj.text.length - candidate.length)
+            : [{ kind: "expand", text: unquoted, unquoted: true }];
+      const expandedRes = expandTokenParts(candidateParts, vars, dynamicVars);
 
       // Dynamic redirect targets (`> "$OUTSIDE"`) or path-shaped dynamic expansions (`$OUTSIDE/file`,
       // `/tmp/$NAME`, `cat "$(echo /etc/hosts)"`) cannot be statically verified inside cwd — surface
       // as unresolved (#1732). Only non-path-flag operands of git ref-only plumbing subcommands
       // (e.g. `git merge-base`, `git rev-parse`) collapse `$(...)` bodies since their operands are
       // git refs/SHAs, not host files.
-      if (DYNAMIC_EXPANSION_RE.test(varExpandedRaw)) {
-        let shapeToCheck = restoreLiteralShellChars(varExpandedRaw);
+      if (expandedRes.hasDynamic) {
+        let shapeToCheck = expandedRes.text;
         if (
           !isRedirect &&
           !candidateFromPathFlag &&
@@ -3344,7 +3419,7 @@ export function scanBashOutsideCwdTargets(
         continue;
       }
 
-      const varExpanded = restoreLiteralShellChars(varExpandedRaw);
+      const varExpanded = expandedRes.text;
 
       if (!looksLikePathToken(varExpanded)) {
         // Even a bare filename without `/` (e.g. `cat escape_link`) may be a symlink in `activeCwd`
@@ -3364,9 +3439,7 @@ export function scanBashOutsideCwdTargets(
       }
 
       const hasDotDot = HAS_DOTDOT_SEGMENT_RE.test(varExpanded);
-      const hasGlob =
-        tokObj.hasUnquotedGlob ||
-        (tokObj.hasUnquotedVarExpansion && /[*?[]/.test(varExpanded));
+      const hasGlob = tokObj.hasUnquotedGlob || expandedRes.expandedUnquotedGlob;
       if (hasDotDot || hasGlob) {
         // Parent `..` segments (which can escape across symlink ancestors) and unquoted
         // shell wildcards — including wildcards introduced via unquoted variable expansion —
