@@ -1590,7 +1590,7 @@ def test_python_find_git_root_shares_primary_checkout_for_submodule_worktree(_ne
     assert get_setting("dco", cwd=sub_wt) is True
 
 
-def test_python_find_git_root_honors_submodule_config_worktree_only_when_enabled(_nested_settings: Path) -> None:
+def test_python_find_git_root_honors_submodule_config_worktree_when_enabled(_nested_settings: Path) -> None:
     from myk_pi_tools.utils import find_git_root
 
     _, sub_checkout, sub_common = _setup_submodule_repo(_nested_settings)
@@ -1601,7 +1601,7 @@ def test_python_find_git_root_honors_submodule_config_worktree_only_when_enabled
         text=True,
     ).stdout.strip()
     subprocess.run(
-        ["git", "config", "--file", str(sub_common / "config"), "extensions.worktreeConfig", "true"],
+        ["git", "config", "--file", str(sub_common / "config"), "extensions.worktreeConfig", "yes"],
         check=True,
         capture_output=True,
     )
@@ -1624,7 +1624,17 @@ def test_python_find_git_root_honors_submodule_config_worktree_only_when_enabled
     )
     assert os.path.realpath(find_git_root(sub_wt)) == os.path.realpath(sub_checkout)
 
-    # Disabled extensions.worktreeConfig must ignore stale config.worktree.
+
+def test_python_find_git_root_ignores_stale_submodule_config_worktree_when_disabled(_nested_settings: Path) -> None:
+    from myk_pi_tools.utils import find_git_root
+
+    _, sub_checkout, sub_common = _setup_submodule_repo(_nested_settings)
+    current_wt = subprocess.run(
+        ["git", "config", "--file", str(sub_common / "config"), "--get", "core.worktree"],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
     subprocess.run(
         ["git", "config", "--file", str(sub_common / "config"), "extensions.worktreeConfig", "false"],
         check=True,
@@ -1637,6 +1647,13 @@ def test_python_find_git_root_honors_submodule_config_worktree_only_when_enabled
     )
     subprocess.run(
         ["git", "config", "--file", str(sub_common / "config.worktree"), "core.worktree", "/nonexistent/stale"],
+        check=True,
+        capture_output=True,
+    )
+    sub_wt = _nested_settings / "sub-wt-cfg-off"
+    subprocess.run(
+        ["git", "worktree", "add", "-q", "-b", "feat/py-wtcfg-off", str(sub_wt)],
+        cwd=sub_checkout,
         check=True,
         capture_output=True,
     )

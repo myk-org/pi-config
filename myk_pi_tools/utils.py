@@ -43,13 +43,13 @@ def _resolve_submodule_primary_checkout(git_common: Path, work_dir: str | None) 
     wt_cfg_enabled = False
     if common_cfg.is_file():
         ext = subprocess.run(
-            ["git", "config", "--includes", "--file", str(common_cfg), "--get", "extensions.worktreeConfig"],
+            ["git", "config", "--bool", "--includes", "--file", str(common_cfg), "--get", "extensions.worktreeConfig"],
             cwd=work_dir,
             capture_output=True,
             text=True,
             timeout=5,
         )
-        wt_cfg_enabled = ext.returncode == 0 and ext.stdout.strip().lower() == "true"
+        wt_cfg_enabled = ext.returncode == 0 and ext.stdout.strip() == "true"
 
     candidates = ("config.worktree", "config") if wt_cfg_enabled else ("config",)
     for cfg_name in candidates:

@@ -253,7 +253,7 @@ function tryResolveMainCheckoutRootUncached(cwd: string, ceilingDir: string | nu
     if (absCommon.split(sep).join("/").includes("/.git/modules/")) {
       const commonCfg = join(absCommon, "config");
       const wtConfigEnabled =
-        runGit(["config", "--includes", "--file", commonCfg, "--get", "extensions.worktreeConfig"])?.toLowerCase() ===
+        runGit(["config", "--bool", "--includes", "--file", commonCfg, "--get", "extensions.worktreeConfig"]) ===
         "true";
       const worktreeCfg =
         (wtConfigEnabled
@@ -646,14 +646,17 @@ export function getSettingsPath(cwd: string): string {
  * mutate the user's real `~/.pi/pi-config-settings.json`. Tests that explicitly point
  * `process.env.HOME` inside the OS temp tree still use `<HOME>/.pi/pi-config-settings.json`.
  */
-export function getGlobalSettingsPath(): string {
+export function getGlobalSettingsPath(options?: { migrate?: boolean }): string {
   if (globalSettingsPathOverride) return globalSettingsPathOverride;
   const home = process.env.HOME || homedir();
   if (process.env.NODE_TEST_CONTEXT !== undefined && !isInsideTempTree(home)) {
     return join(tmpdir(), `pi-config-test-global-settings-${process.pid}.json`);
   }
   const piDir = join(home, ".pi");
-  return findSettingsFile(piDir, { scope: "global" }) ?? join(piDir, SETTINGS_FILENAMES[0]);
+  return (
+    findSettingsFile(piDir, { scope: "global", migrate: options?.migrate }) ??
+    join(piDir, SETTINGS_FILENAMES[0])
+  );
 }
 
 export function getFilePathForScope(scope: SettingsScope, cwd: string): string {
@@ -1757,8 +1760,15 @@ function getCachedProjectSettingsRoots(
       return cached.roots;
     }
     // On verifyFresh, revalidate canonical start dir and nearest .git stat identity cheaply
-    // without spawning git unless the working-directory symlink or .git file actually changed.
-    if (canonicalStartDir(cwd) === cached.realStart && probeNearestDotGit(cached.roots).key === cached.dotGitKey) {
+    // without spawning git for standard checkouts / non-git dirs (#1194). For linked worktrees
+    // or submodules (`.git` is a gitfile), always re-resolve fresh so metadata edits behind the
+    // gitfile take effect immediately.
+    const dotGitProbe = probeNearestDotGit(cached.roots);
+    if (
+      canonicalStartDir(cwd) === cached.realStart &&
+      dotGitProbe.kind !== "file" &&
+      dotGitProbe.key === cached.dotGitKey
+    ) {
       projectRootsCache.delete(cacheKey);
       projectRootsCache.set(cacheKey, cached);
       return cached.roots;
@@ -1791,7 +1801,7 @@ function readProjectDirLayer(
   );
   if (layer.file !== null) {
     if (globalFileRealRef.value === undefined) {
-      globalFileRealRef.value = nearestRealPath(getGlobalSettingsPath());
+      globalFileRealRef.value = nearestRealPath(getGlobalSettingsPath({ migrate: false }));
     }
     if (nearestRealPath(layer.file) === globalFileRealRef.value) return null;
   }
@@ -2649,7 +2659,7 @@ export function validateProjectSettingsWriteTarget(
       error: "project settings target is outside active directory boundary",
     };
   }
-  if (nearestRealPath(candidateFile) === nearestRealPath(getGlobalSettingsPath())) {
+  if (nearestRealPath(candidateFile) === nearestRealPath(getGlobalSettingsPath({ migrate: false }))) {
     return {
       ok: false,
       file: candidateFile,

@@ -74,7 +74,6 @@ export function SettingsPanel({ sendCmd, onMessage, notify, cwd }: Props) {
   // across worktrees/subdirs of one repo (Qodo R5).
   const settingsPathRef = useRef<string | null>(null);
   const settingsChainRef = useRef<string[] | null>(null);
-  const ancestorRefreshCountRef = useRef<number>(0);
   const ancestorRefreshNeededRef = useRef<boolean>(false);
 
   useEffect(() => {
@@ -115,9 +114,8 @@ export function SettingsPanel({ sendCmd, onMessage, notify, cwd }: Props) {
       log.warn("setting write failed", { key: pending.key, kind: pending.kind, error: errorText });
       notify(`Failed to ${pending.kind} ${pending.key}${errorText ? `: ${errorText}` : ""}`, "error");
     }
-    if (ancestorRefreshNeededRef.current && ancestorRefreshCountRef.current === 0) {
+    if (ancestorRefreshNeededRef.current) {
       ancestorRefreshNeededRef.current = false;
-      ancestorRefreshCountRef.current += 1;
       sendCmd("settings-get", { scope });
     }
   };
@@ -151,7 +149,6 @@ export function SettingsPanel({ sendCmd, onMessage, notify, cwd }: Props) {
     // panel stayed blank until remounted (Qodo R6).
     settingsPathRef.current = null;
     settingsChainRef.current = null;
-    ancestorRefreshCountRef.current = 0;
     ancestorRefreshNeededRef.current = false;
     setData(null);
     setDraft({});
@@ -164,6 +161,7 @@ export function SettingsPanel({ sendCmd, onMessage, notify, cwd }: Props) {
         // effective inheritance chain. Global scope is machine-wide (Qodo R4/R5).
         const sourceCwd = (ev as any).sourceCwd as string | undefined;
         const evPath = (ev as any).settingsPath as string | undefined;
+        const evRoot = ((ev as any).settingsRoot as string | undefined) || (evPath ? evPath.replace(/[/\\]\.pi[/\\][^/\\]+$/, "") : "");
         const evChain = Array.isArray((ev as any).settingsChain) ? ((ev as any).settingsChain as string[]) : undefined;
         const ownPath = settingsPathRef.current;
         const ownChain = settingsChainRef.current;
@@ -177,14 +175,12 @@ export function SettingsPanel({ sendCmd, onMessage, notify, cwd }: Props) {
             }
           } else if (isBroadcast && ownChain && evChain) {
             if (evChain.join("\0") !== ownChain.join("\0")) {
-              const evRoot = evPath ? evPath.replace(/[/\\]\.pi[/\\][^/\\]+$/, "") : "";
               if (evRoot && ownChain.includes(evRoot)) {
-                if (pendingOpRef.current || ancestorRefreshCountRef.current > 0) {
+                if (pendingOpRef.current) {
                   ancestorRefreshNeededRef.current = true;
-                  log.debug("ancestor project settings changed — deferring refresh until in-flight op finishes", { evRoot });
+                  log.debug("ancestor project settings changed — deferring refresh until pending save settles", { evRoot });
                 } else {
                   log.debug("ancestor project settings changed — refreshing own effective settings", { evRoot });
-                  ancestorRefreshCountRef.current += 1;
                   sendCmd("settings-get", { scope });
                 }
               } else {
@@ -200,23 +196,20 @@ export function SettingsPanel({ sendCmd, onMessage, notify, cwd }: Props) {
             return;
           }
         }
+        const isInitialLoad = !ownPath;
         if (evPath) settingsPathRef.current = evPath;
         if (evChain && !isBroadcast) settingsChainRef.current = evChain;
         log.debug("settings payload received", { scope, keys: (ev as any).keys?.length });
-        const isAncestorRefresh = !isBroadcast && ancestorRefreshCountRef.current > 0;
-        if (isAncestorRefresh) ancestorRefreshCountRef.current -= 1;
+        const hasPendingForScope = pendingOpRef.current?.scope === scope;
         setData(ev as SettingsData);
-        if (!isAncestorRefresh) {
+        // Only clear unsaved drafts on initial load, an exact-chain broadcast (save on this file),
+        // or the reply acknowledging this tab's pending save — preserving drafts when another tab
+        // or an ancestor-edit refresh triggers a read-only settings-get reply.
+        if (isInitialLoad || isBroadcast || hasPendingForScope) {
           setDraft({});
           setErrors({});
-          // A refreshed payload is the success ack for a pending write in THIS
-          // scope — never for one armed in the other scope (Qodo R2).
-          if (pendingOpRef.current?.scope === scope) settlePending(true);
-        } else if (ancestorRefreshNeededRef.current && !pendingOpRef.current && ancestorRefreshCountRef.current === 0) {
-          ancestorRefreshNeededRef.current = false;
-          ancestorRefreshCountRef.current += 1;
-          sendCmd("settings-get", { scope });
         }
+        if (hasPendingForScope) settlePending(true);
       }
       if (ev.type === "settings-error") {
         if (ev.scope !== undefined && ev.scope !== scope) return; // other scope's panel handles it

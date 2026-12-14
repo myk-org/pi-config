@@ -805,7 +805,7 @@ describe("bottom-to-top project-settings inheritance (#1790)", () => {
     assert.equal(resolveEffectiveOutsideCwdAccess(linkCwd, {}), "deny");
   });
 
-  it("resolves submodule primary checkout when core.worktree lives in config.worktree", () => {
+  it("resolves submodule primary checkout when core.worktree lives in config.worktree with extensions.worktreeConfig=yes", () => {
     const base = makeTempDir("pi-inherit-submod-wtcfg-");
     const subSource = join(base, "sub-src");
     initRepo(subSource, "main");
@@ -824,7 +824,7 @@ describe("bottom-to-top project-settings inheritance (#1790)", () => {
       ["config", "--file", join(subCommon, "config"), "--get", "core.worktree"],
       { encoding: "utf8", env: GIT_ENV },
     ).trim();
-    execFileSync("git", ["config", "--file", join(subCommon, "config"), "extensions.worktreeConfig", "true"], { env: GIT_ENV });
+    execFileSync("git", ["config", "--file", join(subCommon, "config"), "extensions.worktreeConfig", "yes"], { env: GIT_ENV });
     execFileSync("git", ["config", "--file", join(subCommon, "config"), "--unset", "core.worktree"], { env: GIT_ENV });
     execFileSync("git", ["config", "--file", join(subCommon, "config.worktree"), "core.worktree", currentWorktreeCfg], { env: GIT_ENV });
 
@@ -832,12 +832,62 @@ describe("bottom-to-top project-settings inheritance (#1790)", () => {
     execFileSync("git", ["worktree", "add", "-q", "-b", "feat/wtcfg", subWt], { cwd: subCheckout, env: GIT_ENV });
 
     assert.equal(realpathSync(tryResolveMainCheckoutRoot(subWt, { verifyFresh: true }) ?? ""), realpathSync(subCheckout));
+  });
 
-    // When extensions.worktreeConfig is disabled, a stale config.worktree must NOT override config.
+  it("ignores stale submodule config.worktree when extensions.worktreeConfig is disabled", () => {
+    const base = makeTempDir("pi-inherit-submod-wtcfg-off-");
+    const subSource = join(base, "sub-src");
+    initRepo(subSource, "main");
+    const superRepo = join(base, "super");
+    initRepo(superRepo, "main");
+    execFileSync(
+      "git",
+      ["-c", "protocol.file.allow=always", "submodule", "add", "-q", subSource, "vendor/sub"],
+      { cwd: superRepo, env: GIT_ENV },
+    );
+
+    const subCheckout = join(superRepo, "vendor", "sub");
+    const subCommon = join(superRepo, ".git", "modules", "vendor", "sub");
+    const currentWorktreeCfg = execFileSync(
+      "git",
+      ["config", "--file", join(subCommon, "config"), "--get", "core.worktree"],
+      { encoding: "utf8", env: GIT_ENV },
+    ).trim();
     execFileSync("git", ["config", "--file", join(subCommon, "config"), "extensions.worktreeConfig", "false"], { env: GIT_ENV });
     execFileSync("git", ["config", "--file", join(subCommon, "config"), "core.worktree", currentWorktreeCfg], { env: GIT_ENV });
     execFileSync("git", ["config", "--file", join(subCommon, "config.worktree"), "core.worktree", "/nonexistent/stale-target"], { env: GIT_ENV });
+
+    const subWt = join(base, "sub-wt-cfg-off");
+    execFileSync("git", ["worktree", "add", "-q", "-b", "feat/wtcfg-off", subWt], { cwd: subCheckout, env: GIT_ENV });
+
     assert.equal(realpathSync(tryResolveMainCheckoutRoot(subWt, { verifyFresh: true }) ?? ""), realpathSync(subCheckout));
+  });
+
+  it("does not migrate legacy global .jsonc when validating a project write target", () => {
+    const fakeHome = makeTempDir("pi-inherit-global-nomigrate-");
+    const homePi = join(fakeHome, ".pi");
+    mkdirSync(homePi, { recursive: true });
+    const legacyGlobal = join(homePi, "pi-config-settings.jsonc");
+    writeFileSync(legacyGlobal, '{"dco": true}\n');
+
+    const repo = join(fakeHome, "repo");
+    initRepo(repo);
+
+    const prevHome = process.env.HOME;
+    try {
+      process.env.HOME = fakeHome;
+      setGlobalSettingsPath(null);
+      clearSettingsCache();
+
+      const res = validateProjectSettingsWriteTarget(repo);
+      assert.equal(res.ok, true);
+      assert.equal(existsSync(legacyGlobal), true);
+      assert.equal(existsSync(join(homePi, "pi-config-settings.json")), false);
+    } finally {
+      if (prevHome === undefined) delete process.env.HOME;
+      else process.env.HOME = prevHome;
+      clearSettingsCache();
+    }
   });
 
   it("exposes inherited project settings and outside_cwd_access most-restrictive-wins via /api/settings", () => {
