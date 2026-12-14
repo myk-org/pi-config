@@ -3637,3 +3637,149 @@ def test_stale_forge_banner_and_card_pills_render_and_pass_verify_statuspage(
     assert 'title="Showing last known PR state — HTTP 403: secondary rate limit">stale</span>' in dom
     assert "could not read PR (HTTP 503: Service Unavailable)" in dom
     assert 'title="GitHub lookup failed: HTTP 503: Service Unavailable">stale</span>' in dom
+
+
+def test_usage_sidebar_nested_peers_collapse_persist_and_orphan_fallback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Status Page Usage tree nests peers under main session, collapses by default, persists, and groups orphans."""
+    payload = _make_payload("acme/usage-nested", [], ai_reviewer="off")
+    rendered, verify_rc = _render_and_verify(monkeypatch, tmp_path / "out-usage-nested", payload)
+    assert verify_rc == 0
+
+    script_file = tmp_path / "statuspage-script.js"
+    script_file.write_text(rendered.split("<script>", 1)[1].rsplit("</script>", 1)[0], encoding="utf-8")
+    harness = r"""
+const fs = require("node:fs");
+const vm = require("node:vm");
+const assert = require("node:assert/strict");
+const scriptSrc = fs.readFileSync(process.argv[1], "utf8");
+
+function runWithStorage(storeMap) {
+  let treeHtml = "";
+  const listEl = { get innerHTML() { return treeHtml; }, set innerHTML(v) { treeHtml = String(v); } };
+  const filterWrap = { style: {} };
+  const byId = { "usage-tree-list": listEl, "usage-tree-filter-wrap": filterWrap };
+  const localStorage = {
+    getItem: (k) => (storeMap.has(k) ? storeMap.get(k) : null),
+    setItem: (k, v) => { storeMap.set(k, String(v)); },
+    removeItem: (k) => { storeMap.delete(k); },
+  };
+  const clickListeners = [];
+  const ctx = vm.createContext({
+    console,
+    URLSearchParams,
+    Date,
+    Math,
+    JSON,
+    Set,
+    Map,
+    Array,
+    Number,
+    String,
+    Boolean,
+    Object,
+    encodeURIComponent,
+    decodeURIComponent,
+    localStorage,
+    window: { location: { search: "", pathname: "/", hostname: "127.0.0.1" }, addEventListener: () => {} },
+    history: { replaceState: () => {}, pushState: () => {} },
+    Element: class FakeElement {},
+    document: {
+      getElementById: (id) => byId[id] || null,
+      querySelectorAll: () => [],
+      addEventListener: (ev, fn) => { if (ev === "click") clickListeners.push(fn); },
+      documentElement: { setAttribute: () => {}, getAttribute: () => null },
+    },
+    fetch: () => Promise.resolve({ ok: true, json: () => Promise.resolve({}) }),
+    setTimeout: () => 0,
+    clearTimeout: () => {},
+    setInterval: () => 0,
+    clearInterval: () => {},
+    queueMicrotask: () => {},
+  });
+  vm.runInContext(scriptSrc, ctx);
+  const togglePeerGroup = async (groupKey) => {
+    const attrGetter = { getAttribute: (a) => (a === "data-usage-peer-toggle" ? groupKey : null) };
+    const fakeTarget = Object.assign(new ctx.Element(), {
+      closest: (sel) => (sel === "[data-usage-peer-toggle]" ? attrGetter : null),
+    });
+    for (const fn of clickListeners) {
+      await fn({ target: fakeTarget });
+    }
+  };
+  return { ctx, getTreeHtml: () => treeHtml, togglePeerGroup };
+}
+
+(async () => {
+  const sampleUsage = {
+    projects: [{
+      project_key: "/workspace/pi-config",
+      project_name: "pi-config",
+      cost_usd: 2.0,
+      sessions: [
+        {
+          session_key: "main-1#aaa", session_id: "main-1", session_name: "Main LLM",
+          cost_usd: 1.0, is_peer: false, parent_session_id: "",
+        },
+        {
+          session_key: "peer-a#bbb", session_id: "peer-a", session_name: "peer:feat-1778",
+          cost_usd: 0.4, is_peer: true, parent_session_id: "main-1",
+        },
+        {
+          session_key: "peer-b#ccc", session_id: "peer-b", session_name: "peer:feat-1779",
+          cost_usd: 0.3, is_peer: true, parent_session_id: "main-1",
+        },
+        {
+          session_key: "peer-orphan#ddd", session_id: "peer-orphan", session_name: "peer:solo",
+          cost_usd: 0.3, is_peer: true, parent_session_id: "missing-parent",
+        },
+      ],
+    }],
+  };
+
+  const storage = new Map();
+  storage.set("work-status-usage-expanded-projects", JSON.stringify(["/workspace/pi-config"]));
+
+  // 1. Default render: peers collapsed under main-1 and orphan Peers (1) collapsed
+  const first = runWithStorage(storage);
+  first.ctx.hydratePersistedTreeStates();
+  vm.runInContext("usageData = " + JSON.stringify(sampleUsage) + ";", first.ctx);
+  first.ctx.renderUsageSidebarTree(sampleUsage);
+  let html = first.getTreeHtml();
+  assert.ok(html.includes("Main LLM"));
+  assert.ok(html.includes("2 peers"));
+  assert.ok(html.includes("Peers (1)"));
+  assert.ok(!html.includes("peer:feat-1778"), "nested peers must be collapsed by default");
+  assert.ok(!html.includes("peer:solo"), "orphan peers must be collapsed by default");
+
+  // 2. Click toggle on main-1's peer group, persist, then simulate page reload
+  const parentKey = first.ctx.usageParentPeersKey("/workspace/pi-config", "main-1#aaa");
+  const orphanKey = first.ctx.usageOrphanPeersKey("/workspace/pi-config");
+  await first.togglePeerGroup(parentKey);
+  assert.ok(first.getTreeHtml().includes("peer:feat-1778"), "clicking peer toggle must expand nested peers");
+
+  const reloaded = runWithStorage(storage);
+  reloaded.ctx.hydratePersistedTreeStates();
+  vm.runInContext("usageData = " + JSON.stringify(sampleUsage) + ";", reloaded.ctx);
+  reloaded.ctx.renderUsageSidebarTree(sampleUsage);
+  html = reloaded.getTreeHtml();
+  assert.ok(html.includes("peer:feat-1778"), "expanded parent peer group must persist across reload");
+  assert.ok(html.includes("peer:feat-1779"));
+  assert.ok(html.includes('data-usage-nested-under="main-1#aaa"'));
+  assert.ok(!html.includes("peer:solo"), "unexpanded orphan group stays collapsed across reload");
+
+  // 3. Click toggle on orphan Peers (1) group and verify persistence across reload
+  await reloaded.togglePeerGroup(orphanKey);
+  const reloaded2 = runWithStorage(storage);
+  reloaded2.ctx.hydratePersistedTreeStates();
+  reloaded2.ctx.renderUsageSidebarTree(sampleUsage);
+  html = reloaded2.getTreeHtml();
+  assert.ok(html.includes("peer:solo"));
+  assert.ok(html.includes('data-usage-nested-under-project="/workspace/pi-config"'));
+})().catch((err) => { console.error(err); process.exit(1); });
+"""
+    proc = subprocess.run(
+        ["node", "-e", harness, str(script_file)], capture_output=True, text=True, check=False, timeout=20
+    )
+    assert proc.returncode == 0, f"node harness failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"

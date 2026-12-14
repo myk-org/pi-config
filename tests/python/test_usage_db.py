@@ -2283,3 +2283,248 @@ def test_resumed_oversized_record_tail_is_not_parsed_as_usage(tmp_path: Path, mo
     )
     assert res["totals"]["turns"] == 1
     assert res["totals"]["cost_usd"] == pytest.approx(0.25)
+
+
+def test_usage_db_migrates_legacy_indexed_files_add_parent_session_id_and_backfills_unchanged(
+    tmp_path: Path,
+) -> None:
+    """Legacy DB without parent_session_id migrates automatically and backfills unchanged peer rows."""
+    sessions_dir = tmp_path / "sessions"
+    host_dir = sessions_dir / "--home-alice-demo--"
+    host_dir.mkdir(parents=True)
+    sandboxes_dir = tmp_path / "sandboxes"
+    sb_dir = sandboxes_dir / "pi-peer-home__alice__demo-pod-1-aabbccdd"
+    sb_sess = sb_dir / "agent-dir" / "sessions" / "--workspace--"
+    sb_sess.mkdir(parents=True)
+    peers_dir = tmp_path / "coms" / "peers"
+    peers_dir.mkdir(parents=True)
+    db_path = tmp_path / "usage.db"
+
+    pod_file = sb_sess / "pod.jsonl"
+    pod_file.write_text(
+        _session_header("pod-s1", str(sb_dir / "workspace"), "2026-05-10T10:00:00Z")
+        + _assistant_turn(
+            ts="2026-05-10T10:01:00Z", provider="google", model="gemini-4-neon", inp=100, out=50, cost_total=0.40
+        ),
+        encoding="utf-8",
+    )
+    st = pod_file.stat()
+
+    # Seed legacy schema without parent_session_id column
+    conn = sqlite3.connect(str(db_path))
+    try:
+        conn.executescript(
+            """
+            CREATE TABLE indexed_files (
+                path TEXT PRIMARY KEY,
+                inode INTEGER NOT NULL,
+                mtime_ns INTEGER NOT NULL,
+                size INTEGER NOT NULL,
+                byte_offset INTEGER NOT NULL DEFAULT 0,
+                prefix_hash TEXT NOT NULL DEFAULT '',
+                project_key TEXT NOT NULL,
+                project_name TEXT NOT NULL,
+                session_id TEXT NOT NULL DEFAULT '',
+                session_cwd TEXT NOT NULL DEFAULT '',
+                session_name TEXT NOT NULL DEFAULT '',
+                first_ts TEXT NOT NULL DEFAULT '',
+                last_ts TEXT NOT NULL DEFAULT '',
+                source_kind TEXT NOT NULL DEFAULT 'host',
+                is_peer INTEGER NOT NULL DEFAULT 0
+            );
+            CREATE TABLE usage_buckets (
+                file_path TEXT NOT NULL,
+                day TEXT NOT NULL,
+                provider TEXT NOT NULL,
+                model TEXT NOT NULL,
+                kind TEXT NOT NULL DEFAULT 'assistant',
+                turns INTEGER NOT NULL DEFAULT 0,
+                input_tokens INTEGER NOT NULL DEFAULT 0,
+                output_tokens INTEGER NOT NULL DEFAULT 0,
+                cache_read_tokens INTEGER NOT NULL DEFAULT 0,
+                cache_write_tokens INTEGER NOT NULL DEFAULT 0,
+                reasoning_tokens INTEGER NOT NULL DEFAULT 0,
+                total_tokens INTEGER NOT NULL DEFAULT 0,
+                cost_usd REAL NOT NULL DEFAULT 0.0,
+                PRIMARY KEY (file_path, day, provider, model, kind),
+                FOREIGN KEY (file_path) REFERENCES indexed_files(path) ON DELETE CASCADE
+            );
+            """
+        )
+        conn.execute(
+            """
+            INSERT INTO indexed_files VALUES (?, ?, ?, ?, ?, '', '/home/alice/demo', 'demo',
+                'pod-s1', '/home/alice/demo', 'peer:pod-1', '2026-05-10T10:00:00Z', '2026-05-10T10:01:00Z',
+                'sandbox', 1)
+            """,
+            (str(pod_file), st.st_ino, st.st_mtime_ns, st.st_size, st.st_size),
+        )
+        conn.execute(
+            "INSERT INTO usage_buckets VALUES "
+            "(?, '2026-05-10', 'google', 'gemini-4-neon', 'peer', 1, 100, 50, 0, 0, 0, 150, 0.40)",
+            (str(pod_file),),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    (sb_dir / "sandbox-meta.json").write_text(
+        json.dumps({
+            "cname": "pod-1",
+            "project": "home__alice__demo",
+            "sourceCwd": "/home/alice/demo",
+            "containerName": sb_dir.name,
+            "parentPiSessionId": "main-uuid-1234",
+        }),
+        encoding="utf-8",
+    )
+
+    res = usage_db.sync_and_query_usage(
+        period="all",
+        db_path=db_path,
+        sessions_dir=sessions_dir,
+        sandboxes_dir=sandboxes_dir,
+        coms_peers_dir=peers_dir,
+        force=True,
+    )
+    sess = res["projects"][0]["sessions"][0]
+    assert sess["is_peer"] is True
+    assert sess["parent_session_id"] == "main-uuid-1234"
+
+
+def test_usage_db_podman_peer_falls_back_to_coms_peer_created_by_session(tmp_path: Path) -> None:
+    """Pre-existing Podman sandbox without parentPiSessionId links via ~/.pi/coms/peers/*.json createdBySession."""
+    sessions_dir = tmp_path / "sessions"
+    sessions_dir.mkdir(parents=True)
+    sandboxes_dir = tmp_path / "sandboxes"
+    sb_dir = sandboxes_dir / "pi-peer-home__alice__demo-pod-old-11223344"
+    sb_sess = sb_dir / "agent-dir" / "sessions" / "--workspace--"
+    sb_sess.mkdir(parents=True)
+    peers_dir = tmp_path / "coms" / "peers"
+    peers_dir.mkdir(parents=True)
+    db_path = tmp_path / "usage.db"
+
+    (sb_dir / "sandbox-meta.json").write_text(
+        json.dumps({
+            "cname": "pod-old",
+            "project": "home__alice__demo",
+            "sourceCwd": "/home/alice/demo",
+            "containerName": sb_dir.name,
+        }),
+        encoding="utf-8",
+    )
+    (peers_dir / "pod-old@home__alice__demo.json").write_text(
+        json.dumps({
+            "cname": "pod-old",
+            "project": "home__alice__demo",
+            "container": sb_dir.name,
+            "createdBySession": "main-uuid-existing",
+            "parentSessionId": "9999:/home/alice/demo",
+            "startedAt": "2026-05-10T09:00:00Z",
+        }),
+        encoding="utf-8",
+    )
+    (sb_sess / "pod.jsonl").write_text(
+        _session_header("pod-old-s1", str(sb_dir / "workspace"), "2026-05-10T10:00:00Z")
+        + _assistant_turn(
+            ts="2026-05-10T10:01:00Z", provider="google", model="gemini-4-neon", inp=100, out=50, cost_total=0.35
+        ),
+        encoding="utf-8",
+    )
+
+    res = usage_db.sync_and_query_usage(
+        period="all",
+        db_path=db_path,
+        sessions_dir=sessions_dir,
+        sandboxes_dir=sandboxes_dir,
+        coms_peers_dir=peers_dir,
+        force=True,
+    )
+    sess = res["projects"][0]["sessions"][0]
+    assert sess["is_peer"] is True
+    assert sess["parent_session_id"] == "main-uuid-existing"
+
+
+def test_usage_db_native_live_peer_links_parent_via_registry_and_ignores_pidash_parent_id(tmp_path: Path) -> None:
+    """Live native peer links createdBySession via COMS registry and ignores PiDash pid:cwd."""
+    sessions_dir = tmp_path / "sessions"
+    host_dir = sessions_dir / "--home-alice-demo--"
+    host_dir.mkdir(parents=True)
+    coms_root = tmp_path / "coms"
+    peers_dir = coms_root / "peers"
+    agents_dir = coms_root / "projects" / "home__alice__demo" / "agents"
+    peers_dir.mkdir(parents=True)
+    agents_dir.mkdir(parents=True)
+    db_path = tmp_path / "usage.db"
+
+    # Supervisor record for live native peer (no piSessionId yet, only createdBySession)
+    (peers_dir / "nat-live@home__alice__demo.json").write_text(
+        json.dumps({
+            "cname": "nat-live",
+            "project": "home__alice__demo",
+            "cwd": "/home/alice/demo",
+            "createdBySession": "main-uuid-live",
+            "parentSessionId": "4242:/home/alice/demo",
+            "startedAt": "2026-05-10T09:00:00Z",
+        }),
+        encoding="utf-8",
+    )
+    # Live registry entry maps pi_session_id -> cname
+    (agents_dir / "nat-live.json").write_text(
+        json.dumps({
+            "name": "nat-live",
+            "pi_session_id": "nat-live-s1",
+            "supervised": True,
+        }),
+        encoding="utf-8",
+    )
+    # Peer with only PiDash parentSessionId (no UUID) stays orphan (parent_session_id == "")
+    (peers_dir / "nat-orphan@home__alice__demo.json").write_text(
+        json.dumps({
+            "cname": "nat-orphan",
+            "project": "home__alice__demo",
+            "cwd": "/home/alice/demo",
+            "piSessionId": "nat-orphan-s1",
+            "parentSessionId": "4242:/home/alice/demo",
+            "startedAt": "2026-05-10T09:05:00Z",
+        }),
+        encoding="utf-8",
+    )
+
+    (host_dir / "main.jsonl").write_text(
+        _session_header("main-uuid-live", "/home/alice/demo", "2026-05-10T08:00:00Z")
+        + _assistant_turn(
+            ts="2026-05-10T08:01:00Z", provider="anthropic", model="claude-sonnet-4-5", inp=100, out=50, cost_total=0.60
+        ),
+        encoding="utf-8",
+    )
+    (host_dir / "nat-live.jsonl").write_text(
+        _session_header("nat-live-s1", "/home/alice/demo", "2026-05-10T09:00:00Z")
+        + _assistant_turn(
+            ts="2026-05-10T09:01:00Z", provider="google", model="gemini-4-neon", inp=100, out=50, cost_total=0.25
+        ),
+        encoding="utf-8",
+    )
+    (host_dir / "nat-orphan.jsonl").write_text(
+        _session_header("nat-orphan-s1", "/home/alice/demo", "2026-05-10T09:05:00Z")
+        + _assistant_turn(
+            ts="2026-05-10T09:06:00Z", provider="google", model="gemini-4-neon", inp=100, out=50, cost_total=0.15
+        ),
+        encoding="utf-8",
+    )
+
+    res = usage_db.sync_and_query_usage(
+        period="all",
+        db_path=db_path,
+        sessions_dir=sessions_dir,
+        sandboxes_dir=tmp_path / "empty-sandboxes",
+        coms_peers_dir=peers_dir,
+        force=True,
+    )
+    by_id = {s["session_id"]: s for s in res["projects"][0]["sessions"]}
+    assert by_id["main-uuid-live"]["is_peer"] is False
+    assert by_id["main-uuid-live"]["parent_session_id"] == ""
+    assert by_id["nat-live-s1"]["is_peer"] is True
+    assert by_id["nat-live-s1"]["parent_session_id"] == "main-uuid-live"
+    assert by_id["nat-orphan-s1"]["is_peer"] is True
+    assert by_id["nat-orphan-s1"]["parent_session_id"] == ""

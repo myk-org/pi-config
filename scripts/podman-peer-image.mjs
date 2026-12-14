@@ -3763,13 +3763,18 @@ export function prepareSandboxAgentDir(opts) {
 
 /**
  * Write host-only `sandbox-meta.json` (`0o600`, never mounted into the container)
- * so host tools like `usage_db.py` can attribute sandbox sessions to the real host project.
+ * so host tools like `usage_db.py` can attribute sandbox sessions to the real host project
+ * and owning parent Pi session.
  */
-function writeSandboxMeta(sandboxDir, { cname, project, sourceCwd, containerName }) {
+function writeSandboxMeta(sandboxDir, { cname, project, sourceCwd, containerName, parentPiSessionId }) {
   const resolvedContainer =
     typeof containerName === "string" && containerName.trim()
       ? containerName.trim()
       : buildPeerContainerName(project, cname);
+  const resolvedParentPiSessionId =
+    typeof parentPiSessionId === "string" && parentPiSessionId.trim()
+      ? parentPiSessionId.trim()
+      : "";
   writeJsonAtomic(
     path.join(sandboxDir, "sandbox-meta.json"),
     {
@@ -3777,6 +3782,7 @@ function writeSandboxMeta(sandboxDir, { cname, project, sourceCwd, containerName
       project,
       sourceCwd,
       containerName: resolvedContainer,
+      ...(resolvedParentPiSessionId ? { parentPiSessionId: resolvedParentPiSessionId } : {}),
     },
     0o600,
   );
@@ -3789,12 +3795,16 @@ function writeSandboxMeta(sandboxDir, { cname, project, sourceCwd, containerName
  * - Syncs project `.pi/{skills,agents,prompts}` (resolving linked-worktree main repo root +
  *   dereferencing symlinks) on fresh clone, reuse, and revive while keeping `git status` clean.
  * - Records `{ sourceCwd, headSha, project, cname }` in `sandboxDir/source.json` and
- *   host-only `{ cname, project, sourceCwd, containerName }` in `sandboxDir/sandbox-meta.json`;
+ *   host-only `{ cname, project, sourceCwd, containerName, parentPiSessionId? }` in `sandboxDir/sandbox-meta.json`;
  *   re-clones when source path or HEAD changed, while preserving the existing clone on revive
  *   (`cwd === workspaceDir`).
  */
 export function prepareSandboxWorkspace(opts) {
   const { sandboxDir, sourceCwd, project, cname, containerName } = opts;
+  const incomingParentPiSessionId =
+    typeof opts.parentPiSessionId === "string" && opts.parentPiSessionId.trim()
+      ? opts.parentPiSessionId.trim()
+      : "";
   const execFn = opts.execFileSync ?? execFileSync;
   const log = opts.logger ?? createPodmanLogger();
 
@@ -3803,6 +3813,23 @@ export function prepareSandboxWorkspace(opts) {
   const resolvedWorkspace = path.resolve(workspaceDir);
   const markerPath = path.join(sandboxDir, "source.json");
   const metaPath = path.join(sandboxDir, "sandbox-meta.json");
+
+  const readExistingMeta = () => {
+    try {
+      const parsed = JSON.parse(fs.readFileSync(metaPath, "utf8"));
+      return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : null;
+    } catch {
+      return null;
+    }
+  };
+  const extractMetaParentPiSessionId = (parsedMeta) => {
+    for (const key of ["parentPiSessionId", "createdBySession"]) {
+      if (typeof parsedMeta?.[key] === "string" && parsedMeta[key].trim()) {
+        return parsedMeta[key].trim();
+      }
+    }
+    return "";
+  };
 
   let existingMarker = null;
   try {
@@ -3844,18 +3871,23 @@ export function prepareSandboxWorkspace(opts) {
         stagedProjectPiFiles: synced.stagedFiles,
       });
     }
-    let existingMetaSourceCwd = "";
-    try {
-      const parsedMeta = JSON.parse(fs.readFileSync(metaPath, "utf8"));
-      if (typeof parsedMeta?.sourceCwd === "string" && parsedMeta.sourceCwd.trim()) {
-        existingMetaSourceCwd = parsedMeta.sourceCwd.trim();
-      }
-    } catch { /* absent or unreadable */ }
+    const existingMeta = readExistingMeta();
+    const existingMetaSourceCwd =
+      typeof existingMeta?.sourceCwd === "string" && existingMeta.sourceCwd.trim()
+        ? existingMeta.sourceCwd.trim()
+        : "";
     const revivedSourceCwd =
       typeof existingMarker?.sourceCwd === "string" && existingMarker.sourceCwd.trim()
         ? existingMarker.sourceCwd
         : (existingMetaSourceCwd || resolvedSource);
-    writeSandboxMeta(sandboxDir, { cname, project, sourceCwd: revivedSourceCwd, containerName });
+    const revivedParentPiSessionId = incomingParentPiSessionId || extractMetaParentPiSessionId(existingMeta);
+    writeSandboxMeta(sandboxDir, {
+      cname,
+      project,
+      sourceCwd: revivedSourceCwd,
+      containerName,
+      parentPiSessionId: revivedParentPiSessionId,
+    });
     log.info("sandbox_workspace_revived", { workspaceDir, project, cname });
     return { workspaceDir, cloned: false, revived: true, sourceCwd: revivedSourceCwd };
   }
@@ -3915,7 +3947,14 @@ export function prepareSandboxWorkspace(opts) {
       stagedProjectPiDirs: synced.stagedDirs,
       stagedProjectPiFiles: synced.stagedFiles,
     });
-    writeSandboxMeta(sandboxDir, { cname, project, sourceCwd: resolvedSource, containerName });
+    const reusedParentPiSessionId = incomingParentPiSessionId || extractMetaParentPiSessionId(readExistingMeta());
+    writeSandboxMeta(sandboxDir, {
+      cname,
+      project,
+      sourceCwd: resolvedSource,
+      containerName,
+      parentPiSessionId: reusedParentPiSessionId,
+    });
     log.info("sandbox_workspace_reused", { sourceCwd: resolvedSource, workspaceDir, headSha: sourceHead });
     return { workspaceDir, cloned: false, revived: false, backupPath: null, sourceCwd: resolvedSource };
   }
@@ -4107,7 +4146,13 @@ export function prepareSandboxWorkspace(opts) {
       stagedProjectPiFiles: synced.stagedFiles,
       clonedAt: new Date().toISOString(),
     });
-    writeSandboxMeta(sandboxDir, { cname, project, sourceCwd: resolvedSource, containerName });
+    writeSandboxMeta(sandboxDir, {
+      cname,
+      project,
+      sourceCwd: resolvedSource,
+      containerName,
+      parentPiSessionId: incomingParentPiSessionId,
+    });
     log.info("sandbox_workspace_cloned", {
       sourceCwd: resolvedSource,
       workspaceDir,

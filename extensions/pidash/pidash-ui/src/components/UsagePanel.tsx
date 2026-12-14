@@ -52,6 +52,8 @@ export interface UsageSessionRow {
   session_cwd: string;
   first_ts: string;
   last_ts: string;
+  is_peer?: boolean;
+  parent_session_id?: string;
   turns: number;
   cost_usd: number;
   total_tokens: number;
@@ -150,6 +152,64 @@ const STORAGE_TO_KEY = "pidash.usage.to";
 const STORAGE_PROJECT_KEY = "pidash.usage.project";
 const STORAGE_SESSION_KEY = "pidash.usage.session";
 const STORAGE_EXPANDED_PROJECTS_KEY = "pidash.usage.expandedProjects";
+const STORAGE_EXPANDED_PEERS_KEY = "pidash.usage.expandedPeerGroups";
+const MAX_PERSISTED_PEER_KEYS = 200;
+
+export interface UsageSessionTreeNode {
+  session: UsageSessionRow;
+  peers: UsageSessionRow[];
+  peersCostUsd: number;
+}
+
+export interface GroupedUsageSessions {
+  nodes: UsageSessionTreeNode[];
+  orphanPeers: UsageSessionRow[];
+  orphanPeersCostUsd: number;
+}
+
+export function usageParentPeersKey(projectKey: string, parentSessionKey: string): string {
+  return `p:${encodeURIComponent(projectKey)}:${encodeURIComponent(parentSessionKey)}`;
+}
+
+export function usageOrphanPeersKey(projectKey: string): string {
+  return `o:${encodeURIComponent(projectKey)}`;
+}
+
+export function groupUsageSessions(sessions: UsageSessionRow[]): GroupedUsageSessions {
+  const mainKeyBySessionId = new Map<string, string>();
+  const nodes: UsageSessionTreeNode[] = [];
+  const nodeByKey = new Map<string, UsageSessionTreeNode>();
+
+  for (const s of sessions) {
+    if (s.is_peer) continue;
+    const sKey = sessionKeyOf(s);
+    const node: UsageSessionTreeNode = { session: s, peers: [], peersCostUsd: 0 };
+    nodes.push(node);
+    nodeByKey.set(sKey, node);
+    const sid = (s.session_id || "").trim();
+    if (sid && !mainKeyBySessionId.has(sid)) {
+      mainKeyBySessionId.set(sid, sKey);
+    }
+  }
+
+  const orphanPeers: UsageSessionRow[] = [];
+  let orphanPeersCostUsd = 0;
+  for (const s of sessions) {
+    if (!s.is_peer) continue;
+    const parentId = (s.parent_session_id || "").trim();
+    const parentKey = parentId ? mainKeyBySessionId.get(parentId) : undefined;
+    const parentNode = parentKey ? nodeByKey.get(parentKey) : undefined;
+    if (parentNode) {
+      parentNode.peers.push(s);
+      parentNode.peersCostUsd += Number(s.cost_usd) || 0;
+    } else {
+      orphanPeers.push(s);
+      orphanPeersCostUsd += Number(s.cost_usd) || 0;
+    }
+  }
+
+  return { nodes, orphanPeers, orphanPeersCostUsd };
+}
 
 const MONTH_NAMES = [
   "January",
@@ -224,6 +284,26 @@ function loadSavedExpandedProjects(): Set<string> {
     /* ignore */
   }
   return new Set();
+}
+
+function loadSavedExpandedPeerGroups(): Set<string> {
+  try {
+    const raw = readLocal(STORAGE_EXPANDED_PEERS_KEY);
+    if (!raw) return new Set();
+    const parsed = JSON.parse(raw);
+    if (Array.isArray(parsed)) {
+      return new Set(parsed.filter((x): x is string => typeof x === "string" && x.length > 0));
+    }
+  } catch {
+    /* ignore */
+  }
+  return new Set();
+}
+
+function persistExpandedPeerGroups(keys: Set<string>): void {
+  const arr = Array.from(keys);
+  const bounded = arr.length > MAX_PERSISTED_PEER_KEYS ? arr.slice(-MAX_PERSISTED_PEER_KEYS) : arr;
+  writeLocal(STORAGE_EXPANDED_PEERS_KEY, JSON.stringify(bounded));
 }
 
 function fmtUsd(val: number): string {
@@ -376,6 +456,7 @@ export function UsagePanel({ session, notify }: Props) {
   const [kindsOpen, setKindsOpen] = useState(false);
   const [treeOpen, setTreeOpen] = useState(false);
   const [expandedProjects, setExpandedProjects] = useState<Set<string>>(loadSavedExpandedProjects);
+  const [expandedPeerGroups, setExpandedPeerGroups] = useState<Set<string>>(loadSavedExpandedPeerGroups);
 
   const requestSeqRef = useRef(0);
   const abortRef = useRef<AbortController | null>(null);
@@ -539,6 +620,16 @@ export function UsagePanel({ session, notify }: Props) {
     });
   };
 
+  const togglePeerGroupExpand = (groupKey: string) => {
+    setExpandedPeerGroups((prev) => {
+      const next = new Set(prev);
+      if (next.has(groupKey)) next.delete(groupKey);
+      else next.add(groupKey);
+      persistExpandedPeerGroups(next);
+      return next;
+    });
+  };
+
   const selectProject = (projectKey: string) => {
     setSelectedProjectKey(projectKey);
     setSelectedSessionId("");
@@ -554,6 +645,29 @@ export function UsagePanel({ session, notify }: Props) {
       writeLocal(STORAGE_EXPANDED_PROJECTS_KEY, JSON.stringify(Array.from(next)));
       return next;
     });
+    const proj = data?.projects.find((p) => p.project_key === projectKey);
+    if (proj) {
+      const grouped = groupUsageSessions(proj.sessions);
+      let peerGroupToOpen = "";
+      for (const node of grouped.nodes) {
+        if (node.peers.some((peer) => sessionKeyOf(peer) === sessionId || peer.session_id === sessionId)) {
+          peerGroupToOpen = usageParentPeersKey(projectKey, sessionKeyOf(node.session));
+          break;
+        }
+      }
+      if (!peerGroupToOpen && grouped.orphanPeers.some((peer) => sessionKeyOf(peer) === sessionId || peer.session_id === sessionId)) {
+        peerGroupToOpen = usageOrphanPeersKey(projectKey);
+      }
+      if (peerGroupToOpen) {
+        setExpandedPeerGroups((prev) => {
+          if (prev.has(peerGroupToOpen)) return prev;
+          const next = new Set(prev);
+          next.add(peerGroupToOpen);
+          persistExpandedPeerGroups(next);
+          return next;
+        });
+      }
+    }
   };
 
   const projectDisplayName = useMemo(() => {
@@ -1229,6 +1343,11 @@ export function UsagePanel({ session, notify }: Props) {
                     <div className="break-all">
                       <span className="text-foreground font-semibold">id:</span> {activeSession?.session_id ?? selectedSessionId}
                     </div>
+                    {activeSession?.parent_session_id && (
+                      <div className="break-all">
+                        <span className="text-foreground font-semibold">parent:</span> {activeSession.parent_session_id}
+                      </div>
+                    )}
                     {activeSession?.session_cwd && (
                       <div className="break-all">
                         <span className="text-foreground font-semibold">cwd:</span> {activeSession.session_cwd}
@@ -1464,36 +1583,144 @@ export function UsagePanel({ session, notify }: Props) {
                               <span className="text-green-500 shrink-0">{fmtUsd(p.cost_usd)}</span>
                             </button>
                           </div>
-                          {isExpanded && (
-                            <div className="pl-5 space-y-0.5">
-                              {p.sessions.map((s) => {
-                                const sKey = sessionKeyOf(s);
-                                const isSessActive =
-                                  selectedProjectKey === p.project_key && selectedSessionId === sKey;
-                                return (
-                                  <button
-                                    key={sKey}
-                                    type="button"
-                                    onClick={() => selectSession(p.project_key, sKey)}
-                                    className={cn(
-                                      "w-full flex flex-col gap-0.5 px-1.5 py-0.5 rounded text-left font-mono text-[10px] transition-colors",
-                                      isSessActive
-                                        ? "bg-primary/15 text-foreground font-semibold"
-                                        : "text-muted-foreground hover:text-foreground hover:bg-accent/20",
-                                    )}
-                                  >
-                                    <div className="flex items-center justify-between gap-2 w-full">
-                                      <span className="break-all">{sessionLabel(s)}</span>
-                                      <span className="text-green-500 shrink-0">{fmtUsd(s.cost_usd)}</span>
+                          {isExpanded && (() => {
+                            const grouped = groupUsageSessions(p.sessions);
+                            const hasNestedGroups =
+                              grouped.nodes.some((n) => n.peers.length > 0) || grouped.orphanPeers.length > 0;
+                            const renderSessionBtn = (
+                              s: UsageSessionRow,
+                              nestedProps?: { nestedUnder?: string; nestedUnderProject?: string; peerBadge?: { count: number; costUsd: number } },
+                            ) => {
+                              const sKey = sessionKeyOf(s);
+                              const isSessActive =
+                                selectedProjectKey === p.project_key && selectedSessionId === sKey;
+                              return (
+                                <button
+                                  key={sKey}
+                                  type="button"
+                                  data-usage-nested-under={nestedProps?.nestedUnder}
+                                  data-usage-nested-under-project={nestedProps?.nestedUnderProject}
+                                  onClick={() => selectSession(p.project_key, sKey)}
+                                  className={cn(
+                                    "flex-1 min-w-0 w-full flex flex-col gap-0.5 px-1.5 py-0.5 rounded text-left font-mono text-[10px] transition-colors",
+                                    isSessActive
+                                      ? "bg-primary/15 text-foreground font-semibold"
+                                      : "text-muted-foreground hover:text-foreground hover:bg-accent/20",
+                                  )}
+                                >
+                                  <div className="flex items-center justify-between gap-2 w-full">
+                                    <span className="break-all">{sessionLabel(s)}</span>
+                                    <span className="flex items-center gap-1.5 shrink-0">
+                                      {nestedProps?.peerBadge && (
+                                        <span
+                                          data-testid="usage-peer-count-badge"
+                                          className="text-[9px] px-1 rounded bg-muted/70 text-muted-foreground border border-border/60"
+                                          title={`${nestedProps.peerBadge.count} ${nestedProps.peerBadge.count === 1 ? "peer" : "peers"} · ${fmtUsd(nestedProps.peerBadge.costUsd)}`}
+                                        >
+                                          {nestedProps.peerBadge.count} {nestedProps.peerBadge.count === 1 ? "peer" : "peers"}
+                                        </span>
+                                      )}
+                                      <span className="text-green-500">{fmtUsd(s.cost_usd)}</span>
+                                    </span>
+                                  </div>
+                                  {s.session_name && (
+                                    <span className="text-[9px] text-muted-foreground/80 break-all">{s.session_id}</span>
+                                  )}
+                                </button>
+                              );
+                            };
+                            return (
+                              <div className="pl-5 space-y-0.5">
+                                {grouped.nodes.map((node) => {
+                                  const s = node.session;
+                                  const sKey = sessionKeyOf(s);
+                                  const peerCount = node.peers.length;
+                                  const peerNoun = peerCount === 1 ? "peer" : "peers";
+                                  const peerGroupKey = usageParentPeersKey(p.project_key, sKey);
+                                  const peersExpanded = peerCount > 0 && expandedPeerGroups.has(peerGroupKey);
+                                  return (
+                                    <div key={sKey} data-usage-parent-node={sKey} className="space-y-0.5">
+                                      <div className="flex items-start gap-0.5">
+                                        {peerCount > 0 ? (
+                                          <button
+                                            type="button"
+                                            data-toggle-usage-peers={peerGroupKey}
+                                            aria-expanded={peersExpanded}
+                                            aria-label={
+                                              peersExpanded
+                                                ? `Collapse ${peerCount} ${peerNoun} for ${sessionLabel(s)}`
+                                                : `Expand ${peerCount} ${peerNoun} for ${sessionLabel(s)}`
+                                            }
+                                            title={
+                                              peersExpanded
+                                                ? `Collapse ${peerCount} ${peerNoun}`
+                                                : `Expand ${peerCount} ${peerNoun} (${fmtUsd(node.peersCostUsd)})`
+                                            }
+                                            onClick={() => togglePeerGroupExpand(peerGroupKey)}
+                                            className="p-0.5 mt-0.5 rounded text-muted-foreground hover:text-foreground hover:bg-accent/30 shrink-0"
+                                          >
+                                            {peersExpanded ? <ChevronDown className="h-3 w-3" /> : <ChevronRight className="h-3 w-3" />}
+                                          </button>
+                                        ) : hasNestedGroups ? (
+                                          <span className="w-4 shrink-0" aria-hidden="true" />
+                                        ) : null}
+                                        {renderSessionBtn(s, {
+                                          peerBadge: peerCount > 0 ? { count: peerCount, costUsd: node.peersCostUsd } : undefined,
+                                        })}
+                                      </div>
+                                      {peersExpanded && (
+                                        <div
+                                          data-usage-nested-peers={sKey}
+                                          className="pl-3 ml-2 border-l border-border/70 space-y-0.5"
+                                        >
+                                          {node.peers.map((peer) =>
+                                            renderSessionBtn(peer, { nestedUnder: sKey }),
+                                          )}
+                                        </div>
+                                      )}
                                     </div>
-                                    {s.session_name && (
-                                      <span className="text-[9px] text-muted-foreground/80 break-all">{s.session_id}</span>
-                                    )}
-                                  </button>
-                                );
-                              })}
-                            </div>
-                          )}
+                                  );
+                                })}
+                                {grouped.orphanPeers.length > 0 && (() => {
+                                  const orphanKey = usageOrphanPeersKey(p.project_key);
+                                  const orphanExpanded = expandedPeerGroups.has(orphanKey);
+                                  const orphanCount = grouped.orphanPeers.length;
+                                  const orphanNoun = orphanCount === 1 ? "peer" : "peers";
+                                  return (
+                                    <div data-usage-orphan-peers={p.project_key} className="space-y-0.5 pt-0.5">
+                                      <button
+                                        type="button"
+                                        data-toggle-usage-peers={orphanKey}
+                                        aria-expanded={orphanExpanded}
+                                        aria-label={
+                                          orphanExpanded
+                                            ? `Collapse ${orphanCount} project ${orphanNoun}`
+                                            : `Expand ${orphanCount} project ${orphanNoun}`
+                                        }
+                                        title={`${orphanCount} ${orphanNoun} · ${fmtUsd(grouped.orphanPeersCostUsd)}`}
+                                        onClick={() => togglePeerGroupExpand(orphanKey)}
+                                        className="w-full flex items-center gap-1 px-1 py-0.5 rounded text-left font-mono text-[10px] font-medium text-muted-foreground hover:text-foreground hover:bg-accent/20"
+                                      >
+                                        {orphanExpanded ? <ChevronDown className="h-3 w-3 shrink-0" /> : <ChevronRight className="h-3 w-3 shrink-0" />}
+                                        <span className="flex-1 min-w-0 truncate">Peers ({orphanCount})</span>
+                                        <span className="text-green-500 shrink-0">{fmtUsd(grouped.orphanPeersCostUsd)}</span>
+                                      </button>
+                                      {orphanExpanded && (
+                                        <div
+                                          data-usage-nested-under-project={p.project_key}
+                                          className="pl-3 ml-2 border-l border-border/70 space-y-0.5"
+                                        >
+                                          {grouped.orphanPeers.map((peer) =>
+                                            renderSessionBtn(peer, { nestedUnderProject: p.project_key }),
+                                          )}
+                                        </div>
+                                      )}
+                                    </div>
+                                  );
+                                })()}
+                              </div>
+                            );
+                          })()}
                         </div>
                       );
                     })}

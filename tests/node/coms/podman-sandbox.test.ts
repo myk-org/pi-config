@@ -455,6 +455,62 @@ describe("Sandbox workspace isolation", () => {
     assert.equal(mountArgs.some((m) => m.includes("sandbox-meta.json")), false);
     assert.equal(mountArgs.some((m) => m.startsWith(`${sandboxDir}:`)), false);
   });
+
+  it("persists parentPiSessionId in host-only 0o600 sandbox-meta.json on clone, preserves on reuse/revive when omitted, and updates when supplied", () => {
+    const repo = makeTempDir("pi-repo-parent-meta-");
+    const sandboxDir = makeTempDir("pi-sb-parent-meta-");
+    initTempGitRepo(repo, "file.txt", "v1\n");
+    const expectedContainer = buildPeerContainerName("home__alice__git__demo", "feat-1778");
+    const metaPath = path.join(sandboxDir, "sandbox-meta.json");
+
+    // 1. Fresh clone persists parentPiSessionId
+    const cloned = prepareSandboxWorkspace({
+      sandboxDir,
+      sourceCwd: repo,
+      project: "home__alice__git__demo",
+      cname: "feat-1778",
+      containerName: expectedContainer,
+      parentPiSessionId: "main-pi-uuid-1111",
+    });
+    assert.equal(cloned.cloned, true);
+    assert.equal(fs.statSync(metaPath).mode & 0o777, 0o600);
+    assert.equal(JSON.parse(fs.readFileSync(metaPath, "utf8")).parentPiSessionId, "main-pi-uuid-1111");
+
+    // 2. Reuse without explicit parentPiSessionId preserves existing parentPiSessionId
+    const reused = prepareSandboxWorkspace({
+      sandboxDir,
+      sourceCwd: repo,
+      project: "home__alice__git__demo",
+      cname: "feat-1778",
+      containerName: expectedContainer,
+    });
+    assert.equal(reused.cloned, false);
+    assert.equal(reused.revived, false);
+    assert.equal(JSON.parse(fs.readFileSync(metaPath, "utf8")).parentPiSessionId, "main-pi-uuid-1111");
+
+    // 3. Revive without explicit parentPiSessionId preserves existing parentPiSessionId
+    const revived = prepareSandboxWorkspace({
+      sandboxDir,
+      sourceCwd: cloned.workspaceDir,
+      project: "home__alice__git__demo",
+      cname: "feat-1778",
+      containerName: expectedContainer,
+    });
+    assert.equal(revived.revived, true);
+    assert.equal(JSON.parse(fs.readFileSync(metaPath, "utf8")).parentPiSessionId, "main-pi-uuid-1111");
+
+    // 4. Revive with explicit parentPiSessionId updates it cleanly
+    const revivedNewParent = prepareSandboxWorkspace({
+      sandboxDir,
+      sourceCwd: cloned.workspaceDir,
+      project: "home__alice__git__demo",
+      cname: "feat-1778",
+      containerName: expectedContainer,
+      parentPiSessionId: "main-pi-uuid-2222",
+    });
+    assert.equal(revivedNewParent.revived, true);
+    assert.equal(JSON.parse(fs.readFileSync(metaPath, "utf8")).parentPiSessionId, "main-pi-uuid-2222");
+  });
 });
 
 describe("File-locked background pre-warm & image resolution", () => {

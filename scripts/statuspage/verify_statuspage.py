@@ -618,6 +618,16 @@ def main(argv: list[str] | None = None) -> int:
             and 'id="usage-content"' in dom
             and 'data-view-tab="usage"' in dom,
         ),
+        (
+            "Usage sidebar tree supports collapsible nested peers with orphan fallback & persistence",
+            "groupUsageProjectSessions" in html
+            and "USAGE_EXPANDED_PEERS_KEY" in html
+            and "data-usage-peer-toggle" in html
+            and "data-usage-nested-under" in html
+            and "data-usage-orphan-peers" in html
+            and "Peers (" in html
+            and ".usage-tree-peers" in css,
+        ),
     ]
     _ = gates
 

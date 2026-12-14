@@ -54,7 +54,7 @@ import {
 
 // Provenance, read before the env is scrubbed below: a supervisor started from an agent's bash
 // tool inherits the parent session id, a human's own shell does not.
-const spawnerSessionId = process.env.__PI_CONFIG_SESSION_ID || process.env.__PI_PARENT_SESSION_ID || null;
+const spawnerSessionId = (process.env.__PI_CONFIG_SESSION_ID || process.env.__PI_PARENT_SESSION_ID || "").trim() || null;
 const parentSessionId = (process.env.PI_COMS_PARENT_SESSION_ID || "").trim() || null;
 const createdBy = spawnerSessionId ? "agent" : "user";
 
@@ -222,6 +222,7 @@ function writeStateRecord(baseFields, extra = {}) {
     cname,
     createdBy,
     createdBySession: spawnerSessionId,
+    ...(spawnerSessionId ? { parentPiSessionId: spawnerSessionId } : {}),
     ...(parentSessionId ? { parentSessionId } : {}),
     pid: process.pid,
     project,
@@ -347,6 +348,7 @@ async function startPodmanPeer() {
       project,
       cname,
       containerName,
+      parentPiSessionId: spawnerSessionId || undefined,
       hostAgentDir,
       hostGlobalGitignorePath,
       logger: log,

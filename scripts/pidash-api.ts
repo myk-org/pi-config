@@ -2164,6 +2164,8 @@ export interface UsageSessionSummary {
   session_cwd: string;
   first_ts: string;
   last_ts: string;
+  is_peer: boolean;
+  parent_session_id: string;
   turns: number;
   cost_usd: number;
   total_tokens: number;
@@ -2580,6 +2582,15 @@ export function collectUsage(
       const kindSelect = hasKindCol ? "b.kind AS kind" : "'assistant' AS kind";
       const groupBy = hasKindCol ? "f.path, b.provider, b.model, b.kind" : "f.path, b.provider, b.model";
 
+      const fileCols = new Set(
+        (db.prepare("PRAGMA table_info(indexed_files)").all() as Array<{ name?: unknown }>)
+          .map((c) => String(c.name ?? "")),
+      );
+      const isPeerSelect = fileCols.has("is_peer") ? "f.is_peer AS is_peer" : "0 AS is_peer";
+      const parentSessionSelect = fileCols.has("parent_session_id")
+        ? "f.parent_session_id AS parent_session_id"
+        : "'' AS parent_session_id";
+
       const activeDays = queryUsageActiveDays(db, scopeOpts?.activeDaysProject, scopeOpts?.activeDaysSession);
 
       const whereClauses: string[] = [];
@@ -2609,6 +2620,8 @@ export function collectUsage(
           f.session_name AS session_name,
           f.first_ts AS first_ts,
           f.last_ts AS last_ts,
+          ${isPeerSelect},
+          ${parentSessionSelect},
           b.provider AS provider,
           b.model AS model,
           ${kindSelect},
@@ -2676,6 +2689,8 @@ export function collectUsage(
             session_cwd: string;
             first_ts: string;
             last_ts: string;
+            is_peer: boolean;
+            parent_session_id: string;
             turns: number;
             input_tokens: number;
             output_tokens: number;
@@ -2700,6 +2715,8 @@ export function collectUsage(
       const sessionName = String(row.session_name ?? "");
       const firstTs = String(row.first_ts ?? "");
       const lastTs = String(row.last_ts ?? "");
+      const isPeer = Boolean(Number(row.is_peer ?? 0));
+      const parentSessionId = String(row.parent_session_id ?? "");
       const provider = String(row.provider ?? "unknown");
       const model = String(row.model ?? "unknown");
       const kind = String(row.kind ?? "assistant").trim() || "assistant";
@@ -2765,6 +2782,8 @@ export function collectUsage(
           session_cwd: sessionCwd,
           first_ts: firstTs,
           last_ts: lastTs,
+          is_peer: isPeer,
+          parent_session_id: parentSessionId,
           turns: 0,
           input_tokens: 0,
           output_tokens: 0,
@@ -2808,6 +2827,8 @@ export function collectUsage(
           session_cwd: sess.session_cwd,
           first_ts: sess.first_ts,
           last_ts: sess.last_ts,
+          is_peer: sess.is_peer,
+          parent_session_id: sess.parent_session_id,
           turns: sess.turns,
           cost_usd: sCost,
           total_tokens: sess.total_tokens,

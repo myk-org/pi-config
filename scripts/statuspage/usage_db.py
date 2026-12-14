@@ -289,7 +289,8 @@ def _init_schema(conn: sqlite3.Connection) -> None:
             first_ts TEXT NOT NULL DEFAULT '',
             last_ts TEXT NOT NULL DEFAULT '',
             source_kind TEXT NOT NULL DEFAULT 'host',
-            is_peer INTEGER NOT NULL DEFAULT 0
+            is_peer INTEGER NOT NULL DEFAULT 0,
+            parent_session_id TEXT NOT NULL DEFAULT ''
         );
 
         CREATE TABLE IF NOT EXISTS usage_buckets (
@@ -321,6 +322,8 @@ def _init_schema(conn: sqlite3.Connection) -> None:
         conn.execute("ALTER TABLE indexed_files ADD COLUMN source_kind TEXT NOT NULL DEFAULT 'host'")
     if "is_peer" not in cols:
         conn.execute("ALTER TABLE indexed_files ADD COLUMN is_peer INTEGER NOT NULL DEFAULT 0")
+    if "parent_session_id" not in cols:
+        conn.execute("ALTER TABLE indexed_files ADD COLUMN parent_session_id TEXT NOT NULL DEFAULT ''")
 
     bucket_cols = {row[1] for row in conn.execute("PRAGMA table_info(usage_buckets)").fetchall()}
     if "kind" not in bucket_cols:
@@ -811,11 +814,30 @@ def _load_supervised_registry_entries(
     return entries
 
 
+def _extract_parent_session_id(rec: dict[str, Any] | None) -> str:
+    """Extract the owning parent Pi session UUID from peer/sandbox metadata.
+
+    Deliberately ignores ``parentSessionId`` (PiDash ``${pid}:${cwd}`` identifier),
+    reading only Pi session UUID keys (``parentPiSessionId``, ``createdBySession``,
+    ``parent_session_id``).
+    """
+    if not isinstance(rec, dict):
+        return ""
+    for key in ("parentPiSessionId", "createdBySession", "parent_session_id"):
+        val = rec.get(key)
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+    return ""
+
+
 def _build_peer_attribution_index(peers_dirs: list[Path]) -> dict[str, Any]:
     """Build a unified attribution index covering both native and Podman supervised peers."""
     all_records: list[dict[str, Any]] = []
     by_session_id: dict[str, str] = {}
     by_session_path: dict[str, str] = {}
+    parent_by_session_id: dict[str, str] = {}
+    parent_by_session_path: dict[str, str] = {}
+    parent_by_key: dict[tuple[str, str], str] = {}
     supervised_keys: set[tuple[str, str]] = set()
     coms_roots: list[Path] = []
     seen_roots: set[str] = set()
@@ -835,26 +857,36 @@ def _build_peer_attribution_index(peers_dirs: list[Path]) -> dict[str, Any]:
                 seen_roots.add(key)
                 coms_roots.append(root)
 
-    def _register_session_hints(cname: str, rec: dict[str, Any]) -> None:
+    def _register_session_hints(cname: str, rec: dict[str, Any], parent_sid: str = "") -> None:
         if not cname:
             return
         for key in ("piSessionId", "sessionId", "pi_session_id", "session_id"):
             val = rec.get(key)
             if isinstance(val, str) and val.strip():
-                by_session_id.setdefault(val.strip(), cname)
+                sid = val.strip()
+                by_session_id.setdefault(sid, cname)
+                if parent_sid and parent_sid != sid:
+                    parent_by_session_id.setdefault(sid, parent_sid)
         raw_sess = rec.get("session")
         if isinstance(raw_sess, str) and raw_sess.strip():
             s = raw_sess.strip()
             if s.endswith(".jsonl") or os.sep in s or "/" in s:
                 try:
-                    by_session_path.setdefault(str(Path(s).expanduser().resolve()), cname)
+                    resolved_s = str(Path(s).expanduser().resolve())
                 except OSError:
-                    by_session_path.setdefault(os.path.normpath(s), cname)
+                    resolved_s = os.path.normpath(s)
+                by_session_path.setdefault(resolved_s, cname)
+                if parent_sid:
+                    parent_by_session_path.setdefault(resolved_s, parent_sid)
                 stem = Path(s).stem
                 if stem:
                     by_session_id.setdefault(stem, cname)
+                    if parent_sid and parent_sid != stem:
+                        parent_by_session_id.setdefault(stem, parent_sid)
             else:
                 by_session_id.setdefault(s, cname)
+                if parent_sid and parent_sid != s:
+                    parent_by_session_id.setdefault(s, parent_sid)
 
     sorted_records = sorted(
         all_records,
@@ -865,16 +897,26 @@ def _build_peer_attribution_index(peers_dirs: list[Path]) -> dict[str, Any]:
         reverse=True,
     )
     for rec in sorted_records:
-        _register_session_hints(str(rec.get("cname") or "").strip(), rec)
+        cname = str(rec.get("cname") or "").strip()
+        proj = str(rec.get("project") or "default").strip() or "default"
+        parent_sid = _extract_parent_session_id(rec)
+        if cname and parent_sid:
+            parent_by_key.setdefault((cname, proj), parent_sid)
+        _register_session_hints(cname, rec, parent_sid)
 
     for root in coms_roots:
         for entry in _load_supervised_registry_entries(root, supervised_keys):
-            _register_session_hints(str(entry.get("cname") or "").strip(), entry)
+            cname = str(entry.get("cname") or "").strip()
+            proj = str(entry.get("project") or "default").strip() or "default"
+            parent_sid = _extract_parent_session_id(entry) or parent_by_key.get((cname, proj), "")
+            _register_session_hints(cname, entry, parent_sid)
 
     return {
         "records": all_records,
         "by_session_id": by_session_id,
         "by_session_path": by_session_path,
+        "parent_by_session_id": parent_by_session_id,
+        "parent_by_session_path": parent_by_session_path,
     }
 
 
@@ -974,6 +1016,7 @@ def _resolve_sandbox_attribution(
 
     cname = _pick_str(meta, source_meta, key="cname")
     project = _pick_str(meta, source_meta, key="project")
+    parent_session_id = _extract_parent_session_id(meta) or _extract_parent_session_id(source_meta)
     source_cwd = ""
     for src in (meta, source_meta):
         candidate = _pick_str(src, key="sourceCwd")
@@ -981,7 +1024,7 @@ def _resolve_sandbox_attribution(
             source_cwd = candidate
             break
 
-    if not source_cwd or not cname:
+    if not source_cwd or not cname or not parent_session_id:
         peer_index = peer_index_loader()
         matched_peer = _match_coms_peer_record(sandbox_dir, peer_index["records"])
         if matched_peer is not None:
@@ -989,6 +1032,8 @@ def _resolve_sandbox_attribution(
                 cname = _pick_str(matched_peer, key="cname")
             if not project:
                 project = _pick_str(matched_peer, key="project")
+            if not parent_session_id:
+                parent_session_id = _extract_parent_session_id(matched_peer)
             if not source_cwd:
                 for key in ("sourceCwd", "cwd"):
                     candidate = _pick_str(matched_peer, key=key)
@@ -1013,6 +1058,7 @@ def _resolve_sandbox_attribution(
         "session_cwd": resolved_cwd,
         "cname": cname,
         "default_session_name": _format_peer_label(cname),
+        "parent_session_id": parent_session_id,
     }
 
 
@@ -1074,19 +1120,22 @@ def _apply_peer_attribution(
     prev_project_name: str = "",
     prev_session_cwd: str = "",
     prev_is_peer: bool = False,
+    prev_parent_session_id: str = "",
     sandbox_attr: dict[str, str] | None = None,
     peer_index: dict[str, Any] | None = None,
 ) -> tuple[dict[str, str], bool]:
     """Unified peer attribution for BOTH Podman sandbox peers and native (``--sandbox off``) peers.
 
-    - Preserves previously verified ``(project_key, project_name)`` on existing sandbox sessions
-      so reusing a peer name against a different checkout never moves historical spend.
+    - Preserves previously verified ``(project_key, project_name)`` and ``parent_session_id`` on
+      existing sandbox/peer sessions so reusing a peer name never moves historical spend.
     - Resolves unnamed peer sessions to ``peer:<cname>`` through one shared path.
     - Returns ``(updated_meta, is_peer)`` so supervised peer turns record ``kind = "peer"``.
     """
     out = dict(meta)
     resolved_cname = ""
     is_peer = bool(prev_is_peer or sandbox_attr is not None)
+    sid = (out.get("session_id") or "").strip()
+    resolved_parent = (prev_parent_session_id or out.get("parent_session_id") or "").strip()
 
     if sandbox_attr is not None:
         resolved_cname = sandbox_attr.get("cname", "")
@@ -1106,19 +1155,32 @@ def _apply_peer_attribution(
         else:
             out["project_key"] = prev_project_key or new_pk
             out["project_name"] = prev_project_name or new_pn
+        if not resolved_parent:
+            resolved_parent = str(sandbox_attr.get("parent_session_id") or "").strip()
 
-    if not resolved_cname and peer_index is not None:
-        sid = (out.get("session_id") or "").strip()
-        by_sid: dict[str, str] = peer_index["by_session_id"]
-        by_path: dict[str, str] = peer_index["by_session_path"]
-        resolved_cname = (
-            by_sid.get(sid, "") or by_path.get(file_path, "") or by_path.get(os.path.normpath(file_path), "")
-        )
+    if peer_index is not None:
+        if not resolved_cname:
+            by_sid: dict[str, str] = peer_index["by_session_id"]
+            by_path: dict[str, str] = peer_index["by_session_path"]
+            resolved_cname = (
+                by_sid.get(sid, "") or by_path.get(file_path, "") or by_path.get(os.path.normpath(file_path), "")
+            )
+        if not resolved_parent:
+            parent_by_sid: dict[str, str] = peer_index.get("parent_by_session_id", {})
+            parent_by_path: dict[str, str] = peer_index.get("parent_by_session_path", {})
+            resolved_parent = (
+                parent_by_sid.get(sid, "")
+                or parent_by_path.get(file_path, "")
+                or parent_by_path.get(os.path.normpath(file_path), "")
+            )
 
+    if resolved_parent and resolved_parent == sid:
+        resolved_parent = ""
     if resolved_cname:
         is_peer = True
     if not out.get("session_name") and resolved_cname:
         out["session_name"] = _format_peer_label(resolved_cname)
+    out["parent_session_id"] = resolved_parent if is_peer else ""
 
     return out, is_peer
 
@@ -1445,7 +1507,8 @@ def sync_usage_db(
                     """
                     SELECT path, inode, mtime_ns, size, byte_offset, prefix_hash,
                            project_key, project_name, session_id, session_cwd,
-                           session_name, first_ts, last_ts, source_kind, is_peer
+                           session_name, first_ts, last_ts, source_kind, is_peer,
+                           parent_session_id
                     FROM indexed_files
                     """
                 ):
@@ -1545,6 +1608,7 @@ def sync_usage_db(
                     prev_pn = str(prev[7] or "") if prev is not None else ""
                     prev_cwd = str(prev[9] or "") if prev is not None else ""
                     prev_is_peer = bool(int(prev[14] or 0)) if prev is not None else False
+                    prev_parent_sid = str(prev[15] or "") if prev is not None else ""
 
                     if (
                         prev is not None
@@ -1560,6 +1624,7 @@ def sync_usage_db(
                             "session_name": str(prev[10] or ""),
                             "first_ts": str(prev[11] or ""),
                             "last_ts": str(prev[12] or ""),
+                            "parent_session_id": prev_parent_sid,
                         }
                         peer_idx = _get_peer_index() if has_peer_index_sources else None
                         refreshed_meta, effective_is_peer = _apply_peer_attribution(
@@ -1569,6 +1634,7 @@ def sync_usage_db(
                             prev_project_name=prev_pn,
                             prev_session_cwd=prev_cwd,
                             prev_is_peer=prev_is_peer,
+                            prev_parent_session_id=prev_parent_sid,
                             sandbox_attr=sandbox_attr,
                             peer_index=peer_idx,
                         )
@@ -1653,6 +1719,7 @@ def sync_usage_db(
                                     prev_project_name=prev_pn,
                                     prev_session_cwd=prev_cwd,
                                     prev_is_peer=prev_is_peer,
+                                    prev_parent_session_id=prev_parent_sid,
                                     sandbox_attr=sandbox_attr,
                                     peer_index=peer_idx,
                                 )
@@ -1704,6 +1771,7 @@ def sync_usage_db(
                         prev_project_name=prev_pn if not is_full_reindex else "",
                         prev_session_cwd=prev_cwd if not is_full_reindex else "",
                         prev_is_peer=prev_is_peer,
+                        prev_parent_session_id=prev_parent_sid,
                         sandbox_attr=sandbox_attr,
                         peer_index=peer_idx,
                     )
@@ -1783,8 +1851,9 @@ def sync_usage_db(
                                     INSERT INTO indexed_files (
                                         path, inode, mtime_ns, size, byte_offset, prefix_hash,
                                         project_key, project_name, session_id, session_cwd,
-                                        session_name, first_ts, last_ts, source_kind, is_peer
-                                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                                        session_name, first_ts, last_ts, source_kind, is_peer,
+                                        parent_session_id
+                                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                                     ON CONFLICT(path) DO UPDATE SET
                                         inode = excluded.inode,
                                         mtime_ns = excluded.mtime_ns,
@@ -1799,7 +1868,8 @@ def sync_usage_db(
                                         first_ts = excluded.first_ts,
                                         last_ts = excluded.last_ts,
                                         source_kind = excluded.source_kind,
-                                        is_peer = excluded.is_peer
+                                        is_peer = excluded.is_peer,
+                                        parent_session_id = excluded.parent_session_id
                                     """,
                                     (
                                         file_path,
@@ -1817,6 +1887,7 @@ def sync_usage_db(
                                         meta["last_ts"],
                                         source_kind,
                                         1 if is_peer_flag else 0,
+                                        str(meta.get("parent_session_id") or ""),
                                     ),
                                 )
 
@@ -2270,6 +2341,10 @@ def query_usage(
         kind_select = "b.kind" if has_kind_col else "'assistant'"
         group_by = "f.path, b.provider, b.model, b.kind" if has_kind_col else "f.path, b.provider, b.model"
 
+        file_cols = {r[1] for r in conn.execute("PRAGMA table_info(indexed_files)").fetchall()}
+        is_peer_select = "f.is_peer" if "is_peer" in file_cols else "0"
+        parent_sid_select = "f.parent_session_id" if "parent_session_id" in file_cols else "''"
+
         active_days = _query_active_days(
             conn,
             project_key=active_days_project,
@@ -2295,7 +2370,7 @@ def query_usage(
             SELECT
                 f.path, f.project_key, f.project_name,
                 f.session_id, f.session_cwd, f.session_name,
-                f.first_ts, f.last_ts,
+                f.first_ts, f.last_ts, {is_peer_select}, {parent_sid_select},
                 b.provider, b.model, {kind_select},
                 TOTAL(b.turns), TOTAL(b.input_tokens), TOTAL(b.output_tokens),
                 TOTAL(b.cache_read_tokens), TOTAL(b.cache_write_tokens),
@@ -2340,6 +2415,8 @@ def query_usage(
             session_name,
             first_ts,
             last_ts,
+            is_peer_raw,
+            parent_session_id,
             provider,
             model,
             kind,
@@ -2415,6 +2492,8 @@ def query_usage(
                 "session_cwd": session_cwd,
                 "first_ts": first_ts,
                 "last_ts": last_ts,
+                "is_peer": bool(int(is_peer_raw or 0)),
+                "parent_session_id": str(parent_session_id or ""),
                 "turns": 0,
                 "input_tokens": 0,
                 "output_tokens": 0,
@@ -2459,6 +2538,8 @@ def query_usage(
                 "session_cwd": sess["session_cwd"],
                 "first_ts": sess["first_ts"],
                 "last_ts": sess["last_ts"],
+                "is_peer": bool(sess["is_peer"]),
+                "parent_session_id": str(sess["parent_session_id"] or ""),
                 "turns": int(sess["turns"]),
                 "cost_usd": s_cost,
                 "total_tokens": int(sess["total_tokens"]),
