@@ -971,7 +971,7 @@ describe("extensions/statuspage", () => {
     dom.window.close();
   });
 
-  it("resets auto-refresh version tracking after a daemon restart (new instance_id) and ignores late snapshots from the old instance", async () => {
+  it("resets auto-refresh version tracking after a daemon restart and ignores a delayed /repos.json from the previous daemon", async () => {
     const _require = createRequire(import.meta.url);
     const { JSDOM } = _require("jsdom") as {
       JSDOM: new (
@@ -1013,6 +1013,11 @@ describe("extensions/statuspage", () => {
       .replace("__MERGED__", "");
 
     let onAutoRefresh: ((ev: { data: string }) => void) | null = null;
+    let resolveDelayedRepos!: (val: any) => void;
+    const delayedReposPromise = new Promise<any>((resolve) => {
+      resolveDelayedRepos = resolve;
+    });
+
     const dom = new JSDOM(html, {
       url: "http://127.0.0.1:47145/",
       runScripts: "dangerously",
@@ -1029,40 +1034,20 @@ describe("extensions/statuspage", () => {
         window.fetch = async (rawUrl: string) => {
           const clean = String(rawUrl).split("?")[0];
           if (clean === "/repos.json") {
-            return {
-              ok: true,
-              status: 200,
-              json: async () => ({
-                multi: false,
-                hub: false,
-                repos: [],
-                auto_refresh: {
-                  enabled: true,
-                  interval_minutes: 10,
-                  running: false,
-                  last_run_at: "",
-                  next_run_at: "2026-12-14T12:10:00+00:00",
-                  last_error: "",
-                  instance_id: "daemon-boot-1",
-                  version: 42,
-                },
-              }),
-            };
+            return delayedReposPromise;
           }
           return { ok: false, status: 404, json: async () => ({}) };
         };
       },
     });
 
-    await new Promise((r) => setTimeout(r, 40));
+    await new Promise((r) => setTimeout(r, 20));
     const chip = dom.window.document.getElementById("auto-refresh-status");
     assert.ok(chip);
-    assert.equal(chip.textContent, "Auto: 10m");
-
     const pushSse = onAutoRefresh as ((ev: { data: string }) => void) | null;
     assert.ok(pushSse);
 
-    // Daemon restarts with a new instance_id and version 0 (auto-refresh disabled)
+    // New daemon connects over SSE first (version 0, auto-refresh disabled)
     pushSse({
       data: JSON.stringify({
         enabled: false,
@@ -1077,22 +1062,31 @@ describe("extensions/statuspage", () => {
     });
     assert.equal(chip.textContent, "Auto: off");
 
-    // Late snapshot from the retired pre-restart daemon must not overwrite the new daemon's state
-    pushSse({
-      data: JSON.stringify({
-        enabled: true,
-        interval_minutes: 10,
-        running: false,
-        last_run_at: "",
-        next_run_at: "2026-12-14T12:10:00+00:00",
-        last_error: "",
-        instance_id: "daemon-boot-1",
-        version: 43,
+    // In-flight /repos.json from the OLD pre-restart daemon resolves late:
+    // must NOT overwrite or retire the live SSE daemon
+    resolveDelayedRepos({
+      ok: true,
+      status: 200,
+      json: async () => ({
+        multi: false,
+        hub: false,
+        repos: [],
+        auto_refresh: {
+          enabled: true,
+          interval_minutes: 10,
+          running: false,
+          last_run_at: "",
+          next_run_at: "2026-12-14T12:10:00+00:00",
+          last_error: "",
+          instance_id: "daemon-boot-1",
+          version: 42,
+        },
       }),
     });
+    await new Promise((r) => setTimeout(r, 30));
     assert.equal(chip.textContent, "Auto: off");
 
-    // Subsequent update on the new daemon applies cleanly
+    // Subsequent update on the live daemon applies cleanly
     pushSse({
       data: JSON.stringify({
         enabled: true,
@@ -1106,6 +1100,21 @@ describe("extensions/statuspage", () => {
       }),
     });
     assert.equal(chip.textContent, "Auto: 5m");
+
+    // Another daemon restart (daemon-boot-3, version 0) resets version cleanly
+    pushSse({
+      data: JSON.stringify({
+        enabled: false,
+        interval_minutes: 0,
+        running: false,
+        last_run_at: "",
+        next_run_at: "",
+        last_error: "",
+        instance_id: "daemon-boot-3",
+        version: 0,
+      }),
+    });
+    assert.equal(chip.textContent, "Auto: off");
     dom.window.close();
   });
 });
