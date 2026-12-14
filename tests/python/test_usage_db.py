@@ -5,6 +5,7 @@ import json
 import logging
 import multiprocessing
 import os
+import shutil
 import sqlite3
 import stat
 import sys
@@ -1104,3 +1105,1181 @@ def test_query_usage_scopes_active_days_to_project_and_session(tmp_path: Path) -
         db_path=db_path,
     )
     assert sess_data["active_days"] == ["2026-05-10"]
+
+
+def test_default_sandboxes_dir_matches_podman_resolver(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("PI_COMS_SANDBOX_DIR", raising=False)
+    monkeypatch.setenv("PI_PEER_SANDBOX_DIR", str(tmp_path / "ignored"))
+    assert usage_db.default_sandboxes_dir() == Path.home() / ".pi" / "sandboxes"
+
+    coms_dir = tmp_path / "coms-sb"
+    monkeypatch.setenv("PI_COMS_SANDBOX_DIR", str(coms_dir))
+    assert usage_db.default_sandboxes_dir() == coms_dir
+
+
+def test_sandbox_meta_attributes_worktree_to_parent_repo(tmp_path: Path) -> None:
+    sessions_dir = tmp_path / "sessions"
+    host_proj_dir = sessions_dir / "--home-alice-git-demo--"
+    host_proj_dir.mkdir(parents=True)
+    sandboxes_dir = tmp_path / "sandboxes"
+    container_name = "pi-peer-home__alice__git-worker-1-a1b2c3d4"
+    sandbox_dir = sandboxes_dir / container_name
+    sb_sess_dir = sandbox_dir / "agent-dir" / "sessions" / "--workspace--"
+    sb_sess_dir.mkdir(parents=True)
+    db_path = tmp_path / "usage.db"
+
+    (sandbox_dir / "sandbox-meta.json").write_text(
+        json.dumps({
+            "cname": "worker-1",
+            "project": "home__alice__git__demo",
+            "sourceCwd": "/home/alice/git/demo/.worktrees/feat-1772",
+            "containerName": container_name,
+        }),
+        encoding="utf-8",
+    )
+    (host_proj_dir / "host.jsonl").write_text(
+        _session_header("host-s1", "/home/alice/git/demo", "2026-05-10T09:00:00Z")
+        + _assistant_turn(
+            ts="2026-05-10T09:01:00Z",
+            provider="anthropic",
+            model="claude-sonnet-4-5",
+            inp=100,
+            out=50,
+            cost_total=0.25,
+        ),
+        encoding="utf-8",
+    )
+    (sb_sess_dir / "peer-unnamed.jsonl").write_text(
+        _session_header("peer-s1", str(sandbox_dir / "workspace"), "2026-05-10T10:00:00Z")
+        + _assistant_turn(
+            ts="2026-05-10T10:01:00Z",
+            provider="google",
+            model="gemini-4-carbon",
+            inp=300,
+            out=100,
+            cost_total=0.75,
+        ),
+        encoding="utf-8",
+    )
+    (sb_sess_dir / "peer-named.jsonl").write_text(
+        _session_header("peer-s2", str(sandbox_dir / "workspace"), "2026-05-10T11:00:00Z")
+        + _session_info("Custom Peer Title", "2026-05-10T11:00:05Z")
+        + _assistant_turn(
+            ts="2026-05-10T11:01:00Z",
+            provider="google",
+            model="gemini-4-carbon",
+            inp=200,
+            out=50,
+            cost_total=0.50,
+        ),
+        encoding="utf-8",
+    )
+
+    data = usage_db.sync_and_query_usage(
+        period="all",
+        db_path=db_path,
+        sessions_dir=sessions_dir,
+        sandboxes_dir=sandboxes_dir,
+        coms_peers_dir=tmp_path / "empty-peers",
+        force=True,
+    )
+    assert len(data["projects"]) == 1
+    proj = data["projects"][0]
+    assert proj["project_key"] == "/home/alice/git/demo"
+    assert proj["project_name"] == "demo"
+    assert proj["sessions_count"] == 3
+    assert data["totals"]["cost_usd"] == pytest.approx(1.50)
+
+    by_id = {s["session_id"]: s for s in proj["sessions"]}
+    assert by_id["peer-s1"]["session_name"] == "peer:worker-1"
+    assert by_id["peer-s1"]["session_cwd"] == "/home/alice/git/demo/.worktrees/feat-1772"
+    assert by_id["peer-s2"]["session_name"] == "Custom Peer Title"
+
+
+def test_native_peer_sessions_receive_unified_peer_label(tmp_path: Path) -> None:
+    sessions_dir = tmp_path / "sessions"
+    wt_dir = sessions_dir / "--home-alice-git-demo-wt--"
+    wt_dir.mkdir(parents=True)
+    coms_dir = tmp_path / "coms"
+    peers_dir = coms_dir / "peers"
+    agents_dir = coms_dir / "projects" / "home__alice__git__demo" / "agents"
+    peers_dir.mkdir(parents=True)
+    agents_dir.mkdir(parents=True)
+    db_path = tmp_path / "usage.db"
+
+    # Stopped native peer recorded via piSessionId in peers/*.json
+    (peers_dir / "native-stopped@home__alice__git__demo.json").write_text(
+        json.dumps({
+            "cname": "native-stopped",
+            "project": "home__alice__git__demo",
+            "cwd": "/home/alice/git/demo/.worktrees/native-1",
+            "piSessionId": "native-sess-1",
+            "startedAt": "2026-05-10T09:00:00Z",
+            "exitedAt": "2026-05-10T09:10:00Z",
+        }),
+        encoding="utf-8",
+    )
+    # Live native peer: supervision record in peers/*.json + live pi_session_id in projects/*/agents/*.json
+    (peers_dir / "native-live@home__alice__git__demo.json").write_text(
+        json.dumps({
+            "cname": "native-live",
+            "project": "home__alice__git__demo",
+            "cwd": "/home/alice/git/demo/.worktrees/native-2",
+            "startedAt": "2026-05-10T10:00:00Z",
+        }),
+        encoding="utf-8",
+    )
+    (agents_dir / "native-live.json").write_text(
+        json.dumps({
+            "name": "native-live",
+            "pi_session_id": "native-sess-2",
+            "cwd": "/home/alice/git/demo/.worktrees/native-2",
+        }),
+        encoding="utf-8",
+    )
+    # Interactive user TUI in projects/*/agents/*.json (NO supervision record -> must NOT get peer: label)
+    (agents_dir / "main-tui.json").write_text(
+        json.dumps({
+            "name": "main-tui",
+            "pi_session_id": "tui-sess-3",
+            "cwd": "/home/alice/git/demo",
+        }),
+        encoding="utf-8",
+    )
+
+    (wt_dir / "native1.jsonl").write_text(
+        _session_header("native-sess-1", "/home/alice/git/demo/.worktrees/native-1", "2026-05-10T09:00:00Z")
+        + _assistant_turn(
+            ts="2026-05-10T09:01:00Z", provider="google", model="gemini-4-neon", inp=100, out=50, cost_total=0.35
+        ),
+        encoding="utf-8",
+    )
+    (wt_dir / "native2.jsonl").write_text(
+        _session_header("native-sess-2", "/home/alice/git/demo/.worktrees/native-2", "2026-05-10T10:00:00Z")
+        + _assistant_turn(
+            ts="2026-05-10T10:01:00Z", provider="google", model="gemini-4-neon", inp=120, out=60, cost_total=0.45
+        ),
+        encoding="utf-8",
+    )
+    (wt_dir / "tui.jsonl").write_text(
+        _session_header("tui-sess-3", "/home/alice/git/demo", "2026-05-10T11:00:00Z")
+        + _assistant_turn(
+            ts="2026-05-10T11:01:00Z", provider="anthropic", model="claude-sonnet-4-5", inp=100, out=50, cost_total=0.20
+        ),
+        encoding="utf-8",
+    )
+
+    data = usage_db.sync_and_query_usage(
+        period="all",
+        db_path=db_path,
+        sessions_dir=sessions_dir,
+        coms_peers_dir=peers_dir,
+        force=True,
+    )
+    assert len(data["projects"]) == 1
+    proj = data["projects"][0]
+    assert proj["project_key"] == "/home/alice/git/demo"
+    assert proj["project_name"] == "demo"
+    by_id = {s["session_id"]: s for s in proj["sessions"]}
+    assert by_id["native-sess-1"]["session_name"] == "peer:native-stopped"
+    assert by_id["native-sess-2"]["session_name"] == "peer:native-live"
+    assert by_id["tui-sess-3"]["session_name"] == ""
+
+
+def test_sandbox_sessions_fallback_to_coms_peers_json_for_prechange_sandboxes(tmp_path: Path) -> None:
+    real_repo = tmp_path / "bob-repo"
+    real_repo.mkdir()
+    real_slug = str(real_repo).lstrip("/").replace("/", "__")
+
+    sessions_dir = tmp_path / "sessions"
+    sessions_dir.mkdir(parents=True)
+    sandboxes_dir = tmp_path / "sandboxes"
+    peers_dir = tmp_path / "coms-peers"
+    peers_dir.mkdir(parents=True)
+    db_path = tmp_path / "usage.db"
+
+    # Sandbox A: matched by container name in peers/*.json (project slug encodes worktree of real repo)
+    sb_a = sandboxes_dir / "pi-peer-bob-repo-fix-1-1111aaaa"
+    sb_a_sess = sb_a / "agent-dir" / "sessions" / "--workspace--"
+    sb_a_sess.mkdir(parents=True)
+    (peers_dir / "fix-1@bob-repo.json").write_text(
+        json.dumps({
+            "cname": "fix-1",
+            "project": f"{real_slug}__.worktrees__fix-1",
+            "cwd": str(sb_a / "workspace"),
+            "container": sb_a.name,
+            "startedAt": "2026-05-10T08:00:00Z",
+        }),
+        encoding="utf-8",
+    )
+    (sb_a_sess / "s1.jsonl").write_text(
+        _session_header("pre-s1", str(sb_a / "workspace"), "2026-05-10T08:10:00Z")
+        + _assistant_turn(
+            ts="2026-05-10T08:11:00Z", provider="google", model="gemini-4-neon", inp=100, out=50, cost_total=0.40
+        ),
+        encoding="utf-8",
+    )
+
+    # Sandbox B: matched by sandbox workspace path; sourceCwd preferred over sandbox cwd
+    sb_b = sandboxes_dir / "pi-peer-custom-2222bbbb"
+    sb_b_sess = sb_b / "agent-dir" / "sessions" / "--workspace--"
+    sb_b_sess.mkdir(parents=True)
+    (peers_dir / "review-2@bob-repo.json").write_text(
+        json.dumps({
+            "cname": "review-2",
+            "project": "custom-alias",
+            "cwd": str(sb_b / "workspace"),
+            "sourceCwd": f"{real_repo}/.worktrees/review-2",
+            "startedAt": "2026-05-10T09:00:00Z",
+        }),
+        encoding="utf-8",
+    )
+    (sb_b_sess / "s2.jsonl").write_text(
+        _session_header("pre-s2", str(sb_b / "workspace"), "2026-05-10T09:10:00Z")
+        + _assistant_turn(
+            ts="2026-05-10T09:11:00Z", provider="google", model="gemini-4-neon", inp=100, out=50, cost_total=0.60
+        ),
+        encoding="utf-8",
+    )
+
+    data = usage_db.sync_and_query_usage(
+        period="all",
+        db_path=db_path,
+        sessions_dir=sessions_dir,
+        sandboxes_dir=sandboxes_dir,
+        coms_peers_dir=peers_dir,
+        force=True,
+    )
+    assert len(data["projects"]) == 1
+    proj = data["projects"][0]
+    assert proj["project_key"] == str(real_repo)
+    assert proj["project_name"] == "bob-repo"
+    assert data["totals"]["cost_usd"] == pytest.approx(1.00)
+    by_id = {s["session_id"]: s for s in proj["sessions"]}
+    assert by_id["pre-s1"]["session_name"] == "peer:fix-1"
+    assert by_id["pre-s2"]["session_name"] == "peer:review-2"
+
+
+def test_coms_slug_preserves_literal_double_underscore_dir(tmp_path: Path) -> None:
+    real_dir = tmp_path / "demo__tools"
+    real_dir.mkdir()
+    slug = str(real_dir).lstrip("/").replace("/", "__")
+
+    pk, pn = usage_db._project_from_coms_slug(slug)
+    assert pk == str(real_dir)
+    assert pn == "demo__tools"
+
+    missing_pk, missing_pn = usage_db._project_from_coms_slug("nonexistent__alice__demo__tools")
+    assert missing_pk == "coms:nonexistent__alice__demo__tools"
+    assert missing_pn == "nonexistent__alice__demo__tools"
+
+
+def test_default_coms_dirs_reads_global_settings_coms_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    fake_home = tmp_path / "home"
+    pi_dir = fake_home / ".pi"
+    pi_dir.mkdir(parents=True)
+    custom_coms = tmp_path / "custom-coms"
+    (pi_dir / "pi-config-settings.jsonc").write_text(
+        f'// custom coms path\n{{"coms_dir": "{custom_coms}"}}\n',
+        encoding="utf-8",
+    )
+    monkeypatch.delenv("PI_COMS_DIR", raising=False)
+    monkeypatch.setattr(Path, "home", lambda: fake_home)
+
+    dirs = usage_db.default_coms_dirs()
+    assert dirs[0] == custom_coms
+    assert fake_home / ".pi" / "coms" in dirs
+
+
+def test_sandbox_incremental_append_updates_without_double_counting(tmp_path: Path) -> None:
+    sessions_dir = tmp_path / "sessions"
+    sessions_dir.mkdir(parents=True)
+    sandboxes_dir = tmp_path / "sandboxes"
+    sandbox_dir = sandboxes_dir / "pi-peer-home__alice__app-peer-a-deadbeef"
+    sb_sess_dir = sandbox_dir / "agent-dir" / "sessions" / "--workspace--"
+    sb_sess_dir.mkdir(parents=True)
+    db_path = tmp_path / "usage.db"
+
+    (sandbox_dir / "sandbox-meta.json").write_text(
+        json.dumps({
+            "cname": "peer-a",
+            "project": "home__alice__app",
+            "sourceCwd": "/home/alice/app",
+            "containerName": sandbox_dir.name,
+        }),
+        encoding="utf-8",
+    )
+    sb_file = sb_sess_dir / "peer.jsonl"
+    sb_file.write_text(
+        _session_header("peer-1", str(sandbox_dir / "workspace"), "2026-05-10T10:00:00Z")
+        + _assistant_turn(
+            ts="2026-05-10T10:01:00Z", provider="google", model="gemini-4-carbon", inp=200, out=80, cost_total=0.30
+        ),
+        encoding="utf-8",
+    )
+
+    s1 = usage_db.sync_usage_db(
+        db_path=db_path,
+        sessions_dir=sessions_dir,
+        sandboxes_dir=sandboxes_dir,
+        coms_peers_dir=tmp_path / "no-peers",
+        force=True,
+    )
+    assert s1["files_updated"] == 1
+
+    s2 = usage_db.sync_usage_db(
+        db_path=db_path,
+        sessions_dir=sessions_dir,
+        sandboxes_dir=sandboxes_dir,
+        coms_peers_dir=tmp_path / "no-peers",
+        force=True,
+    )
+    assert s2["files_updated"] == 0
+
+    with open(sb_file, "ab") as fh:
+        fh.write(
+            _assistant_turn(
+                ts="2026-05-10T10:05:00Z",
+                provider="google",
+                model="gemini-4-carbon",
+                inp=150,
+                out=50,
+                cost_total=0.45,
+            ).encode("utf-8")
+        )
+    s3 = usage_db.sync_usage_db(
+        db_path=db_path,
+        sessions_dir=sessions_dir,
+        sandboxes_dir=sandboxes_dir,
+        coms_peers_dir=tmp_path / "no-peers",
+        force=True,
+    )
+    assert s3["files_updated"] == 1
+    res = usage_db.query_usage(period="all", db_path=db_path)
+    assert res["totals"]["turns"] == 2
+    assert res["totals"]["cost_usd"] == pytest.approx(0.75)
+
+
+def test_sandbox_rows_retained_when_sandbox_dir_deleted(tmp_path: Path) -> None:
+    sessions_dir = tmp_path / "sessions"
+    host_dir = sessions_dir / "--home-alice-app--"
+    host_dir.mkdir(parents=True)
+    sandboxes_dir = tmp_path / "sandboxes"
+    sandbox_dir = sandboxes_dir / "pi-peer-home__alice__app-peer-a-deadbeef"
+    sb_sess_dir = sandbox_dir / "agent-dir" / "sessions" / "--workspace--"
+    sb_sess_dir.mkdir(parents=True)
+    db_path = tmp_path / "usage.db"
+
+    (sandbox_dir / "sandbox-meta.json").write_text(
+        json.dumps({
+            "cname": "peer-a",
+            "project": "home__alice__app",
+            "sourceCwd": "/home/alice/app",
+            "containerName": sandbox_dir.name,
+        }),
+        encoding="utf-8",
+    )
+    host_file = host_dir / "host.jsonl"
+    host_file.write_text(
+        _session_header("host-1", "/home/alice/app", "2026-05-10T09:00:00Z")
+        + _assistant_turn(
+            ts="2026-05-10T09:01:00Z", provider="openai", model="gpt-5", inp=100, out=50, cost_total=0.20
+        ),
+        encoding="utf-8",
+    )
+    (sb_sess_dir / "peer.jsonl").write_text(
+        _session_header("peer-1", str(sandbox_dir / "workspace"), "2026-05-10T10:00:00Z")
+        + _assistant_turn(
+            ts="2026-05-10T10:01:00Z", provider="google", model="gemini-4-carbon", inp=200, out=80, cost_total=0.30
+        ),
+        encoding="utf-8",
+    )
+    usage_db.sync_usage_db(
+        db_path=db_path,
+        sessions_dir=sessions_dir,
+        sandboxes_dir=sandboxes_dir,
+        coms_peers_dir=tmp_path / "no-peers",
+        force=True,
+    )
+
+    shutil.rmtree(sandbox_dir)
+    host_file.unlink()
+    stats = usage_db.sync_usage_db(
+        db_path=db_path,
+        sessions_dir=sessions_dir,
+        sandboxes_dir=sandboxes_dir,
+        coms_peers_dir=tmp_path / "no-peers",
+        force=True,
+    )
+    assert stats["files_pruned"] == 1
+    assert stats["files_indexed"] == 1
+    after = usage_db.query_usage(period="all", db_path=db_path)
+    assert after["totals"]["cost_usd"] == pytest.approx(0.30)
+    assert after["projects"][0]["project_key"] == "/home/alice/app"
+    assert after["projects"][0]["sessions"][0]["session_name"] == "peer:peer-a"
+
+
+def test_host_profile_switch_prunes_old_host_rows_without_pruning_sandboxes(tmp_path: Path) -> None:
+    profile_a = tmp_path / "profile-a" / "sessions"
+    (profile_a / "--repo-a--").mkdir(parents=True)
+    profile_b = tmp_path / "profile-b" / "sessions"
+    (profile_b / "--repo-b--").mkdir(parents=True)
+    sandboxes_dir = tmp_path / "sandboxes"
+    sb_dir = sandboxes_dir / "pi-peer-repo-a-w1-11112222"
+    sb_sess = sb_dir / "agent-dir" / "sessions" / "--workspace--"
+    sb_sess.mkdir(parents=True)
+    db_path = tmp_path / "usage.db"
+
+    (sb_dir / "sandbox-meta.json").write_text(
+        json.dumps({"cname": "w1", "project": "repo-a", "sourceCwd": "/work/repo-a", "containerName": sb_dir.name}),
+        encoding="utf-8",
+    )
+    (profile_a / "--repo-a--" / "a.jsonl").write_text(
+        _session_header("a1", "/work/repo-a", "2026-05-10T09:00:00Z")
+        + _assistant_turn(
+            ts="2026-05-10T09:01:00Z", provider="openai", model="gpt-5", inp=100, out=50, cost_total=0.25
+        ),
+        encoding="utf-8",
+    )
+    (sb_sess / "p1.jsonl").write_text(
+        _session_header("p1", str(sb_dir / "workspace"), "2026-05-10T09:05:00Z")
+        + _assistant_turn(
+            ts="2026-05-10T09:06:00Z", provider="google", model="gemini-4-carbon", inp=100, out=50, cost_total=0.50
+        ),
+        encoding="utf-8",
+    )
+    (profile_b / "--repo-b--" / "b.jsonl").write_text(
+        _session_header("b1", "/work/repo-b", "2026-05-10T10:00:00Z")
+        + _assistant_turn(
+            ts="2026-05-10T10:01:00Z", provider="openai", model="gpt-5", inp=100, out=50, cost_total=0.40
+        ),
+        encoding="utf-8",
+    )
+
+    usage_db.sync_usage_db(
+        db_path=db_path,
+        sessions_dir=profile_a,
+        sandboxes_dir=sandboxes_dir,
+        coms_peers_dir=tmp_path / "empty-peers",
+        force=True,
+    )
+    shutil.rmtree(sb_dir)
+    stats = usage_db.sync_usage_db(
+        db_path=db_path,
+        sessions_dir=profile_b,
+        sandboxes_dir=sandboxes_dir,
+        coms_peers_dir=tmp_path / "empty-peers",
+        force=True,
+    )
+    # Old host profile-a row is pruned, while historical sandbox row is preserved.
+    assert stats["files_pruned"] == 1
+    res = usage_db.query_usage(period="all", db_path=db_path)
+    assert res["totals"]["cost_usd"] == pytest.approx(0.90)
+    assert {p["project_key"] for p in res["projects"]} == {"/work/repo-a", "/work/repo-b"}
+
+
+def test_sandbox_reclone_preserves_earlier_session_provenance(tmp_path: Path) -> None:
+    sessions_dir = tmp_path / "sessions"
+    sessions_dir.mkdir(parents=True)
+    sandboxes_dir = tmp_path / "sandboxes"
+    sb_dir = sandboxes_dir / "pi-peer-shared-w1-aaaabbbb"
+    sb_sess = sb_dir / "agent-dir" / "sessions" / "--workspace--"
+    sb_sess.mkdir(parents=True)
+    db_path = tmp_path / "usage.db"
+
+    meta_file = sb_dir / "sandbox-meta.json"
+    meta_file.write_text(
+        json.dumps({"cname": "w1", "project": "shared", "sourceCwd": "/work/repo-a", "containerName": sb_dir.name}),
+        encoding="utf-8",
+    )
+    (sb_sess / "s1.jsonl").write_text(
+        _session_header("s1", str(sb_dir / "workspace"), "2026-05-10T09:00:00Z")
+        + _assistant_turn(
+            ts="2026-05-10T09:01:00Z", provider="google", model="gemini-4-carbon", inp=100, out=50, cost_total=0.30
+        ),
+        encoding="utf-8",
+    )
+    usage_db.sync_usage_db(
+        db_path=db_path,
+        sessions_dir=sessions_dir,
+        sandboxes_dir=sandboxes_dir,
+        coms_peers_dir=tmp_path / "empty-peers",
+        force=True,
+    )
+
+    # Re-clone same sandbox dir against repo-b and add a second session
+    meta_file.write_text(
+        json.dumps({"cname": "w1", "project": "shared", "sourceCwd": "/work/repo-b", "containerName": sb_dir.name}),
+        encoding="utf-8",
+    )
+    (sb_sess / "s2.jsonl").write_text(
+        _session_header("s2", str(sb_dir / "workspace"), "2026-05-10T10:00:00Z")
+        + _assistant_turn(
+            ts="2026-05-10T10:01:00Z", provider="google", model="gemini-4-carbon", inp=100, out=50, cost_total=0.70
+        ),
+        encoding="utf-8",
+    )
+    res = usage_db.sync_and_query_usage(
+        period="all",
+        db_path=db_path,
+        sessions_dir=sessions_dir,
+        sandboxes_dir=sandboxes_dir,
+        coms_peers_dir=tmp_path / "empty-peers",
+        force=True,
+    )
+    by_proj = {p["project_key"]: p["cost_usd"] for p in res["projects"]}
+    assert by_proj["/work/repo-a"] == pytest.approx(0.30)
+    assert by_proj["/work/repo-b"] == pytest.approx(0.70)
+
+
+def test_explicit_sessions_dir_remains_hermetic(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    isolated_sess = tmp_path / "isolated-sessions" / "--home-alice-iso--"
+    isolated_sess.mkdir(parents=True)
+    sandboxes_dir = tmp_path / "sandboxes"
+    sb_dir = sandboxes_dir / "pi-peer-home__alice__main-sb1-12345678"
+    sb_sess_dir = sb_dir / "agent-dir" / "sessions" / "--workspace--"
+    sb_sess_dir.mkdir(parents=True)
+    (sb_dir / "sandbox-meta.json").write_text(
+        json.dumps({
+            "cname": "sb1",
+            "project": "home__alice__main",
+            "sourceCwd": "/home/alice/main",
+            "containerName": sb_dir.name,
+        }),
+        encoding="utf-8",
+    )
+    (sb_sess_dir / "sb.jsonl").write_text(
+        _session_header("sb-s1", str(sb_dir / "workspace"), "2026-05-10T10:00:00Z")
+        + _assistant_turn(
+            ts="2026-05-10T10:01:00Z", provider="google", model="gemini-4-carbon", inp=100, out=50, cost_total=0.80
+        ),
+        encoding="utf-8",
+    )
+    (isolated_sess / "iso.jsonl").write_text(
+        _session_header("iso-s1", "/home/alice/iso", "2026-05-10T10:00:00Z")
+        + _assistant_turn(
+            ts="2026-05-10T10:01:00Z", provider="openai", model="gpt-5", inp=100, out=50, cost_total=0.10
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("PI_COMS_SANDBOX_DIR", str(sandboxes_dir))
+    monkeypatch.setenv("PI_COMS_DIR", str(tmp_path / "empty-coms"))
+
+    iso_res = usage_db.sync_and_query_usage(
+        period="all", db_path=tmp_path / "iso.db", sessions_dir=tmp_path / "isolated-sessions", force=True
+    )
+    assert iso_res["totals"]["sessions"] == 1
+    assert iso_res["totals"]["cost_usd"] == pytest.approx(0.10)
+    assert [p["project_key"] for p in iso_res["projects"]] == ["/home/alice/iso"]
+
+
+def test_default_sessions_dir_automatically_scans_sandboxes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    agent_dir = tmp_path / "agent"
+    (agent_dir / "sessions").mkdir(parents=True)
+    sandboxes_dir = tmp_path / "sandboxes"
+    sb_dir = sandboxes_dir / "pi-peer-home__alice__main-sb1-12345678"
+    sb_sess_dir = sb_dir / "agent-dir" / "sessions" / "--workspace--"
+    sb_sess_dir.mkdir(parents=True)
+    (sb_dir / "sandbox-meta.json").write_text(
+        json.dumps({
+            "cname": "sb1",
+            "project": "home__alice__main",
+            "sourceCwd": "/home/alice/main",
+            "containerName": sb_dir.name,
+        }),
+        encoding="utf-8",
+    )
+    (sb_sess_dir / "sb.jsonl").write_text(
+        _session_header("sb-s1", str(sb_dir / "workspace"), "2026-05-10T10:00:00Z")
+        + _assistant_turn(
+            ts="2026-05-10T10:01:00Z", provider="google", model="gemini-4-carbon", inp=100, out=50, cost_total=0.80
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("PI_CODING_AGENT_DIR", str(agent_dir))
+    monkeypatch.setenv("PI_COMS_SANDBOX_DIR", str(sandboxes_dir))
+    monkeypatch.setenv("PI_COMS_DIR", str(tmp_path / "empty-coms"))
+
+    def_res = usage_db.sync_and_query_usage(period="all", db_path=tmp_path / "default.db", force=True)
+    assert def_res["totals"]["sessions"] == 1
+    assert def_res["totals"]["cost_usd"] == pytest.approx(0.80)
+    assert def_res["projects"][0]["project_key"] == "/home/alice/main"
+    assert def_res["projects"][0]["sessions"][0]["session_name"] == "peer:sb1"
+
+
+def test_sandbox_meta_ignores_symlink(tmp_path: Path) -> None:
+    sessions_dir = tmp_path / "sessions"
+    sessions_dir.mkdir(parents=True)
+    sandboxes_dir = tmp_path / "sandboxes"
+    secret_file = tmp_path / "secret.json"
+    secret_file.write_text(json.dumps({"cname": "leaked", "sourceCwd": "/etc/secret"}), encoding="utf-8")
+
+    sb_sym = sandboxes_dir / "pi-peer-sym-11111111"
+    (sb_sym / "agent-dir" / "sessions" / "--workspace--").mkdir(parents=True)
+    (sb_sym / "sandbox-meta.json").symlink_to(secret_file)
+    (sb_sym / "agent-dir" / "sessions" / "--workspace--" / "s1.jsonl").write_text(
+        _session_header("sym-s1", str(sb_sym / "workspace"), "2026-05-10T10:00:00Z")
+        + _assistant_turn(ts="2026-05-10T10:01:00Z", provider="openai", model="gpt-5", inp=50, out=25, cost_total=0.10),
+        encoding="utf-8",
+    )
+
+    res = usage_db.sync_and_query_usage(
+        period="all",
+        db_path=tmp_path / "usage.db",
+        sessions_dir=sessions_dir,
+        sandboxes_dir=sandboxes_dir,
+        coms_peers_dir=tmp_path / "empty-peers",
+        force=True,
+    )
+    assert [p["project_key"] for p in res["projects"]] == [f"sandbox:{sb_sym.name}"]
+
+
+def test_sandbox_meta_ignores_fifo(tmp_path: Path) -> None:
+    sessions_dir = tmp_path / "sessions"
+    sessions_dir.mkdir(parents=True)
+    sandboxes_dir = tmp_path / "sandboxes"
+    sb_fifo = sandboxes_dir / "pi-peer-fifo-22222222"
+    (sb_fifo / "agent-dir" / "sessions" / "--workspace--").mkdir(parents=True)
+    os.mkfifo(sb_fifo / "sandbox-meta.json")
+    (sb_fifo / "agent-dir" / "sessions" / "--workspace--" / "s2.jsonl").write_text(
+        _session_header("fifo-s2", str(sb_fifo / "workspace"), "2026-05-10T10:00:00Z")
+        + _assistant_turn(ts="2026-05-10T10:01:00Z", provider="openai", model="gpt-5", inp=50, out=25, cost_total=0.15),
+        encoding="utf-8",
+    )
+
+    res = usage_db.sync_and_query_usage(
+        period="all",
+        db_path=tmp_path / "usage.db",
+        sessions_dir=sessions_dir,
+        sandboxes_dir=sandboxes_dir,
+        coms_peers_dir=tmp_path / "empty-peers",
+        force=True,
+    )
+    assert [p["project_key"] for p in res["projects"]] == [f"sandbox:{sb_fifo.name}"]
+
+
+def test_confined_open_rejects_symlink_escape_in_sandbox(tmp_path: Path) -> None:
+    outside = tmp_path / "outside.jsonl"
+    outside.write_text(
+        _session_header("secret", "/etc/secret", "2026-05-10T10:00:00Z")
+        + _assistant_turn(ts="2026-05-10T10:01:00Z", provider="openai", model="gpt-5", inp=99, out=1, cost_total=9.99),
+        encoding="utf-8",
+    )
+    sandboxes_dir = tmp_path / "sandboxes"
+    sb_dir = sandboxes_dir / "pi-peer-escape-33333333"
+    sess_sub = sb_dir / "agent-dir" / "sessions" / "--workspace--"
+    sess_sub.mkdir(parents=True)
+    (sess_sub / "link.jsonl").symlink_to(outside)
+
+    assert (
+        usage_db._open_confined_regular_file(
+            sandboxes_dir, (sb_dir.name, "agent-dir", "sessions", "--workspace--", "link.jsonl")
+        )
+        is None
+    )
+
+
+def test_confined_open_rejects_fifo_in_sandbox(tmp_path: Path) -> None:
+    sandboxes_dir = tmp_path / "sandboxes"
+    sb_dir = sandboxes_dir / "pi-peer-fifo-33333333"
+    sess_sub = sb_dir / "agent-dir" / "sessions" / "--workspace--"
+    sess_sub.mkdir(parents=True)
+    os.mkfifo(sess_sub / "pipe.jsonl")
+
+    assert (
+        usage_db._open_confined_regular_file(
+            sandboxes_dir, (sb_dir.name, "agent-dir", "sessions", "--workspace--", "pipe.jsonl")
+        )
+        is None
+    )
+
+
+def test_invalid_peer_numeric_totals_do_not_break_usage_reports(tmp_path: Path) -> None:
+    sessions_dir = tmp_path / "sessions"
+    host_dir = sessions_dir / "--home-alice-good--"
+    host_dir.mkdir(parents=True)
+    sandboxes_dir = tmp_path / "sandboxes"
+    sb_dir = sandboxes_dir / "pi-peer-bad-nums-44444444"
+    sb_sess = sb_dir / "agent-dir" / "sessions" / "--workspace--"
+    sb_sess.mkdir(parents=True)
+    db_path = tmp_path / "usage.db"
+
+    (host_dir / "good.jsonl").write_text(
+        _session_header("good-1", "/home/alice/good", "2026-05-10T09:00:00Z")
+        + _assistant_turn(
+            ts="2026-05-10T09:01:00Z", provider="openai", model="gpt-5", inp=100, out=50, cost_total=0.25
+        ),
+        encoding="utf-8",
+    )
+    # Peer transcript with >64-bit integer tokens and Infinity cost
+    bad_line = (
+        '{"type":"message","id":"m-bad","timestamp":"2026-05-10T10:01:00Z","message":{'
+        '"role":"assistant","provider":"google","model":"gemini-4-carbon","content":[],'
+        '"usage":{"input":99999999999999999999999999,"output":50,"totalTokens":99999999999999999999999999,'
+        '"cost":{"total":1e309}}}}\n'
+    )
+    (sb_sess / "bad.jsonl").write_text(
+        _session_header("bad-1", str(sb_dir / "workspace"), "2026-05-10T10:00:00Z") + bad_line,
+        encoding="utf-8",
+    )
+
+    res = usage_db.sync_and_query_usage(
+        period="all",
+        db_path=db_path,
+        sessions_dir=sessions_dir,
+        sandboxes_dir=sandboxes_dir,
+        coms_peers_dir=tmp_path / "empty-peers",
+        force=True,
+    )
+    # Valid host session survives and JSON serialization is strictly finite (allow_nan=False).
+    serialized = json.dumps(res, allow_nan=False)
+    assert serialized
+    assert res["totals"]["cost_usd"] == pytest.approx(0.25)
+
+
+def test_oversized_peer_jsonl_line_is_skipped(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(usage_db, "_MAX_LINE_BYTES", 2048)
+    sessions_dir = tmp_path / "sessions"
+    sessions_dir.mkdir(parents=True)
+    sandboxes_dir = tmp_path / "sandboxes"
+    sb_dir = sandboxes_dir / "pi-peer-dos-55555555"
+    sb_sess = sb_dir / "agent-dir" / "sessions" / "--workspace--"
+    sb_sess.mkdir(parents=True)
+    db_path = tmp_path / "usage.db"
+
+    oversized_line = '{"type":"message","usage":{"pad":"' + ("x" * 4096) + '"}}\n'
+    (sb_sess / "dos.jsonl").write_text(
+        _session_header("dos-1", str(sb_dir / "workspace"), "2026-05-10T10:00:00Z")
+        + oversized_line
+        + _assistant_turn(
+            ts="2026-05-10T10:02:00Z", provider="google", model="gemini-4-carbon", inp=100, out=50, cost_total=0.35
+        ),
+        encoding="utf-8",
+    )
+
+    res = usage_db.sync_and_query_usage(
+        period="all",
+        db_path=db_path,
+        sessions_dir=sessions_dir,
+        sandboxes_dir=sandboxes_dir,
+        coms_peers_dir=tmp_path / "empty-peers",
+        force=True,
+    )
+    assert res["totals"]["cost_usd"] == pytest.approx(0.35)
+
+
+def test_deeply_nested_peer_json_is_isolated(tmp_path: Path) -> None:
+    sessions_dir = tmp_path / "sessions"
+    host_dir = sessions_dir / "--home-alice-good--"
+    host_dir.mkdir(parents=True)
+    sandboxes_dir = tmp_path / "sandboxes"
+    sb_dir = sandboxes_dir / "pi-peer-nest-66666666"
+    sb_sess = sb_dir / "agent-dir" / "sessions" / "--workspace--"
+    sb_sess.mkdir(parents=True)
+    db_path = tmp_path / "usage.db"
+
+    (host_dir / "good.jsonl").write_text(
+        _session_header("good-1", "/home/alice/good", "2026-05-10T09:00:00Z")
+        + _assistant_turn(
+            ts="2026-05-10T09:01:00Z", provider="openai", model="gpt-5", inp=100, out=50, cost_total=0.25
+        ),
+        encoding="utf-8",
+    )
+    deeply_nested = ('{"a":' * 1500) + '"usage"' + ("}" * 1500) + "\n"
+    (sb_sess / "nest.jsonl").write_text(
+        _session_header("nest-1", str(sb_dir / "workspace"), "2026-05-10T10:00:00Z")
+        + deeply_nested
+        + _assistant_turn(
+            ts="2026-05-10T10:02:00Z", provider="google", model="gemini-4-carbon", inp=100, out=50, cost_total=0.35
+        ),
+        encoding="utf-8",
+    )
+
+    res = usage_db.sync_and_query_usage(
+        period="all",
+        db_path=db_path,
+        sessions_dir=sessions_dir,
+        sandboxes_dir=sandboxes_dir,
+        coms_peers_dir=tmp_path / "empty-peers",
+        force=True,
+    )
+    assert res["totals"]["cost_usd"] == pytest.approx(0.60)
+
+
+def test_peer_sessions_record_kind_peer_while_keeping_subagent_separate(tmp_path: Path) -> None:
+    sessions_dir = tmp_path / "sessions"
+    host_dir = sessions_dir / "--home-alice-demo--"
+    host_dir.mkdir(parents=True)
+    sandboxes_dir = tmp_path / "sandboxes"
+    sb_dir = sandboxes_dir / "pi-peer-home__alice__demo-pod-1-aabbccdd"
+    sb_sess = sb_dir / "agent-dir" / "sessions" / "--workspace--"
+    sb_sess.mkdir(parents=True)
+    peers_dir = tmp_path / "coms" / "peers"
+    peers_dir.mkdir(parents=True)
+    db_path = tmp_path / "usage.db"
+
+    (sb_dir / "sandbox-meta.json").write_text(
+        json.dumps({
+            "cname": "pod-1",
+            "project": "home__alice__demo",
+            "sourceCwd": "/home/alice/demo",
+            "containerName": sb_dir.name,
+        }),
+        encoding="utf-8",
+    )
+    (peers_dir / "nat-1@home__alice__demo.json").write_text(
+        json.dumps({
+            "cname": "nat-1",
+            "project": "home__alice__demo",
+            "cwd": "/home/alice/demo",
+            "piSessionId": "nat-s1",
+            "startedAt": "2026-05-10T09:00:00Z",
+        }),
+        encoding="utf-8",
+    )
+
+    subagent_usage = (
+        json.dumps({
+            "type": "usage",
+            "id": "u-sub",
+            "timestamp": "2026-05-10T10:02:00Z",
+            "provider": "anthropic",
+            "model": "claude-haiku-4-5",
+            "kind": "subagent",
+            "usage": {"input": 50, "output": 20, "totalTokens": 70, "cost": {"total": 0.15}},
+        })
+        + "\n"
+    )
+
+    # Interactive main TUI session -> kind="assistant"
+    (host_dir / "tui.jsonl").write_text(
+        _session_header("tui-s1", "/home/alice/demo", "2026-05-10T08:00:00Z")
+        + _assistant_turn(
+            ts="2026-05-10T08:01:00Z", provider="anthropic", model="claude-sonnet-4-5", inp=100, out=50, cost_total=0.20
+        ),
+        encoding="utf-8",
+    )
+    # Native peer session -> primary turn kind="peer", explicit subagent stays kind="subagent"
+    (host_dir / "native-peer.jsonl").write_text(
+        _session_header("nat-s1", "/home/alice/demo", "2026-05-10T09:00:00Z")
+        + _assistant_turn(
+            ts="2026-05-10T09:01:00Z", provider="google", model="gemini-4-neon", inp=100, out=50, cost_total=0.30
+        )
+        + subagent_usage,
+        encoding="utf-8",
+    )
+    # Podman sandbox peer session -> primary turn kind="peer", explicit subagent stays kind="subagent"
+    (sb_sess / "podman-peer.jsonl").write_text(
+        _session_header("pod-s1", str(sb_dir / "workspace"), "2026-05-10T10:00:00Z")
+        + _assistant_turn(
+            ts="2026-05-10T10:01:00Z", provider="google", model="gemini-4-carbon", inp=200, out=80, cost_total=0.50
+        )
+        + subagent_usage,
+        encoding="utf-8",
+    )
+
+    res = usage_db.sync_and_query_usage(
+        period="all",
+        db_path=db_path,
+        sessions_dir=sessions_dir,
+        sandboxes_dir=sandboxes_dir,
+        coms_peers_dir=peers_dir,
+        force=True,
+    )
+    kinds_by_name = {k["kind"]: k for k in res["kinds"]}
+    assert set(kinds_by_name.keys()) == {"peer", "subagent", "assistant"}
+    assert kinds_by_name["peer"]["cost_usd"] == pytest.approx(0.80)
+    assert kinds_by_name["peer"]["turns"] == 2
+    assert kinds_by_name["subagent"]["cost_usd"] == pytest.approx(0.30)
+    assert kinds_by_name["subagent"]["turns"] == 2
+    assert kinds_by_name["assistant"]["cost_usd"] == pytest.approx(0.20)
+    assert kinds_by_name["assistant"]["turns"] == 1
+
+
+def test_previously_indexed_peer_migrates_from_assistant_to_peer_kind(tmp_path: Path) -> None:
+    sessions_dir = tmp_path / "sessions"
+    host_dir = sessions_dir / "--home-alice-demo--"
+    host_dir.mkdir(parents=True)
+    peers_dir = tmp_path / "coms" / "peers"
+    peers_dir.mkdir(parents=True)
+    db_path = tmp_path / "usage.db"
+
+    (host_dir / "peer.jsonl").write_text(
+        _session_header("late-peer-1", "/home/alice/demo", "2026-05-10T09:00:00Z")
+        + _assistant_turn(
+            ts="2026-05-10T09:01:00Z", provider="google", model="gemini-4-neon", inp=100, out=50, cost_total=0.40
+        ),
+        encoding="utf-8",
+    )
+
+    # First sync before peers/*.json records piSessionId -> indexed as assistant
+    before = usage_db.sync_and_query_usage(
+        period="all", db_path=db_path, sessions_dir=sessions_dir, coms_peers_dir=peers_dir, force=True
+    )
+    assert [k["kind"] for k in before["kinds"]] == ["assistant"]
+
+    # Later peers/*.json publishes piSessionId (without modifying the JSONL file)
+    peer_record = peers_dir / "late@home__alice__demo.json"
+    peer_record.write_text(
+        json.dumps({
+            "cname": "late",
+            "project": "home__alice__demo",
+            "cwd": "/home/alice/demo",
+            "piSessionId": "late-peer-1",
+            "startedAt": "2026-05-10T09:00:00Z",
+        }),
+        encoding="utf-8",
+    )
+    migrated = usage_db.sync_and_query_usage(
+        period="all", db_path=db_path, sessions_dir=sessions_dir, coms_peers_dir=peers_dir, force=True
+    )
+    assert [k["kind"] for k in migrated["kinds"]] == ["peer"]
+    assert migrated["kinds"][0]["cost_usd"] == pytest.approx(0.40)
+    assert migrated["projects"][0]["sessions"][0]["session_name"] == "peer:late"
+
+    # Even after peers/*.json is cleaned up, is_peer persists monotonically
+    peer_record.unlink()
+    after_cleanup = usage_db.sync_and_query_usage(
+        period="all", db_path=db_path, sessions_dir=sessions_dir, coms_peers_dir=peers_dir, force=True
+    )
+    assert [k["kind"] for k in after_cleanup["kinds"]] == ["peer"]
+    assert after_cleanup["kinds"][0]["cost_usd"] == pytest.approx(0.40)
+
+
+def test_huge_numeric_timestamp_does_not_abort_usage_sync(tmp_path: Path) -> None:
+    sessions_dir = tmp_path / "sessions"
+    host_dir = sessions_dir / "--home-alice-good--"
+    host_dir.mkdir(parents=True)
+    sandboxes_dir = tmp_path / "sandboxes"
+    sb_dir = sandboxes_dir / "pi-peer-bad-ts-77777777"
+    sb_sess = sb_dir / "agent-dir" / "sessions" / "--workspace--"
+    sb_sess.mkdir(parents=True)
+    db_path = tmp_path / "usage.db"
+
+    (host_dir / "good.jsonl").write_text(
+        _session_header("good-1", "/home/alice/good", "2026-05-10T09:00:00Z")
+        + _assistant_turn(
+            ts="2026-05-10T09:01:00Z", provider="openai", model="gpt-5", inp=100, out=50, cost_total=0.25
+        ),
+        encoding="utf-8",
+    )
+    huge_ts = 10**400
+    (sb_sess / "huge-ts.jsonl").write_text(
+        f'{{"type":"session","version":3,"id":"ts-1","timestamp":{huge_ts},"cwd":"/workspace"}}\n'
+        + _assistant_turn(
+            ts="2026-05-10T10:01:00Z", provider="google", model="gemini-4-carbon", inp=100, out=50, cost_total=0.30
+        ),
+        encoding="utf-8",
+    )
+
+    res = usage_db.sync_and_query_usage(
+        period="all",
+        db_path=db_path,
+        sessions_dir=sessions_dir,
+        sandboxes_dir=sandboxes_dir,
+        coms_peers_dir=tmp_path / "empty-peers",
+        force=True,
+    )
+    assert res["totals"]["cost_usd"] == pytest.approx(0.55)
+
+
+def test_unterminated_oversized_peer_record_respects_sync_budget(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(usage_db, "_MAX_LINE_BYTES", 512)
+    monkeypatch.setattr(usage_db, "_MAX_SANDBOX_SYNC_BYTES", 2048)
+    sessions_dir = tmp_path / "sessions"
+    sessions_dir.mkdir(parents=True)
+    sandboxes_dir = tmp_path / "sandboxes"
+    sb_dir = sandboxes_dir / "pi-peer-huge-unterm-88888888"
+    sb_sess = sb_dir / "agent-dir" / "sessions" / "--workspace--"
+    sb_sess.mkdir(parents=True)
+    db_path = tmp_path / "usage.db"
+
+    huge_file = sb_sess / "unterm.jsonl"
+    huge_file.write_bytes(b'{"type":"message","usage":"' + (b"x" * 10000))
+
+    usage_db.sync_usage_db(
+        db_path=db_path,
+        sessions_dir=sessions_dir,
+        sandboxes_dir=sandboxes_dir,
+        coms_peers_dir=tmp_path / "empty-peers",
+        force=True,
+    )
+    conn = sqlite3.connect(str(db_path))
+    try:
+        row = conn.execute("SELECT byte_offset, size FROM indexed_files WHERE path = ?", (str(huge_file),)).fetchone()
+    finally:
+        conn.close()
+    assert row is not None
+    # Advanced past budget-bounded chunk rather than re-reading from offset 0 or draining all 10000 bytes.
+    assert 0 < int(row[0]) <= 2048
+    assert int(row[1]) == int(row[0])
+
+
+def test_multiday_large_buckets_do_not_overflow_query_sum(tmp_path: Path) -> None:
+    db_path = tmp_path / "usage.db"
+    conn = usage_db._connect(db_path, readonly=False)
+    try:
+        conn.execute(
+            """
+            INSERT INTO indexed_files (
+                path, inode, mtime_ns, size, byte_offset, prefix_hash,
+                project_key, project_name, session_id, session_cwd,
+                session_name, first_ts, last_ts, source_kind, is_peer
+            ) VALUES (
+                '/sb/p.jsonl', 1, 1, 100, 100, '', '/work/demo', 'demo',
+                'p1', '/work/demo', 'peer:p1', '2026-05-10T00:00:00Z',
+                '2026-05-11T00:00:00Z', 'sandbox', 1
+            )
+            """
+        )
+        # Insert two daily buckets each at SQLite's max int64 to verify TOTAL() never overflows on read
+        max_i64 = (1 << 63) - 1
+        conn.executemany(
+            """
+            INSERT INTO usage_buckets VALUES (?, ?, 'google', 'gemini-4-carbon', 'peer', 1, ?, 0, 0, 0, 0, ?, 1.0)
+            """,
+            [("/sb/p.jsonl", "2026-05-10", max_i64, max_i64), ("/sb/p.jsonl", "2026-05-11", max_i64, max_i64)],
+        )
+    finally:
+        conn.close()
+
+    res = usage_db.query_usage(period="all", db_path=db_path)
+    assert res["totals"]["turns"] == 2
+    assert res["totals"]["input_tokens"] > max_i64
+
+
+def test_confined_open_supports_non_dirfd_platform_fallback(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    sessions_dir = tmp_path / "sessions"
+    proj_dir = sessions_dir / "--home-win-repo--"
+    proj_dir.mkdir(parents=True)
+    target = proj_dir / "s1.jsonl"
+    target.write_text(_session_header("win-1", "/home/win/repo", "2026-05-10T09:00:00Z"), encoding="utf-8")
+
+    monkeypatch.setattr(os, "supports_dir_fd", set())
+    opened = usage_db._open_confined_regular_file(sessions_dir, ("--home-win-repo--", "s1.jsonl"))
+    assert opened is not None
+    fd, st = opened
+    os.close(fd)
+    assert stat.S_ISREG(st.st_mode)
+
+
+def test_sandbox_budget_cutoff_mid_record_resumes_on_next_sync(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    sessions_dir = tmp_path / "sessions"
+    sessions_dir.mkdir(parents=True)
+    sandboxes_dir = tmp_path / "sandboxes"
+    sb_dir = sandboxes_dir / "pi-peer-budget-mid-99999999"
+    sb_sess = sb_dir / "agent-dir" / "sessions" / "--workspace--"
+    sb_sess.mkdir(parents=True)
+    db_path = tmp_path / "usage.db"
+
+    header = _session_header("mid-1", str(sb_dir / "workspace"), "2026-05-10T10:00:00Z")
+    turn1 = _assistant_turn(
+        ts="2026-05-10T10:01:00Z", provider="google", model="gemini-4-carbon", inp=100, out=50, cost_total=0.25
+    )
+    turn2 = _assistant_turn(
+        ts="2026-05-10T10:02:00Z", provider="google", model="gemini-4-carbon", inp=200, out=80, cost_total=0.50
+    )
+    (sb_sess / "mid.jsonl").write_text(header + turn1 + turn2, encoding="utf-8")
+
+    # Set budget to cut off right inside turn2 (after header + turn1, before end of turn2)
+    cutoff_budget = len((header + turn1).encode("utf-8")) + 20
+    monkeypatch.setattr(usage_db, "_MAX_SANDBOX_SYNC_BYTES", cutoff_budget)
+
+    first = usage_db.sync_and_query_usage(
+        period="all",
+        db_path=db_path,
+        sessions_dir=sessions_dir,
+        sandboxes_dir=sandboxes_dir,
+        coms_peers_dir=tmp_path / "empty-peers",
+        force=True,
+    )
+    assert first["totals"]["turns"] == 1
+    assert first["totals"]["cost_usd"] == pytest.approx(0.25)
+
+    # Without modifying the completed file on disk, the next sync must resume and capture turn2
+    second = usage_db.sync_and_query_usage(
+        period="all",
+        db_path=db_path,
+        sessions_dir=sessions_dir,
+        sandboxes_dir=sandboxes_dir,
+        coms_peers_dir=tmp_path / "empty-peers",
+        force=True,
+    )
+    assert second["totals"]["turns"] == 2
+    assert second["totals"]["cost_usd"] == pytest.approx(0.75)
+
+    # Once fully indexed, a third sync performs 0 updates
+    third_stats = usage_db.sync_usage_db(
+        db_path=db_path,
+        sessions_dir=sessions_dir,
+        sandboxes_dir=sandboxes_dir,
+        coms_peers_dir=tmp_path / "empty-peers",
+        force=True,
+    )
+    assert third_stats["files_updated"] == 0
+
+
+def test_resumed_oversized_record_tail_is_not_parsed_as_usage(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(usage_db, "_MAX_LINE_BYTES", 512)
+    monkeypatch.setattr(usage_db, "_MAX_SANDBOX_SYNC_BYTES", 1024)
+    sessions_dir = tmp_path / "sessions"
+    sessions_dir.mkdir(parents=True)
+    sandboxes_dir = tmp_path / "sandboxes"
+    sb_dir = sandboxes_dir / "pi-peer-tail-frag-12121212"
+    sb_sess = sb_dir / "agent-dir" / "sessions" / "--workspace--"
+    sb_sess.mkdir(parents=True)
+    db_path = tmp_path / "usage.db"
+
+    header = _session_header("frag-1", str(sb_dir / "workspace"), "2026-05-10T10:00:00Z")
+    # Place forged_tail starting at the EXACT 1024-byte resume boundary so sync 2 resumes directly on `{`.
+    forged_tail = _assistant_turn(
+        ts="2026-05-10T10:01:00Z", provider="google", model="gemini-4-carbon", inp=999, out=999, cost_total=99.0
+    )
+    prefix = '{"pad":"'
+    pad_len = 1024 - len(header.encode("utf-8")) - len(prefix)
+    assert pad_len > 512
+    oversized_with_forged_tail = prefix + ("x" * pad_len) + forged_tail
+    legit_turn = _assistant_turn(
+        ts="2026-05-10T10:02:00Z", provider="google", model="gemini-4-carbon", inp=100, out=50, cost_total=0.25
+    )
+    frag_file = sb_sess / "frag.jsonl"
+    frag_file.write_text(header + oversized_with_forged_tail + legit_turn, encoding="utf-8")
+
+    # Sync 1 stops mid-way through the oversized record right at byte 1024 (start of forged_tail)
+    usage_db.sync_usage_db(
+        db_path=db_path,
+        sessions_dir=sessions_dir,
+        sandboxes_dir=sandboxes_dir,
+        coms_peers_dir=tmp_path / "empty-peers",
+        force=True,
+    )
+    conn = sqlite3.connect(str(db_path))
+    try:
+        offset_after_sync1 = int(
+            conn.execute("SELECT byte_offset FROM indexed_files WHERE path = ?", (str(frag_file),)).fetchone()[0]
+        )
+    finally:
+        conn.close()
+    assert offset_after_sync1 == 1024
+    assert frag_file.read_bytes()[offset_after_sync1:].startswith(forged_tail.encode("utf-8"))
+    # Sync 2 (and 3 if needed) finishes draining the oversized tail without counting forged_tail,
+    # then indexes legit_turn accurately.
+    usage_db.sync_usage_db(
+        db_path=db_path,
+        sessions_dir=sessions_dir,
+        sandboxes_dir=sandboxes_dir,
+        coms_peers_dir=tmp_path / "empty-peers",
+        force=True,
+    )
+    res = usage_db.sync_and_query_usage(
+        period="all",
+        db_path=db_path,
+        sessions_dir=sessions_dir,
+        sandboxes_dir=sandboxes_dir,
+        coms_peers_dir=tmp_path / "empty-peers",
+        force=True,
+    )
+    assert res["totals"]["turns"] == 1
+    assert res["totals"]["cost_usd"] == pytest.approx(0.25)

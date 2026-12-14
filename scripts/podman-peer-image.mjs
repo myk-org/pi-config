@@ -3762,16 +3762,39 @@ export function prepareSandboxAgentDir(opts) {
 }
 
 /**
+ * Write host-only `sandbox-meta.json` (`0o600`, never mounted into the container)
+ * so host tools like `usage_db.py` can attribute sandbox sessions to the real host project.
+ */
+function writeSandboxMeta(sandboxDir, { cname, project, sourceCwd, containerName }) {
+  const resolvedContainer =
+    typeof containerName === "string" && containerName.trim()
+      ? containerName.trim()
+      : buildPeerContainerName(project, cname);
+  writeJsonAtomic(
+    path.join(sandboxDir, "sandbox-meta.json"),
+    {
+      cname,
+      project,
+      sourceCwd,
+      containerName: resolvedContainer,
+    },
+    0o600,
+  );
+}
+
+/**
  * Prepare an isolated workspace clone for a containerized peer.
  * - Rejects non-Git directories (never bind-mounts a host non-Git directory `:rw`).
  * - Uses `git clone --no-hardlinks` so container writes cannot corrupt host Git object inodes.
  * - Syncs project `.pi/{skills,agents,prompts}` (resolving linked-worktree main repo root +
  *   dereferencing symlinks) on fresh clone, reuse, and revive while keeping `git status` clean.
- * - Records `{ sourceCwd, headSha, project, cname }` in `sandboxDir/source.json`; re-clones when
- *   source path or HEAD changed, while preserving the existing clone on revive (`cwd === workspaceDir`).
+ * - Records `{ sourceCwd, headSha, project, cname }` in `sandboxDir/source.json` and
+ *   host-only `{ cname, project, sourceCwd, containerName }` in `sandboxDir/sandbox-meta.json`;
+ *   re-clones when source path or HEAD changed, while preserving the existing clone on revive
+ *   (`cwd === workspaceDir`).
  */
 export function prepareSandboxWorkspace(opts) {
-  const { sandboxDir, sourceCwd, project, cname } = opts;
+  const { sandboxDir, sourceCwd, project, cname, containerName } = opts;
   const execFn = opts.execFileSync ?? execFileSync;
   const log = opts.logger ?? createPodmanLogger();
 
@@ -3779,6 +3802,7 @@ export function prepareSandboxWorkspace(opts) {
   const workspaceDir = path.join(sandboxDir, "workspace");
   const resolvedWorkspace = path.resolve(workspaceDir);
   const markerPath = path.join(sandboxDir, "source.json");
+  const metaPath = path.join(sandboxDir, "sandbox-meta.json");
 
   let existingMarker = null;
   try {
@@ -3820,11 +3844,19 @@ export function prepareSandboxWorkspace(opts) {
         stagedProjectPiFiles: synced.stagedFiles,
       });
     }
-    log.info("sandbox_workspace_revived", { workspaceDir, project, cname });
+    let existingMetaSourceCwd = "";
+    try {
+      const parsedMeta = JSON.parse(fs.readFileSync(metaPath, "utf8"));
+      if (typeof parsedMeta?.sourceCwd === "string" && parsedMeta.sourceCwd.trim()) {
+        existingMetaSourceCwd = parsedMeta.sourceCwd.trim();
+      }
+    } catch { /* absent or unreadable */ }
     const revivedSourceCwd =
       typeof existingMarker?.sourceCwd === "string" && existingMarker.sourceCwd.trim()
         ? existingMarker.sourceCwd
-        : resolvedSource;
+        : (existingMetaSourceCwd || resolvedSource);
+    writeSandboxMeta(sandboxDir, { cname, project, sourceCwd: revivedSourceCwd, containerName });
+    log.info("sandbox_workspace_revived", { workspaceDir, project, cname });
     return { workspaceDir, cloned: false, revived: true, sourceCwd: revivedSourceCwd };
   }
 
@@ -3883,6 +3915,7 @@ export function prepareSandboxWorkspace(opts) {
       stagedProjectPiDirs: synced.stagedDirs,
       stagedProjectPiFiles: synced.stagedFiles,
     });
+    writeSandboxMeta(sandboxDir, { cname, project, sourceCwd: resolvedSource, containerName });
     log.info("sandbox_workspace_reused", { sourceCwd: resolvedSource, workspaceDir, headSha: sourceHead });
     return { workspaceDir, cloned: false, revived: false, backupPath: null, sourceCwd: resolvedSource };
   }
@@ -4074,6 +4107,7 @@ export function prepareSandboxWorkspace(opts) {
       stagedProjectPiFiles: synced.stagedFiles,
       clonedAt: new Date().toISOString(),
     });
+    writeSandboxMeta(sandboxDir, { cname, project, sourceCwd: resolvedSource, containerName });
     log.info("sandbox_workspace_cloned", {
       sourceCwd: resolvedSource,
       workspaceDir,

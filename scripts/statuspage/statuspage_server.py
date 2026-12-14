@@ -1056,7 +1056,7 @@ class StatusPageHandler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def _send_json(self, status: int, payload: dict[str, Any]) -> None:
-        body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        body = json.dumps(payload, ensure_ascii=False, allow_nan=False).encode("utf-8")
         self._send_bytes(status, "application/json; charset=utf-8", body)
 
     def _reject_disallowed_request(self) -> bool:

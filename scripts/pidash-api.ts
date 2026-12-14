@@ -2612,14 +2612,14 @@ export function collectUsage(
           b.provider AS provider,
           b.model AS model,
           ${kindSelect},
-          SUM(b.turns) AS turns,
-          SUM(b.input_tokens) AS input_tokens,
-          SUM(b.output_tokens) AS output_tokens,
-          SUM(b.cache_read_tokens) AS cache_read_tokens,
-          SUM(b.cache_write_tokens) AS cache_write_tokens,
-          SUM(b.reasoning_tokens) AS reasoning_tokens,
-          SUM(b.total_tokens) AS total_tokens,
-          SUM(b.cost_usd) AS cost_usd
+          TOTAL(b.turns) AS turns,
+          TOTAL(b.input_tokens) AS input_tokens,
+          TOTAL(b.output_tokens) AS output_tokens,
+          TOTAL(b.cache_read_tokens) AS cache_read_tokens,
+          TOTAL(b.cache_write_tokens) AS cache_write_tokens,
+          TOTAL(b.reasoning_tokens) AS reasoning_tokens,
+          TOTAL(b.total_tokens) AS total_tokens,
+          TOTAL(b.cost_usd) AS cost_usd
         FROM usage_buckets b
         JOIN indexed_files f ON f.path = b.file_path
         ${whereSql}
