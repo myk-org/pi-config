@@ -869,19 +869,29 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
         return true;
     };
 
-    const collectCliFlagParts = (opts: { includeCname?: boolean; includeProject?: boolean } = {}): string[] => {
+    const collectCliFlagParts = (opts: {
+        includeCname?: boolean;
+        includeProject?: boolean;
+        includeEnvPurpose?: boolean;
+    } = {}): { flagParts: string[]; directOverrides: Partial<ComsPeerFlagOverrides> } => {
         const flagParts: string[] = [];
-        const flagNames: Array<"cname" | "purpose" | "project" | "color"> = [];
+        const directOverrides: Partial<ComsPeerFlagOverrides> = {};
+        const flagNames: Array<"cname" | "project" | "color"> = [];
         if (opts.includeCname) flagNames.push("cname");
-        flagNames.push("purpose");
         if (opts.includeProject) flagNames.push("project");
         flagNames.push("color");
         for (const flagName of flagNames) {
             const value = pi.getFlag(flagName);
             if (typeof value === "string" && value) flagParts.push(`--${flagName}`, value);
         }
+        const cliPurpose = pi.getFlag("purpose");
+        if (typeof cliPurpose === "string" && cliPurpose) {
+            directOverrides.purpose = cliPurpose;
+        } else if (opts.includeEnvPurpose && typeof process.env.PI_PEER_PURPOSE === "string" && process.env.PI_PEER_PURPOSE) {
+            directOverrides.purpose = process.env.PI_PEER_PURPOSE;
+        }
         if (pi.getFlag("explicit") === true) flagParts.push("--explicit");
-        return flagParts;
+        return { flagParts, directOverrides };
     };
 
     const readLastPersistedComsState = (ctx: any): { active: boolean; flags: Record<string, any>; extra: Record<string, any> } | null => {
@@ -1048,9 +1058,16 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
 
         // `pi --coms …`: a headless peer boots itself, no slash command and no terminal.
         if (pi.getFlag("coms") === true) {
-            const flagParts = collectCliFlagParts({ includeCname: true, includeProject: true });
-            log.info("coms autostart from --coms", { args: flagParts.join(" ") });
-            const result = await activateComs(flagParts, ctx, "cli");
+            const { flagParts, directOverrides } = collectCliFlagParts({
+                includeCname: true,
+                includeProject: true,
+                includeEnvPurpose: true,
+            });
+            log.info("coms autostart from --coms", {
+                args: flagParts.join(" "),
+                hasPurpose: Boolean(directOverrides.purpose),
+            });
+            const result = await activateComs(flagParts, ctx, "cli", directOverrides);
             if (!result.ok) {
                 persistCurrentState();
                 log.warn("coms_autostart_failed", { message: result.message });
@@ -1081,7 +1098,10 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
                 persistCurrentState();
                 return;
             }
-            const optionalCliFlags = collectCliFlagParts({ includeCname: false, includeProject: false });
+            const { flagParts: optionalCliFlags, directOverrides: optionalOverrides } = collectCliFlagParts({
+                includeCname: false,
+                includeProject: false,
+            });
             const registry = getRegistry(cwd);
             const releaseLock = await acquireAutoStartProjectLock(registry, project, options.autoStartLockTimeoutMs);
             if (!releaseLock) {
@@ -1097,7 +1117,7 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
                 if (typeof explicitCname === "string" && explicitCname.trim()) {
                     const cname = explicitCname.trim();
                     const flagParts = ["--cname", cname, "--project", project, ...optionalCliFlags];
-                    const result = await activateComs(flagParts, ctx, "auto");
+                    const result = await activateComs(flagParts, ctx, "auto", optionalOverrides);
                     if (result.ok) {
                         started = true;
                         log.info("coms_auto_started", { name: cname, project, reason: evt?.reason });
@@ -1123,7 +1143,7 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
                             break;
                         }
                         const flagParts = ["--cname", candidate, "--project", project, ...optionalCliFlags];
-                        const result = await activateComs(flagParts, ctx, "auto");
+                        const result = await activateComs(flagParts, ctx, "auto", optionalOverrides);
                         if (result.ok) {
                             started = true;
                             log.info("coms_auto_started", { name: candidate, project, reason: evt?.reason });
@@ -1207,12 +1227,13 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
         flagParts: string[],
         ctx: any,
         entry: ComsActivationOrigin = "slash",
+        directOverrides?: Partial<ComsPeerFlagOverrides>,
     ): Promise<{ ok: boolean; message: string }> => {
         if (activation) {
             log.debug("coms_activation_joined", { entry });
             return activation;
         }
-        activation = runActivation(flagParts, ctx, entry);
+        activation = runActivation(flagParts, ctx, entry, directOverrides);
         try {
             return await activation;
         } finally {
@@ -1224,6 +1245,7 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
         flagParts: string[],
         ctx: any,
         entry: ComsActivationOrigin,
+        directOverrides?: Partial<ComsPeerFlagOverrides>,
     ): Promise<{ ok: boolean; message: string }> => {
         // Captured before the stale-claim branch can clear it: only a reload keeps the restored flags.
         const restoredFromReload = active === true;
@@ -1248,6 +1270,9 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
         // identity (and an --explicit opt-out) that the user just dropped.
         flagValues = restoredFromReload ? new Map(flagValues) : new Map();
         parseFlags(flagParts, flagValues);
+        if (typeof directOverrides?.purpose === "string" && directOverrides.purpose) {
+            flagValues.set("purpose", directOverrides.purpose);
+        }
         if (flagValues.has("name")) {
             return { ok: false, message: "📡 coms: use --cname instead of --name" };
         }
@@ -1514,12 +1539,13 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
             async execute(_id: string, params: any, _signal?: any, _onUpdate?: any, ctx?: any) {
                 const parts: string[] = [];
                 if (params?.cname) parts.push("--cname", String(params.cname));
-                if (params?.purpose) parts.push("--purpose", String(params.purpose));
                 if (params?.project) parts.push("--project", String(params.project));
                 if (params?.explicit === true) parts.push("--explicit");
+                const directOverrides: Partial<ComsPeerFlagOverrides> | undefined =
+                    params?.purpose ? { purpose: String(params.purpose) } : undefined;
                 const useCtx = ctx ?? liveCtx;
                 if (!useCtx) return { content: [{ type: "text" as const, text: "coms_start: no live session context — try again once the session is ready." }], details: { ok: false, active: false } };
-                const result = await activateComs(parts, useCtx, "tool");
+                const result = await activateComs(parts, useCtx, "tool", directOverrides);
                 return { content: [{ type: "text" as const, text: result.message }], details: { ok: result.ok, active } };
             },
         });

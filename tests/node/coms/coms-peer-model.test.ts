@@ -71,12 +71,12 @@ after(async () => {
   }
 });
 
-function makeFakePi() {
+function makeFakePi(flags: Record<string, unknown> = {}) {
   const tools = new Map<string, any>();
   const handlers = new Map<string, Array<(event: unknown, ctx: any) => unknown>>();
   const pi = {
     registerFlag() {},
-    getFlag() { return undefined; },
+    getFlag(name: string) { return flags[name]; },
     registerCommand() {},
     registerMessageRenderer() {},
     registerShortcut() {},
@@ -118,6 +118,7 @@ fs.writeFileSync(${JSON.stringify(outFile)}, JSON.stringify({
     PI_MODEL: process.env.PI_MODEL ?? null,
     PI_PROVIDER: process.env.PI_PROVIDER ?? null,
     PI_PRIMARY_MODEL: process.env.PI_PRIMARY_MODEL ?? null,
+    PI_PEER_PURPOSE: process.env.PI_PEER_PURPOSE ?? null,
     PI_COMS_SUPERVISED_PEER: process.env.PI_COMS_SUPERVISED_PEER ?? null,
   },
 }));
@@ -597,19 +598,66 @@ describe("coms-peer-supervisor model flags (#1770)", { concurrency: false }, () 
     assert.equal(badMod.status, 2);
   });
 
-  it("does not misparse --purpose values equal to --model as a flag", async () => {
+  it("passes leading-dash --purpose values like --model via PI_PEER_PURPOSE env instead of pi argv", async () => {
     const h = makeSupervisorHarness();
     const tracked = await launchSupervisor(h, "purpose-edge", ["--purpose", "--model"]);
     try {
       const observed = JSON.parse(readFileSync(h.outFile, "utf8"));
-      assert.equal(observed.argv[observed.argv.indexOf("--purpose") + 1], "--model");
-      assert.equal(observed.argv.lastIndexOf("--model"), observed.argv.indexOf("--purpose") + 1);
+      assert.equal(observed.argv.includes("--purpose"), false);
+      assert.equal(observed.argv.includes("--model"), false);
+      assert.equal(observed.env.PI_PEER_PURPOSE, "--model");
       const state = JSON.parse(readFileSync(tracked.recordPath, "utf8"));
       assert.equal(state.purpose, "--model");
       assert.equal(state.model, undefined);
     } finally {
       await stopSupervisorGracefully(tracked.child, tracked.recordPath);
       activeSupervisors.delete(tracked);
+    }
+  });
+
+  it("scrubs inherited PI_PEER_PURPOSE when peer is spawned without --purpose", async () => {
+    const h = makeSupervisorHarness();
+    const tracked = await launchSupervisor(h, "no-purpose", [], {
+      PI_PEER_PURPOSE: "stale-parent-purpose",
+    });
+    try {
+      const observed = JSON.parse(readFileSync(h.outFile, "utf8"));
+      assert.equal(observed.env.PI_PEER_PURPOSE, null);
+    } finally {
+      await stopSupervisorGracefully(tracked.child, tracked.recordPath);
+      activeSupervisors.delete(tracked);
+    }
+  });
+
+  it("registers leading-dash PI_PEER_PURPOSE in coms-wrapper on --coms startup", async () => {
+    const root = mkTmp("coms-env-purpose-");
+    const comsDir = join(root, "coms");
+    const prevPurpose = process.env.PI_PEER_PURPOSE;
+    process.env.PI_PEER_PURPOSE = "--model";
+    const { pi, handlers } = makeFakePi({ coms: true, cname: "env-peer", project: "demo" });
+    const ctx = {
+      cwd: root,
+      hasUI: false,
+      model: { provider: "google", id: "gemini-4-carbon" },
+      sessionManager: { getEntries: () => [], getSessionId: () => "sess-env-purpose" },
+    };
+    try {
+      withSubagentChildEnv(undefined, () => {
+        registerComs(pi, { comsDir, registerSignalHandlers: false });
+      });
+      for (const fn of handlers.get("session_start") ?? []) {
+        await fn({ reason: "startup" }, ctx);
+      }
+      const rows = new ComsRegistry(comsDir).readRows().filter((r) => r.project === "demo");
+      assert.equal(rows.length, 1);
+      assert.equal(rows[0]!.name, "env-peer");
+      assert.equal(rows[0]!.purpose, "--model");
+    } finally {
+      for (const fn of handlers.get("session_shutdown") ?? []) {
+        await fn({ reason: "exit" }, ctx);
+      }
+      if (prevPurpose === undefined) delete process.env.PI_PEER_PURPOSE;
+      else process.env.PI_PEER_PURPOSE = prevPurpose;
     }
   });
 
@@ -975,6 +1023,48 @@ process.exit(0);
     const piArgs = JSON.parse(readFileSync(argsOut, "utf8"));
     assert.equal(piArgs[piArgs.indexOf("--provider") + 1], "google");
     assert.equal(piArgs[piArgs.indexOf("--model") + 1], "gemini-4-carbon");
+  });
+
+  it("keeps leading-dash PI_PEER_PURPOSE in child env without passing --purpose on pi argv in podman-peer-entrypoint.sh", () => {
+    const root = mkTmp("podman-entry-purpose-");
+    const peerHome = join(root, "home");
+    const bin = join(root, "bin");
+    const ws = join(root, "ws");
+    const obsOut = join(root, "pi-obs.json");
+    for (const d of [peerHome, bin, ws]) mkdirSync(d, { recursive: true });
+    writeFileSync(
+      join(bin, "pi"),
+      `#!/usr/bin/env node
+const fs = require("node:fs");
+fs.writeFileSync(${JSON.stringify(obsOut)}, JSON.stringify({
+  argv: process.argv.slice(2),
+  purposeEnv: process.env.PI_PEER_PURPOSE ?? null,
+}));
+process.exit(0);
+`,
+    );
+    chmodSync(join(bin, "pi"), 0o755);
+
+    const res = spawnSync("bash", [ENTRYPOINT_SCRIPT], {
+      cwd: ws,
+      env: isolatedChildEnv(peerHome, {
+        PATH: `${bin}:${process.env.PATH}`,
+        PI_PEER_HOME: peerHome,
+        PI_PEER_CNAME: "pod-p",
+        PI_PEER_PROJECT: "proj",
+        PI_PEER_PURPOSE: "--model",
+        PI_PEER_PROVIDER: "google",
+        PI_PEER_MODEL: "gemini-4-carbon",
+      }),
+      encoding: "utf8",
+      timeout: 10_000,
+    });
+    assert.equal(res.status, 0, res.stderr);
+    const obs = JSON.parse(readFileSync(obsOut, "utf8"));
+    assert.equal(obs.argv.includes("--purpose"), false);
+    assert.equal(obs.argv[obs.argv.indexOf("--provider") + 1], "google");
+    assert.equal(obs.argv[obs.argv.indexOf("--model") + 1], "gemini-4-carbon");
+    assert.equal(obs.purposeEnv, "--model");
   });
 
   it("exits with code 2 when podman-peer-entrypoint.sh receives an invalid PI_PEER_MODEL", () => {
