@@ -524,7 +524,7 @@ else:
     if (
         host_lock is None
         or not host_lock.get("hub")
-        or not ps_args_are_canonical_hub(primary["script_args"])
+        or not all(ps_args_are_canonical_hub(m["script_args"]) for m in matches)
         or not health_probe_confirms(primary["pid"], host_lock)
     ):
         print(

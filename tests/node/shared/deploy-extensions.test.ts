@@ -267,7 +267,7 @@ if [ "\${1:-}" = "-ww" ]; then
   if [ -n "\${DEPLOY_EXT_PS_DECOY_PID:-}" ]; then
     echo "\$foreign \${DEPLOY_EXT_PS_DECOY_PID} \${DEPLOY_EXT_PS_EXE} \${DEPLOY_EXT_PS_SCRIPT} --hub --port \${DEPLOY_EXT_PS_PORT} --lockfile \${DEPLOY_EXT_PS_LOCK}"
   fi
-  echo "\$uid \${DEPLOY_EXT_PS_HOST_PID} \${DEPLOY_EXT_PS_EXE} \${DEPLOY_EXT_PS_SCRIPT} --hub --port \${DEPLOY_EXT_PS_PORT} --lockfile \${DEPLOY_EXT_PS_LOCK}"
+  echo "\$uid \${DEPLOY_EXT_PS_HOST_PID} \${DEPLOY_EXT_PS_EXE} \${DEPLOY_EXT_PS_SCRIPT} --hub --port \${DEPLOY_EXT_PS_PORT} --lockfile \${DEPLOY_EXT_PS_LOCK}\${DEPLOY_EXT_PS_EXTRA_ARGS:+ \${DEPLOY_EXT_PS_EXTRA_ARGS}}"
   exit 0
 fi
 pid=""
@@ -689,6 +689,52 @@ describe("development/deploy-extensions.sh statuspage restart", () => {
       assert.ok(!exited(decoy.child), "foreign-UID decoy entry must be ignored by the restart");
     } finally {
       await killAndWait([host.child, decoy.child]);
+      killPid(restartedPid);
+    }
+  });
+
+  it("skips ps fallback restart when hub has non-canonical flags", async () => {
+    const fixture = createDeployFixture();
+    const serverScript = writeFakeServer(hostServerScriptPath(fixture));
+    const hostLock = join(fixture.homeDir, ".pi", "statuspage-server.lock");
+    const env = isolatedChildEnv(fixture.homeDir, {
+      RELOAD_FLAG_DEFERRED: "1",
+      PI_DEPLOY_FORCE_PS_FALLBACK: "1",
+    });
+    const host = spawnServer(serverScript, ["--hub", "--port", "0", "--lockfile", hostLock], env);
+    let restartedPid: number | null = null;
+    try {
+      assert.ok(await host.ready, "host server never became ready");
+      const hostPid = host.child.pid;
+      assert.ok(typeof hostPid === "number");
+      const initialLock = readLockJson(hostLock);
+      assert.ok(initialLock !== null && typeof initialLock.port === "number");
+      const binDir = makeTempDir("deploy-ext-psbin-");
+      writeFileSync(join(binDir, "ps"), PS_SHIM, { mode: 0o755 });
+      for (const extraArgs of [
+        "--registry /tmp/custom-repos.json",
+        "--reg /tmp/abbrev-repos.json",
+        "--no-watch",
+        "-- --extra",
+      ]) {
+        const res = await runDeployAsync(fixture, {
+          ...env,
+          PATH: `${binDir}:${env.PATH ?? ""}`,
+          DEPLOY_EXT_PS_HOST_PID: String(hostPid),
+          DEPLOY_EXT_PS_EXE: UV_PYTHON,
+          DEPLOY_EXT_PS_SCRIPT: serverScript,
+          DEPLOY_EXT_PS_PORT: String(initialLock.port),
+          DEPLOY_EXT_PS_LOCK: hostLock,
+          DEPLOY_EXT_PS_EXTRA_ARGS: extraArgs,
+        });
+        restartedPid = parseRestartedPid(res.stdout, res.stderr);
+        assert.equal(res.status, 0, `${extraArgs}: ${res.stderr || res.stdout}`);
+        assert.match(res.stderr, /cannot safely reconstruct custom\/non-hub/);
+        assert.equal(restartedPid, null, `${extraArgs}: must not restart non-canonical hub`);
+        assert.ok(!exited(host.child), `${extraArgs}: live hub must remain running`);
+      }
+    } finally {
+      await killAndWait([host.child]);
       killPid(restartedPid);
     }
   });
