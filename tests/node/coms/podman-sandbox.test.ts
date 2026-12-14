@@ -374,6 +374,87 @@ describe("Sandbox workspace isolation", () => {
     prepareSandboxWorkspace({ sandboxDir, sourceCwd: repo, project: "proj", cname: "w1" });
     assert.equal(fs.existsSync(markerFile), false, "host must never execute peer core.fsmonitor");
   });
+
+  it("writes host-only 0o600 sandbox-meta.json on clone, reuse, and revive without mounting it into the container", () => {
+    const repo = makeTempDir("pi-repo-meta-");
+    const sandboxDir = makeTempDir("pi-sb-meta-");
+    initTempGitRepo(repo, "file.txt", "v1\n");
+    const expectedContainer = buildPeerContainerName("home__alice__git__demo", "feat-1772");
+    const metaPath = path.join(sandboxDir, "sandbox-meta.json");
+
+    // 1. Fresh clone writes sandbox-meta.json with mode 0o600
+    const cloned = prepareSandboxWorkspace({
+      sandboxDir,
+      sourceCwd: repo,
+      project: "home__alice__git__demo",
+      cname: "feat-1772",
+      containerName: expectedContainer,
+    });
+    assert.equal(cloned.cloned, true);
+    assert.equal(fs.existsSync(metaPath), true);
+    assert.equal(fs.statSync(metaPath).mode & 0o777, 0o600);
+    assert.deepEqual(JSON.parse(fs.readFileSync(metaPath, "utf8")), {
+      cname: "feat-1772",
+      project: "home__alice__git__demo",
+      sourceCwd: path.resolve(repo),
+      containerName: expectedContainer,
+    });
+
+    // 2. Reuse refreshes sandbox-meta.json if removed (pre-change sandbox upgrade)
+    fs.unlinkSync(metaPath);
+    const reused = prepareSandboxWorkspace({
+      sandboxDir,
+      sourceCwd: repo,
+      project: "home__alice__git__demo",
+      cname: "feat-1772",
+    });
+    assert.equal(reused.cloned, false);
+    assert.equal(reused.revived, false);
+    assert.equal(fs.statSync(metaPath).mode & 0o777, 0o600);
+    assert.deepEqual(JSON.parse(fs.readFileSync(metaPath, "utf8")), {
+      cname: "feat-1772",
+      project: "home__alice__git__demo",
+      sourceCwd: path.resolve(repo),
+      containerName: expectedContainer,
+    });
+
+    // 3. Revive preserves real host sourceCwd (never overwrites with sandbox workspace path)
+    fs.unlinkSync(metaPath);
+    const revived = prepareSandboxWorkspace({
+      sandboxDir,
+      sourceCwd: cloned.workspaceDir,
+      project: "home__alice__git__demo",
+      cname: "feat-1772",
+      containerName: expectedContainer,
+    });
+    assert.equal(revived.revived, true);
+    assert.equal(fs.statSync(metaPath).mode & 0o777, 0o600);
+    assert.deepEqual(JSON.parse(fs.readFileSync(metaPath, "utf8")), {
+      cname: "feat-1772",
+      project: "home__alice__git__demo",
+      sourceCwd: path.resolve(repo),
+      containerName: expectedContainer,
+    });
+
+    // 4. Verify buildPodmanRunArgs never mounts sandbox-meta.json or sandboxDir root into the container
+    const runArgs = buildPodmanRunArgs({
+      project: "home__alice__git__demo",
+      cname: "feat-1772",
+      containerName: expectedContainer,
+      imageTag: "localhost/pi-peer:aaaa11112222",
+      piConfigDir: "/opt/host-pi-config",
+      agentDir: path.join(sandboxDir, "agent-dir"),
+      entrypointPath: "/opt/host-pi-config/scripts/podman-peer-entrypoint.sh",
+      gitconfigSeedPath: path.join(sandboxDir, "gitconfig.seed"),
+      workspacePath: cloned.workspaceDir,
+      comsDir: "/tmp/coms",
+      uid: 1000,
+      gid: 1000,
+    });
+    const mountArgs = runArgs.filter((_, i) => runArgs[i - 1] === "-v");
+    assert.equal(mountArgs.some((m) => m.includes("sandbox-meta.json")), false);
+    assert.equal(mountArgs.some((m) => m.startsWith(`${sandboxDir}:`)), false);
+  });
 });
 
 describe("File-locked background pre-warm & image resolution", () => {
