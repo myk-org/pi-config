@@ -34,6 +34,7 @@ import {
   peerRuntimeIcon,
   pickSupervisionRecord,
   readActiveSpawnReservations,
+  supervisionRecordMatchesRow,
   type ActiveSupervisedPeer,
   type PeerSandboxResources,
   type RegistryRow,
@@ -51,6 +52,7 @@ export {
   peerRuntimeIcon,
   pickSupervisionRecord,
   readActiveSpawnReservations,
+  supervisionRecordMatchesRow,
   type ActiveSupervisedPeer,
   type PeerSandboxResources,
   type RegistryRow,
@@ -141,11 +143,19 @@ export function formatPeerDetailLines(row: RegistryRow, options: PeerDetailOptio
   const origin = describePeerOrigin(row);
   const activeModelText = row.provider && row.model
     ? `${row.provider}/${row.model}`
-    : (row.model || (row.requestedProvider && row.requestedModel ? `${row.requestedProvider}/${row.requestedModel}` : row.requestedModel || ""));
+    : (row.model || "");
+  const requestedModelText = row.requestedProvider && row.requestedModel
+    ? `${row.requestedProvider}/${row.requestedModel}`
+    : (row.requestedModel || "");
+  const modelLine = activeModelText
+    ? (requestedModelText && requestedModelText !== activeModelText
+        ? `${activeModelText} (req: ${requestedModelText})`
+        : activeModelText)
+    : requestedModelText;
   const lines = [
     `cwd       ${sanitizePeerText(row.cwd, 120) || "?"}`,
     `purpose   ${sanitizePeerText(row.purpose, 120) || "—"}`,
-    ...(activeModelText ? [`model     ${sanitizePeerText(activeModelText, 80)}`] : []),
+    ...(modelLine ? [`model     ${sanitizePeerText(modelLine, 80)}`] : []),
     `state     ${isPeerBusy(row) ? "busy" : "idle"}${row.queueDepth ? ` · queue ${row.queueDepth}` : ""}`,
     `created   ${origin.by === "unknown" ? "unknown (no record)" : sanitizePeerText(origin.by, 40)} · via ${sanitizePeerText(origin.via, 40)}`,
     ...(row.container ? [`container ${sanitizePeerText(row.container, 64)}`] : []),

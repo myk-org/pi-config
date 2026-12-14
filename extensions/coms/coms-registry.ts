@@ -748,6 +748,7 @@ export class ComsRegistry {
 					workload: parseRegistryWorkload(entry.workload),
 					container: typeof entry.container === "string" && entry.container.trim() ? entry.container.trim() : null,
 					hostPid: Number.isInteger(entry.host_pid) && entry.host_pid > 0 ? entry.host_pid : null,
+					instanceId: typeof entry.instance_id === "string" && entry.instance_id.trim() ? entry.instance_id.trim() : null,
 				});
 			}
 		}

@@ -64,10 +64,6 @@ if (!cname) {
   process.stderr.write("usage: coms-peer-supervisor.mjs <cname> [--project p] [--cwd d] [--purpose text] [--session id] [--provider p] [--model m] [--agent-dir dir] [--sandbox off|podman] [--image tag] [--cpus n] [--memory str] [--pids-limit n]\n");
   process.exit(2);
 }
-const flag = (name, fallback = undefined) => {
-  const i = rest.indexOf(`--${name}`);
-  return i >= 0 && rest[i + 1] ? rest[i + 1] : fallback;
-};
 const SUPERVISOR_VALUE_FLAGS = new Set([
   "--project",
   "--cwd",
@@ -75,20 +71,37 @@ const SUPERVISOR_VALUE_FLAGS = new Set([
   "--session",
   "--provider",
   "--model",
+  "--agent-dir",
   "--sandbox",
   "--image",
   "--cpus",
   "--memory",
   "--pids-limit",
 ]);
+// Parse argv sequentially so option values (e.g. `--purpose --model`) are never mistaken for flags (#1770).
+const parsedFlags = new Map();
+for (let i = 0; i < rest.length; i++) {
+  const token = rest[i];
+  if (SUPERVISOR_VALUE_FLAGS.has(token)) {
+    const hasValue = i + 1 < rest.length;
+    parsedFlags.set(token, hasValue ? rest[i + 1] : "");
+    if (hasValue) i++;
+  }
+}
+const flag = (name, fallback = undefined) => {
+  const key = `--${name}`;
+  if (!parsedFlags.has(key)) return fallback;
+  const val = parsedFlags.get(key);
+  return val ? val : fallback;
+};
 const project = flag("project", "default");
 const cwd = flag("cwd", process.cwd());
 const purpose = flag("purpose", "");
 const session = flag("session", "");
-const hasProviderFlag = rest.includes("--provider");
-const hasModelFlag = rest.includes("--model");
-const rawProvider = flag("provider", "");
-const rawModel = flag("model", "");
+const hasProviderFlag = parsedFlags.has("--provider");
+const hasModelFlag = parsedFlags.has("--model");
+const rawProvider = parsedFlags.get("--provider") ?? "";
+const rawModel = parsedFlags.get("--model") ?? "";
 if (hasProviderFlag && !isValidPeerModelToken(rawProvider)) {
   process.stderr.write("coms-peer-supervisor: invalid --provider value\n");
   process.exit(2);
@@ -101,7 +114,11 @@ const peerProvider = rawProvider || "";
 const peerModel = rawModel || "";
 const sandbox = flag("sandbox", "off");
 const imageTag = flag("image", "");
-const normalizedResources = parseSupervisorPodmanFlags(rest);
+const resourceArgv = [];
+for (const rFlag of ["--cpus", "--memory", "--pids-limit"]) {
+  if (parsedFlags.has(rFlag)) resourceArgv.push(rFlag, parsedFlags.get(rFlag));
+}
+const normalizedResources = parseSupervisorPodmanFlags(resourceArgv);
 const { cpus, memory, pidsLimit } = normalizedResources;
 const podmanResources = { cpus, memory, pidsLimit };
 const rawCliAgentDir = extractAgentDirFromArgv(rest, { valueFlags: SUPERVISOR_VALUE_FLAGS });
@@ -237,6 +254,7 @@ let stateRecordWritten = false;
 function writeStateRecord(baseFields, extra = {}) {
   const state = {
     cname,
+    instanceId,
     createdBy,
     createdBySession: spawnerSessionId,
     ...(parentSessionId ? { parentSessionId } : {}),
