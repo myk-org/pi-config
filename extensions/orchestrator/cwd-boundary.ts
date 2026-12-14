@@ -1970,7 +1970,15 @@ function resolvePathThroughSymlinks(rawPath: string, baseCwd: string, homeDir: s
       try {
         cur = realpathSync(cur);
       } catch {
-        // Ancestor does not exist on disk; fall back to lexical parent.
+        // Also handle dangling symlinks before `..` so `dangling_link/..` resolves
+        // relative to the symlink's target parent rather than lexically inside cwd.
+        try {
+          if (lstatSync(cur).isSymbolicLink()) {
+            cur = resolveCanonicalPath(cur, baseCwd, homeDir);
+          }
+        } catch {
+          // Ancestor does not exist on disk; fall back to lexical parent.
+        }
       }
       cur = dirname(cur);
       continue;
@@ -1980,36 +1988,79 @@ function resolvePathThroughSymlinks(rawPath: string, baseCwd: string, homeDir: s
   return cur;
 }
 
-/** True if `rawTok` contains any unquoted, unescaped shell glob or brace metacharacter (`*`, `?`, `[`, `{`). */
-function hasUnquotedGlobChars(rawTok: string): boolean {
+/**
+ * POSIX-aware shell word tokenizer for `scanBashOutsideCwdTargets`:
+ * - Decodes POSIX double-quoted escapes (`\\`, `\"`, `\$`, `` \` ``, `\<newline>`) so double-quoted
+ *   filenames like `"a\\b/../secret.txt"` match what Bash passes to the kernel (#1780).
+ * - Leaves single-quoted spans strictly literal.
+ * - Captures `hasUnquotedGlob` before quote delimiters are stripped so unquoted wildcards/braces
+ *   fail closed while quoted literal characters are distinguished accurately.
+ */
+function tokenizeBashForCwdScan(text: string): Array<{ text: string; hasUnquotedGlob: boolean }> {
+  const tokens: Array<{ text: string; hasUnquotedGlob: boolean }> = [];
+  let current = "";
   let quote: "'" | '"' | null = null;
-  for (let i = 0; i < rawTok.length; i++) {
-    const ch = rawTok[i]!;
+  let has = false;
+  let hasUnquotedGlob = false;
+
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i]!;
     if (quote === "'") {
       if (ch === "'") quote = null;
+      else current += ch;
       continue;
     }
     if (quote === '"') {
-      if (ch === "\\" && i + 1 < rawTok.length) {
-        i++;
+      if (ch === '"') {
+        quote = null;
         continue;
       }
-      if (ch === '"') quote = null;
-      continue;
-    }
-    if (ch === "\\" && i + 1 < rawTok.length) {
-      i++;
+      if (ch === "\\" && i + 1 < text.length) {
+        const next = text[i + 1]!;
+        if (next === "\n") {
+          i++;
+          continue;
+        }
+        if (next === "\\" || next === '"' || next === "$" || next === "`") {
+          current += next;
+          i++;
+          continue;
+        }
+      }
+      current += ch;
       continue;
     }
     if (ch === "'" || ch === '"') {
       quote = ch;
+      has = true;
       continue;
     }
-    if (ch === "*" || ch === "?" || ch === "[" || (ch === "{" && rawTok[i - 1] !== "$")) {
-      return true;
+    if (ch === "\\" && i + 1 < text.length) {
+      const next = text[i + 1]!;
+      if (next === "\n") {
+        i++;
+        continue;
+      }
+      current += next;
+      has = true;
+      i++;
+      continue;
     }
+    if (/\s/.test(ch)) {
+      if (has) tokens.push({ text: current, hasUnquotedGlob });
+      current = "";
+      has = false;
+      hasUnquotedGlob = false;
+      continue;
+    }
+    if (ch === "*" || ch === "?" || ch === "[" || (ch === "{" && text[i - 1] !== "$")) {
+      hasUnquotedGlob = true;
+    }
+    current += ch;
+    has = true;
   }
-  return false;
+  if (has) tokens.push({ text: current, hasUnquotedGlob });
+  return tokens;
 }
 
 /**
@@ -2297,10 +2348,11 @@ export function scanBashOutsideCwdTargets(
     while (running.length <= seg.depth) running.push(running[running.length - 1]!);
 
     const curCwd = running[seg.depth]!;
-    const tokens = tokenize(seg.text);
+    const scannedTokens = tokenizeBashForCwdScan(seg.text);
 
     // Track static shell assignments (`d=/etc`) and mark runtime-assigned vars dynamic
-    for (const tok of tokens) {
+    for (const tokObj of scannedTokens) {
+      const tok = tokObj.text;
       if (tok === "export" || tok === "local" || tok === "readonly" || tok === "declare") continue;
       const am = /^([A-Za-z_][A-Za-z0-9_]*)=(.*)$/.exec(tok);
       if (!am) break;
@@ -2393,7 +2445,8 @@ export function scanBashOutsideCwdTargets(
       skipNextHeredocArg = false;
     };
 
-    for (const rawTok of tokens) {
+    for (const tokObj of scannedTokens) {
+      const rawTok = tokObj.text;
       if (!rawTok || SHELL_OPERATORS.has(rawTok)) {
         resetCommandState();
         if (rawTok) hostTokens.push(rawTok);
@@ -3251,7 +3304,7 @@ export function scanBashOutsideCwdTargets(
       }
 
       const hasDotDot = HAS_DOTDOT_SEGMENT_RE.test(varExpanded);
-      const hasGlob = hasUnquotedGlobChars(candidate);
+      const hasGlob = tokObj.hasUnquotedGlob;
       if (hasDotDot || hasGlob) {
         // Parent `..` segments (which can escape across symlink ancestors) and unquoted
         // shell wildcards (which can expand to escaping symlinks) never get readExecOnly (#1780).

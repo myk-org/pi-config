@@ -2289,4 +2289,16 @@ describe("installed skill read/execute-only exemption (#1780)", () => {
     });
     assert.equal(insideRes, undefined);
   });
+
+  it("blocks double-quoted backslash-escaped symlink traversal across the workspace boundary", async () => {
+    const { repo, sibling, runBash } = setupSkillFixture();
+    const siblingSub = join(sibling, "sub");
+    mkdirSync(siblingSub, { recursive: true });
+    symlinkSync(siblingSub, join(repo, "a\\b"));
+    symlinkSync(siblingSub, join(repo, "a$"));
+    symlinkSync(join(sibling, "missing"), join(repo, "dangling-link"));
+    assert.equal((await runBash('cat "a\\\\b/../secret.txt"'))?.block, true);
+    assert.equal((await runBash('cat "a\\$/../secret.txt"'))?.block, true);
+    assert.equal((await runBash('cat "dangling-link/../secret.txt"'))?.block, true);
+  });
 });
