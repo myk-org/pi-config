@@ -2301,4 +2301,20 @@ describe("installed skill read/execute-only exemption (#1780)", () => {
     assert.equal((await runBash('cat "a\\$/../secret.txt"'))?.block, true);
     assert.equal((await runBash('cat "dangling-link/../secret.txt"'))?.block, true);
   });
+
+  it("blocks outside literal dollar paths when a shell variable holds a parent traversal", async () => {
+    const { repo, sibling, runBash } = setupSkillFixture();
+    const repoName = repo.split("/").pop();
+    // Bash treats `\$X` in double quotes and `$X` in single quotes as literal `$X`, never expanding `X`.
+    // The scanner must not expand `X` into `../repo/inside.txt` and drop the outside path.
+    assert.equal((await runBash(`X=../${repoName}/inside.txt; cat "${sibling}/\\$X"`))?.block, true);
+    assert.equal((await runBash(`X=../${repoName}/inside.txt; cat '${sibling}/$X'`))?.block, true);
+  });
+
+  it("fails closed when unquoted variable expansion introduces wildcard characters into a skill path", async () => {
+    const { runBash } = setupSkillFixture();
+    assert.equal((await runBash("P='*'; cat ~/.agents/skills/rex-skill/$P"))?.block, true);
+    assert.equal((await runBash("P='?'; cat ~/.agents/skills/rex-skill/escape.p$P"))?.block, true);
+    assert.equal((await runBash("P='[e]scape.py'; cat ~/.agents/skills/rex-skill/$P"))?.block, true);
+  });
 });

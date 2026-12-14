@@ -1988,26 +1988,56 @@ function resolvePathThroughSymlinks(rawPath: string, baseCwd: string, homeDir: s
   return cur;
 }
 
+const LITERAL_DOLLAR_SENTINEL = "\u0000";
+const LITERAL_BACKTICK_SENTINEL = "\u0001";
+
+function restoreLiteralShellChars(s: string): string {
+  return s.replaceAll(LITERAL_DOLLAR_SENTINEL, "$").replaceAll(LITERAL_BACKTICK_SENTINEL, "`");
+}
+
+interface ScannedBashToken {
+  /** Decoded token text with literal `$`/`` ` `` intact (safe for cmdBase, flags, hostTokens). */
+  text: string;
+  /**
+   * Same length as `text`, with literal (single-quoted or backslash-escaped) `$` and `` ` ``
+   * replaced by 1-char sentinels so `expandKnownVars` and `DYNAMIC_EXPANSION_RE` never
+   * treat literal `$` paths as variable substitutions (#1780).
+   */
+  expandableText: string;
+  /** True when the input word contained an unquoted glob/brace metacharacter (`*`, `?`, `[`, `{`). */
+  hasUnquotedGlob: boolean;
+  /** True when the input word contained an unquoted `$` expansion (subject to Bash pathname expansion). */
+  hasUnquotedVarExpansion: boolean;
+}
+
 /**
  * POSIX-aware shell word tokenizer for `scanBashOutsideCwdTargets`:
- * - Decodes POSIX double-quoted escapes (`\\`, `\"`, `\$`, `` \` ``, `\<newline>`) so double-quoted
- *   filenames like `"a\\b/../secret.txt"` match what Bash passes to the kernel (#1780).
- * - Leaves single-quoted spans strictly literal.
- * - Captures `hasUnquotedGlob` before quote delimiters are stripped so unquoted wildcards/braces
- *   fail closed while quoted literal characters are distinguished accurately.
+ * - Decodes POSIX double-quoted escapes (`\\`, `\"`, `\$`, `` \` ``, `\<newline>`) while
+ *   preserving literal `$`/`` ` `` in `expandableText` via sentinels so `expandKnownVars` never
+ *   substitutes variables that Bash leaves literal (#1780).
+ * - Leaves single-quoted spans strictly literal (encoding `$`/`` ` `` as literal in `expandableText`).
+ * - Captures `hasUnquotedGlob` and `hasUnquotedVarExpansion` before quote delimiters are stripped.
  */
-function tokenizeBashForCwdScan(text: string): Array<{ text: string; hasUnquotedGlob: boolean }> {
-  const tokens: Array<{ text: string; hasUnquotedGlob: boolean }> = [];
+function tokenizeBashForCwdScan(text: string): ScannedBashToken[] {
+  const tokens: ScannedBashToken[] = [];
   let current = "";
+  let expandable = "";
   let quote: "'" | '"' | null = null;
   let has = false;
   let hasUnquotedGlob = false;
+  let hasUnquotedVarExpansion = false;
+
+  const pushLiteralChar = (ch: string) => {
+    current += ch;
+    expandable +=
+      ch === "$" ? LITERAL_DOLLAR_SENTINEL : ch === "`" ? LITERAL_BACKTICK_SENTINEL : ch;
+  };
 
   for (let i = 0; i < text.length; i++) {
     const ch = text[i]!;
     if (quote === "'") {
       if (ch === "'") quote = null;
-      else current += ch;
+      else pushLiteralChar(ch);
       continue;
     }
     if (quote === '"') {
@@ -2022,12 +2052,13 @@ function tokenizeBashForCwdScan(text: string): Array<{ text: string; hasUnquoted
           continue;
         }
         if (next === "\\" || next === '"' || next === "$" || next === "`") {
-          current += next;
+          pushLiteralChar(next);
           i++;
           continue;
         }
       }
       current += ch;
+      expandable += ch;
       continue;
     }
     if (ch === "'" || ch === '"') {
@@ -2041,25 +2072,45 @@ function tokenizeBashForCwdScan(text: string): Array<{ text: string; hasUnquoted
         i++;
         continue;
       }
-      current += next;
+      pushLiteralChar(next);
       has = true;
       i++;
       continue;
     }
     if (/\s/.test(ch)) {
-      if (has) tokens.push({ text: current, hasUnquotedGlob });
+      if (has) {
+        tokens.push({
+          text: current,
+          expandableText: expandable,
+          hasUnquotedGlob,
+          hasUnquotedVarExpansion,
+        });
+      }
       current = "";
+      expandable = "";
       has = false;
       hasUnquotedGlob = false;
+      hasUnquotedVarExpansion = false;
       continue;
     }
     if (ch === "*" || ch === "?" || ch === "[" || (ch === "{" && text[i - 1] !== "$")) {
       hasUnquotedGlob = true;
     }
+    if (ch === "$") {
+      hasUnquotedVarExpansion = true;
+    }
     current += ch;
+    expandable += ch;
     has = true;
   }
-  if (has) tokens.push({ text: current, hasUnquotedGlob });
+  if (has) {
+    tokens.push({
+      text: current,
+      expandableText: expandable,
+      hasUnquotedGlob,
+      hasUnquotedVarExpansion,
+    });
+  }
   return tokens;
 }
 
@@ -2357,9 +2408,10 @@ export function scanBashOutsideCwdTargets(
       const am = /^([A-Za-z_][A-Za-z0-9_]*)=(.*)$/.exec(tok);
       if (!am) break;
       const varName = am[1]!;
-      const val = expandKnownVars(stripOuterQuotes(am[2]!), vars, dynamicVars);
-      if (!DYNAMIC_EXPANSION_RE.test(val)) {
-        vars.set(varName, val);
+      const rawValExpandable = tokObj.expandableText.slice(varName.length + 1);
+      const valExpanded = expandKnownVars(stripOuterQuotes(rawValExpandable), vars, dynamicVars);
+      if (!DYNAMIC_EXPANSION_RE.test(valExpanded)) {
+        vars.set(varName, restoreLiteralShellChars(valExpanded));
         dynamicVars.delete(varName);
       } else {
         vars.delete(varName);
@@ -3260,15 +3312,21 @@ export function scanBashOutsideCwdTargets(
       if (!candidate) continue;
       if (isRedirect) candidateReadExecOnly = false;
       const unquoted = stripOuterQuotes(candidate);
-      const varExpanded = expandKnownVars(unquoted, vars, dynamicVars);
+      const candidateExpandable =
+        candidate === rawTok
+          ? tokObj.expandableText
+          : rawTok.endsWith(candidate)
+            ? tokObj.expandableText.slice(tokObj.text.length - candidate.length)
+            : unquoted;
+      const varExpandedRaw = expandKnownVars(stripOuterQuotes(candidateExpandable), vars, dynamicVars);
 
       // Dynamic redirect targets (`> "$OUTSIDE"`) or path-shaped dynamic expansions (`$OUTSIDE/file`,
       // `/tmp/$NAME`, `cat "$(echo /etc/hosts)"`) cannot be statically verified inside cwd — surface
       // as unresolved (#1732). Only non-path-flag operands of git ref-only plumbing subcommands
       // (e.g. `git merge-base`, `git rev-parse`) collapse `$(...)` bodies since their operands are
       // git refs/SHAs, not host files.
-      if (DYNAMIC_EXPANSION_RE.test(varExpanded)) {
-        let shapeToCheck = varExpanded;
+      if (DYNAMIC_EXPANSION_RE.test(varExpandedRaw)) {
+        let shapeToCheck = restoreLiteralShellChars(varExpandedRaw);
         if (
           !isRedirect &&
           !candidateFromPathFlag &&
@@ -3285,6 +3343,8 @@ export function scanBashOutsideCwdTargets(
         }
         continue;
       }
+
+      const varExpanded = restoreLiteralShellChars(varExpandedRaw);
 
       if (!looksLikePathToken(varExpanded)) {
         // Even a bare filename without `/` (e.g. `cat escape_link`) may be a symlink in `activeCwd`
@@ -3304,10 +3364,13 @@ export function scanBashOutsideCwdTargets(
       }
 
       const hasDotDot = HAS_DOTDOT_SEGMENT_RE.test(varExpanded);
-      const hasGlob = tokObj.hasUnquotedGlob;
+      const hasGlob =
+        tokObj.hasUnquotedGlob ||
+        (tokObj.hasUnquotedVarExpansion && /[*?[]/.test(varExpanded));
       if (hasDotDot || hasGlob) {
         // Parent `..` segments (which can escape across symlink ancestors) and unquoted
-        // shell wildcards (which can expand to escaping symlinks) never get readExecOnly (#1780).
+        // shell wildcards — including wildcards introduced via unquoted variable expansion —
+        // never get readExecOnly (#1780).
         candidateReadExecOnly = false;
       }
 
