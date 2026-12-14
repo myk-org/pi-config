@@ -88,6 +88,7 @@ function makeSession(overrides: Partial<SessionInfo> = {}): SessionInfo {
 function invokeApi(
   router: ReturnType<typeof createPidashApiRouter>,
   urlPath: string,
+  opts?: { remoteAddress?: string; host?: string },
 ): Promise<{ statusCode: number; body: any }> {
   return new Promise((resolve) => {
     let statusCode = 0;
@@ -96,8 +97,8 @@ function invokeApi(
     const req = {
       method: "GET",
       url: urlPath,
-      headers: { host: "127.0.0.1:19190" },
-      socket: { remoteAddress: "127.0.0.1" },
+      headers: { host: opts?.host ?? "127.0.0.1:19190" },
+      socket: { remoteAddress: opts?.remoteAddress ?? "127.0.0.1" },
     } as unknown as IncomingMessage;
     const res = {
       get writableEnded() { return ended; },
@@ -128,7 +129,7 @@ describe("PiDash AFK session state", () => {
     assert.equal(client.session.afkActivatedAt, 1700000000000);
   });
 
-  it("clears afkReason and afkScope when updatePidashSession disables afkActive", () => {
+  it("clears AFK metadata when updatePidashSession disables afkActive", () => {
     const session = makeSession({ afkActive: true, afkReason: "manual", afkScope: "local", afkActivatedAt: 12345 });
     updatePidashSession(session, { afkActive: false, afkReason: null, afkScope: null, afkActivatedAt: null });
     assert.equal(session.afkActive, false);
@@ -146,7 +147,7 @@ describe("PiDash AFK session state", () => {
     assert.equal(wire.session.afkActivatedAt, null);
   });
 
-  it("removes stale afkReason and afkScope in mergeSessionUpdate when afkActive turns false", () => {
+  it("removes stale AFK metadata in mergeSessionUpdate when afkActive turns false", () => {
     const prev = makeSession({ afkActive: true, afkReason: "auto", afkScope: "global", afkActivatedAt: 999 });
     const next = mergeSessionUpdate(prev, { afkActive: false, afkReason: null as any, afkScope: null as any, afkActivatedAt: null as any });
     assert.equal(next.afkActive, false);
@@ -285,7 +286,7 @@ describe("PiDash loopback /api/* AFK exposure", () => {
     }
   });
 
-  it("exposes sessions AFK counts and globalAfk summary on /api/status", async () => {
+  it("exposes globalAfk summary on /api/status for loopback callers", async () => {
     const cwd = makeTempDir("pidash-api-afk-");
     const piClients = new Map<string, PiClient>();
     registerPidashSession(piClients, { send() {} }, { sessionId: "s1", pid: 1, cwd, afkActive: true, afkReason: "auto", afkScope: "global" }, () => {});
@@ -335,6 +336,44 @@ describe("PiDash loopback /api/* AFK exposure", () => {
     assert.equal(afkSess.afkActive, true);
     assert.equal(afkSess.afkReason, "auto");
     assert.equal(afkSess.afkScope, "global");
+  });
+
+  it("redacts sourceSessionKey and sourcePid from /api/status globalAfk for non-loopback LAN callers", async () => {
+    const cwd = makeTempDir("pidash-api-afk-lan-");
+    const piClients = new Map<string, PiClient>();
+    writeGlobalAfkPresence(
+      {
+        version: 1,
+        away: true,
+        reason: "manual",
+        activatedAt: 1700000000000,
+        sourceSessionKey: "secret-session-key",
+        sourcePid: 4242,
+      },
+      isolatedAfkFile,
+    );
+
+    const router = createPidashApiRouter({
+      getPort: () => 19190,
+      getBind: () => "0.0.0.0",
+      getPiClients: () => piClients,
+      getBrowserCount: () => 0,
+      getAsyncAgents: () => [],
+      defaultCwd: cwd,
+      env: { ...process.env, PI_AFK_FILE: isolatedAfkFile },
+      probeLocalHttp: async () => null,
+      execVersionCmd: async () => null,
+    });
+
+    const { statusCode, body } = await invokeApi(router, `/api/status?cwd=${encodeURIComponent(cwd)}`, {
+      remoteAddress: "192.168.1.50",
+      host: "192.168.1.10:19190",
+    });
+    assert.equal(statusCode, 200);
+    assert.equal(body.globalAfk.away, true);
+    assert.equal(body.globalAfk.reason, "manual");
+    assert.equal("sourceSessionKey" in body.globalAfk, false);
+    assert.equal("sourcePid" in body.globalAfk, false);
   });
 
   it("drops unknown fields when reading ~/.pi/afk.json for /api/status", async () => {

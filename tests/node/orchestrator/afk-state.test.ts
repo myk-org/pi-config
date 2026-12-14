@@ -133,15 +133,13 @@ describe("renderAfkBadge theme receiver (#1552)", () => {
     assert.deepEqual(statuses, [{ key: "0-afk", value: "AFK" }]);
   });
 
-  it("renders AFK (local) badge and preserves theme receiver on /afk --local", async () => {
+  it("preserves theme receiver for AFK (local) badge on /afk --local", async () => {
     const { pi, fire } = makeFakePi();
     registerAfkState(pi);
     const { ctx, statuses } = makeCtx(new StrictTheme(), "sess-1552-local");
 
-    const res = await fire("input", { text: "/afk --local finish checks", source: "user" }, ctx);
+    await fire("input", { text: "/afk --local finish checks", source: "user" }, ctx);
 
-    assert.deepEqual(res, { action: "transform", text: "/afk finish checks" });
-    assert.equal(getAfkState(ctx).afkScope, "local");
     assert.deepEqual(statuses, [{ key: "0-afk", value: "\x1b[33mAFK (local)\x1b[0m" }]);
   });
 });

@@ -3110,8 +3110,13 @@ export function createPidashApiRouter(deps: PidashApiDeps) {
             away: rawGlobalAfk?.away === true,
             reason: rawGlobalAfk?.away === true ? (rawGlobalAfk.reason ?? "manual") : null,
             activatedAt: rawGlobalAfk?.away === true ? (rawGlobalAfk.activatedAt ?? null) : null,
-            sourceSessionKey: rawGlobalAfk?.away === true ? (rawGlobalAfk.sourceSessionKey ?? null) : null,
-            sourcePid: rawGlobalAfk?.away === true ? (rawGlobalAfk.sourcePid ?? null) : null,
+            // Redact backing session identity and PID for non-loopback LAN viewers (#1784).
+            ...(!remoteCaller
+              ? {
+                  sourceSessionKey: rawGlobalAfk?.away === true ? (rawGlobalAfk.sourceSessionKey ?? null) : null,
+                  sourcePid: rawGlobalAfk?.away === true ? (rawGlobalAfk.sourcePid ?? null) : null,
+                }
+              : {}),
             timeoutMinutes:
               rawGlobalAfk?.away === true && rawGlobalAfk.reason === "auto"
                 ? (rawGlobalAfk.timeoutMinutes ?? null)

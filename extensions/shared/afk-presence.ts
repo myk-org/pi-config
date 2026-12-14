@@ -36,6 +36,8 @@ export interface GlobalAfkPresence {
   sourceSessionKey?: string;
   sourcePid?: number;
   timeoutMinutes?: number;
+  /** Epoch ms of the most recent verified interactive human input across sessions (#1784). */
+  lastHumanActivityAt?: number;
 }
 
 export interface ParsedManualAfkCommand {
@@ -88,10 +90,18 @@ export function sanitizeGlobalAfkPresence(raw: unknown): GlobalAfkPresence | nul
   const obj = raw as Record<string, unknown>;
   if (typeof obj.away !== "boolean") return null;
 
+  const lastHumanActivityAt =
+    typeof obj.lastHumanActivityAt === "number" &&
+    Number.isFinite(obj.lastHumanActivityAt) &&
+    obj.lastHumanActivityAt > 0
+      ? obj.lastHumanActivityAt
+      : undefined;
+
   if (!obj.away) {
     return {
       version: GLOBAL_AFK_SCHEMA_VERSION,
       away: false,
+      ...(lastHumanActivityAt !== undefined ? { lastHumanActivityAt } : {}),
     };
   }
 
@@ -100,6 +110,7 @@ export function sanitizeGlobalAfkPresence(raw: unknown): GlobalAfkPresence | nul
     version: GLOBAL_AFK_SCHEMA_VERSION,
     away: true,
     reason,
+    ...(lastHumanActivityAt !== undefined ? { lastHumanActivityAt } : {}),
   };
   if (typeof obj.activatedAt === "number" && Number.isFinite(obj.activatedAt) && obj.activatedAt > 0) {
     presence.activatedAt = obj.activatedAt;
