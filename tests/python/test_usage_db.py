@@ -2163,3 +2163,59 @@ def test_confined_open_supports_non_dirfd_platform_fallback(tmp_path: Path, monk
     fd, st = opened
     os.close(fd)
     assert stat.S_ISREG(st.st_mode)
+
+
+def test_sandbox_budget_cutoff_mid_record_resumes_on_next_sync(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    sessions_dir = tmp_path / "sessions"
+    sessions_dir.mkdir(parents=True)
+    sandboxes_dir = tmp_path / "sandboxes"
+    sb_dir = sandboxes_dir / "pi-peer-budget-mid-99999999"
+    sb_sess = sb_dir / "agent-dir" / "sessions" / "--workspace--"
+    sb_sess.mkdir(parents=True)
+    db_path = tmp_path / "usage.db"
+
+    header = _session_header("mid-1", str(sb_dir / "workspace"), "2026-05-10T10:00:00Z")
+    turn1 = _assistant_turn(
+        ts="2026-05-10T10:01:00Z", provider="google", model="gemini-4-carbon", inp=100, out=50, cost_total=0.25
+    )
+    turn2 = _assistant_turn(
+        ts="2026-05-10T10:02:00Z", provider="google", model="gemini-4-carbon", inp=200, out=80, cost_total=0.50
+    )
+    (sb_sess / "mid.jsonl").write_text(header + turn1 + turn2, encoding="utf-8")
+
+    # Set budget to cut off right inside turn2 (after header + turn1, before end of turn2)
+    cutoff_budget = len((header + turn1).encode("utf-8")) + 20
+    monkeypatch.setattr(usage_db, "_MAX_SANDBOX_SYNC_BYTES", cutoff_budget)
+
+    first = usage_db.sync_and_query_usage(
+        period="all",
+        db_path=db_path,
+        sessions_dir=sessions_dir,
+        sandboxes_dir=sandboxes_dir,
+        coms_peers_dir=tmp_path / "empty-peers",
+        force=True,
+    )
+    assert first["totals"]["turns"] == 1
+    assert first["totals"]["cost_usd"] == pytest.approx(0.25)
+
+    # Without modifying the completed file on disk, the next sync must resume and capture turn2
+    second = usage_db.sync_and_query_usage(
+        period="all",
+        db_path=db_path,
+        sessions_dir=sessions_dir,
+        sandboxes_dir=sandboxes_dir,
+        coms_peers_dir=tmp_path / "empty-peers",
+        force=True,
+    )
+    assert second["totals"]["turns"] == 2
+    assert second["totals"]["cost_usd"] == pytest.approx(0.75)
+
+    # Once fully indexed, a third sync performs 0 updates
+    third_stats = usage_db.sync_usage_db(
+        db_path=db_path,
+        sessions_dir=sessions_dir,
+        sandboxes_dir=sandboxes_dir,
+        coms_peers_dir=tmp_path / "empty-peers",
+        force=True,
+    )
+    assert third_stats["files_updated"] == 0

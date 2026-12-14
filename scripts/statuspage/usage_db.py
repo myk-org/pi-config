@@ -1150,42 +1150,44 @@ def _read_bounded_line(
     fh: Any,
     max_line_bytes: int,
     max_drain_bytes: int | None = None,
-) -> tuple[bytes, int, bool]:
+) -> tuple[bytes, int, bool, bool]:
     """Read one ``\\n``-terminated line without unbounded memory buffering or unbounded draining.
 
-    Returns ``(line_bytes, consumed_bytes, oversized)``.
-    - Normal incomplete trailing lines (``<= max_line_bytes``, no ``\\n``) return ``(b"", 0, False)``.
+    Returns ``(line_bytes, consumed_bytes, oversized, budget_hit)``.
+    - Normal incomplete trailing lines (``<= max_line_bytes``, no ``\\n``) return ``(b"", 0, False, False)``.
+    - A line cut off by ``max_drain_bytes`` before ``\\n`` returns ``(b"", 0, False, True)`` so the caller
+      keeps ``stored_size = new_offset`` and resumes reading on the next sync pass.
     - Lines exceeding ``max_line_bytes`` (with or without ``\\n``) drain up to ``max_drain_bytes``
-      in bounded chunks and return ``(b"", consumed, True)`` so ``new_offset`` advances past the
-      oversized bytes and the caller never holds the sync lock beyond its byte budget.
+      in bounded chunks and return ``(b"", consumed, True, budget_hit)`` so ``new_offset`` advances past
+      the oversized bytes and the caller never holds the sync lock beyond its byte budget.
     """
     read_cap = max_line_bytes + 1
     if max_drain_bytes is not None and max_drain_bytes > 0:
         read_cap = min(read_cap, max_drain_bytes)
     chunk = fh.readline(read_cap)
     if not chunk:
-        return b"", 0, False
+        return b"", 0, False, False
     if chunk.endswith(b"\n"):
         if len(chunk) <= max_line_bytes:
-            return chunk, len(chunk), False
-        return b"", len(chunk), True
+            return chunk, len(chunk), False, False
+        return b"", len(chunk), True, False
     if len(chunk) <= max_line_bytes:
         if max_drain_bytes is not None and len(chunk) >= max_drain_bytes:
             # Stopped by remaining sync budget before hitting '\n' on a line <= max_line_bytes;
-            # leave unconsumed so the next sync pass can read the complete line.
-            return b"", 0, False
-        return b"", 0, False
+            # flag budget_hit=True so the next sync pass resumes from this offset even if the file is idle.
+            return b"", 0, False, True
+        return b"", 0, False, False
     consumed = len(chunk)
     drain_limit = max_drain_bytes if max_drain_bytes is not None else _MAX_SANDBOX_SYNC_BYTES
     while consumed < drain_limit:
         step = min(_DRAIN_CHUNK_BYTES, drain_limit - consumed)
         more = fh.readline(step)
         if not more:
-            return b"", consumed, True
+            return b"", consumed, True, False
         consumed += len(more)
         if more.endswith(b"\n"):
-            return b"", consumed, True
-    return b"", consumed, True
+            return b"", consumed, True, False
+    return b"", consumed, True, True
 
 
 def _parse_file_delta(
@@ -1197,6 +1199,7 @@ def _parse_file_delta(
     *,
     fh: Any | None = None,
     max_bytes: int | None = None,
+    budget_hit_out: list[bool] | None = None,
 ) -> tuple[int, dict[tuple[str, str, str, str], list[Any]], dict[str, str]]:
     """Read complete ``\\n``-terminated lines from ``start_offset`` and return delta buckets.
 
@@ -1218,6 +1221,8 @@ def _parse_file_delta(
             if max_bytes is not None:
                 remaining_budget = max_bytes - bytes_consumed
                 if remaining_budget <= 0:
+                    if budget_hit_out is not None:
+                        budget_hit_out.append(True)
                     log.warning(
                         "session_sync_byte_budget_reached path=%s offset=%d budget=%d",
                         file_path,
@@ -1225,8 +1230,19 @@ def _parse_file_delta(
                         max_bytes,
                     )
                     break
-            raw_line, consumed_len, oversized = _read_bounded_line(stream, _MAX_LINE_BYTES, remaining_budget)
+            raw_line, consumed_len, oversized, budget_hit = _read_bounded_line(
+                stream, _MAX_LINE_BYTES, remaining_budget
+            )
+            if budget_hit and budget_hit_out is not None:
+                budget_hit_out.append(True)
             if consumed_len == 0:
+                if budget_hit:
+                    log.warning(
+                        "session_sync_byte_budget_reached path=%s offset=%d budget=%d",
+                        file_path,
+                        new_offset,
+                        max_bytes or 0,
+                    )
                 break
             new_offset += consumed_len
             bytes_consumed += consumed_len
@@ -1238,6 +1254,8 @@ def _parse_file_delta(
                     line_num,
                     consumed_len,
                 )
+                if budget_hit:
+                    break
                 continue
 
             # Fast byte-level pre-filter before json.loads to skip bulky tool outputs cheaply.
@@ -1633,6 +1651,7 @@ def sync_usage_db(
                                 continue
 
                             sync_byte_budget = _MAX_SANDBOX_SYNC_BYTES if source_kind == "sandbox" else None
+                            budget_hit_flag: list[bool] = []
                             new_offset, deltas, updated_meta = _parse_file_delta(
                                 file_path,
                                 parent_dir_name,
@@ -1641,6 +1660,7 @@ def sync_usage_db(
                                 base_meta,
                                 fh=fh,
                                 max_bytes=sync_byte_budget,
+                                budget_hit_out=budget_hit_flag,
                             )
                             new_prefix_hash = _compute_prefix_hash_fh(fh, new_offset)
                     except (OSError, RecursionError, ValueError, OverflowError, MemoryError) as exc:
@@ -1668,14 +1688,11 @@ def sync_usage_db(
                         deltas = _rekey_peer_deltas(deltas)
                     promote_to_peer = not is_full_reindex and not prev_is_peer and effective_is_peer
 
-                    # Store new_offset when stopped early by the sandbox byte budget so the next sync
-                    # resumes incrementally; otherwise store live_st.st_size so idle files with a
-                    # crashed partial trailing line incur 0 I/O on subsequent passes.
-                    hit_budget = (
-                        source_kind == "sandbox"
-                        and (new_offset - start_offset) >= _MAX_SANDBOX_SYNC_BYTES
-                        and new_offset < live_st.st_size
-                    )
+                    # Store new_offset when stopped early by the sandbox byte budget (including when the
+                    # budget cut off mid-record) so the next sync resumes incrementally even on idle files;
+                    # otherwise store live_st.st_size so idle files with a crashed partial trailing line
+                    # incur 0 I/O on subsequent passes.
+                    hit_budget = bool(budget_hit_flag) and new_offset < live_st.st_size
                     stored_size = new_offset if hit_budget else live_st.st_size
                     pending_updates.append((
                         is_full_reindex,
