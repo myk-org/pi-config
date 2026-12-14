@@ -8,6 +8,7 @@ import { EventEmitter } from "node:events";
 import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { after, describe, it } from "node:test";
+import type { ExtensionUIContext } from "@earendil-works/pi-coding-agent";
 import { buildPeerInfoRow } from "../../../extensions/coms/coms-drilldown.js";
 import { buildPeerSpawn, formatPeerDetailLines, isValidPeerModelToken, listStoppedSupervisedPeers } from "../../../extensions/coms/coms-peers.js";
 import { openComsPeersOverlay } from "../../../extensions/coms/coms-peers-ui.js";
@@ -22,7 +23,6 @@ import {
   isValidPeerModelToken as isValidPodmanModelToken,
   resolveProviderPassthroughEnvKeys,
 } from "../../../scripts/podman-peer-image.mjs";
-import type { ExtensionUIContext } from "@earendil-works/pi-coding-agent";
 import { fakeCommandCtx, fakeCustom, type FakeCustomFactory } from "../helpers/fake-extension-ctx.js";
 import { isolatedChildEnv } from "../helpers/isolated-env.js";
 import { withSubagentChildEnv } from "../helpers/subagent-env.js";
@@ -42,9 +42,8 @@ function mkTmp(prefix: string): string {
 
 async function stopSupervisorGracefully(child: ChildProcess, recordPath: string, timeoutMs = 4000): Promise<number | null> {
   if (child.exitCode !== null || child.signalCode !== null) return child.exitCode;
-  const exitCode = await new Promise<number | null>((resolve) => {
+  return await new Promise<number | null>((resolve) => {
     const timer = setTimeout(() => {
-      // Escalate cleanly: terminate recorded child PID before SIGKILLing supervisor so fake `pi` never orphans.
       try {
         const rec = JSON.parse(readFileSync(recordPath, "utf8"));
         if (Number.isInteger(rec?.childPid) && rec.childPid > 0) {
@@ -60,7 +59,6 @@ async function stopSupervisorGracefully(child: ChildProcess, recordPath: string,
     });
     try { child.kill("SIGTERM"); } catch { /* already gone */ }
   });
-  return exitCode;
 }
 
 after(async () => {
@@ -106,7 +104,6 @@ function makeSupervisorHarness() {
   const outFile = join(root, "pi-observed.json");
   const readyFile = join(root, "ready");
   for (const d of [home, bin, coms]) mkdirSync(d, { recursive: true });
-  // Fake `pi` exits on SIGTERM, stdin EOF, or 15s safety deadline so failed tests never orphan children.
   writeFileSync(
     join(bin, "pi"),
     `#!/usr/bin/env node
@@ -164,9 +161,8 @@ async function launchSupervisor(
 describe("buildPeerSpawn model/provider flags (#1770)", () => {
   const sup = "/opt/pi-config/scripts/coms-peer-supervisor.mjs";
 
-  it("appends --provider and --model flags for valid tokens including slashed model IDs", () => {
+  it("appends --provider and --model flags for standard tokens", () => {
     assert.equal(isValidPeerModelToken("google"), true);
-    assert.equal(isValidPeerModelToken("anthropic/claude-sonnet-4"), true);
     assert.equal(isValidPodmanModelToken("gemini-4-carbon"), true);
 
     const ok = buildPeerSpawn(sup, {
@@ -188,7 +184,10 @@ describe("buildPeerSpawn model/provider flags (#1770)", () => {
         "--model", "gemini-4-carbon",
       ],
     });
+  });
 
+  it("accepts slash-containing model IDs in buildPeerSpawn", () => {
+    assert.equal(isValidPeerModelToken("anthropic/claude-sonnet-4"), true);
     const slashed = buildPeerSpawn(sup, {
       cname: "worker-2",
       provider: "openrouter",
@@ -201,7 +200,7 @@ describe("buildPeerSpawn model/provider flags (#1770)", () => {
     }
   });
 
-  it("rejects control characters, whitespace, and leading dashes in provider/model tokens", () => {
+  it("rejects control characters, whitespace, or leading dashes in provider/model tokens", () => {
     for (const bad of ["-evil", "--flag", "has space", "line\nbreak", "nul\x00byte", "tab\there"]) {
       assert.equal(buildPeerSpawn(sup, { cname: "w", provider: bad }).ok, false, `provider:${JSON.stringify(bad)}`);
       assert.equal(buildPeerSpawn(sup, { cname: "w", model: bad }).ok, false, `model:${JSON.stringify(bad)}`);
@@ -222,12 +221,12 @@ describe("resolvePeerModelOverride & coms_peer_spawn (#1770)", { concurrency: fa
     ],
   };
 
-  it("returns empty override when model is omitted or blank", () => {
+  it("returns an empty override when model is omitted or blank", () => {
     assert.deepEqual(resolvePeerModelOverride(undefined, { modelRegistry: registry }), { ok: true });
     assert.deepEqual(resolvePeerModelOverride("   ", { modelRegistry: registry }), { ok: true });
   });
 
-  it("resolves explicit provider/model-id pairs including slashed model IDs", () => {
+  it("resolves explicit provider/model-id pairs directly", () => {
     assert.deepEqual(
       resolvePeerModelOverride("google/gemini-4-carbon", { modelRegistry: registry }),
       { ok: true, provider: "google", model: "gemini-4-carbon" },
@@ -238,7 +237,36 @@ describe("resolvePeerModelOverride & coms_peer_spawn (#1770)", { concurrency: fa
     );
   });
 
-  it("resolves bare model IDs using caller active provider first, then unique match", () => {
+  it("prefers exact named provider/model over caller active provider's slashed catalog ID", () => {
+    // Explicit "anthropic/claude-sonnet-4" from list_models always selects native Anthropic even for OpenRouter callers.
+    assert.deepEqual(
+      resolvePeerModelOverride("anthropic/claude-sonnet-4", {
+        model: { provider: "openrouter", id: "meta-llama/llama-4" },
+        modelRegistry: registry,
+      }),
+      { ok: true, provider: "anthropic", model: "claude-sonnet-4" },
+    );
+    // OpenRouter callers can still select OpenRouter's entry explicitly via "openrouter/anthropic/claude-sonnet-4".
+    assert.deepEqual(
+      resolvePeerModelOverride("openrouter/anthropic/claude-sonnet-4", {
+        model: { provider: "openrouter", id: "meta-llama/llama-4" },
+        modelRegistry: registry,
+      }),
+      { ok: true, provider: "openrouter", model: "anthropic/claude-sonnet-4" },
+    );
+  });
+
+  it("falls back to bare resolution for slash-style catalog IDs when no exact qualified pair exists", () => {
+    assert.deepEqual(
+      resolvePeerModelOverride("anthropic/claude-sonnet-4.6", {
+        model: { provider: "google", id: "gemini-4-neon" },
+        modelRegistry: registry,
+      }),
+      { ok: true, provider: "openrouter", model: "anthropic/claude-sonnet-4.6" },
+    );
+  });
+
+  it("resolves bare model IDs via caller active provider first, else unique match", () => {
     assert.deepEqual(
       resolvePeerModelOverride("claude-sonnet-4", {
         model: { provider: "vertex", id: "claude-sonnet-4" },
@@ -255,34 +283,7 @@ describe("resolvePeerModelOverride & coms_peer_spawn (#1770)", { concurrency: fa
     );
   });
 
-  it("honors active provider and bare fallback for slash-style catalog IDs even when prefix matches another provider", () => {
-    // Caller on OpenRouter requesting OpenRouter catalog ID "anthropic/claude-sonnet-4" keeps OpenRouter.
-    assert.deepEqual(
-      resolvePeerModelOverride("anthropic/claude-sonnet-4", {
-        model: { provider: "openrouter", id: "meta-llama/llama-4" },
-        modelRegistry: registry,
-      }),
-      { ok: true, provider: "openrouter", model: "anthropic/claude-sonnet-4" },
-    );
-    // "anthropic/claude-sonnet-4.6" only exists under openrouter even though provider "anthropic" is configured.
-    assert.deepEqual(
-      resolvePeerModelOverride("anthropic/claude-sonnet-4.6", {
-        model: { provider: "google", id: "gemini-4-neon" },
-        modelRegistry: registry,
-      }),
-      { ok: true, provider: "openrouter", model: "anthropic/claude-sonnet-4.6" },
-    );
-    // Caller on Google requesting "anthropic/claude-sonnet-4" resolves explicit native Anthropic pair.
-    assert.deepEqual(
-      resolvePeerModelOverride("anthropic/claude-sonnet-4", {
-        model: { provider: "google", id: "gemini-4-neon" },
-        modelRegistry: registry,
-      }),
-      { ok: true, provider: "anthropic", model: "claude-sonnet-4" },
-    );
-  });
-
-  it("fails fast on ambiguous, unknown, malformed, or registry-less model overrides", () => {
+  it("rejects ambiguous, unknown, malformed, or registry-less model overrides", () => {
     const ambig = resolvePeerModelOverride("claude-sonnet-4", {
       model: { provider: "google", id: "gemini-4-neon" },
       modelRegistry: registry,
@@ -300,7 +301,7 @@ describe("resolvePeerModelOverride & coms_peer_spawn (#1770)", { concurrency: fa
     assert.equal(resolvePeerModelOverride("google/gemini-4-carbon", {}).ok, false);
   });
 
-  it("forwards validated --provider/--model from coms_peer_spawn without touching settings.json", async () => {
+  it("forwards validated --provider/--model from coms_peer_spawn without writing settings.json", async () => {
     const root = mkTmp("coms-peer-model-spawn-");
     const comsDir = join(root, "coms");
     const settingsPath = join(root, "pi-config-settings.json");
@@ -347,8 +348,8 @@ describe("resolvePeerModelOverride & coms_peer_spawn (#1770)", { concurrency: fa
   });
 });
 
-describe("revivePeer model preservation & validation (#1770)", { concurrency: false }, () => {
-  it("preserves provider/model from stopped rows and persisted supervision records", async () => {
+describe("revivePeer model preservation (#1770)", { concurrency: false }, () => {
+  function setupReviveHarness(availableModels?: Array<{ provider: string; id: string }>) {
     const root = mkTmp("coms-peer-model-revive-");
     const comsDir = join(root, "coms");
     const peersDir = join(comsDir, "peers");
@@ -357,54 +358,82 @@ describe("revivePeer model preservation & validation (#1770)", { concurrency: fa
     writeFileSync(settingsPath, JSON.stringify({ coms_peer_sandbox: "off" }));
     setGlobalSettingsPath(settingsPath);
     clearSettingsCache();
-
-    const stoppedRecord = {
-      cname: "revive-me",
-      project: "demo",
-      cwd: root,
-      purpose: "work",
-      provider: "google",
-      model: "gemini-4-carbon",
-      piSessionId: "sess-123",
-      startedAt: "2026-01-01T00:00:00.000Z",
-      exitedAt: "2026-01-01T00:10:00.000Z",
-      exitCode: 0,
+    const spawned: string[][] = [];
+    const spawnStub = ((_cmd: string, args: readonly string[]) => {
+      spawned.push([...args]);
+      return Object.assign(new EventEmitter(), { pid: 42000 + spawned.length, unref: () => {} });
+    }) as any;
+    const { pi, handlers } = makeFakePi();
+    let registered!: ReturnType<typeof registerComs>;
+    withSubagentChildEnv(undefined, () => {
+      registered = registerComs(pi, { comsDir, registerSignalHandlers: false, spawnProcess: spawnStub });
+    });
+    const initLiveRegistry = async () => {
+      if (!availableModels) return;
+      for (const fn of handlers.get("session_start") ?? []) {
+        await fn({ reason: "startup" }, {
+          cwd: root,
+          hasUI: false,
+          model: { provider: "openrouter", id: "meta-llama/llama-4" },
+          modelRegistry: { getAvailable: () => availableModels },
+        });
+      }
     };
-    writeFileSync(join(peersDir, "revive-me@demo.json"), JSON.stringify(stoppedRecord));
+    const cleanup = () => {
+      setGlobalSettingsPath(null);
+      clearSettingsCache();
+    };
+    return { root, peersDir, spawned, registered, initLiveRegistry, cleanup };
+  }
 
-    const stoppedRows = listStoppedSupervisedPeers([stoppedRecord], []);
-    assert.equal(stoppedRows.length, 1);
-    assert.equal(stoppedRows[0]!.provider, "google");
-    assert.equal(stoppedRows[0]!.model, "gemini-4-carbon");
-
+  it("preserves provider/model from stopped rows produced by listStoppedSupervisedPeers", async () => {
+    const h = setupReviveHarness();
     try {
-      const spawned: string[][] = [];
-      const spawnStub = ((_cmd: string, args: readonly string[]) => {
-        spawned.push([...args]);
-        return Object.assign(new EventEmitter(), { pid: 42000 + spawned.length, unref: () => {} });
-      }) as any;
-      const { pi } = makeFakePi();
-      let registered!: ReturnType<typeof registerComs>;
-      withSubagentChildEnv(undefined, () => {
-        registered = registerComs(pi, { comsDir, registerSignalHandlers: false, spawnProcess: spawnStub });
-      });
-
-      const r1 = await registered.revivePeer(stoppedRows[0]!);
-      assert.equal(r1.ok, true);
-      assert.equal(spawned[0]![spawned[0]!.indexOf("--provider") + 1], "google");
-      assert.equal(spawned[0]![spawned[0]!.indexOf("--model") + 1], "gemini-4-carbon");
-
-      // Minimal row without model/provider falls back to persisted supervision record.
-      const { pi: pi2 } = makeFakePi();
-      let registered2!: ReturnType<typeof registerComs>;
-      withSubagentChildEnv(undefined, () => {
-        registered2 = registerComs(pi2, { comsDir, registerSignalHandlers: false, spawnProcess: spawnStub });
-      });
-      const r2 = await registered2.revivePeer({
+      const stoppedRecord = {
+        cname: "revive-me",
         project: "demo",
-        name: "revive-me",
+        cwd: h.root,
+        purpose: "work",
+        provider: "google",
+        model: "gemini-4-carbon",
+        piSessionId: "sess-123",
+        startedAt: "2026-01-01T00:00:00.000Z",
+        exitedAt: "2026-01-01T00:10:00.000Z",
+        exitCode: 0,
+      };
+      const stoppedRows = listStoppedSupervisedPeers([stoppedRecord], []);
+      assert.equal(stoppedRows.length, 1);
+      assert.equal(stoppedRows[0]!.provider, "google");
+      assert.equal(stoppedRows[0]!.model, "gemini-4-carbon");
+
+      const res = await h.registered.revivePeer(stoppedRows[0]!);
+      assert.equal(res.ok, true);
+      assert.equal(h.spawned[0]![h.spawned[0]!.indexOf("--provider") + 1], "google");
+      assert.equal(h.spawned[0]![h.spawned[0]!.indexOf("--model") + 1], "gemini-4-carbon");
+    } finally {
+      h.cleanup();
+    }
+  });
+
+  it("recovers saved provider/model from persisted supervision records when row omits them", async () => {
+    const h = setupReviveHarness();
+    try {
+      writeFileSync(join(h.peersDir, "revive-rec@demo.json"), JSON.stringify({
+        cname: "revive-rec",
+        project: "demo",
+        cwd: h.root,
+        purpose: "work",
+        provider: "google",
+        model: "gemini-4-carbon",
+        startedAt: "2026-01-01T00:00:00.000Z",
+        exitedAt: "2026-01-01T00:10:00.000Z",
+        exitCode: 0,
+      }));
+      const res = await h.registered.revivePeer({
+        project: "demo",
+        name: "revive-rec",
         pid: null,
-        cwd: root,
+        cwd: h.root,
         purpose: "work",
         endpoint: "",
         busy: false,
@@ -414,47 +443,72 @@ describe("revivePeer model preservation & validation (#1770)", { concurrency: fa
         heartbeatAt: null,
         stopped: true,
       });
-      assert.equal(r2.ok, true);
-      assert.equal(spawned[1]![spawned[1]!.indexOf("--provider") + 1], "google");
-      assert.equal(spawned[1]![spawned[1]!.indexOf("--model") + 1], "gemini-4-carbon");
+      assert.equal(res.ok, true);
+      assert.equal(h.spawned[0]![h.spawned[0]!.indexOf("--provider") + 1], "google");
+      assert.equal(h.spawned[0]![h.spawned[0]!.indexOf("--model") + 1], "gemini-4-carbon");
     } finally {
-      setGlobalSettingsPath(null);
-      clearSettingsCache();
+      h.cleanup();
+    }
+  });
+
+  it("preserves partial provider-only or model-only launch settings on revival without rewriting them", async () => {
+    const h = setupReviveHarness([
+      { provider: "google", id: "gemini-4-carbon" },
+      { provider: "openrouter", id: "meta-llama/llama-4" },
+    ]);
+    try {
+      await h.initLiveRegistry();
+      const provOnly = await h.registered.revivePeer({
+        project: "demo",
+        name: "prov-only",
+        pid: null,
+        cwd: h.root,
+        purpose: "work",
+        provider: "google",
+        endpoint: "",
+        busy: false,
+        queueDepth: null,
+        contextUsedPct: null,
+        startedAt: null,
+        heartbeatAt: null,
+        stopped: true,
+      });
+      assert.equal(provOnly.ok, true);
+      assert.equal(h.spawned[0]![h.spawned[0]!.indexOf("--provider") + 1], "google");
+      assert.equal(h.spawned[0]!.includes("--model"), false);
+
+      const modOnly = await h.registered.revivePeer({
+        project: "demo",
+        name: "mod-only",
+        pid: null,
+        cwd: h.root,
+        purpose: "work",
+        model: "gemini-4-carbon",
+        endpoint: "",
+        busy: false,
+        queueDepth: null,
+        contextUsedPct: null,
+        startedAt: null,
+        heartbeatAt: null,
+        stopped: true,
+      });
+      assert.equal(modOnly.ok, true);
+      assert.equal(h.spawned[1]![h.spawned[1]!.indexOf("--model") + 1], "gemini-4-carbon");
+      assert.equal(h.spawned[1]!.includes("--provider"), false);
+    } finally {
+      h.cleanup();
     }
   });
 
   it("refuses to revive a stopped peer when its saved model is no longer available in liveCtx.modelRegistry", async () => {
-    const root = mkTmp("coms-peer-model-revive-unauth-");
-    const comsDir = join(root, "coms");
-    const settingsPath = join(root, "pi-config-settings.json");
-    writeFileSync(settingsPath, JSON.stringify({ coms_peer_sandbox: "off" }));
-    setGlobalSettingsPath(settingsPath);
-    clearSettingsCache();
+    const h = setupReviveHarness([{ provider: "google", id: "gemini-4-neon" }]);
     try {
-      const spawned: string[][] = [];
-      const spawnStub = ((_cmd: string, args: readonly string[]) => {
-        spawned.push([...args]);
-        return Object.assign(new EventEmitter(), { pid: 43001, unref: () => {} });
-      }) as any;
-      const { pi, handlers } = makeFakePi();
-      let registered!: ReturnType<typeof registerComs>;
-      withSubagentChildEnv(undefined, () => {
-        registered = registerComs(pi, { comsDir, registerSignalHandlers: false, spawnProcess: spawnStub });
-      });
-      // Simulate live session where xAI credentials were removed.
-      for (const fn of handlers.get("session_start") ?? []) {
-        await fn({ reason: "startup" }, {
-          cwd: root,
-          hasUI: false,
-          model: { provider: "google", id: "gemini-4-neon" },
-          modelRegistry: { getAvailable: () => [{ provider: "google", id: "gemini-4-neon" }] },
-        });
-      }
-      const outcome = await registered.revivePeer({
+      await h.initLiveRegistry();
+      const outcome = await h.registered.revivePeer({
         project: "demo",
         name: "xai-worker",
         pid: null,
-        cwd: root,
+        cwd: h.root,
         purpose: "old",
         provider: "xai",
         model: "grok-4",
@@ -468,23 +522,25 @@ describe("revivePeer model preservation & validation (#1770)", { concurrency: fa
       });
       assert.equal(outcome.ok, false);
       if (!outcome.ok) assert.match(outcome.reason, /unknown or unavailable/i);
-      assert.equal(spawned.length, 0);
+      assert.equal(h.spawned.length, 0);
     } finally {
-      setGlobalSettingsPath(null);
-      clearSettingsCache();
+      h.cleanup();
     }
   });
 });
 
-describe("coms-peer-supervisor model flags & env scrubbing (#1770)", { concurrency: false }, () => {
-  it("rejects invalid --provider and --model values with exit code 2", () => {
+describe("coms-peer-supervisor model flags (#1770)", { concurrency: false }, () => {
+  it("rejects invalid --provider values with exit code 2", () => {
     const h = makeSupervisorHarness();
     const badProv = spawnSync(process.execPath, [SUPERVISOR_SCRIPT, "p1", "--provider", "-bad"], {
       env: isolatedChildEnv(h.home, { PI_COMS_DIR: h.coms }),
       encoding: "utf8",
     });
     assert.equal(badProv.status, 2);
+  });
 
+  it("rejects invalid --model values with exit code 2", () => {
+    const h = makeSupervisorHarness();
     const badMod = spawnSync(process.execPath, [SUPERVISOR_SCRIPT, "p1", "--model", "bad model"], {
       env: isolatedChildEnv(h.home, { PI_COMS_DIR: h.coms }),
       encoding: "utf8",
@@ -492,7 +548,7 @@ describe("coms-peer-supervisor model flags & env scrubbing (#1770)", { concurren
     assert.equal(badMod.status, 2);
   });
 
-  it("does not misparse --purpose values equal to --model or --provider as flags", async () => {
+  it("does not misparse --purpose values equal to --model as a flag", async () => {
     const h = makeSupervisorHarness();
     const tracked = await launchSupervisor(h, "purpose-edge", ["--purpose", "--model"]);
     try {
@@ -508,14 +564,23 @@ describe("coms-peer-supervisor model flags & env scrubbing (#1770)", { concurren
     }
   });
 
-  it("forwards --provider/--model to native pi, persists state including instanceId, and retains them on SIGTERM", async () => {
+  it("forwards --provider and --model CLI flags to native pi", async () => {
     const h = makeSupervisorHarness();
-    const tracked = await launchSupervisor(h, "peer-m", ["--provider", "google", "--model", "gemini-4-carbon"]);
+    const tracked = await launchSupervisor(h, "peer-argv", ["--provider", "google", "--model", "gemini-4-carbon"]);
     try {
       const observed = JSON.parse(readFileSync(h.outFile, "utf8"));
       assert.equal(observed.argv[observed.argv.indexOf("--provider") + 1], "google");
       assert.equal(observed.argv[observed.argv.indexOf("--model") + 1], "gemini-4-carbon");
+    } finally {
+      await stopSupervisorGracefully(tracked.child, tracked.recordPath);
+      activeSupervisors.delete(tracked);
+    }
+  });
 
+  it("persists provider, model, and instanceId in supervisor state JSON across SIGTERM", async () => {
+    const h = makeSupervisorHarness();
+    const tracked = await launchSupervisor(h, "peer-state", ["--provider", "google", "--model", "gemini-4-carbon"]);
+    try {
       const state = JSON.parse(readFileSync(tracked.recordPath, "utf8"));
       assert.equal(state.provider, "google");
       assert.equal(state.model, "gemini-4-carbon");
@@ -529,6 +594,7 @@ describe("coms-peer-supervisor model flags & env scrubbing (#1770)", { concurren
       const finalState = JSON.parse(readFileSync(tracked.recordPath, "utf8"));
       assert.equal(finalState.provider, "google");
       assert.equal(finalState.model, "gemini-4-carbon");
+      assert.equal(finalState.instanceId, state.instanceId);
     } finally {
       await stopSupervisorGracefully(tracked.child, tracked.recordPath);
       activeSupervisors.delete(tracked);
@@ -560,7 +626,7 @@ describe("coms-peer-supervisor model flags & env scrubbing (#1770)", { concurren
   });
 });
 
-describe("Podman peer model injection & provider credential passthrough (#1770)", () => {
+describe("Podman peer model injection (#1770)", () => {
   const baseOpts = {
     imageTag: "localhost/pi-peer:test12345678",
     piConfigDir: "/opt/pi-config",
@@ -575,11 +641,11 @@ describe("Podman peer model injection & provider credential passthrough (#1770)"
       PI_MODEL: "leaked-model",
       PI_PROVIDER: "leaked-provider",
       PI_PRIMARY_MODEL: "leaked-primary",
-      XAI_API_KEY: "xai-secret-value", // pragma: allowlist secret
+      XAI_API_KEY: "dummy-xai-val", // pragma: allowlist secret — fake fixture
     },
   };
 
-  it("injects validated PI_PEER_PROVIDER/PI_PEER_MODEL and omits parent model env vars in buildPodmanRunArgs", () => {
+  it("injects PI_PEER_PROVIDER and PI_PEER_MODEL without leaking parent model env vars", () => {
     const withModel = buildPodmanRunArgs({ ...baseOpts, provider: "google", model: "gemini-4-carbon" });
     assert.ok(withModel.includes("PI_PEER_PROVIDER=google"));
     assert.ok(withModel.includes("PI_PEER_MODEL=gemini-4-carbon"));
@@ -593,35 +659,69 @@ describe("Podman peer model injection & provider credential passthrough (#1770)"
     assert.equal(withoutModel.some((a: string) => a.startsWith("PI_PEER_MODEL=")), false);
   });
 
-  it("rejects malformed provider/model values in buildPodmanRunArgs", () => {
+  it("rejects malformed provider or model values in buildPodmanRunArgs", () => {
     assert.throws(() => buildPodmanRunArgs({ ...baseOpts, provider: "-bad" }), /Invalid Podman peer provider/);
     assert.throws(() => buildPodmanRunArgs({ ...baseOpts, model: "bad model" }), /Invalid Podman peer model/);
   });
 
-  it("forwards provider-scoped credential env keys by key name (e.g. XAI_API_KEY and models.json apiKey env refs)", () => {
+  it("forwards built-in provider credential env keys by key name (e.g. XAI_API_KEY)", () => {
     const xaiArgs = buildPodmanRunArgs({ ...baseOpts, provider: "xai", model: "grok-4" });
     const xaiIdx = xaiArgs.indexOf("XAI_API_KEY");
     assert.ok(xaiIdx > 0 && xaiArgs[xaiIdx - 1] === "-e");
-    assert.equal(xaiArgs.some((a: string) => a.includes("xai-secret-value")), false);
+    assert.equal(xaiArgs.some((a: string) => a.includes("dummy-xai-val")), false);
+  });
 
-    // Custom models.json env-var apiKey reference is forwarded by key name only.
+  it("forwards custom models.json apiKey and header env refs while blocking reserved container env overrides", () => {
     const tmp = mkTmp("podman-models-json-");
     const modelsJsonPath = join(tmp, "models.json");
-    writeFileSync(modelsJsonPath, JSON.stringify({ providers: { "my-corp": { apiKey: "MY_CORP_TOKEN" } } })); // pragma: allowlist secret
-    assert.deepEqual(resolveProviderPassthroughEnvKeys("my-corp", modelsJsonPath), ["MY_CORP_TOKEN"]);
+    writeFileSync(modelsJsonPath, JSON.stringify({
+      providers: {
+        "my-corp": {
+          apiKey: "MY_CORP_TOKEN", // pragma: allowlist secret
+          headers: {
+            "X-Proxy-Auth": "PROXY_AUTH_TOKEN",
+            "X-Override-Attempt": "PI_CODING_AGENT_DIR",
+          },
+          models: [
+            { id: "corp-v1", headers: { "X-Model-Key": "MODEL_EXTRA_TOKEN", "X-Boundary": "PI_CWD_BOUNDARY_MODE" } },
+          ],
+        },
+      },
+    }));
+
+    const resolved = resolveProviderPassthroughEnvKeys("my-corp", modelsJsonPath);
+    assert.deepEqual(resolved.sort(), ["MODEL_EXTRA_TOKEN", "MY_CORP_TOKEN", "PROXY_AUTH_TOKEN"]);
+
     const customArgs = buildPodmanRunArgs({
       ...baseOpts,
       hostModelsJsonPath: modelsJsonPath,
       provider: "my-corp",
       model: "corp-v1",
-      env: { MY_CORP_TOKEN: "corp-secret" },
+      env: {
+        MY_CORP_TOKEN: "dummy-corp-val",
+        PROXY_AUTH_TOKEN: "dummy-proxy-val",
+        MODEL_EXTRA_TOKEN: "dummy-extra-val",
+        PI_CODING_AGENT_DIR: "/host/override",
+        PI_CWD_BOUNDARY_MODE: "deny",
+      },
     });
-    const corpIdx = customArgs.indexOf("MY_CORP_TOKEN");
-    assert.ok(corpIdx > 0 && customArgs[corpIdx - 1] === "-e");
-    assert.equal(customArgs.some((a: string) => a.includes("corp-secret")), false);
+    for (const expectedKey of ["MY_CORP_TOKEN", "PROXY_AUTH_TOKEN", "MODEL_EXTRA_TOKEN"]) {
+      const idx = customArgs.indexOf(expectedKey);
+      assert.ok(idx > 0 && customArgs[idx - 1] === "-e", `missing -e ${expectedKey}`);
+    }
+    // Container-control vars must never appear as bare host passthrough `-e KEY`.
+    assert.equal(customArgs.includes("PI_CODING_AGENT_DIR"), false);
+    assert.equal(customArgs.includes("PI_CWD_BOUNDARY_MODE"), false);
+    assert.equal(customArgs.some((a: string) => a.includes("dummy-corp-val") || a.includes("dummy-proxy-val")), false);
   });
 
-  it("forwards PI_PEER_PROVIDER/PI_PEER_MODEL to pi --mode rpc in podman-peer-entrypoint.sh and rejects bad tokens", () => {
+  it("handles prototype-named custom providers like constructor without throwing", () => {
+    assert.deepEqual(resolveProviderPassthroughEnvKeys("constructor"), []);
+    const args = buildPodmanRunArgs({ ...baseOpts, provider: "constructor", model: "m1" });
+    assert.ok(args.includes("PI_PEER_PROVIDER=constructor"));
+  });
+
+  it("forwards PI_PEER_PROVIDER and PI_PEER_MODEL in podman-peer-entrypoint.sh", () => {
     const root = mkTmp("podman-entry-model-");
     const peerHome = join(root, "home");
     const bin = join(root, "bin");
@@ -655,11 +755,16 @@ process.exit(0);
     const piArgs = JSON.parse(readFileSync(argsOut, "utf8"));
     assert.equal(piArgs[piArgs.indexOf("--provider") + 1], "google");
     assert.equal(piArgs[piArgs.indexOf("--model") + 1], "gemini-4-carbon");
+  });
 
+  it("exits with code 2 when podman-peer-entrypoint.sh receives an invalid PI_PEER_MODEL", () => {
+    const root = mkTmp("podman-entry-bad-");
+    const peerHome = join(root, "home");
+    const ws = join(root, "ws");
+    for (const d of [peerHome, ws]) mkdirSync(d, { recursive: true });
     const badEntry = spawnSync("bash", [ENTRYPOINT_SCRIPT], {
       cwd: ws,
       env: isolatedChildEnv(peerHome, {
-        PATH: `${bin}:${process.env.PATH}`,
         PI_PEER_HOME: peerHome,
         PI_PEER_CNAME: "pod-m",
         PI_PEER_PROJECT: "proj",
@@ -678,27 +783,32 @@ describe("spawnAsyncAgent liveCtx.model fallback (#1770)", { concurrency: false 
     const settingsPath = join(cwd, "pi-config-settings.json");
     writeFileSync(settingsPath, JSON.stringify(globalSettings));
     const prevInterval = global.setInterval;
-    setGlobalSettingsPath(settingsPath);
-    clearSettingsCache();
-    global.setInterval = (() => ({ unref() {} })) as any;
-    const { pi, handlers } = makeFakePi();
-    let api!: ReturnType<typeof registerAsyncAgents>;
-    withSubagentChildEnv(undefined, () => {
-      api = registerAsyncAgents(pi, () => {}, {
-        spawnProcess: (() => Object.assign(new EventEmitter(), { pid: 55001, unref: () => {} })) as any,
-      });
-    });
-    handlers.get("session_start")![0]({}, {
-      cwd,
-      model: { provider: "google", id: "gemini-4-carbon", contextWindow: 1_000_000 },
-      sessionManager: { getCwd: () => cwd, getSessionId: () => "peer-sess" },
-    });
     const cleanup = () => {
       global.setInterval = prevInterval;
       setGlobalSettingsPath(null);
       clearSettingsCache();
     };
-    return { cwd, api, cleanup, worker: { name: "worker", source: "user", systemPrompt: "" } as any };
+    try {
+      setGlobalSettingsPath(settingsPath);
+      clearSettingsCache();
+      global.setInterval = (() => ({ unref() {} })) as any;
+      const { pi, handlers } = makeFakePi();
+      let api!: ReturnType<typeof registerAsyncAgents>;
+      withSubagentChildEnv(undefined, () => {
+        api = registerAsyncAgents(pi, () => {}, {
+          spawnProcess: (() => Object.assign(new EventEmitter(), { pid: 55001, unref: () => {} })) as any,
+        });
+      });
+      handlers.get("session_start")![0]({}, {
+        cwd,
+        model: { provider: "google", id: "gemini-4-carbon", contextWindow: 1_000_000 },
+        sessionManager: { getCwd: () => cwd, getSessionId: () => "peer-sess" },
+      });
+      return { cwd, api, cleanup, worker: { name: "worker", source: "user", systemPrompt: "" } as any };
+    } catch (err) {
+      cleanup();
+      throw err;
+    }
   }
 
   it("inherits liveCtx.model id and provider when parentModelId/parentProvider and overrides are omitted", () => {
@@ -714,51 +824,49 @@ describe("spawnAsyncAgent liveCtx.model fallback (#1770)", { concurrency: false 
     }
   });
 
-  it("does not inject liveCtx.model.provider when a bare explicit override, agent_model, or parentModelId selects another model", () => {
-    // 1. Bare explicit model (e.g. cron task.model or async revive saved model)
-    const h1 = setupAsyncHarness();
+  it("omits liveCtx.model.provider when a bare explicit override or bare parentModelId selects another model", () => {
+    const h = setupAsyncHarness();
     try {
-      const bareExplicit = h1.api.spawnAsyncAgent("worker", "cron bare", h1.cwd, [h1.worker], {
+      const bareExplicit = h.api.spawnAsyncAgent("worker", "cron bare", h.cwd, [h.worker], {
         explicit: { model: "claude-sonnet-4" },
       });
-      const cfg1 = JSON.parse(readFileSync(join(h1.cwd, ".pi", "tmp", `async-cfg-${bareExplicit.id}.json`), "utf8"));
+      const cfg1 = JSON.parse(readFileSync(join(h.cwd, ".pi", "tmp", `async-cfg-${bareExplicit.id}.json`), "utf8"));
       assert.equal(cfg1.piArgs[cfg1.piArgs.indexOf("--model") + 1], "claude-sonnet-4");
       assert.equal(cfg1.piArgs.includes("--provider"), false);
 
-      // Explicit provider+model still wins
-      const fullExplicit = h1.api.spawnAsyncAgent("worker", "override", h1.cwd, [h1.worker], {
+      const fullExplicit = h.api.spawnAsyncAgent("worker", "override", h.cwd, [h.worker], {
         explicit: { provider: "anthropic", model: "claude-sonnet-4" },
       });
-      const cfg2 = JSON.parse(readFileSync(join(h1.cwd, ".pi", "tmp", `async-cfg-${fullExplicit.id}.json`), "utf8"));
+      const cfg2 = JSON.parse(readFileSync(join(h.cwd, ".pi", "tmp", `async-cfg-${fullExplicit.id}.json`), "utf8"));
       assert.equal(cfg2.piArgs[cfg2.piArgs.indexOf("--provider") + 1], "anthropic");
       assert.equal(cfg2.piArgs[cfg2.piArgs.indexOf("--model") + 1], "claude-sonnet-4");
 
-      // Bare parentModelId (e.g. dream internal_operations_model without provider)
-      const bareParent = h1.api.spawnAsyncAgent("worker", "dream bare", h1.cwd, [h1.worker], {
+      const bareParent = h.api.spawnAsyncAgent("worker", "dream bare", h.cwd, [h.worker], {
         parentModelId: "claude-haiku-4",
       });
-      const cfg3 = JSON.parse(readFileSync(join(h1.cwd, ".pi", "tmp", `async-cfg-${bareParent.id}.json`), "utf8"));
+      const cfg3 = JSON.parse(readFileSync(join(h.cwd, ".pi", "tmp", `async-cfg-${bareParent.id}.json`), "utf8"));
       assert.equal(cfg3.piArgs[cfg3.piArgs.indexOf("--model") + 1], "claude-haiku-4");
       assert.equal(cfg3.piArgs.includes("--provider"), false);
     } finally {
-      h1.cleanup();
+      h.cleanup();
     }
+  });
 
-    // 2. Configured agent_model without agent_provider does not receive unrelated liveCtx.model.provider
-    const h2 = setupAsyncHarness({ agent_model: "claude-opus-4" });
+  it("omits liveCtx.model.provider when agent_model is configured without agent_provider", () => {
+    const h = setupAsyncHarness({ agent_model: "claude-opus-4" });
     try {
-      const cfgAgent = h2.api.spawnAsyncAgent("worker", "configured model", h2.cwd, [h2.worker]);
-      const cfg = JSON.parse(readFileSync(join(h2.cwd, ".pi", "tmp", `async-cfg-${cfgAgent.id}.json`), "utf8"));
+      const job = h.api.spawnAsyncAgent("worker", "configured model", h.cwd, [h.worker]);
+      const cfg = JSON.parse(readFileSync(join(h.cwd, ".pi", "tmp", `async-cfg-${job.id}.json`), "utf8"));
       assert.equal(cfg.piArgs[cfg.piArgs.indexOf("--model") + 1], "claude-opus-4");
       assert.equal(cfg.piArgs.includes("--provider"), false);
     } finally {
-      h2.cleanup();
+      h.cleanup();
     }
   });
 });
 
 describe("PiDash /api/peers & /coms detail model exposure (#1770)", () => {
-  it("separates peer-reported active provider/model from verified requestedProvider/requestedModel and isolates stale/resumed records", () => {
+  it("exposes peer-reported active provider/model separately from verified requested launch settings", () => {
     const root = mkTmp("pidash-peer-model-");
     const comsDir = join(root, "coms");
     const reg = new ComsRegistry(comsDir);
@@ -770,7 +878,6 @@ describe("PiDash /api/peers & /coms detail model exposure (#1770)", () => {
       return p;
     };
 
-    // 1. Live peer with matching instanceId (active + requested provider/model)
     reg.writeEntryAtomic({
       coms_session_id: "s-1",
       name: "carbon-peer",
@@ -789,7 +896,6 @@ describe("PiDash /api/peers & /coms detail model exposure (#1770)", () => {
       instance_id: "inst-live-1",
     }, "demo");
 
-    // 2. Live peer reporting model WITHOUT provider (must NOT synthesize google/claude-sonnet-4 from requestedProvider)
     reg.writeEntryAtomic({
       coms_session_id: "s-2",
       name: "switched-peer",
@@ -804,25 +910,6 @@ describe("PiDash /api/peers & /coms detail model exposure (#1770)", () => {
       explicit: false,
       version: 1,
       instance_id: "inst-live-2",
-    }, "demo");
-
-    // 3. New peer resuming the same Pi session as an unretired crashed predecessor (different instanceId & childPid)
-    reg.writeEntryAtomic({
-      coms_session_id: "s-3",
-      name: "resumed-peer",
-      purpose: "resumed",
-      provider: "anthropic",
-      model: "claude-sonnet-4",
-      color: "#fff",
-      pid: process.pid,
-      endpoint: mkSock("s-3"),
-      cwd: root,
-      started_at: new Date(now).toISOString(),
-      heartbeat_at: new Date(now).toISOString(),
-      explicit: false,
-      version: 1,
-      pi_session_id: "shared-resumed-sess",
-      instance_id: "inst-new-3",
     }, "demo");
 
     mkdirSync(reg.peersDir(), { recursive: true });
@@ -845,17 +932,6 @@ describe("PiDash /api/peers & /coms detail model exposure (#1770)", () => {
       model: "gemini-4-carbon",
       startedAt: new Date(now).toISOString(),
     }));
-    writeFileSync(join(reg.peersDir(), "resumed-peer@demo.json"), JSON.stringify({
-      cname: "resumed-peer",
-      project: "demo",
-      instanceId: "inst-old-crashed-3",
-      pid: 99999998,
-      childPid: 99999999,
-      provider: "stale-prov",
-      model: "stale-model",
-      piSessionId: "shared-resumed-sess",
-      startedAt: new Date(now - 60_000).toISOString(),
-    }));
 
     const apiSummary = collectPeers(
       {
@@ -877,28 +953,13 @@ describe("PiDash /api/peers & /coms detail model exposure (#1770)", () => {
     assert.equal(carbon.requestedProvider, "google");
     assert.equal(carbon.requestedModel, "gemini-4-carbon");
 
-    // Active provider stays null when peer did not report one (no false google/claude-sonnet-4 pair).
     const switched = apiSummary.peers.find((p) => p.name === "switched-peer")!;
     assert.equal(switched.provider, null);
     assert.equal(switched.model, "claude-sonnet-4");
     assert.equal(switched.requestedProvider, "google");
     assert.equal(switched.requestedModel, "gemini-4-carbon");
 
-    // Crashed predecessor sharing piSessionId never leaks stale requested model to replacement launch.
-    const resumed = apiSummary.peers.find((p) => p.name === "resumed-peer")!;
-    assert.equal(resumed.provider, "anthropic");
-    assert.equal(resumed.model, "claude-sonnet-4");
-    assert.equal(resumed.requestedProvider, null);
-    assert.equal(resumed.requestedModel, null);
-
-    // attachSupervisionMeta & buildPidashComsPeersPayload preserve exact same separation.
     const enriched = attachSupervisionMeta(reg.readLiveRows(now), reg.readSupervisionRecords());
-    const enrichedSwitched = enriched.find((r) => r.name === "switched-peer")!;
-    assert.equal(enrichedSwitched.provider, null);
-    assert.equal(enrichedSwitched.model, "claude-sonnet-4");
-    assert.equal(enrichedSwitched.requestedProvider, "google");
-    assert.equal(enrichedSwitched.requestedModel, "gemini-4-carbon");
-
     const payload = buildPidashComsPeersPayload({
       rows: enriched,
       cards: [],
@@ -914,21 +975,124 @@ describe("PiDash /api/peers & /coms detail model exposure (#1770)", () => {
     assert.equal(uiSwitched.requestedModel, "gemini-4-carbon");
   });
 
-  it("renders Model row in live drilldown buildPeerInfoRow, formatPeerDetailLines, and stopped-peer overlay detail", async () => {
+  it("isolates replacement peers from stale supervision records on resumed sessions or dead legacy Podman containers", () => {
+    const root = mkTmp("pidash-peer-stale-");
+    const comsDir = join(root, "coms");
+    const reg = new ComsRegistry(comsDir);
+    const now = 1_750_000_000_000;
+    const mkSock = (name: string) => {
+      const p = join(comsDir, "sockets", `${name}.sock`);
+      mkdirSync(join(comsDir, "sockets"), { recursive: true });
+      writeFileSync(p, "");
+      return p;
+    };
+
+    // Resumed session with different instanceId
+    reg.writeEntryAtomic({
+      coms_session_id: "s-3",
+      name: "resumed-peer",
+      purpose: "resumed",
+      provider: "anthropic",
+      model: "claude-sonnet-4",
+      color: "#fff",
+      pid: process.pid,
+      endpoint: mkSock("s-3"),
+      cwd: root,
+      started_at: new Date(now).toISOString(),
+      heartbeat_at: new Date(now).toISOString(),
+      explicit: false,
+      version: 1,
+      pi_session_id: "shared-resumed-sess",
+      instance_id: "inst-new-3",
+    }, "demo");
+
+    // Legacy Podman container reuse with dead predecessor supervisor (no instanceId)
+    reg.writeEntryAtomic({
+      coms_session_id: "s-4",
+      name: "legacy-pod",
+      purpose: "restarted",
+      provider: "google",
+      model: "gemini-4-neon",
+      color: "#fff",
+      pid: 0,
+      container: "pi-peer-demo-legacy-pod-12345678",
+      endpoint: mkSock("s-4"),
+      cwd: root,
+      started_at: new Date(now).toISOString(),
+      heartbeat_at: new Date(now).toISOString(),
+      explicit: false,
+      version: 1,
+    }, "demo");
+
+    mkdirSync(reg.peersDir(), { recursive: true });
+    writeFileSync(join(reg.peersDir(), "resumed-peer@demo.json"), JSON.stringify({
+      cname: "resumed-peer",
+      project: "demo",
+      instanceId: "inst-old-crashed-3",
+      pid: 99999998,
+      childPid: 99999999,
+      provider: "stale-prov",
+      model: "stale-model",
+      piSessionId: "shared-resumed-sess",
+      startedAt: new Date(now - 60_000).toISOString(),
+    }));
+    writeFileSync(join(reg.peersDir(), "legacy-pod@demo.json"), JSON.stringify({
+      cname: "legacy-pod",
+      project: "demo",
+      pid: 99999997,
+      childPid: 99999996,
+      sandbox: "podman",
+      container: "pi-peer-demo-legacy-pod-12345678",
+      provider: "old-pod-prov",
+      model: "old-pod-model",
+      startedAt: new Date(now - 60_000).toISOString(),
+    }));
+
+    const apiSummary = collectPeers(
+      {
+        getPort: () => 19190,
+        getPiClients: () => new Map(),
+        getBrowserCount: () => 0,
+        getAsyncAgents: () => [],
+        comsDir,
+        defaultCwd: root,
+        now: () => now,
+      },
+      "demo",
+      root,
+    );
+    const resumed = apiSummary.peers.find((p) => p.name === "resumed-peer")!;
+    assert.equal(resumed.requestedProvider, null);
+    assert.equal(resumed.requestedModel, null);
+
+    // attachSupervisionMeta must evaluate supervisionRecordMatchesRow BEFORE copying hostPid
+    // so a dead legacy Podman record never leaks its requested model to a replacement container.
+    const enriched = attachSupervisionMeta(reg.readLiveRows(now), reg.readSupervisionRecords());
+    const legacyRow = enriched.find((r) => r.name === "legacy-pod")!;
+    assert.equal(legacyRow.requestedProvider, undefined);
+    assert.equal(legacyRow.requestedModel, undefined);
+  });
+
+  it("renders separate Model and Requested rows in live drilldown buildPeerInfoRow even for long model IDs", () => {
+    const longActiveModel = `very-long-model-identifier-${"a".repeat(80)}`;
     const liveInfo = buildPeerInfoRow({
       name: "carbon-peer",
       project: "demo",
       cwd: "/repo",
       purpose: "bench",
       provider: "google",
-      model: "gemini-4-neon",
+      model: longActiveModel,
       requestedProvider: "google",
       requestedModel: "gemini-4-carbon",
       busy: false,
     });
     const modelField = liveInfo.items[0]!.detail.find(([label]) => label === "Model");
-    assert.deepEqual(modelField, ["Model", "google/gemini-4-neon (req: google/gemini-4-carbon)"]);
+    const reqField = liveInfo.items[0]!.detail.find(([label]) => label === "Requested");
+    assert.ok(modelField && modelField[1].startsWith("google/very-long-model-identifier-"));
+    assert.deepEqual(reqField, ["Requested", "google/gemini-4-carbon"]);
+  });
 
+  it("renders separate model and requested lines in formatPeerDetailLines when launch model differs", () => {
     const plainDetail = formatPeerDetailLines({
       project: "demo",
       name: "carbon-peer",
@@ -936,7 +1100,9 @@ describe("PiDash /api/peers & /coms detail model exposure (#1770)", () => {
       cwd: "/repo",
       purpose: "bench",
       provider: "google",
-      model: "gemini-4-carbon",
+      model: `long-active-${"x".repeat(80)}`,
+      requestedProvider: "google",
+      requestedModel: "gemini-4-carbon",
       endpoint: "/tmp/s.sock",
       busy: false,
       queueDepth: 0,
@@ -944,9 +1110,11 @@ describe("PiDash /api/peers & /coms detail model exposure (#1770)", () => {
       startedAt: null,
       heartbeatAt: null,
     }).join("\n");
-    assert.match(plainDetail, /model\s+google\/gemini-4-carbon/);
+    assert.match(plainDetail, /model\s+google\/long-active-/);
+    assert.match(plainDetail, /requested\s+google\/gemini-4-carbon/);
+  });
 
-    // Verify stopped-peer detail view in /coms overlay renders Model field.
+  it("renders Model field in the stopped-peer detail view inside /coms overlay", async () => {
     const frames: string[][] = [];
     let opened = 0;
     const scripts = [["\r", "close"], ["\x1b"], ["close"]];

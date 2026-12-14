@@ -655,20 +655,89 @@ export const PROVIDER_ENV_PASSTHROUGH_MAP = {
 const SAFE_ENV_KEY_RE = /^[A-Z_][A-Z0-9_]*$/;
 
 /**
+ * Container-control and parent-scrubbed environment keys that custom `models.json`
+ * passthrough references must never inject or overwrite (#1770).
+ */
+const RESERVED_CONTAINER_ENV_KEYS = new Set([
+  "HOME",
+  "PATH",
+  "XDG_CONFIG_HOME",
+  "GIT_CONFIG_GLOBAL",
+  "GIT_CONFIG_SYSTEM",
+  "GIT_CONFIG_COUNT",
+  "GIT_CONFIG_PARAMETERS",
+  "RTK_TELEMETRY_DISABLED",
+  "QODO_HOME",
+  "PI_MODEL",
+  "PI_PROVIDER",
+  "PI_PRIMARY_MODEL",
+  "PI_CODING_AGENT_DIR",
+  "PI_COMS_DIR",
+  "PI_COMS_SUPERVISED_PEER",
+  "PI_COMS_CONTAINER_NAME",
+  "PI_COMS_INSTANCE_ID",
+  "PI_COMS_SHUTDOWN_TOKEN",
+  "PI_COMS_PARENT_SESSION_ID",
+  "PI_COMS_SPAWN_INSTANCE_ID",
+  "PI_CWD_BOUNDARY_MODE",
+  "PI_CWD_BOUNDARY_ROOT",
+  "PI_PEER_HOME",
+  "PI_PEER_CNAME",
+  "PI_PEER_PROJECT",
+  "PI_PEER_PURPOSE",
+  "PI_PEER_SESSION",
+  "PI_PEER_PROVIDER",
+  "PI_PEER_MODEL",
+  "PI_PIDASH_HOST",
+  "PI_PIDASH_PORT",
+  "PI_PIDASH_BRIDGE_SOCK",
+  "PI_PIDIFF_HOST",
+  "PI_PIDIFF_PORT",
+  "PI_PIDIFF_BRIDGE_SOCK",
+  "__PI_CONFIG_SESSION_ID",
+  "__PI_PARENT_SESSION_ID",
+  "PI_SUBAGENT_CHILD",
+  "PI_SUBAGENT_NAME",
+]);
+
+/**
  * Resolve additional provider-scoped env credential keys to forward into a Podman peer container
- * by key name (`-e KEY`) from built-in provider mappings and optional `models.json` `apiKey` env refs.
+ * by key name (`-e KEY`) from built-in provider mappings and optional `models.json` `apiKey` and
+ * custom `headers` env refs, excluding reserved container-control variables (#1770).
  */
 export function resolveProviderPassthroughEnvKeys(provider, hostModelsJsonPath = null) {
   if (typeof provider !== "string" || !provider.trim()) return [];
   const normalized = provider.trim();
-  const keys = new Set(PROVIDER_ENV_PASSTHROUGH_MAP[normalized] ?? []);
+  const mapped = Object.hasOwn(PROVIDER_ENV_PASSTHROUGH_MAP, normalized)
+    ? PROVIDER_ENV_PASSTHROUGH_MAP[normalized]
+    : undefined;
+  const keys = new Set(Array.isArray(mapped) ? mapped : []);
+  const addEnvRef = (raw) => {
+    const ref = typeof raw === "string" ? raw.trim() : "";
+    if (SAFE_ENV_KEY_RE.test(ref) && !RESERVED_CONTAINER_ENV_KEYS.has(ref)) {
+      keys.add(ref);
+    }
+  };
   if (typeof hostModelsJsonPath === "string" && hostModelsJsonPath.trim()) {
     try {
       const parsed = JSON.parse(fs.readFileSync(hostModelsJsonPath, "utf8"));
-      const entry = parsed?.providers?.[normalized];
-      const apiKeyRef = typeof entry?.apiKey === "string" ? entry.apiKey.trim() : ""; // pragma: allowlist secret
-      if (SAFE_ENV_KEY_RE.test(apiKeyRef)) {
-        keys.add(apiKeyRef);
+      const providers = parsed?.providers;
+      const entry =
+        providers && typeof providers === "object" && Object.hasOwn(providers, normalized)
+          ? providers[normalized]
+          : null;
+      if (entry && typeof entry === "object") {
+        addEnvRef(entry.apiKey); // pragma: allowlist secret
+        if (entry.headers && typeof entry.headers === "object") {
+          for (const val of Object.values(entry.headers)) addEnvRef(val);
+        }
+        if (Array.isArray(entry.models)) {
+          for (const modelEntry of entry.models) {
+            if (modelEntry?.headers && typeof modelEntry.headers === "object") {
+              for (const val of Object.values(modelEntry.headers)) addEnvRef(val);
+            }
+          }
+        }
       }
     } catch {
       /* ignore missing/unreadable models.json */
@@ -4482,13 +4551,23 @@ export function buildPodmanRunArgs(opts) {
   if (hasExplicitParentSessionId) {
     envFlags.push("-e", `PI_COMS_PARENT_SESSION_ID=${explicitParentSessionId}`);
   }
+  // Collect every explicitly assigned `-e NAME=VALUE` key so passthrough env keys
+  // can never overwrite container-control settings (Podman evaluates `-e` left-to-right) (#1770).
+  const explicitEnvKeys = new Set();
+  for (let i = 0; i < envFlags.length; i++) {
+    if (envFlags[i] === "-e" && typeof envFlags[i + 1] === "string") {
+      const eqIdx = envFlags[i + 1].indexOf("=");
+      if (eqIdx > 0) explicitEnvKeys.add(envFlags[i + 1].slice(0, eqIdx));
+      i++;
+    }
+  }
   const seenPassthroughKeys = new Set();
   const effectivePassthroughKeys = [
     ...passthroughKeys,
     ...(opts.provider ? resolveProviderPassthroughEnvKeys(opts.provider, opts.hostModelsJsonPath) : []),
   ];
   for (const key of effectivePassthroughKeys) {
-    if (seenPassthroughKeys.has(key)) continue;
+    if (seenPassthroughKeys.has(key) || explicitEnvKeys.has(key)) continue;
     seenPassthroughKeys.add(key);
     if (key === "PI_COMS_PARENT_SESSION_ID" && hasExplicitParentSessionId) continue;
     if (env && typeof env[key] === "string" && env[key].length > 0) {

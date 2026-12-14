@@ -147,15 +147,13 @@ export function formatPeerDetailLines(row: RegistryRow, options: PeerDetailOptio
   const requestedModelText = row.requestedProvider && row.requestedModel
     ? `${row.requestedProvider}/${row.requestedModel}`
     : (row.requestedModel || "");
-  const modelLine = activeModelText
-    ? (requestedModelText && requestedModelText !== activeModelText
-        ? `${activeModelText} (req: ${requestedModelText})`
-        : activeModelText)
-    : requestedModelText;
+  const primaryModelLine = activeModelText || requestedModelText;
+  const hasModelMismatch = Boolean(activeModelText && requestedModelText && requestedModelText !== activeModelText);
   const lines = [
     `cwd       ${sanitizePeerText(row.cwd, 120) || "?"}`,
     `purpose   ${sanitizePeerText(row.purpose, 120) || "—"}`,
-    ...(modelLine ? [`model     ${sanitizePeerText(modelLine, 80)}`] : []),
+    ...(primaryModelLine ? [`model     ${sanitizePeerText(primaryModelLine, 80)}`] : []),
+    ...(hasModelMismatch ? [`requested ${sanitizePeerText(requestedModelText, 80)}`] : []),
     `state     ${isPeerBusy(row) ? "busy" : "idle"}${row.queueDepth ? ` · queue ${row.queueDepth}` : ""}`,
     `created   ${origin.by === "unknown" ? "unknown (no record)" : sanitizePeerText(origin.by, 40)} · via ${sanitizePeerText(origin.via, 40)}`,
     ...(row.container ? [`container ${sanitizePeerText(row.container, 64)}`] : []),

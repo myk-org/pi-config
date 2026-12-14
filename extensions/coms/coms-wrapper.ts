@@ -337,35 +337,27 @@ export function resolvePeerModelOverride(
             };
         }
         if (hasPoolSource) {
-            // If the caller's active provider owns a slash-containing bare catalog ID
-            // (e.g. OpenRouter's "anthropic/claude-sonnet-4.6"), honor the caller's active provider first.
-            if (activeProvider && activeProvider !== reqProvider) {
-                const activeBare = pool.find(
-                    (m) => String(m?.provider ?? "").trim() === activeProvider && String(m?.id ?? "").trim() === trimmed,
-                );
-                if (activeBare) {
-                    return { ok: true, provider: activeProvider, model: trimmed };
-                }
-            }
+            // Check exact qualified "provider/model-id" FIRST so an explicit selection from
+            // list_models always targets the named provider rather than being redirected (#1770).
             const exact = pool.find((m) => String(m?.provider ?? "").trim() === reqProvider && String(m?.id ?? "").trim() === reqModel);
             if (exact) {
                 return { ok: true, provider: reqProvider, model: reqModel };
             }
             // Fallback for bare model IDs that themselves contain "/" (e.g. "anthropic/claude-sonnet-4.6"
-            // on OpenRouter) even when another provider named `reqProvider` is also configured in the pool.
+            // on OpenRouter) when no exact (reqProvider, reqModel) match exists.
             if (pool.some((m) => String(m?.id ?? "").trim() === trimmed)) {
                 return resolveBare(trimmed);
             }
         } else if (typeof registry.find === "function") {
+            const exact = registry.find(reqProvider, reqModel);
+            if (exact && typeof exact.provider === "string" && typeof exact.id === "string") {
+                return { ok: true, provider: exact.provider.trim(), model: exact.id.trim() };
+            }
             if (activeProvider && activeProvider !== reqProvider) {
                 const activeBare = registry.find(activeProvider, trimmed);
                 if (activeBare && typeof activeBare.provider === "string" && typeof activeBare.id === "string") {
                     return { ok: true, provider: activeBare.provider.trim(), model: activeBare.id.trim() };
                 }
-            }
-            const exact = registry.find(reqProvider, reqModel);
-            if (exact && typeof exact.provider === "string" && typeof exact.id === "string") {
-                return { ok: true, provider: exact.provider.trim(), model: exact.id.trim() };
             }
         }
         return {
@@ -394,6 +386,11 @@ export function attachSupervisionMeta(rows: RegistryRow[], records: any[]): Regi
                 : null;
         const isPodmanRecord = (record as any).sandbox === "podman" || Boolean(recContainer);
 
+        // Verify supervision ownership BEFORE mutating row.hostPid so a copied childPid
+        // can never self-confirm ownership for requestedProvider/requestedModel on a dead
+        // legacy Podman record (#1770).
+        const recordMatchesRow = supervisionRecordMatchesRow(record, row);
+
         // Attach hostPid & resource limits ONLY when the peer itself reported the matching
         // container identity (via PI_COMS_CONTAINER_NAME) — never let a stale Podman record
         // override a native peer.
@@ -409,7 +406,7 @@ export function attachSupervisionMeta(rows: RegistryRow[], records: any[]): Regi
             if (resources) row.resources = resources;
         }
 
-        if (supervisionRecordMatchesRow(record, row)) {
+        if (recordMatchesRow) {
             const recProvider = typeof (record as any).provider === "string" && (record as any).provider.trim()
                 ? (record as any).provider.trim()
                 : null;
@@ -1364,29 +1361,56 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
                 const tsB = Date.parse(b?.exitedAt ?? b?.stoppedAt ?? b?.failedAt ?? b?.startedAt ?? "") || 0;
                 return tsB - tsA;
             })[0];
-        const rawReviveProvider =
+        const reviveProvider =
             (typeof row.requestedProvider === "string" && row.requestedProvider.trim() ? row.requestedProvider.trim() : undefined)
             ?? (typeof row.provider === "string" && row.provider.trim() ? row.provider.trim() : undefined)
             ?? (typeof latestRec?.provider === "string" && latestRec.provider.trim() ? latestRec.provider.trim() : undefined);
-        const rawReviveModel =
+        const reviveModel =
             (typeof row.requestedModel === "string" && row.requestedModel.trim() ? row.requestedModel.trim() : undefined)
             ?? (typeof row.model === "string" && row.model.trim() ? row.model.trim() : undefined)
             ?? (typeof latestRec?.model === "string" && latestRec.model.trim() ? latestRec.model.trim() : undefined);
 
-        let reviveProvider = rawReviveProvider;
-        let reviveModel = rawReviveModel;
-        // Verify saved provider/model is still available/authenticated when liveCtx.modelRegistry exists (#1770).
-        if ((rawReviveProvider || rawReviveModel) && liveCtx?.modelRegistry) {
-            const combined = rawReviveProvider && rawReviveModel
-                ? `${rawReviveProvider}/${rawReviveModel}`
-                : (rawReviveModel ?? rawReviveProvider);
-            const checked = resolvePeerModelOverride(combined, liveCtx);
-            if (!checked.ok) {
-                log.warn("coms_peer_revive_invalid_model", { name: row.name, project: row.project, model: combined, message: checked.message });
-                return { ok: false, reason: checked.message };
+        // Verify saved provider/model is still available/authenticated when liveCtx.modelRegistry exists
+        // while preserving exact partial launch settings (provider-only or model-only) without rewriting (#1770).
+        if ((reviveProvider || reviveModel) && liveCtx?.modelRegistry) {
+            const registry = liveCtx.modelRegistry as PeerModelRegistryLike;
+            let pool: Array<{ provider?: string; id?: string }> = [];
+            let hasPoolSource = false;
+            try {
+                if (typeof registry.getAvailable === "function") {
+                    hasPoolSource = true;
+                    pool = registry.getAvailable() ?? [];
+                } else if (typeof registry.getAll === "function") {
+                    hasPoolSource = true;
+                    pool = registry.getAll() ?? [];
+                }
+            } catch (err: unknown) {
+                const errMsg = err instanceof Error ? err.message : String(err);
+                log.error("coms_peer_revive_invalid_model", { name: row.name, project: row.project, provider: reviveProvider ?? null, model: reviveModel ?? null, error: errMsg });
+                return { ok: false, reason: `coms peer revive: failed to query model registry (${errMsg}).` };
             }
-            reviveProvider = checked.provider;
-            reviveModel = checked.model;
+            let usable = false;
+            if (reviveProvider && reviveModel) {
+                usable = hasPoolSource
+                    ? pool.some((m) => String(m?.provider ?? "").trim() === reviveProvider && String(m?.id ?? "").trim() === reviveModel)
+                    : Boolean(registry.find?.(reviveProvider, reviveModel));
+            } else if (reviveProvider) {
+                usable = hasPoolSource
+                    ? pool.some((m) => String(m?.provider ?? "").trim() === reviveProvider)
+                    : true;
+            } else if (reviveModel) {
+                usable = hasPoolSource
+                    ? pool.some((m) => String(m?.id ?? "").trim() === reviveModel)
+                    : true;
+            }
+            if (!usable) {
+                const label = reviveProvider && reviveModel
+                    ? `${reviveProvider}/${reviveModel}`
+                    : (reviveModel ?? reviveProvider ?? "");
+                const reason = `coms peer revive: saved model "${label}" is unknown or unavailable (credentials may have been removed).`;
+                log.error("coms_peer_revive_invalid_model", { name: row.name, project: row.project, provider: reviveProvider ?? null, model: reviveModel ?? null, reason });
+                return { ok: false, reason };
+            }
         }
 
         const launchToken = Symbol(`revive:${key}`);
