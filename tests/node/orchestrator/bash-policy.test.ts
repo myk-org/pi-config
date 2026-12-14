@@ -26,6 +26,7 @@ import {
   segmentRunsGit,
   skipToCommandWord,
   splitBashStatements,
+  unquotedSegments,
   type BashPolicyUi,
 } from "../../../extensions/orchestrator/bash-policy.js";
 import { clearSettingsCache } from "../../../extensions/orchestrator/project-settings.js";
@@ -895,5 +896,46 @@ describe("splitBashStatements subshell grouping & allowlist matching (#1733)", (
       ui: null,
     });
     assert.equal(trackedResetRes.action, "block");
+  });
+});
+
+describe("unquotedSegments redirection vs escape handling (#1780)", () => {
+  it("keeps noclobber >| redirection in a single segment", () => {
+    const segs = unquotedSegments("echo pwn >| /tmp/out.txt");
+    assert.equal(segs.length, 1);
+    assert.equal(segs[0]?.text, "echo pwn >| /tmp/out.txt");
+  });
+
+  it("keeps fd duplication <& redirection in a single segment", () => {
+    assert.equal(unquotedSegments("cat <&3").length, 1);
+    assert.equal(unquotedSegments("echo pwn 2>&1").length, 1);
+  });
+
+  it("keeps combined &>/&>> redirections in a single segment", () => {
+    assert.equal(unquotedSegments("echo pwn &> /tmp/out.txt").length, 1);
+    assert.equal(unquotedSegments("echo pwn &>> /tmp/out.txt").length, 1);
+  });
+
+  it("splits pipeline when > before | is backslash-escaped", () => {
+    const segs = unquotedSegments("echo \\>| cat /etc/hosts");
+    assert.equal(segs.length, 2);
+    assert.equal(segs[0]?.text.trim(), "echo \\>");
+    assert.equal(segs[1]?.text.trim(), "cat /etc/hosts");
+  });
+
+  it("splits background separator when > or < before & is backslash-escaped", () => {
+    const segsGt = unquotedSegments("echo \\>& cat /etc/hosts");
+    assert.equal(segsGt.length, 2);
+    assert.equal(segsGt[1]?.text.trim(), "cat /etc/hosts");
+
+    const segsLt = unquotedSegments("echo \\<& cat /etc/hosts");
+    assert.equal(segsLt.length, 2);
+    assert.equal(segsLt[1]?.text.trim(), "cat /etc/hosts");
+  });
+
+  it("keeps noclobber >| intact after an escaped backslash", () => {
+    const segs = unquotedSegments("echo \\\\>| /tmp/out.txt");
+    assert.equal(segs.length, 1);
+    assert.equal(segs[0]?.text, "echo \\\\>| /tmp/out.txt");
   });
 });
