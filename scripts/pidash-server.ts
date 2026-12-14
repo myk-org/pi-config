@@ -214,6 +214,7 @@ function handlePiMessage(ws: any, parsed: any, getPiClient: () => any, setPiClie
     if (typeof parsed.afkActive !== "boolean") {
       piClient.session.afkActive = false;
       piClient.session.afkReason = undefined;
+      piClient.session.afkScope = undefined;
       piClient.session.afkActivatedAt = undefined;
     }
     piClient.session.activity = "idle";

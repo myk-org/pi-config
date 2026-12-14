@@ -1248,13 +1248,18 @@ describe("#1685: Multi-handler before_agent_start composition & prompt-cache sta
     return { pi, extHandlers, runner, startCtx, errors };
   }
 
+  const prevAfkFile = process.env.PI_AFK_FILE;
+
   afterEach(() => {
     resetAllAfkStates();
+    if (prevAfkFile === undefined) delete process.env.PI_AFK_FILE;
+    else process.env.PI_AFK_FILE = prevAfkFile;
   });
 
   it("collects messages from rules, trail, review-learning, and afk-state via Pi ExtensionRunner without overwriting", async () => {
     const cwd = makeTempDir("multi-before-start-");
     const pkgRulesDir = makeTempDir("multi-before-start-pkg-");
+    process.env.PI_AFK_FILE = path.join(cwd, "afk.json");
     try {
       fs.writeFileSync(path.join(pkgRulesDir, "10-core.md"), "# Core Rule\n");
       fs.writeFileSync(

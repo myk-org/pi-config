@@ -920,6 +920,7 @@ export function registerPidash(
   let trailTokenSavings: number | undefined;
   let afkActive = false;
   let afkReason: "auto" | "manual" | undefined;
+  let afkScope: "global" | "local" | undefined;
   let afkActivatedAt: number | undefined;
   let lastGitStatus: GitStatus | null = null;
   let lastWorktreeSummary: WorktreeSummary | null = null;
@@ -1063,12 +1064,14 @@ export function registerPidash(
   pi.events.on("pidash:afk-state", (data: any) => {
     afkActive = data?.afkActive === true;
     afkReason = afkActive && (data?.afkReason === "auto" || data?.afkReason === "manual") ? data.afkReason : undefined;
+    afkScope = afkActive && (data?.afkScope === "global" || data?.afkScope === "local") ? data.afkScope : undefined;
     afkActivatedAt = afkActive && typeof data?.afkActivatedAt === "number" && Number.isFinite(data.afkActivatedAt) ? data.afkActivatedAt : undefined;
-    log.debug("afk_state_received", { afkActive, afkReason: afkReason ?? null });
+    log.debug("afk_state_received", { afkActive, afkReason: afkReason ?? null, afkScope: afkScope ?? null });
     client.send({
       type: "update_info",
       afkActive,
       afkReason: afkReason ?? null,
+      afkScope: afkScope ?? null,
       afkActivatedAt: afkActivatedAt ?? null,
     });
   });
@@ -1920,6 +1923,7 @@ export function registerPidash(
         sessionUsageTotals: initialUsage.sessionUsageTotals,
         afkActive,
         ...(afkActive && afkReason ? { afkReason } : {}),
+        ...(afkActive && afkScope ? { afkScope } : {}),
         ...(afkActive && afkActivatedAt !== undefined ? { afkActivatedAt } : {}),
       });
       log.debug(`sending register: ${reg}`);
@@ -2412,6 +2416,7 @@ export function registerPidash(
     if (["new", "resume", "fork"].includes(event?.reason)) {
       afkActive = false;
       afkReason = undefined;
+      afkScope = undefined;
       afkActivatedAt = undefined;
       const cleared = clearPendingUiRequests(pendingUiStore);
       if (cleared > 0) log.debug("cleared pending UI requests on session_start", { reason: event?.reason, count: cleared });
@@ -2486,6 +2491,7 @@ export function registerPidash(
         sessionUsageTotals: switchUsage.sessionUsageTotals,
         afkActive,
         afkReason: afkReason ?? null,
+        afkScope: afkScope ?? null,
         afkActivatedAt: afkActivatedAt ?? null,
       });
       try { pi.events.emit("statuspage:request-info", undefined); } catch {}

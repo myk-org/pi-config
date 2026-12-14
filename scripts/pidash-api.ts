@@ -53,6 +53,7 @@ import {
   parseBindAddress,
   resolveLocalProbeHost,
 } from "../extensions/shared/lan-host.ts";
+import { readGlobalAfkPresence, resolveGlobalAfkFilePath } from "../extensions/shared/afk-presence.ts";
 import { createLogger } from "../extensions/shared/logger.ts";
 import { extractAgentDirFromArgv, normalizeAgentDir } from "../extensions/shared/pi-agent-dir-parser.mjs";
 import { MIN_PI_VERSION, getPiVersion } from "../extensions/shared/pi-version.ts";
@@ -3158,15 +3159,35 @@ export function createPidashApiRouter(deps: PidashApiDeps) {
           const trail = collectTrail(cwd, sessionParam);
           const skills = collectSkills(deps, cwd);
           const security = collectSecurity(deps, cwd);
+          const rawGlobalAfk = readGlobalAfkPresence(resolveGlobalAfkFilePath(env));
+          const globalAfk = {
+            away: rawGlobalAfk?.away === true,
+            reason: rawGlobalAfk?.away === true ? (rawGlobalAfk.reason ?? "manual") : null,
+            activatedAt: rawGlobalAfk?.away === true ? (rawGlobalAfk.activatedAt ?? null) : null,
+            // Redact backing session identity and PID for non-loopback LAN viewers (#1784).
+            ...(!remoteCaller
+              ? {
+                  sourceSessionKey: rawGlobalAfk?.away === true ? (rawGlobalAfk.sourceSessionKey ?? null) : null,
+                  sourcePid: rawGlobalAfk?.away === true ? (rawGlobalAfk.sourcePid ?? null) : null,
+                }
+              : {}),
+            timeoutMinutes:
+              rawGlobalAfk?.away === true && rawGlobalAfk.reason === "auto"
+                ? (rawGlobalAfk.timeoutMinutes ?? null)
+                : null,
+          };
 
           sendJson(res, 200, {
             timestamp: new Date(now).toISOString(),
             cwd,
             project: peers.project,
+            globalAfk,
             sessions: {
               total: allSessions.length,
               active: activeSessions.length,
               afk: activeSessions.filter((s) => s.afkActive === true).length,
+              afkGlobal: activeSessions.filter((s) => s.afkActive === true && s.afkScope !== "local").length,
+              afkLocal: activeSessions.filter((s) => s.afkActive === true && s.afkScope === "local").length,
               subagents: activeSessions.filter((s) => s.subagentChild === true).length,
               // Exclude only ephemeral (`--no-session`, empty `sessionFile`) subagent children whose
               // spend is rolled up into the parent via `appendSessionUsage`. Persisted subagent
