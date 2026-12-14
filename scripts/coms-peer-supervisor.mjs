@@ -55,7 +55,7 @@ import {
 
 // Provenance, read before the env is scrubbed below: a supervisor started from an agent's bash
 // tool inherits the parent session id, a human's own shell does not.
-const spawnerSessionId = process.env.__PI_CONFIG_SESSION_ID || process.env.__PI_PARENT_SESSION_ID || null;
+const spawnerSessionId = (process.env.__PI_CONFIG_SESSION_ID || process.env.__PI_PARENT_SESSION_ID || "").trim() || null;
 const parentSessionId = (process.env.PI_COMS_PARENT_SESSION_ID || "").trim() || null;
 const createdBy = spawnerSessionId ? "agent" : "user";
 
@@ -261,6 +261,7 @@ function writeStateRecord(baseFields, extra = {}) {
     instanceId,
     createdBy,
     createdBySession: spawnerSessionId,
+    ...(spawnerSessionId ? { parentPiSessionId: spawnerSessionId } : {}),
     ...(parentSessionId ? { parentSessionId } : {}),
     pid: process.pid,
     project,
@@ -395,6 +396,7 @@ async function startPodmanPeer() {
       project,
       cname,
       containerName,
+      parentPiSessionId: spawnerSessionId || undefined,
       hostAgentDir,
       hostGlobalGitignorePath,
       logger: log,
@@ -460,7 +462,9 @@ async function startPodmanPeer() {
     hostProjectDataDir = null;
   }
 
-  // Stop any previous container with the same verified identity-hashed container name.
+  // Stop any previous container with the same verified identity-hashed container name
+  // ONLY AFTER workspace preparation succeeds so a failed launch (e.g. non-Git cwd or
+  // failed clone) never kills an already-running peer.
   try {
     execFileSync("podman", ["rm", "-f", "--", containerName], { stdio: "ignore", timeout: 15_000 });
   } catch { /* not running */ }

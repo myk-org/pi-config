@@ -1870,6 +1870,16 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
             // nest same-project supervised peers directly beneath their parent LLM (#1527).
             const parentCwd = liveCtx?.cwd || process.cwd();
             env.PI_COMS_PARENT_SESSION_ID = `${process.pid}:${parentCwd}`;
+            // Propagate parent Pi session UUID so native & Podman peer metadata links usage
+            // sessions back to the owning main LLM session (#1778).
+            const parentPiSessionId = (
+                liveCtx?.sessionManager?.getSessionId?.() ||
+                process.env.__PI_CONFIG_SESSION_ID ||
+                ""
+            ).trim();
+            if (parentPiSessionId) {
+                env.__PI_CONFIG_SESSION_ID = parentPiSessionId;
+            }
             // Propagate effective outside_cwd_access policy so spawned host peers cannot drop
             // parent workspace restrictions by spawning inside a nested repo (#1732).
             const parentBoundaryMode = resolveEffectiveOutsideCwdAccess(parentCwd);

@@ -3637,3 +3637,330 @@ def test_stale_forge_banner_and_card_pills_render_and_pass_verify_statuspage(
     assert 'title="Showing last known PR state — HTTP 403: secondary rate limit">stale</span>' in dom
     assert "could not read PR (HTTP 503: Service Unavailable)" in dom
     assert 'title="GitHub lookup failed: HTTP 503: Service Unavailable">stale</span>' in dom
+
+
+def _run_usage_sidebar_node_check(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, scenario_js: str) -> None:
+    """Render statuspage HTML, verify invariants, and execute a focused Node VM check."""
+    payload = _make_payload("acme/usage-nested", [], ai_reviewer="off")
+    rendered, verify_rc = _render_and_verify(monkeypatch, tmp_path / "out-usage", payload)
+    assert verify_rc == 0
+
+    script_file = tmp_path / "statuspage-script.js"
+    script_file.write_text(rendered.split("<script>", 1)[1].rsplit("</script>", 1)[0], encoding="utf-8")
+    harness = (
+        r"""
+const fs = require("node:fs");
+const vm = require("node:vm");
+const assert = require("node:assert/strict");
+const scriptSrc = fs.readFileSync(process.argv[1], "utf8");
+
+function runWithStorage(storeMap, opts) {
+  let treeHtml = "";
+  let focusedKey = null;
+  let activeEl = null;
+  const listEl = {
+    get innerHTML() { return treeHtml; },
+    set innerHTML(v) { treeHtml = String(v); },
+    querySelectorAll(sel) {
+      if (sel !== "[data-usage-peer-toggle]") return [];
+      const matches = [];
+      const re = /data-usage-peer-toggle="([^"]+)"/g;
+      let m;
+      while ((m = re.exec(treeHtml)) !== null) {
+        const key = m[1];
+        matches.push({
+          getAttribute: (a) => (a === "data-usage-peer-toggle" ? key : null),
+          focus: () => { focusedKey = key; },
+        });
+      }
+      return matches;
+    },
+  };
+  const filterWrap = { style: {} };
+  const byId = { "usage-tree-list": listEl, "usage-tree-filter-wrap": filterWrap };
+  const localStorage = {
+    getItem: (k) => (storeMap.has(k) ? storeMap.get(k) : null),
+    setItem: (k, v) => { storeMap.set(k, String(v)); },
+    removeItem: (k) => { storeMap.delete(k); },
+  };
+  const clickListeners = [];
+  const doc = {
+    get activeElement() { return activeEl; },
+    getElementById: (id) => byId[id] || null,
+    querySelectorAll: () => [],
+    addEventListener: (ev, fn) => { if (ev === "click") clickListeners.push(fn); },
+    documentElement: { setAttribute: () => {}, getAttribute: () => null },
+  };
+  const ctx = vm.createContext({
+    console, URLSearchParams, Date, Math, JSON, Set, Map, Array, Number, String, Boolean, Object,
+    encodeURIComponent, decodeURIComponent, localStorage,
+    window: {
+      location: { search: (opts && opts.search) || "", pathname: "/", hostname: "127.0.0.1" },
+      addEventListener: () => {},
+    },
+    history: { replaceState: () => {}, pushState: () => {} },
+    Element: class FakeElement {},
+    document: doc,
+    fetch: (opts && opts.fetch) || (() => Promise.resolve({ ok: true, json: () => Promise.resolve({}) })),
+    setTimeout: () => 0, clearTimeout: () => {},
+    setInterval: () => 0, clearInterval: () => {},
+    queueMicrotask: () => {},
+  });
+  vm.runInContext(scriptSrc, ctx);
+  const togglePeerGroup = async (groupKey, { focused = false } = {}) => {
+    const attrGetter = { getAttribute: (a) => (a === "data-usage-peer-toggle" ? groupKey : null) };
+    const fakeTarget = Object.assign(new ctx.Element(), {
+      closest: (sel) => (sel === "[data-usage-peer-toggle]" ? attrGetter : null),
+    });
+    activeEl = focused ? attrGetter : null;
+    for (const fn of clickListeners) {
+      await fn({ target: fakeTarget });
+    }
+  };
+  return { ctx, getTreeHtml: () => treeHtml, getFocusedKey: () => focusedKey, togglePeerGroup };
+}
+
+const sampleUsage = {
+  projects: [{
+    project_key: "/workspace/pi-config",
+    project_name: "pi-config",
+    cost_usd: 2.0,
+    sessions: [
+      {
+        session_key: "main-1#aaa", session_id: "main-1", session_name: "Main LLM",
+        cost_usd: 1.0, is_peer: false, parent_session_id: "",
+      },
+      {
+        session_key: "peer-a#bbb", session_id: "peer-a", session_name: "peer:feat-1778",
+        cost_usd: 0.4, is_peer: true, parent_session_id: "main-1",
+      },
+      {
+        session_key: "peer-b#ccc", session_id: "peer-b", session_name: "peer:feat-1779",
+        cost_usd: 0.3, is_peer: true, parent_session_id: "main-1",
+      },
+      {
+        session_key: "peer-orphan#ddd", session_id: "peer-orphan", session_name: "peer:solo",
+        cost_usd: 0.3, is_peer: true, parent_session_id: "missing-parent",
+      },
+    ],
+  }],
+};
+
+(async () => {
+"""
+        + scenario_js
+        + "\n})().catch((err) => { console.error(err); process.exit(1); });"
+    )
+    proc = subprocess.run(
+        ["node", "-e", harness, str(script_file)], capture_output=True, text=True, check=False, timeout=20
+    )
+    assert proc.returncode == 0, f"node harness failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+
+
+def test_usage_sidebar_nests_peers_collapsed_by_default(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Nested peer sub-trees render collapsed by default under their owning main session."""
+    _run_usage_sidebar_node_check(
+        tmp_path,
+        monkeypatch,
+        """
+  const storage = new Map([["work-status-usage-expanded-projects", JSON.stringify(["/workspace/pi-config"])]]);
+  const inst = runWithStorage(storage);
+  inst.ctx.hydratePersistedTreeStates();
+  inst.ctx.renderUsageSidebarTree(sampleUsage);
+  const html = inst.getTreeHtml();
+  assert.ok(html.includes("Main LLM"));
+  assert.ok(html.includes("2 peers"));
+  assert.ok(!html.includes("peer:feat-1778"));
+""",
+    )
+
+
+def test_usage_sidebar_groups_orphan_peers_collapsed_by_default(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Orphan peers render under a collapsed Peers (N) fallback group by default."""
+    _run_usage_sidebar_node_check(
+        tmp_path,
+        monkeypatch,
+        """
+  const storage = new Map([["work-status-usage-expanded-projects", JSON.stringify(["/workspace/pi-config"])]]);
+  const inst = runWithStorage(storage);
+  inst.ctx.hydratePersistedTreeStates();
+  inst.ctx.renderUsageSidebarTree(sampleUsage);
+  const html = inst.getTreeHtml();
+  assert.ok(html.includes("Peers (1)"));
+  assert.ok(!html.includes("peer:solo"));
+""",
+    )
+
+
+def test_usage_sidebar_persists_expanded_peer_group_across_reload(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Expanding a parent or orphan peer group persists in localStorage across reload."""
+    _run_usage_sidebar_node_check(
+        tmp_path,
+        monkeypatch,
+        """
+  const storage = new Map([["work-status-usage-expanded-projects", JSON.stringify(["/workspace/pi-config"])]]);
+  const first = runWithStorage(storage);
+  first.ctx.hydratePersistedTreeStates();
+  vm.runInContext("usageData = " + JSON.stringify(sampleUsage) + ";", first.ctx);
+  first.ctx.renderUsageSidebarTree(sampleUsage);
+  const parentKey = first.ctx.usageParentPeersKey("/workspace/pi-config", "main-1");
+  await first.togglePeerGroup(parentKey);
+  assert.ok(first.getTreeHtml().includes("peer:feat-1778"));
+
+  const reloaded = runWithStorage(storage);
+  reloaded.ctx.hydratePersistedTreeStates();
+  reloaded.ctx.renderUsageSidebarTree(sampleUsage);
+  const html = reloaded.getTreeHtml();
+  assert.ok(html.includes("peer:feat-1778"));
+  assert.ok(html.includes('data-usage-nested-under="main-1#aaa"'));
+  assert.ok(!html.includes("peer:solo"));
+""",
+    )
+
+
+def test_usage_sidebar_auto_expands_selected_peer_after_initial_fetch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Cold Status Page deep link to a peer opens its owning peer group once usageData arrives."""
+    _run_usage_sidebar_node_check(
+        tmp_path,
+        monkeypatch,
+        """
+  const storage = new Map();
+  const deepSearch = "?view=usage&project=%2Fworkspace%2Fpi-config&session=peer-a%23bbb";
+  const inst = runWithStorage(storage, {
+    search: deepSearch,
+    fetch: () => Promise.resolve({ ok: true, json: () => Promise.resolve(sampleUsage) }),
+  });
+  inst.ctx.applyUrlAndStorageState(false);
+  await inst.ctx.fetchUsage(false);
+  const html = inst.getTreeHtml();
+  assert.ok(html.includes("peer:feat-1778"));
+  assert.ok(!html.includes("peer:solo"));
+""",
+    )
+
+
+def test_usage_sidebar_restores_focus_after_peer_toggle_rerender(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Activating a focused peer toggle restores keyboard focus to the replacement button."""
+    _run_usage_sidebar_node_check(
+        tmp_path,
+        monkeypatch,
+        """
+  const storage = new Map([["work-status-usage-expanded-projects", JSON.stringify(["/workspace/pi-config"])]]);
+  const inst = runWithStorage(storage);
+  inst.ctx.hydratePersistedTreeStates();
+  vm.runInContext("usageData = " + JSON.stringify(sampleUsage) + ";", inst.ctx);
+  inst.ctx.renderUsageSidebarTree(sampleUsage);
+  const orphanKey = inst.ctx.usageOrphanPeersKey("/workspace/pi-config");
+  await inst.togglePeerGroup(orphanKey, { focused: true });
+  assert.equal(inst.getFocusedKey(), orphanKey);
+  assert.ok(inst.getTreeHtml().includes("peer:solo"));
+""",
+    )
+
+
+def test_usage_sidebar_keeps_peer_under_canonical_copy_for_duplicate_parent_uuid(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Duplicate main session UUIDs attach peers deterministically by session_key regardless of spend order."""
+    _run_usage_sidebar_node_check(
+        tmp_path,
+        monkeypatch,
+        """
+  const dupUsage = {
+    projects: [{
+      project_key: "/workspace/pi-config",
+      project_name: "pi-config",
+      cost_usd: 6.3,
+      sessions: [
+        {
+          session_key: "dup#zzzz", session_id: "dup", session_name: "Copy Z",
+          cost_usd: 5.0, is_peer: false, parent_session_id: "",
+        },
+        {
+          session_key: "dup#aaaa", session_id: "dup", session_name: "Copy A",
+          cost_usd: 1.0, is_peer: false, parent_session_id: "",
+        },
+        {
+          session_key: "peer#1111", session_id: "peer-1", session_name: "peer:child",
+          cost_usd: 0.3, is_peer: true, parent_session_id: "dup",
+        },
+      ],
+    }],
+  };
+  const storage = new Map();
+  const inst = runWithStorage(storage);
+  const grouped = inst.ctx.groupUsageProjectSessions(dupUsage.projects[0].sessions);
+  const copyA = grouped.nodes.find((n) => n.session.session_key === "dup#aaaa");
+  const copyZ = grouped.nodes.find((n) => n.session.session_key === "dup#zzzz");
+  assert.equal(copyA.peers.length, 1);
+  assert.equal(copyZ.peers.length, 0);
+""",
+    )
+
+
+def test_usage_sidebar_preserves_manual_collapse_on_refresh(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Refreshing Usage does not reopen a manually collapsed tree or project."""
+    _run_usage_sidebar_node_check(
+        tmp_path,
+        monkeypatch,
+        """
+  const storage = new Map();
+  const deepSearch = "?view=usage&project=%2Fworkspace%2Fpi-config&session=peer-a%23bbb";
+  const inst = runWithStorage(storage, {
+    search: deepSearch,
+    fetch: () => Promise.resolve({ ok: true, json: () => Promise.resolve(sampleUsage) }),
+  });
+  inst.ctx.applyUrlAndStorageState(false);
+  await inst.ctx.fetchUsage(false);
+  assert.equal(storage.get("work-status-usage-tree-open"), "1");
+
+  // User manually collapses outer Usage tree and clicks Refresh
+  vm.runInContext("usageTreeOpen = false;", inst.ctx);
+  storage.set("work-status-usage-tree-open", "0");
+  await inst.ctx.fetchUsage(true);
+  assert.equal(storage.get("work-status-usage-tree-open"), "0");
+""",
+    )
+
+
+def test_usage_sidebar_opens_orphan_group_when_date_filter_hides_parent(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Changing date range so a selected peer's parent vanishes auto-opens the orphan Peers group."""
+    _run_usage_sidebar_node_check(
+        tmp_path,
+        monkeypatch,
+        """
+  const storage = new Map();
+  const withoutParent = {
+    projects: [{
+      ...sampleUsage.projects[0],
+      sessions: sampleUsage.projects[0].sessions.filter((s) => s.session_id !== "main-1"),
+    }],
+  };
+  let hideParent = false;
+  const deepSearch = "?view=usage&project=%2Fworkspace%2Fpi-config&session=peer-a%23bbb";
+  const inst = runWithStorage(storage, {
+    search: deepSearch,
+    fetch: () => Promise.resolve({ ok: true, json: () => Promise.resolve(hideParent ? withoutParent : sampleUsage) }),
+  });
+  inst.ctx.applyUrlAndStorageState(false);
+  await inst.ctx.fetchUsage(false);
+  assert.ok(inst.getTreeHtml().includes('data-usage-nested-under="main-1#aaa"'));
+
+  // Subsequent fetch filters out main-1: peer-a moves to orphan group, which must auto-open
+  hideParent = true;
+  await inst.ctx.fetchUsage(true);
+  const html = inst.getTreeHtml();
+  assert.ok(html.includes('data-usage-nested-under-project="/workspace/pi-config"'));
+  assert.ok(html.includes("peer:feat-1778"));
+""",
+    )

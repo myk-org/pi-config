@@ -446,6 +446,7 @@ export declare function prepareSandboxWorkspace(opts: {
   project: string;
   cname: string;
   containerName?: string;
+  parentPiSessionId?: string;
   homeDir?: string;
   hostAgentDir?: string;
   hostGlobalGitignorePath?: string | null;

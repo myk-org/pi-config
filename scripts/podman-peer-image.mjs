@@ -3986,14 +3986,148 @@ export function prepareSandboxAgentDir(opts) {
 }
 
 /**
- * Write host-only `sandbox-meta.json` (`0o600`, never mounted into the container)
- * so host tools like `usage_db.py` can attribute sandbox sessions to the real host project.
+ * Snapshot existing session transcript IDs inside `sandboxDir/agent-dir/sessions`
+ * so changing `parentPiSessionId` on sandbox reuse never re-attributes older transcripts
+ * to the new owner. Hardened against container-controlled symlink/FIFO races: verifies every
+ * directory segment with `lstatSync` (rejecting symlinks), opens leaves with
+ * `O_RDONLY | O_NOFOLLOW | O_NONBLOCK`, confirms `fstatSync(fd).isFile()`, and reads at most
+ * 4 KiB of the first JSONL header line for `session.id` (falling back to filename stem only
+ * when no valid header `id` is present).
  */
-function writeSandboxMeta(sandboxDir, { cname, project, sourceCwd, containerName }) {
+function snapshotExistingSandboxSessionParents(sandboxDir, existingParents, ownerParentId) {
+  const out = {};
+  if (existingParents && typeof existingParents === "object" && !Array.isArray(existingParents)) {
+    for (const [k, v] of Object.entries(existingParents)) {
+      if (typeof k === "string" && k.trim() && typeof v === "string") {
+        out[k.trim()] = v.trim();
+      }
+    }
+  }
+  const isRealDirNoSymlink = (targetPath) => {
+    try {
+      const st = fs.lstatSync(targetPath);
+      return st.isDirectory() && !st.isSymbolicLink();
+    } catch {
+      return false;
+    }
+  };
+  let realSandboxDir;
+  try {
+    realSandboxDir = fs.realpathSync(sandboxDir);
+  } catch {
+    return out;
+  }
+  const expectedAgentDir = path.join(realSandboxDir, "agent-dir");
+  const expectedSessionsRoot = path.join(expectedAgentDir, "sessions");
+  const agentDir = path.join(sandboxDir, "agent-dir");
+  const sessionsRoot = path.join(agentDir, "sessions");
+  if (!isRealDirNoSymlink(agentDir) || !isRealDirNoSymlink(sessionsRoot)) {
+    return out;
+  }
+  try {
+    if (fs.realpathSync(agentDir) !== expectedAgentDir) return out;
+    if (fs.realpathSync(sessionsRoot) !== expectedSessionsRoot) return out;
+  } catch {
+    return out;
+  }
+  let subdirs;
+  try {
+    subdirs = fs.readdirSync(expectedSessionsRoot, { withFileTypes: true });
+  } catch {
+    return out;
+  }
+  const normalizedOwner = typeof ownerParentId === "string" ? ownerParentId.trim() : "";
+  const openFlags =
+    fs.constants.O_RDONLY |
+    (fs.constants.O_NOFOLLOW || 0) |
+    (fs.constants.O_NONBLOCK || 0);
+  const sessionsRootPrefix = `${expectedSessionsRoot}${path.sep}`;
+  const verifyOpenedFdConfined = (fd, st, fullPath) => {
+    if (process.platform === "linux") {
+      try {
+        const fdTarget = fs.readlinkSync(`/proc/self/fd/${fd}`);
+        return fdTarget.startsWith(sessionsRootPrefix);
+      } catch {
+        return false;
+      }
+    }
+    try {
+      const realFile = fs.realpathSync(fullPath);
+      if (!realFile.startsWith(sessionsRootPrefix)) return false;
+      const lst = fs.lstatSync(fullPath);
+      return !lst.isSymbolicLink() && lst.isFile() && lst.dev === st.dev && lst.ino === st.ino;
+    } catch {
+      return false;
+    }
+  };
+  const recordFile = (fullPath, fileName) => {
+    let fd = -1;
+    try {
+      fd = fs.openSync(fullPath, openFlags);
+      const st = fs.fstatSync(fd);
+      if (!st.isFile()) return;
+      if (!verifyOpenedFdConfined(fd, st, fullPath)) return;
+      const buf = Buffer.alloc(4096);
+      const bytesRead = fs.readSync(fd, buf, 0, buf.length, 0);
+      const firstLine = buf.subarray(0, bytesRead).toString("utf8").split("\n", 1)[0] || "";
+      let sid = "";
+      try {
+        const parsed = JSON.parse(firstLine);
+        if (typeof parsed?.id === "string" && parsed.id.trim()) {
+          sid = parsed.id.trim();
+        }
+      } catch { /* partial/invalid header falls back to stem */ }
+      const stem = fileName.endsWith(".jsonl") ? fileName.slice(0, -6) : "";
+      const key = sid || stem;
+      if (key && !Object.prototype.hasOwnProperty.call(out, key)) {
+        out[key] = normalizedOwner;
+      }
+    } catch { /* ignore ELOOP, ENOENT, non-regular or unreadable transcript */ } finally {
+      if (fd >= 0) {
+        try { fs.closeSync(fd); } catch { /* ignore */ }
+      }
+    }
+  };
+  for (const entry of subdirs) {
+    if (entry.isSymbolicLink()) continue;
+    const entryPath = path.join(expectedSessionsRoot, entry.name);
+    if (entry.isFile() && entry.name.endsWith(".jsonl")) {
+      recordFile(entryPath, entry.name);
+    } else if (entry.isDirectory() && isRealDirNoSymlink(entryPath)) {
+      try {
+        if (fs.realpathSync(entryPath) !== entryPath) continue;
+        for (const sub of fs.readdirSync(entryPath, { withFileTypes: true })) {
+          if (!sub.isSymbolicLink() && sub.isFile() && sub.name.endsWith(".jsonl")) {
+            recordFile(path.join(entryPath, sub.name), sub.name);
+          }
+        }
+      } catch { /* ignore */ }
+    }
+  }
+  return out;
+}
+
+/**
+ * Write host-only `sandbox-meta.json` (`0o600`, never mounted into the container)
+ * so host tools like `usage_db.py` can attribute sandbox sessions to the real host project
+ * and owning parent Pi session.
+ */
+function writeSandboxMeta(
+  sandboxDir,
+  { cname, project, sourceCwd, containerName, parentPiSessionId, sessionParents, parentUpdatedAt },
+) {
   const resolvedContainer =
     typeof containerName === "string" && containerName.trim()
       ? containerName.trim()
       : buildPeerContainerName(project, cname);
+  const resolvedParentPiSessionId =
+    typeof parentPiSessionId === "string" && parentPiSessionId.trim()
+      ? parentPiSessionId.trim()
+      : "";
+  const hasSessionParents =
+    sessionParents && typeof sessionParents === "object" && Object.keys(sessionParents).length > 0;
+  const resolvedParentUpdatedAt =
+    typeof parentUpdatedAt === "string" && parentUpdatedAt.trim() ? parentUpdatedAt.trim() : "";
   writeJsonAtomic(
     path.join(sandboxDir, "sandbox-meta.json"),
     {
@@ -4001,6 +4135,9 @@ function writeSandboxMeta(sandboxDir, { cname, project, sourceCwd, containerName
       project,
       sourceCwd,
       containerName: resolvedContainer,
+      ...(resolvedParentPiSessionId ? { parentPiSessionId: resolvedParentPiSessionId } : {}),
+      ...(resolvedParentUpdatedAt ? { parentUpdatedAt: resolvedParentUpdatedAt } : {}),
+      ...(hasSessionParents ? { sessionParents } : {}),
     },
     0o600,
   );
@@ -4013,12 +4150,16 @@ function writeSandboxMeta(sandboxDir, { cname, project, sourceCwd, containerName
  * - Syncs project `.pi/{skills,agents,prompts}` (resolving linked-worktree main repo root +
  *   dereferencing symlinks) on fresh clone, reuse, and revive while keeping `git status` clean.
  * - Records `{ sourceCwd, headSha, project, cname }` in `sandboxDir/source.json` and
- *   host-only `{ cname, project, sourceCwd, containerName }` in `sandboxDir/sandbox-meta.json`;
+ *   host-only `{ cname, project, sourceCwd, containerName, parentPiSessionId? }` in `sandboxDir/sandbox-meta.json`;
  *   re-clones when source path or HEAD changed, while preserving the existing clone on revive
  *   (`cwd === workspaceDir`).
  */
 export function prepareSandboxWorkspace(opts) {
   const { sandboxDir, sourceCwd, project, cname, containerName } = opts;
+  const incomingParentPiSessionId =
+    typeof opts.parentPiSessionId === "string" && opts.parentPiSessionId.trim()
+      ? opts.parentPiSessionId.trim()
+      : "";
   const execFn = opts.execFileSync ?? execFileSync;
   const log = opts.logger ?? createPodmanLogger();
 
@@ -4027,6 +4168,38 @@ export function prepareSandboxWorkspace(opts) {
   const resolvedWorkspace = path.resolve(workspaceDir);
   const markerPath = path.join(sandboxDir, "source.json");
   const metaPath = path.join(sandboxDir, "sandbox-meta.json");
+
+  const readExistingMeta = () => {
+    try {
+      const parsed = JSON.parse(fs.readFileSync(metaPath, "utf8"));
+      return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : null;
+    } catch {
+      return null;
+    }
+  };
+  const extractMetaParentPiSessionId = (parsedMeta) => {
+    for (const key of ["parentPiSessionId", "createdBySession"]) {
+      if (typeof parsedMeta?.[key] === "string" && parsedMeta[key].trim()) {
+        return parsedMeta[key].trim();
+      }
+    }
+    return "";
+  };
+  const resolveMetaParentTransition = (existingMeta, nextParentId) => {
+    const prevParentId = extractMetaParentPiSessionId(existingMeta);
+    const existingSessionParents = existingMeta?.sessionParents;
+    const existingUpdatedAt =
+      typeof existingMeta?.parentUpdatedAt === "string" ? existingMeta.parentUpdatedAt.trim() : "";
+    const effectiveParentId = nextParentId || prevParentId;
+    const ownerChanged = Boolean(nextParentId && nextParentId !== prevParentId);
+    const sessionParents = ownerChanged
+      ? snapshotExistingSandboxSessionParents(sandboxDir, existingSessionParents, prevParentId)
+      : (existingSessionParents && typeof existingSessionParents === "object" && !Array.isArray(existingSessionParents)
+        ? existingSessionParents
+        : undefined);
+    const parentUpdatedAt = ownerChanged ? new Date().toISOString() : existingUpdatedAt;
+    return { parentPiSessionId: effectiveParentId, sessionParents, parentUpdatedAt };
+  };
 
   let existingMarker = null;
   try {
@@ -4068,18 +4241,23 @@ export function prepareSandboxWorkspace(opts) {
         stagedProjectPiFiles: synced.stagedFiles,
       });
     }
-    let existingMetaSourceCwd = "";
-    try {
-      const parsedMeta = JSON.parse(fs.readFileSync(metaPath, "utf8"));
-      if (typeof parsedMeta?.sourceCwd === "string" && parsedMeta.sourceCwd.trim()) {
-        existingMetaSourceCwd = parsedMeta.sourceCwd.trim();
-      }
-    } catch { /* absent or unreadable */ }
+    const existingMeta = readExistingMeta();
+    const existingMetaSourceCwd =
+      typeof existingMeta?.sourceCwd === "string" && existingMeta.sourceCwd.trim()
+        ? existingMeta.sourceCwd.trim()
+        : "";
     const revivedSourceCwd =
       typeof existingMarker?.sourceCwd === "string" && existingMarker.sourceCwd.trim()
         ? existingMarker.sourceCwd
         : (existingMetaSourceCwd || resolvedSource);
-    writeSandboxMeta(sandboxDir, { cname, project, sourceCwd: revivedSourceCwd, containerName });
+    const revivedParent = resolveMetaParentTransition(existingMeta, incomingParentPiSessionId);
+    writeSandboxMeta(sandboxDir, {
+      cname,
+      project,
+      sourceCwd: revivedSourceCwd,
+      containerName,
+      ...revivedParent,
+    });
     log.info("sandbox_workspace_revived", { workspaceDir, project, cname });
     return { workspaceDir, cloned: false, revived: true, sourceCwd: revivedSourceCwd };
   }
@@ -4139,7 +4317,14 @@ export function prepareSandboxWorkspace(opts) {
       stagedProjectPiDirs: synced.stagedDirs,
       stagedProjectPiFiles: synced.stagedFiles,
     });
-    writeSandboxMeta(sandboxDir, { cname, project, sourceCwd: resolvedSource, containerName });
+    const reusedParent = resolveMetaParentTransition(readExistingMeta(), incomingParentPiSessionId);
+    writeSandboxMeta(sandboxDir, {
+      cname,
+      project,
+      sourceCwd: resolvedSource,
+      containerName,
+      ...reusedParent,
+    });
     log.info("sandbox_workspace_reused", { sourceCwd: resolvedSource, workspaceDir, headSha: sourceHead });
     return { workspaceDir, cloned: false, revived: false, backupPath: null, sourceCwd: resolvedSource };
   }
@@ -4331,7 +4516,14 @@ export function prepareSandboxWorkspace(opts) {
       stagedProjectPiFiles: synced.stagedFiles,
       clonedAt: new Date().toISOString(),
     });
-    writeSandboxMeta(sandboxDir, { cname, project, sourceCwd: resolvedSource, containerName });
+    const clonedParent = resolveMetaParentTransition(readExistingMeta(), incomingParentPiSessionId);
+    writeSandboxMeta(sandboxDir, {
+      cname,
+      project,
+      sourceCwd: resolvedSource,
+      containerName,
+      ...clonedParent,
+    });
     log.info("sandbox_workspace_cloned", {
       sourceCwd: resolvedSource,
       workspaceDir,
