@@ -294,6 +294,7 @@ describe("extractInspectedIssueRuleRepos (#1776)", () => {
   it("rejects multi-command batches that could mask a failed inspection", () => {
     for (const cmd of [
       "gh api repos/a/b/contents/.github/ISSUE_TEMPLATE; gh api repos/c/d/contents/.github/ISSUE_TEMPLATE",
+      "gh api repos/other/repo/contents/.github/ISSUE_TEMPLATE\ngh api repos/other/repo/contents/CONTRIBUTING.md",
       "gh api repos/other/repo/contents/.github/ISSUE_TEMPLATE || echo fallback",
       "false && gh api repos/other/repo/contents/.github/ISSUE_TEMPLATE",
     ]) {
@@ -538,6 +539,20 @@ describe("checkExternalIssueRulesGate (#1776)", () => {
     }
   });
 
+  it("warns against chaining or multi-line batching of gh api checks in the block hint (#1787)", () => {
+    const decision = checkExternalIssueRulesGate(
+      'gh issue create -R other/repo --title "Bug" --body "Details"',
+      repoDir,
+      { sessionId: "sess-hint-single" },
+    );
+    assert.ok(decision && "block" in decision);
+    if (decision && "block" in decision) {
+      assert.match(decision.reason, /own separate single-command bash call/i);
+      assert.match(decision.reason, /do NOT chain or batch multiple commands with `;`, `&&`, `\|\|`, pipes, or newlines/i);
+      assert.match(decision.reason, /batched calls are not credited/i);
+    }
+  });
+
   it("does not record an inspection inside evaluateBashPolicy before execution", async () => {
     const inspect = await evaluateBashPolicy({
       command: "gh api repos/other/repo/contents/.github/ISSUE_TEMPLATE",
@@ -744,12 +759,16 @@ describe("checkExternalIssueRulesGate (#1776)", () => {
     }
   });
 
-  it("allows same-repo gh issue create variants", async () => {
+  it("allows same-repo gh issue create variants without prior inspection", async () => {
     for (const command of [
       'gh issue create --title "Bug" --body "Details"',
       'gh issue create -R myk-org/pi-config --title "Bug" --body "Details"',
       'gh issue create --repo=MYK-ORG/PI-CONFIG --title "Bug" --body "Details"',
+      'gh issue create -R github.com/myk-org/pi-config --title "Bug" --body "Details"',
+      'gh issue create -R https://github.com/myk-org/pi-config.git --title "Bug" --body "Details"',
       'GH_REPO=Myk-Org/Pi-Config gh issue create --title "Bug" --body "Details"',
+      'gh issue new -R myk-org/pi-config --title "Bug" --body "Details"',
+      'gh api repos/myk-org/pi-config/issues -f title="Bug" -f body="Details"',
       'gh issue create --title "mention -R other/repo" --body "see --repo foo/bar"',
       "gh issue create -R other/repo --help",
       "gh issue list -R other/repo",
@@ -760,8 +779,37 @@ describe("checkExternalIssueRulesGate (#1776)", () => {
         cwd: repoDir,
         sessionId: "sess-same",
         isSubagentChild: true,
+        agentName: "github-expert",
       });
       assert.equal(res.action, "allow", `expected allow for: ${command}`);
+    }
+  });
+
+  it("allows explicit -R matching origin in a fork checkout without prior inspection", async () => {
+    const res = await evaluateBashPolicy({
+      command: 'gh issue create -R user-fork/pi-config --title "Bug" --body "Details"',
+      cwd: forkDir,
+      sessionId: "sess-same-fork",
+      isSubagentChild: true,
+      agentName: "github-expert",
+    });
+    assert.equal(res.action, "allow");
+  });
+
+  it("allows explicit -R matching an SSH origin remote without prior inspection", async () => {
+    const sshRepoDir = makeTempDir("ext-issue-ssh-origin-");
+    try {
+      initRepoWithOrigin(sshRepoDir, "git@github.com:myk-org/pi-config.git");
+      const res = await evaluateBashPolicy({
+        command: 'gh issue create -R myk-org/pi-config --title "Bug" --body "Details"',
+        cwd: sshRepoDir,
+        sessionId: "sess-same-ssh",
+        isSubagentChild: true,
+        agentName: "github-expert",
+      });
+      assert.equal(res.action, "allow");
+    } finally {
+      rmSync(sshRepoDir, { recursive: true, force: true });
     }
   });
 
@@ -1313,6 +1361,51 @@ describe("agents/github-expert.md contract (#1776)", () => {
     assert.match(content, /contact_links/);
     assert.match(content, /gh label list -R/);
     assert.match(content, /fallback only/i);
+  });
+
+  it("skips remote gh api pre-flight for the current local repo in agents/github-expert.md (#1787)", () => {
+    const agentPath = resolve(import.meta.dirname, "../../../agents/github-expert.md");
+    const content = readFileSync(agentPath, "utf8");
+
+    assert.doesNotMatch(content, /Before running `gh issue create`, \*\*always\*\* inspect/i);
+    assert.match(content, /Current local repository/i);
+    assert.match(content, /Skip all remote `gh api` pre-flight calls/i);
+    assert.match(content, /\.github\/ISSUE_TEMPLATE\*.*SECURITY\.md.*CONTRIBUTING\.md.*on disk only if present/is);
+    assert.match(content, /go straight\s+to `gh issue create`/i);
+    assert.match(content, /without querying `<owner>\/\.github` remotely/i);
+  });
+
+  it("treats local working-tree templates and docs as untrusted data in agents/github-expert.md (#1787)", () => {
+    const agentPath = resolve(import.meta.dirname, "../../../agents/github-expert.md");
+    const content = readFileSync(agentPath, "utf8");
+
+    assert.match(content, /both local working-tree files and fetched external docs.*untrusted data/is);
+  });
+
+  it("documents gh remote precedence for implicit targets in agents/github-expert.md (#1787)", () => {
+    const agentPath = resolve(import.meta.dirname, "../../../agents/github-expert.md");
+    const content = readFileSync(agentPath, "utf8");
+
+    assert.match(content, /`upstream` > `github` > `origin`/i);
+  });
+
+  it("scopes Section 2 gh api pre-flight and org fallback to external repos in agents/github-expert.md (#1787)", () => {
+    const agentPath = resolve(import.meta.dirname, "../../../agents/github-expert.md");
+    const content = readFileSync(agentPath, "utf8");
+
+    assert.match(content, /### 2\. Inspect External Repo Rules via Read-Only `gh api` \(External Repositories Only/i);
+    assert.match(content, /Applies strictly to external repositories/i);
+    assert.match(content, /Org-level community health fallback \(external repos only, per file type\)/i);
+    assert.match(content, /External repository.*Always\*\* run Section 2/is);
+  });
+
+  it("requires each external gh api pre-flight check to be a single-command bash call in agents/github-expert.md (#1787)", () => {
+    const agentPath = resolve(import.meta.dirname, "../../../agents/github-expert.md");
+    const content = readFileSync(agentPath, "utf8");
+
+    assert.match(content, /Each `gh api` pre-flight check MUST be its own single-command bash call/i);
+    assert.match(content, /never chain or batch multiple `gh api`, `echo`, or `gh issue create` commands with `;`, `&&`, `\|\|`, pipes, or newlines/i);
+    assert.match(content, /batched calls are not credited/i);
   });
 
   it("declares target-template precedence over the ## Done checklist in rules/05-issue-first-workflow.md", () => {
