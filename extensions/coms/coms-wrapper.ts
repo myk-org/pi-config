@@ -887,7 +887,14 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
         const cliPurpose = pi.getFlag("purpose");
         if (typeof cliPurpose === "string" && cliPurpose) {
             directOverrides.purpose = cliPurpose;
-        } else if (opts.includeEnvPurpose && typeof process.env.PI_PEER_PURPOSE === "string" && process.env.PI_PEER_PURPOSE) {
+        } else if (
+            opts.includeEnvPurpose
+            && process.env.PI_COMS_SUPERVISED_PEER === "1"
+            && typeof process.env.PI_PEER_PURPOSE === "string"
+            && process.env.PI_PEER_PURPOSE
+            && process.env.PI_PEER_CNAME === pi.getFlag("cname")
+            && process.env.PI_PEER_PROJECT === pi.getFlag("project")
+        ) {
             directOverrides.purpose = process.env.PI_PEER_PURPOSE;
         }
         if (pi.getFlag("explicit") === true) flagParts.push("--explicit");

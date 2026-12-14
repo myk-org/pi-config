@@ -314,11 +314,13 @@ function scrubPeerEnv() {
   delete env.PI_SUBAGENT_CHILD;
   delete env.PI_SUBAGENT_NAME;
   delete env.PI_COMS_SPAWN_INSTANCE_ID;
-  // Never leak the spawning parent's model or purpose env vars into the peer (#1770).
+  // Never leak the spawning parent's model or peer identity/purpose env vars into the peer (#1770).
   delete env.PI_MODEL;
   delete env.PI_PROVIDER;
   delete env.PI_PRIMARY_MODEL;
   delete env.PI_PEER_PURPOSE;
+  delete env.PI_PEER_CNAME;
+  delete env.PI_PEER_PROJECT;
   // Mark only the spawned child process as a supervised headless COMS peer so interactive-only
   // tools like ask_user stay disabled on the peer without touching the spawner's environment.
   env.PI_COMS_SUPERVISED_PEER = "1";
@@ -924,8 +926,11 @@ function startNativePeer() {
     env.PI_CODING_AGENT_DIR = cliAgentDir;
     log.info(`peer ${cname} using agent dir ${cliAgentDir}`);
   }
-  // Pass peer purpose via PI_PEER_PURPOSE env (unified with Podman peers) rather than
-  // `pi --purpose <val>` CLI argv so leading-dash values like "--model" never trip Pi's flag parser.
+  // Pass peer purpose via PI_PEER_PURPOSE env scoped to PI_PEER_CNAME/PI_PEER_PROJECT
+  // (unified with Podman peers) rather than `pi --purpose <val>` CLI argv so leading-dash
+  // values like "--model" never trip upstream Pi's flag parser.
+  env.PI_PEER_CNAME = cname;
+  env.PI_PEER_PROJECT = project;
   if (purpose) env.PI_PEER_PURPOSE = purpose;
 
   const args = ["--mode", "rpc", "--coms", "--cname", cname, "--project", project];

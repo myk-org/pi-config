@@ -535,9 +535,17 @@ export function resolveComsRegistrationIdentity(opts: {
   if (!comsStartupActive) {
     return { comsName: undefined, comsPurpose: undefined, comsProject: undefined };
   }
+  const envPurpose =
+    opts.env.PI_COMS_SUPERVISED_PEER === "1"
+    && typeof opts.env.PI_PEER_PURPOSE === "string"
+    && opts.env.PI_PEER_PURPOSE
+    && opts.env.PI_PEER_CNAME === opts.cnameFlag
+    && opts.env.PI_PEER_PROJECT === opts.projectFlag
+      ? opts.env.PI_PEER_PURPOSE
+      : undefined;
   return {
     comsName: opts.cnameFlag,
-    comsPurpose: opts.purposeFlag,
+    comsPurpose: opts.purposeFlag || envPurpose,
     comsProject: opts.projectFlag,
   };
 }

@@ -17,6 +17,7 @@ import { buildPidashComsPeersPayload } from "../../../extensions/coms/coms-share
 import { attachSupervisionMeta, registerComs, resolvePeerModelOverride } from "../../../extensions/coms/coms-wrapper.js";
 import { registerAsyncAgents } from "../../../extensions/orchestrator/async-agents.js";
 import { clearSettingsCache, setGlobalSettingsPath } from "../../../extensions/orchestrator/project-settings.js";
+import { resolveComsRegistrationIdentity } from "../../../extensions/pidash/pidash.js";
 import { collectPeers } from "../../../scripts/pidash-api.js";
 import {
   buildPodmanRunArgs,
@@ -629,10 +630,18 @@ describe("coms-peer-supervisor model flags (#1770)", { concurrency: false }, () 
     }
   });
 
-  it("registers leading-dash PI_PEER_PURPOSE in coms-wrapper on --coms startup", async () => {
+  it("registers leading-dash PI_PEER_PURPOSE in coms-wrapper on supervised --coms startup", async () => {
     const root = mkTmp("coms-env-purpose-");
     const comsDir = join(root, "coms");
-    const prevPurpose = process.env.PI_PEER_PURPOSE;
+    const prev = {
+      PI_COMS_SUPERVISED_PEER: process.env.PI_COMS_SUPERVISED_PEER,
+      PI_PEER_CNAME: process.env.PI_PEER_CNAME,
+      PI_PEER_PROJECT: process.env.PI_PEER_PROJECT,
+      PI_PEER_PURPOSE: process.env.PI_PEER_PURPOSE,
+    };
+    process.env.PI_COMS_SUPERVISED_PEER = "1";
+    process.env.PI_PEER_CNAME = "env-peer";
+    process.env.PI_PEER_PROJECT = "demo";
     process.env.PI_PEER_PURPOSE = "--model";
     const { pi, handlers } = makeFakePi({ coms: true, cname: "env-peer", project: "demo" });
     const ctx = {
@@ -656,9 +665,91 @@ describe("coms-peer-supervisor model flags (#1770)", { concurrency: false }, () 
       for (const fn of handlers.get("session_shutdown") ?? []) {
         await fn({ reason: "exit" }, ctx);
       }
-      if (prevPurpose === undefined) delete process.env.PI_PEER_PURPOSE;
-      else process.env.PI_PEER_PURPOSE = prevPurpose;
+      for (const [k, v] of Object.entries(prev)) {
+        if (v === undefined) delete process.env[k];
+        else process.env[k] = v;
+      }
     }
+  });
+
+  it("ignores inherited PI_PEER_PURPOSE for manual --coms peers with a different identity", async () => {
+    const root = mkTmp("coms-env-purpose-manual-");
+    const comsDir = join(root, "coms");
+    const prev = {
+      PI_COMS_SUPERVISED_PEER: process.env.PI_COMS_SUPERVISED_PEER,
+      PI_PEER_CNAME: process.env.PI_PEER_CNAME,
+      PI_PEER_PROJECT: process.env.PI_PEER_PROJECT,
+      PI_PEER_PURPOSE: process.env.PI_PEER_PURPOSE,
+    };
+    process.env.PI_COMS_SUPERVISED_PEER = "1";
+    process.env.PI_PEER_CNAME = "parent-peer";
+    process.env.PI_PEER_PROJECT = "demo";
+    process.env.PI_PEER_PURPOSE = "parent-purpose";
+    const { pi, handlers } = makeFakePi({ coms: true, cname: "manual-peer", project: "demo" });
+    const ctx = {
+      cwd: root,
+      hasUI: false,
+      model: { provider: "google", id: "gemini-4-carbon" },
+      sessionManager: { getEntries: () => [], getSessionId: () => "sess-env-manual" },
+    };
+    try {
+      withSubagentChildEnv(undefined, () => {
+        registerComs(pi, { comsDir, registerSignalHandlers: false });
+      });
+      for (const fn of handlers.get("session_start") ?? []) {
+        await fn({ reason: "startup" }, ctx);
+      }
+      const rows = new ComsRegistry(comsDir).readRows().filter((r) => r.project === "demo");
+      assert.equal(rows.length, 1);
+      assert.equal(rows[0]!.name, "manual-peer");
+      assert.equal(rows[0]!.purpose, "");
+    } finally {
+      for (const fn of handlers.get("session_shutdown") ?? []) {
+        await fn({ reason: "exit" }, ctx);
+      }
+      for (const [k, v] of Object.entries(prev)) {
+        if (v === undefined) delete process.env[k];
+        else process.env[k] = v;
+      }
+    }
+  });
+
+  it("reads identity-matched PI_PEER_PURPOSE in PiDash pre-identity registration", () => {
+    const matched = resolveComsRegistrationIdentity({
+      comsIdentityKnown: false,
+      comsIdentityName: undefined,
+      comsIdentityPurpose: undefined,
+      comsIdentityProject: undefined,
+      comsFlag: true,
+      cnameFlag: "env-peer",
+      purposeFlag: undefined,
+      projectFlag: "demo",
+      env: {
+        PI_COMS_SUPERVISED_PEER: "1",
+        PI_PEER_CNAME: "env-peer",
+        PI_PEER_PROJECT: "demo",
+        PI_PEER_PURPOSE: "--model",
+      },
+    });
+    assert.equal(matched.comsPurpose, "--model");
+
+    const mismatched = resolveComsRegistrationIdentity({
+      comsIdentityKnown: false,
+      comsIdentityName: undefined,
+      comsIdentityPurpose: undefined,
+      comsIdentityProject: undefined,
+      comsFlag: true,
+      cnameFlag: "other-peer",
+      purposeFlag: undefined,
+      projectFlag: "demo",
+      env: {
+        PI_COMS_SUPERVISED_PEER: "1",
+        PI_PEER_CNAME: "env-peer",
+        PI_PEER_PROJECT: "demo",
+        PI_PEER_PURPOSE: "--model",
+      },
+    });
+    assert.equal(mismatched.comsPurpose, undefined);
   });
 
   it("forwards --provider and --model CLI flags to native pi", async () => {
