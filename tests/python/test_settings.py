@@ -1507,22 +1507,109 @@ def test_out_of_tree_linked_worktree_inherits_main_checkout(_nested_settings: Pa
     assert get_setting("advisor_enabled", cwd=wt_sub) is True
 
 
-def test_posix_unrelated_temp_env_does_not_stop_walk_up(
+def test_posix_temp_stop_matches_node_os_tmpdir_precedence(
     _nested_settings: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     if os.name == "nt":
-        pytest.skip("POSIX-only TEMP parity test")
+        pytest.skip("POSIX-only temp precedence parity test")
     parent = _nested_settings / "parent"
     _init_repo(parent)
     _write_project_settings(parent, {"dco": True})
     nested = parent / "nested"
     _init_repo(nested)
 
-    # Even with TMPDIR unset and TEMP pointing to parent, POSIX walk matches Node os.tmpdir().
-    monkeypatch.delenv("TMPDIR", raising=False)
+    # Node os.tmpdir() on POSIX checks TMPDIR -> TMP -> TEMP -> /tmp.
+    # 1) When TMPDIR is set to outer dir, TEMP pointing at parent does NOT stop walk-up.
+    monkeypatch.setenv("TMPDIR", str(_nested_settings))
     monkeypatch.setenv("TEMP", str(parent))
     assert get_setting("dco", cwd=nested) is True
+
+    # 2) When TMPDIR is unset and TMP is set to outer dir, TMP wins over TEMP.
+    monkeypatch.delenv("TMPDIR", raising=False)
+    monkeypatch.setenv("TMP", str(_nested_settings))
+    monkeypatch.setenv("TEMP", str(parent))
+    assert get_setting("dco", cwd=nested) is True
+
+    # 3) When both TMPDIR and TMP are unset, TEMP selects the temp root and stops walk-up.
+    monkeypatch.delenv("TMP", raising=False)
+    monkeypatch.setenv("TEMP", str(parent))
+    assert get_setting("dco", cwd=nested) is False
+
+
+def test_python_find_git_root_resolves_submodule_and_linked_worktree(_nested_settings: Path) -> None:
+    from myk_pi_tools.utils import _resolve_submodule_primary_checkout, find_git_root
+
+    git_commit = [
+        "git",
+        "-c",
+        "user.email=test@example.com",
+        "-c",
+        "user.name=Test",
+        "commit",
+        "--allow-empty",
+        "-q",
+        "-m",
+        "init",
+    ]
+    sub_src = _nested_settings / "sub-src"
+    _init_repo(sub_src)
+    subprocess.run(git_commit, cwd=sub_src, check=True, capture_output=True)
+    super_repo = _nested_settings / "super"
+    _init_repo(super_repo)
+    subprocess.run(git_commit, cwd=super_repo, check=True, capture_output=True)
+    subprocess.run(
+        ["git", "-c", "protocol.file.allow=always", "submodule", "add", "-q", str(sub_src), "vendor/sub"],
+        cwd=super_repo,
+        check=True,
+        capture_output=True,
+    )
+
+    sub_checkout = super_repo / "vendor" / "sub"
+    _write_project_settings(sub_checkout, {"dco": True})
+    assert os.path.realpath(find_git_root(sub_checkout)) == os.path.realpath(sub_checkout)
+
+    # Linked worktree of the submodule shares the primary submodule checkout root.
+    sub_wt = _nested_settings / "sub-wt"
+    subprocess.run(
+        ["git", "worktree", "add", "-q", "-b", "feat/py-subwt", str(sub_wt)],
+        cwd=sub_checkout,
+        check=True,
+        capture_output=True,
+    )
+    assert os.path.realpath(find_git_root(sub_wt)) == os.path.realpath(sub_checkout)
+    assert get_setting("dco", cwd=sub_wt) is True
+
+    # When core.worktree moves to config.worktree (extensions.worktreeConfig), primary checkout still resolves.
+    sub_common = super_repo / ".git" / "modules" / "vendor" / "sub"
+    current_wt = subprocess.run(
+        ["git", "config", "--file", str(sub_common / "config"), "--get", "core.worktree"],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+    subprocess.run(
+        ["git", "config", "--file", str(sub_common / "config"), "extensions.worktreeConfig", "true"],
+        check=True,
+        capture_output=True,
+    )
+    subprocess.run(
+        ["git", "config", "--file", str(sub_common / "config"), "--unset", "core.worktree"],
+        check=True,
+        capture_output=True,
+    )
+    subprocess.run(
+        ["git", "config", "--file", str(sub_common / "config.worktree"), "core.worktree", current_wt],
+        check=True,
+        capture_output=True,
+    )
+    assert os.path.realpath(find_git_root(sub_wt)) == os.path.realpath(sub_checkout)
+
+    # Fallback to --show-toplevel when neither config.worktree nor config defines core.worktree.
+    (sub_common / "config.worktree").unlink()
+    fallback_root = _resolve_submodule_primary_checkout(sub_common, str(sub_checkout))
+    assert fallback_root is not None
+    assert os.path.realpath(fallback_root) == os.path.realpath(sub_checkout)
 
 
 def test_ordinary_repo_subfolder_migrates_own_repo_legacy_jsonc(_nested_settings: Path) -> None:

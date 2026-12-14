@@ -593,12 +593,12 @@ export function registerSettingsTools(pi: ExtensionAPI): void {
           );
         }
 
-        const scopeFile = getFilePathForScope(scope, cwd);
-        const approvedRealPath = nearestRealPath(scopeFile);
         const pairedModelKey = PAIRED_MODEL_KEYS[key];
 
         let reconfirmNote: string | undefined;
         for (let attempt = 0; attempt <= MAX_CONFLICT_REPROMPTS; attempt++) {
+          const scopeFile = getFilePathForScope(scope, cwd);
+          const approvedRealPath = nearestRealPath(scopeFile);
           const current = readSettingsFile(scopeFile);
           if (current === null) {
             log.warn("settings_set_corrupt_file", { key, scope, scopeFile });

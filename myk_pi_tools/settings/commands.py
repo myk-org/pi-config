@@ -419,12 +419,12 @@ def _collect_ancestor_stop_sets() -> tuple[set[str], set[str]]:
         target.add(os.path.realpath(text))
 
     # Match Node os.tmpdir() selection exactly:
-    # - POSIX: TMPDIR (falling back directly to /tmp; never TEMP or TMP)
-    # - Windows: TEMP, then TMP, then tempfile.gettempdir()
+    # - POSIX: TMPDIR → TMP → TEMP → /tmp
+    # - Windows: TEMP → TMP → tempfile.gettempdir()
     if os.name == "nt":
         selected_tmp = os.environ.get("TEMP") or os.environ.get("TMP") or tempfile.gettempdir()
     else:
-        selected_tmp = os.environ.get("TMPDIR") or "/tmp"
+        selected_tmp = os.environ.get("TMPDIR") or os.environ.get("TMP") or os.environ.get("TEMP") or "/tmp"
     _add(temp_stops, selected_tmp)
     _add(temp_stops, "/tmp")
 

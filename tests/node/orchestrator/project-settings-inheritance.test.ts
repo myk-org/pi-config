@@ -716,6 +716,92 @@ describe("bottom-to-top project-settings inheritance (#1790)", () => {
     assert.equal(getSetting(subWt, "dco"), true);
   });
 
+  it("refuses project-scope writes from .pi/tmp/session without editing or migrating enclosing repo settings", () => {
+    const repo = makeTempDir("pi-inherit-tmp-write-refuse-");
+    initRepo(repo);
+    const repoPi = join(repo, ".pi");
+    mkdirSync(repoPi, { recursive: true });
+    const legacyFile = join(repoPi, "pi-config-settings.jsonc");
+    writeFileSync(legacyFile, '{"dco": false}\n');
+
+    const isolatedSession = join(repoPi, "tmp", "session");
+    mkdirSync(isolatedSession, { recursive: true });
+
+    const res = updateSetting(isolatedSession, "project", "dco", true);
+    assert.equal(res.ok, false);
+    assert.equal(res.reason, "invalid");
+    assert.equal(existsSync(legacyFile), true, "enclosing repo legacy .jsonc must not be migrated");
+    assert.equal(existsSync(join(repoPi, "pi-config-settings.json")), false, "enclosing repo .json must not be created");
+  });
+
+  it("migrates own repo legacy .jsonc even after an earlier read-only nested repo lookup cached it absent", () => {
+    const parent = makeTempDir("pi-inherit-cache-migrate-");
+    initRepo(parent);
+    const parentPi = join(parent, ".pi");
+    mkdirSync(parentPi, { recursive: true });
+    writeFileSync(join(parentPi, "pi-config-settings.jsonc"), '{"dco": true}\n');
+
+    const nested = join(parent, "nested");
+    initRepo(nested);
+    // Step 1: nested repo read-only lookup sees parent as non-migrating ancestor (caches absent).
+    assert.equal(getSetting(nested, "dco"), false);
+    assert.equal(existsSync(join(parentPi, "pi-config-settings.json")), false);
+
+    // Step 2: ordinary subfolder of parent MUST still migrate parent's legacy .jsonc immediately (no cache clear).
+    const parentSub = join(parent, "src");
+    mkdirSync(parentSub, { recursive: true });
+    assert.equal(getSetting(parentSub, "dco"), true);
+    assert.equal(existsSync(join(parentPi, "pi-config-settings.json")), true);
+  });
+
+  it("detects a redirected working-directory symlink immediately on verifyFresh outside_cwd_access checks", () => {
+    const base = makeTempDir("pi-inherit-symlink-redirect-");
+    const repoAllow = join(base, "repo-allow");
+    const repoDeny = join(base, "repo-deny");
+    initRepo(repoAllow);
+    initRepo(repoDeny);
+    writeProjectSettings(repoAllow, { outside_cwd_access: "allow" });
+    writeProjectSettings(repoDeny, { outside_cwd_access: "deny" });
+
+    const linkCwd = join(base, "active-cwd");
+    symlinkSync(repoAllow, linkCwd, "dir");
+    assert.equal(resolveEffectiveOutsideCwdAccess(linkCwd, {}), "allow");
+
+    // Redirect symlink from repoAllow -> repoDeny without clearing cache.
+    rmSync(linkCwd);
+    symlinkSync(repoDeny, linkCwd, "dir");
+    assert.equal(resolveEffectiveOutsideCwdAccess(linkCwd, {}), "deny");
+  });
+
+  it("resolves submodule primary checkout when core.worktree lives in config.worktree", () => {
+    const base = makeTempDir("pi-inherit-submod-wtcfg-");
+    const subSource = join(base, "sub-src");
+    initRepo(subSource, "main");
+    const superRepo = join(base, "super");
+    initRepo(superRepo, "main");
+    execFileSync(
+      "git",
+      ["-c", "protocol.file.allow=always", "submodule", "add", "-q", subSource, "vendor/sub"],
+      { cwd: superRepo, env: GIT_ENV },
+    );
+
+    const subCheckout = join(superRepo, "vendor", "sub");
+    const subCommon = join(superRepo, ".git", "modules", "vendor", "sub");
+    const currentWorktreeCfg = execFileSync(
+      "git",
+      ["config", "--file", join(subCommon, "config"), "--get", "core.worktree"],
+      { encoding: "utf8", env: GIT_ENV },
+    ).trim();
+    execFileSync("git", ["config", "--file", join(subCommon, "config"), "extensions.worktreeConfig", "true"], { env: GIT_ENV });
+    execFileSync("git", ["config", "--file", join(subCommon, "config"), "--unset", "core.worktree"], { env: GIT_ENV });
+    execFileSync("git", ["config", "--file", join(subCommon, "config.worktree"), "core.worktree", currentWorktreeCfg], { env: GIT_ENV });
+
+    const subWt = join(base, "sub-wt-cfg");
+    execFileSync("git", ["worktree", "add", "-q", "-b", "feat/wtcfg", subWt], { cwd: subCheckout, env: GIT_ENV });
+
+    assert.equal(realpathSync(tryResolveMainCheckoutRoot(subWt) ?? ""), realpathSync(subCheckout));
+  });
+
   it("exposes inherited project settings and outside_cwd_access most-restrictive-wins via /api/settings", () => {
     const parent = makeTempDir("pi-inherit-api-");
     initRepo(parent);

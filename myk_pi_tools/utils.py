@@ -39,15 +39,19 @@ def print_stderr(msg: str) -> None:
 
 def _resolve_submodule_primary_checkout(git_common: Path, work_dir: str | None) -> Path | None:
     """Resolve the primary checkout of a submodule (shared across linked worktrees of that submodule)."""
-    cfg = subprocess.run(
-        ["git", "config", "--file", str(git_common / "config"), "--get", "core.worktree"],
-        cwd=work_dir,
-        capture_output=True,
-        text=True,
-        timeout=5,
-    )
-    if cfg.returncode == 0 and cfg.stdout.strip():
-        return (git_common / cfg.stdout.strip()).resolve()
+    for cfg_name in ("config.worktree", "config"):
+        cfg_file = git_common / cfg_name
+        if not cfg_file.is_file():
+            continue
+        cfg = subprocess.run(
+            ["git", "config", "--file", str(cfg_file), "--get", "core.worktree"],
+            cwd=work_dir,
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        if cfg.returncode == 0 and cfg.stdout.strip():
+            return (git_common / cfg.stdout.strip()).resolve()
     top = subprocess.run(
         ["git", "rev-parse", "--show-toplevel"],
         cwd=work_dir,
