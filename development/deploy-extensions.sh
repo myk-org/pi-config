@@ -70,6 +70,99 @@ prune_ts() {
   done
 }
 
+# Find PIDs of host statuspage_server.py processes to restart after a deploy.
+# A process matches when its script path is the deployed package's
+# statuspage_server.py AND its --lockfile is the host lockfile
+# (~/.pi/statuspage-server.lock, literal or resolved) or, when no --lockfile
+# is given, when the host lockfile records that PID. Servers running with a
+# foreign --lockfile (sandboxes/containers) or --no-lockfile are left alone.
+# Target values reach awk via ENVIRON on the awk side of the pipe only — they
+# never appear on the ps command line and never leak into the environment.
+find_host_statuspage_pids() {
+  ps -ww -eo pid=,args= |
+  TARGET_SCRIPT="$STATUSPAGE_SCRIPT" \
+  TARGET_SCRIPT_RAW="$STATUSPAGE_SCRIPT_RAW" \
+  HOST_LOCKFILE="$HOST_LOCKFILE" \
+  RESOLVED_HOST_LOCKFILE="$RESOLVED_HOST_LOCKFILE" \
+  HOST_LOCK_PID="$HOST_LOCK_PID" \
+  awk '
+    # True when str starts with prefix and ends there or is followed by a
+    # space/tab — a token boundary, so "x.lock" never matches "x.lock.e2e".
+    function starts_with_token(str, prefix,    plen, nextc) {
+      plen = length(prefix)
+      if (plen == 0) return 0
+      if (substr(str, 1, plen) != prefix) return 0
+      if (length(str) == plen) return 1
+      nextc = substr(str, plen + 1, 1)
+      return (nextc == " " || nextc == "\t")
+    }
+    {
+      line = $0
+      sub(/^[ \t]+/, "", line)
+      if (line == "") next
+      # "<pid> <exe> <argv...>" — exe must be a python interpreter
+      if (match(line, /^[0-9]+/) == 0) next
+      pid = substr(line, 1, RLENGTH)
+      rest = substr(line, RLENGTH + 1)
+      sub(/^[ \t]+/, "", rest)
+      if (rest == "") next
+      if (match(rest, /[^ \t]+/) == 0) next
+      exe = substr(rest, RSTART, RLENGTH)
+      rest = substr(rest, RSTART + RLENGTH)
+      if (exe !~ /(^|\/)python([0-9]+(\.[0-9]+)*)?$/) next
+      gsub(/\t/, " ", rest)
+      sub(/^ +/, "", rest)
+      # Skip interpreter flags in-place (no split — the script path may
+      # contain spaces); the first plain token must be the server script.
+      # -c / -m invocations never carry a script path — reject outright.
+      script_found = 0
+      while (rest != "") {
+        sub(/^ +/, "", rest)
+        if (rest == "") break
+        if (match(rest, /[^ ]+/) == 0) break
+        tok = substr(rest, 1, RLENGTH)
+        if (tok == "-c" || tok == "-m" || tok ~ /^-c/ || tok ~ /^-m/) next
+        if (tok == "-W" || tok == "-X" || tok == "--check-hash-based-pycs") {
+          rest = substr(rest, RLENGTH + 1)
+          sub(/^ +/, "", rest)
+          if (match(rest, /[^ ]+/)) rest = substr(rest, RSTART + RLENGTH)
+          continue
+        }
+        if (substr(tok, 1, 1) == "-") { rest = substr(rest, RLENGTH + 1); continue }
+        if (starts_with_token(rest, ENVIRON["TARGET_SCRIPT"])) {
+          tail = substr(rest, length(ENVIRON["TARGET_SCRIPT"]) + 1)
+        } else if (starts_with_token(rest, ENVIRON["TARGET_SCRIPT_RAW"])) {
+          tail = substr(rest, length(ENVIRON["TARGET_SCRIPT_RAW"]) + 1)
+        } else next
+        script_found = 1
+        break
+      }
+      if (!script_found) next
+      padded = " " tail " "
+      if (index(padded, " --no-lockfile ") > 0) next
+      # Left-to-right scan so the last --lockfile occurrence wins (argparse).
+      lock_state = "none"
+      pos = 1
+      while (pos <= length(padded)) {
+        seg = substr(padded, pos)
+        p1 = index(seg, " --lockfile ")
+        p2 = index(seg, " --lockfile=")
+        if (p1 == 0 && p2 == 0) break
+        if (p1 > 0 && (p2 == 0 || p1 < p2)) vpos = pos + p1 + 11
+        else vpos = pos + p2 + 11
+        vseg = substr(padded, vpos)
+        if (vseg == "" || substr(vseg, 1, 1) == " ") lock_state = "empty"
+        else if (starts_with_token(vseg, ENVIRON["HOST_LOCKFILE"]) || starts_with_token(vseg, ENVIRON["RESOLVED_HOST_LOCKFILE"])) lock_state = "host"
+        else if (starts_with_token(vseg, "~/.pi/statuspage-server.lock")) lock_state = "tilde"
+        else lock_state = "other"
+        pos = vpos
+      }
+      if (lock_state == "host") { print pid; next }
+      if ((lock_state == "none" || lock_state == "empty" || lock_state == "tilde") && ENVIRON["HOST_LOCK_PID"] != "" && pid == ENVIRON["HOST_LOCK_PID"]) print pid
+    }
+  '
+}
+
 # Settings key definitions & Containerfile.peer (repo root)
 cp -- "$REPO_DIR/settings-keys.json" "$PI_PKG_DIR/settings-keys.json"
 if [ -f "$REPO_DIR/Containerfile.peer" ]; then
@@ -147,6 +240,51 @@ for dir in orchestrator coms acpx-provider cli-provider providers \
   prune_ts "$PI_PKG_DIR/extensions/$dir" "$REPO_DIR/extensions/$dir"
 done
 rm -rf -- "$PI_PKG_DIR/extensions/litellm-discovery"
+
+# Restart the host statuspage_server.py so it serves the freshly deployed
+# sources. Runs BEFORE the reload-flag block so it also fires when
+# deploy-all.sh invokes us mid-sequence with RELOAD_FLAG_DEFERRED=1 — the
+# watching session re-spawns the server when it reloads.
+echo "Restarting statuspage_server.py for $PI_PKG_DIR..."
+STATUSPAGE_SCRIPT="$RESOLVED_PKG_DIR/scripts/statuspage/statuspage_server.py"
+STATUSPAGE_SCRIPT_RAW="$PI_PKG_DIR/scripts/statuspage/statuspage_server.py"
+HOST_LOCKFILE="$HOME/.pi/statuspage-server.lock"
+# Match the server side: statuspage_server.py resolve()s the lockfile path,
+# so a symlinked ~/.pi needs the resolved form too.
+if [ -d "$HOME/.pi" ]; then
+  RESOLVED_HOST_LOCKFILE="$(cd "$HOME/.pi" && pwd -P)/statuspage-server.lock"
+elif [ -d "$HOME" ]; then
+  RESOLVED_HOST_LOCKFILE="$(cd "$HOME" && pwd -P)/.pi/statuspage-server.lock"
+else
+  RESOLVED_HOST_LOCKFILE="$HOST_LOCKFILE"
+fi
+HOST_LOCK_PID=""
+if [ -f "$HOST_LOCKFILE" ] && [ ! -L "$HOST_LOCKFILE" ]; then
+  HOST_LOCK_PID="$(awk 'match($0, /"pid"[[:space:]]*:[[:space:]]*[0-9]+/) { s = substr($0, RSTART, RLENGTH); sub(/^"pid"[[:space:]]*:[[:space:]]*/, "", s); print s; exit }' "$HOST_LOCKFILE" 2>/dev/null || true)"
+fi
+STATUSPAGE_STOPPED_PIDS=""
+while IFS= read -r pid; do
+  if [ -n "$pid" ] && [ "$pid" != "$$" ] && kill "$pid" 2>/dev/null; then
+    STATUSPAGE_STOPPED_PIDS="$STATUSPAGE_STOPPED_PIDS $pid"
+  fi
+done < <(find_host_statuspage_pids)
+if [ -n "$STATUSPAGE_STOPPED_PIDS" ]; then
+  waits=0
+  while [ "$waits" -lt 15 ]; do
+    alive=0
+    for pid in $STATUSPAGE_STOPPED_PIDS; do
+      if kill -0 "$pid" 2>/dev/null; then
+        alive=1
+      fi
+    done
+    if [ "$alive" -eq 0 ]; then
+      break
+    fi
+    sleep 0.1
+    waits=$((waits + 1))
+  done
+  echo "   Stopped host statuspage_server.py (will auto-start on reload, or /statuspage restart)"
+fi
 
 # Ask a live pi session in this checkout to reload its extensions.
 # Skipped when deploy-all.sh runs us mid-sequence — it touches the flag at the

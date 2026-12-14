@@ -28,7 +28,7 @@ immediately.
 | Script | What it deploys |
 | --- | --- |
 | `development/deploy-all.sh` | Runs all 8 scripts below in order, then writes `.pi/run/reload.flag` once so the watching session in this checkout reloads (run `/reload` in any other open sessions) |
-| `development/deploy-extensions.sh` | Extension `.ts`/`.mjs` sources, `settings-keys.json`, `Containerfile.peer`, and `scripts/*` (prunes deleted files and writes `.pi/run/reload.flag`) |
+| `development/deploy-extensions.sh` | Extension `.ts`/`.mjs` sources, `settings-keys.json`, `Containerfile.peer`, and `scripts/*` (prunes deleted files and writes `.pi/run/reload.flag`), and restarts this install's host `statuspage_server.py` |
 | `development/deploy-pidash.sh` | Installs UI deps if needed, builds `extensions/pidash/pidash-ui`, deploys PiDash files/scripts, and restarts this install's `pidash-server` |
 | `development/deploy-pidiff.sh` | Installs UI deps if needed, builds `extensions/pidiff/pidiff-ui`, deploys PiDiff files/scripts + `chokidar`, and restarts this install's `pidiff-server` |
 | `development/deploy-agents.sh` | `agents/*.md` and `agents/_partials/*.md` (removes stale files) |
