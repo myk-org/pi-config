@@ -1902,6 +1902,32 @@ export async function collectDaemons(deps: PidashApiDeps, cwd: string) {
     statuspageRunning && typeof statuspageBody?.bind === "string" && statuspageBody.bind
       ? (statuspageBody.bind as string)
       : configuredStatuspageBind;
+  const rawSpAutoRefresh =
+    statuspageRunning && statuspageBody?.auto_refresh && typeof statuspageBody.auto_refresh === "object"
+      ? (statuspageBody.auto_refresh as Record<string, unknown>)
+      : null;
+  const resolvedSpAutoRefresh = rawSpAutoRefresh
+    ? {
+        enabled: Boolean(rawSpAutoRefresh.enabled),
+        intervalMinutes:
+          typeof rawSpAutoRefresh.interval_minutes === "number" && Number.isFinite(rawSpAutoRefresh.interval_minutes)
+            ? rawSpAutoRefresh.interval_minutes
+            : 0,
+        running: Boolean(rawSpAutoRefresh.running),
+        lastRunAt:
+          typeof rawSpAutoRefresh.last_run_at === "string" && rawSpAutoRefresh.last_run_at
+            ? rawSpAutoRefresh.last_run_at
+            : null,
+        nextRunAt:
+          typeof rawSpAutoRefresh.next_run_at === "string" && rawSpAutoRefresh.next_run_at
+            ? rawSpAutoRefresh.next_run_at
+            : null,
+        lastError:
+          typeof rawSpAutoRefresh.last_error === "string" && rawSpAutoRefresh.last_error
+            ? rawSpAutoRefresh.last_error
+            : null,
+      }
+    : null;
   const resolvedSpUrlHost = formatHostForUrl(resolveLocalProbeHost(resolvedSpBind));
   const resolvedPidiffBind =
     pidiffRunning && typeof pidiffProbe?.body?.bind === "string" && pidiffProbe.body.bind
@@ -1929,6 +1955,7 @@ export async function collectDaemons(deps: PidashApiDeps, cwd: string) {
       url: resolvedSpPort ? `http://${resolvedSpUrlHost}:${resolvedSpPort}` : null,
       hub: statuspageRunning ? Boolean(statuspageBody?.hub) : false,
       repos: statuspageRunning && typeof statuspageBody?.repos === "number" ? (statuspageBody.repos as number) : 0,
+      autoRefresh: resolvedSpAutoRefresh,
     },
     piSidecar: {
       running: sidecarRunning,

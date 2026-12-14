@@ -1201,3 +1201,33 @@ def test_outside_cwd_access_uses_most_restrictive_wins_precedence(
     global_file.write_text(json.dumps({"outside_cwd_access": "allow"}), encoding="utf-8")
     _write_project_setting(_isolated_settings, "outside_cwd_access", "deny")
     assert get_setting("outside_cwd_access", cwd=_isolated_settings) == "deny"
+
+
+def test_statuspage_refresh_interval_minutes_validation(
+    _isolated_settings: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    key = "statuspage_refresh_interval_minutes"
+    env_name = "PI_STATUSPAGE_REFRESH_INTERVAL_MINUTES"
+    assert get_setting(key, cwd=_isolated_settings) == 10
+
+    global_dir = Path.home() / ".pi"
+    global_dir.mkdir(parents=True, exist_ok=True)
+    (global_dir / "pi-config-settings.json").write_text(json.dumps({key: 0}), encoding="utf-8")
+    assert get_setting(key, cwd=_isolated_settings) == 0
+
+    (global_dir / "pi-config-settings.json").write_text(json.dumps({key: -5}), encoding="utf-8")
+    assert get_setting(key, cwd=_isolated_settings) == 10
+
+    (global_dir / "pi-config-settings.json").write_text(json.dumps({key: 15}), encoding="utf-8")
+    monkeypatch.setenv(env_name, "0")
+    assert get_setting(key, cwd=_isolated_settings) == 0
+    monkeypatch.setenv(env_name, "-1")
+    assert get_setting(key, cwd=_isolated_settings) == 15
+
+
+def test_statuspage_refresh_interval_minutes_global_only(_isolated_settings: Path) -> None:
+    key = "statuspage_refresh_interval_minutes"
+    assert SETTINGS_KEYS[key].get("global_only") is True
+    _write_project_setting(_isolated_settings, key, 2)
+    assert get_setting(key, cwd=_isolated_settings) == 10

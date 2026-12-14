@@ -746,4 +746,76 @@ describe("pidash loopback /api/* surface", () => {
       assert.ok(k in status, `missing ${k}`);
     }
   });
+
+  it("exposes statuspage autoRefresh metadata on /api/daemons and /api/status", async () => {
+    const repoDir = path.join(tmpRoot, "repo");
+    fs.mkdirSync(repoDir, { recursive: true });
+    const homeDir = path.join(tmpRoot, "home");
+    fs.mkdirSync(path.join(homeDir, ".pi"), { recursive: true });
+
+    const autoRefreshPayload = {
+      enabled: true,
+      interval_minutes: 10,
+      running: false,
+      last_run_at: "2026-12-14T12:00:00+00:00",
+      next_run_at: "2026-12-14T12:10:00+00:00",
+      last_error: "",
+    };
+    const runningRouter = createPidashApiRouter(
+      makeBaseDeps(tmpRoot, {
+        homeDir,
+        statuspagePort: 47145,
+        probeLocalHttp: async (port, p) => {
+          if (port === 47145 && p === "/api/health") {
+            return {
+              ok: true,
+              status: 200,
+              body: {
+                service: "statuspage",
+                status: "ok",
+                port: 47145,
+                bind: "127.0.0.1",
+                pid: 4242,
+                hub: true,
+                repos: 2,
+                auto_refresh: autoRefreshPayload,
+              },
+            };
+          }
+          return null;
+        },
+      }),
+    );
+
+    const daemonsRes = (await invokeRouter(runningRouter, { urlPath: `/api/daemons?cwd=${encodeURIComponent(repoDir)}` })).response.json();
+    assert.equal(daemonsRes.statuspage.running, true);
+    assert.deepEqual(daemonsRes.statuspage.autoRefresh, {
+      enabled: true,
+      intervalMinutes: 10,
+      running: false,
+      lastRunAt: "2026-12-14T12:00:00+00:00",
+      nextRunAt: "2026-12-14T12:10:00+00:00",
+      lastError: null,
+    });
+
+    const statusRes = (await invokeRouter(runningRouter, { urlPath: `/api/status?cwd=${encodeURIComponent(repoDir)}` })).response.json();
+    assert.deepEqual(statusRes.daemons.statuspage.autoRefresh, daemonsRes.statuspage.autoRefresh);
+
+    const settingsRes = (await invokeRouter(runningRouter, { urlPath: `/api/settings?cwd=${encodeURIComponent(repoDir)}&category=Dashboard` })).response.json();
+    const arSetting = settingsRes.settings.find((s: { key: string }) => s.key === "statuspage_refresh_interval_minutes");
+    assert.ok(arSetting, "statuspage_refresh_interval_minutes should appear in /api/settings");
+    assert.equal(arSetting.effective, 10);
+    assert.equal(arSetting.global_only, true);
+
+    const stoppedRouter = createPidashApiRouter(
+      makeBaseDeps(tmpRoot, {
+        homeDir,
+        statuspagePort: 47145,
+        probeLocalHttp: async () => null,
+      }),
+    );
+    const stoppedDaemons = (await invokeRouter(stoppedRouter, { urlPath: `/api/daemons?cwd=${encodeURIComponent(repoDir)}` })).response.json();
+    assert.equal(stoppedDaemons.statuspage.running, false);
+    assert.equal(stoppedDaemons.statuspage.autoRefresh, null);
+  });
 });

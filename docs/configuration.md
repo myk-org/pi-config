@@ -488,6 +488,24 @@ See [Using the Web Dashboard](using-the-web-dashboard.html) for details.
 }
 ```
 
+### `statuspage_refresh_interval_minutes`
+
+| Parameter | Type | Default | Environment variable | Scope | Description |
+|---|---|---|---|---|---|
+| `statuspage_refresh_interval_minutes` | integer `0`-`1440` | `10` | `PI_STATUSPAGE_REFRESH_INTERVAL_MINUTES` | Global-only | Interval in minutes for automatic zero-LLM Status Page background refresh (`0` disables auto-refresh). |
+
+> **Note:** Stored globally in `~/.pi/pi-config-settings.json` (ignored in project scope). Changes via `/pi-config-settings` or `settings_set` hot-reload live inside the running `statuspage_server.py` daemon with zero restart (`10 -> 0` disables immediately, `0 -> N` arms immediately, and shortening an interval runs immediately if overdue) and update open browser tabs via SSE (`auto_refresh` event). Passing `--refresh-interval-minutes` or `PI_STATUSPAGE_REFRESH_INTERVAL_MINUTES` explicitly locks the interval for that daemon process.
+
+```json
+{
+  "statuspage_refresh_interval_minutes": 10
+}
+```
+
+```bash
+export PI_STATUSPAGE_REFRESH_INTERVAL_MINUTES=0
+```
+
 ### `pidiff_daemon_startup_timeout_s`
 
 | Parameter | Type | Default | Environment variable | Description | Effect |

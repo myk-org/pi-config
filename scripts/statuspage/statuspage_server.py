@@ -33,6 +33,7 @@ import importlib.util
 import ipaddress
 import json
 import logging
+import math
 import mimetypes
 import os
 import re
@@ -43,6 +44,7 @@ import subprocess
 import sys
 import threading
 import time
+import uuid
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -149,6 +151,10 @@ def _inject_hub_favicon(html_bytes: bytes, *, has_ready: bool) -> bytes:
 
 DEFAULT_REGISTRY_PATH = Path.home() / ".pi" / "statuspage" / "repos.json"
 DEFAULT_LOCKFILE_PATH = Path.home() / ".pi" / "statuspage-server.lock"
+DEFAULT_REFRESH_INTERVAL_MINUTES = 10
+MAX_REFRESH_INTERVAL_MINUTES = 1440
+AUTO_REFRESH_SETTINGS_POLL_SECONDS = 2.0
+AUTO_REFRESH_SETTINGS_MAX_BYTES = 256 * 1024
 _SERVABLE_FILES = frozenset({"index.html", "status.json"})
 MAX_BODY_BYTES = 64 * 1024
 KEEPALIVE_INTERVAL_SECONDS = 25.0
@@ -387,10 +393,19 @@ def compute_local_fingerprint(
     return tuple(entries)
 
 
-def regenerate_target(target: RepoTarget, *, use_global_lock: bool = False) -> tuple[int, str, str]:
+def regenerate_target(
+    target: RepoTarget,
+    *,
+    use_global_lock: bool = False,
+    blocking: bool = True,
+    stop_event: threading.Event | None = None,
+) -> tuple[int, str, str]:
     """Run ``statuspage.py`` for ``target``, serialized behind its lock."""
     lock = _GENERATE_LOCK if use_global_lock else target.lock
-    with lock:
+    if not lock.acquire(blocking=blocking):
+        log.info("regenerate_target_skipped_busy slug=%s", target.slug)
+        return 0, "skipped (refresh already in progress)", ""
+    try:
         cmd = [
             sys.executable,
             str(SCRIPT),
@@ -405,22 +420,66 @@ def regenerate_target(target: RepoTarget, *, use_global_lock: bool = False) -> t
             cmd.append("--skip-qodo")
 
         digest = ""
+        stdout_raw = ""
+        stderr_raw = ""
         try:
-            proc = subprocess.run(
-                cmd,
-                capture_output=True,
-                text=True,
-                timeout=GENERATE_TIMEOUT_SECONDS,
-                check=False,
-            )
-            stdout_text = (proc.stdout or "").strip()
-            lines = stdout_text.splitlines()
-            if proc.returncode == 0:
-                detail = lines[0] if lines else ""
-                digest = stdout_text
+            if stop_event is None:
+                proc = subprocess.run(
+                    cmd,
+                    capture_output=True,
+                    text=True,
+                    timeout=GENERATE_TIMEOUT_SECONDS,
+                    check=False,
+                )
+                stdout_raw = proc.stdout or ""
+                stderr_raw = proc.stderr or ""
+                code = proc.returncode
             else:
-                detail = (proc.stderr or proc.stdout or "").strip()[-2000:]
-            code = proc.returncode
+                popen = subprocess.Popen(
+                    cmd,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                )
+                deadline = time.monotonic() + GENERATE_TIMEOUT_SECONDS
+                cancelled = False
+                timed_out = False
+                while True:
+                    if stop_event.is_set():
+                        cancelled = True
+                        break
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        timed_out = True
+                        break
+                    try:
+                        stdout_raw, stderr_raw = popen.communicate(timeout=min(0.2, remaining))
+                        break
+                    except subprocess.TimeoutExpired:
+                        continue
+                if cancelled or timed_out:
+                    try:
+                        popen.terminate()
+                        stdout_raw, stderr_raw = popen.communicate(timeout=2.0)
+                    except subprocess.TimeoutExpired:
+                        popen.kill()
+                        stdout_raw, stderr_raw = popen.communicate()
+                    except OSError:
+                        pass
+                    code = 1
+                    detail = "refresh cancelled on shutdown" if cancelled else "generator timed out"
+                else:
+                    code = popen.returncode if popen.returncode is not None else 1
+                    detail = ""
+
+            if not (stop_event is not None and code == 1 and detail):
+                stdout_text = stdout_raw.strip()
+                lines = stdout_text.splitlines()
+                if code == 0:
+                    detail = lines[0] if lines else ""
+                    digest = stdout_text
+                else:
+                    detail = (stderr_raw or stdout_raw).strip()[-2000:]
         except (OSError, subprocess.SubprocessError) as exc:
             code = 1
             detail = f"generator error: {exc}"
@@ -428,6 +487,8 @@ def regenerate_target(target: RepoTarget, *, use_global_lock: bool = False) -> t
         finished_at = datetime.now(UTC).isoformat(timespec="seconds")
         target.set_last_refresh(at=finished_at, ok=(code == 0), detail=detail, digest=digest)
         return code, detail, finished_at
+    finally:
+        lock.release()
 
 
 def _parse_bind_address(raw: str | None) -> str | None:
@@ -717,6 +778,343 @@ def _load_hub_targets(
     return targets, used_slugs, seen_paths
 
 
+def _utc_iso_after(delay_seconds: float) -> str:
+    return datetime.fromtimestamp(time.time() + max(0.0, delay_seconds), tz=UTC).isoformat(timespec="seconds")
+
+
+def _strip_jsonc_comments(raw: str) -> str:
+    """Strip ``//`` and ``/* ... */`` comments while preserving JSON string literals."""
+    out: list[str] = []
+    i = 0
+    n = len(raw)
+    in_string = False
+    escaped = False
+    while i < n:
+        ch = raw[i]
+        if in_string:
+            out.append(ch)
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_string = False
+            i += 1
+            continue
+        if ch == '"':
+            in_string = True
+            out.append(ch)
+            i += 1
+            continue
+        if ch == "/" and i + 1 < n and raw[i + 1] == "/":
+            i += 2
+            while i < n and raw[i] not in ("\n", "\r"):
+                i += 1
+            continue
+        if ch == "/" and i + 1 < n and raw[i + 1] == "*":
+            i += 2
+            while i + 1 < n and not (raw[i] == "*" and raw[i + 1] == "/"):
+                i += 1
+            i = i + 2 if i + 1 < n else n
+            continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def _parse_refresh_interval_value(raw: Any) -> int | None:
+    if isinstance(raw, bool):
+        return None
+    if isinstance(raw, int):
+        val = raw
+    elif isinstance(raw, float) and math.isfinite(raw) and raw.is_integer():
+        val = int(raw)
+    else:
+        return None
+    if 0 <= val <= MAX_REFRESH_INTERVAL_MINUTES:
+        return val
+    return None
+
+
+def _parse_refresh_interval_env(raw: str | None) -> int | None:
+    if not isinstance(raw, str):
+        return None
+    trimmed = raw.strip()
+    if not re.fullmatch(r"-?\d+", trimmed):
+        return None
+    try:
+        val = int(trimmed, 10)
+    except ValueError:
+        return None
+    return _parse_refresh_interval_value(val)
+
+
+def _settings_file_candidates(settings_dir: Path) -> tuple[Path, Path]:
+    return (
+        settings_dir / "pi-config-settings.json",
+        settings_dir / "pi-config-settings.jsonc",
+    )
+
+
+def _stat_settings_files(candidates: tuple[Path, ...]) -> tuple[tuple[int, int, int] | None, ...]:
+    keys: list[tuple[int, int, int] | None] = []
+    for path in candidates:
+        try:
+            st = os.stat(path)
+            if stat.S_ISREG(st.st_mode):
+                keys.append((st.st_mtime_ns, st.st_size, st.st_ino))
+            else:
+                keys.append(None)
+        except OSError:
+            keys.append(None)
+    return tuple(keys)
+
+
+def _read_refresh_interval_from_settings(candidates: tuple[Path, ...]) -> tuple[bool, int | None]:
+    """Read ``statuspage_refresh_interval_minutes`` from global settings (`.json` then `.jsonc`).
+
+    Returns ``(ok, interval)``; ``ok=False`` signals a transient read/parse failure so callers keep
+    the previous valid interval instead of resetting mid-write.
+    """
+    for path in candidates:
+        try:
+            st = os.stat(path)
+        except OSError:
+            continue
+        if not stat.S_ISREG(st.st_mode):
+            continue
+        if st.st_size > AUTO_REFRESH_SETTINGS_MAX_BYTES:
+            log.warning("ignoring oversized settings file path=%s size=%d", path, st.st_size)
+            return False, None
+        try:
+            with path.open("r", encoding="utf-8") as fh:
+                raw = fh.read(AUTO_REFRESH_SETTINGS_MAX_BYTES + 1)
+            if len(raw.encode("utf-8")) > AUTO_REFRESH_SETTINGS_MAX_BYTES:
+                log.warning("ignoring oversized settings file path=%s", path)
+                return False, None
+            parsed = json.loads(_strip_jsonc_comments(raw))
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
+            log.warning("settings_refresh_interval_parse_failed path=%s error_type=%s", path, type(exc).__name__)
+            return False, None
+        if not isinstance(parsed, dict):
+            log.warning("settings_refresh_interval_not_object path=%s", path)
+            return False, None
+        if "statuspage_refresh_interval_minutes" not in parsed:
+            return True, DEFAULT_REFRESH_INTERVAL_MINUTES
+        val = _parse_refresh_interval_value(parsed.get("statuspage_refresh_interval_minutes"))
+        if val is None:
+            log.warning("ignoring invalid statuspage_refresh_interval_minutes in path=%s", path)
+            return True, DEFAULT_REFRESH_INTERVAL_MINUTES
+        return True, val
+    return True, DEFAULT_REFRESH_INTERVAL_MINUTES
+
+
+class AutoRefreshManager:
+    """Zero-LLM background refresh scheduler with stat-based zero-restart settings hot-reload."""
+
+    def __init__(
+        self,
+        *,
+        fixed_interval_minutes: int | None = None,
+        settings_dir: Path | None = None,
+        poll_seconds: float = AUTO_REFRESH_SETTINGS_POLL_SECONDS,
+        unit_seconds: float = 60.0,
+    ) -> None:
+        self._lock = threading.Lock()
+        self._fixed_interval = fixed_interval_minutes
+        self._settings_candidates = _settings_file_candidates(
+            settings_dir if settings_dir is not None else (Path.home() / ".pi")
+        )
+        self._poll_seconds = max(0.01, float(poll_seconds))
+        self._unit_seconds = max(0.001, float(unit_seconds))
+        self._last_stat: tuple[tuple[int, int, int] | None, ...] | None = None
+
+        if fixed_interval_minutes is not None:
+            interval = fixed_interval_minutes
+        else:
+            initial_stat = _stat_settings_files(self._settings_candidates)
+            ok, val = _read_refresh_interval_from_settings(self._settings_candidates)
+            if ok and val is not None:
+                self._last_stat = initial_stat
+                interval = val
+            else:
+                interval = DEFAULT_REFRESH_INTERVAL_MINUTES
+
+        now_mono = time.monotonic()
+        self._interval_minutes: int = interval
+        self._running: bool = False
+        self._last_run_at: str = ""
+        self._last_error: str = ""
+        self._instance_id: str = uuid.uuid4().hex
+        self._version: int = 0
+        self._anchor_mono: float = now_mono
+        if interval > 0:
+            delay = interval * self._unit_seconds
+            self._next_due_mono: float | None = now_mono + delay
+            self._next_run_at: str = _utc_iso_after(delay)
+        else:
+            self._next_due_mono = None
+            self._next_run_at = ""
+
+    def snapshot(self) -> dict[str, Any]:
+        with self._lock:
+            return {
+                "enabled": self._interval_minutes > 0,
+                "interval_minutes": self._interval_minutes,
+                "running": self._running,
+                "last_run_at": self._last_run_at,
+                "next_run_at": self._next_run_at,
+                "last_error": self._last_error,
+                "instance_id": self._instance_id,
+                "version": self._version,
+            }
+
+    def is_enabled(self) -> bool:
+        with self._lock:
+            return self._interval_minutes > 0
+
+    def get_version(self) -> int:
+        with self._lock:
+            return self._version
+
+    def poll_settings(self) -> bool:
+        """Stat global settings files (zero reads when unchanged) and hot-reload on change."""
+        if self._fixed_interval is not None:
+            return False
+        current_stat = _stat_settings_files(self._settings_candidates)
+        if current_stat == self._last_stat:
+            return False
+        ok, new_interval = _read_refresh_interval_from_settings(self._settings_candidates)
+        if not ok or new_interval is None:
+            return False
+        self._last_stat = current_stat
+        return self.apply_interval(new_interval)
+
+    def apply_interval(self, new_interval: int) -> bool:
+        """Hot-reload interval in place without restarting the daemon."""
+        now_mono = time.monotonic()
+        with self._lock:
+            if new_interval == self._interval_minutes:
+                return False
+            old_interval = self._interval_minutes
+            self._interval_minutes = new_interval
+            if new_interval <= 0:
+                self._next_due_mono = None
+                self._next_run_at = ""
+            else:
+                delay = new_interval * self._unit_seconds
+                if old_interval <= 0:
+                    # 0 -> N arms immediately from now.
+                    self._anchor_mono = now_mono
+                    if not self._running:
+                        self._next_due_mono = now_mono + delay
+                        self._next_run_at = _utc_iso_after(delay)
+                else:
+                    # old -> new preserves anchor so shortened intervals run immediately if overdue.
+                    candidate_due = self._anchor_mono + delay
+                    if not self._running:
+                        self._next_due_mono = candidate_due
+                        self._next_run_at = _utc_iso_after(max(0.0, candidate_due - now_mono))
+            self._version += 1
+        log.info("auto_refresh_interval_reloaded old=%d new=%d", old_interval, new_interval)
+        return True
+
+    def next_wait_seconds(self) -> tuple[bool, float]:
+        """Return ``(is_due, wait_seconds)`` bounded by the settings stat poll interval."""
+        now_mono = time.monotonic()
+        with self._lock:
+            if self._interval_minutes <= 0 or self._next_due_mono is None:
+                return False, self._poll_seconds
+            remaining = self._next_due_mono - now_mono
+            if remaining <= 0:
+                return True, 0.0
+            return False, min(remaining, self._poll_seconds)
+
+    def run_cycle(self, server: StatusPageHTTPServer) -> None:
+        """Execute one zero-LLM refresh cycle: sync usage_db + regenerate all registered repos."""
+        with self._lock:
+            self._running = True
+            self._next_run_at = ""
+            self._version += 1
+            interval_snapshot = self._interval_minutes
+
+        errors: list[str] = []
+        targets: list[RepoTarget] = []
+        log.info("auto_refresh_cycle_start interval_minutes=%d", interval_snapshot)
+        try:
+            if not server.stop_event.is_set() and self.is_enabled():
+                try:
+                    usage_mod = _load_usage_db_mod()
+                    usage_mod.sync_usage_db(
+                        db_path=getattr(server, "usage_db_path", None),
+                        sessions_dir=getattr(server, "usage_sessions_dir", None),
+                        debounce_seconds=0.0,
+                    )
+                except Exception as exc:
+                    log.warning("auto_refresh_usage_db_failed error=%s", exc)
+                    errors.append("usage_db sync failed (see statuspage-server.log)")
+
+            self.poll_settings()
+            targets = server.snapshot_targets()
+            single_repo = not server.multi_repo
+            for target in targets:
+                if server.stop_event.is_set():
+                    break
+                self.poll_settings()
+                if not self.is_enabled():
+                    log.info("auto_refresh_cycle_aborted_disabled")
+                    break
+                if server.get_target(target.slug) is not target:
+                    log.info("auto_refresh_skipped_removed slug=%s", target.slug)
+                    continue
+                try:
+                    code, detail, _finished_at = regenerate_target(
+                        target,
+                        use_global_lock=single_repo,
+                        blocking=False,
+                        stop_event=server.stop_event,
+                    )
+                    if code != 0 and not server.stop_event.is_set():
+                        snippet = (detail or f"exit {code}").splitlines()[0][:200]
+                        log.warning("auto_refresh_repo_failed slug=%s code=%d detail=%s", target.slug, code, snippet)
+                        errors.append(f"{target.slug}: refresh failed (exit {code})")
+                except Exception as exc:
+                    log.warning("auto_refresh_repo_exception slug=%s error=%s", target.slug, exc)
+                    errors.append(f"{target.slug}: refresh failed")
+        finally:
+            finished_mono = time.monotonic()
+            finished_at = datetime.now(UTC).isoformat(timespec="seconds")
+            err_summary = "; ".join(errors)[:500]
+            with self._lock:
+                self._running = False
+                self._last_run_at = finished_at
+                self._last_error = err_summary
+                self._anchor_mono = finished_mono
+                if self._interval_minutes > 0:
+                    delay = self._interval_minutes * self._unit_seconds
+                    self._next_due_mono = finished_mono + delay
+                    self._next_run_at = _utc_iso_after(delay)
+                else:
+                    self._next_due_mono = None
+                    self._next_run_at = ""
+                self._version += 1
+        log.info("auto_refresh_cycle_done targets=%d errors=%d", len(targets), len(errors))
+
+
+def auto_refresh_loop(server: StatusPageHTTPServer) -> None:
+    """Background daemon loop for periodic zero-LLM refresh and live settings hot-reload."""
+    manager = server.auto_refresh
+    stop_event = server.stop_event
+    while not stop_event.is_set():
+        manager.poll_settings()
+        is_due, wait_s = manager.next_wait_seconds()
+        if is_due:
+            manager.run_cycle(server)
+            continue
+        if stop_event.wait(wait_s):
+            return
+
+
 def watch_targets(
     targets_source: list[RepoTarget] | Callable[[], list[RepoTarget]],
     *,
@@ -904,6 +1302,8 @@ class StatusPageHTTPServer(ThreadingHTTPServer):
         default_skip_qodo: bool = False,
         usage_db_path: Path | None = None,
         usage_sessions_dir: Path | None = None,
+        auto_refresh: AutoRefreshManager | None = None,
+        settings_dir: Path | None = None,
     ) -> None:
         self.targets_lock = threading.RLock()
         loaded_targets = list(targets)
@@ -917,6 +1317,7 @@ class StatusPageHTTPServer(ThreadingHTTPServer):
         self.default_skip_qodo = default_skip_qodo
         self.usage_db_path = usage_db_path
         self.usage_sessions_dir = usage_sessions_dir
+        self.auto_refresh = auto_refresh if auto_refresh is not None else AutoRefreshManager(settings_dir=settings_dir)
         self.repos_version = 0
         self.stop_event = stop_event
         self.out_dir = str(self.targets[0].out_dir) if self.targets else ""
@@ -1164,10 +1565,13 @@ class StatusPageHandler(BaseHTTPRequestHandler):
             st, digest, _ = _read_status_snapshot(target.out_dir / "status.json", None)
             state[target.slug] = (st, digest or "")
         last_repos_version = self.server.repos_version
+        last_auto_refresh_version = self.server.auto_refresh.get_version()
 
         last_keepalive = time.monotonic()
         try:
             self.wfile.write(b": connected\n\n")
+            initial_ar = json.dumps(self.server.auto_refresh.snapshot(), ensure_ascii=False)
+            self.wfile.write(f"event: auto_refresh\ndata: {initial_ar}\n\n".encode())
             self.wfile.flush()
 
             while not stop_event.wait(SSE_POLL_INTERVAL_SECONDS):
@@ -1176,6 +1580,15 @@ class StatusPageHandler(BaseHTTPRequestHandler):
                     last_repos_version = self.server.repos_version
                     frame = f"event: repos\ndata: {json.dumps({'version': last_repos_version})}\n\n".encode()
                     self.wfile.write(frame)
+                    self.wfile.flush()
+                    sent_update = True
+                    last_keepalive = time.monotonic()
+
+                ar_version = self.server.auto_refresh.get_version()
+                if ar_version != last_auto_refresh_version:
+                    last_auto_refresh_version = ar_version
+                    ar_payload = json.dumps(self.server.auto_refresh.snapshot(), ensure_ascii=False)
+                    self.wfile.write(f"event: auto_refresh\ndata: {ar_payload}\n\n".encode())
                     self.wfile.flush()
                     sent_update = True
                     last_keepalive = time.monotonic()
@@ -1296,7 +1709,7 @@ class StatusPageHandler(BaseHTTPRequestHandler):
                 threading.Thread(
                     target=regenerate_target,
                     args=(target,),
-                    kwargs={"use_global_lock": False},
+                    kwargs={"use_global_lock": not self.server.multi_repo, "stop_event": self.server.stop_event},
                     daemon=True,
                 ).start()
             port = self.server.server_port
@@ -1348,6 +1761,7 @@ class StatusPageHandler(BaseHTTPRequestHandler):
                     "hub": bool(self.server.hub_mode),
                     "multi": bool(self.server.multi_repo or self.server.hub_mode),
                     "repos": len(targets),
+                    "auto_refresh": self.server.auto_refresh.snapshot(),
                 },
             )
             return
@@ -1403,6 +1817,7 @@ class StatusPageHandler(BaseHTTPRequestHandler):
                     "multi": bool(self.server.multi_repo or self.server.hub_mode),
                     "hub": bool(self.server.hub_mode),
                     "repos": [_repo_summary_entry(t) for t in targets],
+                    "auto_refresh": self.server.auto_refresh.snapshot(),
                 },
             )
             return
@@ -1510,6 +1925,12 @@ def build_parser() -> argparse.ArgumentParser:
         "--lockfile",
         default="",
         help="Lockfile path (default: ~/.pi/statuspage-server.lock)",
+    )
+    parser.add_argument(
+        "--refresh-interval-minutes",
+        type=int,
+        default=None,
+        help="Override auto-refresh interval in minutes (0 disables; default: live global settings / 10)",
     )
     parser.add_argument("--no-lockfile", action="store_true", help="Do not write a server lockfile")
     parser.add_argument("--no-watch", action="store_true", help="Disable background local-change watcher")
@@ -1640,6 +2061,27 @@ def main(argv: list[str] | None = None) -> int:
         return 1
     if registry_path is not None:
         _save_registry(registry_path, targets)
+    fixed_refresh_interval: int | None = None
+    if args.refresh_interval_minutes is not None:
+        parsed_cli_interval = _parse_refresh_interval_value(args.refresh_interval_minutes)
+        if parsed_cli_interval is None:
+            print(
+                f"statuspage: invalid --refresh-interval-minutes: {args.refresh_interval_minutes!r} "
+                f"(must be 0..{MAX_REFRESH_INTERVAL_MINUTES})",
+                file=sys.stderr,
+                flush=True,
+            )
+            return 2
+        fixed_refresh_interval = parsed_cli_interval
+    else:
+        raw_env_interval = os.environ.get("PI_STATUSPAGE_REFRESH_INTERVAL_MINUTES")
+        if raw_env_interval is not None and raw_env_interval.strip() != "":
+            parsed_env_interval = _parse_refresh_interval_env(raw_env_interval)
+            if parsed_env_interval is not None:
+                fixed_refresh_interval = parsed_env_interval
+            else:
+                log.warning("ignoring invalid PI_STATUSPAGE_REFRESH_INTERVAL_MINUTES env value")
+
     stop_event = threading.Event()
     server = StatusPageHTTPServer(
         (bind_address, args.port),
@@ -1650,6 +2092,7 @@ def main(argv: list[str] | None = None) -> int:
         hub_mode=hub_mode,
         registry_path=registry_path,
         default_skip_qodo=bool(args.skip_qodo),
+        auto_refresh=AutoRefreshManager(fixed_interval_minutes=fixed_refresh_interval),
     )
 
     def _request_shutdown(_signum: int, _frame: Any) -> None:
@@ -1660,6 +2103,15 @@ def main(argv: list[str] | None = None) -> int:
         signal.signal(signal.SIGTERM, _request_shutdown)
         signal.signal(signal.SIGINT, _request_shutdown)
 
+    auto_refresh_thread = threading.Thread(
+        target=auto_refresh_loop,
+        args=(server,),
+        name="statuspage-auto-refresh",
+        daemon=True,
+    )
+    auto_refresh_thread.start()
+
+    watcher: threading.Thread | None = None
     if not args.no_watch:
         watch_interval = max(0.2, float(args.watch_interval))
         debounce = max(0.0, float(args.debounce))
@@ -1706,6 +2158,9 @@ def main(argv: list[str] | None = None) -> int:
         pass
     finally:
         stop_event.set()
+        auto_refresh_thread.join(timeout=5.0)
+        if watcher is not None:
+            watcher.join(timeout=2.0)
         if lockfile_path is not None:
             remove_lockfile(lockfile_path)
         server.server_close()

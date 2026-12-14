@@ -96,16 +96,34 @@ export function InfoBar({ session, model, tokens, send, onMessage, activePanel, 
   const [podmanBuild, setPodmanBuild] = useState<{ state: string; targetTag?: string | null; logPath?: string } | null>(null);
   const [daemonStatuspagePort, setDaemonStatuspagePort] = useState<number | null>(null);
   const [daemonStatuspageBind, setDaemonStatuspageBind] = useState<string | null>(null);
+  const [daemonStatuspageAutoRefresh, setDaemonStatuspageAutoRefresh] = useState<{
+    enabled: boolean;
+    intervalMinutes: number;
+  } | null>(null);
   const [daemonPidiffBind, setDaemonPidiffBind] = useState<string | null>(null);
   const browserHostname = typeof window !== "undefined" ? window.location?.hostname : undefined;
+  const lastDaemonFetchAtRef = useRef<number>(0);
+  const daemonFetchSeqRef = useRef<number>(0);
+  const mountedRef = useRef<boolean>(true);
 
   useEffect(() => {
-    let cancelled = false;
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  const fetchDaemons = useCallback((opts?: { minIntervalMs?: number }) => {
+    const minIntervalMs = opts?.minIntervalMs ?? 0;
+    const now = Date.now();
+    if (minIntervalMs > 0 && now - lastDaemonFetchAtRef.current < minIntervalMs) return;
+    lastDaemonFetchAtRef.current = now;
+    const seq = ++daemonFetchSeqRef.current;
     const query = session.cwd ? `?cwd=${encodeURIComponent(session.cwd)}` : "";
     fetch(`/api/daemons${query}`, { cache: "no-store" })
       .then((res) => (res.ok ? res.json() : null))
       .then((data) => {
-        if (cancelled) return;
+        if (!mountedRef.current || seq !== daemonFetchSeqRef.current || !data) return;
         const sp = data?.statuspage;
         if (sp?.running && typeof sp.port === "number" && sp.port > 0) {
           setDaemonStatuspagePort(sp.port);
@@ -113,20 +131,42 @@ export function InfoBar({ session, model, tokens, send, onMessage, activePanel, 
           setDaemonStatuspagePort(null);
         }
         setDaemonStatuspageBind(typeof sp?.bind === "string" && sp.bind ? sp.bind : null);
+        const ar = sp?.autoRefresh;
+        if (ar && typeof ar === "object") {
+          setDaemonStatuspageAutoRefresh({
+            enabled: Boolean(ar.enabled),
+            intervalMinutes: typeof ar.intervalMinutes === "number" ? ar.intervalMinutes : 0,
+          });
+        } else {
+          setDaemonStatuspageAutoRefresh(null);
+        }
         const pd = data?.pidiff;
         setDaemonPidiffBind(typeof pd?.bind === "string" && pd.bind ? pd.bind : null);
       })
       .catch(() => {
-        if (!cancelled) {
-          setDaemonStatuspagePort(null);
-          setDaemonStatuspageBind(null);
-          setDaemonPidiffBind(null);
-        }
+        if (!mountedRef.current || seq !== daemonFetchSeqRef.current) return;
+        setDaemonStatuspagePort(null);
+        setDaemonStatuspageBind(null);
+        setDaemonStatuspageAutoRefresh(null);
+        setDaemonPidiffBind(null);
       });
-    return () => {
-      cancelled = true;
+  }, [session.cwd]);
+
+  useEffect(() => {
+    fetchDaemons();
+    const onFocus = () => fetchDaemons({ minIntervalMs: 1500 });
+    const onVisibility = () => {
+      if (typeof document !== "undefined" && !document.hidden) {
+        fetchDaemons({ minIntervalMs: 1500 });
+      }
     };
-  }, [session.statuspagePort, session.diffPort, session.cwd]);
+    window.addEventListener("focus", onFocus);
+    document.addEventListener("visibilitychange", onVisibility);
+    return () => {
+      window.removeEventListener("focus", onFocus);
+      document.removeEventListener("visibilitychange", onVisibility);
+    };
+  }, [fetchDaemons, session.statuspagePort, session.diffPort, activePanel]);
 
   const statuspageUrl = buildStatuspageUrl(session, daemonStatuspagePort, browserHostname, daemonStatuspageBind);
   const pidiffUrl = session.diffPort ? buildPidiffUrl(session, browserHostname, daemonPidiffBind) : null;
@@ -798,11 +838,21 @@ export function InfoBar({ session, model, tokens, send, onMessage, activePanel, 
             href={statuspageUrl}
             target="_blank"
             rel="noreferrer"
+            onMouseEnter={() => fetchDaemons({ minIntervalMs: 1500 })}
+            onFocus={() => fetchDaemons({ minIntervalMs: 1500 })}
             className={cn(
               "flex items-center gap-0.5 text-primary hover:underline shrink-0",
               !pidiffUrl && "border-l border-border pl-2.5",
             )}
-            title="Open the built-in PR & work Status Page for this repository"
+            title={
+              daemonStatuspageAutoRefresh
+                ? `Open the built-in PR & work Status Page for this repository (auto-refresh: ${
+                    daemonStatuspageAutoRefresh.enabled && daemonStatuspageAutoRefresh.intervalMinutes > 0
+                      ? `${daemonStatuspageAutoRefresh.intervalMinutes}m`
+                      : "off"
+                  })`
+                : "Open the built-in PR & work Status Page for this repository"
+            }
           >
             status <ExternalLink className="h-3 w-3" />
           </a>
