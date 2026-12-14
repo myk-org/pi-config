@@ -63,6 +63,7 @@ import {
   parsePeerSandboxResources,
   pickSupervisionRecord,
   readActiveSpawnReservations,
+  supervisionRecordMatchesRow,
 } from "../extensions/coms/coms-registry-core.ts";
 import { readBuildStatus } from "../extensions/coms/podman-peer-helpers.ts";
 import { isGitRepo, listWorktreesCheckedAsync, matchPathToWorktrees, type WorktreeEntry } from "../extensions/orchestrator/git-helpers.ts";
@@ -104,6 +105,7 @@ import { MAX_SNAPSHOT_STACK } from "../extensions/orchestrator/snapshots.ts";
 import { resolveWorktreeRoot } from "../extensions/orchestrator/utils.ts";
 import {
   isLoopbackAddress,
+  sanitizeSessionForRemoteViewer,
   type ActiveAsyncAgentInfo,
   type PiClient,
 } from "./pidash-session-state.ts";
@@ -404,19 +406,9 @@ export function collectPeers(deps: PidashApiDeps, projectParam: string | null, c
       const rowContainer = typeof row.container === "string" && row.container.trim() ? row.container.trim() : null;
       const supContainer = typeof sup?.container === "string" && sup.container.trim() ? sup.container.trim() : null;
       // Only attribute supervision runtime metadata when the record is verified to belong
-      // to THIS live peer instance (matching container, live child PID, or Pi session ID),
-      // never via the name-and-project fallback (#1547).
-      const supMatchesRow = Boolean(
-        sup &&
-          ((rowContainer && supContainer === rowContainer) ||
-            (typeof sup.childPid === "number" &&
-              Number.isInteger(sup.childPid) &&
-              sup.childPid > 0 &&
-              (sup.childPid === row.pid || sup.childPid === row.hostPid)) ||
-            (typeof row.piSessionId === "string" &&
-              row.piSessionId.trim().length > 0 &&
-              (sup.piSessionId === row.piSessionId || sup.session === row.piSessionId))),
-      );
+      // to THIS live peer launch (preferring instanceId, rejecting PID/container contradictions
+      // and dead supervisors on resumed session IDs) (#1547, #1770).
+      const supMatchesRow = supervisionRecordMatchesRow(sup, row);
       const container = rowContainer ?? (supMatchesRow ? supContainer : null);
       const sandbox: "podman" | "off" =
         container || row.sandbox === "podman" || (supMatchesRow && sup?.sandbox === "podman")
@@ -427,10 +419,22 @@ export function collectPeers(deps: PidashApiDeps, projectParam: string | null, c
           ? parsePeerSandboxResources(sup?.resources)
           : null;
       const hostPid =
-        container && sup?.container === container && Number.isInteger(sup?.childPid) && (sup.childPid as number) > 0
+        container && supMatchesRow && sup?.container === container && Number.isInteger(sup?.childPid) && (sup.childPid as number) > 0
           ? (sup.childPid as number)
           : (row.hostPid ?? null);
       const supervised = supMatchesRow || Boolean(rowContainer);
+      const requestedProvider =
+        supMatchesRow && typeof sup?.provider === "string" && sup.provider.trim()
+          ? sup.provider.trim()
+          : null;
+      const requestedModel =
+        supMatchesRow && typeof sup?.model === "string" && sup.model.trim()
+          ? sup.model.trim()
+          : null;
+      // Keep active peer-reported provider/model strictly separate from requested launch settings
+      // so we never synthesize a false (requestedProvider, activeModel) pair (#1770).
+      const provider = typeof row.provider === "string" && row.provider.trim() ? row.provider.trim() : null;
+      const model = typeof row.model === "string" && row.model.trim() ? row.model.trim() : null;
       const parentSessionId =
         (typeof sup?.parentSessionId === "string" && sup.parentSessionId.trim() ? sup.parentSessionId.trim() : null)
         ?? findClientParentSessionId(row, container);
@@ -443,7 +447,10 @@ export function collectPeers(deps: PidashApiDeps, projectParam: string | null, c
         queueDepth: typeof row.queueDepth === "number" ? row.queueDepth : null,
         workload: row.workload ?? null,
         cwd: row.cwd,
-        model: row.model ?? null,
+        provider,
+        model,
+        requestedProvider,
+        requestedModel,
         purpose: row.purpose,
         pid: hostPid ?? row.pid ?? null,
         hostPid,
@@ -1895,6 +1902,32 @@ export async function collectDaemons(deps: PidashApiDeps, cwd: string) {
     statuspageRunning && typeof statuspageBody?.bind === "string" && statuspageBody.bind
       ? (statuspageBody.bind as string)
       : configuredStatuspageBind;
+  const rawSpAutoRefresh =
+    statuspageRunning && statuspageBody?.auto_refresh && typeof statuspageBody.auto_refresh === "object"
+      ? (statuspageBody.auto_refresh as Record<string, unknown>)
+      : null;
+  const resolvedSpAutoRefresh = rawSpAutoRefresh
+    ? {
+        enabled: Boolean(rawSpAutoRefresh.enabled),
+        intervalMinutes:
+          typeof rawSpAutoRefresh.interval_minutes === "number" && Number.isFinite(rawSpAutoRefresh.interval_minutes)
+            ? rawSpAutoRefresh.interval_minutes
+            : 0,
+        running: Boolean(rawSpAutoRefresh.running),
+        lastRunAt:
+          typeof rawSpAutoRefresh.last_run_at === "string" && rawSpAutoRefresh.last_run_at
+            ? rawSpAutoRefresh.last_run_at
+            : null,
+        nextRunAt:
+          typeof rawSpAutoRefresh.next_run_at === "string" && rawSpAutoRefresh.next_run_at
+            ? rawSpAutoRefresh.next_run_at
+            : null,
+        lastError:
+          typeof rawSpAutoRefresh.last_error === "string" && rawSpAutoRefresh.last_error
+            ? rawSpAutoRefresh.last_error
+            : null,
+      }
+    : null;
   const resolvedSpUrlHost = formatHostForUrl(resolveLocalProbeHost(resolvedSpBind));
   const resolvedPidiffBind =
     pidiffRunning && typeof pidiffProbe?.body?.bind === "string" && pidiffProbe.body.bind
@@ -1922,6 +1955,7 @@ export async function collectDaemons(deps: PidashApiDeps, cwd: string) {
       url: resolvedSpPort ? `http://${resolvedSpUrlHost}:${resolvedSpPort}` : null,
       hub: statuspageRunning ? Boolean(statuspageBody?.hub) : false,
       repos: statuspageRunning && typeof statuspageBody?.repos === "number" ? (statuspageBody.repos as number) : 0,
+      autoRefresh: resolvedSpAutoRefresh,
     },
     piSidecar: {
       running: sidecarRunning,
@@ -3101,7 +3135,10 @@ export function createPidashApiRouter(deps: PidashApiDeps) {
         case "/api/status": {
           const projectParam = url.searchParams.get("project");
           const sessionParam = url.searchParams.get("session");
-          const allSessions = Array.from(deps.getPiClients().values()).map((c) => c.session);
+          const rawSessions = Array.from(deps.getPiClients().values()).map((c) => c.session);
+          const allSessions = remoteCaller
+            ? rawSessions.map((s) => sanitizeSessionForRemoteViewer(s, remoteAddress))
+            : rawSessions;
           const activeSessions = allSessions.filter((s) => s.active);
 
           const [worktrees, daemons, version] = await Promise.all([
@@ -3131,6 +3168,24 @@ export function createPidashApiRouter(deps: PidashApiDeps) {
               active: activeSessions.length,
               afk: activeSessions.filter((s) => s.afkActive === true).length,
               subagents: activeSessions.filter((s) => s.subagentChild === true).length,
+              // Exclude only ephemeral (`--no-session`, empty `sessionFile`) subagent children whose
+              // spend is rolled up into the parent via `appendSessionUsage`. Persisted subagent
+              // children (`persistSession: true`, non-empty `sessionFile`) keep their own transcript
+              // and are skipped by parent usage recording, so they remain included here.
+              activeCostUsd: activeSessions.reduce(
+                (sum, s) => {
+                  const isEphemeralSubagent =
+                    s.subagentChild === true && !(typeof s.sessionFile === "string" && s.sessionFile.trim().length > 0);
+                  if (isEphemeralSubagent) return sum;
+                  return (
+                    sum +
+                    (typeof s.sessionCostUsd === "number" && Number.isFinite(s.sessionCostUsd) && s.sessionCostUsd > 0
+                      ? s.sessionCostUsd
+                      : 0)
+                  );
+                },
+                0,
+              ),
               sessions: allSessions,
             },
             peers,

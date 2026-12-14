@@ -553,6 +553,17 @@ const SAFE_GIT_INSPECT_FLAGS = [
 /** Strict validation pattern for deterministic Podman peer container names (`pi-peer-...`). */
 export const VALID_PEER_CONTAINER_RE = /^pi-peer-[a-z0-9][a-z0-9._-]{0,55}$/;
 
+/** Validate a `--provider` or `--model` CLI token (non-empty, no control chars, whitespace, or leading `-`). */
+export function isValidPeerModelToken(value) {
+  return (
+    typeof value === "string" &&
+    value.length > 0 &&
+    value.length <= 256 &&
+    !/[\x00-\x1f\x7f\s]/.test(value) &&
+    !value.startsWith("-")
+  );
+}
+
 export const DEFAULT_PASSTHROUGH_ENV_KEYS = [
   "GITHUB_TOKEN",
   "GH_TOKEN",
@@ -569,6 +580,219 @@ export const DEFAULT_PASSTHROUGH_ENV_KEYS = [
   "PI_COMS_SHUTDOWN_TOKEN",
   "PI_COMS_PARENT_SESSION_ID",
 ];
+
+/**
+ * Provider-specific environment credential keys forwarded by key name (`-e KEY`, never values on argv)
+ * when a Podman peer is launched with `--provider <provider>` (#1770). Mirrors `@earendil-works/pi-ai`
+ * env-api-keys plus cloud provider auth env vars.
+ */
+export const PROVIDER_ENV_PASSTHROUGH_MAP = {
+  anthropic: ["ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_OAUTH_TOKEN", "ANTHROPIC_API_KEY"],
+  "anthropic-vertex": ["ANTHROPIC_VERTEX_PROJECT_ID", "CLOUD_ML_REGION", "GOOGLE_CLOUD_PROJECT", "GOOGLE_CLOUD_LOCATION"],
+  openai: ["OPENAI_API_KEY"],
+  azure: [
+    "AZURE_OPENAI_API_KEY",
+    "AZURE_OPENAI_BASE_URL",
+    "AZURE_OPENAI_RESOURCE_NAME",
+    "AZURE_OPENAI_API_VERSION",
+    "AZURE_OPENAI_DEPLOYMENT_NAME_MAP",
+  ],
+  "azure-openai-responses": [
+    "AZURE_OPENAI_API_KEY",
+    "AZURE_OPENAI_BASE_URL",
+    "AZURE_OPENAI_RESOURCE_NAME",
+    "AZURE_OPENAI_API_VERSION",
+    "AZURE_OPENAI_DEPLOYMENT_NAME_MAP",
+  ],
+  google: ["GEMINI_API_KEY"],
+  "google-vertex": ["GOOGLE_CLOUD_API_KEY", "GOOGLE_CLOUD_PROJECT", "GOOGLE_CLOUD_LOCATION"],
+  xai: ["XAI_API_KEY"],
+  groq: ["GROQ_API_KEY"],
+  cerebras: ["CEREBRAS_API_KEY"],
+  deepseek: ["DEEPSEEK_API_KEY"],
+  mistral: ["MISTRAL_API_KEY"],
+  openrouter: ["OPENROUTER_API_KEY"],
+  "vercel-ai-gateway": ["AI_GATEWAY_API_KEY"],
+  nvidia: ["NVIDIA_API_KEY"],
+  typesafe: ["TYPESAFE_API_KEY"],
+  radius: ["RADIUS_API_KEY"],
+  zai: ["ZAI_API_KEY"],
+  "zai-coding-cn": ["ZAI_CODING_CN_API_KEY"],
+  minimax: ["MINIMAX_API_KEY"],
+  "minimax-cn": ["MINIMAX_CN_API_KEY"],
+  moonshotai: ["MOONSHOT_API_KEY"],
+  "moonshotai-cn": ["MOONSHOT_API_KEY"],
+  huggingface: ["HF_TOKEN"],
+  fireworks: ["FIREWORKS_API_KEY"],
+  together: ["TOGETHER_API_KEY"],
+  baseten: ["BASETEN_API_KEY"],
+  opencode: ["OPENCODE_API_KEY"],
+  "opencode-go": ["OPENCODE_API_KEY"],
+  "kimi-coding": ["KIMI_API_KEY"],
+  meta: ["META_API_KEY"],
+  "cloudflare-workers-ai": ["CLOUDFLARE_API_KEY", "CLOUDFLARE_ACCOUNT_ID"],
+  "cloudflare-ai-gateway": ["CLOUDFLARE_API_KEY", "CLOUDFLARE_ACCOUNT_ID"],
+  xiaomi: ["XIAOMI_API_KEY"],
+  "xiaomi-token-plan-cn": ["XIAOMI_TOKEN_PLAN_CN_API_KEY"],
+  "xiaomi-token-plan-ams": ["XIAOMI_TOKEN_PLAN_AMS_API_KEY"],
+  "xiaomi-token-plan-sgp": ["XIAOMI_TOKEN_PLAN_SGP_API_KEY"],
+  "ant-ling": ["ANT_LING_API_KEY"],
+  "qwen-token-plan": ["QWEN_TOKEN_PLAN_TEAM_API_KEY", "QWEN_TOKEN_PLAN_API_KEY"],
+  "qwen-token-plan-cn": ["QWEN_TOKEN_PLAN_TEAM_CN_API_KEY", "QWEN_TOKEN_PLAN_CN_API_KEY"],
+  "qwen-token-plan-individual": ["QWEN_TOKEN_PLAN_INDIVIDUAL_API_KEY", "QWEN_TOKEN_PLAN_API_KEY"],
+  "qwen-token-plan-individual-cn": ["QWEN_TOKEN_PLAN_INDIVIDUAL_CN_API_KEY", "QWEN_TOKEN_PLAN_CN_API_KEY"],
+  "github-copilot": ["COPILOT_GITHUB_TOKEN"],
+  "amazon-bedrock": [
+    "AWS_ACCESS_KEY_ID",
+    "AWS_SECRET_ACCESS_KEY",
+    "AWS_SESSION_TOKEN",
+    "AWS_REGION",
+    "AWS_DEFAULT_REGION",
+    "AWS_BEARER_TOKEN_BEDROCK",
+  ],
+};
+
+const SAFE_ENV_KEY_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
+
+/**
+ * Extract explicit `$NAME` and `${NAME}` environment variable references from a Pi `models.json`
+ * `apiKey` or header string (skipping leading `!command`, escaped `$$`/`$!`, and bare literals) (#1770).
+ */
+function extractInterpolatedEnvRefs(raw) {
+  if (typeof raw !== "string" || !raw || raw.startsWith("!")) return [];
+  const refs = [];
+  for (let i = 0; i < raw.length; i++) {
+    if (raw[i] !== "$") continue;
+    const next = raw[i + 1];
+    if (next === "$" || next === "!") {
+      i++;
+      continue;
+    }
+    if (next === "{") {
+      const end = raw.indexOf("}", i + 2);
+      if (end > i + 2) {
+        const name = raw.slice(i + 2, end);
+        if (SAFE_ENV_KEY_RE.test(name)) refs.push(name);
+        i = end;
+      }
+      continue;
+    }
+    const match = /^[A-Za-z_][A-Za-z0-9_]*/.exec(raw.slice(i + 1));
+    if (match) {
+      refs.push(match[0]);
+      i += match[0].length;
+    }
+  }
+  return refs;
+}
+
+/**
+ * Container-control and parent-scrubbed environment keys that custom `models.json`
+ * passthrough references must never inject or overwrite (#1770).
+ */
+const RESERVED_CONTAINER_ENV_KEYS = new Set([
+  "HOME",
+  "PATH",
+  "XDG_CONFIG_HOME",
+  "GIT_CONFIG_GLOBAL",
+  "GIT_CONFIG_SYSTEM",
+  "GIT_CONFIG_COUNT",
+  "GIT_CONFIG_PARAMETERS",
+  "RTK_TELEMETRY_DISABLED",
+  "QODO_HOME",
+  "PI_MODEL",
+  "PI_PROVIDER",
+  "PI_PRIMARY_MODEL",
+  "PI_CODING_AGENT_DIR",
+  "PI_COMS_DIR",
+  "PI_COMS_SUPERVISED_PEER",
+  "PI_COMS_CONTAINER_NAME",
+  "PI_COMS_INSTANCE_ID",
+  "PI_COMS_SHUTDOWN_TOKEN",
+  "PI_COMS_PARENT_SESSION_ID",
+  "PI_COMS_SPAWN_INSTANCE_ID",
+  "PI_CWD_BOUNDARY_MODE",
+  "PI_CWD_BOUNDARY_ROOT",
+  "PI_PEER_HOME",
+  "PI_PEER_CNAME",
+  "PI_PEER_PROJECT",
+  "PI_PEER_PURPOSE",
+  "PI_PEER_SESSION",
+  "PI_PEER_PROVIDER",
+  "PI_PEER_MODEL",
+  "PI_PIDASH_HOST",
+  "PI_PIDASH_PORT",
+  "PI_PIDASH_BRIDGE_SOCK",
+  "PI_PIDIFF_HOST",
+  "PI_PIDIFF_PORT",
+  "PI_PIDIFF_BRIDGE_SOCK",
+  "__PI_CONFIG_SESSION_ID",
+  "__PI_PARENT_SESSION_ID",
+  "PI_SUBAGENT_CHILD",
+  "PI_SUBAGENT_NAME",
+]);
+
+/**
+ * Resolve additional provider-scoped env credential keys to forward into a Podman peer container
+ * by key name (`-e KEY`) from built-in provider mappings and optional `models.json` `$NAME`/`${NAME}`
+ * references matching Pi's `provider-composer` contract:
+ * - Provider `headers` are always extracted (resolved in Pi's auth layer before model headers).
+ * - When `modelId` is supplied, model headers spread `{ ...modelOverrides[id]?.headers, ...chatDefinition?.headers }`
+ *   so non-conflicting override headers survive for built-in, custom, and extension models alike while
+ *   same-key custom headers override them.
+ * - Excludes reserved container-control variables (#1770).
+ */
+export function resolveProviderPassthroughEnvKeys(provider, hostModelsJsonPath = null, modelId = null) {
+  if (typeof provider !== "string" || !provider.trim()) return [];
+  const normalized = provider.trim();
+  const targetModel = typeof modelId === "string" && modelId.trim() ? modelId.trim() : null;
+  const mapped = Object.hasOwn(PROVIDER_ENV_PASSTHROUGH_MAP, normalized)
+    ? PROVIDER_ENV_PASSTHROUGH_MAP[normalized]
+    : undefined;
+  const keys = new Set(Array.isArray(mapped) ? mapped : []);
+  const addEnvRefs = (raw) => {
+    for (const ref of extractInterpolatedEnvRefs(raw)) {
+      if (!RESERVED_CONTAINER_ENV_KEYS.has(ref)) {
+        keys.add(ref);
+      }
+    }
+  };
+  const addHeaderObjRefs = (headers) => {
+    if (!headers || typeof headers !== "object") return;
+    for (const val of Object.values(headers)) addEnvRefs(val);
+  };
+  if (typeof hostModelsJsonPath === "string" && hostModelsJsonPath.trim()) {
+    try {
+      const parsed = JSON.parse(fs.readFileSync(hostModelsJsonPath, "utf8"));
+      const providers = parsed?.providers;
+      const entry =
+        providers && typeof providers === "object" && Object.hasOwn(providers, normalized)
+          ? providers[normalized]
+          : null;
+      if (entry && typeof entry === "object") {
+        addEnvRefs(entry.apiKey); // pragma: allowlist secret
+        // Pi resolves provider headers in its auth layer before merging model headers.
+        addHeaderObjRefs(entry.headers);
+        if (targetModel) {
+          const modelsList = Array.isArray(entry.models) ? entry.models : [];
+          const overridesObj =
+            entry.modelOverrides && typeof entry.modelOverrides === "object" ? entry.modelOverrides : null;
+          const chatDef = modelsList.find((m) => m && m.id === targetModel);
+          const overrideHeaders =
+            overridesObj && Object.hasOwn(overridesObj, targetModel) ? overridesObj[targetModel]?.headers : undefined;
+          const combined = {
+            ...(overrideHeaders && typeof overrideHeaders === "object" ? overrideHeaders : undefined),
+            ...(chatDef?.headers && typeof chatDef.headers === "object" ? chatDef.headers : undefined),
+          };
+          addHeaderObjRefs(combined);
+        }
+      }
+    } catch {
+      /* ignore missing/unreadable models.json */
+    }
+  }
+  return [...keys];
+}
 
 const LEVEL_ORDER = { off: -1, debug: 0, info: 1, warn: 2, error: 3 };
 
@@ -4584,12 +4808,48 @@ export function buildPodmanRunArgs(opts) {
   if (opts.session) {
     envFlags.push("-e", `PI_PEER_SESSION=${opts.session}`);
   }
+  const hasProvider = opts.provider !== undefined && opts.provider !== null && opts.provider !== "";
+  const hasModel = opts.model !== undefined && opts.model !== null && opts.model !== "";
+  if (hasProvider !== hasModel) {
+    throw new Error("buildPodmanRunArgs requires both provider and model together");
+  }
+  if (hasProvider) {
+    if (!isValidPeerModelToken(opts.provider)) {
+      throw new Error(`Invalid Podman peer provider: "${String(opts.provider)}"`);
+    }
+    envFlags.push("-e", `PI_PEER_PROVIDER=${opts.provider}`);
+  }
+  if (hasModel) {
+    if (!isValidPeerModelToken(opts.model)) {
+      throw new Error(`Invalid Podman peer model: "${String(opts.model)}"`);
+    }
+    envFlags.push("-e", `PI_PEER_MODEL=${opts.model}`);
+  }
   const explicitParentSessionId = typeof opts.parentSessionId === "string" ? opts.parentSessionId.trim() : "";
   const hasExplicitParentSessionId = Boolean(explicitParentSessionId) && !/[\x00-\x1f]/.test(explicitParentSessionId);
   if (hasExplicitParentSessionId) {
     envFlags.push("-e", `PI_COMS_PARENT_SESSION_ID=${explicitParentSessionId}`);
   }
-  for (const key of passthroughKeys) {
+  // Collect every explicitly assigned `-e NAME=VALUE` key so passthrough env keys
+  // can never overwrite container-control settings (Podman evaluates `-e` left-to-right) (#1770).
+  const explicitEnvKeys = new Set();
+  for (let i = 0; i < envFlags.length; i++) {
+    if (envFlags[i] === "-e" && typeof envFlags[i + 1] === "string") {
+      const eqIdx = envFlags[i + 1].indexOf("=");
+      if (eqIdx > 0) explicitEnvKeys.add(envFlags[i + 1].slice(0, eqIdx));
+      i++;
+    }
+  }
+  const seenPassthroughKeys = new Set();
+  const effectivePassthroughKeys = [
+    ...passthroughKeys,
+    ...(hasProvider
+      ? resolveProviderPassthroughEnvKeys(opts.provider, opts.hostModelsJsonPath, opts.model)
+      : []),
+  ];
+  for (const key of effectivePassthroughKeys) {
+    if (seenPassthroughKeys.has(key) || explicitEnvKeys.has(key)) continue;
+    seenPassthroughKeys.add(key);
     if (key === "PI_COMS_PARENT_SESSION_ID" && hasExplicitParentSessionId) continue;
     if (env && typeof env[key] === "string" && env[key].length > 0) {
       envFlags.push("-e", key);

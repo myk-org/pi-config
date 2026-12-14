@@ -30,6 +30,12 @@ export function mergeSessionUpdate(prev: SessionInfo, update: Partial<SessionInf
   if (merged.afkActive === false || raw.afkActivatedAt === null) {
     delete merged.afkActivatedAt;
   }
+  if (raw.sessionCostUsd === null) {
+    delete merged.sessionCostUsd;
+  }
+  if (raw.sessionUsageTotals === null) {
+    delete merged.sessionUsageTotals;
+  }
   return merged;
 }
 

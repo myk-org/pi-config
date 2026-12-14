@@ -50,6 +50,7 @@ import {
     filterRegistry,
     formatPeerTable,
     isSupervisorProcess,
+    isValidPeerModelToken,
     listActiveSupervisedPeers,
     listStoppedSupervisedPeers,
     parsePeerSandboxResources,
@@ -60,6 +61,7 @@ import {
     resolveKillScope,
     resolvePeerScope,
     supervisedPeerKeys,
+    supervisionRecordMatchesRow,
     type KillPlanEntry,
     type RegistryRow,
 } from "./coms-peers.js";
@@ -210,6 +212,163 @@ export function defaultIsSupervisorProcess(pid: number): boolean {
     return isSupervisorProcess(pid);
 }
 
+export interface PeerModelRegistryLike {
+    find?: (provider: string, modelId: string) => { provider?: string; id?: string } | undefined;
+    getAvailable?: () => Array<{ provider?: string; id?: string }>;
+    getAll?: () => Array<{ provider?: string; id?: string }>;
+}
+
+/**
+ * Validate and resolve an optional `coms_peer_spawn(model=...)` override against `ctx.modelRegistry`
+ * before spawning a peer (#1770). Supports `"provider/model-id"` and bare `"model-id"` (which
+ * inherits the caller's active provider when available, else resolves a unique match; unknown or
+ * ambiguous models fail fast).
+ */
+export function resolvePeerModelOverride(
+    rawModel: unknown,
+    ctx?: {
+        model?: { provider?: string; id?: string };
+        modelRegistry?: PeerModelRegistryLike;
+    },
+): { ok: true; provider?: string; model?: string } | { ok: false; message: string } {
+    if (rawModel === undefined || rawModel === null) return { ok: true };
+    if (typeof rawModel !== "string") {
+        return { ok: false, message: "coms peer spawn: model must be a string ('provider/model-id' or 'model-id')." };
+    }
+    if (/[\x00-\x1f\x7f]/.test(rawModel)) {
+        return { ok: false, message: "coms peer spawn: model must not contain control characters." };
+    }
+    const trimmed = rawModel.trim();
+    if (!trimmed) return { ok: true };
+    if (!isValidPeerModelToken(trimmed)) {
+        return {
+            ok: false,
+            message: `coms peer spawn: invalid model "${trimmed}" (must not contain whitespace, control characters, or start with '-').`,
+        };
+    }
+
+    const registry = ctx?.modelRegistry;
+    if (!registry) {
+        return {
+            ok: false,
+            message: "coms peer spawn: model registry unavailable — cannot validate model override.",
+        };
+    }
+
+    let pool: Array<{ provider?: string; id?: string }> = [];
+    let hasPoolSource = false;
+    try {
+        if (typeof registry.getAvailable === "function") {
+            hasPoolSource = true;
+            pool = registry.getAvailable() ?? [];
+        } else if (typeof registry.getAll === "function") {
+            hasPoolSource = true;
+            pool = registry.getAll() ?? [];
+        }
+    } catch (err: unknown) {
+        const msg = err instanceof Error ? err.message : String(err);
+        log.warn("coms_peer_spawn_model_registry_error", { model: trimmed, error: msg });
+        return { ok: false, message: `coms peer spawn: failed to query model registry (${msg}).` };
+    }
+
+    const activeProvider = typeof ctx?.model?.provider === "string" && ctx.model.provider.trim()
+        ? ctx.model.provider.trim()
+        : undefined;
+
+    const dedupeMatches = (items: Array<{ provider?: string; id?: string }>): Array<{ provider: string; id: string }> => {
+        const seen = new Set<string>();
+        const out: Array<{ provider: string; id: string }> = [];
+        for (const item of items) {
+            const p = typeof item?.provider === "string" ? item.provider.trim() : "";
+            const id = typeof item?.id === "string" ? item.id.trim() : "";
+            if (!p || !id) continue;
+            const key = `${p}::${id}`;
+            if (seen.has(key)) continue;
+            seen.add(key);
+            out.push({ provider: p, id });
+        }
+        return out;
+    };
+
+    const resolveBare = (bareId: string): { ok: true; provider: string; model: string } | { ok: false; message: string } => {
+        const matches = dedupeMatches(pool.filter((m) => m?.id === bareId));
+        if (activeProvider) {
+            const sameProvider = matches.find((m) => m.provider === activeProvider);
+            if (sameProvider) {
+                return { ok: true, provider: sameProvider.provider, model: sameProvider.id };
+            }
+            if (!hasPoolSource && typeof registry.find === "function") {
+                const exact = registry.find(activeProvider, bareId);
+                if (exact && typeof exact.provider === "string" && typeof exact.id === "string") {
+                    return { ok: true, provider: exact.provider.trim(), model: exact.id.trim() };
+                }
+            }
+        }
+        if (matches.length === 1) {
+            return { ok: true, provider: matches[0]!.provider, model: matches[0]!.id };
+        }
+        if (matches.length > 1) {
+            const options = matches.map((m) => `${m.provider}/${m.id}`).join(", ");
+            return {
+                ok: false,
+                message: `coms peer spawn: ambiguous model "${trimmed}" matches multiple providers (${options}). Pass an explicit "provider/model-id" (call list_models to see available pairs).`,
+            };
+        }
+        return {
+            ok: false,
+            message: `coms peer spawn: unknown or unavailable model "${trimmed}". Call list_models to see available provider/model pairs.`,
+        };
+    };
+
+    const slashIdx = trimmed.indexOf("/");
+    if (slashIdx >= 0) {
+        if (slashIdx === 0 || slashIdx === trimmed.length - 1) {
+            return {
+                ok: false,
+                message: `coms peer spawn: invalid model "${trimmed}" (expected "provider/model-id" or "model-id").`,
+            };
+        }
+        const reqProvider = trimmed.slice(0, slashIdx);
+        const reqModel = trimmed.slice(slashIdx + 1);
+        if (!isValidPeerModelToken(reqProvider) || !isValidPeerModelToken(reqModel)) {
+            return {
+                ok: false,
+                message: `coms peer spawn: invalid model "${trimmed}" (provider and model must not contain whitespace, control characters, or start with '-').`,
+            };
+        }
+        if (hasPoolSource) {
+            // Check exact qualified "provider/model-id" FIRST so an explicit selection from
+            // list_models always targets the named provider rather than being redirected (#1770).
+            const exact = pool.find((m) => String(m?.provider ?? "").trim() === reqProvider && String(m?.id ?? "").trim() === reqModel);
+            if (exact) {
+                return { ok: true, provider: reqProvider, model: reqModel };
+            }
+            // Fallback for bare model IDs that themselves contain "/" (e.g. "anthropic/claude-sonnet-4.6"
+            // on OpenRouter) when no exact (reqProvider, reqModel) match exists.
+            if (pool.some((m) => String(m?.id ?? "").trim() === trimmed)) {
+                return resolveBare(trimmed);
+            }
+        } else if (typeof registry.find === "function") {
+            const exact = registry.find(reqProvider, reqModel);
+            if (exact && typeof exact.provider === "string" && typeof exact.id === "string") {
+                return { ok: true, provider: exact.provider.trim(), model: exact.id.trim() };
+            }
+            if (activeProvider && activeProvider !== reqProvider) {
+                const activeBare = registry.find(activeProvider, trimmed);
+                if (activeBare && typeof activeBare.provider === "string" && typeof activeBare.id === "string") {
+                    return { ok: true, provider: activeBare.provider.trim(), model: activeBare.id.trim() };
+                }
+            }
+        }
+        return {
+            ok: false,
+            message: `coms peer spawn: unknown or unavailable model "${trimmed}". Call list_models to see available provider/model pairs.`,
+        };
+    }
+
+    return resolveBare(trimmed);
+}
+
 /**
  * Enrich live registry rows with metadata from host supervision records.
  * Captures `peerContainer` BEFORE any mutation so a stale Podman supervision record can never
@@ -227,6 +386,11 @@ export function attachSupervisionMeta(rows: RegistryRow[], records: any[]): Regi
                 : null;
         const isPodmanRecord = (record as any).sandbox === "podman" || Boolean(recContainer);
 
+        // Verify supervision ownership BEFORE mutating row.hostPid so a copied childPid
+        // can never self-confirm ownership for requestedProvider/requestedModel on a dead
+        // legacy Podman record (#1770).
+        const recordMatchesRow = supervisionRecordMatchesRow(record, row);
+
         // Attach hostPid & resource limits ONLY when the peer itself reported the matching
         // container identity (via PI_COMS_CONTAINER_NAME) — never let a stale Podman record
         // override a native peer.
@@ -240,6 +404,19 @@ export function attachSupervisionMeta(rows: RegistryRow[], records: any[]): Regi
             }
             const resources = parsePeerSandboxResources((record as any).resources);
             if (resources) row.resources = resources;
+        }
+
+        if (recordMatchesRow) {
+            const recProvider = typeof (record as any).provider === "string" && (record as any).provider.trim()
+                ? (record as any).provider.trim()
+                : null;
+            const recModel = typeof (record as any).model === "string" && (record as any).model.trim()
+                ? (record as any).model.trim()
+                : null;
+            // Keep requested launch settings strictly separate from peer-reported active provider/model
+            // so we never synthesize a cross-mixed (requestedProvider, activeModel) pair (#1770).
+            if (recProvider) row.requestedProvider = recProvider;
+            if (recModel) row.requestedModel = recModel;
         }
     }
     return rows;
@@ -692,19 +869,36 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
         return true;
     };
 
-    const collectCliFlagParts = (opts: { includeCname?: boolean; includeProject?: boolean } = {}): string[] => {
+    const collectCliFlagParts = (opts: {
+        includeCname?: boolean;
+        includeProject?: boolean;
+        includeEnvPurpose?: boolean;
+    } = {}): { flagParts: string[]; directOverrides: Partial<ComsPeerFlagOverrides> } => {
         const flagParts: string[] = [];
-        const flagNames: Array<"cname" | "purpose" | "project" | "color"> = [];
+        const directOverrides: Partial<ComsPeerFlagOverrides> = {};
+        const flagNames: Array<"cname" | "project" | "color"> = [];
         if (opts.includeCname) flagNames.push("cname");
-        flagNames.push("purpose");
         if (opts.includeProject) flagNames.push("project");
         flagNames.push("color");
         for (const flagName of flagNames) {
             const value = pi.getFlag(flagName);
             if (typeof value === "string" && value) flagParts.push(`--${flagName}`, value);
         }
+        const cliPurpose = pi.getFlag("purpose");
+        if (typeof cliPurpose === "string" && cliPurpose) {
+            directOverrides.purpose = cliPurpose;
+        } else if (
+            opts.includeEnvPurpose
+            && process.env.PI_COMS_SUPERVISED_PEER === "1"
+            && typeof process.env.PI_PEER_PURPOSE === "string"
+            && process.env.PI_PEER_PURPOSE
+            && process.env.PI_PEER_CNAME === pi.getFlag("cname")
+            && process.env.PI_PEER_PROJECT === pi.getFlag("project")
+        ) {
+            directOverrides.purpose = process.env.PI_PEER_PURPOSE;
+        }
         if (pi.getFlag("explicit") === true) flagParts.push("--explicit");
-        return flagParts;
+        return { flagParts, directOverrides };
     };
 
     const readLastPersistedComsState = (ctx: any): { active: boolean; flags: Record<string, any>; extra: Record<string, any> } | null => {
@@ -871,9 +1065,16 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
 
         // `pi --coms …`: a headless peer boots itself, no slash command and no terminal.
         if (pi.getFlag("coms") === true) {
-            const flagParts = collectCliFlagParts({ includeCname: true, includeProject: true });
-            log.info("coms autostart from --coms", { args: flagParts.join(" ") });
-            const result = await activateComs(flagParts, ctx, "cli");
+            const { flagParts, directOverrides } = collectCliFlagParts({
+                includeCname: true,
+                includeProject: true,
+                includeEnvPurpose: true,
+            });
+            log.info("coms autostart from --coms", {
+                args: flagParts.join(" "),
+                hasPurpose: Boolean(directOverrides.purpose),
+            });
+            const result = await activateComs(flagParts, ctx, "cli", directOverrides);
             if (!result.ok) {
                 persistCurrentState();
                 log.warn("coms_autostart_failed", { message: result.message });
@@ -904,7 +1105,10 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
                 persistCurrentState();
                 return;
             }
-            const optionalCliFlags = collectCliFlagParts({ includeCname: false, includeProject: false });
+            const { flagParts: optionalCliFlags, directOverrides: optionalOverrides } = collectCliFlagParts({
+                includeCname: false,
+                includeProject: false,
+            });
             const registry = getRegistry(cwd);
             const releaseLock = await acquireAutoStartProjectLock(registry, project, options.autoStartLockTimeoutMs);
             if (!releaseLock) {
@@ -920,7 +1124,7 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
                 if (typeof explicitCname === "string" && explicitCname.trim()) {
                     const cname = explicitCname.trim();
                     const flagParts = ["--cname", cname, "--project", project, ...optionalCliFlags];
-                    const result = await activateComs(flagParts, ctx, "auto");
+                    const result = await activateComs(flagParts, ctx, "auto", optionalOverrides);
                     if (result.ok) {
                         started = true;
                         log.info("coms_auto_started", { name: cname, project, reason: evt?.reason });
@@ -946,7 +1150,7 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
                             break;
                         }
                         const flagParts = ["--cname", candidate, "--project", project, ...optionalCliFlags];
-                        const result = await activateComs(flagParts, ctx, "auto");
+                        const result = await activateComs(flagParts, ctx, "auto", optionalOverrides);
                         if (result.ok) {
                             started = true;
                             log.info("coms_auto_started", { name: candidate, project, reason: evt?.reason });
@@ -1030,12 +1234,13 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
         flagParts: string[],
         ctx: any,
         entry: ComsActivationOrigin = "slash",
+        directOverrides?: Partial<ComsPeerFlagOverrides>,
     ): Promise<{ ok: boolean; message: string }> => {
         if (activation) {
             log.debug("coms_activation_joined", { entry });
             return activation;
         }
-        activation = runActivation(flagParts, ctx, entry);
+        activation = runActivation(flagParts, ctx, entry, directOverrides);
         try {
             return await activation;
         } finally {
@@ -1047,6 +1252,7 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
         flagParts: string[],
         ctx: any,
         entry: ComsActivationOrigin,
+        directOverrides?: Partial<ComsPeerFlagOverrides>,
     ): Promise<{ ok: boolean; message: string }> => {
         // Captured before the stale-claim branch can clear it: only a reload keeps the restored flags.
         const restoredFromReload = active === true;
@@ -1071,6 +1277,9 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
         // identity (and an --explicit opt-out) that the user just dropped.
         flagValues = restoredFromReload ? new Map(flagValues) : new Map();
         parseFlags(flagParts, flagValues);
+        if (typeof directOverrides?.purpose === "string" && directOverrides.purpose) {
+            flagValues.set("purpose", directOverrides.purpose);
+        }
         if (flagValues.has("name")) {
             return { ok: false, message: "📡 coms: use --cname instead of --name" };
         }
@@ -1166,8 +1375,9 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
             log.debug("coms_peer_revive_already_claimed", { name: row.name, project: row.project });
             return { ok: false, reason: `Peer "${row.name}" is already reviving.` };
         }
+        const records = readSupervisionRecords();
         // Check whether a live supervisor record without exit already owns this project::name.
-        const existingLiveRec = readSupervisionRecords().find((rec) => {
+        const existingLiveRec = records.find((rec) => {
             if (rec?.cname !== row.name || (rec?.project ?? "default") !== row.project) return false;
             if (rec.stoppedAt || rec.exitedAt || rec.failedAt) return false;
             return isSupervisorProcess(rec.pid ?? 0);
@@ -1175,6 +1385,58 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
         if (existingLiveRec) {
             return { ok: false, reason: `Supervisor for "${row.name}" is already starting (pid ${existingLiveRec.pid}).` };
         }
+        // Preserve previously requested provider/model across peer revival (#1770).
+        const latestRec = records
+            .filter((rec) => rec?.cname === row.name && (rec?.project ?? "default") === row.project)
+            .sort((a, b) => {
+                const tsA = Date.parse(a?.exitedAt ?? a?.stoppedAt ?? a?.failedAt ?? a?.startedAt ?? "") || 0;
+                const tsB = Date.parse(b?.exitedAt ?? b?.stoppedAt ?? b?.failedAt ?? b?.startedAt ?? "") || 0;
+                return tsB - tsA;
+            })[0];
+        const reviveProvider =
+            (typeof row.requestedProvider === "string" && row.requestedProvider.trim() ? row.requestedProvider.trim() : undefined)
+            ?? (typeof row.provider === "string" && row.provider.trim() ? row.provider.trim() : undefined)
+            ?? (typeof latestRec?.provider === "string" && latestRec.provider.trim() ? latestRec.provider.trim() : undefined);
+        const reviveModel =
+            (typeof row.requestedModel === "string" && row.requestedModel.trim() ? row.requestedModel.trim() : undefined)
+            ?? (typeof row.model === "string" && row.model.trim() ? row.model.trim() : undefined)
+            ?? (typeof latestRec?.model === "string" && latestRec.model.trim() ? latestRec.model.trim() : undefined);
+
+        const reviveCwd = row.cwd || liveCtx?.cwd || process.cwd();
+        if (Boolean(reviveProvider) !== Boolean(reviveModel)) {
+            const reason = "coms peer revive: incomplete saved model override (provider and model must both be set); re-spawn the peer with an explicit model.";
+            log.error("coms_peer_revive_invalid_model", { name: row.name, project: row.project, provider: reviveProvider ?? null, model: reviveModel ?? null, reason });
+            return { ok: false, reason };
+        }
+
+        // Verify saved provider/model is still available/authenticated when liveCtx.modelRegistry exists (#1770).
+        if (reviveProvider && reviveModel && liveCtx?.modelRegistry) {
+            const registry = liveCtx.modelRegistry as PeerModelRegistryLike;
+            let pool: Array<{ provider?: string; id?: string }> = [];
+            let hasPoolSource = false;
+            try {
+                if (typeof registry.getAvailable === "function") {
+                    hasPoolSource = true;
+                    pool = registry.getAvailable() ?? [];
+                } else if (typeof registry.getAll === "function") {
+                    hasPoolSource = true;
+                    pool = registry.getAll() ?? [];
+                }
+            } catch (err: unknown) {
+                const errMsg = err instanceof Error ? err.message : String(err);
+                log.error("coms_peer_revive_invalid_model", { name: row.name, project: row.project, provider: reviveProvider, model: reviveModel, error: errMsg });
+                return { ok: false, reason: `coms peer revive: failed to query model registry (${errMsg}).` };
+            }
+            const usable = hasPoolSource
+                ? pool.some((m) => String(m?.provider ?? "").trim() === reviveProvider && String(m?.id ?? "").trim() === reviveModel)
+                : Boolean(registry.find?.(reviveProvider, reviveModel));
+            if (!usable) {
+                const reason = `coms peer revive: saved model "${reviveProvider}/${reviveModel}" is unknown or unavailable (credentials may have been removed).`;
+                log.error("coms_peer_revive_invalid_model", { name: row.name, project: row.project, provider: reviveProvider, model: reviveModel, reason });
+                return { ok: false, reason };
+            }
+        }
+
         const launchToken = Symbol(`revive:${key}`);
         revivingPeers.set(key, { claimedAt: now, token: launchToken });
         const releaseOwnClaim = () => {
@@ -1186,8 +1448,10 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
             cname: row.name,
             purpose: row.purpose,
             project: row.project,
-            cwd: row.cwd || liveCtx?.cwd || process.cwd(),
+            cwd: reviveCwd,
             session: row.piSessionId ?? undefined,
+            provider: reviveProvider,
+            model: reviveModel,
             wakeOnJoin: false,
             onSpawnFailure: releaseOwnClaim,
         });
@@ -1282,12 +1546,13 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
             async execute(_id: string, params: any, _signal?: any, _onUpdate?: any, ctx?: any) {
                 const parts: string[] = [];
                 if (params?.cname) parts.push("--cname", String(params.cname));
-                if (params?.purpose) parts.push("--purpose", String(params.purpose));
                 if (params?.project) parts.push("--project", String(params.project));
                 if (params?.explicit === true) parts.push("--explicit");
+                const directOverrides: Partial<ComsPeerFlagOverrides> | undefined =
+                    params?.purpose ? { purpose: String(params.purpose) } : undefined;
                 const useCtx = ctx ?? liveCtx;
                 if (!useCtx) return { content: [{ type: "text" as const, text: "coms_start: no live session context — try again once the session is ready." }], details: { ok: false, active: false } };
-                const result = await activateComs(parts, useCtx, "tool");
+                const result = await activateComs(parts, useCtx, "tool", directOverrides);
                 return { content: [{ type: "text" as const, text: result.message }], details: { ok: result.ok, active } };
             },
         });
@@ -1379,6 +1644,8 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
         project?: string | null;
         cwd?: string | null;
         session?: string | null;
+        provider?: string | null;
+        model?: string | null;
         sandbox?: "off" | "podman" | null;
         wakeOnJoin?: boolean;
         onSpawnFailure?: () => void;
@@ -1572,6 +1839,8 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
             project: resolvedProject,
             cwd: resolvedCwd,
             session: params.session,
+            provider: params.provider,
+            model: params.model,
             ...(effectiveSandbox === "podman" ? {
                 sandbox: "podman" as const,
                 image: podmanImage,
@@ -1640,13 +1909,18 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
                 cname: params.cname,
                 pid: child.pid ?? null,
                 sandbox: effectiveSandbox,
+                provider: params.provider ?? null,
+                model: params.model ?? null,
                 args: plan.command.slice(2).join(" "),
             });
             const sandboxLabel = effectiveSandbox === "podman" ? " [rootless Podman sandbox]" : "";
+            const modelLabel = params.provider && params.model
+                ? ` (${params.provider}/${params.model})`
+                : (params.model ? ` (${params.model})` : "");
             return {
                 ok: true,
                 pid: child.pid ?? null,
-                message: `Started supervisor for peer "${params.cname}"${sandboxLabel} (pid ${child.pid ?? "?"})${fallbackNote}. The peer registers in ~20-30s — check coms_peers; if it never appears, read ~/.pi/logs/coms-peers/${params.cname}@${resolvedProject}.log`,
+                message: `Started supervisor for peer "${params.cname}"${modelLabel}${sandboxLabel} (pid ${child.pid ?? "?"})${fallbackNote}. The peer registers in ~20-30s — check coms_peers; if it never appears, read ~/.pi/logs/coms-peers/${params.cname}@${resolvedProject}.log`,
             };
         } catch (error: unknown) {
             releaseSpawnSlot();
@@ -1730,14 +2004,15 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
                 exposure: "codemode",
                 namespace: TOOL_NAMESPACES.coms,
                 annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
-                description: "Spawn a supervised `pi --coms` peer process. Runtime isolation is controlled exclusively by the global `coms_peer_sandbox` setting ('off' default = native host process, 'podman' = isolated rootless Podman container with `coms_peer_sandbox_{cpus,memory,pids_limit}`) and cannot be overridden per spawn. Enforces `coms_max_concurrent_peers` (default 5, 0 = unlimited); registers in ~20-30s. Stop it with coms_peer_kill when done.",
+                description: "Spawn a supervised `pi --coms` peer process. Pass optional `model` ('provider/model-id' or bare 'model-id'; call list_models to discover available pairs) to launch the peer on a specific model without mutating settings.json. Runtime isolation is controlled exclusively by the global `coms_peer_sandbox` setting ('off' default = native host process, 'podman' = isolated rootless Podman container with `coms_peer_sandbox_{cpus,memory,pids_limit}`) and cannot be overridden per spawn. Enforces `coms_max_concurrent_peers` (default 5, 0 = unlimited); registers in ~20-30s. Stop it with coms_peer_kill when done.",
                 parameters: Type.Object({
                     cname: Type.String({ description: "Peer name (letters, digits, dot, dash, underscore)" }),
                     purpose: Type.Optional(Type.String({ description: "One-line peer purpose" })),
                     project: Type.Optional(Type.String({ description: "Project namespace (default: this project)" })),
                     cwd: Type.Optional(Type.String({ description: "Working directory (default: this cwd)" })),
+                    model: Type.Optional(Type.String({ description: "Optional model override as 'provider/model-id' or bare 'model-id' (validated against the model registry; call list_models first). Bare model-id inherits the caller's active provider when available, else unique match." })),
                 }),
-                async execute(_id: string, params: any) {
+                async execute(_id: string, params: any, _signal?: any, _onUpdate?: any, ctx?: any) {
                     if (isHeadlessChildSession()) {
                         log.warn("coms_peer_spawn_supervised_peer_blocked", { cname: params?.cname ?? null });
                         return {
@@ -1746,11 +2021,23 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
                             isError: true,
                         };
                     }
+                    const useCtx = ctx ?? liveCtx;
+                    const modelRes = resolvePeerModelOverride(params?.model, useCtx);
+                    if (!modelRes.ok) {
+                        log.warn("coms_peer_spawn_invalid_model", { cname: params?.cname ?? null, model: params?.model ?? null, message: modelRes.message });
+                        return {
+                            content: [{ type: "text" as const, text: modelRes.message }],
+                            details: { ok: false, pid: null as number | null } as { ok: boolean; pid: number | null; blocked?: boolean; building?: boolean },
+                            isError: true,
+                        };
+                    }
                     const res = await spawnSupervisedPeer({
                         cname: params?.cname,
                         purpose: params?.purpose,
                         project: params?.project ?? ownProject(),
-                        cwd: params?.cwd ?? (liveCtx?.cwd || process.cwd()),
+                        cwd: params?.cwd ?? (useCtx?.cwd || process.cwd()),
+                        provider: modelRes.provider,
+                        model: modelRes.model,
                         sandbox: params?.sandbox,
                     });
                     return {

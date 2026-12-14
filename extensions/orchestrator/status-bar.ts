@@ -32,6 +32,7 @@ import {
   resolveReachableUrl,
 } from "../shared/lan-host.js";
 import { renderQrUnicodeLines } from "../shared/qr-unicode.js";
+import { scanSessionUsage, type UsageTotals } from "../shared/session-usage.js";
 import {
   attachTooltipTui,
   dismissTooltip,
@@ -496,54 +497,12 @@ export function formatExtensionStatusLines(
   return formatExtensionStatusLinesWithSpans(statuses, width, ellipsis).lines;
 }
 
-interface UsageTotals {
-  input: number;
-  output: number;
-  cacheRead: number;
-  cacheWrite: number;
-  cost: number;
-}
-
 interface CachedSessionUsage {
   sessionId: string | undefined;
   leafId: string | null | undefined;
   entryCount: number;
   usageTotals: UsageTotals;
   latestCacheHitRate: number | undefined;
-}
-
-function addUsage(totals: UsageTotals, usage: any): void {
-  if (!usage || typeof usage !== "object") return;
-  if (typeof usage.input === "number") totals.input += usage.input;
-  if (typeof usage.output === "number") totals.output += usage.output;
-  if (typeof usage.cacheRead === "number") totals.cacheRead += usage.cacheRead;
-  if (typeof usage.cacheWrite === "number") totals.cacheWrite += usage.cacheWrite;
-  if (typeof usage.cost?.total === "number") totals.cost += usage.cost.total;
-}
-
-function scanSessionUsage(entries: readonly any[]): {
-  usageTotals: UsageTotals;
-  latestCacheHitRate: number | undefined;
-} {
-  const usageTotals: UsageTotals = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0 };
-  let latestCacheHitRate: number | undefined;
-  for (const entry of entries) {
-    if (!entry || typeof entry !== "object") continue;
-    if (entry.type === "usage" && entry.usage) {
-      addUsage(usageTotals, entry.usage);
-    } else if (entry.type === "message" && entry.message?.role === "assistant" && entry.message.usage) {
-      const u = entry.message.usage;
-      addUsage(usageTotals, u);
-      const latestPromptTokens = (u.input || 0) + (u.cacheRead || 0) + (u.cacheWrite || 0);
-      latestCacheHitRate =
-        latestPromptTokens > 0 ? ((u.cacheRead || 0) / latestPromptTokens) * 100 : undefined;
-    } else if (entry.type === "message" && entry.message?.role === "toolResult" && entry.message.usage) {
-      addUsage(usageTotals, entry.message.usage);
-    } else if ((entry.type === "branch_summary" || entry.type === "compaction") && entry.usage) {
-      addUsage(usageTotals, entry.usage);
-    }
-  }
-  return { usageTotals, latestCacheHitRate };
 }
 
 const DEFAULT_COMPACTION_RESERVE_TOKENS = 16_384;

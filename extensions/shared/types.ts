@@ -70,6 +70,19 @@ export interface SessionInfo {
   afkReason?: "auto" | "manual";
   /** Epoch ms timestamp when AFK mode was activated when `afkActive` is true. */
   afkActivatedAt?: number;
+  /** Live cumulative session cost in USD matching the TUI footer (`scanSessionUsage`) (#1769). */
+  sessionCostUsd?: number;
+  /** Cumulative session token and USD cost totals matching the TUI footer (#1769). */
+  sessionUsageTotals?: SessionUsageTotals;
+}
+
+/** Cumulative session token and cost totals shared between TUI footer and PiDash (#1769). */
+export interface SessionUsageTotals {
+  input: number;
+  output: number;
+  cacheRead: number;
+  cacheWrite: number;
+  cost: number;
 }
 
 export interface WorktreeDirtyCounts {

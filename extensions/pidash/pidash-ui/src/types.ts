@@ -8,6 +8,7 @@ import type {
   SessionInfo,
   SessionLiveState,
   SessionSnapshotPayload,
+  SessionUsageTotals,
   TokenUsage,
   WorktreeDetailPayload,
   WorktreeDirtyCounts,
@@ -28,6 +29,7 @@ export type {
   SessionInfo,
   SessionLiveState,
   SessionSnapshotPayload,
+  SessionUsageTotals,
   TokenUsage,
   WorktreeDetailPayload,
   WorktreeDirtyCounts,
@@ -129,7 +131,10 @@ export interface ComsPeer {
   name: string;
   project?: string;
   purpose?: string;
+  provider?: string | null;
   model?: string;
+  requestedProvider?: string | null;
+  requestedModel?: string | null;
   cwd?: string;
   busy: boolean;
   queueDepth: number;

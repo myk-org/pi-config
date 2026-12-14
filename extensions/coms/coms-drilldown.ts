@@ -257,6 +257,10 @@ export interface PeerInfoSource {
   project: string;
   cwd?: string | null;
   purpose?: string | null;
+  provider?: string | null;
+  model?: string | null;
+  requestedProvider?: string | null;
+  requestedModel?: string | null;
   pid?: number | null;
   endpoint?: string | null;
   busy: boolean;
@@ -279,11 +283,21 @@ export function buildPeerInfoRow(peer: PeerInfoSource): DrilldownRow {
   const origin = describePeerOrigin(peer as any);
   const dash = (value: string): string => value || "—";
   const age = peer.heartbeatAgeSeconds;
+  const activeModel = peer.provider && peer.model
+    ? `${peer.provider}/${peer.model}`
+    : (peer.model || "");
+  const requestedModel = peer.requestedProvider && peer.requestedModel
+    ? `${peer.requestedProvider}/${peer.requestedModel}`
+    : (peer.requestedModel || "");
+  const primaryModel = activeModel || requestedModel;
+  const hasModelMismatch = Boolean(activeModel && requestedModel && requestedModel !== activeModel);
   const detail: Array<[string, string]> = [
     ["Name", dash(sanitizePeerText(peer.name, 40))],
     ["Project", dash(sanitizePeerText(peer.project, 40))],
     ["cwd", dash(sanitizePeerText(peer.cwd ?? "", 120))],
     ["Purpose", dash(sanitizePeerText(peer.purpose ?? "", 120))],
+    ["Model", dash(sanitizePeerText(primaryModel, 80))],
+    ...(hasModelMismatch ? [["Requested", sanitizePeerText(requestedModel, 80)] as [string, string]] : []),
     ["Created by", origin.by === "unknown" ? "unknown (no record)" : `${sanitizePeerText(origin.by, 40)} · via ${sanitizePeerText(origin.via, 40)}`],
     ...(peer.container ? [
       ["Container", sanitizePeerText(peer.container, 64)] as [string, string],

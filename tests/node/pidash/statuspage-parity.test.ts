@@ -115,6 +115,7 @@ describe("pidash statuspage parity", () => {
       url: "http://127.0.0.1:47210",
       hub: true,
       repos: 3,
+      autoRefresh: null,
     });
   });
 

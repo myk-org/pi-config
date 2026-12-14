@@ -23,6 +23,13 @@ function peerKey(p: Pick<ComsPeer, "name" | "project">): string {
   return `${p.project ?? ""}::${p.name}`;
 }
 
+function formatPeerModelLabel(provider?: string | null, model?: string | null): string {
+  const m = (model ?? "").trim();
+  const p = (provider ?? "").trim();
+  if (p && m) return `${p}/${m}`;
+  return m || p;
+}
+
 function formatPeerCopyText(p: ComsPeer): string {
   const busy = isPeerBusy(p);
   const runningAgents = typeof p.workload?.agents === "number" && p.workload.agents > 0 ? p.workload.agents : 0;
@@ -30,13 +37,16 @@ function formatPeerCopyText(p: ComsPeer): string {
     ? (runningAgents > 0 ? `busy (${runningAgents} agent${runningAgents === 1 ? "" : "s"})` : "busy")
     : "idle";
   const container = p.container?.trim() || "";
+  const activeModel = formatPeerModelLabel(p.provider, p.model);
+  const requestedModel = formatPeerModelLabel(p.requestedProvider, p.requestedModel);
   const lines = [`Peer: ${p.name}${p.project ? ` (${p.project})` : ""}`];
   lines.push(`Status: ${statusText} · ctx ${p.contextUsedPct}% · queue ${p.queueDepth}`);
   lines.push(`Runtime: ${isPeerSandboxed(p) ? (container ? `Podman sandbox (${container})` : "Podman sandbox") : "Host process"}`);
   if (p.resources) {
     lines.push(`Resources: ${p.resources.cpus} CPUs · ${p.resources.memory} RAM · ${p.resources.pidsLimit} PIDs`);
   }
-  if (p.model) lines.push(`Model: ${p.model}`);
+  if (activeModel) lines.push(`Model: ${activeModel}`);
+  if (requestedModel && requestedModel !== activeModel) lines.push(`Requested model: ${requestedModel}`);
   if (p.purpose) lines.push(`Purpose: ${p.purpose}`);
   if (p.cwd) lines.push(`CWD: ${p.cwd}`);
   if (p.supervised) lines.push("Supervised: yes");
@@ -311,6 +321,10 @@ export function ComsPanel({ sendCmd, onMessage, notify, sessions = [], onWatch }
             : `Podman sandbox${resourcesSummary ? ` (${resourcesSummary})` : ""}`;
           const runningAgents = typeof p.workload?.agents === "number" && p.workload.agents > 0 ? p.workload.agents : 0;
           const busyLabel = runningAgents > 0 ? `busy (${runningAgents} agent${runningAgents === 1 ? "" : "s"})` : "busy";
+          const activeModel = formatPeerModelLabel(p.provider, p.model);
+          const requestedModel = formatPeerModelLabel(p.requestedProvider, p.requestedModel);
+          const displayModel = activeModel || requestedModel;
+          const modelMismatch = Boolean(requestedModel && activeModel && requestedModel !== activeModel);
           return (
             <div
               key={key}
@@ -350,8 +364,17 @@ export function ComsPanel({ sendCmd, onMessage, notify, sessions = [], onWatch }
                   <div className="text-[10px] text-cyan-700 dark:text-cyan-400/90 truncate">◆ {p.project}</div>
                 )}
                 <div className="text-[10px] text-muted-foreground truncate">
-                  {p.model}
-                  {p.purpose ? `${p.model ? " — " : ""}${p.purpose}` : ""}
+                  {displayModel && <span data-testid="coms-peer-model">{displayModel}</span>}
+                  {modelMismatch && (
+                    <span
+                      data-testid="coms-peer-requested-model"
+                      className="text-muted-foreground/80"
+                      title={`Requested launch model: ${requestedModel}`}
+                    >
+                      {" "}(req: {requestedModel})
+                    </span>
+                  )}
+                  {p.purpose ? `${displayModel ? " — " : ""}${p.purpose}` : ""}
                 </div>
                 <div className="text-[10px] text-muted-foreground">
                   ctx {p.contextUsedPct}%

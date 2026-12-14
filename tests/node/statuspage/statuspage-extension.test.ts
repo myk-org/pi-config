@@ -18,8 +18,11 @@ import {
 import { registerDaemonManageTool } from "../../../extensions/shared/daemon-manager.ts";
 import {
   clearSettingsCache,
+  getSetting,
   setGlobalSettingsPath,
+  SETTINGS_KEYS,
   tryResolveMainCheckoutRoot,
+  validateSetting,
 } from "../../../extensions/orchestrator/project-settings.ts";
 import { isolatedGitEnv } from "../helpers/isolated-env.ts";
 
@@ -629,6 +632,489 @@ describe("extensions/statuspage", () => {
       assert.equal(details.querySelector(".body .note")?.textContent?.trim(), noteText);
       assert.equal(details.querySelector("table"), null, `empty ${dataKey} should render note, not an empty table`);
     }
+    dom.window.close();
+  });
+
+  it("validates statuspage_refresh_interval_minutes (default 10, 0 valid, negative rejected, global_only)", () => {
+    const def = SETTINGS_KEYS.statuspage_refresh_interval_minutes;
+    assert.ok(def);
+    assert.equal(def.default, 10);
+    assert.equal(def.global_only, true);
+    assert.equal(def.env, "PI_STATUSPAGE_REFRESH_INTERVAL_MINUTES");
+    assert.equal(def.group, "Dashboard");
+
+    assert.deepEqual(validateSetting("statuspage_refresh_interval_minutes", 0), { ok: true, value: 0 });
+    assert.deepEqual(validateSetting("statuspage_refresh_interval_minutes", 10), { ok: true, value: 10 });
+    assert.equal(validateSetting("statuspage_refresh_interval_minutes", -1).ok, false);
+    assert.equal(validateSetting("statuspage_refresh_interval_minutes", 1441).ok, false);
+    assert.equal(validateSetting("statuspage_refresh_interval_minutes", 1.5).ok, false);
+
+    const prevEnv = process.env.PI_STATUSPAGE_REFRESH_INTERVAL_MINUTES;
+    try {
+      delete process.env.PI_STATUSPAGE_REFRESH_INTERVAL_MINUTES;
+      const globalFile = path.join(tmpDir, "global-settings.json");
+      fs.writeFileSync(globalFile, JSON.stringify({ statuspage_refresh_interval_minutes: 0 }), "utf8");
+      setGlobalSettingsPath(globalFile);
+      clearSettingsCache();
+      assert.equal(getSetting(tmpDir, "statuspage_refresh_interval_minutes"), 0);
+
+      // Project settings cannot override global_only key
+      const projDir = path.join(tmpDir, "proj");
+      fs.mkdirSync(path.join(projDir, ".pi"), { recursive: true });
+      fs.writeFileSync(
+        path.join(projDir, ".pi", "pi-config-settings.json"),
+        JSON.stringify({ statuspage_refresh_interval_minutes: 5 }),
+        "utf8",
+      );
+      clearSettingsCache();
+      assert.equal(getSetting(projDir, "statuspage_refresh_interval_minutes"), 0);
+
+      // Default when unset
+      fs.writeFileSync(globalFile, JSON.stringify({}), "utf8");
+      clearSettingsCache();
+      assert.equal(getSetting(projDir, "statuspage_refresh_interval_minutes"), 10);
+    } finally {
+      if (prevEnv === undefined) delete process.env.PI_STATUSPAGE_REFRESH_INTERVAL_MINUTES;
+      else process.env.PI_STATUSPAGE_REFRESH_INTERVAL_MINUTES = prevEnv;
+      clearSettingsCache();
+    }
+  });
+
+  it("forwards explicit PI_STATUSPAGE_REFRESH_INTERVAL_MINUTES env override on spawn, leaves global unset for hot-reload", async () => {
+    const prevEnv = process.env.PI_STATUSPAGE_REFRESH_INTERVAL_MINUTES;
+    try {
+      delete process.env.PI_STATUSPAGE_REFRESH_INTERVAL_MINUTES;
+      clearSettingsCache();
+      const spawnedIntervals: Array<number | null | undefined> = [];
+      const { pi, tools } = makeFakePi();
+      const { ctx } = makeFakeCtx(tmpDir);
+      registerDaemonManageTool(pi);
+      registerStatuspage(pi, {
+        lockfilePath: path.join(tmpDir, "sp-ar.lock"),
+        probeHealthFn: async () => null,
+        spawnServerFn: (_port, _repo, _lock, _bind, refreshOverride) => {
+          spawnedIntervals.push(refreshOverride);
+        },
+        waitReadyFn: async () => true,
+        registerRepoFn: async () => ({ ok: true, slug: "demo" }),
+        resolveRepoRootFn: () => null,
+      });
+
+      await tools.get("daemon_manage").execute("ar1", { name: "statuspage", action: "start" }, undefined, undefined, ctx);
+      assert.equal(spawnedIntervals[0], null);
+
+      process.env.PI_STATUSPAGE_REFRESH_INTERVAL_MINUTES = "3";
+      clearSettingsCache();
+      await tools.get("daemon_manage").execute("ar2", { name: "statuspage", action: "start" }, undefined, undefined, ctx);
+      assert.equal(spawnedIntervals[1], 3);
+    } finally {
+      if (prevEnv === undefined) delete process.env.PI_STATUSPAGE_REFRESH_INTERVAL_MINUTES;
+      else process.env.PI_STATUSPAGE_REFRESH_INTERVAL_MINUTES = prevEnv;
+      clearSettingsCache();
+    }
+  });
+
+  it("displays Auto: 10m / Auto: off indicator next to Refresh and live-updates via SSE auto_refresh events", async () => {
+    const _require = createRequire(import.meta.url);
+    const { JSDOM } = _require("jsdom") as {
+      JSDOM: new (
+        html: string,
+        options?: { url?: string; runScripts?: string; beforeParse?: (window: Record<string, unknown>) => void },
+      ) => { window: any };
+    };
+    const htmlPath = path.resolve(import.meta.dirname, "../../../scripts/statuspage/statuspage.html");
+    const initialData = {
+      generated_at: "2026-12-14T12:00:00Z",
+      repo: "acme/demo",
+      prs: [],
+      no_pr: [],
+      scratch: [],
+      merged: [],
+      coms_peers: [],
+      running_agents: [],
+      open_issues: [],
+      stage: null,
+      attention: [],
+      summary: { open: 0, qodo_approved: 0, failing_check: 0, ready_for_user: 0 },
+    };
+    const html = fs
+      .readFileSync(htmlPath, "utf8")
+      .replace("__TITLE__", "acme/demo — PR status")
+      .replace("__FAVICON__", "")
+      .replace("__SHARED_THEME_CSS__", "")
+      .replace("__HEADING__", "acme/demo PR status")
+      .replace("__META__", "")
+      .replace("__DATA__", JSON.stringify(initialData).replace(/<\//g, "<\\/"))
+      .replace("__PODMAN_BUILD__", "")
+      .replace("__STAGE__", "")
+      .replace("__ATTENTION__", "")
+      .replace("__CARDS__", "")
+      .replace("__NO_PR__", "")
+      .replace("__RUNNING_AGENTS__", "")
+      .replace("__COMS_PEERS__", "")
+      .replace("__OPEN_ISSUES__", "")
+      .replace("__MERGED__", "");
+
+    let onAutoRefresh: ((ev: { data: string }) => void) | null = null;
+    const dom = new JSDOM(html, {
+      url: "http://127.0.0.1:47145/",
+      runScripts: "dangerously",
+      beforeParse(window: Record<string, unknown>) {
+        window.EventSource = class MockEventSource {
+          readyState = 1;
+          addEventListener(type: string, fn: (ev: { data: string }) => void) {
+            if (type === "auto_refresh") onAutoRefresh = fn;
+          }
+          close() {}
+        };
+        (window.EventSource as any).CLOSED = 2;
+        window.setInterval = () => 0;
+        window.fetch = async (rawUrl: string) => {
+          const clean = String(rawUrl).split("?")[0];
+          if (clean === "/repos.json") {
+            return {
+              ok: true,
+              status: 200,
+              json: async () => ({
+                multi: false,
+                hub: false,
+                repos: [],
+                auto_refresh: {
+                  enabled: true,
+                  interval_minutes: 10,
+                  running: false,
+                  last_run_at: "",
+                  next_run_at: "2026-12-14T12:10:00+00:00",
+                  last_error: "",
+                  version: 1,
+                },
+              }),
+            };
+          }
+          return { ok: false, status: 404, json: async () => ({}) };
+        };
+      },
+    });
+
+    await new Promise((r) => setTimeout(r, 40));
+    const chip = dom.window.document.getElementById("auto-refresh-status");
+    assert.ok(chip);
+    assert.equal(chip.textContent, "Auto: 10m");
+    assert.equal(chip.getAttribute("data-auto-refresh-enabled"), "1");
+    assert.match(chip.title, /Auto-refresh every 10m/);
+    assert.match(chip.title, /next:/);
+
+    const pushSse = onAutoRefresh as ((ev: { data: string }) => void) | null;
+    assert.ok(pushSse, "SSE should subscribe to auto_refresh events");
+
+    pushSse({
+      data: JSON.stringify({
+        enabled: false,
+        interval_minutes: 0,
+        running: false,
+        last_run_at: "2026-12-14T12:05:00+00:00",
+        next_run_at: "",
+        last_error: "",
+        version: 2,
+      }),
+    });
+    assert.equal(chip.textContent, "Auto: off");
+    assert.equal(chip.getAttribute("data-auto-refresh-enabled"), "0");
+    assert.match(chip.title, /disabled/);
+
+    // Stale lower-version payload must not overwrite newer SSE state
+    pushSse({
+      data: JSON.stringify({
+        enabled: true,
+        interval_minutes: 10,
+        running: false,
+        last_run_at: "",
+        next_run_at: "2026-12-14T12:10:00+00:00",
+        last_error: "",
+        version: 1,
+      }),
+    });
+    assert.equal(chip.textContent, "Auto: off");
+
+    pushSse({
+      data: JSON.stringify({
+        enabled: true,
+        interval_minutes: 5,
+        running: true,
+        last_run_at: "2026-12-14T12:05:00+00:00",
+        next_run_at: "",
+        last_error: "",
+        version: 3,
+      }),
+    });
+    assert.equal(chip.textContent, "Auto: 5m…");
+    assert.match(chip.title, /running now/);
+    dom.window.close();
+  });
+
+  it("refreshes Usage tab after the daemon completes its first auto-refresh tick", async () => {
+    const _require = createRequire(import.meta.url);
+    const { JSDOM } = _require("jsdom") as {
+      JSDOM: new (
+        html: string,
+        options?: { url?: string; runScripts?: string; beforeParse?: (window: Record<string, unknown>) => void },
+      ) => { window: any };
+    };
+    const htmlPath = path.resolve(import.meta.dirname, "../../../scripts/statuspage/statuspage.html");
+    const initialData = {
+      generated_at: "2026-12-14T12:00:00Z",
+      repo: "acme/demo",
+      prs: [],
+      no_pr: [],
+      scratch: [],
+      merged: [],
+      coms_peers: [],
+      running_agents: [],
+      open_issues: [],
+      stage: null,
+      attention: [],
+      summary: { open: 0, qodo_approved: 0, failing_check: 0, ready_for_user: 0 },
+    };
+    const html = fs
+      .readFileSync(htmlPath, "utf8")
+      .replace("__TITLE__", "acme/demo — PR status")
+      .replace("__FAVICON__", "")
+      .replace("__SHARED_THEME_CSS__", "")
+      .replace("__HEADING__", "acme/demo PR status")
+      .replace("__META__", "")
+      .replace("__DATA__", JSON.stringify(initialData).replace(/<\//g, "<\\/"))
+      .replace("__PODMAN_BUILD__", "")
+      .replace("__STAGE__", "")
+      .replace("__ATTENTION__", "")
+      .replace("__CARDS__", "")
+      .replace("__NO_PR__", "")
+      .replace("__RUNNING_AGENTS__", "")
+      .replace("__COMS_PEERS__", "")
+      .replace("__OPEN_ISSUES__", "")
+      .replace("__MERGED__", "");
+
+    let onAutoRefresh: ((ev: { data: string }) => void) | null = null;
+    let usageFetches = 0;
+    const dom = new JSDOM(html, {
+      url: "http://127.0.0.1:47145/?view=usage",
+      runScripts: "dangerously",
+      beforeParse(window: Record<string, unknown>) {
+        window.EventSource = class MockEventSource {
+          readyState = 1;
+          addEventListener(type: string, fn: (ev: { data: string }) => void) {
+            if (type === "auto_refresh") onAutoRefresh = fn;
+          }
+          close() {}
+        };
+        (window.EventSource as any).CLOSED = 2;
+        window.setInterval = () => 0;
+        window.fetch = async (rawUrl: string) => {
+          const clean = String(rawUrl).split("?")[0];
+          if (clean === "/api/usage") {
+            usageFetches++;
+            return {
+              ok: true,
+              status: 200,
+              json: async () => ({
+                totals: { input: 0, output: 0, cache_read: 0, cache_write: 0, total_tokens: 0, cost_usd: 0, messages: 0, sessions: 0 },
+                models: [],
+                kinds: [],
+                projects: [],
+                active_days: [],
+              }),
+            };
+          }
+          if (clean === "/repos.json") {
+            return {
+              ok: true,
+              status: 200,
+              json: async () => ({
+                multi: false,
+                hub: false,
+                repos: [],
+                auto_refresh: {
+                  enabled: true,
+                  interval_minutes: 10,
+                  running: false,
+                  last_run_at: "",
+                  next_run_at: "2026-12-14T12:10:00+00:00",
+                  last_error: "",
+                  version: 0,
+                },
+              }),
+            };
+          }
+          return { ok: false, status: 404, json: async () => ({}) };
+        };
+      },
+    });
+
+    await new Promise((r) => setTimeout(r, 40));
+    const beforeTick = usageFetches;
+    assert.ok(beforeTick >= 1);
+
+    const pushSse = onAutoRefresh as ((ev: { data: string }) => void) | null;
+    assert.ok(pushSse);
+    pushSse({
+      data: JSON.stringify({
+        enabled: true,
+        interval_minutes: 10,
+        running: false,
+        last_run_at: "2026-12-14T12:10:00+00:00",
+        next_run_at: "2026-12-14T12:20:00+00:00",
+        last_error: "",
+        version: 1,
+      }),
+    });
+    await new Promise((r) => setTimeout(r, 40));
+    assert.equal(usageFetches, beforeTick + 1);
+    dom.window.close();
+  });
+
+  it("resets auto-refresh version tracking after a daemon restart and ignores a delayed /repos.json from the previous daemon", async () => {
+    const _require = createRequire(import.meta.url);
+    const { JSDOM } = _require("jsdom") as {
+      JSDOM: new (
+        html: string,
+        options?: { url?: string; runScripts?: string; beforeParse?: (window: Record<string, unknown>) => void },
+      ) => { window: any };
+    };
+    const htmlPath = path.resolve(import.meta.dirname, "../../../scripts/statuspage/statuspage.html");
+    const initialData = {
+      generated_at: "2026-12-14T12:00:00Z",
+      repo: "acme/demo",
+      prs: [],
+      no_pr: [],
+      scratch: [],
+      merged: [],
+      coms_peers: [],
+      running_agents: [],
+      open_issues: [],
+      stage: null,
+      attention: [],
+      summary: { open: 0, qodo_approved: 0, failing_check: 0, ready_for_user: 0 },
+    };
+    const html = fs
+      .readFileSync(htmlPath, "utf8")
+      .replace("__TITLE__", "acme/demo — PR status")
+      .replace("__FAVICON__", "")
+      .replace("__SHARED_THEME_CSS__", "")
+      .replace("__HEADING__", "acme/demo PR status")
+      .replace("__META__", "")
+      .replace("__DATA__", JSON.stringify(initialData).replace(/<\//g, "<\\/"))
+      .replace("__PODMAN_BUILD__", "")
+      .replace("__STAGE__", "")
+      .replace("__ATTENTION__", "")
+      .replace("__CARDS__", "")
+      .replace("__NO_PR__", "")
+      .replace("__RUNNING_AGENTS__", "")
+      .replace("__COMS_PEERS__", "")
+      .replace("__OPEN_ISSUES__", "")
+      .replace("__MERGED__", "");
+
+    let onAutoRefresh: ((ev: { data: string }) => void) | null = null;
+    let resolveDelayedRepos!: (val: any) => void;
+    const delayedReposPromise = new Promise<any>((resolve) => {
+      resolveDelayedRepos = resolve;
+    });
+
+    const dom = new JSDOM(html, {
+      url: "http://127.0.0.1:47145/",
+      runScripts: "dangerously",
+      beforeParse(window: Record<string, unknown>) {
+        window.EventSource = class MockEventSource {
+          readyState = 1;
+          addEventListener(type: string, fn: (ev: { data: string }) => void) {
+            if (type === "auto_refresh") onAutoRefresh = fn;
+          }
+          close() {}
+        };
+        (window.EventSource as any).CLOSED = 2;
+        window.setInterval = () => 0;
+        window.fetch = async (rawUrl: string) => {
+          const clean = String(rawUrl).split("?")[0];
+          if (clean === "/repos.json") {
+            return delayedReposPromise;
+          }
+          return { ok: false, status: 404, json: async () => ({}) };
+        };
+      },
+    });
+
+    await new Promise((r) => setTimeout(r, 20));
+    const chip = dom.window.document.getElementById("auto-refresh-status");
+    assert.ok(chip);
+    const pushSse = onAutoRefresh as ((ev: { data: string }) => void) | null;
+    assert.ok(pushSse);
+
+    // New daemon connects over SSE first (version 0, auto-refresh disabled)
+    pushSse({
+      data: JSON.stringify({
+        enabled: false,
+        interval_minutes: 0,
+        running: false,
+        last_run_at: "",
+        next_run_at: "",
+        last_error: "",
+        instance_id: "daemon-boot-2",
+        version: 0,
+      }),
+    });
+    assert.equal(chip.textContent, "Auto: off");
+
+    // In-flight /repos.json from the OLD pre-restart daemon resolves late:
+    // must NOT overwrite or retire the live SSE daemon
+    resolveDelayedRepos({
+      ok: true,
+      status: 200,
+      json: async () => ({
+        multi: false,
+        hub: false,
+        repos: [],
+        auto_refresh: {
+          enabled: true,
+          interval_minutes: 10,
+          running: false,
+          last_run_at: "",
+          next_run_at: "2026-12-14T12:10:00+00:00",
+          last_error: "",
+          instance_id: "daemon-boot-1",
+          version: 42,
+        },
+      }),
+    });
+    await new Promise((r) => setTimeout(r, 30));
+    assert.equal(chip.textContent, "Auto: off");
+
+    // Subsequent update on the live daemon applies cleanly
+    pushSse({
+      data: JSON.stringify({
+        enabled: true,
+        interval_minutes: 5,
+        running: false,
+        last_run_at: "",
+        next_run_at: "2026-12-14T12:15:00+00:00",
+        last_error: "",
+        instance_id: "daemon-boot-2",
+        version: 1,
+      }),
+    });
+    assert.equal(chip.textContent, "Auto: 5m");
+
+    // Another daemon restart (daemon-boot-3, version 0) resets version cleanly
+    pushSse({
+      data: JSON.stringify({
+        enabled: false,
+        interval_minutes: 0,
+        running: false,
+        last_run_at: "",
+        next_run_at: "",
+        last_error: "",
+        instance_id: "daemon-boot-3",
+        version: 0,
+      }),
+    });
+    assert.equal(chip.textContent, "Auto: off");
     dom.window.close();
   });
 });

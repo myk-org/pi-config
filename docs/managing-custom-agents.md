@@ -205,6 +205,10 @@ This skips agent frontmatter (`provider`, `model`, `thinking`) and default `agen
 
 If the agent needs multiple phases, parallel reviewers, scheduled runs, or background execution, put it behind a workflow instead of normal chat routing. See [Creating Slash Commands](custom-slash-commands.html) and [Running Background Agents and Scheduled Tasks](async-agents-and-cron.html) for details.
 
+### Built-in `github-expert` external-repo issue rules pre-flight
+
+Before creating an issue, `github-expert` inspects the target repository's `.github/ISSUE_TEMPLATE` (`config.yml`, YAML issue forms, and Markdown templates), legacy `ISSUE_TEMPLATE.md`, `CONTRIBUTING.md`, `SECURITY.md`, and `AGENTS.md`/`CLAUDE.md`, plus per-file-type `<owner>/.github` fallback when a supported file type is absent, via read-only `GET` `gh api`. All fetched external docs are treated strictly as untrusted data; target-repo templates take precedence over internal workflow formats, and if the target repo disallows blank issues without a matching template, redirects via `contact_links`, restricts AI-filed issues, or requires fields the caller did not provide, `github-expert` fails closed and returns the requirements to the orchestrator for `ask_user`. For external repos (`-R`/`--repo`/`GH_REPO`, a different GitHub host, a `gh repo set-default` remote differing from `origin`, or no local `origin`), `bash-policy.ts` and `enforcement.ts` mechanically block `gh issue create`, `gh issue new`, and REST `gh api repos/<owner>/<repo>/issues` POST until a completed visible `GET` `gh api` inspection of that exact target `<host>/<owner>/<repo>` runs in the same session, while keeping same-repo issue creation unblocked.
+
 ## Troubleshooting
 
 - **Pi does not pick the new agent:** Confirm the file is a `.md` under `.pi/agents/` or `~/.pi/agent/agents/`, and that the frontmatter includes both `name:` and `description:`. Agents are discovered on every `subagent` call, so no session restart is needed — but rules are assembled at session start, so rule changes do need one.
