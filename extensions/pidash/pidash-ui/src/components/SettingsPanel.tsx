@@ -73,6 +73,7 @@ export function SettingsPanel({ sendCmd, onMessage, notify, cwd }: Props) {
   // settings-data it accepts — the durable identity of "my settings file"
   // across worktrees/subdirs of one repo (Qodo R5).
   const settingsPathRef = useRef<string | null>(null);
+  const settingsChainRef = useRef<string[] | null>(null);
 
   useEffect(() => {
     return () => {
@@ -142,6 +143,7 @@ export function SettingsPanel({ sendCmd, onMessage, notify, cwd }: Props) {
     // otherwise the stale path rejected the new project's payload and the
     // panel stayed blank until remounted (Qodo R6).
     settingsPathRef.current = null;
+    settingsChainRef.current = null;
     setData(null);
     setDraft({});
     setErrors({});
@@ -149,24 +151,30 @@ export function SettingsPanel({ sendCmd, onMessage, notify, cwd }: Props) {
     sendCmd("settings-get", { scope });
     return onMessage((ev: any) => {
       if (ev.type === "settings-data" && ev.scope === scope) {
-        // Project-scoped payloads must describe THIS panel's settings file.
-        // Preferred identity: the resolved settings file path — two sessions
-        // in different worktrees/subdirs of one repo share the same file.
-        // Fallback (older daemons): raw cwd compare. Global scope is
-        // machine-wide and applies to everyone (Qodo R4/R5).
+        // Project-scoped payloads must describe THIS panel's settings file and
+        // effective inheritance chain. Global scope is machine-wide (Qodo R4/R5).
         const sourceCwd = (ev as any).sourceCwd as string | undefined;
         const evPath = (ev as any).settingsPath as string | undefined;
+        const evChain = Array.isArray((ev as any).settingsChain) ? ((ev as any).settingsChain as string[]) : undefined;
         const ownPath = settingsPathRef.current;
+        const ownChain = settingsChainRef.current;
         const mine = (cwd ?? "").replace(/\/+$/, "");
         const isBroadcast = Boolean(sourceCwd);
         if (scope === "project") {
           if (!ownPath) {
-            // Identity not yet learned: only the panel's OWN settings-get
-            // reply (never a broadcast — those carry sourceCwd) may establish
-            // it, so a foreign project's broadcast arriving first cannot
-            // seize the filter (Qodo R7).
             if (isBroadcast) {
               log.debug("ignoring broadcast before own settings identity is learned", {});
+              return;
+            }
+          } else if (isBroadcast && ownChain && evChain) {
+            if (evChain.join("\0") !== ownChain.join("\0")) {
+              const evRoot = evPath ? evPath.replace(/[/\\]\.pi[/\\][^/\\]+$/, "") : "";
+              if (evRoot && ownChain.includes(evRoot)) {
+                log.debug("ancestor project settings changed — refreshing own effective settings", { evRoot });
+                sendCmd("settings-get", { scope });
+              } else {
+                log.debug("ignoring settings broadcast for a different inheritance chain", { evPath, ownPath });
+              }
               return;
             }
           } else if (evPath && evPath !== ownPath) {
@@ -178,6 +186,7 @@ export function SettingsPanel({ sendCmd, onMessage, notify, cwd }: Props) {
           }
         }
         if (evPath) settingsPathRef.current = evPath;
+        if (evChain && !isBroadcast) settingsChainRef.current = evChain;
         log.debug("settings payload received", { scope, keys: (ev as any).keys?.length });
         setData(ev as SettingsData);
         setDraft({});

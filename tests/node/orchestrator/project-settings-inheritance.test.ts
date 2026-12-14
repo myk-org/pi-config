@@ -5,7 +5,7 @@
  */
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, readFileSync, realpathSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { afterEach, describe, it } from "node:test";
 import {
@@ -21,6 +21,7 @@ import {
   getFilePathForScope,
   getSetting,
   getSettingsPath,
+  nearestRealPath,
   resolveEffectiveOutsideCwdAccess,
   resolveProjectSettingsRoots,
   resolveSetting,
@@ -499,14 +500,13 @@ describe("bottom-to-top project-settings inheritance (#1790)", () => {
     assert.equal(getSetting(folderY, "dco"), false);
     assert.equal(realpathSync(resolveSetting(folderY, "dco")?.path ?? ""), realpathSync(yFile));
 
-    // Repo-anchored security readers keep X's protections instead of dropping them for Y.
+    // Repo-anchored security readers AND project-scope writes stay unified on repo root X
+    // so saved security rules always apply and subfolders cannot drop repo protections.
     const layers = getCachedSettingsLayers(folderY, { verifyFresh: true });
     assert.deepEqual(layers.project.restricted_folders, ["secrets"]);
     const permLayers = loadToolPermissionLayers(folderY);
     assert.equal(permLayers.some((l) => l.rules.bash === "deny"), true);
-
-    // Project-scope writes from Y target Y, leaving X untouched.
-    assert.equal(realpathSync(getFilePathForScope("project", folderY)), realpathSync(yFile));
+    assert.equal(realpathSync(dirname(dirname(getFilePathForScope("project", folderY)))), realpathSync(repoX));
     assert.equal(realpathSync(dirname(dirname(getSettingsPath(folderY)))), realpathSync(repoX));
   });
 
@@ -546,29 +546,174 @@ describe("bottom-to-top project-settings inheritance (#1790)", () => {
     assert.equal(readFileSync(parentFile, "utf8"), parentBefore);
   });
 
-  it("fails closed in updateSettingsTransaction when expectedFilePath drifts before commit", () => {
-    const repoX = makeTempDir("pi-inherit-toctou-");
-    initRepo(repoX);
-    const xFile = writeProjectSettings(repoX, { dco: false });
+  it("fails closed in updateSettingsTransaction when expectedFilePath or expectedRealPath drifts before commit", () => {
+    const base = makeTempDir("pi-inherit-toctou-");
+    const targetA = join(base, "target-a");
+    const targetB = join(base, "target-b");
+    mkdirSync(targetA, { recursive: true });
+    mkdirSync(targetB, { recursive: true });
+    writeFileSync(join(targetA, "pi-config-settings.json"), JSON.stringify({ dco: false }));
+    writeFileSync(join(targetB, "pi-config-settings.json"), JSON.stringify({ dco: false }));
 
-    const folderY = join(repoX, "packages", "subpkg");
-    mkdirSync(folderY, { recursive: true });
-    // Before approval, Y has no settings file so approval targets X.
-    const approvedFile = getFilePathForScope("project", folderY);
-    assert.equal(realpathSync(approvedFile), realpathSync(xFile));
+    const repo = join(base, "repo");
+    initRepo(repo);
+    symlinkSync(targetA, join(repo, ".pi"), "dir");
 
-    // While prompt is open, Y/.pi/pi-config-settings.json appears.
-    const yFile = writeProjectSettings(folderY, { log_coms: "warn" });
+    const approvedFile = getFilePathForScope("project", repo);
+    const approvedReal = nearestRealPath(approvedFile);
+
+    // Redirect .pi symlink from targetA -> targetB while approval prompt is open.
+    rmSync(join(repo, ".pi"));
+    symlinkSync(targetB, join(repo, ".pi"), "dir");
+
     const res = updateSettingsTransaction(
-      folderY,
+      repo,
       "project",
-      [{ key: "dco", value: true, expected: { exists: false } }],
-      { expectedFilePath: approvedFile },
+      [{ key: "dco", value: true, expected: { exists: true, value: false } }],
+      { expectedFilePath: approvedFile, expectedRealPath: approvedReal },
     );
     assert.equal(res.ok, false);
     assert.equal(res.reason, "conflict");
-    assert.equal(JSON.parse(readFileSync(yFile, "utf8")).dco, undefined);
-    assert.equal(JSON.parse(readFileSync(xFile, "utf8")).dco, false);
+    assert.equal(JSON.parse(readFileSync(join(targetB, "pi-config-settings.json"), "utf8")).dco, false);
+  });
+
+  it("refuses project-scope writes into stop directories or symlinked global settings", () => {
+    const stopDir = makeTempDir("pi-inherit-write-stop-");
+    const prevCeiling = process.env.GIT_CEILING_DIRECTORIES;
+    try {
+      process.env.GIT_CEILING_DIRECTORIES = stopDir;
+      clearSettingsCache();
+      const stopRes = updateSetting(stopDir, "project", "dco", true);
+      assert.equal(stopRes.ok, false);
+      assert.equal(stopRes.reason, "invalid");
+    } finally {
+      if (prevCeiling === undefined) delete process.env.GIT_CEILING_DIRECTORIES;
+      else process.env.GIT_CEILING_DIRECTORIES = prevCeiling;
+      clearSettingsCache();
+    }
+
+    const fakeGlobalDir = makeTempDir("pi-inherit-write-global-");
+    const fakeGlobalFile = join(fakeGlobalDir, "pi-config-settings.json");
+    writeFileSync(fakeGlobalFile, JSON.stringify({ dco: false }));
+    setGlobalSettingsPath(fakeGlobalFile);
+
+    const repo = makeTempDir("pi-inherit-write-global-link-");
+    initRepo(repo);
+    symlinkSync(fakeGlobalDir, join(repo, ".pi"), "dir");
+
+    const linkRes = updateSetting(repo, "project", "dco", true);
+    assert.equal(linkRes.ok, false);
+    assert.equal(linkRes.reason, "invalid");
+    assert.equal(JSON.parse(readFileSync(fakeGlobalFile, "utf8")).dco, false);
+  });
+
+  it("rejects prototype keys such as constructor in PI_OUTSIDE_CWD_ACCESS for buildSettingBreakdown", () => {
+    const repo = makeTempDir("pi-inherit-proto-");
+    initRepo(repo);
+
+    const prevAccess = process.env.PI_OUTSIDE_CWD_ACCESS;
+    const prevBoundary = process.env.PI_CWD_BOUNDARY_MODE;
+    const prevSubagent = process.env.PI_SUBAGENT_CHILD;
+    try {
+      process.env.PI_OUTSIDE_CWD_ACCESS = "constructor";
+      process.env.PI_SUBAGENT_CHILD = "1";
+      process.env.PI_CWD_BOUNDARY_MODE = "deny";
+      const breakdown = buildSettingBreakdown(repo, "outside_cwd_access");
+      assert.equal(breakdown?.effective, "deny");
+      assert.equal(breakdown?.source, "E");
+    } finally {
+      if (prevAccess === undefined) delete process.env.PI_OUTSIDE_CWD_ACCESS;
+      else process.env.PI_OUTSIDE_CWD_ACCESS = prevAccess;
+      if (prevBoundary === undefined) delete process.env.PI_CWD_BOUNDARY_MODE;
+      else process.env.PI_CWD_BOUNDARY_MODE = prevBoundary;
+      if (prevSubagent === undefined) delete process.env.PI_SUBAGENT_CHILD;
+      else process.env.PI_SUBAGENT_CHILD = prevSubagent;
+    }
+  });
+
+  it("still migrates a repo's own legacy .jsonc when session starts inside an ordinary subfolder", () => {
+    const repo = makeTempDir("pi-inherit-own-migrate-");
+    initRepo(repo);
+    const repoPi = join(repo, ".pi");
+    mkdirSync(repoPi, { recursive: true });
+    writeFileSync(join(repoPi, "pi-config-settings.jsonc"), '{"dco": true}\n');
+
+    const sub = join(repo, "src", "nested");
+    mkdirSync(sub, { recursive: true });
+
+    assert.equal(getSetting(sub, "dco"), true);
+    assert.equal(existsSync(join(repoPi, "pi-config-settings.json")), true);
+  });
+
+  it("blocks linked worktrees behind GIT_CEILING_DIRECTORIES even when HOME is inside the ceiling", () => {
+    const base = makeTempDir("pi-inherit-wt-home-ceil-");
+    const mainRepo = join(base, "outside-main");
+    initRepo(mainRepo, "main");
+    writeProjectSettings(mainRepo, { dco: true });
+
+    const ceiling = join(base, "ceiling");
+    const fakeHome = join(ceiling, "home");
+    const wt = join(fakeHome, "wt");
+    mkdirSync(fakeHome, { recursive: true });
+    execFileSync("git", ["worktree", "add", "-q", "-b", "feat/hc", wt], { cwd: mainRepo, env: GIT_ENV });
+
+    const prevHome = process.env.HOME;
+    const prevCeiling = process.env.GIT_CEILING_DIRECTORIES;
+    try {
+      process.env.HOME = fakeHome;
+      process.env.GIT_CEILING_DIRECTORIES = ceiling;
+      clearSettingsCache();
+      assert.equal(getSetting(wt, "dco"), false);
+    } finally {
+      if (prevHome === undefined) delete process.env.HOME;
+      else process.env.HOME = prevHome;
+      if (prevCeiling === undefined) delete process.env.GIT_CEILING_DIRECTORIES;
+      else process.env.GIT_CEILING_DIRECTORIES = prevCeiling;
+      clearSettingsCache();
+    }
+  });
+
+  it("ignores symlinked .pi pointing to global settings in tmp-cleanup so PI_PROJECT_TMP_MAX_SIZE=0 wins", async () => {
+    const fakeGlobalDir = makeTempDir("pi-inherit-tmp-glink-");
+    const fakeGlobalFile = join(fakeGlobalDir, "pi-config-settings.json");
+    writeFileSync(fakeGlobalFile, JSON.stringify({ project_tmp_max_size: "1MB" }));
+    setGlobalSettingsPath(fakeGlobalFile);
+
+    const repo = makeTempDir("pi-inherit-tmp-glink-repo-");
+    initRepo(repo);
+    symlinkSync(fakeGlobalDir, join(repo, ".pi"), "dir");
+
+    const prevEnv = process.env.PI_PROJECT_TMP_MAX_SIZE;
+    try {
+      process.env.PI_PROJECT_TMP_MAX_SIZE = "0";
+      const res = await runProjectTmpSweep(repo);
+      assert.equal(res.skipped, "disabled");
+      assert.equal(res.deleted, 0);
+    } finally {
+      if (prevEnv === undefined) delete process.env.PI_PROJECT_TMP_MAX_SIZE;
+      else process.env.PI_PROJECT_TMP_MAX_SIZE = prevEnv;
+    }
+  });
+
+  it("shares primary submodule checkout root for a linked worktree of a submodule", () => {
+    const base = makeTempDir("pi-inherit-submod-wt-");
+    const subSource = join(base, "sub-src");
+    initRepo(subSource, "main");
+    const superRepo = join(base, "super");
+    initRepo(superRepo, "main");
+    execFileSync(
+      "git",
+      ["-c", "protocol.file.allow=always", "submodule", "add", "-q", subSource, "vendor/sub"],
+      { cwd: superRepo, env: GIT_ENV },
+    );
+
+    const subCheckout = join(superRepo, "vendor", "sub");
+    writeProjectSettings(subCheckout, { dco: true });
+    const subWt = join(base, "sub-wt");
+    execFileSync("git", ["worktree", "add", "-q", "-b", "feat/subwt", subWt], { cwd: subCheckout, env: GIT_ENV });
+
+    assert.equal(realpathSync(tryResolveMainCheckoutRoot(subWt) ?? ""), realpathSync(subCheckout));
+    assert.equal(getSetting(subWt, "dco"), true);
   });
 
   it("exposes inherited project settings and outside_cwd_access most-restrictive-wins via /api/settings", () => {

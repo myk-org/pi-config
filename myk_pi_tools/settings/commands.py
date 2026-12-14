@@ -418,12 +418,13 @@ def _collect_ancestor_stop_sets() -> tuple[set[str], set[str]]:
             return
         target.add(os.path.realpath(text))
 
-    # Match Node os.tmpdir() selection: on POSIX use TMPDIR (or default tmpdir) plus /tmp;
-    # on Windows use TEMP or TMP (or default tmpdir). Never add unrelated env vars as stops.
+    # Match Node os.tmpdir() selection exactly:
+    # - POSIX: TMPDIR (falling back directly to /tmp; never TEMP or TMP)
+    # - Windows: TEMP, then TMP, then tempfile.gettempdir()
     if os.name == "nt":
         selected_tmp = os.environ.get("TEMP") or os.environ.get("TMP") or tempfile.gettempdir()
     else:
-        selected_tmp = os.environ.get("TMPDIR") or tempfile.gettempdir()
+        selected_tmp = os.environ.get("TMPDIR") or "/tmp"
     _add(temp_stops, selected_tmp)
     _add(temp_stops, "/tmp")
 
@@ -503,6 +504,37 @@ def _walk_bounded_up(
         current = parent
 
 
+def _enclosing_dot_pi_dir(directory: Path) -> Path | None:
+    current = directory
+    while True:
+        parent = current.parent
+        if parent == current:
+            return None
+        if parent.name == ".pi":
+            return parent
+        current = parent
+
+
+def _crosses_enclosing_isolation_boundary(
+    real_start: Path,
+    real_main: Path,
+    temp_stops: set[str],
+    ceiling_stops: set[str],
+) -> bool:
+    dot_pi = _enclosing_dot_pi_dir(real_start)
+    if dot_pi is not None and not _is_strict_ancestor_dir(dot_pi, real_main):
+        return True
+    for ceiling in ceiling_stops:
+        c_path = Path(ceiling)
+        if _is_strict_ancestor_dir(c_path, real_start) and not _is_strict_ancestor_dir(c_path, real_main):
+            return True
+    for temp_stop in temp_stops:
+        t_path = Path(temp_stop)
+        if _is_strict_ancestor_dir(t_path, real_start) and not _is_strict_ancestor_dir(t_path, real_main):
+            return True
+    return False
+
+
 def _resolve_project_settings_roots(cwd: Path | None = None) -> list[Path]:
     """Return ordered directories bottom-to-top from canonical `cwd` itself, with bounded worktree fallback."""
     custom_resolver = _resolve_repo_root is not _default_resolve_repo_root
@@ -514,7 +546,7 @@ def _resolve_project_settings_roots(cwd: Path | None = None) -> list[Path]:
     roots: list[Path] = []
     visited: set[str] = set()
 
-    stop_reason, stop_boundary = _walk_bounded_up(
+    _walk_bounded_up(
         real_start,
         home_stops,
         temp_stops,
@@ -533,15 +565,10 @@ def _resolve_project_settings_roots(cwd: Path | None = None) -> list[Path]:
 
         if main_root is not None:
             real_main = Path(os.path.realpath(main_root))
-            crosses_isolation_boundary = (
-                stop_reason in ("dot_pi", "ceiling", "temp")
-                and stop_boundary is not None
-                and not _is_strict_ancestor_dir(stop_boundary, real_main)
-            )
             if (
                 str(real_main) not in visited
                 and not _is_strict_ancestor_dir(real_main, real_start)
-                and not crosses_isolation_boundary
+                and not _crosses_enclosing_isolation_boundary(real_start, real_main, temp_stops, ceiling_stops)
             ):
                 _walk_bounded_up(real_main, home_stops, temp_stops, ceiling_stops, visited, roots)
 
@@ -985,10 +1012,16 @@ def _load_settings_context(cwd: Path | None = None) -> _SettingsContext:
 
     project_layers: list[tuple[Path, dict[str, Any]]] = []
     if roots:
+        own_repo_root_real = (
+            os.path.realpath(_resolve_repo_root(cwd))
+            if len(roots) > 1 and _resolve_repo_root is _default_resolve_repo_root
+            else ""
+        )
         if os.path.realpath(project_path) != global_real:
             project_layers.append((project_path, project))
         for anc_root in roots[1:]:
-            anc_path = _find_settings_file(anc_root / ".pi", migrate=False)
+            allow_migrate = bool(own_repo_root_real) and os.path.realpath(anc_root) == own_repo_root_real
+            anc_path = _find_settings_file(anc_root / ".pi", migrate=allow_migrate)
             if anc_path is None:
                 continue
             if os.path.realpath(anc_path) == global_real:

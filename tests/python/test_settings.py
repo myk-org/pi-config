@@ -1519,9 +1519,23 @@ def test_posix_unrelated_temp_env_does_not_stop_walk_up(
     nested = parent / "nested"
     _init_repo(nested)
 
-    monkeypatch.setenv("TMPDIR", str(_nested_settings))
+    # Even with TMPDIR unset and TEMP pointing to parent, POSIX walk matches Node os.tmpdir().
+    monkeypatch.delenv("TMPDIR", raising=False)
     monkeypatch.setenv("TEMP", str(parent))
     assert get_setting("dco", cwd=nested) is True
+
+
+def test_ordinary_repo_subfolder_migrates_own_repo_legacy_jsonc(_nested_settings: Path) -> None:
+    repo = _nested_settings / "repo"
+    _init_repo(repo)
+    repo_pi = repo / ".pi"
+    repo_pi.mkdir()
+    (repo_pi / "pi-config-settings.jsonc").write_text('{"dco": true}\n', encoding="utf-8")
+
+    sub = repo / "src" / "pkg"
+    sub.mkdir(parents=True)
+    assert get_setting("dco", cwd=sub) is True
+    assert (repo_pi / "pi-config-settings.json").exists()
 
 
 def test_ancestor_read_does_not_migrate_parent_legacy_jsonc(_nested_settings: Path) -> None:

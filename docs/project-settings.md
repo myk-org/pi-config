@@ -23,14 +23,14 @@ checkout root (and its bounded ancestors) after `cwd`'s directory chain when not
 and within the same isolation boundary. The walk stops strictly before `$HOME` (global `~/.pi` is
 never treated as a project layer), any `.pi` directory component (isolating `.pi/tmp/` and
 `.pi/sandboxes/`), OS temp roots (`tmpdir()`, `/tmp`), `GIT_CEILING_DIRECTORIES`, and `/`.
-Ancestor reads never trigger legacy `.jsonc` migration. Because walk-up uses canonical realpaths,
+Ancestor reads never trigger legacy `.jsonc` migration (only `cwd` itself and its own repository root migrate). Because walk-up uses canonical realpaths,
 a symlink inside `X` pointing to an external path walks from the real target and never inherits
-`X`'s settings. Project-scope writes (`getFilePathForScope`, `updateSetting`, `/pi-config-settings`,
-`settings_set`) target `cwd/.pi/pi-config-settings.json` when `cwd` already owns one, otherwise
-the immediate repository root (`getSettingsPath(cwd)`), while repository-level security readers
-(`tool_permissions`, `restricted_folders`, `dangerous_command_allowlist`, `outside_cwd_allowlist`)
-remain anchored to `resolveRepoRoot(cwd)` so a subfolder setting an unrelated key cannot drop
-repository protections.
+`X`'s settings. Project-scope writes (`getSettingsPath`, `getFilePathForScope`, `updateSetting`,
+`/pi-config-settings`, `settings_set`) and repository-level security readers (`tool_permissions`,
+`restricted_folders`, `dangerous_command_allowlist`, `outside_cwd_allowlist`) stay unified on
+`resolveRepoRoot(cwd)/.pi/pi-config-settings.json` so saved security rules always apply, a
+subfolder adding an unrelated key cannot drop repo protections, and writes never mutate enclosing
+parent repositories or blocked stop directories.
 
 **Security exception (`outside_cwd_access`):** resolves with most-restrictive-wins
 precedence (`deny > ask > allow`) across global and all enclosing project layers (plus inherited

@@ -45,11 +45,12 @@ import {
 import {
   SETTINGS_KEYS,
   clearSettingsCache,
-  getFilePathForScope,
   getHostResources,
+  getSettingsPath,
   loadGlobalSettings,
+  loadProjectSettings,
   loadSettingsSourceSnapshot,
-  parseSettingsFile,
+  resolveProjectSettingsRoots,
   resolveSettingForScope,
   updateSetting,
   validateSetting,
@@ -95,6 +96,9 @@ export interface SettingsPayload {
    * whether a broadcast describes THEIR settings file even when their session
    * cwd is a different worktree/subdir of the same repo (Qodo R5). */
   settingsPath?: string;
+  /** Canonical bottom-to-top project settings chain (project scope only) so panels
+   * distinguish sessions with different ancestor chains and refresh when an ancestor changes. */
+  settingsChain?: string[];
 }
 
 function isSettingsScope(v: unknown): v is SettingsScope {
@@ -107,9 +111,8 @@ export function buildSettingsPayload(cwd: string, scope: unknown): SettingsPaylo
   try {
     clearSettingsCache();
     const snapshot = loadSettingsSourceSnapshot(cwd);
-    const projectWritePath = scope === "project" ? getFilePathForScope("project", cwd) : undefined;
     const stored = (
-      scope === "project" ? parseSettingsFile(projectWritePath!) : loadGlobalSettings()
+      scope === "project" ? loadProjectSettings(cwd) : loadGlobalSettings()
     ) as Record<string, unknown>;
     const keys: SettingsKeyPayload[] = Object.entries(SETTINGS_KEYS).map(([key, def]) => {
       const resolved = resolveSettingForScope(cwd, key, scope, snapshot);
@@ -138,7 +141,8 @@ export function buildSettingsPayload(cwd: string, scope: unknown): SettingsPaylo
       scope,
       keys,
       hostResources: getHostResources(),
-      settingsPath: projectWritePath,
+      settingsPath: scope === "project" ? getSettingsPath(cwd) : undefined,
+      settingsChain: scope === "project" ? resolveProjectSettingsRoots(cwd) : undefined,
     };
   } catch (e: any) {
     log.warn("settings_payload_failed", { scope, error: e?.message });

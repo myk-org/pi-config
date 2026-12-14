@@ -37,6 +37,7 @@ import {
   getEffectiveSettingsLayers,
   getFilePathForScope,
   isOrderSensitiveDeepEqual,
+  nearestRealPath,
   readSettingsFile,
   resolveSetting,
   updateSettingsTransaction,
@@ -593,6 +594,7 @@ export function registerSettingsTools(pi: ExtensionAPI): void {
         }
 
         const scopeFile = getFilePathForScope(scope, cwd);
+        const approvedRealPath = nearestRealPath(scopeFile);
         const pairedModelKey = PAIRED_MODEL_KEYS[key];
 
         let reconfirmNote: string | undefined;
@@ -745,7 +747,10 @@ export function registerSettingsTools(pi: ExtensionAPI): void {
             });
           }
 
-          const result = updateSettingsTransaction(cwd, scope, mutations, { expectedFilePath: scopeFile });
+          const result = updateSettingsTransaction(cwd, scope, mutations, {
+            expectedFilePath: scopeFile,
+            expectedRealPath: approvedRealPath,
+          });
 
           if (!result.ok) {
             if (result.reason === "conflict" && attempt < MAX_CONFLICT_REPROMPTS) {

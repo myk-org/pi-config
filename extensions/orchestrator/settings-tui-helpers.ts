@@ -199,8 +199,11 @@ export function buildSettingBreakdown(
   let source: SettingSource;
   let effectiveRaw: unknown;
   if (key === "outside_cwd_access") {
-    const parseMode = (v: unknown): string | null =>
-      typeof v === "string" && v.trim().toLowerCase() in OUTSIDE_CWD_RANK ? v.trim().toLowerCase() : null;
+    const parseMode = (v: unknown): string | null => {
+      if (typeof v !== "string") return null;
+      const norm = v.trim().toLowerCase();
+      return norm === "allow" || norm === "ask" || norm === "deny" ? norm : null;
+    };
     const envMode = parseMode(process.env.PI_OUTSIDE_CWD_ACCESS);
     const isInheritedChild =
       process.env.PI_SUBAGENT_CHILD === "1" || process.env.PI_COMS_SUPERVISED_PEER === "1";

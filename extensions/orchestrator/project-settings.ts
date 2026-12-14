@@ -246,12 +246,20 @@ function tryResolveMainCheckoutRootUncached(cwd: string, ceilingDir: string | nu
     runGit(["rev-parse", "--git-common-dir"]);
   if (common !== null) {
     const absCommon = resolve(cwd, common);
-    // In a git submodule, --git-common-dir lives inside `<superproject>/.git/modules/<name>`.
-    // Its parent is Git metadata, not a checkout — resolve the submodule checkout root instead.
+    // In a git submodule (or linked worktree of a submodule), --git-common-dir lives inside
+    // `<superproject>/.git/modules/<name>`. Its parent is Git metadata, not a checkout —
+    // resolve the primary submodule checkout via core.worktree (shared across worktrees),
+    // falling back to --show-toplevel if core.worktree is unset.
     if (absCommon.split(sep).join("/").includes("/.git/modules/")) {
-      const topLevel = runGit(["rev-parse", "--show-toplevel"]);
-      if (topLevel !== null) {
-        const subRoot = resolve(cwd, topLevel);
+      const worktreeCfg = runGit(["config", "--file", join(absCommon, "config"), "--get", "core.worktree"]);
+      const subRoot =
+        worktreeCfg !== null
+          ? resolve(absCommon, worktreeCfg)
+          : (() => {
+              const topLevel = runGit(["rev-parse", "--show-toplevel"]);
+              return topLevel !== null ? resolve(cwd, topLevel) : null;
+            })();
+      if (subRoot !== null) {
         if (!withinCeiling(subRoot)) {
           log.warn("test_repo_root_escape_blocked", { cwd, resolvedRoot: subRoot, ceilingDir });
           return null;
@@ -607,38 +615,15 @@ export function setGlobalSettingsPath(path: string | null): void {
   clearSettingsCache();
 }
 
-function resolveProjectWriteRoot(cwd: string): string {
-  if (repoRootResolverOverride === null) {
-    const resolvedCwd = resolve(cwd);
-    const homeStops = collectHomeStopDirs();
-    if (!homeStops.has(nearestRealPath(resolvedCwd)) && basename(resolvedCwd) !== ".pi") {
-      const localPi = join(resolvedCwd, ".pi");
-      if (findSettingsFile(localPi, { migrate: false }) !== null) {
-        return resolvedCwd;
-      }
-    }
-  }
-  return resolveRepoRoot(cwd);
-}
-
 /**
  * Repo-root project settings path (`resolveRepoRoot(cwd)/.pi/pi-config-settings.json`).
- * Enforcement readers (`loadProjectSettings`, `restricted-folders`, `bash-policy`, `cwd-boundary`,
- * `tool-permissions`) stay anchored here so a subfolder adding an unrelated key cannot drop
- * repository-level protections.
+ * Both project-scope writes and repository-anchored enforcement readers (`loadProjectSettings`,
+ * `restricted-folders`, `bash-policy`, `cwd-boundary`, `tool-permissions`) target this path so
+ * saved security rules always apply and a subfolder cannot silently drop repo protections.
  */
 export function getSettingsPath(cwd: string): string {
   const piDir = join(resolveRepoRoot(cwd), ".pi");
   return findSettingsFile(piDir) ?? join(piDir, SETTINGS_FILENAMES[0]);
-}
-
-/**
- * Target path for project-scope edits: targets `cwd/.pi/pi-config-settings.json` when `cwd`
- * already owns its own settings file, otherwise falls back to `getSettingsPath(cwd)`.
- */
-export function getProjectWriteSettingsPath(cwd: string): string {
-  const piDir = join(resolveProjectWriteRoot(cwd), ".pi");
-  return findSettingsFile(piDir, { migrate: false }) ?? join(piDir, SETTINGS_FILENAMES[0]);
 }
 
 /**
@@ -660,7 +645,7 @@ export function getGlobalSettingsPath(): string {
 }
 
 export function getFilePathForScope(scope: SettingsScope, cwd: string): string {
-  return scope === "project" ? getProjectWriteSettingsPath(cwd) : getGlobalSettingsPath();
+  return scope === "project" ? getSettingsPath(cwd) : getGlobalSettingsPath();
 }
 
 // ── Unified schema validator & parser (single source of truth) ──────
@@ -1614,6 +1599,43 @@ function walkBoundedUp(
  * isolation boundary that stopped `cwd`'s walk), appends the main checkout root and its
  * bounded ancestors.
  */
+/** Return the deepest enclosing `.pi` directory ancestor of `dir`, or `null`. */
+function enclosingDotPiDir(dir: string): string | null {
+  let current = dir;
+  for (;;) {
+    const parent = dirname(current);
+    if (parent === current) return null;
+    if (basename(parent) === ".pi") return parent;
+    current = parent;
+  }
+}
+
+/**
+ * True when jumping from `realStart` to out-of-tree `realMain` would cross any active
+ * isolation boundary (`.pi`, `GIT_CEILING_DIRECTORIES`, or OS temp root) that encloses
+ * `realStart` — checked independently of `$HOME` so `$HOME` can never mask another stop.
+ */
+function crossesEnclosingIsolationBoundary(
+  realStart: string,
+  realMain: string,
+  stops: AncestorStopSets,
+): boolean {
+  const dotPi = enclosingDotPiDir(realStart);
+  if (dotPi !== null && !isStrictAncestorDir(dotPi, realMain)) return true;
+
+  for (const ceiling of stops.ceilingStops) {
+    if (isStrictAncestorDir(ceiling, realStart) && !isStrictAncestorDir(ceiling, realMain)) {
+      return true;
+    }
+  }
+  for (const tempStop of stops.tempStops) {
+    if (isStrictAncestorDir(tempStop, realStart) && !isStrictAncestorDir(tempStop, realMain)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 export function resolveProjectSettingsRoots(cwd: string, env: NodeJS.ProcessEnv = process.env): string[] {
   const startDir = repoRootResolverOverride !== null ? resolveRepoRoot(cwd) : resolve(cwd);
   let realStart: string;
@@ -1628,7 +1650,7 @@ export function resolveProjectSettingsRoots(cwd: string, env: NodeJS.ProcessEnv 
   const roots: string[] = [];
   const visited = new Set<string>();
 
-  const walkResult = walkBoundedUp(realStart, stops, visited, roots, repoRootResolverOverride !== null);
+  walkBoundedUp(realStart, stops, visited, roots, repoRootResolverOverride !== null);
 
   if (repoRootResolverOverride === null && roots.length > 0) {
     const mainRoot = tryResolveMainCheckoutRoot(cwd);
@@ -1639,14 +1661,11 @@ export function resolveProjectSettingsRoots(cwd: string, env: NodeJS.ProcessEnv 
       } catch {
         realMain = nearestRealPath(mainRoot);
       }
-      const crossesIsolationBoundary =
-        (walkResult.stopReason === "dot_pi" ||
-          walkResult.stopReason === "ceiling" ||
-          walkResult.stopReason === "temp") &&
-        walkResult.stopBoundary !== null &&
-        !isStrictAncestorDir(walkResult.stopBoundary, realMain);
-
-      if (!visited.has(realMain) && !isStrictAncestorDir(realMain, realStart) && !crossesIsolationBoundary) {
+      if (
+        !visited.has(realMain) &&
+        !isStrictAncestorDir(realMain, realStart) &&
+        !crossesEnclosingIsolationBoundary(realStart, realMain, stops)
+      ) {
         const mainStops = collectAncestorStopSets(realMain, homeStops, env);
         walkBoundedUp(realMain, mainStops, visited, roots);
       }
@@ -1658,18 +1677,15 @@ export function resolveProjectSettingsRoots(cwd: string, env: NodeJS.ProcessEnv 
 
 function getCachedProjectSettingsRoots(
   cwd: string,
-  verifyFresh = false,
   env: NodeJS.ProcessEnv = process.env,
 ): string[] {
   const now = Date.now();
   const cacheKey = `${cwd}\0${env.HOME ?? ""}\0${env.TMPDIR ?? ""}\0${env.GIT_CEILING_DIRECTORIES ?? ""}\0${repoRootResolverOverride ? "1" : "0"}`;
-  if (!verifyFresh) {
-    const cached = projectRootsCache.get(cacheKey);
-    if (cached && now - cached.checkedAt < SETTINGS_CACHE_TTL_MS) {
-      projectRootsCache.delete(cacheKey);
-      projectRootsCache.set(cacheKey, cached);
-      return cached.roots;
-    }
+  const cached = projectRootsCache.get(cacheKey);
+  if (cached && now - cached.checkedAt < SETTINGS_CACHE_TTL_MS) {
+    projectRootsCache.delete(cacheKey);
+    projectRootsCache.set(cacheKey, cached);
+    return cached.roots;
   }
   const roots = resolveProjectSettingsRoots(cwd, env);
   if (projectRootsCache.size >= SETTINGS_CACHE_MAX) {
@@ -1682,15 +1698,15 @@ function getCachedProjectSettingsRoots(
 
 function readProjectDirLayer(
   root: string,
-  index: number,
+  allowMigrate: boolean,
   verifyFresh: boolean,
   globalFileRealRef: { value: string | null | undefined },
 ): CachedLayer | null {
   const dir = join(root, ".pi");
-  // Never migrate legacy `.jsonc` files in ancestor directories during read-only lookups.
+  // Migrate legacy `.jsonc` only for `cwd` itself or its own repo root — never for enclosing ancestors.
   const layer = readCachedLayerByKey(
     `project\0${dir}`,
-    () => findSettingsFile(dir, index > 0 ? { migrate: false } : undefined),
+    () => findSettingsFile(dir, allowMigrate ? undefined : { migrate: false }),
     verifyFresh,
   );
   if (layer.file !== null) {
@@ -1702,18 +1718,25 @@ function readProjectDirLayer(
   return layer;
 }
 
+function resolveOwnRepoRootReal(cwd: string): string {
+  return nearestRealPath(resolveRepoRoot(cwd));
+}
+
 function readCachedProjectLayerChain(
   cwd: string,
   verifyFresh = false,
   env: NodeJS.ProcessEnv = process.env,
 ): { immediateRoot: string; layers: CachedLayer[] } {
-  const roots = getCachedProjectSettingsRoots(cwd, verifyFresh, env);
+  const roots = getCachedProjectSettingsRoots(cwd, env);
   const immediateRoot = roots[0] ?? resolve(cwd);
+  const ownRepoRootReal = resolveOwnRepoRootReal(cwd);
   const layers: CachedLayer[] = [];
   const globalFileRealRef: { value: string | null | undefined } = { value: undefined };
 
   for (let i = 0; i < roots.length; i++) {
-    const layer = readProjectDirLayer(roots[i]!, i, verifyFresh, globalFileRealRef);
+    const root = roots[i]!;
+    const allowMigrate = i === 0 || nearestRealPath(root) === ownRepoRootReal;
+    const layer = readProjectDirLayer(root, allowMigrate, verifyFresh, globalFileRealRef);
     if (layer !== null) layers.push(layer);
   }
 
@@ -1893,11 +1916,14 @@ export function resolveSetting(
   }
 
   if (!def.global_only) {
-    const roots = getCachedProjectSettingsRoots(cwd, verifyFresh);
+    const roots = getCachedProjectSettingsRoots(cwd);
     const immediateRoot = roots[0] ?? resolve(cwd);
+    const ownRepoRootReal = roots.length > 1 ? resolveOwnRepoRootReal(cwd) : "";
     const globalFileRealRef: { value: string | null | undefined } = { value: undefined };
     for (let i = 0; i < roots.length; i++) {
-      const projectLayer = readProjectDirLayer(roots[i]!, i, verifyFresh, globalFileRealRef);
+      const root = roots[i]!;
+      const allowMigrate = i === 0 || nearestRealPath(root) === ownRepoRootReal;
+      const projectLayer = readProjectDirLayer(root, allowMigrate, verifyFresh, globalFileRealRef);
       if (projectLayer === null) continue;
       const projectVal = (projectLayer.parsed as Record<string, unknown>)[key];
       if (projectVal !== undefined) {
@@ -1984,7 +2010,7 @@ export function resolveSettingForScope(
       } else if (projectMode !== null) {
         value = pEff;
         source = "P";
-        filePath = getProjectWriteSettingsPath(cwd);
+        filePath = resolveSetting(cwd, key)?.path ?? getSettingsPath(cwd);
       } else {
         value = "allow";
         source = "D";
@@ -2002,7 +2028,8 @@ export function resolveSettingForScope(
     const projectParsed = snapshot ? snapshot.project : getEffectiveSettingsLayers(cwd).project;
     const projectVal = projectParsed ? (projectParsed as Record<string, unknown>)[key] : undefined;
     if (projectVal !== undefined) {
-      return { value: projectVal as AnySettingValue, source: "P", path: getProjectWriteSettingsPath(cwd) };
+      const winningPath = snapshot ? getSettingsPath(cwd) : (resolveSetting(cwd, key)?.path ?? getSettingsPath(cwd));
+      return { value: projectVal as AnySettingValue, source: "P", path: winningPath };
     }
   }
 
@@ -2514,19 +2541,48 @@ export function updateSettingsTransaction(
   cwd: string,
   scope: SettingsScope,
   mutations: readonly SettingMutation[],
-  options: { dedupeBackup?: boolean; expectedFilePath?: string; targetFilePath?: string } = {},
+  options: { dedupeBackup?: boolean; expectedFilePath?: string; expectedRealPath?: string } = {},
 ): UpdateSettingResult {
-  const filePath = options.targetFilePath ?? getFilePathForScope(scope, cwd);
-  if (
-    options.expectedFilePath !== undefined &&
-    nearestRealPath(filePath) !== nearestRealPath(options.expectedFilePath)
-  ) {
-    return {
-      ok: false,
-      reason: "conflict",
-      file: filePath,
-      error: "target settings file changed since approval",
-    };
+  const filePath = getFilePathForScope(scope, cwd);
+  const checkExpectedPath = (): UpdateSettingResult | null => {
+    if (options.expectedFilePath !== undefined && filePath !== options.expectedFilePath) {
+      return {
+        ok: false,
+        reason: "conflict",
+        file: filePath,
+        error: "target settings file changed since approval",
+      };
+    }
+    if (options.expectedRealPath !== undefined && nearestRealPath(filePath) !== options.expectedRealPath) {
+      return {
+        ok: false,
+        reason: "conflict",
+        file: filePath,
+        error: "target settings file realpath changed since approval",
+      };
+    }
+    return null;
+  };
+  const preLockMismatch = checkExpectedPath();
+  if (preLockMismatch) return preLockMismatch;
+
+  if (scope === "project") {
+    if (resolveProjectSettingsRoots(cwd).length === 0) {
+      return {
+        ok: false,
+        reason: "invalid",
+        file: filePath,
+        error: "project settings are disabled for this directory boundary",
+      };
+    }
+    if (nearestRealPath(filePath) === nearestRealPath(getGlobalSettingsPath())) {
+      return {
+        ok: false,
+        reason: "invalid",
+        file: filePath,
+        error: "refusing to overwrite global settings file from project scope",
+      };
+    }
   }
   if (mutations.length === 0) return { ok: true, file: filePath, changed: false };
 
@@ -2577,6 +2633,16 @@ export function updateSettingsTransaction(
   try {
     if (!existsSync(dir)) mkdirSync(dir, { recursive: true, mode: 0o700 });
     return withSettingsFileLock(filePath, (): UpdateSettingResult => {
+      const lockedMismatch = checkExpectedPath();
+      if (lockedMismatch) return lockedMismatch;
+      if (scope === "project" && nearestRealPath(filePath) === nearestRealPath(getGlobalSettingsPath())) {
+        return {
+          ok: false,
+          reason: "invalid",
+          file: filePath,
+          error: "refusing to overwrite global settings file from project scope",
+        };
+      }
       const current = readSettingsFile(filePath);
       if (current === null) {
         return {
