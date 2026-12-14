@@ -426,7 +426,8 @@ describe("UsagePanel collapsible UI parity (#1632)", () => {
         CREATE TABLE usage_buckets (file_path TEXT NOT NULL, day TEXT NOT NULL, provider TEXT NOT NULL, model TEXT NOT NULL, kind TEXT NOT NULL DEFAULT 'assistant', turns INTEGER NOT NULL DEFAULT 0, input_tokens INTEGER NOT NULL DEFAULT 0, output_tokens INTEGER NOT NULL DEFAULT 0, cache_read_tokens INTEGER NOT NULL DEFAULT 0, cache_write_tokens INTEGER NOT NULL DEFAULT 0, reasoning_tokens INTEGER NOT NULL DEFAULT 0, total_tokens INTEGER NOT NULL DEFAULT 0, cost_usd REAL NOT NULL DEFAULT 0.0, PRIMARY KEY (file_path, day, provider, model, kind));
       `);
       db.prepare("INSERT INTO indexed_files VALUES (?, 1, 1, 100, 100, '', '/home/alice/repo', 'repo', ?, '/home/alice/repo/.worktrees/feat-1', 'peer:worker-1', '2026-05-10T09:00:00Z', '2026-05-10T09:10:00Z')").run(peerFilePath, fullSessionId);
-      db.prepare("INSERT INTO usage_buckets VALUES (?, '2026-05-10', 'google', 'gemini-4-carbon', 'assistant', 3, 500, 200, 100, 0, 0, 800, 0.85)").run(peerFilePath);
+      db.prepare("INSERT INTO usage_buckets VALUES (?, '2026-05-10', 'google', 'gemini-4-carbon', 'peer', 3, 500, 200, 100, 0, 0, 800, 0.85)").run(peerFilePath);
+      db.prepare("INSERT INTO usage_buckets VALUES (?, '2026-05-10', 'anthropic', 'claude-haiku-4-5', 'subagent', 1, 100, 50, 0, 0, 0, 150, 0.15)").run(peerFilePath);
       db.close();
 
       const router = createPidashApiRouter({ getPort: () => 18281, getPiClients: () => new Map(), getBrowserCount: () => 0, getAsyncAgents: () => [], usageDbPath: dbPath } as unknown as PidashApiDeps);
@@ -436,6 +437,7 @@ describe("UsagePanel collapsible UI parity (#1632)", () => {
       assert.equal(res.json.projects[0].project_key, "/home/alice/repo");
       assert.equal(res.json.projects[0].sessions[0].session_name, "peer:worker-1");
       assert.equal(res.json.projects[0].sessions[0].session_id, fullSessionId);
+      assert.deepEqual(res.json.kinds.map((k: any) => k.kind), ["peer", "subagent"]);
 
       let copied = "";
       Object.defineProperty(globalThis, "navigator", {
@@ -444,6 +446,11 @@ describe("UsagePanel collapsible UI parity (#1632)", () => {
       });
       globalThis.fetch = (async () => ({ ok: true, status: 200, json: async () => res.json })) as any;
       const container = await mountPanel();
+      const kindsSection = elements(container, "div").find((d) => d.getAttribute("data-testid") === "usage-section-kinds")!;
+      await act(async () => {
+        (elements(kindsSection, "button").find((b) => b.textContent.includes("By Source (2)")) as FakeElement).dispatchEvent(new MouseEvent("click", { bubbles: true }));
+      });
+      assert.ok(kindsSection.textContent.includes("peer") && kindsSection.textContent.includes("subagent"));
       const treeSection = elements(container, "div").find((d) => d.getAttribute("data-testid") === "usage-section-tree")!;
       await act(async () => {
         (elements(treeSection, "button").find((b) => b.textContent.includes("Projects Tree")) as FakeElement).dispatchEvent(new MouseEvent("click", { bubbles: true }));
