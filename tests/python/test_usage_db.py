@@ -2899,3 +2899,44 @@ def test_usage_db_rejects_stale_container_entry_with_mismatched_child_pid(tmp_pa
         force=True,
     )
     assert res["projects"][0]["sessions"][0]["parent_session_id"] == ""
+
+
+def test_usage_db_handles_out_of_range_utc_offset_timestamp_without_crashing(tmp_path: Path) -> None:
+    """Overflowing UTC offset timestamps in a sandbox transcript fail soft instead of aborting sync."""
+    sessions_dir = tmp_path / "sessions"
+    sessions_dir.mkdir(parents=True)
+    sandboxes_dir = tmp_path / "sandboxes"
+    sb_dir = sandboxes_dir / "pi-peer-home__alice__demo-ovf-11223344"
+    sb_sess = sb_dir / "agent-dir" / "sessions" / "--workspace--"
+    sb_sess.mkdir(parents=True)
+    db_path = tmp_path / "usage.db"
+
+    (sb_dir / "sandbox-meta.json").write_text(
+        json.dumps({
+            "cname": "ovf",
+            "project": "home__alice__demo",
+            "sourceCwd": "/home/alice/demo",
+            "containerName": sb_dir.name,
+            "parentPiSessionId": "main-new",
+            "parentUpdatedAt": "2026-05-10T00:00:00Z",
+        }),
+        encoding="utf-8",
+    )
+    (sb_sess / "ovf.jsonl").write_text(
+        _session_header("ovf-s1", str(sb_dir / "workspace"), "0001-01-01T00:00:00+05:00")
+        + _assistant_turn(
+            ts="2026-05-10T01:00:00Z", provider="google", model="gemini-4-neon", inp=100, out=50, cost_total=0.20
+        ),
+        encoding="utf-8",
+    )
+
+    res = usage_db.sync_and_query_usage(
+        period="all",
+        db_path=db_path,
+        sessions_dir=sessions_dir,
+        sandboxes_dir=sandboxes_dir,
+        coms_peers_dir=tmp_path / "empty-peers",
+        force=True,
+    )
+    assert res["totals"]["turns"] == 1
+    assert res["projects"][0]["sessions"][0]["parent_session_id"] == ""

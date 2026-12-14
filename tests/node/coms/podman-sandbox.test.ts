@@ -659,6 +659,42 @@ describe("Sandbox workspace isolation", () => {
     const meta = JSON.parse(fs.readFileSync(metaPath, "utf8"));
     assert.equal(meta.sessionParents, undefined);
   });
+
+  it("skips symlinked subdirectory inside sessions during sandbox transcript parent snapshotting", () => {
+    const repo = makeTempDir("pi-repo-parent-subsym-");
+    const sandboxDir = makeTempDir("pi-sb-parent-subsym-");
+    const outsideDir = makeTempDir("pi-outside-subsym-");
+    initTempGitRepo(repo, "file.txt", "v1\n");
+    const expectedContainer = buildPeerContainerName("home__alice__git__demo", "feat-1778");
+    const metaPath = path.join(sandboxDir, "sandbox-meta.json");
+
+    const cloned = prepareSandboxWorkspace({
+      sandboxDir,
+      sourceCwd: repo,
+      project: "home__alice__git__demo",
+      cname: "feat-1778",
+      containerName: expectedContainer,
+      parentPiSessionId: "main-pi-uuid-1111",
+    });
+    fs.writeFileSync(
+      path.join(outsideDir, "secret.jsonl"),
+      `${JSON.stringify({ type: "session", id: "leaked-sub-id" })}\n`,
+    );
+    const sessionsDir = path.join(sandboxDir, "agent-dir", "sessions");
+    fs.mkdirSync(sessionsDir, { recursive: true });
+    fs.symlinkSync(outsideDir, path.join(sessionsDir, "--escaped--"));
+
+    prepareSandboxWorkspace({
+      sandboxDir,
+      sourceCwd: cloned.workspaceDir,
+      project: "home__alice__git__demo",
+      cname: "feat-1778",
+      containerName: expectedContainer,
+      parentPiSessionId: "main-pi-uuid-2222",
+    });
+    const meta = JSON.parse(fs.readFileSync(metaPath, "utf8"));
+    assert.equal(meta.sessionParents, undefined);
+  });
 });
 
 describe("File-locked background pre-warm & image resolution", () => {

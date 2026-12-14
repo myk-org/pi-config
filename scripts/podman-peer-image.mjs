@@ -3787,20 +3787,28 @@ function snapshotExistingSandboxSessionParents(sandboxDir, existingParents, owne
       return false;
     }
   };
+  let realSandboxDir;
+  try {
+    realSandboxDir = fs.realpathSync(sandboxDir);
+  } catch {
+    return out;
+  }
+  const expectedAgentDir = path.join(realSandboxDir, "agent-dir");
+  const expectedSessionsRoot = path.join(expectedAgentDir, "sessions");
   const agentDir = path.join(sandboxDir, "agent-dir");
   const sessionsRoot = path.join(agentDir, "sessions");
   if (!isRealDirNoSymlink(agentDir) || !isRealDirNoSymlink(sessionsRoot)) {
     return out;
   }
-  let realSessionsRoot;
   try {
-    realSessionsRoot = fs.realpathSync(sessionsRoot);
+    if (fs.realpathSync(agentDir) !== expectedAgentDir) return out;
+    if (fs.realpathSync(sessionsRoot) !== expectedSessionsRoot) return out;
   } catch {
     return out;
   }
   let subdirs;
   try {
-    subdirs = fs.readdirSync(sessionsRoot, { withFileTypes: true });
+    subdirs = fs.readdirSync(expectedSessionsRoot, { withFileTypes: true });
   } catch {
     return out;
   }
@@ -3809,16 +3817,32 @@ function snapshotExistingSandboxSessionParents(sandboxDir, existingParents, owne
     fs.constants.O_RDONLY |
     (fs.constants.O_NOFOLLOW || 0) |
     (fs.constants.O_NONBLOCK || 0);
+  const sessionsRootPrefix = `${expectedSessionsRoot}${path.sep}`;
+  const verifyOpenedFdConfined = (fd, st, fullPath) => {
+    if (process.platform === "linux") {
+      try {
+        const fdTarget = fs.readlinkSync(`/proc/self/fd/${fd}`);
+        return fdTarget.startsWith(sessionsRootPrefix);
+      } catch {
+        return false;
+      }
+    }
+    try {
+      const realFile = fs.realpathSync(fullPath);
+      if (!realFile.startsWith(sessionsRootPrefix)) return false;
+      const lst = fs.lstatSync(fullPath);
+      return !lst.isSymbolicLink() && lst.isFile() && lst.dev === st.dev && lst.ino === st.ino;
+    } catch {
+      return false;
+    }
+  };
   const recordFile = (fullPath, fileName) => {
     let fd = -1;
     try {
-      const parentReal = fs.realpathSync(path.dirname(fullPath));
-      if (parentReal !== realSessionsRoot && !parentReal.startsWith(`${realSessionsRoot}${path.sep}`)) {
-        return;
-      }
       fd = fs.openSync(fullPath, openFlags);
       const st = fs.fstatSync(fd);
       if (!st.isFile()) return;
+      if (!verifyOpenedFdConfined(fd, st, fullPath)) return;
       const buf = Buffer.alloc(4096);
       const bytesRead = fs.readSync(fd, buf, 0, buf.length, 0);
       const firstLine = buf.subarray(0, bytesRead).toString("utf8").split("\n", 1)[0] || "";
@@ -3842,11 +3866,12 @@ function snapshotExistingSandboxSessionParents(sandboxDir, existingParents, owne
   };
   for (const entry of subdirs) {
     if (entry.isSymbolicLink()) continue;
-    const entryPath = path.join(sessionsRoot, entry.name);
+    const entryPath = path.join(expectedSessionsRoot, entry.name);
     if (entry.isFile() && entry.name.endsWith(".jsonl")) {
       recordFile(entryPath, entry.name);
     } else if (entry.isDirectory() && isRealDirNoSymlink(entryPath)) {
       try {
+        if (fs.realpathSync(entryPath) !== entryPath) continue;
         for (const sub of fs.readdirSync(entryPath, { withFileTypes: true })) {
           if (!sub.isSymbolicLink() && sub.isFile() && sub.name.endsWith(".jsonl")) {
             recordFile(path.join(entryPath, sub.name), sub.name);
