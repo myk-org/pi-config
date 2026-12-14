@@ -32,7 +32,7 @@ import {
 } from "../shared/lan-host.js";
 import { createLogger } from "../shared/logger.js";
 import { shouldSkipOneshotRegister } from "../shared/oneshot.js";
-import { clearSettingsCache, getSetting } from "../orchestrator/project-settings.js";
+import { clearSettingsCache, getSetting, resolveSetting } from "../orchestrator/project-settings.js";
 import {
   buildDaemonQrTooltip,
   clearSlot,
@@ -58,6 +58,15 @@ export interface StatuspageLockInfo {
   startedAt?: string;
 }
 
+export interface StatuspageAutoRefresh {
+  enabled: boolean;
+  interval_minutes: number;
+  running: boolean;
+  last_run_at: string;
+  next_run_at: string;
+  last_error: string;
+}
+
 export interface StatuspageHealth {
   ok: boolean;
   status: string;
@@ -66,6 +75,7 @@ export interface StatuspageHealth {
   pid: number | null;
   hub: boolean;
   repos: number;
+  auto_refresh?: StatuspageAutoRefresh;
 }
 
 export interface StatuspageInfoEvent {
@@ -78,7 +88,13 @@ export interface StatuspageRegisterOptions {
   homeDir?: string;
   lockfilePath?: string;
   probeHealthFn?: (port: number, host?: string) => Promise<StatuspageHealth | null>;
-  spawnServerFn?: (port: number, repoRoot: string | null, lockfilePath: string, bind?: string) => void;
+  spawnServerFn?: (
+    port: number,
+    repoRoot: string | null,
+    lockfilePath: string,
+    bind?: string,
+    refreshIntervalMinutes?: number | null,
+  ) => void;
   stopPidFn?: (pid: number) => boolean;
   registerRepoFn?: (port: number, repoRoot: string, label: string) => Promise<{ ok: boolean; slug?: string; url?: string }>;
   waitReadyFn?: (port: number, maxWaitSeconds: number) => Promise<boolean>;
@@ -186,6 +202,20 @@ export function probeStatuspageHealth(port: number, host = "127.0.0.1"): Promise
               parsed.service === "statuspage" &&
               parsed.status === "ok"
             ) {
+              const rawAr = parsed.auto_refresh && typeof parsed.auto_refresh === "object" ? parsed.auto_refresh : null;
+              const autoRefresh: StatuspageAutoRefresh | undefined = rawAr
+                ? {
+                    enabled: Boolean(rawAr.enabled),
+                    interval_minutes:
+                      typeof rawAr.interval_minutes === "number" && Number.isFinite(rawAr.interval_minutes)
+                        ? rawAr.interval_minutes
+                        : 0,
+                    running: Boolean(rawAr.running),
+                    last_run_at: typeof rawAr.last_run_at === "string" ? rawAr.last_run_at : "",
+                    next_run_at: typeof rawAr.next_run_at === "string" ? rawAr.next_run_at : "",
+                    last_error: typeof rawAr.last_error === "string" ? rawAr.last_error : "",
+                  }
+                : undefined;
               finish({
                 ok: true,
                 status: parsed.status,
@@ -194,6 +224,7 @@ export function probeStatuspageHealth(port: number, host = "127.0.0.1"): Promise
                 pid: Number.isInteger(parsed.pid) ? parsed.pid : null,
                 hub: Boolean(parsed.hub),
                 repos: typeof parsed.repos === "number" ? parsed.repos : 0,
+                ...(autoRefresh ? { auto_refresh: autoRefresh } : {}),
               });
               return;
             }
@@ -347,6 +378,7 @@ function defaultSpawnServer(
   repoRoot: string | null,
   lockfilePath: string,
   bind = DEFAULT_BIND_ADDRESS,
+  refreshIntervalMinutes?: number | null,
 ): void {
   const serverScript = resolveStatuspageServerScript();
   const logFile = path.join(path.dirname(lockfilePath), "statuspage-server.log");
@@ -355,15 +387,29 @@ function defaultSpawnServer(
   if (repoRoot) {
     args.push("--repo-dir", repoRoot);
   }
+  const childEnv: NodeJS.ProcessEnv = { ...process.env, PI_STATUSPAGE_BIND: bind };
+  if (typeof refreshIntervalMinutes === "number" && Number.isInteger(refreshIntervalMinutes) && refreshIntervalMinutes >= 0) {
+    args.push("--refresh-interval-minutes", String(refreshIntervalMinutes));
+    childEnv.PI_STATUSPAGE_REFRESH_INTERVAL_MINUTES = String(refreshIntervalMinutes);
+  } else {
+    delete childEnv.PI_STATUSPAGE_REFRESH_INTERVAL_MINUTES;
+  }
   const outFd = fs.openSync(logFile, "a");
   try {
     const child = spawn("python3", args, {
       detached: true,
       stdio: ["ignore", outFd, outFd],
-      env: { ...process.env, PI_STATUSPAGE_BIND: bind },
+      env: childEnv,
     });
     child.unref();
-    log.info("spawned statuspage daemon bind=%s port=%d pid=%d repo=%s", bind, port, child.pid ?? 0, repoRoot ?? "none");
+    log.info(
+      "spawned statuspage daemon bind=%s port=%d pid=%d repo=%s refresh_override=%s",
+      bind,
+      port,
+      child.pid ?? 0,
+      repoRoot ?? "none",
+      refreshIntervalMinutes ?? "live-settings",
+    );
   } catch (err: any) {
     log.error("statuspage spawn failed", { error: err?.message ?? String(err), port, bind });
   } finally {
@@ -400,6 +446,21 @@ export function registerStatuspage(pi: ExtensionAPI, opts: StatuspageRegisterOpt
     Number(getSetting(getSpCwd(ctx), "statuspage_port")) || DEFAULT_STATUSPAGE_PORT;
   const resolveConfiguredBind = (ctx?: any): string =>
     parseBindAddress(getSetting(getSpCwd(ctx), "statuspage_bind")) ?? DEFAULT_BIND_ADDRESS;
+  // Forward an explicit env override (PI_STATUSPAGE_REFRESH_INTERVAL_MINUTES) to the daemon;
+  // leave global-file/default unset so statuspage_server.py hot-reloads ~/.pi/pi-config-settings.json live.
+  const resolveRefreshIntervalOverride = (ctx?: any): number | null => {
+    const resolved = resolveSetting(getSpCwd(ctx), "statuspage_refresh_interval_minutes");
+    if (
+      resolved &&
+      resolved.source === "E" &&
+      typeof resolved.value === "number" &&
+      Number.isInteger(resolved.value) &&
+      resolved.value >= 0
+    ) {
+      return resolved.value;
+    }
+    return null;
+  };
   const resolveProbeHost = (ctx?: any): string => resolveLocalProbeHost(resolveConfiguredBind(ctx));
   const lockfilePath = opts.lockfilePath ?? resolveStatuspageLockfilePath(opts.homeDir);
   const probeHealth = (p: number, hostOverride?: string) =>
@@ -555,11 +616,12 @@ export function registerStatuspage(pi: ExtensionAPI, opts: StatuspageRegisterOpt
     const repoRoot = resolveEligibleRepoRoot(cwd);
     const configuredPort = resolveConfiguredPort(ctx);
     const configuredBind = resolveConfiguredBind(ctx);
+    const refreshOverride = resolveRefreshIntervalOverride(ctx);
     if (notifyProgress && ctx?.hasUI && isLiveExtensionCtx(ctx)) {
       const displayHost = configuredBind.includes(":") ? `[${configuredBind}]` : configuredBind;
       ctx.ui.notify(`Starting statuspage on ${displayHost}:${configuredPort}…`, "info");
     }
-    spawnServer(configuredPort, repoRoot, lockfilePath, configuredBind);
+    spawnServer(configuredPort, repoRoot, lockfilePath, configuredBind, refreshOverride);
     const ready = await waitReady(configuredPort, STARTUP_WAIT_SECONDS);
     if (isStale()) return { ok: false, running: false, port: null, text: "statuspage start superseded." };
     if (!ready) {

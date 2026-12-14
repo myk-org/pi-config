@@ -241,6 +241,16 @@
     "global_only": true,
     "group": "Dashboard"
   },
+  "statuspage_refresh_interval_minutes": {
+    "description": "Interval in minutes for automatic zero-LLM Status Page background refresh (0 disables auto-refresh)",
+    "type": "int",
+    "env": "PI_STATUSPAGE_REFRESH_INTERVAL_MINUTES",
+    "default": 10,
+    "min": 0,
+    "max": 1440,
+    "global_only": true,
+    "group": "Dashboard"
+  },
   "statuspage_ai_reviewer": {
     "description": "AI reviewer readiness gate on Status Page: auto (detect repo/PR), qodo, coderabbit, both, or off",
     "type": "string",

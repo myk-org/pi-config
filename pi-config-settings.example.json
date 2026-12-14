@@ -18,6 +18,7 @@
   "pidash_enable": true,
   "pidiff_enable": true,
   "pidash_port": 19190,
+  "statuspage_refresh_interval_minutes": 10,
   "pidiff_stale_lock_timeout_ms": 60000,
   "pidiff_daemon_startup_timeout_s": 60,
   "internal_operations_provider": "",
