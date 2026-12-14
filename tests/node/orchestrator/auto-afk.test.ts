@@ -1599,4 +1599,56 @@ describe("global AFK presence and --local isolation (#1784)", () => {
     assert.equal(after?.away, true);
     assert.equal(after?.activatedAt, activatedAt);
   });
+
+  it("invalidates cached branch scan on session_tree so switched branches revoke old AFK orders", async () => {
+    const cwd = createTempProject();
+    const a = makeFakePi();
+    registerAfkState(a.pi);
+    let currentBranch: any[] = [];
+    const harness = makeSessionCtx({ cwd, sessionId: "sess-tree-switch" });
+    harness.ctx.sessionManager.getBranch = () => currentBranch;
+
+    // First turn on a clean branch caches negative scan
+    assert.equal(await a.fire("before_agent_start", { prompt: "turn 1" }, harness.ctx), undefined);
+
+    // User switches via /tree to a branch holding an ended scoped AFK episode
+    currentBranch = [{ type: "custom", customType: "afk-scoped-episode", data: { activatedAt: Date.now() - 60_000 } }];
+    await a.fire("session_tree", {}, harness.ctx);
+
+    const rev = await a.fire("before_agent_start", { prompt: "turn 2" }, harness.ctx);
+    assert.equal(rev?.message?.customType, "afk-return-revocation");
+  });
+
+  it("ignores older persisted revocation messages with different IDs in context", async () => {
+    const cwd = createTempProject();
+    const a = makeFakePi();
+    const b = makeFakePi();
+    registerAfkState(a.pi);
+    registerAfkState(b.pi);
+    const ctxA = makeSessionCtx({ cwd, sessionId: "sess-uuid-ctx-a" });
+    const ctxB = makeSessionCtx({ cwd, sessionId: "sess-uuid-ctx-b" });
+
+    await a.fire("input", { text: "/afk merge ready PRs", source: "interactive" }, ctxA.ctx);
+    await a.fire("agent_start", {}, ctxA.ctx);
+    await b.fire("input", { text: "back", source: "interactive" }, ctxB.ctx);
+
+    assert.equal(typeof a.sentMessages[0].message.details.revocationId, "string");
+    // Historical notice from an earlier process (ID 1) must NOT unlock the current turn
+    await a.fire(
+      "context",
+      { messages: [{ role: "custom", customType: "afk-return-revocation", details: { revocationId: 1 } }] },
+      ctxA.ctx,
+    );
+    const stillBlocked = await a.fire("tool_call", { toolName: "bash", input: { command: "gh pr merge 1" } }, ctxA.ctx);
+    assert.equal(stillBlocked?.block, true);
+
+    // Matching UUID in context unlocks the tool block cleanly
+    await a.fire(
+      "context",
+      { messages: [a.sentMessages[0].message] },
+      ctxA.ctx,
+    );
+    const allowed = await a.fire("tool_call", { toolName: "bash", input: { command: "git status" } }, ctxA.ctx);
+    assert.equal(allowed, undefined);
+  });
 });

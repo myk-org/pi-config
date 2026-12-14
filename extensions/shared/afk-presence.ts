@@ -209,6 +209,7 @@ export function updateGlobalAfkPresenceLocked(
     attempts: 20,
     sleepMs: 5,
     uniqueClaim: true,
+    linkTemp: true,
     onError: (code) => {
       lockErrCode = code;
     },

@@ -29,6 +29,7 @@
  * Global away presence NEVER authorizes merges, releases, or other elevated actions.
  */
 
+import * as crypto from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
@@ -132,8 +133,8 @@ interface SessionInternalAfkState {
   pendingGlobalReturnNotice?: boolean;
   /** True once a steering revocation message has been enqueued for the current active run. */
   revocationSteerQueued?: boolean;
-  /** Unique delivery ID matching the currently queued steering revocation message. */
-  pendingSteerRevocationId?: number;
+  /** Unique cross-process UUID matching the currently queued steering revocation message. */
+  pendingSteerRevocationId?: string;
   /** Episode timestamp awaiting durable revocation marker in the session branch. */
   revokingEpisodeAt?: number;
   /** Blocks in-flight tool calls proposed by a stale AFK-era response until revocation reaches model context. */
@@ -168,7 +169,6 @@ let globalCache: GlobalPresenceCache = {
 let lastWrittenActivatedAt = 0;
 let lastWrittenActivityAt = 0;
 let lastTimerBaselineAt = 0;
-let revocationDeliverySeq = 0;
 let globalWatcher: fs.FSWatcher | null = null;
 let watchedDir: string | null = null;
 
@@ -563,7 +563,7 @@ function trySteerRunningSessionRevocation(reg: RegisteredAfkSession, key: string
   if (entry.revocationSteerQueued) return;
 
   if (typeof (reg.pi as any)?.sendMessage !== "function") return;
-  const revocationId = ++revocationDeliverySeq;
+  const revocationId = crypto.randomUUID();
   try {
     (reg.pi as any).sendMessage(
       {
@@ -925,7 +925,6 @@ export function resetAllAfkStates(): void {
   lastWrittenActivatedAt = 0;
   lastWrittenActivityAt = 0;
   lastTimerBaselineAt = 0;
-  revocationDeliverySeq = 0;
   delete (globalThis as Record<symbol, unknown>)[AFK_STATE_SYMBOL];
 }
 
@@ -1410,6 +1409,11 @@ export function registerAfkState(pi: ExtensionAPI): void {
         emitPidashAfkState(pi, after);
       }
     }
+  });
+
+  pi.on("session_tree", (_event: any, ctx) => {
+    const key = resolveBridgeSessionKey(ctx ?? reg.ctx);
+    persistedEpisodeCheckedSessions.delete(key);
   });
 
   pi.on("session_shutdown", (event: any, ctx) => {
