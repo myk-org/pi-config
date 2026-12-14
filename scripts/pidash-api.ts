@@ -63,6 +63,7 @@ import {
   parsePeerSandboxResources,
   pickSupervisionRecord,
   readActiveSpawnReservations,
+  supervisionRecordMatchesRow,
 } from "../extensions/coms/coms-registry-core.ts";
 import { readBuildStatus } from "../extensions/coms/podman-peer-helpers.ts";
 import { isGitRepo, listWorktreesCheckedAsync, matchPathToWorktrees, type WorktreeEntry } from "../extensions/orchestrator/git-helpers.ts";
@@ -405,19 +406,9 @@ export function collectPeers(deps: PidashApiDeps, projectParam: string | null, c
       const rowContainer = typeof row.container === "string" && row.container.trim() ? row.container.trim() : null;
       const supContainer = typeof sup?.container === "string" && sup.container.trim() ? sup.container.trim() : null;
       // Only attribute supervision runtime metadata when the record is verified to belong
-      // to THIS live peer instance (matching container, live child PID, or Pi session ID),
-      // never via the name-and-project fallback (#1547).
-      const supMatchesRow = Boolean(
-        sup &&
-          ((rowContainer && supContainer === rowContainer) ||
-            (typeof sup.childPid === "number" &&
-              Number.isInteger(sup.childPid) &&
-              sup.childPid > 0 &&
-              (sup.childPid === row.pid || sup.childPid === row.hostPid)) ||
-            (typeof row.piSessionId === "string" &&
-              row.piSessionId.trim().length > 0 &&
-              (sup.piSessionId === row.piSessionId || sup.session === row.piSessionId))),
-      );
+      // to THIS live peer launch (preferring instanceId, rejecting PID/container contradictions
+      // and dead supervisors on resumed session IDs) (#1547, #1770).
+      const supMatchesRow = supervisionRecordMatchesRow(sup, row);
       const container = rowContainer ?? (supMatchesRow ? supContainer : null);
       const sandbox: "podman" | "off" =
         container || row.sandbox === "podman" || (supMatchesRow && sup?.sandbox === "podman")
@@ -428,10 +419,22 @@ export function collectPeers(deps: PidashApiDeps, projectParam: string | null, c
           ? parsePeerSandboxResources(sup?.resources)
           : null;
       const hostPid =
-        container && sup?.container === container && Number.isInteger(sup?.childPid) && (sup.childPid as number) > 0
+        container && supMatchesRow && sup?.container === container && Number.isInteger(sup?.childPid) && (sup.childPid as number) > 0
           ? (sup.childPid as number)
           : (row.hostPid ?? null);
       const supervised = supMatchesRow || Boolean(rowContainer);
+      const requestedProvider =
+        supMatchesRow && typeof sup?.provider === "string" && sup.provider.trim()
+          ? sup.provider.trim()
+          : null;
+      const requestedModel =
+        supMatchesRow && typeof sup?.model === "string" && sup.model.trim()
+          ? sup.model.trim()
+          : null;
+      // Keep active peer-reported provider/model strictly separate from requested launch settings
+      // so we never synthesize a false (requestedProvider, activeModel) pair (#1770).
+      const provider = typeof row.provider === "string" && row.provider.trim() ? row.provider.trim() : null;
+      const model = typeof row.model === "string" && row.model.trim() ? row.model.trim() : null;
       const parentSessionId =
         (typeof sup?.parentSessionId === "string" && sup.parentSessionId.trim() ? sup.parentSessionId.trim() : null)
         ?? findClientParentSessionId(row, container);
@@ -444,7 +447,10 @@ export function collectPeers(deps: PidashApiDeps, projectParam: string | null, c
         queueDepth: typeof row.queueDepth === "number" ? row.queueDepth : null,
         workload: row.workload ?? null,
         cwd: row.cwd,
-        model: row.model ?? null,
+        provider,
+        model,
+        requestedProvider,
+        requestedModel,
         purpose: row.purpose,
         pid: hostPid ?? row.pid ?? null,
         hostPid,

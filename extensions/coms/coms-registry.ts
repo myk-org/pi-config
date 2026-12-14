@@ -31,6 +31,7 @@ export interface RegistryEntry {
 	coms_session_id: string;
 	name: string;
 	purpose: string;
+	provider?: string;
 	model: string;
 	color: string;
 	/** Informational only — not used alone for liveness checks (socket existence + heartbeat/probe used). */
@@ -732,6 +733,7 @@ export class ComsRegistry {
 					pid: Number.isInteger(entry.pid) ? entry.pid : null,
 					cwd: typeof entry.cwd === "string" ? entry.cwd : "",
 					purpose: typeof entry.purpose === "string" ? entry.purpose : "",
+					provider: typeof entry.provider === "string" && entry.provider.trim() ? entry.provider.trim() : null,
 					model: typeof entry.model === "string" ? entry.model : "",
 					endpoint: typeof entry.endpoint === "string" ? entry.endpoint : "",
 					busy: entry.busy === true,
@@ -746,6 +748,7 @@ export class ComsRegistry {
 					workload: parseRegistryWorkload(entry.workload),
 					container: typeof entry.container === "string" && entry.container.trim() ? entry.container.trim() : null,
 					hostPid: Number.isInteger(entry.host_pid) && entry.host_pid > 0 ? entry.host_pid : null,
+					instanceId: typeof entry.instance_id === "string" && entry.instance_id.trim() ? entry.instance_id.trim() : null,
 				});
 			}
 		}

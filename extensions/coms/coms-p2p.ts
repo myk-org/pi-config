@@ -300,6 +300,7 @@ interface AgentCard {
 	/** Socket of the peer: a card without it cannot be recognised as dead. */
 	endpoint?: string;
 	purpose: string;
+	provider?: string;
 	model: string;
 	color: string;
 	context_used_pct: number;
@@ -1349,6 +1350,7 @@ export function createComsPeerRuntime(
 		project: string;
 		explicit: boolean;
 		cwd: string;
+		provider?: string;
 		model: string;
 		endpoint: string;
 		registryFile: string;
@@ -1938,10 +1940,12 @@ export function createComsPeerRuntime(
 			const hostPid = Number.isInteger(hostPidParsed) && hostPidParsed > 0 ? hostPidParsed : undefined;
 			const instanceId = (process.env.PI_COMS_INSTANCE_ID || "").trim() || undefined;
 			const effectivePid = hostPid ?? (containerName ? 0 : process.pid);
+			const liveProvider = (typeof ctx?.model?.provider === "string" && ctx.model.provider.trim() ? ctx.model.provider.trim() : undefined) ?? identity.provider;
 			const live: RegistryEntry = {
 				coms_session_id: identity.coms_session_id,
 				name: identity.name,
 				purpose: identity.purpose,
+				...(liveProvider ? { provider: liveProvider } : {}),
 				model: ctx?.model?.id ?? identity.model,
 				color: identity.color,
 				pid: effectivePid,
@@ -2943,9 +2947,11 @@ export function createComsPeerRuntime(
 				? workload.tasksSummary
 				: await readTaskSummary(currentCtx?.cwd ?? process.cwd(), currentCtx?.sessionManager?.getSessionId?.());
 		const containerName = (process.env.PI_COMS_CONTAINER_NAME || "").trim() || null;
+		const cardProvider = (typeof ctx?.model?.provider === "string" && ctx.model.provider.trim() ? ctx.model.provider.trim() : undefined) ?? ident?.provider;
 		return {
 			name: ident?.name ?? "unknown",
 			purpose: ident?.purpose ?? "",
+			...(cardProvider ? { provider: cardProvider } : {}),
 			model: ctx?.model?.id ?? ident?.model ?? "unknown",
 			color: ident?.color ?? "#36F9F6",
 			context_used_pct: pct,
@@ -3526,6 +3532,7 @@ export function createComsPeerRuntime(
 		const TASK_HEARTBEAT_MS: number = getSetting(cwd, "coms_task_heartbeat_ms") ?? 300_000;
 
 		const endpoint = registry.makeEndpoint(comsSessionId);
+		const provider = typeof ctx.model?.provider === "string" && ctx.model.provider.trim() ? ctx.model.provider.trim() : undefined;
 		const model = ctx.model?.id ?? "unknown";
 
 		// 2. Ensure storage dirs exist.
@@ -3597,6 +3604,7 @@ export function createComsPeerRuntime(
 			coms_session_id: comsSessionId,
 			name,
 			purpose,
+			...(provider ? { provider } : {}),
 			model,
 			color,
 			pid: effectivePid,
@@ -3675,6 +3683,7 @@ export function createComsPeerRuntime(
 			project,
 			explicit,
 			cwd,
+			...(provider ? { provider } : {}),
 			model,
 			endpoint,
 			registryFile,

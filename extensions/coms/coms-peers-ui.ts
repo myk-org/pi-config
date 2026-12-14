@@ -746,6 +746,9 @@ async function openPeerDrilldown(
   if (row.stopped) {
     const dash = (value: string | null | undefined): string => (value && value.trim() ? value : "—");
     const isReviving = isRevivePending(pendingRevives, peerKey(row), now());
+    const stoppedModel = row.provider && row.model
+      ? `${row.provider}/${row.model}`
+      : (row.model || (row.requestedProvider && row.requestedModel ? `${row.requestedProvider}/${row.requestedModel}` : (row.requestedModel || "")));
     const detail: Array<[string, string]> = [
       ["Name", dash(sanitizePeerText(row.name, 40))],
       ["Project", dash(sanitizePeerText(row.project, 40))],
@@ -753,6 +756,7 @@ async function openPeerDrilldown(
       ...(row.container ? [["Container", sanitizePeerText(row.container, 64)] as [string, string]] : []),
       ["cwd", dash(sanitizePeerText(row.cwd, 120))],
       ["Purpose", dash(sanitizePeerText(row.purpose, 120))],
+      ["Model", dash(sanitizePeerText(stoppedModel, 80))],
       ["Session", dash(sanitizePeerText(row.piSessionId ?? "", 80))],
       ["Stopped at", dash(sanitizePeerText(row.stoppedAt ?? "", 40))],
       ["Exit code", typeof row.exitCode === "number" ? String(row.exitCode) : "—"],

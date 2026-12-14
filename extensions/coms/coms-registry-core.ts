@@ -30,7 +30,12 @@ export interface RegistryRow {
   pid: number | null;
   cwd: string;
   purpose: string;
+  provider?: string | null;
   model?: string;
+  /** Requested provider from host supervision metadata when spawned with `--provider`. */
+  requestedProvider?: string | null;
+  /** Requested model from host supervision metadata when spawned with `--model`. */
+  requestedModel?: string | null;
   endpoint: string;
   /** Heartbeat-refreshed live state — the closest thing to "watching" a headless peer. */
   busy: boolean;
@@ -61,6 +66,8 @@ export interface RegistryRow {
   sandbox?: "off" | "podman" | null;
   /** #1562: effective Podman sandbox container resource limits when known. */
   resources?: PeerSandboxResources | null;
+  /** #1488 / #1770: per-launch supervisor instance UUID (`PI_COMS_INSTANCE_ID`) for exact launch matching. */
+  instanceId?: string | null;
 }
 
 /** Shape of a supervisor state JSON written to `~/.pi/coms/peers/<cname>@<project>.json`. */
@@ -71,6 +78,9 @@ export interface SupervisionRecord {
   /** Original host source checkout/worktree path for Podman sandbox peers (#1772). */
   sourceCwd?: string;
   purpose?: string;
+  provider?: string | null;
+  model?: string | null;
+  instanceId?: string | null;
   pid?: number;
   childPid?: number | null;
   container?: string | null;
@@ -154,6 +164,7 @@ export function pickSupervisionRecord<
   T extends {
     cname?: string;
     project?: string;
+    instanceId?: string | null;
     childPid?: number | null;
     startedAt?: string;
     stoppedAt?: string;
@@ -162,14 +173,85 @@ export function pickSupervisionRecord<
   },
 >(
   records: T[],
-  row: Pick<RegistryRow, "name" | "project" | "pid">,
+  row: Pick<RegistryRow, "name" | "project" | "pid" | "instanceId">,
 ): T | null {
   const same = records.filter((r) => r?.cname === row.name && (r?.project ?? "default") === row.project);
   const live = same.filter((r) => !r.stoppedAt && !r.exitedAt && !r.failedAt);
+  const rowInst = typeof row.instanceId === "string" && row.instanceId.trim() ? row.instanceId.trim() : null;
+  if (rowInst) {
+    const byInst = live.find((r) => typeof r.instanceId === "string" && r.instanceId.trim() === rowInst);
+    if (byInst) return byInst;
+  }
   const exact = live.find((r) => typeof row.pid === "number" && r.childPid === row.pid);
   if (exact) return exact;
   if (live.length === 0) return null;
   return live.sort((a, b) => String(b.startedAt ?? "").localeCompare(String(a.startedAt ?? "")))[0];
+}
+
+/**
+ * Verify that an unretired supervision record belongs to THIS exact live peer launch (#1770).
+ * Prefers `instanceId` when both sides carry it, rejects PID/container contradictions even when
+ * a new peer resumes the same Pi session, and requires a live supervisor process for session-only matches.
+ */
+export function supervisionRecordMatchesRow(
+  record: Pick<
+    SupervisionRecord,
+    "pid" | "childPid" | "container" | "instanceId" | "piSessionId" | "session" | "stoppedAt" | "exitedAt" | "failedAt"
+  > | null | undefined,
+  row: Pick<RegistryRow, "pid" | "hostPid" | "container" | "instanceId" | "piSessionId">,
+  options: { isSupervisorAlive?: (pid: number) => boolean } = {},
+): boolean {
+  if (!record) return false;
+  if (record.stoppedAt || record.exitedAt || record.failedAt) return false;
+
+  const recInst = typeof record.instanceId === "string" && record.instanceId.trim() ? record.instanceId.trim() : null;
+  const rowInst = typeof row.instanceId === "string" && row.instanceId.trim() ? row.instanceId.trim() : null;
+  if (recInst && rowInst) {
+    return recInst === rowInst;
+  }
+
+  const recContainer = typeof record.container === "string" && record.container.trim() ? record.container.trim() : null;
+  const rowContainer = typeof row.container === "string" && row.container.trim() ? row.container.trim() : null;
+  if (recContainer && rowContainer && recContainer !== rowContainer) return false;
+
+  const recChildPid =
+    typeof record.childPid === "number" && Number.isInteger(record.childPid) && record.childPid > 0
+      ? record.childPid
+      : null;
+  const rowHostPid =
+    typeof row.hostPid === "number" && Number.isInteger(row.hostPid) && row.hostPid > 0 ? row.hostPid : null;
+  const rowPid = typeof row.pid === "number" && Number.isInteger(row.pid) && row.pid > 0 ? row.pid : null;
+
+  if (recChildPid !== null) {
+    if (rowHostPid !== null && recChildPid !== rowHostPid) return false;
+    if (!rowContainer && rowPid !== null && recChildPid !== rowPid) return false;
+    if (recChildPid === rowHostPid || recChildPid === rowPid) return true;
+  }
+
+  if (recContainer && rowContainer && recContainer === rowContainer) {
+    // Container names are deterministic per project::name, so reject records whose supervisor PID is dead
+    // when a supervisor PID was recorded and instanceId could not confirm ownership.
+    if (typeof record.pid === "number" && Number.isInteger(record.pid) && record.pid > 0) {
+      const checkAlive = options.isSupervisorAlive ?? isSupervisorProcess;
+      return checkAlive(record.pid);
+    }
+    return true;
+  }
+
+  // Never fall through to session-ID matching when one side is containerized and the other is native.
+  if ((recContainer && !rowContainer) || (!recContainer && rowContainer)) return false;
+
+  const rowSession = typeof row.piSessionId === "string" && row.piSessionId.trim() ? row.piSessionId.trim() : null;
+  if (rowSession && (record.piSessionId === rowSession || record.session === rowSession)) {
+    // Never attribute a stale crashed supervisor's record via resumed session ID alone.
+    if (typeof record.pid === "number" && Number.isInteger(record.pid) && record.pid > 0) {
+      const checkAlive = options.isSupervisorAlive ?? isSupervisorProcess;
+      return checkAlive(record.pid);
+    }
+    return recChildPid === null;
+  }
+
+  return false;
 }
 
 const PEER_SANDBOX_MEMORY_RE = /^([1-9]\d*)(k|kb|kib|m|mb|mib|g|gb|gib)$/i;

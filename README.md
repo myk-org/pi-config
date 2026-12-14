@@ -152,7 +152,7 @@ and inspect or manage peers and the inbound queue via zero-arg `/coms`:
 | `coms_queue_clear` | Irreversibly clear only an inspect preview |
 | `coms_local_queue` | List or kill messages in THIS session's own inbound coms queue (TUI: `/coms` → `q`) |
 | `coms_start` / `coms_stop` | Start or stop coms for THIS session from a tool call — no slash command, no new process |
-| `coms_peer_spawn` | Start a peer: a supervised `pi --coms` process (sandbox runtime controlled exclusively by global `coms_peer_sandbox`: `"off"` native or `"podman"` rootless container; enforces `coms_max_concurrent_peers`) |
+| `coms_peer_spawn` | Start a peer: a supervised `pi --coms` process with optional registry-validated `model` (`provider/model-id` or bare `model-id` via `list_models`, zero `settings.json` mutation, preserved on `/coms` revive; sandbox runtime controlled exclusively by global `coms_peer_sandbox`: `"off"` native or `"podman"` rootless container; enforces `coms_max_concurrent_peers`) |
 | `coms_peers` | List peers with live state — this session's project by default, `project: "*"` for the machine |
 | `coms_peer_kill` | Stop a peer by `name` (+`project` when ambiguous) or `all: true` — supervised peers only |
 

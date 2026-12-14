@@ -322,7 +322,7 @@ export default function (pi: ExtensionAPI) {
     exposure: "codemode",
     namespace: TOOL_NAMESPACES.runtime,
     annotations: READ_ONLY_LOCAL_ANNOTATIONS,
-    description: "List available models and providers. Use when the user asks to run an agent with a specific model, or when you need to discover available models for the subagent model parameter. Returns provider/model pairs that can be passed to subagent(model=\"provider/model-id\").",
+    description: "List available models and providers. Use when the user asks to run an agent or COMS peer with a specific model, or when you need to discover available models for the subagent or coms_peer_spawn model parameter. Returns provider/model pairs that can be passed to subagent(model=\"provider/model-id\") or coms_peer_spawn(model=\"provider/model-id\").",
     parameters: Type.Object({
       provider: Type.Optional(Type.String({ description: "Filter by provider name (e.g., 'litellm', 'google', 'anthropic')" })),
     }),

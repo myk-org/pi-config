@@ -21,6 +21,7 @@ import type { Component } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
 import { isThinkingLevel, type ThinkingLevel } from "../shared/thinking-levels.js";
 import type { AgentConfig, AgentDiscoveryResult } from "./agents.js";
+import { resolveAgentModelProvider } from "./resolve-agent-model.js";
 import { buildSubagentChildSpec, type SubagentModelRegistryLike } from "./subagent-child-spec.js";
 import { appendModelUsageRecords, normalizeUsage, type ModelUsageSummary } from "./usage-recording.js";
 import {
@@ -1953,6 +1954,29 @@ export function registerAsyncAgents(
         });
       }
     }
+    const resolvedParentModel = options?.parentModel ?? (liveCtx?.model as Model<Api> | undefined);
+    // Evaluate model/provider precedence WITHOUT liveCtx.model first so we never attach
+    // liveCtx.model.provider to a child whose model came from explicit/override/frontmatter/agent_model,
+    // nor liveCtx.model.id to a child whose provider came from a different configured provider (#1770).
+    const withoutLiveFallback = resolveAgentModelProvider(
+      agentName,
+      agent,
+      options?.parentModelId,
+      options?.parentProvider,
+      cwd,
+      options?.explicit,
+    );
+    const inheritsLiveModel =
+      !withoutLiveFallback.model &&
+      Boolean(resolvedParentModel?.id) &&
+      (!withoutLiveFallback.provider || withoutLiveFallback.provider === resolvedParentModel?.provider);
+    const resolvedParentModelId =
+      options?.parentModelId ?? (inheritsLiveModel ? resolvedParentModel?.id : undefined);
+    const resolvedParentProvider =
+      options?.parentProvider ??
+      (inheritsLiveModel && !withoutLiveFallback.provider
+        ? (resolvedParentModel?.provider as string | undefined)
+        : undefined);
     const spec = buildSubagentChildSpec({
       mode: "async",
       agentName,
@@ -1960,9 +1984,9 @@ export function registerAsyncAgents(
       task,
       cwd,
       persistSession,
-      parentModelId: options?.parentModelId,
-      parentProvider: options?.parentProvider,
-      parentModel: options?.parentModel ?? (liveCtx?.model as Model<Api> | undefined),
+      parentModelId: resolvedParentModelId,
+      parentProvider: resolvedParentProvider,
+      parentModel: resolvedParentModel,
       modelRegistry: options?.modelRegistry ?? (liveCtx?.modelRegistry as SubagentModelRegistryLike | undefined),
       parentThinkingLevel: resolvedParentThinkingLevel,
       parentSessionId,

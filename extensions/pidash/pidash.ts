@@ -551,9 +551,17 @@ export function resolveComsRegistrationIdentity(opts: {
   if (!comsStartupActive) {
     return { comsName: undefined, comsPurpose: undefined, comsProject: undefined };
   }
+  const envPurpose =
+    opts.env.PI_COMS_SUPERVISED_PEER === "1"
+    && typeof opts.env.PI_PEER_PURPOSE === "string"
+    && opts.env.PI_PEER_PURPOSE
+    && opts.env.PI_PEER_CNAME === opts.cnameFlag
+    && opts.env.PI_PEER_PROJECT === opts.projectFlag
+      ? opts.env.PI_PEER_PURPOSE
+      : undefined;
   return {
     comsName: opts.cnameFlag,
-    comsPurpose: opts.purposeFlag,
+    comsPurpose: opts.purposeFlag || envPurpose,
     comsProject: opts.projectFlag,
   };
 }
@@ -812,6 +820,8 @@ export function registerPidash(
     PI_PIDASH_PROJECT_ROOT: process.env.PI_PIDASH_PROJECT_ROOT,
     PI_PIDASH_PROJECT: process.env.PI_PIDASH_PROJECT,
     PI_PEER_PROJECT: process.env.PI_PEER_PROJECT,
+    PI_PEER_CNAME: process.env.PI_PEER_CNAME,
+    PI_PEER_PURPOSE: process.env.PI_PEER_PURPOSE,
     __PI_PARENT_SESSION_ID: process.env.__PI_PARENT_SESSION_ID,
     PI_COMS_SUPERVISED_PEER: process.env.PI_COMS_SUPERVISED_PEER,
     PI_PIDASH_HOST: process.env.PI_PIDASH_HOST,

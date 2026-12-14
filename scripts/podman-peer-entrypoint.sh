@@ -210,8 +210,29 @@ if (!cname) {
   process.exit(2);
 }
 const args = ["--mode", "rpc", "--coms", "--cname", cname, "--project", project];
-if (process.env.PI_PEER_PURPOSE) args.push("--purpose", process.env.PI_PEER_PURPOSE);
+// Keep PI_PEER_PURPOSE in childEnv (read by coms-wrapper.ts) rather than --purpose on Pi CLI argv
+// so leading-dash purpose strings like "--model" never trip the upstream Pi CLI flag parser.
 if (process.env.PI_PEER_SESSION) args.push("--session", process.env.PI_PEER_SESSION);
+const isValidModelToken = (v) =>
+  typeof v === "string" && v.length > 0 && v.length <= 256 && !/[\x00-\x1f\x7f\s]/.test(v) && !v.startsWith("-");
+if (Boolean(process.env.PI_PEER_PROVIDER) !== Boolean(process.env.PI_PEER_MODEL)) {
+  process.stderr.write("[entrypoint] PI_PEER_PROVIDER and PI_PEER_MODEL must be set together\n");
+  process.exit(2);
+}
+if (process.env.PI_PEER_PROVIDER) {
+  if (!isValidModelToken(process.env.PI_PEER_PROVIDER)) {
+    process.stderr.write("[entrypoint] invalid PI_PEER_PROVIDER\n");
+    process.exit(2);
+  }
+  args.push("--provider", process.env.PI_PEER_PROVIDER);
+}
+if (process.env.PI_PEER_MODEL) {
+  if (!isValidModelToken(process.env.PI_PEER_MODEL)) {
+    process.stderr.write("[entrypoint] invalid PI_PEER_MODEL\n");
+    process.exit(2);
+  }
+  args.push("--model", process.env.PI_PEER_MODEL);
+}
 
 function parseReapGraceMs(raw) {
   const trimmed = String(raw || "").trim();

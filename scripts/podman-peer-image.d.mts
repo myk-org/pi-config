@@ -87,7 +87,14 @@ export declare function isAllowedGlobalPiContainerMountPath(containerPath: unkno
 export declare const BUNDLED_CONTAINER_PACKAGES: Set<string>;
 export declare const MAX_COPY_DEPTH: number;
 export declare const VALID_PEER_CONTAINER_RE: RegExp;
+export declare function isValidPeerModelToken(value: unknown): value is string;
 export declare const DEFAULT_PASSTHROUGH_ENV_KEYS: string[];
+export declare const PROVIDER_ENV_PASSTHROUGH_MAP: Record<string, string[]>;
+export declare function resolveProviderPassthroughEnvKeys(
+  provider: string | null | undefined,
+  hostModelsJsonPath?: string | null,
+  modelId?: string | null,
+): string[];
 
 export interface BuildPaths {
   lockPath: string;
@@ -139,6 +146,8 @@ export interface PodmanRunArgsOptions {
   project: string;
   purpose?: string;
   session?: string;
+  provider?: string;
+  model?: string;
   parentSessionId?: string;
   pidashHost?: string;
   pidiffHost?: string;
