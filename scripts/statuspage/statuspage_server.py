@@ -33,6 +33,7 @@ import importlib.util
 import ipaddress
 import json
 import logging
+import math
 import mimetypes
 import os
 import re
@@ -391,10 +392,19 @@ def compute_local_fingerprint(
     return tuple(entries)
 
 
-def regenerate_target(target: RepoTarget, *, use_global_lock: bool = False) -> tuple[int, str, str]:
+def regenerate_target(
+    target: RepoTarget,
+    *,
+    use_global_lock: bool = False,
+    blocking: bool = True,
+    stop_event: threading.Event | None = None,
+) -> tuple[int, str, str]:
     """Run ``statuspage.py`` for ``target``, serialized behind its lock."""
     lock = _GENERATE_LOCK if use_global_lock else target.lock
-    with lock:
+    if not lock.acquire(blocking=blocking):
+        log.info("regenerate_target_skipped_busy slug=%s", target.slug)
+        return 0, "skipped (refresh already in progress)", ""
+    try:
         cmd = [
             sys.executable,
             str(SCRIPT),
@@ -409,22 +419,66 @@ def regenerate_target(target: RepoTarget, *, use_global_lock: bool = False) -> t
             cmd.append("--skip-qodo")
 
         digest = ""
+        stdout_raw = ""
+        stderr_raw = ""
         try:
-            proc = subprocess.run(
-                cmd,
-                capture_output=True,
-                text=True,
-                timeout=GENERATE_TIMEOUT_SECONDS,
-                check=False,
-            )
-            stdout_text = (proc.stdout or "").strip()
-            lines = stdout_text.splitlines()
-            if proc.returncode == 0:
-                detail = lines[0] if lines else ""
-                digest = stdout_text
+            if stop_event is None:
+                proc = subprocess.run(
+                    cmd,
+                    capture_output=True,
+                    text=True,
+                    timeout=GENERATE_TIMEOUT_SECONDS,
+                    check=False,
+                )
+                stdout_raw = proc.stdout or ""
+                stderr_raw = proc.stderr or ""
+                code = proc.returncode
             else:
-                detail = (proc.stderr or proc.stdout or "").strip()[-2000:]
-            code = proc.returncode
+                popen = subprocess.Popen(
+                    cmd,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                )
+                deadline = time.monotonic() + GENERATE_TIMEOUT_SECONDS
+                cancelled = False
+                timed_out = False
+                while True:
+                    if stop_event.is_set():
+                        cancelled = True
+                        break
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        timed_out = True
+                        break
+                    try:
+                        stdout_raw, stderr_raw = popen.communicate(timeout=min(0.2, remaining))
+                        break
+                    except subprocess.TimeoutExpired:
+                        continue
+                if cancelled or timed_out:
+                    try:
+                        popen.terminate()
+                        stdout_raw, stderr_raw = popen.communicate(timeout=2.0)
+                    except subprocess.TimeoutExpired:
+                        popen.kill()
+                        stdout_raw, stderr_raw = popen.communicate()
+                    except OSError:
+                        pass
+                    code = 1
+                    detail = "refresh cancelled on shutdown" if cancelled else "generator timed out"
+                else:
+                    code = popen.returncode if popen.returncode is not None else 1
+                    detail = ""
+
+            if not (stop_event is not None and code == 1 and detail):
+                stdout_text = stdout_raw.strip()
+                lines = stdout_text.splitlines()
+                if code == 0:
+                    detail = lines[0] if lines else ""
+                    digest = stdout_text
+                else:
+                    detail = (stderr_raw or stdout_raw).strip()[-2000:]
         except (OSError, subprocess.SubprocessError) as exc:
             code = 1
             detail = f"generator error: {exc}"
@@ -432,6 +486,8 @@ def regenerate_target(target: RepoTarget, *, use_global_lock: bool = False) -> t
         finished_at = datetime.now(UTC).isoformat(timespec="seconds")
         target.set_last_refresh(at=finished_at, ok=(code == 0), detail=detail, digest=digest)
         return code, detail, finished_at
+    finally:
+        lock.release()
 
 
 def _parse_bind_address(raw: str | None) -> str | None:
@@ -766,10 +822,16 @@ def _strip_jsonc_comments(raw: str) -> str:
 
 
 def _parse_refresh_interval_value(raw: Any) -> int | None:
-    if isinstance(raw, bool) or not isinstance(raw, int):
+    if isinstance(raw, bool):
         return None
-    if 0 <= raw <= MAX_REFRESH_INTERVAL_MINUTES:
-        return raw
+    if isinstance(raw, int):
+        val = raw
+    elif isinstance(raw, float) and math.isfinite(raw) and raw.is_integer():
+        val = int(raw)
+    else:
+        return None
+    if 0 <= val <= MAX_REFRESH_INTERVAL_MINUTES:
+        return val
     return None
 
 
@@ -869,9 +931,13 @@ class AutoRefreshManager:
         if fixed_interval_minutes is not None:
             interval = fixed_interval_minutes
         else:
-            self._last_stat = _stat_settings_files(self._settings_candidates)
+            initial_stat = _stat_settings_files(self._settings_candidates)
             ok, val = _read_refresh_interval_from_settings(self._settings_candidates)
-            interval = val if (ok and val is not None) else DEFAULT_REFRESH_INTERVAL_MINUTES
+            if ok and val is not None:
+                self._last_stat = initial_stat
+                interval = val
+            else:
+                interval = DEFAULT_REFRESH_INTERVAL_MINUTES
 
         now_mono = time.monotonic()
         self._interval_minutes: int = interval
@@ -897,7 +963,12 @@ class AutoRefreshManager:
                 "last_run_at": self._last_run_at,
                 "next_run_at": self._next_run_at,
                 "last_error": self._last_error,
+                "version": self._version,
             }
+
+    def is_enabled(self) -> bool:
+        with self._lock:
+            return self._interval_minutes > 0
 
     def get_version(self) -> int:
         with self._lock:
@@ -910,10 +981,10 @@ class AutoRefreshManager:
         current_stat = _stat_settings_files(self._settings_candidates)
         if current_stat == self._last_stat:
             return False
-        self._last_stat = current_stat
         ok, new_interval = _read_refresh_interval_from_settings(self._settings_candidates)
         if not ok or new_interval is None:
             return False
+        self._last_stat = current_stat
         return self.apply_interval(new_interval)
 
     def apply_interval(self, new_interval: int) -> bool:
@@ -968,7 +1039,7 @@ class AutoRefreshManager:
         targets: list[RepoTarget] = []
         log.info("auto_refresh_cycle_start interval_minutes=%d", interval_snapshot)
         try:
-            if not server.stop_event.is_set():
+            if not server.stop_event.is_set() and self.is_enabled():
                 try:
                     usage_mod = _load_usage_db_mod()
                     usage_mod.sync_usage_db(
@@ -978,26 +1049,35 @@ class AutoRefreshManager:
                     )
                 except Exception as exc:
                     log.warning("auto_refresh_usage_db_failed error=%s", exc)
-                    errors.append(f"usage_db: {exc}")
+                    errors.append("usage_db sync failed (see statuspage-server.log)")
 
+            self.poll_settings()
             targets = server.snapshot_targets()
             single_repo = not server.multi_repo
             for target in targets:
                 if server.stop_event.is_set():
                     break
-                lock = _GENERATE_LOCK if single_repo else target.lock
-                if lock.locked():
-                    log.info("auto_refresh_skipped_busy slug=%s", target.slug)
+                self.poll_settings()
+                if not self.is_enabled():
+                    log.info("auto_refresh_cycle_aborted_disabled")
+                    break
+                if server.get_target(target.slug) is not target:
+                    log.info("auto_refresh_skipped_removed slug=%s", target.slug)
                     continue
                 try:
-                    code, detail, _finished_at = regenerate_target(target, use_global_lock=single_repo)
-                    if code != 0:
+                    code, detail, _finished_at = regenerate_target(
+                        target,
+                        use_global_lock=single_repo,
+                        blocking=False,
+                        stop_event=server.stop_event,
+                    )
+                    if code != 0 and not server.stop_event.is_set():
                         snippet = (detail or f"exit {code}").splitlines()[0][:200]
                         log.warning("auto_refresh_repo_failed slug=%s code=%d detail=%s", target.slug, code, snippet)
-                        errors.append(f"{target.slug}: {snippet}")
+                        errors.append(f"{target.slug}: refresh failed (exit {code})")
                 except Exception as exc:
                     log.warning("auto_refresh_repo_exception slug=%s error=%s", target.slug, exc)
-                    errors.append(f"{target.slug}: {exc}")
+                    errors.append(f"{target.slug}: refresh failed")
         finally:
             finished_mono = time.monotonic()
             finished_at = datetime.now(UTC).isoformat(timespec="seconds")
@@ -1626,7 +1706,7 @@ class StatusPageHandler(BaseHTTPRequestHandler):
                 threading.Thread(
                     target=regenerate_target,
                     args=(target,),
-                    kwargs={"use_global_lock": False},
+                    kwargs={"use_global_lock": not self.server.multi_repo, "stop_event": self.server.stop_event},
                     daemon=True,
                 ).start()
             port = self.server.server_port
@@ -2028,6 +2108,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     auto_refresh_thread.start()
 
+    watcher: threading.Thread | None = None
     if not args.no_watch:
         watch_interval = max(0.2, float(args.watch_interval))
         debounce = max(0.0, float(args.debounce))
@@ -2074,6 +2155,9 @@ def main(argv: list[str] | None = None) -> int:
         pass
     finally:
         stop_event.set()
+        auto_refresh_thread.join(timeout=5.0)
+        if watcher is not None:
+            watcher.join(timeout=2.0)
         if lockfile_path is not None:
             remove_lockfile(lockfile_path)
         server.server_close()

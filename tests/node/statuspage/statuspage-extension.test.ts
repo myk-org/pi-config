@@ -786,6 +786,7 @@ describe("extensions/statuspage", () => {
                   last_run_at: "",
                   next_run_at: "2026-12-14T12:10:00+00:00",
                   last_error: "",
+                  version: 1,
                 },
               }),
             };
@@ -814,11 +815,26 @@ describe("extensions/statuspage", () => {
         last_run_at: "2026-12-14T12:05:00+00:00",
         next_run_at: "",
         last_error: "",
+        version: 2,
       }),
     });
     assert.equal(chip.textContent, "Auto: off");
     assert.equal(chip.getAttribute("data-auto-refresh-enabled"), "0");
     assert.match(chip.title, /disabled/);
+
+    // Stale lower-version payload must not overwrite newer SSE state
+    pushSse({
+      data: JSON.stringify({
+        enabled: true,
+        interval_minutes: 10,
+        running: false,
+        last_run_at: "",
+        next_run_at: "2026-12-14T12:10:00+00:00",
+        last_error: "",
+        version: 1,
+      }),
+    });
+    assert.equal(chip.textContent, "Auto: off");
 
     pushSse({
       data: JSON.stringify({
@@ -828,10 +844,130 @@ describe("extensions/statuspage", () => {
         last_run_at: "2026-12-14T12:05:00+00:00",
         next_run_at: "",
         last_error: "",
+        version: 3,
       }),
     });
     assert.equal(chip.textContent, "Auto: 5m…");
     assert.match(chip.title, /running now/);
+    dom.window.close();
+  });
+
+  it("refreshes Usage tab after the daemon completes its first auto-refresh tick", async () => {
+    const _require = createRequire(import.meta.url);
+    const { JSDOM } = _require("jsdom") as {
+      JSDOM: new (
+        html: string,
+        options?: { url?: string; runScripts?: string; beforeParse?: (window: Record<string, unknown>) => void },
+      ) => { window: any };
+    };
+    const htmlPath = path.resolve(import.meta.dirname, "../../../scripts/statuspage/statuspage.html");
+    const initialData = {
+      generated_at: "2026-12-14T12:00:00Z",
+      repo: "acme/demo",
+      prs: [],
+      no_pr: [],
+      scratch: [],
+      merged: [],
+      coms_peers: [],
+      running_agents: [],
+      open_issues: [],
+      stage: null,
+      attention: [],
+      summary: { open: 0, qodo_approved: 0, failing_check: 0, ready_for_user: 0 },
+    };
+    const html = fs
+      .readFileSync(htmlPath, "utf8")
+      .replace("__TITLE__", "acme/demo — PR status")
+      .replace("__FAVICON__", "")
+      .replace("__SHARED_THEME_CSS__", "")
+      .replace("__HEADING__", "acme/demo PR status")
+      .replace("__META__", "")
+      .replace("__DATA__", JSON.stringify(initialData).replace(/<\//g, "<\\/"))
+      .replace("__PODMAN_BUILD__", "")
+      .replace("__STAGE__", "")
+      .replace("__ATTENTION__", "")
+      .replace("__CARDS__", "")
+      .replace("__NO_PR__", "")
+      .replace("__RUNNING_AGENTS__", "")
+      .replace("__COMS_PEERS__", "")
+      .replace("__OPEN_ISSUES__", "")
+      .replace("__MERGED__", "");
+
+    let onAutoRefresh: ((ev: { data: string }) => void) | null = null;
+    let usageFetches = 0;
+    const dom = new JSDOM(html, {
+      url: "http://127.0.0.1:47145/?view=usage",
+      runScripts: "dangerously",
+      beforeParse(window: Record<string, unknown>) {
+        window.EventSource = class MockEventSource {
+          readyState = 1;
+          addEventListener(type: string, fn: (ev: { data: string }) => void) {
+            if (type === "auto_refresh") onAutoRefresh = fn;
+          }
+          close() {}
+        };
+        (window.EventSource as any).CLOSED = 2;
+        window.setInterval = () => 0;
+        window.fetch = async (rawUrl: string) => {
+          const clean = String(rawUrl).split("?")[0];
+          if (clean === "/api/usage") {
+            usageFetches++;
+            return {
+              ok: true,
+              status: 200,
+              json: async () => ({
+                totals: { input: 0, output: 0, cache_read: 0, cache_write: 0, total_tokens: 0, cost_usd: 0, messages: 0, sessions: 0 },
+                models: [],
+                kinds: [],
+                projects: [],
+                active_days: [],
+              }),
+            };
+          }
+          if (clean === "/repos.json") {
+            return {
+              ok: true,
+              status: 200,
+              json: async () => ({
+                multi: false,
+                hub: false,
+                repos: [],
+                auto_refresh: {
+                  enabled: true,
+                  interval_minutes: 10,
+                  running: false,
+                  last_run_at: "",
+                  next_run_at: "2026-12-14T12:10:00+00:00",
+                  last_error: "",
+                  version: 0,
+                },
+              }),
+            };
+          }
+          return { ok: false, status: 404, json: async () => ({}) };
+        };
+      },
+    });
+
+    await new Promise((r) => setTimeout(r, 40));
+    const beforeTick = usageFetches;
+    assert.ok(beforeTick >= 1);
+
+    const pushSse = onAutoRefresh as ((ev: { data: string }) => void) | null;
+    assert.ok(pushSse);
+    pushSse({
+      data: JSON.stringify({
+        enabled: true,
+        interval_minutes: 10,
+        running: false,
+        last_run_at: "2026-12-14T12:10:00+00:00",
+        next_run_at: "2026-12-14T12:20:00+00:00",
+        last_error: "",
+        version: 1,
+      }),
+    });
+    await new Promise((r) => setTimeout(r, 40));
+    assert.equal(usageFetches, beforeTick + 1);
     dom.window.close();
   });
 });

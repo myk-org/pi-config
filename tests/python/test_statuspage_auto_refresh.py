@@ -50,8 +50,7 @@ def _make_target(base: Path, name: str) -> Any:
 def _write_settings(settings_dir: Path, payload: dict[str, Any], filename: str = "pi-config-settings.json") -> Path:
     settings_dir.mkdir(parents=True, exist_ok=True)
     path = settings_dir / filename
-    raw = json.dumps(payload) + "\n"
-    path.write_text(raw, encoding="utf-8")
+    path.write_text(json.dumps(payload) + "\n", encoding="utf-8")
     # Bump mtime_ns deterministically so rapid writes within the same filesystem tick still change stat.
     st = path.stat()
     os.utime(path, ns=(st.st_atime_ns, st.st_mtime_ns + 1_000_000))
@@ -92,18 +91,147 @@ def _start_server(
     return server, stop_event, thread, port
 
 
-def test_auto_refresh_periodic_tick_syncs_usage_db_and_regenerates_targets(
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        (0, 0),
+        (0.0, 0),
+        (0e0, 0),
+        (10, 10),
+        (10.0, 10),
+        (1440, 1440),
+        (-1, None),
+        (1441, None),
+        (1.5, None),
+        (float("inf"), None),
+        (float("nan"), None),
+        (True, None),
+        (False, None),
+        ("10", None),
+        (None, None),
+    ],
+)
+def test_parse_refresh_interval_value(raw: Any, expected: int | None) -> None:
+    """Validates integer and whole-number JSON float refresh intervals."""
+    assert sp_srv._parse_refresh_interval_value(raw) == expected
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        ("0", 0),
+        (" 15 ", 15),
+        ("1440", 1440),
+        ("-1", None),
+        ("1441", None),
+        ("1.5", None),
+        ("abc", None),
+        ("", None),
+        (None, None),
+    ],
+)
+def test_parse_refresh_interval_env(raw: str | None, expected: int | None) -> None:
+    """Validates PI_STATUSPAGE_REFRESH_INTERVAL_MINUTES environment parsing."""
+    assert sp_srv._parse_refresh_interval_env(raw) == expected
+
+
+@pytest.mark.parametrize("bad_value", ["-1", "1441"])
+def test_main_rejects_out_of_range_cli_refresh_interval(bad_value: str) -> None:
+    """CLI --refresh-interval-minutes rejects values outside 0..1440 with exit code 2."""
+    rc = sp_srv.main(["--refresh-interval-minutes", bad_value, "--no-watch", "--no-lockfile"])
+    assert rc == 2
+
+
+def test_main_cli_refresh_interval_sets_fixed_override(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Periodic tick runs usage_db.sync_usage_db and regenerate_target for every registered repo."""
-    t1 = _make_target(tmp_path, "repo-a")
-    t2 = _make_target(tmp_path, "repo-b")
+    """CLI --refresh-interval-minutes constructs a fixed-interval AutoRefreshManager."""
+    repo = _make_git_repo(tmp_path, "cli-repo")
+    captured: list[Any] = []
+
+    class FakeServer:
+        server_port = 47199
+
+        def __init__(self, _addr: Any, _handler: Any, **kwargs: Any) -> None:
+            captured.append(kwargs["auto_refresh"])
+            self.auto_refresh = kwargs["auto_refresh"]
+            self.stop_event = kwargs["stop_event"]
+
+        def snapshot_targets(self) -> list[Any]:
+            return []
+
+        def serve_forever(self) -> None:
+            self.stop_event.set()
+
+        def server_close(self) -> None:
+            pass
+
+    monkeypatch.setattr(sp_srv, "StatusPageHTTPServer", FakeServer)
+    monkeypatch.delenv("PI_STATUSPAGE_REFRESH_INTERVAL_MINUTES", raising=False)
+    rc = sp_srv.main(["--repo-dir", str(repo), "--refresh-interval-minutes", "7", "--no-watch", "--no-lockfile"])
+    assert rc == 0
+    assert len(captured) == 1
+    assert captured[0]._fixed_interval == 7
+    assert captured[0].snapshot()["interval_minutes"] == 7
+
+
+def test_main_env_refresh_interval_sets_fixed_override(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """PI_STATUSPAGE_REFRESH_INTERVAL_MINUTES env var configures a fixed interval in main()."""
+    repo = _make_git_repo(tmp_path, "env-repo")
+    captured: list[Any] = []
+
+    class FakeServer:
+        server_port = 47198
+
+        def __init__(self, _addr: Any, _handler: Any, **kwargs: Any) -> None:
+            captured.append(kwargs["auto_refresh"])
+            self.auto_refresh = kwargs["auto_refresh"]
+            self.stop_event = kwargs["stop_event"]
+
+        def snapshot_targets(self) -> list[Any]:
+            return []
+
+        def serve_forever(self) -> None:
+            self.stop_event.set()
+
+        def server_close(self) -> None:
+            pass
+
+    monkeypatch.setattr(sp_srv, "StatusPageHTTPServer", FakeServer)
+    monkeypatch.setenv("PI_STATUSPAGE_REFRESH_INTERVAL_MINUTES", "4")
+    rc = sp_srv.main(["--repo-dir", str(repo), "--no-watch", "--no-lockfile"])
+    assert rc == 0
+    assert len(captured) == 1
+    assert captured[0]._fixed_interval == 4
+    assert captured[0].snapshot()["interval_minutes"] == 4
+
+
+def test_auto_refresh_json_float_zero_disables_refresh(tmp_path: Path) -> None:
+    """A global settings file written with JSON 0.0 disables auto-refresh instead of falling back to 10."""
+    settings_dir = tmp_path / "home_pi"
+    settings_dir.mkdir(parents=True, exist_ok=True)
+    (settings_dir / "pi-config-settings.json").write_text(
+        '{"statuspage_refresh_interval_minutes": 0.0}\n',
+        encoding="utf-8",
+    )
+    ar = sp_srv.AutoRefreshManager(settings_dir=settings_dir, poll_seconds=0.02)
+    assert ar.snapshot()["enabled"] is False
+    assert ar.snapshot()["interval_minutes"] == 0
+
+
+def test_auto_refresh_periodic_tick_syncs_usage_db(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Periodic tick invokes usage_db.sync_usage_db with server usage paths."""
     settings_dir = tmp_path / "home_pi"
     _write_settings(settings_dir, {"statuspage_refresh_interval_minutes": 1})
 
     usage_calls: list[dict[str, Any]] = []
-    regen_calls: list[str] = []
 
     class FakeUsageMod:
         @staticmethod
@@ -113,6 +241,40 @@ def test_auto_refresh_periodic_tick_syncs_usage_db_and_regenerates_targets(
 
     monkeypatch.setattr(sp_srv, "_load_usage_db_mod", lambda: FakeUsageMod)
 
+    ar = sp_srv.AutoRefreshManager(settings_dir=settings_dir, poll_seconds=0.02, unit_seconds=0.05)
+    server, stop_event, srv_thread, _port = _start_server(tmp_path, [], auto_refresh=ar)
+    loop_thread = threading.Thread(target=sp_srv.auto_refresh_loop, args=(server,), daemon=True)
+    loop_thread.start()
+    try:
+        assert _wait_until(lambda: len(usage_calls) >= 1)
+        assert usage_calls[0]["db_path"] == tmp_path / "usage.db"
+        assert usage_calls[0]["sessions_dir"] == tmp_path / "sessions"
+    finally:
+        stop_event.set()
+        loop_thread.join(timeout=2.0)
+        server.shutdown()
+        server.server_close()
+        srv_thread.join(timeout=2.0)
+
+
+def test_auto_refresh_periodic_tick_regenerates_all_targets(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Periodic tick regenerates every registered repository target."""
+    t1 = _make_target(tmp_path, "repo-a")
+    t2 = _make_target(tmp_path, "repo-b")
+    settings_dir = tmp_path / "home_pi"
+    _write_settings(settings_dir, {"statuspage_refresh_interval_minutes": 1})
+
+    class FakeUsageMod:
+        @staticmethod
+        def sync_usage_db(**_kwargs: Any) -> dict[str, Any]:
+            return {}
+
+    monkeypatch.setattr(sp_srv, "_load_usage_db_mod", lambda: FakeUsageMod)
+    regen_calls: list[str] = []
+
     def fake_regen(target: Any, **_kwargs: Any) -> tuple[int, str, str]:
         regen_calls.append(target.slug)
         return 0, "ok", "2026-12-14T12:00:00+00:00"
@@ -120,27 +282,82 @@ def test_auto_refresh_periodic_tick_syncs_usage_db_and_regenerates_targets(
     monkeypatch.setattr(sp_srv, "regenerate_target", fake_regen)
 
     ar = sp_srv.AutoRefreshManager(settings_dir=settings_dir, poll_seconds=0.02, unit_seconds=0.05)
-    server, stop_event, srv_thread, port = _start_server(tmp_path, [t1, t2], auto_refresh=ar)
+    server, stop_event, srv_thread, _port = _start_server(tmp_path, [t1, t2], auto_refresh=ar)
     loop_thread = threading.Thread(target=sp_srv.auto_refresh_loop, args=(server,), daemon=True)
     loop_thread.start()
     try:
-        assert _wait_until(lambda: len(usage_calls) >= 1 and set(regen_calls) >= {"repo-a", "repo-b"})
-        conn = HTTPConnection("127.0.0.1", port, timeout=2.0)
-        conn.request("GET", "/api/health")
-        health = json.loads(conn.getresponse().read().decode("utf-8"))
-        conn.request("GET", "/repos.json")
-        repos_body = json.loads(conn.getresponse().read().decode("utf-8"))
-        conn.close()
-
-        for payload in (health["auto_refresh"], repos_body["auto_refresh"]):
-            assert payload["enabled"] is True
-            assert payload["interval_minutes"] == 1
-            assert payload["last_run_at"] != ""
-            assert payload["next_run_at"] != ""
-            assert payload["last_error"] == ""
+        assert _wait_until(lambda: set(regen_calls) >= {"repo-a", "repo-b"})
     finally:
         stop_event.set()
         loop_thread.join(timeout=2.0)
+        server.shutdown()
+        server.server_close()
+        srv_thread.join(timeout=2.0)
+
+
+def test_auto_refresh_health_endpoint_reports_metadata(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """GET /api/health returns structured auto_refresh metadata after a cycle."""
+    settings_dir = tmp_path / "home_pi"
+    _write_settings(settings_dir, {"statuspage_refresh_interval_minutes": 5})
+
+    class FakeUsageMod:
+        @staticmethod
+        def sync_usage_db(**_kwargs: Any) -> dict[str, Any]:
+            return {}
+
+    monkeypatch.setattr(sp_srv, "_load_usage_db_mod", lambda: FakeUsageMod)
+    ar = sp_srv.AutoRefreshManager(settings_dir=settings_dir, poll_seconds=0.02, unit_seconds=60.0)
+    server, stop_event, srv_thread, port = _start_server(tmp_path, [], auto_refresh=ar)
+    try:
+        ar.run_cycle(server)
+        conn = HTTPConnection("127.0.0.1", port, timeout=2.0)
+        conn.request("GET", "/api/health")
+        health = json.loads(conn.getresponse().read().decode("utf-8"))
+        conn.close()
+        meta = health["auto_refresh"]
+        assert meta["enabled"] is True
+        assert meta["interval_minutes"] == 5
+        assert meta["running"] is False
+        assert meta["last_run_at"] != ""
+        assert meta["next_run_at"] != ""
+        assert meta["last_error"] == ""
+    finally:
+        stop_event.set()
+        server.shutdown()
+        server.server_close()
+        srv_thread.join(timeout=2.0)
+
+
+def test_auto_refresh_repos_endpoint_reports_metadata(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """GET /repos.json returns structured auto_refresh metadata."""
+    settings_dir = tmp_path / "home_pi"
+    _write_settings(settings_dir, {"statuspage_refresh_interval_minutes": 8})
+
+    class FakeUsageMod:
+        @staticmethod
+        def sync_usage_db(**_kwargs: Any) -> dict[str, Any]:
+            return {}
+
+    monkeypatch.setattr(sp_srv, "_load_usage_db_mod", lambda: FakeUsageMod)
+    ar = sp_srv.AutoRefreshManager(settings_dir=settings_dir, poll_seconds=0.02, unit_seconds=60.0)
+    server, stop_event, srv_thread, port = _start_server(tmp_path, [], auto_refresh=ar)
+    try:
+        conn = HTTPConnection("127.0.0.1", port, timeout=2.0)
+        conn.request("GET", "/repos.json")
+        repos_body = json.loads(conn.getresponse().read().decode("utf-8"))
+        conn.close()
+        meta = repos_body["auto_refresh"]
+        assert meta["enabled"] is True
+        assert meta["interval_minutes"] == 8
+        assert isinstance(meta["version"], int)
+    finally:
+        stop_event.set()
         server.shutdown()
         server.server_close()
         srv_thread.join(timeout=2.0)
@@ -183,52 +400,71 @@ def test_auto_refresh_zero_disables_ticks(
         srv_thread.join(timeout=2.0)
 
 
-def test_auto_refresh_stat_poll_zero_reads_when_unchanged(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """poll_settings() stats files and performs zero reads when stat signature is unchanged."""
+def test_auto_refresh_poll_settings_detects_change(tmp_path: Path) -> None:
+    """poll_settings() returns False when settings file is unchanged and reloads when modified."""
     settings_dir = tmp_path / "home_pi"
     _write_settings(settings_dir, {"statuspage_refresh_interval_minutes": 10})
     ar = sp_srv.AutoRefreshManager(settings_dir=settings_dir, poll_seconds=0.02, unit_seconds=60.0)
 
-    read_calls = 0
-    real_reader = sp_srv._read_refresh_interval_from_settings
-
-    def spy_reader(candidates: Any) -> Any:
-        nonlocal read_calls
-        read_calls += 1
-        return real_reader(candidates)
-
-    monkeypatch.setattr(sp_srv, "_read_refresh_interval_from_settings", spy_reader)
-
     assert ar.poll_settings() is False
-    assert ar.poll_settings() is False
-    assert read_calls == 0
+    assert ar.snapshot()["interval_minutes"] == 10
 
     _write_settings(settings_dir, {"statuspage_refresh_interval_minutes": 5})
     assert ar.poll_settings() is True
-    assert read_calls == 1
     assert ar.snapshot()["interval_minutes"] == 5
+    assert ar.poll_settings() is False
 
 
-def test_auto_refresh_hot_reload_disable_10_to_0(
+def test_auto_refresh_poll_settings_retries_after_transient_read_failure(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Zero-restart hot-reload disables immediately on 10 -> 0."""
-    t1 = _make_target(tmp_path, "repo-a")
+    """A transient open/read error does not cache _last_stat, so the next poll succeeds without another edit."""
     settings_dir = tmp_path / "home_pi"
     _write_settings(settings_dir, {"statuspage_refresh_interval_minutes": 10})
+    ar = sp_srv.AutoRefreshManager(settings_dir=settings_dir, poll_seconds=0.02, unit_seconds=60.0)
+
+    _write_settings(settings_dir, {"statuspage_refresh_interval_minutes": 3})
+
+    real_open = Path.open
+    fail_once = {"remaining": 1}
+
+    def flaky_open(self: Path, *args: Any, **kwargs: Any) -> Any:
+        if self.name == "pi-config-settings.json" and fail_once["remaining"] > 0:
+            fail_once["remaining"] -= 1
+            raise OSError("transient read error")
+        return real_open(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", flaky_open)
+
+    assert ar.poll_settings() is False
+    assert ar.snapshot()["interval_minutes"] == 10
+
+    # Without modifying the file again, the next poll retries and loads 3.
+    assert ar.poll_settings() is True
+    assert ar.snapshot()["interval_minutes"] == 3
+
+
+def test_auto_refresh_hot_reload_disable_cancels_scheduled_tick(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Hot-reloading to 0 cancels a pending scheduled tick past its original due time."""
+    t1 = _make_target(tmp_path, "repo-a")
+    settings_dir = tmp_path / "home_pi"
+    _write_settings(settings_dir, {"statuspage_refresh_interval_minutes": 2})
 
     regen_count = 0
-    monkeypatch.setattr(
-        sp_srv,
-        "regenerate_target",
-        lambda _t, **_: (0, "ok", "2026-12-14T12:00:00+00:00"),
-    )
 
-    ar = sp_srv.AutoRefreshManager(settings_dir=settings_dir, poll_seconds=0.02, unit_seconds=0.1)
+    def fake_regen(_target: Any, **_kwargs: Any) -> tuple[int, str, str]:
+        nonlocal regen_count
+        regen_count += 1
+        return 0, "ok", "2026-12-14T12:00:00+00:00"
+
+    monkeypatch.setattr(sp_srv, "regenerate_target", fake_regen)
+
+    # Original due time is 2 * 0.06s = 0.12s; disable immediately and wait 0.22s past it.
+    ar = sp_srv.AutoRefreshManager(settings_dir=settings_dir, poll_seconds=0.015, unit_seconds=0.06)
     server, stop_event, srv_thread, _port = _start_server(tmp_path, [t1], auto_refresh=ar)
     loop_thread = threading.Thread(target=sp_srv.auto_refresh_loop, args=(server,), daemon=True)
     loop_thread.start()
@@ -236,6 +472,7 @@ def test_auto_refresh_hot_reload_disable_10_to_0(
         _write_settings(settings_dir, {"statuspage_refresh_interval_minutes": 0})
         assert _wait_until(lambda: ar.snapshot()["enabled"] is False and ar.snapshot()["interval_minutes"] == 0)
         assert ar.snapshot()["next_run_at"] == ""
+        time.sleep(0.22)
         assert regen_count == 0
     finally:
         stop_event.set()
@@ -315,7 +552,7 @@ def test_auto_refresh_hot_reload_shortened_overdue_runs_immediately(
     loop_thread.start()
     try:
         time.sleep(0.15)
-        assert regen_count == 0  # still waiting under 10 units (1.0s)
+        assert regen_count == 0
         _write_settings(settings_dir, {"statuspage_refresh_interval_minutes": 1})
         assert _wait_until(lambda: regen_count >= 1, timeout=1.0)
     finally:
@@ -326,11 +563,88 @@ def test_auto_refresh_hot_reload_shortened_overdue_runs_immediately(
         srv_thread.join(timeout=2.0)
 
 
-def test_auto_refresh_single_flight_no_overlap_with_manual_refresh(
+def test_auto_refresh_disable_mid_cycle_aborts_remaining_targets(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Auto-refresh skips a target locked by manual refresh without stalling sibling repos."""
+    """Setting interval to 0 while target A refreshes prevents starting target B."""
+    t1 = _make_target(tmp_path, "repo-a")
+    t2 = _make_target(tmp_path, "repo-b")
+    settings_dir = tmp_path / "home_pi"
+    _write_settings(settings_dir, {"statuspage_refresh_interval_minutes": 10})
+
+    class FakeUsageMod:
+        @staticmethod
+        def sync_usage_db(**_kwargs: Any) -> dict[str, Any]:
+            return {}
+
+    monkeypatch.setattr(sp_srv, "_load_usage_db_mod", lambda: FakeUsageMod)
+    seen: list[str] = []
+
+    def fake_regen(target: Any, **_kwargs: Any) -> tuple[int, str, str]:
+        seen.append(target.slug)
+        if target.slug == "repo-a":
+            _write_settings(settings_dir, {"statuspage_refresh_interval_minutes": 0})
+        return 0, "ok", "2026-12-14T12:00:00+00:00"
+
+    monkeypatch.setattr(sp_srv, "regenerate_target", fake_regen)
+
+    ar = sp_srv.AutoRefreshManager(settings_dir=settings_dir, poll_seconds=0.02, unit_seconds=60.0)
+    server, stop_event, srv_thread, _port = _start_server(tmp_path, [t1, t2], auto_refresh=ar)
+    try:
+        ar.run_cycle(server)
+        assert seen == ["repo-a"]
+        assert ar.snapshot()["enabled"] is False
+    finally:
+        stop_event.set()
+        server.shutdown()
+        server.server_close()
+        srv_thread.join(timeout=2.0)
+
+
+def test_auto_refresh_skips_target_removed_mid_cycle(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Unregistering repo-b while repo-a refreshes prevents repo-b from regenerating."""
+    t1 = _make_target(tmp_path, "repo-a")
+    t2 = _make_target(tmp_path, "repo-b")
+    settings_dir = tmp_path / "home_pi"
+    _write_settings(settings_dir, {"statuspage_refresh_interval_minutes": 10})
+
+    class FakeUsageMod:
+        @staticmethod
+        def sync_usage_db(**_kwargs: Any) -> dict[str, Any]:
+            return {}
+
+    monkeypatch.setattr(sp_srv, "_load_usage_db_mod", lambda: FakeUsageMod)
+    seen: list[str] = []
+
+    ar = sp_srv.AutoRefreshManager(settings_dir=settings_dir, poll_seconds=0.02, unit_seconds=60.0)
+    server, stop_event, srv_thread, _port = _start_server(tmp_path, [t1, t2], auto_refresh=ar)
+
+    def fake_regen(target: Any, **_kwargs: Any) -> tuple[int, str, str]:
+        seen.append(target.slug)
+        if target.slug == "repo-a":
+            server.unregister_repo("repo-b")
+        return 0, "ok", "2026-12-14T12:00:00+00:00"
+
+    monkeypatch.setattr(sp_srv, "regenerate_target", fake_regen)
+    try:
+        ar.run_cycle(server)
+        assert seen == ["repo-a"]
+    finally:
+        stop_event.set()
+        server.shutdown()
+        server.server_close()
+        srv_thread.join(timeout=2.0)
+
+
+def test_auto_refresh_single_flight_skips_busy_target_without_stalling_siblings(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Non-blocking lock acquisition inside regenerate_target skips a locked repo and refreshes siblings."""
     t_busy = _make_target(tmp_path, "busy-repo")
     t_free = _make_target(tmp_path, "free-repo")
     settings_dir = tmp_path / "home_pi"
@@ -343,26 +657,31 @@ def test_auto_refresh_single_flight_no_overlap_with_manual_refresh(
 
     monkeypatch.setattr(sp_srv, "_load_usage_db_mod", lambda: FakeUsageMod)
 
-    regenerated: list[str] = []
+    invoked_paths: list[str] = []
 
-    def fake_regen(target: Any, **_kwargs: Any) -> tuple[int, str, str]:
-        with target.lock:
-            regenerated.append(target.slug)
-            return 0, "ok", "2026-12-14T12:00:00+00:00"
+    class FakePopen:
+        returncode = 0
 
-    monkeypatch.setattr(sp_srv, "regenerate_target", fake_regen)
+        def __init__(self, cmd: list[str], **_kwargs: Any) -> None:
+            idx = cmd.index("--repo-path")
+            invoked_paths.append(Path(cmd[idx + 1]).name)
+
+        def communicate(self, timeout: float | None = None) -> tuple[str, str]:
+            _ = timeout
+            return "ok\n", ""
+
+    monkeypatch.setattr(sp_srv.subprocess, "Popen", FakePopen)
 
     ar = sp_srv.AutoRefreshManager(settings_dir=settings_dir, poll_seconds=0.02, unit_seconds=60.0)
     server, stop_event, srv_thread, _port = _start_server(tmp_path, [t_busy, t_free], auto_refresh=ar)
     try:
-        # Hold busy-repo's lock as if manual POST /refresh is active
         assert t_busy.lock.acquire(blocking=False)
         try:
             ar.run_cycle(server)
         finally:
             t_busy.lock.release()
 
-        assert regenerated == ["free-repo"]
+        assert invoked_paths == ["free-repo"]
         assert ar.snapshot()["last_error"] == ""
     finally:
         stop_event.set()
@@ -371,12 +690,12 @@ def test_auto_refresh_single_flight_no_overlap_with_manual_refresh(
         srv_thread.join(timeout=2.0)
 
 
-def test_auto_refresh_per_repo_error_isolation(
+def test_auto_refresh_per_repo_error_isolation_sanitizes_public_error(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """A failing repo logs a warning and does not stall sibling repos."""
+    """A failing repo logs details locally, exposes only a sanitized summary, and does not stall siblings."""
     t_bad = _make_target(tmp_path, "bad-repo")
     t_good = _make_target(tmp_path, "good-repo")
     settings_dir = tmp_path / "home_pi"
@@ -394,7 +713,7 @@ def test_auto_refresh_per_repo_error_isolation(
     def fake_regen(target: Any, **_kwargs: Any) -> tuple[int, str, str]:
         seen.append(target.slug)
         if target.slug == "bad-repo":
-            return 1, "gh auth failed", "2026-12-14T12:00:00+00:00"
+            return 1, "fatal: /home/secret/path/private-token failed", "2026-12-14T12:00:00+00:00"
         return 0, "ok", "2026-12-14T12:00:00+00:00"
 
     monkeypatch.setattr(sp_srv, "regenerate_target", fake_regen)
@@ -406,14 +725,57 @@ def test_auto_refresh_per_repo_error_isolation(
             ar.run_cycle(server)
         assert seen == ["bad-repo", "good-repo"]
         snap = ar.snapshot()
-        assert "bad-repo" in snap["last_error"]
-        assert "gh auth failed" in snap["last_error"]
+        assert snap["last_error"] == "bad-repo: refresh failed (exit 1)"
+        assert "/home/secret/path" not in snap["last_error"]
         assert any("auto_refresh_repo_failed" in rec.message for rec in caplog.records)
     finally:
         stop_event.set()
         server.shutdown()
         server.server_close()
         srv_thread.join(timeout=2.0)
+
+
+def test_auto_refresh_shutdown_terminates_inflight_subprocess(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Setting stop_event cancels an in-flight generator subprocess so shutdown does not leave work running."""
+    t1 = _make_target(tmp_path, "slow-repo")
+    stop_event = threading.Event()
+    terminated = threading.Event()
+
+    class HangingPopen:
+        returncode = -15
+
+        def __init__(self, _cmd: list[str], **_kwargs: Any) -> None:
+            pass
+
+        def communicate(self, timeout: float | None = None) -> tuple[str, str]:
+            if not terminated.is_set():
+                raise sp_srv.subprocess.TimeoutExpired(cmd="fake", timeout=timeout or 0.1)
+            return "", ""
+
+        def terminate(self) -> None:
+            terminated.set()
+
+        def kill(self) -> None:
+            terminated.set()
+
+    monkeypatch.setattr(sp_srv.subprocess, "Popen", HangingPopen)
+
+    result: list[tuple[int, str, str]] = []
+    worker = threading.Thread(
+        target=lambda: result.append(sp_srv.regenerate_target(t1, stop_event=stop_event)),
+        daemon=True,
+    )
+    worker.start()
+    time.sleep(0.05)
+    stop_event.set()
+    worker.join(timeout=2.0)
+    assert not worker.is_alive()
+    assert terminated.is_set()
+    assert result and result[0][0] == 1
+    assert "cancelled" in result[0][1]
 
 
 def test_auto_refresh_instant_shutdown_via_stop_event(tmp_path: Path) -> None:
@@ -477,8 +839,38 @@ def test_auto_refresh_corrupt_settings_preserves_previous_interval(tmp_path: Pat
     assert ar.snapshot()["interval_minutes"] == 4
 
 
-def test_auto_refresh_sse_streams_initial_and_hot_reload_events(tmp_path: Path) -> None:
-    """GET /events emits initial auto_refresh event and pushes updates on hot-reload."""
+def test_auto_refresh_sse_emits_initial_snapshot_on_connect(tmp_path: Path) -> None:
+    """GET /events emits the initial auto_refresh snapshot immediately on connect."""
+    settings_dir = tmp_path / "home_pi"
+    _write_settings(settings_dir, {"statuspage_refresh_interval_minutes": 10})
+    ar = sp_srv.AutoRefreshManager(settings_dir=settings_dir, poll_seconds=0.02, unit_seconds=60.0)
+    server, stop_event, srv_thread, port = _start_server(tmp_path, [], auto_refresh=ar)
+    try:
+        conn = HTTPConnection("127.0.0.1", port, timeout=3.0)
+        conn.request("GET", "/events")
+        resp = conn.getresponse()
+        assert resp.status == 200
+
+        initial: dict[str, Any] | None = None
+        deadline = time.monotonic() + 3.0
+        while time.monotonic() < deadline and initial is None:
+            line = resp.readline().decode("utf-8", errors="replace").strip()
+            if line.startswith("data:"):
+                initial = json.loads(line[5:].strip())
+        conn.close()
+
+        assert initial is not None
+        assert initial["interval_minutes"] == 10
+        assert initial["enabled"] is True
+    finally:
+        stop_event.set()
+        server.shutdown()
+        server.server_close()
+        srv_thread.join(timeout=2.0)
+
+
+def test_auto_refresh_sse_pushes_update_after_hot_reload(tmp_path: Path) -> None:
+    """GET /events pushes an updated auto_refresh event when the interval hot-reloads."""
     settings_dir = tmp_path / "home_pi"
     _write_settings(settings_dir, {"statuspage_refresh_interval_minutes": 10})
     ar = sp_srv.AutoRefreshManager(settings_dir=settings_dir, poll_seconds=0.02, unit_seconds=60.0)
@@ -492,26 +884,21 @@ def test_auto_refresh_sse_streams_initial_and_hot_reload_events(tmp_path: Path) 
         assert resp.status == 200
 
         events: list[dict[str, Any]] = []
-        triggered = False
         deadline = time.monotonic() + 3.0
         while time.monotonic() < deadline and len(events) < 2:
             line = resp.readline().decode("utf-8", errors="replace").strip()
-            if line.startswith("data:") and len(events) == 0:
-                events.append(json.loads(line[5:].strip()))
-                if not triggered:
-                    triggered = True
-                    _write_settings(settings_dir, {"statuspage_refresh_interval_minutes": 0})
-            elif line.startswith("data:") and len(events) == 1:
+            if line.startswith("data:"):
                 parsed = json.loads(line[5:].strip())
                 if "interval_minutes" in parsed:
                     events.append(parsed)
+                    if len(events) == 1:
+                        _write_settings(settings_dir, {"statuspage_refresh_interval_minutes": 0})
         conn.close()
 
         assert len(events) == 2
-        assert events[0]["interval_minutes"] == 10
-        assert events[0]["enabled"] is True
         assert events[1]["interval_minutes"] == 0
         assert events[1]["enabled"] is False
+        assert events[1]["version"] > events[0]["version"]
     finally:
         stop_event.set()
         loop_thread.join(timeout=2.0)

@@ -1685,12 +1685,21 @@ async function fetchStatus(force) {
 }
 
 let lastAutoRefreshRunAt = "";
+let lastAutoRefreshVersion = -1;
+let autoRefreshSeenState = false;
 function renderAutoRefreshStatus(info) {
   const el = document.getElementById("auto-refresh-status");
   if (!el) return;
   if (!info || typeof info !== "object") {
     el.style.display = "none";
     return;
+  }
+  const incomingVersion = typeof info.version === "number" && Number.isFinite(info.version) ? info.version : null;
+  if (incomingVersion !== null && incomingVersion < lastAutoRefreshVersion) {
+    return;
+  }
+  if (incomingVersion !== null) {
+    lastAutoRefreshVersion = incomingVersion;
   }
   const mins = Number(info.interval_minutes);
   const interval = Number.isFinite(mins) && mins > 0 ? Math.floor(mins) : 0;
@@ -1721,10 +1730,11 @@ function renderAutoRefreshStatus(info) {
     el.title = parts.join(" · ");
   }
 
+  const wasSeen = autoRefreshSeenState;
+  autoRefreshSeenState = true;
   if (lastRunAt && lastRunAt !== lastAutoRefreshRunAt) {
-    const hadPrev = Boolean(lastAutoRefreshRunAt);
     lastAutoRefreshRunAt = lastRunAt;
-    if (hadPrev && !running && activeView === "usage") {
+    if (wasSeen && !running && activeView === "usage") {
       fetchUsage(false);
     }
   }
