@@ -108,7 +108,6 @@ restart_host_statuspage() {
     "$HOST_LOCKFILE" "$RESOLVED_HOST_LOCKFILE" "$HOME" "$$" <<'PYEOF'
 import http.client
 import json
-import math
 import os
 import re
 import signal
@@ -485,90 +484,47 @@ host_lock = read_host_lock()
 host_lock_pid = host_lock.get("pid") if host_lock else None
 primary = next((m for m in matches if m["pid"] == host_lock_pid), matches[0])
 
-def extract_ps_hub_flags(script_args):
-    # On non-/proc (macOS) extract safe scalar/boolean hub flags while skipping
-    # other value-taking options (e.g. --repo-dir) and validating numeric args.
-    # Return None to bail out safely if --registry is present anywhere before --
-    # (even after an empty-string option like `--config ""`) or any numeric
-    # flag value is invalid/unparseable, so we never stop a working hub only to
-    # hide custom registries or fail argparse on relaunch.
+def ps_args_are_canonical_hub(script_args):
+    # On non-/proc (macOS) flattened ps output cannot reliably separate spaced
+    # paths from flags. Only auto-restart when every option token belongs
+    # strictly to the canonical lockfile-recoverable hub flags (--hub, --port,
+    # --bind, --lockfile, --repo-dir, --repo-path); bail out safely without
+    # stopping the live hub if any custom flag (--registry, --no-watch,
+    # --skip-qodo, --refresh-interval-minutes, etc.) or flag-like text appears.
+    canonical_opts = (
+        "--hub", "--port", "--bind", "--lockfile", "--repo-dir", "--repo-path",
+    )
     for arg in script_args:
         if arg == "--":
-            break
-        opt = arg.partition("=")[0]
-        if len(opt) >= 7 and "--registry".startswith(opt):
-            return None
-    skip_val_opts = (
-        "--port", "--bind", "--out", "--out-dir", "--repo-dir", "--repo-path",
-        "--register", "--config", "--lockfile",
-    )
-    extra = []
-    i = 0
-    n = len(script_args)
-    while i < n:
-        arg = script_args[i]
-        if arg == "--":
-            break
-        if not arg.startswith("--"):
-            i += 1
+            return False
+        if not arg.startswith("-"):
             continue
-        opt, has_eq, eq_val = arg.partition("=")
-        if not has_eq and len(opt) >= 6 and "--no-watch".startswith(opt):
-            extra.append("--no-watch")
-        elif not has_eq and len(opt) >= 3 and "--skip-qodo".startswith(opt):
-            extra.append("--skip-qodo")
-        elif (
-            (len(opt) >= 6 and "--refresh-interval-minutes".startswith(opt))
-            or (len(opt) >= 3 and "--watch-interval".startswith(opt))
-            or (len(opt) >= 3 and "--debounce".startswith(opt))
+        opt = arg.partition("=")[0]
+        if not opt.startswith("--") or len(opt) < 3:
+            return False
+        if not any(full.startswith(opt) for full in canonical_opts):
+            return False
+        if opt.startswith("--r") and not (
+            len(opt) >= 5 and ("--repo-dir".startswith(opt) or "--repo-path".startswith(opt))
         ):
-            canonical = (
-                "--refresh-interval-minutes"
-                if "--refresh-interval-minutes".startswith(opt)
-                else "--watch-interval"
-                if "--watch-interval".startswith(opt)
-                else "--debounce"
-            )
-            if has_eq:
-                val = eq_val
-            elif i + 1 < n:
-                i += 1
-                val = script_args[i]
-            else:
-                return None
-            if canonical == "--refresh-interval-minutes":
-                if not re.fullmatch(r"\d+", val):
-                    return None
-            else:
-                try:
-                    num = float(val)
-                except ValueError:
-                    return None
-                if not math.isfinite(num) or num < 0:
-                    return None
-            extra.extend([canonical, val])
-        elif any(full.startswith(opt) for full in skip_val_opts):
-            if not has_eq and i + 1 < n and not script_args[i + 1].startswith("-"):
-                i += 1
-        i += 1
-    return extra
+            return False
+    return True
 
 
 # On Linux (/proc) we have exact argv, cwd, and env and can replay them
 # verbatim. On non-/proc hosts (macOS) flattened ps output is lossy, so only
-# reconstruct the canonical hub invocation from the verified host lockfile
-# plus safe scalar/boolean flags (skipping custom --registry hubs safely).
+# auto-restart canonical default-registry hubs reconstructed from the verified
+# host lockfile; leave custom-flag/non-hub daemons running with a warning.
 if use_proc:
     cmd = [primary["exe"], *primary["pre_flags"], target_script,
            *primary["script_args"]]
     cwd = primary["cwd"] if primary["cwd"] and os.path.isdir(primary["cwd"]) else host_home
     env = primary["env"] if primary["env"] is not None else os.environ.copy()
 else:
-    extra_hub_flags = extract_ps_hub_flags(primary["script_args"])
     if (
         host_lock is None
         or not host_lock.get("hub")
-        or extra_hub_flags is None
+        or not ps_args_are_canonical_hub(primary["script_args"])
         or not health_probe_confirms(primary["pid"], host_lock)
     ):
         print(
@@ -584,7 +540,6 @@ else:
         "--port", str(int(host_lock["port"])),
         "--bind", str(host_lock.get("bind") or "127.0.0.1"),
         "--lockfile", host_lockfile,
-        *extra_hub_flags,
     ]
     cwd = host_home
     env = os.environ.copy()
