@@ -136,8 +136,7 @@ describe("#1767 pending reminder excludes blocked tasks", () => {
 		assert.ok(Number.isNaN(decision.oldestPendingAt));
 	});
 
-	it("fires with only the unblocked task count and oldestPendingAt when blocked and unblocked tasks coexist", () => {
-		const unblockedAt = NOW - 20 * MIN;
+	it("counts only unblocked pending tasks when a blocked sibling is present", () => {
 		const decision = decide([
 			pendingTask("34", 90 * MIN, { assignee: "user" }),
 			pendingTask("24", 60 * MIN, { blockedBy: ["34"] }),
@@ -145,6 +144,15 @@ describe("#1767 pending reminder excludes blocked tasks", () => {
 		]);
 		assert.equal(decision.fire, true);
 		assert.equal(decision.activeCount, 1);
+	});
+
+	it("computes oldestPendingAt from unblocked pending tasks only", () => {
+		const unblockedAt = NOW - 20 * MIN;
+		const decision = decide([
+			pendingTask("34", 90 * MIN, { assignee: "user" }),
+			pendingTask("24", 60 * MIN, { blockedBy: ["34"] }),
+			pendingTask("26", 20 * MIN),
+		]);
 		assert.equal(decision.oldestPendingAt, unblockedAt);
 	});
 
@@ -160,7 +168,7 @@ describe("#1767 pending reminder excludes blocked tasks", () => {
 		assert.equal(decision.oldestPendingAt, freshAt);
 	});
 
-	it("treats a task whose blocker is completed as unblocked and fires", () => {
+	it("fires for a pending task whose blocker is completed", () => {
 		const decision = decide([
 			pendingTask("34", 60 * MIN, { status: "completed", assignee: "user" }),
 			pendingTask("24", 30 * MIN, { blockedBy: ["34"] }),
@@ -170,24 +178,35 @@ describe("#1767 pending reminder excludes blocked tasks", () => {
 		assert.equal(decision.oldestPendingAt, NOW - 30 * MIN);
 	});
 
-	it("treats a task whose blocker is deleted or absent as unblocked and fires", () => {
-		const softDeleted = decide([
+	it("fires for a pending task whose blocker has status deleted", () => {
+		const decision = decide([
 			pendingTask("34", 60 * MIN, { status: "deleted", assignee: "user" }),
 			pendingTask("24", 30 * MIN, { blockedBy: ["34"] }),
 		]);
-		assert.equal(softDeleted.fire, true);
-		assert.equal(softDeleted.activeCount, 1);
+		assert.equal(decision.fire, true);
+		assert.equal(decision.activeCount, 1);
+	});
 
-		const hardDeleted = decide([
+	it("fires for a pending task whose blocker ID is absent from the store", () => {
+		const decision = decide([
 			pendingTask("24", 30 * MIN, { blockedBy: ["99"] }),
 		]);
-		assert.equal(hardDeleted.fire, true);
-		assert.equal(hardDeleted.activeCount, 1);
+		assert.equal(decision.fire, true);
+		assert.equal(decision.activeCount, 1);
 	});
 
 	it("still suppresses pending reminder when an LLM task is in_progress alongside an unblocked pending task", () => {
 		const decision = decide([
 			pendingTask("10", 30 * MIN, { status: "in_progress" }),
+			pendingTask("11", 30 * MIN),
+		]);
+		assert.equal(decision.fire, false);
+	});
+
+	it("still suppresses pending reminder when a blocked LLM task is in_progress alongside an eligible pending task", () => {
+		const decision = decide([
+			pendingTask("34", 60 * MIN, { assignee: "user" }),
+			pendingTask("10", 30 * MIN, { status: "in_progress", blockedBy: ["34"] }),
 			pendingTask("11", 30 * MIN),
 		]);
 		assert.equal(decision.fire, false);
