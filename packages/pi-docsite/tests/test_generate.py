@@ -221,6 +221,36 @@ def test_lint_catches_unclosed_fences_raw_markdown_leaks_and_broken_images(
     assert "[raw-code-fence-in-prose]" in out
     assert "[unrendered-markdown-heading]" in out
     assert "[unrendered-bold-markdown]" in out
+    # Failing builds must not leave generated HTML behind on disk.
+    assert not (docs / "index.html").exists()
+    assert not (docs / "alpha.html").exists()
+
+
+def test_check_mode_validates_in_memory_without_writing_any_files(
+    tmp_path: Path, monkeypatch: MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    docs = tmp_path / "docs"
+    docs.mkdir()
+    (docs / "alpha.md").write_text("# Alpha\n\nValid lead paragraph.\n", encoding="utf-8")
+    isolated_home = tmp_path / "home"
+    isolated_home.mkdir()
+    monkeypatch.setattr(generate_docs, "DOCS_DIR", docs)
+    monkeypatch.setattr(generate_docs.Path, "home", _fake_home(isolated_home))
+    monkeypatch.setattr(generate_docs, "_discover_repo_url", lambda _docs_dir: "")
+
+    assert generate_docs.main(["--check"]) == 0
+    out = capsys.readouterr().out
+    assert "OK (1 pages checked, 0 errors)" in out
+    # Zero generated files written to disk.
+    assert sorted(p.name for p in docs.iterdir()) == ["alpha.md"]
+
+    # Failing page exits 1 and still writes nothing.
+    (docs / "broken.md").write_text("# Broken\n\n```\nunlabeled\n```\n", encoding="utf-8")
+    assert generate_docs.main(["--check"]) == 1
+    err_out = capsys.readouterr().out
+    assert "[missing-lead]" in err_out
+    assert "[unlabeled-code-block]" in err_out
+    assert sorted(p.name for p in docs.iterdir()) == ["alpha.md", "broken.md"]
 
 
 def test_index_md_frontmatter_and_auto_descriptions_populate_index(tmp_path: Path, monkeypatch: MonkeyPatch) -> None:

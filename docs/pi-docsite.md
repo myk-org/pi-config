@@ -13,12 +13,17 @@ file, no build framework, no build step to learn.
 No install step — `uvx` runs it in an ephemeral environment:
 
 ```bash
+# Validate docs/*.md and rendered HTML in memory without writing any files:
+uvx pi-docsite --check
+
+# Build the static site:
 uvx pi-docsite --docs-dir docs --tagline "One line describing this project"
 ```
 
 From this repository, where it is a workspace package:
 
 ```bash
+uv run --package pi-docsite pi-docsite --check
 uv run --group docs pi-docsite --docs-dir docs --tagline "..."
 ```
 
@@ -39,6 +44,7 @@ Every value is a flag with a derived default, so the same command works in any r
 | `--install-cmd` | empty (or `docs/index.md` `install_command:`) |
 | `--version` | empty (or `docs/index.md` `version:`) |
 | `--badge-label` | `pi-docsite` |
+| `--check` | validate `docs/*.md` and rendered HTML in memory without writing any files |
 | `--install-skill [TARGET]` | install/update bundled `SKILL.md` (`pi`, `agents`, `claude`, `cursor`, `gemini`, `project`, `all`) and exit |
 
 Identity follows `--docs-dir` rather than the script's own location, so pointing it at

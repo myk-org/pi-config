@@ -844,6 +844,11 @@ def main(argv: list[str] | None = None) -> int:
         choices=SKILL_TARGETS,
         help="install or update the bundled pi-docsite SKILL.md for an agent (default target: pi) and exit",
     )
+    parser.add_argument(
+        "--check",
+        action="store_true",
+        help="validate docs/*.md and rendered HTML in memory without writing any files",
+    )
     args = parser.parse_args(argv)
 
     if args.install_skill is not None:
@@ -894,6 +899,44 @@ def main(argv: list[str] | None = None) -> int:
         "navigation": navigation,
     }
 
+    order = [page for group in navigation for page in group["pages"]]
+    search_pages = {page["slug"]: _strip_frontmatter(pages[page["slug"]]) for page in order}
+    asset_version = renderer._asset_version()  # noqa: SLF001
+
+    page_group_map = {p["slug"]: grp["group"] for grp in navigation for p in grp["pages"]}
+    rendered_pages: dict[str, str] = {}
+    for idx, page in enumerate(order):
+        slug = page["slug"]
+        rendered_pages[slug] = renderer.render_page(
+            markdown_content=search_pages[slug],
+            page_title=page["title"],
+            project_name=PROJECT_NAME,
+            tagline=TAGLINE,
+            navigation=navigation,
+            current_slug=slug,
+            prev_page=order[idx - 1] if idx > 0 else None,
+            next_page=order[idx + 1] if idx < len(order) - 1 else None,
+            repo_url=REPO_URL,
+            version=version,
+            badge_label=badge_label,
+            asset_version=asset_version,
+            group_title=page_group_map.get(slug, ""),
+        )
+
+    lint_errors.extend(_lint_rendered_pages(rendered_pages, DOCS_DIR))
+    if lint_errors:
+        print(f"pi-docsite lint: {len(lint_errors)} error(s):")
+        for error in lint_errors:
+            print(f"  {error}")
+        return 1
+
+    if args.check:
+        print(f"pi-docsite: OK ({len(order)} pages checked, 0 errors)")
+        skill_notice = _skill_notice(DOCS_DIR)
+        if skill_notice:
+            print(skill_notice)
+        return 0
+
     assets_dir = DOCS_DIR / "assets"
     assets_dir.mkdir(exist_ok=True)
     copied_assets: list[str] = []
@@ -924,10 +967,7 @@ def main(argv: list[str] | None = None) -> int:
         (DOCS_DIR / name).write_text(text, encoding="utf-8")
         written.append((name, len(text.encode("utf-8"))))
 
-    order = [page for group in navigation for page in group["pages"]]
-    search_pages = {page["slug"]: _strip_frontmatter(pages[page["slug"]]) for page in order}
     search_index = renderer._build_search_index(search_pages, plan)  # noqa: SLF001
-    asset_version = renderer._asset_version()  # noqa: SLF001
     # Written once and fetched by every page rather than inlined, so pages stay
     # small and there is a single copy to cache. Serving the site over HTTP is what
     # makes that fetch work; browsers block it on file:// via CORS.
@@ -946,33 +986,6 @@ def main(argv: list[str] | None = None) -> int:
             hero_intro_markdown=index_intro_md,
         ),
     )
-
-    page_group_map = {p["slug"]: grp["group"] for grp in navigation for p in grp["pages"]}
-    rendered_pages: dict[str, str] = {}
-    for idx, page in enumerate(order):
-        slug = page["slug"]
-        rendered_pages[slug] = renderer.render_page(
-            markdown_content=search_pages[slug],
-            page_title=page["title"],
-            project_name=PROJECT_NAME,
-            tagline=TAGLINE,
-            navigation=navigation,
-            current_slug=slug,
-            prev_page=order[idx - 1] if idx > 0 else None,
-            next_page=order[idx + 1] if idx < len(order) - 1 else None,
-            repo_url=REPO_URL,
-            version=version,
-            badge_label=badge_label,
-            asset_version=asset_version,
-            group_title=page_group_map.get(slug, ""),
-        )
-
-    lint_errors.extend(_lint_rendered_pages(rendered_pages, DOCS_DIR))
-    if lint_errors:
-        print(f"pi-docsite lint: {len(lint_errors)} error(s):")
-        for error in lint_errors:
-            print(f"  {error}")
-        return 1
 
     for slug, page_html in rendered_pages.items():
         _write(f"{slug}.html", page_html)

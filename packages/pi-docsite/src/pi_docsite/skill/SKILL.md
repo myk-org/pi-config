@@ -28,9 +28,13 @@ uvx pi-docsite --install-skill all       # refresh every installed location
 
 When `pi-docsite` detects a missing or outdated `SKILL.md` during a build, it prints an update command.
 
-## 2. Building a Documentation Site
+## 2. Building & Checking a Documentation Site
 
 ```bash
+# Validate docs/*.md and rendered HTML in memory (writes zero files, exits 0/1)
+uvx pi-docsite --check
+
+# Build the static site into docs/
 uvx pi-docsite --docs-dir docs \
   --tagline "One-line summary of the project" \
   --install-cmd "uv tool install my-project"
@@ -40,6 +44,7 @@ Key flags:
 
 | Flag | Purpose |
 | --- | --- |
+| `--check` | Validate all `.md` sources and rendered HTML in memory without writing files |
 | `--docs-dir DIR` | Source directory containing `*.md` and optional `nav.json` (default: `./docs`) |
 | `--project-name NAME` | Override display name (defaults to git remote repo name) |
 | `--repo-url URL` | Override GitHub repository URL (defaults to `origin` remote) |
