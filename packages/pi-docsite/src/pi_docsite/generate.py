@@ -69,7 +69,7 @@ def _agent_skill_dirs(home: Path) -> tuple[Path, ...]:
     )
 
 
-SKILL_TARGETS = ("pi", "agents", "claude", "cursor", "gemini", "project", "all")
+SKILL_TARGETS = ("pi", "agents", "claude", "cursor", "gemini", "project")
 
 
 def _bundled_skill_path() -> Path:
@@ -77,10 +77,10 @@ def _bundled_skill_path() -> Path:
     return Path(__file__).parent / "skill" / "SKILL.md"
 
 
-def _skill_target_path(target: str, docs_dir: Path, home: Path | None = None) -> Path:
-    """Resolve the destination SKILL.md path for ``--install-skill <target>``."""
+def _skill_target_paths(docs_dir: Path, home: Path | None = None) -> dict[str, Path]:
+    """Map each ``--install-skill`` target name to its destination ``SKILL.md`` path."""
     base = home if home is not None else Path.home()
-    mapping = {
+    return {
         "pi": base / ".pi" / "agent" / "skills" / "pi-docsite" / "SKILL.md",
         "agents": base / ".agents" / "skills" / "pi-docsite" / "SKILL.md",
         "claude": base / ".claude" / "skills" / "pi-docsite" / "SKILL.md",
@@ -88,6 +88,11 @@ def _skill_target_path(target: str, docs_dir: Path, home: Path | None = None) ->
         "gemini": base / ".gemini" / "skills" / "pi-docsite" / "SKILL.md",
         "project": docs_dir.parent / ".pi" / "skills" / "pi-docsite" / "SKILL.md",
     }
+
+
+def _skill_target_path(target: str, docs_dir: Path, home: Path | None = None) -> Path:
+    """Resolve the destination SKILL.md path for ``--install-skill <target>``."""
+    mapping = _skill_target_paths(docs_dir, home=home)
     if target not in mapping:
         raise ValueError(f"Unknown skill target: {target!r}")
     return mapping[target]
@@ -97,23 +102,11 @@ def _install_skill(target: str, docs_dir: Path, home: Path | None = None) -> lis
     """Copy the bundled SKILL.md into the requested agent or project skill directory."""
     src = _bundled_skill_path()
     content = src.read_bytes()
-    base = home if home is not None else Path.home()
-
-    if target == "all":
-        candidates = (*_agent_skill_dirs(base), docs_dir.parent / ".pi" / "skills" / "pi-docsite")
-        destinations = [d / "SKILL.md" for d in candidates if (d / "SKILL.md").is_file()]
-        if not destinations:
-            destinations = [_skill_target_path("pi", docs_dir, home=base)]
-    else:
-        destinations = [_skill_target_path(target, docs_dir, home=base)]
-
-    written: list[Path] = []
-    for dest in destinations:
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        dest.write_bytes(content)
-        log.info("install_skill: wrote %s", dest)
-        written.append(dest)
-    return written
+    dest = _skill_target_path(target, docs_dir, home=home)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    dest.write_bytes(content)
+    log.info("install_skill: wrote %s", dest)
+    return [dest]
 
 
 def _normalize_skill_text(text: str) -> str:
@@ -122,15 +115,13 @@ def _normalize_skill_text(text: str) -> str:
 
 def _skill_notice(docs_dir: Path, home: Path | None = None) -> str | None:
     """One line advertising a missing or outdated shipped skill, or None when current."""
-    base = home if home is not None else Path.home()
-    project_skill_dir = docs_dir.parent / ".pi" / "skills" / "pi-docsite"
-    candidates = (*_agent_skill_dirs(base), project_skill_dir)
-    installed_files = [d / "SKILL.md" for d in candidates if (d / "SKILL.md").is_file()]
-    log.debug("skill_notice: candidates=%d installed=%s", len(candidates), [str(p) for p in installed_files])
-    if not installed_files:
+    targets = _skill_target_paths(docs_dir, home=home)
+    installed = [(name, path) for name, path in targets.items() if path.is_file()]
+    log.debug("skill_notice: candidates=%d installed=%s", len(targets), [str(p) for _, p in installed])
+    if not installed:
         return (
             f"pi-docsite: generator skill not installed for any agent. "
-            f"Run `uvx pi-docsite --install-skill` (or copy {_bundled_skill_path()} "
+            f"Run `uvx pi-docsite --install-skill pi` (or copy {_bundled_skill_path()} "
             f"to {EXAMPLE_SKILL_DEST / 'SKILL.md'})."
         )
 
@@ -139,22 +130,22 @@ def _skill_notice(docs_dir: Path, home: Path | None = None) -> str | None:
     except OSError:
         return None
 
-    stale: list[Path] = []
-    for skill_file in installed_files:
+    stale: list[tuple[str, Path]] = []
+    for name, skill_file in installed:
         try:
             current = _normalize_skill_text(skill_file.read_text(encoding="utf-8"))
         except OSError:
-            stale.append(skill_file)
+            stale.append((name, skill_file))
             continue
         if current == bundled:
             return None
-        stale.append(skill_file)
+        stale.append((name, skill_file))
 
-    flag = "project" if stale == [project_skill_dir / "SKILL.md"] else "all"
-    listed = ", ".join(str(p) for p in stale)
+    first_target = stale[0][0]
+    listed = ", ".join(str(p) for _, p in stale)
     return (
         f"pi-docsite: installed skill is outdated ({listed}). "
-        f"Run `uvx pi-docsite --install-skill {flag}` to update SKILL.md with the latest authoring rules."
+        f"Run `uvx pi-docsite --install-skill {first_target}` to update SKILL.md with the latest authoring rules."
     )
 
 

@@ -19,11 +19,10 @@ Keep your installed `SKILL.md` in sync with the generator version:
 
 ```bash
 # Install or update for Pi (~/.pi/agent/skills/pi-docsite/SKILL.md)
-uvx pi-docsite --install-skill
+uvx pi-docsite --install-skill pi
 
-# Other targets: agents | claude | cursor | gemini | project | all
+# Other targets: agents | claude | cursor | gemini | project
 uvx pi-docsite --install-skill project   # <repo>/.pi/skills/pi-docsite/SKILL.md
-uvx pi-docsite --install-skill all       # refresh every installed location
 ```
 
 When `pi-docsite` detects a missing or outdated `SKILL.md` during a build, it prints an update command.

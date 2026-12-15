@@ -164,6 +164,14 @@ def test_install_skill_writes_bundled_skill_and_clears_notice(tmp_path: Path, mo
     assert project_skill.is_file()
     assert project_skill.read_bytes() == generate_docs._bundled_skill_path().read_bytes()
 
+    # Stale home skill names the exact target (never "all").
+    installed.write_text("# stale", encoding="utf-8")
+    project_skill.unlink()
+    stale = generate_docs._skill_notice(docs, home=home)
+    assert stale is not None
+    assert "--install-skill pi" in stale
+    assert "--install-skill all" not in stale
+
 
 def test_lint_enforces_authoring_and_link_rules_by_default(
     tmp_path: Path, monkeypatch: MonkeyPatch, capsys: pytest.CaptureFixture[str]

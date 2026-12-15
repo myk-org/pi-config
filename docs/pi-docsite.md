@@ -45,7 +45,7 @@ Every value is a flag with a derived default, so the same command works in any r
 | `--version` | empty (or `docs/index.md` `version:`) |
 | `--badge-label` | `pi-docsite` |
 | `--check` | validate `docs/*.md` and rendered HTML in memory without writing any files |
-| `--install-skill [TARGET]` | install/update bundled `SKILL.md` (`pi`, `agents`, `claude`, `cursor`, `gemini`, `project`, `all`) and exit |
+| `--install-skill [TARGET]` | install/update bundled `SKILL.md` (`pi`, `agents`, `claude`, `cursor`, `gemini`, `project`) and exit |
 
 Identity follows `--docs-dir` rather than the script's own location, so pointing it at
 another project's docs directory renders that project's site with that project's name.
@@ -191,9 +191,8 @@ pi-docsite: generator skill not installed for any agent. Run `uvx pi-docsite --i
 Install or refresh the skill in one command:
 
 ```bash
-uvx pi-docsite --install-skill            # installs to ~/.pi/agent/skills/pi-docsite/SKILL.md
+uvx pi-docsite --install-skill pi         # installs to ~/.pi/agent/skills/pi-docsite/SKILL.md
 uvx pi-docsite --install-skill project    # installs to <repo>/.pi/skills/pi-docsite/SKILL.md
-uvx pi-docsite --install-skill all        # refreshes every installed location
 ```
 
 ## Keeping generated files out of AI review
