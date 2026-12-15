@@ -758,7 +758,8 @@ def _extract_callout_blocks(md_text: str) -> tuple[str, list[tuple[str, str, str
     while i < n:
         line, state, _marker = lines[i]
         prev_is_list = bool(out and re.match(r"^[ \t]*(?:[-*+]|\d+\.)[ \t]+", out[-1]))
-        if state == "outside" and not prev_is_list and _QUOTE_LINE_RE.match(line):
+        is_indented_list_quote = prev_is_list and line.startswith(" ")
+        if state == "outside" and not is_indented_list_quote and _QUOTE_LINE_RE.match(line):
             block_lines: list[str] = []
             j = i
             while j < n and lines[j][1] == "outside" and _QUOTE_LINE_RE.match(lines[j][0]):

@@ -619,6 +619,14 @@ def test_renderer_edge_cases_indented_code_callouts_refs_and_step_isolation() ->
     assert html.count('<div class="steps">') == 1
 
 
+def test_unindented_alert_immediately_after_list_renders_nested_fence() -> None:
+    md = "# List Alert\n\nLead.\n\n- item one\n> [!NOTE]\n> Example:\n>\n> ```bash\n> echo hi\n>\n> echo bye\n> ```\n"
+    html, _toc = _md_to_html(md)
+    assert '<div class="callout callout-note"' in html
+    assert '<div class="code-block">' in html
+    assert "```" not in html
+
+
 def test_fence_attribute_lists_survive_metadata_extraction() -> None:
     md = '# Attrs\n\nLead.\n\n```{.python hl_lines="2"}\nx = 1\ny = 2\n```\n\n```jsx {1,4-6}\nconst a = 1;\n```\n'
     html, _toc = _md_to_html(md)
