@@ -1006,6 +1006,7 @@ def main(argv: list[str] | None = None) -> int:
     DOCS_DIR = args.docs_dir.resolve()
     if not DOCS_DIR.is_dir():
         raise SystemExit(f"No docs directory at {DOCS_DIR}")
+    lexical_dir = _lexical_docs_dir(args.docs_dir, DOCS_DIR)
     REPO_URL = args.repo_url if args.repo_url is not None else _web_url(_discover_repo_url(DOCS_DIR))
     PROJECT_NAME = args.project_name or _project_name_from_url(REPO_URL, DOCS_DIR)
 
@@ -1092,7 +1093,7 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.check:
         print(f"pi-docsite: OK ({len(order)} pages checked, 0 errors)")
-        skill_notice = _skill_notice(DOCS_DIR)
+        skill_notice = _skill_notice(lexical_dir)
         if skill_notice:
             print(skill_notice)
         return 0
@@ -1168,9 +1169,6 @@ def main(argv: list[str] | None = None) -> int:
     for name in stale:
         print(f"   removed  {name}")
     print(f"{len(order)} pages, {len(written)} files, {sum(s for _, s in written)} B total")
-    # args.docs_dir, not DOCS_DIR: the resolved path walks out of the repo when
-    # docs/ is a symlink, and the review config sits beside the symlink.
-    lexical_dir = _lexical_docs_dir(args.docs_dir, DOCS_DIR)
     review_config = _find_review_config(lexical_dir)
     review_notice = (
         _review_notice(
@@ -1182,7 +1180,7 @@ def main(argv: list[str] | None = None) -> int:
         if review_config
         else None
     )
-    notices = [notice for notice in (_skill_notice(DOCS_DIR), review_notice) if notice]
+    notices = [notice for notice in (_skill_notice(lexical_dir), review_notice) if notice]
     log.debug("main: printed %d notice(s)", len(notices))
     for notice in notices:
         print(notice)

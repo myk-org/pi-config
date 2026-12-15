@@ -449,6 +449,10 @@ def _extract_fence_metadata(md_text: str) -> tuple[str, dict[str, tuple[str, str
                     title = title_match.group(1) or title_match.group(2) or title_match.group(3) or ""
                     info = _FENCE_TITLE_RE.sub("", info).strip()
                 lang = _display_lang_from_info(info)
+                # Python-Markdown fenced_code accepts either `{.lang ...}` attribute lists
+                # or a single language token; trailing Docusaurus-style hints like `jsx {1,4-6}`
+                # must be reduced to `lang` so the fence still renders as a code block.
+                emitted_info = info if (info.startswith("{") and info.endswith("}")) else lang
                 token = f"PIDOCSITEFENCEMETA{len(metadata)}TOKEN"
                 while token in md_text:
                     token += "X"
@@ -457,7 +461,7 @@ def _extract_fence_metadata(md_text: str) -> tuple[str, dict[str, tuple[str, str
                     out.append("")
                 out.append(token)
                 out.append("")
-                out.append(f"{' ' * indent_len}{fence_run}{info}")
+                out.append(f"{' ' * indent_len}{fence_run}{emitted_info}")
                 continue
         else:
             m_close = _FENCE_RE.match(stripped) if indent_len <= 3 and "\t" not in line[:indent_len] else None

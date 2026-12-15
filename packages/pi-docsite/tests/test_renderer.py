@@ -620,10 +620,11 @@ def test_renderer_edge_cases_indented_code_callouts_refs_and_step_isolation() ->
 
 
 def test_fence_attribute_lists_survive_metadata_extraction() -> None:
-    md = '# Attrs\n\nLead.\n\n```{.python hl_lines="2"}\nx = 1\ny = 2\n```\n'
+    md = '# Attrs\n\nLead.\n\n```{.python hl_lines="2"}\nx = 1\ny = 2\n```\n\n```jsx {1,4-6}\nconst a = 1;\n```\n'
     html, _toc = _md_to_html(md)
-    assert '<div class="code-block">' in html
+    assert html.count('<div class="code-block">') == 2
     assert "<span>python</span>" in html
+    assert "<span>jsx</span>" in html
     assert "hl_lines" not in html
     assert 'class="hll"' in html
 
