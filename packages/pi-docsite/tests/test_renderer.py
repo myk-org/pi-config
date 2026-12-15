@@ -589,6 +589,36 @@ def test_render_index_renders_start_here_directory_and_install_command() -> None
     assert "v8.7.1" in html
 
 
+def test_renderer_edge_cases_indented_code_callouts_refs_and_step_isolation() -> None:
+    md = (
+        "# Edge Cases\n\n"
+        "Intro lead.\n\n"
+        "    > [!NOTE]\n"
+        "    > Indented 4-space code block, NOT a callout.\n\n"
+        '```json title="config.json"\n{"a": 1}\n```\n\n'
+        "> [!TIP]\n"
+        "> Uses a [reference link][ref] and duplicate heading.\n"
+        ">\n"
+        "> ### 1. Inner Step\n\n"
+        "## Outer Section\n\n"
+        "### 1. Inner Step\n\nFirst outer.\n\n"
+        "### 2. Second Step\n\nSecond outer.\n\n"
+        "[ref]: https://example.com/docs\n"
+    )
+    html, _toc = _md_to_html(md)
+    # 4-space indented example stayed a code block (not a note callout).
+    assert "callout-note" not in html
+    # Exact title bound to the JSON fenced block, NOT shifted onto the 4-space indented block.
+    assert '<span class="code-filename">config.json</span>' in html
+    # Reference link inside callout resolved to real anchor.
+    assert 'href="https://example.com/docs"' in html
+    # Duplicate heading ID inside callout disambiguated from outer heading ID.
+    assert 'id="1-inner-step"' in html
+    assert 'id="1-inner-step-1"' in html
+    # Step timeline wraps only the outer section cleanly (does not swallow callout).
+    assert html.count('<div class="steps">') == 1
+
+
 def test_render_uses_passed_asset_version_without_rehashing(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(
         renderer_module,

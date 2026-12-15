@@ -93,10 +93,16 @@ describe("copy.js", () => {
 		assert.equal(asset.document.querySelectorAll(".code-header .copy-btn").length, 1);
 
 		click(asset, headerBtn);
-		click(asset, asset.document.querySelector(".install-copy") as HTMLButtonElement);
+		const installBtn = asset.document.querySelector(".install-copy") as HTMLButtonElement;
+		// Rapid double-click must not latch "Copied" as the permanent label.
+		click(asset, installBtn);
 		await asset.flush();
+		click(asset, installBtn);
+		await asset.flush();
+		asset.runTimers();
 
-		assert.deepEqual(copied, ["echo hi", "pi install npm:pkg"]);
+		assert.strictEqual(installBtn.textContent, "Copy");
+		assert.deepEqual(copied, ["echo hi", "pi install npm:pkg", "pi install npm:pkg"]);
 	});
 });
 

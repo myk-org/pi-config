@@ -3,6 +3,12 @@
 Deterministic rendering only: no AI generation, no network, no external runtime
 services. Repeated runs over identical inputs produce byte-identical HTML,
 ``llms.txt``, ``llms-full.txt``, and ``search-index.json``.
+
+HTML sanitization uses a strict HTMLParser allowlist (``_HTMLAllowlistSanitizer``)
+rather than regex stripping, which previously missed four bypass classes:
+``<base href=...>``, ``<script src=...></script >`` (space before ``>``),
+unclosed ``<iframe srcdoc="&lt;script&gt;...">``, and ``<script>`` bodies
+surviving as visible text.
 """
 
 from __future__ import annotations
@@ -24,6 +30,7 @@ from jinja2 import Environment, FileSystemLoader, select_autoescape
 logger = logging.getLogger(__name__)
 
 # Fallback link for the generator attribution link when no repo URL is known.
+# Never hardcode a specific repo URL so sites built elsewhere never leak it.
 DEFAULT_BADGE_URL = "https://example.invalid"
 DEFAULT_BADGE_LABEL = "pi-docsite"
 
@@ -48,7 +55,10 @@ def _get_jinja_env() -> Environment:
     return _jinja_env
 
 
-# Sanitizer allowlist. Anything not listed is dropped or escaped.
+# Sanitizer allowlist. Anything not listed is dropped or escaped as inert text.
+# Patching regex strippers does not converge against parser quirks (<base href>,
+# </script >, unclosed <iframe srcdoc>, surviving script text), so we parse and
+# re-serialize only allowlisted elements and attributes.
 _ALLOWED_TAGS = frozenset(
     """
     p br hr h1 h2 h3 h4 h5 h6 ul ol li a code pre blockquote strong em b i del
@@ -57,10 +67,17 @@ _ALLOWED_TAGS = frozenset(
     """.split()
 )
 
+# Void elements have no closing tag, so dropping one never swallows following prose.
 _VOID_TAGS = frozenset("area base br col embed hr img input link meta param source track wbr".split())
 
+# Known active or navigational void elements: dropped outright rather than escaped
+# because <base href>, <meta http-equiv=refresh>, <link>, and <embed> are attack
+# surface, never documentation placeholders.
 _DROP_TAGS = frozenset("area base col embed input link meta param source track".split())
 
+# Containers whose contents are dropped along with the tag so script/style/iframe
+# payloads never survive as visible text. Unknown non-dangerous tags in prose
+# (e.g. ``No <name> configured``) are re-emitted as escaped inert text instead.
 _DROP_CONTENT_TAGS = frozenset(
     """
     script style iframe object form noscript template svg math applet
@@ -68,17 +85,27 @@ _DROP_CONTENT_TAGS = frozenset(
     """.split()
 )
 
+# Deny-by-default blocks on* handlers, style, srcdoc, and formaction without
+# enumerating them. class/id stay allowed for Pygments tokens and TOC anchors.
 _ALLOWED_ATTRS = frozenset("id class colspan rowspan title start type open".split())
 _TAG_ATTRS: dict[str, frozenset[str]] = {
     "a": frozenset({"href"}),
     "img": frozenset({"src", "alt"}),
 }
 
+# Browsers ignore TAB/LF/CR and control bytes inside URLs before scheme parsing,
+# so "java\tscript:" executes unless control noise is stripped first.
 _URL_NOISE_RE = re.compile(r"[\s\x00-\x20\x7f]")
 
 
 def _is_safe_url(url: str) -> bool:
-    """Return True if ``url`` is safe to keep in an href/src."""
+    """Return True if ``url`` is safe to keep in an href/src.
+
+    Normalization order is fixed: HTML-entity unescape first (catches
+    ``&sol;&sol;host``), then control-byte stripping (catches ``java\\tscript:``),
+    then backslash-to-slash folding (catches ``\\\\host`` and ``/\\host``), and
+    only then scheme and protocol-relative checks.
+    """
     decoded = _html_mod.unescape(url).strip()
     decoded = _URL_NOISE_RE.sub("", decoded)
     decoded = decoded.replace("\\", "/")
@@ -98,7 +125,12 @@ def _is_safe_url(url: str) -> bool:
 
 
 class _HTMLAllowlistSanitizer(HTMLParser):
-    """Re-serialise HTML, emitting only allowlisted tags and attributes."""
+    """Re-serialise HTML, emitting only allowlisted tags and attributes.
+
+    Text is escaped on output so malformed tags or stray ``<`` never become live
+    markup. Tracks nesting depth for dropped containers so an inner closing tag
+    cannot prematurely release a drop region.
+    """
 
     def __init__(self) -> None:
         super().__init__(convert_charrefs=True)
@@ -374,49 +406,54 @@ def _clean_code_fence_annotations(md_text: str) -> str:
     return "\n".join(result)
 
 
-def _extract_fence_metadata(md_text: str) -> tuple[str, list[tuple[str, str]]]:
-    """Strip optional ``title="..."`` attributes from outer fences and collect ``(lang, title)`` pairs.
+def _extract_fence_metadata(md_text: str) -> tuple[str, dict[str, tuple[str, str]]]:
+    """Bind language and optional ``title="..."`` directly to each top-level fenced block.
 
-    Also inspects fences inside blockquotes (lines prefixed with ``> ``) so
-    code blocks nested inside callouts get matching headers.
+    Only top-level fences with <= 3 leading spaces are tagged with an immediate
+    preceding placeholder paragraph so 4-space indented code blocks, list-indented
+    blocks, and raw ``<pre>`` elements can never shift metadata onto later blocks.
     """
-    metadata: list[tuple[str, str]] = []
+    metadata: dict[str, tuple[str, str]] = {}
     out: list[str] = []
-    # Track fences both at top-level and inside blockquote lines (`> ```...`).
     open_fence = ""
     open_len = 0
-    open_quote = ""
 
     for line in md_text.split("\n"):
-        quote_prefix = ""
-        rest_line = line
-        m_quote = re.match(r"^([ \t]*>[ \t]?)", line)
-        if m_quote:
-            quote_prefix = m_quote.group(1)
-            rest_line = line[len(quote_prefix) :]
-
-        candidate = rest_line.lstrip()
-        indent = rest_line[: len(rest_line) - len(candidate)]
-        m_fence = _FENCE_RE.match(candidate)
-        if m_fence is not None:
-            fence_run, info = m_fence.group(1), m_fence.group(2).strip()
-            if not open_fence:
+        stripped = line.lstrip(" ")
+        indent_len = len(line) - len(stripped)
+        if not open_fence:
+            # CommonMark: fenced blocks can have at most 3 leading spaces and no tabs.
+            m_fence = _FENCE_RE.match(stripped) if indent_len <= 3 and "\t" not in line[:indent_len] else None
+            if m_fence is not None:
+                fence_run, info = m_fence.group(1), m_fence.group(2).strip()
                 open_fence = fence_run
                 open_len = len(fence_run)
-                open_quote = quote_prefix
                 title = ""
                 title_match = _FENCE_TITLE_RE.search(info)
                 if title_match:
                     title = title_match.group(1) or title_match.group(2) or title_match.group(3) or ""
-                    info = (_FENCE_TITLE_RE.sub("", info)).strip()
+                    info = _FENCE_TITLE_RE.sub("", info).strip()
                 lang = info.split()[0] if info else ""
-                metadata.append((lang, title))
-                out.append(f"{quote_prefix}{indent}{fence_run}{lang}")
+                token = f"PIDOCSITEFENCEMETA{len(metadata)}TOKEN"
+                while token in md_text:
+                    token += "X"
+                metadata[token] = (lang, title)
+                if out and out[-1].strip() != "":
+                    out.append("")
+                out.append(token)
+                out.append("")
+                out.append(f"{' ' * indent_len}{fence_run}{lang}")
                 continue
-            if quote_prefix == open_quote and fence_run[0] == open_fence[0] and len(fence_run) >= open_len and not info:
+        else:
+            m_close = _FENCE_RE.match(stripped) if indent_len <= 3 and "\t" not in line[:indent_len] else None
+            if (
+                m_close is not None
+                and m_close.group(1)[0] == open_fence[0]
+                and len(m_close.group(1)) >= open_len
+                and not m_close.group(2).strip()
+            ):
                 open_fence = ""
                 open_len = 0
-                open_quote = ""
                 out.append(line)
                 continue
 
@@ -468,19 +505,20 @@ def _wrap_tables(content_html: str) -> str:
 
 
 _CODE_BLOCK_RE = re.compile(
+    r"(?:<p>(PIDOCSITEFENCEMETA\d+TOKENX*)</p>\s*)?"
     r'(<div class="highlight"><pre>.*?</pre></div>|<pre><code[^>]*>.*?</code></pre>)',
     re.DOTALL,
 )
 _LANG_CLASS_RE = re.compile(r'class="[^"]*language-([A-Za-z0-9_+-]+)')
 
 
-def _wrap_code_blocks(content_html: str, fence_metadata: list[tuple[str, str]]) -> str:
+def _wrap_code_blocks(content_html: str, fence_metadata: dict[str, tuple[str, str]]) -> str:
     """Wrap rendered code blocks with a crisp header bar (language + optional filename)."""
-    meta_iter = iter(fence_metadata)
 
     def _replace(match: re.Match[str]) -> str:
-        block = match.group(1)
-        lang, title = next(meta_iter, ("", ""))
+        token = match.group(1)
+        block = match.group(2)
+        lang, title = fence_metadata.get(token, ("", "")) if token else ("", "")
         if not lang:
             lang_match = _LANG_CLASS_RE.search(block)
             if lang_match:
@@ -504,7 +542,11 @@ def _wrap_code_blocks(content_html: str, fence_metadata: list[tuple[str, str]]) 
             "</div>"
         )
 
-    return _CODE_BLOCK_RE.sub(_replace, content_html)
+    wrapped = _CODE_BLOCK_RE.sub(_replace, content_html)
+    # Clean any stray marker whose fence did not emit a code block (e.g., malformed markdown).
+    for token in fence_metadata:
+        wrapped = wrapped.replace(f"<p>{token}</p>", "")
+    return wrapped
 
 
 def _icon_svg(inner: str) -> str:
@@ -619,7 +661,6 @@ def _enhance_numbered_steps(content_html: str) -> str:
             continue
         matches = list(_NUMBERED_H3_RE.finditer(part))
         nums = [int(m.group(3)) for m in matches]
-        # Only enhance when the section has at least 2 sequential steps starting at 1.
         if len(nums) >= 2 and nums == list(range(1, len(nums) + 1)):
             prefix = part[: matches[0].start()]
             steps_html: list[str] = ['<div class="steps">']
@@ -654,6 +695,19 @@ _MD_LEGACY_CALLOUT_RE = re.compile(
     r"^\s*\*\*(note|info|tip|hint|important|warning|caution|danger|error):?\*\*:?[ \t]*",
     re.IGNORECASE,
 )
+# CommonMark: a blockquote marker has at most 3 leading spaces (4+ is an indented code block).
+_QUOTE_LINE_RE = re.compile(r"^[ ]{0,3}>(?:[ \t]?|$)")
+_REF_LINK_DEF_RE = re.compile(r"^[ ]{0,3}\[[^\]]+\]:[ \t]+\S")
+_ATTR_ID_RE = re.compile(r'\bid="([^"]+)"')
+
+
+def _collect_reference_defs(md_text: str) -> str:
+    """Collect Markdown link reference definitions outside code fences."""
+    defs: list[str] = []
+    for line, state, _marker in _iter_with_fence_state(md_text.split("\n")):
+        if state == "outside" and _REF_LINK_DEF_RE.match(line):
+            defs.append(line)
+    return "\n".join(defs)
 
 
 def _extract_callout_blocks(md_text: str) -> tuple[str, list[tuple[str, str, str, str, str]]]:
@@ -673,11 +727,11 @@ def _extract_callout_blocks(md_text: str) -> tuple[str, list[tuple[str, str, str
 
     while i < n:
         line, state, _marker = lines[i]
-        if state == "outside" and re.match(r"^[ \t]*>(?:[ \t]?|$)", line):
+        if state == "outside" and _QUOTE_LINE_RE.match(line):
             block_lines: list[str] = []
             j = i
-            while j < n and lines[j][1] == "outside" and re.match(r"^[ \t]*>(?:[ \t]?|$)", lines[j][0]):
-                block_lines.append(re.sub(r"^[ \t]*>[ \t]?", "", lines[j][0], count=1))
+            while j < n and lines[j][1] == "outside" and _QUOTE_LINE_RE.match(lines[j][0]):
+                block_lines.append(re.sub(r"^[ ]{0,3}>[ \t]?", "", lines[j][0], count=1))
                 j += 1
             inner_md = "\n".join(block_lines)
             gfm = _MD_GFM_ALERT_RE.match(inner_md)
@@ -704,6 +758,22 @@ def _extract_callout_blocks(md_text: str) -> tuple[str, list[tuple[str, str, str
     return "\n".join(out), callouts
 
 
+def _dedupe_callout_ids(callout_html: str, used_ids: set[str]) -> str:
+    """Disambiguate any heading/element ID inside a callout that collides with outer IDs."""
+
+    def _replace_id(match: re.Match[str]) -> str:
+        base = match.group(1)
+        candidate = base
+        suffix = 1
+        while candidate in used_ids:
+            candidate = f"{base}-{suffix}"
+            suffix += 1
+        used_ids.add(candidate)
+        return f'id="{candidate}"'
+
+    return _ATTR_ID_RE.sub(_replace_id, callout_html)
+
+
 def _render_markdown_body(md_text: str) -> tuple[str, str]:
     """Run markdown -> sanitize -> wrap tables/code blocks. Returns (html, toc)."""
     md_text = _clean_code_fence_annotations(md_text)
@@ -720,10 +790,19 @@ def _render_markdown_body(md_text: str) -> tuple[str, str]:
 
 def _md_to_html(md_text: str) -> tuple[str, str]:
     """Convert markdown to HTML. Returns (content_html, toc_html)."""
+    ref_defs = _collect_reference_defs(md_text)
     outer_md, callouts = _extract_callout_blocks(md_text)
     content_html, raw_toc = _render_markdown_body(outer_md)
+    # Run heading decoration and step timelines on outer HTML BEFORE inserting
+    # callout bodies so step wrappers never cross a callout boundary.
+    content_html = _decorate_headings_and_lead(content_html)
+    content_html = _enhance_numbered_steps(content_html)
+
+    used_ids = set(_ATTR_ID_RE.findall(content_html))
     for token, kind, label, icon_svg, inner_md in callouts:
-        inner_html, _ = _render_markdown_body(inner_md)
+        scoped_md = f"{inner_md}\n\n{ref_defs}" if ref_defs else inner_md
+        inner_html, _ = _render_markdown_body(scoped_md)
+        inner_html = _dedupe_callout_ids(inner_html, used_ids)
         callout_html = (
             f'<div class="callout callout-{kind}" role="note">'
             f'<div class="callout-title">{icon_svg}<span>{label}</span></div>'
@@ -731,9 +810,8 @@ def _md_to_html(md_text: str) -> tuple[str, str]:
             "</div>"
         )
         content_html = content_html.replace(f"<p>{token}</p>", callout_html, 1)
+
     content_html = _upgrade_callouts(content_html)
-    content_html = _decorate_headings_and_lead(content_html)
-    content_html = _enhance_numbered_steps(content_html)
     toc_html = _sanitize_html(raw_toc)
     return content_html, toc_html
 
@@ -831,9 +909,6 @@ def render_index(
 
     primary_cta = start_pages[0] if start_pages else (all_pages[0] if all_pages else None)
 
-    # Show all remaining groups in the clean 2-column directory. If the first
-    # group has extra pages beyond the 3 Start-Here tiles, keep those or show
-    # the remaining groups without repeating the exact same 3 tiles verbatim.
     start_slugs = {p["slug"] for p in start_pages}
     directory_groups: list[dict[str, Any]] = []
     for grp in navigation:

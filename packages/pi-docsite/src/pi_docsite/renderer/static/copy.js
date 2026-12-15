@@ -91,22 +91,31 @@
   document.querySelectorAll('[data-copy-text]').forEach(function(btn) {
     if (btn.getAttribute('data-copy-bound') === 'true') return;
     btn.setAttribute('data-copy-bound', 'true');
+    var original = btn.textContent;
+    var resetTimer = null;
     btn.addEventListener('click', function() {
       var text = btn.getAttribute('data-copy-text') || '';
-      var original = btn.textContent;
+      if (resetTimer) {
+        clearTimeout(resetTimer);
+        resetTimer = null;
+      }
       writeClipboard(
         text,
         function() {
           btn.textContent = 'Copied';
           btn.classList.add('copied');
-          setTimeout(function() {
+          resetTimer = setTimeout(function() {
             btn.textContent = original;
             btn.classList.remove('copied');
+            resetTimer = null;
           }, 1800);
         },
         function() {
           btn.textContent = 'Failed';
-          setTimeout(function() { btn.textContent = original; }, 1800);
+          resetTimer = setTimeout(function() {
+            btn.textContent = original;
+            resetTimer = null;
+          }, 1800);
         }
       );
     });
