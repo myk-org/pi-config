@@ -73,6 +73,9 @@ export function SettingsPanel({ sendCmd, onMessage, notify, cwd }: Props) {
   // settings-data it accepts — the durable identity of "my settings file"
   // across worktrees/subdirs of one repo (Qodo R5).
   const settingsPathRef = useRef<string | null>(null);
+  const settingsChainRef = useRef<string[] | null>(null);
+  const hasLoadedRef = useRef<boolean>(false);
+  const ancestorRefreshNeededRef = useRef<boolean>(false);
 
   useEffect(() => {
     return () => {
@@ -112,6 +115,10 @@ export function SettingsPanel({ sendCmd, onMessage, notify, cwd }: Props) {
       log.warn("setting write failed", { key: pending.key, kind: pending.kind, error: errorText });
       notify(`Failed to ${pending.kind} ${pending.key}${errorText ? `: ${errorText}` : ""}`, "error");
     }
+    if (ancestorRefreshNeededRef.current) {
+      ancestorRefreshNeededRef.current = false;
+      sendCmd("settings-get", { scope, refreshReason: "ancestor" });
+    }
   };
 
   const armPending = (key: string, kind: "save" | "clear", submittedDraft?: unknown, hasSubmittedDraft = false) => {
@@ -142,6 +149,9 @@ export function SettingsPanel({ sendCmd, onMessage, notify, cwd }: Props) {
     // otherwise the stale path rejected the new project's payload and the
     // panel stayed blank until remounted (Qodo R6).
     settingsPathRef.current = null;
+    settingsChainRef.current = null;
+    hasLoadedRef.current = false;
+    ancestorRefreshNeededRef.current = false;
     setData(null);
     setDraft({});
     setErrors({});
@@ -149,24 +159,36 @@ export function SettingsPanel({ sendCmd, onMessage, notify, cwd }: Props) {
     sendCmd("settings-get", { scope });
     return onMessage((ev: any) => {
       if (ev.type === "settings-data" && ev.scope === scope) {
-        // Project-scoped payloads must describe THIS panel's settings file.
-        // Preferred identity: the resolved settings file path — two sessions
-        // in different worktrees/subdirs of one repo share the same file.
-        // Fallback (older daemons): raw cwd compare. Global scope is
-        // machine-wide and applies to everyone (Qodo R4/R5).
+        // Project-scoped payloads must describe THIS panel's settings file and
+        // effective inheritance chain. Global scope is machine-wide (Qodo R4/R5).
         const sourceCwd = (ev as any).sourceCwd as string | undefined;
         const evPath = (ev as any).settingsPath as string | undefined;
+        const evRoot = ((ev as any).settingsRoot as string | undefined) || (evPath ? evPath.replace(/[/\\]\.pi[/\\][^/\\]+$/, "") : "");
+        const evChain = Array.isArray((ev as any).settingsChain) ? ((ev as any).settingsChain as string[]) : undefined;
         const ownPath = settingsPathRef.current;
+        const ownChain = settingsChainRef.current;
         const mine = (cwd ?? "").replace(/\/+$/, "");
         const isBroadcast = Boolean(sourceCwd);
+        const isAncestorRefresh = (ev as any).refreshReason === "ancestor";
         if (scope === "project") {
           if (!ownPath) {
-            // Identity not yet learned: only the panel's OWN settings-get
-            // reply (never a broadcast — those carry sourceCwd) may establish
-            // it, so a foreign project's broadcast arriving first cannot
-            // seize the filter (Qodo R7).
             if (isBroadcast) {
               log.debug("ignoring broadcast before own settings identity is learned", {});
+              return;
+            }
+          } else if (isBroadcast && ownChain && evChain) {
+            if (evChain.join("\0") !== ownChain.join("\0")) {
+              if (evRoot && ownChain.includes(evRoot)) {
+                if (pendingOpRef.current) {
+                  ancestorRefreshNeededRef.current = true;
+                  log.debug("ancestor project settings changed — deferring refresh until pending save settles", { evRoot });
+                } else {
+                  log.debug("ancestor project settings changed — refreshing own effective settings", { evRoot });
+                  sendCmd("settings-get", { scope, refreshReason: "ancestor" });
+                }
+              } else {
+                log.debug("ignoring settings broadcast for a different inheritance chain", { evPath, ownPath });
+              }
               return;
             }
           } else if (evPath && evPath !== ownPath) {
@@ -177,14 +199,21 @@ export function SettingsPanel({ sendCmd, onMessage, notify, cwd }: Props) {
             return;
           }
         }
+        const isInitialLoad = !hasLoadedRef.current;
+        hasLoadedRef.current = true;
         if (evPath) settingsPathRef.current = evPath;
+        if (evChain && !isBroadcast) settingsChainRef.current = evChain;
         log.debug("settings payload received", { scope, keys: (ev as any).keys?.length });
+        const hasPendingForScope = !isAncestorRefresh && pendingOpRef.current?.scope === scope;
         setData(ev as SettingsData);
-        setDraft({});
-        setErrors({});
-        // A refreshed payload is the success ack for a pending write in THIS
-        // scope — never for one armed in the other scope (Qodo R2).
-        if (pendingOpRef.current?.scope === scope) settlePending(true);
+        // Only clear unsaved drafts on initial load, an exact-chain broadcast (save on this file),
+        // or the reply acknowledging this tab's pending save — never on ancestor refreshes or
+        // another tab's read-only settings-get reply.
+        if (!isAncestorRefresh && (isInitialLoad || isBroadcast || hasPendingForScope)) {
+          setDraft({});
+          setErrors({});
+        }
+        if (hasPendingForScope) settlePending(true);
       }
       if (ev.type === "settings-error") {
         if (ev.scope !== undefined && ev.scope !== scope) return; // other scope's panel handles it

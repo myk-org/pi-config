@@ -34,12 +34,14 @@ import {
   type SettingsKeyDef,
   type SettingsScope,
   cloneDefaultValue,
-  getCachedSettingsLayers,
+  getEffectiveSettingsLayers,
   getFilePathForScope,
   isOrderSensitiveDeepEqual,
+  nearestRealPath,
   readSettingsFile,
   resolveSetting,
   updateSettingsTransaction,
+  validateProjectSettingsWriteTarget,
   validateSetting,
 } from "./project-settings.js";
 import {
@@ -368,7 +370,7 @@ export function registerSettingsTools(pi: ExtensionAPI): void {
     }),
     async execute(_callId, params, _signal, _onUpdate, ctx) {
       const cwd = ctx.cwd || process.cwd();
-      const layers = getCachedSettingsLayers(cwd, { verifyFresh: true }) as {
+      const layers = getEffectiveSettingsLayers(cwd, { verifyFresh: true }) as {
         global: Record<string, unknown>;
         project: Record<string, unknown>;
       };
@@ -592,11 +594,19 @@ export function registerSettingsTools(pi: ExtensionAPI): void {
           );
         }
 
-        const scopeFile = getFilePathForScope(scope, cwd);
         const pairedModelKey = PAIRED_MODEL_KEYS[key];
 
         let reconfirmNote: string | undefined;
         for (let attempt = 0; attempt <= MAX_CONFLICT_REPROMPTS; attempt++) {
+          if (scope === "project") {
+            const targetCheck = validateProjectSettingsWriteTarget(cwd);
+            if (!targetCheck.ok) {
+              log.warn("settings_set_project_target_refused", { key, scope, cwd, error: targetCheck.error });
+              return errorResult(`Refused: ${targetCheck.error} (${targetCheck.file}).`);
+            }
+          }
+          const scopeFile = getFilePathForScope(scope, cwd);
+          const approvedRealPath = nearestRealPath(scopeFile);
           const current = readSettingsFile(scopeFile);
           if (current === null) {
             log.warn("settings_set_corrupt_file", { key, scope, scopeFile });
@@ -745,7 +755,10 @@ export function registerSettingsTools(pi: ExtensionAPI): void {
             });
           }
 
-          const result = updateSettingsTransaction(cwd, scope, mutations);
+          const result = updateSettingsTransaction(cwd, scope, mutations, {
+            expectedFilePath: scopeFile,
+            expectedRealPath: approvedRealPath,
+          });
 
           if (!result.ok) {
             if (result.reason === "conflict" && attempt < MAX_CONFLICT_REPROMPTS) {

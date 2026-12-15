@@ -19,7 +19,15 @@ import { isLiveLegacyDaemonFile } from "../pidiff/lockfile.js";
 import { acquireMtimeFileLock } from "../shared/file-lock.js";
 import { createLogger } from "../shared/logger.js";
 import { isPiOneshotInvocation } from "../shared/oneshot.js";
-import { getGlobalSettingsPath, getSettingDynamic, getSettingsPath, readSettingsObject, SETTINGS_KEYS } from "./project-settings.js";
+import {
+  findSettingsFile,
+  getGlobalSettingsPath,
+  getSettingDynamic,
+  nearestRealPath,
+  readSettingsObject,
+  resolveProjectSettingsRoots,
+  SETTINGS_KEYS,
+} from "./project-settings.js";
 import { getProjectRunDir, getProjectTmpDir } from "./utils.js";
 
 const log = createLogger("tmp_cleanup");
@@ -252,8 +260,14 @@ function acquireLock(lockPath: string): (() => void) | null {
  * `PI_PROJECT_TMP_MAX_SIZE` overrides a global/seeded default cleanly.
  */
 function rawSizeSetting(cwd: string): unknown {
-  const projectVal = readSettingsObject(getSettingsPath(cwd)).project_tmp_max_size;
-  if (projectVal !== undefined) return projectVal;
+  const globalReal = nearestRealPath(getGlobalSettingsPath());
+  for (const root of resolveProjectSettingsRoots(cwd)) {
+    const file = findSettingsFile(path.join(root, ".pi"), { migrate: false });
+    if (!file) continue;
+    if (nearestRealPath(file) === globalReal) continue;
+    const projectVal = readSettingsObject(file).project_tmp_max_size;
+    if (projectVal !== undefined) return projectVal;
+  }
 
   const envVal = process.env.PI_PROJECT_TMP_MAX_SIZE;
   if (envVal !== undefined && envVal !== "") return envVal;

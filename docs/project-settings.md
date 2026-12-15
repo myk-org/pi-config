@@ -6,13 +6,36 @@ covers the machinery underneath: the schema source, the CLI, prompt injection, a
 
 ## Settings Files and Resolution
 
-Settings live in `.pi/pi-config-settings.json` at the repository root; a global fallback lives at
-`~/.pi/pi-config-settings.json`. Values resolve project file → environment variable → global file →
-default (`global_only` keys skip the project layer and resolve environment variable → global file →
-default). **Security exception (`outside_cwd_access`):** resolves with most-restrictive-wins
-precedence (`deny > ask > allow`) across global and project scopes (and inherited
-`PI_CWD_BOUNDARY_MODE` in subagent/peer children) so a project setting can never weaken a stricter
-global restriction. Its paired allowlists (`outside_cwd_allowlist` for external paths and
+Project settings live in `.pi/pi-config-settings.json` (in `cwd`, enclosing project directories,
+or the repository root); a global fallback lives at `~/.pi/pi-config-settings.json`. Values
+resolve nearest project file → enclosing ancestor project files → environment variable → global
+file → default (`global_only` keys skip all project layers and resolve environment variable →
+global file → default).
+
+**Bottom-to-top directory inheritance:** `resolveSetting()`, `GET /api/settings`, `settings_get`,
+`/pi-config-settings`, PiDash Settings, and `myk-pi-tools settings` walk bottom-to-top on
+canonical (`realpath`) directories starting from `cwd` itself — working identically for plain
+nested folders and nested git repositories (via either `cwd` or `git -C <nested-repo>`). Nearest
+settings win per key (`Y > X > ... > env > global > default`): if folder `Y` inside `X` defines
+`.pi/pi-config-settings.json`, `Y`'s keys win and unset keys fall back to `X`; if folder `Z`
+inside `X` has none, `X`'s settings apply. Out-of-tree linked git worktrees also append their main
+checkout root (and its bounded ancestors) after `cwd`'s directory chain when not already visited
+and within the same isolation boundary. The walk stops strictly before `$HOME` (global `~/.pi` is
+never treated as a project layer), any `.pi` directory component (isolating `.pi/tmp/` and
+`.pi/sandboxes/`), OS temp roots (`tmpdir()`, `/tmp`), `GIT_CEILING_DIRECTORIES`, and `/`.
+Ancestor reads never trigger legacy `.jsonc` migration (only `cwd` itself and its own repository root migrate). Because walk-up uses canonical realpaths,
+a symlink inside `X` pointing to an external path walks from the real target and never inherits
+`X`'s settings. Project-scope writes (`getSettingsPath`, `getFilePathForScope`, `updateSetting`,
+`/pi-config-settings`, `settings_set`) and repository-level security readers (`tool_permissions`,
+`restricted_folders`, `dangerous_command_allowlist`, `outside_cwd_allowlist`) stay unified on
+`resolveRepoRoot(cwd)/.pi/pi-config-settings.json` so saved security rules always apply, a
+subfolder adding an unrelated key cannot drop repo protections, and writes never mutate enclosing
+parent repositories or blocked stop directories.
+
+**Security exception (`outside_cwd_access`):** resolves with most-restrictive-wins
+precedence (`deny > ask > allow`) across global and all enclosing project layers (plus inherited
+`PI_CWD_BOUNDARY_MODE` in subagent/peer children) so neither a project nor a nested repository can
+weaken a stricter parent or global restriction. Its paired allowlists (`outside_cwd_allowlist` for external paths and
 `outside_symlinks_cwd_allowlist` for symlinks inside `cwd`) are terminal-only, agent-edit protected,
 and honor global entries plus **untracked** project settings only (mirroring
 `dangerous_command_allowlist`). When a global value is deep-equal to the schema default and neither project nor env

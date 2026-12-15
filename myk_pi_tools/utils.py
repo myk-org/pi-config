@@ -37,6 +37,46 @@ def print_stderr(msg: str) -> None:
     print(msg, file=sys.stderr)
 
 
+def _resolve_submodule_primary_checkout(git_common: Path, work_dir: str | None) -> Path | None:
+    """Resolve the primary checkout of a submodule (shared across linked worktrees of that submodule)."""
+    common_cfg = git_common / "config"
+    wt_cfg_enabled = False
+    if common_cfg.is_file():
+        ext = subprocess.run(
+            ["git", "config", "--bool", "--includes", "--file", str(common_cfg), "--get", "extensions.worktreeConfig"],
+            cwd=work_dir,
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        wt_cfg_enabled = ext.returncode == 0 and ext.stdout.strip() == "true"
+
+    candidates = ("config.worktree", "config") if wt_cfg_enabled else ("config",)
+    for cfg_name in candidates:
+        cfg_file = git_common / cfg_name
+        if not cfg_file.is_file():
+            continue
+        cfg = subprocess.run(
+            ["git", "config", "--includes", "--file", str(cfg_file), "--get", "core.worktree"],
+            cwd=work_dir,
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        if cfg.returncode == 0 and cfg.stdout.strip():
+            return (git_common / cfg.stdout.strip()).resolve()
+    top = subprocess.run(
+        ["git", "rev-parse", "--show-toplevel"],
+        cwd=work_dir,
+        capture_output=True,
+        text=True,
+        timeout=5,
+    )
+    if top.returncode == 0 and top.stdout.strip():
+        return Path(top.stdout.strip())
+    return None
+
+
 def find_git_root(cwd: Path | None = None) -> Path:
     """Detect the main git repo root (resolving through git worktrees).
 
@@ -59,7 +99,12 @@ def find_git_root(cwd: Path | None = None) -> Path:
             timeout=5,
         )
         if result.returncode == 0 and result.stdout.strip():
-            return Path(result.stdout.strip()).parent
+            git_common = Path(result.stdout.strip())
+            if "/.git/modules/" in git_common.as_posix():
+                sub_root = _resolve_submodule_primary_checkout(git_common, work_dir)
+                if sub_root is not None:
+                    return sub_root
+            return git_common.parent
         if result.returncode == 128 and "not a git repository" in result.stderr.lower():
             raise RuntimeError(f"git rev-parse failed: {result.stderr.strip()}")
 
@@ -75,6 +120,10 @@ def find_git_root(cwd: Path | None = None) -> Path:
             if not git_dir.is_absolute():
                 base = cwd if cwd is not None else Path.cwd()
                 git_dir = (base / git_dir).resolve()
+            if "/.git/modules/" in git_dir.as_posix():
+                sub_root = _resolve_submodule_primary_checkout(git_dir, work_dir)
+                if sub_root is not None:
+                    return sub_root
             return git_dir.parent
 
         result = subprocess.run(

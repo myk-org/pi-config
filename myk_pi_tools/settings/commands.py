@@ -9,6 +9,7 @@ import math
 import os
 import re
 import subprocess
+import tempfile
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -280,10 +281,11 @@ def _migrate_legacy_settings(settings_dir: Path, scope: str = "project") -> None
     log.info("settings_legacy_jsonc_migrated path=%s", legacy)
 
 
-def _find_settings_file(directory: Path, scope: str = "project") -> Path | None:
-    """Find the settings file, migrating a legacy `.jsonc` away first. Scope defaults to
+def _find_settings_file(directory: Path, scope: str = "project", *, migrate: bool = True) -> Path | None:
+    """Find the settings file, optionally migrating a legacy `.jsonc` away first. Scope defaults to
     `project`: only the global callers opt into the weaker tracked-file refusal."""
-    _migrate_legacy_settings(directory, scope)
+    if migrate:
+        _migrate_legacy_settings(directory, scope)
     for name in SETTINGS_FILENAMES:
         p = directory / name
         if p.is_file():
@@ -372,12 +374,205 @@ def _parse_podman_memory(raw: Any) -> str | None:
     return f"{amount}{unit}"
 
 
-def _resolve_repo_root(cwd: Path | None = None) -> Path:
+def _default_resolve_repo_root(cwd: Path | None = None) -> Path:
     """Resolve main repo root via git-common-dir (matches TS resolveRepoRoot)."""
     try:
         return find_git_root(cwd)
     except RuntimeError:
         return Path(cwd) if cwd is not None else Path.cwd()
+
+
+_resolve_repo_root = _default_resolve_repo_root
+
+
+def _collect_home_stop_dirs() -> set[str]:
+    """Collect canonical home directories so `~/.pi` is never treated as a project layer."""
+    homes: set[str] = set()
+
+    def _add(raw: str | os.PathLike[str] | None) -> None:
+        if raw is None:
+            return
+        text = os.fspath(raw).strip()
+        if not text:
+            return
+        homes.add(os.path.realpath(text))
+
+    try:
+        _add(Path.home())
+    except RuntimeError:
+        pass
+    _add(os.environ.get("HOME"))
+    return homes
+
+
+def _collect_ancestor_stop_sets() -> tuple[set[str], set[str]]:
+    """Collect canonical (temp_stops, ceiling_stops) matching Node os.tmpdir() + /tmp + GIT_CEILING_DIRECTORIES."""
+    temp_stops: set[str] = set()
+    ceiling_stops: set[str] = set()
+
+    def _add(target: set[str], raw: str | os.PathLike[str] | None) -> None:
+        if raw is None:
+            return
+        text = os.fspath(raw).strip()
+        if not text:
+            return
+        target.add(os.path.realpath(text))
+
+    # Match Node os.tmpdir() selection exactly:
+    # - POSIX: TMPDIR → TMP → TEMP → /tmp
+    # - Windows: TEMP → TMP → tempfile.gettempdir()
+    if os.name == "nt":
+        selected_tmp = os.environ.get("TEMP") or os.environ.get("TMP") or tempfile.gettempdir()
+    else:
+        selected_tmp = os.environ.get("TMPDIR") or os.environ.get("TMP") or os.environ.get("TEMP") or "/tmp"
+    _add(temp_stops, selected_tmp)
+    _add(temp_stops, "/tmp")
+
+    raw_ceiling = os.environ.get("GIT_CEILING_DIRECTORIES")
+    if raw_ceiling:
+        for entry in raw_ceiling.split(os.pathsep):
+            trimmed = entry.strip()
+            if trimmed and os.path.isabs(trimmed):
+                _add(ceiling_stops, trimmed)
+
+    return temp_stops, ceiling_stops
+
+
+def _is_strict_ancestor_dir(ancestor: Path, descendant: Path) -> bool:
+    """True when canonical `ancestor` is a strict parent/ancestor of canonical `descendant`."""
+    try:
+        rel = os.path.relpath(str(descendant), str(ancestor))
+    except ValueError:
+        return False
+    return rel not in ("", ".") and rel != ".." and not rel.startswith(f"..{os.sep}") and not os.path.isabs(rel)
+
+
+def _classify_stop_dir(
+    directory: Path,
+    home_stops: set[str],
+    temp_stops: set[str],
+    ceiling_stops: set[str],
+) -> tuple[str, Path] | None:
+    key = str(directory)
+    if key in home_stops:
+        return ("home", directory)
+    if directory.name == ".pi":
+        return ("dot_pi", directory)
+    if directory.parent == directory:
+        return ("fs_root", directory)
+    if key in ceiling_stops:
+        return ("ceiling", directory)
+    if key in temp_stops:
+        return ("temp", directory)
+    return None
+
+
+def _walk_bounded_up(
+    start_real: Path,
+    home_stops: set[str],
+    temp_stops: set[str],
+    ceiling_stops: set[str],
+    visited: set[str],
+    roots: list[Path],
+    first_entry: Path | None = None,
+    *,
+    allow_start_at_stop: bool = False,
+) -> tuple[str, Path | None]:
+    start_stop = _classify_stop_dir(start_real, home_stops, temp_stops, ceiling_stops)
+    if start_stop is not None:
+        if allow_start_at_stop and start_stop[0] not in ("home", "dot_pi", "fs_root"):
+            if str(start_real) not in visited:
+                visited.add(str(start_real))
+                roots.append(first_entry if first_entry is not None else start_real)
+        return start_stop
+
+    if str(start_real) not in visited:
+        visited.add(str(start_real))
+        roots.append(first_entry if first_entry is not None else start_real)
+
+    current = start_real
+    while True:
+        parent = current.parent
+        if parent == current:
+            return ("fs_root", parent)
+        parent_stop = _classify_stop_dir(parent, home_stops, temp_stops, ceiling_stops)
+        if parent_stop is not None:
+            return parent_stop
+        if str(parent) not in visited:
+            visited.add(str(parent))
+            roots.append(parent)
+        current = parent
+
+
+def _enclosing_dot_pi_dir(directory: Path) -> Path | None:
+    current = directory
+    while True:
+        parent = current.parent
+        if parent == current:
+            return None
+        if parent.name == ".pi":
+            return parent
+        current = parent
+
+
+def _crosses_enclosing_isolation_boundary(
+    real_start: Path,
+    real_main: Path,
+    temp_stops: set[str],
+    ceiling_stops: set[str],
+) -> bool:
+    dot_pi = _enclosing_dot_pi_dir(real_start)
+    if dot_pi is not None and not _is_strict_ancestor_dir(dot_pi, real_main):
+        return True
+    for ceiling in ceiling_stops:
+        c_path = Path(ceiling)
+        if _is_strict_ancestor_dir(c_path, real_start) and not _is_strict_ancestor_dir(c_path, real_main):
+            return True
+    for temp_stop in temp_stops:
+        t_path = Path(temp_stop)
+        if _is_strict_ancestor_dir(t_path, real_start) and not _is_strict_ancestor_dir(t_path, real_main):
+            return True
+    return False
+
+
+def _resolve_project_settings_roots(cwd: Path | None = None) -> list[Path]:
+    """Return ordered directories bottom-to-top from canonical `cwd` itself, with bounded worktree fallback."""
+    custom_resolver = _resolve_repo_root is not _default_resolve_repo_root
+    start_dir = _resolve_repo_root(cwd) if custom_resolver else (Path(cwd) if cwd is not None else Path.cwd())
+    real_start = Path(os.path.realpath(start_dir))
+
+    home_stops = _collect_home_stop_dirs()
+    temp_stops, ceiling_stops = _collect_ancestor_stop_sets()
+    roots: list[Path] = []
+    visited: set[str] = set()
+
+    _walk_bounded_up(
+        real_start,
+        home_stops,
+        temp_stops,
+        ceiling_stops,
+        visited,
+        roots,
+        first_entry=start_dir,
+        allow_start_at_stop=custom_resolver,
+    )
+
+    if not custom_resolver and roots:
+        try:
+            main_root = find_git_root(cwd)
+        except RuntimeError:
+            main_root = None
+
+        if main_root is not None:
+            real_main = Path(os.path.realpath(main_root))
+            if (
+                str(real_main) not in visited
+                and not _is_strict_ancestor_dir(real_main, real_start)
+                and not _crosses_enclosing_isolation_boundary(real_start, real_main, temp_stops, ceiling_stops)
+            ):
+                _walk_bounded_up(real_main, home_stops, temp_stops, ceiling_stops, visited, roots)
+
+    return roots
 
 
 def _is_number(value: Any) -> bool:
@@ -798,25 +993,50 @@ class _SettingsContext:
     project_path: Path
     project: dict[str, Any]
     global_settings: dict[str, Any]
+    project_layers: tuple[tuple[Path, dict[str, Any]], ...]
 
 
 def _load_settings_context(cwd: Path | None = None) -> _SettingsContext:
-    """Resolve repo root and load project/global settings in a single pass."""
-    root = _resolve_repo_root(cwd)
-    pi_dir = root / ".pi"
-    project_path = _find_settings_file(pi_dir) or (pi_dir / SETTINGS_FILENAMES[0])
-    project_raw = _read_settings_raw(project_path)
-    project = _coerce_settings_dict(project_raw) if project_raw is not None else {}
-
+    """Resolve repo root and load project/global settings (including bounded ancestors) in a single pass."""
     global_path = _find_settings_file(Path.home() / ".pi", scope="global") or (
         Path.home() / ".pi" / SETTINGS_FILENAMES[0]
     )
+    global_real = os.path.realpath(global_path)
+
+    roots = _resolve_project_settings_roots(cwd)
+    root = roots[0] if roots else _resolve_repo_root(cwd)
+    pi_dir = root / ".pi"
+    project_path = _find_settings_file(pi_dir) or (pi_dir / SETTINGS_FILENAMES[0])
+    project_raw = _read_settings_raw(project_path) if roots and os.path.realpath(project_path) != global_real else None
+    project = _coerce_settings_dict(project_raw) if project_raw is not None else {}
+
+    project_layers: list[tuple[Path, dict[str, Any]]] = []
+    if roots:
+        own_repo_root_real = (
+            os.path.realpath(_resolve_repo_root(cwd))
+            if len(roots) > 1 and _resolve_repo_root is _default_resolve_repo_root
+            else ""
+        )
+        if os.path.realpath(project_path) != global_real:
+            project_layers.append((project_path, project))
+        for anc_root in roots[1:]:
+            allow_migrate = bool(own_repo_root_real) and os.path.realpath(anc_root) == own_repo_root_real
+            anc_path = _find_settings_file(anc_root / ".pi", migrate=allow_migrate)
+            if anc_path is None:
+                continue
+            if os.path.realpath(anc_path) == global_real:
+                continue
+            anc_raw = _read_settings_raw(anc_path)
+            anc_dict = _coerce_settings_dict(anc_raw) if anc_raw is not None else {}
+            project_layers.append((anc_path, anc_dict))
+
     global_settings = _load_settings_file(global_path)
     return _SettingsContext(
         root=root,
         project_path=project_path,
         project=project,
         global_settings=global_settings,
+        project_layers=tuple(project_layers),
     )
 
 
@@ -849,9 +1069,30 @@ def _resolve_outside_cwd_access(ctx: _SettingsContext) -> str:
         effective = env_val
     else:
         global_val = _extract_file_value(ctx.global_settings, "outside_cwd_access", meta)
-        project_val = _extract_file_value(ctx.project, "outside_cwd_access", meta)
         g_mode = global_val if isinstance(global_val, str) and global_val in _OUTSIDE_CWD_MODE_RANK else "allow"
-        p_mode = project_val if isinstance(project_val, str) and project_val in _OUTSIDE_CWD_MODE_RANK else "allow"
+        p_mode = "allow"
+        winning_path: Path | None = None
+        winning_idx = -1
+        for idx, (layer_path, layer_dict) in enumerate(ctx.project_layers):
+            layer_val = _extract_file_value(layer_dict, "outside_cwd_access", meta)
+            if not (isinstance(layer_val, str) and layer_val in _OUTSIDE_CWD_MODE_RANK):
+                continue
+            if winning_idx == -1 or _OUTSIDE_CWD_MODE_RANK[layer_val] > _OUTSIDE_CWD_MODE_RANK[p_mode]:
+                p_mode = layer_val
+                winning_path = layer_path
+                winning_idx = idx
+        global_wins = (
+            isinstance(global_val, str)
+            and global_val in _OUTSIDE_CWD_MODE_RANK
+            and global_val != "allow"
+            and _OUTSIDE_CWD_MODE_RANK[g_mode] >= _OUTSIDE_CWD_MODE_RANK[p_mode]
+        )
+        if not global_wins and winning_idx > 0 and winning_path is not None:
+            log.debug(
+                "setting_inherited_from_ancestor key=outside_cwd_access cwd=%s inherited_from=%s",
+                ctx.root,
+                winning_path,
+            )
         effective = g_mode if _OUTSIDE_CWD_MODE_RANK[g_mode] >= _OUTSIDE_CWD_MODE_RANK[p_mode] else p_mode
     if os.environ.get("PI_SUBAGENT_CHILD") == "1" or os.environ.get("PI_COMS_SUPERVISED_PEER") == "1":
         inherited = (os.environ.get("PI_CWD_BOUNDARY_MODE") or "").strip().lower()
@@ -864,10 +1105,10 @@ def _resolve_outside_cwd_access(ctx: _SettingsContext) -> str:
 
 
 def _resolve_key(key: str, ctx: _SettingsContext) -> SettingValue:
-    """Resolve one setting: project (skipped for global_only) → env → global → default.
+    """Resolve one setting: project (with bounded ancestors, skipped for global_only) → env → global → default.
 
     Special case: `outside_cwd_access` uses most-restrictive-wins (`deny > ask > allow`)
-    so a project setting can never weaken a stricter global or env restriction.
+    so a project setting can never weaken a stricter global, ancestor, or env restriction.
     """
     if key == "outside_cwd_access":
         return _resolve_outside_cwd_access(ctx)
@@ -875,9 +1116,17 @@ def _resolve_key(key: str, ctx: _SettingsContext) -> SettingValue:
     meta = SETTINGS_KEYS[key]
 
     if not meta.get("global_only"):
-        project_val = _extract_file_value(ctx.project, key, meta)
-        if project_val is not None:
-            return project_val
+        for idx, (layer_path, layer_dict) in enumerate(ctx.project_layers):
+            project_val = _extract_file_value(layer_dict, key, meta)
+            if project_val is not None:
+                if idx > 0:
+                    log.debug(
+                        "setting_inherited_from_ancestor key=%s cwd=%s inherited_from=%s",
+                        key,
+                        ctx.root,
+                        layer_path,
+                    )
+                return project_val
 
     env_val = _resolve_env(key, meta)
     if env_val is not None:

@@ -10,6 +10,7 @@
  */
 
 import { execFile } from "node:child_process";
+import { dirname } from "node:path";
 import { promisify } from "node:util";
 
 const execFileAsync = promisify(execFile);
@@ -50,6 +51,8 @@ import {
   loadGlobalSettings,
   loadProjectSettings,
   loadSettingsSourceSnapshot,
+  nearestRealPath,
+  resolveProjectSettingsRoots,
   resolveSettingForScope,
   updateSetting,
   validateSetting,
@@ -95,6 +98,11 @@ export interface SettingsPayload {
    * whether a broadcast describes THEIR settings file even when their session
    * cwd is a different worktree/subdir of the same repo (Qodo R5). */
   settingsPath?: string;
+  /** Canonical root directory of `settingsPath` (project scope only) for symlink-safe ancestor matching. */
+  settingsRoot?: string;
+  /** Canonical bottom-to-top project settings chain (project scope only) so panels
+   * distinguish sessions with different ancestor chains and refresh when an ancestor changes. */
+  settingsChain?: string[];
 }
 
 function isSettingsScope(v: unknown): v is SettingsScope {
@@ -133,11 +141,14 @@ export function buildSettingsPayload(cwd: string, scope: unknown): SettingsPaylo
     log.debug("settings_payload_built", { scope, keys: keys.length });
     // Resolved file path (project scope only) — identity of the settings
     // file being described, independent of the session's cwd (Qodo R5).
+    const settingsPath = scope === "project" ? getSettingsPath(cwd) : undefined;
     return {
       scope,
       keys,
       hostResources: getHostResources(),
-      settingsPath: scope === "project" ? getSettingsPath(cwd) : undefined,
+      settingsPath,
+      settingsRoot: settingsPath ? nearestRealPath(dirname(dirname(settingsPath))) : undefined,
+      settingsChain: scope === "project" ? resolveProjectSettingsRoots(cwd) : undefined,
     };
   } catch (e: any) {
     log.warn("settings_payload_failed", { scope, error: e?.message });

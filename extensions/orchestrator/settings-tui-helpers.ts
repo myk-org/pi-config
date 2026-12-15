@@ -10,7 +10,7 @@ import {
   SETTINGS_KEYS,
   cloneDefaultValue,
   formatHostResourcesHint,
-  getCachedSettingsLayers,
+  getEffectiveSettingsLayers,
   getFilePathForScope,
   getHostResources,
   getSettingEnvValue,
@@ -173,6 +173,8 @@ export interface SettingBreakdown {
   set_in: Array<"project" | "global" | "env">;
 }
 
+const OUTSIDE_CWD_RANK: Record<string, number> = { allow: 0, ask: 1, deny: 2 };
+
 /** Build a structured per-scope breakdown for a single known setting key (model/API-safe redacted). */
 export function buildSettingBreakdown(
   cwd: string,
@@ -182,7 +184,7 @@ export function buildSettingBreakdown(
   const def = SETTINGS_KEYS[key];
   if (!def) return null;
 
-  const resolvedLayers = layers ?? (getCachedSettingsLayers(cwd, { verifyFresh: true }) as {
+  const resolvedLayers = layers ?? (getEffectiveSettingsLayers(cwd, { verifyFresh: true }) as {
     global: Record<string, unknown>;
     project: Record<string, unknown>;
   });
@@ -190,13 +192,50 @@ export function buildSettingBreakdown(
   const hasProject = !def.global_only && resolvedLayers.project[key] !== undefined;
   const hasGlobal = resolvedLayers.global[key] !== undefined;
   const hasGlobalOverride = hasGlobal && !isDefaultSettingValue(def, resolvedLayers.global[key]);
-  const envRaw = getSettingEnvValue(key);
-  const hasEnv = envRaw !== undefined;
+  let envRaw: unknown = getSettingEnvValue(key);
+  let hasEnv = envRaw !== undefined;
   const defaultVal = cloneDefaultValue(def);
 
   let source: SettingSource;
   let effectiveRaw: unknown;
-  if (hasProject) {
+  if (key === "outside_cwd_access") {
+    const parseMode = (v: unknown): string | null => {
+      if (typeof v !== "string") return null;
+      const norm = v.trim().toLowerCase();
+      return norm === "allow" || norm === "ask" || norm === "deny" ? norm : null;
+    };
+    const envMode = parseMode(process.env.PI_OUTSIDE_CWD_ACCESS);
+    const isInheritedChild =
+      process.env.PI_SUBAGENT_CHILD === "1" || process.env.PI_COMS_SUPERVISED_PEER === "1";
+    const inheritedMode = isInheritedChild ? parseMode(process.env.PI_CWD_BOUNDARY_MODE) : null;
+    if (envMode) {
+      envRaw = envMode;
+      hasEnv = true;
+      source = "E";
+      effectiveRaw = envMode;
+    } else {
+      const projectMode = hasProject ? parseMode(resolvedLayers.project[key]) : null;
+      const globalMode = hasGlobal ? parseMode(resolvedLayers.global[key]) : null;
+      const pEff = projectMode ?? "allow";
+      const gEff = globalMode ?? "allow";
+      if (OUTSIDE_CWD_RANK[gEff]! >= OUTSIDE_CWD_RANK[pEff]! && globalMode && globalMode !== "allow") {
+        source = "G";
+        effectiveRaw = gEff;
+      } else if (projectMode !== null) {
+        source = "P";
+        effectiveRaw = pEff;
+      } else {
+        source = "D";
+        effectiveRaw = "allow";
+      }
+    }
+    if (inheritedMode && OUTSIDE_CWD_RANK[inheritedMode]! > OUTSIDE_CWD_RANK[String(effectiveRaw)]!) {
+      envRaw = inheritedMode;
+      hasEnv = true;
+      source = "E";
+      effectiveRaw = inheritedMode;
+    }
+  } else if (hasProject) {
     source = "P";
     effectiveRaw = resolvedLayers.project[key];
   } else if (hasEnv) {

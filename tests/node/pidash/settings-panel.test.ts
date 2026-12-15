@@ -555,4 +555,139 @@ describe("PiDash SettingsPanel global_only parity (#1491)", () => {
     assert.ok(saveCmd);
     assert.deepEqual(saveCmd!.extra, { scope: "project", key: "enforce_agent_routing", value: "all" });
   });
+
+  it("preserves unsaved global draft when another tab triggers a read-only global settings-data reply", async () => {
+    const globalPayload = (effective = "initial-model") => ({
+      type: "settings-data",
+      scope: "global",
+      keys: [
+        {
+          key: "advisor_model",
+          type: "string",
+          default: "",
+          stored: effective,
+          effective,
+          source: "G",
+          description: "Background advisor model",
+          group: "Review",
+        },
+      ],
+    });
+
+    const view = await mountWithPayload(terminalOnlyPayload("project"));
+    const globalBtn = elements(view.container, "button").find((b) => b.textContent.trim() === "Global");
+    assert.ok(globalBtn);
+    await act(async () => {
+      globalBtn!.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+    });
+    await view.emit(globalPayload("initial-model"));
+
+    const modelInput = elements(view.container, "input").find(
+      (el) => !el.hasAttribute("disabled") && el.getAttribute("aria-label") !== "Search all settings",
+    ) as HTMLInputElement | undefined;
+    assert.ok(modelInput);
+    await act(async () => {
+      (modelInput as any).value = "unsaved-global-draft";
+      const reactPropsKey = Object.keys(modelInput!).find((k) => k.startsWith("__reactProps$"));
+      (modelInput as any)[reactPropsKey!].onChange({ target: modelInput, currentTarget: modelInput });
+    });
+    assert.equal(modelInput!.value, "unsaved-global-draft");
+
+    // Another tab triggers a read-only global settings-get reply (no sourceCwd, no settingsPath).
+    await view.emit(globalPayload("initial-model"));
+    assert.equal(modelInput!.value, "unsaved-global-draft");
+  });
+
+  it("preserves unsaved draft and does not settle a pending save when an ancestor refresh reply arrives", async () => {
+    const projectPayload = (effective = "initial-model", extra: Record<string, unknown> = {}) => ({
+      type: "settings-data",
+      scope: "project",
+      settingsPath: "/parent/nested/.pi/pi-config-settings.json",
+      settingsRoot: "/parent/nested",
+      settingsChain: ["/parent/nested", "/parent"],
+      keys: [
+        {
+          key: "advisor_model",
+          type: "string",
+          default: "",
+          stored: effective,
+          effective,
+          source: "P",
+          description: "Background advisor model",
+          group: "Review",
+        },
+      ],
+      ...extra,
+    });
+
+    const view = await mountWithPayload(projectPayload("initial-model"));
+    const modelInput = elements(view.container, "input").find(
+      (el) => !el.hasAttribute("disabled") && el.getAttribute("aria-label") !== "Search all settings",
+    ) as HTMLInputElement | undefined;
+    assert.ok(modelInput);
+
+    await act(async () => {
+      (modelInput as any).value = "pending-draft-model";
+      const reactPropsKey = Object.keys(modelInput!).find((k) => k.startsWith("__reactProps$"));
+      (modelInput as any)[reactPropsKey!].onChange({ target: modelInput, currentTarget: modelInput });
+    });
+    const saveBtn = elements(view.container, "button").find((b) => b.textContent.trim() === "Save");
+    assert.ok(saveBtn);
+    await act(async () => {
+      saveBtn!.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+    });
+
+    // An ancestor-triggered refresh arrives while this tab's save is still pending.
+    await view.emit(projectPayload("ancestor-model", { refreshReason: "ancestor" }));
+    assert.equal(modelInput!.value, "pending-draft-model");
+    assert.equal(
+      view.notices.some((n) => n.msg.includes("Saved advisor_model")),
+      false,
+      "ancestor refresh must not falsely confirm a pending save",
+    );
+
+    // When the real save broadcast arrives afterward, the still-pending save settles cleanly.
+    await view.emit(projectPayload("pending-draft-model", { sourceCwd: "/parent/nested" }));
+    assert.equal(
+      view.notices.some((n) => n.msg.includes("Saved advisor_model")),
+      true,
+      "pending save must remain armed across ancestor refresh and settle on real write reply",
+    );
+  });
+
+  it("requests an ancestor-tagged refresh when an enclosing ancestor settingsRoot broadcast arrives", async () => {
+    const view = await mountWithPayload({
+      type: "settings-data",
+      scope: "project",
+      settingsPath: "/parent/nested/.pi/pi-config-settings.json",
+      settingsRoot: "/parent/nested",
+      settingsChain: ["/parent/nested", "/parent"],
+      keys: [
+        {
+          key: "dco",
+          type: "boolean",
+          default: false,
+          effective: false,
+          source: "D",
+          description: "DCO signoff",
+          group: "Git",
+        },
+      ],
+    });
+    const sentBefore = view.sent.length;
+
+    await view.emit({
+      type: "settings-data",
+      scope: "project",
+      sourceCwd: "/symlink-to-parent",
+      settingsPath: "/symlink-to-parent/.pi/pi-config-settings.json",
+      settingsRoot: "/parent",
+      settingsChain: ["/parent"],
+      keys: [],
+    });
+
+    assert.equal(view.sent.length, sentBefore + 1);
+    assert.equal(view.sent.at(-1)?.command, "settings-get");
+    assert.deepEqual(view.sent.at(-1)?.extra, { scope: "project", refreshReason: "ancestor" });
+  });
 });
