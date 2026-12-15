@@ -1,148 +1,167 @@
 ---
 name: pi-docsite
-description: "Generate a static documentation website from Markdown files using pi-docsite. Use when the user asks to build, generate, rebuild, or fix documentation or a docs site, or to add a docs page. Produces deterministic HTML plus llms.txt and a search index."
+description: >-
+  Generate and author documentation sites with pi-docsite. Use when building,
+  rebuilding, fixing, or writing Markdown docs for any project using pi-docsite.
+  Covers CLI flags, --install-skill, enforced Markdown authoring rules (lead
+  summaries, GFM callouts, titled code blocks, stepped guides, link and anchor
+  validation), nav.json, index.md hero frontmatter, and CI hygiene.
 ---
 
 # pi-docsite
 
-Renders a directory of `*.md` into a static site: sidebar navigation, full-text
-search, `llms.txt` / `llms-full.txt` for LLM consumption, and `search-index.json`.
+`pi-docsite` renders a directory of Markdown files (`docs/*.md`) into a deterministic static documentation website
+(`index.html`, `<slug>.html`, `assets/*`, `search-index.json`, `llms.txt`, `llms-full.txt`).
 
-Output is **byte-for-byte reproducible** — the same Markdown always yields the same
-bytes. So if a rebuild shows churn in files you did not touch, something else changed.
+## 1. Installing & Updating This Skill
 
-## Use it
-
-**Prefer `uvx` — it needs no install step and creates no environment drift.**
+Keep your installed `SKILL.md` in sync with the generator version:
 
 ```bash
-uvx pi-docsite --docs-dir docs --tagline "One line describing this project"
+# Install or update for Pi (~/.pi/agent/skills/pi-docsite/SKILL.md)
+uvx pi-docsite --install-skill pi
+
+# Other targets: agents | claude | cursor | gemini | project
+uvx pi-docsite --install-skill project   # <repo>/.pi/skills/pi-docsite/SKILL.md
 ```
 
-If the package is not on PyPI yet (working from a checkout of the generator repo):
+When `pi-docsite` detects a missing or outdated `SKILL.md` during a build, it prints an update command.
+
+## 2. Building & Checking a Documentation Site
 
 ```bash
-uvx --from /path/to/pi-docsite pi-docsite --docs-dir docs
+# Validate docs/*.md and rendered HTML in memory (writes zero files, exits 0/1)
+uvx pi-docsite --check
+
+# Build the static site into docs/
+uvx pi-docsite --docs-dir docs \
+  --tagline "One-line summary of the project" \
+  --install-cmd "uv tool install my-project"
 ```
 
-If the project already depends on it, use the project's environment rather than a
-throwaway one:
+Key flags:
 
-```bash
-uv run pi-docsite --docs-dir docs --tagline "One line describing this project"
-```
-
-Only fall back to `pip`/`python` when `uv` is genuinely unavailable, and say so if you
-do — do not mix the two in one workflow.
-
-Everything is a flag with a derived default. Run `pi-docsite --help` for the full list.
-
-| Flag | Default |
+| Flag | Purpose |
 | --- | --- |
-| `--docs-dir` | `docs/` next to the script |
-| `--project-name` | the git remote's repo name |
-| `--repo-url` | git remote `origin` |
-| `--tagline` | empty |
+| `--check` | Validate all `.md` sources and rendered HTML in memory without writing files |
+| `--docs-dir DIR` | Source directory containing `*.md` and optional `nav.json` (default: `./docs`) |
+| `--project-name NAME` | Override display name (defaults to git remote repo name) |
+| `--repo-url URL` | Override GitHub repository URL (defaults to `origin` remote) |
+| `--tagline TEXT` | One-line subtitle shown in the landing hero and `llms.txt` |
+| `--install-cmd CMD` | Copyable quick-install command pill in the landing hero |
+| `--version VER` | Optional version pill shown in the top bar and footer |
+| `--badge-label LABEL` | Footer generator attribution label (default: `pi-docsite`) |
+| `--install-skill [TARGET]` | Install or update bundled `SKILL.md` and exit |
 
-Identity follows `--docs-dir`, not the script's own location, so the same command works
-from anywhere.
+## 3. Markdown Authoring Rules (Enforced on Every Build)
 
-## Adding a page
+**Always run `uvx pi-docsite --check` after adding or editing any `docs/*.md` or `docs/nav.json` file.**
+`--check` validates every Markdown source and rendered HTML page in memory without writing files, and exits non-zero
+whenever a page violates any rule below (the same checks also run automatically on every full build).
 
-**Write the `.md` file, add one line to `docs/nav.json`, rebuild.** That is the whole
-process. Nothing in the generator needs editing, and a page can never be silently
-invisible.
+### One H1 + Immediate Lead Summary
 
-Each page needs exactly one H1 — that is its title and its sidebar entry. Headings
-inside fenced code blocks do not count.
+- Every page **must** have exactly one `# H1` title.
+- Follow `# H1` immediately with a concise 1–2 sentence intro paragraph (or set `description:` in frontmatter).
+  `pi-docsite` styles this paragraph as the page lead and reuses it as the 1-line summary in the Home page directory,
+  search results, and `llms.txt`.
 
-### docs/nav.json
+```markdown
+---
+description: Install the CLI, add project config, and run your first command in under a minute.
+---
 
-The sidebar layout lives in one reviewable file. Array order is display order, for
-groups and for pages within a group.
+# Quickstart
 
-```json
+Get installed and run your first workflow in under a minute.
+```
+
+### Structured Callouts (GFM Alerts)
+
+- Use GitHub Flavored Alerts for callouts (`NOTE`, `TIP`, `IMPORTANT`, `WARNING`, `CAUTION`). Legacy `> **Note:**`
+  syntax also renders as a callout, but prefer GFM syntax for new docs.
+- Keep callouts concise (1–2 short paragraphs).
+- **Never** cram a long shell pipeline (> 90 chars) into inline backticks inside a callout — use a fenced code block
+  inside the blockquote instead:
+
+```markdown
+> [!NOTE]
+> If global install fails with `EACCES`, configure a user-writable npm prefix:
+>
+> ```bash
+> mkdir -p ~/.npm-global
+> npm config set prefix ~/.npm-global
+> export PATH="$HOME/.npm-global/bin:$PATH"
+> ```
+```
+
+### Fenced Code Blocks (Always Labeled, Optional Filename)
+
+- **Always** declare a language on every fenced code block (`bash`, `python`, `json`, `yaml`, `toml`, `text`, etc.).
+  Never leave bare ```` ``` ```` fences.
+- When showing a Markdown example that contains inner code fences, wrap the outer fence in four backticks
+  (```` ````markdown ````) so the inner 3-backtick fence does not close the block early.
+- Add `title="path/to/file"` on config or source snippets to render a filename header:
+
+````markdown
+```json title=".pi/pi-config-settings.json"
+{
+  "dco": true
+}
+```
+````
+
+- Split long `&&` shell pipelines across lines so readers can scan and copy them without horizontal scrolling.
+
+### Heading Hierarchy & Automatic Stepped Guides
+
+- Use `## H2` for major sections and `### H3` for sub-sections — **never skip levels** (no `H1 → H3` or `H2 → H4`).
+  Both `H2` and `H3` automatically appear in the right-hand "On this page" TOC.
+- For multi-step tutorials, use sequential numbered `### 1. ...`, `### 2. ...`, `### 3. ...` headings inside an `## H2`
+  section — `pi-docsite` automatically renders them as a vertical numbered step timeline.
+
+### Valid Internal Links, Images, Anchors & Rendered Output
+
+- Link sibling pages using `<slug>.html`, never raw `<slug>.md`.
+- Every same-page (`#section`) and cross-page (`page.html#section`) anchor must match an existing heading ID.
+- Every relative image path (`![alt](images/foo.png)`) must exist on disk under the docs directory.
+- Every fenced code block must be properly closed (no unclosed fences or raw ```` ``` ```` leaking into prose), and
+  every GFM alert / heading / table must render cleanly rather than leaking raw Markdown into text.
+- Put a blank line before every Markdown table and include a valid `| --- |` separator row (tables automatically wrap
+  in responsive horizontal-scroll containers).
+- Avoid raw HTML (`<div>`, `<table>`, inline styles) — `pi-docsite` sanitizes untrusted HTML and strips
+  `<script>`/`<style>`/`<iframe>`/`<svg>`.
+
+## 4. Navigation (`docs/nav.json`) & Optional Landing Hero (`docs/index.md`)
+
+Curate sidebar order with `docs/nav.json`:
+
+```json title="docs/nav.json"
 {
   "groups": [
-    { "name": "Getting Started", "pages": ["quickstart", "configuration"] },
-    { "name": "Reference", "pages": ["cli-reference", "safety-enforcements"] }
+    { "name": "Getting Started", "pages": ["quickstart", "features", "configuration"] },
+    { "name": "Reference", "pages": ["cli-reference"] }
   ]
 }
 ```
 
-- Reordering means reordering the array. Do **not** rename files to reorder — that
-  churns git history and breaks links to the old path.
-- A slug in `nav.json` with no `.md` behind it is a **build error** (renamed or
-  deleted page). Fix the JSON; do not ignore it.
-- A `.md` **not** listed in `nav.json` is still built and listed under `More`,
-  alphabetically, and the generator prints a note naming it. If you see that note,
-  add the page to `nav.json` rather than leaving it there.
+- Every `*.md` file not listed in `nav.json` is automatically placed under `"More"` (never silently dropped).
+- Per-page frontmatter `nav_group` and `nav_order` override `nav.json`.
+- Optional `docs/index.md` configures landing page hero metadata without creating a duplicate sidebar entry:
 
-### Per-page override
-
-When a single page must live somewhere else, use frontmatter rather than restructuring
-the array:
-
-```markdown
+```markdown title="docs/index.md"
 ---
-nav_group: Reference
-nav_order: 30
+tagline: Short one-line description shown under the project title.
+install_command: uv tool install my-project
+start_here: quickstart, features, configuration
 ---
-
-# My Page Title
 ```
 
-Precedence, highest first: frontmatter, then `nav.json`, then the fallback group.
+## 5. CI, GitHub Pages & AI Review Hygiene
 
-## What gets generated
-
-Written into `--docs-dir` alongside the sources:
-
-| Output | Purpose |
-| --- | --- |
-| `<slug>.html` | one page per `.md` |
-| `index.html` | landing page with the grouped navigation |
-| `search-index.json` | full page text for search, fetched once by every page |
-| `llms.txt` | short index of pages for LLM consumption |
-| `llms-full.txt` | full page text for LLM consumption |
-| `assets/` | CSS, JS, images |
-
-`*.html` with no matching `.md` is removed as stale. `*.md` and `.nojekyll` are never
-touched.
-
-## Rules
-
-- **Edit the Markdown, never the generated HTML.** Fix the source and rebuild.
-- Generated files are usually committed. Commit them together with the source change,
-  or the site is out of sync.
-- Search requires the site to be **served over HTTP**. The index is fetched once per
-  page, and browsers block that fetch over `file://`. Opening the generated HTML
-  straight from disk will report the index as unavailable.
-
-## AI code review
-
-Generated output is machine-written, so a reviewer configured on the repo (Qodo Merge
-/ PR-Agent, `.pr_agent.toml`) will file findings against it that the consuming repo
-cannot act on — the source is the generator.
-
-If the repo has a `.pr_agent.toml`, check whether `[ignore] glob` already covers the
-generated paths listed above. The generator prints the exact patterns when it does not,
-and stays silent once they are covered. **Ask the user whether to add them, then do not
-edit the review config unprompted** — review scope is the repo owner's policy.
-
-When you do add them: merge into the existing `[ignore] glob` list if the table is
-already there (a second `[ignore]` table is invalid TOML), and keep the `.md` sources
-and `nav.json` in scope. Prefer the printed patterns over a blanket `docs/**`: the
-generator preserves HTML it did not write — a hand-written `404.html`, a verification
-page — and a blanket pattern hides those too.
-
-## Troubleshooting
-
-| Symptom | Cause and fix |
-| --- | --- |
-| `uvx: command not found` | `uv` is not installed. Install it from [docs.astral.sh/uv](https://docs.astral.sh/uv/), or fall back to `pip install pi-docsite` and say which you used. |
-| `docs/<slug>.md has N H1 headings, expected 1` | Add exactly one real H1, or close the code fence that is swallowing it. |
-| Page missing from the sidebar | It should not happen — the generator lists every `*.md`. If it does, check for a filename that does not end in `.md`. |
-| Search returns nothing | Open the browser console. A `search index unavailable` message means the page was opened over `file://`. Serve the site over HTTP. |
-| Search says the index could not be loaded | The request failed before a response arrived, or the body was not JSON. Check the console and the network. |
-| Rebuild shows unrelated diffs | Non-deterministic output; this is a bug in pi-docsite, not a stale build. |
+- **GitHub Pages (recommended):** commit only `docs/*.md` and `docs/nav.json` (plus optional `docs/index.md`), and build
+  plus upload in GitHub Actions with `uvx pi-docsite --docs-dir docs`.
+- **Committed HTML repos:** if a repo commits generated HTML, exclude generated files (`docs/*.html`, `docs/assets/*`,
+  `docs/llms*.txt`, `docs/search-index.json`) in `.pr_agent.toml` `[ignore].glob` while keeping `docs/*.md` and
+  `docs/nav.json` in review scope. `pi-docsite` prints the exact snippet if any generated file is uncovered.
+- **Deterministic builds:** never hand-edit generated `.html` files; always edit `.md` sources and re-run `pi-docsite`.

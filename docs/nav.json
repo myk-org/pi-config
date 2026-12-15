@@ -19,7 +19,8 @@
         "managing-custom-agents",
         "agents-reference",
         "rules-and-layers",
-        "using-the-web-dashboard"
+        "using-the-web-dashboard",
+        "pidash-tui-parity"
       ]
     },
     {
@@ -37,7 +38,8 @@
       "pages": [
         "inter-agent-communication",
         "neovim-integration",
-        "discord-bot"
+        "discord-bot",
+        "chat-clients"
       ]
     },
     {

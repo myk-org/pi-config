@@ -1,51 +1,95 @@
-{% extends "_doc_base.html" %}
-
+{% extends '_doc_base.html' %}
+{% block head_title %}{{ project_name }} — Documentation{% endblock %}
+{% block main_inner_class %} index-wide{% endblock %}
 {% block content %}
-            <section class="index-header">
-                <h1 class="index-title">{{ project_name }}</h1>
-                <p class="index-tagline">{{ tagline }}</p>
-                {% set ns = namespace(first_page=None) %}
-                {% for group in navigation %}
-                  {% if not ns.first_page and group.pages %}
-                    {% set ns.first_page = group.pages[0] %}
-                  {% endif %}
-                {% endfor %}
-                {% if ns.first_page %}
-                <a href="{{ ns.first_page.slug }}.html" class="index-cta">Get Started →</a>
-                {% endif %}
-            </section>
+<section class="hero index-header">
+    <h1 class="hero-title">{{ project_name }}</h1>
+    {% if tagline %}
+    <p class="hero-lead index-tagline">{{ tagline }}</p>
+    {% endif %}
+    {% if primary_cta or install_command %}
+    <div class="hero-actions">
+        {% if primary_cta %}
+        <a class="btn-primary" href="{{ primary_cta.slug }}.html">Read {{ primary_cta.title }}</a>
+        {% endif %}
+        {% if install_command %}
+        <div class="install-pill">
+            <span class="prompt" aria-hidden="true">$</span>
+            <code>{{ install_command }}</code>
+            <button class="install-copy" type="button" data-copy-text="{{ install_command }}" aria-label="Copy install command">Copy</button>
+        </div>
+        {% endif %}
+    </div>
+    {% endif %}
+</section>
 
-            <section class="card-grid">
-                {% for group in navigation %}
-                <div class="card">
-                    <h3 class="card-title">{{ group.group }}</h3>
-                    <ul class="card-pages">
-                        {% for page in group.pages %}
-                        <li>
-                            <a href="{{ page.slug }}.html">{{ page.title }}</a>
-                            {% if page.description %}
-                            <p class="card-page-desc">{{ page.description }}</p>
-                            {% endif %}
-                        </li>
-                        {% endfor %}
-                    </ul>
-                    {% if group.pages|length > 0 %}
-                    <a href="{{ group.pages[0].slug }}.html" class="card-link">Explore →</a>
+{% if hero_intro_html %}
+<section class="article hero-intro">
+    {{ hero_intro_html | safe }}
+</section>
+{% endif %}
+
+{% if start_pages %}
+<section class="start-section">
+    <h2 class="section-heading">Start here</h2>
+    <div class="start-strip">
+        {% for page in start_pages %}
+        <a class="start-tile" href="{{ page.slug }}.html">
+            <span class="start-tile-head">
+                <span class="start-tile-icon" aria-hidden="true">
+                    {% if loop.index == 1 %}
+                    <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M13 2 3 14h9l-1 8 10-12h-9l1-8z"/></svg>
+                    {% elif loop.index == 2 %}
+                    <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/></svg>
+                    {% else %}
+                    <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 19.5v-15A2.5 2.5 0 0 1 6.5 2H20v20H6.5a2.5 2.5 0 0 1 0-5H20"/></svg>
                     {% endif %}
-                </div>
-                {% endfor %}
-            </section>
+                </span>
+                <span>{{ page.title }}</span>
+            </span>
+            {% if page.description %}
+            <span class="start-tile-desc">{{ page.description }}</span>
+            {% endif %}
+        </a>
+        {% endfor %}
+    </div>
+</section>
+{% endif %}
 
-            <div class="llm-docs-banner">
-                <div class="llm-docs-icon">🤖</div>
-                <div class="llm-docs-content">
-                    <strong>AI-friendly documentation</strong>
-                    <p>This documentation is optimized for AI consumption.</p>
-                    <div class="llm-docs-links">
-                        <a href="llms.txt">llms.txt</a> — structured index
-                        <span class="llm-docs-sep">·</span>
-                        <a href="llms-full.txt">llms-full.txt</a> — complete docs in one file
-                    </div>
-                </div>
+{% if directory_groups %}
+<section class="directory-section">
+    <h2 class="section-heading">Documentation directory</h2>
+    <div class="directory">
+        {% for group in directory_groups %}
+        <div class="dir-section">
+            <div class="dir-section-head">
+                <span class="dir-section-title">{{ group.group }}</span>
+                <span class="dir-section-count">{{ group.pages | length }} {% if group.pages | length == 1 %}page{% else %}pages{% endif %}</span>
             </div>
+            <ul class="dir-list">
+                {% for page in group.pages %}
+                <li class="dir-item">
+                    <a href="{{ page.slug }}.html">
+                        <span class="dir-item-title">{{ page.title }}</span>
+                        {% if page.description %}
+                        <span class="dir-item-desc">{{ page.description }}</span>
+                        {% endif %}
+                    </a>
+                </li>
+                {% endfor %}
+            </ul>
+        </div>
+        {% endfor %}
+    </div>
+</section>
+{% endif %}
+
+<section class="llm-strip llm-docs-banner" id="llm-docs">
+    <span><strong>Machine-readable documentation</strong> &mdash; feed the full docs directly to any LLM or coding agent.</span>
+    <span class="llm-strip-links">
+        <a href="llms.txt">llms.txt</a>
+        <span aria-hidden="true">&middot;</span>
+        <a href="llms-full.txt">llms-full.txt</a>
+    </span>
+</section>
 {% endblock %}

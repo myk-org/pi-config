@@ -502,13 +502,139 @@ def test_render_page_badge_uses_the_default_and_custom_labels() -> None:
     assert 'brand-accent">-docsite<' in default_html
 
     custom = page("webhook")
-    assert "⚡ webhook" in custom
+    assert ">webhook<" in custom
     assert "brand-accent" not in custom.split("docsite-badge")[1].split("</a>")[0]
 
 
 def test_render_index_badge_honors_the_label_flag() -> None:
     html = render_index("p", "", [], badge_label="my-docs")
-    assert '⚡ my<span class="brand-accent">-docs</span>' in html
+    assert 'my<span class="brand-accent">-docs</span>' in html
+
+
+def test_md_to_html_renders_gfm_and_legacy_callouts_at_build_time() -> None:
+    md = (
+        "# Title\n\n"
+        "Lead intro paragraph.\n\n"
+        "> [!NOTE]\n"
+        "> Watch out for `EACCES`.\n"
+        ">\n"
+        "> ```bash\n"
+        "> mkdir -p ~/.npm-global\n"
+        "> ```\n\n"
+        "> **Warning:** Never edit generated HTML.\n"
+    )
+    html, _toc = _md_to_html(md)
+    assert '<p class="lead">Lead intro paragraph.</p>' in html
+    assert '<div class="callout callout-note" role="note">' in html
+    assert "<span>Note</span>" in html
+    assert '<div class="code-block">' in html
+    assert '<div class="callout callout-warning" role="note">' in html
+    assert "<span>Warning</span>" in html
+
+
+def test_md_to_html_wraps_code_blocks_with_language_and_optional_title() -> None:
+    md = '# Code\n\n```json title=".pi/pi-config-settings.json"\n{"dco": true}\n```\n'
+    html, _toc = _md_to_html(md)
+    assert '<div class="code-block">' in html
+    assert '<span class="code-filename">.pi/pi-config-settings.json</span>' in html
+    assert "<span>json</span>" in html
+
+
+def test_md_to_html_enhances_sequential_numbered_steps_and_heading_anchors() -> None:
+    md = (
+        "# Guide\n\n"
+        "Summary sentence.\n\n"
+        "## Steps\n\n"
+        "### 1. Install\n\nFirst step.\n\n"
+        "### 2. Configure\n\nSecond step.\n"
+    )
+    html, toc = _md_to_html(md)
+    assert 'class="heading-anchor"' in html
+    assert '<div class="steps">' in html
+    assert '<span class="step-num">1</span>' in html
+    assert '<span class="step-num">2</span>' in html
+    assert "#1-install" in toc
+    assert "#2-configure" in toc
+
+
+def test_render_index_renders_start_here_directory_and_install_command() -> None:
+    nav = [
+        {
+            "group": "Getting Started",
+            "pages": [
+                {"slug": "quickstart", "title": "Quickstart", "description": "Get started fast."},
+                {"slug": "features", "title": "Features", "description": "Full capability map."},
+            ],
+        },
+        {
+            "group": "Reference",
+            "pages": [
+                {"slug": "cli", "title": "CLI", "description": "All command flags."},
+            ],
+        },
+    ]
+    html = render_index(
+        "pi-config",
+        "Agent orchestration for Pi.",
+        nav,
+        install_command="pi install npm:pi-orchestrator-config",
+        version="v8.7.1",
+    )
+    assert "pi install npm:pi-orchestrator-config" in html
+    assert 'data-copy-text="pi install npm:pi-orchestrator-config"' in html
+    assert "Start here" in html
+    assert "Get started fast." in html
+    assert "Documentation directory" in html
+    assert "All command flags." in html
+    assert "v8.7.1" in html
+
+
+def test_renderer_edge_cases_indented_code_callouts_refs_and_step_isolation() -> None:
+    md = (
+        "# Edge Cases\n\n"
+        "Intro lead.\n\n"
+        "    > [!NOTE]\n"
+        "    > Indented 4-space code block, NOT a callout.\n\n"
+        '```json title="config.json"\n{"a": 1}\n```\n\n'
+        "> [!TIP]\n"
+        "> Uses a [reference link][ref] and duplicate heading.\n"
+        ">\n"
+        "> ### 1. Inner Step\n\n"
+        "## Outer Section\n\n"
+        "### 1. Inner Step\n\nFirst outer.\n\n"
+        "### 2. Second Step\n\nSecond outer.\n\n"
+        "[ref]: https://example.com/docs\n"
+    )
+    html, _toc = _md_to_html(md)
+    # 4-space indented example stayed a code block (not a note callout).
+    assert "callout-note" not in html
+    # Exact title bound to the JSON fenced block, NOT shifted onto the 4-space indented block.
+    assert '<span class="code-filename">config.json</span>' in html
+    # Reference link inside callout resolved to real anchor.
+    assert 'href="https://example.com/docs"' in html
+    # Duplicate heading ID inside callout disambiguated from outer heading ID.
+    assert 'id="1-inner-step"' in html
+    assert 'id="1-inner-step-1"' in html
+    # Step timeline wraps only the outer section cleanly (does not swallow callout).
+    assert html.count('<div class="steps">') == 1
+
+
+def test_unindented_alert_immediately_after_list_renders_nested_fence() -> None:
+    md = "# List Alert\n\nLead.\n\n- item one\n> [!NOTE]\n> Example:\n>\n> ```bash\n> echo hi\n>\n> echo bye\n> ```\n"
+    html, _toc = _md_to_html(md)
+    assert '<div class="callout callout-note"' in html
+    assert '<div class="code-block">' in html
+    assert "```" not in html
+
+
+def test_fence_attribute_lists_survive_metadata_extraction() -> None:
+    md = '# Attrs\n\nLead.\n\n```{.python hl_lines="2"}\nx = 1\ny = 2\n```\n\n```jsx {1,4-6}\nconst a = 1;\n```\n'
+    html, _toc = _md_to_html(md)
+    assert html.count('<div class="code-block">') == 2
+    assert "<span>python</span>" in html
+    assert "<span>jsx</span>" in html
+    assert "hl_lines" not in html
+    assert 'class="hll"' in html
 
 
 def test_render_uses_passed_asset_version_without_rehashing(monkeypatch: pytest.MonkeyPatch) -> None:

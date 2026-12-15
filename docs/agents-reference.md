@@ -29,19 +29,19 @@ Full `read, write, edit, bash` — they implement, not just advise.
 
 | Agent | Description | Tools |
 | :--- | :--- | :--- |
-| [`python-expert`](#python-expert) | Python code creation, modification, refactoring, and fixes. Specializes in idiomatic Python, async/await, testing, and modern Python development. | `read, write, edit, bash` |
-| [`go-expert`](#go-expert) | Go code creation, modification, refactoring, and fixes. Specializes in goroutines, channels, modules, testing, and high-performance Go. | `read, write, edit, bash` |
-| [`ts-expert`](#ts-expert) | TypeScript, JavaScript, and frontend framework development (React/Vue/Angular/CSS). UI design, component creation, and modern web technologies. | `read, write, edit, bash` |
-| [`java-expert`](#java-expert) | Java code creation, modification, refactoring, and fixes. Specializes in Spring Boot, Maven, Gradle, JUnit testing, and enterprise applications. | `read, write, edit, bash` |
-| [`bash-expert`](#bash-expert) | Bash and shell scripting creation, modification, refactoring, and fixes. Specializes in Bash, Zsh, POSIX shell, automation scripts, and system administration. | `read, write, edit, bash` |
+| `python-expert` | Python code creation, modification, refactoring, and fixes. Specializes in idiomatic Python, async/await, testing, and modern Python development. | `read, write, edit, bash` |
+| `go-expert` | Go code creation, modification, refactoring, and fixes. Specializes in goroutines, channels, modules, testing, and high-performance Go. | `read, write, edit, bash` |
+| `ts-expert` | TypeScript, JavaScript, and frontend framework development (React/Vue/Angular/CSS). UI design, component creation, and modern web technologies. | `read, write, edit, bash` |
+| `java-expert` | Java code creation, modification, refactoring, and fixes. Specializes in Spring Boot, Maven, Gradle, JUnit testing, and enterprise applications. | `read, write, edit, bash` |
+| `bash-expert` | Bash and shell scripting creation, modification, refactoring, and fixes. Specializes in Bash, Zsh, POSIX shell, automation scripts, and system administration. | `read, write, edit, bash` |
 
 ## Infrastructure and CI
 
 | Agent | Description | Tools |
 | :--- | :--- | :--- |
-| [`docker-expert`](#docker-expert) | Docker and container-related tasks including Dockerfile creation, container orchestration, image optimization, and containerization workflows. | `read, write, edit, bash` |
-| [`kubernetes-expert`](#kubernetes-expert) | Kubernetes-related tasks including cluster management, workload deployment, service mesh, and cloud-native orchestration. Specializes in K8s, OpenShift, Helm, and GitOps. | `read, write, edit, bash` |
-| [`jenkins-expert`](#jenkins-expert) | Jenkins-related code including CI/CD pipelines, Jenkinsfiles, Groovy scripts, and build automation. | `read, write, edit, bash` |
+| `docker-expert` | Docker and container-related tasks including Dockerfile creation, container orchestration, image optimization, and containerization workflows. | `read, write, edit, bash` |
+| `kubernetes-expert` | Kubernetes-related tasks including cluster management, workload deployment, service mesh, and cloud-native orchestration. Specializes in K8s, OpenShift, Helm, and GitOps. | `read, write, edit, bash` |
+| `jenkins-expert` | Jenkins-related code including CI/CD pipelines, Jenkinsfiles, Groovy scripts, and build automation. | `read, write, edit, bash` |
 
 ## Version control and forges
 
@@ -49,9 +49,9 @@ These two are split deliberately: `git-expert` is local repository work, `github
 
 | Agent | Description | Tools |
 | :--- | :--- | :--- |
-| [`git-expert`](#git-expert) | Local git operations including commits, branching, merging, rebasing, stash, and resolving git issues. Never uses --no-verify. For GitHub platform operations (PRs, issues, releases), use github-expert instead. | `read, bash` |
-| [`conflict-resolver`](#conflict-resolver) | Resolve git merge, rebase, and cherry-pick conflicts by reading commit intent on both sides, where git-expert is blocked from resolving them and hands off instead. | `read, bash, edit, write` |
-| [`github-expert`](#github-expert) | GitHub platform operations including PRs, issues, releases, repos, and workflows. Uses the gh CLI for all GitHub API interactions. | `read, bash` |
+| `git-expert` | Local git operations including commits, branching, merging, rebasing, stash, and resolving git issues. Never uses --no-verify. For GitHub platform operations (PRs, issues, releases), use github-expert instead. | `read, bash` |
+| `conflict-resolver` | Resolve git merge, rebase, and cherry-pick conflicts by reading commit intent on both sides, where git-expert is blocked from resolving them and hands off instead. | `read, bash, edit, write` |
+| `github-expert` | GitHub platform operations including PRs, issues, releases, repos, and workflows. Uses the gh CLI for all GitHub API interactions. | `read, bash` |
 
 Both `git-expert` and `github-expert` are read-only on the file system, but `bash` is enough to mutate branches and open PRs. `conflict-resolver` writes, because resolving a conflict means editing the conflicted files.
 
@@ -61,8 +61,8 @@ Testing is split across four non-overlapping specialists so each phase can run o
 
 | Agent | Description | Tools |
 | :--- | :--- | :--- |
-| [`test-runner`](#test-runner) | Run tests and analyze failures. Returns detailed failure analysis without making fixes. | `bash, read` |
-| [`test-automator`](#test-automator) | Create automated unit and integration test suites, fixtures, mocking strategies, and CI test pipelines. For E2E test planning use e2e-test-planner; for live E2E plan execution use e2e-test-executor. | `read, write, edit, bash` |
+| `test-runner` | Run tests and analyze failures. Returns detailed failure analysis without making fixes. | `bash, read` |
+| `test-automator` | Create automated unit and integration test suites, fixtures, mocking strategies, and CI test pipelines. For E2E test planning use e2e-test-planner; for live E2E plan execution use e2e-test-executor. | `read, write, edit, bash` |
 | `e2e-test-planner` | Designs comprehensive real E2E test plans from code changes, issues, or PRs and saves them as executable Markdown checklists without editing production code or running tests. | `read, write, bash` |
 | `e2e-test-executor` | Executes Markdown E2E test plans live against the real running system, records pass/fail evidence in the plan file, cleans up fixtures, and reports results without editing production code. | `read, write, edit, bash` |
 
@@ -70,9 +70,9 @@ Testing is split across four non-overlapping specialists so each phase can run o
 
 | Agent | Description | Tools |
 | :--- | :--- | :--- |
-| [`api-documenter`](#api-documenter) | Create OpenAPI/Swagger specs, generate SDKs, and write developer documentation. Handles versioning, examples, and interactive docs. | `read, write, edit, bash` |
-| [`docs-fetcher`](#docs-fetcher) | Fetches current documentation for external libraries and frameworks. Prioritizes llms.txt when available, falls back to web parsing. | `read, bash` |
-| [`technical-documentation-writer`](#technical-documentation-writer) | Comprehensive, user-focused technical documentation for projects, features, or systems. | `read, write, edit, bash` |
+| `api-documenter` | Create OpenAPI/Swagger specs, generate SDKs, and write developer documentation. Handles versioning, examples, and interactive docs. | `read, write, edit, bash` |
+| `docs-fetcher` | Fetches current documentation for external libraries and frameworks. Prioritizes llms.txt when available, falls back to web parsing. | `read, bash` |
+| `technical-documentation-writer` | Comprehensive, user-focused technical documentation for projects, features, or systems. | `read, write, edit, bash` |
 
 `docs-fetcher` is the mandatory delegate for external docs. The other two write docs into your project.
 
@@ -80,7 +80,7 @@ Testing is split across four non-overlapping specialists so each phase can run o
 
 | Agent | Description | Tools |
 | :--- | :--- | :--- |
-| [`security-auditor`](#security-auditor) | Audits external repositories for security risks before adoption — checks for malicious code, data exfiltration, supply chain risks, and trust signals. | `read, bash` |
+| `security-auditor` | Audits external repositories for security risks before adoption — checks for malicious code, data exfiltration, supply chain risks, and trust signals. | `read, bash` |
 
 Scoped to third-party repositories you are considering adopting, not to auditing your own code — that is `code-reviewer-security`'s job.
 
@@ -90,12 +90,12 @@ The five `code-reviewer-*` agents are dispatched by the review loop, not by chat
 
 | Agent | Description | Tools |
 | :--- | :--- | :--- |
-| [`code-reviewer-quality`](#code-reviewer-quality) | Code review focused on general code quality and maintainability. Reviews for clean code, proper abstractions, DRY, and readability. | `read, bash` |
-| [`code-reviewer-guidelines`](#code-reviewer-guidelines) | Code review focused on project guidelines and style adherence. Reviews for AGENTS.md compliance, naming conventions, and project patterns. | `read, bash` |
-| [`code-reviewer-security`](#code-reviewer-security) | Code review focused on bugs, logic errors, and security vulnerabilities. Reviews for correctness, edge cases, and potential exploits. | `read, bash` |
-| [`code-reviewer-docs`](#code-reviewer-docs) | Code review focused on documentation quality, completeness, accuracy, missing docs, stale content, AGENTS.md best practices, and cross-file consistency. | `read, bash` |
-| [`code-reviewer-spec`](#code-reviewer-spec) | Code review focused on alignment between code changes, PR description, and issue deliverables. | `read, bash` |
-| [`reviewer`](#reviewer) | General code review agent. Reviews code changes for quality, correctness, and style. | `read, bash` |
+| `code-reviewer-quality` | Code review focused on general code quality and maintainability. Reviews for clean code, proper abstractions, DRY, and readability. | `read, bash` |
+| `code-reviewer-guidelines` | Code review focused on project guidelines and style adherence. Reviews for AGENTS.md compliance, naming conventions, and project patterns. | `read, bash` |
+| `code-reviewer-security` | Code review focused on bugs, logic errors, and security vulnerabilities. Reviews for correctness, edge cases, and potential exploits. | `read, bash` |
+| `code-reviewer-docs` | Code review focused on documentation quality, completeness, accuracy, missing docs, stale content, AGENTS.md best practices, and cross-file consistency. | `read, bash` |
+| `code-reviewer-spec` | Code review focused on alignment between code changes, PR description, and issue deliverables. | `read, bash` |
+| `reviewer` | General code review agent. Reviews code changes for quality, correctness, and style. | `read, bash` |
 
 All six reviewers are read-only. Spec findings are never deduplicated against non-spec findings.
 
@@ -105,9 +105,9 @@ Spawned together by `/issue-review`, all read-only, all returning JSON findings 
 
 | Agent | Description | Tools |
 | :--- | :--- | :--- |
-| [`issue-reviewer-spec`](#issue-reviewer-spec) | Issue review focused on spec completeness — problem statement, Done checklist, acceptance criteria, reproducibility, labels. | `read, bash` |
-| [`issue-reviewer-feasibility`](#issue-reviewer-feasibility) | Issue review focused on codebase feasibility — verifying referenced files/functions exist, approach viability, and identifying blockers. | `read, bash` |
-| [`issue-reviewer-scope`](#issue-reviewer-scope) | Issue review focused on scope hygiene — single concern, no scope creep, duplicate detection against open issues. | `read, bash` |
+| `issue-reviewer-spec` | Issue review focused on spec completeness — problem statement, Done checklist, acceptance criteria, reproducibility, labels. | `read, bash` |
+| `issue-reviewer-feasibility` | Issue review focused on codebase feasibility — verifying referenced files/functions exist, approach viability, and identifying blockers. | `read, bash` |
+| `issue-reviewer-scope` | Issue review focused on scope hygiene — single concern, no scope creep, duplicate detection against open issues. | `read, bash` |
 
 ## Orchestration and general work
 
@@ -115,10 +115,10 @@ Spawned together by `/issue-review`, all read-only, all returning JSON findings 
 
 | Agent | Description | Tools |
 | :--- | :--- | :--- |
-| [`scout`](#scout) | Fast codebase reconnaissance. Finds relevant files, functions, and dependencies for a given task. | `read, bash` |
-| [`planner`](#planner) | Creates detailed implementation plans from codebase context. Does not write code. | `read, bash` |
-| [`worker`](#worker) | General-purpose agent for tasks that don't match any specialist. Full capabilities. | `read, write, edit, bash` |
-| [`debugger`](#debugger) | Debugging specialist for errors, test failures, and unexpected behavior. Diagnoses only — does not modify files. | `read, bash` |
+| `scout` | Fast codebase reconnaissance. Finds relevant files, functions, and dependencies for a given task. | `read, bash` |
+| `planner` | Creates detailed implementation plans from codebase context. Does not write code. | `read, bash` |
+| `worker` | General-purpose agent for tasks that don't match any specialist. Full capabilities. | `read, write, edit, bash` |
+| `debugger` | Debugging specialist for errors, test failures, and unexpected behavior. Diagnoses only — does not modify files. | `read, bash` |
 
 `planner` and `debugger` deliberately cannot write. `worker` is the only one in this group that can.
 

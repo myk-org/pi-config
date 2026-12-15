@@ -18,28 +18,55 @@
             if (toggle) toggle.setAttribute('aria-expanded', 'false');
         });
     }
-})();
-</script>
-<script>
-(function() {
-    var sidebar = document.querySelector('.sidebar-nav') || document.querySelector('.sidebar');
-    if (!sidebar) return;
 
-    // Restore scroll position
-    var saved = sessionStorage.getItem('sidebar-scroll');
-    if (saved) sidebar.scrollTop = parseInt(saved, 10);
+    // Collapsible navigation groups (active group always stays expanded)
+    var savedGroups = {};
+    try {
+        var raw = sessionStorage.getItem('pi-docsite-nav-groups');
+        if (raw) savedGroups = JSON.parse(raw) || {};
+    } catch (e) {}
 
-    // Save scroll position before navigating
-    sidebar.addEventListener('scroll', function() {
-        sessionStorage.setItem('sidebar-scroll', sidebar.scrollTop.toString());
+    document.querySelectorAll('.nav-group').forEach(function(group) {
+        var name = group.getAttribute('data-group');
+        var btn = group.querySelector('.nav-group-btn');
+        var hasActive = Boolean(group.querySelector('.nav-link.active'));
+        if (hasActive) {
+            group.setAttribute('data-collapsed', 'false');
+            if (btn) btn.setAttribute('aria-expanded', 'true');
+        } else if (name && Object.prototype.hasOwnProperty.call(savedGroups, name)) {
+            var isCollapsed = Boolean(savedGroups[name]);
+            group.setAttribute('data-collapsed', isCollapsed ? 'true' : 'false');
+            if (btn) btn.setAttribute('aria-expanded', isCollapsed ? 'false' : 'true');
+        }
+        if (btn) {
+            btn.addEventListener('click', function() {
+                var nextCollapsed = group.getAttribute('data-collapsed') !== 'true';
+                group.setAttribute('data-collapsed', nextCollapsed ? 'true' : 'false');
+                btn.setAttribute('aria-expanded', nextCollapsed ? 'false' : 'true');
+                if (name) {
+                    savedGroups[name] = nextCollapsed;
+                    try { sessionStorage.setItem('pi-docsite-nav-groups', JSON.stringify(savedGroups)); } catch (e) {}
+                }
+            });
+        }
     });
 
-    // Also scroll active link into view if no saved position
-    if (!saved) {
-        var active = sidebar.querySelector('.nav-link.active');
-        if (active) {
-            active.scrollIntoView({ block: 'center', behavior: 'instant' });
+    // Sidebar scroll position persistence
+    var scrollContainer = document.querySelector('.sidebar');
+    if (!scrollContainer) return;
+    try {
+        var saved = sessionStorage.getItem('sidebar-scroll');
+        if (saved) scrollContainer.scrollTop = parseInt(saved, 10);
+        scrollContainer.addEventListener('scroll', function() {
+            try { sessionStorage.setItem('sidebar-scroll', scrollContainer.scrollTop.toString()); } catch (e) {}
+        });
+        if (!saved) {
+            var active = scrollContainer.querySelector('.nav-link.active');
+            if (active) {
+                var targetTop = active.offsetTop - (scrollContainer.clientHeight / 2) + (active.offsetHeight / 2);
+                scrollContainer.scrollTop = Math.max(0, targetTop);
+            }
         }
-    }
+    } catch (e) {}
 })();
 </script>

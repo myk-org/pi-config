@@ -13,12 +13,17 @@ file, no build framework, no build step to learn.
 No install step — `uvx` runs it in an ephemeral environment:
 
 ```bash
+# Validate docs/*.md and rendered HTML in memory without writing any files:
+uvx pi-docsite --check
+
+# Build the static site:
 uvx pi-docsite --docs-dir docs --tagline "One line describing this project"
 ```
 
 From this repository, where it is a workspace package:
 
 ```bash
+uv run --package pi-docsite pi-docsite --check
 uv run --group docs pi-docsite --docs-dir docs --tagline "..."
 ```
 
@@ -32,18 +37,50 @@ Every value is a flag with a derived default, so the same command works in any r
 
 | Flag | Default |
 |---|---|
-| `--docs-dir` | `docs/` next to the script |
+| `--docs-dir` | `docs/` in current working directory |
 | `--project-name` | the git remote's repo name |
 | `--repo-url` | git remote `origin` |
-| `--tagline` | empty |
+| `--tagline` | empty (or `docs/index.md` `tagline:`) |
+| `--install-cmd` | empty (or `docs/index.md` `install_command:`) |
+| `--version` | empty (or `docs/index.md` `version:`) |
 | `--badge-label` | `pi-docsite` |
+| `--check` | validate `docs/*.md` and rendered HTML in memory without writing any files |
+| `--install-skill [TARGET]` | install/update bundled `SKILL.md` (`pi`, `agents`, `claude`, `cursor`, `gemini`, `project`) and exit |
 
 Identity follows `--docs-dir` rather than the script's own location, so pointing it at
 another project's docs directory renders that project's site with that project's name.
 
-`--badge-label` is the header badge text. It names the generator, not the project being
-documented, so a vendored site never shows this repo's branding. The suffix after the first
-`-` keeps the accent styling; a label without a `-` renders unaccented.
+`--badge-label` sets the footer generator attribution text. It names the generator, not
+the project being documented, so a vendored site never shows this repo's branding. The
+suffix after the first `-` keeps the accent styling; a label without a `-` renders
+unaccented.
+
+## Markdown authoring conventions (enforced on every build)
+
+`pi-docsite` renders clean Markdown into structured components at build time (no client-side
+layout flash) and **always validates every page** during build (exiting non-zero on any
+violation):
+
+- **One H1 + lead paragraph:** Follow `# Title` immediately with a 1–2 sentence intro
+  paragraph (or set `description:` in frontmatter). It styles as the page lead and populates
+  the landing page directory, search snippets, and `llms.txt`.
+- **Callouts:** Use GFM alerts (`> [!NOTE]`, `> [!TIP]`, `> [!IMPORTANT]`, `> [!WARNING]`,
+  `> [!CAUTION]`) or legacy `> **Note:**` prefixes. Put multi-step commands in fenced blocks
+  inside the callout instead of long inline backtick runs (> 90 chars fails validation).
+- **Code blocks:** Always declare a language (`bash`, `json`, `yaml`, `text`). Add
+  `title="path/to/file"` on the fence line to display a filename header alongside the copy
+  button.
+- **Heading hierarchy & stepped guides:** Use `##` and `###` without skipping levels (both
+  appear in the right-hand "On this page" TOC). Consecutive numbered `### 1. ...`,
+  `### 2. ...` headings inside an `##` section render automatically as a vertical step
+  timeline.
+- **Valid links, images & clean output:** Link sibling docs as `<slug>.html` (never raw
+  `<slug>.md`), verify every `#anchor` matches a real heading ID, ensure every relative
+  `<img>` exists on disk, close all fenced code blocks (use 4 backticks around nested fence
+  examples), and ensure no raw `[!NOTE]`, `##`, or pipe-table Markdown leaks into rendered
+  prose.
+- **Optional `docs/index.md`:** Add frontmatter (`tagline`, `install_command`, `start_here`)
+  to customize the landing page hero without adding a duplicate sidebar entry.
 
 ## Regenerating this site
 
@@ -139,34 +176,23 @@ underlying error goes to the browser console in every case.
 ## Ask your LLM
 
 A ready-made skill ships inside the package at `skill/SKILL.md`, with the commands,
-the `nav.json` contract, and the failure modes.
+Markdown authoring rules, `nav.json` / `index.md` contracts, and CI hygiene.
 
-**The generator tells you when it is missing.** Every build prints one extra line while no
-agent has it installed:
+**The generator tells you when it is missing or outdated.** Every build compares any
+installed `SKILL.md` (under `~/.pi/agent/skills/`, `~/.agents/skills/`,
+`~/.claude/skills/`, `~/.cursor/skills/`, `~/.gemini/skills/`, or
+`<repo>/.pi/skills/pi-docsite/`) against the bundled copy and prints a single update
+command when missing or stale:
 
 ```text
-pi-docsite: generator skill not installed for any agent. To expose pi-docsite guidance to
-your LLM, copy .../pi_docsite/skill/SKILL.md into your agent's skills directory (for
-example ~/.pi/agent/skills/pi-docsite/SKILL.md).
+pi-docsite: generator skill not installed for any agent. Run `uvx pi-docsite --install-skill` ...
 ```
 
-That line is why an LLM driving a rebuild can offer the install instead of silently working
-from guesswork. `pip` has no post-install hook, so this build-output notice is the only
-channel that reaches whoever is actually running the tool. It disappears once
-`SKILL.md` exists under `~/.pi/agent/skills/`, `~/.claude/skills/`, `~/.cursor/skills/`, or
-`~/.gemini/skills/`.
-
-To install it yourself:
+Install or refresh the skill in one command:
 
 ```bash
-uv run --package pi-docsite python -c "
-import pi_docsite, pathlib, shutil
-src = pathlib.Path(pi_docsite.__file__).parent / 'skill' / 'SKILL.md'
-dst = pathlib.Path.home() / '.pi/agent/skills/pi-docsite'
-dst.mkdir(parents=True, exist_ok=True)
-shutil.copy(src, dst / 'SKILL.md')
-print('installed to', dst)
-"
+uvx pi-docsite --install-skill pi         # installs to ~/.pi/agent/skills/pi-docsite/SKILL.md
+uvx pi-docsite --install-skill project    # installs to <repo>/.pi/skills/pi-docsite/SKILL.md
 ```
 
 ## Keeping generated files out of AI review

@@ -1,5 +1,7 @@
 # Async & Runtime Internals
 
+How pi-config spawns detached async subagents, handles oneshot/meta invocations, restores provider state, and manages timer lifecycles.
+
 ## Async LLM capability & Runtime Invocations
 
 Detached LLM async agents spawn a child `pi` with `PI_SUBAGENT_CHILD=1`. All

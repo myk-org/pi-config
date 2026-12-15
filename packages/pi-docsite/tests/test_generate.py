@@ -111,10 +111,19 @@ def test_skill_notice_names_the_packaged_skill_and_is_silent_for_a_project_local
     notice = generate_docs._skill_notice(docs, home=tmp_path / "home")
     assert notice is not None
     assert "SKILL.md" in notice
+    assert "--install-skill" in notice
 
     local = docs.parent / ".pi" / "skills" / "pi-docsite"
     local.mkdir(parents=True)
-    (local / "SKILL.md").write_text("# pi-docsite", encoding="utf-8")
+    # Outdated content triggers staleness warning instead of staying silent.
+    (local / "SKILL.md").write_text("# stale pi-docsite", encoding="utf-8")
+    stale_notice = generate_docs._skill_notice(docs, home=tmp_path / "home")
+    assert stale_notice is not None
+    assert "outdated" in stale_notice
+    assert "--install-skill project" in stale_notice
+
+    # Exact bundled content silences the notice.
+    (local / "SKILL.md").write_bytes(generate_docs._bundled_skill_path().read_bytes())
     assert generate_docs._skill_notice(docs, home=tmp_path / "home") is None
 
 
@@ -135,8 +144,264 @@ def test_skill_notice_is_silent_for_each_documented_home_location(
     home = tmp_path / "home"
     installed = home / relative
     installed.mkdir(parents=True)
-    (installed / "SKILL.md").write_text("# pi-docsite", encoding="utf-8")
+    (installed / "SKILL.md").write_bytes(generate_docs._bundled_skill_path().read_bytes())
     assert generate_docs._skill_notice(docs, home=home) is None
+
+
+def test_install_skill_writes_bundled_skill_and_clears_notice(tmp_path: Path, monkeypatch: MonkeyPatch) -> None:
+    docs = _setup(tmp_path, monkeypatch, ["alpha"])
+    home = tmp_path / "home"
+
+    assert generate_docs.main(["--install-skill", "pi"]) == 0
+    installed = home / ".pi" / "agent" / "skills" / "pi-docsite" / "SKILL.md"
+    assert installed.is_file()
+    assert installed.read_bytes() == generate_docs._bundled_skill_path().read_bytes()
+    assert generate_docs._skill_notice(docs, home=home) is None
+
+    # Project-local install works too.
+    assert generate_docs.main(["--docs-dir", str(docs), "--install-skill", "project"]) == 0
+    project_skill = docs.parent / ".pi" / "skills" / "pi-docsite" / "SKILL.md"
+    assert project_skill.is_file()
+    assert project_skill.read_bytes() == generate_docs._bundled_skill_path().read_bytes()
+
+    # Stale home skill names the exact target (never "all").
+    installed.write_text("# stale", encoding="utf-8")
+    project_skill.unlink()
+    stale = generate_docs._skill_notice(docs, home=home)
+    assert stale is not None
+    assert "--install-skill pi" in stale
+    assert "--install-skill all" not in stale
+
+
+def test_lint_enforces_authoring_and_link_rules_by_default(
+    tmp_path: Path, monkeypatch: MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    docs = _setup(tmp_path, monkeypatch, ["alpha"])
+    (docs / "bad.md").write_text(
+        f"# Bad Page\n\n### Skipped Level\n\n```\nunlabeled code\n```\n\n> [!NOTE]\n> Run `{'x' * 95}` now.\n\n"
+        "See [raw md](alpha.md), [missing](missing.html), and [dead anchor](#nope).\n",
+        encoding="utf-8",
+    )
+
+    # Validation is always enforced by default and fails the build.
+    assert generate_docs.main([]) == 1
+    out = capsys.readouterr().out
+    assert "[missing-lead]" in out
+    assert "[skipped-heading-level]" in out
+    assert "[unlabeled-code-block]" in out
+    assert "[long-inline-callout-code]" in out
+    assert "[internal-md-link]" in out
+    assert "[broken-local-link]" in out
+    assert "[broken-hash-anchor]" in out
+
+    # No --strict or --no-lint escape hatches exist.
+    with pytest.raises(SystemExit):
+        generate_docs.main(["--no-lint"])
+    with pytest.raises(SystemExit):
+        generate_docs.main(["--strict"])
+
+
+def test_lint_catches_unclosed_fences_raw_markdown_leaks_and_broken_images(
+    tmp_path: Path, monkeypatch: MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    docs = _setup(tmp_path, monkeypatch, ["alpha"])
+    (docs / "leaks.md").write_text(
+        "# Leaks\n\n"
+        "Lead sentence.\n\n"
+        "[!WARNING] forgot blockquote prefix.\n\n"
+        "![missing diagram](images/nope.png)\n\n"
+        "Text line\n"
+        "##NotAHeading\n\n"
+        "```bash\n"
+        "echo unclosed\n",
+        encoding="utf-8",
+    )
+    (docs / "rawprose.md").write_text(
+        "# Raw Prose\n\nLead sentence.\n\n\\```bash\n\n\\## Raw Heading\n\n** unrendered bold **\n",
+        encoding="utf-8",
+    )
+
+    assert generate_docs.main([]) == 1
+    out = capsys.readouterr().out
+    assert "[unclosed-code-fence]" in out
+    assert "[unrendered-gfm-alert]" in out
+    assert "[broken-local-image]" in out
+    assert "[raw-code-fence-in-prose]" in out
+    assert "[unrendered-markdown-heading]" in out
+    assert "[unrendered-bold-markdown]" in out
+    # Failing builds must not leave generated HTML behind on disk.
+    assert not (docs / "index.html").exists()
+    assert not (docs / "alpha.html").exists()
+
+
+def test_check_mode_validates_in_memory_without_writing_any_files(
+    tmp_path: Path, monkeypatch: MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    docs = tmp_path / "docs"
+    docs.mkdir()
+    (docs / "alpha.md").write_text("# Alpha\n\nValid lead paragraph.\n", encoding="utf-8")
+    isolated_home = tmp_path / "home"
+    isolated_home.mkdir()
+    monkeypatch.setattr(generate_docs, "DOCS_DIR", docs)
+    monkeypatch.setattr(generate_docs.Path, "home", _fake_home(isolated_home))
+    monkeypatch.setattr(generate_docs, "_discover_repo_url", lambda _docs_dir: "")
+
+    assert generate_docs.main(["--check"]) == 0
+    out = capsys.readouterr().out
+    assert "OK (1 pages checked, 0 errors)" in out
+    # Zero generated files written to disk.
+    assert sorted(p.name for p in docs.iterdir()) == ["alpha.md"]
+
+    # Failing page exits 1 and still writes nothing.
+    (docs / "broken.md").write_text("# Broken\n\n```\nunlabeled\n```\n", encoding="utf-8")
+    assert generate_docs.main(["--check"]) == 1
+    err_out = capsys.readouterr().out
+    assert "[missing-lead]" in err_out
+    assert "[unlabeled-code-block]" in err_out
+    assert sorted(p.name for p in docs.iterdir()) == ["alpha.md", "broken.md"]
+
+
+def test_qodo_hardening_lint_and_skill_security(
+    tmp_path: Path, monkeypatch: MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    docs = _setup(tmp_path, monkeypatch, ["alpha"])
+    home = tmp_path / "home"
+
+    # 1. --check and --install-skill cannot be combined.
+    with pytest.raises(SystemExit):
+        generate_docs.main(["--check", "--install-skill", "pi"])
+
+    # 2. _install_skill rejects symlinks in destination directory chain or target.
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    pi_dir = docs.parent / ".pi"
+    pi_dir.symlink_to(outside)
+    with pytest.raises(ValueError, match="symlink"):
+        generate_docs._install_skill("project", docs, home=home)
+    pi_dir.unlink()
+
+    # 3. Corrupt UTF-8 skill triggers stale notice instead of crashing.
+    pi_skill = home / ".pi" / "agent" / "skills" / "pi-docsite"
+    pi_skill.mkdir(parents=True)
+    (pi_skill / "SKILL.md").write_bytes(b"\xff\xfe\xfd")
+    corrupt_notice = generate_docs._skill_notice(docs, home=home)
+    assert corrupt_notice is not None
+    assert "outdated" in corrupt_notice
+
+    # 4. One current copy does not hide another stale copy.
+    (pi_skill / "SKILL.md").write_bytes(generate_docs._bundled_skill_path().read_bytes())
+    claude_skill = home / ".claude" / "skills" / "pi-docsite"
+    claude_skill.mkdir(parents=True)
+    (claude_skill / "SKILL.md").write_text("# old", encoding="utf-8")
+    multi_notice = generate_docs._skill_notice(docs, home=home)
+    assert multi_notice is not None
+    assert "--install-skill claude" in multi_notice
+
+    # 5. _plain_summary preserves identifier underscores inside code and prose.
+    summary = generate_docs._plain_summary("See `webhook_server/libs/github_api.py` and `nav_group` in **bold**.")
+    assert "webhook_server/libs/github_api.py" in summary
+    assert "nav_group" in summary
+    assert "**" not in summary
+
+    # 6. Stale generated HTML on disk does NOT satisfy broken-local-link; URL-encoded images DO.
+    (docs / "deleted.html").write_text("<html>old</html><!-- generated by pi-docsite -->\n", encoding="utf-8")
+    (docs / "setup guide.png").write_bytes(b"png")
+    (docs / "beta.md").write_text(
+        "# Beta\n\nValid lead.\n\n"
+        "![ok](setup%20guide.png)\n\n"
+        "See [stale](deleted.html), [download](missing.pdf), and [q](missing.html?v=1).\n\n"
+        "> [!NOTE]\n> ```\n> bare fence in callout\n> ```\n",
+        encoding="utf-8",
+    )
+    assert generate_docs.main(["--check"]) == 1
+    out = capsys.readouterr().out
+    assert "setup%20guide.png" not in out
+    assert "deleted.html" in out
+    assert "missing.pdf" in out
+    assert "missing.html?v=1" in out
+    assert "[unlabeled-code-block]" in out
+
+    # 7. Broken docs/index.md hero intro fails validation too.
+    (docs / "beta.md").unlink()
+    (docs / "index.md").write_text(
+        "---\ntagline: Home\n---\n\nSee [broken](missing.html) and ![bad](missing.png).\n",
+        encoding="utf-8",
+    )
+    assert generate_docs.main(["--check"]) == 1
+    idx_out = capsys.readouterr().out
+    assert "docs/index.md" in idx_out
+    assert "[broken-local-link]" in idx_out
+    assert "[broken-local-image]" in idx_out
+
+
+def test_qodo_round2_dot_relative_uppercase_urls_quoted_notice_and_symlinked_docs(
+    tmp_path: Path, monkeypatch: MonkeyPatch
+) -> None:
+    docs = _setup(tmp_path, monkeypatch, ["alpha", "guide"])
+    home = tmp_path / "home"
+
+    # 1. Dot-relative ./guide.html and uppercase HTTPS/MAILTO schemes pass cleanly.
+    (docs / "alpha.md").write_text(
+        "# Alpha\n\nValid lead.\n\n"
+        "See [guide](./guide.html), [ext](HTTPS://example.com), and [mail](MAILTO:a@example.com).\n",
+        encoding="utf-8",
+    )
+    assert generate_docs.main(["--check"]) == 0
+
+    # 2. Shell metacharacters in non-default docs_dir are shlex-quoted in skill notice.
+    tricky_repo = tmp_path / "repo;echo pwn"
+    tricky_docs = tricky_repo / "docs"
+    tricky_docs.mkdir(parents=True)
+    tricky_skill = tricky_repo / ".pi" / "skills" / "pi-docsite"
+    tricky_skill.mkdir(parents=True)
+    (tricky_skill / "SKILL.md").write_text("# stale", encoding="utf-8")
+    notice = generate_docs._skill_notice(tricky_docs, home=home)
+    assert notice is not None
+    assert f"'{tricky_docs}'" in notice
+
+    # 3. Symlinked docs/ inside a checkout still installs project skill inside the checkout.
+    checkout = tmp_path / "checkout"
+    checkout.mkdir()
+    outside_docs = tmp_path / "outside_docs"
+    outside_docs.mkdir()
+    linked_docs = checkout / "docs"
+    linked_docs.symlink_to(outside_docs)
+    assert generate_docs.main(["--docs-dir", str(linked_docs), "--install-skill", "project"]) == 0
+    assert (checkout / ".pi" / "skills" / "pi-docsite" / "SKILL.md").is_file()
+    assert not (tmp_path / ".pi" / "skills" / "pi-docsite" / "SKILL.md").exists()
+
+    # 4. --check on a symlinked docs/ reports the checkout's stale skill using the lexical docs path.
+    (outside_docs / "alpha.md").write_text("# Alpha\n\nValid lead.\n", encoding="utf-8")
+    (checkout / ".pi" / "skills" / "pi-docsite" / "SKILL.md").write_text("# stale", encoding="utf-8")
+    assert generate_docs.main(["--docs-dir", str(linked_docs), "--check"]) == 0
+    # Verify _skill_notice on lexical linked_docs targets the checkout, not outside_docs.parent,
+    # even when cwd/docs points to the exact same resolved directory via symlink.
+    monkeypatch.chdir(outside_docs.parent)
+    linked_notice = generate_docs._skill_notice(linked_docs, home=home)
+    assert linked_notice is not None
+    assert str(checkout / ".pi" / "skills" / "pi-docsite" / "SKILL.md") in linked_notice
+    assert f"--docs-dir {linked_docs}" in linked_notice
+
+
+def test_index_md_frontmatter_and_auto_descriptions_populate_index(tmp_path: Path, monkeypatch: MonkeyPatch) -> None:
+    docs = _setup(tmp_path, monkeypatch, ["alpha", "beta"])
+    (docs / "index.md").write_text(
+        "---\n"
+        "tagline: Custom tagline from index.md\n"
+        "install_command: uv tool install demo-cli\n"
+        "start_here: beta, alpha\n"
+        "---\n",
+        encoding="utf-8",
+    )
+
+    assert generate_docs.main([]) == 0
+    index_html = (docs / "index.html").read_text(encoding="utf-8")
+    assert "Custom tagline from index.md" in index_html
+    assert "uv tool install demo-cli" in index_html
+    assert "Body of alpha." in index_html
+    # index.md must not become a duplicate sidebar page.
+    search_index = json.loads((docs / "search-index.json").read_text(encoding="utf-8"))
+    assert "index" not in {entry["slug"] for entry in search_index}
 
 
 def test_cli_badge_label_reaches_both_pages_and_does_not_leak_into_the_next_build(
@@ -149,12 +414,12 @@ def test_cli_badge_label_reaches_both_pages_and_does_not_leak_into_the_next_buil
 
     assert generate_docs.main(["--badge-label", "acme-docs"]) == 0
     for name in ("index.html", "alpha.html"):
-        assert '⚡ acme<span class="brand-accent">-docs</span>' in (docs / name).read_text(encoding="utf-8")
+        assert 'acme<span class="brand-accent">-docs</span>' in (docs / name).read_text(encoding="utf-8")
 
     assert generate_docs.main([]) == 0
     html = (docs / "index.html").read_text(encoding="utf-8")
     assert "acme" not in html
-    assert '⚡ pi<span class="brand-accent">-docsite</span>' in html
+    assert 'pi<span class="brand-accent">-docsite</span>' in html
 
 
 # What one build of a two-page site writes: the pages, the copied assets and the

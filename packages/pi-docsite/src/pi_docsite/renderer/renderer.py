@@ -1,22 +1,14 @@
 """Static markdown -> HTML renderer for the documentation site.
 
-This is a vendored copy, taken from the internal upstream docs renderer in
-commit ``b2fa733`` (PR #865, 2026-09-30) so this repo can rebuild ``docs/`` on
-its own, without depending on the external clone at runtime. Only the
-deterministic rendering half was taken: no AI generation, no network, no
-upstream package imports. The upstream images pipeline (``copy_images_to_site``)
-is not vendored because this repo ships no image sources to copy.
+Deterministic rendering only: no AI generation, no network, no external runtime
+services. Repeated runs over identical inputs produce byte-identical HTML,
+``llms.txt``, ``llms-full.txt``, and ``search-index.json``.
 
-Upstream behaviour is preserved except for the branding badge: it is driven by
-this package's ``--badge-label`` (``BADGE_HEAD``/``BADGE_ACCENT``, linked through
-``badge_url``) instead of upstream's fixed generator-credit text, so a site
-built here never names the upstream project.
-
-It is a vendored copy, so local modifications are expected. The local
-deviations are ``_indent_fenced_blocks`` (see its docstring, ``llms-full.txt``
-only) and the parser-based ``_sanitize_html`` allowlist (upstream ships a
-regex stripper that had four separate bypasses); everything else is
-byte-identical to upstream.
+HTML sanitization uses a strict HTMLParser allowlist (``_HTMLAllowlistSanitizer``)
+rather than regex stripping, which previously missed four bypass classes:
+``<base href=...>``, ``<script src=...></script >`` (space before ``>``),
+unclosed ``<iframe srcdoc="&lt;script&gt;...">``, and ``<script>`` bodies
+surviving as visible text.
 """
 
 from __future__ import annotations
@@ -37,17 +29,14 @@ from jinja2 import Environment, FileSystemLoader, select_autoescape
 
 logger = logging.getLogger(__name__)
 
-# Fallback link for the header badge when no repo URL is known. Not a
-# hardcoded project: it was pinned to one repo's URL, which leaked that repo's
-# name into every other project that vendored this package.
+# Fallback link for the generator attribution link when no repo URL is known.
+# Never hardcode a specific repo URL so sites built elsewhere never leak it.
 DEFAULT_BADGE_URL = "https://example.invalid"
 DEFAULT_BADGE_LABEL = "pi-docsite"
 
-# Vendored from the upstream generator. Deliberately NOT re.DOTALL, and the title is
-# restricted to a single line ([^\n]+ rather than .+). Without these
-# constraints, "." matches newlines, so a real multi-paragraph document that
-# happens to *end* with this exact phrase would have its entire body greedily
-# swallowed as part of the "title" and get misclassified as a stub.
+# Deliberately NOT re.DOTALL, and the title is restricted to a single line
+# ([^\n]+ rather than .+) so a real multi-paragraph document ending with this
+# phrase is never misclassified as a stub.
 _FAILURE_STUB_RE = re.compile(r"^#[ \t]+[^\n]+\n\n\*Documentation generation failed\.(?: Please re-run\.)?\*\s*$")
 
 
@@ -66,12 +55,10 @@ def _get_jinja_env() -> Environment:
     return _jinja_env
 
 
-# Sanitizer allowlist. Anything not listed is dropped. Upstream strips
-# dangerous tags with regexes, which four separate bypasses walked straight through
-# (``<base href=...>``, ``<script src=...></script >``, an unclosed
-# ``<iframe srcdoc="&lt;script&gt;...">``, and a ``<script>`` body surviving as
-# visible text). Patching regexes does not converge, so the mechanism is a real
-# tokenizer: parse, then re-serialise only what is allowed.
+# Sanitizer allowlist. Anything not listed is dropped or escaped as inert text.
+# Patching regex strippers does not converge against parser quirks (<base href>,
+# </script >, unclosed <iframe srcdoc>, surviving script text), so we parse and
+# re-serialize only allowlisted elements and attributes.
 _ALLOWED_TAGS = frozenset(
     """
     p br hr h1 h2 h3 h4 h5 h6 ul ol li a code pre blockquote strong em b i del
@@ -80,31 +67,17 @@ _ALLOWED_TAGS = frozenset(
     """.split()
 )
 
-# Void elements have no closing tag, so a dropped one drops only the tag itself
-# (``<base>``, ``<embed>``) rather than swallowing the rest of the document.
+# Void elements have no closing tag, so dropping one never swallows following prose.
 _VOID_TAGS = frozenset("area base br col embed hr img input link meta param source track wbr".split())
 
-# Known active or navigational void elements. Dropped outright instead of being
-# escaped, because they are attack surface, never documentation placeholders:
-# ``<base href>`` re-points every relative link on the page, ``<meta
-# http-equiv=refresh>`` and ``<link>`` navigate, ``<embed>``/``<input>``/``<source>``
-# load active content. Printing them as literal text in a published page would
-# serve no reader - it just puts a meta-refresh or an embed tag in front of them
-# as prose. Anything else unknown stays escaped, see ``_DROP_CONTENT_TAGS``.
+# Known active or navigational void elements: dropped outright rather than escaped
+# because <base href>, <meta http-equiv=refresh>, <link>, and <embed> are attack
+# surface, never documentation placeholders.
 _DROP_TAGS = frozenset("area base col embed input link meta param source track".split())
 
-# Only these drop their CONTENTS along with the tag. Every one of them holds
-# code, markup or a nested document rather than prose, so keeping the contents
-# would either leak a script body as visible text or re-emit foreign markup.
-#
-# Everything else that is not on the allowlist and is not in ``_DROP_TAGS``
-# keeps its text and has its tag re-emitted as escaped, inert text. That matters
-# because python-markdown
-# passes raw HTML through, and prose like ``No <name> configured for this
-# repository`` is an unrecognised start tag: dropping an unknown tag outright
-# deleted the placeholder, and dropping its contents swallowed the rest of the
-# sentence and every following element until the next tag, deleting real
-# documentation (a whole table on ``run-pull-request-commands``).
+# Containers whose contents are dropped along with the tag so script/style/iframe
+# payloads never survive as visible text. Unknown non-dangerous tags in prose
+# (e.g. ``No <name> configured``) are re-emitted as escaped inert text instead.
 _DROP_CONTENT_TAGS = frozenset(
     """
     script style iframe object form noscript template svg math applet
@@ -112,43 +85,29 @@ _DROP_CONTENT_TAGS = frozenset(
     """.split()
 )
 
-# Allowed on any allowed element: Pygments emits ``<span class="k">`` inside
-# ``<pre><code>`` and python-markdown's toc extension emits heading ``id``s, so
-# ``class`` and ``id`` are load-bearing, not decoration. Deny-by-default
-# covers the ``on*`` handlers plus ``style``/``srcdoc``/``formaction`` without
-# listing them.
+# Deny-by-default blocks on* handlers, style, srcdoc, and formaction without
+# enumerating them. class/id stay allowed for Pygments tokens and TOC anchors.
 _ALLOWED_ATTRS = frozenset("id class colspan rowspan title start type open".split())
 _TAG_ATTRS: dict[str, frozenset[str]] = {
     "a": frozenset({"href"}),
     "img": frozenset({"src", "alt"}),
 }
 
-# Browsers ignore TAB/LF/CR and NULs inside a URL before resolving its scheme,
-# so "java\tscript:" is a live javascript: URL. Strip them before checking.
+# Browsers ignore TAB/LF/CR and control bytes inside URLs before scheme parsing,
+# so "java\tscript:" executes unless control noise is stripped first.
 _URL_NOISE_RE = re.compile(r"[\s\x00-\x20\x7f]")
 
 
 def _is_safe_url(url: str) -> bool:
     """Return True if ``url`` is safe to keep in an href/src.
 
-    Allows http/https/mailto, fragments, absolute paths, and scheme-less
-    relative paths (the docs pages link each other as ``quick-start.html`` and
-    reference repo files as ``../README.md``). Everything else - javascript:,
-    data:, vbscript:, and protocol-relative ``//host`` - is rejected.
-
-    Normalisation order matters and is deliberately fixed: HTML-entity
-    unescape first (so ``&sol;&sol;host`` and ``&#47;&#47;host`` are judged as
-    the ``//host`` they are), then noise stripping (so ``java\\tscript:`` and
-    ``//\\x00host`` are judged as the scheme they are), then backslash
-    folding, and only then the policy checks. Doing it in any other order lets
-    a value change what it looks like *after* the check that should have
-    rejected it.
+    Normalization order is fixed: HTML-entity unescape first (catches
+    ``&sol;&sol;host``), then control-byte stripping (catches ``java\\tscript:``),
+    then backslash-to-slash folding (catches ``\\\\host`` and ``/\\host``), and
+    only then scheme and protocol-relative checks.
     """
     decoded = _html_mod.unescape(url).strip()
     decoded = _URL_NOISE_RE.sub("", decoded)
-    # Browsers fold "\" to "/" while parsing an authority, so "\\host",
-    # "/\host" and "/\/host" navigate exactly like "//host" - off-site. Fold
-    # before the checks so the protocol-relative rule covers all of them.
     decoded = decoded.replace("\\", "/")
     lowered = decoded.lower()
     if lowered.startswith(("http://", "https://", "mailto:")):
@@ -156,12 +115,9 @@ def _is_safe_url(url: str) -> bool:
     if decoded.startswith("#"):
         return True
     if decoded.startswith("//"):
-        return False  # protocol-relative: re-points the request at another host
+        return False
     if decoded.startswith("/"):
         return True
-    # No scheme = relative URL, which can only ever resolve against this site.
-    # urlsplit raises ValueError on a malformed IPv6 authority ("x://["), which
-    # would take the whole docs build down; treat it as unsafe instead.
     try:
         return not urllib.parse.urlsplit(decoded).scheme
     except ValueError:
@@ -171,17 +127,15 @@ def _is_safe_url(url: str) -> bool:
 class _HTMLAllowlistSanitizer(HTMLParser):
     """Re-serialise HTML, emitting only allowlisted tags and attributes.
 
-    Text is escaped on the way out, so nothing that failed to parse as markup -
-    a bare ``&``, a stray ``<``, an unterminated tag - can leak through
-    unescaped. Never raises on unbalanced or malformed input.
+    Text is escaped on output so malformed tags or stray ``<`` never become live
+    markup. Tracks nesting depth for dropped containers so an inner closing tag
+    cannot prematurely release a drop region.
     """
 
     def __init__(self) -> None:
         super().__init__(convert_charrefs=True)
         self._out: list[str] = []
         self._open: list[str] = []
-        # While dropping, ``_drop_tag``/``_drop_depth`` track the nesting so an
-        # inner ``</script>`` cannot end the drop early.
         self._drop_tag: str | None = None
         self._drop_depth = 0
 
@@ -207,20 +161,11 @@ class _HTMLAllowlistSanitizer(HTMLParser):
                 self._drop_depth += 1
             return
         if tag not in _ALLOWED_TAGS:
-            # Void tags never open a subtree, so only the real
-            # code-or-markup carriers can swallow a drop region.
             if tag in _DROP_CONTENT_TAGS and tag not in _VOID_TAGS:
                 self._drop_tag, self._drop_depth = tag, 1
                 return
-            # Known dangerous void elements are dropped silently: there are no
-            # contents to keep and printing them as literal text helps nobody.
             if tag in _DROP_TAGS:
                 return
-            # Unknown markup in prose is almost always a placeholder or a typo
-            # the author meant to display (``No <name> configured``), so re-emit
-            # the original tag source as escaped text instead of deleting it.
-            # Re-emitting verbatim keeps attributes and spacing exactly; the
-            # text stays as bare text, so nothing here can become live markup.
             self._out.append(_html_mod.escape(self.get_starttag_text() or f"<{tag}>", quote=False))
             return
         rendered = f"<{tag}{self._attrs(tag, attrs)}>"
@@ -229,9 +174,6 @@ class _HTMLAllowlistSanitizer(HTMLParser):
             self._open.append(tag)
 
     def handle_startendtag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
-        # HTMLParser routes ``<x/>`` here; treat it as a start tag. Void elements
-        # emit no closing tag, and ``<div/>`` is emitted unclosed, which HTML5
-        # parsing tolerates. Never matching this by regex was bypass #3.
         self.handle_starttag(tag, attrs)
 
     def handle_endtag(self, tag: str) -> None:
@@ -244,7 +186,6 @@ class _HTMLAllowlistSanitizer(HTMLParser):
             return
         if tag in _VOID_TAGS or tag not in self._open:
             return
-        # Close anything the input left dangling inside, so output stays balanced.
         while self._open:
             open_tag = self._open.pop()
             self._out.append(f"</{open_tag}>")
@@ -256,7 +197,6 @@ class _HTMLAllowlistSanitizer(HTMLParser):
             return
         self._out.append(_html_mod.escape(data, quote=False))
 
-    # Comments, CDATA, doctypes and processing instructions carry no content.
     def handle_comment(self, data: str) -> None:
         pass
 
@@ -292,14 +232,11 @@ _CODE_FENCE_BARE_FILE_RE = re.compile(
     r"^(`{3,}|~{3,})([A-Za-z0-9_.-]+\.[A-Za-z0-9_.-]+)\s*$",
     re.MULTILINE,
 )
+_FENCE_TITLE_RE = re.compile(r"""(?:^|\s)title=(?:"([^"]+)"|'([^']+)'|(\S+))""")
 
 
 def _fence_marker(line: str) -> tuple[str, str] | None:
-    """Return ``(fence_run, rest)`` if ``line`` is a fence marker, else ``None``.
-
-    ``fence_run`` is the run of backticks or tildes, ``rest`` the remainder of
-    the line stripped (info string / language, empty for a closing fence).
-    """
+    """Return ``(fence_run, rest)`` if ``line`` is a fence marker, else ``None``."""
     match = _FENCE_RE.match(line.lstrip())
     if match is None:
         return None
@@ -312,12 +249,7 @@ def _iter_with_fence_state(
     allow_indented: bool = True,
     strict_close: bool = True,
 ) -> Iterator[tuple[str, str, tuple[str, str] | None]]:
-    """Yield ``(line, state, marker)`` while tracking fenced code blocks.
-
-    ``state`` is ``"outside"``, ``"open"`` (outermost opening fence),
-    ``"inside"`` (body or inner nested fence), or ``"close"`` (closing the
-    active outer fence).
-    """
+    """Yield ``(line, state, marker)`` while tracking fenced code blocks."""
     opening_fence = ""
     opening_fence_len = 0
 
@@ -388,7 +320,6 @@ _EXT_TO_LANG: dict[str, str] = {
     ".less": "less",
 }
 
-
 _FILENAME_TO_LANG: dict[str, str] = {
     "Dockerfile": "dockerfile",
     "Makefile": "makefile",
@@ -398,6 +329,42 @@ _FILENAME_TO_LANG: dict[str, str] = {
     "Rakefile": "ruby",
     "Procfile": "",
     "Brewfile": "ruby",
+}
+
+_LANG_DISPLAY: dict[str, str] = {
+    "python": "python",
+    "py": "python",
+    "javascript": "javascript",
+    "js": "javascript",
+    "typescript": "typescript",
+    "ts": "typescript",
+    "tsx": "tsx",
+    "jsx": "jsx",
+    "bash": "bash",
+    "sh": "shell",
+    "shell": "shell",
+    "zsh": "zsh",
+    "json": "json",
+    "yaml": "yaml",
+    "yml": "yaml",
+    "toml": "toml",
+    "html": "html",
+    "css": "css",
+    "go": "go",
+    "rust": "rust",
+    "java": "java",
+    "ruby": "ruby",
+    "sql": "sql",
+    "dockerfile": "dockerfile",
+    "docker": "dockerfile",
+    "xml": "xml",
+    "markdown": "markdown",
+    "md": "markdown",
+    "plaintext": "text",
+    "text": "text",
+    "ini": "ini",
+    "diff": "diff",
+    "pi": "pi",
 }
 
 
@@ -412,39 +379,16 @@ def _lang_from_filepath(filepath: str) -> str:
 
 
 def _clean_code_fence_annotations(md_text: str) -> str:
-    """Strip file reference annotations from code fence opening lines.
-
-    AI-generated code blocks sometimes use formats like:
-        ```135:150:src/file.py
-        ```src/utils/helper.js
-        ```config.yaml
-    which the markdown library cannot parse. Convert them to:
-        ```python
-        ```javascript
-        ```yaml
-
-    Only applies replacements at the outermost fence level (depth 0) so that
-    inner fences inside nested code blocks (e.g. documentation examples) are
-    left untouched.
-    """
+    """Strip file reference annotations from outermost code fence opening lines."""
 
     def _replace_annotated_fence(match: re.Match[str]) -> str:
-        fence = match.group(1)
-        filepath = match.group(2).strip()
-        lang = _lang_from_filepath(filepath)
-        return f"{fence}{lang}"
+        return f"{match.group(1)}{_lang_from_filepath(match.group(2).strip())}"
 
     def _replace_filepath_fence(match: re.Match[str]) -> str:
-        fence = match.group(1)
-        filepath = match.group(2)
-        lang = _lang_from_filepath(filepath)
-        return f"{fence}{lang}"
+        return f"{match.group(1)}{_lang_from_filepath(match.group(2))}"
 
     def _replace_bare_file_fence(match: re.Match[str]) -> str:
-        fence = match.group(1)
-        filename = match.group(2)
-        lang = _lang_from_filepath(filename)
-        return f"{fence}{lang}"
+        return f"{match.group(1)}{_lang_from_filepath(match.group(2))}"
 
     result: list[str] = []
     for line, state, marker in _iter_with_fence_state(md_text.split("\n")):
@@ -462,33 +406,100 @@ def _clean_code_fence_annotations(md_text: str) -> str:
     return "\n".join(result)
 
 
-def _ensure_blank_lines(md_text: str) -> str:
-    """Ensure blank lines before markdown block elements.
+_FENCE_ATTR_LANG_RE = re.compile(r"^\{\s*\.([A-Za-z0-9_+-]+)")
 
-    The Python markdown library requires blank lines before lists,
-    blockquotes, and code fences. AI-generated content often omits these.
 
-    Blank lines are never inserted inside fenced code blocks (``` or ~~~).
+def _display_lang_from_info(info: str) -> str:
+    """Extract display language from a fence info string (including `{.python ...}` attr lists)."""
+    if not info:
+        return ""
+    attr_match = _FENCE_ATTR_LANG_RE.match(info)
+    if attr_match:
+        return attr_match.group(1)
+    token = info.split()[0]
+    return "" if token.startswith("{") else token
+
+
+def _extract_fence_metadata(md_text: str) -> tuple[str, dict[str, tuple[str, str]]]:
+    """Bind language and optional ``title="..."`` directly to each top-level fenced block.
+
+    Only top-level fences with <= 3 leading spaces are tagged with an immediate
+    preceding placeholder paragraph so 4-space indented code blocks, list-indented
+    blocks, and raw ``<pre>`` elements can never shift metadata onto later blocks.
+    Preserves fence attribute lists such as ``{.python hl_lines="2"}`` intact.
     """
+    metadata: dict[str, tuple[str, str]] = {}
+    out: list[str] = []
+    open_fence = ""
+    open_len = 0
+
+    for line in md_text.split("\n"):
+        stripped = line.lstrip(" ")
+        indent_len = len(line) - len(stripped)
+        if not open_fence:
+            # CommonMark: fenced blocks can have at most 3 leading spaces and no tabs.
+            m_fence = _FENCE_RE.match(stripped) if indent_len <= 3 and "\t" not in line[:indent_len] else None
+            if m_fence is not None:
+                fence_run, info = m_fence.group(1), m_fence.group(2).strip()
+                open_fence = fence_run
+                open_len = len(fence_run)
+                title = ""
+                title_match = _FENCE_TITLE_RE.search(info)
+                if title_match:
+                    title = title_match.group(1) or title_match.group(2) or title_match.group(3) or ""
+                    info = _FENCE_TITLE_RE.sub("", info).strip()
+                lang = _display_lang_from_info(info)
+                # Python-Markdown fenced_code accepts either `{.lang ...}` attribute lists
+                # or a single language token; trailing Docusaurus-style hints like `jsx {1,4-6}`
+                # must be reduced to `lang` so the fence still renders as a code block.
+                emitted_info = info if (info.startswith("{") and info.endswith("}")) else lang
+                token = f"PIDOCSITEFENCEMETA{len(metadata)}TOKEN"
+                while token in md_text:
+                    token += "X"
+                metadata[token] = (lang, title)
+                if out and out[-1].strip() != "":
+                    out.append("")
+                out.append(token)
+                out.append("")
+                out.append(f"{' ' * indent_len}{fence_run}{emitted_info}")
+                continue
+        else:
+            m_close = _FENCE_RE.match(stripped) if indent_len <= 3 and "\t" not in line[:indent_len] else None
+            if (
+                m_close is not None
+                and m_close.group(1)[0] == open_fence[0]
+                and len(m_close.group(1)) >= open_len
+                and not m_close.group(2).strip()
+            ):
+                open_fence = ""
+                open_len = 0
+                out.append(line)
+                continue
+
+        out.append(line)
+
+    return "\n".join(out), metadata
+
+
+def _ensure_blank_lines(md_text: str) -> str:
+    """Ensure blank lines before markdown block elements outside code fences."""
     result: list[str] = []
     for i, (line, state, _marker) in enumerate(_iter_with_fence_state(md_text.split("\n"))):
         stripped = line.lstrip()
         indent = len(line) - len(stripped)
 
-        # Only insert blank lines outside fenced code blocks.
-        # Closing fences (state == "close") are still considered "inside" the block.
         if state not in ("inside", "close") and indent == 0 and i > 0 and result and result[-1].strip() != "":
-            # Check if this line starts a block element
             needs_blank = False
             prev_stripped = result[-1].lstrip()
 
-            # List item not preceded by another list item
+            is_quote = stripped == ">" or stripped.startswith("> ")
+            prev_is_quote = prev_stripped == ">" or prev_stripped.startswith("> ")
             if (
                 (stripped.startswith(("- ", "* ")) and not prev_stripped.startswith(("- ", "* ")))
                 or re.match(r"^\d+\. ", stripped)
                 and not re.match(r"^\d+\. ", prev_stripped)
-                or stripped.startswith("> ")
-                and not prev_stripped.startswith("> ")
+                or is_quote
+                and not prev_is_quote
                 or _FENCE_RE.match(stripped) is not None
                 and _FENCE_RE.match(prev_stripped) is None
             ):
@@ -503,19 +514,197 @@ def _ensure_blank_lines(md_text: str) -> str:
 
 
 def _wrap_tables(content_html: str) -> str:
-    """Wrap each table in a horizontally scrollable div.
-
-    A wide table (the six-column settings reference is ~1045px) otherwise pushes
-    the whole page wider than the viewport, which puts a horizontal scrollbar on
-    the document and shifts every other element. Scrolling the table alone keeps
-    the page width fixed and is what most documentation sites do.
-    """
+    """Wrap each table in a horizontally scrollable div."""
     return re.sub(
         r"(<table\b[^>]*>.*?</table>)",
         r'<div class="table-wrap">\1</div>',
         content_html,
         flags=re.DOTALL,
     )
+
+
+_CODE_BLOCK_RE = re.compile(
+    r"(?:<p>(PIDOCSITEFENCEMETA\d+TOKENX*)</p>\s*)?"
+    r'(<div class="highlight"><pre>.*?</pre></div>|<pre><code[^>]*>.*?</code></pre>)',
+    re.DOTALL,
+)
+_LANG_CLASS_RE = re.compile(r'class="[^"]*language-([A-Za-z0-9_+-]+)')
+
+
+def _wrap_code_blocks(content_html: str, fence_metadata: dict[str, tuple[str, str]]) -> str:
+    """Wrap rendered code blocks with a crisp header bar (language + optional filename)."""
+
+    def _replace(match: re.Match[str]) -> str:
+        token = match.group(1)
+        block = match.group(2)
+        lang, title = fence_metadata.get(token, ("", "")) if token else ("", "")
+        if not lang:
+            lang_match = _LANG_CLASS_RE.search(block)
+            if lang_match:
+                lang = lang_match.group(1)
+        display_lang = _LANG_DISPLAY.get(lang.lower(), lang.lower()) if lang else "text"
+        escaped_lang = _html_mod.escape(display_lang)
+        if title:
+            escaped_title = _html_mod.escape(title)
+            label_html = (
+                f'<span class="code-filename">{escaped_title}</span>'
+                f'<span class="code-sep">&middot;</span>'
+                f"<span>{escaped_lang}</span>"
+            )
+        else:
+            label_html = f"<span>{escaped_lang}</span>"
+        return (
+            '<div class="code-block">'
+            '<div class="code-header">'
+            f'<span class="code-lang">{label_html}</span></div>'
+            f"{block}"
+            "</div>"
+        )
+
+    wrapped = _CODE_BLOCK_RE.sub(_replace, content_html)
+    # Clean any stray marker whose fence did not emit a code block (e.g., malformed markdown).
+    for token in fence_metadata:
+        wrapped = wrapped.replace(f"<p>{token}</p>", "")
+    return wrapped
+
+
+def _icon_svg(inner: str) -> str:
+    return (
+        '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" '
+        'stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">'
+        f"{inner}</svg>"
+    )
+
+
+# Callout metadata (trusted internal SVGs injected ONLY after HTML sanitization).
+_INFO_SVG = _icon_svg('<circle cx="12" cy="12" r="10"/><path d="M12 16v-4m0-4h.01"/>')
+_TIP_SVG = _icon_svg(
+    '<path d="M9 18h6m-5 4h4M12 2a7 7 0 0 0-4 12.74V17a1 1 0 0 0 1 1h6a1 1 0 0 0 1-1v-2.26A7 7 0 0 0 12 2Z"/>'
+)
+_STAR_SVG = _icon_svg('<path d="M12 2 15 8.5 22 9.3 17 14 18.3 21 12 17.7 5.7 21 7 14 2 9.3 9 8.5 12 2Z"/>')
+_WARNING_SVG = _icon_svg(
+    '<path d="M10.29 3.86 1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3'
+    'L13.71 3.86a2 2 0 0 0-3.42 0z"/><path d="M12 9v4m0 4h.01"/>'
+)
+_DANGER_SVG = _icon_svg(
+    '<polygon points="7.86 2 16.14 2 22 7.86 22 16.14 16.14 22 7.86 22 2 16.14 2 7.86 7.86 2"/>'
+    '<line x1="12" y1="8" x2="12" y2="12"/><line x1="12" y1="16" x2="12.01" y2="16"/>'
+)
+
+_CALLOUT_META: dict[str, tuple[str, str, str]] = {
+    "note": ("note", "Note", _INFO_SVG),
+    "info": ("note", "Note", _INFO_SVG),
+    "tip": ("tip", "Tip", _TIP_SVG),
+    "hint": ("tip", "Tip", _TIP_SVG),
+    "important": ("important", "Important", _STAR_SVG),
+    "warning": ("warning", "Warning", _WARNING_SVG),
+    "caution": ("danger", "Caution", _DANGER_SVG),
+    "danger": ("danger", "Danger", _DANGER_SVG),
+    "error": ("danger", "Error", _DANGER_SVG),
+}
+
+_BLOCKQUOTE_RE = re.compile(r"<blockquote>(.*?)</blockquote>", re.DOTALL)
+_GFM_ALERT_RE = re.compile(
+    r"^\s*<p>\s*\[!(NOTE|TIP|IMPORTANT|WARNING|CAUTION)\]\s*(?:<br\s*/?>|\n)?\s*(.*?)</p>(.*)$",
+    re.DOTALL | re.IGNORECASE,
+)
+_LEGACY_CALLOUT_RE = re.compile(
+    r"^\s*<p>\s*<strong>(note|info|tip|hint|important|warning|caution|danger|error):?</strong>:?\s*(.*?)</p>(.*)$",
+    re.DOTALL | re.IGNORECASE,
+)
+
+
+def _upgrade_callouts(content_html: str) -> str:
+    """Convert sanitized GFM alert and legacy bold-prefix blockquotes into structured callouts."""
+
+    def _replace(match: re.Match[str]) -> str:
+        inner = match.group(1)
+        gfm = _GFM_ALERT_RE.match(inner)
+        if gfm:
+            key = gfm.group(1).lower()
+            first_body = gfm.group(2).strip()
+            rest = gfm.group(3).strip()
+        else:
+            legacy = _LEGACY_CALLOUT_RE.match(inner)
+            if not legacy:
+                return match.group(0)
+            key = legacy.group(1).lower()
+            first_body = legacy.group(2).strip()
+            rest = legacy.group(3).strip()
+
+        kind, label, icon_svg = _CALLOUT_META[key]
+        body_parts: list[str] = []
+        if first_body:
+            body_parts.append(f"<p>{first_body}</p>")
+        if rest:
+            body_parts.append(rest)
+        body_html = "\n".join(body_parts)
+        return (
+            f'<div class="callout callout-{kind}" role="note">'
+            f'<div class="callout-title">{icon_svg}<span>{label}</span></div>'
+            f'<div class="callout-body">{body_html}</div>'
+            "</div>"
+        )
+
+    return _BLOCKQUOTE_RE.sub(_replace, content_html)
+
+
+_HEADING_WITH_ID_RE = re.compile(r'(<h([23])\s+id="([^"]+)">)(.*?)(</h\2>)', re.DOTALL)
+_LEAD_PARAGRAPH_RE = re.compile(r"(</h1>\s*)<p>(.*?)</p>", re.DOTALL)
+
+
+def _decorate_headings_and_lead(content_html: str) -> str:
+    """Add lead class to the intro paragraph after H1 and subtle # anchors to H2/H3."""
+    content_html = _LEAD_PARAGRAPH_RE.sub(r'\1<p class="lead">\2</p>', content_html, count=1)
+
+    def _add_anchor(match: re.Match[str]) -> str:
+        open_tag, _level, hid, inner, close_tag = match.groups()
+        return (
+            f'{open_tag}{inner} <a class="heading-anchor" href="#{hid}" aria-label="Link to section">#</a>{close_tag}'
+        )
+
+    return _HEADING_WITH_ID_RE.sub(_add_anchor, content_html)
+
+
+_SECTION_SPLIT_RE = re.compile(r"(<h2\b[^>]*>.*?</h2>)", re.DOTALL)
+_NUMBERED_H3_RE = re.compile(r'(<h3\s+id="([^"]+)">)\s*(\d+)\.\s+(.*?)(</h3>)', re.DOTALL)
+
+
+def _is_top_level_offset(fragment: str, pos: int) -> bool:
+    """True when ``pos`` is not inside an unclosed container like <blockquote> or <details>."""
+    prefix = fragment[:pos].lower()
+    for tag in ("blockquote", "details", "div", "table"):
+        opens = len(re.findall(rf"<{tag}\b", prefix))
+        closes = prefix.count(f"</{tag}>")
+        if opens != closes:
+            return False
+    return True
+
+
+def _enhance_numbered_steps(content_html: str) -> str:
+    """Wrap consecutive sequential top-level numbered H3 subsections (1., 2., 3.) in a stepped timeline."""
+    parts = _SECTION_SPLIT_RE.split(content_html)
+    out: list[str] = []
+    for part in parts:
+        if part.startswith("<h2"):
+            out.append(part)
+            continue
+        matches = [m for m in _NUMBERED_H3_RE.finditer(part) if _is_top_level_offset(part, m.start())]
+        nums = [int(m.group(3)) for m in matches]
+        if len(nums) >= 2 and nums == list(range(1, len(nums) + 1)):
+            prefix = part[: matches[0].start()]
+            steps_html: list[str] = ['<div class="steps">']
+            for idx, m in enumerate(matches):
+                step_num = m.group(3)
+                heading = f"{m.group(1)}{m.group(4)}{m.group(5)}"
+                body_end = matches[idx + 1].start() if idx + 1 < len(matches) else len(part)
+                body = part[m.end() : body_end]
+                steps_html.append(f'<div class="step"><span class="step-num">{step_num}</span>{heading}{body}</div>')
+            steps_html.append("</div>")
+            out.append(prefix + "".join(steps_html))
+        else:
+            out.append(part)
+    return "".join(out)
 
 
 _MARKDOWN = markdown.Markdown(
@@ -528,36 +717,153 @@ _MARKDOWN = markdown.Markdown(
 _MARKDOWN_LOCK = threading.Lock()
 
 
-def _md_to_html(md_text: str) -> tuple[str, str]:
-    """Convert markdown to HTML. Returns (content_html, toc_html)."""
+_MD_GFM_ALERT_RE = re.compile(
+    r"^\s*\[!(NOTE|TIP|IMPORTANT|WARNING|CAUTION)\][ \t]*(?:\n|$)",
+    re.IGNORECASE,
+)
+_MD_LEGACY_CALLOUT_RE = re.compile(
+    r"^\s*\*\*(note|info|tip|hint|important|warning|caution|danger|error):?\*\*:?[ \t]*",
+    re.IGNORECASE,
+)
+# CommonMark: a blockquote marker has at most 3 leading spaces (4+ is an indented code block).
+_QUOTE_LINE_RE = re.compile(r"^[ ]{0,3}>(?:[ \t]?|$)")
+_REF_LINK_DEF_RE = re.compile(r"^[ ]{0,3}\[[^\]]+\]:[ \t]+\S")
+_ATTR_ID_RE = re.compile(r'\bid="([^"]+)"')
+
+
+def _collect_reference_defs(md_text: str) -> str:
+    """Collect Markdown link reference definitions outside code fences."""
+    defs: list[str] = []
+    for line, state, _marker in _iter_with_fence_state(md_text.split("\n")):
+        if state == "outside" and _REF_LINK_DEF_RE.match(line):
+            defs.append(line)
+    return "\n".join(defs)
+
+
+def _extract_callout_blocks(md_text: str) -> tuple[str, list[tuple[str, str, str, str, str]]]:
+    """Extract top-level callout blockquotes before Markdown parsing.
+
+    python-markdown's ``fenced_code`` extension does not parse fenced code
+    blocks nested inside ``> `` blockquotes. Extracting callout blockquotes and
+    rendering their de-quoted inner Markdown through the full sanitized
+    pipeline ensures nested fenced code blocks, lists, and tables render
+    natively with syntax highlighting and headers.
+    """
+    lines = list(_iter_with_fence_state(md_text.split("\n")))
+    out: list[str] = []
+    callouts: list[tuple[str, str, str, str, str]] = []
+    i = 0
+    n = len(lines)
+
+    while i < n:
+        line, state, _marker = lines[i]
+        prev_is_list = bool(out and re.match(r"^[ \t]*(?:[-*+]|\d+\.)[ \t]+", out[-1]))
+        is_indented_list_quote = prev_is_list and line.startswith(" ")
+        if state == "outside" and not is_indented_list_quote and _QUOTE_LINE_RE.match(line):
+            block_lines: list[str] = []
+            j = i
+            while j < n and lines[j][1] == "outside" and _QUOTE_LINE_RE.match(lines[j][0]):
+                block_lines.append(re.sub(r"^[ ]{0,3}>[ \t]?", "", lines[j][0], count=1))
+                j += 1
+            inner_md = "\n".join(block_lines)
+            gfm = _MD_GFM_ALERT_RE.match(inner_md)
+            legacy = None if gfm else _MD_LEGACY_CALLOUT_RE.match(inner_md)
+            if gfm or legacy:
+                key = (gfm.group(1) if gfm else legacy.group(1)).lower()  # type: ignore[union-attr]
+                rest_md = inner_md[(gfm.end() if gfm else legacy.end()) :].lstrip("\n")  # type: ignore[union-attr]
+                kind, label, icon_svg = _CALLOUT_META[key]
+                idx = len(callouts)
+                token = f"PIDOCSITECALLOUTPLACEHOLDER{idx}TOKEN"
+                while token in md_text:
+                    token += "X"
+                callouts.append((token, kind, label, icon_svg, rest_md))
+                if out and out[-1].strip() != "":
+                    out.append("")
+                out.append(token)
+                if j < n and lines[j][0].strip() != "":
+                    out.append("")
+                i = j
+                continue
+        out.append(line)
+        i += 1
+
+    return "\n".join(out), callouts
+
+
+def _dedupe_callout_ids(callout_html: str, used_ids: set[str]) -> str:
+    """Disambiguate any heading/element ID inside a callout that collides with outer IDs."""
+
+    def _replace_id(match: re.Match[str]) -> str:
+        base = match.group(1)
+        candidate = base
+        suffix = 1
+        while candidate in used_ids:
+            candidate = f"{base}-{suffix}"
+            suffix += 1
+        used_ids.add(candidate)
+        return f'id="{candidate}"'
+
+    return _ATTR_ID_RE.sub(_replace_id, callout_html)
+
+
+def _render_markdown_body(md_text: str) -> tuple[str, str]:
+    """Run markdown -> sanitize -> wrap tables/code blocks. Returns (html, toc)."""
     md_text = _clean_code_fence_annotations(md_text)
+    md_text, fence_metadata = _extract_fence_metadata(md_text)
     md_text = _ensure_blank_lines(md_text)
     with _MARKDOWN_LOCK:
         raw_html = _MARKDOWN.reset().convert(md_text)
         raw_toc = getattr(_MARKDOWN, "toc", "")
     content_html = _sanitize_html(raw_html)
     content_html = _wrap_tables(content_html)
-    # The TOC is separately generated and reaches the page through ``|safe``,
-    # so it needs the same allowlist as the body. Its ``<a href="#id">`` links
-    # and the body heading ``id``s they point at both survive the allowlist.
+    content_html = _wrap_code_blocks(content_html, fence_metadata)
+    return content_html, raw_toc
+
+
+def _md_to_html(md_text: str) -> tuple[str, str]:
+    """Convert markdown to HTML. Returns (content_html, toc_html)."""
+    ref_defs = _collect_reference_defs(md_text)
+    outer_md, callouts = _extract_callout_blocks(md_text)
+    content_html, raw_toc = _render_markdown_body(outer_md)
+    # Run heading decoration and step timelines on outer HTML BEFORE inserting
+    # callout bodies so step wrappers never cross a callout boundary.
+    content_html = _decorate_headings_and_lead(content_html)
+    content_html = _enhance_numbered_steps(content_html)
+
+    used_ids = set(_ATTR_ID_RE.findall(content_html))
+    for token, kind, label, icon_svg, inner_md in callouts:
+        scoped_md = f"{inner_md}\n\n{ref_defs}" if ref_defs else inner_md
+        inner_html, _ = _render_markdown_body(scoped_md)
+        inner_html = _dedupe_callout_ids(inner_html, used_ids)
+        callout_html = (
+            f'<div class="callout callout-{kind}" role="note">'
+            f'<div class="callout-title">{icon_svg}<span>{label}</span></div>'
+            f'<div class="callout-body">{inner_html}</div>'
+            "</div>"
+        )
+        content_html = content_html.replace(f"<p>{token}</p>", callout_html, 1)
+
+    content_html = _upgrade_callouts(content_html)
     toc_html = _sanitize_html(raw_toc)
     return content_html, toc_html
 
 
 def _asset_version() -> str:
-    """Short content hash of the static assets, for cache-busting URLs.
-
-    Without this the asset URLs never change, so a browser that cached
-    assets/copy.js keeps the old one across a rebuild and renders stale
-    behaviour. Derived from file contents, so it is stable for an unchanged
-    tree and only moves when an asset actually changes.
-    """
+    """Short content hash of the static assets, for cache-busting URLs."""
     digest = hashlib.sha256()
     for path in sorted(STATIC_DIR.iterdir()):
         if path.is_file():
             digest.update(path.name.encode())
             digest.update(path.read_bytes())
     return digest.hexdigest()[:10]
+
+
+def _brand_glyph(project_name: str) -> str:
+    """Short geometric glyph for the top-bar brand mark."""
+    clean = (project_name or "D").strip()
+    if clean.lower().startswith("pi-") or clean.lower() == "pi":
+        return "π"
+    return clean[0].upper() if clean else "D"
 
 
 def render_page(
@@ -574,19 +880,27 @@ def render_page(
     search_index: str | None = None,
     badge_label: str = DEFAULT_BADGE_LABEL,
     asset_version: str | None = None,
+    group_title: str = "",
 ) -> str:
     env = _get_jinja_env()
     template = env.get_template("page.html")
     content_html, toc_html = _md_to_html(markdown_content)
     BADGE_HEAD, BADGE_ACCENT = _badge_parts(badge_label)
+    if not group_title:
+        for grp in navigation:
+            if any(p.get("slug") == current_slug for p in grp.get("pages", [])):
+                group_title = grp.get("group", "")
+                break
     return template.render(
         title=page_title,
         project_name=project_name,
+        brand_glyph=_brand_glyph(project_name),
         tagline=tagline,
         content=content_html,
         toc=toc_html,
         navigation=navigation,
         current_slug=current_slug,
+        group_title=group_title,
         prev_page=prev_page,
         next_page=next_page,
         repo_url=repo_url,
@@ -608,15 +922,47 @@ def render_index(
     search_index: str | None = None,
     badge_label: str = DEFAULT_BADGE_LABEL,
     asset_version: str | None = None,
+    install_command: str = "",
+    start_here_slugs: list[str] | None = None,
+    hero_intro_markdown: str = "",
 ) -> str:
     env = _get_jinja_env()
     template = env.get_template("index.html")
     BADGE_HEAD, BADGE_ACCENT = _badge_parts(badge_label)
+
+    all_pages = [p for g in navigation for p in g.get("pages", [])]
+    page_by_slug = {p["slug"]: p for p in all_pages}
+
+    start_pages: list[dict[str, Any]] = []
+    if start_here_slugs:
+        start_pages = [page_by_slug[s] for s in start_here_slugs if s in page_by_slug][:3]
+    elif navigation:
+        start_pages = list(navigation[0].get("pages", []))[:3]
+
+    primary_cta = start_pages[0] if start_pages else (all_pages[0] if all_pages else None)
+
+    start_slugs = {p["slug"] for p in start_pages}
+    directory_groups: list[dict[str, Any]] = []
+    for grp in navigation:
+        remaining = [p for p in grp.get("pages", []) if p["slug"] not in start_slugs]
+        if remaining:
+            directory_groups.append({**grp, "pages": remaining})
+
+    hero_intro_html = ""
+    if hero_intro_markdown.strip():
+        hero_intro_html, _ = _md_to_html(hero_intro_markdown)
+
     return template.render(
         title=project_name,
         project_name=project_name,
+        brand_glyph=_brand_glyph(project_name),
         tagline=tagline,
         navigation=navigation,
+        start_pages=start_pages,
+        directory_groups=directory_groups,
+        primary_cta=primary_cta,
+        install_command=install_command.strip(),
+        hero_intro_html=hero_intro_html,
         repo_url=repo_url,
         current_slug="",
         badge_url=_safe_badge_url(repo_url),
@@ -629,10 +975,7 @@ def render_index(
 
 
 def _badge_parts(label: str) -> tuple[str, str]:
-    """Split the badge label on its first '-' so the suffix keeps the accent styling.
-
-    Returns ``(head, accent)``; ``accent`` is empty when the label has no '-'.
-    """
+    """Split the badge label on its first '-' so the suffix keeps the accent styling."""
     head, sep, tail = (label or DEFAULT_BADGE_LABEL).partition("-")
     parts = (head, f"{sep}{tail}") if sep else (head, "")
     logger.debug("badge_parts: label=%s head=%s accent=%s", label, parts[0], parts[1])
@@ -640,33 +983,33 @@ def _badge_parts(label: str) -> tuple[str, str]:
 
 
 def _safe_badge_url(repo_url: str) -> str:
-    """Badge href, scheme-checked.
-
-    The badge is a clickable link, so an unchecked ``--repo-url javascript:...``
-    became an executable link on every generated page. Reuse the same guard the
-    repository link already uses, and fall back rather than emitting an empty or
-    dangerous href.
-    """
+    """Badge href, scheme-checked."""
     return repo_url if repo_url and _is_safe_url(repo_url) else DEFAULT_BADGE_URL
 
 
 def _build_search_index(pages: dict[str, str], plan: dict[str, Any]) -> list[dict[str, str]]:
     index: list[dict[str, str]] = []
     title_map: dict[str, str] = {}
+    group_map: dict[str, str] = {}
+    desc_map: dict[str, str] = {}
     for group in plan.get("navigation", []):
+        group_name = group.get("group", "")
         for page in group.get("pages", []):
-            title_map[page.get("slug", "")] = page.get("title", "")
+            slug = page.get("slug", "")
+            title_map[slug] = page.get("title", "")
+            group_map[slug] = group_name
+            desc_map[slug] = page.get("description", "")
     for slug, content in pages.items():
-        index.append({
+        entry: dict[str, str] = {
             "slug": slug,
             "title": title_map.get(slug, slug),
-            # Full page text: search-index.json is fetched once and shared by every
-            # page, so there is no reason to cap what is searchable. An earlier
-            # 2000-char cap meant anything past that point in a long page was
-            # unsearchable -- searching a term in the "Determinism" section of a
-            # 6 KB page returned nothing.
             "content": content,
-        })
+        }
+        if group_map.get(slug):
+            entry["group"] = group_map[slug]
+        if desc_map.get(slug):
+            entry["description"] = desc_map[slug]
+        index.append(entry)
     return index
 
 
@@ -674,14 +1017,7 @@ def _build_llms_txt(
     plan: dict[str, Any],
     navigation: list[dict[str, Any]] | None = None,
 ) -> str:
-    """Build llms.txt index file.
-
-    Args:
-        plan: The documentation plan dict.
-        navigation: Optional filtered navigation list. When provided, this is
-            used instead of ``plan["navigation"]`` so that only pages present
-            in ``valid_pages`` are included.
-    """
+    """Build llms.txt index file."""
     project_name = plan.get("project_name", "Documentation")
     tagline = plan.get("tagline", "")
     nav = navigation if navigation is not None else plan.get("navigation", [])
@@ -716,20 +1052,7 @@ def _iter_indented_fenced_lines(text: str) -> Iterator[str]:
 
 
 def _indent_fenced_blocks(text: str) -> str:
-    """Indent the body of every fenced code block by 4 spaces, fences unchanged.
-
-    LOCAL, INTENTIONAL DIVERGENCE from upstream (commit ``b2fa733``), which emits
-    the fences' contents at column 0. ``llms-full.txt`` is read as plain text by
-    an LLM, where a line such as ``# config.yaml`` inside a YAML fence looks
-    exactly like a top-level markdown heading and pollutes the document outline.
-    Indenting the block body by 4 spaces (a valid markdown list/code indent) keeps
-    the block delimited by its unindented ``` fences while making the comments
-    read as quoted code rather than headings.
-
-    Only lines between an opening fence (``` or ~~~) and its matching closing
-    fence are touched; blank lines inside a fence are left truly empty to avoid
-    trailing whitespace.
-    """
+    """Indent the body of every fenced code block by 4 spaces, fences unchanged."""
     return "\n".join(_iter_indented_fenced_lines(text))
 
 
@@ -740,18 +1063,7 @@ def _build_llms_full_txt(
     *,
     strip_trailing: bool = False,
 ) -> str:
-    """Build llms-full.txt with all content concatenated.
-
-    Args:
-        plan: The documentation plan dict.
-        pages: Mapping of slug to markdown content.
-        navigation: Optional filtered navigation list. When provided, this is
-            used instead of ``plan["navigation"]`` so that only pages present
-            in ``valid_pages`` are included.
-        strip_trailing: When True, trim trailing whitespace on every line and
-            emit a single trailing newline in the same pass, avoiding a second
-            full-buffer split/join in the writer.
-    """
+    """Build llms-full.txt with all content concatenated."""
     project_name = plan.get("project_name", "Documentation")
     tagline = plan.get("tagline", "")
     nav = navigation if navigation is not None else plan.get("navigation", [])

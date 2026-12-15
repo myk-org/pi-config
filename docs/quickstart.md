@@ -9,9 +9,16 @@ Get pi-config installed, configure your project, start the local daemons, and ru
 - `pi` >= 1.8.0 (install with `npm install -g @earendil-works/pi-coding-agent`)
 - `uv` (Python package manager)
 
-> **Note:** pi-config requires pi **1.8.0 or newer**, because the orchestrator and sidecar rely on Pi 1.8.0 APIs natively without pre-floor compatibility shims. On an older version, pi-config surfaces an upgrade error on session start.
+> [!NOTE]
+> pi-config requires pi **1.8.0 or newer**, because the orchestrator and sidecar rely on Pi 1.8.0 APIs natively without pre-floor compatibility shims. On an older version, pi-config surfaces an upgrade error on session start.
 >
-> **Linux with system-packaged Node.js:** If `npm install -g @earendil-works/pi-coding-agent` fails with `EACCES` on a root-owned prefix (`/usr` or `/usr/local`), configure a user-writable npm prefix first (`mkdir -p ~/.npm-global && npm config set prefix ~/.npm-global && export PATH="$HOME/.npm-global/bin:$PATH"`) or install with `sudo npm install -g @earendil-works/pi-coding-agent`.
+> **Linux with system-packaged Node.js:** If `npm install -g @earendil-works/pi-coding-agent` fails with `EACCES` on a root-owned prefix (`/usr` or `/usr/local`), configure a user-writable npm prefix first (or install with `sudo npm install -g @earendil-works/pi-coding-agent`):
+>
+> ```bash
+> mkdir -p ~/.npm-global
+> npm config set prefix ~/.npm-global
+> export PATH="$HOME/.npm-global/bin:$PATH"
+> ```
 
 ## Quick Example
 
@@ -60,7 +67,7 @@ pi
 
 Create `.pi/pi-config-settings.json` in your repository root — it is the only settings filename read:
 
-```json
+```json title=".pi/pi-config-settings.json"
 {
   "commit_trailer": "Assisted-by",
   "dco": true,

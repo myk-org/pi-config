@@ -11,7 +11,7 @@
   if (stored === 'dark' || stored === 'light') {
     document.documentElement.setAttribute('data-theme', stored);
   } else {
-    document.documentElement.setAttribute('data-theme', 'light');
+    document.documentElement.setAttribute('data-theme', 'dark');
   }
   if (toggle) toggle.addEventListener('click', function() {
     var current = document.documentElement.getAttribute('data-theme');

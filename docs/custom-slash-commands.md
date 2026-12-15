@@ -132,8 +132,7 @@ This matches the built-in pattern used by commands like `/pidash` and `/pidiff`.
 ## Add issue-number autocomplete to a prompt command
 Use this when a prompt template should tab-complete dynamic values like open issues, PRs, branches, or models.
 
-```text
-# prompts/pick-issue.md
+````markdown title="prompts/pick-issue.md"
 ---
 description: "Summarize an open issue by number"
 argument-hint: "[issue number]"
@@ -151,7 +150,7 @@ Summarize issue #$ARGUMENTS in 5 bullets:
 - missing acceptance criteria
 - likely owner
 - first implementation step
-```
+````
 
 ```ts
 # extensions/orchestrator/extended-autocomplete.ts
