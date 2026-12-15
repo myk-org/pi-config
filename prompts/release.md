@@ -69,6 +69,35 @@ Check validations:
 - Working tree must be clean
 - Must be synced with remote
 
+### Pre-Release Hook (after Phase 1, before Scoped S2 / Phase 2)
+
+Phase 1's `myk-pi-tools release info` JSON output includes `hooks.pre_release` and
+`hooks.post_release`, each with `{ path, status, resolved_path, reason }` where `status`
+is `"present"`, `"absent"`, or `"rejected"`.
+
+**Rejected hooks (`status == "rejected"`):** NEVER read a rejected hook path (symlinks
+escaping the repo root, dangling symlinks, symlink loops, or non-regular files).
+
+- On `--dry-run`: skip execution and report the rejected status and `reason` in the preview.
+- On a real release: if `hooks.pre_release.status == "rejected"` OR
+  `hooks.post_release.status == "rejected"`, display the rejection `reason` and ABORT
+  `/release` immediately — before Phase S2 / Phase 2. No version bump, no release
+  creation, no post-release hook.
+
+**Present pre-release hook (`hooks.pre_release.status == "present"`):**
+
+- On `--dry-run`: skip executing the hook; report in the preview whether
+  `.pi/prompts/pre-release.md` and `.pi/prompts/post-release.md` were detected
+  (`present`, `absent`, or `rejected` with `reason`).
+- Otherwise: read `hooks.pre_release.resolved_path` (strictly repo-local; works under
+  `outside_cwd_access="deny"` for tracked and gitignored `.pi/prompts/` files) and follow
+  its instructions with this context: `target_branch`, repo slug (`{owner}/{repo}`), and
+  the raw `/release` arguments (`$ARGUMENTS`).
+- If the pre-release hook fails or aborts, STOP `/release` immediately — before
+  Phase S2 / Phase 2. Do NOT bump versions, create releases, or run `post-release.md`.
+
+**Absent (`status == "absent"`):** continue unchanged.
+
 ### Scoped Mode Check (after Phase 1)
 
 Check for `release-map.toml` at the repository root (exact filename, repo
@@ -161,6 +190,13 @@ root only).
   title defaults to the raw `name@version` tag. Tags are per-package
   and cannot collide — there is no repo-wide `v<TAG>` in scoped mode.
   Summary lists each release URL and per-package versions.
+- **Post-release hook:** strictly AFTER all per-package GitHub releases are successfully
+  created (never on abort, failure, `--dry-run`, or "nothing to release"): if
+  `hooks.post_release.status == "present"`, read `hooks.post_release.resolved_path` and
+  follow its instructions with: created release tag(s), release URL(s), bumped
+  version(s), `target_branch`, and `--draft` / `--prerelease` flags. NEVER read a
+  `rejected` hook. On `--dry-run`: skip execution and include the detected/rejected
+  status for `.pi/prompts/pre-release.md` and `.pi/prompts/post-release.md` in the preview.
 
 ### Phase 2: Version Detection
 
@@ -329,6 +365,14 @@ myk-pi-tools release create {owner}/{repo} {tag} "$CHANGELOG_FILE" [--prerelease
 ```
 
 ### Phase 7: Summary
+
+Strictly AFTER Phase 6 GitHub release creation succeeds (never on abort, failure, or
+`--dry-run`): if `hooks.post_release.status == "present"`, read
+`hooks.post_release.resolved_path` and follow its instructions with: created release
+tag, release URL, bumped version (if any), `target_branch`, and `--draft` /
+`--prerelease` flags. NEVER read a `rejected` hook. On `--dry-run`: skip execution and
+include the detected/rejected status for `.pi/prompts/pre-release.md` and
+`.pi/prompts/post-release.md` in the preview.
 
 Display release URL and summary.
 If version files were bumped, include the list of updated files in the summary.

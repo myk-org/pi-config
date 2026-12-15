@@ -5,16 +5,25 @@ This module replicates the logic from get-release-info.sh.
 
 from __future__ import annotations
 
+import errno
 import json
+import os
 import re
+import stat
 import sys
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Literal
 
 from myk_pi_tools.logger import create_logger
 from myk_pi_tools.release._common import check_dependencies, run_subprocess
 
 log = create_logger(__name__)
 _VALID_REPO_RE = re.compile(r"^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$")
+_HOOK_REL_PATHS: dict[str, str] = {
+    "pre_release": ".pi/prompts/pre-release.md",
+    "post_release": ".pi/prompts/post-release.md",
+}
 
 
 @dataclass
@@ -91,6 +100,48 @@ class Commit:
 
 
 @dataclass
+class ReleaseHook:
+    """Detection result for an optional repo-local release prompt hook."""
+
+    path: str
+    status: Literal["present", "absent", "rejected"]
+    resolved_path: str | None = None
+    reason: str | None = None
+
+    def to_dict(self) -> dict[str, str | None]:
+        """Convert to dictionary."""
+        return {
+            "path": self.path,
+            "status": self.status,
+            "resolved_path": self.resolved_path,
+            "reason": self.reason,
+        }
+
+
+@dataclass
+class ReleaseHooks:
+    """Detected optional repo-local release prompt hooks."""
+
+    pre_release: ReleaseHook
+    post_release: ReleaseHook
+
+    def to_dict(self) -> dict[str, dict[str, str | None]]:
+        """Convert to dictionary."""
+        return {
+            "pre_release": self.pre_release.to_dict(),
+            "post_release": self.post_release.to_dict(),
+        }
+
+
+def _empty_release_hooks() -> ReleaseHooks:
+    """Return default absent entries for both release prompt hooks."""
+    return ReleaseHooks(
+        pre_release=ReleaseHook(path=_HOOK_REL_PATHS["pre_release"], status="absent"),
+        post_release=ReleaseHook(path=_HOOK_REL_PATHS["post_release"], status="absent"),
+    )
+
+
+@dataclass
 class ReleaseInfo:
     """Complete release information."""
 
@@ -103,6 +154,7 @@ class ReleaseInfo:
     is_first_release: bool | None
     target_branch: str | None
     tag_match: str | None
+    hooks: ReleaseHooks = field(default_factory=_empty_release_hooks)
 
     def to_dict(self) -> dict[str, object]:
         """Convert to dictionary for JSON output."""
@@ -116,6 +168,7 @@ class ReleaseInfo:
             "is_first_release": self.is_first_release,
             "target_branch": self.target_branch,
             "tag_match": self.tag_match,
+            "hooks": self.hooks.to_dict(),
         }
 
 
@@ -148,6 +201,94 @@ def _get_current_branch() -> str:
     """Get the current git branch."""
     code, output = _run_command(["git", "rev-parse", "--abbrev-ref", "HEAD"])
     return output if code == 0 else ""
+
+
+def _get_repo_root() -> Path | None:
+    """Return the canonical git repository root, or None if unavailable."""
+    code, output = _run_command(["git", "rev-parse", "--show-toplevel"])
+    if code != 0 or not output:
+        log.warning("Could not determine git repository root (code=%d)", code)
+        return None
+    try:
+        return Path(output).resolve(strict=True)
+    except OSError as exc:
+        log.warning("Could not resolve git repository root %r: %s", output, exc)
+        return None
+
+
+def _detect_single_hook(canonical_root: Path, rel_path: str) -> ReleaseHook:
+    """Inspect a single repo-local release hook path relative to canonical_root."""
+
+    def _reject(reason: str) -> ReleaseHook:
+        log.warning("Rejected release hook %s: %s", rel_path, reason)
+        return ReleaseHook(path=rel_path, status="rejected", reason=reason)
+
+    candidate = canonical_root / rel_path
+    try:
+        os.lstat(candidate)
+    except (FileNotFoundError, NotADirectoryError):
+        return ReleaseHook(path=rel_path, status="absent")
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            return _reject("symlink loop")
+        return _reject(f"cannot inspect hook path: {exc.strerror or exc}")
+
+    ancestor = canonical_root
+    for part in Path(rel_path).parts[:-1]:
+        ancestor = ancestor / part
+        try:
+            resolved_ancestor = ancestor.resolve(strict=True)
+        except (OSError, RuntimeError) as exc:
+            if isinstance(exc, RuntimeError) or getattr(exc, "errno", None) == errno.ELOOP:
+                return _reject("symlink loop")
+            return _reject(f"cannot resolve hook path: {exc}")
+        if not resolved_ancestor.is_relative_to(canonical_root):
+            return _reject("symlink escapes repository root")
+
+    try:
+        resolved = candidate.resolve(strict=True)
+    except FileNotFoundError:
+        escapes = False
+        try:
+            escapes = not candidate.resolve(strict=False).is_relative_to(canonical_root)
+        except (OSError, RuntimeError):
+            escapes = False
+        return _reject("symlink escapes repository root" if escapes else "dangling symlink")
+    except (OSError, RuntimeError) as exc:
+        if isinstance(exc, RuntimeError) or getattr(exc, "errno", None) == errno.ELOOP:
+            return _reject("symlink loop")
+        return _reject(f"cannot resolve hook path: {exc}")
+
+    if not resolved.is_relative_to(canonical_root):
+        return _reject("symlink escapes repository root")
+
+    try:
+        st = os.stat(resolved)
+    except OSError as exc:
+        return _reject(f"cannot inspect hook path: {exc.strerror or exc}")
+
+    if not stat.S_ISREG(st.st_mode):
+        reason = "not a regular file (directory)" if stat.S_ISDIR(st.st_mode) else "not a regular file"
+        return _reject(reason)
+
+    resolved_rel = resolved.relative_to(canonical_root).as_posix()
+    log.debug("Detected release hook %s -> %s", rel_path, resolved_rel)
+    return ReleaseHook(path=rel_path, status="present", resolved_path=resolved_rel)
+
+
+def _detect_release_hooks(repo_root: Path | None) -> ReleaseHooks:
+    """Detect optional repo-local pre/post release prompt hooks."""
+    if repo_root is None:
+        return _empty_release_hooks()
+    try:
+        canonical_root = repo_root.resolve(strict=True)
+    except OSError as exc:
+        log.warning("Could not resolve repository root %r for hook detection: %s", repo_root, exc)
+        return _empty_release_hooks()
+    return ReleaseHooks(
+        pre_release=_detect_single_hook(canonical_root, _HOOK_REL_PATHS["pre_release"]),
+        post_release=_detect_single_hook(canonical_root, _HOOK_REL_PATHS["post_release"]),
+    )
 
 
 def _get_default_branch(repo: str | None = None) -> str:
@@ -445,6 +586,7 @@ def get_release_info(repo: str | None = None, target: str | None = None, tag_mat
         current_branch=current_branch,
         default_branch=default_branch,
     )
+    hooks = _detect_release_hooks(_get_repo_root())
 
     # Early return if validations failed - skip expensive commit collection
     if not validations.all_passed:
@@ -458,6 +600,7 @@ def get_release_info(repo: str | None = None, target: str | None = None, tag_mat
             is_first_release=None,
             target_branch=effective_target,
             tag_match=effective_tag_match,
+            hooks=hooks,
         )
 
     # Validations passed - proceed with expensive operations
@@ -477,6 +620,7 @@ def get_release_info(repo: str | None = None, target: str | None = None, tag_mat
         is_first_release=is_first_release,
         target_branch=effective_target,
         tag_match=effective_tag_match,
+        hooks=hooks,
     )
 
 

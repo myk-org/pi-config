@@ -150,6 +150,24 @@ Creates a GitHub release from commit history and optionally updates version file
 /release --draft
 ```
 
+#### Release lifecycle hooks
+
+`/release` detects two optional repo-local hooks, `.pi/prompts/pre-release.md` and
+`.pi/prompts/post-release.md`. `myk-pi-tools release info` detects them deterministically
+as canonical regular files inside the repository root — this works under
+`outside_cwd_access="deny"` for both tracked and gitignored files, and rejects escaping,
+dangling, or looping symlinks and non-regular files.
+
+- **`pre-release.md`** runs after Phase 1 validation and before version detection, with
+  `target_branch`, the repo slug, and the raw `/release` arguments. A failing or rejected
+  hook aborts `/release` before any version bump or release creation.
+- **`post-release.md`** runs strictly after GitHub release creation succeeds, in both
+  lockstep and scoped (`release-map.toml`) modes — never on abort, failure, or
+  nothing-to-release — with release tag(s), URL(s), bumped version(s), `target_branch`,
+  and `--draft` / `--prerelease` flags.
+- `--dry-run` skips executing both hooks and reports their detection status in the preview.
+- Absent hooks leave existing `/release` behavior unchanged.
+
 ## Memory And Skill Commands
 
 ### `/remember`
