@@ -1,5 +1,11 @@
 # Changelog
 
+## [8.7.1] - 2026-12-15
+
+- **Direct release hook execution** — Run detected repo-local `.pi/prompts/pre-release.md` and
+  `.pi/prompts/post-release.md` hooks directly via `myk-pi-tools release read-hook` without an
+  `ask_user` confirmation prompt (#1800).
+
 ## [8.7.0] - 2026-12-15
 
 - **Repo-local `/release` lifecycle hooks** — Support optional `.pi/prompts/pre-release.md` and
