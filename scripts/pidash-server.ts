@@ -39,7 +39,7 @@ import {
   type PiClient,
   type PidashBridgeIdentity,
 } from "./pidash-session-state.ts";
-import { setupDiscordBot } from "./pidash-discord.ts";
+import { setupDiscordBot, type DiscordBotHandle } from "./pidash-discord.ts";
 import { createPidashApiRouter } from "./pidash-api.ts";
 import { applyActivityEvent, initialActivityState, shouldAcceptActivityEvent } from "../extensions/pidash/activity-state.ts";
 import { createLogger } from "../extensions/shared/logger.ts";
@@ -65,6 +65,17 @@ function log(msg: string) {
 
 // Pluggable event hooks — Discord bot registers here to receive pi events
 const piEventHooks: Array<(sessionId: string, event: any) => void> = [];
+let discordBotHandle: DiscordBotHandle | null = null;
+
+function emitPiEventHooks(sessionId: string, event: any): void {
+  for (const hook of piEventHooks) {
+    try {
+      hook(sessionId, event);
+    } catch (e: any) {
+      log(`[discord] hook error: ${e.message}`);
+    }
+  }
+}
 
 // ── Session state ───────────────────────────────────────────────────
 
@@ -128,6 +139,12 @@ function handlePiMessage(ws: any, parsed: any, getPiClient: () => any, setPiClie
     }
     setPiClient(piClient);
     log(`session registered: ${piClient.session.sessionId}, cwd: ${parsed.cwd}`);
+    if (piClient.session.subagentChild !== true) {
+      emitPiEventHooks(piClient.session.sessionId, {
+        type: "session_connected",
+        session: piClient.session,
+      });
+    }
     // replaying flag cleared when extension sends replay_complete
     return;
   }
@@ -384,11 +401,7 @@ function handlePiMessage(ws: any, parsed: any, getPiClient: () => any, setPiClie
     // Read-only subagent children never forward to Discord hooks or emit global browser notifications (#1610).
     if (piClient.session.subagentChild !== true) {
       // Forward to event hooks (Discord bot, etc.)
-      for (const hook of piEventHooks) {
-        try { hook(sid, parsed); } catch (e: any) {
-          log(`[discord] hook error: ${e.message}`);
-        }
-      }
+      emitPiEventHooks(sid, parsed);
 
       // Broadcast metadata-only notification frame to authorized browsers (skip during replay;
       // never broadcast raw tool output text to browsers watching other sessions).
@@ -438,6 +451,7 @@ const pidashApiRouter = createPidashApiRouter({
   getAsyncAgents: () => asyncRegistry ? asyncRegistry.agents.values() : [],
   getSyncAgents: () => Array.from(sessionSyncAgentsMap.values()).flat(),
   getStartupError: () => getStartupError(),
+  getDiscordStatus: () => discordBotHandle?.getStatus() ?? null,
 });
 
 const { piClients, browserClients, browserWatchMap, broadcastToBrowsers, sendToMatchingBrowsers, getStartupError, start } = createDaemonServer({
@@ -465,7 +479,9 @@ const { piClients, browserClients, browserWatchMap, broadcastToBrowsers, sendToM
   onPiMessage: handlePiMessage,
 
   onPiClose: (piClient, ws) => {
-    if (piClient.ws === ws) sessionSyncAgentsMap.delete(piClient.session.sessionId);
+    const wasCurrent = piClient.ws === ws;
+    const isTopLevel = piClient.session.subagentChild !== true;
+    if (wasCurrent) sessionSyncAgentsMap.delete(piClient.session.sessionId);
     disconnectPidashSession(piClient, ws, "close", event => {
       if ((event as { type?: string }).type === "session_removed") {
         sessionRepoRootMap.delete(piClient.session.sessionId);
@@ -475,10 +491,18 @@ const { piClients, browserClients, browserWatchMap, broadcastToBrowsers, sendToM
       }
       broadcastSessionAware(event);
     }, piClients);
+    if (wasCurrent && isTopLevel) {
+      emitPiEventHooks(piClient.session.sessionId, {
+        type: "session_removed",
+        sessionId: piClient.session.sessionId,
+      });
+    }
   },
 
   onPiError: (piClient, ws) => {
-    if (piClient.ws === ws) sessionSyncAgentsMap.delete(piClient.session.sessionId);
+    const wasCurrent = piClient.ws === ws;
+    const isTopLevel = piClient.session.subagentChild !== true;
+    if (wasCurrent) sessionSyncAgentsMap.delete(piClient.session.sessionId);
     disconnectPidashSession(piClient, ws, "error", event => {
       if ((event as { type?: string }).type === "session_removed") {
         sessionRepoRootMap.delete(piClient.session.sessionId);
@@ -488,6 +512,12 @@ const { piClients, browserClients, browserWatchMap, broadcastToBrowsers, sendToM
       }
       broadcastSessionAware(event);
     }, piClients);
+    if (wasCurrent && isTopLevel) {
+      emitPiEventHooks(piClient.session.sessionId, {
+        type: "session_removed",
+        sessionId: piClient.session.sessionId,
+      });
+    }
   },
 
   onBrowserWatch: (ws, watchId, client) =>
@@ -624,6 +654,9 @@ const cleanupInterval = setInterval(() => {
       sessionSyncAgentsMap.delete(sessionId);
       log(`cleaned up stale session: ${sessionId}`);
       broadcastToBrowsers({ type: "session_removed", sessionId });
+      if (client.session.subagentChild !== true) {
+        emitPiEventHooks(sessionId, { type: "session_removed", sessionId });
+      }
     }
   }
 }, 60 * 1000); // Check every minute
@@ -638,7 +671,7 @@ if (cleanupInterval.unref) cleanupInterval.unref();
 // same token — two bots answering the same user, duplicate prompts.
 
 start(() => {
-  setupDiscordBot({
+  discordBotHandle = setupDiscordBot({
     piClients,
     piEventHooks,
     getActiveSessions,

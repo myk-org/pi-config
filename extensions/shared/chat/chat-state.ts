@@ -66,9 +66,25 @@ export interface LastPromptEntry {
 /** Threads remembered per user; older ones are dropped. */
 export const MAX_THREADS_PER_USER = 20;
 
+/** Guild channel-per-session mappings remembered on disk; older ones are dropped. */
+export const MAX_GUILD_CHANNELS = 500;
+
+export type PersistedGuildChannelStatus = "active" | "archived" | "kept";
+
+export interface PersistedGuildChannel {
+  channelId: string;
+  channelName: string;
+  guildId: string;
+  cwd?: string | null;
+  status: PersistedGuildChannelStatus;
+  updatedAt: number;
+}
+
 export interface PersistedDiscordState {
   version: number;
   users: Record<string, DiscordUserState>;
+  /** sessionId -> guild text channel metadata (dedicated server channel-per-session mode). */
+  guildChannels?: Record<string, PersistedGuildChannel>;
 }
 
 export function emptyState(): PersistedDiscordState {
@@ -125,6 +141,31 @@ function coerceUser(raw: unknown): DiscordUserState | null {
     dmChannelId, dmTargets, deliveryMuted: value.deliveryMuted === true, promptOnlyTargets };
 }
 
+function coerceGuildChannel(raw: unknown, now: number): PersistedGuildChannel | null {
+  if (!raw || typeof raw !== "object") return null;
+  const value = raw as Record<string, unknown>;
+  const channelId = typeof value.channelId === "string" ? value.channelId.trim() : "";
+  const channelName = typeof value.channelName === "string" ? value.channelName.trim() : "";
+  const guildId = typeof value.guildId === "string" ? value.guildId.trim() : "";
+  if (!channelId || !guildId) return null;
+  const status: PersistedGuildChannelStatus =
+    value.status === "active" || value.status === "archived" || value.status === "kept"
+      ? value.status
+      : "active";
+  const cwd = typeof value.cwd === "string" && value.cwd.trim() ? value.cwd.trim() : null;
+  const updatedAt = typeof value.updatedAt === "number" && Number.isFinite(value.updatedAt) && value.updatedAt > 0
+    ? value.updatedAt
+    : now;
+  return {
+    channelId,
+    channelName: channelName || "pi-session",
+    guildId,
+    cwd,
+    status,
+    updatedAt,
+  };
+}
+
 /**
  * Read any historical shape and return a current one.
  *
@@ -141,12 +182,22 @@ export function migrateState(raw: unknown, now: number = Date.now()): PersistedD
 
   const users: Record<string, DiscordUserState> = {};
   for (const [userId, value] of Object.entries(usersSource)) {
-    if (userId === "version" || userId === "users") continue;
+    if (userId === "version" || userId === "users" || userId === "guildChannels") continue;
     const coerced = coerceUser(value);
     if (!coerced) continue;
     users[userId] = coerced.updatedAt ? coerced : { ...coerced, updatedAt: now };
   }
-  const migrated: PersistedDiscordState = { version: STATE_VERSION, users };
+  const guildChannels: Record<string, PersistedGuildChannel> = {};
+  if (record.guildChannels && typeof record.guildChannels === "object") {
+    for (const [sessionId, value] of Object.entries(record.guildChannels as Record<string, unknown>)) {
+      if (!sessionId.trim()) continue;
+      const coerced = coerceGuildChannel(value, now);
+      if (coerced) guildChannels[sessionId] = coerced;
+    }
+  }
+  const migrated: PersistedDiscordState = Object.keys(guildChannels).length > 0
+    ? { version: STATE_VERSION, users, guildChannels }
+    : { version: STATE_VERSION, users };
   if (record.version !== STATE_VERSION) {
     log.info("migrated discord state", { from: record.version ?? 1, to: STATE_VERSION, users: Object.keys(users).length });
   }
@@ -157,10 +208,11 @@ export function migrateState(raw: unknown, now: number = Date.now()): PersistedD
 export function pruneState(
   state: PersistedDiscordState,
   now: number = Date.now(),
-  options: { staleMs?: number; maxUsers?: number } = {},
+  options: { staleMs?: number; maxUsers?: number; maxGuildChannels?: number } = {},
 ): PersistedDiscordState {
   const staleMs = options.staleMs ?? STALE_USER_MS;
   const maxUsers = options.maxUsers ?? MAX_STATE_USERS;
+  const maxGuildChannels = options.maxGuildChannels ?? MAX_GUILD_CHANNELS;
   const entries = Object.entries(state.users)
     .filter(([, user]) => now - (user.updatedAt || 0) <= staleMs)
     .sort((a, b) => (b[1].updatedAt || 0) - (a[1].updatedAt || 0))
@@ -168,6 +220,14 @@ export function pruneState(
   const pruned = Object.fromEntries(entries);
   const removed = Object.keys(state.users).length - entries.length;
   if (removed > 0) log.debug("pruned discord users", { removed, kept: entries.length });
+
+  const guildEntries = Object.entries(state.guildChannels ?? {})
+    .filter(([, ch]) => now - (ch.updatedAt || 0) <= staleMs)
+    .sort((a, b) => (b[1].updatedAt || 0) - (a[1].updatedAt || 0))
+    .slice(0, maxGuildChannels);
+  if (guildEntries.length > 0) {
+    return { version: STATE_VERSION, users: pruned, guildChannels: Object.fromEntries(guildEntries) };
+  }
   return { version: STATE_VERSION, users: pruned };
 }
 

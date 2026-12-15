@@ -8,10 +8,14 @@ The pidash daemon can log in to Discord and act as a remote control for your Pi 
 - A Discord bot application with a token, and the **Message Content Intent** enabled
 - The invite permissions: `Send Messages`, `Read Message History`, `Add Reactions`,
   and for threads/board `Create Public Threads` + `Send Messages in Threads`.
+  For [Dedicated server channel-per-session mode](#dedicated-server-channel-per-session-mode),
+  also grant `Manage Channels` (plus `Manage Roles` if you want private per-channel overwrites;
+  the bot degrades gracefully without `Manage Roles`).
   Reaction intents (`⏹ 🔁 🗑`) are **not** portal toggles — the bot requests them in
   code; only *Message Content* is a privileged intent you must switch on
 - The bot invited to your server with the `application.commands` scope if you want slash commands there
-- Optional: a **forum channel** for `/board` (see [Forum session board](#forum-session-board))
+- Optional: a **dedicated server** (`DISCORD_GUILD_ID`) for automatic text-channel-per-session mode,
+  or a **forum channel** for `/board` (see [Forum session board](#forum-session-board))
 
 ## Setup
 
@@ -40,8 +44,12 @@ Both `~/.pi/discord.env` and `~/.pi/discord-state.json` are tightened to `0600` 
 | `DISCORD_ALLOW_ALL` | `false` | Open access without an allowlist. Only for a bot nobody else can reach. |
 | `DISCORD_PROMPT_TTL_MS` | `600000` | How long a pending agent question waits before expiring (min 30s, max 24h). |
 | `DISCORD_FORUM_CHANNEL_ID` | unset | Forum channel used by `/board`. Unset leaves `/board` inactive with an instruction, nothing else changes. |
+| `DISCORD_GUILD_ID` | unset | Enables dedicated server channel-per-session mode pinned strictly to this guild ID. Unset keeps DM + `/board` behavior unchanged. |
+| `DISCORD_CATEGORY_ID` | unset | Optional category ID for active session channels (auto-creates/reuses `Pi Sessions` when unset). |
+| `DISCORD_ARCHIVE_CATEGORY_ID` | unset | Optional category ID for archived session channels (auto-creates/reuses `Pi Archive` when unset and cleanup is `archive`). |
+| `DISCORD_CHANNEL_CLEANUP` | `archive` | Disconnect lifecycle policy in guild mode: `archive`, `delete`, or `keep` (invalid values warn and fall back to `archive`). |
 | `PIDASH_DISCORD_ENV_FILE` | `~/.pi/discord.env` | Where the credentials are read from. |
-| `PIDASH_DISCORD_STATE_FILE` | `~/.pi/discord-state.json` | Where watches, threads and remembered prompts are kept (`0600`). |
+| `PIDASH_DISCORD_STATE_FILE` | `~/.pi/discord-state.json` | Where watches, threads, guild channel mappings and remembered prompts are kept (`0600`). |
 
 ### 2. Restart the daemon
 
@@ -134,8 +142,67 @@ and makes it your watch target, so that session's output lands there. The sessio
 id is stored in the post's topic, so re-running `/board` reuses posts instead of
 duplicating them.
 
-The bot **never creates channels**: with no `DISCORD_FORUM_CHANNEL_ID`, `/board`
+The bot **never creates channels** unless `DISCORD_GUILD_ID` is set: with no `DISCORD_FORUM_CHANNEL_ID`, `/board`
 replies with that instruction and nothing else is affected.
+
+## Dedicated server channel-per-session mode
+
+Set `DISCORD_GUILD_ID` in `~/.pi/discord.env` to turn a Discord server into an automatic channel-per-session workspace where every top-level Pi session gets its own live text channel.
+
+### Step-by-step setup
+
+1. **Create a dedicated private Discord server and copy its Server ID:**
+   - In the Discord client, click **+** (Add a Server) → **Create My Own** → **For me and my friends** and name it (for example, `Pi Sessions`).
+   - Enable **Developer Mode** under **User Settings → Advanced → Developer Mode**.
+   - Right-click the new server icon in the left rail and click **Copy Server ID** — this value is your `DISCORD_GUILD_ID`.
+
+2. **Keep the bot private in the Discord Developer Portal (recommended):**
+   - Open your application in the [Discord Developer Portal](https://discord.com/developers/applications).
+   - Go to the **Installation** tab, set **Install Link** to **None** (and uncheck **User Install** if keeping the bot server-only), then save changes.
+   - Go to the **Bot** tab, toggle **Public Bot** **OFF** so nobody else can invite your bot, and switch **Message Content Intent** **ON** under **Privileged Gateway Intents**. Save changes.
+
+3. **Invite the bot to your server with the exact scopes and permissions:**
+   - Go to **OAuth2 → URL Generator**.
+   - Under **Scopes**, select `bot` and `applications.commands`.
+   - Under **Bot Permissions**, select:
+     - `Manage Channels` *(required — creates categories and per-session channels, moves channels to archive, and handles `/cleanup`)*
+     - `View Channels`
+     - `Send Messages`
+     - `Send Messages in Threads`
+     - `Read Message History`
+     - `Add Reactions`
+     - `Embed Links`
+     - `Attach Files`
+     - `Manage Roles` *(optional — only needed when sharing the server with other members so newly created channels can apply `@everyone` deny overwrites; without it, the bot logs a warning and creates channels without overwrites)*
+   - Open the generated URL in your browser and authorize the bot into your dedicated server.
+
+4. **Configure `~/.pi/discord.env` and restart PiDash:**
+
+   ```env
+   DISCORD_BOT_TOKEN=MTE...your.token.here...
+   DISCORD_ALLOWED_USERS=123456789012345678
+   DISCORD_GUILD_ID=987654321098765432
+   # Optional overrides (auto-created as "Pi Sessions" and "Pi Archive" when unset)
+   # DISCORD_CATEGORY_ID=
+   # DISCORD_ARCHIVE_CATEGORY_ID=
+   # Lifecycle on disconnect: archive (default) | delete | keep
+   DISCORD_CHANNEL_CLEANUP=archive
+   ```
+
+   Restart the daemon so the bot loads the updated file:
+
+   ```text
+   /pidash restart
+   ```
+
+### How guild channel mode works
+
+- **Automatic channel lifecycle:** Every top-level Pi session gets its own text channel under `Pi Sessions` (or `DISCORD_CATEGORY_ID`) when it connects and on bot `ready`. Read-only subagent children (`subagentChild`) are strictly skipped so subagents never spawn channels.
+- **Deterministic naming & restart rediscovery:** Channel names are sanitized to `[a-z0-9-]` (max 100 chars), with a short deterministic hash suffix when two active sessions share a checkout name. Each channel's topic stores `pi-session:<sessionId> | cwd:<cwd>` (plus persisted mappings in `discord-state.json`) so daemon restarts rediscover existing channels without duplicates.
+- **Direct channel routing (no `/watch` required):** Messages, attachments, slash commands (`/status`, `/stop`, `/model`, `/thinking`, `/compact`, `/tasks`, `/async`, `/cron`, `/coms`), reactions (`⏹`/`🛑`/`🔁`/`🗑`), streaming replies, tool announcements, and interactive `ask_user`/approval prompts route directly inside each session's channel. `DISCORD_ALLOWED_USERS` fail-closed authorization still applies to every message and interaction.
+- **Private channels by default:** When `DISCORD_ALLOWED_USERS` is configured (and `DISCORD_ALLOW_ALL` is false), newly created channels deny `@everyone` `ViewChannel` and allow the bot plus each allowed user ID. If the bot lacks `Manage Roles`, it logs a warning and retries channel creation without overwrites.
+- **Reconnect grace window & category cap:** On session disconnect, a 15-second grace timer avoids channel flicker during `/reload`. When the timer expires, `archive` moves the channel to `Pi Archive` (pruning oldest archived Pi channels before hitting Discord's 50-channels-per-category limit), `delete` removes it, and `keep` leaves it in place. Reconnecting an archived session moves its channel back to the active category.
+- **On-demand cleanup & PiDash visibility:** Run `/cleanup` inside the configured server to delete archived Pi session channels immediately. PiDash exposes sanitized read-only Discord mode and channel mappings on `GET /api/discord` and in a collapsible **Discord** section (with Copy button) at the bottom of the PiDash sidebar.
 
 ## Sending prompts
 
@@ -191,6 +258,7 @@ Any prompt can be dismissed with `/cancel`. Multi-line approval prompts (includi
 |---|---|
 | `/compact` | Compact the watched session's context |
 | `/board` | Forum session board — opens a thread per session (`DISCORD_FORUM_CHANNEL_ID`) |
+| `/cleanup` | Delete archived Pi session channels in the configured Discord server (`DISCORD_GUILD_ID`) |
 | `/disconnect` | Stop watching everything — clears the watch, its threads and pending questions |
 | `/model [value]` | Open a **model picker** (your current provider first), or switch directly by id |
 | `/thinking [value]` | Show or set `off`…`max` |

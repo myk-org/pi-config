@@ -76,7 +76,7 @@ Single extension that provides:
 | **Slash commands** | `/pr-review`, `/issue-review`, `/release`, `/review-local`, `/review-status`, `/forget-approvals`, `/query-db`, `/async`, `/cron`, `/tasks`, `/worktree`, `/adopt-skill`, `/status`, `/qa`, `/undo`, `/redo`, `/remember`, `/coms`, `/pi-config-settings` |
 | **GitHub autocomplete** | Type `#` in the editor to get issue/PR suggestions from the current repo — lazy-loaded, 5min cache |
 | **Command arg completions** | Tab-complete arguments for slash commands — branches for `/review-local`, PR numbers for `/pr-review`, and more |
-| **Discord bot** | Control pi sessions from your phone via Discord DMs — send prompts, answer ask_user dialogs, switch sessions |
+| **Discord bot** | Control pi sessions from Discord DMs, threads, forum board, or dedicated server channel-per-session mode (`DISCORD_GUILD_ID`) with automatic private channels, direct routing, `/cleanup`, PiDash `/api/discord`, and collapsible UI status |
 
 ### Agents (32)
 
@@ -904,6 +904,11 @@ Control your pi sessions from your phone via Discord DMs.
    # DISCORD_PROMPT_TTL_MS=600000
    # Optional: forum channel id for /board (one post per session)
    # DISCORD_FORUM_CHANNEL_ID=
+   # Optional: dedicated server mode (automatic text channel per top-level session)
+   # DISCORD_GUILD_ID=
+   # DISCORD_CATEGORY_ID=
+   # DISCORD_ARCHIVE_CATEGORY_ID=
+   # DISCORD_CHANNEL_CLEANUP=archive
    EOF
    ```
 
@@ -934,7 +939,8 @@ Control your pi sessions from your phone via Discord DMs.
 | `/tasks` `/coms` `/memory` `/mcp` `/diff` | Inspect the watched session |
 | `/file path:<rel>` | Send a file from the session cwd (8MB max) |
 | `/notify on\|off` | DM when a turn finishes in an unwatched session |
-| Any text (DM/thread) | Send as a prompt to the watched session |
+| `/cleanup` | Delete archived session channels in dedicated server mode (`DISCORD_GUILD_ID`) |
+| Any text (DM/thread/session channel) | Send as a prompt to the session |
 | `/cancel` | Dismiss a pending agent question |
 
 Agent questions arrive with **Approve/Deny** buttons or a dropdown; you can also

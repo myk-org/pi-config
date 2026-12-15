@@ -141,7 +141,8 @@ pi-config/
 │   │   ├── browser-ops.ts           # #968/#1427 browser operations — settings read/write (project-settings), pi mcp CLI, and worktrees list/detail/prune/guarded-remove (reusing orchestrator/worktree.ts)
 │   │   ├── discord-bot.ts           # Thin Discord.js transport adapter wired to discord-session-routing + shared chat bridge
 │   │   ├── discord-session-routing.ts # Deep Discord session-routing module (inbound/interaction routing, prompt targets, watch switching, reactions, state hydration, unified session RPC)
-│   │   ├── discord-config.ts        # Discord bot env/config resolution and allowlist parsing
+│   │   ├── discord-config.ts        # Discord bot env/config resolution, guild-channel settings, and allowlist parsing
+│   │   ├── discord-guild-channels.ts # Pure Discord server channel-per-session planner & lifecycle manager (slugging, disambiguation, topic codec, private overwrites, 50-channel cap, in-flight lock, grace timer)
 │   │   ├── discord-format.ts        # Discord message limits, mention suppression, and formatting defaults
 │   │   ├── discord-commands.ts      # Slash-command payload canonicalization and diffing
 │   │   ├── discord-prompt-controls.ts # Discord button/select prompt control builders
@@ -260,7 +261,7 @@ pi-config/
 │   ├── run-guarded-tests.mjs        # Pre-commit test wrapper stripping host/TMPDIR env and verifying real settings files remain untouched (issue #1659)
 │   ├── httpd.py                     # HTTP file server for file preview (used by rules/45-file-preview.md)
 │   ├── pidash-server.ts             # Pidash daemon (WebSocket hub for all pi sessions + Discord bot)
-│   ├── pidash-api.ts                # Loopback-only read-only HTTP JSON /api/* surface for pidash (15 endpoints + /api/podman-build-status)
+│   ├── pidash-api.ts                # Loopback-only read-only HTTP JSON /api/* surface for pidash (16 endpoints incl. /api/discord + /api/podman-build-status)
 │   ├── pidiff-server.ts             # Pidiff per-project server (diff hub with review comments, one per project cwd)
 │   ├── pidiff-git-diff.ts           # Batched git cat-file blob reader, diff status parser, and worktree list parser
 │   ├── pidiff-git-ignore.ts         # Chokidar gitignore filter (top-level dirs vs nested prefixes)

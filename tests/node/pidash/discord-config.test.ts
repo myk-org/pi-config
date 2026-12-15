@@ -1,0 +1,77 @@
+import assert from "node:assert/strict";
+import { describe, it } from "node:test";
+import { parseEnvFile, resolveDiscordConfig } from "../../../extensions/pidash/discord-config.ts";
+
+describe("discord-config guild channel settings", () => {
+  const baseEnv = {
+    HOME: "/tmp/pi-home",
+    DISCORD_BOT_TOKEN: "bot-token",
+    DISCORD_ALLOWED_USERS: "111,222",
+  };
+
+  it("defaults guild settings to null and cleanup mode to archive when unset", () => {
+    const res = resolveDiscordConfig(baseEnv);
+    assert.equal(res.ok, true);
+    if (!res.ok) return;
+    assert.equal(res.config.guildId, null);
+    assert.equal(res.config.categoryId, null);
+    assert.equal(res.config.archiveCategoryId, null);
+    assert.equal(res.config.channelCleanup, "archive");
+  });
+
+  it("parses DISCORD_GUILD_ID, DISCORD_CATEGORY_ID, DISCORD_ARCHIVE_CATEGORY_ID, and cleanup modes", () => {
+    for (const cleanup of ["archive", "delete", "keep"] as const) {
+      const res = resolveDiscordConfig({
+        ...baseEnv,
+        DISCORD_GUILD_ID: " 999888777 ",
+        DISCORD_CATEGORY_ID: " 123456 ",
+        DISCORD_ARCHIVE_CATEGORY_ID: " 654321 ",
+        DISCORD_CHANNEL_CLEANUP: ` ${cleanup.toUpperCase()} `,
+      });
+      assert.equal(res.ok, true);
+      if (!res.ok) return;
+      assert.equal(res.config.guildId, "999888777");
+      assert.equal(res.config.categoryId, "123456");
+      assert.equal(res.config.archiveCategoryId, "654321");
+      assert.equal(res.config.channelCleanup, cleanup);
+    }
+  });
+
+  it("falls back to archive when DISCORD_CHANNEL_CLEANUP is invalid", () => {
+    const res = resolveDiscordConfig({
+      ...baseEnv,
+      DISCORD_GUILD_ID: "999888777",
+      DISCORD_CHANNEL_CLEANUP: "nuke-everything",
+    });
+    assert.equal(res.ok, true);
+    if (!res.ok) return;
+    assert.equal(res.config.channelCleanup, "archive");
+  });
+
+  it("fails closed when DISCORD_ALLOWED_USERS is empty even in guild mode", () => {
+    const res = resolveDiscordConfig({
+      HOME: "/tmp/pi-home",
+      DISCORD_BOT_TOKEN: "bot-token",
+      DISCORD_GUILD_ID: "999888777",
+    });
+    assert.equal(res.ok, false);
+    if (res.ok) return;
+    assert.match(res.reason, /DISCORD_ALLOWED_USERS/);
+  });
+
+  it("parses guild env vars cleanly from discord.env body", () => {
+    const parsed = parseEnvFile([
+      "# Dedicated server mode",
+      "DISCORD_BOT_TOKEN=tok-123",
+      "DISCORD_ALLOWED_USERS=1001,1002",
+      "DISCORD_GUILD_ID=555",
+      "DISCORD_CATEGORY_ID=666",
+      "DISCORD_ARCHIVE_CATEGORY_ID=777",
+      "DISCORD_CHANNEL_CLEANUP=delete",
+    ].join("\n"));
+    assert.equal(parsed.DISCORD_GUILD_ID, "555");
+    assert.equal(parsed.DISCORD_CATEGORY_ID, "666");
+    assert.equal(parsed.DISCORD_ARCHIVE_CATEGORY_ID, "777");
+    assert.equal(parsed.DISCORD_CHANNEL_CLEANUP, "delete");
+  });
+});
