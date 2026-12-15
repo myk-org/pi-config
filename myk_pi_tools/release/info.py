@@ -32,6 +32,51 @@ _HOOK_ALIASES: dict[Literal["pre", "post"], str] = {
 }
 _REPO_ROOT_ERROR = "could not resolve git repository root"
 _MAX_HOOK_BYTES = 32 * 1024
+_MAX_HOOK_JSON_BYTES = 40 * 1024
+
+
+def _serialize_hook_payload(payload: dict[str, str | int | None]) -> str:
+    """Serialize a release hook payload to compact UTF-8 JSON."""
+    return json.dumps(payload, separators=(",", ":"), ensure_ascii=False)
+
+
+def _get_opened_fd_final_path(file_fd: int) -> Path | None:
+    """Return the kernel-verified canonical path for an already-opened file descriptor."""
+    if sys.platform == "win32":
+        import ctypes
+        import msvcrt
+
+        try:
+            handle = msvcrt.get_osfhandle(file_fd)
+            get_final_path = ctypes.windll.kernel32.GetFinalPathNameByHandleW
+            if hasattr(get_final_path, "argtypes"):
+                get_final_path.argtypes = [ctypes.c_void_p, ctypes.c_wchar_p, ctypes.c_uint32, ctypes.c_uint32]
+                get_final_path.restype = ctypes.c_uint32
+            size = int(get_final_path(handle, None, 0, 0))
+            if size <= 0:
+                return None
+            buf = ctypes.create_unicode_buffer(size)
+            written = int(get_final_path(handle, buf, size, 0))
+            if written <= 0 or written >= size:
+                return None
+            path_str = buf.value
+            if path_str.startswith("\\\\?\\UNC\\"):
+                path_str = "\\\\" + path_str[8:]
+            elif path_str.startswith("\\\\?\\"):
+                path_str = path_str[4:]
+            if not path_str:
+                return None
+            return Path(path_str).resolve(strict=True)
+        except (OSError, RuntimeError, ValueError, TypeError, AttributeError, ctypes.ArgumentError):
+            return None
+
+    proc_fd = Path(f"/proc/self/fd/{file_fd}")
+    try:
+        if os.path.lexists(proc_fd):
+            return proc_fd.resolve(strict=True)
+    except (OSError, RuntimeError):
+        return None
+    return None
 
 
 class _HookReadRejected(Exception):
@@ -325,9 +370,19 @@ def _detect_single_hook(canonical_root: Path, rel_path: str) -> ReleaseHook:
 
     resolved_rel = resolved.relative_to(canonical_root).as_posix()
     try:
-        _, size_bytes, digest = _open_canonical_regular_file(canonical_root, resolved_rel)
+        content, size_bytes, digest = _open_canonical_regular_file(canonical_root, resolved_rel)
     except _HookReadRejected as exc:
         return _reject(str(exc))
+
+    hook = ReleaseHook(
+        path=rel_path,
+        status="present",
+        resolved_path=resolved_rel,
+        size_bytes=size_bytes,
+        sha256=digest,
+    )
+    if len(_serialize_hook_payload({**hook.to_dict(), "content": content}).encode("utf-8")) > _MAX_HOOK_JSON_BYTES:
+        return _reject(f"serialized hook payload exceeds {_MAX_HOOK_JSON_BYTES} byte limit")
 
     log.debug(
         "Detected release hook %s -> %s (%d bytes, sha256=%s)",
@@ -336,13 +391,7 @@ def _detect_single_hook(canonical_root: Path, rel_path: str) -> ReleaseHook:
         size_bytes,
         digest,
     )
-    return ReleaseHook(
-        path=rel_path,
-        status="present",
-        resolved_path=resolved_rel,
-        size_bytes=size_bytes,
-        sha256=digest,
-    )
+    return hook
 
 
 def _detect_release_hooks(repo_root: Path | None) -> ReleaseHooks:
@@ -431,6 +480,12 @@ def _open_canonical_regular_file(canonical_root: Path, rel_resolved: str) -> tup
                 raise _HookReadRejected("symlink changed during hook read") from exc
             except OSError as exc:
                 _raise_open_error(exc)
+
+            opened_path = _get_opened_fd_final_path(file_fd)
+            if opened_path is None:
+                raise _HookReadRejected("cannot verify opened hook handle containment")
+            if not opened_path.is_relative_to(canonical_root):
+                raise _HookReadRejected("symlink escapes repository root")
 
         try:
             st = os.fstat(file_fd)
@@ -529,7 +584,7 @@ def read_release_hook(
             "content": None,
         }
 
-    return {
+    payload: dict[str, str | int | None] = {
         **ReleaseHook(
             path=rel_path,
             status="present",
@@ -539,6 +594,15 @@ def read_release_hook(
         ).to_dict(),
         "content": content,
     }
+    if len(_serialize_hook_payload(payload).encode("utf-8")) > _MAX_HOOK_JSON_BYTES:
+        reason = f"serialized hook payload exceeds {_MAX_HOOK_JSON_BYTES} byte limit"
+        log.warning("Rejected release hook %s during read: %s", rel_path, reason)
+        return {
+            **ReleaseHook(path=rel_path, status="rejected", reason=reason).to_dict(),
+            "content": None,
+        }
+
+    return payload
 
 
 def run_read_hook(
@@ -553,7 +617,7 @@ def run_read_hook(
         metadata_only=metadata_only,
         expected_sha256=expected_sha256,
     )
-    print(json.dumps(payload, separators=(",", ":")))
+    print(_serialize_hook_payload(payload))
 
 
 def _get_default_branch(repo: str | None = None) -> str:

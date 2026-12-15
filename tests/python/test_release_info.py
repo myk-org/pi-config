@@ -434,6 +434,36 @@ def test_read_release_hook_rejects_oversized_file(tmp_path: Path) -> None:
     assert isinstance(reason, str) and "exceeds" in reason
 
 
+def test_read_release_hook_multilingual_payload_stays_within_json_limit(tmp_path: Path) -> None:
+    """A ~20 KiB multilingual UTF-8 hook serializes unescaped instead of blowing past the JSON limit."""
+    repo = _make_repo(tmp_path)
+    unit = "🚀发布前检查"  # 19 raw UTF-8 bytes, but 42 bytes under ensure_ascii=True escaping
+    content = unit * 1080  # 20520 raw bytes; ~45 KiB would exceed the limit if \u-escaped
+    _hook_file(repo, "pre-release.md").write_text(content, encoding="utf-8")
+
+    payload = read_release_hook("pre", repo_root=repo)
+
+    assert payload["status"] == "present"
+    assert payload["content"] == content
+    assert len(json.dumps(payload, ensure_ascii=True).encode("utf-8")) > info._MAX_HOOK_JSON_BYTES
+    serialized = info._serialize_hook_payload(payload)
+    assert "🚀" in serialized
+    assert len(serialized.encode("utf-8")) <= info._MAX_HOOK_JSON_BYTES
+
+
+def test_read_release_hook_rejects_serialized_json_overflow(tmp_path: Path) -> None:
+    """A hook within the raw size limit is rejected when \\u0001 escaping overflows the JSON limit."""
+    repo = _make_repo(tmp_path)
+    _hook_file(repo, "pre-release.md").write_bytes(b"\x01" * 10000)
+
+    payload = read_release_hook("pre", repo_root=repo)
+
+    assert payload["status"] == "rejected"
+    assert payload["content"] is None
+    reason = payload["reason"]
+    assert isinstance(reason, str) and "serialized hook payload exceeds" in reason
+
+
 def test_read_release_hook_windows_fallback_reads_regular_file(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Without dir_fd support the path-based fallback still reads the hook."""
     repo = _make_repo(tmp_path)
@@ -444,6 +474,40 @@ def test_read_release_hook_windows_fallback_reads_regular_file(tmp_path: Path, m
 
     assert payload["status"] == "present"
     assert payload["content"] == "pre hook instructions"
+
+
+def test_read_release_hook_fallback_rejects_escaped_opened_handle(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The fallback path rejects an opened handle whose final path lands outside the repo."""
+    repo = _make_repo(tmp_path)
+    _hook_file(repo, "pre-release.md").write_text("pre hook instructions", encoding="utf-8")
+    monkeypatch.setattr(os, "supports_dir_fd", set())
+    monkeypatch.setattr(info, "_get_opened_fd_final_path", lambda _fd: tmp_path / "outside.md")
+
+    payload = read_release_hook("pre", repo_root=repo)
+
+    assert payload["status"] == "rejected"
+    assert payload["content"] is None
+    reason = payload["reason"]
+    assert isinstance(reason, str) and "escapes" in reason
+
+
+def test_read_release_hook_fallback_rejects_unverifiable_opened_handle(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The fallback path rejects an opened handle whose final path cannot be verified."""
+    repo = _make_repo(tmp_path)
+    _hook_file(repo, "pre-release.md").write_text("pre hook instructions", encoding="utf-8")
+    monkeypatch.setattr(os, "supports_dir_fd", set())
+    monkeypatch.setattr(info, "_get_opened_fd_final_path", lambda _fd: None)
+
+    payload = read_release_hook("pre", repo_root=repo)
+
+    assert payload["status"] == "rejected"
+    assert payload["content"] is None
+    reason = payload["reason"]
+    assert isinstance(reason, str) and "cannot verify opened hook handle" in reason
 
 
 def test_read_release_hook_reads_in_repo_symlink_content(tmp_path: Path) -> None:
