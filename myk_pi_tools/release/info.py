@@ -40,45 +40,6 @@ def _serialize_hook_payload(payload: dict[str, str | int | None]) -> str:
     return json.dumps(payload, separators=(",", ":"), ensure_ascii=False)
 
 
-def _get_opened_fd_final_path(file_fd: int) -> Path | None:
-    """Return the kernel-verified canonical path for an already-opened file descriptor."""
-    if sys.platform == "win32":
-        import ctypes
-        import msvcrt
-
-        try:
-            handle = msvcrt.get_osfhandle(file_fd)
-            get_final_path = ctypes.windll.kernel32.GetFinalPathNameByHandleW
-            if hasattr(get_final_path, "argtypes"):
-                get_final_path.argtypes = [ctypes.c_void_p, ctypes.c_wchar_p, ctypes.c_uint32, ctypes.c_uint32]
-                get_final_path.restype = ctypes.c_uint32
-            size = int(get_final_path(handle, None, 0, 0))
-            if size <= 0:
-                return None
-            buf = ctypes.create_unicode_buffer(size)
-            written = int(get_final_path(handle, buf, size, 0))
-            if written <= 0 or written >= size:
-                return None
-            path_str = buf.value
-            if path_str.startswith("\\\\?\\UNC\\"):
-                path_str = "\\\\" + path_str[8:]
-            elif path_str.startswith("\\\\?\\"):
-                path_str = path_str[4:]
-            if not path_str:
-                return None
-            return Path(path_str).resolve(strict=True)
-        except (OSError, RuntimeError, ValueError, TypeError, AttributeError, ctypes.ArgumentError):
-            return None
-
-    proc_fd = Path(f"/proc/self/fd/{file_fd}")
-    try:
-        if os.path.lexists(proc_fd):
-            return proc_fd.resolve(strict=True)
-    except (OSError, RuntimeError):
-        return None
-    return None
-
-
 class _HookReadRejected(Exception):
     """Raised when a validated hook cannot be safely opened and read."""
 
@@ -437,55 +398,36 @@ def _open_canonical_regular_file(canonical_root: Path, rel_resolved: str) -> tup
     supports_dir_fd = (
         os.open in getattr(os, "supports_dir_fd", set()) and hasattr(os, "O_DIRECTORY") and hasattr(os, "O_NOFOLLOW")
     )
+    if not supports_dir_fd:
+        raise _HookReadRejected("platform does not support symlink-safe directory-descriptor open")
+
+    if not canonical_root.anchor:
+        raise _HookReadRejected("invalid repository root")
 
     file_fd = -1
     try:
-        if supports_dir_fd:
-            if not canonical_root.anchor:
-                raise _HookReadRejected("invalid repository root")
-            current_fd = -1
-            try:
-                current_fd = os.open(canonical_root.anchor, os.O_RDONLY | os.O_DIRECTORY)
-                for part in (*canonical_root.parts[1:], *parts[:-1]):
-                    next_fd = os.open(
-                        part,
-                        os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW,
-                        dir_fd=current_fd,
-                    )
-                    old_fd = current_fd
-                    current_fd = next_fd
-                    os.close(old_fd)
-                file_fd = os.open(
-                    parts[-1],
-                    os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_NONBLOCK", 0),
+        current_fd = -1
+        try:
+            current_fd = os.open(canonical_root.anchor, os.O_RDONLY | os.O_DIRECTORY)
+            for part in (*canonical_root.parts[1:], *parts[:-1]):
+                next_fd = os.open(
+                    part,
+                    os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW,
                     dir_fd=current_fd,
                 )
-            except OSError as exc:
-                _raise_open_error(exc)
-            finally:
-                if current_fd >= 0:
-                    os.close(current_fd)
-        else:
-            try:
-                cur_path = canonical_root
-                for part in parts:
-                    cur_path = cur_path / part
-                    if cur_path.is_symlink():
-                        raise _HookReadRejected("symlink changed during hook read")
-                target_real = cur_path.resolve(strict=True)
-                if not target_real.is_relative_to(canonical_root):
-                    raise _HookReadRejected("symlink escapes repository root")
-                file_fd = os.open(str(target_real), os.O_RDONLY | getattr(os, "O_BINARY", 0))
-            except RuntimeError as exc:
-                raise _HookReadRejected("symlink changed during hook read") from exc
-            except OSError as exc:
-                _raise_open_error(exc)
-
-            opened_path = _get_opened_fd_final_path(file_fd)
-            if opened_path is None:
-                raise _HookReadRejected("cannot verify opened hook handle containment")
-            if not opened_path.is_relative_to(canonical_root):
-                raise _HookReadRejected("symlink escapes repository root")
+                old_fd = current_fd
+                current_fd = next_fd
+                os.close(old_fd)
+            file_fd = os.open(
+                parts[-1],
+                os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_NONBLOCK", 0),
+                dir_fd=current_fd,
+            )
+        except OSError as exc:
+            _raise_open_error(exc)
+        finally:
+            if current_fd >= 0:
+                os.close(current_fd)
 
         try:
             st = os.fstat(file_fd)
@@ -617,7 +559,14 @@ def run_read_hook(
         metadata_only=metadata_only,
         expected_sha256=expected_sha256,
     )
-    print(_serialize_hook_payload(payload))
+    serialized = _serialize_hook_payload(payload)
+    buf = getattr(sys.stdout, "buffer", None)
+    if buf is not None:
+        sys.stdout.flush()
+        buf.write(f"{serialized}\n".encode())
+        buf.flush()
+    else:
+        print(serialized)
 
 
 def _get_default_branch(repo: str | None = None) -> str:

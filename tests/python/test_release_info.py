@@ -1,8 +1,10 @@
 """Tests for myk-pi-tools release info: git-log parsing and repo-local hook detection/reading."""
 
 import hashlib
+import io
 import json
 import os
+import sys
 from pathlib import Path
 from types import SimpleNamespace
 from typing import cast
@@ -464,50 +466,62 @@ def test_read_release_hook_rejects_serialized_json_overflow(tmp_path: Path) -> N
     assert isinstance(reason, str) and "serialized hook payload exceeds" in reason
 
 
-def test_read_release_hook_windows_fallback_reads_regular_file(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Without dir_fd support the path-based fallback still reads the hook."""
-    repo = _make_repo(tmp_path)
-    _hook_file(repo, "pre-release.md").write_text("pre hook instructions", encoding="utf-8")
-    monkeypatch.setattr(os, "supports_dir_fd", set())
-
-    payload = read_release_hook("pre", repo_root=repo)
-
-    assert payload["status"] == "present"
-    assert payload["content"] == "pre hook instructions"
-
-
-def test_read_release_hook_fallback_rejects_escaped_opened_handle(
+def test_detect_release_hooks_rejects_configured_hook_without_dir_fd(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """The fallback path rejects an opened handle whose final path lands outside the repo."""
+    """A configured hook is rejected when the platform lacks dir_fd support."""
     repo = _make_repo(tmp_path)
     _hook_file(repo, "pre-release.md").write_text("pre hook instructions", encoding="utf-8")
     monkeypatch.setattr(os, "supports_dir_fd", set())
-    monkeypatch.setattr(info, "_get_opened_fd_final_path", lambda _fd: tmp_path / "outside.md")
+
+    hooks = _detect_release_hooks(repo)
+
+    assert hooks.pre_release.status == "rejected"
+    reason = hooks.pre_release.reason
+    assert isinstance(reason, str) and "symlink-safe directory-descriptor open" in reason
+
+
+def test_read_release_hook_rejects_configured_hook_without_dir_fd(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Reading a configured hook without dir_fd support fails closed with no content."""
+    repo = _make_repo(tmp_path)
+    _hook_file(repo, "pre-release.md").write_text("pre hook instructions", encoding="utf-8")
+    monkeypatch.setattr(os, "supports_dir_fd", set())
 
     payload = read_release_hook("pre", repo_root=repo)
 
     assert payload["status"] == "rejected"
     assert payload["content"] is None
     reason = payload["reason"]
-    assert isinstance(reason, str) and "escapes" in reason
+    assert isinstance(reason, str) and "symlink-safe directory-descriptor open" in reason
 
 
-def test_read_release_hook_fallback_rejects_unverifiable_opened_handle(
+def test_detect_release_hooks_keeps_absent_hook_nonblocking_without_dir_fd(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """The fallback path rejects an opened handle whose final path cannot be verified."""
+    """Absent hooks stay non-blocking even without dir_fd support."""
     repo = _make_repo(tmp_path)
-    _hook_file(repo, "pre-release.md").write_text("pre hook instructions", encoding="utf-8")
     monkeypatch.setattr(os, "supports_dir_fd", set())
-    monkeypatch.setattr(info, "_get_opened_fd_final_path", lambda _fd: None)
 
-    payload = read_release_hook("pre", repo_root=repo)
+    hooks = _detect_release_hooks(repo)
 
-    assert payload["status"] == "rejected"
-    assert payload["content"] is None
-    reason = payload["reason"]
-    assert isinstance(reason, str) and "cannot verify opened hook handle" in reason
+    assert hooks.pre_release.status == "absent"
+    assert hooks.post_release.status == "absent"
+
+
+def test_run_read_hook_writes_utf8_bytes_on_cp1252_stdout(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """run_read_hook writes UTF-8 JSON bytes even when stdout uses a non-UTF-8 codepage."""
+    repo = _make_repo(tmp_path)
+    _hook_file(repo, "pre-release.md").write_text("🚀 release check\n", encoding="utf-8")
+    monkeypatch.setattr(info, "_get_repo_root", lambda: repo)
+    buffer = io.BytesIO()
+    monkeypatch.setattr(sys, "stdout", io.TextIOWrapper(buffer, encoding="cp1252"))
+
+    info.run_read_hook("pre")
+
+    payload = json.loads(buffer.getvalue().decode("utf-8"))
+    assert payload["content"] == "🚀 release check\n"
 
 
 def test_read_release_hook_reads_in_repo_symlink_content(tmp_path: Path) -> None:
