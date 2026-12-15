@@ -171,14 +171,13 @@ dangling, or looping symlinks and non-regular files.
   lockstep and scoped (`release-map.toml`) modes — never on abort, failure, or
   nothing-to-release — with release tag(s), URL(s), bumped version(s), `target_branch`,
   and `--draft` / `--prerelease` flags. The release URL(s) and summary are printed BEFORE
-  the hook prompt, so declining or cancelling never hides them. If it fails or is declined
-  at that point, `/release` does not retry or roll back the published release(s).
-- Present hooks require explicit `ask_user` confirmation of the `resolved_path`,
-  `size_bytes`, and `sha256` BEFORE any content is read via
-  `myk-pi-tools release read-hook <pre|post> --expected-sha256 <sha256>` (using
-  `O_NOFOLLOW` from the git root — safe from nested subdirectories and across branch
-  syncs); the post-release hook re-checks metadata with `--metadata-only` first — even
-  when an explicit version argument was passed.
+  running the hook, so a hook failure never hides them. If it fails or is rejected at that
+  point, `/release` does not retry or roll back the published release(s).
+- Present hooks are read and executed directly via
+  `myk-pi-tools release read-hook <pre|post>` (using `O_NOFOLLOW` from the git root — safe
+  from nested subdirectories and across branch syncs) without an extra confirmation
+  prompt. `read-hook` also keeps `--metadata-only` and `--expected-sha256 <sha256>` as
+  optional flags.
 - `--dry-run` skips execution and reads, and reports detection status for both hooks even
   if Phase 1 validations fail or Scoped Phase S2 has nothing to release.
 - Absent hooks leave existing `/release` behavior unchanged.

@@ -103,8 +103,9 @@ A single-page index of every capability `pi-config` adds on top of upstream Pi, 
 - **Skill self-improvement (`/adopt-skill` and `skill_adopt`).** Tracks adopted skills marked with `skill-maintenance: auto`, nudges turns to fix broken skill steps, logs provenance to `.pi/data/skill-review.jsonl`, and quietly queues sanitized multi-step workflow candidates to `.pi/memory/procedure-candidates.jsonl` for Dreaming review without emitting TUI toast notifications ([Skill Self-Improvement](skill-self-improvement.html)).
 - **Built-in workflow prompt templates.** Ships 21 slash-command workflows including `/afk`, `/implement`, `/scout-and-plan`, `/implement-and-review`, `/issue-review`, `/release`, `/report`, `/domain-model`, `/refine-review`, `/coderabbit-rate-limit`, `/create-commit`, `/create-skill`, `/create-coms-feature-manager`, `/query-db`, and `/remember` ([Built-in Workflow Commands](built-in-workflows.html)).
 - **Release lifecycle hooks.** Optional repo-local `.pi/prompts/pre-release.md` and
-  `.pi/prompts/post-release.md` hooks for `/release` run before version detection and
-  after successful release creation ([Built-in Workflow Commands](built-in-workflows.html)).
+  `.pi/prompts/post-release.md` hooks for `/release` run directly before version detection
+  and after successful release creation, with repo-root boundary validation and preview-only
+  `--dry-run` reporting ([Built-in Workflow Commands](built-in-workflows.html)).
 - **Bundled procedural skills.** Includes six reusable skills (`bug-report`, `conflict-resolver`, `skill-creator`, `systematic-debugging`, `test-driven-development`, and `update-agents-md`) discovered automatically by Pi ([Skill Self-Improvement](skill-self-improvement.html)).
 - **Diagnostic bug reporting (`/report`).** Collects a redacted runtime snapshot and recent session warnings or errors via `scripts/diagnostic-report-collect.mjs`, checks docs and duplicate GitHub issues, and asks before filing ([Built-in Workflow Commands](built-in-workflows.html)).
 

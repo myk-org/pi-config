@@ -272,44 +272,13 @@ def test_present_pre_release_hook_gates_on_present_status() -> None:
     assert 'hooks.pre_release.status == "present"' in section
 
 
-def test_pre_release_hook_approves_before_reading_content() -> None:
-    """Contract: approval happens before any read so unapproved bytes never enter context."""
+def test_pre_release_hook_runs_read_hook_pre_directly_without_ask_user() -> None:
+    """Contract: a present pre-release hook runs read-hook pre directly with no ask_user approval."""
     section = _pre_release_section(_prompt())
-    assert "**Approve BEFORE reading any hook content:**" in section
-    assert "unapproved hook bytes never enter the model context" in section
-
-
-def test_pre_release_hook_tells_operator_metadata_for_local_inspection() -> None:
-    """Contract: the operator is told resolved_path, size_bytes, and sha256 from Phase 1."""
-    section = _pre_release_section(_prompt())
-    assert (
-        "Tell the operator the hook's `resolved_path`, `size_bytes`, and `sha256` (from Phase 1 `release info`)"
-    ) in section
-
-
-def test_pre_release_hook_ask_user_includes_hook_metadata() -> None:
-    """Contract: the ask_user question carries resolved_path, size_bytes, and sha256."""
-    section = _pre_release_section(_prompt())
-    assert (
-        "call `ask_user` with the question `Approve running repo-local hook <resolved_path> "
-        "(<size_bytes> bytes, sha256:<sha256>)?` (options: `yes`, `no`)"
-    ) in section
-
-
-def test_pre_release_hook_ask_user_precedes_pinned_read() -> None:
-    """Contract: ask_user approval happens before the pinned read-hook pre call."""
-    section = _pre_release_section(_prompt())
-    assert section.index("Approve running repo-local hook <resolved_path>") < section.index(
-        "myk-pi-tools release read-hook pre --expected-sha256"
-    )
-
-
-def test_pre_release_hook_read_hook_pre_pins_expected_sha256() -> None:
-    """Contract: read-hook pre runs only after a yes confirmation, pinned to the digest."""
-    section = _pre_release_section(_prompt())
-    assert (
-        "ONLY after the user confirms `yes`, run `myk-pi-tools release read-hook pre --expected-sha256 <sha256>`"
-    ) in section
+    assert "run `myk-pi-tools release read-hook pre` directly without asking for confirmation" in section
+    assert "ask_user" not in section
+    assert "--expected-sha256" not in section
+    assert "--metadata-only" not in section
 
 
 def test_read_hook_pre_non_present_status_fails_closed_before_both_flows() -> None:
@@ -320,9 +289,9 @@ def test_read_hook_pre_non_present_status_fails_closed_before_both_flows() -> No
 
 
 def test_read_hook_pre_rejected_status_fails_closed() -> None:
-    """Contract: a rejected read-hook pre result (changed content or symlink swap) fails closed."""
+    """Contract: a rejected read-hook pre result (symlink swap or invalid file) fails closed."""
     section = _pre_release_section(_prompt())
-    assert '`"rejected"` (e.g. content changed since approval or symlink swap)' in section
+    assert '`"rejected"` (e.g. symlink swap or invalid file)' in section
 
 
 def test_read_hook_pre_absent_status_fails_closed() -> None:
@@ -331,23 +300,11 @@ def test_read_hook_pre_absent_status_fails_closed() -> None:
     assert '`"absent"` (hook disappeared after Phase 1)' in section
 
 
-def test_pre_release_confirmation_required_with_explicit_version() -> None:
-    """Contract: the pre-release confirmation is required even with an explicit version."""
-    section = _pre_release_section(_prompt())
-    assert "REQUIRED even when an explicit version argument" in section
-
-
-def test_pre_release_confirmation_declined_stops_before_both_flows() -> None:
-    """Contract: declining the pre-release hook stops before Phase S2 / Phase 2."""
-    section = _pre_release_section(_prompt())
-    assert "If the user chooses `no` (or cancels), STOP `/release` immediately — before Phase S2 / Phase 2" in section
-
-
-def test_pre_release_hook_follows_approved_instructions_with_context() -> None:
-    """Contract: the approved instructions are followed with target_branch, repo slug, arguments."""
+def test_pre_release_hook_follows_instructions_with_context() -> None:
+    """Contract: the returned hook instructions are followed with target_branch, repo slug, arguments."""
     section = _pre_release_section(_prompt())
     assert (
-        "Follow the returned approved instructions with this context: `target_branch`, repo slug (`{owner}/{repo}`)"
+        "Follow the returned instructions with this context: `target_branch`, repo slug (`{owner}/{repo}`)"
     ) in section
     assert "the raw `/release` arguments (`$ARGUMENTS`)" in section
 
@@ -359,10 +316,10 @@ def test_pre_release_hook_failure_stops_before_both_flows() -> None:
     assert "Do NOT bump versions, create releases, or run `post-release.md`" in section
 
 
-def test_absent_pre_release_hook_shows_no_confirmation_prompt() -> None:
-    """Contract: an absent pre-release hook continues unchanged with no confirmation prompt."""
+def test_absent_pre_release_hook_continues_unchanged() -> None:
+    """Contract: an absent pre-release hook continues unchanged."""
     section = _pre_release_section(_prompt())
-    assert '`status == "absent"`):** continue unchanged; no hook confirmation prompt is shown' in section
+    assert '`status == "absent"`):** continue unchanged.' in section
 
 
 # --- Scoped Mode: post-release hook ---
@@ -407,40 +364,38 @@ def test_lockstep_post_release_hook_never_runs_on_abort_failure_dry_run() -> Non
 
 
 @pytest.mark.parametrize("flow", _POST_HOOK_FLOWS)
-def test_post_release_hook_displays_summary_before_ask_user(flow: str) -> None:
-    """Contract: both flows display the created release summary before the post-release ask_user."""
+def test_post_release_hook_displays_summary_before_running_hook(flow: str) -> None:
+    """Contract: both flows display the created release summary before running the post-release hook."""
     source = _post_hook_contract(_prompt(), flow)
     assert "FIRST display the created GitHub release URL" in source
-    assert "BEFORE any post-release `ask_user` call" in source
+    assert "BEFORE running the post-release hook" in source
+    assert "a hook failure never hides the already-created release link" in source
 
 
 @pytest.mark.parametrize("flow", _POST_HOOK_FLOWS)
-def test_post_release_hook_escape_does_not_hide_release_links(flow: str) -> None:
-    """Contract: cancelling the post-release prompt never hides the created release links."""
+def test_post_release_hook_calls_read_hook_post_directly_without_ask_user(flow: str) -> None:
+    """Contract: both flows read and run the post hook directly with no ask_user confirmation."""
     source = _post_hook_contract(_prompt(), flow)
-    assert "pressing Escape / cancelling the hook prompt never hides the already-created release link" in source
+    assert "Run `myk-pi-tools release read-hook post` directly (no confirmation prompt)" in source
+    assert "ask_user" not in source
+    assert "--metadata-only" not in source
+    assert "--expected-sha256" not in source
 
 
 @pytest.mark.parametrize("flow", _POST_HOOK_FLOWS)
-def test_post_release_hook_calls_read_hook_post_metadata_only(flow: str) -> None:
-    """Contract: both flows re-validate the post hook via read-hook post --metadata-only."""
+def test_post_release_hook_displays_summary_before_read_hook_post(flow: str) -> None:
+    """Contract: displaying the created release summary happens before calling read-hook post."""
     source = _post_hook_contract(_prompt(), flow)
-    assert "myk-pi-tools release read-hook post --metadata-only" in source
-    assert "without loading hook content into model context" in source
+    assert source.index("FIRST display the created GitHub release URL") < source.index(
+        "myk-pi-tools release read-hook post"
+    )
 
 
 @pytest.mark.parametrize("flow", _POST_HOOK_FLOWS)
-def test_post_release_hook_metadata_only_precedes_ask_user(flow: str) -> None:
-    """Contract: the metadata-only re-validation happens before the post-release ask_user."""
+def test_absent_post_hook_finishes_cleanly(flow: str) -> None:
+    """Contract: an absent post-release hook finishes cleanly."""
     source = _post_hook_contract(_prompt(), flow)
-    assert source.index("read-hook post --metadata-only") < source.index("call `ask_user` with the question")
-
-
-@pytest.mark.parametrize("flow", _POST_HOOK_FLOWS)
-def test_absent_post_hook_shows_no_prompt(flow: str) -> None:
-    """Contract: an absent post-release hook shows no prompt."""
-    source = _post_hook_contract(_prompt(), flow)
-    assert 'On `status == "absent"`: done (no prompt)' in source
+    assert 'On `status == "absent"`: done.' in source
 
 
 @pytest.mark.parametrize("flow", _POST_HOOK_FLOWS)
@@ -458,55 +413,6 @@ def test_rejected_post_hook_displays_reason(flow: str) -> None:
 
 
 @pytest.mark.parametrize("flow", _POST_HOOK_FLOWS)
-def test_present_post_hook_tells_operator_metadata_before_ask_user(flow: str) -> None:
-    """Contract: a present post hook tells the operator its metadata before asking to run it."""
-    source = _post_hook_contract(_prompt(), flow)
-    assert (
-        'On `status == "present"`: tell the operator `resolved_path`, `size_bytes`, and `sha256`, then call `ask_user`'
-    ) in source
-
-
-@pytest.mark.parametrize("flow", _POST_HOOK_FLOWS)
-def test_post_hook_requires_ask_user_confirmation(flow: str) -> None:
-    """Contract: following the post-release hook requires an ask_user yes confirmation."""
-    source = _post_hook_contract(_prompt(), flow)
-    assert (
-        "call `ask_user` with the question `Approve running repo-local hook <resolved_path> "
-        "(<size_bytes> bytes, sha256:<sha256>)?` (options: `yes`, `no`)"
-    ) in source
-
-
-@pytest.mark.parametrize("flow", _POST_HOOK_FLOWS)
-def test_post_hook_confirmation_required_with_explicit_version(flow: str) -> None:
-    """Contract: the post-release confirmation is required even with an explicit version."""
-    source = _post_hook_contract(_prompt(), flow)
-    assert "REQUIRED even when an explicit version was passed" in source
-
-
-@pytest.mark.parametrize("flow", _POST_HOOK_FLOWS)
-def test_post_hook_declined_skips_hook_without_rollback(flow: str) -> None:
-    """Contract: declining the post-release hook skips it without rolling back releases."""
-    source = _post_hook_contract(_prompt(), flow)
-    assert "If the user chooses `no` (or cancels), skip the hook without rolling back the created release" in source
-
-
-@pytest.mark.parametrize("flow", _POST_HOOK_FLOWS)
-def test_post_hook_expected_sha256_only_after_yes(flow: str) -> None:
-    """Contract: read-hook post --expected-sha256 runs only after the user confirms yes."""
-    source = _post_hook_contract(_prompt(), flow)
-    assert (
-        "ONLY after the user confirms `yes`: run `myk-pi-tools release read-hook post --expected-sha256 <sha256>`"
-    ) in source
-
-
-@pytest.mark.parametrize("flow", _POST_HOOK_FLOWS)
-def test_post_hook_non_present_read_does_not_retry_or_rollback(flow: str) -> None:
-    """Contract: a non-present pinned read never retries or rolls back created releases."""
-    source = _post_hook_contract(_prompt(), flow)
-    assert 'If `status != "present"` (rejected or disappeared/changed), do NOT retry or roll back' in source
-
-
-@pytest.mark.parametrize("flow", _POST_HOOK_FLOWS)
 def test_post_hook_failure_does_not_retry_or_rollback(flow: str) -> None:
     """Contract: a failed post-release hook is not retried; created releases stay in place."""
     source = _post_hook_contract(_prompt(), flow)
@@ -515,7 +421,7 @@ def test_post_hook_failure_does_not_retry_or_rollback(flow: str) -> None:
 
 @pytest.mark.parametrize("flow", _POST_HOOK_FLOWS)
 def test_post_hook_receives_release_context(flow: str) -> None:
-    """Contract: the approved post hook receives the created release context."""
+    """Contract: the post hook receives the created release context directly."""
     source = _post_hook_contract(_prompt(), flow)
-    assert "follow the approved instructions with: created release tag" in source
+    assert 'On `status == "present"`: follow the returned instructions directly with: created release tag' in source
     assert "`target_branch`, and `--draft` / `--prerelease` flags" in source
