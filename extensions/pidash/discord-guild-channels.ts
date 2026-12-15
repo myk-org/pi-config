@@ -548,6 +548,8 @@ export function createGuildChannelManager(port: GuildChannelPort): GuildChannelM
   const subagentsMap = new Map<string, DiscordMappedSubagentView>();
   const subagentThreadIds = new Map<string, string>();
   const subagentInFlight = new Map<string, Promise<DiscordMappedSubagentView | null>>();
+  const subagentRemoving = new Map<string, Promise<void>>();
+  const subagentGen = new Map<string, number>();
   const pendingSubagents = new Map<string, GuildSubagentDescriptor>();
   let threadPermissionDenied = false;
   const autoCreatedCategoryIds = new Set<string>();
@@ -1310,26 +1312,56 @@ export function createGuildChannelManager(port: GuildChannelPort): GuildChannelM
     const parentSessionId = String(subagent.parentSessionId ?? "").trim();
     if (!sessionId || !parentSessionId) return null;
 
-    const existing = subagentsMap.get(sessionId);
-    if (existing) {
-      if (existing.status === "archived") {
-        if (existing.threadId) {
-          await port.unarchiveThread?.(existing.threadId, `pi subagent reconnected ${existing.threadName}`).catch((err: unknown) => {
-            log.debug("failed to unarchive reconnected subagent thread", { sessionId, threadId: existing.threadId, error: String(err) });
-          });
-          existing.status = "active";
-        } else {
-          existing.status = "fallback";
-        }
-        persistSubagents();
-      }
-      return { ...existing };
-    }
+    // Bump subagent generation so any concurrent in-flight onSubagentRemoved aborts instead of archiving this reconnect.
+    subagentGen.set(sessionId, (subagentGen.get(sessionId) ?? 0) + 1);
 
     const pending = subagentInFlight.get(sessionId);
     if (pending) return pending;
 
     const work = (async (): Promise<DiscordMappedSubagentView | null> => {
+      // Wait for any in-flight removal of this subagent before inspecting/reactivating its mapping.
+      const removing = subagentRemoving.get(sessionId);
+      if (removing) await removing.catch(() => {});
+      if (disposed) return null;
+
+      const existing = subagentsMap.get(sessionId);
+      if (existing) {
+        if (existing.status === "archived") {
+          if (existing.threadId) {
+            let reactivated = true;
+            if (port.unarchiveThread) {
+              try {
+                await port.unarchiveThread(existing.threadId, `pi subagent reconnected ${existing.threadName}`);
+              } catch (err) {
+                reactivated = false;
+                log.warn("failed to unarchive subagent thread on reconnect; recreating thread", {
+                  sessionId,
+                  threadId: existing.threadId,
+                  error: String(err),
+                });
+              }
+            }
+            if (reactivated) {
+              existing.status = "active";
+              persistSubagents();
+              return { ...existing };
+            }
+            // Thread was deleted or could not be unarchived: drop stale mapping and fall through to create a fresh thread.
+            subagentsMap.delete(sessionId);
+            if (subagentThreadIds.get(existing.threadId) === sessionId) {
+              subagentThreadIds.delete(existing.threadId);
+            }
+            persistSubagents();
+          } else {
+            existing.status = "fallback";
+            persistSubagents();
+            return { ...existing };
+          }
+        } else {
+          return { ...existing };
+        }
+      }
+
       // Wait for any in-flight parent channel creation so parentChannelId is ready.
       const parentInFlight = inFlight.get(parentSessionId);
       if (parentInFlight) await parentInFlight.catch(() => null);
@@ -1446,36 +1478,55 @@ export function createGuildChannelManager(port: GuildChannelPort): GuildChannelM
   async function onSubagentRemoved(sessionId: string, summary?: string | null): Promise<void> {
     if (disposed) return;
     pendingSubagents.delete(sessionId);
-    const pending = subagentInFlight.get(sessionId);
-    if (pending) await pending.catch(() => null);
-    const entry = subagentsMap.get(sessionId);
-    if (!entry || entry.status === "archived") return;
+    const startGen = subagentGen.get(sessionId) ?? 0;
+    const isStale = () => disposed || (subagentGen.get(sessionId) ?? 0) !== startGen;
 
-    const trimmedSummary = typeof summary === "string" ? summary.trim().slice(0, 800) : "";
-    const finishLine = trimmedSummary
-      ? `✅ **${entry.threadName}** finished\n${trimmedSummary}`
-      : `✅ **${entry.threadName}** finished`;
+    const removeWork = (async (): Promise<void> => {
+      const pending = subagentInFlight.get(sessionId);
+      if (pending) await pending.catch(() => null);
+      if (isStale()) return;
 
-    if (entry.status === "fallback" || !entry.threadId) {
-      await port.sendChannelMessage?.(entry.parentChannelId, `✅ **${entry.threadName}** finished`).catch(() => {});
+      const entry = subagentsMap.get(sessionId);
+      if (!entry || entry.status === "archived") return;
+
+      const trimmedSummary = typeof summary === "string" ? summary.trim().slice(0, 800) : "";
+      const finishLine = trimmedSummary
+        ? `✅ **${entry.threadName}** finished\n${trimmedSummary}`
+        : `✅ **${entry.threadName}** finished`;
+
+      if (entry.status === "fallback" || !entry.threadId) {
+        if (isStale()) return;
+        await port.sendChannelMessage?.(entry.parentChannelId, `✅ **${entry.threadName}** finished`).catch(() => {});
+        if (isStale()) return;
+        entry.status = "archived";
+        persistSubagents();
+        return;
+      }
+
+      if (isStale()) return;
+      await port.sendChannelMessage?.(entry.threadId, finishLine).catch(() => {});
+      if (isStale()) return;
+      if (port.archiveThread) {
+        await port.archiveThread(entry.threadId, `pi subagent completed ${entry.threadName}`).catch((error: unknown) => {
+          log.warn("failed to archive completed subagent thread", {
+            sessionId,
+            threadId: entry.threadId,
+            error: String(error),
+          });
+        });
+      }
+      if (isStale()) return;
       entry.status = "archived";
       persistSubagents();
-      return;
-    }
+      log.info("archived completed subagent thread", { sessionId, threadId: entry.threadId, threadName: entry.threadName });
+    })().finally(() => {
+      if (subagentRemoving.get(sessionId) === removeWork) {
+        subagentRemoving.delete(sessionId);
+      }
+    });
 
-    await port.sendChannelMessage?.(entry.threadId, finishLine).catch(() => {});
-    if (port.archiveThread) {
-      await port.archiveThread(entry.threadId, `pi subagent completed ${entry.threadName}`).catch((error: unknown) => {
-        log.warn("failed to archive completed subagent thread", {
-          sessionId,
-          threadId: entry.threadId,
-          error: String(error),
-        });
-      });
-    }
-    entry.status = "archived";
-    persistSubagents();
-    log.info("archived completed subagent thread", { sessionId, threadId: entry.threadId, threadName: entry.threadName });
+    subagentRemoving.set(sessionId, removeWork);
+    await removeWork;
   }
 
   function isSubagentThread(channelId: string): boolean {

@@ -1205,6 +1205,72 @@ describe("Level 3 read-only subagent threads", () => {
     assert.ok(fake.sentMessages.some((m) => m.channelId === sub.threadId && m.text.includes("echo back")));
     mgr.dispose();
   });
+
+  it("recreates the subagent thread when unarchiving a deleted thread fails on reconnect", async () => {
+    const fake = createFakeGuildPort({ liveSessions: new Set(["14:/git/pi-config"]) });
+    fake.port.unarchiveThread = async () => {
+      throw Object.assign(new Error("Unknown Channel"), { code: 10003 });
+    };
+    const mgr = createGuildChannelManager(fake.port);
+
+    await mgr.ensureSessionChannel({ sessionId: "14:/git/pi-config", cwd: "/git/pi-config", gitBranch: "main" });
+    const first = await mgr.ensureSubagentThread({
+      sessionId: "sub-deleted",
+      parentSessionId: "14:/git/pi-config",
+      subagentAgent: "worker",
+      subagentName: "Deleted thread test",
+    });
+    assert.ok(first?.threadId);
+
+    await mgr.onSubagentRemoved("sub-deleted");
+
+    const recreated = await mgr.ensureSubagentThread({
+      sessionId: "sub-deleted",
+      parentSessionId: "14:/git/pi-config",
+      subagentAgent: "worker",
+      subagentName: "Deleted thread test",
+    });
+    assert.ok(recreated?.threadId);
+    assert.notEqual(recreated.threadId, first.threadId);
+    assert.equal(recreated.status, "active");
+    assert.equal(mgr.isSubagentThread(first.threadId), false);
+    assert.equal(mgr.isSubagentThread(recreated.threadId), true);
+    mgr.dispose();
+  });
+
+  it("aborts in-flight subagent removal when the child reconnects mid-archive", async () => {
+    const fake = createFakeGuildPort({ liveSessions: new Set(["15:/git/pi-config"]) });
+    let releaseArchive: () => void = () => {};
+    fake.port.archiveThread = async () => {
+      await new Promise<void>((resolve) => { releaseArchive = resolve; });
+    };
+    const mgr = createGuildChannelManager(fake.port);
+
+    await mgr.ensureSessionChannel({ sessionId: "15:/git/pi-config", cwd: "/git/pi-config", gitBranch: "main" });
+    const sub = await mgr.ensureSubagentThread({
+      sessionId: "sub-race",
+      parentSessionId: "15:/git/pi-config",
+      subagentAgent: "worker",
+      subagentName: "Race test",
+    });
+    assert.ok(sub?.threadId);
+
+    const removing = mgr.onSubagentRemoved("sub-race");
+    await new Promise((r) => setTimeout(r, 10));
+    const reconnecting = mgr.ensureSubagentThread({
+      sessionId: "sub-race",
+      parentSessionId: "15:/git/pi-config",
+      subagentAgent: "worker",
+      subagentName: "Race test",
+    });
+    releaseArchive();
+    await Promise.all([removing, reconnecting]);
+
+    assert.equal(mgr.getStatusSnapshot().mappedSubagents.find((s) => s.sessionId === "sub-race")?.status, "active");
+    await mgr.forwardSubagentProgress("sub-race", "🔧 **bash** — `still alive`");
+    assert.ok(fake.sentMessages.some((m) => m.channelId === sub.threadId && m.text.includes("still alive")));
+    mgr.dispose();
+  });
 });
 
 // ── End-to-end bot wiring in dedicated guild mode ────────────────────────────
