@@ -17,7 +17,9 @@ import html as _html_mod
 import json
 import logging
 import os
+import posixpath
 import re
+import shlex
 import shutil
 import subprocess
 import tempfile
@@ -189,7 +191,7 @@ def _skill_notice(docs_dir: Path, home: Path | None = None) -> str | None:
     default_docs = (Path.cwd() / "docs").resolve()
     for name, _path in stale:
         if name == "project" and docs_dir.resolve() != default_docs:
-            commands.append(f"uvx pi-docsite --docs-dir {docs_dir} --install-skill project")
+            commands.append(f"uvx pi-docsite --docs-dir {shlex.quote(str(docs_dir))} --install-skill project")
         else:
             commands.append(f"uvx pi-docsite --install-skill {name}")
     listed = ", ".join(str(p) for _, p in stale)
@@ -775,16 +777,17 @@ def _lint_article_html(
     for src in _HTML_IMG_SRC_RE.findall(article_html):
         decoded_src = urllib.parse.unquote(_html_mod.unescape(src))
         clean_src = decoded_src.split("#", 1)[0].split("?", 1)[0]
-        if not clean_src or clean_src.startswith(("http://", "https://", "data:", "/")):
+        if not clean_src or clean_src.lower().startswith(("http://", "https://", "data:", "/")):
             continue
-        if not (docs_dir / clean_src).is_file():
+        norm_src = posixpath.normpath(clean_src)
+        if norm_src.startswith("../"):
+            continue
+        if not (docs_dir / norm_src).is_file():
             errors.append(f"docs/{slug}.md [broken-local-image] image `{src}` does not exist under `{docs_dir.name}/`")
 
     for raw_href in _HTML_HREF_RE.findall(article_html):
         href = _html_mod.unescape(raw_href)
-        if not href or href.startswith(("http://", "https://", "mailto:", "tel:", "/")):
-            continue
-        if href.startswith("../"):
+        if not href or href.lower().startswith(("http://", "https://", "mailto:", "tel:", "data:", "/")):
             continue
         if href.startswith("#"):
             anchor = urllib.parse.unquote(href[1:])
@@ -796,8 +799,11 @@ def _lint_article_html(
 
         path_with_query, _, raw_anchor = href.partition("#")
         anchor = urllib.parse.unquote(raw_anchor)
-        target_path = urllib.parse.unquote(path_with_query.split("?", 1)[0])
-        if not target_path:
+        raw_target = urllib.parse.unquote(path_with_query.split("?", 1)[0])
+        if not raw_target:
+            continue
+        target_path = posixpath.normpath(raw_target)
+        if target_path in (".", "..") or target_path.startswith("../"):
             continue
 
         if target_path.endswith(".md"):
@@ -989,7 +995,9 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("--check and --install-skill cannot be used together")
 
     if args.install_skill is not None:
-        docs_target = args.docs_dir.resolve()
+        # Use lexical path (not .resolve()) so a symlinked docs/ inside a checkout
+        # stays anchored to the checkout's parent rather than escaping outside it.
+        docs_target = _lexical_docs_dir(args.docs_dir)
         installed_paths = _install_skill(args.install_skill, docs_target)
         for path in installed_paths:
             print(f"pi-docsite: installed skill to {path}")

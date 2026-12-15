@@ -619,6 +619,15 @@ def test_renderer_edge_cases_indented_code_callouts_refs_and_step_isolation() ->
     assert html.count('<div class="steps">') == 1
 
 
+def test_fence_attribute_lists_survive_metadata_extraction() -> None:
+    md = '# Attrs\n\nLead.\n\n```{.python hl_lines="2"}\nx = 1\ny = 2\n```\n'
+    html, _toc = _md_to_html(md)
+    assert '<div class="code-block">' in html
+    assert "<span>python</span>" in html
+    assert "hl_lines" not in html
+    assert 'class="hll"' in html
+
+
 def test_render_uses_passed_asset_version_without_rehashing(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(
         renderer_module,

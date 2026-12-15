@@ -334,6 +334,43 @@ def test_qodo_hardening_lint_and_skill_security(
     assert "[broken-local-image]" in idx_out
 
 
+def test_qodo_round2_dot_relative_uppercase_urls_quoted_notice_and_symlinked_docs(
+    tmp_path: Path, monkeypatch: MonkeyPatch
+) -> None:
+    docs = _setup(tmp_path, monkeypatch, ["alpha", "guide"])
+    home = tmp_path / "home"
+
+    # 1. Dot-relative ./guide.html and uppercase HTTPS/MAILTO schemes pass cleanly.
+    (docs / "alpha.md").write_text(
+        "# Alpha\n\nValid lead.\n\n"
+        "See [guide](./guide.html), [ext](HTTPS://example.com), and [mail](MAILTO:a@example.com).\n",
+        encoding="utf-8",
+    )
+    assert generate_docs.main(["--check"]) == 0
+
+    # 2. Shell metacharacters in non-default docs_dir are shlex-quoted in skill notice.
+    tricky_repo = tmp_path / "repo;echo pwn"
+    tricky_docs = tricky_repo / "docs"
+    tricky_docs.mkdir(parents=True)
+    tricky_skill = tricky_repo / ".pi" / "skills" / "pi-docsite"
+    tricky_skill.mkdir(parents=True)
+    (tricky_skill / "SKILL.md").write_text("# stale", encoding="utf-8")
+    notice = generate_docs._skill_notice(tricky_docs, home=home)
+    assert notice is not None
+    assert f"'{tricky_docs}'" in notice
+
+    # 3. Symlinked docs/ inside a checkout still installs project skill inside the checkout.
+    checkout = tmp_path / "checkout"
+    checkout.mkdir()
+    outside_docs = tmp_path / "outside_docs"
+    outside_docs.mkdir()
+    linked_docs = checkout / "docs"
+    linked_docs.symlink_to(outside_docs)
+    assert generate_docs.main(["--docs-dir", str(linked_docs), "--install-skill", "project"]) == 0
+    assert (checkout / ".pi" / "skills" / "pi-docsite" / "SKILL.md").is_file()
+    assert not (tmp_path / ".pi" / "skills" / "pi-docsite" / "SKILL.md").exists()
+
+
 def test_index_md_frontmatter_and_auto_descriptions_populate_index(tmp_path: Path, monkeypatch: MonkeyPatch) -> None:
     docs = _setup(tmp_path, monkeypatch, ["alpha", "beta"])
     (docs / "index.md").write_text(

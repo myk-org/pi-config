@@ -406,12 +406,27 @@ def _clean_code_fence_annotations(md_text: str) -> str:
     return "\n".join(result)
 
 
+_FENCE_ATTR_LANG_RE = re.compile(r"^\{\s*\.([A-Za-z0-9_+-]+)")
+
+
+def _display_lang_from_info(info: str) -> str:
+    """Extract display language from a fence info string (including `{.python ...}` attr lists)."""
+    if not info:
+        return ""
+    attr_match = _FENCE_ATTR_LANG_RE.match(info)
+    if attr_match:
+        return attr_match.group(1)
+    token = info.split()[0]
+    return "" if token.startswith("{") else token
+
+
 def _extract_fence_metadata(md_text: str) -> tuple[str, dict[str, tuple[str, str]]]:
     """Bind language and optional ``title="..."`` directly to each top-level fenced block.
 
     Only top-level fences with <= 3 leading spaces are tagged with an immediate
     preceding placeholder paragraph so 4-space indented code blocks, list-indented
     blocks, and raw ``<pre>`` elements can never shift metadata onto later blocks.
+    Preserves fence attribute lists such as ``{.python hl_lines="2"}`` intact.
     """
     metadata: dict[str, tuple[str, str]] = {}
     out: list[str] = []
@@ -433,7 +448,7 @@ def _extract_fence_metadata(md_text: str) -> tuple[str, dict[str, tuple[str, str
                 if title_match:
                     title = title_match.group(1) or title_match.group(2) or title_match.group(3) or ""
                     info = _FENCE_TITLE_RE.sub("", info).strip()
-                lang = info.split()[0] if info else ""
+                lang = _display_lang_from_info(info)
                 token = f"PIDOCSITEFENCEMETA{len(metadata)}TOKEN"
                 while token in md_text:
                     token += "X"
@@ -442,7 +457,7 @@ def _extract_fence_metadata(md_text: str) -> tuple[str, dict[str, tuple[str, str
                     out.append("")
                 out.append(token)
                 out.append("")
-                out.append(f"{' ' * indent_len}{fence_run}{lang}")
+                out.append(f"{' ' * indent_len}{fence_run}{info}")
                 continue
         else:
             m_close = _FENCE_RE.match(stripped) if indent_len <= 3 and "\t" not in line[:indent_len] else None
