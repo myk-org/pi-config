@@ -23,6 +23,7 @@ import {
 import { isPathInsideFolder, resolveCanonicalPath } from "./restricted-folders.js";
 import { resolveAgentModelProvider } from "./resolve-agent-model.js";
 import { resolveAgentSystemPrompt } from "./rule-placeholders.js";
+import { CODEMODE_TOOL_NAME } from "./codemode-activation.js";
 import { trailToolsArgs } from "./trail.js";
 import { djb2Hash } from "./utils.js";
 
@@ -349,7 +350,16 @@ export function buildSubagentChildSpec(opts: SubagentChildSpecOptions): Subagent
   if (effectiveModel) args.push("--model", effectiveModel);
   if (effectiveProvider) args.push("--provider", effectiveProvider);
   if (effectiveThinking) args.push("--thinking", effectiveThinking);
-  args.push(...trailToolsArgs(agent.tools, cwd));
+  // Always include codemode whenever a non-empty --tools allowlist is emitted (#1808).
+  // Pi keeps external mcp__* tools registered for codemode when --tools has no mcp__* filter,
+  // trailToolsArgs adds read-only trail_* query tools when Trail is enabled, and orchestrator-only
+  // namespaces (memory/tasks/coms/orchestrator runtime) intentionally skip registration under
+  // PI_SUBAGENT_CHILD=1; any other extension tool (e.g. git-expert's review_status) remains opt-in
+  // via agent.tools. Undefined/empty stays unrestricted so session_start activates codemode.
+  const effectiveTools = agent.tools?.length
+    ? [...new Set([...agent.tools, CODEMODE_TOOL_NAME])]
+    : agent.tools;
+  args.push(...trailToolsArgs(effectiveTools, cwd));
 
   let resolvedPrompt = "";
   if (agent.systemPrompt?.trim()) {
@@ -431,6 +441,7 @@ export function buildSubagentChildSpec(opts: SubagentChildSpecOptions): Subagent
     model: effectiveModel,
     provider: effectiveProvider,
     thinking: effectiveThinking ?? null,
+    tools: effectiveTools ?? null,
     persistSession,
     hasPrompt: Boolean(resolvedPrompt),
   });

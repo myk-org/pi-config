@@ -169,6 +169,18 @@ function isToolExplicitlySelected(pi: ExtensionAPI, toolName: string, parsedArgv
 }
 
 /**
+ * Whether `codemode` is excluded by CLI flags or (when CLI does not explicitly
+ * select `codemode` via `--tools` allowlist or `+codemode`) Pi `defaultTools` settings.
+ */
+function isCodemodeExcluded(pi: ExtensionAPI, parsedArgv: ParsedToolArgv): boolean {
+  if (isToolExcludedByArgv(CODEMODE_TOOL_NAME, parsedArgv)) return true;
+  if (parsedArgv.allowlistPatterns !== null || parsedArgv.modifierExcluded.get(CODEMODE_TOOL_NAME) === false) {
+    return false;
+  }
+  return isToolExcludedBySettings(pi, CODEMODE_TOOL_NAME);
+}
+
+/**
  * Fallback when `codemode` is excluded or not registered: directly activate pi-config's
  * ungated `codemode`/`deferred` extension tools so tools like `TaskCreate` and
  * `memory_search` remain reachable by the model.
@@ -246,9 +258,7 @@ export function activateLateFallbackTools(
       return 0;
     }
 
-    const codemodeExcluded =
-      isToolExcludedByArgv(CODEMODE_TOOL_NAME, parsedArgv) ||
-      isToolExcludedBySettings(pi, CODEMODE_TOOL_NAME);
+    const codemodeExcluded = isCodemodeExcluded(pi, parsedArgv);
     const codemodeTool = safeAllTools.find(
       (tool: any) =>
         tool?.name === CODEMODE_TOOL_NAME &&
@@ -291,7 +301,7 @@ export function ensureCodemodeActive(
     const allTools = pi.getAllTools();
     const safeAllTools = Array.isArray(allTools) ? allTools : [];
 
-    if (isToolExcludedByArgv(CODEMODE_TOOL_NAME, parsedArgv) || isToolExcludedBySettings(pi, CODEMODE_TOOL_NAME)) {
+    if (isCodemodeExcluded(pi, parsedArgv)) {
       log.debug("codemode_auto_activate_skipped", { reason: "excluded" });
       const fallbackCount = activateFallbackExtensionTools(pi, safeAllTools, parsedArgv, "excluded");
       return { activated: false, reason: "excluded", ...(fallbackCount > 0 ? { fallbackCount } : {}) };
