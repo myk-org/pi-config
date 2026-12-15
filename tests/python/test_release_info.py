@@ -358,6 +358,26 @@ def test_detect_release_hooks_missing_root_rejects_both_hooks(tmp_path: Path) ->
         assert hook.reason is not None and "git repository root" in hook.reason
 
 
+@pytest.mark.skipif(
+    not (hasattr(os, "O_PATH") or hasattr(os, "O_SEARCH")) or (hasattr(os, "geteuid") and os.geteuid() == 0),
+    reason="requires O_PATH/O_SEARCH and non-root user",
+)
+def test_detect_release_hooks_allows_search_only_ancestor_directory(tmp_path: Path) -> None:
+    """Hook detection still works when an ancestor is only traversable (0o111)."""
+    parent = tmp_path / "search_only"
+    repo = parent / "repo"
+    (repo / ".pi" / "prompts").mkdir(parents=True)
+    _hook_file(repo, "pre-release.md").write_text("pre check\n", encoding="utf-8")
+
+    parent.chmod(0o111)
+    try:
+        hooks = _detect_release_hooks(repo)
+    finally:
+        parent.chmod(0o700)
+
+    assert hooks.pre_release.status == "present"
+
+
 def test_get_repo_root_preserves_trailing_space_in_directory_name(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -381,6 +401,27 @@ def test_read_release_hook_returns_regular_file_content(tmp_path: Path) -> None:
 
     assert payload["status"] == "present"
     assert payload["content"] == "pre hook instructions"
+
+
+@pytest.mark.skipif(
+    not (hasattr(os, "O_PATH") or hasattr(os, "O_SEARCH")) or (hasattr(os, "geteuid") and os.geteuid() == 0),
+    reason="requires O_PATH/O_SEARCH and non-root user",
+)
+def test_read_release_hook_allows_search_only_ancestor_directory(tmp_path: Path) -> None:
+    """Hook reading still works when an ancestor is only traversable (0o111)."""
+    parent = tmp_path / "search_only"
+    repo = parent / "repo"
+    (repo / ".pi" / "prompts").mkdir(parents=True)
+    _hook_file(repo, "pre-release.md").write_text("pre check\n", encoding="utf-8")
+
+    parent.chmod(0o111)
+    try:
+        payload = read_release_hook("pre", repo_root=repo)
+    finally:
+        parent.chmod(0o700)
+
+    assert payload["status"] == "present"
+    assert payload["content"] == "pre check\n"
 
 
 def test_read_release_hook_metadata_only_omits_content(tmp_path: Path) -> None:

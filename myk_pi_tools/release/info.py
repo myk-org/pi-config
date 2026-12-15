@@ -404,15 +404,17 @@ def _open_canonical_regular_file(canonical_root: Path, rel_resolved: str) -> tup
     if not canonical_root.anchor:
         raise _HookReadRejected("invalid repository root")
 
+    dir_traverse_flag = getattr(os, "O_PATH", getattr(os, "O_SEARCH", os.O_RDONLY))
+
     file_fd = -1
     try:
         current_fd = -1
         try:
-            current_fd = os.open(canonical_root.anchor, os.O_RDONLY | os.O_DIRECTORY)
+            current_fd = os.open(canonical_root.anchor, dir_traverse_flag | os.O_DIRECTORY)
             for part in (*canonical_root.parts[1:], *parts[:-1]):
                 next_fd = os.open(
                     part,
-                    os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW,
+                    dir_traverse_flag | os.O_DIRECTORY | os.O_NOFOLLOW,
                     dir_fd=current_fd,
                 )
                 old_fd = current_fd
