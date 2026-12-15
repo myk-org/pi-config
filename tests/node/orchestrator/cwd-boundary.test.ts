@@ -2606,6 +2606,12 @@ describe("bundled pi-orchestrator-config assets and $(...) tokenization (#1807)"
       'HTTPD="$HOME/.pi/agent/npm/node_modules/pi-orchestrator-config/scripts/httpd.py"\nPORT=$(uv run python3 "$HTTPD" --find-port)\necho x > "${PROJECT_TMP_DIR}/httpd-${PORT:-/etc/passwd}.log"',
       'PYTHONPATH=. HTTPD="$HOME/.pi/agent/npm/node_modules/pi-orchestrator-config/scripts/httpd.py"\nPORT=$(uv run python3 "$HTTPD" --find-port)\necho x > "${PROJECT_TMP_DIR}/httpd-$PORT.log"',
       'HTTPD="$HOME/.pi/agent/npm/node_modules/pi-orchestrator-config/scripts/httpd.py"\nPORT=$(uv run python3 "$HTTPD" --find-port)\nread PORT <<< "../../etc/pwn"\necho x > "${PROJECT_TMP_DIR}/httpd-$PORT.log"',
+      'HTTPD="$HOME/.pi/agent/npm/node_modules/pi-orchestrator-config/scripts/httpd.py"\nPORT=$(python3 "$HTTPD" --find-port)\ndeclare -g PORT=$(printf \'\\056\\056\\057\\056\\056\\057sibling\\057secret\')\necho x > "${PROJECT_TMP_DIR}/httpd-$PORT.log"',
+      'HTTPD="$HOME/.pi/agent/npm/node_modules/pi-orchestrator-config/scripts/httpd.py"\nPORT=$(python3 "$HTTPD" --find-port)\ntypeset -g PORT=$(printf \'\\056\\056\\057\\056\\056\\057sibling\\057secret\')\necho x > "${PROJECT_TMP_DIR}/httpd-$PORT.log"',
+      'HTTPD="$HOME/.pi/agent/npm/node_modules/pi-orchestrator-config/scripts/httpd.py"\nPORT=$(python3 "$HTTPD" --find-port)\nbuiltin declare -g PORT="../../sibling/secret"\necho x > "${PROJECT_TMP_DIR}/httpd-$PORT.log"',
+      'HTTPD="$HOME/.pi/agent/npm/node_modules/pi-orchestrator-config/scripts/httpd.py"\nPORT=$(python3 "$HTTPD" --find-port)\nPORT+="/../../../sibling/secret"\necho x > "${PROJECT_TMP_DIR}/httpd-$PORT.log"',
+      'HTTPD="$HOME/.pi/agent/npm/node_modules/pi-orchestrator-config/scripts/httpd.py"\nPORT=$(python3 "$HTTPD" --find-port)\nCMD=declare\n$CMD -g PORT="../../sibling/secret"\necho x > "${PROJECT_TMP_DIR}/httpd-$PORT.log"',
+      'f() { PORT="../../sibling/secret"; }\nHTTPD="$HOME/.pi/agent/npm/node_modules/pi-orchestrator-config/scripts/httpd.py"\nPORT=$(python3 "$HTTPD" --find-port)\nf\necho x > "${PROJECT_TMP_DIR}/httpd-$PORT.log"',
     ];
     for (const cmd of cmds) {
       assert.equal((await runBash(cmd))?.block, true, `expected block for untrusted dynamic redirect: ${cmd}`);

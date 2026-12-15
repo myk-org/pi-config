@@ -2727,14 +2727,34 @@ function stripBalancedCommandSubsts(text: string): string {
 }
 
 const INDIRECT_VAR_MUTATION_CMDS = new Set([
+  "declare",
+  "typeset",
+  "local",
+  "export",
+  "readonly",
+  "unset",
   "read",
   "printf",
-  "unset",
   "mapfile",
   "readarray",
   "for",
   "select",
+  "eval",
+  "source",
+  ".",
+  "let",
+  "getopts",
+  "coproc",
+  "set",
 ]);
+
+/**
+ * Matches shell constructs that can mutate variables without a leading `NAME=` token
+ * (function definitions, `${VAR:=...}` / `${VAR=...}`, arithmetic `((...))` / `$[...]`).
+ * When present, `safeDigitVars` stays disabled fail-closed for the entire scan.
+ */
+const INDIRECT_SHELL_VAR_SYNTAX_RE =
+  /(?:^|[;&|(\n\s])(?:function\s+[A-Za-z_]|[A-Za-z_][A-Za-z0-9_]*\s*\(\s*\))|\$\{[A-Za-z_][A-Za-z0-9_]*:?=|\(\(|\$\[/;
 
 function parentDirHasNoEscapingSymlinks(
   canonParent: string,
@@ -2807,8 +2827,10 @@ export function scanBashOutsideCwdTargets(
   const running: string[] = [sessionCwd];
   const vars = parentVars ? new Map(parentVars) : new Map<string, string>();
   const dynamicVars = parentDynamicVars ? new Set(parentDynamicVars) : new Set<string>();
-  const safeDigitVars = parentSafeDigitVars ? new Set(parentSafeDigitVars) : new Set<string>();
-  let mutatedExecHijackEnv = false;
+  const disableSafeDigitVars = INDIRECT_SHELL_VAR_SYNTAX_RE.test(command);
+  const safeDigitVars =
+    !disableSafeDigitVars && parentSafeDigitVars ? new Set(parentSafeDigitVars) : new Set<string>();
+  let mutatedExecHijackEnv = disableSafeDigitVars;
   if (!parentVars) {
     for (const [k, v] of Object.entries(env)) {
       if (typeof v !== "string") continue;
@@ -2890,17 +2912,25 @@ export function scanBashOutsideCwdTargets(
     // Track static shell assignments (`d=/etc`) and mark runtime-assigned vars dynamic
     for (const tokObj of scannedTokens) {
       const tok = tokObj.text;
-      if (tok === "export" || tok === "local" || tok === "readonly" || tok === "declare") continue;
-      const am = /^([A-Za-z_][A-Za-z0-9_]*)=(.*)$/.exec(tok);
+      if (tok === "export" || tok === "local" || tok === "readonly" || tok === "declare" || tok === "typeset") {
+        continue;
+      }
+      const am = /^([A-Za-z_][A-Za-z0-9_]*)(\[[^\]]*\])?(\+?=)(.*)$/.exec(tok);
       if (!am) break;
       const varName = am[1]!;
-      const valParts = sliceTokenParts(tokObj.parts, varName.length + 1);
-      const valRes = expandTokenParts(valParts, vars, dynamicVars);
+      const isIndexedOrAppend = Boolean(am[2]) || am[3] === "+=";
       safeDigitVars.delete(varName);
       if (EXEC_HIJACK_ENV_VARS.has(varName)) {
         mutatedExecHijackEnv = true;
         safeDigitVars.clear();
       }
+      if (isIndexedOrAppend) {
+        vars.delete(varName);
+        dynamicVars.add(varName);
+        continue;
+      }
+      const valParts = sliceTokenParts(tokObj.parts, varName.length + 1);
+      const valRes = expandTokenParts(valParts, vars, dynamicVars);
       if (!valRes.hasDynamic) {
         vars.set(varName, valRes.text);
         dynamicVars.delete(varName);
@@ -3073,13 +3103,18 @@ export function scanBashOutsideCwdTargets(
           // Skip argv[0] itself (e.g. `/usr/bin/python3`, `~/.local/bin/uv`, `~/.pi/agent/skills/.../tool.sh`)
           seenCommand = true;
           cmdBase = base;
-          if (INDIRECT_VAR_MUTATION_CMDS.has(base)) {
-            safeDigitVars.clear();
-          }
           foreignExecStage = trustedCmd ? (FOREIGN_EXEC_SPECS[base] ?? null) : null;
           // Local/untrusted executables (e.g. `./cat`, `./env`, `./python3`, `/tmp/cat`) must NEVER
           // inherit reader/runner readExecOnly exemptions based on basename alone (#1780).
           const expandedArgv0 = expandKnownVars(unqArgv0, vars, dynamicVars);
+          const expandedBase = expandedArgv0.split("/").pop() ?? "";
+          if (
+            INDIRECT_VAR_MUTATION_CMDS.has(base) ||
+            INDIRECT_VAR_MUTATION_CMDS.has(expandedBase) ||
+            DYNAMIC_EXPANSION_RE.test(expandedArgv0)
+          ) {
+            safeDigitVars.clear();
+          }
           const argv0TrustKind: "none" | "installed-skill" | "bundled-asset" =
             !DYNAMIC_EXPANSION_RE.test(expandedArgv0) &&
             !HAS_DOTDOT_SEGMENT_RE.test(expandedArgv0) &&
