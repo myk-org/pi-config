@@ -554,4 +554,41 @@ describe("session_start codemode auto-activation (#1451)", () => {
     ensureCodemodeActive(pi, ["node", "pi"]);
     assert.deepEqual(getActive(), ["read", "bash", "coms_send", CODEMODE_TOOL_NAME]);
   });
+
+  it("activates codemode cleanly when --tools explicitly includes codemode with zero MCP servers", () => {
+    const { pi, getActive } = createMockPi({
+      initialTools: [{ name: CODEMODE_TOOL_NAME, exposure: "model-only", reachesTools: () => "all" }],
+      initialActive: ["read", "write", "edit", "bash"],
+    });
+
+    const result = ensureCodemodeActive(pi, ["node", "pi", "--tools", "read,write,edit,bash,codemode"]);
+    assert.deepEqual(result, { activated: true, reason: "activated" });
+    assert.deepEqual(getActive(), ["read", "write", "edit", "bash", CODEMODE_TOOL_NAME]);
+  });
+
+  it("lets explicit CLI --tools allowlist containing codemode override defaultTools: ['-codemode']", () => {
+    const allowlist = createMockPi({
+      initialTools: [{ name: CODEMODE_TOOL_NAME, exposure: "model-only", reachesTools: () => "all" }],
+      initialActive: ["read", "bash"],
+      settings: { defaultTools: ["-codemode"] },
+    });
+    assert.deepEqual(
+      ensureCodemodeActive(allowlist.pi, ["node", "pi", "--tools", "read,bash,codemode"]),
+      { activated: true, reason: "activated" },
+    );
+    assert.deepEqual(allowlist.getActive(), ["read", "bash", CODEMODE_TOOL_NAME]);
+  });
+
+  it("lets explicit CLI --tools +codemode modifier override defaultTools: ['-codemode']", () => {
+    const modifier = createMockPi({
+      initialTools: [{ name: CODEMODE_TOOL_NAME, exposure: "model-only", reachesTools: () => "all" }],
+      initialActive: ["read", "bash"],
+      settings: { defaultTools: ["-codemode"] },
+    });
+    assert.deepEqual(
+      ensureCodemodeActive(modifier.pi, ["node", "pi", "--tools", "+codemode"]),
+      { activated: true, reason: "activated" },
+    );
+    assert.deepEqual(modifier.getActive(), ["read", "bash", CODEMODE_TOOL_NAME]);
+  });
 });

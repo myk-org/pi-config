@@ -6,6 +6,15 @@ import assert from "node:assert/strict";
 import { mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, it } from "node:test";
+import {
+  createAgentSession,
+  createCodemodeExtension,
+  DefaultResourceLoader,
+  SessionManager,
+  SettingsManager,
+} from "@earendil-works/pi-coding-agent";
+import { discoverAgents } from "../../../extensions/orchestrator/agents.js";
+import { CODEMODE_TOOL_NAME } from "../../../extensions/orchestrator/codemode-activation.js";
 import { buildSubagentChildSpec, SETTINGS_KEY_NAMES } from "../../../extensions/orchestrator/subagent-child-spec.js";
 import { clearSettingsCache, setGlobalSettingsPath, SETTINGS_KEYS } from "../../../extensions/orchestrator/project-settings.js";
 import { registerSubagentTool } from "../../../extensions/orchestrator/subagent-tool.js";
@@ -126,5 +135,230 @@ describe("buildSubagentChildSpec, multi-agent rendering & /status formatting (#1
     assert.match(notified, /worker — 2m5s — do work/);
     assert.match(notified, /session:c1 every 1m30s — 90s check/);
     assert.match(notified, /session:c2 at 09:05 — morning/);
+  });
+});
+
+describe("buildSubagentChildSpec always-on codemode (#1808)", () => {
+  let cwd: string, globalTmp: string;
+
+  beforeEach(() => {
+    clearSettingsCache();
+    cwd = makeTempDir("child-spec-codemode-");
+    globalTmp = makeTempDir("child-spec-codemode-global-");
+    tempDirs.push(cwd, globalTmp);
+    setGlobalSettingsPath(join(globalTmp, "pi-config-settings.json"));
+    mkdirSync(join(cwd, ".pi"), { recursive: true });
+    writeFileSync(join(cwd, ".pi", "pi-config-settings.json"), JSON.stringify({ trail_enable: false }), "utf-8");
+    clearSettingsCache();
+  });
+
+  afterEach(() => {
+    setGlobalSettingsPath(null);
+    clearSettingsCache();
+    for (const d of tempDirs.splice(0)) rmSync(d, { recursive: true, force: true });
+  });
+
+  function extractToolsFlag(args: readonly string[]): string[] | null {
+    const idx = args.indexOf("--tools");
+    if (idx === -1) return null;
+    return (args[idx + 1] ?? "").split(",").filter(Boolean);
+  }
+
+  it("includes codemode in --tools for sync subagents with non-empty tools", () => {
+    const spec = buildSubagentChildSpec({
+      mode: "sync",
+      agentName: "ts-expert",
+      agent: { tools: ["read", "write", "edit", "bash"], systemPrompt: "TS" },
+      task: "fix bug",
+      cwd,
+      persistSession: false,
+    });
+    assert.deepEqual(extractToolsFlag(spec.args), ["read", "write", "edit", "bash", CODEMODE_TOOL_NAME]);
+  });
+
+  it("includes codemode in --tools for async subagents with non-empty tools", () => {
+    const spec = buildSubagentChildSpec({
+      mode: "async",
+      agentName: "python-expert",
+      agent: { tools: ["read", "write", "edit", "bash"], systemPrompt: "Py" },
+      task: "refactor",
+      cwd,
+      persistSession: false,
+    });
+    assert.deepEqual(extractToolsFlag(spec.args), ["read", "write", "edit", "bash", CODEMODE_TOOL_NAME]);
+  });
+
+  it("includes codemode in --tools for cron worker spawned from bundled worker agent", () => {
+    const repoRoot = join(import.meta.dirname, "../../..");
+    const worker = discoverAgents(repoRoot, "user").agents.find((a) => a.name === "worker");
+    assert.ok(worker, "bundled worker agent must be discoverable");
+    const spec = buildSubagentChildSpec({
+      mode: "async",
+      agentName: "worker",
+      agent: worker,
+      task: "check open PRs",
+      cwd,
+      persistSession: false,
+      displayName: "Cron: PR check",
+    });
+    const tools = extractToolsFlag(spec.args);
+    assert.ok(tools, "worker spec must emit --tools");
+    assert.ok(tools.includes(CODEMODE_TOOL_NAME), "cron worker must include codemode");
+    assert.ok(tools.includes("read") && tools.includes("write") && tools.includes("edit") && tools.includes("bash"));
+  });
+
+  it("includes codemode for read-only specialists without adding write or edit", () => {
+    const spec = buildSubagentChildSpec({
+      mode: "sync",
+      agentName: "reviewer",
+      agent: { tools: ["read", "bash"], systemPrompt: "Review only" },
+      task: "audit diff",
+      cwd,
+      persistSession: false,
+    });
+    const tools = extractToolsFlag(spec.args);
+    assert.deepEqual(tools, ["read", "bash", CODEMODE_TOOL_NAME]);
+    assert.equal(tools.includes("write"), false);
+    assert.equal(tools.includes("edit"), false);
+  });
+
+  it("deduplicates codemode when a custom agent already lists it", () => {
+    const declared = ["read", CODEMODE_TOOL_NAME, "bash"];
+    const spec = buildSubagentChildSpec({
+      mode: "sync",
+      agentName: "custom-agent",
+      agent: { tools: declared, systemPrompt: "Custom" },
+      task: "inspect",
+      cwd,
+      persistSession: false,
+    });
+    const tools = extractToolsFlag(spec.args);
+    assert.deepEqual(tools, ["read", CODEMODE_TOOL_NAME, "bash"]);
+    assert.equal(tools.filter((t) => t === CODEMODE_TOOL_NAME).length, 1);
+  });
+
+  it("does not mutate the caller's agent.tools array when appending codemode", () => {
+    const declared = ["read", "bash"];
+    buildSubagentChildSpec({
+      mode: "sync",
+      agentName: "custom-agent",
+      agent: { tools: declared, systemPrompt: "Custom" },
+      task: "inspect",
+      cwd,
+      persistSession: false,
+    });
+    assert.deepEqual(declared, ["read", "bash"]);
+  });
+
+  it("omits --tools when agent.tools is undefined", () => {
+    const undefSpec = buildSubagentChildSpec({
+      mode: "sync",
+      agentName: "unrestricted",
+      agent: { tools: undefined, systemPrompt: "All tools" },
+      task: "work",
+      cwd,
+      persistSession: false,
+    });
+    assert.equal(extractToolsFlag(undefSpec.args), null);
+  });
+
+  it("omits --tools when agent.tools is empty", () => {
+    const emptySpec = buildSubagentChildSpec({
+      mode: "async",
+      agentName: "empty-list",
+      agent: { tools: [], systemPrompt: "All tools" },
+      task: "work",
+      cwd,
+      persistSession: false,
+    });
+    assert.equal(extractToolsFlag(emptySpec.args), null);
+  });
+
+  it("activates codemode for read-only specialists in a real Pi AgentSession while keeping write/edit uncallable", async () => {
+    const agentDir = makeTempDir("child-spec-pi-ro-");
+    tempDirs.push(agentDir);
+    const settingsManager = SettingsManager.inMemory();
+    const loader = new DefaultResourceLoader({
+      cwd,
+      agentDir,
+      settingsManager,
+      noExtensions: true,
+      noSkills: true,
+      noPromptTemplates: true,
+      noThemes: true,
+      extensionFactories: [createCodemodeExtension()],
+    });
+    await loader.reload();
+
+    const readOnlySpec = buildSubagentChildSpec({
+      mode: "sync",
+      agentName: "scout",
+      agent: { tools: ["read", "bash"], systemPrompt: "Read only" },
+      task: "scan",
+      cwd,
+      persistSession: false,
+    });
+    const readOnlyTools = extractToolsFlag(readOnlySpec.args)!;
+    const { session: readOnlySession } = await createAgentSession({
+      cwd,
+      tools: readOnlyTools,
+      resourceLoader: loader,
+      sessionManager: SessionManager.inMemory(),
+      settingsManager,
+    });
+    try {
+      const active = readOnlySession.getActiveToolNames();
+      const callable = readOnlySession.getCallableToolNames();
+      assert.ok(active.includes(CODEMODE_TOOL_NAME), "read-only session must activate codemode");
+      assert.ok(callable.includes("read") && callable.includes("bash"));
+      assert.equal(active.includes("write"), false, "write must not be active for read-only specialist");
+      assert.equal(active.includes("edit"), false, "edit must not be active for read-only specialist");
+      assert.equal(callable.includes("write"), false, "write must stay uncallable inside codemode");
+      assert.equal(callable.includes("edit"), false, "edit must stay uncallable inside codemode");
+    } finally {
+      readOnlySession.dispose();
+    }
+  });
+
+  it("activates codemode for worker in a real Pi AgentSession with zero MCP servers configured", async () => {
+    const agentDir = makeTempDir("child-spec-pi-worker-");
+    tempDirs.push(agentDir);
+    const settingsManager = SettingsManager.inMemory();
+    const loader = new DefaultResourceLoader({
+      cwd,
+      agentDir,
+      settingsManager,
+      noExtensions: true,
+      noSkills: true,
+      noPromptTemplates: true,
+      noThemes: true,
+      extensionFactories: [createCodemodeExtension()],
+    });
+    await loader.reload();
+
+    const workerSpec = buildSubagentChildSpec({
+      mode: "async",
+      agentName: "worker",
+      agent: { tools: ["read", "write", "edit", "bash"], systemPrompt: "Worker" },
+      task: "build",
+      cwd,
+      persistSession: false,
+    });
+    const workerTools = extractToolsFlag(workerSpec.args)!;
+    const { session: workerSession } = await createAgentSession({
+      cwd,
+      tools: workerTools,
+      resourceLoader: loader,
+      sessionManager: SessionManager.inMemory(),
+      settingsManager,
+    });
+    try {
+      const active = workerSession.getActiveToolNames();
+      const callable = workerSession.getCallableToolNames();
+      assert.ok(active.includes(CODEMODE_TOOL_NAME), "worker session must activate codemode with zero MCP servers");
+      assert.ok(callable.includes("read") && callable.includes("write") && callable.includes("edit") && callable.includes("bash"));
+    } finally {
+      workerSession.dispose();
+    }
   });
 });

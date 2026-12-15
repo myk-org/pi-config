@@ -55,7 +55,7 @@ Use these fields:
 
 - `name` — the agent ID Pi uses when selecting or dispatching the agent
 - `description` — a short summary of what the agent is for
-- `tools` — a comma-separated allowlist such as `read, bash` or `read, write, edit, bash`
+- `tools` — a comma-separated allowlist such as `read, bash` or `read, write, edit, bash`. Pi's `codemode` tool is always appended automatically for every subagent and cron worker (and auto-activated on startup when `tools` is omitted), so specialists can batch tool calls and reach `codemode`-exposed namespaces (such as Trail and MCP servers) without declaring `codemode` in frontmatter. Read-only agents (`tools: read, bash`) keep their read-only direct-tool boundary inside `codemode`: `write` and `edit` stay unavailable both directly and from `codemode` scripts.
 
 You can also add optional `provider`, `model`, and `thinking` (`off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`) frontmatter if you want that agent to prefer a specific backend or reasoning level.
 

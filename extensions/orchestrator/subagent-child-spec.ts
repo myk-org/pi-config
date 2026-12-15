@@ -23,6 +23,7 @@ import {
 import { isPathInsideFolder, resolveCanonicalPath } from "./restricted-folders.js";
 import { resolveAgentModelProvider } from "./resolve-agent-model.js";
 import { resolveAgentSystemPrompt } from "./rule-placeholders.js";
+import { CODEMODE_TOOL_NAME } from "./codemode-activation.js";
 import { trailToolsArgs } from "./trail.js";
 import { djb2Hash } from "./utils.js";
 
@@ -349,7 +350,12 @@ export function buildSubagentChildSpec(opts: SubagentChildSpecOptions): Subagent
   if (effectiveModel) args.push("--model", effectiveModel);
   if (effectiveProvider) args.push("--provider", effectiveProvider);
   if (effectiveThinking) args.push("--thinking", effectiveThinking);
-  args.push(...trailToolsArgs(agent.tools, cwd));
+  // Always include codemode whenever a non-empty --tools allowlist is emitted (#1808).
+  // Undefined/empty stays unrestricted so session_start activates codemode automatically.
+  const effectiveTools = agent.tools?.length
+    ? [...new Set([...agent.tools, CODEMODE_TOOL_NAME])]
+    : agent.tools;
+  args.push(...trailToolsArgs(effectiveTools, cwd));
 
   let resolvedPrompt = "";
   if (agent.systemPrompt?.trim()) {
@@ -431,6 +437,7 @@ export function buildSubagentChildSpec(opts: SubagentChildSpecOptions): Subagent
     model: effectiveModel,
     provider: effectiveProvider,
     thinking: effectiveThinking ?? null,
+    tools: effectiveTools ?? null,
     persistSession,
     hasPrompt: Boolean(resolvedPrompt),
   });
