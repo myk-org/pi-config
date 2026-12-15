@@ -670,15 +670,26 @@ _SECTION_SPLIT_RE = re.compile(r"(<h2\b[^>]*>.*?</h2>)", re.DOTALL)
 _NUMBERED_H3_RE = re.compile(r'(<h3\s+id="([^"]+)">)\s*(\d+)\.\s+(.*?)(</h3>)', re.DOTALL)
 
 
+def _is_top_level_offset(fragment: str, pos: int) -> bool:
+    """True when ``pos`` is not inside an unclosed container like <blockquote> or <details>."""
+    prefix = fragment[:pos].lower()
+    for tag in ("blockquote", "details", "div", "table"):
+        opens = len(re.findall(rf"<{tag}\b", prefix))
+        closes = prefix.count(f"</{tag}>")
+        if opens != closes:
+            return False
+    return True
+
+
 def _enhance_numbered_steps(content_html: str) -> str:
-    """Wrap consecutive sequential numbered H3 subsections (1., 2., 3.) in a stepped timeline."""
+    """Wrap consecutive sequential top-level numbered H3 subsections (1., 2., 3.) in a stepped timeline."""
     parts = _SECTION_SPLIT_RE.split(content_html)
     out: list[str] = []
     for part in parts:
         if part.startswith("<h2"):
             out.append(part)
             continue
-        matches = list(_NUMBERED_H3_RE.finditer(part))
+        matches = [m for m in _NUMBERED_H3_RE.finditer(part) if _is_top_level_offset(part, m.start())]
         nums = [int(m.group(3)) for m in matches]
         if len(nums) >= 2 and nums == list(range(1, len(nums) + 1)):
             prefix = part[: matches[0].start()]
@@ -746,7 +757,8 @@ def _extract_callout_blocks(md_text: str) -> tuple[str, list[tuple[str, str, str
 
     while i < n:
         line, state, _marker = lines[i]
-        if state == "outside" and _QUOTE_LINE_RE.match(line):
+        prev_is_list = bool(out and re.match(r"^[ \t]*(?:[-*+]|\d+\.)[ \t]+", out[-1]))
+        if state == "outside" and not prev_is_list and _QUOTE_LINE_RE.match(line):
             block_lines: list[str] = []
             j = i
             while j < n and lines[j][1] == "outside" and _QUOTE_LINE_RE.match(lines[j][0]):

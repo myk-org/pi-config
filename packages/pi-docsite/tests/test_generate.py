@@ -374,11 +374,13 @@ def test_qodo_round2_dot_relative_uppercase_urls_quoted_notice_and_symlinked_doc
     (outside_docs / "alpha.md").write_text("# Alpha\n\nValid lead.\n", encoding="utf-8")
     (checkout / ".pi" / "skills" / "pi-docsite" / "SKILL.md").write_text("# stale", encoding="utf-8")
     assert generate_docs.main(["--docs-dir", str(linked_docs), "--check"]) == 0
-    # Verify _skill_notice on lexical linked_docs targets the checkout, not outside_docs.parent.
+    # Verify _skill_notice on lexical linked_docs targets the checkout, not outside_docs.parent,
+    # even when cwd/docs points to the exact same resolved directory via symlink.
+    monkeypatch.chdir(outside_docs.parent)
     linked_notice = generate_docs._skill_notice(linked_docs, home=home)
     assert linked_notice is not None
     assert str(checkout / ".pi" / "skills" / "pi-docsite" / "SKILL.md") in linked_notice
-    assert str(linked_docs) in linked_notice
+    assert f"--docs-dir {linked_docs}" in linked_notice
 
 
 def test_index_md_frontmatter_and_auto_descriptions_populate_index(tmp_path: Path, monkeypatch: MonkeyPatch) -> None:

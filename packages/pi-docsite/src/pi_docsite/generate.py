@@ -142,6 +142,7 @@ def _install_skill(target: str, docs_dir: Path, home: Path | None = None) -> lis
         with os.fdopen(fd, "wb") as handle:
             handle.write(content)
             handle.flush()
+        os.chmod(tmp_path, 0o644)
         if dest.is_symlink():
             raise ValueError(f"Refusing to overwrite symlink: {dest}")
         os.replace(tmp_path, dest)
@@ -188,9 +189,10 @@ def _skill_notice(docs_dir: Path, home: Path | None = None) -> str | None:
         return None
 
     commands: list[str] = []
-    default_docs = (Path.cwd() / "docs").resolve()
+    default_docs = Path(os.path.normpath(Path.cwd() / "docs"))
+    lexical_docs = Path(os.path.normpath(docs_dir if docs_dir.is_absolute() else Path.cwd() / docs_dir))
     for name, _path in stale:
-        if name == "project" and docs_dir.resolve() != default_docs:
+        if name == "project" and lexical_docs != default_docs:
             commands.append(f"uvx pi-docsite --docs-dir {shlex.quote(str(docs_dir))} --install-skill project")
         else:
             commands.append(f"uvx pi-docsite --install-skill {name}")
@@ -629,21 +631,48 @@ def _extract_description(markdown_text: str, meta: dict[str, str]) -> str:
     return _plain_summary(" ".join(para_lines)) if para_lines else ""
 
 
+def _has_url_scheme(url: str) -> bool:
+    """Return True if ``url`` has a URI scheme (case-insensitive), False on malformed URLs."""
+    try:
+        return bool(urllib.parse.urlsplit(url).scheme)
+    except ValueError:
+        return False
+
+
+def _generated_output_files() -> frozenset[str]:
+    """Relative output files created by pi-docsite (valid link targets even during --check)."""
+    assets = {f"assets/{p.name}" for p in renderer.STATIC_DIR.iterdir() if p.is_file()}
+    return _GENERATED_ROOT_FILES | assets
+
+
 def _lint_fences_in_lines(slug: str, lines: Sequence[str], *, line_offset: int = 0) -> list[str]:
-    """Check fenced code blocks for missing languages and unclosed fences."""
+    """Check CommonMark fenced code blocks (<= 3 spaces indent) for missing languages and unclosed fences."""
     errors: list[str] = []
+    open_fence = ""
+    open_len = 0
     open_fence_line: int | None = None
-    for idx, (_line, state, marker) in enumerate(renderer._iter_with_fence_state(lines), start=1):  # noqa: SLF001
+    for idx, line in enumerate(lines, start=1):
         lineno = idx + line_offset
-        if state == "open" and marker is not None:
+        stripped = line.lstrip(" ")
+        indent_len = len(line) - len(stripped)
+        if indent_len > 3 or "\t" in line[:indent_len]:
+            continue
+        marker = renderer._fence_marker(stripped)  # noqa: SLF001
+        if marker is None:
+            continue
+        fence_run, rest = marker
+        if not open_fence:
+            open_fence = fence_run
+            open_len = len(fence_run)
             open_fence_line = lineno
-            _fence, rest = marker
             if not rest:
                 errors.append(
                     f"docs/{slug}.md:{lineno} [unlabeled-code-block] add a language tag "
                     "to the fenced code block (e.g. ```bash or ```text)"
                 )
-        elif state == "close":
+        elif fence_run[0] == open_fence[0] and len(fence_run) >= open_len and not rest:
+            open_fence = ""
+            open_len = 0
             open_fence_line = None
     if open_fence_line is not None:
         errors.append(
@@ -774,20 +803,22 @@ def _lint_article_html(
             "check for unbalanced bold markers or stray spaces inside `**`"
         )
 
+    generated_outputs = _generated_output_files()
+
     for src in _HTML_IMG_SRC_RE.findall(article_html):
         decoded_src = urllib.parse.unquote(_html_mod.unescape(src))
         clean_src = decoded_src.split("#", 1)[0].split("?", 1)[0]
-        if not clean_src or clean_src.lower().startswith(("http://", "https://", "data:", "/")):
+        if not clean_src or clean_src.startswith("/") or _has_url_scheme(clean_src):
             continue
         norm_src = posixpath.normpath(clean_src)
-        if norm_src.startswith("../"):
+        if norm_src in (".", "..") or norm_src.startswith("../"):
             continue
         if not (docs_dir / norm_src).is_file():
             errors.append(f"docs/{slug}.md [broken-local-image] image `{src}` does not exist under `{docs_dir.name}/`")
 
     for raw_href in _HTML_HREF_RE.findall(article_html):
         href = _html_mod.unescape(raw_href)
-        if not href or href.lower().startswith(("http://", "https://", "mailto:", "tel:", "data:", "/")):
+        if not href or href.startswith("/") or _has_url_scheme(href):
             continue
         if href.startswith("#"):
             anchor = urllib.parse.unquote(href[1:])
@@ -836,8 +867,8 @@ def _lint_article_html(
                 )
             continue
 
-        # Any other relative local download/file link must exist (or be a root output).
-        if target_path not in _GENERATED_ROOT_FILES and not (docs_dir / target_path).is_file():
+        # Any other relative local download/file link must exist (or be a generated output).
+        if target_path not in generated_outputs and not (docs_dir / target_path).is_file():
             errors.append(f"docs/{slug}.md [broken-local-link] link `{href}` points to missing file `{target_path}`")
 
     return errors

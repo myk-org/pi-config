@@ -55,7 +55,9 @@ Key flags:
 
 ## 3. Markdown Authoring Rules (Enforced on Every Build)
 
-`pi-docsite` enforces clean Markdown on every build and exits non-zero whenever a page violates any rule below.
+**Always run `uvx pi-docsite --check` after adding or editing any `docs/*.md` or `docs/nav.json` file.**
+`--check` validates every Markdown source and rendered HTML page in memory without writing files, and exits non-zero
+whenever a page violates any rule below (the same checks also run automatically on every full build).
 
 ### One H1 + Immediate Lead Summary
 
