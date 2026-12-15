@@ -22,6 +22,7 @@ import re
 import shlex
 import shutil
 import subprocess
+import sys
 import tempfile
 import tomllib
 import urllib.parse
@@ -119,23 +120,38 @@ def _install_skill(target: str, docs_dir: Path, home: Path | None = None) -> lis
     src = _bundled_skill_path()
     content = src.read_bytes()
     base = home if home is not None else Path.home()
-    root = docs_dir.parent if target == "project" else base
     dest = _skill_target_path(target, docs_dir, home=base)
 
-    # Reject symlinks along the entire destination directory chain and target file.
-    _reject_symlink_chain(root, dest)
-    dest.parent.mkdir(parents=True, exist_ok=True)
-    _reject_symlink_chain(root, dest)
+    if target == "project":
+        # Untrusted repository trees must not escape the checkout via committed symlinks.
+        root = docs_dir.parent
+        _reject_symlink_chain(root, dest)
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        _reject_symlink_chain(root, dest)
 
-    resolved_root = root.resolve()
-    resolved_parent = dest.parent.resolve()
-    try:
-        resolved_parent.relative_to(resolved_root)
-    except ValueError as exc:
-        raise ValueError(f"Refusing to write skill outside {resolved_root}: {resolved_parent}") from exc
+        resolved_root = root.resolve()
+        resolved_parent = dest.parent.resolve()
+        try:
+            resolved_parent.relative_to(resolved_root)
+        except ValueError as exc:
+            raise ValueError(f"Refusing to write skill outside {resolved_root}: {resolved_parent}") from exc
+    else:
+        # User home targets (~/.pi, ~/.claude, ~/.agents, etc.) are routinely symlinked
+        # by dotfiles managers (e.g., ~/.pi -> ~/dotfiles/.pi). Allow symlinked parent
+        # directories while still refusing to overwrite a symlinked SKILL.md leaf file.
+        if dest.is_symlink():
+            raise ValueError(f"Refusing to overwrite symlink: {dest}")
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        resolved_parent = dest.parent.resolve()
+
+    final_dest = resolved_parent / dest.name
+    if dest.is_symlink() or final_dest.is_symlink():
+        raise ValueError(f"Refusing to overwrite symlink: {dest}")
 
     # Atomic write via sibling temp file + os.replace so interrupted writes never
-    # truncate an existing valid SKILL.md.
+    # truncate an existing valid SKILL.md. Targeting final_dest inside resolved_parent
+    # guarantees tmp_path and target share the same directory and filesystem even
+    # when a dotfiles symlink crosses mounts.
     fd, tmp_name = tempfile.mkstemp(prefix=".SKILL.md.", suffix=".tmp", dir=resolved_parent)
     tmp_path = Path(tmp_name)
     try:
@@ -143,9 +159,11 @@ def _install_skill(target: str, docs_dir: Path, home: Path | None = None) -> lis
             handle.write(content)
             handle.flush()
         os.chmod(tmp_path, 0o644)
-        if dest.is_symlink():
+        if dest.parent.resolve() != resolved_parent:
+            raise ValueError(f"Skill destination parent changed during install: {dest.parent}")
+        if dest.is_symlink() or final_dest.is_symlink():
             raise ValueError(f"Refusing to overwrite symlink: {dest}")
-        os.replace(tmp_path, dest)
+        os.replace(tmp_path, final_dest)
     except BaseException:
         tmp_path.unlink(missing_ok=True)
         raise
@@ -1029,7 +1047,11 @@ def main(argv: list[str] | None = None) -> int:
         # Use lexical path (not .resolve()) so a symlinked docs/ inside a checkout
         # stays anchored to the checkout's parent rather than escaping outside it.
         docs_target = _lexical_docs_dir(args.docs_dir)
-        installed_paths = _install_skill(args.install_skill, docs_target)
+        try:
+            installed_paths = _install_skill(args.install_skill, docs_target)
+        except (ValueError, OSError) as exc:
+            print(f"pi-docsite: {exc}", file=sys.stderr)
+            return 1
         for path in installed_paths:
             print(f"pi-docsite: installed skill to {path}")
         return 0
