@@ -1,5 +1,11 @@
 # Changelog
 
+## [8.7.0] - 2026-12-15
+
+- **Repo-local `/release` lifecycle hooks** — Support optional `.pi/prompts/pre-release.md` and
+  `.pi/prompts/post-release.md` hooks in `/release` (Lockstep and Scoped modes) with
+  SHA-256-pinned approval, preview-only `--dry-run`, and repo-root validation (#1797).
+
 ## [8.6.0] - 2026-12-15
 
 - **Global AFK presence & `/afk --local`** — Share global AFK presence via `~/.pi/afk.json`,
