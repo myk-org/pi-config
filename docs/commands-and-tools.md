@@ -247,7 +247,7 @@ More detail: [Daemon and WebSockets](daemon-and-websockets.html) for how task st
 
 ### Pi 1.6 Tool Exposure, Namespaces, and Annotations
 
-The orchestrator auto-activates Pi's built-in `codemode` tool on `session_start` when registered and not excluded via `--no-tools`, `--exclude-tools`, or `defaultTools: ["-codemode"]`, and always includes `codemode` in non-empty `--tools` lists for spawned subagents, cron workers, and dreaming workers (preserving read-only specialists' direct-tool boundaries inside `codemode`). Extension tools declare Pi 1.6 `exposure`, `namespace`, and MCP-style `annotations` (`readOnlyHint`, `destructiveHint`, `idempotentHint`, `openWorldHint`):
+The orchestrator auto-activates Pi's built-in `codemode` tool on `session_start` when registered and not excluded via `--no-tools`, `--exclude-tools`, or `defaultTools: ["-codemode"]`, and always includes `codemode` in non-empty `--tools` lists for spawned subagents, cron workers, and dreaming workers (enabling batching of declared direct tools plus Trail query tools and external `mcp__*` servers while preserving read-only specialists' direct-tool boundaries; orchestrator-only namespaces `memory`, `tasks`, `coms`, and top-level `runtime` remain scoped to interactive sessions and COMS peers). Extension tools declare Pi 1.6 `exposure`, `namespace`, and MCP-style `annotations` (`readOnlyHint`, `destructiveHint`, `idempotentHint`, `openWorldHint`):
 
 | Exposure | Tools | How the model reaches them |
 |---|---|---|

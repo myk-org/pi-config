@@ -351,7 +351,11 @@ export function buildSubagentChildSpec(opts: SubagentChildSpecOptions): Subagent
   if (effectiveProvider) args.push("--provider", effectiveProvider);
   if (effectiveThinking) args.push("--thinking", effectiveThinking);
   // Always include codemode whenever a non-empty --tools allowlist is emitted (#1808).
-  // Undefined/empty stays unrestricted so session_start activates codemode automatically.
+  // Pi keeps external mcp__* tools registered for codemode when --tools has no mcp__* filter,
+  // trailToolsArgs adds read-only trail_* query tools when Trail is enabled, and orchestrator-only
+  // namespaces (memory/tasks/coms/orchestrator runtime) intentionally skip registration under
+  // PI_SUBAGENT_CHILD=1; any other extension tool (e.g. git-expert's review_status) remains opt-in
+  // via agent.tools. Undefined/empty stays unrestricted so session_start activates codemode.
   const effectiveTools = agent.tools?.length
     ? [...new Set([...agent.tools, CODEMODE_TOOL_NAME])]
     : agent.tools;
