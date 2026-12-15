@@ -1,5 +1,47 @@
 # Changelog
 
+## [8.6.0] - 2026-12-15
+
+- **Global AFK presence & `/afk --local`** — Share global AFK presence via `~/.pi/afk.json`,
+  scope `/afk <msg>` and `/afk --local` per session, and mark `auto_afk_minutes` global-only
+  (#1785).
+- **Nested peer sub-trees in Usage** — Nest collapsible COMS peer sub-trees under their owning
+  main sessions in Status Page and PiDash Usage (#1781).
+- **Zero-LLM Status Page auto-refresh** — Add configurable background refresh cycle
+  (`statuspage_refresh_interval_minutes`) with zero-restart hot-reload (#1782).
+- **COMS peer model/provider selection** — Support `model` selection in `coms_peer_spawn` across
+  native and Podman peers, preserved on `/coms` revive (#1773).
+- **Pre-flight external-repo issue rules check** — Enforce read-only target-repo issue
+  template/policy inspection in `github-expert` (#1777), scoped strictly to external repos with
+  single-command `gh api` invocations (#1788).
+- **Live cumulative session cost in PiDash** — Display live session cost in `InfoBar`,
+  `SessionSidebar`, and `/api/sessions` (#1774).
+- **Podman peer usage collection** — Index Podman sandbox peer session usage in Status Page
+  `usage.db` (#1775).
+- **Desktop notifications toggle** — Add `desktop_notifications` setting to gate `terminalNotify`
+  (#1763).
+- **Worktree force-remove confirmation** — Prompt Cancel / Force remove for dirty worktrees in
+  `/worktree` TUI and PiDash (#1754).
+- **Bottom-to-top project settings inheritance** — Inherit enclosing `.pi/pi-config-settings.json`
+  bottom-to-top from canonical `cwd` across nested folders and git repos with hard isolation
+  boundaries across Node, PiDash, and `myk-pi-tools` (#1791).
+- **Status Page auto-refresh chip alignment** — Match `#auto-refresh-status` styling with
+  `#refresh` / `#pidash-link` and move it to the right of the header button group (#1793).
+- **Skill script execution under `outside_cwd_access`** — Allow fail-closed read/execute-only
+  invocations of installed skill scripts under `outside_cwd_access="deny"` (#1783) and read-only
+  access to symlinked skills (#1755), plus eliminate bash false positives on heredocs,
+  foreign-namespace exec, and non-path operands (#1747).
+- **Skip blocked-only task reminders** — Suppress pending-task reminders in `pitasks` when all
+  open LLM tasks are blocked (#1768).
+- **Compaction budget guard** — Guard compaction input budget and harden auto-compact handling
+  (#1764).
+- **Pre-session file-logger buffer sharing** — Share and drain pre-session file-logger buffer
+  across module instances (#1761).
+- **COMS fixes** — Honor `project` and `include_explicit` filters in `coms_list` (#1751) and
+  register signal handlers before writing peer state file (#1757).
+- **Non-blocking Trail startup** — Make Trail startup/sync non-blocking and pass `--` before
+  query arguments (#1752).
+
 ## [8.5.1] - 2026-12-11
 
 - **Remove Linux `bubblewrap` (`bwrap`) from `outside_cwd_access`** — Removed `bwrap` bash
