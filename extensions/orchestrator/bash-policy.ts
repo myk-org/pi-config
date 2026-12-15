@@ -1702,12 +1702,62 @@ export interface ShellSegment {
   backgrounded?: boolean;
 }
 
+/**
+ * Starting at `$` of `$(` (or `$((`), return the index of the matching closing `)`, or
+ * `-1` if unclosed. Respects nested `$(...)`, single/double quotes, and backslash escapes.
+ */
+export function findBalancedCommandSubstEnd(text: string, startDollar: number): number {
+  let depth = 0;
+  let quote: "'" | '"' | null = null;
+  for (let i = startDollar; i < text.length; i++) {
+    const ch = text[i]!;
+    if (quote === "'") {
+      if (ch === "'") quote = null;
+      continue;
+    }
+    if (quote === '"') {
+      if (ch === "\\" && i + 1 < text.length) {
+        i++;
+        continue;
+      }
+      if (ch === "$" && text[i + 1] === "(") {
+        const nestedEnd = findBalancedCommandSubstEnd(text, i);
+        if (nestedEnd === -1) return -1;
+        i = nestedEnd;
+        continue;
+      }
+      if (ch === '"') quote = null;
+      continue;
+    }
+    if (ch === "\\" && i + 1 < text.length) {
+      i++;
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+      continue;
+    }
+    if (ch === "(") {
+      depth++;
+    } else if (ch === ")") {
+      depth--;
+      if (depth === 0) return i;
+    }
+  }
+  return -1;
+}
+
 export function unquotedSegments(
   command: string,
-  options?: { doubleQuoteEscapes?: boolean; backslashEscapes?: boolean },
+  options?: {
+    doubleQuoteEscapes?: boolean;
+    backslashEscapes?: boolean;
+    preserveCommandSubstitutions?: boolean;
+  },
 ): ShellSegment[] {
   const doubleQuoteEscapes = options?.doubleQuoteEscapes ?? false;
   const backslashEscapes = options?.backslashEscapes ?? true;
+  const preserveCommandSubstitutions = options?.preserveCommandSubstitutions ?? false;
   const segments: ShellSegment[] = [];
   let start = 0;
   let quote: string | null = null;
@@ -1735,6 +1785,14 @@ export function unquotedSegments(
         prevUnescapedChar = null;
         continue;
       }
+      if (preserveCommandSubstitutions && quote === '"' && ch === "$" && command[i + 1] === "(") {
+        const end = findBalancedCommandSubstEnd(command, i);
+        if (end !== -1) {
+          i = end;
+          prevUnescapedChar = null;
+          continue;
+        }
+      }
       if (ch === quote) quote = null;
       // A quote spans a newline: `cd "conflicted\nrepo"` is one multi-line path.
       // An unterminated quote is not recovered from here either — bash reports
@@ -1750,6 +1808,14 @@ export function unquotedSegments(
       i++;
       prevUnescapedChar = null;
       continue;
+    }
+    if (preserveCommandSubstitutions && ch === "$" && command[i + 1] === "(") {
+      const end = findBalancedCommandSubstEnd(command, i);
+      if (end !== -1) {
+        i = end;
+        prevUnescapedChar = null;
+        continue;
+      }
     }
     if (ch === "'" || ch === '"') {
       quote = ch;
