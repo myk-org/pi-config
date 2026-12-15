@@ -11,11 +11,14 @@ import {
   createGuildChannelManager,
   DEFAULT_ACTIVE_CATEGORY_NAME,
   DEFAULT_ARCHIVE_CATEGORY_NAME,
+  deriveProjectName,
+  deriveSessionChannelBaseName,
   disambiguateChannelName,
   DISCORD_CATEGORY_CHANNEL_LIMIT,
   DISCORD_CHANNEL_NAME_LIMIT,
   DISCORD_TOPIC_LIMIT,
   encodeSessionTopic,
+  formatSubagentThreadName,
   isPermissionOverwriteError,
   parseSessionTopic,
   planArchivePrune,
@@ -28,6 +31,132 @@ import {
 import type { PersistedGuildChannel } from "../../../extensions/shared/chat/chat-state.ts";
 
 // ── Pure planner tests ───────────────────────────────────────────────────────
+
+describe("deriveProjectName", () => {
+  it("uses projectRoot basename when present", () => {
+    assert.equal(
+      deriveProjectName({
+        sessionId: "1:/home/user/git/pi-config/.worktrees/wt-1",
+        cwd: "/home/user/git/pi-config/.worktrees/wt-1",
+        projectRoot: "/home/user/git/pi-config",
+      }),
+      "pi-config",
+    );
+  });
+
+  it("uses the last __ segment of projectSlug or comsProject for Podman sandbox peers", () => {
+    assert.equal(
+      deriveProjectName({
+        sessionId: "2:/home/user/.pi/sandboxes/pi-peer-home__user__git__pi-config-pr-1807/workspace",
+        cwd: "/home/user/.pi/sandboxes/pi-peer-home__user__git__pi-config-pr-1807/workspace",
+        comsProject: "home__user__git__pi-config",
+        comsName: "pr-1807-cwd-boundary",
+        supervisedPeer: true,
+      }),
+      "pi-config",
+    );
+  });
+
+  it("strips .worktrees suffix from cwd when projectRoot and slugs are absent", () => {
+    assert.equal(
+      deriveProjectName({
+        sessionId: "3:/home/user/git/rootcoz/.worktrees/fix-bug",
+        cwd: "/home/user/git/rootcoz/.worktrees/fix-bug",
+      }),
+      "rootcoz",
+    );
+  });
+
+  it("never returns workspace for an unattributed Podman sandbox path", () => {
+    assert.equal(
+      deriveProjectName({
+        sessionId: "4:/home/user/.pi/sandboxes/pi-peer-foo/workspace",
+        cwd: "/home/user/.pi/sandboxes/pi-peer-foo/workspace",
+      }),
+      DEFAULT_ACTIVE_CATEGORY_NAME,
+    );
+  });
+});
+
+describe("deriveSessionChannelBaseName", () => {
+  it("uses supervised COMS peer cname instead of sandbox workspace", () => {
+    assert.equal(
+      deriveSessionChannelBaseName(
+        {
+          sessionId: "1:/home/user/.pi/sandboxes/pi-peer-foo/workspace",
+          cwd: "/home/user/.pi/sandboxes/pi-peer-foo/workspace",
+          name: "I had to start new session error",
+          comsProject: "home__user__git__pi-config",
+          comsName: "pr-1807-cwd-boundary",
+          supervisedPeer: true,
+        },
+        "pi-config",
+      ),
+      "pr-1807-cwd-boundary",
+    );
+  });
+
+  it("extracts peer cname from Podman containerName when comsName is missing", () => {
+    assert.equal(
+      deriveSessionChannelBaseName(
+        {
+          sessionId: "2:/home/user/.pi/sandboxes/pi-peer-home__user__git__pi-config-pr-1808/workspace",
+          cwd: "/home/user/.pi/sandboxes/pi-peer-home__user__git__pi-config-pr-1808/workspace",
+          comsProject: "home__user__git__pi-config",
+          containerName: "pi-peer-home__user__git__pi-config-pr-1808-always-codemode",
+          supervisedPeer: true,
+        },
+        "pi-config",
+      ),
+      "pr-1808-always-codemode",
+    );
+  });
+
+  it("uses the worktree directory name for linked worktree sessions", () => {
+    assert.equal(
+      deriveSessionChannelBaseName(
+        {
+          sessionId: "3:/home/user/git/pi-config/.worktrees/issue-1810-discord-server-channels",
+          cwd: "/home/user/git/pi-config/.worktrees/issue-1810-discord-server-channels",
+          name: "Some long first prompt text that must never be a channel name",
+          gitBranch: "feat/issue-1810-discord-server-channels",
+        },
+        "pi-config",
+      ),
+      "issue-1810-discord-server-channels",
+    );
+  });
+
+  it("uses gitBranch and ignores session prompt name for main repo sessions", () => {
+    assert.equal(
+      deriveSessionChannelBaseName(
+        {
+          sessionId: "4:/home/user/git/pi-config",
+          cwd: "/home/user/git/pi-config",
+          name: "I had to start new session error error message",
+          comsName: "pi-config",
+          gitBranch: "main",
+        },
+        "pi-config",
+      ),
+      "main",
+    );
+  });
+
+  it("falls back to main when gitBranch is missing on a main repo session", () => {
+    assert.equal(
+      deriveSessionChannelBaseName(
+        {
+          sessionId: "5:/home/user/git/rootcoz",
+          cwd: "/home/user/git/rootcoz",
+          name: "check whats need to be tested last release",
+        },
+        "rootcoz",
+      ),
+      "main",
+    );
+  });
+});
 
 describe("sanitizeChannelSlug", () => {
   it("normalizes mixed punctuation into lowercase hyphenated slugs", () => {
@@ -183,6 +312,7 @@ describe("planArchivePrune", () => {
 // ── In-memory GuildChannelPort coordinator tests ─────────────────────────────
 
 function createFakeGuildPort(opts: {
+  activeCategoryId?: string | null;
   cleanupMode?: "archive" | "delete" | "keep";
   allowedUsers?: string[];
   allowAll?: boolean;
@@ -190,6 +320,7 @@ function createFakeGuildPort(opts: {
   initialMappings?: Record<string, PersistedGuildChannel>;
   liveSessions?: Set<string>;
   failOverwrites?: boolean;
+  failPublicThread?: boolean;
   failDeleteIds?: Set<string>;
   reconnectGraceMs?: number;
   maxChannelsPerCategory?: number;
@@ -198,6 +329,10 @@ function createFakeGuildPort(opts: {
   const liveSessions = opts.liveSessions ?? new Set<string>();
   const createdOverwrites: Array<PermissionOverwriteSpec[] | undefined> = [];
   const appliedOverwrites: Array<{ channelId: string; overwrites: PermissionOverwriteSpec[] }> = [];
+  const renames: Array<{ channelId: string; name: string }> = [];
+  const createdThreads: Array<{ parentChannelId: string; threadId: string; threadName: string; starterMessage: string }> = [];
+  const sentMessages: Array<{ channelId: string; text: string }> = [];
+  const archivedThreads: string[] = [];
   const deletedIds: string[] = [];
   const moves: Array<{ channelId: string; parentId: string | null }> = [];
   const boundEvents: Array<{ sessionId: string; channelId: string | null }> = [];
@@ -212,6 +347,7 @@ function createFakeGuildPort(opts: {
 
   const port: GuildChannelPort = {
     guildId: "guild-1",
+    activeCategoryId: opts.activeCategoryId ?? null,
     cleanupMode: opts.cleanupMode ?? "archive",
     allowedUsers: new Set(opts.allowedUsers ?? ["user-1"]),
     allowAll: opts.allowAll ?? false,
@@ -250,6 +386,25 @@ function createFakeGuildPort(opts: {
     },
     applyChannelOverwrites: async (channelId, overwrites) => {
       appliedOverwrites.push({ channelId, overwrites });
+    },
+    renameChannel: async (channelId, name) => {
+      renames.push({ channelId, name });
+      const ch = channels.find((c) => c.id === channelId);
+      if (ch) ch.name = name;
+    },
+    createPublicThread: async (parentChannelId, { starterMessage, threadName }) => {
+      if (opts.failPublicThread) {
+        throw Object.assign(new Error("Missing Permissions (CreatePublicThreads)"), { code: 50013 });
+      }
+      const threadId = `thread-${++nextId}`;
+      createdThreads.push({ parentChannelId, threadId, threadName, starterMessage });
+      return { threadId };
+    },
+    sendChannelMessage: async (channelId, text) => {
+      sentMessages.push({ channelId, text });
+    },
+    archiveThread: async (threadId) => {
+      archivedThreads.push(threadId);
     },
     moveChannelToCategory: async (channelId, parentId) => {
       moves.push({ channelId, parentId });
@@ -297,6 +452,10 @@ function createFakeGuildPort(opts: {
     liveSessions,
     createdOverwrites,
     appliedOverwrites,
+    renames,
+    createdThreads,
+    sentMessages,
+    archivedThreads,
     deletedIds,
     moves,
     boundEvents,
@@ -321,21 +480,166 @@ function createFakeGuildPort(opts: {
 }
 
 describe("createGuildChannelManager lifecycle", () => {
-  it("auto-creates Pi Sessions category with a private text channel for a top-level session", async () => {
+  it("auto-creates a per-project category with a clean branch-named private text channel", async () => {
     const fake = createFakeGuildPort({ allowedUsers: ["u1"], liveSessions: new Set(["10:/work/pi-config"]) });
     const mgr = createGuildChannelManager(fake.port);
 
     const created = await mgr.ensureSessionChannel({
       sessionId: "10:/work/pi-config",
       cwd: "/work/pi-config",
+      projectRoot: "/work/pi-config",
+      name: "first user prompt must be ignored",
+      gitBranch: "main",
     });
 
     assert.ok(created);
-    assert.equal(created.channelName, "pi-config");
+    assert.equal(created.channelName, "main");
+    assert.equal(created.projectName, "pi-config");
     assert.equal(created.status, "active");
-    assert.equal(fake.channels.filter((c) => c.type === "category" && c.name === DEFAULT_ACTIVE_CATEGORY_NAME).length, 1);
+    const cat = fake.channels.find((c) => c.type === "category" && c.name === "pi-config");
+    assert.ok(cat);
+    assert.equal(created.categoryId, cat.id);
     assert.equal(fake.createdOverwrites[0]?.[0]?.deny?.[0], "ViewChannel");
     assert.equal(mgr.sessionIdForChannel(created.channelId), "10:/work/pi-config");
+    mgr.dispose();
+  });
+
+  it("groups main, worktree, and Podman COMS peer sessions under one shared project category", async () => {
+    const fake = createFakeGuildPort({
+      liveSessions: new Set(["1:/git/pi-config", "2:/git/pi-config/.worktrees/wt-a", "3:/sandboxes/p/workspace"]),
+    });
+    const mgr = createGuildChannelManager(fake.port);
+
+    const main = await mgr.ensureSessionChannel({
+      sessionId: "1:/git/pi-config",
+      cwd: "/git/pi-config",
+      projectRoot: "/git/pi-config",
+      gitBranch: "main",
+    });
+    const wt = await mgr.ensureSessionChannel({
+      sessionId: "2:/git/pi-config/.worktrees/wt-a",
+      cwd: "/git/pi-config/.worktrees/wt-a",
+      projectRoot: "/git/pi-config",
+      gitBranch: "feat/wt-a",
+    });
+    const peer = await mgr.ensureSessionChannel({
+      sessionId: "3:/sandboxes/p/workspace",
+      cwd: "/sandboxes/p/workspace",
+      comsProject: "home__user__git__pi-config",
+      comsName: "pr-1807-cwd-boundary",
+      supervisedPeer: true,
+    });
+
+    assert.ok(main && wt && peer);
+    assert.equal(main.channelName, "main");
+    assert.equal(wt.channelName, "wt-a");
+    assert.equal(peer.channelName, "pr-1807-cwd-boundary");
+    assert.equal(main.categoryId, wt.categoryId);
+    assert.equal(main.categoryId, peer.categoryId);
+    assert.equal(fake.channels.filter((c) => c.type === "category" && c.name === "pi-config").length, 1);
+    mgr.dispose();
+  });
+
+  it("keeps all active sessions in the single explicit DISCORD_CATEGORY_ID override", async () => {
+    const fake = createFakeGuildPort({
+      activeCategoryId: "cat-explicit",
+      initialChannels: [
+        { id: "cat-explicit", name: "My Custom Category", type: "category", parentId: null },
+      ],
+      liveSessions: new Set(["1:/git/pi-config", "2:/git/rootcoz"]),
+    });
+    const mgr = createGuildChannelManager(fake.port);
+
+    const s1 = await mgr.ensureSessionChannel({ sessionId: "1:/git/pi-config", cwd: "/git/pi-config", gitBranch: "main" });
+    const s2 = await mgr.ensureSessionChannel({ sessionId: "2:/git/rootcoz", cwd: "/git/rootcoz", gitBranch: "main" });
+
+    assert.equal(s1?.categoryId, "cat-explicit");
+    assert.equal(s2?.categoryId, "cat-explicit");
+    assert.equal(s1?.channelName, "pi-config-main");
+    assert.equal(s2?.channelName, "rootcoz-main");
+    assert.equal(fake.channels.filter((c) => c.type === "category").length, 1);
+    mgr.dispose();
+  });
+
+  it("cleans up an empty auto-created project category after its last channel is archived", async () => {
+    const fake = createFakeGuildPort({
+      cleanupMode: "archive",
+      reconnectGraceMs: 0,
+      liveSessions: new Set(["80:/git/rootcoz"]),
+    });
+    const mgr = createGuildChannelManager(fake.port);
+
+    const ch = await mgr.ensureSessionChannel({
+      sessionId: "80:/git/rootcoz",
+      cwd: "/git/rootcoz",
+      projectRoot: "/git/rootcoz",
+      gitBranch: "main",
+    });
+    assert.ok(ch?.categoryId);
+    const projectCatId = ch.categoryId;
+
+    fake.liveSessions.delete("80:/git/rootcoz");
+    mgr.onSessionDisconnected("80:/git/rootcoz");
+    await new Promise((r) => setTimeout(r, 20));
+
+    assert.ok(fake.deletedIds.includes(projectCatId));
+    assert.equal(fake.channels.some((c) => c.id === projectCatId), false);
+    mgr.dispose();
+  });
+
+  it("never deletes an explicit DISCORD_CATEGORY_ID when its last channel is deleted", async () => {
+    const fake = createFakeGuildPort({
+      activeCategoryId: "cat-explicit",
+      cleanupMode: "delete",
+      reconnectGraceMs: 0,
+      initialChannels: [{ id: "cat-explicit", name: "Fixed", type: "category", parentId: null }],
+      liveSessions: new Set(["81:/git/rootcoz"]),
+    });
+    const mgr = createGuildChannelManager(fake.port);
+
+    const ch = await mgr.ensureSessionChannel({ sessionId: "81:/git/rootcoz", cwd: "/git/rootcoz", gitBranch: "main" });
+    assert.ok(ch);
+
+    fake.liveSessions.delete("81:/git/rootcoz");
+    mgr.onSessionDisconnected("81:/git/rootcoz");
+    await new Promise((r) => setTimeout(r, 20));
+
+    assert.equal(fake.deletedIds.includes("cat-explicit"), false);
+    assert.equal(fake.channels.some((c) => c.id === "cat-explicit"), true);
+    mgr.dispose();
+  });
+
+  it("re-homes and renames a legacy flat-category prompt-named channel into its project category", async () => {
+    const fake = createFakeGuildPort({
+      initialChannels: [
+        { id: "cat-legacy", name: DEFAULT_ACTIVE_CATEGORY_NAME, type: "category", parentId: null },
+        {
+          id: "ch-bad",
+          name: "i-had-to-start-new-session-error",
+          type: "text",
+          parentId: "cat-legacy",
+          topic: "pi-session:90:/git/pi-config | cwd:/git/pi-config",
+        },
+      ],
+      liveSessions: new Set(["90:/git/pi-config"]),
+    });
+    const mgr = createGuildChannelManager(fake.port);
+
+    await mgr.reconcileActiveSessions([
+      {
+        sessionId: "90:/git/pi-config",
+        cwd: "/git/pi-config",
+        projectRoot: "/git/pi-config",
+        gitBranch: "main",
+        name: "I had to start new session error",
+      },
+    ]);
+
+    const projectCat = fake.channels.find((c) => c.type === "category" && c.name === "pi-config");
+    assert.ok(projectCat);
+    assert.deepEqual(fake.moves, [{ channelId: "ch-bad", parentId: projectCat.id }]);
+    assert.deepEqual(fake.renames, [{ channelId: "ch-bad", name: "main" }]);
+    assert.ok(fake.deletedIds.includes("cat-legacy"));
     mgr.dispose();
   });
 
@@ -361,10 +665,12 @@ describe("createGuildChannelManager lifecycle", () => {
     const created = await mgr.ensureSessionChannel({
       sessionId: "20:/work/repo",
       cwd: "/work/repo",
+      gitBranch: "main",
     });
 
     assert.ok(created);
-    assert.equal(created.channelName, "repo");
+    assert.equal(created.channelName, "main");
+    assert.equal(created.projectName, "repo");
     assert.equal(fake.createdOverwrites.length, 2);
     assert.ok((fake.createdOverwrites[0]?.length ?? 0) > 0);
     assert.equal(fake.createdOverwrites[1], undefined);
@@ -376,12 +682,12 @@ describe("createGuildChannelManager lifecycle", () => {
     const fake = createFakeGuildPort({
       allowedUsers: ["u1"],
       initialChannels: [
-        { id: "cat-active", name: DEFAULT_ACTIVE_CATEGORY_NAME, type: "category", parentId: null },
+        { id: "cat-pi", name: "pi-config", type: "category", parentId: null },
         {
           id: "ch-reused",
-          name: "pi-config",
+          name: "main",
           type: "text",
-          parentId: "cat-active",
+          parentId: "cat-pi",
           topic: "pi-session:41:/work/pi-config | cwd:/work/pi-config",
         },
       ],
@@ -392,6 +698,7 @@ describe("createGuildChannelManager lifecycle", () => {
     const reused = await mgr.ensureSessionChannel({
       sessionId: "41:/work/pi-config",
       cwd: "/work/pi-config",
+      gitBranch: "main",
     });
 
     assert.equal(reused?.channelId, "ch-reused");
@@ -422,25 +729,25 @@ describe("createGuildChannelManager lifecycle", () => {
     const mgr = createGuildChannelManager(fake.port);
 
     const [r1, r2] = await Promise.all([
-      mgr.ensureSessionChannel({ sessionId: "31:/work/same", cwd: "/work/same" }),
-      mgr.ensureSessionChannel({ sessionId: "32:/work/same", cwd: "/work/same" }),
+      mgr.ensureSessionChannel({ sessionId: "31:/work/same", cwd: "/work/same", gitBranch: "main" }),
+      mgr.ensureSessionChannel({ sessionId: "32:/work/same", cwd: "/work/same", gitBranch: "main" }),
     ]);
 
     assert.ok(r1 && r2);
     assert.notEqual(r1.channelName, r2.channelName);
-    assert.equal(r1.channelName, "same");
-    assert.equal(r2.channelName, `same-${shortSessionHash("32:/work/same")}`);
+    assert.equal(r1.channelName, "main");
+    assert.equal(r2.channelName, `main-${shortSessionHash("32:/work/same")}`);
     mgr.dispose();
   });
 
-  it("moves a rediscovered archived channel back to the active category on reconcile", async () => {
+  it("moves a rediscovered archived channel back to its project category on reconcile", async () => {
     const fake = createFakeGuildPort({
       initialChannels: [
-        { id: "cat-active", name: DEFAULT_ACTIVE_CATEGORY_NAME, type: "category", parentId: null },
+        { id: "cat-pi", name: "pi-config", type: "category", parentId: null },
         { id: "cat-arch", name: DEFAULT_ARCHIVE_CATEGORY_NAME, type: "category", parentId: null },
         {
           id: "ch-existing",
-          name: "pi-config",
+          name: "main",
           type: "text",
           parentId: "cat-arch",
           topic: "pi-session:40:/work/pi-config | cwd:/work/pi-config",
@@ -451,11 +758,11 @@ describe("createGuildChannelManager lifecycle", () => {
     const mgr = createGuildChannelManager(fake.port);
 
     await mgr.reconcileActiveSessions([
-      { sessionId: "40:/work/pi-config", cwd: "/work/pi-config" },
+      { sessionId: "40:/work/pi-config", cwd: "/work/pi-config", gitBranch: "main" },
     ]);
 
     assert.equal(fake.channels.filter((c) => c.type === "text").length, 1);
-    assert.deepEqual(fake.moves, [{ channelId: "ch-existing", parentId: "cat-active" }]);
+    assert.deepEqual(fake.moves, [{ channelId: "ch-existing", parentId: "cat-pi" }]);
     assert.equal(mgr.channelIdForSession("40:/work/pi-config"), "ch-existing");
     mgr.dispose();
   });
@@ -535,7 +842,9 @@ describe("createGuildChannelManager lifecycle", () => {
     mgr.onSessionDisconnected("60:/work/fresh");
     await fake.fireAllTimers();
 
-    assert.deepEqual(fake.deletedIds, ["old-1"]);
+    assert.equal(fake.deletedIds.includes("old-1"), true);
+    assert.equal(fake.deletedIds.includes("old-2"), false);
+    assert.equal(fake.deletedIds.includes(ch.channelId), false);
     assert.ok(fake.moves.some((m) => m.channelId === ch.channelId && m.parentId === "cat-arch"));
     assert.equal(mgr.getStatusSnapshot().mappedSessions.find((m) => m.sessionId === "60:/work/fresh")?.status, "archived");
     mgr.dispose();
@@ -576,7 +885,7 @@ describe("createGuildChannelManager lifecycle", () => {
     delFake.liveSessions.delete("70:/del");
     delMgr.onSessionDisconnected("70:/del");
     await delFake.fireAllTimers();
-    assert.deepEqual(delFake.deletedIds, [delCh.channelId]);
+    assert.deepEqual(delFake.deletedIds, [delCh.channelId, delCh.categoryId]);
     assert.equal(delMgr.sessionIdForChannel(delCh.channelId), null);
     delMgr.dispose();
   });
@@ -624,12 +933,107 @@ describe("createGuildChannelManager lifecycle", () => {
     });
     const mgr = createGuildChannelManager(fake.port);
     await mgr.reconcileActiveSessions([{ sessionId: "1:/live", cwd: "/live" }]);
+    // Legacy empty "Pi Sessions" category was cleaned up during reconciliation; measure cleanupArchived deletions only.
+    fake.deletedIds.length = 0;
 
     const res = await mgr.cleanupArchived();
     assert.equal(res.deleted, 1);
     assert.equal(res.failed, 0);
     assert.deepEqual(res.channelNames, ["done-1"]);
     assert.deepEqual(fake.deletedIds, ["ch-arch-1"]);
+    mgr.dispose();
+  });
+});
+
+describe("Level 3 read-only subagent threads", () => {
+  it("formats subagent thread names as agent middot displayName within 100 chars", () => {
+    assert.equal(
+      formatSubagentThreadName({ subagentAgent: "git-expert", subagentName: "Push fixes" }),
+      "git-expert · Push fixes",
+    );
+    assert.equal(
+      formatSubagentThreadName({ subagentAgent: "worker", subagentName: "worker" }),
+      "worker",
+    );
+    const long = formatSubagentThreadName({ subagentAgent: "test-runner", subagentName: "x".repeat(120) });
+    assert.ok(long.length <= DISCORD_CHANNEL_NAME_LIMIT);
+  });
+
+  it("creates a public subagent thread under its parent session channel and streams progress", async () => {
+    const fake = createFakeGuildPort({ liveSessions: new Set(["10:/git/pi-config"]) });
+    const mgr = createGuildChannelManager(fake.port);
+
+    const parent = await mgr.ensureSessionChannel({
+      sessionId: "10:/git/pi-config",
+      cwd: "/git/pi-config",
+      projectRoot: "/git/pi-config",
+      gitBranch: "main",
+    });
+    assert.ok(parent);
+
+    const sub = await mgr.ensureSubagentThread({
+      sessionId: "sub-1",
+      parentSessionId: "10:/git/pi-config",
+      subagentAgent: "git-expert",
+      subagentName: "Push fixes",
+    });
+    assert.ok(sub?.threadId);
+    assert.equal(sub.parentChannelId, parent.channelId);
+    assert.equal(sub.threadName, "git-expert · Push fixes");
+    assert.equal(mgr.isSubagentThread(sub.threadId), true);
+
+    await mgr.forwardSubagentProgress("sub-1", "🔧 **bash** — `git push`");
+    assert.deepEqual(fake.sentMessages, [{ channelId: sub.threadId, text: "🔧 **bash** — `git push`" }]);
+    mgr.dispose();
+  });
+
+  it("auto-archives the subagent thread when the subagent completes", async () => {
+    const fake = createFakeGuildPort({ liveSessions: new Set(["10:/git/pi-config"]) });
+    const mgr = createGuildChannelManager(fake.port);
+
+    await mgr.ensureSessionChannel({ sessionId: "10:/git/pi-config", cwd: "/git/pi-config", gitBranch: "main" });
+    const sub = await mgr.ensureSubagentThread({
+      sessionId: "sub-2",
+      parentSessionId: "10:/git/pi-config",
+      subagentAgent: "worker",
+      subagentName: "Status digest",
+    });
+    assert.ok(sub?.threadId);
+
+    await mgr.onSubagentRemoved("sub-2");
+    assert.deepEqual(fake.archivedThreads, [sub.threadId]);
+    assert.equal(mgr.getStatusSnapshot().mappedSubagents[0]?.status, "archived");
+    assert.equal(mgr.isSubagentThread(sub.threadId), true);
+    mgr.dispose();
+  });
+
+  it("falls back to compact parent channel start/finish lines when Create Public Threads is denied", async () => {
+    const fake = createFakeGuildPort({
+      failPublicThread: true,
+      liveSessions: new Set(["10:/git/pi-config"]),
+    });
+    const mgr = createGuildChannelManager(fake.port);
+
+    const parent = await mgr.ensureSessionChannel({ sessionId: "10:/git/pi-config", cwd: "/git/pi-config", gitBranch: "main" });
+    assert.ok(parent);
+
+    const sub = await mgr.ensureSubagentThread({
+      sessionId: "sub-3",
+      parentSessionId: "10:/git/pi-config",
+      subagentAgent: "test-runner",
+      subagentName: "unit tests",
+    });
+    assert.equal(sub?.status, "fallback");
+    assert.equal(sub?.threadId, null);
+    assert.equal(fake.warnings.length, 1);
+
+    // Intermediate progress does not spam the parent channel in fallback mode
+    await mgr.forwardSubagentProgress("sub-3", "🔧 **bash** — `npm test`");
+    await mgr.onSubagentRemoved("sub-3");
+
+    assert.equal(fake.sentMessages.length, 2);
+    assert.match(fake.sentMessages[0]?.text ?? "", /started/);
+    assert.match(fake.sentMessages[1]?.text ?? "", /finished/);
     mgr.dispose();
   });
 });
@@ -671,7 +1075,16 @@ describe("setupDiscordBot dedicated guild channel mode wiring", () => {
           const list = sentByChannel.get(ch.id) ?? [];
           list.push(payload);
           sentByChannel.set(ch.id, list);
-          return { id: `msg-${++seq}`, edit: async () => {} };
+          return {
+            id: `msg-${++seq}`,
+            edit: async () => {},
+            startThread: async (opts: any) => {
+              const th = makeChannelObj({ id: `thread-${++seq}`, name: opts.name, type: 11, parentId: ch.id });
+              th.setArchived = async () => {};
+              guildChannelsMap.set(th.id, th);
+              return th;
+            },
+          };
         },
         sendTyping: async () => {},
         messages: {
@@ -789,7 +1202,9 @@ describe("setupDiscordBot dedicated guild channel mode wiring", () => {
       assert.equal(status.mode, "guild");
       assert.equal(status.guildId, "guild-99");
       assert.equal(status.mappedSessions.length, 1);
-      assert.equal(status.mappedSessions[0]?.channelName, "alpha");
+      assert.equal(status.mappedSessions[0]?.projectName, "alpha");
+      assert.equal(status.mappedSessions[0]?.channelName, "main");
+      assert.ok(status.mappedSessions[0]?.categoryId);
       const alphaChannelId = status.mappedSessions[0]!.channelId;
 
       // Subagent session_connected must NEVER create a channel
@@ -898,6 +1313,39 @@ describe("setupDiscordBot dedicated guild channel mode wiring", () => {
         });
       }
       assert.match(dmCleanupReplies[0] ?? "", /configured Pi Discord server/);
+
+      // Nested read-only subagent thread rejects inbound messages without forwarding prompts
+      for (const hook of piEventHooks) {
+        hook("sub-101", {
+          type: "subagent_connected",
+          session: {
+            sessionId: "sub-101",
+            parentSessionId: "101:/work/alpha",
+            subagentChild: true,
+            subagentAgent: "worker",
+            subagentName: "Status check",
+          },
+        });
+      }
+      await new Promise((r) => setTimeout(r, 20));
+      const subThreadId = handle.getStatus().mappedSubagents[0]?.threadId;
+      assert.ok(subThreadId);
+
+      const readOnlyReplies: string[] = [];
+      const sendsBefore = sentToPi.length;
+      for (const listener of clientInstance.listeners("messageCreate")) {
+        await listener({
+          id: "m-readonly",
+          author: { id: "allowed-user", bot: false },
+          channelId: subThreadId,
+          guildId: "guild-99",
+          content: "try to steer subagent",
+          attachments: new Map(),
+          reply: async (text: string) => readOnlyReplies.push(text),
+        });
+      }
+      assert.equal(sentToPi.length, sendsBefore);
+      assert.match(readOnlyReplies[0] ?? "", /read-only/i);
     } finally {
       if (previousCache) (require_.cache as any)[discordJsPath] = previousCache;
       else delete (require_.cache as any)[discordJsPath];

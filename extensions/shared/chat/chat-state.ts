@@ -76,6 +76,9 @@ export interface PersistedGuildChannel {
   channelName: string;
   guildId: string;
   cwd?: string | null;
+  projectName?: string | null;
+  categoryId?: string | null;
+  categoryAutoCreated?: boolean;
   status: PersistedGuildChannelStatus;
   updatedAt: number;
 }
@@ -153,6 +156,9 @@ function coerceGuildChannel(raw: unknown, now: number): PersistedGuildChannel | 
       ? value.status
       : "active";
   const cwd = typeof value.cwd === "string" && value.cwd.trim() ? value.cwd.trim() : null;
+  const projectName = typeof value.projectName === "string" && value.projectName.trim() ? value.projectName.trim() : null;
+  const categoryId = typeof value.categoryId === "string" && value.categoryId.trim() ? value.categoryId.trim() : null;
+  const categoryAutoCreated = value.categoryAutoCreated === true ? true : undefined;
   const updatedAt = typeof value.updatedAt === "number" && Number.isFinite(value.updatedAt) && value.updatedAt > 0
     ? value.updatedAt
     : now;
@@ -161,6 +167,9 @@ function coerceGuildChannel(raw: unknown, now: number): PersistedGuildChannel | 
     channelName: channelName || "pi-session",
     guildId,
     cwd,
+    ...(projectName !== null ? { projectName } : {}),
+    ...(categoryId !== null ? { categoryId } : {}),
+    ...(categoryAutoCreated ? { categoryAutoCreated: true } : {}),
     status,
     updatedAt,
   };

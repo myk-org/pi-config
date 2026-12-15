@@ -113,7 +113,11 @@ import {
   type PiClient,
 } from "./pidash-session-state.ts";
 import { parseEnvFile, resolveDiscordConfig, type DiscordChannelCleanup } from "../extensions/pidash/discord-config.ts";
-import type { DiscordGuildStatusSnapshot, DiscordMappedSessionView } from "../extensions/pidash/discord-guild-channels.ts";
+import type {
+  DiscordGuildStatusSnapshot,
+  DiscordMappedSessionView,
+  DiscordMappedSubagentView,
+} from "../extensions/pidash/discord-guild-channels.ts";
 import { readState } from "../extensions/shared/chat/chat-state.ts";
 
 const log = createLogger("pidash-api");
@@ -377,8 +381,33 @@ function sanitizeDiscordSnapshot(raw: DiscordGuildStatusSnapshot): DiscordGuildS
           sessionId: String(entry.sessionId),
           channelId: String(entry.channelId),
           channelName: typeof entry.channelName === "string" ? entry.channelName : "pi-session",
+          projectName:
+            typeof entry.projectName === "string" && entry.projectName.trim() ? entry.projectName.trim() : null,
+          categoryId:
+            typeof entry.categoryId === "string" && entry.categoryId.trim() ? entry.categoryId.trim() : null,
           status:
             entry.status === "active" || entry.status === "archived" || entry.status === "kept"
+              ? entry.status
+              : "active",
+        }))
+    : [];
+  const mappedSubagents: DiscordMappedSubagentView[] = Array.isArray(raw.mappedSubagents)
+    ? raw.mappedSubagents
+        .filter(
+          (entry) =>
+            entry &&
+            typeof entry.sessionId === "string" &&
+            typeof entry.parentSessionId === "string" &&
+            typeof entry.parentChannelId === "string",
+        )
+        .map((entry) => ({
+          sessionId: String(entry.sessionId),
+          parentSessionId: String(entry.parentSessionId),
+          parentChannelId: String(entry.parentChannelId),
+          threadId: typeof entry.threadId === "string" && entry.threadId.trim() ? entry.threadId.trim() : null,
+          threadName: typeof entry.threadName === "string" ? entry.threadName : "subagent",
+          status:
+            entry.status === "active" || entry.status === "archived" || entry.status === "fallback"
               ? entry.status
               : "active",
         }))
@@ -393,6 +422,7 @@ function sanitizeDiscordSnapshot(raw: DiscordGuildStatusSnapshot): DiscordGuildS
       typeof raw.archiveCategoryId === "string" && raw.archiveCategoryId.trim() ? raw.archiveCategoryId.trim() : null,
     cleanupMode,
     mappedSessions,
+    mappedSubagents,
   };
 }
 
@@ -415,6 +445,7 @@ export function collectDiscord(
       archiveCategoryId: null,
       cleanupMode: snapshot.cleanupMode,
       mappedSessions: [],
+      mappedSubagents: [],
     };
   };
 
@@ -446,6 +477,7 @@ export function collectDiscord(
       archiveCategoryId: null,
       cleanupMode: "archive",
       mappedSessions: [],
+      mappedSubagents: [],
     };
   }
   const { config } = resolved;
@@ -458,6 +490,7 @@ export function collectDiscord(
       archiveCategoryId: null,
       cleanupMode: config.channelCleanup,
       mappedSessions: [],
+      mappedSubagents: [],
     };
   }
   const persisted = readState(config.stateFile, (deps.now ?? Date.now)());
@@ -467,9 +500,15 @@ export function collectDiscord(
       sessionId,
       channelId: entry.channelId,
       channelName: entry.channelName,
+      projectName: entry.projectName ?? null,
+      categoryId: entry.categoryId ?? null,
       status: entry.status,
     }))
-    .sort((a, b) => a.channelName.localeCompare(b.channelName) || a.sessionId.localeCompare(b.sessionId));
+    .sort((a, b) =>
+      (a.projectName ?? "").localeCompare(b.projectName ?? "") ||
+      a.channelName.localeCompare(b.channelName) ||
+      a.sessionId.localeCompare(b.sessionId),
+    );
 
   return redactIfRemote({
     enabled: true,
@@ -479,6 +518,7 @@ export function collectDiscord(
     archiveCategoryId: config.archiveCategoryId,
     cleanupMode: config.channelCleanup,
     mappedSessions,
+    mappedSubagents: [],
   });
 }
 

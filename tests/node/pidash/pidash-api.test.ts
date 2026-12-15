@@ -844,7 +844,9 @@ describe("pidash loopback /api/* surface", () => {
         guildChannels: {
           "10:/repo/pi-config": {
             channelId: "ch-10",
-            channelName: "pi-config",
+            channelName: "main",
+            projectName: "pi-config",
+            categoryId: "222222222222222222",
             guildId: "999999999999999999",
             cwd: "/repo/pi-config",
             status: "active",
@@ -871,10 +873,13 @@ describe("pidash loopback /api/* surface", () => {
         {
           sessionId: "10:/repo/pi-config",
           channelId: "ch-10",
-          channelName: "pi-config",
+          channelName: "main",
+          projectName: "pi-config",
+          categoryId: "222222222222222222",
           status: "active",
         },
       ],
+      mappedSubagents: [],
     });
   });
 
@@ -932,7 +937,26 @@ describe("pidash loopback /api/* surface", () => {
           activeCategoryId: "cat-private",
           archiveCategoryId: "arch-private",
           cleanupMode: "archive",
-          mappedSessions: [{ sessionId: "10:/secret/repo", channelId: "c-1", channelName: "secret-repo", status: "active" }],
+          mappedSessions: [
+            {
+              sessionId: "10:/secret/repo",
+              channelId: "c-1",
+              channelName: "main",
+              projectName: "secret-repo",
+              categoryId: "cat-private",
+              status: "active",
+            },
+          ],
+          mappedSubagents: [
+            {
+              sessionId: "sub-1",
+              parentSessionId: "10:/secret/repo",
+              parentChannelId: "c-1",
+              threadId: "th-1",
+              threadName: "worker · secret",
+              status: "active",
+            },
+          ],
         }),
       }),
     );
@@ -951,6 +975,7 @@ describe("pidash loopback /api/* surface", () => {
       archiveCategoryId: null,
       cleanupMode: "archive",
       mappedSessions: [],
+      mappedSubagents: [],
     });
   });
 
@@ -980,7 +1005,26 @@ describe("pidash loopback /api/* surface", () => {
           activeCategoryId: "cat-live",
           archiveCategoryId: "cat-arch",
           cleanupMode: "delete",
-          mappedSessions: [{ sessionId: "s-1", channelId: "c-1", channelName: "demo", status: "active" }],
+          mappedSessions: [
+            {
+              sessionId: "s-1",
+              channelId: "c-1",
+              channelName: "main",
+              projectName: "demo",
+              categoryId: "cat-live",
+              status: "active",
+            },
+          ],
+          mappedSubagents: [
+            {
+              sessionId: "sub-live",
+              parentSessionId: "s-1",
+              parentChannelId: "c-1",
+              threadId: "th-live",
+              threadName: "git-expert · Push",
+              status: "active",
+            },
+          ],
         }),
       }),
     );
@@ -988,5 +1032,7 @@ describe("pidash loopback /api/* surface", () => {
     assert.equal(live.guildId, "g-live");
     assert.equal(live.cleanupMode, "delete");
     assert.equal(live.mappedSessions.length, 1);
+    assert.equal(live.mappedSubagents.length, 1);
+    assert.equal(live.mappedSubagents[0]?.threadId, "th-live");
   });
 });

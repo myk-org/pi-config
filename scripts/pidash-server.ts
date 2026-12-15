@@ -144,6 +144,11 @@ function handlePiMessage(ws: any, parsed: any, getPiClient: () => any, setPiClie
         type: "session_connected",
         session: piClient.session,
       });
+    } else if (piClient.session.parentSessionId) {
+      emitPiEventHooks(piClient.session.sessionId, {
+        type: "subagent_connected",
+        session: piClient.session,
+      });
     }
     // replaying flag cleared when extension sends replay_complete
     return;
@@ -164,6 +169,9 @@ function handlePiMessage(ws: any, parsed: any, getPiClient: () => any, setPiClie
   }
 
   if (parsed.type === "update_info" && piClient) {
+    const prevBranch = piClient.session.branch;
+    const prevComsName = piClient.session.comsName;
+    const prevComsProject = piClient.session.comsProject;
     if (parsed.model !== undefined) {
       piClient.session.model = parsed.model;
       piClient.viewState.model = parsed.model;
@@ -203,6 +211,18 @@ function handlePiMessage(ws: any, parsed: any, getPiClient: () => any, setPiClie
     }
     updatePidashSession(piClient.session, parsed);
     broadcastSessionAware(buildSessionUpdatedBroadcast(piClient.session, parsed));
+    if (
+      piClient.session.active &&
+      piClient.session.subagentChild !== true &&
+      (piClient.session.branch !== prevBranch ||
+        piClient.session.comsName !== prevComsName ||
+        piClient.session.comsProject !== prevComsProject)
+    ) {
+      emitPiEventHooks(piClient.session.sessionId, {
+        type: "session_connected",
+        session: piClient.session,
+      });
+    }
     return;
   }
 
@@ -398,8 +418,20 @@ function handlePiMessage(ws: any, parsed: any, getPiClient: () => any, setPiClie
       log(`pending UI request dismissed: ${sid} id=${parsed.id}`);
     }
 
-    // Read-only subagent children never forward to Discord hooks or emit global browser notifications (#1610).
-    if (piClient.session.subagentChild !== true) {
+    // Read-only subagent children never forward interactive UI requests or emit global browser notifications (#1610).
+    // In guild Discord mode, forward only compact read-only progress frames under dedicated `subagent_event`.
+    if (piClient.session.subagentChild === true) {
+      if (
+        !piClient.replaying &&
+        (parsed.type === "tool_execution_start" ||
+          parsed.type === "tool_call" ||
+          parsed.type === "message_end" ||
+          parsed.type === "agent_end" ||
+          parsed.type === "agent_settled")
+      ) {
+        emitPiEventHooks(sid, { type: "subagent_event", session: piClient.session, event: parsed });
+      }
+    } else {
       // Forward to event hooks (Discord bot, etc.)
       emitPiEventHooks(sid, parsed);
 
@@ -496,6 +528,12 @@ const { piClients, browserClients, browserWatchMap, broadcastToBrowsers, sendToM
         type: "session_removed",
         sessionId: piClient.session.sessionId,
       });
+    } else if (wasCurrent && !isTopLevel) {
+      emitPiEventHooks(piClient.session.sessionId, {
+        type: "subagent_removed",
+        sessionId: piClient.session.sessionId,
+        session: piClient.session,
+      });
     }
   },
 
@@ -516,6 +554,12 @@ const { piClients, browserClients, browserWatchMap, broadcastToBrowsers, sendToM
       emitPiEventHooks(piClient.session.sessionId, {
         type: "session_removed",
         sessionId: piClient.session.sessionId,
+      });
+    } else if (wasCurrent && !isTopLevel) {
+      emitPiEventHooks(piClient.session.sessionId, {
+        type: "subagent_removed",
+        sessionId: piClient.session.sessionId,
+        session: piClient.session,
       });
     }
   },

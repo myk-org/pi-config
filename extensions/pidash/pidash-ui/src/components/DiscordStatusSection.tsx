@@ -10,7 +10,18 @@ export interface DiscordMappedSession {
   sessionId: string;
   channelId: string;
   channelName: string;
+  projectName?: string | null;
+  categoryId?: string | null;
   status: "active" | "archived" | "kept";
+}
+
+export interface DiscordMappedSubagent {
+  sessionId: string;
+  parentSessionId: string;
+  parentChannelId: string;
+  threadId: string | null;
+  threadName: string;
+  status: "active" | "archived" | "fallback";
 }
 
 export interface DiscordStatusData {
@@ -21,6 +32,7 @@ export interface DiscordStatusData {
   archiveCategoryId: string | null;
   cleanupMode: "archive" | "delete" | "keep";
   mappedSessions: DiscordMappedSession[];
+  mappedSubagents?: DiscordMappedSubagent[];
 }
 
 export function formatDiscordStatusCopyText(status: DiscordStatusData | null): string {
@@ -63,6 +75,7 @@ export function DiscordStatusSection() {
             ? raw.cleanupMode
             : "archive",
         mappedSessions: Array.isArray(raw.mappedSessions) ? raw.mappedSessions : [],
+        mappedSubagents: Array.isArray(raw.mappedSubagents) ? raw.mappedSubagents : [],
       });
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
@@ -78,6 +91,7 @@ export function DiscordStatusSection() {
   }, [fetchStatus]);
 
   const mappedSessions = Array.isArray(status?.mappedSessions) ? status.mappedSessions : [];
+  const mappedSubagents = Array.isArray(status?.mappedSubagents) ? status.mappedSubagents : [];
   const activeCount = mappedSessions.filter((s) => s.status === "active").length;
   const totalMapped = mappedSessions.length;
   const badgeLabel = !status
@@ -207,11 +221,31 @@ export function DiscordStatusSection() {
                           </span>
                         </div>
                         <div className="font-mono text-[9px] text-muted-foreground">
+                          project: {entry.projectName ?? "none"}
+                        </div>
+                        <div className="font-mono text-[9px] text-muted-foreground">
+                          category: {entry.categoryId ?? "none"}
+                        </div>
+                        <div className="font-mono text-[9px] text-muted-foreground">
                           channel: {entry.channelId}
                         </div>
                         <div className="font-mono text-[9px] text-muted-foreground">
                           session: {entry.sessionId}
                         </div>
+                        {mappedSubagents
+                          .filter((sub) => sub.parentSessionId === entry.sessionId)
+                          .map((sub) => (
+                            <div
+                              key={sub.sessionId}
+                              className="mt-1 pl-2 border-l border-border text-[9px] font-mono text-muted-foreground space-y-0.5 break-all whitespace-pre-wrap"
+                            >
+                              <div className="text-foreground">
+                                ⚡ {sub.threadName} ({sub.status})
+                              </div>
+                              <div>thread: {sub.threadId ?? "parent-channel-fallback"}</div>
+                              <div>subagent: {sub.sessionId}</div>
+                            </div>
+                          ))}
                       </div>
                     ))}
                   </div>

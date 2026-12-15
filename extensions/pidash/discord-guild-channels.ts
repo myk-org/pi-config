@@ -1,10 +1,13 @@
 /**
  * Dedicated Discord server channel-per-session planner & lifecycle manager.
  *
- * Pure helpers + narrow transport port so channel naming, deterministic collision
- * disambiguation, topic encoding/parsing, private permission overwrites, the
- * 50-channels-per-category cap, per-session creation locking, and the reconnect
- * grace timer are 100% unit-testable without a live Discord connection.
+ * Groups active top-level sessions under collapsible per-project Discord categories
+ * (mirroring PiDash's sidebar) unless an explicit `DISCORD_CATEGORY_ID` override is
+ * configured, names channels cleanly from peer `cname` / worktree / git branch
+ * (never prompt text or sandbox `#workspace`), encodes `pi-session:<id> | cwd:<cwd>`
+ * topics for restart rediscovery, enforces private permission overwrites, respects
+ * Discord's 50-channels-per-category and 2-renames-per-10m limits, cleans up empty
+ * auto-created project categories, and applies a reconnect grace timer for `/reload`.
  */
 
 import { createHash } from "node:crypto";
@@ -18,6 +21,8 @@ const defaultLog = createLogger("pidash-discord-guild");
 export const DISCORD_CHANNEL_NAME_LIMIT = 100;
 export const DISCORD_TOPIC_LIMIT = 1024;
 export const DISCORD_CATEGORY_CHANNEL_LIMIT = 50;
+export const DISCORD_RENAME_WINDOW_MS = 10 * 60 * 1000;
+export const DISCORD_RENAME_MAX_PER_WINDOW = 2;
 export const DEFAULT_ACTIVE_CATEGORY_NAME = "Pi Sessions";
 export const DEFAULT_ARCHIVE_CATEGORY_NAME = "Pi Archive";
 export const DEFAULT_RECONNECT_GRACE_MS = 15_000;
@@ -48,15 +53,41 @@ export interface GuildChannelRecord {
 
 export interface GuildSessionDescriptor {
   sessionId: string;
+  /** Retained for caller compatibility only — NEVER used as a Discord channel name. */
   name?: string | null;
   cwd?: string | null;
+  projectRoot?: string | null;
+  projectSlug?: string | null;
+  comsProject?: string | null;
+  comsName?: string | null;
+  supervisedPeer?: boolean;
+  containerName?: string | null;
+  gitBranch?: string | null;
   subagentChild?: boolean;
+}
+
+export interface GuildSubagentDescriptor {
+  sessionId: string;
+  parentSessionId?: string | null;
+  subagentAgent?: string | null;
+  subagentName?: string | null;
+}
+
+export interface DiscordMappedSubagentView {
+  sessionId: string;
+  parentSessionId: string;
+  parentChannelId: string;
+  threadId: string | null;
+  threadName: string;
+  status: "active" | "archived" | "fallback";
 }
 
 export interface DiscordMappedSessionView {
   sessionId: string;
   channelId: string;
   channelName: string;
+  projectName: string | null;
+  categoryId: string | null;
   status: PersistedGuildChannelStatus;
 }
 
@@ -68,9 +99,165 @@ export interface DiscordGuildStatusSnapshot {
   archiveCategoryId: string | null;
   cleanupMode: DiscordChannelCleanup;
   mappedSessions: DiscordMappedSessionView[];
+  mappedSubagents: DiscordMappedSubagentView[];
 }
 
 // ── Pure helpers ─────────────────────────────────────────────────────────────
+
+const SANDBOX_WORKSPACE_RE = /(?:^|[/\\])sandboxes[/\\]([^/\\]+)[/\\]workspace(?:[/\\].*)?$/i;
+const WORKTREE_SEGMENT_RE = /(?:^|[/\\])\.worktrees[/\\]([^/\\]+)/;
+
+function normalizePosixPath(raw: string | null | undefined): string {
+  return String(raw ?? "").trim().replace(/\\/g, "/").replace(/\/+$/, "");
+}
+
+function stripWorktreeSuffix(posixPath: string): string {
+  const idx = posixPath.indexOf("/.worktrees/");
+  return idx > 0 ? posixPath.slice(0, idx) : posixPath;
+}
+
+function lastSlugSegment(slug: string | null | undefined): string {
+  const trimmed = String(slug ?? "").trim();
+  if (!trimmed) return "";
+  const parts = trimmed.split("__").map((p) => p.trim()).filter(Boolean);
+  return parts.length > 0 ? parts[parts.length - 1]! : "";
+}
+
+function sanitizeCategoryName(raw: string): string {
+  const cleaned = raw.replace(/[\r\n\t]+/g, " ").replace(/\s+/g, " ").trim().slice(0, DISCORD_CHANNEL_NAME_LIMIT);
+  return cleaned || DEFAULT_ACTIVE_CATEGORY_NAME;
+}
+
+/**
+ * Derive a clean peer `cname` from a Podman container name (`pi-peer-<project>-<cname>`)
+ * when `comsName` is absent. Never returns `"workspace"`.
+ */
+function extractPeerNameFromContainer(
+  containerName: string | null | undefined,
+  projectSlug?: string | null,
+): string {
+  const raw = String(containerName ?? "").trim();
+  if (!raw || !raw.startsWith("pi-peer-")) return "";
+  const withoutPrefix = raw.slice("pi-peer-".length);
+  const slug = String(projectSlug ?? "").trim();
+  if (slug && withoutPrefix.startsWith(`${slug}-`)) {
+    const rest = withoutPrefix.slice(slug.length + 1).trim();
+    if (rest && rest.toLowerCase() !== "workspace") return rest;
+  }
+  // Fallback when project slug was truncated or omitted in container name (`pi-peer-<slug>-<cname>-<8hex>`).
+  const withoutHash = withoutPrefix.replace(/-[0-9a-f]{8}$/i, "");
+  const lastDouble = withoutHash.lastIndexOf("__");
+  if (lastDouble >= 0) {
+    const afterSlug = withoutHash.slice(lastDouble + 2);
+    const dash = afterSlug.indexOf("-");
+    if (dash > 0) {
+      const candidate = afterSlug.slice(dash + 1).trim();
+      if (candidate && candidate.toLowerCase() !== "workspace") return candidate;
+    }
+  }
+  return "";
+}
+
+/**
+ * Derive the PiDash-aligned project name for a session (used as the collapsible
+ * Discord category name when `DISCORD_CATEGORY_ID` is unset):
+ *   1. `projectRoot` basename (ignoring synthetic sandbox `/workspace` roots)
+ *   2. `projectSlug` or `comsProject` last `__` segment
+ *   3. `cwd` (stripping `/.worktrees/...` and ignoring Podman `/sandboxes/.../workspace`)
+ *   4. Fallback `"Pi Sessions"`
+ */
+export function deriveProjectName(session: GuildSessionDescriptor): string {
+  const normRoot = normalizePosixPath(session.projectRoot);
+  if (normRoot && !SANDBOX_WORKSPACE_RE.test(normRoot)) {
+    const base = path.posix.basename(stripWorktreeSuffix(normRoot));
+    if (base && base !== "/" && base !== "." && base.toLowerCase() !== "workspace") {
+      return sanitizeCategoryName(base);
+    }
+  }
+
+  for (const slug of [session.projectSlug, session.comsProject]) {
+    const segment = lastSlugSegment(slug);
+    if (segment && segment.toLowerCase() !== "workspace") {
+      return sanitizeCategoryName(segment);
+    }
+  }
+
+  const normCwd = normalizePosixPath(session.cwd);
+  if (normCwd && !SANDBOX_WORKSPACE_RE.test(normCwd)) {
+    const base = path.posix.basename(stripWorktreeSuffix(normCwd));
+    if (base && base !== "/" && base !== "." && base.toLowerCase() !== "workspace") {
+      return sanitizeCategoryName(base);
+    }
+  }
+
+  return DEFAULT_ACTIVE_CATEGORY_NAME;
+}
+
+/**
+ * Derive a clean Discord session channel base name inside its project category.
+ * NEVER uses `session.name` (first user prompt) and NEVER returns `"workspace"`.
+ *
+ * Priority:
+ *   1. Supervised COMS peer / peer `cname` (`comsName` when supervised or distinct from `projectName`,
+ *      or extracted from `containerName` / Podman sandbox name)
+ *   2. Worktree directory name under `.worktrees/<wt>`
+ *   3. `gitBranch` (e.g. `main`, `feat/foo`)
+ *   4. Fallback `"main"` (or `"session"` if unavailable)
+ */
+export function deriveSessionChannelBaseName(
+  session: GuildSessionDescriptor,
+  projectName?: string | null,
+): string {
+  const project = (projectName ?? deriveProjectName(session)).trim();
+  const comsName = String(session.comsName ?? "").trim();
+  const isDistinctComsName =
+    Boolean(comsName) &&
+    comsName.toLowerCase() !== "workspace" &&
+    (session.supervisedPeer === true || comsName.toLowerCase() !== project.toLowerCase());
+  if (isDistinctComsName) {
+    return sanitizeChannelSlug(comsName, "session");
+  }
+
+  if (session.supervisedPeer === true) {
+    const fromContainer = extractPeerNameFromContainer(
+      session.containerName,
+      session.comsProject ?? session.projectSlug,
+    );
+    if (fromContainer) return sanitizeChannelSlug(fromContainer, "peer");
+    const normCwd = normalizePosixPath(session.cwd);
+    const sandboxMatch = normCwd.match(SANDBOX_WORKSPACE_RE);
+    if (sandboxMatch) {
+      const fromSandbox = extractPeerNameFromContainer(
+        sandboxMatch[1],
+        session.comsProject ?? session.projectSlug,
+      );
+      if (fromSandbox) return sanitizeChannelSlug(fromSandbox, "peer");
+    }
+  }
+
+  const normCwd = normalizePosixPath(session.cwd);
+  const worktreeMatch = normCwd.match(WORKTREE_SEGMENT_RE);
+  if (worktreeMatch && worktreeMatch[1] && worktreeMatch[1].toLowerCase() !== "workspace") {
+    return sanitizeChannelSlug(worktreeMatch[1], "worktree");
+  }
+
+  const branch = String(session.gitBranch ?? "").trim();
+  if (branch && branch.toLowerCase() !== "workspace") {
+    return sanitizeChannelSlug(branch, "main");
+  }
+
+  return "main";
+}
+
+/** Format a compact Discord Public Thread name for a nested read-only subagent (`<agent> · <name>`, max 100 chars). */
+export function formatSubagentThreadName(subagent: Pick<GuildSubagentDescriptor, "subagentAgent" | "subagentName">): string {
+  const agent = String(subagent.subagentAgent ?? "").replace(/[\r\n\t]+/g, " ").replace(/\s+/g, " ").trim() || "subagent";
+  const display = String(subagent.subagentName ?? "").replace(/[\r\n\t]+/g, " ").replace(/\s+/g, " ").trim();
+  const combined = display && display.toLowerCase() !== agent.toLowerCase()
+    ? `${agent} · ${display}`
+    : agent;
+  return combined.slice(0, DISCORD_CHANNEL_NAME_LIMIT).trim() || "subagent";
+}
 
 /** Sanitize any session/repo name into a valid Discord text-channel slug (`[a-z0-9-]`, max 100). */
 export function sanitizeChannelSlug(raw: string | null | undefined, fallback = DEFAULT_CHANNEL_FALLBACK): string {
@@ -217,7 +404,6 @@ function compareOldestFirst(a: GuildChannelRecord, b: GuildChannelRecord): numbe
   const ta = typeof a.createdTimestamp === "number" && Number.isFinite(a.createdTimestamp) ? a.createdTimestamp : 0;
   const tb = typeof b.createdTimestamp === "number" && Number.isFinite(b.createdTimestamp) ? b.createdTimestamp : 0;
   if (ta !== tb) return ta - tb;
-  // Discord snowflake IDs are chronologically ordered; compare numerically when numeric.
   if (/^\d+$/.test(a.id) && /^\d+$/.test(b.id)) {
     const diff = BigInt(a.id) - BigInt(b.id);
     if (diff !== 0n) return diff < 0n ? -1 : 1;
@@ -258,21 +444,11 @@ export function planArchivePrune(
   };
 }
 
-function deriveBaseName(session: GuildSessionDescriptor): string {
-  const explicit = typeof session.name === "string" ? session.name.trim() : "";
-  if (explicit) return explicit;
-  const cwd = typeof session.cwd === "string" ? session.cwd.trim() : "";
-  if (cwd) {
-    const base = path.basename(cwd.replace(/[/\\]+$/, ""));
-    if (base) return base;
-  }
-  return DEFAULT_CHANNEL_FALLBACK;
-}
-
 // ── Stateful lifecycle manager behind a narrow transport port ────────────────
 
 export interface GuildChannelPort {
   guildId: string;
+  /** Explicit single active category override (`DISCORD_CATEGORY_ID`); null enables per-project categories. */
   activeCategoryId?: string | null;
   archiveCategoryId?: string | null;
   cleanupMode: DiscordChannelCleanup;
@@ -289,10 +465,21 @@ export interface GuildChannelPort {
     reason: string;
   }) => Promise<GuildChannelRecord>;
   moveChannelToCategory: (channelId: string, parentId: string | null, reason: string) => Promise<void>;
+  /** Rename a channel (guarded by Discord's 2-renames-per-10-min rate limit). */
+  renameChannel?: (channelId: string, name: string, reason: string) => Promise<void>;
   /** Re-apply private permission overwrites on a reused session channel. */
   applyChannelOverwrites?: (channelId: string, overwrites: PermissionOverwriteSpec[], reason: string) => Promise<void>;
   setChannelTopic?: (channelId: string, topic: string) => Promise<void>;
   deleteChannel: (channelId: string, reason: string) => Promise<void>;
+  /** Create a Discord Public Thread under a parent session channel (for read-only live subagents). */
+  createPublicThread?: (
+    parentChannelId: string,
+    opts: { starterMessage: string; threadName: string; reason: string },
+  ) => Promise<{ threadId: string }>;
+  /** Send a compact text line to a thread or parent channel (for read-only subagent progress/fallback). */
+  sendChannelMessage?: (channelId: string, text: string) => Promise<void>;
+  /** Archive a completed subagent thread so it folds neatly out of the sidebar. */
+  archiveThread?: (threadId: string, reason: string) => Promise<void>;
   isSessionLive: (sessionId: string) => boolean;
   initialMappings?: Record<string, PersistedGuildChannel>;
   onMappingsChanged?: (mappings: Record<string, PersistedGuildChannel>) => void;
@@ -314,7 +501,14 @@ export interface CleanupArchivedResult {
 export interface GuildChannelManager {
   readonly guildId: string;
   ensureSessionChannel(session: GuildSessionDescriptor): Promise<PersistedGuildChannel | null>;
-  reconcileActiveSessions(sessions: ReadonlyArray<GuildSessionDescriptor>): Promise<void>;
+  ensureSubagentThread(subagent: GuildSubagentDescriptor): Promise<DiscordMappedSubagentView | null>;
+  forwardSubagentProgress(sessionId: string, line: string): Promise<void>;
+  onSubagentRemoved(sessionId: string, summary?: string | null): Promise<void>;
+  isSubagentThread(channelId: string): boolean;
+  reconcileActiveSessions(
+    sessions: ReadonlyArray<GuildSessionDescriptor>,
+    subagents?: ReadonlyArray<GuildSubagentDescriptor>,
+  ): Promise<void>;
   onSessionDisconnected(sessionId: string): void;
   cleanupArchived(): Promise<CleanupArchivedResult>;
   sessionIdForChannel(channelId: string): string | null;
@@ -337,18 +531,33 @@ export function createGuildChannelManager(port: GuildChannelPort): GuildChannelM
   });
   const cancelTimer = port.clearTimer ?? ((handle) => clearTimeout(handle));
 
-  let resolvedActiveCategoryId: string | null = port.activeCategoryId ?? null;
+  const explicitCategoryId: string | null = port.activeCategoryId ?? null;
+  let resolvedActiveCategoryId: string | null = explicitCategoryId;
   let resolvedArchiveCategoryId: string | null = port.archiveCategoryId ?? null;
   let disposed = false;
 
   const mappings = new Map<string, PersistedGuildChannel>();
   const channelToSession = new Map<string, string>();
+  const subagentsMap = new Map<string, DiscordMappedSubagentView>();
+  const subagentThreadIds = new Map<string, string>();
+  const subagentInFlight = new Map<string, Promise<DiscordMappedSubagentView | null>>();
+  let threadPermissionDenied = false;
+  const autoCreatedCategoryIds = new Set<string>();
+  const renameHistory = new Map<string, number[]>();
   const inFlight = new Map<string, Promise<PersistedGuildChannel | null>>();
-  const categoryInFlight = new Map<"active" | "archive", Promise<string | null>>();
   const graceTimers = new Map<string, ReturnType<typeof setTimeout>>();
   const sessionGen = new Map<string, number>();
   const disconnectedWhileInFlight = new Set<string>();
   let guildOpQueue: Promise<unknown> = Promise.resolve();
+
+  for (const [sessionId, entry] of Object.entries(port.initialMappings ?? {})) {
+    if (entry.guildId !== port.guildId) continue;
+    mappings.set(sessionId, { ...entry });
+    channelToSession.set(entry.channelId, sessionId);
+    if (entry.categoryAutoCreated && entry.categoryId) {
+      autoCreatedCategoryIds.add(entry.categoryId);
+    }
+  }
 
   function enqueueGuildOp<T>(fn: () => Promise<T>): Promise<T> {
     const next = guildOpQueue.then(fn, fn);
@@ -360,12 +569,6 @@ export function createGuildChannelManager(port: GuildChannelPort): GuildChannelM
     const next = (sessionGen.get(sessionId) ?? 0) + 1;
     sessionGen.set(sessionId, next);
     return next;
-  }
-
-  for (const [sessionId, entry] of Object.entries(port.initialMappings ?? {})) {
-    if (entry.guildId !== port.guildId) continue;
-    mappings.set(sessionId, { ...entry });
-    channelToSession.set(entry.channelId, sessionId);
   }
 
   function snapshotMappings(): Record<string, PersistedGuildChannel> {
@@ -408,60 +611,157 @@ export function createGuildChannelManager(port: GuildChannelPort): GuildChannelM
     }
   }
 
-  async function ensureCategory(
-    kind: "active" | "archive",
+  function canRenameChannel(channelId: string): boolean {
+    const currentNow = now();
+    const recent = (renameHistory.get(channelId) ?? []).filter((ts) => currentNow - ts < DISCORD_RENAME_WINDOW_MS);
+    if (recent.length > 0) renameHistory.set(channelId, recent);
+    else renameHistory.delete(channelId);
+    return recent.length < DISCORD_RENAME_MAX_PER_WINDOW;
+  }
+
+  function recordRename(channelId: string): void {
+    const currentNow = now();
+    const recent = (renameHistory.get(channelId) ?? []).filter((ts) => currentNow - ts < DISCORD_RENAME_WINDOW_MS);
+    recent.push(currentNow);
+    renameHistory.set(channelId, recent);
+  }
+
+  async function ensureArchiveCategory(channels: GuildChannelRecord[]): Promise<string | null> {
+    for (const candidateId of [port.archiveCategoryId ?? null, resolvedArchiveCategoryId]) {
+      if (!candidateId) continue;
+      const found = channels.find((ch) => ch.id === candidateId && ch.type === "category");
+      if (found) {
+        resolvedArchiveCategoryId = found.id;
+        return found.id;
+      }
+    }
+    if (port.archiveCategoryId) {
+      log.warn("configured discord archive category not found; reusing or creating default category", {
+        configuredId: port.archiveCategoryId,
+        defaultName: DEFAULT_ARCHIVE_CATEGORY_NAME,
+      });
+    }
+    const byName = channels.find(
+      (ch) => ch.type === "category" && ch.name.toLowerCase() === DEFAULT_ARCHIVE_CATEGORY_NAME.toLowerCase(),
+    );
+    if (byName) {
+      resolvedArchiveCategoryId = byName.id;
+      return byName.id;
+    }
+    try {
+      const created = await port.createCategory(DEFAULT_ARCHIVE_CATEGORY_NAME, "pi-config archive sessions category");
+      channels.push(created);
+      resolvedArchiveCategoryId = created.id;
+      log.info("created discord archive category", { id: created.id, name: created.name });
+      return created.id;
+    } catch (error) {
+      log.warn("failed to create discord archive category", { error: String(error) });
+      return null;
+    }
+  }
+
+  /**
+   * Resolve the target active category for a session:
+   * - When `DISCORD_CATEGORY_ID` is explicitly set, always reuse that single override category
+   *   (falling back to `Pi Sessions` only if the configured ID does not exist).
+   * - Otherwise create/reuse one collapsible Discord category per project (`projectName`).
+   */
+  async function ensureTargetCategory(
+    projectName: string,
     channels: GuildChannelRecord[],
-  ): Promise<string | null> {
-    const pending = categoryInFlight.get(kind);
-    if (pending) return pending;
-
-    const work = (async (): Promise<string | null> => {
-      const configuredId = kind === "active" ? port.activeCategoryId ?? null : port.archiveCategoryId ?? null;
-      const currentId = kind === "active" ? resolvedActiveCategoryId : resolvedArchiveCategoryId;
-      const defaultName = kind === "active" ? DEFAULT_ACTIVE_CATEGORY_NAME : DEFAULT_ARCHIVE_CATEGORY_NAME;
-
-      for (const candidateId of [configuredId, currentId]) {
-        if (!candidateId) continue;
-        const found = channels.find((ch) => ch.id === candidateId && ch.type === "category");
-        if (found) {
-          if (kind === "active") resolvedActiveCategoryId = found.id;
-          else resolvedArchiveCategoryId = found.id;
-          return found.id;
-        }
+  ): Promise<{ categoryId: string | null; autoCreated: boolean }> {
+    if (explicitCategoryId) {
+      const found = channels.find((ch) => ch.id === explicitCategoryId && ch.type === "category");
+      if (found) {
+        resolvedActiveCategoryId = found.id;
+        return { categoryId: found.id, autoCreated: false };
       }
+      log.warn("configured DISCORD_CATEGORY_ID not found; falling back to per-project category", {
+        configuredId: explicitCategoryId,
+        projectName,
+      });
+    }
 
-      if (configuredId) {
-        log.warn("configured discord category not found; reusing or creating default category", {
-          kind,
-          configuredId,
-          defaultName,
-        });
+    const archiveId = resolvedArchiveCategoryId;
+    const categoryName = sanitizeCategoryName(projectName);
+    const existing = channels.find(
+      (ch) =>
+        ch.type === "category" &&
+        ch.id !== archiveId &&
+        ch.name.toLowerCase() === categoryName.toLowerCase() &&
+        ch.name.toLowerCase() !== DEFAULT_ARCHIVE_CATEGORY_NAME.toLowerCase(),
+    );
+    if (existing) {
+      return { categoryId: existing.id, autoCreated: autoCreatedCategoryIds.has(existing.id) };
+    }
+
+    try {
+      const created = await port.createCategory(categoryName, `pi-config project category: ${categoryName}`);
+      channels.push(created);
+      autoCreatedCategoryIds.add(created.id);
+      log.info("created discord project category", { id: created.id, name: created.name });
+      return { categoryId: created.id, autoCreated: true };
+    } catch (error) {
+      log.warn("failed to create discord project category", { projectName: categoryName, error: String(error) });
+      return { categoryId: null, autoCreated: false };
+    }
+  }
+
+  /** Delete an auto-created project category (or legacy empty `Pi Sessions`) once it has zero channels left. */
+  async function cleanupEmptyProjectCategory(
+    categoryId: string | null | undefined,
+    channels: GuildChannelRecord[],
+    allowLegacyFlatCategory = false,
+  ): Promise<void> {
+    if (!categoryId) return;
+    if (explicitCategoryId && categoryId === explicitCategoryId) return;
+    if (resolvedArchiveCategoryId && categoryId === resolvedArchiveCategoryId) return;
+    if (port.archiveCategoryId && categoryId === port.archiveCategoryId) return;
+
+    const category = channels.find((ch) => ch.id === categoryId && ch.type === "category");
+    if (!category) {
+      autoCreatedCategoryIds.delete(categoryId);
+      return;
+    }
+    if (category.name.toLowerCase() === DEFAULT_ARCHIVE_CATEGORY_NAME.toLowerCase()) return;
+
+    const isLegacyFlat =
+      allowLegacyFlatCategory &&
+      !explicitCategoryId &&
+      category.name.toLowerCase() === DEFAULT_ACTIVE_CATEGORY_NAME.toLowerCase();
+    if (!autoCreatedCategoryIds.has(categoryId) && !isLegacyFlat) return;
+
+    const remaining = channels.filter((ch) => ch.parentId === categoryId);
+    if (remaining.length > 0) return;
+
+    try {
+      await port.deleteChannel(categoryId, `pi empty project category cleanup: ${category.name}`);
+      autoCreatedCategoryIds.delete(categoryId);
+      const idx = channels.findIndex((ch) => ch.id === categoryId);
+      if (idx >= 0) channels.splice(idx, 1);
+      log.info("deleted empty auto-created discord project category", {
+        categoryId,
+        categoryName: category.name,
+      });
+    } catch (error) {
+      log.warn("failed to delete empty project category", {
+        categoryId,
+        categoryName: category.name,
+        error: String(error),
+      });
+    }
+  }
+
+  function computeDesiredBaseName(session: GuildSessionDescriptor, projectName: string): string {
+    const base = deriveSessionChannelBaseName(session, projectName);
+    // In flat single-category override mode, prefix generic branch names with the project name so channels stay distinct.
+    if (explicitCategoryId && (base === "main" || base === "master" || base === "session")) {
+      const projSlug = sanitizeChannelSlug(projectName, "");
+      if (projSlug && projSlug !== "pi-sessions") {
+        return sanitizeChannelSlug(`${projSlug}-${base}`, base);
       }
-
-      const byName = channels.find(
-        (ch) => ch.type === "category" && ch.name.toLowerCase() === defaultName.toLowerCase(),
-      );
-      if (byName) {
-        if (kind === "active") resolvedActiveCategoryId = byName.id;
-        else resolvedArchiveCategoryId = byName.id;
-        return byName.id;
-      }
-
-      try {
-        const created = await port.createCategory(defaultName, `pi-config ${kind} sessions category`);
-        channels.push(created);
-        if (kind === "active") resolvedActiveCategoryId = created.id;
-        else resolvedArchiveCategoryId = created.id;
-        log.info("created discord category", { kind, id: created.id, name: created.name });
-        return created.id;
-      } catch (error) {
-        log.warn("failed to create discord category", { kind, name: defaultName, error: String(error) });
-        return null;
-      }
-    })().finally(() => categoryInFlight.delete(kind));
-
-    categoryInFlight.set(kind, work);
-    return work;
+    }
+    return base;
   }
 
   async function ensureSessionChannel(session: GuildSessionDescriptor): Promise<PersistedGuildChannel | null> {
@@ -490,7 +790,9 @@ export function createGuildChannelManager(port: GuildChannelPort): GuildChannelM
         return null;
       }
 
-      const activeCategoryId = await ensureCategory("active", channels);
+      const projectName = deriveProjectName(session);
+      const { categoryId: projectCategoryId, autoCreated: categoryAutoCreated } =
+        await ensureTargetCategory(projectName, channels);
       const expectedTopic = encodeSessionTopic(sessionId, session.cwd ?? null);
       const overwrites = buildPrivateChannelOverwrites({
         guildId: port.guildId,
@@ -515,6 +817,8 @@ export function createGuildChannelManager(port: GuildChannelPort): GuildChannelM
         }
       }
 
+      const desiredBaseName = computeDesiredBaseName(session, projectName);
+
       if (existing) {
         // Re-apply private overwrites before binding so a previously public or drifted channel cannot expose the session.
         if (overwrites.length > 0 && port.applyChannelOverwrites) {
@@ -536,28 +840,34 @@ export function createGuildChannelManager(port: GuildChannelPort): GuildChannelM
             }
           }
         }
-        // Move back to the active category if it was archived or elsewhere (respecting the 50-channel cap).
-        if (activeCategoryId && existing.parentId !== activeCategoryId) {
-          const activeCount = channels.filter((ch) => ch.parentId === activeCategoryId).length;
-          if (activeCount >= maxPerCategory) {
-            log.warn("active category at channel limit; leaving reconnected channel in current parent", {
+
+        const previousParentId = existing.parentId;
+        // Re-home to its project category if it was archived or in an old flat category (respecting the 50-channel cap).
+        if (projectCategoryId && existing.parentId !== projectCategoryId) {
+          const categoryCount = channels.filter((ch) => ch.parentId === projectCategoryId).length;
+          if (categoryCount >= maxPerCategory) {
+            log.warn("project category at channel limit; leaving reconnected channel in current parent", {
               sessionId,
               channelId: existing.id,
-              categoryId: activeCategoryId,
-              count: activeCount,
+              categoryId: projectCategoryId,
+              count: categoryCount,
               limit: maxPerCategory,
             });
           } else {
             try {
-              await port.moveChannelToCategory(existing.id, activeCategoryId, `pi session reconnected ${sessionId}`);
-              existing.parentId = activeCategoryId;
-              log.info("moved reconnected session channel to active category", {
+              await port.moveChannelToCategory(existing.id, projectCategoryId, `pi session re-homed to ${projectName}`);
+              existing.parentId = projectCategoryId;
+              log.info("moved session channel to project category", {
                 sessionId,
                 channelId: existing.id,
-                categoryId: activeCategoryId,
+                projectName,
+                categoryId: projectCategoryId,
               });
+              if (previousParentId && previousParentId !== projectCategoryId) {
+                await cleanupEmptyProjectCategory(previousParentId, channels, true);
+              }
             } catch (error) {
-              log.warn("failed to move reconnected channel to active category", {
+              log.warn("failed to move session channel to project category", {
                 sessionId,
                 channelId: existing.id,
                 error: String(error),
@@ -565,16 +875,57 @@ export function createGuildChannelManager(port: GuildChannelPort): GuildChannelM
             }
           }
         }
+
+        // Rename stale/bad channel names cleanly within Discord's 2-renames-per-10m rate limit.
+        const takenInCategory = channels
+          .filter((ch) => ch.type === "text" && ch.id !== existing!.id && ch.parentId === existing!.parentId)
+          .map((ch) => ch.name);
+        const desiredName = disambiguateChannelName(desiredBaseName, sessionId, takenInCategory);
+        if (existing.name !== desiredName && port.renameChannel) {
+          if (canRenameChannel(existing.id)) {
+            try {
+              await port.renameChannel(existing.id, desiredName, `pi session clean name for ${projectName}`);
+              recordRename(existing.id);
+              existing.name = desiredName;
+              log.info("renamed session channel to clean slug", {
+                sessionId,
+                channelId: existing.id,
+                channelName: desiredName,
+                projectName,
+              });
+            } catch (error) {
+              log.warn("failed to rename session channel", {
+                sessionId,
+                channelId: existing.id,
+                desiredName,
+                error: String(error),
+              });
+            }
+          } else {
+            log.debug("skipped channel rename to respect Discord 2-per-10m rate limit", {
+              sessionId,
+              channelId: existing.id,
+              currentName: existing.name,
+              desiredName,
+            });
+          }
+        }
+
         if (existing.topic !== expectedTopic && port.setChannelTopic) {
           await port.setChannelTopic(existing.id, expectedTopic).catch((error: unknown) => {
             log.warn("failed to refresh channel topic", { sessionId, channelId: existing!.id, error: String(error) });
           });
         }
+
+        const effectiveCategoryId = existing.parentId ?? null;
         const updated: PersistedGuildChannel = {
           channelId: existing.id,
           channelName: existing.name,
           guildId: port.guildId,
           cwd: session.cwd ?? null,
+          projectName,
+          categoryId: effectiveCategoryId,
+          ...(effectiveCategoryId && autoCreatedCategoryIds.has(effectiveCategoryId) ? { categoryAutoCreated: true } : {}),
           status: "active",
           updatedAt: now(),
         };
@@ -583,31 +934,32 @@ export function createGuildChannelManager(port: GuildChannelPort): GuildChannelM
           sessionId,
           channelId: existing.id,
           channelName: existing.name,
+          projectName,
         });
         return updated;
       }
 
-      // Check active category 50-channel cap before creating.
-      let targetParentId = activeCategoryId;
+      // Check project category 50-channel cap before creating.
+      let targetParentId = projectCategoryId;
       if (targetParentId) {
-        const activeCount = channels.filter((ch) => ch.parentId === targetParentId).length;
-        if (activeCount >= maxPerCategory) {
-          log.warn("active category reached channel limit; creating uncategorized channel", {
+        const categoryCount = channels.filter((ch) => ch.parentId === targetParentId).length;
+        if (categoryCount >= maxPerCategory) {
+          log.warn("project category reached channel limit; creating uncategorized channel", {
             sessionId,
+            projectName,
             categoryId: targetParentId,
-            count: activeCount,
+            count: categoryCount,
             limit: maxPerCategory,
           });
           targetParentId = null;
         }
       }
 
-      // Disambiguate against non-archived text channels in the guild.
-      const archiveId = resolvedArchiveCategoryId;
+      // Disambiguate collisions within the same target category.
       const takenNames = channels
-        .filter((ch) => ch.type === "text" && (!archiveId || ch.parentId !== archiveId))
+        .filter((ch) => ch.type === "text" && ch.parentId === targetParentId)
         .map((ch) => ch.name);
-      const channelName = disambiguateChannelName(deriveBaseName(session), sessionId, takenNames);
+      const channelName = disambiguateChannelName(desiredBaseName, sessionId, takenNames);
 
       let created: GuildChannelRecord;
       try {
@@ -655,6 +1007,9 @@ export function createGuildChannelManager(port: GuildChannelPort): GuildChannelM
         channelName: created.name,
         guildId: port.guildId,
         cwd: session.cwd ?? null,
+        projectName,
+        categoryId: targetParentId,
+        ...(targetParentId && categoryAutoCreated ? { categoryAutoCreated: true } : {}),
         status: "active",
         updatedAt: now(),
       };
@@ -663,6 +1018,7 @@ export function createGuildChannelManager(port: GuildChannelPort): GuildChannelM
         sessionId,
         channelId: created.id,
         channelName: created.name,
+        projectName,
         parentId: targetParentId,
         privateOverwrites: overwrites.length > 0,
       });
@@ -695,6 +1051,7 @@ export function createGuildChannelManager(port: GuildChannelPort): GuildChannelM
       }
 
       if (port.cleanupMode === "delete") {
+        const previousCategoryId = current.categoryId ?? null;
         try {
           await port.deleteChannel(current.channelId, `pi session ended ${sessionId}`);
           log.info("deleted session channel after disconnect", {
@@ -702,7 +1059,13 @@ export function createGuildChannelManager(port: GuildChannelPort): GuildChannelM
             channelId: current.channelId,
             channelName: current.channelName,
           });
-          if (!isStale()) removeMapping(sessionId);
+          if (!isStale()) {
+            removeMapping(sessionId);
+            if (previousCategoryId) {
+              const refreshed = await port.listGuildChannels().catch(() => null);
+              if (refreshed) await cleanupEmptyProjectCategory(previousCategoryId, refreshed);
+            }
+          }
         } catch (error) {
           if (isUnknownChannelError(error)) {
             if (!isStale()) removeMapping(sessionId);
@@ -734,7 +1097,8 @@ export function createGuildChannelManager(port: GuildChannelPort): GuildChannelM
         return;
       }
 
-      const archiveCategoryId = await ensureCategory("archive", channels);
+      const previousParentId = targetChannel.parentId;
+      const archiveCategoryId = await ensureArchiveCategory(channels);
       if (isStale()) return;
       if (!archiveCategoryId) {
         log.warn("archive category unavailable; marking session channel kept", {
@@ -756,6 +1120,8 @@ export function createGuildChannelManager(port: GuildChannelPort): GuildChannelM
           try {
             await port.deleteChannel(oldChannel.id, "pi archive category reached 50-channel cap");
             prunedCount += 1;
+            const idx = channels.findIndex((ch) => ch.id === oldChannel.id);
+            if (idx >= 0) channels.splice(idx, 1);
             if (oldSessionId) removeMapping(oldSessionId);
             log.info("pruned oldest archived pi channel to stay under category cap", {
               prunedChannelId: oldChannel.id,
@@ -782,12 +1148,16 @@ export function createGuildChannelManager(port: GuildChannelPort): GuildChannelM
         }
         try {
           await port.moveChannelToCategory(current.channelId, archiveCategoryId, `pi session archived ${sessionId}`);
+          targetChannel.parentId = archiveCategoryId;
           log.info("archived session channel", {
             sessionId,
             channelId: current.channelId,
             channelName: current.channelName,
             archiveCategoryId,
           });
+          if (previousParentId && previousParentId !== archiveCategoryId) {
+            await cleanupEmptyProjectCategory(previousParentId, channels, true);
+          }
         } catch (error) {
           log.warn("failed to move session channel to archive category", {
             sessionId,
@@ -800,7 +1170,12 @@ export function createGuildChannelManager(port: GuildChannelPort): GuildChannelM
       }
 
       if (!isStale()) {
-        setMapping(sessionId, { ...current, status: "archived", updatedAt: now() });
+        setMapping(sessionId, {
+          ...current,
+          categoryId: archiveCategoryId,
+          status: "archived",
+          updatedAt: now(),
+        });
       }
     });
   }
@@ -842,7 +1217,178 @@ export function createGuildChannelManager(port: GuildChannelPort): GuildChannelM
     graceTimers.set(sessionId, handle);
   }
 
-  async function reconcileActiveSessions(sessions: ReadonlyArray<GuildSessionDescriptor>): Promise<void> {
+  const MAX_TRACKED_SUBAGENTS = 200;
+
+  function pruneArchivedSubagents(): void {
+    if (subagentsMap.size <= MAX_TRACKED_SUBAGENTS) return;
+    for (const [sid, entry] of subagentsMap) {
+      if (subagentsMap.size <= MAX_TRACKED_SUBAGENTS) break;
+      if (entry.status !== "archived") continue;
+      subagentsMap.delete(sid);
+      if (entry.threadId && subagentThreadIds.get(entry.threadId) === sid) {
+        subagentThreadIds.delete(entry.threadId);
+      }
+    }
+  }
+
+  async function ensureSubagentThread(
+    subagent: GuildSubagentDescriptor,
+  ): Promise<DiscordMappedSubagentView | null> {
+    if (disposed) return null;
+    const sessionId = String(subagent.sessionId ?? "").trim();
+    const parentSessionId = String(subagent.parentSessionId ?? "").trim();
+    if (!sessionId || !parentSessionId) return null;
+
+    const existing = subagentsMap.get(sessionId);
+    if (existing) return { ...existing };
+
+    const pending = subagentInFlight.get(sessionId);
+    if (pending) return pending;
+
+    const work = (async (): Promise<DiscordMappedSubagentView | null> => {
+      // Wait for any in-flight parent channel creation so parentChannelId is ready.
+      const parentInFlight = inFlight.get(parentSessionId);
+      if (parentInFlight) await parentInFlight.catch(() => null);
+
+      const parentChannelId = channelIdForSession(parentSessionId);
+      if (!parentChannelId) {
+        log.debug("skipping subagent thread: parent session has no active guild channel", {
+          sessionId,
+          parentSessionId,
+        });
+        return null;
+      }
+
+      const threadName = formatSubagentThreadName(subagent);
+      const startLine = `⚡ **${threadName}** started`;
+
+      if (threadPermissionDenied || !port.createPublicThread) {
+        await port.sendChannelMessage?.(parentChannelId, startLine).catch((err: unknown) => {
+          log.debug("subagent fallback start line failed", { sessionId, parentChannelId, error: String(err) });
+        });
+        const fallbackEntry: DiscordMappedSubagentView = {
+          sessionId,
+          parentSessionId,
+          parentChannelId,
+          threadId: null,
+          threadName,
+          status: "fallback",
+        };
+        subagentsMap.set(sessionId, fallbackEntry);
+        return { ...fallbackEntry };
+      }
+
+      try {
+        const created = await port.createPublicThread(parentChannelId, {
+          starterMessage: startLine,
+          threadName,
+          reason: `pi subagent ${threadName}`,
+        });
+        const entry: DiscordMappedSubagentView = {
+          sessionId,
+          parentSessionId,
+          parentChannelId,
+          threadId: created.threadId,
+          threadName,
+          status: "active",
+        };
+        subagentsMap.set(sessionId, entry);
+        subagentThreadIds.set(created.threadId, sessionId);
+        pruneArchivedSubagents();
+        log.info("created read-only subagent thread", {
+          sessionId,
+          parentSessionId,
+          parentChannelId,
+          threadId: created.threadId,
+          threadName,
+        });
+        return { ...entry };
+      } catch (error) {
+        if (isPermissionOverwriteError(error)) {
+          if (!threadPermissionDenied) {
+            threadPermissionDenied = true;
+            log.warn("Create Public Threads permission missing; falling back to compact parent channel status lines", {
+              parentChannelId,
+              error: String(error),
+            });
+          }
+          await port.sendChannelMessage?.(parentChannelId, startLine).catch(() => {});
+          const fallbackEntry: DiscordMappedSubagentView = {
+            sessionId,
+            parentSessionId,
+            parentChannelId,
+            threadId: null,
+            threadName,
+            status: "fallback",
+          };
+          subagentsMap.set(sessionId, fallbackEntry);
+          return { ...fallbackEntry };
+        }
+        log.warn("failed to create subagent thread", {
+          sessionId,
+          parentSessionId,
+          parentChannelId,
+          error: String(error),
+        });
+        return null;
+      }
+    })().finally(() => subagentInFlight.delete(sessionId));
+
+    subagentInFlight.set(sessionId, work);
+    return work;
+  }
+
+  async function forwardSubagentProgress(sessionId: string, line: string): Promise<void> {
+    if (disposed || !line.trim()) return;
+    const pending = subagentInFlight.get(sessionId);
+    if (pending) await pending.catch(() => null);
+    const entry = subagentsMap.get(sessionId);
+    if (!entry || entry.status !== "active" || !entry.threadId) return;
+    await port.sendChannelMessage?.(entry.threadId, line).catch((error: unknown) => {
+      log.debug("failed to post subagent progress line", { sessionId, threadId: entry.threadId, error: String(error) });
+    });
+  }
+
+  async function onSubagentRemoved(sessionId: string, summary?: string | null): Promise<void> {
+    if (disposed) return;
+    const pending = subagentInFlight.get(sessionId);
+    if (pending) await pending.catch(() => null);
+    const entry = subagentsMap.get(sessionId);
+    if (!entry || entry.status === "archived") return;
+
+    const trimmedSummary = typeof summary === "string" ? summary.trim().slice(0, 800) : "";
+    const finishLine = trimmedSummary
+      ? `✅ **${entry.threadName}** finished\n${trimmedSummary}`
+      : `✅ **${entry.threadName}** finished`;
+
+    if (entry.status === "fallback" || !entry.threadId) {
+      await port.sendChannelMessage?.(entry.parentChannelId, `✅ **${entry.threadName}** finished`).catch(() => {});
+      entry.status = "archived";
+      return;
+    }
+
+    await port.sendChannelMessage?.(entry.threadId, finishLine).catch(() => {});
+    if (port.archiveThread) {
+      await port.archiveThread(entry.threadId, `pi subagent completed ${entry.threadName}`).catch((error: unknown) => {
+        log.warn("failed to archive completed subagent thread", {
+          sessionId,
+          threadId: entry.threadId,
+          error: String(error),
+        });
+      });
+    }
+    entry.status = "archived";
+    log.info("archived completed subagent thread", { sessionId, threadId: entry.threadId, threadName: entry.threadName });
+  }
+
+  function isSubagentThread(channelId: string): boolean {
+    return subagentThreadIds.has(channelId);
+  }
+
+  async function reconcileActiveSessions(
+    sessions: ReadonlyArray<GuildSessionDescriptor>,
+    subagents: ReadonlyArray<GuildSubagentDescriptor> = [],
+  ): Promise<void> {
     if (disposed) return;
     let channels: GuildChannelRecord[];
     try {
@@ -852,7 +1398,10 @@ export function createGuildChannelManager(port: GuildChannelPort): GuildChannelM
       return;
     }
 
-    const activeCategoryId = await ensureCategory("active", channels);
+    if (explicitCategoryId) {
+      const explicit = channels.find((ch) => ch.id === explicitCategoryId && ch.type === "category");
+      if (explicit) resolvedActiveCategoryId = explicit.id;
+    }
     const existingArchive = (port.archiveCategoryId
       ? channels.find((ch) => ch.id === port.archiveCategoryId && ch.type === "category")
       : null)
@@ -864,6 +1413,7 @@ export function createGuildChannelManager(port: GuildChannelPort): GuildChannelM
       sessions.filter((s) => s.subagentChild !== true && Boolean(s.sessionId)).map((s) => s.sessionId),
     );
     const textById = new Map(channels.filter((ch) => ch.type === "text").map((ch) => [ch.id, ch]));
+    const categoryById = new Map(channels.filter((ch) => ch.type === "category").map((ch) => [ch.id, ch]));
 
     // Prune stale persisted mappings whose channels no longer exist in the guild.
     for (const [sessionId, entry] of [...mappings.entries()]) {
@@ -880,6 +1430,7 @@ export function createGuildChannelManager(port: GuildChannelPort): GuildChannelM
     for (const ch of textById.values()) {
       const parsed = parseSessionTopic(ch.topic);
       if (!parsed) continue;
+      const prev = mappings.get(parsed.sessionId);
       const inArchive = Boolean(resolvedArchiveCategoryId && ch.parentId === resolvedArchiveCategoryId);
       const status: PersistedGuildChannelStatus = liveIds.has(parsed.sessionId)
         ? "active"
@@ -888,11 +1439,18 @@ export function createGuildChannelManager(port: GuildChannelPort): GuildChannelM
           : port.cleanupMode === "keep"
             ? "kept"
             : "active";
+      const parentCatName = ch.parentId ? categoryById.get(ch.parentId)?.name ?? null : null;
+      const inferredProject = prev?.projectName
+        ?? (parsed.cwd ? deriveProjectName({ sessionId: parsed.sessionId, cwd: parsed.cwd }) : null)
+        ?? (parentCatName && !inArchive && parentCatName !== DEFAULT_ACTIVE_CATEGORY_NAME ? parentCatName : null);
       const entry: PersistedGuildChannel = {
         channelId: ch.id,
         channelName: ch.name,
         guildId: port.guildId,
-        cwd: parsed.cwd ?? mappings.get(parsed.sessionId)?.cwd ?? null,
+        cwd: parsed.cwd ?? prev?.cwd ?? null,
+        projectName: inferredProject,
+        categoryId: ch.parentId ?? null,
+        ...(prev?.categoryAutoCreated ? { categoryAutoCreated: true } : {}),
         status,
         updatedAt: now(),
       };
@@ -902,20 +1460,42 @@ export function createGuildChannelManager(port: GuildChannelPort): GuildChannelM
     }
     port.onMappingsChanged?.(snapshotMappings());
 
-    // Ensure every active top-level session has an active channel (sequential for clean disambiguation).
-    for (const session of sessions) {
-      if (session.subagentChild === true) continue;
+    // Order top-level sessions consistently like PiDash (main sessions first, supervised peers after).
+    const orderedSessions = [...sessions]
+      .filter((s) => s.subagentChild !== true)
+      .sort((a, b) => Number(a.supervisedPeer === true) - Number(b.supervisedPeer === true));
+
+    // Ensure every active top-level session has a clean channel in its project category.
+    for (const session of orderedSessions) {
       await ensureSessionChannel(session);
     }
 
-    // Schedule cleanup for any orphaned active-category channels whose session is not live.
+    // Reconcile any currently running read-only subagent children into nested public threads.
+    for (const sub of subagents) {
+      await ensureSubagentThread(sub);
+    }
+
+    // Clean up an empty legacy "Pi Sessions" category when per-project mode is active.
+    if (!explicitCategoryId) {
+      const refreshed = await port.listGuildChannels().catch(() => null);
+      if (refreshed) {
+        const legacyFlat = refreshed.find(
+          (ch) => ch.type === "category" && ch.name.toLowerCase() === DEFAULT_ACTIVE_CATEGORY_NAME.toLowerCase(),
+        );
+        if (legacyFlat) {
+          await cleanupEmptyProjectCategory(legacyFlat.id, refreshed, true);
+        }
+      }
+    }
+
+    // Schedule cleanup for any orphaned active channels whose session is not live.
     for (const [sessionId, entry] of [...mappings.entries()]) {
       if (liveIds.has(sessionId)) continue;
       const ch = textById.get(entry.channelId);
       if (!ch) continue;
       const inArchive = Boolean(resolvedArchiveCategoryId && ch.parentId === resolvedArchiveCategoryId);
       if (inArchive) continue;
-      if (activeCategoryId && ch.parentId !== activeCategoryId && entry.status === "kept") continue;
+      if (entry.status === "kept") continue;
       onSessionDisconnected(sessionId);
     }
 
@@ -923,7 +1503,7 @@ export function createGuildChannelManager(port: GuildChannelPort): GuildChannelM
       guildId: port.guildId,
       activeSessions: liveIds.size,
       mappedChannels: mappings.size,
-      activeCategoryId,
+      activeCategoryId: resolvedActiveCategoryId,
       archiveCategoryId: resolvedArchiveCategoryId,
     });
   }
@@ -1011,9 +1591,19 @@ export function createGuildChannelManager(port: GuildChannelPort): GuildChannelM
         sessionId,
         channelId: entry.channelId,
         channelName: entry.channelName,
+        projectName: entry.projectName ?? null,
+        categoryId: entry.categoryId ?? null,
         status: entry.status,
       }))
-      .sort((a, b) => a.channelName.localeCompare(b.channelName) || a.sessionId.localeCompare(b.sessionId));
+      .sort((a, b) =>
+        (a.projectName ?? "").localeCompare(b.projectName ?? "") ||
+        a.channelName.localeCompare(b.channelName) ||
+        a.sessionId.localeCompare(b.sessionId),
+      );
+
+    const mappedSubagents: DiscordMappedSubagentView[] = [...subagentsMap.values()]
+      .map((entry) => ({ ...entry }))
+      .sort((a, b) => a.parentSessionId.localeCompare(b.parentSessionId) || a.threadName.localeCompare(b.threadName));
 
     return {
       enabled: true,
@@ -1023,6 +1613,7 @@ export function createGuildChannelManager(port: GuildChannelPort): GuildChannelM
       archiveCategoryId: resolvedArchiveCategoryId,
       cleanupMode: port.cleanupMode,
       mappedSessions,
+      mappedSubagents,
     };
   }
 
@@ -1035,6 +1626,10 @@ export function createGuildChannelManager(port: GuildChannelPort): GuildChannelM
   return {
     guildId: port.guildId,
     ensureSessionChannel,
+    ensureSubagentThread,
+    forwardSubagentProgress,
+    onSubagentRemoved,
+    isSubagentThread,
     reconcileActiveSessions,
     onSessionDisconnected,
     cleanupArchived,

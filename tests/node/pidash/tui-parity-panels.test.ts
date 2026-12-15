@@ -1235,7 +1235,9 @@ describe("DiscordStatusSection (#1810)", () => {
       activeCategoryId: "111",
       archiveCategoryId: "222",
       cleanupMode: "archive",
-      mappedSessions: [{ sessionId: "1:/repo", channelId: "333", channelName: "repo", status: "active" }],
+      mappedSessions: [
+        { sessionId: "1:/repo", channelId: "333", channelName: "main", projectName: "repo", categoryId: "111", status: "active" },
+      ],
     };
     const formatted = formatDiscordStatusCopyText(sample);
     assert.deepEqual(JSON.parse(formatted), sample);
@@ -1254,7 +1256,9 @@ describe("DiscordStatusSection (#1810)", () => {
         activeCategoryId: "111",
         archiveCategoryId: null,
         cleanupMode: "archive",
-        mappedSessions: [{ sessionId: "1:/repo", channelId: "333", channelName: "repo", status: "active" }],
+        mappedSessions: [
+          { sessionId: "1:/repo", channelId: "333", channelName: "main", projectName: "repo", categoryId: "111", status: "active" },
+        ],
       }),
     })) as any;
 

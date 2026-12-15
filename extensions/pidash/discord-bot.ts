@@ -66,7 +66,7 @@ import {
   WATCH_OPTION_NAME,
   type SessionSummary,
 } from "../shared/chat/chat-sessions.ts";
-import { streamingView } from "../shared/chat/chat-events.ts";
+import { streamingView, toolLine } from "../shared/chat/chat-events.ts";
 import { createChatBridge, initialChatRuntime, type ChatBridge, type ChatRuntimeState } from "../shared/chat/chat-bridge.ts";
 import type { ChatAdapter, ChatCapabilities, ChatTarget } from "../shared/chat/chat-types.ts";
 import { parseEnvFile, resolveDiscordConfig } from "./discord-config.ts";
@@ -121,6 +121,7 @@ const DISABLED_DISCORD_STATUS: DiscordGuildStatusSnapshot = {
   archiveCategoryId: null,
   cleanupMode: "archive",
   mappedSessions: [],
+  mappedSubagents: [],
 };
 
 export function setupDiscordBot(opts: {
@@ -149,7 +150,7 @@ export function setupDiscordBot(opts: {
   const resolved = resolveDiscordConfig(process.env, home);
   if (!resolved.ok) {
     log.info("discord bot disabled", { reason: resolved.reason });
-    return { getStatus: () => ({ ...DISABLED_DISCORD_STATUS, mappedSessions: [] }) };
+    return { getStatus: () => ({ ...DISABLED_DISCORD_STATUS, mappedSessions: [], mappedSubagents: [] }) };
   }
   const { config } = resolved;
   envFile = config.envFile;
@@ -160,7 +161,7 @@ export function setupDiscordBot(opts: {
     _require.resolve("discord.js");
   } catch {
     log.error("discord.js is not installed — Discord bot disabled");
-    return { getStatus: () => ({ ...DISABLED_DISCORD_STATUS, mappedSessions: [] }) };
+    return { getStatus: () => ({ ...DISABLED_DISCORD_STATUS, mappedSessions: [], mappedSubagents: [] }) };
   }
 
   const {
@@ -222,6 +223,34 @@ export function setupDiscordBot(opts: {
     clearInterval(timers.interval);
     clearTimeout(timers.safety);
     guildTypingTimers.delete(channelId);
+  }
+
+  function toGuildSessionDescriptor(sessionId: string, session: any): {
+    sessionId: string;
+    name?: string | null;
+    cwd?: string | null;
+    projectRoot?: string | null;
+    projectSlug?: string | null;
+    comsProject?: string | null;
+    comsName?: string | null;
+    supervisedPeer?: boolean;
+    containerName?: string | null;
+    gitBranch?: string | null;
+    subagentChild?: boolean;
+  } {
+    return {
+      sessionId,
+      name: session?.name ?? null,
+      cwd: session?.cwd ?? null,
+      projectRoot: session?.projectRoot ?? null,
+      projectSlug: session?.projectSlug ?? null,
+      comsProject: session?.comsProject ?? null,
+      comsName: session?.comsName ?? null,
+      supervisedPeer: session?.supervisedPeer === true,
+      containerName: session?.containerName ?? null,
+      gitBranch: session?.branch ?? null,
+      subagentChild: session?.subagentChild === true,
+    };
   }
 
   function resolveBoundGuildSession(guildId: string | null | undefined, channelId: string): string | null {
@@ -407,12 +436,7 @@ export function setupDiscordBot(opts: {
       if (!channelId && guildReady) {
         const session = piClients.get(sessionId)?.session;
         if (session && session.subagentChild !== true) {
-          const ensured = await guildChannels.ensureSessionChannel({
-            sessionId,
-            name: session.name,
-            cwd: session.cwd,
-            subagentChild: session.subagentChild,
-          });
+          const ensured = await guildChannels.ensureSessionChannel(toGuildSessionDescriptor(sessionId, session));
           channelId = ensured?.channelId ?? null;
         }
       }
@@ -496,6 +520,12 @@ export function setupDiscordBot(opts: {
           await channel.setParent(parentId, { lockPermissions: false, reason });
         }
       },
+      renameChannel: async (channelId, name, reason) => {
+        const channel: any = await discord.channels.fetch(channelId);
+        if (channel?.setName) {
+          await channel.setName(name, reason);
+        }
+      },
       applyChannelOverwrites: async (channelId, permissionOverwrites, reason) => {
         const channel: any = await discord.channels.fetch(channelId);
         if (channel?.permissionOverwrites?.set) {
@@ -517,6 +547,24 @@ export function setupDiscordBot(opts: {
       deleteChannel: async (channelId, reason) => {
         const channel: any = await discord.channels.fetch(channelId);
         if (channel?.delete) await channel.delete(reason);
+      },
+      createPublicThread: async (parentChannelId, { starterMessage, threadName, reason }) => {
+        const parent: any = await discord.channels.fetch(parentChannelId);
+        if (!parent?.isTextBased?.()) throw new Error("Parent channel is not text-based");
+        const starter = await parent.send({ content: starterMessage, ...NO_MENTIONS });
+        const thread = await starter.startThread({
+          name: threadName,
+          autoArchiveDuration: 60,
+          reason,
+        });
+        return { threadId: String(thread.id) };
+      },
+      sendChannelMessage: async (channelId, text) => {
+        await sendText(channelId, text);
+      },
+      archiveThread: async (threadId, reason) => {
+        const thread: any = await discord.channels.fetch(threadId);
+        if (thread?.setArchived) await thread.setArchived(true, reason);
       },
       isSessionLive: (sessionId) => {
         const client = piClients.get(sessionId);
@@ -625,6 +673,41 @@ export function setupDiscordBot(opts: {
 
   piEventHooks.push((sessionId: string, event: any) => {
     const session = piClients.get(sessionId)?.session ?? event?.session;
+    if (event?.type === "subagent_connected") {
+      if (guildChannels && guildReady && session?.parentSessionId) {
+        void guildChannels.ensureSubagentThread({
+          sessionId,
+          parentSessionId: session.parentSessionId,
+          subagentAgent: session.subagentAgent,
+          subagentName: session.subagentName,
+        });
+      }
+      return;
+    }
+    if (event?.type === "subagent_event") {
+      if (guildChannels && guildReady) {
+        const inner = event?.event;
+        if (inner?.type === "tool_execution_start" || inner?.type === "tool_call") {
+          const line = toolLine({ ...inner, ...(inner?.toolCall || {}) });
+          if (line) void guildChannels.forwardSubagentProgress(sessionId, line);
+        } else if (inner?.type === "message_end" && inner?.message?.role === "assistant") {
+          const content = inner.message.content;
+          const text = Array.isArray(content)
+            ? content.filter((part: any) => part?.type === "text").map((part: any) => part.text).join("\n").trim()
+            : typeof content === "string"
+              ? content.trim()
+              : "";
+          if (text) void guildChannels.forwardSubagentProgress(sessionId, truncateLine(text, 600));
+        }
+      }
+      return;
+    }
+    if (event?.type === "subagent_removed") {
+      if (guildChannels) {
+        void guildChannels.onSubagentRemoved(sessionId);
+      }
+      return;
+    }
     if (session?.subagentChild === true) {
       if (event?.type === "extension_ui_request") {
         log.warn("discord_ui_request_dropped_subagent_child", {
@@ -637,12 +720,7 @@ export function setupDiscordBot(opts: {
     }
     if (event?.type === "session_connected") {
       if (guildChannels && guildReady) {
-        void guildChannels.ensureSessionChannel({
-          sessionId,
-          name: session?.name,
-          cwd: session?.cwd,
-          subagentChild: session?.subagentChild,
-        });
+        void guildChannels.ensureSessionChannel(toGuildSessionDescriptor(sessionId, session));
       }
       return;
     }
@@ -1182,6 +1260,17 @@ export function setupDiscordBot(opts: {
       return;
     }
 
+    if (
+      guildChannels &&
+      config.guildId &&
+      interaction.guildId === config.guildId &&
+      guildChannels.isSubagentThread(String(interaction.channelId ?? "")) &&
+      (interaction.isChatInputCommand?.() || interaction.isMessageContextMenuCommand?.())
+    ) {
+      await acknowledge(interaction, "This subagent thread is read-only.");
+      return;
+    }
+
     if (interaction.isMessageContextMenuCommand?.()) {
       const channelId = String(interaction.channelId ?? "");
       const route = router.resolveInteractionRoute({
@@ -1487,6 +1576,16 @@ export function setupDiscordBot(opts: {
       return;
     }
 
+    if (
+      guildChannels &&
+      config.guildId &&
+      message.guildId === config.guildId &&
+      guildChannels.isSubagentThread(String(message.channelId ?? ""))
+    ) {
+      await message.reply("This subagent thread is read-only.").catch(() => {});
+      return;
+    }
+
     const gate = router.resolveMessageGate({
       userId,
       channelId: message.channelId,
@@ -1720,13 +1819,18 @@ export function setupDiscordBot(opts: {
     });
     guildReady = true;
     if (guildChannels) {
+      const liveSubagents = [...piClients.values()]
+        .map((c: any) => c?.session)
+        .filter((s: any) => s && s.active && s.subagentChild === true && s.parentSessionId)
+        .map((s: any) => ({
+          sessionId: String(s.sessionId),
+          parentSessionId: String(s.parentSessionId),
+          subagentAgent: s.subagentAgent ?? null,
+          subagentName: s.subagentName ?? null,
+        }));
       await guildChannels.reconcileActiveSessions(
-        active.map((session: any) => ({
-          sessionId: String(session.sessionId),
-          name: session.name,
-          cwd: session.cwd,
-          subagentChild: session.subagentChild,
-        })),
+        active.map((session: any) => toGuildSessionDescriptor(String(session.sessionId), session)),
+        liveSubagents,
       );
     }
     await registerCommands(client.user.id);
@@ -1773,6 +1877,7 @@ export function setupDiscordBot(opts: {
         archiveCategoryId: null,
         cleanupMode: config.channelCleanup,
         mappedSessions: [],
+        mappedSubagents: [],
       };
     },
   };
