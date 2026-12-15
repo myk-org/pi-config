@@ -28,6 +28,7 @@ import {
   type LastPromptEntry,
   type PersistedDiscordState,
   type PersistedGuildChannel,
+  type PersistedGuildSubagent,
 } from "../shared/chat/chat-state.ts";
 
 const defaultLog = createLogger("pidash-discord-routing");
@@ -797,6 +798,8 @@ export interface DiscordSessionRouter {
   persist(): void;
   getPersistedGuildChannels(): Record<string, PersistedGuildChannel>;
   setPersistedGuildChannels(channels: Record<string, PersistedGuildChannel>): void;
+  getPersistedGuildSubagents(): Record<string, PersistedGuildSubagent>;
+  setPersistedGuildSubagents(subagents: Record<string, PersistedGuildSubagent>): void;
   userForThread(threadId: string): [string, DiscordRuntimeUserState] | null;
   firstSighting(key: string): boolean;
   sessionName(sessionId: string | null): string;
@@ -960,6 +963,19 @@ export function createDiscordSessionRouter(port: DiscordRoutingPort): DiscordSes
       persisted.guildChannels = { ...channels };
     } else {
       delete persisted.guildChannels;
+    }
+    persist();
+  }
+
+  function getPersistedGuildSubagents(): Record<string, PersistedGuildSubagent> {
+    return { ...(persisted.guildSubagents ?? {}) };
+  }
+
+  function setPersistedGuildSubagents(subagents: Record<string, PersistedGuildSubagent>): void {
+    if (Object.keys(subagents).length > 0) {
+      persisted.guildSubagents = { ...subagents };
+    } else {
+      delete persisted.guildSubagents;
     }
     persist();
   }
@@ -1771,6 +1787,8 @@ export function createDiscordSessionRouter(port: DiscordRoutingPort): DiscordSes
     persist,
     getPersistedGuildChannels,
     setPersistedGuildChannels,
+    getPersistedGuildSubagents,
+    setPersistedGuildSubagents,
     userForThread,
     firstSighting,
     sessionName,

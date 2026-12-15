@@ -14,7 +14,11 @@ import { createHash } from "node:crypto";
 import * as path from "node:path";
 import { createLogger } from "../shared/logger.ts";
 import type { DiscordChannelCleanup } from "./discord-config.ts";
-import type { PersistedGuildChannel, PersistedGuildChannelStatus } from "../shared/chat/chat-state.ts";
+import type {
+  PersistedGuildChannel,
+  PersistedGuildChannelStatus,
+  PersistedGuildSubagent,
+} from "../shared/chat/chat-state.ts";
 
 const defaultLog = createLogger("pidash-discord-guild");
 
@@ -138,14 +142,13 @@ function extractPeerNameFromContainer(
 ): string {
   const raw = String(containerName ?? "").trim();
   if (!raw || !raw.startsWith("pi-peer-")) return "";
-  const withoutPrefix = raw.slice("pi-peer-".length);
+  // Strip trailing deterministic 8-hex container hash first so exact slug matches return clean peer names.
+  const withoutHash = raw.slice("pi-peer-".length).replace(/-[0-9a-f]{8}$/i, "");
   const slug = String(projectSlug ?? "").trim();
-  if (slug && withoutPrefix.startsWith(`${slug}-`)) {
-    const rest = withoutPrefix.slice(slug.length + 1).trim();
+  if (slug && withoutHash.startsWith(`${slug}-`)) {
+    const rest = withoutHash.slice(slug.length + 1).trim();
     if (rest && rest.toLowerCase() !== "workspace") return rest;
   }
-  // Fallback when project slug was truncated or omitted in container name (`pi-peer-<slug>-<cname>-<8hex>`).
-  const withoutHash = withoutPrefix.replace(/-[0-9a-f]{8}$/i, "");
   const lastDouble = withoutHash.lastIndexOf("__");
   if (lastDouble >= 0) {
     const afterSlug = withoutHash.slice(lastDouble + 2);
@@ -480,9 +483,13 @@ export interface GuildChannelPort {
   sendChannelMessage?: (channelId: string, text: string) => Promise<void>;
   /** Archive a completed subagent thread so it folds neatly out of the sidebar. */
   archiveThread?: (threadId: string, reason: string) => Promise<void>;
+  /** Unarchive a previously archived subagent thread when a child reconnects. */
+  unarchiveThread?: (threadId: string, reason: string) => Promise<void>;
   isSessionLive: (sessionId: string) => boolean;
   initialMappings?: Record<string, PersistedGuildChannel>;
   onMappingsChanged?: (mappings: Record<string, PersistedGuildChannel>) => void;
+  initialSubagents?: Record<string, PersistedGuildSubagent>;
+  onSubagentsChanged?: (subagents: Record<string, PersistedGuildSubagent>) => void;
   onChannelBound?: (sessionId: string, channelId: string | null) => void;
   reconnectGraceMs?: number;
   maxChannelsPerCategory?: number;
@@ -541,10 +548,14 @@ export function createGuildChannelManager(port: GuildChannelPort): GuildChannelM
   const subagentsMap = new Map<string, DiscordMappedSubagentView>();
   const subagentThreadIds = new Map<string, string>();
   const subagentInFlight = new Map<string, Promise<DiscordMappedSubagentView | null>>();
+  const pendingSubagents = new Map<string, GuildSubagentDescriptor>();
   let threadPermissionDenied = false;
   const autoCreatedCategoryIds = new Set<string>();
+  const migratedFromCategoryIds = new Set<string>();
   const renameHistory = new Map<string, number[]>();
   const inFlight = new Map<string, Promise<PersistedGuildChannel | null>>();
+  const latestDescriptors = new Map<string, GuildSessionDescriptor>();
+  const pendingRefresh = new Set<string>();
   const graceTimers = new Map<string, ReturnType<typeof setTimeout>>();
   const sessionGen = new Map<string, number>();
   const disconnectedWhileInFlight = new Set<string>();
@@ -557,6 +568,36 @@ export function createGuildChannelManager(port: GuildChannelPort): GuildChannelM
     if (entry.categoryAutoCreated && entry.categoryId) {
       autoCreatedCategoryIds.add(entry.categoryId);
     }
+  }
+
+  for (const [sessionId, entry] of Object.entries(port.initialSubagents ?? {})) {
+    if (entry.guildId !== port.guildId) continue;
+    subagentsMap.set(sessionId, {
+      sessionId,
+      parentSessionId: entry.parentSessionId,
+      parentChannelId: entry.parentChannelId,
+      threadId: entry.threadId,
+      threadName: entry.threadName,
+      status: entry.status,
+    });
+    if (entry.threadId) subagentThreadIds.set(entry.threadId, sessionId);
+  }
+
+  function persistSubagents(): void {
+    if (!port.onSubagentsChanged) return;
+    const out: Record<string, PersistedGuildSubagent> = {};
+    for (const [sid, entry] of subagentsMap) {
+      out[sid] = {
+        parentSessionId: entry.parentSessionId,
+        parentChannelId: entry.parentChannelId,
+        guildId: port.guildId,
+        threadId: entry.threadId,
+        threadName: entry.threadName,
+        status: entry.status,
+        updatedAt: now(),
+      };
+    }
+    port.onSubagentsChanged(out);
   }
 
   function enqueueGuildOp<T>(fn: () => Promise<T>): Promise<T> {
@@ -725,11 +766,12 @@ export function createGuildChannelManager(port: GuildChannelPort): GuildChannelM
     }
     if (category.name.toLowerCase() === DEFAULT_ARCHIVE_CATEGORY_NAME.toLowerCase()) return;
 
-    const isLegacyFlat =
+    const isMigratedLegacyFlat =
       allowLegacyFlatCategory &&
       !explicitCategoryId &&
+      migratedFromCategoryIds.has(categoryId) &&
       category.name.toLowerCase() === DEFAULT_ACTIVE_CATEGORY_NAME.toLowerCase();
-    if (!autoCreatedCategoryIds.has(categoryId) && !isLegacyFlat) return;
+    if (!autoCreatedCategoryIds.has(categoryId) && !isMigratedLegacyFlat) return;
 
     const remaining = channels.filter((ch) => ch.parentId === categoryId);
     if (remaining.length > 0) return;
@@ -773,12 +815,25 @@ export function createGuildChannelManager(port: GuildChannelPort): GuildChannelM
     const sessionId = String(session.sessionId ?? "").trim();
     if (!sessionId) return null;
 
+    latestDescriptors.set(sessionId, session);
+
+    const running = inFlight.get(sessionId);
+    if (running) {
+      // Never erase a mid-flight disconnect when a stale snapshot calls ensureSessionChannel for a dead session.
+      if (port.isSessionLive(sessionId)) {
+        clearGraceTimer(sessionId);
+        disconnectedWhileInFlight.delete(sessionId);
+        bumpSessionGen(sessionId);
+        pendingRefresh.add(sessionId);
+      } else if (!disconnectedWhileInFlight.has(sessionId)) {
+        pendingRefresh.add(sessionId);
+      }
+      return running;
+    }
+
     clearGraceTimer(sessionId);
     disconnectedWhileInFlight.delete(sessionId);
     bumpSessionGen(sessionId);
-
-    const running = inFlight.get(sessionId);
-    if (running) return running;
 
     const work = enqueueGuildOp(async (): Promise<PersistedGuildChannel | null> => {
       if (disposed) return null;
@@ -857,6 +912,7 @@ export function createGuildChannelManager(port: GuildChannelPort): GuildChannelM
             try {
               await port.moveChannelToCategory(existing.id, projectCategoryId, `pi session re-homed to ${projectName}`);
               existing.parentId = projectCategoryId;
+              if (previousParentId) migratedFromCategoryIds.add(previousParentId);
               log.info("moved session channel to project category", {
                 sessionId,
                 channelId: existing.id,
@@ -1026,7 +1082,22 @@ export function createGuildChannelManager(port: GuildChannelPort): GuildChannelM
     }).finally(() => {
       inFlight.delete(sessionId);
       if (disconnectedWhileInFlight.delete(sessionId) && !disposed && mappings.has(sessionId)) {
+        pendingRefresh.delete(sessionId);
         onSessionDisconnected(sessionId);
+        return;
+      }
+      if (!disposed && hasActiveChannel(sessionId)) {
+        // Flush any subagent children that connected before this parent's channel existed.
+        for (const [subId, pendingSub] of [...pendingSubagents.entries()]) {
+          if (pendingSub.parentSessionId === sessionId) {
+            pendingSubagents.delete(subId);
+            void ensureSubagentThread(pendingSub);
+          }
+        }
+      }
+      if (pendingRefresh.delete(sessionId) && !disposed) {
+        const latest = latestDescriptors.get(sessionId);
+        if (latest) void ensureSessionChannel(latest);
       }
     });
 
@@ -1240,7 +1311,20 @@ export function createGuildChannelManager(port: GuildChannelPort): GuildChannelM
     if (!sessionId || !parentSessionId) return null;
 
     const existing = subagentsMap.get(sessionId);
-    if (existing) return { ...existing };
+    if (existing) {
+      if (existing.status === "archived") {
+        if (existing.threadId) {
+          await port.unarchiveThread?.(existing.threadId, `pi subagent reconnected ${existing.threadName}`).catch((err: unknown) => {
+            log.debug("failed to unarchive reconnected subagent thread", { sessionId, threadId: existing.threadId, error: String(err) });
+          });
+          existing.status = "active";
+        } else {
+          existing.status = "fallback";
+        }
+        persistSubagents();
+      }
+      return { ...existing };
+    }
 
     const pending = subagentInFlight.get(sessionId);
     if (pending) return pending;
@@ -1252,12 +1336,17 @@ export function createGuildChannelManager(port: GuildChannelPort): GuildChannelM
 
       const parentChannelId = channelIdForSession(parentSessionId);
       if (!parentChannelId) {
-        log.debug("skipping subagent thread: parent session has no active guild channel", {
+        // Queue for automatic retry as soon as the parent session's guild channel is created.
+        if (pendingSubagents.size < MAX_TRACKED_SUBAGENTS) {
+          pendingSubagents.set(sessionId, { ...subagent, sessionId, parentSessionId });
+        }
+        log.debug("queued subagent thread until parent session has an active guild channel", {
           sessionId,
           parentSessionId,
         });
         return null;
       }
+      pendingSubagents.delete(sessionId);
 
       const threadName = formatSubagentThreadName(subagent);
       const startLine = `⚡ **${threadName}** started`;
@@ -1275,6 +1364,8 @@ export function createGuildChannelManager(port: GuildChannelPort): GuildChannelM
           status: "fallback",
         };
         subagentsMap.set(sessionId, fallbackEntry);
+        pruneArchivedSubagents();
+        persistSubagents();
         return { ...fallbackEntry };
       }
 
@@ -1295,6 +1386,7 @@ export function createGuildChannelManager(port: GuildChannelPort): GuildChannelM
         subagentsMap.set(sessionId, entry);
         subagentThreadIds.set(created.threadId, sessionId);
         pruneArchivedSubagents();
+        persistSubagents();
         log.info("created read-only subagent thread", {
           sessionId,
           parentSessionId,
@@ -1322,6 +1414,8 @@ export function createGuildChannelManager(port: GuildChannelPort): GuildChannelM
             status: "fallback",
           };
           subagentsMap.set(sessionId, fallbackEntry);
+          pruneArchivedSubagents();
+          persistSubagents();
           return { ...fallbackEntry };
         }
         log.warn("failed to create subagent thread", {
@@ -1351,6 +1445,7 @@ export function createGuildChannelManager(port: GuildChannelPort): GuildChannelM
 
   async function onSubagentRemoved(sessionId: string, summary?: string | null): Promise<void> {
     if (disposed) return;
+    pendingSubagents.delete(sessionId);
     const pending = subagentInFlight.get(sessionId);
     if (pending) await pending.catch(() => null);
     const entry = subagentsMap.get(sessionId);
@@ -1364,6 +1459,7 @@ export function createGuildChannelManager(port: GuildChannelPort): GuildChannelM
     if (entry.status === "fallback" || !entry.threadId) {
       await port.sendChannelMessage?.(entry.parentChannelId, `✅ **${entry.threadName}** finished`).catch(() => {});
       entry.status = "archived";
+      persistSubagents();
       return;
     }
 
@@ -1378,6 +1474,7 @@ export function createGuildChannelManager(port: GuildChannelPort): GuildChannelM
       });
     }
     entry.status = "archived";
+    persistSubagents();
     log.info("archived completed subagent thread", { sessionId, threadId: entry.threadId, threadName: entry.threadName });
   }
 

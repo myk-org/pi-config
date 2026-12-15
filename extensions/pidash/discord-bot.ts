@@ -566,12 +566,18 @@ export function setupDiscordBot(opts: {
         const thread: any = await discord.channels.fetch(threadId);
         if (thread?.setArchived) await thread.setArchived(true, reason);
       },
+      unarchiveThread: async (threadId, reason) => {
+        const thread: any = await discord.channels.fetch(threadId);
+        if (thread?.setArchived) await thread.setArchived(false, reason);
+      },
       isSessionLive: (sessionId) => {
         const client = piClients.get(sessionId);
         return Boolean(client?.ws) && client?.session?.subagentChild !== true;
       },
       initialMappings: router.getPersistedGuildChannels(),
       onMappingsChanged: (mappings) => router.setPersistedGuildChannels(mappings),
+      initialSubagents: router.getPersistedGuildSubagents(),
+      onSubagentsChanged: (subagents) => router.setPersistedGuildSubagents(subagents),
       onChannelBound: (sessionId, channelId) => {
         guildRuntimeState.targets = guildRuntimeState.targets ?? {};
         if (channelId) {
