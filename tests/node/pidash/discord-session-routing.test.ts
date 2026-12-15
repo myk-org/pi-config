@@ -772,6 +772,35 @@ describe("guild channel-per-session direct routing", () => {
     assert.equal(harness.prompts[0]?.payload.text, "retry me");
   });
 
+  it("prefers the guild channel's latest prompt over a user's older personal prompt on 🔁 retry", async () => {
+    const harness = createInMemoryPort({
+      liveSessions: [{ sessionId: "s-guild", cwd: "/repo/guild" }],
+      allowedUsers: ["u1"],
+      portOverrides: {
+        resolveGuildChannelSession: (guildId, channelId) =>
+          guildId === "g-pinned" && channelId === "ch-guild-1" ? "s-guild" : null,
+        getGuildLastPrompt: (sid) =>
+          sid === "s-guild" ? { text: "latest guild prompt", hadImages: false, truncated: false } : null,
+      },
+    });
+    const router = createDiscordSessionRouter(harness.port);
+    const state = router.userState("u1");
+    state.lastPrompts = { "s-guild": { text: "older dm prompt", hadImages: false, truncated: false } };
+
+    const res = await router.handleReaction({
+      userId: "u1",
+      channelId: "ch-guild-1",
+      guildId: "g-pinned",
+      emoji: "🔁",
+      deleteMessage: async () => {},
+      expectEcho: () => {},
+      expectGuildEcho: () => {},
+    });
+
+    assert.equal(res.status, "executed");
+    assert.equal(harness.prompts[0]?.payload.text, "latest guild prompt");
+  });
+
   it("persists and restores guildChannels atomically through router state", () => {
     const harness = createInMemoryPort();
     const router = createDiscordSessionRouter(harness.port);

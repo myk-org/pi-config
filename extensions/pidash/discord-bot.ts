@@ -496,6 +496,20 @@ export function setupDiscordBot(opts: {
           await channel.setParent(parentId, { lockPermissions: false, reason });
         }
       },
+      applyChannelOverwrites: async (channelId, permissionOverwrites, reason) => {
+        const channel: any = await discord.channels.fetch(channelId);
+        if (channel?.permissionOverwrites?.set) {
+          await channel.permissionOverwrites.set(
+            permissionOverwrites.map((ow) => ({
+              id: ow.id,
+              type: ow.type === "role" ? OVERWRITE_ROLE : OVERWRITE_MEMBER,
+              ...(ow.allow ? { allow: ow.allow.map((flag) => PERM_FLAGS[flag] ?? flag) } : {}),
+              ...(ow.deny ? { deny: ow.deny.map((flag) => PERM_FLAGS[flag] ?? flag) } : {}),
+            })),
+            reason,
+          );
+        }
+      },
       setChannelTopic: async (channelId, topic) => {
         const channel: any = await discord.channels.fetch(channelId);
         if (channel?.setTopic) await channel.setTopic(topic);
@@ -1304,7 +1318,7 @@ export function setupDiscordBot(opts: {
         await acknowledge(interaction, "Server channel mode is not configured. Set `DISCORD_GUILD_ID` in `~/.pi/discord.env`.");
         return;
       }
-      if (interaction.guildId && interaction.guildId !== config.guildId) {
+      if (interaction.guildId !== config.guildId) {
         await acknowledge(interaction, "Run `/cleanup` inside the configured Pi Discord server.");
         return;
       }

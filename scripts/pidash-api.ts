@@ -399,10 +399,27 @@ function sanitizeDiscordSnapshot(raw: DiscordGuildStatusSnapshot): DiscordGuildS
 /**
  * Collect sanitized read-only Discord bot mode & guild channel-mapping state.
  * Never exposes tokens, allowlists, or prompt/message content.
+ * Redacts guild/category/channel/session identifiers for non-loopback remote callers.
  */
-export function collectDiscord(deps: PidashApiDeps): DiscordGuildStatusSnapshot {
+export function collectDiscord(
+  deps: PidashApiDeps,
+  opts: { remoteCaller?: boolean } = {},
+): DiscordGuildStatusSnapshot {
+  const redactIfRemote = (snapshot: DiscordGuildStatusSnapshot): DiscordGuildStatusSnapshot => {
+    if (!opts.remoteCaller) return snapshot;
+    return {
+      enabled: snapshot.enabled,
+      mode: snapshot.mode,
+      guildId: null,
+      activeCategoryId: null,
+      archiveCategoryId: null,
+      cleanupMode: snapshot.cleanupMode,
+      mappedSessions: [],
+    };
+  };
+
   const live = deps.getDiscordStatus?.();
-  if (live) return sanitizeDiscordSnapshot(live);
+  if (live) return redactIfRemote(sanitizeDiscordSnapshot(live));
 
   const env = deps.env ?? process.env;
   const home = deps.homeDir ?? env.HOME ?? os.homedir();
@@ -454,7 +471,7 @@ export function collectDiscord(deps: PidashApiDeps): DiscordGuildStatusSnapshot 
     }))
     .sort((a, b) => a.channelName.localeCompare(b.channelName) || a.sessionId.localeCompare(b.sessionId));
 
-  return {
+  return redactIfRemote({
     enabled: true,
     mode: "guild",
     guildId: config.guildId,
@@ -462,7 +479,7 @@ export function collectDiscord(deps: PidashApiDeps): DiscordGuildStatusSnapshot 
     archiveCategoryId: config.archiveCategoryId,
     cleanupMode: config.channelCleanup,
     mappedSessions,
-  };
+  });
 }
 
 // ── Domain collectors ───────────────────────────────────────────────
@@ -3160,12 +3177,12 @@ export function createPidashApiRouter(deps: PidashApiDeps) {
         return;
       }
 
+      const remoteCaller = !isLoopbackAddress(remoteAddress);
+
       if (pathname === "/api/discord") {
-        sendJson(res, 200, collectDiscord(deps));
+        sendJson(res, 200, collectDiscord(deps, { remoteCaller }));
         return;
       }
-
-      const remoteCaller = !isLoopbackAddress(remoteAddress);
 
       if (pathname === "/api/agents") {
         const cwdCheck = resolveRequestedCwd(url, deps);
@@ -3337,7 +3354,7 @@ export function createPidashApiRouter(deps: PidashApiDeps) {
             trail,
             skills,
             daemons,
-            discord: collectDiscord(deps),
+            discord: collectDiscord(deps, { remoteCaller }),
             security,
             version,
           });

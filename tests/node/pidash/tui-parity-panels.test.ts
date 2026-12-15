@@ -23,6 +23,8 @@ let QaPanel: any;
 let SidePanel: any;
 let InfoBar: any;
 let SessionSidebar: any;
+let DiscordStatusSection: any;
+let formatDiscordStatusCopyText: any;
 
 before(async () => {
   vite = await createServer({
@@ -38,6 +40,7 @@ before(async () => {
   ({ SidePanel } = await vite.ssrLoadModule("/src/components/SidePanel.tsx"));
   ({ InfoBar } = await vite.ssrLoadModule("/src/components/InfoBar.tsx"));
   ({ SessionSidebar } = await vite.ssrLoadModule("/src/components/SessionSidebar.tsx"));
+  ({ DiscordStatusSection, formatDiscordStatusCopyText } = await vite.ssrLoadModule("/src/components/DiscordStatusSection.tsx"));
 });
 after(() => vite.close());
 
@@ -1216,5 +1219,59 @@ describe("QaPanel & SidePanel layout regressions (#1597)", () => {
     const actionsTokens = new Set((actionsZone.getAttribute("class") ?? "").trim().split(/\s+/));
     assert.equal(actionsTokens.has("flex-wrap"), true);
     assert.equal(actionsTokens.has("shrink-0"), false);
+  });
+});
+
+describe("DiscordStatusSection (#1810)", () => {
+  it("formatDiscordStatusCopyText returns fallback label for null status", () => {
+    assert.equal(formatDiscordStatusCopyText(null), "Discord status unavailable");
+  });
+
+  it("formatDiscordStatusCopyText serializes full status snapshot as pretty JSON", () => {
+    const sample = {
+      enabled: true,
+      mode: "guild",
+      guildId: "999",
+      activeCategoryId: "111",
+      archiveCategoryId: "222",
+      cleanupMode: "archive",
+      mappedSessions: [{ sessionId: "1:/repo", channelId: "333", channelName: "repo", status: "active" }],
+    };
+    const formatted = formatDiscordStatusCopyText(sample);
+    assert.deepEqual(JSON.parse(formatted), sample);
+    assert.ok(formatted.includes("\n"));
+  });
+
+  it("renders collapsed by default with a visible Copy button", async () => {
+    const { container } = installReactDomShim();
+    const origFetch = globalThis.fetch;
+    globalThis.fetch = (async () => ({
+      ok: true,
+      json: async () => ({
+        enabled: true,
+        mode: "guild",
+        guildId: "999",
+        activeCategoryId: "111",
+        archiveCategoryId: null,
+        cleanupMode: "archive",
+        mappedSessions: [{ sessionId: "1:/repo", channelId: "333", channelName: "repo", status: "active" }],
+      }),
+    })) as any;
+
+    try {
+      const root = createRoot(container);
+      mounted.push(root);
+      await act(async () => {
+        root.render(createElement(DiscordStatusSection));
+      });
+      const toggle = elements(container, "button").find((b) => b.getAttribute("aria-expanded") !== null);
+      assert.equal(toggle?.getAttribute("aria-expanded"), "false");
+      const copyBtn = elements(container, "button").find((b) => b.getAttribute("title") === "Copy Discord status JSON");
+      assert.ok(copyBtn, "expected visible Copy button on DiscordStatusSection");
+      const details = elements(container, "div").find((d) => d.getAttribute("data-discord-details") === "true");
+      assert.equal(details, undefined);
+    } finally {
+      globalThis.fetch = origFetch;
+    }
   });
 });

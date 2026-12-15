@@ -1642,7 +1642,7 @@ export function createDiscordSessionRouter(port: DiscordRoutingPort): DiscordSes
         return { action, status: "executed" };
       }
       if (action === "retry") {
-        const remembered = state?.lastPrompts?.[guildSessionId] ?? port.getGuildLastPrompt?.(guildSessionId) ?? null;
+        const remembered = port.getGuildLastPrompt?.(guildSessionId) ?? state?.lastPrompts?.[guildSessionId] ?? null;
         if (!remembered || !port.isSessionLive(guildSessionId)) {
           log.debug("reaction retry skipped (guild channel)", { userId: input.userId, sessionId: guildSessionId, hasPrompt: Boolean(remembered) });
           return { action, status: "skipped" };

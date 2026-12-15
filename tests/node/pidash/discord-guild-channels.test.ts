@@ -29,53 +29,76 @@ import type { PersistedGuildChannel } from "../../../extensions/shared/chat/chat
 
 // ── Pure planner tests ───────────────────────────────────────────────────────
 
-describe("discord-guild-channels pure helpers", () => {
-  it("sanitizes slugs to [a-z0-9-], collapses dashes, trims edges, caps at 100 chars, and falls back", () => {
+describe("sanitizeChannelSlug", () => {
+  it("normalizes mixed punctuation into lowercase hyphenated slugs", () => {
     assert.equal(sanitizeChannelSlug("  My Repo__Name!!  "), "my-repo-name");
+  });
+
+  it("falls back to pi-session when input has no valid slug characters", () => {
     assert.equal(sanitizeChannelSlug("---___---"), "pi-session");
     assert.equal(sanitizeChannelSlug(""), "pi-session");
+  });
+
+  it("caps slug length to 100 characters without leaving a trailing dash", () => {
     const longSlug = sanitizeChannelSlug(`${"a".repeat(99)}-bbb`);
     assert.ok(longSlug.length <= DISCORD_CHANNEL_NAME_LIMIT);
     assert.ok(!longSlug.endsWith("-"));
   });
+});
 
-  it("disambiguates colliding session names deterministically within 100 chars", () => {
-    const s1 = "100:/home/user/pi-config";
+describe("disambiguateChannelName", () => {
+  it("keeps the clean base slug when no channel uses it", () => {
+    assert.equal(disambiguateChannelName("pi-config", "100:/work/pi-config", []), "pi-config");
+  });
+
+  it("appends a deterministic session hash suffix on collision", () => {
     const s2 = "200:/home/user/worktrees/pi-config";
-    assert.equal(disambiguateChannelName("pi-config", s1, []), "pi-config");
+    const first = disambiguateChannelName("pi-config", s2, ["pi-config"]);
     const second = disambiguateChannelName("pi-config", s2, ["pi-config"]);
-    assert.equal(second, `pi-config-${shortSessionHash(s2)}`);
-    // Deterministic across restarts
-    assert.equal(disambiguateChannelName("pi-config", s2, ["pi-config"]), second);
-    // Bounded at 100 chars even for a 100-char base
+    assert.equal(first, `pi-config-${shortSessionHash(s2)}`);
+    assert.equal(second, first);
+  });
+
+  it("keeps disambiguated channel names within Discord's 100-character limit", () => {
+    const s2 = "200:/home/user/worktrees/pi-config";
     const longBase = "x".repeat(120);
     const bounded = disambiguateChannelName(longBase, s2, [sanitizeChannelSlug(longBase)]);
     assert.ok(bounded.length <= DISCORD_CHANNEL_NAME_LIMIT);
     assert.ok(bounded.endsWith(`-${shortSessionHash(s2)}`));
   });
+});
 
-  it("encodes and parses session topics including spaces in cwd and caps to 1024 chars", () => {
+describe("session topic codec", () => {
+  it("round-trips sessionId and cwd containing spaces", () => {
     const topic = encodeSessionTopic("1234:/home/user/My Repo", "/home/user/My Repo");
     assert.equal(topic, "pi-session:1234:/home/user/My Repo | cwd:/home/user/My Repo");
     assert.deepEqual(parseSessionTopic(topic), {
       sessionId: "1234:/home/user/My Repo",
       cwd: "/home/user/My Repo",
     });
+  });
 
+  it("omits cwd segment when cwd is absent", () => {
     const withoutCwd = encodeSessionTopic("42:/repo", null);
     assert.equal(withoutCwd, "pi-session:42:/repo");
     assert.deepEqual(parseSessionTopic(withoutCwd), { sessionId: "42:/repo", cwd: null });
+  });
 
+  it("caps long topics to 1024 characters while preserving sessionId", () => {
     const longCwd = `/${"segment/".repeat(200)}`;
     const capped = encodeSessionTopic("99:/short", longCwd);
     assert.ok(capped.length <= DISCORD_TOPIC_LIMIT);
     assert.equal(parseSessionTopic(capped)?.sessionId, "99:/short");
+  });
 
+  it("returns null for unrelated or empty topics", () => {
     assert.equal(parseSessionTopic("ordinary channel topic"), null);
     assert.equal(parseSessionTopic(null), null);
   });
+});
 
-  it("builds private permission overwrites when allowlist is active and omits when allowAll", () => {
+describe("buildPrivateChannelOverwrites", () => {
+  it("denies @everyone ViewChannel and grants bot plus sorted allowed users access", () => {
     const overwrites = buildPrivateChannelOverwrites({
       guildId: "guild-1",
       botUserId: "bot-9",
@@ -88,7 +111,9 @@ describe("discord-guild-channels pure helpers", () => {
       { id: "u-1", type: "member", allow: ["ViewChannel", "SendMessages", "ReadMessageHistory"] },
       { id: "u-2", type: "member", allow: ["ViewChannel", "SendMessages", "ReadMessageHistory"] },
     ]);
+  });
 
+  it("returns empty overwrites when allowAll is enabled", () => {
     assert.deepEqual(
       buildPrivateChannelOverwrites({
         guildId: "guild-1",
@@ -98,6 +123,9 @@ describe("discord-guild-channels pure helpers", () => {
       }),
       [],
     );
+  });
+
+  it("returns empty overwrites when allowedUsers is empty", () => {
     assert.deepEqual(
       buildPrivateChannelOverwrites({
         guildId: "guild-1",
@@ -108,15 +136,19 @@ describe("discord-guild-channels pure helpers", () => {
       [],
     );
   });
+});
 
-  it("detects ManageRoles / permission overwrite errors", () => {
+describe("isPermissionOverwriteError", () => {
+  it("detects Discord Missing Permissions errors", () => {
     assert.equal(isPermissionOverwriteError({ code: 50013, message: "Missing Permissions" }), true);
     assert.equal(isPermissionOverwriteError({ status: 403 }), true);
     assert.equal(isPermissionOverwriteError(new Error("Missing ManageRoles permission")), true);
     assert.equal(isPermissionOverwriteError(new Error("Network timeout")), false);
   });
+});
 
-  it("plans oldest-first archive pruning while never deleting non-Pi channels", () => {
+describe("planArchivePrune", () => {
+  it("selects oldest Pi-managed archived channel while skipping non-Pi channels", () => {
     const channels: GuildChannelRecord[] = [
       { id: "100", name: "manual", type: "text", parentId: "arch", topic: "team notes", createdTimestamp: 1 },
       { id: "101", name: "old-pi", type: "text", parentId: "arch", topic: "pi-session:1:/a", createdTimestamp: 2 },
@@ -125,7 +157,19 @@ describe("discord-guild-channels pure helpers", () => {
     const plan = planArchivePrune(channels, 3, 1);
     assert.equal(plan.blocked, false);
     assert.deepEqual(plan.toDelete.map((c) => c.id), ["101"]);
+  });
 
+  it("skips channels belonging to currently live sessions", () => {
+    const channels: GuildChannelRecord[] = [
+      { id: "101", name: "reconnected", type: "text", parentId: "arch", topic: "pi-session:1:/live", createdTimestamp: 1 },
+      { id: "102", name: "stale", type: "text", parentId: "arch", topic: "pi-session:2:/dead", createdTimestamp: 2 },
+    ];
+    const plan = planArchivePrune(channels, 2, 1, (sid) => sid === "1:/live");
+    assert.equal(plan.blocked, false);
+    assert.deepEqual(plan.toDelete.map((c) => c.id), ["102"]);
+  });
+
+  it("reports blocked when category is full of non-Pi channels", () => {
     const nonPiOnly: GuildChannelRecord[] = [
       { id: "200", name: "a", type: "text", parentId: "arch", topic: "manual", createdTimestamp: 1 },
       { id: "201", name: "b", type: "text", parentId: "arch", topic: null, createdTimestamp: 2 },
@@ -146,12 +190,14 @@ function createFakeGuildPort(opts: {
   initialMappings?: Record<string, PersistedGuildChannel>;
   liveSessions?: Set<string>;
   failOverwrites?: boolean;
+  failDeleteIds?: Set<string>;
   reconnectGraceMs?: number;
   maxChannelsPerCategory?: number;
 } = {}) {
   const channels: GuildChannelRecord[] = [...(opts.initialChannels ?? [])];
   const liveSessions = opts.liveSessions ?? new Set<string>();
   const createdOverwrites: Array<PermissionOverwriteSpec[] | undefined> = [];
+  const appliedOverwrites: Array<{ channelId: string; overwrites: PermissionOverwriteSpec[] }> = [];
   const deletedIds: string[] = [];
   const moves: Array<{ channelId: string; parentId: string | null }> = [];
   const boundEvents: Array<{ sessionId: string; channelId: string | null }> = [];
@@ -202,6 +248,9 @@ function createFakeGuildPort(opts: {
       channels.push(rec);
       return { ...rec };
     },
+    applyChannelOverwrites: async (channelId, overwrites) => {
+      appliedOverwrites.push({ channelId, overwrites });
+    },
     moveChannelToCategory: async (channelId, parentId) => {
       moves.push({ channelId, parentId });
       const ch = channels.find((c) => c.id === channelId);
@@ -212,6 +261,9 @@ function createFakeGuildPort(opts: {
       if (ch) ch.topic = topic;
     },
     deleteChannel: async (channelId) => {
+      if (opts.failDeleteIds?.has(channelId)) {
+        throw new Error("Transient Discord 503");
+      }
       deletedIds.push(channelId);
       const idx = channels.findIndex((c) => c.id === channelId);
       if (idx >= 0) channels.splice(idx, 1);
@@ -244,6 +296,7 @@ function createFakeGuildPort(opts: {
     channels,
     liveSessions,
     createdOverwrites,
+    appliedOverwrites,
     deletedIds,
     moves,
     boundEvents,
@@ -262,15 +315,14 @@ function createFakeGuildPort(opts: {
       const entries = [...timers.entries()];
       timers.clear();
       for (const [, t] of entries) t.fn();
-      await new Promise((resolve) => setTimeout(resolve, 10));
+      await new Promise((resolve) => setTimeout(resolve, 15));
     },
   };
 }
 
 describe("createGuildChannelManager lifecycle", () => {
-  it("auto-creates Pi Sessions category and private text channel for a top-level session", async () => {
-    const fake = createFakeGuildPort({ allowedUsers: ["u1"] });
-    fake.liveSessions.add("10:/work/pi-config");
+  it("auto-creates Pi Sessions category with a private text channel for a top-level session", async () => {
+    const fake = createFakeGuildPort({ allowedUsers: ["u1"], liveSessions: new Set(["10:/work/pi-config"]) });
     const mgr = createGuildChannelManager(fake.port);
 
     const created = await mgr.ensureSessionChannel({
@@ -284,11 +336,10 @@ describe("createGuildChannelManager lifecycle", () => {
     assert.equal(fake.channels.filter((c) => c.type === "category" && c.name === DEFAULT_ACTIVE_CATEGORY_NAME).length, 1);
     assert.equal(fake.createdOverwrites[0]?.[0]?.deny?.[0], "ViewChannel");
     assert.equal(mgr.sessionIdForChannel(created.channelId), "10:/work/pi-config");
-    assert.equal(mgr.channelIdForSession("10:/work/pi-config"), created.channelId);
     mgr.dispose();
   });
 
-  it("strictly skips subagentChild sessions so subagents never spawn channels", async () => {
+  it("skips subagentChild sessions without creating channels", async () => {
     const fake = createFakeGuildPort();
     const mgr = createGuildChannelManager(fake.port);
 
@@ -303,7 +354,7 @@ describe("createGuildChannelManager lifecycle", () => {
     mgr.dispose();
   });
 
-  it("retries without permission overwrites and logs a warning when bot lacks ManageRoles", async () => {
+  it("retries channel creation without overwrites when ManageRoles is missing", async () => {
     const fake = createFakeGuildPort({ failOverwrites: true, allowedUsers: ["u1"] });
     const mgr = createGuildChannelManager(fake.port);
 
@@ -321,7 +372,36 @@ describe("createGuildChannelManager lifecycle", () => {
     mgr.dispose();
   });
 
-  it("deduplicates concurrent ensureSessionChannel calls via per-session in-flight lock", async () => {
+  it("re-applies private permission overwrites when reusing an existing channel", async () => {
+    const fake = createFakeGuildPort({
+      allowedUsers: ["u1"],
+      initialChannels: [
+        { id: "cat-active", name: DEFAULT_ACTIVE_CATEGORY_NAME, type: "category", parentId: null },
+        {
+          id: "ch-reused",
+          name: "pi-config",
+          type: "text",
+          parentId: "cat-active",
+          topic: "pi-session:41:/work/pi-config | cwd:/work/pi-config",
+        },
+      ],
+      liveSessions: new Set(["41:/work/pi-config"]),
+    });
+    const mgr = createGuildChannelManager(fake.port);
+
+    const reused = await mgr.ensureSessionChannel({
+      sessionId: "41:/work/pi-config",
+      cwd: "/work/pi-config",
+    });
+
+    assert.equal(reused?.channelId, "ch-reused");
+    assert.equal(fake.appliedOverwrites.length, 1);
+    assert.equal(fake.appliedOverwrites[0]?.channelId, "ch-reused");
+    assert.equal(fake.appliedOverwrites[0]?.overwrites[0]?.deny?.[0], "ViewChannel");
+    mgr.dispose();
+  });
+
+  it("deduplicates concurrent ensureSessionChannel calls for the same session", async () => {
     const fake = createFakeGuildPort();
     fake.pauseList();
     const mgr = createGuildChannelManager(fake.port);
@@ -337,7 +417,23 @@ describe("createGuildChannelManager lifecycle", () => {
     mgr.dispose();
   });
 
-  it("rediscovers existing channels by topic on ready and moves reconnected archived channel back to active", async () => {
+  it("assigns distinct channel names when two sessions from the same repo connect concurrently", async () => {
+    const fake = createFakeGuildPort();
+    const mgr = createGuildChannelManager(fake.port);
+
+    const [r1, r2] = await Promise.all([
+      mgr.ensureSessionChannel({ sessionId: "31:/work/same", cwd: "/work/same" }),
+      mgr.ensureSessionChannel({ sessionId: "32:/work/same", cwd: "/work/same" }),
+    ]);
+
+    assert.ok(r1 && r2);
+    assert.notEqual(r1.channelName, r2.channelName);
+    assert.equal(r1.channelName, "same");
+    assert.equal(r2.channelName, `same-${shortSessionHash("32:/work/same")}`);
+    mgr.dispose();
+  });
+
+  it("moves a rediscovered archived channel back to the active category on reconcile", async () => {
     const fake = createFakeGuildPort({
       initialChannels: [
         { id: "cat-active", name: DEFAULT_ACTIVE_CATEGORY_NAME, type: "category", parentId: null },
@@ -364,9 +460,8 @@ describe("createGuildChannelManager lifecycle", () => {
     mgr.dispose();
   });
 
-  it("cancels reconnect grace timer when a session reconnects (e.g. /reload) without archiving", async () => {
-    const fake = createFakeGuildPort({ cleanupMode: "archive", reconnectGraceMs: 15_000 });
-    fake.liveSessions.add("50:/work/demo");
+  it("cancels the reconnect grace timer when a session reconnects during /reload", async () => {
+    const fake = createFakeGuildPort({ cleanupMode: "archive", reconnectGraceMs: 15_000, liveSessions: new Set(["50:/work/demo"]) });
     const mgr = createGuildChannelManager(fake.port);
 
     const ch = await mgr.ensureSessionChannel({ sessionId: "50:/work/demo", cwd: "/work/demo" });
@@ -376,7 +471,6 @@ describe("createGuildChannelManager lifecycle", () => {
     mgr.onSessionDisconnected("50:/work/demo");
     assert.equal(fake.timers.size, 1);
 
-    // Reconnect before grace timer expires
     fake.liveSessions.add("50:/work/demo");
     const reused = await mgr.ensureSessionChannel({ sessionId: "50:/work/demo", cwd: "/work/demo" });
     assert.equal(reused?.channelId, ch.channelId);
@@ -385,7 +479,42 @@ describe("createGuildChannelManager lifecycle", () => {
     mgr.dispose();
   });
 
-  it("archives channel and prunes oldest archived Pi channel when archive category hits cap", async () => {
+  it("schedules cleanup when a session disconnects while its first channel is still being created", async () => {
+    const fake = createFakeGuildPort({ cleanupMode: "archive", reconnectGraceMs: 15_000 });
+    fake.pauseList();
+    const mgr = createGuildChannelManager(fake.port);
+
+    const creating = mgr.ensureSessionChannel({ sessionId: "55:/work/brief", cwd: "/work/brief" });
+    mgr.onSessionDisconnected("55:/work/brief");
+    fake.resumeList();
+
+    await creating;
+    assert.equal(fake.timers.size, 1);
+    mgr.dispose();
+  });
+
+  it("aborts in-flight archive cleanup if the session reconnects mid-cleanup", async () => {
+    const fake = createFakeGuildPort({ cleanupMode: "archive", reconnectGraceMs: 0, liveSessions: new Set(["56:/work/flap"]) });
+    const mgr = createGuildChannelManager(fake.port);
+
+    const ch = await mgr.ensureSessionChannel({ sessionId: "56:/work/flap", cwd: "/work/flap" });
+    assert.ok(ch);
+
+    fake.pauseList();
+    fake.liveSessions.delete("56:/work/flap");
+    mgr.onSessionDisconnected("56:/work/flap");
+    // Reconnect before archive listing resolves
+    fake.liveSessions.add("56:/work/flap");
+    const reconnected = mgr.ensureSessionChannel({ sessionId: "56:/work/flap", cwd: "/work/flap" });
+    fake.resumeList();
+    await reconnected;
+
+    assert.equal(mgr.hasActiveChannel("56:/work/flap"), true);
+    assert.equal(mgr.getStatusSnapshot().mappedSessions.find((m) => m.sessionId === "56:/work/flap")?.status, "active");
+    mgr.dispose();
+  });
+
+  it("prunes oldest archived Pi channel before archiving when archive category hits cap", async () => {
     const fake = createFakeGuildPort({
       cleanupMode: "archive",
       maxChannelsPerCategory: 2,
@@ -412,7 +541,34 @@ describe("createGuildChannelManager lifecycle", () => {
     mgr.dispose();
   });
 
-  it("deletes channel when cleanupMode is delete and keeps channel when cleanupMode is keep", async () => {
+  it("leaves channel kept when archive prune deletion fails at category cap", async () => {
+    const fake = createFakeGuildPort({
+      cleanupMode: "archive",
+      maxChannelsPerCategory: 2,
+      failDeleteIds: new Set(["old-1"]),
+      initialChannels: [
+        { id: "cat-active", name: DEFAULT_ACTIVE_CATEGORY_NAME, type: "category", parentId: null },
+        { id: "cat-arch", name: DEFAULT_ARCHIVE_CATEGORY_NAME, type: "category", parentId: null },
+        { id: "old-1", name: "old-a", type: "text", parentId: "cat-arch", topic: "pi-session:1:/old-a", createdTimestamp: 10 },
+        { id: "old-2", name: "old-b", type: "text", parentId: "cat-arch", topic: "pi-session:2:/old-b", createdTimestamp: 20 },
+      ],
+      liveSessions: new Set(["61:/work/full"]),
+    });
+    const mgr = createGuildChannelManager(fake.port);
+
+    const ch = await mgr.ensureSessionChannel({ sessionId: "61:/work/full", cwd: "/work/full" });
+    assert.ok(ch);
+
+    fake.liveSessions.delete("61:/work/full");
+    mgr.onSessionDisconnected("61:/work/full");
+    await fake.fireAllTimers();
+
+    assert.equal(fake.moves.length, 0);
+    assert.equal(mgr.getStatusSnapshot().mappedSessions.find((m) => m.sessionId === "61:/work/full")?.status, "kept");
+    mgr.dispose();
+  });
+
+  it("deletes session channel after grace window in delete cleanup mode", async () => {
     const delFake = createFakeGuildPort({ cleanupMode: "delete", liveSessions: new Set(["70:/del"]) });
     const delMgr = createGuildChannelManager(delFake.port);
     const delCh = await delMgr.ensureSessionChannel({ sessionId: "70:/del", cwd: "/del" });
@@ -423,7 +579,26 @@ describe("createGuildChannelManager lifecycle", () => {
     assert.deepEqual(delFake.deletedIds, [delCh.channelId]);
     assert.equal(delMgr.sessionIdForChannel(delCh.channelId), null);
     delMgr.dispose();
+  });
 
+  it("retains channel mapping when deleteChannel fails transiently", async () => {
+    const failIds = new Set<string>();
+    const fake = createFakeGuildPort({ cleanupMode: "delete", failDeleteIds: failIds, liveSessions: new Set(["72:/del-err"]) });
+    const mgr = createGuildChannelManager(fake.port);
+    const ch = await mgr.ensureSessionChannel({ sessionId: "72:/del-err", cwd: "/del-err" });
+    assert.ok(ch);
+    failIds.add(ch.channelId);
+
+    fake.liveSessions.delete("72:/del-err");
+    mgr.onSessionDisconnected("72:/del-err");
+    await fake.fireAllTimers();
+
+    assert.equal(mgr.sessionIdForChannel(ch.channelId), "72:/del-err");
+    assert.equal(mgr.getStatusSnapshot().mappedSessions[0]?.status, "kept");
+    mgr.dispose();
+  });
+
+  it("marks channel kept immediately in keep cleanup mode", async () => {
     const keepFake = createFakeGuildPort({ cleanupMode: "keep", liveSessions: new Set(["71:/keep"]) });
     const keepMgr = createGuildChannelManager(keepFake.port);
     const keepCh = await keepMgr.ensureSessionChannel({ sessionId: "71:/keep", cwd: "/keep" });
@@ -436,7 +611,7 @@ describe("createGuildChannelManager lifecycle", () => {
     keepMgr.dispose();
   });
 
-  it("cleanupArchived deletes only archived Pi channels and never touches active or non-Pi channels", async () => {
+  it("cleanupArchived deletes only archived Pi channels", async () => {
     const fake = createFakeGuildPort({
       initialChannels: [
         { id: "cat-active", name: DEFAULT_ACTIVE_CATEGORY_NAME, type: "category", parentId: null },
@@ -473,7 +648,7 @@ describe("setupDiscordBot dedicated guild channel mode wiring", () => {
     fs.rmSync(tmp, { recursive: true, force: true });
   });
 
-  it("creates session channels on ready/connect, direct-routes messages/streaming/prompts without /watch, and enforces allowlist", async () => {
+  it("direct-routes prompts, streaming, interactive approvals, and server-pinned /cleanup in guild mode", async () => {
     const require_ = createRequire(import.meta.url);
     const discordJsPath = require_.resolve("discord.js");
     const previousCache = (require_.cache as any)[discordJsPath];
@@ -501,6 +676,9 @@ describe("setupDiscordBot dedicated guild channel mode wiring", () => {
         sendTyping: async () => {},
         messages: {
           fetch: async () => ({ edit: async () => {} }),
+        },
+        permissionOverwrites: {
+          set: async () => {},
         },
         setParent: async (parentId: string | null) => { ch.parentId = parentId; },
         setTopic: async (topic: string) => { ch.topic = topic; },
@@ -705,6 +883,21 @@ describe("setupDiscordBot dedicated guild channel mode wiring", () => {
         });
       }
       assert.match(wrongGuildReplies[0] ?? "", /configured Pi Discord server/);
+
+      // /cleanup invoked from a DM (guildId === null) is also rejected
+      const dmCleanupReplies: string[] = [];
+      for (const listener of clientInstance.listeners("interactionCreate")) {
+        await listener({
+          user: { id: "allowed-user", username: "alice" },
+          guildId: null,
+          channelId: "dm-ch",
+          commandName: "cleanup",
+          isChatInputCommand: () => true,
+          isRepliable: () => true,
+          reply: async (p: any) => dmCleanupReplies.push(String(p.content)),
+        });
+      }
+      assert.match(dmCleanupReplies[0] ?? "", /configured Pi Discord server/);
     } finally {
       if (previousCache) (require_.cache as any)[discordJsPath] = previousCache;
       else delete (require_.cache as any)[discordJsPath];

@@ -197,11 +197,20 @@ export function buildPrivateChannelOverwrites(opts: {
 /** Detect Discord REST/permission errors caused by missing `ManageRoles` when applying overwrites. */
 export function isPermissionOverwriteError(error: unknown): boolean {
   if (!error || typeof error !== "object") {
-    return /missing permissions|manage.?roles|permission.?overwrites|50013|forbidden/i.test(String(error ?? ""));
+    return /missing permissions|manage.?roles|permission.?overwrites|50013/i.test(String(error ?? ""));
   }
   const rec = error as Record<string, unknown>;
   if (rec.code === 50013 || rec.status === 403) return true;
-  return /missing permissions|manage.?roles|permission.?overwrites|50013|forbidden/i.test(String(rec.message ?? error));
+  return /missing permissions|manage.?roles|permission.?overwrites|50013/i.test(String(rec.message ?? error));
+}
+
+function isUnknownChannelError(error: unknown): boolean {
+  if (!error || typeof error !== "object") {
+    return /unknown channel|10003/i.test(String(error ?? ""));
+  }
+  const rec = error as Record<string, unknown>;
+  if (rec.code === 10003 || rec.status === 404) return true;
+  return /unknown channel|10003/i.test(String(rec.message ?? error));
 }
 
 function compareOldestFirst(a: GuildChannelRecord, b: GuildChannelRecord): number {
@@ -219,19 +228,26 @@ function compareOldestFirst(a: GuildChannelRecord, b: GuildChannelRecord): numbe
 /**
  * Plan oldest-first pruning of Pi-managed archived channels before adding `neededSlots`
  * channel(s) to a category capped at `maxPerCategory` (Discord's hard limit is 50).
- * Never prunes channels that do not carry a `pi-session:` topic.
+ * Never prunes channels that do not carry a `pi-session:` topic or belong to a live session.
  */
 export function planArchivePrune(
   channelsInArchive: ReadonlyArray<GuildChannelRecord>,
   maxPerCategory = DISCORD_CATEGORY_CHANNEL_LIMIT,
   neededSlots = 1,
+  isSessionLive?: (sessionId: string) => boolean,
 ): { toDelete: GuildChannelRecord[]; remainingCount: number; blocked: boolean } {
   const excess = channelsInArchive.length + neededSlots - maxPerCategory;
   if (excess <= 0) {
     return { toDelete: [], remainingCount: channelsInArchive.length, blocked: false };
   }
   const prunable = channelsInArchive
-    .filter((ch) => ch.type === "text" && parseSessionTopic(ch.topic) !== null)
+    .filter((ch) => {
+      if (ch.type !== "text") return false;
+      const parsed = parseSessionTopic(ch.topic);
+      if (!parsed) return false;
+      if (isSessionLive && isSessionLive(parsed.sessionId)) return false;
+      return true;
+    })
     .sort(compareOldestFirst);
   const toDelete = prunable.slice(0, excess);
   const remainingCount = channelsInArchive.length - toDelete.length;
@@ -273,6 +289,8 @@ export interface GuildChannelPort {
     reason: string;
   }) => Promise<GuildChannelRecord>;
   moveChannelToCategory: (channelId: string, parentId: string | null, reason: string) => Promise<void>;
+  /** Re-apply private permission overwrites on a reused session channel. */
+  applyChannelOverwrites?: (channelId: string, overwrites: PermissionOverwriteSpec[], reason: string) => Promise<void>;
   setChannelTopic?: (channelId: string, topic: string) => Promise<void>;
   deleteChannel: (channelId: string, reason: string) => Promise<void>;
   isSessionLive: (sessionId: string) => boolean;
@@ -328,6 +346,21 @@ export function createGuildChannelManager(port: GuildChannelPort): GuildChannelM
   const inFlight = new Map<string, Promise<PersistedGuildChannel | null>>();
   const categoryInFlight = new Map<"active" | "archive", Promise<string | null>>();
   const graceTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  const sessionGen = new Map<string, number>();
+  const disconnectedWhileInFlight = new Set<string>();
+  let guildOpQueue: Promise<unknown> = Promise.resolve();
+
+  function enqueueGuildOp<T>(fn: () => Promise<T>): Promise<T> {
+    const next = guildOpQueue.then(fn, fn);
+    guildOpQueue = next.then(() => undefined, () => undefined);
+    return next;
+  }
+
+  function bumpSessionGen(sessionId: string): number {
+    const next = (sessionGen.get(sessionId) ?? 0) + 1;
+    sessionGen.set(sessionId, next);
+    return next;
+  }
 
   for (const [sessionId, entry] of Object.entries(port.initialMappings ?? {})) {
     if (entry.guildId !== port.guildId) continue;
@@ -441,11 +474,14 @@ export function createGuildChannelManager(port: GuildChannelPort): GuildChannelM
     if (!sessionId) return null;
 
     clearGraceTimer(sessionId);
+    disconnectedWhileInFlight.delete(sessionId);
+    bumpSessionGen(sessionId);
 
     const running = inFlight.get(sessionId);
     if (running) return running;
 
-    const work = (async (): Promise<PersistedGuildChannel | null> => {
+    const work = enqueueGuildOp(async (): Promise<PersistedGuildChannel | null> => {
+      if (disposed) return null;
       let channels: GuildChannelRecord[];
       try {
         channels = await port.listGuildChannels();
@@ -456,6 +492,12 @@ export function createGuildChannelManager(port: GuildChannelPort): GuildChannelM
 
       const activeCategoryId = await ensureCategory("active", channels);
       const expectedTopic = encodeSessionTopic(sessionId, session.cwd ?? null);
+      const overwrites = buildPrivateChannelOverwrites({
+        guildId: port.guildId,
+        botUserId: port.getBotUserId(),
+        allowedUsers: port.allowedUsers,
+        allowAll: port.allowAll,
+      });
 
       // Priority 1: match by channel topic (`pi-session:<sessionId>`).
       let existing = channels.find(
@@ -474,6 +516,26 @@ export function createGuildChannelManager(port: GuildChannelPort): GuildChannelM
       }
 
       if (existing) {
+        // Re-apply private overwrites before binding so a previously public or drifted channel cannot expose the session.
+        if (overwrites.length > 0 && port.applyChannelOverwrites) {
+          try {
+            await port.applyChannelOverwrites(existing.id, overwrites, `enforce pi session privacy ${sessionId}`);
+          } catch (error) {
+            if (isPermissionOverwriteError(error)) {
+              log.warn("reused channel overwrite enforcement failed (missing ManageRoles?); channel inherits server visibility", {
+                sessionId,
+                channelId: existing.id,
+                error: String(error),
+              });
+            } else {
+              log.warn("failed to re-apply channel overwrites on reused channel", {
+                sessionId,
+                channelId: existing.id,
+                error: String(error),
+              });
+            }
+          }
+        }
         // Move back to the active category if it was archived or elsewhere (respecting the 50-channel cap).
         if (activeCategoryId && existing.parentId !== activeCategoryId) {
           const activeCount = channels.filter((ch) => ch.parentId === activeCategoryId).length;
@@ -546,12 +608,6 @@ export function createGuildChannelManager(port: GuildChannelPort): GuildChannelM
         .filter((ch) => ch.type === "text" && (!archiveId || ch.parentId !== archiveId))
         .map((ch) => ch.name);
       const channelName = disambiguateChannelName(deriveBaseName(session), sessionId, takenNames);
-      const overwrites = buildPrivateChannelOverwrites({
-        guildId: port.guildId,
-        botUserId: port.getBotUserId(),
-        allowedUsers: port.allowedUsers,
-        allowAll: port.allowAll,
-      });
 
       let created: GuildChannelRecord;
       try {
@@ -564,7 +620,7 @@ export function createGuildChannelManager(port: GuildChannelPort): GuildChannelM
         });
       } catch (error) {
         if (overwrites.length > 0 && isPermissionOverwriteError(error)) {
-          log.warn("guild channel creation with private overwrites failed; retrying without overwrites", {
+          log.warn("guild channel creation with private overwrites failed; retrying without overwrites (inherits server visibility)", {
             sessionId,
             channelName,
             error: String(error),
@@ -611,124 +667,150 @@ export function createGuildChannelManager(port: GuildChannelPort): GuildChannelM
         privateOverwrites: overwrites.length > 0,
       });
       return record;
-    })().finally(() => inFlight.delete(sessionId));
+    }).finally(() => {
+      inFlight.delete(sessionId);
+      if (disconnectedWhileInFlight.delete(sessionId) && !disposed && mappings.has(sessionId)) {
+        onSessionDisconnected(sessionId);
+      }
+    });
 
     inFlight.set(sessionId, work);
     return work;
   }
 
-  async function applyCleanup(sessionId: string): Promise<void> {
-    if (disposed) return;
-    if (port.isSessionLive(sessionId)) {
-      log.debug("skipping channel cleanup; session is live again", { sessionId });
-      return;
-    }
-    const current = mappings.get(sessionId);
-    if (!current) return;
-
-    if (port.cleanupMode === "keep") {
-      setMapping(sessionId, { ...current, status: "kept", updatedAt: now() });
-      log.info("kept session channel after disconnect", { sessionId, channelId: current.channelId });
-      return;
-    }
-
-    if (port.cleanupMode === "delete") {
-      try {
-        await port.deleteChannel(current.channelId, `pi session ended ${sessionId}`);
-        log.info("deleted session channel after disconnect", {
-          sessionId,
-          channelId: current.channelId,
-          channelName: current.channelName,
-        });
-      } catch (error) {
-        log.warn("failed to delete session channel", {
-          sessionId,
-          channelId: current.channelId,
-          error: String(error),
-        });
+  async function applyCleanup(sessionId: string, startGen: number): Promise<void> {
+    await enqueueGuildOp(async () => {
+      const isStale = () => disposed || port.isSessionLive(sessionId) || (sessionGen.get(sessionId) ?? 0) !== startGen;
+      if (isStale()) {
+        log.debug("skipping channel cleanup; session reconnected or superseded", { sessionId });
+        return;
       }
-      removeMapping(sessionId);
-      return;
-    }
+      const current = mappings.get(sessionId);
+      if (!current) return;
 
-    // cleanupMode === "archive"
-    let channels: GuildChannelRecord[];
-    try {
-      channels = await port.listGuildChannels();
-    } catch (error) {
-      log.warn("failed to list guild channels during archive", { sessionId, error: String(error) });
-      return;
-    }
-    const targetChannel = channels.find((ch) => ch.id === current.channelId && ch.type === "text");
-    if (!targetChannel) {
-      removeMapping(sessionId);
-      return;
-    }
+      if (port.cleanupMode === "keep") {
+        setMapping(sessionId, { ...current, status: "kept", updatedAt: now() });
+        log.info("kept session channel after disconnect", { sessionId, channelId: current.channelId });
+        return;
+      }
 
-    const archiveCategoryId = await ensureCategory("archive", channels);
-    if (!archiveCategoryId) {
-      log.warn("archive category unavailable; marking session channel kept", {
-        sessionId,
-        channelId: current.channelId,
-      });
-      setMapping(sessionId, { ...current, status: "kept", updatedAt: now() });
-      return;
-    }
-
-    if (targetChannel.parentId !== archiveCategoryId) {
-      const channelsInArchive = channels.filter((ch) => ch.parentId === archiveCategoryId);
-      const prunePlan = planArchivePrune(channelsInArchive, maxPerCategory, 1);
-      for (const oldChannel of prunePlan.toDelete) {
+      if (port.cleanupMode === "delete") {
         try {
-          await port.deleteChannel(oldChannel.id, "pi archive category reached 50-channel cap");
-          const oldSessionId = parseSessionTopic(oldChannel.topic)?.sessionId ?? channelToSession.get(oldChannel.id);
-          if (oldSessionId) removeMapping(oldSessionId);
-          log.info("pruned oldest archived pi channel to stay under category cap", {
-            prunedChannelId: oldChannel.id,
-            prunedChannelName: oldChannel.name,
-            archiveCategoryId,
+          await port.deleteChannel(current.channelId, `pi session ended ${sessionId}`);
+          log.info("deleted session channel after disconnect", {
+            sessionId,
+            channelId: current.channelId,
+            channelName: current.channelName,
           });
+          if (!isStale()) removeMapping(sessionId);
         } catch (error) {
-          log.warn("failed to prune archived channel", {
-            prunedChannelId: oldChannel.id,
+          if (isUnknownChannelError(error)) {
+            if (!isStale()) removeMapping(sessionId);
+            return;
+          }
+          log.warn("failed to delete session channel; keeping mapping for retry", {
+            sessionId,
+            channelId: current.channelId,
             error: String(error),
           });
+          if (!isStale()) setMapping(sessionId, { ...current, status: "kept", updatedAt: now() });
         }
+        return;
       }
-      if (prunePlan.blocked) {
-        log.warn("archive category is full with non-pi channels; leaving channel in place", {
+
+      // cleanupMode === "archive"
+      let channels: GuildChannelRecord[];
+      try {
+        channels = await port.listGuildChannels();
+      } catch (error) {
+        log.warn("failed to list guild channels during archive", { sessionId, error: String(error) });
+        return;
+      }
+      if (isStale()) return;
+
+      const targetChannel = channels.find((ch) => ch.id === current.channelId && ch.type === "text");
+      if (!targetChannel) {
+        removeMapping(sessionId);
+        return;
+      }
+
+      const archiveCategoryId = await ensureCategory("archive", channels);
+      if (isStale()) return;
+      if (!archiveCategoryId) {
+        log.warn("archive category unavailable; marking session channel kept", {
           sessionId,
           channelId: current.channelId,
-          archiveCategoryId,
-          limit: maxPerCategory,
         });
         setMapping(sessionId, { ...current, status: "kept", updatedAt: now() });
         return;
       }
-      try {
-        await port.moveChannelToCategory(current.channelId, archiveCategoryId, `pi session archived ${sessionId}`);
-        log.info("archived session channel", {
-          sessionId,
-          channelId: current.channelId,
-          channelName: current.channelName,
-          archiveCategoryId,
-        });
-      } catch (error) {
-        log.warn("failed to move session channel to archive category", {
-          sessionId,
-          channelId: current.channelId,
-          archiveCategoryId,
-          error: String(error),
-        });
-        return;
-      }
-    }
 
-    setMapping(sessionId, { ...current, status: "archived", updatedAt: now() });
+      if (targetChannel.parentId !== archiveCategoryId) {
+        const channelsInArchive = channels.filter((ch) => ch.parentId === archiveCategoryId);
+        const prunePlan = planArchivePrune(channelsInArchive, maxPerCategory, 1, port.isSessionLive);
+        let prunedCount = 0;
+        for (const oldChannel of prunePlan.toDelete) {
+          if (isStale()) return;
+          const oldSessionId = parseSessionTopic(oldChannel.topic)?.sessionId ?? channelToSession.get(oldChannel.id);
+          if (oldSessionId && port.isSessionLive(oldSessionId)) continue;
+          try {
+            await port.deleteChannel(oldChannel.id, "pi archive category reached 50-channel cap");
+            prunedCount += 1;
+            if (oldSessionId) removeMapping(oldSessionId);
+            log.info("pruned oldest archived pi channel to stay under category cap", {
+              prunedChannelId: oldChannel.id,
+              prunedChannelName: oldChannel.name,
+              archiveCategoryId,
+            });
+          } catch (error) {
+            log.warn("failed to prune archived channel", {
+              prunedChannelId: oldChannel.id,
+              error: String(error),
+            });
+          }
+        }
+        if (isStale()) return;
+        if (channelsInArchive.length - prunedCount + 1 > maxPerCategory) {
+          log.warn("archive category remains at channel limit after pruning; leaving channel kept in place", {
+            sessionId,
+            channelId: current.channelId,
+            archiveCategoryId,
+            limit: maxPerCategory,
+          });
+          setMapping(sessionId, { ...current, status: "kept", updatedAt: now() });
+          return;
+        }
+        try {
+          await port.moveChannelToCategory(current.channelId, archiveCategoryId, `pi session archived ${sessionId}`);
+          log.info("archived session channel", {
+            sessionId,
+            channelId: current.channelId,
+            channelName: current.channelName,
+            archiveCategoryId,
+          });
+        } catch (error) {
+          log.warn("failed to move session channel to archive category", {
+            sessionId,
+            channelId: current.channelId,
+            archiveCategoryId,
+            error: String(error),
+          });
+          return;
+        }
+      }
+
+      if (!isStale()) {
+        setMapping(sessionId, { ...current, status: "archived", updatedAt: now() });
+      }
+    });
   }
 
   function onSessionDisconnected(sessionId: string): void {
     if (disposed) return;
+    if (inFlight.has(sessionId)) {
+      disconnectedWhileInFlight.add(sessionId);
+      return;
+    }
     const current = mappings.get(sessionId);
     if (!current) return;
     if (current.status === "archived") return;
@@ -741,8 +823,9 @@ export function createGuildChannelManager(port: GuildChannelPort): GuildChannelM
 
     if (graceTimers.has(sessionId)) return;
 
+    const startGen = sessionGen.get(sessionId) ?? 0;
     if (graceMs <= 0) {
-      void applyCleanup(sessionId);
+      void applyCleanup(sessionId, startGen);
       return;
     }
 
@@ -754,7 +837,7 @@ export function createGuildChannelManager(port: GuildChannelPort): GuildChannelM
     });
     const handle = scheduleTimer(() => {
       graceTimers.delete(sessionId);
-      void applyCleanup(sessionId);
+      void applyCleanup(sessionId, startGen);
     }, graceMs);
     graceTimers.set(sessionId, handle);
   }
