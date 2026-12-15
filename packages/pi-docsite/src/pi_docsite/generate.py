@@ -143,8 +143,6 @@ def _install_skill(target: str, docs_dir: Path, home: Path | None = None) -> lis
             raise ValueError(f"Refusing to overwrite symlink: {dest}")
         dest.parent.mkdir(parents=True, exist_ok=True)
         resolved_parent = dest.parent.resolve()
-        if not resolved_parent.is_dir():
-            raise ValueError(f"Skill destination parent is not a directory: {dest.parent}")
 
     final_dest = resolved_parent / dest.name
     if dest.is_symlink() or final_dest.is_symlink():
@@ -161,6 +159,8 @@ def _install_skill(target: str, docs_dir: Path, home: Path | None = None) -> lis
             handle.write(content)
             handle.flush()
         os.chmod(tmp_path, 0o644)
+        if dest.parent.resolve() != resolved_parent:
+            raise ValueError(f"Skill destination parent changed during install: {dest.parent}")
         if dest.is_symlink() or final_dest.is_symlink():
             raise ValueError(f"Refusing to overwrite symlink: {dest}")
         os.replace(tmp_path, final_dest)

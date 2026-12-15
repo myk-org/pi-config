@@ -337,17 +337,13 @@ def test_qodo_hardening_lint_and_skill_security(
     assert "[broken-local-image]" in idx_out
 
 
-def test_install_skill_allows_dotfiles_symlinked_home_and_rejects_leaf_symlink(
-    tmp_path: Path, monkeypatch: MonkeyPatch, capsys: pytest.CaptureFixture[str]
-) -> None:
+def test_install_skill_follows_in_home_pi_dotfiles_symlink(tmp_path: Path, monkeypatch: MonkeyPatch) -> None:
     docs = _setup(tmp_path, monkeypatch, ["alpha"])
     home = tmp_path / "home"
-    home.mkdir(exist_ok=True)
-
-    # 1. Dotfiles symlink inside $HOME (~/.pi -> ~/dotfiles/.pi).
     dotfiles_pi = home / "dotfiles" / ".pi"
     dotfiles_pi.mkdir(parents=True)
     (home / ".pi").symlink_to(dotfiles_pi)
+
     installed = generate_docs._install_skill("pi", docs, home=home)
     assert installed == [home / ".pi" / "agent" / "skills" / "pi-docsite" / "SKILL.md"]
     assert (dotfiles_pi / "agent" / "skills" / "pi-docsite" / "SKILL.md").read_bytes() == (
@@ -355,31 +351,77 @@ def test_install_skill_allows_dotfiles_symlinked_home_and_rejects_leaf_symlink(
     )
     assert generate_docs._skill_notice(docs, home=home) is None
 
-    # 2. Dotfiles symlink targeting outside $HOME (~/.agents -> /external/.agents).
-    ext_dotfiles_agents = tmp_path / "external_dotfiles" / ".agents"
-    ext_dotfiles_agents.mkdir(parents=True)
-    (home / ".agents").symlink_to(ext_dotfiles_agents)
-    installed_agents = generate_docs._install_skill("agents", docs, home=home)
-    assert installed_agents == [home / ".agents" / "skills" / "pi-docsite" / "SKILL.md"]
-    assert (ext_dotfiles_agents / "skills" / "pi-docsite" / "SKILL.md").is_file()
 
-    # 3. Leaf SKILL.md symlink is still refused on home targets (never clobber symlink target).
+def test_install_skill_follows_external_pi_dotfiles_symlink(tmp_path: Path, monkeypatch: MonkeyPatch) -> None:
+    docs = _setup(tmp_path, monkeypatch, ["alpha"])
+    home = tmp_path / "home"
+    ext_dotfiles_pi = tmp_path / "external_dotfiles" / ".pi"
+    ext_dotfiles_pi.mkdir(parents=True)
+    (home / ".pi").symlink_to(ext_dotfiles_pi)
+
+    installed = generate_docs._install_skill("pi", docs, home=home)
+    assert installed == [home / ".pi" / "agent" / "skills" / "pi-docsite" / "SKILL.md"]
+    assert (ext_dotfiles_pi / "agent" / "skills" / "pi-docsite" / "SKILL.md").read_bytes() == (
+        generate_docs._bundled_skill_path().read_bytes()
+    )
+    assert generate_docs._skill_notice(docs, home=home) is None
+
+
+def test_install_skill_rejects_leaf_symlink_on_home_target(tmp_path: Path, monkeypatch: MonkeyPatch) -> None:
+    docs = _setup(tmp_path, monkeypatch, ["alpha"])
+    home = tmp_path / "home"
     outside = tmp_path / "outside"
     outside.mkdir()
     sentinel = outside / "sentinel.txt"
     sentinel.write_text("untouched", encoding="utf-8")
+
     claude_dir = home / ".claude" / "skills" / "pi-docsite"
     claude_dir.mkdir(parents=True)
     (claude_dir / "SKILL.md").symlink_to(sentinel)
+
     with pytest.raises(ValueError, match="symlink"):
         generate_docs._install_skill("claude", docs, home=home)
     assert sentinel.read_text(encoding="utf-8") == "untouched"
 
-    # 4. Dangling home ancestor symlink fails cleanly in main() with exit code 1 (no traceback).
+
+def test_install_skill_cli_exits_1_on_dangling_home_symlink(
+    tmp_path: Path, monkeypatch: MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _setup(tmp_path, monkeypatch, ["alpha"])
+    home = tmp_path / "home"
     (home / ".cursor").symlink_to(tmp_path / "nonexistent-dotfiles-dir")
     monkeypatch.setenv("HOME", str(home))
+
     assert generate_docs.main(["--install-skill", "cursor"]) == 1
     assert "pi-docsite:" in capsys.readouterr().err
+
+
+def test_install_skill_aborts_if_parent_symlink_retargets_during_staging(
+    tmp_path: Path, monkeypatch: MonkeyPatch
+) -> None:
+    docs = _setup(tmp_path, monkeypatch, ["alpha"])
+    home = tmp_path / "home"
+    old_pi = home / "dotfiles-old" / ".pi"
+    new_pi = home / "dotfiles-new" / ".pi"
+    old_pi.mkdir(parents=True)
+    (new_pi / "agent" / "skills" / "pi-docsite").mkdir(parents=True)
+    (home / ".pi").symlink_to(old_pi)
+
+    real_chmod = generate_docs.os.chmod
+
+    def _swap_symlink_during_staging(path: Path | str, mode: int) -> None:
+        real_chmod(path, mode)
+        (home / ".pi").unlink()
+        (home / ".pi").symlink_to(new_pi)
+
+    monkeypatch.setattr(generate_docs.os, "chmod", _swap_symlink_during_staging)
+    with pytest.raises(ValueError, match="changed during install"):
+        generate_docs._install_skill("pi", docs, home=home)
+
+    old_skill_dir = old_pi / "agent" / "skills" / "pi-docsite"
+    assert not (old_skill_dir / "SKILL.md").exists()
+    assert not (new_pi / "agent" / "skills" / "pi-docsite" / "SKILL.md").exists()
+    assert list(old_skill_dir.glob(".SKILL.md.*.tmp")) == []
 
 
 def test_qodo_round2_dot_relative_uppercase_urls_quoted_notice_and_symlinked_docs(
