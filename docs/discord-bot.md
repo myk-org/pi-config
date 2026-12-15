@@ -124,7 +124,7 @@ DISCORD_FORUM_CHANNEL_ID=123456789012345678
 
 Then:
 
-```
+```text
 /board
 ```
 

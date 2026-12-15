@@ -111,10 +111,19 @@ def test_skill_notice_names_the_packaged_skill_and_is_silent_for_a_project_local
     notice = generate_docs._skill_notice(docs, home=tmp_path / "home")
     assert notice is not None
     assert "SKILL.md" in notice
+    assert "--install-skill" in notice
 
     local = docs.parent / ".pi" / "skills" / "pi-docsite"
     local.mkdir(parents=True)
-    (local / "SKILL.md").write_text("# pi-docsite", encoding="utf-8")
+    # Outdated content triggers staleness warning instead of staying silent.
+    (local / "SKILL.md").write_text("# stale pi-docsite", encoding="utf-8")
+    stale_notice = generate_docs._skill_notice(docs, home=tmp_path / "home")
+    assert stale_notice is not None
+    assert "outdated" in stale_notice
+    assert "--install-skill project" in stale_notice
+
+    # Exact bundled content silences the notice.
+    (local / "SKILL.md").write_bytes(generate_docs._bundled_skill_path().read_bytes())
     assert generate_docs._skill_notice(docs, home=tmp_path / "home") is None
 
 
@@ -135,8 +144,104 @@ def test_skill_notice_is_silent_for_each_documented_home_location(
     home = tmp_path / "home"
     installed = home / relative
     installed.mkdir(parents=True)
-    (installed / "SKILL.md").write_text("# pi-docsite", encoding="utf-8")
+    (installed / "SKILL.md").write_bytes(generate_docs._bundled_skill_path().read_bytes())
     assert generate_docs._skill_notice(docs, home=home) is None
+
+
+def test_install_skill_writes_bundled_skill_and_clears_notice(tmp_path: Path, monkeypatch: MonkeyPatch) -> None:
+    docs = _setup(tmp_path, monkeypatch, ["alpha"])
+    home = tmp_path / "home"
+
+    assert generate_docs.main(["--install-skill", "pi"]) == 0
+    installed = home / ".pi" / "agent" / "skills" / "pi-docsite" / "SKILL.md"
+    assert installed.is_file()
+    assert installed.read_bytes() == generate_docs._bundled_skill_path().read_bytes()
+    assert generate_docs._skill_notice(docs, home=home) is None
+
+    # Project-local install works too.
+    assert generate_docs.main(["--docs-dir", str(docs), "--install-skill", "project"]) == 0
+    project_skill = docs.parent / ".pi" / "skills" / "pi-docsite" / "SKILL.md"
+    assert project_skill.is_file()
+    assert project_skill.read_bytes() == generate_docs._bundled_skill_path().read_bytes()
+
+
+def test_lint_enforces_authoring_and_link_rules_by_default(
+    tmp_path: Path, monkeypatch: MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    docs = _setup(tmp_path, monkeypatch, ["alpha"])
+    (docs / "bad.md").write_text(
+        f"# Bad Page\n\n### Skipped Level\n\n```\nunlabeled code\n```\n\n> [!NOTE]\n> Run `{'x' * 95}` now.\n\n"
+        "See [raw md](alpha.md), [missing](missing.html), and [dead anchor](#nope).\n",
+        encoding="utf-8",
+    )
+
+    # Validation is always enforced by default and fails the build.
+    assert generate_docs.main([]) == 1
+    out = capsys.readouterr().out
+    assert "[missing-lead]" in out
+    assert "[skipped-heading-level]" in out
+    assert "[unlabeled-code-block]" in out
+    assert "[long-inline-callout-code]" in out
+    assert "[internal-md-link]" in out
+    assert "[broken-local-link]" in out
+    assert "[broken-hash-anchor]" in out
+
+    # No --strict or --no-lint escape hatches exist.
+    with pytest.raises(SystemExit):
+        generate_docs.main(["--no-lint"])
+    with pytest.raises(SystemExit):
+        generate_docs.main(["--strict"])
+
+
+def test_lint_catches_unclosed_fences_raw_markdown_leaks_and_broken_images(
+    tmp_path: Path, monkeypatch: MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    docs = _setup(tmp_path, monkeypatch, ["alpha"])
+    (docs / "leaks.md").write_text(
+        "# Leaks\n\n"
+        "Lead sentence.\n\n"
+        "[!WARNING] forgot blockquote prefix.\n\n"
+        "![missing diagram](images/nope.png)\n\n"
+        "Text line\n"
+        "##NotAHeading\n\n"
+        "```bash\n"
+        "echo unclosed\n",
+        encoding="utf-8",
+    )
+    (docs / "rawprose.md").write_text(
+        "# Raw Prose\n\nLead sentence.\n\n\\```bash\n\n\\## Raw Heading\n\n** unrendered bold **\n",
+        encoding="utf-8",
+    )
+
+    assert generate_docs.main([]) == 1
+    out = capsys.readouterr().out
+    assert "[unclosed-code-fence]" in out
+    assert "[unrendered-gfm-alert]" in out
+    assert "[broken-local-image]" in out
+    assert "[raw-code-fence-in-prose]" in out
+    assert "[unrendered-markdown-heading]" in out
+    assert "[unrendered-bold-markdown]" in out
+
+
+def test_index_md_frontmatter_and_auto_descriptions_populate_index(tmp_path: Path, monkeypatch: MonkeyPatch) -> None:
+    docs = _setup(tmp_path, monkeypatch, ["alpha", "beta"])
+    (docs / "index.md").write_text(
+        "---\n"
+        "tagline: Custom tagline from index.md\n"
+        "install_command: uv tool install demo-cli\n"
+        "start_here: beta, alpha\n"
+        "---\n",
+        encoding="utf-8",
+    )
+
+    assert generate_docs.main([]) == 0
+    index_html = (docs / "index.html").read_text(encoding="utf-8")
+    assert "Custom tagline from index.md" in index_html
+    assert "uv tool install demo-cli" in index_html
+    assert "Body of alpha." in index_html
+    # index.md must not become a duplicate sidebar page.
+    search_index = json.loads((docs / "search-index.json").read_text(encoding="utf-8"))
+    assert "index" not in {entry["slug"] for entry in search_index}
 
 
 def test_cli_badge_label_reaches_both_pages_and_does_not_leak_into_the_next_build(
@@ -149,12 +254,12 @@ def test_cli_badge_label_reaches_both_pages_and_does_not_leak_into_the_next_buil
 
     assert generate_docs.main(["--badge-label", "acme-docs"]) == 0
     for name in ("index.html", "alpha.html"):
-        assert '⚡ acme<span class="brand-accent">-docs</span>' in (docs / name).read_text(encoding="utf-8")
+        assert 'acme<span class="brand-accent">-docs</span>' in (docs / name).read_text(encoding="utf-8")
 
     assert generate_docs.main([]) == 0
     html = (docs / "index.html").read_text(encoding="utf-8")
     assert "acme" not in html
-    assert '⚡ pi<span class="brand-accent">-docsite</span>' in html
+    assert 'pi<span class="brand-accent">-docsite</span>' in html
 
 
 # What one build of a two-page site writes: the pages, the copied assets and the

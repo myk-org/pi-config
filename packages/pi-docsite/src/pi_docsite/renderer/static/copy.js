@@ -1,6 +1,4 @@
 (function() {
-  // Icon-only so it does not sit over the code on a short block. The word moves
-  // to title/aria-label, which still gives a tooltip and a screen-reader name.
   var ICON_COPY =
     '<svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" ' +
     'stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' +
@@ -30,34 +28,17 @@
     }, 2000);
   }
 
-  document.querySelectorAll('pre').forEach(function(pre) {
-    // Idempotent: this file can run more than once (cached asset, a second
-    // injection, a client-side navigation). Without this guard every run left
-    // another copy-btn behind and the block grew a stack of them.
-    var existing = pre.querySelector('.copy-btn');
-    if (existing) existing.remove();
-    var btn = document.createElement('button');
-    btn.className = 'copy-btn';
-    btn.type = 'button';
-    setIcon(btn, ICON_COPY, 'Copy code');
-    btn.addEventListener('click', function() {
-      var code = pre.querySelector('code');
-      var text = code ? code.textContent : pre.textContent;
-      if (navigator.clipboard && navigator.clipboard.writeText) {
-        navigator.clipboard.writeText(text).then(function() {
-          flash(btn, ICON_OK, 'Copied', ICON_COPY, 'Copy code');
-        }).catch(function() {
-          fallbackCopy(text, btn);
-        });
-      } else {
-        fallbackCopy(text, btn);
-      }
-    });
-    pre.style.position = 'relative';
-    pre.appendChild(btn);
-  });
+  function writeClipboard(text, onOk, onFail) {
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(text).then(onOk).catch(function() {
+        fallbackCopy(text, onOk, onFail);
+      });
+    } else {
+      fallbackCopy(text, onOk, onFail);
+    }
+  }
 
-  function fallbackCopy(text, btn) {
+  function fallbackCopy(text, onOk, onFail) {
     var textarea = document.createElement('textarea');
     textarea.value = text;
     textarea.style.position = 'fixed';
@@ -71,7 +52,63 @@
       ok = false;
     }
     document.body.removeChild(textarea);
-    if (ok) flash(btn, ICON_OK, 'Copied', ICON_COPY, 'Copy code');
-    else flash(btn, ICON_FAIL, 'Copy failed', ICON_COPY, 'Copy code');
+    if (ok) onOk();
+    else onFail();
   }
+
+  document.querySelectorAll('pre').forEach(function(pre) {
+    var block = pre.closest('.code-block');
+    var header = block ? block.querySelector('.code-header') : null;
+    var host = header || pre;
+
+    // Idempotent: re-running never stacks buttons.
+    var existing = host.querySelector('.copy-btn');
+    if (existing) existing.remove();
+
+    var btn = document.createElement('button');
+    btn.className = 'copy-btn';
+    btn.type = 'button';
+    setIcon(btn, ICON_COPY, 'Copy code');
+    btn.addEventListener('click', function() {
+      var code = pre.querySelector('code');
+      var text = code ? code.textContent : pre.textContent;
+      writeClipboard(
+        text,
+        function() { flash(btn, ICON_OK, 'Copied', ICON_COPY, 'Copy code'); },
+        function() { flash(btn, ICON_FAIL, 'Copy failed', ICON_COPY, 'Copy code'); }
+      );
+    });
+
+    if (header) {
+      header.appendChild(btn);
+    } else {
+      pre.style.position = 'relative';
+      pre.appendChild(btn);
+    }
+  });
+
+  // Also wire one-click copy pills (e.g. hero install command on index.html).
+  document.querySelectorAll('[data-copy-text]').forEach(function(btn) {
+    if (btn.getAttribute('data-copy-bound') === 'true') return;
+    btn.setAttribute('data-copy-bound', 'true');
+    btn.addEventListener('click', function() {
+      var text = btn.getAttribute('data-copy-text') || '';
+      var original = btn.textContent;
+      writeClipboard(
+        text,
+        function() {
+          btn.textContent = 'Copied';
+          btn.classList.add('copied');
+          setTimeout(function() {
+            btn.textContent = original;
+            btn.classList.remove('copied');
+          }, 1800);
+        },
+        function() {
+          btn.textContent = 'Failed';
+          setTimeout(function() { btn.textContent = original; }, 1800);
+        }
+      );
+    });
+  });
 })();

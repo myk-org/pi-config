@@ -80,7 +80,7 @@ Open the git-changed files in Neovim's quickfix list. Registered only when Pi is
 - **Arguments:** none
 - **Note:** on `main`/`master` it diffs against `HEAD`; on any other branch it diffs against `origin/main` (or `origin/master`) plus the working tree.
 
-```
+```text
 /nvim-changed-files
 ```
 
@@ -106,7 +106,7 @@ Manage the web dashboard server.
 - **Arguments:** `start | stop | restart | status` — no argument is equivalent to `status`
 - **Note:** when the dashboard is disabled in settings, the command registers a stub that only notifies; it is a no-op elsewhere.
 
-```
+```text
 /pidash start
 /pidash status
 ```
@@ -119,7 +119,7 @@ Manage the diff-viewer server (the `8-diff` status widget).
 
 - **Arguments:** `start | stop | restart | status`
 
-```
+```text
 /pidiff restart
 ```
 
@@ -149,7 +149,7 @@ Repair the current session file on disk by fixing orphaned tool calls (assistant
 - **Output:** a per-tool list of repaired calls, or `Session is clean — no orphaned tool calls found` when there is nothing to fix. Warns `No session file found` or `Session file is empty` when applicable.
 - **Note:** edits the on-disk session file in place; run it as soon as you see a malformed-request error.
 
-```
+```text
 /repair
 ```
 
@@ -159,7 +159,7 @@ Show the current review-loop enforcement state: enforcement on/off, status, cycl
 
 - **Arguments:** `[<worktree-path>]` — optional, checks a worktree instead of the main repo
 
-```
+```text
 /review-status
 /review-status .worktrees/issue-42
 ```
@@ -172,7 +172,7 @@ Unified session status in one notification: async agents, cron tasks, git branch
 
 - **Arguments:** none
 
-```
+```text
 /status
 ```
 

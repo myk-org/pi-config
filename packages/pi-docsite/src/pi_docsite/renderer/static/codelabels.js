@@ -1,6 +1,11 @@
 (function() {
   var blocks = document.querySelectorAll('pre code');
   blocks.forEach(function(code) {
+    var pre = code.parentElement;
+    if (!pre || pre.tagName !== 'PRE') return;
+    // Server-rendered .code-block elements already carry a .code-header label.
+    if (pre.closest('.code-block')) return;
+
     var classes = code.className || '';
     var match = classes.match(/language-(\w+)/);
     if (!match) return;
@@ -53,9 +58,6 @@
     };
 
     var displayName = labelMap[lang.toLowerCase()] || lang;
-
-    var pre = code.parentElement;
-    if (!pre || pre.tagName !== 'PRE') return;
 
     var label = document.createElement('span');
     label.className = 'code-label';

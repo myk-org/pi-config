@@ -73,44 +73,70 @@ describe("copy.js", () => {
 			"Copy failed",
 		);
 	});
+	it("places the copy button in .code-header when wrapped in .code-block and wires data-copy-text", async () => {
+		const copied: string[] = [];
+		const asset = loadAsset("copy.js", {
+			html: page(
+				'<div class="code-block"><div class="code-header"><span class="code-lang">bash</span></div><pre><code>echo hi</code></pre></div>' +
+					'<button class="install-copy" data-copy-text="pi install npm:pkg">Copy</button>',
+			),
+			runs: 2,
+			clipboard: {
+				writeText: (text) => {
+					copied.push(text);
+					return Promise.resolve();
+				},
+			},
+		});
+		const headerBtn = asset.document.querySelector(".code-header .copy-btn") as HTMLButtonElement;
+		assert.ok(headerBtn);
+		assert.equal(asset.document.querySelectorAll(".code-header .copy-btn").length, 1);
+
+		click(asset, headerBtn);
+		click(asset, asset.document.querySelector(".install-copy") as HTMLButtonElement);
+		await asset.flush();
+
+		assert.deepEqual(copied, ["echo hi", "pi install npm:pkg"]);
+	});
 });
 
 describe("theme.js", () => {
 	it("restores a stored theme on load and ignores values that are not themes", () => {
-		const dark = loadAsset("theme.js", {
+		const light = loadAsset("theme.js", {
 			html: page('<button id="theme-toggle"></button>'),
-			storage: { theme: "dark" },
+			storage: { theme: "light" },
 		});
-		assert.strictEqual(dark.document.documentElement.getAttribute("data-theme"), "dark");
+		assert.strictEqual(light.document.documentElement.getAttribute("data-theme"), "light");
 
 		const bogus = loadAsset("theme.js", { html: page(""), storage: { theme: "chartreuse" } });
-		assert.strictEqual(bogus.document.documentElement.getAttribute("data-theme"), "light");
+		assert.strictEqual(bogus.document.documentElement.getAttribute("data-theme"), "dark");
 	});
 
-	it("defaults to light, toggles both ways and persists the choice", () => {
+	it("defaults to dark, toggles both ways and persists the choice", () => {
 		const asset = loadAsset("theme.js", { html: page('<button id="theme-toggle"></button>') });
 		const root = asset.document.documentElement;
-		assert.strictEqual(root.getAttribute("data-theme"), "light");
+		assert.strictEqual(root.getAttribute("data-theme"), "dark");
 
 		click(asset, asset.document.getElementById("theme-toggle") as Element);
-		assert.strictEqual(root.getAttribute("data-theme"), "dark");
-		assert.strictEqual(asset.window.localStorage.getItem("theme"), "dark");
+		assert.strictEqual(root.getAttribute("data-theme"), "light");
+		assert.strictEqual(asset.window.localStorage.getItem("theme"), "light");
 
 		// A page without a toggle survives untouched, still picking a theme.
 		const bare = loadAsset("theme.js", { html: page("") });
 		click(asset, asset.document.getElementById("theme-toggle") as Element);
-		assert.strictEqual(root.getAttribute("data-theme"), "light");
-		assert.strictEqual(asset.window.localStorage.getItem("theme"), "light");
-		assert.strictEqual(bare.document.documentElement.getAttribute("data-theme"), "light");
+		assert.strictEqual(root.getAttribute("data-theme"), "dark");
+		assert.strictEqual(asset.window.localStorage.getItem("theme"), "dark");
+		assert.strictEqual(bare.document.documentElement.getAttribute("data-theme"), "dark");
 	});
 });
 
 describe("codelabels.js", () => {
-	it("labels mapped languages, falls back to raw names and skips unmarked code", () => {
+	it("labels mapped languages, falls back to raw names, skips .code-block and unmarked code", () => {
 		const asset = loadAsset("codelabels.js", {
 			html: page(
 				'<div class="code-block-wrapper"><pre><code class="language-python">x = 1</code></pre></div>' +
 					'<div class="code-block-wrapper"><pre><code class="language-brainfuck">+++</code></pre></div>' +
+					'<div class="code-block"><div class="code-header"><span>bash</span></div><pre><code class="language-bash">ls</code></pre></div>' +
 					"<pre><code>plain</code></pre>",
 			),
 		});
@@ -167,6 +193,29 @@ describe("scrollspy.js", () => {
 
 		assert.ok(two.classList.contains("active"));
 		assert.ok(!one.classList.contains("active"));
+	});
+
+	it("uses bounding rect position so headings inside positioned .step wrappers do not falsely activate at scrollY=0", async () => {
+		const asset = loadAsset("scrollspy.js", {
+			html: page(
+				'<div class="toc-container"><a href="#first">First</a><a href="#step-4">Step 4</a></div>' +
+					'<h2 id="first">First</h2><div class="step"><h3 id="step-4">Step 4</h3></div>',
+			),
+		});
+		const first = asset.document.getElementById("first") as HTMLElement;
+		const step4 = asset.document.getElementById("step-4") as HTMLElement;
+		// Simulate real browser: offsetTop=0 inside relative .step, real rect.top=1400.
+		Object.defineProperty(step4, "offsetTop", { value: 0, configurable: true });
+		first.getBoundingClientRect = () => ({ top: 120, height: 30, width: 400 } as DOMRect);
+		step4.getBoundingClientRect = () => ({ top: 1400, height: 24, width: 400 } as DOMRect);
+
+		Object.defineProperty(asset.window, "scrollY", { value: 0, configurable: true });
+		asset.window.dispatchEvent(new asset.window.Event("scroll"));
+		await new Promise((resolve) => setTimeout(resolve, 50));
+
+		const [firstLink, step4Link] = [...asset.document.querySelectorAll(".toc-container a")];
+		assert.ok(firstLink.classList.contains("active"));
+		assert.ok(!step4Link.classList.contains("active"));
 	});
 
 	it("does nothing on a page without a table of contents", () => {

@@ -39,6 +39,7 @@ jobs:
         run: >-
           uv run --package pi-docsite pi-docsite --docs-dir docs
           --tagline "Agent orchestration for pi: routing, subagents, background work, memory, providers, and sidecar."
+          --install-cmd "pi install npm:pi-orchestrator-config"
       - uses: actions/upload-pages-artifact@v3
         with:
           path: docs
