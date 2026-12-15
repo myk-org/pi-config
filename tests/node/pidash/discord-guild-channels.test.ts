@@ -1240,8 +1240,11 @@ describe("Level 3 read-only subagent threads", () => {
 
   it("aborts in-flight subagent removal when the child reconnects mid-archive", async () => {
     const fake = createFakeGuildPort({ liveSessions: new Set(["15:/git/pi-config"]) });
+    let markArchiveEntered: () => void = () => {};
+    const archiveEntered = new Promise<void>((resolve) => { markArchiveEntered = resolve; });
     let releaseArchive: () => void = () => {};
     fake.port.archiveThread = async () => {
+      markArchiveEntered();
       await new Promise<void>((resolve) => { releaseArchive = resolve; });
     };
     const mgr = createGuildChannelManager(fake.port);
@@ -1256,7 +1259,7 @@ describe("Level 3 read-only subagent threads", () => {
     assert.ok(sub?.threadId);
 
     const removing = mgr.onSubagentRemoved("sub-race");
-    await new Promise((r) => setTimeout(r, 10));
+    await archiveEntered;
     const reconnecting = mgr.ensureSubagentThread({
       sessionId: "sub-race",
       parentSessionId: "15:/git/pi-config",
