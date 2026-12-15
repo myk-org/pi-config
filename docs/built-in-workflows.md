@@ -158,6 +158,8 @@ as canonical regular files inside the repository root — this works under
 `outside_cwd_access="deny"` for both tracked and gitignored files, and rejects escaping,
 dangling, or looping symlinks and non-regular files.
 
+- `release info` reports each hook's `resolved_path`, `size_bytes`, and `sha256` (enforcing
+  a 32 KiB regular-file UTF-8 limit) without exposing hook bytes to the model.
 - A rejected `.pi/prompts/pre-release.md` OR `.pi/prompts/post-release.md` — escaping,
   dangling, or looping symlink, broken `.pi/prompts` parent symlink, non-regular file, or
   unresolvable git root — aborts a real `/release` before version detection, bumping, or
@@ -168,15 +170,17 @@ dangling, or looping symlinks and non-regular files.
 - **`post-release.md`** runs strictly after GitHub release creation succeeds, in both
   lockstep and scoped (`release-map.toml`) modes — never on abort, failure, or
   nothing-to-release — with release tag(s), URL(s), bumped version(s), `target_branch`,
-  and `--draft` / `--prerelease` flags. If it fails or is declined at that point, `/release`
-  does not retry or roll back the published release(s) and still prints the release URL(s)
-  and summary.
-- Present hooks are re-validated and read from the git root at execution time via
-  `myk-pi-tools release read-hook <pre|post>` (using `O_NOFOLLOW`, safe from nested
-  subdirectories and across branch syncs) and require explicit `ask_user` confirmation
-  before their instructions run — even when an explicit version argument was passed.
-- `--dry-run` skips executing both hooks and unconditionally reports detection status for
-  both hooks in the preview.
+  and `--draft` / `--prerelease` flags. The release URL(s) and summary are printed BEFORE
+  the hook prompt, so declining or cancelling never hides them. If it fails or is declined
+  at that point, `/release` does not retry or roll back the published release(s).
+- Present hooks require explicit `ask_user` confirmation of the `resolved_path`,
+  `size_bytes`, and `sha256` BEFORE any content is read via
+  `myk-pi-tools release read-hook <pre|post> --expected-sha256 <sha256>` (using
+  `O_NOFOLLOW` from the git root — safe from nested subdirectories and across branch
+  syncs); the post-release hook re-checks metadata with `--metadata-only` first — even
+  when an explicit version argument was passed.
+- `--dry-run` skips execution and reads, and reports detection status for both hooks even
+  if Phase 1 validations fail or Scoped Phase S2 has nothing to release.
 - Absent hooks leave existing `/release` behavior unchanged.
 
 ## Memory And Skill Commands

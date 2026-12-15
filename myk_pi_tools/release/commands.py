@@ -29,12 +29,28 @@ def release_info(repo: str | None, target: str | None, tag_match: str | None) ->
 
 @release.command("read-hook")
 @click.argument("hook_name", type=click.Choice(["pre", "post"]))
-def release_read_hook(hook_name: Literal["pre", "post"]) -> None:
+@click.option("--metadata-only", is_flag=True, help="Return hook status, path, size, and SHA-256 without file content")
+@click.option(
+    "--expected-sha256",
+    default=None,
+    help="Require the hook file SHA-256 to match this approved digest before returning content",
+)
+def release_read_hook(
+    hook_name: Literal["pre", "post"],
+    *,
+    metadata_only: bool,
+    expected_sha256: str | None,
+) -> None:
     """Re-validate and read a repo-local release hook (pre or post) from the git root."""
-    log.debug("release read-hook invoked: hook_name=%s", hook_name)
+    log.debug(
+        "release read-hook invoked: hook_name=%s metadata_only=%s expected_sha256=%s",
+        hook_name,
+        metadata_only,
+        expected_sha256,
+    )
     from myk_pi_tools.release.info import run_read_hook
 
-    run_read_hook(hook_name)
+    run_read_hook(hook_name, metadata_only=metadata_only, expected_sha256=expected_sha256)
 
 
 @release.command("create")

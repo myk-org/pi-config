@@ -1,8 +1,10 @@
 """Tests for myk-pi-tools release info: git-log parsing and repo-local hook detection/reading."""
 
+import hashlib
 import json
 import os
 from pathlib import Path
+from types import SimpleNamespace
 from typing import cast
 
 import pytest
@@ -146,6 +148,39 @@ def test_post_release_regular_file_present(tmp_path: Path) -> None:
     assert hooks.post_release.resolved_path == ".pi/prompts/post-release.md"
     assert hooks.post_release.reason is None
     assert hooks.pre_release.status == "absent"
+
+
+def test_detect_release_hooks_populates_size_bytes(tmp_path: Path) -> None:
+    """A present hook reports the exact UTF-8 byte length of its content."""
+    repo = _make_repo(tmp_path)
+    raw = "pré hook".encode()  # 'é' is 2 bytes: byte length differs from char count
+    _hook_file(repo, "pre-release.md").write_bytes(raw)
+
+    hooks = _detect_release_hooks(repo)
+
+    assert hooks.pre_release.size_bytes == len(raw)
+
+
+def test_detect_release_hooks_populates_sha256(tmp_path: Path) -> None:
+    """A present hook reports the exact SHA-256 hex digest of its raw bytes."""
+    repo = _make_repo(tmp_path)
+    raw = b"pre hook"
+    _hook_file(repo, "pre-release.md").write_bytes(raw)
+
+    hooks = _detect_release_hooks(repo)
+
+    assert hooks.pre_release.sha256 == hashlib.sha256(raw).hexdigest()
+
+
+def test_detect_release_hooks_rejects_oversized_file(tmp_path: Path) -> None:
+    """A hook larger than _MAX_HOOK_BYTES is rejected with an exceeds reason."""
+    repo = _make_repo(tmp_path)
+    _hook_file(repo, "pre-release.md").write_bytes(b"x" * (info._MAX_HOOK_BYTES + 1))
+
+    hooks = _detect_release_hooks(repo)
+
+    assert hooks.pre_release.status == "rejected"
+    assert hooks.pre_release.reason is not None and "exceeds" in hooks.pre_release.reason
 
 
 def test_in_repo_symlink_resolves_within_repo(tmp_path: Path) -> None:
@@ -321,10 +356,89 @@ def test_detect_release_hooks_missing_root_rejects_both_hooks(tmp_path: Path) ->
         assert hook.reason is not None and "git repository root" in hook.reason
 
 
+def test_get_repo_root_preserves_trailing_space_in_directory_name(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A git root path ending in a space keeps the space (only newline/CR are stripped)."""
+    spaced_dir = tmp_path / "repo "
+    spaced_dir.mkdir()
+
+    monkeypatch.setattr(
+        info.subprocess, "run", lambda *_args, **_kwargs: SimpleNamespace(stdout=f"{spaced_dir}\n", returncode=0)
+    )
+
+    assert info._get_repo_root() == spaced_dir.resolve(strict=True)
+
+
 def test_read_release_hook_returns_regular_file_content(tmp_path: Path) -> None:
     """A regular pre-release hook file is read and its content returned."""
     repo = _make_repo(tmp_path)
     _hook_file(repo, "pre-release.md").write_text("pre hook instructions", encoding="utf-8")
+
+    payload = read_release_hook("pre", repo_root=repo)
+
+    assert payload["status"] == "present"
+    assert payload["content"] == "pre hook instructions"
+
+
+def test_read_release_hook_metadata_only_omits_content(tmp_path: Path) -> None:
+    """metadata_only=True returns presence metadata without the hook content."""
+    repo = _make_repo(tmp_path)
+    content = "pre hook instructions"
+    _hook_file(repo, "pre-release.md").write_text(content, encoding="utf-8")
+
+    payload = read_release_hook("pre", repo_root=repo, metadata_only=True)
+
+    assert payload["status"] == "present"
+    assert payload["sha256"] == hashlib.sha256(content.encode("utf-8")).hexdigest()
+    assert payload["size_bytes"] == len(content.encode("utf-8"))
+    assert payload["content"] is None
+
+
+def test_read_release_hook_expected_sha256_match_returns_content(tmp_path: Path) -> None:
+    """A matching expected_sha256 returns the hook content."""
+    repo = _make_repo(tmp_path)
+    content = "pre hook instructions"
+    _hook_file(repo, "pre-release.md").write_text(content, encoding="utf-8")
+    actual_sha = hashlib.sha256(content.encode("utf-8")).hexdigest()
+
+    payload = read_release_hook("pre", repo_root=repo, expected_sha256=actual_sha)
+
+    assert payload["status"] == "present"
+    assert payload["content"] == content
+
+
+def test_read_release_hook_expected_sha256_mismatch_rejects(tmp_path: Path) -> None:
+    """A mismatching expected_sha256 rejects the hook with a changed-since-approval reason."""
+    repo = _make_repo(tmp_path)
+    _hook_file(repo, "pre-release.md").write_text("pre hook instructions", encoding="utf-8")
+
+    payload = read_release_hook("pre", repo_root=repo, expected_sha256="0" * 64)
+
+    assert payload["status"] == "rejected"
+    assert payload["content"] is None
+    reason = payload["reason"]
+    assert isinstance(reason, str) and "changed since approval" in reason
+
+
+def test_read_release_hook_rejects_oversized_file(tmp_path: Path) -> None:
+    """A hook larger than _MAX_HOOK_BYTES is rejected without content."""
+    repo = _make_repo(tmp_path)
+    _hook_file(repo, "pre-release.md").write_bytes(b"x" * (info._MAX_HOOK_BYTES + 1))
+
+    payload = read_release_hook("pre", repo_root=repo)
+
+    assert payload["status"] == "rejected"
+    assert payload["content"] is None
+    reason = payload["reason"]
+    assert isinstance(reason, str) and "exceeds" in reason
+
+
+def test_read_release_hook_windows_fallback_reads_regular_file(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Without dir_fd support the path-based fallback still reads the hook."""
+    repo = _make_repo(tmp_path)
+    _hook_file(repo, "pre-release.md").write_text("pre hook instructions", encoding="utf-8")
+    monkeypatch.setattr(os, "supports_dir_fd", set())
 
     payload = read_release_hook("pre", repo_root=repo)
 
@@ -366,7 +480,8 @@ def test_read_release_hook_rejects_escaping_symlink(tmp_path: Path) -> None:
 
     assert payload["status"] == "rejected"
     assert payload["content"] is None
-    assert payload["reason"] is not None and "escapes" in payload["reason"]
+    reason = payload["reason"]
+    assert isinstance(reason, str) and "escapes" in reason
 
 
 def test_read_release_hook_rejects_invalid_utf8(tmp_path: Path) -> None:
@@ -378,7 +493,8 @@ def test_read_release_hook_rejects_invalid_utf8(tmp_path: Path) -> None:
 
     assert payload["status"] == "rejected"
     assert payload["content"] is None
-    assert payload["reason"] is not None and "UTF-8" in payload["reason"]
+    reason = payload["reason"]
+    assert isinstance(reason, str) and "UTF-8" in reason
 
 
 def test_read_release_hook_rejects_unresolvable_repo_root(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -403,6 +519,38 @@ def test_read_release_hook_cli_outputs_json(tmp_path: Path, monkeypatch: pytest.
     payload = json.loads(result.output)
     assert payload["status"] == "present"
     assert payload["content"] == "pre hook instructions"
+
+
+def test_read_release_hook_cli_metadata_only_flag(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """`read-hook pre --metadata-only` prints metadata JSON without content."""
+    repo = _make_repo(tmp_path)
+    content = "pre hook instructions"
+    _hook_file(repo, "pre-release.md").write_text(content, encoding="utf-8")
+    monkeypatch.setattr(info, "_get_repo_root", lambda: repo)
+
+    result = CliRunner().invoke(release_group, ["read-hook", "pre", "--metadata-only"])
+
+    assert result.exit_code == 0
+    payload = json.loads(result.output)
+    assert payload["status"] == "present"
+    assert payload["content"] is None
+    assert payload["sha256"] == hashlib.sha256(content.encode("utf-8")).hexdigest()
+
+
+def test_read_release_hook_cli_expected_sha256_flag(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """`read-hook pre --expected-sha256 <sha>` returns the content pinned to that digest."""
+    repo = _make_repo(tmp_path)
+    content = "pre hook instructions"
+    _hook_file(repo, "pre-release.md").write_text(content, encoding="utf-8")
+    monkeypatch.setattr(info, "_get_repo_root", lambda: repo)
+    actual_sha = hashlib.sha256(content.encode("utf-8")).hexdigest()
+
+    result = CliRunner().invoke(release_group, ["read-hook", "pre", "--expected-sha256", actual_sha])
+
+    assert result.exit_code == 0
+    payload = json.loads(result.output)
+    assert payload["status"] == "present"
+    assert payload["content"] == content
 
 
 def test_get_release_info_populates_hooks_when_validations_fail(
