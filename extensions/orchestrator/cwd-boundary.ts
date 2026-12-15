@@ -1028,9 +1028,88 @@ export function isInstalledSkillPath(
   return false;
 }
 
+const BUNDLED_PI_CONFIG_ASSET_SUBDIRS = [
+  "scripts",
+  "templates",
+  "agents",
+  "rules",
+  "prompts",
+  "docs",
+] as const;
+
+function getBundledPiConfigAssetRoots(
+  env: NodeJS.ProcessEnv,
+  homeDir: string,
+): Array<{ lexicalRoot: string; root: string }> {
+  const agentDir = (env.PI_CODING_AGENT_DIR || "").trim() || join(homeDir, ".pi", "agent");
+  const lexicalAgentDir = resolve(homeDir, expandHomePath(agentDir, homeDir));
+  const canonAgentDir = resolveCanonicalPath(agentDir, homeDir, homeDir);
+  const canonPiConfigRoot = resolveCanonicalPath(PI_CONFIG_ROOT, PI_CONFIG_ROOT, homeDir);
+
+  const packageRoots: Array<{ lexicalPkg: string; canonPkg: string }> = [
+    {
+      lexicalPkg: join(lexicalAgentDir, "npm", "node_modules", "pi-orchestrator-config"),
+      canonPkg: join(canonAgentDir, "npm", "node_modules", "pi-orchestrator-config"),
+    },
+    {
+      lexicalPkg: join(lexicalAgentDir, "git", "github.com", "myk-org", "pi-config"),
+      canonPkg: join(canonAgentDir, "git", "github.com", "myk-org", "pi-config"),
+    },
+    {
+      lexicalPkg: PI_CONFIG_ROOT,
+      canonPkg: canonPiConfigRoot,
+    },
+  ];
+
+  const roots: Array<{ lexicalRoot: string; root: string }> = [];
+  for (const { lexicalPkg, canonPkg } of packageRoots) {
+    for (const sub of BUNDLED_PI_CONFIG_ASSET_SUBDIRS) {
+      roots.push({
+        lexicalRoot: join(lexicalPkg, sub),
+        root: join(canonPkg, sub),
+      });
+    }
+  }
+  return roots;
+}
+
+/**
+ * True ONLY when `canonicalTarget` resides strictly inside a trusted read/exec-only
+ * `pi-orchestrator-config` package subdirectory (`scripts/`, `templates/`, `agents/`,
+ * `rules/`, `prompts/`, `docs/`).
+ *
+ * Allows dotfiles-symlinked home dirs (`~/.pi -> ~/dotfiles/.pi`) while preventing
+ * symlink escapes outside each package subdirectory. Never matches `~/.pi/` config or
+ * secret files (`auth.json`, `pi-config-settings.json`, `.env`, `discord.env`, `models.json`).
+ */
+export function isBundledPiConfigAssetPath(
+  canonicalTarget: string,
+  env: NodeJS.ProcessEnv = process.env,
+  homeDir = homedir(),
+  rawCleanPath?: string,
+  cwd?: string,
+): boolean {
+  const baseCwd = cwd ?? homeDir;
+  const lexicalAbs = rawCleanPath ? resolve(baseCwd, expandHomePath(rawCleanPath, homeDir)) : null;
+
+  for (const entry of getBundledPiConfigAssetRoots(env, homeDir)) {
+    const canonRoot = resolveCanonicalPath(entry.root, homeDir, homeDir);
+    if (!isPathInsideFolder(canonicalTarget, canonRoot)) continue;
+    if (
+      canonRoot === entry.root ||
+      (lexicalAbs !== null &&
+        (isPathInsideFolder(lexicalAbs, entry.lexicalRoot) || isPathInsideFolder(lexicalAbs, entry.root)))
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
 /**
  * Read-only Pi internal paths exempt ONLY for the `read` tool so installed skills,
- * Pi harness docs, and truncated tool-output spill logs remain usable under `deny`/`ask`.
+ * bundled `pi-orchestrator-config` assets, Pi harness docs, and truncated tool-output
+ * spill logs remain usable under `deny`/`ask`.
  * Never exempt for `write`, `edit`, mutating `bash`, `subagent`, or `coms_peer_spawn`.
  */
 export function isReadOnlyPiInternalPath(
@@ -1053,7 +1132,8 @@ export function isReadOnlyPiInternalPath(
       cwd,
       loadedSkillPins,
       onMatchedLoadedSkillPin,
-    )
+    ) ||
+    isBundledPiConfigAssetPath(canonicalTarget, env, homeDir, rawCleanPath, cwd)
   ) {
     return true;
   }
@@ -2111,6 +2191,52 @@ function expandTokenParts(
  * - Leaves single-quoted spans strictly `"literal"`.
  * - Captures `hasUnquotedGlob` before quote delimiters are stripped.
  */
+/**
+ * Starting at `$` of `$(`, advance to the matching closing `)` (or `text.length - 1`
+ * if unclosed), respecting nested `$(...)`, quotes, and backslash escapes so command
+ * substitutions stay attached to their outer shell word instead of splitting into
+ * bogus outer command tokens (`PORT=$(uv run python3 "$HTTPD" --find-port)`).
+ * `flushNestedUpTo` separately extracts and recursively scans every `$(...)` body.
+ */
+function findCommandSubstEnd(text: string, startDollar: number): number {
+  let depth = 0;
+  let quote: "'" | '"' | null = null;
+  for (let i = startDollar; i < text.length; i++) {
+    const ch = text[i]!;
+    if (quote === "'") {
+      if (ch === "'") quote = null;
+      continue;
+    }
+    if (quote === '"') {
+      if (ch === "\\" && i + 1 < text.length) {
+        i++;
+        continue;
+      }
+      if (ch === "$" && text[i + 1] === "(") {
+        i = findCommandSubstEnd(text, i);
+        continue;
+      }
+      if (ch === '"') quote = null;
+      continue;
+    }
+    if (ch === "\\" && i + 1 < text.length) {
+      i++;
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+      continue;
+    }
+    if (ch === "(") {
+      depth++;
+    } else if (ch === ")") {
+      depth--;
+      if (depth === 0) return i;
+    }
+  }
+  return text.length - 1;
+}
+
 function tokenizeBashForCwdScan(text: string): ScannedBashToken[] {
   const tokens: ScannedBashToken[] = [];
   let current = "";
@@ -2153,6 +2279,12 @@ function tokenizeBashForCwdScan(text: string): ScannedBashToken[] {
           continue;
         }
       }
+      if (ch === "$" && text[i + 1] === "(") {
+        const end = findCommandSubstEnd(text, i);
+        appendPart("expand", text.slice(i, end + 1), false);
+        i = end;
+        continue;
+      }
       appendPart("expand", ch, false);
       continue;
     }
@@ -2170,6 +2302,13 @@ function tokenizeBashForCwdScan(text: string): ScannedBashToken[] {
       appendPart("literal", next, true);
       has = true;
       i++;
+      continue;
+    }
+    if (ch === "$" && text[i + 1] === "(") {
+      const end = findCommandSubstEnd(text, i);
+      appendPart("expand", text.slice(i, end + 1), true);
+      has = true;
+      i = end;
       continue;
     }
     if (/\s/.test(ch)) {
@@ -2644,7 +2783,7 @@ export function scanBashOutsideCwdTargets(
           // Local/untrusted executables (e.g. `./cat`, `./env`, `./python3`, `/tmp/cat`) must NEVER
           // inherit reader/runner readExecOnly exemptions based on basename alone (#1780).
           const expandedArgv0 = expandKnownVars(unqArgv0, vars, dynamicVars);
-          const argv0IsInstalledSkill =
+          const argv0IsTrustedPiAsset =
             !DYNAMIC_EXPANSION_RE.test(expandedArgv0) &&
             !HAS_DOTDOT_SEGMENT_RE.test(expandedArgv0) &&
             looksLikePathToken(expandedArgv0) &&
@@ -2653,10 +2792,11 @@ export function scanBashOutsideCwdTargets(
               const canonArgv0 = resolveCanonicalPath(resolvedArgv0, activeCwd, homeDir);
               return (
                 !isPathInsideFolder(canonArgv0, boundaryRoot) &&
-                isInstalledSkillPath(canonArgv0, env, homeDir, resolvedArgv0, activeCwd)
+                (isInstalledSkillPath(canonArgv0, env, homeDir, resolvedArgv0, activeCwd) ||
+                  isBundledPiConfigAssetPath(canonArgv0, env, homeDir, resolvedArgv0, activeCwd))
               );
             })();
-          if (argv0IsInstalledSkill) {
+          if (argv0IsTrustedPiAsset) {
             executesExternalScript = true;
             seenScriptPositional = true;
           } else if (!trustedCmd) {
@@ -3551,12 +3691,13 @@ function collectOutsideTargets(
     ) {
       return;
     }
+    const isAllowedSkillOrBundled = (targetCanon: string, rawPathArg?: string) =>
+      isInstalledSkillPath(targetCanon, env, homeDir, rawPathArg, cwd) ||
+      isBundledPiConfigAssetPath(targetCanon, env, homeDir, rawPathArg, cwd);
     if (
       readExemption === "installed-skill" &&
-      isInstalledSkillPath(canon, env, homeDir, clean, cwd) &&
-      (kernelCanon === null ||
-        kernelCanon === canon ||
-        isInstalledSkillPath(kernelCanon, env, homeDir, kernelPath ?? undefined, cwd))
+      isAllowedSkillOrBundled(canon, clean) &&
+      (kernelCanon === null || kernelCanon === canon || isAllowedSkillOrBundled(kernelCanon, kernelPath ?? undefined))
     ) {
       log.debug("cwd_boundary_installed_skill_read_exec_allowed", {
         tool: toolName,

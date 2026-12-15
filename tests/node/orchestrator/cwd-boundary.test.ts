@@ -14,6 +14,7 @@ import {
   CWD_CHOICE_DENY,
   evaluateCwdBoundaryAccess,
   findEscapingSymlinkInCwd,
+  isBundledPiConfigAssetPath,
   isInstalledSkillPath,
   isReadOnlyPiInternalPath,
   type LoadedSkillFilePin,
@@ -2343,5 +2344,211 @@ describe("installed skill read/execute-only exemption (#1780)", () => {
     assert.equal((await runBash('A=inside.txt; cat "$$A/file"'))?.block, true);
     assert.equal((await runBash('cat "$$/secret"'))?.block, true);
     assert.equal((await runBash('cat "$!/secret"'))?.block, true);
+  });
+});
+
+describe("bundled pi-orchestrator-config scripts/templates/assets & $(...) tokenization (#1807)", () => {
+  function setupBundledAssetFixture() {
+    const root = makeTempDir("cwd-bundled-assets-");
+    const home = join(root, "home");
+    const dotfilesPi = join(home, "dotfiles", ".pi");
+    const npmPkg = join(dotfilesPi, "agent", "npm", "node_modules", "pi-orchestrator-config");
+    const gitPkg = join(dotfilesPi, "agent", "git", "github.com", "myk-org", "pi-config");
+    const repo = join(root, "external-repo");
+    const sibling = join(root, "sibling");
+
+    mkdirSync(join(npmPkg, "scripts", "statuspage"), { recursive: true });
+    mkdirSync(join(npmPkg, "templates"), { recursive: true });
+    mkdirSync(join(npmPkg, "docs"), { recursive: true });
+    mkdirSync(join(npmPkg, "agents"), { recursive: true });
+    mkdirSync(join(npmPkg, "rules"), { recursive: true });
+    mkdirSync(join(npmPkg, "prompts"), { recursive: true });
+    mkdirSync(join(gitPkg, "scripts", "statuspage"), { recursive: true });
+    mkdirSync(join(dotfilesPi, "logs", "orchestrator", "s1"), { recursive: true });
+    mkdirSync(join(repo, ".pi", "tmp"), { recursive: true });
+    mkdirSync(sibling, { recursive: true });
+
+    // Dotfiles-symlinked ~/.pi -> ~/dotfiles/.pi (matches real GNU Stow/dotfiles setups)
+    symlinkSync(dotfilesPi, join(home, ".pi"));
+
+    writeFileSync(join(npmPkg, "scripts", "statuspage", "statuspage.py"), "print('ok')\n");
+    writeFileSync(join(npmPkg, "scripts", "statuspage", "verify_statuspage.py"), "print('ok')\n");
+    writeFileSync(join(npmPkg, "scripts", "pr-retro-collect.mjs"), "console.log('ok');\n");
+    writeFileSync(join(npmPkg, "scripts", "diagnostic-report-collect.mjs"), "console.log('ok');\n");
+    writeFileSync(join(npmPkg, "scripts", "httpd.py"), "print('8080')\n");
+    writeFileSync(join(npmPkg, "scripts", "coms-peer-supervisor.mjs"), "console.log('ok');\n");
+    writeFileSync(join(npmPkg, "scripts", "build-extension-uis.sh"), "#!/usr/bin/env bash\necho ok\n");
+    writeFileSync(join(npmPkg, "templates", "commit-prompt.md"), "# Commit\n");
+    writeFileSync(join(npmPkg, "docs", "configuration.md"), "# Config\n");
+    writeFileSync(join(npmPkg, "agents", "github-expert.md"), "# Agent\n");
+    writeFileSync(join(npmPkg, "rules", "20-code-review-loop.md"), "# Rule\n");
+    writeFileSync(join(npmPkg, "prompts", "release.md"), "# Prompt\n");
+    writeFileSync(join(gitPkg, "scripts", "statuspage", "statuspage.py"), "print('git')\n");
+
+    writeFileSync(join(dotfilesPi, "pi-config-settings.json"), "{}\n");
+    writeFileSync(join(dotfilesPi, "agent", "auth.json"), "{\"secret\":true}\n");
+    writeFileSync(join(dotfilesPi, "discord.env"), "TOKEN=secret\n");
+    writeFileSync(join(dotfilesPi, "logs", "orchestrator", "s1", "main.log"), "secret\n");
+    writeFileSync(join(sibling, "secret.txt"), "top-secret\n");
+    symlinkSync(join(sibling, "secret.txt"), join(npmPkg, "scripts", "escape.py"));
+
+    const env: NodeJS.ProcessEnv = { HOME: home };
+    const runBash = (command: string) =>
+      evaluateCwdBoundaryAccess({
+        toolName: "bash",
+        input: { command },
+        cwd: repo,
+        mode: "deny",
+        homeDir: home,
+        env,
+      });
+    return { home, dotfilesPi, npmPkg, gitPkg, repo, sibling, env, runBash };
+  }
+
+  it("matches npm and git bundled pi-orchestrator-config read/exec subdirs", () => {
+    const { home, npmPkg, gitPkg, repo, env } = setupBundledAssetFixture();
+    assert.equal(
+      isBundledPiConfigAssetPath(
+        join(npmPkg, "scripts", "statuspage", "statuspage.py"),
+        env,
+        home,
+        "~/.pi/agent/npm/node_modules/pi-orchestrator-config/scripts/statuspage/statuspage.py",
+        repo,
+      ),
+      true,
+    );
+    assert.equal(
+      isBundledPiConfigAssetPath(
+        join(npmPkg, "templates", "commit-prompt.md"),
+        env,
+        home,
+        "~/.pi/agent/npm/node_modules/pi-orchestrator-config/templates/commit-prompt.md",
+        repo,
+      ),
+      true,
+    );
+    assert.equal(
+      isBundledPiConfigAssetPath(
+        join(gitPkg, "scripts", "statuspage", "statuspage.py"),
+        env,
+        home,
+        "~/.pi/agent/git/github.com/myk-org/pi-config/scripts/statuspage/statuspage.py",
+        repo,
+      ),
+      true,
+    );
+  });
+
+  it("rejects ~/.pi secrets, config files, logs, and escaping symlinks in isBundledPiConfigAssetPath", () => {
+    const { home, dotfilesPi, repo, sibling, env } = setupBundledAssetFixture();
+    assert.equal(isBundledPiConfigAssetPath(join(dotfilesPi, "agent", "auth.json"), env, home), false);
+    assert.equal(isBundledPiConfigAssetPath(join(dotfilesPi, "pi-config-settings.json"), env, home), false);
+    assert.equal(isBundledPiConfigAssetPath(join(dotfilesPi, "discord.env"), env, home), false);
+    assert.equal(isBundledPiConfigAssetPath(join(dotfilesPi, "logs", "orchestrator", "s1", "main.log"), env, home), false);
+    assert.equal(
+      isBundledPiConfigAssetPath(
+        join(sibling, "secret.txt"),
+        env,
+        home,
+        "~/.pi/agent/npm/node_modules/pi-orchestrator-config/scripts/escape.py",
+        repo,
+      ),
+      false,
+    );
+  });
+
+  it("allows running bundled pi-orchestrator-config scripts from external repos under deny mode", async () => {
+    const { runBash } = setupBundledAssetFixture();
+    const cmds = [
+      'uv run python3 "$HOME/.pi/agent/npm/node_modules/pi-orchestrator-config/scripts/statuspage/statuspage.py" --repo-path . --out .pi/tmp/statuspage',
+      'uv run python3 "${STATUSPAGE_SCRIPTS_DIR:-$HOME/.pi/agent/npm/node_modules/pi-orchestrator-config/scripts/statuspage}/verify_statuspage.py" --out .pi/tmp/statuspage',
+      'node "$HOME/.pi/agent/npm/node_modules/pi-orchestrator-config/scripts/pr-retro-collect.mjs" --pr 42',
+      'node "$HOME/.pi/agent/npm/node_modules/pi-orchestrator-config/scripts/diagnostic-report-collect.mjs" --cwd .',
+      'node "$HOME/.pi/agent/npm/node_modules/pi-orchestrator-config/scripts/coms-peer-supervisor.mjs" --help',
+      'uv run python3 "$HOME/.pi/agent/git/github.com/myk-org/pi-config/scripts/statuspage/statuspage.py" --repo-path .',
+      '"$HOME/.pi/agent/npm/node_modules/pi-orchestrator-config/scripts/build-extension-uis.sh"',
+    ];
+    for (const cmd of cmds) {
+      assert.equal(await runBash(cmd), undefined, `expected allow for: ${cmd}`);
+    }
+  });
+
+  it("keeps $(...) command substitutions intact so assignment wrappers do not poison readExecOnly", async () => {
+    const { runBash } = setupBundledAssetFixture();
+    const cmds = [
+      'HTTPD="$HOME/.pi/agent/npm/node_modules/pi-orchestrator-config/scripts/httpd.py"\nPORT=$(uv run python3 "$HTTPD" --find-port)\nnohup uv run python3 "$HTTPD" --port "$PORT" --dir .pi/tmp > .pi/tmp/httpd.log 2>&1 &',
+      'HTTPD="$HOME/.pi/agent/npm/node_modules/pi-orchestrator-config/scripts/httpd.py"\nPORT="$(uv run python3 "$HTTPD" --find-port)"',
+    ];
+    for (const cmd of cmds) {
+      assert.equal(await runBash(cmd), undefined, `expected allow for: ${cmd}`);
+    }
+  });
+
+  it("still blocks arbitrary outside paths inside $(...) command substitutions", async () => {
+    const { sibling, runBash } = setupBundledAssetFixture();
+    const cmds = [
+      `OUT=$(cat "${sibling}/secret.txt")`,
+      `OUT="$(cat "${sibling}/secret.txt")"`,
+      `rm -rf "$(printf '%s' '${sibling}/secret.txt')"`,
+    ];
+    for (const cmd of cmds) {
+      assert.equal((await runBash(cmd))?.block, true, `expected block for: ${cmd}`);
+    }
+  });
+
+  it("allows read-only tools on bundled pi-orchestrator-config templates, docs, and scripts", async () => {
+    const { home, repo, env } = setupBundledAssetFixture();
+    for (const [toolName, input] of [
+      ["read", { path: "~/.pi/agent/npm/node_modules/pi-orchestrator-config/templates/commit-prompt.md" }],
+      ["read", { path: "~/.pi/agent/npm/node_modules/pi-orchestrator-config/docs/configuration.md" }],
+      ["read", { path: "~/.pi/agent/npm/node_modules/pi-orchestrator-config/scripts/statuspage/statuspage.py" }],
+      ["ls", { path: "~/.pi/agent/npm/node_modules/pi-orchestrator-config/scripts" }],
+      ["grep", { path: "~/.pi/agent/npm/node_modules/pi-orchestrator-config/templates", pattern: "Commit" }],
+      ["find", { path: "~/.pi/agent/npm/node_modules/pi-orchestrator-config/docs" }],
+    ] as const) {
+      assert.equal(
+        await evaluateCwdBoundaryAccess({
+          toolName,
+          input: input as Record<string, unknown>,
+          cwd: repo,
+          mode: "deny",
+          homeDir: home,
+          env,
+        }),
+        undefined,
+        `expected allow for ${toolName}`,
+      );
+    }
+  });
+
+  it("blocks write, edit, mutating bash, escaping symlinks, and ~/.pi secrets on bundled assets", async () => {
+    const { home, repo, env, runBash } = setupBundledAssetFixture();
+    for (const toolName of ["write", "edit"] as const) {
+      assert.equal(
+        (
+          await evaluateCwdBoundaryAccess({
+            toolName,
+            input: { path: "~/.pi/agent/npm/node_modules/pi-orchestrator-config/scripts/httpd.py" },
+            cwd: repo,
+            mode: "deny",
+            homeDir: home,
+            env,
+          })
+        )?.block,
+        true,
+        `expected ${toolName} to remain blocked`,
+      );
+    }
+
+    for (const cmd of [
+      'echo pwn > "$HOME/.pi/agent/npm/node_modules/pi-orchestrator-config/scripts/httpd.py"',
+      'rm "$HOME/.pi/agent/npm/node_modules/pi-orchestrator-config/scripts/httpd.py"',
+      'cat "$HOME/.pi/agent/npm/node_modules/pi-orchestrator-config/scripts/escape.py"',
+      'cat "$HOME/.pi/agent/auth.json"',
+      'cat "$HOME/.pi/pi-config-settings.json"',
+      'cat "$HOME/.pi/discord.env"',
+    ]) {
+      assert.equal((await runBash(cmd))?.block, true, `expected block for: ${cmd}`);
+    }
   });
 });
