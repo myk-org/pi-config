@@ -69,7 +69,25 @@ Check validations:
 - Working tree must be clean
 - Must be synced with remote
 
+Then verify the hooks payload:
+
+- The JSON must contain `hooks.pre_release` and `hooks.post_release`, each with a `status`
+  of `"present"`, `"absent"`, or `"rejected"`. If `hooks` is missing or malformed
+  (a stale local `myk-pi-tools` build), STOP `/release` immediately and tell the user to
+  reinstall/sync the local `myk-pi-tools` build.
+
+**Stop rule:** if `validations.all_passed` is not `true`, report the failing validations and
+STOP `/release` immediately — do NOT run hooks, detect versions, bump, or create releases.
+
 ### Pre-Release Hook (after Phase 1, before Scoped S2 / Phase 2)
+
+Only enter this section when `validations.all_passed` is `true`.
+
+**`--dry-run` (unconditional, before anything below):** skip executing BOTH hooks, NEVER
+read any hook file or call `myk-pi-tools release read-hook`, and ALWAYS report the detection
+status of BOTH `.pi/prompts/pre-release.md` and `.pi/prompts/post-release.md` (`present`,
+`absent`, or `rejected` with `reason`) in the preview — even when hooks are absent/rejected,
+and even when Scoped Phase S2 later stops with nothing to release.
 
 Phase 1's `myk-pi-tools release info` JSON output includes `hooks.pre_release` and
 `hooks.post_release`, each with `{ path, status, resolved_path, reason }` where `status`
@@ -78,7 +96,6 @@ is `"present"`, `"absent"`, or `"rejected"`.
 **Rejected hooks (`status == "rejected"`):** NEVER read a rejected hook path (symlinks
 escaping the repo root, dangling symlinks, symlink loops, or non-regular files).
 
-- On `--dry-run`: skip execution and report the rejected status and `reason` in the preview.
 - On a real release: if `hooks.pre_release.status == "rejected"` OR
   `hooks.post_release.status == "rejected"`, display the rejection `reason` and ABORT
   `/release` immediately — before Phase S2 / Phase 2. No version bump, no release
@@ -86,17 +103,25 @@ escaping the repo root, dangling symlinks, symlink loops, or non-regular files).
 
 **Present pre-release hook (`hooks.pre_release.status == "present"`):**
 
-- On `--dry-run`: skip executing the hook; report in the preview whether
-  `.pi/prompts/pre-release.md` and `.pi/prompts/post-release.md` were detected
-  (`present`, `absent`, or `rejected` with `reason`).
-- Otherwise: read `hooks.pre_release.resolved_path` (strictly repo-local; works under
-  `outside_cwd_access="deny"` for tracked and gitignored `.pi/prompts/` files) and follow
-  its instructions with this context: `target_branch`, repo slug (`{owner}/{repo}`), and
-  the raw `/release` arguments (`$ARGUMENTS`).
-- If the pre-release hook fails or aborts, STOP `/release` immediately — before
-  Phase S2 / Phase 2. Do NOT bump versions, create releases, or run `post-release.md`.
+- Run `myk-pi-tools release read-hook pre` to re-validate and fetch the hook content.
+  `release read-hook` resolves the git checkout root independently of a nested `cwd` and
+  reads the canonical regular file via `O_NOFOLLOW`, so a path swap or nested working
+  directory cannot read the wrong file or escape the checkout.
+- If `read-hook pre` returns `status != "present"` (e.g. `"rejected"` or `"absent"` after a
+  change on disk), NEVER execute it; on `"rejected"`, display the `reason` and ABORT
+  `/release` immediately — before Phase S2 / Phase 2.
+- Display the hook's `resolved_path` and its instructions/content as text, then call
+  `ask_user` with the question `Run .pi/prompts/pre-release.md hook?` (options: `yes`,
+  `no`). This confirmation is REQUIRED even when an explicit version argument (e.g.
+  `/release 1.17.1`) was passed. If the user chooses `no`, STOP `/release` immediately —
+  before Phase S2 / Phase 2 (no bump, no release, no post-release hook).
+- Only after the user confirms `yes`, follow the returned instructions with this context:
+  `target_branch`, repo slug (`{owner}/{repo}`), and the raw `/release` arguments
+  (`$ARGUMENTS`). If the pre-release hook fails or aborts, STOP `/release` immediately —
+  before Phase S2 / Phase 2. Do NOT bump versions, create releases, or run
+  `post-release.md`.
 
-**Absent (`status == "absent"`):** continue unchanged.
+**Absent (`status == "absent"`):** continue unchanged; no hook confirmation prompt is shown.
 
 ### Scoped Mode Check (after Phase 1)
 
@@ -191,12 +216,19 @@ root only).
   and cannot collide — there is no repo-wide `v<TAG>` in scoped mode.
   Summary lists each release URL and per-package versions.
 - **Post-release hook:** strictly AFTER all per-package GitHub releases are successfully
-  created (never on abort, failure, `--dry-run`, or "nothing to release"): if
-  `hooks.post_release.status == "present"`, read `hooks.post_release.resolved_path` and
-  follow its instructions with: created release tag(s), release URL(s), bumped
-  version(s), `target_branch`, and `--draft` / `--prerelease` flags. NEVER read a
-  `rejected` hook. On `--dry-run`: skip execution and include the detected/rejected
-  status for `.pi/prompts/pre-release.md` and `.pi/prompts/post-release.md` in the preview.
+  created AND the target branch is synced/pulled (never on abort, failure, `--dry-run`, or
+  "nothing to release"): run `myk-pi-tools release read-hook post` — it re-validates and
+  reads the hook from the git root at execution time (safe across branch syncs).
+  On `status == "rejected"`: do NOT retry or roll back the created releases — display the
+  `reason` alongside the release URL(s) and summary. On `status == "present"`: display the
+  hook's `resolved_path` and its instructions/content as text, then call `ask_user` with the
+  question `Run .pi/prompts/post-release.md hook?` (options: `yes`, `no`) — REQUIRED even
+  when an explicit version was passed. If the user chooses `no`, skip the hook and display
+  the release summary normally (do NOT roll back the created releases). Follow the
+  instructions with: created release tag(s), release URL(s), bumped version(s),
+  `target_branch`, and `--draft` / `--prerelease` flags. If the hook fails during execution,
+  do NOT retry or roll back — report the error clearly alongside the created release URL(s)
+  and summary. Absent hooks show no prompt.
 
 ### Phase 2: Version Detection
 
@@ -366,13 +398,20 @@ myk-pi-tools release create {owner}/{repo} {tag} "$CHANGELOG_FILE" [--prerelease
 
 ### Phase 7: Summary
 
-Strictly AFTER Phase 6 GitHub release creation succeeds (never on abort, failure, or
-`--dry-run`): if `hooks.post_release.status == "present"`, read
-`hooks.post_release.resolved_path` and follow its instructions with: created release
-tag, release URL, bumped version (if any), `target_branch`, and `--draft` /
-`--prerelease` flags. NEVER read a `rejected` hook. On `--dry-run`: skip execution and
-include the detected/rejected status for `.pi/prompts/pre-release.md` and
-`.pi/prompts/post-release.md` in the preview.
+Strictly AFTER Phase 6 GitHub release creation succeeds and the target branch is
+synced/pulled (never on abort, failure, or `--dry-run`): run
+`myk-pi-tools release read-hook post` — it re-validates and reads the hook from the git
+root at execution time (safe across branch syncs). On `status == "rejected"`: do NOT retry
+or roll back the created release — display the `reason` alongside the release URL and
+summary. On `status == "present"`: display the hook's `resolved_path` and its
+instructions/content as text, then call `ask_user` with the question
+`Run .pi/prompts/post-release.md hook?` (options: `yes`, `no`) — REQUIRED even when an
+explicit version was passed. If the user chooses `no`, skip the hook and display the
+release summary normally (do NOT roll back the created release). Follow the instructions
+with: created release tag, release URL, bumped version (if any), `target_branch`, and
+`--draft` / `--prerelease` flags. If the hook fails during execution, do NOT retry or roll
+back — report the error clearly alongside the release URL and summary. Absent hooks show
+no prompt.
 
 Display release URL and summary.
 If version files were bumped, include the list of updated files in the summary.

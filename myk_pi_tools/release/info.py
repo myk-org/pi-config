@@ -13,7 +13,7 @@ import stat
 import sys
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Literal
+from typing import Literal, NoReturn
 
 from myk_pi_tools.logger import create_logger
 from myk_pi_tools.release._common import check_dependencies, run_subprocess
@@ -24,6 +24,15 @@ _HOOK_REL_PATHS: dict[str, str] = {
     "pre_release": ".pi/prompts/pre-release.md",
     "post_release": ".pi/prompts/post-release.md",
 }
+_HOOK_ALIASES: dict[Literal["pre", "post"], str] = {
+    "pre": "pre_release",
+    "post": "post_release",
+}
+_REPO_ROOT_ERROR = "could not resolve git repository root"
+
+
+class _HookReadRejected(Exception):
+    """Raised when a validated hook cannot be safely opened and read."""
 
 
 @dataclass
@@ -223,6 +232,43 @@ def _detect_single_hook(canonical_root: Path, rel_path: str) -> ReleaseHook:
         log.warning("Rejected release hook %s: %s", rel_path, reason)
         return ReleaseHook(path=rel_path, status="rejected", reason=reason)
 
+    ancestor = canonical_root
+    for part in Path(rel_path).parts[:-1]:
+        ancestor = ancestor / part
+        try:
+            os.lstat(ancestor)
+        except (FileNotFoundError, NotADirectoryError):
+            return ReleaseHook(path=rel_path, status="absent")
+        except OSError as exc:
+            if exc.errno == errno.ELOOP:
+                return _reject("symlink loop")
+            return _reject(f"cannot inspect hook path: {exc.strerror or exc}")
+
+        try:
+            resolved_ancestor = ancestor.resolve(strict=True)
+        except FileNotFoundError:
+            escapes = False
+            try:
+                escapes = not ancestor.resolve(strict=False).is_relative_to(canonical_root)
+            except (OSError, RuntimeError):
+                escapes = False
+            return _reject("symlink escapes repository root" if escapes else "dangling symlink")
+        except (OSError, RuntimeError) as exc:
+            if isinstance(exc, RuntimeError) or getattr(exc, "errno", None) == errno.ELOOP:
+                return _reject("symlink loop")
+            return _reject(f"cannot resolve hook path: {exc}")
+
+        if not resolved_ancestor.is_relative_to(canonical_root):
+            return _reject("symlink escapes repository root")
+
+        try:
+            ancestor_st = os.stat(resolved_ancestor)
+        except OSError as exc:
+            return _reject(f"cannot inspect hook path: {exc.strerror or exc}")
+
+        if not stat.S_ISDIR(ancestor_st.st_mode):
+            return _reject("hook parent is not a directory")
+
     candidate = canonical_root / rel_path
     try:
         os.lstat(candidate)
@@ -232,18 +278,6 @@ def _detect_single_hook(canonical_root: Path, rel_path: str) -> ReleaseHook:
         if exc.errno == errno.ELOOP:
             return _reject("symlink loop")
         return _reject(f"cannot inspect hook path: {exc.strerror or exc}")
-
-    ancestor = canonical_root
-    for part in Path(rel_path).parts[:-1]:
-        ancestor = ancestor / part
-        try:
-            resolved_ancestor = ancestor.resolve(strict=True)
-        except (OSError, RuntimeError) as exc:
-            if isinstance(exc, RuntimeError) or getattr(exc, "errno", None) == errno.ELOOP:
-                return _reject("symlink loop")
-            return _reject(f"cannot resolve hook path: {exc}")
-        if not resolved_ancestor.is_relative_to(canonical_root):
-            return _reject("symlink escapes repository root")
 
     try:
         resolved = candidate.resolve(strict=True)
@@ -279,16 +313,129 @@ def _detect_single_hook(canonical_root: Path, rel_path: str) -> ReleaseHook:
 def _detect_release_hooks(repo_root: Path | None) -> ReleaseHooks:
     """Detect optional repo-local pre/post release prompt hooks."""
     if repo_root is None:
-        return _empty_release_hooks()
+        log.warning("Cannot detect release hooks: %s", _REPO_ROOT_ERROR)
+        return ReleaseHooks(
+            pre_release=ReleaseHook(path=_HOOK_REL_PATHS["pre_release"], status="rejected", reason=_REPO_ROOT_ERROR),
+            post_release=ReleaseHook(path=_HOOK_REL_PATHS["post_release"], status="rejected", reason=_REPO_ROOT_ERROR),
+        )
     try:
         canonical_root = repo_root.resolve(strict=True)
     except OSError as exc:
         log.warning("Could not resolve repository root %r for hook detection: %s", repo_root, exc)
-        return _empty_release_hooks()
+        return ReleaseHooks(
+            pre_release=ReleaseHook(path=_HOOK_REL_PATHS["pre_release"], status="rejected", reason=_REPO_ROOT_ERROR),
+            post_release=ReleaseHook(path=_HOOK_REL_PATHS["post_release"], status="rejected", reason=_REPO_ROOT_ERROR),
+        )
     return ReleaseHooks(
         pre_release=_detect_single_hook(canonical_root, _HOOK_REL_PATHS["pre_release"]),
         post_release=_detect_single_hook(canonical_root, _HOOK_REL_PATHS["post_release"]),
     )
+
+
+def _open_canonical_regular_file(canonical_root: Path, rel_resolved: str) -> str:
+    """Open and read a canonical repo-relative regular file without following symlinks."""
+    parts = Path(rel_resolved).parts
+    if not parts:
+        raise _HookReadRejected("not a regular file")
+
+    o_directory = getattr(os, "O_DIRECTORY", 0)
+    o_nofollow = getattr(os, "O_NOFOLLOW", 0)
+    o_nonblock = getattr(os, "O_NONBLOCK", 0)
+    symlink_errnos = (errno.ELOOP, getattr(errno, "EMLINK", -1))
+
+    def _raise_open_error(exc: OSError) -> NoReturn:
+        if exc.errno in symlink_errnos:
+            raise _HookReadRejected("symlink changed during hook read") from exc
+        if exc.errno == errno.ENOTDIR:
+            raise _HookReadRejected("hook parent path changed during read") from exc
+        raise _HookReadRejected(f"cannot read hook file: {exc.strerror or exc}") from exc
+
+    current_fd = -1
+    file_fd = -1
+    try:
+        try:
+            current_fd = os.open(str(canonical_root), os.O_RDONLY | o_directory)
+            for part in parts[:-1]:
+                next_fd = os.open(part, os.O_RDONLY | o_directory | o_nofollow, dir_fd=current_fd)
+                os.close(current_fd)
+                current_fd = next_fd
+            file_fd = os.open(parts[-1], os.O_RDONLY | o_nofollow | o_nonblock, dir_fd=current_fd)
+        except OSError as exc:
+            _raise_open_error(exc)
+        finally:
+            if current_fd >= 0:
+                os.close(current_fd)
+
+        try:
+            st = os.fstat(file_fd)
+        except OSError as exc:
+            raise _HookReadRejected(f"cannot read hook file: {exc.strerror or exc}") from exc
+
+        if not stat.S_ISREG(st.st_mode):
+            reason = "not a regular file (directory)" if stat.S_ISDIR(st.st_mode) else "not a regular file"
+            raise _HookReadRejected(reason)
+
+        try:
+            handle = os.fdopen(file_fd, "rb")
+        except OSError as exc:
+            raise _HookReadRejected(f"cannot read hook file: {exc.strerror or exc}") from exc
+        file_fd = -1  # Ownership transferred to handle
+
+        try:
+            with handle:
+                raw = handle.read()
+        except OSError as exc:
+            raise _HookReadRejected(f"cannot read hook file: {exc.strerror or exc}") from exc
+
+        try:
+            return raw.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise _HookReadRejected("hook file is not valid UTF-8") from exc
+    finally:
+        if file_fd >= 0:
+            os.close(file_fd)
+
+
+def read_release_hook(hook_name: Literal["pre", "post"], repo_root: Path | None = None) -> dict[str, str | None]:
+    """Re-validate and safely read a repo-local release hook file."""
+    rel_path = _HOOK_REL_PATHS[_HOOK_ALIASES[hook_name]]
+    effective_root = _get_repo_root() if repo_root is None else repo_root
+    if effective_root is None:
+        log.warning("Rejected release hook %s: %s", rel_path, _REPO_ROOT_ERROR)
+        return {
+            **ReleaseHook(path=rel_path, status="rejected", reason=_REPO_ROOT_ERROR).to_dict(),
+            "content": None,
+        }
+
+    try:
+        canonical_root = effective_root.resolve(strict=True)
+    except OSError as exc:
+        log.warning("Could not resolve repository root %r for hook %s: %s", effective_root, rel_path, exc)
+        return {
+            **ReleaseHook(path=rel_path, status="rejected", reason=_REPO_ROOT_ERROR).to_dict(),
+            "content": None,
+        }
+
+    hook = _detect_single_hook(canonical_root, rel_path)
+    if hook.status != "present" or hook.resolved_path is None:
+        return {**hook.to_dict(), "content": None}
+
+    try:
+        content = _open_canonical_regular_file(canonical_root, hook.resolved_path)
+    except _HookReadRejected as exc:
+        log.warning("Rejected release hook %s during read: %s", rel_path, exc)
+        return {
+            **ReleaseHook(path=rel_path, status="rejected", reason=str(exc)).to_dict(),
+            "content": None,
+        }
+
+    return {**hook.to_dict(), "content": content}
+
+
+def run_read_hook(hook_name: Literal["pre", "post"]) -> None:
+    """Entry point for CLI read-hook command."""
+    payload = read_release_hook(hook_name)
+    print(json.dumps(payload, separators=(",", ":")))
 
 
 def _get_default_branch(repo: str | None = None) -> str:

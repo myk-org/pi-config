@@ -1,9 +1,13 @@
 """Release-related CLI commands."""
 
-import logging
 from pathlib import Path
+from typing import Literal
 
 import click
+
+from myk_pi_tools.logger import create_logger
+
+log = create_logger("myk_pi_tools.release.commands")
 
 
 @click.group()
@@ -21,6 +25,16 @@ def release_info(repo: str | None, target: str | None, tag_match: str | None) ->
     from myk_pi_tools.release.info import run as info_run
 
     info_run(repo, target=target, tag_match=tag_match)
+
+
+@release.command("read-hook")
+@click.argument("hook_name", type=click.Choice(["pre", "post"]))
+def release_read_hook(hook_name: Literal["pre", "post"]) -> None:
+    """Re-validate and read a repo-local release hook (pre or post) from the git root."""
+    log.debug("release read-hook invoked: hook_name=%s", hook_name)
+    from myk_pi_tools.release.info import run_read_hook
+
+    run_read_hook(hook_name)
 
 
 @release.command("create")
@@ -61,9 +75,6 @@ def release_detect_versions() -> None:
     from myk_pi_tools.release.detect_versions import run as detect_run
 
     detect_run()
-
-
-log = logging.getLogger("myk_pi_tools.release.commands")
 
 
 @release.command("plan")

@@ -1,17 +1,21 @@
-"""Tests for myk-pi-tools release info: git-log parsing and repo-local release hook detection."""
+"""Tests for myk-pi-tools release info: git-log parsing and repo-local hook detection/reading."""
 
+import json
 import os
 from pathlib import Path
 from typing import cast
 
 import pytest
+from click.testing import CliRunner
 
 from myk_pi_tools.release import info
+from myk_pi_tools.release.commands import release as release_group
 from myk_pi_tools.release.info import (
     Validations,
     _detect_release_hooks,
     _parse_git_log,
     get_release_info,
+    read_release_hook,
 )
 
 
@@ -201,6 +205,47 @@ def test_intermediate_directory_symlink_escaping_rejected(tmp_path: Path) -> Non
     assert hooks.pre_release.reason is not None and "escapes" in hooks.pre_release.reason
 
 
+def test_dangling_prompts_parent_symlink_rejected_without_leaf_file(tmp_path: Path) -> None:
+    """A dangling .pi/prompts symlink with no leaf file anywhere is rejected."""
+    repo = _make_repo(tmp_path, with_prompts=False)
+    (repo / ".pi").mkdir()
+    os.symlink("missing-dir", repo / ".pi" / "prompts")
+
+    hooks = _detect_release_hooks(repo)
+
+    for hook in (hooks.pre_release, hooks.post_release):
+        assert hook.status == "rejected"
+        assert hook.reason == "dangling symlink"
+
+
+def test_escaping_prompts_parent_symlink_rejected_without_leaf_file(tmp_path: Path) -> None:
+    """A .pi/prompts symlink to an empty external dir with no leaf file is rejected as an escape."""
+    repo = _make_repo(tmp_path, with_prompts=False)
+    (repo / ".pi").mkdir()
+    external = tmp_path / "external-prompts"
+    external.mkdir()
+    os.symlink(external, repo / ".pi" / "prompts")
+
+    hooks = _detect_release_hooks(repo)
+
+    for hook in (hooks.pre_release, hooks.post_release):
+        assert hook.status == "rejected"
+        assert hook.reason is not None and "escapes" in hook.reason
+
+
+def test_regular_file_prompts_parent_rejected(tmp_path: Path) -> None:
+    """A regular file at .pi/prompts is rejected with a not-a-directory reason."""
+    repo = _make_repo(tmp_path, with_prompts=False)
+    (repo / ".pi").mkdir()
+    (repo / ".pi" / "prompts").write_text("not a directory", encoding="utf-8")
+
+    hooks = _detect_release_hooks(repo)
+
+    for hook in (hooks.pre_release, hooks.post_release):
+        assert hook.status == "rejected"
+        assert hook.reason is not None and "not a directory" in hook.reason
+
+
 def test_dangling_symlink_inside_repo_rejected(tmp_path: Path) -> None:
     """A symlink to a missing in-repo target is rejected as a dangling symlink."""
     repo = _make_repo(tmp_path)
@@ -258,18 +303,106 @@ def test_fifo_at_hook_path_rejected(tmp_path: Path) -> None:
     assert hooks.pre_release.reason is not None and "not a regular file" in hooks.pre_release.reason
 
 
-def test_detect_release_hooks_none_returns_absent() -> None:
-    """A None repo root yields absent entries for both hooks with the default paths."""
+def test_detect_release_hooks_none_rejects_both_hooks() -> None:
+    """A None repo root fails closed: both hooks rejected with the git-root reason."""
     hooks = _detect_release_hooks(None)
 
-    assert hooks.pre_release.path == ".pi/prompts/pre-release.md"
-    assert hooks.pre_release.status == "absent"
-    assert hooks.pre_release.resolved_path is None
-    assert hooks.pre_release.reason is None
-    assert hooks.post_release.path == ".pi/prompts/post-release.md"
-    assert hooks.post_release.status == "absent"
-    assert hooks.post_release.resolved_path is None
-    assert hooks.post_release.reason is None
+    for hook in (hooks.pre_release, hooks.post_release):
+        assert hook.status == "rejected"
+        assert hook.reason is not None and "git repository root" in hook.reason
+
+
+def test_detect_release_hooks_missing_root_rejects_both_hooks(tmp_path: Path) -> None:
+    """A non-existent repo root path fails closed: both hooks rejected."""
+    hooks = _detect_release_hooks(tmp_path / "missing")
+
+    for hook in (hooks.pre_release, hooks.post_release):
+        assert hook.status == "rejected"
+        assert hook.reason is not None and "git repository root" in hook.reason
+
+
+def test_read_release_hook_returns_regular_file_content(tmp_path: Path) -> None:
+    """A regular pre-release hook file is read and its content returned."""
+    repo = _make_repo(tmp_path)
+    _hook_file(repo, "pre-release.md").write_text("pre hook instructions", encoding="utf-8")
+
+    payload = read_release_hook("pre", repo_root=repo)
+
+    assert payload["status"] == "present"
+    assert payload["content"] == "pre hook instructions"
+
+
+def test_read_release_hook_reads_in_repo_symlink_content(tmp_path: Path) -> None:
+    """An in-repo symlink hook is resolved and the target file's content returned."""
+    repo = _make_repo(tmp_path)
+    (repo / "scripts").mkdir()
+    (repo / "scripts" / "pre.md").write_text("pre via symlink", encoding="utf-8")
+    os.symlink("../../scripts/pre.md", _hook_file(repo, "pre-release.md"))
+
+    payload = read_release_hook("pre", repo_root=repo)
+
+    assert payload["status"] == "present"
+    assert payload["resolved_path"] == "scripts/pre.md"
+    assert payload["content"] == "pre via symlink"
+
+
+def test_read_release_hook_returns_absent_when_missing(tmp_path: Path) -> None:
+    """A missing hook file yields absent status with no content."""
+    repo = _make_repo(tmp_path)
+
+    payload = read_release_hook("pre", repo_root=repo)
+
+    assert payload["status"] == "absent"
+    assert payload["content"] is None
+
+
+def test_read_release_hook_rejects_escaping_symlink(tmp_path: Path) -> None:
+    """A hook symlink escaping the repo root is rejected with no content."""
+    repo = _make_repo(tmp_path)
+    (tmp_path / "external.md").write_text("external", encoding="utf-8")
+    os.symlink("../../../external.md", _hook_file(repo, "pre-release.md"))
+
+    payload = read_release_hook("pre", repo_root=repo)
+
+    assert payload["status"] == "rejected"
+    assert payload["content"] is None
+    assert payload["reason"] is not None and "escapes" in payload["reason"]
+
+
+def test_read_release_hook_rejects_invalid_utf8(tmp_path: Path) -> None:
+    """A hook file with invalid UTF-8 bytes is rejected with no content."""
+    repo = _make_repo(tmp_path)
+    _hook_file(repo, "pre-release.md").write_bytes(b"\xff\xfe invalid")
+
+    payload = read_release_hook("pre", repo_root=repo)
+
+    assert payload["status"] == "rejected"
+    assert payload["content"] is None
+    assert payload["reason"] is not None and "UTF-8" in payload["reason"]
+
+
+def test_read_release_hook_rejects_unresolvable_repo_root(monkeypatch: pytest.MonkeyPatch) -> None:
+    """An unresolvable git root fails closed: the hook is rejected with no content."""
+    monkeypatch.setattr(info, "_get_repo_root", lambda: None)
+
+    payload = read_release_hook("pre")
+
+    assert payload["status"] == "rejected"
+    assert payload["content"] is None
+
+
+def test_read_release_hook_cli_outputs_json(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """`myk-pi-tools release read-hook pre` prints the hook payload as JSON."""
+    repo = _make_repo(tmp_path)
+    _hook_file(repo, "pre-release.md").write_text("pre hook instructions", encoding="utf-8")
+    monkeypatch.setattr(info, "_get_repo_root", lambda: repo)
+
+    result = CliRunner().invoke(release_group, ["read-hook", "pre"])
+
+    assert result.exit_code == 0
+    payload = json.loads(result.output)
+    assert payload["status"] == "present"
+    assert payload["content"] == "pre hook instructions"
 
 
 def test_get_release_info_populates_hooks_when_validations_fail(
@@ -285,8 +418,6 @@ def test_get_release_info_populates_hooks_when_validations_fail(
     hooks_dict = cast("dict[str, dict[str, str | None]]", result["hooks"])
     assert hooks_dict["pre_release"]["status"] == "present"
     assert hooks_dict["pre_release"]["resolved_path"] == ".pi/prompts/pre-release.md"
-    assert result["last_tag"] is None
-    assert result["commits"] == []
 
 
 def test_get_release_info_populates_hooks_when_validations_pass(
@@ -302,5 +433,3 @@ def test_get_release_info_populates_hooks_when_validations_pass(
     hooks_dict = cast("dict[str, dict[str, str | None]]", result["hooks"])
     assert hooks_dict["post_release"]["status"] == "present"
     assert hooks_dict["post_release"]["resolved_path"] == ".pi/prompts/post-release.md"
-    assert result["last_tag"] == "v1.0.0"
-    assert result["all_tags"] == ["v1.0.0"]

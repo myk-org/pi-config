@@ -158,14 +158,25 @@ as canonical regular files inside the repository root — this works under
 `outside_cwd_access="deny"` for both tracked and gitignored files, and rejects escaping,
 dangling, or looping symlinks and non-regular files.
 
+- A rejected `.pi/prompts/pre-release.md` OR `.pi/prompts/post-release.md` — escaping,
+  dangling, or looping symlink, broken `.pi/prompts` parent symlink, non-regular file, or
+  unresolvable git root — aborts a real `/release` before version detection, bumping, or
+  release creation.
 - **`pre-release.md`** runs after Phase 1 validation and before version detection, with
   `target_branch`, the repo slug, and the raw `/release` arguments. A failing or rejected
   hook aborts `/release` before any version bump or release creation.
 - **`post-release.md`** runs strictly after GitHub release creation succeeds, in both
   lockstep and scoped (`release-map.toml`) modes — never on abort, failure, or
   nothing-to-release — with release tag(s), URL(s), bumped version(s), `target_branch`,
-  and `--draft` / `--prerelease` flags.
-- `--dry-run` skips executing both hooks and reports their detection status in the preview.
+  and `--draft` / `--prerelease` flags. If it fails or is declined at that point, `/release`
+  does not retry or roll back the published release(s) and still prints the release URL(s)
+  and summary.
+- Present hooks are re-validated and read from the git root at execution time via
+  `myk-pi-tools release read-hook <pre|post>` (using `O_NOFOLLOW`, safe from nested
+  subdirectories and across branch syncs) and require explicit `ask_user` confirmation
+  before their instructions run — even when an explicit version argument was passed.
+- `--dry-run` skips executing both hooks and unconditionally reports detection status for
+  both hooks in the preview.
 - Absent hooks leave existing `/release` behavior unchanged.
 
 ## Memory And Skill Commands
