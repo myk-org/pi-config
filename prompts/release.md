@@ -69,6 +69,73 @@ Check validations:
 - Working tree must be clean
 - Must be synced with remote
 
+Then verify the hooks payload:
+
+- The JSON must contain `hooks.pre_release` and `hooks.post_release`, each with a `status`
+  of `"present"`, `"absent"`, or `"rejected"`, plus `size_bytes` and `sha256` when
+  `"present"`. If `hooks` is missing or malformed (a stale local `myk-pi-tools` build),
+  STOP `/release` immediately and tell the user to reinstall/sync the local
+  `myk-pi-tools` build.
+
+**Dry-run hook preview (before any validation stop):** on `--dry-run`, NEVER execute either
+hook and NEVER call `myk-pi-tools release read-hook`, and ALWAYS report the detection
+status of BOTH `.pi/prompts/pre-release.md` and `.pi/prompts/post-release.md` (`present`
+with `resolved_path`, `size_bytes`, and `sha256`; `absent`; or `rejected` with `reason`) in
+the preview — even if Phase 1 validations fail (`validations.all_passed` is not `true`),
+even when hooks are absent/rejected, and even when Scoped Phase S2 later stops with
+nothing to release.
+
+**Stop rule:** if `validations.all_passed` is not `true`, report the failing validations
+(after printing the `--dry-run` hook preview above, if `--dry-run`) and STOP `/release`
+immediately — do NOT run hooks, detect versions, bump, or create releases.
+
+### Pre-Release Hook (after Phase 1, before Scoped S2 / Phase 2)
+
+Only enter this section when `validations.all_passed` is `true`. On `--dry-run`, hook
+statuses were already reported in Phase 1 — skip executing both hooks and never call
+`myk-pi-tools release read-hook`.
+
+Phase 1's `myk-pi-tools release info` JSON output includes `hooks.pre_release` and
+`hooks.post_release`, each with `{ path, status, resolved_path, reason }` (plus
+`size_bytes` and `sha256` when `status` is `"present"`) where `status` is `"present"`,
+`"absent"`, or `"rejected"`.
+
+**Rejected hooks (`status == "rejected"`):** NEVER read a rejected hook path (symlinks
+escaping the repo root, dangling symlinks, symlink loops, or non-regular files).
+
+- On a real release: if `hooks.pre_release.status == "rejected"` OR
+  `hooks.post_release.status == "rejected"`, display the rejection `reason` and ABORT
+  `/release` immediately — before Phase S2 / Phase 2. No version bump, no release
+  creation, no post-release hook.
+
+**Present pre-release hook (`hooks.pre_release.status == "present"`):**
+
+1. **Approve BEFORE reading any hook content:** do NOT read the file or call `read-hook`
+   yet, so unapproved hook bytes never enter the model context. Tell the operator the
+   hook's `resolved_path`, `size_bytes`, and `sha256` (from Phase 1 `release info`) so
+   they can inspect the file locally if desired, then call `ask_user` with the question
+   `Approve running repo-local hook <resolved_path> (<size_bytes> bytes, sha256:<sha256>)?`
+   (options: `yes`, `no`). This confirmation is REQUIRED even when an explicit version
+   argument (e.g. `/release 1.17.1`) was passed. If the user chooses `no` (or cancels),
+   STOP `/release` immediately — before Phase S2 / Phase 2 (no bump, no release, no
+   post-release hook).
+2. **Read pinned to approved digest:** ONLY after the user confirms `yes`, run
+   `myk-pi-tools release read-hook pre --expected-sha256 <sha256>` — it resolves the git
+   checkout root independently of a nested `cwd`, walks the canonical path with
+   `O_NOFOLLOW`, enforces the 32 KiB size cap, and verifies the file digest still matches
+   `<sha256>`.
+3. **Fail closed on ANY non-`present` result:** if `read-hook pre` returns ANY
+   `status != "present"` — `"rejected"` (e.g. content changed since approval or symlink
+   swap) OR `"absent"` (hook disappeared after Phase 1) — NEVER continue; display the
+   `status`/`reason` (or missing-hook error) and ABORT `/release` immediately — before
+   Phase S2 / Phase 2.
+4. Follow the returned approved instructions with this context: `target_branch`, repo slug
+   (`{owner}/{repo}`), and the raw `/release` arguments (`$ARGUMENTS`). If the pre-release
+   hook fails or aborts, STOP `/release` immediately — before Phase S2 / Phase 2. Do NOT
+   bump versions, create releases, or run `post-release.md`.
+
+**Absent (`status == "absent"`):** continue unchanged; no hook confirmation prompt is shown.
+
 ### Scoped Mode Check (after Phase 1)
 
 Check for `release-map.toml` at the repository root (exact filename, repo
@@ -161,6 +228,30 @@ root only).
   title defaults to the raw `name@version` tag. Tags are per-package
   and cannot collide — there is no repo-wide `v<TAG>` in scoped mode.
   Summary lists each release URL and per-package versions.
+- **Post-release hook:** strictly AFTER all per-package GitHub releases are successfully
+  created AND the target branch is synced/pulled (never on abort, failure, `--dry-run`, or
+  "nothing to release"):
+  1. FIRST display the created GitHub release URL(s), tag(s), version(s) / updated files,
+     and summary — BEFORE any post-release `ask_user` call, so pressing Escape /
+     cancelling the hook prompt never hides the already-created release links.
+  2. Run `myk-pi-tools release read-hook post --metadata-only` to re-validate the hook
+     from the git root post-sync without loading hook content into model context.
+  3. On `status == "absent"`: done (no prompt).
+  4. On `status == "rejected"`: do NOT retry or roll back the created release(s) — display
+     the `reason`.
+  5. On `status == "present"`: tell the operator `resolved_path`, `size_bytes`, and
+     `sha256`, then call `ask_user` with the question
+     `Approve running repo-local hook <resolved_path> (<size_bytes> bytes, sha256:<sha256>)?`
+     (options: `yes`, `no`) — REQUIRED even when an explicit version was passed. If the
+     user chooses `no` (or cancels), skip the hook without rolling back the created
+     release(s).
+  6. ONLY after the user confirms `yes`: run
+     `myk-pi-tools release read-hook post --expected-sha256 <sha256>`. If
+     `status != "present"` (rejected or disappeared/changed), do NOT retry or roll back —
+     report the error clearly. Otherwise follow the approved instructions with: created
+     release tag(s), release URL(s), bumped version(s), `target_branch`, and `--draft` /
+     `--prerelease` flags. If the hook fails during execution, do NOT retry or roll
+     back — report the error clearly.
 
 ### Phase 2: Version Detection
 
@@ -330,5 +421,27 @@ myk-pi-tools release create {owner}/{repo} {tag} "$CHANGELOG_FILE" [--prerelease
 
 ### Phase 7: Summary
 
-Display release URL and summary.
-If version files were bumped, include the list of updated files in the summary.
+Strictly AFTER Phase 6 GitHub release creation succeeds and the target branch is
+synced/pulled (never on abort, failure, or `--dry-run`):
+
+1. FIRST display the created GitHub release URL, tag, version / updated files, and
+   summary — BEFORE any post-release `ask_user` call, so pressing Escape / cancelling
+   the hook prompt never hides the already-created release link. If version files were
+   bumped, include the list of updated files in the summary.
+2. Run `myk-pi-tools release read-hook post --metadata-only` to re-validate the hook from
+   the git root post-sync without loading hook content into model context.
+3. On `status == "absent"`: done (no prompt).
+4. On `status == "rejected"`: do NOT retry or roll back the created release — display the
+   `reason`.
+5. On `status == "present"`: tell the operator `resolved_path`, `size_bytes`, and
+   `sha256`, then call `ask_user` with the question
+   `Approve running repo-local hook <resolved_path> (<size_bytes> bytes, sha256:<sha256>)?`
+   (options: `yes`, `no`) — REQUIRED even when an explicit version was passed. If the user
+   chooses `no` (or cancels), skip the hook without rolling back the created release.
+6. ONLY after the user confirms `yes`: run
+   `myk-pi-tools release read-hook post --expected-sha256 <sha256>`. If
+   `status != "present"` (rejected or disappeared/changed), do NOT retry or roll back —
+   report the error clearly. Otherwise follow the approved instructions with: created
+   release tag, release URL, bumped version (if any), `target_branch`, and `--draft` /
+   `--prerelease` flags. If the hook fails during execution, do NOT retry or roll back —
+   report the error clearly.

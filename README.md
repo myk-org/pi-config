@@ -105,7 +105,7 @@ for `git-expert` to commit.
 | `/implement-and-review <task>` | worker → 5 reviewers → worker |
 | `/pr-review [number\|url]` | Fetch PR diff, check past review comments, review with guidelines, post and track comments |
 | `/issue-review` | Review a GitHub issue spec and fix it |
-| `/release [flags]` | Create GitHub release with changelog and version bumping |
+| `/release [flags]` | Create GitHub release with changelog and version bumping; supports optional repo-local `.pi/prompts/pre-release.md` and `.pi/prompts/post-release.md` lifecycle hooks |
 | `/review-local [branch]` | Review local uncommitted or branch changes |
 | `/qodo-review [--autofix] [--fast\|--deep] [--ticket <url>] [path ...]` | Review local changes with Qodo, attach session context, and optionally autofix (max 3 cycles) |
 | `/review-handler [url] [--autorabbit] [--autoqodo] [--no-wait-rate-limit]` | Process PR review comments, fix approved items |
@@ -772,6 +772,8 @@ PI_PIDIFF_ENABLE=false pi
 | `myk-pi-tools pr get-review-history` | Return complete review history for a PR as JSON (posted, skipped, resolved findings). Used by reviewers to avoid re-raising dismissed findings |
 | `myk-pi-tools pr get-skipped-comments` | Get previously skipped review comments for a PR |
 | `myk-pi-tools pr claude-md` | Fetch `CLAUDE.md` and `AGENTS.md` content for a PR's repository |
+| `myk-pi-tools release info` | Prerequisite validation for `/release`: clean tree, synced remote, commits since last tag, and canonical repo-local `.pi/prompts/pre-release.md` / `post-release.md` hook detection |
+| `myk-pi-tools release read-hook <pre\|post>` | Re-validate and read a `/release` hook from the repo root at execution time (repo-root `O_NOFOLLOW` on POSIX, fails closed for configured hooks on platforms without `dir_fd`/`O_NOFOLLOW` while keeping absent hooks non-blocking, 32 KiB max) — safe from nested subdirectories and across branch syncs. `--metadata-only` re-validates without loading content; `--expected-sha256 <sha256>` pins the read to the approved digest |
 | `myk-pi-tools release create` | Create a GitHub release with changelog |
 | `myk-pi-tools release plan` | Scoped-release plan: which packages changed since their last publish (per-package registry-anchored diff windows). Detection only — no proposed versions. Read-only; requires `release-map.toml` at the repo root — without it, reports lockstep mode and changes nothing (issue #965) |
 | `myk-pi-tools release bump-scoped` | Bump ONLY the affected packages' version files. Versions are ALWAYS explicit: `--set NAME=VERSION` per affected package (the versions the LLM/user decided in the `/release` flow) or a global `--version X.Y.Z` — the plan never proposes versions. Each package versions from its own registry history (no global repo-tag guard — no forced jumps for long-skipped packages); tags are per-package `<name>@<version>`. Versions are validated (strict x.y.z, no leading zeros, strictly greater than the registry-published version). Errored packages, undetected version files, or partially-updatable manifests abort before or at the first bad write. Requires `release-map.toml` — without it, exit 1 (use `bump-version` for lockstep) (issue #965). When the repo has a `uv.lock` the bump refreshes it with `uv lock` and reports it under its own `lockfile` key — `updated[]` keeps only version files; a missing or failing `uv` reports `refreshed: false` instead of failing the release. |
