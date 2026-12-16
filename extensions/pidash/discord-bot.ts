@@ -327,7 +327,11 @@ export function setupDiscordBot(opts: {
     channelId: string,
     text: string,
     components: any[] = [],
-    opts: { suppressNotifications?: boolean; mentionUsers?: ReadonlyArray<string> } = {},
+    opts: {
+      suppressNotifications?: boolean;
+      mentionUsers?: ReadonlyArray<string>;
+      onSent?: (sent: { id: string; content: string }) => void;
+    } = {},
   ): Promise<string | null> {
     try {
       const channel = await discord.channels.fetch(channelId);
@@ -343,7 +347,10 @@ export function setupDiscordBot(opts: {
         if (opts.suppressNotifications) payload.flags = MessageFlags.SuppressNotifications;
         if (i === chunks.length - 1 && components.length) payload.components = components;
         const sent = await (channel as any).send(payload);
-        lastId = sent?.id ?? lastId;
+        if (sent?.id) {
+          lastId = sent.id;
+          opts.onSent?.({ id: sent.id, content: chunks[i]! });
+        }
       }
       return lastId;
     } catch (error) {
@@ -384,8 +391,33 @@ export function setupDiscordBot(opts: {
     }
   }
 
+  async function deletePromptMessage(channelId: string, messageId: string): Promise<boolean> {
+    try {
+      const channel = await discord.channels.fetch(channelId);
+      if (!channel || !channel.isTextBased()) return false;
+      const message = await (channel as any).messages.fetch(messageId);
+      if (typeof message?.delete !== "function") return false;
+      await message.delete();
+      log.debug("discord prompt mirror message deleted", { channelId, messageId });
+      return true;
+    } catch (error: any) {
+      // Discord 10008 (Unknown Message): already deleted, nothing left to disable.
+      if (error?.code === 10008 || error?.rawError?.code === 10008) {
+        log.debug("discord prompt mirror message already deleted", { channelId, messageId });
+        return true;
+      }
+      log.warn("discord prompt mirror delete failed; falling back to edit", {
+        channelId,
+        messageId,
+        error: String(error),
+      });
+      return false;
+    }
+  }
+
   const mirroredPrompts = createMirroredPromptTracker({
     disableMessage: editPromptMessage,
+    deleteMessage: deletePromptMessage,
     log,
   });
 
@@ -933,7 +965,12 @@ export function setupDiscordBot(opts: {
           deliveries.push(
             sendText(sessionChannelId, body, controls).then(async (sentId) => {
               if (!sentId) return false;
-              await mirroredPrompts.attachMessage(key, { channelId: sessionChannelId, messageId: sentId, body });
+              await mirroredPrompts.attachMessage(key, {
+                channelId: sessionChannelId,
+                messageId: sentId,
+                body,
+                deleteOnSettle: false,
+              });
               return true;
             }),
           );
@@ -947,11 +984,21 @@ export function setupDiscordBot(opts: {
             mentionUserIds: askMentionUsers,
             body,
           });
+          const askSent: Array<{ id: string; content: string }> = [];
           deliveries.push(
-            sendText(askChannelId, askBody, controls, { mentionUsers: askMentionUsers }).then(async (sentId) => {
-              if (!sentId) return false;
-              await mirroredPrompts.attachMessage(key, { channelId: askChannelId, messageId: sentId, body: askBody });
-              return true;
+            sendText(askChannelId, askBody, controls, {
+              mentionUsers: askMentionUsers,
+              onSent: (sent) => askSent.push(sent),
+            }).then(async (sentId) => {
+              for (const ref of askSent) {
+                await mirroredPrompts.attachMessage(key, {
+                  channelId: askChannelId,
+                  messageId: ref.id,
+                  body: ref.content,
+                  deleteOnSettle: true,
+                });
+              }
+              return Boolean(sentId);
             }),
           );
         }
@@ -1652,20 +1699,28 @@ export function setupDiscordBot(opts: {
         }
         const raw = interaction.isStringSelectMenu?.() ? String(Number(interaction.values?.[0]) + 1) : choice;
         if (guildPrompt) {
+          let ackPromise: Promise<void> | null = null;
           const answered = bridge.answer(
             guildRuntimeState,
             String(raw),
-            (content) => void acknowledge(interaction, content),
+            (content) => { ackPromise = acknowledge(interaction, content); },
             guildPrompt.sessionId,
           );
           if (answered) {
             const outcome = /^\/(cancel|dismiss)$/i.test(String(raw).trim()) ? "cancelled" : "answered";
             releaseGuildPromptOnlyTarget(guildPrompt.sessionId);
-            void mirroredPrompts.settle(`${guildPrompt.sessionId}:${guildPrompt.id}`, outcome, {
-              skipChannelId: String(interactionChannelId ?? ""),
-              skipMessageId: String(interaction.message?.id ?? ""),
-            });
+            await mirroredPrompts.settle(
+              `${guildPrompt.sessionId}:${guildPrompt.id}`,
+              outcome,
+              isAskChannelInteraction
+                ? { waitBeforeDelete: ackPromise }
+                : {
+                    skipChannelId: String(interactionChannelId ?? ""),
+                    skipMessageId: String(interaction.message?.id ?? ""),
+                  },
+            );
           }
+          if (ackPromise) await ackPromise;
         } else {
           resolvePrompt(prompt, String(raw), state, interaction);
         }
@@ -1792,12 +1847,23 @@ export function setupDiscordBot(opts: {
       }
       const value = interaction.fields.getTextInputValue("value");
       const targetState = guildOwned ? guildRuntimeState : state;
-      const answered = bridge.answerLiteral(targetState, value, (content) => void acknowledge(interaction, content), owned.sessionId);
+      let ackPromise: Promise<void> | null = null;
+      const answered = bridge.answerLiteral(
+        targetState,
+        value,
+        (content) => { ackPromise = acknowledge(interaction, content); },
+        owned.sessionId,
+      );
       if (guildOwned && answered) {
         modalPromptSessions.delete(modalKey);
         releaseGuildPromptOnlyTarget(guildOwned.sessionId);
-        void mirroredPrompts.settle(`${guildOwned.sessionId}:${guildOwned.id}`, "answered");
+        await mirroredPrompts.settle(
+          `${guildOwned.sessionId}:${guildOwned.id}`,
+          "answered",
+          { waitBeforeDelete: ackPromise },
+        );
       }
+      if (ackPromise) await ackPromise;
       return;
     }
 

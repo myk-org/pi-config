@@ -608,22 +608,29 @@ export interface MirroredPromptMessageRef {
   channelId: string;
   messageId: string;
   body: string;
+  /** When true (e.g. `#ask-user` mirror), delete on settlement to clear unread `@mention` badges, falling back to edit on error. */
+  deleteOnSettle?: boolean;
 }
 
 export interface MirroredPromptTracker {
   /** Start tracking a pending prompt before messages are sent, arming its TTL expiry timer. */
   register(opts: { sessionId: string; promptId: string; ttlMs: number; onExpire?: () => void }): string;
-  /** Attach a sent Discord message (session channel or #ask-user). If already settled, immediately disables it. */
+  /** Attach a sent Discord message (session channel or #ask-user). If already settled, immediately settles it. */
   attachMessage(key: string, ref: MirroredPromptMessageRef): Promise<void>;
   /** Look up `(sessionId, promptId, key)` from a clicked message ID (exact disambiguation in #ask-user). */
   lookupByMessageId(messageId: string | null | undefined): { key: string; sessionId: string; promptId: string } | null;
   /** Look up `(sessionId, promptId, key)` by promptId (optionally preferred sessionId). */
   lookupByPromptId(promptId: string, preferredSessionId?: string | null): { key: string; sessionId: string; promptId: string } | null;
-  /** Settle a tracked prompt once and update/disable controls on every attached message (except optional `skipMessageId`). */
+  /** Settle a tracked prompt once: deletes `deleteOnSettle` mirrors (with edit fallback) and disables session-channel controls. */
   settle(
     key: string,
     outcome: PromptResolutionOutcome,
-    opts?: { skipChannelId?: string | null; skipMessageId?: string | null },
+    opts?: {
+      skipChannelId?: string | null;
+      skipMessageId?: string | null;
+      /** Optional interaction acknowledgement promise to await before deleting `#ask-user` mirror message(s). */
+      waitBeforeDelete?: Promise<unknown> | null;
+    },
   ): Promise<boolean>;
   /** Settle all active tracked prompts for a given `(sessionId, promptId?)` (e.g. on TUI dismiss). */
   settleForSession(sessionId: string, promptId: string | null | undefined, outcome: PromptResolutionOutcome): Promise<number>;
@@ -633,11 +640,14 @@ export interface MirroredPromptTracker {
 
 /**
  * Coordinates dual-channel interactive prompt messages (`#<session>` + `#ask-user`).
- * Ensures every prompt resolves at most once, clears TTL timers, and disables/updates
- * controls on both messages even when a message finishes sending after resolution.
+ * Ensures every prompt resolves at most once, clears TTL timers, deletes `#ask-user`
+ * mirrors (with safe edit fallback) to clear unread badges, and disables session-channel
+ * controls even when a message finishes sending after resolution.
  */
 export function createMirroredPromptTracker(opts: {
   disableMessage: (channelId: string, messageId: string, updatedContent: string) => Promise<void>;
+  /** Optional deleter for `deleteOnSettle` refs (returning `false` or throwing triggers `disableMessage` fallback). */
+  deleteMessage?: (channelId: string, messageId: string) => Promise<boolean | void>;
   setTimer?: (fn: () => void, ms: number) => ReturnType<typeof setTimeout>;
   clearTimer?: (handle: ReturnType<typeof setTimeout>) => void;
   maxSettled?: number;
@@ -703,7 +713,27 @@ export function createMirroredPromptTracker(opts: {
     return key;
   }
 
-  async function disableRef(ref: MirroredPromptMessageRef, outcome: PromptResolutionOutcome): Promise<void> {
+  async function settleRef(
+    ref: MirroredPromptMessageRef,
+    outcome: PromptResolutionOutcome,
+    waitBeforeDelete?: Promise<unknown> | null,
+  ): Promise<void> {
+    if (ref.deleteOnSettle && opts.deleteMessage) {
+      if (waitBeforeDelete) {
+        await waitBeforeDelete.catch(() => {});
+      }
+      try {
+        const deleted = await opts.deleteMessage(ref.channelId, ref.messageId);
+        if (deleted !== false) return;
+      } catch (error) {
+        log.debug("failed to delete mirrored prompt message; falling back to disable edit", {
+          channelId: ref.channelId,
+          messageId: ref.messageId,
+          outcome,
+          error: String(error),
+        });
+      }
+    }
     try {
       await opts.disableMessage(ref.channelId, ref.messageId, formatSettledPromptBody(ref.body, outcome));
     } catch (error) {
@@ -720,15 +750,15 @@ export function createMirroredPromptTracker(opts: {
     const entry = entries.get(key);
     if (!entry) {
       // Entry was already settled and evicted (or tracker disposed) while this send was in flight:
-      // disable controls immediately so delayed messages never stay interactive.
-      await disableRef(ref, "cancelled");
+      // delete #ask-user mirrors or disable controls immediately so delayed messages never stay interactive.
+      await settleRef(ref, "cancelled");
       return;
     }
     entry.messages.push(ref);
     messageToKey.set(ref.messageId, key);
-    // Prompt was resolved while this send was still in flight: immediately disable stale controls.
+    // Prompt was resolved while this send was still in flight: immediately settle stale mirror/controls.
     if (entry.settled !== null) {
-      await disableRef(ref, entry.settled);
+      await settleRef(ref, entry.settled);
     }
   }
 
@@ -758,7 +788,11 @@ export function createMirroredPromptTracker(opts: {
   async function settle(
     key: string,
     outcome: PromptResolutionOutcome,
-    settleOpts: { skipChannelId?: string | null; skipMessageId?: string | null } = {},
+    settleOpts: {
+      skipChannelId?: string | null;
+      skipMessageId?: string | null;
+      waitBeforeDelete?: Promise<unknown> | null;
+    } = {},
   ): Promise<boolean> {
     const entry = entries.get(key);
     if (!entry || entry.settled !== null) return false;
@@ -770,7 +804,7 @@ export function createMirroredPromptTracker(opts: {
     const targets = entry.messages.filter(
       (ref) => !(settleOpts.skipMessageId && ref.messageId === settleOpts.skipMessageId && (!settleOpts.skipChannelId || ref.channelId === settleOpts.skipChannelId)),
     );
-    await Promise.all(targets.map((ref) => disableRef(ref, outcome)));
+    await Promise.all(targets.map((ref) => settleRef(ref, outcome, settleOpts.waitBeforeDelete)));
     pruneSettled();
     return true;
   }
