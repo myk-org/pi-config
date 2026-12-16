@@ -6,7 +6,14 @@ import * as os from "node:os";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { pathToFileURL } from "node:url";
-import { Text } from "@earendil-works/pi-tui";
+import { inflateSync } from "node:zlib";
+import {
+  getCapabilities,
+  getPngDimensions,
+  setCapabilities,
+  Text,
+  visibleWidth,
+} from "@earendil-works/pi-tui";
 import {
   DEFAULT_BIND_ADDRESS,
   isLocalHostClient,
@@ -25,6 +32,7 @@ import {
   evalGfPoly,
   gfPow,
   QR_MAX_UTF8_BYTES,
+  renderQrPng,
   renderQrUnicodeLines,
 } from "../../../extensions/shared/qr-unicode.js";
 import {
@@ -48,7 +56,7 @@ import {
   setSlotTooltip,
   SLOTS,
 } from "../../../extensions/orchestrator/status-bar.js";
-import { disposeTooltips } from "../../../extensions/shared/tui-tooltip.js";
+import { disposeTooltips, renderTooltipBox } from "../../../extensions/shared/tui-tooltip.js";
 import {
   createDaemonServer,
   isAllowedBrowserOrigin,
@@ -145,7 +153,38 @@ describe("qr-unicode — zero-dep QR Code encoder (Versions 1–6, ECC Level L)"
   it("rejects payloads exceeding Version 6 134-byte capacity", () => {
     const tooLong = "x".repeat(QR_MAX_UTF8_BYTES + 1);
     assert.equal(renderQrUnicodeLines(tooLong), null);
+    assert.equal(renderQrPng(tooLong), null);
+    assert.equal(renderQrPng(""), null);
     assert.throws(() => encodeQrMatrix(tooLong), RangeError);
+  });
+
+  it("renders a valid 8-bit grayscale PNG with exact IHDR dimensions and inflatable IDAT", () => {
+    const url = "http://192.168.1.50:19190";
+    const matrix = encodeQrMatrix(url);
+    const png = renderQrPng(url, { quietZone: 2, moduleSize: 6 });
+    assert.ok(png);
+
+    const expectedPx = (matrix.size + 2 * 2) * 6;
+    assert.equal(png.widthPx, expectedPx);
+    assert.equal(png.heightPx, expectedPx);
+
+    const buf = Buffer.from(png.base64, "base64");
+    assert.deepEqual(buf.subarray(0, 8), Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]));
+    assert.equal(buf.subarray(12, 16).toString("ascii"), "IHDR");
+    assert.equal(buf.readUInt32BE(16), expectedPx);
+    assert.equal(buf.readUInt32BE(20), expectedPx);
+    assert.deepEqual(getPngDimensions(png.base64), { widthPx: expectedPx, heightPx: expectedPx });
+
+    // Locate IDAT chunk after signature (8) + IHDR chunk (4 len + 4 type + 13 data + 4 crc = 25)
+    const idatOffset = 8 + 25;
+    const idatLen = buf.readUInt32BE(idatOffset);
+    assert.equal(buf.subarray(idatOffset + 4, idatOffset + 8).toString("ascii"), "IDAT");
+    assert.ok(idatLen > 0);
+    const inflated = inflateSync(buf.subarray(idatOffset + 8, idatOffset + 8 + idatLen));
+    assert.equal(inflated.length, expectedPx * (1 + expectedPx));
+    // First scanline is quiet zone -> filter byte 0 followed by white (0xff) pixels
+    assert.equal(inflated[0], 0x00);
+    assert.equal(inflated[1], 0xff);
   });
 });
 
@@ -428,145 +467,280 @@ describe("footer QR code tooltips on pidash, pidiff, and status slots", () => {
   });
 
   it("shows QR tooltips on 9-pidash, 8-diff, and 9b-statuspage while excluding coms/tasks", () => {
-    const fakeIfaces = {
-      eth0: [{ address: "192.168.10.20", netmask: "255.255.255.0", family: "IPv4" as const, mac: "aa:bb:cc:dd:ee:ff", internal: false, cidr: "192.168.10.20/24" }],
-    };
+    const savedCaps = getCapabilities();
+    setCapabilities({ images: null, trueColor: true, hyperlinks: false });
+    try {
+      const fakeIfaces = {
+        eth0: [{ address: "192.168.10.20", netmask: "255.255.255.0", family: "IPv4" as const, mac: "aa:bb:cc:dd:ee:ff", internal: false, cidr: "192.168.10.20/24" }],
+      };
 
-    const statuses = new Map<string, string>([
-      ["8-diff", "pi-diff"],
-      ["9-pidash", "pi-dash"],
-      [SLOTS.statuspage, "status"],
-      ["coms", "📡 2 peers"],
-    ]);
-    const { spans } = formatExtensionStatusLinesWithSpans(statuses, 120, "...");
-    const diffSpan = spans.find((s) => s.key === "8-diff")!;
-    const dashSpan = spans.find((s) => s.key === "9-pidash")!;
-    const statusSpan = spans.find((s) => s.key === SLOTS.statuspage)!;
-    const comsSpan = spans.find((s) => s.key === "coms")!;
+      const statuses = new Map<string, string>([
+        ["8-diff", "pi-diff"],
+        ["9-pidash", "pi-dash"],
+        [SLOTS.statuspage, "status"],
+        ["coms", "📡 2 peers"],
+      ]);
+      const { spans } = formatExtensionStatusLinesWithSpans(statuses, 120, "...");
+      const diffSpan = spans.find((s) => s.key === "8-diff")!;
+      const dashSpan = spans.find((s) => s.key === "9-pidash")!;
+      const statusSpan = spans.find((s) => s.key === SLOTS.statuspage)!;
+      const comsSpan = spans.find((s) => s.key === "coms")!;
 
-    setSlotTooltip("pidiff", () =>
-      buildDaemonQrTooltip({ service: "pi-diff", settingKey: "pidiff_bind", port: 19290, bind: "127.0.0.1", interfaces: fakeIfaces }),
-    );
-    setSlotTooltip("pidash", () =>
-      buildDaemonQrTooltip({ service: "pi-dash", settingKey: "pidash_bind", port: 19190, bind: "0.0.0.0", interfaces: fakeIfaces }),
-    );
-    setSlotTooltip("status", () =>
-      buildDaemonQrTooltip({ service: "status", settingKey: "statuspage_bind", port: 47145, bind: "100.64.2.3", path: "/?repo=pi-config", interfaces: fakeIfaces }),
-    );
-    setSlotTooltip("coms" as any, () => ({ title: "NO", lines: ["NO"] }));
+      setSlotTooltip("pidiff", () =>
+        buildDaemonQrTooltip({ service: "pi-diff", settingKey: "pidiff_bind", port: 19290, bind: "127.0.0.1", interfaces: fakeIfaces }),
+      );
+      setSlotTooltip("pidash", () =>
+        buildDaemonQrTooltip({ service: "pi-dash", settingKey: "pidash_bind", port: 19190, bind: "0.0.0.0", interfaces: fakeIfaces }),
+      );
+      setSlotTooltip("status", () =>
+        buildDaemonQrTooltip({ service: "status", settingKey: "statuspage_bind", port: 47145, bind: "100.64.2.3", path: "/?repo=pi-config", interfaces: fakeIfaces }),
+      );
+      setSlotTooltip("coms" as any, () => ({ title: "NO", lines: ["NO"] }));
 
-    const overlays: Array<{ component: Component; options?: OverlayOptions; hidden: boolean }> = [];
-    const listeners = new Set<TuiInputListener>();
-    const fakeTui = {
-      terminal: { columns: 120, rows: 40 },
-      inputListeners: listeners,
-      requestRender() {},
-      addInputListener(fn: TuiInputListener) {
-        listeners.add(fn);
-        return () => { listeners.delete(fn); };
-      },
-      removeInputListener(fn: TuiInputListener) {
-        listeners.delete(fn);
-      },
-      showOverlay(component: Component, options?: OverlayOptions): OverlayHandle {
-        const rec = { component, options, hidden: false };
-        overlays.push(rec);
-        return {
-          hide() { rec.hidden = true; },
-          setHidden(h: boolean) { rec.hidden = h; },
-          isHidden() { return rec.hidden; },
-          focus() {},
-          unfocus() {},
-          isFocused() { return false; },
-          getBounds() { return undefined; },
-        };
-      },
-    } as unknown as TUI;
+      const overlays: Array<{ component: Component; options?: OverlayOptions; hidden: boolean }> = [];
+      const listeners = new Set<TuiInputListener>();
+      const fakeTui = {
+        terminal: { columns: 120, rows: 40 },
+        inputListeners: listeners,
+        requestRender() {},
+        addInputListener(fn: TuiInputListener) {
+          listeners.add(fn);
+          return () => { listeners.delete(fn); };
+        },
+        removeInputListener(fn: TuiInputListener) {
+          listeners.delete(fn);
+        },
+        showOverlay(component: Component, options?: OverlayOptions): OverlayHandle {
+          const rec = { component, options, hidden: false };
+          overlays.push(rec);
+          return {
+            hide() { rec.hidden = true; },
+            setHidden(h: boolean) { rec.hidden = h; },
+            isHidden() { return rec.hidden; },
+            focus() {},
+            unfocus() {},
+            isFocused() { return false; },
+            getBounds() { return undefined; },
+          };
+        },
+      } as unknown as TUI;
 
-    const footerData = {
-      getGitBranch: () => "feat/1614",
-      getExtensionStatuses: () => statuses,
-      getAvailableProviderCount: () => 1,
-      onBranchChange: () => () => {},
-    };
-    const footer = createTwoLineFooterFactory({}, { hasUI: true, mode: "tui", cwd: "/repo" })(
-      fakeTui,
-      mockTheme,
-      footerData as any,
-    );
-    footer.render(120);
+      const footerData = {
+        getGitBranch: () => "feat/1614",
+        getExtensionStatuses: () => statuses,
+        getAvailableProviderCount: () => 1,
+        onBranchChange: () => () => {},
+      };
+      const footer = createTwoLineFooterFactory({}, { hasUI: true, mode: "tui", cwd: "/repo" })(
+        fakeTui,
+        mockTheme,
+        footerData as any,
+      );
+      footer.render(120);
 
-    const activeText = () => {
-      const active = overlays.filter((o) => !o.hidden);
-      return active.length ? active[active.length - 1].component.render(120).join("\n") : "";
-    };
-    const moveAt = (x: number, y: number): TuiMouseEvent => ({
-      type: "move",
-      button: "none",
-      x,
-      y,
-      screenX: x,
-      screenY: 36 + y,
-      width: 120,
-      height: 3,
-      shift: false,
-      alt: false,
-      ctrl: false,
-    });
+      const activeText = () => {
+        const active = overlays.filter((o) => !o.hidden);
+        return active.length ? active[active.length - 1].component.render(120).join("\n") : "";
+      };
+      const moveAt = (x: number, y: number): TuiMouseEvent => ({
+        type: "move",
+        button: "none",
+        x,
+        y,
+        screenX: x,
+        screenY: 36 + y,
+        width: 120,
+        height: 3,
+        shift: false,
+        alt: false,
+        ctrl: false,
+      });
 
-    // Hover 8-diff (loopback bind -> 127.0.0.1 + hint)
-    footer.handleMouse?.(moveAt(diffSpan.startCol + 1, 2 + diffSpan.lineIndex));
-    const diffText = activeText();
-    assert.ok(diffText.includes("http://127.0.0.1:19290"));
-    assert.ok(diffText.includes("pidiff_bind"));
-    assert.ok(diffText.includes("\x1b[30;47m"));
+      // Hover 8-diff (loopback bind -> encodes http://127.0.0.1:19290 with compact quietZone: 1, QR-only, no URL/footerHint)
+      const expectedDiffQr = renderQrUnicodeLines("http://127.0.0.1:19290", { quietZone: 1, ansi: true })!;
+      footer.handleMouse?.(moveAt(diffSpan.startCol + 1, 2 + diffSpan.lineIndex));
+      const diffText = activeText();
+      assert.ok(diffText.includes("pi-diff QR"));
+      assert.ok(diffText.includes(expectedDiffQr[0]));
+      assert.ok(!diffText.includes("http://127.0.0.1:19290"));
+      assert.ok(!diffText.includes("pidiff_bind"));
 
-    // Hover 9-pidash (0.0.0.0 -> resolves LAN IP)
-    footer.handleMouse?.(moveAt(dashSpan.startCol + 1, 2 + dashSpan.lineIndex));
-    const dashText = activeText();
-    assert.ok(dashText.includes("http://192.168.10.20:19190"));
-    assert.ok(!dashText.includes("set pidash_bind"));
+      // Hover 9-pidash (0.0.0.0 -> resolves LAN IP 192.168.10.20 and renders compact QR-only)
+      const expectedDashQr = renderQrUnicodeLines("http://192.168.10.20:19190", { quietZone: 1, ansi: true })!;
+      footer.handleMouse?.(moveAt(dashSpan.startCol + 1, 2 + dashSpan.lineIndex));
+      const dashText = activeText();
+      assert.ok(dashText.includes("pi-dash QR"));
+      assert.ok(dashText.includes(expectedDashQr[0]));
+      assert.ok(!dashText.includes("http://192.168.10.20:19190"));
+      assert.ok(!dashText.includes("pidash_bind"));
 
-    // Hover 9b-statuspage (concrete bind IP + repo query path)
-    footer.handleMouse?.(moveAt(statusSpan.startCol + 1, 2 + statusSpan.lineIndex));
-    const statusText = activeText();
-    assert.ok(statusText.includes("http://100.64.2.3:47145/?repo=pi-config"));
+      // Hover 9b-statuspage (concrete bind IP + repo query path -> compact QR-only)
+      const expectedStatusQr = renderQrUnicodeLines("http://100.64.2.3:47145/?repo=pi-config", { quietZone: 1, ansi: true })!;
+      footer.handleMouse?.(moveAt(statusSpan.startCol + 1, 2 + statusSpan.lineIndex));
+      const statusText = activeText();
+      assert.ok(statusText.includes("status QR"));
+      assert.ok(statusText.includes(expectedStatusQr[0]));
+      assert.ok(!statusText.includes("http://100.64.2.3:47145/?repo=pi-config"));
 
-    // Hover coms -> strictly excluded, dismisses previous hover tooltip
-    const comsRes = footer.handleMouse?.(moveAt(comsSpan.startCol + 1, 2 + comsSpan.lineIndex));
-    assert.equal(comsRes, undefined);
-    assert.equal(overlays.filter((o) => !o.hidden).length, 0);
+      // Hover coms -> strictly excluded, dismisses previous hover tooltip
+      const comsRes = footer.handleMouse?.(moveAt(comsSpan.startCol + 1, 2 + comsSpan.lineIndex));
+      assert.equal(comsRes, undefined);
+      assert.equal(overlays.filter((o) => !o.hidden).length, 0);
 
-    footer.dispose();
+      footer.dispose();
+    } finally {
+      setCapabilities(savedCaps);
+    }
+  });
+
+  it("uses compact quietZone: 1 with QR-only lines and no footerHint when QR fits", () => {
+    const savedCaps = getCapabilities();
+    setCapabilities({ images: null, trueColor: true, hyperlinks: false });
+    try {
+      const fakeIfaces = {
+        eth0: [{ address: "192.168.10.20", netmask: "255.255.255.0", family: "IPv4" as const, mac: "aa:bb:cc:dd:ee:ff", internal: false, cidr: "192.168.10.20/24" }],
+      };
+      const url = "http://192.168.10.20:19190";
+      const expectedQr = renderQrUnicodeLines(url, { quietZone: 1, ansi: true })!;
+      const fullQuietQr = renderQrUnicodeLines(url, { quietZone: 4, ansi: true })!;
+
+      const tip = buildDaemonQrTooltip({
+        service: "pi-dash",
+        settingKey: "pidash_bind",
+        port: 19190,
+        bind: "0.0.0.0",
+        interfaces: fakeIfaces,
+        termRows: 40,
+        termCols: 120,
+      });
+
+      assert.deepEqual(tip.lines, expectedQr);
+      assert.equal(tip.footerHint, undefined);
+      assert.equal(tip.maxLines, expectedQr.length);
+      assert.ok(!tip.lines.join("\n").includes(url), "QR-only tooltip must not include URL text");
+      assert.ok(visibleWidth(tip.lines[0]) < visibleWidth(fullQuietQr[0]), "quietZone: 1 must be narrower than quietZone: 4");
+      assert.ok(tip.lines.length < fullQuietQr.length, "quietZone: 1 must be shorter than quietZone: 4");
+    } finally {
+      setCapabilities(savedCaps);
+    }
+  });
+
+  it("sizes maxWidth tightly around the compact QR code instead of stretching to 78", () => {
+    const savedCaps = getCapabilities();
+    setCapabilities({ images: null, trueColor: true, hyperlinks: false });
+    try {
+      const fakeIfaces = {
+        eth0: [{ address: "192.168.10.20", netmask: "255.255.255.0", family: "IPv4" as const, mac: "aa:bb:cc:dd:ee:ff", internal: false, cidr: "192.168.10.20/24" }],
+      };
+      const url = "http://192.168.10.20:19190";
+      const expectedQr = renderQrUnicodeLines(url, { quietZone: 1, ansi: true })!;
+      const qrRowWidth = visibleWidth(expectedQr[0]);
+
+      const tip = buildDaemonQrTooltip({
+        service: "pi-dash",
+        settingKey: "pidash_bind",
+        port: 19190,
+        bind: "0.0.0.0",
+        interfaces: fakeIfaces,
+        termRows: 40,
+        termCols: 120,
+      });
+
+      const expectedMaxWidth = Math.min(78, Math.max(qrRowWidth + 4, visibleWidth(tip.title) + 6));
+      assert.equal(tip.maxWidth, expectedMaxWidth);
+      assert.ok(tip.maxWidth! < 78, `expected tight maxWidth < 78, got ${tip.maxWidth}`);
+
+      const box = renderTooltipBox(tip, { maxWidth: tip.maxWidth!, maxLines: tip.maxLines!, theme: mockTheme });
+      assert.equal(box.width, expectedMaxWidth);
+      assert.equal(box.height, expectedQr.length + 2);
+    } finally {
+      setCapabilities(savedCaps);
+    }
+  });
+
+  it("attaches compact 16x8 inline PNG QR image when terminal supports inline images, even on smaller terminals", () => {
+    const savedCaps = getCapabilities();
+    setCapabilities({ images: "kitty", trueColor: true, hyperlinks: true });
+    try {
+      const fakeIfaces = {
+        eth0: [{ address: "192.168.10.20", netmask: "255.255.255.0", family: "IPv4" as const, mac: "aa:bb:cc:dd:ee:ff", internal: false, cidr: "192.168.10.20/24" }],
+      };
+      // Small terminal (26x12) where 16x8 inline image fits even though 31x16 Unicode QR does not
+      const tip = buildDaemonQrTooltip({
+        service: "pi-dash",
+        settingKey: "pidash_bind",
+        port: 19190,
+        bind: "0.0.0.0",
+        interfaces: fakeIfaces,
+        termRows: 12,
+        termCols: 26,
+      });
+
+      assert.ok(tip.image);
+      assert.equal(tip.image.maxWidthCells, 12);
+      assert.equal(tip.image.maxHeightCells, 6);
+      const box = renderTooltipBox(tip, { maxWidth: tip.maxWidth!, maxLines: tip.maxLines!, theme: mockTheme });
+      assert.equal(box.width, 16);
+      assert.equal(box.height, 8);
+      assert.ok(box.imageId !== undefined);
+      assert.ok(box.lines[1].includes("\x1b_G"));
+
+      // Tiny terminal (14x7) too small even for 16x8 image falls back to URL notice without image
+      const tinyTip = buildDaemonQrTooltip({
+        service: "pi-dash",
+        settingKey: "pidash_bind",
+        port: 19190,
+        bind: "0.0.0.0",
+        interfaces: fakeIfaces,
+        termRows: 7,
+        termCols: 14,
+      });
+      assert.equal(tinyTip.image, undefined);
+      assert.ok(tinyTip.lines.join("\n").includes("Terminal too small"));
+    } finally {
+      setCapabilities(savedCaps);
+    }
   });
 
   it("omits partial QR code on short or narrow terminals rather than displaying an unscannable wrapped/truncated matrix", () => {
-    const shortTip = buildDaemonQrTooltip({
-      service: "status",
-      settingKey: "statuspage_bind",
-      port: 47145,
-      bind: "100.64.2.3",
-      path: "/?repo=" + "a".repeat(90),
-      termRows: 24,
-      termCols: 100,
-    });
-    const shortJoined = shortTip.lines.join("\n");
-    assert.ok(!shortJoined.includes("\x1b[30;47m"), "must not render a truncated partial QR matrix on short terminals");
-    assert.ok(shortJoined.includes("Terminal too small"));
-    assert.ok(shortJoined.includes("http://100.64.2.3:47145/"));
+    const savedCaps = getCapabilities();
+    setCapabilities({ images: null, trueColor: true, hyperlinks: false });
+    try {
+      const longPath = "/?repo=" + "a".repeat(90);
+      const shortTip = buildDaemonQrTooltip({
+        service: "status",
+        settingKey: "statuspage_bind",
+        port: 47145,
+        bind: "100.64.2.3",
+        path: longPath,
+        termRows: 20,
+        termCols: 100,
+      });
+      const shortJoined = shortTip.lines.join("\n");
+      assert.ok(!shortJoined.includes("\x1b[30;47m"), "must not render a truncated partial QR matrix on short terminals");
+      assert.ok(shortJoined.includes("Terminal too small"));
+      assert.ok(shortJoined.includes(`http://100.64.2.3:47145${longPath}`));
+      assert.equal(shortTip.maxWidth, 78);
+      assert.equal(shortTip.footerHint, undefined);
 
-    const narrowTip = buildDaemonQrTooltip({
-      service: "status",
-      settingKey: "statuspage_bind",
-      port: 47145,
-      bind: "100.64.2.3",
-      path: "/?repo=" + "a".repeat(90),
-      termRows: 45,
-      termCols: 46,
-    });
-    const narrowJoined = narrowTip.lines.join("\n");
-    assert.ok(!narrowJoined.includes("\x1b[30;47m"), "must not render a wrapped QR matrix on narrow terminals");
-    assert.ok(narrowJoined.includes("Terminal too small"));
+      const narrowTip = buildDaemonQrTooltip({
+        service: "status",
+        settingKey: "statuspage_bind",
+        port: 47145,
+        bind: "100.64.2.3",
+        path: longPath,
+        termRows: 45,
+        termCols: 46,
+      });
+      const narrowJoined = narrowTip.lines.join("\n");
+      assert.ok(!narrowJoined.includes("\x1b[30;47m"), "must not render a wrapped QR matrix on narrow terminals");
+      assert.ok(narrowJoined.includes("Terminal too small"));
+      assert.ok(narrowJoined.includes(`http://100.64.2.3:47145${longPath}`));
+      assert.equal(narrowTip.maxWidth, 78);
+      assert.equal(narrowTip.footerHint, undefined);
+    } finally {
+      setCapabilities(savedCaps);
+    }
   });
 });
 
@@ -968,27 +1142,34 @@ describe("cross-extension Symbol.for singleton sharing (isolated module graphs)"
         onBranchChange: () => () => {},
       } as any,
     );
-    footer.render(120);
-    footer.handleMouse?.({
-      type: "move",
-      button: "none",
-      x: dashSpan.startCol + 1,
-      y: 2 + dashSpan.lineIndex,
-      screenX: dashSpan.startCol + 1,
-      screenY: 38,
-      width: 120,
-      height: 3,
-      shift: false,
-      alt: false,
-      ctrl: false,
-    });
+    const savedCaps = getCapabilities();
+    setCapabilities({ images: null, trueColor: true, hyperlinks: false });
+    try {
+      footer.render(120);
+      footer.handleMouse?.({
+        type: "move",
+        button: "none",
+        x: dashSpan.startCol + 1,
+        y: 2 + dashSpan.lineIndex,
+        screenX: dashSpan.startCol + 1,
+        screenY: 38,
+        width: 120,
+        height: 3,
+        shift: false,
+        alt: false,
+        ctrl: false,
+      });
 
-    const active = overlays.filter((o) => !o.hidden);
-    assert.equal(active.length, 1);
-    const rendered = active[0].component.render(120).join("\n");
-    assert.ok(rendered.includes("http://127.0.0.1:19190"));
-    assert.ok(rendered.includes("\x1b[30;47m"));
-    footer.dispose();
+      const active = overlays.filter((o) => !o.hidden);
+      assert.equal(active.length, 1);
+      const rendered = active[0].component.render(120).join("\n");
+      assert.ok(rendered.includes("pi-dash QR"));
+      assert.ok(rendered.includes("\x1b[30;47m"));
+      assert.ok(!rendered.includes("http://127.0.0.1:19190"));
+      footer.dispose();
+    } finally {
+      setCapabilities(savedCaps);
+    }
   });
 
   it("shares settings layerCache across isolated project-settings module instances and clears it in subscribeDaemonSettingsChanged", async () => {

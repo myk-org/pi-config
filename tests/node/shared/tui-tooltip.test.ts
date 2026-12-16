@@ -1,7 +1,14 @@
 import { afterEach, describe, it } from "node:test";
 import assert from "node:assert/strict";
 import type { Component, OverlayHandle, OverlayOptions, TUI, TuiInputListener, TuiMouseEvent } from "@earendil-works/pi-tui";
-import { Text, visibleWidth } from "@earendil-works/pi-tui";
+import {
+  deleteKittyImage,
+  getCapabilities,
+  setCapabilities,
+  Text,
+  visibleWidth,
+} from "@earendil-works/pi-tui";
+import { renderQrPng, renderQrUnicodeLines } from "../../../extensions/shared/qr-unicode.js";
 import {
   attachTooltipTui,
   buildPreviewTooltipContent,
@@ -30,10 +37,17 @@ interface OverlayRecord {
 function createFakeTui(cols = 100, rows = 30) {
   const overlays: OverlayRecord[] = [];
   const inputListeners = new Set<TuiInputListener>();
+  const terminalWrites: string[] = [];
   let renderRequests = 0;
 
   const tui = {
-    terminal: { columns: cols, rows },
+    terminal: {
+      columns: cols,
+      rows,
+      write(data: string) {
+        terminalWrites.push(data);
+      },
+    },
     inputListeners,
     requestRender() {
       renderRequests++;
@@ -101,6 +115,7 @@ function createFakeTui(cols = 100, rows = 30) {
     overlays,
     activeOverlays,
     inputListeners,
+    terminalWrites,
     dispatchInput,
     getRenderRequests: () => renderRequests,
   };
@@ -505,6 +520,155 @@ describe("tui-tooltip core primitive", () => {
       assert.equal(fake.inputListeners.size, 0);
     } finally {
       disposeTooltips();
+    }
+  });
+
+  it("renders a compact 18x9 inline image tooltip box for Kitty and omits footerHint unless pinned", () => {
+    const savedCaps = getCapabilities();
+    const url = "http://192.168.10.20:19190";
+    const png = renderQrPng(url, { quietZone: 2, moduleSize: 6 })!;
+    const unicodeFallback = renderQrUnicodeLines(url, { quietZone: 1, ansi: true })!;
+    const content = {
+      title: "pi-dash QR",
+      lines: unicodeFallback,
+      image: { ...png, maxWidthCells: 14, maxHeightCells: 7 },
+      footerHint: "ignored while unpinned",
+    };
+
+    try {
+      setCapabilities({ images: "kitty", trueColor: true, hyperlinks: true });
+      const box = renderTooltipBox(content, { maxWidth: 40, maxLines: 20 });
+
+      assert.equal(box.width, 18);
+      assert.equal(box.height, 9); // top border + 7 image rows + bottom border
+      assert.ok(typeof box.imageId === "number" && box.imageId > 0);
+      assert.ok(box.lines[0].startsWith("╭─") && box.lines[0].endsWith("╮"));
+      assert.ok(box.lines[1].includes("\x1b_G"));
+      assert.ok(box.lines[1].includes("C=1"));
+      assert.ok(box.lines[1].endsWith(" │"));
+      assert.ok(box.lines[box.lines.length - 1].startsWith("╰"));
+      for (const line of box.lines) {
+        assert.equal(visibleWidth(line), box.width);
+      }
+
+      // Pinned state appends the single footer row
+      const pinnedBox = renderTooltipBox(content, { maxWidth: 40, maxLines: 20, pinned: true });
+      assert.equal(pinnedBox.width, 18);
+      assert.equal(pinnedBox.height, 10);
+    } finally {
+      setCapabilities(savedCaps);
+    }
+  });
+
+  it("renders a compact 18x9 inline image tooltip box for iTerm2", () => {
+    const savedCaps = getCapabilities();
+    const png = renderQrPng("http://192.168.10.20:19190", { quietZone: 2, moduleSize: 6 })!;
+    try {
+      setCapabilities({ images: "iterm2", trueColor: true, hyperlinks: true });
+      const box = renderTooltipBox(
+        {
+          title: "pi-dash QR",
+          lines: ["fallback"],
+          image: { ...png, maxWidthCells: 14, maxHeightCells: 7 },
+        },
+        { maxWidth: 40, maxLines: 20 },
+      );
+
+      assert.equal(box.width, 18);
+      assert.equal(box.height, 9);
+      assert.equal(box.imageId, undefined);
+      // Rows 1..6 are cleared interior rows, row 7 moves cursor up 6 rows and emits OSC 1337
+      assert.ok(!box.lines[1].includes("\x1b]1337;"));
+      assert.ok(box.lines[7].includes("\x1b[6A\x1b]1337;File="));
+      assert.ok(box.lines[7].endsWith(" │"));
+    } finally {
+      setCapabilities(savedCaps);
+    }
+  });
+
+  it("falls back seamlessly to compact Unicode lines when terminal reports images: null", () => {
+    const savedCaps = getCapabilities();
+    const url = "http://192.168.10.20:19190";
+    const png = renderQrPng(url, { quietZone: 2, moduleSize: 6 })!;
+    const unicodeFallback = renderQrUnicodeLines(url, { quietZone: 1, ansi: true })!;
+    try {
+      setCapabilities({ images: null, trueColor: true, hyperlinks: false });
+      const box = renderTooltipBox(
+        {
+          title: "pi-dash QR",
+          lines: unicodeFallback,
+          image: { ...png, maxWidthCells: 14, maxHeightCells: 7 },
+        },
+        { maxWidth: 40, maxLines: 20 },
+      );
+
+      assert.equal(box.imageId, undefined);
+      assert.equal(box.width, visibleWidth(unicodeFallback[0]) + 4);
+      assert.equal(box.height, unicodeFallback.length + 2);
+      assert.ok(box.lines[1].includes("\x1b[30;47m"));
+      assert.ok(!box.lines.join("\n").includes("\x1b_G"));
+    } finally {
+      setCapabilities(savedCaps);
+    }
+  });
+
+  it("writes deleteKittyImage(id) on dismiss and replace with zero leaked uploads on repeated hover", () => {
+    const savedCaps = getCapabilities();
+    const fake = createFakeTui(100, 30);
+    const ctrl = new TuiTooltipController();
+    const pngA = renderQrPng("http://192.168.10.20:19190", { quietZone: 2, moduleSize: 6 })!;
+    const pngB = renderQrPng("http://192.168.10.20:19290", { quietZone: 2, moduleSize: 6 })!;
+
+    try {
+      setCapabilities({ images: "kitty", trueColor: true, hyperlinks: true });
+      ctrl.attach(fake.tui);
+
+      const reqA = {
+        triggerId: "footer:pidash",
+        content: {
+          title: "pi-dash QR",
+          lines: ["fallback A"],
+          image: { ...pngA, maxWidthCells: 14, maxHeightCells: 7 },
+        },
+        anchor: { screenX: 10, screenY: 28, triggerRect: { x: 8, y: 28, width: 10, height: 1 } },
+      };
+
+      assert.equal(ctrl.show(reqA), true);
+      const renderedA = fake.overlays[0].component.render(100).join("\n");
+      const idMatchA = /i=(\d+)/.exec(renderedA);
+      assert.ok(idMatchA, "expected Kitty image ID in rendered overlay");
+      const idA = Number.parseInt(idMatchA[1], 10);
+
+      // Repeated hover over same trigger reuses the active image ID without writing a delete
+      assert.equal(ctrl.show(reqA), true);
+      assert.equal(fake.terminalWrites.length, 0);
+
+      // Replacing with another image tooltip deletes idA cleanly
+      assert.equal(
+        ctrl.show({
+          triggerId: "footer:pidiff",
+          content: {
+            title: "pi-diff QR",
+            lines: ["fallback B"],
+            image: { ...pngB, maxWidthCells: 14, maxHeightCells: 7 },
+          },
+          anchor: { screenX: 25, screenY: 28, triggerRect: { x: 22, y: 28, width: 10, height: 1 } },
+        }),
+        true,
+      );
+      assert.ok(fake.terminalWrites.includes(deleteKittyImage(idA)));
+
+      const renderedB = fake.overlays[1].component.render(100).join("\n");
+      const idMatchB = /i=(\d+)/.exec(renderedB);
+      assert.ok(idMatchB);
+      const idB = Number.parseInt(idMatchB[1], 10);
+
+      // Dismissing active image tooltip writes deleteKittyImage(idB)
+      assert.equal(ctrl.dismiss(), true);
+      assert.ok(fake.terminalWrites.includes(deleteKittyImage(idB)));
+    } finally {
+      ctrl.dispose();
+      setCapabilities(savedCaps);
     }
   });
 });

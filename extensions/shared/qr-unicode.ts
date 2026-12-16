@@ -1,11 +1,13 @@
 /**
  * Zero-dependency QR Code encoder (ISO/IEC 18004, Byte mode, ECC Level L, Versions 1–6)
- * and compact Unicode half-block ANSI terminal renderer.
+ * with compact Unicode half-block ANSI and PNG terminal renderers.
  *
  * Encodes up to 134 UTF-8 bytes (covering local/LAN/VPN HTTP URLs for PiDash, PiDiff,
  * and Status Page) with GF(256) (0x11d) Reed-Solomon error correction, BCH(15,5) format
  * bits, and full 8-mask penalty selection.
  */
+
+import { deflateSync } from "node:zlib";
 
 export interface QrMatrix {
   version: number;
@@ -480,4 +482,102 @@ export function renderQrUnicodeLines(
   }
 
   return lines;
+}
+
+export interface RenderQrPngOptions {
+  /** White border modules around the QR code (default: 2). */
+  quietZone?: number;
+  /** Pixel width/height per QR module (default: 6). */
+  moduleSize?: number;
+}
+
+export interface RenderedQrPng {
+  base64: string;
+  widthPx: number;
+  heightPx: number;
+}
+
+const PNG_SIGNATURE = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+const EMPTY_BYTES = new Uint8Array(0);
+
+const CRC32_TABLE = (() => {
+  const table = new Uint32Array(256);
+  for (let i = 0; i < 256; i++) {
+    let c = i;
+    for (let k = 0; k < 8; k++) {
+      c = (c & 1) !== 0 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+    }
+    table[i] = c >>> 0;
+  }
+  return table;
+})();
+
+function crc32(data: Uint8Array): number {
+  let c = 0xffffffff;
+  for (let i = 0; i < data.length; i++) {
+    c = CRC32_TABLE[(c ^ data[i]) & 0xff] ^ (c >>> 8);
+  }
+  return (c ^ 0xffffffff) >>> 0;
+}
+
+function makePngChunk(type: string, data: Uint8Array): Buffer {
+  const chunk = Buffer.allocUnsafe(12 + data.length);
+  chunk.writeUInt32BE(data.length, 0);
+  chunk.write(type, 4, 4, "ascii");
+  chunk.set(data, 8);
+  chunk.writeUInt32BE(crc32(chunk.subarray(4, 8 + data.length)), 8 + data.length);
+  return chunk;
+}
+
+/**
+ * Render `text` as a zero-dependency 8-bit grayscale PNG (`IHDR` + `IDAT` + `IEND`)
+ * encoded as base64 for terminal inline image protocols (Kitty / iTerm2).
+ * Returns `null` if `text` is empty or exceeds Version 6 capacity (134 UTF-8 bytes).
+ */
+export function renderQrPng(
+  text: string,
+  opts: RenderQrPngOptions = {},
+): RenderedQrPng | null {
+  if (!text || new TextEncoder().encode(text).length > QR_MAX_UTF8_BYTES) {
+    return null;
+  }
+  const { size, modules } = encodeQrMatrix(text);
+  const quiet = Math.max(0, Math.floor(opts.quietZone ?? 2));
+  const scale = Math.max(1, Math.floor(opts.moduleSize ?? 6));
+  const totalModules = size + quiet * 2;
+  const widthPx = totalModules * scale;
+  const heightPx = totalModules * scale;
+
+  const stride = 1 + widthPx;
+  const raw = Buffer.alloc(heightPx * stride);
+  for (let mr = 0; mr < totalModules; mr++) {
+    const rowOff = mr * scale * stride;
+    raw[rowOff] = 0; // PNG filter type 0 (None)
+    for (let mc = 0; mc < totalModules; mc++) {
+      const dark =
+        mr >= quiet &&
+        mc >= quiet &&
+        mr < quiet + size &&
+        mc < quiet + size &&
+        modules[(mr - quiet) * size + (mc - quiet)] === 1;
+      raw.fill(dark ? 0x00 : 0xff, rowOff + 1 + mc * scale, rowOff + 1 + (mc + 1) * scale);
+    }
+    for (let dy = 1; dy < scale; dy++) {
+      raw.copy(raw, (mr * scale + dy) * stride, rowOff, rowOff + stride);
+    }
+  }
+
+  const ihdr = Buffer.alloc(13);
+  ihdr.writeUInt32BE(widthPx, 0);
+  ihdr.writeUInt32BE(heightPx, 4);
+  ihdr[8] = 8; // 8-bit grayscale
+
+  const png = Buffer.concat([
+    PNG_SIGNATURE,
+    makePngChunk("IHDR", ihdr),
+    makePngChunk("IDAT", deflateSync(raw)),
+    makePngChunk("IEND", EMPTY_BYTES),
+  ]);
+
+  return { base64: png.toString("base64"), widthPx, heightPx };
 }
