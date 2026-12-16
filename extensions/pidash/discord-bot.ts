@@ -784,7 +784,7 @@ export function setupDiscordBot(opts: {
     const dashboard = dashboardUrl();
     if (dashboard) candidates.push({ label: "Dashboard", url: dashboard });
     const diff = resolveDiscordDiffUrl(session.diffPort, { cwd: session.cwd });
-    if (diff && !diff.isLoopback) {
+    if (diff) {
       candidates.push({ label: "Diff", url: diff.url });
     }
     const reachable = await Promise.all(candidates.map((candidate) => isReachable(candidate.url)));

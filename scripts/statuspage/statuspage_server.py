@@ -55,7 +55,7 @@ from pathlib import Path
 from typing import Any
 from urllib.error import HTTPError, URLError
 from urllib.parse import parse_qs, unquote, urlsplit
-from urllib.request import Request, urlopen
+from urllib.request import ProxyHandler, Request, build_opener
 
 log = logging.getLogger("statuspage_server")
 
@@ -2109,11 +2109,13 @@ def _try_register_remote(
     lockfile_path: Path | None = None,
 ) -> tuple[bool, list[str]]:
     """If a hub is already running on ``port``, register ``specs`` via POST /api/repos."""
+    # Direct opener bypasses HTTP_PROXY/http_proxy so local LAN/loopback probes never route via a proxy.
+    opener = build_opener(ProxyHandler({}))
     base: str | None = None
     for probe_host in _candidate_probe_hosts_for_remote(port, bind, lockfile_path=lockfile_path):
         candidate_base = f"http://{probe_host}:{port}"
         try:
-            with urlopen(f"{candidate_base}/repos.json", timeout=1.5) as resp:
+            with opener.open(f"{candidate_base}/repos.json", timeout=1.5) as resp:
                 info = json.loads(resp.read().decode("utf-8"))
             if isinstance(info, dict) and info.get("hub"):
                 base = candidate_base
@@ -2138,7 +2140,7 @@ def _try_register_remote(
             method="POST",
         )
         try:
-            with urlopen(req, timeout=5.0) as resp:
+            with opener.open(req, timeout=5.0) as resp:
                 res = json.loads(resp.read().decode("utf-8"))
             slug = (res.get("repo") or {}).get("slug") or label
             url = res.get("url") or resolve_reachable_url(bind, port, path=f"/?repo={slug}")

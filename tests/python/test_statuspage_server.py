@@ -169,3 +169,49 @@ def test_candidate_probe_hosts_prefers_lockfile_bind_for_matching_port(tmp_path:
     lock_path.write_text(json.dumps({"port": 47145, "bind": "127.0.0.1"}), encoding="utf-8")
     hosts = sp_srv._candidate_probe_hosts_for_remote(47145, "192.168.10.25", lockfile_path=lock_path)
     assert hosts == ["127.0.0.1", "192.168.10.25"]
+
+
+def test_try_register_remote_bypasses_http_proxy(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    seen_handlers: list[Any] = []
+
+    class _FakeResp:
+        def __init__(self, body: dict[str, Any]) -> None:
+            self._raw = json.dumps(body).encode("utf-8")
+
+        def read(self) -> bytes:
+            return self._raw
+
+        def __enter__(self) -> _FakeResp:
+            return self
+
+        def __exit__(self, *_exc: object) -> None:
+            return None
+
+    class _FakeOpener:
+        def open(self, target: Any, timeout: float = 0.0) -> _FakeResp:
+            assert timeout > 0
+            url = target if isinstance(target, str) else target.full_url
+            if url.endswith("/repos.json"):
+                return _FakeResp({"hub": True})
+            return _FakeResp({
+                "created": True,
+                "repo": {"slug": "demo"},
+                "url": "http://192.168.10.25:47145/?repo=demo",
+            })
+
+    def _fake_build_opener(*handlers: Any) -> _FakeOpener:
+        seen_handlers.extend(handlers)
+        return _FakeOpener()
+
+    monkeypatch.setenv("HTTP_PROXY", "http://127.0.0.1:9")
+    monkeypatch.setenv("http_proxy", "http://127.0.0.1:9")
+    monkeypatch.setattr(sp_srv, "build_opener", _fake_build_opener)
+
+    repo_dir = tmp_path / "demo"
+    repo_dir.mkdir()
+    handled, lines = sp_srv._try_register_remote(47145, [str(repo_dir)], bind="192.168.10.25")
+    assert handled is True
+    assert any("http://192.168.10.25:47145/?repo=demo" in line for line in lines)
+    assert len(seen_handlers) == 1
+    assert isinstance(seen_handlers[0], sp_srv.ProxyHandler)
+    assert seen_handlers[0].proxies == {}
