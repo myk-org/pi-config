@@ -157,11 +157,53 @@ start_here: quickstart, features, configuration
 ---
 ```
 
-## 5. CI, GitHub Pages & AI Review Hygiene
+## 5. CI, Pre-commit, GitHub Pages & AI Review Hygiene
 
 - **GitHub Pages (recommended):** commit only `docs/*.md` and `docs/nav.json` (plus optional `docs/index.md`), and build
-  plus upload in GitHub Actions with `uvx pi-docsite --docs-dir docs`.
+  plus upload in GitHub Actions with `uvx pi-docsite@latest --docs-dir docs`.
 - **Committed HTML repos:** if a repo commits generated HTML, exclude generated files (`docs/*.html`, `docs/assets/*`,
   `docs/llms*.txt`, `docs/search-index.json`) in `.pr_agent.toml` `[ignore].glob` while keeping `docs/*.md` and
   `docs/nav.json` in review scope. `pi-docsite` prints the exact snippet if any generated file is uncovered.
 - **Deterministic builds:** never hand-edit generated `.html` files; always edit `.md` sources and re-run `pi-docsite`.
+
+### Pre-commit Hook (`.pre-commit-config.yaml`)
+
+Run `pi-docsite --check` on docs changes locally and skip it in offline `pre-commit.ci` (where `uv` is unavailable):
+
+```yaml title=".pre-commit-config.yaml"
+ci:
+  skip: [pi-docsite-check]
+
+repos:
+  - repo: local
+    hooks:
+      - id: pi-docsite-check
+        name: pi-docsite --check (validate docs/*.md and rendered HTML)
+        language: system
+        entry: uvx pi-docsite@latest --check --docs-dir docs
+        pass_filenames: false
+        files: ^docs/
+```
+
+### Pull-Request Validation (`.github/workflows/docs-guard.yml`)
+
+Validate `docs/*.md` and rendered HTML on every pull request before merge (pair with a diff guard when generated HTML
+is built on `main` rather than committed):
+
+```yaml title=".github/workflows/docs-guard.yml"
+name: Docs Guard
+
+on: pull_request
+
+permissions:
+  contents: read
+
+jobs:
+  docs-check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+      - name: Validate docs with pi-docsite --check
+        run: uvx pi-docsite@latest --check --docs-dir docs
+```

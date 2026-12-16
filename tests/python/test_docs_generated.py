@@ -79,3 +79,48 @@ def test_generator_builds_from_tracked_sources(tmp_path: Path, monkeypatch: pyte
     produced = {path.stem for path in staged.glob("*.html")}
     missing = [source.stem for source in sources if source.stem not in produced]
     assert not missing, f"pages that did not render: {', '.join(missing)}"
+
+
+def test_pre_commit_config_registers_pi_docsite_check_hook() -> None:
+    """`.pre-commit-config.yaml` runs `pi-docsite --check` locally and skips it on offline pre-commit.ci."""
+    config = (REPO_ROOT / ".pre-commit-config.yaml").read_text(encoding="utf-8")
+
+    skip_match = re.search(r"^\s*skip:\s*\[([^\]]+)\]", config, re.MULTILINE)
+    assert skip_match is not None, "ci.skip list missing from .pre-commit-config.yaml"
+    skipped = [item.strip() for item in skip_match.group(1).split(",")]
+    assert "pi-docsite-check" in skipped, "pi-docsite-check must be in ci.skip for offline pre-commit.ci"
+
+    hook_match = re.search(
+        r"^[ \t]*-\s+id:\s*pi-docsite-check\n((?:[ \t]+(?!-[ \t])[^\n]+\n?)*)",
+        config,
+        re.MULTILINE,
+    )
+    assert hook_match is not None, "pi-docsite-check hook missing from .pre-commit-config.yaml"
+    hook_body = hook_match.group(1)
+
+    assert re.search(r"^\s+language:\s*system\s*$", hook_body, re.MULTILINE)
+    assert re.search(
+        r"^\s+entry:\s*uv run --package pi-docsite pi-docsite --check --docs-dir docs\s*$",
+        hook_body,
+        re.MULTILINE,
+    )
+    assert re.search(r"^\s+pass_filenames:\s*false\s*$", hook_body, re.MULTILINE)
+
+    files_match = re.search(r"^\s+files:\s*(\S+)\s*$", hook_body, re.MULTILINE)
+    assert files_match is not None, "files filter missing from pi-docsite-check hook"
+    files_pattern = re.compile(files_match.group(1))
+    assert files_pattern.search("docs/pi-docsite.md")
+    assert files_pattern.search("docs/nav.json")
+    assert files_pattern.search("packages/pi-docsite/src/pi_docsite/generate.py")
+    assert not files_pattern.search("README.md")
+    assert not files_pattern.search("tests/python/test_docs_generated.py")
+
+
+def test_docs_guard_workflow_runs_pi_docsite_check() -> None:
+    """`.github/workflows/docs-guard.yml` keeps the generated-docs diff guard and runs `pi-docsite --check`."""
+    workflow = (REPO_ROOT / ".github" / "workflows" / "docs-guard.yml").read_text(encoding="utf-8")
+
+    assert "no-generated-docs:" in workflow
+    assert "Reject generated docs in the PR" in workflow
+    assert "uses: astral-sh/setup-uv@v6" in workflow
+    assert "uv run --package pi-docsite pi-docsite --check --docs-dir docs" in workflow

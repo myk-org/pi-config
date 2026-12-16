@@ -82,6 +82,62 @@ violation):
 - **Optional `docs/index.md`:** Add frontmatter (`tagline`, `install_command`, `start_here`)
   to customize the landing page hero without adding a duplicate sidebar entry.
 
+## Pre-commit and PR validation
+
+Wire `pi-docsite --check` into both local pre-commit and pull-request CI so broken links,
+unclosed fences, missing anchors, or invalid `nav.json` entries fail before merge without
+writing any generated files.
+
+### Local pre-commit hook
+
+Add a local `system` hook in `.pre-commit-config.yaml` and list `pi-docsite-check` under
+`ci.skip` so offline `pre-commit.ci` skips it cleanly (PR CI runs it instead):
+
+```yaml title=".pre-commit-config.yaml"
+ci:
+  skip: [pi-docsite-check]
+
+repos:
+  - repo: local
+    hooks:
+      - id: pi-docsite-check
+        name: pi-docsite --check (validate docs/*.md and rendered HTML)
+        language: system
+        entry: uvx pi-docsite@latest --check --docs-dir docs
+        pass_filenames: false
+        files: ^docs/
+```
+
+In this monorepo, `entry` invokes the workspace package directly
+(`uv run --package pi-docsite pi-docsite --check --docs-dir docs`) and `files` also
+watches `packages/pi-docsite/src/`.
+
+### Pull-request CI workflow
+
+Validate docs on every pull request in `.github/workflows/docs-guard.yml` alongside any
+generated-output guard:
+
+```yaml title=".github/workflows/docs-guard.yml"
+name: Docs Guard
+
+on: pull_request
+
+permissions:
+  contents: read
+
+jobs:
+  docs-check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+      - name: Validate docs with pi-docsite --check
+        run: uvx pi-docsite@latest --check --docs-dir docs
+```
+
+In this monorepo, the workflow runs `uv run --package pi-docsite pi-docsite --check --docs-dir docs`
+so PRs test against the workspace generator in the branch under review.
+
 ## Regenerating this site
 
 ```bash
