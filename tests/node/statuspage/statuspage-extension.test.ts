@@ -1239,4 +1239,371 @@ describe("extensions/statuspage", () => {
     assert.match(chip.className, /(^|\s)error(\s|$)/);
     dom.window.close();
   });
+
+  function withTimeout<T>(promise: Promise<T>, label: string, timeoutMs = 2000): Promise<T> {
+    return new Promise<T>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        reject(new Error(`Timed out after ${timeoutMs}ms waiting for ${label}`));
+      }, timeoutMs);
+      promise.then(
+        (val) => {
+          clearTimeout(timer);
+          resolve(val);
+        },
+        (err) => {
+          clearTimeout(timer);
+          reject(err);
+        },
+      );
+    });
+  }
+
+  function waitForInfoEvent(
+    pi: ReturnType<typeof makeFakePi>["pi"],
+    predicate: (data: any) => boolean,
+    timeoutMs = 2000,
+  ): Promise<any> {
+    return withTimeout(
+      new Promise((resolve) => {
+        const listener = (data: any) => {
+          if (!predicate(data)) return;
+          resolve(data);
+        };
+        pi.events.on("statuspage:info", listener);
+      }),
+      "statuspage:info",
+      timeoutMs,
+    );
+  }
+
+  it("populates the TUI status slot when the daemon starts externally", async () => {
+    const { pi, handlers } = makeFakePi();
+    const lockfilePath = path.join(tmpDir, "external-start.lock");
+    let running = false;
+
+    registerStatuspage(pi, {
+      lockfilePath,
+      watchDebounceMs: 10,
+      livenessPollMs: 0,
+      probeHealthFn: async (port): Promise<StatuspageHealth | null> =>
+        running ? { ok: true, status: "ok", port, bind: "127.0.0.1", pid: process.pid, hub: true, repos: 1 } : null,
+      registerRepoFn: async (port, _root, label) => ({
+        ok: true,
+        slug: slugifyRepoLabel(label),
+        url: buildStatuspageRepoUrl(port, slugifyRepoLabel(label)),
+      }),
+      resolveRepoRootFn: () => "/workspace/acme-app",
+    });
+
+    const { ctx, statuses } = makeFakeCtx("/workspace/acme-app");
+    const onStart = handlers.get("session_start")![0];
+    const onShutdown = handlers.get("session_shutdown")![0];
+    try {
+      const initialCleared = waitForInfoEvent(pi, (d) => d === null);
+      onStart({ reason: "resume" }, ctx);
+      await initialCleared;
+      assert.equal(statuses.get("9b-statuspage"), undefined);
+
+      const started = waitForInfoEvent(pi, (d) => d?.port === 47145);
+      running = true;
+      fs.writeFileSync(
+        lockfilePath,
+        JSON.stringify({ pid: process.pid, port: 47145, bind: "127.0.0.1", hub: true }),
+        "utf8",
+      );
+      const info = await started;
+
+      assert.equal(info.port, 47145);
+      assert.equal(info.slug, "acme-app");
+      assert.equal(info.url, "http://127.0.0.1:47145/?repo=acme-app");
+      assert.ok(String(statuses.get("9b-statuspage") ?? "").includes("http://127.0.0.1:47145/?repo=acme-app"));
+    } finally {
+      onShutdown();
+    }
+  });
+
+  it("clears the TUI status slot when the daemon stops externally", async () => {
+    const { pi, handlers } = makeFakePi();
+    const lockfilePath = path.join(tmpDir, "external-stop.lock");
+    fs.writeFileSync(
+      lockfilePath,
+      JSON.stringify({ pid: process.pid, port: 47145, bind: "127.0.0.1", hub: true }),
+      "utf8",
+    );
+    let running = true;
+
+    registerStatuspage(pi, {
+      lockfilePath,
+      watchDebounceMs: 10,
+      livenessPollMs: 0,
+      probeHealthFn: async (port): Promise<StatuspageHealth | null> =>
+        running ? { ok: true, status: "ok", port, bind: "127.0.0.1", pid: process.pid, hub: true, repos: 1 } : null,
+      registerRepoFn: async (port, _root, label) => ({
+        ok: true,
+        slug: slugifyRepoLabel(label),
+        url: buildStatuspageRepoUrl(port, slugifyRepoLabel(label)),
+      }),
+      resolveRepoRootFn: () => "/workspace/acme-app",
+    });
+
+    const { ctx, statuses } = makeFakeCtx("/workspace/acme-app");
+    const onStart = handlers.get("session_start")![0];
+    const onShutdown = handlers.get("session_shutdown")![0];
+    try {
+      const initialUp = waitForInfoEvent(pi, (d) => d?.port === 47145);
+      onStart({ reason: "resume" }, ctx);
+      await initialUp;
+      assert.ok(statuses.get("9b-statuspage"));
+
+      const stopped = waitForInfoEvent(pi, (d) => d === null);
+      running = false;
+      fs.unlinkSync(lockfilePath);
+      const info = await stopped;
+
+      assert.equal(info, null);
+      assert.equal(statuses.get("9b-statuspage"), undefined);
+    } finally {
+      onShutdown();
+    }
+  });
+
+  it("refreshes the TUI status slot URL when port or bind changes externally", async () => {
+    const { pi, handlers } = makeFakePi();
+    const lockfilePath = path.join(tmpDir, "external-rebind.lock");
+    let current = { port: 47145, bind: "127.0.0.1" };
+    fs.writeFileSync(
+      lockfilePath,
+      JSON.stringify({ pid: process.pid, port: current.port, bind: current.bind, hub: true }),
+      "utf8",
+    );
+
+    registerStatuspage(pi, {
+      lockfilePath,
+      watchDebounceMs: 10,
+      livenessPollMs: 0,
+      probeHealthFn: async (port, host): Promise<StatuspageHealth | null> =>
+        port === current.port && host === current.bind
+          ? { ok: true, status: "ok", port, bind: current.bind, pid: process.pid, hub: true, repos: 1 }
+          : null,
+      registerRepoFn: async (port, _root, label) => ({
+        ok: true,
+        slug: slugifyRepoLabel(label),
+        url: buildStatuspageRepoUrl(port, slugifyRepoLabel(label)),
+      }),
+      resolveRepoRootFn: () => "/workspace/acme-app",
+    });
+
+    const { ctx, statuses } = makeFakeCtx("/workspace/acme-app");
+    const onStart = handlers.get("session_start")![0];
+    const onShutdown = handlers.get("session_shutdown")![0];
+    try {
+      const initialUp = waitForInfoEvent(pi, (d) => d?.port === 47145);
+      onStart({ reason: "resume" }, ctx);
+      await initialUp;
+      assert.ok(String(statuses.get("9b-statuspage") ?? "").includes("http://127.0.0.1:47145/?repo=acme-app"));
+
+      const rebound = waitForInfoEvent(pi, (d) => d?.port === 47299);
+      current = { port: 47299, bind: "127.0.0.2" };
+      fs.writeFileSync(
+        lockfilePath,
+        JSON.stringify({ pid: process.pid, port: current.port, bind: current.bind, hub: true }),
+        "utf8",
+      );
+      const info = await rebound;
+
+      assert.equal(info.port, 47299);
+      assert.equal(info.url, "http://127.0.0.2:47299/?repo=acme-app");
+      assert.ok(String(statuses.get("9b-statuspage") ?? "").includes("http://127.0.0.2:47299/?repo=acme-app"));
+    } finally {
+      onShutdown();
+    }
+  });
+
+  it("avoids redundant registration or emits during unchanged liveness polls", async () => {
+    const { pi, handlers, emitted } = makeFakePi();
+    const lockfilePath = path.join(tmpDir, "noop-poll.lock");
+    fs.writeFileSync(
+      lockfilePath,
+      JSON.stringify({ pid: process.pid, port: 47145, bind: "127.0.0.1", hub: true }),
+      "utf8",
+    );
+    let probeCalls = 0;
+    let registerCalls = 0;
+    let resolvePolled!: () => void;
+    const polledEnough = new Promise<void>((r) => {
+      resolvePolled = r;
+    });
+
+    registerStatuspage(pi, {
+      lockfilePath,
+      watchDebounceMs: 10,
+      livenessPollMs: 15,
+      probeHealthFn: async (port): Promise<StatuspageHealth | null> => {
+        probeCalls++;
+        if (probeCalls >= 4) resolvePolled();
+        return { ok: true, status: "ok", port, bind: "127.0.0.1", pid: process.pid, hub: true, repos: 1 };
+      },
+      registerRepoFn: async (port, _root, label) => {
+        registerCalls++;
+        return {
+          ok: true,
+          slug: slugifyRepoLabel(label),
+          url: buildStatuspageRepoUrl(port, slugifyRepoLabel(label)),
+        };
+      },
+      resolveRepoRootFn: () => "/workspace/acme-app",
+    });
+
+    const { ctx } = makeFakeCtx("/workspace/acme-app");
+    let statusWrites = 0;
+    const origSetStatus = ctx.ui.setStatus;
+    ctx.ui.setStatus = (key: string, text: string | undefined) => {
+      statusWrites++;
+      origSetStatus(key, text);
+    };
+
+    const onStart = handlers.get("session_start")![0];
+    const onShutdown = handlers.get("session_shutdown")![0];
+    try {
+      onStart({ reason: "resume" }, ctx);
+      await withTimeout(polledEnough, "unchanged liveness polls");
+      await new Promise<void>((r) => setImmediate(r));
+
+      assert.ok(probeCalls >= 4);
+      assert.equal(registerCalls, 1);
+      assert.equal(statusWrites, 1);
+      assert.equal(emitted.filter((e) => e.name === "statuspage:info").length, 1);
+    } finally {
+      onShutdown();
+    }
+  });
+
+  it("stops external sync handles cleanly on session_shutdown", async () => {
+    const { pi, handlers, emitted } = makeFakePi();
+    const lockfilePath = path.join(tmpDir, "shutdown-cleanup.lock");
+    fs.writeFileSync(
+      lockfilePath,
+      JSON.stringify({ pid: process.pid, port: 47145, bind: "127.0.0.1", hub: true }),
+      "utf8",
+    );
+    let probeCalls = 0;
+    let resolveActive!: () => void;
+    const activePollSeen = new Promise<void>((r) => {
+      resolveActive = r;
+    });
+
+    registerStatuspage(pi, {
+      lockfilePath,
+      watchDebounceMs: 5,
+      livenessPollMs: 15,
+      probeHealthFn: async (port): Promise<StatuspageHealth | null> => {
+        probeCalls++;
+        if (probeCalls >= 2) resolveActive();
+        return { ok: true, status: "ok", port, bind: "127.0.0.1", pid: process.pid, hub: true, repos: 1 };
+      },
+      registerRepoFn: async (port, _root, label) => ({
+        ok: true,
+        slug: slugifyRepoLabel(label),
+        url: buildStatuspageRepoUrl(port, slugifyRepoLabel(label)),
+      }),
+      resolveRepoRootFn: () => "/workspace/acme-app",
+    });
+
+    const { ctx, statuses } = makeFakeCtx("/workspace/acme-app");
+    const onStart = handlers.get("session_start")![0];
+    const onShutdown = handlers.get("session_shutdown")![0];
+
+    onStart({ reason: "resume" }, ctx);
+    await withTimeout(activePollSeen, "active liveness poll before shutdown");
+    onShutdown();
+
+    const probesAtShutdown = probeCalls;
+    const emitsAtShutdown = emitted.length;
+    fs.unlinkSync(lockfilePath);
+    fs.writeFileSync(
+      lockfilePath,
+      JSON.stringify({ pid: process.pid, port: 47145, bind: "127.0.0.1", hub: true }),
+      "utf8",
+    );
+    await new Promise((r) => setTimeout(r, 60));
+
+    assert.equal(probeCalls, probesAtShutdown);
+    assert.equal(emitted.length, emitsAtShutdown);
+    assert.equal(statuses.get("9b-statuspage"), undefined);
+  });
+
+  it("skips external liveness sync for non-interactive RPC sessions", async () => {
+    const { pi, handlers } = makeFakePi();
+    const lockfilePath = path.join(tmpDir, "rpc-no-sync.lock");
+    let probeCalls = 0;
+
+    registerStatuspage(pi, {
+      lockfilePath,
+      watchDebounceMs: 5,
+      livenessPollMs: 15,
+      probeHealthFn: async (): Promise<StatuspageHealth | null> => {
+        probeCalls++;
+        return null;
+      },
+      resolveRepoRootFn: () => "/workspace/acme-app",
+    });
+
+    const { ctx } = makeFakeCtx("/workspace/acme-app", "rpc");
+    const onStart = handlers.get("session_start")![0];
+    const onShutdown = handlers.get("session_shutdown")![0];
+    try {
+      const initialDone = waitForInfoEvent(pi, (d) => d === null);
+      onStart({ reason: "resume" }, ctx);
+      await initialDone;
+      const probesAfterInit = probeCalls;
+
+      fs.writeFileSync(
+        lockfilePath,
+        JSON.stringify({ pid: process.pid, port: 47145, bind: "127.0.0.1", hub: true }),
+        "utf8",
+      );
+      await new Promise((r) => setTimeout(r, 60));
+      assert.equal(probeCalls, probesAfterInit);
+    } finally {
+      onShutdown();
+    }
+  });
+
+  it("falls back to liveness polling without throwing when lockfile directory is missing", async () => {
+    const { pi, handlers } = makeFakePi();
+    const lockfilePath = path.join(tmpDir, "missing-dir", "statuspage-server.lock");
+    let running = false;
+
+    registerStatuspage(pi, {
+      lockfilePath,
+      watchDebounceMs: 5,
+      livenessPollMs: 15,
+      probeHealthFn: async (port): Promise<StatuspageHealth | null> =>
+        running ? { ok: true, status: "ok", port, bind: "127.0.0.1", pid: process.pid, hub: true, repos: 1 } : null,
+      registerRepoFn: async (port, _root, label) => ({
+        ok: true,
+        slug: slugifyRepoLabel(label),
+        url: buildStatuspageRepoUrl(port, slugifyRepoLabel(label)),
+      }),
+      resolveRepoRootFn: () => "/workspace/acme-app",
+    });
+
+    const { ctx, statuses } = makeFakeCtx("/workspace/acme-app");
+    const onStart = handlers.get("session_start")![0];
+    const onShutdown = handlers.get("session_shutdown")![0];
+    try {
+      const initialCleared = waitForInfoEvent(pi, (d) => d === null);
+      assert.doesNotThrow(() => onStart({ reason: "resume" }, ctx));
+      await initialCleared;
+
+      const started = waitForInfoEvent(pi, (d) => d?.port === 47145);
+      running = true;
+      const info = await started;
+
+      assert.equal(info.port, 47145);
+      assert.ok(String(statuses.get("9b-statuspage") ?? "").includes("http://127.0.0.1:47145/?repo=acme-app"));
+    } finally {
+      onShutdown();
+    }
+  });
 });
