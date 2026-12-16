@@ -1037,13 +1037,9 @@ export function createPeerSlotWaitlist(options: PeerSlotWaitlistOptions): PeerSl
     }
   };
 
-  const writeWaiterMarker = (peersDir: string, pruneStale: boolean): void => {
+  const writeWaiterMarker = (peersDir: string, pruneStale: boolean): boolean => {
     const expectedPath = path.join(peersDir, `.waiter-${waiterToken}.waiter`);
-    if (waiterFilePath && waiterFilePath !== expectedPath) {
-      try { fs.unlinkSync(waiterFilePath); } catch { /* ignore */ }
-      waiterFilePath = null;
-    }
-    const filePath = waiterFilePath ?? expectedPath;
+    const prevPath = waiterFilePath && waiterFilePath !== expectedPath ? waiterFilePath : null;
     const tmpPath = path.join(peersDir, `.waiter-${waiterToken}.${process.pid}.${randomUUID().slice(0, 8)}.tmp`);
     try {
       fs.mkdirSync(peersDir, { recursive: true, mode: 0o700 });
@@ -1063,14 +1059,19 @@ export function createPeerSlotWaitlist(options: PeerSlotWaitlistOptions): PeerSl
         pending: [...pendingEntries.values()].map(toPublicPendingMetadata),
       });
       fs.writeFileSync(tmpPath, payload, { mode: 0o600 });
-      fs.renameSync(tmpPath, filePath);
-      waiterFilePath = filePath;
+      fs.renameSync(tmpPath, expectedPath);
+      waiterFilePath = expectedPath;
+      if (prevPath) {
+        try { fs.unlinkSync(prevPath); } catch { /* ignore */ }
+      }
+      return true;
     } catch (err: unknown) {
       try { fs.unlinkSync(tmpPath); } catch { /* ignore */ }
       logger.warn("coms_peer_slot_waiter_marker_write_failed", {
         peersDir,
         error: err instanceof Error ? err.message : String(err),
       });
+      return false;
     }
   };
 
@@ -1188,6 +1189,14 @@ export function createPeerSlotWaitlist(options: PeerSlotWaitlistOptions): PeerSl
   const checkNow = (reason: string): boolean => {
     if (disposed || !waiting || checking) return false;
     if (pruneExpiredEntries()) return false;
+    const currentPeersDir = options.getPeersDir();
+    const expectedMarkerPath = path.join(currentPeersDir, `.waiter-${waiterToken}.waiter`);
+    if (waiterFilePath !== expectedMarkerPath) {
+      writeWaiterMarker(currentPeersDir, false);
+    }
+    if (watchedPeersDir !== currentPeersDir) {
+      startHandles(currentPeersDir);
+    }
     checking = true;
     let cap: PeerSlotCapacitySnapshot;
     try {

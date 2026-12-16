@@ -723,6 +723,41 @@ describe("COMS peer spawn no-self-cap & automatic slot waitlist (#1832)", () => 
     }
   });
 
+  it("preserves old waiter marker if directory move fails and retries on next check", () => {
+    const dirA = path.join(makeTempDir("coms-move-a-"), "peers");
+    const blockedRoot = makeTempDir("coms-move-blocked-");
+    const blockedPeers = path.join(blockedRoot, "peers");
+    // Create a regular file at `peers` so mkdirSync/write to blockedPeers fails
+    fs.writeFileSync(blockedPeers, "not-a-directory");
+
+    let activeDir = dirA;
+    const waitlist = createPeerSlotWaitlist({
+      getPeersDir: () => activeDir,
+      checkCapacity: () => ({ available: false, activeCount: 1, maxPeers: 1 }),
+      onSlotAvailable: () => {},
+      debounceMs: 50,
+      pollIntervalMs: 5_000,
+    });
+    try {
+      waitlist.tagWaiting("peer-1");
+      assert.equal(readActiveSpawnWaiters(dirA).length, 1);
+
+      // Attempt move to unwritable path -> old marker in dirA must remain intact
+      activeDir = blockedPeers;
+      waitlist.syncPeersDir();
+      assert.equal(readActiveSpawnWaiters(dirA).length, 1);
+
+      // Once destination becomes a writable directory, next check moves marker cleanly
+      fs.unlinkSync(blockedPeers);
+      fs.mkdirSync(blockedPeers, { recursive: true });
+      waitlist.checkNow("poll");
+      assert.equal(readActiveSpawnWaiters(dirA).length, 0);
+      assert.equal(readActiveSpawnWaiters(blockedPeers).length, 1);
+    } finally {
+      waitlist.dispose();
+    }
+  });
+
   it("ignores dead-PID waiter markers without mutating on read-only reads", () => {
     const peersDir = path.join(comsDir, "peers");
     fs.mkdirSync(peersDir, { recursive: true });
