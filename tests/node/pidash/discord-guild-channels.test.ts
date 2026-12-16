@@ -2191,6 +2191,7 @@ describe("setupDiscordBot dedicated guild channel mode wiring", () => {
 
     const sentByChannel = new Map<string, Array<{ id: string; content?: string; components?: any[]; allowedMentions?: any }>>();
     const editedMessages: Array<{ channelId: string; messageId: string; content: string; components?: any[] }> = [];
+    const restPuts: Array<{ route: string; body: unknown }> = [];
     const guildChannelsMap = new Map<string, any>();
     let seq = 500;
 
@@ -2296,7 +2297,13 @@ describe("setupDiscordBot dedicated guild channel mode wiring", () => {
           if (name === "OverwriteType") return { Role: 0, Member: 1 };
           if (name === "PermissionsBitField") return { Flags: { ViewChannel: 1n, SendMessages: 2n, ReadMessageHistory: 4n } };
           if (name === "MessageFlags") return { SuppressNotifications: 4096, IsComponentsV2: 32768, Ephemeral: 64 };
-          if (name === "REST") return class { setToken() { return this; } get = async () => []; put = async () => {}; };
+          if (name === "REST") {
+            return class {
+              setToken() { return this; }
+              get = async (route: string) => route === "/cmds" ? [{ name: "board" }, { name: "notify" }] : [];
+              put = async (route: string, payload: { body?: unknown }) => { restPuts.push({ route, body: payload?.body }); };
+            };
+          }
           if (name === "Routes") return { applicationCommands: () => "/cmds", applicationGuildCommands: () => "/gcmds" };
           if (name === "GatewayIntentBits" || name === "Partials") {
             return new Proxy({}, { get: (_e, key) => String(key) });
@@ -2340,6 +2347,16 @@ describe("setupDiscordBot dedicated guild channel mode wiring", () => {
       for (const listener of clientInstance.listeners("ready")) {
         await listener(clientInstance);
       }
+
+      // Stale global slash commands (e.g. legacy /board, /notify) are cleared on startup
+      assert.ok(
+        restPuts.some((p) => p.route === "/cmds" && Array.isArray(p.body) && p.body.length === 0),
+        "expected stale global slash commands to be cleared with PUT []",
+      );
+      assert.ok(
+        restPuts.some((p) => p.route === "/gcmds" && Array.isArray(p.body) && p.body.length > 0),
+        "expected guild slash commands to be registered on DISCORD_GUILD_ID",
+      );
 
       const status = handle.getStatus();
       assert.equal(status.enabled, true);

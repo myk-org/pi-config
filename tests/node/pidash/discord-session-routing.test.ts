@@ -175,10 +175,10 @@ describe("discord session router: startup hydration", () => {
     assert.equal(state.targets?.s2, undefined);
   });
 
-  it("does not hydrate legacy dmTargets on startup (dedicated server mode only)", () => {
+  it("does not hydrate legacy dmTargets or DM responseChannelId on startup (dedicated server mode only)", () => {
     const initial = emptyState();
     initial.users.u1 = {
-      watchedSessionId: null,
+      watchedSessionId: "s1",
       responseChannelId: "dm-u1",
       dmChannelId: "dm-u1",
       dmTargets: { s3: "dm-u1" },
@@ -186,8 +186,36 @@ describe("discord session router: startup hydration", () => {
     };
     const harness = createInMemoryPort({ initialState: initial });
     const router = createDiscordSessionRouter(harness.port);
+    const state = router.userState("u1");
 
-    assert.equal(router.userState("u1").targets?.s3, undefined);
+    assert.equal(state.responseChannelId, null);
+    assert.equal(state.target, null);
+    assert.equal(state.targets?.s1, undefined);
+    assert.equal(state.targets?.s3, undefined);
+  });
+
+  it("purges legacy v1 non-guild responseChannelId and thread targets via purgeNonGuildTargets", async () => {
+    const initial = emptyState();
+    initial.users.u1 = {
+      watchedSessionId: "s1",
+      responseChannelId: "legacy-dm-no-dmChannelId",
+      threads: { s2: "foreign-guild-thread", s3: "valid-guild-thread" },
+      updatedAt: 100,
+    };
+    const harness = createInMemoryPort({ initialState: initial });
+    const router = createDiscordSessionRouter(harness.port);
+
+    const purged = await router.purgeNonGuildTargets(async (id) => id === "valid-guild-thread");
+    const state = router.userState("u1");
+
+    assert.ok(purged > 0);
+    assert.equal(state.responseChannelId, null);
+    assert.equal(state.target, null);
+    assert.equal(state.targets?.s1, undefined);
+    assert.equal(state.threads?.s2, undefined);
+    assert.equal(state.targets?.s2, undefined);
+    assert.equal(state.threads?.s3, "valid-guild-thread");
+    assert.deepEqual(state.targets?.s3, { channelId: "valid-guild-thread", threadId: "valid-guild-thread" });
   });
 });
 
@@ -215,7 +243,33 @@ describe("discord session router: watch switching and disconnect", () => {
     assert.equal(harness.sentTexts[0]!.channelId, "thread-1");
   });
 
-  it("falls back to the guild command channel when thread creation fails", async () => {
+  it("falls back to the session's dedicated private channel (not the arbitrary command channel) when thread creation fails", async () => {
+    const harness = createInMemoryPort({
+      liveSessions: [{ sessionId: "1:/repo", cwd: "/work/repo", model: "claude" }],
+      createThread: async () => { throw new Error("Missing Permissions"); },
+      portOverrides: {
+        getGuildChannelId: (sid) => (sid === "1:/repo" ? "dedicated-private-ch" : null),
+      },
+    });
+    const router = createDiscordSessionRouter(harness.port);
+    const state = router.userState("u1");
+
+    const res = await router.switchWatch(state, {
+      userId: "u1",
+      guildId: "g1",
+      channelId: "public-general",
+      canCreateThread: true,
+    }, "1:/repo");
+
+    assert.equal(res.ok, true);
+    assert.equal(res.threadId, null);
+    assert.equal(state.responseChannelId, "dedicated-private-ch");
+    assert.deepEqual(state.target, { channelId: "dedicated-private-ch", threadId: null });
+    assert.deepEqual(state.targets?.["1:/repo"], { channelId: "dedicated-private-ch", threadId: null });
+    assert.match(res.ackText, /<#dedicated-private-ch>/);
+  });
+
+  it("fails closed without exposing output to the command channel when thread creation fails and no dedicated channel exists", async () => {
     const harness = createInMemoryPort({
       liveSessions: [{ sessionId: "1:/repo", cwd: "/work/repo", model: "claude" }],
       createThread: async () => { throw new Error("Missing Permissions"); },
@@ -226,16 +280,16 @@ describe("discord session router: watch switching and disconnect", () => {
     const res = await router.switchWatch(state, {
       userId: "u1",
       guildId: "g1",
-      channelId: "guild-chan",
+      channelId: "public-general",
       canCreateThread: true,
     }, "1:/repo");
 
-    assert.equal(res.ok, true);
+    assert.equal(res.ok, false);
     assert.equal(res.threadId, null);
-    assert.equal(state.responseChannelId, "guild-chan");
-    assert.deepEqual(state.target, { channelId: "guild-chan", threadId: null });
-    assert.deepEqual(state.targets?.["1:/repo"], { channelId: "guild-chan", threadId: null });
-    assert.match(res.ackText, /Continue in this channel/);
+    assert.equal(state.watchedSessionId, null);
+    assert.equal(state.responseChannelId, null);
+    assert.equal(state.targets?.["1:/repo"], undefined);
+    assert.match(res.ackText, /no dedicated session channel/i);
   });
 
   it("refuses switching watch outside a guild (DM)", async () => {

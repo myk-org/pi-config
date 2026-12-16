@@ -162,7 +162,7 @@ Any prompt can be dismissed with `/cancel`. Multi-line approval prompts (includi
 | Command | What it does |
 |---|---|
 | `/sessions` | Paginated, ephemeral list of active sessions with buttons to watch one |
-| `/watch session:<name>` | Watch a session in a thread (with autocomplete; falls back to the guild command channel if thread creation fails) |
+| `/watch session:<name>` | Watch a session in a thread (with autocomplete; falls back to the session's dedicated channel if thread creation fails) |
 | `/status` | The session's model, branch, state, cwd, and reachable dashboard/diff links |
 | `/stop` | Interrupt the running turn |
 | `/compact` | Compact the session's context |

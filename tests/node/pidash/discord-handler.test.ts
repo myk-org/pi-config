@@ -254,6 +254,67 @@ describe("discord messageCreate routing (dedicated server mode)", () => {
     fs.rmSync(tmp, { recursive: true, force: true });
   });
 
+  it("never opens a Work Thread in a non-session guild channel", async () => {
+    const bot = startBot({
+      live: ["s1"],
+      watchedSessionId: "s1",
+      threads: {},
+      responseChannelId: PLAIN,
+    });
+    const client = built.at(-1)!;
+    let startThreadCalled = false;
+    const origFetch = client.channels.fetch;
+    client.channels.fetch = async (id: string) => {
+      const ch: any = await origFetch(id);
+      if (id === PLAIN && ch) {
+        return {
+          ...ch,
+          send: async (payload: any) => {
+            client.deliveries.push(payload);
+            return {
+              id: "msg-inline",
+              startThread: async () => { startThreadCalled = true; return { id: "wt-bad" }; },
+            };
+          },
+        };
+      }
+      return ch;
+    };
+
+    bot.hooks[0]!("s1", { type: "tool_execution_start", toolCallId: "tc-non-session", toolName: "bash", args: { command: "echo hi" } });
+    await settle();
+
+    assert.equal(startThreadCalled, false, "must not start a Work Thread in an unmapped guild channel");
+    assert.ok(client.deliveries.some((p) => String(p.content ?? "").includes("bash")));
+  });
+
+  it("blocks outbound delivery to channels outside the configured guild (legacy DM guard)", async () => {
+    const bot = startBot({
+      live: ["s1"],
+      watchedSessionId: "s1",
+      threads: {},
+      responseChannelId: "legacy-dm-ch",
+    });
+    const client = built.at(-1)!;
+    const origFetch = client.channels.fetch;
+    client.channels.fetch = async (id: string) => {
+      if (id === "legacy-dm-ch") {
+        return {
+          id,
+          guildId: null,
+          isTextBased: () => true,
+          send: async (payload: any) => { client.deliveries.push(payload); return { id: "dm-leak" }; },
+        } as any;
+      }
+      return origFetch(id);
+    };
+
+    bot.hooks[0]!("s1", { type: "message_end", message: { role: "assistant", content: [{ type: "text", text: "secret output" }] } });
+    await settle();
+
+    assert.equal(client.deliveries.length, 0, "must never deliver messages to a DM channel");
+  });
+
   it("ignores DM messages and messages from other guilds", async () => {
     const bot = startBot({ live: ["s1"], watchedSessionId: "s1", threads: {} });
     const dmReplies: string[] = [];

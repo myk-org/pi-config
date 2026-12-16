@@ -325,6 +325,10 @@ export function setupDiscordBot(opts: {
     try {
       const channel = await discord.channels.fetch(channelId);
       if (!channel || !channel.isTextBased()) return null;
+      if (String(channel.guildId ?? "") !== config.guildId) {
+        log.warn("blocked discord send outside configured guild", { channelId, guildId: channel.guildId ?? null });
+        return null;
+      }
       let lastId: string | null = null;
       const chunks = chunkDiscordText(text);
       const mentionUsers = extractMentionUserIds(opts.mentionUsers ?? []);
@@ -349,6 +353,10 @@ export function setupDiscordBot(opts: {
     try {
       const channel = await discord.channels.fetch(channelId);
       if (!channel || !channel.isTextBased()) return false;
+      if (String(channel.guildId ?? "") !== config.guildId) {
+        log.warn("blocked discord edit outside configured guild", { channelId, guildId: channel.guildId ?? null });
+        return false;
+      }
       const message = await (channel as any).messages.fetch(messageId);
       await message.edit({
         content: streamingView(text, DISCORD_TEXT_LIMIT),
@@ -878,14 +886,15 @@ export function setupDiscordBot(opts: {
       else clearTyping(state);
     },
     async sendToolLine(target: ChatTarget, sessionId: string, text: string, turnId?: number): Promise<void> {
-      if (target.threadId) {
-        await sendText(target.threadId, text);
+      const channelId = target.threadId || target.channelId;
+      if (target.threadId || !guildChannels.sessionIdForChannel(channelId)) {
+        await sendText(channelId, text);
         return;
       }
-      await turnWorkThreads.postToolLine(sessionId, target.channelId, text, turnId);
+      await turnWorkThreads.postToolLine(sessionId, channelId, text, turnId);
     },
     onUserMessageSent(target: ChatTarget, sessionId: string, messageId: string, text: string, turnId?: number): void {
-      if (target.threadId) return;
+      if (target.threadId || !guildChannels.sessionIdForChannel(target.channelId)) return;
       turnWorkThreads.recordAnchor(sessionId, target.channelId, messageId, text, turnId);
     },
     async onTurnEnd(_target: ChatTarget, sessionId: string, turnId?: number): Promise<void> {
@@ -1181,6 +1190,22 @@ export function setupDiscordBot(opts: {
       log.info("slash commands registered", { scope, count: body.length });
     } catch (error) {
       log.warn("slash command registration failed", { scope, error: String(error) });
+    }
+  }
+
+  async function clearStaleGlobalCommands(clientId: string): Promise<void> {
+    const rest = new REST().setToken(config.token);
+    const route = Routes.applicationCommands(clientId);
+    try {
+      const current = (await rest.get(route)) as any[];
+      if (!Array.isArray(current) || current.length === 0) {
+        log.debug("no stale global slash commands to clear");
+        return;
+      }
+      await rest.put(route, { body: [] });
+      log.info("cleared stale global slash commands", { count: current.length });
+    } catch (error) {
+      log.warn("failed to clear stale global slash commands", { error: String(error) });
     }
   }
 
@@ -2167,6 +2192,11 @@ export function setupDiscordBot(opts: {
       active.map((session: any) => toGuildSessionDescriptor(String(session.sessionId), session)),
       liveSubagents,
     );
+    await router.purgeNonGuildTargets(async (channelId) => {
+      const ch = await discord.channels.fetch(channelId).catch(() => null);
+      return Boolean(ch && String(ch.guildId ?? "") === config.guildId);
+    });
+    await clearStaleGlobalCommands(client.user.id);
     await registerCommands(client.user.id, config.guildId);
   });
 

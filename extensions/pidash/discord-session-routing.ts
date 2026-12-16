@@ -842,6 +842,7 @@ export interface DiscordSessionRouter {
     bridge: Pick<ChatBridge, "onUiEvent" | "askUser">,
   ): void;
   disconnectUser(state: DiscordRuntimeUserState): void;
+  purgeNonGuildTargets(isGuildChannel: (channelId: string) => Promise<boolean>): Promise<number>;
   switchWatch(
     state: DiscordRuntimeUserState,
     ctx: WatchSwitchContext,
@@ -867,22 +868,36 @@ export function createDiscordSessionRouter(port: DiscordRoutingPort): DiscordSes
   const runtime = new Map<string, DiscordRuntimeUserState>();
 
   function makeRuntime(stored: DiscordUserState | undefined): DiscordRuntimeUserState {
+    const legacyDmId = typeof stored?.dmChannelId === "string" && stored.dmChannelId ? stored.dmChannelId : null;
+    const rawResponse = stored?.responseChannelId ?? null;
+    const responseChannelId = rawResponse && rawResponse !== legacyDmId ? rawResponse : null;
+    const rawThread = stored?.threadId ?? null;
+    const threadId = rawThread && rawThread !== legacyDmId ? rawThread : null;
+    const cleanedThreads: Record<string, string> = {};
+    for (const [sid, tid] of Object.entries(stored?.threads ?? {})) {
+      if (tid && tid !== legacyDmId) cleanedThreads[sid] = tid;
+    }
+
     const watched = stored?.watchedSessionId ?? null;
-    const channelId = stored?.threadId || stored?.responseChannelId || null;
-    const base = initialChatRuntime(watched, channelId ? { channelId, threadId: stored?.threadId ?? null } : null);
     const targets: Record<string, { channelId: string; threadId: string | null }> = {};
-    for (const [sessionId, threadId] of Object.entries(hydratableTargets(stored ?? {}))) {
-      targets[sessionId] = { channelId: threadId, threadId };
+    for (const [sessionId, tid] of Object.entries(hydratableTargets({
+      threads: cleanedThreads,
+      promptOnlyTargets: stored?.promptOnlyTargets,
+      deliveryMuted: stored?.deliveryMuted,
+    }))) {
+      targets[sessionId] = { channelId: tid, threadId: tid };
     }
-    if (watched && !targets[watched] && stored?.responseChannelId) {
-      targets[watched] = { channelId: stored.responseChannelId, threadId: null };
+    if (watched && !targets[watched] && responseChannelId) {
+      targets[watched] = { channelId: responseChannelId, threadId: null };
     }
+    const channelId = threadId || responseChannelId || null;
+    const base = initialChatRuntime(watched, channelId ? { channelId, threadId } : null);
     return {
       ...base,
       targets,
-      responseChannelId: stored?.responseChannelId ?? null,
-      threadId: stored?.threadId ?? null,
-      threads: { ...(stored?.threads ?? {}) },
+      responseChannelId,
+      threadId,
+      threads: cleanedThreads,
       updatedAt: stored?.updatedAt ?? now(),
       typingInterval: null,
       typingSafety: null,
@@ -1539,6 +1554,55 @@ export function createDiscordSessionRouter(port: DiscordRoutingPort): DiscordSes
     persist();
   }
 
+  async function purgeNonGuildTargets(isGuildChannel: (channelId: string) => Promise<boolean>): Promise<number> {
+    const cache = new Map<string, boolean>();
+    const check = async (channelId: string): Promise<boolean> => {
+      if (cache.has(channelId)) return cache.get(channelId)!;
+      let ok = false;
+      try {
+        ok = await isGuildChannel(channelId);
+      } catch {
+        ok = false;
+      }
+      cache.set(channelId, ok);
+      return ok;
+    };
+
+    let purged = 0;
+    for (const [, state] of runtime) {
+      if (state.responseChannelId && !(await check(state.responseChannelId))) {
+        state.responseChannelId = null;
+        purged += 1;
+      }
+      if (state.threadId && !(await check(state.threadId))) {
+        state.threadId = null;
+        purged += 1;
+      }
+      if (state.target && !(await check(state.target.threadId || state.target.channelId))) {
+        state.target = null;
+        purged += 1;
+      }
+      for (const [sid, tid] of Object.entries(state.threads ?? {})) {
+        if (!(await check(tid))) {
+          delete state.threads![sid];
+          purged += 1;
+        }
+      }
+      for (const [sid, target] of Object.entries(state.targets ?? {})) {
+        if (!target || !(await check(target.threadId || target.channelId))) {
+          delete state.targets![sid];
+          if (state.promptOnlyTargets) delete state.promptOnlyTargets[sid];
+          purged += 1;
+        }
+      }
+    }
+    if (purged > 0) {
+      log.info("purged legacy non-guild discord delivery targets", { purged });
+      persist();
+    }
+    return purged;
+  }
+
   async function switchWatch(
     state: DiscordRuntimeUserState,
     ctx: WatchSwitchContext,
@@ -1551,17 +1615,14 @@ export function createDiscordSessionRouter(port: DiscordRoutingPort): DiscordSes
     if (!session) {
       return { ok: false, threadId: null, ackText: "Session no longer available." };
     }
-    state.watchedSessionId = session.sessionId;
-    state.deliveryMuted = false;
-    if (state.promptOnlyTargets) delete state.promptOnlyTargets[sessionId];
-    const name = sessionName(state.watchedSessionId);
+    const name = sessionName(session.sessionId);
     state.threads = state.threads ?? {};
 
     let threadId: string | null = state.threads[sessionId] ?? null;
     if (threadId) {
       try {
         const existing = await port.fetchChannel(threadId);
-        if (!existing) threadId = null;
+        if (!existing || (existing.guildId && existing.guildId !== ctx.guildId)) threadId = null;
       } catch {
         threadId = null;
       }
@@ -1581,22 +1642,44 @@ export function createDiscordSessionRouter(port: DiscordRoutingPort): DiscordSes
         }
         log.info("created thread for session", { threadId, sessionId });
       } catch (error) {
-        log.warn("thread creation failed, falling back to command channel", { error: String(error) });
+        log.warn("thread creation failed, checking dedicated session channel fallback", { error: String(error) });
       }
     }
-    if (!threadId && ctx.channelId) {
-      state.responseChannelId = ctx.channelId;
-      log.info("falling back to the command channel for output", { channelId: ctx.channelId });
+
+    // Never fall back to an arbitrary command channel when thread creation fails —
+    // only the session's dedicated private guild channel is safe for output.
+    const dedicatedChannelId = port.getGuildChannelId?.(sessionId)
+      ?? (ctx.channelId && port.resolveGuildChannelSession?.(ctx.guildId, ctx.channelId) === sessionId
+        ? ctx.channelId
+        : null);
+
+    if (!threadId && !dedicatedChannelId) {
+      log.warn("watch switch refused: thread creation failed and no dedicated session channel is available", {
+        userId: ctx.userId,
+        sessionId,
+        channelId: ctx.channelId ?? null,
+      });
+      return {
+        ok: false,
+        threadId: null,
+        ackText: "Could not create a thread and no dedicated session channel is ready yet. Try again in the session's channel.",
+      };
+    }
+
+    state.watchedSessionId = session.sessionId;
+    state.deliveryMuted = false;
+    if (state.promptOnlyTargets) delete state.promptOnlyTargets[sessionId];
+    if (!threadId && dedicatedChannelId) {
+      state.responseChannelId = dedicatedChannelId;
+      log.info("falling back to dedicated session channel for output", { sessionId, channelId: dedicatedChannelId });
     }
     state.threadId = threadId;
     const target = threadId
       ? { channelId: threadId, threadId }
-      : state.responseChannelId
-        ? { channelId: state.responseChannelId, threadId: null }
-        : null;
+      : { channelId: dedicatedChannelId!, threadId: null };
     state.target = target;
     state.targets = state.targets ?? {};
-    if (target) state.targets[sessionId] = target;
+    state.targets[sessionId] = target;
     persist();
 
     const header = `Now watching **${name}**.`;
@@ -1606,7 +1689,7 @@ export function createDiscordSessionRouter(port: DiscordRoutingPort): DiscordSes
       threadId,
       ackText: threadId
         ? `${header} Continue in the thread.`
-        : `${header} (${session.model || "—"}) Continue in this channel.`,
+        : `${header} (${session.model || "—"}) Continue in <#${dedicatedChannelId}>.`,
     };
   }
 
@@ -1781,6 +1864,7 @@ export function createDiscordSessionRouter(port: DiscordRoutingPort): DiscordSes
     releasePromptOnlyTarget,
     handleUiRequest,
     disconnectUser,
+    purgeNonGuildTargets,
     switchWatch,
     handleReaction,
     requestSessionEvent: requestEventUnified,
