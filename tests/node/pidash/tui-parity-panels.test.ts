@@ -502,6 +502,67 @@ describe("McpPanel (#1481)", () => {
     await clickEl(copyBtn);
     assert.deepEqual(copied, [rawText]);
   });
+
+  it("dispatches mcp-reconnect for a specific server when clicking Reconnect (#1843)", async () => {
+    const view = await mountPanel(McpPanel);
+    await view.emit({
+      type: "mcp-list",
+      servers: [{ name: "jira", status: "failed", error: "connection dropped" }],
+    });
+    const reconnectBtn = elements(view.container, "button").find(
+      (b) => b.textContent.trim() === "Reconnect",
+    );
+    assert.ok(reconnectBtn, "expected per-server Reconnect button");
+    await clickEl(reconnectBtn);
+    assert.ok(
+      view.sent.some((c: any) => c.command === "mcp-reconnect" && c.extra?.server === "jira"),
+      "expected mcp-reconnect command for jira",
+    );
+  });
+
+  it("dispatches mcp-reconnect for all servers when clicking Reconnect All (#1843)", async () => {
+    const view = await mountPanel(McpPanel);
+    await view.emit({
+      type: "mcp-list",
+      servers: [{ name: "jira", status: "connected" }, { name: "slack", status: "failed" }],
+    });
+    const reconnectAllBtn = elements(view.container, "button").find(
+      (b) => b.textContent.trim() === "Reconnect All",
+    );
+    assert.ok(reconnectAllBtn, "expected Reconnect All button");
+    await clickEl(reconnectAllBtn);
+    assert.ok(
+      view.sent.some((c: any) => c.command === "mcp-reconnect" && c.extra?.server === "all"),
+      "expected mcp-reconnect command for all",
+    );
+  });
+
+  it("preserves full untruncated reconnect output in McpPanel (#1843)", async () => {
+    const longOutput = `RECONNECT_START_${"q".repeat(1200)}_RECONNECT_END`;
+    const view = await mountPanel(McpPanel);
+    await view.emit({
+      type: "mcp-op-result",
+      op: "reconnect",
+      server: "jira",
+      ok: true,
+      output: longOutput,
+    });
+    assert.ok(view.container.textContent.includes(longOutput));
+  });
+
+  it("refreshes mcp-list after reconnect completes in McpPanel (#1843)", async () => {
+    const view = await mountPanel(McpPanel);
+    const listCountBefore = view.sent.filter((c: any) => c.command === "mcp-list").length;
+    await view.emit({
+      type: "mcp-op-result",
+      op: "reconnect",
+      server: "jira",
+      ok: true,
+      output: "Reconnected",
+    });
+    const listCountAfter = view.sent.filter((c: any) => c.command === "mcp-list").length;
+    assert.equal(listCountAfter, listCountBefore + 1);
+  });
 });
 
 describe("MemoryPanel (#1481)", () => {

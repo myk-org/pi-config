@@ -68,6 +68,8 @@ export function App() {
   const [showSwitcher, setShowSwitcher] = useState(false);
   const [showSettings, setShowSettings] = useState(false);
   const [showNewSession, setShowNewSession] = useState(false);
+  const [voiceInputEnabled, setVoiceInputEnabled] = useState(false);
+  const [voiceAuthToken, setVoiceAuthToken] = useState<string | null>(null);
   const saved = useRef(loadState());
   const pendingDeepLinkRef = useRef<PidashDeepLinkTarget | null | undefined>(undefined);
   if (pendingDeepLinkRef.current === undefined) {
@@ -224,6 +226,27 @@ export function App() {
       activePanel,
     });
   }, [sidebarWidth, sidebarCollapsed, session, activePanel]);
+
+  // Receive voice capability & ephemeral session token over /ws/browser.
+  useEffect(() => {
+    return onMessage((msg) => {
+      if (msg?.type === "voice_capabilities") {
+        const token = typeof msg.token === "string" && msg.token.length > 0 ? msg.token : null;
+        const enabled = msg.enabled === true && token !== null;
+        setVoiceInputEnabled(enabled);
+        setVoiceAuthToken(enabled ? token : null);
+      }
+    });
+  }, [onMessage]);
+
+  useEffect(() => {
+    if (!connected) {
+      setVoiceInputEnabled(false);
+      setVoiceAuthToken(null);
+      return;
+    }
+    send({ type: "voice-capabilities" });
+  }, [connected, send]);
 
   // Reset restore state on disconnect so we re-watch after server restart
   useEffect(() => {
@@ -498,9 +521,12 @@ export function App() {
               </div>
             )}
             <InputBar
+              sessionId={selectedSession?.sessionId}
               disabled={!selectedSession?.active}
               streaming={streaming}
               readOnly={isReadOnlySubagent}
+              voiceInputEnabled={voiceInputEnabled}
+              voiceAuthToken={voiceAuthToken}
               readOnlyLabel={
                 isReadOnlySubagent
                   ? selectedSession?.active

@@ -148,6 +148,8 @@ export interface ChatBridge {
   ): "answered" | "cancelled" | "not-an-answer" | "expired" | "no-prompt";
   /** Remember that we forwarded this text, so its echo is suppressed; returns the bound turn id. */
   expectEcho(state: ChatRuntimeState, sessionId: string, text: string): number;
+  /** Remove one pending echo expectation when a forwarded command or prompt fails to deliver. */
+  clearExpectedEcho(state: ChatRuntimeState, sessionId: string, text: string): boolean;
   /** Answer a pending prompt from a native control (button/menu). */
   answer(state: ChatRuntimeState, raw: string, reply: (text: string) => void, sessionId?: string): boolean;
   /** Answer with raw text the user typed as the answer itself (a modal submission) — no parsing. */
@@ -476,6 +478,19 @@ export function createChatBridge(host: ChatBridgeHost): ChatBridge {
       stream.pendingEchoes = [...(stream.pendingEchoes ?? []), text].slice(-MAX_PENDING_ECHOES);
       const baseTurn = stream.turnId ?? 0;
       return stream.inTurn ? baseTurn + 1 : baseTurn;
+    },
+
+    clearExpectedEcho(state: ChatRuntimeState, sessionId: string, text: string): boolean {
+      const stream = state.streams?.[sessionId];
+      const pending = stream?.pendingEchoes;
+      if (!pending || pending.length === 0) return false;
+      for (let i = pending.length - 1; i >= 0; i -= 1) {
+        if (pending[i] === text) {
+          pending.splice(i, 1);
+          return true;
+        }
+      }
+      return false;
     },
 
     askUser(sessionId: string, event: any, state: ChatRuntimeState): PendingPrompt | null {

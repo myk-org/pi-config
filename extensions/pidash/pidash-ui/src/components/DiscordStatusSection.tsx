@@ -201,10 +201,23 @@ export function DiscordStatusSection({ activeCwd }: { activeCwd?: string | null 
           )}
 
           {status && !status.enabled && (
-            <div className="text-[10px] text-muted-foreground break-words">
-              Discord bot is disabled. Configure <code className="font-mono">DISCORD_BOT_TOKEN</code>,{" "}
-              <code className="font-mono">DISCORD_GUILD_ID</code>, and{" "}
-              <code className="font-mono">DISCORD_ALLOWED_USERS</code> in <code className="font-mono">~/.pi/discord.env</code>.
+            <div className="space-y-1 text-[10px] text-muted-foreground break-words">
+              <div>
+                Discord bot is disabled. Configure <code className="font-mono">DISCORD_BOT_TOKEN</code>,{" "}
+                <code className="font-mono">DISCORD_GUILD_ID</code>, and{" "}
+                <code className="font-mono">DISCORD_ALLOWED_USERS</code> in <code className="font-mono">~/.pi/discord.env</code>.
+              </div>
+              {status.voiceSttConfigured && (
+                <div>
+                  Voice STT:{" "}
+                  <span className="font-mono text-foreground">
+                    configured
+                    {status.voiceSttBackend
+                      ? ` (${status.voiceSttBackend}${status.voiceSttModel ? ` · ${status.voiceSttModel}` : ""})`
+                      : ""}
+                  </span>
+                </div>
+              )}
             </div>
           )}
 

@@ -52,7 +52,13 @@ import type { PendingPrompt } from "../shared/chat/chat-prompts.ts";
 import {
   buildPromptControls,
   buildPromptModal,
+  buildTaskCompleteModal,
+  buildTaskControls,
+  buildWorktreeRemoveConfirmControls,
   parsePromptCustomId,
+  parseTaskCustomId,
+  parseWorktreeCustomId,
+  TASK_COMPLETION_NOTE_MAX,
 } from "./discord-prompt-controls.ts";
 import {
   entriesFromModels,
@@ -62,14 +68,58 @@ import {
 } from "../shared/chat/chat-picker.ts";
 import {
   AFK_ACTION_VALUES,
+  COMS_ACTION_VALUES,
+  MCP_ACTION_VALUES,
+  MEMORY_ACTION_VALUES,
+  MEMORY_CATEGORY_VALUES,
+  MEMORY_DREAM_ACTION_VALUES,
+  NEW_SESSION_SID_VALUE_PREFIX,
+  TASK_ACTION_VALUES,
+  TASK_ASSIGNEE_VALUES,
   THINKING_LEVEL_VALUES,
+  USAGE_PERIOD_VALUES,
+  USAGE_SCOPE_VALUES,
+  WORKTREE_ACTION_VALUES,
   buildGuildCommandPayloads,
+  buildUsageEmbed,
+  collectKnownProjectPaths,
   compareCommandPayloads,
+  extractTasksList,
+  filterComsPeerChoices,
+  filterCwdChoices,
+  filterMcpServerChoices,
   filterModelChoices,
+  filterSettingCategoryChoices,
+  filterSettingKeyChoices,
+  filterWorktreeChoices,
   formatAfkStatusResponse,
+  formatComsListResponse,
+  formatComsQueueResponse,
+  formatMcpListResponse,
+  formatMcpOpResponse,
+  formatMemoryAddResponse,
+  formatMemoryDreamResponse,
+  formatMemoryForgetResponse,
+  formatMemorySearchResponse,
+  formatMemoryStatusResponse,
+  formatNewSessionResponse,
+  formatSettingsResponse,
+  formatSnapshotResultResponse,
   formatTasksResponse,
+  formatTurnControlReply,
+  formatWorktreesResponse,
+  normalizeTaskId,
+  resolveWorktreeTarget,
+  validateNewSessionCwd,
   type AvailableModelInfo,
+  type DiscordComsPeerRecord,
+  type DiscordMcpServerRecord,
+  type DiscordTaskRecord,
+  type UsagePayloadLike,
+  type UsagePeriodChoice,
+  type UsageScopeChoice,
 } from "./discord-commands.ts";
+import type { WorktreeItem, WorktreeListPayload, WorktreeOpResult } from "../shared/types.ts";
 import {
   GLOBAL_AFK_SCHEMA_VERSION,
   readGlobalAfkPresence,
@@ -122,6 +172,7 @@ import { deliverOutboundAttachment, planOutboundResponse } from "./discord-outbo
 import {
   formatVoiceTranscriptEchoChunks,
   getVoiceSttPublicStatus,
+  resolveVoiceSttConfig,
   transcribeVoiceAudio,
   VOICE_STT_UNCONFIGURED_HINT,
 } from "./discord-voice.ts";
@@ -141,6 +192,15 @@ const UNAUTHORIZED_NOTICE_MS = 10 * 60 * 1000;
 const PICKER_CONTEXT_LIMIT = 50;
 const MODEL_AUTOCOMPLETE_CACHE_TTL_MS = 30_000;
 const MODEL_AUTOCOMPLETE_TIMEOUT_MS = 2_000;
+const WORKTREE_AUTOCOMPLETE_CACHE_TTL_MS = 15_000;
+const WORKTREE_CONFIRM_TTL_MS = 5 * 60 * 1000;
+const TASK_SUBJECT_MAX_CHARS = 200;
+const TASK_DESCRIPTION_MAX_CHARS = 2000;
+/** Exceeds snapshots.ts DEFAULT_SNAPSHOT_TIMEOUT_MS (30s per git step) so valid slow restores finish cleanly. */
+const SNAPSHOT_RPC_TIMEOUT_MS = 65_000;
+const NEW_SESSION_RPC_TIMEOUT_MS = 30_000;
+const MCP_AUTOCOMPLETE_CACHE_TTL_MS = 30_000;
+const COMS_AUTOCOMPLETE_CACHE_TTL_MS = 10_000;
 
 /**
  * Resolve the user-reachable PiDiff URL for Discord links (`/diff`, status card) using
@@ -186,13 +246,6 @@ export function resolveDiscordDiffUrl(
   return resolveReachableUrl({ bind, port, interfaces: opts?.interfaces });
 }
 
-/** Commands whose answer arrives as a broadcast event, with the exact type. */
-const PASSTHROUGH: Record<string, { command: string; eventType: string; label: string }> = {
-  coms: { command: "coms-peers", eventType: "coms-peers", label: "Coms peers" },
-  memory: { command: "memory-status", eventType: "memory-status", label: "Memory" },
-  mcp: { command: "mcp-list", eventType: "mcp-list", label: "MCP servers" },
-};
-
 export interface DiscordBotHandle {
   getStatus: (cwd?: string | null) => DiscordGuildStatusSnapshot;
 }
@@ -233,14 +286,37 @@ const DISABLED_DISCORD_STATUS: DiscordGuildStatusSnapshot = {
   mappedSubagents: [],
 };
 
+export interface DiscordWorktreeOps {
+  load: (
+    sessionId: string,
+    cwd: string,
+    opts?: { forceRefresh?: boolean; forceRefreshPrs?: boolean; includePrs?: boolean; timeoutMs?: number },
+  ) => Promise<WorktreeListPayload>;
+  prune: (sessionId: string, cwd: string) => Promise<WorktreeOpResult>;
+  remove: (
+    sessionId: string,
+    cwd: string,
+    paths: string[],
+    opts?: { force?: boolean; expectedByPath?: Record<string, { head?: string; branch?: string | null }> },
+  ) => Promise<WorktreeOpResult>;
+}
+
+export type DiscordUsageProvider = (opts: { period: UsagePeriodChoice }) =>
+  | { ok: true; data: UsagePayloadLike }
+  | { ok: false; status?: number; error: string };
+
 export function setupDiscordBot(opts: {
   piClients: Map<string, any>;
   piEventHooks: Array<(sessionId: string, event: any) => void>;
   getActiveSessions: () => any[];
   log?: (msg: string) => void;
   bind?: string;
+  worktreeOps?: DiscordWorktreeOps;
+  getUsage?: DiscordUsageProvider;
 }): DiscordBotHandle {
   const { piClients, piEventHooks, getActiveSessions } = opts;
+  const customWorktreeOps = opts.worktreeOps;
+  const getUsage = opts.getUsage;
   const _require = createRequire(import.meta.url);
 
   const home = process.env.HOME;
@@ -258,10 +334,15 @@ export function setupDiscordBot(opts: {
 
   const resolved = resolveDiscordConfig(process.env, home);
   if (!resolved.ok) {
-    log.info("discord bot disabled", { reason: resolved.reason });
+    const standaloneVoice = getVoiceSttPublicStatus(resolveVoiceSttConfig(process.env));
+    log.info("discord bot disabled", {
+      reason: resolved.reason,
+      voiceSttConfigured: standaloneVoice.voiceSttConfigured,
+    });
     return {
       getStatus: (cwd?: string | null) => ({
         ...DISABLED_DISCORD_STATUS,
+        ...standaloneVoice,
         askDelayMinutes: resolveDiscordAskDelayMinutes(cwd ?? null),
         mappedSessions: [],
         mappedSubagents: [],
@@ -276,8 +357,16 @@ export function setupDiscordBot(opts: {
   try {
     _require.resolve("discord.js");
   } catch {
+    const standaloneVoice = getVoiceSttPublicStatus(config.voiceStt);
     log.error("discord.js is not installed — Discord bot disabled");
-    return { getStatus: () => ({ ...DISABLED_DISCORD_STATUS, mappedSessions: [], mappedSubagents: [] }) };
+    return {
+      getStatus: () => ({
+        ...DISABLED_DISCORD_STATUS,
+        ...standaloneVoice,
+        mappedSessions: [],
+        mappedSubagents: [],
+      }),
+    };
   }
 
   const {
@@ -721,17 +810,51 @@ export function setupDiscordBot(opts: {
 
   function sendPromptToSession(
     sessionId: string,
-    payload: { text: string; images?: Array<{ data: string; mimeType: string; filename: string }> },
+    payload: {
+      text: string;
+      images?: Array<{ data: string; mimeType: string; filename: string }>;
+      delivery?: "steer" | "followUp";
+    },
   ): boolean {
     const client = piClients.get(sessionId);
     if (!client?.ws || client.session?.subagentChild === true) return false;
     try {
-      client.ws.send(JSON.stringify({ type: "prompt", text: payload.text, images: payload.images }));
+      const wire: Record<string, unknown> = { type: "prompt", text: payload.text };
+      if (payload.images !== undefined) wire.images = payload.images;
+      if (payload.delivery === "steer" || payload.delivery === "followUp") wire.delivery = payload.delivery;
+      client.ws.send(JSON.stringify(wire));
       return true;
     } catch (error) {
       log.warn("prompt send failed", { sessionId, error: String(error) });
       return false;
     }
+  }
+
+  function findLiveSessionByCwd(targetCwd: string, targetRealPath?: string): { sessionId: string; session: any } | null {
+    const normalizedTarget = path.resolve(targetCwd);
+    const candidates: Array<{ sessionId: string; session: any }> = [];
+    for (const [sid, client] of piClients.entries()) {
+      if (!client?.ws || client?.session?.subagentChild === true || client?.session?.active === false) continue;
+      const raw = typeof client.session?.cwd === "string" ? client.session.cwd.trim() : "";
+      if (!raw || !path.isAbsolute(raw)) continue;
+      const norm = path.resolve(raw);
+      if (norm === normalizedTarget) {
+        candidates.push({ sessionId: sid, session: client.session });
+        continue;
+      }
+      if (targetRealPath) {
+        try {
+          if (fs.realpathSync(norm) === targetRealPath) {
+            candidates.push({ sessionId: sid, session: client.session });
+          }
+        } catch {
+          // Ignore virtual/unavailable session cwds when probing realpath.
+        }
+      }
+    }
+    if (!candidates.length) return null;
+    candidates.sort((a, b) => (Number(b.session?.lastActivity) || 0) - (Number(a.session?.lastActivity) || 0));
+    return candidates[0]!;
   }
 
   // ── Session router (deep policy module behind the transport port) ────────
@@ -1822,11 +1945,218 @@ export function setupDiscordBot(opts: {
     kind: "async" | "cron";
     stoppable: string[];
   }
+  interface TaskListContext {
+    sessionId: string;
+    tasks: DiscordTaskRecord[];
+  }
+  interface PendingTaskModal {
+    userId: string;
+    sessionId: string;
+    taskId: string;
+    createdAt: number;
+  }
+  interface PendingWorktreeRemoval {
+    userId: string;
+    sessionId: string;
+    cwd: string;
+    targetPath: string;
+    relativePath: string;
+    branch: string | null;
+    head: string;
+    force: boolean;
+    createdAt: number;
+  }
 
   const pickerContexts = new Map<string, PickerContext>();
   const jobLists = new Map<string, JobListContext>();
   const modalPromptSessions = new Map<string, string>();
   const modelAutocompleteCache = new Map<string, { fetchedAt: number; models: AvailableModelInfo[] }>();
+  const taskListContexts = new Map<string, TaskListContext>();
+  const taskModalSessions = new Map<string, PendingTaskModal>();
+  const worktreeAutocompleteCache = new Map<string, { fetchedAt: number; worktrees: WorktreeItem[] }>();
+  const pendingWorktreeRemovals = new Map<string, PendingWorktreeRemoval>();
+  const mcpAutocompleteCache = new Map<string, { fetchedAt: number; servers: DiscordMcpServerRecord[] }>();
+  const comsAutocompleteCache = new Map<
+    string,
+    { fetchedAt: number; peers: DiscordComsPeerRecord[]; stoppedPeers: DiscordComsPeerRecord[] }
+  >();
+  let worktreeConfirmSeq = 0;
+  let taskModalSeq = 0;
+
+  async function completeUserTaskFromDiscord(
+    sessionId: string,
+    rawTaskId: string,
+    rawNote: string,
+  ): Promise<{ ok: boolean; message: string }> {
+    const taskId = normalizeTaskId(rawTaskId);
+    if (!taskId) {
+      return { ok: false, message: "Provide a task ID to complete (e.g. `/tasks action:complete id:3`)." };
+    }
+    const listRes = await router.requestSessionEvent({
+      sessionId,
+      command: "tasks-list",
+      eventType: "tasks-list",
+    });
+    if (!listRes.ok) {
+      return {
+        ok: false,
+        message: listRes.reason === "disconnected"
+          ? "Session is not connected."
+          : "Timed out waiting for the session.",
+      };
+    }
+    const visible = extractTasksList(listRes.value);
+    const task = visible.find((t) => String(t.id ?? "") === taskId);
+    if (!task) {
+      return { ok: false, message: `Task **#${taskId}** was not found in this session.` };
+    }
+    if (task.status === "completed") {
+      return { ok: false, message: `Task **#${taskId}** is already completed.` };
+    }
+    if (task.assignee !== "user") {
+      return {
+        ok: false,
+        message: `Task **#${taskId}** is assigned to \`[llm]\` — only \`[you]\` user-assigned tasks can be completed from Discord.`,
+      };
+    }
+    const note = String(rawNote ?? "").trim().slice(0, TASK_COMPLETION_NOTE_MAX);
+    const opRes = await router.requestSessionEvent({
+      sessionId,
+      command: "task-op",
+      eventType: "task-op-result",
+      payload: {
+        op: "complete",
+        taskId,
+        ...(note ? { completionNote: note } : {}),
+      },
+      match: (ev) => (ev?.op === "complete" && String(ev?.taskId ?? "") === taskId ? ev : undefined),
+    });
+    if (!opRes.ok) {
+      return {
+        ok: false,
+        message: opRes.reason === "disconnected"
+          ? "Session is not connected."
+          : "Timed out waiting for task completion.",
+      };
+    }
+    if (opRes.value?.ok !== true) {
+      return {
+        ok: false,
+        message: String(opRes.value?.error || `Task **#${taskId}** could not be completed.`),
+      };
+    }
+    const prevOpen = sessionOpenTasks.get(sessionId);
+    if (typeof prevOpen === "number" && prevOpen > 0) {
+      sessionOpenTasks.set(sessionId, prevOpen - 1);
+      scheduleHeaderRefresh(sessionId);
+    }
+    log.info("discord_user_task_completed", { sessionId, taskId, hasNote: note.length > 0 });
+    const subjectPart = task.subject ? ` — ${truncateLine(String(task.subject), 120)}` : "";
+    const notePart = note ? `\nNote: ${note}` : "";
+    return {
+      ok: true,
+      message: `✅ Completed \`[you]\` task **#${taskId}**${subjectPart}${notePart}`,
+    };
+  }
+
+  function createWorktreeConfirmToken(entry: Omit<PendingWorktreeRemoval, "createdAt">): string {
+    const token = `${Date.now().toString(36)}-${++worktreeConfirmSeq}-${Math.random().toString(36).slice(2, 6)}`;
+    rememberBounded(pendingWorktreeRemovals, token, { ...entry, createdAt: Date.now() });
+    return token;
+  }
+
+  function createTaskModalToken(entry: Omit<PendingTaskModal, "createdAt">): string {
+    const token = `${Date.now().toString(36)}-${++taskModalSeq}-${Math.random().toString(36).slice(2, 6)}`;
+    rememberBounded(taskModalSessions, token, { ...entry, createdAt: Date.now() });
+    return token;
+  }
+
+  function clampDiscordContent(text: string): string {
+    if (text.length <= DISCORD_TEXT_LIMIT) return text;
+    return `${text.slice(0, DISCORD_TEXT_LIMIT - 1).trimEnd()}…`;
+  }
+
+  /**
+   * Worktree operations routed through the live Pi session's `pidash.ts` handlers
+   * (which invoke `extensions/pidash/browser-ops.ts` directly without pulling Pi TUI
+   * dependencies into the standalone `pidash-server.ts` daemon).
+   */
+  const worktreeOps: DiscordWorktreeOps = customWorktreeOps ?? {
+    load: async (sessionId, cwd, loadOpts) => {
+      const res = await router.requestSessionEvent<WorktreeListPayload>({
+        sessionId,
+        command: "worktrees-list",
+        eventType: "worktrees-list",
+        timeoutMs: loadOpts?.timeoutMs ?? 10_000,
+        payload: {
+          forceRefresh: loadOpts?.forceRefresh !== false,
+          forceRefreshPrs: loadOpts?.forceRefreshPrs === true,
+          includePrs: loadOpts?.includePrs !== false,
+        },
+      });
+      if (!res.ok) {
+        return {
+          cwd,
+          linkedCount: 0,
+          dirtyCount: 0,
+          inLinkedWorktree: false,
+          worktrees: [],
+          error: res.reason === "disconnected"
+            ? "Session is not connected."
+            : "Timed out waiting for worktree list.",
+        };
+      }
+      return res.value;
+    },
+    prune: async (sessionId) => {
+      const res = await router.requestSessionEvent<WorktreeOpResult>({
+        sessionId,
+        command: "worktrees-prune",
+        eventType: "worktrees-op-result",
+        timeoutMs: 15_000,
+        match: (ev) => (ev?.op === "prune" ? ev : undefined),
+      });
+      if (!res.ok) {
+        return {
+          op: "prune",
+          ok: false,
+          message: res.reason === "disconnected"
+            ? "Session is not connected."
+            : "Timed out waiting for worktree prune.",
+          pruned: [],
+          removedGhosts: [],
+          skippedGhosts: [],
+        };
+      }
+      return res.value;
+    },
+    remove: async (sessionId, _cwd, paths, removeOpts) => {
+      const res = await router.requestSessionEvent<WorktreeOpResult>({
+        sessionId,
+        command: "worktrees-remove",
+        eventType: "worktrees-op-result",
+        timeoutMs: 15_000,
+        payload: {
+          paths,
+          force: removeOpts?.force === true,
+          ...(removeOpts?.expectedByPath ? { expectedByPath: removeOpts.expectedByPath } : {}),
+        },
+        match: (ev) => (ev?.op === "remove" ? ev : undefined),
+      });
+      if (!res.ok) {
+        return {
+          op: "remove",
+          ok: false,
+          message: res.reason === "disconnected"
+            ? "Session is not connected."
+            : "Timed out waiting for worktree removal.",
+          removed: [],
+          failed: [],
+        };
+      }
+      return res.value;
+    },
+  };
 
   function rememberBounded<T>(map: Map<string, T>, key: string, value: T): void {
     map.set(key, value);
@@ -1835,6 +2165,19 @@ export function setupDiscordBot(opts: {
       if (oldest === undefined) break;
       map.delete(oldest);
     }
+  }
+
+  async function getCachedAutocompleteModels(sessionId: string): Promise<AvailableModelInfo[]> {
+    const now = Date.now();
+    const cached = modelAutocompleteCache.get(sessionId);
+    if (cached && now - cached.fetchedAt < MODEL_AUTOCOMPLETE_CACHE_TTL_MS) {
+      return cached.models;
+    }
+    const models = await router.requestModels(sessionId, MODEL_AUTOCOMPLETE_TIMEOUT_MS);
+    if (models.length > 0) {
+      rememberBounded(modelAutocompleteCache, sessionId, { fetchedAt: Date.now(), models });
+    }
+    return models;
   }
 
   function modelPickerComponents(page: ReturnType<typeof slicePickerPage>): any[] {
@@ -2022,17 +2365,7 @@ export function setupDiscordBot(opts: {
           return;
         }
         const sessionId = route.sessionId;
-        const now = Date.now();
-        const cached = modelAutocompleteCache.get(sessionId);
-        let models: AvailableModelInfo[];
-        if (cached && now - cached.fetchedAt < MODEL_AUTOCOMPLETE_CACHE_TTL_MS) {
-          models = cached.models;
-        } else {
-          models = await router.requestModels(sessionId, MODEL_AUTOCOMPLETE_TIMEOUT_MS);
-          if (models.length > 0) {
-            rememberBounded(modelAutocompleteCache, sessionId, { fetchedAt: Date.now(), models });
-          }
-        }
+        const models = await getCachedAutocompleteModels(sessionId);
         const currentModel = piClients.get(sessionId)?.session?.model ?? null;
         const choices = filterModelChoices(models, String(focused?.value ?? ""), currentModel);
         log.debug("model autocomplete responded", {
@@ -2042,6 +2375,233 @@ export function setupDiscordBot(opts: {
         });
         await interaction.respond(choices).catch(() => {});
         return;
+      }
+      if (commandName === "worktrees") {
+        const channelId = String(interaction.channelId ?? "");
+        if (
+          guildChannels.isAskChannel(channelId) ||
+          guildChannels.isPrChannel(channelId) ||
+          guildChannels.isSubagentThread(channelId) ||
+          await isReadOnlyGuildWorkThread(channelId, interaction.channel)
+        ) {
+          await interaction.respond([]).catch(() => {});
+          return;
+        }
+        const route = router.resolveInteractionRoute({
+          kind: "chat-input-command",
+          handler: "slash-command",
+          fallbackHandler: "autocomplete:worktrees",
+          commandName: "worktrees",
+          channelId,
+          guildId: interaction.guildId,
+          userId: interaction.user.id,
+          disconnectedReply: "",
+        });
+        if (!route.ok) {
+          await interaction.respond([]).catch(() => {});
+          return;
+        }
+        const cwd = String(piClients.get(route.sessionId)?.session?.cwd ?? "").trim();
+        if (!cwd) {
+          await interaction.respond([]).catch(() => {});
+          return;
+        }
+        const now = Date.now();
+        const cached = worktreeAutocompleteCache.get(cwd);
+        let worktrees: WorktreeItem[];
+        if (cached && now - cached.fetchedAt < WORKTREE_AUTOCOMPLETE_CACHE_TTL_MS) {
+          worktrees = cached.worktrees;
+        } else {
+          const payload = await worktreeOps.load(route.sessionId, cwd, {
+            forceRefresh: false,
+            includePrs: false,
+            timeoutMs: MODEL_AUTOCOMPLETE_TIMEOUT_MS,
+          });
+          worktrees = payload.error ? [] : payload.worktrees;
+          if (!payload.error) {
+            rememberBounded(worktreeAutocompleteCache, cwd, { fetchedAt: Date.now(), worktrees });
+          }
+        }
+        const choices = filterWorktreeChoices(worktrees, String(focused?.value ?? ""));
+        log.debug("worktrees autocomplete responded", {
+          sessionId: route.sessionId,
+          query: String(focused?.value ?? "").slice(0, 40),
+          choices: choices.length,
+        });
+        await interaction.respond(choices).catch(() => {});
+        return;
+      }
+      if (commandName === "new-session") {
+        const channelId = String(interaction.channelId ?? "");
+        if (
+          guildChannels.isAskChannel(channelId) ||
+          guildChannels.isPrChannel(channelId) ||
+          guildChannels.isSubagentThread(channelId) ||
+          await isReadOnlyGuildWorkThread(channelId, interaction.channel)
+        ) {
+          await interaction.respond([]).catch(() => {});
+          return;
+        }
+        const focusedName = String(focused?.name ?? "");
+        if (focusedName === "cwd") {
+          const boundId = resolveBoundGuildSession(interaction.guildId, channelId)
+            ?? router.interactionThreadSession(channelId)
+            ?? state.watchedSessionId
+            ?? null;
+          const preferredCwd = boundId ? (piClients.get(boundId)?.session?.cwd ?? null) : null;
+          const entries = collectKnownProjectPaths({
+            sessions: sessionSummaries(),
+          });
+          const choices = filterCwdChoices(entries, String(focused?.value ?? ""), preferredCwd);
+          log.debug("new-session cwd autocomplete responded", {
+            query: String(focused?.value ?? "").slice(0, 40),
+            choices: choices.length,
+          });
+          await interaction.respond(choices).catch(() => {});
+          return;
+        }
+        if (focusedName === "model") {
+          const enteredCwd = String(interaction.options?.getString?.("cwd") || "").trim();
+          let targetSessionId: string | null = null;
+          if (enteredCwd) {
+            if (enteredCwd.startsWith(NEW_SESSION_SID_VALUE_PREFIX)) {
+              const candidateId = enteredCwd.slice(NEW_SESSION_SID_VALUE_PREFIX.length);
+              const candidate = piClients.get(candidateId);
+              if (candidate?.ws && candidate?.session?.subagentChild !== true && candidate?.session?.active !== false) {
+                targetSessionId = candidateId;
+              }
+            } else {
+              const knownLiveCwds = getActiveSessions().map((s: any) => s?.cwd).filter((c: unknown): c is string => typeof c === "string");
+              const validated = validateNewSessionCwd(enteredCwd, { knownLiveCwds });
+              if (validated.ok) {
+                targetSessionId = findLiveSessionByCwd(validated.cwd, validated.realPath)?.sessionId ?? null;
+              }
+            }
+            // Explicit cwd with no live session: never show models from an unrelated session.
+            if (!targetSessionId) {
+              await interaction.respond([]).catch(() => {});
+              return;
+            }
+          } else {
+            const route = router.resolveInteractionRoute({
+              kind: "chat-input-command",
+              handler: "slash-command",
+              fallbackHandler: "autocomplete:new-session-model",
+              commandName: "new-session",
+              channelId,
+              guildId: interaction.guildId,
+              userId: interaction.user.id,
+              disconnectedReply: "",
+            });
+            targetSessionId = route.ok
+              ? route.sessionId
+              : (sessionSummaries()[0]?.sessionId ?? null);
+          }
+          if (!targetSessionId) {
+            await interaction.respond([]).catch(() => {});
+            return;
+          }
+          const models = await getCachedAutocompleteModels(targetSessionId);
+          const currentModel = piClients.get(targetSessionId)?.session?.model ?? null;
+          const choices = filterModelChoices(models, String(focused?.value ?? ""), currentModel);
+          log.debug("new-session model autocomplete responded", {
+            sessionId: targetSessionId,
+            query: String(focused?.value ?? "").slice(0, 40),
+            choices: choices.length,
+          });
+          await interaction.respond(choices).catch(() => {});
+          return;
+        }
+        await interaction.respond([]).catch(() => {});
+        return;
+      }
+      if (commandName === "settings" || commandName === "mcp" || commandName === "coms") {
+        const channelId = String(interaction.channelId ?? "");
+        if (
+          guildChannels.isAskChannel(channelId) ||
+          guildChannels.isPrChannel(channelId) ||
+          guildChannels.isSubagentThread(channelId) ||
+          await isReadOnlyGuildWorkThread(channelId, interaction.channel)
+        ) {
+          await interaction.respond([]).catch(() => {});
+          return;
+        }
+        const focusedName = String(focused?.name ?? "");
+        const focusedValue = String(focused?.value ?? "");
+        if (commandName === "settings") {
+          const choices = focusedName === "category"
+            ? filterSettingCategoryChoices(focusedValue)
+            : filterSettingKeyChoices(focusedValue);
+          await interaction.respond(choices).catch(() => {});
+          return;
+        }
+        const route = router.resolveInteractionRoute({
+          kind: "chat-input-command",
+          handler: "slash-command",
+          fallbackHandler: `autocomplete:${commandName}`,
+          commandName,
+          channelId,
+          guildId: interaction.guildId,
+          userId: interaction.user.id,
+          disconnectedReply: "",
+        });
+        if (!route.ok) {
+          await interaction.respond([]).catch(() => {});
+          return;
+        }
+        const sessionId = route.sessionId;
+        const now = Date.now();
+        if (commandName === "mcp" && focusedName === "server") {
+          const cached = mcpAutocompleteCache.get(sessionId);
+          let servers: DiscordMcpServerRecord[];
+          if (cached && now - cached.fetchedAt < MCP_AUTOCOMPLETE_CACHE_TTL_MS) {
+            servers = cached.servers;
+          } else {
+            const res = await router.requestSessionEvent({
+              sessionId,
+              command: "mcp-list",
+              eventType: "mcp-list",
+              timeoutMs: MODEL_AUTOCOMPLETE_TIMEOUT_MS,
+              requestIdPrefix: "discord-mcp-ac",
+            });
+            servers = res.ok && Array.isArray(res.value?.servers) ? res.value.servers : [];
+            if (servers.length > 0) {
+              rememberBounded(mcpAutocompleteCache, sessionId, { fetchedAt: Date.now(), servers });
+            }
+          }
+          const selectedAction = String(interaction.options?.getString?.("action") || "").trim().toLowerCase();
+          const choices = filterMcpServerChoices(servers, focusedValue, {
+            includeAll: !selectedAction || selectedAction === "reconnect",
+          });
+          await interaction.respond(choices).catch(() => {});
+          return;
+        }
+        if (commandName === "coms" && focusedName === "peer") {
+          const cached = comsAutocompleteCache.get(sessionId);
+          let peers: DiscordComsPeerRecord[];
+          let stoppedPeers: DiscordComsPeerRecord[];
+          if (cached && now - cached.fetchedAt < COMS_AUTOCOMPLETE_CACHE_TTL_MS) {
+            peers = cached.peers;
+            stoppedPeers = cached.stoppedPeers;
+          } else {
+            const res = await router.requestSessionEvent({
+              sessionId,
+              command: "coms-peers",
+              payload: { scope: "project" },
+              eventType: "coms-peers",
+              timeoutMs: MODEL_AUTOCOMPLETE_TIMEOUT_MS,
+              requestIdPrefix: "discord-coms-ac",
+            });
+            peers = res.ok && Array.isArray(res.value?.peers) ? res.value.peers : [];
+            stoppedPeers = res.ok && Array.isArray(res.value?.stoppedPeers) ? res.value.stoppedPeers : [];
+            if (peers.length > 0 || stoppedPeers.length > 0) {
+              rememberBounded(comsAutocompleteCache, sessionId, { fetchedAt: Date.now(), peers, stoppedPeers });
+            }
+          }
+          const choices = filterComsPeerChoices(peers, stoppedPeers, focusedValue);
+          await interaction.respond(choices).catch(() => {});
+          return;
+        }
       }
       await interaction.respond([]).catch(() => {});
       return;
@@ -2107,6 +2667,41 @@ export function setupDiscordBot(opts: {
         return;
       }
 
+      const mcpReconnectBtn = customId.match(/^mcp-reconnect:([^:]+):(.+)$/);
+      if (mcpReconnectBtn) {
+        const [, targetSessionId, targetServer] = mcpReconnectBtn;
+        const targetClient = piClients.get(targetSessionId);
+        if (!targetClient?.ws || targetClient.session?.subagentChild === true) {
+          await acknowledge(interaction, "Session is not connected.");
+          return;
+        }
+        await interaction.deferReply({ ephemeral: true }).catch(() => {});
+        const isAllReconnect = targetServer.toLowerCase() === "all";
+        const res = await router.requestSessionEvent({
+          sessionId: targetSessionId,
+          command: "mcp-reconnect",
+          payload: {
+            server: targetServer,
+            totalTimeoutMs: isAllReconnect ? 85_000 : 28_000,
+          },
+          eventType: "mcp-op-result",
+          timeoutMs: isAllReconnect ? 95_000 : 35_000,
+          requestIdPrefix: "discord-mcp-reconnect",
+        });
+        const content = res.ok
+          ? formatMcpOpResponse(res.value, router.sessionName(targetSessionId))
+          : res.reason === "disconnected"
+            ? "Session is not connected."
+            : "Timed out waiting for MCP reconnect.";
+        await interaction.editReply({ content, ...NO_MENTIONS }).catch(() => {});
+        log.info("mcp reconnect button handled", {
+          session: targetSessionId,
+          server: targetServer,
+          ok: res.ok && res.value?.ok === true,
+        });
+        return;
+      }
+
       const page = customId.match(/^sessions:(\d+)$/);
       if (page) {
         const built = buildSessionPage(sessionSummaries(), Number(page[1]));
@@ -2121,6 +2716,136 @@ export function setupDiscordBot(opts: {
       const channelIdStr = String(interactionChannelId ?? "");
       const boundGuildSessionId = resolveBoundGuildSession(interaction?.guildId, channelIdStr);
       const isAskChannelInteraction = guildChannels.isAskChannel(channelIdStr);
+
+      const parsedTask = parseTaskCustomId(customId);
+      if (parsedTask?.kind === "complete-modal-open") {
+        if (isAskChannelInteraction || guildChannels.isPrChannel(channelIdStr)) {
+          await acknowledge(interaction, "Run task actions inside a session channel.");
+          return;
+        }
+        const msgId = String(interaction.message?.id ?? "");
+        const listCtx = (msgId ? taskListContexts.get(msgId) : undefined)
+          ?? (boundGuildSessionId ? taskListContexts.get(`${interaction.user.id}:${boundGuildSessionId}`) : undefined);
+        const threadSession = router.interactionThreadSession(interactionChannelId);
+        const targetSessionId = listCtx?.sessionId
+          ?? boundGuildSessionId
+          ?? threadSession
+          ?? state.watchedSessionId;
+        if (!targetSessionId || !piClients.get(targetSessionId)?.ws) {
+          await acknowledge(interaction, "That session is no longer connected.");
+          return;
+        }
+        const cachedTask = listCtx?.tasks.find((t) => String(t.id ?? "") === parsedTask.taskId);
+        if (cachedTask) {
+          if (cachedTask.status === "completed") {
+            await acknowledge(interaction, `Task **#${parsedTask.taskId}** is already completed.`);
+            return;
+          }
+          if (cachedTask.assignee !== "user") {
+            await acknowledge(
+              interaction,
+              `Task **#${parsedTask.taskId}** is assigned to \`[llm]\` — only \`[you]\` user-assigned tasks can be completed from Discord.`,
+            );
+            return;
+          }
+        }
+        const modalToken = createTaskModalToken({
+          userId: interaction.user.id,
+          sessionId: targetSessionId,
+          taskId: parsedTask.taskId,
+        });
+        const modal = buildTaskCompleteModal(
+          { id: parsedTask.taskId, subject: cachedTask?.subject, token: modalToken },
+          { ActionRowBuilder, ModalBuilder, TextInputBuilder, TextInputStyle },
+        );
+        await interaction.showModal(modal).catch((error: any) =>
+          log.warn("task complete modal open failed", { taskId: parsedTask.taskId, error: String(error) }));
+        return;
+      }
+
+      const parsedWt = parseWorktreeCustomId(customId);
+      if (parsedWt) {
+        const pending = pendingWorktreeRemovals.get(parsedWt.token);
+        if (!pending || Date.now() - pending.createdAt > WORKTREE_CONFIRM_TTL_MS) {
+          pendingWorktreeRemovals.delete(parsedWt.token);
+          await acknowledge(interaction, "That worktree removal confirmation expired — run `/worktrees action:remove` again.");
+          return;
+        }
+        if (pending.userId !== interaction.user.id) {
+          await acknowledge(interaction, "Only the user who requested this removal can confirm or cancel it.");
+          return;
+        }
+        pendingWorktreeRemovals.delete(parsedWt.token);
+        if (parsedWt.kind === "remove-cancel") {
+          log.info("discord_worktree_remove_cancelled", { sessionId: pending.sessionId, path: pending.relativePath });
+          await acknowledge(interaction, `Cancelled removal of \`${pending.relativePath}\`.`);
+          return;
+        }
+        let didDefer = false;
+        if (typeof interaction.deferUpdate === "function") {
+          await interaction.deferUpdate().then(() => { didDefer = true; }).catch(() => {});
+        } else if (typeof interaction.deferReply === "function") {
+          await interaction.deferReply({ ephemeral: true }).then(() => { didDefer = true; }).catch(() => {});
+        }
+        const res = await worktreeOps.remove(
+          pending.sessionId,
+          pending.cwd,
+          [pending.targetPath],
+          {
+            force: parsedWt.force,
+            expectedByPath: {
+              [pending.targetPath]: { head: pending.head, branch: pending.branch },
+            },
+          },
+        );
+        worktreeAutocompleteCache.delete(pending.cwd);
+        if (res.ok) {
+          log.info("discord_worktree_removed", {
+            sessionId: pending.sessionId,
+            force: parsedWt.force,
+          });
+        } else {
+          log.warn("discord_worktree_remove_failed", {
+            sessionId: pending.sessionId,
+            force: parsedWt.force,
+            needsForce: res.needsForce === true,
+            message: truncateLine(res.message, 200),
+          });
+        }
+        const finishComponentReply = async (payload: { content: string; components: any[] }) => {
+          const safePayload = { ...payload, content: clampDiscordContent(payload.content) };
+          if ((didDefer || interaction.deferred || interaction.replied) && typeof interaction.editReply === "function") {
+            await interaction.editReply({ ...safePayload, ...NO_MENTIONS }).catch((error: any) =>
+              log.warn("worktree remove editReply failed", { error: String(error) }));
+            return;
+          }
+          if (typeof interaction.update === "function") {
+            await interaction.update({ ...safePayload, ...NO_MENTIONS }).catch((error: any) =>
+              log.warn("worktree remove update failed", { error: String(error) }));
+            return;
+          }
+          await acknowledge(interaction, safePayload.content);
+        };
+        const boundedMessage = truncateLine(res.message || "Worktree removal failed.", 1500);
+        if (!res.ok && res.needsForce && !parsedWt.force) {
+          const forceToken = createWorktreeConfirmToken({ ...pending, force: true });
+          const forceRows = buildWorktreeRemoveConfirmControls(
+            forceToken,
+            { force: true },
+            { ActionRowBuilder, ButtonBuilder, ButtonStyle, StringSelectMenuBuilder },
+          );
+          await finishComponentReply({
+            content: `⚠️ \`${truncateLine(pending.relativePath, 120)}\` requires \`--force\`:\n${boundedMessage}\n\nClick **Force Remove** to run \`git worktree remove --force\` (permanently discards uncommitted changes), or **Cancel**.`,
+            components: forceRows,
+          });
+          return;
+        }
+        await finishComponentReply({
+          content: res.ok ? `✅ ${boundedMessage}` : `❌ ${boundedMessage}`,
+          components: [],
+        });
+        return;
+      }
 
       const parsedPrompt = parsePromptCustomId(customId);
       if (parsedPrompt?.kind === "modal-open") {
@@ -2289,7 +3014,58 @@ export function setupDiscordBot(opts: {
     }
 
     if (interaction.isModalSubmit?.()) {
-      const parsedSubmit = parsePromptCustomId(String(interaction.customId || ""));
+      const modalCustomId = String(interaction.customId || "");
+      const parsedTaskSubmit = parseTaskCustomId(modalCustomId);
+      if (parsedTaskSubmit?.kind === "complete-modal-submit") {
+        const interactionChannelId = interaction?.channelId ?? interaction?.channel?.id ?? null;
+        const channelIdStr = String(interactionChannelId ?? "");
+        if (guildChannels.isAskChannel(channelIdStr) || guildChannels.isPrChannel(channelIdStr)) {
+          await acknowledge(interaction, "Run task actions inside a session channel.");
+          return;
+        }
+        const boundGuildSessionId = resolveBoundGuildSession(interaction?.guildId, channelIdStr);
+        const threadSession = router.interactionThreadSession(interactionChannelId);
+        let targetSessionId: string | null = null;
+        if (parsedTaskSubmit.token) {
+          const pendingModal = taskModalSessions.get(parsedTaskSubmit.token);
+          taskModalSessions.delete(parsedTaskSubmit.token);
+          if (
+            !pendingModal ||
+            pendingModal.userId !== interaction.user.id ||
+            pendingModal.taskId !== parsedTaskSubmit.taskId ||
+            (boundGuildSessionId && boundGuildSessionId !== pendingModal.sessionId)
+          ) {
+            await acknowledge(interaction, "That task completion modal expired or does not match this session — run `/tasks` again.");
+            return;
+          }
+          targetSessionId = pendingModal.sessionId;
+        } else {
+          targetSessionId = boundGuildSessionId ?? threadSession ?? state.watchedSessionId;
+        }
+        if (!targetSessionId || !piClients.get(targetSessionId)?.ws) {
+          await acknowledge(interaction, "That session is no longer connected.");
+          return;
+        }
+        let rawNote = "";
+        try {
+          rawNote = String(interaction.fields?.getTextInputValue?.("completion_note") ?? "");
+        } catch {
+          rawNote = "";
+        }
+        let didDefer = false;
+        if (typeof interaction.deferReply === "function") {
+          await interaction.deferReply({ ephemeral: true }).then(() => { didDefer = true; }).catch(() => {});
+        }
+        const res = await completeUserTaskFromDiscord(targetSessionId, parsedTaskSubmit.taskId, rawNote);
+        if (typeof interaction.editReply === "function" && (didDefer || interaction.deferred || interaction.replied)) {
+          await interaction.editReply({ content: res.message, ...NO_MENTIONS }).catch(() => {});
+        } else {
+          await acknowledge(interaction, res.message);
+        }
+        return;
+      }
+
+      const parsedSubmit = parsePromptCustomId(modalCustomId);
       if (parsedSubmit?.kind !== "modal-submit") return;
       const promptId = parsedSubmit.promptId;
       const interactionChannelId = interaction?.channelId ?? interaction?.channel?.id ?? null;
@@ -2509,6 +3285,217 @@ export function setupDiscordBot(opts: {
       return;
     }
 
+    if (name === "usage") {
+      const rawPeriod = String(interaction.options?.getString?.("period") || "today").trim().toLowerCase();
+      if (!(USAGE_PERIOD_VALUES as readonly string[]).includes(rawPeriod)) {
+        await acknowledge(interaction, `Invalid usage period \`${rawPeriod}\`. Choose one of: ${USAGE_PERIOD_VALUES.join(", ")}.`);
+        return;
+      }
+      const rawScope = String(interaction.options?.getString?.("scope") || "session").trim().toLowerCase();
+      if (!(USAGE_SCOPE_VALUES as readonly string[]).includes(rawScope)) {
+        await acknowledge(interaction, `Invalid usage scope \`${rawScope}\`. Choose one of: ${USAGE_SCOPE_VALUES.join(", ")}.`);
+        return;
+      }
+      const period = rawPeriod as UsagePeriodChoice;
+      const scope = rawScope as UsageScopeChoice;
+
+      let targetSessionId: string | null = null;
+      let targetSession: any = null;
+      if (scope !== "all") {
+        const usageRoute = router.resolveInteractionRoute({
+          kind: "chat-input-command",
+          handler: "slash-command",
+          fallbackHandler: "slash-command:usage",
+          commandName: "usage",
+          channelId: interaction.channelId,
+          guildId: interaction.guildId,
+          userId: interaction.user.id,
+          disconnectedReply: "The selected session is disconnected.",
+        });
+        if (!usageRoute.ok) {
+          await acknowledge(interaction, usageRoute.reply);
+          return;
+        }
+        targetSessionId = usageRoute.sessionId;
+        targetSession = piClients.get(targetSessionId)?.session ?? null;
+      }
+
+      let didDeferUsage = false;
+      if (typeof interaction.deferReply === "function") {
+        await interaction.deferReply({ ephemeral: true }).then(() => { didDeferUsage = true; }).catch(() => {});
+        // Yield once so Discord's deferred ACK flushes before synchronous SQLite aggregation runs.
+        await new Promise<void>((resolve) => setImmediate(resolve));
+      }
+
+      const usageRes = getUsage
+        ? getUsage({ period })
+        : ({ ok: true, data: null } as const);
+      if (!usageRes.ok) {
+        const errContent = clampDiscordContent(`❌ Could not load usage data: ${usageRes.error}`);
+        if (didDeferUsage && typeof interaction.editReply === "function") {
+          await interaction.editReply({ content: errContent, ...NO_MENTIONS }).catch((error: any) =>
+            log.warn("usage error reply failed", { error: String(error) }));
+        } else {
+          await acknowledge(interaction, errContent);
+        }
+        return;
+      }
+      const embed = buildUsageEmbed({
+        usage: usageRes.data,
+        period,
+        scope,
+        sessionId: targetSessionId,
+        sessionCwd: targetSession?.cwd ?? null,
+        sessionName: targetSessionId ? router.sessionName(targetSessionId) : null,
+        liveSessionCostUsd: typeof targetSession?.sessionCostUsd === "number" ? targetSession.sessionCostUsd : null,
+        liveSessionUsageTotals: targetSession?.sessionUsageTotals ?? null,
+        updatedAt: Date.now(),
+      });
+      if (didDeferUsage && typeof interaction.editReply === "function") {
+        await interaction.editReply({
+          embeds: [embed],
+          ...NO_MENTIONS,
+        }).catch((error: any) => log.warn("usage reply failed", { error: String(error) }));
+      } else {
+        await interaction.reply({
+          embeds: [embed],
+          ephemeral: true,
+          ...NO_MENTIONS,
+        }).catch((error: any) => log.warn("usage reply failed", { error: String(error) }));
+      }
+      log.info("discord_usage_shown", { period, scope, sessionId: targetSessionId });
+      return;
+    }
+
+    if (name === "new-session") {
+      const rawCwd = String(interaction.options?.getString?.("cwd") || "").trim();
+      const rawModel = String(interaction.options?.getString?.("model") || "").trim();
+      const rawPrompt = String(interaction.options?.getString?.("prompt") || "").trim();
+      const knownLiveCwds = getActiveSessions()
+        .map((s: any) => s?.cwd)
+        .filter((c: unknown): c is string => typeof c === "string");
+
+      let targetSessionId: string | null = null;
+      let targetCwd: string | null = null;
+      let useGuildEchoState = true;
+
+      if (rawCwd) {
+        if (rawCwd.startsWith(NEW_SESSION_SID_VALUE_PREFIX)) {
+          const candidateId = rawCwd.slice(NEW_SESSION_SID_VALUE_PREFIX.length);
+          const candidate = piClients.get(candidateId);
+          if (!candidate?.ws || candidate?.session?.subagentChild === true || candidate?.session?.active === false) {
+            await acknowledge(interaction, "The selected session is no longer connected.");
+            return;
+          }
+          const validated = validateNewSessionCwd(String(candidate.session?.cwd ?? ""), { knownLiveCwds });
+          if (!validated.ok) {
+            await acknowledge(interaction, `❌ ${validated.error}`);
+            return;
+          }
+          targetSessionId = candidateId;
+          targetCwd = validated.cwd;
+        } else {
+          const validated = validateNewSessionCwd(rawCwd, { knownLiveCwds });
+          if (!validated.ok) {
+            await acknowledge(interaction, `❌ ${validated.error}`);
+            return;
+          }
+          const matched = findLiveSessionByCwd(validated.cwd, validated.realPath);
+          if (!matched) {
+            await acknowledge(
+              interaction,
+              `No active Pi session is running in \`${validated.cwd}\`. Start Pi in that directory first, or pick an active project from autocomplete.`,
+            );
+            return;
+          }
+          targetSessionId = matched.sessionId;
+          targetCwd = validated.cwd;
+        }
+      } else {
+        const fallbackRoute = router.resolveInteractionRoute({
+          kind: "chat-input-command",
+          handler: "slash-command",
+          fallbackHandler: "slash-command:new-session",
+          commandName: "new-session",
+          channelId: interaction.channelId,
+          guildId: interaction.guildId,
+          userId: interaction.user.id,
+          disconnectedReply: "The selected session is disconnected. Provide `cwd` or run inside an active session channel.",
+        });
+        if (!fallbackRoute.ok) {
+          await acknowledge(interaction, fallbackRoute.reply);
+          return;
+        }
+        targetSessionId = fallbackRoute.sessionId;
+        targetCwd = piClients.get(targetSessionId)?.session?.cwd ?? null;
+        useGuildEchoState = fallbackRoute.inbound.source === "guild-channel";
+      }
+
+      const echoState = useGuildEchoState ? guildRuntimeState : state;
+      if (rawPrompt) {
+        bridge.expectEcho(echoState, targetSessionId, rawPrompt);
+      }
+      await interaction.deferReply({ ephemeral: true }).catch(() => {});
+      const res = await router.requestSessionEvent({
+        sessionId: targetSessionId,
+        command: "new-session",
+        eventType: "new-session-result",
+        timeoutMs: NEW_SESSION_RPC_TIMEOUT_MS,
+        requestIdPrefix: "discord-new-session",
+        payload: {
+          ...(rawModel ? { modelId: rawModel } : {}),
+          ...(rawPrompt ? { prompt: rawPrompt } : {}),
+        },
+      });
+      if (!res.ok) {
+        if (rawPrompt) bridge.clearExpectedEcho(echoState, targetSessionId, rawPrompt);
+        await interaction.editReply({
+          content: res.reason === "disconnected"
+            ? "Session is not connected."
+            : "Timed out waiting for the session to start a new session.",
+          ...NO_MENTIONS,
+        }).catch(() => {});
+        return;
+      }
+      const resolvedSessionId =
+        typeof res.value?.sessionId === "string" && res.value.sessionId.trim()
+          ? res.value.sessionId.trim()
+          : targetSessionId;
+      if (rawPrompt) {
+        if (res.value?.ok !== true || res.value?.promptSent !== true) {
+          bridge.clearExpectedEcho(echoState, targetSessionId, rawPrompt);
+        } else if (resolvedSessionId !== targetSessionId) {
+          bridge.clearExpectedEcho(echoState, targetSessionId, rawPrompt);
+          bridge.expectEcho(echoState, resolvedSessionId, rawPrompt);
+        }
+      }
+      let linkedChannelId = guildChannels.channelIdForSession(resolvedSessionId);
+      if (!linkedChannelId && res.value?.ok === true) {
+        const resolvedSession = piClients.get(resolvedSessionId)?.session;
+        if (resolvedSession) {
+          const ensured = await guildChannels
+            .ensureSessionChannel(toGuildSessionDescriptor(resolvedSessionId, resolvedSession))
+            .catch(() => null);
+          linkedChannelId = ensured?.channelId ?? null;
+        }
+      }
+      const content = formatNewSessionResponse(res.value, {
+        sessionName: router.sessionName(resolvedSessionId),
+        cwd: res.value?.cwd ?? targetCwd,
+        channelId: linkedChannelId,
+        requestedModel: rawModel || null,
+      });
+      await interaction.editReply({ content, ...NO_MENTIONS }).catch((error: any) =>
+        log.warn("new-session reply failed", { error: String(error) }));
+      log.info("discord new-session completed", {
+        userId: interaction.user.id,
+        sessionId: resolvedSessionId,
+        ok: res.value?.ok === true,
+        linkedChannelId,
+      });
+      return;
+    }
+
     const route = router.resolveInteractionRoute({
       kind: "chat-input-command",
       handler: "slash-command",
@@ -2538,6 +3525,91 @@ export function setupDiscordBot(opts: {
       await acknowledge(interaction, sent
         ? (name === "stop" ? "⏹️ Stop sent." : "🗜️ Compacting.")
         : "Session is not connected.");
+      return;
+    }
+
+    if (name === "steer" || name === "followup") {
+      const rawMessage = String(interaction.options?.getString?.("message", true) || "").trim();
+      if (!rawMessage) {
+        await acknowledge(interaction, "Message cannot be empty.");
+        return;
+      }
+      const delivery: "steer" | "followUp" = name === "steer" ? "steer" : "followUp";
+      const isBusy = Boolean(session?.working || session?.streaming);
+      if (route.inbound.source !== "guild-channel") {
+        if (!await router.establishReplyTarget(route.state, watched, interaction.user.id)) {
+          router.logInboundDrop({
+            reason: "interaction-reply-destination-unavailable",
+            channelId: interaction.channelId,
+            guildId: interaction.guildId,
+            userId: interaction.user.id,
+            watchedSessionId: watched,
+            watchLive: true,
+            ownsTarget: false,
+          });
+          await acknowledge(interaction, "Could not resolve a server reply channel for this session.");
+          return;
+        }
+      }
+      const sent = sendPromptToSession(watched, { text: rawMessage, delivery });
+      if (!sent) {
+        await acknowledge(interaction, "Session is not connected.");
+        return;
+      }
+      // Register echo suppression only after sendPromptToSession succeeds so failed sends never hide later prompts.
+      bridge.expectEcho(
+        route.inbound.source === "guild-channel" ? guildRuntimeState : route.state,
+        watched,
+        rawMessage,
+      );
+      const replyText = formatTurnControlReply(name, router.sessionName(watched), rawMessage, isBusy);
+      await interaction.reply({ content: replyText, ephemeral: false, ...NO_MENTIONS }).catch((error: any) =>
+        log.warn(`${name} reply failed`, { error: String(error) }));
+      log.info("discord turn control forwarded", {
+        command: name,
+        delivery,
+        userId: interaction.user.id,
+        sessionId: watched,
+        busy: isBusy,
+        chars: rawMessage.length,
+      });
+      return;
+    }
+
+    if (name === "undo" || name === "redo") {
+      if (session?.working === true || session?.streaming === true) {
+        await acknowledge(
+          interaction,
+          `Cannot run \`/${name}\` while **${router.sessionName(watched)}** is busy. Wait for the current turn to finish or run \`/stop\` first.`,
+        );
+        return;
+      }
+      await interaction.deferReply({ ephemeral: true }).catch(() => {});
+      const res = await router.requestSessionEvent({
+        sessionId: watched,
+        command: name,
+        eventType: "snapshot-op-result",
+        timeoutMs: SNAPSHOT_RPC_TIMEOUT_MS,
+        requestIdPrefix: `discord-${name}`,
+      });
+      if (!res.ok) {
+        await interaction.editReply({
+          content: res.reason === "disconnected"
+            ? "Session is not connected."
+            : `Timed out waiting for \`/${name}\` confirmation — check \`/status\` or your working tree before retrying.`,
+          ...NO_MENTIONS,
+        }).catch(() => {});
+        return;
+      }
+      const content = formatSnapshotResultResponse(name, res.value, router.sessionName(watched));
+      await interaction.editReply({ content, ...NO_MENTIONS }).catch((error: any) =>
+        log.warn(`${name} reply failed`, { error: String(error) }));
+      log.info("discord snapshot command completed", {
+        command: name,
+        userId: interaction.user.id,
+        sessionId: watched,
+        ok: res.value?.ok === true,
+      });
       return;
     }
 
@@ -2589,6 +3661,152 @@ export function setupDiscordBot(opts: {
     }
 
     if (name === "tasks") {
+      const rawAction = String(
+        interaction.options?.getString?.("action") ||
+          interaction.options?.getSubcommand?.(false) ||
+          "list",
+      ).trim().toLowerCase();
+      if (!(TASK_ACTION_VALUES as readonly string[]).includes(rawAction)) {
+        await acknowledge(interaction, `Invalid tasks action \`${rawAction}\`. Choose one of: ${TASK_ACTION_VALUES.join(", ")}.`);
+        return;
+      }
+
+      if (rawAction === "complete") {
+        const taskId = normalizeTaskId(String(interaction.options?.getString?.("id") || ""));
+        if (!taskId) {
+          await acknowledge(interaction, "Provide a task ID to complete (e.g. `/tasks action:complete id:3`).");
+          return;
+        }
+        const rawNote = String(interaction.options?.getString?.("note") || "");
+        await interaction.deferReply({ ephemeral: true }).catch(() => {});
+        const res = await completeUserTaskFromDiscord(watched, taskId, rawNote);
+        await interaction.editReply({ content: res.message, ...NO_MENTIONS }).catch((error: any) =>
+          log.warn("tasks complete reply failed", { error: String(error) }));
+        return;
+      }
+
+      if (rawAction === "create") {
+        const subject = String(interaction.options?.getString?.("subject") || "").trim().slice(0, TASK_SUBJECT_MAX_CHARS);
+        if (!subject) {
+          await acknowledge(interaction, "Provide a task subject (e.g. `/tasks action:create subject:Verify deploy`).");
+          return;
+        }
+        const description = String(interaction.options?.getString?.("description") || "").trim().slice(0, TASK_DESCRIPTION_MAX_CHARS);
+        const rawAssignee = String(interaction.options?.getString?.("assignee") || "llm").trim().toLowerCase();
+        if (!(TASK_ASSIGNEE_VALUES as readonly string[]).includes(rawAssignee)) {
+          await acknowledge(interaction, `Invalid assignee \`${rawAssignee}\`. Choose \`llm\` or \`user\`.`);
+          return;
+        }
+        await interaction.deferReply({ ephemeral: true }).catch(() => {});
+        const res = await router.requestSessionEvent({
+          sessionId: watched,
+          command: "task-op",
+          eventType: "task-op-result",
+          payload: { op: "create", subject, description, assignee: rawAssignee },
+          match: (ev) => (ev?.op === "create" ? ev : undefined),
+        });
+        if (!res.ok) {
+          await interaction.editReply({
+            content: res.reason === "disconnected"
+              ? "Session is not connected."
+              : "Timed out waiting for task creation.",
+            ...NO_MENTIONS,
+          }).catch(() => {});
+          return;
+        }
+        if (res.value?.ok !== true) {
+          await interaction.editReply({
+            content: clampDiscordContent(`❌ ${String(res.value?.error || "Could not create task.")}`),
+            ...NO_MENTIONS,
+          }).catch(() => {});
+          return;
+        }
+        const prevOpen = sessionOpenTasks.get(watched);
+        if (typeof prevOpen === "number") {
+          sessionOpenTasks.set(watched, prevOpen + 1);
+          scheduleHeaderRefresh(watched);
+        }
+        const createdIdPart = res.value?.taskId ? ` **#${res.value.taskId}**` : "";
+        const tag = rawAssignee === "user" ? "`[you]`" : "`[llm]`";
+        await interaction.editReply({
+          content: `✅ Created ${tag} task${createdIdPart}: **${truncateLine(subject, 120)}**.`,
+          ...NO_MENTIONS,
+        }).catch((error: any) => log.warn("tasks create reply failed", { error: String(error) }));
+        log.info("discord_task_created", { session: watched, assignee: rawAssignee, taskId: res.value?.taskId ?? null });
+        return;
+      }
+
+      if (rawAction === "delete") {
+        const taskId = normalizeTaskId(String(interaction.options?.getString?.("id") || ""));
+        if (!taskId) {
+          await acknowledge(interaction, "Provide a pending task ID to delete (e.g. `/tasks action:delete id:3`).");
+          return;
+        }
+        await interaction.deferReply({ ephemeral: true }).catch(() => {});
+        const listRes = await router.requestSessionEvent({
+          sessionId: watched,
+          command: "tasks-list",
+          eventType: "tasks-list",
+        });
+        if (!listRes.ok) {
+          await interaction.editReply({
+            content: listRes.reason === "disconnected"
+              ? "Session is not connected."
+              : "Timed out waiting for the session.",
+            ...NO_MENTIONS,
+          }).catch(() => {});
+          return;
+        }
+        const task = extractTasksList(listRes.value).find((t) => String(t.id ?? "") === taskId);
+        if (!task) {
+          await interaction.editReply({ content: `Task **#${taskId}** was not found in this session.`, ...NO_MENTIONS }).catch(() => {});
+          return;
+        }
+        if (task.status !== "pending") {
+          await interaction.editReply({
+            content: `Only pending tasks can be deleted from Discord (task **#${taskId}** is \`${task.status || "unknown"}\`).`,
+            ...NO_MENTIONS,
+          }).catch(() => {});
+          return;
+        }
+        const delRes = await router.requestSessionEvent({
+          sessionId: watched,
+          command: "task-op",
+          eventType: "task-op-result",
+          payload: { op: "delete", taskId, expectedStatus: "pending" },
+          match: (ev) => (ev?.op === "delete" && String(ev?.taskId ?? "") === taskId ? ev : undefined),
+        });
+        if (!delRes.ok) {
+          await interaction.editReply({
+            content: delRes.reason === "disconnected"
+              ? "Session is not connected."
+              : "Timed out waiting for task deletion.",
+            ...NO_MENTIONS,
+          }).catch(() => {});
+          return;
+        }
+        if (delRes.value?.ok !== true) {
+          await interaction.editReply({
+            content: clampDiscordContent(`❌ ${String(delRes.value?.error || `Task #${taskId} could not be deleted.`)}`),
+            ...NO_MENTIONS,
+          }).catch(() => {});
+          return;
+        }
+        const prevOpen = sessionOpenTasks.get(watched);
+        if (typeof prevOpen === "number" && prevOpen > 0) {
+          sessionOpenTasks.set(watched, prevOpen - 1);
+          scheduleHeaderRefresh(watched);
+        }
+        const subjectPart = task.subject ? ` — ${truncateLine(String(task.subject), 120)}` : "";
+        await interaction.editReply({
+          content: `🗑️ Deleted pending task **#${taskId}**${subjectPart}.`,
+          ...NO_MENTIONS,
+        }).catch((error: any) => log.warn("tasks delete reply failed", { error: String(error) }));
+        log.info("discord_task_deleted", { session: watched, taskId });
+        return;
+      }
+
+      // Default: list open tasks + interactive Complete buttons for open `[you]` tasks
       await interaction.deferReply({ ephemeral: true }).catch(() => {});
       const res = await router.requestSessionEvent({
         sessionId: watched,
@@ -2609,10 +3827,133 @@ export function setupDiscordBot(opts: {
         sessionOpenTasks.set(watched, openCount);
         scheduleHeaderRefresh(watched);
       }
+      const visibleTasks = extractTasksList(res.value);
       const formatted = formatTasksResponse(res.value, router.sessionName(watched));
+      const components = buildTaskControls(visibleTasks, {
+        ActionRowBuilder,
+        ButtonBuilder,
+        ButtonStyle,
+        StringSelectMenuBuilder,
+      });
+      const reply: any = await interaction.editReply({
+        content: formatted,
+        ...(components.length > 0 ? { components } : {}),
+        ...NO_MENTIONS,
+      }).catch((error: any) => {
+        log.warn("tasks reply failed", { error: String(error) });
+        return null;
+      });
+      if (components.length > 0) {
+        const ctx: TaskListContext = { sessionId: watched, tasks: visibleTasks };
+        rememberBounded(taskListContexts, `${interaction.user.id}:${watched}`, ctx);
+        if (reply?.id) rememberBounded(taskListContexts, String(reply.id), ctx);
+      }
+      log.info("tasks listed", { session: watched, userTaskButtons: components.length });
+      return;
+    }
+
+    if (name === "worktrees") {
+      const rawAction = String(
+        interaction.options?.getString?.("action") ||
+          interaction.options?.getSubcommand?.(false) ||
+          "list",
+      ).trim().toLowerCase();
+      if (!(WORKTREE_ACTION_VALUES as readonly string[]).includes(rawAction)) {
+        await acknowledge(interaction, `Invalid worktrees action \`${rawAction}\`. Choose one of: ${WORKTREE_ACTION_VALUES.join(", ")}.`);
+        return;
+      }
+      const cwd = String(session.cwd ?? "").trim();
+      if (!cwd) {
+        await acknowledge(interaction, "Session has no working directory.");
+        return;
+      }
+
+      if (rawAction === "prune") {
+        await interaction.deferReply({ ephemeral: true }).catch(() => {});
+        const res = await worktreeOps.prune(watched, cwd);
+        worktreeAutocompleteCache.delete(cwd);
+        const boundedMessage = truncateLine(res.message || "Worktree prune failed.", 1800);
+        if (res.ok) {
+          log.info("discord_worktrees_pruned", { session: watched });
+        } else {
+          log.warn("discord_worktrees_prune_failed", { session: watched, message: truncateLine(res.message, 200) });
+        }
+        await interaction.editReply({
+          content: clampDiscordContent(res.ok ? `✅ ${boundedMessage}` : `❌ ${boundedMessage}`),
+          ...NO_MENTIONS,
+        }).catch((error: any) => log.warn("worktrees prune reply failed", { error: String(error) }));
+        return;
+      }
+
+      if (rawAction === "remove") {
+        const rawTarget = String(interaction.options?.getString?.("target") || "").trim();
+        if (!rawTarget) {
+          await acknowledge(interaction, "Specify a worktree target to remove (e.g. `/worktrees action:remove target:<branch-or-path>`).");
+          return;
+        }
+        await interaction.deferReply({ ephemeral: true }).catch(() => {});
+        const payload = await worktreeOps.load(watched, cwd, { forceRefresh: true, includePrs: false });
+        if (payload.error) {
+          await interaction.editReply({ content: `❌ ${payload.error}`, ...NO_MENTIONS }).catch(() => {});
+          return;
+        }
+        const target = resolveWorktreeTarget(payload.worktrees, rawTarget);
+        if (!target) {
+          await interaction.editReply({
+            content: `Worktree \`${truncateLine(rawTarget, 80)}\` was not found in this repository.`,
+            ...NO_MENTIONS,
+          }).catch(() => {});
+          return;
+        }
+        if (!target.canRemove && !target.canForceRemove) {
+          await interaction.editReply({
+            content: `❌ Cannot remove worktree \`${target.relativePath}\`: ${target.removeBlockedReason || "blocked by safety guard"}.`,
+            ...NO_MENTIONS,
+          }).catch(() => {});
+          return;
+        }
+        const needsForce = !target.canRemove && target.canForceRemove === true;
+        const token = createWorktreeConfirmToken({
+          userId: interaction.user.id,
+          sessionId: watched,
+          cwd,
+          targetPath: target.path,
+          relativePath: target.relativePath,
+          branch: target.branch,
+          head: target.head,
+          force: needsForce,
+        });
+        const controls = buildWorktreeRemoveConfirmControls(
+          token,
+          { force: needsForce },
+          { ActionRowBuilder, ButtonBuilder, ButtonStyle, StringSelectMenuBuilder },
+        );
+        const branchLabel = target.branch ? `\`${target.branch}\`` : `detached \`${target.head.slice(0, 7)}\``;
+        const dirtyLine = (target.dirty?.total ?? 0) > 0
+          ? `\n⚠️ Dirty: ${target.dirtyText || `${target.dirty!.total} uncommitted change(s)`}`
+          : "";
+        const forceWarning = needsForce
+          ? "\n⚠️ Removing this worktree requires `git worktree remove --force` and will permanently discard uncommitted changes."
+          : "";
+        await interaction.editReply({
+          content: `Confirm removing worktree ${branchLabel} (\`${target.relativePath}\`)?${dirtyLine}${forceWarning}`,
+          components: controls,
+          ...NO_MENTIONS,
+        }).catch((error: any) => log.warn("worktrees remove confirm reply failed", { error: String(error) }));
+        log.info("discord_worktree_remove_confirm_shown", { session: watched, path: target.relativePath, force: needsForce });
+        return;
+      }
+
+      // Default: list worktrees
+      await interaction.deferReply({ ephemeral: true }).catch(() => {});
+      const payload = await worktreeOps.load(watched, cwd, { forceRefresh: true, includePrs: true });
+      if (!payload.error) {
+        rememberBounded(worktreeAutocompleteCache, cwd, { fetchedAt: Date.now(), worktrees: payload.worktrees });
+      }
+      const formatted = formatWorktreesResponse(payload, router.sessionName(watched));
       await interaction.editReply({ content: formatted, ...NO_MENTIONS }).catch((error: any) =>
-        log.warn("tasks reply failed", { error: String(error) }));
-      log.info("tasks listed", { session: watched });
+        log.warn("worktrees list reply failed", { error: String(error) }));
+      log.info("discord_worktrees_listed", { session: watched, count: payload.worktrees.length });
       return;
     }
 
@@ -2674,11 +4015,395 @@ export function setupDiscordBot(opts: {
       return;
     }
 
-    const passthrough = PASSTHROUGH[name];
-    if (passthrough) {
+    if (name === "mcp") {
+      const action = String(interaction.options?.getString?.("action") || "list").trim().toLowerCase();
+      if (!(MCP_ACTION_VALUES as readonly string[]).includes(action)) {
+        await acknowledge(interaction, `Invalid MCP action \`${action}\`. Choose one of: ${MCP_ACTION_VALUES.join(", ")}.`);
+        return;
+      }
+      const server = String(interaction.options?.getString?.("server") || "").trim();
+      if ((action === "login" || action === "logout") && !server) {
+        await acknowledge(interaction, `Please specify a server name: \`/mcp action:${action} server:<name>\`.`);
+        return;
+      }
       await interaction.deferReply({ ephemeral: true }).catch(() => {});
-      const body = await router.requestPassthrough(watched, passthrough);
-      await interaction.editReply({ content: body }).catch(() => {});
+      if (action === "list") {
+        const res = await router.requestSessionEvent({
+          sessionId: watched,
+          command: "mcp-list",
+          eventType: "mcp-list",
+          timeoutMs: 15_000,
+          requestIdPrefix: "discord-mcp-list",
+        });
+        if (!res.ok) {
+          await interaction.editReply({
+            content: res.reason === "disconnected" ? "Session is not connected." : "Timed out waiting for MCP server list.",
+            ...NO_MENTIONS,
+          }).catch(() => {});
+          return;
+        }
+        const servers: DiscordMcpServerRecord[] = Array.isArray(res.value?.servers) ? res.value.servers : [];
+        if (servers.length > 0) {
+          rememberBounded(mcpAutocompleteCache, watched, { fetchedAt: Date.now(), servers });
+        }
+        const buttons: any[] = [];
+        const seenBtn = new Set<string>();
+        for (const s of servers) {
+          if (buttons.length >= 4) break;
+          const sName = String(s?.name ?? s?.server ?? "").trim();
+          const status = String(s?.status ?? s?.state ?? "").trim();
+          if (!sName || seenBtn.has(sName) || /^disabled$/i.test(status) || /[\s:]/.test(sName)) continue;
+          const cid = `mcp-reconnect:${watched}:${sName}`;
+          if (cid.length > 100) continue;
+          seenBtn.add(sName);
+          buttons.push(
+            new ButtonBuilder()
+              .setCustomId(cid)
+              .setLabel(truncateLine(`Reconnect ${sName}`, 80))
+              .setStyle(ButtonStyle.Secondary),
+          );
+        }
+        if (servers.length > 0) {
+          const allCid = `mcp-reconnect:${watched}:all`;
+          if (allCid.length <= 100) {
+            buttons.push(
+              new ButtonBuilder()
+                .setCustomId(allCid)
+                .setLabel("Reconnect All")
+                .setStyle(ButtonStyle.Primary),
+            );
+          }
+        }
+        const components = buttons.length > 0 ? [new ActionRowBuilder().addComponents(...buttons)] : [];
+        await interaction.editReply({
+          content: formatMcpListResponse(res.value, router.sessionName(watched)),
+          components,
+          ...NO_MENTIONS,
+        }).catch((error: any) => log.warn("mcp list reply failed", { error: String(error) }));
+        log.info("mcp listed", { session: watched, count: servers.length });
+        return;
+      }
+
+      const cmdName = action === "reconnect" ? "mcp-reconnect" : action === "login" ? "mcp-login" : "mcp-logout";
+      const targetServer = action === "reconnect" ? (server || "all") : server;
+      const isAllReconnect = action === "reconnect" && targetServer.toLowerCase() === "all";
+      const timeoutMs = action === "login" ? 60_000 : isAllReconnect ? 95_000 : action === "reconnect" ? 35_000 : 15_000;
+      const res = await router.requestSessionEvent({
+        sessionId: watched,
+        command: cmdName,
+        payload: {
+          server: targetServer,
+          ...(action === "reconnect" ? { totalTimeoutMs: isAllReconnect ? 85_000 : 28_000 } : {}),
+        },
+        eventType: "mcp-op-result",
+        timeoutMs,
+        requestIdPrefix: `discord-mcp-${action}`,
+      });
+      const content = res.ok
+        ? formatMcpOpResponse(res.value, router.sessionName(watched))
+        : res.reason === "disconnected"
+          ? "Session is not connected."
+          : `Timed out waiting for MCP ${action}.`;
+      await interaction.editReply({ content, ...NO_MENTIONS }).catch((error: any) =>
+        log.warn("mcp op reply failed", { action, error: String(error) }));
+      log.info("mcp op handled", { session: watched, action, server: targetServer, ok: res.ok && res.value?.ok === true });
+      return;
+    }
+
+    if (name === "coms") {
+      const action = String(interaction.options?.getString?.("action") || "list").trim().toLowerCase();
+      if (!(COMS_ACTION_VALUES as readonly string[]).includes(action)) {
+        await acknowledge(interaction, `Invalid COMS action \`${action}\`. Choose one of: ${COMS_ACTION_VALUES.join(", ")}.`);
+        return;
+      }
+      const peer = String(interaction.options?.getString?.("peer") || "").trim();
+      const messageText = String(interaction.options?.getString?.("message") || "").trim();
+      const rawProject = String(interaction.options?.getString?.("project") || "").trim();
+      const isAllProjects = rawProject.toLowerCase() === "all";
+      const explicitProject = rawProject && !isAllProjects ? rawProject : undefined;
+
+      if (action === "send" && (!peer || !messageText)) {
+        await acknowledge(interaction, "Both `peer` and `message` are required: `/coms action:send peer:<name> message:<text>`.");
+        return;
+      }
+      if ((action === "kill" || action === "revive") && !peer) {
+        await acknowledge(interaction, `Please specify a target peer: \`/coms action:${action} peer:<name>\`.`);
+        return;
+      }
+
+      await interaction.deferReply({ ephemeral: true }).catch(() => {});
+      if (action === "list") {
+        const requestScope = isAllProjects || Boolean(explicitProject) ? "all" : "project";
+        const res = await router.requestSessionEvent({
+          sessionId: watched,
+          command: "coms-peers",
+          payload: { scope: requestScope },
+          eventType: "coms-peers",
+          timeoutMs: 10_000,
+          requestIdPrefix: "discord-coms-list",
+        });
+        if (!res.ok) {
+          await interaction.editReply({
+            content: res.reason === "disconnected" ? "Session is not connected." : "Timed out waiting for coms peers.",
+            ...NO_MENTIONS,
+          }).catch(() => {});
+          return;
+        }
+        const rawLivePeers: DiscordComsPeerRecord[] = Array.isArray(res.value?.peers) ? res.value.peers : [];
+        const rawStoppedPeers: DiscordComsPeerRecord[] = Array.isArray(res.value?.stoppedPeers) ? res.value.stoppedPeers : [];
+        const livePeers = explicitProject
+          ? rawLivePeers.filter((p) => p?.project === explicitProject)
+          : rawLivePeers;
+        const stoppedPeers = explicitProject
+          ? rawStoppedPeers.filter((p) => p?.project === explicitProject)
+          : rawStoppedPeers;
+        if (rawLivePeers.length > 0 || rawStoppedPeers.length > 0) {
+          rememberBounded(comsAutocompleteCache, watched, { fetchedAt: Date.now(), peers: rawLivePeers, stoppedPeers: rawStoppedPeers });
+        }
+        const displayPayload = explicitProject
+          ? { ...res.value, peers: livePeers, stoppedPeers, ownProject: explicitProject }
+          : res.value;
+        await interaction.editReply({
+          content: formatComsListResponse(displayPayload, router.sessionName(watched)),
+          ...NO_MENTIONS,
+        }).catch((error: any) => log.warn("coms list reply failed", { error: String(error) }));
+        log.info("coms listed", { session: watched, project: explicitProject ?? requestScope, live: livePeers.length, stopped: stoppedPeers.length });
+        return;
+      }
+
+      if (action === "queue") {
+        const res = await router.requestSessionEvent({
+          sessionId: watched,
+          command: "coms-queue",
+          eventType: "coms-queue",
+          timeoutMs: 10_000,
+          requestIdPrefix: "discord-coms-queue",
+        });
+        const content = res.ok
+          ? formatComsQueueResponse(res.value, router.sessionName(watched))
+          : res.reason === "disconnected"
+            ? "Session is not connected."
+            : "Timed out waiting for coms queue.";
+        await interaction.editReply({ content, ...NO_MENTIONS }).catch(() => {});
+        log.info("coms queue inspected", { session: watched, ok: res.ok });
+        return;
+      }
+
+      if (action === "send") {
+        const res = await router.requestSessionEvent({
+          sessionId: watched,
+          command: "coms-send",
+          payload: {
+            target: peer,
+            prompt: messageText,
+            ...(explicitProject ? { project: explicitProject } : {}),
+          },
+          eventType: "coms-send-result",
+          timeoutMs: 15_000,
+          requestIdPrefix: "discord-coms-send",
+        });
+        const content = !res.ok
+          ? (res.reason === "disconnected" ? "Session is not connected." : "Timed out waiting for coms send.")
+          : res.value?.ok
+            ? `✅ Sent message to **${res.value.target || peer}**${res.value.msg_id ? ` (\`${res.value.msg_id}\`)` : ""}.`
+            : `❌ Failed to send to **${peer}**: ${String(res.value?.error || "unknown error")}`;
+        await interaction.editReply({ content: truncateLine(content, DISCORD_TEXT_LIMIT), ...NO_MENTIONS }).catch(() => {});
+        log.info("coms send handled", { session: watched, peer, ok: res.ok && res.value?.ok === true });
+        return;
+      }
+
+      if (action === "kill") {
+        const res = await router.requestSessionEvent({
+          sessionId: watched,
+          command: "coms-kill",
+          payload: {
+            name: peer,
+            ...(explicitProject ? { project: explicitProject } : {}),
+            scope: isAllProjects ? "all" : "project",
+          },
+          eventType: "coms-kill-result",
+          timeoutMs: 15_000,
+          requestIdPrefix: "discord-coms-kill",
+        });
+        const content = !res.ok
+          ? (res.reason === "disconnected" ? "Session is not connected." : "Timed out waiting for coms kill.")
+          : res.value?.ok
+            ? `✅ ${String(res.value.message || `Stopped peer "${peer}".`)}`
+            : `❌ ${String(res.value?.message || `Failed to stop peer "${peer}".`)}`;
+        await interaction.editReply({ content: truncateLine(content, DISCORD_TEXT_LIMIT), ...NO_MENTIONS }).catch(() => {});
+        log.info("coms kill handled", { session: watched, peer, ok: res.ok && res.value?.ok === true });
+        return;
+      }
+
+      // action === "revive"
+      const res = await router.requestSessionEvent({
+        sessionId: watched,
+        command: "coms-revive",
+        payload: {
+          name: peer,
+          ...(explicitProject ? { project: explicitProject } : {}),
+          scope: isAllProjects ? "all" : "project",
+        },
+        eventType: "coms-revive-result",
+        timeoutMs: 20_000,
+        requestIdPrefix: "discord-coms-revive",
+      });
+      const content = !res.ok
+        ? (res.reason === "disconnected" ? "Session is not connected." : "Timed out waiting for coms revive.")
+        : res.value?.ok
+          ? `✅ ${String(res.value.message || `Reviving peer "${peer}".`)}`
+          : `❌ ${String(res.value?.message || `Failed to revive peer "${peer}".`)}`;
+      await interaction.editReply({ content: truncateLine(content, DISCORD_TEXT_LIMIT), ...NO_MENTIONS }).catch(() => {});
+      log.info("coms revive handled", { session: watched, peer, ok: res.ok && res.value?.ok === true });
+      return;
+    }
+
+    if (name === "memory") {
+      const action = String(interaction.options?.getString?.("action") || "status").trim().toLowerCase();
+      if (!(MEMORY_ACTION_VALUES as readonly string[]).includes(action)) {
+        await acknowledge(interaction, `Invalid memory action \`${action}\`. Choose one of: ${MEMORY_ACTION_VALUES.join(", ")}.`);
+        return;
+      }
+      const query = String(interaction.options?.getString?.("query") || "").trim();
+      const text = String(interaction.options?.getString?.("text") || "").trim();
+      const category = String(interaction.options?.getString?.("category") || "").trim().toLowerCase();
+      const dreamAction = String(interaction.options?.getString?.("dream_action") || "status").trim().toLowerCase();
+
+      if (category && !(MEMORY_CATEGORY_VALUES as readonly string[]).includes(category)) {
+        await acknowledge(interaction, `Invalid category \`${category}\`. Choose one of: ${MEMORY_CATEGORY_VALUES.join(", ")}.`);
+        return;
+      }
+      if (action === "search" && !(query || text)) {
+        await acknowledge(interaction, "Please provide a search query: `/memory action:search query:<text>`.");
+        return;
+      }
+      if (action === "add" && !(text || query)) {
+        await acknowledge(interaction, "Please provide memory text: `/memory action:add text:<entry> [category:<cat>]`.");
+        return;
+      }
+      if (action === "forget" && !(query || text)) {
+        await acknowledge(interaction, "Please provide a query or entry ID: `/memory action:forget query:<text-or-id>`.");
+        return;
+      }
+      if (action === "dream" && !(MEMORY_DREAM_ACTION_VALUES as readonly string[]).includes(dreamAction)) {
+        await acknowledge(interaction, `Invalid dream action \`${dreamAction}\`. Choose \`status\` or \`run\`.`);
+        return;
+      }
+
+      await interaction.deferReply({ ephemeral: true }).catch(() => {});
+      const sessionName = router.sessionName(watched);
+
+      if (action === "status") {
+        const res = await router.requestSessionEvent({
+          sessionId: watched,
+          command: "memory-status",
+          eventType: "memory-status",
+          timeoutMs: 10_000,
+          requestIdPrefix: "discord-mem-status",
+        });
+        const content = res.ok
+          ? formatMemoryStatusResponse(res.value, sessionName)
+          : res.reason === "disconnected"
+            ? "Session is not connected."
+            : "Timed out waiting for memory status.";
+        await interaction.editReply({ content, ...NO_MENTIONS }).catch(() => {});
+        log.info("memory status handled", { session: watched, ok: res.ok });
+        return;
+      }
+
+      if (action === "search") {
+        const res = await router.requestSessionEvent({
+          sessionId: watched,
+          command: "memory-search",
+          payload: { query: query || text, ...(category ? { category } : {}) },
+          eventType: "memory-search-result",
+          timeoutMs: 15_000,
+          requestIdPrefix: "discord-mem-search",
+        });
+        const content = res.ok
+          ? formatMemorySearchResponse(res.value, sessionName)
+          : res.reason === "disconnected"
+            ? "Session is not connected."
+            : "Timed out waiting for memory search.";
+        await interaction.editReply({ content, ...NO_MENTIONS }).catch(() => {});
+        log.info("memory search handled", { session: watched, ok: res.ok });
+        return;
+      }
+
+      if (action === "add") {
+        const res = await router.requestSessionEvent({
+          sessionId: watched,
+          command: "memory-add",
+          payload: { text: text || query, ...(category ? { category } : {}) },
+          eventType: "memory-add-result",
+          timeoutMs: 15_000,
+          requestIdPrefix: "discord-mem-add",
+        });
+        const content = res.ok
+          ? formatMemoryAddResponse(res.value, sessionName)
+          : res.reason === "disconnected"
+            ? "Session is not connected."
+            : "Timed out waiting for memory add.";
+        await interaction.editReply({ content, ...NO_MENTIONS }).catch(() => {});
+        log.info("memory add handled", { session: watched, ok: res.ok && res.value?.ok === true });
+        return;
+      }
+
+      if (action === "forget") {
+        const res = await router.requestSessionEvent({
+          sessionId: watched,
+          command: "memory-forget",
+          payload: { query: query || text, ...(category ? { category } : {}) },
+          eventType: "memory-forget-result",
+          timeoutMs: 10_000,
+          requestIdPrefix: "discord-mem-forget",
+        });
+        const content = res.ok
+          ? formatMemoryForgetResponse(res.value, sessionName)
+          : res.reason === "disconnected"
+            ? "Session is not connected."
+            : "Timed out waiting for memory forget.";
+        await interaction.editReply({ content, ...NO_MENTIONS }).catch(() => {});
+        log.info("memory forget handled", { session: watched, ok: res.ok && res.value?.ok === true });
+        return;
+      }
+
+      // action === "dream"
+      const res = await router.requestSessionEvent({
+        sessionId: watched,
+        command: "memory-dream",
+        payload: { action: dreamAction },
+        eventType: "memory-dream-result",
+        timeoutMs: 15_000,
+        requestIdPrefix: "discord-mem-dream",
+      });
+      const content = res.ok
+        ? formatMemoryDreamResponse(res.value, sessionName)
+        : res.reason === "disconnected"
+          ? "Session is not connected."
+          : "Timed out waiting for memory dream.";
+      await interaction.editReply({ content, ...NO_MENTIONS }).catch(() => {});
+      log.info("memory dream handled", { session: watched, dreamAction, ok: res.ok && res.value?.ok === true });
+      return;
+    }
+
+    if (name === "settings") {
+      // Strictly read-only: never mutates settings from Discord and masks secrets via buildSettingBreakdown.
+      const keyFilter = String(interaction.options?.getString?.("key") || "").trim();
+      const categoryFilter = String(interaction.options?.getString?.("category") || "").trim();
+      const cwd = typeof session?.cwd === "string" && session.cwd.trim() ? session.cwd : process.cwd();
+      const content = formatSettingsResponse(cwd, {
+        key: keyFilter || undefined,
+        category: categoryFilter || undefined,
+        sessionName: router.sessionName(watched),
+      });
+      await interaction.reply({ content, ephemeral: true, ...NO_MENTIONS }).catch((error: any) =>
+        log.warn("settings reply failed", { error: String(error) }));
+      log.info("settings viewed from discord", {
+        session: watched,
+        key: keyFilter || null,
+        category: categoryFilter || null,
+      });
       return;
     }
   });

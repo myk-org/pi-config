@@ -13,7 +13,7 @@ interface Props {
   notify: (msg: string, level?: string) => void;
 }
 
-/** #968 F / #1481 — MCP server management: list, login, logout with untruncated output and Copy buttons. */
+/** #968 F / #1481 / #1843 — MCP server management: list, live reconnect, login, logout with untruncated output and Copy buttons. */
 export function McpPanel({ sendCmd, onMessage, notify }: Props) {
   const [servers, setServers] = useState<McpServerInfo[] | null>(null);
   const [raw, setRaw] = useState<string | null>(null);
@@ -68,19 +68,38 @@ export function McpPanel({ sendCmd, onMessage, notify }: Props) {
     return "";
   };
 
+  const reconnectAll = () => {
+    if (busy !== null || !servers?.length) return;
+    setBusy("reconnect:all");
+    log.debug("mcp_reconnect_all");
+    sendCmd("mcp-reconnect", { server: "all" });
+  };
+
   return (
     <div className="p-3 space-y-2 min-w-0">
-      <div className="flex items-center justify-between gap-2">
+      <div className="flex items-center justify-between gap-2 flex-wrap">
         <span className="text-xs font-semibold text-foreground">MCP Servers</span>
-        <button
-          type="button"
-          className="inline-flex items-center gap-1 px-2 py-0.5 text-[10px] rounded border border-border bg-muted/40 text-muted-foreground hover:text-foreground hover:bg-muted"
-          onClick={refresh}
-          title="Refresh MCP servers"
-        >
-          <RefreshCw className={cn("h-2.5 w-2.5", refreshing && "animate-spin")} />
-          <span>Refresh</span>
-        </button>
+        <div className="flex items-center gap-1">
+          <button
+            type="button"
+            className="inline-flex items-center gap-1 px-2 py-0.5 text-[10px] rounded border border-border bg-accent/40 text-foreground hover:bg-accent disabled:opacity-50"
+            disabled={busy !== null || !servers || servers.length === 0}
+            onClick={reconnectAll}
+            title="Reconnect all enabled MCP servers in the live Pi session"
+          >
+            <RefreshCw className={cn("h-2.5 w-2.5", busy === "reconnect:all" && "animate-spin")} />
+            <span>{busy === "reconnect:all" ? "Reconnecting…" : "Reconnect All"}</span>
+          </button>
+          <button
+            type="button"
+            className="inline-flex items-center gap-1 px-2 py-0.5 text-[10px] rounded border border-border bg-muted/40 text-muted-foreground hover:text-foreground hover:bg-muted"
+            onClick={refresh}
+            title="Refresh MCP servers"
+          >
+            <RefreshCw className={cn("h-2.5 w-2.5", refreshing && "animate-spin")} />
+            <span>Refresh</span>
+          </button>
+        </div>
       </div>
 
       {error && (
@@ -151,7 +170,20 @@ export function McpPanel({ sendCmd, onMessage, notify }: Props) {
                   )}
                 </div>
               )}
-              <div className="flex gap-1 mt-1.5 justify-end">
+              <div className="flex gap-1 mt-1.5 justify-end flex-wrap">
+                <button
+                  type="button"
+                  className="px-1.5 py-0.5 text-[10px] rounded bg-primary/20 text-primary hover:bg-primary/30 disabled:opacity-50"
+                  disabled={busy !== null}
+                  onClick={() => {
+                    setBusy(`reconnect:${name}`);
+                    log.debug("mcp_reconnect_server", { server: name });
+                    sendCmd("mcp-reconnect", { server: name });
+                  }}
+                  title={`Reconnect ${name} in the live Pi session`}
+                >
+                  {busy === `reconnect:${name}` ? "Reconnecting…" : "Reconnect"}
+                </button>
                 <button
                   type="button"
                   className="px-1.5 py-0.5 text-[10px] rounded bg-accent/50 hover:bg-accent disabled:opacity-50"
@@ -240,7 +272,7 @@ export function McpPanel({ sendCmd, onMessage, notify }: Props) {
       )}
 
       <div className="text-[10px] text-muted-foreground">
-        Login opens the OAuth flow on the machine running pi. List/state via <code>pi mcp list</code>.
+        Reconnect forwards to the live Pi session&apos;s <code>/mcp reconnect</code>. Login/Logout run <code>pi mcp</code> OAuth commands on the host.
       </div>
     </div>
   );
