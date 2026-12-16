@@ -1111,7 +1111,7 @@ describe("pidash loopback /api/* surface", () => {
     assert.equal(live.askDelayMinutes, 1);
   });
 
-  it("exposes settings command on /api/discord from DISCORD_SLASH_COMMAND_NAMES", async () => {
+  it("exposes worktrees, usage, settings, mcp, coms, memory commands on /api/discord from DISCORD_SLASH_COMMAND_NAMES", async () => {
     const emptyHome = path.join(tmpRoot, "live-discord-commands-home");
     fs.mkdirSync(emptyHome, { recursive: true });
     const liveRouter = createPidashApiRouter(
@@ -1141,6 +1141,8 @@ describe("pidash loopback /api/* surface", () => {
       }),
     );
     const live = (await invokeRouter(liveRouter, { urlPath: "/api/discord" })).response.json();
+    assert.ok(live.commands.includes("worktrees"));
+    assert.ok(live.commands.includes("usage"));
     assert.ok(live.commands.includes("settings"));
     assert.ok(live.commands.includes("mcp"));
     assert.ok(live.commands.includes("coms"));

@@ -579,7 +579,7 @@ export interface SessionRequestOptions<T = any> {
   sessionId: string;
   command: string;
   eventType: string;
-  /** Additional fields merged into the outbound `pidash-command` payload. */
+  /** Optional extra command payload fields merged before `command` and `requestId`. */
   payload?: Record<string, unknown>;
   timeoutMs?: number;
   requestIdPrefix?: string;

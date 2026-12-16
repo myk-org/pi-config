@@ -559,36 +559,42 @@ export default function (pi: ExtensionAPI) {
 	}
 	function handleTaskOp(data: any): void {
 		const op = data?.op;
-		let completeResultEmitted = false;
-		const emitCompleteResult = (ok: boolean, error?: string) => {
-			if (completeResultEmitted) return;
-			completeResultEmitted = true;
+		let opResultEmitted = false;
+		const emitOpResult = (opName: "create" | "complete" | "delete", ok: boolean, error?: string, taskIdOverride?: string) => {
+			if (opResultEmitted) return;
+			opResultEmitted = true;
+			const resolvedTaskId = taskIdOverride ?? data?.taskId;
 			try {
 				pi.events.emit("pidash:task-op-result", {
 					requestId: typeof data?.requestId === "string" ? data.requestId : undefined,
-					op: "complete",
-					taskId: data?.taskId,
+					op: opName,
+					taskId: resolvedTaskId,
 					ok,
-					...(ok ? {} : { error: error || "Task could not be completed (already completed or missing)." }),
+					...(ok ? {} : { error: error || `Task operation "${opName}" failed.` }),
 				});
 			} catch (e: any) {
-				log.warn("pidash_task_op_result_emit_failed", { taskId: data?.taskId, error: e?.message });
+				log.warn("pidash_task_op_result_emit_failed", { op: opName, taskId: resolvedTaskId, error: e?.message });
 			}
 		};
 		try {
 			switch (op) {
 				case "create": {
-					if (!data.subject) return;
+					const subject = typeof data.subject === "string" ? data.subject.trim() : "";
+					if (!subject) {
+						emitOpResult("create", false, "Task subject is required.");
+						return;
+					}
 					const assignee = data.assignee === "user" ? "user" : "llm";
-					store.create(
-						data.subject,
-						data.description || "",
+					const created = store.create(
+						subject,
+						typeof data.description === "string" ? data.description : "",
 						{ type: "local", origin: "user", session: "", project: process.cwd() },
 						undefined,
 						undefined,
 						assignee,
 					);
-					log.info("pidash_task_created", { subject: data.subject, assignee });
+					log.info("pidash_task_created", { subject, assignee, taskId: created?.id });
+					emitOpResult("create", true, undefined, created?.id);
 					break;
 				}
 				case "start":
@@ -596,7 +602,7 @@ export default function (pi: ExtensionAPI) {
 					break;
 				case "complete": {
 					if (!data.taskId) {
-						emitCompleteResult(false, "Task ID is required.");
+						emitOpResult("complete", false, "Task ID is required.");
 						break;
 					}
 					const rawNote = typeof data.completionNote === "string"
@@ -608,12 +614,36 @@ export default function (pi: ExtensionAPI) {
 					});
 					if (ok) widget.setActiveTask(data.taskId, false);
 					log.debug("pidash_task_complete", { taskId: data.taskId, ok, hasNote: rawNote.length > 0 });
-					emitCompleteResult(ok);
+					emitOpResult("complete", ok, ok ? undefined : "Task could not be completed (already completed or missing).");
 					break;
 				}
-				case "delete":
-					if (data.taskId) { store.update(data.taskId, { status: "deleted" }); widget.setActiveTask(data.taskId, false); }
+				case "delete": {
+					if (!data.taskId) {
+						emitOpResult("delete", false, "Task ID is required.");
+						break;
+					}
+					const expectedStatus = typeof data.expectedStatus === "string" && data.expectedStatus.trim()
+						? data.expectedStatus.trim()
+						: null;
+					const existing = store.get(data.taskId);
+					if (!existing) {
+						emitOpResult("delete", false, `Task #${data.taskId} was not found.`);
+						break;
+					}
+					if (expectedStatus && existing.status !== expectedStatus) {
+						emitOpResult(
+							"delete",
+							false,
+							`Only ${expectedStatus} tasks can be deleted (task #${data.taskId} is ${existing.status}).`,
+						);
+						break;
+					}
+					const updated = store.update(data.taskId, { status: "deleted" });
+					const deletedOk = Boolean(updated?.changedFields?.includes("deleted"));
+					if (deletedOk) widget.setActiveTask(data.taskId, false);
+					emitOpResult("delete", deletedOk, deletedOk ? undefined : `Task #${data.taskId} could not be deleted.`);
 					break;
+				}
 				case "clear-completed":
 					store.clearCompleted();
 					if (taskScope === "session") store.deleteFileIfEmpty();
@@ -631,8 +661,8 @@ export default function (pi: ExtensionAPI) {
 			log.info("pidash_task_op", { op, taskId: data.taskId });
 		} catch (e: any) {
 			log.warn("pidash_task_op_failed", { op, error: e?.message });
-			if (op === "complete" && data?.taskId) {
-				emitCompleteResult(false, e?.message || "Task completion failed.");
+			if (op === "create" || op === "complete" || op === "delete") {
+				emitOpResult(op, false, e?.message || `Task ${op} failed.`);
 			}
 		}
 	}

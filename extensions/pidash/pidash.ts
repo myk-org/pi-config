@@ -2137,6 +2137,7 @@ export function registerPidash(
           const payload = await loadWorktreesPayload(cwd, {
             forceRefresh: parsed.forceRefresh !== false,
             forceRefreshPrs: parsed.forceRefreshPrs === true,
+            includePrs: parsed.includePrs !== false,
           });
           if (client.shuttingDown || !client.connected || startEpoch !== sessionEpoch) return;
           client.send({

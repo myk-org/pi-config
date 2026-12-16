@@ -40,7 +40,7 @@ import {
   type PidashBridgeIdentity,
 } from "./pidash-session-state.ts";
 import { setupDiscordBot, type DiscordBotHandle } from "./pidash-discord.ts";
-import { createPidashApiRouter } from "./pidash-api.ts";
+import { collectUsage, createPidashApiRouter } from "./pidash-api.ts";
 import { loadMergedDiscordEnv } from "../extensions/pidash/discord-config.ts";
 import { resolveVoiceSttConfig } from "../extensions/pidash/discord-voice.ts";
 import { createVoiceSessionTokenStore, createVoiceTranscribeRouter } from "../extensions/pidash/voice-route.ts";
@@ -358,6 +358,8 @@ function handlePiMessage(ws: any, parsed: any, getPiClient: () => any, setPiClie
     if (
       piClient.session.subagentChild !== true &&
       (parsed.type === "models-list" ||
+        parsed.type === "worktrees-list" ||
+        parsed.type === "worktrees-op-result" ||
         parsed.type === "snapshot-op-result" ||
         parsed.type === "new-session-result")
     ) {
@@ -544,7 +546,7 @@ const voiceTokenStore = createVoiceSessionTokenStore({
   getBind: () => listenAddress,
 });
 
-const pidashApiRouter = createPidashApiRouter({
+const pidashApiDeps = {
   getPort: () => port,
   getBind: () => listenAddress,
   getPiClients: () => piClients,
@@ -553,7 +555,9 @@ const pidashApiRouter = createPidashApiRouter({
   getSyncAgents: () => Array.from(sessionSyncAgentsMap.values()).flat(),
   getStartupError: () => getStartupError(),
   getDiscordStatus: (cwd?: string | null) => discordBotHandle?.getStatus(cwd) ?? null,
-});
+};
+
+const pidashApiRouter = createPidashApiRouter(pidashApiDeps);
 
 const voiceTranscribeRouter = createVoiceTranscribeRouter({
   getPort: () => port,
@@ -801,5 +805,6 @@ start(() => {
     getActiveSessions,
     log,
     bind: listenAddress,
+    getUsage: ({ period }) => collectUsage(pidashApiDeps, period),
   });
 });
