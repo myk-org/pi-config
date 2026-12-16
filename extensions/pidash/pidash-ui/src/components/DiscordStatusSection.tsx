@@ -26,7 +26,7 @@ export interface DiscordMappedSubagent {
 
 export interface DiscordStatusData {
   enabled: boolean;
-  mode: "disabled" | "dm" | "guild";
+  mode: "disabled" | "guild";
   guildId: string | null;
   activeCategoryId: string | null;
   archiveCategoryId: string | null;
@@ -68,7 +68,7 @@ export function DiscordStatusSection() {
       }
       setStatus({
         enabled: raw.enabled,
-        mode: raw.mode === "guild" || raw.mode === "dm" ? raw.mode : "disabled",
+        mode: raw.mode === "guild" ? "guild" : "disabled",
         guildId: typeof raw.guildId === "string" ? raw.guildId : null,
         activeCategoryId: typeof raw.activeCategoryId === "string" ? raw.activeCategoryId : null,
         archiveCategoryId: typeof raw.archiveCategoryId === "string" ? raw.archiveCategoryId : null,
@@ -102,9 +102,7 @@ export function DiscordStatusSection() {
     ? "…"
     : !status.enabled
       ? "off"
-      : status.mode === "guild"
-        ? `guild (${activeCount}/${totalMapped})`
-        : "dm";
+      : `guild (${activeCount}/${totalMapped})`;
 
   return (
     <div className="border-t border-border mt-1" data-section="discord-status">
@@ -168,7 +166,8 @@ export function DiscordStatusSection() {
 
           {status && !status.enabled && (
             <div className="text-[10px] text-muted-foreground break-words">
-              Discord bot is disabled. Configure <code className="font-mono">DISCORD_BOT_TOKEN</code> and{" "}
+              Discord bot is disabled. Configure <code className="font-mono">DISCORD_BOT_TOKEN</code>,{" "}
+              <code className="font-mono">DISCORD_GUILD_ID</code>, and{" "}
               <code className="font-mono">DISCORD_ALLOWED_USERS</code> in <code className="font-mono">~/.pi/discord.env</code>.
             </div>
           )}
@@ -182,7 +181,7 @@ export function DiscordStatusSection() {
                 </div>
                 <div>
                   <span className="text-muted-foreground">Guild ID: </span>
-                  <span className="font-mono text-foreground">{status.guildId ?? "none (DM / forum mode)"}</span>
+                  <span className="font-mono text-foreground">{status.guildId ?? "none"}</span>
                 </div>
                 <div>
                   <span className="text-muted-foreground">Active Category ID: </span>

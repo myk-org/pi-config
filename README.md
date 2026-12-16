@@ -76,7 +76,7 @@ Single extension that provides:
 | **Slash commands** | `/pr-review`, `/issue-review`, `/release`, `/review-local`, `/review-status`, `/forget-approvals`, `/query-db`, `/async`, `/cron`, `/tasks`, `/worktree`, `/adopt-skill`, `/status`, `/qa`, `/undo`, `/redo`, `/remember`, `/coms`, `/pi-config-settings` |
 | **GitHub autocomplete** | Type `#` in the editor to get issue/PR suggestions from the current repo — lazy-loaded, 5min cache |
 | **Command arg completions** | Tab-complete arguments for slash commands — branches for `/review-local`, PR numbers for `/pr-review`, and more |
-| **Discord bot** | Control pi sessions from Discord DMs, threads, forum board, or dedicated server channel-per-session mode (`DISCORD_GUILD_ID`) with automatic private channels, direct routing, `/cleanup`, PiDash `/api/discord`, and collapsible UI status |
+| **Discord bot** | Control pi sessions from a dedicated Discord server (`DISCORD_GUILD_ID` required) with automatic private per-session channels, `#ask-user` prompt mirroring, lazy Work Threads, nested subagent threads, `/cleanup`, PiDash `/api/discord`, and collapsible UI status |
 
 ### Agents (32)
 
@@ -877,19 +877,19 @@ deduped.
 
 ## Discord Bot
 
-Control your pi sessions from your phone via Discord DMs.
+Control your pi sessions from your phone or desktop in a dedicated private Discord server (`DISCORD_GUILD_ID` required).
 
 ### Setup
 
-1. **Create a Discord bot:**
+1. **Create a dedicated Discord server & bot:**
+   - Create a private Discord server and copy its Server ID (Developer Mode ON → right-click server → Copy Server ID)
    - Go to [Discord Developer Portal](https://discord.com/developers/applications)
    - Click "New Application" → name it (e.g., "pi-agent")
-   - Go to "Bot" section → click "Reset Token" → copy the token
-   - Enable "Message Content Intent" under "Privileged Gateway Intents"
-   - Go to "OAuth2 > URL Generator" → select scope `bot` → select permissions:
-     `Send Messages`, `Read Message History`, `Add Reactions`, `View Channels`,
-     and for per-session threads: `Create Public Threads`, `Send Messages in Threads`
-   - Open the generated URL → add bot to your server
+   - Go to "Bot" section → toggle **Public Bot** OFF, enable **Message Content Intent** under Privileged Gateway Intents, click "Reset Token" → copy the token
+   - Go to "OAuth2 > URL Generator" → select scopes `bot` and `applications.commands` → select permissions:
+     `Manage Channels`, `View Channels`, `Send Messages`, `Send Messages in Threads`, `Read Message History`,
+     `Add Reactions`, `Embed Links`, `Attach Files`, `Create Public Threads`, `Manage Threads`, and (optional) `Manage Roles`
+   - Open the generated URL → add bot to your dedicated server
 
 2. **Configure:**
 
@@ -898,14 +898,12 @@ Control your pi sessions from your phone via Discord DMs.
    cat > ~/.pi/discord.env << EOF
    DISCORD_BOT_TOKEN=your-token-here
    DISCORD_ALLOWED_USERS=your-discord-user-id
+   DISCORD_GUILD_ID=your-discord-server-id
    # Optional: open access without an allowlist (off by default)
    # DISCORD_ALLOW_ALL=true
    # Optional: how long a pending agent question waits (default 10m, min 30s)
    # DISCORD_PROMPT_TTL_MS=600000
-   # Optional: forum channel id for /board (one post per session)
-   # DISCORD_FORUM_CHANNEL_ID=
-   # Optional: dedicated server mode (automatic text channel per top-level session + #ask-user)
-   # DISCORD_GUILD_ID=
+   # Optional overrides (auto-created as per-project categories, "Pi Archive", and "#ask-user" when unset)
    # DISCORD_CATEGORY_ID=
    # DISCORD_ARCHIVE_CATEGORY_ID=
    # DISCORD_ASK_CHANNEL_ID=
@@ -915,9 +913,9 @@ Control your pi sessions from your phone via Discord DMs.
 
    Find your Discord user ID: Settings > Advanced > Developer Mode ON, then right-click yourself > Copy User ID.
 
-   > The bot refuses to start without `DISCORD_ALLOWED_USERS` — a token alone must
-   > not mean "anyone who DMs the bot drives your agent". Set
-   > `DISCORD_ALLOW_ALL=true` only if you really want open access.
+   > The bot fails closed: it refuses to start without `DISCORD_BOT_TOKEN`,
+   > `DISCORD_GUILD_ID`, and `DISCORD_ALLOWED_USERS` (unless you explicitly set
+   > `DISCORD_ALLOW_ALL=true`).
 
 3. **Restart pidash:**
    The Discord bot runs inside the pidash server daemon. Restart it to pick up the config:
@@ -932,45 +930,40 @@ Control your pi sessions from your phone via Discord DMs.
 | --- | --- |
 | `/sessions` | Paginated, ephemeral list with watch buttons |
 | `/watch session:<n>` | Watch a session by name (autocomplete) |
-| `/status` | Watched session: model, branch, state, cwd |
+| `/status` | Current session: model, branch, state, cwd |
 | `/stop` | Interrupt the running turn |
-| `/compact` | Compact the watched session's context |
+| `/compact` | Compact the session's context |
 | `/model [value]` | Show or switch the model |
 | `/thinking [value]` | Show or set the thinking level |
-| `/tasks` `/coms` `/memory` `/mcp` `/diff` | Inspect the watched session |
+| `/tasks` `/coms` `/memory` `/mcp` `/diff` | Inspect the session |
 | `/file path:<rel>` | Send a file from the session cwd (8MB max) |
-| `/notify on\|off` | DM when a turn finishes in an unwatched session |
-| `/cleanup` | Delete archived session channels in dedicated server mode (`DISCORD_GUILD_ID`) |
-| Any text (DM/thread/session channel) | Send as a prompt to the session |
+| `/cleanup` | Delete archived session channels in the configured server |
+| Any text (session channel or owned thread) | Send as a prompt to the session |
 | `/cancel` | Dismiss a pending agent question |
 
-Agent questions arrive with **Approve/Deny** buttons or a dropdown; you can also
-reply `yes`/`no`, an option number, or the option text. In a server, watching a
-session opens a **thread** for it (DMs are used as a fallback).
-Channel and thread identity are resolved before newest-active fallback (excluding
-sessions claimed by other Discord users). Explicit threads and channels whose target
-session died never fall back. Menu prompts and ordinary active-fallback prompts
-establish reply subscriptions without changing the watch; private subscriptions
-survive restarts. `/file` returns a private interaction attachment. Guild answers and
-`/cancel` never cross into an active-fallback session and refuse ambiguous channel
-questions; DMs dismiss the newest question.
+Every top-level session gets its own private text channel grouped under a
+collapsible per-project category, with tool calls tucked into lazy per-turn
+Work Threads and live subagents in nested read-only Public Threads. Agent
+questions arrive in both the session channel and `#ask-user` with
+**Approve/Deny** buttons, a dropdown, or an **Answer** modal; answering in
+either channel or in the TUI disables controls on both copies. Messages and
+interactions outside the configured server (including DMs) are ignored/rejected.
 
-The bot fails closed: without `DISCORD_ALLOWED_USERS` it refuses to start unless
-you set `DISCORD_ALLOW_ALL=true`. Commands, reaction shortcuts (⏹ 🔁 🗑), the
-forum session board and every environment variable are documented in
-[docs/discord-bot.md](docs/discord-bot.md)
-for the full surface.
+The bot fails closed without `DISCORD_BOT_TOKEN`, `DISCORD_GUILD_ID`, and
+`DISCORD_ALLOWED_USERS` (unless `DISCORD_ALLOW_ALL=true`). Commands, reaction
+shortcuts (⏹ 🔁 🗑), and every environment variable are documented in
+[docs/discord-bot.md](docs/discord-bot.md).
 
 ### How It Works
 
 The Discord bot runs inside the pidash server daemon (no separate process):
 
 ```text
-Discord app (phone) ↔ Discord cloud ↔ pidash server (localhost) ↔ pi sessions
+Discord app (phone/desktop) ↔ Discord cloud ↔ pidash server (localhost) ↔ pi sessions
 ```
 
 No ports to open — the bot connects outbound to Discord’s API.
-The bot starts automatically with pidash when `DISCORD_BOT_TOKEN` is configured.
+The bot starts automatically with pidash when `DISCORD_BOT_TOKEN`, `DISCORD_GUILD_ID`, and `DISCORD_ALLOWED_USERS` are configured.
 
 ## Development
 

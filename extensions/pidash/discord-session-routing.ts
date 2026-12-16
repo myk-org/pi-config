@@ -57,40 +57,32 @@ export interface DiscordRuntimeUserState extends DiscordUserState, ChatRuntimeSt
 export type PromptTargetPlan =
   | { action: "existing"; channelId: string }
   | { action: "create-thread"; parentChannelId: string }
-  | { action: "use-dm"; channelId: string }
   | { action: "use-channel"; channelId: string }
   | { action: "nowhere" };
 
 export interface PromptTargetInput {
   /** A target the user already has for this session (watched it before, or it asked before). */
   existingChannelId: string | null;
-  /** A GUILD text channel that can hold a thread. Never a DM, never another session's thread. */
+  /** A GUILD text channel that can hold a thread. Never another session's thread. */
   threadParentChannelId: string | null;
-  /** The user's DM channel, if one is known. */
-  dmChannelId: string | null;
-  /** A plain channel that accepts messages but no threads. */
+  /** A plain guild channel that accepts messages when thread creation fails. */
   plainChannelId: string | null;
 }
 
-/** The first route that can work: reuse, then a thread, then the DM, then a plain channel. */
+/** The first route that can work: reuse, then a thread, then a plain guild channel. */
 export function planPromptTarget(input: PromptTargetInput): PromptTargetPlan {
   if (input.existingChannelId) return { action: "existing", channelId: input.existingChannelId };
   if (input.threadParentChannelId) return { action: "create-thread", parentChannelId: input.threadParentChannelId };
   return fallbackPromptTarget(input, "thread");
 }
 
-/** The next route after `failed` — thread → dm → channel → nowhere. Thread creation failing must
- *  not drop the question when the user has a DM or a channel. */
+/** The next route after `failed` — thread → channel → nowhere. Thread creation failing must
+ *  not drop the question when the guild channel can carry it. */
 export function fallbackPromptTarget(
   input: PromptTargetInput,
-  failed: "thread" | "dm" | "channel",
+  failed: "thread" | "channel",
 ): PromptTargetPlan {
   if (failed === "thread") {
-    if (input.dmChannelId) return { action: "use-dm", channelId: input.dmChannelId };
-    if (input.plainChannelId) return { action: "use-channel", channelId: input.plainChannelId };
-    return { action: "nowhere" };
-  }
-  if (failed === "dm") {
     if (input.plainChannelId) return { action: "use-channel", channelId: input.plainChannelId };
     return { action: "nowhere" };
   }
@@ -156,7 +148,7 @@ export function promptById<T extends { id: string; sessionId: string }>(
 export interface ResolvedPromptTarget {
   target: { channelId: string; threadId: string | null } | null;
   /** The route that worked, or "nowhere" — logged so a dropped question is explainable. */
-  used: "existing" | "thread" | "dm" | "channel" | "nowhere";
+  used: "existing" | "thread" | "channel" | "nowhere";
   /** Failure of the first route, when a fallback had to be taken. */
   firstFailure: string | null;
 }
@@ -184,9 +176,6 @@ export async function resolvePromptTarget(
         plan = fallbackPromptTarget(input, "thread");
         continue;
       }
-    }
-    if (plan.action === "use-dm") {
-      return { target: { channelId: plan.channelId, threadId: null }, used: "dm", firstFailure };
     }
     if (plan.action === "use-channel") {
       return { target: { channelId: plan.channelId, threadId: null }, used: "channel", firstFailure };
@@ -219,7 +208,6 @@ export interface PromptTargetState {
   promptOnlyTargets?: Record<string, true>;
   /** Only the KEYS matter here: a session with a pending prompt keeps its thread. */
   pendingPrompts?: Record<string, unknown>;
-  dmChannelId?: string | null;
   responseChannelId?: string | null;
   /** The session the user watches: its thread must never be evicted by background questions. */
   watchedSessionId?: string | null;
@@ -257,20 +245,10 @@ export async function ensurePromptTarget(
     }
 
     const parentId = await threadParent(state, deps);
-    // A user recorded before `dmChannelId` existed still has a usable DM: the stored response
-    // channel is one when Discord reports no guild for it.
-    let dmChannelId = state.dmChannelId ?? null;
-    if (!dmChannelId && state.responseChannelId) {
-      try {
-        const channel = await deps.fetchChannel(state.responseChannelId);
-        if (channel && !channel.guildId) dmChannelId = state.responseChannelId;
-      } catch { /* gone: the remaining routes decide */ }
-    }
     const resolved = await resolvePromptTarget(
       {
         existingChannelId: null,
         threadParentChannelId: parentId,
-        dmChannelId,
         plainChannelId: parentId && parentId !== foreignThread(state, parentId) ? parentId : null,
       },
       (parent) => deps.createThread(parent, deps.truncate ? deps.truncate(`pi · ${name}`, 90) : name),
@@ -328,7 +306,7 @@ export async function ensurePromptTarget(
   return work;
 }
 
-/** A guild channel that can hold a thread: never a DM, never another session's thread. */
+/** A guild channel that can hold a thread: never another session's thread. */
 async function threadParent(state: PromptTargetState, deps: PromptTargetDeps): Promise<string | null> {
   const candidate = state.responseChannelId ?? null;
   if (!candidate) return null;
@@ -488,12 +466,6 @@ export function sessionForChannel(
   return null;
 }
 
-/** Forum thread topic carries the session id, e.g. `pi · session:123:/repo`. */
-export function sessionIdFromTopic(topic: unknown): string | null {
-  const match = String(topic ?? "").match(/session:(\S+)/);
-  return match ? match[1] : null;
-}
-
 /** Does this user own the channel a reaction landed in? */
 export function ownsChannel(
   state: { target?: { channelId: string; threadId?: string | null } | null; targets?: Record<string, { channelId: string; threadId?: string | null }> },
@@ -534,7 +506,6 @@ export function inboundRouteRecord(facts: InboundRouteFacts): Record<string, unk
     reason: facts.reason,
     channelId: facts.channelId,
     guildId: facts.guildId ?? null,
-    isDm: !facts.guildId,
     threadSessionId: facts.threadSessionId ?? null,
     watchedSessionId: facts.watchedSessionId ?? null,
     watchLive: facts.watchLive,
@@ -575,7 +546,6 @@ export function inboundTraceRecord(facts: InboundTraceFacts): Record<string, unk
     handler: facts.handler,
     commandName: facts.commandName ?? null,
     channelId: facts.channelId,
-    isDm: !facts.guildId,
     hasThread: Boolean(facts.threadSessionId),
     threadSessionId: facts.threadSessionId ?? null,
     watchedSessionId: facts.watchedSessionId ?? null,
@@ -691,8 +661,8 @@ export interface DiscordRoutingPort {
   hasSendPermissions?(channel: any): boolean;
   /** Create a thread under `parentChannelId` and return its thread id. */
   createThread(parentChannelId: string, name: string, reason: string): Promise<string>;
-  /** Open a DM channel for `userId` and return its channel id, or null if unavailable. */
-  openDm?(userId: string): Promise<string | null>;
+  /** Look up the dedicated guild channel id bound to `sessionId`, if any. */
+  getGuildChannelId?(sessionId: string): string | null;
   /** Send plain text to a channel or thread (used for nudges, watch welcome, retry refusals). */
   sendText(channelId: string, text: string): Promise<string | null>;
   /** Clear typing timers for a user state. */
@@ -755,7 +725,7 @@ export type InteractionRouteResult =
 
 export type MessageGateResult =
   | { allowed: true; state: DiscordRuntimeUserState; threadSessionId: string | null; guildChannelSessionId?: string | null }
-  | { allowed: false; reason: "thread-owned-by-other" | "channel-not-owned" };
+  | { allowed: false; reason: "guild-required" | "thread-owned-by-other" | "channel-not-owned" };
 
 export type ChannelAskersResult =
   | { ambiguous: true }
@@ -768,7 +738,6 @@ export interface WatchSwitchContext {
   channelId?: string | null;
   canCreateThread?: boolean;
   createThread?: (name: string, reason: string) => Promise<string>;
-  openDm?: () => Promise<string | null>;
 }
 
 export interface WatchSwitchResult {
@@ -851,7 +820,6 @@ export interface DiscordSessionRouter {
     state: DiscordRuntimeUserState,
     sessionId: string,
     userId: string,
-    openDm?: () => Promise<string | null>,
   ): Promise<boolean>;
   interactionThreadSession(channelId: string | null | undefined): string | null;
   ensureSessionTarget(
@@ -906,11 +874,6 @@ export function createDiscordSessionRouter(port: DiscordRoutingPort): DiscordSes
     for (const [sessionId, threadId] of Object.entries(hydratableTargets(stored ?? {}))) {
       targets[sessionId] = { channelId: threadId, threadId };
     }
-    if (!stored?.deliveryMuted) {
-      for (const [sessionId, dmChannel] of Object.entries(stored?.dmTargets ?? {})) {
-        targets[sessionId] = { channelId: dmChannel, threadId: null };
-      }
-    }
     if (watched && !targets[watched] && stored?.responseChannelId) {
       targets[watched] = { channelId: stored.responseChannelId, threadId: null };
     }
@@ -926,7 +889,7 @@ export function createDiscordSessionRouter(port: DiscordRoutingPort): DiscordSes
       unauthorizedNotifiedAt: 0,
       deliveryMuted: stored?.deliveryMuted === true,
       promptOnlyTargets: { ...(stored?.promptOnlyTargets ?? {}) },
-      dmChannelId: stored?.dmChannelId ?? null,
+      dmChannelId: null,
     };
   }
 
@@ -947,10 +910,6 @@ export function createDiscordSessionRouter(port: DiscordRoutingPort): DiscordSes
         lastPrompts: prunablePrompts(state),
         deliveryMuted: state.deliveryMuted === true,
         promptOnlyTargets: { ...(state.promptOnlyTargets ?? {}) },
-        dmChannelId: state.dmChannelId ?? null,
-        dmTargets: Object.fromEntries(Object.entries(state.targets ?? {}).filter(([id, target]) =>
-          target.channelId === state.dmChannelId && !target.threadId && !state.promptOnlyTargets?.[id]
-        ).map(([id, target]) => [id, target.channelId])),
         updatedAt: state.updatedAt,
       };
     }
@@ -1278,61 +1237,64 @@ export function createDiscordSessionRouter(port: DiscordRoutingPort): DiscordSes
     guildId?: string | null;
   }): MessageGateResult {
     const { userId, channelId, guildId } = input;
+    if (!guildId) {
+      const existingState = runtime.get(userId);
+      const actorBucket = hasBotState(existingState) ? userId : "";
+      logInboundDrop({
+        reason: "guild-required",
+        channelId,
+        guildId: null,
+        watchedSessionId: existingState?.watchedSessionId ?? null,
+        watchLive: Boolean(existingState?.watchedSessionId && port.isSessionLive(existingState.watchedSessionId)),
+        targets: existingState?.targets,
+        ownsTarget: false,
+        userId,
+      }, "info", undefined, `${channelId}:guild-required:${actorBucket}`);
+      return { allowed: false, reason: "guild-required" };
+    }
+
     let threadSessionId: string | null = null;
-    let guildChannelSessionId: string | null = null;
-    if (guildId) {
-      guildChannelSessionId = port.resolveGuildChannelSession?.(guildId, channelId) ?? null;
-      if (!guildChannelSessionId) {
-        const existingState = runtime.get(userId);
-        const actorBucket = hasBotState(existingState) ? userId : "";
-        const byThread = userForThread(channelId);
-        if (byThread && byThread[0] !== userId) {
-          logInboundDrop({
-            reason: "thread-owned-by-other",
-            channelId,
-            guildId,
-            watchedSessionId: existingState?.watchedSessionId ?? null,
-            watchLive: Boolean(existingState?.watchedSessionId && port.isSessionLive(existingState.watchedSessionId)),
-            targets: existingState?.targets,
-            ownsTarget: false,
-            userId,
-          }, "info", undefined, `${channelId}:thread-owned-by-other:${actorBucket}`);
-          return { allowed: false, reason: "thread-owned-by-other" };
-        }
-        const ownsTarget = existingState?.target?.channelId === channelId
-          || Object.values(existingState?.targets ?? {}).some((target) => target?.channelId === channelId);
-        if (!byThread && !ownsTarget) {
-          logInboundDrop({
-            reason: "channel-not-owned",
-            channelId,
-            guildId,
-            watchedSessionId: existingState?.watchedSessionId ?? null,
-            watchLive: Boolean(existingState?.watchedSessionId && port.isSessionLive(existingState.watchedSessionId)),
-            targets: existingState?.targets,
-            ownsTarget: false,
-            userId,
-          }, "info", undefined, `${channelId}:channel-not-owned:${actorBucket}`);
-          return { allowed: false, reason: "channel-not-owned" };
-        }
-        threadSessionId = byThread
-          ? Object.entries(byThread[1].threads ?? {}).find(([, tid]) => tid === channelId)?.[0] ?? null
-          : null;
+    const guildChannelSessionId = port.resolveGuildChannelSession?.(guildId, channelId) ?? null;
+    if (!guildChannelSessionId) {
+      const existingState = runtime.get(userId);
+      const actorBucket = hasBotState(existingState) ? userId : "";
+      const byThread = userForThread(channelId);
+      if (byThread && byThread[0] !== userId) {
+        logInboundDrop({
+          reason: "thread-owned-by-other",
+          channelId,
+          guildId,
+          watchedSessionId: existingState?.watchedSessionId ?? null,
+          watchLive: Boolean(existingState?.watchedSessionId && port.isSessionLive(existingState.watchedSessionId)),
+          targets: existingState?.targets,
+          ownsTarget: false,
+          userId,
+        }, "info", undefined, `${channelId}:thread-owned-by-other:${actorBucket}`);
+        return { allowed: false, reason: "thread-owned-by-other" };
       }
+      const ownsTarget = existingState?.target?.channelId === channelId
+        || Object.values(existingState?.targets ?? {}).some((target) => target?.channelId === channelId);
+      if (!byThread && !ownsTarget) {
+        logInboundDrop({
+          reason: "channel-not-owned",
+          channelId,
+          guildId,
+          watchedSessionId: existingState?.watchedSessionId ?? null,
+          watchLive: Boolean(existingState?.watchedSessionId && port.isSessionLive(existingState.watchedSessionId)),
+          targets: existingState?.targets,
+          ownsTarget: false,
+          userId,
+        }, "info", undefined, `${channelId}:channel-not-owned:${actorBucket}`);
+        return { allowed: false, reason: "channel-not-owned" };
+      }
+      threadSessionId = byThread
+        ? Object.entries(byThread[1].threads ?? {}).find(([, tid]) => tid === channelId)?.[0] ?? null
+        : null;
     }
 
     const state = userState(userId);
     state.deliveryMuted = false;
     state.updatedAt = now();
-    if (!guildId) {
-      state.responseChannelId = channelId;
-      state.dmChannelId = channelId;
-      if (!state.threadId) {
-        state.targets = state.targets ?? {};
-        state.target = (state.watchedSessionId && state.targets[state.watchedSessionId])
-          || { channelId, threadId: null };
-        if (state.watchedSessionId) state.targets[state.watchedSessionId] = state.target;
-      }
-    }
     return { allowed: true, state, threadSessionId, guildChannelSessionId };
   }
 
@@ -1372,25 +1334,19 @@ export function createDiscordSessionRouter(port: DiscordRoutingPort): DiscordSes
     guildId?: string | null;
     inbound: InboundSession;
   }): ChannelAskersResult {
-    const { state, channelId, guildId, inbound } = input;
+    const { state, channelId, inbound } = input;
     if (inbound.source === "guild-channel" && inbound.sessionId) {
       const hasGuildPrompt = Boolean(port.hasGuildPendingPrompt?.(inbound.sessionId));
       return { ambiguous: false, answerSession: inbound.sessionId, hasPrompt: hasGuildPrompt };
     }
-    const askersHere = guildId
-      ? Object.entries(state.targets ?? {})
-        .filter(([sessionId, target]) => Boolean(target)
-          && (target!.threadId === channelId || target!.channelId === channelId)
-          && Boolean((state.pendingPrompts ?? {})[sessionId]))
-        .map(([sessionId]) => sessionId)
-      : [];
+    const askersHere = Object.entries(state.targets ?? {})
+      .filter(([sessionId, target]) => Boolean(target)
+        && (target!.threadId === channelId || target!.channelId === channelId)
+        && Boolean((state.pendingPrompts ?? {})[sessionId]))
+      .map(([sessionId]) => sessionId);
     if (askersHere.length > 1) return { ambiguous: true };
-    const answerSession = guildId
-      ? askersHere[0] ?? (inbound.source === "active" ? undefined : inbound.sessionId ?? undefined)
-      : undefined;
-    const hasPrompt = guildId
-      ? Boolean(answerSession && (state.pendingPrompts ?? {})[answerSession])
-      : Boolean(state.pendingPrompt);
+    const answerSession = askersHere[0] ?? (inbound.source === "active" ? undefined : inbound.sessionId ?? undefined);
+    const hasPrompt = Boolean(answerSession && (state.pendingPrompts ?? {})[answerSession]);
     return { ambiguous: false, answerSession, hasPrompt };
   }
 
@@ -1398,7 +1354,6 @@ export function createDiscordSessionRouter(port: DiscordRoutingPort): DiscordSes
     state: DiscordRuntimeUserState,
     sessionId: string,
     userId: string,
-    openDm?: () => Promise<string | null>,
   ): Promise<boolean> {
     let target = state.targets?.[sessionId];
     if (target) {
@@ -1413,15 +1368,22 @@ export function createDiscordSessionRouter(port: DiscordRoutingPort): DiscordSes
       }
     }
     if (!target) {
-      try {
-        const dmId = await (openDm ? openDm() : port.openDm?.(userId) ?? Promise.resolve(null));
-        if (!dmId) throw new Error("DM unavailable");
-        state.dmChannelId = dmId;
-        target = { channelId: dmId, threadId: null };
-      } catch {
-        log.warn("discord reply destination unavailable", { userId, sessionId });
-        return false;
+      const guildChannelId = port.getGuildChannelId?.(sessionId) ?? null;
+      if (guildChannelId) {
+        try {
+          const channel = await port.fetchChannel(guildChannelId, { force: true });
+          const hasPerms = port.hasSendPermissions ? port.hasSendPermissions(channel) : true;
+          if (channel?.isTextBased?.() && typeof channel.send === "function" && !channel.archived && !channel.locked && hasPerms) {
+            target = { channelId: guildChannelId, threadId: null };
+          }
+        } catch {
+          target = undefined;
+        }
       }
+    }
+    if (!target) {
+      log.warn("discord guild reply destination unavailable", { userId, sessionId });
+      return false;
     }
     state.targets = { ...state.targets, [sessionId]: target };
     if (state.promptOnlyTargets) delete state.promptOnlyTargets[sessionId];
@@ -1582,6 +1544,9 @@ export function createDiscordSessionRouter(port: DiscordRoutingPort): DiscordSes
     ctx: WatchSwitchContext,
     sessionId: string,
   ): Promise<WatchSwitchResult> {
+    if (!ctx.guildId) {
+      return { ok: false, threadId: null, ackText: "Run `/watch` inside the configured Pi Discord server." };
+    }
     const session = port.getSession(sessionId);
     if (!session) {
       return { ok: false, threadId: null, ackText: "Session no longer available." };
@@ -1601,7 +1566,7 @@ export function createDiscordSessionRouter(port: DiscordRoutingPort): DiscordSes
         threadId = null;
       }
     }
-    if (!threadId && ctx.guildId && (ctx.createThread || (ctx.canCreateThread && ctx.channelId))) {
+    if (!threadId && (ctx.createThread || (ctx.canCreateThread && ctx.channelId))) {
       try {
         const threadName = truncateLine(name, 90);
         const reason = `pi session ${name}`;
@@ -1616,21 +1581,10 @@ export function createDiscordSessionRouter(port: DiscordRoutingPort): DiscordSes
         }
         log.info("created thread for session", { threadId, sessionId });
       } catch (error) {
-        log.warn("thread creation failed, falling back to DM", { error: String(error) });
+        log.warn("thread creation failed, falling back to command channel", { error: String(error) });
       }
     }
-    if (!threadId) {
-      try {
-        const dmId = await (ctx.openDm ? ctx.openDm() : port.openDm?.(ctx.userId) ?? Promise.resolve(null));
-        if (dmId) {
-          state.responseChannelId = dmId;
-          state.dmChannelId = dmId;
-        }
-      } catch {
-        log.warn("could not open DM", { user: ctx.username ?? ctx.userId });
-      }
-    }
-    if (!threadId && !state.responseChannelId && ctx.channelId) {
+    if (!threadId && ctx.channelId) {
       state.responseChannelId = ctx.channelId;
       log.info("falling back to the command channel for output", { channelId: ctx.channelId });
     }
@@ -1652,7 +1606,7 @@ export function createDiscordSessionRouter(port: DiscordRoutingPort): DiscordSes
       threadId,
       ackText: threadId
         ? `${header} Continue in the thread.`
-        : `${header} (${session.model || "—"}) Send prompts in DM.`,
+        : `${header} (${session.model || "—"}) Continue in this channel.`,
     };
   }
 

@@ -269,8 +269,7 @@ describe("PiDash 1:1 sidebar ordering planners", () => {
 });
 
 describe("per-turn Work Thread routing", () => {
-  function makeWorkHarness(guildChannelIds: string[], opts: { failFromMessage?: boolean; failStarter?: boolean } = {}) {
-    const guildSet = new Set(guildChannelIds);
+  function makeWorkHarness(opts: { failFromMessage?: boolean; failStarter?: boolean } = {}) {
     let nextThread = 1;
     let nextStarter = 1;
     const startedFromMessage: Array<{ channelId: string; messageId: string; name: string; threadId: string }> = [];
@@ -280,7 +279,6 @@ describe("per-turn Work Thread routing", () => {
     const editedMessages: Array<{ channelId: string; messageId: string; text: string }> = [];
 
     const manager = createTurnWorkThreadManager({
-      isGuildSessionChannel: (channelId) => guildSet.has(channelId),
       startThreadFromMessage: async (channelId, messageId, name) => {
         if (opts.failFromMessage) throw new Error("Missing Permissions");
         const threadId = `wt-${nextThread++}`;
@@ -319,7 +317,7 @@ describe("per-turn Work Thread routing", () => {
   });
 
   it("creates no Work Thread for a turn with zero tool calls", async () => {
-    const h = makeWorkHarness(["ch-1"]);
+    const h = makeWorkHarness();
     h.manager.recordAnchor("s1", "ch-1", "msg-1", "Say hello");
     await h.manager.finishTurn("s1");
 
@@ -329,7 +327,7 @@ describe("per-turn Work Thread routing", () => {
   });
 
   it("lazily attaches one Work Thread to the prompt message on the first tool call", async () => {
-    const h = makeWorkHarness(["ch-1"]);
+    const h = makeWorkHarness();
     h.manager.recordAnchor("s1", "ch-1", "msg-1", "Fix discord tests");
 
     await Promise.all([
@@ -346,7 +344,7 @@ describe("per-turn Work Thread routing", () => {
   });
 
   it("uses a starter message when no anchor exists and updates it on finishTurn", async () => {
-    const h = makeWorkHarness(["ch-1"]);
+    const h = makeWorkHarness();
     await h.manager.postToolLine("s1", "ch-1", "🔧 **read** — `a.ts`");
     await h.manager.postToolLine("s1", "ch-1", "🔧 **edit** — `a.ts`");
     await h.manager.finishTurn("s1");
@@ -359,7 +357,7 @@ describe("per-turn Work Thread routing", () => {
   });
 
   it("starts a fresh Work Thread on the next turn after finishTurn", async () => {
-    const h = makeWorkHarness(["ch-1"]);
+    const h = makeWorkHarness();
     h.manager.recordAnchor("s1", "ch-1", "msg-1", "Turn 1");
     await h.manager.postToolLine("s1", "ch-1", "🔧 **read** — `a.ts`");
     await h.manager.finishTurn("s1");
@@ -374,17 +372,8 @@ describe("per-turn Work Thread routing", () => {
     assert.equal(h.threadMessages[1]?.threadId, "wt-2");
   });
 
-  it("keeps tool lines inline in DM channels", async () => {
-    const h = makeWorkHarness(["ch-guild"]);
-    await h.manager.postToolLine("s1", "dm-1", "🔧 **bash** — `ls`");
-
-    assert.equal(h.startedFromMessage.length, 0);
-    assert.equal(h.startedWithStarter.length, 0);
-    assert.deepEqual(h.channelMessages, [{ channelId: "dm-1", text: "🔧 **bash** — `ls`" }]);
-  });
-
   it("falls back to inline channel posts when Work Thread creation fails", async () => {
-    const h = makeWorkHarness(["ch-1"], { failFromMessage: true, failStarter: true });
+    const h = makeWorkHarness({ failFromMessage: true, failStarter: true });
     h.manager.recordAnchor("s1", "ch-1", "msg-1", "Run check");
     await h.manager.postToolLine("s1", "ch-1", "🔧 **bash** — `npm test`");
     await h.manager.postToolLine("s1", "ch-1", "🔧 **read** — `log.txt`");
@@ -397,7 +386,6 @@ describe("per-turn Work Thread routing", () => {
     const edited: Array<{ channelId: string; messageId: string; text: string }> = [];
     const inline: string[] = [];
     const manager = createTurnWorkThreadManager({
-      isGuildSessionChannel: () => true,
       startThreadFromMessage: async () => ({ threadId: "wt-1" }),
       sendStarterAndStartThread: async () => ({ messageId: "starter-1", threadId: "wt-1" }),
       sendThreadMessage: async () => { throw new Error("thread send failed"); },
@@ -416,7 +404,7 @@ describe("per-turn Work Thread routing", () => {
   });
 
   it("isolates queued previous-turn work from a newer turn anchor", async () => {
-    const h = makeWorkHarness(["ch-1"]);
+    const h = makeWorkHarness();
     h.manager.recordAnchor("s1", "ch-1", "msg-1", "Turn 1", 0);
     h.manager.recordAnchor("s1", "ch-1", "msg-2", "Turn 2", 1);
 
@@ -573,7 +561,6 @@ describe("per-turn Work Thread routing", () => {
   it("finalizes starter message when clearSession disconnects an in-progress turn", async () => {
     const edited: Array<{ channelId: string; messageId: string; text: string }> = [];
     const manager = createTurnWorkThreadManager({
-      isGuildSessionChannel: () => true,
       startThreadFromMessage: async () => ({ threadId: "wt-1" }),
       sendStarterAndStartThread: async () => ({ messageId: "starter-1", threadId: "wt-1" }),
       sendThreadMessage: async () => {},
