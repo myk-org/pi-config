@@ -671,6 +671,58 @@ describe("COMS peer spawn no-self-cap & automatic slot waitlist (#1832)", () => 
     }
   });
 
+  it("moves waiter marker and rebinds waitlist watcher when coms_dir changes", async () => {
+    const comsDirA = makeTempDir("coms-wl-dir-a-");
+    const comsDirB = makeTempDir("coms-wl-dir-b-");
+    const peersDirA = path.join(comsDirA, "peers");
+    const peersDirB = path.join(comsDirB, "peers");
+    writeActiveSlot(peersDirA, "peer-a1");
+    const slotB = writeActiveSlot(peersDirB, "peer-b1");
+
+    fs.writeFileSync(
+      path.join(globalDir, "pi-config-settings.json"),
+      JSON.stringify({ coms_dir: comsDirA, coms_peer_sandbox: "off", coms_max_concurrent_peers: 1 }),
+    );
+    clearSettingsCache();
+
+    const fake = makeFakePi();
+    registerComs(fake.pi, {
+      registerSignalHandlers: false,
+      slotWaitlistDebounceMs: 25,
+      slotWaitlistPollMs: 5_000,
+    });
+    try {
+      const capped = await fake.tools.get("coms_peer_spawn").execute("tc-1", {
+        cname: "peer-2",
+        project: "demo",
+        cwd: repoDir,
+      });
+      assert.equal(capped.isError, true);
+      assert.equal(readActiveSpawnWaiters(peersDirA).length, 1);
+      assert.equal(readActiveSpawnWaiters(peersDirB).length, 0);
+
+      // Switch coms_dir to comsDirB -> marker moves from A to B and watcher rebinds to B
+      fs.writeFileSync(
+        path.join(globalDir, "pi-config-settings.json"),
+        JSON.stringify({ coms_dir: comsDirB, coms_peer_sandbox: "off", coms_max_concurrent_peers: 1 }),
+      );
+      clearSettingsCache();
+      fake.pi.events.emit("orchestrator:settings-changed", { key: "coms_dir", cwd: repoDir });
+
+      assert.equal(readActiveSpawnWaiters(peersDirA).length, 0);
+      assert.equal(readActiveSpawnWaiters(peersDirB).length, 1);
+      assert.equal(fake.sentUserMessages.length, 0);
+
+      // Freeing the slot in comsDirB triggers immediate fs.watch notification
+      fs.unlinkSync(slotB);
+      await waitFor(() => fake.sentUserMessages.length === 1);
+      assert.match(fake.sentUserMessages[0].content, /peer-2/);
+      assert.equal(readActiveSpawnWaiters(peersDirB).length, 0);
+    } finally {
+      await fake.emitShutdown();
+    }
+  });
+
   it("ignores dead-PID waiter markers without mutating on read-only reads", () => {
     const peersDir = path.join(comsDir, "peers");
     fs.mkdirSync(peersDir, { recursive: true });

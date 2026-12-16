@@ -2244,6 +2244,7 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
                     schedulePidashComsSnapshot();
                 }
                 if (evt?.key === "coms_dir") {
+                    peerSlotWaitlist.syncPeersDir();
                     ensurePidashPeersDirWatcher();
                     schedulePidashComsSnapshot();
                 }

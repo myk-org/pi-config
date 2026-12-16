@@ -947,6 +947,7 @@ export interface PeerSlotWaitlistOptions {
 export interface PeerSlotWaitlist {
   tagWaiting: (request?: string | PendingPeerWaitRequest | null) => boolean;
   markSpawnSucceeded: (spawnedName?: string | null, project?: string | null) => PendingPeerWaitEntry | null;
+  syncPeersDir: () => void;
   scheduleCheck: (reason: string) => void;
   checkNow: (reason: string) => boolean;
   clear: () => void;
@@ -1319,6 +1320,14 @@ export function createPeerSlotWaitlist(options: PeerSlotWaitlistOptions): PeerSl
     return removed;
   };
 
+  const syncPeersDir = (): void => {
+    if (disposed || !waiting) return;
+    const peersDir = options.getPeersDir();
+    writeWaiterMarker(peersDir, false);
+    startHandles(peersDir);
+    scheduleCheck("peers_dir_changed");
+  };
+
   const clear = (): void => {
     clearInternal(true);
   };
@@ -1331,6 +1340,7 @@ export function createPeerSlotWaitlist(options: PeerSlotWaitlistOptions): PeerSl
   return {
     tagWaiting,
     markSpawnSucceeded,
+    syncPeersDir,
     scheduleCheck,
     checkNow,
     clear,
