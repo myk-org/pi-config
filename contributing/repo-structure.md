@@ -146,7 +146,6 @@ pi-config/
 │   │   ├── discord-format.ts        # Discord message limits, mention suppression, and formatting defaults
 │   │   ├── discord-commands.ts      # Slash-command payload canonicalization and diffing
 │   │   ├── discord-prompt-controls.ts # Discord button/select prompt control builders
-│   │   ├── discord-board.ts         # Forum session board planner
 │   │   ├── discord-jobs-view.ts     # Async/cron job list rendering for Discord
 │   │   └── pidash-ui/               # React + shadcn/ui web dashboard
 │   │       ├── src/                 # React source (components, hooks, types)

@@ -26,9 +26,9 @@ user message     ──▶ chat-bridge (neutral) ──▶ prompt answer or new 
 
 The Discord modules (`extensions/pidash/discord-*.ts`) supply Discord-specific
 session routing (`discord-session-routing.ts`), Discord.js transport wiring
-(`discord-bot.ts`), and Discord defaults (2000-character limit, mention
-suppression, action rows, prompt controls, forum board), importing shared chat
-primitives directly from `extensions/shared/chat/`.
+(`discord-bot.ts`), dedicated server channel management (`discord-guild-channels.ts`),
+and Discord defaults (2000-character limit, mention suppression, action rows,
+prompt controls), importing shared chat primitives directly from `extensions/shared/chat/`.
 
 ## Adding a client
 
