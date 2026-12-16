@@ -336,18 +336,28 @@ export function createChatBridge(host: ChatBridgeHost): ChatBridge {
         }
 
         if (action.kind === "tool") {
-          void queued(target.channelId, () => adapter.sendText(target, action.text));
+          if (adapter.sendToolLine) {
+            void queued(target.channelId, () => adapter.sendToolLine!(target, sessionId, action.text));
+          } else {
+            void queued(target.channelId, () => adapter.sendText(target, action.text));
+          }
           continue;
         }
 
         if (action.kind === "user") {
           if (suppressEcho) continue;
-          void queued(target.channelId, () => adapter.sendText(target, withLabel(labels.user, userText)));
+          void queued(target.channelId, async () => {
+            const sentId = await adapter.sendText(target, withLabel(labels.user, userText));
+            if (sentId) adapter.onUserMessageSent?.(target, sessionId, sentId, userText);
+          });
           continue;
         }
 
         if (action.kind === "agent-end") {
           if (caps.supportsTyping) void adapter.setTyping?.(target, false);
+          if (adapter.onTurnEnd) {
+            void queued(target.channelId, () => Promise.resolve(adapter.onTurnEnd!(target, sessionId)));
+          }
           // Clearing the id here raced the unawaited final publication, which then
           // posted a duplicate message instead of editing the live one (Qodo
           // c13a78c0). publishFinal clears it itself once it is done.

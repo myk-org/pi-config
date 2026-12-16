@@ -24,10 +24,28 @@ export interface RenderState {
    * a user may watch several sessions, each with its own pending echo.
    */
   expectedEcho?: Record<string, string>;
+  /** Tool call IDs already rendered in the current turn (deduplicates replayed starts). */
+  seenToolCallIds?: Set<string>;
 }
 
+const MAX_SEEN_TOOL_CALL_IDS = 256;
+
 export function initialRenderState(): RenderState {
-  return { pendingText: "", streamMessageId: null, streamedText: "", expectedEcho: {} };
+  return {
+    pendingText: "",
+    streamMessageId: null,
+    streamedText: "",
+    expectedEcho: {},
+    seenToolCallIds: new Set(),
+  };
+}
+
+/** Extract a stable tool invocation identifier from a Pi tool event, if present. */
+export function extractToolCallId(event: any): string | null {
+  const raw = event?.toolCallId ?? event?.toolCall?.id ?? event?.id;
+  if (typeof raw !== "string") return null;
+  const trimmed = raw.trim();
+  return trimmed || null;
 }
 
 export type RenderAction =
@@ -89,13 +107,26 @@ export function renderEvent(
     return text ? { kind: "user", text } : { kind: "none" };
   }
 
-  if (type === "tool_execution_start" || type === "tool_call") {
+  if (type === "tool_execution_start") {
+    const callId = extractToolCallId(event);
+    if (callId) {
+      state.seenToolCallIds = state.seenToolCallIds ?? new Set();
+      if (state.seenToolCallIds.has(callId)) return { kind: "none" };
+      if (state.seenToolCallIds.size >= MAX_SEEN_TOOL_CALL_IDS) {
+        const oldest = state.seenToolCallIds.values().next().value;
+        if (oldest !== undefined) state.seenToolCallIds.delete(oldest);
+      }
+      state.seenToolCallIds.add(callId);
+    }
     const line = toolLine({ ...event, ...(event?.toolCall || {}) });
     return line ? { kind: "tool", text: line } : { kind: "none" };
   }
 
   if (type === "agent_start") return { kind: "agent-start" };
-  if (type === "agent_end" || type === "agent_settled") return { kind: "agent-end" };
+  if (type === "agent_end" || type === "agent_settled") {
+    state.seenToolCallIds?.clear();
+    return { kind: "agent-end" };
+  }
 
   return { kind: "none" };
 }

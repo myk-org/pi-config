@@ -12,7 +12,7 @@
 
 import { createHash } from "node:crypto";
 import * as path from "node:path";
-import { createLogger } from "../shared/logger.ts";
+import { createLogger, type Logger } from "../shared/logger.ts";
 import type { DiscordChannelCleanup } from "./discord-config.ts";
 import type {
   PersistedGuildAskChannel,
@@ -2332,6 +2332,84 @@ export function createGuildChannelManager(port: GuildChannelPort): GuildChannelM
     // Ensure the dedicated `#ask-user` channel exists right on startup (cold-start parity).
     await ensureAskChannel();
 
+    const sweepArchivedInDeleteMode = async (): Promise<void> => {
+      if (port.cleanupMode !== "delete") return;
+      const refreshed = await port.listGuildChannels().catch(() => null);
+      if (!refreshed) return;
+
+      const archiveCat = (port.archiveCategoryId
+        ? refreshed.find((ch) => ch.id === port.archiveCategoryId && ch.type === "category")
+        : null)
+        ?? refreshed.find((ch) => ch.type === "category" && ch.name.toLowerCase() === DEFAULT_ARCHIVE_CATEGORY_NAME.toLowerCase())
+        ?? null;
+
+      const toSweep = new Map<string, { channel: GuildChannelRecord | null; sessionId: string | null }>();
+
+      // 1. Any persisted mapping marked `archived` whose session is not live (even if outside Pi Archive or topic changed).
+      for (const [sid, entry] of [...mappings.entries()]) {
+        if (entry.status !== "archived") continue;
+        if (liveIds.has(sid) || port.isSessionLive(sid)) continue;
+        const ch = refreshed.find((c) => c.id === entry.channelId && c.type === "text") ?? null;
+        if (ch && isProtectedAskChannel(ch)) continue;
+        toSweep.set(entry.channelId, { channel: ch, sessionId: sid });
+      }
+
+      // 2. Any non-live Pi text channel inside the `Pi Archive` category.
+      if (archiveCat) {
+        for (const ch of refreshed) {
+          if (ch.type !== "text" || ch.parentId !== archiveCat.id) continue;
+          if (isProtectedAskChannel(ch)) continue;
+          const parsed = parseSessionTopic(ch.topic);
+          const sid = parsed?.sessionId ?? channelToSession.get(ch.id) ?? null;
+          if (!parsed && !sid) continue;
+          if (sid && (liveIds.has(sid) || port.isSessionLive(sid))) continue;
+          if (!toSweep.has(ch.id)) {
+            toSweep.set(ch.id, { channel: ch, sessionId: sid });
+          }
+        }
+      }
+
+      for (const [channelId, item] of toSweep.entries()) {
+        if (!item.channel) {
+          if (item.sessionId) removeMapping(item.sessionId);
+          else channelToSession.delete(channelId);
+          continue;
+        }
+        try {
+          await port.deleteChannel(channelId, "pi delete-mode startup sweep of archived session channel");
+          const idx = refreshed.findIndex((c) => c.id === channelId);
+          if (idx >= 0) refreshed.splice(idx, 1);
+          if (item.sessionId) removeMapping(item.sessionId);
+          else channelToSession.delete(channelId);
+        } catch (error) {
+          log.warn("failed to sweep archived channel on startup", { channelId, error: String(error) });
+        }
+      }
+
+      // Remove an empty auto-created default `Pi Archive` category and clear `resolvedArchiveCategoryId`.
+      if (
+        archiveCat &&
+        !port.archiveCategoryId &&
+        archiveCat.name.toLowerCase() === DEFAULT_ARCHIVE_CATEGORY_NAME.toLowerCase()
+      ) {
+        const remaining = refreshed.filter((c) => c.parentId === archiveCat.id);
+        if (remaining.length === 0) {
+          try {
+            await port.deleteChannel(archiveCat.id, "pi delete-mode empty Pi Archive category cleanup");
+            if (resolvedArchiveCategoryId === archiveCat.id) resolvedArchiveCategoryId = null;
+            log.info("deleted empty Pi Archive category in delete cleanup mode", { categoryId: archiveCat.id });
+          } catch (error) {
+            log.warn("failed to delete empty Pi Archive category", { categoryId: archiveCat.id, error: String(error) });
+          }
+        }
+      } else if (!archiveCat && resolvedArchiveCategoryId && !port.archiveCategoryId) {
+        resolvedArchiveCategoryId = null;
+      }
+    };
+
+    // Sweep stale archived channels right away in `delete` mode (skipping live sessions).
+    await sweepArchivedInDeleteMode();
+
     // Order top-level sessions consistently like PiDash:
     // projects alphabetically, main sessions first alphabetically, then peers/worktrees alphabetically.
     const orderedSessions = [...sessions]
@@ -2376,53 +2454,8 @@ export function createGuildChannelManager(port: GuildChannelPort): GuildChannelM
       }
     }
 
-    // In default `delete` cleanup mode, sweep leftover non-live `pi-session:` channels in `Pi Archive`
-    // and remove the default `Pi Archive` category if sweeping emptied it (never touching explicit DISCORD_ARCHIVE_CATEGORY_ID).
-    if (port.cleanupMode === "delete") {
-      const refreshed = await port.listGuildChannels().catch(() => null);
-      if (refreshed) {
-        const archiveCat = (port.archiveCategoryId
-          ? refreshed.find((ch) => ch.id === port.archiveCategoryId && ch.type === "category")
-          : null)
-          ?? refreshed.find((ch) => ch.type === "category" && ch.name.toLowerCase() === DEFAULT_ARCHIVE_CATEGORY_NAME.toLowerCase())
-          ?? null;
-        if (archiveCat) {
-          let deletedFromArchive = 0;
-          for (const ch of [...refreshed]) {
-            if (ch.type !== "text" || ch.parentId !== archiveCat.id) continue;
-            if (isProtectedAskChannel(ch)) continue;
-            const parsed = parseSessionTopic(ch.topic);
-            if (!parsed) continue;
-            if (liveIds.has(parsed.sessionId) || port.isSessionLive(parsed.sessionId)) continue;
-            try {
-              await port.deleteChannel(ch.id, "pi delete-mode startup sweep of archived session channel");
-              deletedFromArchive += 1;
-              const idx = refreshed.findIndex((c) => c.id === ch.id);
-              if (idx >= 0) refreshed.splice(idx, 1);
-              removeMapping(parsed.sessionId);
-            } catch (error) {
-              log.warn("failed to sweep archived channel on startup", { channelId: ch.id, error: String(error) });
-            }
-          }
-          if (
-            deletedFromArchive > 0 &&
-            !port.archiveCategoryId &&
-            archiveCat.name.toLowerCase() === DEFAULT_ARCHIVE_CATEGORY_NAME.toLowerCase()
-          ) {
-            const remaining = refreshed.filter((c) => c.parentId === archiveCat.id);
-            if (remaining.length === 0) {
-              try {
-                await port.deleteChannel(archiveCat.id, "pi delete-mode empty Pi Archive category cleanup");
-                if (resolvedArchiveCategoryId === archiveCat.id) resolvedArchiveCategoryId = null;
-                log.info("deleted empty Pi Archive category in delete cleanup mode", { categoryId: archiveCat.id });
-              } catch (error) {
-                log.warn("failed to delete empty Pi Archive category", { categoryId: archiveCat.id, error: String(error) });
-              }
-            }
-          }
-        }
-      }
-    }
+    // Re-check delete-mode archive cleanup in case live sessions just moved out of `Pi Archive`.
+    await sweepArchivedInDeleteMode();
 
     // Schedule cleanup for any orphaned active channels whose session is not live.
     for (const [sessionId, entry] of [...mappings.entries()]) {
@@ -2582,5 +2615,246 @@ export function createGuildChannelManager(port: GuildChannelPort): GuildChannelM
     getMappings: snapshotMappings,
     getStatusSnapshot,
     dispose,
+  };
+}
+
+// ── Per-turn Work Thread manager (guild session channels) ────────────────────
+
+const MAX_WORK_THREAD_NAME_LEN = 100;
+const MAX_KNOWN_WORK_THREADS = 500;
+export const DEFAULT_WORK_STARTER_TEXT = "⚙️ Working...";
+
+/** Format a clean Public Thread name for one turn's tool activity (<= 100 chars). */
+export function formatWorkThreadName(promptText?: string | null, now: Date = new Date()): string {
+  const cleaned = String(promptText ?? "").replace(/\s+/g, " ").trim();
+  if (cleaned) {
+    const prefix = "Work: ";
+    const budget = MAX_WORK_THREAD_NAME_LEN - prefix.length;
+    const snippet = cleaned.length > budget ? `${cleaned.slice(0, budget - 1).trimEnd()}…` : cleaned;
+    return `${prefix}${snippet}`;
+  }
+  const hh = String(now.getHours()).padStart(2, "0");
+  const mm = String(now.getMinutes()).padStart(2, "0");
+  return `Work · ${hh}:${mm}`;
+}
+
+/** Format the finalized starter message once a turn with tool calls completes. */
+export function formatWorkStarterDone(toolCount: number): string {
+  const count = Math.max(0, Math.floor(toolCount));
+  return `⚙️ Done (${count} tool ${count === 1 ? "call" : "calls"})`;
+}
+
+export interface TurnWorkThreadPort {
+  /** Return true only for guild session text channels (DMs and threads fall back inline). */
+  isGuildSessionChannel: (channelId: string) => boolean;
+  /** Start a Public Thread attached directly to an existing message in the session channel. */
+  startThreadFromMessage: (channelId: string, messageId: string, name: string) => Promise<{ threadId: string }>;
+  /** Send a compact starter message in the session channel and start a Public Thread on it. */
+  sendStarterAndStartThread: (
+    channelId: string,
+    starterText: string,
+    name: string,
+  ) => Promise<{ messageId: string; threadId: string }>;
+  /** Post a formatted tool line inside the turn's Public Thread. */
+  sendThreadMessage: (threadId: string, text: string) => Promise<void>;
+  /** Fallback inline post into the channel (DM mode or thread-creation failure). */
+  sendChannelMessage: (channelId: string, text: string) => Promise<void>;
+  /** Update the starter message we sent on turn completion. */
+  editChannelMessage: (channelId: string, messageId: string, text: string) => Promise<boolean>;
+  now?: () => Date;
+  log?: Logger;
+}
+
+export interface TurnWorkThreadManager {
+  recordAnchor: (sessionId: string, channelId: string, messageId: string, promptText?: string | null) => void;
+  postToolLine: (sessionId: string, channelId: string, text: string) => Promise<void>;
+  finishTurn: (sessionId: string) => Promise<void>;
+  clearSession: (sessionId: string) => void;
+  isWorkThread: (threadId: string) => boolean;
+}
+
+interface TurnWorkState {
+  channelId: string;
+  anchorMessageId: string | null;
+  anchorPrompt: string | null;
+  starterMessageId: string | null;
+  threadId: string | null;
+  creating: Promise<string | null> | null;
+  toolCount: number;
+  fallbackInline: boolean;
+}
+
+/**
+ * Lazily routes per-turn tool-call lines into a Public Thread attached to the turn's
+ * message (or a compact starter message when no prompt anchor exists), keeping the
+ * guild session channel clean while falling back inline in DMs or on thread errors.
+ */
+export function createTurnWorkThreadManager(port: TurnWorkThreadPort): TurnWorkThreadManager {
+  const log = port.log ?? createLogger("discord-work-threads");
+  const now = port.now ?? (() => new Date());
+  const turns = new Map<string, TurnWorkState>();
+  const knownWorkThreads = new Set<string>();
+
+  function rememberThread(threadId: string): void {
+    knownWorkThreads.delete(threadId);
+    knownWorkThreads.add(threadId);
+    while (knownWorkThreads.size > MAX_KNOWN_WORK_THREADS) {
+      const oldest = knownWorkThreads.values().next().value;
+      if (oldest === undefined) break;
+      knownWorkThreads.delete(oldest);
+    }
+  }
+
+  function recordAnchor(sessionId: string, channelId: string, messageId: string, promptText?: string | null): void {
+    if (!port.isGuildSessionChannel(channelId)) return;
+    const prev = turns.get(sessionId);
+    // Finalize any leftover starter from an interrupted prior turn before starting fresh.
+    if (prev && prev.starterMessageId && prev.toolCount > 0) {
+      const starterId = prev.starterMessageId;
+      const starterCh = prev.channelId;
+      const count = prev.toolCount;
+      void port.editChannelMessage(starterCh, starterId, formatWorkStarterDone(count)).catch(() => {});
+    }
+    turns.set(sessionId, {
+      channelId,
+      anchorMessageId: messageId,
+      anchorPrompt: promptText ?? null,
+      starterMessageId: null,
+      threadId: null,
+      creating: null,
+      toolCount: 0,
+      fallbackInline: false,
+    });
+  }
+
+  async function ensureTurnThread(sessionId: string, state: TurnWorkState): Promise<string | null> {
+    if (state.threadId) return state.threadId;
+    if (state.fallbackInline) return null;
+    if (state.creating) return state.creating;
+
+    const task = (async (): Promise<string | null> => {
+      const name = formatWorkThreadName(state.anchorPrompt, now());
+      if (state.anchorMessageId) {
+        try {
+          const started = await port.startThreadFromMessage(state.channelId, state.anchorMessageId, name);
+          state.threadId = started.threadId;
+          rememberThread(started.threadId);
+          return started.threadId;
+        } catch (error) {
+          log.warn("could not start Work Thread on prompt message; retrying with starter message", {
+            sessionId,
+            channelId: state.channelId,
+            anchorMessageId: state.anchorMessageId,
+            error: String(error),
+          });
+        }
+      }
+
+      try {
+        const started = await port.sendStarterAndStartThread(state.channelId, DEFAULT_WORK_STARTER_TEXT, name);
+        state.starterMessageId = started.messageId;
+        state.threadId = started.threadId;
+        rememberThread(started.threadId);
+        return started.threadId;
+      } catch (error) {
+        log.warn("Work Thread creation failed; falling back to inline tool lines for this turn", {
+          sessionId,
+          channelId: state.channelId,
+          error: String(error),
+        });
+        state.fallbackInline = true;
+        return null;
+      }
+    })();
+
+    state.creating = task;
+    try {
+      return await task;
+    } finally {
+      if (state.creating === task) state.creating = null;
+    }
+  }
+
+  async function postToolLine(sessionId: string, channelId: string, text: string): Promise<void> {
+    if (!port.isGuildSessionChannel(channelId)) {
+      await port.sendChannelMessage(channelId, text);
+      return;
+    }
+
+    let state = turns.get(sessionId);
+    if (!state || state.channelId !== channelId) {
+      state = {
+        channelId,
+        anchorMessageId: null,
+        anchorPrompt: null,
+        starterMessageId: null,
+        threadId: null,
+        creating: null,
+        toolCount: 0,
+        fallbackInline: false,
+      };
+      turns.set(sessionId, state);
+    }
+
+    const threadId = await ensureTurnThread(sessionId, state);
+    if (!threadId) {
+      await port.sendChannelMessage(channelId, text);
+      return;
+    }
+
+    try {
+      await port.sendThreadMessage(threadId, text);
+      state.toolCount += 1;
+    } catch (error) {
+      log.warn("posting tool line to Work Thread failed; falling back to inline channel", {
+        sessionId,
+        channelId,
+        threadId,
+        error: String(error),
+      });
+      await port.sendChannelMessage(channelId, text);
+    }
+  }
+
+  async function finishTurn(sessionId: string): Promise<void> {
+    const state = turns.get(sessionId);
+    if (!state) return;
+    if (state.creating) {
+      await state.creating.catch(() => null);
+    }
+    // Only clear if no newer turn replaced this state while awaiting thread creation.
+    if (turns.get(sessionId) === state) {
+      turns.delete(sessionId);
+    }
+    if (state.starterMessageId && state.toolCount > 0) {
+      await port.editChannelMessage(
+        state.channelId,
+        state.starterMessageId,
+        formatWorkStarterDone(state.toolCount),
+      ).catch((error: unknown) => {
+        log.debug("failed to finalize Work Thread starter message", {
+          sessionId,
+          channelId: state.channelId,
+          starterMessageId: state.starterMessageId,
+          error: String(error),
+        });
+      });
+    }
+  }
+
+  function clearSession(sessionId: string): void {
+    turns.delete(sessionId);
+  }
+
+  function isWorkThread(threadId: string): boolean {
+    return knownWorkThreads.has(threadId);
+  }
+
+  return {
+    recordAnchor,
+    postToolLine,
+    finishTurn,
+    clearSession,
+    isWorkThread,
   };
 }

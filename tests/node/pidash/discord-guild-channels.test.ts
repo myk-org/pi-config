@@ -10,10 +10,12 @@ import {
   buildPrivateChannelOverwrites,
   createGuildChannelManager,
   createMirroredPromptTracker,
+  createTurnWorkThreadManager,
   DEFAULT_ACTIVE_CATEGORY_NAME,
   DEFAULT_ARCHIVE_CATEGORY_NAME,
   DEFAULT_ASK_CHANNEL_NAME,
   DEFAULT_ASK_CHANNEL_TOPIC,
+  DEFAULT_WORK_STARTER_TEXT,
   deriveProjectName,
   deriveSessionChannelBaseName,
   disambiguateChannelName,
@@ -26,6 +28,8 @@ import {
   formatSessionHeaderCard,
   formatSettledPromptBody,
   formatSubagentThreadName,
+  formatWorkStarterDone,
+  formatWorkThreadName,
   isAskChannelTopic,
   isPermissionOverwriteError,
   parseSessionTopic,
@@ -259,6 +263,184 @@ describe("PiDash 1:1 sidebar ordering planners", () => {
       { channelId: "ch-main", position: 0 },
       { channelId: "ch-peer-b", position: 2 },
     ]);
+  });
+});
+
+describe("per-turn Work Thread routing", () => {
+  function makeWorkHarness(guildChannelIds: string[], opts: { failFromMessage?: boolean; failStarter?: boolean } = {}) {
+    const guildSet = new Set(guildChannelIds);
+    let nextThread = 1;
+    let nextStarter = 1;
+    const startedFromMessage: Array<{ channelId: string; messageId: string; name: string; threadId: string }> = [];
+    const startedWithStarter: Array<{ channelId: string; starterText: string; name: string; messageId: string; threadId: string }> = [];
+    const threadMessages: Array<{ threadId: string; text: string }> = [];
+    const channelMessages: Array<{ channelId: string; text: string }> = [];
+    const editedMessages: Array<{ channelId: string; messageId: string; text: string }> = [];
+
+    const manager = createTurnWorkThreadManager({
+      isGuildSessionChannel: (channelId) => guildSet.has(channelId),
+      startThreadFromMessage: async (channelId, messageId, name) => {
+        if (opts.failFromMessage) throw new Error("Missing Permissions");
+        const threadId = `wt-${nextThread++}`;
+        startedFromMessage.push({ channelId, messageId, name, threadId });
+        return { threadId };
+      },
+      sendStarterAndStartThread: async (channelId, starterText, name) => {
+        if (opts.failStarter) throw new Error("Missing Permissions");
+        const messageId = `starter-${nextStarter++}`;
+        const threadId = `wt-${nextThread++}`;
+        startedWithStarter.push({ channelId, starterText, name, messageId, threadId });
+        return { messageId, threadId };
+      },
+      sendThreadMessage: async (threadId, text) => {
+        threadMessages.push({ threadId, text });
+      },
+      sendChannelMessage: async (channelId, text) => {
+        channelMessages.push({ channelId, text });
+      },
+      editChannelMessage: async (channelId, messageId, text) => {
+        editedMessages.push({ channelId, messageId, text });
+        return true;
+      },
+      now: () => new Date("2026-12-16T09:05:00Z"),
+    });
+
+    return { manager, startedFromMessage, startedWithStarter, threadMessages, channelMessages, editedMessages };
+  }
+
+  it("formats Work Thread names within 100 characters", () => {
+    assert.equal(formatWorkThreadName("Check PR 1812\n  CI status"), "Work: Check PR 1812 CI status");
+    assert.ok(formatWorkThreadName("x".repeat(200)).length <= 100);
+    assert.match(formatWorkThreadName("", new Date(2026, 11, 16, 8, 7)), /^Work · 08:07$/);
+    assert.equal(formatWorkStarterDone(1), "⚙️ Done (1 tool call)");
+    assert.equal(formatWorkStarterDone(4), "⚙️ Done (4 tool calls)");
+  });
+
+  it("creates no Work Thread for a turn with zero tool calls", async () => {
+    const h = makeWorkHarness(["ch-1"]);
+    h.manager.recordAnchor("s1", "ch-1", "msg-1", "Say hello");
+    await h.manager.finishTurn("s1");
+
+    assert.equal(h.startedFromMessage.length, 0);
+    assert.equal(h.startedWithStarter.length, 0);
+    assert.equal(h.editedMessages.length, 0);
+  });
+
+  it("lazily attaches one Work Thread to the prompt message on the first tool call", async () => {
+    const h = makeWorkHarness(["ch-1"]);
+    h.manager.recordAnchor("s1", "ch-1", "msg-1", "Fix discord tests");
+
+    await Promise.all([
+      h.manager.postToolLine("s1", "ch-1", "🔧 **read** — `a.ts`"),
+      h.manager.postToolLine("s1", "ch-1", "🔧 **bash** — `npm test`"),
+    ]);
+
+    assert.equal(h.startedFromMessage.length, 1);
+    assert.equal(h.startedFromMessage[0]?.messageId, "msg-1");
+    assert.equal(h.startedFromMessage[0]?.name, "Work: Fix discord tests");
+    assert.equal(h.channelMessages.length, 0);
+    assert.equal(h.threadMessages.length, 2);
+    assert.equal(h.manager.isWorkThread("wt-1"), true);
+  });
+
+  it("uses a starter message when no anchor exists and updates it on finishTurn", async () => {
+    const h = makeWorkHarness(["ch-1"]);
+    await h.manager.postToolLine("s1", "ch-1", "🔧 **read** — `a.ts`");
+    await h.manager.postToolLine("s1", "ch-1", "🔧 **edit** — `a.ts`");
+    await h.manager.finishTurn("s1");
+
+    assert.equal(h.startedWithStarter.length, 1);
+    assert.equal(h.startedWithStarter[0]?.starterText, DEFAULT_WORK_STARTER_TEXT);
+    assert.deepEqual(h.editedMessages, [
+      { channelId: "ch-1", messageId: "starter-1", text: "⚙️ Done (2 tool calls)" },
+    ]);
+  });
+
+  it("starts a fresh Work Thread on the next turn after finishTurn", async () => {
+    const h = makeWorkHarness(["ch-1"]);
+    h.manager.recordAnchor("s1", "ch-1", "msg-1", "Turn 1");
+    await h.manager.postToolLine("s1", "ch-1", "🔧 **read** — `a.ts`");
+    await h.manager.finishTurn("s1");
+
+    h.manager.recordAnchor("s1", "ch-1", "msg-2", "Turn 2");
+    await h.manager.postToolLine("s1", "ch-1", "🔧 **bash** — `pytest`");
+
+    assert.equal(h.startedFromMessage.length, 2);
+    assert.equal(h.startedFromMessage[0]?.threadId, "wt-1");
+    assert.equal(h.startedFromMessage[1]?.threadId, "wt-2");
+    assert.equal(h.threadMessages[0]?.threadId, "wt-1");
+    assert.equal(h.threadMessages[1]?.threadId, "wt-2");
+  });
+
+  it("keeps tool lines inline in DM channels", async () => {
+    const h = makeWorkHarness(["ch-guild"]);
+    await h.manager.postToolLine("s1", "dm-1", "🔧 **bash** — `ls`");
+
+    assert.equal(h.startedFromMessage.length, 0);
+    assert.equal(h.startedWithStarter.length, 0);
+    assert.deepEqual(h.channelMessages, [{ channelId: "dm-1", text: "🔧 **bash** — `ls`" }]);
+  });
+
+  it("falls back to inline channel posts when Work Thread creation fails", async () => {
+    const h = makeWorkHarness(["ch-1"], { failFromMessage: true, failStarter: true });
+    h.manager.recordAnchor("s1", "ch-1", "msg-1", "Run check");
+    await h.manager.postToolLine("s1", "ch-1", "🔧 **bash** — `npm test`");
+    await h.manager.postToolLine("s1", "ch-1", "🔧 **read** — `log.txt`");
+
+    assert.equal(h.threadMessages.length, 0);
+    assert.equal(h.channelMessages.length, 2);
+  });
+
+  it("sweeps persisted archived mappings and an already-empty Pi Archive category on delete-mode startup", async () => {
+    const channels: GuildChannelRecord[] = [
+      { id: "cat-archive", name: DEFAULT_ARCHIVE_CATEGORY_NAME, type: "category", parentId: null },
+      { id: "ch-stale-archived", name: "pr-1807-cwd-boundary", type: "text", parentId: "cat-archive", topic: null },
+    ];
+    const deleted: string[] = [];
+    const manager = createGuildChannelManager({
+      guildId: "g1",
+      cleanupMode: "delete",
+      allowedUsers: new Set(["u1"]),
+      allowAll: false,
+      getBotUserId: () => "bot1",
+      listGuildChannels: async () => channels.map((c) => ({ ...c })),
+      createCategory: async (name) => {
+        const rec: GuildChannelRecord = { id: `cat-${name}`, name, type: "category", parentId: null };
+        channels.push(rec);
+        return rec;
+      },
+      createTextChannel: async ({ name, parentId, topic }) => {
+        const rec: GuildChannelRecord = { id: `ch-${name}`, name, type: "text", parentId, topic: topic ?? null };
+        channels.push(rec);
+        return rec;
+      },
+      moveChannelToCategory: async () => {},
+      deleteChannel: async (id) => {
+        deleted.push(id);
+        const idx = channels.findIndex((c) => c.id === id);
+        if (idx >= 0) channels.splice(idx, 1);
+      },
+      isSessionLive: () => false,
+      initialMappings: {
+        "dead-peer-1": {
+          channelId: "ch-stale-archived",
+          channelName: "pr-1807-cwd-boundary",
+          guildId: "g1",
+          cwd: "/work/pi-config",
+          projectName: "pi-config",
+          categoryId: "cat-archive",
+          status: "archived",
+          updatedAt: 1,
+        },
+      },
+    });
+
+    await manager.reconcileActiveSessions([]);
+
+    assert.deepEqual(deleted, ["ch-stale-archived", "cat-archive"]);
+    assert.equal(manager.getStatusSnapshot().archiveCategoryId, null);
+    assert.equal(manager.getMappings()["dead-peer-1"], undefined);
+    manager.dispose();
   });
 });
 
@@ -1742,7 +1924,7 @@ describe("setupDiscordBot dedicated guild channel mode wiring", () => {
         topic: data.topic ?? null,
         guildId: "guild-99",
         createdTimestamp: Date.now() + seq,
-        isTextBased: () => data.type === 0,
+        isTextBased: () => data.type === 0 || data.type === 11,
         send: async (payload: any) => {
           const msgId = `msg-${++seq}`;
           const list = sentByChannel.get(ch.id) ?? [];
@@ -1902,12 +2084,15 @@ describe("setupDiscordBot dedicated guild channel mode wiring", () => {
       await new Promise((r) => setTimeout(r, 15));
       assert.equal(handle.getStatus().mappedSessions.length, 1);
 
-      // Streaming tool announcement reaches #alpha even with 0 watched users
+      // Streaming tool announcement routes into a lazy per-turn Work Thread under #alpha even with 0 watched users
       for (const hook of piEventHooks) {
         hook("101:/work/alpha", { type: "tool_execution_start", toolName: "bash", args: { command: "npm test" } });
       }
       await new Promise((r) => setTimeout(r, 15));
-      assert.ok((sentByChannel.get(alphaChannelId) ?? []).some((m) => String(m.content).includes("bash")));
+      const workThread = [...guildChannelsMap.values()].find((c) => c.type === 11 && c.parentId === alphaChannelId);
+      assert.ok(workThread, "expected lazy per-turn Work Thread under #alpha");
+      assert.ok((sentByChannel.get(workThread.id) ?? []).some((m) => String(m.content).includes("bash")));
+      assert.ok(!(sentByChannel.get(alphaChannelId) ?? []).some((m) => String(m.content).includes("bash")));
 
       // Unauthorized user message in #alpha is rejected fail-closed
       const unauthReplies: string[] = [];

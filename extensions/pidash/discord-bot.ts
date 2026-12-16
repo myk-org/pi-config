@@ -54,6 +54,7 @@ import {
 import {
   createGuildChannelManager,
   createMirroredPromptTracker,
+  createTurnWorkThreadManager,
   deriveProjectName,
   formatAskUserMirrorBody,
   shouldSkipSubagentThread,
@@ -70,7 +71,7 @@ import {
   WATCH_OPTION_NAME,
   type SessionSummary,
 } from "../shared/chat/chat-sessions.ts";
-import { streamingView, toolLine } from "../shared/chat/chat-events.ts";
+import { extractToolCallId, streamingView, toolLine } from "../shared/chat/chat-events.ts";
 import { createChatBridge, initialChatRuntime, type ChatBridge, type ChatRuntimeState } from "../shared/chat/chat-bridge.ts";
 import type { ChatAdapter, ChatCapabilities, ChatTarget } from "../shared/chat/chat-types.ts";
 import { parseEnvFile, resolveDiscordConfig } from "./discord-config.ts";
@@ -178,7 +179,7 @@ export function setupDiscordBot(opts: {
     ContainerBuilder, TextDisplayBuilder, SeparatorBuilder, MessageFlags,
     SeparatorSpacingSize, ApplicationIntegrationType, InteractionContextType,
     ContextMenuCommandBuilder, ApplicationCommandType,
-    ChannelType, OverwriteType, PermissionsBitField,
+    ChannelType, OverwriteType, PermissionsBitField, ThreadAutoArchiveDuration,
   } = _require("discord.js");
 
   const discord = new DiscordClient({
@@ -534,6 +535,56 @@ export function setupDiscordBot(opts: {
     log,
   });
 
+  const seenSubagentToolCalls = new Map<string, Set<string>>();
+
+  const turnWorkThreads = createTurnWorkThreadManager({
+    isGuildSessionChannel: (channelId) => Boolean(guildChannels && guildChannels.sessionIdForChannel(channelId)),
+    startThreadFromMessage: async (channelId, messageId, name) => {
+      const ch: any = await discord.channels.fetch(channelId);
+      if (!ch?.messages?.fetch) throw new Error(`channel ${channelId} does not support messages.fetch`);
+      const msg: any = await ch.messages.fetch(messageId);
+      if (!msg?.startThread) throw new Error(`message ${messageId} does not support startThread`);
+      const thread: any = await msg.startThread({
+        name,
+        autoArchiveDuration: ThreadAutoArchiveDuration?.OneHour ?? 60,
+        reason: "pi turn tool calls",
+      });
+      return { threadId: String(thread.id) };
+    },
+    sendStarterAndStartThread: async (channelId, starterText, name) => {
+      const ch: any = await discord.channels.fetch(channelId);
+      if (!ch?.send) throw new Error(`channel ${channelId} is not sendable`);
+      const flags = MessageFlags?.SuppressNotifications;
+      const starter: any = await ch.send({
+        content: starterText,
+        ...NO_MENTIONS,
+        ...(flags ? { flags } : {}),
+      });
+      try {
+        if (!starter?.startThread) throw new Error("starter message does not support startThread");
+        const thread: any = await starter.startThread({
+          name,
+          autoArchiveDuration: ThreadAutoArchiveDuration?.OneHour ?? 60,
+          reason: "pi turn tool calls",
+        });
+        return { messageId: String(starter.id), threadId: String(thread.id) };
+      } catch (error) {
+        await starter?.delete?.().catch(() => {});
+        throw error;
+      }
+    },
+    sendThreadMessage: async (threadId, text) => {
+      await sendText(threadId, text, undefined, { suppressNotifications: true });
+    },
+    sendChannelMessage: async (channelId, text) => {
+      await sendText(channelId, text);
+    },
+    editChannelMessage: async (channelId, messageId, text) => {
+      return editText(channelId, messageId, text);
+    },
+    log,
+  });
+
   if (config.guildId) {
     const GUILD_TEXT_TYPE = ChannelType?.GuildText ?? 0;
     const GUILD_CATEGORY_TYPE = ChannelType?.GuildCategory ?? 4;
@@ -709,6 +760,7 @@ export function setupDiscordBot(opts: {
           if (guildRuntimeState.promptOnlyTargets) delete guildRuntimeState.promptOnlyTargets[sessionId];
           if (guildRuntimeState.streams) delete guildRuntimeState.streams[sessionId];
           if (guildRuntimeState.pendingPrompts) delete guildRuntimeState.pendingPrompts[sessionId];
+          turnWorkThreads.clearSession(sessionId);
           void mirroredPrompts.settleForSession(sessionId, null, "cancelled");
         }
       },
@@ -756,6 +808,15 @@ export function setupDiscordBot(opts: {
       if (!state) return;
       if (active) startTyping(state, channelId);
       else clearTyping(state);
+    },
+    async sendToolLine(target: ChatTarget, sessionId: string, text: string): Promise<void> {
+      await turnWorkThreads.postToolLine(sessionId, target.threadId || target.channelId, text);
+    },
+    onUserMessageSent(target: ChatTarget, sessionId: string, messageId: string, text: string): void {
+      turnWorkThreads.recordAnchor(sessionId, target.threadId || target.channelId, messageId, text);
+    },
+    async onTurnEnd(_target: ChatTarget, sessionId: string): Promise<void> {
+      await turnWorkThreads.finishTurn(sessionId);
     },
   };
 
@@ -886,9 +947,29 @@ export function setupDiscordBot(opts: {
         })
       ) {
         const inner = event?.event;
-        if (inner?.type === "tool_execution_start" || inner?.type === "tool_call") {
-          const line = toolLine({ ...inner, ...(inner?.toolCall || {}) });
-          if (line) void guildChannels.forwardSubagentProgress(sessionId, line);
+        if (inner?.type === "tool_execution_start") {
+          const callId = extractToolCallId(inner);
+          let duplicate = false;
+          if (callId) {
+            let seen = seenSubagentToolCalls.get(sessionId);
+            if (!seen) {
+              seen = new Set<string>();
+              seenSubagentToolCalls.set(sessionId, seen);
+            }
+            if (seen.has(callId)) {
+              duplicate = true;
+            } else {
+              if (seen.size >= 256) {
+                const oldest = seen.values().next().value;
+                if (oldest !== undefined) seen.delete(oldest);
+              }
+              seen.add(callId);
+            }
+          }
+          if (!duplicate) {
+            const line = toolLine({ ...inner, ...(inner?.toolCall || {}) });
+            if (line) void guildChannels.forwardSubagentProgress(sessionId, line);
+          }
         } else if (inner?.type === "message_end" && inner?.message?.role === "assistant") {
           const content = inner.message.content;
           const text = Array.isArray(content)
@@ -902,6 +983,7 @@ export function setupDiscordBot(opts: {
       return;
     }
     if (event?.type === "subagent_removed") {
+      seenSubagentToolCalls.delete(sessionId);
       if (guildChannels) {
         void guildChannels.onSubagentRemoved(sessionId);
       }
@@ -1864,6 +1946,16 @@ export function setupDiscordBot(opts: {
       guildChannels &&
       config.guildId &&
       message.guildId === config.guildId &&
+      turnWorkThreads.isWorkThread(String(message.channelId ?? ""))
+    ) {
+      await message.reply("This tool-activity thread is read-only. Send prompts in the session channel.").catch(() => {});
+      return;
+    }
+
+    if (
+      guildChannels &&
+      config.guildId &&
+      message.guildId === config.guildId &&
       guildChannels.isAskChannel(String(message.channelId ?? ""))
     ) {
       await message.reply("Use the attached buttons, dropdown, or Answer button on a prompt to reply, or message the session's channel directly.").catch(() => {});
@@ -2084,6 +2176,7 @@ export function setupDiscordBot(opts: {
     if (isGuildSessionChannel) {
       bridge.expectEcho(guildRuntimeState, targetSessionId, fullText);
       recordGuildLastPrompt(targetSessionId, lastPromptEntry);
+      turnWorkThreads.recordAnchor(targetSessionId, String(message.channelId ?? ""), String(message.id ?? ""), text || fullText);
     } else {
       bridge.expectEcho(state, targetSessionId, fullText);
     }
