@@ -2157,6 +2157,58 @@ describe("discord messageCreate routing (dedicated server mode)", () => {
     assert.match(sendCall.edits[0]?.content ?? "", /Sent message to \*\*worker-1\*\*/);
   });
 
+  it("omits literal project all when forwarding /coms send", async () => {
+    const bot = guildSessionBot();
+    const origSend = bot.clients.get("s1").ws.send;
+    bot.clients.get("s1").ws.send = (raw: string) => {
+      origSend(raw);
+      const parsed = JSON.parse(raw);
+      if (parsed.command === "coms-send") {
+        setImmediate(() => {
+          for (const hook of bot.hooks) {
+            hook("s1", { type: "coms-send-result", requestId: parsed.requestId, ok: true, target: parsed.target, msg_id: "m-2" });
+          }
+        });
+      }
+    };
+
+    const sendCall = makeSlash("coms", { action: "send", peer: "worker-1", message: "hi", project: "all" });
+    await bot.interaction(sendCall.interaction);
+    const dispatched: any = bot.sends.find((s: any) => s.command === "coms-send");
+    assert.ok(dispatched);
+    assert.equal(dispatched.project, undefined);
+  });
+
+  it("filters /coms list by explicit project option", async () => {
+    const bot = guildSessionBot();
+    const origSend = bot.clients.get("s1").ws.send;
+    bot.clients.get("s1").ws.send = (raw: string) => {
+      origSend(raw);
+      const parsed = JSON.parse(raw);
+      if (parsed.command === "coms-peers") {
+        setImmediate(() => {
+          for (const hook of bot.hooks) {
+            hook("s1", {
+              type: "coms-peers",
+              requestId: parsed.requestId,
+              ownProject: "proj-a",
+              peers: [
+                { name: "peer-a", project: "proj-a", busy: false },
+                { name: "peer-b", project: "proj-b", busy: false },
+              ],
+              stoppedPeers: [],
+            });
+          }
+        });
+      }
+    };
+
+    const listCall = makeSlash("coms", { action: "list", project: "proj-b" });
+    await bot.interaction(listCall.interaction);
+    assert.match(listCall.edits[0]?.content ?? "", /peer-b/);
+    assert.doesNotMatch(listCall.edits[0]?.content ?? "", /peer-a/);
+  });
+
   it("forwards /coms kill to the watched session", async () => {
     const bot = guildSessionBot();
     const origSend = bot.clients.get("s1").ws.send;

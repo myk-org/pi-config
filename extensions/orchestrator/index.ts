@@ -232,6 +232,10 @@ export default function (pi: ExtensionAPI) {
       } catch (vecErr: any) {
         log.debug("pidash_memory_search_vector_skipped", { error: vecErr?.message || String(vecErr) });
       }
+      const topicIdByKey = new Map<string, string>();
+      for (const e of filtered) {
+        if (e.id) topicIdByKey.set(`${e.category}:${e.text}`, e.id);
+      }
       const seen = new Set<string>();
       const merged: Array<{ text: string; category: string; pinned: boolean; similarity?: number }> = [];
       for (const hit of [...vectorMatches, ...keywordMatches]) {
@@ -244,8 +248,9 @@ export default function (pi: ExtensionAPI) {
         .map((entry) => {
           const hash = entryHash(`- [${entry.category}] ${entry.text}`);
           const scored = scores.entries[hash];
+          const stableId = topicIdByKey.get(`${entry.category}:${entry.text}`) || scored?.id || hash.slice(0, 8);
           return {
-            id: scored?.id || hash.slice(0, 8),
+            id: stableId,
             category: entry.category,
             text: entry.text,
             pinned: entry.pinned,
@@ -360,24 +365,37 @@ export default function (pi: ExtensionAPI) {
       const annotated = entries.map((e) => {
         const hash = entryHash(`- [${e.category}] ${e.text}`);
         const scored = scores.entries[hash];
-        return { ...e, hash, id: scored?.id || hash.slice(0, 8) };
+        const topicId = typeof e.id === "string" && e.id.trim() ? e.id.trim() : undefined;
+        const scoreId = typeof scored?.id === "string" && scored.id.trim() ? scored.id.trim() : undefined;
+        return { ...e, hash, topicId, scoreId, id: topicId || scoreId || hash.slice(0, 8) };
       });
-      // 1. Exact ID or hash match
+      // 1. Exact stable ID (topic {#id}, score id, full hash, or >=8-char hash prefix)
       const idMatches = annotated.filter(
         (e) =>
+          (e.topicId !== undefined && e.topicId.toLowerCase() === needle) ||
+          (e.scoreId !== undefined && e.scoreId.toLowerCase() === needle) ||
           e.id.toLowerCase() === needle ||
           e.hash.toLowerCase() === needle ||
-          (needle.length >= 6 && e.hash.toLowerCase().startsWith(needle)),
+          (needle.length >= 8 && e.hash.toLowerCase().startsWith(needle)),
       );
-      // 2. Exact text match
+      // 2. Exact full text match (case-insensitive)
       const exactMatches = idMatches.length > 0
         ? idMatches
         : annotated.filter((e) => e.text.toLowerCase() === needle);
-      // 3. Substring match
-      const matches = exactMatches.length > 0
-        ? exactMatches
-        : annotated.filter((e) => e.text.toLowerCase().includes(needle));
-      if (matches.length === 0) {
+
+      if (exactMatches.length === 0) {
+        // Never auto-delete + tombstone on a loose substring fragment; return candidates with IDs instead.
+        const partialMatches = annotated.filter((e) => e.text.toLowerCase().includes(needle));
+        if (partialMatches.length > 0) {
+          pi.events.emit("pidash:memory-forget-result", {
+            ...(requestId ? { requestId } : {}),
+            ok: false,
+            ambiguous: true,
+            candidates: partialMatches.slice(0, 5).map((m) => ({ id: m.id, category: m.category, text: m.text })),
+            message: `Found ${partialMatches.length} memory entry(ies) matching "${query}". Pass an exact entry ID (e.g. ${partialMatches[0].id}) or exact text to forget.`,
+          });
+          return;
+        }
         pi.events.emit("pidash:memory-forget-result", {
           ...(requestId ? { requestId } : {}),
           ok: false,
@@ -385,17 +403,17 @@ export default function (pi: ExtensionAPI) {
         });
         return;
       }
-      if (matches.length > 1) {
+      if (exactMatches.length > 1) {
         pi.events.emit("pidash:memory-forget-result", {
           ...(requestId ? { requestId } : {}),
           ok: false,
           ambiguous: true,
-          candidates: matches.slice(0, 5).map((m) => ({ id: m.id, category: m.category, text: m.text })),
-          message: `Multiple memories (${matches.length}) matched "${query}". Refine your query or pass an entry ID.`,
+          candidates: exactMatches.slice(0, 5).map((m) => ({ id: m.id, category: m.category, text: m.text })),
+          message: `Multiple memories (${exactMatches.length}) matched "${query}". Pass a specific entry ID or category.`,
         });
         return;
       }
-      const target = matches[0];
+      const target = exactMatches[0];
       const removed = removeMemoryEntry(cwd, target.category, target.text, { recordTombstone: true });
       const ok = removed.status === "removed";
       log.info("pidash_memory_forget_result", { ok, status: removed.status, category: target.category });

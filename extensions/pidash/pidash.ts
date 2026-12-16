@@ -788,12 +788,36 @@ export interface LiveMcpReconnectResult {
 }
 
 const MCP_SERVER_NAME_INVALID_RE = /[\s\r\n\0]/;
-const DEFAULT_MCP_RECONNECT_TIMEOUT_MS = 30_000;
+const DEFAULT_MCP_RECONNECT_TIMEOUT_MS = 25_000;
+const DEFAULT_MCP_RECONNECT_ALL_TIMEOUT_MS = 85_000;
 
-function isMcpReconnectNotification(msg: string, level: string | undefined, serverName: string): boolean {
-  if (level === "error" || level === "warning") return true;
-  if (msg.includes(serverName)) return true;
-  return /\bmcp\b|reconnected/i.test(msg);
+/**
+ * Classify a `ctx.ui.notify` call emitted while `/mcp reconnect <serverName>` is running.
+ * Returns a terminal outcome only for exact `builtin:mcp` reconnect notifications (or explicit
+ * error notifications), ignoring unrelated extension warnings or intermediate progress toasts.
+ */
+export function classifyMcpReconnectNotification(
+  msg: string,
+  level: string | undefined,
+  serverName: string,
+): { ok: boolean; output: string } | null {
+  const text = msg.trim();
+  if (!text) return null;
+  if (text.startsWith(`Reconnected to MCP server "${serverName}"`)) {
+    return { ok: true, output: text };
+  }
+  if (
+    text === `No MCP server named "${serverName}".` ||
+    text === `MCP server "${serverName}" is disabled.` ||
+    text === "No enabled MCP server to reconnect." ||
+    text.startsWith("Usage: /mcp")
+  ) {
+    return { ok: false, output: text };
+  }
+  if (level === "error") {
+    return { ok: false, output: text };
+  }
+  return null;
 }
 
 /**
@@ -807,6 +831,7 @@ export async function runLiveMcpReconnect(opts: {
   ctx?: any;
   mcpListFn?: typeof mcpList;
   timeoutMs?: number;
+  totalTimeoutMs?: number;
 }): Promise<LiveMcpReconnectResult> {
   const rawServer = typeof opts.server === "string" ? opts.server.trim() : "";
   const isAll = !rawServer || rawServer.toLowerCase() === "all";
@@ -846,12 +871,22 @@ export async function runLiveMcpReconnect(opts: {
     }
   }
 
-  const timeoutMs =
+  const perServerTimeoutMs =
     typeof opts.timeoutMs === "number" && Number.isFinite(opts.timeoutMs) && opts.timeoutMs > 0
       ? opts.timeoutMs
       : DEFAULT_MCP_RECONNECT_TIMEOUT_MS;
+  const totalBudgetMs =
+    typeof opts.totalTimeoutMs === "number" && Number.isFinite(opts.totalTimeoutMs) && opts.totalTimeoutMs > 0
+      ? opts.totalTimeoutMs
+      : isAll
+        ? DEFAULT_MCP_RECONNECT_ALL_TIMEOUT_MS
+        : perServerTimeoutMs;
+  const deadlineAt = Date.now() + totalBudgetMs;
 
-  const reconnectSingle = async (serverName: string): Promise<{ ok: boolean; output: string }> => {
+  const reconnectSingle = async (
+    serverName: string,
+    singleTimeoutMs: number,
+  ): Promise<{ ok: boolean; output: string }> => {
     const ui = opts.ctx?.ui;
     const origNotify = ui && typeof ui.notify === "function" ? ui.notify : null;
     let patched = false;
@@ -874,15 +909,8 @@ export async function runLiveMcpReconnect(opts: {
     };
 
     const wrappedNotify = function (this: any, msg: unknown, level?: string) {
-      const text = String(msg ?? "").trim();
-      if (isMcpReconnectNotification(text, level, serverName)) {
-        const isFailure =
-          level === "error" ||
-          level === "warning" ||
-          /^No (?:enabled )?MCP server\b/i.test(text) ||
-          /^Usage:\s*\/mcp\b/i.test(text);
-        settle({ ok: !isFailure, output: text || (isFailure ? "MCP reconnect failed." : `Reconnected "${serverName}".`) });
-      }
+      const classified = classifyMcpReconnectNotification(String(msg ?? ""), level, serverName);
+      if (classified) settle(classified);
       return origNotify?.call(this, msg, level);
     };
 
@@ -899,7 +927,7 @@ export async function runLiveMcpReconnect(opts: {
       if (patched) {
         timer = setTimeout(() => {
           settle({ ok: false, output: `Timed out waiting for MCP server "${serverName}" to reconnect.` });
-        }, timeoutMs);
+        }, Math.max(1, singleTimeoutMs));
       }
 
       const sendResult = opts.pi.sendUserMessage(`/mcp reconnect ${serverName}`, {
@@ -935,12 +963,19 @@ export async function runLiveMcpReconnect(opts: {
   };
 
   if (!isAll) {
-    const res = await reconnectSingle(rawServer);
+    const res = await reconnectSingle(rawServer, perServerTimeoutMs);
     return { ok: res.ok, server: rawServer, output: res.output };
   }
 
   const listFn = opts.mcpListFn ?? mcpList;
-  const listed = await listFn(opts.cwd);
+  let listed: Awaited<ReturnType<typeof mcpList>>;
+  try {
+    listed = await listFn(opts.cwd);
+  } catch (e: any) {
+    const errMsg = e instanceof Error ? e.message : String(e);
+    log.warn("mcp_reconnect_list_threw", { error: errMsg });
+    return { ok: false, server: "all", output: `Failed to list MCP servers: ${errMsg}` };
+  }
   if (listed.error && (!Array.isArray(listed.servers) || listed.servers.length === 0)) {
     return { ok: false, server: "all", output: listed.error };
   }
@@ -961,7 +996,13 @@ export async function runLiveMcpReconnect(opts: {
   const lines: string[] = [];
   let failed = 0;
   for (const name of names) {
-    const res = await reconnectSingle(name);
+    const remainingMs = deadlineAt - Date.now();
+    if (remainingMs <= 0) {
+      failed += 1;
+      lines.push(`✗ ${name}: Timed out (overall reconnect budget exhausted).`);
+      continue;
+    }
+    const res = await reconnectSingle(name, Math.min(perServerTimeoutMs, remainingMs));
     if (!res.ok) failed += 1;
     lines.push(`${res.ok ? "✓" : "✗"} ${name}: ${res.output}`);
   }
@@ -1818,30 +1859,49 @@ export function registerPidash(
           const cwd = client.lastCtx?.cwd || process.cwd();
           const serverArg = typeof parsed.server === "string" ? parsed.server : "";
           const requestId = typeof parsed.requestId === "string" ? parsed.requestId : undefined;
+          const totalTimeoutMs =
+            typeof parsed.totalTimeoutMs === "number" && Number.isFinite(parsed.totalTimeoutMs) && parsed.totalTimeoutMs > 0
+              ? parsed.totalTimeoutMs
+              : undefined;
+          const fallbackServer = serverArg.trim() || "all";
           const runReconnect = async () => {
-            const liveCtx = firstLiveExtensionCtx(lastCmdCtx, execCtx, client.lastCtx);
-            const result = await runLiveMcpReconnect({
-              server: serverArg,
-              cwd,
-              pi: pi as any,
-              ctx: liveCtx,
-            });
-            if (result.ok) {
-              log.info("mcp-reconnect from client succeeded", { server: result.server });
-            } else {
-              log.warn("mcp-reconnect from client failed", { server: result.server, output: result.output });
+            try {
+              const liveCtx = firstLiveExtensionCtx(lastCmdCtx, execCtx, client.lastCtx);
+              const result = await runLiveMcpReconnect({
+                server: serverArg,
+                cwd,
+                pi: pi as any,
+                ctx: liveCtx,
+                ...(totalTimeoutMs !== undefined ? { totalTimeoutMs } : {}),
+              });
+              if (result.ok) {
+                log.info("mcp-reconnect from client succeeded", { server: result.server });
+              } else {
+                log.warn("mcp-reconnect from client failed", { server: result.server, output: result.output });
+              }
+              client.send({
+                type: "mcp-op-result",
+                op: "reconnect",
+                server: result.server,
+                ok: result.ok,
+                output: result.output,
+                ...(requestId ? { requestId } : {}),
+              });
+            } catch (err: any) {
+              const errMsg = err instanceof Error ? err.message : String(err);
+              log.warn("mcp-reconnect unexpected failure", { server: fallbackServer, error: errMsg });
+              client.send({
+                type: "mcp-op-result",
+                op: "reconnect",
+                server: fallbackServer,
+                ok: false,
+                output: errMsg || "MCP reconnect failed.",
+                ...(requestId ? { requestId } : {}),
+              });
             }
-            client.send({
-              type: "mcp-op-result",
-              op: "reconnect",
-              server: result.server,
-              ok: result.ok,
-              output: result.output,
-              ...(requestId ? { requestId } : {}),
-            });
           };
+          // Serialize reconnects without blocking handleWsMessage for other commands.
           mcpReconnectTail = mcpReconnectTail.then(runReconnect, runReconnect);
-          await mcpReconnectTail;
         }
         if (parsed.command === "mcp-login" && parsed.server) {
           const cwd = client.lastCtx?.cwd || process.cwd();

@@ -2200,12 +2200,16 @@ export function setupDiscordBot(opts: {
           return;
         }
         await interaction.deferReply({ ephemeral: true }).catch(() => {});
+        const isAllReconnect = targetServer.toLowerCase() === "all";
         const res = await router.requestSessionEvent({
           sessionId: targetSessionId,
           command: "mcp-reconnect",
-          payload: { server: targetServer },
+          payload: {
+            server: targetServer,
+            totalTimeoutMs: isAllReconnect ? 85_000 : 28_000,
+          },
           eventType: "mcp-op-result",
-          timeoutMs: 35_000,
+          timeoutMs: isAllReconnect ? 95_000 : 35_000,
           requestIdPrefix: "discord-mcp-reconnect",
         });
         const content = res.ok
@@ -2860,11 +2864,15 @@ export function setupDiscordBot(opts: {
 
       const cmdName = action === "reconnect" ? "mcp-reconnect" : action === "login" ? "mcp-login" : "mcp-logout";
       const targetServer = action === "reconnect" ? (server || "all") : server;
-      const timeoutMs = action === "login" ? 60_000 : action === "reconnect" ? 35_000 : 15_000;
+      const isAllReconnect = action === "reconnect" && targetServer.toLowerCase() === "all";
+      const timeoutMs = action === "login" ? 60_000 : isAllReconnect ? 95_000 : action === "reconnect" ? 35_000 : 15_000;
       const res = await router.requestSessionEvent({
         sessionId: watched,
         command: cmdName,
-        payload: { server: targetServer },
+        payload: {
+          server: targetServer,
+          ...(action === "reconnect" ? { totalTimeoutMs: isAllReconnect ? 85_000 : 28_000 } : {}),
+        },
         eventType: "mcp-op-result",
         timeoutMs,
         requestIdPrefix: `discord-mcp-${action}`,
@@ -2888,7 +2896,9 @@ export function setupDiscordBot(opts: {
       }
       const peer = String(interaction.options?.getString?.("peer") || "").trim();
       const messageText = String(interaction.options?.getString?.("message") || "").trim();
-      const project = String(interaction.options?.getString?.("project") || "").trim();
+      const rawProject = String(interaction.options?.getString?.("project") || "").trim();
+      const isAllProjects = rawProject.toLowerCase() === "all";
+      const explicitProject = rawProject && !isAllProjects ? rawProject : undefined;
 
       if (action === "send" && (!peer || !messageText)) {
         await acknowledge(interaction, "Both `peer` and `message` are required: `/coms action:send peer:<name> message:<text>`.");
@@ -2901,10 +2911,11 @@ export function setupDiscordBot(opts: {
 
       await interaction.deferReply({ ephemeral: true }).catch(() => {});
       if (action === "list") {
+        const requestScope = isAllProjects || Boolean(explicitProject) ? "all" : "project";
         const res = await router.requestSessionEvent({
           sessionId: watched,
           command: "coms-peers",
-          payload: { scope: project === "all" ? "all" : "project" },
+          payload: { scope: requestScope },
           eventType: "coms-peers",
           timeoutMs: 10_000,
           requestIdPrefix: "discord-coms-list",
@@ -2916,16 +2927,25 @@ export function setupDiscordBot(opts: {
           }).catch(() => {});
           return;
         }
-        const livePeers = Array.isArray(res.value?.peers) ? res.value.peers : [];
-        const stoppedPeers = Array.isArray(res.value?.stoppedPeers) ? res.value.stoppedPeers : [];
-        if (livePeers.length > 0 || stoppedPeers.length > 0) {
-          rememberBounded(comsAutocompleteCache, watched, { fetchedAt: Date.now(), peers: livePeers, stoppedPeers });
+        const rawLivePeers: DiscordComsPeerRecord[] = Array.isArray(res.value?.peers) ? res.value.peers : [];
+        const rawStoppedPeers: DiscordComsPeerRecord[] = Array.isArray(res.value?.stoppedPeers) ? res.value.stoppedPeers : [];
+        const livePeers = explicitProject
+          ? rawLivePeers.filter((p) => p?.project === explicitProject)
+          : rawLivePeers;
+        const stoppedPeers = explicitProject
+          ? rawStoppedPeers.filter((p) => p?.project === explicitProject)
+          : rawStoppedPeers;
+        if (rawLivePeers.length > 0 || rawStoppedPeers.length > 0) {
+          rememberBounded(comsAutocompleteCache, watched, { fetchedAt: Date.now(), peers: rawLivePeers, stoppedPeers: rawStoppedPeers });
         }
+        const displayPayload = explicitProject
+          ? { ...res.value, peers: livePeers, stoppedPeers, ownProject: explicitProject }
+          : res.value;
         await interaction.editReply({
-          content: formatComsListResponse(res.value, router.sessionName(watched)),
+          content: formatComsListResponse(displayPayload, router.sessionName(watched)),
           ...NO_MENTIONS,
         }).catch((error: any) => log.warn("coms list reply failed", { error: String(error) }));
-        log.info("coms listed", { session: watched, live: livePeers.length, stopped: stoppedPeers.length });
+        log.info("coms listed", { session: watched, project: explicitProject ?? requestScope, live: livePeers.length, stopped: stoppedPeers.length });
         return;
       }
 
@@ -2954,7 +2974,7 @@ export function setupDiscordBot(opts: {
           payload: {
             target: peer,
             prompt: messageText,
-            ...(project ? { project } : {}),
+            ...(explicitProject ? { project: explicitProject } : {}),
           },
           eventType: "coms-send-result",
           timeoutMs: 15_000,
@@ -2976,8 +2996,8 @@ export function setupDiscordBot(opts: {
           command: "coms-kill",
           payload: {
             name: peer,
-            ...(project && project !== "all" ? { project } : {}),
-            scope: project === "all" ? "all" : "project",
+            ...(explicitProject ? { project: explicitProject } : {}),
+            scope: isAllProjects ? "all" : "project",
           },
           eventType: "coms-kill-result",
           timeoutMs: 15_000,
@@ -2999,8 +3019,8 @@ export function setupDiscordBot(opts: {
         command: "coms-revive",
         payload: {
           name: peer,
-          ...(project && project !== "all" ? { project } : {}),
-          scope: project === "all" ? "all" : "project",
+          ...(explicitProject ? { project: explicitProject } : {}),
+          scope: isAllProjects ? "all" : "project",
         },
         eventType: "coms-revive-result",
         timeoutMs: 20_000,

@@ -947,8 +947,11 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
                 pi.events.on("pidash:coms-revive", async (data: unknown) => {
                     const req = data as { requestId?: string; name?: string; project?: string; scope?: string } | undefined;
                     const name = typeof req?.name === "string" ? req.name.trim() : "";
-                    const project = typeof req?.project === "string" && req.project.trim() ? req.project.trim() : ownProject();
-                    const scope: "project" | "all" = req?.scope === "all" ? "all" : "project";
+                    const rawProject = typeof req?.project === "string" ? req.project.trim() : "";
+                    const explicitProject = rawProject && rawProject.toLowerCase() !== "all" ? rawProject : undefined;
+                    const scope: "project" | "all" =
+                        explicitProject ? "project" : req?.scope === "all" || rawProject.toLowerCase() === "all" ? "all" : "project";
+                    const targetProject = explicitProject ?? (scope === "all" ? undefined : ownProject());
                     pidashInterested = true;
                     if (!name) {
                         pi.events.emit("pidash:coms-revive-result", {
@@ -960,29 +963,51 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
                     }
                     try {
                         const liveRows = getRegistry().readLiveRows();
-                        const alreadyLive = liveRows.find(
-                            (r) => r.name === name && (scope === "all" || r.project === project),
+                        const liveMatches = liveRows.filter(
+                            (r) => r.name === name && (!targetProject || r.project === targetProject),
                         );
-                        if (alreadyLive) {
+                        const stoppedMatches = listStoppedSupervisedPeers(readSupervisionRecords(), liveRows, {
+                            project: targetProject,
+                        }).filter((r) => r.name === name);
+
+                        if (targetProject) {
+                            if (liveMatches.length > 0) {
+                                pi.events.emit("pidash:coms-revive-result", {
+                                    requestId: req?.requestId,
+                                    ok: false,
+                                    name,
+                                    project: liveMatches[0].project,
+                                    message: `Peer "${name}" is already running in project "${liveMatches[0].project}".`,
+                                });
+                                return;
+                            }
+                        } else if (stoppedMatches.length > 1) {
+                            const projects = stoppedMatches.map((r) => r.project).join(", ");
                             pi.events.emit("pidash:coms-revive-result", {
                                 requestId: req?.requestId,
                                 ok: false,
                                 name,
-                                project: alreadyLive.project,
-                                message: `Peer "${name}" is already running.`,
+                                message: `Multiple stopped peers named "${name}" exist across projects (${projects}). Specify a project.`,
+                            });
+                            return;
+                        } else if (stoppedMatches.length === 0 && liveMatches.length > 0) {
+                            pi.events.emit("pidash:coms-revive-result", {
+                                requestId: req?.requestId,
+                                ok: false,
+                                name,
+                                project: liveMatches[0].project,
+                                message: `Peer "${name}" is already running in project "${liveMatches[0].project}".`,
                             });
                             return;
                         }
-                        const stopped = listStoppedSupervisedPeers(readSupervisionRecords(), liveRows, {
-                            project: scope === "all" ? undefined : project,
-                        });
-                        const targetRow = stopped.find((r) => r.name === name);
+
+                        const targetRow = stoppedMatches[0];
                         if (!targetRow) {
                             pi.events.emit("pidash:coms-revive-result", {
                                 requestId: req?.requestId,
                                 ok: false,
                                 name,
-                                project,
+                                project: targetProject ?? ownProject(),
                                 message: `No stopped supervised peer named "${name}" found to revive.`,
                             });
                             return;
@@ -1012,12 +1037,12 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
                         emitPidashComsSnapshot(scope);
                     } catch (err) {
                         const reason = err instanceof Error ? err.message : String(err);
-                        log.warn("pidash_coms_revive_error", { name, project, error: reason });
+                        log.warn("pidash_coms_revive_error", { name, project: targetProject ?? null, error: reason });
                         pi.events.emit("pidash:coms-revive-result", {
                             requestId: req?.requestId,
                             ok: false,
                             name,
-                            project,
+                            project: targetProject ?? ownProject(),
                             message: reason,
                         });
                     }

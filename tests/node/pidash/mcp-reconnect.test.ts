@@ -5,7 +5,7 @@
  */
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import { runLiveMcpReconnect } from "../../../extensions/pidash/pidash.ts";
+import { classifyMcpReconnectNotification, runLiveMcpReconnect } from "../../../extensions/pidash/pidash.ts";
 import { handlePidashBrowserMessage } from "../../../scripts/pidash-session-state.ts";
 
 describe("runLiveMcpReconnect (#1843)", () => {
@@ -137,6 +137,77 @@ describe("runLiveMcpReconnect (#1843)", () => {
     assert.equal(res.ok, false);
     assert.match(res.output, /Timed out/);
     assert.equal(ctx.ui.notify, origNotify);
+  });
+
+  it("ignores unrelated warnings before capturing the terminal reconnect notification", async () => {
+    const ctx = {
+      ui: {
+        notify(_msg: unknown, _level?: string) {},
+      },
+    };
+    const pi = {
+      getCommands: () => [{ name: "mcp" }],
+      sendUserMessage() {
+        setImmediate(() => {
+          ctx.ui.notify("Unrelated extension warning", "warning");
+          ctx.ui.notify('Reconnecting MCP server "jira"...', "info");
+          ctx.ui.notify('Reconnected to MCP server "jira" (connected · 3 tools).', "info");
+        });
+      },
+    };
+
+    const res = await runLiveMcpReconnect({ server: "jira", cwd: "/tmp", pi: pi as any, ctx, timeoutMs: 2000 });
+    assert.equal(res.ok, true);
+    assert.match(res.output, /Reconnected to MCP server "jira"/);
+  });
+
+  it("returns an error result when mcpListFn throws during reconnect all", async () => {
+    const pi = {
+      getCommands: () => [{ name: "mcp" }],
+      sendUserMessage() {},
+    };
+    const res = await runLiveMcpReconnect({
+      server: "all",
+      cwd: "/tmp",
+      pi: pi as any,
+      mcpListFn: async () => {
+        throw new Error("spawn pi ENOENT");
+      },
+    });
+    assert.equal(res.ok, false);
+    assert.equal(res.server, "all");
+    assert.match(res.output, /spawn pi ENOENT/);
+  });
+
+  it("enforces totalTimeoutMs budget across multiple servers during reconnect all", async () => {
+    const ctx = {
+      ui: {
+        notify(_msg: unknown, _level?: string) {},
+      },
+    };
+    const pi = {
+      getCommands: () => [{ name: "mcp" }],
+      sendUserMessage() {},
+    };
+    const res = await runLiveMcpReconnect({
+      server: "all",
+      cwd: "/tmp",
+      pi: pi as any,
+      ctx,
+      mcpListFn: async () => ({
+        servers: [{ name: "slow-a", status: "failed" }, { name: "slow-b", status: "failed" }],
+      }),
+      timeoutMs: 500,
+      totalTimeoutMs: 40,
+    });
+    assert.equal(res.ok, false);
+    assert.match(res.output, /slow-a: Timed out/);
+    assert.match(res.output, /slow-b: Timed out/);
+  });
+
+  it("returns null from classifyMcpReconnectNotification for unrelated warnings", () => {
+    assert.equal(classifyMcpReconnectNotification("Context window at 85%", "warning", "jira"), null);
+    assert.equal(classifyMcpReconnectNotification("Reconnecting jira...", "info", "jira"), null);
   });
 });
 

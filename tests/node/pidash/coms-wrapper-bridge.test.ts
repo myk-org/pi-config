@@ -350,6 +350,64 @@ describe("coms-wrapper PiDash bridge (#1481)", () => {
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  it("refuses ambiguous pidash:coms-revive across projects when scope is all (#1843)", async () => {
+    const dir = makeTempDir("coms-bridge-revive-ambig-");
+    const fake = createFakePi();
+    try {
+      const peersDir = join(dir, "peers");
+      mkdirSync(peersDir, { recursive: true });
+      writeFileSync(
+        join(peersDir, "dup@proj-a.json"),
+        JSON.stringify({ cname: "dup", project: "proj-a", cwd: dir, exitedAt: new Date().toISOString() }),
+        "utf8",
+      );
+      writeFileSync(
+        join(peersDir, "dup@proj-b.json"),
+        JSON.stringify({ cname: "dup", project: "proj-b", cwd: dir, exitedAt: new Date().toISOString() }),
+        "utf8",
+      );
+
+      registerComs(fake.pi, { comsDir: dir, allowSubagentChild: true, registerSignalHandlers: false });
+      fake.fireEvent("pidash:coms-revive", { requestId: "revive-ambig", name: "dup", scope: "all" });
+      await new Promise((r) => setImmediate(r));
+
+      const evt = [...fake.emitted].reverse().find((e) => e.channel === "pidash:coms-revive-result");
+      assert.ok(evt);
+      assert.equal(evt!.data.requestId, "revive-ambig");
+      assert.equal(evt!.data.ok, false);
+      assert.match(String(evt!.data.message ?? ""), /Multiple stopped peers named "dup"/);
+    } finally {
+      await fake.shutdown();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("honors explicit project qualifier on pidash:coms-revive even when another project has a live peer (#1843)", async () => {
+    const dir = makeTempDir("coms-bridge-revive-proj-");
+    const fake = createFakePi();
+    try {
+      seedLivePeer(dir, "other-proj", "shared-name", process.pid);
+
+      registerComs(fake.pi, { comsDir: dir, allowSubagentChild: true, registerSignalHandlers: false });
+      fake.fireEvent("pidash:coms-revive", {
+        requestId: "revive-proj",
+        name: "shared-name",
+        project: "target-proj",
+        scope: "all",
+      });
+      await new Promise((r) => setImmediate(r));
+
+      const evt = [...fake.emitted].reverse().find((e) => e.channel === "pidash:coms-revive-result");
+      assert.ok(evt);
+      assert.equal(evt!.data.requestId, "revive-proj");
+      assert.equal(evt!.data.ok, false);
+      assert.match(String(evt!.data.message ?? ""), /No stopped supervised peer named "shared-name"/);
+    } finally {
+      await fake.shutdown();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });
 
 describe("coms-p2p PiDash queue bridge (#1481)", () => {
