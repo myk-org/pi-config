@@ -17,7 +17,53 @@ describe("discord-config guild channel settings", () => {
     assert.equal(res.config.categoryId, null);
     assert.equal(res.config.archiveCategoryId, null);
     assert.equal(res.config.askChannelId, null);
+    assert.equal(res.config.prChannelId, null);
+    assert.equal(res.config.prAlertsEnabled, false);
     assert.equal(res.config.channelCleanup, "delete");
+  });
+
+  it("enables prAlertsEnabled by default in guild mode", () => {
+    const res = resolveDiscordConfig({
+      ...baseEnv,
+      DISCORD_GUILD_ID: "999888777",
+    });
+    assert.equal(res.ok, true);
+    if (!res.ok) return;
+    assert.equal(res.config.prAlertsEnabled, true);
+    assert.equal(res.config.prChannelId, null);
+  });
+
+  it("disables prAlertsEnabled when DISCORD_PR_ALERTS is 0", () => {
+    const res = resolveDiscordConfig({
+      ...baseEnv,
+      DISCORD_GUILD_ID: "999888777",
+      DISCORD_PR_ALERTS: "0",
+    });
+    assert.equal(res.ok, true);
+    if (!res.ok) return;
+    assert.equal(res.config.prAlertsEnabled, false);
+  });
+
+  it("disables prAlertsEnabled when DISCORD_PR_ALERTS is false", () => {
+    const res = resolveDiscordConfig({
+      ...baseEnv,
+      DISCORD_GUILD_ID: "999888777",
+      DISCORD_PR_ALERTS: " false ",
+    });
+    assert.equal(res.ok, true);
+    if (!res.ok) return;
+    assert.equal(res.config.prAlertsEnabled, false);
+  });
+
+  it("parses explicit DISCORD_PR_CHANNEL_ID override", () => {
+    const res = resolveDiscordConfig({
+      ...baseEnv,
+      DISCORD_GUILD_ID: "999888777",
+      DISCORD_PR_CHANNEL_ID: " 555666777 ",
+    });
+    assert.equal(res.ok, true);
+    if (!res.ok) return;
+    assert.equal(res.config.prChannelId, "555666777");
   });
 
   it("parses explicit DISCORD_ASK_CHANNEL_ID override", () => {

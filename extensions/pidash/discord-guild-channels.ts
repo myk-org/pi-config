@@ -18,6 +18,7 @@ import type {
   PersistedGuildAskChannel,
   PersistedGuildChannel,
   PersistedGuildChannelStatus,
+  PersistedGuildPrChannel,
   PersistedGuildSubagent,
 } from "../shared/chat/chat-state.ts";
 
@@ -33,6 +34,9 @@ export const DEFAULT_ARCHIVE_CATEGORY_NAME = "Pi Archive";
 export const DEFAULT_ASK_CHANNEL_NAME = "ask-user";
 export const ASK_CHANNEL_TOPIC_MARKER = "pi-ask-user";
 export const DEFAULT_ASK_CHANNEL_TOPIC = "pi-ask-user | Interactive prompts & approvals from all Pi sessions";
+export const DEFAULT_PR_CHANNEL_NAME = "pr-ready";
+export const PR_CHANNEL_TOPIC_MARKER = "pi-pr-ready";
+export const DEFAULT_PR_CHANNEL_TOPIC = "pi-pr-ready | Ready-to-merge PR alerts from Status Page";
 export const DEFAULT_RECONNECT_GRACE_MS = 15_000;
 export const DEFAULT_CHANNEL_FALLBACK = "pi-session";
 
@@ -116,6 +120,9 @@ export interface DiscordGuildStatusSnapshot {
   archiveCategoryId: string | null;
   askChannelId: string | null;
   askChannelName: string | null;
+  prChannelId: string | null;
+  prChannelName: string | null;
+  prAlertsEnabled: boolean;
   cleanupMode: DiscordChannelCleanup;
   mappedSessions: DiscordMappedSessionView[];
   mappedSubagents: DiscordMappedSubagentView[];
@@ -558,6 +565,12 @@ export function isAskChannelTopic(topic: unknown): boolean {
   return /(?:^|\s)pi-ask-user(?:\s|\||$)/.test(topic);
 }
 
+/** Detect whether a Discord channel topic carries the dedicated `#pr-ready` marker (`pi-pr-ready`). */
+export function isPrChannelTopic(topic: unknown): boolean {
+  if (typeof topic !== "string" || !topic.trim()) return false;
+  return /(?:^|\s)pi-pr-ready(?:\s|\||$)/.test(topic);
+}
+
 /** Filter, deduplicate, and sort valid Discord user snowflake IDs for safe `@mention` lists. */
 export function extractMentionUserIds(userIds: Iterable<string>): string[] {
   const valid = new Set<string>();
@@ -814,7 +827,7 @@ export function createMirroredPromptTracker(opts: {
 /**
  * Plan oldest-first pruning of Pi-managed archived channels before adding `neededSlots`
  * channel(s) to a category capped at `maxPerCategory` (Discord's hard limit is 50).
- * Never prunes channels that do not carry a `pi-session:` topic, the `#ask-user` channel, or a live session.
+ * Never prunes channels that do not carry a `pi-session:` topic, `#ask-user`, `#pr-ready`, or a live session.
  */
 export function planArchivePrune(
   channelsInArchive: ReadonlyArray<GuildChannelRecord>,
@@ -829,7 +842,7 @@ export function planArchivePrune(
   const prunable = channelsInArchive
     .filter((ch) => {
       if (ch.type !== "text") return false;
-      if (isAskChannelTopic(ch.topic)) return false;
+      if (isAskChannelTopic(ch.topic) || isPrChannelTopic(ch.topic)) return false;
       const parsed = parseSessionTopic(ch.topic);
       if (!parsed) return false;
       if (isSessionLive && isSessionLive(parsed.sessionId)) return false;
@@ -854,6 +867,10 @@ export interface GuildChannelPort {
   archiveCategoryId?: string | null;
   /** Optional explicit `#ask-user` channel override (`DISCORD_ASK_CHANNEL_ID`). */
   askChannelId?: string | null;
+  /** Optional explicit `#pr-ready` channel override (`DISCORD_PR_CHANNEL_ID`). */
+  prChannelId?: string | null;
+  /** Enable automatic `#pr-ready` channel management (default true in guild mode). */
+  prAlertsEnabled?: boolean;
   cleanupMode: DiscordChannelCleanup;
   allowedUsers: ReadonlySet<string>;
   allowAll: boolean;
@@ -901,6 +918,8 @@ export interface GuildChannelPort {
   onSubagentsChanged?: (subagents: Record<string, PersistedGuildSubagent>) => void;
   initialAskChannel?: PersistedGuildAskChannel | null;
   onAskChannelChanged?: (askChannel: PersistedGuildAskChannel | null) => void;
+  initialPrChannel?: PersistedGuildPrChannel | null;
+  onPrChannelChanged?: (prChannel: PersistedGuildPrChannel | null) => void;
   onChannelBound?: (sessionId: string, channelId: string | null) => void;
   reconnectGraceMs?: number;
   maxChannelsPerCategory?: number;
@@ -922,6 +941,9 @@ export interface GuildChannelManager {
   ensureAskChannel(): Promise<PersistedGuildAskChannel | null>;
   getAskChannelId(): string | null;
   isAskChannel(channelId: string): boolean;
+  ensurePrChannel(): Promise<PersistedGuildPrChannel | null>;
+  getPrChannelId(): string | null;
+  isPrChannel(channelId: string): boolean;
   getSessionMeta(sessionId: string): { channelId: string; channelName: string; projectName: string | null } | null;
   ensureSubagentThread(subagent: GuildSubagentDescriptor): Promise<DiscordMappedSubagentView | null>;
   forwardSubagentProgress(sessionId: string, line: string): Promise<void>;
@@ -955,6 +977,8 @@ export function createGuildChannelManager(port: GuildChannelPort): GuildChannelM
 
   const explicitCategoryId: string | null = port.activeCategoryId ?? null;
   const explicitAskChannelId: string | null = port.askChannelId ?? null;
+  const explicitPrChannelId: string | null = port.prChannelId ?? null;
+  const prAlertsEnabled = port.prAlertsEnabled !== false;
   let resolvedActiveCategoryId: string | null = explicitCategoryId;
   let resolvedArchiveCategoryId: string | null = port.archiveCategoryId ?? null;
   let resolvedAskChannel: PersistedGuildAskChannel | null =
@@ -962,6 +986,11 @@ export function createGuildChannelManager(port: GuildChannelPort): GuildChannelM
       ? { ...port.initialAskChannel }
       : null;
   let askChannelInFlight: Promise<PersistedGuildAskChannel | null> | null = null;
+  let resolvedPrChannel: PersistedGuildPrChannel | null =
+    port.initialPrChannel && port.initialPrChannel.guildId === port.guildId
+      ? { ...port.initialPrChannel }
+      : null;
+  let prChannelInFlight: Promise<PersistedGuildPrChannel | null> | null = null;
   let disposed = false;
 
   const mappings = new Map<string, PersistedGuildChannel>();
@@ -1316,6 +1345,16 @@ export function createGuildChannelManager(port: GuildChannelPort): GuildChannelM
     return isAskChannelTopic(ch.topic);
   }
 
+  function isProtectedPrChannel(ch: Pick<GuildChannelRecord, "id" | "topic">): boolean {
+    if (explicitPrChannelId && ch.id === explicitPrChannelId) return true;
+    if (resolvedPrChannel && ch.id === resolvedPrChannel.channelId) return true;
+    return isPrChannelTopic(ch.topic);
+  }
+
+  function isProtectedSpecialChannel(ch: Pick<GuildChannelRecord, "id" | "topic">): boolean {
+    return isProtectedAskChannel(ch) || isProtectedPrChannel(ch);
+  }
+
   async function ensureAskChannel(): Promise<PersistedGuildAskChannel | null> {
     if (disposed) return null;
     if (askChannelInFlight) return askChannelInFlight;
@@ -1347,10 +1386,10 @@ export function createGuildChannelManager(port: GuildChannelPort): GuildChannelM
           });
         }
       }
-      // Priority 2: persisted ask channel id (as long as it still exists and is not a pi-session channel)
+      // Priority 2: persisted ask channel id (as long as it still exists and is not a pi-session or #pr-ready channel)
       if (!existing && resolvedAskChannel) {
         const candidate = channels.find((ch) => ch.id === resolvedAskChannel!.channelId && ch.type === "text");
-        if (candidate && !parseSessionTopic(candidate.topic)) {
+        if (candidate && !parseSessionTopic(candidate.topic) && !isProtectedPrChannel(candidate)) {
           existing = candidate;
         }
       }
@@ -1479,6 +1518,170 @@ export function createGuildChannelManager(port: GuildChannelPort): GuildChannelM
     return false;
   }
 
+  async function ensurePrChannel(): Promise<PersistedGuildPrChannel | null> {
+    if (disposed || !prAlertsEnabled) return null;
+    if (prChannelInFlight) return prChannelInFlight;
+
+    const work = enqueueGuildOp(async (): Promise<PersistedGuildPrChannel | null> => {
+      if (disposed || !prAlertsEnabled) return null;
+      let channels: GuildChannelRecord[];
+      try {
+        channels = await port.listGuildChannels();
+      } catch (error) {
+        log.error("failed to list guild channels while ensuring #pr-ready", { guildId: port.guildId, error: String(error) });
+        return resolvedPrChannel ? { ...resolvedPrChannel } : null;
+      }
+
+      const overwrites = buildPrivateChannelOverwrites({
+        guildId: port.guildId,
+        botUserId: port.getBotUserId(),
+        allowedUsers: port.allowedUsers,
+        allowAll: port.allowAll,
+      });
+
+      // Priority 1: explicit DISCORD_PR_CHANNEL_ID override
+      let existing: GuildChannelRecord | undefined;
+      if (explicitPrChannelId) {
+        existing = channels.find((ch) => ch.id === explicitPrChannelId && ch.type === "text");
+        if (!existing) {
+          log.warn("configured DISCORD_PR_CHANNEL_ID not found; falling back to auto-managed #pr-ready", {
+            configuredId: explicitPrChannelId,
+          });
+        }
+      }
+      // Priority 2: persisted #pr-ready channel id (never reusing a pi-session or #ask-user channel)
+      if (!existing && resolvedPrChannel) {
+        const candidate = channels.find((ch) => ch.id === resolvedPrChannel!.channelId && ch.type === "text");
+        if (candidate && !parseSessionTopic(candidate.topic) && !isProtectedAskChannel(candidate)) {
+          existing = candidate;
+        }
+      }
+      // Priority 3: guild text channel carrying topic marker `pi-pr-ready` (never in archive category)
+      if (!existing) {
+        existing = channels.find(
+          (ch) =>
+            ch.type === "text" &&
+            isPrChannelTopic(ch.topic) &&
+            (!resolvedArchiveCategoryId || ch.parentId !== resolvedArchiveCategoryId),
+        );
+      }
+
+      if (existing) {
+        if (overwrites.length > 0 && port.applyChannelOverwrites) {
+          try {
+            await port.applyChannelOverwrites(existing.id, overwrites, "enforce pi #pr-ready privacy");
+          } catch (error) {
+            if (isPermissionOverwriteError(error)) {
+              log.warn("#pr-ready overwrite enforcement failed (missing ManageRoles?); channel inherits server visibility", {
+                channelId: existing.id,
+                error: String(error),
+              });
+            } else {
+              log.warn("failed to re-apply channel overwrites on #pr-ready", {
+                channelId: existing.id,
+                error: String(error),
+              });
+            }
+          }
+        }
+        // Only write default topic on auto-managed channels missing the marker; preserve custom topic on explicit override.
+        if (existing.id !== explicitPrChannelId && !isPrChannelTopic(existing.topic) && port.setChannelTopic) {
+          await port.setChannelTopic(existing.id, DEFAULT_PR_CHANNEL_TOPIC).catch((error: unknown) => {
+            log.warn("failed to set #pr-ready topic", { channelId: existing!.id, error: String(error) });
+          });
+        }
+        // Pin #pr-ready at position 1 right below #ask-user at the top of the server (only when out of order).
+        if (existing.parentId === null && existing.position !== 1 && port.setChannelPosition) {
+          await port.setChannelPosition(existing.id, 1, "pin #pr-ready below #ask-user at top of server").catch((error: unknown) => {
+            log.debug("failed to pin #pr-ready at position 1", { channelId: existing!.id, error: String(error) });
+          });
+          existing.position = 1;
+        }
+        resolvedPrChannel = {
+          channelId: existing.id,
+          channelName: existing.name,
+          guildId: port.guildId,
+          updatedAt: now(),
+        };
+        port.onPrChannelChanged?.({ ...resolvedPrChannel });
+        log.debug("reused dedicated #pr-ready channel", {
+          channelId: existing.id,
+          channelName: existing.name,
+        });
+        return { ...resolvedPrChannel };
+      }
+
+      let created: GuildChannelRecord;
+      try {
+        created = await port.createTextChannel({
+          name: DEFAULT_PR_CHANNEL_NAME,
+          parentId: null,
+          position: 1,
+          topic: DEFAULT_PR_CHANNEL_TOPIC,
+          permissionOverwrites: overwrites.length > 0 ? overwrites : undefined,
+          reason: "pi dedicated #pr-ready status page alerts channel",
+        });
+      } catch (error) {
+        if (overwrites.length > 0 && isPermissionOverwriteError(error)) {
+          log.warn("#pr-ready creation with private overwrites failed; retrying without overwrites (inherits server visibility)", {
+            error: String(error),
+          });
+          try {
+            created = await port.createTextChannel({
+              name: DEFAULT_PR_CHANNEL_NAME,
+              parentId: null,
+              position: 1,
+              topic: DEFAULT_PR_CHANNEL_TOPIC,
+              reason: "pi dedicated #pr-ready status page alerts channel",
+            });
+          } catch (retryError) {
+            log.error("#pr-ready creation failed after overwrite fallback", { error: String(retryError) });
+            return null;
+          }
+        } else {
+          log.error("#pr-ready creation failed", { error: String(error) });
+          return null;
+        }
+      }
+      if (created.position !== 1 && port.setChannelPosition) {
+        await port.setChannelPosition(created.id, 1, "pin #pr-ready below #ask-user at top of server").catch((error: unknown) => {
+          log.debug("failed to pin new #pr-ready at position 1", { channelId: created.id, error: String(error) });
+        });
+      }
+
+      resolvedPrChannel = {
+        channelId: created.id,
+        channelName: created.name,
+        guildId: port.guildId,
+        updatedAt: now(),
+      };
+      port.onPrChannelChanged?.({ ...resolvedPrChannel });
+      log.info("created dedicated #pr-ready channel", {
+        channelId: created.id,
+        channelName: created.name,
+        privateOverwrites: overwrites.length > 0,
+      });
+      return { ...resolvedPrChannel };
+    }).finally(() => {
+      prChannelInFlight = null;
+    });
+
+    prChannelInFlight = work;
+    return work;
+  }
+
+  function getPrChannelId(): string | null {
+    if (!prAlertsEnabled) return null;
+    return resolvedPrChannel?.channelId ?? explicitPrChannelId ?? null;
+  }
+
+  function isPrChannel(channelId: string): boolean {
+    if (!channelId) return false;
+    if (resolvedPrChannel && resolvedPrChannel.channelId === channelId) return true;
+    if (explicitPrChannelId && explicitPrChannelId === channelId) return true;
+    return false;
+  }
+
   function getSessionMeta(sessionId: string): { channelId: string; channelName: string; projectName: string | null } | null {
     const entry = mappings.get(sessionId);
     if (!entry) return null;
@@ -1594,15 +1797,15 @@ export function createGuildChannelManager(port: GuildChannelPort): GuildChannelM
         allowAll: port.allowAll,
       });
 
-      // Priority 1: match by channel topic (`pi-session:<sessionId>`), never matching `#ask-user`.
+      // Priority 1: match by channel topic (`pi-session:<sessionId>`), never matching `#ask-user` or `#pr-ready`.
       let existing = channels.find(
-        (ch) => ch.type === "text" && !isProtectedAskChannel(ch) && parseSessionTopic(ch.topic)?.sessionId === sessionId,
+        (ch) => ch.type === "text" && !isProtectedSpecialChannel(ch) && parseSessionTopic(ch.topic)?.sessionId === sessionId,
       );
-      // Priority 2: fall back to persisted channel id if it still exists and isn't owned by another session or `#ask-user`.
+      // Priority 2: fall back to persisted channel id if it still exists and isn't owned by another session or a protected channel.
       if (!existing) {
         const stored = mappings.get(sessionId);
         if (stored && stored.guildId === port.guildId) {
-          const candidate = channels.find((ch) => ch.id === stored.channelId && ch.type === "text" && !isProtectedAskChannel(ch));
+          const candidate = channels.find((ch) => ch.id === stored.channelId && ch.type === "text" && !isProtectedSpecialChannel(ch));
           const parsedTopic = candidate ? parseSessionTopic(candidate.topic) : null;
           if (candidate && (!parsedTopic || parsedTopic.sessionId === sessionId)) {
             existing = candidate;
@@ -1882,8 +2085,8 @@ export function createGuildChannelManager(port: GuildChannelPort): GuildChannelM
       }
       const current = mappings.get(sessionId);
       if (!current) return;
-      if (isAskChannel(current.channelId)) {
-        log.warn("refusing to archive or delete protected #ask-user channel", { sessionId, channelId: current.channelId });
+      if (isAskChannel(current.channelId) || isPrChannel(current.channelId)) {
+        log.warn("refusing to archive or delete protected special channel", { sessionId, channelId: current.channelId });
         return;
       }
 
@@ -2386,8 +2589,11 @@ export function createGuildChannelManager(port: GuildChannelPort): GuildChannelM
     }
     port.onMappingsChanged?.(snapshotMappings());
 
-    // Ensure the dedicated `#ask-user` channel exists right on startup (cold-start parity).
+    // Ensure the dedicated `#ask-user` and `#pr-ready` channels exist right on startup (cold-start parity).
     await ensureAskChannel();
+    if (prAlertsEnabled) {
+      await ensurePrChannel();
+    }
 
     const sweepArchivedInDeleteMode = async (): Promise<void> => {
       if (port.cleanupMode !== "delete") return;
@@ -2408,7 +2614,7 @@ export function createGuildChannelManager(port: GuildChannelPort): GuildChannelM
         if (entry.status !== "archived") continue;
         if (liveIds.has(sid) || port.isSessionLive(sid)) continue;
         const ch = refreshed.find((c) => c.id === entry.channelId && c.type === "text") ?? null;
-        if (ch && isProtectedAskChannel(ch)) continue;
+        if (ch && isProtectedSpecialChannel(ch)) continue;
         if (ch) {
           const parsedTopic = parseSessionTopic(ch.topic);
           const currentOwner = channelToSession.get(ch.id) ?? null;
@@ -2435,7 +2641,7 @@ export function createGuildChannelManager(port: GuildChannelPort): GuildChannelM
       if (archiveCat) {
         for (const ch of refreshed) {
           if (ch.type !== "text" || ch.parentId !== archiveCat.id) continue;
-          if (isProtectedAskChannel(ch)) continue;
+          if (isProtectedSpecialChannel(ch)) continue;
           const parsed = parseSessionTopic(ch.topic);
           const sid = parsed?.sessionId ?? channelToSession.get(ch.id) ?? null;
           if (!parsed && !sid) continue;
@@ -2581,7 +2787,7 @@ export function createGuildChannelManager(port: GuildChannelPort): GuildChannelM
 
     for (const ch of channels) {
       if (ch.type !== "text") continue;
-      if (isProtectedAskChannel(ch)) continue;
+      if (isProtectedSpecialChannel(ch)) continue;
       const parsed = parseSessionTopic(ch.topic);
       const mappedSessionId = parsed?.sessionId ?? channelToSession.get(ch.id) ?? null;
       const mapping = mappedSessionId ? mappings.get(mappedSessionId) : undefined;
@@ -2660,6 +2866,9 @@ export function createGuildChannelManager(port: GuildChannelPort): GuildChannelM
       archiveCategoryId: resolvedArchiveCategoryId,
       askChannelId: resolvedAskChannel?.channelId ?? explicitAskChannelId ?? null,
       askChannelName: resolvedAskChannel?.channelName ?? null,
+      prChannelId: prAlertsEnabled ? (resolvedPrChannel?.channelId ?? explicitPrChannelId ?? null) : null,
+      prChannelName: prAlertsEnabled ? (resolvedPrChannel?.channelName ?? null) : null,
+      prAlertsEnabled,
       cleanupMode: port.cleanupMode,
       mappedSessions,
       mappedSubagents,
@@ -2678,6 +2887,9 @@ export function createGuildChannelManager(port: GuildChannelPort): GuildChannelM
     ensureAskChannel,
     getAskChannelId,
     isAskChannel,
+    ensurePrChannel,
+    getPrChannelId,
+    isPrChannel,
     getSessionMeta,
     ensureSubagentThread,
     forwardSubagentProgress,
