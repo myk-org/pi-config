@@ -513,19 +513,26 @@ describe("discord messageCreate routing (dedicated server mode)", () => {
   });
 
   it("blocks Work Thread attachment uploads when the fetched thread belongs to another guild", async () => {
-    const h = startMappedWorkThreadBot({ threadId: "wt-cross-guild", threadGuildId: "other-guild" });
+    (globalThis as any).__piConfigSessionId = "cross-guild-work-thread-attachment";
+    pinLevel("info");
+    try {
+      const h = startMappedWorkThreadBot({ threadId: "wt-cross-guild", threadGuildId: "other-guild" });
 
-    h.bot.hooks[0]!("s1", {
-      type: "tool_execution_end",
-      toolCallId: "tc-cross-guild",
-      toolName: "bash",
-      isError: false,
-      result: { content: [{ type: "text", text: "stdout line\n".repeat(300) }] },
-    });
-    await settle();
+      h.bot.hooks[0]!("s1", {
+        type: "tool_execution_end",
+        toolCallId: "tc-cross-guild",
+        toolName: "bash",
+        isError: false,
+        result: { content: [{ type: "text", text: "stdout line\n".repeat(300) }] },
+      });
+      await settle();
 
-    assert.equal(h.workThreadDeliveries.length, 0, "must never deliver attachments or fallback text to a thread outside the configured guild");
-    assert.match(readLogs(), /blocked discord work-thread attachment outside configured guild/);
+      assert.equal(h.workThreadDeliveries.length, 0, "must never deliver attachments or fallback text to a thread outside the configured guild");
+      assert.match(readLogs(), /blocked discord work-thread attachment outside configured guild/);
+    } finally {
+      setLogLevelPin(LOG_NAME, null);
+      delete (globalThis as any).__piConfigSessionId;
+    }
   });
 
   it("blocks outbound delivery to channels outside the configured guild (legacy DM guard)", async () => {

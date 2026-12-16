@@ -27,11 +27,16 @@ import {
 const log = createLogger("chat-redact");
 
 const TRUNCATED_PEM_RE = /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[^\r\n]*/g;
-const AUTH_HEADER_QUOTED_RE =
-  /(\b(?:Authorization|Proxy-Authorization|X-Api-Key|X-Goog-Api-Key|X-Auth-Token|Api-Key)\s*:\s*["']\s*(?:(?:Basic|Digest|Token|ApiKey|Bearer)\s+)?)([^"'\r\n]{8,})/gi;
+const AUTH_HEADER_DOUBLE_QUOTED_RE =
+  /(\b(?:Authorization|Proxy-Authorization|X-Api-Key|X-Goog-Api-Key|X-Auth-Token|Api-Key)[ \t]*:[ \t]*"[ \t]*(?:(?:Basic|Digest|Token|ApiKey|Bearer)[ \t]+)?)((?:\\.|[^"\\\r\n]){8,})/gi;
+const AUTH_HEADER_SINGLE_QUOTED_RE =
+  /(\b(?:Authorization|Proxy-Authorization|X-Api-Key|X-Goog-Api-Key|X-Auth-Token|Api-Key)[ \t]*:[ \t]*'[ \t]*(?:(?:Basic|Digest|Token|ApiKey|Bearer)[ \t]+)?)((?:\\.|[^'\\\r\n]){8,})/gi;
 const AUTH_HEADER_UNQUOTED_RE =
-  /(\b(?:Authorization|Proxy-Authorization|X-Api-Key|X-Goog-Api-Key|X-Auth-Token|Api-Key)\s*:\s*(?:(?:Basic|Digest|Token|ApiKey)\s+)?)([^\r\n\s,"'`]{8,})/gi;
-const COOKIE_HEADER_QUOTED_RE = /(\b(?:Set-Cookie|Cookie)\s*:\s*["'])([^"'\r\n]+)/gi;
+  /(\b(?:Authorization|Proxy-Authorization|X-Api-Key|X-Goog-Api-Key|X-Auth-Token|Api-Key)[ \t]*:[ \t]*(?:(?:Basic|Digest|Token|ApiKey)[ \t]+)?)([^\r\n\s,"'`]{8,})/gi;
+const COOKIE_HEADER_DOUBLE_QUOTED_RE =
+  /(\b(?:Set-Cookie|Cookie)[ \t]*:[ \t]*")((?:\\.|[^"\\\r\n])+)/gi;
+const COOKIE_HEADER_SINGLE_QUOTED_RE =
+  /(\b(?:Set-Cookie|Cookie)[ \t]*:[ \t]*')((?:\\.|[^'\\\r\n])+)/gi;
 const COOKIE_HEADER_UNQUOTED_RE = /(\b(?:Set-Cookie|Cookie)[ \t]*:[ \t]*)([^\s"'\r\n][^\r\n]*)/gi;
 
 /** Env-style uppercase secret assignments (for example `export <SECRET_VAR>=<val>`). */
@@ -42,9 +47,9 @@ const ENV_ASSIGN_RE =
 const QUOTED_KV_SECRET_RE =
   /("([A-Za-z0-9_-]{3,})"\s*:\s*")((?:\\.|[^"\\\r\n])+)(")/g;
 
-/** YAML-style key/value secret fields (unquoted or single-quoted keys with `:` + bare or quoted values). */
+/** YAML-style key/value secret fields (single-line, multiline quoted, and block scalars). */
 const YAML_KV_SECRET_RE =
-  /(^[ \t]*(?:-[ \t]+)?(?:'([A-Za-z0-9_-]{3,})'|([A-Za-z_][A-Za-z0-9_-]{2,}))[ \t]*:[ \t]+)((?:"(?:\\.|[^"\\\r\n])*"|'(?:\\.|[^'\\\r\n])*'|[^\s"'`#;,{}[\]]+))/gm;
+  /(^[ \t]*(?:-[ \t]+)?(?:'([A-Za-z0-9_-]{3,})'|([A-Za-z_][A-Za-z0-9_-]{2,}))[ \t]*:[ \t]+)((?:"(?:\\.|(?:\r\n|\n)[ \t]+|[^"\\\r\n])*"|'(?:''|\\.|(?:\r\n|\n)[ \t]+|[^'\\\r\n])*'|[|>][+-]?(?:(?:\r\n|\n)[ \t]+[^\r\n]+)+|[^\s"'`#;,{}[\]]+))/gm;
 
 const PLACEHOLDER_VALUE_RE =
   /^(?:\[REDACTED(?::[A-Z0-9_-]+)?\]|\$\$[A-Z0-9]+_[a-f0-9]{10,64}\$\$|\$\{[A-Za-z0-9_.-]+\}|<[A-Za-z0-9_.-]+>|\*+|x{4,}|process\.env\.[A-Za-z0-9_]+)$/i;
@@ -182,9 +187,11 @@ export function redactChatSecrets(
   // 2. Truncated PEM blocks, raw/quoted auth headers, and raw/quoted Cookie headers.
   for (const [regex, replacement, valueGroup] of [
     [TRUNCATED_PEM_RE, "[REDACTED:PEMKEY]", 0],
-    [AUTH_HEADER_QUOTED_RE, "[REDACTED:AUTH]", 2],
+    [AUTH_HEADER_DOUBLE_QUOTED_RE, "[REDACTED:AUTH]", 2],
+    [AUTH_HEADER_SINGLE_QUOTED_RE, "[REDACTED:AUTH]", 2],
     [AUTH_HEADER_UNQUOTED_RE, "[REDACTED:AUTH]", 2],
-    [COOKIE_HEADER_QUOTED_RE, "[REDACTED:COOKIE]", 2],
+    [COOKIE_HEADER_DOUBLE_QUOTED_RE, "[REDACTED:COOKIE]", 2],
+    [COOKIE_HEADER_SINGLE_QUOTED_RE, "[REDACTED:COOKIE]", 2],
     [COOKIE_HEADER_UNQUOTED_RE, "[REDACTED:COOKIE]", 2],
   ] as const) {
     if (effectiveEnd === 0) break;

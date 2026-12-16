@@ -305,4 +305,42 @@ describe("chat-redact secret scrubbing", () => {
     assert.equal(output.includes(b64), false);
     assert.match(output, /Authorization: "Basic \[REDACTED:AUTH\]"/);
   });
+
+  it("redacts quoted Cookie headers containing escaped quotes", () => {
+    const tail = "TAILVAL".concat("987654"); // pragma: allowlist secret
+    const output = redactChatSecrets(`Cookie: "session=abc\\"${tail}"`, { env: {} });
+
+    assert.equal(output.includes(tail), false);
+    assert.match(output, /Cookie: "\[REDACTED:COOKIE\]"/);
+  });
+
+  it("redacts quoted Authorization headers containing escaped quotes", () => {
+    const tail = "AUTHTAIL".concat("987654"); // pragma: allowlist secret
+    const output = redactChatSecrets(`Authorization: "Basic prefix\\"${tail}"`, { env: {} });
+
+    assert.equal(output.includes(tail), false);
+    assert.match(output, /Authorization: "Basic \[REDACTED:AUTH\]"/);
+  });
+
+  it("redacts multiline single-quoted YAML secret scalars", () => {
+    const partA = "yamlml".concat("val123456"); // pragma: allowlist secret
+    const partB = "cont".concat("tail987654"); // pragma: allowlist secret
+    const output = redactChatSecrets(`api_key: '${partA}\n  ${partB}'\nhost: localhost`, { env: {} });
+
+    assert.equal(output.includes(partA), false);
+    assert.equal(output.includes(partB), false);
+    assert.match(output, /api_key: '\[REDACTED\]'/);
+    assert.match(output, /host: localhost/);
+  });
+
+  it("redacts YAML block-scalar secret fields", () => {
+    const line1 = "block".concat("secretline1"); // pragma: allowlist secret
+    const line2 = "block".concat("secretline2"); // pragma: allowlist secret
+    const output = redactChatSecrets(`api_key: |\n  ${line1}\n  ${line2}\nhost: localhost`, { env: {} });
+
+    assert.equal(output.includes(line1), false);
+    assert.equal(output.includes(line2), false);
+    assert.match(output, /api_key: \[REDACTED\]/);
+    assert.match(output, /host: localhost/);
+  });
 });
