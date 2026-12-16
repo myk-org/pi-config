@@ -76,7 +76,7 @@ Single extension that provides:
 | **Slash commands** | `/pr-review`, `/issue-review`, `/release`, `/review-local`, `/review-status`, `/forget-approvals`, `/query-db`, `/async`, `/cron`, `/tasks`, `/worktree`, `/adopt-skill`, `/status`, `/qa`, `/undo`, `/redo`, `/remember`, `/coms`, `/pi-config-settings` |
 | **GitHub autocomplete** | Type `#` in the editor to get issue/PR suggestions from the current repo — lazy-loaded, 5min cache |
 | **Command arg completions** | Tab-complete arguments for slash commands — branches for `/review-local`, PR numbers for `/pr-review`, and more |
-| **Discord bot** | Control pi sessions from a dedicated Discord server (`DISCORD_GUILD_ID` required) with automatic private per-session channels, `#ask-user` prompt mirroring, lazy Work Threads, nested subagent threads, outbound `.md`/`.diff`/`.txt` attachments for long responses, Discord Mobile voice message STT (`DISCORD_VOICE_STT_*`), `/cleanup`, PiDash `/api/discord`, and collapsible UI status |
+| **Discord bot** | Control pi sessions from a dedicated Discord server (`DISCORD_GUILD_ID` required) with automatic private per-session channels, `#ask-user` prompt mirroring with native Modals, `#pr-ready` Status Page merge-ready PR alerts, lazy Work Threads, nested subagent threads, outbound `.md`/`.diff`/`.txt` attachments for long responses, Discord Mobile voice message STT (`DISCORD_VOICE_STT_*`), `/model`/`/thinking`/`/tasks`/`/afk`/`/cleanup`, PiDash `/api/discord`, and collapsible UI status |
 
 ### Agents (32)
 
@@ -903,10 +903,12 @@ Control your pi sessions from your phone or desktop in a dedicated private Disco
    # DISCORD_ALLOW_ALL=true
    # Optional: how long a pending agent question waits (default 10m, min 30s)
    # DISCORD_PROMPT_TTL_MS=600000
-   # Optional overrides (auto-created as per-project categories, "Pi Archive", and "#ask-user" when unset)
+   # Optional overrides (auto-created as per-project categories, "Pi Archive", "#ask-user", and "#pr-ready" when unset)
    # DISCORD_CATEGORY_ID=
    # DISCORD_ARCHIVE_CATEGORY_ID=
    # DISCORD_ASK_CHANNEL_ID=
+   # DISCORD_PR_CHANNEL_ID=
+   # DISCORD_PR_ALERTS=true
    # DISCORD_CHANNEL_CLEANUP=delete
    # Optional: voice message STT (opt-in via DISCORD_VOICE_STT_*; supports explicit ${VAR} refs like ${GEMINI_API_KEY})
    # DISCORD_VOICE_STT_PROVIDER=gemini   # gemini | openai | cli
@@ -939,9 +941,11 @@ Control your pi sessions from your phone or desktop in a dedicated private Disco
 | `/status` | Current session: model, branch, state, cwd |
 | `/stop` | Interrupt the running turn |
 | `/compact` | Compact the session's context |
-| `/model [value]` | Show or switch the model |
-| `/thinking [value]` | Show or set the thinking level |
-| `/tasks` `/coms` `/memory` `/mcp` `/diff` | Inspect the session |
+| `/model [value]` | Switch model with live `provider/model-id` autocomplete, or open the model picker |
+| `/thinking [value]` | Show or pick the thinking level (`off`…`max` choices) |
+| `/tasks` | Show open tasks for the channel's session |
+| `/afk [action]` | Toggle AFK mode (`on`, `off`, or `status`) |
+| `/coms` `/memory` `/mcp` `/diff` | Inspect the session |
 | `/file path:<rel>` | Send a file from the session cwd (8MB max) |
 | `/cleanup` | Delete archived session channels in the configured server |
 | Any text (session channel or owned thread) | Send as a prompt to the session |
@@ -951,8 +955,10 @@ Every top-level session gets its own private text channel grouped under a
 collapsible per-project category, with tool calls tucked into lazy per-turn
 Work Threads and live subagents in nested read-only Public Threads. Agent
 questions arrive in both the session channel and `#ask-user` with
-**Approve/Deny** buttons, a dropdown, or an **Answer** modal; answering in
-either channel or in the TUI disables controls on both copies. Messages and
+**Approve/Deny** buttons, option buttons (`<= 5` options) or a dropdown (`> 5`
+options), and **Reply with text…** / **Other…** native Discord Modals; answering
+in either channel or in the TUI disables controls on the session channel copy
+and deletes the `#ask-user` mirror. Messages and
 interactions outside the configured server (including DMs) are ignored/rejected.
 
 The bot fails closed without `DISCORD_BOT_TOKEN`, `DISCORD_GUILD_ID`, and

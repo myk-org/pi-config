@@ -32,10 +32,14 @@ export interface DiscordStatusData {
   archiveCategoryId: string | null;
   askChannelId?: string | null;
   askChannelName?: string | null;
+  prChannelId?: string | null;
+  prChannelName?: string | null;
+  prAlertsEnabled?: boolean;
   cleanupMode: "archive" | "delete" | "keep";
   voiceSttConfigured?: boolean;
   voiceSttBackend?: "gemini" | "http" | "cli" | null;
   voiceSttModel?: string | null;
+  commands?: string[];
   mappedSessions: DiscordMappedSession[];
   mappedSubagents?: DiscordMappedSubagent[];
 }
@@ -77,6 +81,9 @@ export function DiscordStatusSection() {
         archiveCategoryId: typeof raw.archiveCategoryId === "string" ? raw.archiveCategoryId : null,
         askChannelId: typeof raw.askChannelId === "string" ? raw.askChannelId : null,
         askChannelName: typeof raw.askChannelName === "string" ? raw.askChannelName : null,
+        prChannelId: typeof raw.prChannelId === "string" ? raw.prChannelId : null,
+        prChannelName: typeof raw.prChannelName === "string" ? raw.prChannelName : null,
+        prAlertsEnabled: raw.prAlertsEnabled === true,
         cleanupMode:
           raw.cleanupMode === "archive" || raw.cleanupMode === "delete" || raw.cleanupMode === "keep"
             ? raw.cleanupMode
@@ -90,6 +97,9 @@ export function DiscordStatusSection() {
           typeof raw.voiceSttModel === "string" && raw.voiceSttModel.trim()
             ? raw.voiceSttModel.trim()
             : null,
+        commands: Array.isArray(raw.commands)
+          ? raw.commands.filter((cmd): cmd is string => typeof cmd === "string" && cmd.trim().length > 0)
+          : [],
         mappedSessions: Array.isArray(raw.mappedSessions) ? raw.mappedSessions : [],
         mappedSubagents: Array.isArray(raw.mappedSubagents) ? raw.mappedSubagents : [],
       });
@@ -108,6 +118,7 @@ export function DiscordStatusSection() {
 
   const mappedSessions = Array.isArray(status?.mappedSessions) ? status.mappedSessions : [];
   const mappedSubagents = Array.isArray(status?.mappedSubagents) ? status.mappedSubagents : [];
+  const slashCommands = Array.isArray(status?.commands) ? status.commands : [];
   const activeCount = mappedSessions.filter((s) => s.status === "active").length;
   const totalMapped = mappedSessions.length;
   const badgeLabel = !status
@@ -212,6 +223,16 @@ export function DiscordStatusSection() {
                   </span>
                 </div>
                 <div>
+                  <span className="text-muted-foreground">PR Ready Channel: </span>
+                  <span className="font-mono text-foreground">
+                    {!status.prAlertsEnabled
+                      ? "disabled"
+                      : status.prChannelId
+                        ? `${status.prChannelName ? `#${status.prChannelName} ` : ""}(${status.prChannelId})`
+                        : "enabled (pending)"}
+                  </span>
+                </div>
+                <div>
                   <span className="text-muted-foreground">Cleanup Mode: </span>
                   <span className="font-mono text-foreground">{status.cleanupMode}</span>
                 </div>
@@ -227,6 +248,14 @@ export function DiscordStatusSection() {
                       : "not configured"}
                   </span>
                 </div>
+                {slashCommands.length > 0 && (
+                  <div>
+                    <span className="text-muted-foreground">Slash Commands ({slashCommands.length}): </span>
+                    <span className="font-mono text-foreground">
+                      {slashCommands.map((cmd) => `/${cmd}`).join(", ")}
+                    </span>
+                  </div>
+                )}
               </div>
 
               <div className="space-y-1">

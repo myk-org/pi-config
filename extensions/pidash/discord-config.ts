@@ -28,6 +28,10 @@ export interface DiscordConfig {
   archiveCategoryId: string | null;
   /** Optional dedicated #ask-user channel id override (auto-creates/reuses #ask-user when unset). */
   askChannelId: string | null;
+  /** Optional dedicated #pr-ready channel id override (auto-creates/reuses #pr-ready when unset). */
+  prChannelId: string | null;
+  /** Enable automatic #pr-ready Status Page alerts (default true; DISCORD_PR_ALERTS="0"|"false" disables). */
+  prAlertsEnabled: boolean;
   /** Channel lifecycle policy on session disconnect ("delete" | "archive" | "keep"). */
   channelCleanup: DiscordChannelCleanup;
   /** Sanitized voice message STT configuration (Gemini, OpenAI/Whisper HTTP, or local execFile CLI). */
@@ -101,6 +105,8 @@ export function resolveDiscordConfig(
   }
 
   const voiceStt = resolveVoiceSttConfig(env);
+  const rawPrAlerts = (env.DISCORD_PR_ALERTS || "").trim().toLowerCase();
+  const prAlertsEnabled = rawPrAlerts !== "0" && rawPrAlerts !== "false";
 
   const config: DiscordConfig = {
     token,
@@ -110,6 +116,8 @@ export function resolveDiscordConfig(
     categoryId: (env.DISCORD_CATEGORY_ID || "").trim() || null,
     archiveCategoryId: (env.DISCORD_ARCHIVE_CATEGORY_ID || "").trim() || null,
     askChannelId: (env.DISCORD_ASK_CHANNEL_ID || "").trim() || null,
+    prChannelId: (env.DISCORD_PR_CHANNEL_ID || "").trim() || null,
+    prAlertsEnabled,
     channelCleanup,
     voiceStt,
     promptTtlMs,
@@ -121,6 +129,7 @@ export function resolveDiscordConfig(
     allowed: allowedUsers.size,
     promptTtlMs,
     guildId: config.guildId,
+    prAlertsEnabled: config.prAlertsEnabled,
     channelCleanup: config.channelCleanup,
     voiceSttBackend: config.voiceStt.backend,
     voiceSttModel: config.voiceStt.model,
