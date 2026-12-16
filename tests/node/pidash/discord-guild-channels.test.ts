@@ -569,6 +569,67 @@ describe("per-turn Work Thread routing", () => {
     assert.equal(text, "**[pi-config / #pi-config]** <#999>\nApprove?");
   });
 
+  it("finalizes starter message when clearSession disconnects an in-progress turn", async () => {
+    const edited: Array<{ channelId: string; messageId: string; text: string }> = [];
+    const manager = createTurnWorkThreadManager({
+      isGuildSessionChannel: () => true,
+      startThreadFromMessage: async () => ({ threadId: "wt-1" }),
+      sendStarterAndStartThread: async () => ({ messageId: "starter-1", threadId: "wt-1" }),
+      sendThreadMessage: async () => {},
+      sendChannelMessage: async () => {},
+      editChannelMessage: async (channelId, messageId, text) => {
+        edited.push({ channelId, messageId, text });
+        return true;
+      },
+    });
+
+    await manager.postToolLine("s1", "ch-1", "🔧 **bash** — `ls`", 0);
+    manager.clearSession("s1");
+    await new Promise((resolve) => setImmediate(resolve));
+
+    assert.deepEqual(edited, [{ channelId: "ch-1", messageId: "starter-1", text: "⚙️ Done (1 tool call)" }]);
+  });
+
+  it("resumes failed backfill history chunks without duplicating an already-sent header", async () => {
+    const channels: GuildChannelRecord[] = [
+      { id: "cat-pi", name: "pi-config", type: "category", parentId: null },
+      { id: "ch-partial", name: "pi-config", type: "text", parentId: "cat-pi", topic: encodeSessionTopic("s-part", "/work/pi-config") },
+    ];
+    let calls = 0;
+    const delivered: string[] = [];
+    const manager = createGuildChannelManager({
+      guildId: "g1",
+      cleanupMode: "delete",
+      allowedUsers: new Set(["u1"]),
+      allowAll: false,
+      getBotUserId: () => "bot1",
+      listGuildChannels: async () => channels.map((c) => ({ ...c })),
+      createCategory: async (name) => ({ id: `cat-${name}`, name, type: "category", parentId: null }),
+      createTextChannel: async ({ name, parentId, topic }) => ({ id: `ch-${name}`, name, type: "text", parentId, topic: topic ?? null }),
+      moveChannelToCategory: async () => {},
+      deleteChannel: async () => {},
+      hasChannelMessages: async () => delivered.length > 0,
+      getRecentSessionMessages: () => [{ role: "user", text: "turn one" }],
+      sendSilentChannelMessage: async (_ch, text) => {
+        calls += 1;
+        // Header succeeds on attempt 1, history chunk fails on attempt 1, then succeeds on attempt 2
+        if (calls === 2) return false;
+        delivered.push(text);
+        return true;
+      },
+      isSessionLive: () => true,
+    });
+
+    const desc = { sessionId: "s-part", cwd: "/work/pi-config", projectRoot: "/work/pi-config" };
+    await manager.ensureSessionChannel(desc);
+    assert.equal(delivered.length, 1);
+
+    await manager.ensureSessionChannel(desc);
+    assert.equal(delivered.length, 2);
+    assert.match(delivered[1] ?? "", /turn one/);
+    manager.dispose();
+  });
+
   it("sweeps persisted archived mappings and an already-empty Pi Archive category on delete-mode startup", async () => {
     const channels: GuildChannelRecord[] = [
       { id: "cat-archive", name: DEFAULT_ARCHIVE_CATEGORY_NAME, type: "category", parentId: null },

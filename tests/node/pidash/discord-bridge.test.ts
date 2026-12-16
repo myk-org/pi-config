@@ -697,4 +697,30 @@ describe("modal answers are literal (Qodo PR #1135)", () => {
 
     assert.deepEqual(ended, ["s1"]);
   });
+
+  it("ignores trailing agent_settled after agent_end so turnId advances once", async () => {
+    const ended: Array<{ sessionId: string; turnId?: number }> = [];
+    const state = initialChatRuntime("s1", { channelId: "c1" });
+    const bridge = createChatBridge({
+      adapter: {
+        platform: "discord",
+        capabilities: DEFAULT_CAPABILITIES,
+        log: createLogger("discord-bridge-test"),
+        async sendText() { return "m1"; },
+        async editText() { return true; },
+        onTurnEnd(_target, sessionId, turnId) { ended.push({ sessionId, turnId }); },
+      },
+      sendToSession: () => true,
+      users: () => [["u1", state]],
+    });
+
+    bridge.onPiEvent("s1", { type: "agent_start" });
+    bridge.onPiEvent("s1", { type: "agent_end" });
+    const nextTurnId = bridge.expectEcho(state, "s1", "second turn");
+    bridge.onPiEvent("s1", { type: "agent_settled" });
+    await new Promise((resolve) => setImmediate(resolve));
+
+    assert.equal(nextTurnId, 1);
+    assert.deepEqual(ended, [{ sessionId: "s1", turnId: 0 }]);
+  });
 });

@@ -32,6 +32,8 @@ export interface ChatSessionStream {
   turnId?: number;
   /** True between the first turn event (`agent_start`/`user`/`tool`) and `agent_end`. */
   inTurn?: boolean;
+  /** True once `agent_end` already closed the current turn (prevents trailing `agent_settled` from closing the next turn). */
+  turnEnded?: boolean;
 }
 
 function newStream(): ChatSessionStream {
@@ -43,6 +45,7 @@ function newStream(): ChatSessionStream {
     generation: 0,
     turnId: 0,
     inTurn: false,
+    turnEnded: false,
   };
 }
 
@@ -306,11 +309,14 @@ export function createChatBridge(host: ChatBridgeHost): ChatBridge {
 
         if (action.kind === "agent-start") {
           stream.inTurn = true;
+          stream.turnEnded = false;
           if (caps.supportsTyping) void adapter.setTyping?.(target, true);
           continue;
         }
 
         if (action.kind === "append-text") {
+          stream.inTurn = true;
+          stream.turnEnded = false;
           if (!caps.supportsEdit) continue; // no edit budget: the flush publishes once
           const now = Date.now();
           if (now - stream.lastStreamEdit < interval) continue;
@@ -351,6 +357,7 @@ export function createChatBridge(host: ChatBridgeHost): ChatBridge {
 
         if (action.kind === "tool") {
           stream.inTurn = true;
+          stream.turnEnded = false;
           if (adapter.sendToolLine) {
             void queued(target.channelId, () => adapter.sendToolLine!(target, sessionId, action.text, activeTurnId));
           } else {
@@ -360,11 +367,11 @@ export function createChatBridge(host: ChatBridgeHost): ChatBridge {
         }
 
         if (action.kind === "user") {
+          stream.inTurn = true;
+          stream.turnEnded = false;
           if (suppressEcho) {
-            stream.inTurn = true;
             continue;
           }
-          stream.inTurn = true;
           void queued(target.channelId, async () => {
             const sentId = await adapter.sendText(target, withLabel(labels.user, userText));
             if (sentId) adapter.onUserMessageSent?.(target, sessionId, sentId, userText, activeTurnId);
@@ -373,12 +380,15 @@ export function createChatBridge(host: ChatBridgeHost): ChatBridge {
         }
 
         if (action.kind === "agent-end") {
-          const endedTurnId = activeTurnId;
-          stream.turnId = endedTurnId + 1;
-          stream.inTurn = false;
           if (caps.supportsTyping) void adapter.setTyping?.(target, false);
-          if (adapter.onTurnEnd) {
-            void queued(target.channelId, () => Promise.resolve(adapter.onTurnEnd!(target, sessionId, endedTurnId)));
+          if (!stream.turnEnded) {
+            const endedTurnId = activeTurnId;
+            stream.turnId = endedTurnId + 1;
+            stream.inTurn = false;
+            stream.turnEnded = true;
+            if (adapter.onTurnEnd) {
+              void queued(target.channelId, () => Promise.resolve(adapter.onTurnEnd!(target, sessionId, endedTurnId)));
+            }
           }
           // Clearing the id here raced the unawaited final publication, which then
           // posted a duplicate message instead of editing the live one (Qodo

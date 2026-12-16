@@ -596,6 +596,17 @@ export function setupDiscordBot(opts: {
     log,
   });
 
+  function isReadOnlyGuildWorkThread(channelId: string, channelObj?: any): boolean {
+    if (!guildChannels || !channelId) return false;
+    if (turnWorkThreads.isWorkThread(channelId)) return true;
+    const ch = channelObj ?? discord.channels?.cache?.get?.(channelId);
+    const isThread = Boolean(ch?.isThread?.());
+    const parentId = ch?.parentId ? String(ch.parentId) : null;
+    if (!isThread || !parentId) return false;
+    if (guildChannels.isSubagentThread(channelId)) return false;
+    return guildChannels.sessionIdForChannel(parentId) !== null;
+  }
+
   if (config.guildId) {
     const GUILD_TEXT_TYPE = ChannelType?.GuildText ?? 0;
     const GUILD_CATEGORY_TYPE = ChannelType?.GuildCategory ?? 4;
@@ -1623,7 +1634,7 @@ export function setupDiscordBot(opts: {
       guildChannels &&
       config.guildId &&
       interaction.guildId === config.guildId &&
-      turnWorkThreads.isWorkThread(String(interaction.channelId ?? "")) &&
+      isReadOnlyGuildWorkThread(String(interaction.channelId ?? ""), interaction.channel) &&
       (interaction.isChatInputCommand?.() || interaction.isMessageContextMenuCommand?.())
     ) {
       await acknowledge(interaction, "This tool-activity thread is read-only. Run commands in the session channel.");
@@ -1984,7 +1995,7 @@ export function setupDiscordBot(opts: {
       guildChannels &&
       config.guildId &&
       message.guildId === config.guildId &&
-      turnWorkThreads.isWorkThread(String(message.channelId ?? ""))
+      isReadOnlyGuildWorkThread(String(message.channelId ?? ""), message.channel)
     ) {
       await message.reply("This tool-activity thread is read-only. Send prompts in the session channel.").catch(() => {});
       return;

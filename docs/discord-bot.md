@@ -48,7 +48,7 @@ Both `~/.pi/discord.env` and `~/.pi/discord-state.json` are tightened to `0600` 
 | `DISCORD_CATEGORY_ID` | unset | Optional single-category override for all active session channels. When unset, the bot creates one collapsible category per project (matching PiDash). |
 | `DISCORD_ARCHIVE_CATEGORY_ID` | unset | Optional category ID for archived session channels (auto-creates/reuses `Pi Archive` when unset and cleanup is `archive`). |
 | `DISCORD_ASK_CHANNEL_ID` | unset | Optional channel ID override for the dedicated `#ask-user` interactive prompts channel (auto-creates/reuses `#ask-user` when unset in guild mode). |
-| `DISCORD_CHANNEL_CLEANUP` | `delete` | Disconnect lifecycle policy in guild mode: `delete` (default), `archive`, or `keep` (invalid values warn and fall back to `delete`). |
+| `DISCORD_CHANNEL_CLEANUP` | `delete` | Disconnect lifecycle policy in guild mode: `delete` (default when unset), `archive`, or `keep` (invalid values warn and fall back safely to `archive`). |
 | `PIDASH_DISCORD_ENV_FILE` | `~/.pi/discord.env` | Where the credentials are read from. |
 | `PIDASH_DISCORD_STATE_FILE` | `~/.pi/discord-state.json` | Where watches, threads, guild channel mappings and remembered prompts are kept (`0600`). |
 

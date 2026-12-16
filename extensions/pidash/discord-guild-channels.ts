@@ -977,6 +977,7 @@ export function createGuildChannelManager(port: GuildChannelPort): GuildChannelM
   const migratedFromCategoryIds = new Set<string>();
   const backfilledChannels = new Set<string>();
   const backfillInFlight = new Set<string>();
+  const partialBackfillProgress = new Map<string, { headerSent: boolean; sentChunks: number }>();
   const renameHistory = new Map<string, number[]>();
   const inFlight = new Map<string, Promise<PersistedGuildChannel | null>>();
   const latestDescriptors = new Map<string, GuildSessionDescriptor>();
@@ -1234,7 +1235,8 @@ export function createGuildChannelManager(port: GuildChannelPort): GuildChannelM
 
     backfillInFlight.add(channelId);
     try {
-      if (!isNewlyCreated) {
+      const priorProgress = partialBackfillProgress.get(channelId);
+      if (!isNewlyCreated && !priorProgress) {
         if (!port.hasChannelMessages) return;
         let hasMessages = true;
         try {
@@ -1253,26 +1255,32 @@ export function createGuildChannelManager(port: GuildChannelPort): GuildChannelM
         }
       }
 
+      const progress = priorProgress ?? { headerSent: false, sentChunks: 0 };
       let allSucceeded = true;
-      const header = formatSessionHeaderCard(session, projectName);
-      try {
-        const res = await port.sendSilentChannelMessage(channelId, header);
-        if (res === false) allSucceeded = false;
-      } catch (error) {
-        allSucceeded = false;
-        log.debug("failed to post session header card", { channelId, sessionId: session.sessionId, error: String(error) });
+      if (!progress.headerSent) {
+        const header = formatSessionHeaderCard(session, projectName);
+        try {
+          const res = await port.sendSilentChannelMessage(channelId, header);
+          if (res === false) allSucceeded = false;
+          else progress.headerSent = true;
+        } catch (error) {
+          allSucceeded = false;
+          log.debug("failed to post session header card", { channelId, sessionId: session.sessionId, error: String(error) });
+        }
       }
 
       const recent = port.getRecentSessionMessages?.(session.sessionId, 10) ?? [];
       const chunks = formatBackfillMessages(recent, 10);
       if (allSucceeded) {
-        for (const chunk of chunks) {
+        for (let i = progress.sentChunks; i < chunks.length; i++) {
+          const chunk = chunks[i]!;
           try {
             const res = await port.sendSilentChannelMessage(channelId, chunk);
             if (res === false) {
               allSucceeded = false;
               break;
             }
+            progress.sentChunks = i + 1;
           } catch (error) {
             allSucceeded = false;
             log.debug("failed to post backfill chunk", { channelId, sessionId: session.sessionId, error: String(error) });
@@ -1282,7 +1290,10 @@ export function createGuildChannelManager(port: GuildChannelPort): GuildChannelM
       }
 
       if (allSucceeded) {
+        partialBackfillProgress.delete(channelId);
         backfilledChannels.add(channelId);
+      } else if (progress.headerSent || progress.sentChunks > 0) {
+        partialBackfillProgress.set(channelId, progress);
       }
       log.debug("backfilled empty session channel", {
         channelId,
@@ -2747,6 +2758,7 @@ interface TurnWorkState {
   creating: Promise<string | null> | null;
   toolCount: number;
   fallbackInline: boolean;
+  cancelled: boolean;
 }
 
 /**
@@ -2808,10 +2820,12 @@ export function createTurnWorkThreadManager(port: TurnWorkThreadPort): TurnWorkT
       creating: null,
       toolCount: 0,
       fallbackInline: false,
+      cancelled: false,
     });
   }
 
   async function ensureTurnThread(sessionId: string, state: TurnWorkState): Promise<string | null> {
+    if (state.cancelled) return null;
     if (state.threadId) return state.threadId;
     if (state.fallbackInline) return null;
     if (state.creating) return state.creating;
@@ -2823,7 +2837,7 @@ export function createTurnWorkThreadManager(port: TurnWorkThreadPort): TurnWorkT
           const started = await port.startThreadFromMessage(state.channelId, state.anchorMessageId, name);
           state.threadId = started.threadId;
           rememberThread(started.threadId);
-          return started.threadId;
+          return state.cancelled ? null : started.threadId;
         } catch (error) {
           log.warn("could not start Work Thread on prompt message; retrying with starter message", {
             sessionId,
@@ -2834,11 +2848,16 @@ export function createTurnWorkThreadManager(port: TurnWorkThreadPort): TurnWorkT
         }
       }
 
+      if (state.cancelled) return null;
       try {
         const started = await port.sendStarterAndStartThread(state.channelId, DEFAULT_WORK_STARTER_TEXT, name);
         state.starterMessageId = started.messageId;
         state.threadId = started.threadId;
         rememberThread(started.threadId);
+        if (state.cancelled) {
+          void port.editChannelMessage(state.channelId, started.messageId, formatStarterFinal(state.toolCount)).catch(() => {});
+          return null;
+        }
         return started.threadId;
       } catch (error) {
         log.warn("Work Thread creation failed; falling back to inline tool lines for this turn", {
@@ -2879,11 +2898,13 @@ export function createTurnWorkThreadManager(port: TurnWorkThreadPort): TurnWorkT
         creating: null,
         toolCount: 0,
         fallbackInline: false,
+        cancelled: false,
       };
       turns.set(key, state);
     }
 
     const threadId = await ensureTurnThread(sessionId, state);
+    if (state.cancelled) return;
     if (!threadId) {
       await port.sendChannelMessage(channelId, text);
       return;
@@ -2893,6 +2914,7 @@ export function createTurnWorkThreadManager(port: TurnWorkThreadPort): TurnWorkT
       await port.sendThreadMessage(threadId, text);
       state.toolCount += 1;
     } catch (error) {
+      if (state.cancelled) return;
       log.warn("posting tool line to Work Thread failed; falling back to inline channel", {
         sessionId,
         channelId,
@@ -2916,7 +2938,7 @@ export function createTurnWorkThreadManager(port: TurnWorkThreadPort): TurnWorkT
     if (turns.get(key) === state) {
       turns.delete(key);
     }
-    if (state.starterMessageId) {
+    if (state.starterMessageId && !state.cancelled) {
       await port.editChannelMessage(
         state.channelId,
         state.starterMessageId,
@@ -2935,7 +2957,15 @@ export function createTurnWorkThreadManager(port: TurnWorkThreadPort): TurnWorkT
   function clearSession(sessionId: string): void {
     defaultTurnIds.delete(sessionId);
     for (const [key, state] of [...turns.entries()]) {
-      if (state.sessionId === sessionId) turns.delete(key);
+      if (state.sessionId !== sessionId) continue;
+      state.cancelled = true;
+      turns.delete(key);
+      if (state.starterMessageId) {
+        const starterId = state.starterMessageId;
+        const starterCh = state.channelId;
+        const finalText = formatStarterFinal(state.toolCount);
+        void port.editChannelMessage(starterCh, starterId, finalText).catch(() => {});
+      }
     }
   }
 
