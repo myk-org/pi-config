@@ -84,7 +84,8 @@ export function resolveDiscordConfig(
     if (VALID_CHANNEL_CLEANUP.has(rawCleanup as DiscordChannelCleanup)) {
       channelCleanup = rawCleanup as DiscordChannelCleanup;
     } else {
-      log.warn("invalid DISCORD_CHANNEL_CLEANUP, falling back to delete", {
+      channelCleanup = "archive";
+      log.warn("invalid DISCORD_CHANNEL_CLEANUP, falling back safely to archive", {
         value: env.DISCORD_CHANNEL_CLEANUP,
       });
     }

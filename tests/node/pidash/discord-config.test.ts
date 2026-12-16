@@ -49,15 +49,15 @@ describe("discord-config guild channel settings", () => {
     }
   });
 
-  it("falls back to delete when DISCORD_CHANNEL_CLEANUP is invalid", () => {
+  it("falls back safely to archive when DISCORD_CHANNEL_CLEANUP is invalid", () => {
     const res = resolveDiscordConfig({
       ...baseEnv,
       DISCORD_GUILD_ID: "999888777",
-      DISCORD_CHANNEL_CLEANUP: "nuke-everything",
+      DISCORD_CHANNEL_CLEANUP: "archived",
     });
     assert.equal(res.ok, true);
     if (!res.ok) return;
-    assert.equal(res.config.channelCleanup, "delete");
+    assert.equal(res.config.channelCleanup, "archive");
   });
 
   it("fails closed when DISCORD_ALLOWED_USERS is empty even in guild mode", () => {

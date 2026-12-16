@@ -28,10 +28,22 @@ export interface ChatSessionStream {
   lastStreamEdit: number;
   streamSend: Promise<string | null> | null;
   generation: number;
+  /** Monotonic per-session turn id so queued tool/end callbacks stay bound to their own turn. */
+  turnId?: number;
+  /** True between the first turn event (`agent_start`/`user`/`tool`) and `agent_end`. */
+  inTurn?: boolean;
 }
 
 function newStream(): ChatSessionStream {
-  return { render: initialRenderState(), pendingEchoes: [], lastStreamEdit: 0, streamSend: null, generation: 0 };
+  return {
+    render: initialRenderState(),
+    pendingEchoes: [],
+    lastStreamEdit: 0,
+    streamSend: null,
+    generation: 0,
+    turnId: 0,
+    inTurn: false,
+  };
 }
 
 /** How many forwarded prompts can await their echo at once. */
@@ -131,8 +143,8 @@ export interface ChatBridge {
     reply: (text: string) => void,
     sessionId?: string,
   ): "answered" | "cancelled" | "not-an-answer" | "expired" | "no-prompt";
-  /** Remember that we forwarded this text, so its echo is suppressed. */
-  expectEcho(state: ChatRuntimeState, sessionId: string, text: string): void;
+  /** Remember that we forwarded this text, so its echo is suppressed; returns the bound turn id. */
+  expectEcho(state: ChatRuntimeState, sessionId: string, text: string): number;
   /** Answer a pending prompt from a native control (button/menu). */
   answer(state: ChatRuntimeState, raw: string, reply: (text: string) => void, sessionId?: string): boolean;
   /** Answer with raw text the user typed as the answer itself (a modal submission) — no parsing. */
@@ -290,8 +302,10 @@ export function createChatBridge(host: ChatBridgeHost): ChatBridge {
         if (suppressEcho) pendingEchoes.splice(matchedIndex, 1);
 
         const action = renderEvent(event, stream.render);
+        const activeTurnId = stream.turnId ?? 0;
 
         if (action.kind === "agent-start") {
+          stream.inTurn = true;
           if (caps.supportsTyping) void adapter.setTyping?.(target, true);
           continue;
         }
@@ -336,8 +350,9 @@ export function createChatBridge(host: ChatBridgeHost): ChatBridge {
         }
 
         if (action.kind === "tool") {
+          stream.inTurn = true;
           if (adapter.sendToolLine) {
-            void queued(target.channelId, () => adapter.sendToolLine!(target, sessionId, action.text));
+            void queued(target.channelId, () => adapter.sendToolLine!(target, sessionId, action.text, activeTurnId));
           } else {
             void queued(target.channelId, () => adapter.sendText(target, action.text));
           }
@@ -345,18 +360,25 @@ export function createChatBridge(host: ChatBridgeHost): ChatBridge {
         }
 
         if (action.kind === "user") {
-          if (suppressEcho) continue;
+          if (suppressEcho) {
+            stream.inTurn = true;
+            continue;
+          }
+          stream.inTurn = true;
           void queued(target.channelId, async () => {
             const sentId = await adapter.sendText(target, withLabel(labels.user, userText));
-            if (sentId) adapter.onUserMessageSent?.(target, sessionId, sentId, userText);
+            if (sentId) adapter.onUserMessageSent?.(target, sessionId, sentId, userText, activeTurnId);
           });
           continue;
         }
 
         if (action.kind === "agent-end") {
+          const endedTurnId = activeTurnId;
+          stream.turnId = endedTurnId + 1;
+          stream.inTurn = false;
           if (caps.supportsTyping) void adapter.setTyping?.(target, false);
           if (adapter.onTurnEnd) {
-            void queued(target.channelId, () => Promise.resolve(adapter.onTurnEnd!(target, sessionId)));
+            void queued(target.channelId, () => Promise.resolve(adapter.onTurnEnd!(target, sessionId, endedTurnId)));
           }
           // Clearing the id here raced the unawaited final publication, which then
           // posted a duplicate message instead of editing the live one (Qodo
@@ -396,9 +418,11 @@ export function createChatBridge(host: ChatBridgeHost): ChatBridge {
       }
     },
 
-    expectEcho(state: ChatRuntimeState, sessionId: string, text: string): void {
+    expectEcho(state: ChatRuntimeState, sessionId: string, text: string): number {
       const stream = streamFor(state, sessionId);
       stream.pendingEchoes = [...(stream.pendingEchoes ?? []), text].slice(-MAX_PENDING_ECHOES);
+      const baseTurn = stream.turnId ?? 0;
+      return stream.inTurn ? baseTurn + 1 : baseTurn;
     },
 
     askUser(sessionId: string, event: any, state: ChatRuntimeState): PendingPrompt | null {

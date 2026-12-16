@@ -273,13 +273,28 @@ describe("discord event rendering", () => {
     assert.match((action as any).text, /cargo test/);
   });
 
-  it("ignores tool_call so tool_call followed by tool_execution_start emits once", () => {
+  it("deduplicates tool_call followed by tool_execution_start with the same toolCallId", () => {
     const state = initialRenderState();
     const pre = renderEvent({ type: "tool_call", toolCallId: "tc-1", toolName: "bash", input: { command: "git status" } }, state);
     const exec = renderEvent({ type: "tool_execution_start", toolCallId: "tc-1", toolName: "bash", args: { command: "rtk git status" } }, state);
-    assert.equal(pre.kind, "none");
-    assert.equal(exec.kind, "tool");
-    assert.match((exec as any).text, /rtk git status/);
+    assert.equal(pre.kind, "tool");
+    assert.match((pre as any).text, /git status/);
+    assert.equal(exec.kind, "none");
+  });
+
+  it("emits a blocked tool_call even when tool_execution_start never arrives", () => {
+    const state = initialRenderState();
+    const blocked = renderEvent({ type: "tool_call", toolCallId: "tc-blocked", toolName: "bash", input: { command: "sudo rm" } }, state);
+    assert.equal(blocked.kind, "tool");
+    assert.match((blocked as any).text, /sudo rm/);
+  });
+
+  it("deduplicates an ID-less tool_call followed by tool_execution_start for the same tool", () => {
+    const state = initialRenderState();
+    const first = renderEvent({ type: "tool_call", toolName: "read", input: { path: "a.ts" } }, state);
+    const second = renderEvent({ type: "tool_execution_start", toolName: "read", args: { path: "a.ts" } }, state);
+    assert.equal(first.kind, "tool");
+    assert.equal(second.kind, "none");
   });
 
   it("deduplicates repeated tool_execution_start events with the same toolCallId within a turn", () => {

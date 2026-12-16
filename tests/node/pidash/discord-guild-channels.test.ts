@@ -23,6 +23,7 @@ import {
   DISCORD_CHANNEL_NAME_LIMIT,
   DISCORD_TOPIC_LIMIT,
   encodeSessionTopic,
+  extractMentionUserIds,
   formatAskUserMirrorBody,
   formatBackfillMessages,
   formatSessionHeaderCard,
@@ -389,6 +390,183 @@ describe("per-turn Work Thread routing", () => {
 
     assert.equal(h.threadMessages.length, 0);
     assert.equal(h.channelMessages.length, 2);
+  });
+
+  it("finalizes a starter message even when thread posts fail inline", async () => {
+    const edited: Array<{ channelId: string; messageId: string; text: string }> = [];
+    const inline: string[] = [];
+    const manager = createTurnWorkThreadManager({
+      isGuildSessionChannel: () => true,
+      startThreadFromMessage: async () => ({ threadId: "wt-1" }),
+      sendStarterAndStartThread: async () => ({ messageId: "starter-1", threadId: "wt-1" }),
+      sendThreadMessage: async () => { throw new Error("thread send failed"); },
+      sendChannelMessage: async (_ch, text) => { inline.push(text); },
+      editChannelMessage: async (channelId, messageId, text) => {
+        edited.push({ channelId, messageId, text });
+        return true;
+      },
+    });
+
+    await manager.postToolLine("s1", "ch-1", "🔧 **bash** — `ls`", 0);
+    await manager.finishTurn("s1", 0);
+
+    assert.deepEqual(inline, ["🔧 **bash** — `ls`"]);
+    assert.deepEqual(edited, [{ channelId: "ch-1", messageId: "starter-1", text: "⚙️ Done" }]);
+  });
+
+  it("isolates queued previous-turn work from a newer turn anchor", async () => {
+    const h = makeWorkHarness(["ch-1"]);
+    h.manager.recordAnchor("s1", "ch-1", "msg-1", "Turn 1", 0);
+    h.manager.recordAnchor("s1", "ch-1", "msg-2", "Turn 2", 1);
+
+    // Earlier turn's queued tool + finishTurn arrive after Turn 2's anchor was already recorded
+    await h.manager.postToolLine("s1", "ch-1", "🔧 **read** — `old.ts`", 0);
+    await h.manager.finishTurn("s1", 0);
+    await h.manager.postToolLine("s1", "ch-1", "🔧 **bash** — `new.sh`", 1);
+
+    assert.equal(h.startedFromMessage.length, 2);
+    assert.equal(h.startedFromMessage[0]?.messageId, "msg-1");
+    assert.equal(h.startedFromMessage[1]?.messageId, "msg-2");
+    assert.equal(h.threadMessages[0]?.threadId, "wt-1");
+    assert.equal(h.threadMessages[1]?.threadId, "wt-2");
+  });
+
+  it("skips deleting a live channel when a stale archived mapping points to it", async () => {
+    const channels: GuildChannelRecord[] = [
+      { id: "cat-pi", name: "pi-config", type: "category", parentId: null },
+      { id: "ch-live", name: "pi-config", type: "text", parentId: "cat-pi", topic: encodeSessionTopic("live-sess", "/work/pi-config") },
+    ];
+    const deleted: string[] = [];
+    const manager = createGuildChannelManager({
+      guildId: "g1",
+      cleanupMode: "delete",
+      allowedUsers: new Set(["u1"]),
+      allowAll: false,
+      getBotUserId: () => "bot1",
+      listGuildChannels: async () => channels.map((c) => ({ ...c })),
+      createCategory: async (name) => {
+        const rec: GuildChannelRecord = { id: `cat-${name}`, name, type: "category", parentId: null };
+        channels.push(rec);
+        return rec;
+      },
+      createTextChannel: async ({ name, parentId, topic }) => {
+        const rec: GuildChannelRecord = { id: `ch-${name}`, name, type: "text", parentId, topic: topic ?? null };
+        channels.push(rec);
+        return rec;
+      },
+      moveChannelToCategory: async () => {},
+      deleteChannel: async (id) => { deleted.push(id); },
+      isSessionLive: (sid) => sid === "live-sess",
+      initialMappings: {
+        "stale-dead-sess": {
+          channelId: "ch-live",
+          channelName: "pi-config",
+          guildId: "g1",
+          cwd: "/work/pi-config",
+          projectName: "pi-config",
+          categoryId: "cat-pi",
+          status: "archived",
+          updatedAt: 1,
+        },
+      },
+    });
+
+    await manager.reconcileActiveSessions([
+      { sessionId: "live-sess", cwd: "/work/pi-config", projectRoot: "/work/pi-config" },
+    ]);
+
+    assert.deepEqual(deleted, []);
+    assert.equal(manager.channelIdForSession("live-sess"), "ch-live");
+    assert.equal(manager.getMappings()["stale-dead-sess"], undefined);
+    manager.dispose();
+  });
+
+  it("retries empty channel backfill after an earlier silent send failure", async () => {
+    const channels: GuildChannelRecord[] = [
+      { id: "cat-pi", name: "pi-config", type: "category", parentId: null },
+      { id: "ch-empty", name: "pi-config", type: "text", parentId: "cat-pi", topic: encodeSessionTopic("s-bf", "/work/pi-config") },
+    ];
+    let attempts = 0;
+    const delivered: string[] = [];
+    const manager = createGuildChannelManager({
+      guildId: "g1",
+      cleanupMode: "delete",
+      allowedUsers: new Set(["u1"]),
+      allowAll: false,
+      getBotUserId: () => "bot1",
+      listGuildChannels: async () => channels.map((c) => ({ ...c })),
+      createCategory: async (name) => ({ id: `cat-${name}`, name, type: "category", parentId: null }),
+      createTextChannel: async ({ name, parentId, topic }) => ({ id: `ch-${name}`, name, type: "text", parentId, topic: topic ?? null }),
+      moveChannelToCategory: async () => {},
+      deleteChannel: async () => {},
+      hasChannelMessages: async () => delivered.length > 0,
+      getRecentSessionMessages: () => [{ role: "user", text: "hi" }],
+      sendSilentChannelMessage: async (_ch, text) => {
+        attempts += 1;
+        if (attempts === 1) return false;
+        delivered.push(text);
+        return true;
+      },
+      isSessionLive: () => true,
+    });
+
+    const desc = { sessionId: "s-bf", cwd: "/work/pi-config", projectRoot: "/work/pi-config" };
+    await manager.ensureSessionChannel(desc);
+    assert.equal(delivered.length, 0);
+
+    await manager.ensureSessionChannel(desc);
+    assert.equal(delivered.length, 2);
+    manager.dispose();
+  });
+
+  it("disables a delayed prompt message whose settled entry was already pruned", async () => {
+    const disabled: Array<{ channelId: string; messageId: string; content: string }> = [];
+    const tracker = createMirroredPromptTracker({
+      maxSettled: 1,
+      disableMessage: async (channelId, messageId, content) => {
+        disabled.push({ channelId, messageId, content });
+      },
+    });
+
+    const k1 = tracker.register({ sessionId: "s1", promptId: "p1", ttlMs: 0 });
+    await tracker.settle(k1, "answered");
+    const k2 = tracker.register({ sessionId: "s2", promptId: "p2", ttlMs: 0 });
+    await tracker.settle(k2, "answered");
+
+    // k1 was evicted by maxSettled=1; a late in-flight message for k1 must still be disabled
+    await tracker.attachMessage(k1, { channelId: "ch-ask", messageId: "m-late", body: "Approve?" });
+    assert.equal(disabled.length, 1);
+    assert.equal(disabled[0]?.messageId, "m-late");
+    tracker.dispose();
+  });
+
+  it("extracts sorted deduplicated valid snowflake IDs for #ask-user mentions", () => {
+    assert.deepEqual(
+      extractMentionUserIds(["222222222222222222", "not-a-snowflake", "111111111111111111", " 222222222222222222 ", ""]),
+      ["111111111111111111", "222222222222222222"],
+    );
+  });
+
+  it("prefixes #ask-user mirror body with <@userId> mentions", () => {
+    const text = formatAskUserMirrorBody({
+      projectName: "pi-config",
+      channelName: "pi-config",
+      sessionChannelId: "999",
+      mentionUserIds: ["222", "111"],
+      body: "Approve?",
+    });
+    assert.equal(text, "<@111> <@222> **[pi-config / #pi-config]** <#999>\nApprove?");
+  });
+
+  it("omits <@userId> mentions when no valid user IDs are provided", () => {
+    const text = formatAskUserMirrorBody({
+      projectName: "pi-config",
+      channelName: "pi-config",
+      sessionChannelId: "999",
+      mentionUserIds: ["invalid-id"],
+      body: "Approve?",
+    });
+    assert.equal(text, "**[pi-config / #pi-config]** <#999>\nApprove?");
   });
 
   it("sweeps persisted archived mappings and an already-empty Pi Archive category on delete-mode startup", async () => {
@@ -1909,7 +2087,7 @@ describe("setupDiscordBot dedicated guild channel mode wiring", () => {
     const discordJsPath = require_.resolve("discord.js");
     const previousCache = (require_.cache as any)[discordJsPath];
 
-    const sentByChannel = new Map<string, Array<{ id: string; content?: string; components?: any[] }>>();
+    const sentByChannel = new Map<string, Array<{ id: string; content?: string; components?: any[]; allowedMentions?: any }>>();
     const editedMessages: Array<{ channelId: string; messageId: string; content: string; components?: any[] }> = [];
     const guildChannelsMap = new Map<string, any>();
     let seq = 500;
@@ -2034,7 +2212,7 @@ describe("setupDiscordBot dedicated guild channel mode wiring", () => {
       process.env.PIDASH_DISCORD_ENV_FILE = envFile;
       process.env.PIDASH_DISCORD_STATE_FILE = stateFile;
       process.env.DISCORD_BOT_TOKEN = "secret-token";
-      process.env.DISCORD_ALLOWED_USERS = "allowed-user";
+      process.env.DISCORD_ALLOWED_USERS = "allowed-user,123456789012345678";
       process.env.DISCORD_ALLOW_ALL = "false";
       process.env.DISCORD_GUILD_ID = "guild-99";
       process.env.DISCORD_CHANNEL_CLEANUP = "archive";
@@ -2142,6 +2320,10 @@ describe("setupDiscordBot dedicated guild channel mode wiring", () => {
       assert.ok(sessionPromptMsg, "expected prompt in session channel");
       assert.ok(askPromptMsg, "expected mirrored prompt in #ask-user");
       assert.ok(String(askPromptMsg.content).includes(`<#${alphaChannelId}>`));
+      assert.ok(String(askPromptMsg.content).startsWith("<@123456789012345678> "));
+      assert.deepEqual(askPromptMsg.allowedMentions, { parse: [], users: ["123456789012345678"] });
+      assert.equal(String(sessionPromptMsg.content).includes("<@123456789012345678>"), false);
+      assert.deepEqual(sessionPromptMsg.allowedMentions, { parse: [] });
 
       const buttonAcks: string[] = [];
       for (const listener of clientInstance.listeners("interactionCreate")) {

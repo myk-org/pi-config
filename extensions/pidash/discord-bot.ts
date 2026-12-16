@@ -56,6 +56,7 @@ import {
   createMirroredPromptTracker,
   createTurnWorkThreadManager,
   deriveProjectName,
+  extractMentionUserIds,
   formatAskUserMirrorBody,
   shouldSkipSubagentThread,
   type DiscordGuildStatusSnapshot,
@@ -274,15 +275,19 @@ export function setupDiscordBot(opts: {
     channelId: string,
     text: string,
     components: any[] = [],
-    opts: { suppressNotifications?: boolean } = {},
+    opts: { suppressNotifications?: boolean; mentionUsers?: ReadonlyArray<string> } = {},
   ): Promise<string | null> {
     try {
       const channel = await discord.channels.fetch(channelId);
       if (!channel || !channel.isTextBased()) return null;
       let lastId: string | null = null;
       const chunks = chunkDiscordText(text);
+      const mentionUsers = extractMentionUserIds(opts.mentionUsers ?? []);
       for (let i = 0; i < chunks.length; i++) {
-        const payload: any = { content: chunks[i], ...NO_MENTIONS };
+        const allowedMentions = i === 0 && mentionUsers.length > 0
+          ? { allowedMentions: { parse: [], users: mentionUsers } }
+          : NO_MENTIONS;
+        const payload: any = { content: chunks[i], ...allowedMentions };
         if (opts.suppressNotifications) payload.flags = MessageFlags.SuppressNotifications;
         if (i === chunks.length - 1 && components.length) payload.components = components;
         const sent = await (channel as any).send(payload);
@@ -320,7 +325,7 @@ export function setupDiscordBot(opts: {
       await message.edit({
         content,
         components: [],
-        ...NO_MENTIONS,
+        allowedMentions: { parse: [], users: [] },
       });
     } catch (error) {
       log.debug("discord prompt message disable failed", { channelId, messageId, error: String(error) });
@@ -507,6 +512,10 @@ export function setupDiscordBot(opts: {
       }
 
       const promptId = String(titled?.id ?? "");
+      const previousPending = guildRuntimeState.pendingPrompts?.[sessionId];
+      if (previousPending && previousPending.id !== promptId) {
+        void mirroredPrompts.settle(`${sessionId}:${previousPending.id}`, "cancelled");
+      }
       if (promptId) {
         mirroredPrompts.register({
           sessionId,
@@ -536,6 +545,7 @@ export function setupDiscordBot(opts: {
   });
 
   const seenSubagentToolCalls = new Map<string, Set<string>>();
+  const pendingIdlessSubagentTools = new Map<string, string>();
 
   const turnWorkThreads = createTurnWorkThreadManager({
     isGuildSessionChannel: (channelId) => Boolean(guildChannels && guildChannels.sessionIdForChannel(channelId)),
@@ -574,7 +584,8 @@ export function setupDiscordBot(opts: {
       }
     },
     sendThreadMessage: async (threadId, text) => {
-      await sendText(threadId, text, undefined, { suppressNotifications: true });
+      const sentId = await sendText(threadId, text, undefined, { suppressNotifications: true });
+      if (!sentId) throw new Error(`failed to send tool line to work thread ${threadId}`);
     },
     sendChannelMessage: async (channelId, text) => {
       await sendText(channelId, text);
@@ -685,7 +696,8 @@ export function setupDiscordBot(opts: {
           .map((m: any) => ({ role: m.role as "user" | "assistant", text: m.text.trim() }));
       },
       sendSilentChannelMessage: async (channelId, text) => {
-        await sendText(channelId, text, [], { suppressNotifications: true });
+        const sentId = await sendText(channelId, text, [], { suppressNotifications: true });
+        return Boolean(sentId);
       },
       applyChannelOverwrites: async (channelId, permissionOverwrites, reason) => {
         const channel: any = await discord.channels.fetch(channelId);
@@ -809,14 +821,14 @@ export function setupDiscordBot(opts: {
       if (active) startTyping(state, channelId);
       else clearTyping(state);
     },
-    async sendToolLine(target: ChatTarget, sessionId: string, text: string): Promise<void> {
-      await turnWorkThreads.postToolLine(sessionId, target.threadId || target.channelId, text);
+    async sendToolLine(target: ChatTarget, sessionId: string, text: string, turnId?: number): Promise<void> {
+      await turnWorkThreads.postToolLine(sessionId, target.threadId || target.channelId, text, turnId);
     },
-    onUserMessageSent(target: ChatTarget, sessionId: string, messageId: string, text: string): void {
-      turnWorkThreads.recordAnchor(sessionId, target.threadId || target.channelId, messageId, text);
+    onUserMessageSent(target: ChatTarget, sessionId: string, messageId: string, text: string, turnId?: number): void {
+      turnWorkThreads.recordAnchor(sessionId, target.threadId || target.channelId, messageId, text, turnId);
     },
-    async onTurnEnd(_target: ChatTarget, sessionId: string): Promise<void> {
-      await turnWorkThreads.finishTurn(sessionId);
+    async onTurnEnd(_target: ChatTarget, sessionId: string, turnId?: number): Promise<void> {
+      await turnWorkThreads.finishTurn(sessionId, turnId);
     },
   };
 
@@ -861,14 +873,16 @@ export function setupDiscordBot(opts: {
           );
         }
         if (askChannelId) {
+          const askMentionUsers = extractMentionUserIds(config.allowedUsers);
           const askBody = formatAskUserMirrorBody({
             projectName,
             channelName: sessionMeta?.channelName ?? null,
             sessionChannelId,
+            mentionUserIds: askMentionUsers,
             body,
           });
           deliveries.push(
-            sendText(askChannelId, askBody, controls).then(async (sentId) => {
+            sendText(askChannelId, askBody, controls, { mentionUsers: askMentionUsers }).then(async (sentId) => {
               if (!sentId) return false;
               await mirroredPrompts.attachMessage(key, { channelId: askChannelId, messageId: sentId, body: askBody });
               return true;
@@ -947,8 +961,10 @@ export function setupDiscordBot(opts: {
         })
       ) {
         const inner = event?.event;
-        if (inner?.type === "tool_execution_start") {
+        if (inner?.type === "tool_execution_start" || inner?.type === "tool_call") {
+          const merged = { ...inner, ...(inner?.toolCall || {}) };
           const callId = extractToolCallId(inner);
+          const toolName = String(merged?.toolName || merged?.name || merged?.tool || "").trim();
           let duplicate = false;
           if (callId) {
             let seen = seenSubagentToolCalls.get(sessionId);
@@ -965,9 +981,17 @@ export function setupDiscordBot(opts: {
               }
               seen.add(callId);
             }
+            pendingIdlessSubagentTools.delete(sessionId);
+          } else if (inner?.type === "tool_execution_start" && toolName && pendingIdlessSubagentTools.get(sessionId) === toolName) {
+            pendingIdlessSubagentTools.delete(sessionId);
+            duplicate = true;
+          } else if (inner?.type === "tool_call" && toolName) {
+            pendingIdlessSubagentTools.set(sessionId, toolName);
+          } else {
+            pendingIdlessSubagentTools.delete(sessionId);
           }
           if (!duplicate) {
-            const line = toolLine({ ...inner, ...(inner?.toolCall || {}) });
+            const line = toolLine(merged);
             if (line) void guildChannels.forwardSubagentProgress(sessionId, line);
           }
         } else if (inner?.type === "message_end" && inner?.message?.role === "assistant") {
@@ -984,6 +1008,7 @@ export function setupDiscordBot(opts: {
     }
     if (event?.type === "subagent_removed") {
       seenSubagentToolCalls.delete(sessionId);
+      pendingIdlessSubagentTools.delete(sessionId);
       if (guildChannels) {
         void guildChannels.onSubagentRemoved(sessionId);
       }
@@ -1182,7 +1207,9 @@ export function setupDiscordBot(opts: {
 
   async function acknowledge(interaction: any, content: string, ephemeral = true): Promise<void> {
     try {
-      if (isComponent(interaction)) await interaction.update({ content, components: [] });
+      if (isComponent(interaction)) {
+        await interaction.update({ content, components: [], allowedMentions: { parse: [], users: [] } });
+      }
       else if (interaction.deferred || interaction.replied) await interaction.editReply({ content });
       else await interaction.reply({ content, ephemeral });
     } catch (error) {
@@ -1589,6 +1616,17 @@ export function setupDiscordBot(opts: {
       (interaction.isChatInputCommand?.() || interaction.isMessageContextMenuCommand?.())
     ) {
       await acknowledge(interaction, "This subagent thread is read-only.");
+      return;
+    }
+
+    if (
+      guildChannels &&
+      config.guildId &&
+      interaction.guildId === config.guildId &&
+      turnWorkThreads.isWorkThread(String(interaction.channelId ?? "")) &&
+      (interaction.isChatInputCommand?.() || interaction.isMessageContextMenuCommand?.())
+    ) {
+      await acknowledge(interaction, "This tool-activity thread is read-only. Run commands in the session channel.");
       return;
     }
 
@@ -2174,9 +2212,9 @@ export function setupDiscordBot(opts: {
       truncated: fullText.length > MAX_LAST_PROMPT_CHARS,
     };
     if (isGuildSessionChannel) {
-      bridge.expectEcho(guildRuntimeState, targetSessionId, fullText);
+      const boundTurnId = bridge.expectEcho(guildRuntimeState, targetSessionId, fullText);
       recordGuildLastPrompt(targetSessionId, lastPromptEntry);
-      turnWorkThreads.recordAnchor(targetSessionId, String(message.channelId ?? ""), String(message.id ?? ""), text || fullText);
+      turnWorkThreads.recordAnchor(targetSessionId, String(message.channelId ?? ""), String(message.id ?? ""), text || fullText, boundTurnId);
     } else {
       bridge.expectEcho(state, targetSessionId, fullText);
     }

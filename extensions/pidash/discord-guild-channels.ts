@@ -558,18 +558,31 @@ export function isAskChannelTopic(topic: unknown): boolean {
   return /(?:^|\s)pi-ask-user(?:\s|\||$)/.test(topic);
 }
 
-/** Format the mirrored prompt message body posted in `#ask-user` with `[project / #channel]` + jump link. */
+/** Filter, deduplicate, and sort valid Discord user snowflake IDs for safe `@mention` lists. */
+export function extractMentionUserIds(userIds: Iterable<string>): string[] {
+  const valid = new Set<string>();
+  for (const raw of userIds) {
+    const trimmed = String(raw ?? "").trim();
+    if (/^\d+$/.test(trimmed)) valid.add(trimmed);
+  }
+  return [...valid].sort((a, b) => a.localeCompare(b));
+}
+
+/** Format the mirrored prompt message body posted in `#ask-user` with optional `@mention` + `[project / #channel]` + jump link. */
 export function formatAskUserMirrorBody(opts: {
   projectName?: string | null;
   channelName?: string | null;
   sessionChannelId?: string | null;
+  mentionUserIds?: ReadonlyArray<string>;
   body: string;
 }): string {
   const project = (opts.projectName ?? "").trim() || "pi";
   const channel = (opts.channelName ?? "").trim();
+  const mentions = extractMentionUserIds(opts.mentionUserIds ?? []);
+  const mentionPrefix = mentions.length > 0 ? `${mentions.map((id) => `<@${id}>`).join(" ")} ` : "";
   const header = opts.sessionChannelId
-    ? `**[${project}${channel ? ` / #${channel}` : ""}]** <#${opts.sessionChannelId}>`
-    : `**[${project}]**`;
+    ? `${mentionPrefix}**[${project}${channel ? ` / #${channel}` : ""}]** <#${opts.sessionChannelId}>`
+    : `${mentionPrefix}**[${project}]**`;
   return `${header}\n${opts.body}`;
 }
 
@@ -705,7 +718,12 @@ export function createMirroredPromptTracker(opts: {
 
   async function attachMessage(key: string, ref: MirroredPromptMessageRef): Promise<void> {
     const entry = entries.get(key);
-    if (!entry) return;
+    if (!entry) {
+      // Entry was already settled and evicted (or tracker disposed) while this send was in flight:
+      // disable controls immediately so delayed messages never stay interactive.
+      await disableRef(ref, "cancelled");
+      return;
+    }
     entry.messages.push(ref);
     messageToKey.set(ref.messageId, key);
     // Prompt was resolved while this send was still in flight: immediately disable stale controls.
@@ -859,8 +877,8 @@ export interface GuildChannelPort {
   hasChannelMessages?: (channelId: string) => Promise<boolean>;
   /** Read the most recent user/assistant conversation turns from PiDash's in-memory session viewState. */
   getRecentSessionMessages?: (sessionId: string, limit: number) => SessionBackfillTurn[];
-  /** Send a notification-suppressed message (for silent session header & history backfill). */
-  sendSilentChannelMessage?: (channelId: string, text: string) => Promise<void>;
+  /** Send a notification-suppressed message (for silent session header & history backfill). Return false on failure. */
+  sendSilentChannelMessage?: (channelId: string, text: string) => Promise<boolean | void>;
   /** Re-apply private permission overwrites on a reused session channel. */
   applyChannelOverwrites?: (channelId: string, overwrites: PermissionOverwriteSpec[], reason: string) => Promise<void>;
   setChannelTopic?: (channelId: string, topic: string) => Promise<void>;
@@ -958,6 +976,7 @@ export function createGuildChannelManager(port: GuildChannelPort): GuildChannelM
   const autoCreatedCategoryIds = new Set<string>();
   const migratedFromCategoryIds = new Set<string>();
   const backfilledChannels = new Set<string>();
+  const backfillInFlight = new Set<string>();
   const renameHistory = new Map<string, number[]>();
   const inFlight = new Map<string, Promise<PersistedGuildChannel | null>>();
   const latestDescriptors = new Map<string, GuildSessionDescriptor>();
@@ -1211,46 +1230,70 @@ export function createGuildChannelManager(port: GuildChannelPort): GuildChannelM
     isNewlyCreated: boolean,
   ): Promise<void> {
     if (!port.sendSilentChannelMessage) return;
-    if (backfilledChannels.has(channelId)) return;
+    if (backfilledChannels.has(channelId) || backfillInFlight.has(channelId)) return;
 
-    if (!isNewlyCreated) {
-      if (!port.hasChannelMessages) return;
-      let hasMessages = true;
+    backfillInFlight.add(channelId);
+    try {
+      if (!isNewlyCreated) {
+        if (!port.hasChannelMessages) return;
+        let hasMessages = true;
+        try {
+          hasMessages = await port.hasChannelMessages(channelId);
+        } catch (error) {
+          log.debug("skipping backfill: could not check existing channel messages", {
+            channelId,
+            sessionId: session.sessionId,
+            error: String(error),
+          });
+          return;
+        }
+        if (hasMessages) {
+          backfilledChannels.add(channelId);
+          return;
+        }
+      }
+
+      let allSucceeded = true;
+      const header = formatSessionHeaderCard(session, projectName);
       try {
-        hasMessages = await port.hasChannelMessages(channelId);
+        const res = await port.sendSilentChannelMessage(channelId, header);
+        if (res === false) allSucceeded = false;
       } catch (error) {
-        log.debug("skipping backfill: could not check existing channel messages", {
-          channelId,
-          sessionId: session.sessionId,
-          error: String(error),
-        });
-        return;
+        allSucceeded = false;
+        log.debug("failed to post session header card", { channelId, sessionId: session.sessionId, error: String(error) });
       }
-      if (hasMessages) {
+
+      const recent = port.getRecentSessionMessages?.(session.sessionId, 10) ?? [];
+      const chunks = formatBackfillMessages(recent, 10);
+      if (allSucceeded) {
+        for (const chunk of chunks) {
+          try {
+            const res = await port.sendSilentChannelMessage(channelId, chunk);
+            if (res === false) {
+              allSucceeded = false;
+              break;
+            }
+          } catch (error) {
+            allSucceeded = false;
+            log.debug("failed to post backfill chunk", { channelId, sessionId: session.sessionId, error: String(error) });
+            break;
+          }
+        }
+      }
+
+      if (allSucceeded) {
         backfilledChannels.add(channelId);
-        return;
       }
-    }
-
-    backfilledChannels.add(channelId);
-    const header = formatSessionHeaderCard(session, projectName);
-    await port.sendSilentChannelMessage(channelId, header).catch((error: unknown) => {
-      log.debug("failed to post session header card", { channelId, sessionId: session.sessionId, error: String(error) });
-    });
-
-    const recent = port.getRecentSessionMessages?.(session.sessionId, 10) ?? [];
-    const chunks = formatBackfillMessages(recent, 10);
-    for (const chunk of chunks) {
-      await port.sendSilentChannelMessage(channelId, chunk).catch((error: unknown) => {
-        log.debug("failed to post backfill chunk", { channelId, sessionId: session.sessionId, error: String(error) });
+      log.debug("backfilled empty session channel", {
+        channelId,
+        sessionId: session.sessionId,
+        turns: recent.length,
+        chunks: chunks.length,
+        completed: allSucceeded,
       });
+    } finally {
+      backfillInFlight.delete(channelId);
     }
-    log.debug("backfilled empty session channel", {
-      channelId,
-      sessionId: session.sessionId,
-      turns: recent.length,
-      chunks: chunks.length,
-    });
   }
 
   function isProtectedAskChannel(ch: Pick<GuildChannelRecord, "id" | "topic">): boolean {
@@ -2345,12 +2388,32 @@ export function createGuildChannelManager(port: GuildChannelPort): GuildChannelM
 
       const toSweep = new Map<string, { channel: GuildChannelRecord | null; sessionId: string | null }>();
 
-      // 1. Any persisted mapping marked `archived` whose session is not live (even if outside Pi Archive or topic changed).
+      // 1. Any persisted mapping marked `archived` whose session is not live (even if outside Pi Archive or topic changed),
+      //    NEVER deleting a channel whose current `pi-session:` topic or live owner belongs to another/live session.
       for (const [sid, entry] of [...mappings.entries()]) {
         if (entry.status !== "archived") continue;
         if (liveIds.has(sid) || port.isSessionLive(sid)) continue;
         const ch = refreshed.find((c) => c.id === entry.channelId && c.type === "text") ?? null;
         if (ch && isProtectedAskChannel(ch)) continue;
+        if (ch) {
+          const parsedTopic = parseSessionTopic(ch.topic);
+          const currentOwner = channelToSession.get(ch.id) ?? null;
+          const reassignedToOther = Boolean(
+            (parsedTopic && parsedTopic.sessionId !== sid) ||
+            (currentOwner && currentOwner !== sid),
+          );
+          const topicSessionLive = Boolean(
+            parsedTopic && (liveIds.has(parsedTopic.sessionId) || port.isSessionLive(parsedTopic.sessionId)),
+          );
+          const ownerSessionLive = Boolean(
+            currentOwner && (liveIds.has(currentOwner) || port.isSessionLive(currentOwner)),
+          );
+          if (reassignedToOther || topicSessionLive || ownerSessionLive) {
+            mappings.delete(sid);
+            port.onMappingsChanged?.(snapshotMappings());
+            continue;
+          }
+        }
         toSweep.set(entry.channelId, { channel: ch, sessionId: sid });
       }
 
@@ -2666,14 +2729,16 @@ export interface TurnWorkThreadPort {
 }
 
 export interface TurnWorkThreadManager {
-  recordAnchor: (sessionId: string, channelId: string, messageId: string, promptText?: string | null) => void;
-  postToolLine: (sessionId: string, channelId: string, text: string) => Promise<void>;
-  finishTurn: (sessionId: string) => Promise<void>;
+  recordAnchor: (sessionId: string, channelId: string, messageId: string, promptText?: string | null, turnId?: number) => void;
+  postToolLine: (sessionId: string, channelId: string, text: string, turnId?: number) => Promise<void>;
+  finishTurn: (sessionId: string, turnId?: number) => Promise<void>;
   clearSession: (sessionId: string) => void;
   isWorkThread: (threadId: string) => boolean;
 }
 
 interface TurnWorkState {
+  sessionId: string;
+  turnId: number;
   channelId: string;
   anchorMessageId: string | null;
   anchorPrompt: string | null;
@@ -2693,7 +2758,13 @@ export function createTurnWorkThreadManager(port: TurnWorkThreadPort): TurnWorkT
   const log = port.log ?? createLogger("discord-work-threads");
   const now = port.now ?? (() => new Date());
   const turns = new Map<string, TurnWorkState>();
+  const defaultTurnIds = new Map<string, number>();
   const knownWorkThreads = new Set<string>();
+
+  function keyFor(sessionId: string, turnId?: number): { key: string; resolvedTurnId: number } {
+    const resolvedTurnId = typeof turnId === "number" ? turnId : (defaultTurnIds.get(sessionId) ?? 0);
+    return { key: `${sessionId}:${resolvedTurnId}`, resolvedTurnId };
+  }
 
   function rememberThread(threadId: string): void {
     knownWorkThreads.delete(threadId);
@@ -2705,17 +2776,30 @@ export function createTurnWorkThreadManager(port: TurnWorkThreadPort): TurnWorkT
     }
   }
 
-  function recordAnchor(sessionId: string, channelId: string, messageId: string, promptText?: string | null): void {
+  function formatStarterFinal(toolCount: number): string {
+    return toolCount > 0 ? formatWorkStarterDone(toolCount) : "⚙️ Done";
+  }
+
+  function recordAnchor(
+    sessionId: string,
+    channelId: string,
+    messageId: string,
+    promptText?: string | null,
+    turnId?: number,
+  ): void {
     if (!port.isGuildSessionChannel(channelId)) return;
-    const prev = turns.get(sessionId);
-    // Finalize any leftover starter from an interrupted prior turn before starting fresh.
-    if (prev && prev.starterMessageId && prev.toolCount > 0) {
+    const { key, resolvedTurnId } = keyFor(sessionId, turnId);
+    const prev = turns.get(key);
+    // Finalize any leftover starter on the exact same turn key if overwritten before finishTurn.
+    if (prev && prev.starterMessageId) {
       const starterId = prev.starterMessageId;
       const starterCh = prev.channelId;
-      const count = prev.toolCount;
-      void port.editChannelMessage(starterCh, starterId, formatWorkStarterDone(count)).catch(() => {});
+      const finalText = formatStarterFinal(prev.toolCount);
+      void port.editChannelMessage(starterCh, starterId, finalText).catch(() => {});
     }
-    turns.set(sessionId, {
+    turns.set(key, {
+      sessionId,
+      turnId: resolvedTurnId,
       channelId,
       anchorMessageId: messageId,
       anchorPrompt: promptText ?? null,
@@ -2775,15 +2859,18 @@ export function createTurnWorkThreadManager(port: TurnWorkThreadPort): TurnWorkT
     }
   }
 
-  async function postToolLine(sessionId: string, channelId: string, text: string): Promise<void> {
+  async function postToolLine(sessionId: string, channelId: string, text: string, turnId?: number): Promise<void> {
     if (!port.isGuildSessionChannel(channelId)) {
       await port.sendChannelMessage(channelId, text);
       return;
     }
 
-    let state = turns.get(sessionId);
+    const { key, resolvedTurnId } = keyFor(sessionId, turnId);
+    let state = turns.get(key);
     if (!state || state.channelId !== channelId) {
       state = {
+        sessionId,
+        turnId: resolvedTurnId,
         channelId,
         anchorMessageId: null,
         anchorPrompt: null,
@@ -2793,7 +2880,7 @@ export function createTurnWorkThreadManager(port: TurnWorkThreadPort): TurnWorkT
         toolCount: 0,
         fallbackInline: false,
       };
-      turns.set(sessionId, state);
+      turns.set(key, state);
     }
 
     const threadId = await ensureTurnThread(sessionId, state);
@@ -2816,21 +2903,24 @@ export function createTurnWorkThreadManager(port: TurnWorkThreadPort): TurnWorkT
     }
   }
 
-  async function finishTurn(sessionId: string): Promise<void> {
-    const state = turns.get(sessionId);
+  async function finishTurn(sessionId: string, turnId?: number): Promise<void> {
+    const { key, resolvedTurnId } = keyFor(sessionId, turnId);
+    const state = turns.get(key);
+    if (typeof turnId !== "number") {
+      defaultTurnIds.set(sessionId, resolvedTurnId + 1);
+    }
     if (!state) return;
     if (state.creating) {
       await state.creating.catch(() => null);
     }
-    // Only clear if no newer turn replaced this state while awaiting thread creation.
-    if (turns.get(sessionId) === state) {
-      turns.delete(sessionId);
+    if (turns.get(key) === state) {
+      turns.delete(key);
     }
-    if (state.starterMessageId && state.toolCount > 0) {
+    if (state.starterMessageId) {
       await port.editChannelMessage(
         state.channelId,
         state.starterMessageId,
-        formatWorkStarterDone(state.toolCount),
+        formatStarterFinal(state.toolCount),
       ).catch((error: unknown) => {
         log.debug("failed to finalize Work Thread starter message", {
           sessionId,
@@ -2843,7 +2933,10 @@ export function createTurnWorkThreadManager(port: TurnWorkThreadPort): TurnWorkT
   }
 
   function clearSession(sessionId: string): void {
-    turns.delete(sessionId);
+    defaultTurnIds.delete(sessionId);
+    for (const [key, state] of [...turns.entries()]) {
+      if (state.sessionId === sessionId) turns.delete(key);
+    }
   }
 
   function isWorkThread(threadId: string): boolean {
