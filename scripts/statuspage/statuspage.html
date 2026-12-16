@@ -705,9 +705,10 @@ const PILL_MAX = 46;
 function pill(ok, text, kind, title) {
   const cls = kind || (ok ? "yes" : "no");
   let short = String(text ?? "");
-  if (short.length > PILL_MAX) {
+  if (Array.from(short).length > PILL_MAX) {
     const parts = short.split(/ — | · /).map((s) => s.trim()).filter(Boolean);
-    short = parts.find((s) => s.length <= PILL_MAX) || `${String(parts[0] || short).slice(0, PILL_MAX - 1)}…`;
+    short = parts.find((s) => Array.from(s).length <= PILL_MAX)
+      || `${Array.from(String(parts[0] || short)).slice(0, PILL_MAX - 1).join("")}…`;
   }
   const tip = title || (short !== String(text ?? "") ? String(text ?? "") : "");
   return `<span class="pill ${cls}"${tip ? ` title="${esc(tip)}"` : ""}>${esc(short)}</span>`;
@@ -1315,7 +1316,9 @@ function card(pr, daemons, strictBehind, dirtyWorktrees) {
     ? ""
     : st.deployed === true
       ? pill(true, "deployed", "yes", depTip)
-      : pill(false, "not deployed", st.deployed_sha ? "warn" : "mute", depTip);
+      : st.deployed === false
+        ? pill(false, "not deployed", st.deployed_sha ? "warn" : "mute", depTip)
+        : pill(false, "deploy: ?", "mute", `Could not check if PR HEAD (${pr.head_short || "?"}) is in ${depTip}`);
   const hasLocalBlock = e2eVisible || Boolean(pr.local && pr.local.suites && pr.local.suites.length);
   const gateText = (pr.gate && pr.gate.text) ? pr.gate.text : "(no can-be-merged text)";
 

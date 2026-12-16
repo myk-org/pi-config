@@ -4290,3 +4290,156 @@ def test_deploy_all_writes_atomic_deployed_json_to_main_repo_root(tmp_path: Path
     assert stamp["sha"] == head
     assert stamp["branch"] == "stage"
     assert re.fullmatch(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z", stamp["deployed_at"])
+
+
+def _setup_stub_deploy_all(
+    tmp_path: Path,
+    *,
+    fail_script: str | None = None,
+) -> tuple[Path, Path, dict[str, str]]:
+    repo_dir = tmp_path / "repo"
+    _init_git_repo(repo_dir, with_stage=True)
+    dev_dir = repo_dir / "development"
+    dev_dir.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(REPO_ROOT / "development" / "deploy-all.sh", dev_dir / "deploy-all.sh")
+    for sub in (
+        "deploy-python.sh",
+        "deploy-agents.sh",
+        "deploy-prompts.sh",
+        "deploy-rules.sh",
+        "deploy-skills.sh",
+        "deploy-extensions.sh",
+        "deploy-pidash.sh",
+        "deploy-pidiff.sh",
+    ):
+        stub = dev_dir / sub
+        rc = 1 if sub == fail_script else 0
+        stub.write_text(f"#!/bin/bash\nexit {rc}\n", encoding="utf-8")
+        stub.chmod(0o755)
+    fake_home = tmp_path / "home"
+    pkg_dir = fake_home / ".pi" / "agent" / "npm" / "node_modules" / "pi-orchestrator-config"
+    pkg_dir.mkdir(parents=True, exist_ok=True)
+    (pkg_dir / "package.json").write_text('{"name":"pi-orchestrator-config"}\n', encoding="utf-8")
+    env = {
+        **os.environ,
+        "HOME": str(fake_home),
+        "XDG_CONFIG_HOME": str(fake_home / ".config"),
+        "GIT_CONFIG_GLOBAL": str(fake_home / ".gitconfig"),
+        "GIT_CONFIG_NOSYSTEM": "1",
+    }
+    return repo_dir, dev_dir / "deploy-all.sh", env
+
+
+def test_deploy_all_clears_stale_deployed_json_on_partial_failure(tmp_path: Path) -> None:
+    repo_dir, script, env = _setup_stub_deploy_all(tmp_path, fail_script="deploy-pidash.sh")
+    stamp_path = repo_dir / ".pi" / "tmp" / "statuspage" / "deployed.json"
+    stamp_path.parent.mkdir(parents=True, exist_ok=True)
+    stamp_path.write_text(
+        '{"sha":"oldsha12","branch":"stage","deployed_at":"2026-01-01T00:00:00Z"}\n',
+        encoding="utf-8",
+    )
+
+    proc = subprocess.run(["bash", str(script)], check=False, capture_output=True, text=True, env=env)
+    assert proc.returncode != 0
+    assert not stamp_path.exists()
+
+
+def test_deploy_all_writes_reload_flag_when_stamp_write_fails(tmp_path: Path) -> None:
+    repo_dir, script, env = _setup_stub_deploy_all(tmp_path)
+    blocker = repo_dir / ".pi" / "tmp" / "statuspage"
+    blocker.parent.mkdir(parents=True, exist_ok=True)
+    blocker.write_text("file blocking mkdir\n", encoding="utf-8")
+
+    proc = subprocess.run(["bash", str(script)], check=False, capture_output=True, text=True, env=env)
+    assert proc.returncode == 0
+    assert "failed to write deploy stamp" in proc.stderr
+    assert (repo_dir / ".pi" / "run" / "reload.flag").is_file()
+
+
+def test_stage_status_marks_stage_head_deployed_when_descendant_commit_deployed(tmp_path: Path) -> None:
+    repo_dir = tmp_path / "repo"
+    _init_git_repo(repo_dir, with_stage=True)
+    stage_head = _git_run(repo_dir, "rev-parse", "stage")
+    later_sha = _commit_on_branch(repo_dir, "feat/later", "later.txt", "later\n", base=stage_head)
+
+    out = tmp_path / "out"
+    out.mkdir()
+    (out / "deployed.json").write_text(
+        json.dumps({"sha": later_sha, "branch": "feat/later", "deployed_at": "2026-05-02T00:00:00Z"}),
+        encoding="utf-8",
+    )
+    stage_data = sp.collect_stage(str(repo_dir), out, [], stage_branch="stage")
+    assert stage_data["deployed"]["matches_stage_head"] is True
+
+
+def test_stage_status_marks_pr_deployed_unknown_on_git_error(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    repo_dir = tmp_path / "repo"
+    head = _init_git_repo(repo_dir, with_stage=True)
+    out = tmp_path / "out"
+    out.mkdir()
+    (out / "deployed.json").write_text(
+        json.dumps({"sha": head, "branch": "stage", "deployed_at": "2026-05-02T00:00:00Z"}),
+        encoding="utf-8",
+    )
+    missing_sha = "abcdef0123456789abcdef0123456789abcdef01"  # pragma: allowlist secret
+    pr = _make_pr_stub(20, branch="feat/unfetched", head=missing_sha, head_short=missing_sha[:8])
+    stage_data = sp.collect_stage(str(repo_dir), out, [pr], stage_branch="stage")
+
+    assert pr["stage_status"] is not None
+    assert pr["stage_status"]["in_stage"] is None
+    assert pr["stage_status"]["deployed"] is None
+
+    rendered, rc = _render_and_verify(monkeypatch, out, _stage_payload([pr], stage_data))
+    assert rc == 0
+    assert ">stage: ?</span>" in rendered
+    assert ">deploy: ?</span>" in rendered
+
+
+def test_stage_status_falls_back_to_main_repo_deployed_json_for_custom_out_dir(tmp_path: Path) -> None:
+    repo_dir = tmp_path / "repo"
+    head = _init_git_repo(repo_dir, with_stage=True)
+    default_stamp = repo_dir / ".pi" / "tmp" / "statuspage" / "deployed.json"
+    default_stamp.parent.mkdir(parents=True, exist_ok=True)
+    default_stamp.write_text(
+        json.dumps({"sha": head, "branch": "stage", "deployed_at": "2026-05-02T01:00:00Z"}),
+        encoding="utf-8",
+    )
+    custom_out = tmp_path / "custom-out"
+    custom_out.mkdir()
+    pr = _make_pr_stub(21, branch="feat/custom-out", head=head, head_short=head[:8])
+    stage_data = sp.collect_stage(str(repo_dir), custom_out, [pr], stage_branch="stage")
+
+    assert pr["stage_status"] is not None
+    assert pr["stage_status"]["deployed"] is True
+    assert pr["stage_status"]["deployed_sha"] == head[:8]
+    assert stage_data["deployed"]["matches_stage_head"] is True
+
+
+def test_statuspage_server_fingerprint_tracks_repo_default_deployed_json_for_custom_out_dir(tmp_path: Path) -> None:
+    repo_dir = tmp_path / "repo"
+    _init_git_repo(repo_dir, with_stage=True)
+    custom_out = tmp_path / "custom-out"
+    custom_out.mkdir()
+
+    fp_before = sp_srv.compute_local_fingerprint(repo_dir, custom_out, coms_root=tmp_path / "coms")
+    default_stamp = repo_dir / ".pi" / "tmp" / "statuspage" / "deployed.json"
+    default_stamp.parent.mkdir(parents=True, exist_ok=True)
+    default_stamp.write_text('{"sha":"1234567"}\n', encoding="utf-8")
+    fp_after = sp_srv.compute_local_fingerprint(repo_dir, custom_out, coms_root=tmp_path / "coms")
+    assert fp_before != fp_after
+
+
+def test_verify_statuspage_handles_emoji_stage_branch_near_pill_limit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    emoji_branch = "🚀" + "a" * 44
+    repo_dir = tmp_path / "repo"
+    head = _init_git_repo(repo_dir, with_stage=True, stage_name=emoji_branch)
+    out = tmp_path / "out"
+    out.mkdir()
+
+    pr = _make_pr_stub(22, branch="feat/emoji-stage", head=head, head_short=head[:8])
+    stage_data = sp.collect_stage(str(repo_dir), out, [pr], stage_branch=emoji_branch)
+    rendered, rc = _render_and_verify(monkeypatch, out, _stage_payload([pr], stage_data))
+    assert rc == 0
+    assert f"in {emoji_branch[:42]}…" in rendered

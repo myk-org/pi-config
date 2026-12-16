@@ -29,6 +29,25 @@ fi
 # Defer the per-script reload flag to the end of the full deploy.
 export RELOAD_FLAG_DEFERRED=1
 
+# Resolve the main checkout root via --git-common-dir so deploying from a linked
+# worktree updates the shared Status Page directory. Clear any previous deploy
+# stamp before modifying installed files so a mid-deploy failure never leaves a
+# stale green "deployed" chip.
+GIT_COMMON_DIR="$(git -C "$REPO_DIR" rev-parse --git-common-dir 2>/dev/null || true)"
+MAIN_REPO_ROOT="$REPO_DIR"
+if [ -n "$GIT_COMMON_DIR" ]; then
+  case "$GIT_COMMON_DIR" in
+    /*) ;;
+    *) GIT_COMMON_DIR="$REPO_DIR/$GIT_COMMON_DIR" ;;
+  esac
+  RESOLVED_COMMON_DIR="$(cd "$GIT_COMMON_DIR" 2>/dev/null && pwd -P || true)"
+  if [ -n "$RESOLVED_COMMON_DIR" ] && [ "$(basename "$RESOLVED_COMMON_DIR")" = ".git" ]; then
+    MAIN_REPO_ROOT="$(dirname "$RESOLVED_COMMON_DIR")"
+  fi
+fi
+STATUSPAGE_OUT="$MAIN_REPO_ROOT/.pi/tmp/statuspage"
+rm -f -- "$STATUSPAGE_OUT/deployed.json" 2>/dev/null || true
+
 echo "=== Full Deploy ==="
 echo ""
 
@@ -50,38 +69,28 @@ echo ""
 echo ""
 
 # Record the deployed commit atomically for Status Page's per-PR deployed chips.
-# Resolve the main checkout root via --git-common-dir so deploying from a linked
-# worktree still updates the shared Status Page directory.
+# Best-effort: all files are already deployed, so a stamp failure must never
+# block writing the reload flag below.
 DEPLOY_SHA="$(git -C "$REPO_DIR" rev-parse HEAD 2>/dev/null || true)"
 if [ -n "$DEPLOY_SHA" ]; then
-  if command -v python3 >/dev/null 2>&1; then
+  if command -v uv >/dev/null 2>&1; then
     DEPLOY_BRANCH="$(git -C "$REPO_DIR" rev-parse --abbrev-ref HEAD 2>/dev/null || true)"
-    GIT_COMMON_DIR="$(git -C "$REPO_DIR" rev-parse --git-common-dir 2>/dev/null || true)"
-    MAIN_REPO_ROOT="$REPO_DIR"
-    if [ -n "$GIT_COMMON_DIR" ]; then
-      case "$GIT_COMMON_DIR" in
-        /*) ;;
-        *) GIT_COMMON_DIR="$REPO_DIR/$GIT_COMMON_DIR" ;;
-      esac
-      RESOLVED_COMMON_DIR="$(cd "$GIT_COMMON_DIR" 2>/dev/null && pwd -P || true)"
-      if [ -n "$RESOLVED_COMMON_DIR" ] && [ "$(basename "$RESOLVED_COMMON_DIR")" = ".git" ]; then
-        MAIN_REPO_ROOT="$(dirname "$RESOLVED_COMMON_DIR")"
-      fi
-    fi
-    STATUSPAGE_OUT="$MAIN_REPO_ROOT/.pi/tmp/statuspage"
-    mkdir -p "$STATUSPAGE_OUT"
-    (
+    if (
+      mkdir -p "$STATUSPAGE_OUT"
       deploy_tmp="$(mktemp "$STATUSPAGE_OUT/.deployed.json.XXXXXXXXXX")"
       trap 'rm -f -- "$deploy_tmp"' EXIT
       trap 'exit 129' HUP
       trap 'exit 130' INT
       trap 'exit 143' TERM
-      python3 -c 'import datetime, json, sys; print(json.dumps({"sha": sys.argv[1], "branch": sys.argv[2], "deployed_at": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")}))' "$DEPLOY_SHA" "$DEPLOY_BRANCH" > "$deploy_tmp"
+      uv run --no-project python3 -c 'import datetime, json, sys; print(json.dumps({"sha": sys.argv[1], "branch": sys.argv[2], "deployed_at": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")}))' "$DEPLOY_SHA" "$DEPLOY_BRANCH" > "$deploy_tmp"
       mv -f -- "$deploy_tmp" "$STATUSPAGE_OUT/deployed.json"
-    )
-    echo "📌 Deploy stamp written ($STATUSPAGE_OUT/deployed.json · ${DEPLOY_SHA:0:8} on ${DEPLOY_BRANCH:-HEAD})"
+    ); then
+      echo "📌 Deploy stamp written ($STATUSPAGE_OUT/deployed.json · ${DEPLOY_SHA:0:8} on ${DEPLOY_BRANCH:-HEAD})"
+    else
+      echo "⚠️ failed to write deploy stamp ($STATUSPAGE_OUT/deployed.json) — continuing to reload" >&2
+    fi
   else
-    echo "⚠️ python3 not found — skipping deployed.json stamp" >&2
+    echo "⚠️ uv not found — skipping deployed.json stamp" >&2
   fi
 fi
 

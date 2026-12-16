@@ -512,6 +512,13 @@ def compute_local_fingerprint(
         if item is not None:
             entries.append(item)
 
+    main_root = _find_git_root(repo_dir) or repo_dir
+    default_deployed = main_root / ".pi" / "tmp" / "statuspage" / "deployed.json"
+    if default_deployed != out_dir / "deployed.json":
+        item = _stat_entry("repo:deployed.json", default_deployed)
+        if item is not None:
+            entries.append(item)
+
     entries.sort()
     return tuple(entries)
 

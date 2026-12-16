@@ -1927,10 +1927,31 @@ def merge_status(git: Any, *, default_branch: str = "main", stage_branch: str = 
 _HEX_SHA_RE = re.compile(r"^[0-9a-fA-F]{7,64}$")
 
 
-def _read_deployed_stamp(out: Path, git: Any) -> dict[str, str]:
-    """Read and git-verify ``<out>/deployed.json``; return empty fields when absent or invalid."""
+def _default_deployed_stamp_path(repo_path: str, git: Any) -> Path:
+    """Resolve ``<main-repo-root>/.pi/tmp/statuspage/deployed.json`` for ``repo_path``."""
+    base = Path(repo_path)
+    code, common_raw, _ = git("rev-parse", "--git-common-dir")
+    if code == 0 and common_raw.strip():
+        common = Path(common_raw.strip())
+        if not common.is_absolute():
+            common = base / common
+        try:
+            resolved_common = common.resolve()
+        except OSError:
+            resolved_common = common
+        if resolved_common.name == ".git":
+            base = resolved_common.parent
+    return base / ".pi" / "tmp" / "statuspage" / "deployed.json"
+
+
+def _read_deployed_stamp(out: Path, git: Any, *, repo_path: str = "") -> dict[str, str]:
+    """Read and git-verify ``deployed.json`` from ``out`` (falling back to main checkout default)."""
     empty = {"sha": "", "branch": "", "deployed_at": ""}
     deployed_path = out / "deployed.json"
+    if not deployed_path.exists() and repo_path:
+        fallback = _default_deployed_stamp_path(repo_path, git)
+        if fallback != deployed_path and fallback.is_file():
+            deployed_path = fallback
     if not deployed_path.is_file():
         return empty
     try:
@@ -1996,17 +2017,23 @@ def collect_stage(
     _, branch, _ = git("rev-parse", "--abbrev-ref", "HEAD")
     branch = branch.strip() or "(detached)"
 
-    deployed_stamp = _read_deployed_stamp(out, git)
+    deployed_stamp = _read_deployed_stamp(out, git, repo_path=repo_path)
     deployed_sha_full = deployed_stamp["sha"]
     deployed_sha_short = deployed_sha_full[:8] if deployed_sha_full else ""
     deployed_at = deployed_stamp["deployed_at"] if deployed_sha_full else ""
     deployed_branch = deployed_stamp["branch"] if deployed_sha_full else ""
+    stage_head_deployed = bool(
+        deployed_sha_full
+        and (
+            sha_matches(deployed_sha_full, head) or git("merge-base", "--is-ancestor", head, deployed_sha_full)[0] == 0
+        )
+    )
     stage_deployed = {
         "sha": deployed_sha_full,
         "sha_short": deployed_sha_short,
         "branch": deployed_branch,
         "deployed_at": deployed_at,
-        "matches_stage_head": bool(deployed_sha_full and sha_matches(deployed_sha_full, head)),
+        "matches_stage_head": stage_head_deployed,
     }
 
     inclusion = []
@@ -2018,11 +2045,14 @@ def collect_stage(
         valid_pr_head = bool(_HEX_SHA_RE.fullmatch(pr_head))
         rc = git("merge-base", "--is-ancestor", pr_head, head)[0] if valid_pr_head else 128
         in_stage = rc == 0 if rc in (0, 1) else None
-        if deployed_sha_full and valid_pr_head:
-            dep_rc = git("merge-base", "--is-ancestor", pr_head, deployed_sha_full)[0]
-            pr_deployed = dep_rc == 0
-        else:
+        pr_deployed: bool | None
+        if not deployed_sha_full:
             pr_deployed = False
+        elif not valid_pr_head:
+            pr_deployed = None
+        else:
+            dep_rc = git("merge-base", "--is-ancestor", pr_head, deployed_sha_full)[0]
+            pr_deployed = dep_rc == 0 if dep_rc in (0, 1) else None
         pr["stage_status"] = {
             "branch": stage_branch,
             "in_stage": in_stage,

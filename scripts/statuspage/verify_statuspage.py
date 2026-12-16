@@ -331,12 +331,18 @@ def _stage_chips_match_json_ok(dom: str, prs: list[dict], stage: dict | None) ->
             return False
         if any(text in forbidden_stage_texts for _kind, text in pills):
             return False
-        if st.get("deployed") is True:
-            if ("yes", "deployed") not in pills or any(text == "not deployed" for _kind, text in pills):
+        deployed_val = st.get("deployed")
+        if deployed_val is True:
+            if ("yes", "deployed") not in pills or any(text in {"not deployed", "deploy: ?"} for _kind, text in pills):
+                return False
+        elif deployed_val is False:
+            expected_dep_kind = "warn" if st.get("deployed_sha") else "mute"
+            if (expected_dep_kind, "not deployed") not in pills or any(
+                text in {"deployed", "deploy: ?"} for _kind, text in pills
+            ):
                 return False
         else:
-            expected_dep_kind = "warn" if st.get("deployed_sha") else "mute"
-            if (expected_dep_kind, "not deployed") not in pills or any(text == "deployed" for _kind, text in pills):
+            if ("mute", "deploy: ?") not in pills or any(text in {"deployed", "not deployed"} for _kind, text in pills):
                 return False
     return True
 
@@ -350,7 +356,7 @@ def _no_stage_chips_when_inactive_ok(dom: str, prs: list[dict], stage: dict | No
     card_pills = _extract_pr_card_pills(dom)
     for pills in card_pills.values():
         for _kind, text in pills:
-            if text in {"deployed", "not deployed", "stage: ?"} or text.startswith(("in ", "not in ")):
+            if text in {"deployed", "not deployed", "deploy: ?", "stage: ?"} or text.startswith(("in ", "not in ")):
                 return False
     return True
 
