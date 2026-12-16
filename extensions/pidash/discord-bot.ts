@@ -11,6 +11,7 @@
  */
 
 import * as fs from "node:fs";
+import * as os from "node:os";
 import * as path from "node:path";
 import { createRequire } from "node:module";
 import { createLogger } from "../shared/logger.ts";
@@ -21,7 +22,7 @@ import {
   parseBindAddress,
   resolveReachableUrl,
 } from "../shared/lan-host.ts";
-import { getSetting } from "../orchestrator/project-settings.ts";
+import { SETTINGS_KEYS, getSetting, resolveSetting } from "../orchestrator/project-settings.ts";
 import { chunkDiscordText, NO_MENTIONS, truncateLine, DISCORD_TEXT_LIMIT } from "./discord-format.ts";
 import {
   classifyAttachment,
@@ -173,7 +174,22 @@ const PASSTHROUGH: Record<string, { command: string; eventType: string; label: s
 };
 
 export interface DiscordBotHandle {
-  getStatus: () => DiscordGuildStatusSnapshot;
+  getStatus: (cwd?: string | null) => DiscordGuildStatusSnapshot;
+}
+
+const DEFAULT_DISCORD_ASK_DELAY_MINUTES = Number(SETTINGS_KEYS.discord_ask_delay_minutes?.default ?? 1);
+
+function resolveDiscordAskDelayMinutes(cwd: string | null): number {
+  try {
+    // Use homedir when session cwd is unavailable so env -> global -> default resolves without inheriting the daemon's launch repo.
+    const lookupDir = cwd && cwd.trim() ? cwd : os.homedir();
+    const resolved = resolveSetting(lookupDir, "discord_ask_delay_minutes", { verifyFresh: true });
+    const value = Number(resolved?.value);
+    if (Number.isFinite(value) && value >= 0 && value <= 60) return Math.trunc(value);
+  } catch (error) {
+    log.warn("failed to resolve discord_ask_delay_minutes; using default", { cwd, error: String(error) });
+  }
+  return DEFAULT_DISCORD_ASK_DELAY_MINUTES;
 }
 
 const DISABLED_DISCORD_STATUS: DiscordGuildStatusSnapshot = {
@@ -188,6 +204,7 @@ const DISABLED_DISCORD_STATUS: DiscordGuildStatusSnapshot = {
   prChannelName: null,
   prAlertsEnabled: false,
   cleanupMode: "delete",
+  askDelayMinutes: DEFAULT_DISCORD_ASK_DELAY_MINUTES,
   voiceSttConfigured: false,
   voiceSttBackend: null,
   voiceSttModel: null,
@@ -222,7 +239,14 @@ export function setupDiscordBot(opts: {
   const resolved = resolveDiscordConfig(process.env, home);
   if (!resolved.ok) {
     log.info("discord bot disabled", { reason: resolved.reason });
-    return { getStatus: () => ({ ...DISABLED_DISCORD_STATUS, mappedSessions: [], mappedSubagents: [] }) };
+    return {
+      getStatus: (cwd?: string | null) => ({
+        ...DISABLED_DISCORD_STATUS,
+        askDelayMinutes: resolveDiscordAskDelayMinutes(cwd ?? null),
+        mappedSessions: [],
+        mappedSubagents: [],
+      }),
+    };
   }
   const { config } = resolved;
   envFile = config.envFile;
@@ -581,6 +605,16 @@ export function setupDiscordBot(opts: {
     resolveGuildChannelSession: (guildId, channelId) => resolveBoundGuildSession(guildId, channelId),
     hasGuildPendingPrompt: (sessionId) => Boolean(guildRuntimeState.pendingPrompts?.[sessionId]),
     getGuildLastPrompt: (sessionId) => guildLastPrompts.get(sessionId) ?? null,
+    cancelActiveGuildUiRequest: (sessionId, replacementPromptId) => {
+      const pendingPrompts = guildRuntimeState.pendingPrompts;
+      const previousPending = pendingPrompts?.[sessionId];
+      if (!pendingPrompts || !previousPending || previousPending.id === replacementPromptId) return;
+      void mirroredPrompts.settle(`${sessionId}:${previousPending.id}`, "cancelled");
+      delete pendingPrompts[sessionId];
+      guildRuntimeState.pendingPrompt = Object.values(pendingPrompts)[0] ?? null;
+      releaseGuildPromptOnlyTarget(sessionId);
+    },
+    getAskDelayMinutes: (cwd) => resolveDiscordAskDelayMinutes(cwd),
     deliverGuildUiRequest: async (sessionId, titled, bridgeRef, isEnded) => {
       const session = piClients.get(sessionId)?.session;
       const [sessionRes, askRes] = await Promise.allSettled([
@@ -1226,6 +1260,7 @@ export function setupDiscordBot(opts: {
       return;
     }
     if (event?.type === "session_removed" || event?.type === "session_disconnected") {
+      router.cancelPendingUiRequests(sessionId, String(event.type));
       guildChannels.onSessionDisconnected(sessionId);
       return;
     }
@@ -2684,10 +2719,26 @@ export function setupDiscordBot(opts: {
   process.once("beforeExit", () => shutdown());
 
   return {
-    getStatus: (): DiscordGuildStatusSnapshot => ({
-      ...guildChannels.getStatusSnapshot(),
-      ...getVoiceSttPublicStatus(config.voiceStt),
-      commands: [...registeredSlashCommands],
-    }),
+    getStatus: (cwd?: string | null): DiscordGuildStatusSnapshot => {
+      const snapshot = guildChannels.getStatusSnapshot();
+      const mappings = guildChannels.getMappings();
+      const baseDelay = resolveDiscordAskDelayMinutes(cwd ?? null);
+      const mappedSessions = snapshot.mappedSessions.map((entry) => {
+        const sessionCwd =
+          piClients.get(entry.sessionId)?.session?.cwd ??
+          mappings[entry.sessionId]?.cwd ??
+          null;
+        if (!sessionCwd) return entry;
+        const sessionDelay = resolveDiscordAskDelayMinutes(sessionCwd);
+        return sessionDelay !== baseDelay ? { ...entry, askDelayMinutes: sessionDelay } : entry;
+      });
+      return {
+        ...snapshot,
+        ...getVoiceSttPublicStatus(config.voiceStt),
+        commands: [...registeredSlashCommands],
+        askDelayMinutes: baseDelay,
+        mappedSessions,
+      };
+    },
   };
 }

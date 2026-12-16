@@ -888,6 +888,7 @@ describe("pidash loopback /api/* surface", () => {
       prChannelName: "pr-ready",
       prAlertsEnabled: true,
       cleanupMode: "archive",
+      askDelayMinutes: 1,
       voiceSttConfigured: false,
       voiceSttBackend: null,
       voiceSttModel: null,
@@ -1007,6 +1008,7 @@ describe("pidash loopback /api/* surface", () => {
       prChannelName: null,
       prAlertsEnabled: true,
       cleanupMode: "archive",
+      askDelayMinutes: 1,
       voiceSttConfigured: false,
       voiceSttBackend: null,
       voiceSttModel: null,
@@ -1105,6 +1107,106 @@ describe("pidash loopback /api/* surface", () => {
     assert.equal(live.mappedSessions.length, 1);
     assert.equal(live.mappedSubagents.length, 1);
     assert.equal(live.mappedSubagents[0]?.threadId, "th-live");
+    assert.equal(live.askDelayMinutes, 1);
+  });
+
+  it("reads askDelayMinutes on /api/discord from global settings", async () => {
+    const homeDir = path.join(tmpRoot, "discord-delay-global");
+    const piDir = path.join(homeDir, ".pi");
+    fs.mkdirSync(piDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(piDir, "pi-config-settings.json"),
+      JSON.stringify({ discord_ask_delay_minutes: 4 }),
+      "utf8",
+    );
+
+    const fromGlobal = (
+      await invokeRouter(
+        createPidashApiRouter(makeBaseDeps(tmpRoot, { homeDir, env: { HOME: homeDir } })),
+        { urlPath: "/api/discord" },
+      )
+    ).response.json();
+    assert.equal(fromGlobal.askDelayMinutes, 4);
+  });
+
+  it("prefers PI_DISCORD_ASK_DELAY_MINUTES env over global settings on /api/discord", async () => {
+    const homeDir = path.join(tmpRoot, "discord-delay-env");
+    const piDir = path.join(homeDir, ".pi");
+    fs.mkdirSync(piDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(piDir, "pi-config-settings.json"),
+      JSON.stringify({ discord_ask_delay_minutes: 4 }),
+      "utf8",
+    );
+
+    const fromEnv = (
+      await invokeRouter(
+        createPidashApiRouter(
+          makeBaseDeps(tmpRoot, { homeDir, env: { HOME: homeDir, PI_DISCORD_ASK_DELAY_MINUTES: "0" } }),
+        ),
+        { urlPath: "/api/discord" },
+      )
+    ).response.json();
+    assert.equal(fromEnv.askDelayMinutes, 0);
+  });
+
+  it("resolves project discord_ask_delay_minutes override on /api/discord?cwd=<repo>", async () => {
+    const homeDir = path.join(tmpRoot, "discord-delay-proj-home");
+    const projDir = path.join(tmpRoot, "discord-delay-proj-repo");
+    fs.mkdirSync(path.join(homeDir, ".pi"), { recursive: true });
+    fs.mkdirSync(path.join(projDir, ".pi"), { recursive: true });
+    fs.writeFileSync(
+      path.join(homeDir, ".pi", "pi-config-settings.json"),
+      JSON.stringify({ discord_ask_delay_minutes: 5 }),
+      "utf8",
+    );
+    fs.writeFileSync(
+      path.join(projDir, ".pi", "pi-config-settings.json"),
+      JSON.stringify({ discord_ask_delay_minutes: 0 }),
+      "utf8",
+    );
+
+    const fromProject = (
+      await invokeRouter(
+        createPidashApiRouter(makeBaseDeps(tmpRoot, { homeDir, env: { HOME: homeDir } })),
+        { urlPath: `/api/discord?cwd=${encodeURIComponent(projDir)}` },
+      )
+    ).response.json();
+    assert.equal(fromProject.askDelayMinutes, 0);
+  });
+
+  it("preserves live getDiscordStatus askDelayMinutes on /api/discord", async () => {
+    const homeDir = path.join(tmpRoot, "discord-delay-live");
+    fs.mkdirSync(homeDir, { recursive: true });
+
+    const fromLive = (
+      await invokeRouter(
+        createPidashApiRouter(
+          makeBaseDeps(tmpRoot, {
+            homeDir,
+            env: { HOME: homeDir },
+            getDiscordStatus: () => ({
+              enabled: true,
+              mode: "guild",
+              guildId: "g-live",
+              activeCategoryId: null,
+              archiveCategoryId: null,
+              askChannelId: null,
+              askChannelName: null,
+              prChannelId: null,
+              prChannelName: null,
+              prAlertsEnabled: false,
+              cleanupMode: "delete",
+              askDelayMinutes: 7,
+              mappedSessions: [],
+              mappedSubagents: [],
+            }),
+          }),
+        ),
+        { urlPath: "/api/discord" },
+      )
+    ).response.json();
+    assert.equal(fromLive.askDelayMinutes, 7);
   });
 
   it("exposes sanitized HTTP voice STT status on /api/discord without leaking API keys or URLs", async () => {

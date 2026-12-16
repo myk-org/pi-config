@@ -1021,6 +1021,15 @@
     "global_only": true,
     "group": "Session"
   },
+  "discord_ask_delay_minutes": {
+    "description": "Delay in minutes before forwarding interactive prompts (ask_user or bridged approvals/selections) to Discord so prompts answered in the TUI within the window do not notify Discord (0 = immediate forwarding)",
+    "type": "int",
+    "env": "PI_DISCORD_ASK_DELAY_MINUTES",
+    "default": 1,
+    "min": 0,
+    "max": 60,
+    "group": "Session"
+  },
   "magic_keywords": {
     "description": "Enable per-turn magic keywords (ultrathink / chillax) in user prose to temporarily raise or lower thinking effort for one turn",
     "type": "bool",

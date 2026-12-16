@@ -7,6 +7,9 @@
  * lifecycle, watch switching/disconnect, reaction shortcuts, and unified RPC.
  */
 import assert from "node:assert/strict";
+import * as fs from "node:fs";
+import * as os from "node:os";
+import * as path from "node:path";
 import { describe, it } from "node:test";
 import {
   createDiscordSessionRouter,
@@ -16,6 +19,13 @@ import {
   type RoutingLogger,
   type RoutingSessionRecord,
 } from "../../../extensions/pidash/discord-session-routing.ts";
+import {
+  SETTINGS_KEYS,
+  clearSettingsCache,
+  parseSettingInput,
+  resolveSetting,
+  validateSetting,
+} from "../../../extensions/orchestrator/project-settings.ts";
 import { emptyState, type PersistedDiscordState } from "../../../extensions/shared/chat/chat-state.ts";
 
 interface LogEntry {
@@ -528,6 +538,441 @@ describe("discord session router: UI prompts and nudging", () => {
 
     assert.equal(harness.sentTexts.length, 2);
     assert.equal(harness.sentTexts[0]!.channelId, "chan-watch");
+  });
+
+  it("arms an .unref()'d timer for the session cwd delay without immediate delivery", async () => {
+    const scheduled: Array<{ fn: () => void; ms: number; unrefCalled: boolean }> = [];
+    let delivered = 0;
+    const seenCwds: Array<string | null> = [];
+    const harness = createInMemoryPort({
+      liveSessions: [{ sessionId: "s1", cwd: "/work/repo-a" }],
+      portOverrides: {
+        getAskDelayMinutes: (cwd) => {
+          seenCwds.push(cwd);
+          return 2;
+        },
+        setTimer: (fn, ms) => {
+          const handle = {
+            fn,
+            ms,
+            unrefCalled: false,
+            unref() {
+              handle.unrefCalled = true;
+              return handle;
+            },
+          };
+          scheduled.push(handle);
+          return handle as unknown as ReturnType<typeof setTimeout>;
+        },
+        deliverGuildUiRequest: async () => {
+          delivered += 1;
+          return "guild-ch-1";
+        },
+      },
+    });
+    const router = createDiscordSessionRouter(harness.port);
+    const fakeBridge = { onUiEvent: () => {}, askUser: () => null };
+
+    router.handleUiRequest("s1", { type: "extension_ui_request", id: "q1", method: "confirm", title: "Deploy?" }, fakeBridge);
+    assert.deepEqual(seenCwds, ["/work/repo-a"]);
+    assert.equal(scheduled.length, 1);
+    assert.equal(scheduled[0]!.ms, 120_000);
+    assert.equal(scheduled[0]!.unrefCalled, true);
+    assert.equal(delivered, 0);
+  });
+
+  it("forwards a delayed prompt to Discord when its timer fires", async () => {
+    const scheduled: Array<{ fn: () => void }> = [];
+    const delivered: Array<{ sessionId: string; id: string }> = [];
+    const harness = createInMemoryPort({
+      liveSessions: [{ sessionId: "s1", cwd: "/work/repo-a" }],
+      portOverrides: {
+        getAskDelayMinutes: () => 1,
+        setTimer: (fn) => {
+          const handle = { fn, unref() { return handle; } };
+          scheduled.push(handle);
+          return handle as unknown as ReturnType<typeof setTimeout>;
+        },
+        deliverGuildUiRequest: async (sessionId, titled) => {
+          delivered.push({ sessionId, id: String(titled.id) });
+          return "guild-ch-1";
+        },
+      },
+    });
+    const router = createDiscordSessionRouter(harness.port);
+    const fakeBridge = { onUiEvent: () => {}, askUser: () => null };
+
+    router.handleUiRequest("s1", { type: "extension_ui_request", id: "q1", method: "confirm", title: "Deploy?" }, fakeBridge);
+    scheduled[0]!.fn();
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.deepEqual(delivered, [{ sessionId: "s1", id: "q1" }]);
+  });
+
+  it("cancels pending delayed prompt on early ui-dismiss or ui_prompt_end with zero Discord delivery", async () => {
+    for (const dismissType of ["ui-dismiss", "ui_prompt_end"] as const) {
+      const scheduled: Array<{ fn: () => void; ms: number; cleared: boolean }> = [];
+      let guildDelivered = 0;
+      let asked = 0;
+      const harness = createInMemoryPort({
+        liveSessions: [{ sessionId: "s1", cwd: "/work/repo" }],
+        portOverrides: {
+          getAskDelayMinutes: () => 1,
+          setTimer: (fn, ms) => {
+            const handle = { fn, ms, cleared: false, unref() { return handle; } };
+            scheduled.push(handle);
+            return handle as unknown as ReturnType<typeof setTimeout>;
+          },
+          clearTimer: (handle) => {
+            (handle as unknown as { cleared: boolean }).cleared = true;
+          },
+          deliverGuildUiRequest: async () => {
+            guildDelivered += 1;
+            return "guild-ch-1";
+          },
+        },
+      });
+      const router = createDiscordSessionRouter(harness.port);
+      const state = router.userState("u1");
+      state.targets = { s1: { channelId: "chan-1", threadId: null } };
+      const fakeBridge = {
+        onUiEvent: () => {},
+        askUser: () => {
+          asked += 1;
+          return { id: "q1" } as any;
+        },
+      };
+
+      router.handleUiRequest("s1", { type: "extension_ui_request", id: "q1", method: "confirm", title: "Proceed?" }, fakeBridge);
+      assert.equal(scheduled.length, 1);
+      router.handleUiRequest("s1", { type: dismissType, id: "q1" }, fakeBridge);
+      assert.equal(scheduled[0]!.cleared, true, `${dismissType} must cancel pending timer`);
+
+      // Even if a stale timer callback somehow fires afterwards, delivery must stay suppressed.
+      scheduled[0]!.fn();
+      await new Promise((resolve) => setImmediate(resolve));
+      assert.equal(guildDelivered, 0);
+      assert.equal(asked, 0);
+    }
+  });
+
+  it("delivers immediately without arming a timer when ask delay is 0", async () => {
+    let timersArmed = 0;
+    let guildDelivered = 0;
+    const harness = createInMemoryPort({
+      liveSessions: [{ sessionId: "s1", cwd: "/work/repo" }],
+      portOverrides: {
+        getAskDelayMinutes: () => 0,
+        setTimer: () => {
+          timersArmed += 1;
+          return {} as ReturnType<typeof setTimeout>;
+        },
+        deliverGuildUiRequest: async () => {
+          guildDelivered += 1;
+          return "guild-ch-1";
+        },
+      },
+    });
+    const router = createDiscordSessionRouter(harness.port);
+    const fakeBridge = { onUiEvent: () => {}, askUser: () => null };
+
+    router.handleUiRequest("s1", { type: "extension_ui_request", id: "q0", method: "confirm", title: "Immediate?" }, fakeBridge);
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(timersArmed, 0);
+    assert.equal(guildDelivered, 1);
+  });
+
+  it("cancels the previous delayed prompt timer when a replacement ui_request arrives for the same session", async () => {
+    const scheduled: Array<{ fn: () => void; cleared: boolean }> = [];
+    const delivered: string[] = [];
+    const harness = createInMemoryPort({
+      liveSessions: [{ sessionId: "s1", cwd: "/work/repo" }],
+      portOverrides: {
+        getAskDelayMinutes: () => 1,
+        setTimer: (fn) => {
+          const handle = { fn, cleared: false, unref() { return handle; } };
+          scheduled.push(handle);
+          return handle as unknown as ReturnType<typeof setTimeout>;
+        },
+        clearTimer: (handle) => {
+          (handle as unknown as { cleared: boolean }).cleared = true;
+        },
+        deliverGuildUiRequest: async (_sessionId, titled) => {
+          delivered.push(String(titled.id));
+          return "guild-ch-1";
+        },
+      },
+    });
+    const router = createDiscordSessionRouter(harness.port);
+    const fakeBridge = { onUiEvent: () => {}, askUser: () => null };
+
+    router.handleUiRequest("s1", { type: "extension_ui_request", id: "q1", method: "confirm", title: "First?" }, fakeBridge);
+    router.handleUiRequest("s1", { type: "extension_ui_request", id: "q2", method: "confirm", title: "Second?" }, fakeBridge);
+    assert.equal(scheduled.length, 2);
+    assert.equal(scheduled[0]!.cleared, true);
+    assert.equal(scheduled[1]!.cleared, false);
+
+    scheduled[0]!.fn();
+    scheduled[1]!.fn();
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.deepEqual(delivered, ["q2"]);
+  });
+
+  it("immediately cancels an already-delivered Discord prompt when a delayed replacement ui_request arrives", () => {
+    const cancelledGuild: Array<{ sessionId: string; replacementId: string }> = [];
+    const dismissedBridgeEvents: Array<{ sessionId: string; id: string }> = [];
+    const harness = createInMemoryPort({
+      liveSessions: [{ sessionId: "s1", cwd: "/work/repo" }],
+      portOverrides: {
+        getAskDelayMinutes: () => 1,
+        setTimer: (fn) => ({ fn, unref() { return this; } }) as unknown as ReturnType<typeof setTimeout>,
+        cancelActiveGuildUiRequest: (sessionId, replacementId) => {
+          cancelledGuild.push({ sessionId, replacementId });
+        },
+      },
+    });
+    const router = createDiscordSessionRouter(harness.port);
+    const state = router.userState("u1");
+    state.pendingPrompts = { s1: { id: "q1" } as any };
+    const fakeBridge = {
+      onUiEvent: (sessionId: string, ev: any) => {
+        dismissedBridgeEvents.push({ sessionId, id: String(ev?.id ?? "") });
+      },
+      askUser: () => null,
+    };
+
+    router.handleUiRequest("s1", { type: "extension_ui_request", id: "q2", method: "confirm", title: "Replacement?" }, fakeBridge);
+    assert.deepEqual(cancelledGuild, [{ sessionId: "s1", replacementId: "q2" }]);
+    assert.deepEqual(dismissedBridgeEvents, [{ sessionId: "s1", id: "q1" }]);
+  });
+
+  it("invalidates in-flight guild prompt delivery when the session disconnects mid-await", async () => {
+    let releaseChannel!: () => void;
+    const channelWait = new Promise<void>((resolve) => { releaseChannel = resolve; });
+    const scheduled: Array<{ fn: () => void }> = [];
+    let endedAfterAwait: boolean | null = null;
+    const harness = createInMemoryPort({
+      liveSessions: [{ sessionId: "s1", cwd: "/work/repo" }],
+      portOverrides: {
+        getAskDelayMinutes: () => 1,
+        setTimer: (fn) => {
+          const handle = { fn, unref() { return handle; } };
+          scheduled.push(handle);
+          return handle as unknown as ReturnType<typeof setTimeout>;
+        },
+        deliverGuildUiRequest: async (_sessionId, _titled, _bridge, isEnded) => {
+          await channelWait;
+          endedAfterAwait = isEnded();
+          return endedAfterAwait ? null : "guild-ch-1";
+        },
+      },
+    });
+    const router = createDiscordSessionRouter(harness.port);
+    const fakeBridge = { onUiEvent: () => {}, askUser: () => null };
+
+    router.handleUiRequest("s1", { type: "extension_ui_request", id: "q1", method: "confirm", title: "Wait?" }, fakeBridge);
+    scheduled[0]!.fn();
+    router.cancelPendingUiRequests("s1", "session_removed");
+    releaseChannel();
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(endedAfterAwait, true);
+  });
+
+  it("scopes ended prompt suppression per session so identical prompt IDs do not collide across sessions", async () => {
+    const scheduled: Array<{ fn: () => void }> = [];
+    const delivered: Array<{ sessionId: string; id: string }> = [];
+    const harness = createInMemoryPort({
+      liveSessions: [
+        { sessionId: "s1", cwd: "/work/repo-1" },
+        { sessionId: "s2", cwd: "/work/repo-2" },
+      ],
+      portOverrides: {
+        getAskDelayMinutes: () => 1,
+        setTimer: (fn) => {
+          const handle = { fn, unref() { return handle; } };
+          scheduled.push(handle);
+          return handle as unknown as ReturnType<typeof setTimeout>;
+        },
+        clearTimer: () => {},
+        deliverGuildUiRequest: async (sessionId, titled) => {
+          delivered.push({ sessionId, id: String(titled.id) });
+          return `guild-${sessionId}`;
+        },
+      },
+    });
+    const router = createDiscordSessionRouter(harness.port);
+    const fakeBridge = { onUiEvent: () => {}, askUser: () => null };
+
+    router.handleUiRequest("s1", { type: "extension_ui_request", id: "same-id", method: "confirm", title: "S1?" }, fakeBridge);
+    router.handleUiRequest("s2", { type: "extension_ui_request", id: "same-id", method: "confirm", title: "S2?" }, fakeBridge);
+    router.handleUiRequest("s1", { type: "ui-dismiss", id: "same-id" }, fakeBridge);
+
+    scheduled[1]!.fn();
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.deepEqual(delivered, [{ sessionId: "s2", id: "same-id" }]);
+  });
+
+  it("cancels pending delayed prompts only for the disconnected session", () => {
+    const scheduled: Array<{ fn: () => void; cleared: boolean }> = [];
+    const harness = createInMemoryPort({
+      liveSessions: [
+        { sessionId: "s1", cwd: "/work/repo-1" },
+        { sessionId: "s2", cwd: "/work/repo-2" },
+      ],
+      portOverrides: {
+        getAskDelayMinutes: () => 1,
+        setTimer: (fn) => {
+          const handle = { fn, cleared: false, unref() { return handle; } };
+          scheduled.push(handle);
+          return handle as unknown as ReturnType<typeof setTimeout>;
+        },
+        clearTimer: (handle) => {
+          (handle as unknown as { cleared: boolean }).cleared = true;
+        },
+      },
+    });
+    const router = createDiscordSessionRouter(harness.port);
+    const fakeBridge = { onUiEvent: () => {}, askUser: () => null };
+
+    router.handleUiRequest("s1", { type: "extension_ui_request", id: "q1", method: "confirm", title: "S1?" }, fakeBridge);
+    router.handleUiRequest("s2", { type: "extension_ui_request", id: "q2", method: "confirm", title: "S2?" }, fakeBridge);
+
+    assert.equal(router.cancelPendingUiRequests("s1", "session_removed"), 1);
+    assert.equal(scheduled[0]!.cleared, true);
+    assert.equal(scheduled[1]!.cleared, false);
+  });
+
+  it("skips delayed prompt delivery if the session is no longer live when the timer fires", async () => {
+    const scheduled: Array<{ fn: () => void }> = [];
+    let guildDelivered = 0;
+    const harness = createInMemoryPort({
+      liveSessions: [{ sessionId: "s2", cwd: "/work/repo-2" }],
+      portOverrides: {
+        getAskDelayMinutes: () => 1,
+        setTimer: (fn) => {
+          const handle = { fn, unref() { return handle; } };
+          scheduled.push(handle);
+          return handle as unknown as ReturnType<typeof setTimeout>;
+        },
+        deliverGuildUiRequest: async () => {
+          guildDelivered += 1;
+          return "guild-ch-1";
+        },
+      },
+    });
+    const router = createDiscordSessionRouter(harness.port);
+    const fakeBridge = { onUiEvent: () => {}, askUser: () => null };
+
+    router.handleUiRequest("s2", { type: "extension_ui_request", id: "q2", method: "confirm", title: "S2?" }, fakeBridge);
+    harness.liveSessions.delete("s2");
+    scheduled[0]!.fn();
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(guildDelivered, 0);
+  });
+
+  it("clears all pending delayed timers on router shutdown", async () => {
+    const scheduled: Array<{ fn: () => void; cleared: boolean }> = [];
+    let guildDelivered = 0;
+    const harness = createInMemoryPort({
+      liveSessions: [{ sessionId: "s1", cwd: "/work/repo" }],
+      portOverrides: {
+        getAskDelayMinutes: () => 1,
+        setTimer: (fn) => {
+          const handle = { fn, cleared: false, unref() { return handle; } };
+          scheduled.push(handle);
+          return handle as unknown as ReturnType<typeof setTimeout>;
+        },
+        clearTimer: (handle) => {
+          (handle as unknown as { cleared: boolean }).cleared = true;
+        },
+        deliverGuildUiRequest: async () => {
+          guildDelivered += 1;
+          return "guild-ch-1";
+        },
+      },
+    });
+    const router = createDiscordSessionRouter(harness.port);
+    const fakeBridge = { onUiEvent: () => {}, askUser: () => null };
+
+    router.handleUiRequest("s1", { type: "extension_ui_request", id: "q1", method: "confirm", title: "Shutting down?" }, fakeBridge);
+    router.shutdown();
+    assert.equal(scheduled[0]!.cleared, true);
+    scheduled[0]!.fn();
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(guildDelivered, 0);
+  });
+
+  it("ignores ui_request events after router shutdown", () => {
+    let timersArmed = 0;
+    const harness = createInMemoryPort({
+      liveSessions: [{ sessionId: "s1", cwd: "/work/repo" }],
+      portOverrides: {
+        getAskDelayMinutes: () => 1,
+        setTimer: () => {
+          timersArmed += 1;
+          return {} as ReturnType<typeof setTimeout>;
+        },
+      },
+    });
+    const router = createDiscordSessionRouter(harness.port);
+    const fakeBridge = { onUiEvent: () => {}, askUser: () => null };
+
+    router.shutdown();
+    router.handleUiRequest("s1", { type: "extension_ui_request", id: "q2", method: "confirm", title: "After shutdown?" }, fakeBridge);
+    assert.equal(timersArmed, 0);
+  });
+
+  it("declares discord_ask_delay_minutes bounds in settings-keys.json", () => {
+    const def = SETTINGS_KEYS.discord_ask_delay_minutes;
+    assert.ok(def, "discord_ask_delay_minutes must exist in settings-keys.json");
+    assert.equal(def.type, "int");
+    assert.equal(def.default, 1);
+    assert.equal(def.min, 0);
+    assert.equal(def.max, 60);
+    assert.equal(def.env, "PI_DISCORD_ASK_DELAY_MINUTES");
+    assert.equal(def.group, "Session");
+    assert.equal(def.global_only, undefined);
+
+    assert.deepEqual(validateSetting("discord_ask_delay_minutes", 0), { ok: true, value: 0 });
+    assert.deepEqual(validateSetting("discord_ask_delay_minutes", 1), { ok: true, value: 1 });
+    assert.deepEqual(validateSetting("discord_ask_delay_minutes", 60), { ok: true, value: 60 });
+    assert.deepEqual(parseSettingInput("discord_ask_delay_minutes", "5"), { ok: true, value: 5 });
+    assert.equal(validateSetting("discord_ask_delay_minutes", -1).ok, false);
+    assert.equal(validateSetting("discord_ask_delay_minutes", 61).ok, false);
+    assert.equal(validateSetting("discord_ask_delay_minutes", 1.5).ok, false);
+    assert.equal(parseSettingInput("discord_ask_delay_minutes", "nope").ok, false);
+  });
+
+  it("resolves discord_ask_delay_minutes with project > env > global > default precedence", () => {
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "discord-ask-delay-settings-"));
+    const prevHome = process.env.HOME;
+    const prevEnv = process.env.PI_DISCORD_ASK_DELAY_MINUTES;
+    try {
+      const homeDir = path.join(tmpRoot, "home");
+      const projDir = path.join(tmpRoot, "proj");
+      fs.mkdirSync(path.join(homeDir, ".pi"), { recursive: true });
+      fs.mkdirSync(path.join(projDir, ".pi"), { recursive: true });
+      process.env.HOME = homeDir;
+      delete process.env.PI_DISCORD_ASK_DELAY_MINUTES;
+      clearSettingsCache();
+
+      assert.equal(resolveSetting(projDir, "discord_ask_delay_minutes", { verifyFresh: true })?.value, 1);
+
+      fs.writeFileSync(path.join(homeDir, ".pi", "pi-config-settings.json"), JSON.stringify({ discord_ask_delay_minutes: 4 }));
+      assert.equal(resolveSetting(projDir, "discord_ask_delay_minutes", { verifyFresh: true })?.value, 4);
+
+      process.env.PI_DISCORD_ASK_DELAY_MINUTES = "3";
+      assert.equal(resolveSetting(projDir, "discord_ask_delay_minutes", { verifyFresh: true })?.value, 3);
+
+      fs.writeFileSync(path.join(projDir, ".pi", "pi-config-settings.json"), JSON.stringify({ discord_ask_delay_minutes: 0 }));
+      assert.equal(resolveSetting(projDir, "discord_ask_delay_minutes", { verifyFresh: true })?.value, 0);
+    } finally {
+      if (prevHome === undefined) delete process.env.HOME;
+      else process.env.HOME = prevHome;
+      if (prevEnv === undefined) delete process.env.PI_DISCORD_ASK_DELAY_MINUTES;
+      else process.env.PI_DISCORD_ASK_DELAY_MINUTES = prevEnv;
+      clearSettingsCache();
+      fs.rmSync(tmpRoot, { recursive: true, force: true });
+    }
   });
 });
 

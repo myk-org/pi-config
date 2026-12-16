@@ -110,6 +110,7 @@ export interface DiscordMappedSessionView {
   projectName: string | null;
   categoryId: string | null;
   status: PersistedGuildChannelStatus;
+  askDelayMinutes?: number;
 }
 
 export interface DiscordGuildStatusSnapshot {
@@ -124,6 +125,7 @@ export interface DiscordGuildStatusSnapshot {
   prChannelName: string | null;
   prAlertsEnabled: boolean;
   cleanupMode: DiscordChannelCleanup;
+  askDelayMinutes?: number;
   voiceSttConfigured?: boolean;
   voiceSttBackend?: "gemini" | "http" | "cli" | null;
   voiceSttModel?: string | null;

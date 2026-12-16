@@ -2747,6 +2747,7 @@ describe("setupDiscordBot dedicated guild channel mode wiring", () => {
       }),
     };
 
+    const prevAskDelay = process.env.PI_DISCORD_ASK_DELAY_MINUTES;
     try {
       const envFile = path.join(tmp, "discord.env");
       const stateFile = path.join(tmp, "discord-state.json");
@@ -2759,6 +2760,7 @@ describe("setupDiscordBot dedicated guild channel mode wiring", () => {
       process.env.DISCORD_ALLOW_ALL = "false";
       process.env.DISCORD_GUILD_ID = "guild-99";
       process.env.DISCORD_CHANNEL_CLEANUP = "archive";
+      process.env.PI_DISCORD_ASK_DELAY_MINUTES = "0";
 
       const { setupDiscordBot } = await import(`../../../extensions/pidash/discord-bot.ts?guild-test=${Date.now()}`);
       const sentToPi: Array<{ sessionId: string; payload: any }> = [];
@@ -3031,6 +3033,8 @@ describe("setupDiscordBot dedicated guild channel mode wiring", () => {
       assert.equal(sentToPi.length, sendsBefore);
       assert.match(readOnlyReplies[0] ?? "", /read-only/i);
     } finally {
+      if (prevAskDelay === undefined) delete process.env.PI_DISCORD_ASK_DELAY_MINUTES;
+      else process.env.PI_DISCORD_ASK_DELAY_MINUTES = prevAskDelay;
       if (previousCache) (require_.cache as any)[discordJsPath] = previousCache;
       else delete (require_.cache as any)[discordJsPath];
     }
@@ -3182,6 +3186,7 @@ describe("setupDiscordBot #ask-user mirror clearing (#1831)", () => {
     process.env.DISCORD_ALLOW_ALL = "false";
     process.env.DISCORD_GUILD_ID = "guild-1831";
     process.env.DISCORD_CHANNEL_CLEANUP = "archive";
+    process.env.PI_DISCORD_ASK_DELAY_MINUTES = "0";
 
     const { setupDiscordBot } = await import(`../../../extensions/pidash/discord-bot.ts?ask-clear=${Date.now()}-${Math.random()}`);
     const sentToPi: Array<{ sessionId: string; payload: any }> = [];

@@ -117,17 +117,19 @@ process.env.DISCORD_BOT_TOKEN = "test-token";
 process.env.DISCORD_ALLOWED_USERS = USER;
 process.env.DISCORD_ALLOW_ALL = "false";
 process.env.DISCORD_GUILD_ID = GUILD_ID;
+// Default immediate delivery for existing handler routing tests; dedicated delay tests override this explicitly.
+process.env.PI_DISCORD_ASK_DELAY_MINUTES = "0";
 
 interface Sent { sessionId: string; type: string; command?: string; id?: string; cancelled?: boolean; confirmed?: boolean }
 
 interface Bot {
   handler: (m: any) => Promise<void>;
   interaction: (i: any) => Promise<void>;
-  getStatus: () => any;
   sends: Sent[];
   clients: Map<string, any>;
   /** pi -> bot events, as the daemon feeds them. */
   hooks: Array<(sessionId: string, event: any) => void>;
+  getStatus: (cwd?: string | null) => ReturnType<ReturnType<typeof setupDiscordBot>["getStatus"]>;
 }
 
 /** A bot whose user watches `watchedSessionId` and owns thread chan-3 for s3; `live` decides what is connected. */
@@ -203,10 +205,10 @@ function startBot(opts: {
   return {
     handler: built[built.length - 1]!.listeners("messageCreate")[0] as (m: any) => Promise<void>,
     interaction: built[built.length - 1]!.listeners("interactionCreate")[0] as (i: any) => Promise<void>,
-    getStatus: handle.getStatus,
     sends,
     clients: piClients,
     hooks,
+    getStatus: (cwd?: string | null) => handle.getStatus(cwd),
   };
 }
 
@@ -1024,6 +1026,99 @@ describe("discord messageCreate routing (dedicated server mode)", () => {
       assert.deepEqual(replies, ["Not watching any session. Use `/sessions` first."]);
     } finally {
       process.env.DISCORD_ALLOW_ALL = previousAllowAll;
+    }
+  });
+
+  it("holds ask_user delivery for discord_ask_delay_minutes before forwarding", async () => {
+    const prevDelay = process.env.PI_DISCORD_ASK_DELAY_MINUTES;
+    delete process.env.PI_DISCORD_ASK_DELAY_MINUTES;
+    mock.timers.enable({ apis: ["setTimeout"] });
+    try {
+      const bot = startBot({ live: ["s2"], watchedSessionId: "s2", threads: {} });
+      const client = built[built.length - 1]!;
+
+      bot.hooks[0]!("s2", { type: "extension_ui_request", id: "q-delay-hold", method: "confirm", title: "Still waiting?" });
+      mock.timers.tick(59_999);
+      await new Promise((resolve) => setImmediate(resolve));
+      assert.equal(client.deliveries.length, 0);
+
+      mock.timers.tick(1);
+      await new Promise((resolve) => setImmediate(resolve));
+      assert.equal(client.deliveries.length, 1);
+    } finally {
+      mock.timers.reset();
+      if (prevDelay === undefined) delete process.env.PI_DISCORD_ASK_DELAY_MINUTES;
+      else process.env.PI_DISCORD_ASK_DELAY_MINUTES = prevDelay;
+    }
+  });
+
+  it("cancels a delayed ask_user prompt on early ui-dismiss", async () => {
+    const prevDelay = process.env.PI_DISCORD_ASK_DELAY_MINUTES;
+    delete process.env.PI_DISCORD_ASK_DELAY_MINUTES;
+    mock.timers.enable({ apis: ["setTimeout"] });
+    try {
+      const bot = startBot({ live: ["s2"], watchedSessionId: "s2", threads: {} });
+      const client = built[built.length - 1]!;
+
+      bot.hooks[0]!("s2", { type: "extension_ui_request", id: "q-delay-dismiss", method: "confirm", title: "Ship?" });
+      bot.hooks[0]!("s2", { type: "ui-dismiss", id: "q-delay-dismiss" });
+      mock.timers.tick(60_000);
+      await new Promise((resolve) => setImmediate(resolve));
+      assert.equal(client.deliveries.length, 0);
+    } finally {
+      mock.timers.reset();
+      if (prevDelay === undefined) delete process.env.PI_DISCORD_ASK_DELAY_MINUTES;
+      else process.env.PI_DISCORD_ASK_DELAY_MINUTES = prevDelay;
+    }
+  });
+
+  it("cancels a delayed ask_user prompt on session_removed", async () => {
+    const prevDelay = process.env.PI_DISCORD_ASK_DELAY_MINUTES;
+    delete process.env.PI_DISCORD_ASK_DELAY_MINUTES;
+    mock.timers.enable({ apis: ["setTimeout"] });
+    try {
+      const bot = startBot({ live: ["s2"], watchedSessionId: "s2", threads: {} });
+      const client = built[built.length - 1]!;
+
+      bot.hooks[0]!("s2", { type: "extension_ui_request", id: "q-delay-remove", method: "confirm", title: "Continue?" });
+      bot.hooks[0]!("s2", { type: "session_removed", sessionId: "s2" });
+      mock.timers.tick(60_000);
+      await new Promise((resolve) => setImmediate(resolve));
+      assert.equal(client.deliveries.length, 0);
+    } finally {
+      mock.timers.reset();
+      if (prevDelay === undefined) delete process.env.PI_DISCORD_ASK_DELAY_MINUTES;
+      else process.env.PI_DISCORD_ASK_DELAY_MINUTES = prevDelay;
+    }
+  });
+
+  it("reflects live PI_DISCORD_ASK_DELAY_MINUTES env updates in getStatus()", () => {
+    const prevDelay = process.env.PI_DISCORD_ASK_DELAY_MINUTES;
+    delete process.env.PI_DISCORD_ASK_DELAY_MINUTES;
+    try {
+      const bot = startBot({ live: ["s2"], watchedSessionId: "s2", threads: {} });
+      assert.equal(bot.getStatus().askDelayMinutes, 1);
+
+      process.env.PI_DISCORD_ASK_DELAY_MINUTES = "5";
+      assert.equal(bot.getStatus().askDelayMinutes, 5);
+    } finally {
+      if (prevDelay === undefined) delete process.env.PI_DISCORD_ASK_DELAY_MINUTES;
+      else process.env.PI_DISCORD_ASK_DELAY_MINUTES = prevDelay;
+    }
+  });
+
+  it("resolves project discord_ask_delay_minutes override in getStatus(cwd)", () => {
+    const prevDelay = process.env.PI_DISCORD_ASK_DELAY_MINUTES;
+    delete process.env.PI_DISCORD_ASK_DELAY_MINUTES;
+    const projDir = fs.mkdtempSync(path.join(tmp, "proj-delay-"));
+    fs.mkdirSync(path.join(projDir, ".pi"), { recursive: true });
+    fs.writeFileSync(path.join(projDir, ".pi", "pi-config-settings.json"), JSON.stringify({ discord_ask_delay_minutes: 0 }));
+    try {
+      const bot = startBot({ live: ["s2"], watchedSessionId: "s2", threads: {} });
+      assert.equal(bot.getStatus(projDir).askDelayMinutes, 0);
+    } finally {
+      if (prevDelay === undefined) delete process.env.PI_DISCORD_ASK_DELAY_MINUTES;
+      else process.env.PI_DISCORD_ASK_DELAY_MINUTES = prevDelay;
     }
   });
 

@@ -13,6 +13,7 @@ export interface DiscordMappedSession {
   projectName?: string | null;
   categoryId?: string | null;
   status: "active" | "archived" | "kept";
+  askDelayMinutes?: number;
 }
 
 export interface DiscordMappedSubagent {
@@ -36,6 +37,7 @@ export interface DiscordStatusData {
   prChannelName?: string | null;
   prAlertsEnabled?: boolean;
   cleanupMode: "archive" | "delete" | "keep";
+  askDelayMinutes?: number;
   voiceSttConfigured?: boolean;
   voiceSttBackend?: "gemini" | "http" | "cli" | null;
   voiceSttModel?: string | null;
@@ -54,7 +56,7 @@ export function formatDiscordStatusCopyText(status: DiscordStatusData | null): s
  * Collapsed by default, shows full untruncated data when expanded, and provides
  * a visible Copy button for the entire section.
  */
-export function DiscordStatusSection() {
+export function DiscordStatusSection({ activeCwd }: { activeCwd?: string | null } = {}) {
   const [open, setOpen] = useState(false);
   const [status, setStatus] = useState<DiscordStatusData | null>(null);
   const [loading, setLoading] = useState(false);
@@ -64,7 +66,10 @@ export function DiscordStatusSection() {
     setLoading(true);
     setError(null);
     try {
-      const res = await fetch("/api/discord", { cache: "no-store" });
+      const url = activeCwd && activeCwd.trim()
+        ? `/api/discord?cwd=${encodeURIComponent(activeCwd.trim())}`
+        : "/api/discord";
+      const res = await fetch(url, { cache: "no-store" });
       if (!res.ok) {
         throw new Error(`HTTP ${res.status}`);
       }
@@ -88,6 +93,10 @@ export function DiscordStatusSection() {
           raw.cleanupMode === "archive" || raw.cleanupMode === "delete" || raw.cleanupMode === "keep"
             ? raw.cleanupMode
             : "delete",
+        askDelayMinutes:
+          typeof raw.askDelayMinutes === "number" && Number.isFinite(raw.askDelayMinutes)
+            ? raw.askDelayMinutes
+            : undefined,
         voiceSttConfigured: raw.voiceSttConfigured === true,
         voiceSttBackend:
           raw.voiceSttBackend === "gemini" || raw.voiceSttBackend === "http" || raw.voiceSttBackend === "cli"
@@ -110,7 +119,7 @@ export function DiscordStatusSection() {
     } finally {
       setLoading(false);
     }
-  }, []);
+  }, [activeCwd]);
 
   useEffect(() => {
     void fetchStatus();
@@ -169,6 +178,9 @@ export function DiscordStatusSection() {
             <span className="text-muted-foreground">
               Mode: <span className="text-foreground font-medium">{status?.mode ?? "unknown"}</span>
               {status ? ` · Cleanup: ${status.cleanupMode}` : ""}
+              {typeof status?.askDelayMinutes === "number"
+                ? ` · Ask Delay: ${status.askDelayMinutes === 0 ? "immediate" : `${status.askDelayMinutes}m`}`
+                : ""}
             </span>
             <button
               type="button"
@@ -237,6 +249,16 @@ export function DiscordStatusSection() {
                   <span className="font-mono text-foreground">{status.cleanupMode}</span>
                 </div>
                 <div>
+                  <span className="text-muted-foreground">Ask Delay: </span>
+                  <span className="font-mono text-foreground">
+                    {typeof status.askDelayMinutes === "number"
+                      ? status.askDelayMinutes === 0
+                        ? "0m (immediate)"
+                        : `${status.askDelayMinutes}m`
+                      : "1m"}
+                  </span>
+                </div>
+                <div>
                   <span className="text-muted-foreground">Voice STT: </span>
                   <span className="font-mono text-foreground">
                     {status.voiceSttConfigured
@@ -296,6 +318,12 @@ export function DiscordStatusSection() {
                         <div className="font-mono text-[9px] text-muted-foreground">
                           session: {entry.sessionId}
                         </div>
+                        {typeof entry.askDelayMinutes === "number" && (
+                          <div className="font-mono text-[9px] text-muted-foreground">
+                            ask delay:{" "}
+                            {entry.askDelayMinutes === 0 ? "0m (immediate)" : `${entry.askDelayMinutes}m`}
+                          </div>
+                        )}
                         {mappedSubagents
                           .filter((sub) => sub.parentSessionId === entry.sessionId)
                           .map((sub) => (
