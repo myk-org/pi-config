@@ -1022,7 +1022,7 @@ export interface GuildChannelPort {
     messageId: string,
     card: SessionHeaderCardPayload,
   ) => Promise<"ok" | "not_found" | "error">;
-  /** Pin a message in a channel (fail-soft if missing Manage Messages) (#1828). */
+  /** Pin a message in a channel (fail-soft if missing Pin Messages; skips if already pinned) (#1828). */
   pinChannelMessage?: (channelId: string, messageId: string) => Promise<boolean | void>;
   /** Debounce delay in ms before editing a Session Header Card in place (default 2500ms). */
   headerUpdateDebounceMs?: number;
@@ -1139,6 +1139,7 @@ export function createGuildChannelManager(port: GuildChannelPort): GuildChannelM
   const headerDebounceTimers = new Map<string, ReturnType<typeof setTimeout>>();
   const lastHeaderFingerprint = new Map<string, string>();
   const pendingHeaderCard = new Map<string, { channelId: string; card: SessionHeaderCardPayload; fingerprint: string }>();
+  const pinEnsuredHeaders = new Set<string>();
   const sessionGen = new Map<string, number>();
   const disconnectedWhileInFlight = new Set<string>();
   let guildOpQueue: Promise<unknown> = Promise.resolve();
@@ -1289,6 +1290,23 @@ export function createGuildChannelManager(port: GuildChannelPort): GuildChannelM
     };
   }
 
+  async function ensureHeaderCardPinned(sessionId: string, channelId: string, messageId: string): Promise<void> {
+    if (!port.pinChannelMessage) return;
+    const pinKey = `${channelId}:${messageId}`;
+    if (pinEnsuredHeaders.has(pinKey)) return;
+    pinEnsuredHeaders.add(pinKey);
+    try {
+      await port.pinChannelMessage(channelId, messageId);
+    } catch (pinError) {
+      log.warn("failed to pin session header card (missing Pin Messages?)", {
+        channelId,
+        messageId,
+        sessionId,
+        error: String(pinError),
+      });
+    }
+  }
+
   async function postAndPinHeaderCard(
     channelId: string,
     session: GuildSessionDescriptor,
@@ -1317,18 +1335,7 @@ export function createGuildChannelManager(port: GuildChannelPort): GuildChannelM
       mapping.headerMessageId = msgId;
       port.onMappingsChanged?.(snapshotMappings());
     }
-    if (port.pinChannelMessage) {
-      try {
-        await port.pinChannelMessage(channelId, msgId);
-      } catch (pinError) {
-        log.warn("failed to pin session header card (missing Manage Messages?)", {
-          channelId,
-          messageId: msgId,
-          sessionId: session.sessionId,
-          error: String(pinError),
-        });
-      }
-    }
+    await ensureHeaderCardPinned(session.sessionId, channelId, msgId);
     // If session state updated while the initial card send was in flight, schedule a debounced sync.
     const latestAfterSend = latestDescriptors.get(session.sessionId);
     if (latestAfterSend && !ended && port.editHeaderCard) {
@@ -2114,8 +2121,11 @@ export function createGuildChannelManager(port: GuildChannelPort): GuildChannelM
         if (!persisted.headerMessageId && port.sendHeaderCard) {
           await postAndPinHeaderCard(existing.id, session, projectName, false);
           persisted = mappings.get(sessionId) ?? persisted;
-        } else if (!postedHeaderMessageId && persisted.headerMessageId && port.editHeaderCard) {
-          void updateSessionHeaderCard(latestDescriptors.get(sessionId) ?? session);
+        } else if (!postedHeaderMessageId && persisted.headerMessageId) {
+          await ensureHeaderCardPinned(sessionId, existing.id, persisted.headerMessageId);
+          if (port.editHeaderCard) {
+            void updateSessionHeaderCard(latestDescriptors.get(sessionId) ?? session);
+          }
         }
         log.debug("reused existing guild channel for session", {
           sessionId,
@@ -2765,6 +2775,7 @@ export function createGuildChannelManager(port: GuildChannelPort): GuildChannelM
         projectName: inferredProject,
         categoryId: ch.parentId ?? null,
         ...(prev?.categoryAutoCreated ? { categoryAutoCreated: true } : {}),
+        ...(prev && prev.channelId === ch.id && prev.headerMessageId ? { headerMessageId: prev.headerMessageId } : {}),
         status,
         updatedAt: now(),
       };
@@ -3135,8 +3146,10 @@ export interface TurnWorkThreadPort {
   sendChannelMessage: (channelId: string, text: string) => Promise<void>;
   /** Update the starter message we sent on turn completion. */
   editChannelMessage: (channelId: string, messageId: string, text: string) => Promise<boolean>;
+  /** Auto-archive the Work Thread once a turn finishes (fail-soft if missing Manage Threads). */
+  archiveThread?: (threadId: string, reason: string) => Promise<void>;
   now?: () => Date;
-  log?: Logger;
+  log?: GuildChannelLogger;
 }
 
 export interface TurnWorkThreadManager {
@@ -3156,6 +3169,7 @@ interface TurnWorkState {
   starterMessageId: string | null;
   threadId: string | null;
   creating: Promise<string | null> | null;
+  pendingSends: Set<Promise<void>>;
   toolCount: number;
   fallbackInline: boolean;
   cancelled: boolean;
@@ -3192,6 +3206,20 @@ export function createTurnWorkThreadManager(port: TurnWorkThreadPort): TurnWorkT
     return toolCount > 0 ? formatWorkStarterDone(toolCount) : "⚙️ Done";
   }
 
+  async function archiveWorkThread(sessionId: string, threadId: string | null, reason: string): Promise<void> {
+    if (!port.archiveThread || !threadId) return;
+    try {
+      await port.archiveThread(threadId, reason);
+    } catch (error) {
+      log.warn("failed to archive Work Thread (missing Manage Threads?)", {
+        sessionId,
+        threadId,
+        reason,
+        error: String(error),
+      });
+    }
+  }
+
   function recordAnchor(
     sessionId: string,
     channelId: string,
@@ -3208,6 +3236,9 @@ export function createTurnWorkThreadManager(port: TurnWorkThreadPort): TurnWorkT
       const finalText = formatStarterFinal(prev.toolCount);
       void port.editChannelMessage(starterCh, starterId, finalText).catch(() => {});
     }
+    if (prev && prev.threadId) {
+      void archiveWorkThread(sessionId, prev.threadId, "pi turn superseded");
+    }
     turns.set(key, {
       sessionId,
       turnId: resolvedTurnId,
@@ -3217,6 +3248,7 @@ export function createTurnWorkThreadManager(port: TurnWorkThreadPort): TurnWorkT
       starterMessageId: null,
       threadId: null,
       creating: null,
+      pendingSends: new Set(),
       toolCount: 0,
       fallbackInline: false,
       cancelled: false,
@@ -3236,7 +3268,11 @@ export function createTurnWorkThreadManager(port: TurnWorkThreadPort): TurnWorkT
           const started = await port.startThreadFromMessage(state.channelId, state.anchorMessageId, name);
           state.threadId = started.threadId;
           rememberThread(started.threadId);
-          return state.cancelled ? null : started.threadId;
+          if (state.cancelled) {
+            void archiveWorkThread(sessionId, started.threadId, "pi session disconnected");
+            return null;
+          }
+          return started.threadId;
         } catch (error) {
           log.warn("could not start Work Thread on prompt message; retrying with starter message", {
             sessionId,
@@ -3254,7 +3290,11 @@ export function createTurnWorkThreadManager(port: TurnWorkThreadPort): TurnWorkT
         state.threadId = started.threadId;
         rememberThread(started.threadId);
         if (state.cancelled) {
-          void port.editChannelMessage(state.channelId, started.messageId, formatStarterFinal(state.toolCount)).catch(() => {});
+          void port.editChannelMessage(state.channelId, started.messageId, formatStarterFinal(state.toolCount))
+            .catch(() => {})
+            .finally(() => {
+              void archiveWorkThread(sessionId, started.threadId, "pi session disconnected");
+            });
           return null;
         }
         return started.threadId;
@@ -3290,6 +3330,7 @@ export function createTurnWorkThreadManager(port: TurnWorkThreadPort): TurnWorkT
         starterMessageId: null,
         threadId: null,
         creating: null,
+        pendingSends: new Set(),
         toolCount: 0,
         fallbackInline: false,
         cancelled: false,
@@ -3304,18 +3345,26 @@ export function createTurnWorkThreadManager(port: TurnWorkThreadPort): TurnWorkT
       return;
     }
 
+    const sendPromise = (async () => {
+      try {
+        await port.sendThreadMessage(threadId, text);
+        state.toolCount += 1;
+      } catch (error) {
+        if (state.cancelled) return;
+        log.warn("posting tool line to Work Thread failed; falling back to inline channel", {
+          sessionId,
+          channelId,
+          threadId,
+          error: String(error),
+        });
+        await port.sendChannelMessage(channelId, text);
+      }
+    })();
+    state.pendingSends.add(sendPromise);
     try {
-      await port.sendThreadMessage(threadId, text);
-      state.toolCount += 1;
-    } catch (error) {
-      if (state.cancelled) return;
-      log.warn("posting tool line to Work Thread failed; falling back to inline channel", {
-        sessionId,
-        channelId,
-        threadId,
-        error: String(error),
-      });
-      await port.sendChannelMessage(channelId, text);
+      await sendPromise;
+    } finally {
+      state.pendingSends.delete(sendPromise);
     }
   }
 
@@ -3328,6 +3377,9 @@ export function createTurnWorkThreadManager(port: TurnWorkThreadPort): TurnWorkT
     if (!state) return;
     if (state.creating) {
       await state.creating.catch(() => null);
+    }
+    if (state.pendingSends.size > 0) {
+      await Promise.allSettled([...state.pendingSends]);
     }
     if (turns.get(key) === state) {
       turns.delete(key);
@@ -3346,6 +3398,9 @@ export function createTurnWorkThreadManager(port: TurnWorkThreadPort): TurnWorkT
         });
       });
     }
+    if (state.threadId && !state.cancelled) {
+      await archiveWorkThread(sessionId, state.threadId, "pi turn completed");
+    }
   }
 
   function clearSession(sessionId: string): void {
@@ -3354,11 +3409,18 @@ export function createTurnWorkThreadManager(port: TurnWorkThreadPort): TurnWorkT
       if (state.sessionId !== sessionId) continue;
       state.cancelled = true;
       turns.delete(key);
+      const threadId = state.threadId;
       if (state.starterMessageId) {
         const starterId = state.starterMessageId;
         const starterCh = state.channelId;
         const finalText = formatStarterFinal(state.toolCount);
-        void port.editChannelMessage(starterCh, starterId, finalText).catch(() => {});
+        void port.editChannelMessage(starterCh, starterId, finalText)
+          .catch(() => {})
+          .finally(() => {
+            if (threadId) void archiveWorkThread(sessionId, threadId, "pi session disconnected");
+          });
+      } else if (threadId) {
+        void archiveWorkThread(sessionId, threadId, "pi session disconnected");
       }
     }
   }

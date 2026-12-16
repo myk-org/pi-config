@@ -3676,6 +3676,297 @@ describe("Session Header Card edge cases from Qodo review (#1828)", () => {
     assert.ok(sentCards[0]?.embed.fields?.some((f) => f.name === "Context" && f.value === "48.2%"));
     mgr.dispose();
   });
+
+  it("ensures an existing persisted headerMessageId is pinned once per daemon boot on reconcile (fail-soft)", async () => {
+    const channels: GuildChannelRecord[] = [
+      { id: "cat-pi", name: "pi-config", type: "category", parentId: null },
+      { id: "ch-existing", name: "pi-config", type: "text", parentId: "cat-pi", topic: encodeSessionTopic("s-pin", "/git/pi-config") },
+    ];
+    const pinCalls: Array<{ channelId: string; messageId: string }> = [];
+    const warnings: string[] = [];
+
+    const mgr = createGuildChannelManager({
+      guildId: "g-repin",
+      cleanupMode: "keep",
+      allowedUsers: new Set(["u1"]),
+      allowAll: false,
+      getBotUserId: () => "bot-1",
+      listGuildChannels: async () => channels.map((c) => ({ ...c })),
+      createCategory: async (name) => ({ id: `cat-${name}`, name, type: "category", parentId: null }),
+      createTextChannel: async ({ name, parentId, topic }) => ({ id: `ch-${name}`, name, type: "text", parentId, topic }),
+      moveChannelToCategory: async () => {},
+      deleteChannel: async () => {},
+      hasChannelMessages: async () => true,
+      sendHeaderCard: async () => "hdr-unexpected",
+      editHeaderCard: async () => "ok",
+      pinChannelMessage: async (channelId, messageId) => {
+        pinCalls.push({ channelId, messageId });
+        throw new Error("DiscordAPIError[50013]: Missing Permissions");
+      },
+      headerUpdateDebounceMs: 0,
+      isSessionLive: () => true,
+      initialMappings: {
+        "s-pin": {
+          channelId: "ch-existing",
+          channelName: "pi-config",
+          guildId: "g-repin",
+          projectName: "pi-config",
+          categoryId: "cat-pi",
+          headerMessageId: "hdr-persisted-1",
+          status: "active",
+          updatedAt: Date.now(),
+        },
+      },
+      log: { debug: () => {}, info: () => {}, warn: (msg) => { warnings.push(msg); }, error: () => {} },
+    });
+
+    const desc = { sessionId: "s-pin", cwd: "/git/pi-config", projectRoot: "/git/pi-config", working: false };
+    await mgr.reconcileActiveSessions([desc]);
+    // Re-entering ensureSessionChannel in the same daemon boot must NOT re-attempt pinning
+    await mgr.ensureSessionChannel(desc);
+
+    assert.deepEqual(pinCalls, [{ channelId: "ch-existing", messageId: "hdr-persisted-1" }]);
+    assert.ok(
+      warnings.some((w) => w.includes("Pin Messages")),
+      "pin failure warning must mention Pin Messages permission",
+    );
+    mgr.dispose();
+  });
+
+  it("skips REST message.pin() when an existing persisted header card is already pinned on reconcile", async () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "pidash-repin-skip-"));
+    const savedEnv = { ...process.env };
+    const require_ = createRequire(import.meta.url);
+    const discordJsPath = require_.resolve("discord.js");
+    const previousCache = (require_.cache as any)[discordJsPath];
+    const pinCalls: string[] = [];
+
+    try {
+      const catRec = { id: "cat-1", name: "alpha", type: 4, parentId: null, guildId: "guild-repin" };
+      const mkMsg = (id: string, pinned: boolean) => ({
+        id,
+        pinned,
+        pin: async () => { pinCalls.push(id); },
+        edit: async () => {},
+      });
+      const existingMsgs = new Map<string, any>([
+        ["hdr-already-pinned", mkMsg("hdr-already-pinned", true)],
+        ["hdr-unpinned", mkMsg("hdr-unpinned", false)],
+      ]);
+      const mkTextCh = (id: string, name: string, sid: string) => ({
+        id,
+        name,
+        type: 0,
+        parentId: "cat-1",
+        topic: encodeSessionTopic(sid, `/work/${name}`),
+        guildId: "guild-repin",
+        position: 0,
+        isTextBased: () => true,
+        messages: {
+          fetch: async (arg: any) =>
+            typeof arg === "string" ? existingMsgs.get(arg) ?? null : { size: 1 },
+        },
+        permissionOverwrites: { set: async () => {} },
+        setParent: async () => {},
+        setPosition: async () => {},
+        setTopic: async () => {},
+      });
+      const chPinned = mkTextCh("ch-pinned", "alpha", "1:/work/alpha");
+      const chUnpinned = mkTextCh("ch-unpinned", "beta", "2:/work/beta");
+      const chAsk = {
+        id: "ch-ask",
+        name: "ask-user",
+        type: 0,
+        parentId: null,
+        topic: DEFAULT_ASK_CHANNEL_TOPIC,
+        guildId: "guild-repin",
+        position: 0,
+        isTextBased: () => true,
+        permissionOverwrites: { set: async () => {} },
+        setPosition: async () => {},
+        setTopic: async () => {},
+      };
+      const channelsMap = new Map<string, any>([
+        [catRec.id, catRec],
+        [chPinned.id, chPinned],
+        [chUnpinned.id, chUnpinned],
+        [chAsk.id, chAsk],
+      ]);
+
+      let clientInstance: any = null;
+      function anyBuilder(): any {
+        return new Proxy({}, { get: (_t, key) => (key === "toJSON" ? () => ({ name: "cmd" }) : () => anyBuilder()) });
+      }
+      class StubClient extends EventEmitter {
+        user = { id: "bot-repin", tag: "pi-bot#0001" };
+        guilds = {
+          cache: new Map(),
+          fetch: async () => ({
+            id: "guild-repin",
+            channels: {
+              fetch: async () => channelsMap,
+              create: async (o: any) => {
+                const c = { id: `new-${o.name}`, name: o.name, type: o.type, parentId: o.parent ?? null, topic: o.topic ?? null, guildId: "guild-repin", isTextBased: () => false };
+                channelsMap.set(c.id, c);
+                return c;
+              },
+            },
+          }),
+        };
+        channels = { fetch: async (id: string) => channelsMap.get(id) ?? null };
+        constructor() { super(); clientInstance = this; }
+        login = async () => {};
+        destroy = () => {};
+      }
+      (require_.cache as any)[discordJsPath] = {
+        id: discordJsPath,
+        filename: discordJsPath,
+        loaded: true,
+        exports: new Proxy({}, {
+          get: (_t, name) => {
+            if (name === "Client") return StubClient;
+            if (name === "ChannelType") return { GuildText: 0, GuildCategory: 4 };
+            if (name === "OverwriteType") return { Role: 0, Member: 1 };
+            if (name === "PermissionsBitField") return { Flags: { ViewChannel: 1n, SendMessages: 2n, ReadMessageHistory: 4n } };
+            if (name === "MessageFlags") return { SuppressNotifications: 4096, Ephemeral: 64 };
+            if (name === "REST") return class { setToken() { return this; } get = async () => []; put = async () => {}; };
+            if (name === "Routes") return { applicationCommands: () => "/cmds", applicationGuildCommands: () => "/gcmds" };
+            if (name === "GatewayIntentBits" || name === "Partials") return new Proxy({}, { get: (_e, key) => String(key) });
+            return class { constructor() { return anyBuilder(); } };
+          },
+        }),
+      };
+
+      const envFile = path.join(tmp, "discord.env");
+      const stateFile = path.join(tmp, "discord-state.json");
+      fs.writeFileSync(envFile, "");
+      fs.writeFileSync(
+        stateFile,
+        JSON.stringify({
+          version: 2,
+          users: {},
+          guildAskChannel: { channelId: "ch-ask", channelName: "ask-user", guildId: "guild-repin", updatedAt: Date.now() },
+          guildChannels: {
+            "1:/work/alpha": {
+              channelId: "ch-pinned",
+              channelName: "alpha",
+              projectName: "alpha",
+              categoryId: "cat-1",
+              headerMessageId: "hdr-already-pinned",
+              guildId: "guild-repin",
+              status: "active",
+              updatedAt: Date.now(),
+            },
+            "2:/work/beta": {
+              channelId: "ch-unpinned",
+              channelName: "beta",
+              projectName: "alpha",
+              categoryId: "cat-1",
+              headerMessageId: "hdr-unpinned",
+              guildId: "guild-repin",
+              status: "active",
+              updatedAt: Date.now(),
+            },
+          },
+        }),
+      );
+      process.env.HOME = tmp;
+      process.env.PIDASH_DISCORD_ENV_FILE = envFile;
+      process.env.PIDASH_DISCORD_STATE_FILE = stateFile;
+      process.env.DISCORD_BOT_TOKEN = "tok";
+      process.env.DISCORD_ALLOWED_USERS = "u1";
+      process.env.DISCORD_ALLOW_ALL = "false";
+      process.env.DISCORD_GUILD_ID = "guild-repin";
+
+      const { setupDiscordBot } = await import(`../../../extensions/pidash/discord-bot.ts?repin-test=${Date.now()}`);
+      const piClients = new Map<string, any>([
+        ["1:/work/alpha", { session: { sessionId: "1:/work/alpha", cwd: "/work/alpha", projectRoot: "/work/alpha", active: true }, ws: { send: () => {} }, replaying: false }],
+        ["2:/work/beta", { session: { sessionId: "2:/work/beta", cwd: "/work/beta", projectRoot: "/work/alpha", active: true }, ws: { send: () => {} }, replaying: false }],
+      ]);
+      setupDiscordBot({
+        piClients,
+        piEventHooks: [],
+        getActiveSessions: () => [...piClients.values()].map((c) => c.session),
+      });
+      for (const listener of clientInstance.listeners("ready")) {
+        await listener(clientInstance);
+      }
+
+      assert.deepEqual(pinCalls, ["hdr-unpinned"], "must skip message.pin() when pinned === true and pin when pinned === false");
+    } finally {
+      if (previousCache) (require_.cache as any)[discordJsPath] = previousCache;
+      else delete (require_.cache as any)[discordJsPath];
+      Object.assign(process.env, savedEnv);
+      for (const key of Object.keys(process.env)) {
+        if (!(key in savedEnv)) delete process.env[key];
+      }
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("auto-archives a per-turn Work Thread after in-flight tool sends and starter-message edit settle", async () => {
+    const events: string[] = [];
+    let releaseToolSend!: () => void;
+    const toolSendGate = new Promise<void>((r) => { releaseToolSend = r; });
+
+    const mgr = createTurnWorkThreadManager({
+      startThreadFromMessage: async () => ({ threadId: "wt-direct" }),
+      sendStarterAndStartThread: async () => {
+        events.push("start-thread");
+        return { messageId: "starter-9", threadId: "wt-9" };
+      },
+      sendThreadMessage: async () => {
+        await toolSendGate;
+        events.push("send-tool");
+      },
+      sendChannelMessage: async () => {},
+      editChannelMessage: async (_ch, _msg, text) => {
+        events.push(`edit:${text}`);
+        return true;
+      },
+      archiveThread: async (threadId, reason) => {
+        events.push(`archive:${threadId}:${reason}`);
+      },
+    });
+
+    const toolP = mgr.postToolLine("s1", "ch-1", "🔧 **bash** — `ls`", 0);
+    await new Promise((r) => setImmediate(r));
+    const finishP = mgr.finishTurn("s1", 0);
+    releaseToolSend();
+    await Promise.all([toolP, finishP]);
+
+    assert.deepEqual(events, [
+      "start-thread",
+      "send-tool",
+      "edit:⚙️ Done (1 tool call)",
+      "archive:wt-9:pi turn completed",
+    ]);
+  });
+
+  it("fails soft and logs a warning when archiving a Work Thread fails (missing Manage Threads)", async () => {
+    const warnings: string[] = [];
+    const mgr = createTurnWorkThreadManager({
+      startThreadFromMessage: async () => ({ threadId: "wt-err" }),
+      sendStarterAndStartThread: async () => ({ messageId: "starter-err", threadId: "wt-err" }),
+      sendThreadMessage: async () => {},
+      sendChannelMessage: async () => {},
+      editChannelMessage: async () => true,
+      archiveThread: async () => {
+        throw new Error("DiscordAPIError[50013]: Missing Permissions (Manage Threads)");
+      },
+      log: { debug: () => {}, info: () => {}, warn: (msg) => { warnings.push(msg); }, error: () => {} },
+    });
+
+    mgr.recordAnchor("s1", "ch-1", "prompt-1", "run build", 0);
+    await mgr.postToolLine("s1", "ch-1", "🔧 **bash** — `npm run build`", 0);
+    await assert.doesNotReject(async () => {
+      await mgr.finishTurn("s1", 0);
+    });
+    assert.ok(
+      warnings.some((w) => w.includes("Manage Threads")),
+      "Work Thread archive failure must log a warning mentioning Manage Threads",
+    );
+  });
 });
 
 describe("setupDiscordBot #ask-user mirror clearing (#1831)", () => {

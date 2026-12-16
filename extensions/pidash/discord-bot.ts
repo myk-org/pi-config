@@ -850,6 +850,12 @@ export function setupDiscordBot(opts: {
     editChannelMessage: async (channelId, messageId, text) => {
       return editText(channelId, messageId, text);
     },
+    archiveThread: async (threadId, reason) => {
+      const thread: any = await discord.channels.fetch(threadId);
+      if (!thread || String(thread.guildId ?? "") !== config.guildId) return;
+      if (thread.archived === true) return;
+      if (thread?.setArchived) await thread.setArchived(true, reason);
+    },
     log,
   });
 
@@ -1011,11 +1017,13 @@ export function setupDiscordBot(opts: {
           if (!channel || !channel.isTextBased?.()) return false;
           if (String(channel.guildId ?? "") !== config.guildId) return false;
           const message = await channel.messages?.fetch?.(messageId);
-          if (!message?.pin) return false;
+          if (!message) return false;
+          if (message.pinned === true) return true;
+          if (!message.pin) return false;
           await message.pin("Pi live Session Header Card");
           return true;
         } catch (error) {
-          log.warn("discord header card pin failed (missing Manage Messages?)", {
+          log.warn("discord header card pin failed (missing Pin Messages?)", {
             channelId,
             messageId,
             error: String(error),
