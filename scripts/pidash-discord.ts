@@ -7,4 +7,4 @@
  * package has always shipped, so existing installs and imports keep working.
  */
 
-export { setupDiscordBot } from "../extensions/pidash/discord-bot.ts";
+export { setupDiscordBot, type DiscordBotHandle } from "../extensions/pidash/discord-bot.ts";

@@ -10,6 +10,10 @@ import { createLogger } from "../shared/logger.ts";
 
 const log = createLogger("pidash-discord-config");
 
+export type DiscordChannelCleanup = "archive" | "delete" | "keep";
+
+const VALID_CHANNEL_CLEANUP = new Set<DiscordChannelCleanup>(["archive", "delete", "keep"]);
+
 export interface DiscordConfig {
   token: string;
   allowedUsers: Set<string>;
@@ -17,6 +21,16 @@ export interface DiscordConfig {
   promptTtlMs: number;
   /** Forum channel used as the session board; null disables `/board`. */
   forumChannelId: string | null;
+  /** Dedicated Discord server id for automatic channel-per-session mode; null keeps DM/board behavior. */
+  guildId: string | null;
+  /** Optional active session category id (auto-creates/reuses "Pi Sessions" when unset). */
+  categoryId: string | null;
+  /** Optional archive category id (auto-creates/reuses "Pi Archive" when unset and cleanup is "archive"). */
+  archiveCategoryId: string | null;
+  /** Optional dedicated #ask-user channel id override (auto-creates/reuses #ask-user when unset in guild mode). */
+  askChannelId: string | null;
+  /** Channel lifecycle policy on session disconnect ("delete" | "archive" | "keep"). */
+  channelCleanup: DiscordChannelCleanup;
   stateFile: string;
   envFile: string;
 }
@@ -64,18 +78,41 @@ export function resolveDiscordConfig(
     ? Math.max(30_000, Math.min(ttl, 24 * 60 * 60 * 1000))
     : 10 * 60 * 1000;
 
+  const rawCleanup = (env.DISCORD_CHANNEL_CLEANUP || "").trim().toLowerCase();
+  let channelCleanup: DiscordChannelCleanup = "delete";
+  if (rawCleanup) {
+    if (VALID_CHANNEL_CLEANUP.has(rawCleanup as DiscordChannelCleanup)) {
+      channelCleanup = rawCleanup as DiscordChannelCleanup;
+    } else {
+      channelCleanup = "archive";
+      log.warn("invalid DISCORD_CHANNEL_CLEANUP, falling back safely to archive", {
+        value: env.DISCORD_CHANNEL_CLEANUP,
+      });
+    }
+  }
+
   const config: DiscordConfig = {
     token,
     allowedUsers,
     allowAll,
     // Forum channel used as the session board (one thread per session).
     forumChannelId: (env.DISCORD_FORUM_CHANNEL_ID || "").trim() || null,
+    guildId: (env.DISCORD_GUILD_ID || "").trim() || null,
+    categoryId: (env.DISCORD_CATEGORY_ID || "").trim() || null,
+    archiveCategoryId: (env.DISCORD_ARCHIVE_CATEGORY_ID || "").trim() || null,
+    askChannelId: (env.DISCORD_ASK_CHANNEL_ID || "").trim() || null,
+    channelCleanup,
     promptTtlMs,
     stateFile: expandHome(env.PIDASH_DISCORD_STATE_FILE || "~/.pi/discord-state.json", home),
     envFile: expandHome(env.PIDASH_DISCORD_ENV_FILE || "~/.pi/discord.env", home),
   };
   log.debug("discord config resolved", {
-    allowAll, allowed: allowedUsers.size, promptTtlMs, stateFile: config.stateFile,
+    allowAll,
+    allowed: allowedUsers.size,
+    promptTtlMs,
+    guildMode: Boolean(config.guildId),
+    channelCleanup: config.channelCleanup,
+    stateFile: config.stateFile,
   });
   return { ok: true, config };
 }

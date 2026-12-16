@@ -66,9 +66,54 @@ export interface LastPromptEntry {
 /** Threads remembered per user; older ones are dropped. */
 export const MAX_THREADS_PER_USER = 20;
 
+/** Guild channel-per-session mappings remembered on disk; older ones are dropped. */
+export const MAX_GUILD_CHANNELS = 500;
+
+export type PersistedGuildChannelStatus = "active" | "archived" | "kept";
+
+export interface PersistedGuildChannel {
+  channelId: string;
+  channelName: string;
+  guildId: string;
+  cwd?: string | null;
+  projectName?: string | null;
+  categoryId?: string | null;
+  categoryAutoCreated?: boolean;
+  status: PersistedGuildChannelStatus;
+  updatedAt: number;
+}
+
+/** Guild subagent thread mappings remembered on disk across restarts; older ones are dropped. */
+export const MAX_GUILD_SUBAGENTS = 200;
+
+export type PersistedGuildSubagentStatus = "active" | "archived" | "fallback";
+
+export interface PersistedGuildSubagent {
+  parentSessionId: string;
+  parentChannelId: string;
+  guildId: string;
+  threadId: string | null;
+  threadName: string;
+  status: PersistedGuildSubagentStatus;
+  updatedAt: number;
+}
+
+export interface PersistedGuildAskChannel {
+  channelId: string;
+  channelName: string;
+  guildId: string;
+  updatedAt: number;
+}
+
 export interface PersistedDiscordState {
   version: number;
   users: Record<string, DiscordUserState>;
+  /** sessionId -> guild text channel metadata (dedicated server channel-per-session mode). */
+  guildChannels?: Record<string, PersistedGuildChannel>;
+  /** subagent sessionId -> nested read-only public thread metadata across bot restarts. */
+  guildSubagents?: Record<string, PersistedGuildSubagent>;
+  /** Dedicated #ask-user channel metadata across bot restarts (#1813). */
+  guildAskChannel?: PersistedGuildAskChannel;
 }
 
 export function emptyState(): PersistedDiscordState {
@@ -125,6 +170,69 @@ function coerceUser(raw: unknown): DiscordUserState | null {
     dmChannelId, dmTargets, deliveryMuted: value.deliveryMuted === true, promptOnlyTargets };
 }
 
+function coerceGuildChannel(raw: unknown, now: number): PersistedGuildChannel | null {
+  if (!raw || typeof raw !== "object") return null;
+  const value = raw as Record<string, unknown>;
+  const channelId = typeof value.channelId === "string" ? value.channelId.trim() : "";
+  const channelName = typeof value.channelName === "string" ? value.channelName.trim() : "";
+  const guildId = typeof value.guildId === "string" ? value.guildId.trim() : "";
+  if (!channelId || !guildId) return null;
+  const status: PersistedGuildChannelStatus =
+    value.status === "active" || value.status === "archived" || value.status === "kept"
+      ? value.status
+      : "active";
+  const cwd = typeof value.cwd === "string" && value.cwd.trim() ? value.cwd.trim() : null;
+  const projectName = typeof value.projectName === "string" && value.projectName.trim() ? value.projectName.trim() : null;
+  const categoryId = typeof value.categoryId === "string" && value.categoryId.trim() ? value.categoryId.trim() : null;
+  const categoryAutoCreated = value.categoryAutoCreated === true ? true : undefined;
+  const updatedAt = typeof value.updatedAt === "number" && Number.isFinite(value.updatedAt) && value.updatedAt > 0
+    ? value.updatedAt
+    : now;
+  return {
+    channelId,
+    channelName: channelName || "pi-session",
+    guildId,
+    cwd,
+    ...(projectName !== null ? { projectName } : {}),
+    ...(categoryId !== null ? { categoryId } : {}),
+    ...(categoryAutoCreated ? { categoryAutoCreated: true } : {}),
+    status,
+    updatedAt,
+  };
+}
+
+function coerceGuildSubagent(raw: unknown, now: number): PersistedGuildSubagent | null {
+  if (!raw || typeof raw !== "object") return null;
+  const value = raw as Record<string, unknown>;
+  const parentSessionId = typeof value.parentSessionId === "string" ? value.parentSessionId.trim() : "";
+  const parentChannelId = typeof value.parentChannelId === "string" ? value.parentChannelId.trim() : "";
+  const guildId = typeof value.guildId === "string" ? value.guildId.trim() : "";
+  if (!parentSessionId || !parentChannelId || !guildId) return null;
+  const threadId = typeof value.threadId === "string" && value.threadId.trim() ? value.threadId.trim() : null;
+  const threadName = typeof value.threadName === "string" && value.threadName.trim() ? value.threadName.trim() : "subagent";
+  const status: PersistedGuildSubagentStatus =
+    value.status === "active" || value.status === "archived" || value.status === "fallback"
+      ? value.status
+      : "active";
+  const updatedAt = typeof value.updatedAt === "number" && Number.isFinite(value.updatedAt) && value.updatedAt > 0
+    ? value.updatedAt
+    : now;
+  return { parentSessionId, parentChannelId, guildId, threadId, threadName, status, updatedAt };
+}
+
+function coerceGuildAskChannel(raw: unknown, now: number): PersistedGuildAskChannel | null {
+  if (!raw || typeof raw !== "object") return null;
+  const value = raw as Record<string, unknown>;
+  const channelId = typeof value.channelId === "string" ? value.channelId.trim() : "";
+  const guildId = typeof value.guildId === "string" ? value.guildId.trim() : "";
+  if (!channelId || !guildId) return null;
+  const channelName = typeof value.channelName === "string" && value.channelName.trim() ? value.channelName.trim() : "ask-user";
+  const updatedAt = typeof value.updatedAt === "number" && Number.isFinite(value.updatedAt) && value.updatedAt > 0
+    ? value.updatedAt
+    : now;
+  return { channelId, channelName, guildId, updatedAt };
+}
+
 /**
  * Read any historical shape and return a current one.
  *
@@ -141,12 +249,43 @@ export function migrateState(raw: unknown, now: number = Date.now()): PersistedD
 
   const users: Record<string, DiscordUserState> = {};
   for (const [userId, value] of Object.entries(usersSource)) {
-    if (userId === "version" || userId === "users") continue;
+    if (
+      userId === "version" ||
+      userId === "users" ||
+      userId === "guildChannels" ||
+      userId === "guildSubagents" ||
+      userId === "guildAskChannel"
+    ) {
+      continue;
+    }
     const coerced = coerceUser(value);
     if (!coerced) continue;
     users[userId] = coerced.updatedAt ? coerced : { ...coerced, updatedAt: now };
   }
-  const migrated: PersistedDiscordState = { version: STATE_VERSION, users };
+  const guildChannels: Record<string, PersistedGuildChannel> = {};
+  if (record.guildChannels && typeof record.guildChannels === "object") {
+    for (const [sessionId, value] of Object.entries(record.guildChannels as Record<string, unknown>)) {
+      if (!sessionId.trim()) continue;
+      const coerced = coerceGuildChannel(value, now);
+      if (coerced) guildChannels[sessionId] = coerced;
+    }
+  }
+  const guildSubagents: Record<string, PersistedGuildSubagent> = {};
+  if (record.guildSubagents && typeof record.guildSubagents === "object") {
+    for (const [sessionId, value] of Object.entries(record.guildSubagents as Record<string, unknown>)) {
+      if (!sessionId.trim()) continue;
+      const coerced = coerceGuildSubagent(value, now);
+      if (coerced) guildSubagents[sessionId] = coerced;
+    }
+  }
+  const guildAskChannel = coerceGuildAskChannel(record.guildAskChannel, now);
+  const migrated: PersistedDiscordState = {
+    version: STATE_VERSION,
+    users,
+    ...(Object.keys(guildChannels).length > 0 ? { guildChannels } : {}),
+    ...(Object.keys(guildSubagents).length > 0 ? { guildSubagents } : {}),
+    ...(guildAskChannel ? { guildAskChannel } : {}),
+  };
   if (record.version !== STATE_VERSION) {
     log.info("migrated discord state", { from: record.version ?? 1, to: STATE_VERSION, users: Object.keys(users).length });
   }
@@ -157,10 +296,12 @@ export function migrateState(raw: unknown, now: number = Date.now()): PersistedD
 export function pruneState(
   state: PersistedDiscordState,
   now: number = Date.now(),
-  options: { staleMs?: number; maxUsers?: number } = {},
+  options: { staleMs?: number; maxUsers?: number; maxGuildChannels?: number; maxGuildSubagents?: number } = {},
 ): PersistedDiscordState {
   const staleMs = options.staleMs ?? STALE_USER_MS;
   const maxUsers = options.maxUsers ?? MAX_STATE_USERS;
+  const maxGuildChannels = options.maxGuildChannels ?? MAX_GUILD_CHANNELS;
+  const maxGuildSubagents = options.maxGuildSubagents ?? MAX_GUILD_SUBAGENTS;
   const entries = Object.entries(state.users)
     .filter(([, user]) => now - (user.updatedAt || 0) <= staleMs)
     .sort((a, b) => (b[1].updatedAt || 0) - (a[1].updatedAt || 0))
@@ -168,7 +309,25 @@ export function pruneState(
   const pruned = Object.fromEntries(entries);
   const removed = Object.keys(state.users).length - entries.length;
   if (removed > 0) log.debug("pruned discord users", { removed, kept: entries.length });
-  return { version: STATE_VERSION, users: pruned };
+
+  const guildEntries = Object.entries(state.guildChannels ?? {})
+    .filter(([, ch]) => now - (ch.updatedAt || 0) <= staleMs)
+    .sort((a, b) => (b[1].updatedAt || 0) - (a[1].updatedAt || 0))
+    .slice(0, maxGuildChannels);
+  const subagentEntries = Object.entries(state.guildSubagents ?? {})
+    .filter(([, sub]) => now - (sub.updatedAt || 0) <= staleMs)
+    .sort((a, b) => (b[1].updatedAt || 0) - (a[1].updatedAt || 0))
+    .slice(0, maxGuildSubagents);
+  const askChannel = state.guildAskChannel && now - (state.guildAskChannel.updatedAt || 0) <= staleMs
+    ? state.guildAskChannel
+    : undefined;
+  return {
+    version: STATE_VERSION,
+    users: pruned,
+    ...(guildEntries.length > 0 ? { guildChannels: Object.fromEntries(guildEntries) } : {}),
+    ...(subagentEntries.length > 0 ? { guildSubagents: Object.fromEntries(subagentEntries) } : {}),
+    ...(askChannel ? { guildAskChannel: askChannel } : {}),
+  };
 }
 
 /** Read + migrate + prune. Missing/corrupt file is an empty state, never a throw. */

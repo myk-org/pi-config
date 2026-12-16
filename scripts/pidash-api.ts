@@ -1,7 +1,7 @@
 /**
  * Read-only HTTP JSON API surface for PiDash (`/api/*`).
  *
- * Exposes 15 authoritative read-only endpoints (plus preserved `/api/podman-build-status`)
+ * Exposes 16 authoritative read-only endpoints (plus preserved `/api/podman-build-status`)
  * for external scripts, status bars, and dashboards without requiring them to scrape
  * internal `.pi/` files:
  *   1.  GET /api/peers?project=<slug|*>&format=array
@@ -19,6 +19,7 @@
  *   13. GET /api/version
  *   14. GET /api/status?cwd=<repo>&project=<slug|*>
  *   15. GET /api/usage?period=all|today|7d|30d&from=YYYY-MM-DD&to=YYYY-MM-DD
+ *   16. GET /api/discord
  *   +   GET /api/podman-build-status
  *
  * Security & runtime invariants:
@@ -111,6 +112,13 @@ import {
   type ActiveAsyncAgentInfo,
   type PiClient,
 } from "./pidash-session-state.ts";
+import { parseEnvFile, resolveDiscordConfig, type DiscordChannelCleanup } from "../extensions/pidash/discord-config.ts";
+import type {
+  DiscordGuildStatusSnapshot,
+  DiscordMappedSessionView,
+  DiscordMappedSubagentView,
+} from "../extensions/pidash/discord-guild-channels.ts";
+import { readState } from "../extensions/shared/chat/chat-state.ts";
 
 const log = createLogger("pidash-api");
 
@@ -139,6 +147,7 @@ export const PIDASH_API_ROUTES: ReadonlySet<string> = new Set([
   "/api/version",
   "/api/status",
   "/api/usage",
+  "/api/discord",
   "/api/podman-build-status",
 ]);
 
@@ -150,6 +159,7 @@ export interface PidashApiDeps {
   getAsyncAgents: () => Iterable<ActiveAsyncAgentInfo>;
   getSyncAgents?: () => Iterable<ActiveAsyncAgentInfo>;
   getStartupError?: () => string | null;
+  getDiscordStatus?: () => DiscordGuildStatusSnapshot | null;
   defaultCwd?: string;
   comsDir?: string;
   homeDir?: string;
@@ -356,6 +366,175 @@ function withReadOnlySqlite<T>(dbPath: string, fn: (db: DatabaseSync) => T): T |
 function isMissingSqliteTableError(err: unknown): boolean {
   const msg = String((err as any)?.message ?? err ?? "");
   return /no such table/i.test(msg);
+}
+
+function sanitizeDiscordSnapshot(raw: DiscordGuildStatusSnapshot): DiscordGuildStatusSnapshot {
+  const mode = raw.mode === "guild" || raw.mode === "dm" ? raw.mode : "disabled";
+  const cleanupMode: DiscordChannelCleanup =
+    raw.cleanupMode === "archive" || raw.cleanupMode === "delete" || raw.cleanupMode === "keep"
+      ? raw.cleanupMode
+      : "delete";
+  const mappedSessions: DiscordMappedSessionView[] = Array.isArray(raw.mappedSessions)
+    ? raw.mappedSessions
+        .filter((entry) => entry && typeof entry.sessionId === "string" && typeof entry.channelId === "string")
+        .map((entry) => ({
+          sessionId: String(entry.sessionId),
+          channelId: String(entry.channelId),
+          channelName: typeof entry.channelName === "string" ? entry.channelName : "pi-session",
+          projectName:
+            typeof entry.projectName === "string" && entry.projectName.trim() ? entry.projectName.trim() : null,
+          categoryId:
+            typeof entry.categoryId === "string" && entry.categoryId.trim() ? entry.categoryId.trim() : null,
+          status:
+            entry.status === "active" || entry.status === "archived" || entry.status === "kept"
+              ? entry.status
+              : "active",
+        }))
+    : [];
+  const mappedSubagents: DiscordMappedSubagentView[] = Array.isArray(raw.mappedSubagents)
+    ? raw.mappedSubagents
+        .filter(
+          (entry) =>
+            entry &&
+            typeof entry.sessionId === "string" &&
+            typeof entry.parentSessionId === "string" &&
+            typeof entry.parentChannelId === "string",
+        )
+        .map((entry) => ({
+          sessionId: String(entry.sessionId),
+          parentSessionId: String(entry.parentSessionId),
+          parentChannelId: String(entry.parentChannelId),
+          threadId: typeof entry.threadId === "string" && entry.threadId.trim() ? entry.threadId.trim() : null,
+          threadName: typeof entry.threadName === "string" ? entry.threadName : "subagent",
+          status:
+            entry.status === "active" || entry.status === "archived" || entry.status === "fallback"
+              ? entry.status
+              : "active",
+        }))
+    : [];
+  return {
+    enabled: Boolean(raw.enabled),
+    mode,
+    guildId: typeof raw.guildId === "string" && raw.guildId.trim() ? raw.guildId.trim() : null,
+    activeCategoryId:
+      typeof raw.activeCategoryId === "string" && raw.activeCategoryId.trim() ? raw.activeCategoryId.trim() : null,
+    archiveCategoryId:
+      typeof raw.archiveCategoryId === "string" && raw.archiveCategoryId.trim() ? raw.archiveCategoryId.trim() : null,
+    askChannelId:
+      typeof raw.askChannelId === "string" && raw.askChannelId.trim() ? raw.askChannelId.trim() : null,
+    askChannelName:
+      typeof raw.askChannelName === "string" && raw.askChannelName.trim() ? raw.askChannelName.trim() : null,
+    cleanupMode,
+    mappedSessions,
+    mappedSubagents,
+  };
+}
+
+/**
+ * Collect sanitized read-only Discord bot mode & guild channel-mapping state.
+ * Never exposes tokens, allowlists, or prompt/message content.
+ * Redacts guild/category/channel/session identifiers for non-loopback remote callers.
+ */
+export function collectDiscord(
+  deps: PidashApiDeps,
+  opts: { remoteCaller?: boolean } = {},
+): DiscordGuildStatusSnapshot {
+  const redactIfRemote = (snapshot: DiscordGuildStatusSnapshot): DiscordGuildStatusSnapshot => {
+    if (!opts.remoteCaller) return snapshot;
+    return {
+      enabled: snapshot.enabled,
+      mode: snapshot.mode,
+      guildId: null,
+      activeCategoryId: null,
+      archiveCategoryId: null,
+      askChannelId: null,
+      askChannelName: null,
+      cleanupMode: snapshot.cleanupMode,
+      mappedSessions: [],
+      mappedSubagents: [],
+    };
+  };
+
+  const live = deps.getDiscordStatus?.();
+  if (live) return redactIfRemote(sanitizeDiscordSnapshot(live));
+
+  const env = deps.env ?? process.env;
+  const home = deps.homeDir ?? env.HOME ?? os.homedir();
+  const envFile = env.PIDASH_DISCORD_ENV_FILE || path.join(home, ".pi", "discord.env");
+  let fileEnv: Record<string, string> = {};
+  try {
+    if (fs.existsSync(envFile)) {
+      fileEnv = parseEnvFile(fs.readFileSync(envFile, "utf8"));
+    }
+  } catch {
+    fileEnv = {};
+  }
+  const mergedEnv: Record<string, string | undefined> = {
+    ...fileEnv,
+    ...Object.fromEntries(Object.entries(env).filter(([, v]) => v !== undefined)),
+  };
+  const resolved = resolveDiscordConfig(mergedEnv, home);
+  if (!resolved.ok) {
+    return {
+      enabled: false,
+      mode: "disabled",
+      guildId: null,
+      activeCategoryId: null,
+      archiveCategoryId: null,
+      askChannelId: null,
+      askChannelName: null,
+      cleanupMode: "delete",
+      mappedSessions: [],
+      mappedSubagents: [],
+    };
+  }
+  const { config } = resolved;
+  if (!config.guildId) {
+    return {
+      enabled: true,
+      mode: "dm",
+      guildId: null,
+      activeCategoryId: null,
+      archiveCategoryId: null,
+      askChannelId: null,
+      askChannelName: null,
+      cleanupMode: config.channelCleanup,
+      mappedSessions: [],
+      mappedSubagents: [],
+    };
+  }
+  const persisted = readState(config.stateFile, (deps.now ?? Date.now)());
+  const mappedSessions: DiscordMappedSessionView[] = Object.entries(persisted.guildChannels ?? {})
+    .filter(([, entry]) => entry.guildId === config.guildId)
+    .map(([sessionId, entry]) => ({
+      sessionId,
+      channelId: entry.channelId,
+      channelName: entry.channelName,
+      projectName: entry.projectName ?? null,
+      categoryId: entry.categoryId ?? null,
+      status: entry.status,
+    }))
+    .sort((a, b) =>
+      (a.projectName ?? "").localeCompare(b.projectName ?? "") ||
+      a.channelName.localeCompare(b.channelName) ||
+      a.sessionId.localeCompare(b.sessionId),
+    );
+  const persistedAsk = persisted.guildAskChannel && persisted.guildAskChannel.guildId === config.guildId
+    ? persisted.guildAskChannel
+    : null;
+
+  return redactIfRemote({
+    enabled: true,
+    mode: "guild",
+    guildId: config.guildId,
+    activeCategoryId: config.categoryId,
+    archiveCategoryId: config.archiveCategoryId,
+    askChannelId: persistedAsk?.channelId ?? config.askChannelId,
+    askChannelName: persistedAsk?.channelName ?? null,
+    cleanupMode: config.channelCleanup,
+    mappedSessions,
+    mappedSubagents: [],
+  });
 }
 
 // ── Domain collectors ───────────────────────────────────────────────
@@ -3055,6 +3234,11 @@ export function createPidashApiRouter(deps: PidashApiDeps) {
 
       const remoteCaller = !isLoopbackAddress(remoteAddress);
 
+      if (pathname === "/api/discord") {
+        sendJson(res, 200, collectDiscord(deps, { remoteCaller }));
+        return;
+      }
+
       if (pathname === "/api/agents") {
         const cwdCheck = resolveRequestedCwd(url, deps);
         if (!cwdCheck.ok) {
@@ -3225,6 +3409,7 @@ export function createPidashApiRouter(deps: PidashApiDeps) {
             trail,
             skills,
             daemons,
+            discord: collectDiscord(deps, { remoteCaller }),
             security,
             version,
           });

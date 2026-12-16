@@ -273,6 +273,45 @@ describe("discord event rendering", () => {
     assert.match((action as any).text, /cargo test/);
   });
 
+  it("deduplicates tool_call followed by tool_execution_start with the same toolCallId", () => {
+    const state = initialRenderState();
+    const pre = renderEvent({ type: "tool_call", toolCallId: "tc-1", toolName: "bash", input: { command: "git status" } }, state);
+    const exec = renderEvent({ type: "tool_execution_start", toolCallId: "tc-1", toolName: "bash", args: { command: "rtk git status" } }, state);
+    assert.equal(pre.kind, "tool");
+    assert.match((pre as any).text, /git status/);
+    assert.equal(exec.kind, "none");
+  });
+
+  it("emits a blocked tool_call even when tool_execution_start never arrives", () => {
+    const state = initialRenderState();
+    const blocked = renderEvent({ type: "tool_call", toolCallId: "tc-blocked", toolName: "bash", input: { command: "sudo rm" } }, state);
+    assert.equal(blocked.kind, "tool");
+    assert.match((blocked as any).text, /sudo rm/);
+  });
+
+  it("deduplicates an ID-less tool_call followed by tool_execution_start for the same tool", () => {
+    const state = initialRenderState();
+    const first = renderEvent({ type: "tool_call", toolName: "read", input: { path: "a.ts" } }, state);
+    const second = renderEvent({ type: "tool_execution_start", toolName: "read", args: { path: "a.ts" } }, state);
+    assert.equal(first.kind, "tool");
+    assert.equal(second.kind, "none");
+  });
+
+  it("deduplicates repeated tool_execution_start events with the same toolCallId within a turn", () => {
+    const state = initialRenderState();
+    const first = renderEvent({ type: "tool_execution_start", toolCallId: "tc-dup", toolName: "read", args: { path: "a.ts" } }, state);
+    const second = renderEvent({ type: "tool_execution_start", toolCallId: "tc-dup", toolName: "read", args: { path: "a.ts" } }, state);
+    assert.equal(first.kind, "tool");
+    assert.equal(second.kind, "none");
+  });
+
+  it("resets seen tool call IDs when agent_end clears turn state", () => {
+    const state = initialRenderState();
+    assert.equal(renderEvent({ type: "tool_execution_start", toolCallId: "tc-1", toolName: "read", args: { path: "a.ts" } }, state).kind, "tool");
+    assert.equal(renderEvent({ type: "agent_end" }, state).kind, "agent-end");
+    assert.equal(renderEvent({ type: "tool_execution_start", toolCallId: "tc-1", toolName: "read", args: { path: "a.ts" } }, state).kind, "tool");
+  });
+
   it("ignores tool events without a name", () => {
     assert.equal(toolLine({}), null);
   });
@@ -583,5 +622,105 @@ describe("modal answers are literal (Qodo PR #1135)", () => {
     const { bridge, state } = bridgeHarness();
     assert.equal(bridge.askUser("s1", { id: "q1", method: "select", options: ["A"], title: "Ask", freeText: true }, state)?.freeText, true);
     assert.equal(bridge.askUser("s1", { id: "q2", method: "select", options: ["Approve", "Deny"], title: "Approval" }, state)?.freeText, undefined);
+  });
+
+  it("routes tool lines through adapter.sendToolLine instead of adapter.sendText", async () => {
+    const sentChannel: string[] = [];
+    const sentTools: Array<{ sessionId: string; text: string }> = [];
+    const state = initialChatRuntime("s1", { channelId: "c1" });
+    const bridge = createChatBridge({
+      adapter: {
+        platform: "discord",
+        capabilities: { ...DEFAULT_CAPABILITIES, supportsEdit: false },
+        log: createLogger("discord-bridge-test"),
+        async sendText(_target, text) { sentChannel.push(text); return "m1"; },
+        async editText() { return true; },
+        async sendToolLine(_target, sessionId, text) { sentTools.push({ sessionId, text }); },
+      },
+      sendToSession: () => true,
+      users: () => [["u1", state]],
+    });
+
+    bridge.onPiEvent("s1", { type: "tool_execution_start", toolCallId: "tc-1", toolName: "read", args: { path: "README.md" } });
+    bridge.onPiEvent("s1", { type: "message_update", assistantMessageEvent: { type: "text_delta", delta: "Done." } });
+    bridge.onPiEvent("s1", { type: "message_end", message: { role: "assistant" } });
+    await new Promise((resolve) => setImmediate(resolve));
+
+    assert.equal(sentTools.length, 1);
+    assert.equal(sentTools[0]?.sessionId, "s1");
+    assert.match(sentTools[0]?.text ?? "", /read/);
+    assert.deepEqual(sentChannel, ["**PI:** Done."]);
+  });
+
+  it("notifies adapter.onUserMessageSent after posting a non-echo user message", async () => {
+    const anchors: Array<{ sessionId: string; messageId: string; text: string }> = [];
+    const state = initialChatRuntime("s1", { channelId: "c1" });
+    const bridge = createChatBridge({
+      adapter: {
+        platform: "discord",
+        capabilities: DEFAULT_CAPABILITIES,
+        log: createLogger("discord-bridge-test"),
+        async sendText() { return "msg-user-1"; },
+        async editText() { return true; },
+        onUserMessageSent(_target, sessionId, messageId, text) {
+          anchors.push({ sessionId, messageId, text });
+        },
+      },
+      sendToSession: () => true,
+      users: () => [["u1", state]],
+    });
+
+    bridge.onPiEvent("s1", { type: "message_start", message: { role: "user", content: "inspect tests" } });
+    await new Promise((resolve) => setImmediate(resolve));
+
+    assert.deepEqual(anchors, [{ sessionId: "s1", messageId: "msg-user-1", text: "inspect tests" }]);
+  });
+
+  it("notifies adapter.onTurnEnd when agent_end arrives", async () => {
+    const ended: string[] = [];
+    const state = initialChatRuntime("s1", { channelId: "c1" });
+    const bridge = createChatBridge({
+      adapter: {
+        platform: "discord",
+        capabilities: DEFAULT_CAPABILITIES,
+        log: createLogger("discord-bridge-test"),
+        async sendText() { return "m1"; },
+        async editText() { return true; },
+        onTurnEnd(_target, sessionId) { ended.push(sessionId); },
+      },
+      sendToSession: () => true,
+      users: () => [["u1", state]],
+    });
+
+    bridge.onPiEvent("s1", { type: "agent_end" });
+    await new Promise((resolve) => setImmediate(resolve));
+
+    assert.deepEqual(ended, ["s1"]);
+  });
+
+  it("ignores trailing agent_settled after agent_end so turnId advances once", async () => {
+    const ended: Array<{ sessionId: string; turnId?: number }> = [];
+    const state = initialChatRuntime("s1", { channelId: "c1" });
+    const bridge = createChatBridge({
+      adapter: {
+        platform: "discord",
+        capabilities: DEFAULT_CAPABILITIES,
+        log: createLogger("discord-bridge-test"),
+        async sendText() { return "m1"; },
+        async editText() { return true; },
+        onTurnEnd(_target, sessionId, turnId) { ended.push({ sessionId, turnId }); },
+      },
+      sendToSession: () => true,
+      users: () => [["u1", state]],
+    });
+
+    bridge.onPiEvent("s1", { type: "agent_start" });
+    bridge.onPiEvent("s1", { type: "agent_end" });
+    const nextTurnId = bridge.expectEcho(state, "s1", "second turn");
+    bridge.onPiEvent("s1", { type: "agent_settled" });
+    await new Promise((resolve) => setImmediate(resolve));
+
+    assert.equal(nextTurnId, 1);
+    assert.deepEqual(ended, [{ sessionId: "s1", turnId: 0 }]);
   });
 });

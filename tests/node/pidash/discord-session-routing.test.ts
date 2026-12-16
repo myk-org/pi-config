@@ -49,6 +49,7 @@ function createInMemoryPort(opts: {
   openDm?: (userId: string) => Promise<string | null>;
   hasSendPermissions?: (channel: any) => boolean;
   sendCommand?: (sessionId: string, payload: Record<string, unknown>) => boolean;
+  portOverrides?: Partial<DiscordRoutingPort>;
   now?: number;
 } = {}): InMemoryHarness {
   let clock = opts.now ?? 1_000_000;
@@ -127,6 +128,7 @@ function createInMemoryPort(opts: {
     maxThreads: opts.maxThreads,
     log,
     now: () => clock,
+    ...(opts.portOverrides ?? {}),
   };
 
   return {
@@ -677,5 +679,142 @@ describe("unified session RPC (requestSessionEvent)", () => {
 
     assert.deepEqual(res, { ok: false, reason: "disconnected" });
     assert.equal(hooks.length, 0);
+  });
+});
+
+describe("guild channel-per-session direct routing", () => {
+  it("resolves bound guild session channel directly in message gate and interaction route without /watch", () => {
+    const harness = createInMemoryPort({
+      liveSessions: [{ sessionId: "s-guild", cwd: "/repo/guild" }],
+      portOverrides: {
+        resolveGuildChannelSession: (guildId, channelId) =>
+          guildId === "g-pinned" && channelId === "ch-guild-1" ? "s-guild" : null,
+      },
+    });
+    const router = createDiscordSessionRouter(harness.port);
+
+    const gate = router.resolveMessageGate({ userId: "u1", channelId: "ch-guild-1", guildId: "g-pinned" });
+    assert.equal(gate.allowed, true);
+    if (!gate.allowed) return;
+    assert.equal(gate.guildChannelSessionId, "s-guild");
+
+    const inbound = router.resolveMessageSession({
+      state: gate.state,
+      userId: "u1",
+      channelId: "ch-guild-1",
+      guildId: "g-pinned",
+      threadSessionId: gate.threadSessionId,
+      guildChannelSessionId: gate.guildChannelSessionId,
+    });
+    assert.equal(inbound.source, "guild-channel");
+    assert.equal(inbound.sessionId, "s-guild");
+
+    const slash = router.resolveInteractionRoute({
+      kind: "chat-input-command",
+      handler: "slash-command",
+      fallbackHandler: "slash-command:status",
+      commandName: "status",
+      channelId: "ch-guild-1",
+      guildId: "g-pinned",
+      userId: "u1",
+      disconnectedReply: "disconnected",
+    });
+    assert.equal(slash.ok, true);
+    if (slash.ok) assert.equal(slash.sessionId, "s-guild");
+  });
+
+  it("handles stop/retry/delete reactions in bound guild channels for allowed users and rejects unauthorized users", async () => {
+    const harness = createInMemoryPort({
+      liveSessions: [{ sessionId: "s-guild", cwd: "/repo/guild" }],
+      allowedUsers: ["u1"],
+      portOverrides: {
+        resolveGuildChannelSession: (guildId, channelId) =>
+          guildId === "g-pinned" && channelId === "ch-guild-1" ? "s-guild" : null,
+        getGuildLastPrompt: (sid) =>
+          sid === "s-guild" ? { text: "retry me", hadImages: false, truncated: false } : null,
+      },
+    });
+    const router = createDiscordSessionRouter(harness.port);
+
+    const denied = await router.handleReaction({
+      userId: "intruder",
+      channelId: "ch-guild-1",
+      guildId: "g-pinned",
+      emoji: "⏹",
+      deleteMessage: async () => {},
+      expectEcho: () => {},
+    });
+    assert.equal(denied.status, "unauthorized");
+
+    const stopRes = await router.handleReaction({
+      userId: "u1",
+      channelId: "ch-guild-1",
+      guildId: "g-pinned",
+      emoji: "⏹",
+      deleteMessage: async () => {},
+      expectEcho: () => {},
+    });
+    assert.equal(stopRes.status, "executed");
+    assert.equal(harness.commands[0]?.payload.command, "abort");
+
+    const echoed: string[] = [];
+    const retryRes = await router.handleReaction({
+      userId: "u1",
+      channelId: "ch-guild-1",
+      guildId: "g-pinned",
+      emoji: "🔁",
+      deleteMessage: async () => {},
+      expectEcho: () => {},
+      expectGuildEcho: (_sid, text) => echoed.push(text),
+    });
+    assert.equal(retryRes.status, "executed");
+    assert.deepEqual(echoed, ["retry me"]);
+    assert.equal(harness.prompts[0]?.payload.text, "retry me");
+  });
+
+  it("prefers the guild channel's latest prompt over a user's older personal prompt on 🔁 retry", async () => {
+    const harness = createInMemoryPort({
+      liveSessions: [{ sessionId: "s-guild", cwd: "/repo/guild" }],
+      allowedUsers: ["u1"],
+      portOverrides: {
+        resolveGuildChannelSession: (guildId, channelId) =>
+          guildId === "g-pinned" && channelId === "ch-guild-1" ? "s-guild" : null,
+        getGuildLastPrompt: (sid) =>
+          sid === "s-guild" ? { text: "latest guild prompt", hadImages: false, truncated: false } : null,
+      },
+    });
+    const router = createDiscordSessionRouter(harness.port);
+    const state = router.userState("u1");
+    state.lastPrompts = { "s-guild": { text: "older dm prompt", hadImages: false, truncated: false } };
+
+    const res = await router.handleReaction({
+      userId: "u1",
+      channelId: "ch-guild-1",
+      guildId: "g-pinned",
+      emoji: "🔁",
+      deleteMessage: async () => {},
+      expectEcho: () => {},
+      expectGuildEcho: () => {},
+    });
+
+    assert.equal(res.status, "executed");
+    assert.equal(harness.prompts[0]?.payload.text, "latest guild prompt");
+  });
+
+  it("persists and restores guildChannels atomically through router state", () => {
+    const harness = createInMemoryPort();
+    const router = createDiscordSessionRouter(harness.port);
+    router.setPersistedGuildChannels({
+      "s1": {
+        channelId: "ch-1",
+        channelName: "pi-config",
+        guildId: "g-pinned",
+        cwd: "/repo/pi-config",
+        status: "active",
+        updatedAt: 1000,
+      },
+    });
+    assert.equal(router.getPersistedGuildChannels()["s1"]?.channelId, "ch-1");
+    assert.equal(harness.persistedWrites.at(-1)?.guildChannels?.["s1"]?.channelName, "pi-config");
   });
 });

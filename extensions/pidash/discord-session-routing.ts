@@ -25,7 +25,11 @@ import {
   MAX_LAST_PROMPTS,
   MAX_THREADS_PER_USER,
   type DiscordUserState,
+  type LastPromptEntry,
   type PersistedDiscordState,
+  type PersistedGuildAskChannel,
+  type PersistedGuildChannel,
+  type PersistedGuildSubagent,
 } from "../shared/chat/chat-state.ts";
 
 const defaultLog = createLogger("pidash-discord-routing");
@@ -395,7 +399,7 @@ export function promptHeader(args: {
   return question.includes("\n") ? `${who}\n${question}` : `${who} — ${question}`;
 }
 
-export type InboundSource = "thread" | "watch" | "target" | "active" | "none";
+export type InboundSource = "guild-channel" | "thread" | "watch" | "target" | "active" | "none";
 
 export interface InboundSession {
   sessionId: string | null;
@@ -410,17 +414,21 @@ export interface InboundSession {
 
 export function resolveInboundSession(input: {
   channelId: string;
+  guildChannelSessionId?: string | null;
   threadSessionId?: string | null;
   watchedSessionId?: string | null;
   targets?: Record<string, { channelId: string; threadId?: string | null }> | null;
   isLive: (sessionId: string) => boolean;
 }): InboundSession {
   const { channelId, isLive } = input;
+  const guildChannel = (input.guildChannelSessionId ?? "").trim();
   const thread = (input.threadSessionId ?? "").trim();
   const watched = (input.watchedSessionId ?? "").trim();
   const deadWatch = Boolean(watched) && !isLive(watched);
   const dead = deadWatch ? { deadWatch } : {};
 
+  // A dedicated guild session channel IS its session: identity, not liveness, decides.
+  if (guildChannel) return { sessionId: guildChannel, source: "guild-channel", ...dead };
   // A thread IS its session: identity, not liveness, decides.
   if (thread) return { sessionId: thread, source: "thread", ...dead };
   if (watched && isLive(watched)) return { sessionId: watched, source: "watch", ...dead };
@@ -709,6 +717,19 @@ export interface DiscordRoutingPort {
   writePersistedState(state: PersistedDiscordState): void;
   /** Authorization predicate (allowAll or allowlist membership). */
   isUserAllowed(userId: string): boolean;
+  /** Resolve a dedicated guild session channel to its bound sessionId (strictly pinned to DISCORD_GUILD_ID). */
+  resolveGuildChannelSession?(guildId: string | null | undefined, channelId: string): string | null;
+  /** Whether the dedicated guild channel for `sessionId` currently has a pending prompt. */
+  hasGuildPendingPrompt?(sessionId: string): boolean;
+  /** Look up the last prompt sent in the dedicated guild channel for `sessionId` (for 🔁 retry). */
+  getGuildLastPrompt?(sessionId: string): LastPromptEntry | null;
+  /** Deliver an interactive UI prompt to the dedicated guild channel (returns its channelId when delivered). */
+  deliverGuildUiRequest?(
+    sessionId: string,
+    titledEvent: any,
+    bridge: Pick<ChatBridge, "onUiEvent" | "askUser">,
+    isEnded: () => boolean,
+  ): Promise<string | null> | string | null;
   /** Maximum remembered threads per user (defaults to `MAX_THREADS_PER_USER`). */
   maxThreads?: number;
   /** Logger (defaults to `createLogger("pidash-discord-routing")`). */
@@ -733,7 +754,7 @@ export type InteractionRouteResult =
   | { ok: false; reason: string; reply: string; inbound: InboundSession };
 
 export type MessageGateResult =
-  | { allowed: true; state: DiscordRuntimeUserState; threadSessionId: string | null }
+  | { allowed: true; state: DiscordRuntimeUserState; threadSessionId: string | null; guildChannelSessionId?: string | null }
   | { allowed: false; reason: "thread-owned-by-other" | "channel-not-owned" };
 
 export type ChannelAskersResult =
@@ -759,10 +780,12 @@ export interface WatchSwitchResult {
 export interface ReactionRouteInput {
   userId: string;
   channelId: string;
+  guildId?: string | null;
   emoji: string;
   messageId?: string;
   deleteMessage: () => Promise<void>;
   expectEcho: (state: DiscordRuntimeUserState, sessionId: string, text: string) => void;
+  expectGuildEcho?: (sessionId: string, text: string) => void;
 }
 
 export interface ReactionRouteResult {
@@ -774,6 +797,12 @@ export interface DiscordSessionRouter {
   readonly runtime: Map<string, DiscordRuntimeUserState>;
   userState(userId: string): DiscordRuntimeUserState;
   persist(): void;
+  getPersistedGuildChannels(): Record<string, PersistedGuildChannel>;
+  setPersistedGuildChannels(channels: Record<string, PersistedGuildChannel>): void;
+  getPersistedGuildSubagents(): Record<string, PersistedGuildSubagent>;
+  setPersistedGuildSubagents(subagents: Record<string, PersistedGuildSubagent>): void;
+  getPersistedGuildAskChannel(): PersistedGuildAskChannel | null;
+  setPersistedGuildAskChannel(askChannel: PersistedGuildAskChannel | null): void;
   userForThread(threadId: string): [string, DiscordRuntimeUserState] | null;
   firstSighting(key: string): boolean;
   sessionName(sessionId: string | null): string;
@@ -810,6 +839,7 @@ export interface DiscordSessionRouter {
     channelId: string;
     guildId?: string | null;
     threadSessionId: string | null;
+    guildChannelSessionId?: string | null;
   }): InboundSession;
   resolveChannelAskers(input: {
     state: DiscordRuntimeUserState;
@@ -925,6 +955,45 @@ export function createDiscordSessionRouter(port: DiscordRoutingPort): DiscordSes
       };
     }
     port.writePersistedState(persisted);
+  }
+
+  function getPersistedGuildChannels(): Record<string, PersistedGuildChannel> {
+    return { ...(persisted.guildChannels ?? {}) };
+  }
+
+  function setPersistedGuildChannels(channels: Record<string, PersistedGuildChannel>): void {
+    if (Object.keys(channels).length > 0) {
+      persisted.guildChannels = { ...channels };
+    } else {
+      delete persisted.guildChannels;
+    }
+    persist();
+  }
+
+  function getPersistedGuildSubagents(): Record<string, PersistedGuildSubagent> {
+    return { ...(persisted.guildSubagents ?? {}) };
+  }
+
+  function setPersistedGuildSubagents(subagents: Record<string, PersistedGuildSubagent>): void {
+    if (Object.keys(subagents).length > 0) {
+      persisted.guildSubagents = { ...subagents };
+    } else {
+      delete persisted.guildSubagents;
+    }
+    persist();
+  }
+
+  function getPersistedGuildAskChannel(): PersistedGuildAskChannel | null {
+    return persisted.guildAskChannel ? { ...persisted.guildAskChannel } : null;
+  }
+
+  function setPersistedGuildAskChannel(askChannel: PersistedGuildAskChannel | null): void {
+    if (askChannel) {
+      persisted.guildAskChannel = { ...askChannel };
+    } else {
+      delete persisted.guildAskChannel;
+    }
+    persist();
   }
 
   // Hydrate persisted watches on startup and drop users removed from the allowlist.
@@ -1123,9 +1192,15 @@ export function createDiscordSessionRouter(port: DiscordRoutingPort): DiscordSes
   function resolveInteractionRoute(input: InteractionRouteInput): InteractionRouteResult {
     const state = userState(input.userId);
     const channelId = String(input.channelId ?? "");
-    const threadSessionId = Object.entries(state.threads ?? {}).find(([, tid]) => tid === channelId)?.[0] ?? null;
+    const guildChannelSessionId = input.guildId
+      ? (port.resolveGuildChannelSession?.(input.guildId, channelId) ?? null)
+      : null;
+    const threadSessionId = guildChannelSessionId
+      ? null
+      : (Object.entries(state.threads ?? {}).find(([, tid]) => tid === channelId)?.[0] ?? null);
     const inbound = routeToActiveSession(resolveInboundSession({
       channelId,
+      guildChannelSessionId,
       threadSessionId,
       watchedSessionId: state.watchedSessionId ?? null,
       targets: state.targets ?? {},
@@ -1204,41 +1279,45 @@ export function createDiscordSessionRouter(port: DiscordRoutingPort): DiscordSes
   }): MessageGateResult {
     const { userId, channelId, guildId } = input;
     let threadSessionId: string | null = null;
+    let guildChannelSessionId: string | null = null;
     if (guildId) {
-      const existingState = runtime.get(userId);
-      const actorBucket = hasBotState(existingState) ? userId : "";
-      const byThread = userForThread(channelId);
-      if (byThread && byThread[0] !== userId) {
-        logInboundDrop({
-          reason: "thread-owned-by-other",
-          channelId,
-          guildId,
-          watchedSessionId: existingState?.watchedSessionId ?? null,
-          watchLive: Boolean(existingState?.watchedSessionId && port.isSessionLive(existingState.watchedSessionId)),
-          targets: existingState?.targets,
-          ownsTarget: false,
-          userId,
-        }, "info", undefined, `${channelId}:thread-owned-by-other:${actorBucket}`);
-        return { allowed: false, reason: "thread-owned-by-other" };
+      guildChannelSessionId = port.resolveGuildChannelSession?.(guildId, channelId) ?? null;
+      if (!guildChannelSessionId) {
+        const existingState = runtime.get(userId);
+        const actorBucket = hasBotState(existingState) ? userId : "";
+        const byThread = userForThread(channelId);
+        if (byThread && byThread[0] !== userId) {
+          logInboundDrop({
+            reason: "thread-owned-by-other",
+            channelId,
+            guildId,
+            watchedSessionId: existingState?.watchedSessionId ?? null,
+            watchLive: Boolean(existingState?.watchedSessionId && port.isSessionLive(existingState.watchedSessionId)),
+            targets: existingState?.targets,
+            ownsTarget: false,
+            userId,
+          }, "info", undefined, `${channelId}:thread-owned-by-other:${actorBucket}`);
+          return { allowed: false, reason: "thread-owned-by-other" };
+        }
+        const ownsTarget = existingState?.target?.channelId === channelId
+          || Object.values(existingState?.targets ?? {}).some((target) => target?.channelId === channelId);
+        if (!byThread && !ownsTarget) {
+          logInboundDrop({
+            reason: "channel-not-owned",
+            channelId,
+            guildId,
+            watchedSessionId: existingState?.watchedSessionId ?? null,
+            watchLive: Boolean(existingState?.watchedSessionId && port.isSessionLive(existingState.watchedSessionId)),
+            targets: existingState?.targets,
+            ownsTarget: false,
+            userId,
+          }, "info", undefined, `${channelId}:channel-not-owned:${actorBucket}`);
+          return { allowed: false, reason: "channel-not-owned" };
+        }
+        threadSessionId = byThread
+          ? Object.entries(byThread[1].threads ?? {}).find(([, tid]) => tid === channelId)?.[0] ?? null
+          : null;
       }
-      const ownsTarget = existingState?.target?.channelId === channelId
-        || Object.values(existingState?.targets ?? {}).some((target) => target?.channelId === channelId);
-      if (!byThread && !ownsTarget) {
-        logInboundDrop({
-          reason: "channel-not-owned",
-          channelId,
-          guildId,
-          watchedSessionId: existingState?.watchedSessionId ?? null,
-          watchLive: Boolean(existingState?.watchedSessionId && port.isSessionLive(existingState.watchedSessionId)),
-          targets: existingState?.targets,
-          ownsTarget: false,
-          userId,
-        }, "info", undefined, `${channelId}:channel-not-owned:${actorBucket}`);
-        return { allowed: false, reason: "channel-not-owned" };
-      }
-      threadSessionId = byThread
-        ? Object.entries(byThread[1].threads ?? {}).find(([, tid]) => tid === channelId)?.[0] ?? null
-        : null;
     }
 
     const state = userState(userId);
@@ -1254,7 +1333,7 @@ export function createDiscordSessionRouter(port: DiscordRoutingPort): DiscordSes
         if (state.watchedSessionId) state.targets[state.watchedSessionId] = state.target;
       }
     }
-    return { allowed: true, state, threadSessionId };
+    return { allowed: true, state, threadSessionId, guildChannelSessionId };
   }
 
   function resolveMessageSession(input: {
@@ -1263,10 +1342,12 @@ export function createDiscordSessionRouter(port: DiscordRoutingPort): DiscordSes
     channelId: string;
     guildId?: string | null;
     threadSessionId: string | null;
+    guildChannelSessionId?: string | null;
   }): InboundSession {
-    const { state, userId, channelId, guildId, threadSessionId } = input;
+    const { state, userId, channelId, guildId, threadSessionId, guildChannelSessionId } = input;
     const base = resolveInboundSession({
       channelId,
+      guildChannelSessionId,
       threadSessionId,
       watchedSessionId: state.watchedSessionId ?? null,
       targets: state.targets ?? {},
@@ -1292,6 +1373,10 @@ export function createDiscordSessionRouter(port: DiscordRoutingPort): DiscordSes
     inbound: InboundSession;
   }): ChannelAskersResult {
     const { state, channelId, guildId, inbound } = input;
+    if (inbound.source === "guild-channel" && inbound.sessionId) {
+      const hasGuildPrompt = Boolean(port.hasGuildPendingPrompt?.(inbound.sessionId));
+      return { ambiguous: false, answerSession: inbound.sessionId, hasPrompt: hasGuildPrompt };
+    }
     const askersHere = guildId
       ? Object.entries(state.targets ?? {})
         .filter(([sessionId, target]) => Boolean(target)
@@ -1436,26 +1521,44 @@ export function createDiscordSessionRouter(port: DiscordRoutingPort): DiscordSes
     const cwd = sessionCwdFor(sessionId);
     const titled = { ...event, title: promptHeader({ name, cwd, title: event.title, sessionId }) };
     if (typeof event?.id === "string") endedPrompts.delete(event.id);
-    for (const [userId, state] of runtime) {
-      void (async () => {
-        const known = state.targets?.[sessionId] ?? (state.watchedSessionId === sessionId ? state.target : null);
-        const target = known ?? await ensureSessionTarget(userId, state, sessionId, name);
-        if (!target) {
-          log.error("prompt dropped: no delivery target", { userId, sessionId, method });
-          return;
+    void (async () => {
+      let guildDeliveredChannelId: string | null = null;
+      if (port.deliverGuildUiRequest) {
+        try {
+          guildDeliveredChannelId = await port.deliverGuildUiRequest(
+            sessionId,
+            titled,
+            bridge,
+            () => typeof event?.id === "string" && endedPrompts.has(event.id),
+          );
+        } catch (error) {
+          log.error("guild channel prompt delivery failed", { sessionId, method, error: String(error) });
         }
-        if (endedPrompts.has(event?.id)) {
-          log.debug("prompt skipped: ended while creating its target", { userId, sessionId });
-          return;
-        }
-        const prompt = bridge.askUser(sessionId, titled, state);
-        if (!prompt) return;
-        log.info("prompt forwarded to discord", { userId, sessionId, method, promptId: prompt.id, created: !known });
-        await nudgeWatchedChannel(userId, state, sessionId, name, target);
-      })().catch((error: unknown) => {
-        log.error("prompt delivery failed", { userId, sessionId, error: String(error) });
-      });
-    }
+      }
+      for (const [userId, state] of runtime) {
+        void (async () => {
+          const known = state.targets?.[sessionId] ?? (state.watchedSessionId === sessionId ? state.target : null);
+          if (guildDeliveredChannelId && (!known || (known.threadId || known.channelId) === guildDeliveredChannelId)) {
+            return;
+          }
+          const target = known ?? await ensureSessionTarget(userId, state, sessionId, name);
+          if (!target) {
+            log.error("prompt dropped: no delivery target", { userId, sessionId, method });
+            return;
+          }
+          if (endedPrompts.has(event?.id)) {
+            log.debug("prompt skipped: ended while creating its target", { userId, sessionId });
+            return;
+          }
+          const prompt = bridge.askUser(sessionId, titled, state);
+          if (!prompt) return;
+          log.info("prompt forwarded to discord", { userId, sessionId, method, promptId: prompt.id, created: !known });
+          await nudgeWatchedChannel(userId, state, sessionId, name, target);
+        })().catch((error: unknown) => {
+          log.error("prompt delivery failed", { userId, sessionId, error: String(error) });
+        });
+      }
+    })();
   }
 
   function disconnectUser(state: DiscordRuntimeUserState): void {
@@ -1557,10 +1660,46 @@ export function createDiscordSessionRouter(port: DiscordRoutingPort): DiscordSes
     if (!port.isUserAllowed(input.userId)) {
       return { action: null, status: "unauthorized" };
     }
-    const state = runtime.get(input.userId);
-    if (!state) return { action: null, status: "no-state" };
     const action = reactionAction(input.emoji);
     if (!action) return { action: null, status: "ignored" };
+
+    const guildSessionId = input.guildId
+      ? (port.resolveGuildChannelSession?.(input.guildId, input.channelId) ?? null)
+      : null;
+    if (guildSessionId) {
+      const state = runtime.get(input.userId);
+      if (action === "stop") {
+        const stopped = port.sendCommand(guildSessionId, { command: "abort" });
+        log.info("reaction stop (guild channel)", { userId: input.userId, sessionId: guildSessionId, stopped });
+        return { action, status: "executed" };
+      }
+      if (action === "retry") {
+        const remembered = port.getGuildLastPrompt?.(guildSessionId) ?? state?.lastPrompts?.[guildSessionId] ?? null;
+        if (!remembered || !port.isSessionLive(guildSessionId)) {
+          log.debug("reaction retry skipped (guild channel)", { userId: input.userId, sessionId: guildSessionId, hasPrompt: Boolean(remembered) });
+          return { action, status: "skipped" };
+        }
+        if (remembered.truncated) {
+          await port.sendText(input.channelId, "That prompt was too long to keep in full, so 🔁 cannot resend it exactly.");
+          log.info("reaction retry refused (guild channel)", { userId: input.userId, sessionId: guildSessionId, reason: "truncated" });
+          return { action, status: "refused" };
+        }
+        const text = remembered.hadImages
+          ? `${remembered.text}\n\n(The images from the original message are not re-sent.)`
+          : remembered.text;
+        if (input.expectGuildEcho) input.expectGuildEcho(guildSessionId, text);
+        else if (state) input.expectEcho(state, guildSessionId, text);
+        port.sendPrompt(guildSessionId, { text });
+        log.info("reaction retry (guild channel)", { userId: input.userId, sessionId: guildSessionId, chars: text.length, hadImages: remembered.hadImages });
+        return { action, status: "executed" };
+      }
+      await input.deleteMessage().catch((error: any) => log.debug("reaction delete failed", { error: String(error) }));
+      log.info("reaction delete (guild channel)", { userId: input.userId, messageId: input.messageId ?? null });
+      return { action, status: "executed" };
+    }
+
+    const state = runtime.get(input.userId);
+    if (!state) return { action: null, status: "no-state" };
 
     const sessionId = sessionForChannel(
       state.targets,
@@ -1662,6 +1801,12 @@ export function createDiscordSessionRouter(port: DiscordRoutingPort): DiscordSes
     runtime,
     userState,
     persist,
+    getPersistedGuildChannels,
+    setPersistedGuildChannels,
+    getPersistedGuildSubagents,
+    setPersistedGuildSubagents,
+    getPersistedGuildAskChannel,
+    setPersistedGuildAskChannel,
     userForThread,
     firstSighting,
     sessionName,

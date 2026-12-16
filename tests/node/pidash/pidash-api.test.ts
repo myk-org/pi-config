@@ -122,8 +122,9 @@ describe("pidash loopback /api/* surface", () => {
   });
 
   it("enforces loopback-only access, GET-only 405, Origin/Host DNS-rebinding guards, and route table", async () => {
-    assert.equal(PIDASH_API_ROUTES.size, 16);
+    assert.equal(PIDASH_API_ROUTES.size, 17);
     assert.equal(PIDASH_API_ROUTES.has("/api/usage"), true);
+    assert.equal(PIDASH_API_ROUTES.has("/api/discord"), true);
     assert.equal(PIDASH_API_ROUTES.has("/api/podman-build-status"), true);
 
     const router = createPidashApiRouter(
@@ -817,5 +818,238 @@ describe("pidash loopback /api/* surface", () => {
     const stoppedDaemons = (await invokeRouter(stoppedRouter, { urlPath: `/api/daemons?cwd=${encodeURIComponent(repoDir)}` })).response.json();
     assert.equal(stoppedDaemons.statuspage.running, false);
     assert.equal(stoppedDaemons.statuspage.autoRefresh, null);
+  });
+
+  it("reads /api/discord guild state from discord.env and discord-state.json", async () => {
+    const homeDir = path.join(tmpRoot, "discord-home");
+    const piDir = path.join(homeDir, ".pi");
+    fs.mkdirSync(piDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(piDir, "discord.env"),
+      [
+        "DISCORD_BOT_TOKEN=tok-1",
+        "DISCORD_ALLOWED_USERS=111111111111111111",
+        "DISCORD_GUILD_ID=999999999999999999",
+        "DISCORD_CATEGORY_ID=222222222222222222",
+        "DISCORD_ARCHIVE_CATEGORY_ID=333333333333333333",
+        "DISCORD_ASK_CHANNEL_ID=444444444444444444",
+        "DISCORD_CHANNEL_CLEANUP=archive",
+      ].join("\n"),
+      "utf8",
+    );
+    fs.writeFileSync(
+      path.join(piDir, "discord-state.json"),
+      JSON.stringify({
+        version: 2,
+        users: {},
+        guildAskChannel: {
+          channelId: "444444444444444444",
+          channelName: "ask-user",
+          guildId: "999999999999999999",
+          updatedAt: 1_750_000_000_000,
+        },
+        guildChannels: {
+          "10:/repo/pi-config": {
+            channelId: "ch-10",
+            channelName: "main",
+            projectName: "pi-config",
+            categoryId: "222222222222222222",
+            guildId: "999999999999999999",
+            cwd: "/repo/pi-config",
+            status: "active",
+            updatedAt: 1_750_000_000_000,
+          },
+        },
+      }),
+      "utf8",
+    );
+
+    const fallbackRouter = createPidashApiRouter(
+      makeBaseDeps(tmpRoot, { homeDir, env: { HOME: homeDir } }),
+    );
+    const { response } = await invokeRouter(fallbackRouter, { urlPath: "/api/discord" });
+    assert.equal(response.statusCode, 200);
+    assert.deepEqual(response.json(), {
+      enabled: true,
+      mode: "guild",
+      guildId: "999999999999999999",
+      activeCategoryId: "222222222222222222",
+      archiveCategoryId: "333333333333333333",
+      askChannelId: "444444444444444444",
+      askChannelName: "ask-user",
+      cleanupMode: "archive",
+      mappedSessions: [
+        {
+          sessionId: "10:/repo/pi-config",
+          channelId: "ch-10",
+          channelName: "main",
+          projectName: "pi-config",
+          categoryId: "222222222222222222",
+          status: "active",
+        },
+      ],
+      mappedSubagents: [],
+    });
+  });
+
+  it("never exposes bot token, allowlist IDs, or private prompt text on /api/discord", async () => {
+    const homeDir = path.join(tmpRoot, "discord-secrets-home");
+    const piDir = path.join(homeDir, ".pi");
+    fs.mkdirSync(piDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(piDir, "discord.env"),
+      [
+        "DISCORD_BOT_TOKEN=SUPER_SECRET_BOT_TOKEN_NEVER_LEAK",
+        "DISCORD_ALLOWED_USERS=111111111111111111",
+        "DISCORD_GUILD_ID=999999999999999999",
+      ].join("\n"),
+      "utf8",
+    );
+    fs.writeFileSync(
+      path.join(piDir, "discord-state.json"),
+      JSON.stringify({
+        version: 2,
+        users: {
+          "111111111111111111": {
+            watchedSessionId: "10:/repo/secret",
+            responseChannelId: "dm-1",
+            lastPrompts: { "10:/repo/secret": { text: "PRIVATE_PROMPT_SECRET", hadImages: false, truncated: false } },
+            updatedAt: 1_750_000_000_000,
+          },
+        },
+      }),
+      "utf8",
+    );
+
+    const router = createPidashApiRouter(
+      makeBaseDeps(tmpRoot, { homeDir, env: { HOME: homeDir } }),
+    );
+    const { response } = await invokeRouter(router, { urlPath: "/api/discord" });
+    assert.equal(response.statusCode, 200);
+    assert.ok(!response.bodyText.includes("SUPER_SECRET_BOT_TOKEN_NEVER_LEAK"));
+    assert.ok(!response.bodyText.includes("PRIVATE_PROMPT_SECRET"));
+    assert.ok(!response.bodyText.includes("111111111111111111"));
+  });
+
+  it("redacts Discord guild and channel mappings for non-loopback remote callers", async () => {
+    const emptyHome = path.join(tmpRoot, "remote-discord-home");
+    fs.mkdirSync(emptyHome, { recursive: true });
+    const lanRouter = createPidashApiRouter(
+      makeBaseDeps(tmpRoot, {
+        homeDir: emptyHome,
+        env: { HOME: emptyHome },
+        getBind: () => "0.0.0.0",
+        getDiscordStatus: () => ({
+          enabled: true,
+          mode: "guild",
+          guildId: "g-private",
+          activeCategoryId: "cat-private",
+          archiveCategoryId: "arch-private",
+          askChannelId: "ask-private",
+          askChannelName: "ask-user",
+          cleanupMode: "archive",
+          mappedSessions: [
+            {
+              sessionId: "10:/secret/repo",
+              channelId: "c-1",
+              channelName: "main",
+              projectName: "secret-repo",
+              categoryId: "cat-private",
+              status: "active",
+            },
+          ],
+          mappedSubagents: [
+            {
+              sessionId: "sub-1",
+              parentSessionId: "10:/secret/repo",
+              parentChannelId: "c-1",
+              threadId: "th-1",
+              threadName: "worker · secret",
+              status: "active",
+            },
+          ],
+        }),
+      }),
+    );
+
+    const remoteRes = await invokeRouter(lanRouter, {
+      urlPath: "/api/discord",
+      remoteAddress: "192.168.1.50",
+      host: "192.168.1.10:19190",
+    });
+    assert.equal(remoteRes.response.statusCode, 200);
+    assert.deepEqual(remoteRes.response.json(), {
+      enabled: true,
+      mode: "guild",
+      guildId: null,
+      activeCategoryId: null,
+      archiveCategoryId: null,
+      askChannelId: null,
+      askChannelName: null,
+      cleanupMode: "archive",
+      mappedSessions: [],
+      mappedSubagents: [],
+    });
+  });
+
+  it("reports disabled /api/discord state when no bot token is configured", async () => {
+    const emptyHome = path.join(tmpRoot, "empty-discord-home");
+    fs.mkdirSync(emptyHome, { recursive: true });
+    const disabledRouter = createPidashApiRouter(
+      makeBaseDeps(tmpRoot, { homeDir: emptyHome, env: { HOME: emptyHome } }),
+    );
+    const disabled = (await invokeRouter(disabledRouter, { urlPath: "/api/discord" })).response.json();
+    assert.equal(disabled.enabled, false);
+    assert.equal(disabled.mode, "disabled");
+    assert.deepEqual(disabled.mappedSessions, []);
+  });
+
+  it("prefers live getDiscordStatus provider on /api/discord", async () => {
+    const emptyHome = path.join(tmpRoot, "live-discord-home");
+    fs.mkdirSync(emptyHome, { recursive: true });
+    const liveRouter = createPidashApiRouter(
+      makeBaseDeps(tmpRoot, {
+        homeDir: emptyHome,
+        env: { HOME: emptyHome },
+        getDiscordStatus: () => ({
+          enabled: true,
+          mode: "guild",
+          guildId: "g-live",
+          activeCategoryId: "cat-live",
+          archiveCategoryId: "cat-arch",
+          askChannelId: "ask-live",
+          askChannelName: "ask-user",
+          cleanupMode: "delete",
+          mappedSessions: [
+            {
+              sessionId: "s-1",
+              channelId: "c-1",
+              channelName: "main",
+              projectName: "demo",
+              categoryId: "cat-live",
+              status: "active",
+            },
+          ],
+          mappedSubagents: [
+            {
+              sessionId: "sub-live",
+              parentSessionId: "s-1",
+              parentChannelId: "c-1",
+              threadId: "th-live",
+              threadName: "git-expert · Push",
+              status: "active",
+            },
+          ],
+        }),
+      }),
+    );
+    const live = (await invokeRouter(liveRouter, { urlPath: "/api/discord" })).response.json();
+    assert.equal(live.guildId, "g-live");
+    assert.equal(live.askChannelId, "ask-live");
+    assert.equal(live.askChannelName, "ask-user");
+    assert.equal(live.cleanupMode, "delete");
+    assert.equal(live.mappedSessions.length, 1);
+    assert.equal(live.mappedSubagents.length, 1);
+    assert.equal(live.mappedSubagents[0]?.threadId, "th-live");
   });
 });
