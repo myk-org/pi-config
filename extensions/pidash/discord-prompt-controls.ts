@@ -168,12 +168,16 @@ export const MAX_TASK_COMPLETE_BUTTONS = 10;
 
 export type ParsedTaskCustomId =
   | { kind: "complete-modal-open"; taskId: string }
-  | { kind: "complete-modal-submit"; taskId: string };
+  | { kind: "complete-modal-submit"; taskId: string; token?: string };
 
 /** Parse a `/tasks` completion button or modal custom ID. */
 export function parseTaskCustomId(customId: string): ParsedTaskCustomId | null {
   const open = customId.match(/^task-complete-modal:([^:]+)$/);
   if (open) return { kind: "complete-modal-open", taskId: open[1]! };
+  const submitWithToken = customId.match(/^task-complete-submit:([^:]+):([^:]+)$/);
+  if (submitWithToken) {
+    return { kind: "complete-modal-submit", taskId: submitWithToken[1]!, token: submitWithToken[2]! };
+  }
   const submit = customId.match(/^task-complete-submit:([^:]+)$/);
   if (submit) return { kind: "complete-modal-submit", taskId: submit[1]! };
   return null;
@@ -222,18 +226,22 @@ export function buildTaskControls(
 
 /** Build the Discord Modal popup for completing a `[you]` task with an optional completion note. */
 export function buildTaskCompleteModal(
-  task: { id: string; subject?: string },
+  task: { id: string; subject?: string; token?: string },
   builders: PromptModalBuilders,
 ): any {
   const { ActionRowBuilder, ModalBuilder, TextInputBuilder, TextInputStyle } = builders;
   const id = String(task.id).trim();
+  const token = typeof task.token === "string" && task.token.trim() && !task.token.includes(":")
+    ? task.token.trim()
+    : null;
+  const customId = token ? `task-complete-submit:${id}:${token}` : `task-complete-submit:${id}`;
   const title = truncateLine(`Complete task #${id}`, 45);
   const placeholder = task.subject
     ? truncateLine(`Optional note for "${task.subject}"…`, 100)
     : "Optional completion note for the agent…";
-  log.debug("task complete modal built", { id });
+  log.debug("task complete modal built", { id, hasToken: token !== null });
   return new ModalBuilder()
-    .setCustomId(`task-complete-submit:${id}`)
+    .setCustomId(customId)
     .setTitle(title)
     .addComponents(
       new ActionRowBuilder().addComponents(

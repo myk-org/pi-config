@@ -2014,8 +2014,17 @@ describe("interactive /tasks, /worktrees, and /usage handlers (#1846)", () => {
           }
         });
       } else if (parsed.command === "task-op" && (parsed.op === "create" || parsed.op === "delete")) {
+        const result = onComplete ? onComplete(parsed) : { ok: true };
         setImmediate(() => {
-          for (const hook of bot.hooks) hook("s1", { type: "tasks-list", tasks });
+          for (const hook of bot.hooks) {
+            hook("s1", {
+              type: "task-op-result",
+              requestId: parsed.requestId,
+              op: parsed.op,
+              taskId: parsed.taskId ?? "99",
+              ...result,
+            });
+          }
         });
       }
     };
@@ -2078,7 +2087,84 @@ describe("interactive /tasks, /worktrees, and /usage handlers (#1846)", () => {
     });
 
     assert.equal(modalsShown.length, 1);
-    assert.equal(modalsShown[0].custom_id, "task-complete-submit:2");
+    assert.match(modalsShown[0].custom_id, /^task-complete-submit:2:/);
+  });
+
+  it("isolates task completion modals opened concurrently across two sessions", async () => {
+    const CHAN_S2 = "chan-guild-s2";
+    const bot = startBot({
+      live: ["s1", "s2"],
+      watchedSessionId: "s1",
+      threads: {},
+      guildChannels: {
+        s1: { channelId: GUILD_CHAN, channelName: "s1", guildId: GUILD_ID, status: "active", updatedAt: Date.now() },
+        s2: { channelId: CHAN_S2, channelName: "s2", guildId: GUILD_ID, status: "active", updatedAt: Date.now() },
+      },
+    });
+    for (const sid of ["s1", "s2"]) {
+      const client = bot.clients.get(sid)!;
+      const origSend = client.ws.send;
+      client.ws.send = (raw: string) => {
+        origSend(raw);
+        const parsed = JSON.parse(raw);
+        if (parsed.command === "tasks-list") {
+          setImmediate(() => {
+            for (const hook of bot.hooks) {
+              hook(sid, { type: "tasks-list", tasks: [{ id: "1", subject: `Task in ${sid}`, status: "pending", assignee: "user" }] });
+            }
+          });
+        } else if (parsed.command === "task-op" && parsed.op === "complete") {
+          setImmediate(() => {
+            for (const hook of bot.hooks) {
+              hook(sid, { type: "task-op-result", requestId: parsed.requestId, op: "complete", taskId: parsed.taskId, ok: true });
+            }
+          });
+        }
+      };
+    }
+
+    const modalsS1: any[] = [];
+    await bot.interaction({
+      user: { id: USER, username: "tester" },
+      channelId: GUILD_CHAN,
+      guildId: GUILD_ID,
+      customId: "task-complete-modal:1",
+      isButton: () => true,
+      isRepliable: () => true,
+      showModal: async (m: any) => { modalsS1.push(m.toJSON()); },
+      reply: async () => {},
+      update: async () => {},
+    });
+    const modalsS2: any[] = [];
+    await bot.interaction({
+      user: { id: USER, username: "tester" },
+      channelId: CHAN_S2,
+      guildId: GUILD_ID,
+      customId: "task-complete-modal:1",
+      isButton: () => true,
+      isRepliable: () => true,
+      showModal: async (m: any) => { modalsS2.push(m.toJSON()); },
+      reply: async () => {},
+      update: async () => {},
+    });
+
+    const replies: string[] = [];
+    await bot.interaction({
+      user: { id: USER, username: "tester" },
+      channelId: GUILD_CHAN,
+      guildId: GUILD_ID,
+      customId: modalsS1[0].custom_id,
+      isModalSubmit: () => true,
+      isRepliable: () => true,
+      fields: { getTextInputValue: () => "done s1" },
+      deferReply: async () => {},
+      editReply: async (p: any) => { replies.push(String(p?.content ?? "")); },
+    });
+
+    const completes = bot.sends.filter((s: any) => s.command === "task-op" && s.op === "complete");
+    assert.equal(completes.length, 1);
+    assert.equal(completes[0]?.sessionId, "s1");
+    assert.match(replies[0] ?? "", /Completed/);
   });
 
   it("completes a user task with optional note when submitting the completion modal", async () => {
@@ -2192,7 +2278,35 @@ describe("interactive /tasks, /worktrees, and /usage handlers (#1846)", () => {
 
     const deleteSend = bot.sends.find((s: any) => s.command === "task-op" && s.op === "delete") as any;
     assert.equal(deleteSend?.taskId, "4");
+    assert.equal(deleteSend?.expectedStatus, "pending");
     assert.match(replies[0] ?? "", /Deleted pending task \*\*#4\*\*/);
+  });
+
+  it("reports failure when /tasks delete is rejected by task-op-result", async () => {
+    const bot = startBot({
+      live: ["s1"],
+      watchedSessionId: "s1",
+      threads: {},
+      guildChannels: {
+        s1: { channelId: GUILD_CHAN, channelName: "s1", guildId: GUILD_ID, status: "active", updatedAt: Date.now() },
+      },
+    });
+    wireTaskResponder(
+      bot,
+      [{ id: "4", subject: "Raced step", status: "pending", assignee: "llm" }],
+      () => ({ ok: false, error: "Only pending tasks can be deleted (task #4 is in_progress)." }),
+    );
+
+    const replies: string[] = [];
+    const cmd = slash("tasks", replies);
+    cmd.options = {
+      getString: (k: string) => (k === "action" ? "delete" : k === "id" ? "4" : null),
+    };
+    cmd.deferReply = async () => {};
+    cmd.editReply = async (p: any) => { replies.push(String(p?.content ?? "")); };
+    await bot.interaction(cmd);
+
+    assert.match(replies[0] ?? "", /Only pending tasks can be deleted/);
   });
 
   it("refuses deleting an in_progress task via /tasks action:delete", async () => {
@@ -2448,6 +2562,191 @@ describe("interactive /tasks, /worktrees, and /usage handlers (#1846)", () => {
 
     assert.equal(removeCalled, false);
     assert.match(updates[0] ?? "", /Cancelled removal/);
+  });
+
+  it("rejects worktree removal confirmation clicked by a different user", async () => {
+    const prevAllowed = process.env.DISCORD_ALLOWED_USERS;
+    process.env.DISCORD_ALLOWED_USERS = `${USER},${USER2}`;
+    let removeCalled = false;
+    try {
+      const bot = startBot({
+        live: ["s1"],
+        watchedSessionId: "s1",
+        threads: {},
+        cwd: "/repo",
+        extraUsers: [USER2],
+        guildChannels: {
+          s1: { channelId: GUILD_CHAN, channelName: "s1", guildId: GUILD_ID, status: "active", updatedAt: Date.now() },
+        },
+        worktreeOps: {
+          load: async () => ({
+            cwd: "/repo",
+            linkedCount: 1,
+            dirtyCount: 0,
+            inLinkedWorktree: false,
+            worktrees: [
+              {
+                id: "/repo/.worktrees/owner-check",
+                path: "/repo/.worktrees/owner-check",
+                relativePath: ".worktrees/owner-check",
+                label: "owner-check",
+                head: "1111111",
+                branch: "feat/owner",
+                detached: false,
+                bare: false,
+                isMain: false,
+                isCurrent: false,
+                locked: false,
+                prunable: false,
+                dirtyText: "clean",
+                tags: [],
+                peers: [],
+                canRemove: true,
+              },
+            ],
+          }),
+          prune: async () => ({ op: "prune", ok: true, message: "ok", pruned: [], removedGhosts: [], skippedGhosts: [] }),
+          remove: async () => {
+            removeCalled = true;
+            return { op: "remove", ok: true, message: "Removed", removed: [], failed: [] };
+          },
+        },
+      });
+
+      const confirmPayloads: any[] = [];
+      const cmd = slash("worktrees", []);
+      cmd.options = { getString: (k: string) => (k === "action" ? "remove" : k === "target" ? "feat/owner" : null) };
+      cmd.deferReply = async () => {};
+      cmd.editReply = async (p: any) => { confirmPayloads.push(p); };
+      await bot.interaction(cmd);
+
+      const confirmButtonId = confirmPayloads[0].components[0].toJSON().components[0].custom_id;
+      const updates: string[] = [];
+      await bot.interaction({
+        user: { id: USER2, username: "other" },
+        channelId: GUILD_CHAN,
+        guildId: GUILD_ID,
+        customId: confirmButtonId,
+        isButton: () => true,
+        isRepliable: () => true,
+        update: async (p: any) => { updates.push(String(p?.content ?? "")); },
+      });
+
+      assert.equal(removeCalled, false);
+      assert.match(updates[0] ?? "", /Only the user who requested this removal/);
+    } finally {
+      process.env.DISCORD_ALLOWED_USERS = prevAllowed;
+    }
+  });
+
+  it("rejects an expired worktree removal confirmation token", async () => {
+    let removeCalled = false;
+    const origNow = Date.now;
+    let fakeNow = 1_750_000_000_000;
+    Date.now = () => fakeNow;
+    try {
+      const bot = startBot({
+        live: ["s1"],
+        watchedSessionId: "s1",
+        threads: {},
+        cwd: "/repo",
+        guildChannels: {
+          s1: { channelId: GUILD_CHAN, channelName: "s1", guildId: GUILD_ID, status: "active", updatedAt: fakeNow },
+        },
+        worktreeOps: {
+          load: async () => ({
+            cwd: "/repo",
+            linkedCount: 1,
+            dirtyCount: 0,
+            inLinkedWorktree: false,
+            worktrees: [
+              {
+                id: "/repo/.worktrees/expire-check",
+                path: "/repo/.worktrees/expire-check",
+                relativePath: ".worktrees/expire-check",
+                label: "expire-check",
+                head: "1111111",
+                branch: "feat/expire",
+                detached: false,
+                bare: false,
+                isMain: false,
+                isCurrent: false,
+                locked: false,
+                prunable: false,
+                dirtyText: "clean",
+                tags: [],
+                peers: [],
+                canRemove: true,
+              },
+            ],
+          }),
+          prune: async () => ({ op: "prune", ok: true, message: "ok", pruned: [], removedGhosts: [], skippedGhosts: [] }),
+          remove: async () => {
+            removeCalled = true;
+            return { op: "remove", ok: true, message: "Removed", removed: [], failed: [] };
+          },
+        },
+      });
+
+      const confirmPayloads: any[] = [];
+      const cmd = slash("worktrees", []);
+      cmd.options = { getString: (k: string) => (k === "action" ? "remove" : k === "target" ? "feat/expire" : null) };
+      cmd.deferReply = async () => {};
+      cmd.editReply = async (p: any) => { confirmPayloads.push(p); };
+      await bot.interaction(cmd);
+
+      fakeNow += 6 * 60 * 1000;
+      const confirmButtonId = confirmPayloads[0].components[0].toJSON().components[0].custom_id;
+      const updates: string[] = [];
+      await bot.interaction({
+        user: { id: USER, username: "tester" },
+        channelId: GUILD_CHAN,
+        guildId: GUILD_ID,
+        customId: confirmButtonId,
+        isButton: () => true,
+        isRepliable: () => true,
+        update: async (p: any) => { updates.push(String(p?.content ?? "")); },
+      });
+
+      assert.equal(removeCalled, false);
+      assert.match(updates[0] ?? "", /confirmation expired/i);
+    } finally {
+      Date.now = origNow;
+    }
+  });
+
+  it("clamps oversized worktree error messages under Discord's 2000-char limit", async () => {
+    const bot = startBot({
+      live: ["s1"],
+      watchedSessionId: "s1",
+      threads: {},
+      cwd: "/repo",
+      guildChannels: {
+        s1: { channelId: GUILD_CHAN, channelName: "s1", guildId: GUILD_ID, status: "active", updatedAt: Date.now() },
+      },
+      worktreeOps: {
+        load: async () => ({ cwd: "/repo", linkedCount: 0, dirtyCount: 0, inLinkedWorktree: false, worktrees: [] }),
+        prune: async () => ({
+          op: "prune",
+          ok: false,
+          message: `git error: ${"x".repeat(3000)}`,
+          pruned: [],
+          removedGhosts: [],
+          skippedGhosts: [],
+        }),
+        remove: async () => ({ op: "remove", ok: true, message: "ok", removed: [], failed: [] }),
+      },
+    });
+
+    const edited: string[] = [];
+    const cmd = slash("worktrees", []);
+    cmd.options = { getString: (k: string) => (k === "action" ? "prune" : null) };
+    cmd.deferReply = async () => {};
+    cmd.editReply = async (p: any) => { edited.push(String(p?.content ?? "")); };
+    await bot.interaction(cmd);
+
+    assert.equal(edited.length, 1);
+    assert.ok(edited[0]!.length <= 2000, `expected <= 2000 chars, got ${edited[0]!.length}`);
   });
 
   it("offers Force Remove confirmation when standard worktree remove returns needsForce", async () => {
@@ -2726,6 +3025,96 @@ describe("interactive /tasks, /worktrees, and /usage handlers (#1846)", () => {
     assert.equal(replies.length, 1);
     assert.match(replies[0].embeds[0].title, /Last 7 days/);
     assert.equal(replies[0].embeds[0].fields.find((f: any) => f.name === "Cost")?.value, "**$1.25**");
+  });
+
+  it("defers /usage reply before invoking the usage provider", async () => {
+    const order: string[] = [];
+    const bot = startBot({
+      live: [],
+      watchedSessionId: null,
+      threads: {},
+      getUsage: ({ period }) => {
+        order.push("getUsage");
+        return {
+          ok: true,
+          data: {
+            period,
+            db_available: true,
+            totals: {
+              cost_usd: 1,
+              input_tokens: 1000,
+              output_tokens: 500,
+              cache_read_tokens: 0,
+              cache_write_tokens: 0,
+              reasoning_tokens: 0,
+              total_tokens: 1500,
+              cache_hit_pct: 0,
+              turns: 1,
+              sessions: 1,
+              projects: 1,
+            },
+            models: [],
+            projects: [],
+          },
+        };
+      },
+    });
+
+    const edited: any[] = [];
+    const cmd = slash("usage", [], { channelId: PLAIN });
+    cmd.options = { getString: (k: string) => (k === "scope" ? "all" : k === "period" ? "today" : null) };
+    cmd.deferReply = async () => { order.push("deferReply"); };
+    cmd.editReply = async (p: any) => { order.push("editReply"); edited.push(p); };
+    await bot.interaction(cmd);
+
+    assert.deepEqual(order, ["deferReply", "getUsage", "editReply"]);
+    assert.equal(edited.length, 1);
+  });
+
+  it("passes includePrs false on default /worktrees autocomplete RPC", async () => {
+    const bot = startBot({
+      live: ["s1"],
+      watchedSessionId: "s1",
+      threads: {},
+      cwd: "/repo",
+      guildChannels: {
+        s1: { channelId: GUILD_CHAN, channelName: "s1", guildId: GUILD_ID, status: "active", updatedAt: Date.now() },
+      },
+    });
+    const client = bot.clients.get("s1")!;
+    const origSend = client.ws.send;
+    client.ws.send = (raw: string) => {
+      origSend(raw);
+      const parsed = JSON.parse(raw);
+      if (parsed.command === "worktrees-list") {
+        setImmediate(() => {
+          for (const hook of bot.hooks) {
+            hook("s1", {
+              type: "worktrees-list",
+              requestId: parsed.requestId,
+              cwd: "/repo",
+              linkedCount: 0,
+              dirtyCount: 0,
+              inLinkedWorktree: false,
+              worktrees: [],
+            });
+          }
+        });
+      }
+    };
+
+    await bot.interaction({
+      user: { id: USER, username: "tester" },
+      channelId: GUILD_CHAN,
+      guildId: GUILD_ID,
+      commandName: "worktrees",
+      isAutocomplete: () => true,
+      options: { getFocused: () => ({ name: "target", value: "" }) },
+      respond: async () => {},
+    });
+
+    const listSend = bot.sends.find((s: any) => s.command === "worktrees-list") as any;
+    assert.equal(listSend?.includePrs, false);
   });
 
   it("allows /usage scope:all without an active session", async () => {

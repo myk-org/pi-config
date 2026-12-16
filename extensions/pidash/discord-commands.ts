@@ -829,7 +829,6 @@ function findMatchingProject(
   const normCwd = normalizePathForMatch(sessionCwd);
   if (!normCwd) return null;
   const repoCwd = stripWorktreeSuffix(normCwd);
-  const cwdBase = repoCwd.split("/").filter(Boolean).pop()?.toLowerCase() ?? "";
 
   const byExactCwd = projects.find((p) =>
     p.sessions.some((s) => {
@@ -839,14 +838,13 @@ function findMatchingProject(
   );
   if (byExactCwd) return byExactCwd;
 
-  if (cwdBase) {
-    return (
-      projects.find(
-        (p) => p.project_name.toLowerCase() === cwdBase || p.project_key.toLowerCase() === cwdBase,
-      ) ?? null
-    );
-  }
-  return null;
+  // Match only full normalized path keys, never ambiguous directory basenames that can collide across repos.
+  return (
+    projects.find((p) => {
+      const keyNorm = normalizePathForMatch(p.project_key);
+      return Boolean(keyNorm) && (keyNorm === normCwd || stripWorktreeSuffix(keyNorm) === repoCwd);
+    }) ?? null
+  );
 }
 
 /** Build a clean Discord Embed summarizing token & cost usage across session, project, or all. */
@@ -855,9 +853,10 @@ export function buildUsageEmbed(input: UsageEmbedInput): DiscordEmbedPayload {
   const ts = formatDiscordTimestamp(input.updatedAt ?? Date.now(), "R");
   const scope = input.scope;
   const usage = input.usage;
+  const allowLiveCumulativeFallback = scope === "session" && input.period === "all";
 
   if (!usage || !usage.db_available) {
-    if (scope === "session" && (input.liveSessionCostUsd || input.liveSessionUsageTotals?.totalTokens)) {
+    if (allowLiveCumulativeFallback && (input.liveSessionCostUsd || input.liveSessionUsageTotals?.totalTokens)) {
       const live = input.liveSessionUsageTotals;
       const cost = Number(input.liveSessionCostUsd ?? live?.cost ?? 0) || 0;
       const inp = Number(live?.input ?? 0) || 0;
@@ -868,7 +867,7 @@ export function buildUsageEmbed(input: UsageEmbedInput): DiscordEmbedPayload {
       const titleName = input.sessionName || "Current session";
       return {
         title: truncateLine(`📊 Usage · ${titleName} (Live Session)`, DISCORD_EMBED_TITLE_LIMIT),
-        description: `Historical usage database is not available yet; showing live in-memory session totals.${ts ? `\nUpdated ${ts}` : ""}`,
+        description: `Historical usage database is not available yet; showing live cumulative session totals.${ts ? `\nUpdated ${ts}` : ""}`,
         color: DISCORD_EMBED_COLORS.info,
         fields: [
           { name: "Cost", value: `**${fmtUsd(cost)}**`, inline: true },
@@ -920,7 +919,7 @@ export function buildUsageEmbed(input: UsageEmbedInput): DiscordEmbedPayload {
     scopeTitle = input.sessionName || (matchedSessions[0]?.session_name || sid || "Session");
 
     if (matchedSessions.length === 0) {
-      if (input.liveSessionCostUsd || input.liveSessionUsageTotals?.totalTokens) {
+      if (allowLiveCumulativeFallback && (input.liveSessionCostUsd || input.liveSessionUsageTotals?.totalTokens)) {
         const live = input.liveSessionUsageTotals;
         const cost = Number(input.liveSessionCostUsd ?? live?.cost ?? 0) || 0;
         const inp = Number(live?.input ?? 0) || 0;
@@ -941,7 +940,7 @@ export function buildUsageEmbed(input: UsageEmbedInput): DiscordEmbedPayload {
           sessions: 1,
           projects: 1,
         };
-        noteLine = `Not yet indexed for **${periodLabel}**; showing live cumulative session totals.`;
+        noteLine = `Not yet indexed in usage DB; showing live cumulative session totals.`;
       } else {
         return {
           title: truncateLine(`📊 Usage · ${scopeTitle} (${periodLabel})`, DISCORD_EMBED_TITLE_LIMIT),

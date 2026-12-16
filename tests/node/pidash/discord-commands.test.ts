@@ -327,6 +327,14 @@ describe("task interactive controls (#1846)", () => {
     assert.deepEqual(parseTaskCustomId("task-complete-submit:12"), { kind: "complete-modal-submit", taskId: "12" });
   });
 
+  it("parses tokenized task modal submit custom id", () => {
+    assert.deepEqual(parseTaskCustomId("task-complete-submit:12:tok-9"), {
+      kind: "complete-modal-submit",
+      taskId: "12",
+      token: "tok-9",
+    });
+  });
+
   it("ignores non-task custom ids in parseTaskCustomId", () => {
     assert.equal(parseTaskCustomId("answer-modal:12"), null);
   });
@@ -472,10 +480,21 @@ describe("buildUsageEmbed (#1846)", () => {
     assert.match(projectsField?.value ?? "", /other-repo/);
   });
 
-  it("falls back to live session totals when usage db is unavailable", () => {
+  it("does not match another repository sharing the same directory basename in project usage", () => {
+    const embed = buildUsageEmbed({
+      usage: makeUsagePayload(),
+      period: "7d",
+      scope: "project",
+      sessionCwd: "/different-root/pi-config",
+      updatedAt: 1_750_000_000_000,
+    });
+    assert.match(embed.description ?? "", /No recorded project usage/);
+  });
+
+  it("falls back to live session totals when usage db is unavailable for all-time period", () => {
     const embed = buildUsageEmbed({
       usage: makeUsagePayload({ db_available: false }),
-      period: "today",
+      period: "all",
       scope: "session",
       sessionId: "sess-live",
       sessionName: "live-dev",
@@ -484,5 +503,19 @@ describe("buildUsageEmbed (#1846)", () => {
     });
     assert.match(embed.title ?? "", /live-dev \(Live Session\)/);
     assert.equal(embed.fields?.find((f) => f.name === "Cost")?.value, "**$0.12**");
+  });
+
+  it("does not substitute cumulative live totals for today usage when session has no today rows", () => {
+    const embed = buildUsageEmbed({
+      usage: makeUsagePayload(),
+      period: "today",
+      scope: "session",
+      sessionId: "sess-older",
+      sessionName: "older-session",
+      liveSessionCostUsd: 5.5,
+      liveSessionUsageTotals: { input: 5000, output: 1000, cacheRead: 2000, cacheWrite: 0, totalTokens: 8000, cost: 5.5 },
+    });
+    assert.match(embed.description ?? "", /No recorded usage for this session in \*\*Today\*\*/);
+    assert.equal(embed.fields, undefined);
   });
 });

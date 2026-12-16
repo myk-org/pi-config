@@ -1850,6 +1850,12 @@ export function setupDiscordBot(opts: {
     sessionId: string;
     tasks: DiscordTaskRecord[];
   }
+  interface PendingTaskModal {
+    userId: string;
+    sessionId: string;
+    taskId: string;
+    createdAt: number;
+  }
   interface PendingWorktreeRemoval {
     userId: string;
     sessionId: string;
@@ -1867,10 +1873,11 @@ export function setupDiscordBot(opts: {
   const modalPromptSessions = new Map<string, string>();
   const modelAutocompleteCache = new Map<string, { fetchedAt: number; models: AvailableModelInfo[] }>();
   const taskListContexts = new Map<string, TaskListContext>();
-  const taskModalSessions = new Map<string, string>();
+  const taskModalSessions = new Map<string, PendingTaskModal>();
   const worktreeAutocompleteCache = new Map<string, { fetchedAt: number; worktrees: WorktreeItem[] }>();
   const pendingWorktreeRemovals = new Map<string, PendingWorktreeRemoval>();
   let worktreeConfirmSeq = 0;
+  let taskModalSeq = 0;
 
   async function completeUserTaskFromDiscord(
     sessionId: string,
@@ -1954,6 +1961,17 @@ export function setupDiscordBot(opts: {
     return token;
   }
 
+  function createTaskModalToken(entry: Omit<PendingTaskModal, "createdAt">): string {
+    const token = `${Date.now().toString(36)}-${++taskModalSeq}-${Math.random().toString(36).slice(2, 6)}`;
+    rememberBounded(taskModalSessions, token, { ...entry, createdAt: Date.now() });
+    return token;
+  }
+
+  function clampDiscordContent(text: string): string {
+    if (text.length <= DISCORD_TEXT_LIMIT) return text;
+    return `${text.slice(0, DISCORD_TEXT_LIMIT - 1).trimEnd()}…`;
+  }
+
   /**
    * Worktree operations routed through the live Pi session's `pidash.ts` handlers
    * (which invoke `extensions/pidash/browser-ops.ts` directly without pulling Pi TUI
@@ -1969,6 +1987,7 @@ export function setupDiscordBot(opts: {
         payload: {
           forceRefresh: loadOpts?.forceRefresh !== false,
           forceRefreshPrs: loadOpts?.forceRefreshPrs === true,
+          includePrs: loadOpts?.includePrs !== false,
         },
       });
       if (!res.ok) {
@@ -2416,9 +2435,13 @@ export function setupDiscordBot(opts: {
             return;
           }
         }
-        rememberBounded(taskModalSessions, `${interaction.user.id}:${parsedTask.taskId}`, targetSessionId);
+        const modalToken = createTaskModalToken({
+          userId: interaction.user.id,
+          sessionId: targetSessionId,
+          taskId: parsedTask.taskId,
+        });
         const modal = buildTaskCompleteModal(
-          { id: parsedTask.taskId, subject: cachedTask?.subject },
+          { id: parsedTask.taskId, subject: cachedTask?.subject, token: modalToken },
           { ActionRowBuilder, ModalBuilder, TextInputBuilder, TextInputStyle },
         );
         await interaction.showModal(modal).catch((error: any) =>
@@ -2462,23 +2485,34 @@ export function setupDiscordBot(opts: {
           },
         );
         worktreeAutocompleteCache.delete(pending.cwd);
-        log.info("discord_worktree_removed", {
-          sessionId: pending.sessionId,
-          ok: res.ok,
-          force: parsedWt.force,
-          needsForce: res.needsForce === true,
-        });
+        if (res.ok) {
+          log.info("discord_worktree_removed", {
+            sessionId: pending.sessionId,
+            force: parsedWt.force,
+          });
+        } else {
+          log.warn("discord_worktree_remove_failed", {
+            sessionId: pending.sessionId,
+            force: parsedWt.force,
+            needsForce: res.needsForce === true,
+            message: truncateLine(res.message, 200),
+          });
+        }
         const finishComponentReply = async (payload: { content: string; components: any[] }) => {
+          const safePayload = { ...payload, content: clampDiscordContent(payload.content) };
           if ((didDefer || interaction.deferred || interaction.replied) && typeof interaction.editReply === "function") {
-            await interaction.editReply({ ...payload, ...NO_MENTIONS }).catch(() => {});
+            await interaction.editReply({ ...safePayload, ...NO_MENTIONS }).catch((error: any) =>
+              log.warn("worktree remove editReply failed", { error: String(error) }));
             return;
           }
           if (typeof interaction.update === "function") {
-            await interaction.update({ ...payload, ...NO_MENTIONS }).catch(() => {});
+            await interaction.update({ ...safePayload, ...NO_MENTIONS }).catch((error: any) =>
+              log.warn("worktree remove update failed", { error: String(error) }));
             return;
           }
-          await acknowledge(interaction, payload.content);
+          await acknowledge(interaction, safePayload.content);
         };
+        const boundedMessage = truncateLine(res.message || "Worktree removal failed.", 1500);
         if (!res.ok && res.needsForce && !parsedWt.force) {
           const forceToken = createWorktreeConfirmToken({ ...pending, force: true });
           const forceRows = buildWorktreeRemoveConfirmControls(
@@ -2487,13 +2521,13 @@ export function setupDiscordBot(opts: {
             { ActionRowBuilder, ButtonBuilder, ButtonStyle, StringSelectMenuBuilder },
           );
           await finishComponentReply({
-            content: `⚠️ \`${pending.relativePath}\` requires \`--force\`:\n${res.message}\n\nClick **Force Remove** to run \`git worktree remove --force\` (permanently discards uncommitted changes), or **Cancel**.`,
+            content: `⚠️ \`${truncateLine(pending.relativePath, 120)}\` requires \`--force\`:\n${boundedMessage}\n\nClick **Force Remove** to run \`git worktree remove --force\` (permanently discards uncommitted changes), or **Cancel**.`,
             components: forceRows,
           });
           return;
         }
         await finishComponentReply({
-          content: res.ok ? `✅ ${res.message}` : `❌ ${res.message}`,
+          content: res.ok ? `✅ ${boundedMessage}` : `❌ ${boundedMessage}`,
           components: [],
         });
         return;
@@ -2675,14 +2709,25 @@ export function setupDiscordBot(opts: {
           await acknowledge(interaction, "Run task actions inside a session channel.");
           return;
         }
-        const modalKey = `${interaction.user.id}:${parsedTaskSubmit.taskId}`;
         const boundGuildSessionId = resolveBoundGuildSession(interaction?.guildId, channelIdStr);
         const threadSession = router.interactionThreadSession(interactionChannelId);
-        const targetSessionId = taskModalSessions.get(modalKey)
-          ?? boundGuildSessionId
-          ?? threadSession
-          ?? state.watchedSessionId;
-        taskModalSessions.delete(modalKey);
+        let targetSessionId: string | null = null;
+        if (parsedTaskSubmit.token) {
+          const pendingModal = taskModalSessions.get(parsedTaskSubmit.token);
+          taskModalSessions.delete(parsedTaskSubmit.token);
+          if (
+            !pendingModal ||
+            pendingModal.userId !== interaction.user.id ||
+            pendingModal.taskId !== parsedTaskSubmit.taskId ||
+            (boundGuildSessionId && boundGuildSessionId !== pendingModal.sessionId)
+          ) {
+            await acknowledge(interaction, "That task completion modal expired or does not match this session — run `/tasks` again.");
+            return;
+          }
+          targetSessionId = pendingModal.sessionId;
+        } else {
+          targetSessionId = boundGuildSessionId ?? threadSession ?? state.watchedSessionId;
+        }
         if (!targetSessionId || !piClients.get(targetSessionId)?.ws) {
           await acknowledge(interaction, "That session is no longer connected.");
           return;
@@ -2961,11 +3006,24 @@ export function setupDiscordBot(opts: {
         targetSession = piClients.get(targetSessionId)?.session ?? null;
       }
 
+      let didDeferUsage = false;
+      if (typeof interaction.deferReply === "function") {
+        await interaction.deferReply({ ephemeral: true }).then(() => { didDeferUsage = true; }).catch(() => {});
+        // Yield once so Discord's deferred ACK flushes before synchronous SQLite aggregation runs.
+        await new Promise<void>((resolve) => setImmediate(resolve));
+      }
+
       const usageRes = getUsage
         ? getUsage({ period })
         : ({ ok: true, data: null } as const);
       if (!usageRes.ok) {
-        await acknowledge(interaction, `❌ Could not load usage data: ${usageRes.error}`);
+        const errContent = clampDiscordContent(`❌ Could not load usage data: ${usageRes.error}`);
+        if (didDeferUsage && typeof interaction.editReply === "function") {
+          await interaction.editReply({ content: errContent, ...NO_MENTIONS }).catch((error: any) =>
+            log.warn("usage error reply failed", { error: String(error) }));
+        } else {
+          await acknowledge(interaction, errContent);
+        }
         return;
       }
       const embed = buildUsageEmbed({
@@ -2979,11 +3037,18 @@ export function setupDiscordBot(opts: {
         liveSessionUsageTotals: targetSession?.sessionUsageTotals ?? null,
         updatedAt: Date.now(),
       });
-      await interaction.reply({
-        embeds: [embed],
-        ephemeral: true,
-        ...NO_MENTIONS,
-      }).catch((error: any) => log.warn("usage reply failed", { error: String(error) }));
+      if (didDeferUsage && typeof interaction.editReply === "function") {
+        await interaction.editReply({
+          embeds: [embed],
+          ...NO_MENTIONS,
+        }).catch((error: any) => log.warn("usage reply failed", { error: String(error) }));
+      } else {
+        await interaction.reply({
+          embeds: [embed],
+          ephemeral: true,
+          ...NO_MENTIONS,
+        }).catch((error: any) => log.warn("usage reply failed", { error: String(error) }));
+      }
       log.info("discord_usage_shown", { period, scope, sessionId: targetSessionId });
       return;
     }
@@ -3108,8 +3173,9 @@ export function setupDiscordBot(opts: {
         const res = await router.requestSessionEvent({
           sessionId: watched,
           command: "task-op",
-          eventType: "tasks-list",
+          eventType: "task-op-result",
           payload: { op: "create", subject, description, assignee: rawAssignee },
+          match: (ev) => (ev?.op === "create" ? ev : undefined),
         });
         if (!res.ok) {
           await interaction.editReply({
@@ -3120,17 +3186,25 @@ export function setupDiscordBot(opts: {
           }).catch(() => {});
           return;
         }
-        const openCount = countOpenTasks(res.value?.tasks);
-        if (openCount !== null) {
-          sessionOpenTasks.set(watched, openCount);
+        if (res.value?.ok !== true) {
+          await interaction.editReply({
+            content: clampDiscordContent(`❌ ${String(res.value?.error || "Could not create task.")}`),
+            ...NO_MENTIONS,
+          }).catch(() => {});
+          return;
+        }
+        const prevOpen = sessionOpenTasks.get(watched);
+        if (typeof prevOpen === "number") {
+          sessionOpenTasks.set(watched, prevOpen + 1);
           scheduleHeaderRefresh(watched);
         }
+        const createdIdPart = res.value?.taskId ? ` **#${res.value.taskId}**` : "";
         const tag = rawAssignee === "user" ? "`[you]`" : "`[llm]`";
         await interaction.editReply({
-          content: `✅ Created ${tag} task: **${truncateLine(subject, 120)}**.`,
+          content: `✅ Created ${tag} task${createdIdPart}: **${truncateLine(subject, 120)}**.`,
           ...NO_MENTIONS,
         }).catch((error: any) => log.warn("tasks create reply failed", { error: String(error) }));
-        log.info("discord_task_created", { session: watched, assignee: rawAssignee });
+        log.info("discord_task_created", { session: watched, assignee: rawAssignee, taskId: res.value?.taskId ?? null });
         return;
       }
 
@@ -3170,8 +3244,9 @@ export function setupDiscordBot(opts: {
         const delRes = await router.requestSessionEvent({
           sessionId: watched,
           command: "task-op",
-          eventType: "tasks-list",
-          payload: { op: "delete", taskId },
+          eventType: "task-op-result",
+          payload: { op: "delete", taskId, expectedStatus: "pending" },
+          match: (ev) => (ev?.op === "delete" && String(ev?.taskId ?? "") === taskId ? ev : undefined),
         });
         if (!delRes.ok) {
           await interaction.editReply({
@@ -3182,9 +3257,16 @@ export function setupDiscordBot(opts: {
           }).catch(() => {});
           return;
         }
-        const openCount = countOpenTasks(delRes.value?.tasks);
-        if (openCount !== null) {
-          sessionOpenTasks.set(watched, openCount);
+        if (delRes.value?.ok !== true) {
+          await interaction.editReply({
+            content: clampDiscordContent(`❌ ${String(delRes.value?.error || `Task #${taskId} could not be deleted.`)}`),
+            ...NO_MENTIONS,
+          }).catch(() => {});
+          return;
+        }
+        const prevOpen = sessionOpenTasks.get(watched);
+        if (typeof prevOpen === "number" && prevOpen > 0) {
+          sessionOpenTasks.set(watched, prevOpen - 1);
           scheduleHeaderRefresh(watched);
         }
         const subjectPart = task.subject ? ` — ${truncateLine(String(task.subject), 120)}` : "";
@@ -3262,11 +3344,16 @@ export function setupDiscordBot(opts: {
         await interaction.deferReply({ ephemeral: true }).catch(() => {});
         const res = await worktreeOps.prune(watched, cwd);
         worktreeAutocompleteCache.delete(cwd);
+        const boundedMessage = truncateLine(res.message || "Worktree prune failed.", 1800);
+        if (res.ok) {
+          log.info("discord_worktrees_pruned", { session: watched });
+        } else {
+          log.warn("discord_worktrees_prune_failed", { session: watched, message: truncateLine(res.message, 200) });
+        }
         await interaction.editReply({
-          content: res.ok ? `✅ ${res.message}` : `❌ ${res.message}`,
+          content: clampDiscordContent(res.ok ? `✅ ${boundedMessage}` : `❌ ${boundedMessage}`),
           ...NO_MENTIONS,
         }).catch((error: any) => log.warn("worktrees prune reply failed", { error: String(error) }));
-        log.info("discord_worktrees_pruned", { session: watched, ok: res.ok });
         return;
       }
 
