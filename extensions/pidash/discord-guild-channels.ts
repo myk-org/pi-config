@@ -117,6 +117,8 @@ export interface DiscordGuildStatusSnapshot {
   askChannelId: string | null;
   askChannelName: string | null;
   cleanupMode: DiscordChannelCleanup;
+  voiceSttConfigured?: boolean;
+  voiceSttBackend?: "http" | "cli" | null;
   mappedSessions: DiscordMappedSessionView[];
   mappedSubagents: DiscordMappedSubagentView[];
 }

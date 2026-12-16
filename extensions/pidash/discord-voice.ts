@@ -1,0 +1,565 @@
+/**
+ * Provider-agnostic Discord Mobile voice message transcription (STT) (#1829).
+ *
+ * Supports two backends:
+ *   1. OpenAI-compatible Whisper HTTP multipart endpoint (`DISCORD_VOICE_STT_URL`
+ *      defaulting to `https://api.openai.com/v1/audio/transcriptions` when
+ *      `DISCORD_VOICE_STT_API_KEY` or `OPENAI_API_KEY` is configured), with strict
+ *      SSRF checks, no redirects, and bounded request/response sizes & timeouts.
+ *   2. Local CLI fallback ONLY when explicitly configured via `DISCORD_VOICE_STT_CMD`,
+ *      safely tokenized and executed via `execFile` (never `sh -c`), passing a
+ *      temporary audio file that is always cleaned up in `finally`.
+ *
+ * Never exposes API keys, URLs with tokens, or raw command strings in public status.
+ */
+
+import { execFile as nodeExecFile } from "node:child_process";
+import * as crypto from "node:crypto";
+import * as fs from "node:fs";
+import * as os from "node:os";
+import * as path from "node:path";
+import { createLogger } from "../shared/logger.ts";
+import { MAX_AUDIO_BYTES } from "../shared/chat/chat-attachments.ts";
+
+const log = createLogger("pidash-discord-voice");
+
+export const DEFAULT_VOICE_STT_URL = "https://api.openai.com/v1/audio/transcriptions";
+export const DEFAULT_VOICE_STT_MODEL = "whisper-1";
+export const DEFAULT_VOICE_STT_TIMEOUT_MS = 60_000;
+export const MAX_VOICE_STT_RESPONSE_BYTES = 256 * 1024;
+export const MAX_VOICE_TRANSCRIPT_CHARS = 16_000;
+const VOICE_ECHO_MAX_CHARS = 1850;
+
+export const VOICE_STT_UNCONFIGURED_HINT = [
+  "🎙️ Voice message transcription is not configured.",
+  "To enable it, add one of the following to `~/.pi/discord.env` and run `/pidash restart`:",
+  "• **OpenAI / Whisper HTTP:** `DISCORD_VOICE_STT_API_KEY=<key>` (or `OPENAI_API_KEY`), with optional `DISCORD_VOICE_STT_URL` and `DISCORD_VOICE_STT_MODEL` (default `whisper-1`)",
+  "• **Local CLI:** `DISCORD_VOICE_STT_CMD=whisper-cli -m /path/to/model.bin -f {file}`",
+].join("\n");
+
+export type VoiceSttBackend = "http" | "cli" | null;
+
+export interface DiscordVoiceSttConfig {
+  backend: VoiceSttBackend;
+  url: string | null;
+  apiKey: string | null;
+  model: string;
+  cmd: string[] | null;
+  configError: string | null;
+}
+
+export interface VoiceSttPublicStatus {
+  voiceSttConfigured: boolean;
+  voiceSttBackend: VoiceSttBackend;
+}
+
+export type VoiceTranscriptionResult =
+  | { ok: true; transcript: string; backend: "http" | "cli" }
+  | {
+      ok: false;
+      code:
+        | "unconfigured"
+        | "invalid-config"
+        | "empty-audio"
+        | "too-large"
+        | "http-error"
+        | "cli-error"
+        | "empty-transcript";
+      error: string;
+    };
+
+export type ExecFileRunner = (
+  file: string,
+  args: readonly string[],
+  options: { timeout: number; maxBuffer: number; windowsHide: boolean },
+) => Promise<{ stdout: string; stderr: string }>;
+
+const BLOCKED_HOSTNAMES = new Set([
+  "0.0.0.0",
+  "::",
+  "metadata",
+  "metadata.google.internal",
+  "metadata.azure.internal",
+  "metadata.packet.net",
+  "instance-data",
+]);
+
+function normalizeHost(hostname: string): string {
+  return hostname.replace(/^\[/, "").replace(/\]$/, "").replace(/\.+$/, "").toLowerCase();
+}
+
+function isLoopbackHost(host: string): boolean {
+  if (host === "localhost" || host === "::1" || host === "0:0:0:0:0:0:0:1") return true;
+  if (/^127(?:\.\d{1,3}){3}$/.test(host)) return true;
+  if (/^::ffff:127(?:\.\d{1,3}){3}$/.test(host)) return true;
+  if (/^::ffff:7f[0-9a-f]{2}:[0-9a-f]{1,4}$/.test(host)) return true;
+  return false;
+}
+
+function isBlockedMetadataOrLinkLocalHost(host: string): boolean {
+  if (BLOCKED_HOSTNAMES.has(host)) return true;
+  // IPv4 link-local (169.254.0.0/16 — AWS/GCP/Azure IMDS) and unspecified 0.0.0.0/8.
+  if (/^169\.254(?:\.\d{1,3}){2}$/.test(host)) return true;
+  if (/^0(?:\.\d{1,3}){3}$/.test(host)) return true;
+  // IPv4-mapped IPv6 forms (dotted or hex).
+  if (/^::ffff:169\.254(?:\.\d{1,3}){2}$/.test(host)) return true;
+  if (/^::ffff:a9fe:[0-9a-f]{1,4}$/.test(host)) return true;
+  if (/^::ffff:0(?:\.\d{1,3}){3}$/.test(host)) return true;
+  if (/^::ffff:0{1,4}:[0-9a-f]{1,4}$/.test(host)) return true;
+  // IPv6 link-local fe80::/10 (fe80..febf).
+  if (/^fe[89ab][0-9a-f]:/.test(host)) return true;
+  return false;
+}
+
+/**
+ * Validate an STT HTTP endpoint URL against SSRF, embedded credentials,
+ * non-HTTP(S) schemes, cloud metadata / link-local addresses, and cleartext
+ * non-loopback HTTP.
+ */
+export function validateVoiceSttUrl(
+  rawUrl: string,
+): { ok: true; url: string } | { ok: false; reason: string } {
+  const trimmed = rawUrl.trim();
+  if (!trimmed) return { ok: false, reason: "DISCORD_VOICE_STT_URL is empty" };
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return { ok: false, reason: "DISCORD_VOICE_STT_URL is not a valid URL" };
+  }
+  if (parsed.protocol !== "https:" && parsed.protocol !== "http:") {
+    return { ok: false, reason: "DISCORD_VOICE_STT_URL must use https:// or loopback http://" };
+  }
+  if (parsed.username || parsed.password) {
+    return { ok: false, reason: "DISCORD_VOICE_STT_URL must not embed credentials" };
+  }
+  const host = normalizeHost(parsed.hostname);
+  if (!host) return { ok: false, reason: "DISCORD_VOICE_STT_URL is missing a hostname" };
+  if (isBlockedMetadataOrLinkLocalHost(host)) {
+    return { ok: false, reason: "DISCORD_VOICE_STT_URL targets a blocked link-local or metadata host" };
+  }
+  if (parsed.protocol === "http:" && !isLoopbackHost(host)) {
+    return { ok: false, reason: "DISCORD_VOICE_STT_URL must use https:// for non-loopback hosts" };
+  }
+  return { ok: true, url: parsed.toString() };
+}
+
+const DISALLOWED_UNQUOTED_SHELL_CHARS = new Set([";", "|", "&", "`", "<", ">", "(", ")", "$"]);
+
+/**
+ * Safely tokenize a CLI command string into `[executable, ...args]` for `execFile`.
+ * Rejects shell metacharacters outside quotes, control characters, and unclosed quotes
+ * so `DISCORD_VOICE_STT_CMD` can never run through `sh -c`.
+ */
+export function tokenizeVoiceSttCommand(
+  rawCmd: string,
+): { ok: true; argv: string[] } | { ok: false; reason: string } {
+  const trimmed = rawCmd.trim();
+  if (!trimmed) return { ok: false, reason: "DISCORD_VOICE_STT_CMD is empty" };
+  if (/[\r\n\0]/.test(trimmed)) {
+    return { ok: false, reason: "DISCORD_VOICE_STT_CMD must be a single line" };
+  }
+
+  const tokens: string[] = [];
+  let current = "";
+  let inSingle = false;
+  let inDouble = false;
+  let hasToken = false;
+
+  for (let i = 0; i < trimmed.length; i++) {
+    const ch = trimmed[i]!;
+    if (inSingle) {
+      if (ch === "'") {
+        inSingle = false;
+      } else {
+        current += ch;
+      }
+      continue;
+    }
+    if (inDouble) {
+      if (ch === '"') {
+        inDouble = false;
+      } else if (ch === "\\" && i + 1 < trimmed.length) {
+        const next = trimmed[i + 1]!;
+        if (next === '"' || next === "\\") {
+          current += next;
+          i += 1;
+        } else {
+          current += ch;
+        }
+      } else {
+        current += ch;
+      }
+      continue;
+    }
+
+    if (/\s/.test(ch)) {
+      if (hasToken) {
+        tokens.push(current);
+        current = "";
+        hasToken = false;
+      }
+      continue;
+    }
+    if (ch === "'") {
+      inSingle = true;
+      hasToken = true;
+      continue;
+    }
+    if (ch === '"') {
+      inDouble = true;
+      hasToken = true;
+      continue;
+    }
+    if (DISALLOWED_UNQUOTED_SHELL_CHARS.has(ch)) {
+      return {
+        ok: false,
+        reason: `DISCORD_VOICE_STT_CMD contains disallowed shell metacharacter '${ch}'`,
+      };
+    }
+    current += ch;
+    hasToken = true;
+  }
+
+  if (inSingle || inDouble) {
+    return { ok: false, reason: "DISCORD_VOICE_STT_CMD has an unclosed quote" };
+  }
+  if (hasToken) tokens.push(current);
+  if (tokens.length === 0 || !tokens[0]!.trim()) {
+    return { ok: false, reason: "DISCORD_VOICE_STT_CMD is missing an executable" };
+  }
+  return { ok: true, argv: tokens };
+}
+
+/**
+ * Resolve voice STT configuration from environment variables.
+ *
+ * Precedence:
+ *   1. Explicit `DISCORD_VOICE_STT_URL` or `DISCORD_VOICE_STT_API_KEY` -> `"http"`
+ *   2. Explicit `DISCORD_VOICE_STT_CMD` -> `"cli"`
+ *   3. Ambient `OPENAI_API_KEY` -> `"http"` (OpenAI Whisper endpoint)
+ *   4. Unconfigured -> `null`
+ */
+export function resolveVoiceSttConfig(
+  env: Record<string, string | undefined>,
+): DiscordVoiceSttConfig {
+  const rawUrl = (env.DISCORD_VOICE_STT_URL || "").trim();
+  const explicitApiKey = (env.DISCORD_VOICE_STT_API_KEY || "").trim();
+  const openaiApiKey = (env.OPENAI_API_KEY || "").trim();
+  const model = (env.DISCORD_VOICE_STT_MODEL || "").trim() || DEFAULT_VOICE_STT_MODEL;
+  const rawCmd = (env.DISCORD_VOICE_STT_CMD || "").trim();
+
+  if (rawUrl || explicitApiKey) {
+    const targetUrl = rawUrl || DEFAULT_VOICE_STT_URL;
+    const validated = validateVoiceSttUrl(targetUrl);
+    if (!validated.ok) {
+      log.warn("invalid voice STT HTTP configuration", { reason: validated.reason });
+      return {
+        backend: null,
+        url: null,
+        apiKey: null,
+        model,
+        cmd: null,
+        configError: validated.reason,
+      };
+    }
+    return {
+      backend: "http",
+      url: validated.url,
+      apiKey: explicitApiKey || openaiApiKey || null,
+      model,
+      cmd: null,
+      configError: null,
+    };
+  }
+
+  if (rawCmd) {
+    const tokenized = tokenizeVoiceSttCommand(rawCmd);
+    if (!tokenized.ok) {
+      log.warn("invalid voice STT CLI configuration", { reason: tokenized.reason });
+      return {
+        backend: null,
+        url: null,
+        apiKey: null,
+        model,
+        cmd: null,
+        configError: tokenized.reason,
+      };
+    }
+    return {
+      backend: "cli",
+      url: null,
+      apiKey: null,
+      model,
+      cmd: tokenized.argv,
+      configError: null,
+    };
+  }
+
+  if (openaiApiKey) {
+    return {
+      backend: "http",
+      url: DEFAULT_VOICE_STT_URL,
+      apiKey: openaiApiKey,
+      model,
+      cmd: null,
+      configError: null,
+    };
+  }
+
+  return {
+    backend: null,
+    url: null,
+    apiKey: null,
+    model,
+    cmd: null,
+    configError: null,
+  };
+}
+
+/** Return strictly sanitized public status (never includes keys, URLs, or command lines). */
+export function getVoiceSttPublicStatus(config: DiscordVoiceSttConfig): VoiceSttPublicStatus {
+  return {
+    voiceSttConfigured: config.backend !== null,
+    voiceSttBackend: config.backend,
+  };
+}
+
+function safeAudioExtension(filename: string, contentType?: string): string {
+  const match = filename.toLowerCase().match(/\.(ogg|mp3|wav|m4a|webm)$/);
+  if (match) return `.${match[1]}`;
+  const mime = (contentType || "").split(";")[0]!.trim().toLowerCase();
+  if (mime === "audio/mpeg" || mime === "audio/mp3") return ".mp3";
+  if (mime === "audio/wav" || mime === "audio/x-wav" || mime === "audio/wave") return ".wav";
+  if (mime === "audio/mp4" || mime === "audio/m4a" || mime === "audio/x-m4a") return ".m4a";
+  if (mime === "audio/webm") return ".webm";
+  return ".ogg";
+}
+
+function sanitizeAudioFilename(filename: string, contentType?: string): string {
+  const cleaned = filename
+    .replace(/[\\/]+/g, "_")
+    .replace(/[^A-Za-z0-9._-]/g, "_")
+    .replace(/^\.+/, "")
+    .slice(0, 80);
+  if (cleaned && /\.(ogg|mp3|wav|m4a|webm)$/i.test(cleaned)) return cleaned;
+  return `${cleaned || "voice-message"}${safeAudioExtension(filename, contentType)}`;
+}
+
+function defaultExecFileRunner(
+  file: string,
+  args: readonly string[],
+  options: { timeout: number; maxBuffer: number; windowsHide: boolean },
+): Promise<{ stdout: string; stderr: string }> {
+  return new Promise((resolve, reject) => {
+    nodeExecFile(file, [...args], { ...options, encoding: "utf8" }, (error, stdout, stderr) => {
+      if (error) {
+        reject(error);
+        return;
+      }
+      resolve({ stdout: String(stdout ?? ""), stderr: String(stderr ?? "") });
+    });
+  });
+}
+
+function extractTranscriptText(body: string, contentType: string): string {
+  const trimmed = body.trim();
+  if (!trimmed) return "";
+  const mime = contentType.split(";")[0]!.trim().toLowerCase();
+  if (mime === "text/plain") return trimmed;
+  try {
+    const parsed = JSON.parse(trimmed) as { text?: unknown };
+    if (typeof parsed?.text === "string") return parsed.text.trim();
+  } catch {
+    // Plain-text responses without explicit text/plain header still work cleanly.
+    if (!trimmed.startsWith("{") && !trimmed.startsWith("<")) {
+      return trimmed;
+    }
+  }
+  return "";
+}
+
+/**
+ * Transcribe an inbound audio buffer using the configured HTTP Whisper endpoint or
+ * local `execFile` CLI backend.
+ */
+export async function transcribeVoiceAudio(
+  input: { audio: Buffer; filename: string; contentType?: string },
+  opts: {
+    config: DiscordVoiceSttConfig;
+    tempDir?: string;
+    timeoutMs?: number;
+    fetchImpl?: typeof fetch;
+    execFileImpl?: ExecFileRunner;
+  },
+): Promise<VoiceTranscriptionResult> {
+  const { config } = opts;
+  if (config.backend === null) {
+    if (config.configError) {
+      return { ok: false, code: "invalid-config", error: config.configError };
+    }
+    return { ok: false, code: "unconfigured", error: VOICE_STT_UNCONFIGURED_HINT };
+  }
+
+  if (input.audio.length === 0) {
+    return { ok: false, code: "empty-audio", error: "Voice attachment is empty." };
+  }
+  if (input.audio.length > MAX_AUDIO_BYTES) {
+    return { ok: false, code: "too-large", error: "Voice attachment exceeds the 10.0MB limit." };
+  }
+
+  const timeoutMs = opts.timeoutMs ?? DEFAULT_VOICE_STT_TIMEOUT_MS;
+
+  if (config.backend === "http") {
+    const validated = validateVoiceSttUrl(config.url ?? "");
+    if (!validated.ok) {
+      return { ok: false, code: "invalid-config", error: validated.reason };
+    }
+    const fetchImpl = opts.fetchImpl ?? fetch;
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    try {
+      const mime = (input.contentType || "audio/ogg").split(";")[0]!.trim() || "audio/ogg";
+      const safeName = sanitizeAudioFilename(input.filename, mime);
+      const form = new FormData();
+      form.append("file", new Blob([new Uint8Array(input.audio)], { type: mime }), safeName);
+      form.append("model", config.model || DEFAULT_VOICE_STT_MODEL);
+      form.append("response_format", "json");
+
+      const headers: Record<string, string> = { Accept: "application/json, text/plain" };
+      if (config.apiKey) headers.Authorization = `Bearer ${config.apiKey}`;
+
+      const response = await fetchImpl(validated.url, {
+        method: "POST",
+        headers,
+        body: form,
+        redirect: "error",
+        signal: controller.signal,
+      });
+
+      if (!response.ok) {
+        log.warn("voice STT HTTP request failed", { status: response.status });
+        return {
+          ok: false,
+          code: "http-error",
+          error: `STT endpoint returned HTTP ${response.status}.`,
+        };
+      }
+
+      const declared = Number(response.headers.get("content-length"));
+      if (Number.isFinite(declared) && declared > MAX_VOICE_STT_RESPONSE_BYTES) {
+        log.warn("voice STT HTTP response exceeded size cap", { declared, limit: MAX_VOICE_STT_RESPONSE_BYTES });
+        return { ok: false, code: "http-error", error: "STT response exceeded size limit." };
+      }
+
+      const rawBuffer = Buffer.from(await response.arrayBuffer());
+      if (rawBuffer.length > MAX_VOICE_STT_RESPONSE_BYTES) {
+        log.warn("voice STT HTTP body exceeded size cap", { size: rawBuffer.length, limit: MAX_VOICE_STT_RESPONSE_BYTES });
+        return { ok: false, code: "http-error", error: "STT response exceeded size limit." };
+      }
+
+      const transcript = extractTranscriptText(
+        rawBuffer.toString("utf-8"),
+        response.headers.get("content-type") || "",
+      ).slice(0, MAX_VOICE_TRANSCRIPT_CHARS);
+
+      if (!transcript) {
+        return { ok: false, code: "empty-transcript", error: "Transcription returned empty text." };
+      }
+      log.info("voice message transcribed via HTTP", {
+        bytes: input.audio.length,
+        transcriptChars: transcript.length,
+      });
+      return { ok: true, transcript, backend: "http" };
+    } catch (error) {
+      const aborted = (error as { name?: string })?.name === "AbortError";
+      log.warn("voice STT HTTP error", { aborted, error: String(error) });
+      return {
+        ok: false,
+        code: "http-error",
+        error: aborted ? "STT request timed out." : "STT HTTP request failed.",
+      };
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  // Local CLI backend via execFile (never sh -c), with guaranteed temp-file cleanup.
+  if (!config.cmd || config.cmd.length === 0) {
+    return { ok: false, code: "invalid-config", error: "DISCORD_VOICE_STT_CMD is empty." };
+  }
+
+  const execFileImpl = opts.execFileImpl ?? defaultExecFileRunner;
+  const dir = opts.tempDir || path.join(os.tmpdir(), "pi-discord-voice");
+  const ext = safeAudioExtension(input.filename, input.contentType);
+  let tempPath: string | null = null;
+
+  try {
+    fs.mkdirSync(dir, { recursive: true });
+    for (let attempt = 0; attempt < 16; attempt++) {
+      const candidate = path.join(dir, `voice-${crypto.randomBytes(8).toString("hex")}${ext}`);
+      try {
+        fs.writeFileSync(candidate, input.audio, { flag: "wx", mode: 0o600 });
+        tempPath = candidate;
+        break;
+      } catch (err: any) {
+        if (err?.code === "EEXIST") continue;
+        throw err;
+      }
+    }
+    if (!tempPath) {
+      return { ok: false, code: "cli-error", error: "Could not create temporary voice file." };
+    }
+
+    const [executable, ...rawArgs] = config.cmd;
+    let substituted = false;
+    const args = rawArgs.map((arg) => {
+      if (arg.includes("{file}")) {
+        substituted = true;
+        return arg.replaceAll("{file}", tempPath!);
+      }
+      return arg;
+    });
+    if (!substituted) args.push(tempPath);
+
+    const { stdout } = await execFileImpl(executable!, args, {
+      timeout: timeoutMs,
+      maxBuffer: MAX_VOICE_STT_RESPONSE_BYTES,
+      windowsHide: true,
+    });
+    const transcript = stdout.trim().slice(0, MAX_VOICE_TRANSCRIPT_CHARS);
+    if (!transcript) {
+      return { ok: false, code: "empty-transcript", error: "Local STT command returned empty output." };
+    }
+    log.info("voice message transcribed via CLI", {
+      bytes: input.audio.length,
+      transcriptChars: transcript.length,
+    });
+    return { ok: true, transcript, backend: "cli" };
+  } catch (error) {
+    log.warn("voice STT CLI execution failed", { error: String(error) });
+    return { ok: false, code: "cli-error", error: "Local STT command failed." };
+  } finally {
+    if (tempPath) {
+      try {
+        fs.rmSync(tempPath, { force: true });
+      } catch (cleanupErr) {
+        log.warn("failed to remove temporary voice file", { error: String(cleanupErr) });
+      }
+    }
+  }
+}
+
+/**
+ * Format the channel confirmation echo so the user sees what was transcribed:
+ * `🎙️ *"<transcript>"*` (bounded safely for Discord's 2,000-char limit).
+ */
+export function formatVoiceTranscriptEcho(transcript: string): string {
+  const collapsed = transcript.trim().replace(/\s+/g, " ");
+  const clipped = collapsed.length > VOICE_ECHO_MAX_CHARS
+    ? `${collapsed.slice(0, VOICE_ECHO_MAX_CHARS)}…`
+    : collapsed;
+  // Escape markdown asterisks so italic wrapping stays intact.
+  const escaped = clipped.replace(/\*/g, "\\*");
+  return `🎙️ *"${escaped}"*`;
+}

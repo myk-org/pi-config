@@ -17,9 +17,12 @@ const log = createLogger("chat-attachments");
 export const MAX_INLINE_TEXT_BYTES = 100 * 1024;
 /** Images are base64'd and shipped over the websocket — Discord's default cap. */
 export const MAX_IMAGE_BYTES = 8 * 1024 * 1024;
+/** Voice/audio attachments downloaded for STT transcription. */
+export const MAX_AUDIO_BYTES = 10 * 1024 * 1024;
 /** Hard timeout for a Discord CDN fetch. */
 export const ATTACHMENT_FETCH_TIMEOUT_MS = 30_000;
 
+const AUDIO_EXTENSIONS = /\.(ogg|mp3|wav|m4a|webm)$/i;
 const TEXT_EXTENSIONS = /\.(txt|log|md|markdown|json|jsonc|yaml|yml|toml|csv|tsv|xml|html|css|scss|js|mjs|cjs|ts|tsx|jsx|py|sh|bash|zsh|go|java|kt|rs|rb|c|h|cpp|hpp|cs|php|sql|ini|cfg|conf|env|patch|diff|dockerfile|makefile)$/i;
 
 export interface DiscordAttachmentMeta {
@@ -31,6 +34,7 @@ export interface DiscordAttachmentMeta {
 
 export type AttachmentPlan =
   | { kind: "image"; filename: string; url: string; size: number }
+  | { kind: "audio"; filename: string; url: string; contentType: string; size: number }
   | { kind: "text"; filename: string; url: string; size: number }
   | { kind: "skipped-large"; filename: string; size: number; limit: number }
   | { kind: "skipped-binary"; filename: string; contentType: string; size: number }
@@ -38,6 +42,15 @@ export type AttachmentPlan =
 
 function filenameOf(att: DiscordAttachmentMeta): string {
   return att.filename || "attachment";
+}
+
+function inferAudioContentType(filename: string): string {
+  const lower = filename.toLowerCase();
+  if (lower.endsWith(".mp3")) return "audio/mpeg";
+  if (lower.endsWith(".wav")) return "audio/wav";
+  if (lower.endsWith(".m4a")) return "audio/mp4";
+  if (lower.endsWith(".webm")) return "audio/webm";
+  return "audio/ogg";
 }
 
 /**
@@ -60,6 +73,23 @@ export function classifyAttachment(att: DiscordAttachmentMeta): AttachmentPlan {
       return { kind: "skipped-large", filename, size, limit: MAX_IMAGE_BYTES };
     }
     return { kind: "image", filename, url: att.url, size };
+  }
+
+  const normalizedMime = contentType.split(";")[0]!.trim().toLowerCase();
+  const isAudio = normalizedMime.startsWith("audio/")
+    || (!normalizedMime.startsWith("video/") && AUDIO_EXTENSIONS.test(filename));
+  if (isAudio) {
+    if (size > MAX_AUDIO_BYTES) {
+      log.debug("audio attachment too large", { filename, size, limit: MAX_AUDIO_BYTES });
+      return { kind: "skipped-large", filename, size, limit: MAX_AUDIO_BYTES };
+    }
+    return {
+      kind: "audio",
+      filename,
+      url: att.url,
+      contentType: normalizedMime.startsWith("audio/") ? normalizedMime : inferAudioContentType(filename),
+      size,
+    };
   }
 
   const isText = contentType.startsWith("text/") || TEXT_EXTENSIONS.test(filename);

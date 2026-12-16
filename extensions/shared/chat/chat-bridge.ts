@@ -255,10 +255,24 @@ export function createChatBridge(host: ChatBridgeHost): ChatBridge {
   }
 
   async function publishFinal(text: string, stream: ChatSessionStream, target: ChatTarget): Promise<void> {
-    const chunks = chunkText(withLabel(labels.assistant, text), caps.maxMessageLength);
     const liveMessageId = stream.render.streamMessageId;
     stream.render.streamMessageId = null;
     stream.render.streamedText = "";
+    if (!text) return;
+    if (adapter.publishFinalText) {
+      try {
+        const handled = await queued(target.channelId, () =>
+          adapter.publishFinalText!(target, text, { label: labels.assistant, liveMessageId }),
+        );
+        if (handled) return;
+      } catch (error) {
+        log.warn("adapter publishFinalText failed, falling back to chunked text", {
+          channelId: target.channelId,
+          error: String(error),
+        });
+      }
+    }
+    const chunks = chunkText(withLabel(labels.assistant, text), caps.maxMessageLength);
     if (!chunks.length) return;
     if (liveMessageId && caps.supportsEdit && (await adapter.editText(target, liveMessageId, chunks[0]))) {
       for (const chunk of chunks.slice(1)) await queued(target.channelId, () => adapter.sendText(target, chunk));

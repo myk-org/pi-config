@@ -7,6 +7,7 @@
  */
 
 import { createLogger } from "../shared/logger.ts";
+import { resolveVoiceSttConfig, type DiscordVoiceSttConfig } from "./discord-voice.ts";
 
 const log = createLogger("pidash-discord-config");
 
@@ -31,6 +32,8 @@ export interface DiscordConfig {
   askChannelId: string | null;
   /** Channel lifecycle policy on session disconnect ("delete" | "archive" | "keep"). */
   channelCleanup: DiscordChannelCleanup;
+  /** Sanitized voice message STT configuration (HTTP Whisper or local execFile CLI). */
+  voiceStt: DiscordVoiceSttConfig;
   stateFile: string;
   envFile: string;
 }
@@ -91,6 +94,8 @@ export function resolveDiscordConfig(
     }
   }
 
+  const voiceStt = resolveVoiceSttConfig(env);
+
   const config: DiscordConfig = {
     token,
     allowedUsers,
@@ -102,6 +107,7 @@ export function resolveDiscordConfig(
     archiveCategoryId: (env.DISCORD_ARCHIVE_CATEGORY_ID || "").trim() || null,
     askChannelId: (env.DISCORD_ASK_CHANNEL_ID || "").trim() || null,
     channelCleanup,
+    voiceStt,
     promptTtlMs,
     stateFile: expandHome(env.PIDASH_DISCORD_STATE_FILE || "~/.pi/discord-state.json", home),
     envFile: expandHome(env.PIDASH_DISCORD_ENV_FILE || "~/.pi/discord.env", home),
@@ -112,6 +118,7 @@ export function resolveDiscordConfig(
     promptTtlMs,
     guildMode: Boolean(config.guildId),
     channelCleanup: config.channelCleanup,
+    voiceSttBackend: config.voiceStt.backend,
     stateFile: config.stateFile,
   });
   return { ok: true, config };

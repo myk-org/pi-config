@@ -144,6 +144,8 @@ pi-config/
 │   │   ├── discord-config.ts        # Discord bot env/config resolution, guild-channel settings, and allowlist parsing
 │   │   ├── discord-guild-channels.ts # Pure Discord server channel-per-session planner & lifecycle manager (slugging, disambiguation, topic codec, private overwrites, 50-channel cap, in-flight lock, grace timer)
 │   │   ├── discord-format.ts        # Discord message limits, mention suppression, and formatting defaults
+│   │   ├── discord-outbound-files.ts # Outbound Discord file attachments (.md/.diff/.txt) and concise previews for long replies/diffs (#1829)
+│   │   ├── discord-voice.ts         # Provider-agnostic Discord voice message STT (Whisper HTTP multipart & safe execFile CLI fallback) (#1829)
 │   │   ├── discord-commands.ts      # Slash-command payload canonicalization and diffing
 │   │   ├── discord-prompt-controls.ts # Discord button/select prompt control builders
 │   │   ├── discord-board.ts         # Forum session board planner

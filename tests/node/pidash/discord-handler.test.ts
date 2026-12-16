@@ -1189,4 +1189,157 @@ describe("discord messageCreate routing", () => {
       process.env.DISCORD_ALLOW_ALL = previousAllowAll;
     }
   });
+
+  it("replies with an actionable setup hint when a voice message arrives without STT configured", async () => {
+    const prevKey = process.env.DISCORD_VOICE_STT_API_KEY;
+    const prevUrl = process.env.DISCORD_VOICE_STT_URL;
+    const prevCmd = process.env.DISCORD_VOICE_STT_CMD;
+    const prevOpenAi = process.env.OPENAI_API_KEY;
+    delete process.env.DISCORD_VOICE_STT_API_KEY;
+    delete process.env.DISCORD_VOICE_STT_URL;
+    delete process.env.DISCORD_VOICE_STT_CMD;
+    delete process.env.OPENAI_API_KEY;
+    try {
+      const bot = startBot({ live: ["s2"], watchedSessionId: "s2", threads: {} });
+      const replies: string[] = [];
+      const voiceMsg = {
+        ...message("voice-unconfigured", "", [], { dm: true }),
+        attachments: new Map([
+          ["a1", { url: "https://cdn.discordapp.com/voice.ogg", name: "voice-message.ogg", contentType: "audio/ogg; codecs=opus", size: 2048 }],
+        ]),
+        reply: async (payload: any) => {
+          replies.push(typeof payload === "string" ? payload : String(payload?.content ?? ""));
+        },
+      };
+      await bot.handler(voiceMsg);
+      assert.equal(bot.sends.length, 0);
+      assert.equal(replies.length, 1);
+      assert.match(replies[0]!, /DISCORD_VOICE_STT_API_KEY/);
+    } finally {
+      if (prevKey !== undefined) process.env.DISCORD_VOICE_STT_API_KEY = prevKey;
+      if (prevUrl !== undefined) process.env.DISCORD_VOICE_STT_URL = prevUrl;
+      if (prevCmd !== undefined) process.env.DISCORD_VOICE_STT_CMD = prevCmd;
+      if (prevOpenAi !== undefined) process.env.OPENAI_API_KEY = prevOpenAi;
+    }
+  });
+
+  it("posts the transcribed voice echo in the channel", async () => {
+    const prevKey = process.env.DISCORD_VOICE_STT_API_KEY;
+    const prevUrl = process.env.DISCORD_VOICE_STT_URL;
+    const prevCmd = process.env.DISCORD_VOICE_STT_CMD;
+    const origFetch = globalThis.fetch;
+    delete process.env.DISCORD_VOICE_STT_CMD;
+    process.env.DISCORD_VOICE_STT_URL = "https://stt.example.com/v1/audio/transcriptions";
+    process.env.DISCORD_VOICE_STT_API_KEY = "test-voice-key"; // pragma: allowlist secret
+
+    globalThis.fetch = (async (input: any) => {
+      const url = String(input);
+      if (url.startsWith("https://cdn.discordapp.com/")) {
+        return new Response(Buffer.from("opus-bytes"), {
+          status: 200,
+          headers: { "content-type": "audio/ogg" },
+        });
+      }
+      if (url === "https://stt.example.com/v1/audio/transcriptions") {
+        return new Response(JSON.stringify({ text: "status of the build" }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      throw new Error(`unexpected fetch: ${url}`);
+    }) as typeof fetch;
+
+    try {
+      const bot = startBot({ live: ["s2"], watchedSessionId: "s2", threads: {} });
+      const replies: string[] = [];
+      const voiceMsg = {
+        ...message("voice-echo-ok", "", [], { dm: true }),
+        attachments: new Map([
+          ["a1", { url: "https://cdn.discordapp.com/voice.ogg", name: "voice-message.ogg", contentType: "audio/ogg; codecs=opus", size: 10 }],
+        ]),
+        reply: async (payload: any) => {
+          replies.push(typeof payload === "string" ? payload : String(payload?.content ?? ""));
+        },
+      };
+      await bot.handler(voiceMsg);
+      assert.deepEqual(replies, ['🎙️ *"status of the build"*']);
+    } finally {
+      globalThis.fetch = origFetch;
+      if (prevKey === undefined) delete process.env.DISCORD_VOICE_STT_API_KEY;
+      else process.env.DISCORD_VOICE_STT_API_KEY = prevKey;
+      if (prevUrl === undefined) delete process.env.DISCORD_VOICE_STT_URL;
+      else process.env.DISCORD_VOICE_STT_URL = prevUrl;
+      if (prevCmd === undefined) delete process.env.DISCORD_VOICE_STT_CMD;
+      else process.env.DISCORD_VOICE_STT_CMD = prevCmd;
+    }
+  });
+
+  it("forwards the transcribed voice message text straight to Pi", async () => {
+    const prevKey = process.env.DISCORD_VOICE_STT_API_KEY;
+    const prevUrl = process.env.DISCORD_VOICE_STT_URL;
+    const prevCmd = process.env.DISCORD_VOICE_STT_CMD;
+    const origFetch = globalThis.fetch;
+    delete process.env.DISCORD_VOICE_STT_CMD;
+    process.env.DISCORD_VOICE_STT_URL = "https://stt.example.com/v1/audio/transcriptions";
+    process.env.DISCORD_VOICE_STT_API_KEY = "test-voice-key-2"; // pragma: allowlist secret
+
+    globalThis.fetch = (async (input: any) => {
+      const url = String(input);
+      if (url.startsWith("https://cdn.discordapp.com/")) {
+        return new Response(Buffer.from("opus-bytes"), {
+          status: 200,
+          headers: { "content-type": "audio/ogg" },
+        });
+      }
+      if (url === "https://stt.example.com/v1/audio/transcriptions") {
+        return new Response(JSON.stringify({ text: "run the deploy script" }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      throw new Error(`unexpected fetch: ${url}`);
+    }) as typeof fetch;
+
+    try {
+      const bot = startBot({ live: ["s2"], watchedSessionId: "s2", threads: {} });
+      const voiceMsg = {
+        ...message("voice-forward-ok", "", [], { dm: true }),
+        attachments: new Map([
+          ["a1", { url: "https://cdn.discordapp.com/voice.ogg", name: "voice-message.ogg", contentType: "audio/ogg; codecs=opus", size: 10 }],
+        ]),
+        reply: async () => {},
+      };
+      await bot.handler(voiceMsg);
+      assert.equal(bot.sends.length, 1);
+      assert.equal((bot.sends[0] as any).text, "run the deploy script");
+    } finally {
+      globalThis.fetch = origFetch;
+      if (prevKey === undefined) delete process.env.DISCORD_VOICE_STT_API_KEY;
+      else process.env.DISCORD_VOICE_STT_API_KEY = prevKey;
+      if (prevUrl === undefined) delete process.env.DISCORD_VOICE_STT_URL;
+      else process.env.DISCORD_VOICE_STT_URL = prevUrl;
+      if (prevCmd === undefined) delete process.env.DISCORD_VOICE_STT_CMD;
+      else process.env.DISCORD_VOICE_STT_CMD = prevCmd;
+    }
+  });
+
+  it("uploads a long assistant response as a file attachment alongside a concise preview", async () => {
+    const bot = startBot({ live: ["s2"], watchedSessionId: "s2", threads: {} });
+    const client = built[built.length - 1]!;
+    const longMarkdown = `# Build Report\n\n${"- detail line about the deployment\n".repeat(150)}`;
+
+    for (const hook of bot.hooks) {
+      hook("s2", { type: "agent_start" });
+      hook("s2", { type: "message_update", assistantMessageEvent: { type: "text_delta", delta: longMarkdown } });
+      hook("s2", { type: "message_end", message: { role: "assistant" } });
+    }
+    await settle();
+    await new Promise((resolve) => setTimeout(resolve, 25));
+
+    const attachmentMsg = client.deliveries.find((d: any) => Array.isArray(d?.files) && d.files.length > 0);
+    assert.ok(attachmentMsg, "expected a Discord message with a file attachment");
+    assert.equal(attachmentMsg.files[0].name, "response.md");
+    assert.equal(attachmentMsg.files[0].attachment.toString("utf-8"), longMarkdown);
+    assert.ok(String(attachmentMsg.content).length <= 2000);
+  });
 });

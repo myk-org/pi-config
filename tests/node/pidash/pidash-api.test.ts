@@ -878,6 +878,8 @@ describe("pidash loopback /api/* surface", () => {
       askChannelId: "444444444444444444",
       askChannelName: "ask-user",
       cleanupMode: "archive",
+      voiceSttConfigured: false,
+      voiceSttBackend: null,
       mappedSessions: [
         {
           sessionId: "10:/repo/pi-config",
@@ -987,6 +989,8 @@ describe("pidash loopback /api/* surface", () => {
       askChannelId: null,
       askChannelName: null,
       cleanupMode: "archive",
+      voiceSttConfigured: false,
+      voiceSttBackend: null,
       mappedSessions: [],
       mappedSubagents: [],
     });
@@ -1051,5 +1055,68 @@ describe("pidash loopback /api/* surface", () => {
     assert.equal(live.mappedSessions.length, 1);
     assert.equal(live.mappedSubagents.length, 1);
     assert.equal(live.mappedSubagents[0]?.threadId, "th-live");
+  });
+
+  it("exposes sanitized HTTP voice STT status on /api/discord without leaking API keys or URLs", async () => {
+    const voiceHome = path.join(tmpRoot, "voice-http-home");
+    fs.mkdirSync(path.join(voiceHome, ".pi"), { recursive: true });
+    fs.writeFileSync(
+      path.join(voiceHome, ".pi", "discord.env"),
+      [
+        "DISCORD_BOT_TOKEN=bot-token-dummy", // pragma: allowlist secret
+        "DISCORD_ALLOWED_USERS=123456",
+        "DISCORD_VOICE_STT_URL=https://private-stt.internal/v1/audio/transcriptions?token=url-dummy-999", // pragma: allowlist secret
+        "DISCORD_VOICE_STT_API_KEY=voice-dummy-never-leak", // pragma: allowlist secret
+      ].join("\n"),
+    );
+    const router = createPidashApiRouter(
+      makeBaseDeps(tmpRoot, { homeDir: voiceHome, env: { HOME: voiceHome } }),
+    );
+    const { response } = await invokeRouter(router, { urlPath: "/api/discord" });
+    assert.equal(response.statusCode, 200);
+    const body = response.json();
+    assert.equal(body.voiceSttConfigured, true);
+    assert.equal(body.voiceSttBackend, "http");
+    assert.ok(!response.bodyText.includes("voice-dummy-never-leak"));
+    assert.ok(!response.bodyText.includes("url-dummy-999"));
+    assert.ok(!response.bodyText.includes("private-stt.internal"));
+  });
+
+  it("exposes sanitized CLI voice STT status on /api/discord without leaking the command string", async () => {
+    const cliHome = path.join(tmpRoot, "voice-cli-home");
+    fs.mkdirSync(path.join(cliHome, ".pi"), { recursive: true });
+    fs.writeFileSync(
+      path.join(cliHome, ".pi", "discord.env"),
+      [
+        "DISCORD_BOT_TOKEN=bot-token-dummy", // pragma: allowlist secret
+        "DISCORD_ALLOWED_USERS=123456",
+        "DISCORD_VOICE_STT_CMD=/opt/custom-whisper/bin/whisper-cli -m /private/model.bin -f {file}",
+      ].join("\n"),
+    );
+    const router = createPidashApiRouter(
+      makeBaseDeps(tmpRoot, { homeDir: cliHome, env: { HOME: cliHome } }),
+    );
+    const { response } = await invokeRouter(router, { urlPath: "/api/discord" });
+    assert.equal(response.statusCode, 200);
+    const body = response.json();
+    assert.equal(body.voiceSttConfigured, true);
+    assert.equal(body.voiceSttBackend, "cli");
+    assert.ok(!response.bodyText.includes("custom-whisper"));
+    assert.ok(!response.bodyText.includes("/private/model.bin"));
+  });
+
+  it("reports voiceSttConfigured false on /api/discord when no STT backend is configured", async () => {
+    const noVoiceHome = path.join(tmpRoot, "voice-none-home");
+    fs.mkdirSync(path.join(noVoiceHome, ".pi"), { recursive: true });
+    fs.writeFileSync(
+      path.join(noVoiceHome, ".pi", "discord.env"),
+      "DISCORD_BOT_TOKEN=bot-token\nDISCORD_ALLOWED_USERS=123456\n", // pragma: allowlist secret
+    );
+    const router = createPidashApiRouter(
+      makeBaseDeps(tmpRoot, { homeDir: noVoiceHome, env: { HOME: noVoiceHome } }),
+    );
+    const body = (await invokeRouter(router, { urlPath: "/api/discord" })).response.json();
+    assert.equal(body.voiceSttConfigured, false);
+    assert.equal(body.voiceSttBackend, null);
   });
 });

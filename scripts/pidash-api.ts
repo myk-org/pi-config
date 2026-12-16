@@ -114,6 +114,7 @@ import {
   type PiClient,
 } from "./pidash-session-state.ts";
 import { parseEnvFile, resolveDiscordConfig, type DiscordChannelCleanup } from "../extensions/pidash/discord-config.ts";
+import { getVoiceSttPublicStatus } from "../extensions/pidash/discord-voice.ts";
 import type {
   DiscordGuildStatusSnapshot,
   DiscordMappedSessionView,
@@ -414,6 +415,9 @@ function sanitizeDiscordSnapshot(raw: DiscordGuildStatusSnapshot): DiscordGuildS
               : "active",
         }))
     : [];
+  const voiceSttBackend =
+    raw.voiceSttBackend === "http" || raw.voiceSttBackend === "cli" ? raw.voiceSttBackend : null;
+  const voiceSttConfigured = raw.voiceSttConfigured === true;
   return {
     enabled: Boolean(raw.enabled),
     mode,
@@ -427,6 +431,8 @@ function sanitizeDiscordSnapshot(raw: DiscordGuildStatusSnapshot): DiscordGuildS
     askChannelName:
       typeof raw.askChannelName === "string" && raw.askChannelName.trim() ? raw.askChannelName.trim() : null,
     cleanupMode,
+    voiceSttConfigured,
+    voiceSttBackend,
     mappedSessions,
     mappedSubagents,
   };
@@ -452,6 +458,8 @@ export function collectDiscord(
       askChannelId: null,
       askChannelName: null,
       cleanupMode: snapshot.cleanupMode,
+      voiceSttConfigured: Boolean(snapshot.voiceSttConfigured),
+      voiceSttBackend: snapshot.voiceSttBackend ?? null,
       mappedSessions: [],
       mappedSubagents: [],
     };
@@ -486,11 +494,14 @@ export function collectDiscord(
       askChannelId: null,
       askChannelName: null,
       cleanupMode: "delete",
+      voiceSttConfigured: false,
+      voiceSttBackend: null,
       mappedSessions: [],
       mappedSubagents: [],
     };
   }
   const { config } = resolved;
+  const voiceStatus = getVoiceSttPublicStatus(config.voiceStt);
   if (!config.guildId) {
     return {
       enabled: true,
@@ -501,6 +512,7 @@ export function collectDiscord(
       askChannelId: null,
       askChannelName: null,
       cleanupMode: config.channelCleanup,
+      ...voiceStatus,
       mappedSessions: [],
       mappedSubagents: [],
     };
@@ -534,6 +546,7 @@ export function collectDiscord(
     askChannelId: persistedAsk?.channelId ?? config.askChannelId,
     askChannelName: persistedAsk?.channelName ?? null,
     cleanupMode: config.channelCleanup,
+    ...voiceStatus,
     mappedSessions,
     mappedSubagents: [],
   });
