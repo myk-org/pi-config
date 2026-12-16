@@ -162,12 +162,12 @@ def test_symlink_loop_terminates_cleanly(tmp_path: Path) -> None:
 # ── Reachability probes & TTL cache ──────────────────────────────────────
 
 
-def test_tcp_reachability_probe_and_ttl_cache(monkeypatch: pytest.MonkeyPatch) -> None:
-    """TCP reachability returns True for listening port, False for closed port, and caches per TTL."""
+def test_tcp_reachability_probe_and_ttl_cache(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """TCP + VFS probe returns True for live mount, False for closed port or stalled mount, and caches per TTL."""
     srv, port = _start_tcp_listener()
     try:
         mount = network_mounts.NetworkMount(
-            mountpoint="/mnt/nfs/live",
+            mountpoint=str(tmp_path),
             fstype="nfs4",
             source="127.0.0.1:/",
             options=f"rw,port={port}",
@@ -184,33 +184,127 @@ def test_tcp_reachability_probe_and_ttl_cache(monkeypatch: pytest.MonkeyPatch) -
         assert network_mounts.is_network_mount_reachable(mount, tcp_timeout=0.5, cache_ttl=30.0) is True
         assert network_mounts.is_network_mount_reachable(mount, tcp_timeout=0.5, cache_ttl=30.0) is True
         assert len(calls) == 1
+
+        # Listening port on a wedged/stalled mount still returns False when subprocess stat fails.
+        network_mounts.clear_caches()
+        monkeypatch.setattr(network_mounts, "_probe_subprocess", lambda _mp, _t: False)
+        assert network_mounts.is_network_mount_reachable(mount, tcp_timeout=0.5, cache_ttl=0.0) is False
     finally:
         srv.close()
 
     network_mounts.clear_caches()
-    # Port is now closed -> probe returns False quickly.
+    # Port is now closed -> probe returns False quickly without spawning a subprocess.
     assert network_mounts.is_network_mount_reachable(mount, tcp_timeout=0.2, cache_ttl=30.0) is False
 
 
+def test_parse_proc_mounts_preserves_unicode_whitespace() -> None:
+    """/proc/mounts parsing splits strictly on ASCII space/tab and '\\n', preserving Unicode spaces."""
+    mp = "/mnt/nfs/media\u00a0server\u3000dir"
+    proc_text = f"/dev/sda1 / ext4 rw 0 0\n192.168.10.44:/ {mp} nfs4 rw 0 0\n"
+    entries = network_mounts.parse_proc_mounts(proc_text)
+    found = network_mounts.find_network_mount(f"{mp}/repo", mounts=entries)
+    assert found is not None
+    assert found.mountpoint == mp
+    assert found.fstype == "nfs4"
+
+
+def test_is_path_on_unreachable_network_mount_public_helper(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Public bool helper exercises real /proc/mounts matching for local, reachable, and unreachable mounts."""
+    srv, port = _start_tcp_listener()
+    live_dir = tmp_path / "live-nfs"
+    live_dir.mkdir()
+    try:
+        mounts_file = tmp_path / "proc_mounts"
+        mounts_file.write_text(
+            "\n".join([
+                "/dev/sda1 / ext4 rw 0 0",
+                f"127.0.0.1:/ {live_dir} nfs4 rw,port={port} 0 0",
+                "192.0.2.1:/ /mnt/nfs/dead nfs4 rw 0 0",
+            ])
+            + "\n",
+            encoding="utf-8",
+        )
+        monkeypatch.setattr(network_mounts, "PROC_MOUNTS_PATH", mounts_file)
+        real_connect = network_mounts._connect_tcp
+        monkeypatch.setattr(
+            network_mounts,
+            "_connect_tcp",
+            lambda h, p, t: False if h == "192.0.2.1" else real_connect(h, p, t),
+        )
+
+        assert network_mounts.is_path_on_unreachable_network_mount("/mnt/nfs/dead/repo") is True
+        assert network_mounts.is_path_on_unreachable_network_mount(live_dir / "repo") is False
+        assert network_mounts.is_path_on_unreachable_network_mount(tmp_path / "local-file") is False
+    finally:
+        srv.close()
+
+
+def test_hostname_dns_stall_is_bounded_by_timeout(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Hostname DNS lookup stall is bounded by tcp_timeout rather than blocking startup."""
+
+    def slow_create_connection(*_args: Any, **_kwargs: Any) -> Any:
+        time.sleep(5.0)
+        raise OSError("slow dns")
+
+    monkeypatch.setattr(network_mounts.socket, "create_connection", slow_create_connection)
+    t0 = time.monotonic()
+    ok = network_mounts._probe_tcp("nas.home.lan", 2049, 0.15)
+    elapsed = time.monotonic() - t0
+    assert ok is False
+    assert elapsed < 0.6
+
+
+def test_cifs_and_fuse_reachable_and_unreachable_probes(tmp_path: Path) -> None:
+    """is_network_mount_reachable covers reachable/unreachable CIFS and reachable FUSE mounts."""
+    srv, port = _start_tcp_listener()
+    try:
+        cifs_mount = network_mounts.NetworkMount(
+            mountpoint=str(tmp_path),
+            fstype="cifs",
+            source="//127.0.0.1/share",
+            options=f"rw,port={port}",
+        )
+        assert network_mounts.is_network_mount_reachable(cifs_mount, tcp_timeout=0.5, cache_ttl=0.0) is True
+    finally:
+        srv.close()
+
+    # Closed port -> unreachable CIFS.
+    assert network_mounts.is_network_mount_reachable(cifs_mount, tcp_timeout=0.2, cache_ttl=0.0) is False
+
+    # Existing local dir -> reachable FUSE subprocess probe exits 0.
+    fuse_mount = network_mounts.NetworkMount(
+        mountpoint=str(tmp_path),
+        fstype="fuse.sshfs",
+        source="user@host:/data",
+    )
+    assert network_mounts.is_network_mount_reachable(fuse_mount, subprocess_timeout=1.5, cache_ttl=0.0) is True
+
+
 def test_fuse_subprocess_probe_timeout_returns_without_blocking(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Timed-out FUSE subprocess probe kills child and returns False immediately without blocking on wait()."""
+    """Timed-out FUSE probe kills child, returns False immediately, and deduplicates subsequent checks."""
     mount = network_mounts.NetworkMount(
         mountpoint="/mnt/sshfs/slow",
         fstype="fuse.sshfs",
         source="user@remote:/data",
     )
 
+    spawned = 0
     killed: list[bool] = []
-    reaped: list[bool] = []
+    release_reap = threading.Event()
 
     class FakeHangingPopen:
         def __init__(self, *_args: Any, **kwargs: Any) -> None:
+            nonlocal spawned
+            spawned += 1
             assert kwargs.get("start_new_session") is True
+
+        def poll(self) -> int | None:
+            return None if not release_reap.is_set() else -9
 
         def wait(self, timeout: float | None = None) -> int:
             if timeout is not None:
                 raise subprocess.TimeoutExpired(cmd="fake", timeout=timeout)
-            reaped.append(True)
+            release_reap.wait(timeout=2.0)
             return -9
 
         def kill(self) -> None:
@@ -218,12 +312,20 @@ def test_fuse_subprocess_probe_timeout_returns_without_blocking(monkeypatch: pyt
 
     monkeypatch.setattr(network_mounts.subprocess, "Popen", FakeHangingPopen)
 
-    t0 = time.monotonic()
-    reachable = network_mounts.is_network_mount_reachable(mount, subprocess_timeout=0.2, cache_ttl=0.0)
-    elapsed = time.monotonic() - t0
-    assert reachable is False
-    assert killed == [True]
-    assert elapsed < 1.0
+    try:
+        t0 = time.monotonic()
+        reachable = network_mounts.is_network_mount_reachable(mount, subprocess_timeout=0.2, cache_ttl=0.0)
+        elapsed = time.monotonic() - t0
+        assert reachable is False
+        assert killed == [True]
+        assert elapsed < 1.0
+        assert spawned == 1
+
+        # Second check while child is still hung reuses in-flight state instead of spawning another child.
+        assert network_mounts.is_network_mount_reachable(mount, subprocess_timeout=0.2, cache_ttl=0.0) is False
+        assert spawned == 1
+    finally:
+        release_reap.set()
 
 
 # ── statuspage_server.py integration ─────────────────────────────────────
@@ -594,3 +696,178 @@ def test_statuspage_skips_unreachable_nfs_peer_cwd_and_cli_repo_path(
     rc = statuspage_mod.main(["--repo-path", "/mnt/nfs/mediaserver/repo"])
     assert rc == 1
     assert "network mount unavailable" in capsys.readouterr().err
+
+
+def test_local_repo_with_unreachable_git_or_pi_symlink_is_guarded(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Local checkouts whose .git or .pi points into an unreachable NFS share never hang."""
+    mounts_file = tmp_path / "proc_mounts"
+    mounts_file.write_text(
+        "/dev/sda1 / ext4 rw 0 0\n192.0.2.1:/ /mnt/nfs/mediaserver nfs4 rw 0 0\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(network_mounts, "PROC_MOUNTS_PATH", mounts_file)
+    monkeypatch.setattr(network_mounts, "_probe_tcp", lambda _h, _p, _t: False)
+
+    real_stat = os.stat
+    real_resolve = Path.resolve
+    monkeypatch.setattr(
+        os,
+        "stat",
+        lambda p, *a, **k: (
+            (_ for _ in ()).throw(AssertionError(f"stat on NFS: {p}"))
+            if str(p).startswith("/mnt/nfs/mediaserver")
+            else real_stat(p, *a, **k)
+        ),
+    )
+    monkeypatch.setattr(
+        Path,
+        "resolve",
+        lambda self, *a, **k: (
+            (_ for _ in ()).throw(AssertionError(f"resolve on NFS: {self}"))
+            if str(self).startswith("/mnt/nfs/mediaserver")
+            else real_resolve(self, *a, **k)
+        ),
+    )
+
+    # 1. Local checkout whose .git is a symlink into dead NFS.
+    git_sym_repo = tmp_path / "git-sym-repo"
+    git_sym_repo.mkdir()
+    (git_sym_repo / ".git").symlink_to("/mnt/nfs/mediaserver/ext.git")
+    assert statuspage_server._classify_repo_root(git_sym_repo) == "network_unavailable"
+    sym_target = statuspage_server.RepoTarget(
+        slug="git-sym",
+        label="git-sym",
+        repo_path=git_sym_repo,
+        out_dir=tmp_path / "out-sym",
+    )
+    assert statuspage_server._target_unavailable_mount(sym_target) is not None
+
+    # 2. Local checkout whose .git gitfile points into dead NFS.
+    gitfile_repo = tmp_path / "gitfile-repo"
+    gitfile_repo.mkdir()
+    (gitfile_repo / ".git").write_text("gitdir: /mnt/nfs/mediaserver/worktree.git\n", encoding="utf-8")
+    assert statuspage_server._classify_repo_root(gitfile_repo) == "network_unavailable"
+    gf_target = statuspage_server.RepoTarget(
+        slug="gitfile",
+        label="gitfile",
+        repo_path=gitfile_repo,
+        out_dir=tmp_path / "out-gf",
+    )
+    assert statuspage_server._target_unavailable_mount(gf_target) is not None
+
+    # 3. Local valid repo whose .pi dir is symlinked to dead NFS -> _load_hub_targets & statuspage CLI don't hang.
+    pi_sym_repo = tmp_path / "pi-sym-repo"
+    _init_git_repo(pi_sym_repo)
+    (pi_sym_repo / ".pi").symlink_to("/mnt/nfs/mediaserver/dot-pi")
+    reg_path = tmp_path / "repos.json"
+    reg_path.write_text(
+        json.dumps({"repos": [{"label": "pi-sym-repo", "repo_path": str(pi_sym_repo)}]}),
+        encoding="utf-8",
+    )
+    targets, _used, _seen = statuspage_server._load_hub_targets(reg_path)
+    assert [t.slug for t in targets] == ["pi-sym-repo"]
+
+    rc = statuspage_mod.main(["--repo-path", str(pi_sym_repo)])
+    assert rc == 1
+    assert "network mount unavailable" in capsys.readouterr().err
+
+    # 4. Custom --config on unreachable NFS aborts cleanly before reading.
+    clean_repo = tmp_path / "clean-repo"
+    _init_git_repo(clean_repo)
+    rc_cfg = statuspage_mod.main(["--repo-path", str(clean_repo), "--config", "/mnt/nfs/mediaserver/work-status.json"])
+    assert rc_cfg == 1
+    assert "network mount unavailable" in capsys.readouterr().err
+
+
+def test_hub_startup_skips_unreachable_cli_repo_and_binds_promptly(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """In hub mode, an unreachable CLI --repo-dir is skipped without aborting startup, and /api/health binds <1s."""
+    local_repo = tmp_path / "local-repo"
+    _init_git_repo(local_repo)
+    reg_path = tmp_path / "repos.json"
+    reg_path.write_text(
+        json.dumps({
+            "repos": [
+                {"label": "local-repo", "repo_path": str(local_repo), "out_dir": str(tmp_path / "out-local")},
+                {"label": "nfs-repo", "repo_path": "/mnt/nfs/mediaserver/saved-repo"},
+            ]
+        }),
+        encoding="utf-8",
+    )
+
+    mounts_file = tmp_path / "proc_mounts"
+    mounts_file.write_text(
+        "/dev/sda1 / ext4 rw 0 0\n192.0.2.1:/ /mnt/nfs/mediaserver nfs4 rw 0 0\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(network_mounts, "PROC_MOUNTS_PATH", mounts_file)
+    monkeypatch.setattr(network_mounts, "_probe_tcp", lambda _h, _p, _t: False)
+
+    parser = statuspage_server.build_parser()
+    args = parser.parse_args([
+        "--hub",
+        "--registry",
+        str(reg_path),
+        "--repo-dir",
+        "/mnt/nfs/mediaserver/cli-repo",
+    ])
+    t0 = time.monotonic()
+    targets, multi = statuspage_server.build_targets(args)
+    assert multi is True
+    assert [t.slug for t in targets] == ["local-repo", "nfs-repo"]
+
+    stop_event = threading.Event()
+    server = statuspage_server.StatusPageHTTPServer(
+        ("127.0.0.1", 0),
+        statuspage_server.StatusPageHandler,
+        targets=targets,
+        multi_repo=multi,
+        stop_event=stop_event,
+        hub_mode=True,
+        registry_path=reg_path,
+        auto_refresh=statuspage_server.AutoRefreshManager(fixed_interval_minutes=0),
+    )
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        conn = http.client.HTTPConnection("127.0.0.1", server.server_port, timeout=2)
+        conn.request("GET", "/api/health")
+        resp = conn.getresponse()
+        health = json.loads(resp.read().decode("utf-8"))
+        conn.close()
+        elapsed = time.monotonic() - t0
+        assert resp.status == 200
+        assert health["status"] == "ok"
+        assert health["repos"] == 2
+        assert elapsed < 1.0
+    finally:
+        stop_event.set()
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+
+
+def test_usage_db_skips_unreachable_explicit_peers_and_projects_dirs(monkeypatch: pytest.MonkeyPatch) -> None:
+    """_load_coms_peer_records and _load_supervised_registry_entries skip unreachable network mounts."""
+    fake_mount = network_mounts.NetworkMount("/mnt/nfs/mediaserver", "nfs4", "192.168.10.44:/")
+    monkeypatch.setattr(
+        network_mounts,
+        "get_unreachable_network_mount",
+        lambda path, **_kw: fake_mount if str(path).startswith("/mnt/nfs/mediaserver") else None,
+    )
+    real_stat = os.stat
+    monkeypatch.setattr(
+        os,
+        "stat",
+        lambda p, *a, **k: (
+            (_ for _ in ()).throw(AssertionError(f"stat on NFS: {p}"))
+            if str(p).startswith("/mnt/nfs/mediaserver")
+            else real_stat(p, *a, **k)
+        ),
+    )
+
+    assert usage_db._load_coms_peer_records(Path("/mnt/nfs/mediaserver/coms/peers")) == []
+    assert usage_db._load_supervised_registry_entries(Path("/mnt/nfs/mediaserver/coms"), set()) == []

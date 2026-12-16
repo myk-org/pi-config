@@ -804,7 +804,19 @@ def _is_verified_project_key(project_key: str) -> bool:
 
 def _load_coms_peer_records(peers_dir: Path | None) -> list[dict[str, Any]]:
     """Load supervision JSON records from ``<coms_dir>/peers/*.json`` safely."""
-    if peers_dir is None or not peers_dir.is_dir():
+    if peers_dir is None:
+        return []
+    mount = _unavailable_network_mount(peers_dir)
+    if mount is not None:
+        log.warning(
+            "network_mount_unavailable action=skip_coms_peers path=%s mountpoint=%s fstype=%s source=%s",
+            peers_dir,
+            mount.mountpoint,
+            mount.fstype,
+            mount.source,
+        )
+        return []
+    if not peers_dir.is_dir():
         return []
     records: list[dict[str, Any]] = []
     try:
@@ -835,6 +847,16 @@ def _load_supervised_registry_entries(
     record in ``peers/*.json`` or carrying ``supervised=True`` / ``container``).
     """
     projects_dir = coms_root / "projects"
+    mount = _unavailable_network_mount(projects_dir)
+    if mount is not None:
+        log.warning(
+            "network_mount_unavailable action=skip_coms_projects path=%s mountpoint=%s fstype=%s source=%s",
+            projects_dir,
+            mount.mountpoint,
+            mount.fstype,
+            mount.source,
+        )
+        return []
     if not projects_dir.is_dir():
         return []
     entries: list[dict[str, Any]] = []

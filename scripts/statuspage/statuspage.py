@@ -691,7 +691,8 @@ def _load_pi_config_statuspage_settings(repo_path: str | Path) -> dict[str, Any]
 
     # Highest layer: project .pi/pi-config-settings.json overrides both env and global.
     project_file = Path(repo_path) / ".pi" / "pi-config-settings.json"
-    _apply_statuspage_settings_file(resolved, project_file)
+    if _unavailable_network_mount(project_file) is None:
+        _apply_statuspage_settings_file(resolved, project_file)
 
     return resolved
 
@@ -711,7 +712,9 @@ def load_config(repo_path: str | Path, config_path: str | Path | None = None) ->
     cfg.update(pi_settings)
 
     chosen = Path(config_path) if config_path else (Path(repo_path) / ".pi" / "work-status.json")
-    if chosen.is_file():
+    if _unavailable_network_mount(chosen) is not None:
+        log.warning("network_mount_unavailable action=skip_config path=%s", chosen)
+    elif chosen.is_file():
         try:
             raw = json.loads(chosen.read_text(encoding="utf-8"))
         except (OSError, json.JSONDecodeError) as exc:
@@ -2102,7 +2105,7 @@ def _is_supervised_pidash_peer(raw: dict[str, Any]) -> bool:
 
 def _load_supervision_records(peers_dir: Path) -> list[dict[str, Any]]:
     """Read supervision metadata JSON files from ``~/.pi/coms/peers/``."""
-    if not peers_dir.is_dir():
+    if _unavailable_network_mount(peers_dir) is not None or not peers_dir.is_dir():
         return []
     try:
         files = sorted(peers_dir.glob("*.json"))
@@ -4932,6 +4935,22 @@ def main(argv: list[str] | None = None) -> int:
         )
         return 1
     repo_path = str(Path(args.repo_path).resolve())
+    if args.config:
+        cfg_mount = _unavailable_network_mount(args.config)
+        if cfg_mount is not None:
+            log.warning(
+                "network_mount_unavailable action=abort_generate_config path=%s mountpoint=%s fstype=%s source=%s",
+                args.config,
+                cfg_mount.mountpoint,
+                cfg_mount.fstype,
+                cfg_mount.source,
+            )
+            print(
+                f"statuspage: network mount unavailable: {args.config} "
+                f"(mount {cfg_mount.mountpoint}, {cfg_mount.fstype})",
+                file=sys.stderr,
+            )
+            return 1
     cfg = load_config(repo_path, config_path=args.config or None)
     repo = args.repo or str(cfg.get("repo") or "") or discover_repo(repo_path)
     default_branch = str(cfg.get("default_branch") or "main")
@@ -4956,7 +4975,23 @@ def main(argv: list[str] | None = None) -> int:
             return 1
         out = raw_out_abs.resolve()
     else:
-        out = (Path(repo_path) / ".pi" / "tmp" / "statuspage").resolve()
+        default_out = Path(repo_path) / ".pi" / "tmp" / "statuspage"
+        default_out_mount = _unavailable_network_mount(default_out)
+        if default_out_mount is not None:
+            log.warning(
+                "network_mount_unavailable action=abort_generate_default_out path=%s mountpoint=%s fstype=%s source=%s",
+                default_out,
+                default_out_mount.mountpoint,
+                default_out_mount.fstype,
+                default_out_mount.source,
+            )
+            print(
+                f"statuspage: network mount unavailable: {default_out} "
+                f"(mount {default_out_mount.mountpoint}, {default_out_mount.fstype})",
+                file=sys.stderr,
+            )
+            return 1
+        out = default_out.resolve()
     out.mkdir(parents=True, exist_ok=True)
 
     try:
