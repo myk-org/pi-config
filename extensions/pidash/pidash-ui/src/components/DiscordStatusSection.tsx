@@ -32,6 +32,9 @@ export interface DiscordStatusData {
   archiveCategoryId: string | null;
   askChannelId?: string | null;
   askChannelName?: string | null;
+  prChannelId?: string | null;
+  prChannelName?: string | null;
+  prAlertsEnabled?: boolean;
   cleanupMode: "archive" | "delete" | "keep";
   commands?: string[];
   mappedSessions: DiscordMappedSession[];
@@ -75,6 +78,9 @@ export function DiscordStatusSection() {
         archiveCategoryId: typeof raw.archiveCategoryId === "string" ? raw.archiveCategoryId : null,
         askChannelId: typeof raw.askChannelId === "string" ? raw.askChannelId : null,
         askChannelName: typeof raw.askChannelName === "string" ? raw.askChannelName : null,
+        prChannelId: typeof raw.prChannelId === "string" ? raw.prChannelId : null,
+        prChannelName: typeof raw.prChannelName === "string" ? raw.prChannelName : null,
+        prAlertsEnabled: raw.prAlertsEnabled === true,
         cleanupMode:
           raw.cleanupMode === "archive" || raw.cleanupMode === "delete" || raw.cleanupMode === "keep"
             ? raw.cleanupMode
@@ -202,6 +208,16 @@ export function DiscordStatusSection() {
                     {status.askChannelId
                       ? `${status.askChannelName ? `#${status.askChannelName} ` : ""}(${status.askChannelId})`
                       : "none"}
+                  </span>
+                </div>
+                <div>
+                  <span className="text-muted-foreground">PR Ready Channel: </span>
+                  <span className="font-mono text-foreground">
+                    {!status.prAlertsEnabled
+                      ? "disabled"
+                      : status.prChannelId
+                        ? `${status.prChannelName ? `#${status.prChannelName} ` : ""}(${status.prChannelId})`
+                        : "enabled (pending)"}
                   </span>
                 </div>
                 <div>

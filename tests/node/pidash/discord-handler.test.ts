@@ -145,6 +145,7 @@ function startBot(opts: {
   /** Optional persisted guildChannels mappings for server reply targets. */
   guildChannels?: Record<string, { channelId: string; channelName: string; guildId: string; status: "active" | "archived" | "kept"; updatedAt: number }>;
   guildAskChannel?: { channelId: string; channelName: string; guildId: string; updatedAt: number };
+  guildPrChannel?: { channelId: string; channelName: string; guildId: string; updatedAt: number };
   restore?: boolean;
 }): Bot {
   const users: Record<string, unknown> = {
@@ -170,6 +171,7 @@ function startBot(opts: {
       users,
       ...(opts.guildChannels ? { guildChannels: opts.guildChannels } : {}),
       ...(opts.guildAskChannel ? { guildAskChannel: opts.guildAskChannel } : {}),
+      ...(opts.guildPrChannel ? { guildPrChannel: opts.guildPrChannel } : {}),
     }));
   }
   const sends: Sent[] = [];
@@ -1188,6 +1190,32 @@ describe("discord messageCreate routing (dedicated server mode)", () => {
       respond: async (choices: any[]) => { otherGuildResponded.push(choices); },
     });
     assert.deepEqual(otherGuildResponded, [[]]);
+  });
+
+  it("returns empty /model autocomplete in #pr-ready", async () => {
+    const prChan = "chan-pr-ready";
+    const bot = startBot({
+      live: ["s1"],
+      watchedSessionId: "s1",
+      threads: {},
+      guildPrChannel: {
+        channelId: prChan,
+        channelName: "pr-ready",
+        guildId: GUILD_ID,
+        updatedAt: Date.now(),
+      },
+    });
+    const responded: any[] = [];
+    await bot.interaction({
+      user: { id: USER, username: "tester" },
+      channelId: prChan,
+      guildId: GUILD_ID,
+      commandName: "model",
+      isAutocomplete: () => true,
+      options: { getFocused: () => ({ name: "value", value: "" }) },
+      respond: async (choices: any[]) => { responded.push(choices); },
+    });
+    assert.deepEqual(responded, [[]]);
   });
 
   it("rejects forged modal opens on non-freeText approval prompts", async () => {

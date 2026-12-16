@@ -833,6 +833,7 @@ describe("pidash loopback /api/* surface", () => {
         "DISCORD_CATEGORY_ID=222222222222222222",
         "DISCORD_ARCHIVE_CATEGORY_ID=333333333333333333",
         "DISCORD_ASK_CHANNEL_ID=444444444444444444",
+        "DISCORD_PR_CHANNEL_ID=555555555555555555",
         "DISCORD_CHANNEL_CLEANUP=archive",
       ].join("\n"),
       "utf8",
@@ -845,6 +846,12 @@ describe("pidash loopback /api/* surface", () => {
         guildAskChannel: {
           channelId: "444444444444444444",
           channelName: "ask-user",
+          guildId: "999999999999999999",
+          updatedAt: 1_750_000_000_000,
+        },
+        guildPrChannel: {
+          channelId: "555555555555555555",
+          channelName: "pr-ready",
           guildId: "999999999999999999",
           updatedAt: 1_750_000_000_000,
         },
@@ -877,6 +884,9 @@ describe("pidash loopback /api/* surface", () => {
       archiveCategoryId: "333333333333333333",
       askChannelId: "444444444444444444",
       askChannelName: "ask-user",
+      prChannelId: "555555555555555555",
+      prChannelName: "pr-ready",
+      prAlertsEnabled: true,
       cleanupMode: "archive",
       commands: [],
       mappedSessions: [
@@ -948,6 +958,9 @@ describe("pidash loopback /api/* surface", () => {
           archiveCategoryId: "arch-private",
           askChannelId: "ask-private",
           askChannelName: "ask-user",
+          prChannelId: "pr-private",
+          prChannelName: "pr-ready",
+          prAlertsEnabled: true,
           cleanupMode: "archive",
           mappedSessions: [
             {
@@ -987,6 +1000,9 @@ describe("pidash loopback /api/* surface", () => {
       archiveCategoryId: null,
       askChannelId: null,
       askChannelName: null,
+      prChannelId: null,
+      prChannelName: null,
+      prAlertsEnabled: true,
       cleanupMode: "archive",
       commands: [],
       mappedSessions: [],
@@ -1043,6 +1059,9 @@ describe("pidash loopback /api/* surface", () => {
           archiveCategoryId: "cat-arch",
           askChannelId: "ask-live",
           askChannelName: "ask-user",
+          prChannelId: "pr-live",
+          prChannelName: "pr-ready",
+          prAlertsEnabled: true,
           cleanupMode: "delete",
           commands: ["model", "thinking", "tasks", "afk"],
           mappedSessions: [
@@ -1072,6 +1091,9 @@ describe("pidash loopback /api/* surface", () => {
     assert.equal(live.guildId, "g-live");
     assert.equal(live.askChannelId, "ask-live");
     assert.equal(live.askChannelName, "ask-user");
+    assert.equal(live.prChannelId, "pr-live");
+    assert.equal(live.prChannelName, "pr-ready");
+    assert.equal(live.prAlertsEnabled, true);
     assert.equal(live.cleanupMode, "delete");
     assert.deepEqual(live.commands, ["model", "thinking", "tasks", "afk"]);
     assert.equal(live.mappedSessions.length, 1);

@@ -96,6 +96,12 @@ import { extractToolCallId, streamingView, toolLine } from "../shared/chat/chat-
 import { createChatBridge, initialChatRuntime, type ChatBridge, type ChatRuntimeState } from "../shared/chat/chat-bridge.ts";
 import type { ChatAdapter, ChatCapabilities, ChatTarget } from "../shared/chat/chat-types.ts";
 import { parseEnvFile, resolveDiscordConfig } from "./discord-config.ts";
+import {
+  createPrAlertWatcher,
+  type DiscordAlertMessagePayload,
+  type PrAlertEditResult,
+  type PrAlertWatcher,
+} from "./discord-pr-alerts.ts";
 
 const log = createLogger("pidash-discord");
 
@@ -170,6 +176,9 @@ const DISABLED_DISCORD_STATUS: DiscordGuildStatusSnapshot = {
   archiveCategoryId: null,
   askChannelId: null,
   askChannelName: null,
+  prChannelId: null,
+  prChannelName: null,
+  prAlertsEnabled: false,
   cleanupMode: "delete",
   commands: [],
   mappedSessions: [],
@@ -243,6 +252,7 @@ export function setupDiscordBot(opts: {
   let guildReady = false;
   let registeredSlashCommands: string[] = [];
   let guildChannels!: GuildChannelManager;
+  let prAlertWatcher: PrAlertWatcher | null = null;
 
   function recordGuildLastPrompt(sessionId: string, entry: LastPromptEntry): void {
     guildLastPrompts.delete(sessionId);
@@ -678,8 +688,8 @@ export function setupDiscordBot(opts: {
     // Never classify a user's interactive `/watch` thread as a read-only tool-activity Work Thread.
     if (router.interactionThreadSession(channelId)) return false;
     if (turnWorkThreads.isWorkThread(channelId)) return true;
-    // Fast skip for top-level guild session channels and `#ask-user`.
-    if (guildChannels.sessionIdForChannel(channelId) || guildChannels.isAskChannel(channelId)) return false;
+    // Fast skip for top-level guild session channels, `#ask-user`, and `#pr-ready`.
+    if (guildChannels.sessionIdForChannel(channelId) || guildChannels.isAskChannel(channelId) || guildChannels.isPrChannel(channelId)) return false;
     if (guildChannels.isSubagentThread(channelId)) return false;
     const ch = channelObj
       ?? discord.channels?.cache?.get?.(channelId)
@@ -714,6 +724,8 @@ export function setupDiscordBot(opts: {
       activeCategoryId: config.categoryId,
       archiveCategoryId: config.archiveCategoryId,
       askChannelId: config.askChannelId,
+      prChannelId: config.prChannelId,
+      prAlertsEnabled: config.prAlertsEnabled,
       cleanupMode: config.channelCleanup,
       allowedUsers: config.allowedUsers,
       allowAll: config.allowAll,
@@ -847,6 +859,8 @@ export function setupDiscordBot(opts: {
       onSubagentsChanged: (subagents) => router.setPersistedGuildSubagents(subagents),
       initialAskChannel: router.getPersistedGuildAskChannel(),
       onAskChannelChanged: (askChannel) => router.setPersistedGuildAskChannel(askChannel),
+      initialPrChannel: router.getPersistedGuildPrChannel(),
+      onPrChannelChanged: (prChannel) => router.setPersistedGuildPrChannel(prChannel),
       onChannelBound: (sessionId, channelId) => {
         guildRuntimeState.targets = guildRuntimeState.targets ?? {};
         if (channelId) {
@@ -872,6 +886,41 @@ export function setupDiscordBot(opts: {
       },
       log,
     });
+
+  if (config.prAlertsEnabled) {
+    const sendPrAlert = async (channelId: string, payload: DiscordAlertMessagePayload): Promise<string | null> => {
+      const channel = await discord.channels.fetch(channelId).catch(() => null);
+      if (!channel || !channel.isTextBased?.()) return null;
+      const sent = await (channel as any).send(payload);
+      return sent?.id ? String(sent.id) : null;
+    };
+    const editPrAlert = async (channelId: string, messageId: string, payload: DiscordAlertMessagePayload): Promise<PrAlertEditResult> => {
+      try {
+        const channel = await discord.channels.fetch(channelId);
+        if (!channel || !channel.isTextBased?.()) return "not_found";
+        const msg = await (channel as any).messages.fetch(messageId);
+        await msg.edit(payload);
+        return true;
+      } catch (error: any) {
+        const code = Number(error?.code);
+        const status = Number(error?.status);
+        if (code === 10003 || code === 10008 || status === 404 || /unknown (channel|message)|10003|10008/i.test(String(error?.message ?? error))) {
+          return "not_found";
+        }
+        log.warn("discord #pr-ready edit failed transiently; will retry on next poll", { channelId, messageId, error: String(error) });
+        return false;
+      }
+    };
+    prAlertWatcher = createPrAlertWatcher({
+      ensureChannelId: async () => (await guildChannels.ensurePrChannel())?.channelId ?? null,
+      sendAlert: sendPrAlert,
+      editAlert: editPrAlert,
+      getMentionUserIds: () => extractMentionUserIds(config.allowedUsers),
+      initialAlerts: router.getPersistedPrAlerts(),
+      onAlertsChanged: (alerts) => router.setPersistedPrAlerts(alerts),
+      log,
+    });
+  }
 
   // Hydrate active guild targets from persisted mappings right away so direct routing works immediately.
   for (const [sessionId, entry] of Object.entries(guildChannels.getMappings())) {
@@ -1487,6 +1536,7 @@ export function setupDiscordBot(opts: {
         const channelId = String(interaction.channelId ?? "");
         if (
           guildChannels.isAskChannel(channelId) ||
+          guildChannels.isPrChannel(channelId) ||
           guildChannels.isSubagentThread(channelId) ||
           await isReadOnlyGuildWorkThread(channelId, interaction.channel)
         ) {
@@ -1711,6 +1761,10 @@ export function setupDiscordBot(opts: {
         await acknowledge(interaction, "Use the prompt controls in `#ask-user`, or run this inside a session channel.");
         return;
       }
+      if (guildChannels.isPrChannel(channelId)) {
+        await acknowledge(interaction, "`#pr-ready` is a read-only PR alert channel. Run this inside a session channel.");
+        return;
+      }
       const route = router.resolveInteractionRoute({
         kind: "message-context-menu",
         handler: "message-context-menu",
@@ -1878,7 +1932,7 @@ export function setupDiscordBot(opts: {
         return;
       }
       const channelId = String(interaction.channelId ?? "");
-      const candidateSessionId = guildChannels.isAskChannel(channelId)
+      const candidateSessionId = (guildChannels.isAskChannel(channelId) || guildChannels.isPrChannel(channelId))
         ? null
         : (resolveBoundGuildSession(interaction.guildId, channelId)
           ?? router.interactionThreadSession(channelId)
@@ -1982,6 +2036,11 @@ export function setupDiscordBot(opts: {
 
     if (guildChannels.isAskChannel(String(interaction.channelId ?? ""))) {
       await acknowledge(interaction, "Run session commands inside that session's channel, or use the prompt buttons in `#ask-user`.");
+      return;
+    }
+
+    if (guildChannels.isPrChannel(String(interaction.channelId ?? ""))) {
+      await acknowledge(interaction, "`#pr-ready` is a read-only PR alert channel. Run session commands inside a session channel.");
       return;
     }
 
@@ -2167,6 +2226,11 @@ export function setupDiscordBot(opts: {
 
     if (guildChannels.isAskChannel(String(message.channelId ?? ""))) {
       await message.reply("Use the attached buttons, dropdown, or Answer button on a prompt to reply, or message the session's channel directly.").catch(() => {});
+      return;
+    }
+
+    if (guildChannels.isPrChannel(String(message.channelId ?? ""))) {
+      await message.reply("`#pr-ready` is a read-only PR alert channel. Message a session's channel directly.").catch(() => {});
       return;
     }
 
@@ -2444,6 +2508,7 @@ export function setupDiscordBot(opts: {
       active.map((session: any) => toGuildSessionDescriptor(String(session.sessionId), session)),
       liveSubagents,
     );
+    prAlertWatcher?.start();
     await router.purgeNonGuildTargets(async (channelId) => {
       const ch = await discord.channels.fetch(channelId).catch(() => null);
       return Boolean(ch && String(ch.guildId ?? "") === config.guildId);
@@ -2467,6 +2532,7 @@ export function setupDiscordBot(opts: {
     if (shuttingDown) return;
     shuttingDown = true;
     for (const channelId of [...guildTypingTimers.keys()]) clearGuildChannelTyping(channelId);
+    prAlertWatcher?.stop();
     mirroredPrompts.dispose();
     guildChannels.dispose();
     router.shutdown();

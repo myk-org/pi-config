@@ -445,4 +445,98 @@ describe("PiDash ComsPanel & SettingsPanel resource UI parity (#1562)", () => {
     );
     assert.equal(hint, undefined);
   });
+
+  it("exposes sanitized spawnWaiters and waitingForSlot on collectPeers (#1832)", () => {
+    const comsDir = makeTempDir("pidash-waiters-coms-");
+    const repoDir = makeTempDir("pidash-waiters-repo-");
+    fs.mkdirSync(path.join(repoDir, ".git"), { recursive: true });
+    const peersDir = path.join(comsDir, "peers");
+    fs.mkdirSync(peersDir, { recursive: true });
+    const liveWaiterPath = path.join(peersDir, ".waiter-live.waiter");
+    const deadWaiterPath = path.join(peersDir, ".waiter-dead.waiter");
+    fs.writeFileSync(
+      liveWaiterPath,
+      JSON.stringify({ token: "live", ownerPid: process.pid, createdAt: new Date().toISOString() }),
+    );
+    fs.writeFileSync(
+      deadWaiterPath,
+      JSON.stringify({ token: "dead", ownerPid: 999_999_999, createdAt: new Date().toISOString() }),
+    );
+
+    const snap = collectPeers(
+      {
+        getPort: () => 19190,
+        getPiClients: () => new Map(),
+        getBrowserCount: () => 0,
+        getAsyncAgents: () => [],
+        comsDir,
+        defaultCwd: repoDir,
+      },
+      null,
+      repoDir,
+    );
+    assert.equal(snap.spawnWaiters, 1);
+    assert.equal(snap.waitingForSlot, true);
+    // Read-only /api/peers must never prune files on disk
+    assert.equal(fs.existsSync(deadWaiterPath), true);
+  });
+
+  it("renders waiting badge in ComsPanel when spawnWaiters is positive (#1832)", async () => {
+    const { container } = installReactDomShim();
+    const root = createRoot(container);
+    mounted.push(root);
+    let handler: ((ev: any) => void) | null = null;
+    await act(async () => {
+      root.render(
+        createElement(ComsPanel, {
+          sendCmd: () => {},
+          onMessage: (fn: (ev: any) => void) => {
+            handler = fn;
+            return () => {};
+          },
+          notify: () => {},
+          sessions: [],
+        }),
+      );
+    });
+
+    await act(async () => {
+      handler?.({
+        type: "coms-peers",
+        scope: "all",
+        ownProject: "demo",
+        activeSupervisedPeers: 1,
+        maxConcurrentPeers: 1,
+        spawnWaiters: 2,
+        waitingForSlot: true,
+        peers: [],
+        allPeers: [],
+      });
+    });
+
+    const badge = elements(container, "span").find(
+      (el) => el.getAttribute("data-testid") === "coms-panel-spawn-waiters",
+    );
+    assert.ok(badge, "expected spawn waiters badge in ComsPanel");
+    assert.equal(badge.textContent.trim(), "2 waiting");
+
+    await act(async () => {
+      handler?.({
+        type: "coms-peers",
+        scope: "all",
+        ownProject: "demo",
+        activeSupervisedPeers: 0,
+        maxConcurrentPeers: 1,
+        spawnWaiters: 0,
+        waitingForSlot: false,
+        peers: [],
+        allPeers: [],
+      });
+    });
+
+    const cleared = elements(container, "span").find(
+      (el) => el.getAttribute("data-testid") === "coms-panel-spawn-waiters",
+    );
+    assert.equal(cleared, undefined);
+  });
 });
