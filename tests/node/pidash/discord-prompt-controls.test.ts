@@ -16,15 +16,25 @@ import * as path from "node:path";
 
 import {
   buildPromptControls,
+  buildPromptModal,
   buildSessionHeaderControls,
   headerButtonSessionTag,
+  parsePromptCustomId,
   type PromptControlInput,
 } from "../../../extensions/pidash/discord-prompt-controls.ts";
 import { getPiLogPath, setGlobalSessionId, setLogLevelPin } from "../../../extensions/shared/file-logger.ts";
 
-const { ActionRowBuilder, ButtonBuilder, ButtonStyle, StringSelectMenuBuilder } =
-  createRequire(import.meta.url)("discord.js");
+const {
+  ActionRowBuilder,
+  ButtonBuilder,
+  ButtonStyle,
+  ModalBuilder,
+  StringSelectMenuBuilder,
+  TextInputBuilder,
+  TextInputStyle,
+} = createRequire(import.meta.url)("discord.js");
 const builders = { ActionRowBuilder, ButtonBuilder, ButtonStyle, StringSelectMenuBuilder };
+const modalBuilders = { ActionRowBuilder, ModalBuilder, TextInputBuilder, TextInputStyle };
 
 /** The serialized rows, so nothing here depends on a Discord client. */
 function rows(prompt: PromptControlInput): any[] {
@@ -35,29 +45,48 @@ const BUTTON = 2;
 const SELECT = 3;
 
 describe("buildPromptControls", () => {
-  it("gives a free-text option prompt a select row and a free-text row", () => {
+  it("gives a <=5 option free-text prompt option buttons plus an Other… modal row", () => {
     const [first, second, ...rest] = rows({ id: "p1", method: "select", options: ["A", "B", "C"], freeText: true });
     assert.deepStrictEqual(rest, [], "exactly two rows");
 
-    assert.deepStrictEqual(first.components.map((c: any) => c.type), [SELECT]);
-    const menu = first.components[0];
-    assert.equal(menu.custom_id, "answer:p1:select");
-    assert.deepStrictEqual(menu.options.map((o: any) => o.label), ["A", "B", "C"]);
-    assert.deepStrictEqual(menu.options.map((o: any) => o.value), ["0", "1", "2"]);
+    assert.deepStrictEqual(first.components.map((c: any) => c.type), [BUTTON, BUTTON, BUTTON]);
+    assert.deepStrictEqual(
+      first.components.map((c: any) => [c.custom_id, c.label]),
+      [["answer:p1:1", "A"], ["answer:p1:2", "B"], ["answer:p1:3", "C"]],
+    );
 
     assert.deepStrictEqual(second.components.map((c: any) => c.type), [BUTTON]);
-    assert.equal(second.components[0].custom_id, "answer-modal:p1", "the existing modal path, reused");
-    assert.equal(second.components[0].label, "✎ Type answer");
+    assert.equal(second.components[0].custom_id, "answer-modal:p1");
+    assert.equal(second.components[0].label, "Other…");
   });
 
-  it("keeps an approval to its select menu alone", () => {
+  it("keeps a <=5 option bridged approval to option buttons without a modal", () => {
     // A bridged approval ignores an answer that is not one of its options (ui-bridge), so a
     // modal button here would claim success and leave the agent blocked.
     const all = rows({ id: "a1", method: "select", options: ["Approve", "Deny"] });
     assert.equal(all.length, 1, "one row");
-    assert.deepStrictEqual(all[0].components.map((c: any) => c.type), [SELECT]);
-    assert.equal(all[0].components[0].custom_id, "answer:a1:select");
+    assert.deepStrictEqual(all[0].components.map((c: any) => c.type), [BUTTON, BUTTON]);
+    assert.deepStrictEqual(
+      all[0].components.map((c: any) => [c.custom_id, c.label]),
+      [["answer:a1:1", "Approve"], ["answer:a1:2", "Deny"]],
+    );
     assert.ok(!all.some((row: any) => row.components.some((c: any) => String(c.custom_id).startsWith("answer-modal:"))));
+  });
+
+  it("gives a >5 option free-text prompt a select menu plus an Other… modal row", () => {
+    const six = ["A", "B", "C", "D", "E", "F"];
+    const [first, second, ...rest] = rows({ id: "p6", method: "select", options: six, freeText: true });
+    assert.deepStrictEqual(rest, [], "exactly two rows");
+
+    assert.deepStrictEqual(first.components.map((c: any) => c.type), [SELECT]);
+    const menu = first.components[0];
+    assert.equal(menu.custom_id, "answer:p6:select");
+    assert.deepStrictEqual(menu.options.map((o: any) => o.label), six);
+    assert.deepStrictEqual(menu.options.map((o: any) => o.value), ["0", "1", "2", "3", "4", "5"]);
+
+    assert.deepStrictEqual(second.components.map((c: any) => c.type), [BUTTON]);
+    assert.equal(second.components[0].custom_id, "answer-modal:p6");
+    assert.equal(second.components[0].label, "Other…");
   });
 
   it("keeps a confirm prompt to Approve/Deny", () => {
@@ -70,12 +99,12 @@ describe("buildPromptControls", () => {
     assert.ok(!all[0].components.some((c: any) => String(c.custom_id).startsWith("answer-modal:")));
   });
 
-  it("gives a no-options prompt the Answer button alone", () => {
+  it("gives a free-text no-options prompt a Reply with text… modal button alone", () => {
     const all = rows({ id: "p3", method: "input", options: [], freeText: true });
     assert.equal(all.length, 1);
     assert.deepStrictEqual(all[0].components.map((c: any) => c.type), [BUTTON]);
     assert.equal(all[0].components[0].custom_id, "answer-modal:p3");
-    assert.equal(all[0].components[0].label, "Answer");
+    assert.equal(all[0].components[0].label, "Reply with text…");
   });
 
   it("truncates an approval with more options than a menu allows instead of stranding it", () => {
@@ -92,13 +121,66 @@ describe("buildPromptControls", () => {
     assert.ok(!all.some((row: any) => row.components.some((c: any) => String(c.custom_id).startsWith("answer-modal:"))));
   });
 
-  it("keeps the free-text row for a truncated option prompt", () => {
+  it("keeps the Other… modal row for a truncated option prompt", () => {
     const many = Array.from({ length: 26 }, (_, i) => `option ${i}`);
     const all = rows({ id: "p5", method: "select", options: many, freeText: true });
     assert.equal(all.length, 2, "truncated select plus modal");
     assert.deepStrictEqual(all[0].components.map((c: any) => c.type), [SELECT]);
     assert.equal(all[0].components[0].options.length, 25);
     assert.equal(all[1].components[0].custom_id, "answer-modal:p5");
+    assert.equal(all[1].components[0].label, "Other…");
+  });
+});
+
+describe("parsePromptCustomId & buildPromptModal", () => {
+  it("parses modal-open custom IDs", () => {
+    assert.deepStrictEqual(parsePromptCustomId("answer-modal:ask-123"), {
+      kind: "modal-open",
+      promptId: "ask-123",
+    });
+  });
+
+  it("parses modal-submit custom IDs", () => {
+    assert.deepStrictEqual(parsePromptCustomId("answer-submit:ask-123"), {
+      kind: "modal-submit",
+      promptId: "ask-123",
+    });
+  });
+
+  it("parses answer button and select custom IDs and ignores unrelated IDs", () => {
+    assert.deepStrictEqual(parsePromptCustomId("answer:ask-123:2"), {
+      kind: "answer",
+      promptId: "ask-123",
+      choice: "2",
+    });
+    assert.deepStrictEqual(parsePromptCustomId("answer:ask-123:select"), {
+      kind: "answer",
+      promptId: "ask-123",
+      choice: "select",
+    });
+    assert.equal(parsePromptCustomId("watch:session-1"), null);
+  });
+
+  it("builds a Modal bound to promptId for free-text prompts", () => {
+    const json = buildPromptModal({ id: "ask-9", method: "input", options: [], freeText: true }, modalBuilders).toJSON();
+    assert.equal(json.custom_id, "answer-submit:ask-9");
+    assert.equal(json.title, "Your answer");
+    const input = json.components[0].components[0];
+    assert.equal(input.custom_id, "value");
+    assert.equal(input.label, "Your answer");
+    assert.equal(input.required, true);
+    assert.equal(input.max_length, 1800);
+  });
+
+  it("builds a Custom reply Modal for selectable ask_user prompts instead of echoing option 0", () => {
+    const json = buildPromptModal(
+      { id: "ask-10", method: "select", options: ["Alpha", "Beta"], freeText: true },
+      modalBuilders,
+    ).toJSON();
+    assert.equal(json.custom_id, "answer-submit:ask-10");
+    assert.equal(json.title, "Custom reply");
+    const input = json.components[0].components[0];
+    assert.equal(input.label, "Custom reply");
   });
 });
 
@@ -153,19 +235,20 @@ describe("buildPromptControls decisions are logged", () => {
     assert.ok(logPath, "no session id set: nothing is written");
     const offset = fs.existsSync(logPath) ? fs.readFileSync(logPath, "utf8").length : 0;
 
-    rows({ id: "log-select", method: "select", options: ["A", "B"], freeText: true });
-    rows({ id: "log-approval", method: "select", options: ["Approve", "Deny"] });
+    rows({ id: "log-buttons-modal", method: "select", options: ["A", "B"], freeText: true });
+    rows({ id: "log-approval-buttons", method: "select", options: ["Approve", "Deny"] });
     rows({ id: "log-truncated", method: "select", options: Array.from({ length: 26 }, (_, i) => `o${i}`) });
     rows({ id: "log-confirm", method: "confirm", options: ["Yes", "No"] });
     rows({ id: "log-modal", method: "input", options: [], freeText: true });
 
     const lines = fs.readFileSync(logPath, "utf8").slice(offset).split("\n").filter(Boolean);
     assert.equal(lines.length, 5, `one line per decision, got:\n${lines.join("\n")}`);
-    assert.match(lines[0], /select\+modal/);
+    assert.match(lines[0], /buttons\+modal/);
     assert.match(lines[0], /"optionCount":2/);
     assert.match(lines[0], /"freeText":true/);
-    assert.match(lines[1], /"set":"select"/);
+    assert.match(lines[1], /"set":"buttons"/);
     assert.match(lines[1], /"freeText":false/);
+    assert.match(lines[2], /"set":"select"/);
     assert.match(lines[2], /"optionCount":26/);
     assert.match(lines[2], /"shown":25/);
     assert.match(lines[2], /"truncated":true/);

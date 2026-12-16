@@ -15,6 +15,7 @@ import { createRequire } from "node:module";
 import { after, beforeEach, describe, it, mock } from "node:test";
 
 import { setupDiscordBot } from "../../../extensions/pidash/discord-bot.ts";
+import { readGlobalAfkPresence } from "../../../extensions/shared/afk-presence.ts";
 import { clearPendingLogLines, getLastFileLogError, getPiLogPath, setLogLevelPin } from "../../../extensions/shared/file-logger.ts";
 
 /** Anything the bot builds (buttons, menus, containers) is only touched by paths this test avoids. */
@@ -27,21 +28,39 @@ const GUILD_ID = "g1";
 const PLAIN = "chan-plain";
 /** A sendable guild text channel for watch streaming / targets. */
 const GUILD_CHAN = "chan-guild";
+const ASK_CHAN = "chan-ask";
 const THREAD = "chan-3";
 const built: FakeClient[] = [];
 
 class FakeClient extends EventEmitter {
   user = { id: "bot-user" };
   deliveries: any[] = [];
+  edits: Array<{ channelId: string; messageId: string; payload: any }> = [];
+  deletes: Array<{ channelId: string; messageId: string }> = [];
   guilds = { cache: new Map() };
   channels = {
     fetch: async (id: string) => {
-      if (id === GUILD_CHAN) {
+      if (id === GUILD_CHAN || id === ASK_CHAN) {
         return {
           id,
           guildId: GUILD_ID,
           isTextBased: () => true,
-          send: async (payload: any) => { this.deliveries.push(payload); return { id: "reply" }; },
+          send: async (payload: any) => {
+            const msgId = `${id}-msg-${this.deliveries.length + 1}`;
+            this.deliveries.push({ channelId: id, messageId: msgId, ...payload });
+            return { id: msgId };
+          },
+          messages: {
+            fetch: async (messageId: string) => ({
+              id: messageId,
+              edit: async (payload: any) => {
+                this.edits.push({ channelId: id, messageId, payload });
+              },
+              delete: async () => {
+                this.deletes.push({ channelId: id, messageId });
+              },
+            }),
+          },
         };
       }
       if (id === PLAIN) {
@@ -104,6 +123,7 @@ interface Sent { sessionId: string; type: string; command?: string; id?: string;
 interface Bot {
   handler: (m: any) => Promise<void>;
   interaction: (i: any) => Promise<void>;
+  getStatus: () => any;
   sends: Sent[];
   clients: Map<string, any>;
   /** pi -> bot events, as the daemon feeds them. */
@@ -124,6 +144,8 @@ function startBot(opts: {
   extraUsers?: string[];
   /** Optional persisted guildChannels mappings for server reply targets. */
   guildChannels?: Record<string, { channelId: string; channelName: string; guildId: string; status: "active" | "archived" | "kept"; updatedAt: number }>;
+  guildAskChannel?: { channelId: string; channelName: string; guildId: string; updatedAt: number };
+  guildPrChannel?: { channelId: string; channelName: string; guildId: string; updatedAt: number };
   restore?: boolean;
 }): Bot {
   const users: Record<string, unknown> = {
@@ -148,6 +170,8 @@ function startBot(opts: {
       version: 2,
       users,
       ...(opts.guildChannels ? { guildChannels: opts.guildChannels } : {}),
+      ...(opts.guildAskChannel ? { guildAskChannel: opts.guildAskChannel } : {}),
+      ...(opts.guildPrChannel ? { guildPrChannel: opts.guildPrChannel } : {}),
     }));
   }
   const sends: Sent[] = [];
@@ -164,7 +188,7 @@ function startBot(opts: {
   const signals = ["beforeExit", "SIGTERM", "SIGINT"] as const;
   const emitter: NodeJS.EventEmitter = process;
   const previousListeners = new Map(signals.map((signal) => [signal, new Set(emitter.listeners(signal))] as const));
-  setupDiscordBot({
+  const handle = setupDiscordBot({
     piClients,
     piEventHooks: hooks,
     getActiveSessions: () => [...piClients.values()].map((client) => client.session),
@@ -179,6 +203,7 @@ function startBot(opts: {
   return {
     handler: built[built.length - 1]!.listeners("messageCreate")[0] as (m: any) => Promise<void>,
     interaction: built[built.length - 1]!.listeners("interactionCreate")[0] as (i: any) => Promise<void>,
+    getStatus: handle.getStatus,
     sends,
     clients: piClients,
     hooks,
@@ -999,6 +1024,421 @@ describe("discord messageCreate routing (dedicated server mode)", () => {
       assert.deepEqual(replies, ["Not watching any session. Use `/sessions` first."]);
     } finally {
       process.env.DISCORD_ALLOW_ALL = previousAllowAll;
+    }
+  });
+
+  it("opens and submits a native ask_user Modal bound to promptId in a guild session channel", async () => {
+    const bot = startBot({
+      live: ["s1"],
+      watchedSessionId: "s1",
+      threads: {},
+      guildChannels: {
+        s1: { channelId: GUILD_CHAN, channelName: "s1", guildId: GUILD_ID, status: "active", updatedAt: Date.now() },
+      },
+    });
+    bot.hooks[0]!("s1", {
+      type: "extension_ui_request",
+      id: "ask-m1",
+      method: "input",
+      title: "What branch name should we use?",
+      freeText: true,
+    });
+    await settle();
+
+    const modalsShown: any[] = [];
+    await bot.interaction({
+      user: { id: USER, username: "tester" },
+      channelId: GUILD_CHAN,
+      guildId: GUILD_ID,
+      customId: "answer-modal:ask-m1",
+      message: { id: "reply" },
+      isButton: () => true,
+      isRepliable: () => true,
+      showModal: async (m: any) => { modalsShown.push(m); },
+      reply: async () => {},
+      update: async () => {},
+    });
+    assert.equal(modalsShown.length, 1, "expected showModal to be invoked for ask_user input prompt");
+
+    const modalReplies: string[] = [];
+    await bot.interaction({
+      user: { id: USER, username: "tester" },
+      channelId: GUILD_CHAN,
+      guildId: GUILD_ID,
+      customId: "answer-submit:ask-m1",
+      isModalSubmit: () => true,
+      isRepliable: () => true,
+      fields: { getTextInputValue: (id: string) => (id === "value" ? "feat/custom-name" : "") },
+      reply: async (payload: any) => { modalReplies.push(String(payload?.content ?? "")); },
+    });
+    assert.deepEqual(
+      bot.sends.map((s: any) => [s.sessionId, s.type, s.id, s.value]),
+      [["s1", "extension_ui_response", "ask-m1", "feat/custom-name"]],
+    );
+    assert.equal(modalReplies.length, 1);
+  });
+
+  async function submitMirroredAskUserModal(promptId: string, submittedValue: string) {
+    const bot = startBot({
+      live: ["s1"],
+      watchedSessionId: "s1",
+      threads: {},
+      guildChannels: {
+        s1: { channelId: GUILD_CHAN, channelName: "s1", guildId: GUILD_ID, status: "active", updatedAt: Date.now() },
+      },
+      guildAskChannel: {
+        channelId: ASK_CHAN,
+        channelName: "ask-user",
+        guildId: GUILD_ID,
+        updatedAt: Date.now(),
+      },
+    });
+    const client = built.at(-1)!;
+    bot.hooks[0]!("s1", {
+      type: "extension_ui_request",
+      id: promptId,
+      method: "select",
+      title: "Pick a target",
+      options: ["Staging", "Prod"],
+      freeText: true,
+    });
+    await settle();
+
+    const askDelivery = client.deliveries.find((d: any) => d.channelId === ASK_CHAN);
+    assert.ok(askDelivery, "expected prompt mirrored to #ask-user");
+
+    await bot.interaction({
+      user: { id: USER, username: "tester" },
+      channelId: ASK_CHAN,
+      guildId: GUILD_ID,
+      customId: `answer-modal:${promptId}`,
+      message: { id: askDelivery.messageId },
+      isButton: () => true,
+      isRepliable: () => true,
+      showModal: async () => {},
+      reply: async () => {},
+      update: async () => {},
+    });
+
+    await bot.interaction({
+      user: { id: USER, username: "tester" },
+      channelId: ASK_CHAN,
+      guildId: GUILD_ID,
+      customId: `answer-submit:${promptId}`,
+      isModalSubmit: () => true,
+      isRepliable: () => true,
+      fields: { getTextInputValue: (id: string) => (id === "value" ? submittedValue : "") },
+      reply: async () => {},
+    });
+    await settle();
+    return { bot, client };
+  }
+
+  it("submitting an ask_user Modal from #ask-user forwards the literal text verbatim", async () => {
+    // Submit literal "1" from #ask-user — must be sent verbatim, not mapped to option 1 ("Staging").
+    const { bot } = await submitMirroredAskUserModal("ask-mirror-literal", "1");
+    assert.deepEqual(
+      bot.sends.map((s: any) => [s.sessionId, s.type, s.id, s.value]),
+      [["s1", "extension_ui_response", "ask-mirror-literal", "1"]],
+    );
+  });
+
+  it("submitting an ask_user Modal from #ask-user deletes the #ask-user mirror copy", async () => {
+    const { client } = await submitMirroredAskUserModal("ask-mirror-delete", "custom reply");
+    const deletedChannels = new Set(client.deletes.map((d) => d.channelId));
+    assert.equal(deletedChannels.has(ASK_CHAN), true, "expected #ask-user mirror copy to be deleted (#1835)");
+  });
+
+  it("submitting an ask_user Modal from #ask-user edits the session-channel copy in place", async () => {
+    const { client } = await submitMirroredAskUserModal("ask-mirror-edit", "custom reply");
+    const editedChannels = new Set(client.edits.map((e) => e.channelId));
+    assert.equal(editedChannels.has(GUILD_CHAN), true, "expected session-channel copy to be settled in place");
+  });
+
+  it("returns empty /model autocomplete in #ask-user and outside the configured guild", async () => {
+    const bot = startBot({
+      live: ["s1"],
+      watchedSessionId: "s1",
+      threads: {},
+      guildAskChannel: {
+        channelId: ASK_CHAN,
+        channelName: "ask-user",
+        guildId: GUILD_ID,
+        updatedAt: Date.now(),
+      },
+    });
+    const askResponded: any[] = [];
+    await bot.interaction({
+      user: { id: USER, username: "tester" },
+      channelId: ASK_CHAN,
+      guildId: GUILD_ID,
+      commandName: "model",
+      isAutocomplete: () => true,
+      options: { getFocused: () => ({ name: "value", value: "" }) },
+      respond: async (choices: any[]) => { askResponded.push(choices); },
+    });
+    assert.deepEqual(askResponded, [[]]);
+
+    const otherGuildResponded: any[] = [];
+    await bot.interaction({
+      user: { id: USER, username: "tester" },
+      channelId: GUILD_CHAN,
+      guildId: "other-guild",
+      commandName: "model",
+      isAutocomplete: () => true,
+      options: { getFocused: () => ({ name: "value", value: "" }) },
+      respond: async (choices: any[]) => { otherGuildResponded.push(choices); },
+    });
+    assert.deepEqual(otherGuildResponded, [[]]);
+  });
+
+  it("returns empty /model autocomplete in #pr-ready", async () => {
+    const prChan = "chan-pr-ready";
+    const bot = startBot({
+      live: ["s1"],
+      watchedSessionId: "s1",
+      threads: {},
+      guildPrChannel: {
+        channelId: prChan,
+        channelName: "pr-ready",
+        guildId: GUILD_ID,
+        updatedAt: Date.now(),
+      },
+    });
+    const responded: any[] = [];
+    await bot.interaction({
+      user: { id: USER, username: "tester" },
+      channelId: prChan,
+      guildId: GUILD_ID,
+      commandName: "model",
+      isAutocomplete: () => true,
+      options: { getFocused: () => ({ name: "value", value: "" }) },
+      respond: async (choices: any[]) => { responded.push(choices); },
+    });
+    assert.deepEqual(responded, [[]]);
+  });
+
+  it("rejects forged modal opens on non-freeText approval prompts", async () => {
+    const bot = startBot({
+      live: ["s1"],
+      watchedSessionId: "s1",
+      threads: {},
+      guildChannels: {
+        s1: { channelId: GUILD_CHAN, channelName: "s1", guildId: GUILD_ID, status: "active", updatedAt: Date.now() },
+      },
+    });
+    bot.hooks[0]!("s1", {
+      type: "extension_ui_request",
+      id: "approval-1",
+      method: "select",
+      title: "Approve?",
+      options: ["Approve", "Deny"],
+    });
+    await settle();
+
+    const modalsShown: any[] = [];
+    const updates: string[] = [];
+    await bot.interaction({
+      user: { id: USER, username: "tester" },
+      channelId: GUILD_CHAN,
+      guildId: GUILD_ID,
+      customId: "answer-modal:approval-1",
+      message: { id: "reply" },
+      isButton: () => true,
+      isRepliable: () => true,
+      showModal: async (m: any) => { modalsShown.push(m); },
+      update: async (payload: any) => { updates.push(String(payload?.content ?? "")); },
+    });
+    assert.equal(modalsShown.length, 0);
+    assert.match(updates[0] ?? "", /requires choosing one of the listed options/);
+  });
+
+  it("responds to /model autocomplete with filtered provider/model-id choices capped at 25", async () => {
+    const bot = startBot({
+      live: ["s1"],
+      watchedSessionId: "s1",
+      threads: {},
+      guildChannels: {
+        s1: { channelId: GUILD_CHAN, channelName: "s1", guildId: GUILD_ID, status: "active", updatedAt: Date.now() },
+      },
+    });
+    const client = bot.clients.get("s1")!;
+    const origSend = client.ws.send;
+    client.ws.send = (raw: string) => {
+      origSend(raw);
+      const parsed = JSON.parse(raw);
+      if (parsed.command === "list-models") {
+        setImmediate(() => {
+          for (const hook of bot.hooks) {
+            hook("s1", {
+              type: "models-list",
+              requestId: parsed.requestId,
+              models: [
+                { id: "claude-sonnet-4-5", provider: "anthropic" },
+                ...Array.from({ length: 30 }, (_, i) => ({ id: `gemini-model-${i}`, provider: "google" })),
+              ],
+            });
+          }
+        });
+      }
+    };
+
+    const responded: any[] = [];
+    await bot.interaction({
+      user: { id: USER, username: "tester" },
+      channelId: GUILD_CHAN,
+      guildId: GUILD_ID,
+      commandName: "model",
+      isAutocomplete: () => true,
+      options: { getFocused: () => ({ name: "value", value: "google" }) },
+      respond: async (choices: any[]) => { responded.push(choices); },
+    });
+    assert.equal(responded.length, 1);
+    assert.equal(responded[0].length, 25);
+    assert.ok(responded[0].every((c: any) => String(c.value).startsWith("google/gemini-model-")));
+  });
+
+  it("handles /thinking valid choices and rejects invalid values", async () => {
+    const bot = startBot({ live: ["s1"], watchedSessionId: "s1", threads: {} });
+    const okReplies: string[] = [];
+    const okSlash = slash("thinking", okReplies);
+    okSlash.options = { getString: (k: string) => (k === "value" ? "high" : null) };
+    await bot.interaction(okSlash);
+    assert.deepEqual(
+      bot.sends.map((s: any) => [s.sessionId, s.command, s.level]),
+      [["s1", "set-thinking", "high"]],
+    );
+    assert.match(okReplies[0] ?? "", /Thinking → `high`/);
+
+    const badReplies: string[] = [];
+    const badSlash = slash("thinking", badReplies);
+    badSlash.options = { getString: (k: string) => (k === "value" ? "turbo" : null) };
+    await bot.interaction(badSlash);
+    assert.equal(bot.sends.length, 1);
+    assert.match(badReplies[0] ?? "", /Invalid thinking level/);
+  });
+
+  it("formats /tasks open tasks cleanly instead of dumping raw JSON", async () => {
+    const bot = startBot({
+      live: ["s1"],
+      watchedSessionId: "s1",
+      threads: {},
+      guildChannels: {
+        s1: { channelId: GUILD_CHAN, channelName: "s1", guildId: GUILD_ID, status: "active", updatedAt: Date.now() },
+      },
+    });
+    const client = bot.clients.get("s1")!;
+    const origSend = client.ws.send;
+    client.ws.send = (raw: string) => {
+      origSend(raw);
+      const parsed = JSON.parse(raw);
+      if (parsed.command === "tasks-list") {
+        setImmediate(() => {
+          for (const hook of bot.hooks) {
+            hook("s1", {
+              type: "tasks-list",
+              tasks: [
+                { id: "1", subject: "Ship Discord modals", status: "in_progress", assignee: "llm" },
+                { id: "2", subject: "Already done", status: "completed", assignee: "llm" },
+              ],
+            });
+          }
+        });
+      }
+    };
+
+    const edited: string[] = [];
+    const tasksSlash = slash("tasks", []);
+    tasksSlash.deferReply = async () => {};
+    tasksSlash.editReply = async (payload: any) => { edited.push(String(payload?.content ?? "")); };
+    await bot.interaction(tasksSlash);
+    assert.equal(edited.length, 1);
+    assert.match(edited[0]!, /Ship Discord modals/);
+    assert.doesNotMatch(edited[0]!, /```json/);
+    assert.doesNotMatch(edited[0]!, /Already done/);
+  });
+
+  it("toggles and checks /afk on, status, and off hermetically with PI_AFK_FILE", async () => {
+    const afkFile = path.join(tmp, "discord-afk-test.json");
+    const prevAfkFile = process.env.PI_AFK_FILE;
+    process.env.PI_AFK_FILE = afkFile;
+    try {
+      const bot = startBot({
+        live: ["s1"],
+        watchedSessionId: "s1",
+        threads: {},
+        guildChannels: {
+          s1: { channelId: GUILD_CHAN, channelName: "s1", guildId: GUILD_ID, status: "active", updatedAt: Date.now() },
+        },
+      });
+
+      const onReplies: string[] = [];
+      const onCmd = slash("afk", onReplies);
+      onCmd.options = { getString: (k: string) => (k === "action" ? "on" : null) };
+      await bot.interaction(onCmd);
+      assert.match(onReplies[0] ?? "", /AFK mode ON/);
+      const onPresence = readGlobalAfkPresence(afkFile);
+      assert.equal(onPresence?.away, true);
+      assert.deepEqual(
+        bot.sends.map((s: any) => [s.sessionId, s.command, s.action, s.eventAt]),
+        [["s1", "set-afk", "on", onPresence?.activatedAt]],
+      );
+
+      const statusReplies: string[] = [];
+      const statusCmd = slash("afk", statusReplies);
+      statusCmd.options = { getString: (k: string) => (k === "action" ? "status" : null) };
+      await bot.interaction(statusCmd);
+      assert.match(statusReplies[0] ?? "", /AFK is ON/);
+
+      const offReplies: string[] = [];
+      const offCmd = slash("afk", offReplies);
+      offCmd.options = { getString: (k: string) => (k === "action" ? "off" : null) };
+      await bot.interaction(offCmd);
+      assert.match(offReplies[0] ?? "", /AFK mode OFF/);
+      const offPresence = readGlobalAfkPresence(afkFile);
+      assert.equal(offPresence?.away, false);
+      assert.deepEqual(
+        bot.sends.slice(1).map((s: any) => [s.sessionId, s.command, s.action, s.eventAt]),
+        [["s1", "set-afk", "off", offPresence?.lastHumanActivityAt]],
+      );
+    } finally {
+      if (prevAfkFile === undefined) delete process.env.PI_AFK_FILE;
+      else process.env.PI_AFK_FILE = prevAfkFile;
+    }
+  });
+
+  it("reports failure when /afk presence write fails even if a live session is connected", async () => {
+    const unwritableDir = path.join(tmp, "afk-is-a-directory");
+    fs.mkdirSync(unwritableDir, { recursive: true });
+    const prevAfkFile = process.env.PI_AFK_FILE;
+    process.env.PI_AFK_FILE = unwritableDir;
+    try {
+      const bot = startBot({
+        live: ["s1"],
+        watchedSessionId: "s1",
+        threads: {},
+        guildChannels: {
+          s1: { channelId: GUILD_CHAN, channelName: "s1", guildId: GUILD_ID, status: "active", updatedAt: Date.now() },
+        },
+      });
+      assert.deepEqual(bot.getStatus().commands, [], "unregistered bot must not report commands as registered");
+
+      const onReplies: string[] = [];
+      const onCmd = slash("afk", onReplies);
+      onCmd.options = { getString: (k: string) => (k === "action" ? "on" : null) };
+      await bot.interaction(onCmd);
+      assert.match(onReplies[0] ?? "", /Could not enable global AFK/);
+      assert.deepEqual(bot.sends, [], "must not dispatch set-afk after failed global write");
+
+      const offReplies: string[] = [];
+      const offCmd = slash("afk", offReplies);
+      offCmd.options = { getString: (k: string) => (k === "action" ? "off" : null) };
+      await bot.interaction(offCmd);
+      assert.match(offReplies[0] ?? "", /Could not disable global AFK/);
+      assert.deepEqual(bot.sends, [], "must not dispatch set-afk after failed global clear");
+    } finally {
+      if (prevAfkFile === undefined) delete process.env.PI_AFK_FILE;
+      else process.env.PI_AFK_FILE = prevAfkFile;
     }
   });
 });

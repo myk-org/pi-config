@@ -888,6 +888,7 @@ describe("pidash loopback /api/* surface", () => {
       prChannelName: "pr-ready",
       prAlertsEnabled: true,
       cleanupMode: "archive",
+      commands: [],
       mappedSessions: [
         {
           sessionId: "10:/repo/pi-config",
@@ -1003,6 +1004,7 @@ describe("pidash loopback /api/* surface", () => {
       prChannelName: null,
       prAlertsEnabled: true,
       cleanupMode: "archive",
+      commands: [],
       mappedSessions: [],
       mappedSubagents: [],
     });
@@ -1061,6 +1063,7 @@ describe("pidash loopback /api/* surface", () => {
           prChannelName: "pr-ready",
           prAlertsEnabled: true,
           cleanupMode: "delete",
+          commands: ["model", "thinking", "tasks", "afk"],
           mappedSessions: [
             {
               sessionId: "s-1",
@@ -1092,6 +1095,7 @@ describe("pidash loopback /api/* surface", () => {
     assert.equal(live.prChannelName, "pr-ready");
     assert.equal(live.prAlertsEnabled, true);
     assert.equal(live.cleanupMode, "delete");
+    assert.deepEqual(live.commands, ["model", "thinking", "tasks", "afk"]);
     assert.equal(live.mappedSessions.length, 1);
     assert.equal(live.mappedSubagents.length, 1);
     assert.equal(live.mappedSubagents[0]?.threadId, "th-live");

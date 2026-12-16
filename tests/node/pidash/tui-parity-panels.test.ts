@@ -1266,6 +1266,7 @@ describe("DiscordStatusSection (#1810)", () => {
         prChannelName: "pr-ready",
         prAlertsEnabled: true,
         cleanupMode: "archive",
+        commands: ["model", "thinking", "tasks", "afk"],
         mappedSessions: [
           { sessionId: "1:/repo", channelId: "333", channelName: "main", projectName: "repo", categoryId: "111", status: "active" },
         ],
@@ -1284,6 +1285,15 @@ describe("DiscordStatusSection (#1810)", () => {
       assert.ok(copyBtn, "expected visible Copy button on DiscordStatusSection");
       const details = elements(container, "div").find((d) => d.getAttribute("data-discord-details") === "true");
       assert.equal(details, undefined);
+
+      // Expand and verify slash commands parity (#1826)
+      await act(async () => {
+        toggle?.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+      });
+      const expanded = elements(container, "div").find((d) => d.getAttribute("data-discord-details") === "true");
+      assert.ok(expanded, "expected expanded Discord details");
+      assert.match(expanded?.textContent ?? "", /\/tasks/);
+      assert.match(expanded?.textContent ?? "", /\/afk/);
     } finally {
       globalThis.fetch = origFetch;
     }
