@@ -389,6 +389,66 @@ export function readActiveSpawnReservations(
   return [...byKey.values()];
 }
 
+export interface SpawnSlotWaiter {
+  token: string;
+  ownerPid: number;
+  createdAt: string;
+  filePath?: string;
+}
+
+/**
+ * Read active cross-process peer-slot waitlist markers (`.waiter-*.waiter`) from `peersDir` (#1832).
+ *
+ * Markers store only `{ token, ownerPid, createdAt }` (never prompts, peer names, or secrets)
+ * so read-only `/api/peers` and PiDash can report waiting session counts across Pi processes
+ * while ignoring dead PIDs. Set `prune: true` ONLY on mutating paths (keep `prune: false` for
+ * read-only `/api/peers`).
+ */
+export function readActiveSpawnWaiters(
+  peersDir: string,
+  options: {
+    prune?: boolean;
+    isOwnerAlive?: (pid: number) => boolean;
+  } = {},
+): SpawnSlotWaiter[] {
+  const isOwnerAlive = options.isOwnerAlive ?? defaultIsOwnerPidAlive;
+  const prune = options.prune === true;
+  let files: string[];
+  try {
+    files = fs.readdirSync(peersDir);
+  } catch {
+    return [];
+  }
+  const byToken = new Map<string, SpawnSlotWaiter>();
+  for (const file of files) {
+    if (!file.startsWith(".waiter-") || !file.endsWith(".waiter")) continue;
+    const filePath = path.join(peersDir, file);
+    let parsed: Record<string, unknown>;
+    try {
+      parsed = JSON.parse(fs.readFileSync(filePath, "utf8"));
+    } catch {
+      if (prune) {
+        try { fs.unlinkSync(filePath); } catch { /* ignore */ }
+      }
+      continue;
+    }
+    const token = typeof parsed?.token === "string" && parsed.token.trim() ? parsed.token.trim() : file;
+    const ownerPid = typeof parsed?.ownerPid === "number" ? parsed.ownerPid : 0;
+    const createdAt = typeof parsed?.createdAt === "string" ? parsed.createdAt : "";
+    const deadOwner = !Number.isInteger(ownerPid) || ownerPid <= 0 || !isOwnerAlive(ownerPid);
+    if (deadOwner) {
+      if (prune) {
+        try { fs.unlinkSync(filePath); } catch { /* ignore */ }
+      }
+      continue;
+    }
+    if (!byToken.has(token)) {
+      byToken.set(token, { token, ownerPid, createdAt, filePath });
+    }
+  }
+  return [...byToken.values()];
+}
+
 /**
  * List currently live supervised COMS peers across all projects (#1562).
  *

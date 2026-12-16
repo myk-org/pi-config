@@ -43,10 +43,12 @@ import {
     startBackgroundPeerImageBuildAsync,
 } from "./podman-peer-helpers.js";
 import {
+    PEER_SLOT_WAITLIST_ERROR_SUFFIX,
     activationVerified,
     buildPeerSpawn,
     checkConcurrentPeerLimit,
     collectComsActivityEvents,
+    createPeerSlotWaitlist,
     filterRegistry,
     formatPeerTable,
     isSupervisorProcess,
@@ -58,6 +60,7 @@ import {
     planActiveClaim,
     planPeerKills,
     readActiveSpawnReservations,
+    readActiveSpawnWaiters,
     resolveKillScope,
     resolvePeerScope,
     supervisedPeerKeys,
@@ -510,6 +513,10 @@ export interface RegisterComsOptions {
     autoStartLockTimeoutMs?: number;
     /** Override cross-process spawn cap lock acquisition timeout in ms (primarily for isolated tests). */
     spawnCapLockTimeoutMs?: number;
+    /** Override peer-slot waitlist fs.watch debounce delay in ms (primarily for isolated tests). */
+    slotWaitlistDebounceMs?: number;
+    /** Override peer-slot waitlist fallback poll interval in ms (primarily for isolated tests). */
+    slotWaitlistPollMs?: number;
     /** Override child process spawner (primarily for isolated tests). */
     spawnProcess?: typeof spawn;
     /** Override Podman image resolution for spawn (primarily for isolated tests). */
@@ -709,10 +716,10 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
             const activeKeySet = new Set(activeSupervised.map((p) => `${p.project}::${p.name}`));
             const pendingSlots = readActiveSpawnReservations(getRegistry().peersDir(), activeKeySet);
             const activeSupervisedPeers = activeSupervised.length + pendingSlots.length;
-            let maxConcurrentPeers = 5;
-            try {
-                maxConcurrentPeers = Number(getSetting(liveCtx?.cwd || process.cwd(), "coms_max_concurrent_peers"));
-            } catch { /* default 5 */ }
+            const maxConcurrentPeers = readMaxConcurrentPeers(liveCtx?.cwd || process.cwd());
+            const activeWaiters = readActiveSpawnWaiters(getRegistry().peersDir());
+            const spawnWaiters = Math.max(activeWaiters.length, peerSlotWaitlist.isWaiting() ? 1 : 0);
+            const waitingForSlot = spawnWaiters > 0;
             const selfInfo = runtime.getSelf();
             const selfObj = selfInfo
                 ? {
@@ -731,6 +738,8 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
                 ownProject: ownProj,
                 activeSupervisedPeers,
                 maxConcurrentPeers,
+                spawnWaiters,
+                waitingForSlot,
             });
             const scopedPeers = scopeOverride === "project"
                 ? allPayload.peers.filter((p) => p.project === ownProj)
@@ -759,6 +768,56 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
         }, PIDASH_PEERS_DEBOUNCE_MS);
         pidashPeersDebounceTimer.unref?.();
     };
+
+    const readMaxConcurrentPeers = (cwd?: string): number => {
+        try {
+            const configured = Number(readSettingFn(cwd || liveCtx?.cwd || process.cwd(), "coms_max_concurrent_peers"));
+            if (Number.isInteger(configured) && configured >= 0) return configured;
+        } catch { /* default 5 */ }
+        return 5;
+    };
+
+    let waitlistCwd: string | undefined;
+    const peerSlotWaitlist = createPeerSlotWaitlist({
+        getPeersDir: () => getRegistry().peersDir(),
+        checkCapacity: () => {
+            const maxConcurrentPeers = readMaxConcurrentPeers(waitlistCwd);
+            const supervisionRecords = readSupervisionRecords();
+            const liveRows = getRegistry().readLiveRows();
+            const activeSupervised = listActiveSupervisedPeers(supervisionRecords, liveRows);
+            const activeKeySet = new Set(activeSupervised.map((p) => `${p.project}::${p.name}`));
+            const activeReservations = readActiveSpawnReservations(getRegistry().peersDir(), activeKeySet, { prune: false });
+            const cap = checkConcurrentPeerLimit({
+                maxConcurrentPeers,
+                activeSupervised,
+                inFlightPeers: activeReservations,
+            });
+            return {
+                available: cap.allowed,
+                activeCount: cap.activeCount,
+                maxPeers: cap.maxPeers,
+            };
+        },
+        onSlotAvailable: ({ message }) => {
+            if (typeof pi.sendUserMessage !== "function") {
+                log.debug("coms_peer_slot_notify_skipped_no_sendUserMessage");
+                return;
+            }
+            try {
+                pi.sendUserMessage(message, { deliverAs: "followUp" });
+            } catch (err: unknown) {
+                log.warn("coms_peer_slot_notify_send_failed", {
+                    error: err instanceof Error ? err.message : String(err),
+                });
+            }
+        },
+        onWaitlistChanged: () => {
+            schedulePidashComsSnapshot();
+        },
+        debounceMs: options.slotWaitlistDebounceMs,
+        pollIntervalMs: options.slotWaitlistPollMs,
+        logger: log,
+    });
 
     const ensurePidashRegistration = (): void => {
         if (pidashUnsubscribe) return;
@@ -1185,6 +1244,7 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
         setWidgetShortcutActive("widget_coms_shortcut", false, onComsWidgetShortcut);
         const run = (async () => {
             clearPodmanBuildTimers();
+            peerSlotWaitlist.dispose();
             if (settingsChangedUnsubscribe) {
                 try { settingsChangedUnsubscribe(); } catch { /* ignore */ }
                 settingsChangedUnsubscribe = null;
@@ -1649,6 +1709,7 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
         sandbox?: "off" | "podman" | null;
         wakeOnJoin?: boolean;
         onSpawnFailure?: () => void;
+        tagWaitlistOnCap?: boolean;
     }): Promise<{ ok: true; pid: number | null; building?: boolean; message: string } | { ok: false; pid: null; message: string }> => {
         const here = path.dirname(fileURLToPath(import.meta.url));
         const supervisor = [
@@ -1660,13 +1721,7 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
         const resolvedCwd = params.cwd ?? (liveCtx?.cwd || process.cwd());
         const trimmedName = (params.cname ?? "").trim();
 
-        let maxConcurrentPeers = 5;
-        try {
-            const configuredMax = Number(getSetting(resolvedCwd, "coms_max_concurrent_peers"));
-            if (Number.isInteger(configuredMax) && configuredMax >= 0) {
-                maxConcurrentPeers = configuredMax;
-            }
-        } catch { /* default 5 */ }
+        const maxConcurrentPeers = readMaxConcurrentPeers(resolvedCwd);
 
         let slotFilePath: string | null = null;
         const releaseSpawnSlot = () => {
@@ -1737,7 +1792,17 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
                         project: resolvedProject,
                         activeCount: capCheck.activeCount,
                         maxPeers: capCheck.maxPeers,
+                        waitlistTagged: Boolean(params.tagWaitlistOnCap),
                     });
+                    if (params.tagWaitlistOnCap) {
+                        waitlistCwd = resolvedCwd;
+                        peerSlotWaitlist.tagWaiting(trimmedName);
+                        return {
+                            ok: false,
+                            pid: null,
+                            message: `${capCheck.message} ${PEER_SLOT_WAITLIST_ERROR_SUFFIX}`,
+                        };
+                    }
                     return { ok: false, pid: null, message: capCheck.message };
                 }
 
@@ -1897,14 +1962,17 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
                 releaseSpawnSlot();
                 clearPendingSpawn();
                 params.onSpawnFailure?.();
+                peerSlotWaitlist.scheduleCheck("child_error");
                 log.error("coms_peer_spawn_async_error", { cname: params.cname, error: error instanceof Error ? error.message : String(error) });
             });
             child.on("exit", () => {
                 releaseSpawnSlot();
                 clearPendingSpawn();
                 params.onSpawnFailure?.();
+                peerSlotWaitlist.scheduleCheck("child_exit");
             });
             child.unref();
+            peerSlotWaitlist.markSpawnSucceeded(trimmedName);
             log.info("coms_peer_spawned", {
                 cname: params.cname,
                 pid: child.pid ?? null,
@@ -1976,6 +2044,8 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
             }
         }
         if (killed.length === 0) return { text: "Nothing to kill: no supervised peer matched (see logs for why).", killed: 0 };
+        peerSlotWaitlist.checkNow("peer_kill");
+        peerSlotWaitlist.scheduleCheck("peer_kill_settle");
         return { text: `Stopped: ${killed.join(", ")}`, killed: killed.length };
     };
 
@@ -2004,7 +2074,7 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
                 exposure: "codemode",
                 namespace: TOOL_NAMESPACES.coms,
                 annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
-                description: "Spawn a supervised `pi --coms` peer process. Pass optional `model` ('provider/model-id' or bare 'model-id'; call list_models to discover available pairs) to launch the peer on a specific model without mutating settings.json. Runtime isolation is controlled exclusively by the global `coms_peer_sandbox` setting ('off' default = native host process, 'podman' = isolated rootless Podman container with `coms_peer_sandbox_{cpus,memory,pids_limit}`) and cannot be overridden per spawn. Enforces `coms_max_concurrent_peers` (default 5, 0 = unlimited); registers in ~20-30s. Stop it with coms_peer_kill when done.",
+                description: "Spawn a supervised `pi --coms` peer process. Pass optional `model` ('provider/model-id' or bare 'model-id'; call list_models to discover available pairs) to launch the peer on a specific model without mutating settings.json. Runtime isolation is controlled exclusively by the global `coms_peer_sandbox` setting ('off' default = native host process, 'podman' = isolated rootless Podman container with `coms_peer_sandbox_{cpus,memory,pids_limit}`) and cannot be overridden per spawn. Never pre-check or self-cap — when you need a peer, call coms_peer_spawn directly; the runtime enforces the configured coms_max_concurrent_peers limit automatically in code (0 = unlimited), blocks with an error if full, tags this session as waiting, and automatically notifies you when a peer slot opens. Registers in ~20-30s. Stop it with coms_peer_kill when done.",
                 parameters: Type.Object({
                     cname: Type.String({ description: "Peer name (letters, digits, dot, dash, underscore)" }),
                     purpose: Type.Optional(Type.String({ description: "One-line peer purpose" })),
@@ -2039,6 +2109,7 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
                         provider: modelRes.provider,
                         model: modelRes.model,
                         sandbox: params?.sandbox,
+                        tagWaitlistOnCap: true,
                     });
                     return {
                         content: [{ type: "text" as const, text: res.message }],
@@ -2079,12 +2150,18 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
         log.warn("registering coms_peers/coms_peer_kill failed", e instanceof Error ? e.message : String(e));
     }
 
-    // Trigger non-blocking background Podman image pre-warm when user enables coms_peer_sandbox="podman".
+    // Trigger non-blocking background Podman image pre-warm when user enables coms_peer_sandbox="podman",
+    // and re-check the peer-slot waitlist immediately when coms_max_concurrent_peers changes (#1832).
     try {
         const unsub = pi.events?.on?.("orchestrator:settings-changed", (data: unknown) => {
             const evt = data as { key?: string; cwd?: string } | null;
             if (evt?.key === "coms_peer_sandbox" || evt?.key === "coms_peer_sandbox_base_image") {
                 maybePrewarmPodmanPeerImage(evt.cwd || liveCtx?.cwd || process.cwd(), liveCtx);
+            }
+            if (evt?.key === "coms_max_concurrent_peers") {
+                if (evt.cwd) waitlistCwd = evt.cwd;
+                peerSlotWaitlist.checkNow("settings_changed");
+                schedulePidashComsSnapshot();
             }
         });
         if (typeof unsub === "function") settingsChangedUnsubscribe = unsub;
