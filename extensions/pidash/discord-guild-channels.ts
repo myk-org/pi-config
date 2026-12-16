@@ -106,6 +106,7 @@ export interface DiscordMappedSessionView {
   projectName: string | null;
   categoryId: string | null;
   status: PersistedGuildChannelStatus;
+  askDelayMinutes?: number;
 }
 
 export interface DiscordGuildStatusSnapshot {

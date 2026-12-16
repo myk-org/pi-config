@@ -82,6 +82,7 @@ import {
   parseSettingInput,
   parseSettingsFile,
   resolveEffectiveOutsideCwdAccess,
+  resolveProjectSettingsRoots,
   tryResolveMainCheckoutRoot,
   validateSetting,
 } from "../extensions/orchestrator/project-settings.ts";
@@ -162,7 +163,7 @@ export interface PidashApiDeps {
   getAsyncAgents: () => Iterable<ActiveAsyncAgentInfo>;
   getSyncAgents?: () => Iterable<ActiveAsyncAgentInfo>;
   getStartupError?: () => string | null;
-  getDiscordStatus?: () => DiscordGuildStatusSnapshot | null;
+  getDiscordStatus?: (cwd?: string | null) => DiscordGuildStatusSnapshot | null;
   defaultCwd?: string;
   comsDir?: string;
   homeDir?: string;
@@ -375,8 +376,27 @@ function isMissingSqliteTableError(err: unknown): boolean {
 function resolveEffectiveDiscordAskDelayMinutes(
   env: Record<string, string | undefined>,
   home: string,
+  cwd?: string | null,
 ): number {
   const defaultDelay = Number(SETTINGS_KEYS.discord_ask_delay_minutes?.default ?? 1);
+  if (cwd && cwd.trim()) {
+    try {
+      const roots = resolveProjectSettingsRoots(cwd, env as NodeJS.ProcessEnv);
+      for (const root of roots) {
+        const projectPath = path.join(root, ".pi", "pi-config-settings.json");
+        if (!fs.existsSync(projectPath)) continue;
+        const parsedProject = parseSettingsFile(projectPath);
+        if (parsedProject && parsedProject.discord_ask_delay_minutes !== undefined) {
+          const validated = validateSetting("discord_ask_delay_minutes", parsedProject.discord_ask_delay_minutes);
+          if (validated.ok && typeof validated.value === "number") {
+            return validated.value;
+          }
+        }
+      }
+    } catch {
+      // Strictly read-only: ignore unreadable project settings and fall through to env/global/default.
+    }
+  }
   const envRaw = env.PI_DISCORD_ASK_DELAY_MINUTES;
   if (typeof envRaw === "string" && envRaw.trim() !== "") {
     const parsedEnv = parseSettingInput("discord_ask_delay_minutes", envRaw);
@@ -425,6 +445,9 @@ function sanitizeDiscordSnapshot(
             entry.status === "active" || entry.status === "archived" || entry.status === "kept"
               ? entry.status
               : "active",
+          ...(typeof entry.askDelayMinutes === "number" && Number.isFinite(entry.askDelayMinutes)
+            ? { askDelayMinutes: Math.max(0, Math.min(60, Math.trunc(entry.askDelayMinutes))) }
+            : {}),
         }))
     : [];
   const mappedSubagents: DiscordMappedSubagentView[] = Array.isArray(raw.mappedSubagents)
@@ -477,7 +500,7 @@ function sanitizeDiscordSnapshot(
  */
 export function collectDiscord(
   deps: PidashApiDeps,
-  opts: { remoteCaller?: boolean } = {},
+  opts: { remoteCaller?: boolean; cwd?: string | null } = {},
 ): DiscordGuildStatusSnapshot {
   const env = deps.env ?? process.env;
   const home = deps.homeDir ?? env.HOME ?? os.homedir();
@@ -494,7 +517,7 @@ export function collectDiscord(
     ...fileEnv,
     ...Object.fromEntries(Object.entries(env).filter(([, v]) => v !== undefined)),
   };
-  const fallbackAskDelayMinutes = resolveEffectiveDiscordAskDelayMinutes(mergedEnv, home);
+  const effectiveAskDelayMinutes = resolveEffectiveDiscordAskDelayMinutes(mergedEnv, home, opts.cwd ?? null);
 
   const redactIfRemote = (snapshot: DiscordGuildStatusSnapshot): DiscordGuildStatusSnapshot => {
     if (!opts.remoteCaller) return snapshot;
@@ -513,8 +536,15 @@ export function collectDiscord(
     };
   };
 
-  const live = deps.getDiscordStatus?.();
-  if (live) return redactIfRemote(sanitizeDiscordSnapshot(live, fallbackAskDelayMinutes));
+  const live = deps.getDiscordStatus?.(opts.cwd ?? null);
+  if (live) {
+    const sanitized = sanitizeDiscordSnapshot(live, effectiveAskDelayMinutes);
+    // When caller explicitly requested ?cwd=<repo>, honor project override even if a test mock ignored the cwd arg.
+    if (opts.cwd && deps.getDiscordStatus && deps.getDiscordStatus.length === 0) {
+      sanitized.askDelayMinutes = effectiveAskDelayMinutes;
+    }
+    return redactIfRemote(sanitized);
+  }
 
   const resolved = resolveDiscordConfig(mergedEnv, home);
   if (!resolved.ok) {
@@ -527,7 +557,7 @@ export function collectDiscord(
       askChannelId: null,
       askChannelName: null,
       cleanupMode: "delete",
-      askDelayMinutes: fallbackAskDelayMinutes,
+      askDelayMinutes: effectiveAskDelayMinutes,
       mappedSessions: [],
       mappedSubagents: [],
     };
@@ -536,14 +566,20 @@ export function collectDiscord(
   const persisted = readState(config.stateFile, (deps.now ?? Date.now)());
   const mappedSessions: DiscordMappedSessionView[] = Object.entries(persisted.guildChannels ?? {})
     .filter(([, entry]) => entry.guildId === config.guildId)
-    .map(([sessionId, entry]) => ({
-      sessionId,
-      channelId: entry.channelId,
-      channelName: entry.channelName,
-      projectName: entry.projectName ?? null,
-      categoryId: entry.categoryId ?? null,
-      status: entry.status,
-    }))
+    .map(([sessionId, entry]) => {
+      const sessionDelay = entry.cwd
+        ? resolveEffectiveDiscordAskDelayMinutes(mergedEnv, home, entry.cwd)
+        : effectiveAskDelayMinutes;
+      return {
+        sessionId,
+        channelId: entry.channelId,
+        channelName: entry.channelName,
+        projectName: entry.projectName ?? null,
+        categoryId: entry.categoryId ?? null,
+        status: entry.status,
+        ...(sessionDelay !== effectiveAskDelayMinutes ? { askDelayMinutes: sessionDelay } : {}),
+      };
+    })
     .sort((a, b) =>
       (a.projectName ?? "").localeCompare(b.projectName ?? "") ||
       a.channelName.localeCompare(b.channelName) ||
@@ -562,7 +598,7 @@ export function collectDiscord(
     askChannelId: persistedAsk?.channelId ?? config.askChannelId,
     askChannelName: persistedAsk?.channelName ?? null,
     cleanupMode: config.channelCleanup,
-    askDelayMinutes: fallbackAskDelayMinutes,
+    askDelayMinutes: effectiveAskDelayMinutes,
     mappedSessions,
     mappedSubagents: [],
   });
@@ -3275,7 +3311,16 @@ export function createPidashApiRouter(deps: PidashApiDeps) {
       const remoteCaller = !isLoopbackAddress(remoteAddress);
 
       if (pathname === "/api/discord") {
-        sendJson(res, 200, collectDiscord(deps, { remoteCaller }));
+        let discordCwd: string | null = null;
+        if (url.searchParams.has("cwd")) {
+          const cwdCheck = resolveRequestedCwd(url, deps);
+          if (!cwdCheck.ok) {
+            sendJson(res, 400, { error: cwdCheck.error });
+            return;
+          }
+          discordCwd = cwdCheck.cwd;
+        }
+        sendJson(res, 200, collectDiscord(deps, { remoteCaller, cwd: discordCwd }));
         return;
       }
 

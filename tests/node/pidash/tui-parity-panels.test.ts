@@ -1329,4 +1329,87 @@ describe("DiscordStatusSection (#1810)", () => {
       globalThis.fetch = origFetch;
     }
   });
+
+  it("passes activeCwd query param when fetching /api/discord", async () => {
+    const { container } = installReactDomShim();
+    const origFetch = globalThis.fetch;
+    const fetchedUrls: string[] = [];
+    globalThis.fetch = (async (url: string) => {
+      fetchedUrls.push(String(url));
+      return {
+        ok: true,
+        json: async () => ({
+          enabled: true,
+          mode: "guild",
+          guildId: "999",
+          activeCategoryId: "111",
+          archiveCategoryId: null,
+          askChannelId: "444",
+          askChannelName: "ask-user",
+          cleanupMode: "delete",
+          askDelayMinutes: 3,
+          mappedSessions: [],
+        }),
+      };
+    }) as any;
+
+    try {
+      const root = createRoot(container);
+      mounted.push(root);
+      await act(async () => {
+        root.render(createElement(DiscordStatusSection, { activeCwd: "/repo/project-a" }));
+      });
+      assert.equal(fetchedUrls[0], `/api/discord?cwd=${encodeURIComponent("/repo/project-a")}`);
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+  });
+
+  it("renders per-session askDelayMinutes overrides when present", async () => {
+    const { container } = installReactDomShim();
+    const origFetch = globalThis.fetch;
+    globalThis.fetch = (async () => ({
+      ok: true,
+      json: async () => ({
+        enabled: true,
+        mode: "guild",
+        guildId: "999",
+        activeCategoryId: "111",
+        archiveCategoryId: null,
+        askChannelId: "444",
+        askChannelName: "ask-user",
+        cleanupMode: "delete",
+        askDelayMinutes: 3,
+        mappedSessions: [
+          {
+            sessionId: "1:/repo/fast",
+            channelId: "333",
+            channelName: "fast",
+            projectName: "fast",
+            categoryId: "111",
+            status: "active",
+            askDelayMinutes: 0,
+          },
+        ],
+      }),
+    })) as any;
+
+    try {
+      const root = createRoot(container);
+      mounted.push(root);
+      await act(async () => {
+        root.render(createElement(DiscordStatusSection));
+      });
+      const toggle = elements(container, "button").find((b) => b.getAttribute("aria-expanded") !== null);
+      await act(async () => {
+        toggle?.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+      });
+      const expanded = elements(container, "div").find((d) => d.getAttribute("data-discord-details") === "true");
+      assert.ok(expanded);
+      assert.match(expanded.textContent ?? "", /Ask Delay:\s*3m/);
+      assert.match(expanded.textContent ?? "", /ask delay:\s*0m \(immediate\)/);
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+  });
 });

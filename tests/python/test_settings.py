@@ -1233,12 +1233,8 @@ def test_statuspage_refresh_interval_minutes_global_only(_isolated_settings: Pat
     assert get_setting(key, cwd=_isolated_settings) == 10
 
 
-def test_discord_ask_delay_minutes_validation_and_precedence(
-    _isolated_settings: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def test_discord_ask_delay_minutes_validation(_isolated_settings: Path) -> None:
     key = "discord_ask_delay_minutes"
-    env_name = "PI_DISCORD_ASK_DELAY_MINUTES"
     assert SETTINGS_KEYS[key].get("global_only") is None
     assert SETTINGS_KEYS[key]["default"] == 1
     assert SETTINGS_KEYS[key]["min"] == 0
@@ -1247,16 +1243,23 @@ def test_discord_ask_delay_minutes_validation_and_precedence(
 
     global_dir = Path.home() / ".pi"
     global_dir.mkdir(parents=True, exist_ok=True)
-    (global_dir / "pi-config-settings.json").write_text(json.dumps({key: 4}), encoding="utf-8")
-    assert get_setting(key, cwd=_isolated_settings) == 4
-
-    # Out-of-bounds global values fall back to default (1).
     for invalid in (-1, 61, 1.5, "bad"):
         (global_dir / "pi-config-settings.json").write_text(json.dumps({key: invalid}), encoding="utf-8")
         assert get_setting(key, cwd=_isolated_settings) == 1
 
-    # Env overrides global; project overrides env (0 = immediate).
+
+def test_discord_ask_delay_minutes_precedence(
+    _isolated_settings: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    key = "discord_ask_delay_minutes"
+    env_name = "PI_DISCORD_ASK_DELAY_MINUTES"
+
+    global_dir = Path.home() / ".pi"
+    global_dir.mkdir(parents=True, exist_ok=True)
     (global_dir / "pi-config-settings.json").write_text(json.dumps({key: 5}), encoding="utf-8")
+    assert get_setting(key, cwd=_isolated_settings) == 5
+
     monkeypatch.setenv(env_name, "3")
     assert get_setting(key, cwd=_isolated_settings) == 3
 

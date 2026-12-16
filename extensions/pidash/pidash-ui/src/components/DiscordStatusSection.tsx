@@ -13,6 +13,7 @@ export interface DiscordMappedSession {
   projectName?: string | null;
   categoryId?: string | null;
   status: "active" | "archived" | "kept";
+  askDelayMinutes?: number;
 }
 
 export interface DiscordMappedSubagent {
@@ -48,7 +49,7 @@ export function formatDiscordStatusCopyText(status: DiscordStatusData | null): s
  * Collapsed by default, shows full untruncated data when expanded, and provides
  * a visible Copy button for the entire section.
  */
-export function DiscordStatusSection() {
+export function DiscordStatusSection({ activeCwd }: { activeCwd?: string | null } = {}) {
   const [open, setOpen] = useState(false);
   const [status, setStatus] = useState<DiscordStatusData | null>(null);
   const [loading, setLoading] = useState(false);
@@ -58,7 +59,10 @@ export function DiscordStatusSection() {
     setLoading(true);
     setError(null);
     try {
-      const res = await fetch("/api/discord", { cache: "no-store" });
+      const url = activeCwd && activeCwd.trim()
+        ? `/api/discord?cwd=${encodeURIComponent(activeCwd.trim())}`
+        : "/api/discord";
+      const res = await fetch(url, { cache: "no-store" });
       if (!res.ok) {
         throw new Error(`HTTP ${res.status}`);
       }
@@ -93,7 +97,7 @@ export function DiscordStatusSection() {
     } finally {
       setLoading(false);
     }
-  }, []);
+  }, [activeCwd]);
 
   useEffect(() => {
     void fetchStatus();
@@ -261,6 +265,12 @@ export function DiscordStatusSection() {
                         <div className="font-mono text-[9px] text-muted-foreground">
                           session: {entry.sessionId}
                         </div>
+                        {typeof entry.askDelayMinutes === "number" && (
+                          <div className="font-mono text-[9px] text-muted-foreground">
+                            ask delay:{" "}
+                            {entry.askDelayMinutes === 0 ? "0m (immediate)" : `${entry.askDelayMinutes}m`}
+                          </div>
+                        )}
                         {mappedSubagents
                           .filter((sub) => sub.parentSessionId === entry.sessionId)
                           .map((sub) => (

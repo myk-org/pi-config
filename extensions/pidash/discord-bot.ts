@@ -165,7 +165,7 @@ const COMMANDS = [
 ] as const;
 
 export interface DiscordBotHandle {
-  getStatus: () => DiscordGuildStatusSnapshot;
+  getStatus: (cwd?: string | null) => DiscordGuildStatusSnapshot;
 }
 
 const DEFAULT_DISCORD_ASK_DELAY_MINUTES = Number(SETTINGS_KEYS.discord_ask_delay_minutes?.default ?? 1);
@@ -178,7 +178,7 @@ function resolveDiscordAskDelayMinutes(cwd: string | null): number {
     const value = Number(resolved?.value);
     if (Number.isFinite(value) && value >= 0 && value <= 60) return Math.trunc(value);
   } catch (error) {
-    log.debug("failed to resolve discord_ask_delay_minutes; using default", { cwd, error: String(error) });
+    log.warn("failed to resolve discord_ask_delay_minutes; using default", { cwd, error: String(error) });
   }
   return DEFAULT_DISCORD_ASK_DELAY_MINUTES;
 }
@@ -224,9 +224,9 @@ export function setupDiscordBot(opts: {
   if (!resolved.ok) {
     log.info("discord bot disabled", { reason: resolved.reason });
     return {
-      getStatus: () => ({
+      getStatus: (cwd?: string | null) => ({
         ...DISABLED_DISCORD_STATUS,
-        askDelayMinutes: resolveDiscordAskDelayMinutes(null),
+        askDelayMinutes: resolveDiscordAskDelayMinutes(cwd ?? null),
         mappedSessions: [],
         mappedSubagents: [],
       }),
@@ -582,6 +582,15 @@ export function setupDiscordBot(opts: {
     resolveGuildChannelSession: (guildId, channelId) => resolveBoundGuildSession(guildId, channelId),
     hasGuildPendingPrompt: (sessionId) => Boolean(guildRuntimeState.pendingPrompts?.[sessionId]),
     getGuildLastPrompt: (sessionId) => guildLastPrompts.get(sessionId) ?? null,
+    cancelActiveGuildUiRequest: (sessionId, replacementPromptId) => {
+      const pendingPrompts = guildRuntimeState.pendingPrompts;
+      const previousPending = pendingPrompts?.[sessionId];
+      if (!pendingPrompts || !previousPending || previousPending.id === replacementPromptId) return;
+      void mirroredPrompts.settle(`${sessionId}:${previousPending.id}`, "cancelled");
+      delete pendingPrompts[sessionId];
+      guildRuntimeState.pendingPrompt = Object.values(pendingPrompts)[0] ?? null;
+      releaseGuildPromptOnlyTarget(sessionId);
+    },
     getAskDelayMinutes: (cwd) => resolveDiscordAskDelayMinutes(cwd),
     deliverGuildUiRequest: async (sessionId, titled, bridgeRef, isEnded) => {
       const session = piClients.get(sessionId)?.session;
@@ -2322,9 +2331,24 @@ export function setupDiscordBot(opts: {
   process.once("beforeExit", () => shutdown());
 
   return {
-    getStatus: (): DiscordGuildStatusSnapshot => ({
-      ...guildChannels.getStatusSnapshot(),
-      askDelayMinutes: resolveDiscordAskDelayMinutes(null),
-    }),
+    getStatus: (cwd?: string | null): DiscordGuildStatusSnapshot => {
+      const snapshot = guildChannels.getStatusSnapshot();
+      const mappings = guildChannels.getMappings();
+      const baseDelay = resolveDiscordAskDelayMinutes(cwd ?? null);
+      const mappedSessions = snapshot.mappedSessions.map((entry) => {
+        const sessionCwd =
+          piClients.get(entry.sessionId)?.session?.cwd ??
+          mappings[entry.sessionId]?.cwd ??
+          null;
+        if (!sessionCwd) return entry;
+        const sessionDelay = resolveDiscordAskDelayMinutes(sessionCwd);
+        return sessionDelay !== baseDelay ? { ...entry, askDelayMinutes: sessionDelay } : entry;
+      });
+      return {
+        ...snapshot,
+        askDelayMinutes: baseDelay,
+        mappedSessions,
+      };
+    },
   };
 }

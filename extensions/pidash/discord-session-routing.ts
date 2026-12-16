@@ -700,6 +700,8 @@ export interface DiscordRoutingPort {
     bridge: Pick<ChatBridge, "onUiEvent" | "askUser">,
     isEnded: () => boolean,
   ): Promise<string | null> | string | null;
+  /** Cancel/settle an already-delivered guild prompt for `sessionId` when superseded by a replacement request. */
+  cancelActiveGuildUiRequest?(sessionId: string, replacementPromptId: string): void;
   /** Effective delay in minutes before forwarding interactive UI prompts to Discord (0 = immediate). */
   getAskDelayMinutes?(cwd: string | null): number;
   /** Timer hooks for deterministic tests (defaults to global setTimeout / clearTimeout). */
@@ -1025,12 +1027,31 @@ export function createDiscordSessionRouter(port: DiscordRoutingPort): DiscordSes
   const targetInFlight = new Map<string, Promise<{ channelId: string; threadId?: string | null } | null>>();
   const lastNudgeAt = new Map<string, number>();
   const endedPrompts = new Set<string>();
+  const sessionUiGeneration = new Map<string, number>();
   const pendingUiTimers = new Map<string, {
     key: string;
     sessionId: string;
     promptId: string;
     timer: ReturnType<typeof setTimeout>;
   }>();
+
+  function endedPromptKey(sessionId: string, promptId: string): string {
+    return `${sessionId}:${promptId}`;
+  }
+
+  function bumpSessionUiGeneration(sessionId: string): number {
+    const next = (sessionUiGeneration.get(sessionId) ?? 0) + 1;
+    sessionUiGeneration.set(sessionId, next);
+    return next;
+  }
+
+  function isUiRequestStale(sessionId: string, promptId: string, generation: number): boolean {
+    if (disposed) return true;
+    if (sessionUiGeneration.get(sessionId) !== generation) return true;
+    if (promptId && endedPrompts.has(endedPromptKey(sessionId, promptId))) return true;
+    if (!port.isSessionLive(sessionId)) return true;
+    return false;
+  }
 
   function hasBotState(state: DiscordRuntimeUserState | undefined): boolean {
     return Boolean(state && (
@@ -1494,6 +1515,7 @@ export function createDiscordSessionRouter(port: DiscordRoutingPort): DiscordSes
   }
 
   function cancelPendingUiRequests(sessionId: string, reason = "session-cleanup"): number {
+    bumpSessionUiGeneration(sessionId);
     let cancelled = 0;
     for (const [key, entry] of pendingUiTimers) {
       if (entry.sessionId !== sessionId) continue;
@@ -1522,7 +1544,8 @@ export function createDiscordSessionRouter(port: DiscordRoutingPort): DiscordSes
 
   function deliverUiRequestNow(
     sessionId: string,
-    event: any,
+    promptId: string,
+    generation: number,
     titled: any,
     method: PromptMethod,
     name: string,
@@ -1536,11 +1559,15 @@ export function createDiscordSessionRouter(port: DiscordRoutingPort): DiscordSes
             sessionId,
             titled,
             bridge,
-            () => typeof event?.id === "string" && endedPrompts.has(event.id),
+            () => isUiRequestStale(sessionId, promptId, generation),
           );
         } catch (error) {
           log.error("guild channel prompt delivery failed", { sessionId, method, error: String(error) });
         }
+      }
+      if (isUiRequestStale(sessionId, promptId, generation)) {
+        log.debug("prompt skipped: stale after guild delivery attempt", { sessionId, promptId: promptId || null });
+        return;
       }
       for (const [userId, state] of runtime) {
         void (async () => {
@@ -1553,8 +1580,8 @@ export function createDiscordSessionRouter(port: DiscordRoutingPort): DiscordSes
             log.error("prompt dropped: no delivery target", { userId, sessionId, method });
             return;
           }
-          if (endedPrompts.has(event?.id)) {
-            log.debug("prompt skipped: ended while creating its target", { userId, sessionId });
+          if (isUiRequestStale(sessionId, promptId, generation)) {
+            log.debug("prompt skipped: stale while creating its target", { userId, sessionId, promptId: promptId || null });
             return;
           }
           const prompt = bridge.askUser(sessionId, titled, state);
@@ -1575,7 +1602,7 @@ export function createDiscordSessionRouter(port: DiscordRoutingPort): DiscordSes
   ): void {
     if (event?.type === "ui-dismiss" || event?.type === "ui_prompt_end") {
       if (typeof event?.id === "string" && event.id) {
-        const timerKey = `${sessionId}:${event.id}`;
+        const timerKey = endedPromptKey(sessionId, event.id);
         const pending = pendingUiTimers.get(timerKey);
         if (pending) {
           cancelTimer(pending.timer);
@@ -1590,8 +1617,8 @@ export function createDiscordSessionRouter(port: DiscordRoutingPort): DiscordSes
         cancelPendingUiRequests(sessionId, String(event.type));
       }
       bridge.onUiEvent(sessionId, event);
-      if (typeof event?.id === "string") {
-        endedPrompts.add(event.id);
+      if (typeof event?.id === "string" && event.id) {
+        endedPrompts.add(endedPromptKey(sessionId, event.id));
         if (endedPrompts.size > ENDED_PROMPT_LIMIT) {
           const oldest = endedPrompts.values().next().value;
           if (oldest !== undefined) endedPrompts.delete(oldest);
@@ -1601,15 +1628,28 @@ export function createDiscordSessionRouter(port: DiscordRoutingPort): DiscordSes
     }
     if (disposed) return;
 
-    // A replacement ui_request supersedes any previously delayed prompt for the same session.
+    const promptId = typeof event?.id === "string" ? event.id : "";
+
+    // A replacement ui_request supersedes any previously delayed timer, in-flight delivery,
+    // and already-delivered active Discord prompt for the same session so stale controls
+    // cannot remain clickable while the replacement waits out its delay window.
     cancelPendingUiRequests(sessionId, "replacement");
+    const generation = sessionUiGeneration.get(sessionId) ?? bumpSessionUiGeneration(sessionId);
+    port.cancelActiveGuildUiRequest?.(sessionId, promptId);
+    const dismissedPrevIds = new Set<string>();
+    for (const state of runtime.values()) {
+      const prev = state.pendingPrompts?.[sessionId];
+      if (prev && prev.id !== promptId && !dismissedPrevIds.has(prev.id)) {
+        dismissedPrevIds.add(prev.id);
+        bridge.onUiEvent(sessionId, { type: "ui-dismiss", id: prev.id });
+      }
+    }
 
     const method = (event.method || "input") as PromptMethod;
     const name = sessionNameFor(sessionId);
     const cwd = sessionCwdFor(sessionId);
     const titled = { ...event, title: promptHeader({ name, cwd, title: event.title, sessionId }) };
-    const promptId = typeof event?.id === "string" ? event.id : "";
-    if (promptId) endedPrompts.delete(promptId);
+    if (promptId) endedPrompts.delete(endedPromptKey(sessionId, promptId));
 
     const rawDelayMinutes = port.getAskDelayMinutes ? port.getAskDelayMinutes(cwd) : 0;
     const delayMinutes = Number.isFinite(rawDelayMinutes) && rawDelayMinutes > 0
@@ -1618,11 +1658,11 @@ export function createDiscordSessionRouter(port: DiscordRoutingPort): DiscordSes
     const delayMs = Math.round(delayMinutes * 60_000);
 
     if (delayMs <= 0) {
-      deliverUiRequestNow(sessionId, event, titled, method, name, bridge);
+      deliverUiRequestNow(sessionId, promptId, generation, titled, method, name, bridge);
       return;
     }
 
-    const timerKey = `${sessionId}:${promptId}`;
+    const timerKey = endedPromptKey(sessionId, promptId);
     const entry = {
       key: timerKey,
       sessionId,
@@ -1632,13 +1672,8 @@ export function createDiscordSessionRouter(port: DiscordRoutingPort): DiscordSes
     entry.timer = scheduleTimer(() => {
       if (pendingUiTimers.get(timerKey) !== entry) return;
       pendingUiTimers.delete(timerKey);
-      if (disposed) return;
-      if (promptId && endedPrompts.has(promptId)) {
-        log.debug("delayed discord ui prompt skipped: already ended", { sessionId, promptId });
-        return;
-      }
-      if (!port.isSessionLive(sessionId)) {
-        log.debug("delayed discord ui prompt skipped: session no longer live", { sessionId, promptId });
+      if (isUiRequestStale(sessionId, promptId, generation)) {
+        log.debug("delayed discord ui prompt skipped: stale before delivery", { sessionId, promptId });
         return;
       }
       log.info("delayed discord ui prompt timer fired", {
@@ -1646,7 +1681,7 @@ export function createDiscordSessionRouter(port: DiscordRoutingPort): DiscordSes
         promptId: promptId || null,
         delayMinutes,
       });
-      deliverUiRequestNow(sessionId, event, titled, method, name, bridge);
+      deliverUiRequestNow(sessionId, promptId, generation, titled, method, name, bridge);
     }, delayMs);
     if (typeof (entry.timer as { unref?: () => void })?.unref === "function") {
       (entry.timer as { unref: () => void }).unref();

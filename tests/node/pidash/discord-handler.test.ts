@@ -110,7 +110,7 @@ interface Bot {
   clients: Map<string, any>;
   /** pi -> bot events, as the daemon feeds them. */
   hooks: Array<(sessionId: string, event: any) => void>;
-  getStatus: () => ReturnType<typeof setupDiscordBot>["getStatus"] extends () => infer R ? R : never;
+  getStatus: (cwd?: string | null) => ReturnType<ReturnType<typeof setupDiscordBot>["getStatus"]>;
 }
 
 /** A bot whose user watches `watchedSessionId` and owns thread chan-3 for s3; `live` decides what is connected. */
@@ -185,7 +185,7 @@ function startBot(opts: {
     sends,
     clients: piClients,
     hooks,
-    getStatus: () => handle.getStatus(),
+    getStatus: (cwd?: string | null) => handle.getStatus(cwd),
   };
 }
 
@@ -1006,47 +1006,94 @@ describe("discord messageCreate routing (dedicated server mode)", () => {
     }
   });
 
-  it("delays ask_user delivery by discord_ask_delay_minutes and cancels on ui-dismiss or session_removed", async () => {
+  it("holds ask_user delivery for discord_ask_delay_minutes before forwarding", async () => {
     const prevDelay = process.env.PI_DISCORD_ASK_DELAY_MINUTES;
     delete process.env.PI_DISCORD_ASK_DELAY_MINUTES;
     mock.timers.enable({ apis: ["setTimeout"] });
     try {
       const bot = startBot({ live: ["s2"], watchedSessionId: "s2", threads: {} });
       const client = built[built.length - 1]!;
-      assert.equal(bot.getStatus().askDelayMinutes, 1);
 
-      // Prompt arrives -> held for 1m (no Discord send before 60s).
-      bot.hooks[0]!("s2", { type: "extension_ui_request", id: "q-delay-1", method: "confirm", title: "Ship?" });
+      bot.hooks[0]!("s2", { type: "extension_ui_request", id: "q-delay-hold", method: "confirm", title: "Still waiting?" });
+      mock.timers.tick(59_999);
       await new Promise((resolve) => setImmediate(resolve));
       assert.equal(client.deliveries.length, 0);
 
-      // Early TUI answer cancels timer -> nothing delivered even after 60s.
-      bot.hooks[0]!("s2", { type: "ui-dismiss", id: "q-delay-1" });
+      mock.timers.tick(1);
+      await new Promise((resolve) => setImmediate(resolve));
+      assert.equal(client.deliveries.length, 1);
+    } finally {
+      mock.timers.reset();
+      if (prevDelay === undefined) delete process.env.PI_DISCORD_ASK_DELAY_MINUTES;
+      else process.env.PI_DISCORD_ASK_DELAY_MINUTES = prevDelay;
+    }
+  });
+
+  it("cancels a delayed ask_user prompt on early ui-dismiss", async () => {
+    const prevDelay = process.env.PI_DISCORD_ASK_DELAY_MINUTES;
+    delete process.env.PI_DISCORD_ASK_DELAY_MINUTES;
+    mock.timers.enable({ apis: ["setTimeout"] });
+    try {
+      const bot = startBot({ live: ["s2"], watchedSessionId: "s2", threads: {} });
+      const client = built[built.length - 1]!;
+
+      bot.hooks[0]!("s2", { type: "extension_ui_request", id: "q-delay-dismiss", method: "confirm", title: "Ship?" });
+      bot.hooks[0]!("s2", { type: "ui-dismiss", id: "q-delay-dismiss" });
       mock.timers.tick(60_000);
       await new Promise((resolve) => setImmediate(resolve));
       assert.equal(client.deliveries.length, 0);
+    } finally {
+      mock.timers.reset();
+      if (prevDelay === undefined) delete process.env.PI_DISCORD_ASK_DELAY_MINUTES;
+      else process.env.PI_DISCORD_ASK_DELAY_MINUTES = prevDelay;
+    }
+  });
 
-      // Second prompt cancelled by session_removed -> nothing delivered after 60s.
-      bot.hooks[0]!("s2", { type: "extension_ui_request", id: "q-delay-2", method: "confirm", title: "Continue?" });
+  it("cancels a delayed ask_user prompt on session_removed", async () => {
+    const prevDelay = process.env.PI_DISCORD_ASK_DELAY_MINUTES;
+    delete process.env.PI_DISCORD_ASK_DELAY_MINUTES;
+    mock.timers.enable({ apis: ["setTimeout"] });
+    try {
+      const bot = startBot({ live: ["s2"], watchedSessionId: "s2", threads: {} });
+      const client = built[built.length - 1]!;
+
+      bot.hooks[0]!("s2", { type: "extension_ui_request", id: "q-delay-remove", method: "confirm", title: "Continue?" });
       bot.hooks[0]!("s2", { type: "session_removed", sessionId: "s2" });
       mock.timers.tick(60_000);
       await new Promise((resolve) => setImmediate(resolve));
       assert.equal(client.deliveries.length, 0);
+    } finally {
+      mock.timers.reset();
+      if (prevDelay === undefined) delete process.env.PI_DISCORD_ASK_DELAY_MINUTES;
+      else process.env.PI_DISCORD_ASK_DELAY_MINUTES = prevDelay;
+    }
+  });
 
-      // Third prompt stays unanswered for 60s -> forwarded to Discord once the delay elapses.
-      bot.hooks[0]!("s2", { type: "extension_ui_request", id: "q-delay-3", method: "confirm", title: "Still waiting?" });
-      mock.timers.tick(59_999);
-      await new Promise((resolve) => setImmediate(resolve));
-      assert.equal(client.deliveries.length, 0);
-      mock.timers.tick(1);
-      await new Promise((resolve) => setImmediate(resolve));
-      assert.equal(client.deliveries.length, 1);
+  it("reflects live PI_DISCORD_ASK_DELAY_MINUTES env updates in getStatus()", () => {
+    const prevDelay = process.env.PI_DISCORD_ASK_DELAY_MINUTES;
+    delete process.env.PI_DISCORD_ASK_DELAY_MINUTES;
+    try {
+      const bot = startBot({ live: ["s2"], watchedSessionId: "s2", threads: {} });
+      assert.equal(bot.getStatus().askDelayMinutes, 1);
 
-      // Live status reflects env updates without restarting the bot.
       process.env.PI_DISCORD_ASK_DELAY_MINUTES = "5";
       assert.equal(bot.getStatus().askDelayMinutes, 5);
     } finally {
-      mock.timers.reset();
+      if (prevDelay === undefined) delete process.env.PI_DISCORD_ASK_DELAY_MINUTES;
+      else process.env.PI_DISCORD_ASK_DELAY_MINUTES = prevDelay;
+    }
+  });
+
+  it("resolves project discord_ask_delay_minutes override in getStatus(cwd)", () => {
+    const prevDelay = process.env.PI_DISCORD_ASK_DELAY_MINUTES;
+    delete process.env.PI_DISCORD_ASK_DELAY_MINUTES;
+    const projDir = fs.mkdtempSync(path.join(tmp, "proj-delay-"));
+    fs.mkdirSync(path.join(projDir, ".pi"), { recursive: true });
+    fs.writeFileSync(path.join(projDir, ".pi", "pi-config-settings.json"), JSON.stringify({ discord_ask_delay_minutes: 0 }));
+    try {
+      const bot = startBot({ live: ["s2"], watchedSessionId: "s2", threads: {} });
+      assert.equal(bot.getStatus(projDir).askDelayMinutes, 0);
+    } finally {
       if (prevDelay === undefined) delete process.env.PI_DISCORD_ASK_DELAY_MINUTES;
       else process.env.PI_DISCORD_ASK_DELAY_MINUTES = prevDelay;
     }

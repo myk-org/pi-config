@@ -978,7 +978,9 @@ export function SessionSidebar({
           </div>
         )}
 
-        <DiscordStatusSection />
+        <DiscordStatusSection
+          activeCwd={sessions.find((s) => s.sessionId === activeSessionId)?.cwd ?? null}
+        />
       </div>
     </div>
   );
