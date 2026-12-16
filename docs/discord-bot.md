@@ -43,6 +43,10 @@ The pidash daemon runs a built-in Discord bot in **dedicated server channel-per-
    - `Manage Roles` *(optional — only needed when sharing the server with other members so newly created channels can apply `@everyone` deny overwrites; without it, the bot logs a warning and creates channels without overwrites)*
 4. Open the generated URL in your browser and authorize the bot into your dedicated server.
 
+#### Updating permissions on an existing server (without re-inviting)
+
+If the bot is already in your server and you need to grant missing permissions without generating a new invite link: open **Server Settings → Roles**, select the bot's managed role, switch to the **Permissions** tab, enable `View Channels`, `Manage Channels`, `Manage Roles`, `Send Messages`, `Send Messages in Threads`, `Create Public Threads`, `Manage Threads`, `Embed Links`, `Attach Files`, `Read Message History`, `Manage Messages`, and `Add Reactions`, then click **Save Changes**.
+
 ### 4. Configure credentials
 
 ```env
