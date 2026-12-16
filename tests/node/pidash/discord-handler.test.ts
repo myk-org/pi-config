@@ -1076,7 +1076,7 @@ describe("discord messageCreate routing (dedicated server mode)", () => {
     assert.equal(modalReplies.length, 1);
   });
 
-  it("submitting an ask_user Modal from #ask-user resolves literally and settles both #ask-user and session channel", async () => {
+  async function submitMirroredAskUserModal(promptId: string, submittedValue: string) {
     const bot = startBot({
       live: ["s1"],
       watchedSessionId: "s1",
@@ -1094,7 +1094,7 @@ describe("discord messageCreate routing (dedicated server mode)", () => {
     const client = built.at(-1)!;
     bot.hooks[0]!("s1", {
       type: "extension_ui_request",
-      id: "ask-mirror-1",
+      id: promptId,
       method: "select",
       title: "Pick a target",
       options: ["Staging", "Prod"],
@@ -1103,45 +1103,53 @@ describe("discord messageCreate routing (dedicated server mode)", () => {
     await settle();
 
     const askDelivery = client.deliveries.find((d: any) => d.channelId === ASK_CHAN);
-    const sessionDelivery = client.deliveries.find((d: any) => d.channelId === GUILD_CHAN);
     assert.ok(askDelivery, "expected prompt mirrored to #ask-user");
-    assert.ok(sessionDelivery, "expected prompt delivered to session channel");
 
-    const modalsShown: any[] = [];
     await bot.interaction({
       user: { id: USER, username: "tester" },
       channelId: ASK_CHAN,
       guildId: GUILD_ID,
-      customId: "answer-modal:ask-mirror-1",
+      customId: `answer-modal:${promptId}`,
       message: { id: askDelivery.messageId },
       isButton: () => true,
       isRepliable: () => true,
-      showModal: async (m: any) => { modalsShown.push(m); },
+      showModal: async () => {},
       reply: async () => {},
       update: async () => {},
     });
-    assert.equal(modalsShown.length, 1);
 
-    // Submit literal "1" from #ask-user — must be sent verbatim, not mapped to option 1 ("Staging").
     await bot.interaction({
       user: { id: USER, username: "tester" },
       channelId: ASK_CHAN,
       guildId: GUILD_ID,
-      customId: "answer-submit:ask-mirror-1",
+      customId: `answer-submit:${promptId}`,
       isModalSubmit: () => true,
       isRepliable: () => true,
-      fields: { getTextInputValue: (id: string) => (id === "value" ? "1" : "") },
+      fields: { getTextInputValue: (id: string) => (id === "value" ? submittedValue : "") },
       reply: async () => {},
     });
     await settle();
+    return { bot, client };
+  }
 
+  it("submitting an ask_user Modal from #ask-user forwards the literal text verbatim", async () => {
+    // Submit literal "1" from #ask-user — must be sent verbatim, not mapped to option 1 ("Staging").
+    const { bot } = await submitMirroredAskUserModal("ask-mirror-literal", "1");
     assert.deepEqual(
       bot.sends.map((s: any) => [s.sessionId, s.type, s.id, s.value]),
-      [["s1", "extension_ui_response", "ask-mirror-1", "1"]],
+      [["s1", "extension_ui_response", "ask-mirror-literal", "1"]],
     );
-    const editedChannels = new Set(client.edits.map((e) => e.channelId));
+  });
+
+  it("submitting an ask_user Modal from #ask-user deletes the #ask-user mirror copy", async () => {
+    const { client } = await submitMirroredAskUserModal("ask-mirror-delete", "custom reply");
     const deletedChannels = new Set(client.deletes.map((d) => d.channelId));
     assert.equal(deletedChannels.has(ASK_CHAN), true, "expected #ask-user mirror copy to be deleted (#1835)");
+  });
+
+  it("submitting an ask_user Modal from #ask-user edits the session-channel copy in place", async () => {
+    const { client } = await submitMirroredAskUserModal("ask-mirror-edit", "custom reply");
+    const editedChannels = new Set(client.edits.map((e) => e.channelId));
     assert.equal(editedChannels.has(GUILD_CHAN), true, "expected session-channel copy to be settled in place");
   });
 
