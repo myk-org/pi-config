@@ -34,8 +34,9 @@ import {
   validateSetting,
 } from "../../../extensions/orchestrator/project-settings.js";
 import { registerPidash } from "../../../extensions/pidash/pidash.js";
+import { resolveDiscordDiffUrl } from "../../../extensions/pidash/discord-bot.js";
 import { registerPidiff } from "../../../extensions/pidiff/pidiff.js";
-import { registerStatuspage } from "../../../extensions/statuspage/statuspage.js";
+import { buildStatuspageRepoUrl, registerStatuspage } from "../../../extensions/statuspage/statuspage.js";
 import {
   isHeadlessChildSession,
   subscribeDaemonSettingsChanged,
@@ -202,6 +203,97 @@ describe("lan-host — bind address validation & reachable URL resolution", () =
     assert.equal(loopbackV6Res.url, "http://127.0.0.1:47145");
     assert.equal(loopbackV6Res.isLoopback, true);
   });
+
+  it("falls back to 127.0.0.1 when wildcard bind has no non-loopback LAN interface", () => {
+    const loopbackOnly = {
+      lo: [{ address: "127.0.0.1", netmask: "255.0.0.0", family: "IPv4" as const, mac: "00:00:00:00:00:00", internal: true, cidr: "127.0.0.1/8" }],
+    };
+    const res = resolveReachableUrl({ bind: "0.0.0.0", port: 19190, interfaces: loopbackOnly });
+    assert.equal(res.url, "http://127.0.0.1:19190");
+    assert.equal(res.isLoopback, true);
+  });
+
+  it("preserves alternate IPv4 loopback bind such as 127.0.0.2 in resolveReachableUrl", () => {
+    const res = resolveReachableUrl({ bind: "127.0.0.2", port: 47299, path: "/?repo=acme-app" });
+    assert.equal(res.url, "http://127.0.0.2:47299/?repo=acme-app");
+    assert.equal(res.host, "127.0.0.2");
+    assert.equal(res.isLoopback, true);
+  });
+
+  it("buildStatuspageRepoUrl resolves wildcard bind to LAN IP matching resolveReachableUrl", () => {
+    const fakeIfaces = {
+      eth0: [{ address: "192.168.77.12", netmask: "255.255.255.0", family: "IPv4" as const, mac: "aa:bb:cc:dd:ee:ff", internal: false, cidr: "192.168.77.12/24" }],
+    };
+    assert.equal(
+      buildStatuspageRepoUrl(47145, "pi-config", "0.0.0.0", fakeIfaces),
+      "http://192.168.77.12:47145/?repo=pi-config",
+    );
+  });
+
+  it("buildStatuspageRepoUrl preserves concrete IP bind verbatim", () => {
+    assert.equal(
+      buildStatuspageRepoUrl(47145, "pi-config", "192.168.88.9"),
+      "http://192.168.88.9:47145/?repo=pi-config",
+    );
+  });
+
+  it("buildStatuspageRepoUrl falls back to 127.0.0.1 when wildcard has no LAN interface", () => {
+    const loopbackOnly = {
+      lo: [{ address: "127.0.0.1", netmask: "255.0.0.0", family: "IPv4" as const, mac: "00:00:00:00:00:00", internal: true, cidr: "127.0.0.1/8" }],
+    };
+    assert.equal(
+      buildStatuspageRepoUrl(47145, "pi-config", "0.0.0.0", loopbackOnly),
+      "http://127.0.0.1:47145/?repo=pi-config",
+    );
+  });
+
+  it("resolveDiscordDiffUrl returns LAN IP URL when pidiff_bind is 0.0.0.0", () => {
+    const fakeIfaces = {
+      eth0: [{ address: "192.168.50.8", netmask: "255.255.255.0", family: "IPv4" as const, mac: "aa:bb:cc:dd:ee:ff", internal: false, cidr: "192.168.50.8/24" }],
+    };
+    const res = resolveDiscordDiffUrl(19290, { bind: "0.0.0.0", interfaces: fakeIfaces });
+    assert.equal(res?.url, "http://192.168.50.8:19290");
+    assert.equal(res?.isLoopback, false);
+  });
+
+  it("resolveDiscordDiffUrl returns concrete IP URL when pidiff_bind is a concrete IP", () => {
+    const res = resolveDiscordDiffUrl(19290, { bind: "192.168.99.4" });
+    assert.equal(res?.url, "http://192.168.99.4:19290");
+    assert.equal(res?.isLoopback, false);
+  });
+
+  it("resolveDiscordDiffUrl marks loopback bind as loopback", () => {
+    const res = resolveDiscordDiffUrl(19290, { bind: "127.0.0.1" });
+    assert.equal(res?.url, "http://127.0.0.1:19290");
+    assert.equal(res?.isLoopback, true);
+  });
+
+  it("resolveDiscordDiffUrl falls back to 127.0.0.1 when wildcard has no LAN interface", () => {
+    const loopbackOnly = {
+      lo: [{ address: "127.0.0.1", netmask: "255.0.0.0", family: "IPv4" as const, mac: "00:00:00:00:00:00", internal: true, cidr: "127.0.0.1/8" }],
+    };
+    const res = resolveDiscordDiffUrl(19290, { bind: "0.0.0.0", interfaces: loopbackOnly });
+    assert.equal(res?.url, "http://127.0.0.1:19290");
+    assert.equal(res?.isLoopback, true);
+  });
+
+  it("resolveDiscordDiffUrl honors PI_PIDIFF_HOST over loopback pidiff_bind", () => {
+    const res = resolveDiscordDiffUrl(19290, {
+      bind: "127.0.0.1",
+      env: { PI_PIDIFF_HOST: "192.168.50.9" },
+    });
+    assert.equal(res?.url, "http://192.168.50.9:19290");
+    assert.equal(res?.isLoopback, false);
+  });
+
+  it("resolveDiscordDiffUrl honors non-IP PI_PIDIFF_HOST hostname", () => {
+    const res = resolveDiscordDiffUrl(19290, {
+      bind: "127.0.0.1",
+      env: { PI_PIDIFF_HOST: "workstation.local" },
+    });
+    assert.equal(res?.url, "http://workstation.local:19290");
+    assert.equal(res?.isLoopback, false);
+  });
 });
 
 describe("per-service *_bind settings, PiDash API, and daemon origin/loopback guards", () => {
@@ -249,6 +341,76 @@ describe("per-service *_bind settings, PiDash API, and daemon origin/loopback gu
       assert.equal(daemons.pidash.bind, "0.0.0.0");
       assert.equal(daemons.pidiff.bind, "127.0.0.1");
       assert.equal(daemons.statuspage.bind, "127.0.0.1");
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("resolves LAN daemon URLs on /api/daemons when daemons are bound to 0.0.0.0", async () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "pi-bind-api-lan-"));
+    const fakeIfaces = {
+      eth0: [{ address: "192.168.44.5", netmask: "255.255.255.0", family: "IPv4" as const, mac: "aa:bb:cc:dd:ee:ff", internal: false, cidr: "192.168.44.5/24" }],
+    };
+    try {
+      fs.mkdirSync(path.join(tmp, ".pi", "run"), { recursive: true });
+      fs.writeFileSync(path.join(tmp, ".pi", "run", "pidiff.port"), "19290", "utf8");
+      fs.writeFileSync(path.join(tmp, ".pi", "run", "pidiff.pid"), "2222", "utf8");
+      fs.writeFileSync(
+        path.join(tmp, ".pi", "statuspage-server.lock"),
+        JSON.stringify({ pid: 3333, port: 47145, bind: "0.0.0.0", hub: true }),
+        "utf8",
+      );
+      const daemons = await collectDaemons(
+        {
+          getPort: () => 19190,
+          getBind: () => "0.0.0.0",
+          getPiClients: () => new Map(),
+          getBrowserCount: () => 0,
+          getAsyncAgents: () => [],
+          interfaces: fakeIfaces,
+          probeLocalHttp: async (port, urlPath) => {
+            if (port === 19290 && urlPath === "/api/health") {
+              return { ok: true, status: 200, body: { status: "ok", bind: "0.0.0.0" } };
+            }
+            if (port === 47145 && urlPath === "/api/health") {
+              return { ok: true, status: 200, body: { status: "ok", service: "statuspage", port: 47145, bind: "0.0.0.0", pid: 3333, hub: true, repos: 1 } };
+            }
+            return null;
+          },
+          homeDir: tmp,
+        },
+        tmp,
+      );
+      assert.equal(daemons.lanHost, "192.168.44.5");
+      assert.equal(daemons.pidash.url, "http://192.168.44.5:19190");
+      assert.equal(daemons.pidiff.url, "http://192.168.44.5:19290");
+      assert.equal(daemons.statuspage.url, "http://192.168.44.5:47145");
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("falls back to 127.0.0.1 URLs on /api/daemons when 0.0.0.0 has no LAN interface", async () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "pi-bind-api-nolan-"));
+    const loopbackOnly = {
+      lo: [{ address: "127.0.0.1", netmask: "255.0.0.0", family: "IPv4" as const, mac: "00:00:00:00:00:00", internal: true, cidr: "127.0.0.1/8" }],
+    };
+    try {
+      const daemons = await collectDaemons(
+        {
+          getPort: () => 19190,
+          getBind: () => "0.0.0.0",
+          getPiClients: () => new Map(),
+          getBrowserCount: () => 0,
+          getAsyncAgents: () => [],
+          interfaces: loopbackOnly,
+          probeLocalHttp: async () => null,
+          homeDir: tmp,
+        },
+        tmp,
+      );
+      assert.equal(daemons.lanHost, null);
+      assert.equal(daemons.pidash.url, "http://127.0.0.1:19190");
     } finally {
       fs.rmSync(tmp, { recursive: true, force: true });
     }
@@ -724,6 +886,12 @@ describe("live auto-apply on settings-changed across pidash, pidiff, and statusp
       assert.deepEqual(spawns[0], { port: 19490, bind: "0.0.0.0" });
       assert.ok(notifications.some((n) => n.msg.includes("pidash rebound to 0.0.0.0:19490")));
 
+      const expectedUrl = resolveReachableUrl({ bind: "0.0.0.0", port: 19490 }).url;
+      assert.ok(
+        ctx.ui && notifications.some((n) => n.msg.includes(expectedUrl)),
+        "pidash rebound notification includes reachable LAN URL matching QR code",
+      );
+
       // Disable live via orchestrator:settings-changed
       process.env.PI_PIDASH_ENABLE = "false";
       clearSettingsCache();
@@ -781,6 +949,12 @@ describe("live auto-apply on settings-changed across pidash, pidiff, and statusp
       assert.equal(spawns[0].bind, "0.0.0.0");
       assert.ok(notifications.some((n) => n.msg.includes("pidiff rebound to 0.0.0.0:19555")));
 
+      const expectedUrl = resolveReachableUrl({ bind: "0.0.0.0", port: 19555 }).url;
+      assert.ok(
+        notifications.some((n) => n.msg.includes(expectedUrl)),
+        "pidiff rebound notification includes reachable LAN URL matching QR code",
+      );
+
       await emitLifecycle("session_shutdown", {});
     } finally {
       fs.rmSync(tmp, { recursive: true, force: true });
@@ -836,6 +1010,135 @@ describe("live auto-apply on settings-changed across pidash, pidiff, and statusp
       assert.equal(spawns.length, 1);
       assert.deepEqual(spawns[0], { port: 47333, bind: "0.0.0.0" });
       assert.ok(notifications.some((n) => n.msg.includes("statuspage rebound to 0.0.0.0:47333")));
+
+      const expectedUrl = resolveReachableUrl({ bind: "0.0.0.0", port: 47333 }).url;
+      assert.ok(
+        notifications.some((n) => n.msg.includes(expectedUrl)),
+        "statuspage rebound notification includes reachable LAN URL matching QR code",
+      );
+
+      await emitLifecycle("session_shutdown", {});
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("renders pidash OSC-8 status-bar hyperlink matching QR code URL when pidash_bind is 0.0.0.0", async () => {
+    delete process.env.PI_COMS_SUPERVISED_PEER;
+    delete process.env.PI_SUBAGENT_CHILD;
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "pi-osc8-pidash-"));
+    try {
+      const { pi, emitLifecycle } = makeEventPi();
+      const { ctx, statuses } = makeTuiCtx(tmp);
+      process.env.PI_PIDASH_BIND = "0.0.0.0";
+      process.env.PI_PIDASH_PORT = "19491";
+      clearSettingsCache();
+
+      registerPidash(pi, {
+        probeHealthFn: async () => true,
+        waitReadyFn: async () => true,
+        createWebSocketFn: () => {
+          const ws = makeFakeWs();
+          queueMicrotask(() => ws.triggerOpen());
+          return ws;
+        },
+        reconnectPollIntervalMs: 60_000,
+      });
+
+      await emitLifecycle("session_start", { reason: "startup" }, ctx);
+      await new Promise((r) => setTimeout(r, 30));
+
+      const expectedUrl = resolveReachableUrl({ bind: "0.0.0.0", port: 19491 }).url;
+      const qrTip = buildDaemonQrTooltip({ service: "pi-dash", settingKey: "pidash_bind", port: 19491, bind: "0.0.0.0" });
+      assert.ok(qrTip.lines.some((l) => l.includes(expectedUrl)));
+      assert.ok((statuses.get("9-pidash") ?? "").includes(expectedUrl));
+
+      await emitLifecycle("session_shutdown", {});
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("renders pidiff OSC-8 status-bar hyperlink matching QR code URL when pidiff_bind is 0.0.0.0", async () => {
+    delete process.env.PI_COMS_SUPERVISED_PEER;
+    delete process.env.PI_SUBAGENT_CHILD;
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "pi-osc8-pidiff-"));
+    try {
+      execFileSync("git", ["init", "-q"], { cwd: tmp, env: isolatedGitEnv() });
+      const { pi, emitLifecycle } = makeEventPi();
+      const { ctx, statuses } = makeTuiCtx(tmp);
+      process.env.PI_PIDIFF_BIND = "0.0.0.0";
+      clearSettingsCache();
+
+      registerPidiff(pi, {
+        resolveSpawnPortFn: async () => 19556,
+        spawnServerFn: () => {},
+        probeHealthFn: async () => true,
+        waitReadyFn: async () => true,
+        createWebSocketFn: () => {
+          const ws = makeFakeWs();
+          queueMicrotask(() => ws.triggerOpen());
+          return ws;
+        },
+        reconnectPollIntervalMs: 60_000,
+      });
+
+      await emitLifecycle("session_start", { reason: "startup" }, ctx);
+      await new Promise((r) => setTimeout(r, 30));
+
+      const expectedUrl = resolveReachableUrl({ bind: "0.0.0.0", port: 19556 }).url;
+      const qrTip = buildDaemonQrTooltip({ service: "pi-diff", settingKey: "pidiff_bind", port: 19556, bind: "0.0.0.0" });
+      assert.ok(qrTip.lines.some((l) => l.includes(expectedUrl)));
+      assert.ok((statuses.get("8-diff") ?? "").includes(expectedUrl));
+
+      await emitLifecycle("session_shutdown", {});
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("renders statuspage OSC-8 status-bar hyperlink matching QR code URL when statuspage_bind is 0.0.0.0", async () => {
+    delete process.env.PI_COMS_SUPERVISED_PEER;
+    delete process.env.PI_SUBAGENT_CHILD;
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "pi-osc8-sp-"));
+    try {
+      const lockfilePath = path.join(tmp, "statuspage-server.lock");
+      const { pi, emitLifecycle } = makeEventPi();
+      const { ctx, statuses } = makeTuiCtx(tmp);
+      process.env.PI_STATUSPAGE_BIND = "0.0.0.0";
+      process.env.PI_STATUSPAGE_PORT = "47334";
+      clearSettingsCache();
+
+      registerStatuspage(pi, {
+        lockfilePath,
+        tempRoots: [],
+        probeHealthFn: async (port) => ({
+          ok: true,
+          status: "ok",
+          port,
+          bind: "0.0.0.0",
+          pid: 4321,
+          hub: true,
+          repos: 1,
+        }),
+        registerRepoFn: async () => ({ ok: true, slug: "demo" }),
+        resolveRepoRootFn: () => tmp,
+        waitReadyFn: async () => true,
+      });
+
+      await emitLifecycle("session_start", { reason: "startup" }, ctx);
+      await new Promise((r) => setTimeout(r, 30));
+
+      const expectedUrl = resolveReachableUrl({ bind: "0.0.0.0", port: 47334, path: "/?repo=demo" }).url;
+      const qrTip = buildDaemonQrTooltip({
+        service: "status",
+        settingKey: "statuspage_bind",
+        port: 47334,
+        bind: "0.0.0.0",
+        path: "/?repo=demo",
+      });
+      assert.ok(qrTip.lines.some((l) => l.includes(expectedUrl)));
+      assert.ok((statuses.get(SLOTS.statuspage) ?? "").includes(expectedUrl));
 
       await emitLifecycle("session_shutdown", {});
     } finally {

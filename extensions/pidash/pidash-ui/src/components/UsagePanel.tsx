@@ -452,6 +452,7 @@ export function UsagePanel({ session, notify }: Props) {
   const [error, setError] = useState<string | null>(null);
   const [daemonStatuspagePort, setDaemonStatuspagePort] = useState<number | null>(null);
   const [daemonStatuspageBind, setDaemonStatuspageBind] = useState<string | null>(null);
+  const [daemonLanHost, setDaemonLanHost] = useState<string | null>(null);
   const browserHostname = typeof window !== "undefined" ? window.location?.hostname : undefined;
 
   // All sections collapsed by default (DoD #4).
@@ -645,11 +646,13 @@ export function UsagePanel({ session, notify }: Props) {
           setDaemonStatuspagePort(null);
         }
         setDaemonStatuspageBind(typeof sp?.bind === "string" && sp.bind ? sp.bind : null);
+        setDaemonLanHost(typeof body?.lanHost === "string" && body.lanHost ? body.lanHost : null);
       })
       .catch(() => {
         if (!cancelled) {
           setDaemonStatuspagePort(null);
           setDaemonStatuspageBind(null);
+          setDaemonLanHost(null);
         }
       });
     return () => {
@@ -810,6 +813,7 @@ export function UsagePanel({ session, notify }: Props) {
       session: selectedProjectKey && selectedSessionId ? selectedSessionId : null,
     },
     daemonStatuspageBind,
+    daemonLanHost,
   );
 
   const scopedActiveDays = useMemo(() => {

@@ -8,6 +8,7 @@ import { afterEach, beforeEach, describe, it } from "node:test";
 import { createPidashApiRouter, type PidashApiDeps } from "../../../scripts/pidash-api.ts";
 import {
   buildStatuspageUrl,
+  buildStatuspageUsageUrl,
   deriveStatuspageRepoSlug,
 } from "../../../extensions/pidash/pidash-ui/src/lib/pidash-ux-helpers.ts";
 import {
@@ -239,6 +240,59 @@ describe("pidash statuspage parity", () => {
     assert.equal(
       buildStatuspageUrl({ statuspagePort: 47145, statuspageSlug: "demo", cwd: "/tmp/demo" }, null, "192.168.1.50", "0.0.0.0"),
       "http://192.168.1.50:47145/?repo=demo",
+    );
+  });
+
+  it("uses lanHost for Status Page URL when statuspage_bind is 0.0.0.0 on localhost browser", () => {
+    assert.equal(
+      buildStatuspageUrl(
+        { statuspagePort: 47145, statuspageSlug: "demo", cwd: "/tmp/demo" },
+        null,
+        "localhost",
+        "0.0.0.0",
+        "192.168.10.50",
+      ),
+      "http://192.168.10.50:47145/?repo=demo",
+    );
+  });
+
+  it("preserves remote browserHostname for Status Page URL when statuspage_bind is 0.0.0.0", () => {
+    assert.equal(
+      buildStatuspageUrl(
+        { statuspagePort: 47145, statuspageSlug: "demo", cwd: "/tmp/demo" },
+        null,
+        "100.64.2.3",
+        "0.0.0.0",
+        "192.168.10.50",
+      ),
+      "http://100.64.2.3:47145/?repo=demo",
+    );
+  });
+
+  it("falls back to 127.0.0.1 for Status Page URL when statuspage_bind is 0.0.0.0 without lanHost", () => {
+    assert.equal(
+      buildStatuspageUrl(
+        { statuspagePort: 47145, statuspageSlug: "demo", cwd: "/tmp/demo" },
+        null,
+        "localhost",
+        "0.0.0.0",
+        null,
+      ),
+      "http://127.0.0.1:47145/?repo=demo",
+    );
+  });
+
+  it("uses lanHost for Status Page Usage URL when statuspage_bind is 0.0.0.0 on localhost browser", () => {
+    assert.equal(
+      buildStatuspageUsageUrl(47145, "localhost", { period: "7d" }, "0.0.0.0", "192.168.10.50"),
+      "http://192.168.10.50:47145/?view=usage&period=7d",
+    );
+  });
+
+  it("falls back to 127.0.0.1 for Status Page Usage URL when statuspage_bind is 0.0.0.0 without lanHost", () => {
+    assert.equal(
+      buildStatuspageUsageUrl(47145, "localhost", { period: "7d" }, "0.0.0.0", null),
+      "http://127.0.0.1:47145/?view=usage&period=7d",
     );
   });
 });

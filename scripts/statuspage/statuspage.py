@@ -2781,6 +2781,26 @@ def collect_podman_build_status() -> dict[str, Any] | None:
     }
 
 
+def _format_daemon_display_url(port: int, bind: str, *, lan_host: str = "") -> str:
+    """Build user-facing daemon URL matching `resolveReachableUrl` (wildcard -> lan_host -> 127.0.0.1)."""
+    clean_bind = bind.strip()
+    if clean_bind.startswith("[") and clean_bind.endswith("]"):
+        clean_bind = clean_bind[1:-1]
+    lower = clean_bind.lower()
+    if lower in ("0.0.0.0", "::", "0:0:0:0:0:0:0:0"):
+        host = lan_host.strip()
+        if host:
+            fmt = f"[{host}]" if ":" in host and not (host.startswith("[") and host.endswith("]")) else host
+            return f"http://{fmt}:{port}"
+        return f"http://[::1]:{port}" if ":" in clean_bind else f"http://127.0.0.1:{port}"
+    if lower in ("", "127.0.0.1", "localhost"):
+        return f"http://127.0.0.1:{port}"
+    if lower in ("::1", "0:0:0:0:0:0:0:1"):
+        return f"http://[::1]:{port}"
+    fmt = f"[{clean_bind}]" if ":" in clean_bind else clean_bind
+    return f"http://{fmt}:{port}"
+
+
 def collect_daemons(repo_path: str, *, sessions_data: Any = _UNSET) -> dict[str, Any] | None:
     """Query PiDash /api/daemons?cwd=... (with /api/sessions diffPort fallback) for live daemon URLs."""
     abs_repo = str(Path(repo_path).resolve()) if repo_path else ""
@@ -2788,6 +2808,7 @@ def collect_daemons(repo_path: str, *, sessions_data: Any = _UNSET) -> dict[str,
     data = _fetch_pidash_json(path)
     if not isinstance(data, dict):
         return None
+    lan_host = str(data.get("lanHost") or "").strip()
     result: dict[str, Any] = {}
     for key in ("pidash", "pidiff"):
         raw = data.get(key)
@@ -2795,12 +2816,15 @@ def collect_daemons(repo_path: str, *, sessions_data: Any = _UNSET) -> dict[str,
             continue
         running = bool(raw.get("running"))
         port = _parse_port(raw.get("port"))
+        bind = str(raw.get("bind") or "")
+        raw_url = str(raw.get("url") or "").strip() if running and port else ""
+        url = raw_url or (_format_daemon_display_url(port, bind, lan_host=lan_host) if running and port else "")
         result[key] = {
             "running": running,
             "healthy": bool(raw.get("healthy")),
             "port": port,
-            "bind": str(raw.get("bind") or ""),
-            "url": f"http://127.0.0.1:{port}" if running and port else "",
+            "bind": bind,
+            "url": url,
         }
 
     # If /api/daemons did not report a running pidiff port, fall back to active session diffPort for this cwd.
@@ -2816,12 +2840,13 @@ def collect_daemons(repo_path: str, *, sessions_data: Any = _UNSET) -> dict[str,
                     continue
                 dport = _parse_port(s.get("diffPort"))
                 if dport:
+                    pidiff_bind = str(pidiff_info.get("bind") or "")
                     result["pidiff"] = {
                         "running": True,
                         "healthy": True,
                         "port": dport,
-                        "bind": str(pidiff_info.get("bind") or ""),
-                        "url": f"http://127.0.0.1:{dport}",
+                        "bind": pidiff_bind,
+                        "url": _format_daemon_display_url(dport, pidiff_bind, lan_host=lan_host),
                     }
                     break
     return result or None

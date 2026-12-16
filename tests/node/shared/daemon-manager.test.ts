@@ -23,6 +23,7 @@ import {
   type DaemonClient,
   type DaemonClientAdapter,
 } from "../../../extensions/shared/daemon-manager.js";
+import { resolveReachableUrl } from "../../../extensions/shared/lan-host.js";
 import { withSubagentChildEnv } from "../helpers/subagent-env.js";
 import { createLogger } from "../../../extensions/shared/logger.js";
 import { makeTempDir } from "../helpers/temp-dirs.js";
@@ -799,7 +800,7 @@ describe("createDaemonClient lifecycle (#1358)", () => {
     await h.commands.get("testd").handler("start", ctx);
     assert.equal(h.spawns.length, 0);
     assert.deepEqual(h.resolvedPorts, [19510]);
-    assert.deepEqual(notifications.map((n) => n.msg), ["testd already running at http://localhost:19510"]);
+    assert.deepEqual(notifications.map((n) => n.msg), ["testd already running at http://127.0.0.1:19510"]);
   });
 
   it("handles /<name> start when spawning succeeds", async () => {
@@ -813,7 +814,7 @@ describe("createDaemonClient lifecycle (#1358)", () => {
     assert.deepEqual(h.resolvedPorts, [19501]);
     assert.deepEqual(notifications.map((n) => n.msg), [
       "Starting testd server...",
-      "testd started at http://localhost:19501",
+      "testd started at http://127.0.0.1:19501",
     ]);
   });
 
@@ -844,7 +845,7 @@ describe("createDaemonClient lifecycle (#1358)", () => {
     assert.deepEqual(h.resolvedPorts, [19555]);
     assert.deepEqual(notifications.map((n) => n.msg), [
       "Restarting testd server...",
-      "testd restarted at http://localhost:19555",
+      "testd restarted at http://127.0.0.1:19555",
     ]);
   });
 
@@ -858,8 +859,56 @@ describe("createDaemonClient lifecycle (#1358)", () => {
     await h.commands.get("testd").handler("status", ctx);
     assert.equal(
       notifications[0].msg,
-      "Server: running\nPort: 19500\nExtension: disconnected\nURL: http://localhost:19500",
+      "Server: running\nPort: 19500\nExtension: disconnected\nURL: http://127.0.0.1:19500",
     );
+  });
+
+  it("formats /<name> status URL using concrete LAN bind IP via getBind", async () => {
+    const h = makeClient({
+      port: 19500,
+      getBind: () => "192.168.42.10",
+      probeHealth: async () => true,
+    });
+    const { ctx, notifications } = createFakeCtx();
+
+    await h.commands.get("testd").handler("status", ctx);
+    assert.equal(
+      notifications[0].msg,
+      "Server: running\nPort: 19500\nExtension: disconnected\nURL: http://192.168.42.10:19500",
+    );
+  });
+
+  it("formats /<name> status URL for wildcard bind matching resolveReachableUrl", async () => {
+    const h = makeClient({
+      port: 19500,
+      getBind: () => "0.0.0.0",
+      probeHealth: async () => true,
+    });
+    const { ctx, notifications } = createFakeCtx();
+    const expectedUrl = resolveReachableUrl({ bind: "0.0.0.0", port: 19500 }).url;
+
+    await h.commands.get("testd").handler("status", ctx);
+    assert.equal(
+      notifications[0].msg,
+      `Server: running\nPort: 19500\nExtension: disconnected\nURL: ${expectedUrl}`,
+    );
+  });
+
+  it("uses getDisplayUrl for start notification while keeping WS connect on getHost", async () => {
+    const h = makeClient({
+      port: 19501,
+      getHost: () => "127.0.0.1",
+      getDisplayUrl: (port) => `http://192.168.99.5:${port}`,
+      probeHealth: async () => false,
+    });
+    const { ctx, notifications } = createFakeCtx();
+
+    await h.commands.get("testd").handler("start", ctx);
+    assert.deepEqual(notifications.map((n) => n.msg), [
+      "Starting testd server...",
+      "testd started at http://192.168.99.5:19501",
+    ]);
+    assert.equal(h.sockets[0]?.url, "ws://127.0.0.1:19501/ws/pi");
   });
 
   it("shows usage for unknown subcommand when strictCommandUsage is enabled", async () => {
@@ -974,7 +1023,21 @@ describe("daemon_manage tool (#1384)", () => {
     const res = await tools.get("daemon_manage").execute("c2", { name: "pidash", action: "start" }, undefined, undefined, ctx);
     assert.equal(res.details.ok, true);
     assert.equal(d.spawns.length, 1);
-    assert.match(res.content[0].text, /pidash started at http:\/\/localhost:19601/);
+    assert.match(res.content[0].text, /pidash started at http:\/\/127\.0\.0\.1:19601/);
+  });
+
+  it("reports concrete LAN URL from daemon_manage start when getBind is configured", async () => {
+    const { pi, tools } = makeToolPi();
+    makeDaemonHarness("pidash", pi, {
+      probeHealth: async () => false,
+      getBind: () => "192.168.10.20",
+    });
+    withSubagentChildEnv(undefined, () => { registerDaemonManageTool(pi); });
+
+    const { ctx } = createFakeCtx();
+    const res = await tools.get("daemon_manage").execute("c2b", { name: "pidash", action: "start" }, undefined, undefined, ctx);
+    assert.equal(res.details.ok, true);
+    assert.match(res.content[0].text, /pidash started at http:\/\/192\.168\.10\.20:19601/);
   });
 
   it("stops a daemon via daemon_manage", async () => {
@@ -999,7 +1062,7 @@ describe("daemon_manage tool (#1384)", () => {
     assert.equal(res.details.ok, true);
     assert.equal(d.getStops(), 1);
     assert.deepEqual(d.spawns, [{ mode: "restart", preferredPort: 19655 }]);
-    assert.match(res.content[0].text, /pidiff restarted at http:\/\/localhost:19655/);
+    assert.match(res.content[0].text, /pidiff restarted at http:\/\/127\.0\.0\.1:19655/);
   });
 
   it("handles disabled daemons cleanly without throwing", async () => {

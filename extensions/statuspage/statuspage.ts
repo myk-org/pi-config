@@ -32,6 +32,7 @@ import {
   normalizeIpAddress,
   parseBindAddress,
   resolveLocalProbeHost,
+  resolveReachableUrl,
 } from "../shared/lan-host.js";
 import { createLogger } from "../shared/logger.js";
 import { shouldSkipOneshotRegister } from "../shared/oneshot.js";
@@ -148,13 +149,19 @@ export function slugifyRepoLabel(label: string): string {
     .replace(/^-+|-+$/g, "") || "repo";
 }
 
-/** Build a Status Page URL, optionally deep-linking to a repository slug. */
-export function buildStatuspageRepoUrl(port: number, slug?: string | null, host = "127.0.0.1"): string {
-  const base = `http://${formatHostForUrl(host)}:${port}`;
-  if (slug && slug.trim()) {
-    return `${base}/?repo=${encodeURIComponent(slug.trim())}`;
+/** Build a user-reachable Status Page URL, optionally deep-linking to a repository slug. */
+export function buildStatuspageRepoUrl(
+  port: number,
+  slug?: string | null,
+  bindOrHost = "127.0.0.1",
+  interfaces?: Parameters<typeof resolveReachableUrl>[0]["interfaces"],
+): string {
+  const urlPath = slug && slug.trim() ? `/?repo=${encodeURIComponent(slug.trim())}` : "";
+  if (parseBindAddress(bindOrHost) !== null) {
+    return resolveReachableUrl({ bind: bindOrHost, port, path: urlPath, interfaces }).url;
   }
-  return base;
+  const base = `http://${formatHostForUrl(bindOrHost)}:${port}`;
+  return `${base}${urlPath}`;
 }
 
 /** Read and validate `statuspage-server.lock`. Returns null when absent or malformed. */
@@ -168,11 +175,12 @@ export function readStatuspageLockfile(lockfilePath: string): StatuspageLockInfo
     const port = Number(raw.port);
     if (!Number.isInteger(pid) || pid <= 0) return null;
     if (!Number.isInteger(port) || port <= 0 || port > 65535) return null;
+    const lockBind = typeof raw.bind === "string" && raw.bind ? raw.bind : undefined;
     return {
       pid,
       port,
-      bind: typeof raw.bind === "string" && raw.bind ? raw.bind : undefined,
-      url: typeof raw.url === "string" && raw.url ? raw.url : `http://127.0.0.1:${port}`,
+      bind: lockBind,
+      url: typeof raw.url === "string" && raw.url ? raw.url : resolveReachableUrl({ bind: lockBind, port }).url,
       hub: Boolean(raw.hub),
       startedAt: typeof raw.startedAt === "string" ? raw.startedAt : undefined,
     };
@@ -552,9 +560,9 @@ export function registerStatuspage(pi: ExtensionAPI, opts: StatuspageRegisterOpt
 
   function emitInfo(): void {
     try {
-      const urlHost = activeBind ? resolveLocalProbeHost(activeBind) : resolveProbeHost(lastCtx);
+      const effectiveBind = activeBind ?? resolveConfiguredBind(lastCtx);
       const payload: StatuspageInfoEvent | null = activePort
-        ? { port: activePort, url: buildStatuspageRepoUrl(activePort, activeSlug, urlHost), slug: activeSlug }
+        ? { port: activePort, url: buildStatuspageRepoUrl(activePort, activeSlug, effectiveBind), slug: activeSlug }
         : null;
       pi.events?.emit?.("statuspage:info", payload);
     } catch (err: any) {
@@ -568,7 +576,7 @@ export function registerStatuspage(pi: ExtensionAPI, opts: StatuspageRegisterOpt
       const portSnapshot = activePort;
       const bindSnapshot = activeBind ?? resolveConfiguredBind(ctx);
       const slugSnapshot = activeSlug;
-      const url = buildStatuspageRepoUrl(portSnapshot, slugSnapshot, resolveLocalProbeHost(bindSnapshot));
+      const url = buildStatuspageRepoUrl(portSnapshot, slugSnapshot, bindSnapshot);
       const label = hyperlink("status", url);
       setSlot("statuspage", ctx.ui.theme.fg("accent", label), ctx);
       setSlotTooltip("statuspage", (theme, termRows, termCols) => {
@@ -692,7 +700,7 @@ export function registerStatuspage(pi: ExtensionAPI, opts: StatuspageRegisterOpt
       activeRegFailed = reg.attempted && !reg.ok;
       updateTuiSlot(ctx);
       emitInfo();
-      const url = buildStatuspageRepoUrl(activePort, activeSlug, resolveLocalProbeHost(activeBind));
+      const url = buildStatuspageRepoUrl(activePort, activeSlug, activeBind);
       const regNote = reg.attempted && !reg.ok ? " (repo registration failed; showing hub root)" : "";
       return { ok: true, running: true, port: activePort, text: `statuspage is already running at ${url}${regNote}` };
     }
@@ -729,7 +737,7 @@ export function registerStatuspage(pi: ExtensionAPI, opts: StatuspageRegisterOpt
     activeRegFailed = reg.attempted && !reg.ok;
     updateTuiSlot(ctx);
     emitInfo();
-    const url = buildStatuspageRepoUrl(activePort, activeSlug, resolveProbeHost(ctx));
+    const url = buildStatuspageRepoUrl(activePort, activeSlug, activeBind);
     const regNote = reg.attempted && !reg.ok ? " (repo registration failed; showing hub root)" : "";
     return { ok: true, running: true, port: activePort, text: `statuspage running at ${url}${regNote}` };
   }
@@ -782,7 +790,7 @@ export function registerStatuspage(pi: ExtensionAPI, opts: StatuspageRegisterOpt
     }
     updateTuiSlot(ctx);
     emitInfo();
-    const url = buildStatuspageRepoUrl(activePort, activeSlug, resolveLocalProbeHost(activeBind));
+    const url = buildStatuspageRepoUrl(activePort, activeSlug, activeBind);
     return {
       ok: true,
       running: true,
@@ -1042,10 +1050,12 @@ export function registerStatuspage(pi: ExtensionAPI, opts: StatuspageRegisterOpt
         startExternalSync(ctx, sessionGen);
       }
       if (ctx?.hasUI && isLiveExtensionCtx(ctx)) {
+        const effectivePort = res.port ?? nextPort;
         const displayHost = nextBind.includes(":") ? `[${nextBind}]` : nextBind;
+        const displayUrl = buildStatuspageRepoUrl(effectivePort, activeSlug, nextBind);
         ctx.ui.notify(
           res.ok
-            ? (needsRestart ? `statuspage rebound to ${displayHost}:${res.port ?? nextPort}` : res.text)
+            ? (needsRestart ? `statuspage rebound to ${displayHost}:${effectivePort} (${displayUrl})` : res.text)
             : res.text,
           res.ok ? "info" : "warning",
         );

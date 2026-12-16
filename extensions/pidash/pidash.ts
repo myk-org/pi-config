@@ -47,6 +47,7 @@ import {
   formatHostForUrl,
   parseBindAddress,
   resolveLocalProbeHost,
+  resolveReachableUrl,
 } from "../shared/lan-host.js";
 import { createLogger } from "../shared/logger.js";
 import { extractToolContentText } from "../shared/pidash-transcript-reducer.js";
@@ -857,6 +858,23 @@ export function registerPidash(
     return hasExplicitHostEnv
       ? resolvePidashHost(registrationEnv)
       : resolvePidashConnectHost(getPidashBind(ctx), registrationEnv);
+  };
+  const getPidashDisplayUrl = (port: number, ctx?: any): string => {
+    if (explicitTestHost) {
+      return parseBindAddress(explicitTestHost)
+        ? resolveReachableUrl({ bind: explicitTestHost, port }).url
+        : `http://${formatHostForUrl(explicitTestHost)}:${port}`;
+    }
+    if (isNodeTest && explicitTestPort !== null) {
+      return resolveReachableUrl({ bind: DEFAULT_BIND_ADDRESS, port }).url;
+    }
+    if (hasExplicitHostEnv) {
+      const explicit = resolvePidashHost(registrationEnv);
+      return parseBindAddress(explicit)
+        ? resolveReachableUrl({ bind: explicit, port }).url
+        : `http://${formatHostForUrl(explicit)}:${port}`;
+    }
+    return resolveReachableUrl({ bind: getPidashBind(ctx), port }).url;
   };
   const canConnectCtx = (ctx: unknown): boolean => {
     if (!isPidashConnectableCtx(ctx, registrationEnv)) return false;
@@ -1728,8 +1746,7 @@ export function registerPidash(
   const updatePidashFooterStatus = (ctx: any, port: number): void => {
     if (!ctx?.hasUI || !isLiveExtensionCtx(ctx)) return;
     try {
-      const linkHost = formatHostForUrl(getPidashHost(ctx));
-      const link = hyperlink("pi-dash", `http://${linkHost}:${port}`);
+      const link = hyperlink("pi-dash", getPidashDisplayUrl(port, ctx));
       ctx.ui.setStatus("9-pidash", ctx.ui.theme.fg("accent", link));
       setSlotTooltip("pidash", (theme, termRows, termCols) => {
         const bind = getPidashBind(ctx);
@@ -1757,6 +1774,8 @@ export function registerPidash(
     log,
     getPort: (ctx) => getPidashPort(ctx),
     getHost: (ctx) => getPidashHost(ctx),
+    getBind: (ctx) => getPidashBind(ctx),
+    getDisplayUrl: (port, ctx) => getPidashDisplayUrl(port, ctx),
     isEnabled: (ctx) => isPidashEnabled(ctx),
     unrefSocket: isSubagentChild,
     startFailureHint: " — check ~/.pi/pidash-server.log",
@@ -2035,12 +2054,14 @@ export function registerPidash(
       const res = await client.executeAction(needsRestart ? "restart" : "start", effectiveCtx);
       if (res.ok) updatePidashFooterStatus(ctx, res.port ?? nextPort);
       if (ctx?.hasUI && isLiveExtensionCtx(ctx)) {
+        const effectivePort = res.port ?? nextPort;
         const displayHost = nextBind.includes(":") ? `[${nextBind}]` : nextBind;
+        const displayUrl = getPidashDisplayUrl(effectivePort, effectiveCtx);
         ctx.ui.notify(
           res.ok
             ? (needsRestart
-              ? `pidash rebound to ${displayHost}:${res.port ?? nextPort}`
-              : `pidash started (${displayHost}:${res.port ?? nextPort})`)
+              ? `pidash rebound to ${displayHost}:${effectivePort} (${displayUrl})`
+              : res.text)
             : res.text,
           res.ok ? "info" : "warning",
         );
