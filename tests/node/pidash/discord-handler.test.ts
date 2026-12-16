@@ -1307,4 +1307,70 @@ describe("discord messageCreate routing (dedicated server mode)", () => {
       else process.env.DISCORD_VOICE_STT_CMD = prevCmd;
     }
   });
+
+  it("routes an attached voice note to the answered prompt-only session instead of a different watched session", async () => {
+    const prevKey = process.env.DISCORD_VOICE_STT_API_KEY;
+    const prevUrl = process.env.DISCORD_VOICE_STT_URL;
+    const prevCmd = process.env.DISCORD_VOICE_STT_CMD;
+    const origFetch = globalThis.fetch;
+    delete process.env.DISCORD_VOICE_STT_CMD;
+    process.env.DISCORD_VOICE_STT_URL = "https://stt.example.com/v1/audio/transcriptions";
+    process.env.DISCORD_VOICE_STT_API_KEY = "test-voice-prompt-only-key"; // pragma: allowlist secret
+
+    globalThis.fetch = (async (input: any) => {
+      const url = String(input);
+      if (url.startsWith("https://cdn.discordapp.com/")) {
+        return new Response(Buffer.from("opus-bytes"), {
+          status: 200,
+          headers: { "content-type": "audio/ogg" },
+        });
+      }
+      if (url === "https://stt.example.com/v1/audio/transcriptions") {
+        return new Response(JSON.stringify({ text: "continue on s1" }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      throw new Error(`unexpected fetch: ${url}`);
+    }) as typeof fetch;
+
+    try {
+      const bot = startBot({
+        live: ["s1", "s2"],
+        watchedSessionId: "s2",
+        threads: {},
+        responseChannelId: PLAIN,
+      });
+      for (const hook of bot.hooks) {
+        hook("s1", { type: "extension_ui_request", id: "q-s1-prompt-only", method: "confirm", title: "Proceed on s1?" });
+      }
+      await settle();
+
+      const mixedMsg = {
+        ...message("voice-answer-prompt-only-s1", "yes", [], { channelId: PLAIN }),
+        attachments: new Map([
+          ["a1", { url: "https://cdn.discordapp.com/voice.ogg", name: "voice-message.ogg", contentType: "audio/ogg; codecs=opus", size: 10 }],
+        ]),
+        reply: async () => {},
+      };
+      await bot.handler(mixedMsg);
+
+      assert.deepEqual(
+        bot.sends.find((s) => s.type === "extension_ui_response"),
+        { sessionId: "s1", type: "extension_ui_response", id: "q-s1-prompt-only", confirmed: true },
+      );
+      const prompts = bot.sends.filter((s) => s.type === "prompt");
+      assert.equal(prompts.length, 1);
+      assert.equal(prompts[0]?.sessionId, "s1");
+      assert.equal((prompts[0] as any).text, "continue on s1");
+    } finally {
+      globalThis.fetch = origFetch;
+      if (prevKey === undefined) delete process.env.DISCORD_VOICE_STT_API_KEY;
+      else process.env.DISCORD_VOICE_STT_API_KEY = prevKey;
+      if (prevUrl === undefined) delete process.env.DISCORD_VOICE_STT_URL;
+      else process.env.DISCORD_VOICE_STT_URL = prevUrl;
+      if (prevCmd === undefined) delete process.env.DISCORD_VOICE_STT_CMD;
+      else process.env.DISCORD_VOICE_STT_CMD = prevCmd;
+    }
+  });
 });

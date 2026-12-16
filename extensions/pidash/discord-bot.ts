@@ -2120,6 +2120,7 @@ export function setupDiscordBot(opts: {
         promptInputText = preTranscribedVoice.join("\n\n").trim();
       }
 
+      const answeredSessionId = answerSession ?? promptState.pendingPrompt?.sessionId ?? null;
       const pendingGuildPrompt = isGuildSessionChannel && answerSession
         ? guildRuntimeState.pendingPrompts?.[answerSession] ?? null
         : null;
@@ -2136,13 +2137,23 @@ export function setupDiscordBot(opts: {
           router.releasePromptOnlyTarget(state, answerSession);
         }
         // If accompanying text answered the waiting prompt while a voice note was also
-        // attached, do not silently discard the voice note — consume the text as the
-        // answer and continue below to transcribe and forward the voice attachment.
+        // attached, do not silently discard the voice note — retain the answered session
+        // as the destination so a released prompt-only target cannot vanish or misroute
+        // to a different watched session.
         if (!text || !hasAudioAttachment) {
           return;
         }
         forwardText = "";
-        inbound = resolveInbound();
+        if (answeredSessionId) {
+          inbound = {
+            sessionId: answeredSessionId,
+            source: isGuildSessionChannel
+              ? "guild-channel"
+              : threadSessionId === answeredSessionId
+                ? "thread"
+                : "target",
+          };
+        }
       }
       if (outcome === "expired") {
         if (isGuildSessionChannel && pendingGuildPrompt) {
