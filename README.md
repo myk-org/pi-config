@@ -949,7 +949,8 @@ Work Threads and live subagents in nested read-only Public Threads. Agent
 questions arrive in both the session channel and `#ask-user` with
 **Approve/Deny** buttons, option buttons (`<= 5` options) or a dropdown (`> 5`
 options), and **Reply with text…** / **Other…** native Discord Modals; answering
-in either channel or in the TUI disables controls on both copies. Messages and
+in either channel or in the TUI disables controls on the session channel copy
+and deletes the `#ask-user` mirror. Messages and
 interactions outside the configured server (including DMs) are ignored/rejected.
 
 The bot fails closed without `DISCORD_BOT_TOKEN`, `DISCORD_GUILD_ID`, and

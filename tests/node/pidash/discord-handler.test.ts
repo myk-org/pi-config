@@ -36,6 +36,7 @@ class FakeClient extends EventEmitter {
   user = { id: "bot-user" };
   deliveries: any[] = [];
   edits: Array<{ channelId: string; messageId: string; payload: any }> = [];
+  deletes: Array<{ channelId: string; messageId: string }> = [];
   guilds = { cache: new Map() };
   channels = {
     fetch: async (id: string) => {
@@ -54,6 +55,9 @@ class FakeClient extends EventEmitter {
               id: messageId,
               edit: async (payload: any) => {
                 this.edits.push({ channelId: id, messageId, payload });
+              },
+              delete: async () => {
+                this.deletes.push({ channelId: id, messageId });
               },
             }),
           },
@@ -1135,9 +1139,10 @@ describe("discord messageCreate routing (dedicated server mode)", () => {
       bot.sends.map((s: any) => [s.sessionId, s.type, s.id, s.value]),
       [["s1", "extension_ui_response", "ask-mirror-1", "1"]],
     );
-    const settledChannels = new Set(client.edits.map((e) => e.channelId));
-    assert.equal(settledChannels.has(ASK_CHAN), true, "expected #ask-user copy to be settled");
-    assert.equal(settledChannels.has(GUILD_CHAN), true, "expected session-channel copy to be settled");
+    const editedChannels = new Set(client.edits.map((e) => e.channelId));
+    const deletedChannels = new Set(client.deletes.map((d) => d.channelId));
+    assert.equal(deletedChannels.has(ASK_CHAN), true, "expected #ask-user mirror copy to be deleted (#1835)");
+    assert.equal(editedChannels.has(GUILD_CHAN), true, "expected session-channel copy to be settled in place");
   });
 
   it("returns empty /model autocomplete in #ask-user and outside the configured guild", async () => {

@@ -2170,6 +2170,256 @@ describe("createMirroredPromptTracker (#1813)", () => {
   });
 });
 
+describe("createMirroredPromptTracker #ask-user clearing (#1831)", () => {
+  it("deletes deleteOnSettle mirror on TUI settlement while keeping session message edited", async () => {
+    const disabled: Array<{ channelId: string; messageId: string; content: string }> = [];
+    const deleted: Array<{ channelId: string; messageId: string }> = [];
+    const tracker = createMirroredPromptTracker({
+      disableMessage: async (channelId, messageId, content) => {
+        disabled.push({ channelId, messageId, content });
+      },
+      deleteMessage: async (channelId, messageId) => {
+        deleted.push({ channelId, messageId });
+        return true;
+      },
+    });
+
+    const key = tracker.register({ sessionId: "s1", promptId: "p-tui", ttlMs: 60_000 });
+    await tracker.attachMessage(key, { channelId: "ch-sess", messageId: "m-sess", body: "Approve deploy?", deleteOnSettle: false });
+    await tracker.attachMessage(key, { channelId: "ch-ask", messageId: "m-ask", body: "<@123> Approve deploy?", deleteOnSettle: true });
+
+    const count = await tracker.settleForSession("s1", "p-tui", "answered_in_tui");
+    assert.equal(count, 1);
+    assert.deepEqual(deleted, [{ channelId: "ch-ask", messageId: "m-ask" }]);
+    assert.equal(disabled.length, 1);
+    assert.equal(disabled[0]?.channelId, "ch-sess");
+    assert.equal(disabled[0]?.messageId, "m-sess");
+    assert.ok(disabled[0]?.content.includes("✅ Answered in TUI"));
+    tracker.dispose();
+  });
+
+  it("awaits waitBeforeDelete ack before deleting #ask-user mirror", async () => {
+    const events: string[] = [];
+    let releaseAck!: () => void;
+    const ackPromise = new Promise<void>((resolve) => {
+      releaseAck = () => {
+        events.push("ack-complete");
+        resolve();
+      };
+    });
+
+    const tracker = createMirroredPromptTracker({
+      disableMessage: async (_channelId, messageId) => {
+        events.push(`edit:${messageId}`);
+      },
+      deleteMessage: async (_channelId, messageId) => {
+        events.push(`delete:${messageId}`);
+        return true;
+      },
+    });
+
+    const key = tracker.register({ sessionId: "s1", promptId: "p-ack", ttlMs: 60_000 });
+    await tracker.attachMessage(key, { channelId: "ch-sess", messageId: "m-sess", body: "Deploy?", deleteOnSettle: false });
+    await tracker.attachMessage(key, { channelId: "ch-ask", messageId: "m-ask", body: "<@123> Deploy?", deleteOnSettle: true });
+
+    const settlePromise = tracker.settle(key, "answered", { waitBeforeDelete: ackPromise });
+    await new Promise((r) => setTimeout(r, 15));
+    assert.equal(events.includes("delete:m-ask"), false, "must not delete mirror before ack finishes");
+
+    releaseAck();
+    await settlePromise;
+    assert.ok(events.indexOf("ack-complete") < events.indexOf("delete:m-ask"));
+    assert.ok(events.includes("edit:m-sess"));
+    tracker.dispose();
+  });
+
+  it("falls back to disabling controls in place when mirror delete throws", async () => {
+    const disabled: Array<{ channelId: string; messageId: string; content: string }> = [];
+    const tracker = createMirroredPromptTracker({
+      disableMessage: async (channelId, messageId, content) => {
+        disabled.push({ channelId, messageId, content });
+      },
+      deleteMessage: async () => {
+        throw new Error("Missing Permissions");
+      },
+    });
+
+    const key = tracker.register({ sessionId: "s1", promptId: "p-err", ttlMs: 60_000 });
+    await tracker.attachMessage(key, { channelId: "ch-ask", messageId: "m-ask", body: "<@123> Approve?", deleteOnSettle: true });
+
+    await tracker.settle(key, "answered");
+    assert.equal(disabled.length, 1);
+    assert.equal(disabled[0]?.messageId, "m-ask");
+    assert.ok(disabled[0]?.content.includes("✅ Answered"));
+    tracker.dispose();
+  });
+
+  it("falls back to disabling controls in place when mirror delete returns false", async () => {
+    const disabled: Array<{ channelId: string; messageId: string; content: string }> = [];
+    const tracker = createMirroredPromptTracker({
+      disableMessage: async (channelId, messageId, content) => {
+        disabled.push({ channelId, messageId, content });
+      },
+      deleteMessage: async () => false,
+    });
+
+    const key = tracker.register({ sessionId: "s1", promptId: "p-false", ttlMs: 60_000 });
+    await tracker.attachMessage(key, { channelId: "ch-ask", messageId: "m-ask", body: "<@123> Approve?", deleteOnSettle: true });
+
+    await tracker.settle(key, "cancelled");
+    assert.equal(disabled.length, 1);
+    assert.equal(disabled[0]?.messageId, "m-ask");
+    assert.ok(disabled[0]?.content.includes("❌ Cancelled"));
+    tracker.dispose();
+  });
+
+  it("deletes deleteOnSettle mirror on cancel settlement", async () => {
+    const disabled: Array<{ channelId: string; messageId: string; content: string }> = [];
+    const deleted: Array<{ channelId: string; messageId: string }> = [];
+    const tracker = createMirroredPromptTracker({
+      disableMessage: async (channelId, messageId, content) => {
+        disabled.push({ channelId, messageId, content });
+      },
+      deleteMessage: async (channelId, messageId) => {
+        deleted.push({ channelId, messageId });
+        return true;
+      },
+    });
+
+    const key = tracker.register({ sessionId: "s1", promptId: "p-cancel", ttlMs: 60_000 });
+    await tracker.attachMessage(key, { channelId: "ch-sess", messageId: "m-sess", body: "Cancel me?", deleteOnSettle: false });
+    await tracker.attachMessage(key, { channelId: "ch-ask", messageId: "m-ask", body: "<@123> Cancel me?", deleteOnSettle: true });
+
+    await tracker.settle(key, "cancelled");
+    assert.deepEqual(deleted, [{ channelId: "ch-ask", messageId: "m-ask" }]);
+    assert.equal(disabled.length, 1);
+    assert.equal(disabled[0]?.messageId, "m-sess");
+    assert.ok(disabled[0]?.content.includes("❌ Cancelled"));
+    tracker.dispose();
+  });
+
+  it("deletes deleteOnSettle mirror on TTL expiry", async () => {
+    const disabled: Array<{ channelId: string; messageId: string; content: string }> = [];
+    const deleted: Array<{ channelId: string; messageId: string }> = [];
+    let onTimer: (() => void) | null = null;
+    const tracker = createMirroredPromptTracker({
+      disableMessage: async (channelId, messageId, content) => {
+        disabled.push({ channelId, messageId, content });
+      },
+      deleteMessage: async (channelId, messageId) => {
+        deleted.push({ channelId, messageId });
+        return true;
+      },
+      setTimer: (fn) => {
+        onTimer = fn;
+        return 1 as unknown as ReturnType<typeof setTimeout>;
+      },
+      clearTimer: () => {},
+    });
+
+    const key = tracker.register({ sessionId: "s1", promptId: "p-exp", ttlMs: 5_000 });
+    await tracker.attachMessage(key, { channelId: "ch-sess", messageId: "m-sess", body: "Expire?", deleteOnSettle: false });
+    await tracker.attachMessage(key, { channelId: "ch-ask", messageId: "m-ask", body: "<@123> Expire?", deleteOnSettle: true });
+
+    (onTimer as (() => void) | null)?.();
+    await new Promise((r) => setTimeout(r, 15));
+
+    assert.deepEqual(deleted, [{ channelId: "ch-ask", messageId: "m-ask" }]);
+    assert.equal(disabled.length, 1);
+    assert.equal(disabled[0]?.messageId, "m-sess");
+    assert.ok(disabled[0]?.content.includes("⏱ Expired"));
+    tracker.dispose();
+  });
+
+  it("deletes late-arriving deleteOnSettle mirror attached after settlement", async () => {
+    const disabled: Array<{ channelId: string; messageId: string; content: string }> = [];
+    const deleted: Array<{ channelId: string; messageId: string }> = [];
+    const tracker = createMirroredPromptTracker({
+      disableMessage: async (channelId, messageId, content) => {
+        disabled.push({ channelId, messageId, content });
+      },
+      deleteMessage: async (channelId, messageId) => {
+        deleted.push({ channelId, messageId });
+        return true;
+      },
+    });
+
+    const key = tracker.register({ sessionId: "s1", promptId: "p-late", ttlMs: 60_000 });
+    await tracker.attachMessage(key, { channelId: "ch-sess", messageId: "m-sess", body: "Late?", deleteOnSettle: false });
+    await tracker.settle(key, "answered_in_tui");
+    await tracker.attachMessage(key, { channelId: "ch-ask", messageId: "m-ask-late", body: "<@123> Late?", deleteOnSettle: true });
+
+    assert.deepEqual(deleted, [{ channelId: "ch-ask", messageId: "m-ask-late" }]);
+    assert.equal(disabled.length, 1);
+    assert.equal(disabled[0]?.messageId, "m-sess");
+    tracker.dispose();
+  });
+
+  it("logs warn when deleteMessage throws before falling back to disableMessage", async () => {
+    const warnings: Array<{ msg: string; ctx?: Record<string, unknown> }> = [];
+    const disabled: Array<{ messageId: string }> = [];
+    const tracker = createMirroredPromptTracker({
+      disableMessage: async (_channelId, messageId) => {
+        disabled.push({ messageId });
+      },
+      deleteMessage: async () => {
+        throw new Error("Missing Permissions");
+      },
+      log: {
+        debug: () => {},
+        info: () => {},
+        warn: (msg, ctx) => warnings.push({ msg, ctx }),
+        error: () => {},
+      },
+    });
+
+    const key = tracker.register({ sessionId: "s1", promptId: "p-warn", ttlMs: 60_000 });
+    await tracker.attachMessage(key, { channelId: "ch-ask", messageId: "m-ask", body: "<@123> Warn?", deleteOnSettle: true });
+
+    await tracker.settle(key, "answered");
+    assert.equal(disabled.length, 1);
+    assert.equal(warnings.length, 1);
+    assert.match(warnings[0]!.msg, /failed to delete mirrored prompt message/i);
+    tracker.dispose();
+  });
+
+  it("awaits retained waitBeforeDelete ack before deleting a late-arriving mirror", async () => {
+    const events: string[] = [];
+    let releaseAck!: () => void;
+    const ackPromise = new Promise<void>((resolve) => {
+      releaseAck = () => {
+        events.push("ack-complete");
+        resolve();
+      };
+    });
+
+    const tracker = createMirroredPromptTracker({
+      disableMessage: async () => {},
+      deleteMessage: async (_channelId, messageId) => {
+        events.push(`delete:${messageId}`);
+        return true;
+      },
+    });
+
+    const key = tracker.register({ sessionId: "s1", promptId: "p-late-ack", ttlMs: 60_000 });
+    const settlePromise = tracker.settle(key, "answered", { waitBeforeDelete: ackPromise });
+    const lateAttachPromise = tracker.attachMessage(key, {
+      channelId: "ch-ask",
+      messageId: "m-ask-fast-click",
+      body: "<@123> Fast click?",
+      deleteOnSettle: true,
+    });
+
+    await new Promise((r) => setTimeout(r, 15));
+    assert.equal(events.includes("delete:m-ask-fast-click"), false, "late attach must not delete before ack completes");
+
+    releaseAck();
+    await Promise.all([settlePromise, lateAttachPromise]);
+    assert.deepEqual(events, ["ack-complete", "delete:m-ask-fast-click"]);
+    tracker.dispose();
+  });
+});
+
 // ── End-to-end bot wiring in dedicated guild mode ────────────────────────────
 
 describe("setupDiscordBot dedicated guild channel mode wiring", () => {
@@ -2190,7 +2440,8 @@ describe("setupDiscordBot dedicated guild channel mode wiring", () => {
     const previousCache = (require_.cache as any)[discordJsPath];
 
     const sentByChannel = new Map<string, Array<{ id: string; content?: string; components?: any[]; allowedMentions?: any }>>();
-    const editedMessages: Array<{ channelId: string; messageId: string; content: string; components?: any[] }> = [];
+    const editedMessages: Array<{ channelId: string; messageId: string; content: string; components?: any[]; allowedMentions?: any }> = [];
+    const deletedMessages: Array<{ channelId: string; messageId: string }> = [];
     const restPuts: Array<{ route: string; body: unknown }> = [];
     const guildChannelsMap = new Map<string, any>();
     let seq = 500;
@@ -2219,7 +2470,12 @@ describe("setupDiscordBot dedicated guild channel mode wiring", () => {
                 messageId: msgId,
                 content: String(patch?.content ?? ""),
                 components: patch?.components,
+                allowedMentions: patch?.allowedMentions,
               });
+            },
+            delete: async () => {
+              deletedMessages.push({ channelId: ch.id, messageId: msgId });
+              messagesById.delete(msgId);
             },
             startThread: async (opts: any) => {
               const th = makeChannelObj({ id: `thread-${++seq}`, name: opts.name, type: 11, parentId: ch.id });
@@ -2465,6 +2721,10 @@ describe("setupDiscordBot dedicated guild channel mode wiring", () => {
       );
       assert.equal(buttonAcks[0], "Answer sent.");
       assert.ok(
+        deletedMessages.some((d) => d.channelId === askChannelId && d.messageId === askPromptMsg.id),
+        "expected #ask-user mirror message to be deleted after #ask-user answer",
+      );
+      assert.ok(
         editedMessages.some(
           (e) => e.channelId === alphaChannelId && e.messageId === sessionPromptMsg.id && e.content.includes("✅ Answered") && Array.isArray(e.components) && e.components.length === 0,
         ),
@@ -2492,7 +2752,7 @@ describe("setupDiscordBot dedicated guild channel mode wiring", () => {
       );
       assert.equal(staleAcks[0], "That prompt is no longer waiting.");
 
-      // TUI dismiss (`ui-dismiss`) disables BOTH session channel and #ask-user messages
+      // TUI dismiss (`ui-dismiss`) edits the session channel message and deletes the #ask-user mirror
       for (const hook of piEventHooks) {
         hook("101:/work/alpha", {
           type: "extension_ui_request",
@@ -2510,7 +2770,8 @@ describe("setupDiscordBot dedicated guild channel mode wiring", () => {
       }
       await new Promise((r) => setTimeout(r, 20));
       assert.ok(editedMessages.some((e) => e.messageId === tuiSessMsg.id && e.content.includes("✅ Answered in TUI")));
-      assert.ok(editedMessages.some((e) => e.messageId === tuiAskMsg.id && e.content.includes("✅ Answered in TUI")));
+      assert.ok(deletedMessages.some((d) => d.channelId === askChannelId && d.messageId === tuiAskMsg.id));
+      assert.equal(editedMessages.some((e) => e.messageId === tuiAskMsg.id), false);
 
       // Plain text message typed in #ask-user must NOT route to any session
       const askPlainReplies: string[] = [];
@@ -2594,6 +2855,348 @@ describe("setupDiscordBot dedicated guild channel mode wiring", () => {
     } finally {
       if (previousCache) (require_.cache as any)[discordJsPath] = previousCache;
       else delete (require_.cache as any)[discordJsPath];
+    }
+  });
+});
+
+describe("setupDiscordBot #ask-user mirror clearing (#1831)", () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "pidash-ask-clear-"));
+  const savedEnv = { ...process.env };
+
+  after(() => {
+    Object.assign(process.env, savedEnv);
+    for (const key of Object.keys(process.env)) {
+      if (!(key in savedEnv)) delete process.env[key];
+    }
+    fs.rmSync(tmp, { recursive: true, force: true });
+  });
+
+  async function bootGuildHarness(opts: {
+    onDelete?: (channelId: string, messageId: string) => Promise<void>;
+  } = {}) {
+    const require_ = createRequire(import.meta.url);
+    const discordJsPath = require_.resolve("discord.js");
+    const previousCache = (require_.cache as any)[discordJsPath];
+
+    const sentByChannel = new Map<string, Array<{ id: string; content?: string; components?: any[]; allowedMentions?: any }>>();
+    const editedMessages: Array<{ channelId: string; messageId: string; content: string; components?: any[]; allowedMentions?: any }> = [];
+    const deletedMessages: Array<{ channelId: string; messageId: string }> = [];
+    const guildChannelsMap = new Map<string, any>();
+    let seq = 800;
+
+    function makeChannelObj(data: { id: string; name: string; type: number; parentId?: string | null; topic?: string | null }) {
+      const messagesById = new Map<string, any>();
+      const ch: any = {
+        id: data.id,
+        name: data.name,
+        type: data.type,
+        parentId: data.parentId ?? null,
+        topic: data.topic ?? null,
+        guildId: "guild-1831",
+        createdTimestamp: Date.now() + seq,
+        isTextBased: () => data.type === 0 || data.type === 11,
+        send: async (payload: any) => {
+          const msgId = `msg-${++seq}`;
+          const list = sentByChannel.get(ch.id) ?? [];
+          list.push({ id: msgId, ...payload });
+          sentByChannel.set(ch.id, list);
+          const msgObj = {
+            id: msgId,
+            edit: async (patch: any) => {
+              editedMessages.push({
+                channelId: ch.id,
+                messageId: msgId,
+                content: String(patch?.content ?? ""),
+                components: patch?.components,
+                allowedMentions: patch?.allowedMentions,
+              });
+            },
+            delete: async () => {
+              if (opts.onDelete) await opts.onDelete(ch.id, msgId);
+              deletedMessages.push({ channelId: ch.id, messageId: msgId });
+              messagesById.delete(msgId);
+            },
+          };
+          messagesById.set(msgId, msgObj);
+          return msgObj;
+        },
+        sendTyping: async () => {},
+        messages: {
+          fetch: async (id: string) => messagesById.get(id) ?? { edit: async () => {} },
+        },
+        permissionOverwrites: { set: async () => {} },
+        setParent: async (parentId: string | null) => { ch.parentId = parentId; },
+        setTopic: async (topic: string) => { ch.topic = topic; },
+        delete: async () => { guildChannelsMap.delete(ch.id); },
+      };
+      return ch;
+    }
+
+    let clientInstance: any = null;
+    function anyBuilder(): any {
+      return new Proxy({}, { get: (_t, key) => (key === "toJSON" ? () => ({ name: "cmd" }) : () => anyBuilder()) });
+    }
+
+    class StubDiscordClient extends EventEmitter {
+      user = { id: "bot-1831", tag: "pi-bot#1831" };
+      guilds = {
+        cache: new Map(),
+        fetch: async (id: string) => {
+          if (id !== "guild-1831") throw new Error("Unknown Guild");
+          return {
+            id: "guild-1831",
+            channels: {
+              fetch: async () => guildChannelsMap,
+              create: async (cOpts: any) => {
+                const rec = makeChannelObj({
+                  id: `ch-${++seq}`,
+                  name: cOpts.name,
+                  type: cOpts.type,
+                  parentId: cOpts.parent ?? null,
+                  topic: cOpts.topic ?? null,
+                });
+                guildChannelsMap.set(rec.id, rec);
+                return rec;
+              },
+            },
+          };
+        },
+      };
+      channels = { fetch: async (id: string) => guildChannelsMap.get(id) ?? null };
+      constructor() {
+        super();
+        clientInstance = this;
+      }
+      login = async () => {};
+      destroy = () => {};
+    }
+
+    (require_.cache as any)[discordJsPath] = {
+      id: discordJsPath,
+      filename: discordJsPath,
+      loaded: true,
+      exports: new Proxy({}, {
+        get: (_t, name) => {
+          if (name === "Client") return StubDiscordClient;
+          if (name === "ChannelType") return { GuildText: 0, GuildCategory: 4 };
+          if (name === "OverwriteType") return { Role: 0, Member: 1 };
+          if (name === "PermissionsBitField") return { Flags: { ViewChannel: 1n, SendMessages: 2n, ReadMessageHistory: 4n } };
+          if (name === "MessageFlags") return { SuppressNotifications: 4096, IsComponentsV2: 32768, Ephemeral: 64 };
+          if (name === "REST") return class { setToken() { return this; } get = async () => []; put = async () => {}; };
+          if (name === "Routes") return { applicationCommands: () => "/cmds", applicationGuildCommands: () => "/gcmds" };
+          if (name === "GatewayIntentBits" || name === "Partials") {
+            return new Proxy({}, { get: (_e, key) => String(key) });
+          }
+          return class { constructor() { return anyBuilder(); } };
+        },
+      }),
+    };
+
+    const runDir = fs.mkdtempSync(path.join(tmp, "run-"));
+    const envFile = path.join(runDir, "discord.env");
+    const stateFile = path.join(runDir, "discord-state.json");
+    fs.writeFileSync(envFile, "");
+    process.env.HOME = runDir;
+    process.env.PIDASH_DISCORD_ENV_FILE = envFile;
+    process.env.PIDASH_DISCORD_STATE_FILE = stateFile;
+    process.env.DISCORD_BOT_TOKEN = "secret-token";
+    process.env.DISCORD_ALLOWED_USERS = "allowed-user,123456789012345678";
+    process.env.DISCORD_ALLOW_ALL = "false";
+    process.env.DISCORD_GUILD_ID = "guild-1831";
+    process.env.DISCORD_CHANNEL_CLEANUP = "archive";
+
+    const { setupDiscordBot } = await import(`../../../extensions/pidash/discord-bot.ts?ask-clear=${Date.now()}-${Math.random()}`);
+    const sentToPi: Array<{ sessionId: string; payload: any }> = [];
+    const piClients = new Map<string, any>([
+      ["201:/work/beta", {
+        session: { sessionId: "201:/work/beta", cwd: "/work/beta", active: true, model: "claude" },
+        ws: { send: (raw: string) => sentToPi.push({ sessionId: "201:/work/beta", payload: JSON.parse(raw) }) },
+        replaying: false,
+      }],
+    ]);
+    const piEventHooks: Array<(sessionId: string, event: any) => void> = [];
+    const handle = setupDiscordBot({
+      piClients,
+      piEventHooks,
+      getActiveSessions: () => [...piClients.values()].map((c) => c.session),
+    });
+    for (const listener of clientInstance.listeners("ready")) {
+      await listener(clientInstance);
+    }
+    const status = handle.getStatus();
+    const sessionChannelId = status.mappedSessions[0]!.channelId;
+    const askChannelId = status.askChannelId!;
+
+    const cleanup = () => {
+      if (previousCache) (require_.cache as any)[discordJsPath] = previousCache;
+      else delete (require_.cache as any)[discordJsPath];
+    };
+
+    return {
+      clientInstance,
+      piEventHooks,
+      sentByChannel,
+      editedMessages,
+      deletedMessages,
+      sentToPi,
+      sessionChannelId,
+      askChannelId,
+      cleanup,
+    };
+  }
+
+  it("acks #ask-user button click cleanly before deleting the mirror message", async () => {
+    const order: string[] = [];
+    const harness = await bootGuildHarness({
+      onDelete: async (_channelId, messageId) => {
+        order.push(`delete:${messageId}`);
+      },
+    });
+    try {
+      for (const hook of harness.piEventHooks) {
+        hook("201:/work/beta", { type: "extension_ui_request", id: "req-btn", method: "confirm", title: "Ship release?" });
+      }
+      await new Promise((r) => setTimeout(r, 25));
+      const sessMsg = (harness.sentByChannel.get(harness.sessionChannelId) ?? []).find((m) => String(m.content).includes("Ship release?"));
+      const askMsg = (harness.sentByChannel.get(harness.askChannelId) ?? []).find((m) => String(m.content).includes("Ship release?"));
+      assert.ok(sessMsg && askMsg);
+
+      let releaseAck!: () => void;
+      const ackGate = new Promise<void>((resolve) => { releaseAck = resolve; });
+      const listenerRun = Promise.all(
+        harness.clientInstance.listeners("interactionCreate").map((listener: any) =>
+          listener({
+            user: { id: "allowed-user", username: "alice" },
+            guildId: "guild-1831",
+            channelId: harness.askChannelId,
+            message: { id: askMsg.id },
+            customId: "answer:req-btn:yes",
+            isButton: () => true,
+            isStringSelectMenu: () => false,
+            isRepliable: () => true,
+            update: async () => {
+              order.push("ack:start");
+              await ackGate;
+              order.push("ack:done");
+            },
+          }),
+        ),
+      );
+
+      await new Promise((r) => setTimeout(r, 15));
+      // Simulate fast Pi ui-dismiss arriving while Discord interaction ack is still in flight
+      for (const hook of harness.piEventHooks) {
+        hook("201:/work/beta", { type: "ui-dismiss", id: "req-btn" });
+      }
+      await new Promise((r) => setTimeout(r, 15));
+      assert.equal(order.includes(`delete:${askMsg.id}`), false, "mirror delete must wait for interaction ack");
+
+      releaseAck();
+      await listenerRun;
+
+      assert.deepEqual(order, ["ack:start", "ack:done", `delete:${askMsg.id}`]);
+      assert.ok(
+        harness.editedMessages.some(
+          (e) => e.channelId === harness.sessionChannelId && e.messageId === sessMsg.id && e.content.includes("✅ Answered") && Array.isArray(e.components) && e.components.length === 0,
+        ),
+      );
+    } finally {
+      harness.cleanup();
+    }
+  });
+
+  it("falls back to disabled no-mention edit when #ask-user mirror delete fails", async () => {
+    const harness = await bootGuildHarness({
+      onDelete: async () => {
+        throw new Error("Missing Permissions");
+      },
+    });
+    try {
+      for (const hook of harness.piEventHooks) {
+        hook("201:/work/beta", { type: "extension_ui_request", id: "req-fail-del", method: "confirm", title: "Fallback test?" });
+      }
+      await new Promise((r) => setTimeout(r, 25));
+      const askMsg = (harness.sentByChannel.get(harness.askChannelId) ?? []).find((m) => String(m.content).includes("Fallback test?"));
+      assert.ok(askMsg);
+
+      for (const hook of harness.piEventHooks) {
+        hook("201:/work/beta", { type: "ui-dismiss", id: "req-fail-del" });
+      }
+      await new Promise((r) => setTimeout(r, 25));
+
+      const fallbackEdit = harness.editedMessages.find(
+        (e) => e.channelId === harness.askChannelId && e.messageId === askMsg.id,
+      );
+      assert.ok(fallbackEdit, "expected fallback in-place edit on delete error");
+      assert.deepEqual(fallbackEdit.components, []);
+      assert.deepEqual(fallbackEdit.allowedMentions, { parse: [], users: [] });
+      assert.ok(fallbackEdit.content.includes("✅ Answered in TUI"));
+    } finally {
+      harness.cleanup();
+    }
+  });
+
+  it("skips fallback edit when #ask-user mirror delete returns Discord 10008 Unknown Message", async () => {
+    const harness = await bootGuildHarness({
+      onDelete: async () => {
+        const err: any = new Error("Unknown Message");
+        err.code = 10008;
+        throw err;
+      },
+    });
+    try {
+      for (const hook of harness.piEventHooks) {
+        hook("201:/work/beta", { type: "extension_ui_request", id: "req-10008", method: "confirm", title: "Already gone?" });
+      }
+      await new Promise((r) => setTimeout(r, 25));
+      const sessMsg = (harness.sentByChannel.get(harness.sessionChannelId) ?? []).find((m) => String(m.content).includes("Already gone?"));
+      const askMsg = (harness.sentByChannel.get(harness.askChannelId) ?? []).find((m) => String(m.content).includes("Already gone?"));
+      assert.ok(sessMsg && askMsg);
+
+      for (const hook of harness.piEventHooks) {
+        hook("201:/work/beta", { type: "ui-dismiss", id: "req-10008" });
+      }
+      await new Promise((r) => setTimeout(r, 25));
+
+      assert.ok(harness.editedMessages.some((e) => e.messageId === sessMsg.id && e.content.includes("✅ Answered in TUI")));
+      assert.equal(harness.editedMessages.some((e) => e.messageId === askMsg.id), false);
+    } finally {
+      harness.cleanup();
+    }
+  });
+
+  it("deletes #ask-user mirror on session-channel cancellation while editing session copy", async () => {
+    const harness = await bootGuildHarness();
+    try {
+      for (const hook of harness.piEventHooks) {
+        hook("201:/work/beta", { type: "extension_ui_request", id: "req-cancel", method: "confirm", title: "Cancel prompt?" });
+      }
+      await new Promise((r) => setTimeout(r, 25));
+      const sessMsg = (harness.sentByChannel.get(harness.sessionChannelId) ?? []).find((m) => String(m.content).includes("Cancel prompt?"));
+      const askMsg = (harness.sentByChannel.get(harness.askChannelId) ?? []).find((m) => String(m.content).includes("Cancel prompt?"));
+      assert.ok(sessMsg && askMsg);
+
+      for (const listener of harness.clientInstance.listeners("messageCreate")) {
+        await listener({
+          id: "m-cancel-cmd",
+          author: { id: "allowed-user", bot: false },
+          channelId: harness.sessionChannelId,
+          guildId: "guild-1831",
+          content: "/cancel",
+          attachments: new Map(),
+          reply: async () => {},
+        });
+      }
+      await new Promise((r) => setTimeout(r, 25));
+
+      assert.ok(harness.deletedMessages.some((d) => d.channelId === harness.askChannelId && d.messageId === askMsg.id));
+      assert.ok(
+        harness.editedMessages.some(
+          (e) => e.channelId === harness.sessionChannelId && e.messageId === sessMsg.id && e.content.includes("❌ Cancelled") && Array.isArray(e.components) && e.components.length === 0,
+        ),
+      );
+    } finally {
+      harness.cleanup();
     }
   });
 });
