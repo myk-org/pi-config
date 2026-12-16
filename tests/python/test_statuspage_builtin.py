@@ -4782,11 +4782,14 @@ def test_stage_status_ignores_dropped_fast_forward_after_stage_reset(
 
 def test_stage_status_ignores_branch_reset_reflog_at_base(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     repo_dir = tmp_path / "repo"
-    base_sha = _init_git_repo(repo_dir, with_stage=False)
-    # Create feat/unmerged at base, create stage from it, then add a real PR commit on feat/unmerged.
-    _git_run(repo_dir, "branch", "feat/unmerged", base_sha)
-    _git_run(repo_dir, "branch", "stage", "feat/unmerged")
-    pr_sha = _commit_on_branch(repo_dir, "feat/unmerged", "unm.txt", "only on pr\n", base=base_sha)
+    _init_git_repo(repo_dir, with_stage=True)
+    # Put a non-base commit on stage so base_ref..stage is non-empty and the reflog scan executes,
+    # then record a `reset: moving to feat/unmerged` reflog entry at that shared non-base commit.
+    shared_sha = _commit_on_branch(repo_dir, "stage", "stage_only.txt", "stage commit\n")
+    _git_run(repo_dir, "branch", "feat/unmerged", shared_sha)
+    _git_run(repo_dir, "checkout", "stage")
+    _git_run(repo_dir, "reset", "--hard", "feat/unmerged")
+    pr_sha = _commit_on_branch(repo_dir, "feat/unmerged", "unm.txt", "only on pr\n", base=shared_sha)
 
     out = tmp_path / "out"
     out.mkdir()
