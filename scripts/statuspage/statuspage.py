@@ -1924,6 +1924,38 @@ def merge_status(git: Any, *, default_branch: str = "main", stage_branch: str = 
     }
 
 
+_HEX_SHA_RE = re.compile(r"^[0-9a-fA-F]{7,64}$")
+
+
+def _read_deployed_stamp(out: Path, git: Any) -> dict[str, str]:
+    """Read and git-verify ``<out>/deployed.json``; return empty fields when absent or invalid."""
+    empty = {"sha": "", "branch": "", "deployed_at": ""}
+    deployed_path = out / "deployed.json"
+    if not deployed_path.is_file():
+        return empty
+    try:
+        raw = json.loads(deployed_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError, UnicodeDecodeError) as exc:
+        log.warning("deployed.json is not valid JSON path=%s error=%s", deployed_path, exc)
+        return empty
+    if not isinstance(raw, dict):
+        log.warning("deployed.json must be a JSON object path=%s", deployed_path)
+        return empty
+    raw_sha = str(raw.get("sha") or "").strip()
+    if not _HEX_SHA_RE.fullmatch(raw_sha):
+        log.warning("deployed.json has invalid sha path=%s", deployed_path)
+        return empty
+    code, out_txt, _ = git("rev-parse", "--verify", "--quiet", f"{raw_sha}^{{commit}}")
+    if code != 0:
+        log.debug("deployed.json sha does not resolve in git path=%s sha=%s", deployed_path, raw_sha[:12])
+        return empty
+    return {
+        "sha": out_txt.strip(),
+        "branch": str(raw.get("branch") or "").strip(),
+        "deployed_at": str(raw.get("deployed_at") or "").strip(),
+    }
+
+
 def collect_stage(
     repo_path: str,
     out: Path,
@@ -1940,6 +1972,8 @@ def collect_stage(
     base_ref = f"origin/{default_branch}"
     code, out_txt, _ = git("rev-parse", "--verify", "--quiet", f"{stage_branch}^{{commit}}")
     if code != 0:
+        for pr in prs or []:
+            pr["stage_status"] = None
         return {
             "available": False,
             "branch": stage_branch,
@@ -1962,14 +1996,45 @@ def collect_stage(
     _, branch, _ = git("rev-parse", "--abbrev-ref", "HEAD")
     branch = branch.strip() or "(detached)"
 
+    deployed_stamp = _read_deployed_stamp(out, git)
+    deployed_sha_full = deployed_stamp["sha"]
+    deployed_sha_short = deployed_sha_full[:8] if deployed_sha_full else ""
+    deployed_at = deployed_stamp["deployed_at"] if deployed_sha_full else ""
+    deployed_branch = deployed_stamp["branch"] if deployed_sha_full else ""
+    stage_deployed = {
+        "sha": deployed_sha_full,
+        "sha_short": deployed_sha_short,
+        "branch": deployed_branch,
+        "deployed_at": deployed_at,
+        "matches_stage_head": bool(deployed_sha_full and sha_matches(deployed_sha_full, head)),
+    }
+
     inclusion = []
     for pr in prs or []:
-        pr_head = pr.get("head") or ""
-        rc = git("merge-base", "--is-ancestor", pr_head, head)[0] if pr_head else 128
+        if pr.get("error"):
+            pr["stage_status"] = None
+            continue
+        pr_head = str(pr.get("head") or "").strip()
+        valid_pr_head = bool(_HEX_SHA_RE.fullmatch(pr_head))
+        rc = git("merge-base", "--is-ancestor", pr_head, head)[0] if valid_pr_head else 128
+        in_stage = rc == 0 if rc in (0, 1) else None
+        if deployed_sha_full and valid_pr_head:
+            dep_rc = git("merge-base", "--is-ancestor", pr_head, deployed_sha_full)[0]
+            pr_deployed = dep_rc == 0
+        else:
+            pr_deployed = False
+        pr["stage_status"] = {
+            "branch": stage_branch,
+            "in_stage": in_stage,
+            "deployed": pr_deployed,
+            "deployed_sha": deployed_sha_short,
+            "deployed_at": deployed_at,
+        }
         inclusion.append({
             "number": pr.get("number"),
             "head": pr_head[:8],
-            "in_stage": rc == 0 if rc in (0, 1) else None,
+            "in_stage": in_stage,
+            "deployed": pr_deployed,
         })
 
     merge = merge_status(git, default_branch=default_branch, stage_branch=stage_branch)
@@ -2022,6 +2087,7 @@ def collect_stage(
         "checked_out_stage": branch == stage_branch,
         "base": {"ref": base_ref, "short": base_txt.strip()},
         "position": {"behind": behind, "ahead": ahead, "line": f"{behind}/{ahead}"},
+        "deployed": stage_deployed,
         "prs": inclusion,
         "merge": merge,
         "checks": {
@@ -4702,6 +4768,9 @@ def _run_refresh(
         if resolved_stage_branch
         else None
     )
+    if not (stage_data and stage_data.get("available")):
+        for report in reports:
+            report["stage_status"] = None
 
     ai_mode = _normalize_ai_reviewer_mode(cfg.get("ai_reviewer")) or "auto"
     if cfg.get("qodo_enabled") is False and ai_mode == "auto":

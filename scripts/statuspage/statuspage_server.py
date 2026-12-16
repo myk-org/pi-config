@@ -507,7 +507,7 @@ def compute_local_fingerprint(
                 if item is not None:
                     entries.append(item)
 
-    for fname in ("local-checks.json", "attention.json", "stage-checks.json"):
+    for fname in ("local-checks.json", "attention.json", "stage-checks.json", "deployed.json"):
         item = _stat_entry(f"out:{fname}", out_dir / fname)
         if item is not None:
             entries.append(item)
