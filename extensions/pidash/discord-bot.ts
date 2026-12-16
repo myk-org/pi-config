@@ -1834,18 +1834,23 @@ export function setupDiscordBot(opts: {
 
       if (rawAction === "on") {
         const now = Date.now();
-        const written = updateGlobalAfkPresenceLocked((current) => ({
-          version: GLOBAL_AFK_SCHEMA_VERSION,
-          away: true,
-          reason: "manual",
-          activatedAt: Math.max(now, (current?.activatedAt ?? 0) + 1),
-          sourceSessionKey: boundSessionId ?? "discord",
-          sourcePid: process.pid,
-          ...(current?.lastHumanActivityAt !== undefined
-            ? { lastHumanActivityAt: current.lastHumanActivityAt }
-            : {}),
-        }));
-        if (!written) {
+        let writtenAt: number | null = null;
+        const written = updateGlobalAfkPresenceLocked((current) => {
+          const activatedAt = Math.max(now, (current?.activatedAt ?? 0) + 1);
+          writtenAt = activatedAt;
+          return {
+            version: GLOBAL_AFK_SCHEMA_VERSION,
+            away: true,
+            reason: "manual",
+            activatedAt,
+            sourceSessionKey: boundSessionId ?? "discord",
+            sourcePid: process.pid,
+            ...(current?.lastHumanActivityAt !== undefined
+              ? { lastHumanActivityAt: current.lastHumanActivityAt }
+              : {}),
+          };
+        });
+        if (!written || writtenAt === null) {
           log.warn("discord_afk_toggle_failed", {
             action: "on",
             userId: interaction.user.id,
@@ -1854,12 +1859,15 @@ export function setupDiscordBot(opts: {
           await acknowledge(interaction, "Could not enable global AFK mode (presence file is unwritable).");
           return;
         }
-        const notifiedSession = boundSessionId ? command(boundSessionId, { command: "set-afk", action: "on" }) : false;
+        const notifiedSession = boundSessionId
+          ? command(boundSessionId, { command: "set-afk", action: "on", eventAt: writtenAt })
+          : false;
         log.info("discord_afk_toggled", {
           action: "on",
           userId: interaction.user.id,
           sessionId: boundSessionId,
           written,
+          eventAt: writtenAt,
           notifiedSession,
         });
         await acknowledge(interaction, "🌙 **AFK mode ON** (global presence active across Pi sessions).");
@@ -1868,12 +1876,21 @@ export function setupDiscordBot(opts: {
 
       // rawAction === "off"
       const now = Date.now();
-      const written = updateGlobalAfkPresenceLocked((current) => ({
-        version: GLOBAL_AFK_SCHEMA_VERSION,
-        away: false,
-        lastHumanActivityAt: Math.max(now, (current?.lastHumanActivityAt ?? 0) + 1),
-      }));
-      if (!written) {
+      let writtenAt: number | null = null;
+      const written = updateGlobalAfkPresenceLocked((current) => {
+        const activityAt = Math.max(
+          now,
+          (current?.lastHumanActivityAt ?? 0) + 1,
+          (current?.activatedAt ?? 0) + 1,
+        );
+        writtenAt = activityAt;
+        return {
+          version: GLOBAL_AFK_SCHEMA_VERSION,
+          away: false,
+          lastHumanActivityAt: activityAt,
+        };
+      });
+      if (!written || writtenAt === null) {
         log.warn("discord_afk_toggle_failed", {
           action: "off",
           userId: interaction.user.id,
@@ -1882,12 +1899,15 @@ export function setupDiscordBot(opts: {
         await acknowledge(interaction, "Could not disable global AFK mode (presence file is unwritable).");
         return;
       }
-      const notifiedSession = boundSessionId ? command(boundSessionId, { command: "set-afk", action: "off" }) : false;
+      const notifiedSession = boundSessionId
+        ? command(boundSessionId, { command: "set-afk", action: "off", eventAt: writtenAt })
+        : false;
       log.info("discord_afk_toggled", {
         action: "off",
         userId: interaction.user.id,
         sessionId: boundSessionId,
         written,
+        eventAt: writtenAt,
         notifiedSession,
       });
       await acknowledge(interaction, "☀️ **AFK mode OFF** (returned — global AFK cleared).");

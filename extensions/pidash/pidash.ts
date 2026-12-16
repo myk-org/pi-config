@@ -1205,8 +1205,11 @@ export function registerPidash(
         }
 
         if (parsed.command === "set-afk" && (parsed.action === "on" || parsed.action === "off")) {
-          log.debug("received set-afk command", { action: parsed.action });
-          pi.events.emit("pidash:set-afk", { action: parsed.action });
+          const eventAt = typeof parsed.eventAt === "number" && Number.isFinite(parsed.eventAt)
+            ? parsed.eventAt
+            : undefined;
+          log.debug("received set-afk command", { action: parsed.action, eventAt: eventAt ?? null });
+          pi.events.emit("pidash:set-afk", { action: parsed.action, ...(eventAt !== undefined ? { eventAt } : {}) });
         }
 
         if (parsed.command === "set-thinking" && parsed.level) {

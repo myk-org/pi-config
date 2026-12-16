@@ -1336,10 +1336,11 @@ describe("discord messageCreate routing (dedicated server mode)", () => {
       onCmd.options = { getString: (k: string) => (k === "action" ? "on" : null) };
       await bot.interaction(onCmd);
       assert.match(onReplies[0] ?? "", /AFK mode ON/);
-      assert.equal(readGlobalAfkPresence(afkFile)?.away, true);
+      const onPresence = readGlobalAfkPresence(afkFile);
+      assert.equal(onPresence?.away, true);
       assert.deepEqual(
-        bot.sends.map((s: any) => [s.sessionId, s.command, s.action]),
-        [["s1", "set-afk", "on"]],
+        bot.sends.map((s: any) => [s.sessionId, s.command, s.action, s.eventAt]),
+        [["s1", "set-afk", "on", onPresence?.activatedAt]],
       );
 
       const statusReplies: string[] = [];
@@ -1353,10 +1354,11 @@ describe("discord messageCreate routing (dedicated server mode)", () => {
       offCmd.options = { getString: (k: string) => (k === "action" ? "off" : null) };
       await bot.interaction(offCmd);
       assert.match(offReplies[0] ?? "", /AFK mode OFF/);
-      assert.equal(readGlobalAfkPresence(afkFile)?.away, false);
+      const offPresence = readGlobalAfkPresence(afkFile);
+      assert.equal(offPresence?.away, false);
       assert.deepEqual(
-        bot.sends.slice(1).map((s: any) => [s.sessionId, s.command, s.action]),
-        [["s1", "set-afk", "off"]],
+        bot.sends.slice(1).map((s: any) => [s.sessionId, s.command, s.action, s.eventAt]),
+        [["s1", "set-afk", "off", offPresence?.lastHumanActivityAt]],
       );
     } finally {
       if (prevAfkFile === undefined) delete process.env.PI_AFK_FILE;

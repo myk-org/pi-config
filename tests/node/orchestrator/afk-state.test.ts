@@ -8,6 +8,7 @@ import { join } from "node:path";
 import { afterEach, beforeEach, describe, it } from "node:test";
 import {
   activateAfk,
+  deactivateAfk,
   getAfkState,
   isAfkActive,
   registerAfkState,
@@ -207,5 +208,39 @@ describe("renderAfkBadge theme receiver (#1552)", () => {
     assert.equal(getAfkState(ctxA).afkActivatedAt, first.afkActivatedAt);
     const beforeStartB = await fireB("before_agent_start", { prompt: "continue" }, ctxB);
     assert.notEqual(beforeStartB?.message?.customType, "afk-return-revocation");
+  });
+
+  it("ignores delayed pidash:set-afk off after a newer global AFK episode started (#1826)", async () => {
+    const { pi, fire } = makeFakePi();
+    registerAfkState(pi);
+    const { ctx } = makeCtx(new StrictTheme(), "sess-1826-stale-off");
+    await fire("session_start", { reason: "startup" }, ctx);
+
+    // A newer global AFK episode is active at T2.
+    const newer = activateAfk(pi, ctx, "manual", undefined, { scope: "global" });
+    const staleOffAt = (newer.afkActivatedAt ?? Date.now()) - 500;
+
+    // Delayed off command from earlier T1 arrives — must NOT clear the newer T2 episode.
+    pi.events.emit("pidash:set-afk", { action: "off", eventAt: staleOffAt });
+    const after = getAfkState(ctx);
+    assert.equal(after.afkActive, true);
+    assert.equal(after.afkScope, "global");
+    assert.equal(after.afkActivatedAt, newer.afkActivatedAt);
+  });
+
+  it("ignores delayed pidash:set-afk on after global AFK was already cleared (#1826)", async () => {
+    const { pi, fire } = makeFakePi();
+    registerAfkState(pi);
+    const { ctx } = makeCtx(new StrictTheme(), "sess-1826-stale-on");
+    await fire("session_start", { reason: "startup" }, ctx);
+
+    // Global AFK was enabled at T1, then cleared before the delayed WS notification arrived.
+    const earlier = activateAfk(pi, ctx, "manual", undefined, { scope: "global" });
+    deactivateAfk(pi, ctx, "user_input", { clearGlobal: true });
+    assert.equal(getAfkState(ctx).afkActive, false);
+
+    // Delayed on notification from T1 arrives — must NOT restore AFK.
+    pi.events.emit("pidash:set-afk", { action: "on", eventAt: earlier.afkActivatedAt });
+    assert.equal(getAfkState(ctx).afkActive, false);
   });
 });

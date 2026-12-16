@@ -1443,11 +1443,24 @@ export function registerAfkState(pi: ExtensionAPI): void {
   pi.events?.on?.("pidash:set-afk", (data: any) => {
     if (!reg.ctx || !isLiveExtensionCtx(reg.ctx)) return;
     const action = data?.action;
+    const eventAt = typeof data?.eventAt === "number" && Number.isFinite(data.eventAt) ? data.eventAt : undefined;
     if (action === "on") {
-      // If Discord/another process already wrote global `away: true`, reconcile against
-      // that exact episode rather than writing a second `activatedAt` (which would cause
-      // sibling sessions to interpret the timestamp change as an ended episode).
       const currentGlobal = readFreshGlobalPresence();
+      if (eventAt !== undefined) {
+        // Authoritative global presence was already written by the caller (e.g. Discord).
+        // Never overwrite `~/.pi/afk.json` — only adopt this exact episode if it has not been
+        // superseded by a newer toggle, otherwise reconcile to whatever is now current.
+        if (currentGlobal?.away === true && currentGlobal.activatedAt === eventAt) {
+          const key = resolveBridgeSessionKey(reg.ctx);
+          const existing = getExistingAfkMap()?.get(key);
+          if (existing?.local && existing.local.activatedAt <= eventAt) {
+            existing.local = undefined;
+            pruneSessionEntryIfEmpty(key);
+          }
+        }
+        syncRegisteredSessionsWithGlobal();
+        return;
+      }
       if (currentGlobal?.away === true) {
         const key = resolveBridgeSessionKey(reg.ctx);
         const existing = getExistingAfkMap()?.get(key);
@@ -1462,6 +1475,21 @@ export function registerAfkState(pi: ExtensionAPI): void {
       return;
     }
     if (action === "off") {
+      if (eventAt !== undefined) {
+        // Authoritative global clear was already written by the caller (e.g. Discord).
+        // Never clear a newer global AFK episode (or newer local AFK) if this message arrived late.
+        const currentGlobal = readFreshGlobalPresence();
+        const supersededByNewerGlobal = currentGlobal?.away === true && (currentGlobal.activatedAt ?? 0) >= eventAt;
+        if (!supersededByNewerGlobal) {
+          const key = resolveBridgeSessionKey(reg.ctx);
+          const existing = getExistingAfkMap()?.get(key);
+          if (existing?.local && existing.local.activatedAt <= eventAt) {
+            deactivateAfk(pi, reg.ctx, "discord_afk_off", { clearGlobal: false });
+          }
+        }
+        syncRegisteredSessionsWithGlobal();
+        return;
+      }
       const changed = deactivateAfk(pi, reg.ctx, "discord_afk_off", { clearGlobal: true });
       if (!changed) {
         syncRegisteredSessionsWithGlobal();
