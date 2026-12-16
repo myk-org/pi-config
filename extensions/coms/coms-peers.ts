@@ -878,6 +878,7 @@ export interface PendingPeerWaitRequest {
   project?: string | null;
   cwd?: string | null;
   model?: string | null;
+  sessionId?: string | null;
 }
 
 export interface PendingPeerWaitEntry extends PendingPeerWaitMetadata {
@@ -926,6 +927,7 @@ export function formatPeerSlotAvailableMessage(args: {
 
 export interface PeerSlotWaitlistOptions {
   getPeersDir: () => string;
+  getSessionId?: () => string | null;
   checkCapacity: () => PeerSlotCapacitySnapshot;
   onSlotAvailable: (event: PeerSlotAvailableEvent) => void;
   onWaitlistChanged?: (waiting: boolean) => void;
@@ -1014,13 +1016,16 @@ export function createPeerSlotWaitlist(options: PeerSlotWaitlistOptions): PeerSl
   let disposed = false;
   let checking = false;
   let watcher: fs.FSWatcher | null = null;
+  let watchedPeersDir: string | null = null;
   let debounceTimer: ReturnType<typeof setTimeout> | null = null;
   let pollTimer: ReturnType<typeof setInterval> | null = null;
   let waiterFilePath: string | null = null;
   let waiterCreatedAt: string | null = null;
+  let waiterSessionId: string | null = null;
 
   const removeWaiterMarker = (): void => {
     waiterCreatedAt = null;
+    waiterSessionId = null;
     if (!waiterFilePath) return;
     const target = waiterFilePath;
     waiterFilePath = null;
@@ -1032,7 +1037,12 @@ export function createPeerSlotWaitlist(options: PeerSlotWaitlistOptions): PeerSl
   };
 
   const writeWaiterMarker = (peersDir: string, pruneStale: boolean): void => {
-    const filePath = waiterFilePath ?? path.join(peersDir, `.waiter-${waiterToken}.waiter`);
+    const expectedPath = path.join(peersDir, `.waiter-${waiterToken}.waiter`);
+    if (waiterFilePath && waiterFilePath !== expectedPath) {
+      try { fs.unlinkSync(waiterFilePath); } catch { /* ignore */ }
+      waiterFilePath = null;
+    }
+    const filePath = waiterFilePath ?? expectedPath;
     const tmpPath = path.join(peersDir, `.waiter-${waiterToken}.${process.pid}.${randomUUID().slice(0, 8)}.tmp`);
     try {
       fs.mkdirSync(peersDir, { recursive: true, mode: 0o700 });
@@ -1042,9 +1052,12 @@ export function createPeerSlotWaitlist(options: PeerSlotWaitlistOptions): PeerSl
       if (!waiterCreatedAt) {
         waiterCreatedAt = new Date(nowFn()).toISOString();
       }
+      const sessionId = waiterSessionId ?? sanitizePeerText((options.getSessionId?.() ?? "").trim(), 128);
+      if (sessionId) waiterSessionId = sessionId;
       const payload = JSON.stringify({
         token: waiterToken,
         ownerPid: process.pid,
+        ...(waiterSessionId ? { sessionId: waiterSessionId } : {}),
         createdAt: waiterCreatedAt,
         pending: [...pendingEntries.values()].map(toPublicPendingMetadata),
       });
@@ -1076,6 +1089,7 @@ export function createPeerSlotWaitlist(options: PeerSlotWaitlistOptions): PeerSl
         /* ignore */
       }
       watcher = null;
+      watchedPeersDir = null;
     }
   };
 
@@ -1128,6 +1142,11 @@ export function createPeerSlotWaitlist(options: PeerSlotWaitlistOptions): PeerSl
   };
 
   const startHandles = (peersDir: string): void => {
+    if (watcher && watchedPeersDir !== peersDir) {
+      try { watcher.close(); } catch { /* ignore */ }
+      watcher = null;
+      watchedPeersDir = null;
+    }
     if (!watcher) {
       try {
         fs.mkdirSync(peersDir, { recursive: true, mode: 0o700 });
@@ -1144,10 +1163,12 @@ export function createPeerSlotWaitlist(options: PeerSlotWaitlistOptions): PeerSl
           if (watcher === w) {
             try { w.close(); } catch { /* ignore */ }
             watcher = null;
+            watchedPeersDir = null;
           }
         });
         w.unref?.();
         watcher = w;
+        watchedPeersDir = peersDir;
       } catch (err: unknown) {
         logger.warn("coms_peer_slot_waitlist_watch_failed", {
           peersDir,
@@ -1222,21 +1243,33 @@ export function createPeerSlotWaitlist(options: PeerSlotWaitlistOptions): PeerSl
   const tagWaiting = (request?: string | PendingPeerWaitRequest | null): boolean => {
     if (disposed) return false;
     const { key, entry } = normalizePendingRequest(request, nowFn());
-    if (pendingEntries.has(key)) {
-      pendingEntries.set(key, entry);
-    } else if (pendingEntries.size < maxPendingNames) {
-      pendingEntries.set(key, entry);
+    const explicitSessionId =
+      typeof request === "object" && request !== null && typeof request.sessionId === "string"
+        ? sanitizePeerText(request.sessionId.trim(), 128)
+        : "";
+    if (explicitSessionId) {
+      waiterSessionId = explicitSessionId;
     }
+    if (pendingEntries.has(key)) {
+      pendingEntries.delete(key);
+    } else if (pendingEntries.size >= maxPendingNames) {
+      const oldestKey = pendingEntries.keys().next().value;
+      if (oldestKey !== undefined) {
+        pendingEntries.delete(oldestKey);
+      }
+    }
+    pendingEntries.set(key, entry);
     const wasWaiting = waiting;
     waiting = true;
     const peersDir = options.getPeersDir();
     writeWaiterMarker(peersDir, !wasWaiting);
+    startHandles(peersDir);
     if (!wasWaiting) {
-      startHandles(peersDir);
       logger.info("coms_peer_slot_waitlist_tagged", {
         requestedName: entry.name,
         project: entry.project ?? null,
         model: entry.model ?? null,
+        sessionId: waiterSessionId ?? null,
         pendingCount: pendingEntries.size,
       });
       try {
@@ -1253,6 +1286,7 @@ export function createPeerSlotWaitlist(options: PeerSlotWaitlistOptions): PeerSl
         requestedName: entry.name,
         project: entry.project ?? null,
         model: entry.model ?? null,
+        sessionId: waiterSessionId ?? null,
         pendingCount: pendingEntries.size,
       });
     }

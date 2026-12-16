@@ -104,6 +104,7 @@ describe("COMS peer spawn no-self-cap & automatic slot waitlist (#1832)", () => 
   let prevSub: string | undefined;
   let prevMaxEnv: string | undefined;
   let prevSandboxEnv: string | undefined;
+  let prevComsDirEnv: string | undefined;
   let comsDir: string;
   let globalDir: string;
   let repoDir: string;
@@ -113,10 +114,12 @@ describe("COMS peer spawn no-self-cap & automatic slot waitlist (#1832)", () => 
     prevSub = process.env.PI_SUBAGENT_CHILD;
     prevMaxEnv = process.env.PI_COMS_MAX_CONCURRENT_PEERS;
     prevSandboxEnv = process.env.PI_COMS_PEER_SANDBOX;
+    prevComsDirEnv = process.env.PI_COMS_DIR;
     delete process.env.PI_COMS_SUPERVISED_PEER;
     delete process.env.PI_SUBAGENT_CHILD;
     delete process.env.PI_COMS_MAX_CONCURRENT_PEERS;
     delete process.env.PI_COMS_PEER_SANDBOX;
+    delete process.env.PI_COMS_DIR;
 
     comsDir = makeTempDir("coms-waitlist-");
     globalDir = makeTempDir("coms-waitlist-global-");
@@ -139,6 +142,8 @@ describe("COMS peer spawn no-self-cap & automatic slot waitlist (#1832)", () => 
     else process.env.PI_COMS_MAX_CONCURRENT_PEERS = prevMaxEnv;
     if (prevSandboxEnv === undefined) delete process.env.PI_COMS_PEER_SANDBOX;
     else process.env.PI_COMS_PEER_SANDBOX = prevSandboxEnv;
+    if (prevComsDirEnv === undefined) delete process.env.PI_COMS_DIR;
+    else process.env.PI_COMS_DIR = prevComsDirEnv;
 
     setGlobalSettingsPath(null);
     clearSettingsCache();
@@ -229,6 +234,7 @@ describe("COMS peer spawn no-self-cap & automatic slot waitlist (#1832)", () => 
         undefined,
         {
           cwd: repoDir,
+          sessionManager: { getSessionId: () => "sess-1832-abc" },
           modelRegistry: {
             getAll: () => [{ provider: "google", id: "gemini-2.5-pro" }],
           },
@@ -242,6 +248,7 @@ describe("COMS peer spawn no-self-cap & automatic slot waitlist (#1832)", () => 
       const waiters = readActiveSpawnWaiters(peersDir);
       assert.equal(waiters.length, 1);
       assert.equal(waiters[0].ownerPid, process.pid);
+      assert.equal(waiters[0].sessionId, "sess-1832-abc");
       assert.deepEqual(waiters[0].pending, [
         {
           name: "peer-2",
@@ -255,7 +262,7 @@ describe("COMS peer spawn no-self-cap & automatic slot waitlist (#1832)", () => 
     }
   });
 
-  it("deduplicates repeated capped spawns with bounded pending entries", () => {
+  it("evicts oldest pending entry so the latest blocked peer stays tracked when waitlist is full", () => {
     const peersDir = path.join(comsDir, "peers");
     const waitlist = createPeerSlotWaitlist({
       getPeersDir: () => peersDir,
@@ -273,7 +280,32 @@ describe("COMS peer spawn no-self-cap & automatic slot waitlist (#1832)", () => 
       waitlist.tagWaiting({ name: "peer-d", project: "demo" });
 
       assert.equal(waitlist.isWaiting(), true);
-      assert.deepEqual(waitlist.getPendingNames(), ["peer-a", "peer-b", "peer-c"]);
+      assert.deepEqual(waitlist.getPendingNames(), ["peer-b", "peer-c", "peer-d"]);
+      assert.equal(readActiveSpawnWaiters(peersDir).length, 1);
+      assert.deepEqual(
+        readActiveSpawnWaiters(peersDir)[0].pending.map((p) => p.name),
+        ["peer-b", "peer-c", "peer-d"],
+      );
+    } finally {
+      waitlist.dispose();
+    }
+  });
+
+  it("deduplicates repeated capped spawns for the same peer and refreshes its metadata", () => {
+    const peersDir = path.join(comsDir, "peers");
+    const waitlist = createPeerSlotWaitlist({
+      getPeersDir: () => peersDir,
+      checkCapacity: () => ({ available: false, activeCount: 1, maxPeers: 1 }),
+      onSlotAvailable: () => {},
+      debounceMs: 50,
+      pollIntervalMs: 5_000,
+      maxPendingNames: 3,
+    });
+    try {
+      waitlist.tagWaiting({ name: "peer-a", project: "demo" });
+      waitlist.tagWaiting({ name: "peer-a", project: "demo", model: "openai/gpt-5" });
+
+      assert.deepEqual(waitlist.getPendingNames(), ["peer-a"]);
       assert.equal(waitlist.getPendingRequests()[0]?.model, "openai/gpt-5");
       assert.equal(readActiveSpawnWaiters(peersDir).length, 1);
     } finally {
@@ -584,6 +616,48 @@ describe("COMS peer spawn no-self-cap & automatic slot waitlist (#1832)", () => 
       fs.writeFileSync(
         externalMarker,
         JSON.stringify({ token: "external", ownerPid: process.pid, createdAt: new Date().toISOString(), pending: [] }),
+      );
+
+      await waitFor(
+        () =>
+          fake.emittedEvents.filter((e) => e.name === "pidash:coms-peers" && (e.data as any).spawnWaiters === 1)
+            .length >= 1,
+        2_000,
+      );
+    } finally {
+      await fake.emitShutdown();
+    }
+  });
+
+  it("rebinds PiDash peersDir watcher when coms_dir changes while subscribed", async () => {
+    const comsDirA = makeTempDir("coms-dir-a-");
+    const comsDirB = makeTempDir("coms-dir-b-");
+    fs.mkdirSync(path.join(comsDirA, "peers"), { recursive: true });
+    fs.mkdirSync(path.join(comsDirB, "peers"), { recursive: true });
+
+    fs.writeFileSync(
+      path.join(globalDir, "pi-config-settings.json"),
+      JSON.stringify({ coms_dir: comsDirA, coms_peer_sandbox: "off", coms_max_concurrent_peers: 1 }),
+    );
+    clearSettingsCache();
+
+    const fake = makeFakePi();
+    registerComs(fake.pi, { registerSignalHandlers: false });
+    try {
+      fake.pi.events.emit("pidash:coms-peers-request", { scope: "all", requestId: "req-a" });
+
+      // Switch active coms_dir setting to comsDirB and notify settings-changed
+      fs.writeFileSync(
+        path.join(globalDir, "pi-config-settings.json"),
+        JSON.stringify({ coms_dir: comsDirB, coms_peer_sandbox: "off", coms_max_concurrent_peers: 1 }),
+      );
+      clearSettingsCache();
+      fake.pi.events.emit("orchestrator:settings-changed", { key: "coms_dir", cwd: repoDir });
+
+      // Writing a waiter marker in the NEW comsDirB must trigger a refreshed snapshot
+      fs.writeFileSync(
+        path.join(comsDirB, "peers", ".waiter-dir-b.waiter"),
+        JSON.stringify({ token: "dir-b", ownerPid: process.pid, createdAt: new Date().toISOString(), pending: [] }),
       );
 
       await waitFor(

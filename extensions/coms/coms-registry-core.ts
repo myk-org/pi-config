@@ -399,6 +399,7 @@ export interface PendingPeerWaitMetadata {
 export interface SpawnSlotWaiter {
   token: string;
   ownerPid: number;
+  sessionId?: string;
   createdAt: string;
   pending: PendingPeerWaitMetadata[];
   filePath?: string;
@@ -449,6 +450,7 @@ export function readActiveSpawnWaiters(
     }
     const token = typeof parsed?.token === "string" && parsed.token.trim() ? parsed.token.trim() : file;
     const ownerPid = typeof parsed?.ownerPid === "number" ? parsed.ownerPid : 0;
+    const sessionId = sanitizeWaiterField(parsed?.sessionId, 128);
     const createdAt = typeof parsed?.createdAt === "string" ? parsed.createdAt : "";
     const deadOwner = !Number.isInteger(ownerPid) || ownerPid <= 0 || !isOwnerAlive(ownerPid);
     if (deadOwner) {
@@ -476,7 +478,14 @@ export function readActiveSpawnWaiters(
       });
     }
     if (!byToken.has(token)) {
-      byToken.set(token, { token, ownerPid, createdAt, pending, filePath });
+      byToken.set(token, {
+        token,
+        ownerPid,
+        ...(sessionId ? { sessionId } : {}),
+        createdAt,
+        pending,
+        filePath,
+      });
     }
   }
   return [...byToken.values()];

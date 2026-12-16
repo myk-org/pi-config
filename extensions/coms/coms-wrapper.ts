@@ -550,6 +550,7 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
     let pidashInterested = false;
     let pidashPeersDebounceTimer: ReturnType<typeof setTimeout> | null = null;
     let pidashPeersDirWatcher: FSWatcher | null = null;
+    let pidashPeersDirWatchedPath: string | null = null;
     const PIDASH_PEERS_DEBOUNCE_MS = 600;
     /** In-flight peer revives keyed by `project::name`, tagged per launch token so an older exit never clears a newer claim. */
     const revivingPeers = new Map<string, { claimedAt: number; token: symbol }>();
@@ -800,8 +801,21 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
         };
     };
 
+    const resolveWaiterSessionId = (ctxOverride?: any): string | null => {
+        const useCtx = ctxOverride ?? liveCtx;
+        const raw =
+            useCtx?.sessionManager?.getSessionId?.() ||
+            activeSessionKey ||
+            options.sessionId ||
+            process.env.__PI_CONFIG_SESSION_ID ||
+            "";
+        const trimmed = typeof raw === "string" ? raw.trim() : "";
+        return trimmed || null;
+    };
+
     const peerSlotWaitlist = createPeerSlotWaitlist({
         getPeersDir: () => getRegistry().peersDir(),
+        getSessionId: () => resolveWaiterSessionId(),
         checkCapacity: checkPeerSlotCapacity,
         onSlotAvailable: ({ message }) => {
             try {
@@ -825,11 +839,16 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
         if (!pidashPeersDirWatcher) return;
         try { pidashPeersDirWatcher.close(); } catch { /* ignore */ }
         pidashPeersDirWatcher = null;
+        pidashPeersDirWatchedPath = null;
     };
 
     const ensurePidashPeersDirWatcher = (): void => {
-        if (!pidashInterested || pidashPeersDirWatcher) return;
+        if (!pidashInterested) return;
         const peersDir = getRegistry().peersDir();
+        if (pidashPeersDirWatcher && pidashPeersDirWatchedPath === peersDir) return;
+        if (pidashPeersDirWatcher) {
+            stopPidashPeersDirWatcher();
+        }
         try {
             mkdirSync(peersDir, { recursive: true, mode: 0o700 });
             const w = watch(peersDir, (_eventType, filename) => {
@@ -845,10 +864,12 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
                 if (pidashPeersDirWatcher === w) {
                     try { w.close(); } catch { /* ignore */ }
                     pidashPeersDirWatcher = null;
+                    pidashPeersDirWatchedPath = null;
                 }
             });
             w.unref?.();
             pidashPeersDirWatcher = w;
+            pidashPeersDirWatchedPath = peersDir;
         } catch (err: unknown) {
             log.warn("pidash_coms_peers_watch_failed", {
                 peersDir,
@@ -1752,6 +1773,7 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
         wakeOnJoin?: boolean;
         onSpawnFailure?: () => void;
         tagWaitlistOnCap?: boolean;
+        waitlistSessionId?: string | null;
     }): Promise<{ ok: true; pid: number | null; building?: boolean; message: string } | { ok: false; pid: null; message: string }> => {
         const here = path.dirname(fileURLToPath(import.meta.url));
         const supervisor = [
@@ -1846,6 +1868,7 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
                             project: resolvedProject,
                             cwd: resolvedCwd,
                             model: requestedModel,
+                            sessionId: params.waitlistSessionId ?? resolveWaiterSessionId(),
                         });
                         return {
                             ok: false,
@@ -2164,6 +2187,7 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
                         model: modelRes.model,
                         sandbox: params?.sandbox,
                         tagWaitlistOnCap: true,
+                        waitlistSessionId: resolveWaiterSessionId(useCtx),
                     });
                     return {
                         content: [{ type: "text" as const, text: res.message }],
@@ -2217,6 +2241,10 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
                 if (evt?.key === "coms_max_concurrent_peers") {
                     if (evt.cwd) waitlistCwd = evt.cwd;
                     peerSlotWaitlist.checkNow("settings_changed");
+                    schedulePidashComsSnapshot();
+                }
+                if (evt?.key === "coms_dir") {
+                    ensurePidashPeersDirWatcher();
                     schedulePidashComsSnapshot();
                 }
             });
