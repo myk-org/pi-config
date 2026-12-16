@@ -413,7 +413,11 @@ export function setupDiscordBot(opts: {
     channelId: string,
     text: string,
     components: any[] = [],
-    opts: { suppressNotifications?: boolean; mentionUsers?: ReadonlyArray<string> } = {},
+    opts: {
+      suppressNotifications?: boolean;
+      mentionUsers?: ReadonlyArray<string>;
+      onSent?: (sent: { id: string; content: string }) => void;
+    } = {},
   ): Promise<string | null> {
     try {
       const channel = await discord.channels.fetch(channelId);
@@ -433,7 +437,10 @@ export function setupDiscordBot(opts: {
         if (opts.suppressNotifications) payload.flags = MessageFlags.SuppressNotifications;
         if (i === chunks.length - 1 && components.length) payload.components = components;
         const sent = await (channel as any).send(payload);
-        lastId = sent?.id ?? lastId;
+        if (sent?.id) {
+          lastId = sent.id;
+          opts.onSent?.({ id: sent.id, content: chunks[i]! });
+        }
       }
       return lastId;
     } catch (error) {
@@ -522,6 +529,31 @@ export function setupDiscordBot(opts: {
     }
   }
 
+  async function deletePromptMessage(channelId: string, messageId: string): Promise<boolean> {
+    try {
+      const channel = await discord.channels.fetch(channelId);
+      if (!channel || !channel.isTextBased()) return false;
+      if (String(channel.guildId ?? "") !== config.guildId) return false;
+      const message = await (channel as any).messages.fetch(messageId);
+      if (typeof message?.delete !== "function") return false;
+      await message.delete();
+      log.debug("discord prompt mirror message deleted", { channelId, messageId });
+      return true;
+    } catch (error: any) {
+      // Discord 10008 (Unknown Message): already deleted, nothing left to disable.
+      if (error?.code === 10008 || error?.rawError?.code === 10008) {
+        log.debug("discord prompt mirror message already deleted", { channelId, messageId });
+        return true;
+      }
+      log.warn("discord prompt mirror delete failed; falling back to edit", {
+        channelId,
+        messageId,
+        error: String(error),
+      });
+      return false;
+    }
+  }
+
   const turnReactions = createTurnReactionTracker({
     addReaction: async (channelId, messageId, emoji) => {
       const channel: any = await discord.channels.fetch(channelId);
@@ -549,6 +581,7 @@ export function setupDiscordBot(opts: {
 
   const mirroredPrompts = createMirroredPromptTracker({
     disableMessage: editPromptMessage,
+    deleteMessage: deletePromptMessage,
     log,
   });
 
@@ -1193,6 +1226,7 @@ export function setupDiscordBot(opts: {
                 messageId: sentId,
                 body: embedBody,
                 usesEmbed: true,
+                deleteOnSettle: false,
                 projectName,
                 channelName: sessionMeta?.channelName ?? null,
                 sessionChannelId,
@@ -1211,16 +1245,31 @@ export function setupDiscordBot(opts: {
             mentionUserIds: askMentionUsers,
             body: "",
           }).trimEnd();
+          const askPrefixSent: Array<{ id: string; content: string }> = [];
+          const attachAskPrefixes = async (): Promise<void> => {
+            for (const ref of askPrefixSent) {
+              await mirroredPrompts.attachMessage(key, {
+                channelId: askChannelId,
+                messageId: ref.id,
+                body: ref.content,
+                deleteOnSettle: true,
+              });
+            }
+          };
           deliveries.push(
             (async () => {
               for (const chunk of prefixChunks) {
-                const chunkId = await sendText(askChannelId, chunk, [], { suppressNotifications: true });
+                const chunkId = await sendText(askChannelId, chunk, [], {
+                  suppressNotifications: true,
+                  onSent: (sent) => askPrefixSent.push(sent),
+                });
                 if (!chunkId) {
                   log.warn("aborting #ask-user prompt embed after failed prefix chunk", {
                     promptId: prompt.id,
                     sessionId: prompt.sessionId,
                     channelId: askChannelId,
                   });
+                  await attachAskPrefixes();
                   return false;
                 }
               }
@@ -1229,6 +1278,7 @@ export function setupDiscordBot(opts: {
                 components: controls,
                 mentionUsers: askMentionUsers,
               });
+              await attachAskPrefixes();
               if (!sentId) return false;
               await mirroredPrompts.attachMessage(key, {
                 channelId: askChannelId,
@@ -1236,6 +1286,7 @@ export function setupDiscordBot(opts: {
                 body: embedBody,
                 contentHeader: askHeader,
                 usesEmbed: true,
+                deleteOnSettle: true,
                 projectName,
                 channelName: sessionMeta?.channelName ?? null,
                 sessionChannelId,
@@ -2040,20 +2091,28 @@ export function setupDiscordBot(opts: {
         }
         const raw = interaction.isStringSelectMenu?.() ? String(Number(interaction.values?.[0]) + 1) : choice;
         if (guildPrompt) {
+          let ackPromise: Promise<void> | null = null;
           const answered = bridge.answer(
             guildRuntimeState,
             String(raw),
-            (content) => void acknowledge(interaction, content),
+            (content) => { ackPromise = acknowledge(interaction, content); },
             guildPrompt.sessionId,
           );
           if (answered) {
             const outcome = /^\/(cancel|dismiss)$/i.test(String(raw).trim()) ? "cancelled" : "answered";
             releaseGuildPromptOnlyTarget(guildPrompt.sessionId);
-            void mirroredPrompts.settle(`${guildPrompt.sessionId}:${guildPrompt.id}`, outcome, {
-              skipChannelId: channelIdStr,
-              skipMessageId: String(interaction.message?.id ?? ""),
-            });
+            await mirroredPrompts.settle(
+              `${guildPrompt.sessionId}:${guildPrompt.id}`,
+              outcome,
+              isAskChannelInteraction
+                ? { waitBeforeDelete: ackPromise }
+                : {
+                    skipChannelId: channelIdStr,
+                    skipMessageId: String(interaction.message?.id ?? ""),
+                  },
+            );
           }
+          if (ackPromise) await ackPromise;
         } else {
           resolvePrompt(prompt, String(raw), state, interaction);
         }
@@ -2166,12 +2225,23 @@ export function setupDiscordBot(opts: {
       }
       const value = interaction.fields.getTextInputValue("value");
       const targetState = guildOwned ? guildRuntimeState : state;
-      const answered = bridge.answerLiteral(targetState, value, (content) => void acknowledge(interaction, content), owned.sessionId);
+      let ackPromise: Promise<void> | null = null;
+      const answered = bridge.answerLiteral(
+        targetState,
+        value,
+        (content) => { ackPromise = acknowledge(interaction, content); },
+        owned.sessionId,
+      );
       if (guildOwned && answered) {
         modalPromptSessions.delete(modalKey);
         releaseGuildPromptOnlyTarget(guildOwned.sessionId);
-        void mirroredPrompts.settle(`${guildOwned.sessionId}:${guildOwned.id}`, "answered");
+        await mirroredPrompts.settle(
+          `${guildOwned.sessionId}:${guildOwned.id}`,
+          "answered",
+          { waitBeforeDelete: ackPromise },
+        );
       }
+      if (ackPromise) await ackPromise;
       return;
     }
 

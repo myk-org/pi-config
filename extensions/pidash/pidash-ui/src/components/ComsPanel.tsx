@@ -65,6 +65,7 @@ export function ComsPanel({ sendCmd, onMessage, notify, sessions = [], onWatch }
   const [self, setSelf] = useState<{ name?: string; purpose?: string; project?: string } | null>(null);
   const [activeSupervisedPeers, setActiveSupervisedPeers] = useState<number | null>(null);
   const [maxConcurrentPeers, setMaxConcurrentPeers] = useState<number | null>(null);
+  const [spawnWaiters, setSpawnWaiters] = useState<number>(0);
   const [buildStatus, setBuildStatus] = useState<{ state: string; targetTag?: string | null; logPath?: string } | null>(null);
   const [confirmKillKey, setConfirmKillKey] = useState<string | null>(null);
   const [killingKey, setKillingKey] = useState<string | null>(null);
@@ -126,6 +127,11 @@ export function ComsPanel({ sendCmd, onMessage, notify, sessions = [], onWatch }
         }
         if (typeof ev.maxConcurrentPeers === "number") {
           setMaxConcurrentPeers(ev.maxConcurrentPeers);
+        }
+        if (typeof ev.spawnWaiters === "number") {
+          setSpawnWaiters(ev.spawnWaiters);
+        } else if (typeof ev.waitingForSlot === "boolean") {
+          setSpawnWaiters(ev.waitingForSlot ? 1 : 0);
         }
       }
       if (ev.type === "podman-build-status") {
@@ -241,6 +247,15 @@ export function ComsPanel({ sendCmd, onMessage, notify, sessions = [], onWatch }
               )}
             >
               cap {activeSupervisedPeers}/{maxConcurrentPeers}
+            </span>
+          )}
+          {spawnWaiters > 0 && (
+            <span
+              data-testid="coms-panel-spawn-waiters"
+              title={`${spawnWaiters} session${spawnWaiters === 1 ? "" : "s"} waiting for a peer slot to open`}
+              className="px-1.5 py-0.2 rounded border border-amber-500/40 bg-amber-500/15 text-[10px] font-normal text-amber-600 dark:text-amber-400 shrink-0"
+            >
+              {spawnWaiters} waiting
             </span>
           )}
         </div>
