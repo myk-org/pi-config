@@ -171,8 +171,11 @@ export function buildDaemonQrTooltip(opts: DaemonQrTooltipOptions): TooltipConte
   const maxBoxWidth = 78;
   const effectiveBoxWidth = termCols !== undefined ? Math.max(6, Math.min(maxBoxWidth, Math.max(6, termCols - 2))) : maxBoxWidth;
   const maxInnerWidth = Math.max(1, effectiveBoxWidth - 4);
-  // Vertical chrome when QR renders is only top + bottom border (2 rows; no spacer, URL, or footerHint).
-  const maxBodyRows = termRows !== undefined ? Math.max(1, termRows - 2) : Number.POSITIVE_INFINITY;
+  // Match TuiTooltipController.show vertical budget (2 border + 1 pinned footer + 1 margin = 4 rows)
+  // so neither unpinned hover nor click-pin ever truncates a scannable QR matrix.
+  const maxBodyRows = termRows !== undefined ? Math.max(1, termRows - 4) : Number.POSITIVE_INFINITY;
+  // Inline PNG cell footprint is fixed at 12×6 regardless of quietZone; keep 2-module white pixel
+  // padding for reliable phone scanning against dark terminal themes (Unicode fallback uses quietZone: 1).
   const qrPng = renderQrPng(resolved.url, { quietZone: 2, moduleSize: 6 });
   const qrImage = qrPng
     ? { ...qrPng, maxWidthCells: QR_IMAGE_MAX_WIDTH_CELLS, maxHeightCells: QR_IMAGE_MAX_HEIGHT_CELLS }
@@ -184,7 +187,7 @@ export function buildDaemonQrTooltip(opts: DaemonQrTooltipOptions): TooltipConte
     imageProto !== null &&
     qrImage !== undefined &&
     QR_IMAGE_MAX_WIDTH_CELLS + 4 <= effectiveBoxWidth &&
-    QR_IMAGE_MAX_HEIGHT_CELLS + 2 <= maxBodyRows;
+    QR_IMAGE_MAX_HEIGHT_CELLS <= maxBodyRows;
   const unicodeFits =
     qrLinesFull !== null &&
     qrLinesFull.length <= maxBodyRows &&
@@ -216,13 +219,17 @@ export function buildDaemonQrTooltip(opts: DaemonQrTooltipOptions): TooltipConte
   } else {
     const lines: string[] = [];
     if (qrOmittedForSize) {
-      lines.push(fg("dim", "Terminal too small for full scannable QR code — enlarge terminal or open URL:"));
+      lines.push(fg("dim", "Terminal too small for QR:"));
     }
     lines.push(fg("accent", resolved.url));
+    const fallbackWidth = Math.max(
+      visibleWidth(title) + 6,
+      ...lines.map((line) => visibleWidth(line) + 4),
+    );
     content = {
       title,
       lines,
-      maxWidth: maxBoxWidth,
+      maxWidth: Math.min(maxBoxWidth, fallbackWidth),
       maxLines: Math.max(6, lines.length),
     };
   }

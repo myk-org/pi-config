@@ -696,7 +696,49 @@ describe("footer QR code tooltips on pidash, pidiff, and status slots", () => {
         termCols: 14,
       });
       assert.equal(tinyTip.image, undefined);
-      assert.ok(tinyTip.lines.join("\n").includes("Terminal too small"));
+      assert.ok(tinyTip.lines.join("\n").includes("Terminal too small for QR:"));
+      assert.ok(tinyTip.maxWidth! < 78, `expected tight fallback maxWidth < 78, got ${tinyTip.maxWidth}`);
+    } finally {
+      setCapabilities(savedCaps);
+    }
+  });
+
+  it("falls back to URL notice when text-only terminal height is within 3 rows of Unicode QR height", () => {
+    const savedCaps = getCapabilities();
+    setCapabilities({ images: null, trueColor: true, hyperlinks: false });
+    try {
+      const url = "http://192.168.10.20:19190";
+      const fakeIfaces = {
+        eth0: [{ address: "192.168.10.20", netmask: "255.255.255.0", family: "IPv4" as const, mac: "aa:bb:cc:dd:ee:ff", internal: false, cidr: "192.168.10.20/24" }],
+      };
+      const expectedQr = renderQrUnicodeLines(url, { quietZone: 1, ansi: true })!;
+      // Controller reserves up to 4 rows (top/bottom border + pinned footer + margin); +3 must fall back
+      const tightTip = buildDaemonQrTooltip({
+        service: "pi-dash",
+        settingKey: "pidash_bind",
+        port: 19190,
+        bind: "0.0.0.0",
+        interfaces: fakeIfaces,
+        termRows: expectedQr.length + 3,
+        termCols: 120,
+      });
+      const tightJoined = tightTip.lines.join("\n");
+      assert.ok(!tightJoined.includes("\x1b[30;47m"), "must not emit a QR matrix that click-pin would truncate");
+      assert.ok(tightJoined.includes("Terminal too small for QR:"));
+      assert.ok(tightJoined.includes(url));
+      assert.ok(tightTip.maxWidth! < 78, `expected tight fallback maxWidth < 78, got ${tightTip.maxWidth}`);
+
+      // Exactly qrLines.length + 4 rows fits safely in both unpinned and click-pinned views
+      const exactFitTip = buildDaemonQrTooltip({
+        service: "pi-dash",
+        settingKey: "pidash_bind",
+        port: 19190,
+        bind: "0.0.0.0",
+        interfaces: fakeIfaces,
+        termRows: expectedQr.length + 4,
+        termCols: 120,
+      });
+      assert.deepEqual(exactFitTip.lines, expectedQr);
     } finally {
       setCapabilities(savedCaps);
     }
