@@ -26,6 +26,7 @@ function makeFakePi() {
   const tools = new Map<string, any>();
   const handlers = new Map<string, Array<(...args: any[]) => any>>();
   const busListeners = new Map<string, Array<(data: unknown) => void>>();
+  const emittedEvents: Array<{ name: string; data: unknown }> = [];
   const sentUserMessages: Array<{ content: string; options?: any }> = [];
 
   const pi: any = {
@@ -50,6 +51,7 @@ function makeFakePi() {
         };
       },
       emit(name: string, data: unknown) {
+        emittedEvents.push({ name, data });
         for (const fn of [...(busListeners.get(name) ?? [])]) fn(data);
       },
     },
@@ -63,13 +65,19 @@ function makeFakePi() {
     appendEntry: () => {},
   };
 
+  const emitSessionStart = async (reason = "new", cwd = process.cwd()) => {
+    for (const fn of handlers.get("session_start") ?? []) {
+      await fn({ reason }, { cwd, mode: "rpc", hasUI: false });
+    }
+  };
+
   const emitShutdown = async () => {
     for (const fn of handlers.get("session_shutdown") ?? []) {
       await fn({ reason: "test" }, {});
     }
   };
 
-  return { pi, tools, sentUserMessages, emitShutdown };
+  return { pi, tools, sentUserMessages, emittedEvents, emitSessionStart, emitShutdown };
 }
 
 function writeActiveSlot(peersDir: string, name: string, project = "demo", token = `tok-${name}`): string {
@@ -139,7 +147,7 @@ describe("COMS peer spawn no-self-cap & automatic slot waitlist (#1832)", () => 
     }
   });
 
-  it("omits hardcoded default 5 and instructs direct spawning + automatic slot notification in tool description and rules", async () => {
+  it("instructs direct spawning without default 5 in coms_peer_spawn tool description", async () => {
     const fake = makeFakePi();
     registerComs(fake.pi, { comsDir, registerSignalHandlers: false });
     try {
@@ -152,23 +160,25 @@ describe("COMS peer spawn no-self-cap & automatic slot waitlist (#1832)", () => 
       assert.match(desc, /coms_max_concurrent_peers/);
       assert.match(desc, /tags this session as waiting/i);
       assert.match(desc, /automatically notifies you when a peer slot opens/i);
-
-      const rulesPath = path.resolve(import.meta.dirname, "../../../rules/56-coms-reference.md");
-      const rulesContent = fs.readFileSync(rulesPath, "utf8");
-      const spawnRow = rulesContent.split("\n").find((line) => line.startsWith("| Spawn a peer |"));
-      assert.ok(spawnRow, "expected Spawn a peer row in rules/56-coms-reference.md");
-      assert.doesNotMatch(spawnRow, /default\s+`?5`?/i);
-      assert.match(spawnRow, /never pre-check or self-cap/i);
-      assert.match(spawnRow, /call `coms_peer_spawn` directly/i);
-      assert.match(spawnRow, /coms_max_concurrent_peers/);
-      assert.match(spawnRow, /tags this session as waiting/i);
-      assert.match(spawnRow, /automatically notifies this session when a slot frees up/i);
     } finally {
       await fake.emitShutdown();
     }
   });
 
-  it("returns error + waiting notice and writes sanitized waiter marker when coms_peer_spawn hits the cap", async () => {
+  it("instructs direct spawning without default 5 in rules/56-coms-reference.md", () => {
+    const rulesPath = path.resolve(import.meta.dirname, "../../../rules/56-coms-reference.md");
+    const rulesContent = fs.readFileSync(rulesPath, "utf8");
+    const spawnRow = rulesContent.split("\n").find((line) => line.startsWith("| Spawn a peer |"));
+    assert.ok(spawnRow, "expected Spawn a peer row in rules/56-coms-reference.md");
+    assert.doesNotMatch(spawnRow, /default\s+`?5`?/i);
+    assert.match(spawnRow, /never pre-check or self-cap/i);
+    assert.match(spawnRow, /call `coms_peer_spawn` directly/i);
+    assert.match(spawnRow, /coms_max_concurrent_peers/);
+    assert.match(spawnRow, /tags this session as waiting/i);
+    assert.match(spawnRow, /automatically notifies this session when a slot frees up/i);
+  });
+
+  it("returns cap error with waitlist notice when coms_peer_spawn hits the cap", async () => {
     const peersDir = path.join(comsDir, "peers");
     writeActiveSlot(peersDir, "peer-1");
 
@@ -190,18 +200,62 @@ describe("COMS peer spawn no-self-cap & automatic slot waitlist (#1832)", () => 
       const text: string = res.content[0]?.text ?? "";
       assert.match(text, /1\/1 active: peer-1/);
       assert.ok(text.includes(PEER_SLOT_WAITLIST_ERROR_SUFFIX), `missing waitlist suffix in: ${text}`);
-
-      const waiters = readActiveSpawnWaiters(peersDir);
-      assert.equal(waiters.length, 1);
-      assert.equal(waiters[0].ownerPid, process.pid);
-      const rawMarker = fs.readFileSync(waiters[0].filePath!, "utf8");
-      assert.doesNotMatch(rawMarker, /peer-2/);
     } finally {
       await fake.emitShutdown();
     }
   });
 
-  it("deduplicates repeated capped spawns with bounded pending names and keeps a single waiter marker", () => {
+  it("persists sanitized project, cwd, and model metadata in atomic waiter markers", async () => {
+    const peersDir = path.join(comsDir, "peers");
+    writeActiveSlot(peersDir, "peer-1");
+
+    const fake = makeFakePi();
+    registerComs(fake.pi, {
+      comsDir,
+      registerSignalHandlers: false,
+      slotWaitlistDebounceMs: 25,
+      slotWaitlistPollMs: 5_000,
+    });
+    try {
+      const res = await fake.tools.get("coms_peer_spawn").execute(
+        "tc-1",
+        {
+          cname: "peer-2",
+          project: "demo",
+          cwd: repoDir,
+          model: "google/gemini-2.5-pro",
+        },
+        undefined,
+        undefined,
+        {
+          cwd: repoDir,
+          modelRegistry: {
+            getAll: () => [{ provider: "google", id: "gemini-2.5-pro" }],
+          },
+        },
+      );
+      assert.equal(res.isError, true);
+
+      const files = fs.readdirSync(peersDir);
+      assert.equal(files.some((f) => f.endsWith(".tmp")), false, "no leftover atomic temp files");
+
+      const waiters = readActiveSpawnWaiters(peersDir);
+      assert.equal(waiters.length, 1);
+      assert.equal(waiters[0].ownerPid, process.pid);
+      assert.deepEqual(waiters[0].pending, [
+        {
+          name: "peer-2",
+          project: "demo",
+          cwd: repoDir,
+          model: "google/gemini-2.5-pro",
+        },
+      ]);
+    } finally {
+      await fake.emitShutdown();
+    }
+  });
+
+  it("deduplicates repeated capped spawns with bounded pending entries", () => {
     const peersDir = path.join(comsDir, "peers");
     const waitlist = createPeerSlotWaitlist({
       getPeersDir: () => peersDir,
@@ -212,21 +266,22 @@ describe("COMS peer spawn no-self-cap & automatic slot waitlist (#1832)", () => 
       maxPendingNames: 3,
     });
     try {
-      waitlist.tagWaiting("peer-a");
-      waitlist.tagWaiting("peer-a");
-      waitlist.tagWaiting("peer-b");
-      waitlist.tagWaiting("peer-c");
-      waitlist.tagWaiting("peer-d"); // exceeds maxPendingNames=3
+      waitlist.tagWaiting({ name: "peer-a", project: "demo" });
+      waitlist.tagWaiting({ name: "peer-a", project: "demo", model: "openai/gpt-5" });
+      waitlist.tagWaiting({ name: "peer-b", project: "demo" });
+      waitlist.tagWaiting({ name: "peer-c", project: "demo" });
+      waitlist.tagWaiting({ name: "peer-d", project: "demo" });
 
       assert.equal(waitlist.isWaiting(), true);
       assert.deepEqual(waitlist.getPendingNames(), ["peer-a", "peer-b", "peer-c"]);
+      assert.equal(waitlist.getPendingRequests()[0]?.model, "openai/gpt-5");
       assert.equal(readActiveSpawnWaiters(peersDir).length, 1);
     } finally {
       waitlist.dispose();
     }
   });
 
-  it("delivers one followUp notification when a slot frees via peersDir change and stops all handles", async () => {
+  it("delivers one followUp notification when a slot frees via peersDir change", async () => {
     const peersDir = path.join(comsDir, "peers");
     const slotPath = writeActiveSlot(peersDir, "peer-1");
 
@@ -245,20 +300,18 @@ describe("COMS peer spawn no-self-cap & automatic slot waitlist (#1832)", () => 
       });
       assert.equal(capped.isError, true);
       assert.equal(fake.sentUserMessages.length, 0);
-      assert.equal(readActiveSpawnWaiters(peersDir).length, 1);
 
-      // Simulate another Pi session releasing its peer slot in peersDir
       fs.unlinkSync(slotPath);
       await waitFor(() => fake.sentUserMessages.length === 1);
 
       assert.equal(fake.sentUserMessages[0].options?.deliverAs, "followUp");
       assert.equal(
         fake.sentUserMessages[0].content,
-        "[COMS] Peer slot available (0/1 active) — you can now spawn peer(s): peer-2 via coms_peer_spawn.",
+        `[COMS] Peer slot available (0/1 active) — you can now spawn peer(s): peer-2 (project: demo, cwd: ${repoDir}) via coms_peer_spawn.`,
       );
       assert.equal(readActiveSpawnWaiters(peersDir).length, 0);
 
-      // Subsequent peersDir churn must NOT emit duplicate notifications
+      // Subsequent peersDir churn must not emit duplicate notifications
       const churnSlot = writeActiveSlot(peersDir, "peer-3");
       fs.unlinkSync(churnSlot);
       await new Promise((r) => setTimeout(r, 80));
@@ -268,7 +321,7 @@ describe("COMS peer spawn no-self-cap & automatic slot waitlist (#1832)", () => 
     }
   });
 
-  it("delivers followUp notification immediately when coms_max_concurrent_peers is raised via settings change", async () => {
+  it("delivers followUp notification immediately when coms_max_concurrent_peers is raised", async () => {
     const peersDir = path.join(comsDir, "peers");
     writeActiveSlot(peersDir, "peer-1");
 
@@ -287,7 +340,6 @@ describe("COMS peer spawn no-self-cap & automatic slot waitlist (#1832)", () => 
       });
       assert.equal(capped.isError, true);
 
-      // Raise setting to 0 (unlimited) and emit orchestrator:settings-changed
       fs.writeFileSync(
         path.join(globalDir, "pi-config-settings.json"),
         JSON.stringify({ coms_peer_sandbox: "off", coms_max_concurrent_peers: 0 }),
@@ -297,17 +349,57 @@ describe("COMS peer spawn no-self-cap & automatic slot waitlist (#1832)", () => 
 
       assert.equal(fake.sentUserMessages.length, 1);
       assert.equal(fake.sentUserMessages[0].options?.deliverAs, "followUp");
-      assert.equal(
-        fake.sentUserMessages[0].content,
-        "[COMS] Peer slot available (1/unlimited active) — you can now spawn peer(s): peer-2 via coms_peer_spawn.",
-      );
+      assert.match(fake.sentUserMessages[0].content, /1\/unlimited active/);
+      assert.match(fake.sentUserMessages[0].content, /peer-2/);
       assert.equal(readActiveSpawnWaiters(peersDir).length, 0);
     } finally {
       await fake.emitShutdown();
     }
   });
 
-  it("clears pending peer from waitlist when manual coms_peer_spawn succeeds before notification fires", async () => {
+  it("continues notifying on capped spawns in a new session after session_shutdown", async () => {
+    const peersDir = path.join(comsDir, "peers");
+    const slotPath = writeActiveSlot(peersDir, "peer-1");
+
+    const fake = makeFakePi();
+    registerComs(fake.pi, {
+      comsDir,
+      registerSignalHandlers: false,
+      slotWaitlistDebounceMs: 25,
+      slotWaitlistPollMs: 5_000,
+    });
+
+    const first = await fake.tools.get("coms_peer_spawn").execute("tc-1", {
+      cname: "old-peer",
+      project: "demo",
+      cwd: repoDir,
+    });
+    assert.equal(first.isError, true);
+    assert.equal(readActiveSpawnWaiters(peersDir).length, 1);
+
+    // Simulate /new: shutdown old session, then start a new session in the same extension instance
+    await fake.emitShutdown();
+    assert.equal(readActiveSpawnWaiters(peersDir).length, 0);
+    await fake.emitSessionStart("new", repoDir);
+
+    const second = await fake.tools.get("coms_peer_spawn").execute("tc-2", {
+      cname: "new-peer",
+      project: "demo",
+      cwd: repoDir,
+    });
+    assert.equal(second.isError, true);
+    assert.ok(second.content[0]?.text.includes(PEER_SLOT_WAITLIST_ERROR_SUFFIX));
+    assert.equal(readActiveSpawnWaiters(peersDir).length, 1);
+
+    fs.unlinkSync(slotPath);
+    await waitFor(() => fake.sentUserMessages.length === 1);
+    assert.match(fake.sentUserMessages[0].content, /new-peer/);
+    assert.doesNotMatch(fake.sentUserMessages[0].content, /old-peer/);
+
+    await fake.emitShutdown();
+  });
+
+  it("clears pending peer from waitlist when manual coms_peer_spawn succeeds", async () => {
     const peersDir = path.join(comsDir, "peers");
     const slotPath = writeActiveSlot(peersDir, "peer-1");
 
@@ -327,7 +419,6 @@ describe("COMS peer spawn no-self-cap & automatic slot waitlist (#1832)", () => 
       });
       assert.equal(capped.isError, true);
 
-      // Slot opens and caller manually retries peer-2 before debounce fires
       fs.unlinkSync(slotPath);
       const ok = await fake.tools.get("coms_peer_spawn").execute("tc-2", {
         cname: "peer-2",
@@ -344,7 +435,54 @@ describe("COMS peer spawn no-self-cap & automatic slot waitlist (#1832)", () => 
     }
   });
 
-  it("stops watcher and timers cleanly when waitlist empties and on session_shutdown with zero leaked handles", async () => {
+  it("re-tags waitlist if a retried spawn child emits startup error while cap is full", async () => {
+    const peersDir = path.join(comsDir, "peers");
+    const slotPath = writeActiveSlot(peersDir, "peer-1");
+    let spawnedChild: EventEmitter | null = null;
+
+    const fake = makeFakePi();
+    registerComs(fake.pi, {
+      comsDir,
+      registerSignalHandlers: false,
+      slotWaitlistDebounceMs: 25,
+      slotWaitlistPollMs: 5_000,
+      spawnProcess: (() => {
+        spawnedChild = Object.assign(new EventEmitter(), { pid: 4242, unref: () => {} });
+        return spawnedChild;
+      }) as any,
+    });
+    try {
+      const capped = await fake.tools.get("coms_peer_spawn").execute("tc-1", {
+        cname: "peer-2",
+        project: "demo",
+        cwd: repoDir,
+      });
+      assert.equal(capped.isError, true);
+
+      // Slot opens, retry launches, another session fills the slot before child emits startup error
+      fs.unlinkSync(slotPath);
+      const retry = await fake.tools.get("coms_peer_spawn").execute("tc-2", {
+        cname: "peer-2",
+        project: "demo",
+        cwd: repoDir,
+      });
+      assert.equal(retry.details.ok, true);
+      assert.equal(readActiveSpawnWaiters(peersDir).length, 0);
+
+      const competitorSlot = writeActiveSlot(peersDir, "peer-competitor");
+      spawnedChild!.emit("error", new Error("spawn ENOENT"));
+      assert.equal(readActiveSpawnWaiters(peersDir).length, 1);
+
+      // Once competitor frees its slot, the re-tagged session gets notified
+      fs.unlinkSync(competitorSlot);
+      await waitFor(() => fake.sentUserMessages.length === 1);
+      assert.match(fake.sentUserMessages[0].content, /peer-2/);
+    } finally {
+      await fake.emitShutdown();
+    }
+  });
+
+  it("stops watcher and timers when waitlist empties after slot notification", () => {
     const peersDir = path.join(comsDir, "peers");
     let available = false;
     const events: string[] = [];
@@ -362,57 +500,104 @@ describe("COMS peer spawn no-self-cap & automatic slot waitlist (#1832)", () => 
     assert.equal(waitlist.hasActiveHandles(), true);
     assert.equal(readActiveSpawnWaiters(peersDir).length, 1);
 
-    // Slot frees -> clears waitlist and closes watcher/timers immediately
     available = true;
     assert.equal(waitlist.checkNow("test_free"), true);
     assert.equal(waitlist.isWaiting(), false);
     assert.equal(waitlist.hasActiveHandles(), false);
     assert.equal(readActiveSpawnWaiters(peersDir).length, 0);
     assert.equal(events.length, 1);
+  });
 
-    // Re-tag then dispose (simulating session_shutdown while waiting)
-    available = false;
+  it("stops watcher and blocks future notifications once disposed", () => {
+    const peersDir = path.join(comsDir, "peers");
+    let available = false;
+    const events: string[] = [];
+
+    const waitlist = createPeerSlotWaitlist({
+      getPeersDir: () => peersDir,
+      checkCapacity: () => ({ available, activeCount: available ? 0 : 1, maxPeers: 1 }),
+      onSlotAvailable: (ev) => events.push(ev.message),
+      debounceMs: 20,
+      pollIntervalMs: 5_000,
+    });
+
     waitlist.tagWaiting("peer-y");
     assert.equal(waitlist.hasActiveHandles(), true);
-    assert.equal(readActiveSpawnWaiters(peersDir).length, 1);
-
     waitlist.dispose();
     assert.equal(waitlist.isWaiting(), false);
     assert.equal(waitlist.hasActiveHandles(), false);
     assert.equal(readActiveSpawnWaiters(peersDir).length, 0);
 
-    // Disposed waitlist must never fire even if capacity opens later
     available = true;
     assert.equal(waitlist.tagWaiting("peer-z"), false);
     assert.equal(waitlist.checkNow("after_dispose"), false);
-    assert.equal(events.length, 1);
+    assert.equal(events.length, 0);
   });
 
-  it("cleans up waiter marker on registerComs session_shutdown while waiting", async () => {
+  it("expires abandoned waitlist entries silently after TTL", () => {
     const peersDir = path.join(comsDir, "peers");
-    writeActiveSlot(peersDir, "peer-1");
+    let nowMs = 10_000;
+    let available = false;
+    const events: string[] = [];
+
+    const waitlist = createPeerSlotWaitlist({
+      getPeersDir: () => peersDir,
+      checkCapacity: () => ({ available, activeCount: available ? 0 : 1, maxPeers: 1 }),
+      onSlotAvailable: (ev) => events.push(ev.message),
+      debounceMs: 50,
+      pollIntervalMs: 5_000,
+      entryTtlMs: 500,
+      now: () => nowMs,
+    });
+    try {
+      waitlist.tagWaiting("abandoned-peer");
+      assert.equal(waitlist.isWaiting(), true);
+
+      // Advance clock past TTL and free a slot -> must expire silently with zero notifications
+      nowMs += 600;
+      available = true;
+      assert.equal(waitlist.checkNow("poll"), false);
+      assert.equal(waitlist.isWaiting(), false);
+      assert.equal(waitlist.hasActiveHandles(), false);
+      assert.equal(readActiveSpawnWaiters(peersDir).length, 0);
+      assert.equal(events.length, 0);
+    } finally {
+      waitlist.dispose();
+    }
+  });
+
+  it("refreshes PiDash coms-peers snapshot when another session writes a waiter marker", async () => {
+    const peersDir = path.join(comsDir, "peers");
+    fs.mkdirSync(peersDir, { recursive: true });
 
     const fake = makeFakePi();
-    registerComs(fake.pi, {
-      comsDir,
-      registerSignalHandlers: false,
-      slotWaitlistDebounceMs: 50,
-      slotWaitlistPollMs: 5_000,
-    });
+    registerComs(fake.pi, { comsDir, registerSignalHandlers: false });
+    try {
+      // Simulate PiDash ComsPanel subscribing to peer updates
+      fake.pi.events.emit("pidash:coms-peers-request", { scope: "all", requestId: "req-1" });
+      const initialSnapshots = fake.emittedEvents.filter((e) => e.name === "pidash:coms-peers");
+      assert.equal(initialSnapshots.length, 1);
+      assert.equal((initialSnapshots[0].data as any).spawnWaiters, 0);
 
-    const res = await fake.tools.get("coms_peer_spawn").execute("tc-1", {
-      cname: "peer-2",
-      project: "demo",
-      cwd: repoDir,
-    });
-    assert.equal(res.isError, true);
-    assert.equal(readActiveSpawnWaiters(peersDir).length, 1);
+      // Simulate another Pi process writing a waiter marker
+      const externalMarker = path.join(peersDir, ".waiter-external.waiter");
+      fs.writeFileSync(
+        externalMarker,
+        JSON.stringify({ token: "external", ownerPid: process.pid, createdAt: new Date().toISOString(), pending: [] }),
+      );
 
-    await fake.emitShutdown();
-    assert.equal(readActiveSpawnWaiters(peersDir).length, 0);
+      await waitFor(
+        () =>
+          fake.emittedEvents.filter((e) => e.name === "pidash:coms-peers" && (e.data as any).spawnWaiters === 1)
+            .length >= 1,
+        2_000,
+      );
+    } finally {
+      await fake.emitShutdown();
+    }
   });
 
-  it("filters dead-PID waiter markers without mutating on read-only reads and prunes when requested", () => {
+  it("ignores dead-PID waiter markers without mutating on read-only reads", () => {
     const peersDir = path.join(comsDir, "peers");
     fs.mkdirSync(peersDir, { recursive: true });
     const livePath = path.join(peersDir, ".waiter-live.waiter");
@@ -426,6 +611,17 @@ describe("COMS peer spawn no-self-cap & automatic slot waitlist (#1832)", () => 
     assert.deepEqual(ro.map((w) => w.token), ["live"]);
     assert.equal(fs.existsSync(deadPath), true);
     assert.equal(fs.existsSync(badPath), true);
+  });
+
+  it("prunes dead-PID and corrupt waiter markers when prune is enabled", () => {
+    const peersDir = path.join(comsDir, "peers");
+    fs.mkdirSync(peersDir, { recursive: true });
+    const livePath = path.join(peersDir, ".waiter-live.waiter");
+    const deadPath = path.join(peersDir, ".waiter-dead.waiter");
+    const badPath = path.join(peersDir, ".waiter-bad.waiter");
+    fs.writeFileSync(livePath, JSON.stringify({ token: "live", ownerPid: 1111, createdAt: new Date().toISOString() }));
+    fs.writeFileSync(deadPath, JSON.stringify({ token: "dead", ownerPid: 9999, createdAt: new Date().toISOString() }));
+    fs.writeFileSync(badPath, "{not-json");
 
     const pruned = readActiveSpawnWaiters(peersDir, { prune: true, isOwnerAlive: (pid) => pid === 1111 });
     assert.deepEqual(pruned.map((w) => w.token), ["live"]);
@@ -434,16 +630,25 @@ describe("COMS peer spawn no-self-cap & automatic slot waitlist (#1832)", () => 
     assert.equal(fs.existsSync(livePath), true);
   });
 
-  it("formats slot-available notification safely and surfaces spawnWaiters/waitingForSlot on PiDash payload", () => {
+  it("sanitizes slot-available notification text against control characters", () => {
     assert.equal(
-      formatPeerSlotAvailableMessage({ activeCount: 2, maxPeers: 5, pendingNames: ["p1\n\x1b[31m", "p2"] }),
-      "[COMS] Peer slot available (2/5 active) — you can now spawn peer(s): p1, p2 via coms_peer_spawn.",
+      formatPeerSlotAvailableMessage({
+        activeCount: 2,
+        maxPeers: 5,
+        pendingRequests: [
+          { name: "p1\n\x1b[31m", project: "demo", model: "google/gemini-4-neon" },
+          { name: "p2" },
+        ],
+      }),
+      "[COMS] Peer slot available (2/5 active) — you can now spawn peer(s): p1 (project: demo, model: google/gemini-4-neon), p2 via coms_peer_spawn.",
     );
     assert.equal(
       formatPeerSlotAvailableMessage({ activeCount: 0, maxPeers: 3, pendingNames: [] }),
       "[COMS] Peer slot available (0/3 active) — you can now spawn a peer via coms_peer_spawn.",
     );
+  });
 
+  it("includes spawnWaiters and waitingForSlot fields on buildPidashComsPeersPayload", () => {
     const payload = buildPidashComsPeersPayload({
       rows: [],
       cards: [],

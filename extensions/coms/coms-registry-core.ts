@@ -389,20 +389,35 @@ export function readActiveSpawnReservations(
   return [...byKey.values()];
 }
 
+export interface PendingPeerWaitMetadata {
+  name: string;
+  project?: string;
+  cwd?: string;
+  model?: string;
+}
+
 export interface SpawnSlotWaiter {
   token: string;
   ownerPid: number;
   createdAt: string;
+  pending: PendingPeerWaitMetadata[];
   filePath?: string;
+}
+
+const MAX_WAITER_MARKER_PENDING = 16;
+
+function sanitizeWaiterField(value: unknown, maxLen: number): string {
+  if (typeof value !== "string") return "";
+  return value.replace(/[\x00-\x1f\x7f-\x9f]/g, "").trim().slice(0, maxLen);
 }
 
 /**
  * Read active cross-process peer-slot waitlist markers (`.waiter-*.waiter`) from `peersDir` (#1832).
  *
- * Markers store only `{ token, ownerPid, createdAt }` (never prompts, peer names, or secrets)
- * so read-only `/api/peers` and PiDash can report waiting session counts across Pi processes
- * while ignoring dead PIDs. Set `prune: true` ONLY on mutating paths (keep `prune: false` for
- * read-only `/api/peers`).
+ * Markers store only `{ token, ownerPid, createdAt, pending: [{ name, project?, cwd?, model? }] }`
+ * (never prompts or secrets) so read-only `/api/peers` and PiDash can report waiting session
+ * counts across Pi processes while ignoring dead PIDs. Set `prune: true` ONLY on mutating paths
+ * (keep `prune: false` for read-only `/api/peers`).
  */
 export function readActiveSpawnWaiters(
   peersDir: string,
@@ -442,8 +457,26 @@ export function readActiveSpawnWaiters(
       }
       continue;
     }
+    const rawPending = Array.isArray(parsed?.pending) ? parsed.pending : [];
+    const pending: PendingPeerWaitMetadata[] = [];
+    for (const item of rawPending) {
+      if (pending.length >= MAX_WAITER_MARKER_PENDING) break;
+      if (!item || typeof item !== "object") continue;
+      const rec = item as Record<string, unknown>;
+      const name = sanitizeWaiterField(rec.name, 48);
+      if (!name) continue;
+      const project = sanitizeWaiterField(rec.project, 64);
+      const cwd = sanitizeWaiterField(rec.cwd, 200);
+      const model = sanitizeWaiterField(rec.model, 80);
+      pending.push({
+        name,
+        ...(project ? { project } : {}),
+        ...(cwd ? { cwd } : {}),
+        ...(model ? { model } : {}),
+      });
+    }
     if (!byToken.has(token)) {
-      byToken.set(token, { token, ownerPid, createdAt, filePath });
+      byToken.set(token, { token, ownerPid, createdAt, pending, filePath });
     }
   }
   return [...byToken.values()];

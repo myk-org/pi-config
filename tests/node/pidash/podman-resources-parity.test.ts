@@ -446,7 +446,7 @@ describe("PiDash ComsPanel & SettingsPanel resource UI parity (#1562)", () => {
     assert.equal(hint, undefined);
   });
 
-  it("exposes sanitized spawnWaiters and waitingForSlot on collectPeers and renders waiting badge in ComsPanel (#1832)", async () => {
+  it("exposes sanitized spawnWaiters and waitingForSlot on collectPeers (#1832)", () => {
     const comsDir = makeTempDir("pidash-waiters-coms-");
     const repoDir = makeTempDir("pidash-waiters-repo-");
     fs.mkdirSync(path.join(repoDir, ".git"), { recursive: true });
@@ -479,7 +479,9 @@ describe("PiDash ComsPanel & SettingsPanel resource UI parity (#1562)", () => {
     assert.equal(snap.waitingForSlot, true);
     // Read-only /api/peers must never prune files on disk
     assert.equal(fs.existsSync(deadWaiterPath), true);
+  });
 
+  it("renders waiting badge in ComsPanel when spawnWaiters is positive (#1832)", async () => {
     const { container } = installReactDomShim();
     const root = createRoot(container);
     mounted.push(root);
