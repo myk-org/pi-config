@@ -373,7 +373,7 @@ function sanitizeDiscordSnapshot(raw: DiscordGuildStatusSnapshot): DiscordGuildS
   const cleanupMode: DiscordChannelCleanup =
     raw.cleanupMode === "archive" || raw.cleanupMode === "delete" || raw.cleanupMode === "keep"
       ? raw.cleanupMode
-      : "archive";
+      : "delete";
   const mappedSessions: DiscordMappedSessionView[] = Array.isArray(raw.mappedSessions)
     ? raw.mappedSessions
         .filter((entry) => entry && typeof entry.sessionId === "string" && typeof entry.channelId === "string")
@@ -420,6 +420,10 @@ function sanitizeDiscordSnapshot(raw: DiscordGuildStatusSnapshot): DiscordGuildS
       typeof raw.activeCategoryId === "string" && raw.activeCategoryId.trim() ? raw.activeCategoryId.trim() : null,
     archiveCategoryId:
       typeof raw.archiveCategoryId === "string" && raw.archiveCategoryId.trim() ? raw.archiveCategoryId.trim() : null,
+    askChannelId:
+      typeof raw.askChannelId === "string" && raw.askChannelId.trim() ? raw.askChannelId.trim() : null,
+    askChannelName:
+      typeof raw.askChannelName === "string" && raw.askChannelName.trim() ? raw.askChannelName.trim() : null,
     cleanupMode,
     mappedSessions,
     mappedSubagents,
@@ -443,6 +447,8 @@ export function collectDiscord(
       guildId: null,
       activeCategoryId: null,
       archiveCategoryId: null,
+      askChannelId: null,
+      askChannelName: null,
       cleanupMode: snapshot.cleanupMode,
       mappedSessions: [],
       mappedSubagents: [],
@@ -475,7 +481,9 @@ export function collectDiscord(
       guildId: null,
       activeCategoryId: null,
       archiveCategoryId: null,
-      cleanupMode: "archive",
+      askChannelId: null,
+      askChannelName: null,
+      cleanupMode: "delete",
       mappedSessions: [],
       mappedSubagents: [],
     };
@@ -488,6 +496,8 @@ export function collectDiscord(
       guildId: null,
       activeCategoryId: null,
       archiveCategoryId: null,
+      askChannelId: null,
+      askChannelName: null,
       cleanupMode: config.channelCleanup,
       mappedSessions: [],
       mappedSubagents: [],
@@ -509,6 +519,9 @@ export function collectDiscord(
       a.channelName.localeCompare(b.channelName) ||
       a.sessionId.localeCompare(b.sessionId),
     );
+  const persistedAsk = persisted.guildAskChannel && persisted.guildAskChannel.guildId === config.guildId
+    ? persisted.guildAskChannel
+    : null;
 
   return redactIfRemote({
     enabled: true,
@@ -516,6 +529,8 @@ export function collectDiscord(
     guildId: config.guildId,
     activeCategoryId: config.categoryId,
     archiveCategoryId: config.archiveCategoryId,
+    askChannelId: persistedAsk?.channelId ?? config.askChannelId,
+    askChannelName: persistedAsk?.channelName ?? null,
     cleanupMode: config.channelCleanup,
     mappedSessions,
     mappedSubagents: [],

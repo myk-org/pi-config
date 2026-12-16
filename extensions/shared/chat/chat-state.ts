@@ -98,6 +98,13 @@ export interface PersistedGuildSubagent {
   updatedAt: number;
 }
 
+export interface PersistedGuildAskChannel {
+  channelId: string;
+  channelName: string;
+  guildId: string;
+  updatedAt: number;
+}
+
 export interface PersistedDiscordState {
   version: number;
   users: Record<string, DiscordUserState>;
@@ -105,6 +112,8 @@ export interface PersistedDiscordState {
   guildChannels?: Record<string, PersistedGuildChannel>;
   /** subagent sessionId -> nested read-only public thread metadata across bot restarts. */
   guildSubagents?: Record<string, PersistedGuildSubagent>;
+  /** Dedicated #ask-user channel metadata across bot restarts (#1813). */
+  guildAskChannel?: PersistedGuildAskChannel;
 }
 
 export function emptyState(): PersistedDiscordState {
@@ -211,6 +220,19 @@ function coerceGuildSubagent(raw: unknown, now: number): PersistedGuildSubagent 
   return { parentSessionId, parentChannelId, guildId, threadId, threadName, status, updatedAt };
 }
 
+function coerceGuildAskChannel(raw: unknown, now: number): PersistedGuildAskChannel | null {
+  if (!raw || typeof raw !== "object") return null;
+  const value = raw as Record<string, unknown>;
+  const channelId = typeof value.channelId === "string" ? value.channelId.trim() : "";
+  const guildId = typeof value.guildId === "string" ? value.guildId.trim() : "";
+  if (!channelId || !guildId) return null;
+  const channelName = typeof value.channelName === "string" && value.channelName.trim() ? value.channelName.trim() : "ask-user";
+  const updatedAt = typeof value.updatedAt === "number" && Number.isFinite(value.updatedAt) && value.updatedAt > 0
+    ? value.updatedAt
+    : now;
+  return { channelId, channelName, guildId, updatedAt };
+}
+
 /**
  * Read any historical shape and return a current one.
  *
@@ -227,7 +249,15 @@ export function migrateState(raw: unknown, now: number = Date.now()): PersistedD
 
   const users: Record<string, DiscordUserState> = {};
   for (const [userId, value] of Object.entries(usersSource)) {
-    if (userId === "version" || userId === "users" || userId === "guildChannels" || userId === "guildSubagents") continue;
+    if (
+      userId === "version" ||
+      userId === "users" ||
+      userId === "guildChannels" ||
+      userId === "guildSubagents" ||
+      userId === "guildAskChannel"
+    ) {
+      continue;
+    }
     const coerced = coerceUser(value);
     if (!coerced) continue;
     users[userId] = coerced.updatedAt ? coerced : { ...coerced, updatedAt: now };
@@ -248,11 +278,13 @@ export function migrateState(raw: unknown, now: number = Date.now()): PersistedD
       if (coerced) guildSubagents[sessionId] = coerced;
     }
   }
+  const guildAskChannel = coerceGuildAskChannel(record.guildAskChannel, now);
   const migrated: PersistedDiscordState = {
     version: STATE_VERSION,
     users,
     ...(Object.keys(guildChannels).length > 0 ? { guildChannels } : {}),
     ...(Object.keys(guildSubagents).length > 0 ? { guildSubagents } : {}),
+    ...(guildAskChannel ? { guildAskChannel } : {}),
   };
   if (record.version !== STATE_VERSION) {
     log.info("migrated discord state", { from: record.version ?? 1, to: STATE_VERSION, users: Object.keys(users).length });
@@ -286,11 +318,15 @@ export function pruneState(
     .filter(([, sub]) => now - (sub.updatedAt || 0) <= staleMs)
     .sort((a, b) => (b[1].updatedAt || 0) - (a[1].updatedAt || 0))
     .slice(0, maxGuildSubagents);
+  const askChannel = state.guildAskChannel && now - (state.guildAskChannel.updatedAt || 0) <= staleMs
+    ? state.guildAskChannel
+    : undefined;
   return {
     version: STATE_VERSION,
     users: pruned,
     ...(guildEntries.length > 0 ? { guildChannels: Object.fromEntries(guildEntries) } : {}),
     ...(subagentEntries.length > 0 ? { guildSubagents: Object.fromEntries(subagentEntries) } : {}),
+    ...(askChannel ? { guildAskChannel: askChannel } : {}),
   };
 }
 

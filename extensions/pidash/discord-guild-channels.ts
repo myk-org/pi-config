@@ -15,6 +15,7 @@ import * as path from "node:path";
 import { createLogger } from "../shared/logger.ts";
 import type { DiscordChannelCleanup } from "./discord-config.ts";
 import type {
+  PersistedGuildAskChannel,
   PersistedGuildChannel,
   PersistedGuildChannelStatus,
   PersistedGuildSubagent,
@@ -29,6 +30,9 @@ export const DISCORD_RENAME_WINDOW_MS = 10 * 60 * 1000;
 export const DISCORD_RENAME_MAX_PER_WINDOW = 2;
 export const DEFAULT_ACTIVE_CATEGORY_NAME = "Pi Sessions";
 export const DEFAULT_ARCHIVE_CATEGORY_NAME = "Pi Archive";
+export const DEFAULT_ASK_CHANNEL_NAME = "ask-user";
+export const ASK_CHANNEL_TOPIC_MARKER = "pi-ask-user";
+export const DEFAULT_ASK_CHANNEL_TOPIC = "pi-ask-user | Interactive prompts & approvals from all Pi sessions";
 export const DEFAULT_RECONNECT_GRACE_MS = 15_000;
 export const DEFAULT_CHANNEL_FALLBACK = "pi-session";
 
@@ -51,6 +55,7 @@ export interface GuildChannelRecord {
   name: string;
   type: "text" | "category" | "other";
   parentId: string | null;
+  position?: number;
   topic?: string | null;
   createdTimestamp?: number;
 }
@@ -67,6 +72,8 @@ export interface GuildSessionDescriptor {
   supervisedPeer?: boolean;
   containerName?: string | null;
   gitBranch?: string | null;
+  model?: string | null;
+  working?: boolean;
   subagentChild?: boolean;
 }
 
@@ -75,6 +82,12 @@ export interface GuildSubagentDescriptor {
   parentSessionId?: string | null;
   subagentAgent?: string | null;
   subagentName?: string | null;
+  disablePidash?: boolean;
+}
+
+export interface SessionBackfillTurn {
+  role: "user" | "assistant";
+  text: string;
 }
 
 export interface DiscordMappedSubagentView {
@@ -101,6 +114,8 @@ export interface DiscordGuildStatusSnapshot {
   guildId: string | null;
   activeCategoryId: string | null;
   archiveCategoryId: string | null;
+  askChannelId: string | null;
+  askChannelName: string | null;
   cleanupMode: DiscordChannelCleanup;
   mappedSessions: DiscordMappedSessionView[];
   mappedSubagents: DiscordMappedSubagentView[];
@@ -197,15 +212,15 @@ export function deriveProjectName(session: GuildSessionDescriptor): string {
 }
 
 /**
- * Derive a clean Discord session channel base name inside its project category.
- * NEVER uses `session.name` (first user prompt) and NEVER returns `"workspace"`.
+ * Derive a clean Discord session channel base name strictly from PiDash / COMS identity.
+ * NEVER uses git branch (`main`, `stage`, etc.), NEVER uses `session.name` (first user prompt),
+ * and NEVER returns `"workspace"`.
  *
  * Priority:
- *   1. Supervised COMS peer / peer `cname` (`comsName` when supervised or distinct from `projectName`,
- *      or extracted from `containerName` / Podman sandbox name)
- *   2. Worktree directory name under `.worktrees/<wt>`
- *   3. `gitBranch` (e.g. `main`, `feat/foo`)
- *   4. Fallback `"main"` (or `"session"` if unavailable)
+ *   1. COMS peer (`supervisedPeer === true` or `comsName` distinct from `projectName`): `#<comsName>`
+ *      (falling back to container peer name)
+ *   2. Linked worktree directory name under `.worktrees/<wt>`: `#<wt>`
+ *   3. Main session: `#<comsName>` (if non-empty and not `"workspace"`) or `#<projectName>`
  */
 export function deriveSessionChannelBaseName(
   session: GuildSessionDescriptor,
@@ -213,11 +228,10 @@ export function deriveSessionChannelBaseName(
 ): string {
   const project = (projectName ?? deriveProjectName(session)).trim();
   const comsName = String(session.comsName ?? "").trim();
-  const isDistinctComsName =
-    Boolean(comsName) &&
-    comsName.toLowerCase() !== "workspace" &&
-    (session.supervisedPeer === true || comsName.toLowerCase() !== project.toLowerCase());
-  if (isDistinctComsName) {
+  const hasUsableComsName = Boolean(comsName) && comsName.toLowerCase() !== "workspace";
+
+  // 1. COMS peer (supervised peer or distinct COMS name)
+  if (hasUsableComsName && (session.supervisedPeer === true || comsName.toLowerCase() !== project.toLowerCase())) {
     return sanitizeChannelSlug(comsName, "session");
   }
 
@@ -238,18 +252,142 @@ export function deriveSessionChannelBaseName(
     }
   }
 
+  // 2. Linked worktree session
   const normCwd = normalizePosixPath(session.cwd);
   const worktreeMatch = normCwd.match(WORKTREE_SEGMENT_RE);
   if (worktreeMatch && worktreeMatch[1] && worktreeMatch[1].toLowerCase() !== "workspace") {
     return sanitizeChannelSlug(worktreeMatch[1], "worktree");
   }
 
-  const branch = String(session.gitBranch ?? "").trim();
-  if (branch && branch.toLowerCase() !== "workspace") {
-    return sanitizeChannelSlug(branch, "main");
+  // 3. Main session: always #<comsName> or #<projectName> (never git branch)
+  if (hasUsableComsName) {
+    return sanitizeChannelSlug(comsName, DEFAULT_CHANNEL_FALLBACK);
   }
+  if (project && project.toLowerCase() !== DEFAULT_ACTIVE_CATEGORY_NAME.toLowerCase() && project.toLowerCase() !== "workspace") {
+    return sanitizeChannelSlug(project, DEFAULT_CHANNEL_FALLBACK);
+  }
+  return DEFAULT_CHANNEL_FALLBACK;
+}
 
-  return "main";
+/** Return true when a subagent child should NOT spawn a Discord thread (e.g. background Dream workers). */
+export function shouldSkipSubagentThread(
+  subagent: Pick<GuildSubagentDescriptor, "subagentAgent" | "subagentName" | "disablePidash">,
+): boolean {
+  if (subagent.disablePidash === true) return true;
+  const name = String(subagent.subagentName ?? "").trim();
+  if (/^dream\b/i.test(name)) return true;
+  const agent = String(subagent.subagentAgent ?? "").trim();
+  if (/^dream\b/i.test(agent)) return true;
+  return false;
+}
+
+export interface ChannelPositionUpdate {
+  channelId: string;
+  position: number;
+}
+
+/**
+ * Plan minimal position updates to keep active project categories sorted alphabetically
+ * (`a.name.localeCompare(b.name)`), emitting only categories whose current position differs.
+ */
+export function planCategoryPositions(
+  categories: ReadonlyArray<Pick<GuildChannelRecord, "id" | "name" | "position">>,
+): ChannelPositionUpdate[] {
+  const sorted = [...categories].sort((a, b) => a.name.localeCompare(b.name) || a.id.localeCompare(b.id));
+  const updates: ChannelPositionUpdate[] = [];
+  for (let i = 0; i < sorted.length; i++) {
+    const cat = sorted[i]!;
+    if (cat.position !== i) {
+      updates.push({ channelId: cat.id, position: i });
+    }
+  }
+  return updates;
+}
+
+/**
+ * Plan minimal position updates inside a project category:
+ * main non-peer sessions first (sorted alphabetically), followed by worktrees and COMS peers
+ * (sorted alphabetically). Emits only channels whose current position differs.
+ */
+export function planSessionChannelPositions(
+  channels: ReadonlyArray<{ id: string; name: string; position?: number; isPeerOrWorktree: boolean }>,
+): ChannelPositionUpdate[] {
+  const sorted = [...channels].sort(
+    (a, b) =>
+      Number(a.isPeerOrWorktree) - Number(b.isPeerOrWorktree) ||
+      a.name.localeCompare(b.name) ||
+      a.id.localeCompare(b.id),
+  );
+  const updates: ChannelPositionUpdate[] = [];
+  for (let i = 0; i < sorted.length; i++) {
+    const ch = sorted[i]!;
+    if (ch.position !== i) {
+      updates.push({ channelId: ch.id, position: i });
+    }
+  }
+  return updates;
+}
+
+/** Format a concise PiDash-style Session Header message posted once when a session channel is empty. */
+export function formatSessionHeaderCard(
+  session: Pick<GuildSessionDescriptor, "cwd" | "gitBranch" | "model" | "working" | "supervisedPeer" | "comsName">,
+  projectName: string,
+): string {
+  const state = session.working ? "🟢 working" : "⚪ idle";
+  const roleTag = session.supervisedPeer ? ` · peer \`${session.comsName || "supervised"}\`` : "";
+  const lines = [
+    `**${projectName}**${roleTag} — ${state}`,
+    session.gitBranch ? `**Branch:** \`${session.gitBranch}\`` : null,
+    session.model ? `**Model:** \`${session.model}\`` : null,
+    session.cwd ? `**CWD:** \`${session.cwd}\`` : null,
+  ].filter(Boolean);
+  return lines.join("\n");
+}
+
+/**
+ * Format the last `maxTurns` user/assistant turns into concise Discord-safe chunks (<= 2000 chars).
+ * Truncates oversized individual turns cleanly so backfill stays readable without spamming.
+ */
+export function formatBackfillMessages(
+  messages: ReadonlyArray<SessionBackfillTurn>,
+  maxTurns = 10,
+  maxCharsPerTurn = 1200,
+  maxChunkChars = 2000,
+): string[] {
+  const recent = messages
+    .filter((m) => (m.role === "user" || m.role === "assistant") && typeof m.text === "string" && m.text.trim().length > 0)
+    .slice(-maxTurns);
+  if (recent.length === 0) return [];
+
+  const formattedTurns = recent.map((turn) => {
+    const label = turn.role === "user" ? "You" : "Assistant";
+    const trimmed = turn.text.trim();
+    const bounded = trimmed.length > maxCharsPerTurn
+      ? `${trimmed.slice(0, Math.max(1, maxCharsPerTurn - 1)).trimEnd()}…`
+      : trimmed;
+    return `**${label}:** ${bounded}`;
+  });
+
+  const chunks: string[] = [];
+  let current = "";
+  for (const entry of formattedTurns) {
+    const candidate = current ? `${current}\n\n${entry}` : entry;
+    if (candidate.length <= maxChunkChars) {
+      current = candidate;
+      continue;
+    }
+    if (current) {
+      chunks.push(current);
+      current = "";
+    }
+    if (entry.length <= maxChunkChars) {
+      current = entry;
+    } else {
+      chunks.push(`${entry.slice(0, Math.max(1, maxChunkChars - 1))}…`);
+    }
+  }
+  if (current) chunks.push(current);
+  return chunks;
 }
 
 /** Format a compact Discord Public Thread name for a nested read-only subagent (`<agent> · <name>`, max 100 chars). */
@@ -414,10 +552,251 @@ function compareOldestFirst(a: GuildChannelRecord, b: GuildChannelRecord): numbe
   return a.id.localeCompare(b.id);
 }
 
+/** Detect whether a Discord channel topic carries the dedicated `#ask-user` marker (`pi-ask-user`). */
+export function isAskChannelTopic(topic: unknown): boolean {
+  if (typeof topic !== "string" || !topic.trim()) return false;
+  return /(?:^|\s)pi-ask-user(?:\s|\||$)/.test(topic);
+}
+
+/** Format the mirrored prompt message body posted in `#ask-user` with `[project / #channel]` + jump link. */
+export function formatAskUserMirrorBody(opts: {
+  projectName?: string | null;
+  channelName?: string | null;
+  sessionChannelId?: string | null;
+  body: string;
+}): string {
+  const project = (opts.projectName ?? "").trim() || "pi";
+  const channel = (opts.channelName ?? "").trim();
+  const header = opts.sessionChannelId
+    ? `**[${project}${channel ? ` / #${channel}` : ""}]** <#${opts.sessionChannelId}>`
+    : `**[${project}]**`;
+  return `${header}\n${opts.body}`;
+}
+
+export type PromptResolutionOutcome = "answered" | "cancelled" | "expired" | "answered_in_tui";
+
+const PROMPT_OUTCOME_LABELS: Record<PromptResolutionOutcome, string> = {
+  answered: "✅ Answered",
+  cancelled: "❌ Cancelled",
+  expired: "⏱ Expired",
+  answered_in_tui: "✅ Answered in TUI",
+};
+
+/** Append a resolution status line while keeping the final message safely within Discord's 2000-char limit. */
+export function formatSettledPromptBody(originalBody: string, outcome: PromptResolutionOutcome, limit = 2000): string {
+  const footer = `\n\n${PROMPT_OUTCOME_LABELS[outcome]}`;
+  const trimmed = originalBody.trimEnd();
+  if (trimmed.length + footer.length <= limit) return `${trimmed}${footer}`;
+  const maxBody = Math.max(0, limit - footer.length - 1);
+  return `${trimmed.slice(0, maxBody)}…${footer}`;
+}
+
+export interface MirroredPromptMessageRef {
+  channelId: string;
+  messageId: string;
+  body: string;
+}
+
+export interface MirroredPromptTracker {
+  /** Start tracking a pending prompt before messages are sent, arming its TTL expiry timer. */
+  register(opts: { sessionId: string; promptId: string; ttlMs: number; onExpire?: () => void }): string;
+  /** Attach a sent Discord message (session channel or #ask-user). If already settled, immediately disables it. */
+  attachMessage(key: string, ref: MirroredPromptMessageRef): Promise<void>;
+  /** Look up `(sessionId, promptId, key)` from a clicked message ID (exact disambiguation in #ask-user). */
+  lookupByMessageId(messageId: string | null | undefined): { key: string; sessionId: string; promptId: string } | null;
+  /** Look up `(sessionId, promptId, key)` by promptId (optionally preferred sessionId). */
+  lookupByPromptId(promptId: string, preferredSessionId?: string | null): { key: string; sessionId: string; promptId: string } | null;
+  /** Settle a tracked prompt once and update/disable controls on every attached message (except optional `skipMessageId`). */
+  settle(
+    key: string,
+    outcome: PromptResolutionOutcome,
+    opts?: { skipChannelId?: string | null; skipMessageId?: string | null },
+  ): Promise<boolean>;
+  /** Settle all active tracked prompts for a given `(sessionId, promptId?)` (e.g. on TUI dismiss). */
+  settleForSession(sessionId: string, promptId: string | null | undefined, outcome: PromptResolutionOutcome): Promise<number>;
+  /** Clear all timers on shutdown. */
+  dispose(): void;
+}
+
+/**
+ * Coordinates dual-channel interactive prompt messages (`#<session>` + `#ask-user`).
+ * Ensures every prompt resolves at most once, clears TTL timers, and disables/updates
+ * controls on both messages even when a message finishes sending after resolution.
+ */
+export function createMirroredPromptTracker(opts: {
+  disableMessage: (channelId: string, messageId: string, updatedContent: string) => Promise<void>;
+  setTimer?: (fn: () => void, ms: number) => ReturnType<typeof setTimeout>;
+  clearTimer?: (handle: ReturnType<typeof setTimeout>) => void;
+  maxSettled?: number;
+  log?: GuildChannelLogger;
+}): MirroredPromptTracker {
+  const log = opts.log ?? defaultLog;
+  const maxSettled = opts.maxSettled ?? 200;
+  const scheduleTimer = opts.setTimer ?? ((fn, ms) => {
+    const handle = setTimeout(fn, ms);
+    if (typeof (handle as any)?.unref === "function") (handle as any).unref();
+    return handle;
+  });
+  const cancelTimer = opts.clearTimer ?? ((handle) => clearTimeout(handle));
+
+  interface Entry {
+    key: string;
+    sessionId: string;
+    promptId: string;
+    messages: MirroredPromptMessageRef[];
+    settled: PromptResolutionOutcome | null;
+    timer: ReturnType<typeof setTimeout> | null;
+  }
+
+  const entries = new Map<string, Entry>();
+  const messageToKey = new Map<string, string>();
+  let disposed = false;
+
+  function pruneSettled(): void {
+    const settledEntries = [...entries.values()].filter((e) => e.settled !== null);
+    if (settledEntries.length <= maxSettled) return;
+    const toRemove = settledEntries.length - maxSettled;
+    for (const old of settledEntries.slice(0, toRemove)) {
+      entries.delete(old.key);
+      for (const m of old.messages) {
+        if (messageToKey.get(m.messageId) === old.key) messageToKey.delete(m.messageId);
+      }
+    }
+  }
+
+  function register(args: { sessionId: string; promptId: string; ttlMs: number; onExpire?: () => void }): string {
+    const key = `${args.sessionId}:${args.promptId}`;
+    const prev = entries.get(key);
+    if (prev?.timer) cancelTimer(prev.timer);
+
+    const entry: Entry = {
+      key,
+      sessionId: args.sessionId,
+      promptId: args.promptId,
+      messages: [],
+      settled: null,
+      timer: null,
+    };
+    if (!disposed && args.ttlMs > 0) {
+      entry.timer = scheduleTimer(() => {
+        entry.timer = null;
+        if (disposed || entry.settled !== null) return;
+        args.onExpire?.();
+        void settle(key, "expired");
+      }, args.ttlMs);
+    }
+    entries.set(key, entry);
+    pruneSettled();
+    return key;
+  }
+
+  async function disableRef(ref: MirroredPromptMessageRef, outcome: PromptResolutionOutcome): Promise<void> {
+    try {
+      await opts.disableMessage(ref.channelId, ref.messageId, formatSettledPromptBody(ref.body, outcome));
+    } catch (error) {
+      log.debug("failed to disable mirrored prompt message", {
+        channelId: ref.channelId,
+        messageId: ref.messageId,
+        outcome,
+        error: String(error),
+      });
+    }
+  }
+
+  async function attachMessage(key: string, ref: MirroredPromptMessageRef): Promise<void> {
+    const entry = entries.get(key);
+    if (!entry) return;
+    entry.messages.push(ref);
+    messageToKey.set(ref.messageId, key);
+    // Prompt was resolved while this send was still in flight: immediately disable stale controls.
+    if (entry.settled !== null) {
+      await disableRef(ref, entry.settled);
+    }
+  }
+
+  function lookupByMessageId(messageId: string | null | undefined): { key: string; sessionId: string; promptId: string } | null {
+    if (!messageId) return null;
+    const key = messageToKey.get(messageId);
+    if (!key) return null;
+    const entry = entries.get(key);
+    if (!entry || entry.settled !== null) return null;
+    return { key: entry.key, sessionId: entry.sessionId, promptId: entry.promptId };
+  }
+
+  function lookupByPromptId(promptId: string, preferredSessionId?: string | null): { key: string; sessionId: string; promptId: string } | null {
+    const active = [...entries.values()].filter((e) => e.settled === null && e.promptId === promptId);
+    if (active.length === 0) return null;
+    if (preferredSessionId) {
+      const preferred = active.find((e) => e.sessionId === preferredSessionId);
+      if (preferred) return { key: preferred.key, sessionId: preferred.sessionId, promptId: preferred.promptId };
+    }
+    if (active.length === 1) {
+      const only = active[0]!;
+      return { key: only.key, sessionId: only.sessionId, promptId: only.promptId };
+    }
+    return null;
+  }
+
+  async function settle(
+    key: string,
+    outcome: PromptResolutionOutcome,
+    settleOpts: { skipChannelId?: string | null; skipMessageId?: string | null } = {},
+  ): Promise<boolean> {
+    const entry = entries.get(key);
+    if (!entry || entry.settled !== null) return false;
+    entry.settled = outcome;
+    if (entry.timer) {
+      cancelTimer(entry.timer);
+      entry.timer = null;
+    }
+    const targets = entry.messages.filter(
+      (ref) => !(settleOpts.skipMessageId && ref.messageId === settleOpts.skipMessageId && (!settleOpts.skipChannelId || ref.channelId === settleOpts.skipChannelId)),
+    );
+    await Promise.all(targets.map((ref) => disableRef(ref, outcome)));
+    pruneSettled();
+    return true;
+  }
+
+  async function settleForSession(
+    sessionId: string,
+    promptId: string | null | undefined,
+    outcome: PromptResolutionOutcome,
+  ): Promise<number> {
+    const matching = [...entries.values()].filter(
+      (e) => e.settled === null && e.sessionId === sessionId && (!promptId || e.promptId === promptId),
+    );
+    let count = 0;
+    for (const entry of matching) {
+      if (await settle(entry.key, outcome)) count += 1;
+    }
+    return count;
+  }
+
+  function dispose(): void {
+    disposed = true;
+    for (const entry of entries.values()) {
+      if (entry.timer) {
+        cancelTimer(entry.timer);
+        entry.timer = null;
+      }
+    }
+  }
+
+  return {
+    register,
+    attachMessage,
+    lookupByMessageId,
+    lookupByPromptId,
+    settle,
+    settleForSession,
+    dispose,
+  };
+}
+
 /**
  * Plan oldest-first pruning of Pi-managed archived channels before adding `neededSlots`
  * channel(s) to a category capped at `maxPerCategory` (Discord's hard limit is 50).
- * Never prunes channels that do not carry a `pi-session:` topic or belong to a live session.
+ * Never prunes channels that do not carry a `pi-session:` topic, the `#ask-user` channel, or a live session.
  */
 export function planArchivePrune(
   channelsInArchive: ReadonlyArray<GuildChannelRecord>,
@@ -432,6 +811,7 @@ export function planArchivePrune(
   const prunable = channelsInArchive
     .filter((ch) => {
       if (ch.type !== "text") return false;
+      if (isAskChannelTopic(ch.topic)) return false;
       const parsed = parseSessionTopic(ch.topic);
       if (!parsed) return false;
       if (isSessionLive && isSessionLive(parsed.sessionId)) return false;
@@ -454,6 +834,8 @@ export interface GuildChannelPort {
   /** Explicit single active category override (`DISCORD_CATEGORY_ID`); null enables per-project categories. */
   activeCategoryId?: string | null;
   archiveCategoryId?: string | null;
+  /** Optional explicit `#ask-user` channel override (`DISCORD_ASK_CHANNEL_ID`). */
+  askChannelId?: string | null;
   cleanupMode: DiscordChannelCleanup;
   allowedUsers: ReadonlySet<string>;
   allowAll: boolean;
@@ -463,13 +845,22 @@ export interface GuildChannelPort {
   createTextChannel: (opts: {
     name: string;
     parentId: string | null;
+    position?: number;
     topic: string;
     permissionOverwrites?: PermissionOverwriteSpec[];
     reason: string;
   }) => Promise<GuildChannelRecord>;
   moveChannelToCategory: (channelId: string, parentId: string | null, reason: string) => Promise<void>;
+  /** Reposition a channel inside its category (e.g. `position: 0` for main sessions above peers). */
+  setChannelPosition?: (channelId: string, position: number, reason: string) => Promise<void>;
   /** Rename a channel (guarded by Discord's 2-renames-per-10-min rate limit). */
   renameChannel?: (channelId: string, name: string, reason: string) => Promise<void>;
+  /** Check whether a text channel already contains at least one message (prevents duplicate backfill on restart). */
+  hasChannelMessages?: (channelId: string) => Promise<boolean>;
+  /** Read the most recent user/assistant conversation turns from PiDash's in-memory session viewState. */
+  getRecentSessionMessages?: (sessionId: string, limit: number) => SessionBackfillTurn[];
+  /** Send a notification-suppressed message (for silent session header & history backfill). */
+  sendSilentChannelMessage?: (channelId: string, text: string) => Promise<void>;
   /** Re-apply private permission overwrites on a reused session channel. */
   applyChannelOverwrites?: (channelId: string, overwrites: PermissionOverwriteSpec[], reason: string) => Promise<void>;
   setChannelTopic?: (channelId: string, topic: string) => Promise<void>;
@@ -490,6 +881,8 @@ export interface GuildChannelPort {
   onMappingsChanged?: (mappings: Record<string, PersistedGuildChannel>) => void;
   initialSubagents?: Record<string, PersistedGuildSubagent>;
   onSubagentsChanged?: (subagents: Record<string, PersistedGuildSubagent>) => void;
+  initialAskChannel?: PersistedGuildAskChannel | null;
+  onAskChannelChanged?: (askChannel: PersistedGuildAskChannel | null) => void;
   onChannelBound?: (sessionId: string, channelId: string | null) => void;
   reconnectGraceMs?: number;
   maxChannelsPerCategory?: number;
@@ -508,6 +901,10 @@ export interface CleanupArchivedResult {
 export interface GuildChannelManager {
   readonly guildId: string;
   ensureSessionChannel(session: GuildSessionDescriptor): Promise<PersistedGuildChannel | null>;
+  ensureAskChannel(): Promise<PersistedGuildAskChannel | null>;
+  getAskChannelId(): string | null;
+  isAskChannel(channelId: string): boolean;
+  getSessionMeta(sessionId: string): { channelId: string; channelName: string; projectName: string | null } | null;
   ensureSubagentThread(subagent: GuildSubagentDescriptor): Promise<DiscordMappedSubagentView | null>;
   forwardSubagentProgress(sessionId: string, line: string): Promise<void>;
   onSubagentRemoved(sessionId: string, summary?: string | null): Promise<void>;
@@ -539,8 +936,14 @@ export function createGuildChannelManager(port: GuildChannelPort): GuildChannelM
   const cancelTimer = port.clearTimer ?? ((handle) => clearTimeout(handle));
 
   const explicitCategoryId: string | null = port.activeCategoryId ?? null;
+  const explicitAskChannelId: string | null = port.askChannelId ?? null;
   let resolvedActiveCategoryId: string | null = explicitCategoryId;
   let resolvedArchiveCategoryId: string | null = port.archiveCategoryId ?? null;
+  let resolvedAskChannel: PersistedGuildAskChannel | null =
+    port.initialAskChannel && port.initialAskChannel.guildId === port.guildId
+      ? { ...port.initialAskChannel }
+      : null;
+  let askChannelInFlight: Promise<PersistedGuildAskChannel | null> | null = null;
   let disposed = false;
 
   const mappings = new Map<string, PersistedGuildChannel>();
@@ -554,6 +957,7 @@ export function createGuildChannelManager(port: GuildChannelPort): GuildChannelM
   let threadPermissionDenied = false;
   const autoCreatedCategoryIds = new Set<string>();
   const migratedFromCategoryIds = new Set<string>();
+  const backfilledChannels = new Set<string>();
   const renameHistory = new Map<string, number[]>();
   const inFlight = new Map<string, Promise<PersistedGuildChannel | null>>();
   const latestDescriptors = new Map<string, GuildSessionDescriptor>();
@@ -797,15 +1201,290 @@ export function createGuildChannelManager(port: GuildChannelPort): GuildChannelM
   }
 
   function computeDesiredBaseName(session: GuildSessionDescriptor, projectName: string): string {
-    const base = deriveSessionChannelBaseName(session, projectName);
-    // In flat single-category override mode, prefix generic branch names with the project name so channels stay distinct.
-    if (explicitCategoryId && (base === "main" || base === "master" || base === "session")) {
-      const projSlug = sanitizeChannelSlug(projectName, "");
-      if (projSlug && projSlug !== "pi-sessions") {
-        return sanitizeChannelSlug(`${projSlug}-${base}`, base);
+    return deriveSessionChannelBaseName(session, projectName);
+  }
+
+  async function backfillChannelIfEmpty(
+    channelId: string,
+    session: GuildSessionDescriptor,
+    projectName: string,
+    isNewlyCreated: boolean,
+  ): Promise<void> {
+    if (!port.sendSilentChannelMessage) return;
+    if (backfilledChannels.has(channelId)) return;
+
+    if (!isNewlyCreated) {
+      if (!port.hasChannelMessages) return;
+      let hasMessages = true;
+      try {
+        hasMessages = await port.hasChannelMessages(channelId);
+      } catch (error) {
+        log.debug("skipping backfill: could not check existing channel messages", {
+          channelId,
+          sessionId: session.sessionId,
+          error: String(error),
+        });
+        return;
+      }
+      if (hasMessages) {
+        backfilledChannels.add(channelId);
+        return;
       }
     }
-    return base;
+
+    backfilledChannels.add(channelId);
+    const header = formatSessionHeaderCard(session, projectName);
+    await port.sendSilentChannelMessage(channelId, header).catch((error: unknown) => {
+      log.debug("failed to post session header card", { channelId, sessionId: session.sessionId, error: String(error) });
+    });
+
+    const recent = port.getRecentSessionMessages?.(session.sessionId, 10) ?? [];
+    const chunks = formatBackfillMessages(recent, 10);
+    for (const chunk of chunks) {
+      await port.sendSilentChannelMessage(channelId, chunk).catch((error: unknown) => {
+        log.debug("failed to post backfill chunk", { channelId, sessionId: session.sessionId, error: String(error) });
+      });
+    }
+    log.debug("backfilled empty session channel", {
+      channelId,
+      sessionId: session.sessionId,
+      turns: recent.length,
+      chunks: chunks.length,
+    });
+  }
+
+  function isProtectedAskChannel(ch: Pick<GuildChannelRecord, "id" | "topic">): boolean {
+    if (explicitAskChannelId && ch.id === explicitAskChannelId) return true;
+    if (resolvedAskChannel && ch.id === resolvedAskChannel.channelId) return true;
+    return isAskChannelTopic(ch.topic);
+  }
+
+  async function ensureAskChannel(): Promise<PersistedGuildAskChannel | null> {
+    if (disposed) return null;
+    if (askChannelInFlight) return askChannelInFlight;
+
+    const work = enqueueGuildOp(async (): Promise<PersistedGuildAskChannel | null> => {
+      if (disposed) return null;
+      let channels: GuildChannelRecord[];
+      try {
+        channels = await port.listGuildChannels();
+      } catch (error) {
+        log.error("failed to list guild channels while ensuring #ask-user", { guildId: port.guildId, error: String(error) });
+        return resolvedAskChannel ? { ...resolvedAskChannel } : null;
+      }
+
+      const overwrites = buildPrivateChannelOverwrites({
+        guildId: port.guildId,
+        botUserId: port.getBotUserId(),
+        allowedUsers: port.allowedUsers,
+        allowAll: port.allowAll,
+      });
+
+      // Priority 1: explicit DISCORD_ASK_CHANNEL_ID override
+      let existing: GuildChannelRecord | undefined;
+      if (explicitAskChannelId) {
+        existing = channels.find((ch) => ch.id === explicitAskChannelId && ch.type === "text");
+        if (!existing) {
+          log.warn("configured DISCORD_ASK_CHANNEL_ID not found; falling back to auto-managed #ask-user", {
+            configuredId: explicitAskChannelId,
+          });
+        }
+      }
+      // Priority 2: persisted ask channel id (as long as it still exists and is not a pi-session channel)
+      if (!existing && resolvedAskChannel) {
+        const candidate = channels.find((ch) => ch.id === resolvedAskChannel!.channelId && ch.type === "text");
+        if (candidate && !parseSessionTopic(candidate.topic)) {
+          existing = candidate;
+        }
+      }
+      // Priority 3: guild text channel carrying topic marker `pi-ask-user` (never in archive category)
+      if (!existing) {
+        existing = channels.find(
+          (ch) =>
+            ch.type === "text" &&
+            isAskChannelTopic(ch.topic) &&
+            (!resolvedArchiveCategoryId || ch.parentId !== resolvedArchiveCategoryId),
+        );
+      }
+
+      if (existing) {
+        if (overwrites.length > 0 && port.applyChannelOverwrites) {
+          try {
+            await port.applyChannelOverwrites(existing.id, overwrites, "enforce pi #ask-user privacy");
+          } catch (error) {
+            if (isPermissionOverwriteError(error)) {
+              log.warn("#ask-user overwrite enforcement failed (missing ManageRoles?); channel inherits server visibility", {
+                channelId: existing.id,
+                error: String(error),
+              });
+            } else {
+              log.warn("failed to re-apply channel overwrites on #ask-user", {
+                channelId: existing.id,
+                error: String(error),
+              });
+            }
+          }
+        }
+        // Only write default topic on auto-managed channels missing the marker; keep custom topic on explicit override.
+        if (existing.id !== explicitAskChannelId && !isAskChannelTopic(existing.topic) && port.setChannelTopic) {
+          await port.setChannelTopic(existing.id, DEFAULT_ASK_CHANNEL_TOPIC).catch((error: unknown) => {
+            log.warn("failed to set #ask-user topic", { channelId: existing!.id, error: String(error) });
+          });
+        }
+        // Pin #ask-user at position 0 at the top of the server (only when out of order).
+        if (existing.parentId === null && existing.position !== 0 && port.setChannelPosition) {
+          await port.setChannelPosition(existing.id, 0, "pin #ask-user at top of server").catch((error: unknown) => {
+            log.debug("failed to pin #ask-user at position 0", { channelId: existing!.id, error: String(error) });
+          });
+          existing.position = 0;
+        }
+        resolvedAskChannel = {
+          channelId: existing.id,
+          channelName: existing.name,
+          guildId: port.guildId,
+          updatedAt: now(),
+        };
+        port.onAskChannelChanged?.({ ...resolvedAskChannel });
+        log.debug("reused dedicated #ask-user channel", {
+          channelId: existing.id,
+          channelName: existing.name,
+        });
+        return { ...resolvedAskChannel };
+      }
+
+      let created: GuildChannelRecord;
+      try {
+        created = await port.createTextChannel({
+          name: DEFAULT_ASK_CHANNEL_NAME,
+          parentId: null,
+          position: 0,
+          topic: DEFAULT_ASK_CHANNEL_TOPIC,
+          permissionOverwrites: overwrites.length > 0 ? overwrites : undefined,
+          reason: "pi dedicated #ask-user interactive prompts channel",
+        });
+      } catch (error) {
+        if (overwrites.length > 0 && isPermissionOverwriteError(error)) {
+          log.warn("#ask-user creation with private overwrites failed; retrying without overwrites (inherits server visibility)", {
+            error: String(error),
+          });
+          try {
+            created = await port.createTextChannel({
+              name: DEFAULT_ASK_CHANNEL_NAME,
+              parentId: null,
+              position: 0,
+              topic: DEFAULT_ASK_CHANNEL_TOPIC,
+              reason: "pi dedicated #ask-user interactive prompts channel",
+            });
+          } catch (retryError) {
+            log.error("#ask-user creation failed after overwrite fallback", { error: String(retryError) });
+            return null;
+          }
+        } else {
+          log.error("#ask-user creation failed", { error: String(error) });
+          return null;
+        }
+      }
+      if (created.position !== 0 && port.setChannelPosition) {
+        await port.setChannelPosition(created.id, 0, "pin #ask-user at top of server").catch((error: unknown) => {
+          log.debug("failed to pin new #ask-user at position 0", { channelId: created.id, error: String(error) });
+        });
+      }
+
+      resolvedAskChannel = {
+        channelId: created.id,
+        channelName: created.name,
+        guildId: port.guildId,
+        updatedAt: now(),
+      };
+      port.onAskChannelChanged?.({ ...resolvedAskChannel });
+      log.info("created dedicated #ask-user channel", {
+        channelId: created.id,
+        channelName: created.name,
+        privateOverwrites: overwrites.length > 0,
+      });
+      return { ...resolvedAskChannel };
+    }).finally(() => {
+      askChannelInFlight = null;
+    });
+
+    askChannelInFlight = work;
+    return work;
+  }
+
+  function getAskChannelId(): string | null {
+    return resolvedAskChannel?.channelId ?? explicitAskChannelId ?? null;
+  }
+
+  function isAskChannel(channelId: string): boolean {
+    if (!channelId) return false;
+    if (resolvedAskChannel && resolvedAskChannel.channelId === channelId) return true;
+    if (explicitAskChannelId && explicitAskChannelId === channelId) return true;
+    return false;
+  }
+
+  function getSessionMeta(sessionId: string): { channelId: string; channelName: string; projectName: string | null } | null {
+    const entry = mappings.get(sessionId);
+    if (!entry) return null;
+    return {
+      channelId: entry.channelId,
+      channelName: entry.channelName,
+      projectName: entry.projectName ?? null,
+    };
+  }
+
+  function isPeerOrWorktreeDescriptor(session: GuildSessionDescriptor | undefined, channelName: string, projectName: string | null): boolean {
+    if (session?.supervisedPeer === true) return true;
+    const normCwd = normalizePosixPath(session?.cwd);
+    if (WORKTREE_SEGMENT_RE.test(normCwd)) return true;
+    const coms = String(session?.comsName ?? "").trim();
+    if (coms && projectName && coms.toLowerCase() !== projectName.toLowerCase()) return true;
+    if (projectName && channelName.toLowerCase() !== sanitizeChannelSlug(projectName, "").toLowerCase()) return true;
+    return false;
+  }
+
+  /**
+   * Align Discord project category positions (alphabetical) and per-category channel positions
+   * (main sessions first alphabetically, then worktrees/peers alphabetically), calling
+   * `setChannelPosition` only when an item is actually out of order.
+   */
+  async function syncCategoryAndChannelOrdering(channels: GuildChannelRecord[]): Promise<void> {
+    if (!port.setChannelPosition) return;
+    const activeCatIds = new Set<string>();
+    const activeChannelsByCat = new Map<string, Array<{ id: string; name: string; position?: number; isPeerOrWorktree: boolean }>>();
+
+    for (const [sid, entry] of mappings.entries()) {
+      if (entry.status !== "active" || !entry.categoryId) continue;
+      const ch = channels.find((c) => c.id === entry.channelId && c.type === "text");
+      if (!ch || ch.parentId !== entry.categoryId) continue;
+      if (resolvedArchiveCategoryId && entry.categoryId === resolvedArchiveCategoryId) continue;
+      activeCatIds.add(entry.categoryId);
+      const list = activeChannelsByCat.get(entry.categoryId) ?? [];
+      list.push({
+        id: ch.id,
+        name: ch.name,
+        position: ch.position,
+        isPeerOrWorktree: isPeerOrWorktreeDescriptor(latestDescriptors.get(sid), ch.name, entry.projectName ?? null),
+      });
+      activeChannelsByCat.set(entry.categoryId, list);
+    }
+
+    if (!explicitCategoryId && activeCatIds.size > 1) {
+      const activeCategories = channels.filter((c) => c.type === "category" && activeCatIds.has(c.id));
+      for (const update of planCategoryPositions(activeCategories)) {
+        await port.setChannelPosition(update.channelId, update.position, "sort Pi project categories alphabetically").catch((error: unknown) => {
+          log.debug("failed to reorder project category", { channelId: update.channelId, position: update.position, error: String(error) });
+        });
+      }
+    }
+
+    for (const [, list] of activeChannelsByCat) {
+      if (list.length <= 1) continue;
+      for (const update of planSessionChannelPositions(list)) {
+        await port.setChannelPosition(update.channelId, update.position, "sort Pi sessions (main first, then peers alphabetically)").catch((error: unknown) => {
+          log.debug("failed to reorder session channel", { channelId: update.channelId, position: update.position, error: String(error) });
+        });
+      }
+    }
   }
 
   async function ensureSessionChannel(session: GuildSessionDescriptor): Promise<PersistedGuildChannel | null> {
@@ -858,15 +1537,15 @@ export function createGuildChannelManager(port: GuildChannelPort): GuildChannelM
         allowAll: port.allowAll,
       });
 
-      // Priority 1: match by channel topic (`pi-session:<sessionId>`).
+      // Priority 1: match by channel topic (`pi-session:<sessionId>`), never matching `#ask-user`.
       let existing = channels.find(
-        (ch) => ch.type === "text" && parseSessionTopic(ch.topic)?.sessionId === sessionId,
+        (ch) => ch.type === "text" && !isProtectedAskChannel(ch) && parseSessionTopic(ch.topic)?.sessionId === sessionId,
       );
-      // Priority 2: fall back to persisted channel id if it still exists and isn't owned by another session.
+      // Priority 2: fall back to persisted channel id if it still exists and isn't owned by another session or `#ask-user`.
       if (!existing) {
         const stored = mappings.get(sessionId);
         if (stored && stored.guildId === port.guildId) {
-          const candidate = channels.find((ch) => ch.id === stored.channelId && ch.type === "text");
+          const candidate = channels.find((ch) => ch.id === stored.channelId && ch.type === "text" && !isProtectedAskChannel(ch));
           const parsedTopic = candidate ? parseSessionTopic(candidate.topic) : null;
           if (candidate && (!parsedTopic || parsedTopic.sessionId === sessionId)) {
             existing = candidate;
@@ -975,6 +1654,20 @@ export function createGuildChannelManager(port: GuildChannelPort): GuildChannelM
           });
         }
 
+        // Keep main non-peer sessions pinned at position 0 above COMS peers inside their project category.
+        if (session.supervisedPeer !== true && existing.position !== 0 && port.setChannelPosition) {
+          await port.setChannelPosition(existing.id, 0, `pin main session ${projectName} first`).catch((error: unknown) => {
+            log.debug("failed to pin main session channel at position 0", {
+              sessionId,
+              channelId: existing!.id,
+              error: String(error),
+            });
+          });
+          existing.position = 0;
+        }
+
+        await backfillChannelIfEmpty(existing.id, session, projectName, false);
+
         const effectiveCategoryId = existing.parentId ?? null;
         const updated: PersistedGuildChannel = {
           channelId: existing.id,
@@ -1019,11 +1712,13 @@ export function createGuildChannelManager(port: GuildChannelPort): GuildChannelM
         .map((ch) => ch.name);
       const channelName = disambiguateChannelName(desiredBaseName, sessionId, takenNames);
 
+      const desiredPosition = session.supervisedPeer !== true ? 0 : undefined;
       let created: GuildChannelRecord;
       try {
         created = await port.createTextChannel({
           name: channelName,
           parentId: targetParentId,
+          ...(desiredPosition !== undefined ? { position: desiredPosition } : {}),
           topic: expectedTopic,
           permissionOverwrites: overwrites.length > 0 ? overwrites : undefined,
           reason: `pi session ${sessionId}`,
@@ -1039,6 +1734,7 @@ export function createGuildChannelManager(port: GuildChannelPort): GuildChannelM
             created = await port.createTextChannel({
               name: channelName,
               parentId: targetParentId,
+              ...(desiredPosition !== undefined ? { position: desiredPosition } : {}),
               topic: expectedTopic,
               reason: `pi session ${sessionId}`,
             });
@@ -1060,6 +1756,16 @@ export function createGuildChannelManager(port: GuildChannelPort): GuildChannelM
         }
       }
 
+      if (desiredPosition === 0 && created.position !== 0 && port.setChannelPosition) {
+        await port.setChannelPosition(created.id, 0, `pin main session ${projectName} first`).catch((error: unknown) => {
+          log.debug("failed to set position 0 on new main session channel", {
+            sessionId,
+            channelId: created.id,
+            error: String(error),
+          });
+        });
+      }
+
       const record: PersistedGuildChannel = {
         channelId: created.id,
         channelName: created.name,
@@ -1072,6 +1778,9 @@ export function createGuildChannelManager(port: GuildChannelPort): GuildChannelM
         updatedAt: now(),
       };
       setMapping(sessionId, record);
+      channels.push(created);
+      await syncCategoryAndChannelOrdering(channels);
+      await backfillChannelIfEmpty(created.id, session, projectName, true);
       log.info("created guild channel for session", {
         sessionId,
         channelId: created.id,
@@ -1116,6 +1825,10 @@ export function createGuildChannelManager(port: GuildChannelPort): GuildChannelM
       }
       const current = mappings.get(sessionId);
       if (!current) return;
+      if (isAskChannel(current.channelId)) {
+        log.warn("refusing to archive or delete protected #ask-user channel", { sessionId, channelId: current.channelId });
+        return;
+      }
 
       if (port.cleanupMode === "keep") {
         setMapping(sessionId, { ...current, status: "kept", updatedAt: now() });
@@ -1308,6 +2021,14 @@ export function createGuildChannelManager(port: GuildChannelPort): GuildChannelM
     subagent: GuildSubagentDescriptor,
   ): Promise<DiscordMappedSubagentView | null> {
     if (disposed) return null;
+    if (shouldSkipSubagentThread(subagent)) {
+      log.debug("skipping Discord subagent thread for background/dream worker", {
+        sessionId: subagent.sessionId,
+        subagentAgent: subagent.subagentAgent ?? null,
+        subagentName: subagent.subagentName ?? null,
+      });
+      return null;
+    }
     const sessionId = String(subagent.sessionId ?? "").trim();
     const parentSessionId = String(subagent.parentSessionId ?? "").trim();
     if (!sessionId || !parentSessionId) return null;
@@ -1608,14 +2329,33 @@ export function createGuildChannelManager(port: GuildChannelPort): GuildChannelM
     }
     port.onMappingsChanged?.(snapshotMappings());
 
-    // Order top-level sessions consistently like PiDash (main sessions first, supervised peers after).
+    // Ensure the dedicated `#ask-user` channel exists right on startup (cold-start parity).
+    await ensureAskChannel();
+
+    // Order top-level sessions consistently like PiDash:
+    // projects alphabetically, main sessions first alphabetically, then peers/worktrees alphabetically.
     const orderedSessions = [...sessions]
       .filter((s) => s.subagentChild !== true)
-      .sort((a, b) => Number(a.supervisedPeer === true) - Number(b.supervisedPeer === true));
+      .sort((a, b) => {
+        const pa = deriveProjectName(a);
+        const pb = deriveProjectName(b);
+        return (
+          pa.localeCompare(pb) ||
+          Number(isPeerOrWorktreeDescriptor(a, deriveSessionChannelBaseName(a, pa), pa)) -
+            Number(isPeerOrWorktreeDescriptor(b, deriveSessionChannelBaseName(b, pb), pb)) ||
+          deriveSessionChannelBaseName(a, pa).localeCompare(deriveSessionChannelBaseName(b, pb))
+        );
+      });
 
     // Ensure every active top-level session has a clean channel in its project category.
     for (const session of orderedSessions) {
       await ensureSessionChannel(session);
+    }
+
+    // Reconcile category & channel positions to match PiDash 1:1 (only moving out-of-order items).
+    const postEnsureChannels = await port.listGuildChannels().catch(() => null);
+    if (postEnsureChannels) {
+      await syncCategoryAndChannelOrdering(postEnsureChannels);
     }
 
     // Reconcile any currently running read-only subagent children into nested public threads.
@@ -1632,6 +2372,54 @@ export function createGuildChannelManager(port: GuildChannelPort): GuildChannelM
         );
         if (legacyFlat) {
           await cleanupEmptyProjectCategory(legacyFlat.id, refreshed, true);
+        }
+      }
+    }
+
+    // In default `delete` cleanup mode, sweep leftover non-live `pi-session:` channels in `Pi Archive`
+    // and remove the default `Pi Archive` category if sweeping emptied it (never touching explicit DISCORD_ARCHIVE_CATEGORY_ID).
+    if (port.cleanupMode === "delete") {
+      const refreshed = await port.listGuildChannels().catch(() => null);
+      if (refreshed) {
+        const archiveCat = (port.archiveCategoryId
+          ? refreshed.find((ch) => ch.id === port.archiveCategoryId && ch.type === "category")
+          : null)
+          ?? refreshed.find((ch) => ch.type === "category" && ch.name.toLowerCase() === DEFAULT_ARCHIVE_CATEGORY_NAME.toLowerCase())
+          ?? null;
+        if (archiveCat) {
+          let deletedFromArchive = 0;
+          for (const ch of [...refreshed]) {
+            if (ch.type !== "text" || ch.parentId !== archiveCat.id) continue;
+            if (isProtectedAskChannel(ch)) continue;
+            const parsed = parseSessionTopic(ch.topic);
+            if (!parsed) continue;
+            if (liveIds.has(parsed.sessionId) || port.isSessionLive(parsed.sessionId)) continue;
+            try {
+              await port.deleteChannel(ch.id, "pi delete-mode startup sweep of archived session channel");
+              deletedFromArchive += 1;
+              const idx = refreshed.findIndex((c) => c.id === ch.id);
+              if (idx >= 0) refreshed.splice(idx, 1);
+              removeMapping(parsed.sessionId);
+            } catch (error) {
+              log.warn("failed to sweep archived channel on startup", { channelId: ch.id, error: String(error) });
+            }
+          }
+          if (
+            deletedFromArchive > 0 &&
+            !port.archiveCategoryId &&
+            archiveCat.name.toLowerCase() === DEFAULT_ARCHIVE_CATEGORY_NAME.toLowerCase()
+          ) {
+            const remaining = refreshed.filter((c) => c.parentId === archiveCat.id);
+            if (remaining.length === 0) {
+              try {
+                await port.deleteChannel(archiveCat.id, "pi delete-mode empty Pi Archive category cleanup");
+                if (resolvedArchiveCategoryId === archiveCat.id) resolvedArchiveCategoryId = null;
+                log.info("deleted empty Pi Archive category in delete cleanup mode", { categoryId: archiveCat.id });
+              } catch (error) {
+                log.warn("failed to delete empty Pi Archive category", { categoryId: archiveCat.id, error: String(error) });
+              }
+            }
+          }
         }
       }
     }
@@ -1683,6 +2471,7 @@ export function createGuildChannelManager(port: GuildChannelPort): GuildChannelM
 
     for (const ch of channels) {
       if (ch.type !== "text") continue;
+      if (isProtectedAskChannel(ch)) continue;
       const parsed = parseSessionTopic(ch.topic);
       const mappedSessionId = parsed?.sessionId ?? channelToSession.get(ch.id) ?? null;
       const mapping = mappedSessionId ? mappings.get(mappedSessionId) : undefined;
@@ -1759,6 +2548,8 @@ export function createGuildChannelManager(port: GuildChannelPort): GuildChannelM
       guildId: port.guildId,
       activeCategoryId: resolvedActiveCategoryId,
       archiveCategoryId: resolvedArchiveCategoryId,
+      askChannelId: resolvedAskChannel?.channelId ?? explicitAskChannelId ?? null,
+      askChannelName: resolvedAskChannel?.channelName ?? null,
       cleanupMode: port.cleanupMode,
       mappedSessions,
       mappedSubagents,
@@ -1774,6 +2565,10 @@ export function createGuildChannelManager(port: GuildChannelPort): GuildChannelM
   return {
     guildId: port.guildId,
     ensureSessionChannel,
+    ensureAskChannel,
+    getAskChannelId,
+    isAskChannel,
+    getSessionMeta,
     ensureSubagentThread,
     forwardSubagentProgress,
     onSubagentRemoved,

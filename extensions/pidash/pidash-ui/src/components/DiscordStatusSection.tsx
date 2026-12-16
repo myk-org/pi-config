@@ -30,6 +30,8 @@ export interface DiscordStatusData {
   guildId: string | null;
   activeCategoryId: string | null;
   archiveCategoryId: string | null;
+  askChannelId?: string | null;
+  askChannelName?: string | null;
   cleanupMode: "archive" | "delete" | "keep";
   mappedSessions: DiscordMappedSession[];
   mappedSubagents?: DiscordMappedSubagent[];
@@ -70,10 +72,12 @@ export function DiscordStatusSection() {
         guildId: typeof raw.guildId === "string" ? raw.guildId : null,
         activeCategoryId: typeof raw.activeCategoryId === "string" ? raw.activeCategoryId : null,
         archiveCategoryId: typeof raw.archiveCategoryId === "string" ? raw.archiveCategoryId : null,
+        askChannelId: typeof raw.askChannelId === "string" ? raw.askChannelId : null,
+        askChannelName: typeof raw.askChannelName === "string" ? raw.askChannelName : null,
         cleanupMode:
           raw.cleanupMode === "archive" || raw.cleanupMode === "delete" || raw.cleanupMode === "keep"
             ? raw.cleanupMode
-            : "archive",
+            : "delete",
         mappedSessions: Array.isArray(raw.mappedSessions) ? raw.mappedSessions : [],
         mappedSubagents: Array.isArray(raw.mappedSubagents) ? raw.mappedSubagents : [],
       });
@@ -187,6 +191,14 @@ export function DiscordStatusSection() {
                 <div>
                   <span className="text-muted-foreground">Archive Category ID: </span>
                   <span className="font-mono text-foreground">{status.archiveCategoryId ?? "none"}</span>
+                </div>
+                <div>
+                  <span className="text-muted-foreground">Ask Channel: </span>
+                  <span className="font-mono text-foreground">
+                    {status.askChannelId
+                      ? `${status.askChannelName ? `#${status.askChannelName} ` : ""}(${status.askChannelId})`
+                      : "none"}
+                  </span>
                 </div>
                 <div>
                   <span className="text-muted-foreground">Cleanup Mode: </span>

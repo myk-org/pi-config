@@ -9,14 +9,26 @@ describe("discord-config guild channel settings", () => {
     DISCORD_ALLOWED_USERS: "111,222",
   };
 
-  it("defaults guild settings to null and cleanup mode to archive when unset", () => {
+  it("defaults guild settings to null and cleanup mode to delete when unset", () => {
     const res = resolveDiscordConfig(baseEnv);
     assert.equal(res.ok, true);
     if (!res.ok) return;
     assert.equal(res.config.guildId, null);
     assert.equal(res.config.categoryId, null);
     assert.equal(res.config.archiveCategoryId, null);
-    assert.equal(res.config.channelCleanup, "archive");
+    assert.equal(res.config.askChannelId, null);
+    assert.equal(res.config.channelCleanup, "delete");
+  });
+
+  it("parses explicit DISCORD_ASK_CHANNEL_ID override", () => {
+    const res = resolveDiscordConfig({
+      ...baseEnv,
+      DISCORD_GUILD_ID: "999888777",
+      DISCORD_ASK_CHANNEL_ID: " 444333222 ",
+    });
+    assert.equal(res.ok, true);
+    if (!res.ok) return;
+    assert.equal(res.config.askChannelId, "444333222");
   });
 
   it("parses DISCORD_GUILD_ID, DISCORD_CATEGORY_ID, DISCORD_ARCHIVE_CATEGORY_ID, and cleanup modes", () => {
@@ -37,7 +49,7 @@ describe("discord-config guild channel settings", () => {
     }
   });
 
-  it("falls back to archive when DISCORD_CHANNEL_CLEANUP is invalid", () => {
+  it("falls back to delete when DISCORD_CHANNEL_CLEANUP is invalid", () => {
     const res = resolveDiscordConfig({
       ...baseEnv,
       DISCORD_GUILD_ID: "999888777",
@@ -45,7 +57,7 @@ describe("discord-config guild channel settings", () => {
     });
     assert.equal(res.ok, true);
     if (!res.ok) return;
-    assert.equal(res.config.channelCleanup, "archive");
+    assert.equal(res.config.channelCleanup, "delete");
   });
 
   it("fails closed when DISCORD_ALLOWED_USERS is empty even in guild mode", () => {

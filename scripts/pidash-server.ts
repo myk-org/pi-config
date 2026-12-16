@@ -126,6 +126,13 @@ function broadcastAuthorizedBrowsers(session: SessionInfo, eventOrRaw: object | 
   );
 }
 
+function isBackgroundDreamSubagent(session: Pick<SessionInfo, "subagentAgent" | "subagentName"> & { disablePidash?: boolean }): boolean {
+  if (session.disablePidash === true) return true;
+  if (/^dream\b/i.test(String(session.subagentName ?? "").trim())) return true;
+  if (/^dream\b/i.test(String(session.subagentAgent ?? "").trim())) return true;
+  return false;
+}
+
 function handlePiMessage(ws: any, parsed: any, getPiClient: () => any, setPiClient: (c: any) => void, rawMsg?: string): void {
   if (rejectedPiWsSet.has(ws)) return;
   if (parsed.type === "register") {
@@ -140,11 +147,15 @@ function handlePiMessage(ws: any, parsed: any, getPiClient: () => any, setPiClie
     setPiClient(piClient);
     log(`session registered: ${piClient.session.sessionId}, cwd: ${parsed.cwd}`);
     if (piClient.session.subagentChild !== true) {
-      emitPiEventHooks(piClient.session.sessionId, {
-        type: "session_connected",
-        session: piClient.session,
-      });
-    } else if (piClient.session.parentSessionId) {
+      // Wait for replay_complete to emit session_connected when replaying so Discord backfill sees full history;
+      // sessions that don't replay emit immediately.
+      if (!piClient.replaying) {
+        emitPiEventHooks(piClient.session.sessionId, {
+          type: "session_connected",
+          session: piClient.session,
+        });
+      }
+    } else if (piClient.session.parentSessionId && !isBackgroundDreamSubagent(piClient.session as any)) {
       emitPiEventHooks(piClient.session.sessionId, {
         type: "subagent_connected",
         session: piClient.session,
@@ -302,6 +313,12 @@ function handlePiMessage(ws: any, parsed: any, getPiClient: () => any, setPiClie
     if ((piClient.session.runningAsyncAgents ?? 0) !== prevRunningAsync) {
       broadcastSessionAware({ type: "session_updated", session: piClient.session });
     }
+    if (piClient.session.subagentChild !== true) {
+      emitPiEventHooks(piClient.session.sessionId, {
+        type: "session_connected",
+        session: piClient.session,
+      });
+    }
     log(`replay complete for ${piClient.session.sessionId}`);
     return;
   }
@@ -423,6 +440,7 @@ function handlePiMessage(ws: any, parsed: any, getPiClient: () => any, setPiClie
     if (piClient.session.subagentChild === true) {
       if (
         !piClient.replaying &&
+        !isBackgroundDreamSubagent(piClient.session as any) &&
         (parsed.type === "tool_execution_start" ||
           parsed.type === "tool_call" ||
           parsed.type === "message_end" ||
@@ -528,7 +546,7 @@ const { piClients, browserClients, browserWatchMap, broadcastToBrowsers, sendToM
         type: "session_removed",
         sessionId: piClient.session.sessionId,
       });
-    } else if (wasCurrent && !isTopLevel) {
+    } else if (wasCurrent && !isTopLevel && !isBackgroundDreamSubagent(piClient.session as any)) {
       emitPiEventHooks(piClient.session.sessionId, {
         type: "subagent_removed",
         sessionId: piClient.session.sessionId,
@@ -555,7 +573,7 @@ const { piClients, browserClients, browserWatchMap, broadcastToBrowsers, sendToM
         type: "session_removed",
         sessionId: piClient.session.sessionId,
       });
-    } else if (wasCurrent && !isTopLevel) {
+    } else if (wasCurrent && !isTopLevel && !isBackgroundDreamSubagent(piClient.session as any)) {
       emitPiEventHooks(piClient.session.sessionId, {
         type: "subagent_removed",
         sessionId: piClient.session.sessionId,

@@ -27,6 +27,7 @@ import {
   type DiscordUserState,
   type LastPromptEntry,
   type PersistedDiscordState,
+  type PersistedGuildAskChannel,
   type PersistedGuildChannel,
   type PersistedGuildSubagent,
 } from "../shared/chat/chat-state.ts";
@@ -800,6 +801,8 @@ export interface DiscordSessionRouter {
   setPersistedGuildChannels(channels: Record<string, PersistedGuildChannel>): void;
   getPersistedGuildSubagents(): Record<string, PersistedGuildSubagent>;
   setPersistedGuildSubagents(subagents: Record<string, PersistedGuildSubagent>): void;
+  getPersistedGuildAskChannel(): PersistedGuildAskChannel | null;
+  setPersistedGuildAskChannel(askChannel: PersistedGuildAskChannel | null): void;
   userForThread(threadId: string): [string, DiscordRuntimeUserState] | null;
   firstSighting(key: string): boolean;
   sessionName(sessionId: string | null): string;
@@ -976,6 +979,19 @@ export function createDiscordSessionRouter(port: DiscordRoutingPort): DiscordSes
       persisted.guildSubagents = { ...subagents };
     } else {
       delete persisted.guildSubagents;
+    }
+    persist();
+  }
+
+  function getPersistedGuildAskChannel(): PersistedGuildAskChannel | null {
+    return persisted.guildAskChannel ? { ...persisted.guildAskChannel } : null;
+  }
+
+  function setPersistedGuildAskChannel(askChannel: PersistedGuildAskChannel | null): void {
+    if (askChannel) {
+      persisted.guildAskChannel = { ...askChannel };
+    } else {
+      delete persisted.guildAskChannel;
     }
     persist();
   }
@@ -1789,6 +1805,8 @@ export function createDiscordSessionRouter(port: DiscordRoutingPort): DiscordSes
     setPersistedGuildChannels,
     getPersistedGuildSubagents,
     setPersistedGuildSubagents,
+    getPersistedGuildAskChannel,
+    setPersistedGuildAskChannel,
     userForThread,
     firstSighting,
     sessionName,

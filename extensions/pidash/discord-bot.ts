@@ -53,6 +53,10 @@ import {
 } from "./discord-session-routing.ts";
 import {
   createGuildChannelManager,
+  createMirroredPromptTracker,
+  deriveProjectName,
+  formatAskUserMirrorBody,
+  shouldSkipSubagentThread,
   type DiscordGuildStatusSnapshot,
   type GuildChannelManager,
   type GuildChannelRecord,
@@ -119,7 +123,9 @@ const DISABLED_DISCORD_STATUS: DiscordGuildStatusSnapshot = {
   guildId: null,
   activeCategoryId: null,
   archiveCategoryId: null,
-  cleanupMode: "archive",
+  askChannelId: null,
+  askChannelName: null,
+  cleanupMode: "delete",
   mappedSessions: [],
   mappedSubagents: [],
 };
@@ -236,6 +242,8 @@ export function setupDiscordBot(opts: {
     supervisedPeer?: boolean;
     containerName?: string | null;
     gitBranch?: string | null;
+    model?: string | null;
+    working?: boolean;
     subagentChild?: boolean;
   } {
     return {
@@ -249,6 +257,8 @@ export function setupDiscordBot(opts: {
       supervisedPeer: session?.supervisedPeer === true,
       containerName: session?.containerName ?? null,
       gitBranch: session?.branch ?? null,
+      model: session?.model ?? null,
+      working: session?.working === true,
       subagentChild: session?.subagentChild === true,
     };
   }
@@ -263,6 +273,7 @@ export function setupDiscordBot(opts: {
     channelId: string,
     text: string,
     components: any[] = [],
+    opts: { suppressNotifications?: boolean } = {},
   ): Promise<string | null> {
     try {
       const channel = await discord.channels.fetch(channelId);
@@ -271,6 +282,7 @@ export function setupDiscordBot(opts: {
       const chunks = chunkDiscordText(text);
       for (let i = 0; i < chunks.length; i++) {
         const payload: any = { content: chunks[i], ...NO_MENTIONS };
+        if (opts.suppressNotifications) payload.flags = MessageFlags.SuppressNotifications;
         if (i === chunks.length - 1 && components.length) payload.components = components;
         const sent = await (channel as any).send(payload);
         lastId = sent?.id ?? lastId;
@@ -296,6 +308,34 @@ export function setupDiscordBot(opts: {
     } catch (error) {
       log.debug("discord edit failed", { messageId, error: String(error) });
       return false;
+    }
+  }
+
+  async function editPromptMessage(channelId: string, messageId: string, content: string): Promise<void> {
+    try {
+      const channel = await discord.channels.fetch(channelId);
+      if (!channel || !channel.isTextBased()) return;
+      const message = await (channel as any).messages.fetch(messageId);
+      await message.edit({
+        content,
+        components: [],
+        ...NO_MENTIONS,
+      });
+    } catch (error) {
+      log.debug("discord prompt message disable failed", { channelId, messageId, error: String(error) });
+    }
+  }
+
+  const mirroredPrompts = createMirroredPromptTracker({
+    disableMessage: editPromptMessage,
+    log,
+  });
+
+  function releaseGuildPromptOnlyTarget(sessionId: string): void {
+    if (!guildRuntimeState.promptOnlyTargets?.[sessionId]) return;
+    delete guildRuntimeState.promptOnlyTargets[sessionId];
+    if (guildRuntimeState.targets?.[sessionId] && guildChannels?.isAskChannel(guildRuntimeState.targets[sessionId]!.channelId)) {
+      delete guildRuntimeState.targets[sessionId];
     }
   }
 
@@ -432,20 +472,64 @@ export function setupDiscordBot(opts: {
     getGuildLastPrompt: (sessionId) => guildLastPrompts.get(sessionId) ?? null,
     deliverGuildUiRequest: async (sessionId, titled, bridgeRef, isEnded) => {
       if (!guildChannels) return null;
-      let channelId = guildChannels.channelIdForSession(sessionId);
-      if (!channelId && guildReady) {
-        const session = piClients.get(sessionId)?.session;
-        if (session && session.subagentChild !== true) {
-          const ensured = await guildChannels.ensureSessionChannel(toGuildSessionDescriptor(sessionId, session));
-          channelId = ensured?.channelId ?? null;
-        }
+      const session = piClients.get(sessionId)?.session;
+      const [sessionRes, askRes] = await Promise.allSettled([
+        (async () => {
+          const existingId = guildChannels!.channelIdForSession(sessionId);
+          if (existingId) return existingId;
+          if (!guildReady || !session || session.subagentChild === true) return null;
+          const ensured = await guildChannels!.ensureSessionChannel(toGuildSessionDescriptor(sessionId, session));
+          return ensured?.channelId ?? null;
+        })(),
+        (async () => {
+          const existingAsk = guildChannels!.getAskChannelId();
+          if (existingAsk) return existingAsk;
+          if (!guildReady) return null;
+          const ensured = await guildChannels!.ensureAskChannel();
+          return ensured?.channelId ?? null;
+        })(),
+      ]);
+
+      const sessionChannelId = sessionRes.status === "fulfilled" ? sessionRes.value : null;
+      const askChannelId = askRes.status === "fulfilled" ? askRes.value : null;
+      if (isEnded()) return null;
+      if (!sessionChannelId && !askChannelId) return null;
+
+      guildRuntimeState.targets = guildRuntimeState.targets ?? {};
+      if (sessionChannelId) {
+        guildRuntimeState.targets[sessionId] = { channelId: sessionChannelId, threadId: null };
+        if (guildRuntimeState.promptOnlyTargets) delete guildRuntimeState.promptOnlyTargets[sessionId];
+      } else if (askChannelId) {
+        // Cold-start fallback before session channel exists: prompt-only so normal session output never streams into #ask-user.
+        guildRuntimeState.targets[sessionId] = { channelId: askChannelId, threadId: null };
+        guildRuntimeState.promptOnlyTargets = { ...(guildRuntimeState.promptOnlyTargets ?? {}), [sessionId]: true };
       }
-      if (!channelId || isEnded()) return null;
-      guildRuntimeState.targets = { ...(guildRuntimeState.targets ?? {}), [sessionId]: { channelId, threadId: null } };
+
+      const promptId = String(titled?.id ?? "");
+      if (promptId) {
+        mirroredPrompts.register({
+          sessionId,
+          promptId,
+          ttlMs: config.promptTtlMs,
+          onExpire: () => {
+            if (guildRuntimeState.pendingPrompts?.[sessionId]?.id === promptId) {
+              delete guildRuntimeState.pendingPrompts[sessionId];
+              guildRuntimeState.pendingPrompt = Object.values(guildRuntimeState.pendingPrompts)[0] ?? null;
+              releaseGuildPromptOnlyTarget(sessionId);
+            }
+          },
+        });
+      }
+
       const prompt = bridgeRef.askUser(sessionId, titled, guildRuntimeState);
       if (!prompt) return null;
-      log.info("prompt forwarded to discord guild channel", { sessionId, channelId, promptId: prompt.id });
-      return channelId;
+      log.info("prompt forwarded to discord guild channels", {
+        sessionId,
+        sessionChannelId,
+        askChannelId,
+        promptId: prompt.id,
+      });
+      return sessionChannelId ?? askChannelId;
     },
     log,
   });
@@ -462,6 +546,7 @@ export function setupDiscordBot(opts: {
       name: String(ch.name ?? ""),
       type: ch.type === GUILD_TEXT_TYPE ? "text" : ch.type === GUILD_CATEGORY_TYPE ? "category" : "other",
       parentId: ch.parentId ? String(ch.parentId) : null,
+      position: typeof ch.position === "number" ? ch.position : undefined,
       topic: typeof ch.topic === "string" ? ch.topic : null,
       createdTimestamp: typeof ch.createdTimestamp === "number" ? ch.createdTimestamp : undefined,
     });
@@ -472,6 +557,7 @@ export function setupDiscordBot(opts: {
       guildId: config.guildId,
       activeCategoryId: config.categoryId,
       archiveCategoryId: config.archiveCategoryId,
+      askChannelId: config.askChannelId,
       cleanupMode: config.channelCleanup,
       allowedUsers: config.allowedUsers,
       allowAll: config.allowAll,
@@ -494,7 +580,7 @@ export function setupDiscordBot(opts: {
         });
         return toRecord(created);
       },
-      createTextChannel: async ({ name, parentId, topic, permissionOverwrites, reason }) => {
+      createTextChannel: async ({ name, parentId, position, topic, permissionOverwrites, reason }) => {
         const guild: any = await fetchPinnedGuild();
         const payload: Record<string, unknown> = {
           name,
@@ -503,6 +589,7 @@ export function setupDiscordBot(opts: {
           reason,
         };
         if (parentId) payload.parent = parentId;
+        if (typeof position === "number") payload.position = position;
         if (permissionOverwrites && permissionOverwrites.length > 0) {
           payload.permissionOverwrites = permissionOverwrites.map((ow) => ({
             id: ow.id,
@@ -520,11 +607,34 @@ export function setupDiscordBot(opts: {
           await channel.setParent(parentId, { lockPermissions: false, reason });
         }
       },
+      setChannelPosition: async (channelId, position, reason) => {
+        const channel: any = await discord.channels.fetch(channelId);
+        if (channel?.setPosition) {
+          await channel.setPosition(position, { reason });
+        }
+      },
       renameChannel: async (channelId, name, reason) => {
         const channel: any = await discord.channels.fetch(channelId);
         if (channel?.setName) {
           await channel.setName(name, reason);
         }
+      },
+      hasChannelMessages: async (channelId) => {
+        const channel: any = await discord.channels.fetch(channelId);
+        if (!channel?.messages?.fetch) return true;
+        const fetched = await channel.messages.fetch({ limit: 1 });
+        return (fetched?.size ?? 0) > 0;
+      },
+      getRecentSessionMessages: (sessionId, limit) => {
+        const msgs = piClients.get(sessionId)?.viewState?.messages;
+        if (!Array.isArray(msgs)) return [];
+        return msgs
+          .filter((m: any) => (m?.role === "user" || m?.role === "assistant") && typeof m?.text === "string" && m.text.trim().length > 0)
+          .slice(-limit)
+          .map((m: any) => ({ role: m.role as "user" | "assistant", text: m.text.trim() }));
+      },
+      sendSilentChannelMessage: async (channelId, text) => {
+        await sendText(channelId, text, [], { suppressNotifications: true });
       },
       applyChannelOverwrites: async (channelId, permissionOverwrites, reason) => {
         const channel: any = await discord.channels.fetch(channelId);
@@ -578,10 +688,13 @@ export function setupDiscordBot(opts: {
       onMappingsChanged: (mappings) => router.setPersistedGuildChannels(mappings),
       initialSubagents: router.getPersistedGuildSubagents(),
       onSubagentsChanged: (subagents) => router.setPersistedGuildSubagents(subagents),
+      initialAskChannel: router.getPersistedGuildAskChannel(),
+      onAskChannelChanged: (askChannel) => router.setPersistedGuildAskChannel(askChannel),
       onChannelBound: (sessionId, channelId) => {
         guildRuntimeState.targets = guildRuntimeState.targets ?? {};
         if (channelId) {
           guildRuntimeState.targets[sessionId] = { channelId, threadId: null };
+          if (guildRuntimeState.promptOnlyTargets) delete guildRuntimeState.promptOnlyTargets[sessionId];
           // Prevent duplicate delivery if any user state still holds the same guild channel as a direct target.
           for (const userState of router.runtime.values()) {
             const t = userState.targets?.[sessionId];
@@ -593,8 +706,10 @@ export function setupDiscordBot(opts: {
           const prev = guildRuntimeState.targets[sessionId]?.channelId;
           if (prev) clearGuildChannelTyping(prev);
           delete guildRuntimeState.targets[sessionId];
+          if (guildRuntimeState.promptOnlyTargets) delete guildRuntimeState.promptOnlyTargets[sessionId];
           if (guildRuntimeState.streams) delete guildRuntimeState.streams[sessionId];
           if (guildRuntimeState.pendingPrompts) delete guildRuntimeState.pendingPrompts[sessionId];
+          void mirroredPrompts.settleForSession(sessionId, null, "cancelled");
         }
       },
       log,
@@ -660,7 +775,67 @@ export function setupDiscordBot(opts: {
     users: () => bridgeUsers(),
     renderPrompt: async (target, prompt, body) => {
       const controls = buildPromptControls(prompt, { ActionRowBuilder, ButtonBuilder, ButtonStyle, StringSelectMenuBuilder });
-      const sentId = await sendText(target.threadId || target.channelId, body, controls);
+      const targetChannelId = target.threadId || target.channelId;
+      const isGuildPrompt = Boolean(
+        guildChannels &&
+        guildRuntimeState.pendingPrompts?.[prompt.sessionId]?.id === prompt.id &&
+        (guildChannels.channelIdForSession(prompt.sessionId) === targetChannelId || guildChannels.isAskChannel(targetChannelId)),
+      );
+      if (isGuildPrompt && guildChannels) {
+        const key = `${prompt.sessionId}:${prompt.id}`;
+        const sessionChannelId = guildChannels.channelIdForSession(prompt.sessionId);
+        const askChannelId = guildChannels.getAskChannelId();
+        const sessionMeta = guildChannels.getSessionMeta(prompt.sessionId);
+        const sessionObj = piClients.get(prompt.sessionId)?.session;
+        const projectName = sessionMeta?.projectName ?? deriveProjectName(toGuildSessionDescriptor(prompt.sessionId, sessionObj));
+        const deliveries: Array<Promise<boolean>> = [];
+
+        if (sessionChannelId && sessionChannelId !== askChannelId) {
+          deliveries.push(
+            sendText(sessionChannelId, body, controls).then(async (sentId) => {
+              if (!sentId) return false;
+              await mirroredPrompts.attachMessage(key, { channelId: sessionChannelId, messageId: sentId, body });
+              return true;
+            }),
+          );
+        }
+        if (askChannelId) {
+          const askBody = formatAskUserMirrorBody({
+            projectName,
+            channelName: sessionMeta?.channelName ?? null,
+            sessionChannelId,
+            body,
+          });
+          deliveries.push(
+            sendText(askChannelId, askBody, controls).then(async (sentId) => {
+              if (!sentId) return false;
+              await mirroredPrompts.attachMessage(key, { channelId: askChannelId, messageId: sentId, body: askBody });
+              return true;
+            }),
+          );
+        }
+        const results = await Promise.all(deliveries);
+        if (!results.some(Boolean)) {
+          log.warn("mirrored guild question could not be delivered to any channel", {
+            promptId: prompt.id,
+            session: prompt.sessionId,
+            sessionChannelId,
+            askChannelId,
+          });
+          releaseGuildPromptOnlyTarget(prompt.sessionId);
+          await mirroredPrompts.settle(key, "cancelled");
+          throw new Error("mirrored prompt delivery failed");
+        }
+        log.info("mirrored question delivered with controls", {
+          promptId: prompt.id,
+          session: prompt.sessionId,
+          deliveredChannels: results.filter(Boolean).length,
+          controls: controls.length,
+        });
+        return;
+      }
+
+      const sentId = await sendText(targetChannelId, body, controls);
       if (!sentId) log.warn("question could not be delivered", { promptId: prompt.id, session: prompt.sessionId });
       else log.info("question delivered with controls", { promptId: prompt.id, controls: controls.length });
     },
@@ -680,18 +855,36 @@ export function setupDiscordBot(opts: {
   piEventHooks.push((sessionId: string, event: any) => {
     const session = piClients.get(sessionId)?.session ?? event?.session;
     if (event?.type === "subagent_connected") {
-      if (guildChannels && guildReady && session?.parentSessionId) {
+      if (
+        guildChannels &&
+        guildReady &&
+        session?.parentSessionId &&
+        !shouldSkipSubagentThread({
+          subagentAgent: session.subagentAgent,
+          subagentName: session.subagentName,
+          disablePidash: session.disablePidash === true,
+        })
+      ) {
         void guildChannels.ensureSubagentThread({
           sessionId,
           parentSessionId: session.parentSessionId,
           subagentAgent: session.subagentAgent,
           subagentName: session.subagentName,
+          disablePidash: session.disablePidash === true,
         });
       }
       return;
     }
     if (event?.type === "subagent_event") {
-      if (guildChannels && guildReady) {
+      if (
+        guildChannels &&
+        guildReady &&
+        !shouldSkipSubagentThread({
+          subagentAgent: session?.subagentAgent,
+          subagentName: session?.subagentName,
+          disablePidash: session?.disablePidash === true,
+        })
+      ) {
         const inner = event?.event;
         if (inner?.type === "tool_execution_start" || inner?.type === "tool_call") {
           const line = toolLine({ ...inner, ...(inner?.toolCall || {}) });
@@ -747,6 +940,14 @@ export function setupDiscordBot(opts: {
           method: typeof event?.method === "string" ? event.method : null,
         });
         return;
+      }
+      if (event?.type === "ui-dismiss" || event?.type === "ui_prompt_end") {
+        void mirroredPrompts.settleForSession(
+          sessionId,
+          typeof event?.id === "string" ? event.id : null,
+          "answered_in_tui",
+        );
+        releaseGuildPromptOnlyTarget(sessionId);
       }
       router.handleUiRequest(sessionId, event, bridge);
       return;
@@ -948,6 +1149,7 @@ export function setupDiscordBot(opts: {
   const pickerContexts = new Map<string, PickerContext>();
   const jobLists = new Map<string, JobListContext>();
   const boardLists = new Map<string, string[]>();
+  const modalPromptSessions = new Map<string, string>();
 
   function rememberBounded<T>(map: Map<string, T>, key: string, value: T): void {
     map.set(key, value);
@@ -1215,16 +1417,30 @@ export function setupDiscordBot(opts: {
 
       const interactionChannelId = interaction?.channelId ?? interaction?.channel?.id ?? null;
       const boundGuildSessionId = resolveBoundGuildSession(interaction?.guildId, String(interactionChannelId ?? ""));
+      const isAskChannelInteraction = Boolean(
+        guildChannels &&
+        config.guildId &&
+        interaction?.guildId === config.guildId &&
+        guildChannels.isAskChannel(String(interactionChannelId ?? "")),
+      );
       const modalOpen = customId.match(/^answer-modal:([^:]+)$/);
       if (modalOpen) {
         const promptId = modalOpen[1];
-        const owned = (boundGuildSessionId
-          ? promptById(guildRuntimeState.pendingPrompts, promptId, boundGuildSessionId)
-          : null)
+        const tracked = (isAskChannelInteraction || boundGuildSessionId)
+          ? (mirroredPrompts.lookupByMessageId(interaction.message?.id)
+            ?? mirroredPrompts.lookupByPromptId(promptId, boundGuildSessionId))
+          : null;
+        const guildOwned = (isAskChannelInteraction || boundGuildSessionId)
+          ? promptById(guildRuntimeState.pendingPrompts, promptId, tracked?.sessionId ?? boundGuildSessionId)
+          : null;
+        const owned = guildOwned
           ?? promptById(state.pendingPrompts, promptId, router.interactionThreadSession(interactionChannelId));
         if (!owned) {
           await acknowledge(interaction, "That prompt is no longer waiting.");
           return;
+        }
+        if (guildOwned) {
+          rememberBounded(modalPromptSessions, `${interaction.user.id}:${promptId}`, guildOwned.sessionId);
         }
         const modal = new ModalBuilder()
           .setCustomId(`answer-submit:${promptId}`)
@@ -1246,8 +1462,12 @@ export function setupDiscordBot(opts: {
       const answer = customId.match(/^answer:([^:]+):(.+)$/);
       if (answer) {
         const [, promptId, choice] = answer;
-        const guildPrompt = boundGuildSessionId
-          ? promptById(guildRuntimeState.pendingPrompts, promptId, boundGuildSessionId)
+        const tracked = (isAskChannelInteraction || boundGuildSessionId)
+          ? (mirroredPrompts.lookupByMessageId(interaction.message?.id)
+            ?? mirroredPrompts.lookupByPromptId(promptId, boundGuildSessionId))
+          : null;
+        const guildPrompt = (isAskChannelInteraction || boundGuildSessionId)
+          ? promptById(guildRuntimeState.pendingPrompts, promptId, tracked?.sessionId ?? boundGuildSessionId)
           : null;
         const prompt = guildPrompt
           ?? promptById(state.pendingPrompts, promptId, router.interactionThreadSession(interactionChannelId));
@@ -1257,7 +1477,20 @@ export function setupDiscordBot(opts: {
         }
         const raw = interaction.isStringSelectMenu?.() ? String(Number(interaction.values?.[0]) + 1) : choice;
         if (guildPrompt) {
-          bridge.answer(guildRuntimeState, String(raw), (content) => void acknowledge(interaction, content), guildPrompt.sessionId);
+          const answered = bridge.answer(
+            guildRuntimeState,
+            String(raw),
+            (content) => void acknowledge(interaction, content),
+            guildPrompt.sessionId,
+          );
+          if (answered) {
+            const outcome = /^\/(cancel|dismiss)$/i.test(String(raw).trim()) ? "cancelled" : "answered";
+            releaseGuildPromptOnlyTarget(guildPrompt.sessionId);
+            void mirroredPrompts.settle(`${guildPrompt.sessionId}:${guildPrompt.id}`, outcome, {
+              skipChannelId: String(interactionChannelId ?? ""),
+              skipMessageId: String(interaction.message?.id ?? ""),
+            });
+          }
         } else {
           resolvePrompt(prompt, String(raw), state, interaction);
         }
@@ -1279,6 +1512,15 @@ export function setupDiscordBot(opts: {
 
     if (interaction.isMessageContextMenuCommand?.()) {
       const channelId = String(interaction.channelId ?? "");
+      if (
+        guildChannels &&
+        config.guildId &&
+        interaction.guildId === config.guildId &&
+        guildChannels.isAskChannel(channelId)
+      ) {
+        await acknowledge(interaction, "Use the prompt controls in `#ask-user`, or run this inside a session channel.");
+        return;
+      }
       const route = router.resolveInteractionRoute({
         kind: "message-context-menu",
         handler: "message-context-menu",
@@ -1340,20 +1582,36 @@ export function setupDiscordBot(opts: {
     if (interaction.isModalSubmit?.()) {
       const submit = String(interaction.customId || "").match(/^answer-submit:([^:]+)$/);
       if (!submit) return;
+      const promptId = submit[1];
       const interactionChannelId = interaction?.channelId ?? interaction?.channel?.id ?? null;
       const boundGuildSessionId = resolveBoundGuildSession(interaction?.guildId, String(interactionChannelId ?? ""));
-      const guildOwned = boundGuildSessionId
-        ? promptById(guildRuntimeState.pendingPrompts, submit[1], boundGuildSessionId)
+      const isAskChannelInteraction = Boolean(
+        guildChannels &&
+        config.guildId &&
+        interaction?.guildId === config.guildId &&
+        guildChannels.isAskChannel(String(interactionChannelId ?? "")),
+      );
+      const modalKey = `${interaction.user.id}:${promptId}`;
+      const preferredSid = modalPromptSessions.get(modalKey)
+        ?? mirroredPrompts.lookupByPromptId(promptId, boundGuildSessionId)?.sessionId
+        ?? boundGuildSessionId;
+      const guildOwned = (isAskChannelInteraction || boundGuildSessionId)
+        ? promptById(guildRuntimeState.pendingPrompts, promptId, preferredSid)
         : null;
       const owned = guildOwned
-        ?? promptById(state.pendingPrompts, submit[1], router.interactionThreadSession(interactionChannelId));
+        ?? promptById(state.pendingPrompts, promptId, router.interactionThreadSession(interactionChannelId));
       if (!owned) {
         await acknowledge(interaction, "That prompt is no longer waiting.");
         return;
       }
       const value = interaction.fields.getTextInputValue("value");
       const targetState = guildOwned ? guildRuntimeState : state;
-      bridge.answerLiteral(targetState, value, (content) => void acknowledge(interaction, content), owned.sessionId);
+      const answered = bridge.answerLiteral(targetState, value, (content) => void acknowledge(interaction, content), owned.sessionId);
+      if (guildOwned && answered) {
+        modalPromptSessions.delete(modalKey);
+        releaseGuildPromptOnlyTarget(guildOwned.sessionId);
+        void mirroredPrompts.settle(`${guildOwned.sessionId}:${guildOwned.id}`, "answered");
+      }
       return;
     }
 
@@ -1437,6 +1695,16 @@ export function setupDiscordBot(opts: {
         rememberBounded(boardLists, reply.id, boardSessionIds);
         log.debug("board list stored", { messageId: reply.id, sessions: boardSessionIds.length });
       }
+      return;
+    }
+
+    if (
+      guildChannels &&
+      config.guildId &&
+      interaction.guildId === config.guildId &&
+      guildChannels.isAskChannel(String(interaction.channelId ?? ""))
+    ) {
+      await acknowledge(interaction, "Run session commands inside that session's channel, or use the prompt buttons in `#ask-user`.");
       return;
     }
 
@@ -1592,6 +1860,16 @@ export function setupDiscordBot(opts: {
       return;
     }
 
+    if (
+      guildChannels &&
+      config.guildId &&
+      message.guildId === config.guildId &&
+      guildChannels.isAskChannel(String(message.channelId ?? ""))
+    ) {
+      await message.reply("Use the attached buttons, dropdown, or Answer button on a prompt to reply, or message the session's channel directly.").catch(() => {});
+      return;
+    }
+
     const gate = router.resolveMessageGate({
       userId,
       channelId: message.channelId,
@@ -1662,8 +1940,14 @@ export function setupDiscordBot(opts: {
         await message.reply("Nothing pending.").catch(() => {});
         return;
       }
+      const pendingGuildPrompt = isGuildSessionChannel && answerSession
+        ? guildRuntimeState.pendingPrompts?.[answerSession] ?? null
+        : null;
       const dismissed = bridge.answer(promptState, "/cancel", (content) => void message.reply(content).catch(() => {}), answerSession);
-      if (!isGuildSessionChannel && dismissed && answerSession && !(state.pendingPrompts ?? {})[answerSession]) {
+      if (isGuildSessionChannel && dismissed && pendingGuildPrompt) {
+        releaseGuildPromptOnlyTarget(pendingGuildPrompt.sessionId);
+        void mirroredPrompts.settle(`${pendingGuildPrompt.sessionId}:${pendingGuildPrompt.id}`, "cancelled");
+      } else if (!isGuildSessionChannel && dismissed && answerSession && !(state.pendingPrompts ?? {})[answerSession]) {
         router.releasePromptOnlyTarget(state, answerSession);
       }
       return;
@@ -1683,16 +1967,28 @@ export function setupDiscordBot(opts: {
     });
 
     if (hasPrompt) {
+      const pendingGuildPrompt = isGuildSessionChannel && answerSession
+        ? guildRuntimeState.pendingPrompts?.[answerSession] ?? null
+        : null;
       const outcome = bridge.handleInbound(
         promptState, text,
         (content) => void message.reply(content).catch(() => {}),
         answerSession,
       );
       if (outcome === "answered" || outcome === "cancelled") {
-        if (!isGuildSessionChannel && answerSession) router.releasePromptOnlyTarget(state, answerSession);
+        if (isGuildSessionChannel && pendingGuildPrompt) {
+          releaseGuildPromptOnlyTarget(pendingGuildPrompt.sessionId);
+          void mirroredPrompts.settle(`${pendingGuildPrompt.sessionId}:${pendingGuildPrompt.id}`, outcome);
+        } else if (!isGuildSessionChannel && answerSession) {
+          router.releasePromptOnlyTarget(state, answerSession);
+        }
         return;
       }
       if (outcome === "expired") {
+        if (isGuildSessionChannel && pendingGuildPrompt) {
+          releaseGuildPromptOnlyTarget(pendingGuildPrompt.sessionId);
+          void mirroredPrompts.settle(`${pendingGuildPrompt.sessionId}:${pendingGuildPrompt.id}`, "expired");
+        }
         await message.reply("The waiting prompt expired; sending your message as a new prompt.").catch(() => {});
         inbound = resolveInbound();
       } else if (outcome === "not-an-answer" && (promptState.pendingPrompt?.method === "confirm" || hasPrompt) && text) {
@@ -1827,12 +2123,23 @@ export function setupDiscordBot(opts: {
     if (guildChannels) {
       const liveSubagents = [...piClients.values()]
         .map((c: any) => c?.session)
-        .filter((s: any) => s && s.active && s.subagentChild === true && s.parentSessionId)
+        .filter((s: any) =>
+          s &&
+          s.active &&
+          s.subagentChild === true &&
+          s.parentSessionId &&
+          !shouldSkipSubagentThread({
+            subagentAgent: s.subagentAgent,
+            subagentName: s.subagentName,
+            disablePidash: s.disablePidash === true,
+          }),
+        )
         .map((s: any) => ({
           sessionId: String(s.sessionId),
           parentSessionId: String(s.parentSessionId),
           subagentAgent: s.subagentAgent ?? null,
           subagentName: s.subagentName ?? null,
+          disablePidash: s.disablePidash === true,
         }));
       await guildChannels.reconcileActiveSessions(
         active.map((session: any) => toGuildSessionDescriptor(String(session.sessionId), session)),
@@ -1859,6 +2166,7 @@ export function setupDiscordBot(opts: {
     if (shuttingDown) return;
     shuttingDown = true;
     for (const channelId of [...guildTypingTimers.keys()]) clearGuildChannelTyping(channelId);
+    mirroredPrompts.dispose();
     guildChannels?.dispose();
     router.shutdown();
     try { discord.destroy(); } catch {}
@@ -1881,6 +2189,8 @@ export function setupDiscordBot(opts: {
         guildId: null,
         activeCategoryId: null,
         archiveCategoryId: null,
+        askChannelId: null,
+        askChannelName: null,
         cleanupMode: config.channelCleanup,
         mappedSessions: [],
         mappedSubagents: [],

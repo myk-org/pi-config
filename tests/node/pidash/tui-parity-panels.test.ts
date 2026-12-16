@@ -1234,6 +1234,8 @@ describe("DiscordStatusSection (#1810)", () => {
       guildId: "999",
       activeCategoryId: "111",
       archiveCategoryId: "222",
+      askChannelId: "444",
+      askChannelName: "ask-user",
       cleanupMode: "archive",
       mappedSessions: [
         { sessionId: "1:/repo", channelId: "333", channelName: "main", projectName: "repo", categoryId: "111", status: "active" },
@@ -1255,6 +1257,8 @@ describe("DiscordStatusSection (#1810)", () => {
         guildId: "999",
         activeCategoryId: "111",
         archiveCategoryId: null,
+        askChannelId: "444",
+        askChannelName: "ask-user",
         cleanupMode: "archive",
         mappedSessions: [
           { sessionId: "1:/repo", channelId: "333", channelName: "main", projectName: "repo", categoryId: "111", status: "active" },

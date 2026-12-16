@@ -9,8 +9,11 @@ import { after, describe, it } from "node:test";
 import {
   buildPrivateChannelOverwrites,
   createGuildChannelManager,
+  createMirroredPromptTracker,
   DEFAULT_ACTIVE_CATEGORY_NAME,
   DEFAULT_ARCHIVE_CATEGORY_NAME,
+  DEFAULT_ASK_CHANNEL_NAME,
+  DEFAULT_ASK_CHANNEL_TOPIC,
   deriveProjectName,
   deriveSessionChannelBaseName,
   disambiguateChannelName,
@@ -18,17 +21,30 @@ import {
   DISCORD_CHANNEL_NAME_LIMIT,
   DISCORD_TOPIC_LIMIT,
   encodeSessionTopic,
+  formatAskUserMirrorBody,
+  formatBackfillMessages,
+  formatSessionHeaderCard,
+  formatSettledPromptBody,
   formatSubagentThreadName,
+  isAskChannelTopic,
   isPermissionOverwriteError,
   parseSessionTopic,
   planArchivePrune,
+  planCategoryPositions,
+  planSessionChannelPositions,
   sanitizeChannelSlug,
   shortSessionHash,
+  shouldSkipSubagentThread,
   type GuildChannelPort,
   type GuildChannelRecord,
   type PermissionOverwriteSpec,
+  type SessionBackfillTurn,
 } from "../../../extensions/pidash/discord-guild-channels.ts";
-import type { PersistedGuildChannel, PersistedGuildSubagent } from "../../../extensions/shared/chat/chat-state.ts";
+import type {
+  PersistedGuildAskChannel,
+  PersistedGuildChannel,
+  PersistedGuildSubagent,
+} from "../../../extensions/shared/chat/chat-state.ts";
 
 // ── Pure planner tests ───────────────────────────────────────────────────────
 
@@ -143,7 +159,7 @@ describe("deriveSessionChannelBaseName", () => {
     );
   });
 
-  it("uses gitBranch and ignores session prompt name for main repo sessions", () => {
+  it("uses projectName or comsName for main repo sessions and ignores gitBranch and prompt text", () => {
     assert.equal(
       deriveSessionChannelBaseName(
         {
@@ -151,26 +167,98 @@ describe("deriveSessionChannelBaseName", () => {
           cwd: "/home/user/git/pi-config",
           name: "I had to start new session error error message",
           comsName: "pi-config",
-          gitBranch: "main",
+          gitBranch: "stage",
         },
         "pi-config",
       ),
-      "main",
+      "pi-config",
     );
   });
 
-  it("falls back to main when gitBranch is missing on a main repo session", () => {
+  it("uses projectName when comsName and gitBranch are absent on a main repo session", () => {
     assert.equal(
       deriveSessionChannelBaseName(
         {
           sessionId: "5:/home/user/git/rootcoz",
           cwd: "/home/user/git/rootcoz",
           name: "check whats need to be tested last release",
+          gitBranch: "main",
         },
         "rootcoz",
       ),
-      "main",
+      "rootcoz",
     );
+  });
+});
+
+describe("session header card and history backfill helpers", () => {
+  it("formats a concise Session Header card with project, branch, model, cwd, and state", () => {
+    const header = formatSessionHeaderCard(
+      { cwd: "/git/pi-config", gitBranch: "stage", model: "gemini-4-neon", working: true },
+      "pi-config",
+    );
+    assert.ok(header.includes("**pi-config**"));
+    assert.ok(header.includes("working"));
+    assert.ok(header.includes("`stage`"));
+    assert.ok(header.includes("`gemini-4-neon`"));
+    assert.ok(header.includes("`/git/pi-config`"));
+  });
+
+  it("formats only the last 10 user/assistant turns into Discord-safe 2000-char chunks", () => {
+    const turns: SessionBackfillTurn[] = Array.from({ length: 14 }, (_, i) => ({
+      role: i % 2 === 0 ? "user" : "assistant",
+      text: `turn-${i + 1} ${"x".repeat(250)}`,
+    }));
+    const chunks = formatBackfillMessages(turns, 10);
+    const joined = chunks.join("\n\n");
+    assert.equal(joined.includes("turn-1 "), false);
+    assert.equal(joined.includes("turn-4 "), false);
+    assert.equal(joined.includes("turn-5 "), true);
+    assert.equal(joined.includes("turn-14 "), true);
+    assert.ok(chunks.every((c) => c.length <= 2000));
+  });
+
+  it("identifies background Dream workers for subagent thread exclusion", () => {
+    assert.equal(shouldSkipSubagentThread({ subagentName: "Dream", subagentAgent: "worker" }), true);
+    assert.equal(shouldSkipSubagentThread({ subagentName: "dream consolidation", subagentAgent: "worker" }), true);
+    assert.equal(shouldSkipSubagentThread({ subagentName: "check", subagentAgent: "dream" }), true);
+    assert.equal(shouldSkipSubagentThread({ subagentName: "Push fixes", subagentAgent: "git-expert", disablePidash: true }), true);
+    assert.equal(shouldSkipSubagentThread({ subagentName: "Push fixes", subagentAgent: "git-expert" }), false);
+  });
+});
+
+describe("PiDash 1:1 sidebar ordering planners", () => {
+  it("plans alphabetical category position updates only for out-of-order categories", () => {
+    const updates = planCategoryPositions([
+      { id: "c-root", name: "rootcoz", position: 0 },
+      { id: "c-mtv", name: "mtv-qe-casc-main", position: 1 },
+      { id: "c-pi", name: "pi-config", position: 2 },
+    ]);
+    assert.deepEqual(updates, [
+      { channelId: "c-mtv", position: 0 },
+      { channelId: "c-pi", position: 1 },
+      { channelId: "c-root", position: 2 },
+    ]);
+
+    const alreadyOrdered = planCategoryPositions([
+      { id: "c-mtv", name: "mtv-qe-casc-main", position: 0 },
+      { id: "c-pi", name: "pi-config", position: 1 },
+      { id: "c-root", name: "rootcoz", position: 2 },
+    ]);
+    assert.deepEqual(alreadyOrdered, []);
+  });
+
+  it("plans main session first followed by peers alphabetically inside a project category", () => {
+    const updates = planSessionChannelPositions([
+      { id: "ch-peer-b", name: "pr-1810-discord-channels", position: 0, isPeerOrWorktree: true },
+      { id: "ch-peer-a", name: "pr-1807-cwd-boundary", position: 1, isPeerOrWorktree: true },
+      { id: "ch-main", name: "pi-config", position: 2, isPeerOrWorktree: false },
+    ]);
+    // ch-peer-a is already at target index 1, so only out-of-order channels emit updates
+    assert.deepEqual(updates, [
+      { channelId: "ch-main", position: 0 },
+      { channelId: "ch-peer-b", position: 2 },
+    ]);
   });
 });
 
@@ -329,13 +417,18 @@ describe("planArchivePrune", () => {
 
 function createFakeGuildPort(opts: {
   activeCategoryId?: string | null;
+  archiveCategoryId?: string | null;
+  askChannelId?: string | null;
   cleanupMode?: "archive" | "delete" | "keep";
   allowedUsers?: string[];
   allowAll?: boolean;
   initialChannels?: GuildChannelRecord[];
   initialMappings?: Record<string, PersistedGuildChannel>;
   initialSubagents?: Record<string, PersistedGuildSubagent>;
+  initialAskChannel?: PersistedGuildAskChannel | null;
   liveSessions?: Set<string>;
+  nonEmptyChannelIds?: Set<string>;
+  recentMessages?: Record<string, SessionBackfillTurn[]>;
   failOverwrites?: boolean;
   failPublicThread?: boolean;
   failDeleteIds?: Set<string>;
@@ -344,14 +437,18 @@ function createFakeGuildPort(opts: {
 } = {}) {
   const channels: GuildChannelRecord[] = [...(opts.initialChannels ?? [])];
   const liveSessions = opts.liveSessions ?? new Set<string>();
+  const nonEmptyChannelIds = opts.nonEmptyChannelIds ?? new Set<string>();
   const createdOverwrites: Array<PermissionOverwriteSpec[] | undefined> = [];
   const appliedOverwrites: Array<{ channelId: string; overwrites: PermissionOverwriteSpec[] }> = [];
   const renames: Array<{ channelId: string; name: string }> = [];
+  const positionUpdates: Array<{ channelId: string; position: number }> = [];
   const createdThreads: Array<{ parentChannelId: string; threadId: string; threadName: string; starterMessage: string }> = [];
   const sentMessages: Array<{ channelId: string; text: string }> = [];
+  const silentMessages: Array<{ channelId: string; text: string }> = [];
   const archivedThreads: string[] = [];
   const unarchivedThreads: string[] = [];
   const persistedSubagents: Array<Record<string, PersistedGuildSubagent>> = [];
+  const persistedAskChannels: Array<PersistedGuildAskChannel | null> = [];
   const deletedIds: string[] = [];
   const moves: Array<{ channelId: string; parentId: string | null }> = [];
   const boundEvents: Array<{ sessionId: string; channelId: string | null }> = [];
@@ -367,6 +464,8 @@ function createFakeGuildPort(opts: {
   const port: GuildChannelPort = {
     guildId: "guild-1",
     activeCategoryId: opts.activeCategoryId ?? null,
+    archiveCategoryId: opts.archiveCategoryId ?? null,
+    askChannelId: opts.askChannelId ?? null,
     cleanupMode: opts.cleanupMode ?? "archive",
     allowedUsers: new Set(opts.allowedUsers ?? ["user-1"]),
     allowAll: opts.allowAll ?? false,
@@ -386,7 +485,7 @@ function createFakeGuildPort(opts: {
       channels.push(rec);
       return { ...rec };
     },
-    createTextChannel: async ({ name, parentId, topic, permissionOverwrites }) => {
+    createTextChannel: async ({ name, parentId, position, topic, permissionOverwrites }) => {
       createdOverwrites.push(permissionOverwrites);
       if (opts.failOverwrites && permissionOverwrites && permissionOverwrites.length > 0) {
         const err = Object.assign(new Error("Missing Permissions (ManageRoles)"), { code: 50013 });
@@ -397,6 +496,7 @@ function createFakeGuildPort(opts: {
         name,
         type: "text",
         parentId,
+        position: typeof position === "number" ? position : channels.length,
         topic,
         createdTimestamp: ++nowMs,
       };
@@ -406,10 +506,21 @@ function createFakeGuildPort(opts: {
     applyChannelOverwrites: async (channelId, overwrites) => {
       appliedOverwrites.push({ channelId, overwrites });
     },
+    setChannelPosition: async (channelId, position) => {
+      positionUpdates.push({ channelId, position });
+      const ch = channels.find((c) => c.id === channelId);
+      if (ch) ch.position = position;
+    },
     renameChannel: async (channelId, name) => {
       renames.push({ channelId, name });
       const ch = channels.find((c) => c.id === channelId);
       if (ch) ch.name = name;
+    },
+    hasChannelMessages: async (channelId) => nonEmptyChannelIds.has(channelId),
+    getRecentSessionMessages: (sessionId, limit) => (opts.recentMessages?.[sessionId] ?? []).slice(-limit),
+    sendSilentChannelMessage: async (channelId, text) => {
+      silentMessages.push({ channelId, text });
+      nonEmptyChannelIds.add(channelId);
     },
     createPublicThread: async (parentChannelId, { starterMessage, threadName }) => {
       if (opts.failPublicThread) {
@@ -450,6 +561,8 @@ function createFakeGuildPort(opts: {
     onMappingsChanged: (m) => persistedSnapshots.push(m),
     initialSubagents: opts.initialSubagents,
     onSubagentsChanged: (s) => persistedSubagents.push(s),
+    initialAskChannel: opts.initialAskChannel ?? null,
+    onAskChannelChanged: (a) => persistedAskChannels.push(a),
     onChannelBound: (sessionId, channelId) => boundEvents.push({ sessionId, channelId }),
     reconnectGraceMs: opts.reconnectGraceMs ?? 15_000,
     maxChannelsPerCategory: opts.maxChannelsPerCategory ?? DISCORD_CATEGORY_CHANNEL_LIMIT,
@@ -477,11 +590,14 @@ function createFakeGuildPort(opts: {
     createdOverwrites,
     appliedOverwrites,
     renames,
+    positionUpdates,
     createdThreads,
     sentMessages,
+    silentMessages,
     archivedThreads,
     unarchivedThreads,
     persistedSubagents,
+    persistedAskChannels,
     deletedIds,
     moves,
     boundEvents,
@@ -506,7 +622,7 @@ function createFakeGuildPort(opts: {
 }
 
 describe("createGuildChannelManager lifecycle", () => {
-  it("auto-creates a per-project category with a clean branch-named private text channel", async () => {
+  it("auto-creates a per-project category with a project-named private text channel at position 0", async () => {
     const fake = createFakeGuildPort({ allowedUsers: ["u1"], liveSessions: new Set(["10:/work/pi-config"]) });
     const mgr = createGuildChannelManager(fake.port);
 
@@ -515,18 +631,111 @@ describe("createGuildChannelManager lifecycle", () => {
       cwd: "/work/pi-config",
       projectRoot: "/work/pi-config",
       name: "first user prompt must be ignored",
-      gitBranch: "main",
+      gitBranch: "stage",
     });
 
     assert.ok(created);
-    assert.equal(created.channelName, "main");
+    assert.equal(created.channelName, "pi-config");
     assert.equal(created.projectName, "pi-config");
     assert.equal(created.status, "active");
     const cat = fake.channels.find((c) => c.type === "category" && c.name === "pi-config");
+    const ch = fake.channels.find((c) => c.id === created.channelId);
     assert.ok(cat);
     assert.equal(created.categoryId, cat.id);
+    assert.equal(ch?.position, 0);
     assert.equal(fake.createdOverwrites[0]?.[0]?.deny?.[0], "ViewChannel");
     assert.equal(mgr.sessionIdForChannel(created.channelId), "10:/work/pi-config");
+    mgr.dispose();
+  });
+
+  it("backfills silent Session Header and last 10 turns on a newly created channel", async () => {
+    const fake = createFakeGuildPort({
+      liveSessions: new Set(["10:/work/pi-config"]),
+      recentMessages: {
+        "10:/work/pi-config": [
+          { role: "user", text: "Check tests" },
+          { role: "assistant", text: "All tests pass." },
+        ],
+      },
+    });
+    const mgr = createGuildChannelManager(fake.port);
+
+    const created = await mgr.ensureSessionChannel({
+      sessionId: "10:/work/pi-config",
+      cwd: "/work/pi-config",
+      projectRoot: "/work/pi-config",
+      gitBranch: "stage",
+      model: "gemini-4-neon",
+    });
+
+    assert.ok(created);
+    const msgs = fake.silentMessages.filter((m) => m.channelId === created.channelId);
+    assert.equal(msgs.length, 2);
+    assert.ok(msgs[0]?.text.includes("`stage`"));
+    assert.ok(msgs[1]?.text.includes("**You:** Check tests"));
+    assert.ok(msgs[1]?.text.includes("**Assistant:** All tests pass."));
+    mgr.dispose();
+  });
+
+  it("skips backfill on restart when a reused session channel already has messages", async () => {
+    const fake = createFakeGuildPort({
+      initialChannels: [
+        { id: "cat-pi", name: "pi-config", type: "category", parentId: null },
+        { id: "ch-existing", name: "pi-config", type: "text", parentId: "cat-pi", position: 0, topic: "pi-session:10:/work/pi-config | cwd:/work/pi-config" },
+      ],
+      nonEmptyChannelIds: new Set(["ch-existing"]),
+      liveSessions: new Set(["10:/work/pi-config"]),
+      recentMessages: {
+        "10:/work/pi-config": [{ role: "user", text: "Already posted" }],
+      },
+    });
+    const mgr = createGuildChannelManager(fake.port);
+
+    await mgr.ensureSessionChannel({
+      sessionId: "10:/work/pi-config",
+      cwd: "/work/pi-config",
+      projectRoot: "/work/pi-config",
+      gitBranch: "main",
+    });
+
+    assert.equal(fake.silentMessages.length, 0);
+    mgr.dispose();
+  });
+
+  it("sweeps leftover archived session channels and empty default Pi Archive on delete-mode startup", async () => {
+    const fake = createFakeGuildPort({
+      cleanupMode: "delete",
+      initialChannels: [
+        { id: "cat-arch", name: DEFAULT_ARCHIVE_CATEGORY_NAME, type: "category", parentId: null },
+        { id: "ch-dead", name: "old-peer", type: "text", parentId: "cat-arch", topic: "pi-session:99:/dead | cwd:/dead" },
+      ],
+      liveSessions: new Set(),
+    });
+    const mgr = createGuildChannelManager(fake.port);
+
+    await mgr.reconcileActiveSessions([]);
+
+    assert.equal(fake.deletedIds.includes("ch-dead"), true);
+    assert.equal(fake.deletedIds.includes("cat-arch"), true);
+    mgr.dispose();
+  });
+
+  it("preserves explicit DISCORD_ARCHIVE_CATEGORY_ID during delete-mode startup sweep", async () => {
+    const fake = createFakeGuildPort({
+      cleanupMode: "delete",
+      archiveCategoryId: "cat-explicit-arch",
+      initialChannels: [
+        { id: "cat-explicit-arch", name: DEFAULT_ARCHIVE_CATEGORY_NAME, type: "category", parentId: null },
+        { id: "ch-dead", name: "old-peer", type: "text", parentId: "cat-explicit-arch", topic: "pi-session:99:/dead | cwd:/dead" },
+      ],
+      liveSessions: new Set(),
+    });
+    const mgr = createGuildChannelManager(fake.port);
+
+    await mgr.reconcileActiveSessions([]);
+
+    assert.equal(fake.deletedIds.includes("ch-dead"), true);
+    assert.equal(fake.deletedIds.includes("cat-explicit-arch"), false);
     mgr.dispose();
   });
 
@@ -557,7 +766,7 @@ describe("createGuildChannelManager lifecycle", () => {
     });
 
     assert.ok(main && wt && peer);
-    assert.equal(main.channelName, "main");
+    assert.equal(main.channelName, "pi-config");
     assert.equal(wt.channelName, "wt-a");
     assert.equal(peer.channelName, "pr-1807-cwd-boundary");
     assert.equal(main.categoryId, wt.categoryId);
@@ -581,8 +790,8 @@ describe("createGuildChannelManager lifecycle", () => {
 
     assert.equal(s1?.categoryId, "cat-explicit");
     assert.equal(s2?.categoryId, "cat-explicit");
-    assert.equal(s1?.channelName, "pi-config-main");
-    assert.equal(s2?.channelName, "rootcoz-main");
+    assert.equal(s1?.channelName, "pi-config");
+    assert.equal(s2?.channelName, "rootcoz");
     assert.equal(fake.channels.filter((c) => c.type === "category").length, 1);
     mgr.dispose();
   });
@@ -664,7 +873,7 @@ describe("createGuildChannelManager lifecycle", () => {
     const projectCat = fake.channels.find((c) => c.type === "category" && c.name === "pi-config");
     assert.ok(projectCat);
     assert.deepEqual(fake.moves, [{ channelId: "ch-bad", parentId: projectCat.id }]);
-    assert.deepEqual(fake.renames, [{ channelId: "ch-bad", name: "main" }]);
+    assert.deepEqual(fake.renames, [{ channelId: "ch-bad", name: "pi-config" }]);
     assert.ok(fake.deletedIds.includes("cat-legacy"));
     mgr.dispose();
   });
@@ -695,7 +904,7 @@ describe("createGuildChannelManager lifecycle", () => {
     });
 
     assert.ok(created);
-    assert.equal(created.channelName, "main");
+    assert.equal(created.channelName, "repo");
     assert.equal(created.projectName, "repo");
     assert.equal(fake.createdOverwrites.length, 2);
     assert.ok((fake.createdOverwrites[0]?.length ?? 0) > 0);
@@ -761,8 +970,8 @@ describe("createGuildChannelManager lifecycle", () => {
 
     assert.ok(r1 && r2);
     assert.notEqual(r1.channelName, r2.channelName);
-    assert.equal(r1.channelName, "main");
-    assert.equal(r2.channelName, `main-${shortSessionHash("32:/work/same")}`);
+    assert.equal(r1.channelName, "same");
+    assert.equal(r2.channelName, `same-${shortSessionHash("32:/work/same")}`);
     mgr.dispose();
   });
 
@@ -778,6 +987,7 @@ describe("createGuildChannelManager lifecycle", () => {
           parentId: "cat-arch",
           topic: "pi-session:40:/work/pi-config | cwd:/work/pi-config",
         },
+        { id: "ch-ask", name: DEFAULT_ASK_CHANNEL_NAME, type: "text", parentId: null, topic: DEFAULT_ASK_CHANNEL_TOPIC },
       ],
       liveSessions: new Set(["40:/work/pi-config"]),
     });
@@ -787,7 +997,7 @@ describe("createGuildChannelManager lifecycle", () => {
       { sessionId: "40:/work/pi-config", cwd: "/work/pi-config", gitBranch: "main" },
     ]);
 
-    assert.equal(fake.channels.filter((c) => c.type === "text").length, 1);
+    assert.equal(fake.channels.filter((c) => c.type === "text" && c.id !== "ch-ask").length, 1);
     assert.deepEqual(fake.moves, [{ channelId: "ch-existing", parentId: "cat-pi" }]);
     assert.equal(mgr.channelIdForSession("40:/work/pi-config"), "ch-existing");
     mgr.dispose();
@@ -1296,6 +1506,206 @@ describe("Level 3 read-only subagent threads", () => {
     assert.ok(fake.sentMessages.some((m) => m.channelId === sub.threadId && m.text.includes("still alive")));
     mgr.dispose();
   });
+  it("skips creating a thread for background Dream subagent workers", async () => {
+    const fake = createFakeGuildPort({ liveSessions: new Set(["16:/git/pi-config"]) });
+    const mgr = createGuildChannelManager(fake.port);
+
+    await mgr.ensureSessionChannel({ sessionId: "16:/git/pi-config", cwd: "/git/pi-config", gitBranch: "main" });
+    const dream = await mgr.ensureSubagentThread({
+      sessionId: "sub-dream",
+      parentSessionId: "16:/git/pi-config",
+      subagentAgent: "worker",
+      subagentName: "Dream",
+    });
+
+    assert.equal(dream, null);
+    assert.equal(fake.createdThreads.length, 0);
+    mgr.dispose();
+  });
+});
+
+describe("dedicated #ask-user channel (#1813)", () => {
+  it("recognizes pi-ask-user topic marker", () => {
+    assert.equal(isAskChannelTopic(DEFAULT_ASK_CHANNEL_TOPIC), true);
+    assert.equal(isAskChannelTopic("pi-ask-user"), true);
+    assert.equal(isAskChannelTopic("pi-session:1:/repo | cwd:/repo"), false);
+    assert.equal(isAskChannelTopic(null), false);
+  });
+
+  it("formats mirrored prompt body with project name, channel name, and jump link", () => {
+    const body = formatAskUserMirrorBody({
+      projectName: "pi-config",
+      channelName: "main",
+      sessionChannelId: "ch-42",
+      body: "Approve command?",
+    });
+    assert.equal(body, "**[pi-config / #main]** <#ch-42>\nApprove command?");
+  });
+
+  it("formats mirrored prompt body cleanly on cold start without a session channel", () => {
+    const body = formatAskUserMirrorBody({
+      projectName: "pi-config",
+      channelName: null,
+      sessionChannelId: null,
+      body: "Approve command?",
+    });
+    assert.equal(body, "**[pi-config]**\nApprove command?");
+  });
+
+  it("caps settled prompt body within Discord's 2000-character limit", () => {
+    const settled = formatSettledPromptBody("x".repeat(2050), "answered");
+    assert.ok(settled.length <= 2000);
+    assert.ok(settled.endsWith("\n\n✅ Answered"));
+  });
+
+  it("auto-creates a private #ask-user channel with pi-ask-user topic on ensureAskChannel", async () => {
+    const fake = createFakeGuildPort({ allowedUsers: ["u1"] });
+    const mgr = createGuildChannelManager(fake.port);
+
+    const ask = await mgr.ensureAskChannel();
+    assert.ok(ask);
+    assert.equal(ask.channelName, DEFAULT_ASK_CHANNEL_NAME);
+    assert.equal(mgr.getAskChannelId(), ask.channelId);
+    assert.equal(mgr.isAskChannel(ask.channelId), true);
+    assert.equal(fake.createdOverwrites[0]?.[0]?.deny?.[0], "ViewChannel");
+    const created = fake.channels.find((c) => c.id === ask.channelId);
+    assert.equal(created?.parentId, null);
+    assert.equal(isAskChannelTopic(created?.topic), true);
+    mgr.dispose();
+  });
+
+  it("reuses existing #ask-user channel by topic marker on restart without duplicating", async () => {
+    const fake = createFakeGuildPort({
+      allowedUsers: ["u1"],
+      initialChannels: [
+        { id: "ch-ask-existing", name: "ask-user", type: "text", parentId: null, topic: DEFAULT_ASK_CHANNEL_TOPIC },
+      ],
+    });
+    const mgr = createGuildChannelManager(fake.port);
+
+    const ask = await mgr.ensureAskChannel();
+    assert.equal(ask?.channelId, "ch-ask-existing");
+    assert.equal(fake.channels.filter((c) => c.type === "text").length, 1);
+    assert.equal(fake.appliedOverwrites[0]?.channelId, "ch-ask-existing");
+    assert.equal(fake.appliedOverwrites[0]?.overwrites[0]?.deny?.[0], "ViewChannel");
+    mgr.dispose();
+  });
+
+  it("reuses explicit DISCORD_ASK_CHANNEL_ID override with private overwrites", async () => {
+    const fake = createFakeGuildPort({
+      askChannelId: "ch-custom-ask",
+      allowedUsers: ["u1"],
+      initialChannels: [
+        { id: "ch-custom-ask", name: "approvals", type: "text", parentId: null, topic: "My custom topic" },
+      ],
+    });
+    const mgr = createGuildChannelManager(fake.port);
+
+    const ask = await mgr.ensureAskChannel();
+    assert.equal(ask?.channelId, "ch-custom-ask");
+    assert.equal(ask?.channelName, "approvals");
+    assert.equal(fake.appliedOverwrites[0]?.channelId, "ch-custom-ask");
+    mgr.dispose();
+  });
+
+  it("excludes #ask-user from archive category pruning", () => {
+    const channels: GuildChannelRecord[] = [
+      { id: "ch-ask", name: "ask-user", type: "text", parentId: "cat-arch", topic: DEFAULT_ASK_CHANNEL_TOPIC, createdTimestamp: 1 },
+      { id: "ch-old", name: "old", type: "text", parentId: "cat-arch", topic: "pi-session:1:/old", createdTimestamp: 2 },
+    ];
+    const prune = planArchivePrune(channels, 2, 1);
+    assert.deepEqual(prune.toDelete.map((c) => c.id), ["ch-old"]);
+  });
+
+  it("preserves #ask-user during /cleanup", async () => {
+    const fake = createFakeGuildPort({
+      initialChannels: [
+        { id: "cat-arch", name: DEFAULT_ARCHIVE_CATEGORY_NAME, type: "category", parentId: null },
+        { id: "ch-ask", name: "ask-user", type: "text", parentId: "cat-arch", topic: DEFAULT_ASK_CHANNEL_TOPIC, createdTimestamp: 1 },
+        { id: "ch-old", name: "old", type: "text", parentId: "cat-arch", topic: "pi-session:1:/old", createdTimestamp: 2 },
+      ],
+    });
+    const mgr = createGuildChannelManager(fake.port);
+    const cleaned = await mgr.cleanupArchived();
+    assert.equal(cleaned.deleted, 1);
+    assert.equal(fake.deletedIds.includes("ch-ask"), false);
+    mgr.dispose();
+  });
+});
+
+describe("createMirroredPromptTracker (#1813)", () => {
+  it("disables every mirrored prompt message once on settlement", async () => {
+    const disabled: Array<{ channelId: string; messageId: string; content: string }> = [];
+    const tracker = createMirroredPromptTracker({
+      disableMessage: async (channelId, messageId, content) => {
+        disabled.push({ channelId, messageId, content });
+      },
+    });
+
+    const key = tracker.register({ sessionId: "s1", promptId: "p1", ttlMs: 60_000 });
+    await tracker.attachMessage(key, { channelId: "ch-sess", messageId: "m-sess", body: "Session prompt" });
+    await tracker.attachMessage(key, { channelId: "ch-ask", messageId: "m-ask", body: "Ask prompt" });
+
+    const ok = await tracker.settle(key, "answered");
+    assert.equal(ok, true);
+    assert.equal(disabled.length, 2);
+    assert.ok(disabled.some((d) => d.messageId === "m-sess" && d.content.includes("✅ Answered")));
+    assert.ok(disabled.some((d) => d.messageId === "m-ask" && d.content.includes("✅ Answered")));
+    // Second settle is a no-op (prevents double settlement)
+    assert.equal(await tracker.settle(key, "answered"), false);
+    tracker.dispose();
+  });
+
+  it("immediately disables a late-arriving message attached after settlement", async () => {
+    const disabled: Array<{ channelId: string; messageId: string; content: string }> = [];
+    const tracker = createMirroredPromptTracker({
+      disableMessage: async (channelId, messageId, content) => {
+        disabled.push({ channelId, messageId, content });
+      },
+    });
+
+    const key = tracker.register({ sessionId: "s1", promptId: "p2", ttlMs: 60_000 });
+    await tracker.attachMessage(key, { channelId: "ch-sess", messageId: "m-sess", body: "Session prompt" });
+    await tracker.settle(key, "answered_in_tui");
+    await tracker.attachMessage(key, { channelId: "ch-ask", messageId: "m-ask-late", body: "Late ask prompt" });
+
+    assert.equal(disabled.length, 2);
+    assert.ok(disabled[1]?.messageId === "m-ask-late" && disabled[1]?.content.includes("✅ Answered in TUI"));
+    tracker.dispose();
+  });
+
+  it("expires pending mirrored prompts when the TTL timer fires", async () => {
+    const disabled: Array<{ channelId: string; messageId: string; content: string }> = [];
+    let onTimer: (() => void) | null = null;
+    let expiredCallbackFired = false;
+    const tracker = createMirroredPromptTracker({
+      disableMessage: async (channelId, messageId, content) => {
+        disabled.push({ channelId, messageId, content });
+      },
+      setTimer: (fn) => {
+        onTimer = fn;
+        return 1 as unknown as ReturnType<typeof setTimeout>;
+      },
+      clearTimer: () => {},
+    });
+
+    const key = tracker.register({
+      sessionId: "s1",
+      promptId: "p3",
+      ttlMs: 5_000,
+      onExpire: () => { expiredCallbackFired = true; },
+    });
+    await tracker.attachMessage(key, { channelId: "ch-sess", messageId: "m-1", body: "Q" });
+    await tracker.attachMessage(key, { channelId: "ch-ask", messageId: "m-2", body: "Ask Q" });
+
+    (onTimer as (() => void) | null)?.();
+    await new Promise((r) => setTimeout(r, 15));
+
+    assert.equal(expiredCallbackFired, true);
+    assert.equal(disabled.length, 2);
+    assert.ok(disabled.every((d) => d.content.includes("⏱ Expired")));
+    tracker.dispose();
+  });
 });
 
 // ── End-to-end bot wiring in dedicated guild mode ────────────────────────────
@@ -1317,11 +1727,13 @@ describe("setupDiscordBot dedicated guild channel mode wiring", () => {
     const discordJsPath = require_.resolve("discord.js");
     const previousCache = (require_.cache as any)[discordJsPath];
 
-    const sentByChannel = new Map<string, Array<{ content?: string; components?: any[] }>>();
+    const sentByChannel = new Map<string, Array<{ id: string; content?: string; components?: any[] }>>();
+    const editedMessages: Array<{ channelId: string; messageId: string; content: string; components?: any[] }> = [];
     const guildChannelsMap = new Map<string, any>();
     let seq = 500;
 
     function makeChannelObj(data: { id: string; name: string; type: number; parentId?: string | null; topic?: string | null }) {
+      const messagesById = new Map<string, any>();
       const ch: any = {
         id: data.id,
         name: data.name,
@@ -1332,12 +1744,20 @@ describe("setupDiscordBot dedicated guild channel mode wiring", () => {
         createdTimestamp: Date.now() + seq,
         isTextBased: () => data.type === 0,
         send: async (payload: any) => {
+          const msgId = `msg-${++seq}`;
           const list = sentByChannel.get(ch.id) ?? [];
-          list.push(payload);
+          list.push({ id: msgId, ...payload });
           sentByChannel.set(ch.id, list);
-          return {
-            id: `msg-${++seq}`,
-            edit: async () => {},
+          const msgObj = {
+            id: msgId,
+            edit: async (patch: any) => {
+              editedMessages.push({
+                channelId: ch.id,
+                messageId: msgId,
+                content: String(patch?.content ?? ""),
+                components: patch?.components,
+              });
+            },
             startThread: async (opts: any) => {
               const th = makeChannelObj({ id: `thread-${++seq}`, name: opts.name, type: 11, parentId: ch.id });
               th.setArchived = async () => {};
@@ -1345,10 +1765,12 @@ describe("setupDiscordBot dedicated guild channel mode wiring", () => {
               return th;
             },
           };
+          messagesById.set(msgId, msgObj);
+          return msgObj;
         },
         sendTyping: async () => {},
         messages: {
-          fetch: async () => ({ edit: async () => {} }),
+          fetch: async (id: string) => messagesById.get(id) ?? { edit: async () => {} },
         },
         permissionOverwrites: {
           set: async () => {},
@@ -1463,9 +1885,12 @@ describe("setupDiscordBot dedicated guild channel mode wiring", () => {
       assert.equal(status.guildId, "guild-99");
       assert.equal(status.mappedSessions.length, 1);
       assert.equal(status.mappedSessions[0]?.projectName, "alpha");
-      assert.equal(status.mappedSessions[0]?.channelName, "main");
+      assert.equal(status.mappedSessions[0]?.channelName, "alpha");
       assert.ok(status.mappedSessions[0]?.categoryId);
+      assert.ok(status.askChannelId);
+      assert.equal(status.askChannelName, "ask-user");
       const alphaChannelId = status.mappedSessions[0]!.channelId;
+      const askChannelId = status.askChannelId!;
 
       // Subagent session_connected must NEVER create a channel
       for (const hook of piEventHooks) {
@@ -1516,7 +1941,8 @@ describe("setupDiscordBot dedicated guild channel mode wiring", () => {
       assert.equal(sentToPi[0]?.payload.type, "prompt");
       assert.equal(sentToPi[0]?.payload.text, "run tests please");
 
-      // Interactive ask_user prompt delivers to #alpha and can be answered by button click
+      // Interactive ask_user prompt delivers to BOTH #alpha and #ask-user (cold-start parity),
+      // and answering from #ask-user resolves once and disables controls in #alpha.
       for (const hook of piEventHooks) {
         hook("101:/work/alpha", {
           type: "extension_ui_request",
@@ -1525,15 +1951,20 @@ describe("setupDiscordBot dedicated guild channel mode wiring", () => {
           title: "Deploy?",
         });
       }
-      await new Promise((r) => setTimeout(r, 15));
-      assert.ok((sentByChannel.get(alphaChannelId) ?? []).some((m) => String(m.content).includes("Deploy?")));
+      await new Promise((r) => setTimeout(r, 25));
+      const sessionPromptMsg = (sentByChannel.get(alphaChannelId) ?? []).find((m) => String(m.content).includes("Deploy?"));
+      const askPromptMsg = (sentByChannel.get(askChannelId) ?? []).find((m) => String(m.content).includes("Deploy?"));
+      assert.ok(sessionPromptMsg, "expected prompt in session channel");
+      assert.ok(askPromptMsg, "expected mirrored prompt in #ask-user");
+      assert.ok(String(askPromptMsg.content).includes(`<#${alphaChannelId}>`));
 
       const buttonAcks: string[] = [];
       for (const listener of clientInstance.listeners("interactionCreate")) {
         await listener({
           user: { id: "allowed-user", username: "alice" },
           guildId: "guild-99",
-          channelId: alphaChannelId,
+          channelId: askChannelId,
+          message: { id: askPromptMsg.id },
           customId: "answer:req-1:yes",
           isButton: () => true,
           isStringSelectMenu: () => false,
@@ -1541,8 +1972,76 @@ describe("setupDiscordBot dedicated guild channel mode wiring", () => {
           update: async (p: any) => buttonAcks.push(String(p.content)),
         });
       }
-      assert.ok(sentToPi.some((s) => s.payload.type === "extension_ui_response" && s.payload.id === "req-1" && s.payload.confirmed === true));
+      await new Promise((r) => setTimeout(r, 15));
+      assert.equal(
+        sentToPi.filter((s) => s.payload.type === "extension_ui_response" && s.payload.id === "req-1").length,
+        1,
+      );
       assert.equal(buttonAcks[0], "Answer sent.");
+      assert.ok(
+        editedMessages.some(
+          (e) => e.channelId === alphaChannelId && e.messageId === sessionPromptMsg.id && e.content.includes("✅ Answered") && Array.isArray(e.components) && e.components.length === 0,
+        ),
+        "expected session channel prompt controls to be disabled after #ask-user answer",
+      );
+
+      // Second click on the session channel button must not double-answer
+      const staleAcks: string[] = [];
+      for (const listener of clientInstance.listeners("interactionCreate")) {
+        await listener({
+          user: { id: "allowed-user", username: "alice" },
+          guildId: "guild-99",
+          channelId: alphaChannelId,
+          message: { id: sessionPromptMsg.id },
+          customId: "answer:req-1:yes",
+          isButton: () => true,
+          isStringSelectMenu: () => false,
+          isRepliable: () => true,
+          update: async (p: any) => staleAcks.push(String(p.content)),
+        });
+      }
+      assert.equal(
+        sentToPi.filter((s) => s.payload.type === "extension_ui_response" && s.payload.id === "req-1").length,
+        1,
+      );
+      assert.equal(staleAcks[0], "That prompt is no longer waiting.");
+
+      // TUI dismiss (`ui-dismiss`) disables BOTH session channel and #ask-user messages
+      for (const hook of piEventHooks) {
+        hook("101:/work/alpha", {
+          type: "extension_ui_request",
+          id: "req-tui",
+          method: "confirm",
+          title: "Run migration?",
+        });
+      }
+      await new Promise((r) => setTimeout(r, 25));
+      const tuiSessMsg = (sentByChannel.get(alphaChannelId) ?? []).find((m) => String(m.content).includes("Run migration?"));
+      const tuiAskMsg = (sentByChannel.get(askChannelId) ?? []).find((m) => String(m.content).includes("Run migration?"));
+      assert.ok(tuiSessMsg && tuiAskMsg);
+      for (const hook of piEventHooks) {
+        hook("101:/work/alpha", { type: "ui-dismiss", id: "req-tui" });
+      }
+      await new Promise((r) => setTimeout(r, 20));
+      assert.ok(editedMessages.some((e) => e.messageId === tuiSessMsg.id && e.content.includes("✅ Answered in TUI")));
+      assert.ok(editedMessages.some((e) => e.messageId === tuiAskMsg.id && e.content.includes("✅ Answered in TUI")));
+
+      // Plain text message typed in #ask-user must NOT route to any session
+      const askPlainReplies: string[] = [];
+      const sendsBeforeAskPlain = sentToPi.length;
+      for (const listener of clientInstance.listeners("messageCreate")) {
+        await listener({
+          id: "m-ask-plain",
+          author: { id: "allowed-user", bot: false },
+          channelId: askChannelId,
+          guildId: "guild-99",
+          content: "hello random prompt",
+          attachments: new Map(),
+          reply: async (text: string) => askPlainReplies.push(text),
+        });
+      }
+      assert.equal(sentToPi.length, sendsBeforeAskPlain);
+      assert.match(askPlainReplies[0] ?? "", /attached buttons/i);
 
       // /cleanup in another guild is rejected (strictly pinned to DISCORD_GUILD_ID)
       const wrongGuildReplies: string[] = [];

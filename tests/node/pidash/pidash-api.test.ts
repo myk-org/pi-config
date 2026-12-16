@@ -832,6 +832,7 @@ describe("pidash loopback /api/* surface", () => {
         "DISCORD_GUILD_ID=999999999999999999",
         "DISCORD_CATEGORY_ID=222222222222222222",
         "DISCORD_ARCHIVE_CATEGORY_ID=333333333333333333",
+        "DISCORD_ASK_CHANNEL_ID=444444444444444444",
         "DISCORD_CHANNEL_CLEANUP=archive",
       ].join("\n"),
       "utf8",
@@ -841,6 +842,12 @@ describe("pidash loopback /api/* surface", () => {
       JSON.stringify({
         version: 2,
         users: {},
+        guildAskChannel: {
+          channelId: "444444444444444444",
+          channelName: "ask-user",
+          guildId: "999999999999999999",
+          updatedAt: 1_750_000_000_000,
+        },
         guildChannels: {
           "10:/repo/pi-config": {
             channelId: "ch-10",
@@ -868,6 +875,8 @@ describe("pidash loopback /api/* surface", () => {
       guildId: "999999999999999999",
       activeCategoryId: "222222222222222222",
       archiveCategoryId: "333333333333333333",
+      askChannelId: "444444444444444444",
+      askChannelName: "ask-user",
       cleanupMode: "archive",
       mappedSessions: [
         {
@@ -936,6 +945,8 @@ describe("pidash loopback /api/* surface", () => {
           guildId: "g-private",
           activeCategoryId: "cat-private",
           archiveCategoryId: "arch-private",
+          askChannelId: "ask-private",
+          askChannelName: "ask-user",
           cleanupMode: "archive",
           mappedSessions: [
             {
@@ -973,6 +984,8 @@ describe("pidash loopback /api/* surface", () => {
       guildId: null,
       activeCategoryId: null,
       archiveCategoryId: null,
+      askChannelId: null,
+      askChannelName: null,
       cleanupMode: "archive",
       mappedSessions: [],
       mappedSubagents: [],
@@ -1004,6 +1017,8 @@ describe("pidash loopback /api/* surface", () => {
           guildId: "g-live",
           activeCategoryId: "cat-live",
           archiveCategoryId: "cat-arch",
+          askChannelId: "ask-live",
+          askChannelName: "ask-user",
           cleanupMode: "delete",
           mappedSessions: [
             {
@@ -1030,6 +1045,8 @@ describe("pidash loopback /api/* surface", () => {
     );
     const live = (await invokeRouter(liveRouter, { urlPath: "/api/discord" })).response.json();
     assert.equal(live.guildId, "g-live");
+    assert.equal(live.askChannelId, "ask-live");
+    assert.equal(live.askChannelName, "ask-user");
     assert.equal(live.cleanupMode, "delete");
     assert.equal(live.mappedSessions.length, 1);
     assert.equal(live.mappedSubagents.length, 1);

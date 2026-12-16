@@ -904,11 +904,12 @@ Control your pi sessions from your phone via Discord DMs.
    # DISCORD_PROMPT_TTL_MS=600000
    # Optional: forum channel id for /board (one post per session)
    # DISCORD_FORUM_CHANNEL_ID=
-   # Optional: dedicated server mode (automatic text channel per top-level session)
+   # Optional: dedicated server mode (automatic text channel per top-level session + #ask-user)
    # DISCORD_GUILD_ID=
    # DISCORD_CATEGORY_ID=
    # DISCORD_ARCHIVE_CATEGORY_ID=
-   # DISCORD_CHANNEL_CLEANUP=archive
+   # DISCORD_ASK_CHANNEL_ID=
+   # DISCORD_CHANNEL_CLEANUP=delete
    EOF
    ```
 

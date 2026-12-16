@@ -27,7 +27,9 @@ export interface DiscordConfig {
   categoryId: string | null;
   /** Optional archive category id (auto-creates/reuses "Pi Archive" when unset and cleanup is "archive"). */
   archiveCategoryId: string | null;
-  /** Channel lifecycle policy on session disconnect ("archive" | "delete" | "keep"). */
+  /** Optional dedicated #ask-user channel id override (auto-creates/reuses #ask-user when unset in guild mode). */
+  askChannelId: string | null;
+  /** Channel lifecycle policy on session disconnect ("delete" | "archive" | "keep"). */
   channelCleanup: DiscordChannelCleanup;
   stateFile: string;
   envFile: string;
@@ -77,12 +79,12 @@ export function resolveDiscordConfig(
     : 10 * 60 * 1000;
 
   const rawCleanup = (env.DISCORD_CHANNEL_CLEANUP || "").trim().toLowerCase();
-  let channelCleanup: DiscordChannelCleanup = "archive";
+  let channelCleanup: DiscordChannelCleanup = "delete";
   if (rawCleanup) {
     if (VALID_CHANNEL_CLEANUP.has(rawCleanup as DiscordChannelCleanup)) {
       channelCleanup = rawCleanup as DiscordChannelCleanup;
     } else {
-      log.warn("invalid DISCORD_CHANNEL_CLEANUP, falling back to archive", {
+      log.warn("invalid DISCORD_CHANNEL_CLEANUP, falling back to delete", {
         value: env.DISCORD_CHANNEL_CLEANUP,
       });
     }
@@ -97,6 +99,7 @@ export function resolveDiscordConfig(
     guildId: (env.DISCORD_GUILD_ID || "").trim() || null,
     categoryId: (env.DISCORD_CATEGORY_ID || "").trim() || null,
     archiveCategoryId: (env.DISCORD_ARCHIVE_CATEGORY_ID || "").trim() || null,
+    askChannelId: (env.DISCORD_ASK_CHANNEL_ID || "").trim() || null,
     channelCleanup,
     promptTtlMs,
     stateFile: expandHome(env.PIDASH_DISCORD_STATE_FILE || "~/.pi/discord-state.json", home),
