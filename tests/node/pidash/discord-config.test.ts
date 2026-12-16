@@ -32,8 +32,54 @@ describe("discord-config guild channel settings", () => {
     assert.equal(res.config.categoryId, null);
     assert.equal(res.config.archiveCategoryId, null);
     assert.equal(res.config.askChannelId, null);
+    assert.equal(res.config.prChannelId, null);
+    assert.equal(res.config.prAlertsEnabled, true);
     assert.equal(res.config.channelCleanup, "delete");
     assert.equal("forumChannelId" in res.config, false);
+  });
+
+  it("enables prAlertsEnabled by default in guild mode", () => {
+    const res = resolveDiscordConfig({
+      ...baseEnv,
+      DISCORD_GUILD_ID: "999888777",
+    });
+    assert.equal(res.ok, true);
+    if (!res.ok) return;
+    assert.equal(res.config.prAlertsEnabled, true);
+    assert.equal(res.config.prChannelId, null);
+  });
+
+  it("disables prAlertsEnabled when DISCORD_PR_ALERTS is 0", () => {
+    const res = resolveDiscordConfig({
+      ...baseEnv,
+      DISCORD_GUILD_ID: "999888777",
+      DISCORD_PR_ALERTS: "0",
+    });
+    assert.equal(res.ok, true);
+    if (!res.ok) return;
+    assert.equal(res.config.prAlertsEnabled, false);
+  });
+
+  it("disables prAlertsEnabled when DISCORD_PR_ALERTS is false", () => {
+    const res = resolveDiscordConfig({
+      ...baseEnv,
+      DISCORD_GUILD_ID: "999888777",
+      DISCORD_PR_ALERTS: " false ",
+    });
+    assert.equal(res.ok, true);
+    if (!res.ok) return;
+    assert.equal(res.config.prAlertsEnabled, false);
+  });
+
+  it("parses explicit DISCORD_PR_CHANNEL_ID override", () => {
+    const res = resolveDiscordConfig({
+      ...baseEnv,
+      DISCORD_GUILD_ID: "999888777",
+      DISCORD_PR_CHANNEL_ID: " 555666777 ",
+    });
+    assert.equal(res.ok, true);
+    if (!res.ok) return;
+    assert.equal(res.config.prChannelId, "555666777");
   });
 
   it("parses explicit DISCORD_ASK_CHANNEL_ID override", () => {
@@ -101,5 +147,71 @@ describe("discord-config guild channel settings", () => {
     assert.equal(parsed.DISCORD_CATEGORY_ID, "666");
     assert.equal(parsed.DISCORD_ARCHIVE_CATEGORY_ID, "777");
     assert.equal(parsed.DISCORD_CHANNEL_CLEANUP, "delete");
+  });
+
+  it("does not enable voice STT from ambient OPENAI_API_KEY or GEMINI_API_KEY", () => {
+    const res = resolveDiscordConfig({
+      ...baseEnv,
+      OPENAI_API_KEY: "ambient-openai", // pragma: allowlist secret
+      GEMINI_API_KEY: "ambient-gemini", // pragma: allowlist secret
+      GOOGLE_API_KEY: "ambient-google", // pragma: allowlist secret
+    });
+    assert.equal(res.ok, true);
+    if (!res.ok) return;
+    assert.equal(res.config.voiceStt.backend, null);
+    assert.equal(res.config.voiceStt.model, null);
+  });
+
+  it("resolves Gemini voice STT config from explicit DISCORD_VOICE_STT_* variables", () => {
+    const res = resolveDiscordConfig({
+      ...baseEnv,
+      DISCORD_VOICE_STT_PROVIDER: "gemini",
+      DISCORD_VOICE_STT_API_KEY: "dummy-gemini-config-key", // pragma: allowlist secret
+      DISCORD_VOICE_STT_MODEL: "gemini-2.5-flash",
+    });
+    assert.equal(res.ok, true);
+    if (!res.ok) return;
+    assert.equal(res.config.voiceStt.backend, "gemini");
+    assert.equal(res.config.voiceStt.model, "gemini-2.5-flash");
+  });
+
+  it("expands explicit ${VAR} references in parseEnvFile from sourceEnv", () => {
+    const parsed = parseEnvFile(
+      "DISCORD_VOICE_STT_PROVIDER=gemini\nDISCORD_VOICE_STT_API_KEY=${GEMINI_API_KEY}\n",
+      { GEMINI_API_KEY: "dummy-from-os-env" }, // pragma: allowlist secret
+    );
+    assert.equal(parsed.DISCORD_VOICE_STT_API_KEY, "dummy-from-os-env");
+  });
+
+  it("expands unset ${MISSING_VAR} references to empty string so config fails closed", () => {
+    const parsed = parseEnvFile(
+      "DISCORD_VOICE_STT_PROVIDER=gemini\nDISCORD_VOICE_STT_API_KEY=${MISSING_VAR}\n",
+      {},
+    );
+    assert.equal(parsed.DISCORD_VOICE_STT_API_KEY, "");
+    const res = resolveDiscordConfig({ ...baseEnv, ...parsed });
+    assert.equal(res.ok, true);
+    if (!res.ok) return;
+    assert.equal(res.config.voiceStt.backend, null);
+    assert.match(res.config.voiceStt.configError ?? "", /DISCORD_VOICE_STT_API_KEY/);
+  });
+
+  it("leaves bare $dollar tokens untouched in parseEnvFile", () => {
+    const parsed = parseEnvFile(
+      "DISCORD_BOT_TOKEN=tok$dollar$value\n",
+      { dollar: "should-not-replace" },
+    );
+    assert.equal(parsed.DISCORD_BOT_TOKEN, "tok$dollar$value");
+  });
+
+  it("does not recursively expand ${VAR} values in parseEnvFile", () => {
+    const parsed = parseEnvFile(
+      "DISCORD_VOICE_STT_API_KEY=${FIRST_REF}\n",
+      {
+        FIRST_REF: "${SECOND_REF}",
+        SECOND_REF: "must-not-expand-recursively", // pragma: allowlist secret
+      },
+    );
+    assert.equal(parsed.DISCORD_VOICE_STT_API_KEY, "${SECOND_REF}");
   });
 });

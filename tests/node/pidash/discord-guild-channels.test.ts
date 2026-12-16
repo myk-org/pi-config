@@ -15,6 +15,8 @@ import {
   DEFAULT_ARCHIVE_CATEGORY_NAME,
   DEFAULT_ASK_CHANNEL_NAME,
   DEFAULT_ASK_CHANNEL_TOPIC,
+  DEFAULT_PR_CHANNEL_NAME,
+  DEFAULT_PR_CHANNEL_TOPIC,
   DEFAULT_WORK_STARTER_TEXT,
   deriveProjectName,
   deriveSessionChannelBaseName,
@@ -33,6 +35,7 @@ import {
   formatWorkThreadName,
   isAskChannelTopic,
   isPermissionOverwriteError,
+  isPrChannelTopic,
   isWorkThreadName,
   parseSessionTopic,
   planArchivePrune,
@@ -49,6 +52,7 @@ import {
 import type {
   PersistedGuildAskChannel,
   PersistedGuildChannel,
+  PersistedGuildPrChannel,
   PersistedGuildSubagent,
 } from "../../../extensions/shared/chat/chat-state.ts";
 
@@ -881,6 +885,8 @@ function createFakeGuildPort(opts: {
   activeCategoryId?: string | null;
   archiveCategoryId?: string | null;
   askChannelId?: string | null;
+  prChannelId?: string | null;
+  prAlertsEnabled?: boolean;
   cleanupMode?: "archive" | "delete" | "keep";
   allowedUsers?: string[];
   allowAll?: boolean;
@@ -888,10 +894,12 @@ function createFakeGuildPort(opts: {
   initialMappings?: Record<string, PersistedGuildChannel>;
   initialSubagents?: Record<string, PersistedGuildSubagent>;
   initialAskChannel?: PersistedGuildAskChannel | null;
+  initialPrChannel?: PersistedGuildPrChannel | null;
   liveSessions?: Set<string>;
   nonEmptyChannelIds?: Set<string>;
   recentMessages?: Record<string, SessionBackfillTurn[]>;
   failOverwrites?: boolean;
+  failApplyOverwrites?: boolean;
   failPublicThread?: boolean;
   failDeleteIds?: Set<string>;
   reconnectGraceMs?: number;
@@ -911,6 +919,7 @@ function createFakeGuildPort(opts: {
   const unarchivedThreads: string[] = [];
   const persistedSubagents: Array<Record<string, PersistedGuildSubagent>> = [];
   const persistedAskChannels: Array<PersistedGuildAskChannel | null> = [];
+  const persistedPrChannels: Array<PersistedGuildPrChannel | null> = [];
   const deletedIds: string[] = [];
   const moves: Array<{ channelId: string; parentId: string | null }> = [];
   const boundEvents: Array<{ sessionId: string; channelId: string | null }> = [];
@@ -928,6 +937,8 @@ function createFakeGuildPort(opts: {
     activeCategoryId: opts.activeCategoryId ?? null,
     archiveCategoryId: opts.archiveCategoryId ?? null,
     askChannelId: opts.askChannelId ?? null,
+    prChannelId: opts.prChannelId ?? null,
+    prAlertsEnabled: opts.prAlertsEnabled,
     cleanupMode: opts.cleanupMode ?? "archive",
     allowedUsers: new Set(opts.allowedUsers ?? ["user-1"]),
     allowAll: opts.allowAll ?? false,
@@ -967,6 +978,10 @@ function createFakeGuildPort(opts: {
     },
     applyChannelOverwrites: async (channelId, overwrites) => {
       appliedOverwrites.push({ channelId, overwrites });
+      if (opts.failApplyOverwrites && overwrites.length > 0) {
+        const err = Object.assign(new Error("Missing Permissions (ManageRoles)"), { code: 50013 });
+        throw err;
+      }
     },
     setChannelPosition: async (channelId, position) => {
       positionUpdates.push({ channelId, position });
@@ -1025,6 +1040,8 @@ function createFakeGuildPort(opts: {
     onSubagentsChanged: (s) => persistedSubagents.push(s),
     initialAskChannel: opts.initialAskChannel ?? null,
     onAskChannelChanged: (a) => persistedAskChannels.push(a),
+    initialPrChannel: opts.initialPrChannel ?? null,
+    onPrChannelChanged: (p) => persistedPrChannels.push(p),
     onChannelBound: (sessionId, channelId) => boundEvents.push({ sessionId, channelId }),
     reconnectGraceMs: opts.reconnectGraceMs ?? 15_000,
     maxChannelsPerCategory: opts.maxChannelsPerCategory ?? DISCORD_CATEGORY_CHANNEL_LIMIT,
@@ -1450,6 +1467,7 @@ describe("createGuildChannelManager lifecycle", () => {
           topic: "pi-session:40:/work/pi-config | cwd:/work/pi-config",
         },
         { id: "ch-ask", name: DEFAULT_ASK_CHANNEL_NAME, type: "text", parentId: null, topic: DEFAULT_ASK_CHANNEL_TOPIC },
+        { id: "ch-pr", name: DEFAULT_PR_CHANNEL_NAME, type: "text", parentId: null, position: 1, topic: DEFAULT_PR_CHANNEL_TOPIC },
       ],
       liveSessions: new Set(["40:/work/pi-config"]),
     });
@@ -1459,7 +1477,7 @@ describe("createGuildChannelManager lifecycle", () => {
       { sessionId: "40:/work/pi-config", cwd: "/work/pi-config", gitBranch: "main" },
     ]);
 
-    assert.equal(fake.channels.filter((c) => c.type === "text" && c.id !== "ch-ask").length, 1);
+    assert.equal(fake.channels.filter((c) => c.type === "text" && c.id !== "ch-ask" && c.id !== "ch-pr").length, 1);
     assert.deepEqual(fake.moves, [{ channelId: "ch-existing", parentId: "cat-pi" }]);
     assert.equal(mgr.channelIdForSession("40:/work/pi-config"), "ch-existing");
     mgr.dispose();
@@ -2091,6 +2109,166 @@ describe("dedicated #ask-user channel (#1813)", () => {
     const cleaned = await mgr.cleanupArchived();
     assert.equal(cleaned.deleted, 1);
     assert.equal(fake.deletedIds.includes("ch-ask"), false);
+    mgr.dispose();
+  });
+});
+
+describe("dedicated #pr-ready channel (#1827)", () => {
+  it("auto-creates private #pr-ready at position 1 with pi-pr-ready topic", async () => {
+    const fake = createFakeGuildPort({ allowedUsers: ["u1"] });
+    const mgr = createGuildChannelManager(fake.port);
+
+    const pr = await mgr.ensurePrChannel();
+    assert.ok(pr);
+    assert.equal(pr.channelName, DEFAULT_PR_CHANNEL_NAME);
+    assert.equal(mgr.getPrChannelId(), pr.channelId);
+    assert.equal(mgr.isPrChannel(pr.channelId), true);
+    assert.equal(fake.createdOverwrites[0]?.[0]?.deny?.[0], "ViewChannel");
+    const created = fake.channels.find((c) => c.id === pr.channelId);
+    assert.equal(created?.parentId, null);
+    assert.equal(created?.position, 1);
+    assert.equal(isPrChannelTopic(created?.topic), true);
+    mgr.dispose();
+  });
+
+  it("reuses existing #pr-ready channel by topic marker across restarts", async () => {
+    const fake = createFakeGuildPort({
+      allowedUsers: ["u1"],
+      initialChannels: [
+        { id: "ch-pr-existing", name: "pr-ready", type: "text", parentId: null, position: 1, topic: DEFAULT_PR_CHANNEL_TOPIC },
+      ],
+    });
+    const mgr = createGuildChannelManager(fake.port);
+
+    const pr = await mgr.ensurePrChannel();
+    assert.equal(pr?.channelId, "ch-pr-existing");
+    assert.equal(fake.channels.filter((c) => c.type === "text").length, 1);
+    assert.equal(fake.appliedOverwrites[0]?.channelId, "ch-pr-existing");
+    mgr.dispose();
+  });
+
+  it("reuses explicit DISCORD_PR_CHANNEL_ID override", async () => {
+    const fake = createFakeGuildPort({
+      prChannelId: "ch-custom-pr",
+      allowedUsers: ["u1"],
+      initialChannels: [
+        { id: "ch-custom-pr", name: "merge-queue", type: "text", parentId: null, position: 1, topic: "Custom topic" },
+      ],
+    });
+    const mgr = createGuildChannelManager(fake.port);
+
+    const pr = await mgr.ensurePrChannel();
+    assert.equal(pr?.channelId, "ch-custom-pr");
+    assert.equal(pr?.channelName, "merge-queue");
+    mgr.dispose();
+  });
+
+  it("ignores explicit DISCORD_PR_CHANNEL_ID when it points to a session channel or #ask-user", async () => {
+    const fake = createFakeGuildPort({
+      prChannelId: "ch-session",
+      allowedUsers: ["u1"],
+      initialChannels: [
+        { id: "ch-session", name: "pi-config", type: "text", parentId: null, topic: "pi-session:1:/repo" },
+        { id: "ch-ask", name: "ask-user", type: "text", parentId: null, topic: DEFAULT_ASK_CHANNEL_TOPIC },
+      ],
+    });
+    const mgr = createGuildChannelManager(fake.port);
+
+    const pr = await mgr.ensurePrChannel();
+    assert.ok(pr);
+    assert.notEqual(pr.channelId, "ch-session");
+    assert.equal(mgr.isPrChannel("ch-session"), false);
+    assert.equal(mgr.isPrChannel("ch-ask"), false);
+    mgr.dispose();
+  });
+
+  it("retries creating #pr-ready without overwrites when ManageRoles returns 50013", async () => {
+    const fake = createFakeGuildPort({
+      allowedUsers: ["u1"],
+      failOverwrites: true,
+    });
+    const mgr = createGuildChannelManager(fake.port);
+
+    const pr = await mgr.ensurePrChannel();
+    assert.ok(pr);
+    assert.equal(pr.channelName, DEFAULT_PR_CHANNEL_NAME);
+    assert.equal(fake.channels.length, 1);
+    assert.ok(fake.warnings.some((w) => w.includes("#pr-ready creation with private overwrites failed")));
+    mgr.dispose();
+  });
+
+  it("still returns existing #pr-ready when applyChannelOverwrites throws 50013", async () => {
+    const fake = createFakeGuildPort({
+      allowedUsers: ["u1"],
+      failApplyOverwrites: true,
+      initialChannels: [
+        { id: "ch-pr-existing", name: "pr-ready", type: "text", parentId: null, position: 1, topic: DEFAULT_PR_CHANNEL_TOPIC },
+      ],
+    });
+    const mgr = createGuildChannelManager(fake.port);
+
+    const pr = await mgr.ensurePrChannel();
+    assert.equal(pr?.channelId, "ch-pr-existing");
+    assert.ok(fake.warnings.some((w) => w.includes("#pr-ready overwrite enforcement failed")));
+    mgr.dispose();
+  });
+
+  it("skips creating #pr-ready when prAlertsEnabled is false", async () => {
+    const fake = createFakeGuildPort({ prAlertsEnabled: false });
+    const mgr = createGuildChannelManager(fake.port);
+
+    const pr = await mgr.ensurePrChannel();
+    assert.equal(pr, null);
+    assert.equal(mgr.getPrChannelId(), null);
+    assert.equal(fake.channels.length, 0);
+    mgr.dispose();
+  });
+
+  it("excludes #pr-ready from archive category pruning", () => {
+    const channels: GuildChannelRecord[] = [
+      { id: "ch-pr", name: "pr-ready", type: "text", parentId: "cat-arch", topic: DEFAULT_PR_CHANNEL_TOPIC, createdTimestamp: 1 },
+      { id: "ch-old", name: "old", type: "text", parentId: "cat-arch", topic: "pi-session:1:/old", createdTimestamp: 2 },
+    ];
+    const prune = planArchivePrune(channels, 2, 1);
+    assert.deepEqual(prune.toDelete.map((c) => c.id), ["ch-old"]);
+  });
+
+  it("preserves #pr-ready during /cleanup", async () => {
+    const fake = createFakeGuildPort({
+      initialChannels: [
+        { id: "cat-arch", name: DEFAULT_ARCHIVE_CATEGORY_NAME, type: "category", parentId: null },
+        { id: "ch-pr", name: "pr-ready", type: "text", parentId: "cat-arch", topic: DEFAULT_PR_CHANNEL_TOPIC, createdTimestamp: 1 },
+        { id: "ch-old", name: "old", type: "text", parentId: "cat-arch", topic: "pi-session:1:/old", createdTimestamp: 2 },
+      ],
+    });
+    const mgr = createGuildChannelManager(fake.port);
+    const cleaned = await mgr.cleanupArchived();
+    assert.equal(cleaned.deleted, 1);
+    assert.equal(fake.deletedIds.includes("ch-pr"), false);
+    mgr.dispose();
+  });
+
+  it("refuses to delete #pr-ready on session disconnect", async () => {
+    const fake = createFakeGuildPort({
+      cleanupMode: "delete",
+      prChannelId: "ch-pr",
+      initialChannels: [
+        { id: "ch-pr", name: "pr-ready", type: "text", parentId: null, topic: DEFAULT_PR_CHANNEL_TOPIC },
+      ],
+      initialMappings: {
+        "s-bogus": {
+          channelId: "ch-pr",
+          channelName: "pr-ready",
+          guildId: "guild-1",
+          status: "active",
+          updatedAt: 1_750_000_000_000,
+        },
+      },
+    });
+    const mgr = createGuildChannelManager(fake.port);
+    mgr.onSessionDisconnected("s-bogus");
+    await fake.fireAllTimers();
+    assert.equal(fake.deletedIds.includes("ch-pr"), false);
     mgr.dispose();
   });
 });

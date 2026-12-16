@@ -29,7 +29,9 @@ import {
   type PersistedDiscordState,
   type PersistedGuildAskChannel,
   type PersistedGuildChannel,
+  type PersistedGuildPrChannel,
   type PersistedGuildSubagent,
+  type PersistedPrAlertRecord,
 } from "../shared/chat/chat-state.ts";
 
 const defaultLog = createLogger("pidash-discord-routing");
@@ -779,6 +781,10 @@ export interface DiscordSessionRouter {
   setPersistedGuildSubagents(subagents: Record<string, PersistedGuildSubagent>): void;
   getPersistedGuildAskChannel(): PersistedGuildAskChannel | null;
   setPersistedGuildAskChannel(askChannel: PersistedGuildAskChannel | null): void;
+  getPersistedGuildPrChannel(): PersistedGuildPrChannel | null;
+  setPersistedGuildPrChannel(prChannel: PersistedGuildPrChannel | null): void;
+  getPersistedPrAlerts(): Record<string, PersistedPrAlertRecord>;
+  setPersistedPrAlerts(alerts: Record<string, PersistedPrAlertRecord>): void;
   userForThread(threadId: string): [string, DiscordRuntimeUserState] | null;
   firstSighting(key: string): boolean;
   sessionName(sessionId: string | null): string;
@@ -978,6 +984,32 @@ export function createDiscordSessionRouter(port: DiscordRoutingPort): DiscordSes
       persisted.guildAskChannel = { ...askChannel };
     } else {
       delete persisted.guildAskChannel;
+    }
+    persist();
+  }
+
+  function getPersistedGuildPrChannel(): PersistedGuildPrChannel | null {
+    return persisted.guildPrChannel ? { ...persisted.guildPrChannel } : null;
+  }
+
+  function setPersistedGuildPrChannel(prChannel: PersistedGuildPrChannel | null): void {
+    if (prChannel) {
+      persisted.guildPrChannel = { ...prChannel };
+    } else {
+      delete persisted.guildPrChannel;
+    }
+    persist();
+  }
+
+  function getPersistedPrAlerts(): Record<string, PersistedPrAlertRecord> {
+    return { ...(persisted.prAlerts ?? {}) };
+  }
+
+  function setPersistedPrAlerts(alerts: Record<string, PersistedPrAlertRecord>): void {
+    if (Object.keys(alerts).length > 0) {
+      persisted.prAlerts = { ...alerts };
+    } else {
+      delete persisted.prAlerts;
     }
     persist();
   }
@@ -2003,6 +2035,10 @@ export function createDiscordSessionRouter(port: DiscordRoutingPort): DiscordSes
     setPersistedGuildSubagents,
     getPersistedGuildAskChannel,
     setPersistedGuildAskChannel,
+    getPersistedGuildPrChannel,
+    setPersistedGuildPrChannel,
+    getPersistedPrAlerts,
+    setPersistedPrAlerts,
     userForThread,
     firstSighting,
     sessionName,

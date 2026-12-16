@@ -1236,6 +1236,9 @@ describe("DiscordStatusSection (#1810)", () => {
       archiveCategoryId: "222",
       askChannelId: "444",
       askChannelName: "ask-user",
+      prChannelId: "555",
+      prChannelName: "pr-ready",
+      prAlertsEnabled: true,
       cleanupMode: "archive",
       askDelayMinutes: 2,
       mappedSessions: [
@@ -1260,8 +1263,12 @@ describe("DiscordStatusSection (#1810)", () => {
         archiveCategoryId: null,
         askChannelId: "444",
         askChannelName: "ask-user",
+        prChannelId: "555",
+        prChannelName: "pr-ready",
+        prAlertsEnabled: true,
         cleanupMode: "archive",
         askDelayMinutes: 1,
+        commands: ["model", "thinking", "tasks", "afk"],
         mappedSessions: [
           { sessionId: "1:/repo", channelId: "333", channelName: "main", projectName: "repo", categoryId: "111", status: "active" },
         ],
@@ -1281,13 +1288,15 @@ describe("DiscordStatusSection (#1810)", () => {
       const details = elements(container, "div").find((d) => d.getAttribute("data-discord-details") === "true");
       assert.equal(details, undefined);
 
-      // Expand section and confirm askDelayMinutes is rendered clearly without truncation.
+      // Expand section and confirm askDelayMinutes and slash commands are rendered clearly without truncation.
       await act(async () => {
         toggle?.dispatchEvent(new MouseEvent("click", { bubbles: true }));
       });
       const expanded = elements(container, "div").find((d) => d.getAttribute("data-discord-details") === "true");
       assert.ok(expanded, "expected expanded Discord status details");
       assert.match(expanded.textContent ?? "", /Ask Delay:\s*1m/);
+      assert.match(expanded.textContent ?? "", /\/tasks/);
+      assert.match(expanded.textContent ?? "", /\/afk/);
     } finally {
       globalThis.fetch = origFetch;
     }
@@ -1408,6 +1417,84 @@ describe("DiscordStatusSection (#1810)", () => {
       assert.ok(expanded);
       assert.match(expanded.textContent ?? "", /Ask Delay:\s*3m/);
       assert.match(expanded.textContent ?? "", /ask delay:\s*0m \(immediate\)/);
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+  });
+
+  it("renders #pr-ready status untruncated when expanded", async () => {
+    const { container } = installReactDomShim();
+    const origFetch = globalThis.fetch;
+    globalThis.fetch = (async () => ({
+      ok: true,
+      json: async () => ({
+        enabled: true,
+        mode: "guild",
+        guildId: "999",
+        activeCategoryId: "111",
+        archiveCategoryId: null,
+        askChannelId: "444",
+        askChannelName: "ask-user",
+        prChannelId: "555666777888",
+        prChannelName: "pr-ready",
+        prAlertsEnabled: true,
+        cleanupMode: "delete",
+        mappedSessions: [],
+      }),
+    })) as any;
+
+    try {
+      const root = createRoot(container);
+      mounted.push(root);
+      await act(async () => {
+        root.render(createElement(DiscordStatusSection));
+      });
+      const toggle = elements(container, "button").find((b) => b.getAttribute("aria-expanded") !== null);
+      assert.ok(toggle);
+      await clickEl(toggle);
+      const details = elements(container, "div").find((d) => d.getAttribute("data-discord-details") === "true");
+      assert.ok(details);
+      assert.ok(details.textContent?.includes("#pr-ready"));
+      assert.ok(details.textContent?.includes("555666777888"));
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+  });
+
+  it("displays sanitized Voice STT backend when expanded", async () => {
+    const { container } = installReactDomShim();
+    const origFetch = globalThis.fetch;
+    globalThis.fetch = (async () => ({
+      ok: true,
+      json: async () => ({
+        enabled: true,
+        mode: "guild",
+        guildId: "999",
+        activeCategoryId: "111",
+        archiveCategoryId: null,
+        askChannelId: "444",
+        askChannelName: "ask-user",
+        cleanupMode: "delete",
+        voiceSttConfigured: true,
+        voiceSttBackend: "gemini",
+        voiceSttModel: "gemini-2.5-flash",
+        mappedSessions: [],
+      }),
+    })) as any;
+
+    try {
+      const root = createRoot(container);
+      mounted.push(root);
+      await act(async () => {
+        root.render(createElement(DiscordStatusSection));
+      });
+      const toggle = elements(container, "button").find((b) => b.getAttribute("aria-expanded") !== null);
+      assert.ok(toggle);
+      await clickEl(toggle);
+      const details = elements(container, "div").find((d) => d.getAttribute("data-discord-details") === "true");
+      assert.ok(details);
+      assert.ok(details.textContent.includes("Voice STT:"));
+      assert.ok(details.textContent.includes("configured (gemini · gemini-2.5-flash)"));
     } finally {
       globalThis.fetch = origFetch;
     }

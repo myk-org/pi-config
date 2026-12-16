@@ -142,8 +142,11 @@ pi-config/
 │   │   ├── discord-bot.ts           # Thin Discord.js transport adapter wired to discord-session-routing + shared chat bridge
 │   │   ├── discord-session-routing.ts # Deep Discord session-routing module (inbound/interaction routing, prompt targets, watch switching, reactions, state hydration, unified session RPC)
 │   │   ├── discord-config.ts        # Discord bot env/config resolution, guild-channel settings, and allowlist parsing
-│   │   ├── discord-guild-channels.ts # Pure Discord server channel-per-session planner & lifecycle manager (slugging, disambiguation, topic codec, private overwrites, 50-channel cap, in-flight lock, grace timer)
+│   │   ├── discord-guild-channels.ts # Pure Discord server channel-per-session planner & lifecycle manager (slugging, disambiguation, topic codec, private overwrites, #ask-user & #pr-ready protection, 50-channel cap, in-flight lock, grace timer)
+│   │   ├── discord-pr-alerts.ts     # Loopback Status Page poller & #pr-ready transition alerter (restart-safe repo#pr@headSha dedup, green ready Embeds with @mention push, silent in-place merged/updated edits)
 │   │   ├── discord-format.ts        # Discord message limits, mention suppression, and formatting defaults
+│   │   ├── discord-outbound-files.ts # Outbound Discord file attachments (.md/.diff/.txt) and concise previews for long replies/diffs (#1829)
+│   │   ├── discord-voice.ts         # Opt-in Discord voice message STT (Google Gemini, Whisper HTTP multipart, and safe execFile CLI fallback) (#1829)
 │   │   ├── discord-commands.ts      # Slash-command payload canonicalization and diffing
 │   │   ├── discord-prompt-controls.ts # Discord button/select prompt control builders
 │   │   ├── discord-jobs-view.ts     # Async/cron job list rendering for Discord

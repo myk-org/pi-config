@@ -1,15 +1,21 @@
 /**
- * The action rows a question gets in Discord.
+ * The action rows and modal builders a question gets in Discord.
  *
- * Discord forbids a select menu and buttons in the same row, so an option prompt needs two.
+ * - `confirm` prompts get Approve / Deny buttons.
+ * - `select` prompts with `<= 5` options get one row of direct option buttons
+ *   (and a second row with an `Other…` modal button ONLY when `prompt.freeText` is true).
+ * - `select` prompts with `> 5` options get a `StringSelectMenuBuilder` (capped at 25)
+ *   (and a second row with an `Other…` modal button ONLY when `prompt.freeText` is true).
+ * - Free-text prompts (`input` / 0 options) get a `Reply with text…` button opening a
+ *   Discord `ModalBuilder` bound to `prompt.id`.
  *
- * The free-text control is offered ONLY when the asking side accepts an answer outside its
+ * The free-text modal control is offered ONLY when the asking side accepts an answer outside its
  * options (`prompt.freeText`, i.e. `ask_user`). A bridged prompt validates the answer against
  * what it offered and ignores anything else (`extensions/shared/ui-bridge.ts`), so a modal there
  * reported success and stranded the approval.
  *
- * Pure except for the log line — the discord.js builders are injected — so the rows are asserted
- * without a Discord client.
+ * Pure except for the log lines — the discord.js builders are injected — so the controls and
+ * modals are asserted without a Discord client.
  */
 
 import { createLogger } from "../shared/logger.ts";
@@ -26,15 +32,71 @@ export interface PromptControlBuilders {
   StringSelectMenuBuilder: any;
 }
 
-/** What the rows need from a prompt. */
+/** The discord.js constructors used to build an `ask_user` free-text Modal. */
+export interface PromptModalBuilders {
+  ActionRowBuilder: any;
+  ModalBuilder: any;
+  TextInputBuilder: any;
+  TextInputStyle: any;
+}
+
+/** What the rows and modal need from a prompt. */
 export type PromptControlInput = Pick<PendingPrompt, "id" | "method" | "options" | "freeText">;
+
+/** Parsed prompt interaction custom ID. */
+export type ParsedPromptCustomId =
+  | { kind: "modal-open"; promptId: string }
+  | { kind: "modal-submit"; promptId: string }
+  | { kind: "answer"; promptId: string; choice: string };
+
+/** Discord allows at most 5 buttons in a single action row. */
+export const MAX_OPTION_BUTTONS = 5;
 
 /** Discord caps a select menu at 25 options. The select value is the index into
  *  `prompt.options`, so showing the first 25 keeps them valid answers for the rest. */
 const MAX_OPTIONS = 25;
 
-/** Approve/Deny for a confirm, a select (truncated to what Discord allows) plus, only for a
- *  free-text prompt, "type it yourself"; a modal button alone when there is nothing to pick. */
+/** Parse a prompt button, select menu, or modal custom ID. */
+export function parsePromptCustomId(customId: string): ParsedPromptCustomId | null {
+  const modalOpen = customId.match(/^answer-modal:([^:]+)$/);
+  if (modalOpen) return { kind: "modal-open", promptId: modalOpen[1]! };
+  const modalSubmit = customId.match(/^answer-submit:([^:]+)$/);
+  if (modalSubmit) return { kind: "modal-submit", promptId: modalSubmit[1]! };
+  const answer = customId.match(/^answer:([^:]+):(.+)$/);
+  if (answer) return { kind: "answer", promptId: answer[1]!, choice: answer[2]! };
+  return null;
+}
+
+/** Build the Discord Modal popup bound to a specific `promptId` for free-text / custom replies. */
+export function buildPromptModal(prompt: PromptControlInput, builders: PromptModalBuilders): any {
+  const { ActionRowBuilder, ModalBuilder, TextInputBuilder, TextInputStyle } = builders;
+  const isCustomOption = prompt.options.length > 0;
+  log.debug("prompt modal built", {
+    id: prompt.id,
+    optionCount: prompt.options.length,
+    freeText: prompt.freeText === true,
+  });
+  return new ModalBuilder()
+    .setCustomId(`answer-submit:${prompt.id}`)
+    .setTitle(isCustomOption ? "Custom reply" : "Your answer")
+    .addComponents(
+      new ActionRowBuilder().addComponents(
+        new TextInputBuilder()
+          .setCustomId("value")
+          .setLabel(isCustomOption ? "Custom reply" : "Your answer")
+          .setPlaceholder("Type your answer…")
+          .setStyle(TextInputStyle.Paragraph)
+          .setRequired(true)
+          .setMaxLength(1800),
+      ),
+    );
+}
+
+/**
+ * Approve/Deny for confirm, Buttons for `<= 5` options, Select Menu for `> 5` options
+ * (plus `Other…` modal button only when `freeText` is true), or `Reply with text…`
+ * modal button alone when there are no selectable options.
+ */
 export function buildPromptControls(prompt: PromptControlInput, builders: PromptControlBuilders): any[] {
   const { ActionRowBuilder, ButtonBuilder, ButtonStyle, StringSelectMenuBuilder } = builders;
   const optionCount = prompt.options.length;
@@ -55,7 +117,23 @@ export function buildPromptControls(prompt: PromptControlInput, builders: Prompt
       new ButtonBuilder().setCustomId(`answer:${prompt.id}:no`).setLabel("Deny").setStyle(ButtonStyle.Danger),
     )];
   }
-  if (optionCount > 0) {
+  if (optionCount > 0 && optionCount <= MAX_OPTION_BUTTONS) {
+    const optionRow = new ActionRowBuilder().addComponents(
+      ...prompt.options.map((option: string, i: number) =>
+        new ButtonBuilder()
+          .setCustomId(`answer:${prompt.id}:${i + 1}`)
+          .setLabel(truncateLine(option, 80) || `Option ${i + 1}`)
+          .setStyle(ButtonStyle.Secondary),
+      ),
+    );
+    if (!freeText) {
+      decided("buttons");
+      return [optionRow];
+    }
+    decided("buttons+modal");
+    return [optionRow, modalRow("Other…")];
+  }
+  if (optionCount > MAX_OPTION_BUTTONS) {
     const shown = Math.min(optionCount, MAX_OPTIONS);
     const truncation = optionCount > MAX_OPTIONS ? { shown, truncated: true } : {};
     const menu = new ActionRowBuilder().addComponents(
@@ -63,7 +141,8 @@ export function buildPromptControls(prompt: PromptControlInput, builders: Prompt
         .setCustomId(`answer:${prompt.id}:select`)
         .setPlaceholder("Choose an option")
         .addOptions(prompt.options.slice(0, shown).map((option: string, i: number) => ({
-          label: truncateLine(option, 100), value: String(i),
+          label: truncateLine(option, 100) || `Option ${i + 1}`,
+          value: String(i),
         }))),
     );
     if (!freeText) {
@@ -71,9 +150,9 @@ export function buildPromptControls(prompt: PromptControlInput, builders: Prompt
       return [menu];
     }
     decided("select+modal", truncation);
-    return [menu, modalRow("✎ Type answer")];
+    return [menu, modalRow("Other…")];
   }
   // Nothing to pick (a free-text question): a modal beats "type your answer as a chat message".
   decided("modal-only");
-  return [modalRow("Answer")];
+  return [modalRow("Reply with text…")];
 }

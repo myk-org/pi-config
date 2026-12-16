@@ -31,18 +31,33 @@ import {
   formatKB,
   imageSupportNote,
   saveInboundAttachment,
+  MAX_AUDIO_BYTES,
   MAX_IMAGE_BYTES,
   MAX_INLINE_TEXT_BYTES,
 } from "../shared/chat/chat-attachments.ts";
 import type { PendingPrompt } from "../shared/chat/chat-prompts.ts";
-import { buildPromptControls } from "./discord-prompt-controls.ts";
+import { buildPromptControls, buildPromptModal, parsePromptCustomId } from "./discord-prompt-controls.ts";
 import {
   entriesFromModels,
   orderPickerEntries,
   pickerLabel,
   slicePickerPage,
 } from "../shared/chat/chat-picker.ts";
-import { compareCommandPayloads } from "./discord-commands.ts";
+import {
+  AFK_ACTION_VALUES,
+  THINKING_LEVEL_VALUES,
+  buildGuildCommandPayloads,
+  compareCommandPayloads,
+  filterModelChoices,
+  formatAfkStatusResponse,
+  formatTasksResponse,
+  type AvailableModelInfo,
+} from "./discord-commands.ts";
+import {
+  GLOBAL_AFK_SCHEMA_VERSION,
+  readGlobalAfkPresence,
+  updateGlobalAfkPresenceLocked,
+} from "../shared/afk-presence.ts";
 import {
   MAX_LAST_PROMPT_CHARS,
   MAX_LAST_PROMPTS,
@@ -83,6 +98,19 @@ import { extractToolCallId, streamingView, toolLine } from "../shared/chat/chat-
 import { createChatBridge, initialChatRuntime, type ChatBridge, type ChatRuntimeState } from "../shared/chat/chat-bridge.ts";
 import type { ChatAdapter, ChatCapabilities, ChatTarget } from "../shared/chat/chat-types.ts";
 import { parseEnvFile, resolveDiscordConfig } from "./discord-config.ts";
+import { deliverOutboundAttachment, planOutboundResponse } from "./discord-outbound-files.ts";
+import {
+  formatVoiceTranscriptEchoChunks,
+  getVoiceSttPublicStatus,
+  transcribeVoiceAudio,
+  VOICE_STT_UNCONFIGURED_HINT,
+} from "./discord-voice.ts";
+import {
+  createPrAlertWatcher,
+  type DiscordAlertMessagePayload,
+  type PrAlertEditResult,
+  type PrAlertWatcher,
+} from "./discord-pr-alerts.ts";
 
 const log = createLogger("pidash-discord");
 
@@ -91,6 +119,8 @@ const TYPING_REFRESH_MS = 8000;
 /** One "not authorized" reply per user per window, not per message. */
 const UNAUTHORIZED_NOTICE_MS = 10 * 60 * 1000;
 const PICKER_CONTEXT_LIMIT = 50;
+const MODEL_AUTOCOMPLETE_CACHE_TTL_MS = 30_000;
+const MODEL_AUTOCOMPLETE_TIMEOUT_MS = 2_000;
 
 /**
  * Resolve the user-reachable PiDiff URL for Discord links (`/diff`, status card) using
@@ -138,31 +168,10 @@ export function resolveDiscordDiffUrl(
 
 /** Commands whose answer arrives as a broadcast event, with the exact type. */
 const PASSTHROUGH: Record<string, { command: string; eventType: string; label: string }> = {
-  tasks: { command: "tasks-list", eventType: "tasks-list", label: "Tasks" },
   coms: { command: "coms-peers", eventType: "coms-peers", label: "Coms peers" },
   memory: { command: "memory-status", eventType: "memory-status", label: "Memory" },
   mcp: { command: "mcp-list", eventType: "mcp-list", label: "MCP servers" },
 };
-
-const COMMANDS = [
-  ["sessions", "List pi sessions — pick one to watch"],
-  ["status", "Show the watched session"],
-  ["stop", "Interrupt the running turn"],
-  ["disconnect", "Stop watching — clears the watch, its threads and pending questions"],
-  ["compact", "Compact the watched session's context"],
-  ["model", "Show or set the model"],
-  ["thinking", "Show or set the thinking level"],
-  ["async", "List or kill background async agents"],
-  ["cron", "List or kill scheduled cron jobs"],
-  ["tasks", "List tasks in the watched session"],
-  ["coms", "List coms peers in the watched session's project"],
-  ["memory", "Memory status of the watched session"],
-  ["mcp", "MCP servers known to the watched session"],
-  ["diff", "Link to the session's diff viewer"],
-  ["watch", "Watch a session by name"],
-  ["file", "Send a file from the session's working directory"],
-  ["cleanup", "Delete archived Pi session channels in this server"],
-] as const;
 
 export interface DiscordBotHandle {
   getStatus: (cwd?: string | null) => DiscordGuildStatusSnapshot;
@@ -191,8 +200,15 @@ const DISABLED_DISCORD_STATUS: DiscordGuildStatusSnapshot = {
   archiveCategoryId: null,
   askChannelId: null,
   askChannelName: null,
+  prChannelId: null,
+  prChannelName: null,
+  prAlertsEnabled: false,
   cleanupMode: "delete",
   askDelayMinutes: DEFAULT_DISCORD_ASK_DELAY_MINUTES,
+  voiceSttConfigured: false,
+  voiceSttBackend: null,
+  voiceSttModel: null,
+  commands: [],
   mappedSessions: [],
   mappedSubagents: [],
 };
@@ -269,7 +285,9 @@ export function setupDiscordBot(opts: {
   const guildLastPrompts = new Map<string, LastPromptEntry>();
   const guildTypingTimers = new Map<string, { interval: ReturnType<typeof setInterval>; safety: ReturnType<typeof setTimeout> }>();
   let guildReady = false;
+  let registeredSlashCommands: string[] = [];
   let guildChannels!: GuildChannelManager;
+  let prAlertWatcher: PrAlertWatcher | null = null;
 
   function recordGuildLastPrompt(sessionId: string, entry: LastPromptEntry): void {
     guildLastPrompts.delete(sessionId);
@@ -508,6 +526,11 @@ export function setupDiscordBot(opts: {
     return `${base}/.pi/tmp/discord-inbox`;
   }
 
+  function voiceTempDir(cwd: string | undefined): string {
+    const base = cwd && cwd.trim() ? cwd : process.cwd();
+    return `${base}/.pi/tmp/discord-voice`;
+  }
+
   function command(sessionId: string, payload: Record<string, unknown>): boolean {
     const client = piClients.get(sessionId);
     if (!client?.ws || client.session?.subagentChild === true) return false;
@@ -715,8 +738,8 @@ export function setupDiscordBot(opts: {
     // Never classify a user's interactive `/watch` thread as a read-only tool-activity Work Thread.
     if (router.interactionThreadSession(channelId)) return false;
     if (turnWorkThreads.isWorkThread(channelId)) return true;
-    // Fast skip for top-level guild session channels and `#ask-user`.
-    if (guildChannels.sessionIdForChannel(channelId) || guildChannels.isAskChannel(channelId)) return false;
+    // Fast skip for top-level guild session channels, `#ask-user`, and `#pr-ready`.
+    if (guildChannels.sessionIdForChannel(channelId) || guildChannels.isAskChannel(channelId) || guildChannels.isPrChannel(channelId)) return false;
     if (guildChannels.isSubagentThread(channelId)) return false;
     const ch = channelObj
       ?? discord.channels?.cache?.get?.(channelId)
@@ -751,6 +774,8 @@ export function setupDiscordBot(opts: {
       activeCategoryId: config.categoryId,
       archiveCategoryId: config.archiveCategoryId,
       askChannelId: config.askChannelId,
+      prChannelId: config.prChannelId,
+      prAlertsEnabled: config.prAlertsEnabled,
       cleanupMode: config.channelCleanup,
       allowedUsers: config.allowedUsers,
       allowAll: config.allowAll,
@@ -884,6 +909,8 @@ export function setupDiscordBot(opts: {
       onSubagentsChanged: (subagents) => router.setPersistedGuildSubagents(subagents),
       initialAskChannel: router.getPersistedGuildAskChannel(),
       onAskChannelChanged: (askChannel) => router.setPersistedGuildAskChannel(askChannel),
+      initialPrChannel: router.getPersistedGuildPrChannel(),
+      onPrChannelChanged: (prChannel) => router.setPersistedGuildPrChannel(prChannel),
       onChannelBound: (sessionId, channelId) => {
         guildRuntimeState.targets = guildRuntimeState.targets ?? {};
         if (channelId) {
@@ -909,6 +936,41 @@ export function setupDiscordBot(opts: {
       },
       log,
     });
+
+  if (config.prAlertsEnabled) {
+    const sendPrAlert = async (channelId: string, payload: DiscordAlertMessagePayload): Promise<string | null> => {
+      const channel = await discord.channels.fetch(channelId).catch(() => null);
+      if (!channel || !channel.isTextBased?.()) return null;
+      const sent = await (channel as any).send(payload);
+      return sent?.id ? String(sent.id) : null;
+    };
+    const editPrAlert = async (channelId: string, messageId: string, payload: DiscordAlertMessagePayload): Promise<PrAlertEditResult> => {
+      try {
+        const channel = await discord.channels.fetch(channelId);
+        if (!channel || !channel.isTextBased?.()) return "not_found";
+        const msg = await (channel as any).messages.fetch(messageId);
+        await msg.edit(payload);
+        return true;
+      } catch (error: any) {
+        const code = Number(error?.code);
+        const status = Number(error?.status);
+        if (code === 10003 || code === 10008 || status === 404 || /unknown (channel|message)|10003|10008/i.test(String(error?.message ?? error))) {
+          return "not_found";
+        }
+        log.warn("discord #pr-ready edit failed transiently; will retry on next poll", { channelId, messageId, error: String(error) });
+        return false;
+      }
+    };
+    prAlertWatcher = createPrAlertWatcher({
+      ensureChannelId: async () => (await guildChannels.ensurePrChannel())?.channelId ?? null,
+      sendAlert: sendPrAlert,
+      editAlert: editPrAlert,
+      getMentionUserIds: () => extractMentionUserIds(config.allowedUsers),
+      initialAlerts: router.getPersistedPrAlerts(),
+      onAlertsChanged: (alerts) => router.setPersistedPrAlerts(alerts),
+      log,
+    });
+  }
 
   // Hydrate active guild targets from persisted mappings right away so direct routing works immediately.
   for (const [sessionId, entry] of Object.entries(guildChannels.getMappings())) {
@@ -938,6 +1000,27 @@ export function setupDiscordBot(opts: {
     },
     async editText(target: ChatTarget, messageId: string, text: string): Promise<boolean> {
       return editText(target.threadId || target.channelId, messageId, text);
+    },
+    async publishFinalText(
+      target: ChatTarget,
+      text: string,
+      opts: { label: string; liveMessageId: string | null },
+    ): Promise<boolean> {
+      const plan = planOutboundResponse(text, { label: opts.label });
+      if (plan.kind !== "attachment") return false;
+      const channelId = target.threadId || target.channelId;
+      try {
+        const channel = await discord.channels.fetch(channelId);
+        if (!channel || !channel.isTextBased()) return false;
+        if (String(channel.guildId ?? "") !== config.guildId) {
+          log.warn("blocked discord attachment outside configured guild", { channelId, guildId: channel.guildId ?? null });
+          return true;
+        }
+        return await deliverOutboundAttachment(channel as any, plan, opts.liveMessageId);
+      } catch (error) {
+        log.warn("discord channel fetch failed for outbound attachment", { channelId, error: String(error) });
+        return false;
+      }
     },
     async setTyping(target: ChatTarget, active: boolean): Promise<void> {
       const channelId = target.threadId || target.channelId;
@@ -1236,41 +1319,39 @@ export function setupDiscordBot(opts: {
   // ── Slash command registration (dedicated server only) ───────────────────
   async function registerCommands(clientId: string, guildId: string): Promise<void> {
     const rest = new REST().setToken(config.token);
-    const builders = COMMANDS.map(([name, description]) => {
-      const builder = new SlashCommandBuilder()
-        .setName(name)
-        .setDescription(description)
-        .setContexts(InteractionContextType.Guild)
-        .setIntegrationTypes(ApplicationIntegrationType.GuildInstall);
-      if (name === "model") builder.addStringOption((o: any) => o.setName("value").setDescription("Model id to switch to"));
-      if (name === "thinking") builder.addStringOption((o: any) => o.setName("value").setDescription("off | minimal | low | medium | high | xhigh | max"));
-      if (name === "watch") {
-        builder.addStringOption((o: any) =>
-          o.setName(WATCH_OPTION_NAME).setDescription("Session to watch").setRequired(true).setAutocomplete(true));
-      }
-      if (name === "file") builder.addStringOption((o: any) => o.setName("path").setDescription("Path relative to the session cwd").setRequired(true));
-      return builder;
+    const body = buildGuildCommandPayloads({
+      SlashCommandBuilder,
+      ContextMenuCommandBuilder,
+      ApplicationCommandType,
+      InteractionContextType,
+      ApplicationIntegrationType,
     });
-    const askAbout = new ContextMenuCommandBuilder()
-      .setName("Ask PI about this")
-      .setType(ApplicationCommandType.Message)
-      .setContexts(InteractionContextType.Guild)
-      .setIntegrationTypes(ApplicationIntegrationType.GuildInstall)
-      .toJSON();
-    const body = [...builders.map((b: any) => b.toJSON()), askAbout];
     const scope = `guild:${guildId}`;
+    let liveSlashCommands: string[] | null = null;
     try {
       const route = Routes.applicationGuildCommands(clientId, guildId);
       const current = (await rest.get(route)) as any[];
+      liveSlashCommands = Array.isArray(current)
+        ? current
+          .filter((cmd: any) => (cmd?.type ?? 1) === 1 && typeof cmd?.name === "string" && cmd.name.trim().length > 0)
+          .map((cmd: any) => cmd.name.trim())
+        : [];
       const comparison = compareCommandPayloads(current as any[], body as any[]);
       if (!comparison.changed) {
+        registeredSlashCommands = liveSlashCommands;
         log.debug("slash commands unchanged", { scope, count: body.length });
         return;
       }
       log.info("command definitions changed", { scope, commands: comparison.differing.slice(0, 10) });
       await rest.put(route, { body });
+      registeredSlashCommands = body
+        .filter((cmd: any) => (cmd?.type ?? 1) === 1 && typeof cmd?.name === "string" && cmd.name.trim().length > 0)
+        .map((cmd: any) => cmd.name.trim());
       log.info("slash commands registered", { scope, count: body.length });
     } catch (error) {
+      if (liveSlashCommands !== null) {
+        registeredSlashCommands = liveSlashCommands;
+      }
       log.warn("slash command registration failed", { scope, error: String(error) });
     }
   }
@@ -1346,6 +1427,7 @@ export function setupDiscordBot(opts: {
   const pickerContexts = new Map<string, PickerContext>();
   const jobLists = new Map<string, JobListContext>();
   const modalPromptSessions = new Map<string, string>();
+  const modelAutocompleteCache = new Map<string, { fetchedAt: number; models: AvailableModelInfo[] }>();
 
   function rememberBounded<T>(map: Map<string, T>, key: string, value: T): void {
     map.set(key, value);
@@ -1517,7 +1599,59 @@ export function setupDiscordBot(opts: {
 
     if (interaction.isAutocomplete?.()) {
       const focused = interaction.options.getFocused(true);
-      await interaction.respond(filterSessionChoices(sessionSummaries(), String(focused?.value ?? ""))).catch(() => {});
+      const commandName = String(interaction.commandName ?? "");
+      if (commandName === "watch") {
+        await interaction.respond(filterSessionChoices(sessionSummaries(), String(focused?.value ?? ""))).catch(() => {});
+        return;
+      }
+      if (commandName === "model") {
+        const channelId = String(interaction.channelId ?? "");
+        if (
+          guildChannels.isAskChannel(channelId) ||
+          guildChannels.isPrChannel(channelId) ||
+          guildChannels.isSubagentThread(channelId) ||
+          await isReadOnlyGuildWorkThread(channelId, interaction.channel)
+        ) {
+          await interaction.respond([]).catch(() => {});
+          return;
+        }
+        const route = router.resolveInteractionRoute({
+          kind: "chat-input-command",
+          handler: "slash-command",
+          fallbackHandler: "autocomplete:model",
+          commandName: "model",
+          channelId,
+          guildId: interaction.guildId,
+          userId: interaction.user.id,
+          disconnectedReply: "",
+        });
+        if (!route.ok) {
+          await interaction.respond([]).catch(() => {});
+          return;
+        }
+        const sessionId = route.sessionId;
+        const now = Date.now();
+        const cached = modelAutocompleteCache.get(sessionId);
+        let models: AvailableModelInfo[];
+        if (cached && now - cached.fetchedAt < MODEL_AUTOCOMPLETE_CACHE_TTL_MS) {
+          models = cached.models;
+        } else {
+          models = await router.requestModels(sessionId, MODEL_AUTOCOMPLETE_TIMEOUT_MS);
+          if (models.length > 0) {
+            rememberBounded(modelAutocompleteCache, sessionId, { fetchedAt: Date.now(), models });
+          }
+        }
+        const currentModel = piClients.get(sessionId)?.session?.model ?? null;
+        const choices = filterModelChoices(models, String(focused?.value ?? ""), currentModel);
+        log.debug("model autocomplete responded", {
+          sessionId,
+          query: String(focused?.value ?? "").slice(0, 40),
+          choices: choices.length,
+        });
+        await interaction.respond(choices).catch(() => {});
+        return;
+      }
+      await interaction.respond([]).catch(() => {});
       return;
     }
 
@@ -1595,9 +1729,9 @@ export function setupDiscordBot(opts: {
       const channelIdStr = String(interactionChannelId ?? "");
       const boundGuildSessionId = resolveBoundGuildSession(interaction?.guildId, channelIdStr);
       const isAskChannelInteraction = guildChannels.isAskChannel(channelIdStr);
-      const modalOpen = customId.match(/^answer-modal:([^:]+)$/);
-      if (modalOpen) {
-        const promptId = modalOpen[1];
+      const parsedPrompt = parsePromptCustomId(customId);
+      if (parsedPrompt?.kind === "modal-open") {
+        const promptId = parsedPrompt.promptId;
         const tracked = (isAskChannelInteraction || boundGuildSessionId)
           ? (mirroredPrompts.lookupByMessageId(interaction.message?.id)
             ?? mirroredPrompts.lookupByPromptId(promptId, boundGuildSessionId))
@@ -1612,29 +1746,25 @@ export function setupDiscordBot(opts: {
           await acknowledge(interaction, "That prompt is no longer waiting.");
           return;
         }
+        if (owned.options.length > 0 && owned.freeText !== true) {
+          await acknowledge(interaction, "This prompt requires choosing one of the listed options.");
+          return;
+        }
         if (guildOwned) {
           rememberBounded(modalPromptSessions, `${interaction.user.id}:${promptId}`, guildOwned.sessionId);
         }
-        const modal = new ModalBuilder()
-          .setCustomId(`answer-submit:${promptId}`)
-          .setTitle("Your answer")
-          .addComponents(
-            new ActionRowBuilder().addComponents(
-              new TextInputBuilder()
-                .setCustomId("value")
-                .setLabel(truncateLine(owned.options[0] || "Answer", 45))
-                .setStyle(TextInputStyle.Paragraph)
-                .setRequired(true)
-                .setMaxLength(1800),
-            ),
-          );
+        const modal = buildPromptModal(owned, {
+          ActionRowBuilder,
+          ModalBuilder,
+          TextInputBuilder,
+          TextInputStyle,
+        });
         await interaction.showModal(modal).catch((error: any) => log.warn("modal open failed", { error: String(error) }));
         return;
       }
 
-      const answer = customId.match(/^answer:([^:]+):(.+)$/);
-      if (answer) {
-        const [, promptId, choice] = answer;
+      if (parsedPrompt?.kind === "answer") {
+        const { promptId, choice } = parsedPrompt;
         const tracked = (isAskChannelInteraction || boundGuildSessionId)
           ? (mirroredPrompts.lookupByMessageId(interaction.message?.id)
             ?? mirroredPrompts.lookupByPromptId(promptId, boundGuildSessionId))
@@ -1703,6 +1833,10 @@ export function setupDiscordBot(opts: {
         await acknowledge(interaction, "Use the prompt controls in `#ask-user`, or run this inside a session channel.");
         return;
       }
+      if (guildChannels.isPrChannel(channelId)) {
+        await acknowledge(interaction, "`#pr-ready` is a read-only PR alert channel. Run this inside a session channel.");
+        return;
+      }
       const route = router.resolveInteractionRoute({
         kind: "message-context-menu",
         handler: "message-context-menu",
@@ -1762,9 +1896,9 @@ export function setupDiscordBot(opts: {
     }
 
     if (interaction.isModalSubmit?.()) {
-      const submit = String(interaction.customId || "").match(/^answer-submit:([^:]+)$/);
-      if (!submit) return;
-      const promptId = submit[1];
+      const parsedSubmit = parsePromptCustomId(String(interaction.customId || ""));
+      if (parsedSubmit?.kind !== "modal-submit") return;
+      const promptId = parsedSubmit.promptId;
       const interactionChannelId = interaction?.channelId ?? interaction?.channel?.id ?? null;
       const channelIdStr = String(interactionChannelId ?? "");
       const boundGuildSessionId = resolveBoundGuildSession(interaction?.guildId, channelIdStr);
@@ -1780,7 +1914,13 @@ export function setupDiscordBot(opts: {
       const owned = guildOwned
         ?? (threadSession ? promptById(state.pendingPrompts, promptId, threadSession) : null);
       if (!owned) {
+        modalPromptSessions.delete(modalKey);
         await acknowledge(interaction, "That prompt is no longer waiting.");
+        return;
+      }
+      if (owned.options.length > 0 && owned.freeText !== true) {
+        modalPromptSessions.delete(modalKey);
+        await acknowledge(interaction, "This prompt requires choosing one of the listed options.");
         return;
       }
       const value = interaction.fields.getTextInputValue("value");
@@ -1800,6 +1940,8 @@ export function setupDiscordBot(opts: {
           "answered",
           { waitBeforeDelete: ackPromise },
         );
+      } else if (!guildOwned && answered) {
+        router.releasePromptOnlyTarget(state, owned.sessionId);
       }
       if (ackPromise) await ackPromise;
       return;
@@ -1855,8 +1997,122 @@ export function setupDiscordBot(opts: {
       return;
     }
 
+    if (name === "afk") {
+      const rawAction = String(interaction.options?.getString?.("action") || "status").trim().toLowerCase();
+      if (!(AFK_ACTION_VALUES as readonly string[]).includes(rawAction)) {
+        await acknowledge(interaction, `Invalid AFK action \`${rawAction}\`. Choose \`on\`, \`off\`, or \`status\`.`);
+        return;
+      }
+      const channelId = String(interaction.channelId ?? "");
+      const candidateSessionId = (guildChannels.isAskChannel(channelId) || guildChannels.isPrChannel(channelId))
+        ? null
+        : (resolveBoundGuildSession(interaction.guildId, channelId)
+          ?? router.interactionThreadSession(channelId)
+          ?? (state.watchedSessionId && piClients.get(state.watchedSessionId)?.ws ? state.watchedSessionId : null));
+      const boundClient = candidateSessionId ? piClients.get(candidateSessionId) : null;
+      const boundLive = Boolean(boundClient?.ws) && boundClient?.session?.subagentChild !== true;
+      const boundSessionId = boundLive ? candidateSessionId : null;
+      const boundSession = boundLive ? boundClient?.session ?? null : null;
+
+      if (rawAction === "status") {
+        const content = formatAfkStatusResponse({
+          globalPresence: readGlobalAfkPresence(),
+          session: boundSession,
+          sessionName: boundSessionId ? router.sessionName(boundSessionId) : null,
+        });
+        await acknowledge(interaction, content);
+        return;
+      }
+
+      if (rawAction === "on") {
+        const now = Date.now();
+        let writtenAt: number | null = null;
+        const written = updateGlobalAfkPresenceLocked((current) => {
+          const activatedAt = Math.max(now, (current?.activatedAt ?? 0) + 1);
+          writtenAt = activatedAt;
+          return {
+            version: GLOBAL_AFK_SCHEMA_VERSION,
+            away: true,
+            reason: "manual",
+            activatedAt,
+            sourceSessionKey: boundSessionId ?? "discord",
+            sourcePid: process.pid,
+            ...(current?.lastHumanActivityAt !== undefined
+              ? { lastHumanActivityAt: current.lastHumanActivityAt }
+              : {}),
+          };
+        });
+        if (!written || writtenAt === null) {
+          log.warn("discord_afk_toggle_failed", {
+            action: "on",
+            userId: interaction.user.id,
+            sessionId: boundSessionId,
+          });
+          await acknowledge(interaction, "Could not enable global AFK mode (presence file is unwritable).");
+          return;
+        }
+        const notifiedSession = boundSessionId
+          ? command(boundSessionId, { command: "set-afk", action: "on", eventAt: writtenAt })
+          : false;
+        log.info("discord_afk_toggled", {
+          action: "on",
+          userId: interaction.user.id,
+          sessionId: boundSessionId,
+          written,
+          eventAt: writtenAt,
+          notifiedSession,
+        });
+        await acknowledge(interaction, "🌙 **AFK mode ON** (global presence active across Pi sessions).");
+        return;
+      }
+
+      // rawAction === "off"
+      const now = Date.now();
+      let writtenAt: number | null = null;
+      const written = updateGlobalAfkPresenceLocked((current) => {
+        const activityAt = Math.max(
+          now,
+          (current?.lastHumanActivityAt ?? 0) + 1,
+          (current?.activatedAt ?? 0) + 1,
+        );
+        writtenAt = activityAt;
+        return {
+          version: GLOBAL_AFK_SCHEMA_VERSION,
+          away: false,
+          lastHumanActivityAt: activityAt,
+        };
+      });
+      if (!written || writtenAt === null) {
+        log.warn("discord_afk_toggle_failed", {
+          action: "off",
+          userId: interaction.user.id,
+          sessionId: boundSessionId,
+        });
+        await acknowledge(interaction, "Could not disable global AFK mode (presence file is unwritable).");
+        return;
+      }
+      const notifiedSession = boundSessionId
+        ? command(boundSessionId, { command: "set-afk", action: "off", eventAt: writtenAt })
+        : false;
+      log.info("discord_afk_toggled", {
+        action: "off",
+        userId: interaction.user.id,
+        sessionId: boundSessionId,
+        written,
+        eventAt: writtenAt,
+        notifiedSession,
+      });
+      await acknowledge(interaction, "☀️ **AFK mode OFF** (returned — global AFK cleared).");
+      return;
+    }
+
     if (guildChannels.isAskChannel(String(interaction.channelId ?? ""))) {
       await acknowledge(interaction, "Run session commands inside that session's channel, or use the prompt buttons in `#ask-user`.");
+      return;
+    }
+
+    if (guildChannels.isPrChannel(String(interaction.channelId ?? ""))) {
+      await acknowledge(interaction, "`#pr-ready` is a read-only PR alert channel. Run session commands inside a session channel.");
       return;
     }
 
@@ -1930,8 +2186,34 @@ export function setupDiscordBot(opts: {
         await interaction.reply({ content: `Thinking: **${session.thinkingLevel || "medium"}**`, ephemeral: true }).catch(() => {});
         return;
       }
+      if (!(THINKING_LEVEL_VALUES as readonly string[]).includes(value)) {
+        await acknowledge(interaction, `Invalid thinking level \`${value}\`. Choose one of: ${THINKING_LEVEL_VALUES.join(", ")}.`);
+        return;
+      }
       command(watched, { command: "set-thinking", level: value });
       await acknowledge(interaction, `Thinking → \`${value}\`.`);
+      return;
+    }
+
+    if (name === "tasks") {
+      await interaction.deferReply({ ephemeral: true }).catch(() => {});
+      const res = await router.requestSessionEvent({
+        sessionId: watched,
+        command: "tasks-list",
+        eventType: "tasks-list",
+      });
+      if (!res.ok) {
+        await interaction.editReply({
+          content: res.reason === "disconnected"
+            ? "Session is not connected."
+            : "Timed out waiting for the session.",
+        }).catch(() => {});
+        return;
+      }
+      const formatted = formatTasksResponse(res.value, router.sessionName(watched));
+      await interaction.editReply({ content: formatted }).catch((error: any) =>
+        log.warn("tasks reply failed", { error: String(error) }));
+      log.info("tasks listed", { session: watched });
       return;
     }
 
@@ -2016,6 +2298,11 @@ export function setupDiscordBot(opts: {
 
     if (guildChannels.isAskChannel(String(message.channelId ?? ""))) {
       await message.reply("Use the attached buttons, dropdown, or Answer button on a prompt to reply, or message the session's channel directly.").catch(() => {});
+      return;
+    }
+
+    if (guildChannels.isPrChannel(String(message.channelId ?? ""))) {
+      await message.reply("`#pr-ready` is a read-only PR alert channel. Message a session's channel directly.").catch(() => {});
       return;
     }
 
@@ -2115,12 +2402,82 @@ export function setupDiscordBot(opts: {
       answerSessionId: answerSession ?? null,
     });
 
+    let voiceHintReplied = false;
+    const preTranscribedVoice: string[] = [];
+    let audioAlreadyProcessed = false;
+
+    async function transcribeAudioAttachments(cwd: string | undefined): Promise<string[]> {
+      audioAlreadyProcessed = true;
+      const out: string[] = [];
+      for (const attachment of message.attachments?.values?.() ?? []) {
+        const plan = classifyAttachment({
+          url: attachment.url,
+          filename: attachment.name,
+          contentType: attachment.contentType ?? undefined,
+          size: attachment.size,
+        });
+        if (plan.kind !== "audio") continue;
+        if (config.voiceStt.backend === null) {
+          if (!voiceHintReplied) {
+            voiceHintReplied = true;
+            const hint = config.voiceStt.configError
+              ? `🎙️ Voice transcription is misconfigured (${config.voiceStt.configError}).\n\n${VOICE_STT_UNCONFIGURED_HINT}`
+              : VOICE_STT_UNCONFIGURED_HINT;
+            await message.reply({ content: hint, ...NO_MENTIONS }).catch(() => {});
+          }
+          continue;
+        }
+        const fetched = await fetchAttachment(plan.url, MAX_AUDIO_BYTES);
+        if (!fetched) {
+          await message.reply({
+            content: `🎙️ Could not download voice message \`${plan.filename}\` (too large or unavailable).`,
+            ...NO_MENTIONS,
+          }).catch(() => {});
+          continue;
+        }
+        const sttResult = await transcribeVoiceAudio(
+          { audio: fetched.buffer, filename: plan.filename, contentType: plan.contentType || fetched.contentType },
+          { config: config.voiceStt, tempDir: voiceTempDir(cwd) },
+        );
+        if (!sttResult.ok) {
+          await message.reply({
+            content: `🎙️ Could not transcribe voice message \`${plan.filename}\`: ${sttResult.error}`,
+            ...NO_MENTIONS,
+          }).catch(() => {});
+          continue;
+        }
+        for (const echoChunk of formatVoiceTranscriptEchoChunks(sttResult.transcript)) {
+          await message.reply({ content: echoChunk, ...NO_MENTIONS }).catch(() => {});
+        }
+        out.push(sttResult.transcript);
+      }
+      return out;
+    }
+
+    let forwardText = text;
+    const hasAudioAttachment = [...(message.attachments?.values?.() ?? [])].some((attachment: any) =>
+      classifyAttachment({
+        url: attachment.url,
+        filename: attachment.name,
+        contentType: attachment.contentType ?? undefined,
+        size: attachment.size,
+      }).kind === "audio",
+    );
+
     if (hasPrompt) {
+      let promptInputText = text;
+      if (!promptInputText && hasAudioAttachment) {
+        const promptCwd = piClients.get(answerSession || inbound.sessionId || "")?.session?.cwd;
+        preTranscribedVoice.push(...(await transcribeAudioAttachments(promptCwd)));
+        promptInputText = preTranscribedVoice.join("\n\n").trim();
+      }
+
+      const answeredSessionId = answerSession ?? promptState.pendingPrompt?.sessionId ?? null;
       const pendingGuildPrompt = isGuildSessionChannel && answerSession
         ? guildRuntimeState.pendingPrompts?.[answerSession] ?? null
         : null;
       const outcome = bridge.handleInbound(
-        promptState, text,
+        promptState, promptInputText,
         (content) => void message.reply(content).catch(() => {}),
         answerSession,
       );
@@ -2131,7 +2488,24 @@ export function setupDiscordBot(opts: {
         } else if (!isGuildSessionChannel && answerSession) {
           router.releasePromptOnlyTarget(state, answerSession);
         }
-        return;
+        // If accompanying text answered the waiting prompt while a voice note was also
+        // attached, do not silently discard the voice note — retain the answered session
+        // as the destination so a released prompt-only target cannot vanish or misroute
+        // to a different watched session.
+        if (!text || !hasAudioAttachment) {
+          return;
+        }
+        forwardText = "";
+        if (answeredSessionId) {
+          inbound = {
+            sessionId: answeredSessionId,
+            source: isGuildSessionChannel
+              ? "guild-channel"
+              : threadSessionId === answeredSessionId
+                ? "thread"
+                : "target",
+          };
+        }
       }
       if (outcome === "expired") {
         if (isGuildSessionChannel && pendingGuildPrompt) {
@@ -2140,7 +2514,7 @@ export function setupDiscordBot(opts: {
         }
         await message.reply("The waiting prompt expired; sending your message as a new prompt.").catch(() => {});
         inbound = resolveInbound();
-      } else if (outcome === "not-an-answer" && (promptState.pendingPrompt?.method === "confirm" || hasPrompt) && text) {
+      } else if (outcome === "not-an-answer" && (promptState.pendingPrompt?.method === "confirm" || hasPrompt) && promptInputText) {
         await message.reply("That isn't an answer to the pending question (still waiting). Forwarding it as a prompt.").catch(() => {});
       }
     }
@@ -2180,7 +2554,11 @@ export function setupDiscordBot(opts: {
     }
 
     const notes: string[] = [];
+    const transcripts: string[] = [...preTranscribedVoice];
     const images: Array<{ data: string; mimeType: string; filename: string }> = [];
+    if (!audioAlreadyProcessed) {
+      transcripts.push(...(await transcribeAudioAttachments(client?.session?.cwd)));
+    }
     for (const attachment of message.attachments?.values?.() ?? []) {
       const plan = classifyAttachment({
         url: attachment.url,
@@ -2188,6 +2566,9 @@ export function setupDiscordBot(opts: {
         contentType: attachment.contentType ?? undefined,
         size: attachment.size,
       });
+      if (plan.kind === "audio") {
+        continue;
+      }
       if (plan.kind === "image") {
         const fetched = await fetchAttachment(plan.url, MAX_IMAGE_BYTES);
         if (fetched) {
@@ -2221,9 +2602,13 @@ export function setupDiscordBot(opts: {
       await message.reply(imageNote).catch(() => {});
     }
 
-    if (!text && images.length === 0 && notes.length === 0) return;
+    const promptParts: string[] = [];
+    if (forwardText) promptParts.push(forwardText);
+    if (transcripts.length) promptParts.push(transcripts.join("\n\n"));
+    if (notes.length) promptParts.push(notes.join("\n\n"));
+    if (promptParts.length === 0 && images.length === 0) return;
 
-    const fullText = notes.length ? (text ? `${text}\n\n` : "") + notes.join("\n\n") : text;
+    const fullText = promptParts.join("\n\n");
     const lastPromptEntry: LastPromptEntry = {
       text: fullText.slice(0, MAX_LAST_PROMPT_CHARS),
       hadImages: images.length > 0,
@@ -2232,7 +2617,7 @@ export function setupDiscordBot(opts: {
     if (isGuildSessionChannel) {
       const boundTurnId = bridge.expectEcho(guildRuntimeState, targetSessionId, fullText);
       recordGuildLastPrompt(targetSessionId, lastPromptEntry);
-      turnWorkThreads.recordAnchor(targetSessionId, String(message.channelId ?? ""), String(message.id ?? ""), text || fullText, boundTurnId);
+      turnWorkThreads.recordAnchor(targetSessionId, String(message.channelId ?? ""), String(message.id ?? ""), forwardText || fullText, boundTurnId);
     } else {
       bridge.expectEcho(state, targetSessionId, fullText);
     }
@@ -2247,6 +2632,7 @@ export function setupDiscordBot(opts: {
       session: router.sessionName(targetSessionId),
       chars: fullText.length,
       images: images.length,
+      voiceTranscripts: transcripts.length,
       supportsImages: client.session?.supportsImages ?? null,
     });
   });
@@ -2293,6 +2679,7 @@ export function setupDiscordBot(opts: {
       active.map((session: any) => toGuildSessionDescriptor(String(session.sessionId), session)),
       liveSubagents,
     );
+    prAlertWatcher?.start();
     await router.purgeNonGuildTargets(async (channelId) => {
       const ch = await discord.channels.fetch(channelId).catch(() => null);
       return Boolean(ch && String(ch.guildId ?? "") === config.guildId);
@@ -2316,6 +2703,7 @@ export function setupDiscordBot(opts: {
     if (shuttingDown) return;
     shuttingDown = true;
     for (const channelId of [...guildTypingTimers.keys()]) clearGuildChannelTyping(channelId);
+    prAlertWatcher?.stop();
     mirroredPrompts.dispose();
     guildChannels.dispose();
     router.shutdown();
@@ -2346,6 +2734,8 @@ export function setupDiscordBot(opts: {
       });
       return {
         ...snapshot,
+        ...getVoiceSttPublicStatus(config.voiceStt),
+        commands: [...registeredSlashCommands],
         askDelayMinutes: baseDelay,
         mappedSessions,
       };
