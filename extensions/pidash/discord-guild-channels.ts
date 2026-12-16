@@ -668,6 +668,7 @@ export function createMirroredPromptTracker(opts: {
     promptId: string;
     messages: MirroredPromptMessageRef[];
     settled: PromptResolutionOutcome | null;
+    waitBeforeDelete: Promise<unknown> | null;
     timer: ReturnType<typeof setTimeout> | null;
   }
 
@@ -698,6 +699,7 @@ export function createMirroredPromptTracker(opts: {
       promptId: args.promptId,
       messages: [],
       settled: null,
+      waitBeforeDelete: null,
       timer: null,
     };
     if (!disposed && args.ttlMs > 0) {
@@ -726,7 +728,7 @@ export function createMirroredPromptTracker(opts: {
         const deleted = await opts.deleteMessage(ref.channelId, ref.messageId);
         if (deleted !== false) return;
       } catch (error) {
-        log.debug("failed to delete mirrored prompt message; falling back to disable edit", {
+        log.warn("failed to delete mirrored prompt message; falling back to disable edit", {
           channelId: ref.channelId,
           messageId: ref.messageId,
           outcome,
@@ -756,9 +758,10 @@ export function createMirroredPromptTracker(opts: {
     }
     entry.messages.push(ref);
     messageToKey.set(ref.messageId, key);
-    // Prompt was resolved while this send was still in flight: immediately settle stale mirror/controls.
+    // Prompt was resolved while this send was still in flight: immediately settle stale mirror/controls
+    // while still honoring any in-flight interaction ack barrier retained on the entry.
     if (entry.settled !== null) {
-      await settleRef(ref, entry.settled);
+      await settleRef(ref, entry.settled, entry.waitBeforeDelete);
     }
   }
 
@@ -797,6 +800,13 @@ export function createMirroredPromptTracker(opts: {
     const entry = entries.get(key);
     if (!entry || entry.settled !== null) return false;
     entry.settled = outcome;
+    const wait = settleOpts.waitBeforeDelete ?? null;
+    entry.waitBeforeDelete = wait;
+    if (wait) {
+      void wait.catch(() => {}).finally(() => {
+        if (entry.waitBeforeDelete === wait) entry.waitBeforeDelete = null;
+      });
+    }
     if (entry.timer) {
       cancelTimer(entry.timer);
       entry.timer = null;

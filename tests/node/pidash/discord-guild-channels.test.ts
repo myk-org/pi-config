@@ -2367,6 +2367,70 @@ describe("createMirroredPromptTracker #ask-user clearing (#1831)", () => {
     assert.equal(disabled[0]?.messageId, "m-sess");
     tracker.dispose();
   });
+
+  it("logs warn when deleteMessage throws before falling back to disableMessage", async () => {
+    const warnings: Array<{ msg: string; ctx?: Record<string, unknown> }> = [];
+    const disabled: Array<{ messageId: string }> = [];
+    const tracker = createMirroredPromptTracker({
+      disableMessage: async (_channelId, messageId) => {
+        disabled.push({ messageId });
+      },
+      deleteMessage: async () => {
+        throw new Error("Missing Permissions");
+      },
+      log: {
+        debug: () => {},
+        info: () => {},
+        warn: (msg, ctx) => warnings.push({ msg, ctx }),
+        error: () => {},
+      },
+    });
+
+    const key = tracker.register({ sessionId: "s1", promptId: "p-warn", ttlMs: 60_000 });
+    await tracker.attachMessage(key, { channelId: "ch-ask", messageId: "m-ask", body: "<@123> Warn?", deleteOnSettle: true });
+
+    await tracker.settle(key, "answered");
+    assert.equal(disabled.length, 1);
+    assert.equal(warnings.length, 1);
+    assert.match(warnings[0]!.msg, /failed to delete mirrored prompt message/i);
+    tracker.dispose();
+  });
+
+  it("awaits retained waitBeforeDelete ack before deleting a late-arriving mirror", async () => {
+    const events: string[] = [];
+    let releaseAck!: () => void;
+    const ackPromise = new Promise<void>((resolve) => {
+      releaseAck = () => {
+        events.push("ack-complete");
+        resolve();
+      };
+    });
+
+    const tracker = createMirroredPromptTracker({
+      disableMessage: async () => {},
+      deleteMessage: async (_channelId, messageId) => {
+        events.push(`delete:${messageId}`);
+        return true;
+      },
+    });
+
+    const key = tracker.register({ sessionId: "s1", promptId: "p-late-ack", ttlMs: 60_000 });
+    const settlePromise = tracker.settle(key, "answered", { waitBeforeDelete: ackPromise });
+    const lateAttachPromise = tracker.attachMessage(key, {
+      channelId: "ch-ask",
+      messageId: "m-ask-fast-click",
+      body: "<@123> Fast click?",
+      deleteOnSettle: true,
+    });
+
+    await new Promise((r) => setTimeout(r, 15));
+    assert.equal(events.includes("delete:m-ask-fast-click"), false, "late attach must not delete before ack completes");
+
+    releaseAck();
+    await Promise.all([settlePromise, lateAttachPromise]);
+    assert.deepEqual(events, ["ack-complete", "delete:m-ask-fast-click"]);
+    tracker.dispose();
+  });
 });
 
 // ── End-to-end bot wiring in dedicated guild mode ────────────────────────────
