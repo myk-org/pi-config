@@ -1240,8 +1240,14 @@ describe("Level 3 read-only subagent threads", () => {
 
   it("aborts in-flight subagent removal when the child reconnects mid-archive", async () => {
     const fake = createFakeGuildPort({ liveSessions: new Set(["15:/git/pi-config"]) });
+    let entered = false;
     let markArchiveEntered: () => void = () => {};
-    const archiveEntered = new Promise<void>((resolve) => { markArchiveEntered = resolve; });
+    const archiveEntered = new Promise<void>((resolve) => {
+      markArchiveEntered = () => {
+        entered = true;
+        resolve();
+      };
+    });
     let releaseArchive: () => void = () => {};
     fake.port.archiveThread = async () => {
       markArchiveEntered();
@@ -1259,15 +1265,31 @@ describe("Level 3 read-only subagent threads", () => {
     assert.ok(sub?.threadId);
 
     const removing = mgr.onSubagentRemoved("sub-race");
-    await archiveEntered;
-    const reconnecting = mgr.ensureSubagentThread({
-      sessionId: "sub-race",
-      parentSessionId: "15:/git/pi-config",
-      subagentAgent: "worker",
-      subagentName: "Race test",
-    });
-    releaseArchive();
-    await Promise.all([removing, reconnecting]);
+    let waitTimer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      await Promise.race([
+        archiveEntered,
+        removing.then(() => {
+          if (!entered) {
+            throw new Error("onSubagentRemoved completed before entering archiveThread");
+          }
+        }),
+        new Promise<never>((_resolve, reject) => {
+          waitTimer = setTimeout(() => reject(new Error("timed out waiting for archiveThread")), 2000);
+        }),
+      ]);
+      const reconnecting = mgr.ensureSubagentThread({
+        sessionId: "sub-race",
+        parentSessionId: "15:/git/pi-config",
+        subagentAgent: "worker",
+        subagentName: "Race test",
+      });
+      releaseArchive();
+      await Promise.all([removing, reconnecting]);
+    } finally {
+      if (waitTimer !== undefined) clearTimeout(waitTimer);
+      releaseArchive();
+    }
 
     assert.equal(mgr.getStatusSnapshot().mappedSubagents.find((s) => s.sessionId === "sub-race")?.status, "active");
     await mgr.forwardSubagentProgress("sub-race", "🔧 **bash** — `still alive`");
