@@ -119,6 +119,7 @@ interface Sent { sessionId: string; type: string; command?: string; id?: string;
 interface Bot {
   handler: (m: any) => Promise<void>;
   interaction: (i: any) => Promise<void>;
+  getStatus: () => any;
   sends: Sent[];
   clients: Map<string, any>;
   /** pi -> bot events, as the daemon feeds them. */
@@ -181,7 +182,7 @@ function startBot(opts: {
   const signals = ["beforeExit", "SIGTERM", "SIGINT"] as const;
   const emitter: NodeJS.EventEmitter = process;
   const previousListeners = new Map(signals.map((signal) => [signal, new Set(emitter.listeners(signal))] as const));
-  setupDiscordBot({
+  const handle = setupDiscordBot({
     piClients,
     piEventHooks: hooks,
     getActiveSessions: () => [...piClients.values()].map((client) => client.session),
@@ -196,6 +197,7 @@ function startBot(opts: {
   return {
     handler: built[built.length - 1]!.listeners("messageCreate")[0] as (m: any) => Promise<void>,
     interaction: built[built.length - 1]!.listeners("interactionCreate")[0] as (i: any) => Promise<void>,
+    getStatus: handle.getStatus,
     sends,
     clients: piClients,
     hooks,
@@ -1356,6 +1358,41 @@ describe("discord messageCreate routing (dedicated server mode)", () => {
         bot.sends.slice(1).map((s: any) => [s.sessionId, s.command, s.action]),
         [["s1", "set-afk", "off"]],
       );
+    } finally {
+      if (prevAfkFile === undefined) delete process.env.PI_AFK_FILE;
+      else process.env.PI_AFK_FILE = prevAfkFile;
+    }
+  });
+
+  it("reports failure when /afk presence write fails even if a live session is connected", async () => {
+    const unwritableDir = path.join(tmp, "afk-is-a-directory");
+    fs.mkdirSync(unwritableDir, { recursive: true });
+    const prevAfkFile = process.env.PI_AFK_FILE;
+    process.env.PI_AFK_FILE = unwritableDir;
+    try {
+      const bot = startBot({
+        live: ["s1"],
+        watchedSessionId: "s1",
+        threads: {},
+        guildChannels: {
+          s1: { channelId: GUILD_CHAN, channelName: "s1", guildId: GUILD_ID, status: "active", updatedAt: Date.now() },
+        },
+      });
+      assert.deepEqual(bot.getStatus().commands, [], "unregistered bot must not report commands as registered");
+
+      const onReplies: string[] = [];
+      const onCmd = slash("afk", onReplies);
+      onCmd.options = { getString: (k: string) => (k === "action" ? "on" : null) };
+      await bot.interaction(onCmd);
+      assert.match(onReplies[0] ?? "", /Could not enable global AFK/);
+      assert.deepEqual(bot.sends, [], "must not dispatch set-afk after failed global write");
+
+      const offReplies: string[] = [];
+      const offCmd = slash("afk", offReplies);
+      offCmd.options = { getString: (k: string) => (k === "action" ? "off" : null) };
+      await bot.interaction(offCmd);
+      assert.match(offReplies[0] ?? "", /Could not disable global AFK/);
+      assert.deepEqual(bot.sends, [], "must not dispatch set-afk after failed global clear");
     } finally {
       if (prevAfkFile === undefined) delete process.env.PI_AFK_FILE;
       else process.env.PI_AFK_FILE = prevAfkFile;

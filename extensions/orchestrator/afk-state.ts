@@ -1441,9 +1441,23 @@ export function registerAfkState(pi: ExtensionAPI): void {
   });
 
   pi.events?.on?.("pidash:set-afk", (data: any) => {
-    if (reg.ctx && !isLiveExtensionCtx(reg.ctx)) return;
+    if (!reg.ctx || !isLiveExtensionCtx(reg.ctx)) return;
     const action = data?.action;
     if (action === "on") {
+      // If Discord/another process already wrote global `away: true`, reconcile against
+      // that exact episode rather than writing a second `activatedAt` (which would cause
+      // sibling sessions to interpret the timestamp change as an ended episode).
+      const currentGlobal = readFreshGlobalPresence();
+      if (currentGlobal?.away === true) {
+        const key = resolveBridgeSessionKey(reg.ctx);
+        const existing = getExistingAfkMap()?.get(key);
+        if (existing?.local) {
+          existing.local = undefined;
+          pruneSessionEntryIfEmpty(key);
+        }
+        syncRegisteredSessionsWithGlobal();
+        return;
+      }
       activateAfk(pi, reg.ctx, "manual", undefined, { scope: "global" });
       return;
     }

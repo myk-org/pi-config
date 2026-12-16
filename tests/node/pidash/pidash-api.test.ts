@@ -10,7 +10,6 @@ import { DatabaseSync } from "node:sqlite";
 import { afterEach, beforeEach, describe, it } from "node:test";
 
 import { createPidashApiRouter, PIDASH_API_ROUTES, type PidashApiDeps } from "../../../scripts/pidash-api.ts";
-import { DISCORD_SLASH_COMMAND_NAMES } from "../../../extensions/pidash/discord-commands.ts";
 import { createDaemonServer } from "../../../scripts/daemon-shared.ts";
 import { createAsyncAgentRegistry, registerPidashSession, type PiClient } from "../../../scripts/pidash-session-state.ts";
 import { ComsRegistry } from "../../../extensions/coms/coms-registry.ts";
@@ -879,7 +878,7 @@ describe("pidash loopback /api/* surface", () => {
       askChannelId: "444444444444444444",
       askChannelName: "ask-user",
       cleanupMode: "archive",
-      commands: [...DISCORD_SLASH_COMMAND_NAMES],
+      commands: [],
       mappedSessions: [
         {
           sessionId: "10:/repo/pi-config",
@@ -1045,6 +1044,7 @@ describe("pidash loopback /api/* surface", () => {
           askChannelId: "ask-live",
           askChannelName: "ask-user",
           cleanupMode: "delete",
+          commands: ["model", "thinking", "tasks", "afk"],
           mappedSessions: [
             {
               sessionId: "s-1",
@@ -1073,6 +1073,7 @@ describe("pidash loopback /api/* surface", () => {
     assert.equal(live.askChannelId, "ask-live");
     assert.equal(live.askChannelName, "ask-user");
     assert.equal(live.cleanupMode, "delete");
+    assert.deepEqual(live.commands, ["model", "thinking", "tasks", "afk"]);
     assert.equal(live.mappedSessions.length, 1);
     assert.equal(live.mappedSubagents.length, 1);
     assert.equal(live.mappedSubagents[0]?.threadId, "th-live");

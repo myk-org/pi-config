@@ -237,6 +237,9 @@ export interface DiscordTaskRecord {
   blockedBy?: Array<string | number>;
 }
 
+const MAX_BLOCKERS_PER_TASK = 5;
+const MAX_TASK_LINE_CHARS = 240;
+
 /** Format a session's `tasks-list` payload into a clean open-tasks Discord reply. */
 export function formatTasksResponse(payload: unknown, sessionName?: string | null): string {
   const rawTasks: DiscordTaskRecord[] = Array.isArray((payload as any)?.tasks)
@@ -269,10 +272,16 @@ export function formatTasksResponse(payload: unknown, sessionName?: string | nul
     const idPart = task.id !== undefined && task.id !== null ? `#${task.id}` : "#?";
     const assigneeTag = task.assignee === "user" ? " `[you]`" : task.assignee === "llm" ? " `[llm]`" : "";
     const subject = truncateLine(String(task.subject ?? "(untitled)"), 140);
-    const blocked = Array.isArray(task.blockedBy) && task.blockedBy.length > 0
-      ? ` *(blocked by ${task.blockedBy.map((b) => `#${b}`).join(", ")})*`
-      : "";
-    return `${icon} **${idPart}**${assigneeTag} ${subject}${blocked}`;
+    let blocked = "";
+    if (Array.isArray(task.blockedBy) && task.blockedBy.length > 0) {
+      const shownBlockers = task.blockedBy.slice(0, MAX_BLOCKERS_PER_TASK).map((b) => `#${b}`);
+      const extraBlockers = task.blockedBy.length - shownBlockers.length;
+      const blockerText = extraBlockers > 0
+        ? `${shownBlockers.join(", ")}, +${extraBlockers} more`
+        : shownBlockers.join(", ");
+      blocked = ` *(blocked by ${blockerText})*`;
+    }
+    return truncateLine(`${icon} **${idPart}**${assigneeTag} ${subject}${blocked}`, MAX_TASK_LINE_CHARS);
   });
 
   const maxChars = DISCORD_TEXT_LIMIT - 60;
@@ -280,7 +289,7 @@ export function formatTasksResponse(payload: unknown, sessionName?: string | nul
   let used = header.length;
   let shown = 0;
   for (const line of lines) {
-    if (used + line.length + 1 > maxChars) break;
+    if (used + line.length + 1 > maxChars) continue;
     kept.push(line);
     used += line.length + 1;
     shown++;

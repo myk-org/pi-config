@@ -114,7 +114,6 @@ import {
   type PiClient,
 } from "./pidash-session-state.ts";
 import { parseEnvFile, resolveDiscordConfig, type DiscordChannelCleanup } from "../extensions/pidash/discord-config.ts";
-import { DISCORD_SLASH_COMMAND_NAMES } from "../extensions/pidash/discord-commands.ts";
 import type {
   DiscordGuildStatusSnapshot,
   DiscordMappedSessionView,
@@ -418,9 +417,7 @@ function sanitizeDiscordSnapshot(raw: DiscordGuildStatusSnapshot): DiscordGuildS
   const enabled = Boolean(raw.enabled);
   const commands = Array.isArray(raw.commands)
     ? raw.commands.filter((cmd): cmd is string => typeof cmd === "string" && cmd.trim().length > 0).map((cmd) => cmd.trim())
-    : enabled
-      ? [...DISCORD_SLASH_COMMAND_NAMES]
-      : [];
+    : [];
   return {
     enabled,
     mode,
@@ -530,7 +527,7 @@ export function collectDiscord(
     askChannelId: persistedAsk?.channelId ?? config.askChannelId,
     askChannelName: persistedAsk?.channelName ?? null,
     cleanupMode: config.channelCleanup,
-    commands: [...DISCORD_SLASH_COMMAND_NAMES],
+    commands: [],
     mappedSessions,
     mappedSubagents: [],
   });

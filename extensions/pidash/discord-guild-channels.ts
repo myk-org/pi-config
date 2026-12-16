@@ -13,7 +13,6 @@
 import { createHash } from "node:crypto";
 import * as path from "node:path";
 import { createLogger, type Logger } from "../shared/logger.ts";
-import { DISCORD_SLASH_COMMAND_NAMES } from "./discord-commands.ts";
 import type { DiscordChannelCleanup } from "./discord-config.ts";
 import type {
   PersistedGuildAskChannel,
@@ -2663,7 +2662,6 @@ export function createGuildChannelManager(port: GuildChannelPort): GuildChannelM
       askChannelId: resolvedAskChannel?.channelId ?? explicitAskChannelId ?? null,
       askChannelName: resolvedAskChannel?.channelName ?? null,
       cleanupMode: port.cleanupMode,
-      commands: [...DISCORD_SLASH_COMMAND_NAMES],
       mappedSessions,
       mappedSubagents,
     };

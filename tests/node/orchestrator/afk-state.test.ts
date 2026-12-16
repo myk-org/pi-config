@@ -166,4 +166,46 @@ describe("renderAfkBadge theme receiver (#1552)", () => {
     pi.events.emit("pidash:set-afk", { action: "off" });
     assert.equal(getAfkState(ctx).afkActive, false);
   });
+
+  it("ignores pidash:set-afk when no live session ctx is attached (#1826)", async () => {
+    const { pi, fire } = makeFakePi();
+    registerAfkState(pi);
+    const { ctx } = makeCtx(new StrictTheme(), "sess-1826-no-ctx");
+
+    // Before session_start (reg.ctx is null): must not activate global AFK.
+    pi.events.emit("pidash:set-afk", { action: "on" });
+    assert.equal(getAfkState(ctx).afkActive, false);
+
+    // After session_shutdown clears reg.ctx: must not clear global AFK.
+    await fire("session_start", { reason: "startup" }, ctx);
+    pi.events.emit("pidash:set-afk", { action: "on" });
+    assert.equal(getAfkState(ctx).afkActive, true);
+    await fire("session_shutdown", { reason: "exit" }, ctx);
+    pi.events.emit("pidash:set-afk", { action: "off" });
+    assert.equal(getAfkState(ctx).afkActive, true);
+  });
+
+  it("reconciles pidash:set-afk on without writing a second global episode or false return notice (#1826)", async () => {
+    const { pi: piA, fire: fireA } = makeFakePi();
+    const { pi: piB, fire: fireB } = makeFakePi();
+    registerAfkState(piA);
+    registerAfkState(piB);
+    const { ctx: ctxA } = makeCtx(new StrictTheme(), "sess-1826-a");
+    const { ctx: ctxB } = makeCtx(new StrictTheme(), "sess-1826-b");
+    await fireA("session_start", { reason: "startup" }, ctxA);
+    await fireB("session_start", { reason: "startup" }, ctxB);
+
+    // Simulate Discord writing global AFK presence first, and sibling session B observing it.
+    const first = activateAfk(piA, ctxA, "manual", undefined, { scope: "global" });
+    const observedB = getAfkState(ctxB);
+    assert.equal(observedB.afkActive, true);
+    assert.equal(observedB.afkActivatedAt, first.afkActivatedAt);
+
+    // Now session A receives pidash:set-afk { action: "on" }: must keep the same activatedAt
+    // and must NOT queue a return-revocation notice in sibling session B.
+    piA.events.emit("pidash:set-afk", { action: "on" });
+    assert.equal(getAfkState(ctxA).afkActivatedAt, first.afkActivatedAt);
+    const beforeStartB = await fireB("before_agent_start", { prompt: "continue" }, ctxB);
+    assert.notEqual(beforeStartB?.message?.customType, "afk-return-revocation");
+  });
 });

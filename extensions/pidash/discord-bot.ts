@@ -241,6 +241,7 @@ export function setupDiscordBot(opts: {
   const guildLastPrompts = new Map<string, LastPromptEntry>();
   const guildTypingTimers = new Map<string, { interval: ReturnType<typeof setInterval>; safety: ReturnType<typeof setTimeout> }>();
   let guildReady = false;
+  let registeredSlashCommands: string[] = [];
   let guildChannels!: GuildChannelManager;
 
   function recordGuildLastPrompt(sessionId: string, entry: LastPromptEntry): void {
@@ -1158,18 +1159,31 @@ export function setupDiscordBot(opts: {
       ApplicationIntegrationType,
     });
     const scope = `guild:${guildId}`;
+    let liveSlashCommands: string[] | null = null;
     try {
       const route = Routes.applicationGuildCommands(clientId, guildId);
       const current = (await rest.get(route)) as any[];
+      liveSlashCommands = Array.isArray(current)
+        ? current
+          .filter((cmd: any) => (cmd?.type ?? 1) === 1 && typeof cmd?.name === "string" && cmd.name.trim().length > 0)
+          .map((cmd: any) => cmd.name.trim())
+        : [];
       const comparison = compareCommandPayloads(current as any[], body as any[]);
       if (!comparison.changed) {
+        registeredSlashCommands = liveSlashCommands;
         log.debug("slash commands unchanged", { scope, count: body.length });
         return;
       }
       log.info("command definitions changed", { scope, commands: comparison.differing.slice(0, 10) });
       await rest.put(route, { body });
+      registeredSlashCommands = body
+        .filter((cmd: any) => (cmd?.type ?? 1) === 1 && typeof cmd?.name === "string" && cmd.name.trim().length > 0)
+        .map((cmd: any) => cmd.name.trim());
       log.info("slash commands registered", { scope, count: body.length });
     } catch (error) {
+      if (liveSlashCommands !== null) {
+        registeredSlashCommands = liveSlashCommands;
+      }
       log.warn("slash command registration failed", { scope, error: String(error) });
     }
   }
@@ -1831,6 +1845,15 @@ export function setupDiscordBot(opts: {
             ? { lastHumanActivityAt: current.lastHumanActivityAt }
             : {}),
         }));
+        if (!written) {
+          log.warn("discord_afk_toggle_failed", {
+            action: "on",
+            userId: interaction.user.id,
+            sessionId: boundSessionId,
+          });
+          await acknowledge(interaction, "Could not enable global AFK mode (presence file is unwritable).");
+          return;
+        }
         const notifiedSession = boundSessionId ? command(boundSessionId, { command: "set-afk", action: "on" }) : false;
         log.info("discord_afk_toggled", {
           action: "on",
@@ -1839,12 +1862,7 @@ export function setupDiscordBot(opts: {
           written,
           notifiedSession,
         });
-        await acknowledge(
-          interaction,
-          written || notifiedSession
-            ? "🌙 **AFK mode ON** (global presence active across Pi sessions)."
-            : "Could not enable AFK mode.",
-        );
+        await acknowledge(interaction, "🌙 **AFK mode ON** (global presence active across Pi sessions).");
         return;
       }
 
@@ -1855,6 +1873,15 @@ export function setupDiscordBot(opts: {
         away: false,
         lastHumanActivityAt: Math.max(now, (current?.lastHumanActivityAt ?? 0) + 1),
       }));
+      if (!written) {
+        log.warn("discord_afk_toggle_failed", {
+          action: "off",
+          userId: interaction.user.id,
+          sessionId: boundSessionId,
+        });
+        await acknowledge(interaction, "Could not disable global AFK mode (presence file is unwritable).");
+        return;
+      }
       const notifiedSession = boundSessionId ? command(boundSessionId, { command: "set-afk", action: "off" }) : false;
       log.info("discord_afk_toggled", {
         action: "off",
@@ -1863,12 +1890,7 @@ export function setupDiscordBot(opts: {
         written,
         notifiedSession,
       });
-      await acknowledge(
-        interaction,
-        written || notifiedSession
-          ? "☀️ **AFK mode OFF** (returned — global AFK cleared)."
-          : "Could not disable AFK mode.",
-      );
+      await acknowledge(interaction, "☀️ **AFK mode OFF** (returned — global AFK cleared).");
       return;
     }
 
@@ -2374,6 +2396,9 @@ export function setupDiscordBot(opts: {
   process.once("beforeExit", () => shutdown());
 
   return {
-    getStatus: (): DiscordGuildStatusSnapshot => guildChannels.getStatusSnapshot(),
+    getStatus: (): DiscordGuildStatusSnapshot => ({
+      ...guildChannels.getStatusSnapshot(),
+      commands: [...registeredSlashCommands],
+    }),
   };
 }

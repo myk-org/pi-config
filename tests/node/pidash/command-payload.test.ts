@@ -247,6 +247,22 @@ describe("formatTasksResponse & formatAfkStatusResponse (#1826)", () => {
     assert.match(text, /No open tasks \(1 completed\)/);
   });
 
+  it("bounds large blockedBy lists so one task never hides later open tasks", () => {
+    const manyBlockers = Array.from({ length: 120 }, (_, i) => String(i + 10));
+    const text = formatTasksResponse(
+      {
+        tasks: [
+          { id: "1", subject: "Heavily blocked task", status: "in_progress", blockedBy: manyBlockers },
+          { id: "2", subject: "Follow-up task", status: "pending" },
+        ],
+      },
+      "pi-config",
+    );
+    assert.ok(text.length <= 2000, `expected reply <= 2000 chars, got ${text.length}`);
+    assert.match(text, /\+115 more/);
+    assert.match(text, /Follow-up task/);
+  });
+
   it("formats AFK status for global, session-local, and inactive states", () => {
     assert.match(
       formatAfkStatusResponse({ globalPresence: { version: 1, away: true, reason: "manual", activatedAt: 1_750_000_000_000 } }),
