@@ -117,6 +117,7 @@ export interface DiscordGuildStatusSnapshot {
   askChannelId: string | null;
   askChannelName: string | null;
   cleanupMode: DiscordChannelCleanup;
+  askDelayMinutes?: number;
   mappedSessions: DiscordMappedSessionView[];
   mappedSubagents: DiscordMappedSubagentView[];
 }

@@ -98,6 +98,8 @@ process.env.DISCORD_BOT_TOKEN = "test-token";
 process.env.DISCORD_ALLOWED_USERS = USER;
 process.env.DISCORD_ALLOW_ALL = "false";
 process.env.DISCORD_GUILD_ID = GUILD_ID;
+// Default immediate delivery for existing handler routing tests; dedicated delay tests override this explicitly.
+process.env.PI_DISCORD_ASK_DELAY_MINUTES = "0";
 
 interface Sent { sessionId: string; type: string; command?: string; id?: string; cancelled?: boolean; confirmed?: boolean }
 
@@ -108,6 +110,7 @@ interface Bot {
   clients: Map<string, any>;
   /** pi -> bot events, as the daemon feeds them. */
   hooks: Array<(sessionId: string, event: any) => void>;
+  getStatus: () => ReturnType<typeof setupDiscordBot>["getStatus"] extends () => infer R ? R : never;
 }
 
 /** A bot whose user watches `watchedSessionId` and owns thread chan-3 for s3; `live` decides what is connected. */
@@ -164,7 +167,7 @@ function startBot(opts: {
   const signals = ["beforeExit", "SIGTERM", "SIGINT"] as const;
   const emitter: NodeJS.EventEmitter = process;
   const previousListeners = new Map(signals.map((signal) => [signal, new Set(emitter.listeners(signal))] as const));
-  setupDiscordBot({
+  const handle = setupDiscordBot({
     piClients,
     piEventHooks: hooks,
     getActiveSessions: () => [...piClients.values()].map((client) => client.session),
@@ -182,6 +185,7 @@ function startBot(opts: {
     sends,
     clients: piClients,
     hooks,
+    getStatus: () => handle.getStatus(),
   };
 }
 
@@ -999,6 +1003,52 @@ describe("discord messageCreate routing (dedicated server mode)", () => {
       assert.deepEqual(replies, ["Not watching any session. Use `/sessions` first."]);
     } finally {
       process.env.DISCORD_ALLOW_ALL = previousAllowAll;
+    }
+  });
+
+  it("delays ask_user delivery by discord_ask_delay_minutes and cancels on ui-dismiss or session_removed", async () => {
+    const prevDelay = process.env.PI_DISCORD_ASK_DELAY_MINUTES;
+    delete process.env.PI_DISCORD_ASK_DELAY_MINUTES;
+    mock.timers.enable({ apis: ["setTimeout"] });
+    try {
+      const bot = startBot({ live: ["s2"], watchedSessionId: "s2", threads: {} });
+      const client = built[built.length - 1]!;
+      assert.equal(bot.getStatus().askDelayMinutes, 1);
+
+      // Prompt arrives -> held for 1m (no Discord send before 60s).
+      bot.hooks[0]!("s2", { type: "extension_ui_request", id: "q-delay-1", method: "confirm", title: "Ship?" });
+      await new Promise((resolve) => setImmediate(resolve));
+      assert.equal(client.deliveries.length, 0);
+
+      // Early TUI answer cancels timer -> nothing delivered even after 60s.
+      bot.hooks[0]!("s2", { type: "ui-dismiss", id: "q-delay-1" });
+      mock.timers.tick(60_000);
+      await new Promise((resolve) => setImmediate(resolve));
+      assert.equal(client.deliveries.length, 0);
+
+      // Second prompt cancelled by session_removed -> nothing delivered after 60s.
+      bot.hooks[0]!("s2", { type: "extension_ui_request", id: "q-delay-2", method: "confirm", title: "Continue?" });
+      bot.hooks[0]!("s2", { type: "session_removed", sessionId: "s2" });
+      mock.timers.tick(60_000);
+      await new Promise((resolve) => setImmediate(resolve));
+      assert.equal(client.deliveries.length, 0);
+
+      // Third prompt stays unanswered for 60s -> forwarded to Discord once the delay elapses.
+      bot.hooks[0]!("s2", { type: "extension_ui_request", id: "q-delay-3", method: "confirm", title: "Still waiting?" });
+      mock.timers.tick(59_999);
+      await new Promise((resolve) => setImmediate(resolve));
+      assert.equal(client.deliveries.length, 0);
+      mock.timers.tick(1);
+      await new Promise((resolve) => setImmediate(resolve));
+      assert.equal(client.deliveries.length, 1);
+
+      // Live status reflects env updates without restarting the bot.
+      process.env.PI_DISCORD_ASK_DELAY_MINUTES = "5";
+      assert.equal(bot.getStatus().askDelayMinutes, 5);
+    } finally {
+      mock.timers.reset();
+      if (prevDelay === undefined) delete process.env.PI_DISCORD_ASK_DELAY_MINUTES;
+      else process.env.PI_DISCORD_ASK_DELAY_MINUTES = prevDelay;
     }
   });
 });

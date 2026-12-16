@@ -79,9 +79,11 @@ import {
   getEffectiveSettingsLayers,
   getHostResources,
   getSetting,
+  parseSettingInput,
   parseSettingsFile,
   resolveEffectiveOutsideCwdAccess,
   tryResolveMainCheckoutRoot,
+  validateSetting,
 } from "../extensions/orchestrator/project-settings.ts";
 import { loadOutsideCwdAllowlists } from "../extensions/orchestrator/cwd-boundary.ts";
 import {
@@ -370,7 +372,39 @@ function isMissingSqliteTableError(err: unknown): boolean {
   return /no such table/i.test(msg);
 }
 
-function sanitizeDiscordSnapshot(raw: DiscordGuildStatusSnapshot): DiscordGuildStatusSnapshot {
+function resolveEffectiveDiscordAskDelayMinutes(
+  env: Record<string, string | undefined>,
+  home: string,
+): number {
+  const defaultDelay = Number(SETTINGS_KEYS.discord_ask_delay_minutes?.default ?? 1);
+  const envRaw = env.PI_DISCORD_ASK_DELAY_MINUTES;
+  if (typeof envRaw === "string" && envRaw.trim() !== "") {
+    const parsedEnv = parseSettingInput("discord_ask_delay_minutes", envRaw);
+    if (parsedEnv.ok && typeof parsedEnv.value === "number") {
+      return parsedEnv.value;
+    }
+  }
+  const globalPath = path.join(home, ".pi", "pi-config-settings.json");
+  try {
+    if (fs.existsSync(globalPath)) {
+      const parsedFile = parseSettingsFile(globalPath);
+      if (parsedFile && parsedFile.discord_ask_delay_minutes !== undefined) {
+        const validated = validateSetting("discord_ask_delay_minutes", parsedFile.discord_ask_delay_minutes);
+        if (validated.ok && typeof validated.value === "number") {
+          return validated.value;
+        }
+      }
+    }
+  } catch {
+    // Strictly read-only: ignore unreadable global settings and fall back to default.
+  }
+  return defaultDelay;
+}
+
+function sanitizeDiscordSnapshot(
+  raw: DiscordGuildStatusSnapshot,
+  fallbackAskDelayMinutes: number,
+): DiscordGuildStatusSnapshot {
   const mode = raw.mode === "guild" ? "guild" : "disabled";
   const cleanupMode: DiscordChannelCleanup =
     raw.cleanupMode === "archive" || raw.cleanupMode === "delete" || raw.cleanupMode === "keep"
@@ -427,6 +461,10 @@ function sanitizeDiscordSnapshot(raw: DiscordGuildStatusSnapshot): DiscordGuildS
     askChannelName:
       typeof raw.askChannelName === "string" && raw.askChannelName.trim() ? raw.askChannelName.trim() : null,
     cleanupMode,
+    askDelayMinutes:
+      typeof raw.askDelayMinutes === "number" && Number.isFinite(raw.askDelayMinutes)
+        ? Math.max(0, Math.min(60, Math.trunc(raw.askDelayMinutes)))
+        : fallbackAskDelayMinutes,
     mappedSessions,
     mappedSubagents,
   };
@@ -441,25 +479,6 @@ export function collectDiscord(
   deps: PidashApiDeps,
   opts: { remoteCaller?: boolean } = {},
 ): DiscordGuildStatusSnapshot {
-  const redactIfRemote = (snapshot: DiscordGuildStatusSnapshot): DiscordGuildStatusSnapshot => {
-    if (!opts.remoteCaller) return snapshot;
-    return {
-      enabled: snapshot.enabled,
-      mode: snapshot.mode,
-      guildId: null,
-      activeCategoryId: null,
-      archiveCategoryId: null,
-      askChannelId: null,
-      askChannelName: null,
-      cleanupMode: snapshot.cleanupMode,
-      mappedSessions: [],
-      mappedSubagents: [],
-    };
-  };
-
-  const live = deps.getDiscordStatus?.();
-  if (live) return redactIfRemote(sanitizeDiscordSnapshot(live));
-
   const env = deps.env ?? process.env;
   const home = deps.homeDir ?? env.HOME ?? os.homedir();
   const envFile = env.PIDASH_DISCORD_ENV_FILE || path.join(home, ".pi", "discord.env");
@@ -475,6 +494,28 @@ export function collectDiscord(
     ...fileEnv,
     ...Object.fromEntries(Object.entries(env).filter(([, v]) => v !== undefined)),
   };
+  const fallbackAskDelayMinutes = resolveEffectiveDiscordAskDelayMinutes(mergedEnv, home);
+
+  const redactIfRemote = (snapshot: DiscordGuildStatusSnapshot): DiscordGuildStatusSnapshot => {
+    if (!opts.remoteCaller) return snapshot;
+    return {
+      enabled: snapshot.enabled,
+      mode: snapshot.mode,
+      guildId: null,
+      activeCategoryId: null,
+      archiveCategoryId: null,
+      askChannelId: null,
+      askChannelName: null,
+      cleanupMode: snapshot.cleanupMode,
+      askDelayMinutes: snapshot.askDelayMinutes,
+      mappedSessions: [],
+      mappedSubagents: [],
+    };
+  };
+
+  const live = deps.getDiscordStatus?.();
+  if (live) return redactIfRemote(sanitizeDiscordSnapshot(live, fallbackAskDelayMinutes));
+
   const resolved = resolveDiscordConfig(mergedEnv, home);
   if (!resolved.ok) {
     return {
@@ -486,6 +527,7 @@ export function collectDiscord(
       askChannelId: null,
       askChannelName: null,
       cleanupMode: "delete",
+      askDelayMinutes: fallbackAskDelayMinutes,
       mappedSessions: [],
       mappedSubagents: [],
     };
@@ -520,6 +562,7 @@ export function collectDiscord(
     askChannelId: persistedAsk?.channelId ?? config.askChannelId,
     askChannelName: persistedAsk?.channelName ?? null,
     cleanupMode: config.channelCleanup,
+    askDelayMinutes: fallbackAskDelayMinutes,
     mappedSessions,
     mappedSubagents: [],
   });

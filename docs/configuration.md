@@ -1351,6 +1351,12 @@ Elision never rewrites user messages, assistant prose, thinking/reasoning blocks
 |---|---|---|---|---|---|
 | `auto_afk_minutes` | integer `0`-`1440` (`global_only: true`) | `0` | `PI_AUTO_AFK_MINUTES` | Opt-in global-only inactivity timeout (in minutes) on an open interactive prompt (`ask_user`, bridged approval/selection dialogs, or `settings_set`) before safely discarding/denying the prompt and activating global AFK presence. | `global_only: true` (project-scope overrides are ignored). `0` disables the Auto-AFK timer. Values `1`-`1440` start a single timer when an interactive prompt opens (showing `auto-AFK in Xm` in the prompt footer), reset the countdown on any TUI keypress, and cancel it on a valid answer. On timeout, the prompt is strictly discarded/denied (never auto-approved), PiDash and Discord cards are dismissed via `pidash:ui-dismiss`, and presence-only global AFK activates via `~/.pi/afk.json` (`0o600`, `PI_AFK_FILE` override for tests; watched across sessions with `stat` freshness checks). Bare `/afk` sets global presence (safe default: `ask_user` defers immediately, approvals fail closed, zero elevated permissions); `/afk <extra msg>` sets global presence while keeping `<extra msg>` strictly scoped to the originating session (never written to `~/.pi/afk.json` or broadcast to other sessions); `/afk --local [msg]` activates session-local AFK (`afkScope: "local"`, shown as `AFK (local)` in the TUI footer and PiDash) without modifying `~/.pi/afk.json`. Any real human message in any interactive session (never synthetic COMS/cron/async inputs or supervised headless peers) immediately clears `~/.pi/afk.json`, revoking global AFK and any AFK-conditioned permissions across sessions while leaving `--local` sessions active until messaged directly. PiDash `InfoBar`, `SessionSidebar`, `/api/sessions` (`afkScope`), and `/api/status` (`globalAfk`, `sessions.afkGlobal`, `sessions.afkLocal`) reflect global vs. local AFK live. |
 
+### `discord_ask_delay_minutes`
+
+| Parameter | Type | Default | Environment variable | Description | Effect |
+|---|---|---|---|---|---|
+| `discord_ask_delay_minutes` | integer `0`-`60` | `1` | `PI_DISCORD_ASK_DELAY_MINUTES` | Delay in minutes before forwarding interactive prompts (`ask_user` or bridged approvals/selections) to Discord. | Resolved live per session `cwd` (`project > env > global > default`) when each interactive prompt arrives. `0` forwards immediately. Values `1`-`60` arm an `.unref()`'d timer; answering in the TUI/PiDash (`ui-dismiss` / `ui_prompt_end`), receiving a replacement prompt for that session, disconnecting the session, or shutting down cancels the timer so zero Discord messages or `#ask-user` pings are sent. Surfaced as `askDelayMinutes` on `/api/discord` and in PiDash's collapsible Discord status section. |
+
 ```json
 {
   "session_spill_enabled": true,
@@ -1362,7 +1368,8 @@ Elision never rewrites user messages, assistant prose, thinking/reasoning blocks
   "pre_compaction_elision_keep_turns": 6,
   "pre_compaction_elision_min_chars": 2000,
   "auto_compact_threshold_pct": 0,
-  "auto_afk_minutes": 0
+  "auto_afk_minutes": 0,
+  "discord_ask_delay_minutes": 1
 }
 ```
 

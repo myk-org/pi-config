@@ -878,6 +878,7 @@ describe("pidash loopback /api/* surface", () => {
       askChannelId: "444444444444444444",
       askChannelName: "ask-user",
       cleanupMode: "archive",
+      askDelayMinutes: 1,
       mappedSessions: [
         {
           sessionId: "10:/repo/pi-config",
@@ -987,6 +988,7 @@ describe("pidash loopback /api/* surface", () => {
       askChannelId: null,
       askChannelName: null,
       cleanupMode: "archive",
+      askDelayMinutes: 1,
       mappedSessions: [],
       mappedSubagents: [],
     });
@@ -1073,5 +1075,61 @@ describe("pidash loopback /api/* surface", () => {
     assert.equal(live.mappedSessions.length, 1);
     assert.equal(live.mappedSubagents.length, 1);
     assert.equal(live.mappedSubagents[0]?.threadId, "th-live");
+    assert.equal(live.askDelayMinutes, 1);
+  });
+
+  it("exposes askDelayMinutes on /api/discord from global settings, env, and live provider", async () => {
+    const homeDir = path.join(tmpRoot, "discord-delay-home");
+    const piDir = path.join(homeDir, ".pi");
+    fs.mkdirSync(piDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(piDir, "pi-config-settings.json"),
+      JSON.stringify({ discord_ask_delay_minutes: 4 }),
+      "utf8",
+    );
+
+    const fromGlobal = (
+      await invokeRouter(
+        createPidashApiRouter(makeBaseDeps(tmpRoot, { homeDir, env: { HOME: homeDir } })),
+        { urlPath: "/api/discord" },
+      )
+    ).response.json();
+    assert.equal(fromGlobal.askDelayMinutes, 4);
+
+    const fromEnv = (
+      await invokeRouter(
+        createPidashApiRouter(
+          makeBaseDeps(tmpRoot, { homeDir, env: { HOME: homeDir, PI_DISCORD_ASK_DELAY_MINUTES: "0" } }),
+        ),
+        { urlPath: "/api/discord" },
+      )
+    ).response.json();
+    assert.equal(fromEnv.askDelayMinutes, 0);
+
+    const fromLive = (
+      await invokeRouter(
+        createPidashApiRouter(
+          makeBaseDeps(tmpRoot, {
+            homeDir,
+            env: { HOME: homeDir },
+            getDiscordStatus: () => ({
+              enabled: true,
+              mode: "guild",
+              guildId: "g-live",
+              activeCategoryId: null,
+              archiveCategoryId: null,
+              askChannelId: null,
+              askChannelName: null,
+              cleanupMode: "delete",
+              askDelayMinutes: 7,
+              mappedSessions: [],
+              mappedSubagents: [],
+            }),
+          }),
+        ),
+        { urlPath: "/api/discord" },
+      )
+    ).response.json();
+    assert.equal(fromLive.askDelayMinutes, 7);
   });
 });

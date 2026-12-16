@@ -700,6 +700,11 @@ export interface DiscordRoutingPort {
     bridge: Pick<ChatBridge, "onUiEvent" | "askUser">,
     isEnded: () => boolean,
   ): Promise<string | null> | string | null;
+  /** Effective delay in minutes before forwarding interactive UI prompts to Discord (0 = immediate). */
+  getAskDelayMinutes?(cwd: string | null): number;
+  /** Timer hooks for deterministic tests (defaults to global setTimeout / clearTimeout). */
+  setTimer?(fn: () => void, ms: number): ReturnType<typeof setTimeout>;
+  clearTimer?(handle: ReturnType<typeof setTimeout>): void;
   /** Maximum remembered threads per user (defaults to `MAX_THREADS_PER_USER`). */
   maxThreads?: number;
   /** Logger (defaults to `createLogger("pidash-discord-routing")`). */
@@ -841,6 +846,8 @@ export interface DiscordSessionRouter {
     event: any,
     bridge: Pick<ChatBridge, "onUiEvent" | "askUser">,
   ): void;
+  /** Cancel and remove any pending delayed UI prompt timers for `sessionId`. */
+  cancelPendingUiRequests(sessionId: string, reason?: string): number;
   disconnectUser(state: DiscordRuntimeUserState): void;
   purgeNonGuildTargets(isGuildChannel: (channelId: string) => Promise<boolean>): Promise<number>;
   switchWatch(
@@ -863,6 +870,9 @@ export function createDiscordSessionRouter(port: DiscordRoutingPort): DiscordSes
   const log = port.log ?? defaultLog;
   const maxThreads = port.maxThreads ?? MAX_THREADS_PER_USER;
   const now = () => (port.now ? port.now() : Date.now());
+  const scheduleTimer = port.setTimer ?? ((fn: () => void, ms: number) => setTimeout(fn, ms));
+  const cancelTimer = port.clearTimer ?? ((handle: ReturnType<typeof setTimeout>) => clearTimeout(handle));
+  let disposed = false;
 
   const persisted: PersistedDiscordState = port.readPersistedState();
   const runtime = new Map<string, DiscordRuntimeUserState>();
@@ -1015,6 +1025,12 @@ export function createDiscordSessionRouter(port: DiscordRoutingPort): DiscordSes
   const targetInFlight = new Map<string, Promise<{ channelId: string; threadId?: string | null } | null>>();
   const lastNudgeAt = new Map<string, number>();
   const endedPrompts = new Set<string>();
+  const pendingUiTimers = new Map<string, {
+    key: string;
+    sessionId: string;
+    promptId: string;
+    timer: ReturnType<typeof setTimeout>;
+  }>();
 
   function hasBotState(state: DiscordRuntimeUserState | undefined): boolean {
     return Boolean(state && (
@@ -1477,27 +1493,41 @@ export function createDiscordSessionRouter(port: DiscordRoutingPort): DiscordSes
     log.debug("prompt-only target released", { sessionId });
   }
 
-  function handleUiRequest(
+  function cancelPendingUiRequests(sessionId: string, reason = "session-cleanup"): number {
+    let cancelled = 0;
+    for (const [key, entry] of pendingUiTimers) {
+      if (entry.sessionId !== sessionId) continue;
+      cancelTimer(entry.timer);
+      pendingUiTimers.delete(key);
+      cancelled += 1;
+    }
+    if (cancelled > 0) {
+      log.debug("cancelled pending delayed discord ui prompt timer(s)", { sessionId, cancelled, reason });
+    }
+    return cancelled;
+  }
+
+  function clearAllPendingUiRequests(reason: string): number {
+    let cancelled = 0;
+    for (const [key, entry] of pendingUiTimers) {
+      cancelTimer(entry.timer);
+      pendingUiTimers.delete(key);
+      cancelled += 1;
+    }
+    if (cancelled > 0) {
+      log.debug("cleared all pending delayed discord ui prompt timers", { cancelled, reason });
+    }
+    return cancelled;
+  }
+
+  function deliverUiRequestNow(
     sessionId: string,
     event: any,
+    titled: any,
+    method: PromptMethod,
+    name: string,
     bridge: Pick<ChatBridge, "onUiEvent" | "askUser">,
   ): void {
-    if (event?.type === "ui-dismiss" || event?.type === "ui_prompt_end") {
-      bridge.onUiEvent(sessionId, event);
-      if (typeof event?.id === "string") {
-        endedPrompts.add(event.id);
-        if (endedPrompts.size > ENDED_PROMPT_LIMIT) {
-          const oldest = endedPrompts.values().next().value;
-          if (oldest !== undefined) endedPrompts.delete(oldest);
-        }
-      }
-      return;
-    }
-    const method = (event.method || "input") as PromptMethod;
-    const name = sessionNameFor(sessionId);
-    const cwd = sessionCwdFor(sessionId);
-    const titled = { ...event, title: promptHeader({ name, cwd, title: event.title, sessionId }) };
-    if (typeof event?.id === "string") endedPrompts.delete(event.id);
     void (async () => {
       let guildDeliveredChannelId: string | null = null;
       if (port.deliverGuildUiRequest) {
@@ -1536,6 +1566,98 @@ export function createDiscordSessionRouter(port: DiscordRoutingPort): DiscordSes
         });
       }
     })();
+  }
+
+  function handleUiRequest(
+    sessionId: string,
+    event: any,
+    bridge: Pick<ChatBridge, "onUiEvent" | "askUser">,
+  ): void {
+    if (event?.type === "ui-dismiss" || event?.type === "ui_prompt_end") {
+      if (typeof event?.id === "string" && event.id) {
+        const timerKey = `${sessionId}:${event.id}`;
+        const pending = pendingUiTimers.get(timerKey);
+        if (pending) {
+          cancelTimer(pending.timer);
+          pendingUiTimers.delete(timerKey);
+          log.debug("cancelled delayed discord ui prompt timer on dismissal", {
+            sessionId,
+            promptId: event.id,
+            eventType: event.type,
+          });
+        }
+      } else {
+        cancelPendingUiRequests(sessionId, String(event.type));
+      }
+      bridge.onUiEvent(sessionId, event);
+      if (typeof event?.id === "string") {
+        endedPrompts.add(event.id);
+        if (endedPrompts.size > ENDED_PROMPT_LIMIT) {
+          const oldest = endedPrompts.values().next().value;
+          if (oldest !== undefined) endedPrompts.delete(oldest);
+        }
+      }
+      return;
+    }
+    if (disposed) return;
+
+    // A replacement ui_request supersedes any previously delayed prompt for the same session.
+    cancelPendingUiRequests(sessionId, "replacement");
+
+    const method = (event.method || "input") as PromptMethod;
+    const name = sessionNameFor(sessionId);
+    const cwd = sessionCwdFor(sessionId);
+    const titled = { ...event, title: promptHeader({ name, cwd, title: event.title, sessionId }) };
+    const promptId = typeof event?.id === "string" ? event.id : "";
+    if (promptId) endedPrompts.delete(promptId);
+
+    const rawDelayMinutes = port.getAskDelayMinutes ? port.getAskDelayMinutes(cwd) : 0;
+    const delayMinutes = Number.isFinite(rawDelayMinutes) && rawDelayMinutes > 0
+      ? Math.min(60, rawDelayMinutes)
+      : 0;
+    const delayMs = Math.round(delayMinutes * 60_000);
+
+    if (delayMs <= 0) {
+      deliverUiRequestNow(sessionId, event, titled, method, name, bridge);
+      return;
+    }
+
+    const timerKey = `${sessionId}:${promptId}`;
+    const entry = {
+      key: timerKey,
+      sessionId,
+      promptId,
+      timer: null as unknown as ReturnType<typeof setTimeout>,
+    };
+    entry.timer = scheduleTimer(() => {
+      if (pendingUiTimers.get(timerKey) !== entry) return;
+      pendingUiTimers.delete(timerKey);
+      if (disposed) return;
+      if (promptId && endedPrompts.has(promptId)) {
+        log.debug("delayed discord ui prompt skipped: already ended", { sessionId, promptId });
+        return;
+      }
+      if (!port.isSessionLive(sessionId)) {
+        log.debug("delayed discord ui prompt skipped: session no longer live", { sessionId, promptId });
+        return;
+      }
+      log.info("delayed discord ui prompt timer fired", {
+        sessionId,
+        promptId: promptId || null,
+        delayMinutes,
+      });
+      deliverUiRequestNow(sessionId, event, titled, method, name, bridge);
+    }, delayMs);
+    if (typeof (entry.timer as { unref?: () => void })?.unref === "function") {
+      (entry.timer as { unref: () => void }).unref();
+    }
+    pendingUiTimers.set(timerKey, entry);
+    log.debug("armed delayed discord ui prompt timer", {
+      sessionId,
+      promptId: promptId || null,
+      delayMinutes,
+      delayMs,
+    });
   }
 
   function disconnectUser(state: DiscordRuntimeUserState): void {
@@ -1830,6 +1952,8 @@ export function createDiscordSessionRouter(port: DiscordRoutingPort): DiscordSes
   }
 
   function shutdown(): void {
+    disposed = true;
+    clearAllPendingUiRequests("shutdown");
     for (const state of runtime.values()) port.clearTyping(state);
     persist();
   }
@@ -1863,6 +1987,7 @@ export function createDiscordSessionRouter(port: DiscordRoutingPort): DiscordSes
     nudgeWatchedChannel,
     releasePromptOnlyTarget,
     handleUiRequest,
+    cancelPendingUiRequests,
     disconnectUser,
     purgeNonGuildTargets,
     switchWatch,

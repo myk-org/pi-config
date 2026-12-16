@@ -33,6 +33,7 @@ export interface DiscordStatusData {
   askChannelId?: string | null;
   askChannelName?: string | null;
   cleanupMode: "archive" | "delete" | "keep";
+  askDelayMinutes?: number;
   mappedSessions: DiscordMappedSession[];
   mappedSubagents?: DiscordMappedSubagent[];
 }
@@ -78,6 +79,10 @@ export function DiscordStatusSection() {
           raw.cleanupMode === "archive" || raw.cleanupMode === "delete" || raw.cleanupMode === "keep"
             ? raw.cleanupMode
             : "delete",
+        askDelayMinutes:
+          typeof raw.askDelayMinutes === "number" && Number.isFinite(raw.askDelayMinutes)
+            ? raw.askDelayMinutes
+            : undefined,
         mappedSessions: Array.isArray(raw.mappedSessions) ? raw.mappedSessions : [],
         mappedSubagents: Array.isArray(raw.mappedSubagents) ? raw.mappedSubagents : [],
       });
@@ -146,6 +151,9 @@ export function DiscordStatusSection() {
             <span className="text-muted-foreground">
               Mode: <span className="text-foreground font-medium">{status?.mode ?? "unknown"}</span>
               {status ? ` · Cleanup: ${status.cleanupMode}` : ""}
+              {typeof status?.askDelayMinutes === "number"
+                ? ` · Ask Delay: ${status.askDelayMinutes === 0 ? "immediate" : `${status.askDelayMinutes}m`}`
+                : ""}
             </span>
             <button
               type="button"
@@ -202,6 +210,16 @@ export function DiscordStatusSection() {
                 <div>
                   <span className="text-muted-foreground">Cleanup Mode: </span>
                   <span className="font-mono text-foreground">{status.cleanupMode}</span>
+                </div>
+                <div>
+                  <span className="text-muted-foreground">Ask Delay: </span>
+                  <span className="font-mono text-foreground">
+                    {typeof status.askDelayMinutes === "number"
+                      ? status.askDelayMinutes === 0
+                        ? "0m (immediate)"
+                        : `${status.askDelayMinutes}m`
+                      : "1m"}
+                  </span>
                 </div>
               </div>
 
