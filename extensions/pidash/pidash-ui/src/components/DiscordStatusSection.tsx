@@ -34,7 +34,8 @@ export interface DiscordStatusData {
   askChannelName?: string | null;
   cleanupMode: "archive" | "delete" | "keep";
   voiceSttConfigured?: boolean;
-  voiceSttBackend?: "http" | "cli" | null;
+  voiceSttBackend?: "gemini" | "http" | "cli" | null;
+  voiceSttModel?: string | null;
   mappedSessions: DiscordMappedSession[];
   mappedSubagents?: DiscordMappedSubagent[];
 }
@@ -82,7 +83,13 @@ export function DiscordStatusSection() {
             : "delete",
         voiceSttConfigured: raw.voiceSttConfigured === true,
         voiceSttBackend:
-          raw.voiceSttBackend === "http" || raw.voiceSttBackend === "cli" ? raw.voiceSttBackend : null,
+          raw.voiceSttBackend === "gemini" || raw.voiceSttBackend === "http" || raw.voiceSttBackend === "cli"
+            ? raw.voiceSttBackend
+            : null,
+        voiceSttModel:
+          typeof raw.voiceSttModel === "string" && raw.voiceSttModel.trim()
+            ? raw.voiceSttModel.trim()
+            : null,
         mappedSessions: Array.isArray(raw.mappedSessions) ? raw.mappedSessions : [],
         mappedSubagents: Array.isArray(raw.mappedSubagents) ? raw.mappedSubagents : [],
       });
@@ -212,7 +219,11 @@ export function DiscordStatusSection() {
                   <span className="text-muted-foreground">Voice STT: </span>
                   <span className="font-mono text-foreground">
                     {status.voiceSttConfigured
-                      ? `configured${status.voiceSttBackend ? ` (${status.voiceSttBackend})` : ""}`
+                      ? `configured${
+                          status.voiceSttBackend
+                            ? ` (${status.voiceSttBackend}${status.voiceSttModel ? ` · ${status.voiceSttModel}` : ""})`
+                            : ""
+                        }`
                       : "not configured"}
                   </span>
                 </div>

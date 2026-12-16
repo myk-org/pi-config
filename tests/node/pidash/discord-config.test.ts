@@ -102,4 +102,30 @@ describe("discord-config guild channel settings", () => {
     assert.equal(parsed.DISCORD_ARCHIVE_CATEGORY_ID, "777");
     assert.equal(parsed.DISCORD_CHANNEL_CLEANUP, "delete");
   });
+
+  it("does not enable voice STT from ambient OPENAI_API_KEY or GEMINI_API_KEY", () => {
+    const res = resolveDiscordConfig({
+      ...baseEnv,
+      OPENAI_API_KEY: "ambient-openai", // pragma: allowlist secret
+      GEMINI_API_KEY: "ambient-gemini", // pragma: allowlist secret
+      GOOGLE_API_KEY: "ambient-google", // pragma: allowlist secret
+    });
+    assert.equal(res.ok, true);
+    if (!res.ok) return;
+    assert.equal(res.config.voiceStt.backend, null);
+    assert.equal(res.config.voiceStt.model, null);
+  });
+
+  it("resolves Gemini voice STT config from explicit DISCORD_VOICE_STT_* variables", () => {
+    const res = resolveDiscordConfig({
+      ...baseEnv,
+      DISCORD_VOICE_STT_PROVIDER: "gemini",
+      DISCORD_VOICE_STT_API_KEY: "dummy-gemini-config-key", // pragma: allowlist secret
+      DISCORD_VOICE_STT_MODEL: "gemini-2.5-flash",
+    });
+    assert.equal(res.ok, true);
+    if (!res.ok) return;
+    assert.equal(res.config.voiceStt.backend, "gemini");
+    assert.equal(res.config.voiceStt.model, "gemini-2.5-flash");
+  });
 });

@@ -66,6 +66,7 @@ import {
   parsePeerSandboxResources,
   pickSupervisionRecord,
   readActiveSpawnReservations,
+  readActiveSpawnWaiters,
   supervisionRecordMatchesRow,
 } from "../extensions/coms/coms-registry-core.ts";
 import { readBuildStatus } from "../extensions/coms/podman-peer-helpers.ts";
@@ -416,8 +417,18 @@ function sanitizeDiscordSnapshot(raw: DiscordGuildStatusSnapshot): DiscordGuildS
         }))
     : [];
   const voiceSttBackend =
-    raw.voiceSttBackend === "http" || raw.voiceSttBackend === "cli" ? raw.voiceSttBackend : null;
+    raw.voiceSttBackend === "gemini" || raw.voiceSttBackend === "http" || raw.voiceSttBackend === "cli"
+      ? raw.voiceSttBackend
+      : null;
   const voiceSttConfigured = raw.voiceSttConfigured === true;
+  const voiceSttModel =
+    voiceSttConfigured &&
+    (voiceSttBackend === "gemini" || voiceSttBackend === "http") &&
+    typeof raw.voiceSttModel === "string" &&
+    raw.voiceSttModel.trim() &&
+    !/[\r\n\0]/.test(raw.voiceSttModel)
+      ? raw.voiceSttModel.trim().slice(0, 128)
+      : null;
   return {
     enabled: Boolean(raw.enabled),
     mode,
@@ -433,6 +444,7 @@ function sanitizeDiscordSnapshot(raw: DiscordGuildStatusSnapshot): DiscordGuildS
     cleanupMode,
     voiceSttConfigured,
     voiceSttBackend,
+    voiceSttModel,
     mappedSessions,
     mappedSubagents,
   };
@@ -460,6 +472,7 @@ export function collectDiscord(
       cleanupMode: snapshot.cleanupMode,
       voiceSttConfigured: Boolean(snapshot.voiceSttConfigured),
       voiceSttBackend: snapshot.voiceSttBackend ?? null,
+      voiceSttModel: null,
       mappedSessions: [],
       mappedSubagents: [],
     };
@@ -496,6 +509,7 @@ export function collectDiscord(
       cleanupMode: "delete",
       voiceSttConfigured: false,
       voiceSttBackend: null,
+      voiceSttModel: null,
       mappedSessions: [],
       mappedSubagents: [],
     };
@@ -575,6 +589,9 @@ export function collectPeers(deps: PidashApiDeps, projectParam: string | null, c
   const activeSupervisedKeys = new Set(activeSupervised.map((p) => `${p.project}::${p.name}`));
   const activeSpawnSlots = readActiveSpawnReservations(reg.peersDir(), activeSupervisedKeys);
   const activeSupervisedPeers = activeSupervised.length + activeSpawnSlots.length;
+  const activeSpawnWaiters = readActiveSpawnWaiters(reg.peersDir());
+  const spawnWaiters = activeSpawnWaiters.length;
+  const waitingForSlot = spawnWaiters > 0;
   let maxConcurrentPeers = 5;
   try {
     maxConcurrentPeers = Number(getSetting(cwd ?? deps.defaultCwd ?? process.cwd(), "coms_max_concurrent_peers"));
@@ -654,6 +671,8 @@ export function collectPeers(deps: PidashApiDeps, projectParam: string | null, c
     idle: peers.length - busy,
     activeSupervisedPeers,
     maxConcurrentPeers,
+    spawnWaiters,
+    waitingForSlot,
     peers,
   };
 }

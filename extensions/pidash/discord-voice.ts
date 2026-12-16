@@ -1,16 +1,23 @@
 /**
  * Provider-agnostic Discord Mobile voice message transcription (STT) (#1829).
  *
- * Supports two backends:
- *   1. OpenAI-compatible Whisper HTTP multipart endpoint (`DISCORD_VOICE_STT_URL`
- *      defaulting to `https://api.openai.com/v1/audio/transcriptions` when
- *      `DISCORD_VOICE_STT_API_KEY` or `OPENAI_API_KEY` is configured), with strict
- *      SSRF checks, no redirects, and bounded request/response sizes & timeouts.
- *   2. Local CLI fallback ONLY when explicitly configured via `DISCORD_VOICE_STT_CMD`,
- *      safely tokenized and executed via `execFile` (never `sh -c`), passing a
- *      temporary audio file that is always cleaned up in `finally`.
+ * Strictly opt-in via explicit `DISCORD_VOICE_STT_*` variables (never reads
+ * ambient `OPENAI_API_KEY`, `GEMINI_API_KEY`, or `GOOGLE_API_KEY` from the host
+ * environment). Supports three backends:
+ *   1. Native Google Gemini (`DISCORD_VOICE_STT_PROVIDER=gemini`, alias `google`):
+ *      JSON `generateContent` with `x-goog-api-key` header (never in query string)
+ *      and base64 `inlineData`, configurable `DISCORD_VOICE_STT_MODEL` (default
+ *      `gemini-2.5-flash`, strictly validated against `/^[a-zA-Z0-9._-]+$/`).
+ *   2. OpenAI-compatible Whisper HTTP multipart (`DISCORD_VOICE_STT_PROVIDER=openai`,
+ *      aliases `http`/`whisper`), configurable `DISCORD_VOICE_STT_URL` and
+ *      `DISCORD_VOICE_STT_MODEL` (default `whisper-1`).
+ *   3. Local CLI fallback (`DISCORD_VOICE_STT_PROVIDER=cli` or explicit
+ *      `DISCORD_VOICE_STT_CMD`), safely tokenized and run via `execFile` (never
+ *      `sh -c`) with guaranteed temp-file cleanup.
  *
- * Never exposes API keys, URLs with tokens, or raw command strings in public status.
+ * All HTTP backends enforce SSRF/HTTPS/no-redirect guards, fetch timeouts, and
+ * incremental streaming response size caps. Public status never exposes API keys,
+ * URLs, or raw CLI commands.
  */
 
 import { execFile as nodeExecFile } from "node:child_process";
@@ -25,25 +32,33 @@ const log = createLogger("pidash-discord-voice");
 
 export const DEFAULT_VOICE_STT_URL = "https://api.openai.com/v1/audio/transcriptions";
 export const DEFAULT_VOICE_STT_MODEL = "whisper-1";
+export const DEFAULT_VOICE_STT_GEMINI_BASE_URL = "https://generativelanguage.googleapis.com/v1beta/models";
+export const DEFAULT_VOICE_STT_GEMINI_MODEL = "gemini-2.5-flash";
 export const DEFAULT_VOICE_STT_TIMEOUT_MS = 60_000;
 export const MAX_VOICE_STT_RESPONSE_BYTES = 256 * 1024;
 export const MAX_VOICE_TRANSCRIPT_CHARS = 16_000;
+const MAX_VOICE_MODEL_CHARS = 128;
 const VOICE_ECHO_MAX_CHARS = 1850;
+
+const GEMINI_MODEL_ID_RE = /^[a-zA-Z0-9._-]+$/;
+const GEMINI_TRANSCRIBE_PROMPT =
+  "Transcribe this audio voice message verbatim. Return only the spoken transcript text with no extra commentary.";
 
 export const VOICE_STT_UNCONFIGURED_HINT = [
   "🎙️ Voice message transcription is not configured.",
-  "To enable it, add one of the following to `~/.pi/discord.env` and run `/pidash restart`:",
-  "• **OpenAI / Whisper HTTP:** `DISCORD_VOICE_STT_API_KEY=<key>` (or `OPENAI_API_KEY`), with optional `DISCORD_VOICE_STT_URL` and `DISCORD_VOICE_STT_MODEL` (default `whisper-1`)",
-  "• **Local CLI:** `DISCORD_VOICE_STT_CMD=whisper-cli -m /path/to/model.bin -f {file}`",
+  "To enable it, add one of the following to `~/.pi/discord.env` and run `/pidash restart` (ambient `OPENAI_API_KEY` / `GEMINI_API_KEY` are never read automatically):",
+  "• **Google Gemini:** `DISCORD_VOICE_STT_PROVIDER=gemini`, `DISCORD_VOICE_STT_API_KEY=<key>`, and optional `DISCORD_VOICE_STT_MODEL=gemini-2.5-flash`",
+  "• **OpenAI / Whisper HTTP:** `DISCORD_VOICE_STT_PROVIDER=openai`, `DISCORD_VOICE_STT_API_KEY=<key>`, and optional `DISCORD_VOICE_STT_URL` + `DISCORD_VOICE_STT_MODEL=whisper-1`",
+  "• **Local CLI:** `DISCORD_VOICE_STT_PROVIDER=cli` and `DISCORD_VOICE_STT_CMD=whisper-cli -m /path/to/model.bin -f {file}`",
 ].join("\n");
 
-export type VoiceSttBackend = "http" | "cli" | null;
+export type VoiceSttBackend = "gemini" | "http" | "cli" | null;
 
 export interface DiscordVoiceSttConfig {
   backend: VoiceSttBackend;
   url: string | null;
   apiKey: string | null;
-  model: string;
+  model: string | null;
   cmd: string[] | null;
   configError: string | null;
 }
@@ -51,10 +66,11 @@ export interface DiscordVoiceSttConfig {
 export interface VoiceSttPublicStatus {
   voiceSttConfigured: boolean;
   voiceSttBackend: VoiceSttBackend;
+  voiceSttModel: string | null;
 }
 
 export type VoiceTranscriptionResult =
-  | { ok: true; transcript: string; backend: "http" | "cli" }
+  | { ok: true; transcript: string; backend: "gemini" | "http" | "cli" }
   | {
       ok: false;
       code:
@@ -144,6 +160,30 @@ export function validateVoiceSttUrl(
   return { ok: true, url: parsed.toString() };
 }
 
+/**
+ * Strictly validate a Gemini model identifier before interpolating it into the
+ * `generativelanguage.googleapis.com` URL path (prevents path traversal).
+ */
+export function validateGeminiModelId(
+  rawModel: string,
+): { ok: true; model: string } | { ok: false; reason: string } {
+  const model = rawModel.trim();
+  if (!model) return { ok: false, reason: "DISCORD_VOICE_STT_MODEL is empty" };
+  if (
+    model.length > MAX_VOICE_MODEL_CHARS ||
+    !GEMINI_MODEL_ID_RE.test(model) ||
+    model === "." ||
+    model === ".." ||
+    model.includes("..")
+  ) {
+    return {
+      ok: false,
+      reason: "DISCORD_VOICE_STT_MODEL must match /^[a-zA-Z0-9._-]+$/ without path traversal",
+    };
+  }
+  return { ok: true, model };
+}
+
 const DISALLOWED_UNQUOTED_SHELL_CHARS = new Set([";", "|", "&", "`", "<", ">", "(", ")", "$"]);
 
 /**
@@ -231,102 +271,150 @@ export function tokenizeVoiceSttCommand(
   return { ok: true, argv: tokens };
 }
 
-/**
- * Resolve voice STT configuration from environment variables.
- *
- * Precedence:
- *   1. Explicit `DISCORD_VOICE_STT_URL` or `DISCORD_VOICE_STT_API_KEY` -> `"http"`
- *   2. Explicit `DISCORD_VOICE_STT_CMD` -> `"cli"`
- *   3. Ambient `OPENAI_API_KEY` -> `"http"` (OpenAI Whisper endpoint)
- *   4. Unconfigured -> `null`
- */
-export function resolveVoiceSttConfig(
-  env: Record<string, string | undefined>,
-): DiscordVoiceSttConfig {
-  const rawUrl = (env.DISCORD_VOICE_STT_URL || "").trim();
-  const explicitApiKey = (env.DISCORD_VOICE_STT_API_KEY || "").trim();
-  const openaiApiKey = (env.OPENAI_API_KEY || "").trim();
-  const model = (env.DISCORD_VOICE_STT_MODEL || "").trim() || DEFAULT_VOICE_STT_MODEL;
-  const rawCmd = (env.DISCORD_VOICE_STT_CMD || "").trim();
-
-  if (rawUrl || explicitApiKey) {
-    const targetUrl = rawUrl || DEFAULT_VOICE_STT_URL;
-    const validated = validateVoiceSttUrl(targetUrl);
-    if (!validated.ok) {
-      log.warn("invalid voice STT HTTP configuration", { reason: validated.reason });
-      return {
-        backend: null,
-        url: null,
-        apiKey: null,
-        model,
-        cmd: null,
-        configError: validated.reason,
-      };
-    }
-    // Only inherit ambient OPENAI_API_KEY when targeting OpenAI's official host;
-    // never forward OPENAI_API_KEY to a custom/third-party DISCORD_VOICE_STT_URL.
-    const parsedHost = normalizeHost(new URL(validated.url).hostname);
-    const isOpenAiHost = !rawUrl || parsedHost === "api.openai.com";
-    const resolvedApiKey = explicitApiKey || (isOpenAiHost ? openaiApiKey : "") || null;
-    return {
-      backend: "http",
-      url: validated.url,
-      apiKey: resolvedApiKey,
-      model,
-      cmd: null,
-      configError: null,
-    };
-  }
-
-  if (rawCmd) {
-    const tokenized = tokenizeVoiceSttCommand(rawCmd);
-    if (!tokenized.ok) {
-      log.warn("invalid voice STT CLI configuration", { reason: tokenized.reason });
-      return {
-        backend: null,
-        url: null,
-        apiKey: null,
-        model,
-        cmd: null,
-        configError: tokenized.reason,
-      };
-    }
-    return {
-      backend: "cli",
-      url: null,
-      apiKey: null,
-      model,
-      cmd: tokenized.argv,
-      configError: null,
-    };
-  }
-
-  if (openaiApiKey) {
-    return {
-      backend: "http",
-      url: DEFAULT_VOICE_STT_URL,
-      apiKey: openaiApiKey,
-      model,
-      cmd: null,
-      configError: null,
-    };
-  }
-
+function invalidVoiceConfig(reason: string): DiscordVoiceSttConfig {
   return {
     backend: null,
     url: null,
     apiKey: null,
-    model,
+    model: null,
     cmd: null,
+    configError: reason,
+  };
+}
+
+/**
+ * Resolve voice STT configuration strictly from explicit `DISCORD_VOICE_STT_*`
+ * environment variables. Never reads ambient `OPENAI_API_KEY`, `GEMINI_API_KEY`,
+ * or `GOOGLE_API_KEY`.
+ */
+export function resolveVoiceSttConfig(
+  env: Record<string, string | undefined>,
+): DiscordVoiceSttConfig {
+  const rawProvider = (env.DISCORD_VOICE_STT_PROVIDER || "").trim().toLowerCase();
+  const rawUrl = (env.DISCORD_VOICE_STT_URL || "").trim();
+  const explicitApiKey = (env.DISCORD_VOICE_STT_API_KEY || "").trim();
+  const rawModel = (env.DISCORD_VOICE_STT_MODEL || "").trim();
+  const rawCmd = (env.DISCORD_VOICE_STT_CMD || "").trim();
+
+  let targetBackend: "gemini" | "http" | "cli" | null = null;
+  if (rawProvider) {
+    if (rawProvider === "gemini" || rawProvider === "google") {
+      targetBackend = "gemini";
+    } else if (rawProvider === "openai" || rawProvider === "http" || rawProvider === "whisper") {
+      targetBackend = "http";
+    } else if (rawProvider === "cli") {
+      targetBackend = "cli";
+    } else {
+      const reason = "Unsupported DISCORD_VOICE_STT_PROVIDER (expected gemini, openai, or cli)";
+      log.warn("invalid voice STT provider", { reason });
+      return invalidVoiceConfig(reason);
+    }
+  } else if (rawCmd) {
+    targetBackend = "cli";
+  } else if (rawModel.toLowerCase().startsWith("gemini") && !rawUrl) {
+    targetBackend = "gemini";
+  } else if (rawUrl || explicitApiKey) {
+    targetBackend = "http";
+  }
+
+  if (targetBackend === null) {
+    return {
+      backend: null,
+      url: null,
+      apiKey: null,
+      model: null,
+      cmd: null,
+      configError: null,
+    };
+  }
+
+  if (targetBackend === "gemini") {
+    const modelCheck = validateGeminiModelId(rawModel || DEFAULT_VOICE_STT_GEMINI_MODEL);
+    if (!modelCheck.ok) {
+      log.warn("invalid Gemini voice STT model", { reason: modelCheck.reason });
+      return invalidVoiceConfig(modelCheck.reason);
+    }
+    if (!explicitApiKey) {
+      const reason = "DISCORD_VOICE_STT_API_KEY is required when using Gemini voice STT";
+      log.warn("missing Gemini voice STT API key", { reason });
+      return invalidVoiceConfig(reason);
+    }
+    const targetUrl = rawUrl || `${DEFAULT_VOICE_STT_GEMINI_BASE_URL}/${encodeURIComponent(modelCheck.model)}:generateContent`;
+    const validated = validateVoiceSttUrl(targetUrl);
+    if (!validated.ok) {
+      log.warn("invalid Gemini voice STT URL", { reason: validated.reason });
+      return invalidVoiceConfig(validated.reason);
+    }
+    return {
+      backend: "gemini",
+      url: validated.url,
+      apiKey: explicitApiKey,
+      model: modelCheck.model,
+      cmd: null,
+      configError: null,
+    };
+  }
+
+  if (targetBackend === "http") {
+    const model = rawModel || DEFAULT_VOICE_STT_MODEL;
+    if (/[\r\n\0]/.test(model) || model.length > MAX_VOICE_MODEL_CHARS) {
+      const reason = "DISCORD_VOICE_STT_MODEL must be a single line of at most 128 characters";
+      log.warn("invalid HTTP voice STT model", { reason });
+      return invalidVoiceConfig(reason);
+    }
+    const targetUrl = rawUrl || DEFAULT_VOICE_STT_URL;
+    const validated = validateVoiceSttUrl(targetUrl);
+    if (!validated.ok) {
+      log.warn("invalid voice STT HTTP configuration", { reason: validated.reason });
+      return invalidVoiceConfig(validated.reason);
+    }
+    if (!rawUrl && !explicitApiKey) {
+      const reason = "DISCORD_VOICE_STT_API_KEY is required when using OpenAI voice STT";
+      log.warn("missing OpenAI voice STT API key", { reason });
+      return invalidVoiceConfig(reason);
+    }
+    return {
+      backend: "http",
+      url: validated.url,
+      apiKey: explicitApiKey || null,
+      model,
+      cmd: null,
+      configError: null,
+    };
+  }
+
+  // targetBackend === "cli"
+  if (!rawCmd) {
+    const reason = "DISCORD_VOICE_STT_CMD is required when DISCORD_VOICE_STT_PROVIDER=cli";
+    log.warn("missing CLI voice STT command", { reason });
+    return invalidVoiceConfig(reason);
+  }
+  const tokenized = tokenizeVoiceSttCommand(rawCmd);
+  if (!tokenized.ok) {
+    log.warn("invalid voice STT CLI configuration", { reason: tokenized.reason });
+    return invalidVoiceConfig(tokenized.reason);
+  }
+  return {
+    backend: "cli",
+    url: null,
+    apiKey: null,
+    model: null,
+    cmd: tokenized.argv,
     configError: null,
   };
 }
 
 /** Return strictly sanitized public status (never includes keys, URLs, or command lines). */
 export function getVoiceSttPublicStatus(config: DiscordVoiceSttConfig): VoiceSttPublicStatus {
+  const configured = config.backend !== null;
+  const sanitizedModel =
+    configured && (config.backend === "gemini" || config.backend === "http") && config.model
+      ? config.model.trim().slice(0, MAX_VOICE_MODEL_CHARS)
+      : null;
   return {
-    voiceSttConfigured: config.backend !== null,
+    voiceSttConfigured: configured,
     voiceSttBackend: config.backend,
+    voiceSttModel: sanitizedModel,
   };
 }
 
@@ -384,6 +472,32 @@ function extractTranscriptText(body: string, contentType: string): string {
   return "";
 }
 
+function extractGeminiTranscriptText(body: string): string {
+  const trimmed = body.trim();
+  if (!trimmed) return "";
+  try {
+    const parsed = JSON.parse(trimmed) as {
+      candidates?: Array<{
+        content?: {
+          parts?: Array<{ text?: unknown; thought?: unknown }>;
+        };
+      }>;
+    };
+    const parts = parsed?.candidates?.[0]?.content?.parts;
+    if (!Array.isArray(parts)) return "";
+    return parts
+      .filter(
+        (part): part is { text: string; thought?: unknown } =>
+          typeof part?.text === "string" && part.thought !== true,
+      )
+      .map((part) => part.text)
+      .join("\n")
+      .trim();
+  } catch {
+    return "";
+  }
+}
+
 async function readResponseWithLimit(
   response: Response,
   maxBytes: number,
@@ -428,8 +542,8 @@ async function readResponseWithLimit(
 }
 
 /**
- * Transcribe an inbound audio buffer using the configured HTTP Whisper endpoint or
- * local `execFile` CLI backend.
+ * Transcribe an inbound audio buffer using the configured Google Gemini,
+ * OpenAI-compatible HTTP Whisper, or local `execFile` CLI backend.
  */
 export async function transcribeVoiceAudio(
   input: { audio: Buffer; filename: string; contentType?: string },
@@ -457,6 +571,95 @@ export async function transcribeVoiceAudio(
   }
 
   const timeoutMs = opts.timeoutMs ?? DEFAULT_VOICE_STT_TIMEOUT_MS;
+
+  if (config.backend === "gemini") {
+    if (!config.apiKey) {
+      return {
+        ok: false,
+        code: "invalid-config",
+        error: "DISCORD_VOICE_STT_API_KEY is required when using Gemini voice STT",
+      };
+    }
+    const validated = validateVoiceSttUrl(config.url ?? "");
+    if (!validated.ok) {
+      return { ok: false, code: "invalid-config", error: validated.reason };
+    }
+    const fetchImpl = opts.fetchImpl ?? fetch;
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    try {
+      const mime = (input.contentType || "audio/ogg").split(";")[0]!.trim() || "audio/ogg";
+      const payload = {
+        contents: [
+          {
+            parts: [
+              { text: GEMINI_TRANSCRIBE_PROMPT },
+              {
+                inlineData: {
+                  mimeType: mime,
+                  data: input.audio.toString("base64"),
+                },
+              },
+            ],
+          },
+        ],
+      };
+
+      const response = await fetchImpl(validated.url, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Accept: "application/json",
+          "x-goog-api-key": config.apiKey,
+        },
+        body: JSON.stringify(payload),
+        redirect: "error",
+        signal: controller.signal,
+      });
+
+      if (!response.ok) {
+        log.warn("voice STT Gemini request failed", { status: response.status });
+        return {
+          ok: false,
+          code: "http-error",
+          error: `STT endpoint returned HTTP ${response.status}.`,
+        };
+      }
+
+      const bodyResult = await readResponseWithLimit(response, MAX_VOICE_STT_RESPONSE_BYTES);
+      if (!bodyResult.ok) {
+        log.warn("voice STT Gemini body exceeded size cap", {
+          size: bodyResult.size,
+          limit: MAX_VOICE_STT_RESPONSE_BYTES,
+        });
+        return { ok: false, code: "http-error", error: "STT response exceeded size limit." };
+      }
+
+      const transcript = extractGeminiTranscriptText(
+        bodyResult.buffer.toString("utf-8"),
+      ).slice(0, MAX_VOICE_TRANSCRIPT_CHARS);
+
+      if (!transcript) {
+        return { ok: false, code: "empty-transcript", error: "Transcription returned empty text." };
+      }
+      log.info("voice message transcribed via Gemini", {
+        bytes: input.audio.length,
+        transcriptChars: transcript.length,
+        model: config.model,
+      });
+      return { ok: true, transcript, backend: "gemini" };
+    } catch (error) {
+      const aborted = (error as { name?: string })?.name === "AbortError";
+      log.warn("voice STT Gemini error", { aborted, error: String(error) });
+      return {
+        ok: false,
+        code: "http-error",
+        error: aborted ? "STT request timed out." : "STT HTTP request failed.",
+      };
+    } finally {
+      clearTimeout(timer);
+    }
+  }
 
   if (config.backend === "http") {
     const validated = validateVoiceSttUrl(config.url ?? "");

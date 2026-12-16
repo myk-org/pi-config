@@ -1298,7 +1298,8 @@ describe("DiscordStatusSection (#1810)", () => {
         askChannelName: "ask-user",
         cleanupMode: "delete",
         voiceSttConfigured: true,
-        voiceSttBackend: "http",
+        voiceSttBackend: "gemini",
+        voiceSttModel: "gemini-2.5-flash",
         mappedSessions: [],
       }),
     })) as any;
@@ -1315,7 +1316,7 @@ describe("DiscordStatusSection (#1810)", () => {
       const details = elements(container, "div").find((d) => d.getAttribute("data-discord-details") === "true");
       assert.ok(details);
       assert.ok(details.textContent.includes("Voice STT:"));
-      assert.ok(details.textContent.includes("configured (http)"));
+      assert.ok(details.textContent.includes("configured (gemini · gemini-2.5-flash)"));
     } finally {
       globalThis.fetch = origFetch;
     }

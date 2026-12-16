@@ -1373,4 +1373,53 @@ describe("discord messageCreate routing (dedicated server mode)", () => {
       else process.env.DISCORD_VOICE_STT_CMD = prevCmd;
     }
   });
+
+  it("replies with setup hint despite ambient OPENAI_API_KEY when DISCORD_VOICE_STT_* is unset", async () => {
+    const prevProvider = process.env.DISCORD_VOICE_STT_PROVIDER;
+    const prevKey = process.env.DISCORD_VOICE_STT_API_KEY;
+    const prevUrl = process.env.DISCORD_VOICE_STT_URL;
+    const prevModel = process.env.DISCORD_VOICE_STT_MODEL;
+    const prevCmd = process.env.DISCORD_VOICE_STT_CMD;
+    const prevOpenAi = process.env.OPENAI_API_KEY;
+    const prevGemini = process.env.GEMINI_API_KEY;
+    delete process.env.DISCORD_VOICE_STT_PROVIDER;
+    delete process.env.DISCORD_VOICE_STT_API_KEY;
+    delete process.env.DISCORD_VOICE_STT_URL;
+    delete process.env.DISCORD_VOICE_STT_MODEL;
+    delete process.env.DISCORD_VOICE_STT_CMD;
+    process.env.OPENAI_API_KEY = "ambient-openai-should-be-ignored"; // pragma: allowlist secret
+    process.env.GEMINI_API_KEY = "ambient-gemini-should-be-ignored"; // pragma: allowlist secret
+    try {
+      const bot = startBot({
+        live: ["s2"],
+        watchedSessionId: "s2",
+        threads: {},
+        guildChannels: { s2: { channelId: GUILD_CHAN, channelName: "s2", guildId: GUILD_ID, status: "active", updatedAt: Date.now() } },
+      });
+      const replies: string[] = [];
+      const voiceMsg = {
+        ...message("voice-ambient-ignored", "", [], { channelId: GUILD_CHAN }),
+        attachments: new Map([
+          ["a1", { url: "https://cdn.discordapp.com/voice.ogg", name: "voice-message.ogg", contentType: "audio/ogg; codecs=opus", size: 1024 }],
+        ]),
+        reply: async (payload: any) => {
+          replies.push(typeof payload === "string" ? payload : String(payload?.content ?? ""));
+        },
+      };
+      await bot.handler(voiceMsg);
+      assert.equal(bot.sends.length, 0);
+      assert.equal(replies.length, 1);
+      assert.match(replies[0]!, /DISCORD_VOICE_STT_PROVIDER=gemini/);
+    } finally {
+      if (prevProvider !== undefined) process.env.DISCORD_VOICE_STT_PROVIDER = prevProvider;
+      if (prevKey !== undefined) process.env.DISCORD_VOICE_STT_API_KEY = prevKey;
+      if (prevUrl !== undefined) process.env.DISCORD_VOICE_STT_URL = prevUrl;
+      if (prevModel !== undefined) process.env.DISCORD_VOICE_STT_MODEL = prevModel;
+      if (prevCmd !== undefined) process.env.DISCORD_VOICE_STT_CMD = prevCmd;
+      if (prevOpenAi === undefined) delete process.env.OPENAI_API_KEY;
+      else process.env.OPENAI_API_KEY = prevOpenAi;
+      if (prevGemini === undefined) delete process.env.GEMINI_API_KEY;
+      else process.env.GEMINI_API_KEY = prevGemini;
+    }
+  });
 });

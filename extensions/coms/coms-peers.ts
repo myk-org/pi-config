@@ -6,6 +6,9 @@
  * (rootcoz ↔ pi-sidecar), so a project-scoped list would hide exactly the peers a user is
  * coordinating.
  */
+import * as fs from "node:fs";
+import * as path from "node:path";
+import { randomUUID } from "node:crypto";
 import { formatWorkloadSuffix, type PeerWorkloadCounts } from "./coms-workload.js";
 import { sanitizePeerText } from "./peer-text.js";
 import { createLogger } from "../shared/logger.js";
@@ -34,11 +37,14 @@ import {
   peerRuntimeIcon,
   pickSupervisionRecord,
   readActiveSpawnReservations,
+  readActiveSpawnWaiters,
   supervisionRecordMatchesRow,
   type ActiveSupervisedPeer,
   type PeerSandboxResources,
+  type PendingPeerWaitMetadata,
   type RegistryRow,
   type SpawnSlotReservation,
+  type SpawnSlotWaiter,
   type SupervisionRecord,
 } from "./coms-registry-core.js";
 
@@ -52,11 +58,14 @@ export {
   peerRuntimeIcon,
   pickSupervisionRecord,
   readActiveSpawnReservations,
+  readActiveSpawnWaiters,
   supervisionRecordMatchesRow,
   type ActiveSupervisedPeer,
   type PeerSandboxResources,
+  type PendingPeerWaitMetadata,
   type RegistryRow,
   type SpawnSlotReservation,
+  type SpawnSlotWaiter,
   type SupervisionRecord,
 };
 
@@ -849,4 +858,505 @@ export function formatComsPeersPlainText(
     }
   }
   return lines.join("\n");
+}
+
+export const MAX_WAITLIST_PENDING_NAMES = 16;
+export const SLOT_WAITLIST_DEBOUNCE_MS = 150;
+export const SLOT_WAITLIST_POLL_MS = 2_000;
+export const SLOT_WAITLIST_TTL_MS = 30 * 60 * 1_000;
+export const PEER_SLOT_WAITLIST_ERROR_SUFFIX =
+  "This session has been tagged as waiting and will be notified automatically as soon as a peer slot opens.";
+
+export interface PeerSlotCapacitySnapshot {
+  available: boolean;
+  activeCount: number;
+  maxPeers: number;
+}
+
+export interface PendingPeerWaitRequest {
+  name?: string | null;
+  project?: string | null;
+  cwd?: string | null;
+  model?: string | null;
+  sessionId?: string | null;
+}
+
+export interface PendingPeerWaitEntry extends PendingPeerWaitMetadata {
+  requestedAt: number;
+}
+
+export interface PeerSlotAvailableEvent {
+  activeCount: number;
+  maxPeers: number;
+  pendingNames: string[];
+  pendingRequests: PendingPeerWaitMetadata[];
+  message: string;
+}
+
+function formatPendingPeerLabel(entry: string | PendingPeerWaitMetadata): string {
+  if (typeof entry === "string") return sanitizePeerText(entry.trim(), 48);
+  const name = sanitizePeerText(entry.name.trim(), 48);
+  if (!name) return "";
+  const details: string[] = [];
+  const project = entry.project ? sanitizePeerText(entry.project.trim(), 64) : "";
+  const model = entry.model ? sanitizePeerText(entry.model.trim(), 80) : "";
+  const cwd = entry.cwd ? sanitizePeerText(entry.cwd.trim(), 120) : "";
+  if (project) details.push(`project: ${project}`);
+  if (model) details.push(`model: ${model}`);
+  if (cwd) details.push(`cwd: ${cwd}`);
+  return details.length > 0 ? `${name} (${details.join(", ")})` : name;
+}
+
+export function formatPeerSlotAvailableMessage(args: {
+  activeCount: number;
+  maxPeers: number;
+  pendingNames?: readonly string[];
+  pendingRequests?: readonly PendingPeerWaitMetadata[];
+}): string {
+  const capLabel = args.maxPeers === 0 ? `${args.activeCount}/unlimited` : `${args.activeCount}/${args.maxPeers}`;
+  const source: readonly (string | PendingPeerWaitMetadata)[] =
+    args.pendingRequests && args.pendingRequests.length > 0
+      ? args.pendingRequests
+      : (args.pendingNames ?? []);
+  const cleanLabels = source.map(formatPendingPeerLabel).filter(Boolean);
+  if (cleanLabels.length === 0) {
+    return `[COMS] Peer slot available (${capLabel} active) — you can now spawn a peer via coms_peer_spawn.`;
+  }
+  return `[COMS] Peer slot available (${capLabel} active) — you can now spawn peer(s): ${cleanLabels.join(", ")} via coms_peer_spawn.`;
+}
+
+export interface PeerSlotWaitlistOptions {
+  getPeersDir: () => string;
+  getSessionId?: () => string | null;
+  checkCapacity: () => PeerSlotCapacitySnapshot;
+  onSlotAvailable: (event: PeerSlotAvailableEvent) => void;
+  onWaitlistChanged?: (waiting: boolean) => void;
+  debounceMs?: number;
+  pollIntervalMs?: number;
+  entryTtlMs?: number;
+  now?: () => number;
+  maxPendingNames?: number;
+  watchDir?: typeof fs.watch;
+  logger?: {
+    debug: (msg: string, data?: unknown) => void;
+    info: (msg: string, data?: unknown) => void;
+    warn: (msg: string, data?: unknown) => void;
+  };
+}
+
+export interface PeerSlotWaitlist {
+  tagWaiting: (request?: string | PendingPeerWaitRequest | null) => boolean;
+  markSpawnSucceeded: (spawnedName?: string | null, project?: string | null) => PendingPeerWaitEntry | null;
+  syncPeersDir: () => void;
+  scheduleCheck: (reason: string) => void;
+  checkNow: (reason: string) => boolean;
+  clear: () => void;
+  dispose: () => void;
+  isWaiting: () => boolean;
+  getPendingNames: () => string[];
+  getPendingRequests: () => PendingPeerWaitMetadata[];
+  hasActiveHandles: () => boolean;
+}
+
+function normalizePendingRequest(
+  request: string | PendingPeerWaitRequest | null | undefined,
+  nowMs: number,
+): { key: string; entry: PendingPeerWaitEntry } {
+  const rawObj: PendingPeerWaitRequest =
+    typeof request === "string" ? { name: request } : (request ?? {});
+  const name = sanitizePeerText((rawObj.name ?? "").trim() || "peer", 48) || "peer";
+  const project = sanitizePeerText((rawObj.project ?? "").trim(), 64);
+  const cwd = sanitizePeerText((rawObj.cwd ?? "").trim(), 200);
+  const model = sanitizePeerText((rawObj.model ?? "").trim(), 80);
+  const key = `${project}::${name}`;
+  return {
+    key,
+    entry: {
+      name,
+      ...(project ? { project } : {}),
+      ...(cwd ? { cwd } : {}),
+      ...(model ? { model } : {}),
+      requestedAt: nowMs,
+    },
+  };
+}
+
+function toPublicPendingMetadata(entry: PendingPeerWaitEntry): PendingPeerWaitMetadata {
+  return {
+    name: entry.name,
+    ...(entry.project ? { project: entry.project } : {}),
+    ...(entry.cwd ? { cwd: entry.cwd } : {}),
+    ...(entry.model ? { model: entry.model } : {}),
+  };
+}
+
+/**
+ * Per-session peer-slot waitlist (#1832).
+ *
+ * Activated ONLY when `coms_peer_spawn` hits `coms_max_concurrent_peers`:
+ * - deduplicates repeated failed spawn requests from the same session (bounded cap + TTL expiry),
+ * - preserves sanitized `name`, `project`, `cwd`, and `model` metadata for each blocked spawn,
+ * - atomically writes a `.waiter-<token>.waiter` marker (temp file + rename, zero secrets/prompts)
+ *   in `peersDir` so `/api/peers` and PiDash reflect waiting sessions across processes,
+ * - watches `peersDir` with a debounced `fs.watch` + `unref()`'d fallback poll so peer exits/kills
+ *   in this OR any other Pi session trigger a single automatic follow-up notification, and
+ * - stops all watchers/timers and removes the marker when empty, expired, cleared, or disposed.
+ */
+export function createPeerSlotWaitlist(options: PeerSlotWaitlistOptions): PeerSlotWaitlist {
+  const debounceMs = Math.max(0, options.debounceMs ?? SLOT_WAITLIST_DEBOUNCE_MS);
+  const pollIntervalMs = Math.max(10, options.pollIntervalMs ?? SLOT_WAITLIST_POLL_MS);
+  const entryTtlMs = Math.max(1, options.entryTtlMs ?? SLOT_WAITLIST_TTL_MS);
+  const nowFn = options.now ?? (() => Date.now());
+  const maxPendingNames = Math.max(1, options.maxPendingNames ?? MAX_WAITLIST_PENDING_NAMES);
+  const watchDirFn = options.watchDir ?? fs.watch;
+  const logger = options.logger ?? log;
+
+  const waiterToken = randomUUID();
+  const pendingEntries = new Map<string, PendingPeerWaitEntry>();
+  let waiting = false;
+  let disposed = false;
+  let checking = false;
+  let watcher: fs.FSWatcher | null = null;
+  let watchedPeersDir: string | null = null;
+  let debounceTimer: ReturnType<typeof setTimeout> | null = null;
+  let pollTimer: ReturnType<typeof setInterval> | null = null;
+  let waiterFilePath: string | null = null;
+  let waiterCreatedAt: string | null = null;
+  let waiterSessionId: string | null = null;
+
+  const removeWaiterMarker = (): void => {
+    waiterCreatedAt = null;
+    waiterSessionId = null;
+    if (!waiterFilePath) return;
+    const target = waiterFilePath;
+    waiterFilePath = null;
+    try {
+      fs.unlinkSync(target);
+    } catch {
+      /* already cleaned up */
+    }
+  };
+
+  const writeWaiterMarker = (peersDir: string, pruneStale: boolean): boolean => {
+    const expectedPath = path.join(peersDir, `.waiter-${waiterToken}.waiter`);
+    const prevPath = waiterFilePath && waiterFilePath !== expectedPath ? waiterFilePath : null;
+    const tmpPath = path.join(peersDir, `.waiter-${waiterToken}.${process.pid}.${randomUUID().slice(0, 8)}.tmp`);
+    try {
+      fs.mkdirSync(peersDir, { recursive: true, mode: 0o700 });
+      if (pruneStale) {
+        readActiveSpawnWaiters(peersDir, { prune: true });
+      }
+      if (!waiterCreatedAt) {
+        waiterCreatedAt = new Date(nowFn()).toISOString();
+      }
+      const sessionId = waiterSessionId ?? sanitizePeerText((options.getSessionId?.() ?? "").trim(), 128);
+      if (sessionId) waiterSessionId = sessionId;
+      const payload = JSON.stringify({
+        token: waiterToken,
+        ownerPid: process.pid,
+        ...(waiterSessionId ? { sessionId: waiterSessionId } : {}),
+        createdAt: waiterCreatedAt,
+        pending: [...pendingEntries.values()].map(toPublicPendingMetadata),
+      });
+      fs.writeFileSync(tmpPath, payload, { mode: 0o600 });
+      fs.renameSync(tmpPath, expectedPath);
+      waiterFilePath = expectedPath;
+      if (prevPath) {
+        try { fs.unlinkSync(prevPath); } catch { /* ignore */ }
+      }
+      return true;
+    } catch (err: unknown) {
+      try { fs.unlinkSync(tmpPath); } catch { /* ignore */ }
+      logger.warn("coms_peer_slot_waiter_marker_write_failed", {
+        peersDir,
+        error: err instanceof Error ? err.message : String(err),
+      });
+      return false;
+    }
+  };
+
+  const stopHandles = (): void => {
+    if (debounceTimer) {
+      clearTimeout(debounceTimer);
+      debounceTimer = null;
+    }
+    if (pollTimer) {
+      clearInterval(pollTimer);
+      pollTimer = null;
+    }
+    if (watcher) {
+      try {
+        watcher.close();
+      } catch {
+        /* ignore */
+      }
+      watcher = null;
+      watchedPeersDir = null;
+    }
+  };
+
+  const clearInternal = (emitChange: boolean): void => {
+    const wasWaiting = waiting;
+    waiting = false;
+    pendingEntries.clear();
+    stopHandles();
+    removeWaiterMarker();
+    if (emitChange && wasWaiting) {
+      try {
+        options.onWaitlistChanged?.(false);
+      } catch (err: unknown) {
+        logger.warn("coms_peer_slot_waitlist_change_callback_failed", {
+          error: err instanceof Error ? err.message : String(err),
+        });
+      }
+    }
+  };
+
+  const pruneExpiredEntries = (): boolean => {
+    if (pendingEntries.size === 0) return false;
+    const cutoff = nowFn() - entryTtlMs;
+    let removed = 0;
+    for (const [key, entry] of pendingEntries) {
+      if (entry.requestedAt <= cutoff) {
+        pendingEntries.delete(key);
+        removed++;
+      }
+    }
+    if (removed > 0 && pendingEntries.size === 0) {
+      logger.info("coms_peer_slot_waitlist_expired", { removed, entryTtlMs });
+      clearInternal(true);
+      return true;
+    }
+    if (removed > 0 && waiting) {
+      writeWaiterMarker(options.getPeersDir(), false);
+    }
+    return false;
+  };
+
+  const scheduleCheck = (reason: string): void => {
+    if (disposed || !waiting) return;
+    if (debounceTimer) return;
+    debounceTimer = setTimeout(() => {
+      debounceTimer = null;
+      checkNow(reason);
+    }, debounceMs);
+    debounceTimer.unref?.();
+  };
+
+  const startHandles = (peersDir: string): void => {
+    if (watcher && watchedPeersDir !== peersDir) {
+      try { watcher.close(); } catch { /* ignore */ }
+      watcher = null;
+      watchedPeersDir = null;
+    }
+    if (!watcher) {
+      try {
+        fs.mkdirSync(peersDir, { recursive: true, mode: 0o700 });
+        const w = watchDirFn(peersDir, (_eventType, filename) => {
+          const name = typeof filename === "string" ? filename : "";
+          if (name.startsWith(".waiter-") || name === ".spawn-cap.lock") return;
+          scheduleCheck("peers_dir_watch");
+        });
+        w.on?.("error", (err: unknown) => {
+          logger.warn("coms_peer_slot_waitlist_watch_error", {
+            peersDir,
+            error: err instanceof Error ? err.message : String(err),
+          });
+          if (watcher === w) {
+            try { w.close(); } catch { /* ignore */ }
+            watcher = null;
+            watchedPeersDir = null;
+          }
+        });
+        w.unref?.();
+        watcher = w;
+        watchedPeersDir = peersDir;
+      } catch (err: unknown) {
+        logger.warn("coms_peer_slot_waitlist_watch_failed", {
+          peersDir,
+          error: err instanceof Error ? err.message : String(err),
+        });
+      }
+    }
+    if (!pollTimer) {
+      pollTimer = setInterval(() => {
+        checkNow("poll");
+      }, pollIntervalMs);
+      pollTimer.unref?.();
+    }
+  };
+
+  const checkNow = (reason: string): boolean => {
+    if (disposed || !waiting || checking) return false;
+    if (pruneExpiredEntries()) return false;
+    const currentPeersDir = options.getPeersDir();
+    const expectedMarkerPath = path.join(currentPeersDir, `.waiter-${waiterToken}.waiter`);
+    if (waiterFilePath !== expectedMarkerPath) {
+      writeWaiterMarker(currentPeersDir, false);
+    }
+    if (watchedPeersDir !== currentPeersDir) {
+      startHandles(currentPeersDir);
+    }
+    checking = true;
+    let cap: PeerSlotCapacitySnapshot;
+    try {
+      cap = options.checkCapacity();
+    } catch (err: unknown) {
+      checking = false;
+      logger.warn("coms_peer_slot_waitlist_check_failed", {
+        reason,
+        error: err instanceof Error ? err.message : String(err),
+      });
+      return false;
+    }
+
+    if (!cap.available) {
+      checking = false;
+      return false;
+    }
+
+    const pendingRequests = [...pendingEntries.values()].map(toPublicPendingMetadata);
+    const names = pendingRequests.map((p) => p.name);
+    const message = formatPeerSlotAvailableMessage({
+      activeCount: cap.activeCount,
+      maxPeers: cap.maxPeers,
+      pendingRequests,
+    });
+
+    // Clear waitlist and stop all handles BEFORE notifying so notifications fire strictly once.
+    clearInternal(true);
+    checking = false;
+
+    logger.info("coms_peer_slot_available_notified", {
+      reason,
+      activeCount: cap.activeCount,
+      maxPeers: cap.maxPeers,
+      pendingNames: names,
+    });
+    try {
+      options.onSlotAvailable({
+        activeCount: cap.activeCount,
+        maxPeers: cap.maxPeers,
+        pendingNames: names,
+        pendingRequests,
+        message,
+      });
+    } catch (err: unknown) {
+      logger.warn("coms_peer_slot_notify_callback_failed", {
+        reason,
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+    return true;
+  };
+
+  const tagWaiting = (request?: string | PendingPeerWaitRequest | null): boolean => {
+    if (disposed) return false;
+    const { key, entry } = normalizePendingRequest(request, nowFn());
+    const explicitSessionId =
+      typeof request === "object" && request !== null && typeof request.sessionId === "string"
+        ? sanitizePeerText(request.sessionId.trim(), 128)
+        : "";
+    if (explicitSessionId) {
+      waiterSessionId = explicitSessionId;
+    }
+    if (pendingEntries.has(key)) {
+      pendingEntries.delete(key);
+    } else if (pendingEntries.size >= maxPendingNames) {
+      const oldestKey = pendingEntries.keys().next().value;
+      if (oldestKey !== undefined) {
+        pendingEntries.delete(oldestKey);
+      }
+    }
+    pendingEntries.set(key, entry);
+    const wasWaiting = waiting;
+    waiting = true;
+    const peersDir = options.getPeersDir();
+    writeWaiterMarker(peersDir, !wasWaiting);
+    startHandles(peersDir);
+    if (!wasWaiting) {
+      logger.info("coms_peer_slot_waitlist_tagged", {
+        requestedName: entry.name,
+        project: entry.project ?? null,
+        model: entry.model ?? null,
+        sessionId: waiterSessionId ?? null,
+        pendingCount: pendingEntries.size,
+      });
+      try {
+        options.onWaitlistChanged?.(true);
+      } catch (err: unknown) {
+        logger.warn("coms_peer_slot_waitlist_change_callback_failed", {
+          error: err instanceof Error ? err.message : String(err),
+        });
+      }
+      // Guard against a slot freeing between cap rejection and fs.watch startup.
+      scheduleCheck("initial");
+    } else {
+      logger.debug("coms_peer_slot_waitlist_updated", {
+        requestedName: entry.name,
+        project: entry.project ?? null,
+        model: entry.model ?? null,
+        sessionId: waiterSessionId ?? null,
+        pendingCount: pendingEntries.size,
+      });
+    }
+    return true;
+  };
+
+  const markSpawnSucceeded = (spawnedName?: string | null, project?: string | null): PendingPeerWaitEntry | null => {
+    if (!waiting) return null;
+    const safeName = sanitizePeerText((spawnedName ?? "").trim() || "peer", 48) || "peer";
+    const safeProject = sanitizePeerText((project ?? "").trim(), 64);
+    const exactKey = `${safeProject}::${safeName}`;
+    let matchedKey: string | null = pendingEntries.has(exactKey) ? exactKey : null;
+    if (!matchedKey) {
+      for (const [key, entry] of pendingEntries) {
+        if (entry.name === safeName && (!safeProject || !entry.project || entry.project === safeProject)) {
+          matchedKey = key;
+          break;
+        }
+      }
+    }
+    if (!matchedKey) return null;
+    const removed = pendingEntries.get(matchedKey) ?? null;
+    pendingEntries.delete(matchedKey);
+    if (pendingEntries.size === 0) {
+      logger.debug("coms_peer_slot_waitlist_cleared_on_spawn", { spawnedName: safeName, project: safeProject || null });
+      clearInternal(true);
+    } else {
+      writeWaiterMarker(options.getPeersDir(), false);
+    }
+    return removed;
+  };
+
+  const syncPeersDir = (): void => {
+    if (disposed || !waiting) return;
+    const peersDir = options.getPeersDir();
+    writeWaiterMarker(peersDir, false);
+    startHandles(peersDir);
+    scheduleCheck("peers_dir_changed");
+  };
+
+  const clear = (): void => {
+    clearInternal(true);
+  };
+
+  const dispose = (): void => {
+    disposed = true;
+    clearInternal(false);
+  };
+
+  return {
+    tagWaiting,
+    markSpawnSucceeded,
+    syncPeersDir,
+    scheduleCheck,
+    checkNow,
+    clear,
+    dispose,
+    isWaiting: () => waiting,
+    getPendingNames: () => [...pendingEntries.values()].map((e) => e.name),
+    getPendingRequests: () => [...pendingEntries.values()].map(toPublicPendingMetadata),
+    hasActiveHandles: () => Boolean(watcher || debounceTimer || pollTimer),
+  };
 }

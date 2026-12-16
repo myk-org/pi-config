@@ -30,7 +30,7 @@ export interface DiscordConfig {
   askChannelId: string | null;
   /** Channel lifecycle policy on session disconnect ("delete" | "archive" | "keep"). */
   channelCleanup: DiscordChannelCleanup;
-  /** Sanitized voice message STT configuration (HTTP Whisper or local execFile CLI). */
+  /** Sanitized voice message STT configuration (Gemini, OpenAI/Whisper HTTP, or local execFile CLI). */
   voiceStt: DiscordVoiceSttConfig;
   stateFile: string;
   envFile: string;
@@ -123,6 +123,7 @@ export function resolveDiscordConfig(
     guildId: config.guildId,
     channelCleanup: config.channelCleanup,
     voiceSttBackend: config.voiceStt.backend,
+    voiceSttModel: config.voiceStt.model,
     stateFile: config.stateFile,
   });
   return { ok: true, config };

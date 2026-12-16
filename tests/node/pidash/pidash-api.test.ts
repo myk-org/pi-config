@@ -880,6 +880,7 @@ describe("pidash loopback /api/* surface", () => {
       cleanupMode: "archive",
       voiceSttConfigured: false,
       voiceSttBackend: null,
+      voiceSttModel: null,
       mappedSessions: [
         {
           sessionId: "10:/repo/pi-config",
@@ -991,6 +992,7 @@ describe("pidash loopback /api/* surface", () => {
       cleanupMode: "archive",
       voiceSttConfigured: false,
       voiceSttBackend: null,
+      voiceSttModel: null,
       mappedSessions: [],
       mappedSubagents: [],
     });
@@ -1100,9 +1102,96 @@ describe("pidash loopback /api/* surface", () => {
     const body = response.json();
     assert.equal(body.voiceSttConfigured, true);
     assert.equal(body.voiceSttBackend, "http");
+    assert.equal(body.voiceSttModel, "whisper-1");
     assert.ok(!response.bodyText.includes("voice-dummy-never-leak"));
     assert.ok(!response.bodyText.includes("url-dummy-999"));
     assert.ok(!response.bodyText.includes("private-stt.internal"));
+  });
+
+  it("exposes sanitized Gemini voice STT fields on /api/discord without leaking API keys", async () => {
+    const geminiHome = path.join(tmpRoot, "voice-gemini-home");
+    fs.mkdirSync(path.join(geminiHome, ".pi"), { recursive: true });
+    fs.writeFileSync(
+      path.join(geminiHome, ".pi", "discord.env"),
+      [
+        "DISCORD_BOT_TOKEN=bot-token-dummy", // pragma: allowlist secret
+        "DISCORD_GUILD_ID=987654321",
+        "DISCORD_ALLOWED_USERS=123456",
+        "DISCORD_VOICE_STT_PROVIDER=gemini",
+        "DISCORD_VOICE_STT_API_KEY=gemini-dummy-never-leak", // pragma: allowlist secret
+        "DISCORD_VOICE_STT_MODEL=gemini-2.5-flash",
+      ].join("\n"),
+    );
+    const router = createPidashApiRouter(
+      makeBaseDeps(tmpRoot, { homeDir: geminiHome, env: { HOME: geminiHome } }),
+    );
+    const { response } = await invokeRouter(router, { urlPath: "/api/discord" });
+    assert.equal(response.statusCode, 200);
+    const body = response.json();
+    assert.equal(body.voiceSttConfigured, true);
+    assert.equal(body.voiceSttBackend, "gemini");
+    assert.equal(body.voiceSttModel, "gemini-2.5-flash");
+    assert.ok(!response.bodyText.includes("gemini-dummy-never-leak"));
+  });
+
+  it("redacts voiceSttModel on /api/discord for non-loopback remote callers", async () => {
+    const emptyHome = path.join(tmpRoot, "voice-remote-home");
+    fs.mkdirSync(emptyHome, { recursive: true });
+    const lanRouter = createPidashApiRouter(
+      makeBaseDeps(tmpRoot, {
+        homeDir: emptyHome,
+        env: { HOME: emptyHome },
+        getBind: () => "0.0.0.0",
+        getDiscordStatus: () => ({
+          enabled: true,
+          mode: "guild",
+          guildId: "g-private",
+          activeCategoryId: null,
+          archiveCategoryId: null,
+          askChannelId: null,
+          askChannelName: null,
+          cleanupMode: "delete",
+          voiceSttConfigured: true,
+          voiceSttBackend: "gemini",
+          voiceSttModel: "gemini-2.5-flash",
+          mappedSessions: [],
+          mappedSubagents: [],
+        }),
+      }),
+    );
+    const remoteRes = await invokeRouter(lanRouter, {
+      urlPath: "/api/discord",
+      remoteAddress: "192.168.1.50",
+      host: "192.168.1.10:19190",
+    });
+    assert.equal(remoteRes.response.statusCode, 200);
+    const body = remoteRes.response.json();
+    assert.equal(body.voiceSttConfigured, true);
+    assert.equal(body.voiceSttBackend, "gemini");
+    assert.equal(body.voiceSttModel, null);
+  });
+
+  it("ignores ambient provider API keys on /api/discord", async () => {
+    const ambientHome = path.join(tmpRoot, "voice-ambient-home");
+    fs.mkdirSync(path.join(ambientHome, ".pi"), { recursive: true });
+    fs.writeFileSync(
+      path.join(ambientHome, ".pi", "discord.env"),
+      "DISCORD_BOT_TOKEN=bot-token\nDISCORD_GUILD_ID=987654321\nDISCORD_ALLOWED_USERS=123456\n", // pragma: allowlist secret
+    );
+    const router = createPidashApiRouter(
+      makeBaseDeps(tmpRoot, {
+        homeDir: ambientHome,
+        env: {
+          HOME: ambientHome,
+          OPENAI_API_KEY: "ambient-openai-key", // pragma: allowlist secret
+          GEMINI_API_KEY: "ambient-gemini-key", // pragma: allowlist secret
+        },
+      }),
+    );
+    const body = (await invokeRouter(router, { urlPath: "/api/discord" })).response.json();
+    assert.equal(body.voiceSttConfigured, false);
+    assert.equal(body.voiceSttBackend, null);
+    assert.equal(body.voiceSttModel, null);
   });
 
   it("exposes sanitized CLI voice STT status on /api/discord without leaking the command string", async () => {
@@ -1125,6 +1214,7 @@ describe("pidash loopback /api/* surface", () => {
     const body = response.json();
     assert.equal(body.voiceSttConfigured, true);
     assert.equal(body.voiceSttBackend, "cli");
+    assert.equal(body.voiceSttModel, null);
     assert.ok(!response.bodyText.includes("custom-whisper"));
     assert.ok(!response.bodyText.includes("/private/model.bin"));
   });
@@ -1142,5 +1232,6 @@ describe("pidash loopback /api/* surface", () => {
     const body = (await invokeRouter(router, { urlPath: "/api/discord" })).response.json();
     assert.equal(body.voiceSttConfigured, false);
     assert.equal(body.voiceSttBackend, null);
+    assert.equal(body.voiceSttModel, null);
   });
 });

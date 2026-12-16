@@ -7,6 +7,7 @@ import {
   MAX_AUDIO_BYTES,
 } from "../../../extensions/shared/chat/chat-attachments.ts";
 import {
+  DEFAULT_VOICE_STT_GEMINI_MODEL,
   DEFAULT_VOICE_STT_MODEL,
   DEFAULT_VOICE_STT_URL,
   formatVoiceTranscriptEcho,
@@ -15,6 +16,7 @@ import {
   resolveVoiceSttConfig,
   tokenizeVoiceSttCommand,
   transcribeVoiceAudio,
+  validateGeminiModelId,
   validateVoiceSttUrl,
   VOICE_STT_UNCONFIGURED_HINT,
 } from "../../../extensions/pidash/discord-voice.ts";
@@ -71,7 +73,32 @@ describe("voice STT config resolution and security validation", () => {
     assert.deepEqual(getVoiceSttPublicStatus(cfg), {
       voiceSttConfigured: false,
       voiceSttBackend: null,
+      voiceSttModel: null,
     });
+  });
+
+  it("ignores ambient OPENAI_API_KEY when no DISCORD_VOICE_STT_* variables are set", () => {
+    const cfg = resolveVoiceSttConfig({
+      OPENAI_API_KEY: "ambient-openai-key", // pragma: allowlist secret
+    });
+    assert.equal(cfg.backend, null);
+    assert.equal(cfg.apiKey, null);
+    assert.equal(cfg.configError, null);
+    assert.deepEqual(getVoiceSttPublicStatus(cfg), {
+      voiceSttConfigured: false,
+      voiceSttBackend: null,
+      voiceSttModel: null,
+    });
+  });
+
+  it("ignores ambient GEMINI_API_KEY or GOOGLE_API_KEY when DISCORD_VOICE_STT_* is unset", () => {
+    const cfg = resolveVoiceSttConfig({
+      GEMINI_API_KEY: "ambient-gemini-key", // pragma: allowlist secret
+      GOOGLE_API_KEY: "ambient-google-key", // pragma: allowlist secret
+    });
+    assert.equal(cfg.backend, null);
+    assert.equal(cfg.apiKey, null);
+    assert.equal(cfg.configError, null);
   });
 
   it("uses OpenAI Whisper HTTPS endpoint when DISCORD_VOICE_STT_API_KEY is set", () => {
@@ -84,23 +111,89 @@ describe("voice STT config resolution and security validation", () => {
     assert.deepEqual(getVoiceSttPublicStatus(cfg), {
       voiceSttConfigured: true,
       voiceSttBackend: "http",
+      voiceSttModel: DEFAULT_VOICE_STT_MODEL,
     });
   });
 
-  it("falls back to OPENAI_API_KEY when no explicit Discord voice vars are set", () => {
-    const cfg = resolveVoiceSttConfig({ OPENAI_API_KEY: "test-openai-ambient" }); // pragma: allowlist secret
-    assert.equal(cfg.backend, "http");
-    assert.equal(cfg.url, DEFAULT_VOICE_STT_URL);
-    assert.equal(cfg.apiKey, "test-openai-ambient");
+  it("resolves explicit DISCORD_VOICE_STT_PROVIDER=gemini with default gemini-2.5-flash model", () => {
+    const cfg = resolveVoiceSttConfig({
+      DISCORD_VOICE_STT_PROVIDER: "gemini",
+      DISCORD_VOICE_STT_API_KEY: "test-gemini-key", // pragma: allowlist secret
+    });
+    assert.equal(cfg.backend, "gemini");
+    assert.equal(cfg.model, DEFAULT_VOICE_STT_GEMINI_MODEL);
+    assert.equal(
+      cfg.url,
+      "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent",
+    );
+    assert.deepEqual(getVoiceSttPublicStatus(cfg), {
+      voiceSttConfigured: true,
+      voiceSttBackend: "gemini",
+      voiceSttModel: DEFAULT_VOICE_STT_GEMINI_MODEL,
+    });
   });
 
-  it("prefers explicit DISCORD_VOICE_STT_CMD over ambient OPENAI_API_KEY", () => {
+  it("accepts google as an alias for gemini provider", () => {
     const cfg = resolveVoiceSttConfig({
-      OPENAI_API_KEY: "test-openai-ambient", // pragma: allowlist secret
+      DISCORD_VOICE_STT_PROVIDER: "google",
+      DISCORD_VOICE_STT_API_KEY: "test-gemini-key", // pragma: allowlist secret
+      DISCORD_VOICE_STT_MODEL: "gemini-2.5-pro",
+    });
+    assert.equal(cfg.backend, "gemini");
+    assert.equal(cfg.model, "gemini-2.5-pro");
+  });
+
+  it("infers gemini backend when DISCORD_VOICE_STT_MODEL starts with gemini without a custom URL", () => {
+    const cfg = resolveVoiceSttConfig({
+      DISCORD_VOICE_STT_MODEL: "gemini-2.5-flash",
+      DISCORD_VOICE_STT_API_KEY: "test-gemini-key", // pragma: allowlist secret
+    });
+    assert.equal(cfg.backend, "gemini");
+    assert.equal(cfg.model, "gemini-2.5-flash");
+  });
+
+  it("rejects unsupported DISCORD_VOICE_STT_PROVIDER values with a config error", () => {
+    const cfg = resolveVoiceSttConfig({
+      DISCORD_VOICE_STT_PROVIDER: "unknown-provider",
+      DISCORD_VOICE_STT_API_KEY: "test-key", // pragma: allowlist secret
+    });
+    assert.equal(cfg.backend, null);
+    assert.match(cfg.configError ?? "", /Unsupported DISCORD_VOICE_STT_PROVIDER/);
+  });
+
+  it("rejects Gemini configuration when DISCORD_VOICE_STT_API_KEY is missing", () => {
+    const cfg = resolveVoiceSttConfig({
+      DISCORD_VOICE_STT_PROVIDER: "gemini",
+      GEMINI_API_KEY: "ambient-gemini-ignored", // pragma: allowlist secret
+    });
+    assert.equal(cfg.backend, null);
+    assert.match(cfg.configError ?? "", /DISCORD_VOICE_STT_API_KEY/);
+  });
+
+  it("rejects Gemini model IDs containing path traversal or invalid characters", () => {
+    for (const bad of ["../other", "gemini-2.5/../../evil", "gemini?key=1", "gemini 2.5"]) {
+      assert.equal(validateGeminiModelId(bad).ok, false, `expected ${bad} to be rejected`);
+      const cfg = resolveVoiceSttConfig({
+        DISCORD_VOICE_STT_PROVIDER: "gemini",
+        DISCORD_VOICE_STT_API_KEY: "test-gemini-key", // pragma: allowlist secret
+        DISCORD_VOICE_STT_MODEL: bad,
+      });
+      assert.equal(cfg.backend, null);
+      assert.ok(cfg.configError);
+    }
+  });
+
+  it("omits voiceSttModel from public status for cli backend", () => {
+    const cfg = resolveVoiceSttConfig({
       DISCORD_VOICE_STT_CMD: "whisper-cli -m /models/base.bin -f {file}",
     });
     assert.equal(cfg.backend, "cli");
     assert.deepEqual(cfg.cmd, ["whisper-cli", "-m", "/models/base.bin", "-f", "{file}"]);
+    assert.deepEqual(getVoiceSttPublicStatus(cfg), {
+      voiceSttConfigured: true,
+      voiceSttBackend: "cli",
+      voiceSttModel: null,
+    });
   });
 
   it("does not forward ambient OPENAI_API_KEY to a custom DISCORD_VOICE_STT_URL host", () => {
@@ -156,6 +249,83 @@ describe("voice STT transcription backends", () => {
     if (result.ok) return;
     assert.equal(result.code, "unconfigured");
     assert.equal(result.error, VOICE_STT_UNCONFIGURED_HINT);
+  });
+
+  it("sends Gemini API key in x-goog-api-key header without putting it in the URL", async () => {
+    let capturedUrl = "";
+    let capturedHeader = "";
+    let capturedRedirect: RequestRedirect | undefined;
+    const key = "dummy-gemini-key-hdr"; // pragma: allowlist secret
+
+    const fakeFetch: typeof fetch = async (input, init) => {
+      capturedUrl = String(input);
+      capturedHeader = (init?.headers as Record<string, string>)?.["x-goog-api-key"] ?? "";
+      capturedRedirect = init?.redirect;
+      return new Response(
+        JSON.stringify({ candidates: [{ content: { parts: [{ text: "hello from gemini" }] } }] }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    };
+
+    const config = resolveVoiceSttConfig({
+      DISCORD_VOICE_STT_PROVIDER: "gemini",
+      DISCORD_VOICE_STT_API_KEY: key,
+      DISCORD_VOICE_STT_MODEL: "gemini-2.5-flash",
+    });
+
+    const result = await transcribeVoiceAudio(
+      { audio: Buffer.from("ogg-bytes"), filename: "voice-message.ogg", contentType: "audio/ogg; codecs=opus" },
+      { config, fetchImpl: fakeFetch },
+    );
+
+    assert.equal(result.ok, true);
+    if (!result.ok) return;
+    assert.equal(result.backend, "gemini");
+    assert.equal(capturedUrl, "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent");
+    assert.ok(!capturedUrl.includes(key));
+    assert.equal(capturedHeader, key);
+    assert.equal(capturedRedirect, "error");
+  });
+
+  it("extracts non-thought transcript text from Gemini inlineData response", async () => {
+    let parsedBody: any = null;
+    const rawAudio = Buffer.from("opus-audio-sample");
+
+    const fakeFetch: typeof fetch = async (_input, init) => {
+      parsedBody = JSON.parse(String(init?.body ?? "{}"));
+      return new Response(
+        JSON.stringify({
+          candidates: [
+            {
+              content: {
+                parts: [
+                  { text: "internal reasoning", thought: true },
+                  { text: "check status of PR 1837" },
+                ],
+              },
+            },
+          ],
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    };
+
+    const config = resolveVoiceSttConfig({
+      DISCORD_VOICE_STT_PROVIDER: "gemini",
+      DISCORD_VOICE_STT_API_KEY: "dummy-gemini-key", // pragma: allowlist secret
+    });
+
+    const result = await transcribeVoiceAudio(
+      { audio: rawAudio, filename: "voice-message.ogg", contentType: "audio/ogg; codecs=opus" },
+      { config, fetchImpl: fakeFetch },
+    );
+
+    assert.equal(result.ok, true);
+    if (!result.ok) return;
+    assert.equal(result.transcript, "check status of PR 1837");
+    const parts = parsedBody?.contents?.[0]?.parts;
+    assert.equal(parts?.[1]?.inlineData?.mimeType, "audio/ogg");
+    assert.equal(parts?.[1]?.inlineData?.data, rawAudio.toString("base64"));
   });
 
   it("sends multipart FormData with Bearer authorization to HTTP Whisper", async () => {
