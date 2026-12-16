@@ -1266,7 +1266,8 @@ describe("live auto-apply on settings-changed across pidash, pidiff, and statusp
 
       const expectedUrl = resolveReachableUrl({ bind: "0.0.0.0", port: 19491 }).url;
       const qrTip = buildDaemonQrTooltip({ service: "pi-dash", settingKey: "pidash_bind", port: 19491, bind: "0.0.0.0" });
-      assert.ok(qrTip.lines.some((l) => l.includes(expectedUrl)));
+      assert.deepEqual(qrTip.lines, renderQrUnicodeLines(expectedUrl, { quietZone: 1, ansi: true }));
+      assert.equal(qrTip.image?.base64, renderQrPng(expectedUrl, { quietZone: 2, moduleSize: 6 })?.base64);
       assert.ok((statuses.get("9-pidash") ?? "").includes(expectedUrl));
 
       await emitLifecycle("session_shutdown", {});
@@ -1304,7 +1305,8 @@ describe("live auto-apply on settings-changed across pidash, pidiff, and statusp
 
       const expectedUrl = resolveReachableUrl({ bind: "0.0.0.0", port: 19556 }).url;
       const qrTip = buildDaemonQrTooltip({ service: "pi-diff", settingKey: "pidiff_bind", port: 19556, bind: "0.0.0.0" });
-      assert.ok(qrTip.lines.some((l) => l.includes(expectedUrl)));
+      assert.deepEqual(qrTip.lines, renderQrUnicodeLines(expectedUrl, { quietZone: 1, ansi: true }));
+      assert.equal(qrTip.image?.base64, renderQrPng(expectedUrl, { quietZone: 2, moduleSize: 6 })?.base64);
       assert.ok((statuses.get("8-diff") ?? "").includes(expectedUrl));
 
       await emitLifecycle("session_shutdown", {});
@@ -1353,7 +1355,8 @@ describe("live auto-apply on settings-changed across pidash, pidiff, and statusp
         bind: "0.0.0.0",
         path: "/?repo=demo",
       });
-      assert.ok(qrTip.lines.some((l) => l.includes(expectedUrl)));
+      assert.deepEqual(qrTip.lines, renderQrUnicodeLines(expectedUrl, { quietZone: 1, ansi: true }));
+      assert.equal(qrTip.image?.base64, renderQrPng(expectedUrl, { quietZone: 2, moduleSize: 6 })?.base64);
       assert.ok((statuses.get(SLOTS.statuspage) ?? "").includes(expectedUrl));
 
       await emitLifecycle("session_shutdown", {});
