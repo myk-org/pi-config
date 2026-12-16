@@ -8,10 +8,14 @@ The pidash daemon can log in to Discord and act as a remote control for your Pi 
 - A Discord bot application with a token, and the **Message Content Intent** enabled
 - The invite permissions: `Send Messages`, `Read Message History`, `Add Reactions`,
   and for threads/board `Create Public Threads` + `Send Messages in Threads`.
+  For [Dedicated server channel-per-session mode](#dedicated-server-channel-per-session-mode),
+  also grant `Manage Channels` (plus `Manage Roles` if you want private per-channel overwrites;
+  the bot degrades gracefully without `Manage Roles`).
   Reaction intents (`⏹ 🔁 🗑`) are **not** portal toggles — the bot requests them in
   code; only *Message Content* is a privileged intent you must switch on
 - The bot invited to your server with the `application.commands` scope if you want slash commands there
-- Optional: a **forum channel** for `/board` (see [Forum session board](#forum-session-board))
+- Optional: a **dedicated server** (`DISCORD_GUILD_ID`) for automatic text-channel-per-session mode,
+  or a **forum channel** for `/board` (see [Forum session board](#forum-session-board))
 
 ## Setup
 
@@ -40,8 +44,13 @@ Both `~/.pi/discord.env` and `~/.pi/discord-state.json` are tightened to `0600` 
 | `DISCORD_ALLOW_ALL` | `false` | Open access without an allowlist. Only for a bot nobody else can reach. |
 | `DISCORD_PROMPT_TTL_MS` | `600000` | How long a pending agent question waits before expiring (min 30s, max 24h). |
 | `DISCORD_FORUM_CHANNEL_ID` | unset | Forum channel used by `/board`. Unset leaves `/board` inactive with an instruction, nothing else changes. |
+| `DISCORD_GUILD_ID` | unset | Enables dedicated server channel-per-session mode pinned strictly to this guild ID. Unset keeps DM + `/board` behavior unchanged. |
+| `DISCORD_CATEGORY_ID` | unset | Optional single-category override for all active session channels. When unset, the bot creates one collapsible category per project (matching PiDash). |
+| `DISCORD_ARCHIVE_CATEGORY_ID` | unset | Optional category ID for archived session channels (auto-creates/reuses `Pi Archive` when unset and cleanup is `archive`). |
+| `DISCORD_ASK_CHANNEL_ID` | unset | Optional channel ID override for the dedicated `#ask-user` interactive prompts channel (auto-creates/reuses `#ask-user` when unset in guild mode). |
+| `DISCORD_CHANNEL_CLEANUP` | `delete` | Disconnect lifecycle policy in guild mode: `delete` (default when unset), `archive`, or `keep` (invalid values warn and fall back safely to `archive`). |
 | `PIDASH_DISCORD_ENV_FILE` | `~/.pi/discord.env` | Where the credentials are read from. |
-| `PIDASH_DISCORD_STATE_FILE` | `~/.pi/discord-state.json` | Where watches, threads and remembered prompts are kept (`0600`). |
+| `PIDASH_DISCORD_STATE_FILE` | `~/.pi/discord-state.json` | Where watches, threads, guild channel mappings and remembered prompts are kept (`0600`). |
 
 ### 2. Restart the daemon
 
@@ -134,8 +143,95 @@ and makes it your watch target, so that session's output lands there. The sessio
 id is stored in the post's topic, so re-running `/board` reuses posts instead of
 duplicating them.
 
-The bot **never creates channels**: with no `DISCORD_FORUM_CHANNEL_ID`, `/board`
+The bot **never creates channels** unless `DISCORD_GUILD_ID` is set: with no `DISCORD_FORUM_CHANNEL_ID`, `/board`
 replies with that instruction and nothing else is affected.
+
+## Dedicated server channel-per-session mode
+
+Set `DISCORD_GUILD_ID` in `~/.pi/discord.env` to turn a Discord server into an automatic channel-per-session workspace where every top-level Pi session gets its own live text channel.
+
+### Step-by-step setup
+
+1. **Create a dedicated private Discord server and copy its Server ID:**
+   - In the Discord client, click **+** (Add a Server) → **Create My Own** → **For me and my friends** and name it (for example, `Pi Sessions`).
+   - Enable **Developer Mode** under **User Settings → Advanced → Developer Mode**.
+   - Right-click the new server icon in the left rail and click **Copy Server ID** — this value is your `DISCORD_GUILD_ID`.
+
+2. **Keep the bot private in the Discord Developer Portal (recommended):**
+   - Open your application in the [Discord Developer Portal](https://discord.com/developers/applications).
+   - Go to the **Installation** tab, set **Install Link** to **None** (and uncheck **User Install** if keeping the bot server-only), then save changes.
+   - Go to the **Bot** tab, toggle **Public Bot** **OFF** so nobody else can invite your bot, and switch **Message Content Intent** **ON** under **Privileged Gateway Intents**. Save changes.
+
+3. **Invite the bot to your server with the exact scopes and permissions:**
+   - Go to **OAuth2 → URL Generator**.
+   - Under **Scopes**, select `bot` and `applications.commands`.
+   - Under **Bot Permissions**, select:
+     - `Manage Channels` *(required — creates categories and per-session channels, moves channels to archive, and handles `/cleanup`)*
+     - `View Channels`
+     - `Send Messages`
+     - `Send Messages in Threads`
+     - `Read Message History`
+     - `Add Reactions`
+     - `Embed Links`
+     - `Attach Files`
+     - `Create Public Threads` *(recommended — enables nested read-only subagent threads under parent session channels; degrades gracefully to compact start/finish lines in the parent channel if omitted)*
+     - `Manage Threads` *(recommended — lets the bot auto-archive completed subagent threads cleanly out of the sidebar)*
+     - `Manage Roles` *(optional — only needed when sharing the server with other members so newly created channels can apply `@everyone` deny overwrites; without it, the bot logs a warning and creates channels without overwrites)*
+   - Open the generated URL in your browser and authorize the bot into your dedicated server.
+
+4. **Configure `~/.pi/discord.env` and restart PiDash:**
+
+   ```env
+   DISCORD_BOT_TOKEN=MTE...your.token.here...
+   DISCORD_ALLOWED_USERS=123456789012345678
+   DISCORD_GUILD_ID=987654321098765432
+   # Optional overrides (auto-created as per-project categories, "Pi Archive", and "#ask-user" when unset)
+   # DISCORD_CATEGORY_ID=
+   # DISCORD_ARCHIVE_CATEGORY_ID=
+   # DISCORD_ASK_CHANNEL_ID=
+   # Lifecycle on disconnect: delete (default) | archive | keep
+   DISCORD_CHANNEL_CLEANUP=delete
+   ```
+
+   Restart the daemon so the bot loads the updated file:
+
+   ```text
+   /pidash restart
+   ```
+
+### How guild channel mode works
+
+By default (when `DISCORD_CATEGORY_ID` is unset), Discord mirrors PiDash's full 3-level hierarchy — collapsible project categories, top-level sessions and COMS peers as text channels, and live read-only async/sync subagents as nested Public Threads:
+
+```text
+# ask-user                               ← dedicated mirrored interactive prompts & approvals (unmute this only!)
+▾ pi-config                              ← Level 1: collapsible project category
+  # pi-config                            ← Level 2: main repo session (pinned first at position 0)
+    ├─ git-expert · Push fixes           ← Level 3: read-only Public Thread (live subagent)
+    └─ worker · Status digest            ← Level 3: read-only Public Thread (live subagent)
+  # issue-1810-discord-server-channels   ← Level 2: linked worktree session
+  # pr-1807-cwd-boundary                 ← Level 2: supervised COMS peer (cname)
+    └─ test-runner · unit tests          ← Level 3: read-only Public Thread (peer's subagent)
+▾ rootcoz
+  # rootcoz
+```
+
+- **Per-project categories & empty cleanup:** The project name comes from `projectRoot` basename → `projectSlug` / `comsProject` last segment → `cwd` (stripping `.worktrees/...` and ignoring Podman `/sandboxes/.../workspace`). When deleting or archiving removes the last channel from an auto-created project category (or after migrating channels out of the legacy `Pi Sessions` category), the empty category is removed automatically (explicit `DISCORD_CATEGORY_ID` overrides and `Pi Archive` when configured via `DISCORD_ARCHIVE_CATEGORY_ID` are never deleted). Set `DISCORD_CATEGORY_ID` if you prefer all active sessions inside one flat category instead.
+- **Unambiguous PiDash/COMS channel names & 1:1 ordering:** Discord mirrors PiDash's exact sidebar ordering: `#ask-user` pinned at the top of the server (`position: 0`), active project categories sorted alphabetically (`a.name.localeCompare(b.name)`), and inside each category main non-peer sessions pinned first alphabetically (`position: 0`) followed by linked worktrees and COMS peers alphabetically (position updates are only sent when out of order). Channel names come strictly from PiDash / COMS identity — never git branch names (`#main`/`#stage`), never the first user prompt text, and never Podman sandbox `#workspace`:
+  1. COMS peer (`supervisedPeer` or distinct `comsName`): `#<comsName>` (e.g. `#pr-1807-cwd-boundary`)
+  2. Linked worktree under `.worktrees/<wt>`: `#<wt>` (e.g. `#issue-1810-discord-server-channels`)
+  3. Main session: `#<comsName>` or `#<projectName>` (e.g. `#pi-config`, `#rootcoz`).
+  Collisions inside the same category receive a short deterministic hash suffix.
+- **Lazy per-turn Work Threads for tool calls:** In guild session channels, the main channel stays clean conversation only (user prompts, assistant replies, and interactive prompt cards). Intermediate tool calls (`🔧 ...`, deduplicated across `tool_call` and `tool_execution_start` so each invocation logs once) are routed into a Public Thread lazily created on the **first** tool call of a turn (0-tool turns create no empty thread). The Work Thread attaches directly to the turn's prompt message when available, or opens from a compact `⚙️ Working...` starter message that updates to `⚙️ Done (N tool calls)` when the turn finishes. Each new turn gets a fresh thread. If `Create Public Threads` is unavailable or Discord errors, the bot logs a warning and falls back cleanly to inline tool lines (DM mode stays inline because Discord DMs do not support threads).
+- **Silent Session Header & history backfill:** When a session channel is newly created or found empty (0 messages), the bot silently posts (`SuppressNotifications`) a PiDash-style Session Header Card (`project`, `branch`, `model`, `cwd`, `state`) followed by the last 10 recent user/assistant conversation turns so you immediately see context. Existing non-empty channels are never re-backfilled on restart.
+- **Nested read-only subagent threads (excluding Dream):** Live subagent children (`subagentChild`) attach as Discord Public Threads (`<agent> · <name>`) under their parent session channel, stream compact read-only progress (tool calls and final status), and auto-archive when finished. Background Dream workers (`Dream` / `disablePidash`) are skipped so memory dreaming never spams threads. Posting in a subagent thread replies that it is read-only and never forwards a prompt. If `Create Public Threads` is missing, the bot logs a warning once and falls back to posting a single compact start/finish status line in the parent channel.
+- **Restart rediscovery & re-homing:** Each channel's topic stores `pi-session:<sessionId> | cwd:<cwd>` (plus persisted mappings in `discord-state.json`) so daemon restarts rediscover existing channels without duplicates, move reconnected channels back into their project category, pin main sessions first, and rename stale slugs (`#main`, `#stage`, prompt slugs) within Discord's 2-renames-per-10-minute rate limit.
+- **Direct channel routing (no `/watch` required):** Messages, attachments, slash commands (`/status`, `/stop`, `/model`, `/thinking`, `/compact`, `/tasks`, `/async`, `/cron`, `/coms`), reactions (`⏹`/`🛑`/`🔁`/`🗑`), streaming replies, tool announcements, and interactive `ask_user`/approval prompts route directly inside each session's channel. `DISCORD_ALLOWED_USERS` fail-closed authorization still applies to every message and interaction.
+- **Private channels by default:** When `DISCORD_ALLOWED_USERS` is configured (and `DISCORD_ALLOW_ALL` is false), newly created and reused channels deny `@everyone` `ViewChannel` and allow the bot plus each allowed user ID. If the bot lacks `Manage Roles`, it logs a warning and creates channels without overwrites.
+- **Reconnect grace window & cleanup modes:** On session disconnect, a 15-second grace timer avoids channel flicker during `/reload`. When the timer expires, `delete` (default) removes the channel (and sweeps leftover non-live `pi-session:` channels in `Pi Archive` on startup, removing an emptied default `Pi Archive` category), `archive` moves the channel to `Pi Archive` (pruning oldest non-live archived Pi channels before hitting Discord's 50-channels-per-category limit), and `keep` leaves it in place. Reconnecting an archived session moves its channel back to its project category.
+- **Dedicated `#ask-user` channel (focused notifications & cold-start parity):** On startup in guild mode, the bot automatically creates or reuses a private top-level `#ask-user` text channel (or uses `DISCORD_ASK_CHANNEL_ID`), identified by topic marker `pi-ask-user` and never archived or deleted on disconnect or `/cleanup`. Every interactive prompt (`ask_user` confirm/select/input, dangerous-command approvals, `outside_cwd_access` prompts) from any running top-level session is mirrored to **both** the session's own channel and `#ask-user` (prefixed with `<@userId>` mentions for valid snowflake IDs in `DISCORD_ALLOWED_USERS` plus `[<project> / #<channel>]` and a clickable `<#channelId>` jump link) — even on a cold start before you have opened any channel or run `/watch`. Only the `#ask-user` copy sends `@mention` (`allowedMentions: { parse: [], users }` on send only; never on the session-channel copy and never on settlement edits) so Discord fires mobile push notifications without double-pinging or expanding untrusted `@everyone`/`@here` text. Answering via buttons/dropdown/modal in either channel, cancelling, expiring, or answering in the TUI resolves the prompt once and immediately disables controls on both messages (`✅ Answered`, `❌ Cancelled`, `⏱ Expired`, `✅ Answered in TUI`). Plain text typed in `#ask-user` never hijacks a session.
+  - **Recommended Discord notification setup:** Mute your project categories (or the whole server) so streaming output stays quiet, and set `#ask-user` notifications to **All Messages** so your phone only pings when an agent needs your decision or approval.
+- **On-demand cleanup & PiDash visibility:** Run `/cleanup` inside the configured server (rejected in DMs and other servers) to delete archived Pi session channels immediately (`#ask-user` is always protected). PiDash exposes sanitized read-only Discord mode, `#ask-user` metadata (`askChannelId`, `askChannelName`), channel mappings (`projectName`, `categoryId`, `channelId`, `channelName`, `status`), and nested subagent threads (`mappedSubagents`) on loopback `GET /api/discord` (redacted for remote LAN callers) and in a collapsible **Discord** section (with Copy button) at the bottom of the PiDash sidebar.
 
 ## Sending prompts
 
@@ -191,6 +287,7 @@ Any prompt can be dismissed with `/cancel`. Multi-line approval prompts (includi
 |---|---|
 | `/compact` | Compact the watched session's context |
 | `/board` | Forum session board — opens a thread per session (`DISCORD_FORUM_CHANNEL_ID`) |
+| `/cleanup` | Delete archived Pi session channels in the configured Discord server (`DISCORD_GUILD_ID`) |
 | `/disconnect` | Stop watching everything — clears the watch, its threads and pending questions |
 | `/model [value]` | Open a **model picker** (your current provider first), or switch directly by id |
 | `/thinking [value]` | Show or set `off`…`max` |

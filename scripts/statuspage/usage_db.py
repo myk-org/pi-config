@@ -15,6 +15,7 @@ readers and writers.
 from __future__ import annotations
 
 import hashlib
+import importlib.util
 import json
 import logging
 import math
@@ -22,6 +23,7 @@ import os
 import re
 import sqlite3
 import stat
+import sys
 import threading
 import time
 from collections.abc import Generator
@@ -36,6 +38,38 @@ except ImportError:  # pragma: no cover - non-POSIX fallback
     fcntl = None  # type: ignore[assignment]
 
 log = logging.getLogger("statuspage_usage_db")
+
+NETWORK_MOUNTS_SCRIPT = Path(__file__).with_name("network_mounts.py")
+_NETWORK_MOUNTS_MOD: Any | None = None
+
+
+def _load_network_mounts_mod() -> Any:
+    """Load and cache the sibling ``network_mounts.py`` module."""
+    global _NETWORK_MOUNTS_MOD
+    if _NETWORK_MOUNTS_MOD is None:
+        existing = sys.modules.get("network_mounts") or sys.modules.get("_statuspage_network_mounts")
+        if existing is not None and callable(getattr(existing, "get_unreachable_network_mount", None)):
+            _NETWORK_MOUNTS_MOD = existing
+        else:
+            spec = importlib.util.spec_from_file_location("_statuspage_network_mounts", NETWORK_MOUNTS_SCRIPT)
+            if spec is None or spec.loader is None:
+                raise ImportError(f"Unable to load network_mounts module from {NETWORK_MOUNTS_SCRIPT}")
+            mod = importlib.util.module_from_spec(spec)
+            sys.modules["_statuspage_network_mounts"] = mod
+            spec.loader.exec_module(mod)
+            _NETWORK_MOUNTS_MOD = mod
+    return _NETWORK_MOUNTS_MOD
+
+
+def _unavailable_network_mount(path: Path | str) -> Any | None:
+    return _load_network_mounts_mod().get_unreachable_network_mount(path)
+
+
+def _safe_resolve_or_lexical(path: Path | str) -> Path:
+    if _unavailable_network_mount(path) is not None:
+        return Path(_load_network_mounts_mod().safe_lexical_path(path))
+    return Path(path).expanduser().resolve()
+
 
 VALID_PERIODS = frozenset({"all", "today", "7d", "30d"})
 DEFAULT_SYNC_DEBOUNCE_SECONDS = 0.5
@@ -182,6 +216,16 @@ def default_coms_dirs(extra_project_roots: list[str] | None = None) -> list[Path
     for root in extra_project_roots or ():
         if not root or not root.startswith("/"):
             continue
+        mount = _unavailable_network_mount(root)
+        if mount is not None:
+            log.warning(
+                "network_mount_unavailable action=skip_project_settings path=%s mountpoint=%s fstype=%s source=%s",
+                root,
+                mount.mountpoint,
+                mount.fstype,
+                mount.source,
+            )
+            continue
         proj_pi = Path(root) / ".pi"
         for name in ("pi-config-settings.json", "pi-config-settings.jsonc"):
             cfg_dir = _read_coms_dir_from_settings_file(proj_pi / name)
@@ -193,6 +237,16 @@ def default_coms_dirs(extra_project_roots: list[str] | None = None) -> list[Path
     deduped: list[Path] = []
     seen: set[str] = set()
     for p in candidates:
+        mount = _unavailable_network_mount(p)
+        if mount is not None:
+            log.warning(
+                "network_mount_unavailable action=skip_coms_dir path=%s mountpoint=%s fstype=%s source=%s",
+                p,
+                mount.mountpoint,
+                mount.fstype,
+                mount.source,
+            )
+            continue
         try:
             key = str(p.resolve())
         except OSError:
@@ -536,6 +590,16 @@ def _discover_session_files(
     Returns ``(discovered_files, failed_subdirs, root_scan_failed)`` so transient
     I/O errors never cause previously indexed rows to be pruned.
     """
+    mount = _unavailable_network_mount(sessions_dir)
+    if mount is not None:
+        log.warning(
+            "network_mount_unavailable action=skip_sessions_scan path=%s mountpoint=%s fstype=%s source=%s",
+            sessions_dir,
+            mount.mountpoint,
+            mount.fstype,
+            mount.source,
+        )
+        return [], [], True
     if not sessions_dir.exists():
         return [], [], False
     if not sessions_dir.is_dir():
@@ -608,12 +672,12 @@ def _path_is_inside_sandbox(
         if base is None:
             continue
         try:
-            roots.add(str(base.resolve()))
+            roots.add(str(_safe_resolve_or_lexical(base)))
         except OSError:
             pass
     candidates = {raw}
     try:
-        candidates.add(str(Path(raw).expanduser().resolve()))
+        candidates.add(str(_safe_resolve_or_lexical(raw)))
     except OSError:
         pass
     return any(_is_under_dir(c, r) for c in candidates for r in roots)
@@ -740,7 +804,19 @@ def _is_verified_project_key(project_key: str) -> bool:
 
 def _load_coms_peer_records(peers_dir: Path | None) -> list[dict[str, Any]]:
     """Load supervision JSON records from ``<coms_dir>/peers/*.json`` safely."""
-    if peers_dir is None or not peers_dir.is_dir():
+    if peers_dir is None:
+        return []
+    mount = _unavailable_network_mount(peers_dir)
+    if mount is not None:
+        log.warning(
+            "network_mount_unavailable action=skip_coms_peers path=%s mountpoint=%s fstype=%s source=%s",
+            peers_dir,
+            mount.mountpoint,
+            mount.fstype,
+            mount.source,
+        )
+        return []
+    if not peers_dir.is_dir():
         return []
     records: list[dict[str, Any]] = []
     try:
@@ -771,6 +847,16 @@ def _load_supervised_registry_entries(
     record in ``peers/*.json`` or carrying ``supervised=True`` / ``container``).
     """
     projects_dir = coms_root / "projects"
+    mount = _unavailable_network_mount(projects_dir)
+    if mount is not None:
+        log.warning(
+            "network_mount_unavailable action=skip_coms_projects path=%s mountpoint=%s fstype=%s source=%s",
+            projects_dir,
+            mount.mountpoint,
+            mount.fstype,
+            mount.source,
+        )
+        return []
     if not projects_dir.is_dir():
         return []
     entries: list[dict[str, Any]] = []
@@ -932,7 +1018,7 @@ def _build_peer_attribution_index(peers_dirs: list[Path]) -> dict[str, Any]:
             s = raw_sess.strip()
             if s.endswith(".jsonl") or os.sep in s or "/" in s:
                 try:
-                    resolved_s = str(Path(s).expanduser().resolve())
+                    resolved_s = str(_safe_resolve_or_lexical(s))
                 except OSError:
                     resolved_s = os.path.normpath(s)
                 by_session_path.setdefault(resolved_s, cname)
@@ -1024,12 +1110,24 @@ def _resolve_existing_path_from_coms_slug(base_slug: str) -> str | None:
 
     def _walk(cur: Path, idx: int) -> Path | None:
         if idx == len(parts):
+            if _unavailable_network_mount(cur) is not None:
+                return None
             return cur if cur.is_dir() else None
         for end in range(len(parts), idx, -1):
             seg = "__".join(parts[idx:end])
             if seg in (".", "..") or os.sep in seg or "/" in seg:
                 continue
             nxt = cur / seg
+            mount = _unavailable_network_mount(nxt)
+            if mount is not None:
+                log.warning(
+                    "network_mount_unavailable action=skip_coms_slug_probe path=%s mountpoint=%s fstype=%s source=%s",
+                    nxt,
+                    mount.mountpoint,
+                    mount.fstype,
+                    mount.source,
+                )
+                continue
             try:
                 if nxt.is_dir():
                     found = _walk(nxt, end)
@@ -1149,6 +1247,16 @@ def _discover_sandbox_session_files(
     known_slug_to_project: dict[str, tuple[str, str]] | None = None,
 ) -> list[tuple[str, str, os.stat_result, dict[str, str], tuple[str, ...]]]:
     """Scan ``<sandboxes_dir>/*/agent-dir/sessions/*/*.jsonl`` with resolved host attribution."""
+    mount = _unavailable_network_mount(sandboxes_dir)
+    if mount is not None:
+        log.warning(
+            "network_mount_unavailable action=skip_sandboxes_scan path=%s mountpoint=%s fstype=%s source=%s",
+            sandboxes_dir,
+            mount.mountpoint,
+            mount.fstype,
+            mount.source,
+        )
+        return []
     if not sandboxes_dir.exists() or not sandboxes_dir.is_dir():
         return []
 
@@ -1574,19 +1682,15 @@ def sync_usage_db(
     Returns ``{"files_indexed": int, "files_updated": int, "files_pruned": int, "sync_ms": float}``.
     """
     resolved_db = Path(db_path).expanduser().resolve() if db_path is not None else default_db_path().resolve()
-    resolved_sessions = (
-        Path(sessions_dir).expanduser().resolve() if sessions_dir is not None else default_sessions_dir().resolve()
-    )
+    resolved_sessions = _safe_resolve_or_lexical(sessions_dir if sessions_dir is not None else default_sessions_dir())
     if sandboxes_dir is not None:
-        resolved_sandboxes: Path | None = Path(sandboxes_dir).expanduser().resolve()
+        resolved_sandboxes: Path | None = _safe_resolve_or_lexical(sandboxes_dir)
     elif sessions_dir is None:
-        resolved_sandboxes = default_sandboxes_dir().resolve()
+        resolved_sandboxes = _safe_resolve_or_lexical(default_sandboxes_dir())
     else:
         resolved_sandboxes = None
 
-    explicit_peers_dir: Path | None = (
-        Path(coms_peers_dir).expanduser().resolve() if coms_peers_dir is not None else None
-    )
+    explicit_peers_dir: Path | None = _safe_resolve_or_lexical(coms_peers_dir) if coms_peers_dir is not None else None
     should_load_default_coms = explicit_peers_dir is None and (sessions_dir is None or resolved_sandboxes is not None)
 
     thread_lock = _get_sync_lock(str(resolved_db))

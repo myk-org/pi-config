@@ -66,6 +66,12 @@ export interface ChatAdapter {
   setTyping?(target: ChatTarget, active: boolean): Promise<void>;
   /** Create or reuse a per-session thread. */
   ensureThread?(target: ChatTarget, sessionId: string, label: string): Promise<string | null>;
+  /** Route a formatted tool-execution line (e.g. into a lazy per-turn Work Thread). */
+  sendToolLine?(target: ChatTarget, sessionId: string, text: string, turnId?: number): Promise<void>;
+  /** Notify the adapter after a user turn message is posted so turn threads can attach to it. */
+  onUserMessageSent?(target: ChatTarget, sessionId: string, messageId: string, text: string, turnId?: number): void;
+  /** Notify the adapter when a turn settles (`agent_end` / `agent_settled`). */
+  onTurnEnd?(target: ChatTarget, sessionId: string, turnId?: number): Promise<void> | void;
 }
 
 /** One normalized inbound message, whatever the platform called it. */

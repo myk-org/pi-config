@@ -213,6 +213,13 @@ describe("lan-host — bind address validation & reachable URL resolution", () =
     assert.equal(res.isLoopback, true);
   });
 
+  it("preserves alternate IPv4 loopback bind such as 127.0.0.2 in resolveReachableUrl", () => {
+    const res = resolveReachableUrl({ bind: "127.0.0.2", port: 47299, path: "/?repo=acme-app" });
+    assert.equal(res.url, "http://127.0.0.2:47299/?repo=acme-app");
+    assert.equal(res.host, "127.0.0.2");
+    assert.equal(res.isLoopback, true);
+  });
+
   it("buildStatuspageRepoUrl resolves wildcard bind to LAN IP matching resolveReachableUrl", () => {
     const fakeIfaces = {
       eth0: [{ address: "192.168.77.12", netmask: "255.255.255.0", family: "IPv4" as const, mac: "aa:bb:cc:dd:ee:ff", internal: false, cidr: "192.168.77.12/24" }],

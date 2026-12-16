@@ -61,8 +61,73 @@ log = logging.getLogger("statuspage_server")
 
 SCRIPT = Path(__file__).with_name("statuspage.py")
 USAGE_DB_SCRIPT = Path(__file__).with_name("usage_db.py")
+NETWORK_MOUNTS_SCRIPT = Path(__file__).with_name("network_mounts.py")
 _STATUSPAGE_MOD: Any | None = None
 _USAGE_DB_MOD: Any | None = None
+_NETWORK_MOUNTS_MOD: Any | None = None
+
+
+def _load_network_mounts_mod() -> Any:
+    """Load and cache the sibling ``network_mounts.py`` module."""
+    global _NETWORK_MOUNTS_MOD
+    if _NETWORK_MOUNTS_MOD is None:
+        existing = sys.modules.get("network_mounts") or sys.modules.get("_statuspage_network_mounts")
+        if existing is not None and callable(getattr(existing, "get_unreachable_network_mount", None)):
+            _NETWORK_MOUNTS_MOD = existing
+        else:
+            spec = importlib.util.spec_from_file_location("_statuspage_network_mounts", NETWORK_MOUNTS_SCRIPT)
+            if spec is None or spec.loader is None:
+                raise ImportError(f"Unable to load network_mounts module from {NETWORK_MOUNTS_SCRIPT}")
+            mod = importlib.util.module_from_spec(spec)
+            sys.modules["_statuspage_network_mounts"] = mod
+            spec.loader.exec_module(mod)
+            _NETWORK_MOUNTS_MOD = mod
+    return _NETWORK_MOUNTS_MOD
+
+
+def _unavailable_network_mount(path: Path | str) -> Any | None:
+    """Return the unreachable ``NetworkMount`` for ``path`` without calling ``stat``/``resolve`` on it."""
+    return _load_network_mounts_mod().get_unreachable_network_mount(path)
+
+
+def _safe_lexical_path(path: Path | str) -> Path:
+    """Normalize ``path`` lexically without touching the filesystem."""
+    return Path(_load_network_mounts_mod().safe_lexical_path(path))
+
+
+def _repo_git_unavailable_mount(repo_dir: Path) -> Any | None:
+    """Return the unreachable ``NetworkMount`` for ``repo_dir/.git`` (symlink or ``gitdir:`` file)."""
+    dot_git = repo_dir / ".git"
+    dot_git_mount = _unavailable_network_mount(dot_git)
+    if dot_git_mount is not None:
+        return dot_git_mount
+    try:
+        st = os.lstat(dot_git)
+    except OSError:
+        return None
+    if stat.S_ISREG(st.st_mode):
+        try:
+            first_line = dot_git.read_text(encoding="utf-8").strip()
+        except OSError:
+            return None
+        if first_line.startswith("gitdir:"):
+            raw = first_line.removeprefix("gitdir:").strip()
+            if raw:
+                candidate = Path(raw)
+                joined = candidate if candidate.is_absolute() else (repo_dir / candidate)
+                return _unavailable_network_mount(joined)
+    return None
+
+
+def _target_unavailable_mount(target: RepoTarget) -> Any | None:
+    """Return the unreachable ``NetworkMount`` affecting ``target.repo_path``, its ``.git``, or ``target.out_dir``."""
+    mount = _unavailable_network_mount(target.repo_path)
+    if mount is not None:
+        return mount
+    git_mount = _repo_git_unavailable_mount(target.repo_path)
+    if git_mount is not None:
+        return git_mount
+    return _unavailable_network_mount(target.out_dir)
 
 
 def _load_usage_db_mod() -> Any:
@@ -201,18 +266,36 @@ def _slugify(name: str, used: set[str]) -> str:
     return candidate
 
 
+def _has_explicit_label(raw: str) -> bool:
+    if "=" not in raw:
+        return False
+    if _unavailable_network_mount(raw) is not None:
+        return False
+    return not Path(raw).exists()
+
+
 def _parse_repo_spec(spec: str) -> tuple[str, Path]:
     raw = spec.strip()
-    if "=" in raw and not Path(raw).exists():
+    if _has_explicit_label(raw):
         label, path_part = raw.split("=", 1)
-        resolved = Path(path_part.strip()).resolve()
+        cleaned = path_part.strip()
+        if _unavailable_network_mount(cleaned) is not None:
+            lexical = _safe_lexical_path(cleaned)
+            return label.strip() or lexical.name, lexical
+        resolved = Path(cleaned).resolve()
         return label.strip() or resolved.name, resolved
+    if _unavailable_network_mount(raw) is not None:
+        lexical = _safe_lexical_path(raw)
+        return lexical.name, lexical
     resolved = Path(raw).resolve()
     return resolved.name, resolved
 
 
 def _coms_slugs(repo_dir: Path) -> list[str]:
-    resolved = str(repo_dir.resolve())
+    if _unavailable_network_mount(repo_dir) is not None:
+        resolved = str(_safe_lexical_path(repo_dir))
+    else:
+        resolved = str(repo_dir.resolve())
     regex_slug = re.sub(r"[^A-Za-z0-9]+", "__", resolved).strip("_")
     slash_slug = resolved.lstrip("/").replace("/", "__")
     slugs: list[str] = []
@@ -223,6 +306,8 @@ def _coms_slugs(repo_dir: Path) -> list[str]:
 
 
 def _resolve_git_dir(repo_dir: Path) -> Path | None:
+    if _unavailable_network_mount(repo_dir) is not None or _repo_git_unavailable_mount(repo_dir) is not None:
+        return None
     dot_git = repo_dir / ".git"
     if dot_git.is_dir():
         return dot_git if (dot_git / "HEAD").is_file() else None
@@ -236,13 +321,26 @@ def _resolve_git_dir(repo_dir: Path) -> Path | None:
             if not raw:
                 return None
             candidate = Path(raw)
-            resolved = candidate if candidate.is_absolute() else (repo_dir / candidate).resolve()
+            joined = candidate if candidate.is_absolute() else (repo_dir / candidate)
+            if _unavailable_network_mount(joined) is not None:
+                return None
+            resolved = candidate if candidate.is_absolute() else joined.resolve()
             return resolved if (resolved / "HEAD").is_file() else None
     return None
 
 
 def _classify_repo_root(repo_dir: Path) -> str:
-    """Classify a registered git root as ``valid``, ``stale`` (missing/non-git), or ``transient_error``."""
+    """Classify a registered git root as ``valid``, ``stale``, ``network_unavailable``, or ``transient_error``."""
+    mount = _unavailable_network_mount(repo_dir)
+    if mount is not None:
+        log.warning(
+            "network_mount_unavailable action=skip_classify path=%s mountpoint=%s fstype=%s source=%s",
+            repo_dir,
+            mount.mountpoint,
+            mount.fstype,
+            mount.source,
+        )
+        return "network_unavailable"
     try:
         st = os.stat(repo_dir)
     except (FileNotFoundError, NotADirectoryError):
@@ -253,6 +351,16 @@ def _classify_repo_root(repo_dir: Path) -> str:
         return "stale"
 
     dot_git = repo_dir / ".git"
+    dot_git_mount = _unavailable_network_mount(dot_git)
+    if dot_git_mount is not None:
+        log.warning(
+            "network_mount_unavailable action=skip_classify_git path=%s mountpoint=%s fstype=%s source=%s",
+            dot_git,
+            dot_git_mount.mountpoint,
+            dot_git_mount.fstype,
+            dot_git_mount.source,
+        )
+        return "network_unavailable"
     try:
         git_st = os.stat(dot_git)
     except (FileNotFoundError, NotADirectoryError):
@@ -282,7 +390,18 @@ def _classify_repo_root(repo_dir: Path) -> str:
         if not raw:
             return "stale"
         candidate = Path(raw)
-        resolved = candidate if candidate.is_absolute() else (repo_dir / candidate).resolve()
+        joined = candidate if candidate.is_absolute() else (repo_dir / candidate)
+        gitdir_mount = _unavailable_network_mount(joined)
+        if gitdir_mount is not None:
+            log.warning(
+                "network_mount_unavailable action=skip_classify_gitdir path=%s mountpoint=%s fstype=%s source=%s",
+                joined,
+                gitdir_mount.mountpoint,
+                gitdir_mount.fstype,
+                gitdir_mount.source,
+            )
+            return "network_unavailable"
+        resolved = candidate if candidate.is_absolute() else joined.resolve()
         try:
             head_st = os.stat(resolved / "HEAD")
         except (FileNotFoundError, NotADirectoryError):
@@ -296,6 +415,8 @@ def _classify_repo_root(repo_dir: Path) -> str:
 
 def _find_git_root(path: Path) -> Path | None:
     """Resolve ``path`` (an existing dir inside a git repo) to its main checkout root, or ``None``."""
+    if _unavailable_network_mount(path) is not None:
+        return None
     try:
         resolved = path.resolve()
     except OSError:
@@ -336,6 +457,8 @@ def compute_local_fingerprint(
     coms_root: Path | None = None,
 ) -> tuple[tuple[str, int, int], ...]:
     """Stat-only fingerprint of local git refs, worktrees, COMS agents, and status inputs."""
+    if _unavailable_network_mount(repo_dir) is not None or _unavailable_network_mount(out_dir) is not None:
+        return ()
     entries: list[tuple[str, int, int]] = []
 
     git_dir = _resolve_git_dir(repo_dir)
@@ -402,6 +525,20 @@ def regenerate_target(
     stop_event: threading.Event | None = None,
 ) -> tuple[int, str, str]:
     """Run ``statuspage.py`` for ``target``, serialized behind its lock."""
+    mount = _target_unavailable_mount(target)
+    if mount is not None:
+        detail = f"network mount unavailable: {mount.mountpoint} ({mount.fstype})"
+        log.warning(
+            "network_mount_unavailable action=skip_regenerate slug=%s path=%s mountpoint=%s fstype=%s source=%s",
+            target.slug,
+            target.repo_path,
+            mount.mountpoint,
+            mount.fstype,
+            mount.source,
+        )
+        finished_at = datetime.now(UTC).isoformat(timespec="seconds")
+        target.set_last_refresh(at=finished_at, ok=False, detail=detail, digest="")
+        return 1, detail, finished_at
     lock = _GENERATE_LOCK if use_global_lock else target.lock
     if not lock.acquire(blocking=blocking):
         log.info("regenerate_target_skipped_busy slug=%s", target.slug)
@@ -876,8 +1013,21 @@ def _load_hub_targets(
     changed = False
 
     for saved in _load_registry(reg_path):
-        saved_path = Path(saved["repo_path"]).resolve()
-        state = _classify_repo_root(saved_path)
+        raw_saved_path = saved["repo_path"]
+        repo_mount = _unavailable_network_mount(raw_saved_path)
+        if repo_mount is not None:
+            log.warning(
+                "network_mount_unavailable action=preserve_registry_entry path=%s mountpoint=%s fstype=%s source=%s",
+                raw_saved_path,
+                repo_mount.mountpoint,
+                repo_mount.fstype,
+                repo_mount.source,
+            )
+            saved_path = _safe_lexical_path(raw_saved_path)
+            state = "network_unavailable"
+        else:
+            saved_path = Path(raw_saved_path).resolve()
+            state = _classify_repo_root(saved_path)
         if state == "stale":
             pruned_paths.append(str(saved_path))
             changed = True
@@ -890,12 +1040,33 @@ def _load_hub_targets(
         seen_paths.add(saved_path)
         label = saved.get("label") or saved_path.name
         slug = _slugify(label, used_slugs)
-        out_dir = (
-            Path(saved["out_dir"]).resolve()
-            if saved.get("out_dir")
-            else (saved_path / ".pi" / "tmp" / "statuspage").resolve()
-        )
-        if state == "valid":
+        raw_out_dir = saved.get("out_dir") or ""
+        out_unavailable = False
+        if raw_out_dir:
+            if _unavailable_network_mount(raw_out_dir) is not None:
+                out_dir = _safe_lexical_path(raw_out_dir)
+                out_unavailable = True
+            else:
+                out_dir = Path(raw_out_dir).resolve()
+        elif state == "network_unavailable":
+            out_dir = _safe_lexical_path(saved_path / ".pi" / "tmp" / "statuspage")
+            out_unavailable = True
+        else:
+            default_out = saved_path / ".pi" / "tmp" / "statuspage"
+            default_out_mount = _unavailable_network_mount(default_out)
+            if default_out_mount is not None:
+                log.warning(
+                    "network_mount_unavailable action=preserve_registry_out path=%s mountpoint=%s fstype=%s source=%s",
+                    default_out,
+                    default_out_mount.mountpoint,
+                    default_out_mount.fstype,
+                    default_out_mount.source,
+                )
+                out_dir = _safe_lexical_path(default_out)
+                out_unavailable = True
+            else:
+                out_dir = default_out.resolve()
+        if state == "valid" and not out_unavailable:
             out_dir.mkdir(parents=True, exist_ok=True)
         targets.append(
             RepoTarget(
@@ -1207,6 +1378,18 @@ class AutoRefreshManager:
                 if server.get_target(target.slug) is not target:
                     log.info("auto_refresh_skipped_removed slug=%s", target.slug)
                     continue
+                mount = _target_unavailable_mount(target)
+                if mount is not None:
+                    log.warning(
+                        "network_mount_unavailable action=skip_auto_refresh "
+                        "slug=%s path=%s mountpoint=%s fstype=%s source=%s",
+                        target.slug,
+                        target.repo_path,
+                        mount.mountpoint,
+                        mount.fstype,
+                        mount.source,
+                    )
+                    continue
                 try:
                     code, detail, _finished_at = regenerate_target(
                         target,
@@ -1266,10 +1449,29 @@ def watch_targets(
     """Trigger debounced regeneration for each target only when its local fingerprint changes."""
     get_targets = targets_source if callable(targets_source) else (lambda: targets_source)
     initial = get_targets()
-    last_fps = {t.slug: compute_local_fingerprint(t.repo_path, t.out_dir) for t in initial}
-    pending_fps = dict(last_fps)
-    pending_since: dict[str, float | None] = {t.slug: None for t in initial}
-    first_dirty_at: dict[str, float | None] = {t.slug: None for t in initial}
+    last_fps: dict[str, tuple[tuple[str, int, int], ...]] = {}
+    pending_fps: dict[str, tuple[tuple[str, int, int], ...]] = {}
+    pending_since: dict[str, float | None] = {}
+    first_dirty_at: dict[str, float | None] = {}
+    logged_unavailable: set[str] = set()
+    for t in initial:
+        mount = _target_unavailable_mount(t)
+        if mount is not None:
+            logged_unavailable.add(t.slug)
+            log.warning(
+                "network_mount_unavailable action=skip_watch slug=%s path=%s mountpoint=%s fstype=%s source=%s",
+                t.slug,
+                t.repo_path,
+                mount.mountpoint,
+                mount.fstype,
+                mount.source,
+            )
+            continue
+        fp = compute_local_fingerprint(t.repo_path, t.out_dir)
+        last_fps[t.slug] = fp
+        pending_fps[t.slug] = fp
+        pending_since[t.slug] = None
+        first_dirty_at[t.slug] = None
     max_debounce_wait = max(debounce * 3.0, 10.0)
 
     while not stop_event.is_set():
@@ -1286,10 +1488,25 @@ def watch_targets(
                 pending_fps.pop(stale, None)
                 pending_since.pop(stale, None)
                 first_dirty_at.pop(stale, None)
+        logged_unavailable.intersection_update(active_slugs)
 
         now = time.monotonic()
         for target in targets:
             slug = target.slug
+            mount = _target_unavailable_mount(target)
+            if mount is not None:
+                if slug not in logged_unavailable:
+                    logged_unavailable.add(slug)
+                    log.warning(
+                        "network_mount_unavailable action=skip_watch slug=%s path=%s mountpoint=%s fstype=%s source=%s",
+                        slug,
+                        target.repo_path,
+                        mount.mountpoint,
+                        mount.fstype,
+                        mount.source,
+                    )
+                continue
+            logged_unavailable.discard(slug)
             current_fp = compute_local_fingerprint(target.repo_path, target.out_dir)
             if slug not in last_fps:
                 last_fps[slug] = current_fp
@@ -1326,6 +1543,8 @@ def _read_status_snapshot(
     last_stat: tuple[int, int, int] | None,
 ) -> tuple[tuple[int, int, int] | None, str | None, str]:
     """Check ``status.json`` by stat first; hash and parse ``generated_at`` only when stat changes."""
+    if _unavailable_network_mount(status_path) is not None:
+        return last_stat, None, ""
     try:
         st = status_path.stat()
     except OSError:
@@ -1353,7 +1572,7 @@ def _repo_summary_entry(target: RepoTarget) -> dict[str, Any]:
     summary: dict[str, Any] = {}
     generated_at = ""
     status_path = target.out_dir / "status.json"
-    if status_path.is_file():
+    if _unavailable_network_mount(status_path) is None and status_path.is_file():
         try:
             data = json.loads(status_path.read_text(encoding="utf-8"))
             if isinstance(data, dict):
@@ -1517,16 +1736,68 @@ class StatusPageHTTPServer(ThreadingHTTPServer):
         config_path: Path | None = None,
         skip_qodo: bool | None = None,
     ) -> tuple[RepoTarget, bool]:
+        mount = _unavailable_network_mount(repo_path)
+        if mount is not None:
+            log.warning(
+                "network_mount_unavailable action=reject_register path=%s mountpoint=%s fstype=%s source=%s",
+                repo_path,
+                mount.mountpoint,
+                mount.fstype,
+                mount.source,
+            )
+            raise ValueError(f"network mount unavailable: {repo_path} (mount {mount.mountpoint}, {mount.fstype})")
+        if out_dir is not None:
+            out_mount = _unavailable_network_mount(out_dir)
+            if out_mount is not None:
+                log.warning(
+                    "network_mount_unavailable action=reject_register_out path=%s mountpoint=%s fstype=%s source=%s",
+                    out_dir,
+                    out_mount.mountpoint,
+                    out_mount.fstype,
+                    out_mount.source,
+                )
+                raise ValueError(
+                    f"network mount unavailable: {out_dir} (mount {out_mount.mountpoint}, {out_mount.fstype})"
+                )
         resolved_input = repo_path.resolve()
         if not resolved_input.is_dir():
             raise ValueError(f"directory does not exist: {resolved_input}")
+        git_mount = _repo_git_unavailable_mount(resolved_input)
+        if git_mount is not None:
+            log.warning(
+                "network_mount_unavailable action=reject_register_git path=%s mountpoint=%s fstype=%s source=%s",
+                resolved_input / ".git",
+                git_mount.mountpoint,
+                git_mount.fstype,
+                git_mount.source,
+            )
+            raise ValueError(
+                f"network mount unavailable: {resolved_input / '.git'} "
+                f"(mount {git_mount.mountpoint}, {git_mount.fstype})"
+            )
         git_root = _find_git_root(resolved_input)
         if git_root is None:
             raise ValueError(f"not a git repository: {resolved_input}")
         resolved_repo = git_root
-        resolved_out = (
-            out_dir.resolve() if out_dir is not None else (resolved_repo / ".pi" / "tmp" / "statuspage").resolve()
-        )
+        if out_dir is None:
+            default_out = resolved_repo / ".pi" / "tmp" / "statuspage"
+            default_out_mount = _unavailable_network_mount(default_out)
+            if default_out_mount is not None:
+                log.warning(
+                    "network_mount_unavailable action=reject_register_default_out "
+                    "path=%s mountpoint=%s fstype=%s source=%s",
+                    default_out,
+                    default_out_mount.mountpoint,
+                    default_out_mount.fstype,
+                    default_out_mount.source,
+                )
+                raise ValueError(
+                    f"network mount unavailable: {default_out} "
+                    f"(mount {default_out_mount.mountpoint}, {default_out_mount.fstype})"
+                )
+            resolved_out = default_out.resolve()
+        else:
+            resolved_out = out_dir.resolve()
         resolved_out.mkdir(parents=True, exist_ok=True)
         with self.targets_lock:
             for existing in self.targets:
@@ -1636,6 +1907,19 @@ class StatusPageHandler(BaseHTTPRequestHandler):
         if clean_rel not in _SERVABLE_FILES:
             self._send_json(404, {"error": f"not found: {clean_rel}"})
             return
+        mount = _unavailable_network_mount(out_dir)
+        if mount is not None:
+            if clean_rel == "index.html" and fallback_target is not None:
+                is_multi = self.server.multi_repo or self.server.hub_mode
+                scope = self.server.snapshot_targets() if is_multi else [fallback_target]
+                has_ready = _any_target_has_ready(scope)
+                body = _fallback_html(fallback_target, has_ready=has_ready)
+                if has_ready:
+                    body = _inject_hub_favicon(body, has_ready=True)
+                self._send_bytes(200, "text/html; charset=utf-8", body)
+                return
+            self._send_json(503, {"error": f"network mount unavailable: {mount.mountpoint} ({mount.fstype})"})
+            return
         try:
             root = out_dir.resolve()
             candidate = (root / clean_rel).resolve()
@@ -1672,6 +1956,21 @@ class StatusPageHandler(BaseHTTPRequestHandler):
         self._send_bytes(200, ctype, data)
 
     def _handle_refresh(self, target: RepoTarget) -> None:
+        mount = _target_unavailable_mount(target)
+        if mount is not None:
+            finished_at = datetime.now(UTC).isoformat(timespec="seconds")
+            detail = f"network mount unavailable: {mount.mountpoint} ({mount.fstype})"
+            log.warning(
+                "network_mount_unavailable action=reject_refresh slug=%s path=%s mountpoint=%s fstype=%s source=%s",
+                target.slug,
+                target.repo_path,
+                mount.mountpoint,
+                mount.fstype,
+                mount.source,
+            )
+            target.set_last_refresh(at=finished_at, ok=False, detail=detail, digest="")
+            self._send_json(503, {"ok": False, "generated_at": finished_at, "detail": detail})
+            return
         code, detail, finished_at = regenerate_target(target, use_global_lock=not self.server.multi_repo)
         if code != 0:
             self._send_json(500, {"ok": False, "generated_at": finished_at, "detail": detail})
@@ -2127,7 +2426,7 @@ def _try_register_remote(
 
     lines: list[str] = []
     for spec in specs:
-        explicit_label = "=" in spec.strip() and not Path(spec.strip()).exists()
+        explicit_label = _has_explicit_label(spec.strip())
         label, repo_path = _parse_repo_spec(spec)
         payload: dict[str, str] = {"repo_path": str(repo_path)}
         if explicit_label:
@@ -2171,8 +2470,27 @@ def build_targets(args: argparse.Namespace) -> tuple[list[RepoTarget], bool]:
         targets, used_slugs, seen_paths = _load_hub_targets(reg_path, skip_qodo=bool(args.skip_qodo))
 
     for spec in raw_dirs:
-        explicit_label = "=" in spec.strip() and not Path(spec.strip()).exists()
+        explicit_label = _has_explicit_label(spec.strip())
         label, repo_path = _parse_repo_spec(spec)
+        mount = _unavailable_network_mount(repo_path) or _repo_git_unavailable_mount(repo_path)
+        if mount is not None:
+            if hub_mode:
+                log.warning(
+                    "network_mount_unavailable action=skip_cli_target path=%s mountpoint=%s fstype=%s source=%s",
+                    repo_path,
+                    mount.mountpoint,
+                    mount.fstype,
+                    mount.source,
+                )
+                continue
+            log.warning(
+                "network_mount_unavailable action=reject_cli_target path=%s mountpoint=%s fstype=%s source=%s",
+                repo_path,
+                mount.mountpoint,
+                mount.fstype,
+                mount.source,
+            )
+            raise ValueError(f"network mount unavailable: {repo_path} (mount {mount.mountpoint}, {mount.fstype})")
         if hub_mode:
             if not repo_path.is_dir():
                 raise ValueError(f"directory does not exist: {repo_path}")
@@ -2184,15 +2502,46 @@ def build_targets(args: argparse.Namespace) -> tuple[list[RepoTarget], bool]:
                 label = repo_path.name
         if repo_path in seen_paths:
             continue
-        seen_paths.add(repo_path)
-        slug = _slugify(label, used_slugs)
         if not multi_repo and args.out:
             raw_out = Path(args.out)
-            out_dir = raw_out.resolve() if raw_out.is_absolute() else (Path.cwd() / raw_out).resolve()
+            raw_out_abs = raw_out if raw_out.is_absolute() else (Path.cwd() / raw_out)
+            out_mount = _unavailable_network_mount(raw_out_abs)
+            if out_mount is not None:
+                raise ValueError(
+                    f"network mount unavailable: {raw_out_abs} (mount {out_mount.mountpoint}, {out_mount.fstype})"
+                )
+            out_dir = raw_out_abs.resolve()
         else:
-            out_dir = (repo_path / ".pi" / "tmp" / "statuspage").resolve()
+            default_out = repo_path / ".pi" / "tmp" / "statuspage"
+            default_out_mount = _unavailable_network_mount(default_out)
+            if default_out_mount is not None:
+                if hub_mode:
+                    log.warning(
+                        "network_mount_unavailable action=skip_cli_target_out "
+                        "path=%s mountpoint=%s fstype=%s source=%s",
+                        default_out,
+                        default_out_mount.mountpoint,
+                        default_out_mount.fstype,
+                        default_out_mount.source,
+                    )
+                    continue
+                raise ValueError(
+                    f"network mount unavailable: {default_out} "
+                    f"(mount {default_out_mount.mountpoint}, {default_out_mount.fstype})"
+                )
+            out_dir = default_out.resolve()
+        seen_paths.add(repo_path)
+        slug = _slugify(label, used_slugs)
         out_dir.mkdir(parents=True, exist_ok=True)
-        cfg_path = Path(args.config).resolve() if (not multi_repo and args.config) else None
+        if not multi_repo and args.config:
+            cfg_mount = _unavailable_network_mount(args.config)
+            if cfg_mount is not None:
+                raise ValueError(
+                    f"network mount unavailable: {args.config} (mount {cfg_mount.mountpoint}, {cfg_mount.fstype})"
+                )
+            cfg_path: Path | None = Path(args.config).resolve()
+        else:
+            cfg_path = None
         targets.append(
             RepoTarget(
                 slug=slug,
