@@ -85,7 +85,7 @@ import type { ChatAdapter, ChatCapabilities, ChatTarget } from "../shared/chat/c
 import { parseEnvFile, resolveDiscordConfig } from "./discord-config.ts";
 import { deliverOutboundAttachment, planOutboundResponse } from "./discord-outbound-files.ts";
 import {
-  formatVoiceTranscriptEcho,
+  formatVoiceTranscriptEchoChunks,
   getVoiceSttPublicStatus,
   transcribeVoiceAudio,
   VOICE_STT_UNCONFIGURED_HINT,
@@ -2094,28 +2094,30 @@ export function setupDiscordBot(opts: {
           }).catch(() => {});
           continue;
         }
-        await message.reply({ content: formatVoiceTranscriptEcho(sttResult.transcript), ...NO_MENTIONS }).catch(() => {});
+        for (const echoChunk of formatVoiceTranscriptEchoChunks(sttResult.transcript)) {
+          await message.reply({ content: echoChunk, ...NO_MENTIONS }).catch(() => {});
+        }
         out.push(sttResult.transcript);
       }
       return out;
     }
 
+    let forwardText = text;
+    const hasAudioAttachment = [...(message.attachments?.values?.() ?? [])].some((attachment: any) =>
+      classifyAttachment({
+        url: attachment.url,
+        filename: attachment.name,
+        contentType: attachment.contentType ?? undefined,
+        size: attachment.size,
+      }).kind === "audio",
+    );
+
     if (hasPrompt) {
       let promptInputText = text;
-      if (!promptInputText) {
-        const hasAudioAttachment = [...(message.attachments?.values?.() ?? [])].some((attachment: any) =>
-          classifyAttachment({
-            url: attachment.url,
-            filename: attachment.name,
-            contentType: attachment.contentType ?? undefined,
-            size: attachment.size,
-          }).kind === "audio",
-        );
-        if (hasAudioAttachment) {
-          const promptCwd = piClients.get(answerSession || inbound.sessionId || "")?.session?.cwd;
-          preTranscribedVoice.push(...(await transcribeAudioAttachments(promptCwd)));
-          promptInputText = preTranscribedVoice.join("\n\n").trim();
-        }
+      if (!promptInputText && hasAudioAttachment) {
+        const promptCwd = piClients.get(answerSession || inbound.sessionId || "")?.session?.cwd;
+        preTranscribedVoice.push(...(await transcribeAudioAttachments(promptCwd)));
+        promptInputText = preTranscribedVoice.join("\n\n").trim();
       }
 
       const pendingGuildPrompt = isGuildSessionChannel && answerSession
@@ -2133,7 +2135,14 @@ export function setupDiscordBot(opts: {
         } else if (!isGuildSessionChannel && answerSession) {
           router.releasePromptOnlyTarget(state, answerSession);
         }
-        return;
+        // If accompanying text answered the waiting prompt while a voice note was also
+        // attached, do not silently discard the voice note — consume the text as the
+        // answer and continue below to transcribe and forward the voice attachment.
+        if (!text || !hasAudioAttachment) {
+          return;
+        }
+        forwardText = "";
+        inbound = resolveInbound();
       }
       if (outcome === "expired") {
         if (isGuildSessionChannel && pendingGuildPrompt) {
@@ -2231,7 +2240,7 @@ export function setupDiscordBot(opts: {
     }
 
     const promptParts: string[] = [];
-    if (text) promptParts.push(text);
+    if (forwardText) promptParts.push(forwardText);
     if (transcripts.length) promptParts.push(transcripts.join("\n\n"));
     if (notes.length) promptParts.push(notes.join("\n\n"));
     if (promptParts.length === 0 && images.length === 0) return;
@@ -2245,7 +2254,7 @@ export function setupDiscordBot(opts: {
     if (isGuildSessionChannel) {
       const boundTurnId = bridge.expectEcho(guildRuntimeState, targetSessionId, fullText);
       recordGuildLastPrompt(targetSessionId, lastPromptEntry);
-      turnWorkThreads.recordAnchor(targetSessionId, String(message.channelId ?? ""), String(message.id ?? ""), text || fullText, boundTurnId);
+      turnWorkThreads.recordAnchor(targetSessionId, String(message.channelId ?? ""), String(message.id ?? ""), forwardText || fullText, boundTurnId);
     } else {
       bridge.expectEcho(state, targetSessionId, fullText);
     }

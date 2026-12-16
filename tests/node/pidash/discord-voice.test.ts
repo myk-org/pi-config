@@ -10,6 +10,7 @@ import {
   DEFAULT_VOICE_STT_MODEL,
   DEFAULT_VOICE_STT_URL,
   formatVoiceTranscriptEcho,
+  formatVoiceTranscriptEchoChunks,
   getVoiceSttPublicStatus,
   resolveVoiceSttConfig,
   tokenizeVoiceSttCommand,
@@ -370,9 +371,24 @@ describe("voice transcript echo formatting", () => {
   });
 
   it("keeps asterisk-heavy transcript echo within Discord's 2000-character limit", () => {
-    const echo = formatVoiceTranscriptEcho("*".repeat(1900));
-    assert.ok(echo.length <= 2000, `expected <= 2000 chars, got ${echo.length}`);
-    assert.ok(echo.startsWith('🎙️ *"'));
-    assert.ok(echo.endsWith('…"*'));
+    const chunks = formatVoiceTranscriptEchoChunks("*".repeat(1900));
+    assert.ok(chunks.length >= 2);
+    for (const chunk of chunks) {
+      assert.ok(chunk.length <= 2000, `expected <= 2000 chars, got ${chunk.length}`);
+      assert.ok(chunk.startsWith('🎙️ *"'));
+      assert.ok(chunk.endsWith('"*'));
+    }
+    const echoedAsterisks = chunks.join("").match(/\\\*/g)?.length ?? 0;
+    assert.equal(echoedAsterisks, 1900);
+  });
+
+  it("splits long dictations across multiple echo chunks without dropping trailing text", () => {
+    const longTranscript = `${"segment ".repeat(400)}FINAL_TAIL_MARKER`;
+    const chunks = formatVoiceTranscriptEchoChunks(longTranscript);
+    assert.ok(chunks.length >= 2);
+    for (const chunk of chunks) {
+      assert.ok(chunk.length <= 2000, `expected <= 2000 chars, got ${chunk.length}`);
+    }
+    assert.ok(chunks[chunks.length - 1]!.includes("FINAL_TAIL_MARKER"));
   });
 });

@@ -596,24 +596,61 @@ export async function transcribeVoiceAudio(
 }
 
 /**
- * Format the channel confirmation echo so the user sees what was transcribed:
- * `🎙️ *"<transcript>"*` (escaped BEFORE clipping so Discord's 2,000-char limit is never exceeded).
+ * Split a transcribed voice message into one or more Discord-safe echo chunks
+ * (`<= 2,000` chars each) so long dictations never drop text between the channel
+ * echo and what is forwarded to Pi.
  */
-export function formatVoiceTranscriptEcho(transcript: string): string {
+export function formatVoiceTranscriptEchoChunks(transcript: string): string[] {
   const collapsed = transcript.trim().replace(/\s+/g, " ");
-  // Escape markdown asterisks BEFORE clipping so expansion never exceeds Discord's 2,000-char cap.
+  // Escape markdown asterisks BEFORE chunking so expansion never exceeds Discord's 2,000-char cap.
   const escaped = collapsed.replace(/\*/g, "\\*");
   if (escaped.length <= VOICE_ECHO_MAX_CHARS) {
-    return `🎙️ *"${escaped}"*`;
+    return [`🎙️ *"${escaped}"*`];
   }
-  let clipped = escaped.slice(0, VOICE_ECHO_MAX_CHARS);
-  // Avoid leaving an odd trailing backslash from a split `\*` escape sequence.
-  let trailingSlashes = 0;
-  for (let i = clipped.length - 1; i >= 0 && clipped[i] === "\\"; i--) {
-    trailingSlashes += 1;
+
+  const chunks: string[] = [];
+  let offset = 0;
+  while (offset < escaped.length) {
+    const isFirst = chunks.length === 0;
+    const prefix = isFirst ? '🎙️ *"' : '🎙️ *"(cont.) ';
+    const suffix = '"*';
+    const budget = Math.min(VOICE_ECHO_MAX_CHARS, 2000 - prefix.length - suffix.length);
+    let end = Math.min(offset + budget, escaped.length);
+
+    if (end < escaped.length) {
+      // Prefer breaking on whitespace in the latter half of the chunk.
+      const spaceIdx = escaped.lastIndexOf(" ", end);
+      if (spaceIdx > offset + Math.floor(budget * 0.5)) {
+        end = spaceIdx;
+      }
+      // Never split a `\*` escape pair across chunks.
+      let trailingSlashes = 0;
+      for (let i = end - 1; i >= offset && escaped[i] === "\\"; i--) {
+        trailingSlashes += 1;
+      }
+      if (trailingSlashes % 2 === 1 && end > offset + 1) {
+        end -= 1;
+      }
+    }
+
+    const piece = escaped.slice(offset, end).trim();
+    if (piece) {
+      chunks.push(`${prefix}${piece}${suffix}`);
+    }
+    offset = end;
+    while (offset < escaped.length && escaped[offset] === " ") {
+      offset += 1;
+    }
   }
-  if (trailingSlashes % 2 === 1) {
-    clipped = clipped.slice(0, -1);
-  }
-  return `🎙️ *"${clipped}…"*`;
+
+  return chunks.length > 0 ? chunks : ['🎙️ *""*'];
+}
+
+/**
+ * Format the first channel confirmation echo chunk (`🎙️ *"<transcript>"*`,
+ * guaranteed `<= 2,000` chars). Callers handling full dictations should use
+ * `formatVoiceTranscriptEchoChunks`.
+ */
+export function formatVoiceTranscriptEcho(transcript: string): string {
+  return formatVoiceTranscriptEchoChunks(transcript)[0]!;
 }

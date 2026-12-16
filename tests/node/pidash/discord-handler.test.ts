@@ -1238,4 +1238,73 @@ describe("discord messageCreate routing (dedicated server mode)", () => {
       else process.env.DISCORD_VOICE_STT_CMD = prevCmd;
     }
   });
+
+  it("preserves an attached voice note when accompanying text answers a pending prompt", async () => {
+    const prevKey = process.env.DISCORD_VOICE_STT_API_KEY;
+    const prevUrl = process.env.DISCORD_VOICE_STT_URL;
+    const prevCmd = process.env.DISCORD_VOICE_STT_CMD;
+    const origFetch = globalThis.fetch;
+    delete process.env.DISCORD_VOICE_STT_CMD;
+    process.env.DISCORD_VOICE_STT_URL = "https://stt.example.com/v1/audio/transcriptions";
+    process.env.DISCORD_VOICE_STT_API_KEY = "test-voice-mixed-key"; // pragma: allowlist secret
+
+    globalThis.fetch = (async (input: any) => {
+      const url = String(input);
+      if (url.startsWith("https://cdn.discordapp.com/")) {
+        return new Response(Buffer.from("opus-bytes"), {
+          status: 200,
+          headers: { "content-type": "audio/ogg" },
+        });
+      }
+      if (url === "https://stt.example.com/v1/audio/transcriptions") {
+        return new Response(JSON.stringify({ text: "also run the linter" }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      throw new Error(`unexpected fetch: ${url}`);
+    }) as typeof fetch;
+
+    try {
+      const bot = startBot({
+        live: ["s2"],
+        watchedSessionId: "s2",
+        threads: {},
+        guildChannels: { s2: { channelId: GUILD_CHAN, channelName: "s2", guildId: GUILD_ID, status: "active", updatedAt: Date.now() } },
+      });
+      for (const hook of bot.hooks) {
+        hook("s2", { type: "extension_ui_request", id: "q-voice-mixed", method: "confirm", title: "Deploy now?" });
+      }
+      await settle();
+
+      const replies: string[] = [];
+      const mixedMsg = {
+        ...message("voice-answer-plus-audio", "yes", [], { channelId: GUILD_CHAN }),
+        attachments: new Map([
+          ["a1", { url: "https://cdn.discordapp.com/voice.ogg", name: "voice-message.ogg", contentType: "audio/ogg; codecs=opus", size: 10 }],
+        ]),
+        reply: async (payload: any) => {
+          replies.push(typeof payload === "string" ? payload : String(payload?.content ?? ""));
+        },
+      };
+      await bot.handler(mixedMsg);
+
+      assert.deepEqual(
+        bot.sends.find((s) => s.type === "extension_ui_response"),
+        { sessionId: "s2", type: "extension_ui_response", id: "q-voice-mixed", confirmed: true },
+      );
+      assert.ok(replies.includes('🎙️ *"also run the linter"*'));
+      const prompts = bot.sends.filter((s) => s.type === "prompt");
+      assert.equal(prompts.length, 1);
+      assert.equal((prompts[0] as any).text, "also run the linter");
+    } finally {
+      globalThis.fetch = origFetch;
+      if (prevKey === undefined) delete process.env.DISCORD_VOICE_STT_API_KEY;
+      else process.env.DISCORD_VOICE_STT_API_KEY = prevKey;
+      if (prevUrl === undefined) delete process.env.DISCORD_VOICE_STT_URL;
+      else process.env.DISCORD_VOICE_STT_URL = prevUrl;
+      if (prevCmd === undefined) delete process.env.DISCORD_VOICE_STT_CMD;
+      else process.env.DISCORD_VOICE_STT_CMD = prevCmd;
+    }
+  });
 });
