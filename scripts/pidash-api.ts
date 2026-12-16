@@ -427,6 +427,11 @@ function sanitizeDiscordSnapshot(raw: DiscordGuildStatusSnapshot): DiscordGuildS
       typeof raw.askChannelId === "string" && raw.askChannelId.trim() ? raw.askChannelId.trim() : null,
     askChannelName:
       typeof raw.askChannelName === "string" && raw.askChannelName.trim() ? raw.askChannelName.trim() : null,
+    prChannelId:
+      typeof raw.prChannelId === "string" && raw.prChannelId.trim() ? raw.prChannelId.trim() : null,
+    prChannelName:
+      typeof raw.prChannelName === "string" && raw.prChannelName.trim() ? raw.prChannelName.trim() : null,
+    prAlertsEnabled: raw.prAlertsEnabled === true,
     cleanupMode,
     mappedSessions,
     mappedSubagents,
@@ -452,6 +457,9 @@ export function collectDiscord(
       archiveCategoryId: null,
       askChannelId: null,
       askChannelName: null,
+      prChannelId: null,
+      prChannelName: null,
+      prAlertsEnabled: snapshot.prAlertsEnabled,
       cleanupMode: snapshot.cleanupMode,
       mappedSessions: [],
       mappedSubagents: [],
@@ -486,6 +494,9 @@ export function collectDiscord(
       archiveCategoryId: null,
       askChannelId: null,
       askChannelName: null,
+      prChannelId: null,
+      prChannelName: null,
+      prAlertsEnabled: false,
       cleanupMode: "delete",
       mappedSessions: [],
       mappedSubagents: [],
@@ -511,6 +522,9 @@ export function collectDiscord(
   const persistedAsk = persisted.guildAskChannel && persisted.guildAskChannel.guildId === config.guildId
     ? persisted.guildAskChannel
     : null;
+  const persistedPr = persisted.guildPrChannel && persisted.guildPrChannel.guildId === config.guildId
+    ? persisted.guildPrChannel
+    : null;
 
   return redactIfRemote({
     enabled: true,
@@ -520,6 +534,9 @@ export function collectDiscord(
     archiveCategoryId: config.archiveCategoryId,
     askChannelId: persistedAsk?.channelId ?? config.askChannelId,
     askChannelName: persistedAsk?.channelName ?? null,
+    prChannelId: config.prAlertsEnabled ? (persistedPr?.channelId ?? config.prChannelId) : null,
+    prChannelName: config.prAlertsEnabled ? (persistedPr?.channelName ?? null) : null,
+    prAlertsEnabled: config.prAlertsEnabled,
     cleanupMode: config.channelCleanup,
     mappedSessions,
     mappedSubagents: [],
