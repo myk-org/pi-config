@@ -401,24 +401,45 @@ describe("browser voice upload validation", () => {
 });
 
 describe("voice session token store", () => {
-  it("issues verifiable token only for loopback clients", () => {
-    const store = createVoiceSessionTokenStore();
-    const wsLocal = {};
-    const wsRemote = {};
-    assert.equal(store.issue(wsRemote, "192.168.1.50"), null);
-    const token = store.issue(wsLocal, "::ffff:127.0.0.1");
+  it("restricts token store to loopback clients when bound loopback", () => {
+    const store = createVoiceSessionTokenStore({ getBind: () => "127.0.0.1" });
+    assert.equal(store.issue({}, "192.168.1.50"), null);
+    const token = store.issue({}, "::ffff:127.0.0.1");
     assert.ok(token && token.length === 64);
     assert.equal(store.verify(token, "127.0.0.1"), true);
     assert.equal(store.verify(token, "192.168.1.50"), false);
   });
 
+  it("issues verifiable IP-bound tokens for non-loopback LAN clients when bound 0.0.0.0", () => {
+    const store = createVoiceSessionTokenStore({ getBind: () => "0.0.0.0" });
+    const wsLan = {};
+    const token = store.issue(wsLan, "::ffff:192.168.1.50");
+    assert.ok(token && token.length === 64);
+    assert.equal(store.verify(token, "192.168.1.50"), true);
+    assert.equal(store.verify(token, "192.168.1.99"), false);
+    assert.equal(store.verify(token, "127.0.0.1"), false);
+  });
+
+  it("issues verifiable IP-bound tokens when bound to a concrete LAN IP", () => {
+    const store = createVoiceSessionTokenStore({ getBind: () => "192.168.1.10" });
+    const token = store.issue({}, "192.168.1.50");
+    assert.ok(token && token.length === 64);
+    assert.equal(store.verify(token, "192.168.1.50"), true);
+    assert.equal(store.verify(token, "192.168.1.99"), false);
+  });
+
+  it("rejects token issuance when remote address is missing", () => {
+    const store = createVoiceSessionTokenStore({ getBind: () => "0.0.0.0" });
+    assert.equal(store.issue({}, undefined), null);
+  });
+
   it("revokes session token when WebSocket disconnects", () => {
-    const store = createVoiceSessionTokenStore();
+    const store = createVoiceSessionTokenStore({ getBind: () => "0.0.0.0" });
     const ws = {};
-    const token = store.issue(ws, "127.0.0.1");
-    assert.equal(store.verify(token ?? undefined, "127.0.0.1"), true);
+    const token = store.issue(ws, "192.168.1.50");
+    assert.equal(store.verify(token ?? undefined, "192.168.1.50"), true);
     store.revoke(ws);
-    assert.equal(store.verify(token ?? undefined, "127.0.0.1"), false);
+    assert.equal(store.verify(token ?? undefined, "192.168.1.50"), false);
   });
 });
 
@@ -429,19 +450,138 @@ describe("POST /api/voice/transcribe route", () => {
     assert.equal(handled, false);
   });
 
-  it("rejects non-loopback clients even when daemon bind is 0.0.0.0", async () => {
+  it("rejects non-loopback clients when daemon bind is loopback", async () => {
     const router = createVoiceTranscribeRouter({
       getPort: () => 19190,
-      getBind: () => "0.0.0.0",
+      getBind: () => "127.0.0.1",
       verifyToken: allowAllTokens,
     });
     const { response } = await invokeVoiceRoute(router, {
       remoteAddress: "192.168.1.44",
+      host: "127.0.0.1:19190",
+      contentType: "audio/webm",
+      chunks: [Buffer.from("abc")],
+    });
+    assert.equal(response.statusCode, 403);
+    assert.equal(response.json().ok, false);
+  });
+
+  it("rejects non-loopback Host header when daemon bind is loopback", async () => {
+    const router = createVoiceTranscribeRouter({
+      getPort: () => 19190,
+      getBind: () => "127.0.0.1",
+      verifyToken: allowAllTokens,
+    });
+    const { response } = await invokeVoiceRoute(router, {
+      remoteAddress: "127.0.0.1",
       host: "192.168.1.10:19190",
       contentType: "audio/webm",
       chunks: [Buffer.from("abc")],
     });
     assert.equal(response.statusCode, 403);
+  });
+
+  it("rejects non-loopback Origin header when daemon bind is loopback", async () => {
+    const router = createVoiceTranscribeRouter({
+      getPort: () => 19190,
+      getBind: () => "127.0.0.1",
+      verifyToken: allowAllTokens,
+    });
+    const { response } = await invokeVoiceRoute(router, {
+      remoteAddress: "127.0.0.1",
+      host: "127.0.0.1:19190",
+      origin: "https://192.168.1.10:19190",
+      contentType: "audio/webm",
+      chunks: [Buffer.from("abc")],
+    });
+    assert.equal(response.statusCode, 403);
+  });
+
+  it("transcribes audio for LAN clients on bind 0.0.0.0 with matching credentials", async () => {
+    const store = createVoiceSessionTokenStore({ getBind: () => "0.0.0.0" });
+    const lanWs = {};
+    const lanToken = store.issue(lanWs, "192.168.1.50")!;
+    const router = createVoiceTranscribeRouter({
+      getPort: () => 19190,
+      getBind: () => "0.0.0.0",
+      verifyToken: (token, remote) => store.verify(token, remote),
+      resolveConfig: () =>
+        resolveVoiceSttConfig({
+          DISCORD_VOICE_STT_PROVIDER: "openai",
+          DISCORD_VOICE_STT_API_KEY: "test-key", // pragma: allowlist secret
+        }),
+      fetchImpl: async () =>
+        new Response(JSON.stringify({ text: "hello from lan" }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        }),
+    });
+    const { response } = await invokeVoiceRoute(router, {
+      remoteAddress: "192.168.1.50",
+      host: "192.168.1.10:19190",
+      origin: "https://192.168.1.10:19190",
+      token: lanToken,
+      contentType: "audio/webm;codecs=opus",
+      durationSec: "3",
+      chunks: [Buffer.from("webm-lan-bytes")],
+    });
+    assert.equal(response.statusCode, 200);
+    assert.deepEqual(response.json(), { ok: true, transcript: "hello from lan" });
+  });
+
+  it("transcribes audio for LAN clients on concrete LAN IP bind", async () => {
+    const store = createVoiceSessionTokenStore({ getBind: () => "192.168.1.10" });
+    const lanToken = store.issue({}, "192.168.1.50")!;
+    const router = createVoiceTranscribeRouter({
+      getPort: () => 19190,
+      getBind: () => "192.168.1.10",
+      verifyToken: (token, remote) => store.verify(token, remote),
+      resolveConfig: () =>
+        resolveVoiceSttConfig({
+          DISCORD_VOICE_STT_PROVIDER: "openai",
+          DISCORD_VOICE_STT_API_KEY: "test-key", // pragma: allowlist secret
+        }),
+      fetchImpl: async () =>
+        new Response(JSON.stringify({ text: "hello from concrete lan" }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        }),
+    });
+    const { response } = await invokeVoiceRoute(router, {
+      remoteAddress: "192.168.1.50",
+      host: "192.168.1.10:19190",
+      origin: "https://192.168.1.10:19190",
+      token: lanToken,
+      contentType: "audio/mp4",
+      durationSec: "2",
+      chunks: [Buffer.from("mp4-lan-bytes")],
+    });
+    assert.equal(response.statusCode, 200);
+    assert.deepEqual(response.json(), { ok: true, transcript: "hello from concrete lan" });
+  });
+
+  it("rejects cross-IP session token on LAN bind with HTTP 401", async () => {
+    const store = createVoiceSessionTokenStore({ getBind: () => "0.0.0.0" });
+    const lanToken = store.issue({}, "192.168.1.50")!;
+    const router = createVoiceTranscribeRouter({
+      getPort: () => 19190,
+      getBind: () => "0.0.0.0",
+      verifyToken: (token, remote) => store.verify(token, remote),
+      resolveConfig: () =>
+        resolveVoiceSttConfig({
+          DISCORD_VOICE_STT_PROVIDER: "openai",
+          DISCORD_VOICE_STT_API_KEY: "test-key", // pragma: allowlist secret
+        }),
+    });
+    const { response } = await invokeVoiceRoute(router, {
+      remoteAddress: "192.168.1.99",
+      host: "192.168.1.10:19190",
+      origin: "https://192.168.1.10:19190",
+      token: lanToken,
+      contentType: "audio/webm",
+      chunks: [Buffer.from("abc")],
+    });
+    assert.equal(response.statusCode, 401);
     assert.equal(response.json().ok, false);
   });
 
@@ -459,15 +599,32 @@ describe("POST /api/voice/transcribe route", () => {
     assert.equal(response.statusCode, 403);
   });
 
-  it("rejects non-loopback Origin headers", async () => {
+  it("rejects cross-origin Origin headers on LAN bind with HTTP 403", async () => {
     const router = createVoiceTranscribeRouter({
       getPort: () => 19190,
       getBind: () => "0.0.0.0",
       verifyToken: allowAllTokens,
     });
     const { response } = await invokeVoiceRoute(router, {
-      host: "127.0.0.1:19190",
+      remoteAddress: "192.168.1.50",
+      host: "192.168.1.10:19190",
       origin: "https://attacker.example",
+      contentType: "audio/webm",
+      chunks: [Buffer.from("abc")],
+    });
+    assert.equal(response.statusCode, 403);
+  });
+
+  it("rejects spoofed remote loopback Origin on LAN bind with HTTP 403", async () => {
+    const router = createVoiceTranscribeRouter({
+      getPort: () => 19190,
+      getBind: () => "0.0.0.0",
+      verifyToken: allowAllTokens,
+    });
+    const { response } = await invokeVoiceRoute(router, {
+      remoteAddress: "192.168.1.50",
+      host: "192.168.1.10:19190",
+      origin: "http://localhost:19190",
       contentType: "audio/webm",
       chunks: [Buffer.from("abc")],
     });
@@ -503,6 +660,25 @@ describe("POST /api/voice/transcribe route", () => {
     });
     const { response } = await invokeVoiceRoute(router, {
       token: null,
+      contentType: "audio/webm",
+      chunks: [Buffer.from("abc")],
+    });
+    assert.equal(response.statusCode, 401);
+    assert.equal(response.json().ok, false);
+  });
+
+  it("rejects wrong session token with HTTP 401", async () => {
+    const router = createVoiceTranscribeRouter({
+      getPort: () => 19190,
+      verifyToken: allowAllTokens,
+      resolveConfig: () =>
+        resolveVoiceSttConfig({
+          DISCORD_VOICE_STT_PROVIDER: "openai",
+          DISCORD_VOICE_STT_API_KEY: "test-key", // pragma: allowlist secret
+        }),
+    });
+    const { response } = await invokeVoiceRoute(router, {
+      token: "b".repeat(64),
       contentType: "audio/webm",
       chunks: [Buffer.from("abc")],
     });
@@ -719,10 +895,11 @@ describe("POST /api/voice/transcribe route", () => {
     assert.ok(!response.bodyText.includes(secretKey));
   });
 
-  it("redacts upstream error details on HTTP 502", async () => {
+  it("redacts upstream error details on HTTP 502 over LAN", async () => {
     const secretKey = "openai-secret-never-return"; // pragma: allowlist secret
     const router = createVoiceTranscribeRouter({
       getPort: () => 19190,
+      getBind: () => "0.0.0.0",
       verifyToken: allowAllTokens,
       resolveConfig: () =>
         resolveVoiceSttConfig({
@@ -734,6 +911,9 @@ describe("POST /api/voice/transcribe route", () => {
     });
 
     const { response } = await invokeVoiceRoute(router, {
+      remoteAddress: "192.168.1.50",
+      host: "192.168.1.10:19190",
+      origin: "https://192.168.1.10:19190",
       contentType: "audio/ogg;codecs=opus",
       chunks: [Buffer.from("ogg-bytes")],
     });

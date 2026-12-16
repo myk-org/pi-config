@@ -227,7 +227,7 @@ export function App() {
     });
   }, [sidebarWidth, sidebarCollapsed, session, activePanel]);
 
-  // Receive loopback-authenticated voice capability & ephemeral session token over /ws/browser.
+  // Receive voice capability & ephemeral session token over /ws/browser.
   useEffect(() => {
     return onMessage((msg) => {
       if (msg?.type === "voice_capabilities") {

@@ -530,7 +530,9 @@ function handleBrowserMessage(ws: any, parsed: any): void {
   });
 }
 
-const voiceTokenStore = createVoiceSessionTokenStore();
+const voiceTokenStore = createVoiceSessionTokenStore({
+  getBind: () => listenAddress,
+});
 
 const pidashApiRouter = createPidashApiRouter({
   getPort: () => port,

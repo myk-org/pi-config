@@ -6,14 +6,15 @@
  * `${VAR}` expansion (`loadMergedDiscordEnv`) with ZERO ambient OS key fallback.
  *
  * Security invariants:
- * - Strictly loopback-only (`isLoopbackBindAddress(remoteAddress)`) regardless of
- *   `pidash_bind`, matching PiDash's localhost boundary for browser mutations and
- *   supervised peer access (PiDash has no browser login on LAN binds).
- * - Requires an ephemeral per-WebSocket session token (`X-Pidash-Voice-Token`)
- *   issued over `/ws/browser` and verified with `crypto.timingSafeEqual` against
- *   the caller's active WebSocket session + remote address.
- * - Anti-DNS-rebinding loopback `Host`, loopback `Origin`, non-`cross-site`
- *   `Sec-Fetch-Site`, and strict `POST`-only (`405` on all other methods).
+ * - Honors PiDash's configured `pidash_bind` (`deps.getBind?.()`, default `127.0.0.1`):
+ *   restricted to loopback clients when bound loopback; when bound non-loopback
+ *   (`0.0.0.0`, `::`, or concrete LAN IP), allows clients on that bind while
+ *   enforcing anti-DNS-rebinding `Host`, same-origin `Origin`, and non-`cross-site`
+ *   `Sec-Fetch-Site` guards matching PiDash WS/HTTP endpoints.
+ * - Requires an ephemeral 32-byte per-WebSocket session token (`X-Pidash-Voice-Token`)
+ *   issued over `/ws/browser`, revoked on WebSocket close/error, and verified with
+ *   `crypto.timingSafeEqual` bound to the WebSocket connection's normalized remote IP.
+ * - Strict `POST`-only (`405` on all other methods).
  * - Strict MIME allowlist (`audio/webm`, `audio/ogg`, `audio/mp4`), required
  *   `X-Voice-Duration-Sec` header + server-side container duration inspection,
  *   bounded upload timeout (`408`), incremental streaming byte cap (`413` + close),
@@ -27,10 +28,12 @@ import type { IncomingMessage, ServerResponse } from "node:http";
 import * as os from "node:os";
 import {
   DEFAULT_BIND_ADDRESS,
+  isAllowedDaemonOrigin,
   isLoopbackBindAddress,
   isLoopbackOrigin,
   isValidDaemonHostHeader,
   normalizeIpAddress,
+  parseBindAddress,
 } from "../shared/lan-host.ts";
 import { MAX_AUDIO_BYTES } from "../shared/chat/chat-attachments.ts";
 import { createLogger } from "../shared/logger.ts";
@@ -65,19 +68,31 @@ const TOKEN_HEX_RE = /^[0-9a-f]{64}$/;
 
 /**
  * Per-browser-WebSocket ephemeral token registry for `POST /api/voice/transcribe`.
- * Only issues tokens to loopback browser connections and revokes them on disconnect.
+ * Honors `pidash_bind` (`opts.getBind?.()`, default loopback): rejects non-loopback
+ * clients when bound loopback; on non-loopback binds, issues a 32-byte random token
+ * bound to the WebSocket connection's normalized remote IP and revokes it on disconnect.
  */
-export function createVoiceSessionTokenStore(): VoiceSessionTokenStore {
+export function createVoiceSessionTokenStore(
+  opts: { getBind?: () => string } = {},
+): VoiceSessionTokenStore {
   const entries = new Map<object, { token: Buffer; tokenHex: string; remoteIp: string }>();
+  const isAllowedRemote = (remoteAddress: string | undefined | null): boolean => {
+    const listenAddress = parseBindAddress(opts.getBind?.()) ?? DEFAULT_BIND_ADDRESS;
+    if (isLoopbackBindAddress(listenAddress)) {
+      return isLoopbackBindAddress(remoteAddress);
+    }
+    return normalizeIpAddress(remoteAddress).length > 0;
+  };
 
   return {
     issue(ws, remoteAddress) {
-      if (!isLoopbackBindAddress(remoteAddress)) return null;
+      if (!isAllowedRemote(remoteAddress)) return null;
+      const remoteIp = normalizeIpAddress(remoteAddress);
+      if (!remoteIp) return null;
       const existing = entries.get(ws);
       if (existing) return existing.tokenHex;
       const token = crypto.randomBytes(32);
       const tokenHex = token.toString("hex");
-      const remoteIp = normalizeIpAddress(remoteAddress);
       entries.set(ws, { token, tokenHex, remoteIp });
       return tokenHex;
     },
@@ -89,8 +104,9 @@ export function createVoiceSessionTokenStore(): VoiceSessionTokenStore {
     },
     verify(rawToken, remoteAddress) {
       if (typeof rawToken !== "string" || !TOKEN_HEX_RE.test(rawToken)) return false;
-      if (!isLoopbackBindAddress(remoteAddress)) return false;
+      if (!isAllowedRemote(remoteAddress)) return false;
       const callerIp = normalizeIpAddress(remoteAddress);
+      if (!callerIp) return false;
       const provided = Buffer.from(rawToken, "hex");
       for (const entry of entries.values()) {
         if (entry.remoteIp !== callerIp) continue;
@@ -241,30 +257,56 @@ export function createVoiceTranscribeRouter(deps: VoiceTranscribeRouteDeps) {
   ): boolean {
     if (url.pathname !== VOICE_TRANSCRIBE_ROUTE) return false;
 
+    const listenAddress = parseBindAddress(deps.getBind?.()) ?? DEFAULT_BIND_ADDRESS;
+    const loopbackOnly = isLoopbackBindAddress(listenAddress);
     const remoteAddress = req.socket?.remoteAddress;
-    if (!isLoopbackBindAddress(remoteAddress)) {
+    const remoteIsLoopback = isLoopbackBindAddress(remoteAddress);
+
+    if (loopbackOnly && !remoteIsLoopback) {
       log.warn("rejected non-loopback voice transcribe request", {
         remoteAddress: remoteAddress ?? "unknown",
       });
-      sendJson(res, 403, { ok: false, error: "Forbidden: voice transcription is restricted to localhost clients" });
+      sendJson(res, 403, { ok: false, error: "Forbidden: endpoint is restricted to loopback clients" });
       return true;
     }
 
     const hostHeader = req.headers.host;
-    if (hostHeader !== undefined && !isValidDaemonHostHeader(hostHeader, DEFAULT_BIND_ADDRESS)) {
+    if (hostHeader !== undefined && !isValidDaemonHostHeader(hostHeader, listenAddress)) {
       log.warn("rejected invalid Host header on voice transcribe request", {
         host: hostHeader,
+        listenAddress,
       });
-      sendJson(res, 403, { ok: false, error: "Forbidden: non-loopback Host header rejected" });
+      sendJson(res, 403, {
+        ok: false,
+        error: loopbackOnly
+          ? "Forbidden: non-loopback Host header rejected"
+          : "Forbidden: invalid Host header rejected",
+      });
       return true;
     }
 
     const originHeader = req.headers.origin;
-    if (typeof originHeader === "string" && originHeader.length > 0 && !isLoopbackOrigin(originHeader)) {
-      log.warn("rejected non-loopback Origin header on voice transcribe request", {
+    const isRemoteLoopbackOrigin =
+      typeof originHeader === "string" &&
+      originHeader.length > 0 &&
+      !remoteIsLoopback &&
+      isLoopbackOrigin(originHeader);
+    if (
+      typeof originHeader === "string" &&
+      originHeader.length > 0 &&
+      (isRemoteLoopbackOrigin || !isAllowedDaemonOrigin(originHeader, hostHeader, listenAddress))
+    ) {
+      log.warn("rejected invalid Origin header on voice transcribe request", {
         origin: originHeader,
+        host: hostHeader ?? "missing",
+        listenAddress,
       });
-      sendJson(res, 403, { ok: false, error: "Forbidden: non-loopback Origin header rejected" });
+      sendJson(res, 403, {
+        ok: false,
+        error: loopbackOnly
+          ? "Forbidden: non-loopback Origin header rejected"
+          : "Forbidden: cross-origin Origin header rejected",
+      });
       return true;
     }
 
@@ -279,7 +321,10 @@ export function createVoiceTranscribeRouter(deps: VoiceTranscribeRouteDeps) {
     }
 
     const allowedOrigin =
-      typeof originHeader === "string" && originHeader.length > 0 && isLoopbackOrigin(originHeader)
+      typeof originHeader === "string" &&
+      originHeader.length > 0 &&
+      !isRemoteLoopbackOrigin &&
+      isAllowedDaemonOrigin(originHeader, hostHeader, listenAddress)
         ? originHeader
         : `http://127.0.0.1:${deps.getPort()}`;
     res.setHeader("Access-Control-Allow-Origin", allowedOrigin);
@@ -305,6 +350,7 @@ export function createVoiceTranscribeRouter(deps: VoiceTranscribeRouteDeps) {
       return true;
     }
 
+    const remoteCaller = !remoteIsLoopback;
     const env = deps.env ?? process.env;
     const home = deps.homeDir ?? env.HOME ?? os.homedir();
     const config = deps.resolveConfig
@@ -318,10 +364,11 @@ export function createVoiceTranscribeRouter(deps: VoiceTranscribeRouteDeps) {
           code: config.configError ? "invalid-config" : "unconfigured",
           error: config.configError ?? "",
         },
-        { remoteCaller: false },
+        { remoteCaller },
       );
       log.debug("voice transcribe rejected: STT unconfigured or invalid", {
         hasConfigError: Boolean(config.configError),
+        remoteCaller,
       });
       sendJson(res, mapped.status, { ok: false, error: mapped.error });
       return true;
@@ -444,10 +491,11 @@ export function createVoiceTranscribeRouter(deps: VoiceTranscribeRouteDeps) {
         );
 
         if (!result.ok) {
-          const sanitized = sanitizeVoiceSttError(result, { remoteCaller: false });
+          const sanitized = sanitizeVoiceSttError(result, { remoteCaller });
           log.warn("voice transcription failed", {
             code: result.code,
             status: sanitized.status,
+            remoteCaller,
           });
           sendJson(res, sanitized.status, { ok: false, error: sanitized.error });
           return;
