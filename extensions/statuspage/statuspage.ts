@@ -27,6 +27,9 @@ import { hasInteractiveTui, isHeadlessChildSession, isLiveExtensionCtx } from ".
 import {
   DEFAULT_BIND_ADDRESS,
   formatHostForUrl,
+  isLoopbackBindAddress,
+  isWildcardBindAddress,
+  normalizeIpAddress,
   parseBindAddress,
   resolveLocalProbeHost,
 } from "../shared/lan-host.js";
@@ -48,6 +51,8 @@ export const DEFAULT_STATUSPAGE_PORT = 47145;
 const HEALTH_PROBE_TIMEOUT_MS = 1000;
 const REGISTER_TIMEOUT_MS = 3000;
 const STARTUP_WAIT_SECONDS = 15;
+const DEFAULT_WATCH_DEBOUNCE_MS = 250;
+const DEFAULT_LIVENESS_POLL_MS = 30_000;
 
 export interface StatuspageLockInfo {
   pid: number;
@@ -96,12 +101,24 @@ export interface StatuspageRegisterOptions {
     refreshIntervalMinutes?: number | null,
   ) => void;
   stopPidFn?: (pid: number) => boolean;
-  registerRepoFn?: (port: number, repoRoot: string, label: string) => Promise<{ ok: boolean; slug?: string; url?: string }>;
+  registerRepoFn?: (
+    port: number,
+    repoRoot: string,
+    label: string,
+    host?: string,
+  ) => Promise<{ ok: boolean; slug?: string; url?: string }>;
   waitReadyFn?: (port: number, maxWaitSeconds: number) => Promise<boolean>;
   resolveRepoRootFn?: (cwd: string) => string | null;
   tempRoots?: readonly string[];
   sleepFn?: (ms: number) => Promise<void>;
   settingsDebounceMs?: number;
+  watchDebounceMs?: number;
+  livenessPollMs?: number;
+  watchDirFn?: (
+    dir: string,
+    options: { persistent: boolean },
+    listener: (eventType: string, filename: string | Buffer | null) => void,
+  ) => fs.FSWatcher;
 }
 
 /** Resolve path to `~/.pi/statuspage-server.lock`. */
@@ -469,12 +486,22 @@ export function registerStatuspage(pi: ExtensionAPI, opts: StatuspageRegisterOpt
       : probeStatuspageHealth(p, hostOverride ?? resolveProbeHost(lastCtx));
   const spawnServer = opts.spawnServerFn ?? defaultSpawnServer;
   const stopPid = opts.stopPidFn ?? defaultStopPid;
-  const registerRepo =
-    opts.registerRepoFn ??
-    ((port: number, repoRoot: string, label: string) =>
-      registerRepoWithStatuspage(port, repoRoot, label, resolveProbeHost(lastCtx)));
+  const registerRepo = (port: number, repoRoot: string, label: string, hostOverride?: string) =>
+    opts.registerRepoFn
+      ? opts.registerRepoFn(port, repoRoot, label, hostOverride)
+      : registerRepoWithStatuspage(port, repoRoot, label, hostOverride ?? resolveProbeHost(lastCtx));
   const resolveRoot = opts.resolveRepoRootFn ?? findGitRepoRoot;
   const sleep = opts.sleepFn ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)));
+  const watchDir =
+    opts.watchDirFn ??
+    ((
+      dir: string,
+      options: { persistent: boolean },
+      listener: (eventType: string, filename: string | Buffer | null) => void,
+    ) => fs.watch(dir, options, listener));
+  const watchDebounceMs = Math.max(0, opts.watchDebounceMs ?? DEFAULT_WATCH_DEBOUNCE_MS);
+  const livenessPollMs =
+    opts.livenessPollMs !== undefined ? Math.max(0, opts.livenessPollMs) : DEFAULT_LIVENESS_POLL_MS;
   const waitReady =
     opts.waitReadyFn ??
     ((port: number, maxWaitSeconds: number) =>
@@ -482,14 +509,50 @@ export function registerStatuspage(pi: ExtensionAPI, opts: StatuspageRegisterOpt
 
   let shutDown = false;
   let sessionGen = 0;
+  let stateEpoch = 0;
   let activePort: number | null = null;
   let activeBind: string | null = null;
   let activeSlug: string | null = null;
+  let activeCwd: string | null = null;
+  let activePid: number | null = null;
+  let activeRegFailed = false;
   let lastCtx: any = null;
+  let lockWatcher: fs.FSWatcher | null = null;
+  let watchDebounceTimer: ReturnType<typeof setTimeout> | null = null;
+  let livenessTimer: ReturnType<typeof setInterval> | null = null;
+  let externalSyncInFlight = false;
+  let externalSyncPending = false;
+
+  function isTrustedLocalBind(bind: string | undefined | null, configuredBind: string): boolean {
+    const parsed = parseBindAddress(bind);
+    if (!parsed) return false;
+    if (isLoopbackBindAddress(parsed) || isWildcardBindAddress(parsed)) return true;
+    const normalized = normalizeIpAddress(parsed);
+    if (normalized === normalizeIpAddress(configuredBind)) return true;
+    const ifaces = os.networkInterfaces();
+    for (const entries of Object.values(ifaces)) {
+      for (const entry of entries ?? []) {
+        if (normalizeIpAddress(entry.address) === normalized) return true;
+      }
+    }
+    return false;
+  }
+
+  function resolveDetectedBind(
+    running: { health: StatuspageHealth; lock: StatuspageLockInfo | null },
+    ctx: any,
+  ): string {
+    const configuredBind = resolveConfiguredBind(ctx);
+    const healthBind = parseBindAddress(running.health.bind);
+    if (healthBind && isTrustedLocalBind(healthBind, configuredBind)) return healthBind;
+    const lockBind = parseBindAddress(running.lock?.bind);
+    if (lockBind && isTrustedLocalBind(lockBind, configuredBind)) return lockBind;
+    return configuredBind;
+  }
 
   function emitInfo(): void {
     try {
-      const urlHost = resolveProbeHost(lastCtx);
+      const urlHost = activeBind ? resolveLocalProbeHost(activeBind) : resolveProbeHost(lastCtx);
       const payload: StatuspageInfoEvent | null = activePort
         ? { port: activePort, url: buildStatuspageRepoUrl(activePort, activeSlug, urlHost), slug: activeSlug }
         : null;
@@ -503,18 +566,18 @@ export function registerStatuspage(pi: ExtensionAPI, opts: StatuspageRegisterOpt
     if (!ctx?.hasUI || !isLiveExtensionCtx(ctx)) return;
     if (activePort) {
       const portSnapshot = activePort;
+      const bindSnapshot = activeBind ?? resolveConfiguredBind(ctx);
       const slugSnapshot = activeSlug;
-      const url = buildStatuspageRepoUrl(portSnapshot, slugSnapshot, resolveProbeHost(ctx));
+      const url = buildStatuspageRepoUrl(portSnapshot, slugSnapshot, resolveLocalProbeHost(bindSnapshot));
       const label = hyperlink("status", url);
       setSlot("statuspage", ctx.ui.theme.fg("accent", label), ctx);
       setSlotTooltip("statuspage", (theme, termRows, termCols) => {
-        const bind = resolveConfiguredBind(ctx);
         const urlPath = slugSnapshot ? `/?repo=${encodeURIComponent(slugSnapshot)}` : "";
         return buildDaemonQrTooltip({
           service: "status",
           settingKey: "statuspage_bind",
           port: portSnapshot,
-          bind,
+          bind: bindSnapshot,
           path: urlPath,
           termRows,
           termCols,
@@ -527,25 +590,35 @@ export function registerStatuspage(pi: ExtensionAPI, opts: StatuspageRegisterOpt
     }
   }
 
-  async function detectRunning(): Promise<{ health: StatuspageHealth; lock: StatuspageLockInfo | null } | null> {
-    const lock = readStatuspageLockfile(lockfilePath);
-    if (lock) {
-      // Probe the lockfile's recorded bind first so rebinding (e.g. 127.0.0.1 -> LAN IP) still finds the old server.
-      const lockHost = lock.bind ? resolveLocalProbeHost(lock.bind) : resolveProbeHost(lastCtx);
-      const health = await probeHealth(lock.port, lockHost);
-      if (health?.ok) return { health, lock };
-    }
+  async function detectRunning(): Promise<{
+    health: StatuspageHealth;
+    lock: StatuspageLockInfo | null;
+    probeHost: string;
+  } | null> {
     const configuredPort = resolveConfiguredPort(lastCtx);
-    const configuredHost = resolveProbeHost(lastCtx);
-    if (!lock || lock.port !== configuredPort || (lock.bind && resolveLocalProbeHost(lock.bind) !== configuredHost)) {
+    const configuredBind = resolveConfiguredBind(lastCtx);
+    const configuredHost = resolveLocalProbeHost(configuredBind);
+    const lock = readStatuspageLockfile(lockfilePath);
+    const trustedLockBind =
+      lock?.bind && isTrustedLocalBind(lock.bind, configuredBind) ? lock.bind : undefined;
+    const lockHost = trustedLockBind ? resolveLocalProbeHost(trustedLockBind) : configuredHost;
+    if (lock) {
+      // Probe the lockfile's recorded bind first when it is a trusted local address so
+      // rebinding (e.g. 127.0.0.1 -> LAN IP) still finds the old server without probing remote IPs.
+      const health = await probeHealth(lock.port, lockHost);
+      if (health?.ok) return { health, lock, probeHost: lockHost };
+    }
+    if (!lock || lock.port !== configuredPort || lockHost !== configuredHost) {
       const health = await probeHealth(configuredPort, configuredHost);
-      if (health?.ok) return { health, lock: lock && lock.port === configuredPort ? lock : null };
+      if (health?.ok) {
+        return { health, lock: lock && lock.port === configuredPort ? lock : null, probeHost: configuredHost };
+      }
     }
     if (activePort) {
       const prevHost = activeBind ? resolveLocalProbeHost(activeBind) : configuredHost;
       if (activePort !== configuredPort || prevHost !== configuredHost) {
         const health = await probeHealth(activePort, prevHost);
-        if (health?.ok) return { health, lock: null };
+        if (health?.ok) return { health, lock: null, probeHost: prevHost };
       }
     }
     return null;
@@ -571,11 +644,12 @@ export function registerStatuspage(pi: ExtensionAPI, opts: StatuspageRegisterOpt
   async function ensureRegistered(
     port: number,
     cwd: string,
+    probeHost?: string,
   ): Promise<{ attempted: boolean; ok: boolean; slug: string | null }> {
     const root = resolveEligibleRepoRoot(cwd);
     if (!root) return { attempted: false, ok: true, slug: null };
     const label = path.basename(root);
-    const res = await registerRepo(port, root, label);
+    const res = await registerRepo(port, root, label, probeHost ?? resolveProbeHost(lastCtx));
     if (res.ok && res.slug) {
       return { attempted: true, ok: true, slug: res.slug };
     }
@@ -584,9 +658,13 @@ export function registerStatuspage(pi: ExtensionAPI, opts: StatuspageRegisterOpt
   }
 
   function clearActiveState(ctx: any): void {
+    stateEpoch++;
     activePort = null;
     activeBind = null;
     activeSlug = null;
+    activeCwd = null;
+    activePid = null;
+    activeRegFailed = false;
     updateTuiSlot(ctx);
     emitInfo();
   }
@@ -597,15 +675,21 @@ export function registerStatuspage(pi: ExtensionAPI, opts: StatuspageRegisterOpt
     expectedGen?: number,
   ): Promise<DaemonActionResult> {
     const cwd = ctx?.cwd || process.cwd();
+    stateEpoch++;
     const isStale = () => shutDown || (expectedGen !== undefined && expectedGen !== sessionGen);
     const existing = await detectRunning();
     if (isStale()) return { ok: false, running: false, port: null, text: "statuspage start superseded." };
     if (existing) {
-      const reg = await ensureRegistered(existing.health.port, cwd);
+      const detectedBind = resolveDetectedBind(existing, ctx);
+      const reg = await ensureRegistered(existing.health.port, cwd, existing.probeHost);
       if (isStale()) return { ok: false, running: false, port: null, text: "statuspage start superseded." };
+      stateEpoch++;
       activePort = existing.health.port;
-      activeBind = existing.health.bind ?? existing.lock?.bind ?? resolveConfiguredBind(ctx);
+      activeBind = detectedBind;
       activeSlug = reg.ok ? reg.slug : null;
+      activeCwd = cwd;
+      activePid = existing.health.pid ?? existing.lock?.pid ?? null;
+      activeRegFailed = reg.attempted && !reg.ok;
       updateTuiSlot(ctx);
       emitInfo();
       const url = buildStatuspageRepoUrl(activePort, activeSlug, resolveLocalProbeHost(activeBind));
@@ -634,11 +718,15 @@ export function registerStatuspage(pi: ExtensionAPI, opts: StatuspageRegisterOpt
       };
     }
 
-    const reg = await ensureRegistered(configuredPort, cwd);
+    const reg = await ensureRegistered(configuredPort, cwd, resolveLocalProbeHost(configuredBind));
     if (isStale()) return { ok: false, running: false, port: null, text: "statuspage start superseded." };
+    stateEpoch++;
     activePort = configuredPort;
     activeBind = configuredBind;
     activeSlug = reg.ok ? reg.slug : null;
+    activeCwd = cwd;
+    activePid = readStatuspageLockfile(lockfilePath)?.pid ?? null;
+    activeRegFailed = reg.attempted && !reg.ok;
     updateTuiSlot(ctx);
     emitInfo();
     const url = buildStatuspageRepoUrl(activePort, activeSlug, resolveProbeHost(ctx));
@@ -647,6 +735,7 @@ export function registerStatuspage(pi: ExtensionAPI, opts: StatuspageRegisterOpt
   }
 
   async function stopDaemon(ctx: any): Promise<DaemonActionResult> {
+    stateEpoch++;
     const running = await detectRunning();
     let stopped = false;
     if (running) {
@@ -679,20 +768,21 @@ export function registerStatuspage(pi: ExtensionAPI, opts: StatuspageRegisterOpt
     const cwd = ctx?.cwd || process.cwd();
     const running = await detectRunning();
     if (!running) {
-      activePort = null;
-      activeSlug = null;
-      updateTuiSlot(ctx);
-      emitInfo();
+      clearActiveState(ctx);
       return { ok: true, running: false, port: null, text: "statuspage: stopped (run /statuspage start to launch)" };
     }
+    stateEpoch++;
     activePort = running.health.port;
+    activeBind = resolveDetectedBind(running, ctx);
+    activeCwd = cwd;
+    activePid = running.health.pid ?? running.lock?.pid ?? null;
     if (!activeSlug) {
       const root = resolveEligibleRepoRoot(cwd);
       activeSlug = root ? slugifyRepoLabel(path.basename(root)) : null;
     }
     updateTuiSlot(ctx);
     emitInfo();
-    const url = buildStatuspageRepoUrl(activePort, activeSlug);
+    const url = buildStatuspageRepoUrl(activePort, activeSlug, resolveLocalProbeHost(activeBind));
     return {
       ok: true,
       running: true,
@@ -752,6 +842,178 @@ export function registerStatuspage(pi: ExtensionAPI, opts: StatuspageRegisterOpt
     emitInfo();
   });
 
+  function closeLockWatcher(): void {
+    if (lockWatcher) {
+      try {
+        lockWatcher.close();
+      } catch {
+        /* ignore */
+      }
+      lockWatcher = null;
+    }
+  }
+
+  function stopExternalSync(): void {
+    closeLockWatcher();
+    if (watchDebounceTimer) {
+      clearTimeout(watchDebounceTimer);
+      watchDebounceTimer = null;
+    }
+    if (livenessTimer) {
+      clearInterval(livenessTimer);
+      livenessTimer = null;
+    }
+    externalSyncInFlight = false;
+    externalSyncPending = false;
+  }
+
+  async function syncExternalStatus(expectedGen: number): Promise<void> {
+    if (shutDown || expectedGen !== sessionGen) return;
+    const ctx = lastCtx;
+    if (!ctx || !isLiveExtensionCtx(ctx) || !hasInteractiveTui(ctx)) {
+      stopExternalSync();
+      return;
+    }
+    if (!isStatuspageEnabled(ctx)) return;
+    if (externalSyncInFlight) {
+      externalSyncPending = true;
+      return;
+    }
+    externalSyncInFlight = true;
+    const epoch = stateEpoch;
+    try {
+      const cwd = getSpCwd(ctx);
+      const running = await detectRunning();
+      if (shutDown || expectedGen !== sessionGen || epoch !== stateEpoch) return;
+      if (!isLiveExtensionCtx(ctx) || !hasInteractiveTui(ctx) || !isStatuspageEnabled(ctx)) return;
+
+      if (running) {
+        const nextPort = running.health.port;
+        const nextBind = resolveDetectedBind(running, ctx);
+        const nextPid = running.health.pid ?? running.lock?.pid ?? null;
+        const needsSync =
+          activePort === null ||
+          activePort !== nextPort ||
+          activeBind !== nextBind ||
+          activeCwd !== cwd ||
+          activePid !== nextPid ||
+          activeRegFailed;
+        if (!needsSync) return;
+
+        const reg = await ensureRegistered(nextPort, cwd, running.probeHost);
+        if (shutDown || expectedGen !== sessionGen || epoch !== stateEpoch) return;
+        if (!isLiveExtensionCtx(ctx) || !hasInteractiveTui(ctx) || !isStatuspageEnabled(ctx)) return;
+
+        const nextSlug = reg.ok ? reg.slug : null;
+        const nextRegFailed = reg.attempted && !reg.ok;
+        const stateChanged =
+          activePort !== nextPort ||
+          activeBind !== nextBind ||
+          activeSlug !== nextSlug ||
+          activeCwd !== cwd;
+        activePort = nextPort;
+        activeBind = nextBind;
+        activeSlug = nextSlug;
+        activeCwd = cwd;
+        activePid = nextPid;
+        activeRegFailed = nextRegFailed;
+        if (stateChanged) {
+          log.info("statuspage_external_sync_updated", {
+            port: activePort,
+            bind: activeBind,
+            slug: activeSlug,
+          });
+          updateTuiSlot(ctx);
+          emitInfo();
+        }
+      } else if (activePort !== null) {
+        log.info("statuspage_external_sync_cleared", { prevPort: activePort, prevBind: activeBind });
+        clearActiveState(ctx);
+      }
+    } catch (err: any) {
+      log.warn("statuspage_external_sync_error", { error: err?.message ?? String(err) });
+    } finally {
+      if (expectedGen === sessionGen) {
+        externalSyncInFlight = false;
+        if (externalSyncPending && !shutDown) {
+          externalSyncPending = false;
+          void syncExternalStatus(expectedGen);
+        }
+      }
+    }
+  }
+
+  function scheduleExternalSync(expectedGen: number): void {
+    if (shutDown || expectedGen !== sessionGen) return;
+    if (watchDebounceMs === 0) {
+      void syncExternalStatus(expectedGen);
+      return;
+    }
+    if (watchDebounceTimer) {
+      clearTimeout(watchDebounceTimer);
+    }
+    watchDebounceTimer = setTimeout(() => {
+      watchDebounceTimer = null;
+      void syncExternalStatus(expectedGen);
+    }, watchDebounceMs);
+    watchDebounceTimer.unref?.();
+  }
+
+  function attachLockWatcher(expectedGen: number): void {
+    if (shutDown || expectedGen !== sessionGen || lockWatcher) return;
+    const lockDir = path.dirname(lockfilePath);
+    const lockBase = path.basename(lockfilePath);
+    try {
+      const watcher = watchDir(lockDir, { persistent: false }, (_eventType, filename) => {
+        if (shutDown || expectedGen !== sessionGen) return;
+        if (filename != null) {
+          const name = String(filename);
+          if (name !== "" && name !== lockBase) return;
+        }
+        scheduleExternalSync(expectedGen);
+      });
+      watcher.unref?.();
+      watcher.on("error", (err: NodeJS.ErrnoException) => {
+        log.debug("statuspage_lockfile_watch_error", {
+          dir: lockDir,
+          code: err?.code,
+          error: err?.message ?? String(err),
+        });
+        if (lockWatcher === watcher) {
+          closeLockWatcher();
+        }
+      });
+      lockWatcher = watcher;
+      log.debug("statuspage_lockfile_watch_started", { dir: lockDir, file: lockBase, debounceMs: watchDebounceMs });
+    } catch (err: any) {
+      log.debug("statuspage_lockfile_watch_unavailable", {
+        dir: lockDir,
+        code: err?.code,
+        error: err?.message ?? String(err),
+      });
+    }
+  }
+
+  function startExternalSync(ctx: any, expectedGen: number): void {
+    stopExternalSync();
+    if (shutDown || expectedGen !== sessionGen) return;
+    if (!hasInteractiveTui(ctx)) return;
+    attachLockWatcher(expectedGen);
+    if (livenessPollMs > 0) {
+      livenessTimer = setInterval(() => {
+        if (shutDown || expectedGen !== sessionGen) {
+          stopExternalSync();
+          return;
+        }
+        if (!lockWatcher && fs.existsSync(path.dirname(lockfilePath))) {
+          attachLockWatcher(expectedGen);
+        }
+        void syncExternalStatus(expectedGen);
+      }, livenessPollMs);
+      livenessTimer.unref?.();
+    }
+  }
+
   const unsubSettingsWatch = subscribeDaemonSettingsChanged(
     pi,
     new Set(["statuspage_bind", "statuspage_port", "statuspage_enable"]),
@@ -762,6 +1024,7 @@ export function registerStatuspage(pi: ExtensionAPI, opts: StatuspageRegisterOpt
       const effectiveCtx = ctx ?? { cwd, hasUI: false, mode: "tui" };
 
       if (!isStatuspageEnabled(effectiveCtx)) {
+        stopExternalSync();
         await stopDaemon(effectiveCtx);
         if (ctx?.hasUI && isLiveExtensionCtx(ctx)) {
           ctx.ui.notify("statuspage disabled and stopped.", "info");
@@ -775,6 +1038,9 @@ export function registerStatuspage(pi: ExtensionAPI, opts: StatuspageRegisterOpt
       const res = needsRestart
         ? await executeAction("restart", effectiveCtx, { notifyProgress: false })
         : await startDaemon(effectiveCtx, false);
+      if (ctx && hasInteractiveTui(ctx) && !lockWatcher && !livenessTimer) {
+        startExternalSync(ctx, sessionGen);
+      }
       if (ctx?.hasUI && isLiveExtensionCtx(ctx)) {
         const displayHost = nextBind.includes(":") ? `[${nextBind}]` : nextBind;
         ctx.ui.notify(
@@ -794,20 +1060,32 @@ export function registerStatuspage(pi: ExtensionAPI, opts: StatuspageRegisterOpt
 
   function syncSession(ctx: any, allowAutoSpawn: boolean): void {
     if (shutDown) return;
+    stopExternalSync();
     const gen = ++sessionGen;
+    stateEpoch++;
     lastCtx = ctx;
     if (!isStatuspageEnabled(ctx)) return;
-    const cwd = ctx?.cwd || process.cwd();
-    const isInteractiveTui = ctx?.mode === "tui";
+    const cwd = getSpCwd(ctx);
+    const isInteractiveTui = hasInteractiveTui(ctx);
+    if (isInteractiveTui) {
+      startExternalSync(ctx, gen);
+      externalSyncInFlight = true;
+    }
     void (async () => {
       try {
         const running = await detectRunning();
         if (shutDown || gen !== sessionGen) return;
         if (running) {
-          const reg = await ensureRegistered(running.health.port, cwd);
+          const detectedBind = resolveDetectedBind(running, ctx);
+          const reg = await ensureRegistered(running.health.port, cwd, running.probeHost);
           if (shutDown || gen !== sessionGen) return;
+          stateEpoch++;
           activePort = running.health.port;
+          activeBind = detectedBind;
           activeSlug = reg.ok ? reg.slug : null;
+          activeCwd = cwd;
+          activePid = running.health.pid ?? running.lock?.pid ?? null;
+          activeRegFailed = reg.attempted && !reg.ok;
           updateTuiSlot(ctx);
           emitInfo();
           return;
@@ -818,7 +1096,15 @@ export function registerStatuspage(pi: ExtensionAPI, opts: StatuspageRegisterOpt
           clearActiveState(ctx);
         }
       } catch (err: any) {
-        log.debug("statuspage_session_sync_error", { error: err?.message ?? String(err) });
+        log.warn("statuspage_session_sync_error", { error: err?.message ?? String(err) });
+      } finally {
+        if (gen === sessionGen && isInteractiveTui) {
+          externalSyncInFlight = false;
+          if (externalSyncPending && !shutDown) {
+            externalSyncPending = false;
+            void syncExternalStatus(gen);
+          }
+        }
       }
     })();
   }
@@ -833,6 +1119,8 @@ export function registerStatuspage(pi: ExtensionAPI, opts: StatuspageRegisterOpt
   pi.on("session_shutdown", () => {
     shutDown = true;
     sessionGen++;
+    stateEpoch++;
+    stopExternalSync();
     unsubSettingsWatch();
     clearSlotTooltip("statuspage");
     if (lastCtx) {
