@@ -76,7 +76,7 @@ Single extension that provides:
 | **Slash commands** | `/pr-review`, `/issue-review`, `/release`, `/review-local`, `/review-status`, `/forget-approvals`, `/query-db`, `/async`, `/cron`, `/tasks`, `/worktree`, `/adopt-skill`, `/status`, `/qa`, `/undo`, `/redo`, `/remember`, `/coms`, `/pi-config-settings` |
 | **GitHub autocomplete** | Type `#` in the editor to get issue/PR suggestions from the current repo — lazy-loaded, 5min cache |
 | **Command arg completions** | Tab-complete arguments for slash commands — branches for `/review-local`, PR numbers for `/pr-review`, and more |
-| **Discord bot** | Control pi sessions from a dedicated Discord server (`DISCORD_GUILD_ID` required) with automatic private per-session channels, live pinned status-only Session Header Card embeds, `⏳`→`✅`/`❌` status reactions & `🛑` abort, color-coded embeds with `<t:UNIX:R>` timestamps, `#ask-user` prompt mirroring with configurable TUI-first forwarding delay (`discord_ask_delay_minutes`, default `1`m) and native Modals, `#pr-ready` Status Page merge-ready PR alerts, lazy Work Threads with auto-archive, nested subagent threads, outbound `.md`/`.diff`/`.txt` attachments for long responses, Discord Mobile voice message STT (`DISCORD_VOICE_STT_*`), `/steer`/`/followup`/`/undo`/`/redo`/`/new-session`/`/model`/`/thinking`/`/tasks`/`/afk`/`/cleanup`, PiDash `/api/discord`, and collapsible UI status |
+| **Discord bot** | Control pi sessions from a dedicated Discord server (`DISCORD_GUILD_ID` required) with automatic private per-session channels, live pinned status-only Session Header Card embeds, `⏳`→`✅`/`❌` status reactions & `🛑` abort, color-coded embeds with `<t:UNIX:R>` timestamps, `#ask-user` prompt mirroring with configurable TUI-first forwarding delay (`discord_ask_delay_minutes`, default `1`m) and native Modals, `#pr-ready` Status Page merge-ready PR alerts, lazy Work Threads with auto-archive, nested subagent threads, outbound `.md`/`.diff`/`.txt` attachments for long responses, Discord Mobile voice message STT (`DISCORD_VOICE_STT_*`), `/steer`/`/followup`/`/undo`/`/redo`/`/new-session`/`/model`/`/thinking`/`/tasks`/`/afk`/`/coms`/`/memory`/`/mcp`/`/settings`/`/cleanup`, PiDash `/api/discord`, and collapsible UI status |
 
 ### Agents (32)
 
@@ -945,7 +945,11 @@ Control your pi sessions from your phone or desktop in a dedicated private Disco
 | `/thinking [value]` | Show or pick the thinking level (`off`…`max` choices) |
 | `/tasks` | Show open tasks for the channel's session |
 | `/afk [action]` | Toggle AFK mode (`on`, `off`, or `status`) |
-| `/coms` `/memory` `/mcp` `/diff` | Inspect the session |
+| `/coms [action] [peer] [message]` | Manage COMS peers (`list`, `queue`, `send`, `kill`, `revive`) |
+| `/memory [action] [query] [text] [category]` | Manage project memory (`status`, `search`, `add`, `forget`, `dream`) |
+| `/mcp [action] [server]` | Manage MCP servers (`list`, live `reconnect`, `login`, `logout`) |
+| `/settings [key] [category]` | View effective `pi-config` settings (strictly read-only, secrets masked) |
+| `/diff` | Link to the session's diff viewer |
 | `/file path:<rel>` | Send a file from the session cwd (8MB max) |
 | `/cleanup` | Delete archived session channels in the configured server |
 | Any text (session channel or owned thread) | Send as a prompt to the session |

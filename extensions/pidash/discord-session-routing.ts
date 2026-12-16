@@ -579,10 +579,10 @@ export interface SessionRequestOptions<T = any> {
   sessionId: string;
   command: string;
   eventType: string;
+  /** Additional fields merged into the outbound `pidash-command` payload. */
+  payload?: Record<string, unknown>;
   timeoutMs?: number;
   requestIdPrefix?: string;
-  /** Optional extra fields merged into the outgoing `pidash-command` payload. */
-  payload?: Record<string, unknown>;
   /** Optional validator/extractor: return undefined to keep waiting for a matching event. */
   match?: (event: any) => T | undefined;
 }

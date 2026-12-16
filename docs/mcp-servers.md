@@ -22,8 +22,7 @@ place for you to delete when ready. Migration results and failures are logged un
 
 ## PiDash & Podman Peer Integration
 
-- **PiDash (`McpPanel`)** invokes `pi mcp list --json`, `pi mcp login`, and `pi mcp logout`
-  to mirror `/mcp` status and OAuth controls in the web dashboard.
+- **PiDash (`McpPanel`) & Discord (`/mcp`)** invoke `pi mcp list --json`, `pi mcp login`, and `pi mcp logout` for discovery and OAuth, and forward `Reconnect` / `Reconnect All` (`mcp-reconnect`) directly to the watched Pi session's live `/mcp reconnect` runtime.
 - **Podman COMS peers** bind-mount `~/.pi/agent/mcp.json` read-only into
   `/home/peer/.pi/agent/mcp.json` so containerized peers see the host's configured MCP
   servers without mutating host config.

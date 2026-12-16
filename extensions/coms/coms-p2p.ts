@@ -6450,22 +6450,58 @@ Do not respond to this message.`;
 		} catch { /* pidash not loaded */ }
 	}
 	let lastEmittedQueueKey = "";
-	function emitComsQueue(force = false): void {
+	function listPendingOutboundQueue(): Array<{
+		msg_id: string;
+		target_name: string;
+		target_project?: string;
+		created_at?: string;
+		status: "pending";
+	}> {
+		const out: Array<{
+			msg_id: string;
+			target_name: string;
+			target_project?: string;
+			created_at?: string;
+			status: "pending";
+		}> = [];
+		for (const [msg_id, entry] of pendingReplies.entries()) {
+			if (entry.internal || entry.result) continue;
+			out.push({
+				msg_id,
+				target_name: entry.target_name || "unknown",
+				...(entry.target_project ? { target_project: entry.target_project } : {}),
+				...(entry.created_at
+					? { created_at: entry.created_at }
+					: typeof entry.sent_at === "number"
+						? { created_at: new Date(entry.sent_at).toISOString() }
+						: {}),
+				status: "pending",
+			});
+		}
+		return out;
+	}
+	function emitComsQueue(force = false, requestId?: string): void {
 		try {
 			const items = listLocalInboundQueue();
-			const key = `${identity ? 1 : 0}|${items.map((i) => `${i.msg_id}:${i.status}`).join(",")}`;
-			if (!force && key === lastEmittedQueueKey) return;
+			const outbound = listPendingOutboundQueue();
+			const key = `${identity ? 1 : 0}|${items.map((i) => `${i.msg_id}:${i.status}`).join(",")}|${outbound.map((o) => o.msg_id).join(",")}`;
+			if (!force && !requestId && key === lastEmittedQueueKey) return;
 			lastEmittedQueueKey = key;
 			pi.events.emit("pidash:coms-queue", {
 				items,
+				outbound,
 				active: identity !== null,
+				...(requestId ? { requestId } : {}),
 			});
 		} catch { /* pidash not loaded */ }
 	}
 	if (!options.onPeersChanged) {
 		pi.events.on("pidash:coms-peers-request", () => emitComsPeers());
 	}
-	pi.events.on("pidash:coms-queue-request", () => emitComsQueue(true));
+	pi.events.on("pidash:coms-queue-request", (data: unknown) => {
+		const req = data as { requestId?: string } | undefined;
+		emitComsQueue(true, typeof req?.requestId === "string" ? req.requestId : undefined);
+	});
 	pi.events.on("pidash:coms-queue-kill", async (data: unknown) => {
 		const d = data as { requestId?: string; msg_id?: string };
 		const msgId = typeof d?.msg_id === "string" ? d.msg_id.trim() : "";
