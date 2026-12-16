@@ -4721,3 +4721,60 @@ def test_stage_status_detects_behind_after_earlier_integration_reaches_main(
     rendered, rc = _render_and_verify(monkeypatch, out, _stage_payload([pr], stage_data))
     assert rc == 0
     assert ">in stage: behind</span>" in rendered
+
+
+def test_stage_status_marks_fast_forwarded_pr_behind_after_new_commit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo_dir = tmp_path / "repo"
+    _init_git_repo(repo_dir, with_stage=True)
+    v1_sha = _commit_on_branch(repo_dir, "feat/ff-pr", "ff.txt", "v1\n")
+    _git_run(repo_dir, "checkout", "stage")
+    _git_run(repo_dir, "merge", "--ff-only", "feat/ff-pr")
+    stage_head = _git_run(repo_dir, "rev-parse", "HEAD")
+    v2_sha = _commit_on_branch(repo_dir, "feat/ff-pr", "ff.txt", "v2\n", base=v1_sha)
+
+    out = tmp_path / "out"
+    out.mkdir()
+    (out / "deployed.json").write_text(
+        json.dumps({"sha": stage_head, "branch": "stage", "deployed_at": "2026-05-02T03:00:00Z"}),
+        encoding="utf-8",
+    )
+    pr = _make_pr_stub(32, branch="feat/ff-pr", head=v2_sha, head_short=v2_sha[:8])
+    stage_data = sp.collect_stage(str(repo_dir), out, [pr], stage_branch="stage")
+
+    assert pr["stage_status"] is not None
+    assert pr["stage_status"]["in_stage"] is False
+    assert pr["stage_status"]["stage_state"] == "stale"
+    assert pr["stage_status"]["deployed"] is False
+    assert pr["stage_status"]["deploy_state"] == "stale"
+
+    rendered, rc = _render_and_verify(monkeypatch, out, _stage_payload([pr], stage_data))
+    assert rc == 0
+    assert ">in stage: behind</span>" in rendered
+    assert ">deployed: behind</span>" in rendered
+
+
+def test_stage_status_ignores_dropped_fast_forward_after_stage_reset(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo_dir = tmp_path / "repo"
+    _init_git_repo(repo_dir, with_stage=True)
+    v1_sha = _commit_on_branch(repo_dir, "feat/ff-drop", "ffd.txt", "v1\n")
+    _git_run(repo_dir, "checkout", "stage")
+    _git_run(repo_dir, "merge", "--ff-only", "feat/ff-drop")
+    _git_run(repo_dir, "reset", "--hard", "origin/main")
+    _git_run(repo_dir, "checkout", "main")
+
+    out = tmp_path / "out"
+    out.mkdir()
+    pr = _make_pr_stub(33, branch="feat/ff-drop", head=v1_sha, head_short=v1_sha[:8])
+    stage_data = sp.collect_stage(str(repo_dir), out, [pr], stage_branch="stage")
+
+    assert pr["stage_status"] is not None
+    assert pr["stage_status"]["in_stage"] is False
+    assert pr["stage_status"]["stage_state"] == "absent"
+
+    rendered, rc = _render_and_verify(monkeypatch, out, _stage_payload([pr], stage_data))
+    assert rc == 0
+    assert ">not in stage</span>" in rendered

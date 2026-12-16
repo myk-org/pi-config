@@ -2008,6 +2008,40 @@ def _is_ancestor_of_local(git: Any, pr_head: str, target_sha: str, *, pr_head_lo
     return None
 
 
+_REFLOG_INTEGRATION_PREFIXES = (
+    "merge ",
+    "pull ",
+    "reset: moving to ",
+    "branch: created from ",
+    "branch: reset to ",
+)
+
+
+def _target_reflog_subjects(git: Any, ref_names: Sequence[str], target_sha: str) -> list[str]:
+    """Return reflog subjects for integration moves whose commit is still an ancestor of ``target_sha``."""
+    subjects: list[str] = []
+    seen_shas: dict[str, bool] = {}
+    for ref_name in dict.fromkeys(r.strip() for r in ref_names if r and r.strip() and not r.strip().startswith("-")):
+        rc, out_txt, _ = git("log", "-g", "--format=%H%x00%gs", ref_name)
+        if rc != 0:
+            continue
+        for line in out_txt.splitlines():
+            if "\x00" not in line:
+                continue
+            sha, subj = line.split("\x00", 1)
+            sha = sha.strip()
+            subj = subj.strip()
+            if not sha or not subj or not subj.lower().startswith(_REFLOG_INTEGRATION_PREFIXES):
+                continue
+            is_anc = seen_shas.get(sha)
+            if is_anc is None:
+                is_anc = git("merge-base", "--is-ancestor", sha, target_sha)[0] == 0
+                seen_shas[sha] = is_anc
+            if is_anc:
+                subjects.append(subj)
+    return subjects
+
+
 def _target_side_branch_commits(git: Any, base_ref: str, target_sha: str) -> set[str]:
     """Return non-first-parent commits in ``base_ref..target_sha`` (merged-in side branches).
 
@@ -2048,8 +2082,10 @@ def _has_older_pr_commit(
     pr_branch: str,
     pr_number: Any,
     *,
+    default_branch: str = "main",
     pr_head_local: bool | None,
     target_side_commits: set[str],
+    target_reflog_subjects: Sequence[str] = (),
 ) -> bool:
     """Return True if an older commit of this PR is already integrated into ``target_sha``."""
     if target_side_commits:
@@ -2064,15 +2100,18 @@ def _has_older_pr_commit(
             rc, rev_out, _ = git("rev-list", "--first-parent", f"{base_ref}..{ref}")
             if rc == 0 and any(sha.strip() in target_side_commits for sha in rev_out.splitlines() if sha.strip()):
                 return True
+    match_branch = pr_branch if (pr_branch and pr_branch != default_branch and not pr_branch.startswith("-")) else ""
+    if any(_merge_subject_mentions_pr(subj, match_branch, pr_number) for subj in target_reflog_subjects):
+        return True
     needles: list[str] = []
-    if pr_branch and not pr_branch.startswith("-"):
-        needles.append(pr_branch)
+    if match_branch:
+        needles.append(match_branch)
     if pr_number is not None and str(pr_number).isdigit():
         needles.append(f"#{pr_number}")
     for needle in needles:
         rc, log_out, _ = git("log", "--merges", "-i", "--fixed-strings", f"--grep={needle}", "--format=%s", target_sha)
         if rc == 0 and any(
-            _merge_subject_mentions_pr(subj.strip(), pr_branch, pr_number)
+            _merge_subject_mentions_pr(subj.strip(), match_branch, pr_number)
             for subj in log_out.splitlines()
             if subj.strip()
         ):
@@ -2140,12 +2179,16 @@ def collect_stage(
     }
 
     stage_side_commits = _target_side_branch_commits(git, base_ref, head)
+    stage_reflog_subjects = _target_reflog_subjects(git, [stage_branch], head)
     if not deployed_sha_full:
         deployed_side_commits: set[str] = set()
+        deployed_reflog_subjects: list[str] = []
     elif sha_matches(deployed_sha_full, head):
         deployed_side_commits = stage_side_commits
+        deployed_reflog_subjects = stage_reflog_subjects
     else:
         deployed_side_commits = _target_side_branch_commits(git, base_ref, deployed_sha_full)
+        deployed_reflog_subjects = _target_reflog_subjects(git, [deployed_branch, stage_branch], deployed_sha_full)
 
     inclusion = []
     for pr in prs or []:
@@ -2168,8 +2211,10 @@ def collect_stage(
             pr_head,
             pr_branch,
             pr_number,
+            default_branch=default_branch,
             pr_head_local=pr_head_local,
             target_side_commits=stage_side_commits,
+            target_reflog_subjects=stage_reflog_subjects,
         ):
             stage_state = "stale"
         else:
@@ -2193,8 +2238,10 @@ def collect_stage(
             pr_head,
             pr_branch,
             pr_number,
+            default_branch=default_branch,
             pr_head_local=pr_head_local,
             target_side_commits=deployed_side_commits,
+            target_reflog_subjects=deployed_reflog_subjects,
         ):
             deploy_state = "stale"
         else:
