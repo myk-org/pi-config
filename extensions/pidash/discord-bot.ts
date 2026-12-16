@@ -28,7 +28,6 @@ import {
   buildErrorEmbed,
   buildPromptEmbed,
   buildStatusEmbed,
-  buildTasksEmbed,
   chunkDiscordText,
   computeContextPercent,
   DISCORD_TEXT_LIMIT,
@@ -53,8 +52,6 @@ import type { PendingPrompt } from "../shared/chat/chat-prompts.ts";
 import {
   buildPromptControls,
   buildPromptModal,
-  buildSessionHeaderControls,
-  headerButtonSessionTag,
   parsePromptCustomId,
 } from "./discord-prompt-controls.ts";
 import {
@@ -540,7 +537,7 @@ export function setupDiscordBot(opts: {
         ...allowedMentions,
       };
       if (opts.content) payload.content = opts.content;
-      if (opts.components?.length) payload.components = opts.components;
+      if (opts.components !== undefined) payload.components = opts.components;
       if (opts.suppressNotifications) payload.flags = MessageFlags.SuppressNotifications;
       const sent = await (channel as any).send(payload);
       return sent?.id ? String(sent.id) : null;
@@ -1041,11 +1038,7 @@ export function setupDiscordBot(opts: {
         return Boolean(sentId);
       },
       sendHeaderCard: async (channelId, card: SessionHeaderCardPayload) => {
-        const components = buildSessionHeaderControls(
-          { sessionId: card.sessionId, working: card.working, ended: card.ended },
-          { ActionRowBuilder, ButtonBuilder, ButtonStyle },
-        );
-        return sendEmbed(channelId, card.embed, { components, suppressNotifications: true });
+        return sendEmbed(channelId, card.embed, { components: [], suppressNotifications: true });
       },
       editHeaderCard: async (channelId, messageId, card: SessionHeaderCardPayload) => {
         try {
@@ -1054,13 +1047,10 @@ export function setupDiscordBot(opts: {
           if (String(channel.guildId ?? "") !== config.guildId) return "error";
           const message = await channel.messages?.fetch?.(messageId);
           if (!message?.edit) return "not_found";
-          const components = buildSessionHeaderControls(
-            { sessionId: card.sessionId, working: card.working, ended: card.ended },
-            { ActionRowBuilder, ButtonBuilder, ButtonStyle },
-          );
+          // Explicit `components: []` clears any legacy buttons on already-posted pinned cards.
           await message.edit({
             embeds: [card.embed],
-            components,
+            components: [],
             ...NO_MENTIONS,
           });
           return "ok";
@@ -2106,112 +2096,6 @@ export function setupDiscordBot(opts: {
       const channelIdStr = String(interactionChannelId ?? "");
       const boundGuildSessionId = resolveBoundGuildSession(interaction?.guildId, channelIdStr);
       const isAskChannelInteraction = guildChannels.isAskChannel(channelIdStr);
-      // Pinned Session Header Card action buttons: always reply ephemerally so the pinned card stays intact (#1828).
-      const headerAction = customId.match(/^header-(abort|tasks|diff):([a-f0-9]+)$/);
-      if (headerAction) {
-        const [, action, tag] = headerAction;
-        const replyEphemeral = async (payload: Record<string, unknown>) => {
-          try {
-            if (interaction.deferred || interaction.replied) await interaction.editReply(payload);
-            else await interaction.reply({ ...payload, ephemeral: true });
-          } catch (error) {
-            log.debug("header button reply failed", { action, error: String(error) });
-          }
-        };
-        if (!boundGuildSessionId || headerButtonSessionTag(boundGuildSessionId) !== tag) {
-          await replyEphemeral({
-            embeds: [buildErrorEmbed({
-              title: "Header Card Outdated",
-              message: "This channel's session is no longer active.",
-              timestamp: Date.now(),
-            })],
-            ...NO_MENTIONS,
-          });
-          return;
-        }
-        const targetClient = piClients.get(boundGuildSessionId);
-        if (!targetClient?.ws) {
-          await replyEphemeral({
-            embeds: [buildErrorEmbed({
-              title: "Session Disconnected",
-              message: "This session is not connected.",
-              timestamp: Date.now(),
-            })],
-            ...NO_MENTIONS,
-          });
-          return;
-        }
-        if (action === "abort") {
-          const sent = command(boundGuildSessionId, { command: "abort" });
-          await replyEphemeral({
-            content: sent ? `⏹️ Stop sent to **${router.sessionName(boundGuildSessionId)}**.` : "Session is not connected.",
-            ...NO_MENTIONS,
-          });
-          log.info("header card abort clicked", { userId: interaction.user.id, sessionId: boundGuildSessionId, sent });
-          return;
-        }
-        if (action === "tasks") {
-          await interaction.deferReply({ ephemeral: true }).catch(() => {});
-          const res = await router.requestSessionEvent({
-            sessionId: boundGuildSessionId,
-            command: "tasks-list",
-            eventType: "tasks-list",
-          });
-          if (!res.ok) {
-            await replyEphemeral({
-              embeds: [buildErrorEmbed({
-                title: "Tasks Unavailable",
-                message: res.reason === "disconnected" ? "Session is not connected." : "Timed out waiting for tasks.",
-                timestamp: Date.now(),
-              })],
-              ...NO_MENTIONS,
-            });
-            return;
-          }
-          const taskList = Array.isArray(res.value?.tasks) ? res.value.tasks : [];
-          const openCount = countOpenTasks(taskList);
-          if (openCount !== null) {
-            sessionOpenTasks.set(boundGuildSessionId, openCount);
-            scheduleHeaderRefresh(boundGuildSessionId);
-          }
-          await replyEphemeral({
-            embeds: [buildTasksEmbed({
-              sessionName: router.sessionName(boundGuildSessionId),
-              tasks: taskList,
-              updatedAt: Date.now(),
-            })],
-            ...NO_MENTIONS,
-          });
-          log.info("header card tasks clicked", { userId: interaction.user.id, sessionId: boundGuildSessionId, tasks: taskList.length });
-          return;
-        }
-        if (action === "diff") {
-          const targetSession = targetClient.session;
-          const usableDiff = await resolveUsableDiffUrl(targetSession);
-          const components: any[] = [];
-          if (usableDiff.url) {
-            components.push(
-              new ActionRowBuilder().addComponents(
-                new ButtonBuilder().setLabel("Open Diff").setStyle(ButtonStyle.Link).setURL(usableDiff.url),
-              ),
-            );
-          }
-          await replyEphemeral({
-            embeds: [buildDiffEmbed({
-              sessionName: router.sessionName(boundGuildSessionId),
-              url: usableDiff.url,
-              unavailableReason: usableDiff.reason,
-              branch: targetSession?.branch ?? null,
-              updatedAt: Date.now(),
-            })],
-            components,
-            ...NO_MENTIONS,
-          });
-          log.info("header card diff clicked", { userId: interaction.user.id, sessionId: boundGuildSessionId, hasDiff: Boolean(usableDiff.url) });
-          return;
-        }
-        return;
-      }
 
       const parsedPrompt = parsePromptCustomId(customId);
       if (parsedPrompt?.kind === "modal-open") {

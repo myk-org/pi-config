@@ -18,7 +18,6 @@
  * modals are asserted without a Discord client.
  */
 
-import { createHash } from "node:crypto";
 import { createLogger } from "../shared/logger.ts";
 import type { PendingPrompt } from "../shared/chat/chat-prompts.ts";
 import { truncateLine } from "./discord-format.ts";
@@ -156,61 +155,4 @@ export function buildPromptControls(prompt: PromptControlInput, builders: Prompt
   // Nothing to pick (a free-text question): a modal beats "type your answer as a chat message".
   decided("modal-only");
   return [modalRow("Reply with text…")];
-}
-
-export type SessionHeaderControlBuilders = Pick<
-  PromptControlBuilders,
-  "ActionRowBuilder" | "ButtonBuilder" | "ButtonStyle"
->;
-
-export interface SessionHeaderControlInput {
-  sessionId: string;
-  working: boolean;
-  ended?: boolean;
-}
-
-/** Deterministic 6-char hex tag for header button customIds (stays well under Discord's 100-char limit). */
-export function headerButtonSessionTag(sessionId: string): string {
-  return createHash("sha256").update(sessionId).digest("hex").slice(0, 6);
-}
-
-/**
- * Build the one-tap action row for the live pinned Session Header Card (#1828):
- * `⏹ Abort` (enabled only while running), `📋 Tasks`, and `🔀 Diff`.
- */
-export function buildSessionHeaderControls(
-  input: SessionHeaderControlInput,
-  builders: SessionHeaderControlBuilders,
-): any[] {
-  const { ActionRowBuilder, ButtonBuilder, ButtonStyle } = builders;
-  const tag = headerButtonSessionTag(input.sessionId);
-  const ended = input.ended === true;
-  const abortDisabled = ended || !input.working;
-
-  log.debug("session header controls built", {
-    tag,
-    working: input.working,
-    ended,
-    abortDisabled,
-  });
-
-  return [
-    new ActionRowBuilder().addComponents(
-      new ButtonBuilder()
-        .setCustomId(`header-abort:${tag}`)
-        .setLabel("⏹ Abort")
-        .setStyle(ButtonStyle.Danger)
-        .setDisabled(abortDisabled),
-      new ButtonBuilder()
-        .setCustomId(`header-tasks:${tag}`)
-        .setLabel("📋 Tasks")
-        .setStyle(ButtonStyle.Secondary)
-        .setDisabled(ended),
-      new ButtonBuilder()
-        .setCustomId(`header-diff:${tag}`)
-        .setLabel("🔀 Diff")
-        .setStyle(ButtonStyle.Secondary)
-        .setDisabled(ended),
-    ),
-  ];
 }

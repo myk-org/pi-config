@@ -1037,7 +1037,7 @@ export interface GuildChannelPort {
   getRecentSessionMessages?: (sessionId: string, limit: number) => SessionBackfillTurn[];
   /** Send a notification-suppressed message (for silent session header & history backfill). Return false on failure. */
   sendSilentChannelMessage?: (channelId: string, text: string) => Promise<boolean | void>;
-  /** Send the rich pinned Session Header Card embed + action buttons; returns the sent message ID or null (#1828). */
+  /** Send the status-only pinned Session Header Card embed; returns the sent message ID or null (#1828). */
   sendHeaderCard?: (channelId: string, card: SessionHeaderCardPayload) => Promise<string | null>;
   /** Edit an existing Session Header Card in place (#1828). */
   editHeaderCard?: (

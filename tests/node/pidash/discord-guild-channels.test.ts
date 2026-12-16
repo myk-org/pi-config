@@ -68,7 +68,6 @@ import {
   formatDiscordTimestamp,
   splitPromptForEmbed,
 } from "../../../extensions/pidash/discord-format.ts";
-import { headerButtonSessionTag } from "../../../extensions/pidash/discord-prompt-controls.ts";
 import type {
   PersistedGuildAskChannel,
   PersistedGuildChannel,
@@ -2857,7 +2856,7 @@ describe("setupDiscordBot dedicated guild channel mode wiring", () => {
       );
       const headerMsg = (sentByChannel.get(alphaChannelId) ?? []).find((m) => m.id === headerMessageId);
       assert.equal(headerMsg?.embeds?.[0]?.color, DISCORD_EMBED_COLORS.idle);
-      assert.ok(Array.isArray(headerMsg?.components) && headerMsg.components.length === 1);
+      assert.deepEqual(headerMsg?.components, [], "pinned Session Header Card must be status-only with components: []");
 
       // Subagent session_connected must NEVER create a channel
       for (const hook of piEventHooks) {
@@ -3015,90 +3014,6 @@ describe("setupDiscordBot dedicated guild channel mode wiring", () => {
         hook("101:/work/alpha", { type: "ui-dismiss", id: "req-long-fail" });
       }
       await new Promise((r) => setTimeout(r, 15));
-
-      // Header card action buttons (Abort / Diff) reply ephemerally without calling update() on the pinned card
-      const sessionTag = headerButtonSessionTag("101:/work/alpha");
-      const headerReplies: any[] = [];
-      let headerUpdateCalled = false;
-      for (const listener of clientInstance.listeners("interactionCreate")) {
-        await listener({
-          user: { id: "allowed-user", username: "alice" },
-          guildId: "guild-99",
-          channelId: alphaChannelId,
-          message: { id: headerMessageId },
-          customId: `header-abort:${sessionTag}`,
-          isButton: () => true,
-          isStringSelectMenu: () => false,
-          isRepliable: () => true,
-          update: async () => { headerUpdateCalled = true; },
-          reply: async (p: any) => headerReplies.push(p),
-        });
-      }
-      assert.equal(headerUpdateCalled, false, "header button must NEVER overwrite the pinned header card via update()");
-      assert.equal(headerReplies[0]?.ephemeral, true);
-      assert.match(String(headerReplies[0]?.content ?? ""), /Stop sent/);
-      assert.equal(sentToPi.at(-1)?.payload.command, "abort");
-
-      // Header card Tasks button routes tasks-list RPC and replies ephemerally with a color-coded Tasks embed
-      let tasksUpdateCalled = false;
-      let tasksDeferred = false;
-      const tasksEdits: any[] = [];
-      const tasksInteractionPromise = Promise.all(
-        clientInstance.listeners("interactionCreate").map((listener: any) =>
-          listener({
-            user: { id: "allowed-user", username: "alice" },
-            guildId: "guild-99",
-            channelId: alphaChannelId,
-            message: { id: headerMessageId },
-            customId: `header-tasks:${sessionTag}`,
-            isButton: () => true,
-            isStringSelectMenu: () => false,
-            isRepliable: () => true,
-            get deferred() { return tasksDeferred; },
-            replied: false,
-            deferReply: async () => { tasksDeferred = true; },
-            editReply: async (p: any) => { tasksEdits.push(p); },
-            update: async () => { tasksUpdateCalled = true; },
-          }),
-        ),
-      );
-      await new Promise((r) => setTimeout(r, 15));
-      const tasksCmd = sentToPi.filter((s) => s.payload.command === "tasks-list").at(-1);
-      assert.ok(tasksCmd, "expected header Tasks button to send tasks-list command");
-      for (const hook of piEventHooks) {
-        hook("101:/work/alpha", {
-          type: "tasks-list",
-          requestId: tasksCmd.payload.requestId,
-          tasks: [
-            { id: "1", subject: "Wire header card", status: "in_progress" },
-            { id: "2", subject: "Close #1828", status: "pending" },
-          ],
-        });
-      }
-      await tasksInteractionPromise;
-      assert.equal(tasksUpdateCalled, false, "header Tasks button must NEVER overwrite the pinned header card via update()");
-      assert.equal(tasksDeferred, true);
-      assert.equal(tasksEdits[0]?.embeds?.[0]?.color, DISCORD_EMBED_COLORS.busy);
-      assert.match(String(tasksEdits[0]?.embeds?.[0]?.title ?? ""), /\(2 open\)/);
-      assert.match(String(tasksEdits[0]?.embeds?.[0]?.description ?? ""), /Wire header card/);
-
-      const diffReplies: any[] = [];
-      for (const listener of clientInstance.listeners("interactionCreate")) {
-        await listener({
-          user: { id: "allowed-user", username: "alice" },
-          guildId: "guild-99",
-          channelId: alphaChannelId,
-          message: { id: headerMessageId },
-          customId: `header-diff:${sessionTag}`,
-          isButton: () => true,
-          isStringSelectMenu: () => false,
-          isRepliable: () => true,
-          reply: async (p: any) => diffReplies.push(p),
-        });
-      }
-      assert.equal(diffReplies[0]?.ephemeral, true);
-      assert.match(String(diffReplies[0]?.embeds?.[0]?.title ?? ""), /Diff/);
-      assert.match(String(diffReplies[0]?.embeds?.[0]?.description ?? ""), /<t:\d+:R>/);
 
       // /status replies ephemerally with a color-coded Embed (green idle) and <t:UNIX:R>
       const statusReplies: any[] = [];
@@ -3932,12 +3847,14 @@ describe("Session Header Card edge cases from Qodo review (#1828)", () => {
     const pinCalls: string[] = [];
 
     try {
+      const headerEdits: Array<{ id: string; patch: any }> = [];
+
       const catRec = { id: "cat-1", name: "alpha", type: 4, parentId: null, guildId: "guild-repin" };
       const mkMsg = (id: string, pinned: boolean) => ({
         id,
         pinned,
         pin: async () => { pinCalls.push(id); },
-        edit: async () => {},
+        edit: async (patch: any) => { headerEdits.push({ id, patch }); },
       });
       const existingMsgs = new Map<string, any>([
         ["hdr-already-pinned", mkMsg("hdr-already-pinned", true)],
@@ -4083,6 +4000,15 @@ describe("Session Header Card edge cases from Qodo review (#1828)", () => {
       }
 
       assert.deepEqual(pinCalls, ["hdr-unpinned"], "must skip message.pin() when pinned === true and pin when pinned === false");
+      // Existing pinned cards receive explicit `components: []` on edit so legacy buttons are stripped cleanly
+      await new Promise((r) => setTimeout(r, 2600));
+      const legacyCardEdit = headerEdits.find((e) => e.id === "hdr-already-pinned");
+      assert.ok(legacyCardEdit, "expected existing pinned header card to be edited on reconcile");
+      assert.deepEqual(
+        legacyCardEdit.patch?.components,
+        [],
+        "editHeaderCard must pass explicit components: [] to strip legacy buttons from already-posted pinned cards",
+      );
     } finally {
       if (previousCache) (require_.cache as any)[discordJsPath] = previousCache;
       else delete (require_.cache as any)[discordJsPath];
