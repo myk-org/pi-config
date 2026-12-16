@@ -37,6 +37,10 @@ export const DEFAULT_VOICE_STT_GEMINI_MODEL = "gemini-2.5-flash";
 export const DEFAULT_VOICE_STT_TIMEOUT_MS = 60_000;
 export const MAX_VOICE_STT_RESPONSE_BYTES = 256 * 1024;
 export const MAX_VOICE_TRANSCRIPT_CHARS = 16_000;
+export const MAX_VOICE_DURATION_SEC = 300;
+export const BROWSER_VOICE_MIME_TYPES = ["audio/webm", "audio/ogg", "audio/mp4"] as const;
+export type BrowserVoiceMimeType = (typeof BROWSER_VOICE_MIME_TYPES)[number];
+const BROWSER_VOICE_MIME_SET: ReadonlySet<string> = new Set(BROWSER_VOICE_MIME_TYPES);
 const MAX_VOICE_MODEL_CHARS = 128;
 const VOICE_ECHO_MAX_CHARS = 1850;
 
@@ -418,10 +422,143 @@ export function getVoiceSttPublicStatus(config: DiscordVoiceSttConfig): VoiceStt
   };
 }
 
+/** Strip codec parameters and normalize an audio Content-Type header value. */
+export function normalizeAudioMimeType(rawContentType: string | undefined): string {
+  if (typeof rawContentType !== "string") return "";
+  return rawContentType.split(";")[0]!.trim().toLowerCase();
+}
+
+/** True when `rawContentType` normalizes to one of the allowed browser MediaRecorder MIME types. */
+export function isAllowedBrowserVoiceMimeType(
+  rawContentType: string | undefined,
+): rawContentType is BrowserVoiceMimeType {
+  return BROWSER_VOICE_MIME_SET.has(normalizeAudioMimeType(rawContentType));
+}
+
+export type BrowserVoiceUploadValidation =
+  | { ok: true; mimeType: BrowserVoiceMimeType; filename: string }
+  | {
+      ok: false;
+      code: "unsupported-mime" | "invalid-duration" | "empty-audio" | "too-large";
+      status: 400 | 413 | 415;
+      error: string;
+    };
+
+/**
+ * Validate browser voice-note upload metadata (strict MIME allowlist, duration cap,
+ * and byte-size cap) before feeding audio to the shared STT engine.
+ */
+export function validateBrowserVoiceUpload(input: {
+  contentType?: string;
+  sizeBytes?: number;
+  durationSec?: number;
+  maxAudioBytes?: number;
+  maxDurationSec?: number;
+}): BrowserVoiceUploadValidation {
+  const mime = normalizeAudioMimeType(input.contentType);
+  if (!BROWSER_VOICE_MIME_SET.has(mime)) {
+    return {
+      ok: false,
+      code: "unsupported-mime",
+      status: 415,
+      error: "Unsupported audio format. Allowed types: audio/webm, audio/ogg, audio/mp4.",
+    };
+  }
+  const maxDurationSec = input.maxDurationSec ?? MAX_VOICE_DURATION_SEC;
+  if (input.durationSec !== undefined) {
+    if (!Number.isFinite(input.durationSec) || input.durationSec < 0) {
+      return {
+        ok: false,
+        code: "invalid-duration",
+        status: 400,
+        error: "Invalid recording duration.",
+      };
+    }
+    if (input.durationSec > maxDurationSec) {
+      return {
+        ok: false,
+        code: "invalid-duration",
+        status: 400,
+        error: `Audio recording exceeds the ${maxDurationSec}s duration limit.`,
+      };
+    }
+  }
+  const maxAudioBytes = input.maxAudioBytes ?? MAX_AUDIO_BYTES;
+  if (input.sizeBytes !== undefined) {
+    if (!Number.isFinite(input.sizeBytes) || input.sizeBytes <= 0) {
+      return {
+        ok: false,
+        code: "empty-audio",
+        status: 400,
+        error: "Audio recording is empty.",
+      };
+    }
+    if (input.sizeBytes > maxAudioBytes) {
+      return {
+        ok: false,
+        code: "too-large",
+        status: 413,
+        error: `Audio recording exceeds the ${(maxAudioBytes / (1024 * 1024)).toFixed(1)}MB limit.`,
+      };
+    }
+  }
+
+  const typedMime = mime as BrowserVoiceMimeType;
+  const ext = typedMime === "audio/webm" ? ".webm" : typedMime === "audio/mp4" ? ".mp4" : ".ogg";
+  return {
+    ok: true,
+    mimeType: typedMime,
+    filename: `voice-note${ext}`,
+  };
+}
+
+/**
+ * Map an internal STT failure to a strictly sanitized HTTP status + client message.
+ * Never echoes API keys, raw provider response bodies, URLs, or local paths.
+ */
+export function sanitizeVoiceSttError(
+  result: Extract<VoiceTranscriptionResult, { ok: false }>,
+  opts: { remoteCaller?: boolean } = {},
+): { status: number; error: string } {
+  const remote = opts.remoteCaller === true;
+  switch (result.code) {
+    case "unconfigured":
+      return {
+        status: 503,
+        error: remote
+          ? "Voice transcription is not configured."
+          : "Voice transcription is not configured. Configure DISCORD_VOICE_STT_* in discord.env and restart PiDash.",
+      };
+    case "invalid-config":
+      return {
+        status: 503,
+        error: remote
+          ? "Voice transcription is unavailable."
+          : "Voice transcription configuration is invalid. Check DISCORD_VOICE_STT_* settings and restart PiDash.",
+      };
+    case "empty-audio":
+      return { status: 400, error: "Audio recording is empty." };
+    case "too-large":
+      return { status: 413, error: "Audio recording exceeds the 10.0MB limit." };
+    case "empty-transcript":
+      return { status: 422, error: "No speech detected in the recording." };
+    case "http-error":
+      return {
+        status: 502,
+        error:
+          result.error === "STT request timed out."
+            ? "Voice transcription timed out. Please try again."
+            : "Voice transcription failed. Please try again.",
+      };
+    case "cli-error":
+      return { status: 502, error: "Voice transcription failed. Please try again." };
+  }
+}
+
 function safeAudioExtension(filename: string, contentType?: string): string {
-  const match = filename.toLowerCase().match(/\.(ogg|mp3|wav|m4a|webm)$/);
+  const match = filename.toLowerCase().match(/\.(ogg|mp3|wav|m4a|mp4|webm)$/);
   if (match) return `.${match[1]}`;
-  const mime = (contentType || "").split(";")[0]!.trim().toLowerCase();
+  const mime = normalizeAudioMimeType(contentType);
   if (mime === "audio/mpeg" || mime === "audio/mp3") return ".mp3";
   if (mime === "audio/wav" || mime === "audio/x-wav" || mime === "audio/wave") return ".wav";
   if (mime === "audio/mp4" || mime === "audio/m4a" || mime === "audio/x-m4a") return ".m4a";
@@ -435,7 +572,7 @@ function sanitizeAudioFilename(filename: string, contentType?: string): string {
     .replace(/[^A-Za-z0-9._-]/g, "_")
     .replace(/^\.+/, "")
     .slice(0, 80);
-  if (cleaned && /\.(ogg|mp3|wav|m4a|webm)$/i.test(cleaned)) return cleaned;
+  if (cleaned && /\.(ogg|mp3|wav|m4a|mp4|webm)$/i.test(cleaned)) return cleaned;
   return `${cleaned || "voice-message"}${safeAudioExtension(filename, contentType)}`;
 }
 
@@ -588,7 +725,7 @@ export async function transcribeVoiceAudio(
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), timeoutMs);
     try {
-      const mime = (input.contentType || "audio/ogg").split(";")[0]!.trim() || "audio/ogg";
+      const mime = normalizeAudioMimeType(input.contentType) || "audio/ogg";
       const payload = {
         contents: [
           {
@@ -670,7 +807,7 @@ export async function transcribeVoiceAudio(
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), timeoutMs);
     try {
-      const mime = (input.contentType || "audio/ogg").split(";")[0]!.trim() || "audio/ogg";
+      const mime = normalizeAudioMimeType(input.contentType) || "audio/ogg";
       const safeName = sanitizeAudioFilename(input.filename, mime);
       const form = new FormData();
       form.append("file", new Blob([new Uint8Array(input.audio)], { type: mime }), safeName);

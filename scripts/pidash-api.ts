@@ -117,8 +117,8 @@ import {
   type ActiveAsyncAgentInfo,
   type PiClient,
 } from "./pidash-session-state.ts";
-import { parseEnvFile, resolveDiscordConfig, type DiscordChannelCleanup } from "../extensions/pidash/discord-config.ts";
-import { getVoiceSttPublicStatus } from "../extensions/pidash/discord-voice.ts";
+import { loadMergedDiscordEnv, resolveDiscordConfig, type DiscordChannelCleanup } from "../extensions/pidash/discord-config.ts";
+import { getVoiceSttPublicStatus, resolveVoiceSttConfig } from "../extensions/pidash/discord-voice.ts";
 import type {
   DiscordGuildStatusSnapshot,
   DiscordMappedSessionView,
@@ -535,19 +535,7 @@ export function collectDiscord(
 ): DiscordGuildStatusSnapshot {
   const env = deps.env ?? process.env;
   const home = deps.homeDir ?? env.HOME ?? os.homedir();
-  const envFile = env.PIDASH_DISCORD_ENV_FILE || path.join(home, ".pi", "discord.env");
-  let fileEnv: Record<string, string> = {};
-  try {
-    if (fs.existsSync(envFile)) {
-      fileEnv = parseEnvFile(fs.readFileSync(envFile, "utf8"), env);
-    }
-  } catch {
-    fileEnv = {};
-  }
-  const mergedEnv: Record<string, string | undefined> = {
-    ...fileEnv,
-    ...Object.fromEntries(Object.entries(env).filter(([, v]) => v !== undefined)),
-  };
+  const mergedEnv = loadMergedDiscordEnv(env, home);
   const effectiveAskDelayMinutes = resolveEffectiveDiscordAskDelayMinutes(mergedEnv, home, opts.cwd ?? null);
 
   const redactIfRemote = (snapshot: DiscordGuildStatusSnapshot): DiscordGuildStatusSnapshot => {
@@ -586,7 +574,8 @@ export function collectDiscord(
 
   const resolved = resolveDiscordConfig(mergedEnv, home);
   if (!resolved.ok) {
-    return {
+    const standaloneVoice = getVoiceSttPublicStatus(resolveVoiceSttConfig(mergedEnv));
+    return redactIfRemote({
       enabled: false,
       mode: "disabled",
       guildId: null,
@@ -599,13 +588,13 @@ export function collectDiscord(
       prAlertsEnabled: false,
       cleanupMode: "delete",
       askDelayMinutes: effectiveAskDelayMinutes,
-      voiceSttConfigured: false,
-      voiceSttBackend: null,
-      voiceSttModel: null,
+      voiceSttConfigured: standaloneVoice.voiceSttConfigured,
+      voiceSttBackend: standaloneVoice.voiceSttBackend,
+      voiceSttModel: standaloneVoice.voiceSttModel,
       commands: [],
       mappedSessions: [],
       mappedSubagents: [],
-    };
+    });
   }
   const { config } = resolved;
   const voiceStatus = getVoiceSttPublicStatus(config.voiceStt);

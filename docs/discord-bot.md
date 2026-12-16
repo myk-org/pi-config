@@ -231,6 +231,14 @@ Any prompt can be dismissed with `/cancel`. Multi-line approval prompts (includi
 | Text-like files ≤ 100KB | inlined into the prompt, and also saved to the inbox so the agent can read or move it |
 | Larger or binary files | named in the prompt, with the reason they were not included |
 
+## PiDash Browser Voice-Note Input
+
+The same opt-in `DISCORD_VOICE_STT_*` configuration in `~/.pi/discord.env` (even when the Discord bot itself is disabled) also enables the microphone button in PiDash's `InputBar`:
+
+- **Capability gating:** PiDash reads `voiceSttConfigured` from `GET /api/discord` (without exposing API keys or remote model internals). When unconfigured, the mic button stays hidden; when configured in a browser without `navigator.mediaDevices.getUserMedia` / `MediaRecorder` (such as a non-HTTPS LAN page), the button stays disabled with an explanatory tooltip.
+- **Recording workflow:** Tap the microphone button to start recording (`audio/webm`, `audio/ogg`, or `audio/mp4`, capped at 5 minutes / 10 MB) with a live timer, Cancel, and Stop & Transcribe controls. Stopping uploads the clip to `POST /api/voice/transcribe` (enforcing the same loopback/LAN, `Host`, `Origin`, and `Sec-Fetch-Site` guards as PiDash browser ops) and inserts the transcript into the prompt box focused for review or immediate send.
+- **Sanitized errors:** Upstream STT errors, API keys, provider response bodies, and local filesystem paths are never returned to browsers.
+
 ## Troubleshooting
 
 - **Bot never comes online:** `DISCORD_BOT_TOKEN` is missing, `DISCORD_GUILD_ID` is missing, or `DISCORD_ALLOWED_USERS` is empty without `DISCORD_ALLOW_ALL=true` — the log states which. Run `/pidash restart` after editing `~/.pi/discord.env`.

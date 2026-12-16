@@ -68,6 +68,7 @@ export function App() {
   const [showSwitcher, setShowSwitcher] = useState(false);
   const [showSettings, setShowSettings] = useState(false);
   const [showNewSession, setShowNewSession] = useState(false);
+  const [voiceInputEnabled, setVoiceInputEnabled] = useState(false);
   const saved = useRef(loadState());
   const pendingDeepLinkRef = useRef<PidashDeepLinkTarget | null | undefined>(undefined);
   if (pendingDeepLinkRef.current === undefined) {
@@ -224,6 +225,25 @@ export function App() {
       activePanel,
     });
   }, [sidebarWidth, sidebarCollapsed, session, activePanel]);
+
+  // Refresh voice STT capability flag on mount and reconnect without exposing model/provider secrets.
+  useEffect(() => {
+    if (typeof fetch !== "function") return;
+    const controller = new AbortController();
+    fetch("/api/discord", { cache: "no-store", signal: controller.signal })
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data: { voiceSttConfigured?: unknown } | null) => {
+        if (!controller.signal.aborted) {
+          setVoiceInputEnabled(data?.voiceSttConfigured === true);
+        }
+      })
+      .catch((err) => {
+        if ((err as { name?: string })?.name !== "AbortError") {
+          log.debug("failed to fetch voice capability", { error: String(err) });
+        }
+      });
+    return () => controller.abort();
+  }, [connected]);
 
   // Reset restore state on disconnect so we re-watch after server restart
   useEffect(() => {
@@ -501,6 +521,7 @@ export function App() {
               disabled={!selectedSession?.active}
               streaming={streaming}
               readOnly={isReadOnlySubagent}
+              voiceInputEnabled={voiceInputEnabled}
               readOnlyLabel={
                 isReadOnlySubagent
                   ? selectedSession?.active

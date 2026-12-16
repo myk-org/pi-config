@@ -41,6 +41,7 @@ import {
 } from "./pidash-session-state.ts";
 import { setupDiscordBot, type DiscordBotHandle } from "./pidash-discord.ts";
 import { createPidashApiRouter } from "./pidash-api.ts";
+import { createVoiceTranscribeRouter } from "../extensions/pidash/voice-route.ts";
 import { applyActivityEvent, initialActivityState, shouldAcceptActivityEvent } from "../extensions/pidash/activity-state.ts";
 import { createLogger } from "../extensions/shared/logger.ts";
 
@@ -515,6 +516,11 @@ const pidashApiRouter = createPidashApiRouter({
   getDiscordStatus: (cwd?: string | null) => discordBotHandle?.getStatus(cwd) ?? null,
 });
 
+const voiceTranscribeRouter = createVoiceTranscribeRouter({
+  getPort: () => port,
+  getBind: () => listenAddress,
+});
+
 const { piClients, browserClients, browserWatchMap, broadcastToBrowsers, sendToMatchingBrowsers, getStartupError, start } = createDaemonServer({
   port,
   uiDir: resolveUiDir(process.argv[1], import.meta.url, "..", "extensions", "pidash", "pidash-ui", "dist"),
@@ -522,7 +528,8 @@ const { piClients, browserClients, browserWatchMap, broadcastToBrowsers, sendToM
   log,
   listenAddress,
 
-  extraApiRoutes: pidashApiRouter,
+  extraApiRoutes: (url, req, res) =>
+    pidashApiRouter(url, req, res) || voiceTranscribeRouter(url, req, res),
 
   onPiConnect: (ws, req) => {
     const decoded = decodePidashBridgeIdentity(req, { listenAddress });
