@@ -28,6 +28,7 @@ Every HTTP response (HTML, JSON, errors, SSE) carries:
 from __future__ import annotations
 
 import argparse
+import ctypes
 import hashlib
 import importlib.util
 import ipaddress
@@ -632,6 +633,72 @@ def _is_allowed_origin(origin: str | None, host: str | None) -> bool:
 
 
 _LAN_UNSET = object()
+_IFF_UP = 0x1
+_IFF_LOOPBACK = 0x8
+
+
+class _IfAddrs(ctypes.Structure):
+    pass
+
+
+_IfAddrs._fields_ = [
+    ("ifa_next", ctypes.POINTER(_IfAddrs)),
+    ("ifa_name", ctypes.c_char_p),
+    ("ifa_flags", ctypes.c_uint),
+    ("ifa_addr", ctypes.c_void_p),
+]
+
+
+def _iter_interface_ipv4s() -> list[str]:
+    """Enumerate non-loopback active interface IPv4s in OS order via POSIX `getifaddrs()`
+    (matching Node's `os.networkInterfaces()`).
+
+    Completely non-blocking (no DNS/NSS `getaddrinfo`, no directed-broadcast UDP sockets). Falls back
+    on non-POSIX platforms to a unicast RFC 5737 TEST-NET-1 UDP routing lookup (zero packets sent).
+    """
+    discovered: list[str] = []
+    try:
+        libc = ctypes.CDLL(None)
+        getifaddrs = libc.getifaddrs
+        freeifaddrs = libc.freeifaddrs
+        getifaddrs.argtypes = [ctypes.POINTER(ctypes.POINTER(_IfAddrs))]
+        getifaddrs.restype = ctypes.c_int
+        freeifaddrs.argtypes = [ctypes.POINTER(_IfAddrs)]
+        freeifaddrs.restype = None
+
+        head = ctypes.POINTER(_IfAddrs)()
+        if getifaddrs(ctypes.byref(head)) == 0:
+            try:
+                cur = head
+                is_bsd_sockaddr = sys.platform == "darwin" or "bsd" in sys.platform
+                while cur:
+                    entry = cur.contents
+                    flags = int(entry.ifa_flags)
+                    addr_ptr = entry.ifa_addr
+                    if addr_ptr and (flags & _IFF_UP) and not (flags & _IFF_LOOPBACK):
+                        raw = ctypes.string_at(addr_ptr, 8)
+                        family = raw[1] if is_bsd_sockaddr else int.from_bytes(raw[0:2], sys.byteorder)
+                        if family == socket.AF_INET:
+                            ip_str = socket.inet_ntop(socket.AF_INET, raw[4:8])
+                            if ip_str and ip_str not in discovered:
+                                discovered.append(ip_str)
+                    cur = entry.ifa_next
+            finally:
+                freeifaddrs(head)
+            return discovered
+    except (OSError, AttributeError, ValueError):
+        pass
+
+    # Non-POSIX fallback: unicast RFC 5737 TEST-NET-1 routing lookup (zero packets, never EACCES).
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+            sock.connect(("192.0.2.1", 80))
+            ip = sock.getsockname()[0]
+            if isinstance(ip, str) and ip:
+                discovered.append(ip)
+    except OSError:
+        pass
+    return discovered
 
 
 def resolve_lan_ipv4(candidates: Iterable[str] | None = None) -> str | None:
@@ -640,25 +707,7 @@ def resolve_lan_ipv4(candidates: Iterable[str] | None = None) -> str | None:
     Prefers non-link-local IPv4 addresses over `169.254.x.x` link-local fallbacks.
     """
     if candidates is None:
-        discovered: list[str] = []
-        # Kernel routing-table lookup (UDP connect transmits zero packets) finds the primary LAN IPv4.
-        try:
-            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
-                sock.connect(("10.255.255.255", 1))
-                ip = sock.getsockname()[0]
-                if ip:
-                    discovered.append(ip)
-        except OSError:
-            pass
-        # Hostname lookup fallback covers offline hosts without a default route.
-        try:
-            for info in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET):
-                addr = info[4][0]
-                if isinstance(addr, str) and addr and addr not in discovered:
-                    discovered.append(addr)
-        except OSError:
-            pass
-        candidates = discovered
+        candidates = _iter_interface_ipv4s()
 
     link_local_fallback: str | None = None
     for raw in candidates:
@@ -2028,15 +2077,50 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def _try_register_remote(port: int, specs: list[str], bind: str = "127.0.0.1") -> tuple[bool, list[str]]:
+def _candidate_probe_hosts_for_remote(
+    port: int,
+    bind: str = "127.0.0.1",
+    *,
+    lockfile_path: Path | None = None,
+) -> list[str]:
+    """Return ordered deduplicated local probe hosts so an existing hub on loopback or
+    a recorded lockfile bind is never missed."""
+    hosts: list[str] = []
+    if lockfile_path is not None:
+        try:
+            raw = json.loads(lockfile_path.read_text(encoding="utf-8"))
+            if isinstance(raw, dict) and raw.get("port") == int(port):
+                lock_bind = _parse_bind_address(raw.get("bind"))
+                if lock_bind:
+                    hosts.append(_format_local_url_host(lock_bind))
+        except (OSError, json.JSONDecodeError, ValueError):
+            pass
+    for candidate in (_format_local_url_host(bind), "127.0.0.1"):
+        if candidate not in hosts:
+            hosts.append(candidate)
+    return hosts
+
+
+def _try_register_remote(
+    port: int,
+    specs: list[str],
+    bind: str = "127.0.0.1",
+    *,
+    lockfile_path: Path | None = None,
+) -> tuple[bool, list[str]]:
     """If a hub is already running on ``port``, register ``specs`` via POST /api/repos."""
-    base = f"http://{_format_local_url_host(bind)}:{port}"
-    try:
-        with urlopen(f"{base}/repos.json", timeout=1.5) as resp:
-            info = json.loads(resp.read().decode("utf-8"))
-        if not isinstance(info, dict) or not info.get("hub"):
-            return False, []
-    except (OSError, URLError, json.JSONDecodeError, ValueError):
+    base: str | None = None
+    for probe_host in _candidate_probe_hosts_for_remote(port, bind, lockfile_path=lockfile_path):
+        candidate_base = f"http://{probe_host}:{port}"
+        try:
+            with urlopen(f"{candidate_base}/repos.json", timeout=1.5) as resp:
+                info = json.loads(resp.read().decode("utf-8"))
+            if isinstance(info, dict) and info.get("hub"):
+                base = candidate_base
+                break
+        except (OSError, URLError, json.JSONDecodeError, ValueError):
+            continue
+    if base is None:
         return False, []
 
     lines: list[str] = []
@@ -2134,7 +2218,13 @@ def main(argv: list[str] | None = None) -> int:
         return 2
 
     if args.register_dirs:
-        handled, lines = _try_register_remote(args.port, list(args.register_dirs), bind=bind_address)
+        remote_lockfile = Path(args.lockfile).expanduser().resolve() if args.lockfile else DEFAULT_LOCKFILE_PATH
+        handled, lines = _try_register_remote(
+            args.port,
+            list(args.register_dirs),
+            bind=bind_address,
+            lockfile_path=None if args.no_lockfile else remote_lockfile,
+        )
         if handled:
             for line in lines:
                 print(line, flush=True)

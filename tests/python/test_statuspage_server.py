@@ -157,3 +157,15 @@ def test_statuspage_html_preserves_lan_url_for_wildcard_bind_on_localhost_browse
 def test_statuspage_html_honors_remote_browser_host_for_wildcard_bind() -> None:
     out = _eval_rewrite_url("http://192.168.10.25:19190", 19190, "0.0.0.0", "100.64.2.3")
     assert out == "http://100.64.2.3:19190"
+
+
+def test_candidate_probe_hosts_includes_loopback_when_bind_is_concrete_ip(tmp_path: Path) -> None:
+    hosts = sp_srv._candidate_probe_hosts_for_remote(47145, "192.168.10.25", lockfile_path=tmp_path / "missing.lock")
+    assert hosts == ["192.168.10.25", "127.0.0.1"]
+
+
+def test_candidate_probe_hosts_prefers_lockfile_bind_for_matching_port(tmp_path: Path) -> None:
+    lock_path = tmp_path / "statuspage-server.lock"
+    lock_path.write_text(json.dumps({"port": 47145, "bind": "127.0.0.1"}), encoding="utf-8")
+    hosts = sp_srv._candidate_probe_hosts_for_remote(47145, "192.168.10.25", lockfile_path=lock_path)
+    assert hosts == ["127.0.0.1", "192.168.10.25"]

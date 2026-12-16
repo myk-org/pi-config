@@ -14,7 +14,13 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { createRequire } from "node:module";
 import { createLogger } from "../shared/logger.ts";
-import { DEFAULT_BIND_ADDRESS, resolveReachableUrl } from "../shared/lan-host.ts";
+import {
+  DEFAULT_BIND_ADDRESS,
+  formatHostForUrl,
+  isLoopbackBindAddress,
+  parseBindAddress,
+  resolveReachableUrl,
+} from "../shared/lan-host.ts";
 import { getSetting } from "../orchestrator/project-settings.ts";
 import { chunkDiscordText, NO_MENTIONS, truncateLine, DISCORD_TEXT_LIMIT } from "./discord-format.ts";
 import {
@@ -69,6 +75,7 @@ const PICKER_CONTEXT_LIMIT = 50;
 
 /**
  * Resolve the user-reachable PiDiff URL for Discord links (`/diff`, status card) using
+ * explicit `PI_PIDIFF_HOST` when set (matching `extensions/pidiff/pidiff.ts`), otherwise
  * the configured `pidiff_bind` (matching the TUI QR code via `resolveReachableUrl`).
  */
 export function resolveDiscordDiffUrl(
@@ -81,6 +88,20 @@ export function resolveDiscordDiffUrl(
   },
 ): ReturnType<typeof resolveReachableUrl> | null {
   if (!port) return null;
+  const env = opts?.env ?? process.env;
+  const explicitHost = (env.PI_PIDIFF_HOST || "").trim();
+  if (explicitHost) {
+    if (parseBindAddress(explicitHost) !== null) {
+      return resolveReachableUrl({ bind: explicitHost, port, interfaces: opts?.interfaces });
+    }
+    const host = formatHostForUrl(explicitHost);
+    return {
+      url: `http://${host}:${port}`,
+      host,
+      bind: explicitHost,
+      isLoopback: isLoopbackBindAddress(explicitHost),
+    };
+  }
   let bind = (opts?.bind ?? "").trim();
   if (!bind) {
     try {
@@ -91,7 +112,7 @@ export function resolveDiscordDiffUrl(
     }
   }
   if (!bind) {
-    bind = ((opts?.env ?? process.env).PI_PIDIFF_BIND || "").trim() || DEFAULT_BIND_ADDRESS;
+    bind = (env.PI_PIDIFF_BIND || "").trim() || DEFAULT_BIND_ADDRESS;
   }
   return resolveReachableUrl({ bind, port, interfaces: opts?.interfaces });
 }
@@ -762,10 +783,7 @@ export function setupDiscordBot(opts: {
     const candidates: Array<{ label: string; url: string }> = [];
     const dashboard = dashboardUrl();
     if (dashboard) candidates.push({ label: "Dashboard", url: dashboard });
-    const diff = resolveDiscordDiffUrl(session.diffPort, {
-      bind: (opts as { pidiffBind?: string }).pidiffBind,
-      cwd: session.cwd,
-    });
+    const diff = resolveDiscordDiffUrl(session.diffPort, { cwd: session.cwd });
     if (diff && !diff.isLoopback) {
       candidates.push({ label: "Diff", url: diff.url });
     }
@@ -1149,10 +1167,7 @@ export function setupDiscordBot(opts: {
     }
 
     if (name === "diff") {
-      const diff = resolveDiscordDiffUrl(session.diffPort, {
-        bind: (opts as { pidiffBind?: string }).pidiffBind,
-        cwd: session.cwd,
-      });
+      const diff = resolveDiscordDiffUrl(session.diffPort, { cwd: session.cwd });
       await acknowledge(interaction, diff
         ? `Diff viewer: ${diff.url}`
         : "No diff viewer for this session.");

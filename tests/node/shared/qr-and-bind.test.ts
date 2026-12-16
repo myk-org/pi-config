@@ -269,6 +269,24 @@ describe("lan-host — bind address validation & reachable URL resolution", () =
     assert.equal(res?.url, "http://127.0.0.1:19290");
     assert.equal(res?.isLoopback, true);
   });
+
+  it("resolveDiscordDiffUrl honors PI_PIDIFF_HOST over loopback pidiff_bind", () => {
+    const res = resolveDiscordDiffUrl(19290, {
+      bind: "127.0.0.1",
+      env: { PI_PIDIFF_HOST: "192.168.50.9" },
+    });
+    assert.equal(res?.url, "http://192.168.50.9:19290");
+    assert.equal(res?.isLoopback, false);
+  });
+
+  it("resolveDiscordDiffUrl honors non-IP PI_PIDIFF_HOST hostname", () => {
+    const res = resolveDiscordDiffUrl(19290, {
+      bind: "127.0.0.1",
+      env: { PI_PIDIFF_HOST: "workstation.local" },
+    });
+    assert.equal(res?.url, "http://workstation.local:19290");
+    assert.equal(res?.isLoopback, false);
+  });
 });
 
 describe("per-service *_bind settings, PiDash API, and daemon origin/loopback guards", () => {
