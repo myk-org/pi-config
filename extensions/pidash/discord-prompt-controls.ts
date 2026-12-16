@@ -20,6 +20,7 @@
 
 import { createLogger } from "../shared/logger.ts";
 import type { PendingPrompt } from "../shared/chat/chat-prompts.ts";
+import type { DiscordTaskRecord } from "./discord-commands.ts";
 import { truncateLine } from "./discord-format.ts";
 
 const log = createLogger("pidash-prompt-controls");
@@ -155,4 +156,134 @@ export function buildPromptControls(prompt: PromptControlInput, builders: Prompt
   // Nothing to pick (a free-text question): a modal beats "type your answer as a chat message".
   decided("modal-only");
   return [modalRow("Reply with text…")];
+}
+
+// ── Interactive `/tasks` controls & completion Modal (#1846) ────────────────
+
+/** Matches `COMPLETION_NOTE_MAX` in `TasksPanel.tsx` and `extensions/pitasks/index.ts`. */
+export const TASK_COMPLETION_NOTE_MAX = 200;
+
+/** Cap inline Complete buttons to 2 action rows (10 buttons) to keep mobile replies clean. */
+export const MAX_TASK_COMPLETE_BUTTONS = 10;
+
+export type ParsedTaskCustomId =
+  | { kind: "complete-modal-open"; taskId: string }
+  | { kind: "complete-modal-submit"; taskId: string };
+
+/** Parse a `/tasks` completion button or modal custom ID. */
+export function parseTaskCustomId(customId: string): ParsedTaskCustomId | null {
+  const open = customId.match(/^task-complete-modal:([^:]+)$/);
+  if (open) return { kind: "complete-modal-open", taskId: open[1]! };
+  const submit = customId.match(/^task-complete-submit:([^:]+)$/);
+  if (submit) return { kind: "complete-modal-submit", taskId: submit[1]! };
+  return null;
+}
+
+/**
+ * Build interactive Complete buttons ONLY for open `[you]` user-assigned tasks.
+ * Agent (`[llm]`) and already-completed/deleted tasks never receive a Complete button.
+ */
+export function buildTaskControls(
+  tasks: ReadonlyArray<DiscordTaskRecord>,
+  builders: PromptControlBuilders,
+): any[] {
+  const { ActionRowBuilder, ButtonBuilder, ButtonStyle } = builders;
+  const userOpen = tasks.filter((t) => {
+    if (!t || t.assignee !== "user") return false;
+    if (t.status === "completed" || t.status === "deleted") return false;
+    const id = String(t.id ?? "").trim();
+    return id.length > 0 && !id.includes(":") && id.length <= 60;
+  });
+  if (userOpen.length === 0) return [];
+
+  const capped = userOpen.slice(0, MAX_TASK_COMPLETE_BUTTONS);
+  const rows: any[] = [];
+  for (let i = 0; i < capped.length; i += MAX_OPTION_BUTTONS) {
+    const slice = capped.slice(i, i + MAX_OPTION_BUTTONS);
+    rows.push(
+      new ActionRowBuilder().addComponents(
+        ...slice.map((t) => {
+          const id = String(t.id).trim();
+          const subject = String(t.subject ?? "").trim();
+          const label = subject
+            ? truncateLine(`✓ #${id}: ${subject}`, 80)
+            : `✓ Complete #${id}`;
+          return new ButtonBuilder()
+            .setCustomId(`task-complete-modal:${id}`)
+            .setLabel(label)
+            .setStyle(ButtonStyle.Success);
+        }),
+      ),
+    );
+  }
+  log.debug("task controls built", { openUserTasks: userOpen.length, buttons: capped.length });
+  return rows;
+}
+
+/** Build the Discord Modal popup for completing a `[you]` task with an optional completion note. */
+export function buildTaskCompleteModal(
+  task: { id: string; subject?: string },
+  builders: PromptModalBuilders,
+): any {
+  const { ActionRowBuilder, ModalBuilder, TextInputBuilder, TextInputStyle } = builders;
+  const id = String(task.id).trim();
+  const title = truncateLine(`Complete task #${id}`, 45);
+  const placeholder = task.subject
+    ? truncateLine(`Optional note for "${task.subject}"…`, 100)
+    : "Optional completion note for the agent…";
+  log.debug("task complete modal built", { id });
+  return new ModalBuilder()
+    .setCustomId(`task-complete-submit:${id}`)
+    .setTitle(title)
+    .addComponents(
+      new ActionRowBuilder().addComponents(
+        new TextInputBuilder()
+          .setCustomId("completion_note")
+          .setLabel("Completion note (optional)")
+          .setPlaceholder(placeholder)
+          .setStyle(TextInputStyle.Paragraph)
+          .setRequired(false)
+          .setMaxLength(TASK_COMPLETION_NOTE_MAX),
+      ),
+    );
+}
+
+// ── Guarded `/worktrees` removal confirmation controls (#1846) ──────────────
+
+export type ParsedWorktreeCustomId =
+  | { kind: "remove-confirm"; token: string; force: boolean }
+  | { kind: "remove-cancel"; token: string };
+
+/** Parse a `/worktrees` removal confirmation button custom ID. */
+export function parseWorktreeCustomId(customId: string): ParsedWorktreeCustomId | null {
+  const confirm = customId.match(/^wt-remove-(confirm|force):([^:]+)$/);
+  if (confirm) {
+    return { kind: "remove-confirm", token: confirm[2]!, force: confirm[1] === "force" };
+  }
+  const cancel = customId.match(/^wt-remove-cancel:([^:]+)$/);
+  if (cancel) return { kind: "remove-cancel", token: cancel[1]! };
+  return null;
+}
+
+/** Build Confirm Remove (or Force Remove) + Cancel buttons for guarded worktree removal. */
+export function buildWorktreeRemoveConfirmControls(
+  token: string,
+  opts: { force?: boolean },
+  builders: PromptControlBuilders,
+): any[] {
+  const { ActionRowBuilder, ButtonBuilder, ButtonStyle } = builders;
+  const force = opts.force === true;
+  log.debug("worktree remove confirm controls built", { force });
+  return [
+    new ActionRowBuilder().addComponents(
+      new ButtonBuilder()
+        .setCustomId(`${force ? "wt-remove-force" : "wt-remove-confirm"}:${token}`)
+        .setLabel(force ? "Force Remove" : "Confirm Remove")
+        .setStyle(ButtonStyle.Danger),
+      new ButtonBuilder()
+        .setCustomId(`wt-remove-cancel:${token}`)
+        .setLabel("Cancel")
+        .setStyle(ButtonStyle.Secondary),
+    ),
+  ];
 }

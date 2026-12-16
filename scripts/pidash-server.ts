@@ -40,7 +40,7 @@ import {
   type PidashBridgeIdentity,
 } from "./pidash-session-state.ts";
 import { setupDiscordBot, type DiscordBotHandle } from "./pidash-discord.ts";
-import { createPidashApiRouter } from "./pidash-api.ts";
+import { collectUsage, createPidashApiRouter } from "./pidash-api.ts";
 import { applyActivityEvent, initialActivityState, shouldAcceptActivityEvent } from "../extensions/pidash/activity-state.ts";
 import { createLogger } from "../extensions/shared/logger.ts";
 
@@ -350,6 +350,14 @@ function handlePiMessage(ws: any, parsed: any, getPiClient: () => any, setPiClie
       sessionRepoRootMap.set(piClient.session.sessionId, parsed.repoRoot);
     }
     sendToWatchers(piClient.session.sessionId, rawMsg ?? parsed);
+    if (
+      piClient.session.subagentChild !== true &&
+      (parsed.type === "models-list" ||
+        parsed.type === "worktrees-list" ||
+        parsed.type === "worktrees-op-result")
+    ) {
+      emitPiEventHooks(piClient.session.sessionId, parsed);
+    }
     return;
   }
 
@@ -504,7 +512,7 @@ function handleBrowserMessage(ws: any, parsed: any): void {
   });
 }
 
-const pidashApiRouter = createPidashApiRouter({
+const pidashApiDeps = {
   getPort: () => port,
   getBind: () => listenAddress,
   getPiClients: () => piClients,
@@ -513,7 +521,9 @@ const pidashApiRouter = createPidashApiRouter({
   getSyncAgents: () => Array.from(sessionSyncAgentsMap.values()).flat(),
   getStartupError: () => getStartupError(),
   getDiscordStatus: (cwd?: string | null) => discordBotHandle?.getStatus(cwd) ?? null,
-});
+};
+
+const pidashApiRouter = createPidashApiRouter(pidashApiDeps);
 
 const { piClients, browserClients, browserWatchMap, broadcastToBrowsers, sendToMatchingBrowsers, getStartupError, start } = createDaemonServer({
   port,
@@ -750,5 +760,6 @@ start(() => {
     getActiveSessions,
     log,
     bind: listenAddress,
+    getUsage: ({ period }) => collectUsage(pidashApiDeps, period),
   });
 });

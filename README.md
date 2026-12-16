@@ -76,7 +76,7 @@ Single extension that provides:
 | **Slash commands** | `/pr-review`, `/issue-review`, `/release`, `/review-local`, `/review-status`, `/forget-approvals`, `/query-db`, `/async`, `/cron`, `/tasks`, `/worktree`, `/adopt-skill`, `/status`, `/qa`, `/undo`, `/redo`, `/remember`, `/coms`, `/pi-config-settings` |
 | **GitHub autocomplete** | Type `#` in the editor to get issue/PR suggestions from the current repo — lazy-loaded, 5min cache |
 | **Command arg completions** | Tab-complete arguments for slash commands — branches for `/review-local`, PR numbers for `/pr-review`, and more |
-| **Discord bot** | Control pi sessions from a dedicated Discord server (`DISCORD_GUILD_ID` required) with automatic private per-session channels, live pinned status-only Session Header Card embeds, `⏳`→`✅`/`❌` status reactions & `🛑` abort, color-coded embeds with `<t:UNIX:R>` timestamps, `#ask-user` prompt mirroring with configurable TUI-first forwarding delay (`discord_ask_delay_minutes`, default `1`m) and native Modals, `#pr-ready` Status Page merge-ready PR alerts, lazy Work Threads with auto-archive, nested subagent threads, outbound `.md`/`.diff`/`.txt` attachments for long responses, Discord Mobile voice message STT (`DISCORD_VOICE_STT_*`), `/model`/`/thinking`/`/tasks`/`/afk`/`/cleanup`, PiDash `/api/discord`, and collapsible UI status |
+| **Discord bot** | Control pi sessions from a dedicated Discord server (`DISCORD_GUILD_ID` required) with automatic private per-session channels, live pinned status-only Session Header Card embeds, `⏳`→`✅`/`❌` status reactions & `🛑` abort, color-coded embeds with `<t:UNIX:R>` timestamps, `#ask-user` prompt mirroring with configurable TUI-first forwarding delay (`discord_ask_delay_minutes`, default `1`m) and native Modals, `#pr-ready` Status Page merge-ready PR alerts, lazy Work Threads with auto-archive, nested subagent threads, outbound `.md`/`.diff`/`.txt` attachments for long responses, Discord Mobile voice message STT (`DISCORD_VOICE_STT_*`), `/model`/`/thinking`/`/tasks` (interactive `[you]` completion Modal, create, delete)/`/worktrees` (list, prune, confirmed guarded remove)/`/usage` (tokens & cost Embed)/`/afk`/`/cleanup`, PiDash `/api/discord`, and collapsible UI status |
 
 ### Agents (32)
 
@@ -943,7 +943,9 @@ Control your pi sessions from your phone or desktop in a dedicated private Disco
 | `/compact` | Compact the session's context |
 | `/model [value]` | Switch model with live `provider/model-id` autocomplete, or open the model picker |
 | `/thinking [value]` | Show or pick the thinking level (`off`…`max` choices) |
-| `/tasks` | Show open tasks for the channel's session |
+| `/tasks [action]` | List open tasks with `[you]` Complete buttons + completion-note Modal, `complete`, `create`, or `delete` pending tasks |
+| `/worktrees [action]` | List git worktrees, `prune`, or guarded `remove` with autocomplete and confirmation buttons |
+| `/usage [period] [scope]` | Token & `$` cost Embed (`today`/`7d`/`30d`/`all` across `session`/`project`/`all`) |
 | `/afk [action]` | Toggle AFK mode (`on`, `off`, or `status`) |
 | `/coms` `/memory` `/mcp` `/diff` | Inspect the session |
 | `/file path:<rel>` | Send a file from the session cwd (8MB max) |
