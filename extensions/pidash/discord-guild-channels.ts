@@ -1578,12 +1578,17 @@ export function createGuildChannelManager(port: GuildChannelPort): GuildChannelM
           try {
             await port.applyChannelOverwrites(existing.id, overwrites, "enforce pi #pr-ready privacy");
           } catch (error) {
-            log.error("#pr-ready private overwrite enforcement failed; refusing to expose PR alerts outside the allowlist", {
-              channelId: existing.id,
-              missingManageRoles: isPermissionOverwriteError(error),
-              error: String(error),
-            });
-            return null;
+            if (isPermissionOverwriteError(error)) {
+              log.warn("#pr-ready overwrite enforcement failed (missing ManageRoles?); channel inherits server visibility", {
+                channelId: existing.id,
+                error: String(error),
+              });
+            } else {
+              log.warn("failed to re-apply channel overwrites on #pr-ready", {
+                channelId: existing.id,
+                error: String(error),
+              });
+            }
           }
         }
         // Only write default topic on auto-managed channels missing the marker; preserve custom topic on explicit override.
@@ -1624,11 +1629,26 @@ export function createGuildChannelManager(port: GuildChannelPort): GuildChannelM
           reason: "pi dedicated #pr-ready status page alerts channel",
         });
       } catch (error) {
-        log.error("#pr-ready creation failed; refusing to create a non-private PR alerts channel", {
-          missingManageRoles: overwrites.length > 0 && isPermissionOverwriteError(error),
-          error: String(error),
-        });
-        return null;
+        if (overwrites.length > 0 && isPermissionOverwriteError(error)) {
+          log.warn("#pr-ready creation with private overwrites failed; retrying without overwrites (inherits server visibility)", {
+            error: String(error),
+          });
+          try {
+            created = await port.createTextChannel({
+              name: DEFAULT_PR_CHANNEL_NAME,
+              parentId: null,
+              position: 1,
+              topic: DEFAULT_PR_CHANNEL_TOPIC,
+              reason: "pi dedicated #pr-ready status page alerts channel",
+            });
+          } catch (retryError) {
+            log.error("#pr-ready creation failed after overwrite fallback", { error: String(retryError) });
+            return null;
+          }
+        } else {
+          log.error("#pr-ready creation failed", { error: String(error) });
+          return null;
+        }
       }
       if (created.position !== 1 && port.setChannelPosition) {
         await port.setChannelPosition(created.id, 1, "pin #pr-ready below #ask-user at top of server").catch((error: unknown) => {

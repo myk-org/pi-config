@@ -899,6 +899,7 @@ function createFakeGuildPort(opts: {
   nonEmptyChannelIds?: Set<string>;
   recentMessages?: Record<string, SessionBackfillTurn[]>;
   failOverwrites?: boolean;
+  failApplyOverwrites?: boolean;
   failPublicThread?: boolean;
   failDeleteIds?: Set<string>;
   reconnectGraceMs?: number;
@@ -977,6 +978,10 @@ function createFakeGuildPort(opts: {
     },
     applyChannelOverwrites: async (channelId, overwrites) => {
       appliedOverwrites.push({ channelId, overwrites });
+      if (opts.failApplyOverwrites && overwrites.length > 0) {
+        const err = Object.assign(new Error("Missing Permissions (ManageRoles)"), { code: 50013 });
+        throw err;
+      }
     },
     setChannelPosition: async (channelId, position) => {
       positionUpdates.push({ channelId, position });
@@ -2177,7 +2182,7 @@ describe("dedicated #pr-ready channel (#1827)", () => {
     mgr.dispose();
   });
 
-  it("fails closed without creating a non-private #pr-ready channel when private overwrites fail", async () => {
+  it("retries creating #pr-ready without overwrites when ManageRoles returns 50013", async () => {
     const fake = createFakeGuildPort({
       allowedUsers: ["u1"],
       failOverwrites: true,
@@ -2185,8 +2190,26 @@ describe("dedicated #pr-ready channel (#1827)", () => {
     const mgr = createGuildChannelManager(fake.port);
 
     const pr = await mgr.ensurePrChannel();
-    assert.equal(pr, null);
-    assert.equal(fake.channels.length, 0);
+    assert.ok(pr);
+    assert.equal(pr.channelName, DEFAULT_PR_CHANNEL_NAME);
+    assert.equal(fake.channels.length, 1);
+    assert.ok(fake.warnings.some((w) => w.includes("#pr-ready creation with private overwrites failed")));
+    mgr.dispose();
+  });
+
+  it("still returns existing #pr-ready when applyChannelOverwrites throws 50013", async () => {
+    const fake = createFakeGuildPort({
+      allowedUsers: ["u1"],
+      failApplyOverwrites: true,
+      initialChannels: [
+        { id: "ch-pr-existing", name: "pr-ready", type: "text", parentId: null, position: 1, topic: DEFAULT_PR_CHANNEL_TOPIC },
+      ],
+    });
+    const mgr = createGuildChannelManager(fake.port);
+
+    const pr = await mgr.ensurePrChannel();
+    assert.equal(pr?.channelId, "ch-pr-existing");
+    assert.ok(fake.warnings.some((w) => w.includes("#pr-ready overwrite enforcement failed")));
     mgr.dispose();
   });
 

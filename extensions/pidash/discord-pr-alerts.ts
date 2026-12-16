@@ -20,6 +20,7 @@ import {
   normalizeIpAddress,
   parseBindAddress,
   resolveLocalProbeHost,
+  resolveReachableUrl,
 } from "../shared/lan-host.ts";
 import { getSetting } from "../orchestrator/project-settings.ts";
 import type { PersistedPrAlertRecord } from "../shared/chat/chat-state.ts";
@@ -54,6 +55,7 @@ export interface DiscordEmbedField {
 }
 
 export interface DiscordEmbedPayload {
+  author?: { name: string; url?: string };
   title: string;
   url?: string;
   description?: string;
@@ -77,10 +79,21 @@ export interface StatusPagePrCheck {
   bucket?: string;
 }
 
+export interface StatusPageStageStatus {
+  branch?: string | null;
+  in_stage?: boolean | null;
+  stage_state?: string | null;
+  deployed?: boolean | null;
+  deploy_state?: string | null;
+  deployed_sha?: string | null;
+  deployed_at?: string | null;
+}
+
 export interface StatusPagePr {
   number: number;
   title: string;
   url: string;
+  author?: string | null;
   branch?: string | null;
   head?: string | null;
   head_short?: string | null;
@@ -89,6 +102,9 @@ export interface StatusPagePr {
   draft?: boolean;
   mergeable?: string | null;
   merge_state_status?: string | null;
+  behind_main?: number;
+  needs_rebase?: boolean;
+  rebase_hint?: string | null;
   merge_ready?: boolean;
   ready_for_user?: boolean;
   qodo_approved?: boolean;
@@ -107,12 +123,16 @@ export interface StatusPagePr {
   e2e_visible?: boolean;
   e2e_blocking?: boolean;
   e2e_all_green?: boolean;
+  e2e_note?: string | null;
   e2e_badge?: {
     kind?: string;
     text?: string;
     detail?: string;
     note?: string;
   } | null;
+  issues?: string[];
+  jira?: string[];
+  stage_status?: StatusPageStageStatus | null;
   threads_open?: number;
 }
 
@@ -125,6 +145,9 @@ export interface StatusPageMergedPr {
 
 export interface StatusPageRepoSnapshot {
   repo: string;
+  project?: string;
+  defaultBranch?: string | null;
+  statusPageUrl?: string | null;
   stale: boolean;
   prs: StatusPagePr[];
   merged: StatusPageMergedPr[];
@@ -190,25 +213,63 @@ function toDiscordRelativeTs(nowMs: number): string {
   return `<t:${unix}:R>`;
 }
 
-/** Summarize Qodo / AI review status for the `#pr-ready` Embed. */
+/** Derive a clean short project name from an explicit label or `owner/repo` string. */
+export function deriveRepoProjectName(repo: string, project?: string | null): string {
+  const explicit = typeof project === "string" ? project.trim() : "";
+  if (explicit) return explicit;
+  const trimmed = repo.trim();
+  const slash = trimmed.lastIndexOf("/");
+  if (slash >= 0 && slash < trimmed.length - 1) return trimmed.slice(slash + 1);
+  return trimmed || "project";
+}
+
+/**
+ * Resolve a clickable Status Page repo URL for Discord embeds only when Status Page
+ * is bound to a non-loopback reachable address (never returns `127.0.0.1` / `::1`).
+ */
+export function resolveReachableStatusPageRepoUrl(opts: {
+  bind?: string | null;
+  port: number;
+  slug?: string | null;
+  interfaces?: NodeJS.Dict<os.NetworkInterfaceInfo[]>;
+}): string | null {
+  if (!Number.isInteger(opts.port) || opts.port <= 0 || opts.port > 65535) return null;
+  const resolved = resolveReachableUrl({
+    bind: opts.bind,
+    port: opts.port,
+    interfaces: opts.interfaces,
+  });
+  if (resolved.isLoopback) return null;
+  const slug = typeof opts.slug === "string" ? opts.slug.trim() : "";
+  return slug ? `${resolved.url}/?repo=${encodeURIComponent(slug)}` : `${resolved.url}/`;
+}
+
+/** Summarize Qodo / AI review status + open review threads for the `#pr-ready` Embed. */
 export function summarizeReview(pr: StatusPagePr): string {
   const ai = pr.ai_reviewer;
+  let base = "";
   if (ai && ai.active) {
     const providers = Array.isArray(ai.providers) && ai.providers.length > 0
       ? ai.providers.map((p) => p.charAt(0).toUpperCase() + p.slice(1)).join(" + ")
       : (ai.provider ? ai.provider.charAt(0).toUpperCase() + ai.provider.slice(1) : "AI");
-    if (ai.approved === true) return `${providers} approved`;
-    if (ai.verdict && ai.verdict.trim()) return `${providers}: ${truncateText(ai.verdict, 80)}`;
-    return `${providers} clean`;
+    if (ai.approved === true) base = `${providers} approved`;
+    else if (ai.verdict && ai.verdict.trim()) base = `${providers}: ${truncateText(ai.verdict, 80)}`;
+    else base = `${providers} clean`;
+  } else if (pr.qodo_approved) {
+    base = "Qodo approved";
   }
-  if (pr.qodo_approved) return "Qodo approved";
-  if (typeof pr.threads_open === "number") {
-    return pr.threads_open === 0 ? "0 open threads" : `${pr.threads_open} open thread(s)`;
-  }
+
+  const threadText = typeof pr.threads_open === "number"
+    ? (pr.threads_open === 0 ? "0 open threads" : `${pr.threads_open} open thread${pr.threads_open === 1 ? "" : "s"}`)
+    : "";
+
+  if (base && threadText) return `${base} · ${threadText}`;
+  if (base) return base;
+  if (threadText) return threadText;
   return "Approved";
 }
 
-/** Summarize CI checks for the `#pr-ready` Embed. */
+/** Summarize CI checks (counts + compact check names) for the `#pr-ready` Embed. */
 export function summarizeCi(pr: StatusPagePr): string {
   const total = typeof pr.watched_total === "number" && pr.watched_total >= 0
     ? pr.watched_total
@@ -217,7 +278,17 @@ export function summarizeCi(pr: StatusPagePr): string {
   const pending = Array.isArray(pr.watched_pending) ? pr.watched_pending.length : 0;
   if (total > 0) {
     const passed = Math.max(0, total - failed - pending);
-    if (failed === 0 && pending === 0) return `${passed}/${total} passing`;
+    if (failed === 0 && pending === 0) {
+      const checkNames = Array.isArray(pr.watched)
+        ? pr.watched.map((c) => String(c?.name ?? "").trim()).filter(Boolean)
+        : [];
+      if (checkNames.length > 0) {
+        const shown = checkNames.slice(0, 3);
+        const extra = checkNames.length > shown.length ? `, +${checkNames.length - shown.length}` : "";
+        return `${passed}/${total} passing (${truncateText(`${shown.join(", ")}${extra}`, 120)})`;
+      }
+      return `${passed}/${total} passing`;
+    }
     const parts = [`${passed}/${total} passing`];
     if (failed > 0) parts.push(`${failed} failed`);
     if (pending > 0) parts.push(`${pending} pending`);
@@ -226,13 +297,86 @@ export function summarizeCi(pr: StatusPagePr): string {
   return "All green";
 }
 
-/** Summarize E2E status for the `#pr-ready` Embed. */
+/** Summarize E2E status and optional `e2e_note` for the `#pr-ready` Embed. */
 export function summarizeE2e(pr: StatusPagePr): string {
   const badgeText = typeof pr.e2e_badge?.text === "string" ? pr.e2e_badge.text.trim() : "";
-  if (badgeText) return truncateText(badgeText, 80);
-  if (pr.e2e_blocking === false && pr.e2e_visible === false) return "Not required";
-  if (pr.e2e_all_green) return "All green";
-  return pr.e2e_blocking ? "Green" : "Not required";
+  const base = badgeText
+    ? truncateText(badgeText, 80)
+    : pr.e2e_blocking === false && pr.e2e_visible === false
+      ? "Not required"
+      : pr.e2e_all_green
+        ? "All green"
+        : pr.e2e_blocking
+          ? "Green"
+          : "Not required";
+  const note = typeof pr.e2e_note === "string" ? truncateText(pr.e2e_note, 160) : "";
+  if (note && !base.toLowerCase().includes(note.toLowerCase())) {
+    return `${base} — ${note}`;
+  }
+  return base;
+}
+
+/** Summarize branch, short HEAD SHA, and main sync status (`rebase_hint` / `behind_main`). */
+export function summarizeBranchSync(pr: StatusPagePr, defaultBranch?: string | null): string {
+  const baseBranch = (typeof defaultBranch === "string" && defaultBranch.trim()) || "main";
+  const branch = typeof pr.branch === "string" && pr.branch.trim() ? `\`${truncateText(pr.branch, 80)}\`` : null;
+  const sha = `\`${shortSha(pr.head, pr.head_short)}\``;
+  const rebaseHint = typeof pr.rebase_hint === "string" && pr.rebase_hint.trim()
+    ? truncateText(pr.rebase_hint, 120)
+    : null;
+  const syncText = rebaseHint
+    ?? (typeof pr.behind_main === "number"
+      ? (pr.behind_main > 0 ? `${pr.behind_main} behind ${baseBranch}` : `up to date with ${baseBranch}`)
+      : null);
+  return [branch, sha, syncText].filter(Boolean).join(" · ");
+}
+
+/** Summarize Status Page `stage_status` (`in stage` / `in stage: behind` / `not in stage` · `deployed` / ...). */
+export function summarizeStageStatus(stageStatus: StatusPageStageStatus | null | undefined): string | null {
+  if (!stageStatus || typeof stageStatus !== "object") return null;
+
+  const rawStage = String(stageStatus.stage_state ?? "").trim().toLowerCase();
+  let stageLabel = "";
+  if (rawStage === "latest" || (!rawStage && stageStatus.in_stage === true)) {
+    stageLabel = "in stage";
+  } else if (rawStage === "stale") {
+    stageLabel = "in stage: behind";
+  } else if (rawStage === "absent" || (!rawStage && stageStatus.in_stage === false)) {
+    stageLabel = "not in stage";
+  } else if (rawStage === "unknown") {
+    stageLabel = "stage: unknown";
+  }
+
+  const rawDeploy = String(stageStatus.deploy_state ?? "").trim().toLowerCase();
+  let deployLabel = "";
+  if (rawDeploy === "latest" || (!rawDeploy && stageStatus.deployed === true)) {
+    deployLabel = "deployed";
+  } else if (rawDeploy === "stale") {
+    deployLabel = "deployed: behind";
+  } else if (rawDeploy === "absent" || (!rawDeploy && stageStatus.deployed === false)) {
+    deployLabel = "not deployed";
+  } else if (rawDeploy === "unknown") {
+    deployLabel = "deploy: unknown";
+  }
+
+  const parts = [stageLabel, deployLabel].filter(Boolean);
+  return parts.length > 0 ? parts.join(" · ") : null;
+}
+
+/** Summarize linked GitHub issues and Jira keys (returns null when neither is present). */
+export function summarizeLinkedIssues(pr: StatusPagePr): string | null {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const list of [pr.issues, pr.jira]) {
+    if (!Array.isArray(list)) continue;
+    for (const raw of list) {
+      const cleaned = truncateText(String(raw ?? ""), 64);
+      if (!cleaned || seen.has(cleaned)) continue;
+      seen.add(cleaned);
+      out.push(cleaned);
+    }
+  }
+  return out.length > 0 ? truncateText(out.join(", "), 256) : null;
 }
 
 /** Derive a concise reason when a previously ready PR drops out of `merge_ready`. */
@@ -263,25 +407,57 @@ export function buildPrReadyAlertMessage(opts: {
   mentionUserIds: Iterable<string>;
   nowMs: number;
   silent?: boolean;
+  project?: string | null;
+  defaultBranch?: string | null;
+  statusPageUrl?: string | null;
 }): DiscordAlertMessagePayload {
   const mentions = opts.silent ? [] : extractMentionUserIds(opts.mentionUserIds);
   const mentionPrefix = mentions.length > 0 ? `${mentions.map((id) => `<@${id}>`).join(" ")} ` : "";
+  const projectName = deriveRepoProjectName(opts.repo, opts.project);
+  const safeSpUrl = safeHttpUrl(opts.statusPageUrl);
+  const authorName = truncateText(
+    projectName.toLowerCase() !== opts.repo.trim().toLowerCase() ? `${projectName} · ${opts.repo}` : opts.repo,
+    256,
+  );
   const title = truncateText(`✅ ${opts.repo} #${opts.pr.number} — ${opts.pr.title}`, DISCORD_EMBED_TITLE_LIMIT);
   const url = safeHttpUrl(opts.pr.url);
   const sha = shortSha(opts.pr.head, opts.pr.head_short);
   const branch = typeof opts.pr.branch === "string" && opts.pr.branch.trim() ? opts.pr.branch.trim() : null;
-  const footerText = branch ? `${branch} · ${sha}` : `HEAD ${sha}`;
+  const prAuthor = typeof opts.pr.author === "string" && opts.pr.author.trim() ? truncateText(opts.pr.author, 80) : null;
+  const projectValue = safeSpUrl
+    ? `**${truncateText(projectName, 120)}** (\`${truncateText(opts.repo, 120)}\`) · [Status Page](${safeSpUrl})`
+    : `**${truncateText(projectName, 120)}** (\`${truncateText(opts.repo, 120)}\`)`;
+
+  const fields: DiscordEmbedField[] = [
+    { name: "Project", value: truncateText(projectValue, DISCORD_EMBED_FIELD_VALUE_LIMIT), inline: true },
+  ];
+  if (prAuthor) {
+    fields.push({ name: "Author", value: `\`${prAuthor}\``, inline: true });
+  }
+  fields.push(
+    { name: "Branch & Sync", value: truncateText(summarizeBranchSync(opts.pr, opts.defaultBranch), DISCORD_EMBED_FIELD_VALUE_LIMIT), inline: false },
+    { name: "Review", value: truncateText(summarizeReview(opts.pr), DISCORD_EMBED_FIELD_VALUE_LIMIT), inline: true },
+    { name: "CI", value: truncateText(summarizeCi(opts.pr), DISCORD_EMBED_FIELD_VALUE_LIMIT), inline: true },
+    { name: "E2E", value: truncateText(summarizeE2e(opts.pr), DISCORD_EMBED_FIELD_VALUE_LIMIT), inline: true },
+  );
+  const stageText = summarizeStageStatus(opts.pr.stage_status);
+  if (stageText) {
+    fields.push({ name: "Stage / Deploy", value: truncateText(stageText, DISCORD_EMBED_FIELD_VALUE_LIMIT), inline: true });
+  }
+  const linkedText = summarizeLinkedIssues(opts.pr);
+  if (linkedText) {
+    fields.push({ name: "Linked", value: truncateText(linkedText, DISCORD_EMBED_FIELD_VALUE_LIMIT), inline: true });
+  }
+
+  const footerText = branch ? `${projectName} · ${branch} · ${sha}` : `${projectName} · HEAD ${sha}`;
 
   const embed: DiscordEmbedPayload = {
+    author: { name: authorName, ...(safeSpUrl ? { url: safeSpUrl } : {}) },
     title,
     ...(url ? { url } : {}),
-    description: `Ready to merge · ${toDiscordRelativeTs(opts.nowMs)}`,
+    description: `Ready to merge · ${toDiscordRelativeTs(opts.nowMs)}${prAuthor ? ` · by \`${prAuthor}\`` : ""}`,
     color: PR_READY_COLOR,
-    fields: [
-      { name: "Review", value: truncateText(summarizeReview(opts.pr), DISCORD_EMBED_FIELD_VALUE_LIMIT), inline: true },
-      { name: "CI", value: truncateText(summarizeCi(opts.pr), DISCORD_EMBED_FIELD_VALUE_LIMIT), inline: true },
-      { name: "E2E", value: truncateText(summarizeE2e(opts.pr), DISCORD_EMBED_FIELD_VALUE_LIMIT), inline: true },
-    ],
+    fields: fields.slice(0, 25),
     footer: { text: truncateText(footerText, 256) },
   };
 
@@ -551,11 +727,18 @@ function fetchLocalStatusPageJson(
   });
 }
 
-function parseRepoSnapshot(raw: unknown, fallbackRepo: string): StatusPageRepoSnapshot | null {
+function parseRepoSnapshot(
+  raw: unknown,
+  fallbackRepo: string,
+  meta?: { project?: string; statusPageUrl?: string | null },
+): StatusPageRepoSnapshot | null {
   if (!raw || typeof raw !== "object") return null;
   const rec = raw as Record<string, unknown>;
   const repo = typeof rec.repo === "string" && rec.repo.trim() ? rec.repo.trim() : fallbackRepo;
   if (!repo) return null;
+  const defaultBranch = typeof rec.default_branch === "string" && rec.default_branch.trim()
+    ? rec.default_branch.trim()
+    : null;
   const prs: StatusPagePr[] = Array.isArray(rec.prs)
     ? rec.prs.filter((item): item is StatusPagePr => {
         if (!item || typeof item !== "object") return false;
@@ -572,6 +755,9 @@ function parseRepoSnapshot(raw: unknown, fallbackRepo: string): StatusPageRepoSn
     : [];
   return {
     repo,
+    project: deriveRepoProjectName(repo, meta?.project),
+    defaultBranch,
+    statusPageUrl: meta?.statusPageUrl ?? null,
     stale: rec.stale === true,
     prs,
     merged,
@@ -606,6 +792,21 @@ export async function fetchStatusPageSnapshots(opts: {
   }
   const verifyCtx = { configuredBind, interfaces };
   const { host, port } = resolveStatusPageEndpoint({ ...opts, configuredBind, interfaces });
+  const env = opts.env ?? process.env;
+  const home = opts.homeDir ?? env.HOME ?? os.homedir();
+  let lockBindForUrl: string | null = null;
+  const rawLock = readLockfileText(path.join(home, ".pi", "statuspage-server.lock"));
+  if (rawLock) {
+    try {
+      const parsed = JSON.parse(rawLock) as Record<string, unknown>;
+      if (typeof parsed?.bind === "string" && parsed.bind.trim()) lockBindForUrl = parsed.bind.trim();
+    } catch {
+      /* ignore malformed lockfile */
+    }
+  }
+  const reachableBind = lockBindForUrl && isVerifiedLocalBind(lockBindForUrl, configuredBind, interfaces)
+    ? lockBindForUrl
+    : (configuredBind && isVerifiedLocalBind(configuredBind, configuredBind, interfaces) ? configuredBind : "127.0.0.1");
 
   let reposRes = await fetchLocalStatusPageJson(host, port, "/repos.json", timeoutMs, verifyCtx);
   if (!reposRes.ok && reposRes.statusCode === 404) {
@@ -646,7 +847,14 @@ export async function fetchStatusPageSnapshots(opts: {
       log.debug("failed to fetch repo status.json", { repo: fallbackName, statusPath, error: statusRes.error });
       continue;
     }
-    const parsed = parseRepoSnapshot(statusRes.body, fallbackName);
+    const label = typeof entry.label === "string" && entry.label.trim() ? entry.label.trim() : slug;
+    const statusPageUrl = resolveReachableStatusPageRepoUrl({
+      bind: reachableBind,
+      port,
+      slug,
+      interfaces,
+    });
+    const parsed = parseRepoSnapshot(statusRes.body, fallbackName, { project: label, statusPageUrl });
     if (parsed) snapshots.push(parsed);
   }
 
@@ -814,6 +1022,9 @@ export function createPrAlertWatcher(port: PrAlertWatcherPort): PrAlertWatcher {
             mentionUserIds: [],
             nowMs: ts,
             silent: true,
+            project: snapshot.project,
+            defaultBranch: snapshot.defaultBranch,
+            statusPageUrl: snapshot.statusPageUrl,
           });
           const editRes = await tryEditAlert(existing.channelId, existing.messageId, restorePayload, { key, action: "restore" });
           if (editRes === true) {
@@ -852,6 +1063,9 @@ export function createPrAlertWatcher(port: PrAlertWatcherPort): PrAlertWatcher {
           pr,
           mentionUserIds: port.getMentionUserIds(),
           nowMs: ts,
+          project: snapshot.project,
+          defaultBranch: snapshot.defaultBranch,
+          statusPageUrl: snapshot.statusPageUrl,
         });
         const messageId = await port.sendAlert(channelId, payload).catch((error: unknown) => {
           log.warn("failed to send #pr-ready alert", { key, headSha, error: String(error) });

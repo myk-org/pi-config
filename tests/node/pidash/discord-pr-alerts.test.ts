@@ -10,6 +10,7 @@ import {
   buildPrNotReadyEditMessage,
   buildPrReadyAlertMessage,
   createPrAlertWatcher,
+  deriveRepoProjectName,
   describeNotReadyReason,
   fetchStatusPageSnapshots,
   PR_MERGED_COLOR,
@@ -17,10 +18,14 @@ import {
   PR_UPDATED_COLOR,
   prAlertKey,
   prDedupKey,
+  resolveReachableStatusPageRepoUrl,
   resolveStatusPageEndpoint,
+  summarizeBranchSync,
   summarizeCi,
   summarizeE2e,
+  summarizeLinkedIssues,
   summarizeReview,
+  summarizeStageStatus,
   type DiscordAlertMessagePayload,
   type PrAlertEditResult,
   type StatusPagePollResult,
@@ -183,6 +188,121 @@ describe("discord-pr-alerts message formatting (#1827)", () => {
       describeNotReadyReason(makeReadyPr({ head: "sha-same", watched_failed: ["tox"] }), "sha-same"),
       "Checks failing (tox)",
     );
+  });
+
+  it("deriveRepoProjectName falls back to repo basename when project label is absent", () => {
+    assert.equal(deriveRepoProjectName("myk-org/pi-config"), "pi-config");
+    assert.equal(deriveRepoProjectName("myk-org/pi-config", "custom-proj"), "custom-proj");
+  });
+
+  it("resolveReachableStatusPageRepoUrl returns null for loopback binds", () => {
+    assert.equal(
+      resolveReachableStatusPageRepoUrl({ bind: "127.0.0.1", port: 47145, slug: "pi-config" }),
+      null,
+    );
+  });
+
+  it("resolveReachableStatusPageRepoUrl builds a LAN repo deep-link for wildcard binds", () => {
+    const url = resolveReachableStatusPageRepoUrl({
+      bind: "0.0.0.0",
+      port: 47145,
+      slug: "pi-config",
+      interfaces: {
+        eth0: [{ address: "192.168.10.25", netmask: "255.255.255.0", family: "IPv4", mac: "00:00:00:00:00:00", internal: false, cidr: "192.168.10.25/24" }],
+      },
+    });
+    assert.equal(url, "http://192.168.10.25:47145/?repo=pi-config");
+  });
+
+  it("summarizeReview appends open thread count alongside AI reviewer approval", () => {
+    assert.equal(
+      summarizeReview(makeReadyPr({ threads_open: 0 })),
+      "Qodo approved · 0 open threads",
+    );
+  });
+
+  it("summarizeCi appends compact check names when watched checks pass", () => {
+    assert.equal(
+      summarizeCi(makeReadyPr({
+        watched_total: 5,
+        watched: [
+          { name: "tox", bucket: "pass" },
+          { name: "pre-commit.ci - pr", bucket: "pass" },
+          { name: "no-generated-docs", bucket: "pass" },
+          { name: "security-committer-identity", bucket: "pass" },
+          { name: "security-suspicious-paths", bucket: "pass" },
+        ],
+      })),
+      "5/5 passing (tox, pre-commit.ci - pr, no-generated-docs, +2)",
+    );
+  });
+
+  it("summarizeE2e appends e2e_note when present", () => {
+    assert.equal(
+      summarizeE2e(makeReadyPr({ e2e_note: "verified on live Discord guild" })),
+      "e2e: 4/4 pass — verified on live Discord guild",
+    );
+  });
+
+  it("summarizeBranchSync renders branch, short SHA, and rebase_hint", () => {
+    assert.equal(
+      summarizeBranchSync(makeReadyPr({ rebase_hint: "up to date with main" })),
+      "`feat/issue-1827-discord-pr-ready` · `abcdef12` · up to date with main",
+    );
+  });
+
+  it("summarizeStageStatus formats latest stage and deployed states", () => {
+    assert.equal(
+      summarizeStageStatus({ stage_state: "latest", deploy_state: "latest" }),
+      "in stage · deployed",
+    );
+  });
+
+  it("summarizeStageStatus formats behind stage and not-deployed states", () => {
+    assert.equal(
+      summarizeStageStatus({ stage_state: "stale", deploy_state: "absent" }),
+      "in stage: behind · not deployed",
+    );
+  });
+
+  it("summarizeLinkedIssues combines GitHub issues and Jira keys without duplicates", () => {
+    assert.equal(
+      summarizeLinkedIssues(makeReadyPr({ issues: ["#1827", "#1831"], jira: ["MTV-1234", "#1827"] })),
+      "#1827, #1831, MTV-1234",
+    );
+  });
+
+  it("includes enriched Status Page card fields and project link in ready Embed", () => {
+    const payload = buildPrReadyAlertMessage({
+      repo: "myk-org/pi-config",
+      project: "pi-config",
+      defaultBranch: "main",
+      statusPageUrl: "http://192.168.10.25:47145/?repo=pi-config",
+      pr: makeReadyPr({
+        author: "myakove",
+        rebase_hint: "up to date with main",
+        threads_open: 0,
+        e2e_note: "all Discord flows green",
+        issues: ["#1827"],
+        jira: ["MTV-900"],
+        stage_status: { stage_state: "latest", deploy_state: "latest" },
+      }),
+      mentionUserIds: ["111222333"],
+      nowMs: 1_750_000_000_000,
+    });
+
+    const embed = payload.embeds[0]!;
+    assert.equal(embed.author?.name, "pi-config · myk-org/pi-config");
+    assert.equal(embed.author?.url, "http://192.168.10.25:47145/?repo=pi-config");
+    const fieldsByName = Object.fromEntries((embed.fields ?? []).map((f) => [f.name, f.value]));
+    assert.ok(fieldsByName.Project?.includes("pi-config"));
+    assert.ok(fieldsByName.Project?.includes("http://192.168.10.25:47145/?repo=pi-config"));
+    assert.equal(fieldsByName.Author, "`myakove`");
+    assert.ok(fieldsByName["Branch & Sync"]?.includes("up to date with main"));
+    assert.equal(fieldsByName.Review, "Qodo approved · 0 open threads");
+    assert.ok(fieldsByName.E2E?.includes("all Discord flows green"));
+    assert.equal(fieldsByName["Stage / Deploy"], "in stage · deployed");
+    assert.equal(fieldsByName.Linked, "#1827, MTV-900");
   });
 });
 
