@@ -45,13 +45,14 @@ import { fileURLToPath } from "node:url";
 
 import {
   DEFAULT_BIND_ADDRESS,
-  formatHostForUrl,
   isAllowedDaemonOrigin,
   isLoopbackBindAddress,
   isLoopbackOrigin,
   isValidDaemonHostHeader,
   parseBindAddress,
+  resolveLanIpv4,
   resolveLocalProbeHost,
+  resolveReachableUrl,
 } from "../extensions/shared/lan-host.ts";
 import { readGlobalAfkPresence, resolveGlobalAfkFilePath } from "../extensions/shared/afk-presence.ts";
 import { createLogger } from "../extensions/shared/logger.ts";
@@ -158,6 +159,7 @@ export interface PidashApiDeps {
   sidecarPort?: number;
   statuspagePort?: number;
   env?: NodeJS.ProcessEnv;
+  interfaces?: Parameters<typeof resolveReachableUrl>[0]["interfaces"];
   now?: () => number;
   probeLocalHttp?: (port: number, urlPath: string, timeoutMs: number, host?: string) => Promise<{ ok: boolean; status: number; body: any } | null>;
   execVersionCmd?: (cmd: string, args: string[], timeoutMs: number) => Promise<string | null>;
@@ -1787,6 +1789,7 @@ export async function collectDaemons(deps: PidashApiDeps, cwd: string) {
   const startupError = deps.getStartupError?.() ?? null;
   const piClients = deps.getPiClients();
 
+  const lanHost = resolveLanIpv4(deps.interfaces);
   const pidash = {
     running: true,
     healthy: !startupError,
@@ -1794,6 +1797,7 @@ export async function collectDaemons(deps: PidashApiDeps, cwd: string) {
     ...(startupError ? { startupError } : {}),
     port: pidashPort,
     bind: pidashBind,
+    url: resolveReachableUrl({ bind: pidashBind, port: pidashPort, interfaces: deps.interfaces }).url,
     sessions: piClients.size,
     browsers: deps.getBrowserCount(),
     uptime: process.uptime(),
@@ -1930,7 +1934,6 @@ export async function collectDaemons(deps: PidashApiDeps, cwd: string) {
             : null,
       }
     : null;
-  const resolvedSpUrlHost = formatHostForUrl(resolveLocalProbeHost(resolvedSpBind));
   const resolvedPidiffBind =
     pidiffRunning && typeof pidiffProbe?.body?.bind === "string" && pidiffProbe.body.bind
       ? (pidiffProbe.body.bind as string)
@@ -1938,6 +1941,7 @@ export async function collectDaemons(deps: PidashApiDeps, cwd: string) {
 
   return {
     cwd,
+    lanHost,
     pidash,
     pidiff: {
       running: pidiffRunning,
@@ -1946,6 +1950,10 @@ export async function collectDaemons(deps: PidashApiDeps, cwd: string) {
       port: pidiffRunning ? pidiffPort : null,
       bind: resolvedPidiffBind,
       pid: pidiffRunning ? pidiffPid : null,
+      url:
+        pidiffRunning && pidiffPort !== null
+          ? resolveReachableUrl({ bind: resolvedPidiffBind, port: pidiffPort, interfaces: deps.interfaces }).url
+          : null,
     },
     statuspage: {
       running: statuspageRunning,
@@ -1954,7 +1962,10 @@ export async function collectDaemons(deps: PidashApiDeps, cwd: string) {
       port: resolvedSpPort,
       bind: resolvedSpBind,
       pid: resolvedSpPid,
-      url: resolvedSpPort ? `http://${resolvedSpUrlHost}:${resolvedSpPort}` : null,
+      url:
+        resolvedSpPort !== null
+          ? resolveReachableUrl({ bind: resolvedSpBind, port: resolvedSpPort, interfaces: deps.interfaces }).url
+          : null,
       hub: statuspageRunning ? Boolean(statuspageBody?.hub) : false,
       repos: statuspageRunning && typeof statuspageBody?.repos === "number" ? (statuspageBody.repos as number) : 0,
       autoRefresh: resolvedSpAutoRefresh,

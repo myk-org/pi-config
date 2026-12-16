@@ -20,7 +20,7 @@ import { Type } from "typebox";
 import { createLogger, type Logger } from "./logger.js";
 import { TOOL_NAMESPACES } from "./tool-namespaces.js";
 import { findJitiPath } from "./find-jiti.js";
-import { formatHostForUrl } from "./lan-host.js";
+import { DEFAULT_BIND_ADDRESS, formatHostForUrl, resolveReachableUrl } from "./lan-host.js";
 import { hasInteractiveTui, isHeadlessChildSession, isLiveExtensionCtx } from "./live-ctx.js";
 import { buildUiDist } from "../../scripts/serve-ui.ts";
 
@@ -596,6 +596,10 @@ export interface DaemonClientAdapter<TConnectData = void> {
   host?: string;
   /** Dynamic daemon host getter (evaluated fresh on connect/probe/restart). */
   getHost?: (ctx?: any) => string;
+  /** Dynamic daemon bind address getter used for resolving user-facing display URLs. */
+  getBind?: (ctx?: any) => string;
+  /** Optional custom user-facing display URL resolver (defaults to `resolveReachableUrl({ bind, port }).url`). */
+  getDisplayUrl?: (port: number, ctx?: any) => string;
   /** Dynamic enable predicate (evaluated fresh on connect, commands, and live settings updates). */
   isEnabled?: (ctx?: any) => boolean;
   /** Unref pending and open HTTP/WebSocket sockets so optional attach-only clients never block process exit. */
@@ -711,6 +715,11 @@ export function createDaemonClient<TConnectData = void>(
   const reconnectPollIntervalMs = adapter.reconnectPollIntervalMs ?? DEFAULT_RECONNECT_POLL_INTERVAL_MS;
   const restartWaitMs = adapter.restartWaitMs ?? DEFAULT_RESTART_WAIT_MS;
   const resolveHost = (ctx?: any): string => ((adapter.getHost?.(ctx) ?? adapter.host) || "").trim() || "127.0.0.1";
+  const resolveDisplayUrl = (port: number, ctx?: any): string => {
+    if (adapter.getDisplayUrl) return adapter.getDisplayUrl(port, ctx);
+    const bind = adapter.getBind ? adapter.getBind(ctx) : (adapter.getHost?.(ctx) ?? adapter.host ?? DEFAULT_BIND_ADDRESS);
+    return resolveReachableUrl({ bind, port }).url;
+  };
   const resolvePort = (ctx?: any): number | undefined => adapter.getPort ? adapter.getPort(ctx) : adapter.port;
   const resolveEnabled = (ctx?: any): boolean => (adapter.isEnabled ? adapter.isEnabled(ctx) : true);
   const createWs = adapter.createWebSocket ?? defaultCreateWebSocket;
@@ -1087,7 +1096,7 @@ export function createDaemonClient<TConnectData = void>(
           port: livePort,
           running: true,
           connected,
-          text: `${adapter.name} already running at http://localhost:${livePort}`,
+          text: `${adapter.name} already running at ${resolveDisplayUrl(livePort, ctx)}`,
         };
       }
       const port = await adapter.spawn(ctx, { mode: "start", preferredPort: null });
@@ -1100,7 +1109,7 @@ export function createDaemonClient<TConnectData = void>(
           port,
           running: true,
           connected,
-          text: `${adapter.name} started at http://localhost:${port}`,
+          text: `${adapter.name} started at ${resolveDisplayUrl(port, ctx)}`,
         };
       }
       return {
@@ -1127,7 +1136,7 @@ export function createDaemonClient<TConnectData = void>(
           port,
           running: true,
           connected,
-          text: `${adapter.name} restarted at http://localhost:${port}`,
+          text: `${adapter.name} restarted at ${resolveDisplayUrl(port, ctx)}`,
         };
       }
       return {
@@ -1143,7 +1152,7 @@ export function createDaemonClient<TConnectData = void>(
     const running = statusPort ? await probeHealth(statusPort, ctx) : false;
     let msg = `Server: ${running ? "running" : "stopped"}\nPort: ${statusPort || "(none)"}\n`;
     msg += `Extension: ${connected ? "connected" : "disconnected"}`;
-    if (statusPort) msg += `\nURL: http://localhost:${statusPort}`;
+    if (statusPort) msg += `\nURL: ${resolveDisplayUrl(statusPort, ctx)}`;
     return { ok: true, port: statusPort, running, connected, text: msg };
   }
 

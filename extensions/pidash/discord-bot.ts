@@ -14,7 +14,8 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { createRequire } from "node:module";
 import { createLogger } from "../shared/logger.ts";
-import { DEFAULT_BIND_ADDRESS, resolveLanIpv4, resolveReachableUrl } from "../shared/lan-host.ts";
+import { DEFAULT_BIND_ADDRESS, resolveReachableUrl } from "../shared/lan-host.ts";
+import { getSetting } from "../orchestrator/project-settings.ts";
 import { chunkDiscordText, NO_MENTIONS, truncateLine, DISCORD_TEXT_LIMIT } from "./discord-format.ts";
 import {
   classifyAttachment,
@@ -65,6 +66,35 @@ const TYPING_REFRESH_MS = 8000;
 /** One "not authorized" reply per user per window, not per message. */
 const UNAUTHORIZED_NOTICE_MS = 10 * 60 * 1000;
 const PICKER_CONTEXT_LIMIT = 50;
+
+/**
+ * Resolve the user-reachable PiDiff URL for Discord links (`/diff`, status card) using
+ * the configured `pidiff_bind` (matching the TUI QR code via `resolveReachableUrl`).
+ */
+export function resolveDiscordDiffUrl(
+  port: number | undefined | null,
+  opts?: {
+    bind?: string | null;
+    cwd?: string;
+    env?: Record<string, string | undefined>;
+    interfaces?: Parameters<typeof resolveReachableUrl>[0]["interfaces"];
+  },
+): ReturnType<typeof resolveReachableUrl> | null {
+  if (!port) return null;
+  let bind = (opts?.bind ?? "").trim();
+  if (!bind) {
+    try {
+      const setting = getSetting(opts?.cwd || process.cwd(), "pidiff_bind");
+      if (typeof setting === "string" && setting.trim()) bind = setting.trim();
+    } catch {
+      /* ignore settings lookup errors */
+    }
+  }
+  if (!bind) {
+    bind = ((opts?.env ?? process.env).PI_PIDIFF_BIND || "").trim() || DEFAULT_BIND_ADDRESS;
+  }
+  return resolveReachableUrl({ bind, port, interfaces: opts?.interfaces });
+}
 
 /** Commands whose answer arrives as a broadcast event, with the exact type. */
 const PASSTHROUGH: Record<string, { command: string; eventType: string; label: string }> = {
@@ -217,10 +247,6 @@ export function setupDiscordBot(opts: {
     if (state.typingSafety) clearTimeout(state.typingSafety);
     state.typingInterval = null;
     state.typingSafety = null;
-  }
-
-  function lanHost(): string | null {
-    return resolveLanIpv4();
   }
 
   async function isReachable(rawUrl: string): Promise<boolean> {
@@ -736,9 +762,12 @@ export function setupDiscordBot(opts: {
     const candidates: Array<{ label: string; url: string }> = [];
     const dashboard = dashboardUrl();
     if (dashboard) candidates.push({ label: "Dashboard", url: dashboard });
-    const host = lanHost();
-    if (session.diffPort && host) {
-      candidates.push({ label: "Diff", url: `http://${host}:${session.diffPort}` });
+    const diff = resolveDiscordDiffUrl(session.diffPort, {
+      bind: (opts as { pidiffBind?: string }).pidiffBind,
+      cwd: session.cwd,
+    });
+    if (diff && !diff.isLoopback) {
+      candidates.push({ label: "Diff", url: diff.url });
     }
     const reachable = await Promise.all(candidates.map((candidate) => isReachable(candidate.url)));
     candidates.forEach((candidate, index) => {
@@ -1120,8 +1149,12 @@ export function setupDiscordBot(opts: {
     }
 
     if (name === "diff") {
-      await acknowledge(interaction, session.diffPort
-        ? `Diff viewer: http://localhost:${session.diffPort}`
+      const diff = resolveDiscordDiffUrl(session.diffPort, {
+        bind: (opts as { pidiffBind?: string }).pidiffBind,
+        cwd: session.cwd,
+      });
+      await acknowledge(interaction, diff
+        ? `Diff viewer: ${diff.url}`
         : "No diff viewer for this session.");
       return;
     }

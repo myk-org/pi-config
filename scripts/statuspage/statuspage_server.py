@@ -45,7 +45,7 @@ import sys
 import threading
 import time
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from html import escape as html_escape
@@ -631,6 +631,58 @@ def _is_allowed_origin(origin: str | None, host: str | None) -> bool:
     return parsed.netloc.lower() == host.strip().lower()
 
 
+_LAN_UNSET = object()
+
+
+def resolve_lan_ipv4(candidates: Iterable[str] | None = None) -> str | None:
+    """Resolve the host's first non-internal IPv4 address (matching `resolveLanIpv4()` in lan-host.ts).
+
+    Prefers non-link-local IPv4 addresses over `169.254.x.x` link-local fallbacks.
+    """
+    if candidates is None:
+        discovered: list[str] = []
+        # Kernel routing-table lookup (UDP connect transmits zero packets) finds the primary LAN IPv4.
+        try:
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+                sock.connect(("10.255.255.255", 1))
+                ip = sock.getsockname()[0]
+                if ip:
+                    discovered.append(ip)
+        except OSError:
+            pass
+        # Hostname lookup fallback covers offline hosts without a default route.
+        try:
+            for info in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET):
+                addr = info[4][0]
+                if isinstance(addr, str) and addr and addr not in discovered:
+                    discovered.append(addr)
+        except OSError:
+            pass
+        candidates = discovered
+
+    link_local_fallback: str | None = None
+    for raw in candidates:
+        if not isinstance(raw, str):
+            continue
+        cleaned = raw.strip()
+        if not cleaned:
+            continue
+        try:
+            parsed_ip = ipaddress.ip_address(cleaned)
+        except ValueError:
+            continue
+        if not isinstance(parsed_ip, ipaddress.IPv4Address):
+            continue
+        if parsed_ip.is_loopback or parsed_ip.is_unspecified:
+            continue
+        if parsed_ip.is_link_local:
+            if link_local_fallback is None:
+                link_local_fallback = str(parsed_ip)
+            continue
+        return str(parsed_ip)
+    return link_local_fallback
+
+
 def _format_local_url_host(bind: str) -> str:
     if _is_wildcard_bind(bind):
         return "[::1]" if ":" in bind else "127.0.0.1"
@@ -639,15 +691,54 @@ def _format_local_url_host(bind: str) -> str:
     return f"[{bind}]" if ":" in bind else bind
 
 
-def write_lockfile(path: Path, port: int, *, hub: bool, bind: str = "127.0.0.1") -> None:
+def _format_display_url_host(bind: str, *, lan_ipv4: str | None | object = _LAN_UNSET) -> str:
+    """Resolve the user-facing URL host for ``bind`` (matching `resolveReachableUrl()` in lan-host.ts).
+
+    Internal same-host probes MUST keep using ``_format_local_url_host``; user-facing links and
+    lockfile/display URLs resolve wildcard binds (`0.0.0.0` / `::`) to the host's LAN IPv4,
+    falling back to `127.0.0.1` / `[::1]` only when bound to loopback or when no LAN IPv4 exists.
+    """
+    cleaned = _parse_bind_address(bind) or "127.0.0.1"
+    if _is_wildcard_bind(cleaned):
+        resolved_lan = (
+            resolve_lan_ipv4() if lan_ipv4 is _LAN_UNSET else (lan_ipv4 if isinstance(lan_ipv4, str) else None)
+        )
+        if resolved_lan:
+            return f"[{resolved_lan}]" if ":" in resolved_lan else resolved_lan
+        return "[::1]" if ":" in cleaned else "127.0.0.1"
+    if _is_loopback_bind(cleaned):
+        return "[::1]" if ":" in cleaned else cleaned
+    return f"[{cleaned}]" if ":" in cleaned else cleaned
+
+
+def resolve_reachable_url(
+    bind: str,
+    port: int,
+    *,
+    path: str = "",
+    lan_ipv4: str | None | object = _LAN_UNSET,
+) -> str:
+    """Build the user-facing reachable HTTP URL for a statuspage daemon."""
+    host = _format_display_url_host(bind, lan_ipv4=lan_ipv4)
+    url_path = "" if not path else (path if path.startswith("/") else f"/{path}")
+    return f"http://{host}:{int(port)}{url_path}"
+
+
+def write_lockfile(
+    path: Path,
+    port: int,
+    *,
+    hub: bool,
+    bind: str = "127.0.0.1",
+    lan_ipv4: str | None | object = _LAN_UNSET,
+) -> None:
     """Atomically write ``~/.pi/statuspage-server.lock`` with owner-only permissions."""
     path.parent.mkdir(parents=True, exist_ok=True)
-    url_host = _format_local_url_host(bind)
     payload = {
         "pid": os.getpid(),
         "port": int(port),
         "bind": bind,
-        "url": f"http://{url_host}:{int(port)}",
+        "url": resolve_reachable_url(bind, int(port), lan_ipv4=lan_ipv4),
         "hub": bool(hub),
         "startedAt": datetime.now(UTC).isoformat(timespec="seconds"),
     }
@@ -1713,14 +1804,14 @@ class StatusPageHandler(BaseHTTPRequestHandler):
                     daemon=True,
                 ).start()
             port = self.server.server_port
-            url_host = _format_local_url_host(getattr(self.server, "bind_address", "127.0.0.1"))
+            bind_addr = getattr(self.server, "bind_address", "127.0.0.1")
             self._send_json(
                 201 if created else 200,
                 {
                     "ok": True,
                     "created": created,
                     "repo": _repo_summary_entry(target),
-                    "url": f"http://{url_host}:{port}/?repo={target.slug}",
+                    "url": resolve_reachable_url(bind_addr, port, path=f"/?repo={target.slug}"),
                 },
             )
             return
@@ -1937,9 +2028,9 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def _try_register_remote(port: int, specs: list[str]) -> tuple[bool, list[str]]:
+def _try_register_remote(port: int, specs: list[str], bind: str = "127.0.0.1") -> tuple[bool, list[str]]:
     """If a hub is already running on ``port``, register ``specs`` via POST /api/repos."""
-    base = f"http://127.0.0.1:{port}"
+    base = f"http://{_format_local_url_host(bind)}:{port}"
     try:
         with urlopen(f"{base}/repos.json", timeout=1.5) as resp:
             info = json.loads(resp.read().decode("utf-8"))
@@ -1966,7 +2057,7 @@ def _try_register_remote(port: int, specs: list[str]) -> tuple[bool, list[str]]:
             with urlopen(req, timeout=5.0) as resp:
                 res = json.loads(resp.read().decode("utf-8"))
             slug = (res.get("repo") or {}).get("slug") or label
-            url = res.get("url") or f"{base}/?repo={slug}"
+            url = res.get("url") or resolve_reachable_url(bind, port, path=f"/?repo={slug}")
             action = "registered" if res.get("created") else "already registered"
             lines.append(f"statuspage hub: {action} {slug} -> {url}")
         except (HTTPError, URLError, OSError, json.JSONDecodeError) as exc:
@@ -2043,7 +2134,7 @@ def main(argv: list[str] | None = None) -> int:
         return 2
 
     if args.register_dirs:
-        handled, lines = _try_register_remote(args.port, list(args.register_dirs))
+        handled, lines = _try_register_remote(args.port, list(args.register_dirs), bind=bind_address)
         if handled:
             for line in lines:
                 print(line, flush=True)
@@ -2145,9 +2236,10 @@ def main(argv: list[str] | None = None) -> int:
         mode_desc = f"multi-repo ({', '.join(t.slug for t in targets)})"
     else:
         mode_desc = str(targets[0].out_dir) if targets else "empty"
-    display_host = f"[{bind_address}]" if ":" in bind_address else bind_address
+    display_url = resolve_reachable_url(bind_address, bound_port, path="/index.html")
+    bind_note = f" (bind {bind_address})" if _is_wildcard_bind(bind_address) else ""
     print(
-        f"statuspage: http://{display_host}:{bound_port}/index.html "
+        f"statuspage: {display_url}{bind_note} "
         f"[{mode_desc}] (GET /api/health, GET /api/usage, POST /refresh, "
         f"POST /api/repos, GET /events, GET /last-refresh)",
         flush=True,

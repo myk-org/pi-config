@@ -26,6 +26,7 @@ import {
   formatHostForUrl,
   parseBindAddress,
   resolveLocalProbeHost,
+  resolveReachableUrl,
 } from "../shared/lan-host.js";
 import { createLogger } from "../shared/logger.js";
 import { markHumanRelayedPrompt, resolveBridgeSessionKey } from "../shared/session-bridge.js";
@@ -166,6 +167,15 @@ export function registerPidiff(pi: ExtensionAPI, opts: PidiffRegisterOptions = {
     if (hasExplicitHostEnv) return resolvePidiffHost(registrationEnv);
     return resolveLocalProbeHost(getPidiffBind(ctx));
   };
+  const getPidiffDisplayUrl = (port: number, ctx?: any): string => {
+    if (hasExplicitHostEnv) {
+      const explicit = resolvePidiffHost(registrationEnv);
+      return parseBindAddress(explicit)
+        ? resolveReachableUrl({ bind: explicit, port }).url
+        : `http://${formatHostForUrl(explicit)}:${port}`;
+    }
+    return resolveReachableUrl({ bind: getPidiffBind(ctx), port }).url;
+  };
 
   let lockDir = ""; // TUI-owned management lock dir (.pi/run); never points to shared repo dir for supervised peers
   let legacyLockDir = ""; // Pre-#1020 read-only fallback (.pi/tmp) for TUI-owned management
@@ -192,8 +202,7 @@ export function registerPidiff(pi: ExtensionAPI, opts: PidiffRegisterOptions = {
     try {
       if (ctx?.hasUI && activePort) {
         const portSnapshot = activePort;
-        const linkHost = formatHostForUrl(getPidiffHost(ctx));
-        const link = hyperlink("pi-diff", `http://${linkHost}:${portSnapshot}`);
+        const link = hyperlink("pi-diff", getPidiffDisplayUrl(portSnapshot, ctx));
         const label = ICON_DIFF ? `${ICON_DIFF} ${link}` : link;
         ctx.ui.setStatus("8-diff", ctx.ui.theme.fg("accent", label));
         setSlotTooltip("pidiff", (theme, termRows, termCols) => {
@@ -246,6 +255,8 @@ export function registerPidiff(pi: ExtensionAPI, opts: PidiffRegisterOptions = {
     settingKey: "pidiff_enable",
     statusKey: "8-diff",
     getHost: (ctx) => getPidiffHost(ctx),
+    getBind: (ctx) => getPidiffBind(ctx),
+    getDisplayUrl: (port, ctx) => getPidiffDisplayUrl(port, ctx),
     isEnabled: (ctx) => isPidiffEnabled(ctx),
     log,
     reconnectPollIntervalMs: opts.reconnectPollIntervalMs,
@@ -443,11 +454,12 @@ export function registerPidiff(pi: ExtensionAPI, opts: PidiffRegisterOptions = {
       }
       if (ctx?.hasUI && isLiveExtensionCtx(ctx)) {
         const displayHost = nextBind.includes(":") ? `[${nextBind}]` : nextBind;
+        const displayUrl = res.port ? getPidiffDisplayUrl(res.port, effectiveCtx) : "";
         ctx.ui.notify(
           res.ok
             ? (needsRestart
-              ? `pidiff rebound to ${displayHost}${res.port ? `:${res.port}` : ""}`
-              : `pidiff started (${displayHost}${res.port ? `:${res.port}` : ""})`)
+              ? `pidiff rebound to ${displayHost}${res.port ? `:${res.port}` : ""}${displayUrl ? ` (${displayUrl})` : ""}`
+              : res.text)
             : res.text,
           res.ok ? "info" : "warning",
         );

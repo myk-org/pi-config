@@ -1096,14 +1096,17 @@ function isLoopbackHostValue(host: string): boolean {
  *     `"[::1]"` for IPv6 loopback, and `defaultHost` (or the concrete `127.x` IP) for IPv4 loopback.
  *   - Concrete non-loopback `targetBind` (e.g. a Tailscale/LAN IP): returns that exact IP (bracketed
  *     for IPv6) rather than blindly substituting `browserHostname`.
- *   - Wildcard `targetBind` (`0.0.0.0`, `::`): falls through to `browserHostname`.
- * - When `targetBind` is omitted or wildcard: preserves `defaultHost` on empty or IPv4/localhost
+ *   - Wildcard `targetBind` (`0.0.0.0`, `::`): honors a non-loopback `browserHostname` when accessed
+ *     remotely, otherwise uses `lanHost` (matching the TUI QR code) when available, falling back to
+ *     `defaultHost` / `"[::1]"`.
+ * - When `targetBind` is omitted: preserves `defaultHost` on empty or IPv4/localhost
  *   loopback browsers, and rewrites to `browserHostname` (bracketed for IPv6) otherwise.
  */
 export function resolveCrossDaemonHost(
   browserHostname?: string | null,
   defaultHost = "127.0.0.1",
   targetBind?: string | null,
+  lanHost?: string | null,
 ): string | null {
   const rawBind = (targetBind ?? "").trim();
   const bareBind = rawBind.startsWith("[") && rawBind.endsWith("]") ? rawBind.slice(1, -1) : rawBind;
@@ -1112,7 +1115,11 @@ export function resolveCrossDaemonHost(
   const bareBrowser = validBrowser.startsWith("[") && validBrowser.endsWith("]")
     ? validBrowser.slice(1, -1)
     : validBrowser;
+  const rawLan = (lanHost ?? "").trim();
+  const validLan = rawLan && !/[\s/?#@\\]/.test(rawLan) ? rawLan : "";
+  const bareLan = validLan.startsWith("[") && validLan.endsWith("]") ? validLan.slice(1, -1) : validLan;
 
+  let wildcardBind = false;
   if (bareBind && !/[\s/?#@\\]/.test(bareBind)) {
     if (isLoopbackHostValue(bareBind)) {
       if (bareBrowser && !isLoopbackHostValue(bareBrowser)) return null;
@@ -1124,8 +1131,15 @@ export function resolveCrossDaemonHost(
     if (!isWildcardBindHost(bareBind)) {
       return bareBind.includes(":") ? `[${bareBind}]` : bareBind;
     }
+    wildcardBind = true;
   }
 
+  if (bareBrowser && !isLoopbackHostValue(bareBrowser)) {
+    return bareBrowser.includes(":") ? `[${bareBrowser}]` : bareBrowser;
+  }
+  if (wildcardBind && bareLan && !isLoopbackHostValue(bareLan)) {
+    return bareLan.includes(":") ? `[${bareLan}]` : bareLan;
+  }
   if (!bareBrowser) return defaultHost;
   const canonBrowser = normalizeHostForCheck(bareBrowser);
   if (canonBrowser === "localhost" || canonBrowser === "127.0.0.1") return defaultHost;
@@ -1140,10 +1154,11 @@ export function buildStatuspageUrl(
   fallbackPort?: number | null,
   browserHostname?: string | null,
   targetBind?: string | null,
+  lanHost?: string | null,
 ): string | null {
   const port = session.statuspagePort || fallbackPort || null;
   if (!port) return null;
-  const host = resolveCrossDaemonHost(browserHostname, "127.0.0.1", targetBind);
+  const host = resolveCrossDaemonHost(browserHostname, "127.0.0.1", targetBind, lanHost);
   if (!host) return null;
   const slug = deriveStatuspageRepoSlug(session);
   return slug
@@ -1224,9 +1239,10 @@ export function buildStatuspageUsageUrl(
     session?: string | null;
   },
   targetBind?: string | null,
+  lanHost?: string | null,
 ): string | null {
   if (!statuspagePort) return null;
-  const host = resolveCrossDaemonHost(browserHostname, "127.0.0.1", targetBind);
+  const host = resolveCrossDaemonHost(browserHostname, "127.0.0.1", targetBind, lanHost);
   if (!host) return null;
   const params = new URLSearchParams({ view: "usage" });
   const rawFrom = (scope?.from ?? "").trim();
