@@ -6,6 +6,8 @@
  * decisions live here; the wiring stays in discord-bot.ts.
  */
 
+import * as fs from "node:fs";
+import * as path from "node:path";
 import { createLogger } from "../shared/logger.ts";
 import { resolveVoiceSttConfig, type DiscordVoiceSttConfig } from "./discord-voice.ts";
 
@@ -167,4 +169,30 @@ export function parseEnvFile(
     });
   }
   return out;
+}
+
+/**
+ * Load `~/.pi/discord.env` (or `PIDASH_DISCORD_ENV_FILE`) with single-pass `${VAR}`
+ * expansion against `env` and merge process/override env on top without mutating `env`.
+ */
+export function loadMergedDiscordEnv(
+  env: Record<string, string | undefined> = process.env,
+  home: string | undefined = env.HOME,
+): Record<string, string | undefined> {
+  const envFile = env.PIDASH_DISCORD_ENV_FILE || (home ? path.join(home, ".pi", "discord.env") : "");
+  let fileEnv: Record<string, string> = {};
+  if (envFile) {
+    try {
+      if (fs.existsSync(envFile)) {
+        fileEnv = parseEnvFile(fs.readFileSync(envFile, "utf8"), env);
+      }
+    } catch (error) {
+      log.warn("failed to read discord env file", { error: String(error) });
+      fileEnv = {};
+    }
+  }
+  return {
+    ...fileEnv,
+    ...Object.fromEntries(Object.entries(env).filter(([, v]) => v !== undefined)),
+  };
 }

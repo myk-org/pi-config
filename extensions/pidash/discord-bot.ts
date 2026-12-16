@@ -150,6 +150,7 @@ import { deliverOutboundAttachment, planOutboundResponse } from "./discord-outbo
 import {
   formatVoiceTranscriptEchoChunks,
   getVoiceSttPublicStatus,
+  resolveVoiceSttConfig,
   transcribeVoiceAudio,
   VOICE_STT_UNCONFIGURED_HINT,
 } from "./discord-voice.ts";
@@ -284,10 +285,15 @@ export function setupDiscordBot(opts: {
 
   const resolved = resolveDiscordConfig(process.env, home);
   if (!resolved.ok) {
-    log.info("discord bot disabled", { reason: resolved.reason });
+    const standaloneVoice = getVoiceSttPublicStatus(resolveVoiceSttConfig(process.env));
+    log.info("discord bot disabled", {
+      reason: resolved.reason,
+      voiceSttConfigured: standaloneVoice.voiceSttConfigured,
+    });
     return {
       getStatus: (cwd?: string | null) => ({
         ...DISABLED_DISCORD_STATUS,
+        ...standaloneVoice,
         askDelayMinutes: resolveDiscordAskDelayMinutes(cwd ?? null),
         mappedSessions: [],
         mappedSubagents: [],
@@ -302,8 +308,16 @@ export function setupDiscordBot(opts: {
   try {
     _require.resolve("discord.js");
   } catch {
+    const standaloneVoice = getVoiceSttPublicStatus(config.voiceStt);
     log.error("discord.js is not installed — Discord bot disabled");
-    return { getStatus: () => ({ ...DISABLED_DISCORD_STATUS, mappedSessions: [], mappedSubagents: [] }) };
+    return {
+      getStatus: () => ({
+        ...DISABLED_DISCORD_STATUS,
+        ...standaloneVoice,
+        mappedSessions: [],
+        mappedSubagents: [],
+      }),
+    };
   }
 
   const {
