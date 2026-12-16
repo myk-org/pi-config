@@ -581,6 +581,8 @@ export interface SessionRequestOptions<T = any> {
   eventType: string;
   timeoutMs?: number;
   requestIdPrefix?: string;
+  /** Optional extra fields merged into the outgoing `pidash-command` payload. */
+  payload?: Record<string, unknown>;
   /** Optional validator/extractor: return undefined to keep waiting for a matching event. */
   match?: (event: any) => T | undefined;
 }
@@ -636,7 +638,7 @@ export function requestSessionEvent<T = any>(
     unsubscribe = transport.subscribeEvents(hook);
     let sent = false;
     try {
-      sent = transport.sendCommand(opts.sessionId, { command: opts.command, requestId });
+      sent = transport.sendCommand(opts.sessionId, { ...(opts.payload ?? {}), command: opts.command, requestId });
     } catch (error) {
       log.warn("session request send failed", { sessionId: opts.sessionId, command: opts.command, error: String(error) });
       sent = false;

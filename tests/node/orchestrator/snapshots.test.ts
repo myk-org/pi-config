@@ -54,6 +54,7 @@ interface MockHarness {
   pi: any;
   commands: Map<string, { description: string; handler: (args: string, ctx: any) => Promise<void> }>;
   hooks: Map<string, Array<(...args: any[]) => any>>;
+  eventBus: Map<string, Array<(data: unknown) => void>>;
   notifications: Array<{ msg: string; level: string }>;
   messages: Array<{ content: string; customType: string }>;
   emit: (eventName: string, event: any, ctx: any) => Promise<void>;
@@ -63,6 +64,7 @@ interface MockHarness {
 function createHarness(): MockHarness {
   const commands = new Map<string, { description: string; handler: (args: string, ctx: any) => Promise<void> }>();
   const hooks = new Map<string, Array<(...args: any[]) => any>>();
+  const eventBus = new Map<string, Array<(data: unknown) => void>>();
   const notifications: Array<{ msg: string; level: string }> = [];
   const messages: Array<{ content: string; customType: string }> = [];
 
@@ -71,6 +73,18 @@ function createHarness(): MockHarness {
       const list = hooks.get(eventName) ?? [];
       list.push(handler);
       hooks.set(eventName, list);
+    },
+    events: {
+      on(channel: string, handler: (data: unknown) => void) {
+        const list = eventBus.get(channel) ?? [];
+        list.push(handler);
+        eventBus.set(channel, list);
+      },
+      emit(channel: string, data: unknown) {
+        for (const fn of eventBus.get(channel) ?? []) {
+          fn(data);
+        }
+      },
     },
     registerCommand(name: string, opts: { description: string; handler: (args: string, ctx: any) => Promise<void> }) {
       commands.set(name, opts);
@@ -97,7 +111,7 @@ function createHarness(): MockHarness {
     },
   });
 
-  return { pi, commands, hooks, notifications, messages, emit, makeCtx };
+  return { pi, commands, hooks, eventBus, notifications, messages, emit, makeCtx };
 }
 
 async function runTurn(
@@ -833,5 +847,50 @@ describe("orchestrator turn snapshots (/undo & /redo)", () => {
     assert.equal(harness.messages.length, 1);
     assert.equal(harness.messages[0]!.customType, "snapshots");
     assert.match(harness.messages[0]!.content, /Undid turn: "Headless edit"/);
+  });
+
+  it("emits correlated pidash:snapshot-op-result after pidash:snapshot-op undo", async () => {
+    const repo = initRepo(makeTempDir("pi-snap-pidash-undo-"));
+    const harness = createHarness();
+    registerSnapshots(harness.pi);
+    const ctx = harness.makeCtx(repo, "sess-pidash-1");
+
+    await runTurn(harness, ctx, "Remote edit", "write", () => {
+      writeFileSync(join(repo, "README.md"), "# remote\n");
+    });
+
+    const resultPromise = new Promise<any>((resolve) => {
+      harness.pi.events.on("pidash:snapshot-op-result", resolve);
+    });
+    const req = { action: "undo", requestId: "req-undo-1", ctx, handled: false };
+    harness.pi.events.emit("pidash:snapshot-op", req);
+    assert.equal(req.handled, true);
+
+    const res = await resultPromise;
+    assert.equal(res.requestId, "req-undo-1");
+    assert.equal(res.ok, true);
+    assert.equal(res.action, "undo");
+    assert.match(res.message, /Undid turn: "Remote edit"/);
+    assert.equal(readFileSync(join(repo, "README.md"), "utf-8"), "# initial\n");
+  });
+
+  it("reports unavailable via pidash:snapshot-op-result when redo stack is empty", async () => {
+    const repo = initRepo(makeTempDir("pi-snap-pidash-redo-"));
+    const harness = createHarness();
+    registerSnapshots(harness.pi);
+    const ctx = harness.makeCtx(repo, "sess-pidash-2");
+
+    const resultPromise = new Promise<any>((resolve) => {
+      harness.pi.events.on("pidash:snapshot-op-result", resolve);
+    });
+    const req = { action: "redo", requestId: "req-redo-1", ctx, handled: false };
+    harness.pi.events.emit("pidash:snapshot-op", req);
+    assert.equal(req.handled, true);
+
+    const res = await resultPromise;
+    assert.equal(res.requestId, "req-redo-1");
+    assert.equal(res.ok, false);
+    assert.equal(res.action, "redo");
+    assert.match(res.message, /Nothing to redo/);
   });
 });

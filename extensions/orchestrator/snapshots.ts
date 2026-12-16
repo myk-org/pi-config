@@ -78,6 +78,17 @@ export interface RestoreResult {
   error?: string;
 }
 
+export interface SnapshotOpResult {
+  ok: boolean;
+  action: "undo" | "redo";
+  level: "info" | "warning" | "error";
+  message: string;
+  restored: string[];
+  removed: string[];
+  undoRemaining: number;
+  redoRemaining: number;
+}
+
 export interface SnapshotGitOptions {
   /** Override async git timeout in ms (defaults to PI_TURN_SNAPSHOTS_TIMEOUT_MS or 30000ms). */
   timeoutMs?: number;
@@ -1134,24 +1145,35 @@ export function registerSnapshots(pi: ExtensionAPI, opts: RegisterSnapshotsOptio
     }
   });
 
-  pi.registerCommand("undo", {
-    description: "Revert working-tree file changes from the last mutating turn (preserves staged index, unrelated edits & gitignored files)",
-    handler: async (_args, ctx) => {
-      const cwd = ctx?.cwd || process.cwd();
-      if (!isSnapshotsEnabled(cwd)) {
-        emitOutput(pi, ctx, "Turn snapshots are disabled (turn_snapshots=false).", "warning");
-        return;
-      }
-      const state = getState(ctx);
+  async function executeSnapshotAction(action: "undo" | "redo", ctx: any): Promise<SnapshotOpResult> {
+    const cwd = ctx?.cwd || process.cwd();
+    const state = getState(ctx);
+    if (!isSnapshotsEnabled(cwd)) {
+      return {
+        ok: false,
+        action,
+        level: "warning",
+        message: "Turn snapshots are disabled (turn_snapshots=false).",
+        restored: [],
+        removed: [],
+        undoRemaining: state.undoStack.length,
+        redoRemaining: state.redoStack.length,
+      };
+    }
+
+    if (action === "undo") {
       if (state.undoStack.length === 0) {
         const extra = state.lastCaptureError ? ` (last snapshot capture failed: ${state.lastCaptureError})` : "";
-        emitOutput(
-          pi,
-          ctx,
-          `Nothing to undo — no file-mutating turns recorded in this session.${extra}`,
-          "info",
-        );
-        return;
+        return {
+          ok: false,
+          action,
+          level: "info",
+          message: `Nothing to undo — no file-mutating turns recorded in this session.${extra}`,
+          restored: [],
+          removed: [],
+          undoRemaining: 0,
+          redoRemaining: state.redoStack.length,
+        };
       }
       const entry = state.undoStack[state.undoStack.length - 1]!;
       const result = await restoreShadowTree(entry.repoRoot, entry.postTree, entry.preTree, {
@@ -1160,8 +1182,16 @@ export function registerSnapshots(pi: ExtensionAPI, opts: RegisterSnapshotsOptio
       });
       if (!result.ok) {
         log.error("snapshot_undo_failed", { error: result.error, repoRoot: entry.repoRoot });
-        emitOutput(pi, ctx, `Failed to undo turn snapshot: ${result.error || "unknown error"}`, "error");
-        return;
+        return {
+          ok: false,
+          action,
+          level: "error",
+          message: `Failed to undo turn snapshot: ${result.error || "unknown error"}`,
+          restored: [],
+          removed: [],
+          undoRemaining: state.undoStack.length,
+          redoRemaining: state.redoStack.length,
+        };
       }
       state.undoStack.pop();
       state.redoStack.push(entry);
@@ -1182,53 +1212,123 @@ export function registerSnapshots(pi: ExtensionAPI, opts: RegisterSnapshotsOptio
         undoRemaining: state.undoStack.length,
         redoAvailable: state.redoStack.length,
       });
-      emitOutput(pi, ctx, summary, "info");
+      return {
+        ok: true,
+        action,
+        level: "info",
+        message: summary,
+        restored: result.restored,
+        removed: result.removed,
+        undoRemaining: state.undoStack.length,
+        redoRemaining: state.redoStack.length,
+      };
+    }
+
+    if (state.redoStack.length === 0) {
+      return {
+        ok: false,
+        action,
+        level: "info",
+        message: "Nothing to redo.",
+        restored: [],
+        removed: [],
+        undoRemaining: state.undoStack.length,
+        redoRemaining: 0,
+      };
+    }
+    const entry = state.redoStack[state.redoStack.length - 1]!;
+    const result = await restoreShadowTree(entry.repoRoot, entry.preTree, entry.postTree, {
+      ...gitOpts,
+      originallyIgnored: entry.originallyIgnored,
+    });
+    if (!result.ok) {
+      log.error("snapshot_redo_failed", { error: result.error, repoRoot: entry.repoRoot });
+      return {
+        ok: false,
+        action,
+        level: "error",
+        message: `Failed to redo turn snapshot: ${result.error || "unknown error"}`,
+        restored: [],
+        removed: [],
+        undoRemaining: state.undoStack.length,
+        redoRemaining: state.redoStack.length,
+      };
+    }
+    state.redoStack.pop();
+    state.undoStack.push(entry);
+    while (state.undoStack.length > maxStack) {
+      state.undoStack.shift();
+    }
+    const summary = formatSnapshotActionSummary(
+      "Redid",
+      entry,
+      result,
+      state.undoStack.length,
+      state.redoStack.length,
+    );
+    log.info("snapshot_redo_applied", {
+      repoRoot: entry.repoRoot,
+      restored: result.restored.length,
+      removed: result.removed.length,
+      undoAvailable: state.undoStack.length,
+      redoRemaining: state.redoStack.length,
+    });
+    return {
+      ok: true,
+      action,
+      level: "info",
+      message: summary,
+      restored: result.restored,
+      removed: result.removed,
+      undoRemaining: state.undoStack.length,
+      redoRemaining: state.redoStack.length,
+    };
+  }
+
+  pi.events?.on?.("pidash:snapshot-op", (data: unknown) => {
+    const req = data as { action?: unknown; requestId?: unknown; ctx?: any; handled?: boolean } | null;
+    if (!req || (req.action !== "undo" && req.action !== "redo")) return;
+    req.handled = true;
+    const action = req.action;
+    const requestId = typeof req.requestId === "string" ? req.requestId : undefined;
+    void executeSnapshotAction(action, req.ctx)
+      .then((res) => {
+        if (res.ok) emitOutput(pi, req.ctx, res.message, res.level);
+        pi.events?.emit?.("pidash:snapshot-op-result", {
+          ...(requestId ? { requestId } : {}),
+          ...res,
+        });
+      })
+      .catch((err: any) => {
+        const msg = err instanceof Error ? err.message : String(err);
+        log.error("snapshot_pidash_op_exception", { action, error: msg });
+        pi.events?.emit?.("pidash:snapshot-op-result", {
+          ...(requestId ? { requestId } : {}),
+          ok: false,
+          action,
+          level: "error",
+          message: `Failed to ${action} turn snapshot: ${msg}`,
+          restored: [],
+          removed: [],
+          undoRemaining: 0,
+          redoRemaining: 0,
+        });
+      });
+  });
+
+  pi.registerCommand("undo", {
+    description: "Revert working-tree file changes from the last mutating turn (preserves staged index, unrelated edits & gitignored files)",
+    handler: async (_args, ctx) => {
+      const res = await executeSnapshotAction("undo", ctx);
+      emitOutput(pi, ctx, res.message, res.level);
     },
   });
 
   pi.registerCommand("redo", {
     description: "Re-apply working-tree file changes from the last undone turn snapshot",
     handler: async (_args, ctx) => {
-      const cwd = ctx?.cwd || process.cwd();
-      if (!isSnapshotsEnabled(cwd)) {
-        emitOutput(pi, ctx, "Turn snapshots are disabled (turn_snapshots=false).", "warning");
-        return;
-      }
-      const state = getState(ctx);
-      if (state.redoStack.length === 0) {
-        emitOutput(pi, ctx, "Nothing to redo.", "info");
-        return;
-      }
-      const entry = state.redoStack[state.redoStack.length - 1]!;
-      const result = await restoreShadowTree(entry.repoRoot, entry.preTree, entry.postTree, {
-        ...gitOpts,
-        originallyIgnored: entry.originallyIgnored,
-      });
-      if (!result.ok) {
-        log.error("snapshot_redo_failed", { error: result.error, repoRoot: entry.repoRoot });
-        emitOutput(pi, ctx, `Failed to redo turn snapshot: ${result.error || "unknown error"}`, "error");
-        return;
-      }
-      state.redoStack.pop();
-      state.undoStack.push(entry);
-      while (state.undoStack.length > maxStack) {
-        state.undoStack.shift();
-      }
-      const summary = formatSnapshotActionSummary(
-        "Redid",
-        entry,
-        result,
-        state.undoStack.length,
-        state.redoStack.length,
-      );
-      log.info("snapshot_redo_applied", {
-        repoRoot: entry.repoRoot,
-        restored: result.restored.length,
-        removed: result.removed.length,
-        undoAvailable: state.undoStack.length,
-        redoRemaining: state.redoStack.length,
-      });
-      emitOutput(pi, ctx, summary, "info");
+      const res = await executeSnapshotAction("redo", ctx);
+      emitOutput(pi, ctx, res.message, res.level);
     },
   });
 

@@ -1129,9 +1129,10 @@ export function registerPidash(
     try {
       const parsed = JSON.parse(data.toString());
       if (parsed.type === "prompt" && (parsed.text || parsed.images)) {
-        log.debug(`received prompt from browser: ${(parsed.text || "").slice(0, 100)}${parsed.images ? ` [+${parsed.images.length} images]` : ""}`);
+        const delivery: "steer" | "followUp" = parsed.delivery === "steer" ? "steer" : "followUp";
+        log.debug(`received prompt from browser (${delivery}): ${(parsed.text || "").slice(0, 100)}${parsed.images ? ` [+${parsed.images.length} images]` : ""}`);
         // Notify browser if prompt is queued during streaming
-        if (isStreaming) client.send({ type: "prompt-queued" });
+        if (isStreaming) client.send({ type: "prompt-queued", delivery });
         if (typeof parsed.text === "string" && parsed.text.trim()) {
           markHumanRelayedPrompt(parsed.text, resolveBridgeSessionKey(client.lastCtx));
         } else if (Array.isArray(parsed.images) && parsed.images.length > 0) {
@@ -1146,9 +1147,9 @@ export function registerPidash(
           for (const img of parsed.images) {
             content.push({ type: "image", data: img.data, mimeType: img.mimeType });
           }
-          pi.sendUserMessage(content, { deliverAs: "followUp" });
+          pi.sendUserMessage(content, { deliverAs: delivery });
         } else {
-          pi.sendUserMessage(parsed.text, { deliverAs: "followUp" });
+          pi.sendUserMessage(parsed.text, { deliverAs: delivery });
         }
       }
       if (parsed.type === "extension_ui_response" && parsed.id) {
@@ -1299,35 +1300,148 @@ export function registerPidash(
           } catch (e: any) { log.warn(`compact error: ${e.message}`); }
         }
 
+        if (parsed.command === "undo" || parsed.command === "redo") {
+          const action: "undo" | "redo" = parsed.command;
+          const requestId = typeof parsed.requestId === "string" ? parsed.requestId : undefined;
+          if (isStreaming) {
+            log.warn("snapshot_op_rejected_streaming", { action, requestId: requestId ?? null });
+            client.send({
+              type: "snapshot-op-result",
+              ...(requestId ? { requestId } : {}),
+              action,
+              ok: false,
+              level: "warning",
+              message: `Cannot run /${action} while the session is busy. Wait for the current turn to finish or run /stop first.`,
+              restored: [],
+              removed: [],
+              undoRemaining: 0,
+              redoRemaining: 0,
+            });
+          } else {
+            const ctx = firstLiveExtensionCtx(lastCmdCtx, execCtx, client.lastCtx);
+            const req = { action, requestId, ctx, handled: false };
+            pi.events.emit("pidash:snapshot-op", req);
+            if (!req.handled) {
+              log.warn("snapshot_op_unavailable", { action, requestId: requestId ?? null });
+              client.send({
+                type: "snapshot-op-result",
+                ...(requestId ? { requestId } : {}),
+                action,
+                ok: false,
+                level: "warning",
+                message: `/${action} is unavailable in this session (turn snapshots extension is not active).`,
+                restored: [],
+                removed: [],
+                undoRemaining: 0,
+                redoRemaining: 0,
+              });
+            }
+          }
+        }
+
         if (parsed.command === "new-session") {
-          const ctx = lastCmdCtx ?? client.lastCtx;
+          const requestId = typeof parsed.requestId === "string" ? parsed.requestId : undefined;
+          const ctx = firstLiveExtensionCtx(lastCmdCtx, execCtx, client.lastCtx);
           if (ctx?.newSession) {
+            let appliedName: string | null = null;
+            let appliedModel: string | null = null;
+            let modelNotFound = false;
+            let promptSent = false;
+            let newSessionCwd: string | null = null;
             try {
-              // Name/model are applied on the NEW session context inside
+              // Name/model/prompt are applied on the NEW session context inside
               // withSession — the captured `pi`/`lastCtx` are stale once the
               // session is replaced (assertActive throws, errors were
               // swallowed and the new session kept default name/model).
               const result = await ctx.newSession({
                 withSession: async (newCtx: any) => {
+                  newSessionCwd = typeof newCtx?.cwd === "string" ? newCtx.cwd : null;
                   if (parsed.name) {
-                    try { newCtx.setSessionName?.(String(parsed.name)); } catch (e: any) { log.warn(`setSessionName on new session failed: ${e.message}`); }
+                    try {
+                      newCtx.setSessionName?.(String(parsed.name));
+                      appliedName = String(parsed.name);
+                    } catch (e: any) { log.warn(`setSessionName on new session failed: ${e.message}`); }
                   }
                   if (parsed.modelId && newCtx?.modelRegistry) {
-                    const model = newCtx.modelRegistry.getAvailable()?.find((m: any) =>
-                      m.id === parsed.modelId || m.name === parsed.modelId || m.id.includes(parsed.modelId) || m.name.includes(parsed.modelId));
+                    const wanted = String(parsed.modelId).trim();
+                    const canonical = (m: any): string => {
+                      const id = String(m?.id ?? "");
+                      const prov = typeof m?.provider === "string" ? m.provider : m?.provider?.name || "";
+                      return prov && id && !id.startsWith(`${prov}/`) ? `${prov}/${id}` : id;
+                    };
+                    const available = newCtx.modelRegistry.getAvailable?.() ?? [];
+                    const model =
+                      available.find((m: any) => canonical(m) === wanted || m.id === wanted || m.name === wanted) ??
+                      available.find((m: any) => canonical(m).includes(wanted) || m.id.includes(wanted) || m.name.includes(wanted));
                     if (model) {
-                      try { await newCtx.setModel(model); } catch (e: any) { log.warn(`setModel on new session failed: ${e.message}`); }
+                      try {
+                        await newCtx.setModel(model);
+                        appliedModel = canonical(model) || String(model.name || model.id || "");
+                      } catch (e: any) { log.warn(`setModel on new session failed: ${e.message}`); }
                     } else {
+                      modelNotFound = true;
                       log.warn(`new-session model not found: ${parsed.modelId}`);
+                    }
+                  }
+                  const initialPrompt = typeof parsed.prompt === "string" ? parsed.prompt.trim() : "";
+                  if (initialPrompt && typeof newCtx?.sendUserMessage === "function") {
+                    try {
+                      markHumanRelayedPrompt(initialPrompt, resolveBridgeSessionKey(newCtx));
+                      // Fire-and-start: sendUserMessage awaits the full LLM turn, which would
+                      // block ctx.newSession() and time out the Discord/PiDash acknowledgement.
+                      void Promise.resolve(
+                        newCtx.sendUserMessage(initialPrompt, { deliverAs: "followUp" }),
+                      ).catch((e: any) => {
+                        log.warn(`new-session initial prompt failed: ${e?.message || String(e)}`);
+                      });
+                      promptSent = true;
+                    } catch (e: any) {
+                      log.warn(`new-session initial prompt failed: ${e.message}`);
                     }
                   }
                 },
               });
-              log.info("new-session created from browser", { name: parsed.name, modelId: parsed.modelId, cancelled: result?.cancelled });
-            } catch (e: any) { log.warn(`new-session error: ${e.message}`); }
+              log.info("new-session created from browser", {
+                name: parsed.name,
+                modelId: parsed.modelId,
+                promptSent,
+                cancelled: result?.cancelled,
+              });
+              client.send({
+                type: "new-session-result",
+                ...(requestId ? { requestId } : {}),
+                ok: result?.cancelled !== true,
+                cancelled: result?.cancelled === true,
+                sessionId,
+                cwd: newSessionCwd ?? client.lastCtx?.cwd ?? process.cwd(),
+                name: appliedName,
+                model: appliedModel,
+                modelNotFound,
+                promptSent,
+              });
+            } catch (e: any) {
+              const errMsg = e?.message || String(e);
+              log.warn(`new-session error: ${errMsg}`);
+              client.send({
+                type: "new-session-result",
+                ...(requestId ? { requestId } : {}),
+                ok: false,
+                cancelled: false,
+                sessionId,
+                error: errMsg,
+              });
+            }
           } else {
             log.warn("new-session from browser unavailable — no newSession on command context");
             client.send({ type: "error", error: "new-session unavailable in this runtime" });
+            client.send({
+              type: "new-session-result",
+              ...(requestId ? { requestId } : {}),
+              ok: false,
+              cancelled: false,
+              sessionId,
+              error: "new-session unavailable in this runtime",
+            });
           }
         }
 
@@ -2320,6 +2434,11 @@ export function registerPidash(
     });
     pi.events.on("pidash:memory-dream-result", (data: unknown) => {
       client.send({ type: "memory-dream-result", ...(data as any) });
+    });
+
+    // Forward per-turn snapshot undo/redo results to browser & Discord (#1845)
+    pi.events.on("pidash:snapshot-op-result", (data: unknown) => {
+      client.send({ type: "snapshot-op-result", ...(data as Record<string, unknown>) });
     });
 
     // Forward coms peer join/leave events to browser

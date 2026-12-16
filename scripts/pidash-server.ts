@@ -343,13 +343,23 @@ function handlePiMessage(ws: any, parsed: any, getPiClient: () => any, setPiClie
       parsed.type === "session_tree" ||
       parsed.type === "worktrees-list" ||
       parsed.type === "worktrees-detail" ||
-      parsed.type === "worktrees-op-result") &&
+      parsed.type === "worktrees-op-result" ||
+      parsed.type === "snapshot-op-result" ||
+      parsed.type === "new-session-result") &&
     piClient
   ) {
     if (parsed.type === "worktrees-list" && typeof parsed.repoRoot === "string" && parsed.repoRoot) {
       sessionRepoRootMap.set(piClient.session.sessionId, parsed.repoRoot);
     }
     sendToWatchers(piClient.session.sessionId, rawMsg ?? parsed);
+    if (
+      piClient.session.subagentChild !== true &&
+      (parsed.type === "models-list" ||
+        parsed.type === "snapshot-op-result" ||
+        parsed.type === "new-session-result")
+    ) {
+      emitPiEventHooks(piClient.session.sessionId, parsed);
+    }
     return;
   }
 

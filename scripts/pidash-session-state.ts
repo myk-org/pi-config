@@ -267,6 +267,7 @@ export function handlePidashBrowserMessage(opts: {
     if (piClient && piClient.ws) {
       const fwd: any = { type: "prompt", text: parsed.text || "" };
       if (parsed.images && parsed.images.length > 0) fwd.images = parsed.images;
+      if (parsed.delivery === "steer" || parsed.delivery === "followUp") fwd.delivery = parsed.delivery;
       piClient.ws.send(JSON.stringify(fwd));
       onLog?.(`prompt forwarded to ${parsed.sessionId}: ${(parsed.text || "").slice(0, 50)}${parsed.images ? ` [+${parsed.images.length} images]` : ""}`);
       return true;
