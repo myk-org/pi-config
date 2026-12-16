@@ -19,19 +19,17 @@ export interface DiscordConfig {
   allowedUsers: Set<string>;
   allowAll: boolean;
   promptTtlMs: number;
-  /** Forum channel used as the session board; null disables `/board`. */
-  forumChannelId: string | null;
-  /** Dedicated Discord server id for automatic channel-per-session mode; null keeps DM/board behavior. */
-  guildId: string | null;
-  /** Optional active session category id (auto-creates/reuses "Pi Sessions" when unset). */
+  /** Dedicated Discord server id for automatic channel-per-session mode (required). */
+  guildId: string;
+  /** Optional active session category id (auto-creates/reuses per-project categories when unset). */
   categoryId: string | null;
   /** Optional archive category id (auto-creates/reuses "Pi Archive" when unset and cleanup is "archive"). */
   archiveCategoryId: string | null;
-  /** Optional dedicated #ask-user channel id override (auto-creates/reuses #ask-user when unset in guild mode). */
+  /** Optional dedicated #ask-user channel id override (auto-creates/reuses #ask-user when unset). */
   askChannelId: string | null;
-  /** Optional dedicated #pr-ready channel id override (auto-creates/reuses #pr-ready when unset in guild mode). */
+  /** Optional dedicated #pr-ready channel id override (auto-creates/reuses #pr-ready when unset). */
   prChannelId: string | null;
-  /** Enable automatic #pr-ready Status Page alerts in guild mode (default true; DISCORD_PR_ALERTS="0"|"false" disables). */
+  /** Enable automatic #pr-ready Status Page alerts (default true; DISCORD_PR_ALERTS="0"|"false" disables). */
   prAlertsEnabled: boolean;
   /** Channel lifecycle policy on session disconnect ("delete" | "archive" | "keep"). */
   channelCleanup: DiscordChannelCleanup;
@@ -52,8 +50,8 @@ function expandHome(value: string, home: string | undefined): string {
 /**
  * Resolve configuration from the environment.
  *
- * Fails closed: a token without an allowlist is a refusal, not open access —
- * a token alone used to mean "anyone who can DM the bot drives your agent".
+ * Fails closed: requires DISCORD_BOT_TOKEN, an allowlist (or DISCORD_ALLOW_ALL=true),
+ * and DISCORD_GUILD_ID (dedicated Discord server mode only).
  */
 export function resolveDiscordConfig(
   env: Record<string, string | undefined>,
@@ -77,6 +75,14 @@ export function resolveDiscordConfig(
     };
   }
 
+  const guildId = (env.DISCORD_GUILD_ID || "").trim();
+  if (!guildId) {
+    return {
+      ok: false,
+      reason: "DISCORD_GUILD_ID is required — dedicated Discord server mode only",
+    };
+  }
+
   const ttl = Number(env.DISCORD_PROMPT_TTL_MS);
   const promptTtlMs = Number.isFinite(ttl) && ttl > 0
     ? Math.max(30_000, Math.min(ttl, 24 * 60 * 60 * 1000))
@@ -95,16 +101,13 @@ export function resolveDiscordConfig(
     }
   }
 
-  const guildId = (env.DISCORD_GUILD_ID || "").trim() || null;
   const rawPrAlerts = (env.DISCORD_PR_ALERTS || "").trim().toLowerCase();
-  const prAlertsEnabled = Boolean(guildId) && rawPrAlerts !== "0" && rawPrAlerts !== "false";
+  const prAlertsEnabled = rawPrAlerts !== "0" && rawPrAlerts !== "false";
 
   const config: DiscordConfig = {
     token,
     allowedUsers,
     allowAll,
-    // Forum channel used as the session board (one thread per session).
-    forumChannelId: (env.DISCORD_FORUM_CHANNEL_ID || "").trim() || null,
     guildId,
     categoryId: (env.DISCORD_CATEGORY_ID || "").trim() || null,
     archiveCategoryId: (env.DISCORD_ARCHIVE_CATEGORY_ID || "").trim() || null,
@@ -120,7 +123,7 @@ export function resolveDiscordConfig(
     allowAll,
     allowed: allowedUsers.size,
     promptTtlMs,
-    guildMode: Boolean(config.guildId),
+    guildId: config.guildId,
     prAlertsEnabled: config.prAlertsEnabled,
     channelCleanup: config.channelCleanup,
     stateFile: config.stateFile,

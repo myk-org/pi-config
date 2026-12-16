@@ -1020,6 +1020,28 @@ describe("pidash loopback /api/* surface", () => {
     assert.deepEqual(disabled.mappedSessions, []);
   });
 
+  it("reports disabled /api/discord state when DISCORD_GUILD_ID is missing (dedicated server mode only)", async () => {
+    const noGuildHome = path.join(tmpRoot, "no-guild-discord-home");
+    const piDir = path.join(noGuildHome, ".pi");
+    fs.mkdirSync(piDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(piDir, "discord.env"),
+      [
+        "DISCORD_BOT_TOKEN=tok-no-guild",
+        "DISCORD_ALLOWED_USERS=111111111111111111",
+      ].join("\n"),
+      "utf8",
+    );
+    const router = createPidashApiRouter(
+      makeBaseDeps(tmpRoot, { homeDir: noGuildHome, env: { HOME: noGuildHome } }),
+    );
+    const data = (await invokeRouter(router, { urlPath: "/api/discord" })).response.json();
+    assert.equal(data.enabled, false);
+    assert.equal(data.mode, "disabled");
+    assert.equal(data.guildId, null);
+    assert.deepEqual(data.mappedSessions, []);
+  });
+
   it("prefers live getDiscordStatus provider on /api/discord", async () => {
     const emptyHome = path.join(tmpRoot, "live-discord-home");
     fs.mkdirSync(emptyHome, { recursive: true });

@@ -410,19 +410,25 @@ describe("discord startup configuration (Qodo 5e9bc957)", () => {
     assert.match((result as any).reason, /DISCORD_ALLOWED_USERS/);
   });
 
+  it("fails closed when DISCORD_GUILD_ID is missing", () => {
+    const result = resolveDiscordConfig({ HOME: "/home/x", DISCORD_BOT_TOKEN: "t", DISCORD_ALLOWED_USERS: "1" });
+    assert.equal(result.ok, false);
+    assert.match((result as any).reason, /DISCORD_GUILD_ID/);
+  });
+
   it("accepts an explicit open-access opt-in", () => {
-    const result = resolveDiscordConfig({ HOME: "/home/x", DISCORD_BOT_TOKEN: "t", DISCORD_ALLOW_ALL: "true" });
+    const result = resolveDiscordConfig({ HOME: "/home/x", DISCORD_BOT_TOKEN: "t", DISCORD_GUILD_ID: "999", DISCORD_ALLOW_ALL: "true" });
     assert.equal(result.ok, true);
     assert.equal((result as any).config.allowAll, true);
   });
 
   it("parses a comma-separated allowlist and ignores blanks", () => {
-    const result = resolveDiscordConfig({ HOME: "/home/x", DISCORD_BOT_TOKEN: "t", DISCORD_ALLOWED_USERS: " 1, 2 ,,3 " });
+    const result = resolveDiscordConfig({ HOME: "/home/x", DISCORD_BOT_TOKEN: "t", DISCORD_GUILD_ID: "999", DISCORD_ALLOWED_USERS: " 1, 2 ,,3 " });
     assert.deepEqual([...(result as any).config.allowedUsers], ["1", "2", "3"]);
   });
 
   it("resolves the state/env paths from HOME", () => {
-    const result = resolveDiscordConfig({ HOME: "/home/x", DISCORD_BOT_TOKEN: "t", DISCORD_ALLOWED_USERS: "1" });
+    const result = resolveDiscordConfig({ HOME: "/home/x", DISCORD_BOT_TOKEN: "t", DISCORD_GUILD_ID: "999", DISCORD_ALLOWED_USERS: "1" });
     assert.equal((result as any).config.stateFile, "/home/x/.pi/discord-state.json");
     assert.equal((result as any).config.envFile, "/home/x/.pi/discord.env");
   });

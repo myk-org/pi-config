@@ -28,7 +28,6 @@ describe("inboundRouteRecord", () => {
       ownsTarget: false,
     });
     assert.equal(record.reason, "channel-not-owned");
-    assert.equal(record.isDm, false);
     assert.equal(record.ownsTarget, false);
     assert.deepEqual(record.targetKeys, []);
     assert.equal(record.inboundSource, null);
@@ -38,15 +37,14 @@ describe("inboundRouteRecord", () => {
     const inbound: InboundSession = { sessionId: null, source: "none", deadWatch: true };
     const record = inboundRouteRecord({
       reason: "no-target",
-      channelId: "dm-1",
-      guildId: null,
+      channelId: "chan-1",
+      guildId: "guild-1",
       watchedSessionId: "sess-gone",
       watchLive: false,
       targets,
       ownsTarget: true,
       inbound,
     });
-    assert.equal(record.isDm, true);
     assert.equal(record.watchLive, false);
     assert.equal(record.watchedSessionId, "sess-gone");
     assert.equal(record.deadWatch, true);
@@ -102,7 +100,7 @@ describe("inboundRouteRecord", () => {
     });
     assert.deepEqual(Object.keys(record).sort(), [
       "ambiguous", "channelId", "deadTarget", "deadWatch", "guildId", "inboundSessionId", "inboundSource",
-      "isDm", "ownsTarget", "reason", "targetKeys", "threadSessionId", "userId", "watchLive", "watchedSessionId",
+      "ownsTarget", "reason", "targetKeys", "threadSessionId", "userId", "watchLive", "watchedSessionId",
     ]);
     const serialized = JSON.stringify(record);
     assert.doesNotMatch(serialized, /text|body|content|message|attach/i);
@@ -115,8 +113,8 @@ describe("inboundTraceRecord", () => {
       kind: "chat-input-command",
       handler: "slash-command",
       commandName: "status",
-      channelId: "dm-1",
-      guildId: null,
+      channelId: "chan-1",
+      guildId: "guild-1",
       watchedSessionId: null,
       watchLive: false,
       targets: {},
@@ -128,7 +126,6 @@ describe("inboundTraceRecord", () => {
     assert.equal(record.watchedSessionId, null);
     assert.equal(record.watchedClientPresent, false);
     assert.equal(record.targetsCount, 0);
-    assert.equal(record.isDm, true);
     // An interaction carries no routing verdict at all.
     assert.equal(record.inboundSource, null);
     assert.equal(record.inboundSessionId, null);
@@ -149,7 +146,6 @@ describe("inboundTraceRecord", () => {
     assert.equal(record.kind, "message");
     assert.equal(record.handler, "messageCreate");
     assert.equal(record.commandName, null);
-    assert.equal(record.isDm, false);
     assert.equal(record.hasThread, true);
     assert.equal(record.threadSessionId, "sess-a");
     assert.equal(record.watchedSessionId, "sess-b");
@@ -192,7 +188,7 @@ describe("inboundTraceRecord", () => {
     });
     assert.deepEqual(Object.keys(record).sort(), [
       "answerSessionId", "channelId", "commandName", "handler", "hasThread", "inboundSessionId",
-      "inboundSource", "isDm", "kind", "targetKeys", "targetsCount", "threadSessionId", "watchLive",
+      "inboundSource", "kind", "targetKeys", "targetsCount", "threadSessionId", "watchLive",
       "watchedClientPresent", "watchedSessionId",
     ]);
     assert.doesNotMatch(JSON.stringify(record), /text|body|content|author|attach|username/i);

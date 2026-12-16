@@ -12,7 +12,6 @@ import {
   ownsSession,
   reactionAction,
   sessionForChannel,
-  sessionIdFromTopic,
 } from "../../../extensions/pidash/discord-session-routing.ts";
 
 describe("reaction emoji mapping", () => {
@@ -52,30 +51,30 @@ describe("session for a reacted channel", () => {
   });
 
   it("falls back to the watched session's current target", () => {
-    assert.equal(sessionForChannel({}, "3:/repo-c", "dm-channel", "dm-channel"), "3:/repo-c");
+    assert.equal(sessionForChannel({}, "3:/repo-c", "guild-chan", "guild-chan"), "3:/repo-c");
   });
 
-  it("prefers the current watch when two sessions share a DM channel", () => {
+  it("prefers the current watch when two sessions share a channel", () => {
     // Qodo 9ee29f3e: retained targets used to win, so ⏹ on the newest message
     // aborted the session the user had already switched away from.
-    const shared = { "1:/old": { channelId: "dm", threadId: null } };
-    assert.equal(sessionForChannel(shared, "2:/new", "dm", "dm"), "2:/new");
+    const shared = { "1:/old": { channelId: "shared-chan", threadId: null } };
+    assert.equal(sessionForChannel(shared, "2:/new", "shared-chan", "shared-chan"), "2:/new");
   });
 
   it("resolves nothing for an unrelated channel", () => {
-    assert.equal(sessionForChannel(targets, "3:/repo-c", "dm-channel", "someone-elses-channel"), null);
+    assert.equal(sessionForChannel(targets, "3:/repo-c", "guild-chan", "someone-elses-channel"), null);
   });
 });
 
 describe("reaction ownership", () => {
   const state = {
     watchedSessionId: "1:/mine",
-    target: { channelId: "dm", threadId: null },
+    target: { channelId: "guild-chan", threadId: null },
     targets: { "2:/other": { channelId: "thread-b", threadId: "thread-b" } },
   };
 
   it("owns its current channel", () => {
-    assert.equal(ownsChannel(state, "dm"), true);
+    assert.equal(ownsChannel(state, "guild-chan"), true);
   });
 
   it("owns a retained thread", () => {
@@ -96,16 +95,5 @@ describe("reaction ownership", () => {
 
   it("does not own a session it never watched", () => {
     assert.equal(ownsSession(state, "3:/stranger"), false);
-  });
-});
-
-describe("forum thread topic", () => {
-  it("reads the session id", () => {
-    assert.equal(sessionIdFromTopic("pi-config · session:123:/home/x/repo"), "123:/home/x/repo");
-  });
-
-  it("returns null when the topic carries no session", () => {
-    assert.equal(sessionIdFromTopic("just a topic"), null);
-    assert.equal(sessionIdFromTopic(undefined), null);
   });
 });

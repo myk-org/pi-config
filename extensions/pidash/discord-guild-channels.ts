@@ -114,7 +114,7 @@ export interface DiscordMappedSessionView {
 
 export interface DiscordGuildStatusSnapshot {
   enabled: boolean;
-  mode: "disabled" | "dm" | "guild";
+  mode: "disabled" | "guild";
   guildId: string | null;
   activeCategoryId: string | null;
   archiveCategoryId: string | null;
@@ -2936,8 +2936,6 @@ export function formatWorkStarterDone(toolCount: number): string {
 }
 
 export interface TurnWorkThreadPort {
-  /** Return true only for guild session text channels (DMs and threads fall back inline). */
-  isGuildSessionChannel: (channelId: string) => boolean;
   /** Start a Public Thread attached directly to an existing message in the session channel. */
   startThreadFromMessage: (channelId: string, messageId: string, name: string) => Promise<{ threadId: string }>;
   /** Send a compact starter message in the session channel and start a Public Thread on it. */
@@ -2948,7 +2946,7 @@ export interface TurnWorkThreadPort {
   ) => Promise<{ messageId: string; threadId: string }>;
   /** Post a formatted tool line inside the turn's Public Thread. */
   sendThreadMessage: (threadId: string, text: string) => Promise<void>;
-  /** Fallback inline post into the channel (DM mode or thread-creation failure). */
+  /** Fallback inline post into the guild session channel on transient thread-creation/send failure. */
   sendChannelMessage: (channelId: string, text: string) => Promise<void>;
   /** Update the starter message we sent on turn completion. */
   editChannelMessage: (channelId: string, messageId: string, text: string) => Promise<boolean>;
@@ -2981,7 +2979,7 @@ interface TurnWorkState {
 /**
  * Lazily routes per-turn tool-call lines into a Public Thread attached to the turn's
  * message (or a compact starter message when no prompt anchor exists), keeping the
- * guild session channel clean while falling back inline in DMs or on thread errors.
+ * guild session channel clean while falling back inline on transient thread errors.
  */
 export function createTurnWorkThreadManager(port: TurnWorkThreadPort): TurnWorkThreadManager {
   const log = port.log ?? createLogger("discord-work-threads");
@@ -3016,7 +3014,6 @@ export function createTurnWorkThreadManager(port: TurnWorkThreadPort): TurnWorkT
     promptText?: string | null,
     turnId?: number,
   ): void {
-    if (!port.isGuildSessionChannel(channelId)) return;
     const { key, resolvedTurnId } = keyFor(sessionId, turnId);
     const prev = turns.get(key);
     // Finalize any leftover starter on the exact same turn key if overwritten before finishTurn.
@@ -3096,11 +3093,6 @@ export function createTurnWorkThreadManager(port: TurnWorkThreadPort): TurnWorkT
   }
 
   async function postToolLine(sessionId: string, channelId: string, text: string, turnId?: number): Promise<void> {
-    if (!port.isGuildSessionChannel(channelId)) {
-      await port.sendChannelMessage(channelId, text);
-      return;
-    }
-
     const { key, resolvedTurnId } = keyFor(sessionId, turnId);
     let state = turns.get(key);
     if (!state || state.channelId !== channelId) {

@@ -14,9 +14,13 @@
 
 import type { Theme } from "@earendil-works/pi-coding-agent";
 import {
+  allocateImageId,
+  deleteKittyImage,
+  getCapabilities,
   isKeyRelease,
   Key,
   matchesKey,
+  renderImage,
   truncateToWidth,
   visibleWidth,
   wrapTextWithAnsi,
@@ -60,10 +64,20 @@ export interface TooltipAnchor {
   triggerRect?: TooltipRect;
 }
 
+/** Optional inline terminal image rendered when the terminal supports Kitty/iTerm2 graphics. */
+export interface TooltipImage {
+  base64: string;
+  widthPx: number;
+  heightPx: number;
+  maxWidthCells: number;
+  maxHeightCells?: number;
+}
+
 /** Structured content rendered inside a floating tooltip box. */
 export interface TooltipContent {
   title: string;
   lines: readonly string[];
+  image?: TooltipImage;
   footerHint?: string;
   maxWidth?: number;
   maxLines?: number;
@@ -219,11 +233,30 @@ export interface RenderedTooltipBox {
   lines: string[];
   width: number;
   height: number;
+  imageId?: number;
+}
+
+function buildTopBorder(theme: Theme | undefined, safeTitle: string, topInnerCols: number): string {
+  if (safeTitle && topInnerCols >= 4) {
+    const maxTitleCols = Math.max(1, topInnerCols - 4);
+    const trimmedTitle = truncateToWidth(safeTitle, maxTitleCols, "…");
+    const titleToken = ` ${trimmedTitle} `;
+    const rightDashes = Math.max(0, topInnerCols - 1 - visibleWidth(titleToken));
+    return (
+      styleFg(theme, "border", "╭─") +
+      styleFg(theme, "accent", styleBold(theme, titleToken)) +
+      styleFg(theme, "border", `${"─".repeat(rightDashes)}╮`)
+    );
+  }
+  return styleFg(theme, "border", `╭${"─".repeat(topInnerCols)}╮`);
 }
 
 /**
  * Render a compact bordered tooltip box (`╭─ Title ─╮ ... ╰───╯`) clamped strictly to
  * `(maxWidth, maxLines)` using ANSI-aware `visibleWidth`, `wrapTextWithAnsi`, and `truncateToWidth`.
+ * When `content.image` is supplied and the terminal advertises inline image support via Pi's
+ * generic capability API (`kitty` or `iterm2`), renders a tight bordered inline-image box and
+ * falls back seamlessly to `content.lines` otherwise.
  */
 export function renderTooltipBox(
   content: TooltipContent,
@@ -232,6 +265,7 @@ export function renderTooltipBox(
     maxLines: number;
     pinned?: boolean;
     theme?: Theme;
+    imageId?: number;
   },
 ): RenderedTooltipBox {
   const theme = opts.theme;
@@ -245,6 +279,68 @@ export function renderTooltipBox(
     ? (content.footerHint ? `${content.footerHint} · pinned · Esc close` : "pinned · click again or Esc to close")
     : content.footerHint;
   const safeFooter = rawFooter ? stripUnsafeControl(rawFooter).replace(/[\r\n\t]+/g, " ").trim() : "";
+
+  if (content.image) {
+    const caps = getCapabilities();
+    if (caps.images) {
+      const imgMaxWidthCells = Math.max(1, Math.min(content.image.maxWidthCells, maxInnerWidth));
+      const imgMaxHeightCells =
+        content.image.maxHeightCells !== undefined
+          ? Math.max(1, Math.min(content.image.maxHeightCells, safeMaxLines))
+          : safeMaxLines;
+      const imageId = caps.images === "kitty" ? (opts.imageId ?? allocateImageId()) : undefined;
+      const renderedImg = renderImage(
+        content.image.base64,
+        { widthPx: content.image.widthPx, heightPx: content.image.heightPx },
+        {
+          maxWidthCells: imgMaxWidthCells,
+          maxHeightCells: imgMaxHeightCells,
+          imageId,
+          moveCursor: false,
+        },
+      );
+      if (renderedImg) {
+        const titleWidth = safeTitle ? visibleWidth(safeTitle) + 2 : 0;
+        const innerWidth = Math.min(maxInnerWidth, Math.max(renderedImg.columns, titleWidth));
+        const boxWidth = innerWidth + 4;
+        const topInnerCols = boxWidth - 2;
+        const topBorder = buildTopBorder(theme, safeTitle, topInnerCols);
+        const leftEdge = `${styleFg(theme, "border", "│")} `;
+        const rightEdge = ` ${styleFg(theme, "border", "│")}`;
+        const blankRow = `${leftEdge}${" ".repeat(innerWidth)}${rightEdge}`;
+        const out: string[] = [topBorder];
+
+        if (caps.images === "kitty") {
+          out.push(`${leftEdge}${renderedImg.sequence}${" ".repeat(innerWidth)}${rightEdge}`);
+          for (let i = 1; i < renderedImg.rows; i++) {
+            out.push(blankRow);
+          }
+        } else {
+          // Matches pi-tui/dist/components/image.js: clear rows 0..rows-2 first, then move up on last row.
+          for (let i = 0; i < renderedImg.rows - 1; i++) {
+            out.push(blankRow);
+          }
+          const rowOffset = renderedImg.rows - 1;
+          const moveUp = rowOffset > 0 ? `\x1b[${rowOffset}A` : "";
+          const trailSpaces = Math.max(0, innerWidth - renderedImg.columns);
+          out.push(`${leftEdge}${moveUp}${renderedImg.sequence}${" ".repeat(trailSpaces)}${rightEdge}`);
+        }
+
+        if (opts.pinned && safeFooter) {
+          const footerDisplay = styleFg(theme, "dim", truncateToWidth(safeFooter, innerWidth, "…"));
+          out.push(`${leftEdge}${truncateToWidth(footerDisplay, innerWidth, "…", true)}${rightEdge}`);
+        }
+
+        out.push(styleFg(theme, "border", `╰${"─".repeat(topInnerCols)}╯`));
+        return {
+          lines: out,
+          width: boxWidth,
+          height: out.length,
+          ...(renderedImg.imageId !== undefined ? { imageId: renderedImg.imageId } : {}),
+        };
+      }
+    }
+  }
 
   const wrappedBody: string[] = [];
   // Bound wrapping work strictly to O(maxLines * maxWidth) so huge single-line previews never stall hover.
@@ -331,19 +427,7 @@ export function renderTooltipBox(
 
   // Top border: ╭─ Title ────╮
   const topInnerCols = boxWidth - 2;
-  let topBorder: string;
-  if (safeTitle && topInnerCols >= 4) {
-    const maxTitleCols = Math.max(1, topInnerCols - 4);
-    const trimmedTitle = truncateToWidth(safeTitle, maxTitleCols, "…");
-    const titleToken = ` ${trimmedTitle} `;
-    const rightDashes = Math.max(0, topInnerCols - 1 - visibleWidth(titleToken));
-    topBorder =
-      styleFg(theme, "border", "╭─") +
-      styleFg(theme, "accent", styleBold(theme, titleToken)) +
-      styleFg(theme, "border", `${"─".repeat(rightDashes)}╮`);
-  } else {
-    topBorder = styleFg(theme, "border", `╭${"─".repeat(topInnerCols)}╮`);
-  }
+  const topBorder = buildTopBorder(theme, safeTitle, topInnerCols);
 
   const leftEdge = `${styleFg(theme, "border", "│")} `;
   const rightEdge = ` ${styleFg(theme, "border", "│")}`;
@@ -417,6 +501,20 @@ interface ActiveTooltipState {
   col: number;
   boxWidth: number;
   boxHeight: number;
+  imageId?: number;
+  imageBase64?: string;
+}
+
+function deleteTooltipKittyImage(tui: TUI, imageId: number | undefined): void {
+  if (imageId === undefined) return;
+  try {
+    tui.terminal?.write?.(deleteKittyImage(imageId));
+  } catch (err) {
+    log.debug("tooltip_kitty_image_delete_failed", {
+      imageId,
+      error: err instanceof Error ? err.message : String(err),
+    });
+  }
 }
 
 class StaticTooltipComponent implements Component {
@@ -638,7 +736,24 @@ export class TuiTooltipController {
       ),
     );
 
-    const rendered = renderTooltipBox(request.content, { maxWidth, maxLines, pinned, theme });
+    const reuseImageId =
+      this.active &&
+      this.active.tui === tui &&
+      this.active.triggerId === request.triggerId &&
+      this.active.pinned === pinned &&
+      this.active.imageId !== undefined &&
+      request.content.image !== undefined &&
+      this.active.imageBase64 === request.content.image.base64
+        ? this.active.imageId
+        : undefined;
+
+    const rendered = renderTooltipBox(request.content, {
+      maxWidth,
+      maxLines,
+      pinned,
+      theme,
+      imageId: reuseImageId,
+    });
     const placement = computeTooltipPlacement(rendered.width, rendered.height, request.anchor, termWidth, termHeight);
     const triggerRect: TooltipRect = request.anchor.triggerRect
       ? { ...request.anchor.triggerRect }
@@ -661,7 +776,12 @@ export class TuiTooltipController {
         this.active.renderedLines.length === rendered.lines.length &&
         this.active.renderedLines.every((line, i) => line === rendered.lines[i]);
       if (!sameLines) {
+        if (this.active.imageId !== undefined && this.active.imageId !== rendered.imageId) {
+          deleteTooltipKittyImage(tui, this.active.imageId);
+        }
         this.active.renderedLines = rendered.lines;
+        this.active.imageId = rendered.imageId;
+        this.active.imageBase64 = rendered.imageId !== undefined ? request.content.image?.base64 : undefined;
         this.activeComponent.setLines(rendered.lines);
         try {
           tui.requestRender();
@@ -705,6 +825,8 @@ export class TuiTooltipController {
       col: placement.col,
       boxWidth: rendered.width,
       boxHeight: rendered.height,
+      imageId: rendered.imageId,
+      imageBase64: rendered.imageId !== undefined ? request.content.image?.base64 : undefined,
     };
     log.debug("tooltip_shown", {
       triggerId: request.triggerId,
@@ -751,9 +873,10 @@ export class TuiTooltipController {
 
   private hideActiveOverlayOnly(): void {
     if (!this.active) return;
-    const handle = this.active.handle;
+    const { handle, tui, imageId } = this.active;
     this.active = null;
     this.activeComponent = null;
+    deleteTooltipKittyImage(tui, imageId);
     try {
       handle.hide();
     } catch (err) {
@@ -763,8 +886,10 @@ export class TuiTooltipController {
 }
 
 export const TUI_TOOLTIP_CONTROLLER_SYMBOL = Symbol.for("pi-config:tui-tooltip-controller");
+const TUI_TOOLTIP_CONTROLLER_VERSION = 2;
 
 interface GlobalTooltipStore {
+  version?: number;
   controller: TuiTooltipController;
   hoverPreviewSeq: number;
 }
@@ -772,10 +897,16 @@ interface GlobalTooltipStore {
 function getGlobalTooltipStore(): GlobalTooltipStore {
   const g = globalThis as Record<PropertyKey, unknown>;
   let store = g[TUI_TOOLTIP_CONTROLLER_SYMBOL] as GlobalTooltipStore | undefined;
-  if (!store || typeof store.controller?.show !== "function") {
+  if (!store || typeof store.controller?.show !== "function" || store.version !== TUI_TOOLTIP_CONTROLLER_VERSION) {
+    try {
+      store?.controller?.dispose?.();
+    } catch {
+      // ignore stale pre-reload controller dispose failures
+    }
     store = {
+      version: TUI_TOOLTIP_CONTROLLER_VERSION,
       controller: new TuiTooltipController(),
-      hoverPreviewSeq: 0,
+      hoverPreviewSeq: store?.hoverPreviewSeq ?? 0,
     };
     g[TUI_TOOLTIP_CONTROLLER_SYMBOL] = store;
   }

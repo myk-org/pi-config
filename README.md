@@ -53,7 +53,7 @@ Single extension that provides:
 | **Trail-code integration** | On by default when the `trail` binary is installed. Main agents and subagents query the local code map before raw project navigation: the first project navigation per turn is gated behind a `trail_*` call, guidance is map-first (`trail_find_code` first, `trail_repo_map` once per session), and injected hits carry source. Worktrees resolve the map under `graft/` or `.trail/cache/`, inherit enablement from the main checkout, and seed from it instead of cold-building. Stale maps stay usable and failures fall open. |
 | **Pidash dashboard** | Live web dashboard — multi-session monitoring with live cumulative session cost (`$X.XXX` TUI footer parity in `InfoBar` desktop/mobile, active-session `SessionSidebar` badges, and `/api/sessions` + `/api/status`), browser tab title sync, sidebar Needs Attention / Pin / Archived grouping, read-only live subagents (including `Dream` and all `fireAndForget` workers) nested under their spawning session, supervised peer, or owning project group (auto-removed on exit without Archived clutter), browser messaging, `1`–`9` keyboard `ask_user` + multi-line answers, one-click bash output copy, model switching, live session name updates, reasoning token display, side panels (Tasks, Worktrees with guarded remove/prune/detail, Coms, Memory, MCP, Q&A, Usage, Settings), and a loopback-only read-only `/api/*` JSON surface for external tools |
 | **Pidiff viewer** | Per-project diff viewer with review comments — branch diffs, file tree, inline comments, git-based ignore rules |
-| **Status Page (`/statuspage`)** | Built-in PR & work Status Page daemon (default `127.0.0.1`, honoring `statuspage_bind` uniformly across all routes) with SSE live updates, configurable zero-LLM background auto-refresh (`statuspage_refresh_interval_minutes`, default `10`m, `0` disables, zero-restart live hot-reload + `Auto: 10m` / `Auto: off` UI chip + `/api/health` & PiDash `/api/daemons` parity), multi-repo Hub mode with hover/focus sidebar repo removal (`×` + inline `Remove?` confirmation), always-visible `Usage` tab (`?view=usage`, `GET /api/usage` with preset periods and interactive single-day/date-range calendar picker `from`/`to` + `active_days`, incremental SQLite indexer over host and Podman sandbox peer sessions with real-repo + owning parent session attribution, `is_peer`/`parent_session_id` fields, indented collapsible peer sub-trees with orphan `Peers (N)` fallback, and historical retention for total/per-model/per-source/per-project/per-session tokens & cost), clickable TUI status link, PiDash deep-link + Usage panel + `/api/daemons` & `/api/usage` parity, zero-config universal GitHub readiness core, and composable optional gates (`statuspage_ai_reviewer`, `statuspage_e2e_gate`, `statuspage_stage_branch`, `statuspage_required_checks`) |
+| **Status Page (`/statuspage`)** | Built-in PR & work Status Page daemon (default `127.0.0.1`, honoring `statuspage_bind` uniformly across all routes) with SSE live updates, configurable zero-LLM background auto-refresh (`statuspage_refresh_interval_minutes`, default `10`m, `0` disables, zero-restart live hot-reload + `Auto: 10m` / `Auto: off` UI chip + `/api/health` & PiDash `/api/daemons` parity), multi-repo Hub mode with hover/focus sidebar repo removal (`×` + inline `Remove?` confirmation), always-visible `Usage` tab (`?view=usage`, `GET /api/usage` with preset periods and interactive single-day/date-range calendar picker `from`/`to` + `active_days`, incremental SQLite indexer over host and Podman sandbox peer sessions with real-repo + owning parent session attribution, `is_peer`/`parent_session_id` fields, indented collapsible peer sub-trees with orphan `Peers (N)` fallback, and historical retention for total/per-model/per-source/per-project/per-session tokens & cost), clickable TUI status link, PiDash deep-link + Usage panel + `/api/daemons` & `/api/usage` parity, zero-config universal GitHub readiness core, and composable optional gates (`statuspage_ai_reviewer`, `statuspage_e2e_gate`, `statuspage_stage_branch` with per-PR `in stage` & local `deployed` ancestry chips, `statuspage_required_checks`) |
 | **Dreaming** | Background memory consolidation — runs a deterministic zero-LLM lint/repair pass (`memory-lint.ts`: expiry, 60-day stale single-evidence archival, normalized same-category dedup) before extracting memories from sessions and maintaining topic files (configured via `dream_auto_enable` and `dream_interval_hours` in `/pi-config-settings`; LLM invokes `memory_dream`) |
 | **Skill self-improvement** | Non-blocking skill maintenance across project, user-global, and symlinked shared skills loaded by Pi: `/adopt-skill` opens a TUI overlay with `Space` multi-select + `a`/`Enter` to mark one or more non-package skills with `skill-maintenance: auto` (brand-new `.pi/skills/<name>/SKILL.md` writes auto-adopt), a failed adopted skill steers the turn to fix it, skill edits log to `.pi/data/skill-review.jsonl` with a one-line turn summary, and completed multi-step/revised workflows quietly queue sanitized candidates to `.pi/memory/procedure-candidates.jsonl` for Dreaming review without TUI toasts (see `docs/skill-self-improvement.md`) |
 | **Post-merge PR retrospective** | Opt-in (`pr_retro_on_merge`, default `false`, 0 tokens when off) post-merge retrospective: `$0` collector (`scripts/pr-retro-collect.mjs`) builds a ~3–5 KB PR/CI/session digest with trivial-PR pre-filtering and `.pi/data/pr-retro-state.json` deduplication, triggering a read-only background report to `.pi/data/retros/pr-<N>.md` (never auto-edits tracked files or files issues). Manual `/retro [pr-number]` works anytime |
@@ -66,7 +66,7 @@ Single extension that provides:
 | **Per-turn magic keywords** | Settings-togglable (`magic_keywords`, default `true`) prose-only keywords `ultrathink` (raise thinking to model's highest supported level for 1 turn + hidden careful-reasoning notice) and `chillax` (lower thinking to lowest active reasoning level such as `minimal`/`low`, never enabling when off); ignores code blocks, inline code, HTML/XML, paths, identifiers, and synthetic prompts, restoring cleanly after the turn |
 | **Per-turn file snapshots** | Settings-togglable (`turn_snapshots`, default `true`) shadow git-tree snapshots captured before mutating turns (`write`/`edit`/`bash`) via a temporary `GIT_INDEX_FILE` — never touching `.git/index`, commits, or stash; `/undo` reverts a turn's working-tree edits (including removing files created in that turn while preserving gitignored files) and `/redo` reapplies it (bounded per-session stack of 20 turns) |
 | **Human Q&A reader (`/qa`)** | Zero-arg fullscreen overlay (`/qa` or `Alt+Q`, configurable via `qa_overlay_shortcut`) built on Pi's native `SessionManager.getTree()` (`SessionTreeNode` / `SessionEntry`) showing only real human Q&A pairs newest-first (filtering out async/cron/COMS/reminder background turns) with Pi `/tree` labels, `b` active/all-branches toggle, `/` live filter, `Enter` scrollable reader, `g` jump to selected Q&A entry via `ctx.navigateTree()` (from `/qa`), 1-key quoting into the editor (`r` whole answer, `1`–`9` specific Markdown heading/numbered item), and a 1-line dim buried-answer hint above the editor when background turns push an answer off-screen |
-| **TUI hover tooltips** | Unified non-capturing floating tooltips (`extensions/shared/tui-tooltip.ts`) on mouse hover with click-pin fallback (`tmux`/`zellij`/`screen`) and `Esc`/keypress/pointer-leave dismiss: footer slots (`async`, `cron`, `worktree`, `ctx` token/cost/cache/compaction breakdown, plus zero-dep Unicode half-block QR codes on `pidash`, `pidiff`, and `status` using `pidash_bind` / `pidiff_bind` / `statuspage_bind`, default `127.0.0.1`), fullscreen overlays (`/tasks`, `/coms`, `/async`, `/pi-config-settings`), and collapsed `ctrl+o` custom message & tool-result cards (suppressed when expanded; no-op when headless) |
+| **TUI hover tooltips** | Unified non-capturing floating tooltips (`extensions/shared/tui-tooltip.ts`) on mouse hover with click-pin fallback (`tmux`/`zellij`/`screen`) and `Esc`/keypress/pointer-leave dismiss: footer slots (`async`, `cron`, `worktree`, `ctx` token/cost/cache/compaction breakdown, plus compact `16×8` QR-only inline PNG tooltips on `pidash`, `pidiff`, and `status` for Kitty/iTerm2 terminals with compact `quietZone: 1` Unicode half-block fallback using `pidash_bind` / `pidiff_bind` / `statuspage_bind`, default `127.0.0.1`), fullscreen overlays (`/tasks`, `/coms`, `/async`, `/pi-config-settings`), and collapsed `ctrl+o` custom message & tool-result cards (suppressed when expanded; no-op when headless) |
 | **Background advisor/watchdog** | Opt-in (`advisor_enabled`, default `false` — zero extra tokens when off) non-blocking read-only background reviewer over recent transcript deltas (`advisor_model` configured as `provider/model-id` in `/pi-config-settings`, cadence via `advisor_interval_turns`); silent when clean, injects a hidden course-correction note only on concrete bugs, spec drift, or stuck retry loops, and fails soft on provider errors/timeouts |
 | **Backup-model failover** | Opt-in (`backup_model_failover_enabled`, default `false`; ordered `backup_models` list of `provider/model-id` entries; `backup_model_failover_cooldown_minutes` default `10`m, `0` = sticky, configurable in `/pi-config-settings` and PiDash) pre-stream automatic failover for Pi sessions and `pi-sidecar` on transient provider outages (HTTP 408/429/5xx, rate limits, connection failures before any output streams); verifies registry availability, image-input capability, and `<90%` context-window fit, clamps thinking level safely, auto-returns to the original primary model after cooldown, never retries mid-stream, and never fails over on genuine context overflow |
 | **Upgrade changelog** | Shows release notes on session start after pi-config version upgrade |
@@ -76,7 +76,7 @@ Single extension that provides:
 | **Slash commands** | `/pr-review`, `/issue-review`, `/release`, `/review-local`, `/review-status`, `/forget-approvals`, `/query-db`, `/async`, `/cron`, `/tasks`, `/worktree`, `/adopt-skill`, `/status`, `/qa`, `/undo`, `/redo`, `/remember`, `/coms`, `/pi-config-settings` |
 | **GitHub autocomplete** | Type `#` in the editor to get issue/PR suggestions from the current repo — lazy-loaded, 5min cache |
 | **Command arg completions** | Tab-complete arguments for slash commands — branches for `/review-local`, PR numbers for `/pr-review`, and more |
-| **Discord bot** | Control pi sessions from Discord DMs, threads, forum board, or dedicated server channel-per-session mode (`DISCORD_GUILD_ID`) with automatic private channels, `#ask-user` prompt mirroring, `#pr-ready` Status Page merge-ready PR alerts, direct routing, `/cleanup`, PiDash `/api/discord`, and collapsible UI status |
+| **Discord bot** | Control pi sessions from a dedicated Discord server (`DISCORD_GUILD_ID` required) with automatic private per-session channels, `#ask-user` prompt mirroring, `#pr-ready` Status Page merge-ready PR alerts, lazy Work Threads, nested subagent threads, `/cleanup`, PiDash `/api/discord`, and collapsible UI status |
 
 ### Agents (32)
 
@@ -877,19 +877,19 @@ deduped.
 
 ## Discord Bot
 
-Control your pi sessions from your phone via Discord DMs.
+Control your pi sessions from your phone or desktop in a dedicated private Discord server (`DISCORD_GUILD_ID` required).
 
 ### Setup
 
-1. **Create a Discord bot:**
+1. **Create a dedicated Discord server & bot:**
+   - Create a private Discord server and copy its Server ID (Developer Mode ON → right-click server → Copy Server ID)
    - Go to [Discord Developer Portal](https://discord.com/developers/applications)
    - Click "New Application" → name it (e.g., "pi-agent")
-   - Go to "Bot" section → click "Reset Token" → copy the token
-   - Enable "Message Content Intent" under "Privileged Gateway Intents"
-   - Go to "OAuth2 > URL Generator" → select scope `bot` → select permissions:
-     `Send Messages`, `Read Message History`, `Add Reactions`, `View Channels`,
-     and for per-session threads: `Create Public Threads`, `Send Messages in Threads`
-   - Open the generated URL → add bot to your server
+   - Go to "Bot" section → toggle **Public Bot** OFF, enable **Message Content Intent** under Privileged Gateway Intents, click "Reset Token" → copy the token
+   - Go to "OAuth2 > URL Generator" → select scopes `bot` and `applications.commands` → select permissions:
+     `Manage Channels`, `View Channels`, `Send Messages`, `Send Messages in Threads`, `Read Message History`,
+     `Add Reactions`, `Embed Links`, `Attach Files`, `Create Public Threads`, `Manage Threads`, and (optional) `Manage Roles`
+   - Open the generated URL → add bot to your dedicated server
 
 2. **Configure:**
 
@@ -898,14 +898,12 @@ Control your pi sessions from your phone via Discord DMs.
    cat > ~/.pi/discord.env << EOF
    DISCORD_BOT_TOKEN=your-token-here
    DISCORD_ALLOWED_USERS=your-discord-user-id
+   DISCORD_GUILD_ID=your-discord-server-id
    # Optional: open access without an allowlist (off by default)
    # DISCORD_ALLOW_ALL=true
    # Optional: how long a pending agent question waits (default 10m, min 30s)
    # DISCORD_PROMPT_TTL_MS=600000
-   # Optional: forum channel id for /board (one post per session)
-   # DISCORD_FORUM_CHANNEL_ID=
-   # Optional: dedicated server mode (automatic text channel per top-level session + #ask-user + #pr-ready)
-   # DISCORD_GUILD_ID=
+   # Optional overrides (auto-created as per-project categories, "Pi Archive", "#ask-user", and "#pr-ready" when unset)
    # DISCORD_CATEGORY_ID=
    # DISCORD_ARCHIVE_CATEGORY_ID=
    # DISCORD_ASK_CHANNEL_ID=
@@ -917,9 +915,9 @@ Control your pi sessions from your phone via Discord DMs.
 
    Find your Discord user ID: Settings > Advanced > Developer Mode ON, then right-click yourself > Copy User ID.
 
-   > The bot refuses to start without `DISCORD_ALLOWED_USERS` — a token alone must
-   > not mean "anyone who DMs the bot drives your agent". Set
-   > `DISCORD_ALLOW_ALL=true` only if you really want open access.
+   > The bot fails closed: it refuses to start without `DISCORD_BOT_TOKEN`,
+   > `DISCORD_GUILD_ID`, and `DISCORD_ALLOWED_USERS` (unless you explicitly set
+   > `DISCORD_ALLOW_ALL=true`).
 
 3. **Restart pidash:**
    The Discord bot runs inside the pidash server daemon. Restart it to pick up the config:
@@ -934,45 +932,40 @@ Control your pi sessions from your phone via Discord DMs.
 | --- | --- |
 | `/sessions` | Paginated, ephemeral list with watch buttons |
 | `/watch session:<n>` | Watch a session by name (autocomplete) |
-| `/status` | Watched session: model, branch, state, cwd |
+| `/status` | Current session: model, branch, state, cwd |
 | `/stop` | Interrupt the running turn |
-| `/compact` | Compact the watched session's context |
+| `/compact` | Compact the session's context |
 | `/model [value]` | Show or switch the model |
 | `/thinking [value]` | Show or set the thinking level |
-| `/tasks` `/coms` `/memory` `/mcp` `/diff` | Inspect the watched session |
+| `/tasks` `/coms` `/memory` `/mcp` `/diff` | Inspect the session |
 | `/file path:<rel>` | Send a file from the session cwd (8MB max) |
-| `/notify on\|off` | DM when a turn finishes in an unwatched session |
-| `/cleanup` | Delete archived session channels in dedicated server mode (`DISCORD_GUILD_ID`) |
-| Any text (DM/thread/session channel) | Send as a prompt to the session |
+| `/cleanup` | Delete archived session channels in the configured server |
+| Any text (session channel or owned thread) | Send as a prompt to the session |
 | `/cancel` | Dismiss a pending agent question |
 
-Agent questions arrive with **Approve/Deny** buttons or a dropdown; you can also
-reply `yes`/`no`, an option number, or the option text. In a server, watching a
-session opens a **thread** for it (DMs are used as a fallback).
-Channel and thread identity are resolved before newest-active fallback (excluding
-sessions claimed by other Discord users). Explicit threads and channels whose target
-session died never fall back. Menu prompts and ordinary active-fallback prompts
-establish reply subscriptions without changing the watch; private subscriptions
-survive restarts. `/file` returns a private interaction attachment. Guild answers and
-`/cancel` never cross into an active-fallback session and refuse ambiguous channel
-questions; DMs dismiss the newest question.
+Every top-level session gets its own private text channel grouped under a
+collapsible per-project category, with tool calls tucked into lazy per-turn
+Work Threads and live subagents in nested read-only Public Threads. Agent
+questions arrive in both the session channel and `#ask-user` with
+**Approve/Deny** buttons, a dropdown, or an **Answer** modal; answering in
+either channel or in the TUI disables controls on both copies. Messages and
+interactions outside the configured server (including DMs) are ignored/rejected.
 
-The bot fails closed: without `DISCORD_ALLOWED_USERS` it refuses to start unless
-you set `DISCORD_ALLOW_ALL=true`. Commands, reaction shortcuts (⏹ 🔁 🗑), the
-forum session board and every environment variable are documented in
-[docs/discord-bot.md](docs/discord-bot.md)
-for the full surface.
+The bot fails closed without `DISCORD_BOT_TOKEN`, `DISCORD_GUILD_ID`, and
+`DISCORD_ALLOWED_USERS` (unless `DISCORD_ALLOW_ALL=true`). Commands, reaction
+shortcuts (⏹ 🔁 🗑), and every environment variable are documented in
+[docs/discord-bot.md](docs/discord-bot.md).
 
 ### How It Works
 
 The Discord bot runs inside the pidash server daemon (no separate process):
 
 ```text
-Discord app (phone) ↔ Discord cloud ↔ pidash server (localhost) ↔ pi sessions
+Discord app (phone/desktop) ↔ Discord cloud ↔ pidash server (localhost) ↔ pi sessions
 ```
 
 No ports to open — the bot connects outbound to Discord’s API.
-The bot starts automatically with pidash when `DISCORD_BOT_TOKEN` is configured.
+The bot starts automatically with pidash when `DISCORD_BOT_TOKEN`, `DISCORD_GUILD_ID`, and `DISCORD_ALLOWED_USERS` are configured.
 
 ## Development
 

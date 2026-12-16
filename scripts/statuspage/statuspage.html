@@ -565,6 +565,7 @@ __SHARED_THEME_CSS__
     <span><b>rebase:</b> = whether the branch is up to date with the default branch or has conflicts</span>
     <span><b>AI review</b> (when enabled) = completed Qodo or CodeRabbit review at the PR's current head with zero open findings</span>
     <span><b>e2e</b> (when enabled) = local verification recorded in <code>local-checks.json</code> — green when every check passed at the current head, amber when stale/partial, red on failure</span>
+    <span><b>in stage / deployed</b> (when stage branch is active) = whether the PR's latest HEAD is in the active stage branch and in the locally deployed commit recorded in <code>deployed.json</code></span>
     </div></div>
   </details>
 
@@ -708,9 +709,10 @@ const PILL_MAX = 46;
 function pill(ok, text, kind, title) {
   const cls = kind || (ok ? "yes" : "no");
   let short = String(text ?? "");
-  if (short.length > PILL_MAX) {
+  if (Array.from(short).length > PILL_MAX) {
     const parts = short.split(/ — | · /).map((s) => s.trim()).filter(Boolean);
-    short = parts.find((s) => s.length <= PILL_MAX) || `${String(parts[0] || short).slice(0, PILL_MAX - 1)}…`;
+    short = parts.find((s) => Array.from(s).length <= PILL_MAX)
+      || `${Array.from(String(parts[0] || short)).slice(0, PILL_MAX - 1).join("")}…`;
   }
   const tip = title || (short !== String(text ?? "") ? String(text ?? "") : "");
   return `<span class="pill ${cls}"${tip ? ` title="${esc(tip)}"` : ""}>${esc(short)}</span>`;
@@ -973,9 +975,31 @@ function stageSection(stage, worktreeHealth) {
   const mergePill = merge.clean
     ? pill(true, `merge onto ${(stage.base && stage.base.ref) || "origin/main"}: clean`)
     : pill(false, `merge: ${(merge.conflicts || []).length || 1} conflict(s)`, "no");
+  const dep = stage.deployed && typeof stage.deployed === "object" ? stage.deployed : null;
+  const stageDeployedPill = !dep
+    ? ""
+    : dep.matches_stage_head === true
+      ? pill(
+          true,
+          "deployed",
+          "yes",
+          `Deployed ${dep.sha_short || ""}${dep.branch ? ` (${dep.branch})` : ""}${dep.deployed_at ? ` at ${dep.deployed_at}` : ""}`
+        )
+      : pill(
+          false,
+          "not deployed",
+          dep.sha_short ? "warn" : "mute",
+          dep.sha_short
+            ? `Deployed ${dep.sha_short}${dep.deployed_at ? ` at ${dep.deployed_at}` : ""} — ${branchName} HEAD is ${stage.head_short || "?"}`
+            : "No valid local deploy recorded (.pi/tmp/statuspage/deployed.json)"
+        );
   const pos = stage.position || {};
   const prChips = (stage.prs || []).map((p) =>
-    pill(p.in_stage === true, `#${p.number} ${p.in_stage === true ? "in" : "not in"}`, p.in_stage === true ? "yes" : "warn")
+    pill(
+      p.in_stage === true,
+      `#${p.number} ${p.in_stage === true ? "in" : p.stage_state === "stale" ? "stale" : "not in"}`,
+      p.in_stage === true ? "yes" : "warn"
+    )
   ).join("");
   const wtPills = worktreeHealthPills(worktreeHealth);
   const suiteHtml = suites.length
@@ -984,7 +1008,7 @@ function stageSection(stage, worktreeHealth) {
   return `<details class="card legend-card" data-key="stage">
     <summary class="legend-head" title="click to expand or collapse"><span class="toggle-zone" aria-hidden="true"></span>${esc(branchTitle)} · ${esc(stage.head_short || "?")} (${esc(pos.line || "?/?")} vs ${esc((stage.base && stage.base.ref) || "origin/main")})</summary>
     <div class="body">
-      <div class="chip-row">${mergePill}${pill(!!stage.checked_out_stage, `checked out: ${stage.checked_out || "?"}`, stage.checked_out_stage ? "yes" : "mute")}${wtPills}${prChips}</div>
+      <div class="chip-row">${mergePill}${pill(!!stage.checked_out_stage, `checked out: ${stage.checked_out || "?"}`, stage.checked_out_stage ? "yes" : "mute")}${stageDeployedPill}${wtPills}${prChips}</div>
       <div class="note">${esc(stage.head_line || "")}</div>
       ${staleReason ? `<div class="note">${esc(staleReason)}</div>` : ""}
       <h3 style="margin-top:14px">Stage suites</h3>
@@ -1282,6 +1306,47 @@ function card(pr, daemons, strictBehind, dirtyWorktrees) {
   const gatedLine = humanGatedLine(pr);
   const e2eVisible = pr.e2e_visible !== false;
   const e2ePill = (e2eVisible && pr.e2e_badge && pr.e2e_badge.text) ? e2eBadge(pr) : "";
+  const st = pr.stage_status && typeof pr.stage_status === "object" ? pr.stage_status : null;
+  const stBranch = st ? String(st.branch || "stage").trim() || "stage" : "";
+  const stageState = !st
+    ? ""
+    : (st.stage_state || (st.in_stage === true ? "latest" : st.in_stage === false ? "absent" : "unknown"));
+  const stageInPill = !st
+    ? ""
+    : stageState === "latest"
+      ? pill(true, `in ${stBranch}`, "yes", `PR HEAD (${pr.head_short || "?"}) is in ${stBranch}`)
+      : stageState === "stale"
+        ? pill(
+            false,
+            `in ${stBranch}: behind`,
+            "warn",
+            `An older commit of this PR is in ${stBranch}, but latest HEAD (${pr.head_short || "?"}) is not`
+          )
+        : stageState === "absent"
+          ? pill(false, `not in ${stBranch}`, "warn", `PR HEAD (${pr.head_short || "?"}) is not in ${stBranch}`)
+          : pill(false, "stage: ?", "mute", `Could not check if PR HEAD (${pr.head_short || "?"}) is in ${stBranch}`);
+  const depTip = st
+    ? (st.deployed_sha
+        ? `Deployed ${st.deployed_sha}${st.deployed_at ? ` at ${st.deployed_at}` : ""}`
+        : "No valid local deploy recorded (.pi/tmp/statuspage/deployed.json)")
+    : "";
+  const deployState = !st
+    ? ""
+    : (st.deploy_state || (st.deployed === true ? "latest" : st.deployed === false ? "absent" : "unknown"));
+  const stageDeployedPill = !st
+    ? ""
+    : deployState === "latest"
+      ? pill(true, "deployed", "yes", depTip)
+      : deployState === "stale"
+        ? pill(
+            false,
+            "deployed: behind",
+            "warn",
+            `An older commit of this PR is deployed (${depTip}), but latest HEAD (${pr.head_short || "?"}) is not`
+          )
+        : deployState === "absent"
+          ? pill(false, "not deployed", st.deployed_sha ? "warn" : "mute", depTip)
+          : pill(false, "deploy: ?", "mute", `Could not check if PR HEAD (${pr.head_short || "?"}) is in ${depTip}`);
   const hasLocalBlock = e2eVisible || Boolean(pr.local && pr.local.suites && pr.local.suites.length);
   const gateText = (pr.gate && pr.gate.text) ? pr.gate.text : "(no can-be-merged text)";
 
@@ -1329,7 +1394,7 @@ function card(pr, daemons, strictBehind, dirtyWorktrees) {
           <small>${esc(pr.branch || "")} @ ${esc(pr.head_short || "")}${pr.jira && pr.jira.length ? " · " + esc(pr.jira.join(", ")) : ""}${pr.issues && pr.issues.length ? " · " + esc(pr.issues.join(", ")) : ""}</small>
         </div>
       </div>
-      <div class="head-row pills">${stalePill}${aiPill}${reviewPill}${mergeStatePill}${threadsPill}${rebasePill}${unpushedPill}${wtDirtyPill}${devPill}${diffPill}${peerPill}${ciPill}${e2ePill}</div>
+      <div class="head-row pills">${stalePill}${aiPill}${reviewPill}${mergeStatePill}${threadsPill}${rebasePill}${unpushedPill}${wtDirtyPill}${devPill}${diffPill}${peerPill}${ciPill}${e2ePill}${stageInPill}${stageDeployedPill}</div>
       ${pr.e2e_note ? `<div class="note" style="margin:0">${esc(pr.e2e_note)}</div>` : ""}
     </summary>
     ${(gatedLine || (dev.available && dev.running && dev.api_url) || aiActive)
