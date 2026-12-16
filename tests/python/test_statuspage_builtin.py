@@ -4080,7 +4080,31 @@ def test_stage_status_marks_pr_head_deployed_when_ancestor_of_deployed_sha(
     assert f"Deployed {stage_head[:8]} at 2026-05-01T12:00:00Z" in rendered
 
 
-def test_stage_status_marks_pr_not_deployed_after_new_commit_pushed(
+def test_stage_status_marks_pr_in_stage_not_latest_after_new_commit_pushed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo_dir = tmp_path / "repo"
+    _init_git_repo(repo_dir, with_stage=True)
+    v1_sha = _commit_on_branch(repo_dir, "feat/stale-stage", "d.txt", "v1\n")
+    _git_run(repo_dir, "checkout", "stage")
+    _git_run(repo_dir, "merge", "--no-ff", "feat/stale-stage", "-m", "merge v1")
+    v2_sha = _commit_on_branch(repo_dir, "feat/stale-stage", "d.txt", "v2\n", base=v1_sha)
+
+    out = tmp_path / "out"
+    out.mkdir()
+    pr = _make_pr_stub(13, branch="feat/stale-stage", head=v2_sha, head_short=v2_sha[:8])
+    stage_data = sp.collect_stage(str(repo_dir), out, [pr], stage_branch="stage")
+
+    assert pr["stage_status"] is not None
+    assert pr["stage_status"]["in_stage"] is False
+    assert pr["stage_status"]["stage_state"] == "stale"
+
+    rendered, rc = _render_and_verify(monkeypatch, out, _stage_payload([pr], stage_data))
+    assert rc == 0
+    assert ">in stage: behind</span>" in rendered
+
+
+def test_stage_status_marks_pr_deployed_not_latest_after_new_commit_pushed(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     repo_dir = tmp_path / "repo"
@@ -4101,14 +4125,13 @@ def test_stage_status_marks_pr_not_deployed_after_new_commit_pushed(
     stage_data = sp.collect_stage(str(repo_dir), out, [pr], stage_branch="stage")
 
     assert pr["stage_status"] is not None
-    assert pr["stage_status"]["in_stage"] is False
     assert pr["stage_status"]["deployed"] is False
+    assert pr["stage_status"]["deploy_state"] == "stale"
     assert pr["stage_status"]["deployed_sha"] == deployed_stage_head[:8]
 
     rendered, rc = _render_and_verify(monkeypatch, out, _stage_payload([pr], stage_data))
     assert rc == 0
-    assert '<span class="pill warn" title="Deployed ' in rendered
-    assert ">not deployed</span>" in rendered
+    assert ">deployed: behind</span>" in rendered
 
 
 def test_stage_status_handles_missing_deployed_json(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -4497,3 +4520,125 @@ def test_verify_statuspage_handles_emoji_stage_branch_near_pill_limit(
     rendered, rc = _render_and_verify(monkeypatch, out, _stage_payload([pr], stage_data))
     assert rc == 0
     assert f"in {emoji_branch[:42]}…" in rendered
+
+
+def test_stage_status_marks_pr_in_stage_not_latest_for_unfetched_head_matching_local_branch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo_dir = tmp_path / "repo"
+    _init_git_repo(repo_dir, with_stage=True)
+    _commit_on_branch(repo_dir, "feat/remote-push", "r.txt", "v1\n")
+    _git_run(repo_dir, "checkout", "stage")
+    _git_run(repo_dir, "merge", "--no-ff", "feat/remote-push", "-m", "Merge branch 'feat/remote-push' into stage")
+    _git_run(repo_dir, "checkout", "main")
+
+    out = tmp_path / "out"
+    out.mkdir()
+    unfetched_v2 = "fedcba9876543210fedcba9876543210fedcba98"  # pragma: allowlist secret
+    pr = _make_pr_stub(25, branch="feat/remote-push", head=unfetched_v2, head_short=unfetched_v2[:8])
+    stage_data = sp.collect_stage(str(repo_dir), out, [pr], stage_branch="stage")
+
+    assert pr["stage_status"] is not None
+    assert pr["stage_status"]["in_stage"] is False
+    assert pr["stage_status"]["stage_state"] == "stale"
+
+    rendered, rc = _render_and_verify(monkeypatch, out, _stage_payload([pr], stage_data))
+    assert rc == 0
+    assert ">in stage: behind</span>" in rendered
+
+
+def test_stage_status_marks_pr_in_stage_not_latest_after_rebase_via_merge_subject(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo_dir = tmp_path / "repo"
+    _init_git_repo(repo_dir, with_stage=True)
+    _commit_on_branch(repo_dir, "feat/rebased", "rb.txt", "v1\n")
+    _git_run(repo_dir, "checkout", "stage")
+    _git_run(repo_dir, "merge", "--no-ff", "feat/rebased", "-m", "Merge branch 'feat/rebased' into stage")
+    # Advance main and rewrite feat/rebased onto new main so no commit SHA overlaps with stage.
+    new_main = _commit_on_branch(repo_dir, "main", "base.txt", "main v2\n")
+    _git_run(repo_dir, "update-ref", "refs/remotes/origin/main", new_main)
+    rebased_sha = _commit_on_branch(repo_dir, "feat/rebased", "rb.txt", "v1 rebased\n", base="main")
+
+    out = tmp_path / "out"
+    out.mkdir()
+    pr = _make_pr_stub(26, branch="feat/rebased", head=rebased_sha, head_short=rebased_sha[:8])
+    stage_data = sp.collect_stage(str(repo_dir), out, [pr], stage_branch="stage")
+
+    assert pr["stage_status"] is not None
+    assert pr["stage_status"]["in_stage"] is False
+    assert pr["stage_status"]["stage_state"] == "stale"
+
+    rendered, rc = _render_and_verify(monkeypatch, out, _stage_payload([pr], stage_data))
+    assert rc == 0
+    assert ">in stage: behind</span>" in rendered
+
+
+def test_stage_status_does_not_false_match_prefix_branch_in_merge_subject(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo_dir = tmp_path / "repo"
+    _init_git_repo(repo_dir, with_stage=True)
+    _commit_on_branch(repo_dir, "feat/foo-bar", "fb.txt", "foo-bar\n")
+    _git_run(repo_dir, "checkout", "stage")
+    _git_run(repo_dir, "merge", "--no-ff", "feat/foo-bar", "-m", "Merge branch 'feat/foo-bar' into stage")
+    foo_sha = _commit_on_branch(repo_dir, "feat/foo", "f.txt", "foo\n")
+
+    out = tmp_path / "out"
+    out.mkdir()
+    pr = _make_pr_stub(27, branch="feat/foo", head=foo_sha, head_short=foo_sha[:8])
+    stage_data = sp.collect_stage(str(repo_dir), out, [pr], stage_branch="stage")
+
+    assert pr["stage_status"] is not None
+    assert pr["stage_status"]["in_stage"] is False
+    assert pr["stage_status"]["stage_state"] == "absent"
+
+    rendered, rc = _render_and_verify(monkeypatch, out, _stage_payload([pr], stage_data))
+    assert rc == 0
+    assert ">not in stage</span>" in rendered
+
+
+def test_stage_status_marks_unmerged_pr_absent_not_deployed_when_stage_deployed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo_dir = tmp_path / "repo"
+    _init_git_repo(repo_dir, with_stage=True)
+    _commit_on_branch(repo_dir, "feat/other", "o.txt", "other\n")
+    _git_run(repo_dir, "checkout", "stage")
+    _git_run(repo_dir, "merge", "--no-ff", "feat/other", "-m", "Merge branch 'feat/other' into stage")
+    stage_head = _git_run(repo_dir, "rev-parse", "HEAD")
+    unmerged_sha = _commit_on_branch(repo_dir, "feat/unmerged", "u.txt", "unmerged\n")
+
+    out = tmp_path / "out"
+    out.mkdir()
+    (out / "deployed.json").write_text(
+        json.dumps({"sha": stage_head, "branch": "stage", "deployed_at": "2026-05-02T02:00:00Z"}),
+        encoding="utf-8",
+    )
+    pr = _make_pr_stub(28, branch="feat/unmerged", head=unmerged_sha, head_short=unmerged_sha[:8])
+    stage_data = sp.collect_stage(str(repo_dir), out, [pr], stage_branch="stage")
+
+    assert pr["stage_status"] is not None
+    assert pr["stage_status"]["deployed"] is False
+    assert pr["stage_status"]["deploy_state"] == "absent"
+
+    rendered, rc = _render_and_verify(monkeypatch, out, _stage_payload([pr], stage_data))
+    assert rc == 0
+    assert '<span class="pill warn" title="Deployed ' in rendered
+    assert ">not deployed</span>" in rendered
+
+
+def test_deploy_all_does_not_publish_empty_deployed_json_when_uv_fails(tmp_path: Path) -> None:
+    repo_dir, script, env = _setup_stub_deploy_all(tmp_path)
+    fake_bin = tmp_path / "fake-bin"
+    fake_bin.mkdir()
+    bad_uv = fake_bin / "uv"
+    bad_uv.write_text("#!/bin/bash\nexit 1\n", encoding="utf-8")
+    bad_uv.chmod(0o755)
+    env = {**env, "PATH": f"{fake_bin}:{env.get('PATH', '')}"}
+
+    proc = subprocess.run(["bash", str(script)], check=False, capture_output=True, text=True, env=env)
+    assert proc.returncode == 0
+    assert "failed to write deploy stamp" in proc.stderr
+    assert not (repo_dir / ".pi" / "tmp" / "statuspage" / "deployed.json").exists()
+    assert (repo_dir / ".pi" / "run" / "reload.flag").is_file()

@@ -316,34 +316,73 @@ def _stage_chips_match_json_ok(dom: str, prs: list[dict], stage: dict | None) ->
         pills = card_pills.get(str(pr.get("number")), [])
         branch = str(st.get("branch") or default_branch).strip() or "stage"
         in_stage = st.get("in_stage")
+        stage_state = str(
+            st.get("stage_state") or ("latest" if in_stage is True else "absent" if in_stage is False else "unknown")
+        )
         in_label = _clip_pill_label(f"in {branch}")
+        stale_label = _clip_pill_label(f"in {branch}: behind")
         not_in_label = _clip_pill_label(f"not in {branch}")
-        if in_stage is True:
+        if stage_state == "latest":
+            if in_stage is not True:
+                return False
             expected_stage = ("yes", in_label)
-            forbidden_stage_texts = {not_in_label, "stage: ?"}
-        elif in_stage is False:
+        elif stage_state == "stale":
+            if in_stage is not False:
+                return False
+            expected_stage = ("warn", stale_label)
+        elif stage_state == "absent":
+            if in_stage is not False:
+                return False
             expected_stage = ("warn", not_in_label)
-            forbidden_stage_texts = {in_label, "stage: ?"}
         else:
+            if in_stage is not None:
+                return False
             expected_stage = ("mute", "stage: ?")
-            forbidden_stage_texts = {in_label, not_in_label}
+        all_stage_pairs = {
+            ("yes", in_label),
+            ("warn", stale_label),
+            ("warn", not_in_label),
+            ("mute", "stage: ?"),
+        }
+        forbidden_stage_pairs = all_stage_pairs - {expected_stage}
         if expected_stage not in pills:
             return False
-        if any(text in forbidden_stage_texts for _kind, text in pills):
+        if any(pair in forbidden_stage_pairs for pair in pills):
             return False
+
         deployed_val = st.get("deployed")
-        if deployed_val is True:
-            if ("yes", "deployed") not in pills or any(text in {"not deployed", "deploy: ?"} for _kind, text in pills):
+        deploy_state = str(
+            st.get("deploy_state")
+            or ("latest" if deployed_val is True else "absent" if deployed_val is False else "unknown")
+        )
+        if deploy_state == "latest":
+            if deployed_val is not True:
                 return False
-        elif deployed_val is False:
-            expected_dep_kind = "warn" if st.get("deployed_sha") else "mute"
-            if (expected_dep_kind, "not deployed") not in pills or any(
-                text in {"deployed", "deploy: ?"} for _kind, text in pills
-            ):
+            expected_dep = ("yes", "deployed")
+        elif deploy_state == "stale":
+            if deployed_val is not False:
                 return False
+            expected_dep = ("warn", "deployed: behind")
+        elif deploy_state == "absent":
+            if deployed_val is not False:
+                return False
+            expected_dep = ("warn" if st.get("deployed_sha") else "mute", "not deployed")
         else:
-            if ("mute", "deploy: ?") not in pills or any(text in {"deployed", "not deployed"} for _kind, text in pills):
+            if deployed_val is not None:
                 return False
+            expected_dep = ("mute", "deploy: ?")
+        all_dep_pairs = {
+            ("yes", "deployed"),
+            ("warn", "deployed: behind"),
+            ("warn", "not deployed"),
+            ("mute", "not deployed"),
+            ("mute", "deploy: ?"),
+        }
+        forbidden_dep_pairs = all_dep_pairs - {expected_dep}
+        if expected_dep not in pills:
+            return False
+        if any(pair in forbidden_dep_pairs for pair in pills):
+            return False
     return True
 
 
@@ -356,7 +395,13 @@ def _no_stage_chips_when_inactive_ok(dom: str, prs: list[dict], stage: dict | No
     card_pills = _extract_pr_card_pills(dom)
     for pills in card_pills.values():
         for _kind, text in pills:
-            if text in {"deployed", "not deployed", "deploy: ?", "stage: ?"} or text.startswith(("in ", "not in ")):
+            if text in {
+                "deployed",
+                "deployed: behind",
+                "not deployed",
+                "deploy: ?",
+                "stage: ?",
+            } or text.startswith(("in ", "not in ")):
                 return False
     return True
 

@@ -29,6 +29,14 @@ fi
 # Defer the per-script reload flag to the end of the full deploy.
 export RELOAD_FLAG_DEFERRED=1
 
+# Serialize concurrent deploy-all runs targeting the same Pi install so two
+# worktrees cannot interleave file copies and mislabel deployed.json.
+if command -v flock >/dev/null 2>&1; then
+  mkdir -p "$HOME/.pi/run"
+  exec 9>"$HOME/.pi/run/deploy-all.lock"
+  flock 9
+fi
+
 # Resolve the main checkout root via --git-common-dir so deploying from a linked
 # worktree updates the shared Status Page directory. Clear any previous deploy
 # stamp before modifying installed files so a mid-deploy failure never leaves a
@@ -76,14 +84,15 @@ if [ -n "$DEPLOY_SHA" ]; then
   if command -v uv >/dev/null 2>&1; then
     DEPLOY_BRANCH="$(git -C "$REPO_DIR" rev-parse --abbrev-ref HEAD 2>/dev/null || true)"
     if (
-      mkdir -p "$STATUSPAGE_OUT"
-      deploy_tmp="$(mktemp "$STATUSPAGE_OUT/.deployed.json.XXXXXXXXXX")"
-      trap 'rm -f -- "$deploy_tmp"' EXIT
-      trap 'exit 129' HUP
-      trap 'exit 130' INT
-      trap 'exit 143' TERM
-      uv run --no-project python3 -c 'import datetime, json, sys; print(json.dumps({"sha": sys.argv[1], "branch": sys.argv[2], "deployed_at": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")}))' "$DEPLOY_SHA" "$DEPLOY_BRANCH" > "$deploy_tmp"
-      mv -f -- "$deploy_tmp" "$STATUSPAGE_OUT/deployed.json"
+      mkdir -p "$STATUSPAGE_OUT" &&
+      deploy_tmp="$(mktemp "$STATUSPAGE_OUT/.deployed.json.XXXXXXXXXX")" && {
+        trap 'rm -f -- "$deploy_tmp"' EXIT
+        trap 'exit 129' HUP
+        trap 'exit 130' INT
+        trap 'exit 143' TERM
+        uv run --no-project python3 -c 'import datetime, json, sys; print(json.dumps({"sha": sys.argv[1], "branch": sys.argv[2], "deployed_at": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")}))' "$DEPLOY_SHA" "$DEPLOY_BRANCH" > "$deploy_tmp" &&
+        mv -f -- "$deploy_tmp" "$STATUSPAGE_OUT/deployed.json"
+      }
     ); then
       echo "📌 Deploy stamp written ($STATUSPAGE_OUT/deployed.json · ${DEPLOY_SHA:0:8} on ${DEPLOY_BRANCH:-HEAD})"
     else

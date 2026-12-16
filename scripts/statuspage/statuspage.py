@@ -2008,6 +2008,60 @@ def _is_ancestor_of_local(git: Any, pr_head: str, target_sha: str, *, pr_head_lo
     return None
 
 
+def _target_non_base_history(git: Any, base_ref: str, target_sha: str) -> tuple[set[str], list[str]]:
+    """Return ``(non_base_commit_shas, merge_commit_subjects)`` for ``base_ref..target_sha``."""
+    if git("rev-parse", "--verify", "--quiet", f"{base_ref}^{{commit}}")[0] != 0:
+        return set(), []
+    rc, rev_out, _ = git("rev-list", "--max-count=500", f"{base_ref}..{target_sha}")
+    commits = {line.strip() for line in rev_out.splitlines() if line.strip()} if rc == 0 else set()
+    mrc, merge_out, _ = git("log", "--merges", "--max-count=200", "--format=%s", f"{base_ref}..{target_sha}")
+    merge_subjects = [line.strip() for line in merge_out.splitlines() if line.strip()] if mrc == 0 else []
+    return commits, merge_subjects
+
+
+def _merge_subject_mentions_pr(subject: str, pr_branch: str, pr_number: Any) -> bool:
+    """Return True when a merge commit subject clearly names ``pr_branch`` or ``pull request #<N>``."""
+    if pr_branch:
+        escaped = re.escape(pr_branch)
+        if re.search(
+            rf"(?:^|[\s'\"`]|(?:remotes/[^/\s]+/|origin/|upstream/|from\s+[^/\s]+/)){escaped}(?:$|[\s'\"`,:;)])",
+            subject,
+        ):
+            return True
+    if pr_number is not None and str(pr_number).isdigit():
+        if re.search(rf"\bmerge\s+pull\s+request\s+#{re.escape(str(pr_number))}(?!\d)", subject, re.IGNORECASE):
+            return True
+    return False
+
+
+def _has_older_pr_commit(
+    git: Any,
+    base_ref: str,
+    pr_head: str,
+    pr_branch: str,
+    pr_number: Any,
+    *,
+    pr_head_local: bool | None,
+    target_commits: set[str],
+    target_merge_subjects: list[str],
+) -> bool:
+    """Return True if an older commit of this PR is reachable in ``target_commits`` or merge history."""
+    if not target_commits:
+        return False
+    candidate_refs: list[str] = []
+    if pr_head_local is True and pr_head:
+        candidate_refs.append(pr_head)
+    if pr_branch and not pr_branch.startswith("-"):
+        for ref in (f"refs/heads/{pr_branch}", f"refs/remotes/origin/{pr_branch}"):
+            if git("rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}")[0] == 0:
+                candidate_refs.append(ref)
+    for ref in dict.fromkeys(candidate_refs):
+        rc, rev_out, _ = git("rev-list", "--max-count=200", f"{base_ref}..{ref}")
+        if rc == 0 and any(sha.strip() in target_commits for sha in rev_out.splitlines() if sha.strip()):
+            return True
+    return any(_merge_subject_mentions_pr(subj, pr_branch, pr_number) for subj in target_merge_subjects)
+
+
 def collect_stage(
     repo_path: str,
     out: Path,
@@ -2067,31 +2121,83 @@ def collect_stage(
         "matches_stage_head": stage_head_deployed,
     }
 
+    stage_commits, stage_merge_subjects = _target_non_base_history(git, base_ref, head)
+    if not deployed_sha_full:
+        deployed_commits, deployed_merge_subjects = set(), []
+    elif sha_matches(deployed_sha_full, head):
+        deployed_commits, deployed_merge_subjects = stage_commits, stage_merge_subjects
+    else:
+        deployed_commits, deployed_merge_subjects = _target_non_base_history(git, base_ref, deployed_sha_full)
+
     inclusion = []
     for pr in prs or []:
         if pr.get("error"):
             pr["stage_status"] = None
             continue
         pr_head = str(pr.get("head") or "").strip()
+        pr_branch = str(pr.get("branch") or "").strip()
+        pr_number = pr.get("number")
         pr_head_local = _local_commit_exists(git, pr_head) if _HEX_SHA_RE.fullmatch(pr_head) else None
         in_stage = _is_ancestor_of_local(git, pr_head, head, pr_head_local=pr_head_local)
+        if in_stage is True:
+            stage_state = "latest"
+        elif in_stage is None:
+            stage_state = "unknown"
+        elif _has_older_pr_commit(
+            git,
+            base_ref,
+            pr_head,
+            pr_branch,
+            pr_number,
+            pr_head_local=pr_head_local,
+            target_commits=stage_commits,
+            target_merge_subjects=stage_merge_subjects,
+        ):
+            stage_state = "stale"
+        else:
+            stage_state = "absent"
+
         pr_deployed = (
             False
             if not deployed_sha_full
             else _is_ancestor_of_local(git, pr_head, deployed_sha_full, pr_head_local=pr_head_local)
         )
+        if not deployed_sha_full:
+            deploy_state = "absent"
+        elif pr_deployed is True:
+            deploy_state = "latest"
+        elif pr_deployed is None:
+            deploy_state = "unknown"
+        elif _has_older_pr_commit(
+            git,
+            base_ref,
+            pr_head,
+            pr_branch,
+            pr_number,
+            pr_head_local=pr_head_local,
+            target_commits=deployed_commits,
+            target_merge_subjects=deployed_merge_subjects,
+        ):
+            deploy_state = "stale"
+        else:
+            deploy_state = "absent"
+
         pr["stage_status"] = {
             "branch": stage_branch,
             "in_stage": in_stage,
+            "stage_state": stage_state,
             "deployed": pr_deployed,
+            "deploy_state": deploy_state,
             "deployed_sha": deployed_sha_short,
             "deployed_at": deployed_at,
         }
         inclusion.append({
-            "number": pr.get("number"),
+            "number": pr_number,
             "head": pr_head[:8],
             "in_stage": in_stage,
+            "stage_state": stage_state,
             "deployed": pr_deployed,
+            "deploy_state": deploy_state,
         })
 
     merge = merge_status(git, default_branch=default_branch, stage_branch=stage_branch)

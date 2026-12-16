@@ -441,6 +441,25 @@ def _find_git_root(path: Path) -> Path | None:
     return None
 
 
+def _resolve_common_git_root(repo_dir: Path) -> Path:
+    """Resolve ``repo_dir`` to the parent of its common ``.git`` dir (stat-only, handles worktrees)."""
+    git_dir = _resolve_git_dir(repo_dir)
+    if git_dir is not None:
+        commondir_file = git_dir / "commondir"
+        if commondir_file.is_file():
+            try:
+                raw_common = commondir_file.read_text(encoding="utf-8").strip()
+                if raw_common:
+                    common_path = (git_dir / raw_common).resolve()
+                    if common_path.name == ".git" and common_path.is_dir():
+                        return common_path.parent
+            except OSError:
+                pass
+        if git_dir.name == ".git":
+            return git_dir.parent
+    return _find_git_root(repo_dir) or repo_dir
+
+
 def _stat_entry(key: str, path: Path) -> tuple[str, int, int] | None:
     try:
         st = path.stat()
@@ -512,7 +531,7 @@ def compute_local_fingerprint(
         if item is not None:
             entries.append(item)
 
-    main_root = _find_git_root(repo_dir) or repo_dir
+    main_root = _resolve_common_git_root(repo_dir)
     default_deployed = main_root / ".pi" / "tmp" / "statuspage" / "deployed.json"
     if default_deployed != out_dir / "deployed.json":
         item = _stat_entry("repo:deployed.json", default_deployed)

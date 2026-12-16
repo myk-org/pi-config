@@ -991,7 +991,11 @@ function stageSection(stage, worktreeHealth) {
         );
   const pos = stage.position || {};
   const prChips = (stage.prs || []).map((p) =>
-    pill(p.in_stage === true, `#${p.number} ${p.in_stage === true ? "in" : "not in"}`, p.in_stage === true ? "yes" : "warn")
+    pill(
+      p.in_stage === true,
+      `#${p.number} ${p.in_stage === true ? "in" : p.stage_state === "stale" ? "stale" : "not in"}`,
+      p.in_stage === true ? "yes" : "warn"
+    )
   ).join("");
   const wtPills = worktreeHealthPills(worktreeHealth);
   const suiteHtml = suites.length
@@ -1300,25 +1304,45 @@ function card(pr, daemons, strictBehind, dirtyWorktrees) {
   const e2ePill = (e2eVisible && pr.e2e_badge && pr.e2e_badge.text) ? e2eBadge(pr) : "";
   const st = pr.stage_status && typeof pr.stage_status === "object" ? pr.stage_status : null;
   const stBranch = st ? String(st.branch || "stage").trim() || "stage" : "";
+  const stageState = !st
+    ? ""
+    : (st.stage_state || (st.in_stage === true ? "latest" : st.in_stage === false ? "absent" : "unknown"));
   const stageInPill = !st
     ? ""
-    : st.in_stage === true
+    : stageState === "latest"
       ? pill(true, `in ${stBranch}`, "yes", `PR HEAD (${pr.head_short || "?"}) is in ${stBranch}`)
-      : st.in_stage === false
-        ? pill(false, `not in ${stBranch}`, "warn", `PR HEAD (${pr.head_short || "?"}) is not in ${stBranch}`)
-        : pill(false, "stage: ?", "mute", `Could not check if PR HEAD (${pr.head_short || "?"}) is in ${stBranch}`);
+      : stageState === "stale"
+        ? pill(
+            false,
+            `in ${stBranch}: behind`,
+            "warn",
+            `An older commit of this PR is in ${stBranch}, but latest HEAD (${pr.head_short || "?"}) is not`
+          )
+        : stageState === "absent"
+          ? pill(false, `not in ${stBranch}`, "warn", `PR HEAD (${pr.head_short || "?"}) is not in ${stBranch}`)
+          : pill(false, "stage: ?", "mute", `Could not check if PR HEAD (${pr.head_short || "?"}) is in ${stBranch}`);
   const depTip = st
     ? (st.deployed_sha
         ? `Deployed ${st.deployed_sha}${st.deployed_at ? ` at ${st.deployed_at}` : ""}`
         : "No valid local deploy recorded (.pi/tmp/statuspage/deployed.json)")
     : "";
+  const deployState = !st
+    ? ""
+    : (st.deploy_state || (st.deployed === true ? "latest" : st.deployed === false ? "absent" : "unknown"));
   const stageDeployedPill = !st
     ? ""
-    : st.deployed === true
+    : deployState === "latest"
       ? pill(true, "deployed", "yes", depTip)
-      : st.deployed === false
-        ? pill(false, "not deployed", st.deployed_sha ? "warn" : "mute", depTip)
-        : pill(false, "deploy: ?", "mute", `Could not check if PR HEAD (${pr.head_short || "?"}) is in ${depTip}`);
+      : deployState === "stale"
+        ? pill(
+            false,
+            "deployed: behind",
+            "warn",
+            `An older commit of this PR is deployed (${depTip}), but latest HEAD (${pr.head_short || "?"}) is not`
+          )
+        : deployState === "absent"
+          ? pill(false, "not deployed", st.deployed_sha ? "warn" : "mute", depTip)
+          : pill(false, "deploy: ?", "mute", `Could not check if PR HEAD (${pr.head_short || "?"}) is in ${depTip}`);
   const hasLocalBlock = e2eVisible || Boolean(pr.local && pr.local.suites && pr.local.suites.length);
   const gateText = (pr.gate && pr.gate.text) ? pr.gate.text : "(no can-be-merged text)";
 
