@@ -4642,3 +4642,82 @@ def test_deploy_all_does_not_publish_empty_deployed_json_when_uv_fails(tmp_path:
     assert "failed to write deploy stamp" in proc.stderr
     assert not (repo_dir / ".pi" / "tmp" / "statuspage" / "deployed.json").exists()
     assert (repo_dir / ".pi" / "run" / "reload.flag").is_file()
+
+
+def test_stage_status_marks_pr_branched_from_stage_as_absent(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    repo_dir = tmp_path / "repo"
+    _init_git_repo(repo_dir, with_stage=True)
+    _commit_on_branch(repo_dir, "feat/merged-other", "other.txt", "other\n")
+    _git_run(repo_dir, "checkout", "stage")
+    _git_run(repo_dir, "merge", "--no-ff", "feat/merged-other", "-m", "Merge branch 'feat/merged-other' into stage")
+    stage_head = _git_run(repo_dir, "rev-parse", "HEAD")
+    pr_sha = _commit_on_branch(repo_dir, "feat/from-stage", "fs.txt", "new\n", base=stage_head)
+
+    out = tmp_path / "out"
+    out.mkdir()
+    pr = _make_pr_stub(29, branch="feat/from-stage", head=pr_sha, head_short=pr_sha[:8])
+    stage_data = sp.collect_stage(str(repo_dir), out, [pr], stage_branch="stage")
+
+    assert pr["stage_status"] is not None
+    assert pr["stage_status"]["in_stage"] is False
+    assert pr["stage_status"]["stage_state"] == "absent"
+
+    rendered, rc = _render_and_verify(monkeypatch, out, _stage_payload([pr], stage_data))
+    assert rc == 0
+    assert ">not in stage</span>" in rendered
+
+
+def test_stage_status_marks_pr_merging_stage_into_itself_as_absent(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo_dir = tmp_path / "repo"
+    _init_git_repo(repo_dir, with_stage=True)
+    _commit_on_branch(repo_dir, "feat/merged-other", "other.txt", "other\n")
+    _git_run(repo_dir, "checkout", "stage")
+    _git_run(repo_dir, "merge", "--no-ff", "feat/merged-other", "-m", "Merge branch 'feat/merged-other' into stage")
+    _commit_on_branch(repo_dir, "feat/pulls-stage", "ps.txt", "mine\n")
+    _git_run(repo_dir, "checkout", "feat/pulls-stage")
+    _git_run(repo_dir, "merge", "--no-ff", "stage", "-m", "Merge branch 'stage' into feat/pulls-stage")
+    pr_sha = _git_run(repo_dir, "rev-parse", "HEAD")
+    _git_run(repo_dir, "checkout", "main")
+
+    out = tmp_path / "out"
+    out.mkdir()
+    pr = _make_pr_stub(30, branch="feat/pulls-stage", head=pr_sha, head_short=pr_sha[:8])
+    stage_data = sp.collect_stage(str(repo_dir), out, [pr], stage_branch="stage")
+
+    assert pr["stage_status"] is not None
+    assert pr["stage_status"]["in_stage"] is False
+    assert pr["stage_status"]["stage_state"] == "absent"
+
+    rendered, rc = _render_and_verify(monkeypatch, out, _stage_payload([pr], stage_data))
+    assert rc == 0
+    assert ">not in stage</span>" in rendered
+
+
+def test_stage_status_detects_behind_after_earlier_integration_reaches_main(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo_dir = tmp_path / "repo"
+    _init_git_repo(repo_dir, with_stage=True)
+    v1_sha = _commit_on_branch(repo_dir, "feat/early-merge", "e.txt", "v1\n")
+    _git_run(repo_dir, "checkout", "main")
+    _git_run(repo_dir, "merge", "--no-ff", "feat/early-merge", "-m", "Merge branch 'feat/early-merge' into main")
+    new_main = _git_run(repo_dir, "rev-parse", "HEAD")
+    _git_run(repo_dir, "update-ref", "refs/remotes/origin/main", new_main)
+    _git_run(repo_dir, "checkout", "stage")
+    _git_run(repo_dir, "merge", "--ff-only", "main")
+    v2_sha = _commit_on_branch(repo_dir, "feat/early-merge", "e.txt", "v2\n", base=v1_sha)
+
+    out = tmp_path / "out"
+    out.mkdir()
+    pr = _make_pr_stub(31, branch="feat/early-merge", head=v2_sha, head_short=v2_sha[:8])
+    stage_data = sp.collect_stage(str(repo_dir), out, [pr], stage_branch="stage")
+
+    assert pr["stage_status"] is not None
+    assert pr["stage_status"]["in_stage"] is False
+    assert pr["stage_status"]["stage_state"] == "stale"
+
+    rendered, rc = _render_and_verify(monkeypatch, out, _stage_payload([pr], stage_data))
+    assert rc == 0
+    assert ">in stage: behind</span>" in rendered

@@ -2008,15 +2008,21 @@ def _is_ancestor_of_local(git: Any, pr_head: str, target_sha: str, *, pr_head_lo
     return None
 
 
-def _target_non_base_history(git: Any, base_ref: str, target_sha: str) -> tuple[set[str], list[str]]:
-    """Return ``(non_base_commit_shas, merge_commit_subjects)`` for ``base_ref..target_sha``."""
+def _target_side_branch_commits(git: Any, base_ref: str, target_sha: str) -> set[str]:
+    """Return non-first-parent commits in ``base_ref..target_sha`` (merged-in side branches).
+
+    Excludes ``target_sha``'s first-parent spine so unmerged PRs that branched from or merged
+    ``target_sha`` are not mistaken for already-integrated PRs.
+    """
     if git("rev-parse", "--verify", "--quiet", f"{base_ref}^{{commit}}")[0] != 0:
-        return set(), []
-    rc, rev_out, _ = git("rev-list", "--max-count=500", f"{base_ref}..{target_sha}")
-    commits = {line.strip() for line in rev_out.splitlines() if line.strip()} if rc == 0 else set()
-    mrc, merge_out, _ = git("log", "--merges", "--max-count=200", "--format=%s", f"{base_ref}..{target_sha}")
-    merge_subjects = [line.strip() for line in merge_out.splitlines() if line.strip()] if mrc == 0 else []
-    return commits, merge_subjects
+        return set()
+    rc, rev_out, _ = git("rev-list", f"{base_ref}..{target_sha}")
+    all_commits = {line.strip() for line in rev_out.splitlines() if line.strip()} if rc == 0 else set()
+    if not all_commits:
+        return set()
+    fp_rc, fp_out, _ = git("rev-list", "--first-parent", f"{base_ref}..{target_sha}")
+    first_parents = {line.strip() for line in fp_out.splitlines() if line.strip()} if fp_rc == 0 else set()
+    return all_commits - first_parents
 
 
 def _merge_subject_mentions_pr(subject: str, pr_branch: str, pr_number: Any) -> bool:
@@ -2037,29 +2043,41 @@ def _merge_subject_mentions_pr(subject: str, pr_branch: str, pr_number: Any) -> 
 def _has_older_pr_commit(
     git: Any,
     base_ref: str,
+    target_sha: str,
     pr_head: str,
     pr_branch: str,
     pr_number: Any,
     *,
     pr_head_local: bool | None,
-    target_commits: set[str],
-    target_merge_subjects: list[str],
+    target_side_commits: set[str],
 ) -> bool:
-    """Return True if an older commit of this PR is reachable in ``target_commits`` or merge history."""
-    if not target_commits:
-        return False
-    candidate_refs: list[str] = []
-    if pr_head_local is True and pr_head:
-        candidate_refs.append(pr_head)
+    """Return True if an older commit of this PR is already integrated into ``target_sha``."""
+    if target_side_commits:
+        candidate_refs: list[str] = []
+        if pr_head_local is True and pr_head:
+            candidate_refs.append(pr_head)
+        if pr_branch and not pr_branch.startswith("-"):
+            for ref in (f"refs/heads/{pr_branch}", f"refs/remotes/origin/{pr_branch}"):
+                if git("rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}")[0] == 0:
+                    candidate_refs.append(ref)
+        for ref in dict.fromkeys(candidate_refs):
+            rc, rev_out, _ = git("rev-list", "--first-parent", f"{base_ref}..{ref}")
+            if rc == 0 and any(sha.strip() in target_side_commits for sha in rev_out.splitlines() if sha.strip()):
+                return True
+    needles: list[str] = []
     if pr_branch and not pr_branch.startswith("-"):
-        for ref in (f"refs/heads/{pr_branch}", f"refs/remotes/origin/{pr_branch}"):
-            if git("rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}")[0] == 0:
-                candidate_refs.append(ref)
-    for ref in dict.fromkeys(candidate_refs):
-        rc, rev_out, _ = git("rev-list", "--max-count=200", f"{base_ref}..{ref}")
-        if rc == 0 and any(sha.strip() in target_commits for sha in rev_out.splitlines() if sha.strip()):
+        needles.append(pr_branch)
+    if pr_number is not None and str(pr_number).isdigit():
+        needles.append(f"#{pr_number}")
+    for needle in needles:
+        rc, log_out, _ = git("log", "--merges", "-i", "--fixed-strings", f"--grep={needle}", "--format=%s", target_sha)
+        if rc == 0 and any(
+            _merge_subject_mentions_pr(subj.strip(), pr_branch, pr_number)
+            for subj in log_out.splitlines()
+            if subj.strip()
+        ):
             return True
-    return any(_merge_subject_mentions_pr(subj, pr_branch, pr_number) for subj in target_merge_subjects)
+    return False
 
 
 def collect_stage(
@@ -2121,13 +2139,13 @@ def collect_stage(
         "matches_stage_head": stage_head_deployed,
     }
 
-    stage_commits, stage_merge_subjects = _target_non_base_history(git, base_ref, head)
+    stage_side_commits = _target_side_branch_commits(git, base_ref, head)
     if not deployed_sha_full:
-        deployed_commits, deployed_merge_subjects = set(), []
+        deployed_side_commits: set[str] = set()
     elif sha_matches(deployed_sha_full, head):
-        deployed_commits, deployed_merge_subjects = stage_commits, stage_merge_subjects
+        deployed_side_commits = stage_side_commits
     else:
-        deployed_commits, deployed_merge_subjects = _target_non_base_history(git, base_ref, deployed_sha_full)
+        deployed_side_commits = _target_side_branch_commits(git, base_ref, deployed_sha_full)
 
     inclusion = []
     for pr in prs or []:
@@ -2146,12 +2164,12 @@ def collect_stage(
         elif _has_older_pr_commit(
             git,
             base_ref,
+            head,
             pr_head,
             pr_branch,
             pr_number,
             pr_head_local=pr_head_local,
-            target_commits=stage_commits,
-            target_merge_subjects=stage_merge_subjects,
+            target_side_commits=stage_side_commits,
         ):
             stage_state = "stale"
         else:
@@ -2171,12 +2189,12 @@ def collect_stage(
         elif _has_older_pr_commit(
             git,
             base_ref,
+            deployed_sha_full,
             pr_head,
             pr_branch,
             pr_number,
             pr_head_local=pr_head_local,
-            target_commits=deployed_commits,
-            target_merge_subjects=deployed_merge_subjects,
+            target_side_commits=deployed_side_commits,
         ):
             deploy_state = "stale"
         else:
