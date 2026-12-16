@@ -55,6 +55,7 @@ export function buildPidiffUrl(
   session: Pick<SessionInfo, "diffPort" | "sessionId" | "cwd" | "branch">,
   browserHostname?: string | null,
   targetBind?: string | null,
+  lanHost?: string | null,
 ): string | null {
   const parts: string[] = [];
   if (session.sessionId) parts.push(`session=${encodeURIComponent(session.sessionId)}`);
@@ -64,7 +65,7 @@ export function buildPidiffUrl(
     browserHostname !== undefined
       ? browserHostname
       : (typeof window !== "undefined" ? window.location?.hostname : undefined);
-  const host = resolveCrossDaemonHost(effectiveHostname, "localhost", targetBind);
+  const host = resolveCrossDaemonHost(effectiveHostname, "localhost", targetBind, lanHost);
   if (!host) return null;
   return `http://${host}:${session.diffPort}/${parts.length ? `?${parts.join("&")}` : ""}`;
 }
@@ -101,6 +102,7 @@ export function InfoBar({ session, model, tokens, send, onMessage, activePanel, 
     intervalMinutes: number;
   } | null>(null);
   const [daemonPidiffBind, setDaemonPidiffBind] = useState<string | null>(null);
+  const [daemonLanHost, setDaemonLanHost] = useState<string | null>(null);
   const browserHostname = typeof window !== "undefined" ? window.location?.hostname : undefined;
   const lastDaemonFetchAtRef = useRef<number>(0);
   const daemonFetchSeqRef = useRef<number>(0);
@@ -142,6 +144,7 @@ export function InfoBar({ session, model, tokens, send, onMessage, activePanel, 
         }
         const pd = data?.pidiff;
         setDaemonPidiffBind(typeof pd?.bind === "string" && pd.bind ? pd.bind : null);
+        setDaemonLanHost(typeof data?.lanHost === "string" && data.lanHost ? data.lanHost : null);
       })
       .catch(() => {
         if (!mountedRef.current || seq !== daemonFetchSeqRef.current) return;
@@ -149,6 +152,7 @@ export function InfoBar({ session, model, tokens, send, onMessage, activePanel, 
         setDaemonStatuspageBind(null);
         setDaemonStatuspageAutoRefresh(null);
         setDaemonPidiffBind(null);
+        setDaemonLanHost(null);
       });
   }, [session.cwd]);
 
@@ -168,8 +172,16 @@ export function InfoBar({ session, model, tokens, send, onMessage, activePanel, 
     };
   }, [fetchDaemons, session.statuspagePort, session.diffPort, activePanel]);
 
-  const statuspageUrl = buildStatuspageUrl(session, daemonStatuspagePort, browserHostname, daemonStatuspageBind);
-  const pidiffUrl = session.diffPort ? buildPidiffUrl(session, browserHostname, daemonPidiffBind) : null;
+  const statuspageUrl = buildStatuspageUrl(
+    session,
+    daemonStatuspagePort,
+    browserHostname,
+    daemonStatuspageBind,
+    daemonLanHost,
+  );
+  const pidiffUrl = session.diffPort
+    ? buildPidiffUrl(session, browserHostname, daemonPidiffBind, daemonLanHost)
+    : null;
   const filterRef = useRef<HTMLInputElement>(null);
   const thinkingButtonRef = useRef<HTMLButtonElement>(null);
   const thinkingOptionRefs = useRef<Array<HTMLButtonElement | null>>([]);

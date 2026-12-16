@@ -317,9 +317,12 @@ export function resolveReachableUrl(opts: ReachableUrlOptions): ReachableUrlResu
   }
 
   if (isLoopbackBindAddress(bind)) {
+    const canonical = normalizeIpAddress(bind);
+    const loopbackHost =
+      canonical && canonical !== "::1" && canonical !== "localhost" ? canonical : "127.0.0.1";
     return {
-      url: `http://127.0.0.1:${opts.port}${urlPath}`,
-      host: "127.0.0.1",
+      url: `http://${loopbackHost}:${opts.port}${urlPath}`,
+      host: loopbackHost,
       bind,
       isLoopback: true,
     };

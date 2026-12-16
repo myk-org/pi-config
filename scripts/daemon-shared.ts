@@ -12,11 +12,14 @@ import { fileURLToPath } from "node:url";
 import * as net from "node:net";
 import {
   DEFAULT_BIND_ADDRESS,
+  formatHostForUrl,
   isAllowedDaemonOrigin,
   isLocalHostClient,
   isValidDaemonHostHeader,
+  isWildcardBindAddress,
   normalizeIpAddress,
   parseBindAddress,
+  resolveReachableUrl,
 } from "../extensions/shared/lan-host.ts";
 import { createLogger } from "../extensions/shared/logger.ts";
 import { serveUi } from "./serve-ui.ts";
@@ -508,7 +511,12 @@ export function createDaemonServer(opts: DaemonServerOptions) {
   function start(afterListen?: () => void) {
     onListening = afterListen ?? null;
     server.listen(port, listenAddress, () => {
-      log(`listening on http://${listenAddress}:${port}`);
+      const listenUrl = `http://${formatHostForUrl(listenAddress)}:${port}`;
+      const reachable = resolveReachableUrl({ bind: listenAddress, port });
+      const logLine = isWildcardBindAddress(listenAddress)
+        ? `listening on ${listenUrl} (reachable at ${reachable.url})`
+        : `listening on ${listenUrl}`;
+      log(logLine);
       try {
         onListening?.();
       } catch (error: any) {

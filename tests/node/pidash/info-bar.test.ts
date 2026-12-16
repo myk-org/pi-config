@@ -425,4 +425,40 @@ describe("InfoBar pidiff deep-link URL (#1501)", () => {
       "http://localhost:19333/?session=99%3A%2Frepo&worktree=%2Frepo",
     );
   });
+
+  it("uses lanHost for pidiff link when pidiff_bind is 0.0.0.0 on local localhost browser", () => {
+    assert.equal(
+      buildPidiffUrl(
+        { diffPort: 19290, sessionId: "42:/repo", cwd: "/repo", branch: "" },
+        "localhost",
+        "0.0.0.0",
+        "192.168.10.50",
+      ),
+      "http://192.168.10.50:19290/?session=42%3A%2Frepo&worktree=%2Frepo",
+    );
+  });
+
+  it("preserves remote browserHostname for pidiff link when pidiff_bind is 0.0.0.0", () => {
+    assert.equal(
+      buildPidiffUrl(
+        { diffPort: 19290, sessionId: "42:/repo", cwd: "/repo", branch: "" },
+        "100.64.2.3",
+        "0.0.0.0",
+        "192.168.10.50",
+      ),
+      "http://100.64.2.3:19290/?session=42%3A%2Frepo&worktree=%2Frepo",
+    );
+  });
+
+  it("falls back to localhost for pidiff link when pidiff_bind is 0.0.0.0 without lanHost", () => {
+    assert.equal(
+      buildPidiffUrl(
+        { diffPort: 19290, sessionId: "42:/repo", cwd: "/repo", branch: "" },
+        "localhost",
+        "0.0.0.0",
+        null,
+      ),
+      "http://localhost:19290/?session=42%3A%2Frepo&worktree=%2Frepo",
+    );
+  });
 });
