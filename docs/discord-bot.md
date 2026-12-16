@@ -56,10 +56,10 @@ DISCORD_GUILD_ID=987654321098765432
 # DISCORD_ASK_CHANNEL_ID=
 # Lifecycle on disconnect: delete (default) | archive | keep
 DISCORD_CHANNEL_CLEANUP=delete
-# Optional: Discord Mobile voice message STT (strictly opt-in; ambient OPENAI_API_KEY / GEMINI_API_KEY are never read)
+# Optional: Discord Mobile voice message STT (strictly opt-in; ambient OPENAI_API_KEY / GEMINI_API_KEY are never read unless explicitly referenced with ${VAR})
 # Option A — Google Gemini (recommended if you use Gemini):
 # DISCORD_VOICE_STT_PROVIDER=gemini
-# DISCORD_VOICE_STT_API_KEY=your-gemini-api-key
+# DISCORD_VOICE_STT_API_KEY=${GEMINI_API_KEY}
 # DISCORD_VOICE_STT_MODEL=gemini-2.5-flash
 # Option B — OpenAI / Whisper HTTP:
 # DISCORD_VOICE_STT_PROVIDER=openai
@@ -89,7 +89,7 @@ Both `~/.pi/discord.env` and `~/.pi/discord-state.json` are tightened to `0600` 
 | `DISCORD_ASK_CHANNEL_ID` | unset | Optional channel ID override for the dedicated `#ask-user` interactive prompts channel (auto-creates/reuses `#ask-user` when unset). |
 | `DISCORD_CHANNEL_CLEANUP` | `delete` | Disconnect lifecycle policy: `delete` (default when unset), `archive`, or `keep` (invalid values warn and fall back safely to `archive`). |
 | `DISCORD_VOICE_STT_PROVIDER` | inferred from `DISCORD_VOICE_STT_*` | Explicit voice STT backend: `gemini` (alias `google`), `openai` (aliases `http`/`whisper`), or `cli`. Strictly opt-in via `DISCORD_VOICE_STT_*` variables — ambient `OPENAI_API_KEY`, `GEMINI_API_KEY`, and `GOOGLE_API_KEY` are never read automatically. |
-| `DISCORD_VOICE_STT_API_KEY` | unset | API key for `gemini` (sent via `x-goog-api-key` header, never in the URL) or `openai`/`http` (Bearer token; optional for local loopback Whisper servers). Ambient provider env vars are never used as a fallback. |
+| `DISCORD_VOICE_STT_API_KEY` | unset | API key for `gemini` (sent via `x-goog-api-key` header, never in the URL) or `openai`/`http` (Bearer token; optional for local loopback Whisper servers). Ambient provider env vars are never read automatically — to reuse an existing shell variable without duplicating the secret, explicitly reference it in `~/.pi/discord.env` via `${VAR}` (for example `DISCORD_VOICE_STT_API_KEY=${GEMINI_API_KEY}`; unset `${VAR}` references expand to empty string and fail closed). |
 | `DISCORD_VOICE_STT_MODEL` | `gemini-2.5-flash` (`gemini`) / `whisper-1` (`openai`) | Model ID sent for voice transcription (Gemini model IDs are strictly validated against `/^[a-zA-Z0-9._-]+$/` before URL path construction). |
 | `DISCORD_VOICE_STT_URL` | provider default | Optional custom endpoint override (`https://`, or `http://` on loopback only; embedded credentials, link-local/metadata hosts, and redirects are blocked). |
 | `DISCORD_VOICE_STT_CMD` | unset | Local CLI command when using `cli` (for example `whisper-cli -m /path/to/model.bin -f {file}`), safely tokenized and run via `execFile` (never `sh -c`) with automatic temp-file cleanup. |

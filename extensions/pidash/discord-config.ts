@@ -129,14 +129,33 @@ export function resolveDiscordConfig(
   return { ok: true, config };
 }
 
-/** Parse a key=value credentials file body. */
-export function parseEnvFile(body: string): Record<string, string> {
+const ENV_REF_RE = /\$\{([A-Za-z_][A-Za-z0-9_]*)\}/g;
+
+/**
+ * Parse a key=value credentials file body.
+ *
+ * Performs single-pass expansion of explicit `${VAR_NAME}` references against
+ * `sourceEnv` (default `process.env`). Unset references expand to `""` so missing
+ * secrets fail closed rather than being sent literally. Bare `$...` tokens are
+ * left untouched and values are never expanded recursively.
+ */
+export function parseEnvFile(
+  body: string,
+  sourceEnv: Record<string, string | undefined> = process.env,
+): Record<string, string> {
   const out: Record<string, string> = {};
   for (const line of body.split("\n")) {
     const trimmed = line.trim();
     if (!trimmed || trimmed.startsWith("#")) continue;
     const match = trimmed.match(/^([A-Za-z_][A-Za-z0-9_]*)=(.*)$/);
-    if (match) out[match[1]] = match[2].trim();
+    if (!match) continue;
+    const rawValue = match[2]!.trim();
+    out[match[1]!] = rawValue.replace(ENV_REF_RE, (_full, name: string) => {
+      const resolved = Object.prototype.hasOwnProperty.call(sourceEnv, name)
+        ? sourceEnv[name]
+        : undefined;
+      return typeof resolved === "string" ? resolved : "";
+    });
   }
   return out;
 }

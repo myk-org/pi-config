@@ -908,9 +908,9 @@ Control your pi sessions from your phone or desktop in a dedicated private Disco
    # DISCORD_ARCHIVE_CATEGORY_ID=
    # DISCORD_ASK_CHANNEL_ID=
    # DISCORD_CHANNEL_CLEANUP=delete
-   # Optional: voice message STT (opt-in via DISCORD_VOICE_STT_*; ambient OPENAI_API_KEY / GEMINI_API_KEY are never read)
+   # Optional: voice message STT (opt-in via DISCORD_VOICE_STT_*; supports explicit ${VAR} refs like ${GEMINI_API_KEY})
    # DISCORD_VOICE_STT_PROVIDER=gemini   # gemini | openai | cli
-   # DISCORD_VOICE_STT_API_KEY=
+   # DISCORD_VOICE_STT_API_KEY=${GEMINI_API_KEY}
    # DISCORD_VOICE_STT_MODEL=gemini-2.5-flash
    # DISCORD_VOICE_STT_URL=
    # DISCORD_VOICE_STT_CMD=whisper-cli -m /path/to/model.bin -f {file}

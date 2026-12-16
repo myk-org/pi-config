@@ -1234,4 +1234,36 @@ describe("pidash loopback /api/* surface", () => {
     assert.equal(body.voiceSttBackend, null);
     assert.equal(body.voiceSttModel, null);
   });
+
+  it("expands explicit ${GEMINI_API_KEY} in discord.env on /api/discord without leaking the secret", async () => {
+    const refHome = path.join(tmpRoot, "voice-env-ref-home");
+    fs.mkdirSync(path.join(refHome, ".pi"), { recursive: true });
+    fs.writeFileSync(
+      path.join(refHome, ".pi", "discord.env"),
+      [
+        "DISCORD_BOT_TOKEN=bot-token-dummy", // pragma: allowlist secret
+        "DISCORD_GUILD_ID=987654321",
+        "DISCORD_ALLOWED_USERS=123456",
+        "DISCORD_VOICE_STT_PROVIDER=gemini",
+        "DISCORD_VOICE_STT_API_KEY=${GEMINI_API_KEY}",
+        "DISCORD_VOICE_STT_MODEL=gemini-2.5-flash",
+      ].join("\n"),
+    );
+    const router = createPidashApiRouter(
+      makeBaseDeps(tmpRoot, {
+        homeDir: refHome,
+        env: {
+          HOME: refHome,
+          GEMINI_API_KEY: "gemini-ref-secret-never-leak", // pragma: allowlist secret
+        },
+      }),
+    );
+    const { response } = await invokeRouter(router, { urlPath: "/api/discord" });
+    assert.equal(response.statusCode, 200);
+    const body = response.json();
+    assert.equal(body.voiceSttConfigured, true);
+    assert.equal(body.voiceSttBackend, "gemini");
+    assert.equal(body.voiceSttModel, "gemini-2.5-flash");
+    assert.ok(!response.bodyText.includes("gemini-ref-secret-never-leak"));
+  });
 });

@@ -487,7 +487,7 @@ export function collectDiscord(
   let fileEnv: Record<string, string> = {};
   try {
     if (fs.existsSync(envFile)) {
-      fileEnv = parseEnvFile(fs.readFileSync(envFile, "utf8"));
+      fileEnv = parseEnvFile(fs.readFileSync(envFile, "utf8"), env);
     }
   } catch {
     fileEnv = {};
