@@ -45,6 +45,14 @@ export const DEFAULT_CAPABILITIES: ChatCapabilities = {
   supportsAttachments: true,
 };
 
+/** Structured tool execution result forwarded strictly to Work Threads. */
+export interface ChatToolResult {
+  toolCallId: string | null;
+  toolName: string;
+  output: string;
+  isError: boolean;
+}
+
 /** A place messages go: a DM, a thread, a channel. */
 export interface ChatTarget {
   /** Platform channel/conversation id. */
@@ -79,6 +87,10 @@ export interface ChatAdapter {
   ensureThread?(target: ChatTarget, sessionId: string, label: string): Promise<string | null>;
   /** Route a formatted tool-execution line (e.g. into a lazy per-turn Work Thread). */
   sendToolLine?(target: ChatTarget, sessionId: string, text: string, turnId?: number): Promise<void>;
+  /** Route a completed tool result strictly into a Work Thread (never main session channel). */
+  sendToolResult?(target: ChatTarget, sessionId: string, result: ChatToolResult, turnId?: number): Promise<void>;
+  /** Route a flushed reasoning/thinking block strictly into a Work Thread (never main session channel). */
+  sendThinking?(target: ChatTarget, sessionId: string, text: string, turnId?: number): Promise<void>;
   /** Notify the adapter after a user turn message is posted so turn threads can attach to it. */
   onUserMessageSent?(target: ChatTarget, sessionId: string, messageId: string, text: string, turnId?: number): void;
   /** Notify the adapter when a turn settles (`agent_end` / `agent_settled`). */

@@ -279,11 +279,13 @@ export async function deliverOutboundAttachment(
   channel: DiscordAttachmentChannel,
   plan: Extract<OutboundResponsePlan, { kind: "attachment" }>,
   liveMessageId: string | null = null,
+  opts?: { flags?: number },
 ): Promise<boolean> {
-  const payload = {
+  const payload: Record<string, unknown> = {
     content: plan.preview,
     files: [{ attachment: plan.content, name: plan.filename }],
     ...NO_MENTIONS,
+    ...(opts?.flags ? { flags: opts.flags } : {}),
   };
 
   let fetchedLiveMessage: {

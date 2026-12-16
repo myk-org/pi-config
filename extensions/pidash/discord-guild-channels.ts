@@ -17,9 +17,20 @@ import type { DiscordChannelCleanup } from "./discord-config.ts";
 import {
   buildPromptEmbed,
   buildSessionHeaderEmbed,
+  DISCORD_TEXT_LIMIT,
+  truncateLine,
   type DiscordEmbedPayload,
   type SessionHeaderState,
 } from "./discord-format.ts";
+import {
+  isRawUnifiedDiff,
+  MAX_OUTBOUND_ATTACHMENT_BYTES,
+  truncateUtf8ToByteLimit,
+  type OutboundResponsePlan,
+} from "./discord-outbound-files.ts";
+import { formatKB } from "../shared/chat/chat-attachments.ts";
+import { redactChatSecrets } from "../shared/chat/chat-redact.ts";
+import type { ChatToolResult } from "../shared/chat/chat-types.ts";
 import type {
   PersistedGuildAskChannel,
   PersistedGuildChannel,
@@ -3371,6 +3382,171 @@ export function formatWorkStarterDone(toolCount: number): string {
   return `⚙️ Done (${count} tool ${count === 1 ? "call" : "calls"})`;
 }
 
+/** Default character cap for a single condensed thinking block inside a Work Thread. */
+export const WORK_THREAD_THINKING_MAX_CHARS = 1200;
+/** Maximum pre-tool thinking blocks buffered per turn before the first tool call opens a Work Thread. */
+const MAX_BUFFERED_THINKING_BLOCKS = 16;
+
+export type WorkThreadToolResultInput = Pick<ChatToolResult, "toolName" | "output" | "isError"> & {
+  toolCallId?: string | null;
+};
+
+export type WorkThreadToolResultPlan =
+  | { kind: "inline"; text: string }
+  | {
+      kind: "attachment";
+      attachment: Extract<OutboundResponsePlan, { kind: "attachment" }>;
+      fallbackInline: string;
+    };
+
+function stripAnsiSequences(text: string): string {
+  return text
+    .replace(/\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g, "")
+    .replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, "")
+    .replace(/\x1b[@-Z\\-_]/g, "");
+}
+
+function chooseSafeCodeFence(content: string): string {
+  let maxRun = 2;
+  for (const match of content.matchAll(/`{3,}/g)) {
+    if (match[0].length > maxRun) maxRun = match[0].length;
+  }
+  return "`".repeat(maxRun + 1);
+}
+
+function sliceExcerptAtLineBoundary(text: string, budget: number): string {
+  if (budget <= 0) return "";
+  if (text.length <= budget) return text;
+  let cut = budget;
+  const lastNewline = text.lastIndexOf("\n", budget);
+  if (lastNewline >= Math.floor(budget * 0.6)) {
+    cut = lastNewline;
+  }
+  return text.slice(0, cut).trimEnd();
+}
+
+/**
+ * Format and plan a completed tool execution result for a per-turn Work Thread:
+ * - Applies secret redaction and strips ANSI escapes.
+ * - Renders `✅`/`❌` + tool name + safe fenced output block when within Discord's 2,000-char limit.
+ * - Offloads larger outputs to a `.diff` / `.txt` attachment (reusing `discord-outbound-files.ts`
+ *   byte truncation & diff detection) with a concise preview + bounded Work-Thread-only fallback.
+ */
+export function planWorkThreadToolResult(
+  result: WorkThreadToolResultInput,
+  opts: { maxInlineChars?: number; maxBytes?: number; env?: NodeJS.ProcessEnv } = {},
+): WorkThreadToolResultPlan {
+  const status = result.isError ? "❌" : "✅";
+  const safeName = truncateLine(
+    String(result.toolName || "tool").replace(/[\r\n*`]+/g, " ").trim() || "tool",
+    80,
+  );
+  const header = `${status} **${safeName}**`;
+  const redacted = redactChatSecrets(String(result.output ?? ""), opts.env ? { env: opts.env } : undefined);
+  const cleaned = stripAnsiSequences(redacted).replace(/\r\n/g, "\n").trimEnd();
+
+  if (!cleaned.trim()) {
+    return {
+      kind: "inline",
+      text: result.isError ? `${header} *(failed with no output)*` : `${header} *(no output)*`,
+    };
+  }
+
+  const isDiff = isRawUnifiedDiff(cleaned);
+  const lang = isDiff ? "diff" : "";
+  const fence = chooseSafeCodeFence(cleaned);
+  const inlineLimit = Math.min(opts.maxInlineChars ?? DISCORD_TEXT_LIMIT, DISCORD_TEXT_LIMIT);
+  const inlineCandidate = `${header}\n${fence}${lang}\n${cleaned}\n${fence}`;
+
+  if (inlineCandidate.length <= inlineLimit) {
+    return { kind: "inline", text: inlineCandidate };
+  }
+
+  const filename: "changes.diff" | "output.txt" = isDiff ? "changes.diff" : "output.txt";
+  const maxBytes = opts.maxBytes ?? MAX_OUTBOUND_ATTACHMENT_BYTES;
+  const { buffer, truncated } = truncateUtf8ToByteLimit(cleaned, maxBytes);
+  const lines = cleaned.split("\n").length;
+  const truncSuffix = truncated ? `, truncated to ${formatKB(maxBytes)}` : "";
+  const footer = `📎 Full output attached as \`${filename}\` (${formatKB(buffer.length)}, ${lines} lines${truncSuffix}).`;
+
+  const buildPreviewWithFooter = (footerLine: string): string => {
+    const overhead =
+      header.length + 1 + fence.length + lang.length + 1 + 1 + 1 + fence.length + 1 + footerLine.length;
+    const budget = Math.min(1200, Math.max(0, DISCORD_TEXT_LIMIT - overhead));
+    if (budget <= 0) return `${header}\n${footerLine}`.slice(0, DISCORD_TEXT_LIMIT);
+    const excerpt = sliceExcerptAtLineBoundary(cleaned, budget);
+    return `${header}\n${fence}${lang}\n${excerpt}…\n${fence}\n${footerLine}`.slice(0, DISCORD_TEXT_LIMIT);
+  };
+
+  const fallbackFooter = `⚠️ *(output truncated — ${formatKB(buffer.length)}, ${lines} lines; attachment unavailable)*`;
+
+  return {
+    kind: "attachment",
+    attachment: {
+      kind: "attachment",
+      filename,
+      preview: buildPreviewWithFooter(footer),
+      content: buffer,
+      bytes: buffer.length,
+      lines,
+      truncated,
+    },
+    fallbackInline: buildPreviewWithFooter(fallbackFooter),
+  };
+}
+
+/**
+ * Format a condensed reasoning/thinking block strictly for a per-turn Work Thread.
+ * Returns `null` when empty after redaction and trimming.
+ */
+export function formatWorkThreadThinking(
+  text: string,
+  opts: { maxChars?: number; env?: NodeJS.ProcessEnv } = {},
+): string | null {
+  const redacted = redactChatSecrets(String(text ?? ""), opts.env ? { env: opts.env } : undefined);
+  const cleaned = stripAnsiSequences(redacted).replace(/\r\n/g, "\n").trim();
+  if (!cleaned) return null;
+
+  const header = "💭 **Thinking**";
+  const limit = Math.min(opts.maxChars ?? WORK_THREAD_THINKING_MAX_CHARS, DISCORD_TEXT_LIMIT);
+  const quoteLines = (value: string): string =>
+    value
+      .split("\n")
+      .map((line) => (line ? `> ${line}` : ">"))
+      .join("\n");
+
+  const full = `${header}\n${quoteLines(cleaned)}`;
+  if (full.length <= limit) return full;
+
+  const suffix = `\n> … *(condensed — ${cleaned.length} chars total)*`;
+  const maxBodyChars = Math.max(0, limit - header.length - 1 - suffix.length);
+  if (maxBodyChars <= 4) {
+    return `${header}${suffix}`.slice(0, limit);
+  }
+
+  // Account for the `> ` prefix on each quoted line so the final message strictly fits `limit`.
+  const lines = cleaned.split("\n");
+  const kept: string[] = [];
+  let used = 0;
+  for (const rawLine of lines) {
+    const quotedLine = rawLine ? `> ${rawLine}` : ">";
+    const sep = kept.length > 0 ? 1 : 0;
+    if (used + sep + quotedLine.length <= maxBodyChars) {
+      kept.push(quotedLine);
+      used += sep + quotedLine.length;
+      continue;
+    }
+    const remaining = maxBodyChars - used - sep - 2;
+    if (remaining > 0) {
+      kept.push(`> ${rawLine.slice(0, remaining).trimEnd()}`);
+    }
+    break;
+  }
+
+  const body = kept.length > 0 ? `\n${kept.join("\n")}` : "";
+  return `${header}${body}${suffix}`.slice(0, limit);
+}
+
 export interface TurnWorkThreadPort {
   /** Start a Public Thread attached directly to an existing message in the session channel. */
   startThreadFromMessage: (channelId: string, messageId: string, name: string) => Promise<{ threadId: string }>;
@@ -3380,9 +3556,14 @@ export interface TurnWorkThreadPort {
     starterText: string,
     name: string,
   ) => Promise<{ messageId: string; threadId: string }>;
-  /** Post a formatted tool line inside the turn's Public Thread. */
+  /** Post a formatted message inside the turn's Public Thread. */
   sendThreadMessage: (threadId: string, text: string) => Promise<void>;
-  /** Fallback inline post into the guild session channel on transient thread-creation/send failure. */
+  /** Optional attachment upload inside the turn's Public Thread (reuses `discord-outbound-files`). */
+  sendThreadAttachment?: (
+    threadId: string,
+    plan: Extract<OutboundResponsePlan, { kind: "attachment" }>,
+  ) => Promise<boolean>;
+  /** Fallback inline post into the guild session channel on transient thread-creation/send failure (tool status line ONLY). */
   sendChannelMessage: (channelId: string, text: string) => Promise<void>;
   /** Update the starter message we sent on turn completion. */
   editChannelMessage: (channelId: string, messageId: string, text: string) => Promise<boolean>;
@@ -3395,6 +3576,8 @@ export interface TurnWorkThreadPort {
 export interface TurnWorkThreadManager {
   recordAnchor: (sessionId: string, channelId: string, messageId: string, promptText?: string | null, turnId?: number) => void;
   postToolLine: (sessionId: string, channelId: string, text: string, turnId?: number) => Promise<void>;
+  postToolResult: (sessionId: string, channelId: string, result: WorkThreadToolResultInput, turnId?: number) => Promise<void>;
+  postThinking: (sessionId: string, channelId: string, text: string, turnId?: number) => Promise<void>;
   finishTurn: (sessionId: string, turnId?: number) => Promise<void>;
   clearSession: (sessionId: string) => void;
   isWorkThread: (threadId: string) => boolean;
@@ -3410,15 +3593,22 @@ interface TurnWorkState {
   threadId: string | null;
   creating: Promise<string | null> | null;
   pendingSends: Set<Promise<void>>;
+  /** Thinking blocks buffered before the turn's first tool call lazily opens the Work Thread. */
+  pendingThinking: string[];
+  /** In-flight flush of buffered thinking blocks so tool lines/results stay chronologically ordered. */
+  thinkingFlush: Promise<void> | null;
   toolCount: number;
   fallbackInline: boolean;
   cancelled: boolean;
+  finalized: boolean;
 }
 
 /**
- * Lazily routes per-turn tool-call lines into a Public Thread attached to the turn's
- * message (or a compact starter message when no prompt anchor exists), keeping the
- * guild session channel clean while falling back inline on transient thread errors.
+ * Lazily routes per-turn tool-call lines, completed tool outputs, and condensed
+ * thinking blocks into a Public Thread attached to the turn's message (or a compact
+ * starter message when no prompt anchor exists), keeping the guild session channel
+ * clean. Only compact tool status lines fall back inline on transient thread errors;
+ * verbose tool outputs and thinking blocks are strictly Work-Thread-only.
  */
 export function createTurnWorkThreadManager(port: TurnWorkThreadPort): TurnWorkThreadManager {
   const log = port.log ?? createLogger("discord-work-threads");
@@ -3460,6 +3650,64 @@ export function createTurnWorkThreadManager(port: TurnWorkThreadPort): TurnWorkT
     }
   }
 
+  async function finalizeState(state: TurnWorkState, reason: string): Promise<void> {
+    if (state.finalized) return;
+    state.finalized = true;
+    if (state.starterMessageId) {
+      await port.editChannelMessage(
+        state.channelId,
+        state.starterMessageId,
+        formatStarterFinal(state.toolCount),
+      ).catch((error: unknown) => {
+        log.debug("failed to finalize Work Thread starter message", {
+          sessionId: state.sessionId,
+          channelId: state.channelId,
+          starterMessageId: state.starterMessageId,
+          error: String(error),
+        });
+      });
+    }
+    if (state.threadId) {
+      await archiveWorkThread(state.sessionId, state.threadId, reason);
+    }
+  }
+
+  function getOrCreateState(sessionId: string, channelId: string, turnId?: number): TurnWorkState {
+    const { key, resolvedTurnId } = keyFor(sessionId, turnId);
+    let state = turns.get(key);
+    if (!state || state.channelId !== channelId) {
+      state = {
+        sessionId,
+        turnId: resolvedTurnId,
+        channelId,
+        anchorMessageId: null,
+        anchorPrompt: null,
+        starterMessageId: null,
+        threadId: null,
+        creating: null,
+        pendingSends: new Set(),
+        pendingThinking: [],
+        thinkingFlush: null,
+        toolCount: 0,
+        fallbackInline: false,
+        cancelled: false,
+        finalized: false,
+      };
+      turns.set(key, state);
+    }
+    return state;
+  }
+
+  function trackPendingSend(state: TurnWorkState, work: () => Promise<void>): Promise<void> {
+    const sendPromise = (async () => {
+      await work();
+    })();
+    state.pendingSends.add(sendPromise);
+    return sendPromise.finally(() => {
+      state.pendingSends.delete(sendPromise);
+    });
+  }
+
   function recordAnchor(
     sessionId: string,
     channelId: string,
@@ -3469,15 +3717,10 @@ export function createTurnWorkThreadManager(port: TurnWorkThreadPort): TurnWorkT
   ): void {
     const { key, resolvedTurnId } = keyFor(sessionId, turnId);
     const prev = turns.get(key);
-    // Finalize any leftover starter on the exact same turn key if overwritten before finishTurn.
-    if (prev && prev.starterMessageId) {
-      const starterId = prev.starterMessageId;
-      const starterCh = prev.channelId;
-      const finalText = formatStarterFinal(prev.toolCount);
-      void port.editChannelMessage(starterCh, starterId, finalText).catch(() => {});
-    }
-    if (prev && prev.threadId) {
-      void archiveWorkThread(sessionId, prev.threadId, "pi turn superseded");
+    // Finalize any leftover starter/thread on the exact same turn key if overwritten before finishTurn.
+    if (prev && (prev.starterMessageId || prev.threadId)) {
+      prev.cancelled = true;
+      void finalizeState(prev, "pi turn superseded");
     }
     turns.set(key, {
       sessionId,
@@ -3489,9 +3732,12 @@ export function createTurnWorkThreadManager(port: TurnWorkThreadPort): TurnWorkT
       threadId: null,
       creating: null,
       pendingSends: new Set(),
+      pendingThinking: [],
+      thinkingFlush: null,
       toolCount: 0,
       fallbackInline: false,
       cancelled: false,
+      finalized: false,
     });
   }
 
@@ -3508,11 +3754,7 @@ export function createTurnWorkThreadManager(port: TurnWorkThreadPort): TurnWorkT
           const started = await port.startThreadFromMessage(state.channelId, state.anchorMessageId, name);
           state.threadId = started.threadId;
           rememberThread(started.threadId);
-          if (state.cancelled) {
-            void archiveWorkThread(sessionId, started.threadId, "pi session disconnected");
-            return null;
-          }
-          return started.threadId;
+          return state.cancelled ? null : started.threadId;
         } catch (error) {
           log.warn("could not start Work Thread on prompt message; retrying with starter message", {
             sessionId,
@@ -3529,15 +3771,7 @@ export function createTurnWorkThreadManager(port: TurnWorkThreadPort): TurnWorkT
         state.starterMessageId = started.messageId;
         state.threadId = started.threadId;
         rememberThread(started.threadId);
-        if (state.cancelled) {
-          void port.editChannelMessage(state.channelId, started.messageId, formatStarterFinal(state.toolCount))
-            .catch(() => {})
-            .finally(() => {
-              void archiveWorkThread(sessionId, started.threadId, "pi session disconnected");
-            });
-          return null;
-        }
-        return started.threadId;
+        return state.cancelled ? null : started.threadId;
       } catch (error) {
         log.warn("Work Thread creation failed; falling back to inline tool lines for this turn", {
           sessionId,
@@ -3557,35 +3791,47 @@ export function createTurnWorkThreadManager(port: TurnWorkThreadPort): TurnWorkT
     }
   }
 
+  async function flushBufferedThinking(state: TurnWorkState, threadId: string): Promise<void> {
+    if (state.thinkingFlush) {
+      await state.thinkingFlush.catch(() => {});
+    }
+    if (state.cancelled || state.pendingThinking.length === 0) return;
+    const queued = state.pendingThinking.splice(0);
+    const flushTask = (async () => {
+      for (const block of queued) {
+        if (state.cancelled) return;
+        try {
+          await port.sendThreadMessage(threadId, block);
+        } catch (error) {
+          log.warn("posting buffered thinking block to Work Thread failed (skipping main channel)", {
+            sessionId: state.sessionId,
+            channelId: state.channelId,
+            threadId,
+            error: String(error),
+          });
+        }
+      }
+    })();
+    state.thinkingFlush = flushTask;
+    try {
+      await flushTask;
+    } finally {
+      if (state.thinkingFlush === flushTask) state.thinkingFlush = null;
+    }
+  }
+
   async function postToolLine(sessionId: string, channelId: string, text: string, turnId?: number): Promise<void> {
-    const { key, resolvedTurnId } = keyFor(sessionId, turnId);
-    let state = turns.get(key);
-    if (!state || state.channelId !== channelId) {
-      state = {
-        sessionId,
-        turnId: resolvedTurnId,
-        channelId,
-        anchorMessageId: null,
-        anchorPrompt: null,
-        starterMessageId: null,
-        threadId: null,
-        creating: null,
-        pendingSends: new Set(),
-        toolCount: 0,
-        fallbackInline: false,
-        cancelled: false,
-      };
-      turns.set(key, state);
-    }
-
-    const threadId = await ensureTurnThread(sessionId, state);
-    if (state.cancelled) return;
-    if (!threadId) {
-      await port.sendChannelMessage(channelId, text);
-      return;
-    }
-
-    const sendPromise = (async () => {
+    const state = getOrCreateState(sessionId, channelId, turnId);
+    await trackPendingSend(state, async () => {
+      const threadId = await ensureTurnThread(sessionId, state);
+      if (state.cancelled) return;
+      if (!threadId) {
+        state.pendingThinking.length = 0;
+        await port.sendChannelMessage(channelId, text);
+        return;
+      }
+      await flushBufferedThinking(state, threadId);
+      if (state.cancelled) return;
       try {
         await port.sendThreadMessage(threadId, text);
         state.toolCount += 1;
@@ -3599,13 +3845,101 @@ export function createTurnWorkThreadManager(port: TurnWorkThreadPort): TurnWorkT
         });
         await port.sendChannelMessage(channelId, text);
       }
-    })();
-    state.pendingSends.add(sendPromise);
-    try {
-      await sendPromise;
-    } finally {
-      state.pendingSends.delete(sendPromise);
+    });
+  }
+
+  async function postToolResult(
+    sessionId: string,
+    channelId: string,
+    result: WorkThreadToolResultInput,
+    turnId?: number,
+  ): Promise<void> {
+    const state = getOrCreateState(sessionId, channelId, turnId);
+    const plan = planWorkThreadToolResult(result);
+    await trackPendingSend(state, async () => {
+      const threadId = await ensureTurnThread(sessionId, state);
+      // Strictly Work-Thread-only: never dump tool outputs into the main session channel.
+      if (state.cancelled || !threadId) {
+        state.pendingThinking.length = 0;
+        return;
+      }
+      await flushBufferedThinking(state, threadId);
+      if (state.cancelled) return;
+
+      if (plan.kind === "attachment") {
+        if (port.sendThreadAttachment) {
+          try {
+            const uploaded = await port.sendThreadAttachment(threadId, plan.attachment);
+            if (uploaded) return;
+          } catch (error) {
+            log.warn("uploading tool result attachment to Work Thread failed; posting truncated excerpt inside Work Thread", {
+              sessionId,
+              channelId,
+              threadId,
+              toolName: result.toolName,
+              error: String(error),
+            });
+          }
+        }
+        if (state.cancelled) return;
+        try {
+          await port.sendThreadMessage(threadId, plan.fallbackInline);
+        } catch (error) {
+          log.warn("posting truncated tool result inside Work Thread failed (skipping main channel)", {
+            sessionId,
+            channelId,
+            threadId,
+            toolName: result.toolName,
+            error: String(error),
+          });
+        }
+        return;
+      }
+
+      try {
+        await port.sendThreadMessage(threadId, plan.text);
+      } catch (error) {
+        log.warn("posting tool result to Work Thread failed (skipping main channel)", {
+          sessionId,
+          channelId,
+          threadId,
+          toolName: result.toolName,
+          error: String(error),
+        });
+      }
+    });
+  }
+
+  async function postThinking(sessionId: string, channelId: string, text: string, turnId?: number): Promise<void> {
+    const formatted = formatWorkThreadThinking(text);
+    if (!formatted) return;
+    const state = getOrCreateState(sessionId, channelId, turnId);
+    if (state.cancelled || state.fallbackInline) return;
+    // Never open a Work Thread on thinking alone: buffer until the turn's first tool call
+    // creates the Work Thread so 0-tool chat turns keep the session channel thread-free.
+    if (!state.threadId && !state.creating) {
+      if (state.pendingThinking.length < MAX_BUFFERED_THINKING_BLOCKS) {
+        state.pendingThinking.push(formatted);
+      }
+      return;
     }
+    await trackPendingSend(state, async () => {
+      const threadId = state.threadId ?? (state.creating ? await state.creating.catch(() => null) : null);
+      // Strictly Work-Thread-only: never post thinking blocks into the main session channel.
+      if (state.cancelled || !threadId) return;
+      await flushBufferedThinking(state, threadId);
+      if (state.cancelled) return;
+      try {
+        await port.sendThreadMessage(threadId, formatted);
+      } catch (error) {
+        log.warn("posting thinking block to Work Thread failed (skipping main channel)", {
+          sessionId,
+          channelId,
+          threadId,
+          error: String(error),
+        });
+      }
+    });
   }
 
   async function finishTurn(sessionId: string, turnId?: number): Promise<void> {
@@ -3618,28 +3952,14 @@ export function createTurnWorkThreadManager(port: TurnWorkThreadPort): TurnWorkT
     if (state.creating) {
       await state.creating.catch(() => null);
     }
-    if (state.pendingSends.size > 0) {
+    while (state.pendingSends.size > 0) {
       await Promise.allSettled([...state.pendingSends]);
     }
     if (turns.get(key) === state) {
       turns.delete(key);
     }
-    if (state.starterMessageId && !state.cancelled) {
-      await port.editChannelMessage(
-        state.channelId,
-        state.starterMessageId,
-        formatStarterFinal(state.toolCount),
-      ).catch((error: unknown) => {
-        log.debug("failed to finalize Work Thread starter message", {
-          sessionId,
-          channelId: state.channelId,
-          starterMessageId: state.starterMessageId,
-          error: String(error),
-        });
-      });
-    }
-    if (state.threadId && !state.cancelled) {
-      await archiveWorkThread(sessionId, state.threadId, "pi turn completed");
+    if (!state.cancelled) {
+      await finalizeState(state, "pi turn completed");
     }
   }
 
@@ -3649,23 +3969,15 @@ export function createTurnWorkThreadManager(port: TurnWorkThreadPort): TurnWorkT
       if (state.sessionId !== sessionId) continue;
       state.cancelled = true;
       turns.delete(key);
-      const threadId = state.threadId;
-      const waitSends = state.pendingSends.size > 0
-        ? Promise.allSettled([...state.pendingSends])
-        : Promise.resolve();
-      const finishArchive = () => {
-        if (threadId) void archiveWorkThread(sessionId, threadId, "pi session disconnected");
-      };
-      if (state.starterMessageId) {
-        const starterId = state.starterMessageId;
-        const starterCh = state.channelId;
-        void waitSends
-          .then(() => port.editChannelMessage(starterCh, starterId, formatStarterFinal(state.toolCount)))
-          .catch(() => {})
-          .finally(finishArchive);
-      } else if (threadId) {
-        void waitSends.finally(finishArchive);
-      }
+      void (async () => {
+        if (state.creating) {
+          await state.creating.catch(() => null);
+        }
+        while (state.pendingSends.size > 0) {
+          await Promise.allSettled([...state.pendingSends]);
+        }
+        await finalizeState(state, "pi session disconnected");
+      })();
     }
   }
 
@@ -3676,6 +3988,8 @@ export function createTurnWorkThreadManager(port: TurnWorkThreadPort): TurnWorkT
   return {
     recordAnchor,
     postToolLine,
+    postToolResult,
+    postThinking,
     finishTurn,
     clearSession,
     isWorkThread,
