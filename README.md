@@ -933,9 +933,11 @@ Control your pi sessions from your phone or desktop in a dedicated private Disco
 | `/status` | Current session: model, branch, state, cwd |
 | `/stop` | Interrupt the running turn |
 | `/compact` | Compact the session's context |
-| `/model [value]` | Show or switch the model |
-| `/thinking [value]` | Show or set the thinking level |
-| `/tasks` `/coms` `/memory` `/mcp` `/diff` | Inspect the session |
+| `/model [value]` | Switch model with live `provider/model-id` autocomplete, or open the model picker |
+| `/thinking [value]` | Show or pick the thinking level (`off`…`max` choices) |
+| `/tasks` | Show open tasks for the channel's session |
+| `/afk [action]` | Toggle AFK mode (`on`, `off`, or `status`) |
+| `/coms` `/memory` `/mcp` `/diff` | Inspect the session |
 | `/file path:<rel>` | Send a file from the session cwd (8MB max) |
 | `/cleanup` | Delete archived session channels in the configured server |
 | Any text (session channel or owned thread) | Send as a prompt to the session |
@@ -945,8 +947,9 @@ Every top-level session gets its own private text channel grouped under a
 collapsible per-project category, with tool calls tucked into lazy per-turn
 Work Threads and live subagents in nested read-only Public Threads. Agent
 questions arrive in both the session channel and `#ask-user` with
-**Approve/Deny** buttons, a dropdown, or an **Answer** modal; answering in
-either channel or in the TUI disables controls on both copies. Messages and
+**Approve/Deny** buttons, option buttons (`<= 5` options) or a dropdown (`> 5`
+options), and **Reply with text…** / **Other…** native Discord Modals; answering
+in either channel or in the TUI disables controls on both copies. Messages and
 interactions outside the configured server (including DMs) are ignored/rejected.
 
 The bot fails closed without `DISCORD_BOT_TOKEN`, `DISCORD_GUILD_ID`, and

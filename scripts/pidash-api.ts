@@ -114,6 +114,7 @@ import {
   type PiClient,
 } from "./pidash-session-state.ts";
 import { parseEnvFile, resolveDiscordConfig, type DiscordChannelCleanup } from "../extensions/pidash/discord-config.ts";
+import { DISCORD_SLASH_COMMAND_NAMES } from "../extensions/pidash/discord-commands.ts";
 import type {
   DiscordGuildStatusSnapshot,
   DiscordMappedSessionView,
@@ -414,8 +415,14 @@ function sanitizeDiscordSnapshot(raw: DiscordGuildStatusSnapshot): DiscordGuildS
               : "active",
         }))
     : [];
+  const enabled = Boolean(raw.enabled);
+  const commands = Array.isArray(raw.commands)
+    ? raw.commands.filter((cmd): cmd is string => typeof cmd === "string" && cmd.trim().length > 0).map((cmd) => cmd.trim())
+    : enabled
+      ? [...DISCORD_SLASH_COMMAND_NAMES]
+      : [];
   return {
-    enabled: Boolean(raw.enabled),
+    enabled,
     mode,
     guildId: typeof raw.guildId === "string" && raw.guildId.trim() ? raw.guildId.trim() : null,
     activeCategoryId:
@@ -427,6 +434,7 @@ function sanitizeDiscordSnapshot(raw: DiscordGuildStatusSnapshot): DiscordGuildS
     askChannelName:
       typeof raw.askChannelName === "string" && raw.askChannelName.trim() ? raw.askChannelName.trim() : null,
     cleanupMode,
+    commands,
     mappedSessions,
     mappedSubagents,
   };
@@ -452,6 +460,7 @@ export function collectDiscord(
       askChannelId: null,
       askChannelName: null,
       cleanupMode: snapshot.cleanupMode,
+      commands: [],
       mappedSessions: [],
       mappedSubagents: [],
     };
@@ -486,6 +495,7 @@ export function collectDiscord(
       askChannelId: null,
       askChannelName: null,
       cleanupMode: "delete",
+      commands: [],
       mappedSessions: [],
       mappedSubagents: [],
     };
@@ -520,6 +530,7 @@ export function collectDiscord(
     askChannelId: persistedAsk?.channelId ?? config.askChannelId,
     askChannelName: persistedAsk?.channelName ?? null,
     cleanupMode: config.channelCleanup,
+    commands: [...DISCORD_SLASH_COMMAND_NAMES],
     mappedSessions,
     mappedSubagents: [],
   });

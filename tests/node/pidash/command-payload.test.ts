@@ -8,7 +8,21 @@
  */
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { canonicalCommandShape, compareCommandPayloads } from "../../../extensions/pidash/discord-commands.ts";
+import { createRequire } from "node:module";
+import {
+  AFK_ACTION_VALUES,
+  DISCORD_AUTOCOMPLETE_LIMIT,
+  THINKING_LEVEL_VALUES,
+  buildGuildCommandPayloads,
+  canonicalCommandShape,
+  canonicalModelId,
+  compareCommandPayloads,
+  filterModelChoices,
+  formatAfkStatusResponse,
+  formatTasksResponse,
+} from "../../../extensions/pidash/discord-commands.ts";
+
+const discordJs = createRequire(import.meta.url)("discord.js");
 
 const desired = [
   { name: "status", description: "Show status", type: 1, contexts: [0, 1, 2], integration_types: [0, 1] },
@@ -113,5 +127,142 @@ describe("guild scope fields", () => {
     const withoutFields = canonicalCommandShape({ ...desired[0], contexts: null, integration_types: null });
     assert.notEqual(withFields, withoutFields, "the two scopes are not comparable as-is");
     assert.equal(withoutFields, canonicalCommandShape({ ...desired[0], contexts: null, integration_types: null }, { scopeFields: false }));
+  });
+});
+
+describe("guild slash command schemas (#1826)", () => {
+  const payloads = buildGuildCommandPayloads({
+    SlashCommandBuilder: discordJs.SlashCommandBuilder,
+    ContextMenuCommandBuilder: discordJs.ContextMenuCommandBuilder,
+    ApplicationCommandType: discordJs.ApplicationCommandType,
+    InteractionContextType: discordJs.InteractionContextType,
+    ApplicationIntegrationType: discordJs.ApplicationIntegrationType,
+  });
+
+  const byName = (name: string) => payloads.find((cmd: any) => cmd.name === name);
+
+  it("enables autocomplete on /model value", () => {
+    const model = byName("model");
+    assert.ok(model, "expected /model command");
+    const opt = model.options?.find((o: any) => o.name === "value");
+    assert.ok(opt, "expected value option on /model");
+    assert.equal(opt.autocomplete, true);
+    assert.notEqual(opt.required, true);
+  });
+
+  it("configures fixed thinking-level choices on /thinking value", () => {
+    const thinking = byName("thinking");
+    assert.ok(thinking, "expected /thinking command");
+    const opt = thinking.options?.find((o: any) => o.name === "value");
+    assert.ok(opt, "expected value option on /thinking");
+    assert.deepEqual(
+      opt.choices?.map((c: any) => c.value),
+      [...THINKING_LEVEL_VALUES],
+    );
+  });
+
+  it("registers /tasks as a guild-scoped slash command", () => {
+    const tasks = byName("tasks");
+    assert.ok(tasks, "expected /tasks command");
+    assert.deepEqual(tasks.contexts, [discordJs.InteractionContextType.Guild]);
+    assert.deepEqual(tasks.integration_types, [discordJs.ApplicationIntegrationType.GuildInstall]);
+  });
+
+  it("registers /afk with on, off, and status choices", () => {
+    const afk = byName("afk");
+    assert.ok(afk, "expected /afk command");
+    const opt = afk.options?.find((o: any) => o.name === "action");
+    assert.ok(opt, "expected action option on /afk");
+    assert.deepEqual(
+      opt.choices?.map((c: any) => c.value),
+      [...AFK_ACTION_VALUES],
+    );
+    assert.deepEqual(afk.contexts, [discordJs.InteractionContextType.Guild]);
+  });
+});
+
+describe("filterModelChoices (#1826)", () => {
+  it("formats provider/model-id without duplicating an existing provider prefix", () => {
+    assert.equal(canonicalModelId({ id: "claude-sonnet-4-5", provider: "anthropic" }), "anthropic/claude-sonnet-4-5");
+    assert.equal(canonicalModelId({ id: "anthropic/claude-sonnet-4-5", provider: "anthropic" }), "anthropic/claude-sonnet-4-5");
+    assert.equal(canonicalModelId({ id: "gpt-5" }), "gpt-5");
+  });
+
+  it("filters models by user query across provider, id, and name", () => {
+    const models = [
+      { id: "claude-sonnet-4-5", provider: "anthropic", name: "Claude Sonnet 4.5" },
+      { id: "gemini-2.5-pro", provider: "google", name: "Gemini 2.5 Pro" },
+      { id: "gpt-5", provider: "openai", name: "GPT-5" },
+    ];
+    const filtered = filterModelChoices(models, "google gem");
+    assert.deepEqual(filtered, [{ name: "google/gemini-2.5-pro", value: "google/gemini-2.5-pro" }]);
+  });
+
+  it("prioritizes the current model and provider when query is empty", () => {
+    const models = [
+      { id: "gpt-5", provider: "openai" },
+      { id: "claude-opus-4-6", provider: "anthropic" },
+      { id: "claude-sonnet-4-5", provider: "anthropic" },
+    ];
+    const choices = filterModelChoices(models, "", "anthropic/claude-sonnet-4-5");
+    assert.equal(choices[0]?.value, "anthropic/claude-sonnet-4-5");
+    assert.match(choices[0]?.name ?? "", /^✓ /);
+    assert.equal(choices[1]?.value, "anthropic/claude-opus-4-6");
+    assert.equal(choices[2]?.value, "openai/gpt-5");
+  });
+
+  it("caps autocomplete results at Discord's 25-choice limit and deduplicates values", () => {
+    const models = [
+      { id: "m-0", provider: "p" },
+      { id: "m-0", provider: "p" },
+      ...Array.from({ length: 40 }, (_, i) => ({ id: `m-${i + 1}`, provider: "p" })),
+    ];
+    const choices = filterModelChoices(models, "");
+    assert.equal(choices.length, DISCORD_AUTOCOMPLETE_LIMIT);
+    assert.equal(new Set(choices.map((c) => c.value)).size, DISCORD_AUTOCOMPLETE_LIMIT);
+  });
+});
+
+describe("formatTasksResponse & formatAfkStatusResponse (#1826)", () => {
+  it("formats open tasks sorted with in_progress first and counts completed tasks", () => {
+    const text = formatTasksResponse(
+      {
+        tasks: [
+          { id: "2", subject: "Pending task", status: "pending", assignee: "llm", blockedBy: ["1"] },
+          { id: "1", subject: "Active task", status: "in_progress", assignee: "user" },
+          { id: "3", subject: "Done task", status: "completed" },
+        ],
+      },
+      "pi-config",
+    );
+    assert.match(text, /Open tasks — pi-config.*2 open · 1 completed/);
+    assert.ok(text.indexOf("#1") < text.indexOf("#2"));
+    assert.match(text, /`\[you\]` Active task/);
+    assert.match(text, /blocked by #1/);
+    assert.doesNotMatch(text, /Done task/);
+  });
+
+  it("reports cleanly when no open tasks remain", () => {
+    const text = formatTasksResponse({ tasks: [{ id: "1", subject: "Done", status: "completed" }] }, "demo");
+    assert.match(text, /No open tasks \(1 completed\)/);
+  });
+
+  it("formats AFK status for global, session-local, and inactive states", () => {
+    assert.match(
+      formatAfkStatusResponse({ globalPresence: { version: 1, away: true, reason: "manual", activatedAt: 1_750_000_000_000 } }),
+      /AFK is ON.*global/,
+    );
+    assert.match(
+      formatAfkStatusResponse({
+        globalPresence: { version: 1, away: false },
+        session: { afkActive: true, afkScope: "local" },
+        sessionName: "pi-config",
+      }),
+      /AFK is ON.*session-local.*pi-config/,
+    );
+    assert.match(
+      formatAfkStatusResponse({ globalPresence: null, session: { afkActive: false } }),
+      /AFK is OFF/,
+    );
   });
 });

@@ -33,6 +33,7 @@ export interface DiscordStatusData {
   askChannelId?: string | null;
   askChannelName?: string | null;
   cleanupMode: "archive" | "delete" | "keep";
+  commands?: string[];
   mappedSessions: DiscordMappedSession[];
   mappedSubagents?: DiscordMappedSubagent[];
 }
@@ -78,6 +79,9 @@ export function DiscordStatusSection() {
           raw.cleanupMode === "archive" || raw.cleanupMode === "delete" || raw.cleanupMode === "keep"
             ? raw.cleanupMode
             : "delete",
+        commands: Array.isArray(raw.commands)
+          ? raw.commands.filter((cmd): cmd is string => typeof cmd === "string" && cmd.trim().length > 0)
+          : [],
         mappedSessions: Array.isArray(raw.mappedSessions) ? raw.mappedSessions : [],
         mappedSubagents: Array.isArray(raw.mappedSubagents) ? raw.mappedSubagents : [],
       });
@@ -96,6 +100,7 @@ export function DiscordStatusSection() {
 
   const mappedSessions = Array.isArray(status?.mappedSessions) ? status.mappedSessions : [];
   const mappedSubagents = Array.isArray(status?.mappedSubagents) ? status.mappedSubagents : [];
+  const slashCommands = Array.isArray(status?.commands) ? status.commands : [];
   const activeCount = mappedSessions.filter((s) => s.status === "active").length;
   const totalMapped = mappedSessions.length;
   const badgeLabel = !status
@@ -203,6 +208,14 @@ export function DiscordStatusSection() {
                   <span className="text-muted-foreground">Cleanup Mode: </span>
                   <span className="font-mono text-foreground">{status.cleanupMode}</span>
                 </div>
+                {slashCommands.length > 0 && (
+                  <div>
+                    <span className="text-muted-foreground">Slash Commands ({slashCommands.length}): </span>
+                    <span className="font-mono text-foreground">
+                      {slashCommands.map((cmd) => `/${cmd}`).join(", ")}
+                    </span>
+                  </div>
+                )}
               </div>
 
               <div className="space-y-1">

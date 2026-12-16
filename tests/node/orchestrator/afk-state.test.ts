@@ -32,15 +32,25 @@ class StrictTheme {
 
 function makeFakePi() {
   const handlers = new Map<string, Array<(...args: any[]) => any>>();
+  const busHandlers = new Map<string, Array<(data: any) => void>>();
   const pi = {
     on(event: string, fn: (...args: any[]) => any) {
       if (!handlers.has(event)) handlers.set(event, []);
       handlers.get(event)!.push(fn);
     },
     events: {
-      emit() {},
-      on() {
-        return () => {};
+      emit(event: string, data?: any) {
+        for (const fn of busHandlers.get(event) ?? []) fn(data);
+      },
+      on(event: string, fn: (data: any) => void) {
+        if (!busHandlers.has(event)) busHandlers.set(event, []);
+        busHandlers.get(event)!.push(fn);
+        return () => {
+          const list = busHandlers.get(event);
+          if (!list) return;
+          const idx = list.indexOf(fn);
+          if (idx >= 0) list.splice(idx, 1);
+        };
       },
     },
   };
@@ -141,5 +151,19 @@ describe("renderAfkBadge theme receiver (#1552)", () => {
     await fire("input", { text: "/afk --local finish checks", source: "user" }, ctx);
 
     assert.deepEqual(statuses, [{ key: "0-afk", value: "\x1b[33mAFK (local)\x1b[0m" }]);
+  });
+
+  it("toggles global AFK on and off via pidash:set-afk event (#1826)", async () => {
+    const { pi, fire } = makeFakePi();
+    registerAfkState(pi);
+    const { ctx } = makeCtx(new StrictTheme(), "sess-1826-discord-afk");
+    await fire("session_start", { reason: "startup" }, ctx);
+
+    pi.events.emit("pidash:set-afk", { action: "on" });
+    assert.equal(getAfkState(ctx).afkActive, true);
+    assert.equal(getAfkState(ctx).afkScope, "global");
+
+    pi.events.emit("pidash:set-afk", { action: "off" });
+    assert.equal(getAfkState(ctx).afkActive, false);
   });
 });

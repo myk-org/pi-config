@@ -34,14 +34,28 @@ import {
   MAX_INLINE_TEXT_BYTES,
 } from "../shared/chat/chat-attachments.ts";
 import type { PendingPrompt } from "../shared/chat/chat-prompts.ts";
-import { buildPromptControls } from "./discord-prompt-controls.ts";
+import { buildPromptControls, buildPromptModal, parsePromptCustomId } from "./discord-prompt-controls.ts";
 import {
   entriesFromModels,
   orderPickerEntries,
   pickerLabel,
   slicePickerPage,
 } from "../shared/chat/chat-picker.ts";
-import { compareCommandPayloads } from "./discord-commands.ts";
+import {
+  AFK_ACTION_VALUES,
+  THINKING_LEVEL_VALUES,
+  buildGuildCommandPayloads,
+  compareCommandPayloads,
+  filterModelChoices,
+  formatAfkStatusResponse,
+  formatTasksResponse,
+  type AvailableModelInfo,
+} from "./discord-commands.ts";
+import {
+  GLOBAL_AFK_SCHEMA_VERSION,
+  readGlobalAfkPresence,
+  updateGlobalAfkPresenceLocked,
+} from "../shared/afk-presence.ts";
 import {
   MAX_LAST_PROMPT_CHARS,
   MAX_LAST_PROMPTS,
@@ -90,6 +104,8 @@ const TYPING_REFRESH_MS = 8000;
 /** One "not authorized" reply per user per window, not per message. */
 const UNAUTHORIZED_NOTICE_MS = 10 * 60 * 1000;
 const PICKER_CONTEXT_LIMIT = 50;
+const MODEL_AUTOCOMPLETE_CACHE_TTL_MS = 30_000;
+const MODEL_AUTOCOMPLETE_TIMEOUT_MS = 2_000;
 
 /**
  * Resolve the user-reachable PiDiff URL for Discord links (`/diff`, status card) using
@@ -137,31 +153,10 @@ export function resolveDiscordDiffUrl(
 
 /** Commands whose answer arrives as a broadcast event, with the exact type. */
 const PASSTHROUGH: Record<string, { command: string; eventType: string; label: string }> = {
-  tasks: { command: "tasks-list", eventType: "tasks-list", label: "Tasks" },
   coms: { command: "coms-peers", eventType: "coms-peers", label: "Coms peers" },
   memory: { command: "memory-status", eventType: "memory-status", label: "Memory" },
   mcp: { command: "mcp-list", eventType: "mcp-list", label: "MCP servers" },
 };
-
-const COMMANDS = [
-  ["sessions", "List pi sessions — pick one to watch"],
-  ["status", "Show the watched session"],
-  ["stop", "Interrupt the running turn"],
-  ["disconnect", "Stop watching — clears the watch, its threads and pending questions"],
-  ["compact", "Compact the watched session's context"],
-  ["model", "Show or set the model"],
-  ["thinking", "Show or set the thinking level"],
-  ["async", "List or kill background async agents"],
-  ["cron", "List or kill scheduled cron jobs"],
-  ["tasks", "List tasks in the watched session"],
-  ["coms", "List coms peers in the watched session's project"],
-  ["memory", "Memory status of the watched session"],
-  ["mcp", "MCP servers known to the watched session"],
-  ["diff", "Link to the session's diff viewer"],
-  ["watch", "Watch a session by name"],
-  ["file", "Send a file from the session's working directory"],
-  ["cleanup", "Delete archived Pi session channels in this server"],
-] as const;
 
 export interface DiscordBotHandle {
   getStatus: () => DiscordGuildStatusSnapshot;
@@ -176,6 +171,7 @@ const DISABLED_DISCORD_STATUS: DiscordGuildStatusSnapshot = {
   askChannelId: null,
   askChannelName: null,
   cleanupMode: "delete",
+  commands: [],
   mappedSessions: [],
   mappedSubagents: [],
 };
@@ -1154,28 +1150,13 @@ export function setupDiscordBot(opts: {
   // ── Slash command registration (dedicated server only) ───────────────────
   async function registerCommands(clientId: string, guildId: string): Promise<void> {
     const rest = new REST().setToken(config.token);
-    const builders = COMMANDS.map(([name, description]) => {
-      const builder = new SlashCommandBuilder()
-        .setName(name)
-        .setDescription(description)
-        .setContexts(InteractionContextType.Guild)
-        .setIntegrationTypes(ApplicationIntegrationType.GuildInstall);
-      if (name === "model") builder.addStringOption((o: any) => o.setName("value").setDescription("Model id to switch to"));
-      if (name === "thinking") builder.addStringOption((o: any) => o.setName("value").setDescription("off | minimal | low | medium | high | xhigh | max"));
-      if (name === "watch") {
-        builder.addStringOption((o: any) =>
-          o.setName(WATCH_OPTION_NAME).setDescription("Session to watch").setRequired(true).setAutocomplete(true));
-      }
-      if (name === "file") builder.addStringOption((o: any) => o.setName("path").setDescription("Path relative to the session cwd").setRequired(true));
-      return builder;
+    const body = buildGuildCommandPayloads({
+      SlashCommandBuilder,
+      ContextMenuCommandBuilder,
+      ApplicationCommandType,
+      InteractionContextType,
+      ApplicationIntegrationType,
     });
-    const askAbout = new ContextMenuCommandBuilder()
-      .setName("Ask PI about this")
-      .setType(ApplicationCommandType.Message)
-      .setContexts(InteractionContextType.Guild)
-      .setIntegrationTypes(ApplicationIntegrationType.GuildInstall)
-      .toJSON();
-    const body = [...builders.map((b: any) => b.toJSON()), askAbout];
     const scope = `guild:${guildId}`;
     try {
       const route = Routes.applicationGuildCommands(clientId, guildId);
@@ -1264,6 +1245,7 @@ export function setupDiscordBot(opts: {
   const pickerContexts = new Map<string, PickerContext>();
   const jobLists = new Map<string, JobListContext>();
   const modalPromptSessions = new Map<string, string>();
+  const modelAutocompleteCache = new Map<string, { fetchedAt: number; models: AvailableModelInfo[] }>();
 
   function rememberBounded<T>(map: Map<string, T>, key: string, value: T): void {
     map.set(key, value);
@@ -1435,7 +1417,58 @@ export function setupDiscordBot(opts: {
 
     if (interaction.isAutocomplete?.()) {
       const focused = interaction.options.getFocused(true);
-      await interaction.respond(filterSessionChoices(sessionSummaries(), String(focused?.value ?? ""))).catch(() => {});
+      const commandName = String(interaction.commandName ?? "");
+      if (commandName === "watch") {
+        await interaction.respond(filterSessionChoices(sessionSummaries(), String(focused?.value ?? ""))).catch(() => {});
+        return;
+      }
+      if (commandName === "model") {
+        const channelId = String(interaction.channelId ?? "");
+        if (
+          guildChannels.isAskChannel(channelId) ||
+          guildChannels.isSubagentThread(channelId) ||
+          await isReadOnlyGuildWorkThread(channelId, interaction.channel)
+        ) {
+          await interaction.respond([]).catch(() => {});
+          return;
+        }
+        const route = router.resolveInteractionRoute({
+          kind: "chat-input-command",
+          handler: "slash-command",
+          fallbackHandler: "autocomplete:model",
+          commandName: "model",
+          channelId,
+          guildId: interaction.guildId,
+          userId: interaction.user.id,
+          disconnectedReply: "",
+        });
+        if (!route.ok) {
+          await interaction.respond([]).catch(() => {});
+          return;
+        }
+        const sessionId = route.sessionId;
+        const now = Date.now();
+        const cached = modelAutocompleteCache.get(sessionId);
+        let models: AvailableModelInfo[];
+        if (cached && now - cached.fetchedAt < MODEL_AUTOCOMPLETE_CACHE_TTL_MS) {
+          models = cached.models;
+        } else {
+          models = await router.requestModels(sessionId, MODEL_AUTOCOMPLETE_TIMEOUT_MS);
+          if (models.length > 0) {
+            rememberBounded(modelAutocompleteCache, sessionId, { fetchedAt: Date.now(), models });
+          }
+        }
+        const currentModel = piClients.get(sessionId)?.session?.model ?? null;
+        const choices = filterModelChoices(models, String(focused?.value ?? ""), currentModel);
+        log.debug("model autocomplete responded", {
+          sessionId,
+          query: String(focused?.value ?? "").slice(0, 40),
+          choices: choices.length,
+        });
+        await interaction.respond(choices).catch(() => {});
+        return;
+      }
+      await interaction.respond([]).catch(() => {});
       return;
     }
 
@@ -1513,9 +1546,9 @@ export function setupDiscordBot(opts: {
       const channelIdStr = String(interactionChannelId ?? "");
       const boundGuildSessionId = resolveBoundGuildSession(interaction?.guildId, channelIdStr);
       const isAskChannelInteraction = guildChannels.isAskChannel(channelIdStr);
-      const modalOpen = customId.match(/^answer-modal:([^:]+)$/);
-      if (modalOpen) {
-        const promptId = modalOpen[1];
+      const parsedPrompt = parsePromptCustomId(customId);
+      if (parsedPrompt?.kind === "modal-open") {
+        const promptId = parsedPrompt.promptId;
         const tracked = (isAskChannelInteraction || boundGuildSessionId)
           ? (mirroredPrompts.lookupByMessageId(interaction.message?.id)
             ?? mirroredPrompts.lookupByPromptId(promptId, boundGuildSessionId))
@@ -1530,29 +1563,25 @@ export function setupDiscordBot(opts: {
           await acknowledge(interaction, "That prompt is no longer waiting.");
           return;
         }
+        if (owned.options.length > 0 && owned.freeText !== true) {
+          await acknowledge(interaction, "This prompt requires choosing one of the listed options.");
+          return;
+        }
         if (guildOwned) {
           rememberBounded(modalPromptSessions, `${interaction.user.id}:${promptId}`, guildOwned.sessionId);
         }
-        const modal = new ModalBuilder()
-          .setCustomId(`answer-submit:${promptId}`)
-          .setTitle("Your answer")
-          .addComponents(
-            new ActionRowBuilder().addComponents(
-              new TextInputBuilder()
-                .setCustomId("value")
-                .setLabel(truncateLine(owned.options[0] || "Answer", 45))
-                .setStyle(TextInputStyle.Paragraph)
-                .setRequired(true)
-                .setMaxLength(1800),
-            ),
-          );
+        const modal = buildPromptModal(owned, {
+          ActionRowBuilder,
+          ModalBuilder,
+          TextInputBuilder,
+          TextInputStyle,
+        });
         await interaction.showModal(modal).catch((error: any) => log.warn("modal open failed", { error: String(error) }));
         return;
       }
 
-      const answer = customId.match(/^answer:([^:]+):(.+)$/);
-      if (answer) {
-        const [, promptId, choice] = answer;
+      if (parsedPrompt?.kind === "answer") {
+        const { promptId, choice } = parsedPrompt;
         const tracked = (isAskChannelInteraction || boundGuildSessionId)
           ? (mirroredPrompts.lookupByMessageId(interaction.message?.id)
             ?? mirroredPrompts.lookupByPromptId(promptId, boundGuildSessionId))
@@ -1672,9 +1701,9 @@ export function setupDiscordBot(opts: {
     }
 
     if (interaction.isModalSubmit?.()) {
-      const submit = String(interaction.customId || "").match(/^answer-submit:([^:]+)$/);
-      if (!submit) return;
-      const promptId = submit[1];
+      const parsedSubmit = parsePromptCustomId(String(interaction.customId || ""));
+      if (parsedSubmit?.kind !== "modal-submit") return;
+      const promptId = parsedSubmit.promptId;
       const interactionChannelId = interaction?.channelId ?? interaction?.channel?.id ?? null;
       const channelIdStr = String(interactionChannelId ?? "");
       const boundGuildSessionId = resolveBoundGuildSession(interaction?.guildId, channelIdStr);
@@ -1690,7 +1719,13 @@ export function setupDiscordBot(opts: {
       const owned = guildOwned
         ?? (threadSession ? promptById(state.pendingPrompts, promptId, threadSession) : null);
       if (!owned) {
+        modalPromptSessions.delete(modalKey);
         await acknowledge(interaction, "That prompt is no longer waiting.");
+        return;
+      }
+      if (owned.options.length > 0 && owned.freeText !== true) {
+        modalPromptSessions.delete(modalKey);
+        await acknowledge(interaction, "This prompt requires choosing one of the listed options.");
         return;
       }
       const value = interaction.fields.getTextInputValue("value");
@@ -1700,6 +1735,8 @@ export function setupDiscordBot(opts: {
         modalPromptSessions.delete(modalKey);
         releaseGuildPromptOnlyTarget(guildOwned.sessionId);
         void mirroredPrompts.settle(`${guildOwned.sessionId}:${guildOwned.id}`, "answered");
+      } else if (!guildOwned && answered) {
+        router.releasePromptOnlyTarget(state, owned.sessionId);
       }
       return;
     }
@@ -1751,6 +1788,87 @@ export function setupDiscordBot(opts: {
         ? "No archived Pi session channels to delete."
         : `Deleted **${cleaned.deleted}** archived session channel(s)${cleaned.failed ? ` (${cleaned.failed} failed)` : ""}.`;
       await interaction.editReply({ content: summary }).catch(() => {});
+      return;
+    }
+
+    if (name === "afk") {
+      const rawAction = String(interaction.options?.getString?.("action") || "status").trim().toLowerCase();
+      if (!(AFK_ACTION_VALUES as readonly string[]).includes(rawAction)) {
+        await acknowledge(interaction, `Invalid AFK action \`${rawAction}\`. Choose \`on\`, \`off\`, or \`status\`.`);
+        return;
+      }
+      const channelId = String(interaction.channelId ?? "");
+      const candidateSessionId = guildChannels.isAskChannel(channelId)
+        ? null
+        : (resolveBoundGuildSession(interaction.guildId, channelId)
+          ?? router.interactionThreadSession(channelId)
+          ?? (state.watchedSessionId && piClients.get(state.watchedSessionId)?.ws ? state.watchedSessionId : null));
+      const boundClient = candidateSessionId ? piClients.get(candidateSessionId) : null;
+      const boundLive = Boolean(boundClient?.ws) && boundClient?.session?.subagentChild !== true;
+      const boundSessionId = boundLive ? candidateSessionId : null;
+      const boundSession = boundLive ? boundClient?.session ?? null : null;
+
+      if (rawAction === "status") {
+        const content = formatAfkStatusResponse({
+          globalPresence: readGlobalAfkPresence(),
+          session: boundSession,
+          sessionName: boundSessionId ? router.sessionName(boundSessionId) : null,
+        });
+        await acknowledge(interaction, content);
+        return;
+      }
+
+      if (rawAction === "on") {
+        const now = Date.now();
+        const written = updateGlobalAfkPresenceLocked((current) => ({
+          version: GLOBAL_AFK_SCHEMA_VERSION,
+          away: true,
+          reason: "manual",
+          activatedAt: Math.max(now, (current?.activatedAt ?? 0) + 1),
+          sourceSessionKey: boundSessionId ?? "discord",
+          sourcePid: process.pid,
+          ...(current?.lastHumanActivityAt !== undefined
+            ? { lastHumanActivityAt: current.lastHumanActivityAt }
+            : {}),
+        }));
+        const notifiedSession = boundSessionId ? command(boundSessionId, { command: "set-afk", action: "on" }) : false;
+        log.info("discord_afk_toggled", {
+          action: "on",
+          userId: interaction.user.id,
+          sessionId: boundSessionId,
+          written,
+          notifiedSession,
+        });
+        await acknowledge(
+          interaction,
+          written || notifiedSession
+            ? "🌙 **AFK mode ON** (global presence active across Pi sessions)."
+            : "Could not enable AFK mode.",
+        );
+        return;
+      }
+
+      // rawAction === "off"
+      const now = Date.now();
+      const written = updateGlobalAfkPresenceLocked((current) => ({
+        version: GLOBAL_AFK_SCHEMA_VERSION,
+        away: false,
+        lastHumanActivityAt: Math.max(now, (current?.lastHumanActivityAt ?? 0) + 1),
+      }));
+      const notifiedSession = boundSessionId ? command(boundSessionId, { command: "set-afk", action: "off" }) : false;
+      log.info("discord_afk_toggled", {
+        action: "off",
+        userId: interaction.user.id,
+        sessionId: boundSessionId,
+        written,
+        notifiedSession,
+      });
+      await acknowledge(
+        interaction,
+        written || notifiedSession
+          ? "☀️ **AFK mode OFF** (returned — global AFK cleared)."
+          : "Could not disable AFK mode.",
+      );
       return;
     }
 
@@ -1829,8 +1947,34 @@ export function setupDiscordBot(opts: {
         await interaction.reply({ content: `Thinking: **${session.thinkingLevel || "medium"}**`, ephemeral: true }).catch(() => {});
         return;
       }
+      if (!(THINKING_LEVEL_VALUES as readonly string[]).includes(value)) {
+        await acknowledge(interaction, `Invalid thinking level \`${value}\`. Choose one of: ${THINKING_LEVEL_VALUES.join(", ")}.`);
+        return;
+      }
       command(watched, { command: "set-thinking", level: value });
       await acknowledge(interaction, `Thinking → \`${value}\`.`);
+      return;
+    }
+
+    if (name === "tasks") {
+      await interaction.deferReply({ ephemeral: true }).catch(() => {});
+      const res = await router.requestSessionEvent({
+        sessionId: watched,
+        command: "tasks-list",
+        eventType: "tasks-list",
+      });
+      if (!res.ok) {
+        await interaction.editReply({
+          content: res.reason === "disconnected"
+            ? "Session is not connected."
+            : "Timed out waiting for the session.",
+        }).catch(() => {});
+        return;
+      }
+      const formatted = formatTasksResponse(res.value, router.sessionName(watched));
+      await interaction.editReply({ content: formatted }).catch((error: any) =>
+        log.warn("tasks reply failed", { error: String(error) }));
+      log.info("tasks listed", { session: watched });
       return;
     }
 

@@ -1439,4 +1439,19 @@ export function registerAfkState(pi: ExtensionAPI): void {
     reg.lastEmittedKey = stateSignature(state);
     emitPidashAfkState(pi, state);
   });
+
+  pi.events?.on?.("pidash:set-afk", (data: any) => {
+    if (reg.ctx && !isLiveExtensionCtx(reg.ctx)) return;
+    const action = data?.action;
+    if (action === "on") {
+      activateAfk(pi, reg.ctx, "manual", undefined, { scope: "global" });
+      return;
+    }
+    if (action === "off") {
+      const changed = deactivateAfk(pi, reg.ctx, "discord_afk_off", { clearGlobal: true });
+      if (!changed) {
+        syncRegisteredSessionsWithGlobal();
+      }
+    }
+  });
 }

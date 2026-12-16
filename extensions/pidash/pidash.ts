@@ -1186,14 +1186,27 @@ export function registerPidash(
 
         if (parsed.command === "set-model" && parsed.modelId) {
           try {
-            const model = client.lastCtx?.modelRegistry?.getAvailable()?.find((m: any) =>
-              m.id === parsed.modelId || m.name === parsed.modelId || m.id.includes(parsed.modelId) || m.name.includes(parsed.modelId));
+            const available = client.lastCtx?.modelRegistry?.getAvailable() ?? [];
+            const wanted = String(parsed.modelId).trim();
+            const canonical = (m: any): string => {
+              const id = String(m?.id ?? "");
+              const prov = typeof m?.provider === "string" ? m.provider : m?.provider?.name || "";
+              return prov && id && !id.startsWith(`${prov}/`) ? `${prov}/${id}` : id;
+            };
+            const model =
+              available.find((m: any) => canonical(m) === wanted || m.id === wanted || m.name === wanted) ??
+              available.find((m: any) => canonical(m).includes(wanted) || m.id.includes(wanted) || m.name.includes(wanted));
             if (model) {
               await (pi as any).setModel(model);
               log.debug(`model set to: ${model.name}`);
               client.send({ type: "update_info", ...modelInfoPayload(model) });
             }
           } catch (e: any) { log.debug(`set-model error: ${e.message}`); }
+        }
+
+        if (parsed.command === "set-afk" && (parsed.action === "on" || parsed.action === "off")) {
+          log.debug("received set-afk command", { action: parsed.action });
+          pi.events.emit("pidash:set-afk", { action: parsed.action });
         }
 
         if (parsed.command === "set-thinking" && parsed.level) {
