@@ -290,7 +290,7 @@ export function setupDiscordBot(opts: {
             : "";
       return msg.trim() || "Session reported an error.";
     }
-    if (event?.type === "message_end" && event?.message?.role === "assistant") {
+    if ((event?.type === "message_end" || event?.type === "turn_end") && event?.message?.role === "assistant") {
       const stopReason = String(event.message.stopReason ?? "").toLowerCase();
       const errMsg = typeof event.message.errorMessage === "string" ? event.message.errorMessage.trim() : "";
       if (stopReason === "error" || errMsg) {
@@ -298,6 +298,12 @@ export function setupDiscordBot(opts: {
       }
     }
     return null;
+  }
+
+  function isAbortedTurnEvent(event: any): boolean {
+    const msgStop = String(event?.message?.stopReason ?? "").toLowerCase();
+    const evStop = String(event?.stopReason ?? "").toLowerCase();
+    return msgStop === "aborted" || evStop === "aborted" || event?.aborted === true;
   }
 
   function postSessionErrorEmbed(sessionId: string, errorText: string): void {
@@ -1170,7 +1176,15 @@ export function setupDiscordBot(opts: {
           deliveries.push(
             (async () => {
               for (const chunk of prefixChunks) {
-                await sendText(sessionChannelId, chunk);
+                const chunkId = await sendText(sessionChannelId, chunk);
+                if (!chunkId) {
+                  log.warn("aborting session-channel prompt embed after failed prefix chunk", {
+                    promptId: prompt.id,
+                    sessionId: prompt.sessionId,
+                    channelId: sessionChannelId,
+                  });
+                  return false;
+                }
               }
               const sentId = await sendEmbed(sessionChannelId, promptEmbed, { components: controls });
               if (!sentId) return false;
@@ -1200,7 +1214,15 @@ export function setupDiscordBot(opts: {
           deliveries.push(
             (async () => {
               for (const chunk of prefixChunks) {
-                await sendText(askChannelId, chunk, [], { suppressNotifications: true });
+                const chunkId = await sendText(askChannelId, chunk, [], { suppressNotifications: true });
+                if (!chunkId) {
+                  log.warn("aborting #ask-user prompt embed after failed prefix chunk", {
+                    promptId: prompt.id,
+                    sessionId: prompt.sessionId,
+                    channelId: askChannelId,
+                  });
+                  return false;
+                }
               }
               const sentId = await sendEmbed(askChannelId, promptEmbed, {
                 content: askHeader,
@@ -1246,7 +1268,15 @@ export function setupDiscordBot(opts: {
 
       const { prefixChunks, embedBody } = splitPromptForEmbed(body);
       for (const chunk of prefixChunks) {
-        await sendText(targetChannelId, chunk);
+        const chunkId = await sendText(targetChannelId, chunk);
+        if (!chunkId) {
+          log.warn("question could not be delivered (prefix chunk send failed)", {
+            promptId: prompt.id,
+            session: prompt.sessionId,
+            channelId: targetChannelId,
+          });
+          return;
+        }
       }
       const sentId = await sendEmbed(
         targetChannelId,
@@ -1414,7 +1444,7 @@ export function setupDiscordBot(opts: {
       if (event?.type === "agent_start") {
         scheduleHeaderRefresh(sessionId, { working: true });
       } else if (event?.type === "agent_end" || event?.type === "agent_settled") {
-        if (event?.error || event?.isError === true || event?.stopReason === "error" || event?.aborted === true) {
+        if (event?.error || event?.isError === true || event?.stopReason === "error" || isAbortedTurnEvent(event)) {
           turnReactions.markError(sessionId, activeTurnId);
         }
         scheduleHeaderRefresh(sessionId, { working: false });
@@ -1423,6 +1453,8 @@ export function setupDiscordBot(opts: {
         if (errText) {
           turnReactions.markError(sessionId, activeTurnId);
           postSessionErrorEmbed(sessionId, errText);
+        } else if (isAbortedTurnEvent(event)) {
+          turnReactions.markError(sessionId, activeTurnId);
         }
         scheduleHeaderRefresh(sessionId);
       } else if (event?.type === "error") {

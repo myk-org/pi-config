@@ -2511,6 +2511,75 @@ describe("setupDiscordBot dedicated guild channel mode wiring", () => {
         "expected ✅ added on clean turn completion",
       );
 
+      // Aborted turn (`turn_end` with `stopReason: "aborted"`) swaps ⏳ → ❌ without posting a spurious red error embed
+      const errCountBeforeAbort = (sentByChannel.get(alphaChannelId) ?? []).filter(
+        (m) => m.embeds?.[0]?.color === DISCORD_EMBED_COLORS.error,
+      ).length;
+      for (const listener of clientInstance.listeners("messageCreate")) {
+        await listener({
+          id: "m-aborted",
+          author: { id: "allowed-user", bot: false },
+          channelId: alphaChannelId,
+          guildId: "guild-99",
+          content: "long task to abort",
+          attachments: new Map(),
+          reply: async () => {},
+        });
+      }
+      await new Promise((r) => setTimeout(r, 15));
+      for (const hook of piEventHooks) {
+        hook("101:/work/alpha", { type: "agent_start" });
+        hook("101:/work/alpha", { type: "turn_end", message: { role: "assistant", stopReason: "aborted" } });
+        hook("101:/work/alpha", { type: "agent_end" });
+      }
+      await new Promise((r) => setTimeout(r, 20));
+      assert.ok(
+        reactionEvents.some((r) => r.op === "add" && r.messageId === "m-aborted" && r.emoji === REACTION_ERROR),
+        "expected ❌ added on aborted turn",
+      );
+      assert.equal(
+        reactionEvents.some((r) => r.op === "add" && r.messageId === "m-aborted" && r.emoji === REACTION_SUCCESS),
+        false,
+        "aborted turn must never receive ✅",
+      );
+      assert.equal(
+        (sentByChannel.get(alphaChannelId) ?? []).filter((m) => m.embeds?.[0]?.color === DISCORD_EMBED_COLORS.error).length,
+        errCountBeforeAbort,
+        "deliberate abort must not spam a red error embed",
+      );
+
+      // Long prompt whose overflow prefix chunk fails to send must NOT post interactive controls in that channel
+      const alphaChObj = guildChannelsMap.get(alphaChannelId);
+      const origAlphaSend = alphaChObj.send;
+      const alphaSentBeforeFailedPrefix = (sentByChannel.get(alphaChannelId) ?? []).length;
+      alphaChObj.send = async (payload: any) => {
+        if (!payload?.embeds) throw new Error("Simulated Discord 500 on prefix chunk");
+        return origAlphaSend(payload);
+      };
+      try {
+        for (const hook of piEventHooks) {
+          hook("101:/work/alpha", {
+            type: "extension_ui_request",
+            id: "req-long-fail",
+            method: "confirm",
+            title: `Approve massive plan?\n${"A".repeat(4200)}`,
+          });
+        }
+        await new Promise((r) => setTimeout(r, 25));
+      } finally {
+        alphaChObj.send = origAlphaSend;
+      }
+      assert.equal(
+        (sentByChannel.get(alphaChannelId) ?? []).length,
+        alphaSentBeforeFailedPrefix,
+        "must not post interactive prompt embed in session channel after a prefix chunk failed",
+      );
+      // Dismiss the test prompt cleanly so subsequent prompts are unaffected
+      for (const hook of piEventHooks) {
+        hook("101:/work/alpha", { type: "ui-dismiss", id: "req-long-fail" });
+      }
+      await new Promise((r) => setTimeout(r, 15));
+
       // Header card action buttons (Abort / Diff) reply ephemerally without calling update() on the pinned card
       const sessionTag = headerButtonSessionTag("101:/work/alpha");
       const headerReplies: any[] = [];
