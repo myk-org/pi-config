@@ -1,0 +1,338 @@
+/**
+ * Direct unit tests for PiDash WebSocket turn/session control handlers (#1845):
+ * `prompt` (`delivery: "steer"` / `"followUp"`), `new-session` (canonical model match,
+ * `modelNotFound`, initial prompt success/rejection, `new-session-result`), and
+ * `undo`/`redo` guards (missing live context, streaming).
+ */
+import assert from "node:assert/strict";
+import { EventEmitter } from "node:events";
+import { rmSync, writeFileSync } from "node:fs";
+import { createServer } from "node:http";
+import { join } from "node:path";
+import { describe, it } from "node:test";
+import { WebSocketServer, type WebSocket } from "ws";
+import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { registerPidash } from "../../../extensions/pidash/pidash.ts";
+import { setGlobalSettingsPath } from "../../../extensions/orchestrator/project-settings.ts";
+import { makeTempDir } from "../helpers/temp-dirs.js";
+
+function waitFor(predicate: () => boolean, label: string, timeoutMs = 3000): Promise<void> {
+  return new Promise((resolve, reject) => {
+    if (predicate()) { resolve(); return; }
+    const deadline = Date.now() + timeoutMs;
+    const timer = setInterval(() => {
+      if (predicate()) {
+        clearInterval(timer);
+        resolve();
+      } else if (Date.now() >= deadline) {
+        clearInterval(timer);
+        reject(new Error(`timed out waiting for ${label}`));
+      }
+    }, 5);
+    timer.unref();
+  });
+}
+
+interface HarnessResult {
+  events: EventEmitter;
+  emitPi: (name: string, event: unknown, overrideCtx?: unknown) => void;
+  sendToPi: (payload: Record<string, unknown>) => void;
+  frames: Array<Record<string, unknown>>;
+  sentUserMessages: Array<{ content: unknown; opts: unknown }>;
+  ctx: Record<string, unknown>;
+}
+
+async function withPidashControlHarness(
+  run: (h: HarnessResult) => Promise<void>,
+  opts: {
+    ctxExtras?: Record<string, unknown>;
+    sendSessionStart?: boolean;
+  } = {},
+): Promise<void> {
+  const dir = makeTempDir("pidash-turn-controls-");
+  const server = createServer((_req, res) => { res.end(JSON.stringify({ status: "ok" })); });
+  const sockets = new WebSocketServer({ server, path: "/ws/pi" });
+  const previousChild = process.env.PI_SUBAGENT_CHILD;
+  const previousSupervised = process.env.PI_COMS_SUPERVISED_PEER;
+  const previousPidashHost = process.env.PI_PIDASH_HOST;
+  const previousPidashPort = process.env.PI_PIDASH_PORT;
+  const handlers = new Map<string, Array<(event: unknown, ctx: unknown) => void>>();
+  const events = new EventEmitter();
+  const frames: Array<Record<string, unknown>> = [];
+  const sentUserMessages: Array<{ content: unknown; opts: unknown }> = [];
+  let activeSocket: WebSocket | null = null;
+
+  const pi = {
+    events,
+    on: (name: string, handler: (event: unknown, ctx: unknown) => void) => {
+      const list = handlers.get(name) ?? [];
+      list.push(handler);
+      handlers.set(name, list);
+    },
+    registerCommand: () => {},
+    getThinkingLevel: () => "medium",
+    sendUserMessage: (content: unknown, sendOpts: unknown) => {
+      sentUserMessages.push({ content, opts: sendOpts });
+    },
+  } as unknown as ExtensionAPI;
+
+  const ctx: Record<string, unknown> = {
+    mode: "tui",
+    hasUI: true,
+    cwd: dir,
+    model: null,
+    sessionManager: { getEntries: () => [], getSessionFile: () => "", getSessionId: () => "pi-sess-1" },
+    ...(opts.ctxExtras ?? {}),
+  };
+  const emitPi = (name: string, event: unknown, overrideCtx: unknown = ctx) => {
+    for (const h of handlers.get(name) ?? []) h(event, overrideCtx);
+  };
+
+  sockets.on("connection", (socket) => {
+    activeSocket = socket;
+    socket.on("message", (raw) => {
+      frames.push(JSON.parse(raw.toString()) as Record<string, unknown>);
+    });
+  });
+
+  try {
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const address = server.address();
+    assert.ok(address && typeof address !== "string");
+    writeFileSync(join(dir, "settings.json"), JSON.stringify({ pidash_enable: true, pidash_port: address.port }));
+    setGlobalSettingsPath(join(dir, "settings.json"));
+    delete process.env.PI_SUBAGENT_CHILD;
+    delete process.env.PI_COMS_SUPERVISED_PEER;
+    delete process.env.PI_PIDASH_HOST;
+    delete process.env.PI_PIDASH_PORT;
+
+    registerPidash(pi);
+
+    if (opts.sendSessionStart !== false) {
+      emitPi("session_start", { reason: "startup" }, ctx);
+      await waitFor(() => frames.some((f) => f.type === "replay_complete"), "replay_complete");
+    }
+
+    const sendToPi = (payload: Record<string, unknown>) => {
+      assert.ok(activeSocket, "expected connected pi socket");
+      activeSocket.send(JSON.stringify(payload));
+    };
+
+    await run({ events, emitPi, sendToPi, frames, sentUserMessages, ctx });
+  } finally {
+    emitPi("session_shutdown", {}, ctx);
+    for (const ws of sockets.clients) {
+      try { ws.terminate(); } catch {}
+    }
+    await new Promise<void>((resolve) => sockets.close(() => resolve()));
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    setGlobalSettingsPath(null);
+    if (previousChild === undefined) delete process.env.PI_SUBAGENT_CHILD;
+    else process.env.PI_SUBAGENT_CHILD = previousChild;
+    if (previousSupervised === undefined) delete process.env.PI_COMS_SUPERVISED_PEER;
+    else process.env.PI_COMS_SUPERVISED_PEER = previousSupervised;
+    if (previousPidashHost === undefined) delete process.env.PI_PIDASH_HOST;
+    else process.env.PI_PIDASH_HOST = previousPidashHost;
+    if (previousPidashPort === undefined) delete process.env.PI_PIDASH_PORT;
+    else process.env.PI_PIDASH_PORT = previousPidashPort;
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+describe("pidash WebSocket turn/session control handlers (#1845)", () => {
+  it("forwards steer delivery to pi.sendUserMessage", async () => {
+    await withPidashControlHarness(async ({ sendToPi, sentUserMessages }) => {
+      sendToPi({ type: "prompt", text: "Adjust the plan", delivery: "steer" });
+      await waitFor(() => sentUserMessages.length === 1, "steer sendUserMessage");
+      assert.equal(sentUserMessages[0]?.content, "Adjust the plan");
+      assert.deepEqual(sentUserMessages[0]?.opts, { deliverAs: "steer" });
+    });
+  });
+
+  it("forwards followUp delivery to pi.sendUserMessage", async () => {
+    await withPidashControlHarness(async ({ sendToPi, sentUserMessages }) => {
+      sendToPi({ type: "prompt", text: "Run checks next", delivery: "followUp" });
+      await waitFor(() => sentUserMessages.length === 1, "followUp sendUserMessage");
+      assert.equal(sentUserMessages[0]?.content, "Run checks next");
+      assert.deepEqual(sentUserMessages[0]?.opts, { deliverAs: "followUp" });
+    });
+  });
+
+  it("matches canonical provider/model-id on new-session command", async () => {
+    let appliedModel: any = null;
+    const newSession = async ({ withSession }: any) => {
+      await withSession({
+        cwd: "/tmp/demo",
+        sessionManager: { getSessionId: () => "pi-sess-2" },
+        modelRegistry: {
+          getAvailable: () => [
+            { id: "claude-sonnet-4-5", name: "Claude Sonnet 4.5", provider: "anthropic" },
+            { id: "gemini-2.5-pro", name: "Gemini 2.5 Pro", provider: "google" },
+          ],
+        },
+        setModel: async (m: any) => { appliedModel = m; },
+      });
+      return { cancelled: false };
+    };
+
+    await withPidashControlHarness(
+      async ({ sendToPi, frames }) => {
+        sendToPi({
+          type: "pidash-command",
+          command: "new-session",
+          requestId: "ns-model-1",
+          modelId: "anthropic/claude-sonnet-4-5",
+        });
+        await waitFor(
+          () => frames.some((f) => f.type === "new-session-result" && f.requestId === "ns-model-1"),
+          "new-session-result",
+        );
+        const res = frames.find((f) => f.type === "new-session-result" && f.requestId === "ns-model-1")!;
+        assert.equal(appliedModel?.id, "claude-sonnet-4-5");
+        assert.equal(res.ok, true);
+        assert.equal(res.model, "anthropic/claude-sonnet-4-5");
+        assert.equal(res.modelNotFound, false);
+        assert.equal(res.piSessionId, "pi-sess-2");
+      },
+      { ctxExtras: { newSession } },
+    );
+  });
+
+  it("reports modelNotFound when new-session model is unknown", async () => {
+    const newSession = async ({ withSession }: any) => {
+      await withSession({
+        cwd: "/tmp/demo",
+        sessionManager: { getSessionId: () => "pi-sess-3" },
+        modelRegistry: { getAvailable: () => [{ id: "gpt-5", name: "GPT-5", provider: "openai" }] },
+        setModel: async () => {},
+      });
+      return { cancelled: false };
+    };
+
+    await withPidashControlHarness(
+      async ({ sendToPi, frames }) => {
+        sendToPi({
+          type: "pidash-command",
+          command: "new-session",
+          requestId: "ns-missing-1",
+          modelId: "unknown/nope",
+        });
+        await waitFor(
+          () => frames.some((f) => f.type === "new-session-result" && f.requestId === "ns-missing-1"),
+          "new-session-result",
+        );
+        const res = frames.find((f) => f.type === "new-session-result" && f.requestId === "ns-missing-1")!;
+        assert.equal(res.ok, true);
+        assert.equal(res.model, null);
+        assert.equal(res.modelNotFound, true);
+      },
+      { ctxExtras: { newSession } },
+    );
+  });
+
+  it("reports promptSent true when new-session initial prompt starts cleanly", async () => {
+    const dispatched: Array<{ text: unknown; opts: unknown }> = [];
+    const newSession = async ({ withSession }: any) => {
+      await withSession({
+        cwd: "/tmp/demo",
+        sessionManager: { getSessionId: () => "pi-sess-4" },
+        sendUserMessage: async (text: unknown, sendOpts: unknown) => {
+          dispatched.push({ text, opts: sendOpts });
+        },
+      });
+      return { cancelled: false };
+    };
+
+    await withPidashControlHarness(
+      async ({ sendToPi, frames }) => {
+        sendToPi({
+          type: "pidash-command",
+          command: "new-session",
+          requestId: "ns-prompt-ok",
+          prompt: "Check CI status",
+        });
+        await waitFor(
+          () => frames.some((f) => f.type === "new-session-result" && f.requestId === "ns-prompt-ok"),
+          "new-session-result",
+        );
+        const res = frames.find((f) => f.type === "new-session-result" && f.requestId === "ns-prompt-ok")!;
+        assert.equal(res.ok, true);
+        assert.equal(res.promptSent, true);
+        assert.equal(res.promptError, undefined);
+        assert.equal(dispatched[0]?.text, "Check CI status");
+      },
+      { ctxExtras: { newSession } },
+    );
+  });
+
+  it("reports promptError instead of promptSent when new-session initial prompt rejects", async () => {
+    const newSession = async ({ withSession }: any) => {
+      await withSession({
+        cwd: "/tmp/demo",
+        sessionManager: { getSessionId: () => "pi-sess-5" },
+        sendUserMessage: async () => {
+          throw new Error("provider rate limited");
+        },
+      });
+      return { cancelled: false };
+    };
+
+    await withPidashControlHarness(
+      async ({ sendToPi, frames }) => {
+        sendToPi({
+          type: "pidash-command",
+          command: "new-session",
+          requestId: "ns-prompt-err",
+          prompt: "Run failing prompt",
+        });
+        await waitFor(
+          () => frames.some((f) => f.type === "new-session-result" && f.requestId === "ns-prompt-err"),
+          "new-session-result",
+        );
+        const res = frames.find((f) => f.type === "new-session-result" && f.requestId === "ns-prompt-err")!;
+        assert.equal(res.ok, true);
+        assert.equal(res.promptSent, false);
+        assert.match(String(res.promptError ?? ""), /provider rate limited/);
+      },
+      { ctxExtras: { newSession } },
+    );
+  });
+
+  it("returns unavailable warning for undo when no live context exists", async () => {
+    let staleFlag = false;
+    await withPidashControlHarness(async ({ ctx, sendToPi, frames }) => {
+      Object.defineProperty(ctx, "mode", {
+        get() {
+          if (staleFlag) throw new Error("This extension ctx is stale");
+          return "tui";
+        },
+        configurable: true,
+      });
+      staleFlag = true;
+      sendToPi({ type: "pidash-command", command: "undo", requestId: "undo-stale-1" });
+      await waitFor(
+        () => frames.some((f) => f.type === "snapshot-op-result" && f.requestId === "undo-stale-1"),
+        "snapshot-op-result",
+      );
+      const res = frames.find((f) => f.type === "snapshot-op-result" && f.requestId === "undo-stale-1")!;
+      assert.equal(res.ok, false);
+      assert.equal(res.level, "warning");
+      assert.match(String(res.message ?? ""), /no active session context/i);
+    });
+  });
+
+  it("rejects undo command while session is streaming", async () => {
+    await withPidashControlHarness(async ({ emitPi, sendToPi, frames }) => {
+      emitPi("agent_start", {});
+      sendToPi({ type: "pidash-command", command: "undo", requestId: "undo-busy-1" });
+      await waitFor(
+        () => frames.some((f) => f.type === "snapshot-op-result" && f.requestId === "undo-busy-1"),
+        "snapshot-op-result",
+      );
+      const res = frames.find((f) => f.type === "snapshot-op-result" && f.requestId === "undo-busy-1")!;
+      assert.equal(res.ok, false);
+      assert.equal(res.level, "warning");
+      assert.match(String(res.message ?? ""), /busy/i);
+    });
+  });
+});
