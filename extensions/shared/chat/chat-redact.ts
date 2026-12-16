@@ -47,9 +47,13 @@ const ENV_ASSIGN_RE =
 const QUOTED_KV_SECRET_RE =
   /("([A-Za-z0-9_-]{3,})"\s*:\s*")((?:\\.|[^"\\\r\n])+)(")/g;
 
-/** YAML-style key/value secret fields (single-line, multiline quoted, and block scalars). */
+/** YAML-style key/value secret fields (single-line and multiline quoted scalars). */
 const YAML_KV_SECRET_RE =
-  /(^[ \t]*(?:-[ \t]+)?(?:'([A-Za-z0-9_-]{3,})'|([A-Za-z_][A-Za-z0-9_-]{2,}))[ \t]*:[ \t]+)((?:"(?:\\.|(?:\r\n|\n)[ \t]+|[^"\\\r\n])*"|'(?:''|\\.|(?:\r\n|\n)[ \t]+|[^'\\\r\n])*'|[|>][+-]?(?:(?:\r\n|\n)[ \t]+[^\r\n]+)+|[^\s"'`#;,{}[\]]+))/gm;
+  /(^[ \t]*(?:-[ \t]+)?(?:'([A-Za-z0-9_-]{3,})'|([A-Za-z_][A-Za-z0-9_-]{2,}))[ \t]*:[ \t]+)((?:"(?:\\.|(?:\r\n|\n)[ \t]*|[^"\\\r\n])*"|'(?:''|\\.|(?:\r\n|\n)[ \t]*|[^'\\\r\n])*'|[^\s"'`#;,{}[\]]+))/gm;
+
+/** YAML block-scalar headers (`|`, `|-`, `|2-`, `>`, `>+`, etc.) for secret-named keys. */
+const YAML_BLOCK_HEADER_RE =
+  /^([ \t]*)(?:-[ \t]+)?(?:"([A-Za-z0-9_-]{3,})"|'([A-Za-z0-9_-]{3,})'|([A-Za-z_][A-Za-z0-9_-]{2,}))[ \t]*:[ \t]+([|>](?:[+-]?[1-9]?|[1-9]?[+-]?))[ \t]*(?:#[^\r\n]*)?$/gm;
 
 const PLACEHOLDER_VALUE_RE =
   /^(?:\[REDACTED(?::[A-Z0-9_-]+)?\]|\$\$[A-Z0-9]+_[a-f0-9]{10,64}\$\$|\$\{[A-Za-z0-9_.-]+\}|<[A-Za-z0-9_.-]+>|\*+|x{4,}|process\.env\.[A-Za-z0-9_]+)$/i;
@@ -85,6 +89,45 @@ function normalizeKeyForSecretCheck(key: string): string {
     .replace(/([a-z0-9])([A-Z])/g, "$1_$2")
     .replace(/-/g, "_")
     .toUpperCase();
+}
+
+/**
+ * Scan forward from the end of a YAML block-scalar header line (`|` / `>`) to the end
+ * of its last indented content line, allowing intermediate blank/whitespace-only lines
+ * without swallowing trailing blank lines or sibling keys at `<= keyIndent`.
+ */
+function scanYamlBlockScalarEnd(haystack: string, headerEnd: number, keyIndent: number): number {
+  let cursor = headerEnd;
+  let lastContentEnd = -1;
+  while (cursor < haystack.length) {
+    if (haystack[cursor] === "\r" && haystack[cursor + 1] === "\n") {
+      cursor += 2;
+    } else if (haystack[cursor] === "\n") {
+      cursor += 1;
+    } else {
+      break;
+    }
+    const lineStart = cursor;
+    let lineEnd = lineStart;
+    while (lineEnd < haystack.length && haystack[lineEnd] !== "\n" && haystack[lineEnd] !== "\r") {
+      lineEnd += 1;
+    }
+    let indentEnd = lineStart;
+    while (indentEnd < lineEnd && (haystack[indentEnd] === " " || haystack[indentEnd] === "\t")) {
+      indentEnd += 1;
+    }
+    if (indentEnd === lineEnd) {
+      cursor = lineEnd;
+      continue;
+    }
+    if (indentEnd - lineStart > keyIndent) {
+      lastContentEnd = lineEnd;
+      cursor = lineEnd;
+      continue;
+    }
+    break;
+  }
+  return lastContentEnd;
 }
 
 function collectEnvSecretLiterals(env: NodeJS.ProcessEnv | undefined): string[] {
@@ -278,6 +321,32 @@ export function redactChatSecrets(
       const valStart = m.index + prefix.length + (isQuoted ? 1 : 0);
       const valEnd = valStart + inner.length;
       if (!pushSpan(valStart, valEnd, "[REDACTED]") && spans.length >= maxSpans) break;
+    }
+  }
+
+  // 4c. YAML block-scalar secret fields (`api_key: |\n  line1\n\n  line2`), allowing blank lines.
+  if (effectiveEnd > 0) {
+    const haystack = scanText();
+    const { matches, truncated: regexTruncated } = collectRegexMatches(haystack, YAML_BLOCK_HEADER_RE);
+    if (regexTruncated) {
+      const last = matches[matches.length - 1];
+      truncateAt(last ? last.index + Math.max(1, last[0].length) : 0);
+    }
+    for (const m of matches) {
+      const indent = m[1] ?? "";
+      const key = m[2] ?? m[3] ?? m[4];
+      const indicator = m[5];
+      if (!key || !indicator) continue;
+      const normalizedKey = normalizeKeyForSecretCheck(key);
+      if (isIgnoredEnvName(normalizedKey) || !SECRET_ENV_NAME_RE.test(normalizedKey)) continue;
+      const headerEnd = m.index + m[0].length;
+      const blockEnd = scanYamlBlockScalarEnd(haystack, headerEnd, indent.length);
+      if (blockEnd <= headerEnd) continue;
+      const blockBody = haystack.slice(headerEnd, blockEnd);
+      if (isPlaceholderOrBenign(blockBody)) continue;
+      const indicatorIdx = m[0].lastIndexOf(indicator);
+      const valStart = m.index + (indicatorIdx >= 0 ? indicatorIdx : m[0].length);
+      if (!pushSpan(valStart, blockEnd, "[REDACTED]") && spans.length >= maxSpans) break;
     }
   }
 

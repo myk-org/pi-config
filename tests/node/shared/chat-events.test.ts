@@ -343,4 +343,24 @@ describe("chat-redact secret scrubbing", () => {
     assert.match(output, /api_key: \[REDACTED\]/);
     assert.match(output, /host: localhost/);
   });
+
+  it("redacts YAML block-scalar secret fields containing blank lines", () => {
+    const line1 = "first".concat("secret12345"); // pragma: allowlist secret
+    const line2 = "second".concat("secret67890"); // pragma: allowlist secret
+    const output = redactChatSecrets(`api_key: |\n  ${line1}\n\n  ${line2}\nhost: localhost`, { env: {} });
+
+    assert.equal(output.includes(line1), false);
+    assert.equal(output.includes(line2), false);
+    assert.match(output, /api_key: \[REDACTED\]\nhost: localhost/);
+  });
+
+  it("redacts multiline single-quoted YAML secrets containing blank lines", () => {
+    const line1 = "quoted".concat("first12345"); // pragma: allowlist secret
+    const line2 = "quoted".concat("second67890"); // pragma: allowlist secret
+    const output = redactChatSecrets(`api_key: '${line1}\n\n  ${line2}'\nhost: localhost`, { env: {} });
+
+    assert.equal(output.includes(line1), false);
+    assert.equal(output.includes(line2), false);
+    assert.match(output, /api_key: '\[REDACTED\]'\nhost: localhost/);
+  });
 });
