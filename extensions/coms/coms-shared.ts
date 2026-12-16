@@ -588,12 +588,16 @@ export function buildPidashComsPeersPayload(args: {
 	ownProject: string;
 	activeSupervisedPeers?: number;
 	maxConcurrentPeers?: number;
+	spawnWaiters?: number;
+	waitingForSlot?: boolean;
 }): {
 	self: { name: string; purpose: string; project: string } | null;
 	scope: "project" | "all";
 	ownProject: string;
 	activeSupervisedPeers?: number;
 	maxConcurrentPeers?: number;
+	spawnWaiters?: number;
+	waitingForSlot?: boolean;
 	peers: Array<{
 		name: string;
 		project: string;
@@ -707,6 +711,8 @@ export function buildPidashComsPeersPayload(args: {
 		ownProject: args.ownProject,
 		...(typeof args.activeSupervisedPeers === "number" ? { activeSupervisedPeers: args.activeSupervisedPeers } : {}),
 		...(typeof args.maxConcurrentPeers === "number" ? { maxConcurrentPeers: args.maxConcurrentPeers } : {}),
+		...(typeof args.spawnWaiters === "number" ? { spawnWaiters: args.spawnWaiters } : {}),
+		...(typeof args.waitingForSlot === "boolean" ? { waitingForSlot: args.waitingForSlot } : {}),
 		peers,
 	};
 }
