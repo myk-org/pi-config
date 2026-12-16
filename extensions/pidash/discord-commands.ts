@@ -10,6 +10,13 @@
 import { createLogger } from "../shared/logger.ts";
 import type { GlobalAfkPresence } from "../shared/afk-presence.ts";
 import { WATCH_OPTION_NAME, type AutocompleteChoice } from "../shared/chat/chat-sessions.ts";
+import { SETTINGS_KEYS, getEffectiveSettingsLayers } from "../orchestrator/project-settings.ts";
+import {
+  CATEGORIES,
+  TERMINAL_ONLY_SETTING_KEYS,
+  buildSettingBreakdown,
+  type SettingBreakdown,
+} from "../orchestrator/settings-tui-helpers.ts";
 import { DISCORD_TEXT_LIMIT, truncateLine } from "./discord-format.ts";
 
 const log = createLogger("pidash-discord-commands");
@@ -29,6 +36,36 @@ export type AfkActionChoice = (typeof AFK_ACTION_VALUES)[number];
 export const AFK_ACTION_CHOICES: ReadonlyArray<{ name: AfkActionChoice; value: AfkActionChoice }> =
   AFK_ACTION_VALUES.map((action) => ({ name: action, value: action }));
 
+/** Fixed action choices offered by `/mcp action`. */
+export const MCP_ACTION_VALUES = ["list", "reconnect", "login", "logout"] as const;
+export type McpActionChoice = (typeof MCP_ACTION_VALUES)[number];
+export const MCP_ACTION_CHOICES: ReadonlyArray<{ name: McpActionChoice; value: McpActionChoice }> =
+  MCP_ACTION_VALUES.map((action) => ({ name: action, value: action }));
+
+/** Fixed action choices offered by `/coms action`. */
+export const COMS_ACTION_VALUES = ["list", "queue", "send", "kill", "revive"] as const;
+export type ComsActionChoice = (typeof COMS_ACTION_VALUES)[number];
+export const COMS_ACTION_CHOICES: ReadonlyArray<{ name: ComsActionChoice; value: ComsActionChoice }> =
+  COMS_ACTION_VALUES.map((action) => ({ name: action, value: action }));
+
+/** Fixed action choices offered by `/memory action`. */
+export const MEMORY_ACTION_VALUES = ["status", "search", "add", "forget", "dream"] as const;
+export type MemoryActionChoice = (typeof MEMORY_ACTION_VALUES)[number];
+export const MEMORY_ACTION_CHOICES: ReadonlyArray<{ name: MemoryActionChoice; value: MemoryActionChoice }> =
+  MEMORY_ACTION_VALUES.map((action) => ({ name: action, value: action }));
+
+/** Fixed memory categories offered by `/memory category`. */
+export const MEMORY_CATEGORY_VALUES = ["preference", "lesson", "pattern", "decision", "done", "mistake"] as const;
+export type MemoryCategoryChoice = (typeof MEMORY_CATEGORY_VALUES)[number];
+export const MEMORY_CATEGORY_CHOICES: ReadonlyArray<{ name: MemoryCategoryChoice; value: MemoryCategoryChoice }> =
+  MEMORY_CATEGORY_VALUES.map((cat) => ({ name: cat, value: cat }));
+
+/** Fixed dream sub-actions offered by `/memory dream_action`. */
+export const MEMORY_DREAM_ACTION_VALUES = ["status", "run"] as const;
+export type MemoryDreamActionChoice = (typeof MEMORY_DREAM_ACTION_VALUES)[number];
+export const MEMORY_DREAM_ACTION_CHOICES: ReadonlyArray<{ name: MemoryDreamActionChoice; value: MemoryDreamActionChoice }> =
+  MEMORY_DREAM_ACTION_VALUES.map((action) => ({ name: action, value: action }));
+
 /** Canonical guild slash commands registered in the dedicated Discord server. */
 export const DISCORD_GUILD_COMMANDS = [
   ["sessions", "List pi sessions — pick one to watch"],
@@ -42,9 +79,10 @@ export const DISCORD_GUILD_COMMANDS = [
   ["cron", "List or kill scheduled cron jobs"],
   ["tasks", "Show open tasks in the session"],
   ["afk", "Turn AFK mode on/off or check status"],
-  ["coms", "List coms peers in the watched session's project"],
-  ["memory", "Memory status of the watched session"],
-  ["mcp", "MCP servers known to the watched session"],
+  ["coms", "Manage coms peers (list, queue, send, kill, revive)"],
+  ["memory", "Inspect or update project memory (status, search, add, forget, dream)"],
+  ["mcp", "List, reconnect, login, or logout MCP servers"],
+  ["settings", "View effective pi-config settings (read-only)"],
   ["diff", "Link to the session's diff viewer"],
   ["watch", "Watch a session by name"],
   ["file", "Send a file from the session's working directory"],
@@ -95,6 +133,75 @@ export function buildGuildCommandPayloads(builders: GuildCommandBuilders): any[]
           .setName("action")
           .setDescription("Turn AFK mode on, off, or check status")
           .addChoices(...AFK_ACTION_CHOICES));
+    }
+    if (name === "mcp") {
+      builder.addStringOption((o: any) =>
+        o
+          .setName("action")
+          .setDescription("Action to run (default: list)")
+          .addChoices(...MCP_ACTION_CHOICES));
+      builder.addStringOption((o: any) =>
+        o
+          .setName("server")
+          .setDescription("MCP server name (omit or 'all' on reconnect to reconnect all)")
+          .setAutocomplete(true));
+    }
+    if (name === "coms") {
+      builder.addStringOption((o: any) =>
+        o
+          .setName("action")
+          .setDescription("Action to run (default: list)")
+          .addChoices(...COMS_ACTION_CHOICES));
+      builder.addStringOption((o: any) =>
+        o
+          .setName("peer")
+          .setDescription("Target peer name (for send, kill, revive)")
+          .setAutocomplete(true));
+      builder.addStringOption((o: any) =>
+        o
+          .setName("message")
+          .setDescription("Message text to send (for send)"));
+      builder.addStringOption((o: any) =>
+        o
+          .setName("project")
+          .setDescription("Optional coms project scope"));
+    }
+    if (name === "memory") {
+      builder.addStringOption((o: any) =>
+        o
+          .setName("action")
+          .setDescription("Action to run (default: status)")
+          .addChoices(...MEMORY_ACTION_CHOICES));
+      builder.addStringOption((o: any) =>
+        o
+          .setName("query")
+          .setDescription("Search query or memory query/ID to forget"));
+      builder.addStringOption((o: any) =>
+        o
+          .setName("text")
+          .setDescription("Memory entry text to add (for add)"));
+      builder.addStringOption((o: any) =>
+        o
+          .setName("category")
+          .setDescription("Memory category (for search, add, or forget)")
+          .addChoices(...MEMORY_CATEGORY_CHOICES));
+      builder.addStringOption((o: any) =>
+        o
+          .setName("dream_action")
+          .setDescription("For dream action: inspect status or start run (default: status)")
+          .addChoices(...MEMORY_DREAM_ACTION_CHOICES));
+    }
+    if (name === "settings") {
+      builder.addStringOption((o: any) =>
+        o
+          .setName("key")
+          .setDescription("Specific pi-config setting key to inspect")
+          .setAutocomplete(true));
+      builder.addStringOption((o: any) =>
+        o
+          .setName("category")
+          .setDescription("Filter settings by category")
+          .setAutocomplete(true));
     }
     if (name === "watch") {
       builder.addStringOption((o: any) =>
@@ -332,6 +439,552 @@ export function formatAfkStatusResponse(input: {
     lines.push(`Session **${sessionName}** also has session-local AFK active.`);
   }
   return lines.join("\n");
+}
+
+function fitBoundedLines(header: string, lines: string[], footer = "", maxChars = DISCORD_TEXT_LIMIT - 20): string {
+  const kept: string[] = [header];
+  const footerReserve = footer ? footer.length + 1 : 0;
+  const budget = Math.max(header.length + 20, maxChars - footerReserve - 40);
+  let used = header.length;
+  let shown = 0;
+  for (const line of lines) {
+    if (used + line.length + 1 > budget) break;
+    kept.push(line);
+    used += line.length + 1;
+    shown += 1;
+  }
+  const omitted = lines.length - shown;
+  if (omitted > 0) kept.push(`…and ${omitted} more.`);
+  if (footer) kept.push(footer);
+  return kept.join("\n").slice(0, DISCORD_TEXT_LIMIT);
+}
+
+// ── /mcp autocomplete & formatters ──────────────────────────────────────────
+
+export interface DiscordMcpServerRecord {
+  name?: string;
+  server?: string;
+  status?: string;
+  state?: string;
+  tools?: number | unknown[];
+  error?: string;
+}
+
+export function filterMcpServerChoices(
+  servers: ReadonlyArray<DiscordMcpServerRecord>,
+  query: string,
+  opts: { includeAll?: boolean; limit?: number } = {},
+): AutocompleteChoice[] {
+  const cap = Math.max(0, Math.min(Math.trunc(opts.limit ?? DISCORD_AUTOCOMPLETE_LIMIT), DISCORD_AUTOCOMPLETE_LIMIT));
+  if (cap === 0) return [];
+  const needle = query.trim().toLowerCase();
+  const seen = new Set<string>();
+  const choices: AutocompleteChoice[] = [];
+
+  if (opts.includeAll && (!needle || "all".includes(needle))) {
+    seen.add("all");
+    choices.push({ name: "all (reconnect all enabled servers)", value: "all" });
+  }
+
+  for (const s of servers) {
+    if (choices.length >= cap) break;
+    const name = String(s?.name ?? s?.server ?? "").trim();
+    if (!name || seen.has(name)) continue;
+    const status = String(s?.status ?? s?.state ?? "").trim();
+    const haystack = `${name} ${status}`.toLowerCase();
+    if (needle && !haystack.includes(needle)) continue;
+    seen.add(name);
+    const label = status ? `${name} (${status})` : name;
+    choices.push({ name: truncateLine(label, 100), value: name.slice(0, 100) });
+  }
+  return choices;
+}
+
+export function formatMcpListResponse(payload: unknown, sessionName?: string | null): string {
+  const p = (payload && typeof payload === "object" ? payload : {}) as {
+    servers?: DiscordMcpServerRecord[];
+    raw?: string;
+    error?: string;
+  };
+  const title = sessionName ? `**MCP Servers — ${sessionName}**` : "**MCP Servers**";
+  if (p.error && (!Array.isArray(p.servers) || p.servers.length === 0)) {
+    return truncateLine(`${title}\n❌ ${p.error}`, DISCORD_TEXT_LIMIT);
+  }
+  if (Array.isArray(p.servers)) {
+    if (p.servers.length === 0) {
+      return `${title}\nNo MCP servers configured.`;
+    }
+    const lines = p.servers.map((s) => {
+      const name = String(s?.name ?? s?.server ?? "?").trim();
+      const status = String(s?.status ?? s?.state ?? "unknown").trim();
+      const ok = /ok|connected|running|authenticated/i.test(status);
+      const icon = ok ? "✅" : /disabled/i.test(status) ? "⏸️" : "❌";
+      const toolsCount = typeof s?.tools === "number"
+        ? s.tools
+        : Array.isArray(s?.tools)
+          ? s.tools.length
+          : null;
+      const toolsPart = toolsCount !== null ? ` · ${toolsCount} tools` : "";
+      const errPart = s?.error ? ` — ${truncateLine(String(s.error), 110)}` : "";
+      return truncateLine(`${icon} **${name}** — ${status}${toolsPart}${errPart}`, 240);
+    });
+    return fitBoundedLines(
+      `${title} (${p.servers.length}):`,
+      lines,
+      "Use `/mcp action:reconnect [server]` to reconnect live, or `/mcp action:login|logout server:<name>`.",
+    );
+  }
+  if (typeof p.raw === "string" && p.raw.trim()) {
+    return `${title}\n\`\`\`\n${p.raw.trim().slice(0, DISCORD_TEXT_LIMIT - title.length - 16)}\n\`\`\``;
+  }
+  return `${title}\nNo MCP server data returned.`;
+}
+
+export function formatMcpOpResponse(payload: unknown, sessionName?: string | null): string {
+  const p = (payload && typeof payload === "object" ? payload : {}) as {
+    op?: string;
+    server?: string;
+    ok?: boolean;
+    output?: string;
+    error?: string;
+  };
+  const op = String(p.op ?? "mcp").trim();
+  const server = String(p.server ?? "all").trim();
+  const ok = p.ok === true;
+  const icon = ok ? "✅" : "❌";
+  const scopeLabel = sessionName ? ` (${sessionName})` : "";
+  const header = `${icon} **MCP ${op} ${ok ? "succeeded" : "failed"}** — \`${server}\`${scopeLabel}`;
+  const detail = String(p.output ?? p.error ?? "").trim();
+  if (!detail) return header;
+  const maxBody = DISCORD_TEXT_LIMIT - header.length - 16;
+  const clipped = detail.length > maxBody ? `${detail.slice(0, Math.max(0, maxBody - 1))}…` : detail;
+  return `${header}\n\`\`\`\n${clipped}\n\`\`\``;
+}
+
+// ── /coms autocomplete & formatters ─────────────────────────────────────────
+
+export interface DiscordComsPeerRecord {
+  name?: string;
+  project?: string;
+  status?: string;
+  busy?: boolean;
+  provider?: string;
+  model?: string;
+  contextUsedPct?: number;
+  queueDepth?: number;
+  purpose?: string;
+  container?: string | null;
+  supervised?: boolean;
+  stopped?: boolean;
+}
+
+export function filterComsPeerChoices(
+  peers: ReadonlyArray<DiscordComsPeerRecord>,
+  stoppedPeers: ReadonlyArray<DiscordComsPeerRecord>,
+  query: string,
+  limit = DISCORD_AUTOCOMPLETE_LIMIT,
+): AutocompleteChoice[] {
+  const cap = Math.max(0, Math.min(Math.trunc(limit), DISCORD_AUTOCOMPLETE_LIMIT));
+  if (cap === 0) return [];
+  const needle = query.trim().toLowerCase();
+  const seen = new Set<string>();
+  const choices: AutocompleteChoice[] = [];
+
+  const pushEntries = (list: ReadonlyArray<DiscordComsPeerRecord>, stopped: boolean) => {
+    for (const p of list) {
+      if (choices.length >= cap) break;
+      const name = String(p?.name ?? "").trim();
+      if (!name || seen.has(name)) continue;
+      const proj = String(p?.project ?? "").trim();
+      const hay = `${name} ${proj} ${p?.purpose ?? ""}`.toLowerCase();
+      if (needle && !hay.includes(needle)) continue;
+      seen.add(name);
+      const tag = stopped ? "stopped" : p?.busy ? "busy" : "idle";
+      const label = proj ? `${name} (${tag} · ${proj})` : `${name} (${tag})`;
+      choices.push({ name: truncateLine(label, 100), value: name.slice(0, 100) });
+    }
+  };
+
+  pushEntries(peers, false);
+  pushEntries(stoppedPeers, true);
+  return choices;
+}
+
+export function formatComsListResponse(payload: unknown, sessionName?: string | null): string {
+  const p = (payload && typeof payload === "object" ? payload : {}) as {
+    peers?: DiscordComsPeerRecord[];
+    stoppedPeers?: DiscordComsPeerRecord[];
+    self?: { name?: string; project?: string } | null;
+    ownProject?: string;
+    activeSupervisedPeers?: number;
+    maxConcurrentPeers?: number;
+  };
+  const live = Array.isArray(p.peers) ? p.peers : [];
+  const stopped = Array.isArray(p.stoppedPeers) ? p.stoppedPeers : [];
+  const project = p.ownProject || p.self?.project || "";
+  const titleBase = sessionName ? `**Coms Peers — ${sessionName}**` : "**Coms Peers**";
+  const projectPart = project ? ` (\`${project}\`)` : "";
+  const capPart =
+    typeof p.activeSupervisedPeers === "number" && typeof p.maxConcurrentPeers === "number" && p.maxConcurrentPeers > 0
+      ? ` · cap ${p.activeSupervisedPeers}/${p.maxConcurrentPeers}`
+      : "";
+  const header = `${titleBase}${projectPart}${capPart}`;
+
+  if (live.length === 0 && stopped.length === 0) {
+    return `${header}\nNo live or stopped peers in this project.`;
+  }
+
+  const lines: string[] = [];
+  for (const peer of live) {
+    const name = String(peer.name ?? "?").trim();
+    const status = peer.busy ? "🟡 busy" : "🟢 idle";
+    const ctx = typeof peer.contextUsedPct === "number" ? ` · ctx ${peer.contextUsedPct}%` : "";
+    const q = typeof peer.queueDepth === "number" && peer.queueDepth > 0 ? ` · q:${peer.queueDepth}` : "";
+    const model = peer.provider && peer.model ? ` · \`${peer.provider}/${peer.model}\`` : peer.model ? ` · \`${peer.model}\`` : "";
+    const sandbox = peer.container ? " · 🐳" : "";
+    const purpose = peer.purpose ? ` — ${truncateLine(peer.purpose, 70)}` : "";
+    lines.push(truncateLine(`• **${name}** (${status}${ctx}${q}${sandbox})${model}${purpose}`, 240));
+  }
+  for (const peer of stopped) {
+    const name = String(peer.name ?? "?").trim();
+    const purpose = peer.purpose ? ` — ${truncateLine(peer.purpose, 70)}` : "";
+    lines.push(truncateLine(`• **${name}** (⚫ stopped · revivable)${purpose}`, 240));
+  }
+  return fitBoundedLines(
+    `${header} (${live.length} live${stopped.length ? `, ${stopped.length} stopped` : ""}):`,
+    lines,
+    "Actions: `/coms action:queue`, `send`, `kill`, or `revive`.",
+  );
+}
+
+export function formatComsQueueResponse(payload: unknown, sessionName?: string | null): string {
+  const p = (payload && typeof payload === "object" ? payload : {}) as {
+    items?: Array<{ msg_id?: string; sender_name?: string; status?: string; prompt?: string }>;
+    outbound?: Array<{ msg_id?: string; target_name?: string; target_project?: string; status?: string }>;
+    active?: boolean;
+  };
+  const inbound = Array.isArray(p.items) ? p.items : [];
+  const outbound = Array.isArray(p.outbound) ? p.outbound : [];
+  const title = sessionName ? `**Coms Queue — ${sessionName}**` : "**Coms Queue**";
+  if (p.active === false && inbound.length === 0 && outbound.length === 0) {
+    return `${title}\nCOMS is not active in this session.`;
+  }
+  if (inbound.length === 0 && outbound.length === 0) {
+    return `${title}\nInbound: empty · Outbound: empty.`;
+  }
+  const lines: string[] = [];
+  if (inbound.length > 0) {
+    lines.push(`**Inbound (${inbound.length}):**`);
+    for (const item of inbound) {
+      const id = String(item.msg_id ?? "?").slice(0, 12);
+      const sender = String(item.sender_name ?? "unknown");
+      const status = String(item.status ?? "pending");
+      const preview = truncateLine(String(item.prompt ?? "").replace(/\s+/g, " ").trim(), 100);
+      lines.push(truncateLine(`• \`${id}\` [${status}] from **${sender}**: ${preview || "(empty)"}`, 240));
+    }
+  } else {
+    lines.push("**Inbound:** empty");
+  }
+  if (outbound.length > 0) {
+    lines.push(`**Outbound pending (${outbound.length}):**`);
+    for (const item of outbound) {
+      const id = String(item.msg_id ?? "?").slice(0, 12);
+      const target = String(item.target_name ?? "unknown");
+      const proj = item.target_project ? ` (${item.target_project})` : "";
+      lines.push(truncateLine(`• \`${id}\` [pending] → **${target}**${proj}`, 240));
+    }
+  } else {
+    lines.push("**Outbound pending:** empty");
+  }
+  return fitBoundedLines(title, lines);
+}
+
+// ── /memory formatters ──────────────────────────────────────────────────────
+
+export function formatMemoryStatusResponse(payload: unknown, sessionName?: string | null): string {
+  const p = (payload && typeof payload === "object" ? payload : {}) as {
+    usagePct?: number | null;
+    topics?: Array<{ name?: string; entryCount?: number; hotness?: number }>;
+    lint?: { lastRunAt?: string; totalInput?: number; kept?: number; expired?: number; stale?: number; deduped?: number } | null;
+    provenance?: { verifiedQuotes?: number; unverifiedQuotes?: number; withSourceSession?: number } | null;
+    error?: string;
+  };
+  const title = sessionName ? `**Project Memory — ${sessionName}**` : "**Project Memory**";
+  if (p.error) return truncateLine(`${title}\n❌ ${p.error}`, DISCORD_TEXT_LIMIT);
+  const topics = Array.isArray(p.topics) ? p.topics : [];
+  const lines: string[] = [];
+  if (typeof p.usagePct === "number" && Number.isFinite(p.usagePct)) {
+    lines.push(`Injection budget: **${p.usagePct}%**`);
+  }
+  if (topics.length === 0) {
+    lines.push("Topics: none");
+  } else {
+    lines.push(`Topics (${topics.length}):`);
+    for (const t of topics) {
+      lines.push(`• **${String(t.name ?? "?")}** — ${t.entryCount ?? 0} entries (🔥${t.hotness ?? 0})`);
+    }
+  }
+  if (p.lint) {
+    lines.push(
+      `Last lint (${p.lint.lastRunAt ?? "?"}): checked ${p.lint.totalInput ?? 0} · kept ${p.lint.kept ?? 0} · expired ${p.lint.expired ?? 0} · stale ${p.lint.stale ?? 0} · deduped ${p.lint.deduped ?? 0}`,
+    );
+  }
+  if (p.provenance) {
+    lines.push(
+      `Provenance: ${p.provenance.verifiedQuotes ?? 0} verified · ${p.provenance.unverifiedQuotes ?? 0} unverified · ${p.provenance.withSourceSession ?? 0} with session`,
+    );
+  }
+  return fitBoundedLines(
+    title,
+    lines,
+    "Actions: `/memory action:search`, `add`, `forget`, or `dream`.",
+  );
+}
+
+export function formatMemorySearchResponse(payload: unknown, sessionName?: string | null): string {
+  const p = (payload && typeof payload === "object" ? payload : {}) as {
+    ok?: boolean;
+    query?: string;
+    results?: Array<{ id?: string; category?: string; text?: string; pinned?: boolean; score?: number; evidenceCount?: number }>;
+    error?: string;
+  };
+  const query = String(p.query ?? "").trim();
+  const title = sessionName
+    ? `**Memory Search — ${sessionName}** (\`${truncateLine(query, 60)}\`)`
+    : `**Memory Search** (\`${truncateLine(query, 60)}\`)`;
+  if (p.ok === false || p.error) {
+    return truncateLine(`${title}\n❌ ${p.error || "Memory search failed."}`, DISCORD_TEXT_LIMIT);
+  }
+  const results = Array.isArray(p.results) ? p.results : [];
+  if (results.length === 0) {
+    return `${title}\nNo memories matched \`${truncateLine(query, 60)}\`.`;
+  }
+  const lines = results.map((r) => {
+    const id = r.id ? `\`${r.id}\` ` : "";
+    const pin = r.pinned ? " 📌" : "";
+    const cat = String(r.category ?? "lesson");
+    const text = truncateLine(String(r.text ?? ""), 150);
+    return truncateLine(`• ${id}[${cat}] ${text}${pin}`, 240);
+  });
+  return fitBoundedLines(`${title} — ${results.length} match(es):`, lines);
+}
+
+export function formatMemoryAddResponse(payload: unknown, sessionName?: string | null): string {
+  const p = (payload && typeof payload === "object" ? payload : {}) as {
+    ok?: boolean;
+    status?: string;
+    category?: string;
+    message?: string;
+  };
+  const icon = p.ok ? "✅" : "❌";
+  const scope = sessionName ? ` (${sessionName})` : "";
+  const msg = String(p.message ?? (p.ok ? "Memory saved." : "Failed to save memory.")).trim();
+  return truncateLine(`${icon} **Memory add**${scope}: ${msg}`, DISCORD_TEXT_LIMIT);
+}
+
+export function formatMemoryForgetResponse(payload: unknown, sessionName?: string | null): string {
+  const p = (payload && typeof payload === "object" ? payload : {}) as {
+    ok?: boolean;
+    ambiguous?: boolean;
+    candidates?: Array<{ id?: string; category?: string; text?: string }>;
+    message?: string;
+  };
+  const icon = p.ok ? "✅" : p.ambiguous ? "⚠️" : "❌";
+  const scope = sessionName ? ` (${sessionName})` : "";
+  const header = `${icon} **Memory forget**${scope}: ${String(p.message ?? (p.ok ? "Removed." : "Not found.")).trim()}`;
+  if (p.ambiguous && Array.isArray(p.candidates) && p.candidates.length > 0) {
+    const lines = p.candidates.map((c) =>
+      truncateLine(`• \`${c.id ?? "?"}\` [${c.category ?? "?"}] ${truncateLine(String(c.text ?? ""), 140)}`, 220),
+    );
+    return fitBoundedLines(header, lines);
+  }
+  return truncateLine(header, DISCORD_TEXT_LIMIT);
+}
+
+export function formatMemoryDreamResponse(payload: unknown, sessionName?: string | null): string {
+  const p = (payload && typeof payload === "object" ? payload : {}) as {
+    ok?: boolean;
+    action?: string;
+    inFlight?: boolean;
+    message?: string;
+    error?: string;
+  };
+  const isStatus = p.action === "status";
+  const icon = isStatus ? "🌙" : p.ok ? "✨" : p.inFlight ? "⏳" : "❌";
+  const scope = sessionName ? ` (${sessionName})` : "";
+  const header = `${icon} **Memory Dream${isStatus ? " Status" : ""}**${scope}`;
+  const body = String(p.message ?? p.error ?? (p.ok ? "Dream completed." : "Dream failed.")).trim();
+  return truncateLine(`${header}\n${body}`, DISCORD_TEXT_LIMIT);
+}
+
+// ── /settings (strictly read-only) autocomplete & formatter ─────────────────
+
+export function filterSettingKeyChoices(query: string, limit = DISCORD_AUTOCOMPLETE_LIMIT): AutocompleteChoice[] {
+  const cap = Math.max(0, Math.min(Math.trunc(limit), DISCORD_AUTOCOMPLETE_LIMIT));
+  if (cap === 0) return [];
+  const needle = query.trim().toLowerCase();
+  const keys = Object.keys(SETTINGS_KEYS);
+  const scored: Array<{ key: string; rank: number }> = [];
+  for (const key of keys) {
+    const lower = key.toLowerCase();
+    const group = (SETTINGS_KEYS[key]?.group || "Other").toLowerCase();
+    let rank = -1;
+    if (!needle) rank = 0;
+    else if (lower.startsWith(needle)) rank = 0;
+    else if (lower.includes(needle)) rank = 1;
+    else if (group.includes(needle)) rank = 2;
+    if (rank >= 0) scored.push({ key, rank });
+  }
+  scored.sort((a, b) => a.rank - b.rank || a.key.localeCompare(b.key));
+  return scored.slice(0, cap).map(({ key }) => {
+    const group = SETTINGS_KEYS[key]?.group || "Other";
+    const lock = TERMINAL_ONLY_SETTING_KEYS.has(key) ? " 🔒" : "";
+    return {
+      name: truncateLine(`${key} (${group})${lock}`, 100),
+      value: key.slice(0, 100),
+    };
+  });
+}
+
+export function filterSettingCategoryChoices(query: string, limit = DISCORD_AUTOCOMPLETE_LIMIT): AutocompleteChoice[] {
+  const cap = Math.max(0, Math.min(Math.trunc(limit), DISCORD_AUTOCOMPLETE_LIMIT));
+  if (cap === 0) return [];
+  const needle = query.trim().toLowerCase();
+  const labels = CATEGORIES.map((c) => c.label);
+  const matches = labels.filter((label) => !needle || label.toLowerCase().includes(needle));
+  return matches.slice(0, cap).map((label) => ({
+    name: truncateLine(label, 100),
+    value: label.slice(0, 100),
+  }));
+}
+
+function formatSettingDisplayValue(value: unknown, maxLen = 80): string {
+  if (value === null || value === undefined) return "*(unset)*";
+  if (typeof value === "boolean" || typeof value === "number") return `\`${String(value)}\``;
+  if (typeof value === "string") {
+    return value === "" ? "`\"\"`" : `\`${truncateLine(value, maxLen)}\``;
+  }
+  try {
+    const serialized = JSON.stringify(value);
+    return `\`${truncateLine(serialized, maxLen)}\``;
+  } catch {
+    return `\`${truncateLine(String(value), maxLen)}\``;
+  }
+}
+
+function sourceBadge(source: SettingBreakdown["source"]): string {
+  switch (source) {
+    case "P":
+      return "[P]";
+    case "G":
+      return "[G]";
+    case "E":
+      return "[E]";
+    default:
+      return "[D]";
+  }
+}
+
+/**
+ * Strictly read-only formatter for Discord `/settings` (optional `key` or `category` filter).
+ * Uses `buildSettingBreakdown` so all secrets are masked and inline credentials are redacted,
+ * and marks `TERMINAL_ONLY_SETTING_KEYS` clearly as terminal-only.
+ */
+export function formatSettingsResponse(
+  cwd: string,
+  opts: { key?: string | null; category?: string | null; sessionName?: string | null } = {},
+): string {
+  const keyQuery = String(opts.key ?? "").trim();
+  const categoryQuery = String(opts.category ?? "").trim();
+  const sessionSuffix = opts.sessionName ? ` — ${opts.sessionName}` : "";
+  const readOnlyFooter = "Read-only · `P`=Project `G`=Global `E`=Env `D`=Default · Edit via `/pi-config-settings` in terminal.";
+
+  const layers = getEffectiveSettingsLayers(cwd, { verifyFresh: true }) as {
+    global: Record<string, unknown>;
+    project: Record<string, unknown>;
+  };
+
+  if (keyQuery) {
+    const exactKey = Object.keys(SETTINGS_KEYS).find((k) => k.toLowerCase() === keyQuery.toLowerCase());
+    if (!exactKey) {
+      const suggestions = filterSettingKeyChoices(keyQuery, 5).map((c) => `\`${c.value}\``);
+      const hint = suggestions.length ? `\nDid you mean: ${suggestions.join(", ")}?` : "";
+      return `**Settings${sessionSuffix}**\nUnknown setting key \`${truncateLine(keyQuery, 60)}\`.${hint}`;
+    }
+    const entry = buildSettingBreakdown(cwd, exactKey, layers);
+    if (!entry) {
+      return `**Settings${sessionSuffix}**\nSetting \`${exactKey}\` is unavailable.`;
+    }
+    const flags: string[] = [];
+    if (entry.terminal_only || TERMINAL_ONLY_SETTING_KEYS.has(exactKey)) flags.push("🔒 terminal-only");
+    if (entry.global_only) flags.push("🌐 global-only");
+    const flagText = flags.length ? ` (${flags.join(" · ")})` : "";
+    const lines = [
+      `**Setting \`${entry.key}\`${sessionSuffix}**${flagText}`,
+      `Category: **${entry.category}** · Type: \`${entry.type}\``,
+      `Effective: ${formatSettingDisplayValue(entry.effective, 140)} **${sourceBadge(entry.source)}**`,
+      `Scopes: project=${formatSettingDisplayValue(entry.scopes.project, 60)} · env=${formatSettingDisplayValue(entry.scopes.env, 60)} · global=${formatSettingDisplayValue(entry.scopes.global, 60)} · default=${formatSettingDisplayValue(entry.scopes.default, 60)}`,
+      ...(entry.env_var ? [`Env var: \`${entry.env_var}\``] : []),
+      truncateLine(entry.description, 220),
+      readOnlyFooter,
+    ];
+    return lines.join("\n").slice(0, DISCORD_TEXT_LIMIT);
+  }
+
+  if (categoryQuery) {
+    const matchedCat = CATEGORIES.find((c) => c.label.toLowerCase() === categoryQuery.toLowerCase())
+      ?? CATEGORIES.find((c) => c.label.toLowerCase().includes(categoryQuery.toLowerCase()));
+    if (!matchedCat) {
+      const names = CATEGORIES.map((c) => `\`${c.label}\``).join(", ");
+      return truncateLine(
+        `**Settings${sessionSuffix}**\nUnknown category \`${truncateLine(categoryQuery, 60)}\`.\nAvailable categories: ${names}`,
+        DISCORD_TEXT_LIMIT,
+      );
+    }
+    const lines = matchedCat.keys
+      .map((k) => buildSettingBreakdown(cwd, k, layers))
+      .filter((b): b is SettingBreakdown => b !== null)
+      .map((b) => {
+        const lock = b.terminal_only || TERMINAL_ONLY_SETTING_KEYS.has(b.key) ? " 🔒" : "";
+        return truncateLine(
+          `• **${sourceBadge(b.source)}** \`${b.key}\`${lock} = ${formatSettingDisplayValue(b.effective, 70)}`,
+          220,
+        );
+      });
+    return fitBoundedLines(
+      `**Settings — ${matchedCat.label}${sessionSuffix}** (${lines.length} keys):`,
+      lines,
+      readOnlyFooter,
+    );
+  }
+
+  // Default summary: show all non-default overrides (P/G/E) + category overview
+  const allBreakdowns = Object.keys(SETTINGS_KEYS)
+    .map((k) => buildSettingBreakdown(cwd, k, layers))
+    .filter((b): b is SettingBreakdown => b !== null);
+  const overrides = allBreakdowns.filter((b) => b.source !== "D");
+  const lines: string[] = [];
+  if (overrides.length === 0) {
+    lines.push("All settings are currently using defaults (`[D]`).");
+  } else {
+    lines.push(`**Active overrides (${overrides.length}/${allBreakdowns.length}):**`);
+    for (const b of overrides) {
+      const lock = b.terminal_only || TERMINAL_ONLY_SETTING_KEYS.has(b.key) ? " 🔒" : "";
+      lines.push(
+        truncateLine(
+          `• **${sourceBadge(b.source)}** \`${b.key}\`${lock} = ${formatSettingDisplayValue(b.effective, 70)}`,
+          220,
+        ),
+      );
+    }
+  }
+  const catSummary = CATEGORIES.map((c) => `\`${c.label}\` (${c.keys.length})`).join(", ");
+  lines.push(`**Categories:** ${catSummary}`);
+  return fitBoundedLines(
+    `**Settings${sessionSuffix}** (read-only · ${allBreakdowns.length} total):`,
+    lines,
+    `${readOnlyFooter}\nFilter with \`/settings key:<name>\` or \`/settings category:<group>\`.`,
+  );
 }
 
 export interface CommandComparison {

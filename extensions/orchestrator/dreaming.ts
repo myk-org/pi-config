@@ -507,13 +507,45 @@ export function registerDreaming(
     if (unsubPidashDream) return;
     try {
       const unsub = pi.events.on("pidash:memory-dream-request", (data: unknown) => {
-        const payload = (typeof data === "object" && data !== null ? data : {}) as { cwd?: unknown; requestId?: unknown };
+        const payload = (typeof data === "object" && data !== null ? data : {}) as {
+          cwd?: unknown;
+          requestId?: unknown;
+          action?: unknown;
+        };
         const requestId = typeof payload.requestId === "string" ? payload.requestId : undefined;
         const cwd = typeof payload.cwd === "string" && payload.cwd ? payload.cwd : (lastCwd || process.cwd());
+        const action = payload.action === "status" ? "status" : "run";
+        if (action === "status") {
+          const autoEnabled = isAutoDreamEnabled(cwd);
+          const intervalHours = getEffectiveIntervalHours(cwd);
+          const lastLint = loadLastLintSummary(cwd);
+          const lintLine = lastLint
+            ? `Last memory lint: ${formatLintSummary(lastLint)} (${lastLint.lastRunAt})`
+            : "Last memory lint: not yet run";
+          const message = [
+            `Auto-dreaming: ${autoEnabled ? "enabled" : "disabled"} (interval: ${intervalHours}h + session end)`,
+            `Dream in flight: ${dreamInFlight ? `yes (${currentDreamId || "starting"})` : "no"}`,
+            lintLine,
+          ].join("\n");
+          log.debug("pidash_memory_dream_status", { enabled: autoEnabled, inFlight: dreamInFlight, intervalHours });
+          pi.events.emit("pidash:memory-dream-result", {
+            requestId,
+            action: "status",
+            ok: true,
+            enabled: autoEnabled,
+            inFlight: dreamInFlight,
+            id: currentDreamId || null,
+            intervalHours,
+            lastLint,
+            message,
+          });
+          return;
+        }
         if (dreamInFlight) {
           log.info("pidash_memory_dream_already_running", { currentDreamId });
           pi.events.emit("pidash:memory-dream-result", {
             requestId,
+            action: "run",
             ok: false,
             inFlight: true,
             id: currentDreamId || null,
@@ -527,6 +559,7 @@ export function registerDreaming(
           log.info("pidash_memory_dream_started", { id: res.id });
           pi.events.emit("pidash:memory-dream-result", {
             requestId,
+            action: "run",
             ok: true,
             id: res.id,
             message: `Started background memory consolidation (job ${res.id}).`,
@@ -535,6 +568,7 @@ export function registerDreaming(
           log.warn("pidash_memory_dream_failed", { error: res.error });
           pi.events.emit("pidash:memory-dream-result", {
             requestId,
+            action: "run",
             ok: false,
             error: res.error,
             message: `Failed to start memory dreaming: ${res.error || "unknown error"}.`,

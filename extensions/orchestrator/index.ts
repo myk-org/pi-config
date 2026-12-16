@@ -49,9 +49,12 @@ import { closeStateDbs } from "./state-db.js";
 import { registerSettingsTui } from "./settings-tui.js";
 import { registerSettingsTools } from "./settings-tools.js";
 import { buildSituationReport } from "./situation-report.js";
-import { listTopics } from "./memory-tree.js";
+import { listTopics, readAllTopicEntries } from "./memory-tree.js";
 import { loadLastLintSummary } from "./memory-lint.js";
 import { summarizeMemoryProvenance } from "./memory-provenance.js";
+import { entryHash, loadScores, VALID_CATEGORIES, type MemoryCategory } from "./memory-scoring.js";
+import { vectorSearch } from "./memory-embeddings.js";
+import { addMemoryEntry, removeMemoryEntry } from "./memory-store.js";
 import { registerMarkdownTransformer } from "./markdown-transformer.js";
 import { registerTrail } from "./trail.js";
 import { registerReviewLearning } from "./review-learning.js";
@@ -145,8 +148,9 @@ export default function (pi: ExtensionAPI) {
   // browser may be watching a session in a different project than this
   // process's cwd).
   pi.events.on("pidash:memory-status-request", (data: unknown) => {
+    const payload = (typeof data === "object" && data !== null ? data : {}) as { cwd?: unknown; requestId?: unknown };
+    const requestId = typeof payload.requestId === "string" ? payload.requestId : undefined;
     try {
-      const payload = (typeof data === "object" && data !== null ? data : {}) as { cwd?: unknown };
       const cwd = typeof payload.cwd === "string" && payload.cwd ? payload.cwd : process.cwd();
       const report = buildSituationReport(cwd);
       const topics = listTopics(cwd).map((t) => ({
@@ -159,6 +163,7 @@ export default function (pi: ExtensionAPI) {
       const lint = loadLastLintSummary(cwd);
       const provenance = summarizeMemoryProvenance(cwd);
       pi.events.emit("pidash:memory-status", {
+        ...(requestId ? { requestId } : {}),
         topics,
         usagePct: usageMatch ? Number(usageMatch[1]) : null,
         report,
@@ -168,7 +173,249 @@ export default function (pi: ExtensionAPI) {
       log.info("pidash_memory_status_sent", { topics: topics.length });
     } catch (e: any) {
       log.warn("pidash_memory_status_failed", { error: e?.message });
-      pi.events.emit("pidash:memory-status", { topics: [], usagePct: null, report: "", error: e?.message });
+      pi.events.emit("pidash:memory-status", {
+        ...(requestId ? { requestId } : {}),
+        topics: [],
+        usagePct: null,
+        report: "",
+        error: e?.message,
+      });
+    }
+  });
+
+  pi.events.on("pidash:memory-search-request", async (data: unknown) => {
+    const payload = (typeof data === "object" && data !== null ? data : {}) as {
+      cwd?: unknown;
+      query?: unknown;
+      category?: unknown;
+      requestId?: unknown;
+    };
+    const requestId = typeof payload.requestId === "string" ? payload.requestId : undefined;
+    const query = typeof payload.query === "string" ? payload.query.trim() : "";
+    const category = typeof payload.category === "string" && payload.category.trim() ? payload.category.trim() : undefined;
+    const cwd = typeof payload.cwd === "string" && payload.cwd ? payload.cwd : process.cwd();
+    if (!query) {
+      pi.events.emit("pidash:memory-search-result", {
+        ...(requestId ? { requestId } : {}),
+        ok: false,
+        query: "",
+        results: [],
+        error: "Search query is required.",
+      });
+      return;
+    }
+    if (category && !VALID_CATEGORIES.includes(category as MemoryCategory)) {
+      pi.events.emit("pidash:memory-search-result", {
+        ...(requestId ? { requestId } : {}),
+        ok: false,
+        query,
+        results: [],
+        error: `Invalid category "${category}". Valid: ${VALID_CATEGORIES.join(", ")}.`,
+      });
+      return;
+    }
+    try {
+      const topicEntries = readAllTopicEntries(cwd);
+      const scores = loadScores(cwd);
+      const queryLower = query.toLowerCase();
+      const filtered = topicEntries.filter((e) => !category || e.category === category);
+      const keywordMatches = filtered.filter(
+        (e) => e.text.toLowerCase().includes(queryLower) || e.category.includes(queryLower),
+      );
+      let vectorMatches: Array<{ text: string; category: string; pinned: boolean; similarity?: number }> = [];
+      try {
+        vectorMatches = await vectorSearch(
+          cwd,
+          query,
+          filtered.map((e) => ({ text: e.text, category: e.category, pinned: e.pinned, fullLine: `- [${e.category}] ${e.text}` })),
+        );
+      } catch (vecErr: any) {
+        log.debug("pidash_memory_search_vector_skipped", { error: vecErr?.message || String(vecErr) });
+      }
+      const seen = new Set<string>();
+      const merged: Array<{ text: string; category: string; pinned: boolean; similarity?: number }> = [];
+      for (const hit of [...vectorMatches, ...keywordMatches]) {
+        const key = `${hit.category}:${hit.text}`;
+        if (seen.has(key)) continue;
+        seen.add(key);
+        merged.push(hit);
+      }
+      const results = merged
+        .map((entry) => {
+          const hash = entryHash(`- [${entry.category}] ${entry.text}`);
+          const scored = scores.entries[hash];
+          return {
+            id: scored?.id || hash.slice(0, 8),
+            category: entry.category,
+            text: entry.text,
+            pinned: entry.pinned,
+            score: scored?.score ?? 0,
+            evidenceCount: scored?.evidenceCount ?? 0,
+            ...(entry.similarity !== undefined ? { similarity: entry.similarity } : {}),
+          };
+        })
+        .sort((a, b) => {
+          if (a.pinned && !b.pinned) return -1;
+          if (!a.pinned && b.pinned) return 1;
+          return ((b.similarity ?? 0) * 100 + b.score) - ((a.similarity ?? 0) * 100 + a.score);
+        })
+        .slice(0, 20);
+      log.info("pidash_memory_search_sent", { query: query.slice(0, 40), count: results.length });
+      pi.events.emit("pidash:memory-search-result", {
+        ...(requestId ? { requestId } : {}),
+        ok: true,
+        query,
+        results,
+      });
+    } catch (e: any) {
+      log.warn("pidash_memory_search_failed", { error: e?.message });
+      pi.events.emit("pidash:memory-search-result", {
+        ...(requestId ? { requestId } : {}),
+        ok: false,
+        query,
+        results: [],
+        error: e?.message || "Memory search failed.",
+      });
+    }
+  });
+
+  pi.events.on("pidash:memory-add-request", async (data: unknown) => {
+    const payload = (typeof data === "object" && data !== null ? data : {}) as {
+      cwd?: unknown;
+      text?: unknown;
+      category?: unknown;
+      requestId?: unknown;
+    };
+    const requestId = typeof payload.requestId === "string" ? payload.requestId : undefined;
+    const text = typeof payload.text === "string" ? payload.text.trim() : "";
+    const category = typeof payload.category === "string" && payload.category.trim() ? payload.category.trim() : "lesson";
+    const cwd = typeof payload.cwd === "string" && payload.cwd ? payload.cwd : process.cwd();
+    if (!text) {
+      pi.events.emit("pidash:memory-add-result", {
+        ...(requestId ? { requestId } : {}),
+        ok: false,
+        status: "rejected",
+        category,
+        text: "",
+        message: "Memory text is required.",
+      });
+      return;
+    }
+    try {
+      const res = await addMemoryEntry(cwd, { category, text });
+      const ok = res.status === "added" || res.status === "reinforced";
+      log.info("pidash_memory_add_result", { status: res.status, category });
+      pi.events.emit("pidash:memory-add-result", {
+        ...(requestId ? { requestId } : {}),
+        ok,
+        status: res.status,
+        category,
+        text: res.errorCode === "secret_rejected" ? "" : text,
+        message: res.message,
+      });
+    } catch (e: any) {
+      log.warn("pidash_memory_add_failed", { error: e?.message });
+      pi.events.emit("pidash:memory-add-result", {
+        ...(requestId ? { requestId } : {}),
+        ok: false,
+        status: "rejected",
+        category,
+        text: "",
+        message: e?.message || "Failed to add memory entry.",
+      });
+    }
+  });
+
+  pi.events.on("pidash:memory-forget-request", (data: unknown) => {
+    const payload = (typeof data === "object" && data !== null ? data : {}) as {
+      cwd?: unknown;
+      query?: unknown;
+      category?: unknown;
+      requestId?: unknown;
+    };
+    const requestId = typeof payload.requestId === "string" ? payload.requestId : undefined;
+    const query = typeof payload.query === "string" ? payload.query.trim() : "";
+    const category = typeof payload.category === "string" && payload.category.trim() ? payload.category.trim() : undefined;
+    const cwd = typeof payload.cwd === "string" && payload.cwd ? payload.cwd : process.cwd();
+    if (!query) {
+      pi.events.emit("pidash:memory-forget-result", {
+        ...(requestId ? { requestId } : {}),
+        ok: false,
+        message: "Query or entry ID is required to forget a memory.",
+      });
+      return;
+    }
+    if (category && !VALID_CATEGORIES.includes(category as MemoryCategory)) {
+      pi.events.emit("pidash:memory-forget-result", {
+        ...(requestId ? { requestId } : {}),
+        ok: false,
+        message: `Invalid category "${category}". Valid: ${VALID_CATEGORIES.join(", ")}.`,
+      });
+      return;
+    }
+    try {
+      const entries = readAllTopicEntries(cwd).filter((e) => !category || e.category === category);
+      const scores = loadScores(cwd);
+      const needle = query.toLowerCase();
+      const annotated = entries.map((e) => {
+        const hash = entryHash(`- [${e.category}] ${e.text}`);
+        const scored = scores.entries[hash];
+        return { ...e, hash, id: scored?.id || hash.slice(0, 8) };
+      });
+      // 1. Exact ID or hash match
+      const idMatches = annotated.filter(
+        (e) =>
+          e.id.toLowerCase() === needle ||
+          e.hash.toLowerCase() === needle ||
+          (needle.length >= 6 && e.hash.toLowerCase().startsWith(needle)),
+      );
+      // 2. Exact text match
+      const exactMatches = idMatches.length > 0
+        ? idMatches
+        : annotated.filter((e) => e.text.toLowerCase() === needle);
+      // 3. Substring match
+      const matches = exactMatches.length > 0
+        ? exactMatches
+        : annotated.filter((e) => e.text.toLowerCase().includes(needle));
+      if (matches.length === 0) {
+        pi.events.emit("pidash:memory-forget-result", {
+          ...(requestId ? { requestId } : {}),
+          ok: false,
+          message: `No memory entry matched "${query}".`,
+        });
+        return;
+      }
+      if (matches.length > 1) {
+        pi.events.emit("pidash:memory-forget-result", {
+          ...(requestId ? { requestId } : {}),
+          ok: false,
+          ambiguous: true,
+          candidates: matches.slice(0, 5).map((m) => ({ id: m.id, category: m.category, text: m.text })),
+          message: `Multiple memories (${matches.length}) matched "${query}". Refine your query or pass an entry ID.`,
+        });
+        return;
+      }
+      const target = matches[0];
+      const removed = removeMemoryEntry(cwd, target.category, target.text, { recordTombstone: true });
+      const ok = removed.status === "removed";
+      log.info("pidash_memory_forget_result", { ok, status: removed.status, category: target.category });
+      pi.events.emit("pidash:memory-forget-result", {
+        ...(requestId ? { requestId } : {}),
+        ok,
+        category: target.category,
+        text: target.text,
+        id: removed.status === "removed" ? (removed.id ?? target.id) : target.id,
+        message: ok
+          ? `Removed [${target.category}] ${target.text}`
+          : `Could not remove memory entry (${removed.status}).`,
+      });
+    } catch (e: any) {
+      log.warn("pidash_memory_forget_failed", { error: e?.message });
+      pi.events.emit("pidash:memory-forget-result", {
+        ...(requestId ? { requestId } : {}),
+        ok: false,
+        message: e?.message || "Failed to forget memory entry.",
+      });
     }
   });
 

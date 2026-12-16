@@ -309,9 +309,66 @@ describe("coms-wrapper PiDash bridge (#1481)", () => {
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  it("emits error pidash:coms-revive-result when peer name is missing (#1843)", async () => {
+    const dir = makeTempDir("coms-bridge-revive-empty-");
+    const fake = createFakePi();
+    try {
+      registerComs(fake.pi, { comsDir: dir, allowSubagentChild: true, registerSignalHandlers: false });
+      fake.fireEvent("pidash:coms-revive", { requestId: "revive-empty", name: "" });
+      await new Promise((r) => setImmediate(r));
+
+      const evt = [...fake.emitted].reverse().find((e) => e.channel === "pidash:coms-revive-result");
+      assert.ok(evt);
+      assert.equal(evt!.data.requestId, "revive-empty");
+      assert.equal(evt!.data.ok, false);
+      assert.match(String(evt!.data.message ?? ""), /Peer name required/);
+    } finally {
+      await fake.shutdown();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("refuses pidash:coms-revive when target peer is already running (#1843)", async () => {
+    const dir = makeTempDir("coms-bridge-revive-live-");
+    const fake = createFakePi();
+    try {
+      const ownProj = process.cwd().replace(/^[\\/]+/, "").replace(/[\\/]+/g, "__");
+      seedLivePeer(dir, ownProj, "running-peer", process.pid);
+
+      registerComs(fake.pi, { comsDir: dir, allowSubagentChild: true, registerSignalHandlers: false });
+      fake.fireEvent("pidash:coms-revive", { requestId: "revive-live", name: "running-peer", project: ownProj });
+      await new Promise((r) => setImmediate(r));
+
+      const evt = [...fake.emitted].reverse().find((e) => e.channel === "pidash:coms-revive-result");
+      assert.ok(evt);
+      assert.equal(evt!.data.requestId, "revive-live");
+      assert.equal(evt!.data.ok, false);
+      assert.match(String(evt!.data.message ?? ""), /already running/);
+    } finally {
+      await fake.shutdown();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });
 
 describe("coms-p2p PiDash queue bridge (#1481)", () => {
+  it("echoes requestId with outbound array on pidash:coms-queue-request (#1843)", async () => {
+    const dir = makeTempDir("coms-queue-reqid-");
+    const fake = createFakePi();
+    try {
+      registerComs(fake.pi, { comsDir: dir, allowSubagentChild: true, registerSignalHandlers: false });
+      fake.fireEvent("pidash:coms-queue-request", { requestId: "q-req-42" });
+
+      const evt = [...fake.emitted].reverse().find((e) => e.channel === "pidash:coms-queue");
+      assert.ok(evt);
+      assert.equal(evt!.data.requestId, "q-req-42");
+      assert.deepEqual(evt!.data.outbound, []);
+    } finally {
+      await fake.shutdown();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
   it("emits pidash:coms-queue with items and active on pidash:coms-queue-request", async () => {
     const dir = makeTempDir("coms-queue-req-");
     const fake = createFakePi();
@@ -425,7 +482,7 @@ describe("coms-p2p PiDash queue bridge (#1481)", () => {
 
       const queueEvt = [...peer.fake.emitted].reverse().find((e) => e.channel === "pidash:coms-queue");
       assert.ok(queueEvt, "pidash:coms-queue emitted on stop");
-      assert.deepEqual(queueEvt!.data, { items: [], active: false });
+      assert.deepEqual(queueEvt!.data, { items: [], outbound: [], active: false });
     } finally {
       sender?.close();
       if (peer) await peer.runtime.stop();
@@ -549,6 +606,32 @@ describe("dreaming PiDash bridge (#1481)", () => {
       assert.equal(spawned, 2, "stale onComplete from dream-job-1 does not clear dream-job-2 guard");
       assert.equal(fourthEvt?.data.inFlight, true);
       assert.equal(fourthEvt?.data.id, "dream-job-2");
+    } finally {
+      await fake.shutdown();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("returns dream status without spawning a worker when action is status (#1843)", async () => {
+    const dir = makeTempDir("dream-bridge-status-");
+    const fake = createFakePi();
+    let spawned = 0;
+    try {
+      withSubagentChildEnv(undefined, () => {
+        registerDreaming(fake.pi, () => {
+          spawned++;
+          return { started: true, id: "should-not-spawn" };
+        });
+      });
+      fake.fireEvent("pidash:memory-dream-request", { cwd: dir, requestId: "dream-status-1", action: "status" });
+
+      const evt = [...fake.emitted].reverse().find((e) => e.channel === "pidash:memory-dream-result");
+      assert.ok(evt);
+      assert.equal(spawned, 0);
+      assert.equal(evt!.data.requestId, "dream-status-1");
+      assert.equal(evt!.data.action, "status");
+      assert.equal(evt!.data.ok, true);
+      assert.match(String(evt!.data.message ?? ""), /Auto-dreaming:/);
     } finally {
       await fake.shutdown();
       rmSync(dir, { recursive: true, force: true });

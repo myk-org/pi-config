@@ -1960,4 +1960,391 @@ describe("discord messageCreate routing (dedicated server mode)", () => {
       else process.env.PI_AFK_FILE = prevAfkFile;
     }
   });
+
+  describe("Interactive /mcp, /coms, /memory and read-only /settings (#1843)", () => {
+  function guildSessionBot(cwd?: string) {
+    return startBot({
+      live: ["s1"],
+      watchedSessionId: "s1",
+      threads: {},
+      cwd,
+      guildChannels: {
+        s1: { channelId: GUILD_CHAN, channelName: "s1", guildId: GUILD_ID, status: "active", updatedAt: Date.now() },
+      },
+      guildAskChannel: { channelId: ASK_CHAN, channelName: "ask-user", guildId: GUILD_ID, updatedAt: Date.now() },
+      guildPrChannel: { channelId: "chan-pr", channelName: "pr-ready", guildId: GUILD_ID, updatedAt: Date.now() },
+    });
+  }
+
+  function makeSlash(name: string, opts: Record<string, string | null> = {}, channelId = GUILD_CHAN) {
+    const replies: string[] = [];
+    const edits: Array<{ content: string; components?: any[] }> = [];
+    const interaction: any = {
+      isChatInputCommand: () => true,
+      isAutocomplete: () => false,
+      isButton: () => false,
+      isStringSelectMenu: () => false,
+      isModalSubmit: () => false,
+      isRepliable: () => true,
+      commandName: name,
+      guildId: GUILD_ID,
+      channelId,
+      user: { id: USER, username: "tester" },
+      options: { getString: (k: string) => opts[k] ?? null },
+      reply: async (p: any) => { replies.push(typeof p === "string" ? p : String(p?.content ?? "")); },
+      deferReply: async () => {},
+      editReply: async (p: any) => {
+        edits.push({
+          content: typeof p === "string" ? p : String(p?.content ?? ""),
+          components: Array.isArray(p?.components) ? p.components : [],
+        });
+      },
+    };
+    return { interaction, replies, edits };
+  }
+
+  it("forwards /mcp reconnect to watched session with requestId correlation", async () => {
+    const bot = guildSessionBot();
+    const origSend = bot.clients.get("s1").ws.send;
+    bot.clients.get("s1").ws.send = (raw: string) => {
+      origSend(raw);
+      const parsed = JSON.parse(raw);
+      if (parsed.command === "mcp-reconnect") {
+        setImmediate(() => {
+          for (const hook of bot.hooks) {
+            hook("s1", {
+              type: "mcp-op-result",
+              requestId: parsed.requestId,
+              op: "reconnect",
+              server: parsed.server,
+              ok: true,
+              output: `Reconnected to MCP server "${parsed.server}".`,
+            });
+          }
+        });
+      }
+    };
+
+    const { interaction, edits } = makeSlash("mcp", { action: "reconnect", server: "jira" });
+    await bot.interaction(interaction);
+    assert.equal(edits.length, 1);
+    assert.match(edits[0]!.content, /MCP reconnect succeeded/);
+    assert.match(edits[0]!.content, /jira/);
+    assert.equal(bot.sends.some((s: any) => s.command === "mcp-reconnect" && s.server === "jira"), true);
+  });
+
+  it("attaches Reconnect buttons on /mcp list reply", async () => {
+    const bot = guildSessionBot();
+    const origSend = bot.clients.get("s1").ws.send;
+    bot.clients.get("s1").ws.send = (raw: string) => {
+      origSend(raw);
+      const parsed = JSON.parse(raw);
+      if (parsed.command === "mcp-list") {
+        setImmediate(() => {
+          for (const hook of bot.hooks) {
+            hook("s1", {
+              type: "mcp-list",
+              requestId: parsed.requestId,
+              servers: [{ name: "jira", status: "failed", error: "connection reset" }],
+            });
+          }
+        });
+      }
+    };
+
+    const { interaction, edits } = makeSlash("mcp", {});
+    await bot.interaction(interaction);
+    assert.equal(edits.length, 1);
+    assert.match(edits[0]!.content, /jira/);
+    assert.equal(edits[0]!.components?.length, 1);
+  });
+
+  it("handles mcp-reconnect button clicks by forwarding live mcp-reconnect", async () => {
+    const bot = guildSessionBot();
+    const origSend = bot.clients.get("s1").ws.send;
+    bot.clients.get("s1").ws.send = (raw: string) => {
+      origSend(raw);
+      const parsed = JSON.parse(raw);
+      if (parsed.command === "mcp-reconnect") {
+        setImmediate(() => {
+          for (const hook of bot.hooks) {
+            hook("s1", {
+              type: "mcp-op-result",
+              requestId: parsed.requestId,
+              op: "reconnect",
+              server: parsed.server,
+              ok: true,
+              output: "Reconnected all.",
+            });
+          }
+        });
+      }
+    };
+
+    const edits: string[] = [];
+    await bot.interaction({
+      isButton: () => true,
+      isStringSelectMenu: () => false,
+      isChatInputCommand: () => false,
+      isAutocomplete: () => false,
+      isModalSubmit: () => false,
+      isRepliable: () => true,
+      customId: "mcp-reconnect:s1:all",
+      guildId: GUILD_ID,
+      channelId: GUILD_CHAN,
+      user: { id: USER, username: "tester" },
+      deferReply: async () => {},
+      editReply: async (p: any) => { edits.push(String(p?.content ?? "")); },
+      reply: async () => {},
+    });
+    assert.equal(edits.length, 1);
+    assert.match(edits[0]!, /Reconnected all/);
+  });
+
+  it("requires server argument for /mcp login", async () => {
+    const bot = guildSessionBot();
+    const { interaction, replies } = makeSlash("mcp", { action: "login" });
+    await bot.interaction(interaction);
+    assert.match(replies[0] ?? "", /specify a server name/);
+    assert.deepEqual(bot.sends, []);
+  });
+
+  it("inspects queued items via /coms queue", async () => {
+    const bot = guildSessionBot();
+    const origSend = bot.clients.get("s1").ws.send;
+    bot.clients.get("s1").ws.send = (raw: string) => {
+      origSend(raw);
+      const parsed = JSON.parse(raw);
+      if (parsed.command === "coms-queue") {
+        setImmediate(() => {
+          for (const hook of bot.hooks) {
+            hook("s1", {
+              type: "coms-queue",
+              requestId: parsed.requestId,
+              active: true,
+              items: [{ msg_id: "in-42", sender_name: "peer-a", status: "pending", prompt: "ping" }],
+              outbound: [{ msg_id: "out-9", target_name: "peer-b", status: "pending" }],
+            });
+          }
+        });
+      }
+    };
+
+    const { interaction, edits } = makeSlash("coms", { action: "queue" });
+    await bot.interaction(interaction);
+    assert.equal(edits.length, 1);
+    assert.match(edits[0]!.content, /peer-a/);
+    assert.match(edits[0]!.content, /peer-b/);
+  });
+
+  it("forwards /coms send to the watched session", async () => {
+    const bot = guildSessionBot();
+    const origSend = bot.clients.get("s1").ws.send;
+    bot.clients.get("s1").ws.send = (raw: string) => {
+      origSend(raw);
+      const parsed = JSON.parse(raw);
+      if (parsed.command === "coms-send") {
+        setImmediate(() => {
+          for (const hook of bot.hooks) {
+            hook("s1", { type: "coms-send-result", requestId: parsed.requestId, ok: true, target: parsed.target, msg_id: "m-1" });
+          }
+        });
+      }
+    };
+
+    const sendCall = makeSlash("coms", { action: "send", peer: "worker-1", message: "status?" });
+    await bot.interaction(sendCall.interaction);
+    assert.match(sendCall.edits[0]?.content ?? "", /Sent message to \*\*worker-1\*\*/);
+  });
+
+  it("forwards /coms kill to the watched session", async () => {
+    const bot = guildSessionBot();
+    const origSend = bot.clients.get("s1").ws.send;
+    bot.clients.get("s1").ws.send = (raw: string) => {
+      origSend(raw);
+      const parsed = JSON.parse(raw);
+      if (parsed.command === "coms-kill") {
+        setImmediate(() => {
+          for (const hook of bot.hooks) {
+            hook("s1", { type: "coms-kill-result", requestId: parsed.requestId, ok: true, message: `Stopped ${parsed.name}` });
+          }
+        });
+      }
+    };
+
+    const killCall = makeSlash("coms", { action: "kill", peer: "worker-1" });
+    await bot.interaction(killCall.interaction);
+    assert.match(killCall.edits[0]?.content ?? "", /Stopped worker-1/);
+  });
+
+  it("forwards /coms revive to the watched session", async () => {
+    const bot = guildSessionBot();
+    const origSend = bot.clients.get("s1").ws.send;
+    bot.clients.get("s1").ws.send = (raw: string) => {
+      origSend(raw);
+      const parsed = JSON.parse(raw);
+      if (parsed.command === "coms-revive") {
+        setImmediate(() => {
+          for (const hook of bot.hooks) {
+            hook("s1", { type: "coms-revive-result", requestId: parsed.requestId, ok: true, message: `Reviving ${parsed.name}` });
+          }
+        });
+      }
+    };
+
+    const reviveCall = makeSlash("coms", { action: "revive", peer: "worker-1" });
+    await bot.interaction(reviveCall.interaction);
+    assert.match(reviveCall.edits[0]?.content ?? "", /Reviving worker-1/);
+  });
+
+  it("forwards /memory search to the watched session", async () => {
+    const bot = guildSessionBot();
+    const origSend = bot.clients.get("s1").ws.send;
+    bot.clients.get("s1").ws.send = (raw: string) => {
+      origSend(raw);
+      const parsed = JSON.parse(raw);
+      if (parsed.command === "memory-search") {
+        setImmediate(() => {
+          for (const hook of bot.hooks) {
+            hook("s1", { type: "memory-search-result", requestId: parsed.requestId, ok: true, query: parsed.query, results: [{ id: "h1", category: "lesson", text: "Use signoff" }] });
+          }
+        });
+      }
+    };
+
+    const searchCall = makeSlash("memory", { action: "search", query: "signoff" });
+    await bot.interaction(searchCall.interaction);
+    assert.match(searchCall.edits[0]?.content ?? "", /Use signoff/);
+  });
+
+  it("forwards /memory add to the watched session", async () => {
+    const bot = guildSessionBot();
+    const origSend = bot.clients.get("s1").ws.send;
+    bot.clients.get("s1").ws.send = (raw: string) => {
+      origSend(raw);
+      const parsed = JSON.parse(raw);
+      if (parsed.command === "memory-add") {
+        setImmediate(() => {
+          for (const hook of bot.hooks) {
+            hook("s1", { type: "memory-add-result", requestId: parsed.requestId, ok: true, status: "added", message: "Added lesson" });
+          }
+        });
+      }
+    };
+
+    const addCall = makeSlash("memory", { action: "add", text: "Prefer pure helpers", category: "pattern" });
+    await bot.interaction(addCall.interaction);
+    assert.match(addCall.edits[0]?.content ?? "", /Added lesson/);
+  });
+
+  it("forwards /memory forget to the watched session", async () => {
+    const bot = guildSessionBot();
+    const origSend = bot.clients.get("s1").ws.send;
+    bot.clients.get("s1").ws.send = (raw: string) => {
+      origSend(raw);
+      const parsed = JSON.parse(raw);
+      if (parsed.command === "memory-forget") {
+        setImmediate(() => {
+          for (const hook of bot.hooks) {
+            hook("s1", { type: "memory-forget-result", requestId: parsed.requestId, ok: true, message: "Removed [lesson] Use signoff" });
+          }
+        });
+      }
+    };
+
+    const forgetCall = makeSlash("memory", { action: "forget", query: "h1" });
+    await bot.interaction(forgetCall.interaction);
+    assert.match(forgetCall.edits[0]?.content ?? "", /Removed \[lesson\]/);
+  });
+
+  it("forwards /memory dream status to the watched session", async () => {
+    const bot = guildSessionBot();
+    const origSend = bot.clients.get("s1").ws.send;
+    bot.clients.get("s1").ws.send = (raw: string) => {
+      origSend(raw);
+      const parsed = JSON.parse(raw);
+      if (parsed.command === "memory-dream") {
+        setImmediate(() => {
+          for (const hook of bot.hooks) {
+            hook("s1", { type: "memory-dream-result", requestId: parsed.requestId, ok: true, action: parsed.action, message: "Auto-dreaming: enabled" });
+          }
+        });
+      }
+    };
+
+    const dreamCall = makeSlash("memory", { action: "dream", dream_action: "status" });
+    await bot.interaction(dreamCall.interaction);
+    assert.match(dreamCall.edits[0]?.content ?? "", /Auto-dreaming: enabled/);
+  });
+
+  it("renders read-only /settings without dispatching mutations", async () => {
+    const repoDir = fs.mkdtempSync(path.join(tmp, "settings-repo-"));
+    const piDir = path.join(repoDir, ".pi");
+    fs.mkdirSync(piDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(piDir, "pi-config-settings.json"),
+      JSON.stringify({ dco: false, outside_cwd_access: "deny" }),
+      "utf8",
+    );
+
+    const bot = guildSessionBot(repoDir);
+    const { interaction, replies } = makeSlash("settings", { key: "outside_cwd_access" });
+    await bot.interaction(interaction);
+    assert.equal(replies.length, 1);
+    assert.match(replies[0]!, /outside_cwd_access/);
+    assert.match(replies[0]!, /terminal-only/);
+    assert.match(replies[0]!, /Read-only/);
+    assert.deepEqual(bot.sends, [], "read-only /settings must never dispatch a settings-set command");
+  });
+
+  it("guards /settings in #ask-user with an ephemeral redirect", async () => {
+    const bot = guildSessionBot();
+    const { interaction, replies } = makeSlash("settings", {}, ASK_CHAN);
+    await bot.interaction(interaction);
+    assert.match(replies[0] ?? "", /#ask-user/);
+  });
+
+  it("guards /settings in #pr-ready with an ephemeral redirect", async () => {
+    const bot = guildSessionBot();
+    const { interaction, replies } = makeSlash("settings", {}, "chan-pr");
+    await bot.interaction(interaction);
+    assert.match(replies[0] ?? "", /#pr-ready/);
+  });
+
+  it("returns empty autocomplete choices for /settings inside #ask-user", async () => {
+    const bot = guildSessionBot();
+    const responded: any[] = [];
+    await bot.interaction({
+      isAutocomplete: () => true,
+      isChatInputCommand: () => false,
+      isButton: () => false,
+      isStringSelectMenu: () => false,
+      commandName: "settings",
+      guildId: GUILD_ID,
+      channelId: ASK_CHAN,
+      user: { id: USER },
+      options: { getFocused: () => ({ name: "key", value: "dco" }) },
+      respond: async (choices: any[]) => { responded.push(choices); },
+    });
+    assert.deepEqual(responded, [[]]);
+  });
+
+  it("returns empty autocomplete choices for /settings inside #pr-ready", async () => {
+    const bot = guildSessionBot();
+    const responded: any[] = [];
+    await bot.interaction({
+      isAutocomplete: () => true,
+      isChatInputCommand: () => false,
+      isButton: () => false,
+      isStringSelectMenu: () => false,
+      commandName: "settings",
+      guildId: GUILD_ID,
+      channelId: "chan-pr",
+      user: { id: USER },
+      options: { getFocused: () => ({ name: "key", value: "dco" }) },
+      respond: async (choices: any[]) => { responded.push(choices); },
+    });
+    assert.deepEqual(responded, [[]]);
+  });
+  });
 });

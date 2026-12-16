@@ -781,6 +781,197 @@ export function resolveIsolatedNodeTestPidashPort(opts: {
   return parsedEnvPort;
 }
 
+export interface LiveMcpReconnectResult {
+  ok: boolean;
+  server: string;
+  output: string;
+}
+
+const MCP_SERVER_NAME_INVALID_RE = /[\s\r\n\0]/;
+const DEFAULT_MCP_RECONNECT_TIMEOUT_MS = 30_000;
+
+function isMcpReconnectNotification(msg: string, level: string | undefined, serverName: string): boolean {
+  if (level === "error" || level === "warning") return true;
+  if (msg.includes(serverName)) return true;
+  return /\bmcp\b|reconnected/i.test(msg);
+}
+
+/**
+ * Forward a live-session MCP reconnect to the running Pi session's built-in `/mcp` command.
+ * Supports reconnecting a single named server or `"all"` (every enabled server from `mcpList`).
+ */
+export async function runLiveMcpReconnect(opts: {
+  server?: string;
+  cwd: string;
+  pi: Pick<ExtensionAPI, "sendUserMessage"> & { getCommands?: () => Array<{ name?: string }> };
+  ctx?: any;
+  mcpListFn?: typeof mcpList;
+  timeoutMs?: number;
+}): Promise<LiveMcpReconnectResult> {
+  const rawServer = typeof opts.server === "string" ? opts.server.trim() : "";
+  const isAll = !rawServer || rawServer.toLowerCase() === "all";
+  const targetLabel = isAll ? "all" : rawServer;
+
+  if (!isAll && MCP_SERVER_NAME_INVALID_RE.test(rawServer)) {
+    log.warn("mcp_reconnect_invalid_server_name", { server: rawServer.slice(0, 64) });
+    return {
+      ok: false,
+      server: rawServer,
+      output: "Invalid MCP server name (whitespace and control characters are not allowed).",
+    };
+  }
+
+  if (typeof opts.pi?.sendUserMessage !== "function") {
+    log.warn("mcp_reconnect_unavailable_no_sendUserMessage", { server: targetLabel });
+    return {
+      ok: false,
+      server: targetLabel,
+      output: "Live session MCP runtime is unavailable in this session.",
+    };
+  }
+
+  if (typeof opts.pi.getCommands === "function") {
+    try {
+      const cmds = opts.pi.getCommands();
+      if (Array.isArray(cmds) && cmds.length > 0 && !cmds.some((c) => c?.name === "mcp")) {
+        log.warn("mcp_reconnect_command_not_registered", { server: targetLabel });
+        return {
+          ok: false,
+          server: targetLabel,
+          output: "Live session MCP runtime (/mcp) is not registered in this session.",
+        };
+      }
+    } catch (e: any) {
+      log.debug("mcp_reconnect_getCommands_failed", { error: e?.message || String(e) });
+    }
+  }
+
+  const timeoutMs =
+    typeof opts.timeoutMs === "number" && Number.isFinite(opts.timeoutMs) && opts.timeoutMs > 0
+      ? opts.timeoutMs
+      : DEFAULT_MCP_RECONNECT_TIMEOUT_MS;
+
+  const reconnectSingle = async (serverName: string): Promise<{ ok: boolean; output: string }> => {
+    const ui = opts.ctx?.ui;
+    const origNotify = ui && typeof ui.notify === "function" ? ui.notify : null;
+    let patched = false;
+    let settled = false;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    let resolveCapture: ((res: { ok: boolean; output: string }) => void) | null = null;
+
+    const capturePromise = new Promise<{ ok: boolean; output: string }>((resolve) => {
+      resolveCapture = resolve;
+    });
+
+    const settle = (res: { ok: boolean; output: string }) => {
+      if (settled) return;
+      settled = true;
+      if (timer) {
+        clearTimeout(timer);
+        timer = null;
+      }
+      resolveCapture?.(res);
+    };
+
+    const wrappedNotify = function (this: any, msg: unknown, level?: string) {
+      const text = String(msg ?? "").trim();
+      if (isMcpReconnectNotification(text, level, serverName)) {
+        const isFailure =
+          level === "error" ||
+          level === "warning" ||
+          /^No (?:enabled )?MCP server\b/i.test(text) ||
+          /^Usage:\s*\/mcp\b/i.test(text);
+        settle({ ok: !isFailure, output: text || (isFailure ? "MCP reconnect failed." : `Reconnected "${serverName}".`) });
+      }
+      return origNotify?.call(this, msg, level);
+    };
+
+    if (ui && origNotify) {
+      try {
+        ui.notify = wrappedNotify;
+        patched = ui.notify === wrappedNotify;
+      } catch {
+        patched = false;
+      }
+    }
+
+    try {
+      if (patched) {
+        timer = setTimeout(() => {
+          settle({ ok: false, output: `Timed out waiting for MCP server "${serverName}" to reconnect.` });
+        }, timeoutMs);
+      }
+
+      const sendResult = opts.pi.sendUserMessage(`/mcp reconnect ${serverName}`, {
+        deliverAs: "followUp",
+        expandPromptTemplates: true,
+      } as any);
+
+      if (!patched) {
+        await Promise.resolve(sendResult);
+        return { ok: true, output: `Reconnect requested for MCP server "${serverName}".` };
+      }
+
+      await Promise.resolve(sendResult).catch((err: any) => {
+        settle({ ok: false, output: String(err?.message || err) });
+      });
+
+      return await capturePromise;
+    } catch (e: any) {
+      const errMsg = e instanceof Error ? e.message : String(e);
+      log.warn("mcp_reconnect_dispatch_failed", { server: serverName, error: errMsg });
+      return { ok: false, output: errMsg };
+    } finally {
+      if (timer) {
+        clearTimeout(timer);
+        timer = null;
+      }
+      if (patched && ui && ui.notify === wrappedNotify) {
+        try {
+          ui.notify = origNotify;
+        } catch { /* ignore */ }
+      }
+    }
+  };
+
+  if (!isAll) {
+    const res = await reconnectSingle(rawServer);
+    return { ok: res.ok, server: rawServer, output: res.output };
+  }
+
+  const listFn = opts.mcpListFn ?? mcpList;
+  const listed = await listFn(opts.cwd);
+  if (listed.error && (!Array.isArray(listed.servers) || listed.servers.length === 0)) {
+    return { ok: false, server: "all", output: listed.error };
+  }
+  const seen = new Set<string>();
+  const names: string[] = [];
+  for (const entry of (listed.servers ?? []) as Array<Record<string, unknown>>) {
+    const state = String(entry?.status ?? entry?.state ?? "").trim();
+    if (/^disabled$/i.test(state)) continue;
+    const name = String(entry?.name ?? entry?.server ?? "").trim();
+    if (!name || MCP_SERVER_NAME_INVALID_RE.test(name) || seen.has(name)) continue;
+    seen.add(name);
+    names.push(name);
+  }
+  if (names.length === 0) {
+    return { ok: false, server: "all", output: "No enabled MCP servers found to reconnect." };
+  }
+
+  const lines: string[] = [];
+  let failed = 0;
+  for (const name of names) {
+    const res = await reconnectSingle(name);
+    if (!res.ok) failed += 1;
+    lines.push(`${res.ok ? "✓" : "✗"} ${name}: ${res.output}`);
+  }
+  return {
+    ok: failed === 0,
+    server: "all",
+    output: lines.join("\n"),
+  };
+}
+
 export interface PidashRegisterOptions {
   /** Explicit isolated test port (allows connecting under NODE_TEST_CONTEXT). */
   port?: number;
@@ -953,6 +1144,7 @@ export function registerPidash(
     leafId: string | null | undefined;
     entryCount: number | undefined;
   } | null = null;
+  let mcpReconnectTail: Promise<void> = Promise.resolve();
   const commandHandlerRegistry = new Map<string, (args: string, ctx: any) => Promise<void> | void>();
 
   function getUsageCacheKey(sm: any): {
@@ -1362,8 +1554,18 @@ export function registerPidash(
             scope: parsed.scope === "all" ? "all" : "project",
           });
         }
+        if (parsed.command === "coms-revive") {
+          pi.events.emit("pidash:coms-revive", {
+            requestId: parsed.requestId,
+            name: typeof parsed.name === "string" ? parsed.name : "",
+            project: typeof parsed.project === "string" ? parsed.project : undefined,
+            scope: parsed.scope === "all" ? "all" : "project",
+          });
+        }
         if (parsed.command === "coms-queue") {
-          pi.events.emit("pidash:coms-queue-request", undefined);
+          pi.events.emit("pidash:coms-queue-request", {
+            requestId: typeof parsed.requestId === "string" ? parsed.requestId : undefined,
+          });
         }
         if (parsed.command === "coms-queue-kill") {
           pi.events.emit("pidash:coms-queue-kill", {
@@ -1375,11 +1577,39 @@ export function registerPidash(
           // Pass the watched session's cwd — memory is per-project, and the
           // browser may be watching a session in a different project than
           // this process's cwd.
-          pi.events.emit("pidash:memory-status-request", { cwd: client.lastCtx?.cwd || process.cwd() });
+          pi.events.emit("pidash:memory-status-request", {
+            cwd: client.lastCtx?.cwd || process.cwd(),
+            requestId: typeof parsed.requestId === "string" ? parsed.requestId : undefined,
+          });
+        }
+        if (parsed.command === "memory-search") {
+          pi.events.emit("pidash:memory-search-request", {
+            cwd: client.lastCtx?.cwd || process.cwd(),
+            query: typeof parsed.query === "string" ? parsed.query : "",
+            category: typeof parsed.category === "string" ? parsed.category : undefined,
+            requestId: typeof parsed.requestId === "string" ? parsed.requestId : undefined,
+          });
+        }
+        if (parsed.command === "memory-add") {
+          pi.events.emit("pidash:memory-add-request", {
+            cwd: client.lastCtx?.cwd || process.cwd(),
+            text: typeof parsed.text === "string" ? parsed.text : "",
+            category: typeof parsed.category === "string" ? parsed.category : undefined,
+            requestId: typeof parsed.requestId === "string" ? parsed.requestId : undefined,
+          });
+        }
+        if (parsed.command === "memory-forget") {
+          pi.events.emit("pidash:memory-forget-request", {
+            cwd: client.lastCtx?.cwd || process.cwd(),
+            query: typeof parsed.query === "string" ? parsed.query : "",
+            category: typeof parsed.category === "string" ? parsed.category : undefined,
+            requestId: typeof parsed.requestId === "string" ? parsed.requestId : undefined,
+          });
         }
         if (parsed.command === "memory-dream") {
           pi.events.emit("pidash:memory-dream-request", {
             cwd: client.lastCtx?.cwd || process.cwd(),
+            action: parsed.action === "status" ? "status" : "run",
             requestId: typeof parsed.requestId === "string" ? parsed.requestId : undefined,
           });
         }
@@ -1574,32 +1804,69 @@ export function registerPidash(
           }
         }
 
-        // ── #968 part F: MCP management ─────────────────────────────
+        // ── #968 part F / #1843: MCP management ─────────────────────
         if (parsed.command === "mcp-list") {
           const cwd = client.lastCtx?.cwd || process.cwd();
           const result = await mcpList(cwd);
-          client.send({ type: "mcp-list", ...result });
+          client.send({
+            type: "mcp-list",
+            ...(typeof parsed.requestId === "string" ? { requestId: parsed.requestId } : {}),
+            ...result,
+          });
+        }
+        if (parsed.command === "mcp-reconnect") {
+          const cwd = client.lastCtx?.cwd || process.cwd();
+          const serverArg = typeof parsed.server === "string" ? parsed.server : "";
+          const requestId = typeof parsed.requestId === "string" ? parsed.requestId : undefined;
+          const runReconnect = async () => {
+            const liveCtx = firstLiveExtensionCtx(lastCmdCtx, execCtx, client.lastCtx);
+            const result = await runLiveMcpReconnect({
+              server: serverArg,
+              cwd,
+              pi: pi as any,
+              ctx: liveCtx,
+            });
+            if (result.ok) {
+              log.info("mcp-reconnect from client succeeded", { server: result.server });
+            } else {
+              log.warn("mcp-reconnect from client failed", { server: result.server, output: result.output });
+            }
+            client.send({
+              type: "mcp-op-result",
+              op: "reconnect",
+              server: result.server,
+              ok: result.ok,
+              output: result.output,
+              ...(requestId ? { requestId } : {}),
+            });
+          };
+          mcpReconnectTail = mcpReconnectTail.then(runReconnect, runReconnect);
+          await mcpReconnectTail;
         }
         if (parsed.command === "mcp-login" && parsed.server) {
           const cwd = client.lastCtx?.cwd || process.cwd();
+          const server = String(parsed.server).trim();
+          const requestId = typeof parsed.requestId === "string" ? parsed.requestId : undefined;
           try {
-            const out = await runMcp(["login", String(parsed.server)], cwd, 180000);
-            log.info("mcp-login from browser", { server: parsed.server });
-            client.send({ type: "mcp-op-result", op: "login", server: parsed.server, ok: true, output: out });
+            const out = await runMcp(["login", server], cwd, 180000);
+            log.info("mcp-login from browser", { server });
+            client.send({ type: "mcp-op-result", op: "login", server, ok: true, output: out, ...(requestId ? { requestId } : {}) });
           } catch (e: any) {
             log.warn(`mcp-login error: ${e?.message}`);
-            client.send({ type: "mcp-op-result", op: "login", server: parsed.server, ok: false, output: String(e?.stderr || e?.message || e) });
+            client.send({ type: "mcp-op-result", op: "login", server, ok: false, output: String(e?.stderr || e?.message || e), ...(requestId ? { requestId } : {}) });
           }
         }
         if (parsed.command === "mcp-logout" && parsed.server) {
           const cwd = client.lastCtx?.cwd || process.cwd();
+          const server = String(parsed.server).trim();
+          const requestId = typeof parsed.requestId === "string" ? parsed.requestId : undefined;
           try {
-            const out = await runMcp(["logout", String(parsed.server)], cwd);
-            log.info("mcp-logout from browser", { server: parsed.server });
-            client.send({ type: "mcp-op-result", op: "logout", server: parsed.server, ok: true, output: out });
+            const out = await runMcp(["logout", server], cwd);
+            log.info("mcp-logout from browser", { server });
+            client.send({ type: "mcp-op-result", op: "logout", server, ok: true, output: out, ...(requestId ? { requestId } : {}) });
           } catch (e: any) {
             log.warn(`mcp-logout error: ${e?.message}`);
-            client.send({ type: "mcp-op-result", op: "logout", server: parsed.server, ok: false, output: String(e?.stderr || e?.message || e) });
+            client.send({ type: "mcp-op-result", op: "logout", server, ok: false, output: String(e?.stderr || e?.message || e), ...(requestId ? { requestId } : {}) });
           }
         }
 
@@ -2307,6 +2574,9 @@ export function registerPidash(
     pi.events.on("pidash:coms-kill-result", (data: unknown) => {
       client.send({ type: "coms-kill-result", ...(data as any) });
     });
+    pi.events.on("pidash:coms-revive-result", (data: unknown) => {
+      client.send({ type: "coms-revive-result", ...(data as any) });
+    });
     pi.events.on("pidash:coms-queue", (data: unknown) => {
       client.send({ type: "coms-queue", ...(data as any) });
     });
@@ -2314,9 +2584,18 @@ export function registerPidash(
       client.send({ type: "coms-queue-kill-result", ...(data as any) });
     });
 
-    // Forward memory status & dream results to browser (#968 E, #1481)
+    // Forward memory status, search/add/forget & dream results to browser (#968 E, #1481, #1843)
     pi.events.on("pidash:memory-status", (data: unknown) => {
       client.send({ type: "memory-status", ...(data as any) });
+    });
+    pi.events.on("pidash:memory-search-result", (data: unknown) => {
+      client.send({ type: "memory-search-result", ...(data as any) });
+    });
+    pi.events.on("pidash:memory-add-result", (data: unknown) => {
+      client.send({ type: "memory-add-result", ...(data as any) });
+    });
+    pi.events.on("pidash:memory-forget-result", (data: unknown) => {
+      client.send({ type: "memory-forget-result", ...(data as any) });
     });
     pi.events.on("pidash:memory-dream-result", (data: unknown) => {
       client.send({ type: "memory-dream-result", ...(data as any) });

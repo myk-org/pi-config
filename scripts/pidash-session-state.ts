@@ -398,6 +398,22 @@ export function handlePidashBrowserMessage(opts: {
         return false;
       }
     }
+    if (parsed.command === "mcp-reconnect" && (!piClient || !piClient.ws || !piClient.session.active)) {
+      const targetServer = typeof parsed.server === "string" && parsed.server.trim() ? parsed.server.trim() : "all";
+      try {
+        ws.send(
+          JSON.stringify({
+            type: "mcp-op-result",
+            ...(typeof parsed.requestId === "string" ? { requestId: parsed.requestId } : {}),
+            op: "reconnect",
+            server: targetServer,
+            ok: false,
+            output: "Watched Pi session is disconnected.",
+          }),
+        );
+      } catch {}
+      return false;
+    }
     if (piClient && piClient.ws) {
       piClient.ws.send(JSON.stringify(parsed));
       onLog?.(`command forwarded to ${parsed.sessionId}: ${parsed.command}`);
