@@ -2008,19 +2008,14 @@ def _is_ancestor_of_local(git: Any, pr_head: str, target_sha: str, *, pr_head_lo
     return None
 
 
-_REFLOG_INTEGRATION_PREFIXES = (
-    "merge ",
-    "pull ",
-    "reset: moving to ",
-    "branch: created from ",
-    "branch: reset to ",
-)
+_REFLOG_INTEGRATION_PREFIXES = ("merge ", "pull ")
 
 
-def _target_reflog_subjects(git: Any, ref_names: Sequence[str], target_sha: str) -> list[str]:
-    """Return reflog subjects for integration moves whose commit is still an ancestor of ``target_sha``."""
+def _target_reflog_subjects(git: Any, ref_names: Sequence[str], target_all_commits: set[str]) -> list[str]:
+    """Return reflog subjects for merge/pull moves whose commit is still in ``base_ref..target_sha``."""
+    if not target_all_commits:
+        return []
     subjects: list[str] = []
-    seen_shas: dict[str, bool] = {}
     for ref_name in dict.fromkeys(r.strip() for r in ref_names if r and r.strip() and not r.strip().startswith("-")):
         rc, out_txt, _ = git("log", "-g", "--format=%H%x00%gs", ref_name)
         if rc != 0:
@@ -2033,30 +2028,26 @@ def _target_reflog_subjects(git: Any, ref_names: Sequence[str], target_sha: str)
             subj = subj.strip()
             if not sha or not subj or not subj.lower().startswith(_REFLOG_INTEGRATION_PREFIXES):
                 continue
-            is_anc = seen_shas.get(sha)
-            if is_anc is None:
-                is_anc = git("merge-base", "--is-ancestor", sha, target_sha)[0] == 0
-                seen_shas[sha] = is_anc
-            if is_anc:
+            if sha in target_all_commits:
                 subjects.append(subj)
     return subjects
 
 
-def _target_side_branch_commits(git: Any, base_ref: str, target_sha: str) -> set[str]:
-    """Return non-first-parent commits in ``base_ref..target_sha`` (merged-in side branches).
+def _target_non_base_commits(git: Any, base_ref: str, target_sha: str) -> tuple[set[str], set[str]]:
+    """Return ``(all_non_base_commits, side_branch_commits)`` for ``base_ref..target_sha``.
 
-    Excludes ``target_sha``'s first-parent spine so unmerged PRs that branched from or merged
-    ``target_sha`` are not mistaken for already-integrated PRs.
+    ``side_branch_commits`` excludes ``target_sha``'s first-parent spine so unmerged PRs that
+    branched from or merged ``target_sha`` are not mistaken for already-integrated PRs.
     """
     if git("rev-parse", "--verify", "--quiet", f"{base_ref}^{{commit}}")[0] != 0:
-        return set()
+        return set(), set()
     rc, rev_out, _ = git("rev-list", f"{base_ref}..{target_sha}")
     all_commits = {line.strip() for line in rev_out.splitlines() if line.strip()} if rc == 0 else set()
     if not all_commits:
-        return set()
+        return set(), set()
     fp_rc, fp_out, _ = git("rev-list", "--first-parent", f"{base_ref}..{target_sha}")
     first_parents = {line.strip() for line in fp_out.splitlines() if line.strip()} if fp_rc == 0 else set()
-    return all_commits - first_parents
+    return all_commits, all_commits - first_parents
 
 
 def _merge_subject_mentions_pr(subject: str, pr_branch: str, pr_number: Any) -> bool:
@@ -2178,17 +2169,32 @@ def collect_stage(
         "matches_stage_head": stage_head_deployed,
     }
 
-    stage_side_commits = _target_side_branch_commits(git, base_ref, head)
-    stage_reflog_subjects = _target_reflog_subjects(git, [stage_branch], head)
-    if not deployed_sha_full:
-        deployed_side_commits: set[str] = set()
-        deployed_reflog_subjects: list[str] = []
-    elif sha_matches(deployed_sha_full, head):
-        deployed_side_commits = stage_side_commits
-        deployed_reflog_subjects = stage_reflog_subjects
-    else:
-        deployed_side_commits = _target_side_branch_commits(git, base_ref, deployed_sha_full)
-        deployed_reflog_subjects = _target_reflog_subjects(git, [deployed_branch, stage_branch], deployed_sha_full)
+    stage_all_commits: set[str] | None = None
+    stage_side_commits: set[str] = set()
+    stage_reflog_subjects: list[str] | None = None
+    deployed_all_commits: set[str] | None = None
+    deployed_side_commits: set[str] = set()
+    deployed_reflog_subjects: list[str] | None = None
+
+    def _ensure_stage_history() -> tuple[set[str], list[str]]:
+        nonlocal stage_all_commits, stage_side_commits, stage_reflog_subjects
+        if stage_all_commits is None:
+            stage_all_commits, stage_side_commits = _target_non_base_commits(git, base_ref, head)
+            stage_reflog_subjects = _target_reflog_subjects(git, [stage_branch], stage_all_commits)
+        return stage_side_commits, stage_reflog_subjects or []
+
+    def _ensure_deployed_history() -> tuple[set[str], list[str]]:
+        nonlocal deployed_all_commits, deployed_side_commits, deployed_reflog_subjects
+        if not deployed_sha_full:
+            return set(), []
+        if sha_matches(deployed_sha_full, head):
+            return _ensure_stage_history()
+        if deployed_all_commits is None:
+            deployed_all_commits, deployed_side_commits = _target_non_base_commits(git, base_ref, deployed_sha_full)
+            deployed_reflog_subjects = _target_reflog_subjects(
+                git, [deployed_branch, stage_branch], deployed_all_commits
+            )
+        return deployed_side_commits, deployed_reflog_subjects or []
 
     inclusion = []
     for pr in prs or []:
@@ -2204,21 +2210,24 @@ def collect_stage(
             stage_state = "latest"
         elif in_stage is None:
             stage_state = "unknown"
-        elif _has_older_pr_commit(
-            git,
-            base_ref,
-            head,
-            pr_head,
-            pr_branch,
-            pr_number,
-            default_branch=default_branch,
-            pr_head_local=pr_head_local,
-            target_side_commits=stage_side_commits,
-            target_reflog_subjects=stage_reflog_subjects,
-        ):
-            stage_state = "stale"
         else:
-            stage_state = "absent"
+            s_side, s_reflog = _ensure_stage_history()
+            stage_state = (
+                "stale"
+                if _has_older_pr_commit(
+                    git,
+                    base_ref,
+                    head,
+                    pr_head,
+                    pr_branch,
+                    pr_number,
+                    default_branch=default_branch,
+                    pr_head_local=pr_head_local,
+                    target_side_commits=s_side,
+                    target_reflog_subjects=s_reflog,
+                )
+                else "absent"
+            )
 
         pr_deployed = (
             False
@@ -2231,21 +2240,24 @@ def collect_stage(
             deploy_state = "latest"
         elif pr_deployed is None:
             deploy_state = "unknown"
-        elif _has_older_pr_commit(
-            git,
-            base_ref,
-            deployed_sha_full,
-            pr_head,
-            pr_branch,
-            pr_number,
-            default_branch=default_branch,
-            pr_head_local=pr_head_local,
-            target_side_commits=deployed_side_commits,
-            target_reflog_subjects=deployed_reflog_subjects,
-        ):
-            deploy_state = "stale"
         else:
-            deploy_state = "absent"
+            d_side, d_reflog = _ensure_deployed_history()
+            deploy_state = (
+                "stale"
+                if _has_older_pr_commit(
+                    git,
+                    base_ref,
+                    deployed_sha_full,
+                    pr_head,
+                    pr_branch,
+                    pr_number,
+                    default_branch=default_branch,
+                    pr_head_local=pr_head_local,
+                    target_side_commits=d_side,
+                    target_reflog_subjects=d_reflog,
+                )
+                else "absent"
+            )
 
         pr["stage_status"] = {
             "branch": stage_branch,

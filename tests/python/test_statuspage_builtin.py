@@ -4778,3 +4778,25 @@ def test_stage_status_ignores_dropped_fast_forward_after_stage_reset(
     rendered, rc = _render_and_verify(monkeypatch, out, _stage_payload([pr], stage_data))
     assert rc == 0
     assert ">not in stage</span>" in rendered
+
+
+def test_stage_status_ignores_branch_reset_reflog_at_base(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    repo_dir = tmp_path / "repo"
+    base_sha = _init_git_repo(repo_dir, with_stage=False)
+    # Create feat/unmerged at base, create stage from it, then add a real PR commit on feat/unmerged.
+    _git_run(repo_dir, "branch", "feat/unmerged", base_sha)
+    _git_run(repo_dir, "branch", "stage", "feat/unmerged")
+    pr_sha = _commit_on_branch(repo_dir, "feat/unmerged", "unm.txt", "only on pr\n", base=base_sha)
+
+    out = tmp_path / "out"
+    out.mkdir()
+    pr = _make_pr_stub(34, branch="feat/unmerged", head=pr_sha, head_short=pr_sha[:8])
+    stage_data = sp.collect_stage(str(repo_dir), out, [pr], stage_branch="stage")
+
+    assert pr["stage_status"] is not None
+    assert pr["stage_status"]["in_stage"] is False
+    assert pr["stage_status"]["stage_state"] == "absent"
+
+    rendered, rc = _render_and_verify(monkeypatch, out, _stage_payload([pr], stage_data))
+    assert rc == 0
+    assert ">not in stage</span>" in rendered
