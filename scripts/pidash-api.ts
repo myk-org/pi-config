@@ -443,6 +443,9 @@ function sanitizeDiscordSnapshot(
             typeof entry.projectName === "string" && entry.projectName.trim() ? entry.projectName.trim() : null,
           categoryId:
             typeof entry.categoryId === "string" && entry.categoryId.trim() ? entry.categoryId.trim() : null,
+          ...(typeof entry.headerMessageId === "string" && entry.headerMessageId.trim()
+            ? { headerMessageId: entry.headerMessageId.trim() }
+            : {}),
           status:
             entry.status === "active" || entry.status === "archived" || entry.status === "kept"
               ? entry.status
@@ -619,6 +622,7 @@ export function collectDiscord(
         channelName: entry.channelName,
         projectName: entry.projectName ?? null,
         categoryId: entry.categoryId ?? null,
+        ...(entry.headerMessageId ? { headerMessageId: entry.headerMessageId } : {}),
         status: entry.status,
         ...(sessionDelay !== effectiveAskDelayMinutes ? { askDelayMinutes: sessionDelay } : {}),
       };

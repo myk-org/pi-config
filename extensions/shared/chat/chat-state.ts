@@ -79,6 +79,8 @@ export interface PersistedGuildChannel {
   projectName?: string | null;
   categoryId?: string | null;
   categoryAutoCreated?: boolean;
+  /** Pinned live Session Header Card message ID in this session channel (#1828). */
+  headerMessageId?: string | null;
   status: PersistedGuildChannelStatus;
   updatedAt: number;
 }
@@ -214,6 +216,10 @@ function coerceGuildChannel(raw: unknown, now: number): PersistedGuildChannel | 
   const projectName = typeof value.projectName === "string" && value.projectName.trim() ? value.projectName.trim() : null;
   const categoryId = typeof value.categoryId === "string" && value.categoryId.trim() ? value.categoryId.trim() : null;
   const categoryAutoCreated = value.categoryAutoCreated === true ? true : undefined;
+  const headerMessageId =
+    typeof value.headerMessageId === "string" && value.headerMessageId.trim()
+      ? value.headerMessageId.trim()
+      : null;
   const updatedAt = typeof value.updatedAt === "number" && Number.isFinite(value.updatedAt) && value.updatedAt > 0
     ? value.updatedAt
     : now;
@@ -225,6 +231,7 @@ function coerceGuildChannel(raw: unknown, now: number): PersistedGuildChannel | 
     ...(projectName !== null ? { projectName } : {}),
     ...(categoryId !== null ? { categoryId } : {}),
     ...(categoryAutoCreated ? { categoryAutoCreated: true } : {}),
+    ...(headerMessageId !== null ? { headerMessageId } : {}),
     status,
     updatedAt,
   };
