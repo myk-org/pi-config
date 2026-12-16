@@ -10,6 +10,7 @@ import { DatabaseSync } from "node:sqlite";
 import { afterEach, beforeEach, describe, it } from "node:test";
 
 import { createPidashApiRouter, PIDASH_API_ROUTES, type PidashApiDeps } from "../../../scripts/pidash-api.ts";
+import { DISCORD_SLASH_COMMAND_NAMES } from "../../../extensions/pidash/discord-commands.ts";
 import { createDaemonServer } from "../../../scripts/daemon-shared.ts";
 import { createAsyncAgentRegistry, registerPidashSession, type PiClient } from "../../../scripts/pidash-session-state.ts";
 import { ComsRegistry } from "../../../extensions/coms/coms-registry.ts";
@@ -1108,6 +1109,42 @@ describe("pidash loopback /api/* surface", () => {
     assert.equal(live.mappedSubagents.length, 1);
     assert.equal(live.mappedSubagents[0]?.threadId, "th-live");
     assert.equal(live.askDelayMinutes, 1);
+  });
+
+  it("exposes settings command on /api/discord from DISCORD_SLASH_COMMAND_NAMES", async () => {
+    const emptyHome = path.join(tmpRoot, "live-discord-commands-home");
+    fs.mkdirSync(emptyHome, { recursive: true });
+    const liveRouter = createPidashApiRouter(
+      makeBaseDeps(tmpRoot, {
+        homeDir: emptyHome,
+        env: { HOME: emptyHome },
+        getDiscordStatus: () => ({
+          enabled: true,
+          mode: "guild",
+          guildId: "g-live",
+          activeCategoryId: null,
+          archiveCategoryId: null,
+          askChannelId: null,
+          askChannelName: null,
+          prChannelId: null,
+          prChannelName: null,
+          prAlertsEnabled: false,
+          cleanupMode: "delete",
+          askDelayMinutes: 1,
+          voiceSttConfigured: false,
+          voiceSttBackend: null,
+          voiceSttModel: null,
+          commands: [...DISCORD_SLASH_COMMAND_NAMES],
+          mappedSessions: [],
+          mappedSubagents: [],
+        }),
+      }),
+    );
+    const live = (await invokeRouter(liveRouter, { urlPath: "/api/discord" })).response.json();
+    assert.ok(live.commands.includes("settings"));
+    assert.ok(live.commands.includes("mcp"));
+    assert.ok(live.commands.includes("coms"));
+    assert.ok(live.commands.includes("memory"));
   });
 
   it("reads askDelayMinutes on /api/discord from global settings", async () => {
