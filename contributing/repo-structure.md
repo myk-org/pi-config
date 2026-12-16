@@ -266,6 +266,7 @@ pi-config/
 │   ├── pidiff-git-diff.ts           # Batched git cat-file blob reader, diff status parser, and worktree list parser
 │   ├── pidiff-git-ignore.ts         # Chokidar gitignore filter (top-level dirs vs nested prefixes)
 │   ├── statuspage/                  # Built-in general-purpose 2-layer Status Page (Python stdlib + Node SSR)
+│   │   ├── network_mounts.py        # Zero-blocking `/proc/mounts` network-FS detector & non-blocking TCP/subprocess reachability guard
 │   │   ├── statuspage.py            # 2-layer PR & work status generator (Universal Core + composable gates)
 │   │   ├── statuspage_server.py     # Loopback-only SSE + multi-repo Hub HTTP server with /api/health, /api/usage & lockfile
 │   │   ├── usage_db.py              # Incremental delta SQLite indexer & query engine over Pi session JSONL files (`~/.pi/statuspage/usage.db`)

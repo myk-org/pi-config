@@ -19,6 +19,7 @@ from __future__ import annotations
 import argparse
 import fnmatch
 import functools
+import importlib.util
 import json
 import logging
 import math
@@ -49,6 +50,38 @@ except ImportError:  # pragma: no cover - non-POSIX fallback
     fcntl = None  # type: ignore[assignment]
 
 log = logging.getLogger("statuspage")
+
+NETWORK_MOUNTS_SCRIPT = Path(__file__).with_name("network_mounts.py")
+_NETWORK_MOUNTS_MOD: Any | None = None
+
+
+def _load_network_mounts_mod() -> Any:
+    """Load and cache the sibling ``network_mounts.py`` module."""
+    global _NETWORK_MOUNTS_MOD
+    if _NETWORK_MOUNTS_MOD is None:
+        existing = sys.modules.get("network_mounts") or sys.modules.get("_statuspage_network_mounts")
+        if existing is not None and callable(getattr(existing, "get_unreachable_network_mount", None)):
+            _NETWORK_MOUNTS_MOD = existing
+        else:
+            spec = importlib.util.spec_from_file_location("_statuspage_network_mounts", NETWORK_MOUNTS_SCRIPT)
+            if spec is None or spec.loader is None:
+                raise ImportError(f"Unable to load network_mounts module from {NETWORK_MOUNTS_SCRIPT}")
+            mod = importlib.util.module_from_spec(spec)
+            sys.modules["_statuspage_network_mounts"] = mod
+            spec.loader.exec_module(mod)
+            _NETWORK_MOUNTS_MOD = mod
+    return _NETWORK_MOUNTS_MOD
+
+
+def _unavailable_network_mount(path: Path | str) -> Any | None:
+    return _load_network_mounts_mod().get_unreachable_network_mount(path)
+
+
+def _safe_resolve_or_lexical(path: Path | str) -> Path:
+    if _unavailable_network_mount(path) is not None:
+        return Path(_load_network_mounts_mod().safe_lexical_path(path))
+    return Path(path).expanduser().resolve()
+
 
 SHARED_THEME_TOKENS_PATH = Path(__file__).resolve().parents[2] / "extensions" / "shared" / "ui" / "theme-tokens.css"
 
@@ -658,7 +691,8 @@ def _load_pi_config_statuspage_settings(repo_path: str | Path) -> dict[str, Any]
 
     # Highest layer: project .pi/pi-config-settings.json overrides both env and global.
     project_file = Path(repo_path) / ".pi" / "pi-config-settings.json"
-    _apply_statuspage_settings_file(resolved, project_file)
+    if _unavailable_network_mount(project_file) is None:
+        _apply_statuspage_settings_file(resolved, project_file)
 
     return resolved
 
@@ -678,7 +712,9 @@ def load_config(repo_path: str | Path, config_path: str | Path | None = None) ->
     cfg.update(pi_settings)
 
     chosen = Path(config_path) if config_path else (Path(repo_path) / ".pi" / "work-status.json")
-    if chosen.is_file():
+    if _unavailable_network_mount(chosen) is not None:
+        log.warning("network_mount_unavailable action=skip_config path=%s", chosen)
+    elif chosen.is_file():
         try:
             raw = json.loads(chosen.read_text(encoding="utf-8"))
         except (OSError, json.JSONDecodeError) as exc:
@@ -2032,7 +2068,7 @@ def _attention_should_run(attention_enabled: Any, out: Path) -> bool:
 
 def coms_cwd_slugs(repo_path: Path) -> list[str]:
     """Return candidate COMS project directory slugs for ``repo_path`` (deduplicated)."""
-    resolved = str(repo_path.resolve())
+    resolved = str(_safe_resolve_or_lexical(repo_path))
     regex_slug = re.sub(r"[^A-Za-z0-9]+", "__", resolved).strip("_")
     slash_slug = resolved.lstrip("/").replace("/", "__")
     slugs: list[str] = []
@@ -2069,7 +2105,7 @@ def _is_supervised_pidash_peer(raw: dict[str, Any]) -> bool:
 
 def _load_supervision_records(peers_dir: Path) -> list[dict[str, Any]]:
     """Read supervision metadata JSON files from ``~/.pi/coms/peers/``."""
-    if not peers_dir.is_dir():
+    if _unavailable_network_mount(peers_dir) is not None or not peers_dir.is_dir():
         return []
     try:
         files = sorted(peers_dir.glob("*.json"))
@@ -2364,7 +2400,7 @@ def _list_worktree_branches(repo_path: str, *, worktrees_data: Any = _UNSET) -> 
         for wt in data["worktrees"]:
             if not isinstance(wt, dict) or not wt.get("path"):
                 continue
-            wt_path = str(Path(str(wt["path"])).resolve())
+            wt_path = str(_safe_resolve_or_lexical(str(wt["path"])))
             result[wt_path] = str(wt.get("branch") or "")
         return result
 
@@ -2375,7 +2411,7 @@ def _list_worktree_branches(repo_path: str, *, worktrees_data: Any = _UNSET) -> 
     cur_path, cur_branch = "", ""
     for line in out.splitlines():
         if line.startswith("worktree "):
-            cur_path = str(Path(line[len("worktree ") :].strip()).resolve())
+            cur_path = str(_safe_resolve_or_lexical(line[len("worktree ") :].strip()))
         elif line.startswith("branch "):
             cur_branch = line[len("branch ") :].strip().removeprefix("refs/heads/")
         elif line == "" and cur_path:
@@ -2423,6 +2459,8 @@ def _safe_resolve_path(raw: str) -> Path | None:
     path = Path(cleaned)
     if not path.is_absolute():
         return None
+    if _unavailable_network_mount(cleaned) is not None:
+        return Path(os.path.normpath(os.path.abspath(cleaned)))
     try:
         return path.resolve()
     except OSError:
@@ -2823,7 +2861,10 @@ def match_peers_to_prs(
                     if worktrees_data is _UNSET
                     else _list_worktree_branches(repo_path, worktrees_data=worktrees_data)
                 )
-            resolved_cwd = str(Path(cwd).resolve()) if Path(cwd).exists() else cwd
+            if _unavailable_network_mount(cwd) is not None:
+                resolved_cwd = os.path.normpath(os.path.abspath(cwd))
+            else:
+                resolved_cwd = str(Path(cwd).resolve()) if Path(cwd).exists() else cwd
             branch = wt_branches.get(resolved_cwd) or wt_branches.get(cwd) or ""
         matched_pr = pr_by_branch.get(branch) if branch else None
         purpose = str(peer.get("purpose") or "")
@@ -3001,6 +3042,16 @@ def dev_server(repo_path: str, branch: str, probe_cfg: dict[str, Any] | None) ->
     wt_path = next((p for p, b in wt_branches.items() if b == branch), "")
     if not wt_path:
         return {"available": False, "reason": "no worktree"}
+    wt_mount = _unavailable_network_mount(wt_path)
+    if wt_mount is not None:
+        log.warning(
+            "network_mount_unavailable action=skip_ports_env path=%s mountpoint=%s fstype=%s source=%s",
+            wt_path,
+            wt_mount.mountpoint,
+            wt_mount.fstype,
+            wt_mount.source,
+        )
+        return {"available": False, "reason": f"network mount unavailable ({wt_mount.mountpoint})"}
     wt_root = Path(wt_path).resolve()
     try:
         ports_file = (wt_root / ports_rel).resolve()
@@ -3605,6 +3656,16 @@ def _native_stage_members(repo_path: str, repo: str) -> list[dict[str, Any]]:
     repo_root = Path(repo_path).resolve()
     members: list[dict[str, Any]] = []
     for wt_path, wt_branch, wt_sha in worktrees:
+        wt_mount = _unavailable_network_mount(wt_path)
+        if wt_mount is not None:
+            log.warning(
+                "network_mount_unavailable action=skip_worktree path=%s mountpoint=%s fstype=%s source=%s",
+                wt_path,
+                wt_mount.mountpoint,
+                wt_mount.fstype,
+                wt_mount.source,
+            )
+            continue
         if Path(wt_path).resolve() == repo_root:
             continue
         st_code, st_out, _ = run(["git", "-C", wt_path, "status", "--porcelain", "--untracked-files=all"], timeout=15)
@@ -4858,16 +4919,79 @@ def main(argv: list[str] | None = None) -> int:
         print("self-check ok")
         return 0
 
+    repo_mount = _unavailable_network_mount(args.repo_path)
+    if repo_mount is not None:
+        log.warning(
+            "network_mount_unavailable action=abort_generate path=%s mountpoint=%s fstype=%s source=%s",
+            args.repo_path,
+            repo_mount.mountpoint,
+            repo_mount.fstype,
+            repo_mount.source,
+        )
+        print(
+            f"statuspage: network mount unavailable: {args.repo_path} "
+            f"(mount {repo_mount.mountpoint}, {repo_mount.fstype})",
+            file=sys.stderr,
+        )
+        return 1
     repo_path = str(Path(args.repo_path).resolve())
+    if args.config:
+        cfg_mount = _unavailable_network_mount(args.config)
+        if cfg_mount is not None:
+            log.warning(
+                "network_mount_unavailable action=abort_generate_config path=%s mountpoint=%s fstype=%s source=%s",
+                args.config,
+                cfg_mount.mountpoint,
+                cfg_mount.fstype,
+                cfg_mount.source,
+            )
+            print(
+                f"statuspage: network mount unavailable: {args.config} "
+                f"(mount {cfg_mount.mountpoint}, {cfg_mount.fstype})",
+                file=sys.stderr,
+            )
+            return 1
     cfg = load_config(repo_path, config_path=args.config or None)
     repo = args.repo or str(cfg.get("repo") or "") or discover_repo(repo_path)
     default_branch = str(cfg.get("default_branch") or "main")
 
     if args.out:
         raw_out = Path(args.out)
-        out = raw_out.resolve() if raw_out.is_absolute() else (Path.cwd() / raw_out).resolve()
+        raw_out_abs = raw_out if raw_out.is_absolute() else (Path.cwd() / raw_out)
+        out_mount = _unavailable_network_mount(raw_out_abs)
+        if out_mount is not None:
+            log.warning(
+                "network_mount_unavailable action=abort_generate_out path=%s mountpoint=%s fstype=%s source=%s",
+                raw_out_abs,
+                out_mount.mountpoint,
+                out_mount.fstype,
+                out_mount.source,
+            )
+            print(
+                f"statuspage: network mount unavailable: {raw_out_abs} "
+                f"(mount {out_mount.mountpoint}, {out_mount.fstype})",
+                file=sys.stderr,
+            )
+            return 1
+        out = raw_out_abs.resolve()
     else:
-        out = (Path(repo_path) / ".pi" / "tmp" / "statuspage").resolve()
+        default_out = Path(repo_path) / ".pi" / "tmp" / "statuspage"
+        default_out_mount = _unavailable_network_mount(default_out)
+        if default_out_mount is not None:
+            log.warning(
+                "network_mount_unavailable action=abort_generate_default_out path=%s mountpoint=%s fstype=%s source=%s",
+                default_out,
+                default_out_mount.mountpoint,
+                default_out_mount.fstype,
+                default_out_mount.source,
+            )
+            print(
+                f"statuspage: network mount unavailable: {default_out} "
+                f"(mount {default_out_mount.mountpoint}, {default_out_mount.fstype})",
+                file=sys.stderr,
+            )
+            return 1
+        out = default_out.resolve()
     out.mkdir(parents=True, exist_ok=True)
 
     try:
