@@ -818,7 +818,7 @@ describe("guild channel-per-session direct routing", () => {
     assert.equal(harness.persistedWrites.at(-1)?.guildChannels?.["s1"]?.channelName, "pi-config");
   });
 
-  it("persists and restores guildPrChannel through router state", () => {
+  it("stores guildPrChannel in persisted router state", () => {
     const harness = createInMemoryPort();
     const router = createDiscordSessionRouter(harness.port);
     router.setPersistedGuildPrChannel({
@@ -829,12 +829,22 @@ describe("guild channel-per-session direct routing", () => {
     });
     assert.equal(router.getPersistedGuildPrChannel()?.channelId, "ch-pr-1");
     assert.equal(harness.persistedWrites.at(-1)?.guildPrChannel?.channelName, "pr-ready");
+  });
 
+  it("clears guildPrChannel from persisted router state when set to null", () => {
+    const harness = createInMemoryPort();
+    const router = createDiscordSessionRouter(harness.port);
+    router.setPersistedGuildPrChannel({
+      channelId: "ch-pr-1",
+      channelName: "pr-ready",
+      guildId: "g-pinned",
+      updatedAt: 2000,
+    });
     router.setPersistedGuildPrChannel(null);
     assert.equal(router.getPersistedGuildPrChannel(), null);
   });
 
-  it("persists and restores prAlerts through router state", () => {
+  it("stores prAlerts in persisted router state", () => {
     const harness = createInMemoryPort();
     const router = createDiscordSessionRouter(harness.port);
     router.setPersistedPrAlerts({

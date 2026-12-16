@@ -668,6 +668,60 @@ describe("createPrAlertWatcher state transitions (#1827)", () => {
     watcher.stop();
   });
 
+  it("defers posting a new ready alert when superseding the old green alert fails transiently", async () => {
+    let editAttempts = 0;
+    const sent: DiscordAlertMessagePayload[] = [];
+    const key = prAlertKey("myk-org/pi-config", 1827);
+    const watcher = createPrAlertWatcher({
+      ensureChannelId: async () => "ch-pr",
+      sendAlert: async (_ch, payload) => {
+        sent.push(payload);
+        return "msg-2";
+      },
+      editAlert: async (): Promise<PrAlertEditResult> => {
+        editAttempts += 1;
+        return editAttempts === 1 ? false : true;
+      },
+      getMentionUserIds: () => ["111222333"],
+      initialAlerts: {
+        [key]: {
+          repo: "myk-org/pi-config",
+          prNumber: 1827,
+          headSha: "sha-old",
+          channelId: "ch-pr",
+          messageId: "msg-1",
+          title: "Add #pr-ready",
+          url: "https://github.com/myk-org/pi-config/pull/1827",
+          status: "ready",
+          alertedAt: 1_750_000_000_000,
+          updatedAt: 1_750_000_000_000,
+        },
+      },
+      fetchSnapshots: async () => ({
+        reachable: true,
+        snapshots: [
+          {
+            repo: "myk-org/pi-config",
+            stale: false,
+            prs: [makeReadyPr({ head: "sha-new", head_short: "sha-new", merge_ready: true })],
+            merged: [],
+          },
+        ],
+      }),
+    });
+
+    await watcher.pollOnce();
+    assert.equal(editAttempts, 1);
+    assert.equal(sent.length, 0);
+    assert.equal(watcher.getTrackedAlerts()[key]?.messageId, "msg-1");
+
+    await watcher.pollOnce();
+    assert.equal(editAttempts, 2);
+    assert.equal(sent.length, 1);
+    assert.equal(watcher.getTrackedAlerts()[key]?.messageId, "msg-2");
+    watcher.stop();
+  });
+
   it("reposts ready PR alerts when #pr-ready channel is replaced with a new channel ID", async () => {
     const sent: Array<{ channelId: string; payload: DiscordAlertMessagePayload }> = [];
     const key = prAlertKey("myk-org/pi-config", 1827);
@@ -764,7 +818,7 @@ describe("loopback Status Page discovery & HTTP polling (#1827)", () => {
     assert.equal(endpoint.port, 49123);
   });
 
-  it("uses concrete local interface IP from lockfile when verified against local network interfaces", () => {
+  it("uses concrete local interface IP from lockfile when matching configured statuspage_bind", () => {
     const homeDir = makeTempDir("sp-iface-");
     const piDir = path.join(homeDir, ".pi");
     fs.mkdirSync(piDir, { recursive: true });
@@ -777,6 +831,7 @@ describe("loopback Status Page discovery & HTTP polling (#1827)", () => {
     const endpoint = resolveStatusPageEndpoint({
       homeDir,
       env: { HOME: homeDir },
+      configuredBind: "192.168.10.25",
       interfaces: {
         eth0: [{ address: "192.168.10.25", netmask: "255.255.255.0", family: "IPv4", mac: "00:00:00:00:00:00", internal: false, cidr: "192.168.10.25/24" }],
       },
@@ -785,7 +840,29 @@ describe("loopback Status Page discovery & HTTP polling (#1827)", () => {
     assert.equal(endpoint.port, 49124);
   });
 
-  it("rejects untrusted remote IP in lockfile and falls back to 127.0.0.1", () => {
+  it("rejects non-loopback local interface IP in lockfile when statuspage_bind is loopback", () => {
+    const homeDir = makeTempDir("sp-unconfigured-iface-");
+    const piDir = path.join(homeDir, ".pi");
+    fs.mkdirSync(piDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(piDir, "statuspage-server.lock"),
+      JSON.stringify({ pid: process.pid, port: 49126, bind: "192.168.10.25" }),
+      "utf8",
+    );
+
+    const endpoint = resolveStatusPageEndpoint({
+      homeDir,
+      env: { HOME: homeDir },
+      configuredBind: "127.0.0.1",
+      interfaces: {
+        eth0: [{ address: "192.168.10.25", netmask: "255.255.255.0", family: "IPv4", mac: "00:00:00:00:00:00", internal: false, cidr: "192.168.10.25/24" }],
+      },
+    });
+    assert.equal(endpoint.host, "127.0.0.1");
+    assert.equal(endpoint.port, 49126);
+  });
+
+  it("rejects remote IP matching statuspage_bind when absent from local network interfaces", () => {
     const homeDir = makeTempDir("sp-untrusted-");
     const piDir = path.join(homeDir, ".pi");
     fs.mkdirSync(piDir, { recursive: true });
@@ -798,6 +875,7 @@ describe("loopback Status Page discovery & HTTP polling (#1827)", () => {
     const endpoint = resolveStatusPageEndpoint({
       homeDir,
       env: { HOME: homeDir },
+      configuredBind: "8.8.8.8",
       interfaces: {},
     });
     assert.equal(endpoint.host, "127.0.0.1");

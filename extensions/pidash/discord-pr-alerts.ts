@@ -352,16 +352,12 @@ function readLockfileText(lockPath: string): string | null {
   }
 }
 
-function isTrustedLocalBind(
-  bind: string | undefined | null,
-  configuredBind: string | null,
-  interfaces: NodeJS.Dict<os.NetworkInterfaceInfo[]> = os.networkInterfaces(),
+function isLocalInterfaceAddress(
+  ip: string,
+  interfaces: NodeJS.Dict<os.NetworkInterfaceInfo[]>,
 ): boolean {
-  const parsed = parseBindAddress(bind);
-  if (!parsed) return false;
-  if (isLoopbackBindAddress(parsed) || isWildcardBindAddress(parsed)) return true;
-  const normalized = normalizeIpAddress(parsed);
-  if (configuredBind && normalized === normalizeIpAddress(configuredBind)) return true;
+  const normalized = normalizeIpAddress(ip);
+  if (!normalized) return false;
   for (const entries of Object.values(interfaces)) {
     for (const entry of entries ?? []) {
       if (normalizeIpAddress(entry.address) === normalized) return true;
@@ -371,15 +367,36 @@ function isTrustedLocalBind(
 }
 
 /**
+ * Return true only when `bind` is loopback/wildcard (which always resolves to loopback) OR
+ * matches the user's explicit concrete `statuspage_bind` AND exists on a local network interface.
+ */
+function isVerifiedLocalBind(
+  bind: string | undefined | null,
+  configuredBind: string | null,
+  interfaces: NodeJS.Dict<os.NetworkInterfaceInfo[]> = os.networkInterfaces(),
+): boolean {
+  const parsed = parseBindAddress(bind);
+  if (!parsed) return false;
+  if (isLoopbackBindAddress(parsed) || isWildcardBindAddress(parsed)) return true;
+  if (!configuredBind) return false;
+  const parsedConfigured = parseBindAddress(configuredBind);
+  if (!parsedConfigured || isWildcardBindAddress(parsedConfigured)) return false;
+  const normalized = normalizeIpAddress(parsed);
+  if (!normalized || normalized !== normalizeIpAddress(parsedConfigured)) return false;
+  return isLocalInterfaceAddress(normalized, interfaces);
+}
+
+/**
  * Resolve the local Status Page host & port from `~/.pi/statuspage-server.lock`,
  * `PI_STATUSPAGE_PORT`, `statuspage_port` setting, or the default port (`47145`).
- * Supports loopback binds, wildcard binds (mapped to `127.0.0.1`/`::1`), and concrete
- * local interface binds verified against local network interfaces or `statuspage_bind`.
+ * Defaults strictly to loopback (`127.0.0.1`/`::1`) and only permits a concrete
+ * non-loopback address when it matches both `statuspage_bind` and a local interface.
  */
 export function resolveStatusPageEndpoint(opts: {
   homeDir?: string;
   cwd?: string;
   env?: Record<string, string | undefined>;
+  configuredBind?: string | null;
   interfaces?: NodeJS.Dict<os.NetworkInterfaceInfo[]>;
 } = {}): StatusPageEndpoint {
   const env = opts.env ?? process.env;
@@ -423,17 +440,19 @@ export function resolveStatusPageEndpoint(opts: {
     }
   }
 
-  let configuredBind: string | null = null;
-  try {
-    const settingBind = getSetting(cwd, "statuspage_bind");
-    if (typeof settingBind === "string" && settingBind.trim()) configuredBind = settingBind.trim();
-  } catch {
-    /* ignore settings lookup errors */
+  let configuredBind: string | null = opts.configuredBind !== undefined ? (opts.configuredBind?.trim() || null) : null;
+  if (opts.configuredBind === undefined) {
+    try {
+      const settingBind = getSetting(cwd, "statuspage_bind");
+      if (typeof settingBind === "string" && settingBind.trim()) configuredBind = settingBind.trim();
+    } catch {
+      /* ignore settings lookup errors */
+    }
   }
 
-  const preferredBind = lockBind && isTrustedLocalBind(lockBind, configuredBind, interfaces)
+  const preferredBind = lockBind && isVerifiedLocalBind(lockBind, configuredBind, interfaces)
     ? lockBind
-    : (configuredBind && isTrustedLocalBind(configuredBind, configuredBind, interfaces) ? configuredBind : "127.0.0.1");
+    : (configuredBind && isVerifiedLocalBind(configuredBind, configuredBind, interfaces) ? configuredBind : "127.0.0.1");
   const host = resolveLocalProbeHost(preferredBind);
   return { host, port: port ?? DEFAULT_STATUSPAGE_PORT };
 }
@@ -446,14 +465,18 @@ interface HttpJsonResponse {
   networkError?: boolean;
 }
 
-function fetchLoopbackJson(
+function fetchLocalStatusPageJson(
   host: string,
   port: number,
   urlPath: string,
   timeoutMs = DEFAULT_HTTP_TIMEOUT_MS,
-  allowedHost?: string,
+  verifyCtx?: { configuredBind: string | null; interfaces: NodeJS.Dict<os.NetworkInterfaceInfo[]> },
 ): Promise<HttpJsonResponse> {
-  if (!isLoopbackBindAddress(host) && (!allowedHost || normalizeIpAddress(host) !== normalizeIpAddress(allowedHost))) {
+  const hostAllowed = isLoopbackBindAddress(host) || (
+    verifyCtx !== undefined &&
+    isVerifiedLocalBind(host, verifyCtx.configuredBind, verifyCtx.interfaces)
+  );
+  if (!hostAllowed) {
     return Promise.resolve({ ok: false, statusCode: 0, error: "non-local host rejected" });
   }
   const safePath = normalizeLocalPath(urlPath);
@@ -564,16 +587,29 @@ export async function fetchStatusPageSnapshots(opts: {
   homeDir?: string;
   cwd?: string;
   env?: Record<string, string | undefined>;
+  configuredBind?: string | null;
+  interfaces?: NodeJS.Dict<os.NetworkInterfaceInfo[]>;
   timeoutMs?: number;
   log?: PrAlertLogger;
 } = {}): Promise<StatusPagePollResult> {
   const log = opts.log ?? defaultLog;
   const timeoutMs = opts.timeoutMs ?? DEFAULT_HTTP_TIMEOUT_MS;
-  const { host, port } = resolveStatusPageEndpoint(opts);
+  const interfaces = opts.interfaces ?? os.networkInterfaces();
+  let configuredBind: string | null = opts.configuredBind !== undefined ? (opts.configuredBind?.trim() || null) : null;
+  if (opts.configuredBind === undefined) {
+    try {
+      const settingBind = getSetting(opts.cwd ?? process.cwd(), "statuspage_bind");
+      if (typeof settingBind === "string" && settingBind.trim()) configuredBind = settingBind.trim();
+    } catch {
+      /* ignore settings lookup errors */
+    }
+  }
+  const verifyCtx = { configuredBind, interfaces };
+  const { host, port } = resolveStatusPageEndpoint({ ...opts, configuredBind, interfaces });
 
-  let reposRes = await fetchLoopbackJson(host, port, "/repos.json", timeoutMs, host);
+  let reposRes = await fetchLocalStatusPageJson(host, port, "/repos.json", timeoutMs, verifyCtx);
   if (!reposRes.ok && reposRes.statusCode === 404) {
-    reposRes = await fetchLoopbackJson(host, port, "/api/repos", timeoutMs, host);
+    reposRes = await fetchLocalStatusPageJson(host, port, "/api/repos", timeoutMs, verifyCtx);
   }
   if (!reposRes.ok) {
     if (!reposRes.networkError) {
@@ -605,7 +641,7 @@ export async function fetchStatusPageSnapshots(opts: {
       continue;
     }
 
-    const statusRes = await fetchLoopbackJson(host, port, statusPath, timeoutMs, host);
+    const statusRes = await fetchLocalStatusPageJson(host, port, statusPath, timeoutMs, verifyCtx);
     if (!statusRes.ok) {
       log.debug("failed to fetch repo status.json", { repo: fallbackName, statusPath, error: statusRes.error });
       continue;
@@ -799,7 +835,7 @@ export function createPrAlertWatcher(port: PrAlertWatcherPort): PrAlertWatcher {
         }
 
         // If a previous green alert exists for an older headSha (PR pushed and immediately ready again),
-        // silently mark the superseded message as updated so it does not stay green forever.
+        // silently mark the superseded message as updated before replacing the record; retry on transient failure.
         if (existing && existing.status === "ready" && existing.headSha !== headSha) {
           const supersededPayload = buildPrNotReadyEditMessage(
             existing,
@@ -807,7 +843,8 @@ export function createPrAlertWatcher(port: PrAlertWatcherPort): PrAlertWatcher {
             ts,
             headSha,
           );
-          await tryEditAlert(existing.channelId, existing.messageId, supersededPayload, { key, action: "supersede" });
+          const editRes = await tryEditAlert(existing.channelId, existing.messageId, supersededPayload, { key, action: "supersede" });
+          if (editRes === false) continue;
         }
 
         const payload = buildPrReadyAlertMessage({
