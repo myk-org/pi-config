@@ -91,11 +91,18 @@ class MountEntry:
         )
 
 
+@dataclass
+class _InFlightCheck:
+    event: threading.Event
+    result: bool = False
+
+
 _CACHE_LOCK = threading.Lock()
 _REACHABILITY_CACHE: dict[tuple[str, str, str, str], tuple[float, bool]] = {}
 _MOUNTS_CACHE: dict[str, tuple[float, tuple[MountEntry, ...]]] = {}
 _IN_FLIGHT_PROBES: dict[str, subprocess.Popen[bytes]] = {}
-_IN_FLIGHT_CHECKS: dict[tuple[str, str, str, str], threading.Event] = {}
+_IN_FLIGHT_DNS_PROBES: dict[tuple[str, int], threading.Thread] = {}
+_IN_FLIGHT_CHECKS: dict[tuple[str, str, str, str], _InFlightCheck] = {}
 
 
 def clear_caches() -> None:
@@ -104,6 +111,7 @@ def clear_caches() -> None:
         _REACHABILITY_CACHE.clear()
         _MOUNTS_CACHE.clear()
         _IN_FLIGHT_PROBES.clear()
+        _IN_FLIGHT_DNS_PROBES.clear()
         _IN_FLIGHT_CHECKS.clear()
 
 
@@ -372,21 +380,41 @@ def _connect_tcp(host: str, port: int, timeout: float) -> bool:
 
 
 def _probe_tcp(host: str, port: int, timeout: float) -> bool:
-    """Run a strictly time-bounded TCP probe (including bounding DNS lookup for hostnames)."""
+    """Run a strictly time-bounded TCP probe (including deduplicated bounded DNS lookup for hostnames)."""
     bounded = max(0.05, timeout)
     if _valid_ip_literal(host) is not None:
         return _connect_tcp(host, port, bounded)
 
     # Non-IP hostnames call libc getaddrinfo() synchronously before TCP connect, which ignores
-    # socket timeouts when DNS is unreachable off-LAN. Bound the lookup with a daemon thread.
-    result = [False]
-    done = threading.Event()
+    # socket timeouts when DNS is unreachable off-LAN. Deduplicate stalled lookups per (host, port)
+    # so repeated probes never accumulate blocked daemon threads.
+    key = (host.lower(), port)
+    with _CACHE_LOCK:
+        existing = _IN_FLIGHT_DNS_PROBES.get(key)
+        if existing is not None:
+            if existing.is_alive():
+                log.debug("network_mount_dns_tcp_probe_still_stalled host=%s port=%d", host, port)
+                return False
+            _IN_FLIGHT_DNS_PROBES.pop(key, None)
 
-    def _worker() -> None:
-        result[0] = _connect_tcp(host, port, bounded)
-        done.set()
+        result = [False]
+        done = threading.Event()
+        worker_ref: list[threading.Thread] = []
 
-    threading.Thread(target=_worker, name="mount-dns-tcp-probe", daemon=True).start()
+        def _worker() -> None:
+            try:
+                result[0] = _connect_tcp(host, port, bounded)
+            finally:
+                with _CACHE_LOCK:
+                    if worker_ref and _IN_FLIGHT_DNS_PROBES.get(key) is worker_ref[0]:
+                        _IN_FLIGHT_DNS_PROBES.pop(key, None)
+                done.set()
+
+        worker = threading.Thread(target=_worker, name="mount-dns-tcp-probe", daemon=True)
+        worker_ref.append(worker)
+        _IN_FLIGHT_DNS_PROBES[key] = worker
+        worker.start()
+
     if not done.wait(timeout=bounded):
         log.debug("network_mount_dns_tcp_probe_timeout host=%s port=%d timeout=%.2fs", host, port, bounded)
         return False
@@ -483,48 +511,36 @@ def is_network_mount_reachable(
     cache_key = (mount.mountpoint, mount.fstype, mount.source, mount.options)
     now = time.monotonic()
 
-    wait_event: threading.Event | None = None
-    own_event: threading.Event | None = None
+    wait_check: _InFlightCheck | None = None
+    own_check: _InFlightCheck | None = None
     with _CACHE_LOCK:
         hit = _cached_reachability(cache_key, now, cache_ttl=cache_ttl, reachable_cache_ttl=reachable_cache_ttl)
         if hit is not None:
             return hit
-        existing_event = _IN_FLIGHT_CHECKS.get(cache_key)
-        if existing_event is not None:
-            wait_event = existing_event
+        existing_check = _IN_FLIGHT_CHECKS.get(cache_key)
+        if existing_check is not None:
+            wait_check = existing_check
         else:
-            own_event = threading.Event()
-            _IN_FLIGHT_CHECKS[cache_key] = own_event
+            own_check = _InFlightCheck(event=threading.Event())
+            _IN_FLIGHT_CHECKS[cache_key] = own_check
 
-    if wait_event is not None:
-        wait_event.wait(timeout=max(0.2, tcp_timeout + subprocess_timeout + 0.2))
-        with _CACHE_LOCK:
-            hit = _cached_reachability(
-                cache_key, time.monotonic(), cache_ttl=cache_ttl, reachable_cache_ttl=reachable_cache_ttl
-            )
-            if hit is not None:
-                return hit
+    if wait_check is not None:
+        if wait_check.event.wait(timeout=max(0.2, tcp_timeout + subprocess_timeout + 0.2)):
+            return wait_check.result
         return False
 
+    reachable = False
     try:
-        reachable: bool
         if mount.fstype in NFS_FS_TYPES:
             endpoint = extract_nfs_endpoint(mount)
             if endpoint is not None:
-                # Fast TCP probe fails off-LAN in <=tcp_timeout without spawning a child;
-                # when TCP succeeds, also verify the mount responds to stat in an isolated child
-                # so a listening server with a wedged export still cannot hang this process.
-                reachable = _probe_tcp(endpoint[0], endpoint[1], tcp_timeout) and _probe_subprocess(
-                    mount.mountpoint, subprocess_timeout
-                )
+                reachable = _probe_tcp(endpoint[0], endpoint[1], tcp_timeout)
             else:
                 reachable = _probe_subprocess(mount.mountpoint, subprocess_timeout)
         elif mount.fstype in CIFS_FS_TYPES:
             endpoint = extract_cifs_endpoint(mount)
             if endpoint is not None:
-                reachable = _probe_tcp(endpoint[0], endpoint[1], tcp_timeout) and _probe_subprocess(
-                    mount.mountpoint, subprocess_timeout
-                )
+                reachable = _probe_tcp(endpoint[0], endpoint[1], tcp_timeout)
             else:
                 reachable = _probe_subprocess(mount.mountpoint, subprocess_timeout)
         else:
@@ -535,11 +551,12 @@ def is_network_mount_reachable(
                 _REACHABILITY_CACHE[cache_key] = (time.monotonic(), reachable)
         return reachable
     finally:
-        if own_event is not None:
+        if own_check is not None:
+            own_check.result = reachable
             with _CACHE_LOCK:
-                if _IN_FLIGHT_CHECKS.get(cache_key) is own_event:
+                if _IN_FLIGHT_CHECKS.get(cache_key) is own_check:
                     _IN_FLIGHT_CHECKS.pop(cache_key, None)
-            own_event.set()
+            own_check.event.set()
 
 
 def get_unreachable_network_mount(
