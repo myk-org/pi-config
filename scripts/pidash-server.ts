@@ -41,7 +41,9 @@ import {
 } from "./pidash-session-state.ts";
 import { setupDiscordBot, type DiscordBotHandle } from "./pidash-discord.ts";
 import { createPidashApiRouter } from "./pidash-api.ts";
-import { createVoiceTranscribeRouter } from "../extensions/pidash/voice-route.ts";
+import { loadMergedDiscordEnv } from "../extensions/pidash/discord-config.ts";
+import { resolveVoiceSttConfig } from "../extensions/pidash/discord-voice.ts";
+import { createVoiceSessionTokenStore, createVoiceTranscribeRouter } from "../extensions/pidash/voice-route.ts";
 import { applyActivityEvent, initialActivityState, shouldAcceptActivityEvent } from "../extensions/pidash/activity-state.ts";
 import { createLogger } from "../extensions/shared/logger.ts";
 
@@ -494,7 +496,30 @@ function handlePiMessage(ws: any, parsed: any, getPiClient: () => any, setPiClie
   }
 }
 
+function sendVoiceCapabilities(ws: any, remoteAddress: string | undefined): void {
+  const sttConfigured =
+    resolveVoiceSttConfig(loadMergedDiscordEnv(process.env, process.env.HOME)).backend !== null;
+  const token = sttConfigured ? voiceTokenStore.issue(ws, remoteAddress) : null;
+  if (!token) voiceTokenStore.revoke(ws);
+  const enabled = Boolean(token && sttConfigured);
+  try {
+    ws.send(
+      JSON.stringify({
+        type: "voice_capabilities",
+        enabled,
+        ...(enabled && token ? { token } : {}),
+      }),
+    );
+  } catch {
+    // ignore send failures on closing sockets
+  }
+}
+
 function handleBrowserMessage(ws: any, parsed: any): void {
+  if (parsed?.type === "voice-capabilities") {
+    sendVoiceCapabilities(ws, browserRemoteAddrMap.get(ws));
+    return;
+  }
   handlePidashBrowserMessage({
     ws,
     parsed,
@@ -504,6 +529,8 @@ function handleBrowserMessage(ws: any, parsed: any): void {
     onLog: log,
   });
 }
+
+const voiceTokenStore = createVoiceSessionTokenStore();
 
 const pidashApiRouter = createPidashApiRouter({
   getPort: () => port,
@@ -519,6 +546,7 @@ const pidashApiRouter = createPidashApiRouter({
 const voiceTranscribeRouter = createVoiceTranscribeRouter({
   getPort: () => port,
   getBind: () => listenAddress,
+  verifyToken: (token, remoteAddress) => voiceTokenStore.verify(token, remoteAddress),
 });
 
 const { piClients, browserClients, browserWatchMap, broadcastToBrowsers, sendToMatchingBrowsers, getStartupError, start } = createDaemonServer({
@@ -611,9 +639,13 @@ const { piClients, browserClients, browserWatchMap, broadcastToBrowsers, sendToM
 
   onBrowserConnect: (ws, req) => {
     browserWatchMap.set(ws, null);
-    if (req?.socket?.remoteAddress) {
-      browserRemoteAddrMap.set(ws, req.socket.remoteAddress);
+    const remoteAddress = req?.socket?.remoteAddress;
+    if (remoteAddress) {
+      browserRemoteAddrMap.set(ws, remoteAddress);
     }
+    sendVoiceCapabilities(ws, remoteAddress);
+    ws.on("close", () => voiceTokenStore.revoke(ws));
+    ws.on("error", () => voiceTokenStore.revoke(ws));
   },
 
   onBrowserMessage: handleBrowserMessage,

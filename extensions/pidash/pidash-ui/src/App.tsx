@@ -69,6 +69,7 @@ export function App() {
   const [showSettings, setShowSettings] = useState(false);
   const [showNewSession, setShowNewSession] = useState(false);
   const [voiceInputEnabled, setVoiceInputEnabled] = useState(false);
+  const [voiceAuthToken, setVoiceAuthToken] = useState<string | null>(null);
   const saved = useRef(loadState());
   const pendingDeepLinkRef = useRef<PidashDeepLinkTarget | null | undefined>(undefined);
   if (pendingDeepLinkRef.current === undefined) {
@@ -226,24 +227,26 @@ export function App() {
     });
   }, [sidebarWidth, sidebarCollapsed, session, activePanel]);
 
-  // Refresh voice STT capability flag on mount and reconnect without exposing model/provider secrets.
+  // Receive loopback-authenticated voice capability & ephemeral session token over /ws/browser.
   useEffect(() => {
-    if (typeof fetch !== "function") return;
-    const controller = new AbortController();
-    fetch("/api/discord", { cache: "no-store", signal: controller.signal })
-      .then((res) => (res.ok ? res.json() : null))
-      .then((data: { voiceSttConfigured?: unknown } | null) => {
-        if (!controller.signal.aborted) {
-          setVoiceInputEnabled(data?.voiceSttConfigured === true);
-        }
-      })
-      .catch((err) => {
-        if ((err as { name?: string })?.name !== "AbortError") {
-          log.debug("failed to fetch voice capability", { error: String(err) });
-        }
-      });
-    return () => controller.abort();
-  }, [connected]);
+    return onMessage((msg) => {
+      if (msg?.type === "voice_capabilities") {
+        const token = typeof msg.token === "string" && msg.token.length > 0 ? msg.token : null;
+        const enabled = msg.enabled === true && token !== null;
+        setVoiceInputEnabled(enabled);
+        setVoiceAuthToken(enabled ? token : null);
+      }
+    });
+  }, [onMessage]);
+
+  useEffect(() => {
+    if (!connected) {
+      setVoiceInputEnabled(false);
+      setVoiceAuthToken(null);
+      return;
+    }
+    send({ type: "voice-capabilities" });
+  }, [connected, send]);
 
   // Reset restore state on disconnect so we re-watch after server restart
   useEffect(() => {
@@ -518,10 +521,12 @@ export function App() {
               </div>
             )}
             <InputBar
+              sessionId={selectedSession?.sessionId}
               disabled={!selectedSession?.active}
               streaming={streaming}
               readOnly={isReadOnlySubagent}
               voiceInputEnabled={voiceInputEnabled}
+              voiceAuthToken={voiceAuthToken}
               readOnlyLabel={
                 isReadOnlySubagent
                   ? selectedSession?.active

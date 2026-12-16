@@ -48,29 +48,35 @@ export function resolveVoiceUploadMimeType(
 export interface VoiceCapabilityState {
   visible: boolean;
   enabled: boolean;
-  disabledReason: string | null;
 }
 
+/**
+ * Mic button is visible and enabled ONLY when STT is configured with a live
+ * auth token AND the browser exposes both `getUserMedia` and `MediaRecorder`.
+ * Gracefully hidden whenever STT is unconfigured or recording is unsupported.
+ */
 export function getVoiceCapabilityState(opts: {
   voiceInputEnabled: boolean;
   hasMediaDevices: boolean;
   hasMediaRecorder: boolean;
-  isSecureContext?: boolean;
 }): VoiceCapabilityState {
-  if (!opts.voiceInputEnabled) {
-    return { visible: false, enabled: false, disabledReason: null };
+  if (!opts.voiceInputEnabled || !opts.hasMediaDevices || !opts.hasMediaRecorder) {
+    return { visible: false, enabled: false };
   }
-  if (!opts.hasMediaDevices || !opts.hasMediaRecorder) {
-    return {
-      visible: true,
-      enabled: false,
-      disabledReason:
-        opts.isSecureContext === false
-          ? "Voice input requires a secure context (HTTPS or localhost)"
-          : "Microphone recording is unavailable in this browser",
-    };
-  }
-  return { visible: true, enabled: true, disabledReason: null };
+  return { visible: true, enabled: true };
+}
+
+/**
+ * Clamp elapsed recording duration in milliseconds into `[0, maxDurationSec]`
+ * using floor semantics so recordings auto-stopped at the 5-minute mark are
+ * never discarded by timer jitter or rounding up to 301s.
+ */
+export function clampVoiceDurationSec(
+  elapsedMs: number,
+  maxDurationSec = MAX_VOICE_DURATION_SEC,
+): number {
+  if (!Number.isFinite(elapsedMs) || elapsedMs <= 0) return 0;
+  return Math.min(maxDurationSec, Math.floor(elapsedMs / 1000));
 }
 
 export function formatVoiceDuration(totalSeconds: number): string {

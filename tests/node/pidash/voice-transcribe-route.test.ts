@@ -2,10 +2,11 @@ import assert from "node:assert/strict";
 import * as fs from "node:fs";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import * as path from "node:path";
-import { Readable } from "node:stream";
+import { PassThrough, Readable } from "node:stream";
 import { describe, it } from "node:test";
 import { MAX_AUDIO_BYTES } from "../../../extensions/shared/chat/chat-attachments.ts";
 import {
+  extractAudioDurationSec,
   isAllowedBrowserVoiceMimeType,
   MAX_VOICE_DURATION_SEC,
   normalizeAudioMimeType,
@@ -15,12 +16,15 @@ import {
   validateBrowserVoiceUpload,
 } from "../../../extensions/pidash/discord-voice.ts";
 import {
+  createVoiceSessionTokenStore,
   createVoiceTranscribeRouter,
+  VOICE_TOKEN_HEADER,
   VOICE_TRANSCRIBE_ROUTE,
 } from "../../../extensions/pidash/voice-route.ts";
 import { createPidashApiRouter, type PidashApiDeps } from "../../../scripts/pidash-api.ts";
 import type { PiClient } from "../../../scripts/pidash-session-state.ts";
 import {
+  clampVoiceDurationSec,
   formatVoiceDuration,
   getVoiceCapabilityState,
   insertTranscriptIntoPrompt,
@@ -36,6 +40,65 @@ interface MockResponse {
   json: () => any;
 }
 
+const VALID_TEST_TOKEN = "a".repeat(64);
+const allowAllTokens = (token: string | undefined) => token === VALID_TEST_TOKEN;
+
+function buildMinimalOggOpusBuffer(durationSec: number): Buffer {
+  // Page 0: OpusHead identification header (granule 0)
+  const opusHead = Buffer.from("OpusHead\x01\x01\x00\x00\x80\xbb\x00\x00\x00\x00\x00", "latin1");
+  const page0 = Buffer.alloc(27 + 1 + opusHead.length);
+  page0.write("OggS", 0, "ascii");
+  page0.writeBigInt64LE(0n, 6);
+  page0[26] = 1;
+  page0[27] = opusHead.length;
+  opusHead.copy(page0, 28);
+
+  // Page 1: audio data page with granule position = durationSec * 48000
+  const payload = Buffer.from("opus-frame");
+  const page1 = Buffer.alloc(27 + 1 + payload.length);
+  page1.write("OggS", 0, "ascii");
+  page1.writeBigInt64LE(BigInt(Math.round(durationSec * 48_000)), 6);
+  page1[26] = 1;
+  page1[27] = payload.length;
+  payload.copy(page1, 28);
+
+  return Buffer.concat([page0, page1]);
+}
+
+function buildMinimalMp4Buffer(durationSec: number): Buffer {
+  const timescale = 1000;
+  const mvhd = Buffer.alloc(28);
+  mvhd.writeUInt32BE(28, 0);
+  mvhd.write("mvhd", 4, "ascii");
+  mvhd[8] = 0; // version 0
+  mvhd.writeUInt32BE(timescale, 20);
+  mvhd.writeUInt32BE(Math.round(durationSec * timescale), 24);
+
+  const moov = Buffer.alloc(8 + mvhd.length);
+  moov.writeUInt32BE(moov.length, 0);
+  moov.write("moov", 4, "ascii");
+  mvhd.copy(moov, 8);
+  return moov;
+}
+
+function buildMinimalWebmClusterBuffer(durationSec: number): Buffer {
+  // EBML header (0x1A45DFA3, size 0 -> 0x80)
+  const ebmlHeader = Buffer.from([0x1a, 0x45, 0xdf, 0xa3, 0x80]);
+  // Cluster (0x1F43B675) containing Timestamp (0xE7, size 4 -> 0x84, ms uint32 BE)
+  const tsVal = Buffer.alloc(4);
+  tsVal.writeUInt32BE(Math.round(durationSec * 1000), 0);
+  const tsElem = Buffer.concat([Buffer.from([0xe7, 0x84]), tsVal]);
+  const cluster = Buffer.concat([
+    Buffer.from([0x1f, 0x43, 0xb6, 0x75, 0x80 | tsElem.length]),
+    tsElem,
+  ]);
+  const segment = Buffer.concat([
+    Buffer.from([0x18, 0x53, 0x80, 0x67, 0x80 | cluster.length]),
+    cluster,
+  ]);
+  return Buffer.concat([ebmlHeader, segment]);
+}
+
 function invokeVoiceRoute(
   router: ReturnType<typeof createVoiceTranscribeRouter>,
   opts: {
@@ -45,10 +108,12 @@ function invokeVoiceRoute(
     host?: string;
     origin?: string;
     secFetchSite?: string;
+    token?: string | null;
     contentType?: string;
     contentLength?: string;
-    durationSec?: string;
+    durationSec?: string | null;
     chunks?: Buffer[];
+    stream?: Readable;
   } = {},
 ): Promise<{ handled: boolean; response: MockResponse }> {
   return new Promise((resolve) => {
@@ -62,11 +127,16 @@ function invokeVoiceRoute(
     };
     if (opts.origin !== undefined) reqHeaders.origin = opts.origin;
     if (opts.secFetchSite !== undefined) reqHeaders["sec-fetch-site"] = opts.secFetchSite;
+    if (opts.token !== null) {
+      reqHeaders[VOICE_TOKEN_HEADER] = opts.token ?? VALID_TEST_TOKEN;
+    }
     if (opts.contentType !== undefined) reqHeaders["content-type"] = opts.contentType;
     if (opts.contentLength !== undefined) reqHeaders["content-length"] = opts.contentLength;
-    if (opts.durationSec !== undefined) reqHeaders["x-voice-duration-sec"] = opts.durationSec;
+    if (opts.durationSec !== null) {
+      reqHeaders["x-voice-duration-sec"] = opts.durationSec ?? "5";
+    }
 
-    const stream = Readable.from(opts.chunks ?? []);
+    const stream = opts.stream ?? Readable.from(opts.chunks ?? []);
     const req = Object.assign(stream, {
       method: opts.method ?? "POST",
       url: opts.urlPath ?? VOICE_TRANSCRIBE_ROUTE,
@@ -217,6 +287,21 @@ describe("browser voice upload validation", () => {
     });
   });
 
+  it("extracts Ogg Opus duration from granule position", () => {
+    const ogg = buildMinimalOggOpusBuffer(360);
+    assert.equal(extractAudioDurationSec(ogg, "audio/ogg"), 360);
+  });
+
+  it("extracts MP4 duration from mvhd box", () => {
+    const mp4 = buildMinimalMp4Buffer(420);
+    assert.equal(extractAudioDurationSec(mp4, "audio/mp4"), 420);
+  });
+
+  it("extracts WebM duration from Cluster Timestamp", () => {
+    const webm = buildMinimalWebmClusterBuffer(345);
+    assert.equal(extractAudioDurationSec(webm, "audio/webm"), 345);
+  });
+
   it("sends normalized audio/webm inlineData MIME to Gemini", async () => {
     let seenMime = "";
     const config = resolveVoiceSttConfig({
@@ -315,18 +400,44 @@ describe("browser voice upload validation", () => {
   });
 });
 
+describe("voice session token store", () => {
+  it("issues verifiable token only for loopback clients", () => {
+    const store = createVoiceSessionTokenStore();
+    const wsLocal = {};
+    const wsRemote = {};
+    assert.equal(store.issue(wsRemote, "192.168.1.50"), null);
+    const token = store.issue(wsLocal, "::ffff:127.0.0.1");
+    assert.ok(token && token.length === 64);
+    assert.equal(store.verify(token, "127.0.0.1"), true);
+    assert.equal(store.verify(token, "192.168.1.50"), false);
+  });
+
+  it("revokes session token when WebSocket disconnects", () => {
+    const store = createVoiceSessionTokenStore();
+    const ws = {};
+    const token = store.issue(ws, "127.0.0.1");
+    assert.equal(store.verify(token ?? undefined, "127.0.0.1"), true);
+    store.revoke(ws);
+    assert.equal(store.verify(token ?? undefined, "127.0.0.1"), false);
+  });
+});
+
 describe("POST /api/voice/transcribe route", () => {
   it("ignores unrelated routes", async () => {
-    const router = createVoiceTranscribeRouter({ getPort: () => 19190 });
+    const router = createVoiceTranscribeRouter({ getPort: () => 19190, verifyToken: allowAllTokens });
     const { handled } = await invokeVoiceRoute(router, { urlPath: "/api/other" });
     assert.equal(handled, false);
   });
 
-  it("rejects non-loopback clients when bound loopback", async () => {
-    const router = createVoiceTranscribeRouter({ getPort: () => 19190, getBind: () => "127.0.0.1" });
+  it("rejects non-loopback clients even when daemon bind is 0.0.0.0", async () => {
+    const router = createVoiceTranscribeRouter({
+      getPort: () => 19190,
+      getBind: () => "0.0.0.0",
+      verifyToken: allowAllTokens,
+    });
     const { response } = await invokeVoiceRoute(router, {
       remoteAddress: "192.168.1.44",
-      host: "127.0.0.1:19190",
+      host: "192.168.1.10:19190",
       contentType: "audio/webm",
       chunks: [Buffer.from("abc")],
     });
@@ -335,7 +446,11 @@ describe("POST /api/voice/transcribe route", () => {
   });
 
   it("rejects DNS-rebinding Host headers", async () => {
-    const router = createVoiceTranscribeRouter({ getPort: () => 19190, getBind: () => "0.0.0.0" });
+    const router = createVoiceTranscribeRouter({
+      getPort: () => 19190,
+      getBind: () => "0.0.0.0",
+      verifyToken: allowAllTokens,
+    });
     const { response } = await invokeVoiceRoute(router, {
       host: "evil.example.com:19190",
       contentType: "audio/webm",
@@ -344,11 +459,14 @@ describe("POST /api/voice/transcribe route", () => {
     assert.equal(response.statusCode, 403);
   });
 
-  it("rejects cross-origin Origin headers", async () => {
-    const router = createVoiceTranscribeRouter({ getPort: () => 19190, getBind: () => "0.0.0.0" });
+  it("rejects non-loopback Origin headers", async () => {
+    const router = createVoiceTranscribeRouter({
+      getPort: () => 19190,
+      getBind: () => "0.0.0.0",
+      verifyToken: allowAllTokens,
+    });
     const { response } = await invokeVoiceRoute(router, {
-      remoteAddress: "192.168.1.50",
-      host: "192.168.1.10:19190",
+      host: "127.0.0.1:19190",
       origin: "https://attacker.example",
       contentType: "audio/webm",
       chunks: [Buffer.from("abc")],
@@ -357,7 +475,7 @@ describe("POST /api/voice/transcribe route", () => {
   });
 
   it("rejects cross-site Sec-Fetch-Site requests", async () => {
-    const router = createVoiceTranscribeRouter({ getPort: () => 19190 });
+    const router = createVoiceTranscribeRouter({ getPort: () => 19190, verifyToken: allowAllTokens });
     const { response } = await invokeVoiceRoute(router, {
       secFetchSite: "cross-site",
       contentType: "audio/webm",
@@ -367,16 +485,36 @@ describe("POST /api/voice/transcribe route", () => {
   });
 
   it("rejects GET requests with HTTP 405", async () => {
-    const router = createVoiceTranscribeRouter({ getPort: () => 19190 });
+    const router = createVoiceTranscribeRouter({ getPort: () => 19190, verifyToken: allowAllTokens });
     const { response } = await invokeVoiceRoute(router, { method: "GET" });
     assert.equal(response.statusCode, 405);
     assert.equal(response.headers.allow, "POST");
+  });
+
+  it("rejects unauthenticated requests missing session token with HTTP 401", async () => {
+    const router = createVoiceTranscribeRouter({
+      getPort: () => 19190,
+      verifyToken: allowAllTokens,
+      resolveConfig: () =>
+        resolveVoiceSttConfig({
+          DISCORD_VOICE_STT_PROVIDER: "openai",
+          DISCORD_VOICE_STT_API_KEY: "test-key", // pragma: allowlist secret
+        }),
+    });
+    const { response } = await invokeVoiceRoute(router, {
+      token: null,
+      contentType: "audio/webm",
+      chunks: [Buffer.from("abc")],
+    });
+    assert.equal(response.statusCode, 401);
+    assert.equal(response.json().ok, false);
   });
 
   it("returns HTTP 503 when STT is unconfigured despite ambient OS API keys", async () => {
     const emptyHome = makeTempDir("voice-route-unconfigured-");
     const router = createVoiceTranscribeRouter({
       getPort: () => 19190,
+      verifyToken: allowAllTokens,
       homeDir: emptyHome,
       env: {
         HOME: emptyHome,
@@ -395,9 +533,29 @@ describe("POST /api/voice/transcribe route", () => {
     assert.ok(!response.bodyText.includes("ambient-gemini-secret"));
   });
 
+  it("returns HTTP 400 when X-Voice-Duration-Sec header is missing", async () => {
+    const router = createVoiceTranscribeRouter({
+      getPort: () => 19190,
+      verifyToken: allowAllTokens,
+      resolveConfig: () =>
+        resolveVoiceSttConfig({
+          DISCORD_VOICE_STT_PROVIDER: "openai",
+          DISCORD_VOICE_STT_API_KEY: "test-key", // pragma: allowlist secret
+        }),
+    });
+    const { response } = await invokeVoiceRoute(router, {
+      contentType: "audio/webm",
+      durationSec: null,
+      chunks: [Buffer.from("audio")],
+    });
+    assert.equal(response.statusCode, 400);
+    assert.equal(response.json().ok, false);
+  });
+
   it("returns HTTP 415 for unsupported Content-Type", async () => {
     const router = createVoiceTranscribeRouter({
       getPort: () => 19190,
+      verifyToken: allowAllTokens,
       resolveConfig: () =>
         resolveVoiceSttConfig({
           DISCORD_VOICE_STT_PROVIDER: "openai",
@@ -415,6 +573,7 @@ describe("POST /api/voice/transcribe route", () => {
   it("returns HTTP 400 when X-Voice-Duration-Sec exceeds limit", async () => {
     const router = createVoiceTranscribeRouter({
       getPort: () => 19190,
+      verifyToken: allowAllTokens,
       maxDurationSec: 60,
       resolveConfig: () =>
         resolveVoiceSttConfig({
@@ -431,9 +590,30 @@ describe("POST /api/voice/transcribe route", () => {
     assert.equal(response.json().ok, false);
   });
 
+  it("rejects long Ogg Opus recordings when caller underreports X-Voice-Duration-Sec", async () => {
+    const router = createVoiceTranscribeRouter({
+      getPort: () => 19190,
+      verifyToken: allowAllTokens,
+      maxDurationSec: 300,
+      resolveConfig: () =>
+        resolveVoiceSttConfig({
+          DISCORD_VOICE_STT_PROVIDER: "openai",
+          DISCORD_VOICE_STT_API_KEY: "test-key", // pragma: allowlist secret
+        }),
+    });
+    const { response } = await invokeVoiceRoute(router, {
+      contentType: "audio/ogg;codecs=opus",
+      durationSec: "5",
+      chunks: [buildMinimalOggOpusBuffer(360)],
+    });
+    assert.equal(response.statusCode, 400);
+    assert.equal(response.json().ok, false);
+  });
+
   it("returns HTTP 400 when uploaded audio body is empty", async () => {
     const router = createVoiceTranscribeRouter({
       getPort: () => 19190,
+      verifyToken: allowAllTokens,
       resolveConfig: () =>
         resolveVoiceSttConfig({
           DISCORD_VOICE_STT_PROVIDER: "openai",
@@ -451,6 +631,7 @@ describe("POST /api/voice/transcribe route", () => {
   it("returns HTTP 413 when streamed body exceeds maxAudioBytes", async () => {
     const router = createVoiceTranscribeRouter({
       getPort: () => 19190,
+      verifyToken: allowAllTokens,
       maxAudioBytes: 32,
       resolveConfig: () =>
         resolveVoiceSttConfig({
@@ -463,7 +644,37 @@ describe("POST /api/voice/transcribe route", () => {
       chunks: [Buffer.alloc(20, 1), Buffer.alloc(20, 2)],
     });
     assert.equal(response.statusCode, 413);
+    assert.equal(response.headers.connection, "close");
     assert.equal(response.json().ok, false);
+  });
+
+  it("returns HTTP 408 on stalled upload without leaking concurrency slot", async () => {
+    const router = createVoiceTranscribeRouter({
+      getPort: () => 19190,
+      verifyToken: allowAllTokens,
+      maxConcurrent: 1,
+      uploadTimeoutMs: 30,
+      resolveConfig: () =>
+        resolveVoiceSttConfig({
+          DISCORD_VOICE_STT_PROVIDER: "openai",
+          DISCORD_VOICE_STT_API_KEY: "test-key", // pragma: allowlist secret
+        }),
+      transcribeImpl: async () => ({ ok: true, transcript: "recovered", backend: "http" }),
+    });
+
+    const stalled = new PassThrough();
+    const timeoutRes = await invokeVoiceRoute(router, {
+      contentType: "audio/webm",
+      stream: stalled,
+    });
+    assert.equal(timeoutRes.response.statusCode, 408);
+
+    const followUp = await invokeVoiceRoute(router, {
+      contentType: "audio/webm",
+      chunks: [Buffer.from("ok")],
+    });
+    assert.equal(followUp.response.statusCode, 200);
+    assert.equal(followUp.response.json().transcript, "recovered");
   });
 
   it("transcribes audio/webm using discord.env ${VAR} expansion", async () => {
@@ -483,6 +694,7 @@ describe("POST /api/voice/transcribe route", () => {
     let seenHeaderKey = "";
     const router = createVoiceTranscribeRouter({
       getPort: () => 19190,
+      verifyToken: allowAllTokens,
       homeDir,
       env: { HOME: homeDir, GEMINI_API_KEY: secretKey },
       fetchImpl: async (_url, init) => {
@@ -507,11 +719,11 @@ describe("POST /api/voice/transcribe route", () => {
     assert.ok(!response.bodyText.includes(secretKey));
   });
 
-  it("redacts upstream error details on HTTP 502 over LAN", async () => {
+  it("redacts upstream error details on HTTP 502", async () => {
     const secretKey = "openai-secret-never-return"; // pragma: allowlist secret
     const router = createVoiceTranscribeRouter({
       getPort: () => 19190,
-      getBind: () => "0.0.0.0",
+      verifyToken: allowAllTokens,
       resolveConfig: () =>
         resolveVoiceSttConfig({
           DISCORD_VOICE_STT_PROVIDER: "openai",
@@ -522,9 +734,6 @@ describe("POST /api/voice/transcribe route", () => {
     });
 
     const { response } = await invokeVoiceRoute(router, {
-      remoteAddress: "192.168.1.50",
-      host: "192.168.1.10:19190",
-      origin: "http://192.168.1.10:19190",
       contentType: "audio/ogg;codecs=opus",
       chunks: [Buffer.from("ogg-bytes")],
     });
@@ -542,6 +751,7 @@ describe("POST /api/voice/transcribe route", () => {
 
     const router = createVoiceTranscribeRouter({
       getPort: () => 19190,
+      verifyToken: allowAllTokens,
       maxConcurrent: 1,
       resolveConfig: () =>
         resolveVoiceSttConfig({
@@ -640,20 +850,27 @@ describe("InputBar voice input helpers", () => {
         hasMediaDevices: true,
         hasMediaRecorder: true,
       }),
-      { visible: false, enabled: false, disabledReason: null },
+      { visible: false, enabled: false },
     );
   });
 
-  it("disables mic control with HTTPS hint on insecure contexts", () => {
-    const state = getVoiceCapabilityState({
-      voiceInputEnabled: true,
-      hasMediaDevices: false,
-      hasMediaRecorder: true,
-      isSecureContext: false,
-    });
-    assert.equal(state.visible, true);
-    assert.equal(state.enabled, false);
-    assert.match(state.disabledReason ?? "", /HTTPS or localhost/);
+  it("hides mic control when browser lacks MediaDevices or MediaRecorder", () => {
+    assert.deepEqual(
+      getVoiceCapabilityState({
+        voiceInputEnabled: true,
+        hasMediaDevices: false,
+        hasMediaRecorder: true,
+      }),
+      { visible: false, enabled: false },
+    );
+    assert.deepEqual(
+      getVoiceCapabilityState({
+        voiceInputEnabled: true,
+        hasMediaDevices: true,
+        hasMediaRecorder: false,
+      }),
+      { visible: false, enabled: false },
+    );
   });
 
   it("enables mic control when STT with MediaRecorder is available", () => {
@@ -662,10 +879,15 @@ describe("InputBar voice input helpers", () => {
         voiceInputEnabled: true,
         hasMediaDevices: true,
         hasMediaRecorder: true,
-        isSecureContext: true,
       }),
-      { visible: true, enabled: true, disabledReason: null },
+      { visible: true, enabled: true },
     );
+  });
+
+  it("clamps elapsed recording duration to MAX_VOICE_DURATION_SEC on auto-stop jitter", () => {
+    assert.equal(clampVoiceDurationSec(0), 0);
+    assert.equal(clampVoiceDurationSec(4_900), 4);
+    assert.equal(clampVoiceDurationSec(300_600), MAX_VOICE_DURATION_SEC);
   });
 
   it("formats recording durations as mm:ss", () => {

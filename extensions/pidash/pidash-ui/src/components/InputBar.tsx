@@ -1,8 +1,9 @@
 import { useRef, useCallback, useState, useEffect, useMemo } from "react";
 import { Button } from "@ui/button";
-import { Send, Square, Paperclip, Mic, MicOff, X, Check, Loader2 } from "lucide-react";
+import { Send, Square, Paperclip, Mic, X, Check, Loader2 } from "lucide-react";
 import { createLogger } from "@/lib/create-logger";
 import {
+  clampVoiceDurationSec,
   formatVoiceDuration,
   getVoiceCapabilityState,
   insertTranscriptIntoPrompt,
@@ -14,18 +15,20 @@ import {
 const log = createLogger("InputBar");
 
 interface Props {
+  sessionId?: string;
   disabled: boolean;
   streaming?: boolean;
   readOnly?: boolean;
   readOnlyLabel?: string;
   voiceInputEnabled?: boolean;
+  voiceAuthToken?: string | null;
   onJumpToParent?: () => void;
   onSend: (text: string, images?: Array<{ data: string; mimeType: string; filename: string }>) => void;
   onAbort?: () => void;
   commands?: Array<{ name: string; description: string }>;
 }
 
-export function InputBar({ disabled, streaming, readOnly, readOnlyLabel, voiceInputEnabled = false, onJumpToParent, onSend, onAbort, commands = [] }: Props) {
+export function InputBar({ sessionId, disabled, streaming, readOnly, readOnlyLabel, voiceInputEnabled = false, voiceAuthToken = null, onJumpToParent, onSend, onAbort, commands = [] }: Props) {
   const ref = useRef<HTMLTextAreaElement>(null);
   const [pendingFiles, setPendingFiles] = useState<Array<{ data: string; mimeType: string; filename: string; preview?: string }>>([]);
   const fileInputRef = useRef<HTMLInputElement>(null);
@@ -35,7 +38,7 @@ export function InputBar({ disabled, streaming, readOnly, readOnlyLabel, voiceIn
   const [history, setHistory] = useState<string[]>([]);
   const [historyIdx, setHistoryIdx] = useState(-1);
   const [savedInput, setSavedInput] = useState("");
-  const [voiceState, setVoiceState] = useState<"idle" | "recording" | "transcribing">("idle");
+  const [voiceState, setVoiceState] = useState<"idle" | "requesting" | "recording" | "transcribing">("idle");
   const [recordSec, setRecordSec] = useState(0);
   const [voiceError, setVoiceError] = useState<string | null>(null);
 
@@ -43,29 +46,29 @@ export function InputBar({ disabled, streaming, readOnly, readOnlyLabel, voiceIn
   const mediaStreamRef = useRef<MediaStream | null>(null);
   const voiceChunksRef = useRef<Blob[]>([]);
   const voiceCancelledRef = useRef(false);
+  const voiceStartingRef = useRef(false);
   const voiceTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
+  const voiceAutoStopTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const voiceStartedAtRef = useRef<number>(0);
+  const voiceStoppedAtRef = useRef<number>(0);
   const voiceAbortRef = useRef<AbortController | null>(null);
   const mountedRef = useRef(true);
   const disabledRef = useRef(disabled);
   disabledRef.current = disabled;
+  const activeSessionIdRef = useRef(sessionId);
+  activeSessionIdRef.current = sessionId;
 
   const voiceCapability = useMemo(() => {
     const hasMediaDevices =
       typeof navigator !== "undefined" &&
       typeof navigator.mediaDevices?.getUserMedia === "function";
     const hasMediaRecorder = typeof MediaRecorder !== "undefined";
-    const isSecureContext =
-      typeof window !== "undefined" && typeof window.isSecureContext === "boolean"
-        ? window.isSecureContext
-        : undefined;
     return getVoiceCapabilityState({
-      voiceInputEnabled,
+      voiceInputEnabled: voiceInputEnabled && Boolean(voiceAuthToken),
       hasMediaDevices,
       hasMediaRecorder,
-      isSecureContext,
     });
-  }, [voiceInputEnabled]);
+  }, [voiceInputEnabled, voiceAuthToken]);
 
   useEffect(() => {
     if (!voiceError) return;
@@ -77,6 +80,10 @@ export function InputBar({ disabled, streaming, readOnly, readOnlyLabel, voiceIn
     if (voiceTimerRef.current !== null) {
       clearInterval(voiceTimerRef.current);
       voiceTimerRef.current = null;
+    }
+    if (voiceAutoStopTimerRef.current !== null) {
+      clearTimeout(voiceAutoStopTimerRef.current);
+      voiceAutoStopTimerRef.current = null;
     }
     const stream = mediaStreamRef.current;
     mediaStreamRef.current = null;
@@ -93,6 +100,8 @@ export function InputBar({ disabled, streaming, readOnly, readOnlyLabel, voiceIn
 
   const cancelVoiceRecording = useCallback(() => {
     voiceCancelledRef.current = true;
+    voiceStartingRef.current = false;
+    voiceStoppedAtRef.current = 0;
     const recorder = mediaRecorderRef.current;
     mediaRecorderRef.current = null;
     if (recorder && recorder.state !== "inactive") {
@@ -113,6 +122,7 @@ export function InputBar({ disabled, streaming, readOnly, readOnlyLabel, voiceIn
     return () => {
       mountedRef.current = false;
       voiceCancelledRef.current = true;
+      voiceStartingRef.current = false;
       voiceAbortRef.current?.abort();
       voiceAbortRef.current = null;
       const recorder = mediaRecorderRef.current;
@@ -129,10 +139,21 @@ export function InputBar({ disabled, streaming, readOnly, readOnlyLabel, voiceIn
   }, [stopVoiceMedia]);
 
   useEffect(() => {
-    if (disabled && voiceState === "recording") {
+    if (disabled && (voiceState === "requesting" || voiceState === "recording")) {
       cancelVoiceRecording();
     }
   }, [disabled, voiceState, cancelVoiceRecording]);
+
+  // Cancel active recording and discard in-flight transcription when switching sessions.
+  const prevSessionIdRef = useRef(sessionId);
+  useEffect(() => {
+    if (prevSessionIdRef.current === sessionId) return;
+    prevSessionIdRef.current = sessionId;
+    voiceAbortRef.current?.abort();
+    voiceAbortRef.current = null;
+    cancelVoiceRecording();
+    setVoiceError(null);
+  }, [sessionId, cancelVoiceRecording]);
 
   const handleSend = useCallback(() => {
     const text = ref.current?.value.trim();
@@ -220,7 +241,13 @@ export function InputBar({ disabled, streaming, readOnly, readOnlyLabel, voiceIn
     if (el) el.scrollIntoView({ block: "nearest" });
   }, [selectedIdx, showSuggestions]);
 
-  const uploadVoiceBlob = useCallback(async (blob: Blob, mimeType: string, durationSec: number) => {
+  const uploadVoiceBlob = useCallback(async (
+    blob: Blob,
+    mimeType: string,
+    durationSec: number,
+    originSessionId: string | undefined,
+    token: string,
+  ) => {
     voiceAbortRef.current?.abort();
     const controller = new AbortController();
     voiceAbortRef.current = controller;
@@ -230,6 +257,7 @@ export function InputBar({ disabled, streaming, readOnly, readOnlyLabel, voiceIn
         headers: {
           "Content-Type": mimeType,
           "X-Voice-Duration-Sec": String(durationSec),
+          "X-Pidash-Voice-Token": token,
         },
         body: blob,
         signal: controller.signal,
@@ -240,7 +268,7 @@ export function InputBar({ disabled, streaming, readOnly, readOnlyLabel, voiceIn
       } catch {
         payload = null;
       }
-      if (!mountedRef.current) return;
+      if (!mountedRef.current || activeSessionIdRef.current !== originSessionId) return;
       if (!res.ok || !payload?.ok || typeof payload.transcript !== "string" || !payload.transcript.trim()) {
         const message = payload?.error || `Voice transcription failed (HTTP ${res.status}).`;
         log.warn("voice transcription failed", { status: res.status });
@@ -266,14 +294,14 @@ export function InputBar({ disabled, streaming, readOnly, readOnlyLabel, voiceIn
       }
     } catch (err) {
       if ((err as { name?: string })?.name === "AbortError") return;
-      if (!mountedRef.current) return;
+      if (!mountedRef.current || activeSessionIdRef.current !== originSessionId) return;
       log.warn("voice transcription request error", { error: String(err) });
       setVoiceError("Voice transcription failed. Check your connection and try again.");
     } finally {
       if (voiceAbortRef.current === controller) {
         voiceAbortRef.current = null;
       }
-      if (mountedRef.current) {
+      if (mountedRef.current && activeSessionIdRef.current === originSessionId) {
         setVoiceState("idle");
       }
     }
@@ -281,6 +309,9 @@ export function InputBar({ disabled, streaming, readOnly, readOnlyLabel, voiceIn
 
   const stopAndTranscribe = useCallback(() => {
     voiceCancelledRef.current = false;
+    if (voiceStoppedAtRef.current === 0) {
+      voiceStoppedAtRef.current = Date.now();
+    }
     const recorder = mediaRecorderRef.current;
     if (recorder && recorder.state !== "inactive") {
       try {
@@ -297,15 +328,29 @@ export function InputBar({ disabled, streaming, readOnly, readOnlyLabel, voiceIn
   }, [stopVoiceMedia]);
 
   const startVoiceRecording = useCallback(async () => {
-    if (disabled || !voiceCapability.enabled || voiceState !== "idle") return;
+    if (disabled || !voiceCapability.enabled || !voiceAuthToken || voiceState !== "idle" || voiceStartingRef.current) {
+      return;
+    }
+    voiceStartingRef.current = true;
+    const originSessionId = activeSessionIdRef.current;
+    const authToken = voiceAuthToken;
     setVoiceError(null);
+    setVoiceState("requesting");
     voiceChunksRef.current = [];
     voiceCancelledRef.current = false;
+    voiceStoppedAtRef.current = 0;
 
     try {
       const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
-      if (!mountedRef.current || disabledRef.current || voiceCancelledRef.current) {
+      if (
+        !mountedRef.current ||
+        disabledRef.current ||
+        voiceCancelledRef.current ||
+        activeSessionIdRef.current !== originSessionId
+      ) {
         for (const track of stream.getTracks()) track.stop();
+        voiceStartingRef.current = false;
+        if (mountedRef.current) setVoiceState("idle");
         return;
       }
       mediaStreamRef.current = stream;
@@ -321,14 +366,21 @@ export function InputBar({ disabled, streaming, readOnly, readOnlyLabel, voiceIn
         if (event.data && event.data.size > 0) {
           voiceChunksRef.current.push(event.data);
         }
+        if (
+          recorder.state === "recording" &&
+          Date.now() - voiceStartedAtRef.current >= MAX_VOICE_DURATION_SEC * 1000
+        ) {
+          stopAndTranscribe();
+        }
       };
 
       recorder.onerror = () => {
         log.warn("MediaRecorder error during recording");
+        voiceStartingRef.current = false;
         stopVoiceMedia();
         mediaRecorderRef.current = null;
         voiceChunksRef.current = [];
-        if (mountedRef.current) {
+        if (mountedRef.current && activeSessionIdRef.current === originSessionId) {
           setRecordSec(0);
           setVoiceState("idle");
           setVoiceError("Microphone recording failed.");
@@ -336,15 +388,21 @@ export function InputBar({ disabled, streaming, readOnly, readOnlyLabel, voiceIn
       };
 
       recorder.onstop = () => {
-        const elapsedSec = Math.max(0, Math.round((Date.now() - voiceStartedAtRef.current) / 1000));
+        const stopTs = voiceStoppedAtRef.current || Date.now();
+        const elapsedSec = clampVoiceDurationSec(stopTs - voiceStartedAtRef.current);
+        voiceStoppedAtRef.current = 0;
         const recorderMime = recorder.mimeType;
         mediaRecorderRef.current = null;
         stopVoiceMedia();
         const chunks = voiceChunksRef.current;
         voiceChunksRef.current = [];
 
-        if (voiceCancelledRef.current || !mountedRef.current) {
-          if (mountedRef.current) {
+        if (
+          voiceCancelledRef.current ||
+          !mountedRef.current ||
+          activeSessionIdRef.current !== originSessionId
+        ) {
+          if (mountedRef.current && activeSessionIdRef.current === originSessionId) {
             setRecordSec(0);
             setVoiceState("idle");
           }
@@ -361,35 +419,43 @@ export function InputBar({ disabled, streaming, readOnly, readOnlyLabel, voiceIn
           return;
         }
         setVoiceState("transcribing");
-        void uploadVoiceBlob(blob, uploadMime, elapsedSec);
+        void uploadVoiceBlob(blob, uploadMime, elapsedSec, originSessionId, authToken);
       };
 
       voiceStartedAtRef.current = Date.now();
+      voiceStartingRef.current = false;
       setRecordSec(0);
       setVoiceState("recording");
-      recorder.start();
+      recorder.start(1000);
+
+      voiceAutoStopTimerRef.current = setTimeout(() => {
+        stopAndTranscribe();
+      }, MAX_VOICE_DURATION_SEC * 1000);
 
       voiceTimerRef.current = setInterval(() => {
-        const elapsed = Math.floor((Date.now() - voiceStartedAtRef.current) / 1000);
+        const elapsed = clampVoiceDurationSec(Date.now() - voiceStartedAtRef.current);
         setRecordSec(elapsed);
-        if (elapsed >= MAX_VOICE_DURATION_SEC) {
+        if (Date.now() - voiceStartedAtRef.current >= MAX_VOICE_DURATION_SEC * 1000) {
           stopAndTranscribe();
         }
       }, 1000);
     } catch (err) {
+      voiceStartingRef.current = false;
       stopVoiceMedia();
       const name = (err as { name?: string })?.name || "";
       log.warn("microphone access failed", { name, error: String(err) });
-      setVoiceState("idle");
-      if (name === "NotAllowedError" || name === "PermissionDeniedError") {
-        setVoiceError("Microphone permission denied.");
-      } else if (name === "NotFoundError") {
-        setVoiceError("No microphone device found.");
-      } else {
-        setVoiceError("Could not start microphone recording.");
+      if (mountedRef.current && activeSessionIdRef.current === originSessionId) {
+        setVoiceState("idle");
+        if (name === "NotAllowedError" || name === "PermissionDeniedError") {
+          setVoiceError("Microphone permission denied.");
+        } else if (name === "NotFoundError") {
+          setVoiceError("No microphone device found.");
+        } else {
+          setVoiceError("Could not start microphone recording.");
+        }
       }
     }
-  }, [disabled, voiceCapability.enabled, voiceState, stopVoiceMedia, stopAndTranscribe, uploadVoiceBlob]);
+  }, [disabled, voiceCapability.enabled, voiceAuthToken, voiceState, stopVoiceMedia, stopAndTranscribe, uploadVoiceBlob]);
 
   if (readOnly) {
     return (
@@ -472,19 +538,23 @@ export function InputBar({ disabled, streaming, readOnly, readOnlyLabel, voiceIn
         <Button size="sm" variant="ghost" onClick={() => fileInputRef.current?.click()} disabled={disabled} className="h-[38px] w-[38px] shrink-0 p-0" title="Attach file">
           <Paperclip className="h-4 w-4" />
         </Button>
-        {voiceCapability.visible && voiceState === "idle" && (
+        {voiceCapability.visible && (voiceState === "idle" || voiceState === "requesting") && (
           <Button
             type="button"
             size="sm"
             variant="ghost"
             onClick={() => void startVoiceRecording()}
-            disabled={disabled || !voiceCapability.enabled}
+            disabled={disabled || voiceState === "requesting"}
             className="h-[38px] w-[38px] shrink-0 p-0"
             data-testid="voice-mic-button"
-            aria-label={voiceCapability.enabled ? "Record voice note" : voiceCapability.disabledReason || "Voice input unavailable"}
-            title={voiceCapability.enabled ? "Record voice note" : voiceCapability.disabledReason || "Voice input unavailable"}
+            aria-label={voiceState === "requesting" ? "Requesting microphone access" : "Record voice note"}
+            title={voiceState === "requesting" ? "Requesting microphone access..." : "Record voice note"}
           >
-            {voiceCapability.enabled ? <Mic className="h-4 w-4" /> : <MicOff className="h-4 w-4 text-muted-foreground" />}
+            {voiceState === "requesting" ? (
+              <Loader2 className="h-4 w-4 animate-spin" />
+            ) : (
+              <Mic className="h-4 w-4" />
+            )}
           </Button>
         )}
         {voiceState === "recording" && (
