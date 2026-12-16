@@ -30,6 +30,7 @@ import {
   formatKB,
   imageSupportNote,
   saveInboundAttachment,
+  MAX_AUDIO_BYTES,
   MAX_IMAGE_BYTES,
   MAX_INLINE_TEXT_BYTES,
 } from "../shared/chat/chat-attachments.ts";
@@ -96,6 +97,13 @@ import { extractToolCallId, streamingView, toolLine } from "../shared/chat/chat-
 import { createChatBridge, initialChatRuntime, type ChatBridge, type ChatRuntimeState } from "../shared/chat/chat-bridge.ts";
 import type { ChatAdapter, ChatCapabilities, ChatTarget } from "../shared/chat/chat-types.ts";
 import { parseEnvFile, resolveDiscordConfig } from "./discord-config.ts";
+import { deliverOutboundAttachment, planOutboundResponse } from "./discord-outbound-files.ts";
+import {
+  formatVoiceTranscriptEchoChunks,
+  getVoiceSttPublicStatus,
+  transcribeVoiceAudio,
+  VOICE_STT_UNCONFIGURED_HINT,
+} from "./discord-voice.ts";
 import {
   createPrAlertWatcher,
   type DiscordAlertMessagePayload,
@@ -180,6 +188,9 @@ const DISABLED_DISCORD_STATUS: DiscordGuildStatusSnapshot = {
   prChannelName: null,
   prAlertsEnabled: false,
   cleanupMode: "delete",
+  voiceSttConfigured: false,
+  voiceSttBackend: null,
+  voiceSttModel: null,
   commands: [],
   mappedSessions: [],
   mappedSubagents: [],
@@ -489,6 +500,11 @@ export function setupDiscordBot(opts: {
   function inboxDir(cwd: string | undefined): string {
     const base = cwd && cwd.trim() ? cwd : process.cwd();
     return `${base}/.pi/tmp/discord-inbox`;
+  }
+
+  function voiceTempDir(cwd: string | undefined): string {
+    const base = cwd && cwd.trim() ? cwd : process.cwd();
+    return `${base}/.pi/tmp/discord-voice`;
   }
 
   function command(sessionId: string, payload: Record<string, unknown>): boolean {
@@ -950,6 +966,27 @@ export function setupDiscordBot(opts: {
     },
     async editText(target: ChatTarget, messageId: string, text: string): Promise<boolean> {
       return editText(target.threadId || target.channelId, messageId, text);
+    },
+    async publishFinalText(
+      target: ChatTarget,
+      text: string,
+      opts: { label: string; liveMessageId: string | null },
+    ): Promise<boolean> {
+      const plan = planOutboundResponse(text, { label: opts.label });
+      if (plan.kind !== "attachment") return false;
+      const channelId = target.threadId || target.channelId;
+      try {
+        const channel = await discord.channels.fetch(channelId);
+        if (!channel || !channel.isTextBased()) return false;
+        if (String(channel.guildId ?? "") !== config.guildId) {
+          log.warn("blocked discord attachment outside configured guild", { channelId, guildId: channel.guildId ?? null });
+          return true;
+        }
+        return await deliverOutboundAttachment(channel as any, plan, opts.liveMessageId);
+      } catch (error) {
+        log.warn("discord channel fetch failed for outbound attachment", { channelId, error: String(error) });
+        return false;
+      }
     },
     async setTyping(target: ChatTarget, active: boolean): Promise<void> {
       const channelId = target.threadId || target.channelId;
@@ -2330,12 +2367,82 @@ export function setupDiscordBot(opts: {
       answerSessionId: answerSession ?? null,
     });
 
+    let voiceHintReplied = false;
+    const preTranscribedVoice: string[] = [];
+    let audioAlreadyProcessed = false;
+
+    async function transcribeAudioAttachments(cwd: string | undefined): Promise<string[]> {
+      audioAlreadyProcessed = true;
+      const out: string[] = [];
+      for (const attachment of message.attachments?.values?.() ?? []) {
+        const plan = classifyAttachment({
+          url: attachment.url,
+          filename: attachment.name,
+          contentType: attachment.contentType ?? undefined,
+          size: attachment.size,
+        });
+        if (plan.kind !== "audio") continue;
+        if (config.voiceStt.backend === null) {
+          if (!voiceHintReplied) {
+            voiceHintReplied = true;
+            const hint = config.voiceStt.configError
+              ? `🎙️ Voice transcription is misconfigured (${config.voiceStt.configError}).\n\n${VOICE_STT_UNCONFIGURED_HINT}`
+              : VOICE_STT_UNCONFIGURED_HINT;
+            await message.reply({ content: hint, ...NO_MENTIONS }).catch(() => {});
+          }
+          continue;
+        }
+        const fetched = await fetchAttachment(plan.url, MAX_AUDIO_BYTES);
+        if (!fetched) {
+          await message.reply({
+            content: `🎙️ Could not download voice message \`${plan.filename}\` (too large or unavailable).`,
+            ...NO_MENTIONS,
+          }).catch(() => {});
+          continue;
+        }
+        const sttResult = await transcribeVoiceAudio(
+          { audio: fetched.buffer, filename: plan.filename, contentType: plan.contentType || fetched.contentType },
+          { config: config.voiceStt, tempDir: voiceTempDir(cwd) },
+        );
+        if (!sttResult.ok) {
+          await message.reply({
+            content: `🎙️ Could not transcribe voice message \`${plan.filename}\`: ${sttResult.error}`,
+            ...NO_MENTIONS,
+          }).catch(() => {});
+          continue;
+        }
+        for (const echoChunk of formatVoiceTranscriptEchoChunks(sttResult.transcript)) {
+          await message.reply({ content: echoChunk, ...NO_MENTIONS }).catch(() => {});
+        }
+        out.push(sttResult.transcript);
+      }
+      return out;
+    }
+
+    let forwardText = text;
+    const hasAudioAttachment = [...(message.attachments?.values?.() ?? [])].some((attachment: any) =>
+      classifyAttachment({
+        url: attachment.url,
+        filename: attachment.name,
+        contentType: attachment.contentType ?? undefined,
+        size: attachment.size,
+      }).kind === "audio",
+    );
+
     if (hasPrompt) {
+      let promptInputText = text;
+      if (!promptInputText && hasAudioAttachment) {
+        const promptCwd = piClients.get(answerSession || inbound.sessionId || "")?.session?.cwd;
+        preTranscribedVoice.push(...(await transcribeAudioAttachments(promptCwd)));
+        promptInputText = preTranscribedVoice.join("\n\n").trim();
+      }
+
+      const answeredSessionId = answerSession ?? promptState.pendingPrompt?.sessionId ?? null;
       const pendingGuildPrompt = isGuildSessionChannel && answerSession
         ? guildRuntimeState.pendingPrompts?.[answerSession] ?? null
         : null;
       const outcome = bridge.handleInbound(
-        promptState, text,
+        promptState, promptInputText,
         (content) => void message.reply(content).catch(() => {}),
         answerSession,
       );
@@ -2346,7 +2453,24 @@ export function setupDiscordBot(opts: {
         } else if (!isGuildSessionChannel && answerSession) {
           router.releasePromptOnlyTarget(state, answerSession);
         }
-        return;
+        // If accompanying text answered the waiting prompt while a voice note was also
+        // attached, do not silently discard the voice note — retain the answered session
+        // as the destination so a released prompt-only target cannot vanish or misroute
+        // to a different watched session.
+        if (!text || !hasAudioAttachment) {
+          return;
+        }
+        forwardText = "";
+        if (answeredSessionId) {
+          inbound = {
+            sessionId: answeredSessionId,
+            source: isGuildSessionChannel
+              ? "guild-channel"
+              : threadSessionId === answeredSessionId
+                ? "thread"
+                : "target",
+          };
+        }
       }
       if (outcome === "expired") {
         if (isGuildSessionChannel && pendingGuildPrompt) {
@@ -2355,7 +2479,7 @@ export function setupDiscordBot(opts: {
         }
         await message.reply("The waiting prompt expired; sending your message as a new prompt.").catch(() => {});
         inbound = resolveInbound();
-      } else if (outcome === "not-an-answer" && (promptState.pendingPrompt?.method === "confirm" || hasPrompt) && text) {
+      } else if (outcome === "not-an-answer" && (promptState.pendingPrompt?.method === "confirm" || hasPrompt) && promptInputText) {
         await message.reply("That isn't an answer to the pending question (still waiting). Forwarding it as a prompt.").catch(() => {});
       }
     }
@@ -2395,7 +2519,11 @@ export function setupDiscordBot(opts: {
     }
 
     const notes: string[] = [];
+    const transcripts: string[] = [...preTranscribedVoice];
     const images: Array<{ data: string; mimeType: string; filename: string }> = [];
+    if (!audioAlreadyProcessed) {
+      transcripts.push(...(await transcribeAudioAttachments(client?.session?.cwd)));
+    }
     for (const attachment of message.attachments?.values?.() ?? []) {
       const plan = classifyAttachment({
         url: attachment.url,
@@ -2403,6 +2531,9 @@ export function setupDiscordBot(opts: {
         contentType: attachment.contentType ?? undefined,
         size: attachment.size,
       });
+      if (plan.kind === "audio") {
+        continue;
+      }
       if (plan.kind === "image") {
         const fetched = await fetchAttachment(plan.url, MAX_IMAGE_BYTES);
         if (fetched) {
@@ -2436,9 +2567,13 @@ export function setupDiscordBot(opts: {
       await message.reply(imageNote).catch(() => {});
     }
 
-    if (!text && images.length === 0 && notes.length === 0) return;
+    const promptParts: string[] = [];
+    if (forwardText) promptParts.push(forwardText);
+    if (transcripts.length) promptParts.push(transcripts.join("\n\n"));
+    if (notes.length) promptParts.push(notes.join("\n\n"));
+    if (promptParts.length === 0 && images.length === 0) return;
 
-    const fullText = notes.length ? (text ? `${text}\n\n` : "") + notes.join("\n\n") : text;
+    const fullText = promptParts.join("\n\n");
     const lastPromptEntry: LastPromptEntry = {
       text: fullText.slice(0, MAX_LAST_PROMPT_CHARS),
       hadImages: images.length > 0,
@@ -2447,7 +2582,7 @@ export function setupDiscordBot(opts: {
     if (isGuildSessionChannel) {
       const boundTurnId = bridge.expectEcho(guildRuntimeState, targetSessionId, fullText);
       recordGuildLastPrompt(targetSessionId, lastPromptEntry);
-      turnWorkThreads.recordAnchor(targetSessionId, String(message.channelId ?? ""), String(message.id ?? ""), text || fullText, boundTurnId);
+      turnWorkThreads.recordAnchor(targetSessionId, String(message.channelId ?? ""), String(message.id ?? ""), forwardText || fullText, boundTurnId);
     } else {
       bridge.expectEcho(state, targetSessionId, fullText);
     }
@@ -2462,6 +2597,7 @@ export function setupDiscordBot(opts: {
       session: router.sessionName(targetSessionId),
       chars: fullText.length,
       images: images.length,
+      voiceTranscripts: transcripts.length,
       supportsImages: client.session?.supportsImages ?? null,
     });
   });
@@ -2550,6 +2686,7 @@ export function setupDiscordBot(opts: {
   return {
     getStatus: (): DiscordGuildStatusSnapshot => ({
       ...guildChannels.getStatusSnapshot(),
+      ...getVoiceSttPublicStatus(config.voiceStt),
       commands: [...registeredSlashCommands],
     }),
   };

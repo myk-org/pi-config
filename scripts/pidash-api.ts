@@ -115,6 +115,7 @@ import {
   type PiClient,
 } from "./pidash-session-state.ts";
 import { parseEnvFile, resolveDiscordConfig, type DiscordChannelCleanup } from "../extensions/pidash/discord-config.ts";
+import { getVoiceSttPublicStatus } from "../extensions/pidash/discord-voice.ts";
 import type {
   DiscordGuildStatusSnapshot,
   DiscordMappedSessionView,
@@ -416,6 +417,19 @@ function sanitizeDiscordSnapshot(raw: DiscordGuildStatusSnapshot): DiscordGuildS
         }))
     : [];
   const enabled = Boolean(raw.enabled);
+  const voiceSttBackend =
+    raw.voiceSttBackend === "gemini" || raw.voiceSttBackend === "http" || raw.voiceSttBackend === "cli"
+      ? raw.voiceSttBackend
+      : null;
+  const voiceSttConfigured = raw.voiceSttConfigured === true;
+  const voiceSttModel =
+    voiceSttConfigured &&
+    (voiceSttBackend === "gemini" || voiceSttBackend === "http") &&
+    typeof raw.voiceSttModel === "string" &&
+    raw.voiceSttModel.trim() &&
+    !/[\r\n\0]/.test(raw.voiceSttModel)
+      ? raw.voiceSttModel.trim().slice(0, 128)
+      : null;
   const commands = Array.isArray(raw.commands)
     ? raw.commands.filter((cmd): cmd is string => typeof cmd === "string" && cmd.trim().length > 0).map((cmd) => cmd.trim())
     : [];
@@ -437,6 +451,9 @@ function sanitizeDiscordSnapshot(raw: DiscordGuildStatusSnapshot): DiscordGuildS
       typeof raw.prChannelName === "string" && raw.prChannelName.trim() ? raw.prChannelName.trim() : null,
     prAlertsEnabled: raw.prAlertsEnabled === true,
     cleanupMode,
+    voiceSttConfigured,
+    voiceSttBackend,
+    voiceSttModel,
     commands,
     mappedSessions,
     mappedSubagents,
@@ -466,6 +483,9 @@ export function collectDiscord(
       prChannelName: null,
       prAlertsEnabled: snapshot.prAlertsEnabled,
       cleanupMode: snapshot.cleanupMode,
+      voiceSttConfigured: Boolean(snapshot.voiceSttConfigured),
+      voiceSttBackend: snapshot.voiceSttBackend ?? null,
+      voiceSttModel: null,
       commands: [],
       mappedSessions: [],
       mappedSubagents: [],
@@ -481,7 +501,7 @@ export function collectDiscord(
   let fileEnv: Record<string, string> = {};
   try {
     if (fs.existsSync(envFile)) {
-      fileEnv = parseEnvFile(fs.readFileSync(envFile, "utf8"));
+      fileEnv = parseEnvFile(fs.readFileSync(envFile, "utf8"), env);
     }
   } catch {
     fileEnv = {};
@@ -504,12 +524,16 @@ export function collectDiscord(
       prChannelName: null,
       prAlertsEnabled: false,
       cleanupMode: "delete",
+      voiceSttConfigured: false,
+      voiceSttBackend: null,
+      voiceSttModel: null,
       commands: [],
       mappedSessions: [],
       mappedSubagents: [],
     };
   }
   const { config } = resolved;
+  const voiceStatus = getVoiceSttPublicStatus(config.voiceStt);
   const persisted = readState(config.stateFile, (deps.now ?? Date.now)());
   const mappedSessions: DiscordMappedSessionView[] = Object.entries(persisted.guildChannels ?? {})
     .filter(([, entry]) => entry.guildId === config.guildId)
@@ -545,6 +569,7 @@ export function collectDiscord(
     prChannelName: config.prAlertsEnabled ? (persistedPr?.channelName ?? null) : null,
     prAlertsEnabled: config.prAlertsEnabled,
     cleanupMode: config.channelCleanup,
+    ...voiceStatus,
     commands: [],
     mappedSessions,
     mappedSubagents: [],

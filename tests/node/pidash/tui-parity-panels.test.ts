@@ -1337,4 +1337,43 @@ describe("DiscordStatusSection (#1810)", () => {
       globalThis.fetch = origFetch;
     }
   });
+
+  it("displays sanitized Voice STT backend when expanded", async () => {
+    const { container } = installReactDomShim();
+    const origFetch = globalThis.fetch;
+    globalThis.fetch = (async () => ({
+      ok: true,
+      json: async () => ({
+        enabled: true,
+        mode: "guild",
+        guildId: "999",
+        activeCategoryId: "111",
+        archiveCategoryId: null,
+        askChannelId: "444",
+        askChannelName: "ask-user",
+        cleanupMode: "delete",
+        voiceSttConfigured: true,
+        voiceSttBackend: "gemini",
+        voiceSttModel: "gemini-2.5-flash",
+        mappedSessions: [],
+      }),
+    })) as any;
+
+    try {
+      const root = createRoot(container);
+      mounted.push(root);
+      await act(async () => {
+        root.render(createElement(DiscordStatusSection));
+      });
+      const toggle = elements(container, "button").find((b) => b.getAttribute("aria-expanded") !== null);
+      assert.ok(toggle);
+      await clickEl(toggle);
+      const details = elements(container, "div").find((d) => d.getAttribute("data-discord-details") === "true");
+      assert.ok(details);
+      assert.ok(details.textContent.includes("Voice STT:"));
+      assert.ok(details.textContent.includes("configured (gemini · gemini-2.5-flash)"));
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+  });
 });

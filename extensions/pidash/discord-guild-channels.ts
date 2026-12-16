@@ -124,6 +124,9 @@ export interface DiscordGuildStatusSnapshot {
   prChannelName: string | null;
   prAlertsEnabled: boolean;
   cleanupMode: DiscordChannelCleanup;
+  voiceSttConfigured?: boolean;
+  voiceSttBackend?: "gemini" | "http" | "cli" | null;
+  voiceSttModel?: string | null;
   commands?: string[];
   mappedSessions: DiscordMappedSessionView[];
   mappedSubagents: DiscordMappedSubagentView[];

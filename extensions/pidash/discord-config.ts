@@ -7,6 +7,7 @@
  */
 
 import { createLogger } from "../shared/logger.ts";
+import { resolveVoiceSttConfig, type DiscordVoiceSttConfig } from "./discord-voice.ts";
 
 const log = createLogger("pidash-discord-config");
 
@@ -33,6 +34,8 @@ export interface DiscordConfig {
   prAlertsEnabled: boolean;
   /** Channel lifecycle policy on session disconnect ("delete" | "archive" | "keep"). */
   channelCleanup: DiscordChannelCleanup;
+  /** Sanitized voice message STT configuration (Gemini, OpenAI/Whisper HTTP, or local execFile CLI). */
+  voiceStt: DiscordVoiceSttConfig;
   stateFile: string;
   envFile: string;
 }
@@ -101,6 +104,7 @@ export function resolveDiscordConfig(
     }
   }
 
+  const voiceStt = resolveVoiceSttConfig(env);
   const rawPrAlerts = (env.DISCORD_PR_ALERTS || "").trim().toLowerCase();
   const prAlertsEnabled = rawPrAlerts !== "0" && rawPrAlerts !== "false";
 
@@ -115,6 +119,7 @@ export function resolveDiscordConfig(
     prChannelId: (env.DISCORD_PR_CHANNEL_ID || "").trim() || null,
     prAlertsEnabled,
     channelCleanup,
+    voiceStt,
     promptTtlMs,
     stateFile: expandHome(env.PIDASH_DISCORD_STATE_FILE || "~/.pi/discord-state.json", home),
     envFile: expandHome(env.PIDASH_DISCORD_ENV_FILE || "~/.pi/discord.env", home),
@@ -126,19 +131,40 @@ export function resolveDiscordConfig(
     guildId: config.guildId,
     prAlertsEnabled: config.prAlertsEnabled,
     channelCleanup: config.channelCleanup,
+    voiceSttBackend: config.voiceStt.backend,
+    voiceSttModel: config.voiceStt.model,
     stateFile: config.stateFile,
   });
   return { ok: true, config };
 }
 
-/** Parse a key=value credentials file body. */
-export function parseEnvFile(body: string): Record<string, string> {
+const ENV_REF_RE = /\$\{([A-Za-z_][A-Za-z0-9_]*)\}/g;
+
+/**
+ * Parse a key=value credentials file body.
+ *
+ * Performs single-pass expansion of explicit `${VAR_NAME}` references against
+ * `sourceEnv` (default `process.env`). Unset references expand to `""` so missing
+ * secrets fail closed rather than being sent literally. Bare `$...` tokens are
+ * left untouched and values are never expanded recursively.
+ */
+export function parseEnvFile(
+  body: string,
+  sourceEnv: Record<string, string | undefined> = process.env,
+): Record<string, string> {
   const out: Record<string, string> = {};
   for (const line of body.split("\n")) {
     const trimmed = line.trim();
     if (!trimmed || trimmed.startsWith("#")) continue;
     const match = trimmed.match(/^([A-Za-z_][A-Za-z0-9_]*)=(.*)$/);
-    if (match) out[match[1]] = match[2].trim();
+    if (!match) continue;
+    const rawValue = match[2]!.trim();
+    out[match[1]!] = rawValue.replace(ENV_REF_RE, (_full, name: string) => {
+      const resolved = Object.prototype.hasOwnProperty.call(sourceEnv, name)
+        ? sourceEnv[name]
+        : undefined;
+      return typeof resolved === "string" ? resolved : "";
+    });
   }
   return out;
 }

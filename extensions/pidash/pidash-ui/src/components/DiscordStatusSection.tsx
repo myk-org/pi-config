@@ -36,6 +36,9 @@ export interface DiscordStatusData {
   prChannelName?: string | null;
   prAlertsEnabled?: boolean;
   cleanupMode: "archive" | "delete" | "keep";
+  voiceSttConfigured?: boolean;
+  voiceSttBackend?: "gemini" | "http" | "cli" | null;
+  voiceSttModel?: string | null;
   commands?: string[];
   mappedSessions: DiscordMappedSession[];
   mappedSubagents?: DiscordMappedSubagent[];
@@ -85,6 +88,15 @@ export function DiscordStatusSection() {
           raw.cleanupMode === "archive" || raw.cleanupMode === "delete" || raw.cleanupMode === "keep"
             ? raw.cleanupMode
             : "delete",
+        voiceSttConfigured: raw.voiceSttConfigured === true,
+        voiceSttBackend:
+          raw.voiceSttBackend === "gemini" || raw.voiceSttBackend === "http" || raw.voiceSttBackend === "cli"
+            ? raw.voiceSttBackend
+            : null,
+        voiceSttModel:
+          typeof raw.voiceSttModel === "string" && raw.voiceSttModel.trim()
+            ? raw.voiceSttModel.trim()
+            : null,
         commands: Array.isArray(raw.commands)
           ? raw.commands.filter((cmd): cmd is string => typeof cmd === "string" && cmd.trim().length > 0)
           : [],
@@ -223,6 +235,18 @@ export function DiscordStatusSection() {
                 <div>
                   <span className="text-muted-foreground">Cleanup Mode: </span>
                   <span className="font-mono text-foreground">{status.cleanupMode}</span>
+                </div>
+                <div>
+                  <span className="text-muted-foreground">Voice STT: </span>
+                  <span className="font-mono text-foreground">
+                    {status.voiceSttConfigured
+                      ? `configured${
+                          status.voiceSttBackend
+                            ? ` (${status.voiceSttBackend}${status.voiceSttModel ? ` · ${status.voiceSttModel}` : ""})`
+                            : ""
+                        }`
+                      : "not configured"}
+                  </span>
                 </div>
                 {slashCommands.length > 0 && (
                   <div>

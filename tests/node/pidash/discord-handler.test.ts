@@ -1027,6 +1027,430 @@ describe("discord messageCreate routing (dedicated server mode)", () => {
     }
   });
 
+  it("replies with an actionable setup hint when a voice message arrives without STT configured", async () => {
+    const prevKey = process.env.DISCORD_VOICE_STT_API_KEY;
+    const prevUrl = process.env.DISCORD_VOICE_STT_URL;
+    const prevCmd = process.env.DISCORD_VOICE_STT_CMD;
+    const prevOpenAi = process.env.OPENAI_API_KEY;
+    delete process.env.DISCORD_VOICE_STT_API_KEY;
+    delete process.env.DISCORD_VOICE_STT_URL;
+    delete process.env.DISCORD_VOICE_STT_CMD;
+    delete process.env.OPENAI_API_KEY;
+    try {
+      const bot = startBot({
+        live: ["s2"],
+        watchedSessionId: "s2",
+        threads: {},
+        guildChannels: { s2: { channelId: GUILD_CHAN, channelName: "s2", guildId: GUILD_ID, status: "active", updatedAt: Date.now() } },
+      });
+      const replies: string[] = [];
+      const voiceMsg = {
+        ...message("voice-unconfigured", "", [], { channelId: GUILD_CHAN }),
+        attachments: new Map([
+          ["a1", { url: "https://cdn.discordapp.com/voice.ogg", name: "voice-message.ogg", contentType: "audio/ogg; codecs=opus", size: 2048 }],
+        ]),
+        reply: async (payload: any) => {
+          replies.push(typeof payload === "string" ? payload : String(payload?.content ?? ""));
+        },
+      };
+      await bot.handler(voiceMsg);
+      assert.equal(bot.sends.length, 0);
+      assert.equal(replies.length, 1);
+      assert.match(replies[0]!, /DISCORD_VOICE_STT_API_KEY/);
+    } finally {
+      if (prevKey !== undefined) process.env.DISCORD_VOICE_STT_API_KEY = prevKey;
+      if (prevUrl !== undefined) process.env.DISCORD_VOICE_STT_URL = prevUrl;
+      if (prevCmd !== undefined) process.env.DISCORD_VOICE_STT_CMD = prevCmd;
+      if (prevOpenAi !== undefined) process.env.OPENAI_API_KEY = prevOpenAi;
+    }
+  });
+
+  it("posts the transcribed voice echo in the channel", async () => {
+    const prevKey = process.env.DISCORD_VOICE_STT_API_KEY;
+    const prevUrl = process.env.DISCORD_VOICE_STT_URL;
+    const prevCmd = process.env.DISCORD_VOICE_STT_CMD;
+    const origFetch = globalThis.fetch;
+    delete process.env.DISCORD_VOICE_STT_CMD;
+    process.env.DISCORD_VOICE_STT_URL = "https://stt.example.com/v1/audio/transcriptions";
+    process.env.DISCORD_VOICE_STT_API_KEY = "test-voice-key"; // pragma: allowlist secret
+
+    globalThis.fetch = (async (input: any) => {
+      const url = String(input);
+      if (url.startsWith("https://cdn.discordapp.com/")) {
+        return new Response(Buffer.from("opus-bytes"), {
+          status: 200,
+          headers: { "content-type": "audio/ogg" },
+        });
+      }
+      if (url === "https://stt.example.com/v1/audio/transcriptions") {
+        return new Response(JSON.stringify({ text: "status of the build" }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      throw new Error(`unexpected fetch: ${url}`);
+    }) as typeof fetch;
+
+    try {
+      const bot = startBot({
+        live: ["s2"],
+        watchedSessionId: "s2",
+        threads: {},
+        guildChannels: { s2: { channelId: GUILD_CHAN, channelName: "s2", guildId: GUILD_ID, status: "active", updatedAt: Date.now() } },
+      });
+      const replies: string[] = [];
+      const voiceMsg = {
+        ...message("voice-echo-ok", "", [], { channelId: GUILD_CHAN }),
+        attachments: new Map([
+          ["a1", { url: "https://cdn.discordapp.com/voice.ogg", name: "voice-message.ogg", contentType: "audio/ogg; codecs=opus", size: 10 }],
+        ]),
+        reply: async (payload: any) => {
+          replies.push(typeof payload === "string" ? payload : String(payload?.content ?? ""));
+        },
+      };
+      await bot.handler(voiceMsg);
+      assert.deepEqual(replies, ['🎙️ *"status of the build"*']);
+    } finally {
+      globalThis.fetch = origFetch;
+      if (prevKey === undefined) delete process.env.DISCORD_VOICE_STT_API_KEY;
+      else process.env.DISCORD_VOICE_STT_API_KEY = prevKey;
+      if (prevUrl === undefined) delete process.env.DISCORD_VOICE_STT_URL;
+      else process.env.DISCORD_VOICE_STT_URL = prevUrl;
+      if (prevCmd === undefined) delete process.env.DISCORD_VOICE_STT_CMD;
+      else process.env.DISCORD_VOICE_STT_CMD = prevCmd;
+    }
+  });
+
+  it("forwards the transcribed voice message text straight to Pi", async () => {
+    const prevKey = process.env.DISCORD_VOICE_STT_API_KEY;
+    const prevUrl = process.env.DISCORD_VOICE_STT_URL;
+    const prevCmd = process.env.DISCORD_VOICE_STT_CMD;
+    const origFetch = globalThis.fetch;
+    delete process.env.DISCORD_VOICE_STT_CMD;
+    process.env.DISCORD_VOICE_STT_URL = "https://stt.example.com/v1/audio/transcriptions";
+    process.env.DISCORD_VOICE_STT_API_KEY = "test-voice-key-2"; // pragma: allowlist secret
+
+    globalThis.fetch = (async (input: any) => {
+      const url = String(input);
+      if (url.startsWith("https://cdn.discordapp.com/")) {
+        return new Response(Buffer.from("opus-bytes"), {
+          status: 200,
+          headers: { "content-type": "audio/ogg" },
+        });
+      }
+      if (url === "https://stt.example.com/v1/audio/transcriptions") {
+        return new Response(JSON.stringify({ text: "run the deploy script" }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      throw new Error(`unexpected fetch: ${url}`);
+    }) as typeof fetch;
+
+    try {
+      const bot = startBot({
+        live: ["s2"],
+        watchedSessionId: "s2",
+        threads: {},
+        guildChannels: { s2: { channelId: GUILD_CHAN, channelName: "s2", guildId: GUILD_ID, status: "active", updatedAt: Date.now() } },
+      });
+      const voiceMsg = {
+        ...message("voice-forward-ok", "", [], { channelId: GUILD_CHAN }),
+        attachments: new Map([
+          ["a1", { url: "https://cdn.discordapp.com/voice.ogg", name: "voice-message.ogg", contentType: "audio/ogg; codecs=opus", size: 10 }],
+        ]),
+        reply: async () => {},
+      };
+      await bot.handler(voiceMsg);
+      assert.equal(bot.sends.length, 1);
+      assert.equal((bot.sends[0] as any).text, "run the deploy script");
+    } finally {
+      globalThis.fetch = origFetch;
+      if (prevKey === undefined) delete process.env.DISCORD_VOICE_STT_API_KEY;
+      else process.env.DISCORD_VOICE_STT_API_KEY = prevKey;
+      if (prevUrl === undefined) delete process.env.DISCORD_VOICE_STT_URL;
+      else process.env.DISCORD_VOICE_STT_URL = prevUrl;
+      if (prevCmd === undefined) delete process.env.DISCORD_VOICE_STT_CMD;
+      else process.env.DISCORD_VOICE_STT_CMD = prevCmd;
+    }
+  });
+
+  it("uploads a long assistant response as a file attachment alongside a concise preview", async () => {
+    const bot = startBot({ live: ["s2"], watchedSessionId: "s2", threads: {} });
+    const client = built[built.length - 1]!;
+    const longMarkdown = `# Build Report\n\n${"- detail line about the deployment\n".repeat(150)}`;
+
+    for (const hook of bot.hooks) {
+      hook("s2", { type: "agent_start" });
+      hook("s2", { type: "message_update", assistantMessageEvent: { type: "text_delta", delta: longMarkdown } });
+      hook("s2", { type: "message_end", message: { role: "assistant" } });
+      hook("s2", { type: "agent_end" });
+    }
+    await settle();
+    await new Promise((resolve) => setTimeout(resolve, 25));
+
+    const attachmentMsg = [
+      ...client.deliveries,
+      ...client.edits.map((e: any) => e.payload),
+    ].find((d: any) => Array.isArray(d?.files) && d.files.length > 0);
+    assert.ok(attachmentMsg, "expected a Discord message with a file attachment");
+    assert.equal(attachmentMsg.files[0].name, "response.md");
+    assert.equal(attachmentMsg.files[0].attachment.toString("utf-8"), longMarkdown);
+    assert.ok(String(attachmentMsg.content).length <= 2000);
+  });
+
+  it("answers a pending prompt with a voice-only message instead of forwarding a new prompt", async () => {
+    const prevKey = process.env.DISCORD_VOICE_STT_API_KEY;
+    const prevUrl = process.env.DISCORD_VOICE_STT_URL;
+    const prevCmd = process.env.DISCORD_VOICE_STT_CMD;
+    const origFetch = globalThis.fetch;
+    delete process.env.DISCORD_VOICE_STT_CMD;
+    process.env.DISCORD_VOICE_STT_URL = "https://stt.example.com/v1/audio/transcriptions";
+    process.env.DISCORD_VOICE_STT_API_KEY = "test-voice-prompt-key"; // pragma: allowlist secret
+
+    globalThis.fetch = (async (input: any) => {
+      const url = String(input);
+      if (url.startsWith("https://cdn.discordapp.com/")) {
+        return new Response(Buffer.from("opus-bytes"), {
+          status: 200,
+          headers: { "content-type": "audio/ogg" },
+        });
+      }
+      if (url === "https://stt.example.com/v1/audio/transcriptions") {
+        return new Response(JSON.stringify({ text: "yes" }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      throw new Error(`unexpected fetch: ${url}`);
+    }) as typeof fetch;
+
+    try {
+      const bot = startBot({
+        live: ["s2"],
+        watchedSessionId: "s2",
+        threads: {},
+        guildChannels: { s2: { channelId: GUILD_CHAN, channelName: "s2", guildId: GUILD_ID, status: "active", updatedAt: Date.now() } },
+      });
+      for (const hook of bot.hooks) {
+        hook("s2", { type: "extension_ui_request", id: "q-voice-1", method: "confirm", title: "Deploy now?" });
+      }
+      await settle();
+
+      const replies: string[] = [];
+      const voiceMsg = {
+        ...message("voice-answer-confirm", "", [], { channelId: GUILD_CHAN }),
+        attachments: new Map([
+          ["a1", { url: "https://cdn.discordapp.com/voice.ogg", name: "voice-message.ogg", contentType: "audio/ogg; codecs=opus", size: 10 }],
+        ]),
+        reply: async (payload: any) => {
+          replies.push(typeof payload === "string" ? payload : String(payload?.content ?? ""));
+        },
+      };
+      await bot.handler(voiceMsg);
+
+      assert.ok(replies.includes('🎙️ *"yes"*'));
+      assert.ok(replies.includes("Answer sent."));
+      assert.equal(bot.sends.filter((s) => s.type === "prompt").length, 0);
+      assert.deepEqual(
+        bot.sends.find((s) => s.type === "extension_ui_response"),
+        { sessionId: "s2", type: "extension_ui_response", id: "q-voice-1", confirmed: true },
+      );
+    } finally {
+      globalThis.fetch = origFetch;
+      if (prevKey === undefined) delete process.env.DISCORD_VOICE_STT_API_KEY;
+      else process.env.DISCORD_VOICE_STT_API_KEY = prevKey;
+      if (prevUrl === undefined) delete process.env.DISCORD_VOICE_STT_URL;
+      else process.env.DISCORD_VOICE_STT_URL = prevUrl;
+      if (prevCmd === undefined) delete process.env.DISCORD_VOICE_STT_CMD;
+      else process.env.DISCORD_VOICE_STT_CMD = prevCmd;
+    }
+  });
+
+  it("preserves an attached voice note when accompanying text answers a pending prompt", async () => {
+    const prevKey = process.env.DISCORD_VOICE_STT_API_KEY;
+    const prevUrl = process.env.DISCORD_VOICE_STT_URL;
+    const prevCmd = process.env.DISCORD_VOICE_STT_CMD;
+    const origFetch = globalThis.fetch;
+    delete process.env.DISCORD_VOICE_STT_CMD;
+    process.env.DISCORD_VOICE_STT_URL = "https://stt.example.com/v1/audio/transcriptions";
+    process.env.DISCORD_VOICE_STT_API_KEY = "test-voice-mixed-key"; // pragma: allowlist secret
+
+    globalThis.fetch = (async (input: any) => {
+      const url = String(input);
+      if (url.startsWith("https://cdn.discordapp.com/")) {
+        return new Response(Buffer.from("opus-bytes"), {
+          status: 200,
+          headers: { "content-type": "audio/ogg" },
+        });
+      }
+      if (url === "https://stt.example.com/v1/audio/transcriptions") {
+        return new Response(JSON.stringify({ text: "also run the linter" }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      throw new Error(`unexpected fetch: ${url}`);
+    }) as typeof fetch;
+
+    try {
+      const bot = startBot({
+        live: ["s2"],
+        watchedSessionId: "s2",
+        threads: {},
+        guildChannels: { s2: { channelId: GUILD_CHAN, channelName: "s2", guildId: GUILD_ID, status: "active", updatedAt: Date.now() } },
+      });
+      for (const hook of bot.hooks) {
+        hook("s2", { type: "extension_ui_request", id: "q-voice-mixed", method: "confirm", title: "Deploy now?" });
+      }
+      await settle();
+
+      const replies: string[] = [];
+      const mixedMsg = {
+        ...message("voice-answer-plus-audio", "yes", [], { channelId: GUILD_CHAN }),
+        attachments: new Map([
+          ["a1", { url: "https://cdn.discordapp.com/voice.ogg", name: "voice-message.ogg", contentType: "audio/ogg; codecs=opus", size: 10 }],
+        ]),
+        reply: async (payload: any) => {
+          replies.push(typeof payload === "string" ? payload : String(payload?.content ?? ""));
+        },
+      };
+      await bot.handler(mixedMsg);
+
+      assert.deepEqual(
+        bot.sends.find((s) => s.type === "extension_ui_response"),
+        { sessionId: "s2", type: "extension_ui_response", id: "q-voice-mixed", confirmed: true },
+      );
+      assert.ok(replies.includes('🎙️ *"also run the linter"*'));
+      const prompts = bot.sends.filter((s) => s.type === "prompt");
+      assert.equal(prompts.length, 1);
+      assert.equal((prompts[0] as any).text, "also run the linter");
+    } finally {
+      globalThis.fetch = origFetch;
+      if (prevKey === undefined) delete process.env.DISCORD_VOICE_STT_API_KEY;
+      else process.env.DISCORD_VOICE_STT_API_KEY = prevKey;
+      if (prevUrl === undefined) delete process.env.DISCORD_VOICE_STT_URL;
+      else process.env.DISCORD_VOICE_STT_URL = prevUrl;
+      if (prevCmd === undefined) delete process.env.DISCORD_VOICE_STT_CMD;
+      else process.env.DISCORD_VOICE_STT_CMD = prevCmd;
+    }
+  });
+
+  it("routes an attached voice note to the answered prompt-only session instead of a different watched session", async () => {
+    const prevKey = process.env.DISCORD_VOICE_STT_API_KEY;
+    const prevUrl = process.env.DISCORD_VOICE_STT_URL;
+    const prevCmd = process.env.DISCORD_VOICE_STT_CMD;
+    const origFetch = globalThis.fetch;
+    delete process.env.DISCORD_VOICE_STT_CMD;
+    process.env.DISCORD_VOICE_STT_URL = "https://stt.example.com/v1/audio/transcriptions";
+    process.env.DISCORD_VOICE_STT_API_KEY = "test-voice-prompt-only-key"; // pragma: allowlist secret
+
+    globalThis.fetch = (async (input: any) => {
+      const url = String(input);
+      if (url.startsWith("https://cdn.discordapp.com/")) {
+        return new Response(Buffer.from("opus-bytes"), {
+          status: 200,
+          headers: { "content-type": "audio/ogg" },
+        });
+      }
+      if (url === "https://stt.example.com/v1/audio/transcriptions") {
+        return new Response(JSON.stringify({ text: "continue on s1" }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      throw new Error(`unexpected fetch: ${url}`);
+    }) as typeof fetch;
+
+    try {
+      const bot = startBot({
+        live: ["s1", "s2"],
+        watchedSessionId: "s2",
+        threads: {},
+        responseChannelId: PLAIN,
+      });
+      for (const hook of bot.hooks) {
+        hook("s1", { type: "extension_ui_request", id: "q-s1-prompt-only", method: "confirm", title: "Proceed on s1?" });
+      }
+      await settle();
+
+      const mixedMsg = {
+        ...message("voice-answer-prompt-only-s1", "yes", [], { channelId: PLAIN }),
+        attachments: new Map([
+          ["a1", { url: "https://cdn.discordapp.com/voice.ogg", name: "voice-message.ogg", contentType: "audio/ogg; codecs=opus", size: 10 }],
+        ]),
+        reply: async () => {},
+      };
+      await bot.handler(mixedMsg);
+
+      assert.deepEqual(
+        bot.sends.find((s) => s.type === "extension_ui_response"),
+        { sessionId: "s1", type: "extension_ui_response", id: "q-s1-prompt-only", confirmed: true },
+      );
+      const prompts = bot.sends.filter((s) => s.type === "prompt");
+      assert.equal(prompts.length, 1);
+      assert.equal(prompts[0]?.sessionId, "s1");
+      assert.equal((prompts[0] as any).text, "continue on s1");
+    } finally {
+      globalThis.fetch = origFetch;
+      if (prevKey === undefined) delete process.env.DISCORD_VOICE_STT_API_KEY;
+      else process.env.DISCORD_VOICE_STT_API_KEY = prevKey;
+      if (prevUrl === undefined) delete process.env.DISCORD_VOICE_STT_URL;
+      else process.env.DISCORD_VOICE_STT_URL = prevUrl;
+      if (prevCmd === undefined) delete process.env.DISCORD_VOICE_STT_CMD;
+      else process.env.DISCORD_VOICE_STT_CMD = prevCmd;
+    }
+  });
+
+  it("replies with setup hint despite ambient OPENAI_API_KEY when DISCORD_VOICE_STT_* is unset", async () => {
+    const prevProvider = process.env.DISCORD_VOICE_STT_PROVIDER;
+    const prevKey = process.env.DISCORD_VOICE_STT_API_KEY;
+    const prevUrl = process.env.DISCORD_VOICE_STT_URL;
+    const prevModel = process.env.DISCORD_VOICE_STT_MODEL;
+    const prevCmd = process.env.DISCORD_VOICE_STT_CMD;
+    const prevOpenAi = process.env.OPENAI_API_KEY;
+    const prevGemini = process.env.GEMINI_API_KEY;
+    delete process.env.DISCORD_VOICE_STT_PROVIDER;
+    delete process.env.DISCORD_VOICE_STT_API_KEY;
+    delete process.env.DISCORD_VOICE_STT_URL;
+    delete process.env.DISCORD_VOICE_STT_MODEL;
+    delete process.env.DISCORD_VOICE_STT_CMD;
+    process.env.OPENAI_API_KEY = "ambient-openai-should-be-ignored"; // pragma: allowlist secret
+    process.env.GEMINI_API_KEY = "ambient-gemini-should-be-ignored"; // pragma: allowlist secret
+    try {
+      const bot = startBot({
+        live: ["s2"],
+        watchedSessionId: "s2",
+        threads: {},
+        guildChannels: { s2: { channelId: GUILD_CHAN, channelName: "s2", guildId: GUILD_ID, status: "active", updatedAt: Date.now() } },
+      });
+      const replies: string[] = [];
+      const voiceMsg = {
+        ...message("voice-ambient-ignored", "", [], { channelId: GUILD_CHAN }),
+        attachments: new Map([
+          ["a1", { url: "https://cdn.discordapp.com/voice.ogg", name: "voice-message.ogg", contentType: "audio/ogg; codecs=opus", size: 1024 }],
+        ]),
+        reply: async (payload: any) => {
+          replies.push(typeof payload === "string" ? payload : String(payload?.content ?? ""));
+        },
+      };
+      await bot.handler(voiceMsg);
+      assert.equal(bot.sends.length, 0);
+      assert.equal(replies.length, 1);
+      assert.match(replies[0]!, /DISCORD_VOICE_STT_PROVIDER=gemini/);
+    } finally {
+      if (prevProvider !== undefined) process.env.DISCORD_VOICE_STT_PROVIDER = prevProvider;
+      if (prevKey !== undefined) process.env.DISCORD_VOICE_STT_API_KEY = prevKey;
+      if (prevUrl !== undefined) process.env.DISCORD_VOICE_STT_URL = prevUrl;
+      if (prevModel !== undefined) process.env.DISCORD_VOICE_STT_MODEL = prevModel;
+      if (prevCmd !== undefined) process.env.DISCORD_VOICE_STT_CMD = prevCmd;
+      if (prevOpenAi === undefined) delete process.env.OPENAI_API_KEY;
+      else process.env.OPENAI_API_KEY = prevOpenAi;
+      if (prevGemini === undefined) delete process.env.GEMINI_API_KEY;
+      else process.env.GEMINI_API_KEY = prevGemini;
+    }
+  });
+
   it("opens and submits a native ask_user Modal bound to promptId in a guild session channel", async () => {
     const bot = startBot({
       live: ["s1"],
