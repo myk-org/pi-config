@@ -14,6 +14,7 @@ import json
 import re
 import subprocess
 import sys
+from html import unescape as html_unescape
 from pathlib import Path
 from urllib.parse import unquote
 
@@ -273,6 +274,138 @@ def _cards(marks: str) -> set[str]:
     return set(re.findall(r'data-key="pr-(\d+)"', marks))
 
 
+_PR_PILL_ROW_RE = re.compile(
+    r'<details class="card" data-key="pr-([^"]+)">(?:(?!</summary>).)*?<div class="head-row pills">(.*?)</div>',
+    re.DOTALL,
+)
+_PILL_SPAN_RE = re.compile(r'<span class="pill (yes|no|warn|mute|info|queued)"[^>]*>([^<]*)</span>')
+
+
+def _clip_pill_label(text: str) -> str:
+    """Mirror ``pill()`` label truncation in ``statuspage.html``."""
+    if len(text) <= PILL_MAX:
+        return text
+    parts = [p.strip() for p in re.split(r" — | · ", text) if p.strip()]
+    for part in parts:
+        if len(part) <= PILL_MAX:
+            return part
+    head = parts[0] if parts else text
+    return f"{head[: PILL_MAX - 1]}…"
+
+
+def _extract_pr_card_pills(dom: str) -> dict[str, list[tuple[str, str]]]:
+    """Return ``{pr_number_str: [(kind, unescaped_text), ...]}`` for every PR card pill row."""
+    result: dict[str, list[tuple[str, str]]] = {}
+    for num, row_html in _PR_PILL_ROW_RE.findall(dom):
+        result[num] = [(kind, html_unescape(text)) for kind, text in _PILL_SPAN_RE.findall(row_html)]
+    return result
+
+
+def _stage_chips_match_json_ok(dom: str, prs: list[dict], stage: dict | None) -> bool:
+    """When stage is active, every non-error PR renders matching stage & deployed chips."""
+    if not (isinstance(stage, dict) and stage.get("available")):
+        return True
+    card_pills = _extract_pr_card_pills(dom)
+    default_branch = str(stage.get("branch") or "stage").strip() or "stage"
+    for pr in prs:
+        if pr.get("error"):
+            continue
+        st = pr.get("stage_status")
+        if not isinstance(st, dict):
+            return False
+        pills = card_pills.get(str(pr.get("number")), [])
+        branch = str(st.get("branch") or default_branch).strip() or "stage"
+        in_stage = st.get("in_stage")
+        stage_state = str(
+            st.get("stage_state") or ("latest" if in_stage is True else "absent" if in_stage is False else "unknown")
+        )
+        in_label = _clip_pill_label(f"in {branch}")
+        stale_label = _clip_pill_label(f"in {branch}: behind")
+        not_in_label = _clip_pill_label(f"not in {branch}")
+        if stage_state == "latest":
+            if in_stage is not True:
+                return False
+            expected_stage = ("yes", in_label)
+        elif stage_state == "stale":
+            if in_stage is not False:
+                return False
+            expected_stage = ("warn", stale_label)
+        elif stage_state == "absent":
+            if in_stage is not False:
+                return False
+            expected_stage = ("warn", not_in_label)
+        else:
+            if in_stage is not None:
+                return False
+            expected_stage = ("mute", "stage: ?")
+        all_stage_pairs = {
+            ("yes", in_label),
+            ("warn", stale_label),
+            ("warn", not_in_label),
+            ("mute", "stage: ?"),
+        }
+        forbidden_stage_pairs = all_stage_pairs - {expected_stage}
+        if expected_stage not in pills:
+            return False
+        if any(pair in forbidden_stage_pairs for pair in pills):
+            return False
+
+        deployed_val = st.get("deployed")
+        deploy_state = str(
+            st.get("deploy_state")
+            or ("latest" if deployed_val is True else "absent" if deployed_val is False else "unknown")
+        )
+        if deploy_state == "latest":
+            if deployed_val is not True:
+                return False
+            expected_dep = ("yes", "deployed")
+        elif deploy_state == "stale":
+            if deployed_val is not False:
+                return False
+            expected_dep = ("warn", "deployed: behind")
+        elif deploy_state == "absent":
+            if deployed_val is not False:
+                return False
+            expected_dep = ("warn" if st.get("deployed_sha") else "mute", "not deployed")
+        else:
+            if deployed_val is not None:
+                return False
+            expected_dep = ("mute", "deploy: ?")
+        all_dep_pairs = {
+            ("yes", "deployed"),
+            ("warn", "deployed: behind"),
+            ("warn", "not deployed"),
+            ("mute", "not deployed"),
+            ("mute", "deploy: ?"),
+        }
+        forbidden_dep_pairs = all_dep_pairs - {expected_dep}
+        if expected_dep not in pills:
+            return False
+        if any(pair in forbidden_dep_pairs for pair in pills):
+            return False
+    return True
+
+
+def _no_stage_chips_when_inactive_ok(dom: str, prs: list[dict], stage: dict | None) -> bool:
+    """When stage is inactive, no PR carries stage_status or renders stage/deployed chips."""
+    if isinstance(stage, dict) and stage.get("available"):
+        return True
+    if any(pr.get("stage_status") is not None for pr in prs):
+        return False
+    card_pills = _extract_pr_card_pills(dom)
+    for pills in card_pills.values():
+        for _kind, text in pills:
+            if text in {
+                "deployed",
+                "deployed: behind",
+                "not deployed",
+                "deploy: ?",
+                "stage: ?",
+            } or text.startswith(("in ", "not in ")):
+                return False
+    return True
+
+
 def _placed_ok(dom: str, prs: list[dict], ready: list[dict]) -> bool:
     """Every PR card sits in its own section: ready ones above ``group-rest``, the rest below."""
     rest_at = dom.find('data-key="group-rest"')
@@ -515,6 +648,14 @@ def main(argv: list[str] | None = None) -> int:
         (
             "no e2e pills rendered for PRs with e2e hidden",
             all(not (p.get("e2e_visible") is False and (p.get("e2e_badge") or {}).get("text")) for p in prs),
+        ),
+        (
+            "per-PR stage & deployed chips match status.json when stage is active",
+            _stage_chips_match_json_ok(dom, prs, data.get("stage")),
+        ),
+        (
+            "no per-PR stage or deployed chips rendered when stage is inactive",
+            _no_stage_chips_when_inactive_ok(dom, prs, data.get("stage")),
         ),
         (
             "only an approval renders green",

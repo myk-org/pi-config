@@ -17,6 +17,7 @@
 import { isAbsolute, relative, resolve, sep } from "node:path";
 import type { ExtensionAPI, ReadonlyFooterDataProvider, Theme } from "@earendil-works/pi-coding-agent";
 import {
+  getCapabilities,
   truncateToWidth,
   visibleWidth,
   type Component,
@@ -31,7 +32,7 @@ import {
   DEFAULT_BIND_ADDRESS,
   resolveReachableUrl,
 } from "../shared/lan-host.js";
-import { renderQrUnicodeLines } from "../shared/qr-unicode.js";
+import { renderQrPng, renderQrUnicodeLines } from "../shared/qr-unicode.js";
 import { scanSessionUsage, type UsageTotals } from "../shared/session-usage.js";
 import {
   attachTooltipTui,
@@ -131,20 +132,26 @@ export interface DaemonQrTooltipOptions {
 }
 
 const QR_TOOLTIP_CACHE_TTL_MS = 10_000;
+const QR_IMAGE_MAX_WIDTH_CELLS = 12;
+const QR_IMAGE_MAX_HEIGHT_CELLS = 6;
+const QR_TOOLTIP_CACHE_VERSION = 2;
 const qrTooltipCache = getFooterSlotTooltipsStore().qrCache;
 
 /**
  * Build a cached QR code hover/click tooltip for a footer daemon link (`pidash`, `pidiff`, `status`).
- * Uses the ISO/IEC 18004 4-module white quiet zone when terminal width and height allow, falling
- * back to a plain URL notice instead of ever displaying a wrapped or truncated unscannable QR code.
+ * Attaches an inline PNG QR image (`12×6` cells -> `16×8` bordered box) for terminals advertising
+ * Kitty/iTerm2 image support via `@earendil-works/pi-tui`, alongside compact `quietZone: 1`
+ * QR-only Unicode half-block fallback lines for text-only terminals. Falls back to a plain URL
+ * notice instead of ever displaying a wrapped or truncated unscannable QR code.
  */
 export function buildDaemonQrTooltip(opts: DaemonQrTooltipOptions): TooltipContent {
   const bindStr = opts.bind ?? DEFAULT_BIND_ADDRESS;
   const pathStr = opts.path ?? "";
   const termRows = typeof opts.termRows === "number" && opts.termRows > 0 ? Math.floor(opts.termRows) : undefined;
   const termCols = typeof opts.termCols === "number" && opts.termCols > 0 ? Math.floor(opts.termCols) : undefined;
+  const imageProto = getCapabilities().images;
   const useCache = opts.interfaces === undefined;
-  const cacheKey = `${opts.service}|${opts.settingKey}|${opts.port}|${bindStr}|${pathStr}|${termRows ?? "auto"}|${termCols ?? "auto"}`;
+  const cacheKey = `v${QR_TOOLTIP_CACHE_VERSION}|${opts.service}|${opts.settingKey}|${opts.port}|${bindStr}|${pathStr}|${termRows ?? "auto"}|${termCols ?? "auto"}|${imageProto ?? "none"}`;
   const now = Date.now();
   if (useCache) {
     const cached = qrTooltipCache.get(cacheKey);
@@ -164,44 +171,68 @@ export function buildDaemonQrTooltip(opts: DaemonQrTooltipOptions): TooltipConte
   const maxBoxWidth = 78;
   const effectiveBoxWidth = termCols !== undefined ? Math.max(6, Math.min(maxBoxWidth, Math.max(6, termCols - 2))) : maxBoxWidth;
   const maxInnerWidth = Math.max(1, effectiveBoxWidth - 4);
-  const urlRowCount = Math.max(1, Math.ceil(visibleWidth(resolved.url) / maxInnerWidth));
+  // Match TuiTooltipController.show vertical budget (2 border + 1 pinned footer + 1 margin = 4 rows)
+  // so neither unpinned hover nor click-pin ever truncates a scannable QR matrix.
   const maxBodyRows = termRows !== undefined ? Math.max(1, termRows - 4) : Number.POSITIVE_INFINITY;
-  const qrLinesFull = renderQrUnicodeLines(resolved.url, { quietZone: 4, ansi: true });
+  // Inline PNG cell footprint is fixed at 12×6 regardless of quietZone; keep 2-module white pixel
+  // padding for reliable phone scanning against dark terminal themes (Unicode fallback uses quietZone: 1).
+  const qrPng = renderQrPng(resolved.url, { quietZone: 2, moduleSize: 6 });
+  const qrImage = qrPng
+    ? { ...qrPng, maxWidthCells: QR_IMAGE_MAX_WIDTH_CELLS, maxHeightCells: QR_IMAGE_MAX_HEIGHT_CELLS }
+    : undefined;
+  const qrLinesFull = renderQrUnicodeLines(resolved.url, { quietZone: 1, ansi: true });
   const qrRowWidth = qrLinesFull && qrLinesFull.length > 0 ? visibleWidth(qrLinesFull[0]) : 0;
-  let qrLines: string[] | null = null;
-  let qrOmittedForSize = false;
-  if (qrLinesFull && qrRowWidth <= maxInnerWidth && qrLinesFull.length + 1 + urlRowCount <= maxBodyRows) {
-    qrLines = qrLinesFull;
-  } else if (qrLinesFull) {
-    // Never render a wrapped or partially truncated unscannable QR code on a small terminal.
-    qrOmittedForSize = true;
-  }
+
+  const imageFits =
+    imageProto !== null &&
+    qrImage !== undefined &&
+    QR_IMAGE_MAX_WIDTH_CELLS + 4 <= effectiveBoxWidth &&
+    QR_IMAGE_MAX_HEIGHT_CELLS <= maxBodyRows;
+  const unicodeFits =
+    qrLinesFull !== null &&
+    qrLinesFull.length <= maxBodyRows &&
+    qrRowWidth <= maxInnerWidth;
+  // Never render a wrapped or partially truncated unscannable QR code on a small terminal.
+  const qrOmittedForSize = !imageFits && !unicodeFits && (qrLinesFull !== null || qrPng !== null);
 
   const fg = (color: Parameters<Theme["fg"]>[0], text: string): string => {
     if (!opts.theme) return text;
     try { return opts.theme.fg(color, text); } catch { return text; }
   };
 
-  const lines: string[] = [];
-  if (qrLines && qrLines.length > 0) {
-    lines.push(...qrLines);
-    lines.push("");
-  } else if (qrOmittedForSize) {
-    lines.push(fg("dim", "Terminal too small for full scannable QR code — enlarge terminal or open URL:"));
+  const title = `${opts.service} QR`;
+  let content: TooltipContent;
+  if (imageFits || unicodeFits) {
+    const lines = unicodeFits && qrLinesFull ? [...qrLinesFull] : [fg("accent", resolved.url)];
+    const widthBasis = unicodeFits ? qrRowWidth + 4 : QR_IMAGE_MAX_WIDTH_CELLS + 4;
+    const heightBasis =
+      unicodeFits && qrLinesFull
+        ? Math.max(QR_IMAGE_MAX_HEIGHT_CELLS, qrLinesFull.length)
+        : QR_IMAGE_MAX_HEIGHT_CELLS;
+    content = {
+      title,
+      lines,
+      ...(qrImage ? { image: qrImage } : {}),
+      maxWidth: Math.min(maxBoxWidth, Math.max(widthBasis, visibleWidth(title) + 6)),
+      maxLines: Math.max(1, heightBasis),
+    };
+  } else {
+    const lines: string[] = [];
+    if (qrOmittedForSize) {
+      lines.push(fg("dim", "Terminal too small for QR:"));
+    }
+    lines.push(fg("accent", resolved.url));
+    const fallbackWidth = Math.max(
+      visibleWidth(title) + 6,
+      ...lines.map((line) => visibleWidth(line) + 4),
+    );
+    content = {
+      title,
+      lines,
+      maxWidth: Math.min(maxBoxWidth, fallbackWidth),
+      maxLines: Math.max(6, lines.length),
+    };
   }
-  lines.push(fg("accent", resolved.url));
-
-  const footerHint = resolved.isLoopback
-    ? `bound to ${resolved.bind} — set ${opts.settingKey} in /pi-config-settings for remote access`
-    : `bind ${resolved.bind} · scan to open ${opts.service}`;
-
-  const content: TooltipContent = {
-    title: `${opts.service} QR`,
-    lines,
-    footerHint,
-    maxWidth: 78,
-    maxLines: Math.max(28, lines.length),
-  };
 
   if (useCache) {
     qrTooltipCache.set(cacheKey, { at: now, content });

@@ -7,7 +7,7 @@ import assert from "node:assert/strict";
 import { ensurePromptTarget, evictableSessions, hydratableTargets, nudgeChannelId, promptHeader, fallbackPromptTarget, nudgeDue, planPromptTarget, promptById, resolvePromptTarget, shouldNudge, resolveInboundSession, type PromptTargetState } from "../../../extensions/pidash/discord-session-routing.ts";
 
 describe("planPromptTarget", () => {
-  const base = { existingChannelId: null, threadParentChannelId: "chan", dmChannelId: "dm-1", plainChannelId: "chan" };
+  const base = { existingChannelId: null, threadParentChannelId: "chan", plainChannelId: "chan" };
 
   it("reuses the target a watched session already has", () => {
     assert.deepEqual(planPromptTarget({ ...base, existingChannelId: "thread-1" }),
@@ -20,15 +20,10 @@ describe("planPromptTarget", () => {
     assert.deepEqual(planPromptTarget(base), { action: "create-thread", parentChannelId: "chan" });
   });
 
-  it("prefers the DM when no guild channel can hold a thread", () => {
+  it("falls back to a plain guild channel, then reports nowhere", () => {
     assert.deepEqual(planPromptTarget({ ...base, threadParentChannelId: null }),
-      { action: "use-dm", channelId: "dm-1" });
-  });
-
-  it("falls back to a plain channel, then reports nowhere", () => {
-    assert.deepEqual(planPromptTarget({ ...base, threadParentChannelId: null, dmChannelId: null }),
       { action: "use-channel", channelId: "chan" });
-    assert.deepEqual(planPromptTarget({ existingChannelId: null, threadParentChannelId: null, dmChannelId: null, plainChannelId: null }),
+    assert.deepEqual(planPromptTarget({ existingChannelId: null, threadParentChannelId: null, plainChannelId: null }),
       { action: "nowhere" });
   });
 });
@@ -37,24 +32,18 @@ describe("fallbackPromptTarget", () => {
   const input = {
     existingChannelId: null,
     threadParentChannelId: "chan",
-    dmChannelId: "dm-1",
     plainChannelId: "chan",
   };
 
-  it("moves to the DM when a thread cannot be created", () => {
-    // A permission failure must not drop the question when a DM exists.
-    assert.deepEqual(fallbackPromptTarget(input, "thread"), { action: "use-dm", channelId: "dm-1" });
-  });
-
-  it("moves to a plain channel when neither thread nor DM works", () => {
-    assert.deepEqual(fallbackPromptTarget({ ...input, dmChannelId: null }, "thread"), { action: "use-channel", channelId: "chan" });
-    assert.deepEqual(fallbackPromptTarget(input, "dm"), { action: "use-channel", channelId: "chan" });
+  it("moves to a plain guild channel when a thread cannot be created", () => {
+    // A permission failure must not drop the question when the guild channel can carry it.
+    assert.deepEqual(fallbackPromptTarget(input, "thread"), { action: "use-channel", channelId: "chan" });
   });
 
   it("reports nowhere when nothing is left", () => {
-    const bare = { existingChannelId: null, threadParentChannelId: null, dmChannelId: null, plainChannelId: null };
+    const bare = { existingChannelId: null, threadParentChannelId: null, plainChannelId: null };
     assert.deepEqual(fallbackPromptTarget(bare, "thread"), { action: "nowhere" });
-    assert.deepEqual(fallbackPromptTarget({ ...bare, plainChannelId: null }, "dm"), { action: "nowhere" });
+    assert.deepEqual(fallbackPromptTarget(input, "channel"), { action: "nowhere" });
   });
 });
 
@@ -90,34 +79,23 @@ describe("promptById", () => {
 });
 
 describe("resolvePromptTarget (the router, with an injected thread creator)", () => {
-  const input = { existingChannelId: null, threadParentChannelId: "chan", dmChannelId: "dm-1", plainChannelId: "chan" };
+  const input = { existingChannelId: null, threadParentChannelId: "chan", plainChannelId: "chan" };
 
   it("uses a thread when Discord creates one", async () => {
     const resolved = await resolvePromptTarget(input, async () => "thread-9");
     assert.deepEqual(resolved, { target: { channelId: "thread-9", threadId: "thread-9" }, used: "thread", firstFailure: null });
   });
 
-  it("falls back to the DM when thread creation fails", async () => {
-    // The case that used to drop the question: a permission error on threads.create.
+  it("falls back to the plain guild channel when thread creation fails", async () => {
     const resolved = await resolvePromptTarget(input, async () => { throw new Error("Missing Permissions"); });
-    assert.deepEqual(resolved.target, { channelId: "dm-1", threadId: null });
-    assert.equal(resolved.used, "dm");
-  });
-
-  it("reports why the first route failed", async () => {
-    const resolved = await resolvePromptTarget(input, async () => { throw new Error("Missing Permissions"); });
-    assert.match(String(resolved.firstFailure), /Missing Permissions/);
-  });
-
-  it("falls back past the DM to a plain channel", async () => {
-    const resolved = await resolvePromptTarget({ ...input, dmChannelId: null }, async () => { throw new Error("nope"); });
     assert.deepEqual(resolved.target, { channelId: "chan", threadId: null });
     assert.equal(resolved.used, "channel");
+    assert.match(String(resolved.firstFailure), /Missing Permissions/);
   });
 
   it("reports nowhere instead of pretending a delivery happened", async () => {
     const resolved = await resolvePromptTarget(
-      { existingChannelId: null, threadParentChannelId: "chan", dmChannelId: null, plainChannelId: null },
+      { existingChannelId: null, threadParentChannelId: "chan", plainChannelId: null },
       async () => { throw new Error("nope"); },
     );
     assert.equal(resolved.target, null);
@@ -167,13 +145,13 @@ describe("ensurePromptTarget (the wiring, with Discord injected)", () => {
     assert.equal(state.promptOnlyTargets?.s1, true, "reuse re-marks it, or output streams forever");
   });
 
-  it("falls back to the DM when the guild channel cannot hold a thread", async () => {
-    const state = { responseChannelId: "guild-chan", dmChannelId: "dm-1", threads: {}, targets: {}, promptOnlyTargets: {} };
+  it("falls back to the guild channel when thread creation fails", async () => {
+    const state = { responseChannelId: "guild-chan", threads: {}, targets: {}, promptOnlyTargets: {} };
     const target = await ensurePromptTarget(
-      deps({ fetchChannel: async () => Promise.reject(new Error("missing access")), createThread: async () => { throw new Error("no"); } }),
+      deps({ createThread: async () => { throw new Error("Missing Permissions"); } }),
       state, { userId: "u", sessionId: "s2", name: "proj" },
     );
-    assert.deepEqual(target, { channelId: "dm-1", threadId: null }, "the question is not dropped");
+    assert.deepEqual(target, { channelId: "guild-chan", threadId: null }, "the question is not dropped");
   });
 
   it("evicts the thread AND the target mapping, never a session waiting on an answer", async () => {
@@ -183,17 +161,6 @@ describe("ensurePromptTarget (the wiring, with Discord injected)", () => {
     assert.equal(state.threads.old1, undefined, "the oldest mapping is evicted");
     assert.equal(state.targets.old1, undefined, "and its target with it");
     assert.equal(state.threads.waiting, "t2", "a session waiting on an answer keeps its thread");
-  });
-
-  it("uses a stored response channel as the DM when no dmChannelId was recorded", async () => {
-    // Users saved before dmChannelId existed: Discord reports no guild for their DM, so the DM
-    // route is still available instead of losing the question.
-    const state = { responseChannelId: "legacy-dm", threads: {}, targets: {}, promptOnlyTargets: {} };
-    const target = await ensurePromptTarget(
-      deps({ fetchChannel: async (id: string) => (id === "legacy-dm" ? { id, type: 1 } : Promise.reject(new Error("gone"))) }),
-      state, { userId: "u", sessionId: "s5", name: "p" },
-    );
-    assert.deepEqual(target, { channelId: "legacy-dm", threadId: null });
   });
 
   it("never evicts the session whose question is being delivered", async () => {
@@ -206,7 +173,7 @@ describe("ensurePromptTarget (the wiring, with Discord injected)", () => {
   });
 
   it("returns null instead of inventing a delivery", async () => {
-    const state = { responseChannelId: null, dmChannelId: null, threads: {}, targets: {} };
+    const state = { responseChannelId: null, threads: {}, targets: {} };
     assert.equal(await ensurePromptTarget(deps(), state, { userId: "u", sessionId: "s4", name: "p" }), null);
   });
 });
@@ -280,7 +247,7 @@ describe("routing is logged", () => {
       warn: (message: string, data?: Record<string, unknown>) => lines.push({ level: "warn", message, data }),
       error: (message: string, data?: Record<string, unknown>) => lines.push({ level: "error", message, data }),
     };
-    const state = { responseChannelId: "guild-chan", dmChannelId: "dm-1", threads: {}, targets: {}, promptOnlyTargets: {} };
+    const state = { responseChannelId: "guild-chan", threads: {}, targets: {}, promptOnlyTargets: {} };
     await ensurePromptTarget(
       {
         fetchChannel: async (id: string) => (id === "guild-chan" ? guild : Promise.reject(new Error("gone"))),
@@ -292,14 +259,14 @@ describe("routing is logged", () => {
     // A fallback is a warning that names the route taken and the failure — not an info line.
     const warned = lines.find((line) => line.message === "prompt target fell back");
     assert.equal(warned?.level, "warn");
-    assert.equal(warned?.data?.used, "dm");
+    assert.equal(warned?.data?.used, "channel");
     assert.match(String(warned?.data?.failure), /Missing Permissions/, "the failing route is named");
   });
 
   it("logs an error when there is no route at all", async () => {
     const lines: Array<{ level: string; message: string }> = [];
     const log = { debug: () => {}, info: () => {}, warn: () => {}, error: (message: string) => lines.push({ level: "error", message }) };
-    const state = { responseChannelId: null, dmChannelId: null, threads: {}, targets: {} };
+    const state = { responseChannelId: null, threads: {}, targets: {} };
     await ensurePromptTarget(
       { fetchChannel: async () => { throw new Error("gone"); }, createThread: async () => "x", persist: () => {}, inFlight: new Map(), maxThreads: 5, log },
       state, { userId: "u", sessionId: "s2", name: "p" },
@@ -408,7 +375,7 @@ describe("eviction and reuse are logged", () => {
 
   it("warns when a route failed and the question fell back", async () => {
     const { lines, log } = collector();
-    const state = { responseChannelId: "guild-chan", dmChannelId: "dm", threads: {}, targets: {} };
+    const state = { responseChannelId: "guild-chan", threads: {}, targets: {} };
     await ensurePromptTarget(
       { fetchChannel: async () => guild, createThread: async () => { throw new Error("Missing Permissions"); }, persist: () => {}, inFlight: new Map(), maxThreads: 5, log },
       state, { userId: "u", sessionId: "s5", name: "p" },
@@ -481,9 +448,7 @@ describe("resolveInboundSession", () => {
   });
 
   it("resolves nothing for a channel that carries no session", () => {
-    // Only the empty case: the DM rule (the bot passes no session, so the engine cancels the newest
-    // question) lives in the handler and is pinned in discord-handler.test.ts.
-    const r = resolveInboundSession({ channelId: "dm-1", isLive: live() });
+    const r = resolveInboundSession({ channelId: "ch-unmapped", isLive: live() });
     assert.deepEqual([r.sessionId, r.source], [null, "none"]);
   });
 
