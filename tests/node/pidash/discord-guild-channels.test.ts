@@ -2171,6 +2171,38 @@ describe("dedicated #pr-ready channel (#1827)", () => {
     mgr.dispose();
   });
 
+  it("ignores explicit DISCORD_PR_CHANNEL_ID when it points to a session channel or #ask-user", async () => {
+    const fake = createFakeGuildPort({
+      prChannelId: "ch-session",
+      allowedUsers: ["u1"],
+      initialChannels: [
+        { id: "ch-session", name: "pi-config", type: "text", parentId: null, topic: "pi-session:1:/repo" },
+        { id: "ch-ask", name: "ask-user", type: "text", parentId: null, topic: DEFAULT_ASK_CHANNEL_TOPIC },
+      ],
+    });
+    const mgr = createGuildChannelManager(fake.port);
+
+    const pr = await mgr.ensurePrChannel();
+    assert.ok(pr);
+    assert.notEqual(pr.channelId, "ch-session");
+    assert.equal(mgr.isPrChannel("ch-session"), false);
+    assert.equal(mgr.isPrChannel("ch-ask"), false);
+    mgr.dispose();
+  });
+
+  it("fails closed without creating a non-private #pr-ready channel when private overwrites fail", async () => {
+    const fake = createFakeGuildPort({
+      allowedUsers: ["u1"],
+      failOverwrites: true,
+    });
+    const mgr = createGuildChannelManager(fake.port);
+
+    const pr = await mgr.ensurePrChannel();
+    assert.equal(pr, null);
+    assert.equal(fake.channels.length, 0);
+    mgr.dispose();
+  });
+
   it("skips creating #pr-ready when prAlertsEnabled is false", async () => {
     const fake = createFakeGuildPort({ prAlertsEnabled: false });
     const mgr = createGuildChannelManager(fake.port);

@@ -817,4 +817,41 @@ describe("guild channel-per-session direct routing", () => {
     assert.equal(router.getPersistedGuildChannels()["s1"]?.channelId, "ch-1");
     assert.equal(harness.persistedWrites.at(-1)?.guildChannels?.["s1"]?.channelName, "pi-config");
   });
+
+  it("persists and restores guildPrChannel through router state", () => {
+    const harness = createInMemoryPort();
+    const router = createDiscordSessionRouter(harness.port);
+    router.setPersistedGuildPrChannel({
+      channelId: "ch-pr-1",
+      channelName: "pr-ready",
+      guildId: "g-pinned",
+      updatedAt: 2000,
+    });
+    assert.equal(router.getPersistedGuildPrChannel()?.channelId, "ch-pr-1");
+    assert.equal(harness.persistedWrites.at(-1)?.guildPrChannel?.channelName, "pr-ready");
+
+    router.setPersistedGuildPrChannel(null);
+    assert.equal(router.getPersistedGuildPrChannel(), null);
+  });
+
+  it("persists and restores prAlerts through router state", () => {
+    const harness = createInMemoryPort();
+    const router = createDiscordSessionRouter(harness.port);
+    router.setPersistedPrAlerts({
+      "myk-org/pi-config#1827": {
+        repo: "myk-org/pi-config",
+        prNumber: 1827,
+        headSha: "sha-1111",
+        channelId: "ch-pr-1",
+        messageId: "msg-1",
+        title: "Add #pr-ready",
+        url: "https://github.com/myk-org/pi-config/pull/1827",
+        status: "ready",
+        alertedAt: 2000,
+        updatedAt: 2000,
+      },
+    });
+    assert.equal(router.getPersistedPrAlerts()["myk-org/pi-config#1827"]?.messageId, "msg-1");
+    assert.equal(harness.persistedWrites.at(-1)?.prAlerts?.["myk-org/pi-config#1827"]?.status, "ready");
+  });
 });

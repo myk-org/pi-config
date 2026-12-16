@@ -10,17 +10,23 @@ import {
   buildPrNotReadyEditMessage,
   buildPrReadyAlertMessage,
   createPrAlertWatcher,
+  describeNotReadyReason,
   fetchStatusPageSnapshots,
   PR_MERGED_COLOR,
   PR_READY_COLOR,
   PR_UPDATED_COLOR,
   prAlertKey,
+  prDedupKey,
   resolveStatusPageEndpoint,
+  summarizeCi,
+  summarizeE2e,
+  summarizeReview,
   type DiscordAlertMessagePayload,
+  type PrAlertEditResult,
   type StatusPagePollResult,
   type StatusPagePr,
 } from "../../../extensions/pidash/discord-pr-alerts.ts";
-import { readState, writeState, type PersistedPrAlertRecord } from "../../../extensions/shared/chat/chat-state.ts";
+import { pruneState, readState, writeState, type PersistedPrAlertRecord } from "../../../extensions/shared/chat/chat-state.ts";
 
 const tmpDirs: string[] = [];
 
@@ -129,6 +135,54 @@ describe("discord-pr-alerts message formatting (#1827)", () => {
     assert.equal(payload.embeds[0]?.color, PR_UPDATED_COLOR);
     assert.ok(payload.embeds[0]?.title.includes("Updated / no longer ready"));
     assert.ok(payload.embeds[0]?.description?.includes("New commits pushed"));
+  });
+
+  it("formats prDedupKey with repo, PR number, and head SHA", () => {
+    assert.equal(prDedupKey("myk-org/pi-config", 42, "sha-1234"), "myk-org/pi-config#42@sha-1234");
+  });
+
+  it("summarizeReview joins multiple active AI reviewer providers when approved", () => {
+    assert.equal(
+      summarizeReview(makeReadyPr({
+        ai_reviewer: { active: true, providers: ["qodo", "coderabbit"], approved: true, verdict: "approved" },
+      })),
+      "Qodo + Coderabbit approved",
+    );
+  });
+
+  it("summarizeReview falls back to open thread count when AI reviewer is inactive", () => {
+    assert.equal(
+      summarizeReview(makeReadyPr({ ai_reviewer: { active: false }, qodo_approved: false, threads_open: 0 })),
+      "0 open threads",
+    );
+  });
+
+  it("summarizeCi reports passing, failed, and pending counts", () => {
+    assert.equal(
+      summarizeCi(makeReadyPr({ watched_total: 5, watched_failed: ["tox"], watched_pending: ["lint"] })),
+      "3/5 passing · 1 failed · 1 pending",
+    );
+  });
+
+  it("summarizeE2e reports Not required when e2e is neither blocking nor visible", () => {
+    assert.equal(
+      summarizeE2e(makeReadyPr({ e2e_badge: null, e2e_blocking: false, e2e_visible: false, e2e_all_green: false })),
+      "Not required",
+    );
+  });
+
+  it("describeNotReadyReason identifies merge conflicts on the same head SHA", () => {
+    assert.equal(
+      describeNotReadyReason(makeReadyPr({ head: "sha-same", mergeable: "CONFLICTING", merge_state_status: "DIRTY" }), "sha-same"),
+      "Merge conflict / dirty branch",
+    );
+  });
+
+  it("describeNotReadyReason identifies failing CI checks", () => {
+    assert.equal(
+      describeNotReadyReason(makeReadyPr({ head: "sha-same", watched_failed: ["tox"] }), "sha-same"),
+      "Checks failing (tox)",
+    );
   });
 });
 
@@ -439,6 +493,259 @@ describe("createPrAlertWatcher state transitions (#1827)", () => {
     watcher.stop();
     assert.equal(cleared, true);
   });
+
+  it("retries failed transient edits on the next poll without advancing alert status", async () => {
+    let attempts = 0;
+    const key = prAlertKey("myk-org/pi-config", 1827);
+    const watcher = createPrAlertWatcher({
+      ensureChannelId: async () => "ch-pr",
+      sendAlert: async () => "msg-unused",
+      editAlert: async (): Promise<PrAlertEditResult> => {
+        attempts += 1;
+        return attempts === 1 ? false : true;
+      },
+      getMentionUserIds: () => ["111222333"],
+      initialAlerts: {
+        [key]: {
+          repo: "myk-org/pi-config",
+          prNumber: 1827,
+          headSha: "sha-1111",
+          channelId: "ch-pr",
+          messageId: "msg-1",
+          title: "Add #pr-ready",
+          url: "https://github.com/myk-org/pi-config/pull/1827",
+          status: "ready",
+          alertedAt: 1_750_000_000_000,
+          updatedAt: 1_750_000_000_000,
+        },
+      },
+      fetchSnapshots: async () => ({
+        reachable: true,
+        snapshots: [{ repo: "myk-org/pi-config", stale: false, prs: [], merged: [{ number: 1827 }] }],
+      }),
+    });
+
+    await watcher.pollOnce();
+    assert.equal(attempts, 1);
+    assert.equal(watcher.getTrackedAlerts()[key]?.status, "ready");
+
+    await watcher.pollOnce();
+    assert.equal(attempts, 2);
+    assert.equal(watcher.getTrackedAlerts()[key]?.status, "merged");
+    watcher.stop();
+  });
+
+  it("advances alert status without looping when editAlert reports not_found", async () => {
+    let attempts = 0;
+    const key = prAlertKey("myk-org/pi-config", 1827);
+    const watcher = createPrAlertWatcher({
+      ensureChannelId: async () => "ch-pr",
+      sendAlert: async () => "msg-unused",
+      editAlert: async (): Promise<PrAlertEditResult> => {
+        attempts += 1;
+        return "not_found";
+      },
+      getMentionUserIds: () => ["111222333"],
+      initialAlerts: {
+        [key]: {
+          repo: "myk-org/pi-config",
+          prNumber: 1827,
+          headSha: "sha-1111",
+          channelId: "ch-pr",
+          messageId: "msg-deleted",
+          title: "Add #pr-ready",
+          url: "https://github.com/myk-org/pi-config/pull/1827",
+          status: "ready",
+          alertedAt: 1_750_000_000_000,
+          updatedAt: 1_750_000_000_000,
+        },
+      },
+      fetchSnapshots: async () => ({
+        reachable: true,
+        snapshots: [{ repo: "myk-org/pi-config", stale: false, prs: [], merged: [{ number: 1827 }] }],
+      }),
+    });
+
+    await watcher.pollOnce();
+    await watcher.pollOnce();
+    assert.equal(attempts, 1);
+    assert.equal(watcher.getTrackedAlerts()[key]?.status, "merged");
+    watcher.stop();
+  });
+
+  it("ignores per-PR stale error cards so ready alerts are not falsely edited", async () => {
+    const edits: string[] = [];
+    const key = prAlertKey("myk-org/pi-config", 1827);
+    const watcher = createPrAlertWatcher({
+      ensureChannelId: async () => "ch-pr",
+      sendAlert: async () => "msg-unused",
+      editAlert: async (_ch, messageId) => {
+        edits.push(messageId);
+        return true;
+      },
+      getMentionUserIds: () => ["111222333"],
+      initialAlerts: {
+        [key]: {
+          repo: "myk-org/pi-config",
+          prNumber: 1827,
+          headSha: "sha-full-1111",
+          channelId: "ch-pr",
+          messageId: "msg-1",
+          title: "Add #pr-ready",
+          url: "https://github.com/myk-org/pi-config/pull/1827",
+          status: "ready",
+          alertedAt: 1_750_000_000_000,
+          updatedAt: 1_750_000_000_000,
+        },
+      },
+      fetchSnapshots: async () => ({
+        reachable: true,
+        snapshots: [
+          {
+            repo: "myk-org/pi-config",
+            stale: false,
+            prs: [makeReadyPr({ head: "sha-full", head_short: "sha-full", merge_ready: false, stale: true })],
+            merged: [],
+          },
+        ],
+      }),
+    });
+
+    await watcher.pollOnce();
+    assert.equal(edits.length, 0);
+    assert.equal(watcher.getTrackedAlerts()[key]?.status, "ready");
+    watcher.stop();
+  });
+
+  it("silently supersedes the previous green alert when a new headSha is already ready", async () => {
+    const edits: Array<{ messageId: string; payload: DiscordAlertMessagePayload }> = [];
+    const sent: DiscordAlertMessagePayload[] = [];
+    const key = prAlertKey("myk-org/pi-config", 1827);
+    const watcher = createPrAlertWatcher({
+      ensureChannelId: async () => "ch-pr",
+      sendAlert: async (_ch, payload) => {
+        sent.push(payload);
+        return "msg-2";
+      },
+      editAlert: async (_ch, messageId, payload) => {
+        edits.push({ messageId, payload });
+        return true;
+      },
+      getMentionUserIds: () => ["111222333"],
+      initialAlerts: {
+        [key]: {
+          repo: "myk-org/pi-config",
+          prNumber: 1827,
+          headSha: "sha-old",
+          channelId: "ch-pr",
+          messageId: "msg-1",
+          title: "Add #pr-ready",
+          url: "https://github.com/myk-org/pi-config/pull/1827",
+          status: "ready",
+          alertedAt: 1_750_000_000_000,
+          updatedAt: 1_750_000_000_000,
+        },
+      },
+      fetchSnapshots: async () => ({
+        reachable: true,
+        snapshots: [
+          {
+            repo: "myk-org/pi-config",
+            stale: false,
+            prs: [makeReadyPr({ head: "sha-new", head_short: "sha-new", merge_ready: true })],
+            merged: [],
+          },
+        ],
+      }),
+    });
+
+    await watcher.pollOnce();
+    assert.equal(edits.length, 1);
+    assert.equal(edits[0]?.messageId, "msg-1");
+    assert.deepEqual(edits[0]?.payload.allowedMentions, { parse: [], users: [] });
+    assert.equal(sent.length, 1);
+    assert.equal(watcher.getTrackedAlerts()[key]?.messageId, "msg-2");
+    watcher.stop();
+  });
+
+  it("reposts ready PR alerts when #pr-ready channel is replaced with a new channel ID", async () => {
+    const sent: Array<{ channelId: string; payload: DiscordAlertMessagePayload }> = [];
+    const key = prAlertKey("myk-org/pi-config", 1827);
+    const pr = makeReadyPr({ head: "sha-same", head_short: "sha-same" });
+    const watcher = createPrAlertWatcher({
+      ensureChannelId: async () => "ch-pr-new",
+      sendAlert: async (channelId, payload) => {
+        sent.push({ channelId, payload });
+        return "msg-reposted";
+      },
+      editAlert: async () => true,
+      getMentionUserIds: () => ["111222333"],
+      initialAlerts: {
+        [key]: {
+          repo: "myk-org/pi-config",
+          prNumber: 1827,
+          headSha: "sha-same",
+          channelId: "ch-pr-deleted",
+          messageId: "msg-old",
+          title: pr.title,
+          url: pr.url,
+          status: "ready",
+          alertedAt: 1_750_000_000_000,
+          updatedAt: 1_750_000_000_000,
+        },
+      },
+      fetchSnapshots: async () => ({
+        reachable: true,
+        snapshots: [{ repo: "myk-org/pi-config", stale: false, prs: [pr], merged: [] }],
+      }),
+    });
+
+    await watcher.pollOnce();
+    assert.equal(sent.length, 1);
+    assert.equal(sent[0]?.channelId, "ch-pr-new");
+    assert.equal(watcher.getTrackedAlerts()[key]?.channelId, "ch-pr-new");
+    assert.equal(watcher.getTrackedAlerts()[key]?.messageId, "msg-reposted");
+    watcher.stop();
+  });
+
+  it("preserves active ready PR alert records during state pruning even past staleMs or cap", () => {
+    const pruned = pruneState(
+      {
+        version: 2,
+        users: {},
+        prAlerts: {
+          "org/repo#1": {
+            repo: "org/repo",
+            prNumber: 1,
+            headSha: "sha-ready",
+            channelId: "ch-pr",
+            messageId: "m-ready",
+            title: "Long-lived ready PR",
+            url: "https://github.com/org/repo/pull/1",
+            status: "ready",
+            alertedAt: 1_000,
+            updatedAt: 1_000,
+          },
+          "org/repo#2": {
+            repo: "org/repo",
+            prNumber: 2,
+            headSha: "sha-merged",
+            channelId: "ch-pr",
+            messageId: "m-merged",
+            title: "Recent merged PR",
+            url: "https://github.com/org/repo/pull/2",
+            status: "merged",
+            alertedAt: 9_999_999_999,
+            updatedAt: 9_999_999_999,
+          },
+        },
+      },
+      10_000_000_000,
+      { staleMs: 1_000, maxPrAlerts: 1 },
+    );
+    assert.ok(pruned.prAlerts?.["org/repo#1"]);
+    assert.equal(pruned.prAlerts?.["org/repo#2"], undefined);
+  });
 });
 
 describe("loopback Status Page discovery & HTTP polling (#1827)", () => {
@@ -455,6 +762,46 @@ describe("loopback Status Page discovery & HTTP polling (#1827)", () => {
     const endpoint = resolveStatusPageEndpoint({ homeDir, env: { HOME: homeDir } });
     assert.equal(endpoint.host, "127.0.0.1");
     assert.equal(endpoint.port, 49123);
+  });
+
+  it("uses concrete local interface IP from lockfile when verified against local network interfaces", () => {
+    const homeDir = makeTempDir("sp-iface-");
+    const piDir = path.join(homeDir, ".pi");
+    fs.mkdirSync(piDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(piDir, "statuspage-server.lock"),
+      JSON.stringify({ pid: process.pid, port: 49124, bind: "192.168.10.25" }),
+      "utf8",
+    );
+
+    const endpoint = resolveStatusPageEndpoint({
+      homeDir,
+      env: { HOME: homeDir },
+      interfaces: {
+        eth0: [{ address: "192.168.10.25", netmask: "255.255.255.0", family: "IPv4", mac: "00:00:00:00:00:00", internal: false, cidr: "192.168.10.25/24" }],
+      },
+    });
+    assert.equal(endpoint.host, "192.168.10.25");
+    assert.equal(endpoint.port, 49124);
+  });
+
+  it("rejects untrusted remote IP in lockfile and falls back to 127.0.0.1", () => {
+    const homeDir = makeTempDir("sp-untrusted-");
+    const piDir = path.join(homeDir, ".pi");
+    fs.mkdirSync(piDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(piDir, "statuspage-server.lock"),
+      JSON.stringify({ pid: process.pid, port: 49125, bind: "8.8.8.8" }),
+      "utf8",
+    );
+
+    const endpoint = resolveStatusPageEndpoint({
+      homeDir,
+      env: { HOME: homeDir },
+      interfaces: {},
+    });
+    assert.equal(endpoint.host, "127.0.0.1");
+    assert.equal(endpoint.port, 49125);
   });
 
   it("polls loopback /repos.json and per-repo status.json", async () => {

@@ -407,8 +407,11 @@ export function pruneState(
     ? state.guildPrChannel
     : undefined;
   const prAlertEntries = Object.entries(state.prAlerts ?? {})
-    .filter(([, alert]) => now - (alert.updatedAt || 0) <= staleMs)
-    .sort((a, b) => (b[1].updatedAt || 0) - (a[1].updatedAt || 0))
+    .filter(([, alert]) => alert.status === "ready" || now - (alert.updatedAt || 0) <= staleMs)
+    .sort((a, b) =>
+      Number(b[1].status === "ready") - Number(a[1].status === "ready") ||
+      (b[1].updatedAt || 0) - (a[1].updatedAt || 0),
+    )
     .slice(0, maxPrAlerts);
   return {
     version: STATE_VERSION,

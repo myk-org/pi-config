@@ -1539,14 +1539,21 @@ export function createGuildChannelManager(port: GuildChannelPort): GuildChannelM
         allowAll: port.allowAll,
       });
 
-      // Priority 1: explicit DISCORD_PR_CHANNEL_ID override
+      // Priority 1: explicit DISCORD_PR_CHANNEL_ID override (never hijacking a pi-session channel or #ask-user)
       let existing: GuildChannelRecord | undefined;
       if (explicitPrChannelId) {
-        existing = channels.find((ch) => ch.id === explicitPrChannelId && ch.type === "text");
-        if (!existing) {
+        const candidate = channels.find((ch) => ch.id === explicitPrChannelId && ch.type === "text");
+        if (!candidate) {
           log.warn("configured DISCORD_PR_CHANNEL_ID not found; falling back to auto-managed #pr-ready", {
             configuredId: explicitPrChannelId,
           });
+        } else if (parseSessionTopic(candidate.topic) || isProtectedAskChannel(candidate)) {
+          log.warn("configured DISCORD_PR_CHANNEL_ID points to a session or #ask-user channel; ignoring override and falling back to auto-managed #pr-ready", {
+            configuredId: explicitPrChannelId,
+            channelName: candidate.name,
+          });
+        } else {
+          existing = candidate;
         }
       }
       // Priority 2: persisted #pr-ready channel id (never reusing a pi-session or #ask-user channel)
@@ -1571,17 +1578,12 @@ export function createGuildChannelManager(port: GuildChannelPort): GuildChannelM
           try {
             await port.applyChannelOverwrites(existing.id, overwrites, "enforce pi #pr-ready privacy");
           } catch (error) {
-            if (isPermissionOverwriteError(error)) {
-              log.warn("#pr-ready overwrite enforcement failed (missing ManageRoles?); channel inherits server visibility", {
-                channelId: existing.id,
-                error: String(error),
-              });
-            } else {
-              log.warn("failed to re-apply channel overwrites on #pr-ready", {
-                channelId: existing.id,
-                error: String(error),
-              });
-            }
+            log.error("#pr-ready private overwrite enforcement failed; refusing to expose PR alerts outside the allowlist", {
+              channelId: existing.id,
+              missingManageRoles: isPermissionOverwriteError(error),
+              error: String(error),
+            });
+            return null;
           }
         }
         // Only write default topic on auto-managed channels missing the marker; preserve custom topic on explicit override.
@@ -1622,26 +1624,11 @@ export function createGuildChannelManager(port: GuildChannelPort): GuildChannelM
           reason: "pi dedicated #pr-ready status page alerts channel",
         });
       } catch (error) {
-        if (overwrites.length > 0 && isPermissionOverwriteError(error)) {
-          log.warn("#pr-ready creation with private overwrites failed; retrying without overwrites (inherits server visibility)", {
-            error: String(error),
-          });
-          try {
-            created = await port.createTextChannel({
-              name: DEFAULT_PR_CHANNEL_NAME,
-              parentId: null,
-              position: 1,
-              topic: DEFAULT_PR_CHANNEL_TOPIC,
-              reason: "pi dedicated #pr-ready status page alerts channel",
-            });
-          } catch (retryError) {
-            log.error("#pr-ready creation failed after overwrite fallback", { error: String(retryError) });
-            return null;
-          }
-        } else {
-          log.error("#pr-ready creation failed", { error: String(error) });
-          return null;
-        }
+        log.error("#pr-ready creation failed; refusing to create a non-private PR alerts channel", {
+          missingManageRoles: overwrites.length > 0 && isPermissionOverwriteError(error),
+          error: String(error),
+        });
+        return null;
       }
       if (created.position !== 1 && port.setChannelPosition) {
         await port.setChannelPosition(created.id, 1, "pin #pr-ready below #ask-user at top of server").catch((error: unknown) => {
@@ -1677,8 +1664,9 @@ export function createGuildChannelManager(port: GuildChannelPort): GuildChannelM
 
   function isPrChannel(channelId: string): boolean {
     if (!channelId) return false;
-    if (resolvedPrChannel && resolvedPrChannel.channelId === channelId) return true;
-    if (explicitPrChannelId && explicitPrChannelId === channelId) return true;
+    if (isAskChannel(channelId)) return false;
+    if (resolvedPrChannel) return resolvedPrChannel.channelId === channelId;
+    if (explicitPrChannelId && explicitPrChannelId === channelId && !channelToSession.has(channelId)) return true;
     return false;
   }
 
@@ -2088,6 +2076,14 @@ export function createGuildChannelManager(port: GuildChannelPort): GuildChannelM
       if (isAskChannel(current.channelId) || isPrChannel(current.channelId)) {
         log.warn("refusing to archive or delete protected special channel", { sessionId, channelId: current.channelId });
         return;
+      }
+      if (explicitPrChannelId && !resolvedPrChannel && current.channelId === explicitPrChannelId) {
+        const listed = await port.listGuildChannels().catch(() => null);
+        const match = listed?.find((ch) => ch.id === current.channelId && ch.type === "text");
+        if (!match || isPrChannelTopic(match.topic) || !parseSessionTopic(match.topic)) {
+          log.warn("refusing to archive or delete protected #pr-ready channel", { sessionId, channelId: current.channelId });
+          return;
+        }
       }
 
       if (port.cleanupMode === "keep") {

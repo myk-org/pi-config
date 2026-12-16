@@ -14,7 +14,13 @@ import * as http from "node:http";
 import * as os from "node:os";
 import * as path from "node:path";
 import { createLogger } from "../shared/logger.ts";
-import { isLoopbackBindAddress, resolveLocalProbeHost } from "../shared/lan-host.ts";
+import {
+  isLoopbackBindAddress,
+  isWildcardBindAddress,
+  normalizeIpAddress,
+  parseBindAddress,
+  resolveLocalProbeHost,
+} from "../shared/lan-host.ts";
 import { getSetting } from "../orchestrator/project-settings.ts";
 import type { PersistedPrAlertRecord } from "../shared/chat/chat-state.ts";
 import { extractMentionUserIds } from "./discord-guild-channels.ts";
@@ -23,6 +29,7 @@ const defaultLog = createLogger("pidash-discord-pr-alerts");
 
 export const DEFAULT_STATUSPAGE_PORT = 47145;
 export const DEFAULT_PR_POLL_INTERVAL_MS = 30_000;
+const READY_HEARTBEAT_REFRESH_MS = 24 * 60 * 60 * 1000;
 const DEFAULT_HTTP_TIMEOUT_MS = 3_000;
 const MAX_HTTP_BODY_BYTES = 4 * 1024 * 1024;
 const MAX_LOCKFILE_BYTES = 4_096;
@@ -78,6 +85,7 @@ export interface StatusPagePr {
   head?: string | null;
   head_short?: string | null;
   state?: string | null;
+  stale?: boolean;
   draft?: boolean;
   mergeable?: string | null;
   merge_state_status?: string | null;
@@ -344,23 +352,44 @@ function readLockfileText(lockPath: string): string | null {
   }
 }
 
+function isTrustedLocalBind(
+  bind: string | undefined | null,
+  configuredBind: string | null,
+  interfaces: NodeJS.Dict<os.NetworkInterfaceInfo[]> = os.networkInterfaces(),
+): boolean {
+  const parsed = parseBindAddress(bind);
+  if (!parsed) return false;
+  if (isLoopbackBindAddress(parsed) || isWildcardBindAddress(parsed)) return true;
+  const normalized = normalizeIpAddress(parsed);
+  if (configuredBind && normalized === normalizeIpAddress(configuredBind)) return true;
+  for (const entries of Object.values(interfaces)) {
+    for (const entry of entries ?? []) {
+      if (normalizeIpAddress(entry.address) === normalized) return true;
+    }
+  }
+  return false;
+}
+
 /**
- * Resolve the local loopback Status Page host & port from `~/.pi/statuspage-server.lock`,
+ * Resolve the local Status Page host & port from `~/.pi/statuspage-server.lock`,
  * `PI_STATUSPAGE_PORT`, `statuspage_port` setting, or the default port (`47145`).
- * Always guarantees a strictly loopback host (`127.0.0.1` or `::1`).
+ * Supports loopback binds, wildcard binds (mapped to `127.0.0.1`/`::1`), and concrete
+ * local interface binds verified against local network interfaces or `statuspage_bind`.
  */
 export function resolveStatusPageEndpoint(opts: {
   homeDir?: string;
   cwd?: string;
   env?: Record<string, string | undefined>;
+  interfaces?: NodeJS.Dict<os.NetworkInterfaceInfo[]>;
 } = {}): StatusPageEndpoint {
   const env = opts.env ?? process.env;
   const home = opts.homeDir ?? env.HOME ?? os.homedir();
   const cwd = opts.cwd ?? process.cwd();
   const lockPath = path.join(home, ".pi", "statuspage-server.lock");
+  const interfaces = opts.interfaces ?? os.networkInterfaces();
 
   let port: number | null = null;
-  let bind: string | null = null;
+  let lockBind: string | null = null;
 
   const rawLock = readLockfileText(lockPath);
   if (rawLock) {
@@ -371,7 +400,7 @@ export function resolveStatusPageEndpoint(opts: {
         port = lockPort;
       }
       if (typeof parsed?.bind === "string" && parsed.bind.trim()) {
-        bind = parsed.bind.trim();
+        lockBind = parsed.bind.trim();
       }
     } catch {
       /* ignore malformed lockfile */
@@ -394,17 +423,18 @@ export function resolveStatusPageEndpoint(opts: {
     }
   }
 
-  if (!bind) {
-    try {
-      const settingBind = getSetting(cwd, "statuspage_bind");
-      if (typeof settingBind === "string" && settingBind.trim()) bind = settingBind.trim();
-    } catch {
-      /* ignore settings lookup errors */
-    }
+  let configuredBind: string | null = null;
+  try {
+    const settingBind = getSetting(cwd, "statuspage_bind");
+    if (typeof settingBind === "string" && settingBind.trim()) configuredBind = settingBind.trim();
+  } catch {
+    /* ignore settings lookup errors */
   }
 
-  const candidateHost = resolveLocalProbeHost(bind || "127.0.0.1");
-  const host = isLoopbackBindAddress(candidateHost) ? candidateHost : "127.0.0.1";
+  const preferredBind = lockBind && isTrustedLocalBind(lockBind, configuredBind, interfaces)
+    ? lockBind
+    : (configuredBind && isTrustedLocalBind(configuredBind, configuredBind, interfaces) ? configuredBind : "127.0.0.1");
+  const host = resolveLocalProbeHost(preferredBind);
   return { host, port: port ?? DEFAULT_STATUSPAGE_PORT };
 }
 
@@ -421,9 +451,10 @@ function fetchLoopbackJson(
   port: number,
   urlPath: string,
   timeoutMs = DEFAULT_HTTP_TIMEOUT_MS,
+  allowedHost?: string,
 ): Promise<HttpJsonResponse> {
-  if (!isLoopbackBindAddress(host)) {
-    return Promise.resolve({ ok: false, statusCode: 0, error: "non-loopback host rejected" });
+  if (!isLoopbackBindAddress(host) && (!allowedHost || normalizeIpAddress(host) !== normalizeIpAddress(allowedHost))) {
+    return Promise.resolve({ ok: false, statusCode: 0, error: "non-local host rejected" });
   }
   const safePath = normalizeLocalPath(urlPath);
   if (!safePath) {
@@ -540,9 +571,9 @@ export async function fetchStatusPageSnapshots(opts: {
   const timeoutMs = opts.timeoutMs ?? DEFAULT_HTTP_TIMEOUT_MS;
   const { host, port } = resolveStatusPageEndpoint(opts);
 
-  let reposRes = await fetchLoopbackJson(host, port, "/repos.json", timeoutMs);
+  let reposRes = await fetchLoopbackJson(host, port, "/repos.json", timeoutMs, host);
   if (!reposRes.ok && reposRes.statusCode === 404) {
-    reposRes = await fetchLoopbackJson(host, port, "/api/repos", timeoutMs);
+    reposRes = await fetchLoopbackJson(host, port, "/api/repos", timeoutMs, host);
   }
   if (!reposRes.ok) {
     if (!reposRes.networkError) {
@@ -574,7 +605,7 @@ export async function fetchStatusPageSnapshots(opts: {
       continue;
     }
 
-    const statusRes = await fetchLoopbackJson(host, port, statusPath, timeoutMs);
+    const statusRes = await fetchLoopbackJson(host, port, statusPath, timeoutMs, host);
     if (!statusRes.ok) {
       log.debug("failed to fetch repo status.json", { repo: fallbackName, statusPath, error: statusRes.error });
       continue;
@@ -588,10 +619,13 @@ export async function fetchStatusPageSnapshots(opts: {
 
 // ── Stateful PR alert watcher ────────────────────────────────────────────────
 
+/** Result of editing a previously posted Discord alert message (`"not_found"` signals permanent deletion). */
+export type PrAlertEditResult = boolean | "not_found";
+
 export interface PrAlertWatcherPort {
   ensureChannelId: () => Promise<string | null>;
   sendAlert: (channelId: string, payload: DiscordAlertMessagePayload) => Promise<string | null>;
-  editAlert: (channelId: string, messageId: string, payload: DiscordAlertMessagePayload) => Promise<boolean>;
+  editAlert: (channelId: string, messageId: string, payload: DiscordAlertMessagePayload) => Promise<PrAlertEditResult>;
   getMentionUserIds: () => string[];
   initialAlerts?: Record<string, PersistedPrAlertRecord>;
   onAlertsChanged?: (alerts: Record<string, PersistedPrAlertRecord>) => void;
@@ -681,6 +715,20 @@ export function createPrAlertWatcher(port: PrAlertWatcherPort): PrAlertWatcher {
       return resolvedChannelId;
     };
 
+    const tryEditAlert = async (
+      channelId: string,
+      messageId: string,
+      payload: DiscordAlertMessagePayload,
+      context: Record<string, unknown>,
+    ): Promise<PrAlertEditResult> => {
+      try {
+        return await port.editAlert(channelId, messageId, payload);
+      } catch (error: unknown) {
+        log.warn("failed to edit #pr-ready alert message", { ...context, channelId, messageId, error: String(error) });
+        return false;
+      }
+    };
+
     for (const snapshot of result.snapshots) {
       if (disposed) return;
       if (snapshot.stale) {
@@ -703,6 +751,7 @@ export function createPrAlertWatcher(port: PrAlertWatcherPort): PrAlertWatcher {
       // 1. Detect new transitions into merge_ready === true
       for (const pr of snapshot.prs) {
         if (disposed) return;
+        if (pr.stale === true) continue;
         if (pr.merge_ready !== true) continue;
         if (mergedNumbers.has(pr.number)) continue;
 
@@ -711,8 +760,17 @@ export function createPrAlertWatcher(port: PrAlertWatcherPort): PrAlertWatcher {
         const existing = alerts.get(key);
         const ts = now();
 
-        if (existing && existing.headSha === headSha) {
-          if (existing.status === "ready") continue;
+        const channelId = await getChannelId();
+        if (!channelId || disposed) continue;
+
+        if (existing && existing.headSha === headSha && existing.channelId === channelId) {
+          if (existing.status === "ready") {
+            if (ts - existing.updatedAt >= READY_HEARTBEAT_REFRESH_MS) {
+              alerts.set(key, { ...existing, updatedAt: ts });
+              dirty = true;
+            }
+            continue;
+          }
           // Same repo#prNumber@headSha recovered from transient non-ready: restore silently without re-pinging.
           const restorePayload = buildPrReadyAlertMessage({
             repo: snapshot.repo,
@@ -721,22 +779,36 @@ export function createPrAlertWatcher(port: PrAlertWatcherPort): PrAlertWatcher {
             nowMs: ts,
             silent: true,
           });
-          await port.editAlert(existing.channelId, existing.messageId, restorePayload).catch((error: unknown) => {
-            log.warn("failed to restore #pr-ready alert message", { key, error: String(error) });
-          });
-          alerts.set(key, {
-            ...existing,
-            title: pr.title || existing.title,
-            url: pr.url || existing.url,
-            status: "ready",
-            updatedAt: ts,
-          });
-          dirty = true;
-          continue;
+          const editRes = await tryEditAlert(existing.channelId, existing.messageId, restorePayload, { key, action: "restore" });
+          if (editRes === true) {
+            alerts.set(key, {
+              ...existing,
+              title: pr.title || existing.title,
+              url: pr.url || existing.url,
+              status: "ready",
+              updatedAt: ts,
+            });
+            dirty = true;
+            continue;
+          }
+          if (editRes === false) {
+            // Transient Discord failure: retry restore on the next poll instead of posting a duplicate.
+            continue;
+          }
+          // Original message was permanently deleted ("not_found"): fall through to post a fresh alert.
         }
 
-        const channelId = await getChannelId();
-        if (!channelId || disposed) continue;
+        // If a previous green alert exists for an older headSha (PR pushed and immediately ready again),
+        // silently mark the superseded message as updated so it does not stay green forever.
+        if (existing && existing.status === "ready" && existing.headSha !== headSha) {
+          const supersededPayload = buildPrNotReadyEditMessage(
+            existing,
+            `Superseded by new commits (${shortSha(headSha)})`,
+            ts,
+            headSha,
+          );
+          await tryEditAlert(existing.channelId, existing.messageId, supersededPayload, { key, action: "supersede" });
+        }
 
         const payload = buildPrReadyAlertMessage({
           repo: snapshot.repo,
@@ -779,9 +851,8 @@ export function createPrAlertWatcher(port: PrAlertWatcherPort): PrAlertWatcher {
         const ts = now();
         if (mergedNumbers.has(record.prNumber)) {
           const payload = buildPrMergedEditMessage(record, ts);
-          await port.editAlert(record.channelId, record.messageId, payload).catch((error: unknown) => {
-            log.warn("failed to edit #pr-ready alert for merged PR", { key, error: String(error) });
-          });
+          const editRes = await tryEditAlert(record.channelId, record.messageId, payload, { key, action: "merged" });
+          if (editRes === false) continue;
           alerts.set(key, { ...record, status: "merged", updatedAt: ts });
           dirty = true;
           log.info("updated #pr-ready alert to merged", { key, messageId: record.messageId });
@@ -793,12 +864,16 @@ export function createPrAlertWatcher(port: PrAlertWatcherPort): PrAlertWatcher {
         const openPr = openByNumber.get(record.prNumber);
         if (!openPr) {
           const payload = buildPrNotReadyEditMessage(record, "Closed or no longer open", ts);
-          await port.editAlert(record.channelId, record.messageId, payload).catch((error: unknown) => {
-            log.warn("failed to edit #pr-ready alert for closed PR", { key, error: String(error) });
-          });
+          const editRes = await tryEditAlert(record.channelId, record.messageId, payload, { key, action: "closed" });
+          if (editRes === false) continue;
           alerts.set(key, { ...record, status: "updated", updatedAt: ts });
           dirty = true;
           log.info("updated #pr-ready alert to no longer open", { key, messageId: record.messageId });
+          continue;
+        }
+
+        if (openPr.stale === true) {
+          log.debug("skipping stale PR card during #pr-ready reconciliation", { key });
           continue;
         }
 
@@ -812,9 +887,8 @@ export function createPrAlertWatcher(port: PrAlertWatcherPort): PrAlertWatcher {
             updatedAt: ts,
           };
           const payload = buildPrNotReadyEditMessage(updatedRecord, reason, ts, openPr.head || openPr.head_short);
-          await port.editAlert(record.channelId, record.messageId, payload).catch((error: unknown) => {
-            log.warn("failed to edit #pr-ready alert for non-ready PR", { key, reason, error: String(error) });
-          });
+          const editRes = await tryEditAlert(record.channelId, record.messageId, payload, { key, action: "not_ready", reason });
+          if (editRes === false) continue;
           alerts.set(key, updatedRecord);
           dirty = true;
           log.info("updated #pr-ready alert to no longer ready", { key, reason, messageId: record.messageId });

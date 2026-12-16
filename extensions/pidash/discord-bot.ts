@@ -84,7 +84,12 @@ import { extractToolCallId, streamingView, toolLine } from "../shared/chat/chat-
 import { createChatBridge, initialChatRuntime, type ChatBridge, type ChatRuntimeState } from "../shared/chat/chat-bridge.ts";
 import type { ChatAdapter, ChatCapabilities, ChatTarget } from "../shared/chat/chat-types.ts";
 import { parseEnvFile, resolveDiscordConfig } from "./discord-config.ts";
-import { createPrAlertWatcher, type DiscordAlertMessagePayload, type PrAlertWatcher } from "./discord-pr-alerts.ts";
+import {
+  createPrAlertWatcher,
+  type DiscordAlertMessagePayload,
+  type PrAlertEditResult,
+  type PrAlertWatcher,
+} from "./discord-pr-alerts.ts";
 
 const log = createLogger("pidash-discord");
 
@@ -861,12 +866,22 @@ export function setupDiscordBot(opts: {
         const sent = await (channel as any).send(payload);
         return sent?.id ? String(sent.id) : null;
       };
-      const editPrAlert = async (channelId: string, messageId: string, payload: DiscordAlertMessagePayload): Promise<boolean> => {
-        const channel = await discord.channels.fetch(channelId).catch(() => null);
-        if (!channel || !channel.isTextBased?.()) return false;
-        const msg = await (channel as any).messages.fetch(messageId);
-        await msg.edit(payload);
-        return true;
+      const editPrAlert = async (channelId: string, messageId: string, payload: DiscordAlertMessagePayload): Promise<PrAlertEditResult> => {
+        try {
+          const channel = await discord.channels.fetch(channelId);
+          if (!channel || !channel.isTextBased?.()) return "not_found";
+          const msg = await (channel as any).messages.fetch(messageId);
+          await msg.edit(payload);
+          return true;
+        } catch (error: any) {
+          const code = Number(error?.code);
+          const status = Number(error?.status);
+          if (code === 10003 || code === 10008 || status === 404 || /unknown (channel|message)|10003|10008/i.test(String(error?.message ?? error))) {
+            return "not_found";
+          }
+          log.warn("discord #pr-ready edit failed transiently; will retry on next poll", { channelId, messageId, error: String(error) });
+          return false;
+        }
       };
       prAlertWatcher = createPrAlertWatcher({
         ensureChannelId: async () => (await guildChannels?.ensurePrChannel())?.channelId ?? null,
