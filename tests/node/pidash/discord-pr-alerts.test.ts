@@ -12,6 +12,7 @@ import {
   createPrAlertWatcher,
   deriveRepoProjectName,
   describeNotReadyReason,
+  escapeEmbedMarkdown,
   fetchStatusPageSnapshots,
   PR_MERGED_COLOR,
   PR_READY_COLOR,
@@ -303,6 +304,36 @@ describe("discord-pr-alerts message formatting (#1827)", () => {
     assert.ok(fieldsByName.E2E?.includes("all Discord flows green"));
     assert.equal(fieldsByName["Stage / Deploy"], "in stage · deployed");
     assert.equal(fieldsByName.Linked, "#1827, MTV-900");
+  });
+
+  it("escapes Markdown link injection in CI check names", () => {
+    const text = summarizeCi(makeReadyPr({
+      watched_total: 1,
+      watched: [{ name: "[Build](https://attacker.example)", bucket: "pass" }],
+    }));
+    assert.equal(text.includes("[Build](https://attacker.example)"), false);
+    assert.equal(text.includes("\\[Build\\]\\(https:\\//attacker.example\\)"), true);
+  });
+
+  it("escapes Markdown link injection in review verdicts", () => {
+    const injected = "[Click](https://attacker.example)";
+    const review = summarizeReview(makeReadyPr({
+      ai_reviewer: { active: true, provider: "qodo", approved: false, verdict: injected },
+    }));
+    assert.equal(review.includes(injected), false);
+  });
+
+  it("escapes Markdown link injection in E2E notes", () => {
+    const injected = "[Click](https://attacker.example)";
+    const e2e = summarizeE2e(makeReadyPr({ e2e_note: injected }));
+    assert.equal(e2e.includes(injected), false);
+  });
+
+  it("escapes Markdown link injection in linked issues", () => {
+    const injected = "[Click](https://attacker.example)";
+    const linked = summarizeLinkedIssues(makeReadyPr({ issues: [injected] }));
+    assert.equal(linked?.includes(injected), false);
+    assert.equal(escapeEmbedMarkdown("<https://attacker.example>"), "\\<https:\\//attacker.example\\>");
   });
 });
 

@@ -180,6 +180,24 @@ function truncateText(text: string, limit: number): string {
   return `${clean.slice(0, Math.max(1, limit - 1)).trimEnd()}…`;
 }
 
+/**
+ * Neutralize Discord Markdown link/auto-link and formatting syntax in untrusted
+ * metadata interpolated into Embed fields or descriptions.
+ */
+export function escapeEmbedMarkdown(text: string): string {
+  return text
+    .replace(/[\\[\]()<>`*_~|]/g, "\\$&")
+    .replace(/:\/\//g, ":\\//");
+}
+
+function sanitizeInlineCode(text: string, limit: number): string {
+  return truncateText(text.replace(/`/g, "'"), limit);
+}
+
+function safeMarkdownLinkUrl(url: string): string {
+  return url.replace(/[()<>]/g, (ch) => encodeURIComponent(ch));
+}
+
 function safeHttpUrl(raw: unknown): string | undefined {
   if (typeof raw !== "string") return undefined;
   const trimmed = raw.trim();
@@ -250,10 +268,10 @@ export function summarizeReview(pr: StatusPagePr): string {
   let base = "";
   if (ai && ai.active) {
     const providers = Array.isArray(ai.providers) && ai.providers.length > 0
-      ? ai.providers.map((p) => p.charAt(0).toUpperCase() + p.slice(1)).join(" + ")
-      : (ai.provider ? ai.provider.charAt(0).toUpperCase() + ai.provider.slice(1) : "AI");
+      ? ai.providers.map((p) => escapeEmbedMarkdown(truncateText(p.charAt(0).toUpperCase() + p.slice(1), 40))).join(" + ")
+      : (ai.provider ? escapeEmbedMarkdown(truncateText(ai.provider.charAt(0).toUpperCase() + ai.provider.slice(1), 40)) : "AI");
     if (ai.approved === true) base = `${providers} approved`;
-    else if (ai.verdict && ai.verdict.trim()) base = `${providers}: ${truncateText(ai.verdict, 80)}`;
+    else if (ai.verdict && ai.verdict.trim()) base = `${providers}: ${escapeEmbedMarkdown(truncateText(ai.verdict, 80))}`;
     else base = `${providers} clean`;
   } else if (pr.qodo_approved) {
     base = "Qodo approved";
@@ -280,12 +298,12 @@ export function summarizeCi(pr: StatusPagePr): string {
     const passed = Math.max(0, total - failed - pending);
     if (failed === 0 && pending === 0) {
       const checkNames = Array.isArray(pr.watched)
-        ? pr.watched.map((c) => String(c?.name ?? "").trim()).filter(Boolean)
+        ? pr.watched.map((c) => escapeEmbedMarkdown(truncateText(String(c?.name ?? ""), 48))).filter(Boolean)
         : [];
       if (checkNames.length > 0) {
         const shown = checkNames.slice(0, 3);
         const extra = checkNames.length > shown.length ? `, +${checkNames.length - shown.length}` : "";
-        return `${passed}/${total} passing (${truncateText(`${shown.join(", ")}${extra}`, 120)})`;
+        return `${passed}/${total} passing (${truncateText(`${shown.join(", ")}${extra}`, 180)})`;
       }
       return `${passed}/${total} passing`;
     }
@@ -301,7 +319,7 @@ export function summarizeCi(pr: StatusPagePr): string {
 export function summarizeE2e(pr: StatusPagePr): string {
   const badgeText = typeof pr.e2e_badge?.text === "string" ? pr.e2e_badge.text.trim() : "";
   const base = badgeText
-    ? truncateText(badgeText, 80)
+    ? escapeEmbedMarkdown(truncateText(badgeText, 80))
     : pr.e2e_blocking === false && pr.e2e_visible === false
       ? "Not required"
       : pr.e2e_all_green
@@ -309,20 +327,21 @@ export function summarizeE2e(pr: StatusPagePr): string {
         : pr.e2e_blocking
           ? "Green"
           : "Not required";
-  const note = typeof pr.e2e_note === "string" ? truncateText(pr.e2e_note, 160) : "";
-  if (note && !base.toLowerCase().includes(note.toLowerCase())) {
-    return `${base} — ${note}`;
+  const rawNote = typeof pr.e2e_note === "string" ? truncateText(pr.e2e_note, 160) : "";
+  const escapedNote = rawNote ? escapeEmbedMarkdown(rawNote) : "";
+  if (escapedNote && !base.toLowerCase().includes(escapedNote.toLowerCase())) {
+    return `${base} — ${escapedNote}`;
   }
   return base;
 }
 
 /** Summarize branch, short HEAD SHA, and main sync status (`rebase_hint` / `behind_main`). */
 export function summarizeBranchSync(pr: StatusPagePr, defaultBranch?: string | null): string {
-  const baseBranch = (typeof defaultBranch === "string" && defaultBranch.trim()) || "main";
-  const branch = typeof pr.branch === "string" && pr.branch.trim() ? `\`${truncateText(pr.branch, 80)}\`` : null;
-  const sha = `\`${shortSha(pr.head, pr.head_short)}\``;
+  const baseBranch = escapeEmbedMarkdown(truncateText((typeof defaultBranch === "string" && defaultBranch.trim()) || "main", 64));
+  const branch = typeof pr.branch === "string" && pr.branch.trim() ? `\`${sanitizeInlineCode(pr.branch, 80)}\`` : null;
+  const sha = `\`${sanitizeInlineCode(shortSha(pr.head, pr.head_short), 16)}\``;
   const rebaseHint = typeof pr.rebase_hint === "string" && pr.rebase_hint.trim()
-    ? truncateText(pr.rebase_hint, 120)
+    ? escapeEmbedMarkdown(truncateText(pr.rebase_hint, 120))
     : null;
   const syncText = rebaseHint
     ?? (typeof pr.behind_main === "number"
@@ -370,7 +389,7 @@ export function summarizeLinkedIssues(pr: StatusPagePr): string | null {
   for (const list of [pr.issues, pr.jira]) {
     if (!Array.isArray(list)) continue;
     for (const raw of list) {
-      const cleaned = truncateText(String(raw ?? ""), 64);
+      const cleaned = escapeEmbedMarkdown(truncateText(String(raw ?? ""), 64));
       if (!cleaned || seen.has(cleaned)) continue;
       seen.add(cleaned);
       out.push(cleaned);
@@ -392,7 +411,8 @@ export function describeNotReadyReason(pr: StatusPagePr, previousHeadSha: string
   }
   if (pr.draft) return "Converted to draft";
   if (Array.isArray(pr.watched_failed) && pr.watched_failed.length > 0) {
-    return `Checks failing (${pr.watched_failed.slice(0, 2).join(", ")})`;
+    const names = pr.watched_failed.slice(0, 2).map((n) => escapeEmbedMarkdown(truncateText(String(n), 48)));
+    return `Checks failing (${names.join(", ")})`;
   }
   if (Array.isArray(pr.watched_pending) && pr.watched_pending.length > 0) {
     return `Checks pending (${pr.watched_pending.length})`;
@@ -423,10 +443,12 @@ export function buildPrReadyAlertMessage(opts: {
   const url = safeHttpUrl(opts.pr.url);
   const sha = shortSha(opts.pr.head, opts.pr.head_short);
   const branch = typeof opts.pr.branch === "string" && opts.pr.branch.trim() ? opts.pr.branch.trim() : null;
-  const prAuthor = typeof opts.pr.author === "string" && opts.pr.author.trim() ? truncateText(opts.pr.author, 80) : null;
+  const prAuthor = typeof opts.pr.author === "string" && opts.pr.author.trim() ? sanitizeInlineCode(opts.pr.author, 80) : null;
+  const safeProjectLabel = escapeEmbedMarkdown(truncateText(projectName, 120));
+  const safeRepoCode = sanitizeInlineCode(opts.repo, 120);
   const projectValue = safeSpUrl
-    ? `**${truncateText(projectName, 120)}** (\`${truncateText(opts.repo, 120)}\`) · [Status Page](${safeSpUrl})`
-    : `**${truncateText(projectName, 120)}** (\`${truncateText(opts.repo, 120)}\`)`;
+    ? `**${safeProjectLabel}** (\`${safeRepoCode}\`) · [Status Page](${safeMarkdownLinkUrl(safeSpUrl)})`
+    : `**${safeProjectLabel}** (\`${safeRepoCode}\`)`;
 
   const fields: DiscordEmbedField[] = [
     { name: "Project", value: truncateText(projectValue, DISCORD_EMBED_FIELD_VALUE_LIMIT), inline: true },
