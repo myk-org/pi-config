@@ -47,7 +47,10 @@ export interface PlanOutboundOptions {
 export interface DiscordAttachmentChannel {
   send(payload: Record<string, unknown>): Promise<unknown>;
   messages?: {
-    fetch(id: string): Promise<{ edit(payload: Record<string, unknown>): Promise<unknown> }>;
+    fetch(id: string): Promise<{
+      edit(payload: Record<string, unknown>): Promise<unknown>;
+      delete?: () => Promise<unknown>;
+    }>;
   };
 }
 
@@ -95,8 +98,11 @@ function inspectDiffContent(text: string): {
   }
 
   if (blockCount > 0) {
-    const outsideChars = text.length - totalMatchChars;
-    const unwrappedBody = blockCount === 1 && outsideChars <= 300 && singleBody !== null
+    // Only unwrap a single fenced diff when there is NO surrounding prose/instructions
+    // outside the fence; otherwise preserve the complete text so conclusions/warnings
+    // are never omitted from the uploaded file.
+    const outsideText = text.replace(FENCED_DIFF_RE, "").trim();
+    const unwrappedBody = blockCount === 1 && outsideText.length === 0 && singleBody !== null
       ? singleBody
       : null;
     return { isRawDiff: false, diffChars, unwrappedBody };
@@ -130,9 +136,6 @@ export function detectOutboundAttachment(
   }
   if (diffInfo.unwrappedBody !== null) {
     return { filename: "changes.diff", body: diffInfo.unwrappedBody, isLargeDiff };
-  }
-  if (diffInfo.diffChars > 0 && diffInfo.diffChars >= text.length * 0.5) {
-    return { filename: "changes.diff", body: text, isLargeDiff };
   }
   if (hasMarkdownFormatting(text)) {
     return { filename: "response.md", body: text, isLargeDiff };
@@ -283,10 +286,15 @@ export async function deliverOutboundAttachment(
     ...NO_MENTIONS,
   };
 
+  let fetchedLiveMessage: {
+    edit(payload: Record<string, unknown>): Promise<unknown>;
+    delete?: () => Promise<unknown>;
+  } | null = null;
+
   if (liveMessageId && channel.messages?.fetch) {
     try {
-      const liveMessage = await channel.messages.fetch(liveMessageId);
-      await liveMessage.edit(payload);
+      fetchedLiveMessage = await channel.messages.fetch(liveMessageId);
+      await fetchedLiveMessage.edit(payload);
       log.info("outbound response edited with file attachment", {
         filename: plan.filename,
         bytes: plan.bytes,
@@ -311,6 +319,22 @@ export async function deliverOutboundAttachment(
       lines: plan.lines,
       truncated: plan.truncated,
     });
+    // Reconcile any partial live streaming message so it is not left behind beside the attachment.
+    if (liveMessageId && channel.messages?.fetch) {
+      try {
+        const stale = fetchedLiveMessage ?? await channel.messages.fetch(liveMessageId);
+        if (typeof stale.delete === "function") {
+          await stale.delete();
+        } else {
+          await stale.edit({ content: "📎 *(full response posted below)*", ...NO_MENTIONS });
+        }
+      } catch (cleanupError) {
+        log.debug("could not clean up stale live stream message after attachment send", {
+          liveMessageId,
+          error: String(cleanupError),
+        });
+      }
+    }
     return true;
   } catch (error) {
     log.warn("outbound file attachment upload failed; falling back to inline chunks", {

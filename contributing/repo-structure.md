@@ -148,7 +148,6 @@ pi-config/
 │   │   ├── discord-voice.ts         # Provider-agnostic Discord voice message STT (Whisper HTTP multipart & safe execFile CLI fallback) (#1829)
 │   │   ├── discord-commands.ts      # Slash-command payload canonicalization and diffing
 │   │   ├── discord-prompt-controls.ts # Discord button/select prompt control builders
-│   │   ├── discord-board.ts         # Forum session board planner
 │   │   ├── discord-jobs-view.ts     # Async/cron job list rendering for Discord
 │   │   └── pidash-ui/               # React + shadcn/ui web dashboard
 │   │       ├── src/                 # React source (components, hooks, types)
@@ -186,8 +185,8 @@ pi-config/
 │   │   ├── secret-patterns.mjs      # Shared built-in credential regexes & env-var secret filters (consumed by secret-obfuscation.ts, skill-maintenance.ts, and scripts/diagnostic-report-collect.mjs; typed via secret-patterns.d.mts)
 │   │   ├── tool-namespaces.ts       # Shared Pi 1.6 ToolNamespace definitions (memory, coms, tasks, trail, runtime) and read-only annotation constant
 │   │   ├── compact-message-renderer.ts # Shared compact 1-line / Ctrl+O expandable TUI message renderer primitives (`extractSummaryLine`, `createCompactOneLineComponent`, `createExpandedCustomBox`)
-│   │   ├── tui-tooltip.ts           # Shared zero-dep floating TUI hover/click-pin tooltip controller (`TuiTooltipController`, `renderTooltipBox`, `wrapHoverPreview`) backed by Pi non-capturing overlays (#1614)
-│   │   ├── qr-unicode.ts            # Shared zero-dep QR Code Byte-mode encoder (ECC Level L, Versions 1–6, GF(256) 0x11d RS, BCH(15,5), 8-mask) & Unicode half-block ANSI renderer (#1614)
+│   │   ├── tui-tooltip.ts           # Shared zero-dep floating TUI hover/click-pin tooltip controller (`TuiTooltipController`, `renderTooltipBox`, `wrapHoverPreview`) with Kitty/iTerm2 inline image support & cleanup backed by Pi non-capturing overlays (#1614, #1822)
+│   │   ├── qr-unicode.ts            # Shared zero-dep QR Code Byte-mode encoder (ECC Level L, Versions 1–6, GF(256) 0x11d RS, BCH(15,5), 8-mask) with Unicode half-block ANSI and grayscale PNG renderers (#1614, #1822)
 │   │   ├── lan-host.ts              # Shared daemon bind-address validator (`parseBindAddress`), LAN IPv4 discovery (`resolveLanIpv4`), and reachable-URL builder (`resolveReachableUrl`) used by daemon servers, Discord bot, and footer QR tooltips (#1614)
 │   │   ├── thinking-levels.ts       # Zero-dependency canonical Pi thinking levels (`THINKING_LEVELS`, `ThinkingLevel`, `isThinkingLevel`) shared across settings, frontmatter, subagents, providers, and TUI (#1657)
 │   │   ├── widget-visibility.ts     # Shared collapse/expand widget state (expanded/collapsed, header-always-visible), globalThis reload persistence, shortcut validation/registration, and ui:toggle-all-widgets bridge

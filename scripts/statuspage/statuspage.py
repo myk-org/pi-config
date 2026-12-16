@@ -1924,6 +1924,192 @@ def merge_status(git: Any, *, default_branch: str = "main", stage_branch: str = 
     }
 
 
+_HEX_SHA_RE = re.compile(r"^[0-9a-fA-F]{7,64}$")
+
+
+def _default_deployed_stamp_path(repo_path: str, git: Any) -> Path:
+    """Resolve ``<main-repo-root>/.pi/tmp/statuspage/deployed.json`` for ``repo_path``."""
+    base = Path(repo_path)
+    code, common_raw, _ = git("rev-parse", "--git-common-dir")
+    if code == 0 and common_raw.strip():
+        common = Path(common_raw.strip())
+        if not common.is_absolute():
+            common = base / common
+        try:
+            resolved_common = common.resolve()
+        except OSError:
+            resolved_common = common
+        if resolved_common.name == ".git":
+            base = resolved_common.parent
+    return base / ".pi" / "tmp" / "statuspage" / "deployed.json"
+
+
+def _read_deployed_stamp(out: Path, git: Any, *, repo_path: str = "") -> dict[str, str]:
+    """Read and git-verify ``deployed.json`` from ``out`` (falling back to main checkout default)."""
+    empty = {"sha": "", "branch": "", "deployed_at": ""}
+    deployed_path = out / "deployed.json"
+    if not deployed_path.exists() and repo_path:
+        fallback = _default_deployed_stamp_path(repo_path, git)
+        if fallback != deployed_path and fallback.is_file():
+            deployed_path = fallback
+    if not deployed_path.is_file():
+        return empty
+    try:
+        raw = json.loads(deployed_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError, UnicodeDecodeError) as exc:
+        log.warning("deployed.json is not valid JSON path=%s error=%s", deployed_path, exc)
+        return empty
+    if not isinstance(raw, dict):
+        log.warning("deployed.json must be a JSON object path=%s", deployed_path)
+        return empty
+    raw_sha = str(raw.get("sha") or "").strip()
+    if not _HEX_SHA_RE.fullmatch(raw_sha):
+        log.warning("deployed.json has invalid sha path=%s", deployed_path)
+        return empty
+    code, out_txt, _ = git("rev-parse", "--verify", "--quiet", f"{raw_sha}^{{commit}}")
+    if code != 0:
+        log.debug("deployed.json sha does not resolve in git path=%s sha=%s", deployed_path, raw_sha[:12])
+        return empty
+    return {
+        "sha": out_txt.strip(),
+        "branch": str(raw.get("branch") or "").strip(),
+        "deployed_at": str(raw.get("deployed_at") or "").strip(),
+    }
+
+
+def _local_commit_exists(git: Any, sha: str) -> bool | None:
+    """Return True if ``sha`` resolves to a local commit, False if absent, None on git error."""
+    rc, _, err = git("rev-parse", "--verify", "--quiet", f"{sha}^{{commit}}")
+    if rc == 0:
+        return True
+    # `run()` returns rc=1 with non-empty stderr on TimeoutExpired/OSError;
+    # git's `--quiet` missing-object exit is rc=1 with empty stderr.
+    if rc == 1 and not err.strip():
+        return False
+    return None
+
+
+def _is_ancestor_of_local(git: Any, pr_head: str, target_sha: str, *, pr_head_local: bool | None) -> bool | None:
+    """Return whether ``pr_head`` is an ancestor of already-verified local commit ``target_sha``.
+
+    A valid hex commit absent from the local object DB cannot be an ancestor of a local commit
+    (git object-graph closure), so ``pr_head_local is False`` cleanly returns ``False``.
+    Returns ``None`` only for invalid/missing SHAs or genuine git execution/timeout errors.
+    """
+    if pr_head_local is False:
+        return False
+    if pr_head_local is None:
+        return None
+    rc, _, err = git("merge-base", "--is-ancestor", pr_head, target_sha)
+    if rc == 0:
+        return True
+    if rc == 1 and not err.strip():
+        return False
+    return None
+
+
+_REFLOG_INTEGRATION_PREFIXES = ("merge ", "pull ")
+
+
+def _target_reflog_subjects(git: Any, ref_names: Sequence[str], target_all_commits: set[str]) -> list[str]:
+    """Return reflog subjects for merge/pull moves whose commit is still in ``base_ref..target_sha``."""
+    if not target_all_commits:
+        return []
+    subjects: list[str] = []
+    for ref_name in dict.fromkeys(r.strip() for r in ref_names if r and r.strip() and not r.strip().startswith("-")):
+        rc, out_txt, _ = git("log", "-g", "--format=%H%x00%gs", ref_name)
+        if rc != 0:
+            continue
+        for line in out_txt.splitlines():
+            if "\x00" not in line:
+                continue
+            sha, subj = line.split("\x00", 1)
+            sha = sha.strip()
+            subj = subj.strip()
+            if not sha or not subj or not subj.lower().startswith(_REFLOG_INTEGRATION_PREFIXES):
+                continue
+            if sha in target_all_commits:
+                subjects.append(subj)
+    return subjects
+
+
+def _target_non_base_commits(git: Any, base_ref: str, target_sha: str) -> tuple[set[str], set[str]]:
+    """Return ``(all_non_base_commits, side_branch_commits)`` for ``base_ref..target_sha``.
+
+    ``side_branch_commits`` excludes ``target_sha``'s first-parent spine so unmerged PRs that
+    branched from or merged ``target_sha`` are not mistaken for already-integrated PRs.
+    """
+    if git("rev-parse", "--verify", "--quiet", f"{base_ref}^{{commit}}")[0] != 0:
+        return set(), set()
+    rc, rev_out, _ = git("rev-list", f"{base_ref}..{target_sha}")
+    all_commits = {line.strip() for line in rev_out.splitlines() if line.strip()} if rc == 0 else set()
+    if not all_commits:
+        return set(), set()
+    fp_rc, fp_out, _ = git("rev-list", "--first-parent", f"{base_ref}..{target_sha}")
+    first_parents = {line.strip() for line in fp_out.splitlines() if line.strip()} if fp_rc == 0 else set()
+    return all_commits, all_commits - first_parents
+
+
+def _merge_subject_mentions_pr(subject: str, pr_branch: str, pr_number: Any) -> bool:
+    """Return True when a merge commit subject clearly names ``pr_branch`` or ``pull request #<N>``."""
+    if pr_branch:
+        escaped = re.escape(pr_branch)
+        if re.search(
+            rf"(?:^|[\s'\"`]|(?:remotes/[^/\s]+/|origin/|upstream/|from\s+[^/\s]+/)){escaped}(?:$|[\s'\"`,:;)])",
+            subject,
+        ):
+            return True
+    if pr_number is not None and str(pr_number).isdigit():
+        if re.search(rf"\bmerge\s+pull\s+request\s+#{re.escape(str(pr_number))}(?!\d)", subject, re.IGNORECASE):
+            return True
+    return False
+
+
+def _has_older_pr_commit(
+    git: Any,
+    base_ref: str,
+    target_sha: str,
+    pr_head: str,
+    pr_branch: str,
+    pr_number: Any,
+    *,
+    default_branch: str = "main",
+    pr_head_local: bool | None,
+    target_side_commits: set[str],
+    target_reflog_subjects: Sequence[str] = (),
+) -> bool:
+    """Return True if an older commit of this PR is already integrated into ``target_sha``."""
+    if target_side_commits:
+        candidate_refs: list[str] = []
+        if pr_head_local is True and pr_head:
+            candidate_refs.append(pr_head)
+        if pr_branch and not pr_branch.startswith("-"):
+            for ref in (f"refs/heads/{pr_branch}", f"refs/remotes/origin/{pr_branch}"):
+                if git("rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}")[0] == 0:
+                    candidate_refs.append(ref)
+        for ref in dict.fromkeys(candidate_refs):
+            rc, rev_out, _ = git("rev-list", "--first-parent", f"{base_ref}..{ref}")
+            if rc == 0 and any(sha.strip() in target_side_commits for sha in rev_out.splitlines() if sha.strip()):
+                return True
+    match_branch = pr_branch if (pr_branch and pr_branch != default_branch and not pr_branch.startswith("-")) else ""
+    if any(_merge_subject_mentions_pr(subj, match_branch, pr_number) for subj in target_reflog_subjects):
+        return True
+    needles: list[str] = []
+    if match_branch:
+        needles.append(match_branch)
+    if pr_number is not None and str(pr_number).isdigit():
+        needles.append(f"#{pr_number}")
+    for needle in needles:
+        rc, log_out, _ = git("log", "--merges", "-i", "--fixed-strings", f"--grep={needle}", "--format=%s", target_sha)
+        if rc == 0 and any(
+            _merge_subject_mentions_pr(subj.strip(), match_branch, pr_number)
+            for subj in log_out.splitlines()
+            if subj.strip()
+        ):
+            return True
+    return False
+
+
 def collect_stage(
     repo_path: str,
     out: Path,
@@ -1940,6 +2126,8 @@ def collect_stage(
     base_ref = f"origin/{default_branch}"
     code, out_txt, _ = git("rev-parse", "--verify", "--quiet", f"{stage_branch}^{{commit}}")
     if code != 0:
+        for pr in prs or []:
+            pr["stage_status"] = None
         return {
             "available": False,
             "branch": stage_branch,
@@ -1962,14 +2150,131 @@ def collect_stage(
     _, branch, _ = git("rev-parse", "--abbrev-ref", "HEAD")
     branch = branch.strip() or "(detached)"
 
+    deployed_stamp = _read_deployed_stamp(out, git, repo_path=repo_path)
+    deployed_sha_full = deployed_stamp["sha"]
+    deployed_sha_short = deployed_sha_full[:8] if deployed_sha_full else ""
+    deployed_at = deployed_stamp["deployed_at"] if deployed_sha_full else ""
+    deployed_branch = deployed_stamp["branch"] if deployed_sha_full else ""
+    stage_head_deployed = bool(
+        deployed_sha_full
+        and (
+            sha_matches(deployed_sha_full, head) or git("merge-base", "--is-ancestor", head, deployed_sha_full)[0] == 0
+        )
+    )
+    stage_deployed = {
+        "sha": deployed_sha_full,
+        "sha_short": deployed_sha_short,
+        "branch": deployed_branch,
+        "deployed_at": deployed_at,
+        "matches_stage_head": stage_head_deployed,
+    }
+
+    stage_all_commits: set[str] | None = None
+    stage_side_commits: set[str] = set()
+    stage_reflog_subjects: list[str] | None = None
+    deployed_all_commits: set[str] | None = None
+    deployed_side_commits: set[str] = set()
+    deployed_reflog_subjects: list[str] | None = None
+
+    def _ensure_stage_history() -> tuple[set[str], list[str]]:
+        nonlocal stage_all_commits, stage_side_commits, stage_reflog_subjects
+        if stage_all_commits is None:
+            stage_all_commits, stage_side_commits = _target_non_base_commits(git, base_ref, head)
+            stage_reflog_subjects = _target_reflog_subjects(git, [stage_branch], stage_all_commits)
+        return stage_side_commits, stage_reflog_subjects or []
+
+    def _ensure_deployed_history() -> tuple[set[str], list[str]]:
+        nonlocal deployed_all_commits, deployed_side_commits, deployed_reflog_subjects
+        if not deployed_sha_full:
+            return set(), []
+        if sha_matches(deployed_sha_full, head):
+            return _ensure_stage_history()
+        if deployed_all_commits is None:
+            deployed_all_commits, deployed_side_commits = _target_non_base_commits(git, base_ref, deployed_sha_full)
+            deployed_reflog_subjects = _target_reflog_subjects(
+                git, [deployed_branch, stage_branch], deployed_all_commits
+            )
+        return deployed_side_commits, deployed_reflog_subjects or []
+
     inclusion = []
     for pr in prs or []:
-        pr_head = pr.get("head") or ""
-        rc = git("merge-base", "--is-ancestor", pr_head, head)[0] if pr_head else 128
+        if pr.get("error"):
+            pr["stage_status"] = None
+            continue
+        pr_head = str(pr.get("head") or "").strip()
+        pr_branch = str(pr.get("branch") or "").strip()
+        pr_number = pr.get("number")
+        pr_head_local = _local_commit_exists(git, pr_head) if _HEX_SHA_RE.fullmatch(pr_head) else None
+        in_stage = _is_ancestor_of_local(git, pr_head, head, pr_head_local=pr_head_local)
+        if in_stage is True:
+            stage_state = "latest"
+        elif in_stage is None:
+            stage_state = "unknown"
+        else:
+            s_side, s_reflog = _ensure_stage_history()
+            stage_state = (
+                "stale"
+                if _has_older_pr_commit(
+                    git,
+                    base_ref,
+                    head,
+                    pr_head,
+                    pr_branch,
+                    pr_number,
+                    default_branch=default_branch,
+                    pr_head_local=pr_head_local,
+                    target_side_commits=s_side,
+                    target_reflog_subjects=s_reflog,
+                )
+                else "absent"
+            )
+
+        pr_deployed = (
+            False
+            if not deployed_sha_full
+            else _is_ancestor_of_local(git, pr_head, deployed_sha_full, pr_head_local=pr_head_local)
+        )
+        if not deployed_sha_full:
+            deploy_state = "absent"
+        elif pr_deployed is True:
+            deploy_state = "latest"
+        elif pr_deployed is None:
+            deploy_state = "unknown"
+        else:
+            d_side, d_reflog = _ensure_deployed_history()
+            deploy_state = (
+                "stale"
+                if _has_older_pr_commit(
+                    git,
+                    base_ref,
+                    deployed_sha_full,
+                    pr_head,
+                    pr_branch,
+                    pr_number,
+                    default_branch=default_branch,
+                    pr_head_local=pr_head_local,
+                    target_side_commits=d_side,
+                    target_reflog_subjects=d_reflog,
+                )
+                else "absent"
+            )
+
+        pr["stage_status"] = {
+            "branch": stage_branch,
+            "in_stage": in_stage,
+            "stage_state": stage_state,
+            "deployed": pr_deployed,
+            "deploy_state": deploy_state,
+            "deployed_sha": deployed_sha_short,
+            "deployed_at": deployed_at,
+        }
         inclusion.append({
-            "number": pr.get("number"),
+            "number": pr_number,
             "head": pr_head[:8],
-            "in_stage": rc == 0 if rc in (0, 1) else None,
+            "in_stage": in_stage,
+            "stage_state": stage_state,
+            "deployed": pr_deployed,
+            "deploy_state": deploy_state,
         })
 
     merge = merge_status(git, default_branch=default_branch, stage_branch=stage_branch)
@@ -2022,6 +2327,7 @@ def collect_stage(
         "checked_out_stage": branch == stage_branch,
         "base": {"ref": base_ref, "short": base_txt.strip()},
         "position": {"behind": behind, "ahead": ahead, "line": f"{behind}/{ahead}"},
+        "deployed": stage_deployed,
         "prs": inclusion,
         "merge": merge,
         "checks": {
@@ -4727,6 +5033,9 @@ def _run_refresh(
         if resolved_stage_branch
         else None
     )
+    if not (stage_data and stage_data.get("available")):
+        for report in reports:
+            report["stage_status"] = None
 
     ai_mode = _normalize_ai_reviewer_mode(cfg.get("ai_reviewer")) or "auto"
     if cfg.get("qodo_enabled") is False and ai_mode == "auto":

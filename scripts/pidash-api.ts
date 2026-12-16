@@ -372,7 +372,7 @@ function isMissingSqliteTableError(err: unknown): boolean {
 }
 
 function sanitizeDiscordSnapshot(raw: DiscordGuildStatusSnapshot): DiscordGuildStatusSnapshot {
-  const mode = raw.mode === "guild" || raw.mode === "dm" ? raw.mode : "disabled";
+  const mode = raw.mode === "guild" ? "guild" : "disabled";
   const cleanupMode: DiscordChannelCleanup =
     raw.cleanupMode === "archive" || raw.cleanupMode === "delete" || raw.cleanupMode === "keep"
       ? raw.cleanupMode
@@ -502,21 +502,6 @@ export function collectDiscord(
   }
   const { config } = resolved;
   const voiceStatus = getVoiceSttPublicStatus(config.voiceStt);
-  if (!config.guildId) {
-    return {
-      enabled: true,
-      mode: "dm",
-      guildId: null,
-      activeCategoryId: null,
-      archiveCategoryId: null,
-      askChannelId: null,
-      askChannelName: null,
-      cleanupMode: config.channelCleanup,
-      ...voiceStatus,
-      mappedSessions: [],
-      mappedSubagents: [],
-    };
-  }
   const persisted = readState(config.stateFile, (deps.now ?? Date.now)());
   const mappedSessions: DiscordMappedSessionView[] = Object.entries(persisted.guildChannels ?? {})
     .filter(([, entry]) => entry.guildId === config.guildId)

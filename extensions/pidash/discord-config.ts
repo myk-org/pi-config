@@ -20,15 +20,13 @@ export interface DiscordConfig {
   allowedUsers: Set<string>;
   allowAll: boolean;
   promptTtlMs: number;
-  /** Forum channel used as the session board; null disables `/board`. */
-  forumChannelId: string | null;
-  /** Dedicated Discord server id for automatic channel-per-session mode; null keeps DM/board behavior. */
-  guildId: string | null;
-  /** Optional active session category id (auto-creates/reuses "Pi Sessions" when unset). */
+  /** Dedicated Discord server id for automatic channel-per-session mode (required). */
+  guildId: string;
+  /** Optional active session category id (auto-creates/reuses per-project categories when unset). */
   categoryId: string | null;
   /** Optional archive category id (auto-creates/reuses "Pi Archive" when unset and cleanup is "archive"). */
   archiveCategoryId: string | null;
-  /** Optional dedicated #ask-user channel id override (auto-creates/reuses #ask-user when unset in guild mode). */
+  /** Optional dedicated #ask-user channel id override (auto-creates/reuses #ask-user when unset). */
   askChannelId: string | null;
   /** Channel lifecycle policy on session disconnect ("delete" | "archive" | "keep"). */
   channelCleanup: DiscordChannelCleanup;
@@ -51,8 +49,8 @@ function expandHome(value: string, home: string | undefined): string {
 /**
  * Resolve configuration from the environment.
  *
- * Fails closed: a token without an allowlist is a refusal, not open access —
- * a token alone used to mean "anyone who can DM the bot drives your agent".
+ * Fails closed: requires DISCORD_BOT_TOKEN, an allowlist (or DISCORD_ALLOW_ALL=true),
+ * and DISCORD_GUILD_ID (dedicated Discord server mode only).
  */
 export function resolveDiscordConfig(
   env: Record<string, string | undefined>,
@@ -73,6 +71,14 @@ export function resolveDiscordConfig(
     return {
       ok: false,
       reason: "DISCORD_ALLOWED_USERS is empty — refusing to start (set DISCORD_ALLOW_ALL=true to allow every user)",
+    };
+  }
+
+  const guildId = (env.DISCORD_GUILD_ID || "").trim();
+  if (!guildId) {
+    return {
+      ok: false,
+      reason: "DISCORD_GUILD_ID is required — dedicated Discord server mode only",
     };
   }
 
@@ -100,9 +106,7 @@ export function resolveDiscordConfig(
     token,
     allowedUsers,
     allowAll,
-    // Forum channel used as the session board (one thread per session).
-    forumChannelId: (env.DISCORD_FORUM_CHANNEL_ID || "").trim() || null,
-    guildId: (env.DISCORD_GUILD_ID || "").trim() || null,
+    guildId,
     categoryId: (env.DISCORD_CATEGORY_ID || "").trim() || null,
     archiveCategoryId: (env.DISCORD_ARCHIVE_CATEGORY_ID || "").trim() || null,
     askChannelId: (env.DISCORD_ASK_CHANNEL_ID || "").trim() || null,
@@ -116,7 +120,7 @@ export function resolveDiscordConfig(
     allowAll,
     allowed: allowedUsers.size,
     promptTtlMs,
-    guildMode: Boolean(config.guildId),
+    guildId: config.guildId,
     channelCleanup: config.channelCleanup,
     voiceSttBackend: config.voiceStt.backend,
     stateFile: config.stateFile,

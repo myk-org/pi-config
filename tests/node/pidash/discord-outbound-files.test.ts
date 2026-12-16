@@ -54,17 +54,33 @@ describe("discord-outbound-files planning", () => {
     assert.equal(plan.content.toString("utf-8"), diff);
   });
 
-  it("unwraps a single fenced diff block when uploading changes.diff", () => {
+  it("unwraps a pure single fenced diff block when uploading changes.diff", () => {
     const rawDiff = [
       "--- a/file.ts",
       "+++ b/file.ts",
       "@@ -1,1 +1,40 @@",
       ...Array.from({ length: 50 }, (_, i) => `+const x${i} = "${"a".repeat(35)}";`),
     ].join("\n");
-    const fenced = `Here is the patch:\n\`\`\`diff\n${rawDiff}\n\`\`\``;
+    const fenced = `\`\`\`diff\n${rawDiff}\n\`\`\``;
     const detected = detectOutboundAttachment(fenced);
     assert.equal(detected.filename, "changes.diff");
     assert.equal(detected.body, `${rawDiff}\n`);
+  });
+
+  it("preserves surrounding instructions in response.md when prose accompanies a fenced diff", () => {
+    const rawDiff = [
+      "--- a/file.ts",
+      "+++ b/file.ts",
+      "@@ -1,1 +1,40 @@",
+      ...Array.from({ length: 60 }, (_, i) => `+const x${i} = "${"a".repeat(35)}";`),
+    ].join("\n");
+    const withConclusion = `Here is the patch:\n\`\`\`diff\n${rawDiff}\n\`\`\`\nRun db migrate before restarting.`;
+    const plan = planOutboundResponse(withConclusion);
+    assert.equal(plan.kind, "attachment");
+    if (plan.kind !== "attachment") return;
+    assert.equal(plan.filename, "response.md");
+    assert.equal(plan.content.toString("utf-8"), withConclusion);
+    assert.ok(plan.content.toString("utf-8").includes("Run db migrate before restarting."));
   });
 
   it("keeps outbound preview within Discord's 2000-character limit", () => {
@@ -146,6 +162,31 @@ describe("discord-outbound-files delivery", () => {
     assert.equal(ok, true);
     assert.equal(sent.length, 1);
     assert.deepEqual(sent[0]?.allowedMentions, NO_MENTIONS.allowedMentions);
+  });
+
+  it("deletes the stale live streaming message after falling back to channel.send", async () => {
+    const sent: Array<Record<string, unknown>> = [];
+    let deleted = false;
+    const channel = {
+      send: async (payload: Record<string, unknown>) => {
+        sent.push(payload);
+      },
+      messages: {
+        fetch: async () => ({
+          edit: async () => {
+            throw new Error("Cannot attach files on edit");
+          },
+          delete: async () => {
+            deleted = true;
+          },
+        }),
+      },
+    };
+
+    const ok = await deliverOutboundAttachment(channel, samplePlan, "msg-partial-1");
+    assert.equal(ok, true);
+    assert.equal(sent.length, 1);
+    assert.equal(deleted, true);
   });
 
   it("returns false when channel.send rejects attachment upload", async () => {

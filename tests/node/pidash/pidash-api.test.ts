@@ -1008,6 +1008,28 @@ describe("pidash loopback /api/* surface", () => {
     assert.deepEqual(disabled.mappedSessions, []);
   });
 
+  it("reports disabled /api/discord state when DISCORD_GUILD_ID is missing (dedicated server mode only)", async () => {
+    const noGuildHome = path.join(tmpRoot, "no-guild-discord-home");
+    const piDir = path.join(noGuildHome, ".pi");
+    fs.mkdirSync(piDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(piDir, "discord.env"),
+      [
+        "DISCORD_BOT_TOKEN=tok-no-guild",
+        "DISCORD_ALLOWED_USERS=111111111111111111",
+      ].join("\n"),
+      "utf8",
+    );
+    const router = createPidashApiRouter(
+      makeBaseDeps(tmpRoot, { homeDir: noGuildHome, env: { HOME: noGuildHome } }),
+    );
+    const data = (await invokeRouter(router, { urlPath: "/api/discord" })).response.json();
+    assert.equal(data.enabled, false);
+    assert.equal(data.mode, "disabled");
+    assert.equal(data.guildId, null);
+    assert.deepEqual(data.mappedSessions, []);
+  });
+
   it("prefers live getDiscordStatus provider on /api/discord", async () => {
     const emptyHome = path.join(tmpRoot, "live-discord-home");
     fs.mkdirSync(emptyHome, { recursive: true });
@@ -1064,6 +1086,7 @@ describe("pidash loopback /api/* surface", () => {
       path.join(voiceHome, ".pi", "discord.env"),
       [
         "DISCORD_BOT_TOKEN=bot-token-dummy", // pragma: allowlist secret
+        "DISCORD_GUILD_ID=987654321",
         "DISCORD_ALLOWED_USERS=123456",
         "DISCORD_VOICE_STT_URL=https://private-stt.internal/v1/audio/transcriptions?token=url-dummy-999", // pragma: allowlist secret
         "DISCORD_VOICE_STT_API_KEY=voice-dummy-never-leak", // pragma: allowlist secret
@@ -1089,6 +1112,7 @@ describe("pidash loopback /api/* surface", () => {
       path.join(cliHome, ".pi", "discord.env"),
       [
         "DISCORD_BOT_TOKEN=bot-token-dummy", // pragma: allowlist secret
+        "DISCORD_GUILD_ID=987654321",
         "DISCORD_ALLOWED_USERS=123456",
         "DISCORD_VOICE_STT_CMD=/opt/custom-whisper/bin/whisper-cli -m /private/model.bin -f {file}",
       ].join("\n"),
@@ -1110,7 +1134,7 @@ describe("pidash loopback /api/* surface", () => {
     fs.mkdirSync(path.join(noVoiceHome, ".pi"), { recursive: true });
     fs.writeFileSync(
       path.join(noVoiceHome, ".pi", "discord.env"),
-      "DISCORD_BOT_TOKEN=bot-token\nDISCORD_ALLOWED_USERS=123456\n", // pragma: allowlist secret
+      "DISCORD_BOT_TOKEN=bot-token\nDISCORD_GUILD_ID=987654321\nDISCORD_ALLOWED_USERS=123456\n", // pragma: allowlist secret
     );
     const router = createPidashApiRouter(
       makeBaseDeps(tmpRoot, { homeDir: noVoiceHome, env: { HOME: noVoiceHome } }),

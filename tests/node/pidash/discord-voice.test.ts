@@ -102,6 +102,16 @@ describe("voice STT config resolution and security validation", () => {
     assert.deepEqual(cfg.cmd, ["whisper-cli", "-m", "/models/base.bin", "-f", "{file}"]);
   });
 
+  it("does not forward ambient OPENAI_API_KEY to a custom DISCORD_VOICE_STT_URL host", () => {
+    const cfg = resolveVoiceSttConfig({
+      OPENAI_API_KEY: "test-openai-ambient", // pragma: allowlist secret
+      DISCORD_VOICE_STT_URL: "https://third-party-stt.example.com/v1/audio/transcriptions",
+    });
+    assert.equal(cfg.backend, "http");
+    assert.equal(cfg.url, "https://third-party-stt.example.com/v1/audio/transcriptions");
+    assert.equal(cfg.apiKey, null);
+  });
+
   it("allows loopback http:// endpoints for local Whisper servers", () => {
     const res = validateVoiceSttUrl("http://127.0.0.1:8080/v1/audio/transcriptions");
     assert.equal(res.ok, true);
@@ -221,6 +231,32 @@ describe("voice STT transcription backends", () => {
     assert.equal(result.transcript, "check failing tests");
   });
 
+  it("cancels streaming HTTP response before buffering past MAX_VOICE_STT_RESPONSE_BYTES", async () => {
+    let chunksPulled = 0;
+    let streamCancelled = false;
+    const stream = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        chunksPulled += 1;
+        controller.enqueue(new Uint8Array(64 * 1024).fill(65));
+      },
+      cancel() {
+        streamCancelled = true;
+      },
+    });
+    const fakeFetch: typeof fetch = async () =>
+      new Response(stream, { status: 200, headers: { "content-type": "text/plain" } });
+    const config = resolveVoiceSttConfig({ DISCORD_VOICE_STT_URL: "http://127.0.0.1:9000/transcribe" });
+    const result = await transcribeVoiceAudio(
+      { audio: Buffer.from("ogg"), filename: "note.ogg" },
+      { config, fetchImpl: fakeFetch },
+    );
+    assert.equal(result.ok, false);
+    if (result.ok) return;
+    assert.equal(result.code, "http-error");
+    assert.equal(streamCancelled, true);
+    assert.ok(chunksPulled <= 6, `expected early abort, pulled ${chunksPulled} chunks`);
+  });
+
   it("returns http-error on non-2xx status without leaking the API key", async () => {
     const dummyKey = "never-leak-voice-key"; // pragma: allowlist secret
     const fakeFetch: typeof fetch = async () =>
@@ -331,5 +367,12 @@ describe("voice transcript echo formatting", () => {
 
   it("escapes asterisks so italic wrapping stays balanced", () => {
     assert.equal(formatVoiceTranscriptEcho("2 * 3 = 6"), '🎙️ *"2 \\* 3 = 6"*');
+  });
+
+  it("keeps asterisk-heavy transcript echo within Discord's 2000-character limit", () => {
+    const echo = formatVoiceTranscriptEcho("*".repeat(1900));
+    assert.ok(echo.length <= 2000, `expected <= 2000 chars, got ${echo.length}`);
+    assert.ok(echo.startsWith('🎙️ *"'));
+    assert.ok(echo.endsWith('…"*'));
   });
 });

@@ -46,7 +46,6 @@ function createInMemoryPort(opts: {
   channels?: Record<string, any>;
   maxThreads?: number;
   createThread?: (parentChannelId: string, name: string, reason: string) => Promise<string>;
-  openDm?: (userId: string) => Promise<string | null>;
   hasSendPermissions?: (channel: any) => boolean;
   sendCommand?: (sessionId: string, payload: Record<string, unknown>) => boolean;
   portOverrides?: Partial<DiscordRoutingPort>;
@@ -86,7 +85,6 @@ function createInMemoryPort(opts: {
       channels.set(id, { id, guildId: "g1", isTextBased: () => true, send: async () => ({ id: "m1" }) });
       return id;
     }),
-    openDm: opts.openDm ?? (async (userId) => `dm-${userId}`),
     sendText: async (channelId, text) => {
       sentTexts.push({ channelId, text });
       return `msg-${sentTexts.length}`;
@@ -177,10 +175,10 @@ describe("discord session router: startup hydration", () => {
     assert.equal(state.targets?.s2, undefined);
   });
 
-  it("restores persisted dmTargets when delivery is not muted", () => {
+  it("does not hydrate legacy dmTargets or DM responseChannelId on startup (dedicated server mode only)", () => {
     const initial = emptyState();
     initial.users.u1 = {
-      watchedSessionId: null,
+      watchedSessionId: "s1",
       responseChannelId: "dm-u1",
       dmChannelId: "dm-u1",
       dmTargets: { s3: "dm-u1" },
@@ -188,8 +186,36 @@ describe("discord session router: startup hydration", () => {
     };
     const harness = createInMemoryPort({ initialState: initial });
     const router = createDiscordSessionRouter(harness.port);
+    const state = router.userState("u1");
 
-    assert.deepEqual(router.userState("u1").targets?.s3, { channelId: "dm-u1", threadId: null });
+    assert.equal(state.responseChannelId, null);
+    assert.equal(state.target, null);
+    assert.equal(state.targets?.s1, undefined);
+    assert.equal(state.targets?.s3, undefined);
+  });
+
+  it("purges legacy v1 non-guild responseChannelId and thread targets via purgeNonGuildTargets", async () => {
+    const initial = emptyState();
+    initial.users.u1 = {
+      watchedSessionId: "s1",
+      responseChannelId: "legacy-dm-no-dmChannelId",
+      threads: { s2: "foreign-guild-thread", s3: "valid-guild-thread" },
+      updatedAt: 100,
+    };
+    const harness = createInMemoryPort({ initialState: initial });
+    const router = createDiscordSessionRouter(harness.port);
+
+    const purged = await router.purgeNonGuildTargets(async (id) => id === "valid-guild-thread");
+    const state = router.userState("u1");
+
+    assert.ok(purged > 0);
+    assert.equal(state.responseChannelId, null);
+    assert.equal(state.target, null);
+    assert.equal(state.targets?.s1, undefined);
+    assert.equal(state.threads?.s2, undefined);
+    assert.equal(state.targets?.s2, undefined);
+    assert.equal(state.threads?.s3, "valid-guild-thread");
+    assert.deepEqual(state.targets?.s3, { channelId: "valid-guild-thread", threadId: "valid-guild-thread" });
   });
 });
 
@@ -217,7 +243,33 @@ describe("discord session router: watch switching and disconnect", () => {
     assert.equal(harness.sentTexts[0]!.channelId, "thread-1");
   });
 
-  it("falls back to DM when thread creation fails", async () => {
+  it("falls back to the session's dedicated private channel (not the arbitrary command channel) when thread creation fails", async () => {
+    const harness = createInMemoryPort({
+      liveSessions: [{ sessionId: "1:/repo", cwd: "/work/repo", model: "claude" }],
+      createThread: async () => { throw new Error("Missing Permissions"); },
+      portOverrides: {
+        getGuildChannelId: (sid) => (sid === "1:/repo" ? "dedicated-private-ch" : null),
+      },
+    });
+    const router = createDiscordSessionRouter(harness.port);
+    const state = router.userState("u1");
+
+    const res = await router.switchWatch(state, {
+      userId: "u1",
+      guildId: "g1",
+      channelId: "public-general",
+      canCreateThread: true,
+    }, "1:/repo");
+
+    assert.equal(res.ok, true);
+    assert.equal(res.threadId, null);
+    assert.equal(state.responseChannelId, "dedicated-private-ch");
+    assert.deepEqual(state.target, { channelId: "dedicated-private-ch", threadId: null });
+    assert.deepEqual(state.targets?.["1:/repo"], { channelId: "dedicated-private-ch", threadId: null });
+    assert.match(res.ackText, /<#dedicated-private-ch>/);
+  });
+
+  it("fails closed without exposing output to the command channel when thread creation fails and no dedicated channel exists", async () => {
     const harness = createInMemoryPort({
       liveSessions: [{ sessionId: "1:/repo", cwd: "/work/repo", model: "claude" }],
       createThread: async () => { throw new Error("Missing Permissions"); },
@@ -228,37 +280,28 @@ describe("discord session router: watch switching and disconnect", () => {
     const res = await router.switchWatch(state, {
       userId: "u1",
       guildId: "g1",
-      channelId: "guild-chan",
+      channelId: "public-general",
       canCreateThread: true,
     }, "1:/repo");
 
-    assert.equal(res.ok, true);
+    assert.equal(res.ok, false);
     assert.equal(res.threadId, null);
-    assert.equal(state.dmChannelId, "dm-u1");
-    assert.deepEqual(state.target, { channelId: "dm-u1", threadId: null });
-    assert.deepEqual(state.targets?.["1:/repo"], { channelId: "dm-u1", threadId: null });
-    assert.match(res.ackText, /Send prompts in DM/);
+    assert.equal(state.watchedSessionId, null);
+    assert.equal(state.responseChannelId, null);
+    assert.equal(state.targets?.["1:/repo"], undefined);
+    assert.match(res.ackText, /no dedicated session channel/i);
   });
 
-  it("falls back to command channel when both thread and DM fail", async () => {
+  it("refuses switching watch outside a guild (DM)", async () => {
     const harness = createInMemoryPort({
       liveSessions: [{ sessionId: "1:/repo", cwd: "/work/repo", model: "claude" }],
-      createThread: async () => { throw new Error("no perms"); },
-      openDm: async () => { throw new Error("DMs disabled"); },
     });
     const router = createDiscordSessionRouter(harness.port);
     const state = router.userState("u1");
 
-    const res = await router.switchWatch(state, {
-      userId: "u1",
-      guildId: "g1",
-      channelId: "guild-chan",
-      canCreateThread: true,
-    }, "1:/repo");
-
-    assert.equal(res.ok, true);
-    assert.equal(state.responseChannelId, "guild-chan");
-    assert.deepEqual(state.targets?.["1:/repo"], { channelId: "guild-chan", threadId: null });
+    const res = await router.switchWatch(state, { userId: "u1", guildId: null }, "1:/repo");
+    assert.equal(res.ok, false);
+    assert.match(res.ackText, /configured Pi Discord server/);
   });
 
   it("refuses switching watch to a missing session", async () => {
@@ -266,7 +309,7 @@ describe("discord session router: watch switching and disconnect", () => {
     const router = createDiscordSessionRouter(harness.port);
     const state = router.userState("u1");
 
-    const res = await router.switchWatch(state, { userId: "u1" }, "missing");
+    const res = await router.switchWatch(state, { userId: "u1", guildId: "g1" }, "missing");
     assert.equal(res.ok, false);
     assert.equal(res.ackText, "Session no longer available.");
   });
@@ -322,9 +365,17 @@ describe("discord session router: watch switching and disconnect", () => {
 });
 
 describe("discord session router: inbound, interaction, and reply-target routing", () => {
+  it("blocks DM messages in resolveMessageGate (dedicated server mode only)", () => {
+    const harness = createInMemoryPort({ allowedUsers: ["u1"] });
+    const router = createDiscordSessionRouter(harness.port);
+
+    const gate = router.resolveMessageGate({ userId: "u1", channelId: "dm-u1", guildId: null });
+    assert.deepEqual(gate, { allowed: false, reason: "guild-required" });
+  });
+
   it("blocks messages in another user's guild thread", () => {
     const initial = emptyState();
-    initial.users.u1 = { watchedSessionId: "s1", responseChannelId: "dm-u1", threads: { s1: "t1" }, updatedAt: 100 };
+    initial.users.u1 = { watchedSessionId: "s1", responseChannelId: "guild-chan", threads: { s1: "t1" }, updatedAt: 100 };
     const harness = createInMemoryPort({ initialState: initial, allowedUsers: ["u1", "u2"] });
     const router = createDiscordSessionRouter(harness.port);
 
@@ -340,7 +391,7 @@ describe("discord session router: inbound, interaction, and reply-target routing
     assert.deepEqual(gate, { allowed: false, reason: "channel-not-owned" });
   });
 
-  it("falls back to the newest unclaimed live session for an unwatched interaction", () => {
+  it("falls back to the newest unclaimed live session for an unwatched guild interaction", () => {
     const harness = createInMemoryPort({
       liveSessions: [
         { sessionId: "s1", cwd: "/a", lastActivity: 100 },
@@ -354,8 +405,8 @@ describe("discord session router: inbound, interaction, and reply-target routing
       handler: "slash-command",
       fallbackHandler: "slash-command:status",
       commandName: "status",
-      channelId: "dm-u1",
-      guildId: null,
+      channelId: "guild-chan",
+      guildId: "g1",
       userId: "u1",
       disconnectedReply: "The selected session is disconnected.",
     });
@@ -398,10 +449,14 @@ describe("discord session router: inbound, interaction, and reply-target routing
     }
   });
 
-  it("replaces an archived existing target with a private DM in establishReplyTarget", async () => {
+  it("replaces an archived existing target with the session's guild channel in establishReplyTarget", async () => {
     const harness = createInMemoryPort({
       channels: {
         "old-thread": { id: "old-thread", archived: true, isTextBased: () => true, send: async () => ({ id: "m" }) },
+        "guild-s1": { id: "guild-s1", guildId: "g1", isTextBased: () => true, send: async () => ({ id: "m" }) },
+      },
+      portOverrides: {
+        getGuildChannelId: (sid) => (sid === "s1" ? "guild-s1" : null),
       },
     });
     const router = createDiscordSessionRouter(harness.port);
@@ -412,15 +467,13 @@ describe("discord session router: inbound, interaction, and reply-target routing
     const ok = await router.establishReplyTarget(state, "s1", "u1");
 
     assert.equal(ok, true);
-    assert.deepEqual(state.targets.s1, { channelId: "dm-u1", threadId: null });
+    assert.deepEqual(state.targets.s1, { channelId: "guild-s1", threadId: null });
     assert.equal(state.promptOnlyTargets?.s1, undefined);
     assert.equal(state.deliveryMuted, false);
   });
 
-  it("returns false from establishReplyTarget when DM cannot be opened", async () => {
-    const harness = createInMemoryPort({
-      openDm: async () => { throw new Error("DMs blocked"); },
-    });
+  it("returns false from establishReplyTarget when no server reply channel is available", async () => {
+    const harness = createInMemoryPort();
     const router = createDiscordSessionRouter(harness.port);
     const state = router.userState("u1");
 

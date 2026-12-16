@@ -7,17 +7,33 @@ describe("discord-config guild channel settings", () => {
     HOME: "/tmp/pi-home",
     DISCORD_BOT_TOKEN: "bot-token",
     DISCORD_ALLOWED_USERS: "111,222",
+    DISCORD_GUILD_ID: "999888777",
   };
 
-  it("defaults guild settings to null and cleanup mode to delete when unset", () => {
+  it("fails closed when DISCORD_GUILD_ID is missing or blank", () => {
+    for (const guildId of [undefined, "", "   "]) {
+      const res = resolveDiscordConfig({
+        HOME: "/tmp/pi-home",
+        DISCORD_BOT_TOKEN: "bot-token",
+        DISCORD_ALLOWED_USERS: "111,222",
+        ...(guildId !== undefined ? { DISCORD_GUILD_ID: guildId } : {}),
+      });
+      assert.equal(res.ok, false);
+      if (res.ok) continue;
+      assert.equal(res.reason, "DISCORD_GUILD_ID is required — dedicated Discord server mode only");
+    }
+  });
+
+  it("defaults optional guild settings to null and cleanup mode to delete when unset", () => {
     const res = resolveDiscordConfig(baseEnv);
     assert.equal(res.ok, true);
     if (!res.ok) return;
-    assert.equal(res.config.guildId, null);
+    assert.equal(res.config.guildId, "999888777");
     assert.equal(res.config.categoryId, null);
     assert.equal(res.config.archiveCategoryId, null);
     assert.equal(res.config.askChannelId, null);
     assert.equal(res.config.channelCleanup, "delete");
+    assert.equal("forumChannelId" in res.config, false);
   });
 
   it("parses explicit DISCORD_ASK_CHANNEL_ID override", () => {

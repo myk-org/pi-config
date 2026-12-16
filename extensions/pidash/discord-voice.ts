@@ -263,10 +263,15 @@ export function resolveVoiceSttConfig(
         configError: validated.reason,
       };
     }
+    // Only inherit ambient OPENAI_API_KEY when targeting OpenAI's official host;
+    // never forward OPENAI_API_KEY to a custom/third-party DISCORD_VOICE_STT_URL.
+    const parsedHost = normalizeHost(new URL(validated.url).hostname);
+    const isOpenAiHost = !rawUrl || parsedHost === "api.openai.com";
+    const resolvedApiKey = explicitApiKey || (isOpenAiHost ? openaiApiKey : "") || null;
     return {
       backend: "http",
       url: validated.url,
-      apiKey: explicitApiKey || openaiApiKey || null,
+      apiKey: resolvedApiKey,
       model,
       cmd: null,
       configError: null,
@@ -379,6 +384,49 @@ function extractTranscriptText(body: string, contentType: string): string {
   return "";
 }
 
+async function readResponseWithLimit(
+  response: Response,
+  maxBytes: number,
+): Promise<{ ok: true; buffer: Buffer } | { ok: false; size: number }> {
+  const declared = Number(response.headers.get("content-length"));
+  if (Number.isFinite(declared) && declared > maxBytes) {
+    try {
+      await response.body?.cancel();
+    } catch {
+      // ignore stream cancel errors
+    }
+    return { ok: false, size: declared };
+  }
+
+  if (response.body && typeof response.body.getReader === "function") {
+    const reader = response.body.getReader();
+    const chunks: Uint8Array[] = [];
+    let total = 0;
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (!value) continue;
+        total += value.byteLength;
+        if (total > maxBytes) {
+          await reader.cancel().catch(() => {});
+          return { ok: false, size: total };
+        }
+        chunks.push(value);
+      }
+      return { ok: true, buffer: Buffer.concat(chunks, total) };
+    } finally {
+      reader.releaseLock();
+    }
+  }
+
+  const fallback = Buffer.from(await response.arrayBuffer());
+  if (fallback.length > maxBytes) {
+    return { ok: false, size: fallback.length };
+  }
+  return { ok: true, buffer: fallback };
+}
+
 /**
  * Transcribe an inbound audio buffer using the configured HTTP Whisper endpoint or
  * local `execFile` CLI backend.
@@ -446,20 +494,17 @@ export async function transcribeVoiceAudio(
         };
       }
 
-      const declared = Number(response.headers.get("content-length"));
-      if (Number.isFinite(declared) && declared > MAX_VOICE_STT_RESPONSE_BYTES) {
-        log.warn("voice STT HTTP response exceeded size cap", { declared, limit: MAX_VOICE_STT_RESPONSE_BYTES });
-        return { ok: false, code: "http-error", error: "STT response exceeded size limit." };
-      }
-
-      const rawBuffer = Buffer.from(await response.arrayBuffer());
-      if (rawBuffer.length > MAX_VOICE_STT_RESPONSE_BYTES) {
-        log.warn("voice STT HTTP body exceeded size cap", { size: rawBuffer.length, limit: MAX_VOICE_STT_RESPONSE_BYTES });
+      const bodyResult = await readResponseWithLimit(response, MAX_VOICE_STT_RESPONSE_BYTES);
+      if (!bodyResult.ok) {
+        log.warn("voice STT HTTP body exceeded size cap", {
+          size: bodyResult.size,
+          limit: MAX_VOICE_STT_RESPONSE_BYTES,
+        });
         return { ok: false, code: "http-error", error: "STT response exceeded size limit." };
       }
 
       const transcript = extractTranscriptText(
-        rawBuffer.toString("utf-8"),
+        bodyResult.buffer.toString("utf-8"),
         response.headers.get("content-type") || "",
       ).slice(0, MAX_VOICE_TRANSCRIPT_CHARS);
 
@@ -552,14 +597,23 @@ export async function transcribeVoiceAudio(
 
 /**
  * Format the channel confirmation echo so the user sees what was transcribed:
- * `🎙️ *"<transcript>"*` (bounded safely for Discord's 2,000-char limit).
+ * `🎙️ *"<transcript>"*` (escaped BEFORE clipping so Discord's 2,000-char limit is never exceeded).
  */
 export function formatVoiceTranscriptEcho(transcript: string): string {
   const collapsed = transcript.trim().replace(/\s+/g, " ");
-  const clipped = collapsed.length > VOICE_ECHO_MAX_CHARS
-    ? `${collapsed.slice(0, VOICE_ECHO_MAX_CHARS)}…`
-    : collapsed;
-  // Escape markdown asterisks so italic wrapping stays intact.
-  const escaped = clipped.replace(/\*/g, "\\*");
-  return `🎙️ *"${escaped}"*`;
+  // Escape markdown asterisks BEFORE clipping so expansion never exceeds Discord's 2,000-char cap.
+  const escaped = collapsed.replace(/\*/g, "\\*");
+  if (escaped.length <= VOICE_ECHO_MAX_CHARS) {
+    return `🎙️ *"${escaped}"*`;
+  }
+  let clipped = escaped.slice(0, VOICE_ECHO_MAX_CHARS);
+  // Avoid leaving an odd trailing backslash from a split `\*` escape sequence.
+  let trailingSlashes = 0;
+  for (let i = clipped.length - 1; i >= 0 && clipped[i] === "\\"; i--) {
+    trailingSlashes += 1;
+  }
+  if (trailingSlashes % 2 === 1) {
+    clipped = clipped.slice(0, -1);
+  }
+  return `🎙️ *"${clipped}…"*`;
 }
