@@ -62,6 +62,17 @@ export interface ChatAdapter {
   sendText(target: ChatTarget, text: string): Promise<string | null>;
   /** Replace the body of a message we sent (streaming). */
   editText(target: ChatTarget, messageId: string, text: string): Promise<boolean>;
+  /**
+   * Optional platform-specific delivery for a completed assistant reply (e.g.
+   * uploading long responses or diffs as a file attachment with a short preview).
+   * Return `true` when handled, or `false` to fall back to standard chunked
+   * `editText`/`sendText` delivery.
+   */
+  publishFinalText?(
+    target: ChatTarget,
+    text: string,
+    opts: { label: string; liveMessageId: string | null },
+  ): Promise<boolean>;
   /** Show/finish a typing indicator. */
   setTyping?(target: ChatTarget, active: boolean): Promise<void>;
   /** Create or reuse a per-session thread. */

@@ -1233,6 +1233,43 @@ def test_statuspage_refresh_interval_minutes_global_only(_isolated_settings: Pat
     assert get_setting(key, cwd=_isolated_settings) == 10
 
 
+def test_discord_ask_delay_minutes_validation(_isolated_settings: Path) -> None:
+    key = "discord_ask_delay_minutes"
+    assert SETTINGS_KEYS[key].get("global_only") is None
+    assert SETTINGS_KEYS[key]["default"] == 1
+    assert SETTINGS_KEYS[key]["min"] == 0
+    assert SETTINGS_KEYS[key]["max"] == 60
+    assert get_setting(key, cwd=_isolated_settings) == 1
+
+    global_dir = Path.home() / ".pi"
+    global_dir.mkdir(parents=True, exist_ok=True)
+    for invalid in (-1, 61, 1.5, "bad"):
+        (global_dir / "pi-config-settings.json").write_text(json.dumps({key: invalid}), encoding="utf-8")
+        assert get_setting(key, cwd=_isolated_settings) == 1
+
+
+def test_discord_ask_delay_minutes_precedence(
+    _isolated_settings: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    key = "discord_ask_delay_minutes"
+    env_name = "PI_DISCORD_ASK_DELAY_MINUTES"
+
+    global_dir = Path.home() / ".pi"
+    global_dir.mkdir(parents=True, exist_ok=True)
+    (global_dir / "pi-config-settings.json").write_text(json.dumps({key: 5}), encoding="utf-8")
+    assert get_setting(key, cwd=_isolated_settings) == 5
+
+    monkeypatch.setenv(env_name, "3")
+    assert get_setting(key, cwd=_isolated_settings) == 3
+
+    _write_project_setting(_isolated_settings, key, 0)
+    assert get_setting(key, cwd=_isolated_settings) == 0
+
+    _write_project_setting(_isolated_settings, key, 60)
+    assert get_setting(key, cwd=_isolated_settings) == 60
+
+
 @pytest.fixture
 def _nested_settings(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     """Isolated HOME/env for nested-repo inheritance tests using real git root resolution.

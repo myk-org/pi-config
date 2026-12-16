@@ -736,3 +736,51 @@ describe("disconnect silences output, not questions", () => {
     assert.equal(prompt?.sessionId, "B", "the question is delivered even though output is muted");
   });
 });
+
+describe("adapter publishFinalText hook", () => {
+  it("skips inline chunked sendText when adapter.publishFinalText returns true", async () => {
+    const mem = memoryAdapter({ supportsEdit: false });
+    const published: Array<{ text: string; label: string }> = [];
+    mem.adapter.publishFinalText = async (_target, text, opts) => {
+      published.push({ text, label: opts.label });
+      return true;
+    };
+    const state = initialChatRuntime("s1", { channelId: "chan" });
+    const states = new Map([["u", state]]);
+    const bridge = createChatBridge({
+      adapter: mem.adapter,
+      users: () => states.entries(),
+      sendToSession: () => true,
+      streamEditIntervalMs: 60_000,
+    });
+
+    bridge.onPiEvent("s1", { type: "agent_start" });
+    bridge.onPiEvent("s1", { type: "message_update", assistantMessageEvent: { type: "text_delta", delta: "long payload" } });
+    bridge.onPiEvent("s1", { type: "message_end", message: { role: "assistant" } });
+    await new Promise((resolve) => setTimeout(resolve, 15));
+
+    assert.deepEqual(published, [{ text: "long payload", label: "PI" }]);
+    assert.equal(mem.sent.length, 0);
+  });
+
+  it("falls back to inline chunked sendText when adapter.publishFinalText returns false", async () => {
+    const mem = memoryAdapter({ supportsEdit: false });
+    mem.adapter.publishFinalText = async () => false;
+    const state = initialChatRuntime("s1", { channelId: "chan" });
+    const states = new Map([["u", state]]);
+    const bridge = createChatBridge({
+      adapter: mem.adapter,
+      users: () => states.entries(),
+      sendToSession: () => true,
+      streamEditIntervalMs: 60_000,
+    });
+
+    bridge.onPiEvent("s1", { type: "agent_start" });
+    bridge.onPiEvent("s1", { type: "message_update", assistantMessageEvent: { type: "text_delta", delta: "short reply" } });
+    bridge.onPiEvent("s1", { type: "message_end", message: { role: "assistant" } });
+    await new Promise((resolve) => setTimeout(resolve, 15));
+
+    assert.equal(mem.sent.length, 1);
+    assert.equal(mem.sent[0]?.text, "**PI:** short reply");
+  });
+});

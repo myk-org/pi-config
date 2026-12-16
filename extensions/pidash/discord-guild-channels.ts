@@ -125,6 +125,7 @@ export interface DiscordMappedSessionView {
   /** Pinned live Session Header Card message ID when present (#1828). */
   headerMessageId?: string | null;
   status: PersistedGuildChannelStatus;
+  askDelayMinutes?: number;
 }
 
 /** Rich live pinned Session Header Card payload rendered by the guild channel manager (#1828). */
@@ -187,6 +188,10 @@ export interface DiscordGuildStatusSnapshot {
   prChannelName: string | null;
   prAlertsEnabled: boolean;
   cleanupMode: DiscordChannelCleanup;
+  askDelayMinutes?: number;
+  voiceSttConfigured?: boolean;
+  voiceSttBackend?: "gemini" | "http" | "cli" | null;
+  voiceSttModel?: string | null;
   commands?: string[];
   mappedSessions: DiscordMappedSessionView[];
   mappedSubagents: DiscordMappedSubagentView[];

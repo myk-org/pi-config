@@ -512,7 +512,7 @@ const pidashApiRouter = createPidashApiRouter({
   getAsyncAgents: () => asyncRegistry ? asyncRegistry.agents.values() : [],
   getSyncAgents: () => Array.from(sessionSyncAgentsMap.values()).flat(),
   getStartupError: () => getStartupError(),
-  getDiscordStatus: () => discordBotHandle?.getStatus() ?? null,
+  getDiscordStatus: (cwd?: string | null) => discordBotHandle?.getStatus(cwd) ?? null,
 });
 
 const { piClients, browserClients, browserWatchMap, broadcastToBrowsers, sendToMatchingBrowsers, getStartupError, start } = createDaemonServer({
