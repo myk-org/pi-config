@@ -76,7 +76,7 @@ Single extension that provides:
 | **Slash commands** | `/pr-review`, `/issue-review`, `/release`, `/review-local`, `/review-status`, `/forget-approvals`, `/query-db`, `/async`, `/cron`, `/tasks`, `/worktree`, `/adopt-skill`, `/status`, `/qa`, `/undo`, `/redo`, `/remember`, `/coms`, `/pi-config-settings` |
 | **GitHub autocomplete** | Type `#` in the editor to get issue/PR suggestions from the current repo — lazy-loaded, 5min cache |
 | **Command arg completions** | Tab-complete arguments for slash commands — branches for `/review-local`, PR numbers for `/pr-review`, and more |
-| **Discord bot** | Control pi sessions from a dedicated Discord server (`DISCORD_GUILD_ID` required) with automatic private per-session channels, live pinned status-only Session Header Card embeds, `⏳`→`✅`/`❌` status reactions & `🛑` abort, color-coded embeds with `<t:UNIX:R>` timestamps, `#ask-user` prompt mirroring with configurable TUI-first forwarding delay (`discord_ask_delay_minutes`, default `1`m) and native Modals, `#pr-ready` Status Page merge-ready PR alerts, lazy Work Threads with auto-archive, nested subagent threads, outbound `.md`/`.diff`/`.txt` attachments for long responses, Discord Mobile voice message STT (`DISCORD_VOICE_STT_*`), `/model`/`/thinking`/`/tasks`/`/afk`/`/cleanup`, PiDash `/api/discord`, and collapsible UI status |
+| **Discord bot** | Control pi sessions from a dedicated Discord server (`DISCORD_GUILD_ID` required) with automatic private per-session channels, live pinned status-only Session Header Card embeds, `⏳`→`✅`/`❌` status reactions & `🛑` abort, color-coded embeds with `<t:UNIX:R>` timestamps, `#ask-user` prompt mirroring with configurable TUI-first forwarding delay (`discord_ask_delay_minutes`, default `1`m) and native Modals, `#pr-ready` Status Page merge-ready PR alerts, lazy Work Threads with redacted tool outputs (`.txt`/`.diff` attachments for large outputs), condensed thinking blocks, and drain-safe auto-archive, nested subagent threads, outbound `.md`/`.diff`/`.txt` attachments for long responses, Discord Mobile voice message STT (`DISCORD_VOICE_STT_*`), `/model`/`/thinking`/`/tasks`/`/afk`/`/cleanup`, PiDash `/api/discord`, and collapsible UI status |
 
 ### Agents (32)
 
@@ -952,8 +952,10 @@ Control your pi sessions from your phone or desktop in a dedicated private Disco
 | `/cancel` | Dismiss a pending agent question |
 
 Every top-level session gets its own private text channel grouped under a
-collapsible per-project category, with tool calls tucked into lazy per-turn
-Work Threads and live subagents in nested read-only Public Threads. Agent
+collapsible per-project category, with tool calls, redacted tool outputs
+(`✅`/`❌` fenced blocks or `.txt`/`.diff` attachments for large outputs), and
+condensed thinking blocks tucked strictly into lazy per-turn Work Threads (never
+the main session channel) and live subagents in nested read-only Public Threads. Agent
 questions arrive in both the session channel and `#ask-user` with
 **Approve/Deny** buttons, option buttons (`<= 5` options) or a dropdown (`> 5`
 options), and **Reply with text…** / **Other…** native Discord Modals; answering

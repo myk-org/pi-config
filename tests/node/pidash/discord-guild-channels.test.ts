@@ -34,10 +34,12 @@ import {
   formatSubagentThreadName,
   formatWorkStarterDone,
   formatWorkThreadName,
+  formatWorkThreadThinking,
   isAskChannelTopic,
   isPermissionOverwriteError,
   isPrChannelTopic,
   isWorkThreadName,
+  planWorkThreadToolResult,
   parseSessionTopic,
   planArchivePrune,
   planCategoryPositions,
@@ -4124,6 +4126,314 @@ describe("Session Header Card edge cases from Qodo review (#1828)", () => {
       "send-tool",
       "edit:⚙️ Done (1 tool call)",
       "archive:wt-disc:pi session disconnected",
+    ]);
+  });
+
+  it("formats successful inline tool results with a check icon inside a code fence", () => {
+    const plan = planWorkThreadToolResult({
+      toolName: "bash",
+      output: "ok 12 tests passed",
+      isError: false,
+    }, { env: {} });
+
+    assert.equal(plan.kind, "inline");
+    if (plan.kind === "inline") {
+      assert.match(plan.text, /^✅ \*\*bash\*\*\n```\nok 12 tests passed\n```$/);
+    }
+  });
+
+  it("formats failing tool results with a cross icon inside a code fence", () => {
+    const plan = planWorkThreadToolResult({
+      toolName: "bash",
+      output: "exit code 1",
+      isError: true,
+    }, { env: {} });
+
+    assert.equal(plan.kind, "inline");
+    if (plan.kind === "inline") {
+      assert.match(plan.text, /^❌ \*\*bash\*\*\n```\nexit code 1\n```$/);
+    }
+  });
+
+  it("widens the code fence when tool output contains triple backticks", () => {
+    const plan = planWorkThreadToolResult({
+      toolName: "read",
+      output: "```ts\nconst x = 1;\n```",
+      isError: false,
+    }, { env: {} });
+
+    assert.equal(plan.kind, "inline");
+    if (plan.kind === "inline") {
+      assert.match(plan.text, /^✅ \*\*read\*\*\n````\n```ts\nconst x = 1;\n```\n````$/);
+    }
+  });
+
+  it("plans an output.txt attachment when tool output exceeds Discord inline limit", () => {
+    const largeOutput = "line of output\n".repeat(250);
+    const plan = planWorkThreadToolResult({
+      toolName: "bash",
+      output: largeOutput,
+      isError: false,
+    }, { env: {} });
+
+    assert.equal(plan.kind, "attachment");
+    if (plan.kind === "attachment") {
+      assert.equal(plan.attachment.filename, "output.txt");
+      assert.ok(plan.attachment.preview.length <= 2000);
+      assert.match(plan.attachment.preview, /Full output attached as `output\.txt`/);
+      assert.equal(plan.attachment.content.toString("utf-8"), largeOutput.trimEnd());
+    }
+  });
+
+  it("plans a changes.diff attachment when large tool output is a unified diff", () => {
+    const largeDiff = [
+      "diff --git a/src/a.ts b/src/a.ts",
+      "--- a/src/a.ts",
+      "+++ b/src/a.ts",
+      "@@ -1,2 +1,200 @@",
+      ...Array.from({ length: 200 }, (_, i) => `+const line${i} = ${i};`),
+    ].join("\n");
+    const plan = planWorkThreadToolResult({
+      toolName: "bash",
+      output: largeDiff,
+      isError: false,
+    }, { env: {} });
+
+    assert.equal(plan.kind, "attachment");
+    if (plan.kind === "attachment") {
+      assert.equal(plan.attachment.filename, "changes.diff");
+      assert.match(plan.attachment.preview, /```diff\n/);
+      assert.match(plan.attachment.preview, /Full output attached as `changes\.diff`/);
+    }
+  });
+
+  it("redacts credentials before planning Work Thread tool results", () => {
+    const fakeSecret = `ghp_${"Q".repeat(40)}`;
+    const plan = planWorkThreadToolResult({
+      toolName: "bash",
+      output: `token=${fakeSecret}`,
+      isError: false,
+    }, { env: {} });
+
+    assert.equal(plan.kind, "inline");
+    if (plan.kind === "inline") {
+      assert.doesNotMatch(plan.text, /ghp_Q+/);
+      assert.match(plan.text, /\[REDACTED:GHTOKEN\]/);
+    }
+  });
+
+  it("condenses long thinking blocks within the Work Thread character limit", () => {
+    const longThought = "Step by step reasoning about the architecture. ".repeat(60);
+    const formatted = formatWorkThreadThinking(longThought, { env: {} });
+
+    assert.ok(formatted);
+    assert.ok(formatted.startsWith("💭 **Thinking**\n> "));
+    assert.ok(formatted.length <= 1200);
+    assert.match(formatted, /condensed — \d+ chars total/);
+  });
+
+  it("routes tool results strictly into the turn Work Thread without posting to the main channel", async () => {
+    const threadMessages: Array<{ threadId: string; text: string }> = [];
+    const channelMessages: Array<{ channelId: string; text: string }> = [];
+    const mgr = createTurnWorkThreadManager({
+      startThreadFromMessage: async () => ({ threadId: "wt-res-1" }),
+      sendStarterAndStartThread: async () => ({ messageId: "st-1", threadId: "wt-res-1" }),
+      sendThreadMessage: async (threadId, text) => { threadMessages.push({ threadId, text }); },
+      sendChannelMessage: async (channelId, text) => { channelMessages.push({ channelId, text }); },
+      editChannelMessage: async () => true,
+    });
+
+    mgr.recordAnchor("s1", "ch-1", "prompt-1", "Run tests", 0);
+    await mgr.postToolLine("s1", "ch-1", "🔧 **bash** — `npm test`", 0);
+    await mgr.postToolResult("s1", "ch-1", { toolName: "bash", output: "PASS", isError: false }, 0);
+
+    assert.equal(channelMessages.length, 0);
+    assert.equal(threadMessages.length, 2);
+    assert.equal(threadMessages[1]?.threadId, "wt-res-1");
+    assert.match(threadMessages[1]?.text ?? "", /^✅ \*\*bash\*\*\n```\nPASS\n```$/);
+  });
+
+  it("uploads large tool outputs as attachments inside the turn Work Thread", async () => {
+    const attachments: Array<{ threadId: string; filename: string; bytes: number }> = [];
+    const channelMessages: string[] = [];
+    const mgr = createTurnWorkThreadManager({
+      startThreadFromMessage: async () => ({ threadId: "wt-att-1" }),
+      sendStarterAndStartThread: async () => ({ messageId: "st-1", threadId: "wt-att-1" }),
+      sendThreadMessage: async () => {},
+      sendThreadAttachment: async (threadId, plan) => {
+        attachments.push({ threadId, filename: plan.filename, bytes: plan.bytes });
+        return true;
+      },
+      sendChannelMessage: async (_ch, text) => { channelMessages.push(text); },
+      editChannelMessage: async () => true,
+    });
+
+    mgr.recordAnchor("s1", "ch-1", "prompt-1", "Inspect logs", 0);
+    await mgr.postToolResult("s1", "ch-1", { toolName: "bash", output: "x".repeat(3000), isError: false }, 0);
+
+    assert.equal(channelMessages.length, 0);
+    assert.equal(attachments.length, 1);
+    assert.equal(attachments[0]?.threadId, "wt-att-1");
+    assert.equal(attachments[0]?.filename, "output.txt");
+  });
+
+  it("falls back to a bounded excerpt inside the Work Thread when attachment upload fails", async () => {
+    const threadMessages: string[] = [];
+    const channelMessages: string[] = [];
+    const mgr = createTurnWorkThreadManager({
+      startThreadFromMessage: async () => ({ threadId: "wt-att-fail" }),
+      sendStarterAndStartThread: async () => ({ messageId: "st-1", threadId: "wt-att-fail" }),
+      sendThreadMessage: async (_threadId, text) => { threadMessages.push(text); },
+      sendThreadAttachment: async () => false,
+      sendChannelMessage: async (_ch, text) => { channelMessages.push(text); },
+      editChannelMessage: async () => true,
+    });
+
+    mgr.recordAnchor("s1", "ch-1", "prompt-1", "Inspect logs", 0);
+    await mgr.postToolResult("s1", "ch-1", { toolName: "bash", output: "y".repeat(3000), isError: false }, 0);
+
+    assert.equal(channelMessages.length, 0);
+    assert.equal(threadMessages.length, 1);
+    assert.ok((threadMessages[0]?.length ?? 0) <= 2000);
+    assert.match(threadMessages[0] ?? "", /attachment unavailable/);
+  });
+
+  it("never posts tool results to the main channel when Work Thread creation fails", async () => {
+    const channelMessages: string[] = [];
+    const mgr = createTurnWorkThreadManager({
+      startThreadFromMessage: async () => { throw new Error("Missing Permissions"); },
+      sendStarterAndStartThread: async () => { throw new Error("Missing Permissions"); },
+      sendThreadMessage: async () => {},
+      sendChannelMessage: async (_ch, text) => { channelMessages.push(text); },
+      editChannelMessage: async () => true,
+    });
+
+    mgr.recordAnchor("s1", "ch-1", "prompt-1", "Run check", 0);
+    await mgr.postToolLine("s1", "ch-1", "🔧 **bash** — `npm test`", 0);
+    await mgr.postToolResult("s1", "ch-1", { toolName: "bash", output: "verbose output", isError: false }, 0);
+
+    assert.deepEqual(channelMessages, ["🔧 **bash** — `npm test`"]);
+  });
+
+  it("never posts thinking blocks to the main channel when Work Thread creation fails", async () => {
+    const channelMessages: string[] = [];
+    const mgr = createTurnWorkThreadManager({
+      startThreadFromMessage: async () => { throw new Error("Missing Permissions"); },
+      sendStarterAndStartThread: async () => { throw new Error("Missing Permissions"); },
+      sendThreadMessage: async () => {},
+      sendChannelMessage: async (_ch, text) => { channelMessages.push(text); },
+      editChannelMessage: async () => true,
+    });
+
+    mgr.recordAnchor("s1", "ch-1", "prompt-1", "Explain bug", 0);
+    await mgr.postThinking("s1", "ch-1", "Internal chain of thought", 0);
+
+    assert.equal(channelMessages.length, 0);
+  });
+
+  it("routes thinking blocks strictly into the turn Work Thread", async () => {
+    const threadMessages: Array<{ threadId: string; text: string }> = [];
+    const channelMessages: string[] = [];
+    const mgr = createTurnWorkThreadManager({
+      startThreadFromMessage: async () => ({ threadId: "wt-think-1" }),
+      sendStarterAndStartThread: async () => ({ messageId: "st-1", threadId: "wt-think-1" }),
+      sendThreadMessage: async (threadId, text) => { threadMessages.push({ threadId, text }); },
+      sendChannelMessage: async (_ch, text) => { channelMessages.push(text); },
+      editChannelMessage: async () => true,
+    });
+
+    mgr.recordAnchor("s1", "ch-1", "prompt-1", "Explain bug", 0);
+    await mgr.postThinking("s1", "ch-1", "Checking the reducer logic first.", 0);
+
+    assert.equal(channelMessages.length, 0);
+    assert.equal(threadMessages.length, 1);
+    assert.equal(threadMessages[0]?.threadId, "wt-think-1");
+    assert.match(threadMessages[0]?.text ?? "", /^💭 \*\*Thinking\*\*\n> Checking the reducer logic first\.$/);
+  });
+
+  it("waits for in-flight tool result attachments before finishTurn edits starter or archives", async () => {
+    const events: string[] = [];
+    let releaseUpload!: () => void;
+    const uploadGate = new Promise<void>((r) => { releaseUpload = r; });
+
+    const mgr = createTurnWorkThreadManager({
+      startThreadFromMessage: async () => ({ threadId: "wt-wait-1" }),
+      sendStarterAndStartThread: async () => {
+        events.push("start");
+        return { messageId: "starter-wait", threadId: "wt-wait-1" };
+      },
+      sendThreadMessage: async () => { events.push("send-line"); },
+      sendThreadAttachment: async () => {
+        await uploadGate;
+        events.push("upload-result");
+        return true;
+      },
+      sendChannelMessage: async () => {},
+      editChannelMessage: async (_ch, _msg, text) => {
+        events.push(`edit:${text}`);
+        return true;
+      },
+      archiveThread: async (threadId, reason) => {
+        events.push(`archive:${threadId}:${reason}`);
+      },
+    });
+
+    await mgr.postToolLine("s1", "ch-1", "🔧 **bash** — `cat big.log`", 0);
+    const resultP = mgr.postToolResult("s1", "ch-1", { toolName: "bash", output: "z".repeat(3000), isError: false }, 0);
+    await new Promise((r) => setImmediate(r));
+    const finishP = mgr.finishTurn("s1", 0);
+    await new Promise((r) => setImmediate(r));
+
+    assert.deepEqual(events, ["start", "send-line"], "must not edit or archive while attachment upload is in flight");
+    releaseUpload();
+    await Promise.all([resultP, finishP]);
+
+    assert.deepEqual(events, [
+      "start",
+      "send-line",
+      "upload-result",
+      "edit:⚙️ Done (1 tool call)",
+      "archive:wt-wait-1:pi turn completed",
+    ]);
+  });
+
+  it("waits for in-flight thinking posts before clearSession archives the Work Thread", async () => {
+    const events: string[] = [];
+    let releaseThinking!: () => void;
+    const thinkingGate = new Promise<void>((r) => { releaseThinking = r; });
+
+    const mgr = createTurnWorkThreadManager({
+      startThreadFromMessage: async () => {
+        events.push("start");
+        return { threadId: "wt-think-disc" };
+      },
+      sendStarterAndStartThread: async () => ({ messageId: "st-x", threadId: "wt-think-disc" }),
+      sendThreadMessage: async () => {
+        await thinkingGate;
+        events.push("send-thinking");
+      },
+      sendChannelMessage: async () => {},
+      editChannelMessage: async () => true,
+      archiveThread: async (threadId, reason) => {
+        events.push(`archive:${threadId}:${reason}`);
+      },
+    });
+
+    mgr.recordAnchor("s1", "ch-1", "prompt-1", "Think", 0);
+    const thinkP = mgr.postThinking("s1", "ch-1", "Working through edge cases", 0);
+    await new Promise((r) => setImmediate(r));
+    mgr.clearSession("s1");
+    await new Promise((r) => setImmediate(r));
+
+    assert.deepEqual(events, ["start"], "must not archive while thinking send is in flight");
+    releaseThinking();
+    await thinkP;
+    await new Promise((r) => setTimeout(r, 10));
+
+    assert.deepEqual(events, [
+      "start",
+      "send-thinking",
+      "archive:wt-think-disc:pi session disconnected",
     ]);
   });
 });

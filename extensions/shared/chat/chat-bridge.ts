@@ -13,7 +13,7 @@
 import { createLogger } from "../logger.ts";
 import type { ChatAdapter, ChatCapabilities, ChatTarget } from "./chat-types.ts";
 import { chunkText } from "./chat-format.ts";
-import { initialRenderState, renderEvent, shouldSuppressEcho, streamingView, type RenderState } from "./chat-events.ts";
+import { initialRenderState, renderEvents, shouldSuppressEcho, streamingView, type RenderState } from "./chat-events.ts";
 import { isAnswerLike, isPromptExpired, literalAnswer, mapAnswer, renderPrompt, toBridgeResponse, type PendingPrompt, type PromptMethod } from "./chat-prompts.ts";
 
 const log = createLogger("chat-bridge");
@@ -318,98 +318,127 @@ export function createChatBridge(host: ChatBridgeHost): ChatBridge {
         const suppressEcho = matchedIndex >= 0;
         if (suppressEcho) pendingEchoes.splice(matchedIndex, 1);
 
-        const action = renderEvent(event, stream.render);
-        const activeTurnId = stream.turnId ?? 0;
+        const actions = renderEvents(event, stream.render);
+        for (const action of actions) {
+          const activeTurnId = stream.turnId ?? 0;
 
-        if (action.kind === "agent-start") {
-          stream.inTurn = true;
-          stream.turnEnded = false;
-          if (caps.supportsTyping) void adapter.setTyping?.(target, true);
-          continue;
-        }
-
-        if (action.kind === "append-text") {
-          stream.inTurn = true;
-          stream.turnEnded = false;
-          if (!caps.supportsEdit) continue; // no edit budget: the flush publishes once
-          const now = Date.now();
-          if (now - stream.lastStreamEdit < interval) continue;
-          stream.lastStreamEdit = now;
-          const text = stream.render.pendingText;
-          if (!stream.render.streamMessageId && !stream.streamSend) {
-            stream.streamSend = queued(target.channelId, () => adapter.sendText(target, streamingView(withLabel(labels.assistant, text), caps.maxMessageLength))).then((id) => {
-              stream.render.streamMessageId = id;
-              stream.render.streamedText = text;
-              stream.streamSend = null;
-              return id;
-            });
-          } else if (stream.render.streamMessageId && text !== stream.render.streamedText) {
-            const generation = stream.generation;
-            const messageId = stream.render.streamMessageId;
-            void queued(target.channelId, () => adapter.editText(target, messageId, withLabel(labels.assistant, text))).then(() => {
-              if (stream.generation !== generation) return; // reply already final
-              stream.render.streamedText = text;
-            });
-          }
-          continue;
-        }
-
-        if (action.kind === "flush-assistant") {
-          const text = action.text;
-          stream.generation += 1;
-          stream.publishing = true;
-          void (async () => {
-            try {
-              if (stream.streamSend) await stream.streamSend;
-              await publishFinal(text, stream, target);
-            } finally {
-              stream.publishing = false;
-            }
-          })();
-          continue;
-        }
-
-        if (action.kind === "tool") {
-          stream.inTurn = true;
-          stream.turnEnded = false;
-          if (adapter.sendToolLine) {
-            void queued(target.channelId, () => adapter.sendToolLine!(target, sessionId, action.text, activeTurnId));
-          } else {
-            void queued(target.channelId, () => adapter.sendText(target, action.text));
-          }
-          continue;
-        }
-
-        if (action.kind === "user") {
-          stream.inTurn = true;
-          stream.turnEnded = false;
-          if (suppressEcho) {
+          if (action.kind === "agent-start") {
+            stream.inTurn = true;
+            stream.turnEnded = false;
+            if (caps.supportsTyping) void adapter.setTyping?.(target, true);
             continue;
           }
-          void queued(target.channelId, async () => {
-            const sentId = await adapter.sendText(target, withLabel(labels.user, userText));
-            if (sentId) adapter.onUserMessageSent?.(target, sessionId, sentId, userText, activeTurnId);
-          });
-          continue;
-        }
 
-        if (action.kind === "agent-end") {
-          if (caps.supportsTyping) void adapter.setTyping?.(target, false);
-          if (!stream.turnEnded) {
-            const endedTurnId = activeTurnId;
-            stream.turnId = endedTurnId + 1;
-            stream.inTurn = false;
-            stream.turnEnded = true;
-            if (adapter.onTurnEnd) {
-              void queued(target.channelId, () => Promise.resolve(adapter.onTurnEnd!(target, sessionId, endedTurnId)));
+          if (action.kind === "append-text") {
+            stream.inTurn = true;
+            stream.turnEnded = false;
+            if (!caps.supportsEdit) continue; // no edit budget: the flush publishes once
+            const now = Date.now();
+            if (now - stream.lastStreamEdit < interval) continue;
+            stream.lastStreamEdit = now;
+            const text = stream.render.pendingText;
+            if (!stream.render.streamMessageId && !stream.streamSend) {
+              stream.streamSend = queued(target.channelId, () => adapter.sendText(target, streamingView(withLabel(labels.assistant, text), caps.maxMessageLength))).then((id) => {
+                stream.render.streamMessageId = id;
+                stream.render.streamedText = text;
+                stream.streamSend = null;
+                return id;
+              });
+            } else if (stream.render.streamMessageId && text !== stream.render.streamedText) {
+              const generation = stream.generation;
+              const messageId = stream.render.streamMessageId;
+              void queued(target.channelId, () => adapter.editText(target, messageId, withLabel(labels.assistant, text))).then(() => {
+                if (stream.generation !== generation) return; // reply already final
+                stream.render.streamedText = text;
+              });
             }
+            continue;
           }
-          // Clearing the id here raced the unawaited final publication, which then
-          // posted a duplicate message instead of editing the live one (Qodo
-          // c13a78c0). publishFinal clears it itself once it is done.
-          if (!stream.publishing) {
-            stream.render.streamMessageId = null;
-            stream.render.streamedText = "";
+
+          if (action.kind === "flush-assistant") {
+            const text = action.text;
+            stream.generation += 1;
+            stream.publishing = true;
+            void (async () => {
+              try {
+                if (stream.streamSend) await stream.streamSend;
+                await publishFinal(text, stream, target);
+              } finally {
+                stream.publishing = false;
+              }
+            })();
+            continue;
+          }
+
+          if (action.kind === "tool") {
+            stream.inTurn = true;
+            stream.turnEnded = false;
+            if (adapter.sendToolLine) {
+              void queued(target.channelId, () => adapter.sendToolLine!(target, sessionId, action.text, activeTurnId));
+            } else {
+              void queued(target.channelId, () => adapter.sendText(target, action.text));
+            }
+            continue;
+          }
+
+          if (action.kind === "tool-result") {
+            stream.inTurn = true;
+            stream.turnEnded = false;
+            // Strictly Work-Thread-only: never fall back to adapter.sendText (main channel).
+            if (adapter.sendToolResult) {
+              const toolResult = {
+                toolCallId: action.toolCallId,
+                toolName: action.toolName,
+                output: action.output,
+                isError: action.isError,
+              };
+              void queued(target.channelId, () => adapter.sendToolResult!(target, sessionId, toolResult, activeTurnId));
+            }
+            continue;
+          }
+
+          if (action.kind === "thinking") {
+            stream.inTurn = true;
+            stream.turnEnded = false;
+            // Strictly Work-Thread-only: never fall back to adapter.sendText (main channel).
+            if (adapter.sendThinking) {
+              const thinkingText = action.text;
+              void queued(target.channelId, () => adapter.sendThinking!(target, sessionId, thinkingText, activeTurnId));
+            }
+            continue;
+          }
+
+          if (action.kind === "user") {
+            stream.inTurn = true;
+            stream.turnEnded = false;
+            if (suppressEcho) {
+              continue;
+            }
+            void queued(target.channelId, async () => {
+              const sentId = await adapter.sendText(target, withLabel(labels.user, userText));
+              if (sentId) adapter.onUserMessageSent?.(target, sessionId, sentId, userText, activeTurnId);
+            });
+            continue;
+          }
+
+          if (action.kind === "agent-end") {
+            if (caps.supportsTyping) void adapter.setTyping?.(target, false);
+            if (!stream.turnEnded) {
+              const endedTurnId = activeTurnId;
+              stream.turnId = endedTurnId + 1;
+              stream.inTurn = false;
+              stream.turnEnded = true;
+              if (adapter.onTurnEnd) {
+                void queued(target.channelId, () => Promise.resolve(adapter.onTurnEnd!(target, sessionId, endedTurnId)));
+              }
+            }
+            // Clearing the id here raced the unawaited final publication, which then
+            // posted a duplicate message instead of editing the live one (Qodo
+            // c13a78c0). publishFinal clears it itself once it is done.
+            if (!stream.publishing) {
+              stream.render.streamMessageId = null;
+              stream.render.streamedText = "";
+            }
           }
         }
       }

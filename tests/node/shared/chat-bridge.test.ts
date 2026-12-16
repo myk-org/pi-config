@@ -783,4 +783,33 @@ describe("adapter publishFinalText hook", () => {
     assert.equal(mem.sent.length, 1);
     assert.equal(mem.sent[0]?.text, "**PI:** short reply");
   });
+
+  it("never falls back to adapter.sendText for tool_execution_end when sendToolResult is unset", async () => {
+    const { bridge, sent } = setup();
+    bridge.onPiEvent("s1", {
+      type: "tool_execution_end",
+      toolCallId: "tc-no-fallback",
+      toolName: "bash",
+      isError: false,
+      result: { content: [{ type: "text", text: "verbose stdout" }] },
+    });
+    await new Promise((resolve) => setTimeout(resolve, 15));
+
+    assert.equal(sent.length, 0);
+  });
+
+  it("never falls back to adapter.sendText for thinking_delta when sendThinking is unset", async () => {
+    const { bridge, sent } = setup();
+    bridge.onPiEvent("s1", {
+      type: "message_update",
+      assistantMessageEvent: { type: "thinking_delta", delta: "private thought" },
+    });
+    bridge.onPiEvent("s1", {
+      type: "message_update",
+      assistantMessageEvent: { type: "thinking_end" },
+    });
+    await new Promise((resolve) => setTimeout(resolve, 15));
+
+    assert.equal(sent.length, 0);
+  });
 });

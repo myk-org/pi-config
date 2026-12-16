@@ -116,7 +116,7 @@ import {
 } from "../shared/chat/chat-sessions.ts";
 import { extractToolCallId, streamingView, toolLine } from "../shared/chat/chat-events.ts";
 import { createChatBridge, initialChatRuntime, type ChatBridge, type ChatRuntimeState } from "../shared/chat/chat-bridge.ts";
-import type { ChatAdapter, ChatCapabilities, ChatTarget } from "../shared/chat/chat-types.ts";
+import type { ChatAdapter, ChatCapabilities, ChatTarget, ChatToolResult } from "../shared/chat/chat-types.ts";
 import { parseEnvFile, resolveDiscordConfig } from "./discord-config.ts";
 import { deliverOutboundAttachment, planOutboundResponse } from "./discord-outbound-files.ts";
 import {
@@ -898,7 +898,20 @@ export function setupDiscordBot(opts: {
     },
     sendThreadMessage: async (threadId, text) => {
       const sentId = await sendText(threadId, text, undefined, { suppressNotifications: true });
-      if (!sentId) throw new Error(`failed to send tool line to work thread ${threadId}`);
+      if (!sentId) throw new Error(`failed to send message to work thread ${threadId}`);
+    },
+    sendThreadAttachment: async (threadId, plan) => {
+      const channel: any = await discord.channels.fetch(threadId);
+      if (!channel || !channel.isTextBased?.()) return false;
+      if (String(channel.guildId ?? "") !== config.guildId) {
+        log.warn("blocked discord work-thread attachment outside configured guild", {
+          threadId,
+          guildId: channel.guildId ?? null,
+        });
+        return false;
+      }
+      const flags = MessageFlags?.SuppressNotifications;
+      return deliverOutboundAttachment(channel, plan, null, flags ? { flags } : undefined);
     },
     sendChannelMessage: async (channelId, text) => {
       await sendText(channelId, text);
@@ -1271,6 +1284,18 @@ export function setupDiscordBot(opts: {
         return;
       }
       await turnWorkThreads.postToolLine(sessionId, channelId, text, turnId);
+    },
+    async sendToolResult(target: ChatTarget, sessionId: string, result: ChatToolResult, turnId?: number): Promise<void> {
+      const channelId = target.threadId || target.channelId;
+      // Strictly Work-Thread-only: never dump tool outputs into non-session channels or /watch threads.
+      if (target.threadId || !guildChannels.sessionIdForChannel(channelId)) return;
+      await turnWorkThreads.postToolResult(sessionId, channelId, result, turnId);
+    },
+    async sendThinking(target: ChatTarget, sessionId: string, text: string, turnId?: number): Promise<void> {
+      const channelId = target.threadId || target.channelId;
+      // Strictly Work-Thread-only: never dump thinking blocks into non-session channels or /watch threads.
+      if (target.threadId || !guildChannels.sessionIdForChannel(channelId)) return;
+      await turnWorkThreads.postThinking(sessionId, channelId, text, turnId);
     },
     onUserMessageSent(target: ChatTarget, sessionId: string, messageId: string, text: string, turnId?: number): void {
       if (target.threadId || !guildChannels.sessionIdForChannel(target.channelId)) return;
