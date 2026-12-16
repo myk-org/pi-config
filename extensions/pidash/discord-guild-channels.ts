@@ -977,7 +977,7 @@ export function createGuildChannelManager(port: GuildChannelPort): GuildChannelM
   const migratedFromCategoryIds = new Set<string>();
   const backfilledChannels = new Set<string>();
   const backfillInFlight = new Set<string>();
-  const partialBackfillProgress = new Map<string, { headerSent: boolean; sentChunks: number }>();
+  const partialBackfillProgress = new Map<string, { headerSent: boolean; chunks: string[]; sentChunks: number }>();
   const renameHistory = new Map<string, number[]>();
   const inFlight = new Map<string, Promise<PersistedGuildChannel | null>>();
   const latestDescriptors = new Map<string, GuildSessionDescriptor>();
@@ -1255,7 +1255,12 @@ export function createGuildChannelManager(port: GuildChannelPort): GuildChannelM
         }
       }
 
-      const progress = priorProgress ?? { headerSent: false, sentChunks: 0 };
+      const recent = priorProgress ? [] : (port.getRecentSessionMessages?.(session.sessionId, 10) ?? []);
+      const progress = priorProgress ?? {
+        headerSent: false,
+        chunks: formatBackfillMessages(recent, 10),
+        sentChunks: 0,
+      };
       let allSucceeded = true;
       if (!progress.headerSent) {
         const header = formatSessionHeaderCard(session, projectName);
@@ -1269,11 +1274,9 @@ export function createGuildChannelManager(port: GuildChannelPort): GuildChannelM
         }
       }
 
-      const recent = port.getRecentSessionMessages?.(session.sessionId, 10) ?? [];
-      const chunks = formatBackfillMessages(recent, 10);
       if (allSucceeded) {
-        for (let i = progress.sentChunks; i < chunks.length; i++) {
-          const chunk = chunks[i]!;
+        for (let i = progress.sentChunks; i < progress.chunks.length; i++) {
+          const chunk = progress.chunks[i]!;
           try {
             const res = await port.sendSilentChannelMessage(channelId, chunk);
             if (res === false) {
@@ -1299,7 +1302,7 @@ export function createGuildChannelManager(port: GuildChannelPort): GuildChannelM
         channelId,
         sessionId: session.sessionId,
         turns: recent.length,
-        chunks: chunks.length,
+        chunks: progress.chunks.length,
         completed: allSucceeded,
       });
     } finally {
@@ -2710,6 +2713,12 @@ export function formatWorkThreadName(promptText?: string | null, now: Date = new
   const hh = String(now.getHours()).padStart(2, "0");
   const mm = String(now.getMinutes()).padStart(2, "0");
   return `Work · ${hh}:${mm}`;
+}
+
+/** Detect whether a Discord thread name matches a bot-created per-turn Work Thread (`Work: ...` or `Work · HH:MM`). */
+export function isWorkThreadName(name: unknown): boolean {
+  if (typeof name !== "string") return false;
+  return /^Work(?::\s|\s·\s)/.test(name);
 }
 
 /** Format the finalized starter message once a turn with tool calls completes. */

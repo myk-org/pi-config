@@ -58,6 +58,7 @@ import {
   deriveProjectName,
   extractMentionUserIds,
   formatAskUserMirrorBody,
+  isWorkThreadName,
   shouldSkipSubagentThread,
   type DiscordGuildStatusSnapshot,
   type GuildChannelManager,
@@ -596,15 +597,22 @@ export function setupDiscordBot(opts: {
     log,
   });
 
-  function isReadOnlyGuildWorkThread(channelId: string, channelObj?: any): boolean {
+  async function isReadOnlyGuildWorkThread(channelId: string, channelObj?: any): Promise<boolean> {
     if (!guildChannels || !channelId) return false;
+    // Never classify a user's interactive `/watch` thread as a read-only tool-activity Work Thread.
+    if (router.interactionThreadSession(channelId)) return false;
     if (turnWorkThreads.isWorkThread(channelId)) return true;
-    const ch = channelObj ?? discord.channels?.cache?.get?.(channelId);
+    // Fast skip for top-level guild session channels and `#ask-user`.
+    if (guildChannels.sessionIdForChannel(channelId) || guildChannels.isAskChannel(channelId)) return false;
+    if (guildChannels.isSubagentThread(channelId)) return false;
+    const ch = channelObj
+      ?? discord.channels?.cache?.get?.(channelId)
+      ?? (await discord.channels.fetch(channelId).catch(() => null));
     const isThread = Boolean(ch?.isThread?.());
     const parentId = ch?.parentId ? String(ch.parentId) : null;
     if (!isThread || !parentId) return false;
-    if (guildChannels.isSubagentThread(channelId)) return false;
-    return guildChannels.sessionIdForChannel(parentId) !== null;
+    if (guildChannels.sessionIdForChannel(parentId) === null) return false;
+    return isWorkThreadName(ch?.name);
   }
 
   if (config.guildId) {
@@ -1634,8 +1642,8 @@ export function setupDiscordBot(opts: {
       guildChannels &&
       config.guildId &&
       interaction.guildId === config.guildId &&
-      isReadOnlyGuildWorkThread(String(interaction.channelId ?? ""), interaction.channel) &&
-      (interaction.isChatInputCommand?.() || interaction.isMessageContextMenuCommand?.())
+      (interaction.isChatInputCommand?.() || interaction.isMessageContextMenuCommand?.()) &&
+      await isReadOnlyGuildWorkThread(String(interaction.channelId ?? ""), interaction.channel)
     ) {
       await acknowledge(interaction, "This tool-activity thread is read-only. Run commands in the session channel.");
       return;
@@ -1995,7 +2003,7 @@ export function setupDiscordBot(opts: {
       guildChannels &&
       config.guildId &&
       message.guildId === config.guildId &&
-      isReadOnlyGuildWorkThread(String(message.channelId ?? ""), message.channel)
+      await isReadOnlyGuildWorkThread(String(message.channelId ?? ""), message.channel)
     ) {
       await message.reply("This tool-activity thread is read-only. Send prompts in the session channel.").catch(() => {});
       return;

@@ -33,6 +33,7 @@ import {
   formatWorkThreadName,
   isAskChannelTopic,
   isPermissionOverwriteError,
+  isWorkThreadName,
   parseSessionTopic,
   planArchivePrune,
   planCategoryPositions,
@@ -628,6 +629,59 @@ describe("per-turn Work Thread routing", () => {
     assert.equal(delivered.length, 2);
     assert.match(delivered[1] ?? "", /turn one/);
     manager.dispose();
+  });
+
+  it("preserves snapshotted backfill chunks on retry when newer session turns arrive", async () => {
+    const channels: GuildChannelRecord[] = [
+      { id: "cat-pi", name: "pi-config", type: "category", parentId: null },
+      { id: "ch-snap", name: "pi-config", type: "text", parentId: "cat-pi", topic: encodeSessionTopic("s-snap", "/work/pi-config") },
+    ];
+    let currentTurns: SessionBackfillTurn[] = [
+      { role: "user", text: `first-turn-${"a".repeat(1200)}` },
+      { role: "assistant", text: `second-turn-${"b".repeat(1200)}` },
+    ];
+    let calls = 0;
+    const delivered: string[] = [];
+    const manager = createGuildChannelManager({
+      guildId: "g1",
+      cleanupMode: "delete",
+      allowedUsers: new Set(["u1"]),
+      allowAll: false,
+      getBotUserId: () => "bot1",
+      listGuildChannels: async () => channels.map((c) => ({ ...c })),
+      createCategory: async (name) => ({ id: `cat-${name}`, name, type: "category", parentId: null }),
+      createTextChannel: async ({ name, parentId, topic }) => ({ id: `ch-${name}`, name, type: "text", parentId, topic: topic ?? null }),
+      moveChannelToCategory: async () => {},
+      deleteChannel: async () => {},
+      hasChannelMessages: async () => delivered.length > 0,
+      getRecentSessionMessages: () => currentTurns,
+      sendSilentChannelMessage: async (_ch, text) => {
+        calls += 1;
+        // Header (1) + chunk 0 (2) succeed; chunk 1 (3) fails on attempt 1
+        if (calls === 3) return false;
+        delivered.push(text);
+        return true;
+      },
+      isSessionLive: () => true,
+    });
+
+    const desc = { sessionId: "s-snap", cwd: "/work/pi-config", projectRoot: "/work/pi-config" };
+    await manager.ensureSessionChannel(desc);
+    assert.equal(delivered.length, 2);
+
+    // Mutate live history window before retry — retry must still finish the snapshotted second chunk
+    currentTurns = [{ role: "user", text: "brand-new-turn-only" }];
+    await manager.ensureSessionChannel(desc);
+    assert.equal(delivered.length, 3);
+    assert.match(delivered[2] ?? "", /second-turn-/);
+    manager.dispose();
+  });
+
+  it("identifies Work Thread names without matching watch thread names", () => {
+    assert.equal(isWorkThreadName("Work: Fix discord tests"), true);
+    assert.equal(isWorkThreadName("Work · 09:05"), true);
+    assert.equal(isWorkThreadName("pi · alpha"), false);
+    assert.equal(isWorkThreadName("Workshop discussion"), false);
   });
 
   it("sweeps persisted archived mappings and an already-empty Pi Archive category on delete-mode startup", async () => {
