@@ -3855,13 +3855,14 @@ describe("Session Header Card edge cases from Qodo review (#1828)", () => {
     mgr.dispose();
   });
 
-  it("ensures an existing persisted headerMessageId is pinned once per daemon boot on reconcile (fail-soft)", async () => {
+  it("retries failed header card pins on later reuse and stops retrying once pinned", async () => {
     const channels: GuildChannelRecord[] = [
       { id: "cat-pi", name: "pi-config", type: "category", parentId: null },
       { id: "ch-existing", name: "pi-config", type: "text", parentId: "cat-pi", topic: encodeSessionTopic("s-pin", "/git/pi-config") },
     ];
     const pinCalls: Array<{ channelId: string; messageId: string }> = [];
     const warnings: string[] = [];
+    let attempt = 0;
 
     const mgr = createGuildChannelManager({
       guildId: "g-repin",
@@ -3879,7 +3880,10 @@ describe("Session Header Card edge cases from Qodo review (#1828)", () => {
       editHeaderCard: async () => "ok",
       pinChannelMessage: async (channelId, messageId) => {
         pinCalls.push({ channelId, messageId });
-        throw new Error("DiscordAPIError[50013]: Missing Permissions");
+        attempt += 1;
+        if (attempt === 1) throw new Error("DiscordAPIError[50013]: Missing Permissions");
+        if (attempt === 2) return false;
+        return true;
       },
       headerUpdateDebounceMs: 0,
       isSessionLive: () => true,
@@ -3899,11 +3903,15 @@ describe("Session Header Card edge cases from Qodo review (#1828)", () => {
     });
 
     const desc = { sessionId: "s-pin", cwd: "/git/pi-config", projectRoot: "/git/pi-config", working: false };
+    // Attempt 1 throws -> fail-soft + warning; Attempt 2 returns false -> still retriable
     await mgr.reconcileActiveSessions([desc]);
-    // Re-entering ensureSessionChannel in the same daemon boot must NOT re-attempt pinning
+    await mgr.ensureSessionChannel(desc);
+    // Attempt 3 succeeds -> cached in pinEnsuredHeaders; Attempt 4 skips REST call
+    await mgr.ensureSessionChannel(desc);
     await mgr.ensureSessionChannel(desc);
 
-    assert.deepEqual(pinCalls, [{ channelId: "ch-existing", messageId: "hdr-persisted-1" }]);
+    assert.equal(pinCalls.length, 3, "must retry after throw/false and stop once pin succeeds");
+    assert.deepEqual(pinCalls[0], { channelId: "ch-existing", messageId: "hdr-persisted-1" });
     assert.ok(
       warnings.some((w) => w.includes("Pin Messages")),
       "pin failure warning must mention Pin Messages permission",
@@ -4144,6 +4152,49 @@ describe("Session Header Card edge cases from Qodo review (#1828)", () => {
       warnings.some((w) => w.includes("Manage Threads")),
       "Work Thread archive failure must log a warning mentioning Manage Threads",
     );
+  });
+
+  it("waits for in-flight tool sends before editing starter and archiving on clearSession disconnect", async () => {
+    const events: string[] = [];
+    let releaseSend!: () => void;
+    const sendGate = new Promise<void>((r) => { releaseSend = r; });
+
+    const mgr = createTurnWorkThreadManager({
+      startThreadFromMessage: async () => ({ threadId: "wt-disc" }),
+      sendStarterAndStartThread: async () => {
+        events.push("start");
+        return { messageId: "starter-disc", threadId: "wt-disc" };
+      },
+      sendThreadMessage: async () => {
+        await sendGate;
+        events.push("send-tool");
+      },
+      sendChannelMessage: async () => {},
+      editChannelMessage: async (_ch, _msg, text) => {
+        events.push(`edit:${text}`);
+        return true;
+      },
+      archiveThread: async (threadId, reason) => {
+        events.push(`archive:${threadId}:${reason}`);
+      },
+    });
+
+    const toolP = mgr.postToolLine("s1", "ch-1", "🔧 **bash** — `echo hi`", 0);
+    await new Promise((r) => setImmediate(r));
+    mgr.clearSession("s1");
+    await new Promise((r) => setImmediate(r));
+    assert.deepEqual(events, ["start"], "must not edit or archive while tool send is still in flight");
+
+    releaseSend();
+    await toolP;
+    await new Promise((r) => setTimeout(r, 10));
+
+    assert.deepEqual(events, [
+      "start",
+      "send-tool",
+      "edit:⚙️ Done (1 tool call)",
+      "archive:wt-disc:pi session disconnected",
+    ]);
   });
 });
 

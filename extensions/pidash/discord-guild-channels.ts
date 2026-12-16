@@ -1169,6 +1169,7 @@ export function createGuildChannelManager(port: GuildChannelPort): GuildChannelM
   const lastHeaderFingerprint = new Map<string, string>();
   const pendingHeaderCard = new Map<string, { channelId: string; card: SessionHeaderCardPayload; fingerprint: string }>();
   const pinEnsuredHeaders = new Set<string>();
+  const pinInFlightHeaders = new Set<string>();
   const sessionGen = new Map<string, number>();
   const disconnectedWhileInFlight = new Set<string>();
   let guildOpQueue: Promise<unknown> = Promise.resolve();
@@ -1322,10 +1323,13 @@ export function createGuildChannelManager(port: GuildChannelPort): GuildChannelM
   async function ensureHeaderCardPinned(sessionId: string, channelId: string, messageId: string): Promise<void> {
     if (!port.pinChannelMessage) return;
     const pinKey = `${channelId}:${messageId}`;
-    if (pinEnsuredHeaders.has(pinKey)) return;
-    pinEnsuredHeaders.add(pinKey);
+    if (pinEnsuredHeaders.has(pinKey) || pinInFlightHeaders.has(pinKey)) return;
+    pinInFlightHeaders.add(pinKey);
     try {
-      await port.pinChannelMessage(channelId, messageId);
+      const pinned = await port.pinChannelMessage(channelId, messageId);
+      if (pinned !== false) {
+        pinEnsuredHeaders.add(pinKey);
+      }
     } catch (pinError) {
       log.warn("failed to pin session header card (missing Pin Messages?)", {
         channelId,
@@ -1333,6 +1337,8 @@ export function createGuildChannelManager(port: GuildChannelPort): GuildChannelM
         sessionId,
         error: String(pinError),
       });
+    } finally {
+      pinInFlightHeaders.delete(pinKey);
     }
   }
 
@@ -3638,17 +3644,21 @@ export function createTurnWorkThreadManager(port: TurnWorkThreadPort): TurnWorkT
       state.cancelled = true;
       turns.delete(key);
       const threadId = state.threadId;
+      const waitSends = state.pendingSends.size > 0
+        ? Promise.allSettled([...state.pendingSends])
+        : Promise.resolve();
+      const finishArchive = () => {
+        if (threadId) void archiveWorkThread(sessionId, threadId, "pi session disconnected");
+      };
       if (state.starterMessageId) {
         const starterId = state.starterMessageId;
         const starterCh = state.channelId;
-        const finalText = formatStarterFinal(state.toolCount);
-        void port.editChannelMessage(starterCh, starterId, finalText)
+        void waitSends
+          .then(() => port.editChannelMessage(starterCh, starterId, formatStarterFinal(state.toolCount)))
           .catch(() => {})
-          .finally(() => {
-            if (threadId) void archiveWorkThread(sessionId, threadId, "pi session disconnected");
-          });
+          .finally(finishArchive);
       } else if (threadId) {
-        void archiveWorkThread(sessionId, threadId, "pi session disconnected");
+        void waitSends.finally(finishArchive);
       }
     }
   }
