@@ -107,6 +107,31 @@ export interface PersistedGuildAskChannel {
   updatedAt: number;
 }
 
+export interface PersistedGuildPrChannel {
+  channelId: string;
+  channelName: string;
+  guildId: string;
+  updatedAt: number;
+}
+
+/** PR alert deduplication records remembered on disk across daemon restarts; older ones are dropped. */
+export const MAX_PR_ALERTS = 200;
+
+export type PersistedPrAlertStatus = "ready" | "merged" | "updated";
+
+export interface PersistedPrAlertRecord {
+  repo: string;
+  prNumber: number;
+  headSha: string;
+  channelId: string;
+  messageId: string;
+  title: string;
+  url: string;
+  status: PersistedPrAlertStatus;
+  alertedAt: number;
+  updatedAt: number;
+}
+
 export interface PersistedDiscordState {
   version: number;
   users: Record<string, DiscordUserState>;
@@ -116,6 +141,10 @@ export interface PersistedDiscordState {
   guildSubagents?: Record<string, PersistedGuildSubagent>;
   /** Dedicated #ask-user channel metadata across bot restarts (#1813). */
   guildAskChannel?: PersistedGuildAskChannel;
+  /** Dedicated #pr-ready channel metadata across bot restarts (#1827). */
+  guildPrChannel?: PersistedGuildPrChannel;
+  /** repo#prNumber -> posted #pr-ready alert metadata for restart-safe deduplication & in-place edits (#1827). */
+  prAlerts?: Record<string, PersistedPrAlertRecord>;
 }
 
 export function emptyState(): PersistedDiscordState {
@@ -240,6 +269,45 @@ function coerceGuildAskChannel(raw: unknown, now: number): PersistedGuildAskChan
   return { channelId, channelName, guildId, updatedAt };
 }
 
+function coerceGuildPrChannel(raw: unknown, now: number): PersistedGuildPrChannel | null {
+  if (!raw || typeof raw !== "object") return null;
+  const value = raw as Record<string, unknown>;
+  const channelId = typeof value.channelId === "string" ? value.channelId.trim() : "";
+  const guildId = typeof value.guildId === "string" ? value.guildId.trim() : "";
+  if (!channelId || !guildId) return null;
+  const channelName = typeof value.channelName === "string" && value.channelName.trim() ? value.channelName.trim() : "pr-ready";
+  const updatedAt = typeof value.updatedAt === "number" && Number.isFinite(value.updatedAt) && value.updatedAt > 0
+    ? value.updatedAt
+    : now;
+  return { channelId, channelName, guildId, updatedAt };
+}
+
+function coercePrAlertRecord(raw: unknown, now: number): PersistedPrAlertRecord | null {
+  if (!raw || typeof raw !== "object") return null;
+  const value = raw as Record<string, unknown>;
+  const repo = typeof value.repo === "string" ? value.repo.trim() : "";
+  const prNumber = typeof value.prNumber === "number" && Number.isInteger(value.prNumber) && value.prNumber > 0
+    ? value.prNumber
+    : 0;
+  const channelId = typeof value.channelId === "string" ? value.channelId.trim() : "";
+  const messageId = typeof value.messageId === "string" ? value.messageId.trim() : "";
+  if (!repo || !prNumber || !channelId || !messageId) return null;
+  const headSha = typeof value.headSha === "string" ? value.headSha.trim() : "";
+  const title = typeof value.title === "string" ? value.title.trim() : `PR #${prNumber}`;
+  const url = typeof value.url === "string" ? value.url.trim() : "";
+  const status: PersistedPrAlertStatus =
+    value.status === "ready" || value.status === "merged" || value.status === "updated"
+      ? value.status
+      : "ready";
+  const alertedAt = typeof value.alertedAt === "number" && Number.isFinite(value.alertedAt) && value.alertedAt > 0
+    ? value.alertedAt
+    : now;
+  const updatedAt = typeof value.updatedAt === "number" && Number.isFinite(value.updatedAt) && value.updatedAt > 0
+    ? value.updatedAt
+    : alertedAt;
+  return { repo, prNumber, headSha, channelId, messageId, title, url, status, alertedAt, updatedAt };
+}
+
 /**
  * Read any historical shape and return a current one.
  *
@@ -261,7 +329,9 @@ export function migrateState(raw: unknown, now: number = Date.now()): PersistedD
       userId === "users" ||
       userId === "guildChannels" ||
       userId === "guildSubagents" ||
-      userId === "guildAskChannel"
+      userId === "guildAskChannel" ||
+      userId === "guildPrChannel" ||
+      userId === "prAlerts"
     ) {
       continue;
     }
@@ -286,12 +356,23 @@ export function migrateState(raw: unknown, now: number = Date.now()): PersistedD
     }
   }
   const guildAskChannel = coerceGuildAskChannel(record.guildAskChannel, now);
+  const guildPrChannel = coerceGuildPrChannel(record.guildPrChannel, now);
+  const prAlerts: Record<string, PersistedPrAlertRecord> = {};
+  if (record.prAlerts && typeof record.prAlerts === "object") {
+    for (const [key, value] of Object.entries(record.prAlerts as Record<string, unknown>)) {
+      if (!key.trim()) continue;
+      const coerced = coercePrAlertRecord(value, now);
+      if (coerced) prAlerts[key] = coerced;
+    }
+  }
   const migrated: PersistedDiscordState = {
     version: STATE_VERSION,
     users,
     ...(Object.keys(guildChannels).length > 0 ? { guildChannels } : {}),
     ...(Object.keys(guildSubagents).length > 0 ? { guildSubagents } : {}),
     ...(guildAskChannel ? { guildAskChannel } : {}),
+    ...(guildPrChannel ? { guildPrChannel } : {}),
+    ...(Object.keys(prAlerts).length > 0 ? { prAlerts } : {}),
   };
   if (record.version !== STATE_VERSION) {
     log.info("migrated discord state", { from: record.version ?? 1, to: STATE_VERSION, users: Object.keys(users).length });
@@ -303,12 +384,13 @@ export function migrateState(raw: unknown, now: number = Date.now()): PersistedD
 export function pruneState(
   state: PersistedDiscordState,
   now: number = Date.now(),
-  options: { staleMs?: number; maxUsers?: number; maxGuildChannels?: number; maxGuildSubagents?: number } = {},
+  options: { staleMs?: number; maxUsers?: number; maxGuildChannels?: number; maxGuildSubagents?: number; maxPrAlerts?: number } = {},
 ): PersistedDiscordState {
   const staleMs = options.staleMs ?? STALE_USER_MS;
   const maxUsers = options.maxUsers ?? MAX_STATE_USERS;
   const maxGuildChannels = options.maxGuildChannels ?? MAX_GUILD_CHANNELS;
   const maxGuildSubagents = options.maxGuildSubagents ?? MAX_GUILD_SUBAGENTS;
+  const maxPrAlerts = options.maxPrAlerts ?? MAX_PR_ALERTS;
   const entries = Object.entries(state.users)
     .filter(([, user]) => now - (user.updatedAt || 0) <= staleMs)
     .sort((a, b) => (b[1].updatedAt || 0) - (a[1].updatedAt || 0))
@@ -328,12 +410,24 @@ export function pruneState(
   const askChannel = state.guildAskChannel && now - (state.guildAskChannel.updatedAt || 0) <= staleMs
     ? state.guildAskChannel
     : undefined;
+  const prChannel = state.guildPrChannel && now - (state.guildPrChannel.updatedAt || 0) <= staleMs
+    ? state.guildPrChannel
+    : undefined;
+  const prAlertEntries = Object.entries(state.prAlerts ?? {})
+    .filter(([, alert]) => alert.status === "ready" || now - (alert.updatedAt || 0) <= staleMs)
+    .sort((a, b) =>
+      Number(b[1].status === "ready") - Number(a[1].status === "ready") ||
+      (b[1].updatedAt || 0) - (a[1].updatedAt || 0),
+    )
+    .slice(0, maxPrAlerts);
   return {
     version: STATE_VERSION,
     users: pruned,
     ...(guildEntries.length > 0 ? { guildChannels: Object.fromEntries(guildEntries) } : {}),
     ...(subagentEntries.length > 0 ? { guildSubagents: Object.fromEntries(subagentEntries) } : {}),
     ...(askChannel ? { guildAskChannel: askChannel } : {}),
+    ...(prChannel ? { guildPrChannel: prChannel } : {}),
+    ...(prAlertEntries.length > 0 ? { prAlerts: Object.fromEntries(prAlertEntries) } : {}),
   };
 }
 

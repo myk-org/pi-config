@@ -1,6 +1,6 @@
 # Discord Bot
 
-The pidash daemon runs a built-in Discord bot in **dedicated server channel-per-session mode** (`DISCORD_GUILD_ID` required): every top-level Pi session gets its own private text channel grouped under collapsible per-project categories, tool calls live in lazy per-turn Work Threads, subagents stream in nested read-only Public Threads, and interactive prompts mirror to `#ask-user`. There is no separate Discord service — the bot runs inside the pidash daemon and stays off unless `DISCORD_BOT_TOKEN`, `DISCORD_GUILD_ID`, and `DISCORD_ALLOWED_USERS` (or `DISCORD_ALLOW_ALL=true`) are configured.
+The pidash daemon runs a built-in Discord bot in **dedicated server channel-per-session mode** (`DISCORD_GUILD_ID` required): every top-level Pi session gets its own private text channel grouped under collapsible per-project categories, tool calls live in lazy per-turn Work Threads, subagents stream in nested read-only Public Threads, interactive prompts mirror to `#ask-user`, and Status Page merge-ready PR alerts post to `#pr-ready`. There is no separate Discord service — the bot runs inside the pidash daemon and stays off unless `DISCORD_BOT_TOKEN`, `DISCORD_GUILD_ID`, and `DISCORD_ALLOWED_USERS` (or `DISCORD_ALLOW_ALL=true`) are configured.
 
 ## Prerequisites
 
@@ -44,6 +44,10 @@ The pidash daemon runs a built-in Discord bot in **dedicated server channel-per-
    - `Manage Roles` *(optional — only needed when sharing the server with other members so newly created channels can apply `@everyone` deny overwrites; without it, the bot logs a warning and creates channels without overwrites)*
 4. Open the generated URL in your browser and authorize the bot into your dedicated server.
 
+#### Updating permissions on an existing server (without re-inviting)
+
+If the bot is already in your server and you need to grant missing permissions without generating a new invite link: open **Server Settings → Roles**, select the bot's managed role, switch to the **Permissions** tab, enable `View Channels`, `Manage Channels`, `Manage Roles`, `Send Messages`, `Send Messages in Threads`, `Create Public Threads`, `Manage Threads`, `Embed Links`, `Attach Files`, `Read Message History`, `Manage Messages`, `Pin Messages`, and `Add Reactions`, then click **Save Changes**.
+
 ### 4. Configure credentials
 
 ```env
@@ -51,10 +55,12 @@ The pidash daemon runs a built-in Discord bot in **dedicated server channel-per-
 DISCORD_BOT_TOKEN=MTE...your.token.here...
 DISCORD_ALLOWED_USERS=123456789012345678
 DISCORD_GUILD_ID=987654321098765432
-# Optional overrides (auto-created as per-project categories, "Pi Archive", and "#ask-user" when unset)
+# Optional overrides (auto-created as per-project categories, "Pi Archive", "#ask-user", and "#pr-ready" when unset)
 # DISCORD_CATEGORY_ID=
 # DISCORD_ARCHIVE_CATEGORY_ID=
 # DISCORD_ASK_CHANNEL_ID=
+# DISCORD_PR_CHANNEL_ID=
+# DISCORD_PR_ALERTS=true
 # Lifecycle on disconnect: delete (default) | archive | keep
 DISCORD_CHANNEL_CLEANUP=delete
 ```
@@ -75,6 +81,8 @@ Both `~/.pi/discord.env` and `~/.pi/discord-state.json` are tightened to `0600` 
 | `DISCORD_CATEGORY_ID` | unset | Optional single-category override for all active session channels. When unset, the bot creates one collapsible category per project (matching PiDash). |
 | `DISCORD_ARCHIVE_CATEGORY_ID` | unset | Optional category ID for archived session channels (auto-creates/reuses `Pi Archive` when unset and cleanup is `archive`). |
 | `DISCORD_ASK_CHANNEL_ID` | unset | Optional channel ID override for the dedicated `#ask-user` interactive prompts channel (auto-creates/reuses `#ask-user` when unset). |
+| `DISCORD_PR_CHANNEL_ID` | unset | Optional channel ID override for the dedicated `#pr-ready` Status Page PR alert channel (auto-creates/reuses `#pr-ready` at position 1 below `#ask-user` when unset). |
+| `DISCORD_PR_ALERTS` | `true` | Enables automatic `#pr-ready` alerts from the local Status Page hub. Set to `0` or `false` to disable. |
 | `DISCORD_CHANNEL_CLEANUP` | `delete` | Disconnect lifecycle policy: `delete` (default when unset), `archive`, or `keep` (invalid values warn and fall back safely to `archive`). |
 | `PIDASH_DISCORD_ENV_FILE` | `~/.pi/discord.env` | Where the credentials are read from. |
 | `PIDASH_DISCORD_STATE_FILE` | `~/.pi/discord-state.json` | Where watches, threads, guild channel mappings, and remembered prompts are kept (`0600`). |
@@ -92,7 +100,8 @@ Credentials are read at startup only.
 By default (when `DISCORD_CATEGORY_ID` is unset), Discord mirrors PiDash's full 3-level hierarchy — collapsible project categories, top-level sessions and COMS peers as text channels, and live read-only async/sync subagents as nested Public Threads:
 
 ```text
-# ask-user                               ← dedicated mirrored interactive prompts & approvals (unmute this only!)
+# ask-user                               ← dedicated mirrored interactive prompts & approvals (position 0)
+# pr-ready                               ← dedicated Status Page merge-ready PR alerts (position 1)
 ▾ pi-config                              ← Level 1: collapsible project category
   # pi-config                            ← Level 2: main repo session (pinned first at position 0)
     ├─ git-expert · Push fixes           ← Level 3: read-only Public Thread (live subagent)
@@ -121,7 +130,8 @@ By default (when `DISCORD_CATEGORY_ID` is unset), Discord mirrors PiDash's full 
 - **Reconnect grace window & cleanup modes:** On session disconnect, a 15-second grace timer avoids channel flicker during `/reload`. When the timer expires, `delete` (default) removes the channel (and sweeps leftover non-live `pi-session:` channels in `Pi Archive` on startup, removing an emptied default `Pi Archive` category), `archive` moves the channel to `Pi Archive` (pruning oldest non-live archived Pi channels before hitting Discord's 50-channels-per-category limit), and `keep` leaves it in place. Reconnecting an archived session moves its channel back to its project category.
 - **Dedicated `#ask-user` channel (focused notifications & cold-start parity):** On startup, the bot automatically creates or reuses a private top-level `#ask-user` text channel (or uses `DISCORD_ASK_CHANNEL_ID`), identified by topic marker `pi-ask-user` and never archived or deleted on disconnect or `/cleanup`. Every interactive prompt (`ask_user` confirm/select/input, dangerous-command approvals, `outside_cwd_access` prompts) from any running top-level session is mirrored to **both** the session's own channel and `#ask-user` (prefixed with `<@userId>` mentions for valid snowflake IDs in `DISCORD_ALLOWED_USERS` plus `[<project> / #<channel>]` and a clickable `<#channelId>` jump link) — even on a cold start before you have opened any channel or run `/watch`. Only the `#ask-user` copy sends `@mention` (`allowedMentions: { parse: [], users }` on send only; never on the session-channel copy and never on settlement edits) so Discord fires mobile push notifications without double-pinging or expanding untrusted `@everyone`/`@here` text. Answering via buttons/dropdown/modal in either channel, cancelling, expiring, or answering in the TUI resolves the prompt once: the session channel's copy is edited in place with disabled controls (`✅ Answered`, `❌ Cancelled`, `⏱ Expired`, `✅ Answered in TUI`) to preserve full Q&A history, while the `#ask-user` mirror message(s) are automatically deleted (after any Discord interaction acknowledgement finishes cleanly when answered inside `#ask-user`) so Discord clears the red unread `@mention` badge across desktop and mobile and `#ask-user` stays a clean live inbox of pending prompts only. If deleting a `#ask-user` mirror fails (for example missing permissions or a transient Discord error), the bot falls back to editing it in place with disabled controls and `allowedMentions: { parse: [], users: [] }`. Plain text typed in `#ask-user` never hijacks a session.
   - **Recommended Discord notification setup:** Mute your project categories (or the whole server) so streaming output stays quiet, and set `#ask-user` notifications to **All Messages** so your phone only pings when an agent needs your decision or approval.
-- **On-demand cleanup & PiDash visibility:** Run `/cleanup` inside the configured server to delete archived Pi session channels immediately (`#ask-user` is always protected). PiDash exposes sanitized read-only Discord status (`mode: "guild"` when enabled, `"disabled"` otherwise), `#ask-user` metadata (`askChannelId`, `askChannelName`), channel mappings (`projectName`, `categoryId`, `channelId`, `channelName`, `headerMessageId`, `status`), and nested subagent threads (`mappedSubagents`) on loopback `GET /api/discord` (redacted for remote LAN callers) and in a collapsible **Discord** section (with Copy button) at the bottom of the PiDash sidebar.
+- **Dedicated `#pr-ready` channel (Status Page merge-ready alerts):** When `DISCORD_PR_ALERTS` is enabled (default `true`; set `0` or `false` to disable), the bot creates or reuses a private top-level `#pr-ready` text channel (or uses `DISCORD_PR_CHANNEL_ID`) pinned at `position: 1` right below `#ask-user` with topic marker `pi-pr-ready`, protected from `/cleanup`, archive sweeps, and session deletion identically to `#ask-user`. If the bot lacks `Manage Roles`, it logs a warning and degrades gracefully (inheriting your dedicated private server's visibility, matching `#ask-user`). The bot polls the local Status Page hub (`GET /repos.json` plus each repo's `status.json`, failing soft when Status Page is stopped) and posts a green Embed with `<@userId>` mobile push mentions (`allowedMentions: { parse: [], users }`), project/repo identity (with a clickable Status Page link when non-loopback), PR `#number` + title, clickable GitHub PR link, author, branch/HEAD + main sync status, Qodo/CodeRabbit review + open threads, CI checks, E2E summary/notes, Stage/Deploy status, linked issues/Jira, and Discord `<t:UNIX:R>` relative timestamp whenever a PR transitions into `merge_ready === true`. Alerts are deduplicated by `repo#prNumber@headSha` in `discord-state.json` so daemon restarts never spam duplicates. When an alerted PR is merged or drops out of ready (new commits, conflict, failing checks, or closed), the bot edits the posted message in place silently (`allowedMentions: { parse: [], users: [] }`, never re-pinging) to mark it **Merged** or **Updated / no longer ready**.
+- **On-demand cleanup & PiDash visibility:** Run `/cleanup` inside the configured server to delete archived Pi session channels immediately (`#ask-user` and `#pr-ready` are always protected). PiDash exposes sanitized read-only Discord status (`mode: "guild"` when enabled, `"disabled"` otherwise), `#ask-user` metadata (`askChannelId`, `askChannelName`), `#pr-ready` metadata (`prChannelId`, `prChannelName`, `prAlertsEnabled`), channel mappings (`projectName`, `categoryId`, `channelId`, `channelName`, `headerMessageId`, `status`), and nested subagent threads (`mappedSubagents`) on loopback `GET /api/discord` (channel/guild IDs redacted for remote LAN callers) and in a collapsible **Discord** section (with Copy button) at the bottom of the PiDash sidebar.
 
 ## Sending prompts & mobile shortcuts
 
