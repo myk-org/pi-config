@@ -415,8 +415,12 @@ function sanitizeDiscordSnapshot(raw: DiscordGuildStatusSnapshot): DiscordGuildS
               : "active",
         }))
     : [];
+  const enabled = Boolean(raw.enabled);
+  const commands = Array.isArray(raw.commands)
+    ? raw.commands.filter((cmd): cmd is string => typeof cmd === "string" && cmd.trim().length > 0).map((cmd) => cmd.trim())
+    : [];
   return {
-    enabled: Boolean(raw.enabled),
+    enabled,
     mode,
     guildId: typeof raw.guildId === "string" && raw.guildId.trim() ? raw.guildId.trim() : null,
     activeCategoryId:
@@ -433,6 +437,7 @@ function sanitizeDiscordSnapshot(raw: DiscordGuildStatusSnapshot): DiscordGuildS
       typeof raw.prChannelName === "string" && raw.prChannelName.trim() ? raw.prChannelName.trim() : null,
     prAlertsEnabled: raw.prAlertsEnabled === true,
     cleanupMode,
+    commands,
     mappedSessions,
     mappedSubagents,
   };
@@ -461,6 +466,7 @@ export function collectDiscord(
       prChannelName: null,
       prAlertsEnabled: snapshot.prAlertsEnabled,
       cleanupMode: snapshot.cleanupMode,
+      commands: [],
       mappedSessions: [],
       mappedSubagents: [],
     };
@@ -498,6 +504,7 @@ export function collectDiscord(
       prChannelName: null,
       prAlertsEnabled: false,
       cleanupMode: "delete",
+      commands: [],
       mappedSessions: [],
       mappedSubagents: [],
     };
@@ -538,6 +545,7 @@ export function collectDiscord(
     prChannelName: config.prAlertsEnabled ? (persistedPr?.channelName ?? null) : null,
     prAlertsEnabled: config.prAlertsEnabled,
     cleanupMode: config.channelCleanup,
+    commands: [],
     mappedSessions,
     mappedSubagents: [],
   });

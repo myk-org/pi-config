@@ -124,6 +124,7 @@ export interface DiscordGuildStatusSnapshot {
   prChannelName: string | null;
   prAlertsEnabled: boolean;
   cleanupMode: DiscordChannelCleanup;
+  commands?: string[];
   mappedSessions: DiscordMappedSessionView[];
   mappedSubagents: DiscordMappedSubagentView[];
 }
