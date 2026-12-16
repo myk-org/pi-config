@@ -76,7 +76,7 @@ Single extension that provides:
 | **Slash commands** | `/pr-review`, `/issue-review`, `/release`, `/review-local`, `/review-status`, `/forget-approvals`, `/query-db`, `/async`, `/cron`, `/tasks`, `/worktree`, `/adopt-skill`, `/status`, `/qa`, `/undo`, `/redo`, `/remember`, `/coms`, `/pi-config-settings` |
 | **GitHub autocomplete** | Type `#` in the editor to get issue/PR suggestions from the current repo — lazy-loaded, 5min cache |
 | **Command arg completions** | Tab-complete arguments for slash commands — branches for `/review-local`, PR numbers for `/pr-review`, and more |
-| **Discord bot** | Control pi sessions from a dedicated Discord server (`DISCORD_GUILD_ID` required) with automatic private per-session channels, `#ask-user` prompt mirroring, lazy Work Threads, nested subagent threads, `/cleanup`, PiDash `/api/discord`, and collapsible UI status |
+| **Discord bot** | Control pi sessions from a dedicated Discord server (`DISCORD_GUILD_ID` required) with automatic private per-session channels, live pinned Session Header Card embeds (`Abort`/`Tasks`/`Diff`), `⏳`→`✅`/`❌` status reactions & `🛑` abort, color-coded embeds with `<t:UNIX:R>` timestamps, `#ask-user` prompt mirroring, lazy Work Threads, nested subagent threads, `/cleanup`, PiDash `/api/discord`, and collapsible UI status |
 
 ### Agents (32)
 

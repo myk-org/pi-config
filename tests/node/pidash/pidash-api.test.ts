@@ -1074,4 +1074,49 @@ describe("pidash loopback /api/* surface", () => {
     assert.equal(live.mappedSubagents.length, 1);
     assert.equal(live.mappedSubagents[0]?.threadId, "th-live");
   });
+
+  it("exposes persisted and live headerMessageId on /api/discord and redacts for remote callers (#1828)", async () => {
+    const homeDir = path.join(tmpRoot, "discord-header-home");
+    const piDir = path.join(homeDir, ".pi");
+    fs.mkdirSync(piDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(piDir, "discord.env"),
+      ["DISCORD_BOT_TOKEN=tok-h", "DISCORD_ALLOWED_USERS=111111111111111111", "DISCORD_GUILD_ID=999999999999999999"].join("\n"),
+      "utf8",
+    );
+    fs.writeFileSync(
+      path.join(piDir, "discord-state.json"),
+      JSON.stringify({
+        version: 2,
+        users: {},
+        guildChannels: {
+          "20:/repo/pi-config": {
+            channelId: "ch-20",
+            channelName: "pi-config",
+            projectName: "pi-config",
+            categoryId: "cat-20",
+            headerMessageId: "msg-header-20",
+            guildId: "999999999999999999",
+            status: "active",
+            updatedAt: 1_750_000_000_000,
+          },
+        },
+      }),
+      "utf8",
+    );
+
+    const localRouter = createPidashApiRouter(
+      makeBaseDeps(tmpRoot, { homeDir, env: { HOME: homeDir }, getBind: () => "0.0.0.0" }),
+    );
+    const localData = (await invokeRouter(localRouter, { urlPath: "/api/discord" })).response.json();
+    assert.equal(localData.mappedSessions[0]?.headerMessageId, "msg-header-20");
+
+    const remoteRes = await invokeRouter(localRouter, {
+      urlPath: "/api/discord",
+      remoteAddress: "192.168.1.44",
+      host: "192.168.1.10:19190",
+    });
+    assert.equal(remoteRes.response.statusCode, 200);
+    assert.deepEqual(remoteRes.response.json().mappedSessions, []);
+  });
 });

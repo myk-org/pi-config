@@ -233,6 +233,11 @@ function handlePiMessage(ws: any, parsed: any, getPiClient: () => any, setPiClie
         type: "session_connected",
         session: piClient.session,
       });
+    } else if (piClient.session.active && piClient.session.subagentChild !== true) {
+      emitPiEventHooks(piClient.session.sessionId, {
+        type: "session_updated",
+        session: piClient.session,
+      });
     }
     return;
   }
@@ -287,6 +292,12 @@ function handlePiMessage(ws: any, parsed: any, getPiClient: () => any, setPiClie
         ...(piClient.session.sessionUsageTotals === undefined ? { sessionUsageTotals: null } : {}),
       }),
     );
+    if (piClient.session.active && piClient.session.subagentChild !== true) {
+      emitPiEventHooks(piClient.session.sessionId, {
+        type: "session_updated",
+        session: piClient.session,
+      });
+    }
     log(`session switched: ${piClient.session.sessionId}, cwd: ${parsed.cwd}`);
     return;
   }

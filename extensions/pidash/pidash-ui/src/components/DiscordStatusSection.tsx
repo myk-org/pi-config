@@ -12,6 +12,7 @@ export interface DiscordMappedSession {
   channelName: string;
   projectName?: string | null;
   categoryId?: string | null;
+  headerMessageId?: string | null;
   status: "active" | "archived" | "kept";
 }
 
@@ -240,6 +241,11 @@ export function DiscordStatusSection() {
                         <div className="font-mono text-[9px] text-muted-foreground">
                           channel: {entry.channelId}
                         </div>
+                        {entry.headerMessageId && (
+                          <div className="font-mono text-[9px] text-muted-foreground">
+                            header card: {entry.headerMessageId}
+                          </div>
+                        )}
                         <div className="font-mono text-[9px] text-muted-foreground">
                           session: {entry.sessionId}
                         </div>

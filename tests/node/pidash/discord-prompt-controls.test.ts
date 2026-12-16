@@ -14,7 +14,12 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 
-import { buildPromptControls, type PromptControlInput } from "../../../extensions/pidash/discord-prompt-controls.ts";
+import {
+  buildPromptControls,
+  buildSessionHeaderControls,
+  headerButtonSessionTag,
+  type PromptControlInput,
+} from "../../../extensions/pidash/discord-prompt-controls.ts";
 import { getPiLogPath, setGlobalSessionId, setLogLevelPin } from "../../../extensions/shared/file-logger.ts";
 
 const { ActionRowBuilder, ButtonBuilder, ButtonStyle, StringSelectMenuBuilder } =
@@ -94,6 +99,36 @@ describe("buildPromptControls", () => {
     assert.deepStrictEqual(all[0].components.map((c: any) => c.type), [SELECT]);
     assert.equal(all[0].components[0].options.length, 25);
     assert.equal(all[1].components[0].custom_id, "answer-modal:p5");
+  });
+});
+
+describe("buildSessionHeaderControls (#1828)", () => {
+  it("disables Abort while idle and keeps Tasks and Diff enabled", () => {
+    const sid = `1:/home/user/.pi/sandboxes/pi-peer-${"very-long-sandbox-name-".repeat(4)}/workspace`;
+    const tag = headerButtonSessionTag(sid);
+    const [row] = buildSessionHeaderControls({ sessionId: sid, working: false }, builders).map((r: any) => r.toJSON());
+    assert.equal(row.components.length, 3);
+    assert.deepStrictEqual(
+      row.components.map((c: any) => [c.custom_id, c.label, Boolean(c.disabled)]),
+      [
+        [`header-abort:${tag}`, "⏹ Abort", true],
+        [`header-tasks:${tag}`, "📋 Tasks", false],
+        [`header-diff:${tag}`, "🔀 Diff", false],
+      ],
+    );
+    for (const c of row.components) {
+      assert.ok(String(c.custom_id).length <= 100, "customId must stay under Discord's 100-char limit");
+    }
+  });
+
+  it("enables Abort while working and disables all buttons when ended", () => {
+    const [workingRow] = buildSessionHeaderControls({ sessionId: "s1", working: true }, builders).map((r: any) => r.toJSON());
+    assert.equal(Boolean(workingRow.components[0].disabled), false);
+    assert.equal(Boolean(workingRow.components[1].disabled), false);
+    assert.equal(Boolean(workingRow.components[2].disabled), false);
+
+    const [endedRow] = buildSessionHeaderControls({ sessionId: "s1", working: true, ended: true }, builders).map((r: any) => r.toJSON());
+    assert.deepStrictEqual(endedRow.components.map((c: any) => Boolean(c.disabled)), [true, true, true]);
   });
 });
 

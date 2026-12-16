@@ -22,7 +22,20 @@ import {
   resolveReachableUrl,
 } from "../shared/lan-host.ts";
 import { getSetting } from "../orchestrator/project-settings.ts";
-import { chunkDiscordText, NO_MENTIONS, truncateLine, DISCORD_TEXT_LIMIT } from "./discord-format.ts";
+import {
+  buildDiffEmbed,
+  buildErrorEmbed,
+  buildPromptEmbed,
+  buildTasksEmbed,
+  chunkDiscordText,
+  computeContextPercent,
+  DISCORD_PROMPT_EMBED_MAX_BODY,
+  DISCORD_TEXT_LIMIT,
+  formatDiscordTimestamp,
+  NO_MENTIONS,
+  truncateLine,
+  type DiscordEmbedPayload,
+} from "./discord-format.ts";
 import {
   classifyAttachment,
   describeSkippedAttachment,
@@ -34,7 +47,11 @@ import {
   MAX_INLINE_TEXT_BYTES,
 } from "../shared/chat/chat-attachments.ts";
 import type { PendingPrompt } from "../shared/chat/chat-prompts.ts";
-import { buildPromptControls } from "./discord-prompt-controls.ts";
+import {
+  buildPromptControls,
+  buildSessionHeaderControls,
+  headerButtonSessionTag,
+} from "./discord-prompt-controls.ts";
 import {
   entriesFromModels,
   orderPickerEntries,
@@ -59,15 +76,18 @@ import {
 import {
   createGuildChannelManager,
   createMirroredPromptTracker,
+  createTurnReactionTracker,
   createTurnWorkThreadManager,
   deriveProjectName,
   extractMentionUserIds,
   formatAskUserMirrorBody,
   isWorkThreadName,
+  REACTION_ABORT,
   shouldSkipSubagentThread,
   type DiscordGuildStatusSnapshot,
   type GuildChannelManager,
   type GuildChannelRecord,
+  type SessionHeaderCardPayload,
 } from "./discord-guild-channels.ts";
 import {
   buildSessionPage,
@@ -244,8 +264,67 @@ export function setupDiscordBot(opts: {
   const guildRuntimeState: ChatRuntimeState = initialChatRuntime(null, null);
   const guildLastPrompts = new Map<string, LastPromptEntry>();
   const guildTypingTimers = new Map<string, { interval: ReturnType<typeof setInterval>; safety: ReturnType<typeof setTimeout> }>();
+  const sessionOpenTasks = new Map<string, number>();
+  const sessionLastErrorEmbed = new Map<string, { text: string; at: number }>();
   let guildReady = false;
   let guildChannels!: GuildChannelManager;
+
+  function countOpenTasks(tasks: unknown): number | null {
+    if (!Array.isArray(tasks)) return null;
+    let count = 0;
+    for (const item of tasks) {
+      const status = (item as any)?.status;
+      if (status === "pending" || status === "in_progress") count += 1;
+    }
+    return count;
+  }
+
+  function extractErrorText(event: any): string | null {
+    if (event?.type === "error") {
+      const msg = typeof event?.error === "string"
+        ? event.error
+        : typeof event?.message === "string"
+          ? event.message
+          : typeof event?.error?.message === "string"
+            ? event.error.message
+            : "";
+      return msg.trim() || "Session reported an error.";
+    }
+    if (event?.type === "message_end" && event?.message?.role === "assistant") {
+      const stopReason = String(event.message.stopReason ?? "").toLowerCase();
+      const errMsg = typeof event.message.errorMessage === "string" ? event.message.errorMessage.trim() : "";
+      if (stopReason === "error" || errMsg) {
+        return errMsg || "Assistant turn ended with an error.";
+      }
+    }
+    return null;
+  }
+
+  function postSessionErrorEmbed(sessionId: string, errorText: string): void {
+    const channelId = guildChannels.channelIdForSession(sessionId);
+    if (!channelId) return;
+    const nowMs = Date.now();
+    const prev = sessionLastErrorEmbed.get(sessionId);
+    if (prev && prev.text === errorText && nowMs - prev.at < 5_000) return;
+    sessionLastErrorEmbed.set(sessionId, { text: errorText, at: nowMs });
+    const embed = buildErrorEmbed({
+      title: "Session Error",
+      message: errorText,
+      source: router.sessionName(sessionId),
+      timestamp: nowMs,
+    });
+    void sendEmbed(channelId, embed);
+  }
+
+  function scheduleHeaderRefresh(sessionId: string, overrides?: { working?: boolean; ended?: boolean }): void {
+    if (!guildReady) return;
+    const client = piClients.get(sessionId);
+    const session = client?.session;
+    if (!session || session.subagentChild === true) return;
+    const descriptor = toGuildSessionDescriptor(sessionId, session);
+    if (typeof overrides?.working === "boolean") descriptor.working = overrides.working;
+    void guildChannels.updateSessionHeaderCard(descriptor, { ended: overrides?.ended === true });
+  }
 
   function recordGuildLastPrompt(sessionId: string, entry: LastPromptEntry): void {
     guildLastPrompts.delete(sessionId);
@@ -292,7 +371,12 @@ export function setupDiscordBot(opts: {
     model?: string | null;
     working?: boolean;
     subagentChild?: boolean;
+    contextPercent?: number | null;
+    openTasks?: number | null;
+    startedAt?: number | string | null;
   } {
+    const client = piClients.get(sessionId);
+    const contextPercent = computeContextPercent(client?.viewState?.tokens, session?.contextWindow);
     return {
       sessionId,
       name: session?.name ?? null,
@@ -307,6 +391,9 @@ export function setupDiscordBot(opts: {
       model: session?.model ?? null,
       working: session?.working === true,
       subagentChild: session?.subagentChild === true,
+      contextPercent,
+      openTasks: sessionOpenTasks.has(sessionId) ? sessionOpenTasks.get(sessionId)! : null,
+      startedAt: session?.startedAt ?? null,
     };
   }
 
@@ -370,20 +457,89 @@ export function setupDiscordBot(opts: {
     }
   }
 
-  async function editPromptMessage(channelId: string, messageId: string, content: string): Promise<void> {
+  async function sendEmbed(
+    channelId: string,
+    embed: DiscordEmbedPayload,
+    opts: {
+      content?: string;
+      components?: any[];
+      suppressNotifications?: boolean;
+      mentionUsers?: ReadonlyArray<string>;
+    } = {},
+  ): Promise<string | null> {
+    try {
+      const channel = await discord.channels.fetch(channelId);
+      if (!channel || !channel.isTextBased()) return null;
+      if (String(channel.guildId ?? "") !== config.guildId) {
+        log.warn("blocked discord embed send outside configured guild", { channelId, guildId: channel.guildId ?? null });
+        return null;
+      }
+      const mentionUsers = extractMentionUserIds(opts.mentionUsers ?? []);
+      const allowedMentions = mentionUsers.length > 0
+        ? { allowedMentions: { parse: [], users: mentionUsers } }
+        : NO_MENTIONS;
+      const payload: any = {
+        embeds: [embed],
+        ...allowedMentions,
+      };
+      if (opts.content) payload.content = opts.content;
+      if (opts.components?.length) payload.components = opts.components;
+      if (opts.suppressNotifications) payload.flags = MessageFlags.SuppressNotifications;
+      const sent = await (channel as any).send(payload);
+      return sent?.id ? String(sent.id) : null;
+    } catch (error) {
+      log.warn("discord embed send failed", { channelId, error: String(error) });
+      return null;
+    }
+  }
+
+  async function editPromptMessage(
+    channelId: string,
+    messageId: string,
+    content: string,
+    updatedEmbed?: DiscordEmbedPayload,
+  ): Promise<void> {
     try {
       const channel = await discord.channels.fetch(channelId);
       if (!channel || !channel.isTextBased()) return;
+      if (String(channel.guildId ?? "") !== config.guildId) return;
       const message = await (channel as any).messages.fetch(messageId);
-      await message.edit({
+      const patch: any = {
         content,
         components: [],
         allowedMentions: { parse: [], users: [] },
-      });
+      };
+      if (updatedEmbed) patch.embeds = [updatedEmbed];
+      await message.edit(patch);
     } catch (error) {
       log.debug("discord prompt message disable failed", { channelId, messageId, error: String(error) });
     }
   }
+
+  const turnReactions = createTurnReactionTracker({
+    addReaction: async (channelId, messageId, emoji) => {
+      const channel: any = await discord.channels.fetch(channelId);
+      if (!channel || !channel.isTextBased?.()) return false;
+      if (String(channel.guildId ?? "") !== config.guildId) return false;
+      const message = await channel.messages?.fetch?.(messageId);
+      if (!message?.react) return false;
+      await message.react(emoji);
+      return true;
+    },
+    removeOwnReaction: async (channelId, messageId, emoji) => {
+      const channel: any = await discord.channels.fetch(channelId);
+      if (!channel || !channel.isTextBased?.()) return false;
+      if (String(channel.guildId ?? "") !== config.guildId) return false;
+      const message = await channel.messages?.fetch?.(messageId);
+      const botId = discord.user?.id;
+      if (!message || !botId) return false;
+      const reaction = message.reactions?.cache?.get?.(emoji) ?? message.reactions?.resolve?.(emoji);
+      if (!reaction?.users?.remove) return false;
+      await reaction.users.remove(botId);
+      return true;
+    },
+    log,
+  });
 
   const mirroredPrompts = createMirroredPromptTracker({
     disableMessage: editPromptMessage,
@@ -764,6 +920,56 @@ export function setupDiscordBot(opts: {
         const sentId = await sendText(channelId, text, [], { suppressNotifications: true });
         return Boolean(sentId);
       },
+      sendHeaderCard: async (channelId, card: SessionHeaderCardPayload) => {
+        const components = buildSessionHeaderControls(
+          { sessionId: card.sessionId, working: card.working, ended: card.ended },
+          { ActionRowBuilder, ButtonBuilder, ButtonStyle },
+        );
+        return sendEmbed(channelId, card.embed, { components, suppressNotifications: true });
+      },
+      editHeaderCard: async (channelId, messageId, card: SessionHeaderCardPayload) => {
+        try {
+          const channel: any = await discord.channels.fetch(channelId);
+          if (!channel || !channel.isTextBased?.()) return "error";
+          if (String(channel.guildId ?? "") !== config.guildId) return "error";
+          const message = await channel.messages?.fetch?.(messageId);
+          if (!message?.edit) return "not_found";
+          const components = buildSessionHeaderControls(
+            { sessionId: card.sessionId, working: card.working, ended: card.ended },
+            { ActionRowBuilder, ButtonBuilder, ButtonStyle },
+          );
+          await message.edit({
+            embeds: [card.embed],
+            components,
+            ...NO_MENTIONS,
+          });
+          return "ok";
+        } catch (error: any) {
+          if (error?.code === 10008 || error?.status === 404 || /unknown message/i.test(String(error))) {
+            return "not_found";
+          }
+          log.debug("discord header card edit failed", { channelId, messageId, error: String(error) });
+          return "error";
+        }
+      },
+      pinChannelMessage: async (channelId, messageId) => {
+        try {
+          const channel: any = await discord.channels.fetch(channelId);
+          if (!channel || !channel.isTextBased?.()) return false;
+          if (String(channel.guildId ?? "") !== config.guildId) return false;
+          const message = await channel.messages?.fetch?.(messageId);
+          if (!message?.pin) return false;
+          await message.pin("Pi live Session Header Card");
+          return true;
+        } catch (error) {
+          log.debug("discord header card pin failed (missing Manage Messages?)", {
+            channelId,
+            messageId,
+            error: String(error),
+          });
+          return false;
+        }
+      },
       applyChannelOverwrites: async (channelId, permissionOverwrites, reason) => {
         const channel: any = await discord.channels.fetch(channelId);
         if (channel?.permissionOverwrites?.set) {
@@ -837,7 +1043,10 @@ export function setupDiscordBot(opts: {
           if (guildRuntimeState.promptOnlyTargets) delete guildRuntimeState.promptOnlyTargets[sessionId];
           if (guildRuntimeState.streams) delete guildRuntimeState.streams[sessionId];
           if (guildRuntimeState.pendingPrompts) delete guildRuntimeState.pendingPrompts[sessionId];
+          sessionOpenTasks.delete(sessionId);
+          sessionLastErrorEmbed.delete(sessionId);
           turnWorkThreads.clearSession(sessionId);
+          void turnReactions.clearSession(sessionId, { markError: true });
           void mirroredPrompts.settleForSession(sessionId, null, "cancelled");
         }
       },
@@ -899,6 +1108,8 @@ export function setupDiscordBot(opts: {
     },
     async onTurnEnd(_target: ChatTarget, sessionId: string, turnId?: number): Promise<void> {
       await turnWorkThreads.finishTurn(sessionId, turnId);
+      await turnReactions.finishTurn(sessionId, turnId);
+      scheduleHeaderRefresh(sessionId, { working: false });
     },
   };
 
@@ -932,17 +1143,51 @@ export function setupDiscordBot(opts: {
         const projectName = sessionMeta?.projectName ?? deriveProjectName(toGuildSessionDescriptor(prompt.sessionId, sessionObj));
         const deliveries: Array<Promise<boolean>> = [];
 
+        const useEmbed = body.length <= DISCORD_PROMPT_EMBED_MAX_BODY;
+        const promptEmbed = useEmbed
+          ? buildPromptEmbed({
+              body,
+              projectName,
+              channelName: sessionMeta?.channelName ?? null,
+              sessionChannelId,
+              createdAt: prompt.createdAt,
+            })
+          : null;
+
         if (sessionChannelId && sessionChannelId !== askChannelId) {
           deliveries.push(
-            sendText(sessionChannelId, body, controls).then(async (sentId) => {
+            (promptEmbed
+              ? sendEmbed(sessionChannelId, promptEmbed, { components: controls })
+              : sendText(sessionChannelId, body, controls)
+            ).then(async (sentId) => {
               if (!sentId) return false;
-              await mirroredPrompts.attachMessage(key, { channelId: sessionChannelId, messageId: sentId, body });
+              await mirroredPrompts.attachMessage(key, {
+                channelId: sessionChannelId,
+                messageId: sentId,
+                body,
+                ...(promptEmbed
+                  ? {
+                      usesEmbed: true,
+                      projectName,
+                      channelName: sessionMeta?.channelName ?? null,
+                      sessionChannelId,
+                      createdAt: prompt.createdAt,
+                    }
+                  : {}),
+              });
               return true;
             }),
           );
         }
         if (askChannelId) {
           const askMentionUsers = extractMentionUserIds(config.allowedUsers);
+          const askHeader = formatAskUserMirrorBody({
+            projectName,
+            channelName: sessionMeta?.channelName ?? null,
+            sessionChannelId,
+            mentionUserIds: askMentionUsers,
+            body: "",
+          }).trimEnd();
           const askBody = formatAskUserMirrorBody({
             projectName,
             channelName: sessionMeta?.channelName ?? null,
@@ -951,9 +1196,30 @@ export function setupDiscordBot(opts: {
             body,
           });
           deliveries.push(
-            sendText(askChannelId, askBody, controls, { mentionUsers: askMentionUsers }).then(async (sentId) => {
+            (promptEmbed
+              ? sendEmbed(askChannelId, promptEmbed, {
+                  content: askHeader,
+                  components: controls,
+                  mentionUsers: askMentionUsers,
+                })
+              : sendText(askChannelId, askBody, controls, { mentionUsers: askMentionUsers })
+            ).then(async (sentId) => {
               if (!sentId) return false;
-              await mirroredPrompts.attachMessage(key, { channelId: askChannelId, messageId: sentId, body: askBody });
+              await mirroredPrompts.attachMessage(key, {
+                channelId: askChannelId,
+                messageId: sentId,
+                body: promptEmbed ? body : askBody,
+                ...(promptEmbed
+                  ? {
+                      contentHeader: askHeader,
+                      usesEmbed: true,
+                      projectName,
+                      channelName: sessionMeta?.channelName ?? null,
+                      sessionChannelId,
+                      createdAt: prompt.createdAt,
+                    }
+                  : {}),
+              });
               return true;
             }),
           );
@@ -979,7 +1245,13 @@ export function setupDiscordBot(opts: {
         return;
       }
 
-      const sentId = await sendText(targetChannelId, body, controls);
+      const sentId = body.length <= DISCORD_PROMPT_EMBED_MAX_BODY
+        ? await sendEmbed(
+            targetChannelId,
+            buildPromptEmbed({ body, createdAt: prompt.createdAt }),
+            { components: controls },
+          )
+        : await sendText(targetChannelId, body, controls);
       if (!sentId) log.warn("question could not be delivered", { promptId: prompt.id, session: prompt.sessionId });
       else log.info("question delivered with controls", { promptId: prompt.id, controls: controls.length });
     },
@@ -1095,7 +1367,20 @@ export function setupDiscordBot(opts: {
       }
       return;
     }
+    if (event?.type === "session_updated") {
+      scheduleHeaderRefresh(sessionId);
+      return;
+    }
+    if (event?.type === "tasks-list") {
+      const openCount = countOpenTasks(event?.tasks);
+      if (openCount !== null) {
+        sessionOpenTasks.set(sessionId, openCount);
+        scheduleHeaderRefresh(sessionId);
+      }
+      return;
+    }
     if (event?.type === "session_removed" || event?.type === "session_disconnected") {
+      void turnReactions.clearSession(sessionId, { markError: true });
       guildChannels.onSessionDisconnected(sessionId);
       return;
     }
@@ -1122,9 +1407,31 @@ export function setupDiscordBot(opts: {
       router.handleUiRequest(sessionId, event, bridge);
       return;
     }
+    const isReplaying = piClients.get(sessionId)?.replaying === true;
+    if (!isReplaying) {
+      if (event?.type === "agent_start") {
+        scheduleHeaderRefresh(sessionId, { working: true });
+      } else if (event?.type === "agent_end" || event?.type === "agent_settled") {
+        if (event?.error || event?.isError === true || event?.stopReason === "error" || event?.aborted === true) {
+          turnReactions.markError(sessionId);
+        }
+        scheduleHeaderRefresh(sessionId, { working: false });
+      } else if (event?.type === "message_end" || event?.type === "turn_end") {
+        const errText = extractErrorText(event);
+        if (errText) {
+          turnReactions.markError(sessionId);
+          postSessionErrorEmbed(sessionId, errText);
+        }
+        scheduleHeaderRefresh(sessionId);
+      } else if (event?.type === "error") {
+        const errText = extractErrorText(event);
+        turnReactions.markError(sessionId);
+        if (errText) postSessionErrorEmbed(sessionId, errText);
+      }
+    }
     const hasGuildTarget = guildChannels.hasActiveChannel(sessionId);
     if (router.runtime.size === 0 && !hasGuildTarget) return;
-    if (piClients.get(sessionId)?.replaying) return;
+    if (isReplaying) return;
     bridge.onPiEvent(sessionId, event);
   });
 
@@ -1134,13 +1441,42 @@ export function setupDiscordBot(opts: {
       if (user?.bot) return;
       if (reaction?.partial) await reaction.fetch().catch(() => {});
       const message = reaction?.message?.partial ? await reaction.message.fetch().catch(() => null) : reaction?.message;
-      if (!message || message.author?.id !== discord.user?.id) return;
+      if (!message) return;
       if (!message.guildId || String(message.guildId) !== config.guildId) return;
+
+      const userId = String(user?.id ?? "");
+      const channelId = String(message.channelId ?? "");
+      const emoji = reaction.emoji?.name ?? "";
+
+      if (message.author?.id !== discord.user?.id) {
+        // Allowed user reacting 🛑 (or ⏹) on an active prompt message or active turn immediately aborts.
+        if (emoji !== REACTION_ABORT && emoji !== "⏹" && emoji !== "⏹️") return;
+        if (!config.allowAll && !config.allowedUsers.has(userId)) return;
+        const trackedSession = turnReactions.resolveAbortSession(channelId, String(message.id ?? ""));
+        const boundSession = trackedSession ?? (() => {
+          const sid = resolveBoundGuildSession(String(message.guildId), channelId);
+          if (!sid) return null;
+          const live = piClients.get(sid)?.session;
+          return live?.working === true || turnReactions.hasActiveTurn(sid) ? sid : null;
+        })();
+        if (!boundSession) return;
+        const stopped = command(boundSession, { command: "abort" });
+        log.info("reaction abort on user prompt message", {
+          userId,
+          sessionId: boundSession,
+          channelId,
+          messageId: message.id,
+          emoji,
+          stopped,
+        });
+        return;
+      }
+
       await router.handleReaction({
-        userId: String(user?.id ?? ""),
-        channelId: String(message.channelId ?? ""),
+        userId,
+        channelId,
         guildId: String(message.guildId),
-        emoji: reaction.emoji?.name ?? "",
+        emoji,
         messageId: message.id,
         deleteMessage: () => message.delete(),
         expectEcho: (state, sessionId, text) => bridge.expectEcho(state, sessionId, text),
@@ -1370,7 +1706,11 @@ export function setupDiscordBot(opts: {
 
   async function statusCard(session: any, sessionId: string): Promise<any> {
     const state = session.active ? (session.working ? "working" : "idle") : "detached";
-    const badge = session.working ? "🟢" : session.active ? "⚪" : "🔴";
+    const badge = session.working ? "🔵" : session.active ? "🟢" : "⚫";
+    const ctxPct = computeContextPercent(piClients.get(sessionId)?.viewState?.tokens, session.contextWindow);
+    const openTasks = sessionOpenTasks.has(sessionId) ? sessionOpenTasks.get(sessionId)! : null;
+    const startedTs = formatDiscordTimestamp(session.startedAt, "R");
+    const updatedTs = formatDiscordTimestamp(Date.now(), "R");
     const container = new ContainerBuilder()
       .addTextDisplayComponents(
         new TextDisplayBuilder().setContent(`# ${badge} ${router.sessionName(sessionId)}`),
@@ -1383,7 +1723,11 @@ export function setupDiscordBot(opts: {
       .addSeparatorComponents(new SeparatorBuilder().setDivider(true).setSpacing(SeparatorSpacingSize.Small))
       .addTextDisplayComponents(
         new TextDisplayBuilder().setContent([
-          session.branch ? `**Branch:** ${session.branch}` : null,
+          session.branch ? `**Branch:** \`${session.branch}\`` : null,
+          ctxPct !== null ? `**Context:** ${ctxPct.toFixed(1)}%` : null,
+          openTasks !== null ? `**Open Tasks:** ${openTasks}` : null,
+          startedTs ? `**Started:** ${startedTs}` : null,
+          updatedTs ? `**Updated:** ${updatedTs}` : null,
           `**CWD:** \`${session.cwd}\``,
           session.supportsImages === undefined ? null : `**Images:** ${session.supportsImages ? "supported" : "not supported"}`,
           session.container ? "**Container:** 📦" : null,
@@ -1513,6 +1857,113 @@ export function setupDiscordBot(opts: {
       const channelIdStr = String(interactionChannelId ?? "");
       const boundGuildSessionId = resolveBoundGuildSession(interaction?.guildId, channelIdStr);
       const isAskChannelInteraction = guildChannels.isAskChannel(channelIdStr);
+
+      // Pinned Session Header Card action buttons: always reply ephemerally so the pinned card stays intact (#1828).
+      const headerAction = customId.match(/^header-(abort|tasks|diff):([a-f0-9]+)$/);
+      if (headerAction) {
+        const [, action, tag] = headerAction;
+        const replyEphemeral = async (payload: Record<string, unknown>) => {
+          try {
+            if (interaction.deferred || interaction.replied) await interaction.editReply(payload);
+            else await interaction.reply({ ...payload, ephemeral: true });
+          } catch (error) {
+            log.debug("header button reply failed", { action, error: String(error) });
+          }
+        };
+        if (!boundGuildSessionId || headerButtonSessionTag(boundGuildSessionId) !== tag) {
+          await replyEphemeral({
+            embeds: [buildErrorEmbed({
+              title: "Header Card Outdated",
+              message: "This channel's session is no longer active.",
+              timestamp: Date.now(),
+            })],
+            ...NO_MENTIONS,
+          });
+          return;
+        }
+        const targetClient = piClients.get(boundGuildSessionId);
+        if (!targetClient?.ws) {
+          await replyEphemeral({
+            embeds: [buildErrorEmbed({
+              title: "Session Disconnected",
+              message: "This session is not connected.",
+              timestamp: Date.now(),
+            })],
+            ...NO_MENTIONS,
+          });
+          return;
+        }
+        if (action === "abort") {
+          const sent = command(boundGuildSessionId, { command: "abort" });
+          await replyEphemeral({
+            content: sent ? `⏹️ Stop sent to **${router.sessionName(boundGuildSessionId)}**.` : "Session is not connected.",
+            ...NO_MENTIONS,
+          });
+          log.info("header card abort clicked", { userId: interaction.user.id, sessionId: boundGuildSessionId, sent });
+          return;
+        }
+        if (action === "tasks") {
+          await interaction.deferReply({ ephemeral: true }).catch(() => {});
+          const res = await router.requestSessionEvent({
+            sessionId: boundGuildSessionId,
+            command: "tasks-list",
+            eventType: "tasks-list",
+          });
+          if (!res.ok) {
+            await replyEphemeral({
+              embeds: [buildErrorEmbed({
+                title: "Tasks Unavailable",
+                message: res.reason === "disconnected" ? "Session is not connected." : "Timed out waiting for tasks.",
+                timestamp: Date.now(),
+              })],
+              ...NO_MENTIONS,
+            });
+            return;
+          }
+          const taskList = Array.isArray(res.value?.tasks) ? res.value.tasks : [];
+          const openCount = countOpenTasks(taskList);
+          if (openCount !== null) {
+            sessionOpenTasks.set(boundGuildSessionId, openCount);
+            scheduleHeaderRefresh(boundGuildSessionId);
+          }
+          await replyEphemeral({
+            embeds: [buildTasksEmbed({
+              sessionName: router.sessionName(boundGuildSessionId),
+              tasks: taskList,
+              updatedAt: Date.now(),
+            })],
+            ...NO_MENTIONS,
+          });
+          log.info("header card tasks clicked", { userId: interaction.user.id, sessionId: boundGuildSessionId, tasks: taskList.length });
+          return;
+        }
+        if (action === "diff") {
+          const targetSession = targetClient.session;
+          const diff = resolveDiscordDiffUrl(targetSession?.diffPort, { cwd: targetSession?.cwd });
+          const components: any[] = [];
+          if (diff && await isReachable(diff.url)) {
+            components.push(
+              new ActionRowBuilder().addComponents(
+                new ButtonBuilder().setLabel("Open Diff").setStyle(ButtonStyle.Link).setURL(diff.url),
+              ),
+            );
+          }
+          await replyEphemeral({
+            embeds: [buildDiffEmbed({
+              sessionName: router.sessionName(boundGuildSessionId),
+              url: diff?.url ?? null,
+              branch: targetSession?.branch ?? null,
+              updatedAt: Date.now(),
+            })],
+            components,
+            ...NO_MENTIONS,
+          });
+          log.info("header card diff clicked", { userId: interaction.user.id, sessionId: boundGuildSessionId, hasDiff: Boolean(diff) });
+          return;
+        }
+        return;
+      }
+
       const modalOpen = customId.match(/^answer-modal:([^:]+)$/);
       if (modalOpen) {
         const promptId = modalOpen[1];
@@ -1836,9 +2287,60 @@ export function setupDiscordBot(opts: {
 
     if (name === "diff") {
       const diff = resolveDiscordDiffUrl(session.diffPort, { cwd: session.cwd });
-      await acknowledge(interaction, diff
-        ? `Diff viewer: ${diff.url}`
-        : "No diff viewer for this session.");
+      const components: any[] = [];
+      if (diff && await isReachable(diff.url)) {
+        components.push(
+          new ActionRowBuilder().addComponents(
+            new ButtonBuilder().setLabel("Open Diff").setStyle(ButtonStyle.Link).setURL(diff.url),
+          ),
+        );
+      }
+      await interaction.reply({
+        embeds: [buildDiffEmbed({
+          sessionName: router.sessionName(watched),
+          url: diff?.url ?? null,
+          branch: session.branch ?? null,
+          updatedAt: Date.now(),
+        })],
+        components,
+        ephemeral: true,
+        ...NO_MENTIONS,
+      }).catch((error: any) => log.warn("diff reply failed", { error: String(error) }));
+      return;
+    }
+
+    if (name === "tasks") {
+      await interaction.deferReply({ ephemeral: true }).catch(() => {});
+      const res = await router.requestSessionEvent({
+        sessionId: watched,
+        command: "tasks-list",
+        eventType: "tasks-list",
+      });
+      if (!res.ok) {
+        await interaction.editReply({
+          embeds: [buildErrorEmbed({
+            title: "Tasks Unavailable",
+            message: res.reason === "disconnected" ? "Session is not connected." : "Timed out waiting for tasks.",
+            timestamp: Date.now(),
+          })],
+          ...NO_MENTIONS,
+        }).catch(() => {});
+        return;
+      }
+      const taskList = Array.isArray(res.value?.tasks) ? res.value.tasks : [];
+      const openCount = countOpenTasks(taskList);
+      if (openCount !== null) {
+        sessionOpenTasks.set(watched, openCount);
+        scheduleHeaderRefresh(watched);
+      }
+      await interaction.editReply({
+        embeds: [buildTasksEmbed({
+          sessionName: router.sessionName(watched),
+          tasks: taskList,
+          updatedAt: Date.now(),
+        })],
+        ...NO_MENTIONS,
+      }).catch(() => {});
       return;
     }
 
@@ -2132,6 +2634,7 @@ export function setupDiscordBot(opts: {
       const boundTurnId = bridge.expectEcho(guildRuntimeState, targetSessionId, fullText);
       recordGuildLastPrompt(targetSessionId, lastPromptEntry);
       turnWorkThreads.recordAnchor(targetSessionId, String(message.channelId ?? ""), String(message.id ?? ""), text || fullText, boundTurnId);
+      void turnReactions.trackPrompt(targetSessionId, String(message.channelId ?? ""), String(message.id ?? ""), boundTurnId);
     } else {
       bridge.expectEcho(state, targetSessionId, fullText);
     }

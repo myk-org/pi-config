@@ -14,6 +14,12 @@ import { createHash } from "node:crypto";
 import * as path from "node:path";
 import { createLogger, type Logger } from "../shared/logger.ts";
 import type { DiscordChannelCleanup } from "./discord-config.ts";
+import {
+  buildPromptEmbed,
+  buildSessionHeaderEmbed,
+  type DiscordEmbedPayload,
+  type SessionHeaderState,
+} from "./discord-format.ts";
 import type {
   PersistedGuildAskChannel,
   PersistedGuildChannel,
@@ -34,6 +40,7 @@ export const DEFAULT_ASK_CHANNEL_NAME = "ask-user";
 export const ASK_CHANNEL_TOPIC_MARKER = "pi-ask-user";
 export const DEFAULT_ASK_CHANNEL_TOPIC = "pi-ask-user | Interactive prompts & approvals from all Pi sessions";
 export const DEFAULT_RECONNECT_GRACE_MS = 15_000;
+export const DEFAULT_HEADER_UPDATE_DEBOUNCE_MS = 2_500;
 export const DEFAULT_CHANNEL_FALLBACK = "pi-session";
 
 export interface GuildChannelLogger {
@@ -75,6 +82,12 @@ export interface GuildSessionDescriptor {
   model?: string | null;
   working?: boolean;
   subagentChild?: boolean;
+  /** Context window fill percentage (0-100, 1 decimal) when known (#1828). */
+  contextPercent?: number | null;
+  /** Number of open (pending/in_progress) tasks in this session when known (#1828). */
+  openTasks?: number | null;
+  /** Session start timestamp (epoch ms or ISO string) for `<t:UNIX:R>` display (#1828). */
+  startedAt?: number | string | null;
 }
 
 export interface GuildSubagentDescriptor {
@@ -105,7 +118,57 @@ export interface DiscordMappedSessionView {
   channelName: string;
   projectName: string | null;
   categoryId: string | null;
+  /** Pinned live Session Header Card message ID when present (#1828). */
+  headerMessageId?: string | null;
   status: PersistedGuildChannelStatus;
+}
+
+/** Rich live pinned Session Header Card payload rendered by the guild channel manager (#1828). */
+export interface SessionHeaderCardPayload {
+  sessionId: string;
+  projectName: string;
+  state: SessionHeaderState;
+  embed: DiscordEmbedPayload;
+  working: boolean;
+  ended: boolean;
+}
+
+/**
+ * Deterministic fingerprint of the Session Header Card's meaningful fields
+ * (excludes `updatedAt` so identical refreshes never trigger Discord message edits).
+ */
+export function sessionHeaderFingerprint(input: {
+  projectName: string;
+  state: SessionHeaderState;
+  gitBranch?: string | null;
+  model?: string | null;
+  cwd?: string | null;
+  contextPercent?: number | null;
+  openTasks?: number | null;
+  supervisedPeer?: boolean;
+  comsName?: string | null;
+  startedAt?: number | string | null;
+}): string {
+  const ctx =
+    typeof input.contextPercent === "number" && Number.isFinite(input.contextPercent)
+      ? Math.max(0, input.contextPercent).toFixed(1)
+      : "";
+  const tasks =
+    typeof input.openTasks === "number" && Number.isFinite(input.openTasks) && input.openTasks >= 0
+      ? String(Math.floor(input.openTasks))
+      : "";
+  return JSON.stringify([
+    input.projectName,
+    input.state,
+    input.gitBranch ?? "",
+    input.model ?? "",
+    input.cwd ?? "",
+    ctx,
+    tasks,
+    input.supervisedPeer === true,
+    input.comsName ?? "",
+    input.startedAt ?? "",
+  ]);
 }
 
 export interface DiscordGuildStatusSnapshot {
@@ -608,6 +671,14 @@ export interface MirroredPromptMessageRef {
   channelId: string;
   messageId: string;
   body: string;
+  /** Optional header text preserved in `content` when the prompt uses an embed (e.g. `#ask-user` mention line). */
+  contentHeader?: string;
+  /** True when the prompt message was sent using `buildPromptEmbed` (#1828). */
+  usesEmbed?: boolean;
+  projectName?: string | null;
+  channelName?: string | null;
+  sessionChannelId?: string | null;
+  createdAt?: number;
 }
 
 export interface MirroredPromptTracker {
@@ -637,14 +708,21 @@ export interface MirroredPromptTracker {
  * controls on both messages even when a message finishes sending after resolution.
  */
 export function createMirroredPromptTracker(opts: {
-  disableMessage: (channelId: string, messageId: string, updatedContent: string) => Promise<void>;
+  disableMessage: (
+    channelId: string,
+    messageId: string,
+    updatedContent: string,
+    updatedEmbed?: DiscordEmbedPayload,
+  ) => Promise<void>;
   setTimer?: (fn: () => void, ms: number) => ReturnType<typeof setTimeout>;
   clearTimer?: (handle: ReturnType<typeof setTimeout>) => void;
+  now?: () => number;
   maxSettled?: number;
   log?: GuildChannelLogger;
 }): MirroredPromptTracker {
   const log = opts.log ?? defaultLog;
   const maxSettled = opts.maxSettled ?? 200;
+  const now = opts.now ?? (() => Date.now());
   const scheduleTimer = opts.setTimer ?? ((fn, ms) => {
     const handle = setTimeout(fn, ms);
     if (typeof (handle as any)?.unref === "function") (handle as any).unref();
@@ -705,6 +783,19 @@ export function createMirroredPromptTracker(opts: {
 
   async function disableRef(ref: MirroredPromptMessageRef, outcome: PromptResolutionOutcome): Promise<void> {
     try {
+      if (ref.usesEmbed) {
+        const settledEmbed = buildPromptEmbed({
+          body: ref.body,
+          projectName: ref.projectName,
+          channelName: ref.channelName,
+          sessionChannelId: ref.sessionChannelId,
+          createdAt: ref.createdAt,
+          outcome,
+          settledAt: now(),
+        });
+        await opts.disableMessage(ref.channelId, ref.messageId, ref.contentHeader ?? "", settledEmbed);
+        return;
+      }
       await opts.disableMessage(ref.channelId, ref.messageId, formatSettledPromptBody(ref.body, outcome));
     } catch (error) {
       log.debug("failed to disable mirrored prompt message", {
@@ -879,6 +970,18 @@ export interface GuildChannelPort {
   getRecentSessionMessages?: (sessionId: string, limit: number) => SessionBackfillTurn[];
   /** Send a notification-suppressed message (for silent session header & history backfill). Return false on failure. */
   sendSilentChannelMessage?: (channelId: string, text: string) => Promise<boolean | void>;
+  /** Send the rich pinned Session Header Card embed + action buttons; returns the sent message ID or null (#1828). */
+  sendHeaderCard?: (channelId: string, card: SessionHeaderCardPayload) => Promise<string | null>;
+  /** Edit an existing Session Header Card in place (#1828). */
+  editHeaderCard?: (
+    channelId: string,
+    messageId: string,
+    card: SessionHeaderCardPayload,
+  ) => Promise<"ok" | "not_found" | "error">;
+  /** Pin a message in a channel (fail-soft if missing Manage Messages) (#1828). */
+  pinChannelMessage?: (channelId: string, messageId: string) => Promise<boolean | void>;
+  /** Debounce delay in ms before editing a Session Header Card in place (default 2500ms). */
+  headerUpdateDebounceMs?: number;
   /** Re-apply private permission overwrites on a reused session channel. */
   applyChannelOverwrites?: (channelId: string, overwrites: PermissionOverwriteSpec[], reason: string) => Promise<void>;
   setChannelTopic?: (channelId: string, topic: string) => Promise<void>;
@@ -932,6 +1035,11 @@ export interface GuildChannelManager {
     subagents?: ReadonlyArray<GuildSubagentDescriptor>,
   ): Promise<void>;
   onSessionDisconnected(sessionId: string): void;
+  /** Schedule a debounced in-place update of the session's pinned header card (no-op when unchanged) (#1828). */
+  updateSessionHeaderCard(
+    session: GuildSessionDescriptor,
+    opts?: { ended?: boolean; immediate?: boolean },
+  ): Promise<void>;
   cleanupArchived(): Promise<CleanupArchivedResult>;
   sessionIdForChannel(channelId: string): string | null;
   channelIdForSession(sessionId: string): string | null;
@@ -945,6 +1053,7 @@ export function createGuildChannelManager(port: GuildChannelPort): GuildChannelM
   const log = port.log ?? defaultLog;
   const now = () => (port.now ? port.now() : Date.now());
   const graceMs = port.reconnectGraceMs ?? DEFAULT_RECONNECT_GRACE_MS;
+  const headerDebounceMs = port.headerUpdateDebounceMs ?? DEFAULT_HEADER_UPDATE_DEBOUNCE_MS;
   const maxPerCategory = port.maxChannelsPerCategory ?? DISCORD_CATEGORY_CHANNEL_LIMIT;
   const scheduleTimer = port.setTimer ?? ((fn, ms) => {
     const handle = setTimeout(fn, ms);
@@ -983,6 +1092,9 @@ export function createGuildChannelManager(port: GuildChannelPort): GuildChannelM
   const latestDescriptors = new Map<string, GuildSessionDescriptor>();
   const pendingRefresh = new Set<string>();
   const graceTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  const headerDebounceTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  const lastHeaderFingerprint = new Map<string, string>();
+  const pendingHeaderCard = new Map<string, { channelId: string; card: SessionHeaderCardPayload; fingerprint: string }>();
   const sessionGen = new Map<string, number>();
   const disconnectedWhileInFlight = new Set<string>();
   let guildOpQueue: Promise<unknown> = Promise.resolve();
@@ -1052,22 +1164,156 @@ export function createGuildChannelManager(port: GuildChannelPort): GuildChannelM
       if (channelToSession.get(previous.channelId) === sessionId) {
         channelToSession.delete(previous.channelId);
       }
+      clearHeaderDebounce(sessionId);
+      lastHeaderFingerprint.delete(sessionId);
     }
-    mappings.set(sessionId, entry);
-    channelToSession.set(entry.channelId, sessionId);
-    port.onChannelBound?.(sessionId, entry.status === "active" ? entry.channelId : null);
+    const merged: PersistedGuildChannel = { ...entry };
+    if (previous && previous.channelId === entry.channelId && entry.headerMessageId === undefined && previous.headerMessageId) {
+      merged.headerMessageId = previous.headerMessageId;
+    } else if (merged.headerMessageId === null) {
+      delete merged.headerMessageId;
+    }
+    mappings.set(sessionId, merged);
+    channelToSession.set(merged.channelId, sessionId);
+    port.onChannelBound?.(sessionId, merged.status === "active" ? merged.channelId : null);
     port.onMappingsChanged?.(snapshotMappings());
   }
 
   function removeMapping(sessionId: string): void {
     const previous = mappings.get(sessionId);
     if (!previous) return;
+    clearHeaderDebounce(sessionId);
+    lastHeaderFingerprint.delete(sessionId);
     mappings.delete(sessionId);
     if (channelToSession.get(previous.channelId) === sessionId) {
       channelToSession.delete(previous.channelId);
     }
     port.onChannelBound?.(sessionId, null);
     port.onMappingsChanged?.(snapshotMappings());
+  }
+
+  function clearHeaderDebounce(sessionId: string): void {
+    const handle = headerDebounceTimers.get(sessionId);
+    if (handle !== undefined) {
+      cancelTimer(handle);
+      headerDebounceTimers.delete(sessionId);
+    }
+    pendingHeaderCard.delete(sessionId);
+  }
+
+  function buildHeaderPayload(
+    session: GuildSessionDescriptor,
+    projectName: string,
+    ended = false,
+  ): { card: SessionHeaderCardPayload; fingerprint: string } {
+    const state: SessionHeaderState = ended ? "ended" : session.working ? "busy" : "idle";
+    const fingerprint = sessionHeaderFingerprint({
+      projectName,
+      state,
+      gitBranch: session.gitBranch,
+      model: session.model,
+      cwd: session.cwd,
+      contextPercent: session.contextPercent,
+      openTasks: session.openTasks,
+      supervisedPeer: session.supervisedPeer,
+      comsName: session.comsName,
+      startedAt: session.startedAt,
+    });
+    const embed = buildSessionHeaderEmbed({
+      projectName,
+      state,
+      gitBranch: session.gitBranch,
+      model: session.model,
+      cwd: session.cwd,
+      contextPercent: session.contextPercent,
+      openTasks: session.openTasks,
+      supervisedPeer: session.supervisedPeer,
+      comsName: session.comsName,
+      startedAt: session.startedAt,
+      updatedAt: now(),
+    });
+    return {
+      card: {
+        sessionId: session.sessionId,
+        projectName,
+        state,
+        embed,
+        working: !ended && session.working === true,
+        ended,
+      },
+      fingerprint,
+    };
+  }
+
+  async function flushHeaderCardUpdate(sessionId: string): Promise<void> {
+    if (disposed || !port.editHeaderCard) return;
+    const pending = pendingHeaderCard.get(sessionId);
+    if (!pending) return;
+    pendingHeaderCard.delete(sessionId);
+    const mapping = mappings.get(sessionId);
+    if (!mapping || mapping.channelId !== pending.channelId || !mapping.headerMessageId) return;
+    const messageId = mapping.headerMessageId;
+    try {
+      const outcome = await port.editHeaderCard(mapping.channelId, messageId, pending.card);
+      if (outcome === "ok") {
+        lastHeaderFingerprint.set(sessionId, pending.fingerprint);
+      } else if (outcome === "not_found") {
+        const latest = mappings.get(sessionId);
+        if (latest && latest.channelId === mapping.channelId && latest.headerMessageId === messageId) {
+          delete latest.headerMessageId;
+          port.onMappingsChanged?.(snapshotMappings());
+          log.debug("pinned session header card not found; cleared headerMessageId", {
+            sessionId,
+            channelId: mapping.channelId,
+            messageId,
+          });
+        }
+      }
+    } catch (error) {
+      log.debug("failed to edit session header card", {
+        sessionId,
+        channelId: mapping.channelId,
+        messageId,
+        error: String(error),
+      });
+    }
+  }
+
+  async function updateSessionHeaderCard(
+    session: GuildSessionDescriptor,
+    opts: { ended?: boolean; immediate?: boolean } = {},
+  ): Promise<void> {
+    if (disposed || !port.editHeaderCard) return;
+    const mapping = mappings.get(session.sessionId);
+    if (!mapping || !mapping.headerMessageId) return;
+    if (mapping.status === "archived" && !opts.ended) return;
+
+    const projectName = mapping.projectName ?? deriveProjectName(session);
+    const { card, fingerprint } = buildHeaderPayload(session, projectName, opts.ended === true);
+    if (fingerprint === lastHeaderFingerprint.get(session.sessionId)) return;
+
+    pendingHeaderCard.set(session.sessionId, {
+      channelId: mapping.channelId,
+      card,
+      fingerprint,
+    });
+
+    if (opts.immediate === true || headerDebounceMs <= 0) {
+      const existingTimer = headerDebounceTimers.get(session.sessionId);
+      if (existingTimer !== undefined) {
+        cancelTimer(existingTimer);
+        headerDebounceTimers.delete(session.sessionId);
+      }
+      await flushHeaderCardUpdate(session.sessionId);
+      return;
+    }
+
+    if (headerDebounceTimers.has(session.sessionId)) return;
+    const handle = scheduleTimer(() => {
+      headerDebounceTimers.delete(session.sessionId);
+      void flushHeaderCardUpdate(session.sessionId);
+    }, headerDebounceMs);
+    headerDebounceTimers.set(session.sessionId, handle);
   }
 
   function clearGraceTimer(sessionId: string): void {
@@ -1229,15 +1475,16 @@ export function createGuildChannelManager(port: GuildChannelPort): GuildChannelM
     session: GuildSessionDescriptor,
     projectName: string,
     isNewlyCreated: boolean,
-  ): Promise<void> {
-    if (!port.sendSilentChannelMessage) return;
-    if (backfilledChannels.has(channelId) || backfillInFlight.has(channelId)) return;
+  ): Promise<string | null> {
+    if (!port.sendSilentChannelMessage && !port.sendHeaderCard) return null;
+    if (backfilledChannels.has(channelId) || backfillInFlight.has(channelId)) return null;
 
     backfillInFlight.add(channelId);
+    let postedHeaderMessageId: string | null = null;
     try {
       const priorProgress = partialBackfillProgress.get(channelId);
       if (!isNewlyCreated && !priorProgress) {
-        if (!port.hasChannelMessages) return;
+        if (!port.hasChannelMessages) return null;
         let hasMessages = true;
         try {
           hasMessages = await port.hasChannelMessages(channelId);
@@ -1247,11 +1494,11 @@ export function createGuildChannelManager(port: GuildChannelPort): GuildChannelM
             sessionId: session.sessionId,
             error: String(error),
           });
-          return;
+          return null;
         }
         if (hasMessages) {
           backfilledChannels.add(channelId);
-          return;
+          return null;
         }
       }
 
@@ -1263,18 +1510,52 @@ export function createGuildChannelManager(port: GuildChannelPort): GuildChannelM
       };
       let allSucceeded = true;
       if (!progress.headerSent) {
-        const header = formatSessionHeaderCard(session, projectName);
-        try {
-          const res = await port.sendSilentChannelMessage(channelId, header);
-          if (res === false) allSucceeded = false;
-          else progress.headerSent = true;
-        } catch (error) {
-          allSucceeded = false;
-          log.debug("failed to post session header card", { channelId, sessionId: session.sessionId, error: String(error) });
+        if (port.sendHeaderCard) {
+          const { card, fingerprint } = buildHeaderPayload(session, projectName, false);
+          try {
+            const msgId = await port.sendHeaderCard(channelId, card);
+            if (!msgId) {
+              allSucceeded = false;
+            } else {
+              progress.headerSent = true;
+              postedHeaderMessageId = msgId;
+              lastHeaderFingerprint.set(session.sessionId, fingerprint);
+              const mapping = mappings.get(session.sessionId);
+              if (mapping && mapping.channelId === channelId) {
+                mapping.headerMessageId = msgId;
+                port.onMappingsChanged?.(snapshotMappings());
+              }
+              if (port.pinChannelMessage) {
+                try {
+                  await port.pinChannelMessage(channelId, msgId);
+                } catch (pinError) {
+                  log.debug("failed to pin session header card (missing Manage Messages?)", {
+                    channelId,
+                    messageId: msgId,
+                    sessionId: session.sessionId,
+                    error: String(pinError),
+                  });
+                }
+              }
+            }
+          } catch (error) {
+            allSucceeded = false;
+            log.debug("failed to post session header card embed", { channelId, sessionId: session.sessionId, error: String(error) });
+          }
+        } else if (port.sendSilentChannelMessage) {
+          const header = formatSessionHeaderCard(session, projectName);
+          try {
+            const res = await port.sendSilentChannelMessage(channelId, header);
+            if (res === false) allSucceeded = false;
+            else progress.headerSent = true;
+          } catch (error) {
+            allSucceeded = false;
+            log.debug("failed to post session header card", { channelId, sessionId: session.sessionId, error: String(error) });
+          }
         }
       }
 
-      if (allSucceeded) {
+      if (allSucceeded && port.sendSilentChannelMessage) {
         for (let i = progress.sentChunks; i < progress.chunks.length; i++) {
           const chunk = progress.chunks[i]!;
           try {
@@ -1305,6 +1586,7 @@ export function createGuildChannelManager(port: GuildChannelPort): GuildChannelM
         chunks: progress.chunks.length,
         completed: allSucceeded,
       });
+      return postedHeaderMessageId;
     } finally {
       backfillInFlight.delete(channelId);
     }
@@ -1723,7 +2005,7 @@ export function createGuildChannelManager(port: GuildChannelPort): GuildChannelM
           existing.position = 0;
         }
 
-        await backfillChannelIfEmpty(existing.id, session, projectName, false);
+        const postedHeaderMessageId = await backfillChannelIfEmpty(existing.id, session, projectName, false);
 
         const effectiveCategoryId = existing.parentId ?? null;
         const updated: PersistedGuildChannel = {
@@ -1734,17 +2016,22 @@ export function createGuildChannelManager(port: GuildChannelPort): GuildChannelM
           projectName,
           categoryId: effectiveCategoryId,
           ...(effectiveCategoryId && autoCreatedCategoryIds.has(effectiveCategoryId) ? { categoryAutoCreated: true } : {}),
+          ...(postedHeaderMessageId ? { headerMessageId: postedHeaderMessageId } : {}),
           status: "active",
           updatedAt: now(),
         };
         setMapping(sessionId, updated);
+        const persisted = mappings.get(sessionId) ?? updated;
+        if (!postedHeaderMessageId && persisted.headerMessageId && port.editHeaderCard) {
+          void updateSessionHeaderCard(session);
+        }
         log.debug("reused existing guild channel for session", {
           sessionId,
           channelId: existing.id,
           channelName: existing.name,
           projectName,
         });
-        return updated;
+        return persisted;
       }
 
       // Check project category 50-channel cap before creating.
@@ -1838,6 +2125,7 @@ export function createGuildChannelManager(port: GuildChannelPort): GuildChannelM
       channels.push(created);
       await syncCategoryAndChannelOrdering(channels);
       await backfillChannelIfEmpty(created.id, session, projectName, true);
+      const storedRecord = mappings.get(sessionId) ?? record;
       log.info("created guild channel for session", {
         sessionId,
         channelId: created.id,
@@ -1846,7 +2134,7 @@ export function createGuildChannelManager(port: GuildChannelPort): GuildChannelM
         parentId: targetParentId,
         privateOverwrites: overwrites.length > 0,
       });
-      return record;
+      return storedRecord;
     }).finally(() => {
       inFlight.delete(sessionId);
       if (disconnectedWhileInFlight.delete(sessionId) && !disposed && mappings.has(sessionId)) {
@@ -2032,6 +2320,14 @@ export function createGuildChannelManager(port: GuildChannelPort): GuildChannelM
     const current = mappings.get(sessionId);
     if (!current) return;
     if (current.status === "archived") return;
+
+    const lastDesc = latestDescriptors.get(sessionId);
+    if (current.headerMessageId && port.editHeaderCard) {
+      void updateSessionHeaderCard(
+        lastDesc ?? { sessionId, cwd: current.cwd ?? null, working: false },
+        { ended: true },
+      );
+    }
 
     if (port.cleanupMode === "keep") {
       clearGraceTimer(sessionId);
@@ -2640,6 +2936,7 @@ export function createGuildChannelManager(port: GuildChannelPort): GuildChannelM
         channelName: entry.channelName,
         projectName: entry.projectName ?? null,
         categoryId: entry.categoryId ?? null,
+        ...(entry.headerMessageId ? { headerMessageId: entry.headerMessageId } : {}),
         status: entry.status,
       }))
       .sort((a, b) =>
@@ -2670,6 +2967,9 @@ export function createGuildChannelManager(port: GuildChannelPort): GuildChannelM
     disposed = true;
     for (const handle of graceTimers.values()) cancelTimer(handle);
     graceTimers.clear();
+    for (const handle of headerDebounceTimers.values()) cancelTimer(handle);
+    headerDebounceTimers.clear();
+    pendingHeaderCard.clear();
   }
 
   return {
@@ -2685,6 +2985,7 @@ export function createGuildChannelManager(port: GuildChannelPort): GuildChannelM
     isSubagentThread,
     reconcileActiveSessions,
     onSessionDisconnected,
+    updateSessionHeaderCard,
     cleanupArchived,
     sessionIdForChannel,
     channelIdForSession,
@@ -2980,5 +3281,200 @@ export function createTurnWorkThreadManager(port: TurnWorkThreadPort): TurnWorkT
     finishTurn,
     clearSession,
     isWorkThread,
+  };
+}
+
+// ── Per-turn Status Reactions & 🛑 Abort Tracker (#1828) ─────────────────────
+
+export const REACTION_WORKING = "⏳";
+export const REACTION_SUCCESS = "✅";
+export const REACTION_ERROR = "❌";
+export const REACTION_ABORT = "🛑";
+
+export interface TurnReactionPort {
+  /** Add a reaction emoji to a Discord message (fail-soft when lacking Add Reactions). */
+  addReaction: (channelId: string, messageId: string, emoji: string) => Promise<boolean | void>;
+  /** Remove the bot's own reaction emoji from a Discord message (fail-soft). */
+  removeOwnReaction: (channelId: string, messageId: string, emoji: string) => Promise<boolean | void>;
+  log?: GuildChannelLogger;
+}
+
+export interface TurnReactionTracker {
+  /** Track a user-sent Discord prompt message for a turn and react `⏳` immediately (fail-soft). */
+  trackPrompt(sessionId: string, channelId: string, messageId: string, turnId?: number): Promise<void>;
+  /** Flag the active turn for `sessionId` (or specific `turnId`) as errored (`⏳` → `❌`). */
+  markError(sessionId: string, turnId?: number): void;
+  /** Finalize the turn: remove `⏳` and add `✅` (clean) or `❌` (error), fail-soft. */
+  finishTurn(sessionId: string, turnId?: number, opts?: { error?: boolean }): Promise<void>;
+  /** Resolve the active sessionId for a `🛑` reaction on a tracked user prompt message or active turn channel. */
+  resolveAbortSession(channelId: string, messageId: string): string | null;
+  /** True when `sessionId` has at least one in-flight tracked prompt message. */
+  hasActiveTurn(sessionId: string): boolean;
+  /** Clear/finalize all tracked turns for a disconnected session. */
+  clearSession(sessionId: string, opts?: { markError?: boolean }): Promise<void>;
+}
+
+interface TrackedPromptReaction {
+  sessionId: string;
+  turnId: number;
+  channelId: string;
+  messageId: string;
+  errored: boolean;
+  finished: boolean;
+  queue: Promise<void>;
+}
+
+/**
+ * Coordinates per-prompt status reactions (`⏳` running → `✅` done / `❌` error)
+ * and `🛑` abort lookup on user-sent Discord prompt messages. Serializes reaction
+ * calls per message so fast turns never remove `⏳` before it is added, and fails
+ * soft if the bot lacks `Add Reactions`.
+ */
+export function createTurnReactionTracker(port: TurnReactionPort): TurnReactionTracker {
+  const log = port.log ?? createLogger("discord-turn-reactions");
+  const activeBySession = new Map<string, TrackedPromptReaction[]>();
+  const activeByMessage = new Map<string, TrackedPromptReaction>();
+
+  function enqueueOp(entry: TrackedPromptReaction, fn: () => Promise<void>): Promise<void> {
+    const next = entry.queue.then(fn, fn);
+    entry.queue = next.catch(() => {});
+    return next;
+  }
+
+  function removeEntry(entry: TrackedPromptReaction): void {
+    const list = activeBySession.get(entry.sessionId);
+    if (list) {
+      const idx = list.indexOf(entry);
+      if (idx >= 0) list.splice(idx, 1);
+      if (list.length === 0) activeBySession.delete(entry.sessionId);
+    }
+    if (activeByMessage.get(entry.messageId) === entry) {
+      activeByMessage.delete(entry.messageId);
+    }
+  }
+
+  async function trackPrompt(
+    sessionId: string,
+    channelId: string,
+    messageId: string,
+    turnId = 0,
+  ): Promise<void> {
+    if (!sessionId || !channelId || !messageId) return;
+    const entry: TrackedPromptReaction = {
+      sessionId,
+      turnId,
+      channelId,
+      messageId,
+      errored: false,
+      finished: false,
+      queue: Promise.resolve(),
+    };
+    const list = activeBySession.get(sessionId) ?? [];
+    list.push(entry);
+    activeBySession.set(sessionId, list);
+    activeByMessage.set(messageId, entry);
+
+    await enqueueOp(entry, async () => {
+      try {
+        await port.addReaction(channelId, messageId, REACTION_WORKING);
+      } catch (error) {
+        log.debug("failed to add working reaction (missing Add Reactions?)", {
+          sessionId,
+          channelId,
+          messageId,
+          error: String(error),
+        });
+      }
+    });
+  }
+
+  function pickEntry(sessionId: string, turnId?: number): TrackedPromptReaction | null {
+    const list = activeBySession.get(sessionId);
+    if (!list || list.length === 0) return null;
+    if (typeof turnId === "number") {
+      const exact = list.find((e) => !e.finished && e.turnId === turnId);
+      if (exact) return exact;
+    }
+    return list.find((e) => !e.finished) ?? null;
+  }
+
+  function markError(sessionId: string, turnId?: number): void {
+    const entry = pickEntry(sessionId, turnId);
+    if (entry) entry.errored = true;
+  }
+
+  async function finalizeEntry(entry: TrackedPromptReaction, forceError: boolean): Promise<void> {
+    if (entry.finished) return;
+    entry.finished = true;
+    const isError = forceError || entry.errored;
+    removeEntry(entry);
+
+    await enqueueOp(entry, async () => {
+      try {
+        await port.removeOwnReaction(entry.channelId, entry.messageId, REACTION_WORKING);
+      } catch (error) {
+        log.debug("failed to remove working reaction", {
+          sessionId: entry.sessionId,
+          channelId: entry.channelId,
+          messageId: entry.messageId,
+          error: String(error),
+        });
+      }
+      const finalEmoji = isError ? REACTION_ERROR : REACTION_SUCCESS;
+      try {
+        await port.addReaction(entry.channelId, entry.messageId, finalEmoji);
+      } catch (error) {
+        log.debug("failed to add final turn reaction", {
+          sessionId: entry.sessionId,
+          channelId: entry.channelId,
+          messageId: entry.messageId,
+          emoji: finalEmoji,
+          error: String(error),
+        });
+      }
+    });
+  }
+
+  async function finishTurn(sessionId: string, turnId?: number, opts?: { error?: boolean }): Promise<void> {
+    const entry = pickEntry(sessionId, turnId);
+    if (!entry) return;
+    await finalizeEntry(entry, opts?.error === true);
+  }
+
+  function resolveAbortSession(channelId: string, messageId: string): string | null {
+    if (messageId) {
+      const exact = activeByMessage.get(messageId);
+      if (exact && !exact.finished && exact.channelId === channelId) {
+        return exact.sessionId;
+      }
+    }
+    for (const list of activeBySession.values()) {
+      for (const entry of list) {
+        if (!entry.finished && entry.channelId === channelId) {
+          return entry.sessionId;
+        }
+      }
+    }
+    return null;
+  }
+
+  function hasActiveTurn(sessionId: string): boolean {
+    const list = activeBySession.get(sessionId);
+    return Boolean(list && list.some((e) => !e.finished));
+  }
+
+  async function clearSession(sessionId: string, opts?: { markError?: boolean }): Promise<void> {
+    const list = [...(activeBySession.get(sessionId) ?? [])];
+    if (list.length === 0) return;
+    await Promise.all(list.map((entry) => finalizeEntry(entry, opts?.markError === true)));
+  }
+
+  return {
+    trackPrompt,
+    markError,
+    finishTurn,
+    resolveAbortSession,
+    hasActiveTurn,
+    clearSession,
   };
 }
