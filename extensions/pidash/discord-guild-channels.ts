@@ -3384,6 +3384,8 @@ export function formatWorkStarterDone(toolCount: number): string {
 
 /** Default character cap for a single condensed thinking block inside a Work Thread. */
 export const WORK_THREAD_THINKING_MAX_CHARS = 1200;
+/** Maximum pre-tool thinking blocks buffered per turn before the first tool call opens a Work Thread. */
+const MAX_BUFFERED_THINKING_BLOCKS = 16;
 
 export type WorkThreadToolResultInput = Pick<ChatToolResult, "toolName" | "output" | "isError"> & {
   toolCallId?: string | null;
@@ -3591,6 +3593,10 @@ interface TurnWorkState {
   threadId: string | null;
   creating: Promise<string | null> | null;
   pendingSends: Set<Promise<void>>;
+  /** Thinking blocks buffered before the turn's first tool call lazily opens the Work Thread. */
+  pendingThinking: string[];
+  /** In-flight flush of buffered thinking blocks so tool lines/results stay chronologically ordered. */
+  thinkingFlush: Promise<void> | null;
   toolCount: number;
   fallbackInline: boolean;
   cancelled: boolean;
@@ -3680,6 +3686,8 @@ export function createTurnWorkThreadManager(port: TurnWorkThreadPort): TurnWorkT
         threadId: null,
         creating: null,
         pendingSends: new Set(),
+        pendingThinking: [],
+        thinkingFlush: null,
         toolCount: 0,
         fallbackInline: false,
         cancelled: false,
@@ -3724,6 +3732,8 @@ export function createTurnWorkThreadManager(port: TurnWorkThreadPort): TurnWorkT
       threadId: null,
       creating: null,
       pendingSends: new Set(),
+      pendingThinking: [],
+      thinkingFlush: null,
       toolCount: 0,
       fallbackInline: false,
       cancelled: false,
@@ -3781,15 +3791,47 @@ export function createTurnWorkThreadManager(port: TurnWorkThreadPort): TurnWorkT
     }
   }
 
+  async function flushBufferedThinking(state: TurnWorkState, threadId: string): Promise<void> {
+    if (state.thinkingFlush) {
+      await state.thinkingFlush.catch(() => {});
+    }
+    if (state.cancelled || state.pendingThinking.length === 0) return;
+    const queued = state.pendingThinking.splice(0);
+    const flushTask = (async () => {
+      for (const block of queued) {
+        if (state.cancelled) return;
+        try {
+          await port.sendThreadMessage(threadId, block);
+        } catch (error) {
+          log.warn("posting buffered thinking block to Work Thread failed (skipping main channel)", {
+            sessionId: state.sessionId,
+            channelId: state.channelId,
+            threadId,
+            error: String(error),
+          });
+        }
+      }
+    })();
+    state.thinkingFlush = flushTask;
+    try {
+      await flushTask;
+    } finally {
+      if (state.thinkingFlush === flushTask) state.thinkingFlush = null;
+    }
+  }
+
   async function postToolLine(sessionId: string, channelId: string, text: string, turnId?: number): Promise<void> {
     const state = getOrCreateState(sessionId, channelId, turnId);
     await trackPendingSend(state, async () => {
       const threadId = await ensureTurnThread(sessionId, state);
       if (state.cancelled) return;
       if (!threadId) {
+        state.pendingThinking.length = 0;
         await port.sendChannelMessage(channelId, text);
         return;
       }
+      await flushBufferedThinking(state, threadId);
+      if (state.cancelled) return;
       try {
         await port.sendThreadMessage(threadId, text);
         state.toolCount += 1;
@@ -3817,7 +3859,12 @@ export function createTurnWorkThreadManager(port: TurnWorkThreadPort): TurnWorkT
     await trackPendingSend(state, async () => {
       const threadId = await ensureTurnThread(sessionId, state);
       // Strictly Work-Thread-only: never dump tool outputs into the main session channel.
-      if (state.cancelled || !threadId) return;
+      if (state.cancelled || !threadId) {
+        state.pendingThinking.length = 0;
+        return;
+      }
+      await flushBufferedThinking(state, threadId);
+      if (state.cancelled) return;
 
       if (plan.kind === "attachment") {
         if (port.sendThreadAttachment) {
@@ -3867,10 +3914,21 @@ export function createTurnWorkThreadManager(port: TurnWorkThreadPort): TurnWorkT
     const formatted = formatWorkThreadThinking(text);
     if (!formatted) return;
     const state = getOrCreateState(sessionId, channelId, turnId);
+    if (state.cancelled || state.fallbackInline) return;
+    // Never open a Work Thread on thinking alone: buffer until the turn's first tool call
+    // creates the Work Thread so 0-tool chat turns keep the session channel thread-free.
+    if (!state.threadId && !state.creating) {
+      if (state.pendingThinking.length < MAX_BUFFERED_THINKING_BLOCKS) {
+        state.pendingThinking.push(formatted);
+      }
+      return;
+    }
     await trackPendingSend(state, async () => {
-      const threadId = await ensureTurnThread(sessionId, state);
+      const threadId = state.threadId ?? (state.creating ? await state.creating.catch(() => null) : null);
       // Strictly Work-Thread-only: never post thinking blocks into the main session channel.
       if (state.cancelled || !threadId) return;
+      await flushBufferedThinking(state, threadId);
+      if (state.cancelled) return;
       try {
         await port.sendThreadMessage(threadId, formatted);
       } catch (error) {

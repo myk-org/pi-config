@@ -27,9 +27,12 @@ import {
 const log = createLogger("chat-redact");
 
 const TRUNCATED_PEM_RE = /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[^\r\n]*/g;
-const AUTH_HEADER_RE =
+const AUTH_HEADER_QUOTED_RE =
+  /(\b(?:Authorization|Proxy-Authorization|X-Api-Key|X-Goog-Api-Key|X-Auth-Token|Api-Key)\s*:\s*["']\s*(?:(?:Basic|Digest|Token|ApiKey|Bearer)\s+)?)([^"'\r\n]{8,})/gi;
+const AUTH_HEADER_UNQUOTED_RE =
   /(\b(?:Authorization|Proxy-Authorization|X-Api-Key|X-Goog-Api-Key|X-Auth-Token|Api-Key)\s*:\s*(?:(?:Basic|Digest|Token|ApiKey)\s+)?)([^\r\n\s,"'`]{8,})/gi;
-const COOKIE_HEADER_RE = /(\b(?:Set-Cookie|Cookie)\s*:\s*)(?!["'])([^\r\n]+)/gi;
+const COOKIE_HEADER_QUOTED_RE = /(\b(?:Set-Cookie|Cookie)\s*:\s*["'])([^"'\r\n]+)/gi;
+const COOKIE_HEADER_UNQUOTED_RE = /(\b(?:Set-Cookie|Cookie)[ \t]*:[ \t]*)([^\s"'\r\n][^\r\n]*)/gi;
 
 /** Env-style uppercase secret assignments (for example `export <SECRET_VAR>=<val>`). */
 const ENV_ASSIGN_RE =
@@ -38,6 +41,10 @@ const ENV_ASSIGN_RE =
 /** Quoted JSON/YAML secret string fields (key matching secret env patterns + quoted value). */
 const QUOTED_KV_SECRET_RE =
   /("([A-Za-z0-9_-]{3,})"\s*:\s*")((?:\\.|[^"\\\r\n])+)(")/g;
+
+/** YAML-style key/value secret fields (unquoted or single-quoted keys with `:` + bare or quoted values). */
+const YAML_KV_SECRET_RE =
+  /(^[ \t]*(?:-[ \t]+)?(?:'([A-Za-z0-9_-]{3,})'|([A-Za-z_][A-Za-z0-9_-]{2,}))[ \t]*:[ \t]+)((?:"(?:\\.|[^"\\\r\n])*"|'(?:\\.|[^'\\\r\n])*'|[^\s"'`#;,{}[\]]+))/gm;
 
 const PLACEHOLDER_VALUE_RE =
   /^(?:\[REDACTED(?::[A-Z0-9_-]+)?\]|\$\$[A-Z0-9]+_[a-f0-9]{10,64}\$\$|\$\{[A-Za-z0-9_.-]+\}|<[A-Za-z0-9_.-]+>|\*+|x{4,}|process\.env\.[A-Za-z0-9_]+)$/i;
@@ -172,11 +179,13 @@ export function redactChatSecrets(
     }
   }
 
-  // 2. Truncated PEM blocks, raw auth headers, and Cookie headers.
+  // 2. Truncated PEM blocks, raw/quoted auth headers, and raw/quoted Cookie headers.
   for (const [regex, replacement, valueGroup] of [
     [TRUNCATED_PEM_RE, "[REDACTED:PEMKEY]", 0],
-    [AUTH_HEADER_RE, "[REDACTED:AUTH]", 2],
-    [COOKIE_HEADER_RE, "[REDACTED:COOKIE]", 2],
+    [AUTH_HEADER_QUOTED_RE, "[REDACTED:AUTH]", 2],
+    [AUTH_HEADER_UNQUOTED_RE, "[REDACTED:AUTH]", 2],
+    [COOKIE_HEADER_QUOTED_RE, "[REDACTED:COOKIE]", 2],
+    [COOKIE_HEADER_UNQUOTED_RE, "[REDACTED:COOKIE]", 2],
   ] as const) {
     if (effectiveEnd === 0) break;
     const { matches, truncated: regexTruncated } = collectRegexMatches(scanText(), regex);
@@ -237,6 +246,31 @@ export function redactChatSecrets(
       if (isPlaceholderOrBenign(val)) continue;
       const start = m.index + prefix.length;
       if (!pushSpan(start, start + val.length, "[REDACTED]") && spans.length >= maxSpans) break;
+    }
+  }
+
+  // 4b. YAML-style colon secret fields (unquoted/single-quoted key + bare or quoted value).
+  if (effectiveEnd > 0) {
+    const { matches, truncated: regexTruncated } = collectRegexMatches(scanText(), YAML_KV_SECRET_RE);
+    if (regexTruncated) {
+      const last = matches[matches.length - 1];
+      truncateAt(last ? last.index + Math.max(1, last[0].length) : 0);
+    }
+    for (const m of matches) {
+      const prefix = m[1];
+      const key = m[2] ?? m[3];
+      const rawVal = m[4];
+      if (!prefix || !key || !rawVal) continue;
+      const normalizedKey = normalizeKeyForSecretCheck(key);
+      if (isIgnoredEnvName(normalizedKey) || !SECRET_ENV_NAME_RE.test(normalizedKey)) continue;
+      const isQuoted =
+        (rawVal.startsWith("\"") && rawVal.endsWith("\"") && rawVal.length >= 2) ||
+        (rawVal.startsWith("'") && rawVal.endsWith("'") && rawVal.length >= 2);
+      const inner = isQuoted ? rawVal.slice(1, -1) : rawVal;
+      if (isPlaceholderOrBenign(inner)) continue;
+      const valStart = m.index + prefix.length + (isQuoted ? 1 : 0);
+      const valEnd = valStart + inner.length;
+      if (!pushSpan(valStart, valEnd, "[REDACTED]") && spans.length >= maxSpans) break;
     }
   }
 

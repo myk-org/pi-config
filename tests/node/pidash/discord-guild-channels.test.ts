@@ -4315,23 +4315,26 @@ describe("Session Header Card edge cases from Qodo review (#1828)", () => {
     assert.deepEqual(channelMessages, ["🔧 **bash** — `npm test`"]);
   });
 
-  it("never posts thinking blocks to the main channel when Work Thread creation fails", async () => {
+  it("never creates a Work Thread for a 0-tool turn with thinking only", async () => {
+    let startedThreads = 0;
     const channelMessages: string[] = [];
     const mgr = createTurnWorkThreadManager({
-      startThreadFromMessage: async () => { throw new Error("Missing Permissions"); },
-      sendStarterAndStartThread: async () => { throw new Error("Missing Permissions"); },
+      startThreadFromMessage: async () => { startedThreads += 1; return { threadId: "wt-none" }; },
+      sendStarterAndStartThread: async () => { startedThreads += 1; return { messageId: "st-none", threadId: "wt-none" }; },
       sendThreadMessage: async () => {},
       sendChannelMessage: async (_ch, text) => { channelMessages.push(text); },
       editChannelMessage: async () => true,
     });
 
-    mgr.recordAnchor("s1", "ch-1", "prompt-1", "Explain bug", 0);
-    await mgr.postThinking("s1", "ch-1", "Internal chain of thought", 0);
+    mgr.recordAnchor("s1", "ch-1", "prompt-1", "Simple question", 0);
+    await mgr.postThinking("s1", "ch-1", "Just answering directly without tools.", 0);
+    await mgr.finishTurn("s1", 0);
 
+    assert.equal(startedThreads, 0);
     assert.equal(channelMessages.length, 0);
   });
 
-  it("routes thinking blocks strictly into the turn Work Thread", async () => {
+  it("flushes buffered pre-tool thinking blocks into the Work Thread once the first tool call opens it", async () => {
     const threadMessages: Array<{ threadId: string; text: string }> = [];
     const channelMessages: string[] = [];
     const mgr = createTurnWorkThreadManager({
@@ -4344,11 +4347,30 @@ describe("Session Header Card edge cases from Qodo review (#1828)", () => {
 
     mgr.recordAnchor("s1", "ch-1", "prompt-1", "Explain bug", 0);
     await mgr.postThinking("s1", "ch-1", "Checking the reducer logic first.", 0);
+    await mgr.postToolLine("s1", "ch-1", "🔧 **read** — `reducer.ts`", 0);
 
     assert.equal(channelMessages.length, 0);
-    assert.equal(threadMessages.length, 1);
+    assert.equal(threadMessages.length, 2);
     assert.equal(threadMessages[0]?.threadId, "wt-think-1");
     assert.match(threadMessages[0]?.text ?? "", /^💭 \*\*Thinking\*\*\n> Checking the reducer logic first\.$/);
+    assert.equal(threadMessages[1]?.text, "🔧 **read** — `reducer.ts`");
+  });
+
+  it("never posts thinking blocks to the main channel when Work Thread creation fails", async () => {
+    const channelMessages: string[] = [];
+    const mgr = createTurnWorkThreadManager({
+      startThreadFromMessage: async () => { throw new Error("Missing Permissions"); },
+      sendStarterAndStartThread: async () => { throw new Error("Missing Permissions"); },
+      sendThreadMessage: async () => {},
+      sendChannelMessage: async (_ch, text) => { channelMessages.push(text); },
+      editChannelMessage: async () => true,
+    });
+
+    mgr.recordAnchor("s1", "ch-1", "prompt-1", "Explain bug", 0);
+    await mgr.postThinking("s1", "ch-1", "Internal chain of thought", 0);
+    await mgr.postToolLine("s1", "ch-1", "🔧 **read** — `a.ts`", 0);
+
+    assert.deepEqual(channelMessages, ["🔧 **read** — `a.ts`"]);
   });
 
   it("waits for in-flight tool result attachments before finishTurn edits starter or archives", async () => {
@@ -4408,9 +4430,13 @@ describe("Session Header Card edge cases from Qodo review (#1828)", () => {
         return { threadId: "wt-think-disc" };
       },
       sendStarterAndStartThread: async () => ({ messageId: "st-x", threadId: "wt-think-disc" }),
-      sendThreadMessage: async () => {
-        await thinkingGate;
-        events.push("send-thinking");
+      sendThreadMessage: async (_threadId, text) => {
+        if (text.startsWith("💭")) {
+          await thinkingGate;
+          events.push("send-thinking");
+          return;
+        }
+        events.push("send-tool");
       },
       sendChannelMessage: async () => {},
       editChannelMessage: async () => true,
@@ -4420,18 +4446,20 @@ describe("Session Header Card edge cases from Qodo review (#1828)", () => {
     });
 
     mgr.recordAnchor("s1", "ch-1", "prompt-1", "Think", 0);
+    await mgr.postToolLine("s1", "ch-1", "🔧 **read** — `a.ts`", 0);
     const thinkP = mgr.postThinking("s1", "ch-1", "Working through edge cases", 0);
     await new Promise((r) => setImmediate(r));
     mgr.clearSession("s1");
     await new Promise((r) => setImmediate(r));
 
-    assert.deepEqual(events, ["start"], "must not archive while thinking send is in flight");
+    assert.deepEqual(events, ["start", "send-tool"], "must not archive while thinking send is in flight");
     releaseThinking();
     await thinkP;
     await new Promise((r) => setTimeout(r, 10));
 
     assert.deepEqual(events, [
       "start",
+      "send-tool",
       "send-thinking",
       "archive:wt-think-disc:pi session disconnected",
     ]);

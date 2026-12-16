@@ -358,7 +358,12 @@ describe("discord messageCreate routing (dedicated server mode)", () => {
     assert.equal(client.deliveries.length, 0, "must never post thinking blocks in a non-session channel");
   });
 
-  it("routes redacted tool_execution_end output strictly into the session Work Thread", async () => {
+  function startMappedWorkThreadBot(opts: { threadId: string; threadGuildId?: string }): {
+    bot: ReturnType<typeof startBot>;
+    workThreadDeliveries: any[];
+    mainChannelDeliveries: any[];
+    isArchived: () => boolean;
+  } {
     const bot = startBot({
       live: ["s1"],
       watchedSessionId: null,
@@ -373,15 +378,15 @@ describe("discord messageCreate routing (dedicated server mode)", () => {
     let archived = false;
     const origFetch = client.channels.fetch;
     client.channels.fetch = async (id: string) => {
-      if (id === "wt-session-1") {
+      if (id === opts.threadId) {
         return {
           id,
-          guildId: GUILD_ID,
+          guildId: opts.threadGuildId ?? GUILD_ID,
           isTextBased: () => true,
           archived: false,
           send: async (payload: any) => {
             workThreadDeliveries.push(payload);
-            return { id: `wt-msg-${workThreadDeliveries.length}` };
+            return { id: `${opts.threadId}-msg-${workThreadDeliveries.length}` };
           },
           setArchived: async () => { archived = true; },
         } as any;
@@ -395,7 +400,7 @@ describe("discord messageCreate routing (dedicated server mode)", () => {
             mainChannelDeliveries.push(payload);
             return {
               id: `starter-${mainChannelDeliveries.length}`,
-              startThread: async () => ({ id: "wt-session-1" }),
+              startThread: async () => ({ id: opts.threadId }),
             };
           },
           messages: {
@@ -409,147 +414,91 @@ describe("discord messageCreate routing (dedicated server mode)", () => {
       }
       return origFetch(id);
     };
+    return { bot, workThreadDeliveries, mainChannelDeliveries, isArchived: () => archived };
+  }
 
-    const fakeSecret = `ghp_${"K".repeat(40)}`;
-    bot.hooks[0]!("s1", {
+  it("routes tool_execution_end output into the session Work Thread without posting to the main channel", async () => {
+    const h = startMappedWorkThreadBot({ threadId: "wt-session-route" });
+
+    h.bot.hooks[0]!("s1", {
       type: "tool_execution_start",
-      toolCallId: "tc-wt-1",
+      toolCallId: "tc-wt-route",
       toolName: "bash",
       args: { command: "echo ok" },
     });
-    bot.hooks[0]!("s1", {
+    h.bot.hooks[0]!("s1", {
       type: "tool_execution_end",
-      toolCallId: "tc-wt-1",
+      toolCallId: "tc-wt-route",
+      toolName: "bash",
+      isError: false,
+      result: { content: [{ type: "text", text: "stdout payload" }] },
+    });
+    await settle();
+
+    assert.equal(h.mainChannelDeliveries.length, 1, "main channel should only receive the compact starter message");
+    assert.equal(h.workThreadDeliveries.length, 2);
+    assert.match(String(h.workThreadDeliveries[1]?.content ?? ""), /✅ \*\*bash\*\*\n```\nstdout payload\n```/);
+  });
+
+  it("redacts credentials in tool_execution_end output posted to the session Work Thread", async () => {
+    const h = startMappedWorkThreadBot({ threadId: "wt-session-redact" });
+    const fakeSecret = `ghp_${"K".repeat(40)}`;
+
+    h.bot.hooks[0]!("s1", {
+      type: "tool_execution_end",
+      toolCallId: "tc-wt-redact",
       toolName: "bash",
       isError: false,
       result: { content: [{ type: "text", text: `ok ${fakeSecret}` }] },
     });
-    bot.hooks[0]!("s1", { type: "agent_end" });
     await settle();
 
-    assert.equal(mainChannelDeliveries.length, 1, "main channel should only receive the compact starter message");
-    assert.equal(workThreadDeliveries.length, 2, "Work Thread should receive tool line and redacted tool result");
-    assert.match(String(workThreadDeliveries[0]?.content ?? ""), /🔧 \*\*bash\*\*/);
-    assert.match(String(workThreadDeliveries[1]?.content ?? ""), /✅ \*\*bash\*\*/);
-    assert.doesNotMatch(String(workThreadDeliveries[1]?.content ?? ""), /ghp_K+/);
-    assert.match(String(workThreadDeliveries[1]?.content ?? ""), /\[REDACTED:GHTOKEN\]/);
-    assert.equal(archived, true, "Work Thread should auto-archive on agent_end");
+    const content = String(h.workThreadDeliveries[0]?.content ?? "");
+    assert.doesNotMatch(content, /ghp_K+/);
+    assert.match(content, /\[REDACTED:GHTOKEN\]/);
   });
 
-  it("routes thinking_delta blocks strictly into the session Work Thread", async () => {
-    const bot = startBot({
-      live: ["s1"],
-      watchedSessionId: null,
-      threads: {},
-      guildChannels: {
-        s1: { channelId: GUILD_CHAN, channelName: "s1", guildId: GUILD_ID, status: "active", updatedAt: Date.now() },
-      },
-    });
-    const client = built.at(-1)!;
-    const workThreadDeliveries: any[] = [];
-    const mainChannelDeliveries: any[] = [];
-    const origFetch = client.channels.fetch;
-    client.channels.fetch = async (id: string) => {
-      if (id === "wt-session-think") {
-        return {
-          id,
-          guildId: GUILD_ID,
-          isTextBased: () => true,
-          archived: false,
-          send: async (payload: any) => {
-            workThreadDeliveries.push(payload);
-            return { id: `wt-think-msg-${workThreadDeliveries.length}` };
-          },
-          setArchived: async () => {},
-        } as any;
-      }
-      if (id === GUILD_CHAN) {
-        return {
-          id,
-          guildId: GUILD_ID,
-          isTextBased: () => true,
-          send: async (payload: any) => {
-            mainChannelDeliveries.push(payload);
-            return {
-              id: `starter-think-${mainChannelDeliveries.length}`,
-              startThread: async () => ({ id: "wt-session-think" }),
-            };
-          },
-          messages: {
-            fetch: async (messageId: string) => ({
-              id: messageId,
-              edit: async () => {},
-              delete: async () => {},
-            }),
-          },
-        } as any;
-      }
-      return origFetch(id);
-    };
+  it("auto-archives the session Work Thread on agent_end after tool output posts", async () => {
+    const h = startMappedWorkThreadBot({ threadId: "wt-session-archive" });
 
-    bot.hooks[0]!("s1", {
+    h.bot.hooks[0]!("s1", {
+      type: "tool_execution_end",
+      toolCallId: "tc-wt-arch",
+      toolName: "bash",
+      isError: false,
+      result: { content: [{ type: "text", text: "done" }] },
+    });
+    h.bot.hooks[0]!("s1", { type: "agent_end" });
+    await settle();
+
+    assert.equal(h.isArchived(), true, "Work Thread should auto-archive on agent_end");
+  });
+
+  it("flushes buffered thinking_delta blocks into the session Work Thread when a tool call opens it", async () => {
+    const h = startMappedWorkThreadBot({ threadId: "wt-session-think" });
+
+    h.bot.hooks[0]!("s1", {
       type: "message_update",
       assistantMessageEvent: { type: "thinking_delta", delta: "Checking files first." },
     });
-    bot.hooks[0]!("s1", {
-      type: "message_update",
-      assistantMessageEvent: { type: "thinking_end" },
+    h.bot.hooks[0]!("s1", {
+      type: "tool_execution_start",
+      toolCallId: "tc-wt-think",
+      toolName: "read",
+      args: { path: "index.ts" },
     });
     await settle();
 
-    assert.equal(mainChannelDeliveries.length, 1, "main channel should only receive the compact starter message");
-    assert.equal(workThreadDeliveries.length, 1, "Work Thread should receive the thinking block");
-    assert.match(String(workThreadDeliveries[0]?.content ?? ""), /💭 \*\*Thinking\*\*\n> Checking files first\./);
+    assert.equal(h.mainChannelDeliveries.length, 1, "main channel should only receive the compact starter message");
+    assert.equal(h.workThreadDeliveries.length, 2);
+    assert.match(String(h.workThreadDeliveries[0]?.content ?? ""), /💭 \*\*Thinking\*\*\n> Checking files first\./);
+    assert.match(String(h.workThreadDeliveries[1]?.content ?? ""), /🔧 \*\*read\*\*/);
   });
 
   it("uploads large tool outputs as attachments inside the session Work Thread", async () => {
-    const bot = startBot({
-      live: ["s1"],
-      watchedSessionId: null,
-      threads: {},
-      guildChannels: {
-        s1: { channelId: GUILD_CHAN, channelName: "s1", guildId: GUILD_ID, status: "active", updatedAt: Date.now() },
-      },
-    });
-    const client = built.at(-1)!;
-    const workThreadDeliveries: any[] = [];
-    const origFetch = client.channels.fetch;
-    client.channels.fetch = async (id: string) => {
-      if (id === "wt-session-att") {
-        return {
-          id,
-          guildId: GUILD_ID,
-          isTextBased: () => true,
-          archived: false,
-          send: async (payload: any) => {
-            workThreadDeliveries.push(payload);
-            return { id: `wt-att-msg-${workThreadDeliveries.length}` };
-          },
-          setArchived: async () => {},
-        } as any;
-      }
-      if (id === GUILD_CHAN) {
-        return {
-          id,
-          guildId: GUILD_ID,
-          isTextBased: () => true,
-          send: async () => ({
-            id: "starter-att",
-            startThread: async () => ({ id: "wt-session-att" }),
-          }),
-          messages: {
-            fetch: async (messageId: string) => ({
-              id: messageId,
-              edit: async () => {},
-              delete: async () => {},
-            }),
-          },
-        } as any;
-      }
-      return origFetch(id);
-    };
+    const h = startMappedWorkThreadBot({ threadId: "wt-session-att" });
 
-    bot.hooks[0]!("s1", {
+    h.bot.hooks[0]!("s1", {
       type: "tool_execution_end",
       toolCallId: "tc-att-1",
       toolName: "bash",
@@ -558,9 +507,25 @@ describe("discord messageCreate routing (dedicated server mode)", () => {
     });
     await settle();
 
-    assert.equal(workThreadDeliveries.length, 1);
-    assert.equal(workThreadDeliveries[0]?.files?.[0]?.name, "output.txt");
-    assert.match(String(workThreadDeliveries[0]?.content ?? ""), /Full output attached as `output\.txt`/);
+    assert.equal(h.workThreadDeliveries.length, 1);
+    assert.equal(h.workThreadDeliveries[0]?.files?.[0]?.name, "output.txt");
+    assert.match(String(h.workThreadDeliveries[0]?.content ?? ""), /Full output attached as `output\.txt`/);
+  });
+
+  it("blocks Work Thread attachment uploads when the fetched thread belongs to another guild", async () => {
+    const h = startMappedWorkThreadBot({ threadId: "wt-cross-guild", threadGuildId: "other-guild" });
+
+    h.bot.hooks[0]!("s1", {
+      type: "tool_execution_end",
+      toolCallId: "tc-cross-guild",
+      toolName: "bash",
+      isError: false,
+      result: { content: [{ type: "text", text: "stdout line\n".repeat(300) }] },
+    });
+    await settle();
+
+    assert.equal(h.workThreadDeliveries.length, 0, "must never deliver attachments or fallback text to a thread outside the configured guild");
+    assert.match(readLogs(), /blocked discord work-thread attachment outside configured guild/);
   });
 
   it("blocks outbound delivery to channels outside the configured guild (legacy DM guard)", async () => {

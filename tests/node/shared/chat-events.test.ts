@@ -269,4 +269,40 @@ describe("chat-redact secret scrubbing", () => {
     assert.doesNotMatch(output, /ghp_Z+/);
     assert.match(output, /\[REDACTED:TRUNCATED\]$/);
   });
+
+  it("redacts unquoted YAML secret fields", () => {
+    const val = "yaml".concat("val123456"); // pragma: allowlist secret
+    const output = redactChatSecrets(`api_key: ${val}\nhost: localhost`, { env: {} });
+
+    assert.equal(output.includes(val), false);
+    assert.match(output, /api_key: \[REDACTED\]/);
+    assert.match(output, /host: localhost/);
+  });
+
+  it("redacts quoted YAML secret fields", () => {
+    const valA = "yaml".concat("client123456"); // pragma: allowlist secret
+    const valB = "yaml".concat("pass987654"); // pragma: allowlist secret
+    const output = redactChatSecrets(`client_secret: "${valA}"\n  db_password: '${valB}'`, { env: {} });
+
+    assert.equal(output.includes(valA), false);
+    assert.equal(output.includes(valB), false);
+    assert.match(output, /client_secret: "\[REDACTED\]"/);
+    assert.match(output, /db_password: '\[REDACTED\]'/);
+  });
+
+  it("redacts quoted Cookie headers", () => {
+    const cookieVal = "session=".concat("COOKIEVAL123456"); // pragma: allowlist secret
+    const output = redactChatSecrets(`Cookie: "${cookieVal}"`, { env: {} });
+
+    assert.equal(output.includes("COOKIEVAL123456"), false);
+    assert.match(output, /Cookie: "\[REDACTED:COOKIE\]"/);
+  });
+
+  it("redacts quoted Authorization headers", () => {
+    const b64 = "dXNlcjpw".concat("YXNzd29yZA=="); // pragma: allowlist secret
+    const output = redactChatSecrets(`Authorization: "Basic ${b64}"`, { env: {} });
+
+    assert.equal(output.includes(b64), false);
+    assert.match(output, /Authorization: "Basic \[REDACTED:AUTH\]"/);
+  });
 });
