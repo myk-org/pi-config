@@ -1977,6 +1977,37 @@ def _read_deployed_stamp(out: Path, git: Any, *, repo_path: str = "") -> dict[st
     }
 
 
+def _local_commit_exists(git: Any, sha: str) -> bool | None:
+    """Return True if ``sha`` resolves to a local commit, False if absent, None on git error."""
+    rc, _, err = git("rev-parse", "--verify", "--quiet", f"{sha}^{{commit}}")
+    if rc == 0:
+        return True
+    # `run()` returns rc=1 with non-empty stderr on TimeoutExpired/OSError;
+    # git's `--quiet` missing-object exit is rc=1 with empty stderr.
+    if rc == 1 and not err.strip():
+        return False
+    return None
+
+
+def _is_ancestor_of_local(git: Any, pr_head: str, target_sha: str, *, pr_head_local: bool | None) -> bool | None:
+    """Return whether ``pr_head`` is an ancestor of already-verified local commit ``target_sha``.
+
+    A valid hex commit absent from the local object DB cannot be an ancestor of a local commit
+    (git object-graph closure), so ``pr_head_local is False`` cleanly returns ``False``.
+    Returns ``None`` only for invalid/missing SHAs or genuine git execution/timeout errors.
+    """
+    if pr_head_local is False:
+        return False
+    if pr_head_local is None:
+        return None
+    rc, _, err = git("merge-base", "--is-ancestor", pr_head, target_sha)
+    if rc == 0:
+        return True
+    if rc == 1 and not err.strip():
+        return False
+    return None
+
+
 def collect_stage(
     repo_path: str,
     out: Path,
@@ -2042,17 +2073,13 @@ def collect_stage(
             pr["stage_status"] = None
             continue
         pr_head = str(pr.get("head") or "").strip()
-        valid_pr_head = bool(_HEX_SHA_RE.fullmatch(pr_head))
-        rc = git("merge-base", "--is-ancestor", pr_head, head)[0] if valid_pr_head else 128
-        in_stage = rc == 0 if rc in (0, 1) else None
-        pr_deployed: bool | None
-        if not deployed_sha_full:
-            pr_deployed = False
-        elif not valid_pr_head:
-            pr_deployed = None
-        else:
-            dep_rc = git("merge-base", "--is-ancestor", pr_head, deployed_sha_full)[0]
-            pr_deployed = dep_rc == 0 if dep_rc in (0, 1) else None
+        pr_head_local = _local_commit_exists(git, pr_head) if _HEX_SHA_RE.fullmatch(pr_head) else None
+        in_stage = _is_ancestor_of_local(git, pr_head, head, pr_head_local=pr_head_local)
+        pr_deployed = (
+            False
+            if not deployed_sha_full
+            else _is_ancestor_of_local(git, pr_head, deployed_sha_full, pr_head_local=pr_head_local)
+        )
         pr["stage_status"] = {
             "branch": stage_branch,
             "in_stage": in_stage,

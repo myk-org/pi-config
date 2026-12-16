@@ -4372,6 +4372,48 @@ def test_stage_status_marks_stage_head_deployed_when_descendant_commit_deployed(
     assert stage_data["deployed"]["matches_stage_head"] is True
 
 
+def test_stage_status_marks_unfetched_pr_head_not_in_stage(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    repo_dir = tmp_path / "repo"
+    _init_git_repo(repo_dir, with_stage=True)
+    out = tmp_path / "out"
+    out.mkdir()
+    unfetched_sha = "abcdef0123456789abcdef0123456789abcdef01"  # pragma: allowlist secret
+    pr = _make_pr_stub(20, branch="feat/unfetched", head=unfetched_sha, head_short=unfetched_sha[:8])
+    stage_data = sp.collect_stage(str(repo_dir), out, [pr], stage_branch="stage")
+
+    assert pr["stage_status"] is not None
+    assert pr["stage_status"]["in_stage"] is False
+    assert stage_data["prs"][0]["in_stage"] is False
+
+    rendered, rc = _render_and_verify(monkeypatch, out, _stage_payload([pr], stage_data))
+    assert rc == 0
+    assert ">not in stage</span>" in rendered
+    assert ">stage: ?</span>" not in rendered
+
+
+def test_stage_status_marks_unfetched_pr_head_not_deployed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    repo_dir = tmp_path / "repo"
+    head = _init_git_repo(repo_dir, with_stage=True)
+    out = tmp_path / "out"
+    out.mkdir()
+    (out / "deployed.json").write_text(
+        json.dumps({"sha": head, "branch": "stage", "deployed_at": "2026-05-02T00:00:00Z"}),
+        encoding="utf-8",
+    )
+    unfetched_sha = "abcdef0123456789abcdef0123456789abcdef01"  # pragma: allowlist secret
+    pr = _make_pr_stub(23, branch="feat/unfetched-dep", head=unfetched_sha, head_short=unfetched_sha[:8])
+    stage_data = sp.collect_stage(str(repo_dir), out, [pr], stage_branch="stage")
+
+    assert pr["stage_status"] is not None
+    assert pr["stage_status"]["deployed"] is False
+    assert stage_data["prs"][0]["deployed"] is False
+
+    rendered, rc = _render_and_verify(monkeypatch, out, _stage_payload([pr], stage_data))
+    assert rc == 0
+    assert ">not deployed</span>" in rendered
+    assert ">deploy: ?</span>" not in rendered
+
+
 def test_stage_status_marks_pr_deployed_unknown_on_git_error(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     repo_dir = tmp_path / "repo"
     head = _init_git_repo(repo_dir, with_stage=True)
@@ -4381,8 +4423,20 @@ def test_stage_status_marks_pr_deployed_unknown_on_git_error(tmp_path: Path, mon
         json.dumps({"sha": head, "branch": "stage", "deployed_at": "2026-05-02T00:00:00Z"}),
         encoding="utf-8",
     )
-    missing_sha = "abcdef0123456789abcdef0123456789abcdef01"  # pragma: allowlist secret
-    pr = _make_pr_stub(20, branch="feat/unfetched", head=missing_sha, head_short=missing_sha[:8])
+    real_run = sp.run
+
+    def flaky_run(
+        cmd: list[str],
+        timeout: int = 120,
+        stdin: str | None = None,
+        cwd: str | None = None,
+    ) -> tuple[int, str, str]:
+        if "merge-base" in cmd and "--is-ancestor" in cmd:
+            return 1, "", "TimeoutExpired: git merge-base timed out"
+        return real_run(cmd, timeout=timeout, stdin=stdin, cwd=cwd)
+
+    monkeypatch.setattr(sp, "run", flaky_run)
+    pr = _make_pr_stub(24, branch="feat/git-error", head=head, head_short=head[:8])
     stage_data = sp.collect_stage(str(repo_dir), out, [pr], stage_branch="stage")
 
     assert pr["stage_status"] is not None
