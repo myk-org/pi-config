@@ -26,14 +26,15 @@ import {
   buildDiffEmbed,
   buildErrorEmbed,
   buildPromptEmbed,
+  buildStatusEmbed,
   buildTasksEmbed,
   chunkDiscordText,
   computeContextPercent,
-  DISCORD_PROMPT_EMBED_MAX_BODY,
   DISCORD_TEXT_LIMIT,
-  formatDiscordTimestamp,
   NO_MENTIONS,
+  splitPromptForEmbed,
   truncateLine,
+  type DiffUnavailableReason,
   type DiscordEmbedPayload,
 } from "./discord-format.ts";
 import {
@@ -245,8 +246,7 @@ export function setupDiscordBot(opts: {
     REST, Routes, SlashCommandBuilder,
     ActionRowBuilder, ButtonBuilder, ButtonStyle,
     StringSelectMenuBuilder, ModalBuilder, TextInputBuilder, TextInputStyle,
-    ContainerBuilder, TextDisplayBuilder, SeparatorBuilder, MessageFlags,
-    SeparatorSpacingSize, ApplicationIntegrationType, InteractionContextType,
+    MessageFlags, ApplicationIntegrationType, InteractionContextType,
     ContextMenuCommandBuilder, ApplicationCommandType,
     ChannelType, OverwriteType, PermissionsBitField, ThreadAutoArchiveDuration,
   } = _require("discord.js");
@@ -603,6 +603,20 @@ export function setupDiscordBot(opts: {
     return resolved.url;
   }
 
+  async function resolveUsableDiffUrl(session: any): Promise<{ url: string | null; reason?: DiffUnavailableReason }> {
+    const diff = resolveDiscordDiffUrl(session?.diffPort, { cwd: session?.cwd });
+    if (!diff) return { url: null, reason: "none" };
+    if (diff.isLoopback) {
+      log.debug("omitting loopback-only diff url for discord", { url: diff.url });
+      return { url: null, reason: "loopback" };
+    }
+    if (!(await isReachable(diff.url))) {
+      log.debug("omitting unreachable diff url for discord", { url: diff.url });
+      return { url: null, reason: "unreachable" };
+    }
+    return { url: diff.url };
+  }
+
   function inboxDir(cwd: string | undefined): string {
     const base = cwd && cwd.trim() ? cwd : process.cwd();
     return `${base}/.pi/tmp/discord-inbox`;
@@ -948,7 +962,7 @@ export function setupDiscordBot(opts: {
           if (error?.code === 10008 || error?.status === 404 || /unknown message/i.test(String(error))) {
             return "not_found";
           }
-          log.debug("discord header card edit failed", { channelId, messageId, error: String(error) });
+          log.warn("discord header card edit failed", { channelId, messageId, error: String(error) });
           return "error";
         }
       },
@@ -962,7 +976,7 @@ export function setupDiscordBot(opts: {
           await message.pin("Pi live Session Header Card");
           return true;
         } catch (error) {
-          log.debug("discord header card pin failed (missing Manage Messages?)", {
+          log.warn("discord header card pin failed (missing Manage Messages?)", {
             channelId,
             messageId,
             error: String(error),
@@ -1143,40 +1157,35 @@ export function setupDiscordBot(opts: {
         const projectName = sessionMeta?.projectName ?? deriveProjectName(toGuildSessionDescriptor(prompt.sessionId, sessionObj));
         const deliveries: Array<Promise<boolean>> = [];
 
-        const useEmbed = body.length <= DISCORD_PROMPT_EMBED_MAX_BODY;
-        const promptEmbed = useEmbed
-          ? buildPromptEmbed({
-              body,
-              projectName,
-              channelName: sessionMeta?.channelName ?? null,
-              sessionChannelId,
-              createdAt: prompt.createdAt,
-            })
-          : null;
+        const { prefixChunks, embedBody } = splitPromptForEmbed(body);
+        const promptEmbed = buildPromptEmbed({
+          body: embedBody,
+          projectName,
+          channelName: sessionMeta?.channelName ?? null,
+          sessionChannelId,
+          createdAt: prompt.createdAt,
+        });
 
         if (sessionChannelId && sessionChannelId !== askChannelId) {
           deliveries.push(
-            (promptEmbed
-              ? sendEmbed(sessionChannelId, promptEmbed, { components: controls })
-              : sendText(sessionChannelId, body, controls)
-            ).then(async (sentId) => {
+            (async () => {
+              for (const chunk of prefixChunks) {
+                await sendText(sessionChannelId, chunk);
+              }
+              const sentId = await sendEmbed(sessionChannelId, promptEmbed, { components: controls });
               if (!sentId) return false;
               await mirroredPrompts.attachMessage(key, {
                 channelId: sessionChannelId,
                 messageId: sentId,
-                body,
-                ...(promptEmbed
-                  ? {
-                      usesEmbed: true,
-                      projectName,
-                      channelName: sessionMeta?.channelName ?? null,
-                      sessionChannelId,
-                      createdAt: prompt.createdAt,
-                    }
-                  : {}),
+                body: embedBody,
+                usesEmbed: true,
+                projectName,
+                channelName: sessionMeta?.channelName ?? null,
+                sessionChannelId,
+                createdAt: prompt.createdAt,
               });
               return true;
-            }),
+            })(),
           );
         }
         if (askChannelId) {
@@ -1188,40 +1197,30 @@ export function setupDiscordBot(opts: {
             mentionUserIds: askMentionUsers,
             body: "",
           }).trimEnd();
-          const askBody = formatAskUserMirrorBody({
-            projectName,
-            channelName: sessionMeta?.channelName ?? null,
-            sessionChannelId,
-            mentionUserIds: askMentionUsers,
-            body,
-          });
           deliveries.push(
-            (promptEmbed
-              ? sendEmbed(askChannelId, promptEmbed, {
-                  content: askHeader,
-                  components: controls,
-                  mentionUsers: askMentionUsers,
-                })
-              : sendText(askChannelId, askBody, controls, { mentionUsers: askMentionUsers })
-            ).then(async (sentId) => {
+            (async () => {
+              for (const chunk of prefixChunks) {
+                await sendText(askChannelId, chunk, [], { suppressNotifications: true });
+              }
+              const sentId = await sendEmbed(askChannelId, promptEmbed, {
+                content: askHeader,
+                components: controls,
+                mentionUsers: askMentionUsers,
+              });
               if (!sentId) return false;
               await mirroredPrompts.attachMessage(key, {
                 channelId: askChannelId,
                 messageId: sentId,
-                body: promptEmbed ? body : askBody,
-                ...(promptEmbed
-                  ? {
-                      contentHeader: askHeader,
-                      usesEmbed: true,
-                      projectName,
-                      channelName: sessionMeta?.channelName ?? null,
-                      sessionChannelId,
-                      createdAt: prompt.createdAt,
-                    }
-                  : {}),
+                body: embedBody,
+                contentHeader: askHeader,
+                usesEmbed: true,
+                projectName,
+                channelName: sessionMeta?.channelName ?? null,
+                sessionChannelId,
+                createdAt: prompt.createdAt,
               });
               return true;
-            }),
+            })(),
           );
         }
         const results = await Promise.all(deliveries);
@@ -1245,13 +1244,15 @@ export function setupDiscordBot(opts: {
         return;
       }
 
-      const sentId = body.length <= DISCORD_PROMPT_EMBED_MAX_BODY
-        ? await sendEmbed(
-            targetChannelId,
-            buildPromptEmbed({ body, createdAt: prompt.createdAt }),
-            { components: controls },
-          )
-        : await sendText(targetChannelId, body, controls);
+      const { prefixChunks, embedBody } = splitPromptForEmbed(body);
+      for (const chunk of prefixChunks) {
+        await sendText(targetChannelId, chunk);
+      }
+      const sentId = await sendEmbed(
+        targetChannelId,
+        buildPromptEmbed({ body: embedBody, createdAt: prompt.createdAt }),
+        { components: controls },
+      );
       if (!sentId) log.warn("question could not be delivered", { promptId: prompt.id, session: prompt.sessionId });
       else log.info("question delivered with controls", { promptId: prompt.id, controls: controls.length });
     },
@@ -1408,24 +1409,25 @@ export function setupDiscordBot(opts: {
       return;
     }
     const isReplaying = piClients.get(sessionId)?.replaying === true;
+    const activeTurnId = guildRuntimeState.streams?.[sessionId]?.turnId;
     if (!isReplaying) {
       if (event?.type === "agent_start") {
         scheduleHeaderRefresh(sessionId, { working: true });
       } else if (event?.type === "agent_end" || event?.type === "agent_settled") {
         if (event?.error || event?.isError === true || event?.stopReason === "error" || event?.aborted === true) {
-          turnReactions.markError(sessionId);
+          turnReactions.markError(sessionId, activeTurnId);
         }
         scheduleHeaderRefresh(sessionId, { working: false });
       } else if (event?.type === "message_end" || event?.type === "turn_end") {
         const errText = extractErrorText(event);
         if (errText) {
-          turnReactions.markError(sessionId);
+          turnReactions.markError(sessionId, activeTurnId);
           postSessionErrorEmbed(sessionId, errText);
         }
         scheduleHeaderRefresh(sessionId);
       } else if (event?.type === "error") {
         const errText = extractErrorText(event);
-        turnReactions.markError(sessionId);
+        turnReactions.markError(sessionId, activeTurnId);
         if (errText) postSessionErrorEmbed(sessionId, errText);
       }
     }
@@ -1705,53 +1707,38 @@ export function setupDiscordBot(opts: {
   }
 
   async function statusCard(session: any, sessionId: string): Promise<any> {
-    const state = session.active ? (session.working ? "working" : "idle") : "detached";
-    const badge = session.working ? "🔵" : session.active ? "🟢" : "⚫";
+    const state = session.active ? (session.working ? "busy" : "idle") : "ended";
     const ctxPct = computeContextPercent(piClients.get(sessionId)?.viewState?.tokens, session.contextWindow);
     const openTasks = sessionOpenTasks.has(sessionId) ? sessionOpenTasks.get(sessionId)! : null;
-    const startedTs = formatDiscordTimestamp(session.startedAt, "R");
-    const updatedTs = formatDiscordTimestamp(Date.now(), "R");
-    const container = new ContainerBuilder()
-      .addTextDisplayComponents(
-        new TextDisplayBuilder().setContent(`# ${badge} ${router.sessionName(sessionId)}`),
-      )
-      .addTextDisplayComponents(
-        new TextDisplayBuilder().setContent(
-          `**${state}** · ${session.model || "—"}${session.thinkingLevel ? ` · thinking ${session.thinkingLevel}` : ""}`,
-        ),
-      )
-      .addSeparatorComponents(new SeparatorBuilder().setDivider(true).setSpacing(SeparatorSpacingSize.Small))
-      .addTextDisplayComponents(
-        new TextDisplayBuilder().setContent([
-          session.branch ? `**Branch:** \`${session.branch}\`` : null,
-          ctxPct !== null ? `**Context:** ${ctxPct.toFixed(1)}%` : null,
-          openTasks !== null ? `**Open Tasks:** ${openTasks}` : null,
-          startedTs ? `**Started:** ${startedTs}` : null,
-          updatedTs ? `**Updated:** ${updatedTs}` : null,
-          `**CWD:** \`${session.cwd}\``,
-          session.supportsImages === undefined ? null : `**Images:** ${session.supportsImages ? "supported" : "not supported"}`,
-          session.container ? "**Container:** 📦" : null,
-        ].filter(Boolean).join("\n")),
-      );
+    const embed = buildStatusEmbed({
+      sessionName: router.sessionName(sessionId),
+      state,
+      model: session.model ?? null,
+      thinkingLevel: session.thinkingLevel ?? null,
+      branch: session.branch ?? null,
+      cwd: session.cwd ?? null,
+      contextPercent: ctxPct,
+      openTasks,
+      supportsImages: session.supportsImages,
+      container: Boolean(session.container),
+      startedAt: session.startedAt ?? null,
+      updatedAt: Date.now(),
+    });
 
     const links: any[] = [];
-    const candidates: Array<{ label: string; url: string }> = [];
     const dashboard = dashboardUrl();
-    if (dashboard) candidates.push({ label: "Dashboard", url: dashboard });
-    const diff = resolveDiscordDiffUrl(session.diffPort, { cwd: session.cwd });
-    if (diff) {
-      candidates.push({ label: "Diff", url: diff.url });
+    const [dashboardOk, usableDiff] = await Promise.all([
+      dashboard ? isReachable(dashboard) : Promise.resolve(false),
+      resolveUsableDiffUrl(session),
+    ]);
+    if (dashboard && dashboardOk) {
+      links.push(new ButtonBuilder().setLabel("Dashboard").setStyle(ButtonStyle.Link).setURL(dashboard));
     }
-    const reachable = await Promise.all(candidates.map((candidate) => isReachable(candidate.url)));
-    candidates.forEach((candidate, index) => {
-      if (reachable[index]) {
-        links.push(new ButtonBuilder().setLabel(candidate.label).setStyle(ButtonStyle.Link).setURL(candidate.url));
-      } else {
-        log.debug("skipping unreachable link", { label: candidate.label, url: candidate.url });
-      }
-    });
-    if (links.length) container.addActionRowComponents(new ActionRowBuilder().addComponents(...links.slice(0, 5)));
-    return { components: [container], flags: MessageFlags.IsComponentsV2 | MessageFlags.Ephemeral };
+    if (usableDiff.url) {
+      links.push(new ButtonBuilder().setLabel("Diff").setStyle(ButtonStyle.Link).setURL(usableDiff.url));
+    }
+    const components = links.length ? [new ActionRowBuilder().addComponents(...links.slice(0, 5))] : [];
+    return { embeds: [embed], components, ephemeral: true, ...NO_MENTIONS };
   }
 
   // ── Interactions ─────────────────────────────────────────────────────────
@@ -1939,26 +1926,27 @@ export function setupDiscordBot(opts: {
         }
         if (action === "diff") {
           const targetSession = targetClient.session;
-          const diff = resolveDiscordDiffUrl(targetSession?.diffPort, { cwd: targetSession?.cwd });
+          const usableDiff = await resolveUsableDiffUrl(targetSession);
           const components: any[] = [];
-          if (diff && await isReachable(diff.url)) {
+          if (usableDiff.url) {
             components.push(
               new ActionRowBuilder().addComponents(
-                new ButtonBuilder().setLabel("Open Diff").setStyle(ButtonStyle.Link).setURL(diff.url),
+                new ButtonBuilder().setLabel("Open Diff").setStyle(ButtonStyle.Link).setURL(usableDiff.url),
               ),
             );
           }
           await replyEphemeral({
             embeds: [buildDiffEmbed({
               sessionName: router.sessionName(boundGuildSessionId),
-              url: diff?.url ?? null,
+              url: usableDiff.url,
+              unavailableReason: usableDiff.reason,
               branch: targetSession?.branch ?? null,
               updatedAt: Date.now(),
             })],
             components,
             ...NO_MENTIONS,
           });
-          log.info("header card diff clicked", { userId: interaction.user.id, sessionId: boundGuildSessionId, hasDiff: Boolean(diff) });
+          log.info("header card diff clicked", { userId: interaction.user.id, sessionId: boundGuildSessionId, hasDiff: Boolean(usableDiff.url) });
           return;
         }
         return;
@@ -2286,19 +2274,20 @@ export function setupDiscordBot(opts: {
     }
 
     if (name === "diff") {
-      const diff = resolveDiscordDiffUrl(session.diffPort, { cwd: session.cwd });
+      const usableDiff = await resolveUsableDiffUrl(session);
       const components: any[] = [];
-      if (diff && await isReachable(diff.url)) {
+      if (usableDiff.url) {
         components.push(
           new ActionRowBuilder().addComponents(
-            new ButtonBuilder().setLabel("Open Diff").setStyle(ButtonStyle.Link).setURL(diff.url),
+            new ButtonBuilder().setLabel("Open Diff").setStyle(ButtonStyle.Link).setURL(usableDiff.url),
           ),
         );
       }
       await interaction.reply({
         embeds: [buildDiffEmbed({
           sessionName: router.sessionName(watched),
-          url: diff?.url ?? null,
+          url: usableDiff.url,
+          unavailableReason: usableDiff.reason,
           branch: session.branch ?? null,
           updatedAt: Date.now(),
         })],

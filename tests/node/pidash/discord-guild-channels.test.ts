@@ -58,10 +58,12 @@ import {
   buildErrorEmbed,
   buildPromptEmbed,
   buildSessionHeaderEmbed,
+  buildStatusEmbed,
   buildTasksEmbed,
   computeContextPercent,
   DISCORD_EMBED_COLORS,
   formatDiscordTimestamp,
+  splitPromptForEmbed,
 } from "../../../extensions/pidash/discord-format.ts";
 import { headerButtonSessionTag } from "../../../extensions/pidash/discord-prompt-controls.ts";
 import type {
@@ -2532,6 +2534,49 @@ describe("setupDiscordBot dedicated guild channel mode wiring", () => {
       assert.match(String(headerReplies[0]?.content ?? ""), /Stop sent/);
       assert.equal(sentToPi.at(-1)?.payload.command, "abort");
 
+      // Header card Tasks button routes tasks-list RPC and replies ephemerally with a color-coded Tasks embed
+      let tasksUpdateCalled = false;
+      let tasksDeferred = false;
+      const tasksEdits: any[] = [];
+      const tasksInteractionPromise = Promise.all(
+        clientInstance.listeners("interactionCreate").map((listener: any) =>
+          listener({
+            user: { id: "allowed-user", username: "alice" },
+            guildId: "guild-99",
+            channelId: alphaChannelId,
+            message: { id: headerMessageId },
+            customId: `header-tasks:${sessionTag}`,
+            isButton: () => true,
+            isStringSelectMenu: () => false,
+            isRepliable: () => true,
+            get deferred() { return tasksDeferred; },
+            replied: false,
+            deferReply: async () => { tasksDeferred = true; },
+            editReply: async (p: any) => { tasksEdits.push(p); },
+            update: async () => { tasksUpdateCalled = true; },
+          }),
+        ),
+      );
+      await new Promise((r) => setTimeout(r, 15));
+      const tasksCmd = sentToPi.filter((s) => s.payload.command === "tasks-list").at(-1);
+      assert.ok(tasksCmd, "expected header Tasks button to send tasks-list command");
+      for (const hook of piEventHooks) {
+        hook("101:/work/alpha", {
+          type: "tasks-list",
+          requestId: tasksCmd.payload.requestId,
+          tasks: [
+            { id: "1", subject: "Wire header card", status: "in_progress" },
+            { id: "2", subject: "Close #1828", status: "pending" },
+          ],
+        });
+      }
+      await tasksInteractionPromise;
+      assert.equal(tasksUpdateCalled, false, "header Tasks button must NEVER overwrite the pinned header card via update()");
+      assert.equal(tasksDeferred, true);
+      assert.equal(tasksEdits[0]?.embeds?.[0]?.color, DISCORD_EMBED_COLORS.busy);
+      assert.match(String(tasksEdits[0]?.embeds?.[0]?.title ?? ""), /\(2 open\)/);
+      assert.match(String(tasksEdits[0]?.embeds?.[0]?.description ?? ""), /Wire header card/);
+
       const diffReplies: any[] = [];
       for (const listener of clientInstance.listeners("interactionCreate")) {
         await listener({
@@ -2550,15 +2595,48 @@ describe("setupDiscordBot dedicated guild channel mode wiring", () => {
       assert.match(String(diffReplies[0]?.embeds?.[0]?.title ?? ""), /Diff/);
       assert.match(String(diffReplies[0]?.embeds?.[0]?.description ?? ""), /<t:\d+:R>/);
 
-      // Session error event posts a red error embed with <t:UNIX:R>
+      // /status replies ephemerally with a color-coded Embed (green idle) and <t:UNIX:R>
+      const statusReplies: any[] = [];
+      for (const listener of clientInstance.listeners("interactionCreate")) {
+        await listener({
+          user: { id: "allowed-user", username: "alice" },
+          guildId: "guild-99",
+          channelId: alphaChannelId,
+          commandName: "status",
+          isChatInputCommand: () => true,
+          isRepliable: () => true,
+          reply: async (p: any) => statusReplies.push(p),
+        });
+      }
+      assert.equal(statusReplies[0]?.ephemeral, true);
+      assert.equal(statusReplies[0]?.embeds?.[0]?.color, DISCORD_EMBED_COLORS.idle);
+      assert.ok(statusReplies[0]?.embeds?.[0]?.fields?.some((f: any) => f.name === "Updated" && /<t:\d+:R>/.test(f.value)));
+
+      // Session error event posts a red error embed with <t:UNIX:R>, suppresses duplicate within 5s, and posts distinct errors
+      const errCountBefore = (sentByChannel.get(alphaChannelId) ?? []).filter(
+        (m) => m.embeds?.[0]?.color === DISCORD_EMBED_COLORS.error,
+      ).length;
       for (const hook of piEventHooks) {
+        hook("101:/work/alpha", { type: "error", error: "provider rate limit" });
         hook("101:/work/alpha", { type: "error", error: "provider rate limit" });
       }
       await new Promise((r) => setTimeout(r, 15));
-      const errMsg = (sentByChannel.get(alphaChannelId) ?? []).find((m) => m.embeds?.[0]?.color === DISCORD_EMBED_COLORS.error);
-      assert.ok(errMsg, "expected red error embed in session channel");
+      const errMsgsAfterDup = (sentByChannel.get(alphaChannelId) ?? []).filter(
+        (m) => m.embeds?.[0]?.color === DISCORD_EMBED_COLORS.error,
+      );
+      assert.equal(errMsgsAfterDup.length, errCountBefore + 1, "duplicate error text within 5s must be suppressed");
+      const errMsg = errMsgsAfterDup.at(-1)!;
       assert.match(String(errMsg.embeds?.[0]?.description ?? ""), /provider rate limit/);
       assert.match(String(errMsg.embeds?.[0]?.description ?? ""), /<t:\d+:R>/);
+
+      for (const hook of piEventHooks) {
+        hook("101:/work/alpha", { type: "error", error: "context window exceeded" });
+      }
+      await new Promise((r) => setTimeout(r, 15));
+      const errMsgsAfterDistinct = (sentByChannel.get(alphaChannelId) ?? []).filter(
+        (m) => m.embeds?.[0]?.color === DISCORD_EMBED_COLORS.error,
+      );
+      assert.equal(errMsgsAfterDistinct.length, errCountBefore + 2, "distinct error text must still post a red embed");
 
       // Interactive ask_user prompt delivers as amber embeds to BOTH #alpha and #ask-user (cold-start parity),
       // and answering from #ask-user resolves once and disables controls in #alpha.
@@ -2844,6 +2922,42 @@ describe("Discord embeds & <t:UNIX:R> formatting (#1828)", () => {
     assert.equal(diff.color, DISCORD_EMBED_COLORS.info);
     assert.ok(diff.description?.includes("http://192.168.1.5:19191"));
     assert.ok(diff.description?.includes("<t:1750000000:R>"));
+
+    const loopbackDiff = buildDiffEmbed({
+      sessionName: "pi-config",
+      url: null,
+      unavailableReason: "loopback",
+      updatedAt: 1_750_000_000_000,
+    });
+    assert.equal(loopbackDiff.color, DISCORD_EMBED_COLORS.ended);
+    assert.match(loopbackDiff.description ?? "", /loopback/i);
+    assert.equal((loopbackDiff.description ?? "").includes("http://"), false);
+
+    const status = buildStatusEmbed({
+      sessionName: "pi-config",
+      state: "busy",
+      model: "gemini-4-neon",
+      thinkingLevel: "high",
+      branch: "feat/1828",
+      cwd: "/git/pi-config",
+      contextPercent: 51.2,
+      openTasks: 3,
+      startedAt: 1_750_000_000_000,
+      updatedAt: 1_750_000_120_000,
+    });
+    assert.equal(status.color, DISCORD_EMBED_COLORS.busy);
+    assert.ok(status.fields?.some((f) => f.name === "Context" && f.value === "51.2%"));
+    assert.ok(status.fields?.some((f) => f.name === "Started" && f.value === "<t:1750000000:R>"));
+  });
+
+  it("splits long prompts into prefix chunks plus an embed body so amber embeds are never lost", () => {
+    const longBody = Array.from({ length: 120 }, (_, i) => `line-${i}: ${"x".repeat(40)}`).join("\n");
+    const split = splitPromptForEmbed(longBody);
+    assert.ok(split.prefixChunks.length >= 1);
+    assert.ok(split.embedBody.length > 0 && split.embedBody.length <= 2000);
+    assert.ok(split.prefixChunks.every((c) => c.length <= 2000));
+    const embed = buildPromptEmbed({ body: split.embedBody, createdAt: 1_750_000_000_000 });
+    assert.equal(embed.color, DISCORD_EMBED_COLORS.prompt);
   });
 
   it("ignores updatedAt in sessionHeaderFingerprint so unchanged refreshes skip edits", () => {
@@ -3052,10 +3166,17 @@ describe("createTurnReactionTracker (#1828)", () => {
     assert.deepEqual(ops, [`add:${REACTION_WORKING}`, `remove:${REACTION_WORKING}`, `add:${REACTION_ERROR}`]);
   });
 
-  it("fails soft when Add Reactions permission is missing", async () => {
+  it("fails soft when Add Reactions permission is missing and logs a warning", async () => {
+    const warnings: string[] = [];
     const tracker = createTurnReactionTracker({
       addReaction: async () => { throw new Error("Missing Permissions: Add Reactions"); },
       removeOwnReaction: async () => { throw new Error("Missing Permissions"); },
+      log: {
+        debug: () => {},
+        info: () => {},
+        warn: (msg) => { warnings.push(msg); },
+        error: () => {},
+      },
     });
 
     await assert.doesNotReject(async () => {
@@ -3063,5 +3184,166 @@ describe("createTurnReactionTracker (#1828)", () => {
       await tracker.finishTurn("s1", 2);
     });
     assert.equal(tracker.hasActiveTurn("s1"), false);
+    assert.ok(warnings.length >= 2, "recoverable reaction failures must log at warn level");
+  });
+
+  it("marks the active later turn ❌ without tainting an earlier completing turn ✅", async () => {
+    const ops: string[] = [];
+    const tracker = createTurnReactionTracker({
+      addReaction: async (_ch, msgId, emoji) => { ops.push(`${msgId}:add:${emoji}`); },
+      removeOwnReaction: async (_ch, msgId, emoji) => { ops.push(`${msgId}:remove:${emoji}`); },
+    });
+
+    await tracker.trackPrompt("s1", "ch-1", "msg-turn-0", 0);
+    await tracker.trackPrompt("s1", "ch-1", "msg-turn-1", 1);
+    // Error occurs on turn 1 (even without explicit turnId, newest unfinished turn is targeted)
+    tracker.markError("s1");
+    await tracker.finishTurn("s1", 0);
+    await tracker.finishTurn("s1", 1);
+
+    assert.ok(ops.includes(`msg-turn-0:add:${REACTION_SUCCESS}`), "turn 0 must still get ✅");
+    assert.ok(ops.includes(`msg-turn-1:add:${REACTION_ERROR}`), "turn 1 must get ❌");
+  });
+});
+
+describe("Session Header Card edge cases from Qodo review (#1828)", () => {
+  it("cancels a superseded pending debounce edit when the session returns to its published state", async () => {
+    const edited: SessionHeaderCardPayload[] = [];
+    const timers: Array<{ fn: () => void; cleared: boolean }> = [];
+    const mgr = createGuildChannelManager({
+      guildId: "g-rev",
+      cleanupMode: "keep",
+      allowedUsers: new Set(["u1"]),
+      allowAll: false,
+      getBotUserId: () => "bot-1",
+      listGuildChannels: async () => [],
+      createCategory: async (name) => ({ id: "c1", name, type: "category", parentId: null }),
+      createTextChannel: async ({ name, parentId, topic }) => ({ id: "ch1", name, type: "text", parentId, topic }),
+      moveChannelToCategory: async () => {},
+      deleteChannel: async () => {},
+      sendHeaderCard: async () => "hdr-1",
+      editHeaderCard: async (_ch, _msg, card) => {
+        edited.push(card);
+        return "ok";
+      },
+      headerUpdateDebounceMs: 2500,
+      setTimer: (fn) => {
+        const entry = { fn, cleared: false };
+        timers.push(entry);
+        return entry as any;
+      },
+      clearTimer: (h: any) => { if (h) h.cleared = true; },
+      isSessionLive: () => true,
+    });
+
+    const idleDesc = { sessionId: "s-rev", cwd: "/git/pi-config", working: false, model: "claude" };
+    await mgr.ensureSessionChannel(idleDesc);
+
+    // idle -> busy -> idle within debounce window
+    await mgr.updateSessionHeaderCard({ ...idleDesc, working: true });
+    assert.equal(timers.length, 1);
+    assert.equal(timers[0]!.cleared, false);
+
+    await mgr.updateSessionHeaderCard(idleDesc);
+    assert.equal(timers[0]!.cleared, true, "returning to last published state must cancel pending debounce timer");
+    // Even if timer callback were invoked, pending card was cleared
+    timers[0]!.fn();
+    await new Promise((r) => setImmediate(r));
+    assert.equal(edited.length, 0, "superseded busy card must never be published");
+    mgr.dispose();
+  });
+
+  it("posts and pins a live header card for an existing non-empty channel without headerMessageId and recreates on not_found", async () => {
+    const channels: GuildChannelRecord[] = [
+      { id: "cat-pi", name: "pi-config", type: "category", parentId: null },
+      { id: "ch-legacy", name: "pi-config", type: "text", parentId: "cat-pi", topic: encodeSessionTopic("s-leg", "/git/pi-config") },
+    ];
+    let seq = 0;
+    const pinned: string[] = [];
+    const warnings: string[] = [];
+    let persisted: Record<string, PersistedGuildChannel> = {};
+
+    const mgr = createGuildChannelManager({
+      guildId: "g-leg",
+      cleanupMode: "keep",
+      allowedUsers: new Set(["u1"]),
+      allowAll: false,
+      getBotUserId: () => "bot-1",
+      listGuildChannels: async () => channels.map((c) => ({ ...c })),
+      createCategory: async (name) => ({ id: `cat-${name}`, name, type: "category", parentId: null }),
+      createTextChannel: async ({ name, parentId, topic }) => ({ id: `ch-${name}`, name, type: "text", parentId, topic }),
+      moveChannelToCategory: async () => {},
+      deleteChannel: async () => {},
+      hasChannelMessages: async () => true, // non-empty legacy channel
+      sendHeaderCard: async () => `hdr-new-${++seq}`,
+      editHeaderCard: async () => "not_found",
+      pinChannelMessage: async (_ch, msgId) => { pinned.push(msgId); },
+      headerUpdateDebounceMs: 0,
+      isSessionLive: () => true,
+      onMappingsChanged: (m) => { persisted = m; },
+      log: { debug: () => {}, info: () => {}, warn: (msg) => { warnings.push(msg); }, error: () => {} },
+    });
+
+    const mapped = await mgr.ensureSessionChannel({ sessionId: "s-leg", cwd: "/git/pi-config", working: false });
+    assert.equal(mapped?.headerMessageId, "hdr-new-1", "existing non-empty channel must gain a pinned header card");
+    assert.deepEqual(pinned, ["hdr-new-1"]);
+
+    // Subsequent edit hitting 404/not_found recreates and pins a replacement card
+    await mgr.updateSessionHeaderCard({ sessionId: "s-leg", cwd: "/git/pi-config", working: true }, { immediate: true });
+    assert.equal(persisted["s-leg"]?.headerMessageId, "hdr-new-2");
+    assert.deepEqual(pinned, ["hdr-new-1", "hdr-new-2"]);
+    assert.ok(warnings.some((w) => w.includes("not found")));
+    mgr.dispose();
+  });
+
+  it("captures mid-flight state updates during initial channel creation so the posted header card is not stale", async () => {
+    const sentCards: SessionHeaderCardPayload[] = [];
+    let releaseCreate!: () => void;
+    const createGate = new Promise<void>((r) => { releaseCreate = r; });
+
+    const mgr = createGuildChannelManager({
+      guildId: "g-race",
+      cleanupMode: "keep",
+      allowedUsers: new Set(["u1"]),
+      allowAll: false,
+      getBotUserId: () => "bot-1",
+      listGuildChannels: async () => [],
+      createCategory: async (name) => ({ id: "c1", name, type: "category", parentId: null }),
+      createTextChannel: async ({ name, parentId, topic }) => {
+        await createGate;
+        return { id: "ch1", name, type: "text", parentId, topic };
+      },
+      moveChannelToCategory: async () => {},
+      deleteChannel: async () => {},
+      sendHeaderCard: async (_ch, card) => {
+        sentCards.push(card);
+        return "hdr-race-1";
+      },
+      editHeaderCard: async () => "ok",
+      headerUpdateDebounceMs: 0,
+      isSessionLive: () => true,
+    });
+
+    const ensureP = mgr.ensureSessionChannel({
+      sessionId: "s-race",
+      cwd: "/git/pi-config",
+      working: false,
+      contextPercent: 5,
+    });
+    await new Promise((r) => setImmediate(r));
+    // Early turn updates state while channel creation is still in flight
+    await mgr.updateSessionHeaderCard({
+      sessionId: "s-race",
+      cwd: "/git/pi-config",
+      working: true,
+      contextPercent: 48.2,
+    });
+    releaseCreate();
+    await ensureP;
+
+    assert.equal(sentCards.length, 1);
+    assert.equal(sentCards[0]?.state, "busy");
+    assert.ok(sentCards[0]?.embed.fields?.some((f) => f.name === "Context" && f.value === "48.2%"));
+    mgr.dispose();
   });
 });

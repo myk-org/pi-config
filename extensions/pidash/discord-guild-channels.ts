@@ -1245,6 +1245,57 @@ export function createGuildChannelManager(port: GuildChannelPort): GuildChannelM
     };
   }
 
+  async function postAndPinHeaderCard(
+    channelId: string,
+    session: GuildSessionDescriptor,
+    projectName: string,
+    ended = false,
+  ): Promise<string | null> {
+    if (!port.sendHeaderCard) return null;
+    const latestBeforeSend = latestDescriptors.get(session.sessionId) ?? session;
+    const { card, fingerprint } = buildHeaderPayload(latestBeforeSend, projectName, ended);
+    let msgId: string | null;
+    try {
+      msgId = await port.sendHeaderCard(channelId, card);
+    } catch (error) {
+      log.warn("failed to post session header card embed", {
+        channelId,
+        sessionId: session.sessionId,
+        error: String(error),
+      });
+      return null;
+    }
+    if (!msgId) return null;
+
+    lastHeaderFingerprint.set(session.sessionId, fingerprint);
+    const mapping = mappings.get(session.sessionId);
+    if (mapping && mapping.channelId === channelId) {
+      mapping.headerMessageId = msgId;
+      port.onMappingsChanged?.(snapshotMappings());
+    }
+    if (port.pinChannelMessage) {
+      try {
+        await port.pinChannelMessage(channelId, msgId);
+      } catch (pinError) {
+        log.warn("failed to pin session header card (missing Manage Messages?)", {
+          channelId,
+          messageId: msgId,
+          sessionId: session.sessionId,
+          error: String(pinError),
+        });
+      }
+    }
+    // If session state updated while the initial card send was in flight, schedule a debounced sync.
+    const latestAfterSend = latestDescriptors.get(session.sessionId);
+    if (latestAfterSend && !ended && port.editHeaderCard) {
+      const afterFp = buildHeaderPayload(latestAfterSend, projectName, false).fingerprint;
+      if (afterFp !== fingerprint) {
+        void updateSessionHeaderCard(latestAfterSend);
+      }
+    }
+    return msgId;
+  }
+
   async function flushHeaderCardUpdate(sessionId: string): Promise<void> {
     if (disposed || !port.editHeaderCard) return;
     const pending = pendingHeaderCard.get(sessionId);
@@ -1261,16 +1312,25 @@ export function createGuildChannelManager(port: GuildChannelPort): GuildChannelM
         const latest = mappings.get(sessionId);
         if (latest && latest.channelId === mapping.channelId && latest.headerMessageId === messageId) {
           delete latest.headerMessageId;
+          lastHeaderFingerprint.delete(sessionId);
           port.onMappingsChanged?.(snapshotMappings());
-          log.debug("pinned session header card not found; cleared headerMessageId", {
+          log.warn("pinned session header card not found; cleared headerMessageId", {
             sessionId,
             channelId: mapping.channelId,
             messageId,
           });
+          if (!pending.card.ended && port.sendHeaderCard && latest.status === "active") {
+            const desc = latestDescriptors.get(sessionId) ?? {
+              sessionId,
+              cwd: latest.cwd ?? null,
+              working: pending.card.working,
+            };
+            await postAndPinHeaderCard(latest.channelId, desc, latest.projectName ?? deriveProjectName(desc), false);
+          }
         }
       }
     } catch (error) {
-      log.debug("failed to edit session header card", {
+      log.warn("failed to edit session header card", {
         sessionId,
         channelId: mapping.channelId,
         messageId,
@@ -1283,14 +1343,23 @@ export function createGuildChannelManager(port: GuildChannelPort): GuildChannelM
     session: GuildSessionDescriptor,
     opts: { ended?: boolean; immediate?: boolean } = {},
   ): Promise<void> {
-    if (disposed || !port.editHeaderCard) return;
+    if (disposed) return;
+    // Always retain the latest descriptor even while channel creation/backfill is still in flight.
+    if (!opts.ended) {
+      latestDescriptors.set(session.sessionId, session);
+    }
+    if (!port.editHeaderCard) return;
     const mapping = mappings.get(session.sessionId);
     if (!mapping || !mapping.headerMessageId) return;
     if (mapping.status === "archived" && !opts.ended) return;
 
     const projectName = mapping.projectName ?? deriveProjectName(session);
     const { card, fingerprint } = buildHeaderPayload(session, projectName, opts.ended === true);
-    if (fingerprint === lastHeaderFingerprint.get(session.sessionId)) return;
+    if (fingerprint === lastHeaderFingerprint.get(session.sessionId)) {
+      // Returned to the last published state before the debounce timer fired — cancel any superseded pending edit.
+      clearHeaderDebounce(session.sessionId);
+      return;
+    }
 
     pendingHeaderCard.set(session.sessionId, {
       channelId: mapping.channelId,
@@ -1511,39 +1580,15 @@ export function createGuildChannelManager(port: GuildChannelPort): GuildChannelM
       let allSucceeded = true;
       if (!progress.headerSent) {
         if (port.sendHeaderCard) {
-          const { card, fingerprint } = buildHeaderPayload(session, projectName, false);
-          try {
-            const msgId = await port.sendHeaderCard(channelId, card);
-            if (!msgId) {
-              allSucceeded = false;
-            } else {
-              progress.headerSent = true;
-              postedHeaderMessageId = msgId;
-              lastHeaderFingerprint.set(session.sessionId, fingerprint);
-              const mapping = mappings.get(session.sessionId);
-              if (mapping && mapping.channelId === channelId) {
-                mapping.headerMessageId = msgId;
-                port.onMappingsChanged?.(snapshotMappings());
-              }
-              if (port.pinChannelMessage) {
-                try {
-                  await port.pinChannelMessage(channelId, msgId);
-                } catch (pinError) {
-                  log.debug("failed to pin session header card (missing Manage Messages?)", {
-                    channelId,
-                    messageId: msgId,
-                    sessionId: session.sessionId,
-                    error: String(pinError),
-                  });
-                }
-              }
-            }
-          } catch (error) {
+          const msgId = await postAndPinHeaderCard(channelId, session, projectName, false);
+          if (!msgId) {
             allSucceeded = false;
-            log.debug("failed to post session header card embed", { channelId, sessionId: session.sessionId, error: String(error) });
+          } else {
+            progress.headerSent = true;
+            postedHeaderMessageId = msgId;
           }
         } else if (port.sendSilentChannelMessage) {
-          const header = formatSessionHeaderCard(session, projectName);
+          const header = formatSessionHeaderCard(latestDescriptors.get(session.sessionId) ?? session, projectName);
           try {
             const res = await port.sendSilentChannelMessage(channelId, header);
             if (res === false) allSucceeded = false;
@@ -2021,9 +2066,12 @@ export function createGuildChannelManager(port: GuildChannelPort): GuildChannelM
           updatedAt: now(),
         };
         setMapping(sessionId, updated);
-        const persisted = mappings.get(sessionId) ?? updated;
-        if (!postedHeaderMessageId && persisted.headerMessageId && port.editHeaderCard) {
-          void updateSessionHeaderCard(session);
+        let persisted = mappings.get(sessionId) ?? updated;
+        if (!persisted.headerMessageId && port.sendHeaderCard) {
+          await postAndPinHeaderCard(existing.id, session, projectName, false);
+          persisted = mappings.get(sessionId) ?? persisted;
+        } else if (!postedHeaderMessageId && persisted.headerMessageId && port.editHeaderCard) {
+          void updateSessionHeaderCard(latestDescriptors.get(sessionId) ?? session);
         }
         log.debug("reused existing guild channel for session", {
           sessionId,
@@ -3378,7 +3426,7 @@ export function createTurnReactionTracker(port: TurnReactionPort): TurnReactionT
       try {
         await port.addReaction(channelId, messageId, REACTION_WORKING);
       } catch (error) {
-        log.debug("failed to add working reaction (missing Add Reactions?)", {
+        log.warn("failed to add working reaction (missing Add Reactions?)", {
           sessionId,
           channelId,
           messageId,
@@ -3388,18 +3436,24 @@ export function createTurnReactionTracker(port: TurnReactionPort): TurnReactionT
     });
   }
 
-  function pickEntry(sessionId: string, turnId?: number): TrackedPromptReaction | null {
+  function pickEntry(sessionId: string, turnId?: number, preferLatest = false): TrackedPromptReaction | null {
     const list = activeBySession.get(sessionId);
     if (!list || list.length === 0) return null;
     if (typeof turnId === "number") {
       const exact = list.find((e) => !e.finished && e.turnId === turnId);
       if (exact) return exact;
     }
+    if (preferLatest) {
+      for (let i = list.length - 1; i >= 0; i--) {
+        if (!list[i]!.finished) return list[i]!;
+      }
+      return null;
+    }
     return list.find((e) => !e.finished) ?? null;
   }
 
   function markError(sessionId: string, turnId?: number): void {
-    const entry = pickEntry(sessionId, turnId);
+    const entry = pickEntry(sessionId, turnId, true);
     if (entry) entry.errored = true;
   }
 
@@ -3413,7 +3467,7 @@ export function createTurnReactionTracker(port: TurnReactionPort): TurnReactionT
       try {
         await port.removeOwnReaction(entry.channelId, entry.messageId, REACTION_WORKING);
       } catch (error) {
-        log.debug("failed to remove working reaction", {
+        log.warn("failed to remove working reaction", {
           sessionId: entry.sessionId,
           channelId: entry.channelId,
           messageId: entry.messageId,
@@ -3424,7 +3478,7 @@ export function createTurnReactionTracker(port: TurnReactionPort): TurnReactionT
       try {
         await port.addReaction(entry.channelId, entry.messageId, finalEmoji);
       } catch (error) {
-        log.debug("failed to add final turn reaction", {
+        log.warn("failed to add final turn reaction", {
           sessionId: entry.sessionId,
           channelId: entry.channelId,
           messageId: entry.messageId,

@@ -3,7 +3,7 @@
  * over the shared chat layer (pure — no discord.js runtime dependency).
  */
 
-import { truncateLine } from "../shared/chat/chat-format.ts";
+import { chunkDiscordText, truncateLine } from "../shared/chat/chat-format.ts";
 
 export {
   chunkDiscordText,
@@ -300,10 +300,34 @@ export function buildTasksEmbed(opts: {
   };
 }
 
+/**
+ * Split a long prompt body so overflow prefix chunks can be sent ahead of the
+ * final interactive amber embed (guaranteeing every approval/ask_user prompt
+ * renders with an amber embed and settles cleanly without truncating content).
+ */
+export function splitPromptForEmbed(
+  body: string,
+  maxEmbedBody = DISCORD_PROMPT_EMBED_MAX_BODY,
+): { prefixChunks: string[]; embedBody: string } {
+  const trimmed = body.trimEnd();
+  if (trimmed.length <= maxEmbedBody) {
+    return { prefixChunks: [], embedBody: trimmed };
+  }
+  const chunks = chunkDiscordText(trimmed, DISCORD_TEXT_LIMIT);
+  if (chunks.length <= 1) {
+    return { prefixChunks: [], embedBody: clampEmbedDescription(trimmed, maxEmbedBody) };
+  }
+  const embedBody = chunks[chunks.length - 1]!;
+  return { prefixChunks: chunks.slice(0, -1), embedBody };
+}
+
+export type DiffUnavailableReason = "none" | "loopback" | "unreachable";
+
 /** Build a color-coded Discord Embed for PiDiff links (`🔀 Diff` button and `/diff`). */
 export function buildDiffEmbed(opts: {
   sessionName: string;
   url: string | null;
+  unavailableReason?: DiffUnavailableReason;
   branch?: string | null;
   updatedAt?: number | string | Date | null;
 }): DiscordEmbedPayload {
@@ -311,6 +335,10 @@ export function buildDiffEmbed(opts: {
   const parts: string[] = [];
   if (opts.url) {
     parts.push(`Diff viewer: ${opts.url}`);
+  } else if (opts.unavailableReason === "loopback") {
+    parts.push("Diff viewer is bound to loopback only (`127.0.0.1`) and cannot be opened remotely from Discord.");
+  } else if (opts.unavailableReason === "unreachable") {
+    parts.push("Diff viewer is configured but currently unreachable.");
   } else {
     parts.push("No diff viewer is running for this session.");
   }
@@ -321,5 +349,59 @@ export function buildDiffEmbed(opts: {
     title: truncateLine(`🔀 Diff · ${opts.sessionName}`, DISCORD_EMBED_TITLE_LIMIT),
     description: clampEmbedDescription(parts.join("\n")),
     color: opts.url ? DISCORD_EMBED_COLORS.info : DISCORD_EMBED_COLORS.ended,
+  };
+}
+
+/** Build a color-coded Discord Embed for `/status` (green idle, blue busy, gray detached). */
+export function buildStatusEmbed(opts: {
+  sessionName: string;
+  state: SessionHeaderState;
+  model?: string | null;
+  thinkingLevel?: string | null;
+  branch?: string | null;
+  cwd?: string | null;
+  contextPercent?: number | null;
+  openTasks?: number | null;
+  supportsImages?: boolean;
+  container?: boolean;
+  startedAt?: number | string | Date | null;
+  updatedAt?: number | string | Date | null;
+}): DiscordEmbedPayload {
+  const badge = opts.state === "busy" ? "🔵" : opts.state === "ended" ? "⚫" : "🟢";
+  const stateLabel = opts.state === "busy" ? "Working" : opts.state === "ended" ? "Detached" : "Idle";
+  const modelText = opts.model
+    ? `${inlineCodeField(opts.model, 100)}${opts.thinkingLevel ? ` · thinking \`${opts.thinkingLevel}\`` : ""}`
+    : "—";
+  const ctxValue =
+    typeof opts.contextPercent === "number" && Number.isFinite(opts.contextPercent)
+      ? `${Math.max(0, opts.contextPercent).toFixed(1)}%`
+      : "—";
+  const tasksValue =
+    typeof opts.openTasks === "number" && Number.isFinite(opts.openTasks) && opts.openTasks >= 0
+      ? String(Math.floor(opts.openTasks))
+      : "—";
+
+  const fields: DiscordEmbedField[] = [
+    { name: "Model", value: modelText, inline: true },
+    { name: "Branch", value: inlineCodeField(opts.branch, 120), inline: true },
+    { name: "Context", value: ctxValue, inline: true },
+    { name: "Open Tasks", value: tasksValue, inline: true },
+    { name: "Started", value: formatDiscordTimestamp(opts.startedAt, "R") ?? "—", inline: true },
+    { name: "Updated", value: formatDiscordTimestamp(opts.updatedAt, "R") ?? "—", inline: true },
+  ];
+  if (opts.supportsImages !== undefined) {
+    fields.push({ name: "Images", value: opts.supportsImages ? "Supported" : "Not supported", inline: true });
+  }
+  if (opts.container) {
+    fields.push({ name: "Container", value: "📦 Podman", inline: true });
+  }
+  if (opts.cwd && opts.cwd.trim()) {
+    fields.push({ name: "CWD", value: inlineCodeField(opts.cwd, 900), inline: false });
+  }
+
+  return {
+    title: truncateLine(`${badge} ${opts.sessionName} — ${stateLabel}`, DISCORD_EMBED_TITLE_LIMIT),
+    color: DISCORD_EMBED_COLORS[opts.state],
+    fields,
   };
 }
