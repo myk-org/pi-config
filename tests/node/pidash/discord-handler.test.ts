@@ -1981,6 +1981,963 @@ describe("discord messageCreate routing (dedicated server mode)", () => {
       else process.env.PI_AFK_FILE = prevAfkFile;
     }
   });
+
+  it("routes /steer with delivery steer on a busy session", async () => {
+    const bot = startBot({
+      live: ["s1"],
+      watchedSessionId: "s1",
+      threads: {},
+      guildChannels: {
+        s1: { channelId: GUILD_CHAN, channelName: "s1", guildId: GUILD_ID, status: "active", updatedAt: Date.now() },
+      },
+    });
+    bot.clients.get("s1")!.session.working = true;
+
+    const replies: Array<{ content: string; ephemeral?: boolean }> = [];
+    const cmd = slash("steer", []);
+    cmd.options = { getString: (k: string) => (k === "message" ? "Focus on unit tests" : null) };
+    cmd.reply = async (payload: any) => { replies.push({ content: String(payload?.content ?? ""), ephemeral: payload?.ephemeral }); };
+    await bot.interaction(cmd);
+
+    assert.equal(bot.sends.length, 1);
+    assert.deepEqual(bot.sends[0], {
+      sessionId: "s1",
+      type: "prompt",
+      text: "Focus on unit tests",
+      delivery: "steer",
+    });
+    assert.equal(replies[0]?.ephemeral, false);
+    assert.match(replies[0]?.content ?? "", /Steering/);
+  });
+
+  it("handles /steer gracefully when the session is idle", async () => {
+    const bot = startBot({
+      live: ["s1"],
+      watchedSessionId: "s1",
+      threads: {},
+      guildChannels: {
+        s1: { channelId: GUILD_CHAN, channelName: "s1", guildId: GUILD_ID, status: "active", updatedAt: Date.now() },
+      },
+    });
+    bot.clients.get("s1")!.session.working = false;
+
+    const replies: string[] = [];
+    const cmd = slash("steer", replies);
+    cmd.options = { getString: (k: string) => (k === "message" ? "Start checking logs" : null) };
+    await bot.interaction(cmd);
+
+    assert.equal((bot.sends[0] as any)?.delivery, "steer");
+    assert.match(replies[0] ?? "", /idle/);
+  });
+
+  it("routes /followup with delivery followUp on a busy session", async () => {
+    const bot = startBot({
+      live: ["s1"],
+      watchedSessionId: "s1",
+      threads: {},
+      guildChannels: {
+        s1: { channelId: GUILD_CHAN, channelName: "s1", guildId: GUILD_ID, status: "active", updatedAt: Date.now() },
+      },
+    });
+    bot.clients.get("s1")!.session.working = true;
+
+    const replies: Array<{ content: string; ephemeral?: boolean }> = [];
+    const cmd = slash("followup", []);
+    cmd.options = { getString: (k: string) => (k === "message" ? "Push once green" : null) };
+    cmd.reply = async (payload: any) => { replies.push({ content: String(payload?.content ?? ""), ephemeral: payload?.ephemeral }); };
+    await bot.interaction(cmd);
+
+    assert.equal(bot.sends.length, 1);
+    assert.deepEqual(bot.sends[0], {
+      sessionId: "s1",
+      type: "prompt",
+      text: "Push once green",
+      delivery: "followUp",
+    });
+    assert.equal(replies[0]?.ephemeral, false);
+    assert.match(replies[0]?.content ?? "", /Queued follow-up/);
+  });
+
+  it("forwards /undo to the watched session returning the snapshot summary", async () => {
+    const bot = startBot({
+      live: ["s1"],
+      watchedSessionId: "s1",
+      threads: {},
+      guildChannels: {
+        s1: { channelId: GUILD_CHAN, channelName: "s1", guildId: GUILD_ID, status: "active", updatedAt: Date.now() },
+      },
+    });
+    const client = bot.clients.get("s1")!;
+    const origSend = client.ws.send;
+    client.ws.send = (raw: string) => {
+      origSend(raw);
+      const parsed = JSON.parse(raw);
+      if (parsed.command === "undo") {
+        setImmediate(() => {
+          for (const hook of bot.hooks) {
+            hook("s1", {
+              type: "snapshot-op-result",
+              requestId: parsed.requestId,
+              action: "undo",
+              ok: true,
+              level: "info",
+              message: 'Undid turn: "Edit handler"\nRestored (1): discord-bot.ts\n(0 undo, 1 redo available)',
+            });
+          }
+        });
+      }
+    };
+
+    const edited: string[] = [];
+    const cmd = slash("undo", []);
+    cmd.deferReply = async () => {};
+    cmd.editReply = async (payload: any) => { edited.push(String(payload?.content ?? "")); };
+    await bot.interaction(cmd);
+
+    assert.equal(edited.length, 1);
+    assert.match(edited[0] ?? "", /Undid turn: "Edit handler"/);
+    assert.match(edited[0] ?? "", /Restored \(1\): discord-bot\.ts/);
+  });
+
+  it("forwards /redo reporting when nothing can be redone", async () => {
+    const bot = startBot({
+      live: ["s1"],
+      watchedSessionId: "s1",
+      threads: {},
+      guildChannels: {
+        s1: { channelId: GUILD_CHAN, channelName: "s1", guildId: GUILD_ID, status: "active", updatedAt: Date.now() },
+      },
+    });
+    const client = bot.clients.get("s1")!;
+    const origSend = client.ws.send;
+    client.ws.send = (raw: string) => {
+      origSend(raw);
+      const parsed = JSON.parse(raw);
+      if (parsed.command === "redo") {
+        setImmediate(() => {
+          for (const hook of bot.hooks) {
+            hook("s1", {
+              type: "snapshot-op-result",
+              requestId: parsed.requestId,
+              action: "redo",
+              ok: false,
+              level: "info",
+              message: "Nothing to redo.",
+            });
+          }
+        });
+      }
+    };
+
+    const edited: string[] = [];
+    const cmd = slash("redo", []);
+    cmd.deferReply = async () => {};
+    cmd.editReply = async (payload: any) => { edited.push(String(payload?.content ?? "")); };
+    await bot.interaction(cmd);
+
+    assert.equal(edited.length, 1);
+    assert.match(edited[0] ?? "", /Nothing to redo\./);
+  });
+
+  it("refuses /undo while the watched session is busy", async () => {
+    const bot = startBot({
+      live: ["s1"],
+      watchedSessionId: "s1",
+      threads: {},
+      guildChannels: {
+        s1: { channelId: GUILD_CHAN, channelName: "s1", guildId: GUILD_ID, status: "active", updatedAt: Date.now() },
+      },
+    });
+    bot.clients.get("s1")!.session.working = true;
+
+    const replies: string[] = [];
+    await bot.interaction(slash("undo", replies));
+    assert.match(replies[0] ?? "", /busy/i);
+    assert.deepEqual(bot.sends, []);
+  });
+
+  it("forwards /new-session with cwd, model, prompt reporting the linked channel", async () => {
+    const projDir = path.join(tmp, "proj-new-session");
+    fs.mkdirSync(projDir, { recursive: true });
+    const bot = startBot({
+      live: ["s1"],
+      watchedSessionId: "s1",
+      cwd: projDir,
+      threads: {},
+      guildChannels: {
+        s1: { channelId: GUILD_CHAN, channelName: "proj-new-session", guildId: GUILD_ID, status: "active", updatedAt: Date.now() },
+      },
+    });
+    const client = bot.clients.get("s1")!;
+    const origSend = client.ws.send;
+    client.ws.send = (raw: string) => {
+      origSend(raw);
+      const parsed = JSON.parse(raw);
+      if (parsed.command === "new-session") {
+        setImmediate(() => {
+          for (const hook of bot.hooks) {
+            hook("s1", {
+              type: "new-session-result",
+              requestId: parsed.requestId,
+              ok: true,
+              cancelled: false,
+              sessionId: "s1",
+              cwd: projDir,
+              model: parsed.modelId,
+              promptSent: Boolean(parsed.prompt),
+            });
+          }
+        });
+      }
+    };
+
+    const edited: string[] = [];
+    const cmd = slash("new-session", []);
+    cmd.options = {
+      getString: (k: string) =>
+        k === "cwd" ? projDir : k === "model" ? "anthropic/claude-sonnet-4-5" : k === "prompt" ? "Review open PRs" : null,
+    };
+    cmd.deferReply = async () => {};
+    cmd.editReply = async (payload: any) => { edited.push(String(payload?.content ?? "")); };
+    await bot.interaction(cmd);
+
+    assert.equal(bot.sends.length, 1);
+    assert.equal((bot.sends[0] as any)?.command, "new-session");
+    assert.equal((bot.sends[0] as any)?.modelId, "anthropic/claude-sonnet-4-5");
+    assert.equal((bot.sends[0] as any)?.prompt, "Review open PRs");
+    assert.match(edited[0] ?? "", /Started a new session/);
+    assert.match(edited[0] ?? "", new RegExp(`<#${GUILD_CHAN}>`));
+  });
+
+  it("rejects unsafe traversal paths on /new-session without dispatching a command", async () => {
+    const bot = startBot({
+      live: ["s1"],
+      watchedSessionId: "s1",
+      threads: {},
+      guildChannels: {
+        s1: { channelId: GUILD_CHAN, channelName: "s1", guildId: GUILD_ID, status: "active", updatedAt: Date.now() },
+      },
+    });
+
+    const replies: string[] = [];
+    const cmd = slash("new-session", replies);
+    cmd.options = { getString: (k: string) => (k === "cwd" ? "/work/../etc" : null) };
+    await bot.interaction(cmd);
+
+    assert.match(replies[0] ?? "", /\.\./);
+    assert.deepEqual(bot.sends, []);
+  });
+
+  it("autocompletes /new-session cwd over active sessions", async () => {
+    const bot = startBot({
+      live: ["s1"],
+      watchedSessionId: "s1",
+      cwd: "/work/pi-config",
+      threads: {},
+      guildChannels: {
+        s1: { channelId: GUILD_CHAN, channelName: "pi-config", guildId: GUILD_ID, status: "active", updatedAt: Date.now() },
+      },
+    });
+
+    const responded: any[] = [];
+    await bot.interaction({
+      user: { id: USER, username: "tester" },
+      channelId: GUILD_CHAN,
+      guildId: GUILD_ID,
+      commandName: "new-session",
+      isAutocomplete: () => true,
+      options: {
+        getFocused: () => ({ name: "cwd", value: "pi-config" }),
+        getString: () => null,
+      },
+      respond: async (choices: any[]) => { responded.push(choices); },
+    });
+
+    assert.equal(responded.length, 1);
+    assert.equal(responded[0]?.[0]?.value, "/work/pi-config");
+  });
+
+  it("autocompletes /new-session model from the matching cwd session", async () => {
+    const bot = startBot({
+      live: ["s1"],
+      watchedSessionId: "s1",
+      cwd: "/work/pi-config",
+      threads: {},
+      guildChannels: {
+        s1: { channelId: GUILD_CHAN, channelName: "pi-config", guildId: GUILD_ID, status: "active", updatedAt: Date.now() },
+      },
+    });
+    const client = bot.clients.get("s1")!;
+    const origSend = client.ws.send;
+    client.ws.send = (raw: string) => {
+      origSend(raw);
+      const parsed = JSON.parse(raw);
+      if (parsed.command === "list-models") {
+        setImmediate(() => {
+          for (const hook of bot.hooks) {
+            hook("s1", {
+              type: "models-list",
+              requestId: parsed.requestId,
+              models: [
+                { id: "claude-sonnet-4-5", provider: "anthropic", name: "Claude Sonnet 4.5" },
+                { id: "gemini-2.5-pro", provider: "google", name: "Gemini 2.5 Pro" },
+              ],
+            });
+          }
+        });
+      }
+    };
+
+    const responded: any[] = [];
+    await bot.interaction({
+      user: { id: USER, username: "tester" },
+      channelId: GUILD_CHAN,
+      guildId: GUILD_ID,
+      commandName: "new-session",
+      isAutocomplete: () => true,
+      options: {
+        getFocused: () => ({ name: "model", value: "claude" }),
+        getString: (k: string) => (k === "cwd" ? "/work/pi-config" : null),
+      },
+      respond: async (choices: any[]) => { responded.push(choices); },
+    });
+
+    assert.equal(responded.length, 1);
+    assert.equal(responded[0]?.[0]?.value, "anthropic/claude-sonnet-4-5");
+  });
+
+  it("blocks session-scoped controls inside #ask-user", async () => {
+    const bot = startBot({
+      live: ["s1"],
+      watchedSessionId: "s1",
+      threads: {},
+      guildAskChannel: { channelId: ASK_CHAN, channelName: "ask-user", guildId: GUILD_ID, updatedAt: Date.now() },
+    });
+
+    for (const cmdName of ["steer", "followup", "undo", "redo", "new-session", "mcp", "coms", "memory", "settings"]) {
+      const replies: string[] = [];
+      const cmd = slash(cmdName, replies, { channelId: ASK_CHAN });
+      cmd.options = { getString: (k: string) => (k === "message" ? "hello" : null) };
+      await bot.interaction(cmd);
+      assert.match(replies[0] ?? "", /#ask-user/, `expected /${cmdName} to be blocked in #ask-user`);
+    }
+    assert.deepEqual(bot.sends, []);
+  });
+
+  it("blocks session-scoped controls inside #pr-ready", async () => {
+    const prChan = "chan-pr-ready";
+    const bot = startBot({
+      live: ["s1"],
+      watchedSessionId: "s1",
+      threads: {},
+      guildPrChannel: { channelId: prChan, channelName: "pr-ready", guildId: GUILD_ID, updatedAt: Date.now() },
+    });
+
+    for (const cmdName of ["steer", "followup", "undo", "redo", "new-session", "mcp", "coms", "memory", "settings"]) {
+      const replies: string[] = [];
+      const cmd = slash(cmdName, replies, { channelId: prChan });
+      cmd.options = { getString: (k: string) => (k === "message" ? "hello" : null) };
+      await bot.interaction(cmd);
+      assert.match(replies[0] ?? "", /#pr-ready/, `expected /${cmdName} to be blocked in #pr-ready`);
+    }
+    assert.deepEqual(bot.sends, []);
+  });
+
+  it("omits inactive persisted projects from /new-session cwd autocomplete", async () => {
+    const bot = startBot({
+      live: ["s1"],
+      watchedSessionId: "s1",
+      cwd: "/work/active-repo",
+      threads: {},
+      guildChannels: {
+        s1: { channelId: GUILD_CHAN, channelName: "active-repo", guildId: GUILD_ID, status: "active", updatedAt: Date.now() },
+        "old-gone": { channelId: "chan-old", channelName: "archived-repo", guildId: GUILD_ID, status: "archived", updatedAt: Date.now() },
+      },
+    });
+
+    const responded: any[] = [];
+    await bot.interaction({
+      user: { id: USER, username: "tester" },
+      channelId: GUILD_CHAN,
+      guildId: GUILD_ID,
+      commandName: "new-session",
+      isAutocomplete: () => true,
+      options: {
+        getFocused: () => ({ name: "cwd", value: "" }),
+        getString: () => null,
+      },
+      respond: async (choices: any[]) => { responded.push(choices); },
+    });
+
+    assert.equal(responded.length, 1);
+    assert.deepEqual(responded[0]?.map((c: any) => c.value), ["/work/active-repo"]);
+  });
+
+  it("returns empty model autocomplete when explicit /new-session cwd has no live session", async () => {
+    const bot = startBot({
+      live: ["s1"],
+      watchedSessionId: "s1",
+      cwd: "/work/active-repo",
+      threads: {},
+      guildChannels: {
+        s1: { channelId: GUILD_CHAN, channelName: "active-repo", guildId: GUILD_ID, status: "active", updatedAt: Date.now() },
+      },
+    });
+    const otherDir = path.join(tmp, "unmatched-project");
+    fs.mkdirSync(otherDir, { recursive: true });
+
+    const responded: any[] = [];
+    await bot.interaction({
+      user: { id: USER, username: "tester" },
+      channelId: GUILD_CHAN,
+      guildId: GUILD_ID,
+      commandName: "new-session",
+      isAutocomplete: () => true,
+      options: {
+        getFocused: () => ({ name: "model", value: "" }),
+        getString: (k: string) => (k === "cwd" ? otherDir : null),
+      },
+      respond: async (choices: any[]) => { responded.push(choices); },
+    });
+
+    assert.deepEqual(responded, [[]]);
+    assert.deepEqual(bot.sends, []);
+  });
+
+  it("links the replacement session channel returned in new-session-result", async () => {
+    const projDir = path.join(tmp, "proj-replacement");
+    fs.mkdirSync(projDir, { recursive: true });
+    const replacementChan = "chan-replacement";
+    const bot = startBot({
+      live: ["s1", "s2"],
+      watchedSessionId: "s1",
+      cwd: projDir,
+      threads: {},
+      guildChannels: {
+        s1: { channelId: GUILD_CHAN, channelName: "old-sess", guildId: GUILD_ID, status: "active", updatedAt: Date.now() },
+        s2: { channelId: replacementChan, channelName: "new-sess", guildId: GUILD_ID, status: "active", updatedAt: Date.now() },
+      },
+    });
+    const client = bot.clients.get("s1")!;
+    const origSend = client.ws.send;
+    client.ws.send = (raw: string) => {
+      origSend(raw);
+      const parsed = JSON.parse(raw);
+      if (parsed.command === "new-session") {
+        setImmediate(() => {
+          for (const hook of bot.hooks) {
+            hook("s1", {
+              type: "new-session-result",
+              requestId: parsed.requestId,
+              ok: true,
+              cancelled: false,
+              sessionId: "s2",
+              cwd: projDir,
+              promptSent: false,
+            });
+          }
+        });
+      }
+    };
+
+    const edited: string[] = [];
+    const cmd = slash("new-session", []);
+    cmd.deferReply = async () => {};
+    cmd.editReply = async (payload: any) => { edited.push(String(payload?.content ?? "")); };
+    await bot.interaction(cmd);
+
+    assert.match(edited[0] ?? "", new RegExp(`<#${replacementChan}>`));
+    assert.doesNotMatch(edited[0] ?? "", new RegExp(`<#${GUILD_CHAN}>`));
+  });
+
+  it("clears expected echo when /new-session returns failure", async () => {
+    const projDir = path.join(tmp, "proj-echo-fail");
+    fs.mkdirSync(projDir, { recursive: true });
+    const bot = startBot({
+      live: ["s1"],
+      watchedSessionId: "s1",
+      cwd: projDir,
+      threads: {},
+      guildChannels: {
+        s1: { channelId: GUILD_CHAN, channelName: "proj-echo-fail", guildId: GUILD_ID, status: "active", updatedAt: Date.now() },
+      },
+    });
+    const client = bot.clients.get("s1")!;
+    const origSend = client.ws.send;
+    client.ws.send = (raw: string) => {
+      origSend(raw);
+      const parsed = JSON.parse(raw);
+      if (parsed.command === "new-session") {
+        setImmediate(() => {
+          for (const hook of bot.hooks) {
+            hook("s1", {
+              type: "new-session-result",
+              requestId: parsed.requestId,
+              ok: false,
+              cancelled: false,
+              error: "new-session unavailable in this runtime",
+            });
+          }
+        });
+      }
+    };
+
+    const cmd = slash("new-session", []);
+    cmd.options = { getString: (k: string) => (k === "prompt" ? "same prompt text" : null) };
+    cmd.deferReply = async () => {};
+    cmd.editReply = async () => {};
+    await bot.interaction(cmd);
+
+    const fakeClient = built.at(-1)!;
+    const beforeDeliveries = fakeClient.deliveries.length;
+    for (const hook of bot.hooks) {
+      hook("s1", { type: "message_start", message: { role: "user", content: [{ type: "text", text: "same prompt text" }] } });
+    }
+    await settle();
+    assert.ok(
+      fakeClient.deliveries.slice(beforeDeliveries).some((d) => String(d?.content ?? "").includes("same prompt text")),
+      "failed /new-session must not swallow a later identical user prompt echo",
+    );
+  });
+
+  describe("Interactive /mcp, /coms, /memory and read-only /settings (#1843)", () => {
+  function guildSessionBot(cwd?: string) {
+    return startBot({
+      live: ["s1"],
+      watchedSessionId: "s1",
+      threads: {},
+      cwd,
+      guildChannels: {
+        s1: { channelId: GUILD_CHAN, channelName: "s1", guildId: GUILD_ID, status: "active", updatedAt: Date.now() },
+      },
+      guildAskChannel: { channelId: ASK_CHAN, channelName: "ask-user", guildId: GUILD_ID, updatedAt: Date.now() },
+      guildPrChannel: { channelId: "chan-pr", channelName: "pr-ready", guildId: GUILD_ID, updatedAt: Date.now() },
+    });
+  }
+
+  function makeSlash(name: string, opts: Record<string, string | null> = {}, channelId = GUILD_CHAN) {
+    const replies: string[] = [];
+    const edits: Array<{ content: string; components?: any[] }> = [];
+    const interaction: any = {
+      isChatInputCommand: () => true,
+      isAutocomplete: () => false,
+      isButton: () => false,
+      isStringSelectMenu: () => false,
+      isModalSubmit: () => false,
+      isRepliable: () => true,
+      commandName: name,
+      guildId: GUILD_ID,
+      channelId,
+      user: { id: USER, username: "tester" },
+      options: { getString: (k: string) => opts[k] ?? null },
+      reply: async (p: any) => { replies.push(typeof p === "string" ? p : String(p?.content ?? "")); },
+      deferReply: async () => {},
+      editReply: async (p: any) => {
+        edits.push({
+          content: typeof p === "string" ? p : String(p?.content ?? ""),
+          components: Array.isArray(p?.components) ? p.components : [],
+        });
+      },
+    };
+    return { interaction, replies, edits };
+  }
+
+  it("forwards /mcp reconnect to watched session with requestId correlation", async () => {
+    const bot = guildSessionBot();
+    const origSend = bot.clients.get("s1").ws.send;
+    bot.clients.get("s1").ws.send = (raw: string) => {
+      origSend(raw);
+      const parsed = JSON.parse(raw);
+      if (parsed.command === "mcp-reconnect") {
+        setImmediate(() => {
+          for (const hook of bot.hooks) {
+            hook("s1", {
+              type: "mcp-op-result",
+              requestId: parsed.requestId,
+              op: "reconnect",
+              server: parsed.server,
+              ok: true,
+              output: `Reconnected to MCP server "${parsed.server}".`,
+            });
+          }
+        });
+      }
+    };
+
+    const { interaction, edits } = makeSlash("mcp", { action: "reconnect", server: "jira" });
+    await bot.interaction(interaction);
+    assert.equal(edits.length, 1);
+    assert.match(edits[0]!.content, /MCP reconnect succeeded/);
+    assert.match(edits[0]!.content, /jira/);
+    assert.equal(bot.sends.some((s: any) => s.command === "mcp-reconnect" && s.server === "jira"), true);
+  });
+
+  it("attaches Reconnect buttons on /mcp list reply", async () => {
+    const bot = guildSessionBot();
+    const origSend = bot.clients.get("s1").ws.send;
+    bot.clients.get("s1").ws.send = (raw: string) => {
+      origSend(raw);
+      const parsed = JSON.parse(raw);
+      if (parsed.command === "mcp-list") {
+        setImmediate(() => {
+          for (const hook of bot.hooks) {
+            hook("s1", {
+              type: "mcp-list",
+              requestId: parsed.requestId,
+              servers: [{ name: "jira", status: "failed", error: "connection reset" }],
+            });
+          }
+        });
+      }
+    };
+
+    const { interaction, edits } = makeSlash("mcp", {});
+    await bot.interaction(interaction);
+    assert.equal(edits.length, 1);
+    assert.match(edits[0]!.content, /jira/);
+    assert.equal(edits[0]!.components?.length, 1);
+  });
+
+  it("handles mcp-reconnect button clicks by forwarding live mcp-reconnect", async () => {
+    const bot = guildSessionBot();
+    const origSend = bot.clients.get("s1").ws.send;
+    bot.clients.get("s1").ws.send = (raw: string) => {
+      origSend(raw);
+      const parsed = JSON.parse(raw);
+      if (parsed.command === "mcp-reconnect") {
+        setImmediate(() => {
+          for (const hook of bot.hooks) {
+            hook("s1", {
+              type: "mcp-op-result",
+              requestId: parsed.requestId,
+              op: "reconnect",
+              server: parsed.server,
+              ok: true,
+              output: "Reconnected all.",
+            });
+          }
+        });
+      }
+    };
+
+    const edits: string[] = [];
+    await bot.interaction({
+      isButton: () => true,
+      isStringSelectMenu: () => false,
+      isChatInputCommand: () => false,
+      isAutocomplete: () => false,
+      isModalSubmit: () => false,
+      isRepliable: () => true,
+      customId: "mcp-reconnect:s1:all",
+      guildId: GUILD_ID,
+      channelId: GUILD_CHAN,
+      user: { id: USER, username: "tester" },
+      deferReply: async () => {},
+      editReply: async (p: any) => { edits.push(String(p?.content ?? "")); },
+      reply: async () => {},
+    });
+    assert.equal(edits.length, 1);
+    assert.match(edits[0]!, /Reconnected all/);
+  });
+
+  it("requires server argument for /mcp login", async () => {
+    const bot = guildSessionBot();
+    const { interaction, replies } = makeSlash("mcp", { action: "login" });
+    await bot.interaction(interaction);
+    assert.match(replies[0] ?? "", /specify a server name/);
+    assert.deepEqual(bot.sends, []);
+  });
+
+  it("inspects queued items via /coms queue", async () => {
+    const bot = guildSessionBot();
+    const origSend = bot.clients.get("s1").ws.send;
+    bot.clients.get("s1").ws.send = (raw: string) => {
+      origSend(raw);
+      const parsed = JSON.parse(raw);
+      if (parsed.command === "coms-queue") {
+        setImmediate(() => {
+          for (const hook of bot.hooks) {
+            hook("s1", {
+              type: "coms-queue",
+              requestId: parsed.requestId,
+              active: true,
+              items: [{ msg_id: "in-42", sender_name: "peer-a", status: "pending", prompt: "ping" }],
+              outbound: [{ msg_id: "out-9", target_name: "peer-b", status: "pending" }],
+            });
+          }
+        });
+      }
+    };
+
+    const { interaction, edits } = makeSlash("coms", { action: "queue" });
+    await bot.interaction(interaction);
+    assert.equal(edits.length, 1);
+    assert.match(edits[0]!.content, /peer-a/);
+    assert.match(edits[0]!.content, /peer-b/);
+  });
+
+  it("forwards /coms send to the watched session", async () => {
+    const bot = guildSessionBot();
+    const origSend = bot.clients.get("s1").ws.send;
+    bot.clients.get("s1").ws.send = (raw: string) => {
+      origSend(raw);
+      const parsed = JSON.parse(raw);
+      if (parsed.command === "coms-send") {
+        setImmediate(() => {
+          for (const hook of bot.hooks) {
+            hook("s1", { type: "coms-send-result", requestId: parsed.requestId, ok: true, target: parsed.target, msg_id: "m-1" });
+          }
+        });
+      }
+    };
+
+    const sendCall = makeSlash("coms", { action: "send", peer: "worker-1", message: "status?" });
+    await bot.interaction(sendCall.interaction);
+    assert.match(sendCall.edits[0]?.content ?? "", /Sent message to \*\*worker-1\*\*/);
+  });
+
+  it("omits literal project all when forwarding /coms send", async () => {
+    const bot = guildSessionBot();
+    const origSend = bot.clients.get("s1").ws.send;
+    bot.clients.get("s1").ws.send = (raw: string) => {
+      origSend(raw);
+      const parsed = JSON.parse(raw);
+      if (parsed.command === "coms-send") {
+        setImmediate(() => {
+          for (const hook of bot.hooks) {
+            hook("s1", { type: "coms-send-result", requestId: parsed.requestId, ok: true, target: parsed.target, msg_id: "m-2" });
+          }
+        });
+      }
+    };
+
+    const sendCall = makeSlash("coms", { action: "send", peer: "worker-1", message: "hi", project: "all" });
+    await bot.interaction(sendCall.interaction);
+    const dispatched: any = bot.sends.find((s: any) => s.command === "coms-send");
+    assert.ok(dispatched);
+    assert.equal(dispatched.project, undefined);
+  });
+
+  it("filters /coms list by explicit project option", async () => {
+    const bot = guildSessionBot();
+    const origSend = bot.clients.get("s1").ws.send;
+    bot.clients.get("s1").ws.send = (raw: string) => {
+      origSend(raw);
+      const parsed = JSON.parse(raw);
+      if (parsed.command === "coms-peers") {
+        setImmediate(() => {
+          for (const hook of bot.hooks) {
+            hook("s1", {
+              type: "coms-peers",
+              requestId: parsed.requestId,
+              ownProject: "proj-a",
+              peers: [
+                { name: "peer-a", project: "proj-a", busy: false },
+                { name: "peer-b", project: "proj-b", busy: false },
+              ],
+              stoppedPeers: [],
+            });
+          }
+        });
+      }
+    };
+
+    const listCall = makeSlash("coms", { action: "list", project: "proj-b" });
+    await bot.interaction(listCall.interaction);
+    assert.match(listCall.edits[0]?.content ?? "", /peer-b/);
+    assert.doesNotMatch(listCall.edits[0]?.content ?? "", /peer-a/);
+  });
+
+  it("forwards /coms kill to the watched session", async () => {
+    const bot = guildSessionBot();
+    const origSend = bot.clients.get("s1").ws.send;
+    bot.clients.get("s1").ws.send = (raw: string) => {
+      origSend(raw);
+      const parsed = JSON.parse(raw);
+      if (parsed.command === "coms-kill") {
+        setImmediate(() => {
+          for (const hook of bot.hooks) {
+            hook("s1", { type: "coms-kill-result", requestId: parsed.requestId, ok: true, message: `Stopped ${parsed.name}` });
+          }
+        });
+      }
+    };
+
+    const killCall = makeSlash("coms", { action: "kill", peer: "worker-1" });
+    await bot.interaction(killCall.interaction);
+    assert.match(killCall.edits[0]?.content ?? "", /Stopped worker-1/);
+  });
+
+  it("forwards /coms revive to the watched session", async () => {
+    const bot = guildSessionBot();
+    const origSend = bot.clients.get("s1").ws.send;
+    bot.clients.get("s1").ws.send = (raw: string) => {
+      origSend(raw);
+      const parsed = JSON.parse(raw);
+      if (parsed.command === "coms-revive") {
+        setImmediate(() => {
+          for (const hook of bot.hooks) {
+            hook("s1", { type: "coms-revive-result", requestId: parsed.requestId, ok: true, message: `Reviving ${parsed.name}` });
+          }
+        });
+      }
+    };
+
+    const reviveCall = makeSlash("coms", { action: "revive", peer: "worker-1" });
+    await bot.interaction(reviveCall.interaction);
+    assert.match(reviveCall.edits[0]?.content ?? "", /Reviving worker-1/);
+  });
+
+  it("forwards /memory search to the watched session", async () => {
+    const bot = guildSessionBot();
+    const origSend = bot.clients.get("s1").ws.send;
+    bot.clients.get("s1").ws.send = (raw: string) => {
+      origSend(raw);
+      const parsed = JSON.parse(raw);
+      if (parsed.command === "memory-search") {
+        setImmediate(() => {
+          for (const hook of bot.hooks) {
+            hook("s1", { type: "memory-search-result", requestId: parsed.requestId, ok: true, query: parsed.query, results: [{ id: "h1", category: "lesson", text: "Use signoff" }] });
+          }
+        });
+      }
+    };
+
+    const searchCall = makeSlash("memory", { action: "search", query: "signoff" });
+    await bot.interaction(searchCall.interaction);
+    assert.match(searchCall.edits[0]?.content ?? "", /Use signoff/);
+  });
+
+  it("forwards /memory add to the watched session", async () => {
+    const bot = guildSessionBot();
+    const origSend = bot.clients.get("s1").ws.send;
+    bot.clients.get("s1").ws.send = (raw: string) => {
+      origSend(raw);
+      const parsed = JSON.parse(raw);
+      if (parsed.command === "memory-add") {
+        setImmediate(() => {
+          for (const hook of bot.hooks) {
+            hook("s1", { type: "memory-add-result", requestId: parsed.requestId, ok: true, status: "added", message: "Added lesson" });
+          }
+        });
+      }
+    };
+
+    const addCall = makeSlash("memory", { action: "add", text: "Prefer pure helpers", category: "pattern" });
+    await bot.interaction(addCall.interaction);
+    assert.match(addCall.edits[0]?.content ?? "", /Added lesson/);
+  });
+
+  it("forwards /memory forget to the watched session", async () => {
+    const bot = guildSessionBot();
+    const origSend = bot.clients.get("s1").ws.send;
+    bot.clients.get("s1").ws.send = (raw: string) => {
+      origSend(raw);
+      const parsed = JSON.parse(raw);
+      if (parsed.command === "memory-forget") {
+        setImmediate(() => {
+          for (const hook of bot.hooks) {
+            hook("s1", { type: "memory-forget-result", requestId: parsed.requestId, ok: true, message: "Removed [lesson] Use signoff" });
+          }
+        });
+      }
+    };
+
+    const forgetCall = makeSlash("memory", { action: "forget", query: "h1" });
+    await bot.interaction(forgetCall.interaction);
+    assert.match(forgetCall.edits[0]?.content ?? "", /Removed \[lesson\]/);
+  });
+
+  it("forwards /memory dream status to the watched session", async () => {
+    const bot = guildSessionBot();
+    const origSend = bot.clients.get("s1").ws.send;
+    bot.clients.get("s1").ws.send = (raw: string) => {
+      origSend(raw);
+      const parsed = JSON.parse(raw);
+      if (parsed.command === "memory-dream") {
+        setImmediate(() => {
+          for (const hook of bot.hooks) {
+            hook("s1", { type: "memory-dream-result", requestId: parsed.requestId, ok: true, action: parsed.action, message: "Auto-dreaming: enabled" });
+          }
+        });
+      }
+    };
+
+    const dreamCall = makeSlash("memory", { action: "dream", dream_action: "status" });
+    await bot.interaction(dreamCall.interaction);
+    assert.match(dreamCall.edits[0]?.content ?? "", /Auto-dreaming: enabled/);
+  });
+
+  it("renders read-only /settings without dispatching mutations", async () => {
+    const repoDir = fs.mkdtempSync(path.join(tmp, "settings-repo-"));
+    const piDir = path.join(repoDir, ".pi");
+    fs.mkdirSync(piDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(piDir, "pi-config-settings.json"),
+      JSON.stringify({ dco: false, outside_cwd_access: "deny" }),
+      "utf8",
+    );
+
+    const bot = guildSessionBot(repoDir);
+    const { interaction, replies } = makeSlash("settings", { key: "outside_cwd_access" });
+    await bot.interaction(interaction);
+    assert.equal(replies.length, 1);
+    assert.match(replies[0]!, /outside_cwd_access/);
+    assert.match(replies[0]!, /terminal-only/);
+    assert.match(replies[0]!, /Read-only/);
+    assert.deepEqual(bot.sends, [], "read-only /settings must never dispatch a settings-set command");
+  });
+
+  it("guards /settings in #ask-user with an ephemeral redirect", async () => {
+    const bot = guildSessionBot();
+    const { interaction, replies } = makeSlash("settings", {}, ASK_CHAN);
+    await bot.interaction(interaction);
+    assert.match(replies[0] ?? "", /#ask-user/);
+  });
+
+  it("guards /settings in #pr-ready with an ephemeral redirect", async () => {
+    const bot = guildSessionBot();
+    const { interaction, replies } = makeSlash("settings", {}, "chan-pr");
+    await bot.interaction(interaction);
+    assert.match(replies[0] ?? "", /#pr-ready/);
+  });
+
+  it("returns empty autocomplete choices for /settings inside #ask-user", async () => {
+    const bot = guildSessionBot();
+    const responded: any[] = [];
+    await bot.interaction({
+      isAutocomplete: () => true,
+      isChatInputCommand: () => false,
+      isButton: () => false,
+      isStringSelectMenu: () => false,
+      commandName: "settings",
+      guildId: GUILD_ID,
+      channelId: ASK_CHAN,
+      user: { id: USER },
+      options: { getFocused: () => ({ name: "key", value: "dco" }) },
+      respond: async (choices: any[]) => { responded.push(choices); },
+    });
+    assert.deepEqual(responded, [[]]);
+  });
+
+  it("returns empty autocomplete choices for /settings inside #pr-ready", async () => {
+    const bot = guildSessionBot();
+    const responded: any[] = [];
+    await bot.interaction({
+      isAutocomplete: () => true,
+      isChatInputCommand: () => false,
+      isButton: () => false,
+      isStringSelectMenu: () => false,
+      commandName: "settings",
+      guildId: GUILD_ID,
+      channelId: "chan-pr",
+      user: { id: USER },
+      options: { getFocused: () => ({ name: "key", value: "dco" }) },
+      respond: async (choices: any[]) => { responded.push(choices); },
+    });
+    assert.deepEqual(responded, [[]]);
+  });
+  });
 });
 
 describe("interactive /tasks, /worktrees, and /usage handlers (#1846)", () => {

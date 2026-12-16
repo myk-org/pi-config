@@ -343,7 +343,9 @@ function handlePiMessage(ws: any, parsed: any, getPiClient: () => any, setPiClie
       parsed.type === "session_tree" ||
       parsed.type === "worktrees-list" ||
       parsed.type === "worktrees-detail" ||
-      parsed.type === "worktrees-op-result") &&
+      parsed.type === "worktrees-op-result" ||
+      parsed.type === "snapshot-op-result" ||
+      parsed.type === "new-session-result") &&
     piClient
   ) {
     if (parsed.type === "worktrees-list" && typeof parsed.repoRoot === "string" && parsed.repoRoot) {
@@ -354,7 +356,9 @@ function handlePiMessage(ws: any, parsed: any, getPiClient: () => any, setPiClie
       piClient.session.subagentChild !== true &&
       (parsed.type === "models-list" ||
         parsed.type === "worktrees-list" ||
-        parsed.type === "worktrees-op-result")
+        parsed.type === "worktrees-op-result" ||
+        parsed.type === "snapshot-op-result" ||
+        parsed.type === "new-session-result")
     ) {
       emitPiEventHooks(piClient.session.sessionId, parsed);
     }

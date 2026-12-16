@@ -267,6 +267,7 @@ export function handlePidashBrowserMessage(opts: {
     if (piClient && piClient.ws) {
       const fwd: any = { type: "prompt", text: parsed.text || "" };
       if (parsed.images && parsed.images.length > 0) fwd.images = parsed.images;
+      if (parsed.delivery === "steer" || parsed.delivery === "followUp") fwd.delivery = parsed.delivery;
       piClient.ws.send(JSON.stringify(fwd));
       onLog?.(`prompt forwarded to ${parsed.sessionId}: ${(parsed.text || "").slice(0, 50)}${parsed.images ? ` [+${parsed.images.length} images]` : ""}`);
       return true;
@@ -397,6 +398,22 @@ export function handlePidashBrowserMessage(opts: {
         } catch {}
         return false;
       }
+    }
+    if (parsed.command === "mcp-reconnect" && (!piClient || !piClient.ws || !piClient.session.active)) {
+      const targetServer = typeof parsed.server === "string" && parsed.server.trim() ? parsed.server.trim() : "all";
+      try {
+        ws.send(
+          JSON.stringify({
+            type: "mcp-op-result",
+            ...(typeof parsed.requestId === "string" ? { requestId: parsed.requestId } : {}),
+            op: "reconnect",
+            server: targetServer,
+            ok: false,
+            output: "Watched Pi session is disconnected.",
+          }),
+        );
+      } catch {}
+      return false;
     }
     if (piClient && piClient.ws) {
       piClient.ws.send(JSON.stringify(parsed));

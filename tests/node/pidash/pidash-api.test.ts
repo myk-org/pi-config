@@ -1111,8 +1111,8 @@ describe("pidash loopback /api/* surface", () => {
     assert.equal(live.askDelayMinutes, 1);
   });
 
-  it("exposes worktrees command on /api/discord from canonical guild command list", async () => {
-    const emptyHome = path.join(tmpRoot, "live-discord-wt-cmd-home");
+  it("exposes worktrees, usage, settings, mcp, coms, memory commands on /api/discord from DISCORD_SLASH_COMMAND_NAMES", async () => {
+    const emptyHome = path.join(tmpRoot, "live-discord-commands-home");
     fs.mkdirSync(emptyHome, { recursive: true });
     const liveRouter = createPidashApiRouter(
       makeBaseDeps(tmpRoot, {
@@ -1130,6 +1130,10 @@ describe("pidash loopback /api/* surface", () => {
           prChannelName: null,
           prAlertsEnabled: false,
           cleanupMode: "delete",
+          askDelayMinutes: 1,
+          voiceSttConfigured: false,
+          voiceSttBackend: null,
+          voiceSttModel: null,
           commands: [...DISCORD_SLASH_COMMAND_NAMES],
           mappedSessions: [],
           mappedSubagents: [],
@@ -1138,35 +1142,11 @@ describe("pidash loopback /api/* surface", () => {
     );
     const live = (await invokeRouter(liveRouter, { urlPath: "/api/discord" })).response.json();
     assert.ok(live.commands.includes("worktrees"));
-  });
-
-  it("exposes usage command on /api/discord from canonical guild command list", async () => {
-    const emptyHome = path.join(tmpRoot, "live-discord-usage-cmd-home");
-    fs.mkdirSync(emptyHome, { recursive: true });
-    const liveRouter = createPidashApiRouter(
-      makeBaseDeps(tmpRoot, {
-        homeDir: emptyHome,
-        env: { HOME: emptyHome },
-        getDiscordStatus: () => ({
-          enabled: true,
-          mode: "guild",
-          guildId: "g-live",
-          activeCategoryId: null,
-          archiveCategoryId: null,
-          askChannelId: null,
-          askChannelName: null,
-          prChannelId: null,
-          prChannelName: null,
-          prAlertsEnabled: false,
-          cleanupMode: "delete",
-          commands: [...DISCORD_SLASH_COMMAND_NAMES],
-          mappedSessions: [],
-          mappedSubagents: [],
-        }),
-      }),
-    );
-    const live = (await invokeRouter(liveRouter, { urlPath: "/api/discord" })).response.json();
     assert.ok(live.commands.includes("usage"));
+    assert.ok(live.commands.includes("settings"));
+    assert.ok(live.commands.includes("mcp"));
+    assert.ok(live.commands.includes("coms"));
+    assert.ok(live.commands.includes("memory"));
   });
 
   it("reads askDelayMinutes on /api/discord from global settings", async () => {
@@ -1500,5 +1480,75 @@ describe("pidash loopback /api/* surface", () => {
     });
     assert.equal(remoteRes.response.statusCode, 200);
     assert.deepEqual(remoteRes.response.json().mappedSessions, []);
+  });
+
+  it("exposes the five turn/session control slash commands on loopback /api/discord (#1845)", async () => {
+    const emptyHome = path.join(tmpRoot, "discord-turn-controls-home");
+    fs.mkdirSync(emptyHome, { recursive: true });
+    const newCommands = ["steer", "followup", "undo", "redo", "new-session"];
+    const router = createPidashApiRouter(
+      makeBaseDeps(tmpRoot, {
+        homeDir: emptyHome,
+        env: { HOME: emptyHome },
+        getBind: () => "0.0.0.0",
+        getDiscordStatus: () => ({
+          enabled: true,
+          mode: "guild",
+          guildId: "g-1845",
+          activeCategoryId: "cat-1845",
+          archiveCategoryId: null,
+          askChannelId: null,
+          askChannelName: null,
+          prChannelId: null,
+          prChannelName: null,
+          prAlertsEnabled: false,
+          cleanupMode: "delete",
+          commands: ["status", "stop", ...newCommands],
+          mappedSessions: [],
+          mappedSubagents: [],
+        }),
+      }),
+    );
+
+    const localData = (await invokeRouter(router, { urlPath: "/api/discord" })).response.json();
+    for (const cmd of newCommands) {
+      assert.ok(localData.commands.includes(cmd), `expected /api/discord commands to include ${cmd}`);
+    }
+  });
+
+  it("redacts registered slash commands on /api/discord for non-loopback remote callers (#1845)", async () => {
+    const emptyHome = path.join(tmpRoot, "discord-turn-controls-remote");
+    fs.mkdirSync(emptyHome, { recursive: true });
+    const router = createPidashApiRouter(
+      makeBaseDeps(tmpRoot, {
+        homeDir: emptyHome,
+        env: { HOME: emptyHome },
+        getBind: () => "0.0.0.0",
+        getDiscordStatus: () => ({
+          enabled: true,
+          mode: "guild",
+          guildId: "g-1845",
+          activeCategoryId: "cat-1845",
+          archiveCategoryId: null,
+          askChannelId: null,
+          askChannelName: null,
+          prChannelId: null,
+          prChannelName: null,
+          prAlertsEnabled: false,
+          cleanupMode: "delete",
+          commands: ["steer", "followup", "undo", "redo", "new-session"],
+          mappedSessions: [],
+          mappedSubagents: [],
+        }),
+      }),
+    );
+
+    const remoteRes = await invokeRouter(router, {
+      urlPath: "/api/discord",
+      remoteAddress: "192.168.1.44",
+      host: "192.168.1.10:19190",
+    });
+    assert.equal(remoteRes.response.statusCode, 200);
+    assert.deepEqual(remoteRes.response.json().commands, []);
   });
 });
