@@ -417,41 +417,44 @@ export interface KnownProjectCwdEntry {
 }
 
 /**
- * Collect deduplicated known project directories from live sessions and persisted guild mappings.
- * Live sessions always take precedence over historical entries for the same normalized path.
+ * Collect deduplicated known project directories from live active sessions
+ * (optionally including persisted inactive guild mappings when requested).
  */
 export function collectKnownProjectPaths(input: {
   sessions: ReadonlyArray<{ sessionId?: string; cwd?: string | null; name?: string | null; active?: boolean }>;
   mappings?: Record<string, { cwd?: string | null; projectName?: string | null; channelName?: string | null }>;
+  includeInactive?: boolean;
 }): KnownProjectCwdEntry[] {
   const byPath = new Map<string, KnownProjectCwdEntry>();
   for (const session of input.sessions) {
+    if (session?.active === false) continue;
     const rawCwd = typeof session?.cwd === "string" ? session.cwd.trim() : "";
     if (!rawCwd || !path.isAbsolute(rawCwd)) continue;
     const normalized = path.resolve(rawCwd);
     const label = String(session.name || path.basename(normalized) || normalized).trim();
-    const existing = byPath.get(normalized);
-    if (!existing || (!existing.active && session.active !== false)) {
+    if (!byPath.has(normalized)) {
       byPath.set(normalized, {
         cwd: normalized,
         label,
         sessionId: typeof session.sessionId === "string" ? session.sessionId : undefined,
-        active: session.active !== false,
+        active: true,
       });
     }
   }
-  for (const [sessionId, entry] of Object.entries(input.mappings ?? {})) {
-    const rawCwd = typeof entry?.cwd === "string" ? entry.cwd.trim() : "";
-    if (!rawCwd || !path.isAbsolute(rawCwd)) continue;
-    const normalized = path.resolve(rawCwd);
-    if (byPath.has(normalized)) continue;
-    const label = String(entry.projectName || entry.channelName || path.basename(normalized) || normalized).trim();
-    byPath.set(normalized, {
-      cwd: normalized,
-      label,
-      sessionId,
-      active: false,
-    });
+  if (input.includeInactive === true) {
+    for (const [sessionId, entry] of Object.entries(input.mappings ?? {})) {
+      const rawCwd = typeof entry?.cwd === "string" ? entry.cwd.trim() : "";
+      if (!rawCwd || !path.isAbsolute(rawCwd)) continue;
+      const normalized = path.resolve(rawCwd);
+      if (byPath.has(normalized)) continue;
+      const label = String(entry.projectName || entry.channelName || path.basename(normalized) || normalized).trim();
+      byPath.set(normalized, {
+        cwd: normalized,
+        label,
+        sessionId,
+        active: false,
+      });
+    }
   }
   return [...byPath.values()];
 }
@@ -614,11 +617,13 @@ export interface NewSessionResultPayload {
   ok?: boolean;
   cancelled?: boolean;
   sessionId?: string;
+  piSessionId?: string | null;
   cwd?: string;
   name?: string | null;
   model?: string | null;
   modelNotFound?: boolean;
   promptSent?: boolean;
+  promptError?: string | null;
   error?: string;
 }
 
@@ -650,7 +655,9 @@ export function formatNewSessionResponse(
   } else if (payload.modelNotFound && context.requestedModel) {
     lines.push(`Model: \`${context.requestedModel}\` was not found — kept session default.`);
   }
-  if (payload.promptSent) {
+  if (payload.promptError) {
+    lines.push(`⚠️ Initial prompt failed: ${truncateLine(payload.promptError, 240)}`);
+  } else if (payload.promptSent) {
     lines.push("Initial prompt sent.");
   }
   if (context.channelId) {

@@ -2321,4 +2321,161 @@ describe("discord messageCreate routing (dedicated server mode)", () => {
     }
     assert.deepEqual(bot.sends, []);
   });
+
+  it("omits inactive persisted projects from /new-session cwd autocomplete", async () => {
+    const bot = startBot({
+      live: ["s1"],
+      watchedSessionId: "s1",
+      cwd: "/work/active-repo",
+      threads: {},
+      guildChannels: {
+        s1: { channelId: GUILD_CHAN, channelName: "active-repo", guildId: GUILD_ID, status: "active", updatedAt: Date.now() },
+        "old-gone": { channelId: "chan-old", channelName: "archived-repo", guildId: GUILD_ID, status: "archived", updatedAt: Date.now() },
+      },
+    });
+
+    const responded: any[] = [];
+    await bot.interaction({
+      user: { id: USER, username: "tester" },
+      channelId: GUILD_CHAN,
+      guildId: GUILD_ID,
+      commandName: "new-session",
+      isAutocomplete: () => true,
+      options: {
+        getFocused: () => ({ name: "cwd", value: "" }),
+        getString: () => null,
+      },
+      respond: async (choices: any[]) => { responded.push(choices); },
+    });
+
+    assert.equal(responded.length, 1);
+    assert.deepEqual(responded[0]?.map((c: any) => c.value), ["/work/active-repo"]);
+  });
+
+  it("returns empty model autocomplete when explicit /new-session cwd has no live session", async () => {
+    const bot = startBot({
+      live: ["s1"],
+      watchedSessionId: "s1",
+      cwd: "/work/active-repo",
+      threads: {},
+      guildChannels: {
+        s1: { channelId: GUILD_CHAN, channelName: "active-repo", guildId: GUILD_ID, status: "active", updatedAt: Date.now() },
+      },
+    });
+    const otherDir = path.join(tmp, "unmatched-project");
+    fs.mkdirSync(otherDir, { recursive: true });
+
+    const responded: any[] = [];
+    await bot.interaction({
+      user: { id: USER, username: "tester" },
+      channelId: GUILD_CHAN,
+      guildId: GUILD_ID,
+      commandName: "new-session",
+      isAutocomplete: () => true,
+      options: {
+        getFocused: () => ({ name: "model", value: "" }),
+        getString: (k: string) => (k === "cwd" ? otherDir : null),
+      },
+      respond: async (choices: any[]) => { responded.push(choices); },
+    });
+
+    assert.deepEqual(responded, [[]]);
+    assert.deepEqual(bot.sends, []);
+  });
+
+  it("links the replacement session channel returned in new-session-result", async () => {
+    const projDir = path.join(tmp, "proj-replacement");
+    fs.mkdirSync(projDir, { recursive: true });
+    const replacementChan = "chan-replacement";
+    const bot = startBot({
+      live: ["s1", "s2"],
+      watchedSessionId: "s1",
+      cwd: projDir,
+      threads: {},
+      guildChannels: {
+        s1: { channelId: GUILD_CHAN, channelName: "old-sess", guildId: GUILD_ID, status: "active", updatedAt: Date.now() },
+        s2: { channelId: replacementChan, channelName: "new-sess", guildId: GUILD_ID, status: "active", updatedAt: Date.now() },
+      },
+    });
+    const client = bot.clients.get("s1")!;
+    const origSend = client.ws.send;
+    client.ws.send = (raw: string) => {
+      origSend(raw);
+      const parsed = JSON.parse(raw);
+      if (parsed.command === "new-session") {
+        setImmediate(() => {
+          for (const hook of bot.hooks) {
+            hook("s1", {
+              type: "new-session-result",
+              requestId: parsed.requestId,
+              ok: true,
+              cancelled: false,
+              sessionId: "s2",
+              cwd: projDir,
+              promptSent: false,
+            });
+          }
+        });
+      }
+    };
+
+    const edited: string[] = [];
+    const cmd = slash("new-session", []);
+    cmd.deferReply = async () => {};
+    cmd.editReply = async (payload: any) => { edited.push(String(payload?.content ?? "")); };
+    await bot.interaction(cmd);
+
+    assert.match(edited[0] ?? "", new RegExp(`<#${replacementChan}>`));
+    assert.doesNotMatch(edited[0] ?? "", new RegExp(`<#${GUILD_CHAN}>`));
+  });
+
+  it("clears expected echo when /new-session returns failure", async () => {
+    const projDir = path.join(tmp, "proj-echo-fail");
+    fs.mkdirSync(projDir, { recursive: true });
+    const bot = startBot({
+      live: ["s1"],
+      watchedSessionId: "s1",
+      cwd: projDir,
+      threads: {},
+      guildChannels: {
+        s1: { channelId: GUILD_CHAN, channelName: "proj-echo-fail", guildId: GUILD_ID, status: "active", updatedAt: Date.now() },
+      },
+    });
+    const client = bot.clients.get("s1")!;
+    const origSend = client.ws.send;
+    client.ws.send = (raw: string) => {
+      origSend(raw);
+      const parsed = JSON.parse(raw);
+      if (parsed.command === "new-session") {
+        setImmediate(() => {
+          for (const hook of bot.hooks) {
+            hook("s1", {
+              type: "new-session-result",
+              requestId: parsed.requestId,
+              ok: false,
+              cancelled: false,
+              error: "new-session unavailable in this runtime",
+            });
+          }
+        });
+      }
+    };
+
+    const cmd = slash("new-session", []);
+    cmd.options = { getString: (k: string) => (k === "prompt" ? "same prompt text" : null) };
+    cmd.deferReply = async () => {};
+    cmd.editReply = async () => {};
+    await bot.interaction(cmd);
+
+    const fakeClient = built.at(-1)!;
+    const beforeDeliveries = fakeClient.deliveries.length;
+    for (const hook of bot.hooks) {
+      hook("s1", { type: "message_start", message: { role: "user", content: [{ type: "text", text: "same prompt text" }] } });
+    }
+    await settle();
+    assert.ok(
+      fakeClient.deliveries.slice(beforeDeliveries).some((d) => String(d?.content ?? "").includes("same prompt text")),
+      "failed /new-session must not swallow a later identical user prompt echo",
+    );
+  });
 });

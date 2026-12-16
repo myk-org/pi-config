@@ -893,4 +893,54 @@ describe("orchestrator turn snapshots (/undo & /redo)", () => {
     assert.equal(res.action, "redo");
     assert.match(res.message, /Nothing to redo/);
   });
+
+  it("rejects concurrent pidash:snapshot-op undo without corrupting history", async () => {
+    const repo = initRepo(makeTempDir("pi-snap-concurrent-"));
+    const harness = createHarness();
+    registerSnapshots(harness.pi);
+    const ctx = harness.makeCtx(repo, "sess-concurrent");
+
+    await runTurn(harness, ctx, "First edit", "write", () => {
+      writeFileSync(join(repo, "README.md"), "# turn-1\n");
+    });
+    await runTurn(harness, ctx, "Second edit", "write", () => {
+      writeFileSync(join(repo, "README.md"), "# turn-2\n");
+    });
+
+    const results: any[] = [];
+    harness.pi.events.on("pidash:snapshot-op-result", (r: any) => results.push(r));
+
+    harness.pi.events.emit("pidash:snapshot-op", { action: "undo", requestId: "c1", ctx, handled: false });
+    harness.pi.events.emit("pidash:snapshot-op", { action: "undo", requestId: "c2", ctx, handled: false });
+
+    const deadline = Date.now() + 5000;
+    while (results.length < 2 && Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 10));
+    }
+    assert.equal(results.length, 2);
+    const first = results.find((r) => r.requestId === "c1");
+    const second = results.find((r) => r.requestId === "c2");
+    assert.equal(first?.ok, true);
+    assert.equal(first?.undoRemaining, 1);
+    assert.equal(second?.ok, false);
+    assert.match(String(second?.message ?? ""), /already in progress/i);
+    assert.equal(readFileSync(join(repo, "README.md"), "utf-8"), "# turn-1\n");
+  });
+
+  it("returns unavailable warning via pidash:snapshot-op-result when ctx is null", async () => {
+    const harness = createHarness();
+    registerSnapshots(harness.pi);
+
+    const resultPromise = new Promise<any>((resolve) => {
+      harness.pi.events.on("pidash:snapshot-op-result", resolve);
+    });
+    const req = { action: "undo", requestId: "req-noctx", ctx: null, handled: false };
+    harness.pi.events.emit("pidash:snapshot-op", req);
+    assert.equal(req.handled, true);
+
+    const res = await resultPromise;
+    assert.equal(res.ok, false);
+    assert.equal(res.level, "warning");
+    assert.match(res.message, /no active session context/i);
+  });
 });

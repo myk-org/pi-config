@@ -148,6 +148,9 @@ const UNAUTHORIZED_NOTICE_MS = 10 * 60 * 1000;
 const PICKER_CONTEXT_LIMIT = 50;
 const MODEL_AUTOCOMPLETE_CACHE_TTL_MS = 30_000;
 const MODEL_AUTOCOMPLETE_TIMEOUT_MS = 2_000;
+/** Exceeds snapshots.ts DEFAULT_SNAPSHOT_TIMEOUT_MS (30s per git step) so valid slow restores finish cleanly. */
+const SNAPSHOT_RPC_TIMEOUT_MS = 65_000;
+const NEW_SESSION_RPC_TIMEOUT_MS = 30_000;
 
 /**
  * Resolve the user-reachable PiDiff URL for Discord links (`/diff`, status card) using
@@ -2082,7 +2085,6 @@ export function setupDiscordBot(opts: {
           const preferredCwd = boundId ? (piClients.get(boundId)?.session?.cwd ?? null) : null;
           const entries = collectKnownProjectPaths({
             sessions: sessionSummaries(),
-            mappings: guildChannels.getMappings(),
           });
           const choices = filterCwdChoices(entries, String(focused?.value ?? ""), preferredCwd);
           log.debug("new-session cwd autocomplete responded", {
@@ -2095,20 +2097,26 @@ export function setupDiscordBot(opts: {
         if (focusedName === "model") {
           const enteredCwd = String(interaction.options?.getString?.("cwd") || "").trim();
           let targetSessionId: string | null = null;
-          if (enteredCwd.startsWith(NEW_SESSION_SID_VALUE_PREFIX)) {
-            const candidateId = enteredCwd.slice(NEW_SESSION_SID_VALUE_PREFIX.length);
-            const candidate = piClients.get(candidateId);
-            if (candidate?.ws && candidate?.session?.subagentChild !== true && candidate?.session?.active !== false) {
-              targetSessionId = candidateId;
+          if (enteredCwd) {
+            if (enteredCwd.startsWith(NEW_SESSION_SID_VALUE_PREFIX)) {
+              const candidateId = enteredCwd.slice(NEW_SESSION_SID_VALUE_PREFIX.length);
+              const candidate = piClients.get(candidateId);
+              if (candidate?.ws && candidate?.session?.subagentChild !== true && candidate?.session?.active !== false) {
+                targetSessionId = candidateId;
+              }
+            } else {
+              const knownLiveCwds = getActiveSessions().map((s: any) => s?.cwd).filter((c: unknown): c is string => typeof c === "string");
+              const validated = validateNewSessionCwd(enteredCwd, { knownLiveCwds });
+              if (validated.ok) {
+                targetSessionId = findLiveSessionByCwd(validated.cwd, validated.realPath)?.sessionId ?? null;
+              }
             }
-          } else if (enteredCwd) {
-            const knownLiveCwds = getActiveSessions().map((s: any) => s?.cwd).filter((c: unknown): c is string => typeof c === "string");
-            const validated = validateNewSessionCwd(enteredCwd, { knownLiveCwds });
-            if (validated.ok) {
-              targetSessionId = findLiveSessionByCwd(validated.cwd, validated.realPath)?.sessionId ?? null;
+            // Explicit cwd with no live session: never show models from an unrelated session.
+            if (!targetSessionId) {
+              await interaction.respond([]).catch(() => {});
+              return;
             }
-          }
-          if (!targetSessionId) {
+          } else {
             const route = router.resolveInteractionRoute({
               kind: "chat-input-command",
               handler: "slash-command",
@@ -2671,15 +2679,16 @@ export function setupDiscordBot(opts: {
         useGuildEchoState = fallbackRoute.inbound.source === "guild-channel";
       }
 
+      const echoState = useGuildEchoState ? guildRuntimeState : state;
       if (rawPrompt) {
-        bridge.expectEcho(useGuildEchoState ? guildRuntimeState : state, targetSessionId, rawPrompt);
+        bridge.expectEcho(echoState, targetSessionId, rawPrompt);
       }
       await interaction.deferReply({ ephemeral: true }).catch(() => {});
       const res = await router.requestSessionEvent({
         sessionId: targetSessionId,
         command: "new-session",
         eventType: "new-session-result",
-        timeoutMs: 15_000,
+        timeoutMs: NEW_SESSION_RPC_TIMEOUT_MS,
         requestIdPrefix: "discord-new-session",
         payload: {
           ...(rawModel ? { modelId: rawModel } : {}),
@@ -2687,6 +2696,7 @@ export function setupDiscordBot(opts: {
         },
       });
       if (!res.ok) {
+        if (rawPrompt) bridge.clearExpectedEcho(echoState, targetSessionId, rawPrompt);
         await interaction.editReply({
           content: res.reason === "disconnected"
             ? "Session is not connected."
@@ -2695,19 +2705,31 @@ export function setupDiscordBot(opts: {
         }).catch(() => {});
         return;
       }
-      let linkedChannelId = guildChannels.channelIdForSession(targetSessionId);
+      const resolvedSessionId =
+        typeof res.value?.sessionId === "string" && res.value.sessionId.trim()
+          ? res.value.sessionId.trim()
+          : targetSessionId;
+      if (rawPrompt) {
+        if (res.value?.ok !== true || res.value?.promptSent !== true) {
+          bridge.clearExpectedEcho(echoState, targetSessionId, rawPrompt);
+        } else if (resolvedSessionId !== targetSessionId) {
+          bridge.clearExpectedEcho(echoState, targetSessionId, rawPrompt);
+          bridge.expectEcho(echoState, resolvedSessionId, rawPrompt);
+        }
+      }
+      let linkedChannelId = guildChannels.channelIdForSession(resolvedSessionId);
       if (!linkedChannelId && res.value?.ok === true) {
-        const targetSession = piClients.get(targetSessionId)?.session;
-        if (targetSession) {
+        const resolvedSession = piClients.get(resolvedSessionId)?.session;
+        if (resolvedSession) {
           const ensured = await guildChannels
-            .ensureSessionChannel(toGuildSessionDescriptor(targetSessionId, targetSession))
+            .ensureSessionChannel(toGuildSessionDescriptor(resolvedSessionId, resolvedSession))
             .catch(() => null);
           linkedChannelId = ensured?.channelId ?? null;
         }
       }
       const content = formatNewSessionResponse(res.value, {
-        sessionName: router.sessionName(targetSessionId),
-        cwd: targetCwd,
+        sessionName: router.sessionName(resolvedSessionId),
+        cwd: res.value?.cwd ?? targetCwd,
         channelId: linkedChannelId,
         requestedModel: rawModel || null,
       });
@@ -2715,7 +2737,7 @@ export function setupDiscordBot(opts: {
         log.warn("new-session reply failed", { error: String(error) }));
       log.info("discord new-session completed", {
         userId: interaction.user.id,
-        sessionId: targetSessionId,
+        sessionId: resolvedSessionId,
         ok: res.value?.ok === true,
         linkedChannelId,
       });
@@ -2762,9 +2784,7 @@ export function setupDiscordBot(opts: {
       }
       const delivery: "steer" | "followUp" = name === "steer" ? "steer" : "followUp";
       const isBusy = Boolean(session?.working || session?.streaming);
-      if (route.inbound.source === "guild-channel") {
-        bridge.expectEcho(guildRuntimeState, watched, rawMessage);
-      } else {
+      if (route.inbound.source !== "guild-channel") {
         if (!await router.establishReplyTarget(route.state, watched, interaction.user.id)) {
           router.logInboundDrop({
             reason: "interaction-reply-destination-unavailable",
@@ -2778,13 +2798,18 @@ export function setupDiscordBot(opts: {
           await acknowledge(interaction, "Could not resolve a server reply channel for this session.");
           return;
         }
-        bridge.expectEcho(route.state, watched, rawMessage);
       }
       const sent = sendPromptToSession(watched, { text: rawMessage, delivery });
       if (!sent) {
         await acknowledge(interaction, "Session is not connected.");
         return;
       }
+      // Register echo suppression only after sendPromptToSession succeeds so failed sends never hide later prompts.
+      bridge.expectEcho(
+        route.inbound.source === "guild-channel" ? guildRuntimeState : route.state,
+        watched,
+        rawMessage,
+      );
       const replyText = formatTurnControlReply(name, router.sessionName(watched), rawMessage, isBusy);
       await interaction.reply({ content: replyText, ephemeral: false, ...NO_MENTIONS }).catch((error: any) =>
         log.warn(`${name} reply failed`, { error: String(error) }));
@@ -2812,14 +2837,14 @@ export function setupDiscordBot(opts: {
         sessionId: watched,
         command: name,
         eventType: "snapshot-op-result",
-        timeoutMs: 15_000,
+        timeoutMs: SNAPSHOT_RPC_TIMEOUT_MS,
         requestIdPrefix: `discord-${name}`,
       });
       if (!res.ok) {
         await interaction.editReply({
           content: res.reason === "disconnected"
             ? "Session is not connected."
-            : `Timed out waiting for \`/${name}\` from the session.`,
+            : `Timed out waiting for \`/${name}\` confirmation — check \`/status\` or your working tree before retrying.`,
           ...NO_MENTIONS,
         }).catch(() => {});
         return;

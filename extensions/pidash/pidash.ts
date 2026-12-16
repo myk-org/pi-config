@@ -1319,22 +1319,38 @@ export function registerPidash(
             });
           } else {
             const ctx = firstLiveExtensionCtx(lastCmdCtx, execCtx, client.lastCtx);
-            const req = { action, requestId, ctx, handled: false };
-            pi.events.emit("pidash:snapshot-op", req);
-            if (!req.handled) {
-              log.warn("snapshot_op_unavailable", { action, requestId: requestId ?? null });
+            if (!ctx) {
+              log.warn("snapshot_op_no_live_ctx", { action, requestId: requestId ?? null });
               client.send({
                 type: "snapshot-op-result",
                 ...(requestId ? { requestId } : {}),
                 action,
                 ok: false,
                 level: "warning",
-                message: `/${action} is unavailable in this session (turn snapshots extension is not active).`,
+                message: `/${action} is unavailable right now — no active session context.`,
                 restored: [],
                 removed: [],
                 undoRemaining: 0,
                 redoRemaining: 0,
               });
+            } else {
+              const req = { action, requestId, ctx, handled: false };
+              pi.events.emit("pidash:snapshot-op", req);
+              if (!req.handled) {
+                log.warn("snapshot_op_unavailable", { action, requestId: requestId ?? null });
+                client.send({
+                  type: "snapshot-op-result",
+                  ...(requestId ? { requestId } : {}),
+                  action,
+                  ok: false,
+                  level: "warning",
+                  message: `/${action} is unavailable in this session (turn snapshots extension is not active).`,
+                  restored: [],
+                  removed: [],
+                  undoRemaining: 0,
+                  redoRemaining: 0,
+                });
+              }
             }
           }
         }
@@ -1347,7 +1363,9 @@ export function registerPidash(
             let appliedModel: string | null = null;
             let modelNotFound = false;
             let promptSent = false;
+            let promptError: string | null = null;
             let newSessionCwd: string | null = null;
+            let newPiSessionId: string | null = null;
             try {
               // Name/model/prompt are applied on the NEW session context inside
               // withSession — the captured `pi`/`lastCtx` are stale once the
@@ -1356,6 +1374,8 @@ export function registerPidash(
               const result = await ctx.newSession({
                 withSession: async (newCtx: any) => {
                   newSessionCwd = typeof newCtx?.cwd === "string" ? newCtx.cwd : null;
+                  const sid = newCtx?.sessionManager?.getSessionId?.();
+                  newPiSessionId = typeof sid === "string" && sid.trim() ? sid.trim() : null;
                   if (parsed.name) {
                     try {
                       newCtx.setSessionName?.(String(parsed.name));
@@ -1384,19 +1404,46 @@ export function registerPidash(
                     }
                   }
                   const initialPrompt = typeof parsed.prompt === "string" ? parsed.prompt.trim() : "";
-                  if (initialPrompt && typeof newCtx?.sendUserMessage === "function") {
-                    try {
-                      markHumanRelayedPrompt(initialPrompt, resolveBridgeSessionKey(newCtx));
-                      // Fire-and-start: sendUserMessage awaits the full LLM turn, which would
-                      // block ctx.newSession() and time out the Discord/PiDash acknowledgement.
-                      void Promise.resolve(
-                        newCtx.sendUserMessage(initialPrompt, { deliverAs: "followUp" }),
-                      ).catch((e: any) => {
-                        log.warn(`new-session initial prompt failed: ${e?.message || String(e)}`);
-                      });
-                      promptSent = true;
-                    } catch (e: any) {
-                      log.warn(`new-session initial prompt failed: ${e.message}`);
+                  if (initialPrompt) {
+                    if (typeof newCtx?.sendUserMessage === "function") {
+                      try {
+                        markHumanRelayedPrompt(initialPrompt, resolveBridgeSessionKey(newCtx));
+                        // Race against a short tick so immediate/startup rejections surface
+                        // in new-session-result without blocking on a full multi-minute turn.
+                        const sendPromise = Promise.resolve(
+                          newCtx.sendUserMessage(initialPrompt, { deliverAs: "followUp" }),
+                        );
+                        let timer: ReturnType<typeof setTimeout> | null = null;
+                        const race = await Promise.race([
+                          sendPromise.then(
+                            () => ({ kind: "resolved" as const }),
+                            (err: unknown) => ({ kind: "rejected" as const, err }),
+                          ),
+                          new Promise<{ kind: "pending" }>((resolve) => {
+                            timer = setTimeout(() => resolve({ kind: "pending" }), 25);
+                            timer.unref?.();
+                          }),
+                        ]);
+                        if (timer) clearTimeout(timer);
+                        if (race.kind === "rejected") {
+                          promptError = race.err instanceof Error ? race.err.message : String(race.err);
+                          log.warn(`new-session initial prompt failed: ${promptError}`);
+                        } else {
+                          promptSent = true;
+                          if (race.kind === "pending") {
+                            void sendPromise.catch((e: any) => {
+                              const msg = e?.message || String(e);
+                              log.warn(`new-session initial prompt failed asynchronously: ${msg}`);
+                              client.send({ type: "error", error: `Initial prompt failed: ${msg}` });
+                            });
+                          }
+                        }
+                      } catch (e: any) {
+                        promptError = e?.message || String(e);
+                        log.warn(`new-session initial prompt failed: ${promptError}`);
+                      }
+                    } else {
+                      promptError = "Initial prompt could not be dispatched in this runtime.";
                     }
                   }
                 },
@@ -1405,6 +1452,7 @@ export function registerPidash(
                 name: parsed.name,
                 modelId: parsed.modelId,
                 promptSent,
+                promptError,
                 cancelled: result?.cancelled,
               });
               client.send({
@@ -1413,11 +1461,13 @@ export function registerPidash(
                 ok: result?.cancelled !== true,
                 cancelled: result?.cancelled === true,
                 sessionId,
+                ...(newPiSessionId ? { piSessionId: newPiSessionId } : {}),
                 cwd: newSessionCwd ?? client.lastCtx?.cwd ?? process.cwd(),
                 name: appliedName,
                 model: appliedModel,
                 modelNotFound,
                 promptSent,
+                ...(promptError ? { promptError } : {}),
               });
             } catch (e: any) {
               const errMsg = e?.message || String(e);

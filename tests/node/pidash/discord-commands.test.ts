@@ -151,22 +151,30 @@ describe("snapshot result formatting (#1845)", () => {
 });
 
 describe("project cwd autocomplete (#1845)", () => {
-  it("collects deduplicated project paths prioritizing live sessions over persisted mappings", () => {
+  it("collects only active project paths by default", () => {
     const entries = collectKnownProjectPaths({
       sessions: [
         { sessionId: "s1", cwd: "/repo/alpha", name: "alpha-live", active: true },
+        { sessionId: "s2", cwd: "/repo/inactive", name: "inactive", active: false },
       ],
       mappings: {
         "old-1": { cwd: "/repo/alpha", projectName: "alpha-old" },
         "old-2": { cwd: "/repo/beta", projectName: "beta" },
       },
     });
+    assert.equal(entries.length, 1);
+    assert.equal(entries[0]?.cwd, "/repo/alpha");
+    assert.equal(entries[0]?.active, true);
+  });
+
+  it("includes persisted inactive mappings when includeInactive is true", () => {
+    const entries = collectKnownProjectPaths({
+      sessions: [{ sessionId: "s1", cwd: "/repo/alpha", name: "alpha-live", active: true }],
+      mappings: { "old-2": { cwd: "/repo/beta", projectName: "beta" } },
+      includeInactive: true,
+    });
     assert.equal(entries.length, 2);
-    const alpha = entries.find((e) => e.cwd === "/repo/alpha");
-    assert.equal(alpha?.active, true);
-    assert.equal(alpha?.label, "alpha-live");
-    const beta = entries.find((e) => e.cwd === "/repo/beta");
-    assert.equal(beta?.active, false);
+    assert.equal(entries.find((e) => e.cwd === "/repo/beta")?.active, false);
   });
 
   it("prioritizes the preferred cwd first in filterCwdChoices", () => {
@@ -255,5 +263,14 @@ describe("project cwd autocomplete (#1845)", () => {
   it("formats a cancelled /new-session response cleanly", () => {
     const text = formatNewSessionResponse({ ok: false, cancelled: true });
     assert.match(text, /cancelled/i);
+  });
+
+  it("formats /new-session promptError instead of claiming prompt sent", () => {
+    const text = formatNewSessionResponse(
+      { ok: true, cwd: "/repo/pi-config", promptSent: false, promptError: "provider rejected" },
+      { sessionName: "pi-config" },
+    );
+    assert.match(text, /Initial prompt failed: provider rejected/);
+    assert.doesNotMatch(text, /Initial prompt sent\./);
   });
 });
