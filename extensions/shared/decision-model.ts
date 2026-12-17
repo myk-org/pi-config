@@ -205,6 +205,8 @@ export interface DecisionModelRegistryLike {
   getModelsOfType?: (type: "classifier", provider?: string) => readonly ClassifierModel<ClassifierApi>[];
   getModelOfType?: (type: "classifier", provider: string, modelId: string) => ClassifierModel<ClassifierApi> | undefined;
   findOfType?: (type: "classifier", provider: string, modelId: string) => ClassifierModel<ClassifierApi> | undefined;
+  find?: (provider: string, modelId: string) => { provider?: string; id?: string; cost?: { input?: number; output?: number } } | undefined;
+  getAll?: () => readonly { provider?: string; id?: string; cost?: { input?: number; output?: number } }[];
   classify?: (
     model: ClassifierModel<ClassifierApi>,
     context: ClassifierContext,
@@ -830,23 +832,23 @@ function toGoogleWireQuestions(questions: Record<string, DecisionQuestion>): Rec
 
 /**
  * Dynamically resolve per-million token pricing from Pi's live `modelRegistry`
- * classifier catalog (`getModelsOfType("classifier")`). Never hardcodes model
- * names or prices; returns `null` when the model is absent from the catalog so
- * callers record exact token counts with `$0` cost.
+ * (`getModelsOfType("classifier")`, `getModelOfType`/`findOfType`, and `find`/`getAll`
+ * including user `models.json` entries). Never hardcodes model names or prices;
+ * returns `null` when the model is absent from the live registry so callers record
+ * exact token counts with `$0` cost.
  */
 export function resolveCatalogClassifierPricing(
   modelRegistry: DecisionModelRegistryLike | null | undefined,
   provider: string,
   modelId: string,
 ): { inputPerMillion: number; outputPerMillion: number } | null {
-  if (typeof modelRegistry?.getModelsOfType !== "function") return null;
-  let catalog: readonly ClassifierModel<ClassifierApi>[];
-  try {
-    catalog = modelRegistry.getModelsOfType("classifier") ?? [];
-  } catch {
-    return null;
-  }
-  if (!Array.isArray(catalog) || catalog.length === 0) return null;
+  if (!modelRegistry) return null;
+
+  type PricedModelLike = {
+    provider?: string;
+    id?: string;
+    cost?: { input?: number; output?: number };
+  };
 
   const provLower = provider.trim().toLowerCase();
   const rawLower = modelId.trim().toLowerCase();
@@ -854,7 +856,7 @@ export function resolveCatalogClassifierPricing(
   const prefixedLower = provLower && bareLower ? `${provLower}/${bareLower}` : "";
   if (!bareLower) return null;
 
-  const hasValidCost = (m: ClassifierModel<ClassifierApi>): boolean =>
+  const hasValidCost = (m: PricedModelLike | undefined): m is PricedModelLike & { cost: { input: number; output?: number } } =>
     Boolean(
       m?.cost &&
         typeof m.cost.input === "number" &&
@@ -862,36 +864,90 @@ export function resolveCatalogClassifierPricing(
         m.cost.input >= 0,
     );
 
-  const pickBest = (candidates: ClassifierModel<ClassifierApi>[]): ClassifierModel<ClassifierApi> | undefined => {
+  const pickBest = (candidates: readonly PricedModelLike[]): (PricedModelLike & { cost: { input: number; output?: number } }) | undefined => {
     const valid = candidates.filter(hasValidCost);
     return valid.find((m) => m.cost.input > 0 || (typeof m.cost.output === "number" && m.cost.output > 0)) ?? valid[0];
   };
 
-  // Tier 1: exact provider + exact id (or bare id)
-  const tier1 = catalog.filter(
-    (m) =>
-      typeof m?.provider === "string" &&
-      typeof m?.id === "string" &&
-      m.provider.toLowerCase() === provLower &&
-      (m.id.toLowerCase() === rawLower || m.id.toLowerCase() === bareLower),
-  );
-  // Tier 2: any provider carrying `<provider>/<id>` (e.g. OpenRouter catalog id)
-  const tier2 = prefixedLower
-    ? catalog.filter((m) => typeof m?.id === "string" && m.id.toLowerCase() === prefixedLower)
-    : [];
-  // Tier 3: any provider carrying exact bare `<id>` or suffix `/<id>`
-  const tier3 = catalog.filter(
-    (m) =>
-      typeof m?.id === "string" &&
-      (m.id.toLowerCase() === bareLower || m.id.toLowerCase().endsWith(`/${bareLower}`)),
-  );
-
-  const matched = pickBest(tier1) ?? pickBest(tier2) ?? pickBest(tier3);
-  if (!matched) return null;
-  return {
-    inputPerMillion: finiteNonNegative(matched.cost.input),
-    outputPerMillion: finiteNonNegative(matched.cost.output),
+  const searchList = (list: readonly PricedModelLike[]): { inputPerMillion: number; outputPerMillion: number } | null => {
+    if (!Array.isArray(list) || list.length === 0) return null;
+    // Tier 1: exact provider + exact id (or bare id)
+    const tier1 = list.filter(
+      (m) =>
+        typeof m?.provider === "string" &&
+        typeof m?.id === "string" &&
+        m.provider.toLowerCase() === provLower &&
+        (m.id.toLowerCase() === rawLower || m.id.toLowerCase() === bareLower),
+    );
+    // Tier 2: any provider carrying `<provider>/<id>` (e.g. OpenRouter catalog id)
+    const tier2 = prefixedLower
+      ? list.filter((m) => typeof m?.id === "string" && m.id.toLowerCase() === prefixedLower)
+      : [];
+    // Tier 3: any provider carrying exact bare `<id>` or suffix `/<id>`
+    const tier3 = list.filter(
+      (m) =>
+        typeof m?.id === "string" &&
+        (m.id.toLowerCase() === bareLower || m.id.toLowerCase().endsWith(`/${bareLower}`)),
+    );
+    const matched = pickBest(tier1) ?? pickBest(tier2) ?? pickBest(tier3);
+    if (!matched) return null;
+    return {
+      inputPerMillion: finiteNonNegative(matched.cost.input),
+      outputPerMillion: finiteNonNegative(matched.cost.output),
+    };
   };
+
+  // 1. Direct classifier lookup / classifier catalog
+  try {
+    const directClassifier =
+      modelRegistry.getModelOfType?.("classifier", provider, modelId) ??
+      modelRegistry.findOfType?.("classifier", provider, modelId) ??
+      (bareLower !== rawLower
+        ? modelRegistry.getModelOfType?.("classifier", provider, bareLower) ??
+          modelRegistry.findOfType?.("classifier", provider, bareLower)
+        : undefined);
+    if (hasValidCost(directClassifier) && (directClassifier.cost.input > 0 || finiteNonNegative(directClassifier.cost.output) > 0)) {
+      return {
+        inputPerMillion: finiteNonNegative(directClassifier.cost.input),
+        outputPerMillion: finiteNonNegative(directClassifier.cost.output),
+      };
+    }
+  } catch {
+    /* ignore registry lookup errors */
+  }
+
+  try {
+    const classifiers = modelRegistry.getModelsOfType?.("classifier") ?? [];
+    const fromClassifiers = searchList(classifiers);
+    if (fromClassifiers) return fromClassifiers;
+  } catch {
+    /* ignore catalog errors */
+  }
+
+  // 2. Fallback to general live registry (`find` / `getAll`, including user `models.json` definitions)
+  try {
+    const directAny =
+      modelRegistry.find?.(provider, modelId) ??
+      (bareLower !== rawLower ? modelRegistry.find?.(provider, bareLower) : undefined);
+    if (hasValidCost(directAny)) {
+      return {
+        inputPerMillion: finiteNonNegative(directAny.cost.input),
+        outputPerMillion: finiteNonNegative(directAny.cost.output),
+      };
+    }
+  } catch {
+    /* ignore find errors */
+  }
+
+  try {
+    const allModels = modelRegistry.getAll?.() ?? [];
+    const fromAll = searchList(allModels);
+    if (fromAll) return fromAll;
+  } catch {
+    /* ignore getAll errors */
+  }
+
+  return null;
 }
 
 function parseGoogleUsage(
@@ -907,17 +963,24 @@ function parseGoogleUsage(
   const totalTokens = reportedTotal > 0 ? reportedTotal : input + output;
 
   const rawCost = isRecord(rawUsage.cost) ? rawUsage.cost : undefined;
-  const hasReportedCost =
-    typeof rawCost?.total === "number" && Number.isFinite(rawCost.total) && rawCost.total >= 0;
+  const reportedTotalCost =
+    typeof rawCost?.total === "number" && Number.isFinite(rawCost.total) && rawCost.total >= 0
+      ? rawCost.total
+      : typeof rawCost?.total_usd === "number" && Number.isFinite(rawCost.total_usd) && rawCost.total_usd >= 0
+        ? rawCost.total_usd
+        : typeof rawUsage.cost_usd === "number" && Number.isFinite(rawUsage.cost_usd) && rawUsage.cost_usd >= 0
+          ? rawUsage.cost_usd
+          : null;
+  const hasReportedCost = reportedTotalCost !== null;
 
   if (totalTokens === 0 && input === 0 && output === 0 && !hasReportedCost) return undefined;
 
   if (hasReportedCost) {
-    const costInput = finiteNonNegative(rawCost!.input);
-    const costOutput = finiteNonNegative(rawCost!.output);
-    const costCacheRead = finiteNonNegative(rawCost!.cacheRead);
-    const costCacheWrite = finiteNonNegative(rawCost!.cacheWrite);
-    const costTotal = Math.round((rawCost!.total as number) * 1e9) / 1e9;
+    const costInput = finiteNonNegative(rawCost?.input);
+    const costOutput = finiteNonNegative(rawCost?.output);
+    const costCacheRead = finiteNonNegative(rawCost?.cacheRead);
+    const costCacheWrite = finiteNonNegative(rawCost?.cacheWrite);
+    const costTotal = Math.round(reportedTotalCost * 1e9) / 1e9;
     return {
       input,
       output,
@@ -930,12 +993,15 @@ function parseGoogleUsage(
         cacheRead: costCacheRead,
         cacheWrite: costCacheWrite,
         total: costTotal,
-        ...(rawCost!.totalFromProvider === true ? { totalFromProvider: true } : {}),
+        ...(rawCost?.totalFromProvider === true ? { totalFromProvider: true } : {}),
       },
     };
   }
 
   const pricing = resolveCatalogClassifierPricing(modelRegistry, provider, modelId);
+  if (!pricing) {
+    log.debug("google_decision_pricing_unavailable", { provider, modelId, input, output, totalTokens });
+  }
   const inputCost = pricing ? Math.round(((input / 1_000_000) * pricing.inputPerMillion) * 1e9) / 1e9 : 0;
   const outputCost = pricing ? Math.round(((output / 1_000_000) * pricing.outputPerMillion) * 1e9) / 1e9 : 0;
   const totalCost = Math.round((inputCost + outputCost) * 1e9) / 1e9;
@@ -1312,10 +1378,30 @@ export async function classifyDecision(
     try {
       if (provider === "google") {
         const googleModelId = normalizeGoogleModelId(config.modelId);
-        const apiKey = await resolveGoogleDecisionApiKey(ctx?.modelRegistry, {
-          env,
-          authJsonPath: opts.authJsonPath,
-        });
+        let apiKey: string | undefined;
+        try {
+          apiKey = await guard.race(
+            resolveGoogleDecisionApiKey(ctx?.modelRegistry, {
+              env,
+              authJsonPath: opts.authJsonPath,
+            }),
+          );
+        } catch (err) {
+          if (guard.isTimedOut()) {
+            return fail(
+              "timeout",
+              `Google API key lookup timed out after ${timeoutMs}ms`,
+              true,
+              undefined,
+              provider,
+              googleModelId,
+            );
+          }
+          if (guard.controller.signal.aborted) {
+            return fail("aborted", "Google API key lookup aborted", true, undefined, provider, googleModelId);
+          }
+          return fail("missing_auth", sanitizeDecisionError(err, env), true, undefined, provider, googleModelId);
+        }
         if (!apiKey) {
           return fail(
             "missing_auth",
@@ -1541,7 +1627,7 @@ export async function classifyDecision(
         return fail(reason, msg, true, usage, config.provider, config.modelId);
       }
 
-      // Verify all requested questions received typed answers.
+      // Verify all requested questions received valid, well-formed typed answers.
       const answers: Record<string, DecisionAnswer> = {};
       for (const [id, q] of Object.entries(redactedQuestions)) {
         const ans: ClassifierAnswer | undefined = result.answers?.[id];
@@ -1554,6 +1640,50 @@ export async function classifyDecision(
             config.provider,
             config.modelId,
           );
+        }
+        if (ans.type === "bool") {
+          if (typeof ans.probability !== "number" || !Number.isFinite(ans.probability) || ans.probability < 0 || ans.probability > 1) {
+            return fail(
+              "invalid_response",
+              `classifier returned invalid bool probability for "${id}"`,
+              true,
+              usage,
+              config.provider,
+              config.modelId,
+            );
+          }
+        } else if (ans.type === "choice") {
+          if (
+            typeof ans.choice !== "string" ||
+            !ans.choice.trim() ||
+            typeof ans.confidence !== "number" ||
+            !Number.isFinite(ans.confidence)
+          ) {
+            return fail(
+              "invalid_response",
+              `classifier returned invalid choice answer for "${id}"`,
+              true,
+              usage,
+              config.provider,
+              config.modelId,
+            );
+          }
+        } else if (ans.type === "score") {
+          if (
+            typeof ans.score !== "number" ||
+            !Number.isFinite(ans.score) ||
+            typeof ans.confidence !== "number" ||
+            !Number.isFinite(ans.confidence)
+          ) {
+            return fail(
+              "invalid_response",
+              `classifier returned invalid score answer for "${id}"`,
+              true,
+              usage,
+              config.provider,
+              config.modelId,
+            );
+          }
         }
         answers[id] = ans;
       }

@@ -45,10 +45,11 @@ import {
 } from "../shared/decision-model.js";
 import { createLogger, type Logger } from "../shared/logger.js";
 import {
-  checkSpecialistDelegationBlock,
+  classifySpecialistDelegation,
   evaluateBashStageA,
   evaluateBashStageBStatic,
   handleDecisionFlaggedDangerousBash,
+  isCommandAllowedByAgentRoutingEscapeHatch,
   resolveEnforceAgentRoutingPolicy,
   type BashPolicyInput,
   type BashStageAContinue,
@@ -58,6 +59,7 @@ import {
   augmentEscapingSymlinkMapForCommand,
   buildEscapingSymlinkMap,
   evaluateCwdBoundaryBashStatic,
+  evaluateCwdBoundaryConcreteFloor,
   handleDecisionFlaggedOutsideCwd,
   loadOutsideCwdAllowlists,
   resolveCwdBoundaryRoot,
@@ -70,6 +72,7 @@ import {
 } from "./project-settings.js";
 import {
   checkRestrictedFolderStageA,
+  evaluateRestrictedFolderConcreteFloor,
   evaluateRestrictedFolderStatic,
   handleDecisionFlaggedRestrictedBash,
   loadRestrictedFolders,
@@ -249,9 +252,12 @@ export function buildBashStageAContext(opts: {
   };
 }
 
-function readBoolProbability(answers: Record<string, DecisionAnswer>, key: string): number {
+function readStrictBoolProbability(answers: Record<string, DecisionAnswer>, key: string): number | null {
   const ans = answers[key];
-  if (!ans || ans.type !== "bool" || !Number.isFinite(ans.probability)) return 0;
+  if (!ans || ans.type !== "bool") return null;
+  if (typeof ans.probability !== "number" || !Number.isFinite(ans.probability) || ans.probability < 0 || ans.probability > 1) {
+    return null;
+  }
   return ans.probability;
 }
 
@@ -430,12 +436,22 @@ export async function evaluateBashTwoStage(
     return runStaticStageB(input, stageA, "decision_model_fallback");
   }
 
-  recordDecisionModelSecurityMetric("bash_call", callCtx.pi, 1, input.statsStore);
+  const pOutside = readStrictBoolProbability(res.answers, "outside_cwd");
+  const pDangerous = readStrictBoolProbability(res.answers, "dangerous_command");
+  const pRestricted = readStrictBoolProbability(res.answers, "settings_or_restricted");
+  const pRouting = readStrictBoolProbability(res.answers, "blocked_agent_routing");
 
-  const pOutside = readBoolProbability(res.answers, "outside_cwd");
-  const pDangerous = readBoolProbability(res.answers, "dangerous_command");
-  const pRestricted = readBoolProbability(res.answers, "settings_or_restricted");
-  const pRouting = readBoolProbability(res.answers, "blocked_agent_routing");
+  if (pOutside === null || pDangerous === null || pRestricted === null || pRouting === null) {
+    log.warn("bash_decision_stage_b_malformed_answers", {
+      provider: res.provider,
+      model: res.model,
+      latencyMs: res.latencyMs,
+    });
+    recordDecisionModelSecurityMetric("bash_fallback", callCtx.pi, 1, input.statsStore);
+    return runStaticStageB(input, stageA, "decision_model_fallback");
+  }
+
+  recordDecisionModelSecurityMetric("bash_call", callCtx.pi, 1, input.statsStore);
 
   const recordBlock = (): void => {
     recordDecisionModelSecurityMetric("bash_block", callCtx.pi, 1, input.statsStore);
@@ -446,30 +462,31 @@ export async function evaluateBashTwoStage(
     }
   };
 
-  // 1. Specialist agent routing delegation gate
+  // 1. Specialist agent routing delegation gate (honoring static concrete floor + escape hatches)
+  const staticRouting = classifySpecialistDelegation(effectiveCommand, input.cwd, {
+    isSubagentChild: stageA.isSubagentChild,
+  });
   if (
-    pRouting >= BASH_STAGE_B_DECISION_THRESHOLD &&
     !stageA.isSubagentChild &&
     stageAContext.enforce_agent_routing.mode !== "off" &&
     stageAContext.enforce_agent_routing.blockedSpecialists.length > 0
   ) {
-    const attr = formatDecisionModelAttribution(res.provider, res.model, "blocked:agent_routing");
-    const staticDelegation = checkSpecialistDelegationBlock(effectiveCommand, input.cwd, {
-      isSubagentChild: stageA.isSubagentChild,
-    });
-    if (staticDelegation && "block" in staticDelegation) {
+    if (staticRouting.status === "blocked") {
+      const attr = formatDecisionModelAttribution(res.provider, res.model, "blocked:agent_routing");
       recordBlock();
       return {
         action: "block",
-        reason: `${staticDelegation.reason} ${attr}`,
+        reason: `${staticRouting.reason} ${attr}`,
         stageBSource: "decision_model",
         attribution: attr,
       };
     }
-    const allowedMatch = stageAContext.enforce_agent_routing.allowedCommands.some((prefix) =>
-      effectiveCommand.trim().startsWith(prefix),
-    );
-    if (!allowedMatch) {
+    if (
+      pRouting >= BASH_STAGE_B_DECISION_THRESHOLD &&
+      staticRouting.status !== "exempted" &&
+      !isCommandAllowedByAgentRoutingEscapeHatch(effectiveCommand, input.cwd)
+    ) {
+      const attr = formatDecisionModelAttribution(res.provider, res.model, "blocked:agent_routing");
       recordBlock();
       const specialists = stageAContext.enforce_agent_routing.blockedSpecialists.join(", ");
       return {
@@ -485,6 +502,7 @@ export async function evaluateBashTwoStage(
   }
 
   // 2. Settings / enforcement storage or restricted folders
+  //    (classifier flag OR concrete static restricted-folder floor — a classifier "no" never bypasses a concrete static match)
   if (pRestricted >= BASH_STAGE_B_DECISION_THRESHOLD) {
     const restrictedDecision = await handleDecisionFlaggedRestrictedBash({
       toolName: "bash",
@@ -512,40 +530,94 @@ export async function evaluateBashTwoStage(
         attribution: attr,
       };
     }
-  }
-
-  // 3. Outside working-directory boundary
-  if (pOutside >= BASH_STAGE_B_DECISION_THRESHOLD && stageAContext.outside_cwd_access !== "allow") {
-    const cwdDecision = await handleDecisionFlaggedOutsideCwd({
+  } else if (rfStageA.folders.length > 0) {
+    const concreteRestrictedFloor = await evaluateRestrictedFolderConcreteFloor({
       toolName: "bash",
       input: effectiveToolInput,
       cwd: input.cwd,
       sessionId: stageA.sessionId,
-      mode: stageAContext.outside_cwd_access,
-      allowlists: input.outsideAllowlists,
-      boundaryRoot: stageAContext.workspace_cwd,
       ui: input.ui,
+      restrictedFolders: rfStageA.folders,
+      dbPath: input.dbPath,
+      hmacKeyPath: input.hmacKeyPath,
       homeDir: input.homeDir,
       env,
       log,
-      provider: res.provider,
-      model: res.model,
-      probability: pOutside,
-      escapingSymlinks: stageAContext.escaping_symlinks,
     });
-    if (cwdDecision) {
-      const attr = formatDecisionModelAttribution(res.provider, res.model, "denied:outside_cwd");
+    if (concreteRestrictedFloor) {
+      const attr = formatDecisionModelAttribution(res.provider, res.model, "denied:restricted_folder_static_floor");
       recordBlock();
       return {
         action: "block",
-        reason: cwdDecision.reason,
+        reason: `${concreteRestrictedFloor.reason} ${attr}`,
         stageBSource: "decision_model",
         attribution: attr,
       };
     }
   }
 
+  // 3. Outside working-directory boundary
+  //    (classifier flag OR concrete static outside-cwd floor — concrete escapes like `cat ../secret`
+  //    are never bypassed by a classifier "no", while benign unresolved dynamic paths like `.pi/tmp/httpd-$PORT.log`
+  //    stay allowed when Stage B clears them)
+  if (stageAContext.outside_cwd_access !== "allow") {
+    if (pOutside >= BASH_STAGE_B_DECISION_THRESHOLD) {
+      const cwdDecision = await handleDecisionFlaggedOutsideCwd({
+        toolName: "bash",
+        input: effectiveToolInput,
+        cwd: input.cwd,
+        sessionId: stageA.sessionId,
+        mode: stageAContext.outside_cwd_access,
+        allowlists: input.outsideAllowlists,
+        boundaryRoot: stageAContext.workspace_cwd,
+        ui: input.ui,
+        homeDir: input.homeDir,
+        env,
+        log,
+        provider: res.provider,
+        model: res.model,
+        probability: pOutside,
+        escapingSymlinks: stageAContext.escaping_symlinks,
+      });
+      if (cwdDecision) {
+        const attr = formatDecisionModelAttribution(res.provider, res.model, "denied:outside_cwd");
+        recordBlock();
+        return {
+          action: "block",
+          reason: cwdDecision.reason,
+          stageBSource: "decision_model",
+          attribution: attr,
+        };
+      }
+    } else {
+      const concreteCwdFloor = await evaluateCwdBoundaryConcreteFloor({
+        toolName: "bash",
+        input: effectiveToolInput,
+        cwd: input.cwd,
+        sessionId: stageA.sessionId,
+        mode: stageAContext.outside_cwd_access,
+        allowlists: input.outsideAllowlists,
+        boundaryRoot: stageAContext.workspace_cwd,
+        ui: input.ui,
+        homeDir: input.homeDir,
+        env,
+        log,
+      });
+      if (concreteCwdFloor) {
+        const attr = formatDecisionModelAttribution(res.provider, res.model, "denied:outside_cwd_static_floor");
+        recordBlock();
+        return {
+          action: "block",
+          reason: `${concreteCwdFloor.reason} ${attr}`,
+          stageBSource: "decision_model",
+          attribution: attr,
+        };
+      }
+    }
+  }
+
   // 4. Dangerous / destructive commands
+  //    (classifier flag OR concrete static DANGEROUS_RULES floor — a classifier "no" never overrides `rm -rf /`)
   if (pDangerous >= BASH_STAGE_B_DECISION_THRESHOLD) {
     const dangerDecision = await handleDecisionFlaggedDangerousBash({
       command: effectiveCommand,
@@ -564,6 +636,18 @@ export async function evaluateBashTwoStage(
       return {
         action: "block",
         reason: dangerDecision.reason,
+        stageBSource: "decision_model",
+        attribution: attr,
+      };
+    }
+  } else {
+    const staticDangerFloor = await evaluateBashStageBStatic(input, stageA);
+    if (staticDangerFloor.action === "block") {
+      const attr = formatDecisionModelAttribution(res.provider, res.model, "denied:dangerous_command_static_floor");
+      recordBlock();
+      return {
+        action: "block",
+        reason: `${staticDangerFloor.reason} ${attr}`,
         stageBSource: "decision_model",
         attribution: attr,
       };

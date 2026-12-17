@@ -21,6 +21,7 @@ import {
   existsSync,
   fstatSync,
   lstatSync,
+  opendirSync,
   openSync,
   readdirSync,
   readFileSync,
@@ -431,10 +432,21 @@ function classifyEscapingSymlinkAllowlistMode(
   return "not_allowlisted";
 }
 
+const ESCAPING_SYMLINK_MAP_CACHE_TTL_MS = 5_000;
+const ESCAPING_SYMLINK_MAP_CACHE_MAX = 32;
+const escapingSymlinkMapCache = new Map<string, { entries: EscapingSymlinkMapEntry[]; expiresAt: number }>();
+
+/** Clear the short-TTL escaping-symlink map cache (primarily for tests). */
+export function clearEscapingSymlinkMapCache(): void {
+  escapingSymlinkMapCache.clear();
+}
+
 /**
  * Stage-A escaping-symlink map builder for `cwd` (issue #1856).
  *
- * Performs a bounded walk of `cwd` (never following symlinked directories) and
+ * Performs a streaming bounded walk of `cwd` via `opendirSync`/`readSync`
+ * (never reading unbounded directory listings into memory, never following
+ * symlinked directories), caches per workspace root for a short TTL, and
  * returns ONLY symlinks that resolve outside `cwd` (`inside_cwd: false`),
  * annotated with `realpath`, `dangling`, and `allowlist_mode`
  * (`"not_allowlisted" | "read_only" | "read_write"`).
@@ -449,6 +461,7 @@ export function buildEscapingSymlinkMap(
     allowlists?: OutsideCwdAllowlists;
     sessionId?: string | null;
     boundaryRoot?: string;
+    noCache?: boolean;
   },
 ): EscapingSymlinkMapEntry[] {
   const env = options?.env ?? process.env;
@@ -462,76 +475,104 @@ export function buildEscapingSymlinkMap(
   const maxDepth = options?.maxDepth ?? DEFAULT_SYMLINK_SCAN_MAX_DEPTH;
   const maxEntries = options?.maxEntries ?? DEFAULT_SYMLINK_SCAN_MAX_ENTRIES;
 
+  const cacheKey = `${canonicalRoot}\0${homeDir}\0${maxDepth}\0${maxEntries}\0${allowlists.outsidePaths.join(",")}\0${allowlists.outsideSymlinks.join(",")}\0${sessionGrants.map((g) => `${g.scope}:${g.symlinkPath ?? ""}:${g.targetPath}`).join(",")}`;
+  const now = Date.now();
+  if (!options?.noCache) {
+    const cached = escapingSymlinkMapCache.get(cacheKey);
+    if (cached && cached.expiresAt > now) {
+      return cached.entries.map((e) => ({ ...e }));
+    }
+  }
+
   const found: EscapingSymlinkMapEntry[] = [];
   const queue: Array<{ dir: string; depth: number }> = [{ dir: boundaryRoot, depth: 0 }];
   let scanned = 0;
 
   while (queue.length > 0 && scanned < maxEntries) {
     const current = queue.shift()!;
-    let entries;
+    let dirHandle;
     try {
-      entries = readdirSync(current.dir, { withFileTypes: true });
+      dirHandle = opendirSync(current.dir);
     } catch {
       continue;
     }
-    for (const entry of entries) {
-      if (scanned >= maxEntries) break;
-      scanned++;
-      const name = entry.name;
-      const fullPath = join(current.dir, name);
-      const rel = relative(boundaryRoot, fullPath);
-      const relPosix = rel.split(sep).join("/");
+    try {
+      while (scanned < maxEntries) {
+        const entry = dirHandle.readSync();
+        if (!entry) break;
+        scanned++;
+        const name = entry.name;
+        const fullPath = join(current.dir, name);
+        const rel = relative(boundaryRoot, fullPath);
+        const relPosix = rel.split(sep).join("/");
 
-      if (entry.isSymbolicLink()) {
-        let resolvedTarget: string;
-        let dangling = false;
-        try {
-          resolvedTarget = realpathSync(fullPath);
-        } catch {
-          // Dangling symlink: resolve its raw target lexically relative to its parent
-          // so an escaping dangling symlink (e.g. pointing to /etc/nonexistent) is still surfaced.
-          dangling = true;
+        if (entry.isSymbolicLink()) {
+          let resolvedTarget: string;
+          let dangling = false;
           try {
-            const rawLink = readlinkSync(fullPath);
-            resolvedTarget = resolveCanonicalPath(resolve(dirname(fullPath), rawLink), cwd, homeDir);
+            resolvedTarget = realpathSync(fullPath);
           } catch {
-            continue;
+            // Dangling symlink: resolve its raw target lexically relative to its parent
+            // so an escaping dangling symlink (e.g. pointing to /etc/nonexistent) is still surfaced.
+            dangling = true;
+            try {
+              const rawLink = readlinkSync(fullPath);
+              resolvedTarget = resolveCanonicalPath(resolve(dirname(fullPath), rawLink), cwd, homeDir);
+            } catch {
+              continue;
+            }
           }
-        }
-        if (!isPathInsideFolder(resolvedTarget, canonicalRoot)) {
-          found.push({
-            symlinkPath: relPosix,
-            realpath: resolvedTarget,
-            inside_cwd: false,
-            dangling,
-            allowlist_mode: classifyEscapingSymlinkAllowlistMode(
-              fullPath,
-              relPosix,
-              resolvedTarget,
+          if (!isPathInsideFolder(resolvedTarget, canonicalRoot)) {
+            found.push({
+              symlinkPath: relPosix,
+              realpath: resolvedTarget,
+              inside_cwd: false,
               dangling,
-              cwd,
-              canonicalRoot,
-              allowlists,
-              sessionGrants,
-              env,
-              homeDir,
-            ),
-          });
+              allowlist_mode: classifyEscapingSymlinkAllowlistMode(
+                fullPath,
+                relPosix,
+                resolvedTarget,
+                dangling,
+                cwd,
+                canonicalRoot,
+                allowlists,
+                sessionGrants,
+                env,
+                homeDir,
+              ),
+            });
+          }
+          continue; // never recurse into symlink targets
         }
-        continue; // never recurse into symlink targets
-      }
 
-      if (entry.isDirectory()) {
-        if (current.depth >= maxDepth) continue;
-        if (SYMLINK_SCAN_SKIP_DIRS.has(name)) continue;
-        if (relPosix === ".pi/tmp" || relPosix.startsWith(".pi/tmp/")) continue;
-        if (existsSync(join(fullPath, ".git"))) continue;
-        queue.push({ dir: fullPath, depth: current.depth + 1 });
+        if (entry.isDirectory()) {
+          if (current.depth >= maxDepth) continue;
+          if (SYMLINK_SCAN_SKIP_DIRS.has(name)) continue;
+          if (relPosix === ".pi/tmp" || relPosix.startsWith(".pi/tmp/")) continue;
+          if (existsSync(join(fullPath, ".git"))) continue;
+          queue.push({ dir: fullPath, depth: current.depth + 1 });
+        }
+      }
+    } finally {
+      try {
+        dirHandle.closeSync();
+      } catch {
+        /* ignore close errors */
       }
     }
   }
 
   found.sort((a, b) => a.symlinkPath.localeCompare(b.symlinkPath));
+  if (!options?.noCache) {
+    if (escapingSymlinkMapCache.size >= ESCAPING_SYMLINK_MAP_CACHE_MAX) {
+      const oldest = escapingSymlinkMapCache.keys().next().value;
+      if (oldest !== undefined) escapingSymlinkMapCache.delete(oldest);
+    }
+    escapingSymlinkMapCache.set(cacheKey, {
+      entries: found.map((e) => ({ ...e })),
+      expiresAt: now + ESCAPING_SYMLINK_MAP_CACHE_TTL_MS,
+    });
+  }
   return found;
 }
 
@@ -4482,6 +4523,7 @@ function collectOutsideTargets(
 async function evaluateCwdBoundaryTargets(
   opts: EvaluateCwdBoundaryInput,
   attributionPrefix?: { provider: string; model: string },
+  options?: { ignoreUnresolvedDynamic?: boolean },
 ): Promise<CwdBoundaryDecision> {
   const env = opts.env ?? process.env;
   const homeDir = opts.homeDir ?? homedir();
@@ -4496,7 +4538,7 @@ async function evaluateCwdBoundaryTargets(
   const tag = (outcome: string): string =>
     attributionPrefix ? ` ${formatDecisionModelAttribution(attributionPrefix.provider, attributionPrefix.model, outcome)}` : "";
 
-  const { outside, unresolved } = collectOutsideTargets(
+  const { outside, unresolved: rawUnresolved } = collectOutsideTargets(
     opts.toolName,
     opts.input,
     opts.cwd,
@@ -4508,6 +4550,7 @@ async function evaluateCwdBoundaryTargets(
     opts.loadedSkillPins,
     opts.onMatchedLoadedSkillPin,
   );
+  const unresolved = options?.ignoreUnresolvedDynamic ? [] : rawUnresolved;
 
   if (outside.length === 0 && unresolved.length === 0) return undefined;
 
@@ -4731,6 +4774,20 @@ export async function evaluateCwdBoundaryBashStatic(
   return evaluateCwdBoundaryTargets(opts);
 }
 
+/**
+ * Concrete static CWD-boundary floor for `bash` calls after a Stage-B decision
+ * model approves (`outside_cwd < 0.50`). Enforces concrete static outside-cwd
+ * targets (e.g. `cat ../secret`, sibling prefix, non-allowlisted symlinks) so a
+ * classifier false negative can never bypass a concrete static block, while
+ * allowing benign unresolved dynamic paths inside `cwd` (e.g. `.pi/tmp/httpd-$PORT.log`)
+ * that Stage B semantically cleared.
+ */
+export async function evaluateCwdBoundaryConcreteFloor(
+  opts: EvaluateCwdBoundaryInput,
+): Promise<CwdBoundaryDecision> {
+  return evaluateCwdBoundaryTargets(opts, undefined, { ignoreUnresolvedDynamic: true });
+}
+
 const DYNAMIC_OR_INTERPRETER_ESCAPE_RE =
   /\$\{|\$\(|`|\$[A-Za-z_@*#?!0-9]|\b(?:python3?|node|tsx|perl|ruby|php|lua|eval|base64|xxd|rev|awk|sed)\b|\b(?:ba|z|da|k)?sh\s+-[a-zA-Z]*c\b/i;
 
@@ -4778,8 +4835,9 @@ export async function handleDecisionFlaggedOutsideCwd(
   }
 
   // Static extraction found zero ungranted targets. Check whether the command ONLY referenced
-  // explicitly allowlisted external paths/symlinks with no dynamic/obfuscated constructs or
-  // read_only symlink writes — if so, honor the user's Stage-A allowlist without false-blocking.
+  // explicitly allowlisted external paths/symlinks OR read/execute-only installed-skill /
+  // bundled Pi-config assets with no dynamic/obfuscated constructs or read_only symlink writes —
+  // if so, honor Stage-A exemptions without false-blocking.
   const rawScan = scanBashOutsideCwdTargets(command, opts.cwd, boundaryRoot, homeDir);
   const hasExplicitAllowlistedTarget =
     rawScan.targets.length > 0 &&
@@ -4787,14 +4845,28 @@ export async function handleDecisionFlaggedOutsideCwd(
       const canon = resolveCanonicalPath(t.path, opts.cwd, homeDir);
       if (isPathInsideFolder(canon, boundaryRoot)) return true;
       const esc = findEscapingSymlinkInCwd(t.path, opts.cwd, boundaryRoot, homeDir);
-      return isAllowedByOutsideAllowlists(canon, esc, allowlists, opts.cwd, boundaryRoot, homeDir);
+      if (isAllowedByOutsideAllowlists(canon, esc, allowlists, opts.cwd, boundaryRoot, homeDir)) {
+        return true;
+      }
+      if (
+        t.readExecOnly &&
+        (isInstalledSkillPath(canon, env, homeDir, t.path, opts.cwd) ||
+          (t.allowBundledAsset && isBundledPiConfigAssetPath(canon, env, homeDir, t.path, opts.cwd)))
+      ) {
+        return true;
+      }
+      return false;
     });
   const touchesReadOnlySymlink = (opts.escapingSymlinks ?? []).some(
     (s) => s.allowlist_mode === "read_only" && command.includes(s.symlinkPath),
   );
+  const allReadOnlySymlinkAccessesAreReadExec =
+    touchesReadOnlySymlink &&
+    rawScan.targets.length > 0 &&
+    rawScan.targets.every((t) => t.readExecOnly);
   if (
     hasExplicitAllowlistedTarget &&
-    !touchesReadOnlySymlink &&
+    (!touchesReadOnlySymlink || allReadOnlySymlinkAccessesAreReadExec) &&
     !DYNAMIC_OR_INTERPRETER_ESCAPE_RE.test(command)
   ) {
     log.debug("cwd_boundary_decision_honored_stage_a_allowlist", {

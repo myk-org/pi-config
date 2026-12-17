@@ -1684,6 +1684,17 @@ describe("pidash loopback /api/* surface", () => {
     assert.equal(remoteDmRes.response.statusCode, 200);
     assert.equal(remoteDmRes.response.json().stats.calls, 5);
 
+    // Unrelated project root must NEVER inherit another project's decision-model counters
+    const otherRepoDir = path.join(tmpRoot, "other-decision-model-repo");
+    fs.mkdirSync(otherRepoDir, { recursive: true });
+    const otherDmRes = await invokeRouter(router, {
+      urlPath: `/api/decision-model?cwd=${encodeURIComponent(otherRepoDir)}`,
+    });
+    assert.equal(otherDmRes.response.statusCode, 200);
+    assert.equal(otherDmRes.response.json().stats.calls, 0);
+    assert.equal(otherDmRes.response.json().stats.bashCalls, 0);
+    assert.equal(otherDmRes.response.json().stats.lastError, null);
+
     // /api/security includes decision_model summary
     const secRes = await invokeRouter(router, {
       urlPath: `/api/security?cwd=${encodeURIComponent(repoDir)}`,

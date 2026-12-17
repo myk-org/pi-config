@@ -1609,13 +1609,15 @@ export function checkRestrictedFolderStageA(params: {
 export async function evaluateRestrictedFolderStatic(
   params: EvaluateRestrictedFolderInput,
   attribution?: { provider: string; model: string },
+  options?: { ignoreUnresolvedDynamic?: boolean },
 ): Promise<RestrictedFolderDecision> {
   const log = params.log ?? defaultLog;
   const home = params.homeDir ?? homedir();
   const stageA = checkRestrictedFolderStageA(params);
   if (stageA.block) return stageA.block;
 
-  const { folders, targets, unresolved } = stageA;
+  const { folders, targets } = stageA;
+  const unresolved = options?.ignoreUnresolvedDynamic ? [] : stageA.unresolved;
   if (folders.length === 0) return undefined;
 
   const tag = (outcome: string): string =>
@@ -1875,10 +1877,27 @@ export async function evaluateRestrictedFolderStatic(
 }
 
 /**
+ * Concrete static restricted-folder floor for `bash` calls after a Stage-B decision
+ * model approves (`settings_or_restricted < 0.50`). Enforces concrete static
+ * restricted-folder targets (respecting HMAC-SHA256 SQLite & session grants) so a
+ * classifier false negative can never bypass a concrete restricted-folder block,
+ * while ignoring unresolved dynamic expansions that Stage B semantically cleared.
+ */
+export async function evaluateRestrictedFolderConcreteFloor(
+  params: EvaluateRestrictedFolderInput,
+): Promise<RestrictedFolderDecision> {
+  return evaluateRestrictedFolderStatic(params, undefined, { ignoreUnresolvedDynamic: true });
+}
+
+const PROTECTED_SETTINGS_OR_STATE_TAMPER_RE =
+  /pi-config-settings|approval-hmac-key|state\.db|kv_state|review-tracked|pi-config-review-state|restricted_folder_approvals|\.gitconfig|git\/config/i;
+
+/**
  * Stage-B handler invoked when the bundled decision model flags `settings_or_restricted`
  * on a `bash` command. Always respects Stage-A HMAC-SHA256 SQLite & session grants first,
- * then enforces either a hard block (settings/state tampering) or the interactive
- * `restricted_folders` approval flow, with `formatDecisionModelAttribution` on every verdict.
+ * hard-blocks any settings/enforcement-storage tampering (never approvable even when
+ * `restricted_folders` is configured), and enforces the interactive `restricted_folders`
+ * approval flow for restricted-folder access, with `formatDecisionModelAttribution` on every verdict.
  */
 export async function handleDecisionFlaggedRestrictedBash(
   params: EvaluateRestrictedFolderInput & {
@@ -1899,6 +1918,20 @@ export async function handleDecisionFlaggedRestrictedBash(
   const denyRestrictedAttr = formatDecisionModelAttribution(params.provider, params.model, "denied:restricted_folder");
   const askRestrictedAttr = formatDecisionModelAttribution(params.provider, params.model, "ask:restricted_folder");
 
+  // Hard-block any settings / approval-key / state-DB / git-identity tampering regardless of
+  // whether `restricted_folders` is configured — settings/state tampering is NEVER user-approvable.
+  if (PROTECTED_SETTINGS_OR_STATE_TAMPER_RE.test(command)) {
+    log.warn("settings_or_storage_decision_blocked", {
+      provider: params.provider,
+      model: params.model,
+      probability: params.probability,
+    });
+    return {
+      block: true,
+      reason: `⛔ Bash command targeting protected pi-config settings or enforcement storage blocked (confidence=${confidenceStr}). Change settings via /pi-config-settings or your own editor. ${denySettingsAttr}`,
+    };
+  }
+
   // If restricted_folders are configured and static extraction found matched/unresolved targets,
   // delegate to evaluateRestrictedFolderStatic so existing HMAC-SHA256 SQLite & session grants
   // are respected and ungranted targets use the full interactive prompt flow with attribution.
@@ -1912,6 +1945,30 @@ export async function handleDecisionFlaggedRestrictedBash(
       );
     if (hasStaticRestrictedMatch) {
       return evaluateRestrictedFolderStatic(params, { provider: params.provider, model: params.model });
+    }
+
+    // Check whether the command actually references a configured restricted folder (or basename)
+    // rather than an unrelated/obfuscated settings-tampering attempt. Only restricted-folder
+    // accesses may use Approve Once; ambiguous/obfuscated settings tampering stays hard-blocked.
+    const referencesRestrictedFolder = folders.some((folder) => {
+      const canon = resolveCanonicalPath(folder, params.cwd, home);
+      const base = basename(canon);
+      return (
+        command.includes(folder) ||
+        command.includes(canon) ||
+        (base.length > 0 && command.includes(base))
+      );
+    });
+    if (!referencesRestrictedFolder) {
+      log.warn("settings_or_storage_decision_blocked_ambiguous", {
+        provider: params.provider,
+        model: params.model,
+        probability: params.probability,
+      });
+      return {
+        block: true,
+        reason: `⛔ Bash command flagged for protected settings/enforcement storage tampering blocked (confidence=${confidenceStr}). Change settings via /pi-config-settings or your own editor. ${denySettingsAttr}`,
+      };
     }
 
     // Obfuscated/indirect restricted-folder access flagged by decision model: prompt Approve Once / Deny or fail closed.

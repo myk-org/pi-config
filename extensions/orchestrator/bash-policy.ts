@@ -4643,29 +4643,42 @@ function isSpecialistActiveForRouting(
  * - Mode `"all"` enforces for all mapped CLI specialists.
  * - Respects `enforcement_allowed_commands` escape hatch.
  */
-export function checkSpecialistDelegationBlock(
+export type SpecialistDelegationStatus =
+  | { status: "blocked"; reason: string }
+  | { status: "exempted" }
+  | { status: "none" };
+
+/**
+ * Classify a bash command against `enforce_agent_routing` distinguishing:
+ * - `"blocked"`: active specialist invocation not covered by `enforcement_allowed_commands`
+ * - `"exempted"`: specialist invocation(s) explicitly exempted by `enforcement_allowed_commands`
+ * - `"none"`: no static specialist match (or routing disabled / subagent child)
+ */
+export function classifySpecialistDelegation(
   command: string,
   cwd: string,
   options?: { isSubagentChild?: boolean },
-): EnforcementResult {
+): SpecialistDelegationStatus {
   const isSubagentChild = options?.isSubagentChild ?? process.env.PI_SUBAGENT_CHILD === "1";
-  if (isSubagentChild) return undefined;
+  if (isSubagentChild) return { status: "none" };
 
   const mode = String(getSetting(cwd, "enforce_agent_routing") ?? "overrides").trim();
-  if (mode === "off" || (mode !== "overrides" && mode !== "all")) return undefined;
+  if (mode === "off" || (mode !== "overrides" && mode !== "all")) return { status: "none" };
 
   const matches = collectSpecialistMatches(command);
-  if (matches.length === 0) return undefined;
+  if (matches.length === 0) return { status: "none" };
 
   const agentModel = String(getSetting(cwd, "agent_model") ?? "").trim();
   const agentOverrides = (getSetting(cwd, "agent_overrides") ?? {}) as AgentOverrides;
   const allowedEntries = parseEnforcementAllowedEntries(getSetting(cwd, "enforcement_allowed_commands"));
   const fullCommandTrimmed = command.trim();
 
+  let sawActiveMatch = false;
   for (const match of matches) {
     if (!isSpecialistActiveForRouting(match.specialist, mode, agentModel, agentOverrides)) {
       continue;
     }
+    sawActiveMatch = true;
     if (isMatchAllowedByEscapeHatch(match, fullCommandTrimmed, allowedEntries)) {
       enfLog.debug("specialist_delegation_exempted", {
         specialist: match.specialist,
@@ -4679,7 +4692,7 @@ export function checkSpecialistDelegationBlock(
       mode,
     });
     return {
-      block: true,
+      status: "blocked",
       reason:
         `\u26d4 Direct \`${match.matchedCommand}\` is blocked by enforce_agent_routing="${mode}". ` +
         `Delegate to subagent(agent="${match.specialist}", task="...", cwd="${cwd}") instead ` +
@@ -4687,7 +4700,49 @@ export function checkSpecialistDelegationBlock(
     };
   }
 
-  return undefined;
+  return sawActiveMatch ? { status: "exempted" } : { status: "none" };
+}
+
+/**
+ * Return `true` when any shell segment in `command` matches an entry in
+ * `enforcement_allowed_commands` using the same segment/token-prefix rules as
+ * `isMatchAllowedByEscapeHatch`.
+ */
+export function isCommandAllowedByAgentRoutingEscapeHatch(command: string, cwd: string): boolean {
+  const allowedEntries = parseEnforcementAllowedEntries(getSetting(cwd, "enforcement_allowed_commands"));
+  if (allowedEntries.length === 0) return false;
+  const fullTrimmed = command.trim();
+  const segments = unquotedSegments(stripUnquotedShellComments(command));
+  for (const entry of allowedEntries) {
+    if (fullTrimmed === entry) return true;
+    const entryTokens = tokenize(entry);
+    if (entryTokens.length === 0) continue;
+    for (const seg of segments) {
+      const segTrimmed = seg.text.trim();
+      if (!segTrimmed) continue;
+      if (segTrimmed === entry) return true;
+      const segTokens = tokenize(segTrimmed);
+      if (segTokens.length === 0) continue;
+      const cmdIdx = skipToCommandWord(segTokens);
+      const effectiveTokens = cmdIdx >= 0 ? segTokens.slice(cmdIdx) : segTokens;
+      if (
+        tokenPrefixMatches(segTokens, entryTokens) ||
+        tokenPrefixMatches(effectiveTokens, entryTokens)
+      ) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+export function checkSpecialistDelegationBlock(
+  command: string,
+  cwd: string,
+  options?: { isSubagentChild?: boolean },
+): EnforcementResult {
+  const classified = classifySpecialistDelegation(command, cwd, options);
+  return classified.status === "blocked" ? { block: true, reason: classified.reason } : undefined;
 }
 
 export interface EnforceAgentRoutingPolicySnapshot {

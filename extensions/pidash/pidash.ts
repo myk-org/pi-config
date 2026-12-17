@@ -50,7 +50,11 @@ import {
   resolveReachableUrl,
 } from "../shared/lan-host.js";
 import { createLogger } from "../shared/logger.js";
-import { sanitizeDecisionModelStats, type DecisionModelRuntimeStats } from "../shared/decision-model.js";
+import {
+  resetDecisionModelStats,
+  sanitizeDecisionModelStats,
+  type DecisionModelRuntimeStats,
+} from "../shared/decision-model.js";
 import { extractToolContentText } from "../shared/pidash-transcript-reducer.js";
 import {
   hasAnySessionUsage,
@@ -3035,6 +3039,8 @@ export function registerPidash(
       lastUsageCacheKey = switchUsage.cacheKey;
       statuspagePort = null;
       statuspageSlug = null;
+      decisionModelStats = undefined;
+      resetDecisionModelStats();
       client.send({
         type: "session_switch",
         sessionId,
@@ -3052,7 +3058,7 @@ export function registerPidash(
         statuspagePort: null,
         statuspageSlug: null,
         trailTokenSavings,
-        ...(decisionModelStats ? { decisionModelStats } : {}),
+        decisionModelStats: null,
         sessionCostUsd: switchUsage.sessionCostUsd,
         sessionUsageTotals: switchUsage.sessionUsageTotals,
         afkActive,
