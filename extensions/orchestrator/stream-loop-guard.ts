@@ -1,13 +1,16 @@
 /**
- * Streaming repetition/degeneration loop abort guard (issue #1374).
+ * Streaming repetition/degeneration loop abort guard (issues #1374, #1867).
  *
- * Some providers intermittently fail to emit `<EOS>` and stream hundreds of
- * repeated short lines (e.g. `.\n.\n.\n...`) or repeated 2–4 line blocks until
- * hitting the token limit. This module inspects `message_update` text/thinking
- * deltas with an O(1) sliding tail buffer, ignores fenced code blocks and
- * legitimate structural constructs (GFM tables, bounded unified diff hunks,
- * pretty-printed JSON containers, and Markdown list items), and calls
- * `ctx.abort()` once per message on unambiguous degeneration.
+ * Some providers intermittently fail to emit `<EOS>` and either stream hundreds
+ * of repeated short lines (e.g. `.\n.\n.\n...`) / repeated 2–4 line blocks until
+ * hitting the token limit, or continue past the end of a reply with a bare role
+ * marker (`user`/`assistant`) followed by hallucinated harness-injected turn
+ * blocks (`[from <peer> @ ...]`, `## Async Agent Result:`, etc.). This module
+ * inspects `message_update` text/thinking deltas with an O(1) sliding tail
+ * buffer, ignores fenced code blocks and legitimate structural constructs (GFM
+ * tables, bounded unified diff hunks, pretty-printed JSON containers, and
+ * Markdown list items), and calls `ctx.abort()` once per message on unambiguous
+ * degeneration.
  */
 import { createHash } from "node:crypto";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
@@ -26,6 +29,7 @@ export const CONSECUTIVE_LINE_THRESHOLD = 12;
 export const BLOCK_REPEAT_THRESHOLD = 5;
 export const MIN_BLOCK_SIZE = 2;
 export const MAX_BLOCK_SIZE = 4;
+export const HALLUCINATED_TURN_MAX_GAP_LINES = 2;
 
 const MAX_RECENT_LINES = Math.max(
   CONSECUTIVE_LINE_THRESHOLD,
@@ -49,8 +53,19 @@ const CLOSING_DELIMITER_RE = /^[}\]),;]+$/;
 const JSON_CLOSER_RE = /^[}\]]+,?$/;
 const JSON_PROPERTY_RE = /^"(?:[^"\\]|\\.)*"\s*:\s*(.+)$/;
 
+// Bare chat-template role lines at column 0 (excludes indented code blocks, bullets, headings, prose).
+const BARE_ROLE_LINE_RE = /^(?:user|assistant)[ \t]*$/;
+// Unambiguous harness-injected turn headers that follow a bare role line on missing-`<EOS>` hallucinations.
+const HARNESS_TURN_PREFIX_RES: readonly RegExp[] = [
+  /^\[from (?:USER \(a human\), via )?[^\s\]]+(?: → [^\s\]]+)? @ \S[^\]]*\]/,
+  /^## Async Agent Result:(?:[ \t]|$)/,
+  /^Starting points for this task \(from the Trail code map\):(?:[ \t]|$)/,
+  /^# Async Agents Status[ \t]*$/,
+  /^<review-lessons>[ \t]*$/,
+];
+
 export type StreamKind = "text" | "thinking";
-export type RepetitionKind = "repeated_line" | "repeated_block";
+export type RepetitionKind = "repeated_line" | "repeated_block" | "hallucinated_turn";
 
 export interface StreamLoopDetection {
   kind: RepetitionKind;
@@ -75,6 +90,15 @@ interface DiffHunkState {
 interface LineEntry {
   raw: string;
   trimmed: string;
+}
+
+interface RoleMarkerState {
+  line: string;
+  remainingLines: number;
+}
+
+function matchesHarnessTurnPrefix(line: string): boolean {
+  return HARNESS_TURN_PREFIX_RES.some((re) => re.test(line));
 }
 
 function matchOpeningFence(line: string): FenceState | null {
@@ -181,6 +205,8 @@ class StreamLineTracker {
   private inMarkdownTable = false;
   private prevLineTableHeader = false;
   private jsonDepth = 0;
+  private hasCommittedNonEmptyLine = false;
+  private roleMarker: RoleMarkerState | null = null;
   private readonly recentLines: LineEntry[] = [];
 
   constructor(private readonly stream: StreamKind) {}
@@ -193,6 +219,8 @@ class StreamLineTracker {
     this.inMarkdownTable = false;
     this.prevLineTableHeader = false;
     this.jsonDepth = 0;
+    this.hasCommittedNonEmptyLine = false;
+    this.roleMarker = null;
     this.recentLines.length = 0;
   }
 
@@ -205,6 +233,8 @@ class StreamLineTracker {
       this.inMarkdownTable ||
       this.prevLineTableHeader ||
       this.jsonDepth > 0 ||
+      this.hasCommittedNonEmptyLine ||
+      this.roleMarker !== null ||
       this.recentLines.length > 0
     );
   }
@@ -230,7 +260,11 @@ class StreamLineTracker {
     // Allow 1 extra char for a trailing '\r' before '\n'.
     const remaining = MAX_TRACKED_LINE_LEN + 1 - this.pendingLine.length;
     if (chunk.length > remaining) {
-      this.pendingLine = "";
+      // Retain a bounded prefix so oversized harness turn lines (e.g. long `[from ...]` prompts) still match.
+      const prefixRoom = Math.max(0, MAX_TRACKED_LINE_LEN - this.pendingLine.length);
+      if (prefixRoom > 0) {
+        this.pendingLine += chunk.slice(0, prefixRoom);
+      }
       this.pendingOversized = true;
       return;
     }
@@ -265,6 +299,47 @@ class StreamLineTracker {
     return true;
   }
 
+  private trackHallucinatedTurn(
+    raw: string,
+    trimmed: string,
+    allowArm = true,
+  ): StreamLoopDetection | null {
+    if (this.stream !== "text") return null;
+
+    if (this.roleMarker !== null) {
+      if (matchesHarnessTurnPrefix(raw)) {
+        const markerLine = this.roleMarker.line;
+        this.roleMarker = null;
+        return {
+          kind: "hallucinated_turn",
+          stream: this.stream,
+          runLength: 1,
+          ...redactSample(`${markerLine}\n${trimmed}`),
+        };
+      }
+      if (allowArm && BARE_ROLE_LINE_RE.test(raw)) {
+        this.roleMarker = {
+          line: trimmed,
+          remainingLines: HALLUCINATED_TURN_MAX_GAP_LINES + 1,
+        };
+        return null;
+      }
+      this.roleMarker.remainingLines -= 1;
+      if (this.roleMarker.remainingLines <= 0) {
+        this.roleMarker = null;
+      }
+      return null;
+    }
+
+    if (allowArm && this.hasCommittedNonEmptyLine && BARE_ROLE_LINE_RE.test(raw)) {
+      this.roleMarker = {
+        line: trimmed,
+        remainingLines: HALLUCINATED_TURN_MAX_GAP_LINES + 1,
+      };
+    }
+    return null;
+  }
+
   private commitLine(): StreamLoopDetection | null {
     const raw = this.pendingLine.endsWith("\r")
       ? this.pendingLine.slice(0, -1)
@@ -275,8 +350,22 @@ class StreamLineTracker {
 
     if (oversized) {
       if (!this.openFence) {
+        if (
+          this.roleMarker !== null &&
+          !this.diffHunk &&
+          this.jsonDepth === 0 &&
+          !this.inMarkdownTable
+        ) {
+          const hallucinated = this.trackHallucinatedTurn(raw, raw.trim(), false);
+          if (hallucinated) return hallucinated;
+        } else {
+          this.roleMarker = null;
+        }
         this.clearStructuralContext();
         this.recentLines.length = 0;
+      }
+      if (raw.trim().length > 0) {
+        this.hasCommittedNonEmptyLine = true;
       }
       return null;
     }
@@ -284,7 +373,11 @@ class StreamLineTracker {
     if (this.openFence) {
       if (isClosingFence(raw, this.openFence)) {
         this.openFence = null;
+        this.roleMarker = null;
         this.recentLines.length = 0;
+      }
+      if (raw.trim().length > 0) {
+        this.hasCommittedNonEmptyLine = true;
       }
       return null;
     }
@@ -293,20 +386,28 @@ class StreamLineTracker {
     if (opened) {
       this.openFence = opened;
       this.clearStructuralContext();
+      this.roleMarker = null;
       this.recentLines.length = 0;
+      this.hasCommittedNonEmptyLine = true;
       return null;
     }
 
     // Bounded unified diff hunks (`@@ -old,n +new,m @@`).
     if (this.diffHunk && this.consumeDiffHunkLine(raw)) {
+      this.roleMarker = null;
       this.recentLines.length = 0;
+      if (raw.trim().length > 0) {
+        this.hasCommittedNonEmptyLine = true;
+      }
       return null;
     }
     const nextHunk = parseDiffHunkHeader(raw);
     if (nextHunk) {
       this.clearStructuralContext();
       this.diffHunk = nextHunk;
+      this.roleMarker = null;
       this.recentLines.length = 0;
+      this.hasCommittedNonEmptyLine = true;
       return null;
     }
 
@@ -319,7 +420,9 @@ class StreamLineTracker {
         if (delta !== null) {
           this.jsonDepth = Math.max(0, this.jsonDepth + delta);
           this.prevLineTableHeader = false;
+          this.roleMarker = null;
           this.recentLines.length = 0;
+          this.hasCommittedNonEmptyLine = true;
           return null;
         }
       }
@@ -328,21 +431,27 @@ class StreamLineTracker {
       this.inMarkdownTable = false;
       this.prevLineTableHeader = false;
       this.jsonDepth = 1;
+      this.roleMarker = null;
       this.recentLines.length = 0;
+      this.hasCommittedNonEmptyLine = true;
       return null;
     }
 
     // GFM markdown tables require a header row followed by a delimiter row (`| --- |`).
     if (this.inMarkdownTable) {
       if (isTablePipeRow(trimmed)) {
+        this.roleMarker = null;
         this.recentLines.length = 0;
+        this.hasCommittedNonEmptyLine = true;
         return null;
       }
       this.inMarkdownTable = false;
     } else if (this.prevLineTableHeader && isGfmTableDelimiter(trimmed)) {
       this.inMarkdownTable = true;
       this.prevLineTableHeader = false;
+      this.roleMarker = null;
       this.recentLines.length = 0;
+      this.hasCommittedNonEmptyLine = true;
       return null;
     }
     this.prevLineTableHeader = isTablePipeRow(trimmed) && !isGfmTableDelimiter(trimmed);
@@ -350,9 +459,17 @@ class StreamLineTracker {
     // Valid Markdown bullet/numbered list items (e.g. `- [ ] TODO`, `1. step`); bare `-` is not matched.
     if (MARKDOWN_LIST_ITEM_RE.test(trimmed)) {
       this.prevLineTableHeader = false;
+      this.roleMarker = null;
       this.recentLines.length = 0;
+      this.hasCommittedNonEmptyLine = true;
       return null;
     }
+
+    const hallucinated = this.trackHallucinatedTurn(raw, trimmed);
+    if (trimmed.length > 0) {
+      this.hasCommittedNonEmptyLine = true;
+    }
+    if (hallucinated) return hallucinated;
 
     this.recentLines.push({ raw, trimmed });
     if (this.recentLines.length > MAX_RECENT_LINES) {
@@ -566,7 +683,11 @@ export function registerStreamLoopGuard(
 
     if (ctx.hasUI) {
       try {
-        ctx.ui?.notify?.("Aborted streaming repetition loop", "warning");
+        const notifyMsg =
+          detection.kind === "hallucinated_turn"
+            ? "Aborted hallucinated role-turn continuation"
+            : "Aborted streaming repetition loop";
+        ctx.ui?.notify?.(notifyMsg, "warning");
       } catch (err) {
         log.debug("stream_repetition_loop_notify_failed", { error: String(err) });
       }
