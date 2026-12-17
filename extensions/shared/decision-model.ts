@@ -609,6 +609,50 @@ export function redactDecisionState(
   return { text: redactedJson, object: { input: redactedJson } };
 }
 
+const MAX_IDENTIFIER_UNDERSCORE_BOUNDARIES = 16;
+
+/**
+ * Detect whether a question ID or choice key contains secret material, including
+ * underscore-prefixed/suffixed forms like `q_sk-proj-...`, `opt_sk-proj-...`,
+ * or `q_ghp_...` where `_` (a regex word char) would otherwise suppress `\b`.
+ */
+function containsSecretInIdentifier(key: string, env: NodeJS.ProcessEnv): boolean {
+  if (!key) return false;
+  if (redactChatSecrets(key, { env }) !== key) return true;
+  if (!key.includes("_")) return false;
+
+  const spaced = key.replace(/_/g, " ");
+  if (redactChatSecrets(spaced, { env }) !== spaced) return true;
+
+  const starts: number[] = [0];
+  const ends: number[] = [];
+  for (let i = 0; i < key.length && starts.length <= MAX_IDENTIFIER_UNDERSCORE_BOUNDARIES; i += 1) {
+    if (key[i] === "_") {
+      ends.push(i);
+      if (i + 1 < key.length) starts.push(i + 1);
+    }
+  }
+  ends.push(key.length);
+
+  for (const start of starts) {
+    const suffix = key.slice(start);
+    if (suffix && redactChatSecrets(suffix, { env }) !== suffix) return true;
+    for (const end of ends) {
+      if (end <= start || (start === 0 && end === key.length)) continue;
+      const slice = key.slice(start, end);
+      if (slice.length >= 8 && redactChatSecrets(slice, { env }) !== slice) return true;
+    }
+  }
+  return false;
+}
+
+function scrubIdentifierKey(key: string, env: NodeJS.ProcessEnv): string {
+  const direct = redactChatSecrets(key, { env });
+  if (direct !== key) return direct;
+  if (containsSecretInIdentifier(key, env)) return "[REDACTED]";
+  return key;
+}
+
 /** Redact secrets inside all question IDs, instructions, choice keys, and criteria strings. */
 export function redactDecisionQuestions(
   questions: Record<string, DecisionQuestion>,
@@ -616,7 +660,7 @@ export function redactDecisionQuestions(
 ): Record<string, DecisionQuestion> {
   const out: Record<string, DecisionQuestion> = {};
   for (const [id, q] of Object.entries(questions)) {
-    const safeId = redactChatSecrets(id, { env });
+    const safeId = scrubIdentifierKey(id, env);
     const instructions = redactChatSecrets(q.instructions, { env });
     if (q.type === "bool") {
       out[safeId] = {
@@ -630,7 +674,7 @@ export function redactDecisionQuestions(
     } else if (q.type === "choice") {
       const criteria: Record<string, string> = {};
       for (const [choiceKey, desc] of Object.entries(q.criteria)) {
-        const safeChoiceKey = redactChatSecrets(choiceKey, { env });
+        const safeChoiceKey = scrubIdentifierKey(choiceKey, env);
         criteria[safeChoiceKey] = redactChatSecrets(desc, { env });
       }
       out[safeId] = {
@@ -1130,7 +1174,7 @@ function validateRequest(
   }
   for (const [id, q] of Object.entries(request.questions)) {
     if (!id.trim()) return "decision question key must be non-empty";
-    if (redactChatSecrets(id, { env }) !== id) {
+    if (containsSecretInIdentifier(id, env)) {
       return "decision question key contains sensitive secret material";
     }
     if (!q || typeof q !== "object") return `invalid question "${id}"`;
@@ -1145,7 +1189,7 @@ function validateRequest(
         if (!choiceKey.trim()) {
           return `choice question "${id}" has an empty option key`;
         }
-        if (redactChatSecrets(choiceKey, { env }) !== choiceKey) {
+        if (containsSecretInIdentifier(choiceKey, env)) {
           return `choice question "${id}" contains sensitive secret material in option key`;
         }
         if (typeof desc !== "string") {

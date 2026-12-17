@@ -1735,6 +1735,42 @@ describe("pidash loopback /api/* surface", () => {
     assert.equal(statusRes.response.json().decisionModel.stats.calls, 8);
   });
 
+  it("reflects live settings edits on /api/decision-model immediately without waiting for cache TTL (#1857 E2E T08)", async () => {
+    const { repoDir, router } = setupDecisionModelRouter();
+
+    const beforeRes = await invokeRouter(router, {
+      urlPath: `/api/decision-model?cwd=${encodeURIComponent(repoDir)}`,
+    });
+    assert.equal(beforeRes.response.statusCode, 200);
+    assert.equal(beforeRes.response.json().timeoutMs, 3000);
+    assert.equal(beforeRes.response.json().provider, "google");
+
+    // Mutate settings file on disk WITHOUT calling clearSettingsCache()
+    const settingsPath = path.join(repoDir, ".pi", "pi-config-settings.json");
+    fs.writeFileSync(
+      settingsPath,
+      JSON.stringify({
+        decision_model_enabled: false,
+        decision_model_provider: "openrouter",
+        decision_model_id: "google/gemini-decision-2",
+        decision_model_timeout_ms: 4500,
+      }),
+      "utf8",
+    );
+    const futureTime = new Date(Date.now() + 2000);
+    fs.utimesSync(settingsPath, futureTime, futureTime);
+
+    const afterRes = await invokeRouter(router, {
+      urlPath: `/api/decision-model?cwd=${encodeURIComponent(repoDir)}`,
+    });
+    assert.equal(afterRes.response.statusCode, 200);
+    const after = afterRes.response.json();
+    assert.equal(after.enabled, false);
+    assert.equal(after.provider, "openrouter");
+    assert.equal(after.modelId, "google/gemini-decision-2");
+    assert.equal(after.timeoutMs, 4500);
+  });
+
   it("rolls up kind='decision' rows in /api/usage across totals, models, kinds (By Source), projects, and sessions (#1857)", async () => {
     const dbPath = path.join(tmpRoot, "usage-decision.db");
     const db = new DatabaseSync(dbPath);

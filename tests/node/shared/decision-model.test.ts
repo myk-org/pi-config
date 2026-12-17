@@ -35,6 +35,7 @@ import {
 import {
   clearSettingsCache,
   getSetting,
+  resolveSetting,
   setGlobalSettingsPath,
   SETTINGS_KEYS,
   validateSetting,
@@ -191,7 +192,7 @@ describe("decision-model settings schema, validation, and PiDash/terminal editab
       timeoutMs: 5000,
     });
 
-    registerDecisionModelRuntime({ getSetting: (cwd, key) => getSetting(cwd, key as any) });
+    registerDecisionModelRuntime({ getSetting: (cwd, key) => resolveSetting(cwd, key, { verifyFresh: true })?.value });
     applySetting(projectDir, "project", "decision_model_enabled", true);
     applySetting(projectDir, "project", "decision_model_provider", "google");
     applySetting(projectDir, "project", "decision_model_id", "gemini-decision-2");
@@ -202,6 +203,28 @@ describe("decision-model settings schema, validation, and PiDash/terminal editab
       provider: "google",
       modelId: "gemini-decision-2",
       timeoutMs: DEFAULT_DECISION_MODEL_TIMEOUT_MS,
+    });
+
+    // Live on-disk edit without clearSettingsCache() reflects immediately via verifyFresh: true (E2E T08)
+    const projectSettingsPath = path.join(projectDir, ".pi", "pi-config-settings.json");
+    fs.writeFileSync(
+      projectSettingsPath,
+      JSON.stringify({
+        decision_model_enabled: true,
+        decision_model_provider: "openrouter",
+        decision_model_id: "google/gemini-decision-2",
+        decision_model_timeout_ms: 4200,
+      }),
+      "utf8",
+    );
+    const futureTime = new Date(Date.now() + 2000);
+    fs.utimesSync(projectSettingsPath, futureTime, futureTime);
+    const refreshed = resolveDecisionModelConfig(projectDir, undefined, {});
+    assert.deepEqual(refreshed, {
+      enabled: true,
+      provider: "openrouter",
+      modelId: "google/gemini-decision-2",
+      timeoutMs: 4200,
     });
   });
 });
@@ -760,6 +783,73 @@ describe("decision-model mandatory pre-egress secret redaction (#1857)", () => {
     assert.equal(egressAttempted, false);
     assert.equal(choiceKeySecretBlocked.ok, false);
     if (!choiceKeySecretBlocked.ok) assert.equal(choiceKeySecretBlocked.fallbackReason, "invalid_request");
+
+    // Underscore-prefixed/suffixed provider tokens (E2E T03: q_sk-proj-..., opt_sk-proj-..., q_ghp_...)
+    const openaiKey = "sk-proj-" + "1234567890abcdefghijklmnop"; // pragma: allowlist secret
+    const scrubbedUnderscore = redactDecisionQuestions(
+      {
+        [`q_${openaiKey}`]: {
+          type: "choice",
+          instructions: "Classify",
+          criteria: {
+            [`opt_${openaiKey}`]: "a",
+            [`opt_${ghToken}_v2`]: "b",
+          },
+        },
+      },
+      env,
+    );
+    assert.equal(JSON.stringify(scrubbedUnderscore).includes(openaiKey), false);
+    assert.equal(JSON.stringify(scrubbedUnderscore).includes(ghToken), false);
+
+    for (const [label, questions] of [
+      [
+        "underscore-prefixed OpenAI key in question ID",
+        {
+          [`q_${openaiKey}`]: {
+            type: "bool" as const,
+            instructions: "Check?",
+            criteria: { true: "yes", false: "no" },
+          },
+        },
+      ],
+      [
+        "underscore-prefixed OpenAI key in choice key",
+        {
+          classify: {
+            type: "choice" as const,
+            instructions: "Pick?",
+            criteria: { [`opt_${openaiKey}`]: "a", safe: "b" },
+          },
+        },
+      ],
+      [
+        "underscore-prefixed/suffixed GitHub token in question ID",
+        {
+          [`q_${ghToken}_v2`]: {
+            type: "bool" as const,
+            instructions: "Check?",
+            criteria: { true: "yes", false: "no" },
+          },
+        },
+      ],
+    ] as const) {
+      const blocked = await classifyDecision(
+        { cwd: os.tmpdir() },
+        { state: { ok: true }, questions },
+        {
+          config: { enabled: true, provider: "google", modelId: "gemini-decision-2", timeoutMs: 1000 },
+          env: { ...env, GEMINI_API_KEY: "test-key" }, // pragma: allowlist secret
+          fetchImpl: (async () => {
+            egressAttempted = true;
+            throw new Error(`must not send request for ${label}`);
+          }) as typeof fetch,
+        },
+      );
+      assert.equal(egressAttempted, false, `expected zero egress for ${label}`);
+      assert.equal(blocked.ok, false, `expected fail-closed for ${label}`);
+      if (!blocked.ok) assert.equal(blocked.fallbackReason, "invalid_request", `expected invalid_request for ${label}`);
+    }
   });
 });
 
