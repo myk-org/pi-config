@@ -7,6 +7,7 @@ import assert from "node:assert/strict";
 import {
   BLOCK_REPEAT_THRESHOLD,
   CONSECUTIVE_LINE_THRESHOLD,
+  HALLUCINATED_TURN_MAX_GAP_LINES,
   StreamLoopGuard,
   registerStreamLoopGuard,
 } from "../../../extensions/orchestrator/stream-loop-guard.js";
@@ -643,5 +644,358 @@ describe("registerStreamLoopGuard (extension hooks)", () => {
     );
     assert.ok(resetEntry);
     assert.deepEqual(resetEntry.args[1], { reason: "turn_start" });
+  });
+
+  it("aborts once with redacted metadata on hallucinated_turn", () => {
+    const { logger, entries } = createFakeLogger();
+    const { emit } = createHarness(logger);
+    const { ctx, getAbortCalls, notifications } = makeLiveCtx({
+      hasUI: true,
+      sessionId: "hallucinated-turn-session",
+    });
+    const secretPayload = "secret-peer-directive-4242"; // pragma: allowlist secret — fake fixture
+    const stream = [
+      "Fix applied and tests pass.",
+      "",
+      "",
+      "user",
+      `[from pi-config @ /home/myakove/git/pi-config] ${secretPayload}`,
+      "",
+    ].join("\n");
+
+    emit("message_update", deltaEvent("text_delta", stream), ctx);
+    emit("message_update", deltaEvent("text_delta", "user\n## Async Agent Result: extra\n"), ctx);
+
+    assert.equal(getAbortCalls(), 1);
+    assert.equal(hasStreamLoopAborted("hallucinated-turn-session"), true);
+    assert.deepEqual(notifications, [
+      { text: "Aborted hallucinated role-turn continuation", level: "warning" },
+    ]);
+
+    const warn = entries.find(
+      (e) => e.level === "warn" && e.args[0] === "stream_repetition_loop_aborted",
+    );
+    assert.ok(warn);
+    assert.equal(warn.args[1].kind, "hallucinated_turn");
+    assert.equal(warn.args[1].stream, "text");
+    assert.equal(warn.args[1].runLength, 1);
+    assert.match(warn.args[1].sample, /^<redacted:len=\d+,sha256=[0-9a-f]{12}>$/);
+    assert.ok(!JSON.stringify(warn.args[1]).includes(secretPayload));
+  });
+
+  it("does not abort on thinking_delta containing bare role + harness turn prefix", () => {
+    const { emit } = createHarness();
+    const { ctx, getAbortCalls } = makeLiveCtx({ hasUI: true });
+    const thinking = [
+      "Reviewing the previous prompt:",
+      "user",
+      "[from pi-config @ /home/myakove/git/pi-config] Check TaskList",
+      "",
+    ].join("\n");
+
+    emit("message_update", deltaEvent("thinking_delta", thinking), ctx);
+    assert.equal(getAbortCalls(), 0);
+  });
+
+  it("clears pending hallucinated_turn role marker across lifecycle boundaries", () => {
+    const { emit } = createHarness();
+    const { ctx, getAbortCalls } = makeLiveCtx({ hasUI: false });
+
+    for (const boundary of ["turn_start", "message_start", "session_start", "session_shutdown"] as const) {
+      emit("message_update", deltaEvent("text_delta", "Finished.\nuser\n"), ctx);
+      emit(boundary, {}, ctx);
+      emit("message_update", deltaEvent("text_delta", "[from pi-config @ /repo] next\n"), ctx);
+      assert.equal(getAbortCalls(), 0, `unexpected carry-over across ${boundary}`);
+      emit(boundary, {}, ctx);
+    }
+
+    emit("message_update", deltaEvent("text_delta", "Finished.\nuser\n"), ctx);
+    emit("message_update", { type: "message_update", assistantMessageEvent: { type: "text_start" } }, ctx);
+    emit("message_update", deltaEvent("text_delta", "[from pi-config @ /repo] next\n"), ctx);
+    assert.equal(getAbortCalls(), 0);
+  });
+
+  it("flushes unterminated hallucinated_turn headers on text_end", () => {
+    const { emit } = createHarness();
+    const { ctx, getAbortCalls } = makeLiveCtx({
+      hasUI: false,
+      sessionId: "unterminated-flush-session",
+    });
+
+    emit("message_update", deltaEvent("text_delta", "Done.\nuser\n[from pi-config @ /repo]"), ctx);
+    assert.equal(getAbortCalls(), 0);
+
+    emit("message_update", { type: "message_update", assistantMessageEvent: { type: "text_end" } }, ctx);
+    assert.equal(getAbortCalls(), 1);
+    assert.equal(hasStreamLoopAborted("unterminated-flush-session"), true);
+  });
+});
+
+describe("StreamLoopGuard hallucinated_turn detection (#1867)", () => {
+  it("detects missing-EOS fake turns across all unambiguous harness prefixes", () => {
+    const prefixes = [
+      "[from pi-config @ /home/myakove/git/pi-config] Check TaskList and start.",
+      "[from USER (a human), via pi-config @ /home/myakove/git/pi-config] Please merge",
+      "[from pi-config → pr-1867 @ /home/myakove/git/pi-config] Status?",
+      "[from pi-config] Check TaskList without path",
+      "[from USER (a human), via pi-config] Bundled human turn without path",
+      "## Async Agent Result: Review ✅ completed",
+      "Starting points for this task (from the Trail code map):",
+      "# Async Agents Status\n\nNo async agents running.",
+      "# Async Agents Status\n\n2 async agent(s) running — kill any that are no longer needed:",
+      "<review-lessons>",
+    ];
+
+    for (const prefix of prefixes) {
+      const guard = new StreamLoopGuard();
+      const text = `All changes are complete.\n\n\nuser\n${prefix}\n`;
+      const hit = guard.push("text", text);
+      assert.ok(hit, `expected hallucinated_turn detection for prefix: ${prefix}`);
+      assert.equal(hit.kind, "hallucinated_turn");
+      assert.equal(hit.stream, "text");
+      assert.equal(hit.runLength, 1);
+      assert.match(hit.sample, /^<redacted:len=\d+,sha256=[0-9a-f]{12}>$/);
+      assert.ok(!hit.sample.includes(prefix));
+    }
+  });
+
+  it("detects bare assistant role marker", () => {
+    const guard1 = new StreamLoopGuard();
+    const hit1 = guard1.push("text", "Reply complete.\n\nassistant\n<review-lessons>\n");
+    assert.ok(hit1);
+    assert.equal(hit1.kind, "hallucinated_turn");
+
+    const guard2 = new StreamLoopGuard();
+    const hit2 = guard2.push(
+      "text",
+      "Reply complete.\nuser\nassistant\n## Async Agent Result: Lint ✅ completed\n",
+    );
+    assert.ok(hit2);
+    assert.equal(hit2.kind, "hallucinated_turn");
+  });
+
+  it("detects harness prefix within 0..2 intervening lines only", () => {
+    for (let gap = 0; gap <= HALLUCINATED_TURN_MAX_GAP_LINES; gap += 1) {
+      const guard = new StreamLoopGuard();
+      const spacer = Array.from({ length: gap }, (_, i) => (i === 0 ? "" : "[2026-12-17T16:00:00.000Z]"));
+      const text = [
+        "Done with the task.",
+        "user",
+        ...spacer,
+        "[from pi-config @ /home/myakove/git/pi-config] Next step",
+        "",
+      ].join("\n");
+      const hit = guard.push("text", text);
+      assert.ok(hit, `expected detection at gap=${gap}`);
+      assert.equal(hit.kind, "hallucinated_turn");
+    }
+
+    const guardTooFar = new StreamLoopGuard();
+    const tooFarText = [
+      "Done with the task.",
+      "user",
+      "gap line 1",
+      "gap line 2",
+      "gap line 3",
+      "[from pi-config @ /home/myakove/git/pi-config] Next step",
+      "",
+    ].join("\n");
+    assert.equal(guardTooFar.push("text", tooFarText), null);
+  });
+
+  it("handles single-character streaming with CRLF role markers", () => {
+    const guard = new StreamLoopGuard();
+    const text = "Completed.\r\n\r\nuser  \r\n[from pi-config @ /workspace] Next\r\n";
+    let detection = null;
+    for (const ch of text) {
+      const hit = guard.push("text", ch);
+      if (hit) {
+        detection = hit;
+        break;
+      }
+    }
+    assert.ok(detection);
+    assert.equal(detection.kind, "hallucinated_turn");
+  });
+
+  it("detects hallucinated turn after structural replies (code fence, list, table, JSON, diff, oversized line)", () => {
+    const priorReplies = [
+      "```ts\nconst x = 1;\n```\n",
+      "- Item 1\n- Item 2\n",
+      "| A | B |\n| - | - |\n| 1 | 2 |\n",
+      '{\n  "ok": true\n}\n',
+      "@@ -1,1 +1,1 @@\n-old\n+new\n",
+      `${"a".repeat(600)}\n`,
+    ];
+
+    for (const reply of priorReplies) {
+      const guard = new StreamLoopGuard();
+      const hit = guard.push(
+        "text",
+        `${reply}\nuser\n[from pi-config @ /home/myakove/git/pi-config] Follow-up\n`,
+      );
+      assert.ok(hit, `expected detection after structural reply: ${reply.slice(0, 20)}`);
+      assert.equal(hit.kind, "hallucinated_turn");
+    }
+  });
+
+  it("detects oversized (>512 char) hallucinated [from ...] turn lines", () => {
+    const guard = new StreamLoopGuard();
+    const longPrompt = `[from pi-config @ /home/myakove/git/pi-config] ${"word ".repeat(150)}\n`;
+    const hit = guard.push("text", `Done.\n\nuser\n${longPrompt}`);
+    assert.ok(hit);
+    assert.equal(hit.kind, "hallucinated_turn");
+  });
+
+  it("detects unterminated hallucinated [from ...] turns before any trailing newline", () => {
+    const guard = new StreamLoopGuard();
+    const hit = guard.push("text", "Done.\nuser\n[from pi-config @ /repo] continuing without newline");
+    assert.ok(hit);
+    assert.equal(hit.kind, "hallucinated_turn");
+
+    const oversizedGuard = new StreamLoopGuard();
+    const oversizedHit = oversizedGuard.push(
+      "text",
+      `Done.\nuser\n[from pi-config] ${"token ".repeat(150)}`,
+    );
+    assert.ok(oversizedHit);
+    assert.equal(oversizedHit.kind, "hallucinated_turn");
+  });
+
+  it("never triggers on oversized truncated heading lines after a bare role marker", () => {
+    const headingGuard = new StreamLoopGuard();
+    const paddedHeading = `# Async Agents Status${" ".repeat(600)}trailing prose\n`;
+    assert.equal(headingGuard.push("text", `Done.\nuser\n${paddedHeading}`), null);
+
+    const tagGuard = new StreamLoopGuard();
+    const paddedTag = `<review-lessons>${" ".repeat(600)}explanation\n`;
+    assert.equal(tagGuard.push("text", `Done.\nuser\n${paddedTag}`), null);
+  });
+
+  it("never triggers on standalone # Async Agents Status heading without harness status body", () => {
+    const cases = [
+      "Conversation transcript:\nassistant\n# Async Agents Status\n",
+      "Conversation transcript:\nassistant\n# Async Agents Status\nHere is what the panel shows.\n",
+      "Conversation transcript:\nuser\n# Async Agents Status\n\nNo async agents running. That is the idle text.\n",
+    ];
+    for (const text of cases) {
+      const guard = new StreamLoopGuard();
+      assert.equal(guard.push("text", text), null, `unexpected FP for: ${text}`);
+      assert.equal(guard.flush("text"), null, `unexpected flush FP for: ${text}`);
+    }
+  });
+
+  it("never triggers inside fenced or indented code blocks", () => {
+    const cases = [
+      "Example:\n```text\nuser\n[from pi-config @ /repo] Hello\n```\n",
+      "Example:\n~~~text\nuser\n## Async Agent Result: Build ✅ completed\n~~~\n",
+      "Example:\n````markdown\n```\nuser\n<review-lessons>\n```\n````\n",
+      "Example:\n\n    user\n    [from pi-config @ /repo] Hello\n",
+      "Example:\n\n\tuser\n\t[from pi-config @ /repo] Hello\n",
+    ];
+    for (const text of cases) {
+      const guard = new StreamLoopGuard();
+      assert.equal(guard.push("text", text), null, `unexpected FP for: ${text}`);
+    }
+  });
+
+  it("never triggers inside thinking, diffs, JSON, tables, or lists", () => {
+    const thinkingGuard = new StreamLoopGuard();
+    assert.equal(
+      thinkingGuard.push("thinking", "Thinking...\nuser\n[from pi-config @ /repo] Hello\n"),
+      null,
+    );
+
+    const diffGuard = new StreamLoopGuard();
+    assert.equal(
+      diffGuard.push(
+        "text",
+        "@@ -1,1 +1,3 @@\n ctx\n+user\n+[from pi-config @ /repo] Hello\n",
+      ),
+      null,
+    );
+
+    const jsonGuard = new StreamLoopGuard();
+    assert.equal(
+      jsonGuard.push("text", '{\n  "role": "user",\n  "msg": "[from pi-config @ /repo]"\n}\n'),
+      null,
+    );
+
+    const tableGuard = new StreamLoopGuard();
+    assert.equal(
+      tableGuard.push(
+        "text",
+        "| Role | Header |\n| ---- | ------ |\n| user | [from pi-config @ /repo] |\n",
+      ),
+      null,
+    );
+
+    const listGuard = new StreamLoopGuard();
+    assert.equal(
+      listGuard.push(
+        "text",
+        "Roles:\nuser\n- a bullet resets role marker\n[from pi-config @ /repo] Hello\n",
+      ),
+      null,
+    );
+  });
+
+  it("never triggers when bare role marker appears before any assistant output", () => {
+    const cases = [
+      "user\n[from pi-config @ /repo] Hello\n",
+      "\n\nuser\n[from pi-config @ /repo] Hello\n",
+    ];
+    for (const text of cases) {
+      const guard = new StreamLoopGuard();
+      assert.equal(guard.push("text", text), null, `unexpected FP for: ${text}`);
+    }
+  });
+
+  it("never triggers on harness prefixes without a preceding bare role marker", () => {
+    const cases = [
+      "Here is the output:\n## Async Agent Result: Build ✅ completed\n",
+      "Here is the map:\nStarting points for this task (from the Trail code map):\n",
+      "Here is the block:\n<review-lessons>\n",
+    ];
+    for (const text of cases) {
+      const guard = new StreamLoopGuard();
+      assert.equal(guard.push("text", text), null, `unexpected FP for: ${text}`);
+    }
+  });
+
+  it("never triggers on prose mentioning user or assistant", () => {
+    const cases = [
+      "Reply:\nUser\n[from pi-config @ /repo] Hello\n",
+      "Reply:\nuser: asked for changes\n[from pi-config @ /repo] Hello\n",
+      "Reply:\n- user\n[from pi-config @ /repo] Hello\n",
+      "Reply:\n**user**\n[from pi-config @ /repo] Hello\n",
+      "Reply:\nuser\nEverything looks good to me.\n",
+    ];
+    for (const text of cases) {
+      const guard = new StreamLoopGuard();
+      assert.equal(guard.push("text", text), null, `unexpected FP for: ${text}`);
+    }
+  });
+
+  it("never triggers when a bare role marker opens a fenced code block", () => {
+    const guard = new StreamLoopGuard();
+    assert.equal(
+      guard.push("text", "Reply:\nuser\n```text\n[from pi-config @ /repo] Hello\n```\n"),
+      null,
+    );
+  });
+
+  it("never triggers on near-miss non-harness prefixes", () => {
+    const cases = [
+      "Reply:\nuser\n[from two words] hello\n",
+      "Reply:\nuser\n[from peer @ ] hello\n",
+      "Reply:\nuser\n[from peer](https://example.com)\n",
+      "Reply:\nuser\n<review-lessons> is an XML tag\n",
+      "Reply:\nuser\n# Async Agents Status overview\n",
+    ];
+    for (const text of cases) {
+      const guard = new StreamLoopGuard();
+      assert.equal(guard.push("text", text), null, `unexpected FP for: ${text}`);
+    }
   });
 });
