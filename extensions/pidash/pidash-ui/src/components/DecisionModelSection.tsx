@@ -6,6 +6,16 @@ import { createLogger } from "@/lib/create-logger";
 
 const log = createLogger("DecisionModelSection");
 
+export interface DecisionModelMemoryTelemetryView {
+  contradictionVerifications: number;
+  contradictionsDetected: number;
+  standingRejections: number;
+  blockedInjectionWrites: number;
+  skippedTrivialDreams: number;
+  filteredNoiseProcedures: number;
+  promotionClassifications: number;
+}
+
 export interface DecisionModelStatsView {
   calls: number;
   flagged: number;
@@ -23,6 +33,7 @@ export interface DecisionModelStatsView {
   injectionScans: number;
   injectionDetections: number;
   injectionFallbacks: number;
+  memoryTelemetry?: DecisionModelMemoryTelemetryView;
 }
 
 export interface DecisionModelStatusData {
@@ -46,7 +57,22 @@ function formatCostUsd(costUsd: number): string {
   return `$${costUsd.toFixed(4)}`;
 }
 
-function normalizeStats(raw: unknown): DecisionModelStatsView {
+function normalizeMemoryTelemetry(raw: unknown): DecisionModelMemoryTelemetryView {
+  const r = raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {};
+  const int = (v: unknown) =>
+    typeof v === "number" && Number.isFinite(v) && v >= 0 ? Math.floor(v) : 0;
+  return {
+    contradictionVerifications: int(r.contradictionVerifications),
+    contradictionsDetected: int(r.contradictionsDetected),
+    standingRejections: int(r.standingRejections),
+    blockedInjectionWrites: int(r.blockedInjectionWrites),
+    skippedTrivialDreams: int(r.skippedTrivialDreams),
+    filteredNoiseProcedures: int(r.filteredNoiseProcedures),
+    promotionClassifications: int(r.promotionClassifications),
+  };
+}
+
+function normalizeStats(raw: unknown, fallbackTelemetry?: unknown): DecisionModelStatsView {
   const r = raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {};
   const num = (v: unknown) => (typeof v === "number" && Number.isFinite(v) && v >= 0 ? v : 0);
   return {
@@ -66,6 +92,7 @@ function normalizeStats(raw: unknown): DecisionModelStatsView {
     injectionScans: Math.floor(num(r.injectionScans)),
     injectionDetections: Math.floor(num(r.injectionDetections)),
     injectionFallbacks: Math.floor(num(r.injectionFallbacks)),
+    memoryTelemetry: normalizeMemoryTelemetry(r.memoryTelemetry ?? fallbackTelemetry),
   };
 }
 
@@ -116,7 +143,7 @@ export function DecisionModelSection({
           typeof raw.timeoutMs === "number" && Number.isFinite(raw.timeoutMs)
             ? raw.timeoutMs
             : 2500,
-        stats: normalizeStats(raw.stats),
+        stats: normalizeStats(raw.stats, (raw as Record<string, unknown>).memoryTelemetry),
       });
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
@@ -269,6 +296,52 @@ export function DecisionModelSection({
                   </div>
                 </div>
               </div>
+              {status.stats.memoryTelemetry && (
+                <div className="pt-1 border-t border-border/60 space-y-1" data-decision-model-memory-telemetry="true">
+                  <div className="font-medium text-foreground">Memory / Dream / Skill Decisions</div>
+                  <div className="grid grid-cols-2 gap-x-2 gap-y-1">
+                    <div>
+                      Contradictions Checked:{" "}
+                      <span className="font-mono text-foreground">
+                        {status.stats.memoryTelemetry.contradictionVerifications}
+                      </span>
+                      {status.stats.memoryTelemetry.contradictionsDetected > 0
+                        ? ` (${status.stats.memoryTelemetry.contradictionsDetected} found)`
+                        : ""}
+                    </div>
+                    <div>
+                      Blocked Injections:{" "}
+                      <span className="font-mono text-foreground">
+                        {status.stats.memoryTelemetry.blockedInjectionWrites}
+                      </span>
+                    </div>
+                    <div>
+                      Skipped Dreams:{" "}
+                      <span className="font-mono text-foreground">
+                        {status.stats.memoryTelemetry.skippedTrivialDreams}
+                      </span>
+                    </div>
+                    <div>
+                      Filtered Procedures:{" "}
+                      <span className="font-mono text-foreground">
+                        {status.stats.memoryTelemetry.filteredNoiseProcedures}
+                      </span>
+                    </div>
+                    <div>
+                      Standing Rejected:{" "}
+                      <span className="font-mono text-foreground">
+                        {status.stats.memoryTelemetry.standingRejections}
+                      </span>
+                    </div>
+                    <div>
+                      Promotions Classified:{" "}
+                      <span className="font-mono text-foreground">
+                        {status.stats.memoryTelemetry.promotionClassifications}
+                      </span>
+                    </div>
+                  </div>
+                </div>
+              )}
               {status.stats.lastError && (
                 <div className="text-red-400 break-all whitespace-pre-wrap">
                   Last Error: <span className="font-mono">{status.stats.lastError}</span>

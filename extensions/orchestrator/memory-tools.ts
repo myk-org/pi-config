@@ -30,7 +30,7 @@ import {
   type TopicInfo,
 } from "./memory-tree.js";
 import { vectorSearch, embedMissing } from "./memory-embeddings.js";
-import { maybePromoteAfterReinforce } from "./memory-promotion.js";
+import { maybePromoteAfterReinforceAsync } from "./memory-promotion.js";
 import { addMemoryEntry, editMemoryEntry, formatNotFoundWithCandidates, removeMemoryEntry } from "./memory-store.js";
 import {
   clearProvenanceSessionState,
@@ -232,9 +232,12 @@ function registerMemoryReinforce(pi: ExtensionAPI): void {
         const entry = scores.entries[hash];
         let promoNote = "";
         try {
-          const promo = maybePromoteAfterReinforce(ctx.cwd, entryLine);
-          if (promo && (promo.applied > 0 || promo.queued > 0)) {
-            promoNote = `\nPromotion pass: applied=${promo.applied}, proposed=${promo.queued}` +
+          const promo = await maybePromoteAfterReinforceAsync(ctx.cwd, entryLine, {
+            decisionCtx: { cwd: ctx.cwd, modelRegistry: (ctx as any)?.modelRegistry, pi },
+          });
+          if (promo && (promo.applied > 0 || promo.queued > 0 || (promo.keptMemoryOnly ?? 0) > 0 || promo.details.length > 0)) {
+            const keptPart = promo.keptMemoryOnly ? `, kept=${promo.keptMemoryOnly}` : "";
+            promoNote = `\nPromotion pass: applied=${promo.applied}, proposed=${promo.queued}${keptPart}` +
               (promo.details.length ? ` (${promo.details.join("; ")})` : "");
           }
         } catch (e: any) {
@@ -345,6 +348,7 @@ function registerMemoryAdd(pi: ExtensionAPI): void {
           ? { sourceSession: sessionId }
           : {}),
         provenanceContext: getProvenanceSessionSnapshot(sessionId),
+        decisionCtx: { cwd: ctx.cwd, modelRegistry: (ctx as any)?.modelRegistry, pi },
       };
       const result = await addMemoryEntry(ctx.cwd, input);
       log.info(
@@ -354,12 +358,13 @@ function registerMemoryAdd(pi: ExtensionAPI): void {
         result.status,
       );
       const details =
-        result.errorCode || result.supportVerified !== undefined
+        result.errorCode || result.supportVerified !== undefined || result.decisionAttribution
           ? {
               status: result.status,
               ...(result.errorCode ? { errorCode: result.errorCode } : {}),
               ...(result.secretLabel ? { secretLabel: result.secretLabel } : {}),
               ...(result.supportVerified !== undefined ? { supportVerified: result.supportVerified } : {}),
+              ...(result.decisionAttribution ? { decisionAttribution: result.decisionAttribution } : {}),
             }
           : undefined;
       return { content: [{ type: "text", text: result.message }], details };
@@ -524,8 +529,18 @@ function registerMemoryEdit(pi: ExtensionAPI): void {
           sourceSession: params.sourceSession,
           derivedFrom: params.derivedFrom,
           informs: params.informs,
+          decisionCtx: { cwd, modelRegistry: (ctx as any)?.modelRegistry, pi },
         });
-        return { content: [{ type: "text", text: res.message }], details: undefined };
+        const details =
+          res.errorCode || res.decisionAttribution
+            ? {
+                status: res.status,
+                ...(res.errorCode ? { errorCode: res.errorCode } : {}),
+                ...(res.secretLabel ? { secretLabel: res.secretLabel } : {}),
+                ...(res.decisionAttribution ? { decisionAttribution: res.decisionAttribution } : {}),
+              }
+            : undefined;
+        return { content: [{ type: "text", text: res.message }], details };
       }
 
       return { content: [{ type: "text", text: `Unknown operation: ${op}` }], details: undefined };

@@ -78,5 +78,10 @@ For mechanical rules ("when X happens, do/block/warn Y"), pass `trigger`, `actio
 - **Skills (procedural memory):** save recurring multi-step workflows (3+ steps, repeated 2+ times, trial-and-error, or non-obvious commands) via `/create-skill <name>`.
 - **Promotions:** `.pi/memory/promotions.md` graduates recurring lessons (`memory_consolidate`/dreaming write candidates there; `evidenceCount` ≥ 3 →
   `skill`/`enforcement`; ≥ 5 → `project_rule`, **propose only — NEVER auto-write `rules/` or `.pi/rules/`**).
+- **Opt-in decision-model guards (`decision_model_enabled: true`):** semantic contradiction verification (`quotedMask()` + top-K `contradicts >= 0.75`), bundled
+  standing-rule + prompt-injection gating on non-session/non-pinned `memory_add`/`memory_edit`, `worth_dreaming` pre-gating before spawning dream workers (advances
+  `.dream-watermark` on trivial sessions), 3-way procedure-candidate filtering (`create_new_skill`/`update_existing_skill`/`discard_noise`) + skill write injection
+  scanning, and 4-way promotion classification (`code_enforcement`/`skill`/`project_rule`/`keep_memory_only`, propose-only for `project_rule`). Every decision-model
+  approve/allow and deny/block/skip reply carries `[decision-model: <provider>/<model> · <outcome>]`; any error or timeout falls back to static checks.
 - **Reference & CLI:** `uvx myk-pi-tools@latest memory <add|forget|show|migrate|path|status>`; storage layout, decay scoring, provenance (`sourceSession`, `derivedFrom`,
   `informs`), and query-class budgets are documented in `docs/memory-architecture.md`.

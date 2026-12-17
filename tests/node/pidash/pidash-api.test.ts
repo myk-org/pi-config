@@ -1660,6 +1660,15 @@ describe("pidash loopback /api/* surface", () => {
               injectionScans: 2,
               injectionDetections: 1,
               injectionFallbacks: 0,
+              memoryTelemetry: {
+                contradictionVerifications: 4,
+                contradictionsDetected: 1,
+                standingRejections: 2,
+                blockedInjectionWrites: 1,
+                skippedTrivialDreams: 2,
+                filteredNoiseProcedures: 5,
+                promotionClassifications: 3,
+              },
             },
           },
         },
@@ -1695,6 +1704,15 @@ describe("pidash loopback /api/* surface", () => {
               injectionScans: 1,
               injectionDetections: 0,
               injectionFallbacks: 1,
+              memoryTelemetry: {
+                contradictionVerifications: 2,
+                contradictionsDetected: 1,
+                standingRejections: 0,
+                blockedInjectionWrites: 1,
+                skippedTrivialDreams: 1,
+                filteredNoiseProcedures: 3,
+                promotionClassifications: 1,
+              },
             },
           },
         },
@@ -1739,6 +1757,23 @@ describe("pidash loopback /api/* surface", () => {
     assert.equal(dm.stats.injectionScans, 3);
     assert.equal(dm.stats.injectionDetections, 1);
     assert.equal(dm.stats.injectionFallbacks, 1);
+    assert.equal(dm.memoryTelemetry.contradictionVerifications, 6);
+    assert.equal(dm.memoryTelemetry.contradictionsDetected, 2);
+    assert.equal(dm.memoryTelemetry.blockedInjectionWrites, 2);
+    assert.equal(dm.memoryTelemetry.skippedTrivialDreams, 3);
+    assert.equal(dm.memoryTelemetry.filteredNoiseProcedures, 8);
+    assert.equal(dm.memoryTelemetry.promotionClassifications, 4);
+
+    // /api/memory also surfaces decision-model memory telemetry
+    const memRes = await invokeRouter(router, {
+      urlPath: `/api/memory?cwd=${encodeURIComponent(repoDir)}`,
+    });
+    assert.equal(memRes.response.statusCode, 200);
+    const memBody = memRes.response.json();
+    assert.equal(memBody.decisionModel.telemetry.skippedTrivialDreams, 3);
+    assert.equal(memBody.decisionModel.telemetry.filteredNoiseProcedures, 8);
+    assert.equal(memBody.decisionModel.telemetry.contradictionVerifications, 6);
+    assert.equal(memBody.decisionModel.telemetry.blockedInjectionWrites, 2);
 
     // Remote caller excludes supervised peer stats
     const remoteDmRes = await invokeRouter(router, {
@@ -1768,6 +1803,7 @@ describe("pidash loopback /api/* surface", () => {
     assert.equal(otherDmRes.response.json().stats.injectionDetections, 0);
     assert.equal(otherDmRes.response.json().stats.injectionFallbacks, 0);
     assert.equal(otherDmRes.response.json().stats.lastError, null);
+    assert.equal(otherDmRes.response.json().memoryTelemetry.skippedTrivialDreams, 0);
   });
 
   it("includes decision_model summary on /api/security (#1857)", async () => {

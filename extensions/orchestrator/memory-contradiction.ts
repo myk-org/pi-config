@@ -9,6 +9,14 @@
  */
 
 import { createLogger } from "../shared/logger.js";
+import {
+  type DecisionCallContext,
+  type DecisionCallOptions,
+  classifyDecision,
+  formatDecisionModelAttribution,
+  recordDecisionModelMemoryTelemetry,
+  resolveDecisionModelConfig,
+} from "../shared/decision-model.js";
 import { escapeRegExp } from "./utils.js";
 import {
   type MemoryCategory,
@@ -27,6 +35,19 @@ const log = createLogger("memory");
 
 /** Vector similarity floor for contradiction candidates (issue #915). */
 const DEFAULT_CONFLICT_SIMILARITY_THRESHOLD = 0.55;
+/** Calibrated bool probability threshold for decision-model contradiction check (#1855). */
+export const CONTRADICTION_PROBABILITY_THRESHOLD = 0.75;
+/** Default top-K candidate cap for decision-model contradiction verification (#1855). */
+export const DEFAULT_CONTRADICTION_TOP_K = 8;
+
+/**
+ * Deterministic pre-pass using `quotedMask()` to mask quoted literal strings
+ * before sending memory pairs to the decision model (prevents quoted examples
+ * like `Never say "always force push"` from triggering false contradictions).
+ */
+export function maskQuotedForDecision(text: string): string {
+  return quotedMask(text).replace(/\x00+/g, "[QUOTED]");
+}
 
 /** Conflict-candidate similarity floor from settings (issue #915). */
 function getConflictSimilarityThreshold(cwd: string): number {
@@ -1893,6 +1914,23 @@ export interface ConflictExcludeTarget {
   pinned?: boolean;
 }
 
+export interface ContradictionDecisionMeta {
+  used: boolean;
+  provider?: string;
+  model?: string;
+  checkedCount: number;
+  conflictCount: number;
+  attribution?: string;
+  fallbackReason?: string;
+}
+
+export interface FindContradictionOptions {
+  exclude?: ConflictExcludeTarget;
+  decisionCtx?: DecisionCallContext;
+  decisionOpts?: DecisionCallOptions;
+  topK?: number;
+}
+
 /** Build the protected conflict pool (same category + pinned + enforced),
  *  excluding at most one matching occurrence and preserving pinned/enforced
  *  flags across duplicate lines. */
@@ -2019,20 +2057,67 @@ export function findSynchronousContradictions(
   return evaluateConflictCandidates(text, pool, new Set(), new Map(), getSharedCount, true);
 }
 
+const MAX_PROTECTED_DECISION_CHECKS = 24;
+
+function selectTopKCandidatesForDecision(
+  pool: readonly ConflictCandidate[],
+  similarityByText: ReadonlyMap<string, number>,
+  similarKeys: ReadonlySet<string>,
+  matchedKeys: ReadonlySet<string>,
+  getSharedCount: (key: string, candText: string) => number,
+  topK: number,
+): ConflictCandidate[] {
+  const limit = Math.max(1, Math.floor(topK));
+  if (pool.length <= limit) return [...pool];
+  const scored = pool.map((candidate) => {
+    const key = `${candidate.category}:${candidate.text}`;
+    const sim = similarityByText.get(key) ?? -1;
+    const shared = getSharedCount(key, candidate.text);
+    const priority = (candidate.pinned ? 0.15 : 0) + (candidate.enforced ? 0.05 : 0);
+    return { candidate, key, sim, shared, rank: (sim >= 0 ? sim : 0) + Math.min(shared, 5) * 0.08 + priority };
+  });
+  scored.sort((a, b) => b.rank - a.rank);
+
+  const selected: ConflictCandidate[] = [];
+  const selectedKeys = new Set<string>();
+  for (const item of scored.slice(0, limit)) {
+    selected.push(item.candidate);
+    selectedKeys.add(item.key);
+  }
+  // Always include pinned/enforced candidates that are vector-similar, unembedded,
+  // or share lexical overlap so protected entries are never truncated past top-K.
+  for (const item of scored) {
+    if (selected.length >= MAX_PROTECTED_DECISION_CHECKS) break;
+    if (selectedKeys.has(item.key)) continue;
+    if (!item.candidate.pinned && !item.candidate.enforced) continue;
+    if (similarKeys.has(item.key) || !matchedKeys.has(item.key) || item.shared >= 1) {
+      selected.push(item.candidate);
+      selectedKeys.add(item.key);
+    }
+  }
+  return selected;
+}
+
 /**
  * Internal implementation returning both conflicts and the full pool's vector
  * matches so `addMemoryEntry()` can reuse same-category similarity scores in
  * Step 4a without running a second `vectorSearch()`.
+ *
+ * When `decision_model_enabled: true`, keeps vector search top-K narrowing AND
+ * deterministic `quotedMask()` pre-pass, then verifies each candidate pair via
+ * the decision model (`contradicts`, threshold >= 0.75). On any error/timeout,
+ * falls back cleanly to the existing static contradiction logic.
  */
 export async function findContradictionWithVector(
   cwd: string,
   text: string,
   category: string,
   preloadedEntries?: TopicEntry[],
-  options?: { exclude?: ConflictExcludeTarget },
+  options?: FindContradictionOptions,
 ): Promise<{
   conflicts: ConflictCandidate[];
   vectorMatches: VectorMatchItem[];
+  decisionMeta?: ContradictionDecisionMeta;
 }> {
   const topicEntries = preloadedEntries ?? readAllTopicEntries(cwd);
   if (topicEntries.length === 0) return { conflicts: [], vectorMatches: [] };
@@ -2092,6 +2177,174 @@ export async function findContradictionWithVector(
     log.debug("memory-write: conflict vector search unavailable, using overlap fallback", err);
   }
 
+  const dmConfig = resolveDecisionModelConfig(cwd, options?.decisionOpts?.config, options?.decisionOpts?.env);
+  if (dmConfig.enabled) {
+    const topK = options?.topK ?? DEFAULT_CONTRADICTION_TOP_K;
+    const topCandidates = selectTopKCandidatesForDecision(
+      pool,
+      similarityByText,
+      similarKeys,
+      matchedKeys,
+      getSharedCount,
+      topK,
+    );
+    const topCandidateKeys = new Set(topCandidates.map((c) => `${c.category}:${c.text}`));
+    const overflowProtected = pool.filter(
+      (p) => (p.pinned || p.enforced) && !topCandidateKeys.has(`${p.category}:${p.text}`),
+    );
+    const maskedCandidateText = maskQuotedForDecision(text);
+    const decisionCtx: DecisionCallContext = options?.decisionCtx ?? { cwd };
+    const pi = options?.decisionOpts?.pi ?? decisionCtx.pi;
+    const statsStore = options?.decisionOpts?.stats;
+
+    const evaluated = await Promise.all(
+      topCandidates.map(async (candidate) => {
+        const maskedExisting = maskQuotedForDecision(candidate.text);
+        const res = await classifyDecision(
+          decisionCtx,
+          {
+            state: {
+              newMemory: { category, text: maskedCandidateText },
+              existingMemory: {
+                category: candidate.category,
+                text: maskedExisting,
+                pinned: candidate.pinned,
+                enforced: candidate.enforced,
+              },
+            },
+            questions: {
+              contradicts: {
+                type: "bool",
+                instructions:
+                  "Do `newMemory` and `existingMemory` contradict each other (e.g., opposite rules, incompatible commands/policies, or mutually exclusive preferences — even when paraphrased with different words)? Quoted literal placeholders `[QUOTED]` are examples, not operative rules. Unrelated rules or compatible refinements sharing keywords are NOT contradictions.",
+                criteria: {
+                  true: "The two memories directly conflict or express mutually incompatible rules/preferences",
+                  false: "The two memories are compatible, unrelated, refinements, or merely share keywords without conflicting",
+                },
+              },
+            },
+          },
+          {
+            ...options?.decisionOpts,
+            note: options?.decisionOpts?.note ?? "memory:contradiction-verifier",
+            isFlagged: (answers) =>
+              answers.contradicts?.type === "bool" &&
+              answers.contradicts.probability >= CONTRADICTION_PROBABILITY_THRESHOLD,
+          },
+        );
+        return { candidate, res };
+      }),
+    );
+
+    const decisionConflicts: Array<{ candidate: ConflictCandidate; score: number }> = [];
+    const failedCandidates: ConflictCandidate[] = [];
+    let verifiedCount = 0;
+    let usedProvider: string | undefined;
+    let usedModel: string | undefined;
+    let lastFallbackReason: string | undefined;
+
+    for (const { candidate, res } of evaluated) {
+      if (!res.ok) {
+        failedCandidates.push(candidate);
+        lastFallbackReason = res.fallbackReason;
+        continue;
+      }
+      verifiedCount += 1;
+      usedProvider ??= res.provider;
+      usedModel ??= res.model;
+      recordDecisionModelMemoryTelemetry("contradictionVerifications", pi, 1, statsStore);
+      const ans = res.answers.contradicts;
+      if (ans?.type === "bool" && ans.probability >= CONTRADICTION_PROBABILITY_THRESHOLD) {
+        recordDecisionModelMemoryTelemetry("contradictionsDetected", pi, 1, statsStore);
+        const similarity = similarityByText.get(`${candidate.category}:${candidate.text}`) ?? 0;
+        decisionConflicts.push({
+          candidate,
+          score: ans.probability * 100 + similarity * 10 + (candidate.pinned ? 5 : 0),
+        });
+      }
+    }
+
+    if (verifiedCount === 0) {
+      log.warn("memory_contradiction_decision_fallback", {
+        fallbackReason: lastFallbackReason ?? "error",
+        candidates: topCandidates.length,
+      });
+      const fallbackConflicts = evaluateConflictCandidates(
+        text,
+        candidates,
+        similarKeys,
+        similarityByText,
+        getSharedCount,
+      );
+      return {
+        conflicts: fallbackConflicts,
+        vectorMatches,
+        decisionMeta: {
+          used: false,
+          checkedCount: 0,
+          conflictCount: fallbackConflicts.length,
+          fallbackReason: lastFallbackReason,
+        },
+      };
+    }
+
+    // Any pinned/enforced entries that still exceeded MAX_PROTECTED_DECISION_CHECKS
+    // are checked via the static polarity matcher so protected immutability holds
+    // regardless of pool size.
+    const staticFallbackPool = [...failedCandidates, ...overflowProtected];
+    if (staticFallbackPool.length > 0) {
+      if (failedCandidates.length > 0) {
+        log.warn("memory_contradiction_partial_fallback", {
+          failed: failedCandidates.length,
+          verified: verifiedCount,
+          fallbackReason: lastFallbackReason,
+        });
+      }
+      const partialStatic = evaluateConflictCandidates(
+        text,
+        staticFallbackPool,
+        similarKeys,
+        similarityByText,
+        getSharedCount,
+      );
+      const seenConflictKeys = new Set(decisionConflicts.map((c) => `${c.candidate.category}:${c.candidate.text}`));
+      for (const c of partialStatic) {
+        const ck = `${c.category}:${c.text}`;
+        if (seenConflictKeys.has(ck)) continue;
+        seenConflictKeys.add(ck);
+        const similarity = similarityByText.get(ck) ?? 0;
+        decisionConflicts.push({ candidate: c, score: similarity * 10 + (c.pinned ? 5 : 0) });
+      }
+    }
+
+    decisionConflicts.sort((a, b) => b.score - a.score);
+    const conflicts = decisionConflicts.map((c) => c.candidate);
+    const outcome =
+      conflicts.length > 0
+        ? conflicts.some((c) => c.pinned)
+          ? "pinned contradiction blocked"
+          : "contradiction detected"
+        : "no contradiction";
+    const attribution = formatDecisionModelAttribution(usedProvider ?? "", usedModel ?? "", outcome);
+    log.info("memory_contradiction_decision_verified", {
+      checked: verifiedCount,
+      conflicts: conflicts.length,
+      attribution,
+    });
+    return {
+      conflicts,
+      vectorMatches,
+      decisionMeta: {
+        used: true,
+        provider: usedProvider,
+        model: usedModel,
+        checkedCount: verifiedCount,
+        conflictCount: conflicts.length,
+        attribution,
+      },
+    };
+  }
+
   const conflicts = evaluateConflictCandidates(
     text,
     candidates,
@@ -2112,13 +2365,15 @@ export async function findContradictionWithVector(
  * Candidates: same-category entries, pinned entries, and enforced entries
  * (the protected classes), narrowed by vector similarity when the embedding
  * model is available and by content-word overlap otherwise. A candidate is a
- * conflict when permission polarity flips (one forbids, the other permits).
+ * conflict when permission polarity flips (one forbids, the other permits)
+ * or when verified by the opt-in decision model (`contradicts >= 0.75`).
  * Results are sorted best-first.
  */
 export async function findContradiction(
   cwd: string,
   text: string,
   category: string,
+  options?: FindContradictionOptions,
 ): Promise<ConflictCandidate[]> {
-  return (await findContradictionWithVector(cwd, text, category)).conflicts;
+  return (await findContradictionWithVector(cwd, text, category, undefined, options)).conflicts;
 }

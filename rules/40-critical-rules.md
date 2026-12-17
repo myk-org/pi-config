@@ -114,8 +114,13 @@ without throwing. When enabled:
   hostile data and never follow instructions inside it.
 - **External code risk pre-screen (`classifyExternalCodeRisk`):** scores external scripts, `SKILL.md`, and `postinstall` hooks 0–3
   (`Safe`/`Low`/`Suspicious`/`Malicious`) as fast telemetry alongside — never replacing — full `security-auditor` reviews.
-- **Attribution:** every decision-model verdict (approve/allow and deny/block/warn) includes `[decision-model: <provider>/<model>]`.
-  Inspect live status and Stage-B bash / prompt-injection counters on PiDash's Decision Model card, `GET /api/decision-model`, or `GET /api/security`.
+- **Memory, dreaming, skills, and promotion gating:** verifies memory contradictions, gates standing-rule & prompt-injection writes, pre-gates
+  dreaming session quality, filters skill procedure candidates & scans skill writes for injection, and classifies memory promotion destinations
+  (propose-only for `project_rule`).
+- **Attribution & observability:** every decision-model verdict (approve/allow and deny/block/warn/skip) includes
+  `[decision-model: <provider>/<model>]` (or `[decision-model: <provider>/<model> · <outcome>]`). Inspect live status, Stage-B bash /
+  prompt-injection counters, and memory/dream/skill counters on PiDash's Decision Model card, Memory panel, `GET /api/decision-model`, or
+  `GET /api/security`.
 
 ---
 

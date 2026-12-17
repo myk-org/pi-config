@@ -169,6 +169,18 @@ export type DecisionSecurityMetric =
   | "injection_detected"
   | "injection_fallback";
 
+export interface DecisionModelMemoryTelemetry {
+  contradictionVerifications: number;
+  contradictionsDetected: number;
+  standingRejections: number;
+  blockedInjectionWrites: number;
+  skippedTrivialDreams: number;
+  filteredNoiseProcedures: number;
+  promotionClassifications: number;
+}
+
+export type DecisionModelMemoryTelemetryKey = keyof DecisionModelMemoryTelemetry;
+
 export interface DecisionModelRuntimeStats {
   calls: number;
   flagged: number;
@@ -192,6 +204,7 @@ export interface DecisionModelRuntimeStats {
   injectionDetections: number;
   /** Indirect prompt-injection scans that fell back to static XML fencing on error/timeout. */
   injectionFallbacks: number;
+  memoryTelemetry?: DecisionModelMemoryTelemetry;
 }
 
 export interface DecisionRequest {
@@ -278,21 +291,31 @@ export interface DecisionCallOptions {
 
 let registeredSettingsReader: DecisionSettingsReader | null = null;
 let registeredUsageRecorder: DecisionUsageRecorder | null = null;
+let registeredPi: PiAppendUsageLike | null = null;
+let registeredModelRegistryGetter: (() => DecisionModelRegistryLike | null | undefined) | null = null;
 
 /**
- * Register orchestrator-layer `getSetting` and `appendSessionUsage` hooks at
- * startup without creating a static `extensions/shared -> extensions/orchestrator`
- * import cycle.
+ * Register orchestrator-layer `getSetting`, `appendSessionUsage`, `pi`, and
+ * live `modelRegistry` hooks at startup without creating a static
+ * `extensions/shared -> extensions/orchestrator` import cycle.
  */
 export function registerDecisionModelRuntime(hooks: {
   getSetting?: DecisionSettingsReader | null;
   appendSessionUsage?: DecisionUsageRecorder | null;
+  pi?: PiAppendUsageLike | null;
+  getModelRegistry?: (() => DecisionModelRegistryLike | null | undefined) | null;
 }): void {
   if ("getSetting" in hooks) {
     registeredSettingsReader = hooks.getSetting ?? null;
   }
   if ("appendSessionUsage" in hooks) {
     registeredUsageRecorder = hooks.appendSessionUsage ?? null;
+  }
+  if ("pi" in hooks) {
+    registeredPi = hooks.pi ?? null;
+  }
+  if ("getModelRegistry" in hooks) {
+    registeredModelRegistryGetter = hooks.getModelRegistry ?? null;
   }
 }
 
@@ -317,8 +340,25 @@ export interface DecisionModelStatsStore {
   }): DecisionModelRuntimeStats;
   recordFlagged(count?: number, nowMs?: number): DecisionModelRuntimeStats;
   recordSecurityMetric(metric: DecisionSecurityMetric, count?: number, nowMs?: number): DecisionModelRuntimeStats;
+  recordMemoryTelemetry(
+    key: DecisionModelMemoryTelemetryKey,
+    count?: number,
+    nowMs?: number,
+  ): DecisionModelRuntimeStats;
   snapshot(): DecisionModelRuntimeStats;
   reset(): void;
+}
+
+export function createEmptyDecisionModelMemoryTelemetry(): DecisionModelMemoryTelemetry {
+  return {
+    contradictionVerifications: 0,
+    contradictionsDetected: 0,
+    standingRejections: 0,
+    blockedInjectionWrites: 0,
+    skippedTrivialDreams: 0,
+    filteredNoiseProcedures: 0,
+    promotionClassifications: 0,
+  };
 }
 
 export function createEmptyDecisionModelStats(): DecisionModelRuntimeStats {
@@ -339,6 +379,7 @@ export function createEmptyDecisionModelStats(): DecisionModelRuntimeStats {
     injectionScans: 0,
     injectionDetections: 0,
     injectionFallbacks: 0,
+    memoryTelemetry: createEmptyDecisionModelMemoryTelemetry(),
   };
 }
 
@@ -356,6 +397,22 @@ function finiteNonNegative(value: unknown): number {
 
 function nonNegativeInt(value: unknown): number {
   return Math.floor(finiteNonNegative(value));
+}
+
+export function sanitizeDecisionModelMemoryTelemetry(raw: unknown): DecisionModelMemoryTelemetry {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    return createEmptyDecisionModelMemoryTelemetry();
+  }
+  const r = raw as Record<string, unknown>;
+  return {
+    contradictionVerifications: nonNegativeInt(r.contradictionVerifications),
+    contradictionsDetected: nonNegativeInt(r.contradictionsDetected),
+    standingRejections: nonNegativeInt(r.standingRejections),
+    blockedInjectionWrites: nonNegativeInt(r.blockedInjectionWrites),
+    skippedTrivialDreams: nonNegativeInt(r.skippedTrivialDreams),
+    filteredNoiseProcedures: nonNegativeInt(r.filteredNoiseProcedures),
+    promotionClassifications: nonNegativeInt(r.promotionClassifications),
+  };
 }
 
 /** Validate and normalize a runtime stats payload (safe across WS/API boundaries). */
@@ -387,6 +444,7 @@ export function sanitizeDecisionModelStats(raw: unknown): DecisionModelRuntimeSt
   const injectionScans = nonNegativeInt(r.injectionScans);
   const injectionDetections = nonNegativeInt(r.injectionDetections);
   const injectionFallbacks = nonNegativeInt(r.injectionFallbacks);
+  const memoryTelemetry = sanitizeDecisionModelMemoryTelemetry(r.memoryTelemetry);
 
   return {
     calls,
@@ -405,6 +463,7 @@ export function sanitizeDecisionModelStats(raw: unknown): DecisionModelRuntimeSt
     injectionScans,
     injectionDetections,
     injectionFallbacks,
+    memoryTelemetry,
   };
 }
 
@@ -413,6 +472,7 @@ export function aggregateDecisionModelStats(
   items: Iterable<Partial<DecisionModelRuntimeStats> | null | undefined>,
 ): DecisionModelRuntimeStats {
   const agg = createEmptyDecisionModelStats();
+  const aggMem = agg.memoryTelemetry!;
   let latestMs = -1;
   for (const item of items) {
     if (!item) continue;
@@ -431,6 +491,16 @@ export function aggregateDecisionModelStats(
     agg.injectionScans += s.injectionScans;
     agg.injectionDetections += s.injectionDetections;
     agg.injectionFallbacks += s.injectionFallbacks;
+    const m = s.memoryTelemetry;
+    if (m) {
+      aggMem.contradictionVerifications += m.contradictionVerifications;
+      aggMem.contradictionsDetected += m.contradictionsDetected;
+      aggMem.standingRejections += m.standingRejections;
+      aggMem.blockedInjectionWrites += m.blockedInjectionWrites;
+      aggMem.skippedTrivialDreams += m.skippedTrivialDreams;
+      aggMem.filteredNoiseProcedures += m.filteredNoiseProcedures;
+      aggMem.promotionClassifications += m.promotionClassifications;
+    }
     const parsedMs = s.lastUpdatedAt ? Date.parse(s.lastUpdatedAt) : Number.NaN;
     if (Number.isFinite(parsedMs) && parsedMs >= latestMs) {
       latestMs = parsedMs;
@@ -449,7 +519,10 @@ export function aggregateDecisionModelStats(
 export function createDecisionModelStatsStore(): DecisionModelStatsStore {
   let state = createEmptyDecisionModelStats();
 
-  const snapshot = (): DecisionModelRuntimeStats => ({ ...state });
+  const snapshot = (): DecisionModelRuntimeStats => ({
+    ...state,
+    memoryTelemetry: { ...(state.memoryTelemetry ?? createEmptyDecisionModelMemoryTelemetry()) },
+  });
 
   return {
     recordSuccess({ latencyMs, inputTokens, totalTokens, costUsd, flagged, nowMs }) {
@@ -518,6 +591,17 @@ export function createDecisionModelStatsStore(): DecisionModelStatsStore {
       }
       return snapshot();
     },
+    recordMemoryTelemetry(key, count = 1, nowMs = Date.now()) {
+      const inc = nonNegativeInt(count);
+      if (!state.memoryTelemetry) {
+        state.memoryTelemetry = createEmptyDecisionModelMemoryTelemetry();
+      }
+      if (inc > 0) {
+        state.memoryTelemetry[key] += inc;
+        state.lastUpdatedAt = new Date(nowMs).toISOString();
+      }
+      return snapshot();
+    },
     snapshot,
     reset() {
       state = createEmptyDecisionModelStats();
@@ -543,7 +627,20 @@ export function recordDecisionModelFlagged(
   count = 1,
 ): DecisionModelRuntimeStats {
   const snap = defaultStatsStore.recordFlagged(count);
-  emitStatsEvent(pi, snap);
+  emitStatsEvent(pi ?? registeredPi, snap);
+  return snap;
+}
+
+/** Increment a memory/dream/skill decision telemetry counter and emit live stats to PiDash. */
+export function recordDecisionModelMemoryTelemetry(
+  key: DecisionModelMemoryTelemetryKey,
+  pi?: PiAppendUsageLike | null,
+  count = 1,
+  statsStore?: DecisionModelStatsStore,
+): DecisionModelRuntimeStats {
+  const targetStore = statsStore ?? defaultStatsStore;
+  const snap = targetStore.recordMemoryTelemetry(key, count);
+  emitStatsEvent(pi ?? registeredPi, snap);
   return snap;
 }
 
@@ -1388,7 +1485,12 @@ export async function classifyDecision(
   const startedAt = now();
   const env = opts.env ?? process.env;
   const cwd = ctx?.cwd ?? process.cwd();
-  const pi = opts.pi ?? ctx?.pi ?? null;
+  const hasExplicitPi = "pi" in opts || (ctx !== null && ctx !== undefined && "pi" in ctx);
+  const pi = hasExplicitPi ? (opts.pi ?? ctx?.pi ?? null) : registeredPi;
+  const hasExplicitRegistry = ctx !== null && ctx !== undefined && "modelRegistry" in ctx;
+  const resolvedRegistry = hasExplicitRegistry
+    ? (ctx?.modelRegistry ?? null)
+    : (registeredModelRegistryGetter?.() ?? null);
   const statsStore = opts.stats ?? defaultStatsStore;
 
   const fail = (
@@ -1476,7 +1578,7 @@ export async function classifyDecision(
         let apiKey: string | undefined;
         try {
           apiKey = await guard.race(
-            resolveGoogleDecisionApiKey(ctx?.modelRegistry, {
+            resolveGoogleDecisionApiKey(resolvedRegistry, {
               env,
               authJsonPath: opts.authJsonPath,
             }),
@@ -1591,7 +1693,7 @@ export async function classifyDecision(
         }
 
         // Parse usage before answers so billed tokens are still recorded even on malformed answers.
-        const usage = parseGoogleUsage(body.usage, ctx?.modelRegistry, provider, googleModelId);
+        const usage = parseGoogleUsage(body.usage, resolvedRegistry, provider, googleModelId);
         let answers: Record<string, DecisionAnswer>;
         try {
           answers = parseGoogleAnswers(body.answers, redactedQuestions);
@@ -1630,7 +1732,7 @@ export async function classifyDecision(
       }
 
       // Non-Google providers: delegate to Pi 1.10 native `ctx.modelRegistry.classify()`.
-      const registry = ctx?.modelRegistry;
+      const registry = resolvedRegistry;
       if (!registry || typeof registry.classify !== "function") {
         return fail(
           "unsupported_registry",
