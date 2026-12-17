@@ -6,6 +6,7 @@
  * - Command-policy evaluation (evaluateBashPolicy, evaluateFileWritePolicy)
  */
 
+import { formatDecisionModelAttribution } from "../shared/decision-model.js";
 import { createLogger } from "../shared/logger.js";
 import { createHash } from "node:crypto";
 import { lstatSync, readdirSync, readFileSync, realpathSync, mkdirSync, statSync } from "node:fs";
@@ -4642,29 +4643,42 @@ function isSpecialistActiveForRouting(
  * - Mode `"all"` enforces for all mapped CLI specialists.
  * - Respects `enforcement_allowed_commands` escape hatch.
  */
-export function checkSpecialistDelegationBlock(
+export type SpecialistDelegationStatus =
+  | { status: "blocked"; reason: string }
+  | { status: "exempted" }
+  | { status: "none" };
+
+/**
+ * Classify a bash command against `enforce_agent_routing` distinguishing:
+ * - `"blocked"`: active specialist invocation not covered by `enforcement_allowed_commands`
+ * - `"exempted"`: specialist invocation(s) explicitly exempted by `enforcement_allowed_commands`
+ * - `"none"`: no static specialist match (or routing disabled / subagent child)
+ */
+export function classifySpecialistDelegation(
   command: string,
   cwd: string,
   options?: { isSubagentChild?: boolean },
-): EnforcementResult {
+): SpecialistDelegationStatus {
   const isSubagentChild = options?.isSubagentChild ?? process.env.PI_SUBAGENT_CHILD === "1";
-  if (isSubagentChild) return undefined;
+  if (isSubagentChild) return { status: "none" };
 
   const mode = String(getSetting(cwd, "enforce_agent_routing") ?? "overrides").trim();
-  if (mode === "off" || (mode !== "overrides" && mode !== "all")) return undefined;
+  if (mode === "off" || (mode !== "overrides" && mode !== "all")) return { status: "none" };
 
   const matches = collectSpecialistMatches(command);
-  if (matches.length === 0) return undefined;
+  if (matches.length === 0) return { status: "none" };
 
   const agentModel = String(getSetting(cwd, "agent_model") ?? "").trim();
   const agentOverrides = (getSetting(cwd, "agent_overrides") ?? {}) as AgentOverrides;
   const allowedEntries = parseEnforcementAllowedEntries(getSetting(cwd, "enforcement_allowed_commands"));
   const fullCommandTrimmed = command.trim();
 
+  let sawActiveMatch = false;
   for (const match of matches) {
     if (!isSpecialistActiveForRouting(match.specialist, mode, agentModel, agentOverrides)) {
       continue;
     }
+    sawActiveMatch = true;
     if (isMatchAllowedByEscapeHatch(match, fullCommandTrimmed, allowedEntries)) {
       enfLog.debug("specialist_delegation_exempted", {
         specialist: match.specialist,
@@ -4678,7 +4692,7 @@ export function checkSpecialistDelegationBlock(
       mode,
     });
     return {
-      block: true,
+      status: "blocked",
       reason:
         `\u26d4 Direct \`${match.matchedCommand}\` is blocked by enforce_agent_routing="${mode}". ` +
         `Delegate to subagent(agent="${match.specialist}", task="...", cwd="${cwd}") instead ` +
@@ -4686,10 +4700,83 @@ export function checkSpecialistDelegationBlock(
     };
   }
 
-  return undefined;
+  return sawActiveMatch ? { status: "exempted" } : { status: "none" };
 }
 
-// ── External Repo Issue-Rules Pre-Flight Gate (#1776) ─────────────────────
+/**
+ * Return `true` when any shell segment in `command` matches an entry in
+ * `enforcement_allowed_commands` using the same segment/token-prefix rules as
+ * `isMatchAllowedByEscapeHatch`.
+ */
+export function isCommandAllowedByAgentRoutingEscapeHatch(command: string, cwd: string): boolean {
+  const allowedEntries = parseEnforcementAllowedEntries(getSetting(cwd, "enforcement_allowed_commands"));
+  if (allowedEntries.length === 0) return false;
+  const fullTrimmed = command.trim();
+  const segments = unquotedSegments(stripUnquotedShellComments(command));
+  for (const entry of allowedEntries) {
+    if (fullTrimmed === entry) return true;
+    const entryTokens = tokenize(entry);
+    if (entryTokens.length === 0) continue;
+    for (const seg of segments) {
+      const segTrimmed = seg.text.trim();
+      if (!segTrimmed) continue;
+      if (segTrimmed === entry) return true;
+      const segTokens = tokenize(segTrimmed);
+      if (segTokens.length === 0) continue;
+      const cmdIdx = skipToCommandWord(segTokens);
+      const effectiveTokens = cmdIdx >= 0 ? segTokens.slice(cmdIdx) : segTokens;
+      if (
+        tokenPrefixMatches(segTokens, entryTokens) ||
+        tokenPrefixMatches(effectiveTokens, entryTokens)
+      ) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+export function checkSpecialistDelegationBlock(
+  command: string,
+  cwd: string,
+  options?: { isSubagentChild?: boolean },
+): EnforcementResult {
+  const classified = classifySpecialistDelegation(command, cwd, options);
+  return classified.status === "blocked" ? { block: true, reason: classified.reason } : undefined;
+}
+
+export interface EnforceAgentRoutingPolicySnapshot {
+  mode: "off" | "overrides" | "all";
+  isSubagentChild: boolean;
+  blockedSpecialists: string[];
+  allowedCommands: string[];
+}
+
+const ROUTABLE_CLI_SPECIALISTS = ["test-runner", "github-expert", "git-expert"] as const;
+
+/**
+ * Resolve the effective `enforce_agent_routing` policy snapshot for Stage-A/Stage-B
+ * classification (active mode, subagent flag, blocked specialists, and allowed escape hatches).
+ */
+export function resolveEnforceAgentRoutingPolicy(
+  cwd: string,
+  options?: { isSubagentChild?: boolean },
+): EnforceAgentRoutingPolicySnapshot {
+  const isSubagentChild = options?.isSubagentChild ?? process.env.PI_SUBAGENT_CHILD === "1";
+  const rawMode = String(getSetting(cwd, "enforce_agent_routing") ?? "overrides").trim();
+  const mode: "off" | "overrides" | "all" =
+    rawMode === "off" || rawMode === "overrides" || rawMode === "all" ? rawMode : "overrides";
+  const allowedEntries = parseEnforcementAllowedEntries(getSetting(cwd, "enforcement_allowed_commands"));
+  if (isSubagentChild || mode === "off") {
+    return { mode, isSubagentChild, blockedSpecialists: [], allowedCommands: allowedEntries };
+  }
+  const agentModel = String(getSetting(cwd, "agent_model") ?? "").trim();
+  const agentOverrides = (getSetting(cwd, "agent_overrides") ?? {}) as AgentOverrides;
+  const blockedSpecialists = ROUTABLE_CLI_SPECIALISTS.filter((specialist) =>
+    isSpecialistActiveForRouting(specialist, mode, agentModel, agentOverrides),
+  );
+  return { mode, isSubagentChild, blockedSpecialists, allowedCommands: allowedEntries };
+}
 
 const EXTERNAL_ISSUE_INSPECTIONS = Symbol.for("pi-config.externalIssueRuleInspections");
 const DEFAULT_GITHUB_HOST = "github.com";
@@ -12333,11 +12420,164 @@ async function checkDangerousCommands(
 }
 
 /**
- * Evaluate a bash command against the complete enforcement policy pipeline.
- * Single deep entry point called by the thin `enforcement.ts` hook adapter and
- * directly by in-process policy tests.
+ * Stage-A deterministic continuation state passed to Stage B (either the bundled
+ * decision-model call or the static Stage-B evaluator).
  */
-export async function evaluateBashPolicy(input: BashPolicyInput): Promise<BashPolicyDecision> {
+export interface BashStageAContinue {
+  action: "continue";
+  command: string;
+  modified: boolean;
+  stripTimeout: boolean;
+  inspectedIssueRuleRepos: string[];
+  isSubagentChild: boolean;
+  agentName: string | undefined;
+  sessionId: string | null;
+  podmanSandbox: { containerName: string; comsDir?: string } | null;
+}
+
+export type BashStageAResult = { action: "block"; reason: string } | BashStageAContinue;
+
+/**
+ * Stage-B handler invoked when the bundled decision model flags `dangerous_command`.
+ * Preserves Stage-A exemptions (Podman sandbox workspace-safe rules, `.pi/tmp` scratch,
+ * session approvals, and persistent `dangerous_command_allowlist`), and runs the
+ * interactive confirmation flow (or headless fail-closed block) with decision-model attribution.
+ */
+export async function handleDecisionFlaggedDangerousBash(opts: {
+  command: string;
+  rawCommand?: string;
+  cwd: string;
+  sessionId: string | null;
+  ui?: BashPolicyUi | null;
+  podmanSandbox?: { containerName: string; comsDir?: string } | null;
+  provider: string;
+  model: string;
+  probability: number;
+}): Promise<EnforcementResult> {
+  // First check whether the static dangerous-command checker matches concrete statements.
+  // If so, reuse the full statement-level allowlist / Podman sandbox / `.pi/tmp` / interactive flow
+  // and annotate any block reason with decision-model attribution.
+  const statements = splitBashStatements(opts.command);
+  const staticMatched = statements.some(
+    (stmt) => !isReadOnlyStatement(stmt) && !isNoexecSyntaxCheck(stmt) && DANGEROUS.some((p) => p.test(stmt)),
+  );
+  const denyAttr = formatDecisionModelAttribution(opts.provider, opts.model, "denied:dangerous_command");
+  const askAttr = formatDecisionModelAttribution(opts.provider, opts.model, "ask:dangerous_command");
+
+  if (staticMatched) {
+    const wrappedUi: BashPolicyUi | null | undefined = opts.ui
+      ? {
+          select: (title, options) => opts.ui!.select(`${title}\n${askAttr}`, options),
+          notify: (msg, level) => opts.ui!.notify(msg, level),
+        }
+      : opts.ui;
+    const staticRes = await checkDangerousCommands(
+      opts.command,
+      opts.cwd,
+      opts.sessionId,
+      wrappedUi,
+      opts.podmanSandbox,
+    );
+    if (staticRes && "block" in staticRes) {
+      return { block: true, reason: `${staticRes.reason} ${denyAttr}` };
+    }
+    return undefined;
+  }
+
+  // Obfuscated/semantic destructive command not matched by static regexes:
+  // still honor explicit exact-command session approval or dangerous_command_allowlist
+  // (checking both Stage-A rewritten command and raw pre-rewrite command)!
+  const candidates = [normalizeDangerousStatement(opts.command)];
+  if (opts.rawCommand && opts.rawCommand !== opts.command) {
+    const rawNorm = normalizeDangerousStatement(opts.rawCommand);
+    if (!candidates.includes(rawNorm)) candidates.push(rawNorm);
+  }
+  const normalized = candidates[0]!;
+  for (const cand of candidates) {
+    if (hasDangerousSessionApproval(opts.sessionId, cand)) {
+      enfLog.info("dangerous_command_decision_allowed_session", {
+        provider: opts.provider,
+        model: opts.model,
+        hashPrefix: dangerousCommandHash(cand).slice(0, 12),
+      });
+      return undefined;
+    }
+  }
+  const allowlists = loadDangerousAllowlists(opts.cwd);
+  for (const cand of candidates) {
+    const allowMatch = matchDangerousAllowlist(allowlists, cand);
+    if (allowMatch) {
+      enfLog.warn("dangerous_command_decision_allowlisted", {
+        provider: opts.provider,
+        model: opts.model,
+        source: allowMatch.source,
+      });
+      return undefined;
+    }
+  }
+
+  const confidenceStr = opts.probability.toFixed(2);
+  if (!opts.ui) {
+    return {
+      block: true,
+      reason:
+        `Dangerous command blocked (no UI for confirmation, confidence=${confidenceStr}). ` +
+        `Do NOT retry with an equivalent command. Stop and report this block to the user. ${denyAttr}`,
+    };
+  }
+
+  const projectTrustable = projectSettingsTrust(opts.cwd) === "untracked";
+  const commandBlock = fenceShellBlock(opts.command);
+  const options = [
+    "Yes — run once",
+    ...(opts.sessionId ? ["Allow for this session"] : []),
+    ...(projectTrustable ? ["Always allow (this project)"] : []),
+    "Always allow (everywhere)",
+    "No",
+  ];
+  const promptTitle =
+    `⚠️ Potentially dangerous bash command flagged (confidence=${confidenceStr}) ${askAttr}\n\n` +
+    `${commandBlock}\n\nAllow?`;
+  const ok = await opts.ui.select(promptTitle, options);
+  if (ok === "No" || ok === undefined) {
+    return {
+      block: true,
+      reason:
+        `Blocked by user. Do NOT retry with an equivalent command. Stop and report this block to the user. ${denyAttr}`,
+    };
+  }
+  const approveAttr = formatDecisionModelAttribution(opts.provider, opts.model, "approved:dangerous_command");
+  if (ok === "Allow for this session" && opts.sessionId) {
+    grantDangerousSessionApproval(opts.sessionId, normalized);
+    await opts.ui.notify(`Allowed dangerous command for this session ${approveAttr}`, "info");
+    return undefined;
+  }
+  if (ok === "Always allow (this project)" || ok === "Always allow (everywhere)") {
+    const scope = ok === "Always allow (everywhere)" ? "global" : "project";
+    const result = addDangerousAllowlistEntry(opts.cwd, normalized, scope);
+    if (!result.ok) {
+      await opts.ui.notify(approvalFailureMessage(result.reason), "warning");
+    } else {
+      await opts.ui.notify(`Saved dangerous command allowlist (${result.scope}) ${approveAttr}`, "info");
+    }
+    return undefined;
+  }
+  await opts.ui.notify(`Allowed dangerous command once ${approveAttr}`, "info");
+  return undefined;
+}
+
+/**
+ * Stage A — Always-static deterministic bash mechanics (0 ms, runs regardless of
+ * `decision_model_enabled`):
+ * - Command rewrites: DCO `--signoff`, `Assisted-by:` trailer & `comment_signature`,
+ *   `myk-pi-tools reviews poll` timeout stripping, Python `pip` autofix.
+ * - State / crypto / OS / exact zero-FP hard guards: review/enforcement storage
+ *   (`.pi/data/state.db`, `.approval-hmac-key`, `pi-config-settings`, git identity),
+ *   `--no-verify` & `core.hooksPath=/dev/null`, exact protected branch & unmerged
+ *   conflict state, `inContainer` docker/podman, sleep loops, remote exec, memory
+ *   write guard, external issue rules pre-flight gate, and temp file enforcement.
+ */
+export async function evaluateBashStageA(input: BashPolicyInput): Promise<BashStageAResult> {
   const command = input.command;
   const cmdLower = command.trim().toLowerCase();
   const cmdRef: MutableCommand = { current: command, modified: false };
@@ -14498,12 +14738,6 @@ export async function evaluateBashPolicy(input: BashPolicyInput): Promise<BashPo
     };
   }
 
-  // Specialist agent routing delegation gate (issue #1648, top-level orchestrator only).
-  const delegationCheck = checkSpecialistDelegationBlock(command, input.cwd, { isSubagentChild });
-  if (delegationCheck && "block" in delegationCheck) {
-    return { action: "block", reason: delegationCheck.reason };
-  }
-
   // External-repo issue-rules pre-flight gate (issue #1776): blocks external
   // `gh issue create -R <owner>/<repo>` until target repo's templates/rules are inspected in-session.
   const externalIssueCheck = checkExternalIssueRulesGate(command, input.cwd, { sessionId });
@@ -14511,8 +14745,12 @@ export async function evaluateBashPolicy(input: BashPolicyInput): Promise<BashPo
     return { action: "block", reason: externalIssueCheck.reason };
   }
 
-  // Enforce git commit/push only via git-expert agent.
+  // Enforce git commit/push only via git-expert agent (when specialist routing did not already handle it).
   if (agentName !== "git-expert" && isRealGitCommitOrPush(command)) {
+    const routingCheck = checkSpecialistDelegationBlock(command, input.cwd, { isSubagentChild });
+    if (routingCheck && "block" in routingCheck) {
+      return { action: "block", reason: routingCheck.reason };
+    }
     return {
       action: "block",
       reason: "⛔ git commit/push blocked. Use git-expert agent for commit and push operations.",
@@ -14610,23 +14848,68 @@ export async function evaluateBashPolicy(input: BashPolicyInput): Promise<BashPo
     input.inContainer,
     input.comsContainerName !== undefined ? input.comsContainerName : process.env.PI_COMS_CONTAINER_NAME,
   );
-  const dangerCheck = await checkDangerousCommands(
-    command,
-    input.cwd,
+  const inspectedIssueRuleRepos = extractInspectedIssueRuleRepos(command);
+
+  return {
+    action: "continue",
+    command: cmdRef.current,
+    modified: cmdRef.modified,
+    stripTimeout,
+    inspectedIssueRuleRepos,
+    isSubagentChild,
+    agentName,
     sessionId,
+    podmanSandbox: podmanContainerName ? { containerName: podmanContainerName, comsDir: input.comsDir } : null,
+  };
+}
+
+/**
+ * Stage B (static) — Semantic-fallback static bash checks (`enforce_agent_routing`
+ * delegation gate and static `DANGEROUS_RULES` confirmation flow).
+ * Runs directly when `decision_model_enabled` is false or as automatic fallback when
+ * the Stage-B decision model fails or times out.
+ */
+export async function evaluateBashStageBStatic(
+  input: BashPolicyInput,
+  stageA: BashStageAContinue,
+): Promise<BashPolicyDecision> {
+  const delegationCheck = checkSpecialistDelegationBlock(input.command, input.cwd, {
+    isSubagentChild: stageA.isSubagentChild,
+  });
+  if (delegationCheck && "block" in delegationCheck) {
+    return { action: "block", reason: delegationCheck.reason };
+  }
+
+  const dangerCheck = await checkDangerousCommands(
+    input.command,
+    input.cwd,
+    stageA.sessionId,
     input.ui,
-    podmanContainerName ? { containerName: podmanContainerName, comsDir: input.comsDir } : null,
+    stageA.podmanSandbox,
   );
   if (dangerCheck && "block" in dangerCheck) {
     return { action: "block", reason: dangerCheck.reason };
   }
 
-  const inspectedIssueRuleRepos = extractInspectedIssueRuleRepos(command);
-
   return {
     action: "allow",
-    ...(cmdRef.modified ? { modifiedCommand: cmdRef.current } : {}),
-    ...(stripTimeout ? { stripTimeout: true } : {}),
-    ...(inspectedIssueRuleRepos.length > 0 ? { inspectedIssueRuleRepos } : {}),
+    ...(stageA.modified ? { modifiedCommand: stageA.command } : {}),
+    ...(stageA.stripTimeout ? { stripTimeout: true } : {}),
+    ...(stageA.inspectedIssueRuleRepos.length > 0
+      ? { inspectedIssueRuleRepos: stageA.inspectedIssueRuleRepos }
+      : {}),
   };
+}
+
+/**
+ * Evaluate a bash command against the complete static enforcement policy pipeline
+ * (Stage A deterministic mechanics followed by Stage B static checks).
+ * Kept as a stable entry point for callers and policy tests; `enforcement.ts` uses
+ * `evaluateBashTwoStage` (in `bash-decision-stage.ts`) so Stage B routes through the
+ * bundled decision model when `decision_model_enabled: true`.
+ */
+export async function evaluateBashPolicy(input: BashPolicyInput): Promise<BashPolicyDecision> {
+  const stageA = await evaluateBashStageA(input);
+  if (stageA.action === "block") return stageA;
+  return evaluateBashStageBStatic(input, stageA);
 }

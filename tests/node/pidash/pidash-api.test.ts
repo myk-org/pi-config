@@ -1672,6 +1672,12 @@ describe("pidash loopback /api/* surface", () => {
                 lastAttribution: "[decision-model: google/gemini-decision-2 · suggest:ts-expert]",
                 lastRoutedAt: "2026-12-17T10:04:00.000Z",
               },
+              bashCalls: 3,
+              bashBlocks: 1,
+              bashFallbacks: 1,
+              injectionScans: 2,
+              injectionDetections: 1,
+              injectionFallbacks: 0,
               memoryTelemetry: {
                 contradictionVerifications: 4,
                 contradictionsDetected: 1,
@@ -1728,6 +1734,12 @@ describe("pidash loopback /api/* surface", () => {
                 lastAttribution: "[decision-model: google/gemini-decision-2 · route:python-expert]",
                 lastRoutedAt: "2026-12-17T10:06:00.000Z",
               },
+              bashCalls: 2,
+              bashBlocks: 1,
+              bashFallbacks: 0,
+              injectionScans: 1,
+              injectionDetections: 0,
+              injectionFallbacks: 1,
               memoryTelemetry: {
                 contradictionVerifications: 2,
                 contradictionsDetected: 1,
@@ -1786,6 +1798,12 @@ describe("pidash loopback /api/* surface", () => {
     assert.equal(dm.agentRouter.fallbacks, 1);
     assert.equal(dm.agentRouter.lastSuggestedAgent, "python-expert");
     assert.equal(dm.agentRouter.lastConfidence, 0.92);
+    assert.equal(dm.stats.bashCalls, 5);
+    assert.equal(dm.stats.bashBlocks, 2);
+    assert.equal(dm.stats.bashFallbacks, 1);
+    assert.equal(dm.stats.injectionScans, 3);
+    assert.equal(dm.stats.injectionDetections, 1);
+    assert.equal(dm.stats.injectionFallbacks, 1);
     assert.equal(dm.memoryTelemetry.contradictionVerifications, 6);
     assert.equal(dm.memoryTelemetry.contradictionsDetected, 2);
     assert.equal(dm.memoryTelemetry.blockedInjectionWrites, 2);
@@ -1828,6 +1846,12 @@ describe("pidash loopback /api/* surface", () => {
     assert.equal(otherDm.stats.calls, 0);
     assert.equal(otherDm.stats.totalInputTokens, 0);
     assert.equal(otherDm.stats.costUsd, 0);
+    assert.equal(otherDm.stats.bashCalls, 0);
+    assert.equal(otherDm.stats.bashBlocks, 0);
+    assert.equal(otherDm.stats.bashFallbacks, 0);
+    assert.equal(otherDm.stats.injectionScans, 0);
+    assert.equal(otherDm.stats.injectionDetections, 0);
+    assert.equal(otherDm.stats.injectionFallbacks, 0);
     assert.equal(otherDm.stats.lastError, null);
     assert.equal(otherDm.advisorPreGate.skippedClean, 0);
     assert.equal(otherDm.agentRouter.classifications, 0);
@@ -1851,6 +1875,12 @@ describe("pidash loopback /api/* surface", () => {
     assert.equal(sec.advisor.preGate.skippedClean, 6);
     assert.equal(sec.decision_model.advisorPreGate.estimatedTokensSaved, 2750);
     assert.equal(sec.decision_model.agentRouter.classifications, 5);
+    assert.equal(sec.decision_model.bashCalls, 5);
+    assert.equal(sec.decision_model.bashBlocks, 2);
+    assert.equal(sec.decision_model.bashFallbacks, 1);
+    assert.equal(sec.decision_model.injectionScans, 3);
+    assert.equal(sec.decision_model.injectionDetections, 1);
+    assert.equal(sec.decision_model.injectionFallbacks, 1);
   });
 
   it("includes decisionModel summary and all four Decision Model keys on /api/settings (#1857)", async () => {
@@ -1876,6 +1906,7 @@ describe("pidash loopback /api/* surface", () => {
       const entry = setData.settings.find((s: any) => s.key === key);
       assert.ok(entry, `expected ${key} in /api/settings`);
       assert.equal(entry.category, "Decision Model");
+      assert.equal("terminal_only" in entry, false);
     }
   });
 

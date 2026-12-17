@@ -1646,6 +1646,12 @@ describe("DecisionModelSection (#1857, #1858)", () => {
           lastAttribution: null,
           lastRoutedAt: null,
         },
+        bashCalls: 6,
+        bashBlocks: 1,
+        bashFallbacks: 1,
+        injectionScans: 4,
+        injectionDetections: 1,
+        injectionFallbacks: 0,
       },
     };
     const formatted = formatDecisionModelCopyText(sample);
@@ -1697,6 +1703,12 @@ describe("DecisionModelSection (#1857, #1858)", () => {
               lastAttribution: "[decision-model: google/gemini-decision-2 · suggest:ts-expert]",
               lastRoutedAt: "2026-12-17T12:15:00.000Z",
             },
+            bashCalls: 7,
+            bashBlocks: 2,
+            bashFallbacks: 1,
+            injectionScans: 5,
+            injectionDetections: 1,
+            injectionFallbacks: 0,
             memoryTelemetry: {
               contradictionVerifications: 7,
               contradictionsDetected: 2,
@@ -1727,7 +1739,7 @@ describe("DecisionModelSection (#1857, #1858)", () => {
         undefined,
       );
 
-      // Expand and verify full counters, provider/model, latency, cost, and lastError
+      // Expand and verify full counters, provider/model, latency, cost, security Stage-B/injection counters, and lastError
       await act(async () => {
         toggle?.dispatchEvent(new MouseEvent("click", { bubbles: true }));
       });
@@ -1743,6 +1755,12 @@ describe("DecisionModelSection (#1857, #1858)", () => {
       assert.match(text, /Avg Latency:\s*192\.5ms/);
       assert.match(text, /Input Tokens:\s*6400/);
       assert.match(text, /\$0\.000640/);
+      assert.match(text, /Bash Stage B:\s*7/);
+      assert.match(text, /Bash Blocked:\s*2/);
+      assert.match(text, /Bash Fallbacks:\s*1/);
+      assert.match(text, /Injection Scans:\s*5/);
+      assert.match(text, /Injections Detected:\s*1/);
+      assert.match(text, /Injection Fallbacks:\s*0/);
       assert.match(text, /HTTP 503: upstream timeout/);
       assert.match(text, /Contradictions Checked:\s*7\s*\(2 found\)/);
       assert.match(text, /Blocked Injections:\s*1/);

@@ -2522,6 +2522,12 @@ export function collectSecurity(deps: PidashApiDeps, cwd: string, opts: { remote
       lastError: decisionModel.stats.lastError,
       advisorPreGate: decisionModel.advisorPreGate,
       agentRouter: decisionModel.agentRouter,
+      bashCalls: decisionModel.stats.bashCalls,
+      bashBlocks: decisionModel.stats.bashBlocks,
+      bashFallbacks: decisionModel.stats.bashFallbacks,
+      injectionScans: decisionModel.stats.injectionScans,
+      injectionDetections: decisionModel.stats.injectionDetections,
+      injectionFallbacks: decisionModel.stats.injectionFallbacks,
     },
   };
 }
