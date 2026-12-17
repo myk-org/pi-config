@@ -1058,17 +1058,42 @@ export function registerSubagentTool(
         `Subagent model override for "${conflict.agentName}"\n` +
         `Configured override (agent_overrides): ${conflict.configuredLabel}\n` +
         `Requested explicit model: ${conflict.requestedLabel}`;
-      const choice = await bridgedUi.select(
-        ctx,
-        title,
-        [
-          MODEL_OVERRIDE_ALLOW_ONCE,
-          MODEL_OVERRIDE_ALLOW_SESSION,
-          MODEL_OVERRIDE_USE_CONFIGURED,
-          MODEL_OVERRIDE_DENY,
-        ],
-        { blockedKind: "permission" },
-      );
+      const options = sessionId
+        ? [
+            MODEL_OVERRIDE_ALLOW_ONCE,
+            MODEL_OVERRIDE_ALLOW_SESSION,
+            MODEL_OVERRIDE_USE_CONFIGURED,
+            MODEL_OVERRIDE_DENY,
+          ]
+        : [
+            MODEL_OVERRIDE_ALLOW_ONCE,
+            MODEL_OVERRIDE_USE_CONFIGURED,
+            MODEL_OVERRIDE_DENY,
+          ];
+      const choice = await bridgedUi.select(ctx, title, options, { blockedKind: "permission" });
+
+      if (signal?.aborted) {
+        log.info("subagent_model_override_aborted", {
+          mode,
+          agent: conflict.agentName,
+          configured: conflict.configuredLabel,
+          requested: conflict.requestedLabel,
+          phase: "after_prompt",
+        });
+        return {
+          ok: false,
+          response: {
+            content: [
+              {
+                type: "text",
+                text: "Canceled: subagent call was aborted while awaiting model-override approval.",
+              },
+            ],
+            details: mkd(mode)([]),
+            isError: true,
+          },
+        };
+      }
 
       if (choice === MODEL_OVERRIDE_ALLOW_ONCE) {
         log.info("subagent_model_override_allowed_once", {
@@ -1087,13 +1112,26 @@ export function registerSubagentTool(
           conflict.requestedProvider,
           conflict.requestedModel,
         );
-        log.info("subagent_model_override_allowed_session", {
-          mode,
-          agent: conflict.agentName,
-          configured: conflict.configuredLabel,
-          requested: conflict.requestedLabel,
-          persisted,
-        });
+        if (!persisted) {
+          log.warn("subagent_model_override_session_grant_not_persisted", {
+            mode,
+            agent: conflict.agentName,
+            configured: conflict.configuredLabel,
+            requested: conflict.requestedLabel,
+            reason: "missing_session_id",
+          });
+          ctx?.ui?.notify?.(
+            `Session grant for "${conflict.agentName}" (${conflict.requestedLabel}) could not be persisted (no active session ID) — applying to this call only.`,
+            "warning",
+          );
+        } else {
+          log.info("subagent_model_override_allowed_session", {
+            mode,
+            agent: conflict.agentName,
+            configured: conflict.configuredLabel,
+            requested: conflict.requestedLabel,
+          });
+        }
         continue;
       }
 
@@ -2562,7 +2600,7 @@ export function registerSubagentTool(
             agentName: s.agent,
             agent: (chainStepDiscoveries?.[i]?.agents ?? agents).find((a) => a.name === s.agent),
             stepCwd: s.cwd || fallbackCwd,
-            stepExplicit: mergeModelOverride((s as any).model, explicitOverride),
+            stepExplicit: explicitOverride,
           }))
         : hasTasks
           ? params.tasks!.map((t) => ({
