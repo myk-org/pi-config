@@ -1654,6 +1654,12 @@ describe("pidash loopback /api/* surface", () => {
               costUsd: 0.00042,
               lastError: "HTTP 503: temporary outage",
               lastUpdatedAt: "2026-12-17T10:05:00.000Z",
+              bashCalls: 3,
+              bashBlocks: 1,
+              bashFallbacks: 1,
+              injectionScans: 2,
+              injectionDetections: 1,
+              injectionFallbacks: 0,
               memoryTelemetry: {
                 contradictionVerifications: 4,
                 contradictionsDetected: 1,
@@ -1692,6 +1698,12 @@ describe("pidash loopback /api/* surface", () => {
               costUsd: 0.00018,
               lastError: null,
               lastUpdatedAt: "2026-12-17T10:06:00.000Z",
+              bashCalls: 2,
+              bashBlocks: 1,
+              bashFallbacks: 0,
+              injectionScans: 1,
+              injectionDetections: 0,
+              injectionFallbacks: 1,
               memoryTelemetry: {
                 contradictionVerifications: 2,
                 contradictionsDetected: 1,
@@ -1739,6 +1751,12 @@ describe("pidash loopback /api/* surface", () => {
     assert.equal(dm.stats.totalInputTokens, 6000);
     assert.equal(dm.stats.costUsd, 0.0006);
     assert.equal(dm.stats.lastError, "HTTP 503: temporary outage");
+    assert.equal(dm.stats.bashCalls, 5);
+    assert.equal(dm.stats.bashBlocks, 2);
+    assert.equal(dm.stats.bashFallbacks, 1);
+    assert.equal(dm.stats.injectionScans, 3);
+    assert.equal(dm.stats.injectionDetections, 1);
+    assert.equal(dm.stats.injectionFallbacks, 1);
     assert.equal(dm.memoryTelemetry.contradictionVerifications, 6);
     assert.equal(dm.memoryTelemetry.contradictionsDetected, 2);
     assert.equal(dm.memoryTelemetry.blockedInjectionWrites, 2);
@@ -1778,6 +1796,13 @@ describe("pidash loopback /api/* surface", () => {
     assert.equal(otherDmRes.response.json().stats.calls, 0);
     assert.equal(otherDmRes.response.json().stats.totalInputTokens, 0);
     assert.equal(otherDmRes.response.json().stats.costUsd, 0);
+    assert.equal(otherDmRes.response.json().stats.bashCalls, 0);
+    assert.equal(otherDmRes.response.json().stats.bashBlocks, 0);
+    assert.equal(otherDmRes.response.json().stats.bashFallbacks, 0);
+    assert.equal(otherDmRes.response.json().stats.injectionScans, 0);
+    assert.equal(otherDmRes.response.json().stats.injectionDetections, 0);
+    assert.equal(otherDmRes.response.json().stats.injectionFallbacks, 0);
+    assert.equal(otherDmRes.response.json().stats.lastError, null);
     assert.equal(otherDmRes.response.json().memoryTelemetry.skippedTrivialDreams, 0);
   });
 
@@ -1795,6 +1820,12 @@ describe("pidash loopback /api/* surface", () => {
     assert.equal(sec.decision_model.calls, 8);
     assert.equal(sec.decision_model.flagged, 3);
     assert.equal(sec.decision_model.fallbacks, 1);
+    assert.equal(sec.decision_model.bashCalls, 5);
+    assert.equal(sec.decision_model.bashBlocks, 2);
+    assert.equal(sec.decision_model.bashFallbacks, 1);
+    assert.equal(sec.decision_model.injectionScans, 3);
+    assert.equal(sec.decision_model.injectionDetections, 1);
+    assert.equal(sec.decision_model.injectionFallbacks, 1);
   });
 
   it("includes decisionModel summary and all four Decision Model keys on /api/settings (#1857)", async () => {
@@ -1820,6 +1851,7 @@ describe("pidash loopback /api/* surface", () => {
       const entry = setData.settings.find((s: any) => s.key === key);
       assert.ok(entry, `expected ${key} in /api/settings`);
       assert.equal(entry.category, "Decision Model");
+      assert.equal("terminal_only" in entry, false);
     }
   });
 

@@ -31,6 +31,7 @@ import { existsSync, lstatSync, mkdirSync, readFileSync, readlinkSync, realpathS
 import { homedir } from "node:os";
 import { basename, dirname, join, parse, resolve, sep } from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import { formatDecisionModelAttribution } from "../shared/decision-model.js";
 import { acquireTokenFileLock } from "../shared/file-lock.js";
 import { createLogger, type Logger } from "../shared/logger.js";
 import {
@@ -1652,16 +1653,26 @@ function resolveGrantDirectory(match: RestrictedFolderMatch, targetIsDir: boolea
 }
 
 /**
- * Evaluate a tool call against `restricted_folders` and cached grants, prompting
- * interactively via `ui` when needed and failing closed in headless contexts.
+ * Stage-A deterministic restricted-folder prelude (always static, 0 ms):
+ * loads effective restricted folders and hard-blocks any direct `.approval-hmac-key` access.
  */
-export async function evaluateRestrictedFolderAccess(
-  params: EvaluateRestrictedFolderInput,
-): Promise<RestrictedFolderDecision> {
+export function checkRestrictedFolderStageA(params: {
+  toolName: string;
+  input: Record<string, unknown>;
+  cwd: string;
+  homeDir?: string;
+  restrictedFolders?: readonly string[];
+  env?: NodeJS.ProcessEnv;
+  log?: Logger;
+}): {
+  block?: { block: true; reason: string };
+  folders: readonly string[];
+  targets: ExtractedTarget[];
+  unresolved: UnresolvedBashTarget[];
+} {
   const log = params.log ?? defaultLog;
   const home = params.homeDir ?? homedir();
   const folders = params.restrictedFolders ?? loadRestrictedFolders(params.cwd);
-
   const { targets, unresolved } = extractToolTargets(
     params.toolName,
     params.input,
@@ -1676,14 +1687,42 @@ export async function evaluateRestrictedFolderAccess(
     if (isProtectedApprovalKeyPath(t.path, params.cwd, home)) {
       log.warn("approval_hmac_key_access_blocked", { toolName: params.toolName });
       return {
-        block: true,
-        reason:
-          "⛔ Direct access to .approval-hmac-key is blocked. Approval integrity keys are managed exclusively by the enforcement system.",
+        block: {
+          block: true,
+          reason:
+            "⛔ Direct access to .approval-hmac-key is blocked. Approval integrity keys are managed exclusively by the enforcement system.",
+        },
+        folders,
+        targets,
+        unresolved,
       };
     }
   }
 
+  return { folders, targets, unresolved };
+}
+
+/**
+ * Static restricted-folder evaluator (Stage A for direct file tools; Stage B static
+ * fallback for `bash`). Checks HMAC-SHA256 SQLite & session grants first, then prompts
+ * interactively via `ui` or fails closed in headless contexts.
+ */
+export async function evaluateRestrictedFolderStatic(
+  params: EvaluateRestrictedFolderInput,
+  attribution?: { provider: string; model: string },
+  options?: { ignoreUnresolvedDynamic?: boolean },
+): Promise<RestrictedFolderDecision> {
+  const log = params.log ?? defaultLog;
+  const home = params.homeDir ?? homedir();
+  const stageA = checkRestrictedFolderStageA(params);
+  if (stageA.block) return stageA.block;
+
+  const { folders, targets } = stageA;
+  const unresolved = options?.ignoreUnresolvedDynamic ? [] : stageA.unresolved;
   if (folders.length === 0) return undefined;
+
+  const tag = (outcome: string): string =>
+    attribution ? ` ${formatDecisionModelAttribution(attribution.provider, attribution.model, outcome)}` : "";
 
   // 1. Handle unresolved dynamic bash cd/pushd or restricted-prefix path expansions first.
   //    These can NEVER be satisfied by a cached grant — fail closed when headless or prompt Approve Once / Deny.
@@ -1697,12 +1736,12 @@ export async function evaluateRestrictedFolderAccess(
       });
       return {
         block: true,
-        reason: `⛔ Unresolved bash path (${first.raw}) blocked while restricted_folders are configured: ${first.reason}. Explicit interactive approval is required (denied in headless/non-TUI mode).`,
+        reason: `⛔ Unresolved bash path (${first.raw}) blocked while restricted_folders are configured: ${first.reason}. Explicit interactive approval is required (denied in headless/non-TUI mode).${tag("denied:restricted_folder")}`,
       };
     }
 
     const title = [
-      `🔒 Unresolved bash target with restricted_folders active (${params.toolName})`,
+      `🔒 Unresolved bash target with restricted_folders active (${params.toolName})${tag("ask:restricted_folder")}`,
       `Target: ${first.raw}`,
       `Reason: ${first.reason}`,
     ].join("\n");
@@ -1718,7 +1757,7 @@ export async function evaluateRestrictedFolderAccess(
     if (choice !== CHOICE_APPROVE_ONCE) {
       return {
         block: true,
-        reason: `⛔ Unresolved bash target (${first.raw}) denied by user while restricted_folders are configured.`,
+        reason: `⛔ Unresolved bash target (${first.raw}) denied by user while restricted_folders are configured.${tag("denied:restricted_folder")}`,
       };
     }
   }
@@ -1776,8 +1815,8 @@ export async function evaluateRestrictedFolderAccess(
       return {
         block: true,
         reason: match.isRecursiveSearch
-          ? `⛔ Recursive ${params.toolName} search (${match.canonicalTarget}) reaches restricted folder (${match.restrictedRoot}): explicit interactive approval is required (denied in headless/non-TUI mode).`
-          : `⛔ Access to restricted folder (${match.restrictedRoot}) blocked for ${params.toolName} (${match.canonicalTarget}): explicit interactive approval is required (denied in headless/non-TUI mode).`,
+          ? `⛔ Recursive ${params.toolName} search (${match.canonicalTarget}) reaches restricted folder (${match.restrictedRoot}): explicit interactive approval is required (denied in headless/non-TUI mode).${tag("denied:restricted_folder")}`
+          : `⛔ Access to restricted folder (${match.restrictedRoot}) blocked for ${params.toolName} (${match.canonicalTarget}): explicit interactive approval is required (denied in headless/non-TUI mode).${tag("denied:restricted_folder")}`,
       };
     }
 
@@ -1791,7 +1830,7 @@ export async function evaluateRestrictedFolderAccess(
       // Recursive search requires explicit one-time approval — one-level directory grants do not cover it.
       options = [CHOICE_DENY, CHOICE_APPROVE_ONCE];
       title = [
-        `🔒 Restricted folder recursive search (${params.toolName}) — searches all subdirectories`,
+        `🔒 Restricted folder recursive search (${params.toolName}) — searches all subdirectories${tag("ask:restricted_folder")}`,
         `Search root: ${match.canonicalTarget}`,
         `Restricted folder affected: ${match.restrictedRoot}`,
       ].join("\n");
@@ -1803,7 +1842,7 @@ export async function evaluateRestrictedFolderAccess(
         CHOICE_APPROVE_DIR_PERSISTENT,
       ];
       title = [
-        `🔒 Restricted folder access (${params.toolName})`,
+        `🔒 Restricted folder access (${params.toolName})${tag("ask:restricted_folder")}`,
         `Target: ${match.canonicalTarget}`,
         `Restricted folder: ${match.restrictedRoot}`,
         `Directory grant scope (if selected): ${grantDir} (direct children only)`,
@@ -1818,7 +1857,7 @@ export async function evaluateRestrictedFolderAccess(
         CHOICE_APPROVE_DIR_PERSISTENT,
       ];
       title = [
-        `🔒 Restricted folder access (${params.toolName})`,
+        `🔒 Restricted folder access (${params.toolName})${tag("ask:restricted_folder")}`,
         `Target: ${match.canonicalTarget}`,
         `Restricted folder: ${match.restrictedRoot}`,
         `Directory grant scope (if selected): ${grantDir} (direct children only)`,
@@ -1841,7 +1880,7 @@ export async function evaluateRestrictedFolderAccess(
       });
       return {
         block: true,
-        reason: `⛔ Access to restricted folder (${match.restrictedRoot}) denied by user for ${params.toolName} (${match.canonicalTarget}).`,
+        reason: `⛔ Access to restricted folder (${match.restrictedRoot}) denied by user for ${params.toolName} (${match.canonicalTarget}).${tag("denied:restricted_folder")}`,
       };
     }
 
@@ -1930,10 +1969,172 @@ export async function evaluateRestrictedFolderAccess(
         log.warn("restricted_folder_unknown_choice", { choice });
         return {
           block: true,
-          reason: `⛔ Access to restricted folder (${match.restrictedRoot}) denied for ${params.toolName} (${match.canonicalTarget}).`,
+          reason: `⛔ Access to restricted folder (${match.restrictedRoot}) denied for ${params.toolName} (${match.canonicalTarget}).${tag("denied:restricted_folder")}`,
         };
     }
   }
 
   return undefined;
+}
+
+/**
+ * Concrete static restricted-folder floor for `bash` calls after a Stage-B decision
+ * model approves (`settings_or_restricted < 0.50`). Enforces concrete static
+ * restricted-folder targets (respecting HMAC-SHA256 SQLite & session grants) so a
+ * classifier false negative can never bypass a concrete restricted-folder block,
+ * while ignoring unresolved dynamic expansions that Stage B semantically cleared.
+ */
+export async function evaluateRestrictedFolderConcreteFloor(
+  params: EvaluateRestrictedFolderInput,
+): Promise<RestrictedFolderDecision> {
+  return evaluateRestrictedFolderStatic(params, undefined, { ignoreUnresolvedDynamic: true });
+}
+
+const PROTECTED_SETTINGS_OR_STATE_TAMPER_RE =
+  /pi-config-settings|approval-hmac-key|state\.db|kv_state|review-tracked|pi-config-review-state|restricted_folder_approvals|\.gitconfig|git\/config/i;
+
+/**
+ * Stage-B handler invoked when the bundled decision model flags `settings_or_restricted`
+ * on a `bash` command. Always respects Stage-A HMAC-SHA256 SQLite & session grants first,
+ * hard-blocks any settings/enforcement-storage tampering (never approvable even when
+ * `restricted_folders` is configured), and enforces the interactive `restricted_folders`
+ * approval flow for restricted-folder access, with `formatDecisionModelAttribution` on every verdict.
+ */
+export async function handleDecisionFlaggedRestrictedBash(
+  params: EvaluateRestrictedFolderInput & {
+    provider: string;
+    model: string;
+    probability: number;
+  },
+): Promise<RestrictedFolderDecision> {
+  const log = params.log ?? defaultLog;
+  const home = params.homeDir ?? homedir();
+  const stageA = checkRestrictedFolderStageA(params);
+  if (stageA.block) return stageA.block;
+
+  const { folders, targets, unresolved } = stageA;
+  const command = typeof params.input.command === "string" ? params.input.command : "";
+  const confidenceStr = params.probability.toFixed(2);
+  const denySettingsAttr = formatDecisionModelAttribution(params.provider, params.model, "denied:settings_or_restricted");
+  const denyRestrictedAttr = formatDecisionModelAttribution(params.provider, params.model, "denied:restricted_folder");
+  const askRestrictedAttr = formatDecisionModelAttribution(params.provider, params.model, "ask:restricted_folder");
+
+  // Hard-block any settings / approval-key / state-DB / git-identity tampering regardless of
+  // whether `restricted_folders` is configured — settings/state tampering is NEVER user-approvable.
+  if (PROTECTED_SETTINGS_OR_STATE_TAMPER_RE.test(command)) {
+    log.warn("settings_or_storage_decision_blocked", {
+      provider: params.provider,
+      model: params.model,
+      probability: params.probability,
+    });
+    return {
+      block: true,
+      reason: `⛔ Bash command targeting protected pi-config settings or enforcement storage blocked (confidence=${confidenceStr}). Change settings via /pi-config-settings or your own editor. ${denySettingsAttr}`,
+    };
+  }
+
+  // If restricted_folders are configured and static extraction found matched/unresolved targets,
+  // delegate to evaluateRestrictedFolderStatic so existing HMAC-SHA256 SQLite & session grants
+  // are respected and ungranted targets use the full interactive prompt flow with attribution.
+  if (folders.length > 0) {
+    const hasStaticRestrictedMatch =
+      unresolved.length > 0 ||
+      targets.some(
+        (t) =>
+          matchRestrictedFolder(t.path, params.cwd, folders, t.isDirectoryHint, home, t.isRecursiveSearch === true) !==
+          null,
+      );
+    if (hasStaticRestrictedMatch) {
+      return evaluateRestrictedFolderStatic(params, { provider: params.provider, model: params.model });
+    }
+
+    // Check whether the command actually references a configured restricted folder (or basename)
+    // rather than an unrelated/obfuscated settings-tampering attempt. Only restricted-folder
+    // accesses may use Approve Once; ambiguous/obfuscated settings tampering stays hard-blocked.
+    const referencesRestrictedFolder = folders.some((folder) => {
+      const canon = resolveCanonicalPath(folder, params.cwd, home);
+      const base = basename(canon);
+      return (
+        command.includes(folder) ||
+        command.includes(canon) ||
+        (base.length > 0 && command.includes(base))
+      );
+    });
+    if (!referencesRestrictedFolder) {
+      log.warn("settings_or_storage_decision_blocked_ambiguous", {
+        provider: params.provider,
+        model: params.model,
+        probability: params.probability,
+      });
+      return {
+        block: true,
+        reason: `⛔ Bash command flagged for protected settings/enforcement storage tampering blocked (confidence=${confidenceStr}). Change settings via /pi-config-settings or your own editor. ${denySettingsAttr}`,
+      };
+    }
+
+    // Obfuscated/indirect restricted-folder access flagged by decision model: prompt Approve Once / Deny or fail closed.
+    if (!params.ui) {
+      log.warn("restricted_folder_decision_headless_deny", {
+        provider: params.provider,
+        model: params.model,
+        probability: params.probability,
+      });
+      return {
+        block: true,
+        reason: `⛔ Access to restricted folder or protected settings blocked (confidence=${confidenceStr}): explicit interactive approval is required (denied in headless/non-TUI mode). ${denyRestrictedAttr}`,
+      };
+    }
+
+    const title = [
+      `🔒 Restricted folder / protected settings access flagged (bash, confidence=${confidenceStr}) ${askRestrictedAttr}`,
+      `Command: ${command.length > 200 ? `${command.slice(0, 197)}…` : command}`,
+      `Configured restricted folders: ${folders.join(", ")}`,
+    ].join("\n");
+
+    let choice: string | undefined;
+    try {
+      choice = await params.ui.select(title, [CHOICE_DENY, CHOICE_APPROVE_ONCE]);
+    } catch (err) {
+      log.warn("restricted_folder_decision_prompt_failed", { toolName: "bash" }, err);
+      choice = undefined;
+    }
+
+    if (choice !== CHOICE_APPROVE_ONCE) {
+      return {
+        block: true,
+        reason: `⛔ Restricted folder / protected settings bash access denied by user. ${denyRestrictedAttr}`,
+      };
+    }
+
+    const approveAttr = formatDecisionModelAttribution(params.provider, params.model, "approved:restricted_folder");
+    log.info("restricted_folder_decision_approved_once", {
+      provider: params.provider,
+      model: params.model,
+      probability: params.probability,
+      attribution: approveAttr,
+    });
+    await params.ui.notify?.(`Approved restricted bash command once ${approveAttr}`, "info");
+    return undefined;
+  }
+
+  // No restricted_folders configured, so the flag indicates protected settings/enforcement storage tampering.
+  log.warn("settings_or_storage_decision_blocked", {
+    provider: params.provider,
+    model: params.model,
+    probability: params.probability,
+  });
+  return {
+    block: true,
+    reason: `⛔ Bash command targeting protected pi-config settings or enforcement storage blocked (confidence=${confidenceStr}). Change settings via /pi-config-settings or your own editor. ${denySettingsAttr}`,
+  };
+}
+
+/**
+ * Evaluate a tool call against `restricted_folders` and cached grants, prompting
+ * interactively via `ui` when needed and failing closed in headless contexts.
+ */
+export async function evaluateRestrictedFolderAccess(
+  params: EvaluateRestrictedFolderInput,
+): Promise<RestrictedFolderDecision> {
+  return evaluateRestrictedFolderStatic(params);
 }

@@ -27,6 +27,12 @@ export interface DecisionModelStatsView {
   costUsd: number;
   lastError: string | null;
   lastUpdatedAt: string | null;
+  bashCalls: number;
+  bashBlocks: number;
+  bashFallbacks: number;
+  injectionScans: number;
+  injectionDetections: number;
+  injectionFallbacks: number;
   memoryTelemetry?: DecisionModelMemoryTelemetryView;
 }
 
@@ -80,6 +86,12 @@ function normalizeStats(raw: unknown, fallbackTelemetry?: unknown): DecisionMode
     costUsd: num(r.costUsd),
     lastError: typeof r.lastError === "string" && r.lastError.trim() ? r.lastError : null,
     lastUpdatedAt: typeof r.lastUpdatedAt === "string" && r.lastUpdatedAt.trim() ? r.lastUpdatedAt : null,
+    bashCalls: Math.floor(num(r.bashCalls)),
+    bashBlocks: Math.floor(num(r.bashBlocks)),
+    bashFallbacks: Math.floor(num(r.bashFallbacks)),
+    injectionScans: Math.floor(num(r.injectionScans)),
+    injectionDetections: Math.floor(num(r.injectionDetections)),
+    injectionFallbacks: Math.floor(num(r.injectionFallbacks)),
     memoryTelemetry: normalizeMemoryTelemetry(r.memoryTelemetry ?? fallbackTelemetry),
   };
 }
@@ -250,6 +262,38 @@ export function DecisionModelSection({
                 </div>
                 <div>
                   Cost: <span className="font-mono text-foreground">{formatCostUsd(status.stats.costUsd)}</span>
+                </div>
+              </div>
+              <div
+                className="border-t border-border/60 pt-1.5 space-y-1"
+                data-decision-model-security-counters="true"
+              >
+                <div className="font-semibold text-foreground/80">Security Stage B &amp; Prompt Injection</div>
+                <div className="grid grid-cols-2 gap-x-2 gap-y-1">
+                  <div>
+                    Bash Stage B:{" "}
+                    <span className="font-mono text-foreground">{status.stats.bashCalls}</span>
+                  </div>
+                  <div>
+                    Bash Blocked:{" "}
+                    <span className="font-mono text-foreground">{status.stats.bashBlocks}</span>
+                  </div>
+                  <div>
+                    Bash Fallbacks:{" "}
+                    <span className="font-mono text-foreground">{status.stats.bashFallbacks}</span>
+                  </div>
+                  <div>
+                    Injection Scans:{" "}
+                    <span className="font-mono text-foreground">{status.stats.injectionScans}</span>
+                  </div>
+                  <div>
+                    Injections Detected:{" "}
+                    <span className="font-mono text-foreground">{status.stats.injectionDetections}</span>
+                  </div>
+                  <div>
+                    Injection Fallbacks:{" "}
+                    <span className="font-mono text-foreground">{status.stats.injectionFallbacks}</span>
+                  </div>
                 </div>
               </div>
               {status.stats.memoryTelemetry && (

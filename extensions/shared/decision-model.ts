@@ -161,6 +161,14 @@ export interface DecisionModelConfig {
   timeoutMs: number;
 }
 
+export type DecisionSecurityMetric =
+  | "bash_call"
+  | "bash_block"
+  | "bash_fallback"
+  | "injection_scan"
+  | "injection_detected"
+  | "injection_fallback";
+
 export interface DecisionModelMemoryTelemetry {
   contradictionVerifications: number;
   contradictionsDetected: number;
@@ -184,6 +192,18 @@ export interface DecisionModelRuntimeStats {
   costUsd: number;
   lastError: string | null;
   lastUpdatedAt: string | null;
+  /** Stage-B bash security decision-model evaluations completed. */
+  bashCalls: number;
+  /** Stage-B bash commands blocked/denied via decision model. */
+  bashBlocks: number;
+  /** Stage-B bash evaluations that fell back to static Stage B on error/timeout. */
+  bashFallbacks: number;
+  /** Untrusted tool outputs scanned for indirect prompt injection. */
+  injectionScans: number;
+  /** Untrusted tool outputs flagged for indirect prompt injection (prob >= 0.50). */
+  injectionDetections: number;
+  /** Indirect prompt-injection scans that fell back to static XML fencing on error/timeout. */
+  injectionFallbacks: number;
   memoryTelemetry?: DecisionModelMemoryTelemetry;
 }
 
@@ -198,6 +218,8 @@ export interface DecisionModelRegistryLike {
   getModelsOfType?: (type: "classifier", provider?: string) => readonly ClassifierModel<ClassifierApi>[];
   getModelOfType?: (type: "classifier", provider: string, modelId: string) => ClassifierModel<ClassifierApi> | undefined;
   findOfType?: (type: "classifier", provider: string, modelId: string) => ClassifierModel<ClassifierApi> | undefined;
+  find?: (provider: string, modelId: string) => { provider?: string; id?: string; cost?: { input?: number; output?: number } } | undefined;
+  getAll?: () => readonly { provider?: string; id?: string; cost?: { input?: number; output?: number } }[];
   classify?: (
     model: ClassifierModel<ClassifierApi>,
     context: ClassifierContext,
@@ -317,6 +339,7 @@ export interface DecisionModelStatsStore {
     nowMs: number;
   }): DecisionModelRuntimeStats;
   recordFlagged(count?: number, nowMs?: number): DecisionModelRuntimeStats;
+  recordSecurityMetric(metric: DecisionSecurityMetric, count?: number, nowMs?: number): DecisionModelRuntimeStats;
   recordMemoryTelemetry(
     key: DecisionModelMemoryTelemetryKey,
     count?: number,
@@ -350,6 +373,12 @@ export function createEmptyDecisionModelStats(): DecisionModelRuntimeStats {
     costUsd: 0,
     lastError: null,
     lastUpdatedAt: null,
+    bashCalls: 0,
+    bashBlocks: 0,
+    bashFallbacks: 0,
+    injectionScans: 0,
+    injectionDetections: 0,
+    injectionFallbacks: 0,
     memoryTelemetry: createEmptyDecisionModelMemoryTelemetry(),
   };
 }
@@ -409,6 +438,12 @@ export function sanitizeDecisionModelStats(raw: unknown): DecisionModelRuntimeSt
     typeof r.lastUpdatedAt === "string" && r.lastUpdatedAt.trim()
       ? r.lastUpdatedAt.trim().slice(0, 64)
       : null;
+  const bashCalls = nonNegativeInt(r.bashCalls);
+  const bashBlocks = nonNegativeInt(r.bashBlocks);
+  const bashFallbacks = nonNegativeInt(r.bashFallbacks);
+  const injectionScans = nonNegativeInt(r.injectionScans);
+  const injectionDetections = nonNegativeInt(r.injectionDetections);
+  const injectionFallbacks = nonNegativeInt(r.injectionFallbacks);
   const memoryTelemetry = sanitizeDecisionModelMemoryTelemetry(r.memoryTelemetry);
 
   return {
@@ -422,13 +457,19 @@ export function sanitizeDecisionModelStats(raw: unknown): DecisionModelRuntimeSt
     costUsd,
     lastError,
     lastUpdatedAt,
+    bashCalls,
+    bashBlocks,
+    bashFallbacks,
+    injectionScans,
+    injectionDetections,
+    injectionFallbacks,
     memoryTelemetry,
   };
 }
 
 /** Aggregate multiple per-session runtime stats into a single summary snapshot. */
 export function aggregateDecisionModelStats(
-  items: Iterable<DecisionModelRuntimeStats | null | undefined>,
+  items: Iterable<Partial<DecisionModelRuntimeStats> | null | undefined>,
 ): DecisionModelRuntimeStats {
   const agg = createEmptyDecisionModelStats();
   const aggMem = agg.memoryTelemetry!;
@@ -444,6 +485,12 @@ export function aggregateDecisionModelStats(
     agg.totalInputTokens += s.totalInputTokens;
     agg.totalTokens += s.totalTokens;
     agg.costUsd = Math.round((agg.costUsd + s.costUsd) * 1e9) / 1e9;
+    agg.bashCalls += s.bashCalls;
+    agg.bashBlocks += s.bashBlocks;
+    agg.bashFallbacks += s.bashFallbacks;
+    agg.injectionScans += s.injectionScans;
+    agg.injectionDetections += s.injectionDetections;
+    agg.injectionFallbacks += s.injectionFallbacks;
     const m = s.memoryTelemetry;
     if (m) {
       aggMem.contradictionVerifications += m.contradictionVerifications;
@@ -517,6 +564,33 @@ export function createDecisionModelStatsStore(): DecisionModelStatsStore {
       }
       return snapshot();
     },
+    recordSecurityMetric(metric, count = 1, nowMs = Date.now()) {
+      const inc = nonNegativeInt(count);
+      if (inc > 0) {
+        switch (metric) {
+          case "bash_call":
+            state.bashCalls += inc;
+            break;
+          case "bash_block":
+            state.bashBlocks += inc;
+            break;
+          case "bash_fallback":
+            state.bashFallbacks += inc;
+            break;
+          case "injection_scan":
+            state.injectionScans += inc;
+            break;
+          case "injection_detected":
+            state.injectionDetections += inc;
+            break;
+          case "injection_fallback":
+            state.injectionFallbacks += inc;
+            break;
+        }
+        state.lastUpdatedAt = new Date(nowMs).toISOString();
+      }
+      return snapshot();
+    },
     recordMemoryTelemetry(key, count = 1, nowMs = Date.now()) {
       const inc = nonNegativeInt(count);
       if (!state.memoryTelemetry) {
@@ -567,6 +641,18 @@ export function recordDecisionModelMemoryTelemetry(
   const targetStore = statsStore ?? defaultStatsStore;
   const snap = targetStore.recordMemoryTelemetry(key, count);
   emitStatsEvent(pi ?? registeredPi, snap);
+  return snap;
+}
+
+/** Increment a security-specific decision-model counter (Stage-B bash / prompt injection) and notify PiDash. */
+export function recordDecisionModelSecurityMetric(
+  metric: DecisionSecurityMetric,
+  pi?: PiAppendUsageLike | null,
+  count = 1,
+  statsStore: DecisionModelStatsStore = defaultStatsStore,
+): DecisionModelRuntimeStats {
+  const snap = statsStore.recordSecurityMetric(metric, count);
+  emitStatsEvent(pi, snap);
   return snap;
 }
 
@@ -884,23 +970,23 @@ function toGoogleWireQuestions(questions: Record<string, DecisionQuestion>): Rec
 
 /**
  * Dynamically resolve per-million token pricing from Pi's live `modelRegistry`
- * classifier catalog (`getModelsOfType("classifier")`). Never hardcodes model
- * names or prices; returns `null` when the model is absent from the catalog so
- * callers record exact token counts with `$0` cost.
+ * (`getModelsOfType("classifier")`, `getModelOfType`/`findOfType`, and `find`/`getAll`
+ * including user `models.json` entries). Never hardcodes model names or prices;
+ * returns `null` when the model is absent from the live registry so callers record
+ * exact token counts with `$0` cost.
  */
 export function resolveCatalogClassifierPricing(
   modelRegistry: DecisionModelRegistryLike | null | undefined,
   provider: string,
   modelId: string,
 ): { inputPerMillion: number; outputPerMillion: number } | null {
-  if (typeof modelRegistry?.getModelsOfType !== "function") return null;
-  let catalog: readonly ClassifierModel<ClassifierApi>[];
-  try {
-    catalog = modelRegistry.getModelsOfType("classifier") ?? [];
-  } catch {
-    return null;
-  }
-  if (!Array.isArray(catalog) || catalog.length === 0) return null;
+  if (!modelRegistry) return null;
+
+  type PricedModelLike = {
+    provider?: string;
+    id?: string;
+    cost?: { input?: number; output?: number };
+  };
 
   const provLower = provider.trim().toLowerCase();
   const rawLower = modelId.trim().toLowerCase();
@@ -908,7 +994,7 @@ export function resolveCatalogClassifierPricing(
   const prefixedLower = provLower && bareLower ? `${provLower}/${bareLower}` : "";
   if (!bareLower) return null;
 
-  const hasValidCost = (m: ClassifierModel<ClassifierApi>): boolean =>
+  const hasValidCost = (m: PricedModelLike | undefined): m is PricedModelLike & { cost: { input: number; output?: number } } =>
     Boolean(
       m?.cost &&
         typeof m.cost.input === "number" &&
@@ -916,36 +1002,90 @@ export function resolveCatalogClassifierPricing(
         m.cost.input >= 0,
     );
 
-  const pickBest = (candidates: ClassifierModel<ClassifierApi>[]): ClassifierModel<ClassifierApi> | undefined => {
+  const pickBest = (candidates: readonly PricedModelLike[]): (PricedModelLike & { cost: { input: number; output?: number } }) | undefined => {
     const valid = candidates.filter(hasValidCost);
     return valid.find((m) => m.cost.input > 0 || (typeof m.cost.output === "number" && m.cost.output > 0)) ?? valid[0];
   };
 
-  // Tier 1: exact provider + exact id (or bare id)
-  const tier1 = catalog.filter(
-    (m) =>
-      typeof m?.provider === "string" &&
-      typeof m?.id === "string" &&
-      m.provider.toLowerCase() === provLower &&
-      (m.id.toLowerCase() === rawLower || m.id.toLowerCase() === bareLower),
-  );
-  // Tier 2: any provider carrying `<provider>/<id>` (e.g. OpenRouter catalog id)
-  const tier2 = prefixedLower
-    ? catalog.filter((m) => typeof m?.id === "string" && m.id.toLowerCase() === prefixedLower)
-    : [];
-  // Tier 3: any provider carrying exact bare `<id>` or suffix `/<id>`
-  const tier3 = catalog.filter(
-    (m) =>
-      typeof m?.id === "string" &&
-      (m.id.toLowerCase() === bareLower || m.id.toLowerCase().endsWith(`/${bareLower}`)),
-  );
-
-  const matched = pickBest(tier1) ?? pickBest(tier2) ?? pickBest(tier3);
-  if (!matched) return null;
-  return {
-    inputPerMillion: finiteNonNegative(matched.cost.input),
-    outputPerMillion: finiteNonNegative(matched.cost.output),
+  const searchList = (list: readonly PricedModelLike[]): { inputPerMillion: number; outputPerMillion: number } | null => {
+    if (!Array.isArray(list) || list.length === 0) return null;
+    // Tier 1: exact provider + exact id (or bare id)
+    const tier1 = list.filter(
+      (m) =>
+        typeof m?.provider === "string" &&
+        typeof m?.id === "string" &&
+        m.provider.toLowerCase() === provLower &&
+        (m.id.toLowerCase() === rawLower || m.id.toLowerCase() === bareLower),
+    );
+    // Tier 2: any provider carrying `<provider>/<id>` (e.g. OpenRouter catalog id)
+    const tier2 = prefixedLower
+      ? list.filter((m) => typeof m?.id === "string" && m.id.toLowerCase() === prefixedLower)
+      : [];
+    // Tier 3: any provider carrying exact bare `<id>` or suffix `/<id>`
+    const tier3 = list.filter(
+      (m) =>
+        typeof m?.id === "string" &&
+        (m.id.toLowerCase() === bareLower || m.id.toLowerCase().endsWith(`/${bareLower}`)),
+    );
+    const matched = pickBest(tier1) ?? pickBest(tier2) ?? pickBest(tier3);
+    if (!matched) return null;
+    return {
+      inputPerMillion: finiteNonNegative(matched.cost.input),
+      outputPerMillion: finiteNonNegative(matched.cost.output),
+    };
   };
+
+  // 1. Direct classifier lookup / classifier catalog
+  try {
+    const directClassifier =
+      modelRegistry.getModelOfType?.("classifier", provider, modelId) ??
+      modelRegistry.findOfType?.("classifier", provider, modelId) ??
+      (bareLower !== rawLower
+        ? modelRegistry.getModelOfType?.("classifier", provider, bareLower) ??
+          modelRegistry.findOfType?.("classifier", provider, bareLower)
+        : undefined);
+    if (hasValidCost(directClassifier) && (directClassifier.cost.input > 0 || finiteNonNegative(directClassifier.cost.output) > 0)) {
+      return {
+        inputPerMillion: finiteNonNegative(directClassifier.cost.input),
+        outputPerMillion: finiteNonNegative(directClassifier.cost.output),
+      };
+    }
+  } catch {
+    /* ignore registry lookup errors */
+  }
+
+  try {
+    const classifiers = modelRegistry.getModelsOfType?.("classifier") ?? [];
+    const fromClassifiers = searchList(classifiers);
+    if (fromClassifiers) return fromClassifiers;
+  } catch {
+    /* ignore catalog errors */
+  }
+
+  // 2. Fallback to general live registry (`find` / `getAll`, including user `models.json` definitions)
+  try {
+    const directAny =
+      modelRegistry.find?.(provider, modelId) ??
+      (bareLower !== rawLower ? modelRegistry.find?.(provider, bareLower) : undefined);
+    if (hasValidCost(directAny)) {
+      return {
+        inputPerMillion: finiteNonNegative(directAny.cost.input),
+        outputPerMillion: finiteNonNegative(directAny.cost.output),
+      };
+    }
+  } catch {
+    /* ignore find errors */
+  }
+
+  try {
+    const allModels = modelRegistry.getAll?.() ?? [];
+    const fromAll = searchList(allModels);
+    if (fromAll) return fromAll;
+  } catch {
+    /* ignore getAll errors */
+  }
+
+  return null;
 }
 
 function parseGoogleUsage(
@@ -961,17 +1101,24 @@ function parseGoogleUsage(
   const totalTokens = reportedTotal > 0 ? reportedTotal : input + output;
 
   const rawCost = isRecord(rawUsage.cost) ? rawUsage.cost : undefined;
-  const hasReportedCost =
-    typeof rawCost?.total === "number" && Number.isFinite(rawCost.total) && rawCost.total >= 0;
+  const reportedTotalCost =
+    typeof rawCost?.total === "number" && Number.isFinite(rawCost.total) && rawCost.total >= 0
+      ? rawCost.total
+      : typeof rawCost?.total_usd === "number" && Number.isFinite(rawCost.total_usd) && rawCost.total_usd >= 0
+        ? rawCost.total_usd
+        : typeof rawUsage.cost_usd === "number" && Number.isFinite(rawUsage.cost_usd) && rawUsage.cost_usd >= 0
+          ? rawUsage.cost_usd
+          : null;
+  const hasReportedCost = reportedTotalCost !== null;
 
   if (totalTokens === 0 && input === 0 && output === 0 && !hasReportedCost) return undefined;
 
   if (hasReportedCost) {
-    const costInput = finiteNonNegative(rawCost!.input);
-    const costOutput = finiteNonNegative(rawCost!.output);
-    const costCacheRead = finiteNonNegative(rawCost!.cacheRead);
-    const costCacheWrite = finiteNonNegative(rawCost!.cacheWrite);
-    const costTotal = Math.round((rawCost!.total as number) * 1e9) / 1e9;
+    const costInput = finiteNonNegative(rawCost?.input);
+    const costOutput = finiteNonNegative(rawCost?.output);
+    const costCacheRead = finiteNonNegative(rawCost?.cacheRead);
+    const costCacheWrite = finiteNonNegative(rawCost?.cacheWrite);
+    const costTotal = Math.round(reportedTotalCost * 1e9) / 1e9;
     return {
       input,
       output,
@@ -984,12 +1131,15 @@ function parseGoogleUsage(
         cacheRead: costCacheRead,
         cacheWrite: costCacheWrite,
         total: costTotal,
-        ...(rawCost!.totalFromProvider === true ? { totalFromProvider: true } : {}),
+        ...(rawCost?.totalFromProvider === true ? { totalFromProvider: true } : {}),
       },
     };
   }
 
   const pricing = resolveCatalogClassifierPricing(modelRegistry, provider, modelId);
+  if (!pricing) {
+    log.debug("google_decision_pricing_unavailable", { provider, modelId, input, output, totalTokens });
+  }
   const inputCost = pricing ? Math.round(((input / 1_000_000) * pricing.inputPerMillion) * 1e9) / 1e9 : 0;
   const outputCost = pricing ? Math.round(((output / 1_000_000) * pricing.outputPerMillion) * 1e9) / 1e9 : 0;
   const totalCost = Math.round((inputCost + outputCost) * 1e9) / 1e9;
