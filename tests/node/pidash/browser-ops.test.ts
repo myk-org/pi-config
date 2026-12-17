@@ -5,7 +5,7 @@ import { readFileSync, rmSync, writeFileSync, mkdirSync, existsSync } from "node
 import { execFileSync } from "node:child_process";
 
 import { join } from "node:path";
-import { applySetting, buildSettingsPayload, mcpList, TERMINAL_ONLY_SETTING_KEYS, validateSettingValue } from "../../../extensions/pidash/browser-ops.ts";
+import { applySetting, buildSettingsPayload, mcpList, validateSettingValue } from "../../../extensions/pidash/browser-ops.ts";
 import { SETTINGS_KEYS } from "../../../extensions/orchestrator/project-settings.ts";
 import { makeTempDir } from "../helpers/temp-dirs.js";
 import { isolatedGitEnv } from "../helpers/isolated-env.js";
@@ -122,65 +122,80 @@ describe("browser-ops settings", () => {
     }
   });
 
-  it("dangerous_command_allowlist writes are refused from the browser", () => {
+  const securitySettingCases: Array<{ key: string; valid: unknown; invalid: unknown }> = [
+    { key: "dangerous_command_allowlist", valid: ["git push --force"], invalid: "not-a-list" },
+    { key: "restricted_folders", valid: ["secrets/prod"], invalid: 123 },
+    { key: "outside_cwd_access", valid: "deny", invalid: "bogus" },
+    { key: "outside_cwd_allowlist", valid: ["/opt/shared"], invalid: { bad: true } },
+    { key: "outside_symlinks_cwd_allowlist", valid: [".pi/skills/demo -> /opt/demo"], invalid: 42 },
+    {
+      key: "tool_permissions",
+      valid: { "mcp__*": "ask", fetch_content: { "*": "ask", "github.com": "allow" } },
+      invalid: { "mcp__*": "maybe" },
+    },
+    { key: "untrusted_tool_fencing", valid: false, invalid: "nope" },
+  ];
+
+  it("writes every security setting from PiDash into project scope", () => {
     const dir = tempProject();
     try {
-      const res = applySetting(dir, "project", "dangerous_command_allowlist", ["*"]);
-      assert.equal(res.ok, false);
-      assert.match(res.error!, /managed by the terminal settings editor/);
-      assert.ok(!existsSync(join(dir, ".pi", "pi-config-settings.json")));
+      for (const { key, valid } of securitySettingCases) {
+        const setRes = applySetting(dir, "project", key, valid);
+        assert.equal(setRes.ok, true, `expected ${key} write to succeed: ${setRes.error}`);
+        const entry = buildSettingsPayload(dir, "project").keys.find((k) => k.key === key);
+        assert.deepEqual(entry?.stored, valid);
+      }
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
   });
 
-  it("restricted_folders writes are refused from the browser", () => {
+  it("clears stored security settings from PiDash", () => {
     const dir = tempProject();
     try {
-      const res = applySetting(dir, "project", "restricted_folders", []);
-      assert.equal(res.ok, false);
-      assert.match(res.error!, /managed by the terminal settings editor/);
-      assert.ok(!existsSync(join(dir, ".pi", "pi-config-settings.json")));
+      for (const { key, valid } of securitySettingCases) {
+        assert.equal(applySetting(dir, "project", key, valid).ok, true);
+        const clearRes = applySetting(dir, "project", key, null);
+        assert.equal(clearRes.ok, true, `expected ${key} clear to succeed: ${clearRes.error}`);
+        const afterClear = buildSettingsPayload(dir, "project").keys.find((k) => k.key === key);
+        assert.equal(afterClear?.stored, undefined);
+      }
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
   });
 
-  it("tool_permissions writes are refused from the browser", () => {
+  it("rejects schema-invalid values for security settings from PiDash", () => {
     const dir = tempProject();
     try {
-      const res = applySetting(dir, "project", "tool_permissions", { "*": "allow" });
-      assert.equal(res.ok, false);
-      assert.match(res.error!, /managed by the terminal settings editor/);
-      assert.ok(!existsSync(join(dir, ".pi", "pi-config-settings.json")));
+      for (const { key, invalid } of securitySettingCases) {
+        const bad = applySetting(dir, "project", key, invalid);
+        assert.equal(bad.ok, false, `expected invalid value for ${key} to fail schema validation`);
+      }
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
   });
 
-  it("untrusted_tool_fencing writes are refused from the browser", () => {
-    const dir = tempProject();
-    try {
-      const res = applySetting(dir, "project", "untrusted_tool_fencing", false);
-      assert.equal(res.ok, false);
-      assert.match(res.error!, /managed by the terminal settings editor/);
-      assert.ok(!existsSync(join(dir, ".pi", "pi-config-settings.json")));
-    } finally {
-      rmSync(dir, { recursive: true, force: true });
-    }
-  });
-
-  it("marks terminal-only keys with terminalOnly true in buildSettingsPayload", () => {
+  it("omits terminalOnly from buildSettingsPayload", () => {
     const dir = tempProject();
     try {
       const payload = buildSettingsPayload(dir, "project");
       for (const entry of payload.keys) {
-        if (TERMINAL_ONLY_SETTING_KEYS.has(entry.key)) {
-          assert.equal(entry.terminalOnly, true, `expected ${entry.key} to have terminalOnly: true`);
-        } else {
-          assert.equal(entry.terminalOnly, undefined, `expected ${entry.key} to omit terminalOnly`);
-        }
+        assert.equal("terminalOnly" in entry, false, `expected ${entry.key} to omit terminalOnly`);
       }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("enforces global_only scope semantics in applySetting", () => {
+    const dir = tempProject();
+    try {
+      const projectWrite = applySetting(dir, "project", "coms_peer_sandbox", "podman");
+      assert.equal(projectWrite.ok, false);
+      assert.match(projectWrite.error!, /global-only/);
+      assert.equal(validateSettingValue("coms_peer_sandbox", "podman", "global"), null);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
