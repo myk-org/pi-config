@@ -103,11 +103,11 @@ Decision-model classification is opt-in (`decision_model_enabled`, default `fals
 `decision_model_provider`, `decision_model_id`, and `decision_model_timeout_ms` in `/pi-config-settings` or PiDash, or `PI_DECISION_MODEL_*` env
 vars).
 All input text is secret-redacted via `extensions/shared/chat/chat-redact.ts` before egress, `google` uses the `x-goog-api-key` header (never query
-params), other providers use Pi's `modelRegistry.classify()`, every approve/allow/skip and deny/block/escalate/route verdict carries a
-`[decision-model: <provider>/<model> · <outcome>]` attribution tag via `formatDecisionModelAttribution`, and every error, timeout, or
-misconfiguration falls back cleanly to static code paths without throwing. When enabled, it also gates the advisor watchdog pre-gate, specialist
-agent intent routing, memory contradictions, standing-rule & prompt-injection writes, dreaming session quality, skill procedure candidates & skill
-write injection scans, and memory promotion destinations (propose-only for `project_rule`). Inspect live status, advisor pre-gate savings, agent
+params), other providers use Pi's `modelRegistry.classify()`, surfaced verdicts carry a `[decision-model: <provider>/<model> · <outcome>]` attribution
+tag via `formatDecisionModelAttribution` (while silent clean advisor skips record the tag in logs, `onCheckSettled`, and PiDash telemetry), and every
+error, timeout, or misconfiguration falls back cleanly to static code paths without throwing. When enabled, it also gates the advisor watchdog pre-gate,
+specialist agent intent routing, memory contradictions, standing-rule & prompt-injection writes, dreaming session quality, skill procedure candidates &
+skill write injection scans, and memory promotion destinations (propose-only for `project_rule`). Inspect live status, advisor pre-gate savings, agent
 router telemetry, and memory/dream/skill counters on PiDash's Decision Model card, Memory panel, or `GET /api/decision-model`.
 
 ---
