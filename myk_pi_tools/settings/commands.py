@@ -8,6 +8,7 @@ import json
 import math
 import os
 import re
+import stat
 import subprocess
 import tempfile
 import time
@@ -535,10 +536,17 @@ def _crosses_enclosing_isolation_boundary(
     return False
 
 
-def _resolve_project_settings_roots(cwd: Path | None = None) -> list[Path]:
+def _resolve_project_settings_roots(
+    cwd: Path | None = None,
+    *,
+    repo_root: Path | None = None,
+) -> list[Path]:
     """Return ordered directories bottom-to-top from canonical `cwd` itself, with bounded worktree fallback."""
     custom_resolver = _resolve_repo_root is not _default_resolve_repo_root
-    start_dir = _resolve_repo_root(cwd) if custom_resolver else (Path(cwd) if cwd is not None else Path.cwd())
+    if custom_resolver:
+        start_dir = repo_root if repo_root is not None else _resolve_repo_root(cwd)
+    else:
+        start_dir = Path(cwd) if cwd is not None else Path.cwd()
     real_start = Path(os.path.realpath(start_dir))
 
     home_stops = _collect_home_stop_dirs()
@@ -987,13 +995,17 @@ def _resolve_env(key: str, meta: dict[str, Any]) -> SettingValue | None:
     return None
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(slots=True)
 class _SettingsContext:
     root: Path
     project_path: Path
     project: dict[str, Any]
     global_settings: dict[str, Any]
     project_layers: tuple[tuple[Path, dict[str, Any]], ...]
+    repo_root: Path
+    repo_project_path: Path
+    repo_project: dict[str, Any]
+    _repo_project_trusted: bool | None = None
 
 
 def _load_settings_context(cwd: Path | None = None) -> _SettingsContext:
@@ -1003,32 +1015,67 @@ def _load_settings_context(cwd: Path | None = None) -> _SettingsContext:
     )
     global_real = os.path.realpath(global_path)
 
-    roots = _resolve_project_settings_roots(cwd)
-    root = roots[0] if roots else _resolve_repo_root(cwd)
+    repo_root = _resolve_repo_root(cwd)
+    repo_root_real = os.path.realpath(repo_root)
+    roots = _resolve_project_settings_roots(cwd, repo_root=repo_root)
+    root = roots[0] if roots else repo_root
     pi_dir = root / ".pi"
     project_path = _find_settings_file(pi_dir) or (pi_dir / SETTINGS_FILENAMES[0])
     project_raw = _read_settings_raw(project_path) if roots and os.path.realpath(project_path) != global_real else None
     project = _coerce_settings_dict(project_raw) if project_raw is not None else {}
 
+    repo_project_loaded = False
+    repo_project_path = repo_root / ".pi" / SETTINGS_FILENAMES[0]
+    repo_project: dict[str, Any] = {}
+
     project_layers: list[tuple[Path, dict[str, Any]]] = []
     if roots:
         own_repo_root_real = (
-            os.path.realpath(_resolve_repo_root(cwd))
-            if len(roots) > 1 and _resolve_repo_root is _default_resolve_repo_root
-            else ""
+            repo_root_real if len(roots) > 1 and _resolve_repo_root is _default_resolve_repo_root else ""
         )
         if os.path.realpath(project_path) != global_real:
             project_layers.append((project_path, project))
+        if os.path.realpath(root) == repo_root_real:
+            repo_project_loaded = True
+            repo_project_path = project_path
+            repo_project = project
         for anc_root in roots[1:]:
-            allow_migrate = bool(own_repo_root_real) and os.path.realpath(anc_root) == own_repo_root_real
+            is_own_repo = os.path.realpath(anc_root) == repo_root_real
+            allow_migrate = bool(own_repo_root_real) and is_own_repo
             anc_path = _find_settings_file(anc_root / ".pi", migrate=allow_migrate)
             if anc_path is None:
+                if is_own_repo:
+                    repo_project_loaded = True
+                    repo_project_path = repo_root / ".pi" / SETTINGS_FILENAMES[0]
+                    repo_project = {}
                 continue
             if os.path.realpath(anc_path) == global_real:
+                if is_own_repo:
+                    repo_project_loaded = True
+                    repo_project_path = anc_path
+                    repo_project = {}
                 continue
             anc_raw = _read_settings_raw(anc_path)
             anc_dict = _coerce_settings_dict(anc_raw) if anc_raw is not None else {}
             project_layers.append((anc_path, anc_dict))
+            if is_own_repo:
+                repo_project_loaded = True
+                repo_project_path = anc_path
+                repo_project = anc_dict
+    else:
+        repo_project_loaded = True
+        repo_project_path = project_path
+        if os.path.realpath(project_path) != global_real:
+            repo_raw = _read_settings_raw(project_path)
+            repo_project = _coerce_settings_dict(repo_raw) if repo_raw is not None else {}
+
+    if not repo_project_loaded:
+        repo_pi_dir = repo_root / ".pi"
+        if os.path.realpath(repo_pi_dir) != os.path.realpath(global_path.parent):
+            repo_project_path = _find_settings_file(repo_pi_dir) or (repo_pi_dir / SETTINGS_FILENAMES[0])
+            if os.path.realpath(repo_project_path) != global_real:
+                repo_raw = _read_settings_raw(repo_project_path)
+                repo_project = _coerce_settings_dict(repo_raw) if repo_raw is not None else {}
 
     global_settings = _load_settings_file(global_path)
     return _SettingsContext(
@@ -1037,6 +1084,9 @@ def _load_settings_context(cwd: Path | None = None) -> _SettingsContext:
         project=project,
         global_settings=global_settings,
         project_layers=tuple(project_layers),
+        repo_root=repo_root,
+        repo_project_path=repo_project_path,
+        repo_project=repo_project,
     )
 
 
@@ -1059,6 +1109,120 @@ def _extract_file_value(source: dict[str, Any], key: str, meta: dict[str, Any]) 
 
 
 _OUTSIDE_CWD_MODE_RANK: dict[str, int] = {"allow": 0, "ask": 1, "deny": 2}
+
+_TRUST_GATED_UNION_LIST_KEYS: frozenset[str] = frozenset({
+    "outside_cwd_allowlist",
+    "outside_symlinks_cwd_allowlist",
+    "dangerous_command_allowlist",
+})
+_UNCONDITIONAL_UNION_LIST_KEYS: frozenset[str] = frozenset({"restricted_folders"})
+_UNIONED_SECURITY_LIST_KEYS: frozenset[str] = _TRUST_GATED_UNION_LIST_KEYS | _UNCONDITIONAL_UNION_LIST_KEYS
+
+
+def _extract_string_list_entries(raw: Any, *, trim: bool) -> list[str]:
+    """Extract normalized non-empty string entries from a validated string_list setting."""
+    if not isinstance(raw, list):
+        return []
+    entries: list[str] = []
+    for item in raw:
+        if not isinstance(item, str):
+            continue
+        normalized = item.strip() if trim else item
+        if normalized:
+            entries.append(normalized)
+    return entries
+
+
+def _is_symlink_lstat(path: Path) -> bool:
+    """True when `path` itself is a symlink (checked without following via `os.lstat`)."""
+    try:
+        return stat.S_ISLNK(os.lstat(path).st_mode)
+    except OSError:
+        return False
+
+
+def _is_project_settings_trusted(repo_root: Path, settings_path: Path) -> bool:
+    """True only when `settings_path` and its `.pi` dir are non-symlinked and untracked by git.
+
+    Matches TypeScript `projectSettingsTrust(cwd) === "untracked"`: fails closed on symlinks,
+    tracked files (exit 0), or any git error other than exit 1 / exit 128 "not a git repository".
+    """
+    if _is_symlink_lstat(settings_path.parent) or _is_symlink_lstat(settings_path):
+        log.warning("settings_project_allowlist_symlink_refused path=%s", settings_path)
+        return False
+
+    git_cwd = settings_path.parent if settings_path.parent.is_dir() else repo_root
+    if not git_cwd.is_dir():
+        log.warning("settings_project_allowlist_git_check_failed path=%s fallback=untrusted", settings_path)
+        return False
+
+    try:
+        result = subprocess.run(
+            ["git", "ls-files", "--error-unmatch", "--", str(settings_path)],
+            cwd=str(git_cwd),
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        log.warning("settings_project_allowlist_git_check_failed path=%s fallback=untrusted", settings_path)
+        return False
+
+    if result.returncode == 1:
+        return True
+    if result.returncode == 128 and "not a git repository" in (result.stderr or "").lower():
+        return True
+    if result.returncode == 0:
+        log.warning("settings_project_allowlist_tracked_refused path=%s", settings_path)
+        return False
+    log.warning(
+        "settings_project_allowlist_git_check_failed path=%s returncode=%d fallback=untrusted",
+        settings_path,
+        result.returncode,
+    )
+    return False
+
+
+def _is_repo_project_trusted(ctx: _SettingsContext) -> bool:
+    """Lazily compute and memoize the project settings trust verdict for one `_SettingsContext`."""
+    if ctx._repo_project_trusted is None:
+        ctx._repo_project_trusted = _is_project_settings_trusted(ctx.repo_root, ctx.repo_project_path)
+    return ctx._repo_project_trusted
+
+
+def _resolve_unioned_security_list(key: str, ctx: _SettingsContext) -> list[str]:
+    """Resolve one of the 4 unioned security `string_list` keys (matching TS `resolveUnionedSecurityList`)."""
+    trim = key != "dangerous_command_allowlist"
+    global_entries = _extract_string_list_entries(ctx.global_settings.get(key), trim=trim)
+    raw_project_entries = _extract_string_list_entries(ctx.repo_project.get(key), trim=trim)
+
+    if key in _UNCONDITIONAL_UNION_LIST_KEYS:
+        project_trusted = True
+        project_entries = raw_project_entries
+    elif raw_project_entries:
+        project_trusted = _is_repo_project_trusted(ctx)
+        project_entries = raw_project_entries if project_trusted else []
+    else:
+        project_trusted = False
+        project_entries = []
+
+    seen: set[str] = set()
+    combined: list[str] = []
+    for entry in (*global_entries, *project_entries):
+        if entry in seen:
+            continue
+        seen.add(entry)
+        combined.append(entry)
+
+    log.debug(
+        "settings_unioned_security_list key=%s count=%d project_trusted=%s global_count=%d project_count=%d",
+        key,
+        len(combined),
+        project_trusted,
+        len(global_entries),
+        len(project_entries),
+    )
+    return combined
 
 
 def _resolve_outside_cwd_access(ctx: _SettingsContext) -> str:
@@ -1107,11 +1271,18 @@ def _resolve_outside_cwd_access(ctx: _SettingsContext) -> str:
 def _resolve_key(key: str, ctx: _SettingsContext) -> SettingValue:
     """Resolve one setting: project (with bounded ancestors, skipped for global_only) → env → global → default.
 
-    Special case: `outside_cwd_access` uses most-restrictive-wins (`deny > ask > allow`)
-    so a project setting can never weaken a stricter global, ancestor, or env restriction.
+    Special cases:
+    - `outside_cwd_access` uses most-restrictive-wins (`deny > ask > allow`) so a project
+      setting can never weaken a stricter global, ancestor, or env restriction.
+    - Unioned security `string_list` keys (`outside_cwd_allowlist`,
+      `outside_symlinks_cwd_allowlist`, `dangerous_command_allowlist`, `restricted_folders`)
+      union global + immediate repo-root project entries (trust-gated for the 3 allowlists,
+      unconditional for `restricted_folders`).
     """
     if key == "outside_cwd_access":
         return _resolve_outside_cwd_access(ctx)
+    if key in _UNIONED_SECURITY_LIST_KEYS:
+        return _resolve_unioned_security_list(key, ctx)
 
     meta = SETTINGS_KEYS[key]
 

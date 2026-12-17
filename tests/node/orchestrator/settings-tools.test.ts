@@ -3,7 +3,7 @@
  */
 import { describe, it, beforeEach, afterEach } from "node:test";
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
+import { spawn, execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
@@ -15,16 +15,19 @@ import {
   setGlobalSettingsPath,
   updateSetting,
   updateSettingsTransaction,
+  getEffectiveSettingsLayers,
 } from "../../../extensions/orchestrator/project-settings.js";
+import { clearTrackedSettingsCache } from "../../../extensions/orchestrator/bash-policy.js";
 import {
   PROTECTED_SETTING_KEYS,
   SETTINGS_APPROVAL_APPROVE,
   SETTINGS_APPROVAL_DENY,
   buildSettingsApprovalPrompt,
+  buildSettingBreakdown,
   registerSettingsTools,
 } from "../../../extensions/orchestrator/settings-tools.js";
 import { markBrowserDispatch } from "../../../extensions/shared/live-ctx.js";
-import { isolatedChildEnv } from "../helpers/isolated-env.js";
+import { isolatedChildEnv, isolatedGitEnv } from "../helpers/isolated-env.js";
 import { makeTempDir } from "../helpers/temp-dirs.js";
 
 function createToolHarness() {
@@ -471,5 +474,210 @@ describe("settings_set tool (#1473)", () => {
     const finalDisk = JSON.parse(readFileSync(settingsFile, "utf8"));
     assert.equal(finalDisk.dco, false);
     assert.ok(finalDisk.dangerous_command_allowlist.includes("sudo reboot"));
+  });
+});
+
+describe("unioned security lists & P+G source (#1866)", () => {
+  const GIT_ENV = isolatedGitEnv();
+  let projectDir: string;
+  let globalDir: string;
+  let globalSettingsFile: string;
+
+  const writeProject = (settings: Record<string, unknown>) =>
+    writeFileSync(join(projectDir, ".pi", "pi-config-settings.json"), JSON.stringify(settings), "utf8");
+  const writeGlobal = (settings: Record<string, unknown>) =>
+    writeFileSync(globalSettingsFile, JSON.stringify(settings), "utf8");
+
+  beforeEach(() => {
+    projectDir = makeTempDir("settings-tools-union-proj-");
+    mkdirSync(join(projectDir, ".pi"), { recursive: true });
+    execFileSync("git", ["init", "-q", "-b", "main"], { cwd: projectDir, env: GIT_ENV, stdio: "ignore" });
+    globalDir = makeTempDir("settings-tools-union-global-");
+    globalSettingsFile = join(globalDir, "pi-config-settings.json");
+    setGlobalSettingsPath(globalSettingsFile);
+    clearSettingsCache();
+    clearTrackedSettingsCache();
+  });
+
+  afterEach(() => {
+    clearTrackedSettingsCache();
+    setGlobalSettingsPath(null);
+    clearSettingsCache();
+    rmSync(projectDir, { recursive: true, force: true });
+    rmSync(globalDir, { recursive: true, force: true });
+  });
+
+  it("unions global + untracked project entries as P+G with set_in [project, global] for all four security lists", async () => {
+    const globalVals: Record<string, string[]> = {
+      outside_cwd_allowlist: ["/srv/shared", "/srv/global-a"],
+      outside_symlinks_cwd_allowlist: ["/sym/shared", "/sym/global-a"],
+      dangerous_command_allowlist: ["sudo global-*"],
+      restricted_folders: ["/rf/shared", "/rf/global-a"],
+    };
+    const projectVals: Record<string, string[]> = {
+      outside_cwd_allowlist: ["/srv/shared", "/srv/project-x"],
+      outside_symlinks_cwd_allowlist: ["/sym/shared", "/sym/project-x"],
+      dangerous_command_allowlist: ["sudo project-*", "sudo global-*"],
+      restricted_folders: ["/rf/shared", "/rf/project-x"],
+    };
+    writeGlobal(globalVals);
+    writeProject(projectVals);
+    clearSettingsCache();
+
+    const { tools } = createToolHarness();
+    const tool = tools.get("settings_get");
+    for (const key of Object.keys(globalVals)) {
+      const entry = JSON.parse(
+        (await tool.execute(`u-${key}`, { key }, undefined, undefined, { cwd: projectDir })).content[0].text,
+      ).setting;
+      assert.equal(entry.source, "P+G", `${key} source`);
+      assert.deepEqual(entry.set_in, ["project", "global"], `${key} set_in`);
+      const globalEntries = globalVals[key];
+      const projectEntries = projectVals[key].filter((e) => !globalEntries.includes(e));
+      assert.deepEqual(entry.effective, [...globalEntries, ...projectEntries], `${key} unioned effective (global first, dedup, order preserved)`);
+      assert.deepEqual(entry.scopes.project, projectVals[key], `${key} scopes.project`);
+      assert.deepEqual(entry.scopes.global, globalVals[key], `${key} scopes.global`);
+
+      const direct = buildSettingBreakdown(projectDir, key)!;
+      assert.equal(direct.source, "P+G", `${key} direct breakdown source`);
+      assert.deepEqual(direct.effective, [...globalEntries, ...projectEntries], `${key} direct breakdown effective`);
+    }
+  });
+
+  it("excludes TRACKED project allowlist entries from effective while restricted_folders stays unioned", async () => {
+    const projectVals = {
+      outside_cwd_allowlist: ["/srv/project-x"],
+      outside_symlinks_cwd_allowlist: ["/sym/project-x"],
+      dangerous_command_allowlist: ["sudo project-*"],
+      restricted_folders: ["/rf/project-x"],
+    };
+    // Global sets two of the three trust-gated lists (NOT outside_cwd_allowlist) + restricted_folders.
+    writeGlobal({
+      outside_symlinks_cwd_allowlist: ["/sym/global-a"],
+      dangerous_command_allowlist: ["sudo global-*"],
+      restricted_folders: ["/rf/global-a"],
+    });
+    writeProject(projectVals);
+    execFileSync("git", ["add", ".pi/pi-config-settings.json"], { cwd: projectDir, env: GIT_ENV, stdio: "ignore" });
+    clearSettingsCache();
+    clearTrackedSettingsCache();
+
+    const { tools } = createToolHarness();
+    const tool = tools.get("settings_get");
+
+    // Trust-gated list with global set -> source G, effective = global only, scopes.project keeps file value
+    for (const key of ["outside_symlinks_cwd_allowlist", "dangerous_command_allowlist"] as const) {
+      const entry = JSON.parse(
+        (await tool.execute(`t-${key}`, { key }, undefined, undefined, { cwd: projectDir })).content[0].text,
+      ).setting;
+      assert.equal(entry.source, "G", `${key} source`);
+      const globalEntries = key === "outside_symlinks_cwd_allowlist" ? ["/sym/global-a"] : ["sudo global-*"];
+      assert.deepEqual(entry.effective, globalEntries, `${key} effective`);
+      assert.deepEqual(entry.scopes.project, projectVals[key], `${key} scopes.project still reflects file value`);
+      assert.ok(entry.set_in.includes("project"), `${key} set_in includes project`);
+    }
+
+    // Trust-gated list with global unset -> source D, effective empty
+    const oca = JSON.parse(
+      (await tool.execute("t-oca", { key: "outside_cwd_allowlist" }, undefined, undefined, { cwd: projectDir })).content[0].text,
+    ).setting;
+    assert.equal(oca.source, "D");
+    assert.deepEqual(oca.effective, []);
+    assert.deepEqual(oca.scopes.project, ["/srv/project-x"]);
+
+    // restricted_folders unions unconditionally even when the project file is tracked
+    const rf = JSON.parse(
+      (await tool.execute("t-rf", { key: "restricted_folders" }, undefined, undefined, { cwd: projectDir })).content[0].text,
+    ).setting;
+    assert.equal(rf.source, "P+G");
+    assert.deepEqual(rf.effective, ["/rf/global-a", "/rf/project-x"]);
+  });
+
+  it("keeps global restricted_folders effective when project sets an empty list", async () => {
+    writeGlobal({ restricted_folders: ["/rf/global-a"] });
+    writeProject({ restricted_folders: [] });
+    clearSettingsCache();
+
+    const { tools } = createToolHarness();
+    const entry = JSON.parse(
+      (await tools.get("settings_get").execute("e-rf", { key: "restricted_folders" }, undefined, undefined, { cwd: projectDir })).content[0].text,
+    ).setting;
+    assert.equal(entry.source, "G");
+    assert.deepEqual(entry.effective, ["/rf/global-a"]);
+    assert.deepEqual(entry.scopes.project, []);
+    assert.deepEqual(entry.set_in, ["project", "global"]);
+  });
+
+  it("does not inherit the parent repo's allowlists or restricted_folders into a nested git repo", () => {
+    writeProject({
+      outside_cwd_allowlist: ["/srv/project-x"],
+      outside_symlinks_cwd_allowlist: ["/sym/project-x"],
+      dangerous_command_allowlist: ["sudo project-*"],
+      restricted_folders: ["/rf/project-x"],
+      dco: true,
+    });
+    const nestedDir = join(projectDir, "nested");
+    mkdirSync(nestedDir);
+    execFileSync("git", ["init", "-q", "-b", "main"], { cwd: nestedDir, env: GIT_ENV, stdio: "ignore" });
+    clearSettingsCache();
+    clearTrackedSettingsCache();
+
+    // Regular keys still inherit bottom-to-top from the parent repo...
+    const layers = getEffectiveSettingsLayers(nestedDir);
+    assert.equal(layers.project.dco, true);
+    // ...but repo-anchored security lists never leak from the parent repo.
+    assert.equal(layers.project.outside_cwd_allowlist, undefined);
+    assert.equal(layers.project.outside_symlinks_cwd_allowlist, undefined);
+    assert.equal(layers.project.dangerous_command_allowlist, undefined);
+    assert.equal(layers.project.restricted_folders, undefined);
+
+    for (const key of ["outside_cwd_allowlist", "restricted_folders"] as const) {
+      const entry = buildSettingBreakdown(nestedDir, key)!;
+      assert.equal(entry.source, "D", `${key} source`);
+      assert.deepEqual(entry.effective, [], `${key} effective`);
+      assert.equal(entry.scopes.project, null, `${key} scopes.project`);
+    }
+  });
+
+  it("settings_set on global outside_cwd_allowlist reports unioned effective and P+G source while untracked project also defines it (#1866)", async () => {
+    writeProject({ outside_cwd_allowlist: ["/srv/project-x"] });
+    const { tools } = createToolHarness();
+    const tool = tools.get("settings_set");
+    const approveCtx = { cwd: projectDir, hasUI: true, mode: "tui", ui: { select: async () => SETTINGS_APPROVAL_APPROVE } };
+
+    // Reset no-op on an unset global key returns the unioned breakdown (project-only so far)
+    const noop = JSON.parse(
+      (await tool.execute("u-noop", { action: "reset", key: "outside_cwd_allowlist", scope: "global" }, undefined, undefined, approveCtx)).content[0].text,
+    );
+    assert.equal(noop.ok, true);
+    assert.equal(noop.changed, false);
+    assert.equal(noop.source, "P");
+    assert.deepEqual(noop.effective, ["/srv/project-x"]);
+
+    // Updating global returns the unioned effective array with P+G source
+    const set = JSON.parse(
+      (await tool.execute("u-set", { action: "set", key: "outside_cwd_allowlist", scope: "global", value: ["/srv/global-y"] }, undefined, undefined, approveCtx)).content[0].text,
+    );
+    assert.equal(set.ok, true);
+    assert.equal(set.source, "P+G");
+    assert.deepEqual(set.effective, ["/srv/global-y", "/srv/project-x"]);
+    assert.deepEqual(
+      JSON.parse(readFileSync(globalSettingsFile, "utf8")).outside_cwd_allowlist,
+      ["/srv/global-y"],
+    );
+
+    // Resetting the project key falls back to the global-only union, and a second reset is a no-op
+    const reset = JSON.parse(
+      (await tool.execute("u-reset", { action: "reset", key: "outside_cwd_allowlist", scope: "project" }, undefined, undefined, approveCtx)).content[0].text,
+    );
+    assert.equal(reset.ok, true);
+    assert.equal(reset.source, "G");
+    assert.deepEqual(reset.effective, ["/srv/global-y"]);
+    const noop2 = JSON.parse(
+      (await tool.execute("u-noop2", { action: "reset", key: "outside_cwd_allowlist", scope: "project" }, undefined, undefined, approveCtx)).content[0].text,
+    );
+    assert.equal(noop2.changed, false);
+    assert.equal(noop2.source, "G");
+    assert.deepEqual(noop2.effective, ["/srv/global-y"]);
   });
 });

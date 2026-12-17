@@ -60,6 +60,10 @@ import {
   type SettingSource,
   type SettingsScope,
 } from "../orchestrator/project-settings.js";
+import {
+  isUnionedSecurityListKey,
+  resolveUnionedSecurityList,
+} from "../orchestrator/settings-tui-helpers.js";
 
 const log = createLogger("pidash-browser-ops");
 
@@ -116,7 +120,13 @@ export function buildSettingsPayload(cwd: string, scope: unknown): SettingsPaylo
       scope === "project" ? loadProjectSettings(cwd) : loadGlobalSettings()
     ) as Record<string, unknown>;
     const keys: SettingsKeyPayload[] = Object.entries(SETTINGS_KEYS).map(([key, def]) => {
-      const resolved = resolveSettingForScope(cwd, key, scope, snapshot);
+      const resolved =
+        scope === "project" && isUnionedSecurityListKey(key)
+          ? resolveUnionedSecurityList(cwd, key, {
+              global: (snapshot.global ?? {}) as Record<string, unknown>,
+              project: (snapshot.project ?? {}) as Record<string, unknown>,
+            })
+          : resolveSettingForScope(cwd, key, scope, snapshot);
       return {
         key,
         description: def.description,

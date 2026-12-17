@@ -10,6 +10,7 @@ import {
   SETTINGS_KEYS,
   cloneDefaultValue,
   formatHostResourcesHint,
+  getCachedSettingsLayers,
   getEffectiveSettingsLayers,
   getFilePathForScope,
   getHostResources,
@@ -21,6 +22,7 @@ import {
   type SettingSource,
   type SettingsKeyDef,
 } from "./project-settings.js";
+import { projectSettingsTrust } from "./bash-policy.js";
 import { createLogger } from "../shared/logger.js";
 
 const log = createLogger("settings_tui");
@@ -163,6 +165,105 @@ export interface SettingBreakdown {
 
 const OUTSIDE_CWD_RANK: Record<string, number> = { allow: 0, ask: 1, deny: 2 };
 
+/** Security allowlists where global always applies and project applies only when untracked. */
+const TRUST_GATED_UNION_LIST_KEYS: ReadonlySet<string> = new Set([
+  "outside_cwd_allowlist",
+  "outside_symlinks_cwd_allowlist",
+  "dangerous_command_allowlist",
+]);
+
+/** Security lists where global and project always union unconditionally. */
+const UNCONDITIONAL_UNION_LIST_KEYS: ReadonlySet<string> = new Set([
+  "restricted_folders",
+]);
+
+/** Return true when `key` is a security `string_list` whose runtime value unions global and project scopes. */
+export function isUnionedSecurityListKey(key: string): boolean {
+  return TRUST_GATED_UNION_LIST_KEYS.has(key) || UNCONDITIONAL_UNION_LIST_KEYS.has(key);
+}
+
+function extractStringListEntries(raw: unknown, trim: boolean): string[] {
+  if (!Array.isArray(raw)) return [];
+  const entries: string[] = [];
+  for (const item of raw) {
+    if (typeof item !== "string") continue;
+    const normalized = trim ? item.trim() : item;
+    if (normalized.length > 0) entries.push(normalized);
+  }
+  return entries;
+}
+
+export interface UnionedSecurityListResolution {
+  value: string[];
+  source: SettingSource;
+  projectTrusted: boolean;
+  globalContributes: boolean;
+  projectContributes: boolean;
+}
+
+/**
+ * Compute the exact runtime-effective union for a merged security `string_list` key:
+ * - `outside_cwd_allowlist`, `outside_symlinks_cwd_allowlist`, `dangerous_command_allowlist`:
+ *   global + project (only when `projectSettingsTrust(cwd) === "untracked"`), deduplicated preserving order.
+ * - `restricted_folders`: global + project unconditionally, deduplicated preserving order.
+ */
+export function resolveUnionedSecurityList(
+  cwd: string,
+  key: string,
+  layers?: { global: Record<string, unknown>; project: Record<string, unknown> },
+): UnionedSecurityListResolution {
+  const resolvedLayers = layers ?? (getCachedSettingsLayers(cwd, { verifyFresh: true }) as {
+    global: Record<string, unknown>;
+    project: Record<string, unknown>;
+  });
+  // `dangerous_command_allowlist` matches raw non-empty glob strings; path/folder lists trim entries.
+  const trim = key !== "dangerous_command_allowlist";
+  const globalEntries = extractStringListEntries(resolvedLayers.global[key], trim);
+  const rawProjectEntries = extractStringListEntries(resolvedLayers.project[key], trim);
+  // Skip the git ls-files trust check when the project file defines no entries for this key.
+  const projectTrusted =
+    UNCONDITIONAL_UNION_LIST_KEYS.has(key) ||
+    rawProjectEntries.length === 0 ||
+    projectSettingsTrust(cwd) === "untracked";
+  const projectEntries = projectTrusted ? rawProjectEntries : [];
+
+  const seen = new Set<string>();
+  const combined: string[] = [];
+  for (const entry of [...globalEntries, ...projectEntries]) {
+    if (seen.has(entry)) continue;
+    seen.add(entry);
+    combined.push(entry);
+  }
+
+  const globalContributes = globalEntries.length > 0;
+  const projectContributes = projectEntries.length > 0;
+  const source: SettingSource =
+    projectContributes && globalContributes
+      ? "P+G"
+      : projectContributes
+        ? "P"
+        : globalContributes
+          ? "G"
+          : "D";
+
+  log.debug("resolveUnionedSecurityList", {
+    key,
+    source,
+    count: combined.length,
+    projectTrusted,
+    globalContributes,
+    projectContributes,
+  });
+
+  return {
+    value: combined,
+    source,
+    projectTrusted,
+    globalContributes,
+    projectContributes,
+  };
+}
+
 /** Build a structured per-scope breakdown for a single known setting key (model/API-safe redacted). */
 export function buildSettingBreakdown(
   cwd: string,
@@ -223,6 +324,10 @@ export function buildSettingBreakdown(
       source = "E";
       effectiveRaw = inheritedMode;
     }
+  } else if (isUnionedSecurityListKey(key)) {
+    const unioned = resolveUnionedSecurityList(cwd, key, resolvedLayers);
+    source = unioned.source;
+    effectiveRaw = unioned.value;
   } else if (hasProject) {
     source = "P";
     effectiveRaw = resolvedLayers.project[key];
@@ -516,6 +621,7 @@ export function sourceGlyph(
   switch (source) {
     case "P": return theme.fg("success", "P");
     case "G": return theme.fg("accent", "G");
+    case "P+G": return theme.fg("accent", "P+G");
     case "E": return theme.fg("warning", "E");
     case "D": return theme.fg("dim", "D");
     default:  return theme.fg("dim", "?");

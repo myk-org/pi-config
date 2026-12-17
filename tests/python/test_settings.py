@@ -15,6 +15,7 @@ from click.testing import CliRunner
 from myk_pi_tools.cli import cli
 from myk_pi_tools.settings import commands as settings_commands
 from myk_pi_tools.settings.commands import (
+    _UNIONED_SECURITY_LIST_KEYS,
     ENV_BY_KEY,
     LEGACY_MIGRATED_SUFFIX,
     LEGACY_SETTINGS_FILENAME,
@@ -1790,3 +1791,150 @@ def test_ancestor_inheritance_emits_debug_log(
     messages = [r.getMessage() for r in caplog.records if r.levelno == logging.DEBUG]
     assert any("setting_inherited_from_ancestor key=dco" in m for m in messages)
     assert any("setting_inherited_from_ancestor key=outside_cwd_access" in m for m in messages)
+
+
+# --- Issue #1866: unioned security lists (TS `resolveUnionedSecurityList` parity) ---
+
+_UNIONED_KEYS = tuple(sorted(_UNIONED_SECURITY_LIST_KEYS))
+_TRUST_GATED_KEYS = (
+    "outside_cwd_allowlist",
+    "outside_symlinks_cwd_allowlist",
+    "dangerous_command_allowlist",
+)
+
+
+def _clean_git_env() -> dict[str, str]:
+    """Git env with ambient GIT_* config removed so repo state is fully controlled by the test."""
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    env.update(
+        GIT_CONFIG_GLOBAL="/dev/null",
+        GIT_CONFIG_SYSTEM="/dev/null",
+        GIT_AUTHOR_NAME="Test",
+        GIT_AUTHOR_EMAIL="test@example.com",
+        GIT_COMMITTER_NAME="Test",
+        GIT_COMMITTER_EMAIL="test@example.com",
+    )
+    return env
+
+
+def _git_init_clean(repo: Path) -> None:
+    """Real `git init` with a clean git env; the project settings file stays untracked."""
+    subprocess.run(
+        ["git", "init", "-q", "-b", "main", str(repo)],
+        check=True,
+        capture_output=True,
+        env=_clean_git_env(),
+    )
+
+
+def _write_global_settings(home: Path, settings: dict[str, object]) -> None:
+    global_pi = home / ".pi"
+    global_pi.mkdir(parents=True, exist_ok=True)
+    (global_pi / "pi-config-settings.json").write_text(json.dumps(settings), encoding="utf-8")
+
+
+@pytest.mark.parametrize("key", _UNIONED_KEYS)
+def test_unioned_security_list_unions_global_then_untracked_project(
+    key: str,
+    _isolated_settings: Path,
+    tmp_path: Path,
+) -> None:
+    """Global entries first, then untracked project entries, deduplicated (Issue #1866)."""
+    _git_init_clean(_isolated_settings)
+    _write_global_settings(tmp_path / "home", {key: ["/global-first", "/shared"]})
+    _write_project_settings(_isolated_settings, {key: ["/project-only", "/shared"]})
+    assert get_setting(key, cwd=_isolated_settings) == ["/global-first", "/shared", "/project-only"]
+
+
+@pytest.mark.parametrize(
+    ("key", "expected"),
+    [
+        ("outside_cwd_allowlist", ["/entry"]),
+        ("outside_symlinks_cwd_allowlist", ["/entry"]),
+        ("restricted_folders", ["/entry"]),
+        # dangerous_command_allowlist preserves raw entries: only truly empty strings are dropped.
+        ("dangerous_command_allowlist", ["  /entry  ", "   "]),
+    ],
+)
+def test_unioned_security_list_trims_all_but_dangerous_commands(
+    key: str,
+    expected: list[str],
+    _isolated_settings: Path,
+) -> None:
+    _git_init_clean(_isolated_settings)
+    _write_project_settings(_isolated_settings, {key: ["  /entry  ", "", "   "]})
+    assert get_setting(key, cwd=_isolated_settings) == expected
+
+
+@pytest.mark.parametrize(
+    ("key", "expected"),
+    [
+        ("outside_cwd_allowlist", ["/global-first", "/shared"]),
+        ("outside_symlinks_cwd_allowlist", ["/global-first", "/shared"]),
+        ("dangerous_command_allowlist", ["/global-first", "/shared"]),
+        # restricted_folders unions global + tracked project entries unconditionally.
+        ("restricted_folders", ["/global-first", "/shared", "/project-only"]),
+    ],
+)
+def test_unioned_security_list_tracked_project_excluded_except_restricted_folders(
+    key: str,
+    expected: list[str],
+    _isolated_settings: Path,
+    tmp_path: Path,
+) -> None:
+    _git_init_clean(_isolated_settings)
+    _write_global_settings(tmp_path / "home", {key: ["/global-first", "/shared"]})
+    _write_project_settings(_isolated_settings, {key: ["/project-only", "/shared"]})
+    settings_file = _isolated_settings / ".pi" / "pi-config-settings.json"
+    subprocess.run(
+        ["git", "-C", str(_isolated_settings), "add", "-f", "--", str(settings_file)],
+        check=True,
+        capture_output=True,
+        env=_clean_git_env(),
+    )
+    assert get_setting(key, cwd=_isolated_settings) == expected
+
+
+@pytest.mark.parametrize("key", _TRUST_GATED_KEYS)
+def test_unioned_security_list_symlinked_pi_dir_fails_closed(
+    key: str,
+    _isolated_settings: Path,
+    tmp_path: Path,
+) -> None:
+    _write_global_settings(tmp_path / "home", {key: ["/global-first"]})
+    outside_pi = tmp_path / "outside-pi"
+    outside_pi.mkdir()
+    (outside_pi / "pi-config-settings.json").write_text(json.dumps({key: ["/outside"]}), encoding="utf-8")
+    (_isolated_settings / ".pi").symlink_to(outside_pi, target_is_directory=True)
+    assert get_setting(key, cwd=_isolated_settings) == ["/global-first"]
+
+
+@pytest.mark.parametrize("key", _TRUST_GATED_KEYS)
+def test_unioned_security_list_symlinked_settings_file_fails_closed(
+    key: str,
+    _isolated_settings: Path,
+    tmp_path: Path,
+) -> None:
+    _write_global_settings(tmp_path / "home", {key: ["/global-first"]})
+    pi_dir = _isolated_settings / ".pi"
+    pi_dir.mkdir()
+    outside = tmp_path / "outside-settings.json"
+    outside.write_text(json.dumps({key: ["/outside"]}), encoding="utf-8")
+    (pi_dir / "pi-config-settings.json").symlink_to(outside)
+    assert get_setting(key, cwd=_isolated_settings) == ["/global-first"]
+
+
+def test_empty_project_restricted_folders_keeps_global_entries(_isolated_settings: Path, tmp_path: Path) -> None:
+    _write_global_settings(tmp_path / "home", {"restricted_folders": ["/global-first"]})
+    _write_project_settings(_isolated_settings, {"restricted_folders": []})
+    assert get_setting("restricted_folders", cwd=_isolated_settings) == ["/global-first"]
+
+
+@pytest.mark.parametrize("key", _UNIONED_KEYS)
+def test_nested_repo_does_not_inherit_parent_unioned_security_lists(key: str, _nested_settings: Path) -> None:
+    parent = _nested_settings / "parent"
+    _init_repo(parent)
+    _write_project_settings(parent, {key: ["/parent-only"]})
+    nested = parent / "services" / "app"
+    _init_repo(nested)
+    assert get_setting(key, cwd=nested) == []
