@@ -1416,6 +1416,8 @@ export function clearSettingsCache(): void {
   projectRootsCache.clear();
   warnedInvalidBoolEnvs.clear();
   inheritedLogged.clear();
+  untrustedProjectFileCache.clear();
+  untrustedProjectFileWarned.clear();
 }
 
 function readCachedLayerByKey(
@@ -2019,6 +2021,71 @@ export function getSettingEnvValue(key: string): AnySettingValue | undefined {
   return parseEnvSetting(key, def) as AnySettingValue | undefined;
 }
 
+const UNTRACKED_PROJECT_ONLY_KEYS: ReadonlySet<string> = new Set([
+  "decision_model_enabled",
+  "decision_model_provider",
+  "decision_model_id",
+  "decision_model_timeout_ms",
+]);
+
+const untrustedProjectFileCache = new Map<string, { untrusted: boolean; expiresAt: number }>();
+const untrustedProjectFileWarned = new Set<string>();
+const UNTRUSTED_PROJECT_CACHE_TTL_MS = 30_000;
+
+/**
+ * Return `true` when a project settings file is git-tracked, traverses a symlink,
+ * or cannot be verified via git (fail-closed). Untracked local files and non-git
+ * directories return `false` so local user project overrides still work while
+ * cloned repos cannot smuggle `decision_model_*` settings (#1856).
+ */
+function isProjectSettingsFileUntrusted(root: string, filePath: string): boolean {
+  const now = Date.now();
+  const cached = untrustedProjectFileCache.get(filePath);
+  if (cached && cached.expiresAt > now) {
+    return cached.untrusted;
+  }
+  const dirLstat = (() => {
+    try {
+      return lstatSync(dirname(filePath));
+    } catch {
+      return null;
+    }
+  })();
+  const fileLstat = (() => {
+    try {
+      return lstatSync(filePath);
+    } catch {
+      return null;
+    }
+  })();
+  if ((dirLstat && dirLstat.isSymbolicLink()) || (fileLstat && fileLstat.isSymbolicLink())) {
+    untrustedProjectFileCache.set(filePath, { untrusted: true, expiresAt: now + UNTRUSTED_PROJECT_CACHE_TTL_MS });
+    return true;
+  }
+  try {
+    const out = execFileSync("git", ["ls-files", "--error-unmatch", filePath], {
+      cwd: root,
+      encoding: "utf8",
+      timeout: 3000,
+      stdio: ["ignore", "pipe", "pipe"],
+    }).trim();
+    if (out) {
+      untrustedProjectFileCache.set(filePath, { untrusted: true, expiresAt: now + UNTRUSTED_PROJECT_CACHE_TTL_MS });
+      return true;
+    }
+    return false;
+  } catch (err: any) {
+    const status = typeof err?.status === "number" ? err.status : null;
+    const stderr = String(err?.stderr ?? "");
+    // Exit 1 (untracked) or exit 128 ("not a git repository") means the file is NOT git-tracked.
+    if (status === 1 || (status === 128 && /not a git repository/i.test(stderr))) {
+      return false;
+    }
+    // Transient git failure -> fail closed for this lookup without caching.
+    return true;
+  }
+}
+
 /**
  * Resolve a setting value and its winning source (`P` | `E` | `G` | `D`) through the
  * single coordinated cache and schema validator. Returns `null` for unknown keys.
@@ -2094,6 +2161,17 @@ export function resolveSetting(
       if (projectLayer === null) continue;
       const projectVal = (projectLayer.parsed as Record<string, unknown>)[key];
       if (projectVal !== undefined) {
+        if (UNTRACKED_PROJECT_ONLY_KEYS.has(key) && projectLayer.file && isProjectSettingsFileUntrusted(root, projectLayer.file)) {
+          if (!untrustedProjectFileWarned.has(projectLayer.file)) {
+            untrustedProjectFileWarned.add(projectLayer.file);
+            log.warn("decision_model_project_setting_ignored_untrusted", {
+              key,
+              file: projectLayer.file,
+              reason: "git-tracked or symlinked project settings file cannot enable/reconfigure decision_model_*",
+            });
+          }
+          continue;
+        }
         if (i > 0) {
           logAncestorInheritanceOnce(immediateRoot, key, projectLayer.file);
         }

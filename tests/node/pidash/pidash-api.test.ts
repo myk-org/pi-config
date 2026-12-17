@@ -1654,6 +1654,30 @@ describe("pidash loopback /api/* surface", () => {
               costUsd: 0.00042,
               lastError: "HTTP 503: temporary outage",
               lastUpdatedAt: "2026-12-17T10:05:00.000Z",
+              advisorPreGate: {
+                skippedClean: 4,
+                escalated: 1,
+                fallbacks: 0,
+                estimatedTokensSaved: 1800,
+                lastAttribution: "[decision-model: google/gemini-decision-2 · skip-clean]",
+                lastDecisionAt: "2026-12-17T10:05:00.000Z",
+              },
+              agentRouter: {
+                classifications: 3,
+                agreements: 2,
+                suggestions: 1,
+                fallbacks: 0,
+                lastSuggestedAgent: "ts-expert",
+                lastConfidence: 0.89,
+                lastAttribution: "[decision-model: google/gemini-decision-2 · suggest:ts-expert]",
+                lastRoutedAt: "2026-12-17T10:04:00.000Z",
+              },
+              bashCalls: 3,
+              bashBlocks: 1,
+              bashFallbacks: 1,
+              injectionScans: 2,
+              injectionDetections: 1,
+              injectionFallbacks: 0,
               memoryTelemetry: {
                 contradictionVerifications: 4,
                 contradictionsDetected: 1,
@@ -1692,6 +1716,30 @@ describe("pidash loopback /api/* surface", () => {
               costUsd: 0.00018,
               lastError: null,
               lastUpdatedAt: "2026-12-17T10:06:00.000Z",
+              advisorPreGate: {
+                skippedClean: 2,
+                escalated: 1,
+                fallbacks: 1,
+                estimatedTokensSaved: 950,
+                lastAttribution: "[decision-model: google/gemini-decision-2 · escalate]",
+                lastDecisionAt: "2026-12-17T10:06:00.000Z",
+              },
+              agentRouter: {
+                classifications: 2,
+                agreements: 1,
+                suggestions: 1,
+                fallbacks: 1,
+                lastSuggestedAgent: "python-expert",
+                lastConfidence: 0.92,
+                lastAttribution: "[decision-model: google/gemini-decision-2 · route:python-expert]",
+                lastRoutedAt: "2026-12-17T10:06:00.000Z",
+              },
+              bashCalls: 2,
+              bashBlocks: 1,
+              bashFallbacks: 0,
+              injectionScans: 1,
+              injectionDetections: 0,
+              injectionFallbacks: 1,
               memoryTelemetry: {
                 contradictionVerifications: 2,
                 contradictionsDetected: 1,
@@ -1739,6 +1787,23 @@ describe("pidash loopback /api/* surface", () => {
     assert.equal(dm.stats.totalInputTokens, 6000);
     assert.equal(dm.stats.costUsd, 0.0006);
     assert.equal(dm.stats.lastError, "HTTP 503: temporary outage");
+    assert.equal(dm.advisorPreGate.skippedClean, 6);
+    assert.equal(dm.advisorPreGate.escalated, 2);
+    assert.equal(dm.advisorPreGate.fallbacks, 1);
+    assert.equal(dm.advisorPreGate.estimatedTokensSaved, 2750);
+    assert.equal(dm.advisorPreGate.lastAttribution, "[decision-model: google/gemini-decision-2 · escalate]");
+    assert.equal(dm.agentRouter.classifications, 5);
+    assert.equal(dm.agentRouter.agreements, 3);
+    assert.equal(dm.agentRouter.suggestions, 2);
+    assert.equal(dm.agentRouter.fallbacks, 1);
+    assert.equal(dm.agentRouter.lastSuggestedAgent, "python-expert");
+    assert.equal(dm.agentRouter.lastConfidence, 0.92);
+    assert.equal(dm.stats.bashCalls, 5);
+    assert.equal(dm.stats.bashBlocks, 2);
+    assert.equal(dm.stats.bashFallbacks, 1);
+    assert.equal(dm.stats.injectionScans, 3);
+    assert.equal(dm.stats.injectionDetections, 1);
+    assert.equal(dm.stats.injectionFallbacks, 1);
     assert.equal(dm.memoryTelemetry.contradictionVerifications, 6);
     assert.equal(dm.memoryTelemetry.contradictionsDetected, 2);
     assert.equal(dm.memoryTelemetry.blockedInjectionWrites, 2);
@@ -1765,9 +1830,11 @@ describe("pidash loopback /api/* surface", () => {
     });
     assert.equal(remoteDmRes.response.statusCode, 200);
     assert.equal(remoteDmRes.response.json().stats.calls, 5);
+    assert.equal(remoteDmRes.response.json().advisorPreGate.skippedClean, 4);
+    assert.equal(remoteDmRes.response.json().agentRouter.classifications, 3);
   });
 
-  it("isolates /api/decision-model counters per project without leaking unrelated project stats (#1857)", async () => {
+  it("isolates /api/decision-model counters per project without leaking unrelated project stats (#1857, #1858)", async () => {
     const { router } = setupDecisionModelRouter();
     const otherRepoDir = path.join(tmpRoot, "unrelated-repo");
     fs.mkdirSync(otherRepoDir, { recursive: true });
@@ -1775,13 +1842,23 @@ describe("pidash loopback /api/* surface", () => {
       urlPath: `/api/decision-model?cwd=${encodeURIComponent(otherRepoDir)}`,
     });
     assert.equal(otherDmRes.response.statusCode, 200);
-    assert.equal(otherDmRes.response.json().stats.calls, 0);
-    assert.equal(otherDmRes.response.json().stats.totalInputTokens, 0);
-    assert.equal(otherDmRes.response.json().stats.costUsd, 0);
-    assert.equal(otherDmRes.response.json().memoryTelemetry.skippedTrivialDreams, 0);
+    const otherDm = otherDmRes.response.json();
+    assert.equal(otherDm.stats.calls, 0);
+    assert.equal(otherDm.stats.totalInputTokens, 0);
+    assert.equal(otherDm.stats.costUsd, 0);
+    assert.equal(otherDm.stats.bashCalls, 0);
+    assert.equal(otherDm.stats.bashBlocks, 0);
+    assert.equal(otherDm.stats.bashFallbacks, 0);
+    assert.equal(otherDm.stats.injectionScans, 0);
+    assert.equal(otherDm.stats.injectionDetections, 0);
+    assert.equal(otherDm.stats.injectionFallbacks, 0);
+    assert.equal(otherDm.stats.lastError, null);
+    assert.equal(otherDm.advisorPreGate.skippedClean, 0);
+    assert.equal(otherDm.agentRouter.classifications, 0);
+    assert.equal(otherDm.memoryTelemetry.skippedTrivialDreams, 0);
   });
 
-  it("includes decision_model summary on /api/security (#1857)", async () => {
+  it("includes decision_model summary on /api/security (#1857, #1858)", async () => {
     const { repoDir, router } = setupDecisionModelRouter();
     const secRes = await invokeRouter(router, {
       urlPath: `/api/security?cwd=${encodeURIComponent(repoDir)}`,
@@ -1795,6 +1872,15 @@ describe("pidash loopback /api/* surface", () => {
     assert.equal(sec.decision_model.calls, 8);
     assert.equal(sec.decision_model.flagged, 3);
     assert.equal(sec.decision_model.fallbacks, 1);
+    assert.equal(sec.advisor.preGate.skippedClean, 6);
+    assert.equal(sec.decision_model.advisorPreGate.estimatedTokensSaved, 2750);
+    assert.equal(sec.decision_model.agentRouter.classifications, 5);
+    assert.equal(sec.decision_model.bashCalls, 5);
+    assert.equal(sec.decision_model.bashBlocks, 2);
+    assert.equal(sec.decision_model.bashFallbacks, 1);
+    assert.equal(sec.decision_model.injectionScans, 3);
+    assert.equal(sec.decision_model.injectionDetections, 1);
+    assert.equal(sec.decision_model.injectionFallbacks, 1);
   });
 
   it("includes decisionModel summary and all four Decision Model keys on /api/settings (#1857)", async () => {
@@ -1820,6 +1906,7 @@ describe("pidash loopback /api/* surface", () => {
       const entry = setData.settings.find((s: any) => s.key === key);
       assert.ok(entry, `expected ${key} in /api/settings`);
       assert.equal(entry.category, "Decision Model");
+      assert.equal("terminal_only" in entry, false);
     }
   });
 

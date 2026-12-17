@@ -201,6 +201,14 @@ You can explicitly clear an override with `null`:
 
 This skips agent frontmatter (`provider`, `model`, `thinking`) and default `agent_provider`/`agent_model` settings so that specialist always follows the current session.
 
+### Opt-in semantic specialist agent intent router (`decision_model_enabled`)
+
+When `decision_model_enabled` is `true`, `extensions/orchestrator/agent-router.ts` builds a dynamic `choice` classification question (`classifySpecialistAgent(taskText, cwd, ctx)`) directly from all discovered specialist agents (`agents/`, `~/.pi/agent/agents/`, and `.pi/agents/`), automatically excluding internal-only workflow reviewers (`code-reviewer-*`, `issue-reviewer-*`, `reviewer`).
+
+- Custom user and project specialists with a clear one-sentence `description:` frontmatter are automatically included in the classifier's option criteria.
+- Single-agent `subagent` dispatches emit non-blocking routing telemetry and hints (`agree` vs `suggest`) attributed with `[decision-model: <provider>/<model>]` without ever blocking dispatch or overriding an explicitly chosen `agent` or `model`.
+- When `decision_model_enabled` is `false` or on any classifier error/timeout, `classifySpecialistAgent()` returns `null` cleanly with zero impact on dispatch. Inspect live router telemetry (`classifications`, `agreements`, `suggestions`, `fallbacks`, last suggested agent) on PiDash's Decision Model card or `GET /api/decision-model`.
+
 ### Prefer workflow agents for long or structured jobs
 
 If the agent needs multiple phases, parallel reviewers, scheduled runs, or background execution, put it behind a workflow instead of normal chat routing. See [Creating Slash Commands](custom-slash-commands.html) and [Running Background Agents and Scheduled Tasks](async-agents-and-cron.html) for details.

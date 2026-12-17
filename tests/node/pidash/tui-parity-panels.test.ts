@@ -1607,8 +1607,8 @@ describe("DiscordStatusSection (#1810)", () => {
   });
 });
 
-describe("DecisionModelSection (#1857)", () => {
-  it("formatDecisionModelCopyText returns fallback label for null status and pretty JSON otherwise", () => {
+describe("DecisionModelSection (#1857, #1858)", () => {
+  it("formatDecisionModelCopyText formats status JSON or unavailable fallback", () => {
     assert.equal(formatDecisionModelCopyText(null), "Decision Model status unavailable");
     const sample = {
       cwd: "/repo",
@@ -1628,6 +1628,30 @@ describe("DecisionModelSection (#1857)", () => {
         costUsd: 0.0005,
         lastError: null,
         lastUpdatedAt: "2026-12-17T12:00:00.000Z",
+        advisorPreGate: {
+          skippedClean: 0,
+          escalated: 0,
+          fallbacks: 0,
+          estimatedTokensSaved: 0,
+          lastAttribution: null,
+          lastDecisionAt: null,
+        },
+        agentRouter: {
+          classifications: 0,
+          agreements: 0,
+          suggestions: 0,
+          fallbacks: 0,
+          lastSuggestedAgent: null,
+          lastConfidence: null,
+          lastAttribution: null,
+          lastRoutedAt: null,
+        },
+        bashCalls: 6,
+        bashBlocks: 1,
+        bashFallbacks: 1,
+        injectionScans: 4,
+        injectionDetections: 1,
+        injectionFallbacks: 0,
       },
     };
     const formatted = formatDecisionModelCopyText(sample);
@@ -1635,7 +1659,7 @@ describe("DecisionModelSection (#1857)", () => {
     assert.ok(formatted.includes("\n"));
   });
 
-  it("renders collapsed by default with a visible Copy button and full details when expanded", async () => {
+  it("renders collapsed by default with expandable advisor pre-gate and router telemetry", async () => {
     const { container } = installReactDomShim();
     const origFetch = globalThis.fetch;
     let requestedUrl = "";
@@ -1661,6 +1685,30 @@ describe("DecisionModelSection (#1857)", () => {
             costUsd: 0.00064,
             lastError: "HTTP 503: upstream timeout",
             lastUpdatedAt: "2026-12-17T12:15:00.000Z",
+            advisorPreGate: {
+              skippedClean: 7,
+              escalated: 2,
+              fallbacks: 1,
+              estimatedTokensSaved: 3150,
+              lastAttribution: "[decision-model: google/gemini-decision-2 · skip-clean]",
+              lastDecisionAt: "2026-12-17T12:14:00.000Z",
+            },
+            agentRouter: {
+              classifications: 4,
+              agreements: 3,
+              suggestions: 1,
+              fallbacks: 0,
+              lastSuggestedAgent: "ts-expert",
+              lastConfidence: 0.91,
+              lastAttribution: "[decision-model: google/gemini-decision-2 · suggest:ts-expert]",
+              lastRoutedAt: "2026-12-17T12:15:00.000Z",
+            },
+            bashCalls: 7,
+            bashBlocks: 2,
+            bashFallbacks: 1,
+            injectionScans: 5,
+            injectionDetections: 1,
+            injectionFallbacks: 0,
             memoryTelemetry: {
               contradictionVerifications: 7,
               contradictionsDetected: 2,
@@ -1691,7 +1739,7 @@ describe("DecisionModelSection (#1857)", () => {
         undefined,
       );
 
-      // Expand and verify full counters, provider/model, latency, cost, and lastError
+      // Expand and verify full counters, provider/model, latency, cost, security Stage-B/injection counters, and lastError
       await act(async () => {
         toggle?.dispatchEvent(new MouseEvent("click", { bubbles: true }));
       });
@@ -1707,6 +1755,12 @@ describe("DecisionModelSection (#1857)", () => {
       assert.match(text, /Avg Latency:\s*192\.5ms/);
       assert.match(text, /Input Tokens:\s*6400/);
       assert.match(text, /\$0\.000640/);
+      assert.match(text, /Bash Stage B:\s*7/);
+      assert.match(text, /Bash Blocked:\s*2/);
+      assert.match(text, /Bash Fallbacks:\s*1/);
+      assert.match(text, /Injection Scans:\s*5/);
+      assert.match(text, /Injections Detected:\s*1/);
+      assert.match(text, /Injection Fallbacks:\s*0/);
       assert.match(text, /HTTP 503: upstream timeout/);
       assert.match(text, /Contradictions Checked:\s*7\s*\(2 found\)/);
       assert.match(text, /Blocked Injections:\s*1/);
@@ -1714,6 +1768,112 @@ describe("DecisionModelSection (#1857)", () => {
       assert.match(text, /Filtered Procedures:\s*9/);
       assert.match(text, /Standing Rejected:\s*3/);
       assert.match(text, /Promotions Classified:\s*5/);
+      assert.match(text, /Advisor Pre-Gate/);
+      assert.match(text, /Skipped Clean:\s*7/);
+      assert.match(text, /Escalated:\s*2/);
+      assert.match(text, /Est\. Tokens Saved:\s*3150/);
+      assert.match(text, /\[decision-model: google\/gemini-decision-2 · skip-clean\]/);
+      assert.match(text, /Agent Router/);
+      assert.match(text, /Classified:\s*4/);
+      assert.match(text, /Agreements:\s*3/);
+      assert.match(text, /Suggestions:\s*1/);
+      assert.match(text, /ts-expert \(91%\)/);
+      assert.match(text, /\[decision-model: google\/gemini-decision-2 · suggest:ts-expert\]/);
+      const advCopyBtn = elements(container, "button").find((b) => b.getAttribute("title") === "Copy Advisor Pre-Gate telemetry JSON");
+      const routerCopyBtn = elements(container, "button").find((b) => b.getAttribute("title") === "Copy Agent Router telemetry JSON");
+      assert.ok(advCopyBtn, "expected Copy button on Advisor Pre-Gate section");
+      assert.ok(routerCopyBtn, "expected Copy button on Agent Router section");
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+  });
+
+  it("ignores stale out-of-order fetch responses after activeCwd changes", async () => {
+    const { container } = installReactDomShim();
+    const origFetch = globalThis.fetch;
+    let resolveFirst!: (value: any) => void;
+    let fetchCount = 0;
+
+    globalThis.fetch = ((url: RequestInfo | URL) => {
+      fetchCount += 1;
+      const urlStr = String(url);
+      if (fetchCount === 1) {
+        return new Promise((resolve) => {
+          resolveFirst = resolve;
+        });
+      }
+      return Promise.resolve({
+        ok: true,
+        json: async () => ({
+          cwd: "/repo/new",
+          enabled: true,
+          configured: true,
+          provider: "provider-b",
+          modelId: "model-b",
+          timeoutMs: 2500,
+          stats: {
+            calls: 2,
+            flagged: 0,
+            fallbacks: 0,
+            avgLatencyMs: 90,
+            totalLatencyMs: 180,
+            totalInputTokens: 400,
+            totalTokens: 400,
+            costUsd: 0,
+            lastError: null,
+            lastUpdatedAt: "2026-12-17T12:20:00.000Z",
+          },
+          _url: urlStr,
+        }),
+      });
+    }) as any;
+
+    try {
+      const root = createRoot(container);
+      mounted.push(root);
+      await act(async () => {
+        root.render(createElement(DecisionModelSection, { activeCwd: "/repo/old" }));
+      });
+      await act(async () => {
+        root.render(createElement(DecisionModelSection, { activeCwd: "/repo/new" }));
+      });
+      // Resolve the older request AFTER the newer request already completed
+      await act(async () => {
+        resolveFirst({
+          ok: true,
+          json: async () => ({
+            cwd: "/repo/old",
+            enabled: true,
+            configured: true,
+            provider: "provider-a",
+            modelId: "model-a",
+            timeoutMs: 2500,
+            stats: {
+              calls: 99,
+              flagged: 10,
+              fallbacks: 5,
+              avgLatencyMs: 500,
+              totalLatencyMs: 49500,
+              totalInputTokens: 99999,
+              totalTokens: 99999,
+              costUsd: 1,
+              lastError: "stale error",
+              lastUpdatedAt: "2026-12-17T11:00:00.000Z",
+            },
+          }),
+        });
+      });
+
+      const toggle = elements(container, "button").find((b) => b.getAttribute("aria-expanded") !== null);
+      await act(async () => {
+        toggle?.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+      });
+      const details = elements(container, "div").find((d) => d.getAttribute("data-decision-model-details") === "true");
+      assert.ok(details);
+      const text = details.textContent ?? "";
+      assert.ok(text.includes("provider-b/model-b"));
+      assert.equal(text.includes("provider-a/model-a"), false);
+      assert.equal(text.includes("stale error"), false);
     } finally {
       globalThis.fetch = origFetch;
     }

@@ -59,14 +59,16 @@ pi-config/
 │   │   ├── cron.ts                   # /cron scheduled tasks and session/project scope handling
 │   │   ├── dreaming.ts              # Background memory consolidation (inspired by OpenClaw) + memory_dream tool
 │   │   ├── skill-maintenance.ts     # /adopt-skill + skill_adopt tool, marked-skill write guard, in-turn nudge, provenance + one-line notice, silent procedure-candidates.jsonl Dreaming queue (#1582, #1636)
-│   │   ├── bash-policy.ts           # Deep bash enforcement policy — unified shell lexing/scanning, DANGEROUS_RULES, git/conflict/trailer/dangerous evaluation
-│   │   ├── enforcement.ts           # Thin enforcement hook adapter over bash-policy.ts, restricted-folders.ts, cwd-boundary.ts, tool-permissions.ts, enforcement-rules.ts, and pi-config-review-state.ts
+│   │   ├── bash-policy.ts           # Deep bash enforcement policy — unified shell lexing/scanning, DANGEROUS_RULES, Stage-A deterministic mechanics (`evaluateBashStageA`) and Stage-B static checks (`evaluateBashStageBStatic`, `handleDecisionFlaggedDangerousBash`)
+│   │   ├── bash-decision-stage.ts   # 2-stage bash security coordinator (Stage A deterministic context + escaping-symlink map; Stage B 1-call bundled 4-question decision model with automatic static fallback & attribution) (#1856)
+│   │   ├── enforcement.ts           # Thin enforcement hook adapter over bash-decision-stage.ts, bash-policy.ts, restricted-folders.ts, cwd-boundary.ts, tool-permissions.ts, enforcement-rules.ts, and pi-config-review-state.ts
 │   │   ├── enforcement-rules.ts     # Enforcement rules engine — trigger matching + action execution for memory-based enforcement
-│   │   ├── restricted-folders.ts    # Symlink-safe, boundary-safe restricted_folders gate, tiered session/SQLite approval grants, and /forget-approvals (#1416)
-│   │   ├── cwd-boundary.ts          # Working-directory boundary guard (`outside_cwd_access`: allow/ask/deny) enforcing tool-layer + explicit bash path checks (#1732)
+│   │   ├── restricted-folders.ts    # Symlink-safe, boundary-safe restricted_folders gate, Stage-A HMAC-SHA256 grant checks, Stage-B decision handler, and /forget-approvals (#1416, #1856)
+│   │   ├── cwd-boundary.ts          # Working-directory boundary guard (`outside_cwd_access`: allow/ask/deny), escaping-symlink map builder (`buildEscapingSymlinkMap`), Stage-A file-tool `realpathSync`, and Stage-B decision handler (#1732, #1856)
 │   │   ├── tool-permissions.ts      # Declarative last-match-wins glob tool_permissions, Pi 1.6 annotations selectors, per-host fetch_content approvals, and HMAC SQLite grants (#1450)
-│   │   ├── secret-obfuscation.ts    # Opt-in reversible secret obfuscation for context/tool_result (via redaction-spans.ts) and tool_call placeholder restoration (#1413, #1582)
-│   │   ├── untrusted-content.ts     # Delimiter-neutralized <untrusted_tool_result> data fencing for external web/MCP tool results (#1576)
+│   │   ├── secret-obfuscation.ts    # Opt-in reversible secret obfuscation for context/tool_result (via redaction-spans.ts) and tool_call placeholder restoration (#1413, #1582; 100% local/static)
+│   │   ├── untrusted-content.ts     # Delimiter-neutralized <untrusted_tool_result> data fencing + opt-in decision-model indirect prompt-injection scanner (`prompt_injection` quarantine banner) (#1576, #1856)
+│   │   ├── external-code-risk.ts    # Reusable 0-3 decision-model risk pre-screen helper (`classifyExternalCodeRisk`) for external scripts, SKILL.md, and postinstall hooks alongside `security-auditor` (#1856)
 │   │   ├── extended-autocomplete.ts  # Slash command argument completions (agents, branches, PRs, tags)
 │   │   ├── github-autocomplete.ts   # GitHub issue # autocomplete provider
 │   │   ├── git-helpers.ts           # Git, PR, and worktree query utilities
@@ -88,7 +90,8 @@ pi-config/
 │   │   ├── auto-compact.ts              # Opt-in percentage-based LLM auto-compaction trigger on agent_settled (`auto_compact_threshold_pct`, #1486) with pending-message deferral logging (#1762)
 │   │   ├── compaction-guard.ts          # Fail-soft compaction input-budget guard on `session_before_compact` — Stage 1 bulky tool/thinking/bash elision + Stage 2 block capping & oldest-message head-trimming so summarization never starves output tokens (#1762)
 │   │   ├── magic-keywords.ts            # Per-turn thinking magic keywords (`ultrathink` / `chillax`) with strict prose-only parser and single-turn restore (#1418)
-│   │   ├── advisor.ts                   # Opt-in background read-only advisor/watchdog model (`advisor_enabled`, `advisor_model` provider/model-id, `advisor_interval_turns`) (#1419)
+│   │   ├── advisor.ts                   # Opt-in background read-only advisor/watchdog model (`advisor_enabled`, `advisor_model` provider/model-id, `advisor_interval_turns`) with opt-in decision-model pre-gate (`needs_advisor_intervention`, threshold `>= 0.65`) (#1419, #1858)
+│   │   ├── agent-router.ts              # Opt-in dynamic specialist agent intent router (`classifySpecialistAgent`, `observeSubagentRouting`) over discovered specialist agents (excluding internal reviewers) with non-blocking telemetry/hints and decision-model attribution (#1858)
 │   │   ├── usage-recording.ts           # Off-transcript session usage recording via Pi 1.8.0+ `pi.appendUsage()` for ephemeral subagents, async/cron/dream workers, and advisor (#1641)
 │   │   ├── snapshots.ts                 # Git-backed per-turn shadow-tree snapshots with `/undo` and `/redo` commands (`turn_snapshots`) (#1449)
 │   │   ├── qa-overlay.ts                # `/qa` human Q&A reader overlay (`qa_overlay_shortcut`), 1-key `pasteToEditor()` quoting (`r`, `1`–`9`), and 1-line buried-answer widget hint (#1453)
