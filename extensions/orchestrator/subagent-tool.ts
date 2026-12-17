@@ -87,12 +87,24 @@ async function getTaskStore(sessionId?: string): Promise<any> {
 import { autoMarkInProgress, autoCompleteTask, resolveTaskStorePath, type AsyncKillOrigin } from "./async-agents.js";
 import { getSetting } from "./project-settings.js";
 import { checkSyncLimit } from "./sync-limit.js";
-import { resolveAgentModelProvider } from "./resolve-agent-model.js";
+import {
+  addSubagentModelOverrideSessionGrant,
+  clearSubagentModelOverrideSessionGrants,
+  detectSubagentModelOverrideConflict,
+  hasSubagentModelOverrideSessionGrant,
+  resolveAgentModelProvider,
+  type SubagentModelOverrideConflict,
+} from "./resolve-agent-model.js";
 import { buildSubagentChildSpec, type SubagentModelRegistryLike } from "./subagent-child-spec.js";
 import { parseModelOverride, mergeModelOverride } from "./parse-model-override.js";
 import { clockHHMM, formatElapsedDuration, getPiInvocation, getProjectTmpDir } from "./utils.js";
 
-export { resolveAgentModelProvider, parseModelOverride, checkSyncLimit };
+export {
+  resolveAgentModelProvider,
+  parseModelOverride,
+  checkSyncLimit,
+  clearSubagentModelOverrideSessionGrants,
+};
 
 // ── Constants ────────────────────────────────────────────────────────────
 
@@ -845,6 +857,314 @@ export function registerSubagentTool(
   // TUI or pidash browser, first answer wins.
   const bridgedUi = createBridgedUi(pi);
 
+  const MODEL_OVERRIDE_ALLOW_ONCE = "Allow once";
+  const MODEL_OVERRIDE_ALLOW_SESSION = "Allow for this session";
+  const MODEL_OVERRIDE_USE_CONFIGURED = "Use configured override instead";
+  const MODEL_OVERRIDE_DENY = "Deny";
+
+  function getSubagentSessionId(ctx: any): string | null {
+    try {
+      const id = ctx?.sessionManager?.getSessionId?.();
+      return typeof id === "string" && id.trim() !== "" ? id.trim() : null;
+    } catch {
+      return null;
+    }
+  }
+
+  // Clear session-scoped explicit model-override grants on session reset/switch/shutdown
+  // while preserving them across `/reload` (same session continuing).
+  let activeModelOverrideSessionId: string | null = null;
+  pi.on("session_start", (event: any, ctx: any) => {
+    const reason = typeof event?.reason === "string" ? event.reason : "unknown";
+    const nextSid = getSubagentSessionId(ctx);
+    if (reason === "reload") {
+      if (nextSid) activeModelOverrideSessionId = nextSid;
+      return;
+    }
+    if (reason === "new" || reason === "resume" || reason === "fork") {
+      const clearedPrev = activeModelOverrideSessionId
+        ? clearSubagentModelOverrideSessionGrants(activeModelOverrideSessionId)
+        : 0;
+      const clearedNext =
+        nextSid && nextSid !== activeModelOverrideSessionId
+          ? clearSubagentModelOverrideSessionGrants(nextSid)
+          : 0;
+      if (clearedPrev + clearedNext > 0) {
+        log.debug("subagent_model_override_grants_cleared", {
+          reason: `session_start:${reason}`,
+          cleared: clearedPrev + clearedNext,
+        });
+      }
+    } else if (activeModelOverrideSessionId && nextSid && activeModelOverrideSessionId !== nextSid) {
+      const clearedPrev = clearSubagentModelOverrideSessionGrants(activeModelOverrideSessionId);
+      if (clearedPrev > 0) {
+        log.debug("subagent_model_override_grants_cleared", {
+          reason: `session_start:${reason}`,
+          cleared: clearedPrev,
+        });
+      }
+    }
+    activeModelOverrideSessionId = nextSid;
+  });
+
+  pi.on("session_shutdown", (event: any, ctx: any) => {
+    if (event?.reason === "reload") return;
+    const sid = getSubagentSessionId(ctx);
+    const clearedSid = sid ? clearSubagentModelOverrideSessionGrants(sid) : 0;
+    const clearedActive =
+      activeModelOverrideSessionId && activeModelOverrideSessionId !== sid
+        ? clearSubagentModelOverrideSessionGrants(activeModelOverrideSessionId)
+        : 0;
+    activeModelOverrideSessionId = null;
+    if (clearedSid + clearedActive > 0) {
+      log.debug("subagent_model_override_grants_cleared", {
+        reason: `session_shutdown:${event?.reason ?? "unknown"}`,
+        cleared: clearedSid + clearedActive,
+      });
+    }
+  });
+
+  type ModelOverrideGateStep = {
+    agentName: string;
+    agent: AgentConfig | undefined;
+    stepCwd: string;
+    stepExplicit: { model?: string; provider?: string } | undefined;
+  };
+
+  async function enforceModelOverrideGate(
+    mode: "single" | "parallel" | "chain",
+    steps: ModelOverrideGateStep[],
+    parentModelId: string | undefined,
+    parentProvider: string | undefined,
+    ctx: any,
+    signal: AbortSignal | undefined,
+    mkd: (mode: "single" | "parallel" | "chain") => (results: SingleResult[]) => SubagentDetails,
+  ): Promise<
+    | { ok: true; explicits: Array<{ model?: string; provider?: string } | undefined> }
+    | { ok: false; response: { content: Array<{ type: "text"; text: string }>; details: SubagentDetails; isError: true } }
+  > {
+    const explicits = steps.map((s) => s.stepExplicit);
+    const groups = new Map<string, { conflict: SubagentModelOverrideConflict; indices: number[] }>();
+
+    for (let i = 0; i < steps.length; i++) {
+      const step = steps[i];
+      const conflict = detectSubagentModelOverrideConflict(
+        step.agentName,
+        step.agent,
+        parentModelId,
+        parentProvider,
+        step.stepCwd,
+        step.stepExplicit,
+      );
+      if (!conflict) continue;
+      const key = JSON.stringify([
+        conflict.agentName,
+        conflict.configuredProvider ?? "",
+        conflict.configuredModel ?? "",
+        conflict.requestedProvider ?? "",
+        conflict.requestedModel ?? "",
+      ]);
+      const existing = groups.get(key);
+      if (existing) {
+        existing.indices.push(i);
+      } else {
+        groups.set(key, { conflict, indices: [i] });
+      }
+    }
+
+    if (groups.size === 0) {
+      return { ok: true, explicits };
+    }
+
+    const distinctConflicts = [...groups.values()];
+
+    if (!hasInteractiveTui(ctx)) {
+      log.info("subagent_model_override_blocked_non_tui", {
+        mode,
+        conflicts: distinctConflicts.map(({ conflict }) => ({
+          agent: conflict.agentName,
+          configured: conflict.configuredLabel,
+          requested: conflict.requestedLabel,
+        })),
+        hasUI: Boolean(ctx?.hasUI),
+        ctxMode: (ctx as any)?.mode ?? null,
+        supervisedComsPeer: process.env.PI_COMS_SUPERVISED_PEER === "1",
+        subagentChild: process.env.PI_SUBAGENT_CHILD === "1",
+      });
+      const text =
+        distinctConflicts.length === 1
+          ? `Blocked: agent_overrides["${distinctConflicts[0].conflict.agentName}"] is configured (${distinctConflicts[0].conflict.configuredLabel}), ` +
+            `and overriding it with explicit model "${distinctConflicts[0].conflict.requestedLabel}" requires interactive TUI approval, ` +
+            `which is unavailable in this headless/non-TUI session. Omit \`model\` to use the configured override.`
+          : `Blocked: explicit model override requires interactive TUI approval, which is unavailable in this headless/non-TUI session (` +
+            `${distinctConflicts
+              .map(({ conflict }) => `${conflict.agentName}: configured ${conflict.configuredLabel}, requested ${conflict.requestedLabel}`)
+              .join("; ")}` +
+            `). Omit \`model\` to use the configured agent_overrides.`;
+      return {
+        ok: false,
+        response: {
+          content: [{ type: "text", text }],
+          details: mkd(mode)([]),
+          isError: true,
+        },
+      };
+    }
+
+    const sessionId = getSubagentSessionId(ctx);
+    if (sessionId) activeModelOverrideSessionId = sessionId;
+
+    for (const { conflict, indices } of distinctConflicts) {
+      if (
+        hasSubagentModelOverrideSessionGrant(
+          sessionId,
+          conflict.agentName,
+          conflict.requestedProvider,
+          conflict.requestedModel,
+        )
+      ) {
+        log.debug("subagent_model_override_session_grant_used", {
+          mode,
+          agent: conflict.agentName,
+          configured: conflict.configuredLabel,
+          requested: conflict.requestedLabel,
+        });
+        continue;
+      }
+
+      if (signal?.aborted) {
+        log.info("subagent_model_override_aborted", {
+          mode,
+          agent: conflict.agentName,
+          configured: conflict.configuredLabel,
+          requested: conflict.requestedLabel,
+        });
+        return {
+          ok: false,
+          response: {
+            content: [
+              {
+                type: "text",
+                text: "Canceled: subagent call was aborted before model-override approval.",
+              },
+            ],
+            details: mkd(mode)([]),
+            isError: true,
+          },
+        };
+      }
+
+      const title =
+        `Subagent model override for "${conflict.agentName}"\n` +
+        `Configured override (agent_overrides): ${conflict.configuredLabel}\n` +
+        `Requested explicit model: ${conflict.requestedLabel}`;
+      const choice = await bridgedUi.select(
+        ctx,
+        title,
+        [
+          MODEL_OVERRIDE_ALLOW_ONCE,
+          MODEL_OVERRIDE_ALLOW_SESSION,
+          MODEL_OVERRIDE_USE_CONFIGURED,
+          MODEL_OVERRIDE_DENY,
+        ],
+        { blockedKind: "permission" },
+      );
+
+      if (choice === MODEL_OVERRIDE_ALLOW_ONCE) {
+        log.info("subagent_model_override_allowed_once", {
+          mode,
+          agent: conflict.agentName,
+          configured: conflict.configuredLabel,
+          requested: conflict.requestedLabel,
+        });
+        continue;
+      }
+
+      if (choice === MODEL_OVERRIDE_ALLOW_SESSION) {
+        const persisted = addSubagentModelOverrideSessionGrant(
+          sessionId,
+          conflict.agentName,
+          conflict.requestedProvider,
+          conflict.requestedModel,
+        );
+        log.info("subagent_model_override_allowed_session", {
+          mode,
+          agent: conflict.agentName,
+          configured: conflict.configuredLabel,
+          requested: conflict.requestedLabel,
+          persisted,
+        });
+        continue;
+      }
+
+      if (choice === MODEL_OVERRIDE_USE_CONFIGURED) {
+        for (const idx of indices) {
+          explicits[idx] = undefined;
+        }
+        log.info("subagent_model_override_use_configured", {
+          mode,
+          agent: conflict.agentName,
+          configured: conflict.configuredLabel,
+          requested: conflict.requestedLabel,
+          stepCount: indices.length,
+        });
+        continue;
+      }
+
+      const afkState = getAfkState(ctx);
+      if (choice === undefined && afkState.afkActive) {
+        log.info("subagent_model_override_deferred_afk", {
+          mode,
+          agent: conflict.agentName,
+          configured: conflict.configuredLabel,
+          requested: conflict.requestedLabel,
+          afkScope: afkState.afkScope,
+          afkReason: afkState.afkReason,
+        });
+        return {
+          ok: false,
+          response: {
+            content: [
+              {
+                type: "text",
+                text:
+                  `Canceled: explicit model override (${conflict.requestedLabel}) for "${conflict.agentName}" ` +
+                  `(configured: ${conflict.configuredLabel}) was not approved.\n\n${buildAfkDeferredApprovalNote(afkState)}`,
+              },
+            ],
+            details: mkd(mode)([]),
+            isError: true,
+          },
+        };
+      }
+
+      log.info("subagent_model_override_denied", {
+        mode,
+        agent: conflict.agentName,
+        configured: conflict.configuredLabel,
+        requested: conflict.requestedLabel,
+        choice: choice ?? "cancelled",
+      });
+      return {
+        ok: false,
+        response: {
+          content: [
+            {
+              type: "text",
+              text:
+                `Denied: explicit model override (${conflict.requestedLabel}) for "${conflict.agentName}" was not approved. ` +
+                `Configured agent_overrides["${conflict.agentName}"] is ${conflict.configuredLabel} — omit \`model\` to use the configured override.`,
+            },
+          ],
+          details: mkd(mode)([]),
+          isError: true,
+        },
+      };
+    }
+
+    return { ok: true, explicits };
+  }
+
   function getSafeParentThinkingLevel(): ThinkingLevel | undefined {
     try {
       const current = pi.getThinkingLevel?.();
@@ -910,6 +1230,7 @@ export function registerSubagentTool(
     autoPromotion?: SyncAutoPromotion,
     signal?: AbortSignal,
     preResolvedStepAgents?: AgentConfig[][],
+    stepExplicits?: Array<{ model?: string; provider?: string } | undefined>,
   ) {
     const rawSteps = (params.chain ?? []) as Array<{ agent: string; task: string; cwd: string; taskId?: string }>;
     const steps = rawSteps.map((s) => ({
@@ -976,7 +1297,7 @@ export function registerSubagentTool(
         projectCwd: ctx?.cwd,
         sessionId: ctx?.sessionManager?.getSessionId?.(),
         persistSession: params.persistSession,
-        explicit,
+        explicit: stepExplicits ? stepExplicits[i] : explicit,
         // Durable so a reload can report the chain it can no longer continue.
         chain: {
           steps: steps.map(st => ({ agent: st.agent, task: st.task, cwd: st.cwd, taskId: st.taskId })),
@@ -1049,9 +1370,10 @@ export function registerSubagentTool(
     autoPromotion?: SyncAutoPromotion,
     signal?: AbortSignal,
     preResolvedStepAgents?: AgentConfig[][],
+    stepExplicits?: Array<{ model?: string; provider?: string } | undefined>,
   ) {
     if (params.chain && params.chain.length > 0) {
-      return executeAsyncChain(params, agents, mkd, parentModelId, parentProvider, ctx, explicit, autoPromotion, signal, preResolvedStepAgents);
+      return executeAsyncChain(params, agents, mkd, parentModelId, parentProvider, ctx, explicit, autoPromotion, signal, preResolvedStepAgents, stepExplicits);
     }
 
     // Parallel async — spawn each task as a separate async agent
@@ -1116,8 +1438,9 @@ export function registerSubagentTool(
       const groupId = normalizedTasks.length > 1
         ? `group-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`
         : undefined;
-      for (const t of normalizedTasks) {
-        const taskExplicit = mergeModelOverride(t.model, explicit);
+      for (let i = 0; i < normalizedTasks.length; i++) {
+        const t = normalizedTasks[i];
+        const taskExplicit = stepExplicits ? stepExplicits[i] : mergeModelOverride(t.model, explicit);
         const r = spawnAsyncAgent(t.agent, t.task, t.cwd, agents, {
           fireAndForget: autoPromotion ? false : params.fireAndForget,
           name: t.name,
@@ -1377,6 +1700,7 @@ export function registerSubagentTool(
     explicit?: { model?: string; provider?: string },
     projectCwd?: string,
     thinkingContext?: SubagentThinkingContext,
+    stepExplicits?: Array<{ model?: string; provider?: string } | undefined>,
   ) {
     const results: SingleResult[] = [];
     let prev = "";
@@ -1445,7 +1769,7 @@ export function registerSubagentTool(
         parentModelId,
         parentProvider,
         params.persistSession,
-        explicit,
+        stepExplicits ? stepExplicits[i] : explicit,
         (s as any).name,
         pi,
         thinkingContext,
@@ -1502,6 +1826,7 @@ export function registerSubagentTool(
     explicit?: { model?: string; provider?: string },
     projectCwd?: string,
     thinkingContext?: SubagentThinkingContext,
+    taskExplicits?: Array<{ model?: string; provider?: string } | undefined>,
   ) {
     if (params.tasks.length > MAX_PARALLEL_TASKS)
       return {
@@ -1587,7 +1912,7 @@ export function registerSubagentTool(
         const label = t.name || t.agent;
         activeAgents.add(label);
         updateWorking();
-        const taskExplicit = mergeModelOverride(t.model, explicit);
+        const taskExplicit = taskExplicits ? taskExplicits[i] : mergeModelOverride(t.model, explicit);
         const r = await runSingleAgent(
           agents,
           t.agent,
@@ -2226,7 +2551,50 @@ export function registerSubagentTool(
         }
       }
 
-      const explicit = explicitOverride;
+      const executionMode: "chain" | "parallel" | "single" = hasChain
+        ? "chain"
+        : hasTasks
+          ? "parallel"
+          : "single";
+
+      const gateSteps: ModelOverrideGateStep[] = hasChain
+        ? params.chain!.map((s, i) => ({
+            agentName: s.agent,
+            agent: (chainStepDiscoveries?.[i]?.agents ?? agents).find((a) => a.name === s.agent),
+            stepCwd: s.cwd || fallbackCwd,
+            stepExplicit: mergeModelOverride((s as any).model, explicitOverride),
+          }))
+        : hasTasks
+          ? params.tasks!.map((t) => ({
+              agentName: t.agent,
+              agent: agents.find((a) => a.name === t.agent),
+              stepCwd: t.cwd || fallbackCwd,
+              stepExplicit: mergeModelOverride(t.model, explicitOverride),
+            }))
+          : [
+              {
+                agentName: params.agent!,
+                agent: agents.find((a) => a.name === params.agent),
+                stepCwd: params.cwd || fallbackCwd,
+                stepExplicit: explicitOverride,
+              },
+            ];
+
+      const modelOverrideGate = await enforceModelOverrideGate(
+        executionMode,
+        gateSteps,
+        parentModelId,
+        parentProvider,
+        ctx,
+        signal,
+        mkd,
+      );
+      if (!modelOverrideGate.ok) {
+        return modelOverrideGate.response;
+      }
+
+      const explicit = hasSingle ? modelOverrideGate.explicits[0] : explicitOverride;
+      const stepExplicits = hasChain || hasTasks ? modelOverrideGate.explicits : undefined;
 
       // Async mode — spawn in background and return immediately
       if (effectiveAsync) {
@@ -2241,6 +2609,7 @@ export function registerSubagentTool(
           autoPromotion,
           signal,
           chainStepDiscoveries?.map((d) => d.agents),
+          stepExplicits,
         );
       }
 
@@ -2254,12 +2623,12 @@ export function registerSubagentTool(
 
       // Chain mode
       if (params.chain && params.chain.length > 0) {
-        return await executeChain(params, agents, mkd, signal, onUpdate, activeAgents, updateWorking, parentModelId, parentProvider, sessionId, explicit, projectCwd, thinkingContext);
+        return await executeChain(params, agents, mkd, signal, onUpdate, activeAgents, updateWorking, parentModelId, parentProvider, sessionId, explicit, projectCwd, thinkingContext, stepExplicits);
       }
 
       // Parallel mode
       if (params.tasks && params.tasks.length > 0) {
-        return await executeParallel(params, agents, mkd, signal, onUpdate, activeAgents, updateWorking, parentModelId, parentProvider, sessionId, explicit, projectCwd, thinkingContext);
+        return await executeParallel(params, agents, mkd, signal, onUpdate, activeAgents, updateWorking, parentModelId, parentProvider, sessionId, explicit, projectCwd, thinkingContext, stepExplicits);
       }
 
       // Single mode

@@ -387,7 +387,7 @@ export PI_DECISION_MODEL_TIMEOUT_MS=2500
 
 | Resolution priority | Model / Provider | Thinking level |
 |---|---|---|
-| 1 | Explicit call override (`subagent(model=...)`) | `agent_overrides[name].thinking` (`null` → inherit parent session) |
+| 1 | Explicit call override (`subagent(model=...)` — gated when overriding a non-null `agent_overrides[name]` provider/model) | `agent_overrides[name].thinking` (`null` → inherit parent session) |
 | 2 | `agent_overrides[name]` (`null` → parent) | Agent frontmatter (`thinking`) |
 | 3 | Agent frontmatter (`provider`, `model`) | Parent session active thinking level (clamped to target model) |
 | 4 | `agent_provider` / `agent_model` | — |
@@ -414,6 +414,8 @@ export PI_DECISION_MODEL_TIMEOUT_MS=2500
   }
 }
 ```
+
+> **Note:** When `agent_overrides[name]` sets a non-null `provider` or `model` and a `subagent` call supplies a different explicit `model` (single, `tasks[]`, or `chain[]`, sync or async), interactive TUI sessions prompt with **Allow once**, **Allow for this session** (scoped per `(agent, provider/model)`, cleared on `/forget-approvals` and session reset/switch), **Use configured override instead**, or **Deny** (AFK defers cleanly). Headless/non-TUI sessions fail closed. Calls omitting `model`, matching the configured override, or targeting agents with no non-null provider/model override pass through without prompting.
 
 See [Managing Custom Agents](managing-custom-agents.html) for details.
 
