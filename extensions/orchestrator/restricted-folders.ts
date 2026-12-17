@@ -30,6 +30,7 @@ import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 import { existsSync, lstatSync, mkdirSync, readFileSync, readlinkSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, join, parse, resolve, sep } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { formatDecisionModelAttribution } from "../shared/decision-model.js";
 import { acquireTokenFileLock } from "../shared/file-lock.js";
 import { createLogger, type Logger } from "../shared/logger.js";
@@ -894,6 +895,106 @@ function reconcileScopeFloor(
     bucket.generation = Math.max(bucket.generation, readCurrentGen());
   }
   return normalized;
+}
+
+function readVerifiedProjectAttestationGenReadOnly(
+  cwd: string,
+  projectFolders: readonly string[],
+): number | null {
+  let db: DatabaseSync | null = null;
+  try {
+    const dbPath = getProjectStateDbPath(cwd);
+    if (!existsSync(dbPath)) return null;
+    const keyPath = getApprovalHmacKeyPath();
+    const key = readApprovalHmacKey(keyPath);
+    if (!key) return null;
+    const projSettingsPath = resolveCanonicalPath(getSettingsPath(cwd), cwd);
+    db = new DatabaseSync(dbPath, { readOnly: true });
+    const row = db
+      .prepare("SELECT payload FROM kv_state WHERE store_key = ?")
+      .get(FLOOR_ATTEST_STORE_KEY) as { payload?: string } | undefined;
+    if (!row || typeof row.payload !== "string") return null;
+    const map = JSON.parse(row.payload) as Record<string, RestrictedFoldersAttestation> | null;
+    const projAttest = map?.[projSettingsPath];
+    if (
+      projAttest &&
+      verifyFloorAttestationSig(key, "project", projSettingsPath, projAttest.generation, projectFolders, projAttest.sig)
+    ) {
+      return projAttest.generation;
+    }
+    return null;
+  } catch {
+    return null;
+  } finally {
+    try {
+      db?.close();
+    } catch {
+      /* ignore close errors */
+    }
+  }
+}
+
+function projectScopeFloorReadOnly(
+  floorKey: string,
+  diskEntries: readonly string[],
+  readVerifiedGen: () => number | null,
+): string[] {
+  const seen = new Set<string>();
+  const normalized: string[] = [];
+  for (const entry of diskEntries) {
+    if (typeof entry !== "string") continue;
+    const trimmed = entry.trim();
+    if (!trimmed || seen.has(trimmed)) continue;
+    seen.add(trimmed);
+    normalized.push(trimmed);
+  }
+
+  const bucket = getRestrictedFoldersFloor().get(floorKey);
+  if (!bucket) return normalized;
+
+  let missingFromDisk = false;
+  for (const prev of bucket.entries) {
+    if (!seen.has(prev)) {
+      missingFromDisk = true;
+      break;
+    }
+  }
+  if (!missingFromDisk) return normalized;
+
+  const attestedGen = readVerifiedGen();
+  if (attestedGen !== null && attestedGen > bucket.generation) {
+    return normalized;
+  }
+
+  for (const prev of bucket.entries) {
+    if (!seen.has(prev)) {
+      seen.add(prev);
+      normalized.push(prev);
+    }
+  }
+  return normalized;
+}
+
+/**
+ * Project effective global and project `restricted_folders` including this process's
+ * monotonic floor without mutating floor state or opening SQLite writable.
+ */
+export function resolveEffectiveRestrictedFoldersScopesReadOnly(
+  cwd: string,
+  globalDiskEntries: readonly string[],
+  projectDiskEntries: readonly string[],
+): { global: string[]; project: string[] } {
+  const global = projectScopeFloorReadOnly(
+    GLOBAL_FLOOR_KEY,
+    globalDiskEntries,
+    () => readVerifiedGlobalAttestationGen(cwd, globalDiskEntries),
+  );
+  const project = projectScopeFloorReadOnly(
+    resolveProjectFloorKey(cwd),
+    projectDiskEntries,
+    () => readVerifiedProjectAttestationGenReadOnly(cwd, projectDiskEntries),
+  );
+  return { global, project };
 }
 
 /**

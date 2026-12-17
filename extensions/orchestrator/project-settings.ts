@@ -110,7 +110,7 @@ export type SettingValue<K extends SettingKey> =
 export type ProjectSettings = { [K in SettingKey]?: SettingValue<K> };
 export type AnySettingValue = boolean | string | number | string[] | AgentOverrides | ToolPermissions;
 export type SettingsScope = "project" | "global";
-export type SettingSource = "P" | "G" | "E" | "D";
+export type SettingSource = "P" | "G" | "P+G" | "E" | "D";
 
 export interface SettingsKeyDef {
   description: string;
@@ -1935,8 +1935,21 @@ export function getCachedSettingsLayers(
 }
 
 /**
+ * Security `string_list` keys whose runtime enforcement anchors strictly to the immediate
+ * repository root (`getSettingsPath(cwd)`) and unions with global — never inherited from
+ * ancestor repositories or overridden by subfolder `.pi/` files.
+ */
+const REPO_ANCHORED_UNION_LIST_KEYS: ReadonlySet<string> = new Set([
+  "dangerous_command_allowlist",
+  "restricted_folders",
+  "outside_cwd_allowlist",
+  "outside_symlinks_cwd_allowlist",
+]);
+
+/**
  * Return parsed global settings and effective project settings merged across the bounded
- * canonical ancestor chain (`nested > parent > grandparent`, `global_only` excluded, and
+ * canonical ancestor chain (`nested > parent > grandparent`, `global_only` excluded,
+ * repo-anchored unioned security lists read strictly from the immediate repo root, and
  * most-restrictive-wins for `outside_cwd_access`).
  */
 export function getEffectiveSettingsLayers(
@@ -1951,12 +1964,19 @@ export function getEffectiveSettingsLayers(
   for (const layer of layers) {
     for (const [key, val] of Object.entries(layer.parsed as Record<string, unknown>)) {
       if (val === undefined) continue;
-      if (key === "outside_cwd_access") continue;
+      if (key === "outside_cwd_access" || REPO_ANCHORED_UNION_LIST_KEYS.has(key)) continue;
       const def = SETTINGS_KEYS[key];
       if (!def || def.global_only) continue;
       if (!(key in merged)) {
         merged[key] = val;
       }
+    }
+  }
+
+  const immediateProject = readCachedLayer("project", cwd, verifyFresh).parsed as Record<string, unknown>;
+  for (const key of REPO_ANCHORED_UNION_LIST_KEYS) {
+    if (immediateProject[key] !== undefined) {
+      merged[key] = immediateProject[key];
     }
   }
 

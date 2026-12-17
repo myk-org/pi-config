@@ -24,6 +24,7 @@ import {
 } from "../../../extensions/orchestrator/skill-maintenance.js";
 import { DEFAULT_MAX_REDACTION_SPANS } from "../../../extensions/shared/redaction-spans.js";
 import { makeTempDir } from "../helpers/temp-dirs.js";
+import { withSubagentChildEnv } from "../helpers/subagent-env.js";
 
 const cleanups: Array<() => void> = [];
 function tempDir(prefix: string): string {
@@ -62,7 +63,9 @@ function createCuratorHarness(skills: RegisteredSkillInfo[] = []) {
   const emit = (event: string, payload: any, ctx: any) => {
     for (const fn of handlers.get(event) ?? []) fn(payload, ctx);
   };
-  registerSkillMaintenance(pi);
+  withSubagentChildEnv(undefined, () => {
+    registerSkillMaintenance(pi);
+  });
   return { emit, messages, notifications };
 }
 

@@ -4,6 +4,7 @@
  * `/new-session`, `/tasks`, `/worktrees`, `/usage`, `/mcp`, `/coms`, `/memory`, and read-only `/settings`).
  */
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import * as fs from "node:fs";
 import { createRequire } from "node:module";
 import * as os from "node:os";
@@ -60,6 +61,9 @@ import {
   parseWorktreeCustomId,
 } from "../../../extensions/pidash/discord-prompt-controls.ts";
 import type { WorktreeItem, WorktreeListPayload } from "../../../extensions/shared/types.ts";
+import { clearSettingsCache, setGlobalSettingsPath } from "../../../extensions/orchestrator/project-settings.ts";
+import { makeTempDir } from "../helpers/temp-dirs.js";
+import { isolatedGitEnv } from "../helpers/isolated-env.js";
 
 const discordJs = createRequire(import.meta.url)("discord.js");
 
@@ -988,6 +992,40 @@ describe("response formatters (#1843)", () => {
       assert.ok(choices.some((c) => c.value === "outside_cwd_access" && !c.name.includes("🔒")));
     } finally {
       fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("renders [P+G] and unioned effective entries when global + untracked project define outside_cwd_allowlist (#1866)", () => {
+    const projDir = makeTempDir("discord-settings-union-proj-");
+    const globalDir = makeTempDir("discord-settings-union-global-");
+    try {
+      execFileSync("git", ["init", "-q", "-b", "main"], { cwd: projDir, env: isolatedGitEnv(), stdio: "ignore" });
+      fs.mkdirSync(path.join(projDir, ".pi"), { recursive: true });
+      fs.writeFileSync(
+        path.join(projDir, ".pi", "pi-config-settings.json"),
+        JSON.stringify({ outside_cwd_allowlist: ["/srv/project-x"] }),
+        "utf8",
+      );
+      setGlobalSettingsPath(path.join(globalDir, "pi-config-settings.json"));
+      fs.writeFileSync(
+        path.join(globalDir, "pi-config-settings.json"),
+        JSON.stringify({ outside_cwd_allowlist: ["/srv/global-a"] }),
+        "utf8",
+      );
+      clearSettingsCache();
+
+      const keyView = formatSettingsResponse(projDir, { key: "outside_cwd_allowlist", sessionName: "demo" });
+      assert.match(keyView, /\[P\+G\]/);
+      assert.match(keyView, /\["\/srv\/global-a","\/srv\/project-x"\]/);
+
+      const summaryView = formatSettingsResponse(projDir, { sessionName: "demo" });
+      assert.match(summaryView, /\*\*\[P\+G\]\*\* `outside_cwd_allowlist`/);
+      assert.match(summaryView, /\["\/srv\/global-a","\/srv\/project-x"\]/);
+    } finally {
+      setGlobalSettingsPath(null);
+      clearSettingsCache();
+      fs.rmSync(projDir, { recursive: true, force: true });
+      fs.rmSync(globalDir, { recursive: true, force: true });
     }
   });
 

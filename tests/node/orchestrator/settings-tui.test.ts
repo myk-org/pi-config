@@ -1,5 +1,6 @@
 import { describe, it, beforeEach, afterEach } from "node:test";
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { SettingsList } from "@earendil-works/pi-tui";
@@ -8,6 +9,7 @@ import {
   SettingsOverlay,
   buildCategoryItems,
   buildSettingItems,
+  buildSettingRowTooltip,
   getSettingsListState,
 } from "../../../extensions/orchestrator/settings-tui.js";
 import {
@@ -38,7 +40,8 @@ import {
   getFilePathForScope,
 } from "../../../extensions/orchestrator/project-settings.js";
 import { makeTempDir } from "../helpers/temp-dirs.js";
-import { withIsolatedComsEnv } from "../helpers/isolated-env.js";
+import { isolatedGitEnv, withIsolatedComsEnv } from "../helpers/isolated-env.js";
+import { clearTrackedSettingsCache } from "../../../extensions/orchestrator/bash-policy.js";
 
 describe("detectSource & CATEGORIES schema integrity", () => {
   let tempDir: string;
@@ -503,5 +506,73 @@ describe("command guard, model pickers, submenus, and lazy metadata (#1267, #149
       rmSync(projectDir, { recursive: true, force: true });
       rmSync(globalDir, { recursive: true, force: true });
     }
+  });
+});
+
+describe("settings TUI union P+G display (#1866)", () => {
+  const GIT_ENV = isolatedGitEnv();
+  let projectDir: string;
+  let globalDir: string;
+  const mockTheme = { fg: (color: string, text: string) => `[${color}:${text}]` } as any;
+
+  beforeEach(() => {
+    projectDir = makeTempDir("settings-tui-union-proj-");
+    mkdirSync(join(projectDir, ".pi"), { recursive: true });
+    execFileSync("git", ["init", "-q", "-b", "main"], { cwd: projectDir, env: GIT_ENV, stdio: "ignore" });
+    globalDir = makeTempDir("settings-tui-union-global-");
+    setGlobalSettingsPath(join(globalDir, "pi-config-settings.json"));
+    clearSettingsCache();
+    clearTrackedSettingsCache();
+  });
+
+  afterEach(() => {
+    clearTrackedSettingsCache();
+    setGlobalSettingsPath(null);
+    clearSettingsCache();
+    rmSync(projectDir, { recursive: true, force: true });
+    rmSync(globalDir, { recursive: true, force: true });
+  });
+
+  it("renders the P+G source glyph in accent", () => {
+    assert.equal(sourceGlyph("P+G", mockTheme), "[accent:P+G]");
+  });
+
+  it("shows P+G glyph and unioned count in project scope while global scope stays strictly isolated", () => {
+    writeFileSync(join(globalDir, "pi-config-settings.json"), JSON.stringify({ outside_cwd_allowlist: ["/srv/global-a"] }));
+    writeFileSync(join(projectDir, ".pi", "pi-config-settings.json"), JSON.stringify({ outside_cwd_allowlist: ["/srv/project-x"] }));
+    clearSettingsCache();
+
+    const idx = CATEGORIES.findIndex((c) => c.keys.includes("outside_cwd_allowlist"));
+    assert.ok(idx >= 0);
+
+    const projItem = buildCategoryItems(idx, projectDir, "project", mockTheme).find(
+      (i) => i.id === "outside_cwd_allowlist",
+    )!;
+    assert.match(projItem.label, /\[accent:P\+G\]/);
+    assert.equal(projItem.currentValue, "2 pattern(s)");
+
+    const globItem = buildCategoryItems(idx, projectDir, "global", mockTheme).find(
+      (i) => i.id === "outside_cwd_allowlist",
+    )!;
+    assert.match(globItem.label, /\[accent:G\]/);
+    assert.equal(globItem.currentValue, "1 pattern(s)");
+  });
+
+  it("buildSettingRowTooltip shows the P+G unioned effective line in project scope only", () => {
+    writeFileSync(join(globalDir, "pi-config-settings.json"), JSON.stringify({ restricted_folders: ["/rf/global-a"] }));
+    writeFileSync(join(projectDir, ".pi", "pi-config-settings.json"), JSON.stringify({ restricted_folders: ["/rf/project-x"] }));
+    clearSettingsCache();
+
+    const projTip = buildSettingRowTooltip("restricted_folders", projectDir, mockTheme, { editScope: "project" })!;
+    const projText = projTip.lines.join("\n");
+    assert.match(projText, /\[accent:P\+G\]/);
+    assert.match(projText, /\[accent:P\+G\].*2 pattern\(s\)/);
+    assert.match(projText, /active \(unioned\)/);
+
+    const globTip = buildSettingRowTooltip("restricted_folders", projectDir, mockTheme, { editScope: "global" })!;
+    const globText = globTip.lines.join("\n");
+    assert.doesNotMatch(globText, /P\+G/);
+    assert.doesNotMatch(globText, /unioned/);
+    assert.match(globText, /\[accent:G\]/);
   });
 });
