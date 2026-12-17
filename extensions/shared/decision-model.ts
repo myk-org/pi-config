@@ -161,6 +161,40 @@ export interface DecisionModelConfig {
   timeoutMs: number;
 }
 
+export interface AdvisorPreGateStats {
+  /** Number of advisor intervals skipped as clean by the decision-model pre-gate. */
+  skippedClean: number;
+  /** Number of advisor intervals escalated to the generative advisor_model. */
+  escalated: number;
+  /** Number of pre-gate errors/timeouts that fell back to the generative advisor_model. */
+  fallbacks: number;
+  /** Estimated generative advisor prompt tokens saved by skipping clean turns. */
+  estimatedTokensSaved: number;
+  /** Most recent pre-gate attribution tag (e.g. `[decision-model: provider/model · skip-clean]`). */
+  lastAttribution: string | null;
+  /** ISO timestamp of the most recent pre-gate decision. */
+  lastDecisionAt: string | null;
+}
+
+export interface AgentRouterStats {
+  /** Total specialist agent classifications completed. */
+  classifications: number;
+  /** Classifications where the suggested specialist matched the explicitly chosen agent. */
+  agreements: number;
+  /** Classifications where the router surfaced a non-blocking alternative suggestion. */
+  suggestions: number;
+  /** Router errors/timeouts that fell back cleanly to null. */
+  fallbacks: number;
+  /** Most recently suggested specialist agent name (non-sensitive identifier). */
+  lastSuggestedAgent: string | null;
+  /** Confidence (0..1) of the most recent classification. */
+  lastConfidence: number | null;
+  /** Most recent router attribution tag (e.g. `[decision-model: provider/model · route:ts-expert]`). */
+  lastAttribution: string | null;
+  /** ISO timestamp of the most recent router decision. */
+  lastRoutedAt: string | null;
+}
+
 export type DecisionSecurityMetric =
   | "bash_call"
   | "bash_block"
@@ -192,6 +226,8 @@ export interface DecisionModelRuntimeStats {
   costUsd: number;
   lastError: string | null;
   lastUpdatedAt: string | null;
+  advisorPreGate: AdvisorPreGateStats;
+  agentRouter: AgentRouterStats;
   /** Stage-B bash security decision-model evaluations completed. */
   bashCalls: number;
   /** Stage-B bash commands blocked/denied via decision model. */
@@ -339,6 +375,19 @@ export interface DecisionModelStatsStore {
     nowMs: number;
   }): DecisionModelRuntimeStats;
   recordFlagged(count?: number, nowMs?: number): DecisionModelRuntimeStats;
+  recordAdvisorPreGate(entry: {
+    outcome: "skipped_clean" | "escalated" | "fallback";
+    estimatedTokensSaved?: number;
+    attribution?: string | null;
+    nowMs?: number;
+  }): DecisionModelRuntimeStats;
+  recordAgentRouter(entry: {
+    outcome: "classified" | "agree" | "suggest" | "fallback";
+    suggestedAgent?: string | null;
+    confidence?: number | null;
+    attribution?: string | null;
+    nowMs?: number;
+  }): DecisionModelRuntimeStats;
   recordSecurityMetric(metric: DecisionSecurityMetric, count?: number, nowMs?: number): DecisionModelRuntimeStats;
   recordMemoryTelemetry(
     key: DecisionModelMemoryTelemetryKey,
@@ -347,6 +396,30 @@ export interface DecisionModelStatsStore {
   ): DecisionModelRuntimeStats;
   snapshot(): DecisionModelRuntimeStats;
   reset(): void;
+}
+
+export function createEmptyAdvisorPreGateStats(): AdvisorPreGateStats {
+  return {
+    skippedClean: 0,
+    escalated: 0,
+    fallbacks: 0,
+    estimatedTokensSaved: 0,
+    lastAttribution: null,
+    lastDecisionAt: null,
+  };
+}
+
+export function createEmptyAgentRouterStats(): AgentRouterStats {
+  return {
+    classifications: 0,
+    agreements: 0,
+    suggestions: 0,
+    fallbacks: 0,
+    lastSuggestedAgent: null,
+    lastConfidence: null,
+    lastAttribution: null,
+    lastRoutedAt: null,
+  };
 }
 
 export function createEmptyDecisionModelMemoryTelemetry(): DecisionModelMemoryTelemetry {
@@ -373,6 +446,8 @@ export function createEmptyDecisionModelStats(): DecisionModelRuntimeStats {
     costUsd: 0,
     lastError: null,
     lastUpdatedAt: null,
+    advisorPreGate: createEmptyAdvisorPreGateStats(),
+    agentRouter: createEmptyAgentRouterStats(),
     bashCalls: 0,
     bashBlocks: 0,
     bashFallbacks: 0,
@@ -397,6 +472,62 @@ function finiteNonNegative(value: unknown): number {
 
 function nonNegativeInt(value: unknown): number {
   return Math.floor(finiteNonNegative(value));
+}
+
+function sanitizeShortLabel(value: unknown, maxLen = 160): string | null {
+  if (typeof value !== "string" || !value.trim()) return null;
+  const cleaned = sanitizeDecisionError(value);
+  return cleaned.length > maxLen ? `${cleaned.slice(0, maxLen - 1)}…` : cleaned;
+}
+
+function sanitizeAgentIdentifier(value: unknown): string | null {
+  if (typeof value !== "string") return null;
+  const trimmed = value.trim();
+  if (!trimmed || trimmed.length > 80) return null;
+  if (!/^[a-zA-Z0-9._-]+$/.test(trimmed)) return null;
+  return trimmed;
+}
+
+function sanitizeConfidence(value: unknown): number | null {
+  if (typeof value !== "number" || !Number.isFinite(value)) return null;
+  const clamped = Math.max(0, Math.min(1, value));
+  return Math.round(clamped * 10000) / 10000;
+}
+
+function sanitizeIsoTimestamp(value: unknown): string | null {
+  return typeof value === "string" && value.trim() ? value.trim().slice(0, 64) : null;
+}
+
+function sanitizeAdvisorPreGateStats(raw: unknown): AdvisorPreGateStats {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    return createEmptyAdvisorPreGateStats();
+  }
+  const r = raw as Record<string, unknown>;
+  return {
+    skippedClean: nonNegativeInt(r.skippedClean),
+    escalated: nonNegativeInt(r.escalated),
+    fallbacks: nonNegativeInt(r.fallbacks),
+    estimatedTokensSaved: nonNegativeInt(r.estimatedTokensSaved),
+    lastAttribution: sanitizeShortLabel(r.lastAttribution),
+    lastDecisionAt: sanitizeIsoTimestamp(r.lastDecisionAt),
+  };
+}
+
+function sanitizeAgentRouterStats(raw: unknown): AgentRouterStats {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    return createEmptyAgentRouterStats();
+  }
+  const r = raw as Record<string, unknown>;
+  return {
+    classifications: nonNegativeInt(r.classifications),
+    agreements: nonNegativeInt(r.agreements),
+    suggestions: nonNegativeInt(r.suggestions),
+    fallbacks: nonNegativeInt(r.fallbacks),
+    lastSuggestedAgent: sanitizeAgentIdentifier(r.lastSuggestedAgent),
+    lastConfidence: sanitizeConfidence(r.lastConfidence),
+    lastAttribution: sanitizeShortLabel(r.lastAttribution),
+    lastRoutedAt: sanitizeIsoTimestamp(r.lastRoutedAt),
+  };
 }
 
 export function sanitizeDecisionModelMemoryTelemetry(raw: unknown): DecisionModelMemoryTelemetry {
@@ -434,10 +565,7 @@ export function sanitizeDecisionModelStats(raw: unknown): DecisionModelRuntimeSt
     typeof r.lastError === "string" && r.lastError.trim()
       ? sanitizeDecisionError(r.lastError)
       : null;
-  const lastUpdatedAt =
-    typeof r.lastUpdatedAt === "string" && r.lastUpdatedAt.trim()
-      ? r.lastUpdatedAt.trim().slice(0, 64)
-      : null;
+  const lastUpdatedAt = sanitizeIsoTimestamp(r.lastUpdatedAt);
   const bashCalls = nonNegativeInt(r.bashCalls);
   const bashBlocks = nonNegativeInt(r.bashBlocks);
   const bashFallbacks = nonNegativeInt(r.bashFallbacks);
@@ -457,6 +585,8 @@ export function sanitizeDecisionModelStats(raw: unknown): DecisionModelRuntimeSt
     costUsd,
     lastError,
     lastUpdatedAt,
+    advisorPreGate: sanitizeAdvisorPreGateStats(r.advisorPreGate),
+    agentRouter: sanitizeAgentRouterStats(r.agentRouter),
     bashCalls,
     bashBlocks,
     bashFallbacks,
@@ -474,6 +604,8 @@ export function aggregateDecisionModelStats(
   const agg = createEmptyDecisionModelStats();
   const aggMem = agg.memoryTelemetry!;
   let latestMs = -1;
+  let latestAdvisorMs = -1;
+  let latestRouterMs = -1;
   for (const item of items) {
     if (!item) continue;
     const s = sanitizeDecisionModelStats(item);
@@ -511,6 +643,46 @@ export function aggregateDecisionModelStats(
     } else if (agg.lastError === null && s.lastError !== null) {
       agg.lastError = s.lastError;
     }
+
+    agg.advisorPreGate.skippedClean += s.advisorPreGate.skippedClean;
+    agg.advisorPreGate.escalated += s.advisorPreGate.escalated;
+    agg.advisorPreGate.fallbacks += s.advisorPreGate.fallbacks;
+    agg.advisorPreGate.estimatedTokensSaved += s.advisorPreGate.estimatedTokensSaved;
+    const advMs = s.advisorPreGate.lastDecisionAt ? Date.parse(s.advisorPreGate.lastDecisionAt) : Number.NaN;
+    if (Number.isFinite(advMs) && advMs >= latestAdvisorMs) {
+      latestAdvisorMs = advMs;
+      agg.advisorPreGate.lastDecisionAt = s.advisorPreGate.lastDecisionAt;
+      if (s.advisorPreGate.lastAttribution !== null) {
+        agg.advisorPreGate.lastAttribution = s.advisorPreGate.lastAttribution;
+      }
+    } else if (agg.advisorPreGate.lastAttribution === null && s.advisorPreGate.lastAttribution !== null) {
+      agg.advisorPreGate.lastAttribution = s.advisorPreGate.lastAttribution;
+    }
+
+    agg.agentRouter.classifications += s.agentRouter.classifications;
+    agg.agentRouter.agreements += s.agentRouter.agreements;
+    agg.agentRouter.suggestions += s.agentRouter.suggestions;
+    agg.agentRouter.fallbacks += s.agentRouter.fallbacks;
+    const routerMs = s.agentRouter.lastRoutedAt ? Date.parse(s.agentRouter.lastRoutedAt) : Number.NaN;
+    if (Number.isFinite(routerMs) && routerMs >= latestRouterMs) {
+      latestRouterMs = routerMs;
+      agg.agentRouter.lastRoutedAt = s.agentRouter.lastRoutedAt;
+      if (s.agentRouter.lastSuggestedAgent !== null) {
+        agg.agentRouter.lastSuggestedAgent = s.agentRouter.lastSuggestedAgent;
+        agg.agentRouter.lastConfidence = s.agentRouter.lastConfidence;
+      }
+      if (s.agentRouter.lastAttribution !== null) {
+        agg.agentRouter.lastAttribution = s.agentRouter.lastAttribution;
+      }
+    } else {
+      if (agg.agentRouter.lastSuggestedAgent === null && s.agentRouter.lastSuggestedAgent !== null) {
+        agg.agentRouter.lastSuggestedAgent = s.agentRouter.lastSuggestedAgent;
+        agg.agentRouter.lastConfidence = s.agentRouter.lastConfidence;
+      }
+      if (agg.agentRouter.lastAttribution === null && s.agentRouter.lastAttribution !== null) {
+        agg.agentRouter.lastAttribution = s.agentRouter.lastAttribution;
+      }
+    }
   }
   agg.avgLatencyMs = agg.calls > 0 ? Math.round((agg.totalLatencyMs / agg.calls) * 100) / 100 : 0;
   return agg;
@@ -521,6 +693,8 @@ export function createDecisionModelStatsStore(): DecisionModelStatsStore {
 
   const snapshot = (): DecisionModelRuntimeStats => ({
     ...state,
+    advisorPreGate: { ...state.advisorPreGate },
+    agentRouter: { ...state.agentRouter },
     memoryTelemetry: { ...(state.memoryTelemetry ?? createEmptyDecisionModelMemoryTelemetry()) },
   });
 
@@ -562,6 +736,42 @@ export function createDecisionModelStatsStore(): DecisionModelStatsStore {
         state.flagged += inc;
         state.lastUpdatedAt = new Date(nowMs).toISOString();
       }
+      return snapshot();
+    },
+    recordAdvisorPreGate({ outcome, estimatedTokensSaved, attribution, nowMs = Date.now() }) {
+      const iso = new Date(nowMs).toISOString();
+      if (outcome === "skipped_clean") {
+        state.advisorPreGate.skippedClean += 1;
+        state.advisorPreGate.estimatedTokensSaved += nonNegativeInt(estimatedTokensSaved);
+      } else if (outcome === "escalated") {
+        state.advisorPreGate.escalated += 1;
+      } else {
+        state.advisorPreGate.fallbacks += 1;
+      }
+      const cleanAttr = sanitizeShortLabel(attribution);
+      if (cleanAttr) state.advisorPreGate.lastAttribution = cleanAttr;
+      state.advisorPreGate.lastDecisionAt = iso;
+      state.lastUpdatedAt = iso;
+      return snapshot();
+    },
+    recordAgentRouter({ outcome, suggestedAgent, confidence, attribution, nowMs = Date.now() }) {
+      const iso = new Date(nowMs).toISOString();
+      if (outcome === "fallback") {
+        state.agentRouter.fallbacks += 1;
+      } else {
+        state.agentRouter.classifications += 1;
+        if (outcome === "agree") state.agentRouter.agreements += 1;
+        else if (outcome === "suggest") state.agentRouter.suggestions += 1;
+      }
+      const cleanAgent = sanitizeAgentIdentifier(suggestedAgent);
+      if (cleanAgent) {
+        state.agentRouter.lastSuggestedAgent = cleanAgent;
+        state.agentRouter.lastConfidence = sanitizeConfidence(confidence);
+      }
+      const cleanAttr = sanitizeShortLabel(attribution);
+      if (cleanAttr) state.agentRouter.lastAttribution = cleanAttr;
+      state.agentRouter.lastRoutedAt = iso;
+      state.lastUpdatedAt = iso;
       return snapshot();
     },
     recordSecurityMetric(metric, count = 1, nowMs = Date.now()) {
@@ -641,6 +851,39 @@ export function recordDecisionModelMemoryTelemetry(
   const targetStore = statsStore ?? defaultStatsStore;
   const snap = targetStore.recordMemoryTelemetry(key, count);
   emitStatsEvent(pi ?? registeredPi, snap);
+  return snap;
+}
+
+/** Record an advisor pre-gate outcome and broadcast updated stats to PiDash. */
+export function recordAdvisorPreGateOutcome(
+  pi: PiAppendUsageLike | null | undefined,
+  entry: {
+    outcome: "skipped_clean" | "escalated" | "fallback";
+    estimatedTokensSaved?: number;
+    attribution?: string | null;
+    nowMs?: number;
+  },
+  store: DecisionModelStatsStore = defaultStatsStore,
+): DecisionModelRuntimeStats {
+  const snap = store.recordAdvisorPreGate(entry);
+  emitStatsEvent(pi, snap);
+  return snap;
+}
+
+/** Record a specialist agent router outcome and broadcast updated stats to PiDash. */
+export function recordAgentRouterOutcome(
+  pi: PiAppendUsageLike | null | undefined,
+  entry: {
+    outcome: "classified" | "agree" | "suggest" | "fallback";
+    suggestedAgent?: string | null;
+    confidence?: number | null;
+    attribution?: string | null;
+    nowMs?: number;
+  },
+  store: DecisionModelStatsStore = defaultStatsStore,
+): DecisionModelRuntimeStats {
+  const snap = store.recordAgentRouter(entry);
+  emitStatsEvent(pi, snap);
   return snap;
 }
 
@@ -831,14 +1074,41 @@ function scrubIdentifierKey(key: string, env: NodeJS.ProcessEnv): string {
   return key;
 }
 
+/**
+ * Redact secrets in identifier keys (question IDs, choice keys, agent names),
+ * including underscore-delimited tokens of arbitrary length where regex `\b` does not fire.
+ */
+export function redactDecisionKey(
+  key: string,
+  env: NodeJS.ProcessEnv = process.env,
+): string {
+  return scrubIdentifierKey(key, env);
+}
+
+function allocateUniqueKey(base: string, used: Set<string>): string {
+  const clean = base.length > 0 ? base : "[REDACTED]";
+  if (!used.has(clean)) {
+    used.add(clean);
+    return clean;
+  }
+  let idx = 2;
+  while (used.has(`${clean}#${idx}`)) {
+    idx += 1;
+  }
+  const unique = `${clean}#${idx}`;
+  used.add(unique);
+  return unique;
+}
+
 /** Redact secrets inside all question IDs, instructions, choice keys, and criteria strings. */
 export function redactDecisionQuestions(
   questions: Record<string, DecisionQuestion>,
   env: NodeJS.ProcessEnv = process.env,
 ): Record<string, DecisionQuestion> {
   const out: Record<string, DecisionQuestion> = {};
+  const usedQuestionKeys = new Set<string>();
   for (const [id, q] of Object.entries(questions)) {
-    const safeId = scrubIdentifierKey(id, env);
+    const safeId = allocateUniqueKey(scrubIdentifierKey(id, env), usedQuestionKeys);
     const instructions = redactChatSecrets(q.instructions, { env });
     if (q.type === "bool") {
       out[safeId] = {
@@ -851,8 +1121,9 @@ export function redactDecisionQuestions(
       };
     } else if (q.type === "choice") {
       const criteria: Record<string, string> = {};
+      const usedChoiceKeys = new Set<string>();
       for (const [choiceKey, desc] of Object.entries(q.criteria)) {
-        const safeChoiceKey = scrubIdentifierKey(choiceKey, env);
+        const safeChoiceKey = allocateUniqueKey(scrubIdentifierKey(choiceKey, env), usedChoiceKeys);
         criteria[safeChoiceKey] = redactChatSecrets(desc, { env });
       }
       out[safeId] = {
@@ -1671,7 +1942,27 @@ export async function classifyDecision(
               }
             }
           } catch {
-            /* ignore body read errors */
+            if (guard.isTimedOut()) {
+              return fail(
+                "timeout",
+                `Google Decisions error response timed out after ${timeoutMs}ms (HTTP ${response.status})`,
+                true,
+                undefined,
+                provider,
+                googleModelId,
+              );
+            }
+            if (guard.controller.signal.aborted) {
+              return fail(
+                "aborted",
+                `Google Decisions error response aborted (HTTP ${response.status})`,
+                true,
+                undefined,
+                provider,
+                googleModelId,
+              );
+            }
+            /* ignore non-timeout body read errors */
           }
           const reason: DecisionFallbackReason =
             response.status === 401 || response.status === 403 ? "missing_auth" : "http_error";
