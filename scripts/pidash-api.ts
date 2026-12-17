@@ -2421,6 +2421,8 @@ export function collectDecisionModel(
     modelId,
     timeoutMs,
     stats,
+    advisorPreGate: stats.advisorPreGate,
+    agentRouter: stats.agentRouter,
   };
 }
 
@@ -2488,6 +2490,7 @@ export function collectSecurity(deps: PidashApiDeps, cwd: string, opts: { remote
       enabled: Boolean(getSetting(cwd, "advisor_enabled")),
       model: advisorModel,
       intervalTurns: Number(getSetting(cwd, "advisor_interval_turns")),
+      preGate: decisionModel.advisorPreGate,
     },
     decision_model: {
       enabled: decisionModel.enabled,
@@ -2502,6 +2505,8 @@ export function collectSecurity(deps: PidashApiDeps, cwd: string, opts: { remote
       totalInputTokens: decisionModel.stats.totalInputTokens,
       costUsd: decisionModel.stats.costUsd,
       lastError: decisionModel.stats.lastError,
+      advisorPreGate: decisionModel.advisorPreGate,
+      agentRouter: decisionModel.agentRouter,
     },
   };
 }

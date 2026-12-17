@@ -1593,6 +1593,24 @@ describe("pidash loopback /api/* surface", () => {
               costUsd: 0.00042,
               lastError: "HTTP 503: temporary outage",
               lastUpdatedAt: "2026-12-17T10:05:00.000Z",
+              advisorPreGate: {
+                skippedClean: 4,
+                escalated: 1,
+                fallbacks: 0,
+                estimatedTokensSaved: 1800,
+                lastAttribution: "[decision-model: google/gemini-decision-2 · skip-clean]",
+                lastDecisionAt: "2026-12-17T10:05:00.000Z",
+              },
+              agentRouter: {
+                classifications: 3,
+                agreements: 2,
+                suggestions: 1,
+                fallbacks: 0,
+                lastSuggestedAgent: "ts-expert",
+                lastConfidence: 0.89,
+                lastAttribution: "[decision-model: google/gemini-decision-2 · suggest:ts-expert]",
+                lastRoutedAt: "2026-12-17T10:04:00.000Z",
+              },
             },
           },
         },
@@ -1622,6 +1640,24 @@ describe("pidash loopback /api/* surface", () => {
               costUsd: 0.00018,
               lastError: null,
               lastUpdatedAt: "2026-12-17T10:06:00.000Z",
+              advisorPreGate: {
+                skippedClean: 2,
+                escalated: 1,
+                fallbacks: 1,
+                estimatedTokensSaved: 950,
+                lastAttribution: "[decision-model: google/gemini-decision-2 · escalate]",
+                lastDecisionAt: "2026-12-17T10:06:00.000Z",
+              },
+              agentRouter: {
+                classifications: 2,
+                agreements: 1,
+                suggestions: 1,
+                fallbacks: 1,
+                lastSuggestedAgent: "python-expert",
+                lastConfidence: 0.92,
+                lastAttribution: "[decision-model: google/gemini-decision-2 · route:python-expert]",
+                lastRoutedAt: "2026-12-17T10:06:00.000Z",
+              },
             },
           },
         },
@@ -1656,6 +1692,17 @@ describe("pidash loopback /api/* surface", () => {
     assert.equal(dm.stats.totalInputTokens, 6000);
     assert.equal(dm.stats.costUsd, 0.0006);
     assert.equal(dm.stats.lastError, "HTTP 503: temporary outage");
+    assert.equal(dm.advisorPreGate.skippedClean, 6);
+    assert.equal(dm.advisorPreGate.escalated, 2);
+    assert.equal(dm.advisorPreGate.fallbacks, 1);
+    assert.equal(dm.advisorPreGate.estimatedTokensSaved, 2750);
+    assert.equal(dm.advisorPreGate.lastAttribution, "[decision-model: google/gemini-decision-2 · escalate]");
+    assert.equal(dm.agentRouter.classifications, 5);
+    assert.equal(dm.agentRouter.agreements, 3);
+    assert.equal(dm.agentRouter.suggestions, 2);
+    assert.equal(dm.agentRouter.fallbacks, 1);
+    assert.equal(dm.agentRouter.lastSuggestedAgent, "python-expert");
+    assert.equal(dm.agentRouter.lastConfidence, 0.92);
 
     // Remote caller excludes supervised peer stats
     const remoteDmRes = await invokeRouter(router, {
@@ -1665,6 +1712,8 @@ describe("pidash loopback /api/* surface", () => {
     });
     assert.equal(remoteDmRes.response.statusCode, 200);
     assert.equal(remoteDmRes.response.json().stats.calls, 5);
+    assert.equal(remoteDmRes.response.json().advisorPreGate.skippedClean, 4);
+    assert.equal(remoteDmRes.response.json().agentRouter.classifications, 3);
 
     // /api/security includes decision_model summary
     const secRes = await invokeRouter(router, {

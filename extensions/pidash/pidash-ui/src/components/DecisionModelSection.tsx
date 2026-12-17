@@ -6,6 +6,26 @@ import { createLogger } from "@/lib/create-logger";
 
 const log = createLogger("DecisionModelSection");
 
+export interface AdvisorPreGateStatsView {
+  skippedClean: number;
+  escalated: number;
+  fallbacks: number;
+  estimatedTokensSaved: number;
+  lastAttribution: string | null;
+  lastDecisionAt: string | null;
+}
+
+export interface AgentRouterStatsView {
+  classifications: number;
+  agreements: number;
+  suggestions: number;
+  fallbacks: number;
+  lastSuggestedAgent: string | null;
+  lastConfidence: number | null;
+  lastAttribution: string | null;
+  lastRoutedAt: string | null;
+}
+
 export interface DecisionModelStatsView {
   calls: number;
   flagged: number;
@@ -17,6 +37,8 @@ export interface DecisionModelStatsView {
   costUsd: number;
   lastError: string | null;
   lastUpdatedAt: string | null;
+  advisorPreGate: AdvisorPreGateStatsView;
+  agentRouter: AgentRouterStatsView;
 }
 
 export interface DecisionModelStatusData {
@@ -27,6 +49,8 @@ export interface DecisionModelStatusData {
   modelId: string;
   timeoutMs: number;
   stats: DecisionModelStatsView;
+  advisorPreGate?: AdvisorPreGateStatsView;
+  agentRouter?: AgentRouterStatsView;
 }
 
 export function formatDecisionModelCopyText(status: DecisionModelStatusData | null): string {
@@ -40,7 +64,44 @@ function formatCostUsd(costUsd: number): string {
   return `$${costUsd.toFixed(4)}`;
 }
 
-function normalizeStats(raw: unknown): DecisionModelStatsView {
+function normalizeAdvisorPreGate(raw: unknown): AdvisorPreGateStatsView {
+  const r = raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {};
+  const num = (v: unknown) => (typeof v === "number" && Number.isFinite(v) && v >= 0 ? Math.floor(v) : 0);
+  return {
+    skippedClean: num(r.skippedClean),
+    escalated: num(r.escalated),
+    fallbacks: num(r.fallbacks),
+    estimatedTokensSaved: num(r.estimatedTokensSaved),
+    lastAttribution: typeof r.lastAttribution === "string" && r.lastAttribution.trim() ? r.lastAttribution : null,
+    lastDecisionAt: typeof r.lastDecisionAt === "string" && r.lastDecisionAt.trim() ? r.lastDecisionAt : null,
+  };
+}
+
+function normalizeAgentRouter(raw: unknown): AgentRouterStatsView {
+  const r = raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {};
+  const num = (v: unknown) => (typeof v === "number" && Number.isFinite(v) && v >= 0 ? Math.floor(v) : 0);
+  const conf =
+    typeof r.lastConfidence === "number" && Number.isFinite(r.lastConfidence)
+      ? Math.max(0, Math.min(1, r.lastConfidence))
+      : null;
+  return {
+    classifications: num(r.classifications),
+    agreements: num(r.agreements),
+    suggestions: num(r.suggestions),
+    fallbacks: num(r.fallbacks),
+    lastSuggestedAgent:
+      typeof r.lastSuggestedAgent === "string" && r.lastSuggestedAgent.trim() ? r.lastSuggestedAgent : null,
+    lastConfidence: conf,
+    lastAttribution: typeof r.lastAttribution === "string" && r.lastAttribution.trim() ? r.lastAttribution : null,
+    lastRoutedAt: typeof r.lastRoutedAt === "string" && r.lastRoutedAt.trim() ? r.lastRoutedAt : null,
+  };
+}
+
+function normalizeStats(
+  raw: unknown,
+  topAdvisorPreGate?: unknown,
+  topAgentRouter?: unknown,
+): DecisionModelStatsView {
   const r = raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {};
   const num = (v: unknown) => (typeof v === "number" && Number.isFinite(v) && v >= 0 ? v : 0);
   return {
@@ -54,6 +115,8 @@ function normalizeStats(raw: unknown): DecisionModelStatsView {
     costUsd: num(r.costUsd),
     lastError: typeof r.lastError === "string" && r.lastError.trim() ? r.lastError : null,
     lastUpdatedAt: typeof r.lastUpdatedAt === "string" && r.lastUpdatedAt.trim() ? r.lastUpdatedAt : null,
+    advisorPreGate: normalizeAdvisorPreGate(r.advisorPreGate ?? topAdvisorPreGate),
+    agentRouter: normalizeAgentRouter(r.agentRouter ?? topAgentRouter),
   };
 }
 
@@ -87,6 +150,7 @@ export function DecisionModelSection({ activeCwd }: { activeCwd?: string | null 
       }
       const provider = typeof raw.provider === "string" ? raw.provider.trim() : "";
       const modelId = typeof raw.modelId === "string" ? raw.modelId.trim() : "";
+      const stats = normalizeStats(raw.stats, raw.advisorPreGate, raw.agentRouter);
       setStatus({
         cwd: typeof raw.cwd === "string" ? raw.cwd : activeCwd ?? "",
         enabled: raw.enabled,
@@ -97,7 +161,9 @@ export function DecisionModelSection({ activeCwd }: { activeCwd?: string | null 
           typeof raw.timeoutMs === "number" && Number.isFinite(raw.timeoutMs)
             ? raw.timeoutMs
             : 2500,
-        stats: normalizeStats(raw.stats),
+        stats,
+        advisorPreGate: stats.advisorPreGate,
+        agentRouter: stats.agentRouter,
       });
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
@@ -136,6 +202,9 @@ export function DecisionModelSection({ activeCwd }: { activeCwd?: string | null 
             setOpen((prev) => {
               const next = !prev;
               log.debug("decision model section toggled", { open: next });
+              if (next) {
+                void fetchStatus();
+              }
               return next;
             });
           }}
@@ -228,6 +297,111 @@ export function DecisionModelSection({ activeCwd }: { activeCwd?: string | null 
                   Updated: <span className="font-mono text-foreground">{status.stats.lastUpdatedAt}</span>
                 </div>
               )}
+
+              <div
+                className="pt-1.5 border-t border-border/60 space-y-1"
+                data-decision-model-advisor-pregate="true"
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <span className="font-semibold text-foreground">Advisor Pre-Gate</span>
+                  <CopyButton
+                    text={JSON.stringify(status.stats.advisorPreGate, null, 2)}
+                    label="Copy"
+                    title="Copy Advisor Pre-Gate telemetry JSON"
+                  />
+                </div>
+                <div className="grid grid-cols-2 gap-x-2 gap-y-1">
+                  <div>
+                    Skipped Clean:{" "}
+                    <span className="font-mono text-foreground">{status.stats.advisorPreGate.skippedClean}</span>
+                  </div>
+                  <div>
+                    Escalated:{" "}
+                    <span className="font-mono text-foreground">{status.stats.advisorPreGate.escalated}</span>
+                  </div>
+                  <div>
+                    Fallbacks:{" "}
+                    <span className="font-mono text-foreground">{status.stats.advisorPreGate.fallbacks}</span>
+                  </div>
+                  <div>
+                    Est. Tokens Saved:{" "}
+                    <span className="font-mono text-foreground">
+                      {status.stats.advisorPreGate.estimatedTokensSaved}
+                    </span>
+                  </div>
+                </div>
+                {status.stats.advisorPreGate.lastAttribution && (
+                  <div className="break-all whitespace-pre-wrap">
+                    Last Verdict:{" "}
+                    <span className="font-mono text-foreground">
+                      {status.stats.advisorPreGate.lastAttribution}
+                    </span>
+                  </div>
+                )}
+                {status.stats.advisorPreGate.lastDecisionAt && (
+                  <div className="break-all whitespace-pre-wrap">
+                    Last Pre-Gate:{" "}
+                    <span className="font-mono text-foreground">
+                      {status.stats.advisorPreGate.lastDecisionAt}
+                    </span>
+                  </div>
+                )}
+              </div>
+
+              <div
+                className="pt-1.5 border-t border-border/60 space-y-1"
+                data-decision-model-agent-router="true"
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <span className="font-semibold text-foreground">Agent Router</span>
+                  <CopyButton
+                    text={JSON.stringify(status.stats.agentRouter, null, 2)}
+                    label="Copy"
+                    title="Copy Agent Router telemetry JSON"
+                  />
+                </div>
+                <div className="grid grid-cols-2 gap-x-2 gap-y-1">
+                  <div>
+                    Classified:{" "}
+                    <span className="font-mono text-foreground">{status.stats.agentRouter.classifications}</span>
+                  </div>
+                  <div>
+                    Agreements:{" "}
+                    <span className="font-mono text-foreground">{status.stats.agentRouter.agreements}</span>
+                  </div>
+                  <div>
+                    Suggestions:{" "}
+                    <span className="font-mono text-foreground">{status.stats.agentRouter.suggestions}</span>
+                  </div>
+                  <div>
+                    Fallbacks:{" "}
+                    <span className="font-mono text-foreground">{status.stats.agentRouter.fallbacks}</span>
+                  </div>
+                </div>
+                {status.stats.agentRouter.lastSuggestedAgent && (
+                  <div className="break-all whitespace-pre-wrap">
+                    Last Agent:{" "}
+                    <span className="font-mono text-foreground">
+                      {status.stats.agentRouter.lastSuggestedAgent}
+                      {status.stats.agentRouter.lastConfidence !== null
+                        ? ` (${Math.round(status.stats.agentRouter.lastConfidence * 100)}%)`
+                        : ""}
+                    </span>
+                  </div>
+                )}
+                {status.stats.agentRouter.lastAttribution && (
+                  <div className="break-all whitespace-pre-wrap">
+                    Last Route:{" "}
+                    <span className="font-mono text-foreground">{status.stats.agentRouter.lastAttribution}</span>
+                  </div>
+                )}
+                {status.stats.agentRouter.lastRoutedAt && (
+                  <div className="break-all whitespace-pre-wrap">
+                    Last Routed:{" "}
+                    <span className="font-mono text-foreground">{status.stats.agentRouter.lastRoutedAt}</span>
+                  </div>
+                )}
+              </div>
             </div>
           )}
         </div>

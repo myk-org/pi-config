@@ -102,8 +102,9 @@ Decision-model classification is opt-in (`decision_model_enabled`, default `fals
 `decision_model_provider`, `decision_model_id`, and `decision_model_timeout_ms` in `/pi-config-settings` or PiDash, or `PI_DECISION_MODEL_*` env
 vars).
 All input text is secret-redacted via `extensions/shared/chat/chat-redact.ts` before egress, `google` uses the `x-goog-api-key` header (never query
-params), other providers use Pi's `modelRegistry.classify()`, and every error, timeout, or misconfiguration falls back cleanly to static code paths
-without throwing. Inspect live status/counters on PiDash's Decision Model card or `GET /api/decision-model`.
+params), other providers use Pi's `modelRegistry.classify()`, every consumer verdict carries `[decision-model: <provider>/<model>]` attribution via
+`formatDecisionModelAttribution`, and every error, timeout, or misconfiguration falls back cleanly to static code paths without throwing. Inspect live
+status, advisor pre-gate savings, and specialist agent router telemetry on PiDash's Decision Model card or `GET /api/decision-model`.
 
 ---
 {{/IF}}

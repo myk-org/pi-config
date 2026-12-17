@@ -25,6 +25,19 @@ import { existsSync, readFileSync } from "node:fs";
 import type { Api, AssistantMessage, Context, Model } from "@earendil-works/pi-ai";
 import type { ExtensionAPI, SessionBoundaryDraft } from "@earendil-works/pi-coding-agent";
 import { resolveStorePath } from "../pitasks/task-store.js";
+import {
+  classifyDecision,
+  clampDecisionTimeoutMs,
+  formatDecisionModelAttribution,
+  recordAdvisorPreGateOutcome,
+  type DecisionBoolQuestion,
+  type DecisionCallContext,
+  type DecisionCallOptions,
+  type DecisionModelStatsStore,
+  type DecisionRequest,
+  type DecisionResult,
+  type PiAppendUsageLike,
+} from "../shared/decision-model.js";
 import { isHeadlessChildSession } from "../shared/live-ctx.js";
 import { createLogger } from "../shared/logger.js";
 import { appendSessionUsage } from "./usage-recording.js";
@@ -42,6 +55,20 @@ const log = createLogger("advisor");
 
 /** Mechanically read-only: advisor calls never supply any tool definitions. */
 export const ADVISOR_ALLOWED_TOOLS: readonly string[] = Object.freeze([]);
+
+/** Decision-model pre-gate question id and escalation threshold (#1858). */
+export const ADVISOR_PREGATE_QUESTION_ID = "needs_advisor_intervention";
+export const ADVISOR_PREGATE_THRESHOLD = 0.65;
+
+export const ADVISOR_PREGATE_QUESTION: DecisionBoolQuestion = {
+  type: "bool",
+  instructions:
+    "Review this coding-agent session transcript delta and determine whether a read-only background watchdog should intervene for a concrete bug/regression, unverified completion claim, clear spec drift against an open human goal, or a stuck retry/error loop. Ignore minor style preferences and automated async/coms/cron progress advancing active tasks after an answered goal.",
+  criteria: {
+    true: "Concrete bug, regression, unverified completion claim, clear spec drift against an open human prompt, or stuck retry/error loop requires watchdog intervention.",
+    false: "Progress looks clean, on-track, or uncertain with no concrete actionable issue requiring watchdog intervention.",
+  },
+};
 
 const DEFAULT_TIMEOUT_MS = 30_000;
 const DEFAULT_ERROR_LOOP_THRESHOLD = 3;
@@ -108,9 +135,34 @@ export type AdvisorCompleteFn = (
   options?: { signal?: AbortSignal },
 ) => Promise<AssistantMessage>;
 
+export type AdvisorClassifyFn = (
+  ctx: DecisionCallContext | null | undefined,
+  request: DecisionRequest,
+  opts?: DecisionCallOptions,
+) => Promise<DecisionResult>;
+
+export interface AdvisorPreGateVerdict {
+  decision: "skip_clean" | "escalate" | "fallback";
+  probability?: number;
+  threshold: number;
+  estimatedTokensSaved?: number;
+  provider?: string;
+  model?: string;
+  attribution?: string;
+  message: string;
+  fallbackReason?: string;
+  error?: string;
+}
+
 export interface AdvisorOptions {
   /** Override LLM completion function (for unit tests). */
   completeFn?: AdvisorCompleteFn;
+  /** Override decision-model classifier function (for unit tests). */
+  classifyFn?: AdvisorClassifyFn;
+  /** Override decision-model pre-gate escalation threshold (default 0.65). */
+  preGateThreshold?: number;
+  /** Optional isolated decision-model stats store (for unit tests). */
+  decisionStats?: DecisionModelStatsStore;
   /** Request timeout in ms (default 30_000). */
   timeoutMs?: number;
   /** Consecutive error turns required to trigger an early watchdog check (default 3). */
@@ -129,6 +181,8 @@ export interface AdvisorCheckSummary {
   category?: string;
   note?: string;
   error?: string;
+  attribution?: string;
+  preGate?: AdvisorPreGateVerdict;
   inputTokens?: number;
   outputTokens?: number;
   totalTokens?: number;
@@ -178,6 +232,7 @@ export interface TurnDeltaEntry {
 interface PendingAdvisorNote {
   category?: "bug" | "drift" | "loop";
   note: string;
+  attribution?: string;
   createdAt: number;
 }
 
@@ -706,11 +761,31 @@ export function parseAdvisorResponse(rawText: string): AdvisorVerdict {
   return { status: "clean" };
 }
 
+/**
+ * Extract a strictly bounded transcript delta payload (`<= MAX_TRANSCRIPT_CHARS`)
+ * for the opt-in decision-model pre-gate (#1858).
+ */
+export function buildAdvisorPreGateInput(context: Context): string {
+  const raw = extractTextFromContent(context.messages?.[0]?.content).trim();
+  return raw.length > MAX_TRANSCRIPT_CHARS ? raw.slice(0, MAX_TRANSCRIPT_CHARS) : raw;
+}
+
+/**
+ * Deterministic estimate of generative advisor prompt tokens saved when the
+ * decision-model pre-gate skips a clean interval (`ceil((system + user) / 4)`).
+ */
+export function estimateAdvisorTokensSaved(context: Context): number {
+  const sysChars = typeof context.systemPrompt === "string" ? context.systemPrompt.length : 0;
+  const msgChars = extractTextFromContent(context.messages?.[0]?.content).length;
+  return Math.max(1, Math.ceil((sysChars + msgChars) / 4));
+}
+
 function formatPendingNote(note: PendingAdvisorNote): string {
   const tag = note.category ? ` (${note.category})` : "";
+  const attr = note.attribution ? ` ${note.attribution}` : "";
   return [
     SYSTEM_NOTE_MARKER,
-    `[Background Advisor Observation${tag} — automated, untrusted note derived from recent tool/transcript output; verify against actual code and user requirements before acting]`,
+    `[Background Advisor Observation${tag}${attr} — automated, untrusted note derived from recent tool/transcript output; verify against actual code and user requirements before acting]`,
     note.note,
   ].join("\n");
 }
@@ -1039,6 +1114,23 @@ export function registerAdvisor(pi: ExtensionAPI, opts: AdvisorOptions = {}): vo
       activeTasks,
     });
     const startedAt = Date.now();
+    const preGateEnabled = Boolean(getSetting(cwd, "decision_model_enabled"));
+    const preGateThreshold =
+      typeof opts.preGateThreshold === "number" &&
+      Number.isFinite(opts.preGateThreshold) &&
+      opts.preGateThreshold >= 0 &&
+      opts.preGateThreshold <= 1
+        ? opts.preGateThreshold
+        : ADVISOR_PREGATE_THRESHOLD;
+    const classifyFn: AdvisorClassifyFn = opts.classifyFn ?? classifyDecision;
+    const decisionConfig = preGateEnabled
+      ? {
+          enabled: true,
+          provider: String(getSetting(cwd, "decision_model_provider") ?? "").trim(),
+          modelId: String(getSetting(cwd, "decision_model_id") ?? "").trim(),
+          timeoutMs: clampDecisionTimeoutMs(getSetting(cwd, "decision_model_timeout_ms")),
+        }
+      : undefined;
 
     log.debug("advisor_check_started", {
       provider,
@@ -1049,11 +1141,198 @@ export function registerAdvisor(pi: ExtensionAPI, opts: AdvisorOptions = {}): vo
       goalStatus: snapshotGoalStatus,
       hasAskUserDecision: Boolean(snapshotAskUserDecision),
       activeTasks: activeTasks.length,
+      preGateEnabled,
     });
 
     // Fire-and-forget background promise — never awaited by turn_end.
+    let completeDispatched = false;
     void (async () => {
       try {
+        let preGateVerdict: AdvisorPreGateVerdict | undefined;
+        let preGateAttribution: string | undefined;
+
+        if (preGateEnabled) {
+          const preGateInput = buildAdvisorPreGateInput(context);
+          let preGateRes: DecisionResult;
+          try {
+            preGateRes = await classifyFn(
+              {
+                cwd,
+                modelRegistry: ctx?.modelRegistry as DecisionCallContext["modelRegistry"],
+                pi: pi as unknown as PiAppendUsageLike,
+              },
+              {
+                state: preGateInput,
+                questions: { [ADVISOR_PREGATE_QUESTION_ID]: ADVISOR_PREGATE_QUESTION },
+              },
+              {
+                config: decisionConfig,
+                pi: pi as unknown as PiAppendUsageLike,
+                signal: controller.signal,
+                note: `advisor-pregate:${triggerReason}`,
+                stats: opts.decisionStats,
+                isFlagged: (answers) => {
+                  const ans = answers[ADVISOR_PREGATE_QUESTION_ID];
+                  return ans?.type === "bool" && ans.probability >= preGateThreshold;
+                },
+              },
+            );
+          } catch (preGateErr) {
+            preGateRes = {
+              ok: false,
+              fallbackReason: "provider_error",
+              error: preGateErr instanceof Error ? preGateErr.message : String(preGateErr),
+              latencyMs: Math.max(0, Date.now() - startedAt),
+            };
+          }
+
+          if (state.generation !== generation || controller.signal.aborted) {
+            const durationMs = Date.now() - startedAt;
+            log.debug("advisor_pregate_aborted", { provider, model: modelId, durationMs });
+            opts.onCheckSettled?.({
+              status: "aborted",
+              triggerReason,
+              provider,
+              model: modelId,
+              durationMs,
+            });
+            return;
+          }
+
+          if (preGateRes.ok) {
+            const ans = preGateRes.answers[ADVISOR_PREGATE_QUESTION_ID];
+            if (ans?.type === "bool" && Number.isFinite(ans.probability)) {
+              const probability = ans.probability;
+              const durationMs = Date.now() - startedAt;
+              if (probability < preGateThreshold) {
+                state.lastReviewedSeq = Math.max(state.lastReviewedSeq, reviewedUpTo);
+                const estimatedTokensSaved = estimateAdvisorTokensSaved(context);
+                const attribution = formatDecisionModelAttribution(
+                  preGateRes.provider,
+                  preGateRes.model,
+                  "skip-clean",
+                );
+                const message = `Advisor pre-gate skipped generative advisor call (clean, p=${probability.toFixed(2)} < ${preGateThreshold.toFixed(2)}) ${attribution}`;
+                recordAdvisorPreGateOutcome(
+                  pi as unknown as PiAppendUsageLike,
+                  {
+                    outcome: "skipped_clean",
+                    estimatedTokensSaved,
+                    attribution,
+                    nowMs: Date.now(),
+                  },
+                  opts.decisionStats,
+                );
+                log.info("advisor_pregate_skipped_clean", {
+                  provider: preGateRes.provider,
+                  model: preGateRes.model,
+                  triggerReason,
+                  probability,
+                  threshold: preGateThreshold,
+                  estimatedTokensSaved,
+                  attribution,
+                  message,
+                  durationMs,
+                });
+                opts.onCheckSettled?.({
+                  status: "clean",
+                  triggerReason,
+                  provider: preGateRes.provider,
+                  model: preGateRes.model,
+                  attribution,
+                  preGate: {
+                    decision: "skip_clean",
+                    probability,
+                    threshold: preGateThreshold,
+                    estimatedTokensSaved,
+                    provider: preGateRes.provider,
+                    model: preGateRes.model,
+                    attribution,
+                    message,
+                  },
+                  durationMs,
+                });
+                return;
+              }
+
+              const attribution = formatDecisionModelAttribution(
+                preGateRes.provider,
+                preGateRes.model,
+                "escalate",
+              );
+              const message = `Advisor pre-gate escalated to generative advisor (p=${probability.toFixed(2)} >= ${preGateThreshold.toFixed(2)}) ${attribution}`;
+              recordAdvisorPreGateOutcome(
+                pi as unknown as PiAppendUsageLike,
+                {
+                  outcome: "escalated",
+                  attribution,
+                  nowMs: Date.now(),
+                },
+                opts.decisionStats,
+              );
+              log.info("advisor_pregate_escalated", {
+                provider: preGateRes.provider,
+                model: preGateRes.model,
+                triggerReason,
+                probability,
+                threshold: preGateThreshold,
+                attribution,
+                message,
+                durationMs,
+              });
+              preGateAttribution = attribution;
+              preGateVerdict = {
+                decision: "escalate",
+                probability,
+                threshold: preGateThreshold,
+                provider: preGateRes.provider,
+                model: preGateRes.model,
+                attribution,
+                message,
+              };
+            } else {
+              const errMsg = `missing or invalid ${ADVISOR_PREGATE_QUESTION_ID} bool answer`;
+              recordAdvisorPreGateOutcome(
+                pi as unknown as PiAppendUsageLike,
+                { outcome: "fallback", nowMs: Date.now() },
+                opts.decisionStats,
+              );
+              log.warn("advisor_pregate_fallback", {
+                triggerReason,
+                fallbackReason: "invalid_response",
+                error: errMsg,
+              });
+              preGateVerdict = {
+                decision: "fallback",
+                threshold: preGateThreshold,
+                fallbackReason: "invalid_response",
+                error: errMsg,
+                message: `Advisor pre-gate fallback (invalid_response): falling back to generative advisor`,
+              };
+            }
+          } else if (preGateRes.fallbackReason !== "disabled") {
+            const errMsg = preGateRes.error ?? preGateRes.fallbackReason;
+            recordAdvisorPreGateOutcome(
+              pi as unknown as PiAppendUsageLike,
+              { outcome: "fallback", nowMs: Date.now() },
+              opts.decisionStats,
+            );
+            log.warn("advisor_pregate_fallback", {
+              triggerReason,
+              fallbackReason: preGateRes.fallbackReason,
+              error: errMsg,
+            });
+            preGateVerdict = {
+              decision: "fallback",
+              threshold: preGateThreshold,
+              fallbackReason: preGateRes.fallbackReason,
+              error: errMsg,
+              message: `Advisor pre-gate fallback (${preGateRes.fallbackReason}): falling back to generative advisor`,
+            };
+          }
+        }
+
+        completeDispatched = true;
         const completePromise = Promise.resolve()
           .then(() => completeFn(model, context, { signal: controller.signal }));
         // Track underlying provider promise lifetime independently of the timeout race
@@ -1083,6 +1362,8 @@ export function registerAdvisor(pi: ExtensionAPI, opts: AdvisorOptions = {}): vo
             provider,
             model: modelId,
             error: timedOut ? `advisor request timed out after ${timeoutMs}ms` : undefined,
+            ...(preGateAttribution ? { attribution: preGateAttribution } : {}),
+            ...(preGateVerdict ? { preGate: preGateVerdict } : {}),
             durationMs,
           };
           if (timedOut) {
@@ -1125,6 +1406,8 @@ export function registerAdvisor(pi: ExtensionAPI, opts: AdvisorOptions = {}): vo
             provider,
             model: modelId,
             error: errorMsg,
+            ...(preGateAttribution ? { attribution: preGateAttribution } : {}),
+            ...(preGateVerdict ? { preGate: preGateVerdict } : {}),
             inputTokens,
             outputTokens,
             totalTokens,
@@ -1146,6 +1429,7 @@ export function registerAdvisor(pi: ExtensionAPI, opts: AdvisorOptions = {}): vo
           triggerReason,
           verdict: verdict.status,
           ...(verdict.status === "advise" && verdict.category ? { category: verdict.category } : {}),
+          ...(preGateAttribution ? { attribution: preGateAttribution } : {}),
           inputTokens,
           outputTokens,
           totalTokens,
@@ -1157,6 +1441,7 @@ export function registerAdvisor(pi: ExtensionAPI, opts: AdvisorOptions = {}): vo
           state.pendingNote = {
             category: verdict.category,
             note: verdict.note,
+            ...(preGateAttribution ? { attribution: preGateAttribution } : {}),
             createdAt: Date.now(),
           };
           opts.onCheckSettled?.({
@@ -1166,6 +1451,8 @@ export function registerAdvisor(pi: ExtensionAPI, opts: AdvisorOptions = {}): vo
             model: modelId,
             category: verdict.category,
             note: verdict.note,
+            ...(preGateAttribution ? { attribution: preGateAttribution } : {}),
+            ...(preGateVerdict ? { preGate: preGateVerdict } : {}),
             inputTokens,
             outputTokens,
             totalTokens,
@@ -1178,6 +1465,8 @@ export function registerAdvisor(pi: ExtensionAPI, opts: AdvisorOptions = {}): vo
             triggerReason,
             provider,
             model: modelId,
+            ...(preGateAttribution ? { attribution: preGateAttribution } : {}),
+            ...(preGateVerdict ? { preGate: preGateVerdict } : {}),
             inputTokens,
             outputTokens,
             totalTokens,
@@ -1220,6 +1509,9 @@ export function registerAdvisor(pi: ExtensionAPI, opts: AdvisorOptions = {}): vo
           durationMs,
         });
       } finally {
+        if (!completeDispatched) {
+          state.pendingRequests = Math.max(0, state.pendingRequests - 1);
+        }
         if (timer !== undefined) clearTimeout(timer);
         if (state.abortController === controller) {
           state.abortController = null;
