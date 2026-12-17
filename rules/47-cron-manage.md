@@ -1,0 +1,12 @@
+---
+alwaysApply: false
+tools: ["cron_manage"]
+keywords: ["cron*", "schedule*", "periodic*"]
+---
+# Scheduled Tasks (`cron_manage`)
+
+- To modify an existing cron (schedule, prompt, description, model, or `quiet_on_noop`), call `cron_manage(action="edit", id=...)` with only changed fields
+  (`model=""` clears a pinned model) — never `remove` + `add`, which loses ID, history, and paused state.
+- Use `action="pause"` / `action="resume"` to temporarily stop/restart without deleting (resuming starts a fresh interval without catching up missed runs).
+- For monitoring crons that often find nothing to report, set `quiet_on_noop: true` on `add`/`edit`: worker replies starting with `[NOOP]` record `lastOutcome:
+  "noop"` without chat follow-ups; failures and non-`[NOOP]` outputs always deliver.

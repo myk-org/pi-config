@@ -227,7 +227,7 @@ pi-config/
 │   ├── systematic-debugging/SKILL.md
 │   ├── test-driven-development/SKILL.md
 │   └── update-agents-md/SKILL.md
-├── rules/                           # Orchestrator rules (auto-loaded alphabetically)
+├── rules/                           # Orchestrator rules (auto-loaded alphabetically; lazy files use `alwaysApply: false`)
 │   ├── 00-orchestrator-core.md
 │   ├── 05-issue-first-workflow.md
 │   ├── 10-agent-routing.md
@@ -235,11 +235,14 @@ pi-config/
 │   ├── 25-documentation-updates.md
 │   ├── 30-prompt-templates.md
 │   ├── 35-memory.md
+│   ├── 36-memory-reference.md       # Lazy-loaded (`alwaysApply: false`) memory tables, enforcement triggers, dreaming & promotions
 │   ├── 40-critical-rules.md
-│   ├── 45-file-preview.md
+│   ├── 45-file-preview.md           # Lazy-loaded (`alwaysApply: false`) HTML/frontend preview server workflow
+│   ├── 46-external-security-audit.md # Lazy-loaded (`alwaysApply: false`) untrusted external code security audit gate
+│   ├── 47-cron-manage.md            # Lazy-loaded (`alwaysApply: false`) scheduled cron edit/pause/quiet_on_noop guidance
 │   ├── 50-agent-bug-reporting.md
 │   ├── 55-coms-protocol.md
-│   ├── 56-coms-reference.md
+│   ├── 56-coms-reference.md         # Lazy-loaded (`alwaysApply: false`) detailed COMS spawning, queues & remote tasks
 │   └── 60-task-tracking.md
 ├── docs/                           # Hand-written docs source (pi-docsite renders HTML, llms.txt, search index)
 ├── contributing/                   # Contributor docs (repo structure, testing/packaging, enforcement honesty map, disposition audits)

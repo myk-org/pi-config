@@ -92,14 +92,14 @@ export function registerTaskTools(
 		exposure: "codemode",
 		namespace: TOOL_NAMESPACES.tasks,
 		annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
-		description: `Create a task (starts \`pending\`) for multi-step work (3+ steps), plan mode, or user-listed items. Skip single trivial or conversational tasks. Check \`TaskList\` first to avoid duplicates; wire dependencies via \`TaskUpdate\`.
+		description: `Create a single task (starts \`pending\`) for a step added later (for 2+ distinct actions, prefer \`TaskBulkCreate\` for the initial plan). Skip single trivial or conversational tasks. Check \`TaskList\` first to avoid duplicates; wire dependencies via \`TaskUpdate\`.
 
 - **subject** / **description**: imperative outcome title + context/acceptance criteria.
 - **activeForm**: present-continuous spinner text while \`in_progress\` (defaults to \`subject\`).
 - **assignee**: \`llm\` (default) or \`user\` (owner-only actions: merge, live UI check, approval — one task per action; never assign \`user\` to work an agent could do itself, and never start/edit/complete a \`user\` task — owners close it in \`/tasks\`; delete only still-\`pending\` obsolete ones when verified done externally or created in error via \`TaskUpdate(status: "deleted")\` or \`TaskBulkDelete\`).
 - **agentType**: optional descriptive metadata only; does not dispatch or execute an agent.`,
 		promptGuidelines: [
-			"When working on complex multi-step tasks, use TaskCreate to track progress and TaskUpdate to update status.",
+			"For 2+ distinct actions, plan all steps in one TaskBulkCreate call (use TaskCreate only for a single step added later) and TaskUpdate to update status.",
 			"Mark tasks as in_progress before starting work and completed when done.",
 			"TaskUpdate and TaskBulkUpdate return a remaining open-task summary; call TaskList only when you need the full board state.",
 		],
