@@ -1368,4 +1368,96 @@ describe("decision-model timeout, HTTP, auth, and malformed fallback guarantees 
       assert.match(res.error ?? "", /error response timed out/i);
     }
   });
+
+  it("deduplicates colliding redacted question keys with numeric suffixes", () => {
+    const tok1 = "ghp_" + "1111111111abcdefghijklmnopqrstuvwxyz"; // pragma: allowlist secret
+    const tok2 = "ghp_" + "2222222222abcdefghijklmnopqrstuvwxyz"; // pragma: allowlist secret
+    const tok3 = "ghp_" + "3333333333abcdefghijklmnopqrstuvwxyz"; // pragma: allowlist secret
+    const redacted = redactDecisionQuestions({
+      [`route_${tok1}`]: {
+        type: "choice",
+        instructions: "Pick specialist",
+        criteria: {
+          [`agent_${tok1}`]: "First",
+          [`agent_${tok2}`]: "Second",
+          [`agent_${tok3}`]: "Third",
+        },
+      },
+      [`route_${tok2}`]: {
+        type: "bool",
+        instructions: "Check flag",
+        criteria: { true: "yes", false: "no" },
+      },
+    });
+
+    const qKeys = Object.keys(redacted);
+    assert.equal(qKeys.length, 2);
+    assert.equal(qKeys[1], `${qKeys[0]}#2`);
+    const firstQ = redacted[qKeys[0]!]!;
+    assert.equal(firstQ.type, "choice");
+    if (firstQ.type === "choice") {
+      const cKeys = Object.keys(firstQ.criteria);
+      assert.equal(cKeys.length, 3);
+      assert.equal(cKeys[1], `${cKeys[0]}#2`);
+      assert.equal(cKeys[2], `${cKeys[0]}#3`);
+      for (const key of cKeys) {
+        assert.equal(key.includes("1111111111"), false);
+        assert.equal(key.includes("2222222222"), false);
+        assert.equal(key.includes("3333333333"), false);
+      }
+    }
+  });
+
+  it("preserves exact whitespace-padded non-secret question keys in classifyDecision answers", async () => {
+    const paddedQ = " route ";
+    const paddedChoice = " worker ";
+    const fakeFetch: typeof fetch = (async (_url: any, init: any) => {
+      const parsed = JSON.parse(String(init?.body ?? "{}"));
+      assert.ok(Object.prototype.hasOwnProperty.call(parsed.questions, paddedQ));
+      assert.ok(Object.prototype.hasOwnProperty.call(parsed.questions[paddedQ].criteria, paddedChoice));
+      return new Response(
+        JSON.stringify({
+          answers: {
+            [paddedQ]: {
+              type: "choice",
+              choice: paddedChoice,
+              confidence: 0.9,
+              probabilities: { [paddedChoice]: 0.9, other: 0.1 },
+            },
+          },
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    }) as unknown as typeof fetch;
+
+    const res = await classifyDecision(
+      { cwd: os.tmpdir() },
+      {
+        state: "route this task",
+        questions: {
+          [paddedQ]: {
+            type: "choice",
+            instructions: "Select agent",
+            criteria: { [paddedChoice]: "General worker", other: "Other" },
+          },
+        },
+      },
+      {
+        config: { enabled: true, provider: "google", modelId: "test-model", timeoutMs: 2000 },
+        fetchImpl: fakeFetch,
+        env: { GEMINI_API_KEY: "test-key-789" }, // pragma: allowlist secret
+        authJsonPath: path.join(os.tmpdir(), "nonexistent-auth-padded.json"),
+      },
+    );
+
+    assert.equal(res.ok, true);
+    if (res.ok) {
+      const ans = res.answers[paddedQ];
+      assert.equal(ans?.type, "choice");
+      if (ans?.type === "choice") {
+        assert.equal(ans.choice, paddedChoice);
+        assert.equal(ans.probabilities[paddedChoice], 0.9);
+      }
+    }
+  });
 });

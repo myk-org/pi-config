@@ -905,7 +905,7 @@ export function redactDecisionKey(
 }
 
 function allocateUniqueKey(base: string, used: Set<string>): string {
-  const clean = base.trim() || "[REDACTED]";
+  const clean = base.length > 0 ? base : "[REDACTED]";
   if (!used.has(clean)) {
     used.add(clean);
     return clean;
