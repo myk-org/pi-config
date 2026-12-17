@@ -134,6 +134,48 @@ export function shouldDeliverSupervisedPeerBroadcast(opts: {
 }
 
 /**
+ * Decide how a session-aware broadcast payload should be delivered to a browser socket:
+ * - `"full"`: send event unmodified
+ * - `"sanitized_session"`: send with `sanitizeSessionForRemoteViewer(ev.session, remoteAddress)`
+ * - `"drop"`: do not send (session-scoped payload such as `async_agent_*` for a protected or missing session)
+ */
+export function classifyBrowserBroadcastAccess(opts: {
+  event: unknown;
+  remoteAddress: string | undefined | null;
+  resolveSession: (sessionId: string) => Pick<SessionInfo, "supervisedPeer" | "localhostOnly"> | undefined;
+}): "full" | "sanitized_session" | "drop" {
+  const { event, remoteAddress, resolveSession } = opts;
+  if (!event || typeof event !== "object") return "full";
+  const ev = event as Record<string, unknown>;
+
+  if (ev.session && typeof ev.session === "object") {
+    const sess = ev.session as Pick<SessionInfo, "supervisedPeer" | "localhostOnly">;
+    if (sess.supervisedPeer === true || sess.localhostOnly === true) {
+      return shouldDeliverSupervisedPeerBroadcast({ session: sess, remoteAddress })
+        ? "full"
+        : "sanitized_session";
+    }
+    return "full";
+  }
+
+  if (ev.type !== "session_removed" && typeof ev.sessionId === "string" && ev.sessionId.trim()) {
+    const sess = resolveSession(ev.sessionId);
+    if (!sess) {
+      return shouldDeliverSupervisedPeerBroadcast({ session: { localhostOnly: true }, remoteAddress })
+        ? "full"
+        : "drop";
+    }
+    if (sess.supervisedPeer === true || sess.localhostOnly === true) {
+      return shouldDeliverSupervisedPeerBroadcast({ session: sess, remoteAddress })
+        ? "full"
+        : "drop";
+    }
+  }
+
+  return "full";
+}
+
+/**
  * Redact private spend/usage telemetry (`sessionCostUsd`, `sessionUsageTotals`)
  * from supervised or localhost-only sessions when serialized for non-loopback
  * viewers who are not authorized to watch those sessions (#1769).

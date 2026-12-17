@@ -321,6 +321,100 @@ describe("async-runner terminal stopReason error/aborted handling (#1865)", () =
     assert.ok(!out.result.output.includes("_jsonRetryExhausted"));
     assert.match(out.result.output, /502 Bad Gateway/);
   });
+
+  it("marks reviewer run failed when initial non-JSON triggers a JSON retry that exits 0 with stopReason=error", async () => {
+    const root = makeTempDir("async-runner-reviewer-retry-err-");
+    tempDirs.push(root);
+    const workerDir = join(root, "worker");
+    const resultPath = join(root, "results", "reviewer-retry-err.json");
+    const configPath = join(root, "config.json");
+    const counterFile = join(root, "spawns.txt");
+    mkdirSync(workerDir, { recursive: true });
+
+    const wsMessages: any[] = [];
+    const wss = new WebSocketServer({ host: "127.0.0.1", port: 0 });
+    await new Promise<void>((res) => wss.once("listening", res));
+    const wsPort = (wss.address() as { port: number }).port;
+    wss.on("connection", (ws: any) => {
+      ws.on("message", (buf: Buffer) => {
+        try { wsMessages.push(JSON.parse(buf.toString("utf8"))); } catch { /* ignore */ }
+      });
+    });
+
+    // Spawn 1 returns non-JSON text with stopReason=stop (triggers JSON retry);
+    // Spawn 2 (the JSON retry) exits 0 with stopReason=error and failed auto_retry_end.
+    const childScript = `
+      const fs = require("node:fs");
+      const counterFile = ${JSON.stringify(counterFile)};
+      const n = (fs.existsSync(counterFile) ? Number(fs.readFileSync(counterFile, "utf8")) || 0 : 0) + 1;
+      fs.writeFileSync(counterFile, String(n), "utf8");
+      setTimeout(() => {
+        if (n === 1) {
+          process.stdout.write(JSON.stringify({
+            type: "message_end",
+            message: { role: "assistant", content: [{ type: "text", text: "Not valid JSON prose" }], stopReason: "stop" }
+          }) + "\\n");
+        } else {
+          process.stdout.write(JSON.stringify({
+            type: "message_end",
+            message: { role: "assistant", content: [], stopReason: "error", errorMessage: "503 Service Unavailable" }
+          }) + "\\n");
+          process.stdout.write(JSON.stringify({
+            type: "auto_retry_end",
+            success: false,
+            attempt: 2,
+            finalError: "503 Service Unavailable"
+          }) + "\\n");
+        }
+        process.exit(0);
+      }, 120);
+    `;
+
+    writeFileSync(configPath, JSON.stringify({
+      id: "reviewer-retry-err",
+      name: "reviewer-retry-err",
+      agent: "code-reviewer-quality",
+      task: "review diff",
+      cwd: root,
+      sessionId: "sess-test",
+      resultPath,
+      workerDir,
+      piCommand: process.execPath,
+      piArgs: ["-e", childScript, "dummy-task-arg"],
+    }), "utf8");
+
+    let stderr = "";
+    const exitCode = await new Promise<number | null>((resolveExit, rejectExit) => {
+      const child = spawn(process.execPath, ["--import", "tsx", RUNNER_PATH, configPath], {
+        cwd: process.cwd(),
+        stdio: ["ignore", "pipe", "pipe"],
+        env: { ...process.env, PI_PIDASH_PORT: String(wsPort) },
+      });
+      child.stderr.on("data", (d) => { stderr += d.toString(); });
+      child.on("error", rejectExit);
+      child.on("close", (code) => resolveExit(code));
+    });
+
+    await new Promise<void>((res) => setTimeout(res, 40));
+    await new Promise<void>((res) => wss.close(() => res()));
+
+    assert.equal(exitCode, 0, stderr);
+    assert.equal(Number(readFileSync(counterFile, "utf8")), 2);
+
+    const status = JSON.parse(readFileSync(join(workerDir, "status.json"), "utf8"));
+    const result = JSON.parse(readFileSync(resultPath, "utf8"));
+    assert.equal(status.state, "failed");
+    assert.equal(status.error, "503 Service Unavailable");
+    assert.equal(result.success, false);
+    assert.equal(result.stopReason, "error");
+    assert.equal(result.error, "503 Service Unavailable");
+    assert.match(result.output, /503 Service Unavailable/);
+
+    const completeMsg = wsMessages.find((m) => m.type === "async_complete");
+    assert.ok(completeMsg, "expected async_complete after reviewer retry finished");
+    assert.equal(completeMsg.success, false);
+    assert.equal(completeMsg.error, "503 Service Unavailable");
+  });
 });
 
 describe("async-agents task non-completion on failed exit-0 stopReason=error result (#1865)", () => {

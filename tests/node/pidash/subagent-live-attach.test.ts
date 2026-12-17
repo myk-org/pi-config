@@ -31,6 +31,7 @@ import { clearSettingsCache, setGlobalSettingsPath } from "../../../extensions/o
 import {
   SUBAGENT_READ_ONLY_REASON,
   authorizeSupervisedPeerBrowserAccess,
+  classifyBrowserBroadcastAccess,
   createPidashSessionState,
   disconnectPidashSession,
   handlePidashBrowserMessage,
@@ -401,6 +402,42 @@ describe("pidash-session-state & /api/* subagent lifecycle (#1610)", () => {
     assert.equal(authorizeSupervisedPeerBrowserAccess({ targetSession: peerSub.session, remoteAddress: "192.168.1.50" }).allowed, false);
     assert.equal(shouldDeliverSupervisedPeerBroadcast({ session: peerSub.session, remoteAddress: "192.168.1.50" }), false);
     assert.equal(handlePidashBrowserWatch({ ws: { send: () => {} }, watchId: peerSub.session.sessionId, client: peerSub, remoteAddress: "192.168.1.50" }), null);
+
+    // Protected session async_agent_* broadcasts (including async_agent_complete.error) are dropped for remote browsers (#1865)
+    const resolveSession = (sid: string) => state.sessions.get(sid)?.session;
+    const asyncCompleteErr = {
+      type: "async_agent_complete",
+      id: "job-1",
+      success: false,
+      error: "502 private provider token error",
+      sessionId: "200:/repo/.worktrees/p",
+    };
+    assert.equal(classifyBrowserBroadcastAccess({ event: asyncCompleteErr, remoteAddress: "192.168.1.50", resolveSession }), "drop");
+    assert.equal(classifyBrowserBroadcastAccess({ event: asyncCompleteErr, remoteAddress: "127.0.0.1", resolveSession }), "full");
+    assert.equal(
+      classifyBrowserBroadcastAccess({
+        event: { ...asyncCompleteErr, sessionId: "100:/repo" },
+        remoteAddress: "192.168.1.50",
+        resolveSession,
+      }),
+      "full",
+    );
+    assert.equal(
+      classifyBrowserBroadcastAccess({
+        event: { ...asyncCompleteErr, sessionId: "999:/missing" },
+        remoteAddress: "192.168.1.50",
+        resolveSession,
+      }),
+      "drop",
+    );
+    assert.equal(
+      classifyBrowserBroadcastAccess({
+        event: { type: "session_removed", sessionId: "999:/missing" },
+        remoteAddress: "192.168.1.50",
+        resolveSession,
+      }),
+      "full",
+    );
 
     const browserReceived: any[] = [];
     const browserWs = { send: (d: string) => browserReceived.push(JSON.parse(d)) };
