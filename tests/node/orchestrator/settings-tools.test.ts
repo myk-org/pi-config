@@ -18,6 +18,7 @@ import {
   getEffectiveSettingsLayers,
 } from "../../../extensions/orchestrator/project-settings.js";
 import { clearTrackedSettingsCache } from "../../../extensions/orchestrator/bash-policy.js";
+import { clearRestrictedFoldersFloor, loadRestrictedFolders } from "../../../extensions/orchestrator/restricted-folders.js";
 import {
   PROTECTED_SETTING_KEYS,
   SETTINGS_APPROVAL_APPROVE,
@@ -497,9 +498,11 @@ describe("unioned security lists & P+G source (#1866)", () => {
     setGlobalSettingsPath(globalSettingsFile);
     clearSettingsCache();
     clearTrackedSettingsCache();
+    clearRestrictedFoldersFloor();
   });
 
   afterEach(() => {
+    clearRestrictedFoldersFloor();
     clearTrackedSettingsCache();
     setGlobalSettingsPath(null);
     clearSettingsCache();
@@ -679,5 +682,30 @@ describe("unioned security lists & P+G source (#1866)", () => {
     assert.equal(noop2.changed, false);
     assert.equal(noop2.source, "G");
     assert.deepEqual(noop2.effective, ["/srv/global-y"]);
+  });
+
+  it("preserves pinned monotonic restricted_folders floor in buildSettingBreakdown after external unattested shrink", () => {
+    writeGlobal({ restricted_folders: ["~/.ssh"] });
+    writeProject({ restricted_folders: ["secrets/prod"] });
+    clearSettingsCache();
+
+    // Prime the in-process monotonic floor via runtime loader.
+    assert.deepEqual(loadRestrictedFolders(projectDir), ["~/.ssh", "secrets/prod"]);
+
+    // External unattested edit empties both files — runtime still blocks both pinned folders.
+    writeGlobal({ restricted_folders: [] });
+    writeProject({ restricted_folders: [] });
+    clearSettingsCache();
+
+    const afterExternalShrink = buildSettingBreakdown(projectDir, "restricted_folders")!;
+    assert.equal(afterExternalShrink.source, "P+G");
+    assert.deepEqual(afterExternalShrink.effective, ["~/.ssh", "secrets/prod"]);
+
+    // Authorized removal via updateSetting updates the floor and breakdown immediately.
+    assert.equal(updateSetting(projectDir, "project", "restricted_folders", []).ok, true);
+    clearSettingsCache();
+    const afterAuthorizedProjectClear = buildSettingBreakdown(projectDir, "restricted_folders")!;
+    assert.equal(afterAuthorizedProjectClear.source, "G");
+    assert.deepEqual(afterAuthorizedProjectClear.effective, ["~/.ssh"]);
   });
 });

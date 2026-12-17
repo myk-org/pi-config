@@ -23,6 +23,7 @@ import {
   type SettingsKeyDef,
 } from "./project-settings.js";
 import { projectSettingsTrust } from "./bash-policy.js";
+import { resolveEffectiveRestrictedFoldersScopesReadOnly } from "./restricted-folders.js";
 import { createLogger } from "../shared/logger.js";
 
 const log = createLogger("settings_tui");
@@ -218,14 +219,22 @@ export function resolveUnionedSecurityList(
   });
   // `dangerous_command_allowlist` matches raw non-empty glob strings; path/folder lists trim entries.
   const trim = key !== "dangerous_command_allowlist";
-  const globalEntries = extractStringListEntries(resolvedLayers.global[key], trim);
+  let globalEntries = extractStringListEntries(resolvedLayers.global[key], trim);
   const rawProjectEntries = extractStringListEntries(resolvedLayers.project[key], trim);
-  // Skip the git ls-files trust check when the project file defines no entries for this key.
-  const projectTrusted =
-    UNCONDITIONAL_UNION_LIST_KEYS.has(key) ||
-    rawProjectEntries.length === 0 ||
-    projectSettingsTrust(cwd) === "untracked";
-  const projectEntries = projectTrusted ? rawProjectEntries : [];
+  let projectTrusted: boolean;
+  let projectEntries: string[];
+  if (UNCONDITIONAL_UNION_LIST_KEYS.has(key)) {
+    projectTrusted = true;
+    // Apply this process's monotonic restricted_folders floor read-only so external unattested
+    // file edits cannot make settings_get/PiDash hide folders enforcement still blocks.
+    const floored = resolveEffectiveRestrictedFoldersScopesReadOnly(cwd, globalEntries, rawProjectEntries);
+    globalEntries = floored.global;
+    projectEntries = floored.project;
+  } else {
+    // Skip the git ls-files trust check when the project file defines no entries for this key.
+    projectTrusted = rawProjectEntries.length === 0 || projectSettingsTrust(cwd) === "untracked";
+    projectEntries = projectTrusted ? rawProjectEntries : [];
+  }
 
   const seen = new Set<string>();
   const combined: string[] = [];
