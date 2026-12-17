@@ -862,6 +862,28 @@ describe("decision-model timeout, HTTP, auth, and malformed fallback guarantees 
     // Billed tokens still tracked even when response answers were malformed
     assert.equal(stats.snapshot().totalInputTokens, 500);
     assert.equal(stats.snapshot().fallbacks, 4);
+
+    // Hanging Google API key lookup must still respect timeoutMs via guard.race
+    const hangingKeyRes = await classifyDecision(
+      {
+        cwd: os.tmpdir(),
+        modelRegistry: {
+          getApiKeyForProvider: () => new Promise<string | undefined>(() => {}),
+        },
+      },
+      {
+        state: "ping",
+        questions: { q: { type: "bool", instructions: "ok?", criteria: { true: "y", false: "n" } } },
+      },
+      {
+        config: { enabled: true, provider: "google", modelId: "gemini-decision-2", timeoutMs: 500 },
+        env: {},
+        authJsonPath: path.join(os.tmpdir(), "nonexistent-auth-hanging.json"),
+        stats,
+      },
+    );
+    assert.equal(hangingKeyRes.ok, false);
+    if (!hangingKeyRes.ok) assert.equal(hangingKeyRes.fallbackReason, "timeout");
   });
 
   it("aggregates and sanitizes runtime counters accurately", () => {

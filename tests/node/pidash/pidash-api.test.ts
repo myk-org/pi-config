@@ -1701,6 +1701,16 @@ describe("pidash loopback /api/* surface", () => {
     assert.equal(remoteDmRes.response.statusCode, 200);
     assert.equal(remoteDmRes.response.json().stats.calls, 5);
 
+    // An unrelated inactive project must NOT inherit another project's counts or telemetry
+    const otherRepo = fs.mkdtempSync(path.join(os.tmpdir(), "pidash-api-other-project-"));
+    const otherDmRes = await invokeRouter(router, {
+      urlPath: `/api/decision-model?cwd=${encodeURIComponent(otherRepo)}`,
+    });
+    assert.equal(otherDmRes.response.statusCode, 200);
+    assert.equal(otherDmRes.response.json().stats.calls, 0);
+    assert.equal(otherDmRes.response.json().memoryTelemetry.skippedTrivialDreams, 0);
+    fs.rmSync(otherRepo, { recursive: true, force: true });
+
     // /api/security includes decision_model summary
     const secRes = await invokeRouter(router, {
       urlPath: `/api/security?cwd=${encodeURIComponent(repoDir)}`,

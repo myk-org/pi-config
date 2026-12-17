@@ -1330,10 +1330,30 @@ export async function classifyDecision(
     try {
       if (provider === "google") {
         const googleModelId = normalizeGoogleModelId(config.modelId);
-        const apiKey = await resolveGoogleDecisionApiKey(resolvedRegistry, {
-          env,
-          authJsonPath: opts.authJsonPath,
-        });
+        let apiKey: string | undefined;
+        try {
+          apiKey = await guard.race(
+            resolveGoogleDecisionApiKey(resolvedRegistry, {
+              env,
+              authJsonPath: opts.authJsonPath,
+            }),
+          );
+        } catch (err) {
+          if (guard.isTimedOut()) {
+            return fail(
+              "timeout",
+              `Google API key lookup timed out after ${timeoutMs}ms`,
+              true,
+              undefined,
+              provider,
+              googleModelId,
+            );
+          }
+          if (guard.controller.signal.aborted) {
+            return fail("aborted", "Google API key lookup aborted", true, undefined, provider, googleModelId);
+          }
+          return fail("missing_auth", sanitizeDecisionError(err, env), true, undefined, provider, googleModelId);
+        }
         if (!apiKey) {
           return fail(
             "missing_auth",

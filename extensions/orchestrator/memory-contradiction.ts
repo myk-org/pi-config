@@ -2057,9 +2057,13 @@ export function findSynchronousContradictions(
   return evaluateConflictCandidates(text, pool, new Set(), new Map(), getSharedCount, true);
 }
 
+const MAX_PROTECTED_DECISION_CHECKS = 24;
+
 function selectTopKCandidatesForDecision(
   pool: readonly ConflictCandidate[],
   similarityByText: ReadonlyMap<string, number>,
+  similarKeys: ReadonlySet<string>,
+  matchedKeys: ReadonlySet<string>,
   getSharedCount: (key: string, candText: string) => number,
   topK: number,
 ): ConflictCandidate[] {
@@ -2070,10 +2074,28 @@ function selectTopKCandidatesForDecision(
     const sim = similarityByText.get(key) ?? -1;
     const shared = getSharedCount(key, candidate.text);
     const priority = (candidate.pinned ? 0.15 : 0) + (candidate.enforced ? 0.05 : 0);
-    return { candidate, sim, shared, rank: (sim >= 0 ? sim : 0) + Math.min(shared, 5) * 0.08 + priority };
+    return { candidate, key, sim, shared, rank: (sim >= 0 ? sim : 0) + Math.min(shared, 5) * 0.08 + priority };
   });
   scored.sort((a, b) => b.rank - a.rank);
-  return scored.slice(0, limit).map((s) => s.candidate);
+
+  const selected: ConflictCandidate[] = [];
+  const selectedKeys = new Set<string>();
+  for (const item of scored.slice(0, limit)) {
+    selected.push(item.candidate);
+    selectedKeys.add(item.key);
+  }
+  // Always include pinned/enforced candidates that are vector-similar, unembedded,
+  // or share lexical overlap so protected entries are never truncated past top-K.
+  for (const item of scored) {
+    if (selected.length >= MAX_PROTECTED_DECISION_CHECKS) break;
+    if (selectedKeys.has(item.key)) continue;
+    if (!item.candidate.pinned && !item.candidate.enforced) continue;
+    if (similarKeys.has(item.key) || !matchedKeys.has(item.key) || item.shared >= 1) {
+      selected.push(item.candidate);
+      selectedKeys.add(item.key);
+    }
+  }
+  return selected;
 }
 
 /**
@@ -2158,7 +2180,18 @@ export async function findContradictionWithVector(
   const dmConfig = resolveDecisionModelConfig(cwd, options?.decisionOpts?.config, options?.decisionOpts?.env);
   if (dmConfig.enabled) {
     const topK = options?.topK ?? DEFAULT_CONTRADICTION_TOP_K;
-    const topCandidates = selectTopKCandidatesForDecision(pool, similarityByText, getSharedCount, topK);
+    const topCandidates = selectTopKCandidatesForDecision(
+      pool,
+      similarityByText,
+      similarKeys,
+      matchedKeys,
+      getSharedCount,
+      topK,
+    );
+    const topCandidateKeys = new Set(topCandidates.map((c) => `${c.category}:${c.text}`));
+    const overflowProtected = pool.filter(
+      (p) => (p.pinned || p.enforced) && !topCandidateKeys.has(`${p.category}:${p.text}`),
+    );
     const maskedCandidateText = maskQuotedForDecision(text);
     const decisionCtx: DecisionCallContext = options?.decisionCtx ?? { cwd };
     const pi = options?.decisionOpts?.pi ?? decisionCtx.pi;
@@ -2255,23 +2288,31 @@ export async function findContradictionWithVector(
       };
     }
 
-    // If any subset of pairs failed/timed out, run static fallback only for those pairs
-    // so no candidate is silently dropped on partial failure.
-    if (failedCandidates.length > 0) {
-      log.warn("memory_contradiction_partial_fallback", {
-        failed: failedCandidates.length,
-        verified: verifiedCount,
-        fallbackReason: lastFallbackReason,
-      });
+    // Any pinned/enforced entries that still exceeded MAX_PROTECTED_DECISION_CHECKS
+    // are checked via the static polarity matcher so protected immutability holds
+    // regardless of pool size.
+    const staticFallbackPool = [...failedCandidates, ...overflowProtected];
+    if (staticFallbackPool.length > 0) {
+      if (failedCandidates.length > 0) {
+        log.warn("memory_contradiction_partial_fallback", {
+          failed: failedCandidates.length,
+          verified: verifiedCount,
+          fallbackReason: lastFallbackReason,
+        });
+      }
       const partialStatic = evaluateConflictCandidates(
         text,
-        failedCandidates,
+        staticFallbackPool,
         similarKeys,
         similarityByText,
         getSharedCount,
       );
+      const seenConflictKeys = new Set(decisionConflicts.map((c) => `${c.candidate.category}:${c.candidate.text}`));
       for (const c of partialStatic) {
-        const similarity = similarityByText.get(`${c.category}:${c.text}`) ?? 0;
+        const ck = `${c.category}:${c.text}`;
+        if (seenConflictKeys.has(ck)) continue;
+        seenConflictKeys.add(ck);
+        const similarity = similarityByText.get(ck) ?? 0;
         decisionConflicts.push({ candidate: c, score: similarity * 10 + (c.pinned ? 5 : 0) });
       }
     }

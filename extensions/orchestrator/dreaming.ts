@@ -65,11 +65,66 @@ const REBUILD_INTERVAL_MS = 30 * 60 * 1000;
 /** Calibrated bool threshold for the opt-in dreaming quality pre-gate (#1855). */
 export const WORTH_DREAMING_THRESHOLD = 0.5;
 const DEFAULT_DREAM_EXCERPT_MAX_CHARS = 4000;
+const MAX_DREAM_SESSION_READ_BYTES = 64 * 1024;
+const MAX_DREAM_TAIL_LINES = 120;
 
 export interface DreamSessionDeltaExcerpt {
   excerpt: string;
   hasDelta: boolean;
   watermarkIso: string | null;
+  /** True when earlier turns in this session or sibling sessions newer than the watermark were not fully included in `excerpt`. */
+  hasUnexaminedWork?: boolean;
+}
+
+/** Read at most the last `maxBytes` of a file without loading multi-MB sessions into memory. */
+function readTailUtf8Bounded(filePath: string, maxBytes: number): { text: string; truncated: boolean } {
+  const stat = fs.statSync(filePath);
+  if (stat.size <= 0) return { text: "", truncated: false };
+  const truncated = stat.size > maxBytes;
+  const readSize = truncated ? maxBytes : stat.size;
+  const startOffset = truncated ? stat.size - readSize : 0;
+  const buf = Buffer.allocUnsafe(readSize);
+  const fd = fs.openSync(filePath, "r");
+  try {
+    let offset = 0;
+    while (offset < readSize) {
+      const n = fs.readSync(fd, buf, offset, readSize - offset, startOffset + offset);
+      if (n <= 0) break;
+      offset += n;
+    }
+    let text = buf.subarray(0, offset).toString("utf-8");
+    if (truncated) {
+      // Drop partial leading line sliced mid-JSONL
+      const nl = text.indexOf("\n");
+      if (nl >= 0) text = text.slice(nl + 1);
+    }
+    return { text, truncated };
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
+/** Check if sibling `.jsonl` sessions in the same directory were modified after `watermarkMs`. */
+function hasSiblingNewerSessions(sessionFile: string, watermarkMs: number): boolean {
+  try {
+    const dir = path.dirname(sessionFile);
+    const currentBase = path.basename(sessionFile);
+    for (const name of fs.readdirSync(dir)) {
+      if (name === currentBase || !name.endsWith(".jsonl")) continue;
+      try {
+        const st = fs.statSync(path.join(dir, name));
+        if (!st.isFile() || st.size === 0) continue;
+        if (!Number.isFinite(watermarkMs) || st.mtimeMs > watermarkMs) {
+          return true;
+        }
+      } catch {
+        /* ignore disappearing file */
+      }
+    }
+  } catch {
+    /* ignore unreadable sessions dir */
+  }
+  return false;
 }
 
 export interface WorthDreamingResult {
@@ -132,12 +187,22 @@ export function extractDreamSessionDeltaExcerpt(
   }
 
   const lines: string[] = [];
+  let hasUnexaminedWork = false;
   if (options?.sessionFile && fs.existsSync(options.sessionFile)) {
     try {
-      const raw = fs.readFileSync(options.sessionFile, "utf-8");
-      const jsonlLines = raw.split("\n").filter((l) => l.trim().length > 0);
-      // Scan from the tail (bounded) to keep extraction O(tail) on large sessions
-      const tail = jsonlLines.slice(-120);
+      const { text: tailRaw, truncated: truncatedByBytes } = readTailUtf8Bounded(
+        options.sessionFile,
+        MAX_DREAM_SESSION_READ_BYTES,
+      );
+      if (truncatedByBytes) hasUnexaminedWork = true;
+      if (hasSiblingNewerSessions(options.sessionFile, watermarkMs)) {
+        hasUnexaminedWork = true;
+      }
+      const jsonlLines = tailRaw.split("\n").filter((l) => l.trim().length > 0);
+      if (jsonlLines.length > MAX_DREAM_TAIL_LINES) {
+        hasUnexaminedWork = true;
+      }
+      const tail = jsonlLines.slice(-MAX_DREAM_TAIL_LINES);
       for (const line of tail) {
         let parsed: any;
         try {
@@ -168,7 +233,8 @@ export function extractDreamSessionDeltaExcerpt(
     const qPath = path.join(memDir, queueFile);
     try {
       if (!fs.existsSync(qPath)) continue;
-      const entries = fs.readFileSync(qPath, "utf-8").split("\n").filter((l) => l.trim().length > 0);
+      const { text: qRaw } = readTailUtf8Bounded(qPath, 16 * 1024);
+      const entries = qRaw.split("\n").filter((l) => l.trim().length > 0);
       if (entries.length > 0) {
         lines.push(`[queue:${queueFile}]: ${entries.length} pending — ${entries.slice(-3).join(" | ").slice(0, 500)}`);
       }
@@ -178,11 +244,15 @@ export function extractDreamSessionDeltaExcerpt(
   }
 
   const joined = lines.join("\n");
+  if (joined.length > maxChars) {
+    hasUnexaminedWork = true;
+  }
   const excerpt = joined.length > maxChars ? joined.slice(-maxChars) : joined;
   return {
     excerpt,
     hasDelta: excerpt.trim().length > 0,
     watermarkIso,
+    hasUnexaminedWork,
   };
 }
 
@@ -215,8 +285,20 @@ export async function evaluateWorthDreaming(
 
   const delta =
     options?.excerpt !== undefined
-      ? { excerpt: options.excerpt, hasDelta: options.excerpt.trim().length > 0, watermarkIso: null }
+      ? { excerpt: options.excerpt, hasDelta: options.excerpt.trim().length > 0, watermarkIso: null, hasUnexaminedWork: false }
       : extractDreamSessionDeltaExcerpt(cwd, { sessionFile: options?.sessionFile });
+
+  // Never skip and advance the project-wide .dream-watermark when earlier turns
+  // in a long session or sibling sessions newer than the watermark were not
+  // fully captured in the bounded excerpt — proceed with normal dreaming.
+  if (delta.hasUnexaminedWork) {
+    log.info("dream_pre_gate_unexamined_work_proceed", { cwd });
+    return {
+      worthDreaming: true,
+      decisionUsed: false,
+      fallbackReason: "unexamined_session_work",
+    };
+  }
 
   const decisionCtx: DecisionCallContext = options?.decisionCtx ?? { cwd };
   const pi = options?.decisionOpts?.pi ?? decisionCtx.pi;
@@ -269,8 +351,21 @@ export async function evaluateWorthDreaming(
   const worth = prob >= WORTH_DREAMING_THRESHOLD;
 
   if (!worth) {
+    let watermarkAdvancedTo: string;
+    try {
+      watermarkAdvancedTo = advanceDreamWatermark(cwd);
+    } catch (err) {
+      log.warn("dream_watermark_advance_failed", {
+        cwd,
+        error: String((err as Error)?.message ?? err).slice(0, 200),
+      });
+      return {
+        worthDreaming: true,
+        decisionUsed: false,
+        fallbackReason: "watermark_write_failed",
+      };
+    }
     recordDecisionModelMemoryTelemetry("skippedTrivialDreams", pi, 1, statsStore);
-    const watermarkAdvancedTo = advanceDreamWatermark(cwd);
     const attribution = formatDecisionModelAttribution(res.provider, res.model, "skipped: trivial session");
     log.info("dream_skipped_trivial_session", {
       cwd,
@@ -620,25 +715,44 @@ export function registerDreaming(
       pi,
     };
     return (async (): Promise<DreamRunOutcome> => {
-      const preGate = await evaluateWorthDreaming(cwd, {
-        sessionFile,
-        decisionCtx,
-        decisionOpts: opts?.decisionOpts,
-      });
-      if (!preGate.worthDreaming) {
-        dreamInFlight = false;
-        currentDreamId = "";
-        updateDreamStatus();
-        return {
-          started: false,
-          skipped: true,
-          id: "",
-          attribution: preGate.attribution,
-          watermarkAdvancedTo: preGate.watermarkAdvancedTo,
-          message: `Skipped background memory consolidation (trivial session delta — watermark advanced). ${preGate.attribution ?? ""}`.trim(),
-        };
+      try {
+        const preGate = await evaluateWorthDreaming(cwd, {
+          sessionFile,
+          decisionCtx,
+          decisionOpts: opts?.decisionOpts,
+        });
+        if (!preGate.worthDreaming) {
+          dreamInFlight = false;
+          currentDreamId = "";
+          updateDreamStatus();
+          return {
+            started: false,
+            skipped: true,
+            id: "",
+            attribution: preGate.attribution,
+            watermarkAdvancedTo: preGate.watermarkAdvancedTo,
+            message: `Skipped background memory consolidation (trivial session delta — watermark advanced). ${preGate.attribution ?? ""}`.trim(),
+          };
+        }
+        return spawnDreamWorkerSync(cwd, sessionFile, preGate.attribution);
+      } catch (err) {
+        log.warn("dream_pre_gate_unexpected_error", {
+          cwd,
+          error: String((err as Error)?.message ?? err).slice(0, 200),
+        });
+        try {
+          return spawnDreamWorkerSync(cwd, sessionFile);
+        } catch (spawnErr) {
+          dreamInFlight = false;
+          currentDreamId = "";
+          updateDreamStatus();
+          return {
+            started: false,
+            id: "",
+            error: String((spawnErr as Error)?.message ?? spawnErr).slice(0, 200),
+          };
+        }
       }
-      return spawnDreamWorkerSync(cwd, sessionFile, preGate.attribution);
     })();
   }
 

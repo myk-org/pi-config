@@ -205,7 +205,37 @@ export type PromotionDecisionChoice =
 export interface PromotionDecisionOptions {
   decisionCtx?: DecisionCallContext;
   decisionOpts?: DecisionCallOptions;
+  /** Cap on uncached decision-model calls per scan (default 12). */
+  maxClassificationsPerScan?: number;
 }
+
+const DEFAULT_MAX_PROMOTION_CLASSIFICATIONS_PER_SCAN = 12;
+const PROMOTION_DECISION_CONCURRENCY = 4;
+const PROMOTION_DECISION_CACHE_MAX = 512;
+
+type CachedPromotionClassification = {
+  choice: PromotionDecisionChoice;
+  provider: string;
+  model: string;
+  attribution: string;
+};
+
+const promotionDecisionCache = new Map<string, CachedPromotionClassification>();
+
+/** Clear in-memory promotion classification cache (tests / config resets). */
+export function clearPromotionDecisionCache(): void {
+  promotionDecisionCache.clear();
+}
+
+function setPromotionCache(key: string, value: CachedPromotionClassification): void {
+  if (promotionDecisionCache.size >= PROMOTION_DECISION_CACHE_MAX) {
+    const oldest = promotionDecisionCache.keys().next().value;
+    if (oldest !== undefined) promotionDecisionCache.delete(oldest);
+  }
+  promotionDecisionCache.set(key, value);
+}
+
+const AUTO_ENFORCEABLE_CATEGORIES = new Set<MemoryCategory>(["lesson", "mistake", "preference"]);
 
 export interface PromotionScanWithDecisionResult {
   candidates: PromotionCandidate[];
@@ -458,29 +488,93 @@ export async function scanPromotionCandidatesWithDecision(
 
   const now = new Date().toISOString();
   const entries = loadTopicScored(cwd);
+  const existingPromotions = loadPromotions(cwd);
+  const resolvedEntryKeys = new Set<string>();
+  for (const p of existingPromotions) {
+    if (p.status === "applied" || p.status === "rejected") {
+      resolvedEntryKeys.add(`${p.category}:${p.text}`);
+    }
+  }
+
+  const maxUncached = Math.max(
+    1,
+    Math.floor(options.maxClassificationsPerScan ?? DEFAULT_MAX_PROMOTION_CLASSIFICATIONS_PER_SCAN),
+  );
   const candidates: PromotionCandidate[] = [];
   const attributions: string[] = [];
   const details: string[] = [];
   let decisionUsed = false;
   let keptMemoryOnly = 0;
 
-  for (const e of entries) {
-    const evidence = e.scored.evidenceCount;
-    if (evidence < EVIDENCE_ENFORCEMENT) continue;
+  // Separate eligible entries into cached hits vs bounded uncached batch (skipping
+  // already-enforced or already applied/rejected entries to avoid redundant calls).
+  const eligible = entries.filter((e) => e.scored.evidenceCount >= EVIDENCE_ENFORCEMENT);
+  const resultsByHash = new Map<
+    string,
+    { ok: true; choice: PromotionDecisionChoice; provider: string; model: string; attribution: string } | { ok: false }
+  >();
+  const uncachedBatch: TopicScored[] = [];
 
-    const classified = await classifyPromotionDestination(
-      cwd,
-      {
-        category: e.category,
-        text: e.text,
-        pinned: e.pinned,
-        evidenceCount: evidence,
-        enforced: hasEnforcementFields(e.scored),
-      },
-      options,
+  for (const e of eligible) {
+    const entryKey = `${e.category}:${e.text}`;
+    if (hasEnforcementFields(e.scored) || resolvedEntryKeys.has(entryKey)) {
+      continue;
+    }
+    const cacheKey = `${cwd}\0${e.hash}\0${e.scored.evidenceCount}\0${dmConfig.provider}\0${dmConfig.modelId}`;
+    const hit = promotionDecisionCache.get(cacheKey);
+    if (hit) {
+      resultsByHash.set(e.hash, { ok: true, ...hit });
+    } else if (uncachedBatch.length < maxUncached) {
+      uncachedBatch.push(e);
+    } else {
+      // Beyond per-scan classification cap: fall back cleanly to static heuristic
+      resultsByHash.set(e.hash, { ok: false });
+    }
+  }
+
+  // Evaluate uncached entries with bounded concurrency instead of unlimited serial awaits
+  for (let i = 0; i < uncachedBatch.length; i += PROMOTION_DECISION_CONCURRENCY) {
+    const chunk = uncachedBatch.slice(i, i + PROMOTION_DECISION_CONCURRENCY);
+    const settled = await Promise.all(
+      chunk.map(async (e) => {
+        const res = await classifyPromotionDestination(
+          cwd,
+          {
+            category: e.category,
+            text: e.text,
+            pinned: e.pinned,
+            evidenceCount: e.scored.evidenceCount,
+            enforced: hasEnforcementFields(e.scored),
+          },
+          options,
+        );
+        return { entry: e, res };
+      }),
     );
+    for (const { entry: e, res } of settled) {
+      if (res.ok) {
+        const cacheKey = `${cwd}\0${e.hash}\0${e.scored.evidenceCount}\0${dmConfig.provider}\0${dmConfig.modelId}`;
+        setPromotionCache(cacheKey, {
+          choice: res.choice,
+          provider: res.provider,
+          model: res.model,
+          attribution: res.attribution,
+        });
+        resultsByHash.set(e.hash, res);
+      } else {
+        resultsByHash.set(e.hash, { ok: false });
+      }
+    }
+  }
 
-    if (!classified.ok) {
+  for (const e of eligible) {
+    const entryKey = `${e.category}:${e.text}`;
+    if (hasEnforcementFields(e.scored) || resolvedEntryKeys.has(entryKey)) {
+      continue;
+    }
+    const evidence = e.scored.evidenceCount;
+    const classified = resultsByHash.get(e.hash);
+    if (!classified || !classified.ok) {
       candidates.push(...scanSingleEntryStatic(e, now));
       continue;
     }
@@ -495,12 +589,10 @@ export async function scanPromotionCandidatesWithDecision(
     }
 
     if (classified.choice === "code_enforcement") {
-      if (hasEnforcementFields(e.scored)) {
-        details.push(`already enforced: [${e.category}] ${e.text} ${classified.attribution}`);
-        continue;
-      }
       const inferred = inferMechanicalEnforcement(e.text);
-      if (inferred && inferred.confidence === "high") {
+      // Preserve static category safety guard: only lesson/mistake/preference may
+      // attach auto-applicable trigger+action; pattern/decision/done stay propose-only.
+      if (inferred && inferred.confidence === "high" && AUTO_ENFORCEABLE_CATEGORIES.has(e.category)) {
         candidates.push({
           id: promotionId("enforcement", e.category, e.text),
           destination: "enforcement",
@@ -522,7 +614,7 @@ export async function scanPromotionCandidatesWithDecision(
           destination: "enforcement",
           text: e.text,
           category: e.category,
-          reason: `evidenceCount=${evidence}; classified as code_enforcement (trigger needs fill-in) ${classified.attribution}`,
+          reason: `evidenceCount=${evidence}; classified as code_enforcement (propose-only — trigger/category needs review) ${classified.attribution}`,
           evidenceCount: evidence,
           status: "proposed",
           createdAt: now,
@@ -549,7 +641,15 @@ export async function scanPromotionCandidatesWithDecision(
       continue;
     }
 
-    // project_rule — strictly propose-only; NEVER auto-write rules/ or AGENTS.md
+    // project_rule — preserve static EVIDENCE_PROJECT_RULE (>= 5) gate AND strict
+    // propose-only contract; NEVER auto-write rules/ or AGENTS.md.
+    if (evidence < EVIDENCE_PROJECT_RULE) {
+      keptMemoryOnly += 1;
+      details.push(
+        `deferred project_rule (needs evidenceCount>=${EVIDENCE_PROJECT_RULE}): [${e.category}] ${e.text} ${classified.attribution}`,
+      );
+      continue;
+    }
     candidates.push({
       id: promotionId("project_rule", e.category, e.text),
       destination: "project_rule",
