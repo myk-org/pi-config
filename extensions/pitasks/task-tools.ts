@@ -235,6 +235,11 @@ export function registerTaskTools(
 				log.debug("task_update_owner_transition_refused", { taskId, status: fields.status });
 				return Promise.resolve(textResult(`Task #${taskId}: only the user may start or complete a user-assigned task`));
 			}
+			if (fields.status === "deleted" && existing?.assignee === "user" &&
+				(existing.status === "in_progress" || existing.status === "completed")) {
+				log.debug("task_update_owner_delete_refused", { taskId, existingStatus: existing.status });
+				return Promise.resolve(textResult(`Task #${taskId}: cannot delete ${existing.status} user-assigned task`));
+			}
 			const { task, changedFields, warnings } = store.update(taskId, fields);
 			if (changedFields.length === 0 && !task) return Promise.resolve(textResult(`Task #${taskId} not found`));
 			if (fields.status === "in_progress") { widget.setActiveTask(taskId); }
@@ -294,8 +299,21 @@ export function registerTaskTools(
 		}),
 		async execute(_callId, params) {
 			const store = getStore();
-			const count = store.deleteTasks(params.taskIds);
+			const refused: string[] = [];
+			const allowedIds = (params.taskIds as string[]).filter((id) => {
+				const existing = store.get(id);
+				if (existing?.assignee === "user" && (existing.status === "in_progress" || existing.status === "completed")) {
+					refused.push(`#${id}: cannot delete ${existing.status} user-assigned task`);
+					log.debug("task_bulk_delete_owner_refused", { taskId: id, existingStatus: existing.status });
+					return false;
+				}
+				return true;
+			});
+			const count = allowedIds.length > 0 ? store.deleteTasks(allowedIds) : 0;
 			widget.update();
+			if (refused.length > 0) {
+				return textResult(`Deleted ${count} task(s)\nRefused:\n${refused.join("\n")}`);
+			}
 			return textResult(`Deleted ${count} task(s)`);
 		},
 		renderResult(result, options, theme) {
@@ -326,9 +344,16 @@ export function registerTaskTools(
 			const store = getStore();
 			const refused: string[] = [];
 			const allowed = params.updates.filter(u => {
-				if ((u.status === "in_progress" || u.status === "completed") && store.get(u.taskId)?.assignee === "user") {
+				const existing = store.get(u.taskId);
+				if ((u.status === "in_progress" || u.status === "completed") && existing?.assignee === "user") {
 					refused.push(`#${u.taskId}: only the user may start or complete a user-assigned task`);
 					log.debug("task_bulk_owner_transition_refused", { taskId: u.taskId, status: u.status });
+					return false;
+				}
+				if (u.status === "deleted" && existing?.assignee === "user" &&
+					(existing.status === "in_progress" || existing.status === "completed")) {
+					refused.push(`#${u.taskId}: cannot delete ${existing.status} user-assigned task`);
+					log.debug("task_bulk_owner_delete_refused", { taskId: u.taskId, existingStatus: existing.status });
 					return false;
 				}
 				return true;

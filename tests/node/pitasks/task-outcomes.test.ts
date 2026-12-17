@@ -185,6 +185,34 @@ it("deletes obsolete user-assigned tasks via TaskUpdate and TaskBulkDelete (#140
  assert.equal(bulkResult.content[0].text, "Deleted 2 task(s)");
 });
 
+it("refuses deleting in_progress or completed user-assigned tasks via TaskUpdate, TaskBulkUpdate, or TaskBulkDelete", async () => {
+ const store = new TaskStore();
+ const pendingUser = store.create("pending merge", "", creator, undefined, undefined, "user");
+ const activeUser = store.create("active check", "", creator, undefined, undefined, "user");
+ const doneUser = store.create("merged PR", "", creator, undefined, undefined, "user");
+ store.update(activeUser.id, { status: "in_progress" });
+ store.update(doneUser.id, { status: "completed", completedBy: "user", completionNote: "done" });
+
+ const singleRes = await tools(store).TaskUpdate.execute("call", { taskId: activeUser.id, status: "deleted" });
+ assert.match(singleRes.content[0].text, /cannot delete in_progress user-assigned task/);
+ assert.ok(store.get(activeUser.id));
+
+ const bulkUpdRes = await tools(store).TaskBulkUpdate.execute("call", {
+  updates: [{ taskId: doneUser.id, status: "deleted" }],
+ });
+ assert.match(bulkUpdRes.content[0].text, /cannot delete completed user-assigned task/);
+ assert.ok(store.get(doneUser.id));
+
+ const bulkDelRes = await tools(store).TaskBulkDelete.execute("call", {
+  taskIds: [pendingUser.id, activeUser.id, doneUser.id],
+ });
+ assert.equal(store.get(pendingUser.id), undefined);
+ assert.ok(store.get(activeUser.id));
+ assert.ok(store.get(doneUser.id));
+ assert.match(bulkDelRes.content[0].text, /Deleted 1 task\(s\)/);
+ assert.match(bulkDelRes.content[0].text, /Refused:/);
+});
+
 it("exposes the completion outcome through TaskGet and the detail rows", async () => {
  const store = new TaskStore();
  const t = store.create("step", "", creator);

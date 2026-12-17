@@ -243,6 +243,21 @@ describe("evaluateBashPolicy quoting, dangerous commands & workflow guards", () 
     assert.equal(reviewGate.reason, "Review loop incomplete");
   });
 
+  it("blocks non-git-expert commits so no agent can bypass the review-loop commit gate", async () => {
+    const featDir = makeTempDir("pi-bash-policy-review-any-");
+    initRepo(featDir, "feat/test");
+    for (const agentName of ["worker", undefined]) {
+      const reviewGate = await evaluateBashPolicy({
+        command: "git commit -m 'unreviewed'",
+        cwd: featDir,
+        agentName,
+        checkReviewLoopCommit: () => ({ block: true, reason: "Review loop incomplete" }),
+      });
+      assert.equal(reviewGate.action, "block");
+      assert.match(reviewGate.reason, /git-expert/);
+    }
+  });
+
   it("injects commit_trailer, refuses placeholders, and verifies -F message files", async () => {
     const dir = makeTempDir("pi-bash-policy-trailer-");
     initRepo(dir, "feat/trailer");

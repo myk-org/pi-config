@@ -6,7 +6,7 @@
 
 After ANY code change, send ALL 6 agents (5 reviewers + `test-runner`) IN PARALLEL (`async: true`) in the same turn. **Never skip the first review.**
 
-`enforcement.ts` blocks `git-expert`'s `git commit` until step 6 holds. MUST loop until clean or the max cycle cap is reached (`review_loop_max_cycles`, range `1`-`10`, default `3`,
+`enforcement.ts` blocks `git commit` until step 6 holds. MUST loop until clean or the max cycle cap is reached (`review_loop_max_cycles`, range `1`-`10`, default `3`,
 current `{{REVIEW_LOOP_MAX_CYCLES}}`; disable loop via `review_loop_enforcement: false`).
 
 🚫 **NEVER manipulate review state directly** (`pi-config-review-state.ts`, `addReviewerPending`/`recordReviewerResult`, or `state.db` / JSON edits) —

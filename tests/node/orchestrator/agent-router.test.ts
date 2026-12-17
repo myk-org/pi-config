@@ -101,6 +101,8 @@ describe("specialist agent intent router (#1858)", () => {
     assert.equal(isInternalReviewerAgent("code-reviewer-security"), true);
     assert.equal(isInternalReviewerAgent("issue-reviewer-spec"), true);
     assert.equal(isInternalReviewerAgent("reviewer"), true);
+    assert.equal(isInternalReviewerAgent("planner"), true);
+    assert.equal(isInternalReviewerAgent("scout"), true);
     assert.equal(isInternalReviewerAgent("ts-expert"), false);
     assert.equal(isInternalReviewerAgent("python-expert"), false);
     assert.equal(isInternalReviewerAgent("worker"), false);
@@ -121,6 +123,8 @@ describe("specialist agent intent router (#1858)", () => {
       makeAgent("code-reviewer-quality", "Internal quality reviewer"),
       makeAgent("issue-reviewer-scope", "Internal issue scope reviewer"),
       makeAgent("reviewer", "Internal general reviewer"),
+      makeAgent("planner", "Internal planner"),
+      makeAgent("scout", "Internal scout"),
       makeAgent(`bad-${secretToken}`, "Agent with secret in name", "project"),
       makeAgent("ts-expert", "TypeScript & React specialist"),
       makeAgent("python-expert", "Python backend specialist"),

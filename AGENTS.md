@@ -41,7 +41,10 @@
    `--all` — or removed cleanly when dropped) AND `Containerfile.peer` (built once into the cached Podman peer image via
    `install.py --all`, with matching `PATH`/`ENV` and host auth/config mirroring in `scripts/podman-peer-image.mjs` and
    `scripts/podman-peer-entrypoint.sh` when applicable — or removed cleanly when dropped) in the same PR.
-6. Commit as `type(scope): description`.
+6. **Dogfood on `stage` before opening a PR:** once code and local tests pass on your issue branch, merge into local `stage` in the
+   main checkout, deploy (`development/deploy-all.sh`), and dogfood live — fixing any real bugs found (broken behavior only, not
+   changing intended logic) — before opening the PR (never push `stage`).
+7. Commit as `type(scope): description`.
 
 ## Logging Requirements
 
