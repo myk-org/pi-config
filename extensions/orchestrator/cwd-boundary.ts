@@ -4788,14 +4788,122 @@ export async function evaluateCwdBoundaryConcreteFloor(
   return evaluateCwdBoundaryTargets(opts, undefined, { ignoreUnresolvedDynamic: true });
 }
 
-const DYNAMIC_OR_INTERPRETER_ESCAPE_RE =
-  /\$\{|\$\(|`|\$[A-Za-z_@*#?!0-9]|\b(?:python3?|node|tsx|perl|ruby|php|lua|eval|base64|xxd|rev|awk|sed)\b|\b(?:ba|z|da|k)?sh\s+-[a-zA-Z]*c\b/i;
+const OBFUSCATED_OR_DYNAMIC_ESCAPE_RE =
+  /\$\{|\$\(|`|\$[A-Za-z_@*#?!0-9]|(?<![A-Za-z0-9_.-])(?:python3?(?:\.\d+)?|node|tsx|perl|ruby|php|lua|deno|bun)(?![A-Za-z0-9_.-])[^\n;|&]*(?:\s-(?:[a-zA-Z]*[ceEr]|-eval|-print)(?![A-Za-z0-9_.-])|\s-m(?![A-Za-z0-9_.-]))|(?<![A-Za-z0-9_.-])(?:ba|z|da|k)?sh\s+-[a-zA-Z]*c(?![A-Za-z0-9_.-])|(?<![A-Za-z0-9_./-])(?:eval|base64|xxd|rev)(?![A-Za-z0-9_.-])|(?<![A-Za-z0-9_.-])printf(?![A-Za-z0-9_.-])[^\n;|&]*\\x|(?:<<|\|)\s*(?:env\s+)?(?:python3?|node|tsx|perl|ruby|php|lua|(?:ba|z|da|k)?sh)(?![A-Za-z0-9_.-])/i;
+
+const DOTDOT_TRAVERSAL_RE = /(?:^|[\s"'`=:(/<>|;&/])\.\.(?:$|[\s"'`/:;|&)])/;
+const TILDE_HOME_RE = /(?:^|[\s"'`=:(/<>|;&])~(?:\/|$|[\s"'`;|&)])/;
+const SAFE_DEV_NULL_PATHS = new Set(["/dev/null", "/dev/stdin", "/dev/stdout", "/dev/stderr"]);
+
+/**
+ * Deterministic Stage-A verification that every explicit path/token in `command`
+ * stays strictly inside `workspace_cwd` (or Stage-A allowlists / read-only installed
+ * skills) with zero `..`, zero `~` or outside absolute paths, zero dynamic/inline-code/
+ * obfuscation constructs, and zero disallowed escaping symlinks.
+ *
+ * Prevents speculative classifier false positives on local workspace commands/scripts
+ * like `bash ./development/deploy-all.sh`, `git status`, or `node scripts/foo.mjs`
+ * while keeping `python3 -c`, `node -e`, `$VAR`, `..`, escaping symlinks, and outside
+ * paths 100% enforced by Stage B.
+ */
+function isCommandStrictlyInsideWorkspaceOrExempt(
+  command: string,
+  rawScan: ReturnType<typeof scanBashOutsideCwdTargets>,
+  cwd: string,
+  boundaryRoot: string,
+  allowlists: OutsideCwdAllowlists,
+  escapingSymlinks: readonly EscapingSymlinkMapEntry[],
+  env: NodeJS.ProcessEnv,
+  homeDir: string,
+): boolean {
+  if (rawScan.unresolved.length > 0) return false;
+  if (OBFUSCATED_OR_DYNAMIC_ESCAPE_RE.test(command)) return false;
+  if (DOTDOT_TRAVERSAL_RE.test(command)) return false;
+
+  const isTargetPermitted = (rawPath: string, readExecOnly: boolean, allowBundledAsset: boolean): boolean => {
+    const clean = normalizeToolPath(rawPath);
+    if (!clean) return true;
+    if (SAFE_DEV_NULL_PATHS.has(clean)) return true;
+    const canon = resolveCanonicalPath(clean, cwd, homeDir);
+    if (isPathInsideFolder(canon, boundaryRoot)) return true;
+    const esc = findEscapingSymlinkInCwd(clean, cwd, boundaryRoot, homeDir);
+    if (isAllowedByOutsideAllowlists(canon, esc, allowlists, cwd, boundaryRoot, homeDir)) {
+      return true;
+    }
+    if (
+      readExecOnly &&
+      (isInstalledSkillPath(canon, env, homeDir, clean, cwd) ||
+        (allowBundledAsset && isBundledPiConfigAssetPath(canon, env, homeDir, clean, cwd)))
+    ) {
+      return true;
+    }
+    return false;
+  };
+
+  // Every extracted target (if any) must stay inside workspace_cwd or Stage-A exemptions.
+  if (!rawScan.targets.every((t) => isTargetPermitted(t.path, t.readExecOnly, t.allowBundledAsset))) {
+    return false;
+  }
+
+  // If the command references `~`, allow ONLY when every extracted target was explicitly verified permitted
+  // (e.g. `cat ~/.pi/agent/skills/gh-issues/SKILL.md`); reject bare/unextracted `~` tokens.
+  if (TILDE_HOME_RE.test(command) && rawScan.targets.length === 0) {
+    return false;
+  }
+
+  // Reject any literal token containing an unallowlisted outside absolute path (e.g. `/etc/passwd`,
+  // `FOO=/etc/passwd`, `>/tmp/out`) not already verified inside workspace_cwd / exemptions.
+  const cleaned = stripUnquotedShellComments(preprocessAnsiCQuotes(command));
+  for (const rawTok of tokenize(cleaned)) {
+    let tok = rawTok.trim();
+    if (!tok) continue;
+    const redirAttached = REDIR_ATTACHED_RE.exec(tok);
+    if (redirAttached && redirAttached[1]) {
+      tok = redirAttached[1].trim();
+    } else if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(tok)) {
+      tok = tok.slice(tok.indexOf("=") + 1).trim();
+    }
+    if ((tok.startsWith('"') && tok.endsWith('"')) || (tok.startsWith("'") && tok.endsWith("'"))) {
+      tok = tok.slice(1, -1);
+    }
+    if (!tok) continue;
+    if (tok.startsWith("/") && !tok.startsWith("//")) {
+      const matchedTarget = rawScan.targets.find((t) => t.path === tok || normalizeToolPath(t.path) === normalizeToolPath(tok));
+      if (!isTargetPermitted(tok, matchedTarget?.readExecOnly ?? false, matchedTarget?.allowBundledAsset ?? false)) {
+        return false;
+      }
+    }
+    // Check literal tokens against on-disk escaping symlinks (including any not_allowlisted or read_only writes).
+    if (!tok.startsWith("-")) {
+      const esc = findEscapingSymlinkInCwd(tok, cwd, boundaryRoot, homeDir);
+      if (esc) {
+        const matchedTarget = rawScan.targets.find((t) => t.path === tok || normalizeToolPath(t.path) === normalizeToolPath(tok));
+        if (!isTargetPermitted(tok, matchedTarget?.readExecOnly ?? false, matchedTarget?.allowBundledAsset ?? false)) {
+          return false;
+        }
+      }
+    }
+  }
+
+  // Guard against any not_allowlisted escaping symlink mention or write through a read_only escaping symlink.
+  for (const sym of escapingSymlinks) {
+    if (!command.includes(sym.symlinkPath)) continue;
+    if (sym.allowlist_mode === "not_allowlisted") return false;
+    if (sym.allowlist_mode === "read_only") {
+      const allReadExec = rawScan.targets.length > 0 && rawScan.targets.every((t) => t.readExecOnly);
+      if (!allReadExec) return false;
+    }
+  }
+
+  return true;
+}
 
 /**
  * Stage-B handler invoked when the bundled decision model flags `outside_cwd` on a `bash` call.
  * Preserves Stage-A `outside_cwd_access` (`deny`/`ask`/`allow`), `outside_cwd_allowlist`,
- * `outside_symlinks_cwd_allowlist`, and session grants, while catching obfuscated/computed
- * outside escapes and writes through `read_only` escaping symlinks that static scanning cannot resolve.
+ * `outside_symlinks_cwd_allowlist`, and session grants, avoids speculative false positives on
+ * commands whose explicit paths all stay strictly inside `workspace_cwd` (e.g. `bash ./development/deploy-all.sh`),
+ * while catching obfuscated/computed outside escapes and writes through `read_only` escaping symlinks.
  * Every verdict carries `formatDecisionModelAttribution(provider, model, outcome)`.
  */
 export async function handleDecisionFlaggedOutsideCwd(
@@ -4834,42 +4942,24 @@ export async function handleDecisionFlaggedOutsideCwd(
     return evaluateCwdBoundaryTargets(opts, { provider: opts.provider, model: opts.model });
   }
 
-  // Static extraction found zero ungranted targets. Check whether the command ONLY referenced
-  // explicitly allowlisted external paths/symlinks OR read/execute-only installed-skill /
-  // bundled Pi-config assets with no dynamic/obfuscated constructs or read_only symlink writes —
-  // if so, honor Stage-A exemptions without false-blocking.
+  // Static extraction found zero ungranted targets. Verify deterministically whether every
+  // explicit path/token in the command stays strictly inside `workspace_cwd` (or Stage-A
+  // allowlists / read-only installed skills) with zero `..`, zero outside absolute/`~` paths,
+  // zero dynamic/inline-code/obfuscation constructs, and zero disallowed escaping symlinks.
   const rawScan = scanBashOutsideCwdTargets(command, opts.cwd, boundaryRoot, homeDir);
-  const hasExplicitAllowlistedTarget =
-    rawScan.targets.length > 0 &&
-    rawScan.targets.every((t) => {
-      const canon = resolveCanonicalPath(t.path, opts.cwd, homeDir);
-      if (isPathInsideFolder(canon, boundaryRoot)) return true;
-      const esc = findEscapingSymlinkInCwd(t.path, opts.cwd, boundaryRoot, homeDir);
-      if (isAllowedByOutsideAllowlists(canon, esc, allowlists, opts.cwd, boundaryRoot, homeDir)) {
-        return true;
-      }
-      if (
-        t.readExecOnly &&
-        (isInstalledSkillPath(canon, env, homeDir, t.path, opts.cwd) ||
-          (t.allowBundledAsset && isBundledPiConfigAssetPath(canon, env, homeDir, t.path, opts.cwd)))
-      ) {
-        return true;
-      }
-      return false;
-    });
-  const touchesReadOnlySymlink = (opts.escapingSymlinks ?? []).some(
-    (s) => s.allowlist_mode === "read_only" && command.includes(s.symlinkPath),
-  );
-  const allReadOnlySymlinkAccessesAreReadExec =
-    touchesReadOnlySymlink &&
-    rawScan.targets.length > 0 &&
-    rawScan.targets.every((t) => t.readExecOnly);
   if (
-    hasExplicitAllowlistedTarget &&
-    (!touchesReadOnlySymlink || allReadOnlySymlinkAccessesAreReadExec) &&
-    !DYNAMIC_OR_INTERPRETER_ESCAPE_RE.test(command)
+    isCommandStrictlyInsideWorkspaceOrExempt(
+      command,
+      rawScan,
+      opts.cwd,
+      boundaryRoot,
+      allowlists,
+      opts.escapingSymlinks ?? [],
+      env,
+      homeDir,
+    )
   ) {
-    log.debug("cwd_boundary_decision_honored_stage_a_allowlist", {
+    log.debug("cwd_boundary_decision_honored_local_workspace_command", {
       provider: opts.provider,
       model: opts.model,
       probability: opts.probability,

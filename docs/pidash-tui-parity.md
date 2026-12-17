@@ -19,7 +19,7 @@ This page documents the parity contract and the seamless-switch walkthrough
 | New session / compact | `/new`, `/compact` | sidebar `+`, InfoBar `compact` | session lifecycle events broadcast to all browsers |
 | Memory status | situation report (implicit) | Memory panel | read from the same scoring/topic modules |
 | MCP servers | `/mcp` | MCP panel | both drive `pi mcp` |
-| Settings | `/pi-config-settings` | Settings page | both write through the live settings module |
+| Settings | `/pi-config-settings` | Settings page (every `settings-keys.json` key editable across Global/Project scopes with `global_only` enforcement and Copy button) | both validate and write through the live settings module |
 
 Two invariants hold everywhere:
 
@@ -69,9 +69,11 @@ ends. Run it yourself to verify parity after changes.
 8. **Memory + MCP + Settings** — Memory panel shows the situation report,
    topics, and budget usage. MCP panel lists servers (`pi mcp list`) with
    login/logout. The Settings page shows every key from `settings-keys.json`
-   with project/global scope tabs; toggle a boolean — it writes through the
-   live settings module (atomic write, comments-lost semantics identical to
-   `/pi-config-settings`) and both tabs refresh the stored value.
+   with project/global scope tabs (`global_only` keys stay blocked on the Project tab
+   and editable on the Global tab); edit any bool, enum, string list, `tool_permissions`,
+   or `agent_overrides` key — it validates and writes through the live settings module
+   (atomic write, comments-lost semantics identical to `/pi-config-settings`) and both
+   tabs refresh the stored value.
 9. **Switch mid-flight** — while the agent streams, switch sessions from the
    TUI (`/resume`) — the browser follows. Switch back from the browser session
    menu — the TUI follows. No dead ends in either direction.

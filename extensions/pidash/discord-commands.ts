@@ -15,7 +15,6 @@ import { WATCH_OPTION_NAME, type AutocompleteChoice } from "../shared/chat/chat-
 import { SETTINGS_KEYS, getEffectiveSettingsLayers } from "../orchestrator/project-settings.ts";
 import {
   CATEGORIES,
-  TERMINAL_ONLY_SETTING_KEYS,
   buildSettingBreakdown,
   type SettingBreakdown,
 } from "../orchestrator/settings-tui-helpers.ts";
@@ -1917,9 +1916,8 @@ export function filterSettingKeyChoices(query: string, limit = DISCORD_AUTOCOMPL
   scored.sort((a, b) => a.rank - b.rank || a.key.localeCompare(b.key));
   return scored.slice(0, cap).map(({ key }) => {
     const group = SETTINGS_KEYS[key]?.group || "Other";
-    const lock = TERMINAL_ONLY_SETTING_KEYS.has(key) ? " 🔒" : "";
     return {
-      name: truncateLine(`${key} (${group})${lock}`, 100),
+      name: truncateLine(`${key} (${group})`, 100),
       value: key.slice(0, 100),
     };
   });
@@ -1966,8 +1964,7 @@ function sourceBadge(source: SettingBreakdown["source"]): string {
 
 /**
  * Strictly read-only formatter for Discord `/settings` (optional `key` or `category` filter).
- * Uses `buildSettingBreakdown` so all secrets are masked and inline credentials are redacted,
- * and marks `TERMINAL_ONLY_SETTING_KEYS` clearly as terminal-only.
+ * Uses `buildSettingBreakdown` so all secrets are masked and inline credentials are redacted.
  */
 export function formatSettingsResponse(
   cwd: string,
@@ -1976,7 +1973,7 @@ export function formatSettingsResponse(
   const keyQuery = String(opts.key ?? "").trim();
   const categoryQuery = String(opts.category ?? "").trim();
   const sessionSuffix = opts.sessionName ? ` — ${opts.sessionName}` : "";
-  const readOnlyFooter = "Read-only · `P`=Project `G`=Global `E`=Env `D`=Default · Edit via `/pi-config-settings` in terminal.";
+  const readOnlyFooter = "Read-only · `P`=Project `G`=Global `E`=Env `D`=Default · Edit via `/pi-config-settings` or PiDash Settings.";
 
   const layers = getEffectiveSettingsLayers(cwd, { verifyFresh: true }) as {
     global: Record<string, unknown>;
@@ -1995,7 +1992,6 @@ export function formatSettingsResponse(
       return `**Settings${sessionSuffix}**\nSetting \`${exactKey}\` is unavailable.`;
     }
     const flags: string[] = [];
-    if (entry.terminal_only || TERMINAL_ONLY_SETTING_KEYS.has(exactKey)) flags.push("🔒 terminal-only");
     if (entry.global_only) flags.push("🌐 global-only");
     const flagText = flags.length ? ` (${flags.join(" · ")})` : "";
     const lines = [
@@ -2023,13 +2019,12 @@ export function formatSettingsResponse(
     const lines = matchedCat.keys
       .map((k) => buildSettingBreakdown(cwd, k, layers))
       .filter((b): b is SettingBreakdown => b !== null)
-      .map((b) => {
-        const lock = b.terminal_only || TERMINAL_ONLY_SETTING_KEYS.has(b.key) ? " 🔒" : "";
-        return truncateLine(
-          `• **${sourceBadge(b.source)}** \`${b.key}\`${lock} = ${formatSettingDisplayValue(b.effective, 70)}`,
+      .map((b) =>
+        truncateLine(
+          `• **${sourceBadge(b.source)}** \`${b.key}\` = ${formatSettingDisplayValue(b.effective, 70)}`,
           220,
-        );
-      });
+        ),
+      );
     return fitBoundedLines(
       `**Settings — ${matchedCat.label}${sessionSuffix}** (${lines.length} keys):`,
       lines,
@@ -2048,10 +2043,9 @@ export function formatSettingsResponse(
   } else {
     lines.push(`**Active overrides (${overrides.length}/${allBreakdowns.length}):**`);
     for (const b of overrides) {
-      const lock = b.terminal_only || TERMINAL_ONLY_SETTING_KEYS.has(b.key) ? " 🔒" : "";
       lines.push(
         truncateLine(
-          `• **${sourceBadge(b.source)}** \`${b.key}\`${lock} = ${formatSettingDisplayValue(b.effective, 70)}`,
+          `• **${sourceBadge(b.source)}** \`${b.key}\` = ${formatSettingDisplayValue(b.effective, 70)}`,
           220,
         ),
       );

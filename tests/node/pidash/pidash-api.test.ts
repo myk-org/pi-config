@@ -568,7 +568,7 @@ describe("pidash loopback /api/* surface", () => {
       assert.equal(ov.response.bodyText.includes("ghp_1234567890abcdef"), false);
       assert.equal(ov.response.bodyText.includes("MTIzNDU2Nzg5MDEyMzQ1Njc4OTAxMjM0NTY3ODkw"), false);
       const allowlist = ov.response.json().settings.find((s: any) => s.key === "dangerous_command_allowlist");
-      assert.equal(allowlist.terminal_only, true);
+      assert.equal("terminal_only" in allowlist, false);
       assert.match(allowlist.effective[0], /\[REDACTED\]/);
 
       const git = (await invokeRouter(router, { urlPath: `/api/settings?cwd=${encodeURIComponent(projDir)}&category=Git` })).response.json();
@@ -1715,7 +1715,7 @@ describe("pidash loopback /api/* surface", () => {
     assert.equal(sec.decision_model.injectionDetections, 1);
     assert.equal(sec.decision_model.injectionFallbacks, 1);
 
-    // /api/settings includes decisionModel summary and all 4 keys editable (terminal_only: false)
+    // /api/settings includes decisionModel summary and all 4 keys editable (no terminal_only lockout)
     const setRes = await invokeRouter(router, {
       urlPath: `/api/settings?cwd=${encodeURIComponent(repoDir)}`,
     });
@@ -1736,7 +1736,7 @@ describe("pidash loopback /api/* surface", () => {
     ]) {
       const entry = setData.settings.find((s: any) => s.key === key);
       assert.ok(entry, `expected ${key} in /api/settings`);
-      assert.equal(entry.terminal_only, false);
+      assert.equal("terminal_only" in entry, false);
     }
 
     // /api/status includes decisionModel

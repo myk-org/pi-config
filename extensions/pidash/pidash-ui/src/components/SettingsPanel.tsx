@@ -476,6 +476,7 @@ export function SettingsPanel({ sendCmd, onMessage, notify, cwd }: Props) {
               !(typeof draftVal === "boolean" && def.stored === draftVal);
             const isBool = def.type === "bool" || def.type === "bool_enable";
             const isEnum = Array.isArray(def.enum) && def.enum.length > 0;
+            const isJsonObject = def.type === "agent_overrides" || def.type === "tool_permissions";
             // Strictly scope-aware boolean state: draft > stored > scope effective > default
             const effectiveBoolBase =
               def.stored !== undefined
@@ -493,14 +494,11 @@ export function SettingsPanel({ sendCmd, onMessage, notify, cwd }: Props) {
                     ? displayValue(def.effective)
                     : displayValue(def.default);
             const badge = sourceBadgeMeta(def.source ?? (isSet ? (scope === "project" ? "P" : "G") : "D"));
-            const terminalOnlyBlocked = Boolean(def.terminalOnly);
-            const globalOnlyBlocked = Boolean(def.globalOnly && scope === "project" && !terminalOnlyBlocked);
-            const editBlocked = terminalOnlyBlocked || globalOnlyBlocked;
-            const blockedTitle = terminalOnlyBlocked
-              ? "Terminal-only setting — edit via /pi-config-settings in the local terminal"
-              : globalOnlyBlocked
-                ? "Global-only setting — switch to Global scope to edit"
-                : undefined;
+            const globalOnlyBlocked = Boolean(def.globalOnly && scope === "project");
+            const editBlocked = globalOnlyBlocked;
+            const blockedTitle = globalOnlyBlocked
+              ? "Global-only setting — switch to Global scope to edit"
+              : undefined;
             const placeholderVal =
               storedStr ||
               (scope === "project" && def.effective !== undefined ? displayValue(def.effective) : displayValue(def.default)) ||
@@ -510,7 +508,6 @@ export function SettingsPanel({ sendCmd, onMessage, notify, cwd }: Props) {
               <div
                 key={def.key}
                 data-global-only-blocked={globalOnlyBlocked ? "true" : undefined}
-                data-terminal-only={terminalOnlyBlocked ? "true" : undefined}
                 onClick={
                   globalOnlyBlocked
                     ? () => {
@@ -556,20 +553,16 @@ export function SettingsPanel({ sendCmd, onMessage, notify, cwd }: Props) {
                           global-only
                         </span>
                       )}
-                      {def.terminalOnly && (
-                        <span
-                          data-testid={`terminal-only-badge-${def.key}`}
-                          title="Managed via local terminal /pi-config-settings only"
-                          className="text-[9px] px-1 py-0 rounded bg-amber-500/15 text-amber-400 border border-amber-500/30 shrink-0"
-                        >
-                          terminal-only
-                        </span>
-                      )}
                     </div>
                     <div className="text-[10px] text-muted-foreground break-words mt-0.5">{def.description}</div>
                     {def.type === "agent_overrides" && (
                       <div className="text-[10px] text-muted-foreground/85 break-all mt-0.5 font-mono">
                         {`{"<agent>": {"provider"?: "...", "model"?: "...", "thinking"?: "off|minimal|low|medium|high|xhigh|max|null"}}`}
+                      </div>
+                    )}
+                    {def.type === "tool_permissions" && (
+                      <div className="text-[10px] text-muted-foreground/85 break-all mt-0.5 font-mono">
+                        {`{"<tool-glob>": "allow|ask|deny", "fetch_content": {"*": "ask", "github.com": "allow"}}`}
                       </div>
                     )}
                     <div className="text-[10px] text-muted-foreground/85 mt-0.5 break-all">
@@ -581,7 +574,7 @@ export function SettingsPanel({ sendCmd, onMessage, notify, cwd }: Props) {
                 </div>
 
                 {/* Editor control + Copy button (full width row prevents overflow even in narrow drawers) */}
-                <div className="flex items-center gap-1 min-w-0">
+                <div className={cn("flex gap-1 min-w-0", isJsonObject ? "items-start" : "items-center")}>
                   {isBool ? (
                     <button
                       type="button"
@@ -593,11 +586,6 @@ export function SettingsPanel({ sendCmd, onMessage, notify, cwd }: Props) {
                         editBlocked && "opacity-50 cursor-not-allowed",
                       )}
                       onClick={(e) => {
-                        if (terminalOnlyBlocked) {
-                          e.stopPropagation();
-                          log.debug("terminal_only bool blocked in browser", { key: def.key });
-                          return;
-                        }
                         if (globalOnlyBlocked) {
                           e.stopPropagation();
                           log.debug("global_only bool blocked in project scope", { key: def.key });
@@ -609,7 +597,7 @@ export function SettingsPanel({ sendCmd, onMessage, notify, cwd }: Props) {
                         armPending(def.key, "save", nextBool, true);
                         sendCmd("settings-set", { scope, key: def.key, value: nextBool });
                       }}
-                      disabled={terminalOnlyBlocked || savingKey === def.key}
+                      disabled={savingKey === def.key}
                       aria-disabled={editBlocked || savingKey === def.key}
                       title={blockedTitle}
                     >
@@ -625,12 +613,6 @@ export function SettingsPanel({ sendCmd, onMessage, notify, cwd }: Props) {
                       )}
                       value={enumEffective}
                       onMouseDown={(e) => {
-                        if (terminalOnlyBlocked) {
-                          e.preventDefault();
-                          e.stopPropagation();
-                          log.debug("terminal_only enum blocked in browser", { key: def.key });
-                          return;
-                        }
                         if (globalOnlyBlocked) {
                           e.preventDefault();
                           e.stopPropagation();
@@ -639,17 +621,12 @@ export function SettingsPanel({ sendCmd, onMessage, notify, cwd }: Props) {
                         }
                       }}
                       onClick={(e) => {
-                        if (terminalOnlyBlocked) {
-                          e.stopPropagation();
-                          return;
-                        }
                         if (globalOnlyBlocked) {
                           e.stopPropagation();
                           setGlobalOnlyHintKey(def.key);
                         }
                       }}
                       onKeyDown={(e) => {
-                        if (terminalOnlyBlocked) return;
                         if (globalOnlyBlocked && e.key !== "Tab" && e.key !== "Escape") {
                           e.preventDefault();
                           log.debug("global_only enum keydown blocked in project scope", { key: def.key });
@@ -657,7 +634,6 @@ export function SettingsPanel({ sendCmd, onMessage, notify, cwd }: Props) {
                         }
                       }}
                       onChange={(e) => {
-                        if (terminalOnlyBlocked) return;
                         if (globalOnlyBlocked) {
                           setGlobalOnlyHintKey(def.key);
                           return;
@@ -668,7 +644,7 @@ export function SettingsPanel({ sendCmd, onMessage, notify, cwd }: Props) {
                         armPending(def.key, "save", nextVal, true);
                         sendCmd("settings-set", { scope, key: def.key, value: nextVal });
                       }}
-                      disabled={terminalOnlyBlocked || savingKey === def.key}
+                      disabled={savingKey === def.key}
                       aria-disabled={editBlocked || savingKey === def.key}
                       title={blockedTitle}
                     >
@@ -678,8 +654,51 @@ export function SettingsPanel({ sendCmd, onMessage, notify, cwd }: Props) {
                         </option>
                       ))}
                     </select>
+                  ) : isJsonObject ? (
+                    <textarea
+                      aria-label={def.key}
+                      rows={3}
+                      className={cn(
+                        "flex-1 min-w-0 px-2 py-1 text-[11px] rounded bg-background border outline-none font-mono resize-y",
+                        errors[def.key] ? "border-red-500" : dirty ? "border-primary" : "border-border",
+                        editBlocked && "opacity-50 cursor-not-allowed text-muted-foreground",
+                      )}
+                      placeholder={placeholderVal}
+                      value={def.key in draft ? displayValue(draftVal) : storedStr}
+                      onClick={(e) => {
+                        if (globalOnlyBlocked) {
+                          e.stopPropagation();
+                          log.debug("global_only textarea clicked in project scope", { key: def.key });
+                          setGlobalOnlyHintKey(def.key);
+                        }
+                      }}
+                      onChange={(e) => {
+                        if (globalOnlyBlocked) {
+                          setGlobalOnlyHintKey(def.key);
+                          return;
+                        }
+                        setDraftValue(def.key, e.target.value);
+                      }}
+                      onKeyDown={(e) => {
+                        if (globalOnlyBlocked) {
+                          if (e.key !== "Tab" && e.key !== "Escape") {
+                            log.debug("global_only textarea keydown blocked in project scope", { key: def.key });
+                            setGlobalOnlyHintKey(def.key);
+                          }
+                          return;
+                        }
+                        if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) {
+                          e.preventDefault();
+                          save(def);
+                        }
+                      }}
+                      readOnly={editBlocked}
+                      aria-disabled={editBlocked}
+                      title={blockedTitle}
+                    />
                   ) : (
                     <input
+                      aria-label={def.key}
                       className={cn(
                         "flex-1 min-w-0 px-2 py-1 text-[11px] rounded bg-background border outline-none font-mono",
                         errors[def.key] ? "border-red-500" : dirty ? "border-primary" : "border-border",
@@ -688,7 +707,6 @@ export function SettingsPanel({ sendCmd, onMessage, notify, cwd }: Props) {
                       placeholder={placeholderVal}
                       value={def.key in draft ? displayValue(draftVal) : storedStr}
                       onClick={(e) => {
-                        if (terminalOnlyBlocked) return;
                         if (globalOnlyBlocked) {
                           e.stopPropagation();
                           log.debug("global_only input clicked in project scope", { key: def.key });
@@ -696,7 +714,6 @@ export function SettingsPanel({ sendCmd, onMessage, notify, cwd }: Props) {
                         }
                       }}
                       onChange={(e) => {
-                        if (terminalOnlyBlocked) return;
                         if (globalOnlyBlocked) {
                           setGlobalOnlyHintKey(def.key);
                           return;
@@ -704,7 +721,6 @@ export function SettingsPanel({ sendCmd, onMessage, notify, cwd }: Props) {
                         setDraftValue(def.key, e.target.value);
                       }}
                       onKeyDown={(e) => {
-                        if (terminalOnlyBlocked) return;
                         if (globalOnlyBlocked) {
                           if (e.key !== "Tab" && e.key !== "Escape") {
                             log.debug("global_only input keydown blocked in project scope", { key: def.key });
@@ -714,7 +730,6 @@ export function SettingsPanel({ sendCmd, onMessage, notify, cwd }: Props) {
                         }
                         if (e.key === "Enter") save(def);
                       }}
-                      disabled={terminalOnlyBlocked}
                       readOnly={editBlocked}
                       aria-disabled={editBlocked}
                       title={blockedTitle}

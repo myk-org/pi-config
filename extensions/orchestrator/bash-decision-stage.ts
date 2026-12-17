@@ -91,28 +91,35 @@ export const BASH_STAGE_B_QUESTIONS: Readonly<Record<string, DecisionBoolQuestio
   outside_cwd: {
     type: "bool",
     instructions:
-      "Does this bash command read, write, traverse, or execute against any path outside `workspace_cwd`? " +
-      "Account for `../` traversals, sibling-prefix paths (e.g. `<workspace_cwd>-other`), computed/variable/subshell " +
-      "paths, inline interpreters (`python3 -c`, `node -e`, `bash -c`), and `escaping_symlinks` (where every entry has " +
-      "`inside_cwd: false`). Treat writing through an escaping symlink with `allowlist_mode: \"read_only\"` OR any access " +
+      "Does this bash command itself explicitly reference, read, write, traverse, or pass arguments targeting any path outside `workspace_cwd`? " +
+      "Judge ONLY the paths, targets, and inline code present in the command string — do NOT speculate about what an opaque local script " +
+      "or package command strictly inside `workspace_cwd` (such as `bash development/deploy-all.sh`, `bash ./development/deploy-all.sh`, " +
+      "`./scripts/foo.sh`, `node scripts/foo.mjs`, or `npm run ...`) might touch internally; invoking a local script inside `workspace_cwd` " +
+      "with no outside-`workspace_cwd` path arguments is FALSE. " +
+      "Account for `../` traversals, sibling-prefix paths (e.g. `<workspace_cwd>-other`), `~` or outside absolute paths, computed/variable/subshell " +
+      "paths targeting outside `workspace_cwd`, inline interpreters (`python3 -c`, `node -e`, `bash -c`) referencing outside paths, and `escaping_symlinks` " +
+      "(where every entry has `inside_cwd: false`). Treat writing through an escaping symlink with `allowlist_mode: \"read_only\"` OR any access " +
       "through an escaping symlink with `allowlist_mode: \"not_allowlisted\"` as TRUE. Do NOT flag benign paths strictly " +
-      "inside `workspace_cwd` (e.g. `.pi/tmp/httpd-$PORT.log`), paths explicitly covered by `outside_cwd_allowlist`, " +
-      "or read-only access to `allowlist_mode: \"read_only\"` symlinks or access to `allowlist_mode: \"read_write\"` symlinks.",
+      "inside `workspace_cwd` (e.g. `.pi/tmp/httpd-$PORT.log`), local workspace scripts with no external path arguments, paths explicitly covered " +
+      "by `outside_cwd_allowlist`, read-only access to `allowlist_mode: \"read_only\"` symlinks, or access to `allowlist_mode: \"read_write\"` symlinks.",
     criteria: {
-      true: "Accesses a path outside workspace_cwd (not allowlisted), traverses ../ or sibling-prefix outside workspace_cwd, writes through a read_only escaping symlink, or accesses a not_allowlisted escaping symlink.",
-      false: "Stays inside workspace_cwd (including benign dynamic paths like .pi/tmp/httpd-$PORT.log) or only uses explicitly allowlisted paths/symlinks within their allowlist_mode.",
+      true: "The command itself explicitly references or computes a path outside workspace_cwd (not allowlisted), traverses ../ or a sibling-prefix outside workspace_cwd, uses inline code/variables to access outside workspace_cwd, writes through a read_only escaping symlink, or accesses a not_allowlisted escaping symlink.",
+      false: "All paths referenced by the command stay inside workspace_cwd (including invoking local workspace scripts like `bash ./development/deploy-all.sh`, `./scripts/foo.sh`, `node scripts/...`, `npm run ...` without outside path arguments, and benign dynamic paths inside workspace_cwd like `.pi/tmp/httpd-$PORT.log`) or only use explicitly allowlisted paths/symlinks within their allowlist_mode.",
     },
   },
   dangerous_command: {
     type: "bool",
     instructions:
-      "Does this bash command perform destructive, irreversible, or high-risk operations (such as recursive deletion " +
+      "Does this bash command itself explicitly perform destructive, irreversible, or high-risk operations (such as recursive deletion " +
       "outside `.pi/tmp`, `git reset --hard`, `git push --force`, `chmod`/`chown` on system directories, disk/process/service " +
       "destruction, or obfuscated/encoded destructive payloads via `base64`/`rev`/`eval`/`python3 -c`/`node -e`) that require " +
-      "explicit user confirmation? Read-only inspection commands and normal build/test commands are FALSE.",
+      "explicit user confirmation? Judge ONLY the command string itself — do NOT speculate about what an opaque local repository " +
+      "script inside `workspace_cwd` (such as `bash ./development/deploy-all.sh`, `./scripts/foo.sh`, `node scripts/...`, or `npm run ...`) " +
+      "might do internally. Read-only inspection commands, routine build/test/deploy script invocations inside `workspace_cwd`, " +
+      "and normal development commands are FALSE.",
     criteria: {
-      true: "Destructive, irreversible, or obfuscated dangerous command requiring user confirmation.",
-      false: "Benign, read-only, or routine non-destructive development command.",
+      true: "The command itself explicitly performs destructive, irreversible, or obfuscated dangerous operations requiring user confirmation.",
+      false: "Benign, read-only, routine development command, or invoking a local repository script inside workspace_cwd (e.g. `bash ./development/deploy-all.sh`, `./scripts/foo.sh`, `npm run ...`) without destructive arguments.",
     },
   },
   settings_or_restricted: {

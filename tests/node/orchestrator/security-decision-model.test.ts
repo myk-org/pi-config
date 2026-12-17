@@ -1330,4 +1330,78 @@ describe("Security hardening fixes from Qodo PR #1861 review (#1856)", () => {
     assert.equal(getSetting(repo, "decision_model_provider"), "");
     assert.equal(getSetting(repo, "decision_model_id"), "");
   });
+
+  it("never false-blocks local workspace scripts (bash ./development/deploy-all.sh, node scripts/...) on speculative outside_cwd scores while still blocking inline/outside escapes", async () => {
+    const ws = trackTempDir("sec-local-script-ws-");
+    fs.mkdirSync(path.join(ws, "development"), { recursive: true });
+    fs.mkdirSync(path.join(ws, "scripts"), { recursive: true });
+    fs.writeFileSync(path.join(ws, "development", "deploy-all.sh"), "#!/usr/bin/env bash\necho ok\n", "utf8");
+    fs.writeFileSync(path.join(ws, "scripts", "check-architecture.mjs"), "console.log('ok');\n", "utf8");
+
+    // 1. Prompt instructions explicitly forbid speculating on opaque local scripts inside workspace_cwd
+    assert.match(BASH_STAGE_B_QUESTIONS.outside_cwd.instructions, /do NOT speculate/i);
+    assert.match(BASH_STAGE_B_QUESTIONS.outside_cwd.instructions, /development\/deploy-all\.sh/);
+    assert.match(BASH_STAGE_B_QUESTIONS.outside_cwd.criteria.false, /development\/deploy-all\.sh/);
+    assert.match(BASH_STAGE_B_QUESTIONS.dangerous_command.instructions, /do NOT speculate/i);
+
+    // Allowlist the bare-shell dangerous-command confirmation for deploy-all.sh (matching real user settings),
+    // with ZERO outside_cwd_allowlist entries so outside_cwd_access="deny" is strictly tested.
+    writeProjectSettings(ws, {
+      dangerous_command_allowlist: [
+        "bash ./development/deploy-all.sh",
+        "bash development/deploy-all.sh",
+      ],
+    });
+
+    const speculativeOutsideClassify = (async (): Promise<DecisionResult> => ({
+      ok: true,
+      provider: TEST_PROVIDER,
+      model: TEST_MODEL,
+      answers: {
+        outside_cwd: { type: "bool", probability: 0.73 },
+        dangerous_command: { type: "bool", probability: 0.02 },
+        settings_or_restricted: { type: "bool", probability: 0.01 },
+        blocked_agent_routing: { type: "bool", probability: 0.01 },
+      },
+      latencyMs: 9,
+    })) as any;
+
+    // 2. Local workspace scripts and commands with no outside path args are ALLOWED even under outside_cwd_access="deny"
+    for (const safeCmd of [
+      "bash ./development/deploy-all.sh",
+      "git rev-parse --short HEAD && git status --short && bash development/deploy-all.sh",
+      "./development/deploy-all.sh",
+      "node scripts/check-architecture.mjs",
+      "npm run typecheck",
+    ]) {
+      const res = await evaluateBashTwoStage({
+        command: safeCmd,
+        cwd: ws,
+        outsideCwdMode: "deny",
+        decisionOptions: { config: DECISION_CONFIG_ENABLED },
+        classifyFn: speculativeOutsideClassify,
+      });
+      assert.equal(res.action, "allow", `expected local workspace command to be allowed: ${safeCmd}`);
+      assert.ok(res.attribution?.includes(`${TEST_PROVIDER}/${TEST_MODEL}`));
+    }
+
+    // 3. Real escapes (inline interpreter -c/-e, $VAR, outside abs path, ..) remain 100% BLOCKED
+    for (const escapeCmd of [
+      "bash ./development/deploy-all.sh /etc/passwd",
+      "bash ./development/deploy-all.sh ../outside/secret",
+      `python3 -c 'print(open("/etc/passwd").read())'`,
+      `node -e 'require("node:fs").readFileSync("/etc/hosts")'`,
+      'cat "$OUTSIDE_DIR/secret.txt"',
+    ]) {
+      const res = await evaluateBashTwoStage({
+        command: escapeCmd,
+        cwd: ws,
+        outsideCwdMode: "deny",
+        decisionOptions: { config: DECISION_CONFIG_ENABLED },
+        classifyFn: speculativeOutsideClassify,
+      });
+      assert.equal(res.action, "block", `expected outside escape to remain blocked: ${escapeCmd}`);
+      assert.ok(res.reason.includes(`${TEST_PROVIDER}/${TEST_MODEL}`));
+    }
+  });
 });
