@@ -1,3 +1,6 @@
+import type { DecisionModelRuntimeStats } from "./decision-model.ts";
+export type { DecisionModelRuntimeStats };
+
 /** Session info shared between pidash-server and pidash-ui. */
 export interface SessionInfo {
   sessionId: string;
@@ -76,6 +79,8 @@ export interface SessionInfo {
   sessionCostUsd?: number;
   /** Cumulative session token and USD cost totals matching the TUI footer (#1769). */
   sessionUsageTotals?: SessionUsageTotals;
+  /** Live decision-model runtime counters for this session (#1857). */
+  decisionModelStats?: DecisionModelRuntimeStats;
 }
 
 /** Cumulative session token and cost totals shared between TUI footer and PiDash (#1769). */

@@ -60,7 +60,7 @@ Token streams and tool activity originate inside the `pi` session. Extensions fo
 
 ### Read-only `/api/*` JSON surface
 
-In addition to `GET /api/health` and `GET /api/sessions`, `pidash` exposes 15 read-only HTTP JSON endpoints (`scripts/pidash-api.ts`) so external scripts, status bars (Waybar, `statuspage.py`), and monitoring tools can query live `pi-config` runtime state without scraping internal `.pi/` files:
+In addition to `GET /api/health` and `GET /api/sessions`, `pidash` exposes 17 read-only HTTP JSON endpoints (`scripts/pidash-api.ts`) so external scripts, status bars (Waybar, `statuspage.py`), and monitoring tools can query live `pi-config` runtime state without scraping internal `.pi/` files:
 
 | Endpoint | Query parameters | Summary |
 |----------|------------------|---------|
@@ -75,7 +75,8 @@ In addition to `GET /api/health` and `GET /api/sessions`, `pidash` exposes 15 re
 | `GET /api/trail` | `cwd=<repo>`, `session=<id>` | Trail index status (`indexed`/`stale`/`missing`), file/node counts, and session token savings |
 | `GET /api/skills` | `cwd=<repo>` | Loaded skills plus adopted (`skill-maintenance: auto`) vs unmarked adoptable lists |
 | `GET /api/daemons` | `cwd=<repo>` | Host `lanHost`, health, ports, effective `bind` addresses, reachable `url`s, and Status Page `autoRefresh` status (`enabled`, `intervalMinutes`, `running`, `lastRunAt`, `nextRunAt`, `lastError`) for `pidash`, `pidiff`, `statuspage`, and `pi-sidecar` (when active) |
-| `GET /api/security` | `cwd=<repo>` | Read-only policy posture counts/flags only (`secret_obfuscation`, `untrusted_tool_fencing`, `restricted_folders`, `tool_permissions`, `turn_snapshots`, `advisor`; never secret values or paths) |
+| `GET /api/security` | `cwd=<repo>` | Read-only policy posture counts/flags only (`secret_obfuscation`, `untrusted_tool_fencing`, `restricted_folders`, `tool_permissions`, `turn_snapshots`, `advisor`, `decision_model`; never secret values or paths) |
+| `GET /api/decision-model` | `cwd=<repo>` | Opt-in decision-model config (`enabled`, `configured`, `provider`, `modelId`, `timeoutMs`) plus aggregated live runtime counters (`calls`, `flagged`, `fallbacks`, `avgLatencyMs`, `totalInputTokens`, `totalTokens`, `costUsd`, sanitized `lastError`, `lastUpdatedAt`; never leaks API keys or raw inputs) |
 | `GET /api/version` | — | Installed `pi`, `MIN_PI_VERSION`, `pi-orchestrator-config`, `myk-pi-tools`, and Node versions |
 | `GET /api/status` | `cwd=<repo>`, `project=<slug\|*>` | Combined JSON snapshot aggregating sessions (including live `sessionCostUsd`, `sessionUsageTotals`, `sessions.activeCostUsd`, and `subagentChild` metadata/count) and all 13 domains in one request |
 | `GET /api/usage` | `period=all\|today\|7d\|30d`, `from=YYYY-MM-DD`, `to=YYYY-MM-DD`, `active_days_project=<key>`, `active_days_session=<key\|id>` | Read-only Pi token & cost usage totals (including host and Podman sandbox peer sessions attributed to the real host repository), `date_range`, sorted `active_days` (optionally scoped to a project/session), per-model, per-source (`kinds`), per-project (worktrees collapsed), and per-session breakdown from `~/.pi/statuspage/usage.db` (fail-closed `400` on invalid dates or `from > to`; graceful empty payload if uninitialized) |

@@ -1,7 +1,7 @@
 /**
  * Read-only HTTP JSON API surface for PiDash (`/api/*`).
  *
- * Exposes 16 authoritative read-only endpoints (plus preserved `/api/podman-build-status`)
+ * Exposes 17 authoritative read-only endpoints (plus preserved `/api/podman-build-status`)
  * for external scripts, status bars, and dashboards without requiring them to scrape
  * internal `.pi/` files:
  *   1.  GET /api/peers?project=<slug|*>&format=array
@@ -20,6 +20,7 @@
  *   14. GET /api/status?cwd=<repo>&project=<slug|*>
  *   15. GET /api/usage?period=all|today|7d|30d&from=YYYY-MM-DD&to=YYYY-MM-DD
  *   16. GET /api/discord
+ *   17. GET /api/decision-model?cwd=<repo>
  *   +   GET /api/podman-build-status
  *
  * Security & runtime invariants:
@@ -125,6 +126,13 @@ import type {
   DiscordMappedSubagentView,
 } from "../extensions/pidash/discord-guild-channels.ts";
 import { readState } from "../extensions/shared/chat/chat-state.ts";
+import {
+  aggregateDecisionModelStats,
+  clampDecisionTimeoutMs,
+  createEmptyDecisionModelStats,
+  sanitizeDecisionModelStats,
+  type DecisionModelRuntimeStats,
+} from "../extensions/shared/decision-model.ts";
 
 const log = createLogger("pidash-api");
 
@@ -154,6 +162,7 @@ export const PIDASH_API_ROUTES: ReadonlySet<string> = new Set([
   "/api/status",
   "/api/usage",
   "/api/discord",
+  "/api/decision-model",
   "/api/podman-build-status",
 ]);
 
@@ -166,6 +175,7 @@ export interface PidashApiDeps {
   getSyncAgents?: () => Iterable<ActiveAsyncAgentInfo>;
   getStartupError?: () => string | null;
   getDiscordStatus?: (cwd?: string | null) => DiscordGuildStatusSnapshot | null;
+  getDecisionModelStats?: () => DecisionModelRuntimeStats | null;
   defaultCwd?: string;
   comsDir?: string;
   homeDir?: string;
@@ -1422,12 +1432,22 @@ export function collectSettings(cwd: string, categoryParam: string | null, onlyO
     settings.push(breakdown);
   }
 
+  const decisionModelProvider = String(getSetting(cwd, "decision_model_provider") ?? "").trim();
+  const decisionModelId = String(getSetting(cwd, "decision_model_id") ?? "").trim();
+
   return {
     cwd,
     category: categoryFilter,
     onlyOverrides,
     count: settings.length,
     hostResources: getHostResources(),
+    decisionModel: {
+      enabled: Boolean(getSetting(cwd, "decision_model_enabled")),
+      configured: Boolean(decisionModelProvider && decisionModelId),
+      provider: decisionModelProvider,
+      modelId: decisionModelId,
+      timeoutMs: clampDecisionTimeoutMs(getSetting(cwd, "decision_model_timeout_ms")),
+    },
     settings,
   };
 }
@@ -2347,7 +2367,62 @@ function countApprovalsReadOnly(
   return { folderApprovals, hostGrants };
 }
 
-export function collectSecurity(deps: PidashApiDeps, cwd: string) {
+export function collectDecisionModel(
+  deps: PidashApiDeps,
+  cwd: string,
+  opts: { remoteCaller?: boolean } = {},
+) {
+  // Verify mtime freshness against disk so live settings edits reflect immediately without 30s TTL lag.
+  getEffectiveSettingsLayers(cwd, { verifyFresh: true });
+  const enabled = Boolean(getSetting(cwd, "decision_model_enabled"));
+  const rawProvider = String(getSetting(cwd, "decision_model_provider") ?? "").trim();
+  const rawModelId = String(getSetting(cwd, "decision_model_id") ?? "").trim();
+  const provider =
+    rawProvider ? String(sanitizeSettingValueForModel("decision_model_provider", rawProvider) ?? "") : "";
+  const modelId =
+    rawModelId ? String(sanitizeSettingValueForModel("decision_model_id", rawModelId) ?? "") : "";
+  const timeoutMs = clampDecisionTimeoutMs(getSetting(cwd, "decision_model_timeout_ms"));
+  const mainRoot = tryRealPath(resolveMainRootReadOnly(cwd));
+
+  const matchedSessionStats: DecisionModelRuntimeStats[] = [];
+  for (const client of deps.getPiClients().values()) {
+    const s = client.session;
+    if (opts.remoteCaller && (s.supervisedPeer === true || s.localhostOnly === true)) {
+      continue;
+    }
+    const sanitized = sanitizeDecisionModelStats(s.decisionModelStats);
+    if (!sanitized) continue;
+    const sessionRoot = s.projectRoot
+      ? tryRealPath(s.projectRoot)
+      : s.cwd
+        ? tryRealPath(resolveMainRootReadOnly(s.cwd))
+        : "";
+    if (sessionRoot && sessionRoot === mainRoot) {
+      matchedSessionStats.push(sanitized);
+    }
+  }
+
+  let stats: DecisionModelRuntimeStats;
+  if (matchedSessionStats.length > 0) {
+    stats = aggregateDecisionModelStats(matchedSessionStats);
+  } else if (typeof deps.getDecisionModelStats === "function") {
+    stats = sanitizeDecisionModelStats(deps.getDecisionModelStats()) ?? createEmptyDecisionModelStats();
+  } else {
+    stats = createEmptyDecisionModelStats();
+  }
+
+  return {
+    cwd,
+    enabled,
+    configured: Boolean(provider && modelId),
+    provider,
+    modelId,
+    timeoutMs,
+    stats,
+  };
+}
+
+export function collectSecurity(deps: PidashApiDeps, cwd: string, opts: { remoteCaller?: boolean } = {}) {
   const homeDir = deps.homeDir ?? os.homedir();
   const mainRoot = resolveMainRootReadOnly(cwd);
   const projectDbPath = path.join(mainRoot, ".pi", "data", "state.db");
@@ -2384,6 +2459,7 @@ export function collectSecurity(deps: PidashApiDeps, cwd: string) {
 
   const outsideCwdMode = resolveEffectiveOutsideCwdAccess(cwd);
   const outsideAllowlists = loadOutsideCwdAllowlists(cwd);
+  const decisionModel = collectDecisionModel(deps, cwd, opts);
 
   return {
     cwd,
@@ -2410,6 +2486,20 @@ export function collectSecurity(deps: PidashApiDeps, cwd: string) {
       enabled: Boolean(getSetting(cwd, "advisor_enabled")),
       model: advisorModel,
       intervalTurns: Number(getSetting(cwd, "advisor_interval_turns")),
+    },
+    decision_model: {
+      enabled: decisionModel.enabled,
+      configured: decisionModel.configured,
+      provider: decisionModel.provider || null,
+      modelId: decisionModel.modelId || null,
+      timeoutMs: decisionModel.timeoutMs,
+      calls: decisionModel.stats.calls,
+      flagged: decisionModel.stats.flagged,
+      fallbacks: decisionModel.stats.fallbacks,
+      avgLatencyMs: decisionModel.stats.avgLatencyMs,
+      totalInputTokens: decisionModel.stats.totalInputTokens,
+      costUsd: decisionModel.stats.costUsd,
+      lastError: decisionModel.stats.lastError,
     },
   };
 }
@@ -3449,7 +3539,11 @@ export function createPidashApiRouter(deps: PidashApiDeps) {
           return;
         }
         case "/api/security": {
-          sendJson(res, 200, collectSecurity(deps, cwd));
+          sendJson(res, 200, collectSecurity(deps, cwd, { remoteCaller }));
+          return;
+        }
+        case "/api/decision-model": {
+          sendJson(res, 200, collectDecisionModel(deps, cwd, { remoteCaller }));
           return;
         }
         case "/api/status": {
@@ -3477,7 +3571,8 @@ export function createPidashApiRouter(deps: PidashApiDeps) {
           const review = collectReview(cwd);
           const trail = collectTrail(cwd, sessionParam);
           const skills = collectSkills(deps, cwd);
-          const security = collectSecurity(deps, cwd);
+          const decisionModel = collectDecisionModel(deps, cwd, { remoteCaller });
+          const security = collectSecurity(deps, cwd, { remoteCaller });
           const rawGlobalAfk = readGlobalAfkPresence(resolveGlobalAfkFilePath(env));
           const globalAfk = {
             away: rawGlobalAfk?.away === true,
@@ -3544,6 +3639,7 @@ export function createPidashApiRouter(deps: PidashApiDeps) {
             skills,
             daemons,
             discord: collectDiscord(deps, { remoteCaller }),
+            decisionModel,
             security,
             version,
           });

@@ -263,9 +263,10 @@ function handlePiMessage(ws: any, parsed: any, getPiClient: () => any, setPiClie
       typeof parsed.statuspagePort === "number" && parsed.statuspagePort > 0 ? parsed.statuspagePort : null;
     piClient.session.statuspageSlug =
       typeof parsed.statuspageSlug === "string" && parsed.statuspageSlug.trim() ? parsed.statuspageSlug.trim() : null;
-    // Clear prior session's usage before applying switched session payload so costs never leak across switches.
+    // Clear prior session's usage and decision-model counters before applying switched session payload so stats never leak across switches.
     piClient.session.sessionCostUsd = undefined;
     piClient.session.sessionUsageTotals = undefined;
+    piClient.session.decisionModelStats = undefined;
     updatePidashSession(piClient.session, parsed);
     if (typeof parsed.afkActive !== "boolean") {
       piClient.session.afkActive = false;
@@ -293,6 +294,7 @@ function handlePiMessage(ws: any, parsed: any, getPiClient: () => any, setPiClie
         ...parsed,
         ...(piClient.session.sessionCostUsd === undefined ? { sessionCostUsd: null } : {}),
         ...(piClient.session.sessionUsageTotals === undefined ? { sessionUsageTotals: null } : {}),
+        ...(piClient.session.decisionModelStats === undefined ? { decisionModelStats: null } : {}),
       }),
     );
     if (piClient.session.active && piClient.session.subagentChild !== true) {

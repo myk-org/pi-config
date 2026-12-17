@@ -24,6 +24,7 @@ import {
 } from "../extensions/shared/pidash-transcript-reducer.ts";
 import { initialActivityState } from "../extensions/pidash/activity-state.ts";
 import { createLogger } from "../extensions/shared/logger.ts";
+import { sanitizeDecisionModelStats } from "../extensions/shared/decision-model.ts";
 import { normalizeSessionCostUsd, normalizeSessionUsageTotals } from "../extensions/shared/session-usage.ts";
 
 const log = createLogger("pidash");
@@ -148,10 +149,11 @@ export function sanitizeSessionForRemoteViewer<T extends object>(
   });
   if (access.allowed) return session;
   const record = session as Record<string, unknown>;
-  if (!("sessionCostUsd" in record) && !("sessionUsageTotals" in record)) return session;
+  if (!("sessionCostUsd" in record) && !("sessionUsageTotals" in record) && !("decisionModelStats" in record)) return session;
   const sanitized = { ...record };
   delete sanitized.sessionCostUsd;
   delete sanitized.sessionUsageTotals;
+  delete sanitized.decisionModelStats;
   return sanitized as T;
 }
 
@@ -172,6 +174,7 @@ export function buildSessionUpdatedBroadcast(
     afkActivatedAt?: unknown;
     sessionCostUsd?: unknown;
     sessionUsageTotals?: unknown;
+    decisionModelStats?: unknown;
   },
 ): { type: "session_updated"; session: Record<string, unknown> } {
   const wire: Record<string, unknown> = { ...session };
@@ -185,6 +188,7 @@ export function buildSessionUpdatedBroadcast(
   if (parsed?.afkActive === false || parsed?.afkActivatedAt === null) wire.afkActivatedAt = null;
   if (parsed?.sessionCostUsd === null) wire.sessionCostUsd = null;
   if (parsed?.sessionUsageTotals === null) wire.sessionUsageTotals = null;
+  if (parsed?.decisionModelStats === null) wire.decisionModelStats = null;
   return { type: "session_updated", session: wire };
 }
 
@@ -1422,6 +1426,9 @@ function registeredSession(parsed: any): SessionInfo {
       ? { projectSlug: parsed.projectSlug.trim() }
       : {}),
     trailTokenSavings: Number.isSafeInteger(parsed.trailTokenSavings) && parsed.trailTokenSavings >= 0 ? parsed.trailTokenSavings : undefined,
+    ...(sanitizeDecisionModelStats(parsed.decisionModelStats)
+      ? { decisionModelStats: sanitizeDecisionModelStats(parsed.decisionModelStats)! }
+      : {}),
     ...(sessionCostUsd !== undefined ? { sessionCostUsd } : {}),
     ...(sessionUsageTotals ? { sessionUsageTotals } : {}),
     worktreeCount: Number.isSafeInteger(parsed.worktreeCount) && parsed.worktreeCount >= 0 ? parsed.worktreeCount : undefined,
@@ -1661,6 +1668,12 @@ export function updatePidashSession(session: SessionInfo, parsed: any): void {
   if (typeof parsed.supportsImages === "boolean") session.supportsImages = parsed.supportsImages;
   if (parsed.trailTokenSavings !== undefined && Number.isSafeInteger(parsed.trailTokenSavings) && parsed.trailTokenSavings >= 0) {
     session.trailTokenSavings = parsed.trailTokenSavings;
+  }
+  const nextDecisionModelStats = sanitizeDecisionModelStats(parsed.decisionModelStats);
+  if (nextDecisionModelStats) {
+    session.decisionModelStats = nextDecisionModelStats;
+  } else if (parsed.decisionModelStats === null) {
+    session.decisionModelStats = undefined;
   }
   const nextUsageTotals = normalizeSessionUsageTotals(parsed.sessionUsageTotals);
   if (nextUsageTotals) {

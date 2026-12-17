@@ -50,6 +50,11 @@ import {
   resolveReachableUrl,
 } from "../shared/lan-host.js";
 import { createLogger } from "../shared/logger.js";
+import {
+  resetDecisionModelStats,
+  sanitizeDecisionModelStats,
+  type DecisionModelRuntimeStats,
+} from "../shared/decision-model.js";
 import { extractToolContentText } from "../shared/pidash-transcript-reducer.js";
 import {
   hasAnySessionUsage,
@@ -1168,6 +1173,7 @@ export function registerPidash(
   let comsIdentityPurpose: string | undefined;
   let comsIdentityProject: string | undefined;
   let trailTokenSavings: number | undefined;
+  let decisionModelStats: DecisionModelRuntimeStats | undefined;
   let afkActive = false;
   let afkReason: "auto" | "manual" | undefined;
   let afkScope: "global" | "local" | undefined;
@@ -1310,6 +1316,18 @@ export function registerPidash(
 
   pi.events.on("pidash:usage-recorded", () => {
     publishSessionUsage(client.lastCtx, { reason: "usage_recorded" });
+  });
+
+  pi.events.on("pidash:decision-model-stats", (data: any) => {
+    const sanitized = sanitizeDecisionModelStats(data);
+    if (!sanitized) return;
+    decisionModelStats = sanitized;
+    log.debug("decision_model_stats_received", {
+      calls: sanitized.calls,
+      flagged: sanitized.flagged,
+      fallbacks: sanitized.fallbacks,
+    });
+    client.send({ type: "update_info", decisionModelStats });
   });
 
   pi.events.on("pidash:afk-state", (data: any) => {
@@ -2450,6 +2468,7 @@ export function registerPidash(
         ...(projectRoot ? { projectRoot } : {}),
         ...(projectSlug ? { projectSlug } : {}),
         trailTokenSavings,
+        ...(decisionModelStats ? { decisionModelStats } : {}),
         sessionCostUsd: initialUsage.sessionCostUsd,
         sessionUsageTotals: initialUsage.sessionUsageTotals,
         afkActive,
@@ -2964,6 +2983,8 @@ export function registerPidash(
     log.debug("session_start", (event as any)?.reason);
     if (["new", "fork"].includes(event?.reason)) trailTokenSavings = 0;
     if (["new", "resume", "fork"].includes(event?.reason)) {
+      decisionModelStats = undefined;
+      resetDecisionModelStats();
       afkActive = false;
       afkReason = undefined;
       afkScope = undefined;
@@ -3037,6 +3058,7 @@ export function registerPidash(
         statuspagePort: null,
         statuspageSlug: null,
         trailTokenSavings,
+        decisionModelStats: decisionModelStats ?? null,
         sessionCostUsd: switchUsage.sessionCostUsd,
         sessionUsageTotals: switchUsage.sessionUsageTotals,
         afkActive,

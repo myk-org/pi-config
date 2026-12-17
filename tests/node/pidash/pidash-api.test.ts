@@ -123,9 +123,10 @@ describe("pidash loopback /api/* surface", () => {
   });
 
   it("enforces loopback-only access, GET-only 405, Origin/Host DNS-rebinding guards, and route table", async () => {
-    assert.equal(PIDASH_API_ROUTES.size, 17);
+    assert.equal(PIDASH_API_ROUTES.size, 18);
     assert.equal(PIDASH_API_ROUTES.has("/api/usage"), true);
     assert.equal(PIDASH_API_ROUTES.has("/api/discord"), true);
+    assert.equal(PIDASH_API_ROUTES.has("/api/decision-model"), true);
     assert.equal(PIDASH_API_ROUTES.has("/api/podman-build-status"), true);
 
     const router = createPidashApiRouter(
@@ -1550,5 +1551,311 @@ describe("pidash loopback /api/* surface", () => {
     });
     assert.equal(remoteRes.response.statusCode, 200);
     assert.deepEqual(remoteRes.response.json().commands, []);
+  });
+
+  function setupDecisionModelRouter() {
+    const repoDir = path.join(tmpRoot, "decision-model-repo");
+    fs.mkdirSync(path.join(repoDir, ".pi"), { recursive: true });
+    fs.writeFileSync(
+      path.join(repoDir, ".pi", "pi-config-settings.json"),
+      JSON.stringify({
+        decision_model_enabled: true,
+        decision_model_provider: "google",
+        decision_model_id: "gemini-decision-2",
+        decision_model_timeout_ms: 3000,
+      }),
+      "utf8",
+    );
+    clearSettingsCache();
+
+    const clients = new Map<string, any>([
+      [
+        "s-dm-1",
+        {
+          session: {
+            sessionId: "s-dm-1",
+            pid: 1001,
+            cwd: repoDir,
+            projectRoot: repoDir,
+            branch: "main",
+            model: "gemini-2.5-pro",
+            startedAt: "2026-12-17T10:00:00.000Z",
+            lastActivity: Date.now(),
+            active: true,
+            decisionModelStats: {
+              calls: 5,
+              flagged: 2,
+              fallbacks: 1,
+              totalLatencyMs: 950,
+              avgLatencyMs: 190,
+              totalInputTokens: 4200,
+              totalTokens: 4200,
+              costUsd: 0.00042,
+              lastError: "HTTP 503: temporary outage",
+              lastUpdatedAt: "2026-12-17T10:05:00.000Z",
+            },
+          },
+        },
+      ],
+      [
+        "s-dm-peer",
+        {
+          session: {
+            sessionId: "s-dm-peer",
+            pid: 1002,
+            cwd: repoDir,
+            projectRoot: repoDir,
+            branch: "feat/x",
+            model: "gemini-2.5-pro",
+            startedAt: "2026-12-17T10:01:00.000Z",
+            lastActivity: Date.now(),
+            active: true,
+            supervisedPeer: true,
+            decisionModelStats: {
+              calls: 3,
+              flagged: 1,
+              fallbacks: 0,
+              totalLatencyMs: 650,
+              avgLatencyMs: 216.67,
+              totalInputTokens: 1800,
+              totalTokens: 1800,
+              costUsd: 0.00018,
+              lastError: null,
+              lastUpdatedAt: "2026-12-17T10:06:00.000Z",
+            },
+          },
+        },
+      ],
+    ]);
+
+    const fakeGeminiKey = "AIza" + "SySuperSecretMustNeverAppearInApi1234";
+    const router = createPidashApiRouter(
+      makeBaseDeps(repoDir, {
+        getBind: () => "0.0.0.0",
+        getPiClients: () => clients,
+        env: { GEMINI_API_KEY: fakeGeminiKey },
+      }),
+    );
+    return { repoDir, fakeGeminiKey, router };
+  }
+
+  it("serves /api/decision-model config and aggregated runtime stats without leaking secrets or supervised peers to remote callers (#1857)", async () => {
+    const { repoDir, fakeGeminiKey, router } = setupDecisionModelRouter();
+
+    const dmRes = await invokeRouter(router, {
+      urlPath: `/api/decision-model?cwd=${encodeURIComponent(repoDir)}`,
+    });
+    assert.equal(dmRes.response.statusCode, 200);
+    assert.equal(dmRes.response.bodyText.includes(fakeGeminiKey), false);
+    const dm = dmRes.response.json();
+    assert.equal(dm.enabled, true);
+    assert.equal(dm.configured, true);
+    assert.equal(dm.provider, "google");
+    assert.equal(dm.modelId, "gemini-decision-2");
+    assert.equal(dm.timeoutMs, 3000);
+    assert.equal(dm.stats.calls, 8);
+    assert.equal(dm.stats.flagged, 3);
+    assert.equal(dm.stats.fallbacks, 1);
+    assert.equal(dm.stats.avgLatencyMs, 200);
+    assert.equal(dm.stats.totalInputTokens, 6000);
+    assert.equal(dm.stats.costUsd, 0.0006);
+    assert.equal(dm.stats.lastError, "HTTP 503: temporary outage");
+
+    // Remote caller excludes supervised peer stats
+    const remoteDmRes = await invokeRouter(router, {
+      urlPath: `/api/decision-model?cwd=${encodeURIComponent(repoDir)}`,
+      remoteAddress: "192.168.1.44",
+      host: "192.168.1.10:19190",
+    });
+    assert.equal(remoteDmRes.response.statusCode, 200);
+    assert.equal(remoteDmRes.response.json().stats.calls, 5);
+  });
+
+  it("isolates /api/decision-model counters per project without leaking unrelated project stats (#1857)", async () => {
+    const { router } = setupDecisionModelRouter();
+    const otherRepoDir = path.join(tmpRoot, "unrelated-repo");
+    fs.mkdirSync(otherRepoDir, { recursive: true });
+    const otherDmRes = await invokeRouter(router, {
+      urlPath: `/api/decision-model?cwd=${encodeURIComponent(otherRepoDir)}`,
+    });
+    assert.equal(otherDmRes.response.statusCode, 200);
+    assert.equal(otherDmRes.response.json().stats.calls, 0);
+    assert.equal(otherDmRes.response.json().stats.totalInputTokens, 0);
+    assert.equal(otherDmRes.response.json().stats.costUsd, 0);
+  });
+
+  it("includes decision_model summary on /api/security (#1857)", async () => {
+    const { repoDir, router } = setupDecisionModelRouter();
+    const secRes = await invokeRouter(router, {
+      urlPath: `/api/security?cwd=${encodeURIComponent(repoDir)}`,
+    });
+    assert.equal(secRes.response.statusCode, 200);
+    const sec = secRes.response.json();
+    assert.equal(sec.decision_model.enabled, true);
+    assert.equal(sec.decision_model.configured, true);
+    assert.equal(sec.decision_model.provider, "google");
+    assert.equal(sec.decision_model.modelId, "gemini-decision-2");
+    assert.equal(sec.decision_model.calls, 8);
+    assert.equal(sec.decision_model.flagged, 3);
+    assert.equal(sec.decision_model.fallbacks, 1);
+  });
+
+  it("includes decisionModel summary and all four Decision Model keys on /api/settings (#1857)", async () => {
+    const { repoDir, router } = setupDecisionModelRouter();
+    const setRes = await invokeRouter(router, {
+      urlPath: `/api/settings?cwd=${encodeURIComponent(repoDir)}`,
+    });
+    assert.equal(setRes.response.statusCode, 200);
+    const setData = setRes.response.json();
+    assert.deepEqual(setData.decisionModel, {
+      enabled: true,
+      configured: true,
+      provider: "google",
+      modelId: "gemini-decision-2",
+      timeoutMs: 3000,
+    });
+    for (const key of [
+      "decision_model_enabled",
+      "decision_model_provider",
+      "decision_model_id",
+      "decision_model_timeout_ms",
+    ]) {
+      const entry = setData.settings.find((s: any) => s.key === key);
+      assert.ok(entry, `expected ${key} in /api/settings`);
+      assert.equal(entry.category, "Decision Model");
+    }
+  });
+
+  it("includes decisionModel stats on /api/status (#1857)", async () => {
+    const { repoDir, router } = setupDecisionModelRouter();
+    const statusRes = await invokeRouter(router, {
+      urlPath: `/api/status?cwd=${encodeURIComponent(repoDir)}`,
+    });
+    assert.equal(statusRes.response.statusCode, 200);
+    assert.equal(statusRes.response.json().decisionModel.stats.calls, 8);
+  });
+
+  it("reflects live settings edits on /api/decision-model immediately without waiting for cache TTL (#1857 E2E T08)", async () => {
+    const { repoDir, router } = setupDecisionModelRouter();
+
+    const beforeRes = await invokeRouter(router, {
+      urlPath: `/api/decision-model?cwd=${encodeURIComponent(repoDir)}`,
+    });
+    assert.equal(beforeRes.response.statusCode, 200);
+    assert.equal(beforeRes.response.json().timeoutMs, 3000);
+    assert.equal(beforeRes.response.json().provider, "google");
+
+    // Mutate settings file on disk WITHOUT calling clearSettingsCache()
+    const settingsPath = path.join(repoDir, ".pi", "pi-config-settings.json");
+    fs.writeFileSync(
+      settingsPath,
+      JSON.stringify({
+        decision_model_enabled: false,
+        decision_model_provider: "openrouter",
+        decision_model_id: "google/gemini-decision-2",
+        decision_model_timeout_ms: 4500,
+      }),
+      "utf8",
+    );
+    const futureTime = new Date(Date.now() + 2000);
+    fs.utimesSync(settingsPath, futureTime, futureTime);
+
+    const afterRes = await invokeRouter(router, {
+      urlPath: `/api/decision-model?cwd=${encodeURIComponent(repoDir)}`,
+    });
+    assert.equal(afterRes.response.statusCode, 200);
+    const after = afterRes.response.json();
+    assert.equal(after.enabled, false);
+    assert.equal(after.provider, "openrouter");
+    assert.equal(after.modelId, "google/gemini-decision-2");
+    assert.equal(after.timeoutMs, 4500);
+  });
+
+  it("rolls up kind='decision' rows in /api/usage across totals, models, kinds (By Source), projects, and sessions (#1857)", async () => {
+    const dbPath = path.join(tmpRoot, "usage-decision.db");
+    const db = new DatabaseSync(dbPath);
+    try {
+      db.exec(`
+        CREATE TABLE indexed_files (
+          path TEXT PRIMARY KEY,
+          project_key TEXT NOT NULL,
+          project_name TEXT NOT NULL,
+          session_id TEXT NOT NULL,
+          session_cwd TEXT,
+          session_name TEXT,
+          first_ts TEXT,
+          last_ts TEXT,
+          source_kind TEXT NOT NULL DEFAULT 'host',
+          is_peer INTEGER NOT NULL DEFAULT 0,
+          parent_session_id TEXT NOT NULL DEFAULT ''
+        );
+        CREATE TABLE usage_buckets (
+          file_path TEXT NOT NULL,
+          day TEXT NOT NULL,
+          provider TEXT NOT NULL,
+          model TEXT NOT NULL,
+          kind TEXT NOT NULL DEFAULT 'assistant',
+          turns INTEGER NOT NULL,
+          input_tokens INTEGER NOT NULL,
+          output_tokens INTEGER NOT NULL,
+          cache_read_tokens INTEGER NOT NULL,
+          cache_write_tokens INTEGER NOT NULL,
+          reasoning_tokens INTEGER NOT NULL,
+          total_tokens INTEGER NOT NULL,
+          cost_usd REAL NOT NULL,
+          PRIMARY KEY (file_path, day, provider, model, kind)
+        );
+      `);
+      db.prepare(
+        `INSERT INTO indexed_files (path, project_key, project_name, session_id, session_cwd, session_name, first_ts, last_ts)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+      ).run(
+        "/sessions/dm.jsonl",
+        "/repo/demo",
+        "demo",
+        "sess-dm-usage",
+        "/repo/demo",
+        "DM Session",
+        "2026-12-17T10:00:00Z",
+        "2026-12-17T10:10:00Z",
+      );
+      db.prepare(
+        `INSERT INTO usage_buckets (file_path, day, provider, model, kind, turns, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, reasoning_tokens, total_tokens, cost_usd)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      ).run("/sessions/dm.jsonl", "2026-12-17", "anthropic", "claude-sonnet-4-5", "assistant", 2, 2000, 500, 0, 0, 0, 2500, 0.5);
+      db.prepare(
+        `INSERT INTO usage_buckets (file_path, day, provider, model, kind, turns, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, reasoning_tokens, total_tokens, cost_usd)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      ).run("/sessions/dm.jsonl", "2026-12-17", "google", "gemini-decision-2", "decision", 4, 10000, 0, 0, 0, 0, 10000, 0.001);
+    } finally {
+      db.close();
+    }
+
+    const router = createPidashApiRouter(makeBaseDeps(tmpRoot, { usageDbPath: dbPath }));
+    const res = await invokeRouter(router, { urlPath: "/api/usage?period=all" });
+    assert.equal(res.response.statusCode, 200);
+    const data = res.response.json();
+
+    assert.equal(data.totals.cost_usd, 0.501);
+    assert.equal(data.totals.turns, 6);
+    assert.equal(data.totals.input_tokens, 12000);
+
+    const decisionKind = data.kinds.find((k: any) => k.kind === "decision");
+    assert.ok(decisionKind, "expected 'decision' in /api/usage kinds (By Source)");
+    assert.equal(decisionKind.turns, 4);
+    assert.equal(decisionKind.input_tokens, 10000);
+    assert.equal(decisionKind.output_tokens, 0);
+    assert.equal(decisionKind.cost_usd, 0.001);
+
+    const decisionModel = data.models.find((m: any) => m.provider === "google" && m.model === "gemini-decision-2");
+    assert.ok(decisionModel, "expected google/gemini-decision-2 in /api/usage models");
+    assert.equal(decisionModel.cost_usd, 0.001);
+
+    const proj = data.projects[0];
+    assert.equal(proj.cost_usd, 0.501);
+    assert.ok(proj.kinds.some((k: any) => k.kind === "decision" && k.cost_usd === 0.001));
+    const sess = proj.sessions[0];
+    assert.equal(sess.cost_usd, 0.501);
+    assert.ok(sess.kinds.some((k: any) => k.kind === "decision" && k.cost_usd === 0.001));
   });
 });

@@ -25,6 +25,8 @@ let InfoBar: any;
 let SessionSidebar: any;
 let DiscordStatusSection: any;
 let formatDiscordStatusCopyText: any;
+let DecisionModelSection: any;
+let formatDecisionModelCopyText: any;
 
 before(async () => {
   vite = await createServer({
@@ -41,6 +43,7 @@ before(async () => {
   ({ InfoBar } = await vite.ssrLoadModule("/src/components/InfoBar.tsx"));
   ({ SessionSidebar } = await vite.ssrLoadModule("/src/components/SessionSidebar.tsx"));
   ({ DiscordStatusSection, formatDiscordStatusCopyText } = await vite.ssrLoadModule("/src/components/DiscordStatusSection.tsx"));
+  ({ DecisionModelSection, formatDecisionModelCopyText } = await vite.ssrLoadModule("/src/components/DecisionModelSection.tsx"));
 });
 after(() => vite.close());
 
@@ -1556,6 +1559,153 @@ describe("DiscordStatusSection (#1810)", () => {
       assert.ok(details);
       assert.ok(details.textContent.includes("Voice STT:"));
       assert.ok(details.textContent.includes("configured (gemini · gemini-2.5-flash)"));
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+  });
+});
+
+describe("DecisionModelSection (#1857)", () => {
+  it("formatDecisionModelCopyText returns fallback label for null status and pretty JSON otherwise", () => {
+    assert.equal(formatDecisionModelCopyText(null), "Decision Model status unavailable");
+    const sample = {
+      cwd: "/repo",
+      enabled: true,
+      configured: true,
+      provider: "google",
+      modelId: "gemini-decision-2",
+      timeoutMs: 2500,
+      stats: {
+        calls: 10,
+        flagged: 2,
+        fallbacks: 1,
+        avgLatencyMs: 185,
+        totalLatencyMs: 1850,
+        totalInputTokens: 5000,
+        totalTokens: 5000,
+        costUsd: 0.0005,
+        lastError: null,
+        lastUpdatedAt: "2026-12-17T12:00:00.000Z",
+      },
+    };
+    const formatted = formatDecisionModelCopyText(sample);
+    assert.deepEqual(JSON.parse(formatted), sample);
+    assert.ok(formatted.includes("\n"));
+  });
+
+  it("renders collapsed by default with a visible Copy button and full details when expanded", async () => {
+    const { container } = installReactDomShim();
+    const origFetch = globalThis.fetch;
+    let requestedUrl = "";
+    globalThis.fetch = (async (url: RequestInfo | URL) => {
+      requestedUrl = String(url);
+      return {
+        ok: true,
+        json: async () => ({
+          cwd: "/repo/demo",
+          enabled: true,
+          configured: true,
+          provider: "google",
+          modelId: "gemini-decision-2",
+          timeoutMs: 2500,
+          stats: {
+            calls: 12,
+            flagged: 3,
+            fallbacks: 1,
+            avgLatencyMs: 192.5,
+            totalLatencyMs: 2310,
+            totalInputTokens: 6400,
+            totalTokens: 6400,
+            costUsd: 0.00064,
+            lastError: "HTTP 503: upstream timeout",
+            lastUpdatedAt: "2026-12-17T12:15:00.000Z",
+          },
+        }),
+      };
+    }) as any;
+
+    try {
+      const root = createRoot(container);
+      mounted.push(root);
+      await act(async () => {
+        root.render(createElement(DecisionModelSection, { activeCwd: "/repo/demo" }));
+      });
+      assert.equal(requestedUrl, "/api/decision-model?cwd=%2Frepo%2Fdemo");
+      const toggle = elements(container, "button").find((b) => b.getAttribute("aria-expanded") !== null);
+      assert.equal(toggle?.getAttribute("aria-expanded"), "false");
+      const copyBtn = elements(container, "button").find((b) => b.getAttribute("title") === "Copy Decision Model status JSON");
+      assert.ok(copyBtn, "expected visible Copy button on DecisionModelSection");
+      assert.equal(
+        elements(container, "div").find((d) => d.getAttribute("data-decision-model-details") === "true"),
+        undefined,
+      );
+
+      // Expand and verify full counters, provider/model, latency, cost, and lastError
+      await act(async () => {
+        toggle?.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+      });
+      const details = elements(container, "div").find((d) => d.getAttribute("data-decision-model-details") === "true");
+      assert.ok(details, "expected expanded Decision Model details");
+      const text = details.textContent ?? "";
+      assert.match(text, /State:\s*Enabled/);
+      assert.match(text, /Timeout:\s*2500ms/);
+      assert.match(text, /google\/gemini-decision-2/);
+      assert.match(text, /Calls:\s*12/);
+      assert.match(text, /Flagged:\s*3/);
+      assert.match(text, /Fallbacks:\s*1/);
+      assert.match(text, /Avg Latency:\s*192\.5ms/);
+      assert.match(text, /Input Tokens:\s*6400/);
+      assert.match(text, /\$0\.000640/);
+      assert.match(text, /HTTP 503: upstream timeout/);
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+  });
+
+  it("refetches live counters automatically when statsRevision changes from WS update_info (Qodo fix)", async () => {
+    const { container } = installReactDomShim();
+    const origFetch = globalThis.fetch;
+    let callCount = 0;
+    globalThis.fetch = (async () => {
+      callCount += 1;
+      return {
+        ok: true,
+        json: async () => ({
+          cwd: "/repo/demo",
+          enabled: true,
+          configured: true,
+          provider: "google",
+          modelId: "gemini-decision-2",
+          timeoutMs: 2500,
+          stats: {
+            calls: callCount,
+            flagged: 0,
+            fallbacks: 0,
+            avgLatencyMs: 180,
+            totalLatencyMs: callCount * 180,
+            totalInputTokens: callCount * 500,
+            totalTokens: callCount * 500,
+            costUsd: callCount * 0.00005,
+            lastError: null,
+            lastUpdatedAt: "2026-12-17T12:20:00.000Z",
+          },
+        }),
+      };
+    }) as any;
+
+    try {
+      const root = createRoot(container);
+      mounted.push(root);
+      await act(async () => {
+        root.render(createElement(DecisionModelSection, { activeCwd: "/repo/demo", statsRevision: "s1:1" }));
+      });
+      assert.equal(callCount, 1);
+
+      await act(async () => {
+        root.render(createElement(DecisionModelSection, { activeCwd: "/repo/demo", statsRevision: "s1:2" }));
+      });
+      assert.equal(callCount, 2);
+      assert.match(container.textContent ?? "", /on \(2\)/);
     } finally {
       globalThis.fetch = origFetch;
     }

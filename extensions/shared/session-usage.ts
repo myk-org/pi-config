@@ -31,7 +31,7 @@ function addUsage(totals: SessionUsageTotals, usage: any): void {
  * Scan Pi session entries to compute cumulative token and USD cost totals,
  * summing main assistant turns, `toolResult` usage, `compaction`/`branch_summary`
  * usage, and off-transcript `entry.type === "usage"` records (subagents, crons,
- * dreams, advisor).
+ * dreams, advisor, decision models).
  */
 export function scanSessionUsage(entries: readonly any[]): SessionUsageScanResult {
   const usageTotals: SessionUsageTotals = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0 };
@@ -117,7 +117,7 @@ export function formatSessionCostUsd(costUsd: number): string {
 export function formatSessionCostTooltip(costUsd: number, totals?: SessionUsageTotals): string {
   const costStr = formatSessionCostUsd(costUsd);
   if (!totals) {
-    return `Session cost: ${costStr} (cumulative across turns, tools, compaction, subagents, crons & advisor)`;
+    return `Session cost: ${costStr} (cumulative across turns, tools, compaction, subagents, crons, advisor & decision models)`;
   }
   const parts = [
     `↑${totals.input.toLocaleString("en-US")} in`,
