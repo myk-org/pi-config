@@ -691,6 +691,84 @@ export function computeIncrementalDelta(
   return { delta: current, replaced: true };
 }
 
+function collapseAsyncEventText(text: string, maxChars: number): string {
+  const collapsed = text.replace(/\s+/g, " ").trim();
+  if (collapsed.length <= maxChars) return collapsed;
+  return `${collapsed.slice(0, Math.max(0, maxChars - 1))}…`;
+}
+
+/**
+ * Format `auto_retry_start`, failed `auto_retry_end`, and error/aborted assistant `message_end`
+ * events into a concise display line shared by `/async`, fallback output extraction, and PiDash.
+ * Returns `null` for successful `auto_retry_end`, non-error `message_end`, and all other events.
+ */
+export function formatAsyncRetryOrErrorEvent(
+  ev: any,
+  maxChars = ASYNC_TOOL_END_MAX_CHARS,
+): { kind: "retry" | "error"; text: string } | null {
+  if (!ev || typeof ev !== "object" || Array.isArray(ev)) return null;
+
+  if (ev.type === "auto_retry_start") {
+    const attempt = typeof ev.attempt === "number" && Number.isFinite(ev.attempt) ? ev.attempt : undefined;
+    const maxAttempts = typeof ev.maxAttempts === "number" && Number.isFinite(ev.maxAttempts) ? ev.maxAttempts : undefined;
+    const progress =
+      attempt != null && maxAttempts != null
+        ? ` ${attempt}/${maxAttempts}`
+        : attempt != null
+          ? ` ${attempt}`
+          : "";
+    const reason =
+      typeof ev.errorMessage === "string" && ev.errorMessage.trim()
+        ? collapseAsyncEventText(ev.errorMessage, maxChars)
+        : "";
+    return {
+      kind: "retry",
+      text: reason ? `⟳ Retry${progress}: ${reason}` : `⟳ Retry${progress}`,
+    };
+  }
+
+  if (ev.type === "auto_retry_end") {
+    if (ev.success !== false) return null;
+    const attempt =
+      typeof ev.attempt === "number" && Number.isFinite(ev.attempt) && ev.attempt > 0
+        ? ev.attempt
+        : undefined;
+    const attemptsLabel = attempt != null ? ` after ${attempt} attempt${attempt === 1 ? "" : "s"}` : "";
+    const finalError =
+      typeof ev.finalError === "string" && ev.finalError.trim()
+        ? collapseAsyncEventText(ev.finalError, maxChars)
+        : "";
+    return {
+      kind: "error",
+      text: finalError ? `✗ Retry failed${attemptsLabel}: ${finalError}` : `✗ Retry failed${attemptsLabel}`,
+    };
+  }
+
+  if (ev.type === "message_end") {
+    const msg = ev.message;
+    if (!msg || typeof msg !== "object" || msg.role !== "assistant") return null;
+    const stopReason = typeof msg.stopReason === "string" ? msg.stopReason : "";
+    const errorMessage =
+      typeof msg.errorMessage === "string" && msg.errorMessage.trim()
+        ? collapseAsyncEventText(msg.errorMessage, maxChars)
+        : "";
+    if (stopReason === "error") {
+      return {
+        kind: "error",
+        text: `✗ Error: ${errorMessage || "Unknown provider error"}`,
+      };
+    }
+    if (stopReason === "aborted") {
+      return {
+        kind: "error",
+        text: errorMessage ? `✗ Aborted: ${errorMessage}` : "✗ Aborted",
+      };
+    }
+  }
+
+  return null;
+}
+
 /**
  * Append one inner `async_agent_event` payload onto an accumulated text buffer.
  * Shared by both the transcript reducer and the daemon's `asyncAgents` registry
@@ -780,6 +858,15 @@ export function appendAsyncAgentEventText(
       tracked.text += `\n${inner.isError ? "✗" : "✓"} ${result}`;
       changed = true;
     }
+  }
+
+  const retryOrError = formatAsyncRetryOrErrorEvent(inner, ASYNC_TOOL_END_MAX_CHARS);
+  if (retryOrError) {
+    st.mode = "block";
+    st.activeToolCallId = "";
+    const prefix = tracked.text && !tracked.text.endsWith("\n") ? "\n" : "";
+    tracked.text += `${prefix}${retryOrError.text}`;
+    changed = true;
   }
 
   if (changed && maxChars > 0 && tracked.text.length > maxChars) {
@@ -1100,8 +1187,15 @@ export function applyTranscriptEvent(
       if (ev.sessionId && currentSid && ev.sessionId !== currentSid) return true;
       const tracked = refs.asyncMsgs.get(asyncId);
       if (!tracked) return true;
-      const body = tracked.text.trim();
+      const rawError = typeof ev.error === "string" && ev.error.trim() ? ev.error.trim() : "";
+      let body = tracked.text.trim();
       const success = ev.success;
+      if (success === false && rawError) {
+        const collapsedError = collapseAsyncEventText(rawError, ASYNC_TOOL_END_MAX_CHARS);
+        if (!body.includes(rawError) && (!collapsedError || !body.includes(collapsedError))) {
+          body = body ? `${body}\n✗ Error: ${collapsedError || rawError}` : `✗ Error: ${collapsedError || rawError}`;
+        }
+      }
       sink.patch(tracked.msgId, (m) => {
         if (m.className === "async-agent-running") {
           const header = m.text.split("\n")[0].replace("⏳", success === false ? "❌" : "✅");
