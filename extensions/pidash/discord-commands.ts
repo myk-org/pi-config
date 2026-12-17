@@ -1955,6 +1955,8 @@ function sourceBadge(source: SettingBreakdown["source"]): string {
       return "[P]";
     case "G":
       return "[G]";
+    case "P+G":
+      return "[P+G]";
     case "E":
       return "[E]";
     default:

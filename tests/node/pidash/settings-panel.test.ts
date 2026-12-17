@@ -112,6 +112,32 @@ describe("PiDash settings payload scope isolation (#1473)", () => {
     assert.equal(getCopyableSettingValue(snapKey, false), "true");
   });
 
+  it("unions global + untracked project outside_cwd_allowlist in project payload while global scope stays isolated (#1866)", () => {
+    writeFileSync(
+      join(globalDir, "pi-config-settings.json"),
+      JSON.stringify({ outside_cwd_allowlist: ["/srv/global-a"] }),
+      "utf8",
+    );
+    writeFileSync(
+      join(projectDir, ".pi", "pi-config-settings.json"),
+      JSON.stringify({ outside_cwd_allowlist: ["/srv/project-x"] }),
+      "utf8",
+    );
+    clearSettingsCache();
+
+    const projPayload = buildSettingsPayload(projectDir, "project");
+    const projKey = projPayload.keys.find((k) => k.key === "outside_cwd_allowlist")!;
+    assert.equal(projKey.source, "P+G");
+    assert.deepEqual(projKey.effective, ["/srv/global-a", "/srv/project-x"]);
+    assert.deepEqual(projKey.stored, ["/srv/project-x"], "stored stays strictly scoped to the project file");
+
+    const globalPayload = buildSettingsPayload(projectDir, "global");
+    const globKey = globalPayload.keys.find((k) => k.key === "outside_cwd_allowlist")!;
+    assert.equal(globKey.source, "G");
+    assert.deepEqual(globKey.effective, ["/srv/global-a"]);
+    assert.deepEqual(globKey.stored, ["/srv/global-a"]);
+  });
+
   it("surfaces desktop_notifications in UI category with default true (#1731)", () => {
     const initialGlobal = buildSettingsPayload(projectDir, "global");
     const initialKey = initialGlobal.keys.find((k) => k.key === "desktop_notifications");
@@ -767,6 +793,56 @@ describe("PiDash SettingsPanel global_only parity (#1491)", () => {
       view.notices.some((n) => n.msg.includes("Saved advisor_model")),
       true,
       "pending save must remain armed across ancestor refresh and settle on real write reply",
+    );
+  });
+
+  it("renders the P+G badge and effective-union summary in project scope only (#1866)", async () => {
+    const unionPayload = (scope: "project" | "global") => ({
+      type: "settings-data",
+      scope,
+      settingsPath: scope === "project" ? "/repo/.pi/pi-config-settings.json" : "/home/.pi/pi-config-settings.json",
+      keys: [
+        {
+          key: "outside_cwd_allowlist",
+          type: "string_list",
+          default: [],
+          stored: scope === "project" ? ["/srv/project-x"] : ["/srv/global-a"],
+          effective: scope === "project" ? ["/srv/global-a", "/srv/project-x"] : ["/srv/global-a"],
+          source: scope === "project" ? "P+G" : "G",
+          description: "Explicit external paths allowed outside cwd",
+          group: "Enforcement",
+        },
+      ],
+    });
+
+    const view = await mountWithPayload(unionPayload("project"));
+    const badge = elements(view.container, "span").find((el) => el.textContent?.trim() === "P+G");
+    assert.ok(badge, "P+G source badge must render");
+    assert.equal(badge!.getAttribute("title"), "Unioned project + global setting");
+    const summary = elements(view.container, "span").find(
+      (el) => el.getAttribute("data-testid") === "effective-union-outside_cwd_allowlist",
+    );
+    assert.ok(summary, "effective-union summary must render for P+G rows");
+    assert.match(summary!.textContent!, /effective \(2\)/);
+    assert.match(summary!.textContent!, /\/srv\/global-a, \/srv\/project-x/);
+
+    const globalBtn = elements(view.container, "button").find((b) => b.textContent.trim() === "Global");
+    assert.ok(globalBtn);
+    await act(async () => {
+      globalBtn!.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+    });
+    await view.emit(unionPayload("global"));
+    assert.equal(
+      elements(view.container, "span").some((el) => el.textContent?.trim() === "P+G"),
+      false,
+      "global scope must not render the P+G badge",
+    );
+    assert.equal(
+      elements(view.container, "span").some(
+        (el) => el.getAttribute("data-testid") === "effective-union-outside_cwd_allowlist",
+      ),
+      false,
+      "global scope must not render the effective-union summary",
     );
   });
 

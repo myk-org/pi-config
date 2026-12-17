@@ -2023,6 +2023,11 @@ export function registerSkillMaintenance(
   pi: ExtensionAPI,
   opts?: { decisionOpts?: DecisionCallOptions },
 ): void {
+  if (process.env.PI_SUBAGENT_CHILD === "1") {
+    log.debug("skill_maintenance_skipped_subagent_child");
+    return;
+  }
+
   let currentCwd = process.cwd();
   let turnIndex = 0;
   let usedSkills = new Set<string>();

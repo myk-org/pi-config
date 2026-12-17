@@ -37,6 +37,12 @@ function sourceBadgeMeta(source: SettingsKey["source"]): { label: string; classN
       return { label: "P", className: "bg-green-500/20 text-green-400 border-green-500/40", title: "Project override" };
     case "G":
       return { label: "G", className: "bg-blue-500/20 text-blue-400 border-blue-500/40", title: "Global setting" };
+    case "P+G":
+      return {
+        label: "P+G",
+        className: "bg-cyan-500/20 text-cyan-400 border-cyan-500/40",
+        title: "Unioned project + global setting",
+      };
     case "E":
       return { label: "E", className: "bg-amber-500/20 text-amber-400 border-amber-500/40", title: "Environment variable" };
     default:
@@ -494,6 +500,12 @@ export function SettingsPanel({ sendCmd, onMessage, notify, cwd }: Props) {
                     ? displayValue(def.effective)
                     : displayValue(def.default);
             const badge = sourceBadgeMeta(def.source ?? (isSet ? (scope === "project" ? "P" : "G") : "D"));
+            const showEffectiveUnion =
+              scope === "project" &&
+              def.type === "string_list" &&
+              Array.isArray(def.effective) &&
+              (def.source === "P+G" ||
+                (isSet && JSON.stringify(def.effective) !== JSON.stringify(def.stored)));
             const globalOnlyBlocked = Boolean(def.globalOnly && scope === "project");
             const editBlocked = globalOnlyBlocked;
             const blockedTitle = globalOnlyBlocked
@@ -569,6 +581,14 @@ export function SettingsPanel({ sendCmd, onMessage, notify, cwd }: Props) {
                       default: {displayValue(def.default) || "—"}
                       {def.env && <> · env: <code>{def.env}</code></>}
                       {isSet && <> · <span className="text-primary">set ({scope})</span></>}
+                      {showEffectiveUnion && Array.isArray(def.effective) && (
+                        <>
+                          {" "}·{" "}
+                          <span data-testid={`effective-union-${def.key}`} className="text-cyan-400">
+                            effective ({def.effective.length}): {displayValue(def.effective) || "(empty)"}
+                          </span>
+                        </>
+                      )}
                     </div>
                   </div>
                 </div>
