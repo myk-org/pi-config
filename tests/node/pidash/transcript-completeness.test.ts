@@ -613,6 +613,61 @@ describe("applyTranscriptEvent lossless tool lifecycle (#1479)", () => {
     );
     assert.ok(tracked.text.includes(`✓ ${medium}`));
   });
+
+  it("renders auto_retry_start, failed auto_retry_end, error message_end, and async_agent_complete error in PiDash (#1865)", () => {
+    const tracked = { text: "" };
+    assert.equal(
+      appendAsyncAgentEventText(tracked, {
+        type: "auto_retry_start",
+        attempt: 1,
+        maxAttempts: 3,
+        errorMessage: "502 Bad Gateway",
+      }),
+      true,
+    );
+    assert.equal(
+      appendAsyncAgentEventText(tracked, { type: "auto_retry_end", success: true, attempt: 1 }),
+      false,
+    );
+    assert.equal(
+      appendAsyncAgentEventText(tracked, {
+        type: "message_end",
+        message: { role: "assistant", content: [], stopReason: "error", errorMessage: "502 Bad Gateway" },
+      }),
+      true,
+    );
+    assert.equal(
+      appendAsyncAgentEventText(tracked, {
+        type: "auto_retry_end",
+        success: false,
+        attempt: 3,
+        finalError: "502 Bad Gateway",
+      }),
+      true,
+    );
+    assert.equal(
+      tracked.text,
+      "⟳ Retry 1/3: 502 Bad Gateway\n✗ Error: 502 Bad Gateway\n✗ Retry failed after 3 attempts: 502 Bad Gateway",
+    );
+
+    // Fallback when async_agent_complete arrives with success: false and error after no streamed events
+    const { messages, refs, sink } = makeReducerHarness();
+    applyTranscriptEvent(
+      { type: "async_agent_start", id: "job-502", agent: "worker", cwd: "/repo/app", sessionId: "s1" },
+      refs,
+      sink,
+      { sessionId: () => "s1" },
+    );
+    applyTranscriptEvent(
+      { type: "async_agent_complete", id: "job-502", success: false, error: "502 Bad Gateway", sessionId: "s1" },
+      refs,
+      sink,
+      { sessionId: () => "s1" },
+    );
+    assert.equal(messages.length, 1);
+    assert.equal(messages[0].className, "async-agent-done");
+    assert.match(messages[0].text, /^❌ worker — app\n✗ Error: 502 Bad Gateway$/);
+  });
 });
 
 describe("replaySessionHistory lossless replay (#1479)", () => {

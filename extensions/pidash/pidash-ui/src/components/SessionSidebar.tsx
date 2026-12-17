@@ -981,6 +981,13 @@ export function SessionSidebar({
 
         <DecisionModelSection
           activeCwd={sessions.find((s) => s.sessionId === activeSessionId)?.cwd ?? null}
+          statsRevision={sessions
+            .filter((s) => s.decisionModelStats)
+            .map(
+              (s) =>
+                `${s.sessionId}:${s.decisionModelStats!.calls}:${s.decisionModelStats!.flagged}:${s.decisionModelStats!.fallbacks}:${s.decisionModelStats!.totalInputTokens}:${s.decisionModelStats!.costUsd}:${s.decisionModelStats!.lastUpdatedAt ?? ""}`,
+            )
+            .join("|")}
         />
 
         <DiscordStatusSection

@@ -23,7 +23,7 @@ import { registerEnforcement } from "./enforcement.js";
 import { registerMalformedResponseRecovery } from "./malformed-response-recovery.js";
 import { registerStreamLoopGuard } from "./stream-loop-guard.js";
 import { registerToolArgGuard } from "./tool-arg-guard.js";
-import { ensureGlobalSettingsDefaults, getSetting, registerProjectSettings } from "./project-settings.js";
+import { ensureGlobalSettingsDefaults, registerProjectSettings, resolveSetting } from "./project-settings.js";
 import { appendSessionUsage } from "./usage-recording.js";
 import { registerDecisionModelRuntime } from "../shared/decision-model.js";
 import { registerRules } from "./rules.js";
@@ -555,8 +555,11 @@ export default function (pi: ExtensionAPI) {
   registerMagicKeywords(pi);
   // Opt-in background read-only advisor/watchdog model (default disabled) (#1419).
   registerAdvisor(pi);
-  // Wire opt-in decision-model runtime settings + usage recording (#1857).
-  registerDecisionModelRuntime({ getSetting: (cwd, key) => getSetting(cwd, key as any), appendSessionUsage });
+  // Wire opt-in decision-model runtime settings (mtime-fresh) + usage recording (#1857).
+  registerDecisionModelRuntime({
+    getSetting: (cwd, key) => resolveSetting(cwd, key, { verifyFresh: true })?.value,
+    appendSessionUsage,
+  });
   // Git-backed per-turn file snapshots with /undo and /redo (#1449).
   registerSnapshots(pi);
   // Human Q&A reader overlay (/qa, Alt+Q), 1-key quoting, and buried-answer hint (#1453).

@@ -2983,6 +2983,8 @@ export function registerPidash(
     log.debug("session_start", (event as any)?.reason);
     if (["new", "fork"].includes(event?.reason)) trailTokenSavings = 0;
     if (["new", "resume", "fork"].includes(event?.reason)) {
+      decisionModelStats = undefined;
+      resetDecisionModelStats();
       afkActive = false;
       afkReason = undefined;
       afkScope = undefined;
@@ -3039,8 +3041,6 @@ export function registerPidash(
       lastUsageCacheKey = switchUsage.cacheKey;
       statuspagePort = null;
       statuspageSlug = null;
-      decisionModelStats = undefined;
-      resetDecisionModelStats();
       client.send({
         type: "session_switch",
         sessionId,
@@ -3058,7 +3058,7 @@ export function registerPidash(
         statuspagePort: null,
         statuspageSlug: null,
         trailTokenSavings,
-        decisionModelStats: null,
+        decisionModelStats: decisionModelStats ?? null,
         sessionCostUsd: switchUsage.sessionCostUsd,
         sessionUsageTotals: switchUsage.sessionUsageTotals,
         afkActive,

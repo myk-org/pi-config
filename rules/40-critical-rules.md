@@ -95,6 +95,7 @@ Git-backed shadow-tree snapshots are captured before mutating turns (`write`/`ed
 Users can run `/undo` to revert the last mutating turn's working-tree changes and `/redo` to reapply it (last 20 turns per session; configure via `turn_snapshots`).
 
 ---
+{{/IF}}
 
 ## Opt-In Decision Model (`decision_model_*`)
 
@@ -117,7 +118,6 @@ without throwing. When enabled:
   Inspect live status and Stage-B bash / prompt-injection counters on PiDash's Decision Model card, `GET /api/decision-model`, or `GET /api/security`.
 
 ---
-{{/IF}}
 
 {{IF:outside_cwd_access!=allow}}
 

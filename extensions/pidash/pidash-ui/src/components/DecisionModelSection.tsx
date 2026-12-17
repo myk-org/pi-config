@@ -74,7 +74,14 @@ function normalizeStats(raw: unknown): DecisionModelStatsView {
  * Collapsed by default, shows full untruncated config and counters when expanded,
  * and exposes a visible Copy button for the entire section.
  */
-export function DecisionModelSection({ activeCwd }: { activeCwd?: string | null } = {}) {
+export function DecisionModelSection({
+  activeCwd,
+  statsRevision,
+}: {
+  activeCwd?: string | null;
+  /** Changing signature derived from live WS session `decisionModelStats` updates to auto-refresh counters. */
+  statsRevision?: string;
+} = {}) {
   const [open, setOpen] = useState(false);
   const [status, setStatus] = useState<DecisionModelStatusData | null>(null);
   const [loading, setLoading] = useState(false);
@@ -122,7 +129,7 @@ export function DecisionModelSection({ activeCwd }: { activeCwd?: string | null 
 
   useEffect(() => {
     void fetchStatus();
-  }, [fetchStatus]);
+  }, [fetchStatus, statsRevision]);
 
   const badgeLabel = !status
     ? "…"

@@ -695,16 +695,56 @@ export function redactDecisionState(
   return { text: redactedJson, object: { input: redactedJson } };
 }
 
-/** Redact secrets inside all question instructions and criteria strings. */
+/**
+ * Detect whether a question ID or choice key contains secret material, including
+ * underscore-delimited forms of arbitrary length (e.g. `q_sk-proj-...`,
+ * `opt_sk-proj-...`, `a_b_..._ghp_<36>_v2`, `a_..._github_pat_...`) where `_`
+ * (a regex word char) would otherwise suppress `\b`.
+ *
+ * Runs in O(N) time via at most 4 bounded `redactChatSecrets` passes over:
+ * 1. The raw key (catches exact env literals and non-underscore-prefixed tokens).
+ * 2. Single underscore-split segments (`w=1`: catches `sk-proj-...`, `AIza...`, etc.).
+ * 3. Adjacent 2-segment windows (`w=2`: catches 1-underscore tokens like `ghp_<36>`, `glpat_...`, `npm_...`).
+ * 4. Adjacent 3-segment windows (`w=3`: catches 2-underscore tokens like `github_pat_...`).
+ */
+function containsSecretInIdentifier(key: string, env: NodeJS.ProcessEnv): boolean {
+  if (!key) return false;
+  if (redactChatSecrets(key, { env }) !== key) return true;
+  if (!key.includes("_")) return false;
+
+  const parts = key.split("_").filter((p) => p.length > 0);
+  if (parts.length === 0) return false;
+
+  for (const width of [1, 2, 3]) {
+    if (parts.length < width) continue;
+    const windows: string[] = [];
+    for (let i = 0; i <= parts.length - width; i += 1) {
+      windows.push(width === 1 ? parts[i] : parts.slice(i, i + width).join("_"));
+    }
+    const candidate = windows.join(" ");
+    if (redactChatSecrets(candidate, { env }) !== candidate) return true;
+  }
+  return false;
+}
+
+function scrubIdentifierKey(key: string, env: NodeJS.ProcessEnv): string {
+  const direct = redactChatSecrets(key, { env });
+  if (direct !== key) return direct;
+  if (containsSecretInIdentifier(key, env)) return "[REDACTED]";
+  return key;
+}
+
+/** Redact secrets inside all question IDs, instructions, choice keys, and criteria strings. */
 export function redactDecisionQuestions(
   questions: Record<string, DecisionQuestion>,
   env: NodeJS.ProcessEnv = process.env,
 ): Record<string, DecisionQuestion> {
   const out: Record<string, DecisionQuestion> = {};
   for (const [id, q] of Object.entries(questions)) {
+    const safeId = scrubIdentifierKey(id, env);
     const instructions = redactChatSecrets(q.instructions, { env });
     if (q.type === "bool") {
-      out[id] = {
+      out[safeId] = {
         type: "bool",
         instructions,
         criteria: {
@@ -715,15 +755,16 @@ export function redactDecisionQuestions(
     } else if (q.type === "choice") {
       const criteria: Record<string, string> = {};
       for (const [choiceKey, desc] of Object.entries(q.criteria)) {
-        criteria[choiceKey] = redactChatSecrets(desc, { env });
+        const safeChoiceKey = scrubIdentifierKey(choiceKey, env);
+        criteria[safeChoiceKey] = redactChatSecrets(desc, { env });
       }
-      out[id] = {
+      out[safeId] = {
         type: "choice",
         instructions,
         criteria,
       };
     } else {
-      out[id] = {
+      out[safeId] = {
         type: "score",
         instructions,
         criteria: q.criteria.map((level) => redactChatSecrets(level, { env })),
@@ -1021,16 +1062,98 @@ function parseGoogleUsage(
   };
 }
 
-function parseProbMap(value: unknown, field: string): Record<string, number> {
-  if (!isRecord(value)) throw new Error(`Google Decisions returned invalid ${field}`);
+function requireUnitInterval(label: string, value: unknown, field: string): number {
+  if (typeof value !== "number" || !Number.isFinite(value) || value < 0 || value > 1) {
+    throw new Error(`${label} returned invalid ${field}`);
+  }
+  return value;
+}
+
+function parseProbMap(
+  label: string,
+  value: unknown,
+  field: string,
+  allowedKeys?: Record<string, unknown>,
+): Record<string, number> {
+  if (!isRecord(value)) throw new Error(`${label} returned invalid ${field}`);
   const out: Record<string, number> = {};
   for (const [k, v] of Object.entries(value)) {
-    if (typeof v !== "number" || !Number.isFinite(v)) {
-      throw new Error(`Google Decisions returned invalid ${field}.${k}`);
+    if (allowedKeys && !Object.prototype.hasOwnProperty.call(allowedKeys, k)) {
+      throw new Error(`${label} returned unknown key "${k}" in ${field}`);
     }
-    out[k] = v;
+    out[k] = requireUnitInterval(label, v, `${field}.${k}`);
   }
   return out;
+}
+
+/** Validate a normalized answer payload against the declared question schema and bounds. */
+function validateDecisionAnswer(
+  label: string,
+  id: string,
+  q: DecisionQuestion,
+  ans: unknown,
+): DecisionAnswer {
+  if (!isRecord(ans)) {
+    throw new Error(`${label} missing answer for "${id}"`);
+  }
+  if (q.type === "bool") {
+    if (ans.type !== "bool" && ans.type !== "noul") {
+      throw new Error(`${label} returned non-bool answer for "${id}"`);
+    }
+    const prob = ans.type === "noul" ? ans.noul : ans.probability;
+    const probability = requireUnitInterval(label, prob, `probability for "${id}"`);
+    const confidence =
+      ans.confidence !== undefined
+        ? requireUnitInterval(label, ans.confidence, `confidence for "${id}"`)
+        : undefined;
+    return {
+      type: "bool",
+      probability,
+      ...(confidence !== undefined ? { confidence } : {}),
+    };
+  }
+  if (q.type === "choice") {
+    if (ans.type !== "choice" || typeof ans.choice !== "string") {
+      throw new Error(`${label} returned invalid choice answer for "${id}"`);
+    }
+    if (!Object.prototype.hasOwnProperty.call(q.criteria, ans.choice)) {
+      throw new Error(`${label} returned unknown choice "${ans.choice}" for "${id}"`);
+    }
+    const confidence = requireUnitInterval(label, ans.confidence, `confidence for "${id}"`);
+    const probabilities = parseProbMap(label, ans.probabilities, `probabilities for "${id}"`, q.criteria);
+    return {
+      type: "choice",
+      choice: ans.choice,
+      probabilities,
+      confidence,
+    };
+  }
+  if (ans.type !== "score" || typeof ans.score !== "number" || !Number.isFinite(ans.score)) {
+    throw new Error(`${label} returned invalid score answer for "${id}"`);
+  }
+  const maxScore = Math.max(0, q.criteria.length - 1);
+  if (ans.score < 0 || ans.score > maxScore) {
+    throw new Error(`${label} returned out-of-range score ${ans.score} for "${id}"`);
+  }
+  const confidence = requireUnitInterval(label, ans.confidence, `confidence for "${id}"`);
+  const probabilities =
+    ans.probabilities !== undefined
+      ? parseProbMap(label, ans.probabilities, `probabilities for "${id}"`)
+      : undefined;
+  let legend: Record<string, string> | undefined;
+  if (isRecord(ans.legend)) {
+    legend = {};
+    for (const [k, v] of Object.entries(ans.legend)) {
+      if (typeof v === "string") legend[k] = v;
+    }
+  }
+  return {
+    type: "score",
+    score: ans.score,
+    confidence,
+    ...(probabilities ? { probabilities } : {}),
+    ...(legend ? { legend } : {}),
+  };
 }
 
 function parseGoogleAnswers(
@@ -1042,65 +1165,7 @@ function parseGoogleAnswers(
   }
   const parsed: Record<string, DecisionAnswer> = {};
   for (const [id, q] of Object.entries(questions)) {
-    const ans = rawAnswers[id];
-    if (!isRecord(ans)) {
-      throw new Error(`Google Decisions missing answer for "${id}"`);
-    }
-    if (q.type === "bool") {
-      if (ans.type !== "noul" && ans.type !== "bool") {
-        throw new Error(`Google Decisions returned non-noul answer for "${id}"`);
-      }
-      const prob = ans.type === "noul" ? ans.noul : ans.probability;
-      if (typeof prob !== "number" || !Number.isFinite(prob) || prob < 0 || prob > 1) {
-        throw new Error(`Google Decisions returned invalid noul probability for "${id}"`);
-      }
-      const confidence =
-        typeof ans.confidence === "number" && Number.isFinite(ans.confidence)
-          ? ans.confidence
-          : undefined;
-      parsed[id] = {
-        type: "bool",
-        probability: prob,
-        ...(confidence !== undefined ? { confidence } : {}),
-      };
-    } else if (q.type === "choice") {
-      if (ans.type !== "choice" || typeof ans.choice !== "string") {
-        throw new Error(`Google Decisions returned invalid choice answer for "${id}"`);
-      }
-      if (typeof ans.confidence !== "number" || !Number.isFinite(ans.confidence)) {
-        throw new Error(`Google Decisions returned invalid choice confidence for "${id}"`);
-      }
-      parsed[id] = {
-        type: "choice",
-        choice: ans.choice,
-        probabilities: parseProbMap(ans.probabilities, `probabilities for "${id}"`),
-        confidence: ans.confidence,
-      };
-    } else {
-      if (ans.type !== "score" || typeof ans.score !== "number" || !Number.isFinite(ans.score)) {
-        throw new Error(`Google Decisions returned invalid score answer for "${id}"`);
-      }
-      if (typeof ans.confidence !== "number" || !Number.isFinite(ans.confidence)) {
-        throw new Error(`Google Decisions returned invalid score confidence for "${id}"`);
-      }
-      const probabilities = isRecord(ans.probabilities)
-        ? parseProbMap(ans.probabilities, `probabilities for "${id}"`)
-        : undefined;
-      let legend: Record<string, string> | undefined;
-      if (isRecord(ans.legend)) {
-        legend = {};
-        for (const [k, v] of Object.entries(ans.legend)) {
-          if (typeof v === "string") legend[k] = v;
-        }
-      }
-      parsed[id] = {
-        type: "score",
-        score: ans.score,
-        confidence: ans.confidence,
-        ...(probabilities ? { probabilities } : {}),
-        ...(legend ? { legend } : {}),
-      };
-    }
+    parsed[id] = validateDecisionAnswer("Google Decisions", id, q, rawAnswers[id]);
   }
   return parsed;
 }
@@ -1243,7 +1308,10 @@ function createTimeoutGuard(timeoutMs: number, externalSignal?: AbortSignal): Ti
   };
 }
 
-function validateRequest(request: DecisionRequest | null | undefined): string | null {
+function validateRequest(
+  request: DecisionRequest | null | undefined,
+  env: NodeJS.ProcessEnv,
+): string | null {
   if (!request || typeof request !== "object") return "missing decision request";
   if (request.state === undefined || request.state === null) return "missing decision state";
   if (!isRecord(request.questions) || Object.keys(request.questions).length === 0) {
@@ -1251,6 +1319,9 @@ function validateRequest(request: DecisionRequest | null | undefined): string | 
   }
   for (const [id, q] of Object.entries(request.questions)) {
     if (!id.trim()) return "decision question key must be non-empty";
+    if (containsSecretInIdentifier(id, env)) {
+      return "decision question key contains sensitive secret material";
+    }
     if (!q || typeof q !== "object") return `invalid question "${id}"`;
     if (typeof q.instructions !== "string" || !q.instructions.trim()) {
       return `question "${id}" must have non-empty instructions`;
@@ -1259,11 +1330,35 @@ function validateRequest(request: DecisionRequest | null | undefined): string | 
       if (!isRecord(q.criteria) || Object.keys(q.criteria).length < 2) {
         return `choice question "${id}" requires at least 2 criteria options`;
       }
+      for (const [choiceKey, desc] of Object.entries(q.criteria)) {
+        if (!choiceKey.trim()) {
+          return `choice question "${id}" has an empty option key`;
+        }
+        if (containsSecretInIdentifier(choiceKey, env)) {
+          return `choice question "${id}" contains sensitive secret material in option key`;
+        }
+        if (typeof desc !== "string") {
+          return `choice question "${id}" option "${choiceKey}" description must be a string`;
+        }
+      }
     } else if (q.type === "score") {
       if (!Array.isArray(q.criteria) || q.criteria.length < 2) {
         return `score question "${id}" requires at least 2 rubric levels`;
       }
-    } else if (q.type !== "bool") {
+      for (let i = 0; i < q.criteria.length; i += 1) {
+        if (typeof q.criteria[i] !== "string" || !q.criteria[i].trim()) {
+          return `score question "${id}" level ${i} must be a non-empty string`;
+        }
+      }
+    } else if (q.type === "bool") {
+      if (
+        !isRecord(q.criteria) ||
+        typeof q.criteria.true !== "string" ||
+        typeof q.criteria.false !== "string"
+      ) {
+        return `bool question "${id}" requires string true/false criteria`;
+      }
+    } else {
       return `unsupported question type for "${id}"`;
     }
   }
@@ -1362,7 +1457,7 @@ export async function classifyDecision(
       );
     }
 
-    const validationError = validateRequest(request);
+    const validationError = validateRequest(request, env);
     if (validationError) {
       return fail("invalid_request", validationError, true, undefined, config.provider, config.modelId);
     }
@@ -1627,65 +1722,22 @@ export async function classifyDecision(
         return fail(reason, msg, true, usage, config.provider, config.modelId);
       }
 
-      // Verify all requested questions received valid, well-formed typed answers.
+      // Verify all requested questions received valid, in-range typed answers.
       const answers: Record<string, DecisionAnswer> = {};
-      for (const [id, q] of Object.entries(redactedQuestions)) {
-        const ans: ClassifierAnswer | undefined = result.answers?.[id];
-        if (!ans || ans.type !== q.type) {
-          return fail(
-            "invalid_response",
-            `classifier missing or mismatched answer for "${id}"`,
-            true,
-            usage,
-            config.provider,
-            config.modelId,
-          );
+      try {
+        for (const [id, q] of Object.entries(redactedQuestions)) {
+          const ans: ClassifierAnswer | undefined = result.answers?.[id];
+          answers[id] = validateDecisionAnswer("classifier", id, q, ans);
         }
-        if (ans.type === "bool") {
-          if (typeof ans.probability !== "number" || !Number.isFinite(ans.probability) || ans.probability < 0 || ans.probability > 1) {
-            return fail(
-              "invalid_response",
-              `classifier returned invalid bool probability for "${id}"`,
-              true,
-              usage,
-              config.provider,
-              config.modelId,
-            );
-          }
-        } else if (ans.type === "choice") {
-          if (
-            typeof ans.choice !== "string" ||
-            !ans.choice.trim() ||
-            typeof ans.confidence !== "number" ||
-            !Number.isFinite(ans.confidence)
-          ) {
-            return fail(
-              "invalid_response",
-              `classifier returned invalid choice answer for "${id}"`,
-              true,
-              usage,
-              config.provider,
-              config.modelId,
-            );
-          }
-        } else if (ans.type === "score") {
-          if (
-            typeof ans.score !== "number" ||
-            !Number.isFinite(ans.score) ||
-            typeof ans.confidence !== "number" ||
-            !Number.isFinite(ans.confidence)
-          ) {
-            return fail(
-              "invalid_response",
-              `classifier returned invalid score answer for "${id}"`,
-              true,
-              usage,
-              config.provider,
-              config.modelId,
-            );
-          }
-        }
-        answers[id] = ans;
+      } catch (err) {
+        return fail(
+          "invalid_response",
+          sanitizeDecisionError(err, env),
+          true,
+          usage,
+          config.provider,
+          config.modelId,
+        );
       }
 
       const latencyMs = Math.max(0, now() - startedAt);

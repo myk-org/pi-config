@@ -624,7 +624,8 @@ function styleDetailLine(
   if (!line) return line;
   if (kind === "thinking" || kind === "tool_update") return theme.fg("dim", line);
   if (kind === "tool_start") return theme.fg("accent", line);
-  if (kind === "tool_end" && isError) return theme.fg("error", line);
+  if (kind === "retry") return theme.fg("warning", line);
+  if (kind === "error" || (kind === "tool_end" && isError)) return theme.fg("error", line);
   if (kind === "agent_end") return theme.fg("muted", line);
   return line;
 }

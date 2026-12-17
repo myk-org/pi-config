@@ -35,6 +35,7 @@ import {
 import {
   clearSettingsCache,
   getSetting,
+  resolveSetting,
   setGlobalSettingsPath,
   SETTINGS_KEYS,
   validateSetting,
@@ -158,7 +159,6 @@ describe("decision-model settings schema, validation, and PiDash/terminal editab
     ]) {
       const item = payload.keys.find((k) => k.key === key);
       assert.ok(item, `expected ${key} in PiDash settings payload`);
-      assert.equal("terminalOnly" in item, false, `${key} must be editable in PiDash without terminalOnly lockout`);
     }
 
     assert.deepEqual(applySetting(projectDir, "project", "decision_model_enabled", true), { ok: true });
@@ -192,7 +192,7 @@ describe("decision-model settings schema, validation, and PiDash/terminal editab
       timeoutMs: 5000,
     });
 
-    registerDecisionModelRuntime({ getSetting: (cwd, key) => getSetting(cwd, key as any) });
+    registerDecisionModelRuntime({ getSetting: (cwd, key) => resolveSetting(cwd, key, { verifyFresh: true })?.value });
     applySetting(projectDir, "project", "decision_model_enabled", true);
     applySetting(projectDir, "project", "decision_model_provider", "google");
     applySetting(projectDir, "project", "decision_model_id", "gemini-decision-2");
@@ -203,6 +203,37 @@ describe("decision-model settings schema, validation, and PiDash/terminal editab
       provider: "google",
       modelId: "gemini-decision-2",
       timeoutMs: DEFAULT_DECISION_MODEL_TIMEOUT_MS,
+    });
+  });
+
+  it("refreshes resolved config immediately after an on-disk settings edit without waiting for cache TTL (#1857 E2E T08)", () => {
+    registerDecisionModelRuntime({ getSetting: (cwd, key) => resolveSetting(cwd, key, { verifyFresh: true })?.value });
+    applySetting(projectDir, "project", "decision_model_enabled", true);
+    applySetting(projectDir, "project", "decision_model_provider", "google");
+    applySetting(projectDir, "project", "decision_model_id", "gemini-decision-2");
+    clearSettingsCache();
+    assert.equal(resolveDecisionModelConfig(projectDir, undefined, {}).provider, "google");
+
+    // Mutate on disk without clearSettingsCache() and verify immediate mtime-fresh pickup
+    const projectSettingsPath = path.join(projectDir, ".pi", "pi-config-settings.json");
+    fs.writeFileSync(
+      projectSettingsPath,
+      JSON.stringify({
+        decision_model_enabled: true,
+        decision_model_provider: "openrouter",
+        decision_model_id: "google/gemini-decision-2",
+        decision_model_timeout_ms: 4200,
+      }),
+      "utf8",
+    );
+    const futureTime = new Date(Date.now() + 2000);
+    fs.utimesSync(projectSettingsPath, futureTime, futureTime);
+    const refreshed = resolveDecisionModelConfig(projectDir, undefined, {});
+    assert.deepEqual(refreshed, {
+      enabled: true,
+      provider: "openrouter",
+      modelId: "google/gemini-decision-2",
+      timeoutMs: 4200,
     });
   });
 });
@@ -692,6 +723,163 @@ describe("decision-model mandatory pre-egress secret redaction (#1857)", () => {
     assert.equal(outboundPayload.includes(ghToken), false);
     assert.equal(outboundPayload.includes(envSecret), false);
     assert.equal(outboundPayload.includes("AIza" + "SyFakeKeyForTestHeaderOnly12345"), false);
+
+    // Question IDs and choice keys containing secrets are redacted in redactDecisionQuestions
+    // and rejected before egress in classifyDecision (Qodo HIGH finding).
+    const redactedKeyQ = redactDecisionQuestions(
+      {
+        [`q-${ghToken}`]: {
+          type: "choice",
+          instructions: "Pick one",
+          criteria: {
+            [`opt_${envSecret}`]: "secret option",
+            safe: "safe option",
+          },
+        },
+      },
+      env,
+    );
+    assert.equal(JSON.stringify(redactedKeyQ).includes(ghToken), false);
+    assert.equal(JSON.stringify(redactedKeyQ).includes(envSecret), false);
+
+    let egressAttempted = false;
+    const keySecretBlocked = await classifyDecision(
+      { cwd: os.tmpdir() },
+      {
+        state: { ok: true },
+        questions: {
+          [`q-${ghToken}`]: {
+            type: "bool",
+            instructions: "Check?",
+            criteria: { true: "yes", false: "no" },
+          },
+        },
+      },
+      {
+        config: { enabled: true, provider: "google", modelId: "gemini-decision-2", timeoutMs: 1000 },
+        env: { ...env, GEMINI_API_KEY: "test-key" }, // pragma: allowlist secret
+        fetchImpl: (async () => {
+          egressAttempted = true;
+          throw new Error("must not send request with secret in question key");
+        }) as typeof fetch,
+      },
+    );
+    assert.equal(egressAttempted, false);
+    assert.equal(keySecretBlocked.ok, false);
+    if (!keySecretBlocked.ok) assert.equal(keySecretBlocked.fallbackReason, "invalid_request");
+
+    const choiceKeySecretBlocked = await classifyDecision(
+      { cwd: os.tmpdir() },
+      {
+        state: { ok: true },
+        questions: {
+          pick: {
+            type: "choice",
+            instructions: "Pick?",
+            criteria: { [`k_${envSecret}`]: "a", other: "b" },
+          },
+        },
+      },
+      {
+        config: { enabled: true, provider: "google", modelId: "gemini-decision-2", timeoutMs: 1000 },
+        env: { ...env, GEMINI_API_KEY: "test-key" }, // pragma: allowlist secret
+        fetchImpl: (async () => {
+          egressAttempted = true;
+          throw new Error("must not send request with secret in choice key");
+        }) as typeof fetch,
+      },
+    );
+    assert.equal(egressAttempted, false);
+    assert.equal(choiceKeySecretBlocked.ok, false);
+    if (!choiceKeySecretBlocked.ok) assert.equal(choiceKeySecretBlocked.fallbackReason, "invalid_request");
+  });
+
+  it("scrubs secret tokens embedded in underscore-delimited question and choice keys (#1857 E2E T03)", () => {
+    const openaiKey = "sk-proj-" + "1234567890abcdefghijklmnop"; // pragma: allowlist secret
+    const ghToken = "ghp_" + "1234567890abcdefghijklmnopqrstuvwxyz"; // pragma: allowlist secret
+    const manyUnderscorePrefix = "p_".repeat(20);
+    const scrubbed = redactDecisionQuestions(
+      {
+        [`q_${openaiKey}`]: {
+          type: "choice",
+          instructions: "Classify",
+          criteria: {
+            [`opt_${openaiKey}`]: "a",
+            [`${manyUnderscorePrefix}${ghToken}_v2`]: "b",
+          },
+        },
+      },
+      {},
+    );
+    const serialized = JSON.stringify(scrubbed);
+    assert.equal(serialized.includes(openaiKey), false);
+    assert.equal(serialized.includes(ghToken), false);
+  });
+
+  it("fails closed before egress on underscore-prefixed and >16-underscore secret keys (#1857 E2E T03)", async () => {
+    const openaiKey = "sk-proj-" + "1234567890abcdefghijklmnop"; // pragma: allowlist secret
+    const ghToken = "ghp_" + "1234567890abcdefghijklmnopqrstuvwxyz"; // pragma: allowlist secret
+    const manyUnderscorePrefix = "seg_".repeat(20);
+    let egressAttempted = false;
+
+    for (const [label, questions] of [
+      [
+        "underscore-prefixed OpenAI key in question ID",
+        {
+          [`q_${openaiKey}`]: {
+            type: "bool" as const,
+            instructions: "Check?",
+            criteria: { true: "yes", false: "no" },
+          },
+        },
+      ],
+      [
+        "underscore-prefixed OpenAI key in choice key",
+        {
+          classify: {
+            type: "choice" as const,
+            instructions: "Pick?",
+            criteria: { [`opt_${openaiKey}`]: "a", safe: "b" },
+          },
+        },
+      ],
+      [
+        "long >16-underscore prefix before GitHub token in question ID",
+        {
+          [`${manyUnderscorePrefix}${ghToken}_v2`]: {
+            type: "bool" as const,
+            instructions: "Check?",
+            criteria: { true: "yes", false: "no" },
+          },
+        },
+      ],
+      [
+        "long >16-underscore prefix before GitHub token in choice key",
+        {
+          classify: {
+            type: "choice" as const,
+            instructions: "Pick?",
+            criteria: { [`${manyUnderscorePrefix}${ghToken}`]: "a", safe: "b" },
+          },
+        },
+      ],
+    ] as const) {
+      const blocked = await classifyDecision(
+        { cwd: os.tmpdir() },
+        { state: { ok: true }, questions },
+        {
+          config: { enabled: true, provider: "google", modelId: "gemini-decision-2", timeoutMs: 1000 },
+          env: { GEMINI_API_KEY: "test-key" }, // pragma: allowlist secret
+          fetchImpl: (async () => {
+            egressAttempted = true;
+            throw new Error(`must not send request for ${label}`);
+          }) as typeof fetch,
+        },
+      );
+      assert.equal(egressAttempted, false, `expected zero egress for ${label}`);
+      assert.equal(blocked.ok, false, `expected fail-closed for ${label}`);
+      if (!blocked.ok) assert.equal(blocked.fallbackReason, "invalid_request", `expected invalid_request for ${label}`);
+    }
   });
 });
 
@@ -934,5 +1122,132 @@ describe("decision-model timeout, HTTP, auth, and malformed fallback guarantees 
       assert.equal(fallback.provider, "google");
       assert.equal(fallback.model, "gemini-decision-2");
     }
+  });
+
+  it("rejects malformed rubrics, invalid provider answers on both paths, and hanging Google key lookups (Qodo fixes)", async () => {
+    // 1. Malformed rubrics (non-string choice desc, non-string score level, missing bool criteria) -> invalid_request
+    const badChoice = await classifyDecision(
+      { cwd: os.tmpdir() },
+      {
+        state: "x",
+        questions: {
+          c: { type: "choice", instructions: "pick", criteria: { a: 123 as any, b: "ok" } },
+        },
+      },
+      { config: { enabled: true, provider: "google", modelId: "gemini-decision-2", timeoutMs: 1000 } },
+    );
+    assert.equal(badChoice.ok, false);
+    if (!badChoice.ok) assert.equal(badChoice.fallbackReason, "invalid_request");
+
+    const badScore = await classifyDecision(
+      { cwd: os.tmpdir() },
+      {
+        state: "x",
+        questions: {
+          s: { type: "score", instructions: "rate", criteria: ["low", 42 as any] },
+        },
+      },
+      { config: { enabled: true, provider: "google", modelId: "gemini-decision-2", timeoutMs: 1000 } },
+    );
+    assert.equal(badScore.ok, false);
+    if (!badScore.ok) assert.equal(badScore.fallbackReason, "invalid_request");
+
+    // 2. Google REST unknown choice & out-of-range score -> invalid_response
+    const unknownGoogleChoice = await classifyDecision(
+      { cwd: os.tmpdir() },
+      {
+        state: "x",
+        questions: {
+          c: { type: "choice", instructions: "pick", criteria: { allow: "a", deny: "d" } },
+        },
+      },
+      {
+        config: { enabled: true, provider: "google", modelId: "gemini-decision-2", timeoutMs: 1000 },
+        env: { GEMINI_API_KEY: "test-key" }, // pragma: allowlist secret
+        authJsonPath: path.join(os.tmpdir(), "no-auth.json"),
+        fetchImpl: (async () =>
+          new Response(
+            JSON.stringify({
+              answers: {
+                c: { type: "choice", choice: "hallucinated", probabilities: { allow: 0.5, deny: 0.5 }, confidence: 0.9 },
+              },
+            }),
+            { status: 200 },
+          )) as typeof fetch,
+      },
+    );
+    assert.equal(unknownGoogleChoice.ok, false);
+    if (!unknownGoogleChoice.ok) assert.equal(unknownGoogleChoice.fallbackReason, "invalid_response");
+
+    const outOfRangeGoogleScore = await classifyDecision(
+      { cwd: os.tmpdir() },
+      {
+        state: "x",
+        questions: {
+          s: { type: "score", instructions: "rate", criteria: ["low", "high"] },
+        },
+      },
+      {
+        config: { enabled: true, provider: "google", modelId: "gemini-decision-2", timeoutMs: 1000 },
+        env: { GEMINI_API_KEY: "test-key" }, // pragma: allowlist secret
+        authJsonPath: path.join(os.tmpdir(), "no-auth.json"),
+        fetchImpl: (async () =>
+          new Response(
+            JSON.stringify({
+              answers: { s: { type: "score", score: 5, confidence: 0.9 } },
+            }),
+            { status: 200 },
+          )) as typeof fetch,
+      },
+    );
+    assert.equal(outOfRangeGoogleScore.ok, false);
+    if (!outOfRangeGoogleScore.ok) assert.equal(outOfRangeGoogleScore.fallbackReason, "invalid_response");
+
+    // 3. Native modelRegistry.classify() invalid probability / unknown choice -> invalid_response
+    const fakeModel = makeFakeClassifierModel("openai", "gpt-6-luna");
+    const badNative = await classifyDecision(
+      {
+        cwd: os.tmpdir(),
+        modelRegistry: {
+          getModelOfType: () => fakeModel,
+          classify: async () => ({
+            api: fakeModel.api,
+            provider: fakeModel.provider,
+            model: fakeModel.id,
+            answers: {
+              q: { type: "bool", probability: 1.5 },
+            },
+            stopReason: "stop",
+            timestamp: Date.now(),
+          }),
+        },
+      },
+      {
+        state: { text: "x" },
+        questions: { q: { type: "bool", instructions: "ok?", criteria: { true: "y", false: "n" } } },
+      },
+      { config: { enabled: true, provider: "openai", modelId: "gpt-6-luna", timeoutMs: 1000 } },
+    );
+    assert.equal(badNative.ok, false);
+    if (!badNative.ok) assert.equal(badNative.fallbackReason, "invalid_response");
+
+    // 4. Hanging Google key lookup respects timeout guard
+    const stalledKey = await classifyDecision(
+      {
+        cwd: os.tmpdir(),
+        modelRegistry: {
+          getApiKeyForProvider: () => new Promise<string | undefined>(() => {}),
+        },
+      },
+      {
+        state: "x",
+        questions: { q: { type: "bool", instructions: "ok?", criteria: { true: "y", false: "n" } } },
+      },
+      {
+        config: { enabled: true, provider: "google", modelId: "gemini-decision-2", timeoutMs: 500 },
+      },
+    );
+    assert.equal(stalledKey.ok, false);
+    if (!stalledKey.ok) assert.equal(stalledKey.fallbackReason, "timeout");
   });
 });

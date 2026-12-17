@@ -135,6 +135,48 @@ export function shouldDeliverSupervisedPeerBroadcast(opts: {
 }
 
 /**
+ * Decide how a session-aware broadcast payload should be delivered to a browser socket:
+ * - `"full"`: send event unmodified
+ * - `"sanitized_session"`: send with `sanitizeSessionForRemoteViewer(ev.session, remoteAddress)`
+ * - `"drop"`: do not send (session-scoped payload such as `async_agent_*` for a protected or missing session)
+ */
+export function classifyBrowserBroadcastAccess(opts: {
+  event: unknown;
+  remoteAddress: string | undefined | null;
+  resolveSession: (sessionId: string) => Pick<SessionInfo, "supervisedPeer" | "localhostOnly"> | undefined;
+}): "full" | "sanitized_session" | "drop" {
+  const { event, remoteAddress, resolveSession } = opts;
+  if (!event || typeof event !== "object") return "full";
+  const ev = event as Record<string, unknown>;
+
+  if (ev.session && typeof ev.session === "object") {
+    const sess = ev.session as Pick<SessionInfo, "supervisedPeer" | "localhostOnly">;
+    if (sess.supervisedPeer === true || sess.localhostOnly === true) {
+      return shouldDeliverSupervisedPeerBroadcast({ session: sess, remoteAddress })
+        ? "full"
+        : "sanitized_session";
+    }
+    return "full";
+  }
+
+  if (ev.type !== "session_removed" && typeof ev.sessionId === "string" && ev.sessionId.trim()) {
+    const sess = resolveSession(ev.sessionId);
+    if (!sess) {
+      return shouldDeliverSupervisedPeerBroadcast({ session: { localhostOnly: true }, remoteAddress })
+        ? "full"
+        : "drop";
+    }
+    if (sess.supervisedPeer === true || sess.localhostOnly === true) {
+      return shouldDeliverSupervisedPeerBroadcast({ session: sess, remoteAddress })
+        ? "full"
+        : "drop";
+    }
+  }
+
+  return "full";
+}
+
+/**
  * Redact private spend/usage telemetry (`sessionCostUsd`, `sessionUsageTotals`)
  * from supervised or localhost-only sessions when serialized for non-loopback
  * viewers who are not authorized to watch those sessions (#1769).
@@ -174,6 +216,7 @@ export function buildSessionUpdatedBroadcast(
     afkActivatedAt?: unknown;
     sessionCostUsd?: unknown;
     sessionUsageTotals?: unknown;
+    decisionModelStats?: unknown;
   },
 ): { type: "session_updated"; session: Record<string, unknown> } {
   const wire: Record<string, unknown> = { ...session };
@@ -187,6 +230,7 @@ export function buildSessionUpdatedBroadcast(
   if (parsed?.afkActive === false || parsed?.afkActivatedAt === null) wire.afkActivatedAt = null;
   if (parsed?.sessionCostUsd === null) wire.sessionCostUsd = null;
   if (parsed?.sessionUsageTotals === null) wire.sessionUsageTotals = null;
+  if (parsed?.decisionModelStats === null) wire.decisionModelStats = null;
   return { type: "session_updated", session: wire };
 }
 
@@ -1206,10 +1250,12 @@ export function createAsyncAgentRegistry(
         return false;
       }
       agents.delete(id);
+      const error = typeof parsed.error === "string" && parsed.error.trim() ? parsed.error.trim() : undefined;
       const completeEvent = {
         type: "async_agent_complete",
         id,
         success: parsed.success,
+        ...(error ? { error } : {}),
         sessionId: info.sessionId,
       };
       const target = info.sessionId ? piClients.get(info.sessionId) : undefined;

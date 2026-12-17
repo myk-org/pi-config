@@ -9,7 +9,7 @@
 import { formatDecisionModelAttribution } from "../shared/decision-model.js";
 import { createLogger } from "../shared/logger.js";
 import { createHash } from "node:crypto";
-import { lstatSync, readdirSync, readFileSync, realpathSync, mkdirSync } from "node:fs";
+import { lstatSync, readdirSync, readFileSync, realpathSync, mkdirSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { execFileSync, spawnSync } from "node:child_process";
 import * as path from "node:path";
@@ -12822,8 +12822,20 @@ export async function evaluateBashStageA(input: BashPolicyInput): Promise<BashSt
     const hmacKeyRe = /(?:\.|\b)approval[-_]?hmac[-_]?key\b/i;
     const dynamicPiAgentAccessRe =
       /(?:~|\$HOME|\$\{HOME\}|\/[^\s"'`;|&)]*)\/\.pi\/agent\/[^\s"'`;|&)]*["']?(?:\$|[*?{`])/i;
-    const inlineRuntimeDynamicPiAgentRe =
-      /(?:\.pi\/agent\/?["'`]\s*\)?\s*(?:[+./,%]|\.\s*format\b)|["'`]\.pi["'`]\s*,\s*["'`]agent["'`]|(?:readdir|listdir|scandir|glob|iglob|walk|iterdir)\w*\s*\([^)]*\.pi\/agent)/i;
+    const dynamicPiAgentAccessGlobalRe = new RegExp(dynamicPiAgentAccessRe.source, "gi");
+    const SAFE_PI_AGENT_SUBDIR_PATTERN = "(?:sessions|logs|skills|prompts|themes)";
+    const SAFE_PI_AGENT_PREFIX_PATTERN = "(?:~|\\$HOME|\\$\\{HOME\\}|\\/[A-Za-z0-9_.@/-]*)";
+    const SAFE_PI_AGENT_SEG_PATTERN = "[A-Za-z0-9_@:*?+-][A-Za-z0-9_.@:*?+-]*";
+    const SAFE_PI_AGENT_GLOB_PATH_RE = new RegExp(
+      `^${SAFE_PI_AGENT_PREFIX_PATTERN}\\/\\.pi\\/agent\\/${SAFE_PI_AGENT_SUBDIR_PATTERN}(?:\\/${SAFE_PI_AGENT_SEG_PATTERN})+\\/?$`,
+    );
+    const SAFE_PI_AGENT_DIR_OR_GLOB_PATH_RE = new RegExp(
+      `^(?:${SAFE_PI_AGENT_PREFIX_PATTERN}\\/|\\.?\\/?)\\.pi\\/agent\\/${SAFE_PI_AGENT_SUBDIR_PATTERN}(?:\\/(?:${SAFE_PI_AGENT_SEG_PATTERN}(?:\\/${SAFE_PI_AGENT_SEG_PATTERN})*\\/?)?)?$`,
+    );
+    const inlineRuntimeStaticPiAgentRe =
+      /(?:\.pi\/agent\/?["'`]\s*\)?\s*(?:[+./,%]|\.\s*format\b)|["'`]\.pi["'`]\s*,\s*["'`]agent["'`])/i;
+    const inlineRuntimeDirCallRe =
+      /(?:^|[^A-Za-z0-9_])([A-Za-z0-9_]*(?:readdir|listdir|scandir|glob|iglob|walk|iterdir)[A-Za-z0-9_]*)\s*\(/gi;
     const settingsPathRe =
       /(?:^|[\s"'`=:(/<>|;&,])(?:~\/|\/[^\s"'`;|&)]*\/|\.?\/)?\.pi\/(?:pi-config-settings[^\s"'`;|&)]*|pi-config-[^\s"'`;|&)]*[*?[{][^\s"'`;|&)]*|\*[^\s"'`;|&)]*settings[^\s"'`;|&)]*)/i;
     const stateDbUncondRe =
@@ -13341,13 +13353,629 @@ export async function evaluateBashStageA(input: BashPolicyInput): Promise<BashSt
     const NESTED_SCRIPT_IGNORES_ARGS_RE =
       /^[ \t]*(?:(?:echo|printf)(?:[ \t]+(?:-[A-Za-z]+|[A-Za-z0-9_.,:%+=/@-]+|'(?:[^'\r\n]*)'|"(?:[^"$`\\\r\n]*)"))*|true|false|:)[ \t]*$/;
 
+    const globSegToRegExp = (seg: string): RegExp => {
+      const escaped = seg.replace(/[.+^${}()|[\]\\]/g, "\\$&").replace(/\*/g, "[^/]*").replace(/\?/g, "[^/]");
+      return new RegExp(`^${escaped}$`);
+    };
+
+    const isSafePiAgentSubdirOnDisk = (rawPath: string, allowBareSubdir: boolean): boolean => {
+      const m =
+        /^(~|\$HOME|\$\{HOME\}|\/[A-Za-z0-9_.@/-]*|\.?)\/?\.pi\/agent\/(sessions|logs|skills|prompts|themes)(?:\/(.*))?$/.exec(
+          rawPath,
+        );
+      if (!m) return false;
+      const rawPrefix = m[1]!;
+      const subdir = m[2]!;
+      const rest = (m[3] ?? "").replace(/\/+$/, "");
+      const segments = rest ? rest.split("/").filter(Boolean) : [];
+
+      const baseDir =
+        rawPrefix === "~" || rawPrefix === "$HOME" || rawPrefix === "${HOME}"
+          ? homedir()
+          : rawPrefix === "" || rawPrefix === "."
+            ? input.cwd
+            : rawPrefix;
+
+      const subdirPath = resolve(baseDir, ".pi", "agent", subdir);
+      let subdirStat;
+      try {
+        subdirStat = lstatSync(subdirPath);
+      } catch (err: unknown) {
+        const code = (err as NodeJS.ErrnoException)?.code;
+        if (code === "ENOENT" || code === "ENOTDIR") return true;
+        return false;
+      }
+      if (subdirStat.isSymbolicLink() || !subdirStat.isDirectory()) return false;
+
+      let realSubdir: string;
+      try {
+        realSubdir = realpathSync(subdirPath);
+      } catch {
+        return false;
+      }
+      const realSubdirPrefix = `${realSubdir}/`;
+      const isEntrySafeTarget = (entryPath: string): boolean => {
+        let st;
+        try {
+          st = lstatSync(entryPath);
+        } catch (err: unknown) {
+          const code = (err as NodeJS.ErrnoException)?.code;
+          if (code === "ENOENT" || code === "ENOTDIR") return true;
+          return false;
+        }
+        if (!st.isSymbolicLink()) return true;
+        let realTarget: string;
+        try {
+          realTarget = realpathSync(entryPath);
+        } catch {
+          return false;
+        }
+        if (/(?:^|\/)\.approval-hmac-key$/i.test(realTarget)) return false;
+        return realTarget === realSubdir || realTarget.startsWith(realSubdirPrefix);
+      };
+
+      const isTraversableDir = (entryPath: string): boolean | null => {
+        try {
+          return statSync(entryPath).isDirectory();
+        } catch (err: unknown) {
+          const code = (err as NodeJS.ErrnoException)?.code;
+          if (code === "ENOENT" || code === "ENOTDIR") return false;
+          return null;
+        }
+      };
+
+      let frontier: string[] = [subdirPath];
+      const MAX_VISITED = 5000;
+      let visited = 0;
+
+      for (const seg of segments) {
+        const nextFrontier: string[] = [];
+        const isGlob = seg.includes("*") || seg.includes("?");
+        const segRe = isGlob ? globSegToRegExp(seg) : null;
+
+        for (const dir of frontier) {
+          if (!isGlob) {
+            const candidate = join(dir, seg);
+            if (!isEntrySafeTarget(candidate)) return false;
+            const isDir = isTraversableDir(candidate);
+            if (isDir === null) return false;
+            if (isDir) nextFrontier.push(candidate);
+          } else {
+            let entries: string[];
+            try {
+              entries = readdirSync(dir);
+            } catch (err: unknown) {
+              const code = (err as NodeJS.ErrnoException)?.code;
+              if (code === "ENOENT" || code === "ENOTDIR") continue;
+              return false;
+            }
+            for (const name of entries) {
+              if (!segRe!.test(name)) continue;
+              if (++visited > MAX_VISITED) return false;
+              const candidate = join(dir, name);
+              if (!isEntrySafeTarget(candidate)) return false;
+              const isDir = isTraversableDir(candidate);
+              if (isDir === null) return false;
+              if (isDir) nextFrontier.push(candidate);
+            }
+          }
+        }
+        frontier = nextFrontier;
+      }
+
+      if (allowBareSubdir) {
+        for (const dir of frontier) {
+          let entries: string[];
+          try {
+            entries = readdirSync(dir);
+          } catch (err: unknown) {
+            const code = (err as NodeJS.ErrnoException)?.code;
+            if (code === "ENOENT" || code === "ENOTDIR") continue;
+            return false;
+          }
+          for (const name of entries) {
+            if (++visited > MAX_VISITED) return false;
+            if (!isEntrySafeTarget(join(dir, name))) return false;
+          }
+        }
+      }
+
+      return true;
+    };
+
+    const isSafePiAgentPath = (rawPath: string, allowBareSubdir: boolean): boolean => {
+      if (!rawPath || rawPath.includes("..") || rawPath.includes("**") || hmacKeyRe.test(rawPath)) {
+        return false;
+      }
+      if (!(allowBareSubdir ? SAFE_PI_AGENT_DIR_OR_GLOB_PATH_RE : SAFE_PI_AGENT_GLOB_PATH_RE).test(rawPath)) {
+        return false;
+      }
+      return isSafePiAgentSubdirOnDisk(rawPath, allowBareSubdir);
+    };
+
+    const normalizeSafeShellPathToken = (rawToken: string): string | null => {
+      if (!rawToken || rawToken.includes("`") || rawToken.includes("\\")) return null;
+      let tok = rawToken;
+      if (
+        (tok.startsWith('"') && tok.endsWith('"') && tok.length >= 2) ||
+        (tok.startsWith("'") && tok.endsWith("'") && tok.length >= 2)
+      ) {
+        tok = tok.slice(1, -1);
+      } else if (tok.endsWith('"') && !tok.slice(0, -1).includes('"') && !tok.includes("'")) {
+        tok = tok.slice(0, -1);
+      }
+      let dbl = 0;
+      let sgl = 0;
+      for (const ch of tok) {
+        if (ch === '"') dbl++;
+        else if (ch === "'") sgl++;
+      }
+      if (dbl % 2 !== 0 || sgl % 2 !== 0) return null;
+      return tok.replace(/["']/g, "");
+    };
+
+    /**
+     * Check every dynamic `.pi/agent/` token in `text`. Returns true (block) if ANY match
+     * is outside the strict literal safe subdirectories (`sessions/`, `logs/`, `skills/`,
+     * `prompts/`, `themes/`) or contains `..`, `**`, leading-dot segments, variables,
+     * backticks, or character-class/brace globs.
+     */
+    const hasDynamicPiAgentAccess = (text: string): boolean => {
+      if (!dynamicPiAgentAccessRe.test(text)) return false;
+      dynamicPiAgentAccessGlobalRe.lastIndex = 0;
+      let m: RegExpExecArray | null;
+      while ((m = dynamicPiAgentAccessGlobalRe.exec(text)) !== null) {
+        let start = m.index;
+        while (start > 0 && !/[\s;|&()<>,=]/.test(text[start - 1]!)) start--;
+        let end = m.index + m[0].length;
+        while (end < text.length && !/[\s;|&()<>,]/.test(text[end]!)) end++;
+        const normalized = normalizeSafeShellPathToken(text.slice(start, end));
+        if (!normalized || !isSafePiAgentPath(normalized, false)) {
+          return true;
+        }
+        if (end > dynamicPiAgentAccessGlobalRe.lastIndex) {
+          dynamicPiAgentAccessGlobalRe.lastIndex = end;
+        }
+      }
+      return false;
+    };
+
+    const splitTopLevelCallArgs = (argBody: string): string[] | null => {
+      const args: string[] = [];
+      let cur = "";
+      let quote: "'" | '"' | null = null;
+      let depth = 0;
+      for (let i = 0; i < argBody.length; i++) {
+        const ch = argBody[i]!;
+        if (quote !== null) {
+          cur += ch;
+          if (ch === "\\" && i + 1 < argBody.length) {
+            cur += argBody[++i]!;
+            continue;
+          }
+          if (ch === quote) quote = null;
+          continue;
+        }
+        if (ch === "'" || ch === '"') {
+          quote = ch;
+          cur += ch;
+          continue;
+        }
+        if (ch === "`") return null;
+        if (ch === "(" || ch === "[" || ch === "{") {
+          depth++;
+          cur += ch;
+          continue;
+        }
+        if (ch === ")" || ch === "]" || ch === "}") {
+          if (depth === 0) return null;
+          depth--;
+          cur += ch;
+          continue;
+        }
+        if (ch === "," && depth === 0) {
+          args.push(cur.trim());
+          cur = "";
+          continue;
+        }
+        cur += ch;
+      }
+      if (quote !== null || depth !== 0) return null;
+      if (cur.trim().length > 0) args.push(cur.trim());
+      return args;
+    };
+
+    const isSafeInlineRuntimeDirCallArg = (argBody: string): boolean => {
+      if (
+        !argBody ||
+        argBody.includes("..") ||
+        argBody.includes("**") ||
+        hmacKeyRe.test(argBody) ||
+        /\b(?:recursive|followlinks)\b/i.test(argBody)
+      ) {
+        return false;
+      }
+      const args = splitTopLevelCallArgs(argBody);
+      if (!args || args.length === 0) return false;
+      for (const extra of args.slice(1)) {
+        if (/\.pi\b/i.test(extra)) return false;
+      }
+      const first = args[0]!;
+      const litMatch = /^(['"])([^'"\\`]+)\1$/.exec(first);
+      if (litMatch) return isSafePiAgentPath(litMatch[2]!, true);
+
+      const expandMatch = /^(?:os\.path\.)?expanduser\(\s*(['"])([^'"\\`]+)\1\s*\)$/.exec(first);
+      if (expandMatch) return isSafePiAgentPath(expandMatch[2]!, true);
+
+      const pathObjMatch =
+        /^(?:pathlib\.)?Path\(\s*(['"])([^'"\\`]+)\1\s*\)(?:\.expanduser\(\s*\))?$/.exec(first) ??
+        /^str\(\s*(?:pathlib\.)?Path\(\s*(['"])([^'"\\`]+)\1\s*\)(?:\.expanduser\(\s*\))?\s*\)$/.exec(first);
+      if (pathObjMatch) return isSafePiAgentPath(pathObjMatch[2]!, true);
+
+      const joinMatch =
+        /^(?:os\.)?path\.join\(\s*(?:os\.homedir\(\s*\)|homedir\(\s*\)|(?:os\.path\.)?expanduser\(\s*['"]~['"]\s*\)|process\.env\.HOME)\s*,\s*(.+)\)$/.exec(
+          first,
+        );
+      if (joinMatch) {
+        const joinArgs = splitTopLevelCallArgs(joinMatch[1]!);
+        if (!joinArgs || joinArgs.length === 0) return false;
+        const parts: string[] = [];
+        for (const ja of joinArgs) {
+          const jm = /^(['"])([^'"\\`]+)\1$/.exec(ja);
+          if (!jm) return false;
+          parts.push(jm[2]!);
+        }
+        const firstPart = parts[0]!;
+        if (!/^\/?\.pi\/agent\//.test(firstPart)) return false;
+        const combined = `~${firstPart.startsWith("/") ? firstPart : `/${firstPart}`}${parts.slice(1).map((p) => `/${p.replace(/^\/+/, "")}`).join("")}`;
+        return isSafePiAgentPath(combined, true);
+      }
+
+      const concatMatch =
+        /^(?:os\.homedir\(\s*\)|homedir\(\s*\)|process\.env\.HOME)\s*\+\s*(['"])(\/\.pi\/agent\/[^'"\\`]+)\1$/.exec(
+          first,
+        );
+      if (concatMatch) return isSafePiAgentPath(`~${concatMatch[2]!}`, true);
+
+      return false;
+    };
+
+    const hasInlineRuntimeDynamicPiAgentInSource = (src: string): boolean => {
+      if (inlineRuntimeStaticPiAgentRe.test(src)) return true;
+      inlineRuntimeDirCallRe.lastIndex = 0;
+      let m: RegExpExecArray | null;
+      while ((m = inlineRuntimeDirCallRe.exec(src)) !== null) {
+        const openParenIdx = m.index + m[0].length - 1;
+        const closeParenIdx = scanBalancedParen(src, openParenIdx, { singleQuoteEscapes: true });
+        if (closeParenIdx === null) {
+          if (/\.pi\/agent/i.test(src.slice(openParenIdx))) return true;
+          continue;
+        }
+        const argBody = src.slice(openParenIdx + 1, closeParenIdx);
+        if (!/\.pi\/agent/i.test(argBody)) continue;
+        const fnLower = m[1]!.toLowerCase();
+        if (fnLower.includes("walk") || fnLower.includes("rglob")) return true;
+        if (!isSafeInlineRuntimeDirCallArg(argBody)) return true;
+      }
+      return false;
+    };
+
+    const hasInlineRuntimeDynamicPiAgentAccess = (code: string): boolean =>
+      hasInlineRuntimeDynamicPiAgentInSource(code) ||
+      hasInlineRuntimeDynamicPiAgentInSource(collapseFragments(code));
+
     const hasActiveDynamicPiAgentAccess = (text: string): boolean => {
       const active = stripStandaloneSingleQuotes(text);
-      return dynamicPiAgentAccessRe.test(active) || dynamicPiAgentAccessRe.test(collapseFragments(active));
+      return hasDynamicPiAgentAccess(active) || hasDynamicPiAgentAccess(collapseFragments(active));
     };
 
     const hasRawDynamicPiAgentAccess = (text: string): boolean =>
-      dynamicPiAgentAccessRe.test(text) || dynamicPiAgentAccessRe.test(collapseFragments(text));
+      hasDynamicPiAgentAccess(text) || hasDynamicPiAgentAccess(collapseFragments(text));
+
+    const hasSafeProseShellSyntax = (rawSegText: string): boolean => {
+      let quote: "'" | '"' | null = null;
+      for (let i = 0; i < rawSegText.length; i++) {
+        const ch = rawSegText[i]!;
+        if (quote === "'") {
+          if (ch === "'") quote = null;
+          continue;
+        }
+        if (quote === '"') {
+          if (ch === "\\") {
+            if (i + 1 >= rawSegText.length) return false;
+            i++;
+            continue;
+          }
+          if (ch === "$" || ch === "`") return false;
+          if (ch === '"') quote = null;
+          continue;
+        }
+        if (ch === "\\") {
+          if (i + 1 >= rawSegText.length) return false;
+          i++;
+          continue;
+        }
+        if (ch === "'" || ch === '"') {
+          quote = ch;
+          continue;
+        }
+        // Outside quotes, disallow expansions, substitutions, redirects, subshells, and globs.
+        if (/[$`<>()*?[{]/.test(ch)) return false;
+      }
+      return quote === null;
+    };
+
+    const GH_SAFE_PROSE_ACTIONS: Record<string, Set<string>> = {
+      issue: new Set(["create", "edit", "comment", "close", "reopen", "list", "view"]),
+      pr: new Set(["create", "edit", "comment", "review", "close", "reopen", "list", "view", "ready", "merge"]),
+      search: new Set(["issues", "prs", "commits", "code", "repos"]),
+    };
+    const GH_PROSE_VALUE_FLAGS = new Set(["-t", "--title", "-b", "--body", "-S", "--search", "--subject"]);
+    const GIT_SAFE_PROSE_SUBCOMMANDS = new Set(["commit", "tag", "notes"]);
+    const RG_SAFE_VALUE_FLAGS = new Set([
+      "-g", "--glob", "--iglob", "-t", "--type", "-T", "--type-not",
+      "-A", "--after-context", "-B", "--before-context", "-C", "--context",
+      "-m", "--max-count", "-d", "--max-depth", "--color", "--colors",
+      "--encoding", "-E", "--engine", "-j", "--threads", "--sort", "--sortr",
+      "-M", "--max-columns", "-r", "--replace",
+    ]);
+
+    const hmacKeyPathRe = /\.pi(?:\/agent)?\/[^\s"'`;|&)]*approval[-_]?hmac[-_]?key\b/i;
+
+    const isPathTouchingPiAgentOrKey = (candidatePath: string, homeDir: string): boolean => {
+      const resolved = resolve(candidatePath);
+      const real = realpathNearestExisting(resolved);
+      const resolvedHome = resolve(homeDir);
+      const realHome = realpathNearestExisting(resolvedHome);
+      if (!real || !realHome) return true;
+      const realPiAgent = realpathNearestExisting(resolve(homeDir, ".pi", "agent"));
+      const piAgentCandidates = [
+        resolve(homeDir, ".pi", "agent"),
+        resolve(realHome, ".pi", "agent"),
+        ...(realPiAgent ? [realPiAgent] : []),
+      ];
+      for (const p of [resolved, real]) {
+        if (/(?:^|\/)\.pi\/agent(?:\/|$)/i.test(p) || /(?:^|\/)\.approval-hmac-key$/i.test(p)) {
+          return true;
+        }
+        const pPrefix = p === "/" ? "/" : `${p}/`;
+        for (const piAgentDir of piAgentCandidates) {
+          if (p === piAgentDir || p.startsWith(`${piAgentDir}/`) || piAgentDir.startsWith(pPrefix)) {
+            return true;
+          }
+        }
+      }
+      return false;
+    };
+
+    const isCwdSafeForRg = (cwdPath: string, homeDir: string): boolean => !isPathTouchingPiAgentOrKey(cwdPath, homeDir);
+
+    const isRgOperandSafe = (tok: string, resolvedCwd: string, realCwd: string, homeDir: string): boolean => {
+      if (
+        !tok ||
+        hmacKeyRe.test(tok) ||
+        tok.startsWith("/") ||
+        tok.startsWith("~") ||
+        tok.includes("..") ||
+        /(?:^|\/)\.pi(?:\/|$)/i.test(tok)
+      ) {
+        return false;
+      }
+      const candidate = resolve(resolvedCwd, tok);
+      const cwdPrefix = resolvedCwd === "/" ? "/" : `${resolvedCwd}/`;
+      if (candidate !== resolvedCwd && !candidate.startsWith(cwdPrefix)) return false;
+
+      // Reject any symlinked operand or parent directory: ripgrep follows explicit file symlinks even without -L.
+      const rel = candidate === resolvedCwd ? "" : candidate.slice(cwdPrefix.length);
+      if (rel) {
+        let cur = resolvedCwd;
+        for (const part of rel.split("/")) {
+          if (!part) continue;
+          cur = join(cur, part);
+          try {
+            if (lstatSync(cur).isSymbolicLink()) return false;
+          } catch (err: unknown) {
+            const code = (err as NodeJS.ErrnoException)?.code;
+            if (code === "ENOENT" || code === "ENOTDIR") break;
+            return false;
+          }
+        }
+      }
+
+      const realCandidate = realpathNearestExisting(candidate);
+      if (!realCandidate) return false;
+      const realCwdPrefix = realCwd === "/" ? "/" : `${realCwd}/`;
+      if (realCandidate !== realCwd && !realCandidate.startsWith(realCwdPrefix)) return false;
+      return !isPathTouchingPiAgentOrKey(realCandidate, homeDir);
+    };
+
+    /**
+     * Strictly verify whether a segment mentioning `.approval-hmac-key` is a non-file-reading
+     * prose/search command (`gh issue|pr|search`, `git commit|tag|notes`, or repo-local `rg`)
+     * with zero literal `.pi/agent/.approval-hmac-key` paths, shell expansions, redirects,
+     * subshells, file-reading flags, or symlink escapes.
+     */
+    const isSafeHmacProseSegment = (
+      rawSegText: string,
+      tokens: string[],
+      effectiveCmdIdx: number,
+      cmdWord: string,
+    ): boolean => {
+      if (effectiveCmdIdx >= tokens.length) return false;
+      if (hmacKeyPathRe.test(rawSegText) || hmacKeyPathRe.test(collapseFragments(rawSegText))) return false;
+      if (!hasSafeProseShellSyntax(rawSegText)) return false;
+      for (let i = 0; i < effectiveCmdIdx; i++) {
+        if (hmacKeyRe.test(tokens[i]!)) return false;
+      }
+
+      if (cmdWord === "gh") {
+        const sub = (tokens[effectiveCmdIdx + 1] ?? "").toLowerCase();
+        const action = (tokens[effectiveCmdIdx + 2] ?? "").toLowerCase();
+        if (!GH_SAFE_PROSE_ACTIONS[sub]?.has(action)) return false;
+        const commentTakesValue = action === "close" || action === "reopen";
+        let afterDoubleDash = false;
+        for (let i = effectiveCmdIdx + 3; i < tokens.length; i++) {
+          const tok = tokens[i]!;
+          if (!afterDoubleDash && tok === "--") {
+            afterDoubleDash = true;
+            continue;
+          }
+          if (!afterDoubleDash && tok.startsWith("-")) {
+            if (tok.startsWith("--")) {
+              if (/^--(?:body-file|file|input|template|[a-z0-9-]*file[a-z0-9-]*)(?:=|$)/i.test(tok)) return false;
+              if (/^--(?:title|body|comment|search|subject)=/.test(tok)) continue;
+              if (GH_PROSE_VALUE_FLAGS.has(tok) || (commentTakesValue && tok === "--comment")) {
+                i++;
+                continue;
+              }
+              if (hmacKeyRe.test(tok)) return false;
+              continue;
+            }
+            if (GH_PROSE_VALUE_FLAGS.has(tok) || (commentTakesValue && tok === "-c")) {
+              i++;
+              continue;
+            }
+            if (/^-[tbS]/.test(tok)) continue;
+            if (/^-[a-zA-Z]*[FfT]/.test(tok)) return false;
+            if (hmacKeyRe.test(tok)) return false;
+            continue;
+          }
+          if (sub !== "search" && hmacKeyRe.test(tok)) return false;
+        }
+        enfLog.debug("hmac_prose_mention_allowed", "cmd", `gh ${sub} ${action}`);
+        return true;
+      }
+
+      if (cmdWord === "git") {
+        let subIdx = -1;
+        let sub = "";
+        for (let i = effectiveCmdIdx + 1; i < tokens.length; i++) {
+          const tok = tokens[i]!;
+          if (tok === "-c" || tok.startsWith("-c") || tok === "--config-env" || tok.startsWith("--config-env=")) {
+            return false;
+          }
+          if (tok === "-C") {
+            const dirTok = tokens[++i] ?? "";
+            if (!dirTok || hmacKeyRe.test(dirTok) || /\.pi\/agent/i.test(dirTok)) return false;
+            continue;
+          }
+          if (tok.startsWith("-C")) {
+            const dirTok = tok.slice(2);
+            if (hmacKeyRe.test(dirTok) || /\.pi\/agent/i.test(dirTok)) return false;
+            continue;
+          }
+          if (tok === "--no-pager" || tok === "--no-optional-locks") continue;
+          if (tok.startsWith("-")) return false;
+          subIdx = i;
+          sub = tok.toLowerCase();
+          break;
+        }
+        if (subIdx === -1 || !GIT_SAFE_PROSE_SUBCOMMANDS.has(sub)) return false;
+        let afterDoubleDash = false;
+        for (let i = subIdx + 1; i < tokens.length; i++) {
+          const tok = tokens[i]!;
+          if (!afterDoubleDash && tok === "--") {
+            afterDoubleDash = true;
+            continue;
+          }
+          if (!afterDoubleDash && tok.startsWith("-")) {
+            if (tok === "-m" || tok === "--message") {
+              i++;
+              continue;
+            }
+            if (tok.startsWith("--message=")) continue;
+            if (tok.startsWith("--")) {
+              if (/^--(?:file|template|[a-z0-9-]*file[a-z0-9-]*)(?:=|$)/i.test(tok)) return false;
+              if (hmacKeyRe.test(tok)) return false;
+              continue;
+            }
+            const mBundle = /^-([a-zA-Z]*)m(.*)$/.exec(tok);
+            if (mBundle) {
+              if (/[Ft]/.test(mBundle[1]!)) return false;
+              if (mBundle[2]!.length === 0) i++;
+              continue;
+            }
+            if (/^-[a-zA-Z]*[Ft]/.test(tok)) return false;
+            if (hmacKeyRe.test(tok)) return false;
+            continue;
+          }
+          if (hmacKeyRe.test(tok)) return false;
+        }
+        enfLog.debug("hmac_prose_mention_allowed", "cmd", `git ${sub}`);
+        return true;
+      }
+
+      if (cmdWord === "rg") {
+        const homeDir = homedir();
+        if (!isCwdSafeForRg(input.cwd, homeDir)) return false;
+        const resolvedCwd = resolve(input.cwd);
+        const realCwd = realpathNearestExisting(resolvedCwd);
+        if (!realCwd) return false;
+        let afterDoubleDash = false;
+        let hasExplicitPattern = false;
+        let positionalIdx = 0;
+        for (let i = effectiveCmdIdx + 1; i < tokens.length; i++) {
+          const tok = tokens[i]!;
+          if (!afterDoubleDash && tok === "--") {
+            afterDoubleDash = true;
+            continue;
+          }
+          if (!afterDoubleDash && tok.startsWith("-")) {
+            if (tok === "-e" || tok === "--regexp") {
+              hasExplicitPattern = true;
+              i++;
+              continue;
+            }
+            if (tok.startsWith("--regexp=")) {
+              hasExplicitPattern = true;
+              continue;
+            }
+            if (tok.startsWith("--")) {
+              if (
+                /^--(?:file|ignore-file|pre|pre-glob|hidden|unrestricted|no-ignore(?:-[a-z-]+)?|follow|[a-z0-9-]*file[a-z0-9-]*)(?:=|$)/i.test(
+                  tok,
+                )
+              ) {
+                return false;
+              }
+              const eqIdx = tok.indexOf("=");
+              if (eqIdx !== -1) {
+                const val = tok.slice(eqIdx + 1);
+                if (hmacKeyRe.test(val) || /\.pi\/agent/i.test(val)) return false;
+                continue;
+              }
+              if (RG_SAFE_VALUE_FLAGS.has(tok)) {
+                const val = tokens[++i] ?? "";
+                if (hmacKeyRe.test(val) || /\.pi\/agent/i.test(val)) return false;
+                continue;
+              }
+              if (hmacKeyRe.test(tok)) return false;
+              continue;
+            }
+            if (/^-[A-Za-z0-9.]*[fuL.]/.test(tok)) return false;
+            if (RG_SAFE_VALUE_FLAGS.has(tok)) {
+              const val = tokens[++i] ?? "";
+              if (hmacKeyRe.test(val) || /\.pi\/agent/i.test(val)) return false;
+              continue;
+            }
+            if (hmacKeyRe.test(tok)) return false;
+            continue;
+          }
+          if (!hasExplicitPattern && positionalIdx === 0) {
+            positionalIdx++;
+            continue;
+          }
+          positionalIdx++;
+          if (!isRgOperandSafe(tok, resolvedCwd, realCwd, homeDir)) {
+            return false;
+          }
+        }
+        enfLog.debug("hmac_prose_mention_allowed", "cmd", "rg");
+        return true;
+      }
+
+      return false;
+    };
 
     const resolveEffectiveCmd = (tokens: string[], startIdx: number): { idx: number; word: string } => {
       let i = startIdx;
@@ -13415,12 +14043,11 @@ export async function evaluateBashStageA(input: BashPolicyInput): Promise<BashSt
     ): "hmac" | "settings" | "state_db" | null => {
       const script = preprocessAnsiCQuotes(rawScript);
       const defragFull = collapseFragments(script);
-      // Literal `.approval-hmac-key` stays unconditionally blocked everywhere (even in quotes/heredocs).
-      if (hmacKeyRe.test(defragFull)) return "hmac";
       if (depth > 3) {
         // Fail closed past the recursion ceiling so deeply nested `eval`/`bash -c` cannot
-        // smuggle dynamic protected-agent access or state/settings tampering unexamined.
-        if (hasRawDynamicPiAgentAccess(script)) {
+        // smuggle `.approval-hmac-key` references, dynamic protected-agent access, or
+        // state/settings tampering unexamined.
+        if (hmacKeyRe.test(defragFull) || hasRawDynamicPiAgentAccess(script)) {
           enfLog.debug("recursion_limit_dynamic_pi_agent_blocked", "depth", depth);
           return "hmac";
         }
@@ -13437,6 +14064,10 @@ export async function evaluateBashStageA(input: BashPolicyInput): Promise<BashSt
       }
 
       const { stripped: withoutQuotedHeredocs, quotedHeredocs } = extractQuotedHeredocs(script);
+      // Quoted heredocs containing `.approval-hmac-key` stay unconditionally blocked.
+      if (quotedHeredocs.some((h) => hmacKeyRe.test(collapseFragments(h.body)))) {
+        return "hmac";
+      }
 
       const paramTransformRe = /\$\{[A-Za-z_][A-Za-z0-9_]*[#%/:,^]/;
       const isSafeReadOnlyPiToolPath = (token: string): boolean => {
@@ -13600,7 +14231,12 @@ export async function evaluateBashStageA(input: BashPolicyInput): Promise<BashSt
 
         const rawTokens = tokenize(seg.text);
         if (rawTokens.length === 0) {
-          if (segHeredocBodies.some((b) => hasRawDynamicPiAgentAccess(b))) return "hmac";
+          if (
+            hmacKeyRe.test(collapseFragments(seg.text)) ||
+            segHeredocBodies.some((b) => hasRawDynamicPiAgentAccess(b))
+          ) {
+            return "hmac";
+          }
           continue;
         }
 
@@ -13656,6 +14292,7 @@ export async function evaluateBashStageA(input: BashPolicyInput): Promise<BashSt
             continue;
           }
           vars.set(am[1]!, val);
+          if (hmacKeyRe.test(val)) return "hmac";
           if (/\.pi\b/i.test(val)) sawPiPathVar = true;
           if (isPiSettingsFragmentVal(val) || (sawPiPathVar && paramTransformRe.test(rawRhs))) {
             sawPiFragmentVar = true;
@@ -13667,11 +14304,17 @@ export async function evaluateBashStageA(input: BashPolicyInput): Promise<BashSt
         const defragSeg = collapseFragments(expandedSeg);
         const maskedSeg = maskQuotedRegions(defragSeg);
 
-        if (hmacKeyRe.test(defragSeg)) return "hmac";
-
         const expandedTokens = tokenize(expandedSeg);
         const cmdIdx = expandedTokens.length > 0 ? skipToCommandWord(expandedTokens) : 0;
         const { idx: effectiveCmdIdx, word: cmdWord } = resolveEffectiveCmd(expandedTokens, cmdIdx);
+        if (hmacKeyRe.test(defragSeg) || hmacKeyRe.test(collapseFragments(seg.text))) {
+          if (
+            segHeredocBodies.length > 0 ||
+            !isSafeHmacProseSegment(seg.text, expandedTokens, effectiveCmdIdx, cmdWord)
+          ) {
+            return "hmac";
+          }
+        }
         const isInertProse = isInertProseSegment(expandedTokens, effectiveCmdIdx, cmdWord);
         const segWritesFile =
           /(?:>>?|>\|)/.test(maskQuotedRegions(seg.text)) || cmdWord === "tee" || cmdWord === "sponge";
@@ -13799,7 +14442,7 @@ export async function evaluateBashStageA(input: BashPolicyInput): Promise<BashSt
         // Inline scripts (`python3 -c`, `node -e`, etc.) constructing `.pi/agent/` or `.pi/data/state.db`
         if (isInlineRuntime) {
           const checkInlineCode = (code: string): "hmac" | "state_db" | null => {
-            if (hasRawDynamicPiAgentAccess(code) || inlineRuntimeDynamicPiAgentRe.test(code)) {
+            if (hasRawDynamicPiAgentAccess(code) || hasInlineRuntimeDynamicPiAgentAccess(code)) {
               enfLog.debug("inline_runtime_dynamic_pi_agent_blocked", "cmd", cmdWord);
               return "hmac";
             }
@@ -13905,7 +14548,7 @@ export async function evaluateBashStageA(input: BashPolicyInput): Promise<BashSt
           // Inspect attached heredocs, piped input, and prior file writes even when `-c` / `eval`
           // extracted a nested command (e.g. `cat <<'EOF' | bash -c 'bash'` or `bash -c 'python3'`).
           for (const body of segHeredocBodies) {
-            if (hasRawDynamicPiAgentAccess(body) || inlineRuntimeDynamicPiAgentRe.test(body)) {
+            if (hasRawDynamicPiAgentAccess(body) || hasInlineRuntimeDynamicPiAgentAccess(body)) {
               enfLog.debug("heredoc_nested_shell_dynamic_pi_agent_blocked", "cmd", cmdWord);
               return "hmac";
             }
@@ -13914,7 +14557,7 @@ export async function evaluateBashStageA(input: BashPolicyInput): Promise<BashSt
           }
           if (pipedFromPrev) {
             for (const src of pipeBuffer) {
-              if (hasRawDynamicPiAgentAccess(src) || inlineRuntimeDynamicPiAgentRe.test(src)) {
+              if (hasRawDynamicPiAgentAccess(src) || hasInlineRuntimeDynamicPiAgentAccess(src)) {
                 enfLog.debug("piped_shell_dynamic_pi_agent_blocked", "cmd", cmdWord);
                 return "hmac";
               }
@@ -13924,7 +14567,7 @@ export async function evaluateBashStageA(input: BashPolicyInput): Promise<BashSt
           }
           if (priorFileWriteTexts.length > 0) {
             for (const written of priorFileWriteTexts) {
-              if (hasRawDynamicPiAgentAccess(written) || inlineRuntimeDynamicPiAgentRe.test(written)) {
+              if (hasRawDynamicPiAgentAccess(written) || hasInlineRuntimeDynamicPiAgentAccess(written)) {
                 enfLog.debug("file_fed_shell_dynamic_pi_agent_blocked", "cmd", cmdWord);
                 return "hmac";
               }
@@ -13936,7 +14579,7 @@ export async function evaluateBashStageA(input: BashPolicyInput): Promise<BashSt
             nested.length === 0 &&
             (isSourceOrDot || isXargsExec || /(?:^|[\s;|&()])(?:<<<?|<)/.test(maskedSeg)) &&
             (hasRawDynamicPiAgentAccess(expandedSeg) ||
-              (isXargsExec && inlineRuntimeDynamicPiAgentRe.test(expandedSeg)))
+              (isXargsExec && hasInlineRuntimeDynamicPiAgentAccess(expandedSeg)))
           ) {
             enfLog.debug("indirect_shell_dynamic_pi_agent_blocked", "cmd", cmdWord);
             return "hmac";

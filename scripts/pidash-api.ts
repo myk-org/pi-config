@@ -2372,6 +2372,8 @@ export function collectDecisionModel(
   cwd: string,
   opts: { remoteCaller?: boolean } = {},
 ) {
+  // Verify mtime freshness against disk so live settings edits reflect immediately without 30s TTL lag.
+  getEffectiveSettingsLayers(cwd, { verifyFresh: true });
   const enabled = Boolean(getSetting(cwd, "decision_model_enabled"));
   const rawProvider = String(getSetting(cwd, "decision_model_provider") ?? "").trim();
   const rawModelId = String(getSetting(cwd, "decision_model_id") ?? "").trim();
