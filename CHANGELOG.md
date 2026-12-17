@@ -1,5 +1,52 @@
 # Changelog
 
+## [8.8.0] - 2026-12-17
+
+- **Discord dedicated server channel-per-session mode** — Mirror PiDash's 3-level
+  project/session/subagent hierarchy as dedicated Discord channels, per-turn Work Threads, and a
+  `#ask-user` interactive prompts channel (#1812).
+- **Work Thread tool outputs & thinking blocks** — Stream redacted `tool_execution_end` outputs
+  (`.txt`/`.diff` attachments for large outputs) and condensed `thinking_delta` blocks strictly
+  inside per-turn Work Threads (#1851).
+- **Interactive Discord `/tasks`, `/worktrees`, and `/usage`** — Add `[you]` task completion
+  Modal with optional note, task create/delete, worktree list/prune/confirmed remove, and `/usage`
+  Embed summaries (#1850).
+- **Discord turn & session controls** — Add `/steer`, `/followup`, `/undo`, `/redo`, and
+  `/new-session` slash commands (#1848).
+- **Interactive Discord `/coms`, `/memory`, `/settings` & live `/mcp reconnect`** — Add
+  live-session MCP reconnect to both PiDash `McpPanel` and Discord `/mcp`, plus interactive
+  `/coms`, `/memory`, and read-only `/settings` (#1849).
+- **PiDash `InputBar` voice-note microphone** — Add browser `MediaRecorder` mic button reusing
+  shared Gemini/OpenAI/CLI STT while honoring `pidash_bind` IP settings (#1847).
+- **Pinned status-only Session Header Card, turn reactions & embeds** — Pin live session status
+  embeds (`Pin Messages` + boot re-pin), turn status reactions, `<t:UNIX:R>` timestamps, and Work
+  Thread auto-archive on turn completion (#1839).
+- **Configurable Discord `ask_user` delay** — Add `discord_ask_delay_minutes` setting (default
+  `1m`, `0` = immediate) canceling Discord pings when answered quickly in TUI (#1841).
+- **Outbound Discord file attachments & voice STT** — Upload long replies/diffs as
+  `.md`/`.diff`/`.txt` attachments, add `/file`, and transcribe Discord Mobile `.ogg` voice notes
+  via opt-in Gemini, OpenAI, or CLI STT with explicit `${VAR}` expansion (#1837).
+- **Native Discord `ask_user` Modals & slash UX** — Add `Reply with text…`/`Other…` Modals,
+  `/model` autocomplete, `/thinking` choices, `/tasks`, and `/afk` (#1838).
+- **Dedicated `#pr-ready` Discord alert channel** — Post enriched Status Page PR cards when PRs
+  become ready and edit silently in-place to merged (#1834).
+- **Clear `#ask-user` unread badge on resolution** — Delete `#ask-user` mirror messages once
+  answered, cancelled, or expired (#1835).
+- **Discord server-only mode** — Require `DISCORD_GUILD_ID` and remove legacy DM/Forum fallbacks
+  (#1833).
+- **Stop LLM self-capping on COMS peer spawns** — Enforce `coms_max_concurrent_peers` in code with
+  per-session peer-slot waitlist and auto-notify when slots open (#1836).
+- **Compact `16×8` inline PNG QR tooltips** — Render compact QR tooltips with `quietZone: 1`
+  fallback (#1825).
+- **Per-PR Status Page `stage` & `deployed` chips** — Track 3-state `in stage` and `deployed`
+  status chips with atomic `.pi/tmp/statuspage/deployed.json` (#1824).
+- **Reachable LAN daemon URLs & Status Page lifecycle/NFS fixes** — Resolve user-facing daemon
+  links to reachable LAN addresses (#1820), sync TUI status bar slot on external lifecycle changes
+  (#1821), and bypass unreachable NFS/network mounts via `/proc/mounts` (#1818).
+- **Universal always-on `codemode` & bundled asset access** — Enable `codemode` across subagents
+  and cron workers (#1811) and allow read/exec of bundled `pi-orchestrator-config` assets under
+  `outside_cwd_access` (#1809).
+
 ## [8.7.1] - 2026-12-15
 
 - **Direct release hook execution** — Run detected repo-local `.pi/prompts/pre-release.md` and
