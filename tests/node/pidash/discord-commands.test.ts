@@ -888,7 +888,7 @@ describe("autocomplete helpers (#1843)", () => {
   it("filters setting keys for /settings autocomplete", () => {
     const keyChoices = filterSettingKeyChoices("outside_cwd");
     assert.ok(keyChoices.some((c) => c.value === "outside_cwd_access"));
-    assert.ok(keyChoices.find((c) => c.value === "outside_cwd_access")?.name.includes("🔒"));
+    assert.equal(keyChoices.find((c) => c.value === "outside_cwd_access")?.name.includes("🔒"), false);
   });
 
   it("filters setting categories for /settings autocomplete", () => {
@@ -970,7 +970,7 @@ describe("response formatters (#1843)", () => {
     assert.match(formatMemoryDreamResponse({ ok: true, action: "status", message: "Auto-dreaming: enabled" }), /Dream Status/);
   });
 
-  it("labels TERMINAL_ONLY_SETTING_KEYS as terminal-only in formatSettingsResponse", () => {
+  it("renders read-only formatSettingsResponse without stale terminal-only badges", () => {
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "discord-settings-term-"));
     try {
       const piDir = path.join(tmpDir, ".pi");
@@ -981,8 +981,11 @@ describe("response formatters (#1843)", () => {
         "utf8",
       );
       const keyView = formatSettingsResponse(tmpDir, { key: "outside_cwd_access", sessionName: "demo" });
-      assert.match(keyView, /terminal-only/);
+      assert.doesNotMatch(keyView, /terminal-only|🔒/);
       assert.match(keyView, /Read-only/);
+      assert.match(keyView, /PiDash Settings/);
+      const choices = filterSettingKeyChoices("outside_cwd_access");
+      assert.ok(choices.some((c) => c.value === "outside_cwd_access" && !c.name.includes("🔒")));
     } finally {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }

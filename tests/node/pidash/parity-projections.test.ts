@@ -174,8 +174,55 @@ describe("parseTypedSetting", () => {
     assert.deepEqual(parseTypedSetting("1.5", key("number")), { value: 1.5 });
   });
 
-  it("string_list splits and trims", () => {
+  it("tool_permissions normalizes valid selectors", () => {
+    const def = key("tool_permissions", { key: "tool_permissions" });
+    assert.deepEqual(
+      parseTypedSetting('{"mcp__*": "ASK", "fetch_content": {"*": "ask", "github.com": "ALLOW"}}', def),
+      { value: { "mcp__*": "ask", fetch_content: { "*": "ask", "github.com": "allow" } } },
+    );
+  });
+
+  it("tool_permissions rejects invalid actions or shapes", () => {
+    const def = key("tool_permissions", { key: "tool_permissions" });
+    assert.ok(parseTypedSetting('["bad"]', def).error);
+    assert.ok(parseTypedSetting('{"mcp__*": "maybe"}', def).error);
+    assert.ok(parseTypedSetting('{"fetch_content": {"*": "bogus"}}', def).error);
+    assert.ok(parseTypedSetting('{" ": "allow"}', def).error);
+  });
+
+  it("string_list splits comma-separated text", () => {
     assert.deepEqual(parseTypedSetting("a, b ,,c", key("string_list")), { value: ["a", "b", "c"] });
+  });
+
+  it("string_list parses JSON string arrays", () => {
+    assert.deepEqual(
+      parseTypedSetting('["git push --force", "echo a,b"]', key("string_list")),
+      { value: ["git push --force", "echo a,b"] },
+    );
+  });
+
+  it("string_list rejects malformed JSON arrays", () => {
+    assert.ok(parseTypedSetting('["unclosed', key("string_list")).error);
+    assert.ok(parseTypedSetting("[a-z]*, foo", key("string_list")).error);
+  });
+
+  it("string_list rejects JSON arrays with non-string elements", () => {
+    assert.ok(parseTypedSetting("[1, 2]", key("string_list")).error);
+    assert.ok(parseTypedSetting('["ok", null]', key("string_list")).error);
+  });
+
+  it("displaySettingValue preserves comma-containing entries as JSON for lossless round-trip", () => {
+    const entries = ["rm -rf /tmp/a,b", "echo ok"];
+    const formatted = displaySettingValue(entries);
+    assert.equal(formatted, JSON.stringify(entries));
+    assert.deepEqual(parseTypedSetting(formatted, key("string_list")), { value: entries });
+  });
+
+  it("displaySettingValue preserves bracket-prefixed entries as JSON for lossless round-trip", () => {
+    const entries = ["[a-z]*", "foo"];
+    const formatted = displaySettingValue(entries);
+    assert.equal(formatted, JSON.stringify(entries));
+    assert.deepEqual(parseTypedSetting(formatted, key("string_list")), { value: entries });
   });
 
   it("enum rejects values outside the set", () => {
