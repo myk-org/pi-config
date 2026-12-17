@@ -258,9 +258,13 @@ describe("skill_adopt tool (#1384)", () => {
         { name: "skill:done-skill", source: "skill", sourceInfo: { path: markedPath, scope: "project", origin: "top-level" } },
       ],
     });
-    registerSkillMaintenance(pi);
+    withSubagentChildEnv(undefined, () => {
+      registerSkillMaintenance(pi);
+    });
 
-    const res = await tools.get("skill_adopt").execute("call-1", { action: "list" }, undefined, undefined, { cwd });
+    const tool = tools.get("skill_adopt");
+    assert.ok(tool);
+    const res = await tool.execute("call-1", { action: "list" }, undefined, undefined, { cwd });
     assert.deepEqual(res.details.unmarked, ["my-skill"]);
     assert.match(textOf(res), /my-skill/);
     assert.doesNotMatch(textOf(res), /done-skill/);
@@ -275,9 +279,13 @@ describe("skill_adopt tool (#1384)", () => {
         { name: "skill:done-skill", source: "skill", sourceInfo: { path: markedPath, scope: "project", origin: "top-level" } },
       ],
     });
-    registerSkillMaintenance(pi);
+    withSubagentChildEnv(undefined, () => {
+      registerSkillMaintenance(pi);
+    });
 
-    const res = await tools.get("skill_adopt").execute("call-2", { action: "list" }, undefined, undefined, { cwd });
+    const tool = tools.get("skill_adopt");
+    assert.ok(tool);
+    const res = await tool.execute("call-2", { action: "list" }, undefined, undefined, { cwd });
     assert.deepEqual(res.details.unmarked, []);
     assert.match(textOf(res), /already maintained/i);
   });
@@ -291,9 +299,13 @@ describe("skill_adopt tool (#1384)", () => {
         { name: "skill:my-skill", source: "skill", sourceInfo: { path: file, scope: "project", origin: "top-level" } },
       ],
     });
-    registerSkillMaintenance(pi);
+    withSubagentChildEnv(undefined, () => {
+      registerSkillMaintenance(pi);
+    });
 
-    const res = await tools.get("skill_adopt").execute("call-3", { action: "adopt", name: "my-skill" }, undefined, undefined, { cwd });
+    const tool = tools.get("skill_adopt");
+    assert.ok(tool);
+    const res = await tool.execute("call-3", { action: "adopt", name: "my-skill" }, undefined, undefined, { cwd });
     assert.equal(res.details.ok, true);
     assert.match(fs.readFileSync(file, "utf-8"), /skill-maintenance:\s*auto/);
   });
@@ -301,9 +313,13 @@ describe("skill_adopt tool (#1384)", () => {
   it("returns an error when adopt is called without a skill name", async () => {
     const cwd = makeTempDir("skill-adopt-noname-");
     const { pi, tools } = createFakePi({ getCommands: () => [] });
-    registerSkillMaintenance(pi);
+    withSubagentChildEnv(undefined, () => {
+      registerSkillMaintenance(pi);
+    });
 
-    const res = await tools.get("skill_adopt").execute("call-4", { action: "adopt" }, undefined, undefined, { cwd });
+    const tool = tools.get("skill_adopt");
+    assert.ok(tool);
+    const res = await tool.execute("call-4", { action: "adopt" }, undefined, undefined, { cwd });
     assert.equal(res.details.ok, false);
     assert.match(textOf(res), /'name' is required/i);
   });
@@ -317,11 +333,23 @@ describe("skill_adopt tool (#1384)", () => {
         { name: "skill:pkg-skill", source: "skill", sourceInfo: { path: file, scope: "user", origin: "package" } },
       ],
     });
-    registerSkillMaintenance(pi);
+    withSubagentChildEnv(undefined, () => {
+      registerSkillMaintenance(pi);
+    });
 
-    const res = await tools.get("skill_adopt").execute("call-5", { action: "adopt", name: "pkg-skill" }, undefined, undefined, { cwd });
+    const tool = tools.get("skill_adopt");
+    assert.ok(tool);
+    const res = await tool.execute("call-5", { action: "adopt", name: "pkg-skill" }, undefined, undefined, { cwd });
     assert.equal(res.details.ok, false);
     assert.match(textOf(res), /package skill/i);
+  });
+
+  it("skips skill_adopt registration in subagent children (#1864)", () => {
+    const { pi, tools } = createFakePi({ getCommands: () => [] });
+    withSubagentChildEnv("1", () => {
+      registerSkillMaintenance(pi);
+    });
+    assert.equal(tools.has("skill_adopt"), false);
   });
 });
 

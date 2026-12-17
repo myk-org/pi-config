@@ -1502,6 +1502,11 @@ function parseChangedFieldSet(raw: string): Set<string> {
 const KNOWN_TASK_SUBJECTS_MAX = 128;
 
 export function registerSkillMaintenance(pi: ExtensionAPI): void {
+  if (process.env.PI_SUBAGENT_CHILD === "1") {
+    log.debug("skill_maintenance_skipped_subagent_child");
+    return;
+  }
+
   let currentCwd = process.cwd();
   let turnIndex = 0;
   let usedSkills = new Set<string>();
