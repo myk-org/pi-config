@@ -88,6 +88,87 @@ describe("async status parsing, stream deduplication & fallback extraction (#127
     assert.match(extractAsyncFallbackOutput([toolStartLine("bash", { command: "pytest" }), "FatalError: OOM"].join("\n")), /FatalError: OOM/);
     assert.equal(extractAsyncFallbackOutput("Fatal: OOM\nstack", 5), "stack");
   });
+
+  it("renders auto_retry_start, failed auto_retry_end, and error/aborted message_end while keeping textOnly clean (#1865)", () => {
+    const retryStart = JSON.stringify({
+      type: "auto_retry_start",
+      attempt: 1,
+      maxAttempts: 3,
+      delayMs: 2000,
+      errorMessage: "502 Bad Gateway",
+    });
+    const retryEndOk = JSON.stringify({ type: "auto_retry_end", success: true, attempt: 2 });
+    const retryEndFail = JSON.stringify({
+      type: "auto_retry_end",
+      success: false,
+      attempt: 3,
+      finalError: "502 Bad Gateway",
+    });
+    const errMsgEnd = JSON.stringify({
+      type: "message_end",
+      message: { role: "assistant", content: [], stopReason: "error", errorMessage: "502 Bad Gateway" },
+    });
+    const errMsgEndBlank = JSON.stringify({
+      type: "message_end",
+      message: { role: "assistant", content: [], stopReason: "error" },
+    });
+    const abortedMsgEnd = JSON.stringify({
+      type: "message_end",
+      message: { role: "assistant", content: [], stopReason: "aborted", errorMessage: "Stream aborted" },
+    });
+    const okMsgEnd = JSON.stringify({
+      type: "message_end",
+      message: { role: "assistant", content: [{ type: "text", text: "ok" }], stopReason: "stop" },
+    });
+    const userMsgEnd = JSON.stringify({
+      type: "message_end",
+      message: { role: "user", content: [{ type: "text", text: "hi" }], stopReason: "error", errorMessage: "ignored" },
+    });
+    const agentEnd = JSON.stringify({ type: "agent_end", messages: [] });
+
+    assert.equal(parseAsyncOutputLine(retryStart), "\n⟳ Retry 1/3: 502 Bad Gateway");
+    assert.equal(parseAsyncOutputLine(retryEndOk), null);
+    assert.equal(parseAsyncOutputLine(retryEndFail), "\n✗ Retry failed after 3 attempts: 502 Bad Gateway");
+    assert.equal(parseAsyncOutputLine(errMsgEnd), "\n✗ Error: 502 Bad Gateway");
+    assert.equal(parseAsyncOutputLine(errMsgEndBlank), "\n✗ Error: Unknown provider error");
+    assert.equal(parseAsyncOutputLine(abortedMsgEnd), "\n✗ Aborted: Stream aborted");
+    assert.equal(parseAsyncOutputLine(okMsgEnd), null);
+    assert.equal(parseAsyncOutputLine(userMsgEnd), null);
+
+    const parser = createAsyncStreamParser();
+    assert.deepEqual(parser.parseLine(retryStart), {
+      kind: "retry",
+      text: "⟳ Retry 1/3: 502 Bad Gateway",
+      startNewLine: false,
+    });
+    assert.equal(parser.parseLine(retryEndOk), null);
+    assert.deepEqual(parser.parseLine(errMsgEnd), {
+      kind: "error",
+      text: "✗ Error: 502 Bad Gateway",
+      startNewLine: true,
+      isError: true,
+    });
+    assert.deepEqual(parser.parseLine(retryEndFail), {
+      kind: "error",
+      text: "✗ Retry failed after 3 attempts: 502 Bad Gateway",
+      startNewLine: true,
+      isError: true,
+    });
+
+    const tail = [retryStart, textDeltaLine('{"findings":[]}'), errMsgEnd, retryEndFail, agentEnd].join("\n");
+    assert.equal(
+      extractAsyncFallbackOutput(tail),
+      [
+        "⟳ Retry 1/3: 502 Bad Gateway",
+        '{"findings":[]}',
+        "✗ Error: 502 Bad Gateway",
+        "✗ Retry failed after 3 attempts: 502 Bad Gateway",
+        "--- Agent finished ---",
+      ].join("\n"),
+    );
+    // textOnly mode must stay strictly limited to assistant text_delta so reviewer JSON stays valid.
+    assert.equal(extractAsyncFallbackOutput(tail, 2000, { textOnly: true }), '{"findings":[]}');
+  });
 });
 
 describe("incremental log reader, watcher & OverlayScrollDetail live streaming (#1209, #1611)", () => {

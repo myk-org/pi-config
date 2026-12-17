@@ -1204,10 +1204,12 @@ export function createAsyncAgentRegistry(
         return false;
       }
       agents.delete(id);
+      const error = typeof parsed.error === "string" && parsed.error.trim() ? parsed.error.trim() : undefined;
       const completeEvent = {
         type: "async_agent_complete",
         id,
         success: parsed.success,
+        ...(error ? { error } : {}),
         sessionId: info.sessionId,
       };
       const target = info.sessionId ? piClients.get(info.sessionId) : undefined;

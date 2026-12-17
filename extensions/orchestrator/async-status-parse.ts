@@ -5,6 +5,7 @@
 import {
   boundToolEndText,
   computeIncrementalDelta,
+  formatAsyncRetryOrErrorEvent,
   toToolPartialCursor,
 } from "../shared/pidash-transcript-reducer.js";
 import type { ToolPartialCursor } from "../shared/types.js";
@@ -21,6 +22,8 @@ export type AsyncStreamChunkKind =
   | "tool_start"
   | "tool_update"
   | "tool_end"
+  | "retry"
+  | "error"
   | "agent_end";
 
 export interface AsyncStreamChunk {
@@ -29,7 +32,7 @@ export interface AsyncStreamChunk {
   text: string;
   /** True when this chunk starts a new block/line rather than concatenating onto the current line. */
   startNewLine: boolean;
-  /** Set on `tool_end` chunks when the tool reported an error. */
+  /** Set on error chunks (`tool_end` with error, failed `auto_retry_end`, error/aborted `message_end`). */
   isError?: boolean;
 }
 
@@ -327,6 +330,19 @@ export function createAsyncStreamParser(opts?: AsyncStreamParserOptions): AsyncS
       return { kind: "tool_end", text, startNewLine, isError };
     }
 
+    const retryOrError = formatAsyncRetryOrErrorEvent(ev, MAX_TOOL_END_CHARS);
+    if (retryOrError) {
+      const startNewLine = mode !== "idle";
+      mode = "block";
+      activeToolCallId = "";
+      return {
+        kind: retryOrError.kind,
+        text: retryOrError.text,
+        startNewLine,
+        ...(retryOrError.kind === "error" ? { isError: true } : {}),
+      };
+    }
+
     if (ev.type === "agent_end") {
       const startNewLine = mode !== "idle";
       mode = "block";
@@ -370,6 +386,8 @@ function formatParsedAsyncEvent(ev: any): string | null {
     const { text } = formatToolEndPayload(ev);
     return `\n${text}`;
   }
+  const retryOrError = formatAsyncRetryOrErrorEvent(ev, MAX_TOOL_END_CHARS);
+  if (retryOrError) return `\n${retryOrError.text}`;
   if (ev.type === "agent_end") return "\n--- Agent finished ---";
   return null;
 }
