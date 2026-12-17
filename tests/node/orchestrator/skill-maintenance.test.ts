@@ -1149,12 +1149,22 @@ describe("registerSkillMaintenance", () => {
     emit("turn_end", {}, ctx);
   });
 
-  it("skips listener, command, and tool registration in PI_SUBAGENT_CHILD=1 subagents (#1864)", () => {
+  it("registers nothing when PI_SUBAGENT_CHILD=1 (#1864)", () => {
     invalidateSkillMaintenanceCache();
-    const { cwd, root } = project();
-    const skillFile = writeSkill(root, "alpha", MARKED);
-    const skills = [makeSkillInfo("alpha", skillFile, "project")];
-    const { pi, handlers, commands, tools, messages, emit } = createMockPi(() => toCommands(skills));
+    const { pi, handlers, commands, tools } = createMockPi(() => []);
+
+    withSubagentChildEnv("1", () => {
+      registerSkillMaintenance(pi);
+    });
+
+    assert.equal(handlers.size, 0, "expected zero event listeners registered for subagent child");
+    assert.equal(commands.size, 0, "expected /adopt-skill not registered for subagent child");
+    assert.equal(tools.size, 0, "expected skill_adopt not registered for subagent child");
+  });
+
+  it("logs subagent skip at debug level when PI_SUBAGENT_CHILD=1 (#1864)", () => {
+    invalidateSkillMaintenanceCache();
+    const { pi } = createMockPi(() => []);
 
     inTempLogHome("subagent-skip-1864", () => {
       withSubagentChildEnv("1", () => {
@@ -1165,12 +1175,19 @@ describe("registerSkillMaintenance", () => {
       assert.ok(logFile);
       assert.match(fs.readFileSync(logFile, "utf-8"), /skill_maintenance_skipped_subagent_child/);
     });
+  });
 
-    assert.equal(handlers.size, 0, "expected zero event listeners registered for subagent child");
-    assert.equal(commands.size, 0, "expected /adopt-skill not registered for subagent child");
-    assert.equal(tools.size, 0, "expected skill_adopt not registered for subagent child");
+  it("emits no skill-maintenance messages on disk edits when PI_SUBAGENT_CHILD=1 (#1864)", () => {
+    invalidateSkillMaintenanceCache();
+    const { cwd, root } = project();
+    const skillFile = writeSkill(root, "alpha", MARKED);
+    const skills = [makeSkillInfo("alpha", skillFile, "project")];
+    const { pi, messages, emit } = createMockPi(() => toCommands(skills));
 
-    // Simulate disk mutation during subagent execution (e.g. git checkout/pull in git-expert)
+    withSubagentChildEnv("1", () => {
+      registerSkillMaintenance(pi);
+    });
+
     const ctx = makeCtx(cwd);
     emit("session_start", {}, ctx);
     emit("turn_start", { turnIndex: 1 }, ctx);
@@ -1185,35 +1202,56 @@ describe("registerSkillMaintenance", () => {
     assert.equal(messages.length, 0, "expected zero skill-maintenance or nudge messages in subagent child");
   });
 
-  it("registers listeners, /adopt-skill, and skill_adopt when PI_SUBAGENT_CHILD is unset, including supervised COMS peers (#1864)", () => {
-    for (const supervisedPeer of [undefined, "1"] as const) {
-      invalidateSkillMaintenanceCache();
-      const { cwd, root } = project();
-      const skillFile = writeSkill(root, "alpha", MARKED);
-      const skills = [makeSkillInfo("alpha", skillFile, "project")];
-      const { pi, handlers, commands, tools, messages, emit } = createMockPi(() => toCommands(skills));
+  it("emits skill-maintenance notice on disk edits when PI_SUBAGENT_CHILD is unset (#1864)", () => {
+    invalidateSkillMaintenanceCache();
+    const { cwd, root } = project();
+    const skillFile = writeSkill(root, "alpha", MARKED);
+    const skills = [makeSkillInfo("alpha", skillFile, "project")];
+    const { pi, handlers, commands, tools, messages, emit } = createMockPi(() => toCommands(skills));
 
-      withSubagentChildEnv(undefined, () => {
-        withSupervisedComsPeerEnv(supervisedPeer, () => {
-          registerSkillMaintenance(pi);
-        });
+    withSubagentChildEnv(undefined, () => {
+      withSupervisedComsPeerEnv(undefined, () => {
+        registerSkillMaintenance(pi);
       });
+    });
 
-      assert.ok(handlers.has("session_start"));
-      assert.ok(handlers.has("turn_start"));
-      assert.ok(handlers.has("turn_end"));
-      assert.ok(commands.has("adopt-skill"));
-      assert.ok(tools.has("skill_adopt"));
+    assert.ok(handlers.has("session_start"));
+    assert.ok(handlers.has("turn_start"));
+    assert.ok(handlers.has("turn_end"));
+    assert.ok(commands.has("adopt-skill"));
+    assert.ok(tools.has("skill_adopt"));
 
-      const ctx = makeCtx(cwd);
-      emit("session_start", {}, ctx);
-      fs.writeFileSync(skillFile, `${MARKED}\n# Updated in parent/peer\n`);
-      emit("turn_end", {}, ctx);
+    const ctx = makeCtx(cwd);
+    emit("session_start", {}, ctx);
+    fs.writeFileSync(skillFile, `${MARKED}\n# Updated in parent\n`);
+    emit("turn_end", {}, ctx);
 
-      const reviews = messages.filter((m) => m.msg.customType === "skill-maintenance");
-      assert.equal(reviews.length, 1, `expected skill-maintenance notice when PI_COMS_SUPERVISED_PEER=${String(supervisedPeer)}`);
-      assert.match(reviews[0].msg.content, /Skill 'alpha' patched/);
-    }
+    const reviews = messages.filter((m) => m.msg.customType === "skill-maintenance");
+    assert.equal(reviews.length, 1);
+    assert.match(reviews[0].msg.content, /Skill 'alpha' patched/);
+  });
+
+  it("emits skill-maintenance notice for supervised COMS peers when PI_SUBAGENT_CHILD is unset (#1864)", () => {
+    invalidateSkillMaintenanceCache();
+    const { cwd, root } = project();
+    const skillFile = writeSkill(root, "alpha", MARKED);
+    const skills = [makeSkillInfo("alpha", skillFile, "project")];
+    const { pi, messages, emit } = createMockPi(() => toCommands(skills));
+
+    withSubagentChildEnv(undefined, () => {
+      withSupervisedComsPeerEnv("1", () => {
+        registerSkillMaintenance(pi);
+      });
+    });
+
+    const ctx = makeCtx(cwd);
+    emit("session_start", {}, ctx);
+    fs.writeFileSync(skillFile, `${MARKED}\n# Updated in supervised peer\n`);
+    emit("turn_end", {}, ctx);
+
+    const reviews = messages.filter((m) => m.msg.customType === "skill-maintenance");
+    assert.equal(reviews.length, 1);
+    assert.match(reviews[0].msg.content, /Skill 'alpha' patched/);
   });
 });
 
