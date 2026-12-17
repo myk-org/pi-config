@@ -1553,7 +1553,7 @@ describe("pidash loopback /api/* surface", () => {
     assert.deepEqual(remoteRes.response.json().commands, []);
   });
 
-  it("exposes /api/decision-model config + aggregated runtime stats and summaries in /api/security, /api/settings, and /api/status without leaking secrets (#1857)", async () => {
+  function setupDecisionModelRouter() {
     const repoDir = path.join(tmpRoot, "decision-model-repo");
     fs.mkdirSync(path.join(repoDir, ".pi"), { recursive: true });
     fs.writeFileSync(
@@ -1636,13 +1636,17 @@ describe("pidash loopback /api/* surface", () => {
         env: { GEMINI_API_KEY: fakeGeminiKey },
       }),
     );
+    return { repoDir, fakeGeminiKey, router };
+  }
+
+  it("serves /api/decision-model config and aggregated runtime stats without leaking secrets or supervised peers to remote callers (#1857)", async () => {
+    const { repoDir, fakeGeminiKey, router } = setupDecisionModelRouter();
 
     const dmRes = await invokeRouter(router, {
       urlPath: `/api/decision-model?cwd=${encodeURIComponent(repoDir)}`,
     });
     assert.equal(dmRes.response.statusCode, 200);
-    const dmRaw = dmRes.response.bodyText;
-    assert.equal(dmRaw.includes(fakeGeminiKey), false);
+    assert.equal(dmRes.response.bodyText.includes(fakeGeminiKey), false);
     const dm = dmRes.response.json();
     assert.equal(dm.enabled, true);
     assert.equal(dm.configured, true);
@@ -1665,8 +1669,23 @@ describe("pidash loopback /api/* surface", () => {
     });
     assert.equal(remoteDmRes.response.statusCode, 200);
     assert.equal(remoteDmRes.response.json().stats.calls, 5);
+  });
 
-    // /api/security includes decision_model summary
+  it("isolates /api/decision-model counters per project without leaking unrelated project stats (#1857)", async () => {
+    const { router } = setupDecisionModelRouter();
+    const otherRepoDir = path.join(tmpRoot, "unrelated-repo");
+    fs.mkdirSync(otherRepoDir, { recursive: true });
+    const otherDmRes = await invokeRouter(router, {
+      urlPath: `/api/decision-model?cwd=${encodeURIComponent(otherRepoDir)}`,
+    });
+    assert.equal(otherDmRes.response.statusCode, 200);
+    assert.equal(otherDmRes.response.json().stats.calls, 0);
+    assert.equal(otherDmRes.response.json().stats.totalInputTokens, 0);
+    assert.equal(otherDmRes.response.json().stats.costUsd, 0);
+  });
+
+  it("includes decision_model summary on /api/security (#1857)", async () => {
+    const { repoDir, router } = setupDecisionModelRouter();
     const secRes = await invokeRouter(router, {
       urlPath: `/api/security?cwd=${encodeURIComponent(repoDir)}`,
     });
@@ -1679,8 +1698,10 @@ describe("pidash loopback /api/* surface", () => {
     assert.equal(sec.decision_model.calls, 8);
     assert.equal(sec.decision_model.flagged, 3);
     assert.equal(sec.decision_model.fallbacks, 1);
+  });
 
-    // /api/settings includes decisionModel summary and all 4 keys under the Decision Model category
+  it("includes decisionModel summary and all four Decision Model keys on /api/settings (#1857)", async () => {
+    const { repoDir, router } = setupDecisionModelRouter();
     const setRes = await invokeRouter(router, {
       urlPath: `/api/settings?cwd=${encodeURIComponent(repoDir)}`,
     });
@@ -1703,24 +1724,15 @@ describe("pidash loopback /api/* surface", () => {
       assert.ok(entry, `expected ${key} in /api/settings`);
       assert.equal(entry.category, "Decision Model");
     }
+  });
 
-    // /api/status includes decisionModel
+  it("includes decisionModel stats on /api/status (#1857)", async () => {
+    const { repoDir, router } = setupDecisionModelRouter();
     const statusRes = await invokeRouter(router, {
       urlPath: `/api/status?cwd=${encodeURIComponent(repoDir)}`,
     });
     assert.equal(statusRes.response.statusCode, 200);
     assert.equal(statusRes.response.json().decisionModel.stats.calls, 8);
-
-    // Unrelated project directory must NOT inherit another project's decision counters (Qodo fix)
-    const otherRepoDir = path.join(tmpRoot, "unrelated-repo");
-    fs.mkdirSync(otherRepoDir, { recursive: true });
-    const otherDmRes = await invokeRouter(router, {
-      urlPath: `/api/decision-model?cwd=${encodeURIComponent(otherRepoDir)}`,
-    });
-    assert.equal(otherDmRes.response.statusCode, 200);
-    assert.equal(otherDmRes.response.json().stats.calls, 0);
-    assert.equal(otherDmRes.response.json().stats.totalInputTokens, 0);
-    assert.equal(otherDmRes.response.json().stats.costUsd, 0);
   });
 
   it("rolls up kind='decision' rows in /api/usage across totals, models, kinds (By Source), projects, and sessions (#1857)", async () => {
