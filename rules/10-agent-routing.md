@@ -50,11 +50,7 @@ Route by intent, not just tool:
 ## Internal Agents & Fallback
 
 - **Dispatched by rules/prompts only:** `code-reviewer-{quality,guidelines,security,docs,spec}` (`rules/20-code-review-loop.md`),
-  `issue-reviewer-{spec,feasibility,scope}` (`prompts/issue-review.md`), `reviewer` (prompt templates). Excluded from opt-in semantic specialist routing
-  (`extensions/orchestrator/agent-router.ts`).
-- **Opt-in semantic routing telemetry (`decision_model_enabled`):** when enabled, `classifySpecialistAgent` classifies intent across discovered specialist agents
-  (excluding internal reviewers) and `subagent` records non-blocking routing telemetry/hints with `[decision-model: <provider>/<model>]` attribution without ever
-  overriding an explicitly chosen agent or model (returns `null` cleanly when disabled or on error).
+  `issue-reviewer-{spec,feasibility,scope}` (`prompts/issue-review.md`), `reviewer` (prompt templates).
 - **Fallback:** no specialist? → `worker` agent.
 
 ## Model Override
