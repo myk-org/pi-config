@@ -204,7 +204,7 @@ export interface SettingsKey {
   globalOnly?: boolean;
   stored: unknown;
   effective?: unknown;
-  source?: "P" | "G" | "E" | "D";
+  source?: "P" | "G" | "P+G" | "E" | "D";
 }
 
 export interface HostResources {

@@ -15,6 +15,7 @@ import { createDaemonServer } from "../../../scripts/daemon-shared.ts";
 import { createAsyncAgentRegistry, registerPidashSession, type PiClient } from "../../../scripts/pidash-session-state.ts";
 import { ComsRegistry } from "../../../extensions/coms/coms-registry.ts";
 import { clearSettingsCache, setGlobalSettingsPath } from "../../../extensions/orchestrator/project-settings.ts";
+import { clearTrackedSettingsCache } from "../../../extensions/orchestrator/bash-policy.ts";
 import { entryHash } from "../../../extensions/orchestrator/memory-scoring.ts";
 import { addPersistentApproval } from "../../../extensions/orchestrator/restricted-folders.ts";
 import { addPersistentHostApproval } from "../../../extensions/orchestrator/tool-permissions.ts";
@@ -586,6 +587,66 @@ describe("pidash loopback /api/* surface", () => {
       else process.env.PI_DCO = prevDco;
       if (prevDesktopNotifications === undefined) delete process.env.PI_DESKTOP_NOTIFICATIONS;
       else process.env.PI_DESKTOP_NOTIFICATIONS = prevDesktopNotifications;
+      clearSettingsCache();
+    }
+  });
+
+  it("unions global + project security lists on /api/settings with P+G source and trust-gated tracked exclusion (#1866)", async () => {
+    const projDir = path.join(tmpRoot, "proj-union-1866");
+    fs.mkdirSync(path.join(projDir, ".pi"), { recursive: true });
+    initGitRepo(projDir);
+    fs.writeFileSync(
+      path.join(projDir, ".pi", "pi-config-settings.json"),
+      JSON.stringify({
+        outside_cwd_allowlist: ["/srv/shared", "/srv/project-x"],
+        restricted_folders: ["/rf/project-x"],
+      }),
+      "utf8",
+    );
+    fs.writeFileSync(
+      globalSettingsFile,
+      JSON.stringify({ outside_cwd_allowlist: ["/srv/shared", "/srv/global-a"], restricted_folders: ["/rf/global-a"] }),
+      "utf8",
+    );
+    clearSettingsCache();
+    const router = createPidashApiRouter(makeBaseDeps(tmpRoot));
+    const settingsUrl = (extra = "") => `/api/settings?cwd=${encodeURIComponent(projDir)}${extra}`;
+    try {
+      // Untracked project: unioned effective + P+G source for both keys
+      const res = (await invokeRouter(router, { urlPath: settingsUrl() })).response.json();
+      const oca = res.settings.find((s: any) => s.key === "outside_cwd_allowlist");
+      assert.equal(oca.source, "P+G");
+      assert.deepEqual(oca.effective, ["/srv/shared", "/srv/global-a", "/srv/project-x"]);
+      const rf = res.settings.find((s: any) => s.key === "restricted_folders");
+      assert.equal(rf.source, "P+G");
+      assert.deepEqual(rf.effective, ["/rf/global-a", "/rf/project-x"]);
+
+      // only_overrides=true keeps P+G entries
+      const ov = (await invokeRouter(router, { urlPath: settingsUrl("&only_overrides=true") })).response.json();
+      assert.ok(ov.settings.some((s: any) => s.key === "outside_cwd_allowlist" && s.source === "P+G"));
+
+      // Tracked project file: trust-gated allowlist excluded from effective; restricted_folders stays unioned
+      execFileSync("git", ["add", ".pi/pi-config-settings.json"], { cwd: projDir, env: isolatedGitEnv(), stdio: "ignore" });
+      clearTrackedSettingsCache();
+      const tracked = (await invokeRouter(router, { urlPath: settingsUrl() })).response.json();
+      const toca = tracked.settings.find((s: any) => s.key === "outside_cwd_allowlist");
+      assert.equal(toca.source, "G");
+      assert.deepEqual(toca.effective, ["/srv/shared", "/srv/global-a"]);
+      const trf = tracked.settings.find((s: any) => s.key === "restricted_folders");
+      assert.equal(trf.source, "P+G");
+      assert.deepEqual(trf.effective, ["/rf/global-a", "/rf/project-x"]);
+
+      // Global allowlist removed: tracked-only allowlist reports source D and is excluded from only_overrides
+      fs.writeFileSync(globalSettingsFile, JSON.stringify({ restricted_folders: ["/rf/global-a"] }), "utf8");
+      clearSettingsCache();
+      clearTrackedSettingsCache();
+      const ovTracked = (await invokeRouter(router, { urlPath: settingsUrl("&only_overrides=true") })).response.json();
+      assert.equal(ovTracked.settings.some((s: any) => s.key === "outside_cwd_allowlist"), false);
+      assert.equal(ovTracked.settings.find((s: any) => s.key === "restricted_folders")?.source, "P+G");
+      const dSource = (await invokeRouter(router, { urlPath: settingsUrl() })).response.json();
+      assert.equal(dSource.settings.find((s: any) => s.key === "outside_cwd_allowlist")?.source, "D");
+    } finally {
+      clearTrackedSettingsCache();
       clearSettingsCache();
     }
   });

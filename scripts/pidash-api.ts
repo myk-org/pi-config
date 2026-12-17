@@ -102,6 +102,7 @@ import type { ReviewState, ReviewSubject } from "../extensions/orchestrator/pi-c
 import {
   getApprovalHmacKeyPath,
   readApprovalHmacKey,
+  resolveEffectiveRestrictedFoldersScopesReadOnly,
   resolveProjectDbIdentity,
   verifyApprovalSignature,
 } from "../extensions/orchestrator/restricted-folders.ts";
@@ -2427,16 +2428,15 @@ export function collectSecurity(deps: PidashApiDeps, cwd: string, opts: { remote
   const mainRoot = resolveMainRootReadOnly(cwd);
   const projectDbPath = path.join(mainRoot, ".pi", "data", "state.db");
 
-  // Read restricted_folders purely from settings layers so GET /api/security never
-  // opens a writable SQLite handle for floor attestation reconciliation.
+  // Read restricted_folders with read-only monotonic floor projection so GET /api/security
+  // matches runtime enforcement without ever opening a writable SQLite handle.
   const settingsLayers = getCachedSettingsLayers(cwd, { verifyFresh: true });
-  const restrictedFolderSet = new Set<string>();
-  for (const list of [settingsLayers.global.restricted_folders, settingsLayers.project.restricted_folders]) {
-    if (!Array.isArray(list)) continue;
-    for (const entry of list) {
-      if (typeof entry === "string" && entry.trim()) restrictedFolderSet.add(entry.trim());
-    }
-  }
+  const flooredRestricted = resolveEffectiveRestrictedFoldersScopesReadOnly(
+    cwd,
+    Array.isArray(settingsLayers.global.restricted_folders) ? settingsLayers.global.restricted_folders : [],
+    Array.isArray(settingsLayers.project.restricted_folders) ? settingsLayers.project.restricted_folders : [],
+  );
+  const restrictedFolderSet = new Set<string>([...flooredRestricted.global, ...flooredRestricted.project]);
   const { folderApprovals, hostGrants } = countApprovalsReadOnly(cwd, projectDbPath, homeDir);
 
   const layers = loadToolPermissionLayers(cwd);
