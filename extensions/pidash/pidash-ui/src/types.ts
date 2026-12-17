@@ -171,12 +171,30 @@ export interface MemoryProvenanceSummary {
   withSourceSession: number;
 }
 
+export interface MemoryDecisionModelTelemetry {
+  contradictionVerifications: number;
+  contradictionsDetected: number;
+  standingRejections: number;
+  blockedInjectionWrites: number;
+  skippedTrivialDreams: number;
+  filteredNoiseProcedures: number;
+  promotionClassifications: number;
+}
+
+export interface MemoryDecisionModelSummary {
+  enabled: boolean;
+  provider: string;
+  modelId: string;
+  telemetry?: MemoryDecisionModelTelemetry;
+}
+
 export interface MemoryStatus {
   topics: Array<{ name: string; entryCount: number; hotness: number; newestEntry: string }>;
   usagePct: number | null;
   report: string;
   lint?: MemoryLintSummary | null;
   provenance?: MemoryProvenanceSummary | null;
+  decisionModel?: MemoryDecisionModelSummary | null;
   error?: string;
 }
 

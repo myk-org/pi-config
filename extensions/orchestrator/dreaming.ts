@@ -14,8 +14,17 @@
 import { isHeadlessChildSession } from "../shared/live-ctx.js";
 import { createLogger } from "../shared/logger.js";
 import { TOOL_NAMESPACES } from "../shared/tool-namespaces.js";
+import {
+  type DecisionCallContext,
+  type DecisionCallOptions,
+  classifyDecision,
+  formatDecisionModelAttribution,
+  recordDecisionModelMemoryTelemetry,
+  resolveDecisionModelConfig,
+} from "../shared/decision-model.js";
 
 const log = createLogger("dreaming");
+import * as fs from "node:fs";
 import * as path from "node:path";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
@@ -33,9 +42,10 @@ import {
   removalsSince,
   restoreProtectedTopicLines,
   snapshotTopicLines,
+  writeDreamWatermark,
 } from "./memory-store.js";
 import { rebuildAndOrganize } from "./situation-report.js";
-import { runPromotionPass } from "./memory-promotion.js";
+import { runPromotionPassAsync } from "./memory-promotion.js";
 import { mergeProvenancePending } from "./memory-provenance.js";
 import { drainProcedureCandidates, snapshotProcedureQueueLines } from "./skill-maintenance.js";
 import { formatLintSummary, loadLastLintSummary, runMemoryLint } from "./memory-lint.js";
@@ -51,6 +61,255 @@ export {
 
 // Scoring rebuild runs every 30 minutes (cheap, no LLM — just rescores and reorganizes)
 const REBUILD_INTERVAL_MS = 30 * 60 * 1000;
+
+/** Calibrated bool threshold for the opt-in dreaming quality pre-gate (#1855). */
+export const WORTH_DREAMING_THRESHOLD = 0.5;
+const DEFAULT_DREAM_EXCERPT_MAX_CHARS = 4000;
+
+export interface DreamSessionDeltaExcerpt {
+  excerpt: string;
+  hasDelta: boolean;
+  watermarkIso: string | null;
+}
+
+export interface WorthDreamingResult {
+  worthDreaming: boolean;
+  decisionUsed: boolean;
+  provider?: string;
+  model?: string;
+  probability?: number;
+  attribution?: string;
+  fallbackReason?: string;
+  watermarkAdvancedTo?: string;
+}
+
+function dreamWatermarkPath(cwd: string): string {
+  return path.join(getProjectMemoryDir(cwd), ".dream-watermark");
+}
+
+/** Advance `.dream-watermark` to an ISO timestamp cleanly on skipped trivial dreams (#1855). */
+export function advanceDreamWatermark(cwd: string, now: Date = new Date()): string {
+  return writeDreamWatermark(cwd, now);
+}
+
+function extractTextFromSessionContent(content: unknown): string {
+  if (typeof content === "string") return content.trim();
+  if (!Array.isArray(content)) return "";
+  const parts: string[] = [];
+  for (const block of content) {
+    if (typeof block === "string") {
+      parts.push(block);
+    } else if (block && typeof block === "object" && (block as any).type === "text" && typeof (block as any).text === "string") {
+      parts.push((block as any).text);
+    }
+  }
+  return parts.join(" ").replace(/\s+/g, " ").trim();
+}
+
+/**
+ * Extract a bounded session-delta excerpt since `.dream-watermark` (plus queued
+ * preference/procedure candidate summaries) for the `worth_dreaming` decision
+ * pre-gate (#1855). Fail-soft on missing or malformed session files.
+ */
+export function extractDreamSessionDeltaExcerpt(
+  cwd: string,
+  options?: { sessionFile?: string; maxChars?: number },
+): DreamSessionDeltaExcerpt {
+  const maxChars = Math.max(200, options?.maxChars ?? DEFAULT_DREAM_EXCERPT_MAX_CHARS);
+  const wmPath = dreamWatermarkPath(cwd);
+  let watermarkIso: string | null = null;
+  let watermarkMs = Number.NaN;
+  try {
+    if (fs.existsSync(wmPath)) {
+      const raw = fs.readFileSync(wmPath, "utf-8").trim();
+      if (raw) {
+        watermarkIso = raw;
+        watermarkMs = Date.parse(raw);
+      }
+    }
+  } catch {
+    /* ignore unreadable watermark */
+  }
+
+  const lines: string[] = [];
+  if (options?.sessionFile && fs.existsSync(options.sessionFile)) {
+    try {
+      const raw = fs.readFileSync(options.sessionFile, "utf-8");
+      const jsonlLines = raw.split("\n").filter((l) => l.trim().length > 0);
+      // Scan from the tail (bounded) to keep extraction O(tail) on large sessions
+      const tail = jsonlLines.slice(-120);
+      for (const line of tail) {
+        let parsed: any;
+        try {
+          parsed = JSON.parse(line);
+        } catch {
+          continue;
+        }
+        const tsRaw = parsed?.timestamp ?? parsed?.message?.timestamp;
+        if (Number.isFinite(watermarkMs) && tsRaw !== undefined) {
+          const tsMs = typeof tsRaw === "number" ? tsRaw : Date.parse(String(tsRaw));
+          if (Number.isFinite(tsMs) && tsMs <= watermarkMs) continue;
+        }
+        const msg = parsed?.message && typeof parsed.message === "object" ? parsed.message : parsed;
+        const role = typeof msg?.role === "string" ? msg.role : "";
+        if (role !== "user" && role !== "assistant") continue;
+        const text = extractTextFromSessionContent(msg.content);
+        if (!text) continue;
+        lines.push(`[${role}]: ${text.slice(0, 400)}`);
+      }
+    } catch (err) {
+      log.debug("dream_excerpt_session_read_failed", { error: String((err as Error)?.message ?? err).slice(0, 120) });
+    }
+  }
+
+  // Include compact summary of pending preference/procedure queues if present
+  const memDir = getProjectMemoryDir(cwd);
+  for (const queueFile of ["preference-candidates.jsonl", "procedure-candidates.jsonl"]) {
+    const qPath = path.join(memDir, queueFile);
+    try {
+      if (!fs.existsSync(qPath)) continue;
+      const entries = fs.readFileSync(qPath, "utf-8").split("\n").filter((l) => l.trim().length > 0);
+      if (entries.length > 0) {
+        lines.push(`[queue:${queueFile}]: ${entries.length} pending — ${entries.slice(-3).join(" | ").slice(0, 500)}`);
+      }
+    } catch {
+      /* ignore unreadable queue */
+    }
+  }
+
+  const joined = lines.join("\n");
+  const excerpt = joined.length > maxChars ? joined.slice(-maxChars) : joined;
+  return {
+    excerpt,
+    hasDelta: excerpt.trim().length > 0,
+    watermarkIso,
+  };
+}
+
+/**
+ * Evaluate whether the current session delta warrants spawning a background
+ * dreaming worker agent (`worth_dreaming` bool question, #1855).
+ *
+ * - If `decision_model_enabled: false` → `{ worthDreaming: true, decisionUsed: false }`
+ * - If decision returns `false` → skips spawn, advances `.dream-watermark` cleanly,
+ *   increments `skippedTrivialDreams` telemetry, and logs `info` with attribution.
+ * - If decision returns `true` OR on any error/timeout → proceeds with normal spawn.
+ */
+export async function evaluateWorthDreaming(
+  cwd: string,
+  options?: {
+    sessionFile?: string;
+    excerpt?: string;
+    decisionCtx?: DecisionCallContext;
+    decisionOpts?: DecisionCallOptions;
+  },
+): Promise<WorthDreamingResult> {
+  const dmConfig = resolveDecisionModelConfig(
+    cwd,
+    options?.decisionOpts?.config,
+    options?.decisionOpts?.env,
+  );
+  if (!dmConfig.enabled) {
+    return { worthDreaming: true, decisionUsed: false, fallbackReason: "disabled" };
+  }
+
+  const delta =
+    options?.excerpt !== undefined
+      ? { excerpt: options.excerpt, hasDelta: options.excerpt.trim().length > 0, watermarkIso: null }
+      : extractDreamSessionDeltaExcerpt(cwd, { sessionFile: options?.sessionFile });
+
+  const decisionCtx: DecisionCallContext = options?.decisionCtx ?? { cwd };
+  const pi = options?.decisionOpts?.pi ?? decisionCtx.pi;
+  const statsStore = options?.decisionOpts?.stats;
+
+  const res = await classifyDecision(
+    decisionCtx,
+    {
+      state: {
+        project: path.basename(cwd),
+        hasDelta: delta.hasDelta,
+        watermark: delta.watermarkIso,
+        sessionDeltaExcerpt: delta.excerpt || "(no substantive session delta since last watermark)",
+      },
+      questions: {
+        worth_dreaming: {
+          type: "bool",
+          instructions:
+            "Does this session delta contain substantive engineering work, decisions, user corrections, mistakes/fixes, recurring workflows, or queued memory/procedure candidates worth spawning a background memory-consolidation worker? Answer false for trivial Q&A, greetings, status checks, typos, or empty/minimal deltas with no durable knowledge.",
+          criteria: {
+            true: "Contains substantive engineering decisions, corrections, patterns, mistakes, outcomes, or queued candidates worth consolidating",
+            false: "Trivial Q&A, greetings, status/typo session, or empty delta with nothing durable to extract",
+          },
+        },
+      },
+    },
+    {
+      ...options?.decisionOpts,
+      note: options?.decisionOpts?.note ?? "dreaming:worth-dreaming",
+      isFlagged: (answers) =>
+        answers.worth_dreaming?.type === "bool" &&
+        answers.worth_dreaming.probability < WORTH_DREAMING_THRESHOLD,
+    },
+  );
+
+  if (!res.ok) {
+    log.warn("dream_pre_gate_fallback", {
+      cwd,
+      fallbackReason: res.fallbackReason,
+    });
+    return {
+      worthDreaming: true,
+      decisionUsed: false,
+      fallbackReason: res.fallbackReason,
+    };
+  }
+
+  const ans = res.answers.worth_dreaming;
+  const prob = ans?.type === "bool" ? ans.probability : 1;
+  const worth = prob >= WORTH_DREAMING_THRESHOLD;
+
+  if (!worth) {
+    recordDecisionModelMemoryTelemetry("skippedTrivialDreams", pi, 1, statsStore);
+    const watermarkAdvancedTo = advanceDreamWatermark(cwd);
+    const attribution = formatDecisionModelAttribution(res.provider, res.model, "skipped: trivial session");
+    log.info("dream_skipped_trivial_session", {
+      cwd,
+      probability: prob,
+      watermark: watermarkAdvancedTo,
+      attribution,
+    });
+    fileLog(
+      "dreaming",
+      "info",
+      "dreaming",
+      `skipped trivial session (watermark=${watermarkAdvancedTo}) ${attribution}`,
+    );
+    return {
+      worthDreaming: false,
+      decisionUsed: true,
+      provider: res.provider,
+      model: res.model,
+      probability: prob,
+      attribution,
+      watermarkAdvancedTo,
+    };
+  }
+
+  const attribution = formatDecisionModelAttribution(res.provider, res.model, "approved: worth_dreaming");
+  log.info("dream_pre_gate_approved", {
+    cwd,
+    probability: prob,
+    attribution,
+  });
+  return {
+    worthDreaming: true,
+    decisionUsed: true,
+    provider: res.provider,
+    model: res.model,
+    probability: prob,
+    attribution,
+  };
+}
 
 export function buildDreamPrompt(
   lastSessionFile: string | undefined,
@@ -145,6 +404,7 @@ export function registerDreaming(
       onComplete?: (result?: { text: string; isError: boolean }) => void;
     },
   ) => { id: string; error?: string },
+  opts?: { decisionOpts?: DecisionCallOptions },
 ): void {
   // Only the orchestrator (top-level pi) runs dreaming — skip in subagent children and supervised COMS peers
   if (isHeadlessChildSession()) return;
@@ -178,16 +438,26 @@ export function registerDreaming(
     return Math.max(0.5, Math.min(24, projectHours));
   }
 
-  function runDreamAsync(cwd: string, lastSessionFile?: string): { started: boolean; id: string; error?: string } {
-    if (dreamInFlight) return { started: false, id: "", error: "Dream already running" }; // Prevent concurrent dreams
+  type DreamRunOutcome = {
+    started: boolean;
+    skipped?: boolean;
+    id: string;
+    error?: string;
+    attribution?: string;
+    watermarkAdvancedTo?: string;
+    message?: string;
+  };
 
+  function spawnDreamWorkerSync(
+    cwd: string,
+    sessionFile: string | undefined,
+    attribution?: string,
+  ): DreamRunOutcome {
     const internalOps = getInternalOpsProvider(cwd);
     const dreamProvider = internalOps?.provider;
     const dreamModelId = internalOps?.model;
 
-    dreamInFlight = true;
-    log.info("dream start", cwd);
-    updateDreamStatus();
+    log.info("dream start", cwd, attribution ?? "");
     currentDreamId = "";  // Reset until we get the ID from spawnAsyncAgent
     const { agents } = discoverAgents(cwd, "user");
     const topicsDir = path.join(getProjectMemoryDir(cwd), "topics");
@@ -213,7 +483,7 @@ export function registerDreaming(
     let dreamId = "";
     const { id, error } = spawnAsyncAgent(
       "worker",
-      buildDreamPrompt(lastSessionFile, topicsDir),
+      buildDreamPrompt(sessionFile, topicsDir),
       cwd,
       agents,
       {
@@ -286,11 +556,12 @@ export function registerDreaming(
           } catch (err) {
             fileLog("dreaming", "error", "dreaming", "procedure queue drain failed", err);
           }
-          try {
-            runPromotionPass(cwd);
-          } catch (err) {
+          void runPromotionPassAsync(cwd, {
+            decisionCtx: { cwd, modelRegistry: lastCtx?.modelRegistry, pi },
+            decisionOpts: opts?.decisionOpts,
+          }).catch((err) => {
             fileLog("dreaming", "error", "dreaming", "promotion pass failed", err);
-          }
+          });
         },
       },
     );
@@ -321,7 +592,61 @@ export function registerDreaming(
       }
     }, 30 * 60 * 1000);
     if (fallbackTimer.unref) fallbackTimer.unref();
-    return { started: true, id };
+    return {
+      started: true,
+      id,
+      ...(attribution ? { attribution } : {}),
+    };
+  }
+
+  function runDreamSyncOrAsync(
+    cwd: string,
+    lastSessionFile?: string,
+  ): DreamRunOutcome | Promise<DreamRunOutcome> {
+    if (dreamInFlight) return { started: false, id: "", error: "Dream already running" }; // Prevent concurrent dreams
+
+    const sessionFile = lastSessionFile || lastCtx?.sessionManager?.getSessionFile?.() || undefined;
+    dreamInFlight = true;
+    updateDreamStatus();
+
+    const dmConfig = resolveDecisionModelConfig(cwd, opts?.decisionOpts?.config, opts?.decisionOpts?.env);
+    if (!dmConfig.enabled) {
+      return spawnDreamWorkerSync(cwd, sessionFile);
+    }
+
+    const decisionCtx: DecisionCallContext = {
+      cwd,
+      modelRegistry: lastCtx?.modelRegistry,
+      pi,
+    };
+    return (async (): Promise<DreamRunOutcome> => {
+      const preGate = await evaluateWorthDreaming(cwd, {
+        sessionFile,
+        decisionCtx,
+        decisionOpts: opts?.decisionOpts,
+      });
+      if (!preGate.worthDreaming) {
+        dreamInFlight = false;
+        currentDreamId = "";
+        updateDreamStatus();
+        return {
+          started: false,
+          skipped: true,
+          id: "",
+          attribution: preGate.attribution,
+          watermarkAdvancedTo: preGate.watermarkAdvancedTo,
+          message: `Skipped background memory consolidation (trivial session delta — watermark advanced). ${preGate.attribution ?? ""}`.trim(),
+        };
+      }
+      return spawnDreamWorkerSync(cwd, sessionFile, preGate.attribution);
+    })();
+  }
+
+  async function runDreamAsync(
+    cwd: string,
+    lastSessionFile?: string,
+  ): Promise<DreamRunOutcome> {
+    return await runDreamSyncOrAsync(cwd, lastSessionFile);
   }
 
   let rebuildTimer: ReturnType<typeof setInterval> | null = null;
@@ -342,7 +667,11 @@ export function registerDreaming(
 
     // LLM dreaming
     dreamTimer = setInterval(() => {
-      if (lastCwd && isAutoDreamEnabled(lastCwd)) runDreamAsync(lastCwd);
+      if (lastCwd && isAutoDreamEnabled(lastCwd)) {
+        void runDreamAsync(lastCwd).catch((err) => {
+          fileLog("dreaming", "error", "dreaming", "scheduled dream failed", err);
+        });
+      }
     }, effectiveMs);
     if (dreamTimer.unref) dreamTimer.unref();
 
@@ -433,12 +762,28 @@ export function registerDreaming(
         }
         lastCwd = cwd;
         if (ctx) lastCtx = ctx;
-        const res = runDreamAsync(cwd);
-        if (res.started) {
-          log.info("memory_dream_tool_started", { id: res.id });
+        const res = await runDreamAsync(cwd);
+        if (res.skipped) {
+          log.info("memory_dream_tool_skipped", { attribution: res.attribution, watermark: res.watermarkAdvancedTo });
           return {
-            content: [{ type: "text" as const, text: `Started background memory consolidation (job ${res.id}).` }],
-            details: { action: "run", ok: true, id: res.id },
+            content: [{ type: "text" as const, text: res.message || "Skipped background memory consolidation (trivial session)." }],
+            details: {
+              action: "run",
+              ok: true,
+              skipped: true,
+              attribution: res.attribution,
+              watermarkAdvancedTo: res.watermarkAdvancedTo,
+            },
+          };
+        }
+        if (res.started) {
+          log.info("memory_dream_tool_started", { id: res.id, attribution: res.attribution });
+          const text = res.attribution
+            ? `Started background memory consolidation (job ${res.id}). ${res.attribution}`
+            : `Started background memory consolidation (job ${res.id}).`;
+          return {
+            content: [{ type: "text" as const, text }],
+            details: { action: "run", ok: true, id: res.id, ...(res.attribution ? { attribution: res.attribution } : {}) },
           };
         }
         log.error("memory_dream_tool_start_failed", { error: res.error });
@@ -554,25 +899,50 @@ export function registerDreaming(
           return;
         }
         lastCwd = cwd;
-        const res = runDreamAsync(cwd);
-        if (res.started) {
-          log.info("pidash_memory_dream_started", { id: res.id });
-          pi.events.emit("pidash:memory-dream-result", {
-            requestId,
-            action: "run",
-            ok: true,
-            id: res.id,
-            message: `Started background memory consolidation (job ${res.id}).`,
+        const emitDreamResult = (res: DreamRunOutcome) => {
+          if (res.skipped) {
+            log.info("pidash_memory_dream_skipped", { attribution: res.attribution });
+            pi.events.emit("pidash:memory-dream-result", {
+              requestId,
+              action: "run",
+              ok: true,
+              skipped: true,
+              attribution: res.attribution,
+              watermarkAdvancedTo: res.watermarkAdvancedTo,
+              message: res.message || "Skipped background memory consolidation (trivial session).",
+            });
+          } else if (res.started) {
+            log.info("pidash_memory_dream_started", { id: res.id, attribution: res.attribution });
+            const message = res.attribution
+              ? `Started background memory consolidation (job ${res.id}). ${res.attribution}`
+              : `Started background memory consolidation (job ${res.id}).`;
+            pi.events.emit("pidash:memory-dream-result", {
+              requestId,
+              action: "run",
+              ok: true,
+              id: res.id,
+              ...(res.attribution ? { attribution: res.attribution } : {}),
+              message,
+            });
+          } else {
+            log.warn("pidash_memory_dream_failed", { error: res.error });
+            pi.events.emit("pidash:memory-dream-result", {
+              requestId,
+              action: "run",
+              ok: false,
+              error: res.error,
+              message: `Failed to start memory dreaming: ${res.error || "unknown error"}.`,
+            });
+          }
+        };
+        const maybeRes = runDreamSyncOrAsync(cwd);
+        if (maybeRes instanceof Promise) {
+          void maybeRes.then(emitDreamResult).catch((err) => {
+            log.warn("pidash_memory_dream_failed", { error: err instanceof Error ? err.message : String(err) });
+            emitDreamResult({ started: false, id: "", error: err instanceof Error ? err.message : String(err) });
           });
         } else {
-          log.warn("pidash_memory_dream_failed", { error: res.error });
-          pi.events.emit("pidash:memory-dream-result", {
-            requestId,
-            action: "run",
-            ok: false,
-            error: res.error,
-            message: `Failed to start memory dreaming: ${res.error || "unknown error"}.`,
-          });
+          emitDreamResult(maybeRes);
         }
       });
       if (typeof unsub === "function") unsubPidashDream = unsub;
@@ -620,7 +990,9 @@ export function registerDreaming(
     if ((event as any).reason && (event as any).reason !== "quit") return;
 
     try {
-      runDreamAsync(lastCwd);
+      void runDreamAsync(lastCwd).catch((err) => {
+        fileLog("dreaming", "error", "dreaming", "shutdown dream failed", err);
+      });
     } catch (err) {
       fileLog("dreaming", "error", "dreaming", "shutdown dream failed", err);
     }

@@ -1604,7 +1604,11 @@ function readMemoryStateReadOnly(mainRoot: string): {
   };
 }
 
-export function collectMemory(cwd: string) {
+export function collectMemory(
+  cwd: string,
+  deps?: PidashApiDeps,
+  opts: { remoteCaller?: boolean } = {},
+) {
   const mainRoot = resolveMainRootReadOnly(cwd);
   const memoryDir = path.join(mainRoot, ".pi", "memory");
   const memoryExists = fs.existsSync(memoryDir);
@@ -1636,6 +1640,8 @@ export function collectMemory(cwd: string) {
     }
   }
 
+  const decisionModel = deps ? collectDecisionModel(deps, cwd, opts) : null;
+
   return {
     cwd,
     topicCount: topics.length,
@@ -1651,6 +1657,16 @@ export function collectMemory(cwd: string) {
     pendingPromotionsCount,
     lastLint,
     provenance,
+    ...(decisionModel
+      ? {
+          decisionModel: {
+            enabled: decisionModel.enabled,
+            provider: decisionModel.provider,
+            modelId: decisionModel.modelId,
+            telemetry: decisionModel.stats.memoryTelemetry,
+          },
+        }
+      : {}),
     topics,
   };
 }
@@ -2421,6 +2437,7 @@ export function collectDecisionModel(
     modelId,
     timeoutMs,
     stats,
+    memoryTelemetry: stats.memoryTelemetry,
   };
 }
 
@@ -3521,7 +3538,7 @@ export function createPidashApiRouter(deps: PidashApiDeps) {
           return;
         }
         case "/api/memory": {
-          sendJson(res, 200, collectMemory(cwd));
+          sendJson(res, 200, collectMemory(cwd, deps, { remoteCaller }));
           return;
         }
         case "/api/review": {
@@ -3569,7 +3586,7 @@ export function createPidashApiRouter(deps: PidashApiDeps) {
           const crons = collectCrons(cwd);
           const settingsAll = collectSettings(cwd, null, null);
           const settingsOverrides = settingsAll.settings.filter((s) => s.source !== "D");
-          const memory = collectMemory(cwd);
+          const memory = collectMemory(cwd, deps, { remoteCaller });
           const review = collectReview(cwd);
           const trail = collectTrail(cwd, sessionParam);
           const skills = collectSkills(deps, cwd);

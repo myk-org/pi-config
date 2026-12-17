@@ -25,7 +25,12 @@ import { registerStreamLoopGuard } from "./stream-loop-guard.js";
 import { registerToolArgGuard } from "./tool-arg-guard.js";
 import { ensureGlobalSettingsDefaults, getSetting, registerProjectSettings } from "./project-settings.js";
 import { appendSessionUsage } from "./usage-recording.js";
-import { registerDecisionModelRuntime } from "../shared/decision-model.js";
+import {
+  type DecisionModelRegistryLike,
+  getDecisionModelStats,
+  registerDecisionModelRuntime,
+  resolveDecisionModelConfig,
+} from "../shared/decision-model.js";
 import { registerRules } from "./rules.js";
 import { registerSessionValidation } from "./session-validation.js";
 import { registerTmpCleanup } from "./tmp-cleanup.js";
@@ -100,16 +105,25 @@ export default function (pi: ExtensionAPI) {
   // Set global session ID FIRST so all fileLog callers get per-session files.
   // Seed missing schema defaults into ~/.pi/pi-config-settings.json once per interactive TUI startup.
   let seededGlobalDefaults = false;
+  let lastModelRegistry: DecisionModelRegistryLike | null = null;
   pi.on("session_start", (_event, ctx) => {
     const reason = (_event as any)?.reason ?? "unknown";
     const sid = ctx.sessionManager?.getSessionId?.();
     log.info("session_start", reason, sid ?? "?");
     if (sid) setGlobalSessionId(sid);
+    if ((ctx as any)?.modelRegistry) {
+      lastModelRegistry = (ctx as any).modelRegistry;
+    }
     if (!seededGlobalDefaults && hasInteractiveTui(ctx)) {
       const seedResult = ensureGlobalSettingsDefaults({ interactive: true });
       if (seedResult.skippedReason !== "write_error") {
         seededGlobalDefaults = true;
       }
+    }
+  });
+  pi.on("before_agent_start", (_event, ctx) => {
+    if ((ctx as any)?.modelRegistry) {
+      lastModelRegistry = (ctx as any).modelRegistry;
     }
   });
 
@@ -164,6 +178,8 @@ export default function (pi: ExtensionAPI) {
       const usageMatch = report.match(/# Project Memory \[([0-9]+)%[^\]]*\]/);
       const lint = loadLastLintSummary(cwd);
       const provenance = summarizeMemoryProvenance(cwd);
+      const dmConfig = resolveDecisionModelConfig(cwd);
+      const dmStats = getDecisionModelStats();
       pi.events.emit("pidash:memory-status", {
         ...(requestId ? { requestId } : {}),
         topics,
@@ -171,6 +187,12 @@ export default function (pi: ExtensionAPI) {
         report,
         lint,
         provenance,
+        decisionModel: {
+          enabled: dmConfig.enabled,
+          provider: dmConfig.provider,
+          modelId: dmConfig.modelId,
+          telemetry: dmStats.memoryTelemetry,
+        },
       });
       log.info("pidash_memory_status_sent", { topics: topics.length });
     } catch (e: any) {
@@ -555,8 +577,13 @@ export default function (pi: ExtensionAPI) {
   registerMagicKeywords(pi);
   // Opt-in background read-only advisor/watchdog model (default disabled) (#1419).
   registerAdvisor(pi);
-  // Wire opt-in decision-model runtime settings + usage recording (#1857).
-  registerDecisionModelRuntime({ getSetting: (cwd, key) => getSetting(cwd, key as any), appendSessionUsage });
+  // Wire opt-in decision-model runtime settings + usage recording (#1857, #1855).
+  registerDecisionModelRuntime({
+    getSetting: (cwd, key) => getSetting(cwd, key as any),
+    appendSessionUsage,
+    pi,
+    getModelRegistry: () => lastModelRegistry,
+  });
   // Git-backed per-turn file snapshots with /undo and /redo (#1449).
   registerSnapshots(pi);
   // Human Q&A reader overlay (/qa, Alt+Q), 1-key quoting, and buried-answer hint (#1453).

@@ -21,6 +21,7 @@ export function MemoryPanel({ sendCmd, onMessage, notify }: Props) {
   const [dreaming, setDreaming] = useState(false);
   const [reportOpen, setReportOpen] = useState(true);
   const [lintOpen, setLintOpen] = useState(false);
+  const [decisionOpen, setDecisionOpen] = useState(false);
   const pendingDreamReqRef = useRef<string | null>(null);
   const dreamTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
@@ -109,6 +110,26 @@ export function MemoryPanel({ sendCmd, onMessage, notify }: Props) {
     }
     return lines.join("\n");
   }, [status?.lint, status?.provenance]);
+
+  const decisionCopyText = useMemo(() => {
+    const dm = status?.decisionModel;
+    if (!dm) return "";
+    const t = dm.telemetry;
+    const lines = [
+      `Decision Model: ${dm.enabled ? "enabled" : "disabled"}${dm.provider && dm.modelId ? ` (${dm.provider}/${dm.modelId})` : ""}`,
+    ];
+    if (t) {
+      lines.push(
+        `Contradiction verifications: ${t.contradictionVerifications} (detected: ${t.contradictionsDetected})`,
+        `Blocked injection writes: ${t.blockedInjectionWrites}`,
+        `Standing rejections: ${t.standingRejections}`,
+        `Skipped trivial dreams: ${t.skippedTrivialDreams}`,
+        `Filtered noise procedures: ${t.filteredNoiseProcedures}`,
+        `Promotion classifications: ${t.promotionClassifications}`,
+      );
+    }
+    return lines.join("\n");
+  }, [status?.decisionModel]);
 
   const header = (
     <div className="flex items-center justify-between gap-2 flex-wrap">
@@ -248,6 +269,53 @@ export function MemoryPanel({ sendCmd, onMessage, notify }: Props) {
               {status.provenance && (
                 <div>
                   Quotes — Verified: {status.provenance.verifiedQuotes} · Unverified: {status.provenance.unverifiedQuotes} · With session: {status.provenance.withSourceSession}
+                </div>
+              )}
+            </div>
+          )}
+        </div>
+      )}
+
+      {status.decisionModel && (
+        <div className="min-w-0" data-section="memory-decision-model">
+          <div className="flex items-center justify-between gap-2 mb-1">
+            <button
+              type="button"
+              aria-expanded={decisionOpen}
+              onClick={() => setDecisionOpen((v) => !v)}
+              className="flex items-center gap-1 text-[11px] font-medium text-foreground hover:underline min-w-0"
+            >
+              {decisionOpen ? <ChevronDown className="h-3 w-3 shrink-0" /> : <ChevronRight className="h-3 w-3 shrink-0" />}
+              <span className="truncate">
+                Decision Model ({status.decisionModel.enabled ? "on" : "off"})
+              </span>
+            </button>
+            {decisionCopyText && (
+              <CopyButton
+                text={decisionCopyText}
+                title="Copy memory decision-model telemetry"
+                onCopied={() => notify?.("Copied memory decision-model telemetry")}
+              />
+            )}
+          </div>
+          {decisionOpen && (
+            <div className="text-[10px] text-muted-foreground space-y-1 p-2 rounded-md bg-card border border-border">
+              <div>
+                Model:{" "}
+                <span className="font-mono text-foreground">
+                  {status.decisionModel.provider && status.decisionModel.modelId
+                    ? `${status.decisionModel.provider}/${status.decisionModel.modelId}`
+                    : "(not configured)"}
+                </span>
+              </div>
+              {status.decisionModel.telemetry && (
+                <div>
+                  Contradictions Checked: {status.decisionModel.telemetry.contradictionVerifications} ·
+                  Blocked Injections: {status.decisionModel.telemetry.blockedInjectionWrites} ·
+                  Standing Rejected: {status.decisionModel.telemetry.standingRejections} ·
+                  Skipped Dreams: {status.decisionModel.telemetry.skippedTrivialDreams} ·
+                  Filtered Procedures: {status.decisionModel.telemetry.filteredNoiseProcedures} ·
+                  Promotions Classified: {status.decisionModel.telemetry.promotionClassifications}
                 </div>
               )}
             </div>
