@@ -59,9 +59,11 @@ import {
   getCategoryLabelForKey,
   isSecretNoChange,
   isSecretSettingKey,
+  isUnionedSecurityListKey,
   registerSettingsTuiCommand,
   resolveModelKeySubmenu,
   resolveSecretPrefill,
+  resolveUnionedSecurityList,
   shouldShowHostResourcesHint,
   sourceGlyph,
   type ModelSelectItem,
@@ -177,6 +179,25 @@ function formatItemValue(
   return isGlobalOnlyInProject ? theme.fg("dim", displayValue) : displayValue;
 }
 
+function resolveTuiScopeSetting(
+  cwd: string,
+  key: string,
+  editScope: SettingsScope,
+  snapshot?: SettingsSourceSnapshot,
+): { value: unknown; source: SettingSource } | null {
+  if (editScope === "project" && isUnionedSecurityListKey(key)) {
+    const layers = snapshot
+      ? {
+          global: (snapshot.global ?? {}) as Record<string, unknown>,
+          project: (snapshot.project ?? {}) as Record<string, unknown>,
+        }
+      : undefined;
+    const unioned = resolveUnionedSecurityList(cwd, key, layers);
+    return { value: unioned.value, source: unioned.source };
+  }
+  return resolveSettingForScope(cwd, key, editScope, snapshot);
+}
+
 /**
  * Build a hover preview tooltip for a `/pi-config-settings` row showing full description,
  * environment variable name, and full `env` / `project` / `global` / `default` scope breakdown.
@@ -197,7 +218,15 @@ export function buildSettingRowTooltip(
 
   const snapshot = opts?.snapshot ?? loadSettingsSourceSnapshot(cwd);
   const editScope = opts?.editScope ?? "project";
-  const resolved = resolveSettingForScope(cwd, key, editScope, snapshot);
+  const unioned = editScope === "project" && isUnionedSecurityListKey(key)
+    ? resolveUnionedSecurityList(cwd, key, {
+        global: (snapshot.global ?? {}) as Record<string, unknown>,
+        project: (snapshot.project ?? {}) as Record<string, unknown>,
+      })
+    : null;
+  const resolved = unioned
+    ? { value: unioned.value, source: unioned.source }
+    : resolveSettingForScope(cwd, key, editScope, snapshot);
   const envVal = getSettingEnvValue(key);
   const projectRaw = def.global_only
     ? undefined
@@ -210,8 +239,12 @@ export function buildSettingRowTooltip(
   const fmtLayer = (val: unknown, unsetLabel = "(unset)"): string =>
     val === undefined ? fg("dim", unsetLabel) : formatValue(key, val, def);
 
-  const markActive = (src: SettingSource): string =>
-    src === effectiveSource ? fg("accent", " ← active") : "";
+  const markActive = (src: SettingSource): string => {
+    if (effectiveSource === "P+G" && (src === "P" || src === "G")) {
+      return fg("accent", " ← active (unioned)");
+    }
+    return src === effectiveSource ? fg("accent", " ← active") : "";
+  };
 
   const lines: string[] = [];
   if (def.description) {
@@ -230,11 +263,18 @@ export function buildSettingRowTooltip(
   const projectText = def.global_only
     ? fg("dim", "(n/a — global-only)")
     : fmtLayer(projectRaw);
+  const projectNote =
+    unioned && !unioned.projectTrusted && projectRaw !== undefined
+      ? fg("warning", " (ignored — tracked)")
+      : markActive("P");
   const envLabel = def.env ? `env (${def.env})` : "env";
-  lines.push(`${fg("success", "P")} ${fg("muted", "project:")} ${projectText}${markActive("P")}`);
+  lines.push(`${fg("success", "P")} ${fg("muted", "project:")} ${projectText}${projectNote}`);
   lines.push(`${fg("warning", "E")} ${fg("muted", `${envLabel}:`)} ${fmtLayer(envVal)}${markActive("E")}`);
   lines.push(`${fg("accent", "G")} ${fg("muted", "global:")}  ${fmtLayer(globalRaw)}${markActive("G")}`);
   lines.push(`${fg("dim", "D")} ${fg("muted", "default:")} ${fmtLayer(defaultVal)}${markActive("D")}`);
+  if (unioned && effectiveSource === "P+G") {
+    lines.push(`${fg("accent", "P+G")} ${fg("muted", "effective:")} ${formatValue(key, unioned.value, def)}`);
+  }
 
   return {
     title: def.global_only ? `${key} (global-only)` : key,
@@ -253,7 +293,7 @@ export function refreshItem(
 ): void {
   const def = SETTINGS_KEYS[item.id];
   if (!def) return;
-  const resolved = resolveSettingForScope(cwd, item.id, editScope);
+  const resolved = resolveTuiScopeSetting(cwd, item.id, editScope);
   if (!resolved) return;
   const isGlobalOnlyInProject = Boolean(def.global_only && editScope === "project");
   const displayValue = formatItemValue(item.id, resolved.value, def, theme, isGlobalOnlyInProject);
@@ -311,7 +351,7 @@ export function buildCategoryItems(
     if (!def) continue;
 
     // Strictly respect active editScope: Global never leaks Project overrides.
-    const resolved = resolveSettingForScope(cwd, key, editScope, snapshot);
+    const resolved = resolveTuiScopeSetting(cwd, key, editScope, snapshot);
     if (!resolved) continue;
     const isGlobalOnlyInProject = Boolean(def.global_only && editScope === "project");
     const displayValue = formatItemValue(key, resolved.value, def, theme, isGlobalOnlyInProject);

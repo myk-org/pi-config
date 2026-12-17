@@ -730,6 +730,48 @@ describe("MemoryPanel (#1481)", () => {
     assert.match(view.container.textContent ?? "", /Verified: 2/);
     assert.match(view.container.textContent ?? "", /Unverified: 1/);
   });
+
+  it("renders collapsible Decision Model telemetry section with Copy button (#1855)", async () => {
+    const view = await mountPanel(MemoryPanel);
+    await view.emit({
+      type: "memory-status",
+      usagePct: 24,
+      topics: [{ name: "lessons", entryCount: 3, hotness: 5, newestEntry: "" }],
+      report: "# Project Memory [24%]",
+      decisionModel: {
+        enabled: true,
+        provider: "mock-provider",
+        modelId: "mock-classifier-v1",
+        telemetry: {
+          contradictionVerifications: 6,
+          contradictionsDetected: 2,
+          standingRejections: 1,
+          blockedInjectionWrites: 3,
+          skippedTrivialDreams: 4,
+          filteredNoiseProcedures: 8,
+          promotionClassifications: 5,
+        },
+      },
+    });
+
+    const toggle = elements(view.container, "button").find((b) => b.textContent.includes("Decision Model (on)"));
+    assert.ok(toggle, "Decision Model section toggle rendered");
+    assert.equal(toggle.getAttribute("aria-expanded"), "false", "collapsed by default");
+    assert.ok(
+      elements(view.container, "button").find((b) => b.getAttribute("title") === "Copy memory decision-model telemetry"),
+      "visible Copy button on MemoryPanel Decision Model section",
+    );
+
+    await clickEl(toggle);
+    assert.equal(toggle.getAttribute("aria-expanded"), "true");
+    const body = view.container.textContent ?? "";
+    assert.match(body, /mock-provider\/mock-classifier-v1/);
+    assert.match(body, /Contradictions Checked:\s*6/);
+    assert.match(body, /Blocked Injections:\s*3/);
+    assert.match(body, /Skipped Dreams:\s*4/);
+    assert.match(body, /Filtered Procedures:\s*8/);
+    assert.match(body, /Promotions Classified:\s*5/);
+  });
 });
 
 describe("ComsPanel (#1481)", () => {
@@ -1655,6 +1697,15 @@ describe("DecisionModelSection (#1857, #1858)", () => {
               lastAttribution: "[decision-model: google/gemini-decision-2 · suggest:ts-expert]",
               lastRoutedAt: "2026-12-17T12:15:00.000Z",
             },
+            memoryTelemetry: {
+              contradictionVerifications: 7,
+              contradictionsDetected: 2,
+              standingRejections: 3,
+              blockedInjectionWrites: 1,
+              skippedTrivialDreams: 4,
+              filteredNoiseProcedures: 9,
+              promotionClassifications: 5,
+            },
           },
         }),
       };
@@ -1693,6 +1744,12 @@ describe("DecisionModelSection (#1857, #1858)", () => {
       assert.match(text, /Input Tokens:\s*6400/);
       assert.match(text, /\$0\.000640/);
       assert.match(text, /HTTP 503: upstream timeout/);
+      assert.match(text, /Contradictions Checked:\s*7\s*\(2 found\)/);
+      assert.match(text, /Blocked Injections:\s*1/);
+      assert.match(text, /Skipped Dreams:\s*4/);
+      assert.match(text, /Filtered Procedures:\s*9/);
+      assert.match(text, /Standing Rejected:\s*3/);
+      assert.match(text, /Promotions Classified:\s*5/);
       assert.match(text, /Advisor Pre-Gate/);
       assert.match(text, /Skipped Clean:\s*7/);
       assert.match(text, /Escalated:\s*2/);

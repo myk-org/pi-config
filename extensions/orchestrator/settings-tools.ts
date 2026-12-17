@@ -39,7 +39,6 @@ import {
   isOrderSensitiveDeepEqual,
   nearestRealPath,
   readSettingsFile,
-  resolveSetting,
   updateSettingsTransaction,
   validateProjectSettingsWriteTarget,
   validateSetting,
@@ -48,7 +47,6 @@ import {
   CATEGORIES,
   buildSettingBreakdown,
   maskSettingValue,
-  sanitizeSettingValueForModel,
   type SettingBreakdown,
 } from "./settings-tui-helpers.js";
 
@@ -350,7 +348,7 @@ export function registerSettingsTools(pi: ExtensionAPI): void {
     namespace: TOOL_NAMESPACES.runtime,
     annotations: READ_ONLY_LOCAL_ANNOTATIONS,
     description:
-      "Inspect pi-config settings (effective value, per-scope project/env/global/default breakdown, active source P/E/G/D, global_only flag, and description). Query a single key, filter by category, or pass only_overrides=true to list all non-default overrides.",
+      "Inspect pi-config settings (effective value, per-scope project/env/global/default breakdown, active source P/G/P+G/E/D, global_only flag, and description). Query a single key, filter by category, or pass only_overrides=true to list all non-default overrides.",
     parameters: Type.Object({
       key: Type.Optional(
         Type.String({
@@ -628,7 +626,7 @@ export function registerSettingsTools(pi: ExtensionAPI): void {
 
           if (action === "reset" && !hadOld) {
             log.debug("settings_set_reset_noop", { key, scope });
-            const resolved = resolveSetting(cwd, key);
+            const resolved = buildSettingBreakdown(cwd, key);
             const payload = {
               ok: true,
               changed: false,
@@ -636,7 +634,7 @@ export function registerSettingsTools(pi: ExtensionAPI): void {
               key,
               scope,
               file: scopeFile,
-              effective: resolved ? sanitizeSettingValueForModel(key, resolved.value, def) : undefined,
+              effective: resolved?.effective,
               source: resolved?.source,
               message: `"${key}" is already unset in ${scope} scope — no changes made.`,
             };
@@ -785,7 +783,7 @@ export function registerSettingsTools(pi: ExtensionAPI): void {
             /* ignore listener errors */
           }
 
-          const after = resolveSetting(cwd, key);
+          const after = buildSettingBreakdown(cwd, key);
           log.info("settings_set_applied", {
             key,
             scope,
@@ -802,7 +800,7 @@ export function registerSettingsTools(pi: ExtensionAPI): void {
             key,
             scope,
             file: result.file,
-            effective: after ? sanitizeSettingValueForModel(key, after.value, def) : undefined,
+            effective: after?.effective,
             source: after?.source,
             ...(clearedPairedKey ? { cleared_paired_key: clearedPairedKey } : {}),
           };

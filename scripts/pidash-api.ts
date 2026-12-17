@@ -102,6 +102,7 @@ import type { ReviewState, ReviewSubject } from "../extensions/orchestrator/pi-c
 import {
   getApprovalHmacKeyPath,
   readApprovalHmacKey,
+  resolveEffectiveRestrictedFoldersScopesReadOnly,
   resolveProjectDbIdentity,
   verifyApprovalSignature,
 } from "../extensions/orchestrator/restricted-folders.ts";
@@ -1604,7 +1605,11 @@ function readMemoryStateReadOnly(mainRoot: string): {
   };
 }
 
-export function collectMemory(cwd: string) {
+export function collectMemory(
+  cwd: string,
+  deps?: PidashApiDeps,
+  opts: { remoteCaller?: boolean } = {},
+) {
   const mainRoot = resolveMainRootReadOnly(cwd);
   const memoryDir = path.join(mainRoot, ".pi", "memory");
   const memoryExists = fs.existsSync(memoryDir);
@@ -1636,6 +1641,8 @@ export function collectMemory(cwd: string) {
     }
   }
 
+  const decisionModel = deps ? collectDecisionModel(deps, cwd, opts) : null;
+
   return {
     cwd,
     topicCount: topics.length,
@@ -1651,6 +1658,16 @@ export function collectMemory(cwd: string) {
     pendingPromotionsCount,
     lastLint,
     provenance,
+    ...(decisionModel
+      ? {
+          decisionModel: {
+            enabled: decisionModel.enabled,
+            provider: decisionModel.provider,
+            modelId: decisionModel.modelId,
+            telemetry: decisionModel.stats.memoryTelemetry,
+          },
+        }
+      : {}),
     topics,
   };
 }
@@ -2421,6 +2438,7 @@ export function collectDecisionModel(
     stats,
     advisorPreGate: stats.advisorPreGate,
     agentRouter: stats.agentRouter,
+    memoryTelemetry: stats.memoryTelemetry,
   };
 }
 
@@ -2429,16 +2447,15 @@ export function collectSecurity(deps: PidashApiDeps, cwd: string, opts: { remote
   const mainRoot = resolveMainRootReadOnly(cwd);
   const projectDbPath = path.join(mainRoot, ".pi", "data", "state.db");
 
-  // Read restricted_folders purely from settings layers so GET /api/security never
-  // opens a writable SQLite handle for floor attestation reconciliation.
+  // Read restricted_folders with read-only monotonic floor projection so GET /api/security
+  // matches runtime enforcement without ever opening a writable SQLite handle.
   const settingsLayers = getCachedSettingsLayers(cwd, { verifyFresh: true });
-  const restrictedFolderSet = new Set<string>();
-  for (const list of [settingsLayers.global.restricted_folders, settingsLayers.project.restricted_folders]) {
-    if (!Array.isArray(list)) continue;
-    for (const entry of list) {
-      if (typeof entry === "string" && entry.trim()) restrictedFolderSet.add(entry.trim());
-    }
-  }
+  const flooredRestricted = resolveEffectiveRestrictedFoldersScopesReadOnly(
+    cwd,
+    Array.isArray(settingsLayers.global.restricted_folders) ? settingsLayers.global.restricted_folders : [],
+    Array.isArray(settingsLayers.project.restricted_folders) ? settingsLayers.project.restricted_folders : [],
+  );
+  const restrictedFolderSet = new Set<string>([...flooredRestricted.global, ...flooredRestricted.project]);
   const { folderApprovals, hostGrants } = countApprovalsReadOnly(cwd, projectDbPath, homeDir);
 
   const layers = loadToolPermissionLayers(cwd);
@@ -3524,7 +3541,7 @@ export function createPidashApiRouter(deps: PidashApiDeps) {
           return;
         }
         case "/api/memory": {
-          sendJson(res, 200, collectMemory(cwd));
+          sendJson(res, 200, collectMemory(cwd, deps, { remoteCaller }));
           return;
         }
         case "/api/review": {
@@ -3572,7 +3589,7 @@ export function createPidashApiRouter(deps: PidashApiDeps) {
           const crons = collectCrons(cwd);
           const settingsAll = collectSettings(cwd, null, null);
           const settingsOverrides = settingsAll.settings.filter((s) => s.source !== "D");
-          const memory = collectMemory(cwd);
+          const memory = collectMemory(cwd, deps, { remoteCaller });
           const review = collectReview(cwd);
           const trail = collectTrail(cwd, sessionParam);
           const skills = collectSkills(deps, cwd);

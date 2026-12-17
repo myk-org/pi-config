@@ -15,6 +15,7 @@ import { createDaemonServer } from "../../../scripts/daemon-shared.ts";
 import { createAsyncAgentRegistry, registerPidashSession, type PiClient } from "../../../scripts/pidash-session-state.ts";
 import { ComsRegistry } from "../../../extensions/coms/coms-registry.ts";
 import { clearSettingsCache, setGlobalSettingsPath } from "../../../extensions/orchestrator/project-settings.ts";
+import { clearTrackedSettingsCache } from "../../../extensions/orchestrator/bash-policy.ts";
 import { entryHash } from "../../../extensions/orchestrator/memory-scoring.ts";
 import { addPersistentApproval } from "../../../extensions/orchestrator/restricted-folders.ts";
 import { addPersistentHostApproval } from "../../../extensions/orchestrator/tool-permissions.ts";
@@ -586,6 +587,66 @@ describe("pidash loopback /api/* surface", () => {
       else process.env.PI_DCO = prevDco;
       if (prevDesktopNotifications === undefined) delete process.env.PI_DESKTOP_NOTIFICATIONS;
       else process.env.PI_DESKTOP_NOTIFICATIONS = prevDesktopNotifications;
+      clearSettingsCache();
+    }
+  });
+
+  it("unions global + project security lists on /api/settings with P+G source and trust-gated tracked exclusion (#1866)", async () => {
+    const projDir = path.join(tmpRoot, "proj-union-1866");
+    fs.mkdirSync(path.join(projDir, ".pi"), { recursive: true });
+    initGitRepo(projDir);
+    fs.writeFileSync(
+      path.join(projDir, ".pi", "pi-config-settings.json"),
+      JSON.stringify({
+        outside_cwd_allowlist: ["/srv/shared", "/srv/project-x"],
+        restricted_folders: ["/rf/project-x"],
+      }),
+      "utf8",
+    );
+    fs.writeFileSync(
+      globalSettingsFile,
+      JSON.stringify({ outside_cwd_allowlist: ["/srv/shared", "/srv/global-a"], restricted_folders: ["/rf/global-a"] }),
+      "utf8",
+    );
+    clearSettingsCache();
+    const router = createPidashApiRouter(makeBaseDeps(tmpRoot));
+    const settingsUrl = (extra = "") => `/api/settings?cwd=${encodeURIComponent(projDir)}${extra}`;
+    try {
+      // Untracked project: unioned effective + P+G source for both keys
+      const res = (await invokeRouter(router, { urlPath: settingsUrl() })).response.json();
+      const oca = res.settings.find((s: any) => s.key === "outside_cwd_allowlist");
+      assert.equal(oca.source, "P+G");
+      assert.deepEqual(oca.effective, ["/srv/shared", "/srv/global-a", "/srv/project-x"]);
+      const rf = res.settings.find((s: any) => s.key === "restricted_folders");
+      assert.equal(rf.source, "P+G");
+      assert.deepEqual(rf.effective, ["/rf/global-a", "/rf/project-x"]);
+
+      // only_overrides=true keeps P+G entries
+      const ov = (await invokeRouter(router, { urlPath: settingsUrl("&only_overrides=true") })).response.json();
+      assert.ok(ov.settings.some((s: any) => s.key === "outside_cwd_allowlist" && s.source === "P+G"));
+
+      // Tracked project file: trust-gated allowlist excluded from effective; restricted_folders stays unioned
+      execFileSync("git", ["add", ".pi/pi-config-settings.json"], { cwd: projDir, env: isolatedGitEnv(), stdio: "ignore" });
+      clearTrackedSettingsCache();
+      const tracked = (await invokeRouter(router, { urlPath: settingsUrl() })).response.json();
+      const toca = tracked.settings.find((s: any) => s.key === "outside_cwd_allowlist");
+      assert.equal(toca.source, "G");
+      assert.deepEqual(toca.effective, ["/srv/shared", "/srv/global-a"]);
+      const trf = tracked.settings.find((s: any) => s.key === "restricted_folders");
+      assert.equal(trf.source, "P+G");
+      assert.deepEqual(trf.effective, ["/rf/global-a", "/rf/project-x"]);
+
+      // Global allowlist removed: tracked-only allowlist reports source D and is excluded from only_overrides
+      fs.writeFileSync(globalSettingsFile, JSON.stringify({ restricted_folders: ["/rf/global-a"] }), "utf8");
+      clearSettingsCache();
+      clearTrackedSettingsCache();
+      const ovTracked = (await invokeRouter(router, { urlPath: settingsUrl("&only_overrides=true") })).response.json();
+      assert.equal(ovTracked.settings.some((s: any) => s.key === "outside_cwd_allowlist"), false);
+      assert.equal(ovTracked.settings.find((s: any) => s.key === "restricted_folders")?.source, "P+G");
+      const dSource = (await invokeRouter(router, { urlPath: settingsUrl() })).response.json();
+      assert.equal(dSource.settings.find((s: any) => s.key === "outside_cwd_allowlist")?.source, "D");
+    } finally {
+      clearTrackedSettingsCache();
       clearSettingsCache();
     }
   });
@@ -1611,6 +1672,15 @@ describe("pidash loopback /api/* surface", () => {
                 lastAttribution: "[decision-model: google/gemini-decision-2 · suggest:ts-expert]",
                 lastRoutedAt: "2026-12-17T10:04:00.000Z",
               },
+              memoryTelemetry: {
+                contradictionVerifications: 4,
+                contradictionsDetected: 1,
+                standingRejections: 2,
+                blockedInjectionWrites: 1,
+                skippedTrivialDreams: 2,
+                filteredNoiseProcedures: 5,
+                promotionClassifications: 3,
+              },
             },
           },
         },
@@ -1657,6 +1727,15 @@ describe("pidash loopback /api/* surface", () => {
                 lastConfidence: 0.92,
                 lastAttribution: "[decision-model: google/gemini-decision-2 · route:python-expert]",
                 lastRoutedAt: "2026-12-17T10:06:00.000Z",
+              },
+              memoryTelemetry: {
+                contradictionVerifications: 2,
+                contradictionsDetected: 1,
+                standingRejections: 0,
+                blockedInjectionWrites: 1,
+                skippedTrivialDreams: 1,
+                filteredNoiseProcedures: 3,
+                promotionClassifications: 1,
               },
             },
           },
@@ -1707,6 +1786,23 @@ describe("pidash loopback /api/* surface", () => {
     assert.equal(dm.agentRouter.fallbacks, 1);
     assert.equal(dm.agentRouter.lastSuggestedAgent, "python-expert");
     assert.equal(dm.agentRouter.lastConfidence, 0.92);
+    assert.equal(dm.memoryTelemetry.contradictionVerifications, 6);
+    assert.equal(dm.memoryTelemetry.contradictionsDetected, 2);
+    assert.equal(dm.memoryTelemetry.blockedInjectionWrites, 2);
+    assert.equal(dm.memoryTelemetry.skippedTrivialDreams, 3);
+    assert.equal(dm.memoryTelemetry.filteredNoiseProcedures, 8);
+    assert.equal(dm.memoryTelemetry.promotionClassifications, 4);
+
+    // /api/memory also surfaces decision-model memory telemetry
+    const memRes = await invokeRouter(router, {
+      urlPath: `/api/memory?cwd=${encodeURIComponent(repoDir)}`,
+    });
+    assert.equal(memRes.response.statusCode, 200);
+    const memBody = memRes.response.json();
+    assert.equal(memBody.decisionModel.telemetry.skippedTrivialDreams, 3);
+    assert.equal(memBody.decisionModel.telemetry.filteredNoiseProcedures, 8);
+    assert.equal(memBody.decisionModel.telemetry.contradictionVerifications, 6);
+    assert.equal(memBody.decisionModel.telemetry.blockedInjectionWrites, 2);
 
     // Remote caller excludes supervised peer stats
     const remoteDmRes = await invokeRouter(router, {
@@ -1735,6 +1831,7 @@ describe("pidash loopback /api/* surface", () => {
     assert.equal(otherDm.stats.lastError, null);
     assert.equal(otherDm.advisorPreGate.skippedClean, 0);
     assert.equal(otherDm.agentRouter.classifications, 0);
+    assert.equal(otherDm.memoryTelemetry.skippedTrivialDreams, 0);
   });
 
   it("includes decision_model summary on /api/security (#1857, #1858)", async () => {

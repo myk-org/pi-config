@@ -3041,6 +3041,8 @@ export function registerPidash(
       lastUsageCacheKey = switchUsage.cacheKey;
       statuspagePort = null;
       statuspageSlug = null;
+      decisionModelStats = undefined;
+      resetDecisionModelStats();
       client.send({
         type: "session_switch",
         sessionId,
@@ -3058,7 +3060,7 @@ export function registerPidash(
         statuspagePort: null,
         statuspageSlug: null,
         trailTokenSavings,
-        decisionModelStats: decisionModelStats ?? null,
+        decisionModelStats: null,
         sessionCostUsd: switchUsage.sessionCostUsd,
         sessionUsageTotals: switchUsage.sessionUsageTotals,
         afkActive,

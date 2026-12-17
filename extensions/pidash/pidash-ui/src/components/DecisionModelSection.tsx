@@ -26,6 +26,16 @@ export interface AgentRouterStatsView {
   lastRoutedAt: string | null;
 }
 
+export interface DecisionModelMemoryTelemetryView {
+  contradictionVerifications: number;
+  contradictionsDetected: number;
+  standingRejections: number;
+  blockedInjectionWrites: number;
+  skippedTrivialDreams: number;
+  filteredNoiseProcedures: number;
+  promotionClassifications: number;
+}
+
 export interface DecisionModelStatsView {
   calls: number;
   flagged: number;
@@ -39,6 +49,7 @@ export interface DecisionModelStatsView {
   lastUpdatedAt: string | null;
   advisorPreGate: AdvisorPreGateStatsView;
   agentRouter: AgentRouterStatsView;
+  memoryTelemetry?: DecisionModelMemoryTelemetryView;
 }
 
 export interface DecisionModelStatusData {
@@ -51,6 +62,7 @@ export interface DecisionModelStatusData {
   stats: DecisionModelStatsView;
   advisorPreGate?: AdvisorPreGateStatsView;
   agentRouter?: AgentRouterStatsView;
+  memoryTelemetry?: DecisionModelMemoryTelemetryView;
 }
 
 export function formatDecisionModelCopyText(status: DecisionModelStatusData | null): string {
@@ -97,10 +109,26 @@ function normalizeAgentRouter(raw: unknown): AgentRouterStatsView {
   };
 }
 
+function normalizeMemoryTelemetry(raw: unknown): DecisionModelMemoryTelemetryView {
+  const r = raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {};
+  const int = (v: unknown) =>
+    typeof v === "number" && Number.isFinite(v) && v >= 0 ? Math.floor(v) : 0;
+  return {
+    contradictionVerifications: int(r.contradictionVerifications),
+    contradictionsDetected: int(r.contradictionsDetected),
+    standingRejections: int(r.standingRejections),
+    blockedInjectionWrites: int(r.blockedInjectionWrites),
+    skippedTrivialDreams: int(r.skippedTrivialDreams),
+    filteredNoiseProcedures: int(r.filteredNoiseProcedures),
+    promotionClassifications: int(r.promotionClassifications),
+  };
+}
+
 function normalizeStats(
   raw: unknown,
   topAdvisorPreGate?: unknown,
   topAgentRouter?: unknown,
+  fallbackTelemetry?: unknown,
 ): DecisionModelStatsView {
   const r = raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {};
   const num = (v: unknown) => (typeof v === "number" && Number.isFinite(v) && v >= 0 ? v : 0);
@@ -117,6 +145,7 @@ function normalizeStats(
     lastUpdatedAt: typeof r.lastUpdatedAt === "string" && r.lastUpdatedAt.trim() ? r.lastUpdatedAt : null,
     advisorPreGate: normalizeAdvisorPreGate(r.advisorPreGate ?? topAdvisorPreGate),
     agentRouter: normalizeAgentRouter(r.agentRouter ?? topAgentRouter),
+    memoryTelemetry: normalizeMemoryTelemetry(r.memoryTelemetry ?? fallbackTelemetry),
   };
 }
 
@@ -166,7 +195,12 @@ export function DecisionModelSection({
       }
       const provider = typeof raw.provider === "string" ? raw.provider.trim() : "";
       const modelId = typeof raw.modelId === "string" ? raw.modelId.trim() : "";
-      const stats = normalizeStats(raw.stats, raw.advisorPreGate, raw.agentRouter);
+      const stats = normalizeStats(
+        raw.stats,
+        raw.advisorPreGate,
+        raw.agentRouter,
+        (raw as Record<string, unknown>).memoryTelemetry,
+      );
       setStatus({
         cwd: typeof raw.cwd === "string" ? raw.cwd : activeCwd ?? "",
         enabled: raw.enabled,
@@ -180,6 +214,7 @@ export function DecisionModelSection({
         stats,
         advisorPreGate: stats.advisorPreGate,
         agentRouter: stats.agentRouter,
+        memoryTelemetry: stats.memoryTelemetry,
       });
     } catch (err) {
       if (seq !== requestSeqRef.current || controller.signal.aborted) return;
@@ -309,6 +344,52 @@ export function DecisionModelSection({
                   Cost: <span className="font-mono text-foreground">{formatCostUsd(status.stats.costUsd)}</span>
                 </div>
               </div>
+              {status.stats.memoryTelemetry && (
+                <div className="pt-1 border-t border-border/60 space-y-1" data-decision-model-memory-telemetry="true">
+                  <div className="font-medium text-foreground">Memory / Dream / Skill Decisions</div>
+                  <div className="grid grid-cols-2 gap-x-2 gap-y-1">
+                    <div>
+                      Contradictions Checked:{" "}
+                      <span className="font-mono text-foreground">
+                        {status.stats.memoryTelemetry.contradictionVerifications}
+                      </span>
+                      {status.stats.memoryTelemetry.contradictionsDetected > 0
+                        ? ` (${status.stats.memoryTelemetry.contradictionsDetected} found)`
+                        : ""}
+                    </div>
+                    <div>
+                      Blocked Injections:{" "}
+                      <span className="font-mono text-foreground">
+                        {status.stats.memoryTelemetry.blockedInjectionWrites}
+                      </span>
+                    </div>
+                    <div>
+                      Skipped Dreams:{" "}
+                      <span className="font-mono text-foreground">
+                        {status.stats.memoryTelemetry.skippedTrivialDreams}
+                      </span>
+                    </div>
+                    <div>
+                      Filtered Procedures:{" "}
+                      <span className="font-mono text-foreground">
+                        {status.stats.memoryTelemetry.filteredNoiseProcedures}
+                      </span>
+                    </div>
+                    <div>
+                      Standing Rejected:{" "}
+                      <span className="font-mono text-foreground">
+                        {status.stats.memoryTelemetry.standingRejections}
+                      </span>
+                    </div>
+                    <div>
+                      Promotions Classified:{" "}
+                      <span className="font-mono text-foreground">
+                        {status.stats.memoryTelemetry.promotionClassifications}
+                      </span>
+                    </div>
+                  </div>
+                </div>
+              )}
               {status.stats.lastError && (
                 <div className="text-red-400 break-all whitespace-pre-wrap">
                   Last Error: <span className="font-mono">{status.stats.lastError}</span>
