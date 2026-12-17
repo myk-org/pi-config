@@ -1430,4 +1430,45 @@ describe("Security hardening fixes from Qodo PR #1861 review (#1856)", () => {
     assert.equal(res.action, "allow");
     assert.ok(res.attribution?.includes(`${TEST_PROVIDER}/${TEST_MODEL}`));
   });
+
+  it("blocks pipeline, subshell, and out-of-order $VAR assignments when classifier flags outside_cwd", async () => {
+    const ws = trackTempDir("sec-pipevar-ws-");
+    const insideFile = path.join(ws, "inside.txt");
+    fs.writeFileSync(insideFile, "ok", "utf8");
+
+    for (const bypassCmd of [
+      `FILE=${insideFile} | cat "$FILE"`,
+      `cat "$FILE"; FILE=${insideFile}`,
+      `(FILE=${insideFile}); cat "$FILE"`,
+      `FILE=${insideFile} echo ok; cat "$FILE"`,
+    ]) {
+      const res = await evaluateBashTwoStage({
+        command: bypassCmd,
+        cwd: ws,
+        outsideCwdMode: "deny",
+        decisionOptions: { config: DECISION_CONFIG_ENABLED },
+        classifyFn: speculativeOutsideClassify,
+      });
+      assert.equal(res.action, "block", `expected scoped/pipeline var bypass to stay blocked: ${bypassCmd}`);
+      assert.ok(res.reason.includes(`${TEST_PROVIDER}/${TEST_MODEL}`));
+    }
+  });
+
+  it("blocks flagged wildcard reads when workspace contains a non-allowlisted escaping symlink", async () => {
+    const ws = trackTempDir("sec-glob-ws-");
+    const outside = trackTempDir("sec-glob-ext-");
+    const extFile = path.join(outside, "hostname");
+    fs.writeFileSync(extFile, "host-secret", "utf8");
+    fs.symlinkSync(extFile, path.join(ws, "z"));
+
+    const res = await evaluateBashTwoStage({
+      command: "cat *",
+      cwd: ws,
+      outsideCwdMode: "deny",
+      decisionOptions: { config: DECISION_CONFIG_ENABLED },
+      classifyFn: speculativeOutsideClassify,
+    });
+    assert.equal(res.action, "block");
+    assert.ok(res.reason.includes(`${TEST_PROVIDER}/${TEST_MODEL}`));
+  });
 });

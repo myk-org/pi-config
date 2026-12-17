@@ -4825,12 +4825,43 @@ function stripSingleQuotedRegions(command: string): string {
 }
 
 /**
+ * Strip both single-quoted and double-quoted regions (replacing interiors with spaces)
+ * so top-level shell control operators (`|`, `||`, `&`, `(`, `)`) can be detected cleanly.
+ */
+function stripAllQuotedRegions(command: string): string {
+  let out = "";
+  let inSingle = false;
+  let inDouble = false;
+  for (let i = 0; i < command.length; i++) {
+    const ch = command[i]!;
+    if (ch === "\\" && !inSingle && i + 1 < command.length) {
+      out += "  ";
+      i++;
+      continue;
+    }
+    if (ch === "'" && !inDouble) {
+      inSingle = !inSingle;
+      out += " ";
+      continue;
+    }
+    if (ch === '"' && !inSingle) {
+      inDouble = !inDouble;
+      out += " ";
+      continue;
+    }
+    out += inSingle || inDouble ? " " : ch;
+  }
+  return out;
+}
+
+/**
  * Return `true` when `command` either uses no shell variable expansions, or every
- * referenced simple `$VAR`/`${VAR}` has a literal (non-dynamic) assignment inside
- * `command` AND `scanBashOutsideCwdTargets` resolved concrete target(s) with zero
- * unresolved expansions (e.g. `FILE=/opt/data/input; cat "$FILE"` where `/opt/data`
- * is allowlisted). Unassigned env vars (e.g. `cat "$OUTSIDE_DIR/secret.txt"`) or
- * parameter-transformation syntax (`${VAR:-...}`) return `false`.
+ * referenced simple `$VAR`/`${VAR}` is strictly guaranteed to be bound by a prior
+ * top-level sequential assignment (`VAR=literal; ...` or `VAR=literal && ...`)
+ * inside `command` with NO pipeline (`|`), conditional (`||`), background (`&`),
+ * subshell (`(...)`), or prefix-scoped (`VAR=x cmd`) ambiguity AND
+ * `scanBashOutsideCwdTargets` resolved concrete target(s) with zero unresolved
+ * expansions (e.g. `FILE=/opt/data/input; cat "$FILE"` where `/opt/data` is allowlisted).
  */
 function allShellVarsLocallyResolved(
   command: string,
@@ -4855,26 +4886,62 @@ function allShellVarsLocallyResolved(
   if (referencedVars.size === 0) return true;
   if (rawScan.unresolved.length > 0 || rawScan.targets.length === 0) return false;
 
-  // Collect literal (non-dynamic) variable assignments from the command segments.
-  const assignedVars = new Set<string>();
   const cleaned = stripUnquotedShellComments(preprocessAnsiCQuotes(command));
+  const unquotedOps = stripAllQuotedRegions(cleaned);
+  // Reject pipelines (`|`, `||`), backgrounding (single `&`), subshells/groups (`(`, `)`, `{`, `}`)
+  // whenever variable expansions are present so subshell/pipeline-scoped assignments cannot mask
+  // an inherited environment variable (e.g. `FILE=inside.txt | cat "$FILE"`).
+  if (/[|(){}]/.test(unquotedOps) || /(?<!&)&(?!&)/.test(unquotedOps)) {
+    return false;
+  }
+
+  // Walk sequential statements strictly left-to-right; only pure standalone literal assignments
+  // (no trailing command word) propagate into subsequent statements.
+  const assignedVars = new Set<string>();
   for (const seg of unquotedSegments(cleaned)) {
-    for (const rawTok of tokenize(seg.text)) {
-      const assign = /^([A-Za-z_][A-Za-z0-9_]*)=(.*)$/.exec(rawTok);
-      if (!assign) continue;
+    const segExpandable = stripSingleQuotedRegions(seg.text);
+    SHELL_VAR_TOKEN_RE.lastIndex = 0;
+    while ((m = SHELL_VAR_TOKEN_RE.exec(segExpandable)) !== null) {
+      const name = m[1] ?? m[2] ?? "";
+      if (!assignedVars.has(name)) {
+        return false;
+      }
+    }
+
+    const tokens = tokenize(seg.text);
+    if (tokens.length === 0) continue;
+    let idx = 0;
+    if (tokens[0] === "export") idx = 1;
+    if (idx >= tokens.length) continue;
+
+    // A statement propagates assignments only if EVERY remaining token is `VAR=literal`.
+    const newlyAssigned: string[] = [];
+    let pureAssignmentStmt = true;
+    for (let i = idx; i < tokens.length; i++) {
+      const assign = /^([A-Za-z_][A-Za-z0-9_]*)=(.*)$/.exec(tokens[i]!);
+      if (!assign) {
+        pureAssignmentStmt = false;
+        break;
+      }
       let val = assign[2]!;
       if ((val.startsWith('"') && val.endsWith('"')) || (val.startsWith("'") && val.endsWith("'"))) {
         val = val.slice(1, -1);
       }
-      if (DYNAMIC_EXPANSION_RE.test(val)) continue;
-      assignedVars.add(assign[1]!);
+      if (DYNAMIC_EXPANSION_RE.test(val)) {
+        pureAssignmentStmt = false;
+        break;
+      }
+      newlyAssigned.push(assign[1]!);
+    }
+    if (pureAssignmentStmt) {
+      for (const name of newlyAssigned) assignedVars.add(name);
     }
   }
-  for (const name of referencedVars) {
-    if (!assignedVars.has(name)) return false;
-  }
+
   return true;
 }
+
+const UNQUOTED_GLOB_OR_BRACE_RE = /[*?[\]{}]/;
 
 /**
  * Deterministic Stage-A verification that every explicit path/token in `command`
@@ -5012,6 +5079,13 @@ function isCommandStrictlyInsideWorkspaceOrExempt(
     }
 
     if (!checkCandidatePath(tok)) return false;
+  }
+
+  // Guard against wildcard/glob expansion (`cat *`, `cat ?`, `cat [a-z]*`) matching a
+  // non-read_write escaping symlink (e.g. `z -> /etc/hostname`) inside the workspace.
+  const hasRestrictedEscapingSymlink = escapingSymlinks.some((sym) => sym.allowlist_mode !== "read_write");
+  if (hasRestrictedEscapingSymlink && UNQUOTED_GLOB_OR_BRACE_RE.test(stripAllQuotedRegions(cleaned))) {
+    return false;
   }
 
   // Guard against any not_allowlisted escaping symlink mention or write through a read_only escaping symlink.
