@@ -95,6 +95,17 @@ Git-backed shadow-tree snapshots are captured before mutating turns (`write`/`ed
 Users can run `/undo` to revert the last mutating turn's working-tree changes and `/redo` to reapply it (last 20 turns per session; configure via `turn_snapshots`).
 
 ---
+
+## Opt-In Decision Model (`decision_model_*`)
+
+Decision-model classification is opt-in (`decision_model_enabled`, default `false` — zero extra tokens when off; configured via
+`decision_model_provider`, `decision_model_id`, and `decision_model_timeout_ms` in `/pi-config-settings` or PiDash, or `PI_DECISION_MODEL_*` env
+vars).
+All input text is secret-redacted via `extensions/shared/chat/chat-redact.ts` before egress, `google` uses the `x-goog-api-key` header (never query
+params), other providers use Pi's `modelRegistry.classify()`, and every error, timeout, or misconfiguration falls back cleanly to static code paths
+without throwing. Inspect live status/counters on PiDash's Decision Model card or `GET /api/decision-model`.
+
+---
 {{/IF}}
 
 {{IF:outside_cwd_access!=allow}}

@@ -618,7 +618,7 @@ interface FooterRenderedSpan {
  * while splitting extension status slots cleanly across 2 lines.
  */
 export function createTwoLineFooterFactory(
-  pi: Partial<Pick<ExtensionAPI, "getSettings" | "getThinkingLevel">>,
+  pi: Partial<Pick<ExtensionAPI, "getSettings" | "getThinkingLevel" | "events">>,
   ctx: any,
   onDispose?: () => void,
 ): (tui: TUI, theme: Theme, footerData: ReadonlyFooterDataProvider) => Component & { dispose(): void } {
@@ -629,6 +629,14 @@ export function createTwoLineFooterFactory(
       if (!disposed) tui.requestRender();
     });
     let cachedUsage: CachedSessionUsage | null = null;
+    const unsubUsage =
+      typeof pi.events?.on === "function"
+        ? pi.events.on("pidash:usage-recorded", () => {
+            if (disposed) return;
+            cachedUsage = null;
+            tui.requestRender();
+          })
+        : undefined;
     let renderedSpans: FooterRenderedSpan[] = [];
     let latestContextSnapshot: ContextTooltipSnapshot | null = null;
 
@@ -690,6 +698,7 @@ export function createTwoLineFooterFactory(
         if (disposed) return;
         disposed = true;
         unsub();
+        if (typeof unsubUsage === "function") unsubUsage();
         detachTooltip();
         onDispose?.();
       },
@@ -947,7 +956,7 @@ export interface TwoLineFooterHandle {
  * extension has replaced our footer in the meantime.
  */
 export function installTwoLineFooter(
-  pi: Partial<Pick<ExtensionAPI, "getSettings" | "getThinkingLevel">>,
+  pi: Partial<Pick<ExtensionAPI, "getSettings" | "getThinkingLevel" | "events">>,
   ctx: any,
   opts?: { argv?: string[]; env?: NodeJS.ProcessEnv },
 ): TwoLineFooterHandle | null {

@@ -905,6 +905,77 @@ def test_usage_db_tracks_per_kind_breakdown(tmp_path: Path) -> None:
     assert set(sess_kinds.keys()) == {"assistant", "subagent", "advisor"}
 
 
+def test_usage_db_tracks_decision_model_kind_and_cost(tmp_path: Path) -> None:
+    """Decision-model usage entries (`kind: 'decision'`, 0 output tokens) roll up everywhere (#1857)."""
+    sessions_dir = tmp_path / "sessions"
+    (sessions_dir / "--workspace-decision--").mkdir(parents=True)
+    db_path = tmp_path / "usage.db"
+
+    decision_entry = (
+        json.dumps({
+            "type": "usage",
+            "id": "u-dec-1",
+            "parentId": "turn-1",
+            "timestamp": "2026-05-10T09:04:00Z",
+            "kind": "decision",
+            "provider": "google",
+            "model": "gemini-decision-2",
+            "note": "bash-policy",
+            "usage": {
+                "input": 10000,
+                "output": 0,
+                "cacheRead": 0,
+                "cacheWrite": 0,
+                "totalTokens": 10000,
+                "cost": {"input": 0.001, "output": 0.0, "cacheRead": 0.0, "cacheWrite": 0.0, "total": 0.001},
+            },
+        })
+        + "\n"
+    )
+
+    (sessions_dir / "--workspace-decision--" / "session.jsonl").write_text(
+        _session_header("sess-decision", "/workspace/decision", "2026-05-10T09:00:00Z")
+        + _assistant_turn(
+            ts="2026-05-10T09:01:00Z",
+            provider="anthropic",
+            model="claude-sonnet-4-5",
+            inp=500,
+            out=100,
+            cost_total=0.25,
+        )
+        + decision_entry,
+        encoding="utf-8",
+    )
+
+    data = usage_db.sync_and_query_usage(period="all", db_path=db_path, sessions_dir=sessions_dir, force=True)
+    assert data["totals"]["cost_usd"] == pytest.approx(0.251)
+    assert data["totals"]["turns"] == 2
+    assert data["totals"]["input_tokens"] == 10500
+    assert data["totals"]["output_tokens"] == 100
+
+    models = {(m["provider"], m["model"]): m for m in data["models"]}
+    assert ("google", "gemini-decision-2") in models
+    assert models[("google", "gemini-decision-2")]["cost_usd"] == pytest.approx(0.001)
+    assert models[("google", "gemini-decision-2")]["input_tokens"] == 10000
+    assert models[("google", "gemini-decision-2")]["output_tokens"] == 0
+
+    kinds = {k["kind"]: k for k in data["kinds"]}
+    assert set(kinds.keys()) == {"assistant", "decision"}
+    assert kinds["decision"]["cost_usd"] == pytest.approx(0.001)
+    assert kinds["decision"]["input_tokens"] == 10000
+    assert kinds["decision"]["turns"] == 1
+
+    proj = data["projects"][0]
+    assert proj["cost_usd"] == pytest.approx(0.251)
+    proj_kinds = {k["kind"]: k for k in proj["kinds"]}
+    assert proj_kinds["decision"]["cost_usd"] == pytest.approx(0.001)
+
+    sess = proj["sessions"][0]
+    assert sess["cost_usd"] == pytest.approx(0.251)
+    sess_kinds = {k["kind"]: k for k in sess["kinds"]}
+    assert sess_kinds["decision"]["cost_usd"] == pytest.approx(0.001)
+
+
 def test_usage_db_migrates_legacy_schema_without_kind_column(tmp_path: Path) -> None:
     sessions_dir = tmp_path / "sessions"
     (sessions_dir / "--workspace-legacy--").mkdir(parents=True)

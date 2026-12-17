@@ -864,6 +864,36 @@
     "default": true,
     "group": "Security"
   },
+  "decision_model_enabled": {
+    "description": "Enable opt-in decision model (single-prefill classifier) for semantic gating and routing with strict fallback to static code paths",
+    "type": "bool",
+    "env": "PI_DECISION_MODEL_ENABLED",
+    "default": false,
+    "group": "Decision Model"
+  },
+  "decision_model_provider": {
+    "description": "Provider for the opt-in decision model (e.g. google, openrouter, opencode, openai, typesafe; empty = unconfigured)",
+    "type": "string",
+    "env": "PI_DECISION_MODEL_PROVIDER",
+    "default": "",
+    "group": "Decision Model"
+  },
+  "decision_model_id": {
+    "description": "Model ID for the opt-in decision model (e.g. gemini-decision-2, google/gemini-decision-2, gpt-6-luna, jev-latest; empty = unconfigured)",
+    "type": "string",
+    "env": "PI_DECISION_MODEL_ID",
+    "default": "",
+    "group": "Decision Model"
+  },
+  "decision_model_timeout_ms": {
+    "description": "Timeout in milliseconds for decision model calls before falling back to static code paths (500-30000)",
+    "type": "int",
+    "env": "PI_DECISION_MODEL_TIMEOUT_MS",
+    "default": 2500,
+    "min": 500,
+    "max": 30000,
+    "group": "Decision Model"
+  },
   "project_tmp_max_size": {
     "description": "Sweep .pi/tmp at session start when it grows above this size. Accepts 2G, 2GB, 2GiB, 2048M, 100M, 1.5G; a bare number is MB (2048 = 2G). '0' disables the sweep. An unparsable value logs a warning and deletes nothing.",
     "type": "string",

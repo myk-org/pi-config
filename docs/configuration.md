@@ -272,6 +272,74 @@ export PI_ADVISOR_MODEL="google/gemini-2.5-flash"
 export PI_ADVISOR_INTERVAL_TURNS=5
 ```
 
+## Decision Model
+
+All four decision-model settings live in the `Decision Model` category and are editable in both `/pi-config-settings` (terminal TUI) and PiDash `SettingsPanel` (no terminal-only lockout). All input text and question strings are scrubbed by `extensions/shared/chat/chat-redact.ts` before any external call, `provider === "google"` sends Pi's resolved Google key (`auth.json` or `GEMINI_API_KEY`) strictly via the `x-goog-api-key` header (never a query parameter) to `POST https://generativelanguage.googleapis.com/v1beta/decisions`, and all other providers delegate to Pi 1.10's native `ctx.modelRegistry.classify()`. On any error, timeout, missing auth, or misconfiguration, `classifyDecision()` returns `{ ok: false, fallbackReason }` and never throws so consumers fall back to their static code paths. Live config and counters are exposed on read-only `GET /api/decision-model` (and summarized on `/api/settings` and `/api/security`) without leaking API keys or raw inputs.
+
+### `decision_model_enabled`
+
+| Parameter | Type | Default | Environment variable | Description | Effect |
+|---|---|---|---|---|---|
+| `decision_model_enabled` | boolean | `false` | `PI_DECISION_MODEL_ENABLED` | Enables the opt-in unified decision-model classifier client. | Defaults to `false` so zero external classifier requests or extra tokens are spent unless explicitly enabled. |
+
+```json
+{
+  "decision_model_enabled": true
+}
+```
+
+```bash
+export PI_DECISION_MODEL_ENABLED=true
+```
+
+### `decision_model_provider`
+
+| Parameter | Type | Default | Environment variable | Description | Effect |
+|---|---|---|---|---|---|
+| `decision_model_provider` | string | `""` | `PI_DECISION_MODEL_PROVIDER` | Provider name for decision-model classification (for example `google`, `openrouter`, `opencode`, `openai`, `typesafe`). | Leading/trailing whitespace is trimmed. `google` routes to Google's Decisions REST endpoint with `x-goog-api-key`; other providers delegate to `ctx.modelRegistry.classify()`. Empty string causes a clean `unconfigured` fallback. |
+
+```json
+{
+  "decision_model_provider": "google"
+}
+```
+
+```bash
+export PI_DECISION_MODEL_PROVIDER="google"
+```
+
+### `decision_model_id`
+
+| Parameter | Type | Default | Environment variable | Description | Effect |
+|---|---|---|---|---|---|
+| `decision_model_id` | string | `""` | `PI_DECISION_MODEL_ID` | Classifier model identifier (for example `gemini-decision-2`, `google/gemini-decision-2`, `gpt-6-luna`, `jev-latest`). | Leading/trailing whitespace is trimmed. With `provider === "google"`, an optional leading `google/` prefix is stripped before calling the Decisions REST API. Empty string causes a clean `unconfigured` fallback. |
+
+```json
+{
+  "decision_model_id": "gemini-decision-2"
+}
+```
+
+```bash
+export PI_DECISION_MODEL_ID="gemini-decision-2"
+```
+
+### `decision_model_timeout_ms`
+
+| Parameter | Type | Default | Environment variable | Description | Effect |
+|---|---|---|---|---|---|
+| `decision_model_timeout_ms` | integer `500`-`30000` | `2500` | `PI_DECISION_MODEL_TIMEOUT_MS` | Request timeout in milliseconds enforced via `AbortController` before falling back to static code paths. | Bounds worst-case decision-model latency; timeouts record a fallback counter increment and return `{ ok: false, fallbackReason: "timeout" }`. |
+
+```json
+{
+  "decision_model_timeout_ms": 2500
+}
+```
+
+```bash
+export PI_DECISION_MODEL_TIMEOUT_MS=2500
+```
+
 ## Provider Registration & Model Routing
 
 ### `agent_provider`
