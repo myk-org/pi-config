@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { ChevronDown, ChevronRight, Cpu, RefreshCw } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { CopyButton } from "@/components/CopyButton";
@@ -130,8 +130,15 @@ export function DecisionModelSection({ activeCwd }: { activeCwd?: string | null 
   const [status, setStatus] = useState<DecisionModelStatusData | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const requestSeqRef = useRef(0);
+  const abortRef = useRef<AbortController | null>(null);
 
   const fetchStatus = useCallback(async () => {
+    abortRef.current?.abort();
+    const controller = new AbortController();
+    abortRef.current = controller;
+    const seq = ++requestSeqRef.current;
+
     setLoading(true);
     setError(null);
     try {
@@ -139,11 +146,13 @@ export function DecisionModelSection({ activeCwd }: { activeCwd?: string | null 
         activeCwd && activeCwd.trim()
           ? `/api/decision-model?cwd=${encodeURIComponent(activeCwd.trim())}`
           : "/api/decision-model";
-      const res = await fetch(url, { cache: "no-store" });
+      const res = await fetch(url, { cache: "no-store", signal: controller.signal });
+      if (seq !== requestSeqRef.current || controller.signal.aborted) return;
       if (!res.ok) {
         throw new Error(`HTTP ${res.status}`);
       }
       const raw = (await res.json()) as Partial<DecisionModelStatusData> | null;
+      if (seq !== requestSeqRef.current || controller.signal.aborted) return;
       if (!raw || typeof raw !== "object" || typeof raw.enabled !== "boolean") {
         setStatus(null);
         return;
@@ -166,16 +175,22 @@ export function DecisionModelSection({ activeCwd }: { activeCwd?: string | null 
         agentRouter: stats.agentRouter,
       });
     } catch (err) {
+      if (seq !== requestSeqRef.current || controller.signal.aborted) return;
       const message = err instanceof Error ? err.message : String(err);
       setError(message);
       log.debug("failed to fetch /api/decision-model", { error: message });
     } finally {
-      setLoading(false);
+      if (seq === requestSeqRef.current) {
+        setLoading(false);
+      }
     }
   }, [activeCwd]);
 
   useEffect(() => {
     void fetchStatus();
+    return () => {
+      abortRef.current?.abort();
+    };
   }, [fetchStatus]);
 
   const badgeLabel = !status

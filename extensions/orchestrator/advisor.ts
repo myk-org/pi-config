@@ -761,13 +761,144 @@ export function parseAdvisorResponse(rawText: string): AdvisorVerdict {
   return { status: "clean" };
 }
 
+export interface AdvisorPreGatePayload {
+  text: string;
+  maxIncludedSeq: number;
+}
+
+const MAX_PREGATE_HEADER_CHARS = 2_500;
+
+/**
+ * Build a compact, strictly bounded (`<= MAX_TRANSCRIPT_CHARS`) pre-gate payload
+ * prioritizing the newest turns so metadata or earlier turns never crowd out the
+ * latest activity, and returning `maxIncludedSeq` so clean skips only commit the
+ * watermark for turns actually inspected (#1858).
+ */
+export function buildAdvisorPreGatePayload(
+  latestUserGoal: string,
+  deltaTurns: readonly TurnDeltaEntry[],
+  meta?: AdvisorContextMeta,
+): AdvisorPreGatePayload {
+  const nonce = randomBytes(8).toString("hex");
+  const headerObj: Record<string, unknown> = {};
+  if (latestUserGoal) {
+    headerObj.userGoal = escapeUntrustedDelimiter(latestUserGoal.slice(0, MAX_GOAL_CHARS), nonce);
+  }
+  if (latestUserGoal || meta?.goalStatus) {
+    const status: GoalStatus = meta?.goalStatus ?? "open";
+    headerObj.goalStatus = {
+      status,
+      ...(status === "answered" && meta?.goalAnswerSnippet
+        ? {
+            answerSnippet: escapeUntrustedDelimiter(
+              toOneLineSnippet(meta.goalAnswerSnippet, MAX_ANSWER_SNIPPET_CHARS),
+              nonce,
+            ),
+          }
+        : {}),
+    };
+  }
+  if (meta?.askUserDecision) {
+    headerObj.askUserDecision = escapeUntrustedDelimiter(
+      toOneLineSnippet(meta.askUserDecision, MAX_ASK_USER_SNIPPET_CHARS),
+      nonce,
+    );
+  }
+  if (meta?.activeTasks && meta.activeTasks.length > 0) {
+    headerObj.activeTasks = meta.activeTasks.slice(0, MAX_ACTIVE_TASKS).map((t) => ({
+      id: escapeUntrustedDelimiter(String(t.id), nonce),
+      status: escapeUntrustedDelimiter(String(t.status), nonce),
+      subject: escapeUntrustedDelimiter(toOneLineSnippet(t.subject, MAX_TASK_SUBJECT_CHARS), nonce),
+      ...(t.assignee === "user" ? { assignee: "user" as const } : {}),
+    }));
+  }
+
+  let headerJson = JSON.stringify(headerObj);
+  if (headerJson.length > MAX_PREGATE_HEADER_CHARS) {
+    delete headerObj.activeTasks;
+    headerJson = JSON.stringify(headerObj);
+    if (headerJson.length > MAX_PREGATE_HEADER_CHARS && typeof headerObj.userGoal === "string") {
+      headerObj.userGoal = (headerObj.userGoal as string).slice(0, 600);
+      headerJson = JSON.stringify(headerObj);
+    }
+  }
+
+  const wrapperBaseLen = `{"meta":${headerJson},"turns":[]}`.length;
+  const turnsBudget = Math.max(512, MAX_TRANSCRIPT_CHARS - wrapperBaseLen);
+
+  // Pack turns from newest backwards so the latest turns are never truncated away.
+  const selectedNewestFirst: Array<{ seq: number; encoded: string }> = [];
+  let usedTurnChars = 0;
+
+  for (let i = deltaTurns.length - 1; i >= 0; i -= 1) {
+    const t = deltaTurns[i]!;
+    const entry = {
+      turnIndex: t.turnIndex,
+      trigger: t.trigger ?? "human",
+      outcome: t.outcome,
+      hadError: t.hadError,
+      assistant: escapeUntrustedDelimiter(t.assistantSnippet, nonce),
+      tools: t.tools.map((tool) => ({
+        name: escapeUntrustedDelimiter(tool.name, nonce),
+        isError: tool.isError,
+        output: escapeUntrustedDelimiter(tool.snippet || "(no text output)", nonce),
+      })),
+    };
+    let encoded = JSON.stringify(entry);
+    const sep = selectedNewestFirst.length > 0 ? 1 : 0;
+
+    if (usedTurnChars + sep + encoded.length > turnsBudget) {
+      if (selectedNewestFirst.length === 0) {
+        const trimmedEntry = {
+          turnIndex: entry.turnIndex,
+          trigger: entry.trigger,
+          outcome: entry.outcome,
+          hadError: entry.hadError,
+          assistant: entry.assistant.slice(0, Math.max(200, Math.floor(turnsBudget / 2))),
+          tools: entry.tools.slice(-4).map((tool) => ({
+            name: tool.name,
+            isError: tool.isError,
+            output: tool.output.slice(0, 160),
+          })),
+        };
+        encoded = JSON.stringify(trimmedEntry);
+        if (encoded.length > turnsBudget) {
+          encoded = JSON.stringify({
+            turnIndex: entry.turnIndex,
+            trigger: entry.trigger,
+            outcome: entry.outcome,
+            hadError: entry.hadError,
+            assistant: entry.assistant.slice(0, Math.max(80, turnsBudget - 160)),
+            tools: [],
+          });
+        }
+        selectedNewestFirst.push({ seq: t.seq, encoded });
+        usedTurnChars += encoded.length;
+      }
+      break;
+    }
+
+    selectedNewestFirst.push({ seq: t.seq, encoded });
+    usedTurnChars += sep + encoded.length;
+  }
+
+  const chronological = selectedNewestFirst.reverse();
+  const maxIncludedSeq =
+    chronological.length > 0 ? chronological[chronological.length - 1]!.seq : 0;
+  const text = `{"meta":${headerJson},"turns":[${chronological.map((c) => c.encoded).join(",")}]}`;
+  return {
+    text: text.length > MAX_TRANSCRIPT_CHARS ? text.slice(-MAX_TRANSCRIPT_CHARS) : text,
+    maxIncludedSeq,
+  };
+}
+
 /**
  * Extract a strictly bounded transcript delta payload (`<= MAX_TRANSCRIPT_CHARS`)
- * for the opt-in decision-model pre-gate (#1858).
+ * preserving the newest tail when an assembled context exceeds the bound (#1858).
  */
 export function buildAdvisorPreGateInput(context: Context): string {
   const raw = extractTextFromContent(context.messages?.[0]?.content).trim();
-  return raw.length > MAX_TRANSCRIPT_CHARS ? raw.slice(0, MAX_TRANSCRIPT_CHARS) : raw;
+  return raw.length > MAX_TRANSCRIPT_CHARS ? raw.slice(-MAX_TRANSCRIPT_CHARS) : raw;
 }
 
 /**
@@ -1103,7 +1234,7 @@ export function registerAdvisor(pi: ExtensionAPI, opts: AdvisorOptions = {}): vo
     const model = resolved.model;
     const provider = String(model.provider);
     const modelId = model.id;
-    const context = buildAdvisorContext(snapshotGoal, deltaTurns, {
+    const contextMeta: AdvisorContextMeta = {
       ...(snapshotGoal
         ? {
             goalStatus: snapshotGoalStatus,
@@ -1112,7 +1243,8 @@ export function registerAdvisor(pi: ExtensionAPI, opts: AdvisorOptions = {}): vo
         : {}),
       askUserDecision: snapshotAskUserDecision,
       activeTasks,
-    });
+    };
+    const context = buildAdvisorContext(snapshotGoal, deltaTurns, contextMeta);
     const startedAt = Date.now();
     const preGateEnabled = Boolean(getSetting(cwd, "decision_model_enabled"));
     const preGateThreshold =
@@ -1152,7 +1284,7 @@ export function registerAdvisor(pi: ExtensionAPI, opts: AdvisorOptions = {}): vo
         let preGateAttribution: string | undefined;
 
         if (preGateEnabled) {
-          const preGateInput = buildAdvisorPreGateInput(context);
+          const preGatePayload = buildAdvisorPreGatePayload(snapshotGoal, deltaTurns, contextMeta);
           let preGateRes: DecisionResult;
           try {
             preGateRes = await classifyFn(
@@ -1162,7 +1294,7 @@ export function registerAdvisor(pi: ExtensionAPI, opts: AdvisorOptions = {}): vo
                 pi: pi as unknown as PiAppendUsageLike,
               },
               {
-                state: preGateInput,
+                state: preGatePayload.text,
                 questions: { [ADVISOR_PREGATE_QUESTION_ID]: ADVISOR_PREGATE_QUESTION },
               },
               {
@@ -1205,7 +1337,9 @@ export function registerAdvisor(pi: ExtensionAPI, opts: AdvisorOptions = {}): vo
               const probability = ans.probability;
               const durationMs = Date.now() - startedAt;
               if (probability < preGateThreshold) {
-                state.lastReviewedSeq = Math.max(state.lastReviewedSeq, reviewedUpTo);
+                if (preGatePayload.maxIncludedSeq > 0) {
+                  state.lastReviewedSeq = Math.max(state.lastReviewedSeq, preGatePayload.maxIncludedSeq);
+                }
                 const estimatedTokensSaved = estimateAdvisorTokensSaved(context);
                 const attribution = formatDecisionModelAttribution(
                   preGateRes.provider,

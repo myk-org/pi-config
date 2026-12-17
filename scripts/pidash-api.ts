@@ -2383,7 +2383,6 @@ export function collectDecisionModel(
   const mainRoot = tryRealPath(resolveMainRootReadOnly(cwd));
 
   const matchedSessionStats: DecisionModelRuntimeStats[] = [];
-  const allSessionStats: DecisionModelRuntimeStats[] = [];
   for (const client of deps.getPiClients().values()) {
     const s = client.session;
     if (opts.remoteCaller && (s.supervisedPeer === true || s.localhostOnly === true)) {
@@ -2391,7 +2390,6 @@ export function collectDecisionModel(
     }
     const sanitized = sanitizeDecisionModelStats(s.decisionModelStats);
     if (!sanitized) continue;
-    allSessionStats.push(sanitized);
     const sessionRoot = s.projectRoot
       ? tryRealPath(s.projectRoot)
       : s.cwd
@@ -2407,8 +2405,6 @@ export function collectDecisionModel(
     stats = aggregateDecisionModelStats(matchedSessionStats);
   } else if (typeof deps.getDecisionModelStats === "function") {
     stats = sanitizeDecisionModelStats(deps.getDecisionModelStats()) ?? createEmptyDecisionModelStats();
-  } else if (allSessionStats.length > 0) {
-    stats = aggregateDecisionModelStats(allSessionStats);
   } else {
     stats = createEmptyDecisionModelStats();
   }

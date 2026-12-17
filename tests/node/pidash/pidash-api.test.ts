@@ -1761,6 +1761,67 @@ describe("pidash loopback /api/* surface", () => {
     assert.equal(statusRes.response.json().decisionModel.stats.calls, 8);
   });
 
+  it("scopes /api/decision-model runtime stats strictly to matching project sessions", async () => {
+    const repoA = path.join(tmpRoot, "repo-a");
+    const repoB = path.join(tmpRoot, "repo-b");
+    fs.mkdirSync(repoA, { recursive: true });
+    fs.mkdirSync(repoB, { recursive: true });
+
+    const clients = new Map<string, any>([
+      [
+        "s-repo-b",
+        {
+          session: {
+            sessionId: "s-repo-b",
+            pid: 2002,
+            cwd: repoB,
+            projectRoot: repoB,
+            branch: "main",
+            model: "example-model",
+            startedAt: "2026-12-17T10:00:00.000Z",
+            lastActivity: Date.now(),
+            active: true,
+            decisionModelStats: {
+              calls: 9,
+              flagged: 4,
+              fallbacks: 1,
+              totalLatencyMs: 900,
+              avgLatencyMs: 100,
+              totalInputTokens: 5000,
+              totalTokens: 5000,
+              costUsd: 0.001,
+              lastError: "repo-b error",
+              lastUpdatedAt: "2026-12-17T10:05:00.000Z",
+              advisorPreGate: {
+                skippedClean: 6,
+                escalated: 2,
+                fallbacks: 1,
+                estimatedTokensSaved: 2400,
+                lastAttribution: "[decision-model: provider/model · skip-clean]",
+                lastDecisionAt: "2026-12-17T10:05:00.000Z",
+              },
+            },
+          },
+        },
+      ],
+    ]);
+
+    const router = createPidashApiRouter(
+      makeBaseDeps(repoA, {
+        getPiClients: () => clients,
+      }),
+    );
+
+    const resA = await invokeRouter(router, {
+      urlPath: `/api/decision-model?cwd=${encodeURIComponent(repoA)}`,
+    });
+    assert.equal(resA.response.statusCode, 200);
+    const dataA = resA.response.json();
+    assert.equal(dataA.stats.calls, 0);
+    assert.equal(dataA.stats.lastError, null);
+    assert.equal(dataA.advisorPreGate.skippedClean, 0);
+  });
+
   it("rolls up kind='decision' rows in /api/usage across totals, models, kinds (By Source), projects, and sessions (#1857)", async () => {
     const dbPath = path.join(tmpRoot, "usage-decision.db");
     const db = new DatabaseSync(dbPath);

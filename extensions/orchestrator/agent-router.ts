@@ -19,6 +19,7 @@ import {
   clampDecisionTimeoutMs,
   formatDecisionModelAttribution,
   recordAgentRouterOutcome,
+  redactDecisionKey,
   type DecisionCallContext,
   type DecisionCallOptions,
   type DecisionChoiceQuestion,
@@ -75,6 +76,10 @@ export function buildSpecialistAgentChoiceQuestion(
     const desc = typeof agent?.description === "string" ? toSingleLine(agent.description, MAX_AGENT_DESC_CHARS) : "";
     if (!name || !desc) continue;
     if (isInternalReviewerAgent(name)) continue;
+    if (redactDecisionKey(name) !== name) {
+      log.warn("agent_router_skipped_secret_name", { source: agent.source });
+      continue;
+    }
     byName.set(name, { ...agent, name, description: desc });
   }
 
@@ -441,7 +446,7 @@ export async function observeSubagentRouting(
   opts: ObserveSubagentRoutingOptions = {},
 ): Promise<RoutingHintVerdict | null> {
   try {
-    if (process.env.PI_SUBAGENT_CHILD === "1") {
+    if (process.env.PI_SUBAGENT_CHILD === "1" || opts.signal?.aborted) {
       opts.onVerdict?.(null);
       return null;
     }
@@ -455,7 +460,7 @@ export async function observeSubagentRouting(
       ...opts,
       requestedAgent: cleanRequested,
     });
-    if (!route) {
+    if (!route || opts.signal?.aborted) {
       opts.onVerdict?.(null);
       return null;
     }

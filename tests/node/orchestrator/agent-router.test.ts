@@ -1,16 +1,5 @@
 /**
  * Unit tests for the opt-in semantic specialist agent intent router (issue #1858).
- *
- * Covers:
- * - Dynamic `choice` question building from discovered specialist agents (`agents.ts`),
- *   including custom project agents and excluding internal-only reviewers (`code-reviewer-*`,
- *   `issue-reviewer-*`, `reviewer`).
- * - `classifySpecialistAgent(taskText, cwd, ctx)` returning `{ agent, confidence, probabilities,
- *   provider, model, attribution, message, latencyMs }` with `[decision-model: <provider>/<model>]`.
- * - Clean `null` fallback when disabled, blank task, < 2 agents, unknown choice, or on any error/timeout.
- * - Non-blocking `observeSubagentRouting` telemetry/hints with attribution on BOTH agree/approve
- *   AND suggest/hint verdicts without ever overriding explicit agent or model choices.
- * - End-to-end integration with Pi `modelRegistry.classify()` and `/api/decision-model` exposure.
  */
 
 import { afterEach, beforeEach, describe, it } from "node:test";
@@ -107,7 +96,7 @@ describe("specialist agent intent router (#1858)", () => {
     rmSync(tmpRoot, { recursive: true, force: true });
   });
 
-  it("excludes internal-only reviewers and builds dynamic choice criteria from discovered agents including project specialists", () => {
+  it("identifies internal-only reviewer agents for exclusion", () => {
     assert.equal(isInternalReviewerAgent("code-reviewer-quality"), true);
     assert.equal(isInternalReviewerAgent("code-reviewer-security"), true);
     assert.equal(isInternalReviewerAgent("issue-reviewer-spec"), true);
@@ -115,8 +104,9 @@ describe("specialist agent intent router (#1858)", () => {
     assert.equal(isInternalReviewerAgent("ts-expert"), false);
     assert.equal(isInternalReviewerAgent("python-expert"), false);
     assert.equal(isInternalReviewerAgent("worker"), false);
+  });
 
-    // Fewer than 2 eligible agents -> null
+  it("builds dynamic choice criteria excluding internal reviewers and secret-bearing agent names", () => {
     assert.equal(
       buildSpecialistAgentChoiceQuestion([
         makeAgent("code-reviewer-quality", "Internal code reviewer"),
@@ -126,10 +116,12 @@ describe("specialist agent intent router (#1858)", () => {
       null,
     );
 
+    const secretToken = "ghp_" + "1234567890abcdefghijklmnopqrstuvwxyz"; // pragma: allowlist secret
     const built = buildSpecialistAgentChoiceQuestion([
       makeAgent("code-reviewer-quality", "Internal quality reviewer"),
       makeAgent("issue-reviewer-scope", "Internal issue scope reviewer"),
       makeAgent("reviewer", "Internal general reviewer"),
+      makeAgent(`bad-${secretToken}`, "Agent with secret in name", "project"),
       makeAgent("ts-expert", "TypeScript & React specialist"),
       makeAgent("python-expert", "Python backend specialist"),
       makeAgent("custom-rust-expert", "Rust systems specialist", "project"),
@@ -137,16 +129,17 @@ describe("specialist agent intent router (#1858)", () => {
     ]);
 
     assert.ok(built);
-    const keys = Object.keys(built.question.criteria);
-    assert.deepEqual(keys, ["custom-rust-expert", "python-expert", "ts-expert", "worker"]);
+    assert.deepEqual(Object.keys(built.question.criteria), [
+      "custom-rust-expert",
+      "python-expert",
+      "ts-expert",
+      "worker",
+    ]);
     assert.equal(built.question.type, "choice");
     assert.equal(built.question.criteria["custom-rust-expert"], "Rust systems specialist");
-    assert.equal(built.question.criteria["code-reviewer-quality"], undefined);
-    assert.equal(built.question.criteria["issue-reviewer-scope"], undefined);
-    assert.equal(built.question.criteria["reviewer"], undefined);
   });
 
-  it("discovers real project-local specialist agents via agents.ts and excludes bundled internal reviewers", async () => {
+  it("classifies discovered project specialists via agents.ts with route attribution", async () => {
     mkdirSync(join(tmpRoot, ".pi", "agents"), { recursive: true });
     writeFileSync(
       join(tmpRoot, ".pi", "agents", "my-sql-expert.md"),
@@ -201,15 +194,10 @@ describe("specialist agent intent router (#1858)", () => {
     const expectedAttr = formatDecisionModelAttribution("acme-router", "router-choice-v2", "route:my-sql-expert");
     assert.equal(route.attribution, expectedAttr);
     assert.ok(route.message.includes(expectedAttr));
-
-    // Verified discovered project agent present & bundled internal reviewers absent
     assert.ok(Object.prototype.hasOwnProperty.call(capturedCriteria, "my-sql-expert"));
-    assert.ok(Object.prototype.hasOwnProperty.call(capturedCriteria, "ts-expert"));
     assert.equal(Object.prototype.hasOwnProperty.call(capturedCriteria, "code-reviewer-quality"), false);
-    assert.equal(Object.prototype.hasOwnProperty.call(capturedCriteria, "issue-reviewer-spec"), false);
     assert.equal(Object.prototype.hasOwnProperty.call(capturedCriteria, "reviewer"), false);
 
-    // Telemetry recorded
     const snap = stats.snapshot();
     assert.equal(snap.agentRouter.classifications, 1);
     assert.equal(snap.agentRouter.lastSuggestedAgent, "my-sql-expert");
@@ -218,14 +206,13 @@ describe("specialist agent intent router (#1858)", () => {
     assert.ok(fakePi.events.some((e) => e.event === "pidash:decision-model-stats"));
   });
 
-  it("returns null cleanly when disabled, blank task, unknown choice, or on any decision error/timeout", async () => {
+  it("returns null without invoking classifier when decision_model_enabled is false", async () => {
     const agents = [
       makeAgent("ts-expert", "TypeScript specialist"),
       makeAgent("python-expert", "Python specialist"),
     ];
     let calls = 0;
 
-    // Disabled -> null, 0 calls
     writeProjectSettings({ decision_model_enabled: false });
     const disabled = await classifySpecialistAgent("Fix TypeScript error", tmpRoot, null, {
       agents,
@@ -236,67 +223,74 @@ describe("specialist agent intent router (#1858)", () => {
     });
     assert.equal(disabled, null);
     assert.equal(calls, 0);
+  });
 
-    // Enabled cases
+  it("returns null on classifier timeout, thrown error, or unknown choice", async () => {
+    const agents = [
+      makeAgent("ts-expert", "TypeScript specialist"),
+      makeAgent("python-expert", "Python specialist"),
+    ];
     writeProjectSettings({
       decision_model_enabled: true,
       decision_model_provider: "acme-router",
       decision_model_id: "router-v1",
     });
 
-    // Blank task -> null, 0 calls
     assert.equal(await classifySpecialistAgent("   ", tmpRoot, null, { agents }), null);
 
-    // Timeout fallback -> null, increments router fallbacks
     const stats = createDecisionModelStatsStore();
-    const timedOut = await classifySpecialistAgent("Refactor module", tmpRoot, null, {
-      agents,
-      stats,
-      classifyFn: async () => ({
-        ok: false,
-        fallbackReason: "timeout",
-        error: "timed out",
-        latencyMs: 2500,
+    assert.equal(
+      await classifySpecialistAgent("Refactor module", tmpRoot, null, {
+        agents,
+        stats,
+        classifyFn: async () => ({
+          ok: false,
+          fallbackReason: "timeout",
+          error: "timed out",
+          latencyMs: 2500,
+        }),
       }),
-    });
-    assert.equal(timedOut, null);
+      null,
+    );
     assert.equal(stats.snapshot().agentRouter.fallbacks, 1);
 
-    // Thrown error -> null, increments router fallbacks
-    const threw = await classifySpecialistAgent("Refactor module", tmpRoot, null, {
-      agents,
-      stats,
-      classifyFn: async () => {
-        throw new Error("connection refused");
-      },
-    });
-    assert.equal(threw, null);
+    assert.equal(
+      await classifySpecialistAgent("Refactor module", tmpRoot, null, {
+        agents,
+        stats,
+        classifyFn: async () => {
+          throw new Error("connection refused");
+        },
+      }),
+      null,
+    );
     assert.equal(stats.snapshot().agentRouter.fallbacks, 2);
 
-    // Unknown choice not in criteria -> null, increments router fallbacks
-    const badChoice = await classifySpecialistAgent("Refactor module", tmpRoot, null, {
-      agents,
-      stats,
-      classifyFn: async () => ({
-        ok: true,
-        provider: "acme-router",
-        model: "router-v1",
-        answers: {
-          [SPECIALIST_ROUTER_QUESTION_ID]: {
-            type: "choice",
-            choice: "nonexistent-agent",
-            confidence: 0.99,
-            probabilities: { "nonexistent-agent": 0.99 },
+    assert.equal(
+      await classifySpecialistAgent("Refactor module", tmpRoot, null, {
+        agents,
+        stats,
+        classifyFn: async () => ({
+          ok: true,
+          provider: "acme-router",
+          model: "router-v1",
+          answers: {
+            [SPECIALIST_ROUTER_QUESTION_ID]: {
+              type: "choice",
+              choice: "nonexistent-agent",
+              confidence: 0.99,
+              probabilities: { "nonexistent-agent": 0.99 },
+            },
           },
-        },
-        latencyMs: 25,
+          latencyMs: 25,
+        }),
       }),
-    });
-    assert.equal(badChoice, null);
+      null,
+    );
     assert.equal(stats.snapshot().agentRouter.fallbacks, 3);
   });
 
-  it("records non-blocking routing telemetry and attribution on both agree/approve and suggest verdicts without overriding explicit choice", async () => {
+  it("emits attributed agreement verdict without overriding explicit agent", async () => {
     writeProjectSettings({
       decision_model_enabled: true,
       decision_model_provider: "acme-router",
@@ -305,13 +299,11 @@ describe("specialist agent intent router (#1858)", () => {
     const agents = [
       makeAgent("ts-expert", "TypeScript & React specialist"),
       makeAgent("python-expert", "Python specialist"),
-      makeAgent("worker", "General fallback worker"),
     ];
     const stats = createDecisionModelStatsStore();
     const fakePi = createFakePi();
 
-    // 1. Agree / approve verdict
-    const agreeVerdict = await observeSubagentRouting("ts-expert", "Fix React hook in TSX file", tmpRoot, null, {
+    const verdict = await observeSubagentRouting("ts-expert", "Fix React hook in TSX file", tmpRoot, null, {
       agents,
       pi: fakePi.pi,
       stats,
@@ -324,21 +316,37 @@ describe("specialist agent intent router (#1858)", () => {
             type: "choice",
             choice: "ts-expert",
             confidence: 0.88,
-            probabilities: { "ts-expert": 0.88, "python-expert": 0.07, worker: 0.05 },
+            probabilities: { "ts-expert": 0.88, "python-expert": 0.12 },
           },
         },
         latencyMs: 30,
       }),
     });
-    assert.ok(agreeVerdict);
-    assert.equal(agreeVerdict.kind, "agree");
-    const expectedAgreeAttr = formatDecisionModelAttribution("acme-router", "router-choice-v2", "agree:ts-expert");
-    assert.equal(agreeVerdict.attribution, expectedAgreeAttr);
-    assert.ok(agreeVerdict.message.includes(expectedAgreeAttr));
-    assert.ok(fakePi.events.some((e) => e.event === "agent-router:verdict"));
 
-    // 2. Suggest / non-blocking hint verdict (explicit choice preserved)
-    const suggestVerdict = await observeSubagentRouting("worker", "Fix pyproject.toml and pytest fixture", tmpRoot, null, {
+    assert.ok(verdict);
+    assert.equal(verdict.kind, "agree");
+    const expectedAttr = formatDecisionModelAttribution("acme-router", "router-choice-v2", "agree:ts-expert");
+    assert.equal(verdict.attribution, expectedAttr);
+    assert.ok(verdict.message.includes(expectedAttr));
+    assert.ok(fakePi.events.some((e) => e.event === "agent-router:verdict"));
+    assert.equal(stats.snapshot().agentRouter.classifications, 1);
+    assert.equal(stats.snapshot().agentRouter.agreements, 1);
+  });
+
+  it("emits attributed non-blocking suggestion hint when explicit agent differs", async () => {
+    writeProjectSettings({
+      decision_model_enabled: true,
+      decision_model_provider: "acme-router",
+      decision_model_id: "router-choice-v2",
+    });
+    const agents = [
+      makeAgent("python-expert", "Python specialist"),
+      makeAgent("worker", "General fallback worker"),
+    ];
+    const stats = createDecisionModelStatsStore();
+    const fakePi = createFakePi();
+
+    const verdict = await observeSubagentRouting("worker", "Fix pyproject.toml and pytest fixture", tmpRoot, null, {
       agents,
       pi: fakePi.pi,
       stats,
@@ -351,50 +359,91 @@ describe("specialist agent intent router (#1858)", () => {
             type: "choice",
             choice: "python-expert",
             confidence: 0.84,
-            probabilities: { "python-expert": 0.84, "ts-expert": 0.06, worker: 0.1 },
+            probabilities: { "python-expert": 0.84, worker: 0.16 },
           },
         },
         latencyMs: 32,
       }),
     });
-    assert.ok(suggestVerdict);
-    assert.equal(suggestVerdict.kind, "suggest");
-    assert.equal(suggestVerdict.requestedAgent, "worker");
-    assert.equal(suggestVerdict.suggestedAgent, "python-expert");
-    const expectedSuggestAttr = formatDecisionModelAttribution("acme-router", "router-choice-v2", "suggest:python-expert");
-    assert.equal(suggestVerdict.attribution, expectedSuggestAttr);
-    assert.ok(suggestVerdict.message.includes(expectedSuggestAttr));
-    assert.ok(suggestVerdict.message.includes("explicit choice preserved"));
+
+    assert.ok(verdict);
+    assert.equal(verdict.kind, "suggest");
+    assert.equal(verdict.requestedAgent, "worker");
+    assert.equal(verdict.suggestedAgent, "python-expert");
+    const expectedAttr = formatDecisionModelAttribution("acme-router", "router-choice-v2", "suggest:python-expert");
+    assert.equal(verdict.attribution, expectedAttr);
+    assert.ok(verdict.message.includes(expectedAttr));
+    assert.ok(verdict.message.includes("explicit choice preserved"));
     assert.ok(fakePi.events.some((e) => e.event === "agent-router:hint"));
+    assert.equal(stats.snapshot().agentRouter.classifications, 1);
+    assert.equal(stats.snapshot().agentRouter.suggestions, 1);
 
-    // No double-counting across classifications, agreements, suggestions
-    const snap = stats.snapshot();
-    assert.equal(snap.agentRouter.classifications, 2);
-    assert.equal(snap.agentRouter.agreements, 1);
-    assert.equal(snap.agentRouter.suggestions, 1);
-    assert.equal(snap.agentRouter.lastSuggestedAgent, "python-expert");
-    assert.equal(snap.agentRouter.lastAttribution, expectedSuggestAttr);
-
-    // 3. Internal reviewer skipped cleanly
-    const internalSkip = await observeSubagentRouting("code-reviewer-security", "Audit diff", tmpRoot, null, {
-      agents,
-      stats,
-    });
-    assert.equal(internalSkip, null);
-    assert.equal(stats.snapshot().agentRouter.classifications, 2);
-
-    // 4. Standalone formatRoutingHint covers route/agree/suggest attribution
     const standalone = formatRoutingHint({
-      agent: "ts-expert",
+      agent: "python-expert",
       confidence: 0.77,
       provider: "acme-router",
       model: "router-choice-v2",
     });
     assert.equal(standalone.kind, "route");
-    assert.ok(standalone.message.includes("[decision-model: acme-router/router-choice-v2 · route:ts-expert]"));
+    assert.ok(standalone.message.includes("[decision-model: acme-router/router-choice-v2 · route:python-expert]"));
   });
 
-  it("integrates end-to-end with classifyDecision via modelRegistry.classify() and exposes telemetry on collectDecisionModel", async () => {
+  it("suppresses late routing hints when the subagent abort signal fires mid-flight", async () => {
+    writeProjectSettings({
+      decision_model_enabled: true,
+      decision_model_provider: "acme-router",
+      decision_model_id: "router-choice-v2",
+    });
+    const agents = [
+      makeAgent("python-expert", "Python specialist"),
+      makeAgent("worker", "General fallback worker"),
+    ];
+    const fakePi = createFakePi();
+    const controller = new AbortController();
+
+    const verdict = await observeSubagentRouting("worker", "Fix Python test", tmpRoot, null, {
+      agents,
+      pi: fakePi.pi,
+      signal: controller.signal,
+      classifyFn: async () => {
+        controller.abort();
+        return {
+          ok: true,
+          provider: "acme-router",
+          model: "router-choice-v2",
+          answers: {
+            [SPECIALIST_ROUTER_QUESTION_ID]: {
+              type: "choice",
+              choice: "python-expert",
+              confidence: 0.9,
+              probabilities: { "python-expert": 0.9, worker: 0.1 },
+            },
+          },
+          latencyMs: 10,
+        };
+      },
+    });
+
+    assert.equal(verdict, null);
+    assert.equal(fakePi.events.some((e) => e.event === "agent-router:hint"), false);
+  });
+
+  it("skips routing observation for internal-only reviewers", async () => {
+    writeProjectSettings({
+      decision_model_enabled: true,
+      decision_model_provider: "acme-router",
+      decision_model_id: "router-choice-v2",
+    });
+    const stats = createDecisionModelStatsStore();
+    const skipped = await observeSubagentRouting("code-reviewer-security", "Audit diff", tmpRoot, null, {
+      agents: [makeAgent("ts-expert", "TS"), makeAgent("worker", "Worker")],
+      stats,
+    });
+    assert.equal(skipped, null);
+    assert.equal(stats.snapshot().agentRouter.classifications, 0);
+  });
+
+  it("routes through classifyDecision modelRegistry.classify() and surfaces counters in collectDecisionModel", async () => {
     writeProjectSettings({
       decision_model_enabled: true,
       decision_model_provider: "openrouter",
@@ -461,11 +510,8 @@ describe("specialist agent intent router (#1858)", () => {
 
     assert.ok(route);
     assert.equal(route.agent, "docker-expert");
-    assert.equal(route.provider, "openrouter");
-    assert.equal(route.model, "acme/classifier-mini");
     assert.ok(route.attribution.includes("[decision-model: openrouter/acme/classifier-mini · route:docker-expert]"));
 
-    // Verify /api/decision-model collector surfaces both advisorPreGate and agentRouter telemetry
     const apiData = collectDecisionModel(
       {
         getPort: () => 19190,

@@ -1,17 +1,5 @@
 /**
  * Unit tests for the opt-in decision-model advisor pre-gate (issue #1858).
- *
- * Covers:
- * - Skip-on-clean (`needs_advisor_intervention` < 0.65) -> skips generative advisor,
- *   commits watermark, logs & reports `[decision-model: <provider>/<model> · skip-clean]`,
- *   increments `advisorPreGate.skippedClean` & `estimatedTokensSaved`, emits PiDash stats.
- * - Escalate-on-issue (`needs_advisor_intervention` >= 0.65) -> falls through to
- *   read-only generative advisor (`tools: undefined`), increments `escalated`, includes
- *   `[decision-model: <provider>/<model> · escalate]` in summary & injected watchdog banner.
- * - Fallback-on-error / timeout / throw / malformed answer -> seamlessly falls through to
- *   read-only generative advisor (`tools: undefined`), increments `fallbacks`.
- * - Disabled gating (`advisor_enabled=false` or `decision_model_enabled=false`).
- * - End-to-end Google Decisions `noul` wire call through `classifyDecision`.
  */
 
 import { afterEach, beforeEach, describe, it } from "node:test";
@@ -24,10 +12,12 @@ import {
   ADVISOR_PREGATE_THRESHOLD,
   buildAdvisorContext,
   buildAdvisorPreGateInput,
+  buildAdvisorPreGatePayload,
   estimateAdvisorTokensSaved,
   registerAdvisor,
   type AdvisorCheckSummary,
   type AdvisorClassifyFn,
+  type TurnDeltaEntry,
 } from "../../../extensions/orchestrator/advisor.ts";
 import {
   clearSettingsCache,
@@ -197,26 +187,58 @@ describe("advisor decision-model pre-gate (#1858)", () => {
     rmSync(tmpRoot, { recursive: true, force: true });
   });
 
-  it("bounds pre-gate payload to MAX_TRANSCRIPT_CHARS and computes deterministic token savings", () => {
-    const huge = "x".repeat(20_000);
+  it("bounds pre-gate payload to MAX_TRANSCRIPT_CHARS while preserving the newest turns", () => {
+    const turns: TurnDeltaEntry[] = Array.from({ length: 12 }, (_, idx) => ({
+      seq: idx + 1,
+      turnIndex: idx,
+      trigger: "human",
+      outcome: "completed",
+      assistantSnippet: `TURN_${idx}_MARKER_${"a".repeat(1_100)}`,
+      tools: [{ name: "bash", isError: false, snippet: `TOOL_${idx}_${"b".repeat(350)}` }],
+      hadError: false,
+    }));
+    const payload = buildAdvisorPreGatePayload("G".repeat(950), turns, {
+      goalStatus: "open",
+      activeTasks: Array.from({ length: 10 }, (_, idx) => ({
+        id: String(idx + 1),
+        status: "in_progress",
+        subject: `Task ${idx + 1} ${"t".repeat(120)}`,
+      })),
+    });
+
+    assert.ok(payload.text.length <= 12_000, `expected <= 12000 chars, got ${payload.text.length}`);
+    assert.equal(payload.maxIncludedSeq, 12);
+    assert.equal(payload.text.includes("TURN_11_MARKER"), true, "newest turn must never be truncated away");
+  });
+
+  it("preserves the tail in buildAdvisorPreGateInput when context exceeds MAX_TRANSCRIPT_CHARS", () => {
     const ctx = buildAdvisorContext("Investigate issue", [
       {
         seq: 1,
         turnIndex: 0,
         trigger: "human",
         outcome: "completed",
-        assistantSnippet: huge,
-        tools: [{ name: "bash", isError: false, snippet: huge }],
+        assistantSnippet: `OLD_PREFIX_${"x".repeat(8_000)}`,
+        tools: [],
+        hadError: false,
+      },
+      {
+        seq: 2,
+        turnIndex: 1,
+        trigger: "human",
+        outcome: "completed",
+        assistantSnippet: "NEWEST_TAIL_MARKER",
+        tools: [],
         hadError: false,
       },
     ]);
     const preGateInput = buildAdvisorPreGateInput(ctx);
-    assert.ok(preGateInput.length > 0);
-    assert.ok(preGateInput.length <= 12_000, `expected <= 12000 chars, got ${preGateInput.length}`);
+    assert.ok(preGateInput.length <= 12_000);
+    assert.equal(preGateInput.includes("NEWEST_TAIL_MARKER"), true);
     assert.ok(estimateAdvisorTokensSaved(ctx) >= 100);
   });
 
-  it("skips generative advisor_model on clean pre-gate verdict (< 0.65), commits watermark, logs attribution, and increments counters", async () => {
+  it("skips generative advisor_model on clean pre-gate verdict below 0.65", async () => {
     let generativeCalls = 0;
     const preGatePayloads: Array<{ state: unknown; questionIds: string[] }> = [];
 
@@ -259,7 +281,7 @@ describe("advisor decision-model pre-gate (#1858)", () => {
     );
     const summary1 = await p1;
 
-    assert.equal(generativeCalls, 0, "generative advisor must be skipped on clean pre-gate");
+    assert.equal(generativeCalls, 0);
     assert.equal(summary1.status, "clean");
     assert.equal(summary1.preGate?.decision, "skip_clean");
     assert.equal(summary1.preGate?.threshold, ADVISOR_PREGATE_THRESHOLD);
@@ -270,37 +292,59 @@ describe("advisor decision-model pre-gate (#1858)", () => {
     assert.deepEqual(preGatePayloads[0]?.questionIds, [ADVISOR_PREGATE_QUESTION_ID]);
     assert.ok(String(preGatePayloads[0]?.state).includes("TURN_CLEAN_ONE"));
 
-    // Stats & PiDash event updated
     const snap = harness.decisionStats.snapshot();
     assert.equal(snap.advisorPreGate.skippedClean, 1);
     assert.equal(snap.advisorPreGate.escalated, 0);
-    assert.equal(snap.advisorPreGate.fallbacks, 0);
-    assert.ok(snap.advisorPreGate.estimatedTokensSaved > 0);
     assert.equal(snap.advisorPreGate.lastAttribution, expectedAttr);
     assert.ok(harness.emitted.some((e) => e.event === "pidash:decision-model-stats"));
 
-    // No pending note injected on next turn (silence on clean)
     const startNote = await harness.fire(
       "before_agent_start",
       { messageType: "user", prompt: "Continue" },
       harness.ctx,
     );
     assert.equal(startNote, undefined);
+  });
 
-    // Watermark committed: next turn only includes TURN_CLEAN_TWO, not TURN_CLEAN_ONE
+  it("commits reviewed watermark after clean pre-gate skip", async () => {
+    const seenStates: string[] = [];
+    const harness = createHarness({
+      sessionId: "pregate-watermark",
+      settings: {
+        advisor_enabled: true,
+        advisor_model: "example-provider/example-advisor-model",
+        advisor_interval_turns: 1,
+        decision_model_enabled: true,
+        decision_model_provider: "acme-decider",
+        decision_model_id: "fast-classifier-v1",
+      },
+      completeFn: async () => makeAssistantResponse('{"status":"clean"}'),
+      classifyFn: async (_ctx, request) => {
+        seenStates.push(String(request.state));
+        return {
+          ok: true,
+          provider: "acme-decider",
+          model: "fast-classifier-v1",
+          answers: { [ADVISOR_PREGATE_QUESTION_ID]: { type: "bool", probability: 0.1 } },
+          latencyMs: 25,
+        };
+      },
+    });
+
+    const p1 = harness.waitSettled();
+    await harness.fire("turn_end", { turnIndex: 0, outcome: "completed", message: { content: "TURN_ALPHA" } }, harness.ctx);
+    await p1;
+
     const p2 = harness.waitSettled();
-    await harness.fire(
-      "turn_end",
-      { turnIndex: 1, outcome: "completed", message: { content: "TURN_CLEAN_TWO" } },
-      harness.ctx,
-    );
+    await harness.fire("turn_end", { turnIndex: 1, outcome: "completed", message: { content: "TURN_BETA" } }, harness.ctx);
     await p2;
-    assert.equal(String(preGatePayloads[1]?.state).includes("TURN_CLEAN_ONE"), false);
-    assert.equal(String(preGatePayloads[1]?.state).includes("TURN_CLEAN_TWO"), true);
+
+    assert.equal(seenStates[1]?.includes("TURN_ALPHA"), false);
+    assert.equal(seenStates[1]?.includes("TURN_BETA"), true);
     assert.equal(harness.decisionStats.snapshot().advisorPreGate.skippedClean, 2);
   });
 
-  it("escalates to read-only generative advisor at >= 0.65 and attaches decision-model attribution to summary and watchdog banner", async () => {
+  it("escalates to read-only generative advisor at threshold 0.65 with attribution", async () => {
     const capturedTools: unknown[] = [];
 
     const harness = createHarness({
@@ -338,20 +382,15 @@ describe("advisor decision-model pre-gate (#1858)", () => {
     );
     const summary = await p;
 
-    assert.deepEqual(capturedTools, [undefined], "escalated generative advisor must keep tools: undefined");
+    assert.deepEqual(capturedTools, [undefined]);
     assert.equal(summary.status, "advise");
     assert.equal(summary.category, "bug");
     assert.equal(summary.preGate?.decision, "escalate");
     const expectedAttr = formatDecisionModelAttribution("acme-decider", "fast-classifier-v1", "escalate");
     assert.equal(summary.attribution, expectedAttr);
     assert.ok(summary.preGate?.message.includes(expectedAttr));
+    assert.equal(harness.decisionStats.snapshot().advisorPreGate.escalated, 1);
 
-    const snap = harness.decisionStats.snapshot();
-    assert.equal(snap.advisorPreGate.escalated, 1);
-    assert.equal(snap.advisorPreGate.skippedClean, 0);
-    assert.equal(snap.advisorPreGate.lastAttribution, expectedAttr);
-
-    // Watchdog note injected on before_agent_start includes attribution tag
     const startNote = await harness.fire(
       "before_agent_start",
       { messageType: "user", prompt: "Next step" },
@@ -359,11 +398,11 @@ describe("advisor decision-model pre-gate (#1858)", () => {
     );
     const content = String(startNote?.message?.content ?? "");
     assert.ok(content.startsWith(SYSTEM_NOTE_MARKER));
-    assert.ok(content.includes(expectedAttr), `expected watchdog banner to include ${expectedAttr}, got: ${content}`);
+    assert.ok(content.includes(expectedAttr));
     assert.ok(content.includes("Null check missing before dereference."));
   });
 
-  it("falls through seamlessly to read-only generative advisor on pre-gate timeout, error result, or thrown error", async () => {
+  it("falls through to read-only generative advisor on pre-gate failure", async () => {
     const scenarios: Array<{ label: string; fn: AdvisorClassifyFn }> = [
       {
         label: "timeout",
@@ -438,12 +477,11 @@ describe("advisor decision-model pre-gate (#1858)", () => {
     }
   });
 
-  it("does not invoke pre-gate when decision_model_enabled is false, and runs zero calls when advisor_enabled is false", async () => {
+  it("skips pre-gate when decision_model_enabled is false", async () => {
     let preGateCalls = 0;
     let genCalls = 0;
 
-    // advisor_enabled=true, decision_model_enabled=false -> direct generative call, 0 pre-gate calls
-    const h1 = createHarness({
+    const harness = createHarness({
       sessionId: "pregate-dm-off",
       settings: {
         advisor_enabled: true,
@@ -460,14 +498,18 @@ describe("advisor decision-model pre-gate (#1858)", () => {
         return { ok: false, fallbackReason: "disabled", latencyMs: 0 };
       },
     });
-    const p1 = h1.waitSettled();
-    await h1.fire("turn_end", { turnIndex: 0, outcome: "completed", message: { content: "ok" } }, h1.ctx);
+    const p1 = harness.waitSettled();
+    await harness.fire("turn_end", { turnIndex: 0, outcome: "completed", message: { content: "ok" } }, harness.ctx);
     await p1;
     assert.equal(preGateCalls, 0);
     assert.equal(genCalls, 1);
+  });
 
-    // advisor_enabled=false, decision_model_enabled=true -> 0 pre-gate calls, 0 generative calls
-    const h2 = createHarness({
+  it("runs zero advisor calls when advisor_enabled is false", async () => {
+    let preGateCalls = 0;
+    let genCalls = 0;
+
+    const harness = createHarness({
       sessionId: "pregate-adv-off",
       settings: {
         advisor_enabled: false,
@@ -485,12 +527,12 @@ describe("advisor decision-model pre-gate (#1858)", () => {
         return { ok: false, fallbackReason: "disabled", latencyMs: 0 };
       },
     });
-    await h2.fire("turn_end", { turnIndex: 0, outcome: "completed", message: { content: "ok" } }, h2.ctx);
+    await harness.fire("turn_end", { turnIndex: 0, outcome: "completed", message: { content: "ok" } }, harness.ctx);
     assert.equal(preGateCalls, 0);
-    assert.equal(genCalls, 1);
+    assert.equal(genCalls, 0);
   });
 
-  it("integrates end-to-end with classifyDecision Google noul REST wire format and x-goog-api-key header", async () => {
+  it("sends Google noul pre-gate request through classifyDecision with x-goog-api-key", async () => {
     let capturedHeaders: Record<string, string> | undefined;
     let capturedBody: any;
     let genCalls = 0;

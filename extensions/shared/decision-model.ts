@@ -854,16 +854,65 @@ export function redactDecisionState(
   return { text: redactedJson, object: { input: redactedJson } };
 }
 
-/** Redact secrets inside all question instructions and criteria strings. */
-export function redactDecisionQuestions(
+/**
+ * Redact secrets in identifier keys (question IDs, choice keys, agent names),
+ * including tokens immediately preceded by `_` where regex `\b` anchors do not fire.
+ */
+export function redactDecisionKey(
+  key: string,
+  env: NodeJS.ProcessEnv = process.env,
+): string {
+  let result = redactChatSecrets(key, { env });
+  let searchFrom = 0;
+  while (true) {
+    const idx = result.indexOf("_", searchFrom);
+    if (idx < 0 || idx + 1 >= result.length) break;
+    const suffix = result.slice(idx + 1);
+    const redactedSuffix = redactChatSecrets(suffix, { env });
+    if (redactedSuffix !== suffix) {
+      result = result.slice(0, idx + 1) + redactedSuffix;
+    }
+    searchFrom = idx + 1;
+  }
+  return result;
+}
+
+function allocateUniqueKey(base: string, used: Set<string>): string {
+  const clean = base.trim() || "[REDACTED]";
+  if (!used.has(clean)) {
+    used.add(clean);
+    return clean;
+  }
+  let idx = 2;
+  while (used.has(`${clean}#${idx}`)) {
+    idx += 1;
+  }
+  const unique = `${clean}#${idx}`;
+  used.add(unique);
+  return unique;
+}
+
+interface RedactedQuestionsBundle {
+  questions: Record<string, DecisionQuestion>;
+  wireToOrigQuestion: Map<string, string>;
+  wireToOrigChoices: Map<string, Map<string, string>>;
+}
+
+function redactDecisionQuestionsWithMapping(
   questions: Record<string, DecisionQuestion>,
   env: NodeJS.ProcessEnv = process.env,
-): Record<string, DecisionQuestion> {
+): RedactedQuestionsBundle {
   const out: Record<string, DecisionQuestion> = {};
+  const usedQuestionKeys = new Set<string>();
+  const wireToOrigQuestion = new Map<string, string>();
+  const wireToOrigChoices = new Map<string, Map<string, string>>();
+
   for (const [id, q] of Object.entries(questions)) {
+    const wireId = allocateUniqueKey(redactDecisionKey(id, env), usedQuestionKeys);
+    wireToOrigQuestion.set(wireId, id);
     const instructions = redactChatSecrets(q.instructions, { env });
     if (q.type === "bool") {
-      out[id] = {
+      out[wireId] = {
         type: "bool",
         instructions,
         criteria: {
@@ -873,23 +922,64 @@ export function redactDecisionQuestions(
       };
     } else if (q.type === "choice") {
       const criteria: Record<string, string> = {};
+      const usedChoiceKeys = new Set<string>();
+      const choiceMap = new Map<string, string>();
       for (const [choiceKey, desc] of Object.entries(q.criteria)) {
-        criteria[choiceKey] = redactChatSecrets(desc, { env });
+        const wireChoiceKey = allocateUniqueKey(redactDecisionKey(choiceKey, env), usedChoiceKeys);
+        choiceMap.set(wireChoiceKey, choiceKey);
+        criteria[wireChoiceKey] = redactChatSecrets(desc, { env });
       }
-      out[id] = {
+      wireToOrigChoices.set(wireId, choiceMap);
+      out[wireId] = {
         type: "choice",
         instructions,
         criteria,
       };
     } else {
-      out[id] = {
+      out[wireId] = {
         type: "score",
         instructions,
         criteria: q.criteria.map((level) => redactChatSecrets(level, { env })),
       };
     }
   }
-  return out;
+  return { questions: out, wireToOrigQuestion, wireToOrigChoices };
+}
+
+function restoreDecisionAnswers(
+  wireAnswers: Record<string, DecisionAnswer>,
+  bundle: RedactedQuestionsBundle,
+): Record<string, DecisionAnswer> {
+  const restored: Record<string, DecisionAnswer> = {};
+  for (const [wireId, ans] of Object.entries(wireAnswers)) {
+    const origId = bundle.wireToOrigQuestion.get(wireId) ?? wireId;
+    if (ans.type === "choice") {
+      const choiceMap = bundle.wireToOrigChoices.get(wireId);
+      if (choiceMap) {
+        const origChoice = choiceMap.get(ans.choice) ?? ans.choice;
+        const origProbs: Record<string, number> = {};
+        for (const [wireChoiceKey, prob] of Object.entries(ans.probabilities)) {
+          origProbs[choiceMap.get(wireChoiceKey) ?? wireChoiceKey] = prob;
+        }
+        restored[origId] = {
+          ...ans,
+          choice: origChoice,
+          probabilities: origProbs,
+        };
+        continue;
+      }
+    }
+    restored[origId] = ans;
+  }
+  return restored;
+}
+
+/** Redact secrets inside all question keys, instructions, choice keys, and criteria strings. */
+export function redactDecisionQuestions(
+  questions: Record<string, DecisionQuestion>,
+  env: NodeJS.ProcessEnv = process.env,
+): Record<string, DecisionQuestion> {
+  return redactDecisionQuestionsWithMapping(questions, env).questions;
 }
 
 // ── Google API key resolution (auth.json / GEMINI_API_KEY) ──────────
@@ -1464,7 +1554,8 @@ export async function classifyDecision(
 
     // Mandatory pre-egress secret redaction before ANY external network call.
     const redactedState = redactDecisionState(request.state, env);
-    const redactedQuestions = redactDecisionQuestions(request.questions, env);
+    const redactedBundle = redactDecisionQuestionsWithMapping(request.questions, env);
+    const redactedQuestions = redactedBundle.questions;
 
     const provider = config.provider.toLowerCase();
     const timeoutMs = config.timeoutMs;
@@ -1473,10 +1564,30 @@ export async function classifyDecision(
     try {
       if (provider === "google") {
         const googleModelId = normalizeGoogleModelId(config.modelId);
-        const apiKey = await resolveGoogleDecisionApiKey(ctx?.modelRegistry, {
-          env,
-          authJsonPath: opts.authJsonPath,
-        });
+        let apiKey: string | undefined;
+        try {
+          apiKey = await guard.race(
+            resolveGoogleDecisionApiKey(ctx?.modelRegistry, {
+              env,
+              authJsonPath: opts.authJsonPath,
+            }),
+          );
+        } catch (err) {
+          if (guard.isTimedOut()) {
+            return fail(
+              "timeout",
+              `Google API key lookup timed out after ${timeoutMs}ms`,
+              true,
+              undefined,
+              provider,
+              googleModelId,
+            );
+          }
+          if (guard.controller.signal.aborted) {
+            return fail("aborted", "Google API key lookup aborted", true, undefined, provider, googleModelId);
+          }
+          return fail("missing_auth", sanitizeDecisionError(err, env), true, undefined, provider, googleModelId);
+        }
         if (!apiKey) {
           return fail(
             "missing_auth",
@@ -1549,7 +1660,27 @@ export async function classifyDecision(
               }
             }
           } catch {
-            /* ignore body read errors */
+            if (guard.isTimedOut()) {
+              return fail(
+                "timeout",
+                `Google Decisions error response timed out after ${timeoutMs}ms (HTTP ${response.status})`,
+                true,
+                undefined,
+                provider,
+                googleModelId,
+              );
+            }
+            if (guard.controller.signal.aborted) {
+              return fail(
+                "aborted",
+                `Google Decisions error response aborted (HTTP ${response.status})`,
+                true,
+                undefined,
+                provider,
+                googleModelId,
+              );
+            }
+            /* ignore non-timeout body read errors */
           }
           const reason: DecisionFallbackReason =
             response.status === 401 || response.status === 403 ? "missing_auth" : "http_error";
@@ -1572,12 +1703,13 @@ export async function classifyDecision(
 
         // Parse usage before answers so billed tokens are still recorded even on malformed answers.
         const usage = parseGoogleUsage(body.usage, ctx?.modelRegistry, provider, googleModelId);
-        let answers: Record<string, DecisionAnswer>;
+        let wireAnswers: Record<string, DecisionAnswer>;
         try {
-          answers = parseGoogleAnswers(body.answers, redactedQuestions);
+          wireAnswers = parseGoogleAnswers(body.answers, redactedQuestions);
         } catch (err) {
           return fail("invalid_response", sanitizeDecisionError(err, env), true, usage, provider, googleModelId);
         }
+        const answers = restoreDecisionAnswers(wireAnswers, redactedBundle);
 
         const latencyMs = Math.max(0, now() - startedAt);
         recordUsageToSession(pi, opts.recordUsage, provider, googleModelId, usage, opts.note);
@@ -1703,7 +1835,7 @@ export async function classifyDecision(
       }
 
       // Verify all requested questions received typed answers.
-      const answers: Record<string, DecisionAnswer> = {};
+      const wireAnswers: Record<string, DecisionAnswer> = {};
       for (const [id, q] of Object.entries(redactedQuestions)) {
         const ans: ClassifierAnswer | undefined = result.answers?.[id];
         if (!ans || ans.type !== q.type) {
@@ -1716,8 +1848,9 @@ export async function classifyDecision(
             config.modelId,
           );
         }
-        answers[id] = ans;
+        wireAnswers[id] = ans;
       }
+      const answers = restoreDecisionAnswers(wireAnswers, redactedBundle);
 
       const latencyMs = Math.max(0, now() - startedAt);
       recordUsageToSession(pi, opts.recordUsage, config.provider, config.modelId, usage, opts.note);

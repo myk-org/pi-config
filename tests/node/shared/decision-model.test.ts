@@ -944,4 +944,120 @@ describe("decision-model timeout, HTTP, auth, and malformed fallback guarantees 
       assert.equal(fallback.model, "gemini-decision-2");
     }
   });
+
+  it("redacts secrets in question keys and choice criteria keys before egress", async () => {
+    const secretKey = "ghp_" + "9876543210abcdefghijklmnopqrstuvwxyz"; // pragma: allowlist secret
+    let sentBody = "";
+    const fakeFetch: typeof fetch = (async (_url: any, init: any) => {
+      sentBody = String(init?.body ?? "");
+      const parsed = JSON.parse(sentBody);
+      const wireQKey = Object.keys(parsed.questions)[0]!;
+      const wireChoiceKey = Object.keys(parsed.questions[wireQKey].criteria)[0]!;
+      return new Response(
+        JSON.stringify({
+          answers: {
+            [wireQKey]: {
+              type: "choice",
+              choice: wireChoiceKey,
+              confidence: 0.95,
+              probabilities: { [wireChoiceKey]: 0.95 },
+            },
+          },
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    }) as unknown as typeof fetch;
+
+    const origQuestionKey = `route_${secretKey}`;
+    const origChoiceKey = `agent_${secretKey}`;
+    const res = await classifyDecision(
+      { cwd: os.tmpdir() },
+      {
+        state: "route task",
+        questions: {
+          [origQuestionKey]: {
+            type: "choice",
+            instructions: "Pick agent",
+            criteria: {
+              [origChoiceKey]: "Custom specialist",
+              worker: "Fallback worker",
+            },
+          },
+        },
+      },
+      {
+        config: { enabled: true, provider: "google", modelId: "test-model", timeoutMs: 2000 },
+        fetchImpl: fakeFetch,
+        env: { GEMINI_API_KEY: "test-key-123" }, // pragma: allowlist secret
+        authJsonPath: path.join(os.tmpdir(), "nonexistent-auth-key-redact.json"),
+      },
+    );
+
+    assert.equal(sentBody.includes(secretKey), false, "outbound request must never contain raw secret keys");
+    assert.equal(res.ok, true);
+    if (res.ok) {
+      const ans = res.answers[origQuestionKey];
+      assert.equal(ans?.type, "choice");
+      if (ans?.type === "choice") {
+        assert.equal(ans.choice, origChoiceKey);
+        assert.equal(ans.probabilities[origChoiceKey], 0.95);
+      }
+    }
+  });
+
+  it("times out a hung Google API key lookup via decision_model_timeout_ms", async () => {
+    const res = await classifyDecision(
+      {
+        cwd: os.tmpdir(),
+        modelRegistry: {
+          getApiKeyForProvider: () => new Promise<string | undefined>(() => {}),
+        },
+      },
+      {
+        state: "check",
+        questions: {
+          q: { type: "bool", instructions: "ok?", criteria: { true: "yes", false: "no" } },
+        },
+      },
+      {
+        config: { enabled: true, provider: "google", modelId: "test-model", timeoutMs: 500 },
+      },
+    );
+
+    assert.equal(res.ok, false);
+    if (!res.ok) {
+      assert.equal(res.fallbackReason, "timeout");
+      assert.match(res.error ?? "", /API key lookup timed out/i);
+    }
+  });
+
+  it("reports timeout when reading a Google HTTP error body exceeds timeoutMs", async () => {
+    const fakeFetch: typeof fetch = (async () => ({
+      ok: false,
+      status: 503,
+      text: () => new Promise<string>(() => {}),
+    })) as unknown as typeof fetch;
+
+    const res = await classifyDecision(
+      { cwd: os.tmpdir() },
+      {
+        state: "check",
+        questions: {
+          q: { type: "bool", instructions: "ok?", criteria: { true: "yes", false: "no" } },
+        },
+      },
+      {
+        config: { enabled: true, provider: "google", modelId: "test-model", timeoutMs: 500 },
+        fetchImpl: fakeFetch,
+        env: { GEMINI_API_KEY: "test-key-456" }, // pragma: allowlist secret
+        authJsonPath: path.join(os.tmpdir(), "nonexistent-auth-err-timeout.json"),
+      },
+    );
+
+    assert.equal(res.ok, false);
+    if (!res.ok) {
+      assert.equal(res.fallbackReason, "timeout");
+      assert.match(res.error ?? "", /error response timed out/i);
+    }
+  });
 });

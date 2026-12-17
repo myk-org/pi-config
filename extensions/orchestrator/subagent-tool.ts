@@ -2231,19 +2231,21 @@ export function registerSubagentTool(
 
       // Non-blocking specialist-agent routing telemetry/hint (#1858):
       // Never awaits or overrides the caller's explicit `params.agent` or `params.model`.
-      if (hasSingle && params.agent && params.task && params.cwd && !signal?.aborted) {
+      if (hasSingle && params.agent && params.task && !signal?.aborted) {
+        const routingCwd = params.cwd || fallbackCwd;
         void observeSubagentRouting(
           params.agent,
           params.task,
-          params.cwd,
+          routingCwd,
           {
-            cwd: params.cwd,
+            cwd: routingCwd,
             modelRegistry: ctx?.modelRegistry as any,
             pi: pi as any,
           },
           {
             agents,
             pi: pi as any,
+            signal,
           },
         ).catch(() => {});
       }
