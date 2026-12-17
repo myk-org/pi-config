@@ -1654,6 +1654,15 @@ describe("pidash loopback /api/* surface", () => {
               costUsd: 0.00042,
               lastError: "HTTP 503: temporary outage",
               lastUpdatedAt: "2026-12-17T10:05:00.000Z",
+              memoryTelemetry: {
+                contradictionVerifications: 4,
+                contradictionsDetected: 1,
+                standingRejections: 2,
+                blockedInjectionWrites: 1,
+                skippedTrivialDreams: 2,
+                filteredNoiseProcedures: 5,
+                promotionClassifications: 3,
+              },
             },
           },
         },
@@ -1683,6 +1692,15 @@ describe("pidash loopback /api/* surface", () => {
               costUsd: 0.00018,
               lastError: null,
               lastUpdatedAt: "2026-12-17T10:06:00.000Z",
+              memoryTelemetry: {
+                contradictionVerifications: 2,
+                contradictionsDetected: 1,
+                standingRejections: 0,
+                blockedInjectionWrites: 1,
+                skippedTrivialDreams: 1,
+                filteredNoiseProcedures: 3,
+                promotionClassifications: 1,
+              },
             },
           },
         },
@@ -1721,6 +1739,23 @@ describe("pidash loopback /api/* surface", () => {
     assert.equal(dm.stats.totalInputTokens, 6000);
     assert.equal(dm.stats.costUsd, 0.0006);
     assert.equal(dm.stats.lastError, "HTTP 503: temporary outage");
+    assert.equal(dm.memoryTelemetry.contradictionVerifications, 6);
+    assert.equal(dm.memoryTelemetry.contradictionsDetected, 2);
+    assert.equal(dm.memoryTelemetry.blockedInjectionWrites, 2);
+    assert.equal(dm.memoryTelemetry.skippedTrivialDreams, 3);
+    assert.equal(dm.memoryTelemetry.filteredNoiseProcedures, 8);
+    assert.equal(dm.memoryTelemetry.promotionClassifications, 4);
+
+    // /api/memory also surfaces decision-model memory telemetry
+    const memRes = await invokeRouter(router, {
+      urlPath: `/api/memory?cwd=${encodeURIComponent(repoDir)}`,
+    });
+    assert.equal(memRes.response.statusCode, 200);
+    const memBody = memRes.response.json();
+    assert.equal(memBody.decisionModel.telemetry.skippedTrivialDreams, 3);
+    assert.equal(memBody.decisionModel.telemetry.filteredNoiseProcedures, 8);
+    assert.equal(memBody.decisionModel.telemetry.contradictionVerifications, 6);
+    assert.equal(memBody.decisionModel.telemetry.blockedInjectionWrites, 2);
 
     // Remote caller excludes supervised peer stats
     const remoteDmRes = await invokeRouter(router, {
@@ -1743,6 +1778,7 @@ describe("pidash loopback /api/* surface", () => {
     assert.equal(otherDmRes.response.json().stats.calls, 0);
     assert.equal(otherDmRes.response.json().stats.totalInputTokens, 0);
     assert.equal(otherDmRes.response.json().stats.costUsd, 0);
+    assert.equal(otherDmRes.response.json().memoryTelemetry.skippedTrivialDreams, 0);
   });
 
   it("includes decision_model summary on /api/security (#1857)", async () => {

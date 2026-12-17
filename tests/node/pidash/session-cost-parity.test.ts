@@ -800,4 +800,85 @@ describe("PiDash UI live session cost rendering (#1769)", () => {
     assert.ok(afterLines.join("\n").includes("$0.507"));
     footer.dispose();
   });
+
+  it("includes kind='decision' usage in scanSessionUsage, formatSessionCostTooltip, and live TUI footer refresh (#1857)", () => {
+    const entries: any[] = [
+      {
+        type: "message",
+        message: {
+          role: "assistant",
+          usage: { input: 1000, output: 100, cacheRead: 0, cacheWrite: 0, cost: { total: 0.5 } },
+        },
+      },
+      {
+        type: "usage",
+        kind: "decision",
+        provider: "google",
+        model: "gemini-decision-2",
+        usage: { input: 20000, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 20000, cost: { input: 0.002, output: 0, cacheRead: 0, cacheWrite: 0, total: 0.002 } },
+      },
+    ];
+    const scanned = scanSessionUsage(entries);
+    assert.equal(scanned.usageTotals.input, 21000);
+    assert.equal(scanned.usageTotals.output, 100);
+    assert.ok(Math.abs(scanned.usageTotals.cost - 0.502) < 1e-9);
+
+    const tooltip = formatSessionCostTooltip(0.502);
+    assert.match(tooltip, /decision models/i);
+
+    // Live TUI footer invalidates cache and calls requestRender() when appendSessionUsage emits pidash:usage-recorded
+    const bus = new EventEmitter();
+    let renderRequests = 0;
+    const fakePi = {
+      getThinkingLevel: () => "medium",
+      appendUsage: (rec: any) => {
+        entries.push({ type: "usage", ...rec });
+      },
+      events: {
+        on: (ev: string, fn: (data?: unknown) => void) => {
+          bus.on(ev, fn);
+          return () => bus.off(ev, fn);
+        },
+        emit: (ev: string, data?: unknown) => {
+          bus.emit(ev, data);
+        },
+      },
+    };
+    const fakeCtx = {
+      cwd: "/tmp/project",
+      model: { id: "gemini-2.5-pro", provider: "google", contextWindow: 100_000 },
+      getContextUsage: () => ({ tokens: 1000, percent: 1 }),
+      sessionManager: {
+        getSessionId: () => "sess-dm-live",
+        getLeafId: () => `leaf-${entries.length}`,
+        getEntryCount: () => entries.length,
+        getEntries: () => entries,
+      },
+    };
+    const footer = createTwoLineFooterFactory(fakePi as any, fakeCtx)(
+      { requestRender: () => { renderRequests += 1; }, terminal: { rows: 40, columns: 120 } } as any,
+      { fg: (_c: string, s: string) => s, bold: (s: string) => s } as any,
+      {
+        getGitBranch: () => "main",
+        getExtensionStatuses: () => new Map(),
+        getAvailableProviderCount: () => 1,
+        onBranchChange: () => () => {},
+      } as any,
+    );
+
+    const beforeLines = footer.render(120);
+    assert.ok(beforeLines.join("\n").includes("$0.502"));
+
+    appendSessionUsage(fakePi as any, {
+      kind: "decision",
+      provider: "google",
+      model: "gemini-decision-2",
+      usage: { input: 50000, output: 0, totalTokens: 50000, cost: { input: 0.005, output: 0, total: 0.005 } },
+    });
+    assert.equal(renderRequests, 1);
+
+    const afterLines = footer.render(120);
+    assert.ok(afterLines.join("\n").includes("$0.507"));
+    footer.dispose();
+  });
 });

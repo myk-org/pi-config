@@ -20,6 +20,7 @@ import {
   getDecisionModelStats,
   GOOGLE_DECISIONS_ENDPOINT,
   recordDecisionModelFlagged,
+  recordDecisionModelMemoryTelemetry,
   redactDecisionQuestions,
   redactDecisionState,
   registerDecisionModelRuntime,
@@ -1040,6 +1041,28 @@ describe("decision-model timeout, HTTP, auth, and malformed fallback guarantees 
     // Billed tokens still tracked even when response answers were malformed
     assert.equal(stats.snapshot().totalInputTokens, 500);
     assert.equal(stats.snapshot().fallbacks, 4);
+
+    // Hanging Google API key lookup must still respect timeoutMs via guard.race
+    const hangingKeyRes = await classifyDecision(
+      {
+        cwd: os.tmpdir(),
+        modelRegistry: {
+          getApiKeyForProvider: () => new Promise<string | undefined>(() => {}),
+        },
+      },
+      {
+        state: "ping",
+        questions: { q: { type: "bool", instructions: "ok?", criteria: { true: "y", false: "n" } } },
+      },
+      {
+        config: { enabled: true, provider: "google", modelId: "gemini-decision-2", timeoutMs: 500 },
+        env: {},
+        authJsonPath: path.join(os.tmpdir(), "nonexistent-auth-hanging.json"),
+        stats,
+      },
+    );
+    assert.equal(hangingKeyRes.ok, false);
+    if (!hangingKeyRes.ok) assert.equal(hangingKeyRes.fallbackReason, "timeout");
   });
 
   it("aggregates and sanitizes runtime counters accurately", () => {
@@ -1078,6 +1101,15 @@ describe("decision-model timeout, HTTP, auth, and malformed fallback guarantees 
         costUsd: 0.0001,
         lastError: null,
         lastUpdatedAt: "2026-12-17T12:05:00.000Z",
+        memoryTelemetry: {
+          contradictionVerifications: 4,
+          contradictionsDetected: 1,
+          standingRejections: 2,
+          blockedInjectionWrites: 1,
+          skippedTrivialDreams: 3,
+          filteredNoiseProcedures: 5,
+          promotionClassifications: 2,
+        },
       },
     ]);
     assert.equal(combined.calls, 6);
@@ -1086,6 +1118,14 @@ describe("decision-model timeout, HTTP, auth, and malformed fallback guarantees 
     assert.equal(combined.avgLatencyMs, 200);
     assert.equal(combined.totalInputTokens, 3000);
     assert.equal(combined.costUsd, 0.0003);
+    assert.equal(combined.memoryTelemetry?.contradictionVerifications, 4);
+    assert.equal(combined.memoryTelemetry?.blockedInjectionWrites, 1);
+    assert.equal(combined.memoryTelemetry?.skippedTrivialDreams, 3);
+    assert.equal(combined.memoryTelemetry?.filteredNoiseProcedures, 5);
+    assert.equal(combined.memoryTelemetry?.promotionClassifications, 2);
+
+    recordDecisionModelMemoryTelemetry("skippedTrivialDreams", fakePi.pi, 2);
+    assert.equal(getDecisionModelStats().memoryTelemetry?.skippedTrivialDreams, 2);
   });
 
   it("formats canonical decision-model attribution tags and exposes provider/model on both ok and fallback results", async () => {
