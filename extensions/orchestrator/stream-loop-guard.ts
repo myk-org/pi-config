@@ -55,14 +55,23 @@ const JSON_PROPERTY_RE = /^"(?:[^"\\]|\\.)*"\s*:\s*(.+)$/;
 
 // Bare chat-template role lines at column 0 (excludes indented code blocks, bullets, headings, prose).
 const BARE_ROLE_LINE_RE = /^(?:user|assistant)[ \t]*$/;
-// Unambiguous harness-injected turn headers that follow a bare role line on missing-`<EOS>` hallucinations.
+// Prefix-anchored harness headers (safe to match mid-line or on oversized retained prefixes).
 const HARNESS_TURN_PREFIX_RES: readonly RegExp[] = [
-  /^\[from (?:USER \(a human\), via )?[^\s\]]+(?: → [^\s\]]+)? @ \S[^\]]*\]/,
-  /^## Async Agent Result:(?:[ \t]|$)/,
-  /^Starting points for this task \(from the Trail code map\):(?:[ \t]|$)/,
-  /^# Async Agents Status[ \t]*$/,
+  /^\[from (?:USER \(a human\), via )?[^\s\]]+(?: → [^\s\]]+)?(?: @ \S[^\]]*)?\][ \t]/,
+  /^## Async Agent Result:[ \t]/,
+  /^Starting points for this task \(from the Trail code map\):[ \t]/,
+];
+// Full-line exact harness markers (require a complete, non-oversized line).
+const HARNESS_TURN_EXACT_LINE_RES: readonly RegExp[] = [
+  /^\[from (?:USER \(a human\), via )?[^\s\]]+(?: → [^\s\]]+)?(?: @ \S[^\]]*)?\][ \t]*$/,
+  /^## Async Agent Result:[ \t]*$/,
+  /^Starting points for this task \(from the Trail code map\):[ \t]*$/,
   /^<review-lessons>[ \t]*$/,
 ];
+// `# Async Agents Status` is an ordinary heading on its own, so require its harness-emitted body line.
+const ASYNC_AGENTS_STATUS_HEADING_RE = /^# Async Agents Status[ \t]*$/;
+const ASYNC_AGENTS_STATUS_BODY_RE =
+  /^(?:No async agents running\.|\d+ async agent\(s\) running — kill any that are no longer needed:)[ \t]*$/;
 
 export type StreamKind = "text" | "thinking";
 export type RepetitionKind = "repeated_line" | "repeated_block" | "hallucinated_turn";
@@ -95,10 +104,13 @@ interface LineEntry {
 interface RoleMarkerState {
   line: string;
   remainingLines: number;
+  awaitingAsyncStatusBody?: boolean;
+  asyncStatusRemainingLines?: number;
 }
 
-function matchesHarnessTurnPrefix(line: string): boolean {
-  return HARNESS_TURN_PREFIX_RES.some((re) => re.test(line));
+function matchesHarnessTurnPrefix(line: string, isCompleteLine: boolean): boolean {
+  if (HARNESS_TURN_PREFIX_RES.some((re) => re.test(line))) return true;
+  return isCompleteLine && HARNESS_TURN_EXACT_LINE_RES.some((re) => re.test(line));
 }
 
 function matchOpeningFence(line: string): FenceState | null {
@@ -245,7 +257,7 @@ class StreamLineTracker {
       const nl = delta.indexOf("\n", pos);
       if (nl === -1) {
         this.appendPending(delta.slice(pos));
-        break;
+        return this.checkPendingHallucinatedTurn();
       }
       this.appendPending(delta.slice(pos, nl));
       const detection = this.commitLine();
@@ -253,6 +265,11 @@ class StreamLineTracker {
       pos = nl + 1;
     }
     return null;
+  }
+
+  flush(): StreamLoopDetection | null {
+    if (this.pendingLine.length === 0 && !this.pendingOversized) return null;
+    return this.commitLine();
   }
 
   private appendPending(chunk: string): void {
@@ -299,15 +316,67 @@ class StreamLineTracker {
     return true;
   }
 
+  private checkPendingHallucinatedTurn(): StreamLoopDetection | null {
+    if (
+      this.stream !== "text" ||
+      this.roleMarker === null ||
+      this.roleMarker.awaitingAsyncStatusBody ||
+      this.openFence !== null ||
+      this.diffHunk !== null ||
+      this.jsonDepth > 0 ||
+      this.inMarkdownTable
+    ) {
+      return null;
+    }
+    const pending = this.pendingLine.endsWith("\r")
+      ? this.pendingLine.slice(0, -1)
+      : this.pendingLine;
+    if (!matchesHarnessTurnPrefix(pending, false)) return null;
+    const markerLine = this.roleMarker.line;
+    this.roleMarker = null;
+    return {
+      kind: "hallucinated_turn",
+      stream: this.stream,
+      runLength: 1,
+      ...redactSample(`${markerLine}\n${pending.trim()}`),
+    };
+  }
+
   private trackHallucinatedTurn(
     raw: string,
     trimmed: string,
-    allowArm = true,
+    opts: { allowArm: boolean; isCompleteLine: boolean },
   ): StreamLoopDetection | null {
     if (this.stream !== "text") return null;
 
     if (this.roleMarker !== null) {
-      if (matchesHarnessTurnPrefix(raw)) {
+      if (this.roleMarker.awaitingAsyncStatusBody) {
+        if (opts.isCompleteLine && ASYNC_AGENTS_STATUS_BODY_RE.test(raw)) {
+          const markerLine = this.roleMarker.line;
+          this.roleMarker = null;
+          return {
+            kind: "hallucinated_turn",
+            stream: this.stream,
+            runLength: 1,
+            ...redactSample(`${markerLine}\n# Async Agents Status\n${trimmed}`),
+          };
+        }
+        if (trimmed.length === 0 && (this.roleMarker.asyncStatusRemainingLines ?? 0) > 1) {
+          this.roleMarker.asyncStatusRemainingLines = (this.roleMarker.asyncStatusRemainingLines ?? 1) - 1;
+          return null;
+        }
+        if (opts.allowArm && opts.isCompleteLine && BARE_ROLE_LINE_RE.test(raw)) {
+          this.roleMarker = {
+            line: trimmed,
+            remainingLines: HALLUCINATED_TURN_MAX_GAP_LINES + 1,
+          };
+          return null;
+        }
+        this.roleMarker = null;
+        return null;
+      }
+
+      if (matchesHarnessTurnPrefix(raw, opts.isCompleteLine)) {
         const markerLine = this.roleMarker.line;
         this.roleMarker = null;
         return {
@@ -317,7 +386,16 @@ class StreamLineTracker {
           ...redactSample(`${markerLine}\n${trimmed}`),
         };
       }
-      if (allowArm && BARE_ROLE_LINE_RE.test(raw)) {
+      if (opts.isCompleteLine && ASYNC_AGENTS_STATUS_HEADING_RE.test(raw)) {
+        this.roleMarker = {
+          line: this.roleMarker.line,
+          remainingLines: 0,
+          awaitingAsyncStatusBody: true,
+          asyncStatusRemainingLines: 2,
+        };
+        return null;
+      }
+      if (opts.allowArm && opts.isCompleteLine && BARE_ROLE_LINE_RE.test(raw)) {
         this.roleMarker = {
           line: trimmed,
           remainingLines: HALLUCINATED_TURN_MAX_GAP_LINES + 1,
@@ -331,7 +409,12 @@ class StreamLineTracker {
       return null;
     }
 
-    if (allowArm && this.hasCommittedNonEmptyLine && BARE_ROLE_LINE_RE.test(raw)) {
+    if (
+      opts.allowArm &&
+      opts.isCompleteLine &&
+      this.hasCommittedNonEmptyLine &&
+      BARE_ROLE_LINE_RE.test(raw)
+    ) {
       this.roleMarker = {
         line: trimmed,
         remainingLines: HALLUCINATED_TURN_MAX_GAP_LINES + 1,
@@ -356,7 +439,10 @@ class StreamLineTracker {
           this.jsonDepth === 0 &&
           !this.inMarkdownTable
         ) {
-          const hallucinated = this.trackHallucinatedTurn(raw, raw.trim(), false);
+          const hallucinated = this.trackHallucinatedTurn(raw, raw.trim(), {
+            allowArm: false,
+            isCompleteLine: false,
+          });
           if (hallucinated) return hallucinated;
         } else {
           this.roleMarker = null;
@@ -465,7 +551,10 @@ class StreamLineTracker {
       return null;
     }
 
-    const hallucinated = this.trackHallucinatedTurn(raw, trimmed);
+    const hallucinated = this.trackHallucinatedTurn(raw, trimmed, {
+      allowArm: true,
+      isCompleteLine: true,
+    });
     if (trimmed.length > 0) {
       this.hasCommittedNonEmptyLine = true;
     }
@@ -593,6 +682,15 @@ export class StreamLoopGuard {
     }
     return detection;
   }
+
+  flush(stream: StreamKind): StreamLoopDetection | null {
+    if (this.aborted) return null;
+    const detection = this.streams[stream].flush();
+    if (detection) {
+      this.aborted = true;
+    }
+    return detection;
+  }
 }
 
 export function registerStreamLoopGuard(
@@ -641,18 +739,19 @@ export function registerStreamLoopGuard(
       return;
     }
 
-    let stream: StreamKind;
-    if (inner.type === "text_delta") {
-      stream = "text";
-    } else if (inner.type === "thinking_delta") {
-      stream = "thinking";
+    let detection: StreamLoopDetection | null = null;
+    if (inner.type === "text_end") {
+      detection = guard.flush("text");
+    } else if (inner.type === "thinking_end") {
+      detection = guard.flush("thinking");
+    } else if (inner.type === "text_delta" || inner.type === "thinking_delta") {
+      if (typeof inner.delta !== "string" || inner.delta.length === 0) return;
+      const stream: StreamKind = inner.type === "text_delta" ? "text" : "thinking";
+      detection = guard.push(stream, inner.delta);
     } else {
       return;
     }
 
-    if (typeof inner.delta !== "string" || inner.delta.length === 0) return;
-
-    const detection = guard.push(stream, inner.delta);
     if (!detection) return;
 
     log.warn("stream_repetition_loop_aborted", {

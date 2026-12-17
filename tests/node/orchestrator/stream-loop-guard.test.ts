@@ -714,6 +714,21 @@ describe("registerStreamLoopGuard (extension hooks)", () => {
     emit("message_update", deltaEvent("text_delta", "[from pi-config @ /repo] next\n"), ctx);
     assert.equal(getAbortCalls(), 0);
   });
+
+  it("flushes unterminated hallucinated_turn headers on text_end", () => {
+    const { emit } = createHarness();
+    const { ctx, getAbortCalls } = makeLiveCtx({
+      hasUI: false,
+      sessionId: "unterminated-flush-session",
+    });
+
+    emit("message_update", deltaEvent("text_delta", "Done.\nuser\n[from pi-config @ /repo]"), ctx);
+    assert.equal(getAbortCalls(), 0);
+
+    emit("message_update", { type: "message_update", assistantMessageEvent: { type: "text_end" } }, ctx);
+    assert.equal(getAbortCalls(), 1);
+    assert.equal(hasStreamLoopAborted("unterminated-flush-session"), true);
+  });
 });
 
 describe("StreamLoopGuard hallucinated_turn detection (#1867)", () => {
@@ -722,9 +737,12 @@ describe("StreamLoopGuard hallucinated_turn detection (#1867)", () => {
       "[from pi-config @ /home/myakove/git/pi-config] Check TaskList and start.",
       "[from USER (a human), via pi-config @ /home/myakove/git/pi-config] Please merge",
       "[from pi-config → pr-1867 @ /home/myakove/git/pi-config] Status?",
+      "[from pi-config] Check TaskList without path",
+      "[from USER (a human), via pi-config] Bundled human turn without path",
       "## Async Agent Result: Review ✅ completed",
       "Starting points for this task (from the Trail code map):",
-      "# Async Agents Status",
+      "# Async Agents Status\n\nNo async agents running.",
+      "# Async Agents Status\n\n2 async agent(s) running — kill any that are no longer needed:",
       "<review-lessons>",
     ];
 
@@ -829,6 +847,44 @@ describe("StreamLoopGuard hallucinated_turn detection (#1867)", () => {
     assert.equal(hit.kind, "hallucinated_turn");
   });
 
+  it("detects unterminated hallucinated [from ...] turns before any trailing newline", () => {
+    const guard = new StreamLoopGuard();
+    const hit = guard.push("text", "Done.\nuser\n[from pi-config @ /repo] continuing without newline");
+    assert.ok(hit);
+    assert.equal(hit.kind, "hallucinated_turn");
+
+    const oversizedGuard = new StreamLoopGuard();
+    const oversizedHit = oversizedGuard.push(
+      "text",
+      `Done.\nuser\n[from pi-config] ${"token ".repeat(150)}`,
+    );
+    assert.ok(oversizedHit);
+    assert.equal(oversizedHit.kind, "hallucinated_turn");
+  });
+
+  it("never triggers on oversized truncated heading lines after a bare role marker", () => {
+    const headingGuard = new StreamLoopGuard();
+    const paddedHeading = `# Async Agents Status${" ".repeat(600)}trailing prose\n`;
+    assert.equal(headingGuard.push("text", `Done.\nuser\n${paddedHeading}`), null);
+
+    const tagGuard = new StreamLoopGuard();
+    const paddedTag = `<review-lessons>${" ".repeat(600)}explanation\n`;
+    assert.equal(tagGuard.push("text", `Done.\nuser\n${paddedTag}`), null);
+  });
+
+  it("never triggers on standalone # Async Agents Status heading without harness status body", () => {
+    const cases = [
+      "Conversation transcript:\nassistant\n# Async Agents Status\n",
+      "Conversation transcript:\nassistant\n# Async Agents Status\nHere is what the panel shows.\n",
+      "Conversation transcript:\nuser\n# Async Agents Status\n\nNo async agents running. That is the idle text.\n",
+    ];
+    for (const text of cases) {
+      const guard = new StreamLoopGuard();
+      assert.equal(guard.push("text", text), null, `unexpected FP for: ${text}`);
+      assert.equal(guard.flush("text"), null, `unexpected flush FP for: ${text}`);
+    }
+  });
+
   it("never triggers inside fenced or indented code blocks", () => {
     const cases = [
       "Example:\n```text\nuser\n[from pi-config @ /repo] Hello\n```\n",
@@ -884,26 +940,56 @@ describe("StreamLoopGuard hallucinated_turn detection (#1867)", () => {
     );
   });
 
-  it("never triggers without both prior assistant output and an exact harness prefix", () => {
+  it("never triggers when bare role marker appears before any assistant output", () => {
     const cases = [
-      // No prior non-empty assistant line
       "user\n[from pi-config @ /repo] Hello\n",
       "\n\nuser\n[from pi-config @ /repo] Hello\n",
-      // Harness prefix without preceding bare role line
+    ];
+    for (const text of cases) {
+      const guard = new StreamLoopGuard();
+      assert.equal(guard.push("text", text), null, `unexpected FP for: ${text}`);
+    }
+  });
+
+  it("never triggers on harness prefixes without a preceding bare role marker", () => {
+    const cases = [
       "Here is the output:\n## Async Agent Result: Build ✅ completed\n",
       "Here is the map:\nStarting points for this task (from the Trail code map):\n",
       "Here is the block:\n<review-lessons>\n",
-      // Normal prose mentioning user / assistant
+    ];
+    for (const text of cases) {
+      const guard = new StreamLoopGuard();
+      assert.equal(guard.push("text", text), null, `unexpected FP for: ${text}`);
+    }
+  });
+
+  it("never triggers on prose mentioning user or assistant", () => {
+    const cases = [
       "Reply:\nUser\n[from pi-config @ /repo] Hello\n",
       "Reply:\nuser: asked for changes\n[from pi-config @ /repo] Hello\n",
       "Reply:\n- user\n[from pi-config @ /repo] Hello\n",
       "Reply:\n**user**\n[from pi-config @ /repo] Hello\n",
       "Reply:\nuser\nEverything looks good to me.\n",
-      // Bare user immediately before a fenced code block quoting a harness prefix
-      "Reply:\nuser\n```text\n[from pi-config @ /repo] Hello\n```\n",
-      // Near-miss / ambiguous non-harness prefixes
-      "Reply:\nuser\n[from someone] hello\n",
+    ];
+    for (const text of cases) {
+      const guard = new StreamLoopGuard();
+      assert.equal(guard.push("text", text), null, `unexpected FP for: ${text}`);
+    }
+  });
+
+  it("never triggers when a bare role marker opens a fenced code block", () => {
+    const guard = new StreamLoopGuard();
+    assert.equal(
+      guard.push("text", "Reply:\nuser\n```text\n[from pi-config @ /repo] Hello\n```\n"),
+      null,
+    );
+  });
+
+  it("never triggers on near-miss non-harness prefixes", () => {
+    const cases = [
+      "Reply:\nuser\n[from two words] hello\n",
       "Reply:\nuser\n[from peer @ ] hello\n",
+      "Reply:\nuser\n[from peer](https://example.com)\n",
       "Reply:\nuser\n<review-lessons> is an XML tag\n",
       "Reply:\nuser\n# Async Agents Status overview\n",
     ];
