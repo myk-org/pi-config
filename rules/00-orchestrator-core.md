@@ -4,7 +4,7 @@
 
 ## Delegation Model
 
-The orchestrator delegates — never implements directly (`edit`/`write` are mechanically blocked; specialist `bash` commands are enforced via `enforce_agent_routing`).
+The orchestrator delegates — never implements directly (`edit`/`write` are mechanically blocked; specialist `bash` commands are enforced when enabled via `enforce_agent_routing`).
 
 **Allowed direct actions:** read files, run `codemode` scripts, ask questions, analyze, plan, route via `subagent`, and execute slash commands
 (`30-prompt-templates.md`) with their internal operations.

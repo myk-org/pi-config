@@ -599,6 +599,9 @@ export function registerRules(
       state.injectedContextualMemories.clear();
       state.injectedPastSessions.clear();
       state.lastInjectedMemories = [];
+      state.deliveredLazyRules.clear();
+      state.pendingLazyRules.clear();
+      state.pendingLazyRulesByCallId.clear();
       log.debug("session_tree_dedup_cleared", {
         sessionKey,
         newLeafId: (event as any)?.newLeafId ?? null,

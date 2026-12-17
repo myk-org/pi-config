@@ -1,7 +1,7 @@
 ---
 alwaysApply: false
 tools: ["cron_manage"]
-keywords: ["cron*", "schedule*", "periodic*"]
+keywords: ["cron*", "schedule*"]
 ---
 # Scheduled Tasks (`cron_manage`)
 

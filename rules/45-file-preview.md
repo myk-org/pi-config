@@ -1,7 +1,7 @@
 ---
 alwaysApply: false
 globs: ["*.html", "*.htm", "*.svg"]
-keywords: ["html", "preview", "browser", "localhost", "mockup", "frontend", "dashboard"]
+keywords: ["html", "preview", "localhost", "mockup", "httpd"]
 ---
 # File Preview
 

@@ -970,6 +970,46 @@ describe("#1415 path/tool-scoped lazy rule injection", () => {
     }
   });
 
+  it("resets lazy rule deduplication on session_tree rewind", async () => {
+    const cwd = makeTempDir("lazy-rules-tree-");
+    const pkgRulesDir = makeTempDir("lazy-rules-tree-pkg-");
+    try {
+      fs.writeFileSync(
+        path.join(pkgRulesDir, "10-py.md"),
+        '---\nalwaysApply: false\nglobs: ["*.py"]\n---\n# Python Tree Rule\n',
+      );
+
+      const { pi, handlers } = makeMockPi();
+      registerRules(pi, undefined, { packageRulesDir: pkgRulesDir });
+      const onToolResult = getHandler(handlers, "tool_result");
+      const onTree = getHandler(handlers, "session_tree");
+      const ctx = { cwd, sessionManager: { getSessionId: () => "sess-1874-tree" } };
+
+      const tr1 = await onToolResult.fn(
+        { type: "tool_result", toolCallId: "tc1", toolName: "write", input: { path: "a.py" }, content: [{ type: "text", text: "ok" }] },
+        ctx,
+      );
+      assert.ok(tr1?.content[1]?.text.includes("# Python Tree Rule"));
+
+      const trDedup = await onToolResult.fn(
+        { type: "tool_result", toolCallId: "tc2", toolName: "write", input: { path: "b.py" }, content: [{ type: "text", text: "ok" }] },
+        ctx,
+      );
+      assert.equal(trDedup, undefined);
+
+      await onTree.fn({ type: "session_tree", newLeafId: "leaf-old", oldLeafId: "leaf-new" }, ctx);
+
+      const tr3 = await onToolResult.fn(
+        { type: "tool_result", toolCallId: "tc3", toolName: "write", input: { path: "c.py" }, content: [{ type: "text", text: "ok" }] },
+        ctx,
+      );
+      assert.ok(tr3?.content[1]?.text.includes("# Python Tree Rule"));
+    } finally {
+      fs.rmSync(cwd, { recursive: true, force: true });
+      fs.rmSync(pkgRulesDir, { recursive: true, force: true });
+    }
+  });
+
   it("preserves project > package override precedence for lazy scoping", async () => {
     const cwd = makeTempDir("lazy-rules-prec-");
     const pkgRulesDir = makeTempDir("lazy-rules-prec-pkg-");

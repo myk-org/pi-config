@@ -66,8 +66,8 @@ flow, `warn` recoverable issues, `error` failures) — use `createLogger`, never
 - **Memory architecture & enforcement honesty map (`checkRemoteExecBlock`, `*(enforced)*`):** `docs/memory-architecture.md`, `contributing/enforcement-honesty-map.md`
 - **MCP (`builtin:mcp`) & stream logging (`log_providers`):** `docs/mcp-servers.md`, `docs/configuration.md`
 - **Skill self-improvement (`/adopt-skill`, provenance):** `docs/skill-self-improvement.md`
-- **Reviews CLI, `qodo_cli_state`, & mandatory Reviews DB ↔ `extensions/orchestrator/review-learning.ts` coupling:** `docs/automating-code-reviews.md`,
-  `docs/curating-project-memory.md`
+- **Reviews CLI, `qodo_cli_state` (`README.md`), & mandatory Reviews DB ↔ `extensions/orchestrator/review-learning.ts` coupling:** `docs/automating-code-reviews.md`,
+  `docs/curating-project-memory.md`, `README.md`
 - **Local review workflows (`/qodo-review`) & docs site (`docs/*.md` sources only):** `docs/built-in-workflows.md`, `docs/pi-docsite.md`
 
 ## Boundaries & When Blocked

@@ -61,8 +61,8 @@ Two things to be clear about, because this is easy to get wrong:
 | `35-memory.md` | Concise always-on project memory core: proactive search/reinforce/add rules, standing test, capacity threshold, and contradiction conflict resolution. |
 | `36-memory-reference.md` | Lazy-loaded (`alwaysApply: false`, `tools: ["memory_*"]`, memory/dream/promotion keywords) detailed reference: when-to-write table, code-enforced triggers/actions/verifiers, dreaming actions, skills, and promotions. |
 | `40-critical-rules.md` | Concise cross-cutting mandates: questions-are-not-instructions, parallel execution & `fireAndForget` dreaming-only, `codemode` & `runtime` tools pointer, headless user interaction (`{{IFNOT:interactive_tui}}` / `coms_active`), technical honesty, and web/files/`uv`/rtk/external-repo basics. |
-| `45-file-preview.md` | Lazy-loaded (`alwaysApply: false`, HTML/frontend globs and preview/browser keywords) workflow to serve generated HTML/frontend files via `httpd.py`. |
-| `46-external-security-audit.md` | Lazy-loaded (`alwaysApply: false`, install/adopt/external/MCP/package keywords) security audit gate delegating untrusted external code to `security-auditor`. |
+| `45-file-preview.md` | Lazy-loaded (`alwaysApply: false`, HTML/SVG globs and `html`/`preview`/`localhost`/`mockup`/`httpd` keywords) workflow to serve generated HTML/frontend files via `httpd.py`. |
+| `46-external-security-audit.md` | Lazy-loaded (`alwaysApply: false`, package-manifest globs and external-code/install keywords) security audit gate delegating untrusted external code to `security-auditor`. |
 | `47-cron-manage.md` | Lazy-loaded (`alwaysApply: false`, `tools: ["cron_manage"]`, cron/schedule keywords) guidance for `cron_manage` `edit`/`pause`/`resume` and `quiet_on_noop`. |
 | `50-agent-bug-reporting.md` | Concise workflow for asking the user before filing a bug report on flawed instructions in bundled agents under `agents/`. |
 | `55-coms-protocol.md` | Concise always-on COMS core: activation (`coms_start`/`coms_stop`), inbound reply rule, outbound send rule, and peer-spawning discipline. Gated by `requires: coms_active`. |

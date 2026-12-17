@@ -16,9 +16,10 @@ keywords: ["coms", "peer*", "spawn*"]
 
 ## Queue Management
 
-- To clear or delete pending outbound messages, call `coms_queue_inspect` first to obtain a `preview_id`, then pass it to `coms_queue_clear(preview_id)` or
-  `coms_queue_delete(preview_id)` (`coms_send` has no `clearPrevious` parameter).
-- You can only manage your own pending messages; `coms_queue_edit` and `coms_queue_prioritize` are fire-and-forget (verify via subsequent responses).
+- To clear or delete pending outbound messages, call `coms_queue_inspect(target)` first to obtain a `preview_id`, then pass it to
+  `coms_queue_clear(target, preview_id)` or `coms_queue_delete(target, msg_id, preview_id)` (`coms_send` has no `clearPrevious` parameter).
+- You can only manage your own pending messages; `coms_queue_edit` and `coms_queue_prioritize` return a definitive ack (errors like `not_found`/`not_owned` surface
+  in the tool result) and affect only queued messages, never the currently processing one.
 
 ## Structured & Remote Tasks
 
