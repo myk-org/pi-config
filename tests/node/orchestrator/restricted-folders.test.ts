@@ -147,23 +147,31 @@ describe("restricted_folders schema, agent-edit protection & tamper-resistant fl
     assert.equal(def.group, "Enforcement");
   });
 
-  it("blocks direct, @-prefixed, and fragmented bash edits while allowing validated PiDash edits to restricted_folders", async () => {
+  it("blocks direct agent file edits to restricted_folders", () => {
     const cwd = trackTempDir("rf-protect-");
     const projSettings = path.join(cwd, ".pi", "pi-config-settings.json");
     const direct = evaluateFileWritePolicy(projSettings, cwd);
     assert.ok(direct?.block);
     assert.match(direct!.reason, /restricted folders/i);
     assert.ok(evaluateFileWritePolicy(`@${projSettings}`, cwd)?.block);
+  });
 
+  it("blocks fragmented bash edits to restricted_folders", async () => {
+    const cwd = trackTempDir("rf-protect-bash-");
     for (const cmd of [
       `p="pi-config"; s="settings.json"; echo '{"restricted_folders":[]}' > ".pi/$p-$s"`,
       `echo '{"restricted_folders":[]}' > .pi/"pi-config""-settings.json"`,
     ]) {
       assert.equal((await evaluateBashPolicy({ command: cmd, cwd, ui: null })).action, "block", cmd);
     }
+  });
 
+  it("accepts valid restricted_folders arrays in validateSettingValue", () => {
     assert.equal(validateSettingValue("restricted_folders", []), null);
     assert.equal(validateSettingValue("restricted_folders", ["secrets/prod"]), null);
+  });
+
+  it("rejects non-array restricted_folders values in validateSettingValue", () => {
     assert.ok(validateSettingValue("restricted_folders", "not-an-array"));
   });
 

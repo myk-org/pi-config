@@ -420,12 +420,10 @@ describe("PiDash SettingsPanel global_only parity (#1491)", () => {
     }
   }
 
-  it("allows editing, validating, clearing, and copying all security setting types in Project and Global scopes (#1854)", async () => {
+  it("toggles untrusted_tool_fencing bool in Project scope (#1854)", async () => {
     const view = await mountWithPayload(securitySettingsPayload("project"));
-
     assert.equal(view.container.textContent.includes("terminal-only"), false);
 
-    // 1. bool (untrusted_tool_fencing): toggle sends settings-set & Copy button is active
     const toggleBtn = elements(view.container, "button").find((b) => b.textContent.trim() === "enabled");
     assert.ok(toggleBtn && !toggleBtn.hasAttribute("disabled"));
     await act(async () => { toggleBtn!.dispatchEvent(new MouseEvent("click", { bubbles: true })); });
@@ -433,14 +431,18 @@ describe("PiDash SettingsPanel global_only parity (#1491)", () => {
       command: "settings-set",
       extra: { scope: "project", key: "untrusted_tool_fencing", value: false },
     });
-    await view.emit(securitySettingsPayload("project"));
+  });
 
+  it("keeps Copy button enabled for security settings (#1854)", async () => {
+    const view = await mountWithPayload(securitySettingsPayload("project"));
     const copyBtn = elements(view.container, "button").find(
       (b) => b.getAttribute("aria-label") === "Copy untrusted_tool_fencing value",
     );
     assert.ok(copyBtn && !copyBtn.hasAttribute("disabled"));
+  });
 
-    // 2. enum (outside_cwd_access): select change sends settings-set
+  it("updates outside_cwd_access enum in Project scope (#1854)", async () => {
+    const view = await mountWithPayload(securitySettingsPayload("project"));
     const enumSelect = elements(view.container, "select").find(
       (el) => el.getAttribute("aria-label") === "outside_cwd_access",
     ) as HTMLSelectElement | undefined;
@@ -450,9 +452,10 @@ describe("PiDash SettingsPanel global_only parity (#1491)", () => {
       command: "settings-set",
       extra: { scope: "project", key: "outside_cwd_access", value: "deny" },
     });
-    await view.emit(securitySettingsPayload("project"));
+  });
 
-    // 3. string_list (restricted_folders): editable, saves array
+  it("saves restricted_folders string_list in Project scope (#1854)", async () => {
+    const view = await mountWithPayload(securitySettingsPayload("project"));
     const rfInput = elements(view.container, "input").find(
       (el) => el.getAttribute("aria-label") === "restricted_folders",
     ) as HTMLInputElement | undefined;
@@ -465,25 +468,33 @@ describe("PiDash SettingsPanel global_only parity (#1491)", () => {
       command: "settings-set",
       extra: { scope: "project", key: "restricted_folders", value: ["/etc/secret", "secrets/prod"] },
     });
-    await view.emit(securitySettingsPayload("project"));
+  });
 
-    // 4. tool_permissions: textarea with client-side validation + save
+  it("rejects invalid tool_permissions JSON client-side (#1854)", async () => {
+    const view = await mountWithPayload(securitySettingsPayload("project"));
     const tpTextarea = elements(view.container, "textarea").find(
       (el) => el.getAttribute("aria-label") === "tool_permissions",
     ) as HTMLTextAreaElement | undefined;
     assert.ok(tpTextarea && !tpTextarea.hasAttribute("disabled"));
     const sentBeforeInvalid = view.sent.length;
     await act(async () => { triggerReactChange(tpTextarea!, '{"mcp__*":"bogus"}'); });
-    let tpSaveBtn = elements(view.container, "button").find((b) => b.textContent.trim() === "Save");
+    const tpSaveBtn = elements(view.container, "button").find((b) => b.textContent.trim() === "Save");
     assert.ok(tpSaveBtn);
     await act(async () => { tpSaveBtn!.dispatchEvent(new MouseEvent("click", { bubbles: true })); });
     assert.equal(view.sent.length, sentBeforeInvalid, "invalid tool_permissions must be rejected client-side");
     assert.match(view.container.textContent, /must be "allow", "ask", "deny"/);
+  });
 
+  it("saves valid tool_permissions JSON object (#1854)", async () => {
+    const view = await mountWithPayload(securitySettingsPayload("project"));
+    const tpTextarea = elements(view.container, "textarea").find(
+      (el) => el.getAttribute("aria-label") === "tool_permissions",
+    ) as HTMLTextAreaElement | undefined;
+    assert.ok(tpTextarea);
     await act(async () => {
       triggerReactChange(tpTextarea!, '{"fetch_content":{"*":"ask","github.com":"ALLOW"}}');
     });
-    tpSaveBtn = elements(view.container, "button").find((b) => b.textContent.trim() === "Save");
+    const tpSaveBtn = elements(view.container, "button").find((b) => b.textContent.trim() === "Save");
     assert.ok(tpSaveBtn);
     await act(async () => { tpSaveBtn!.dispatchEvent(new MouseEvent("click", { bubbles: true })); });
     assert.deepEqual(view.sent.at(-1), {
@@ -494,9 +505,10 @@ describe("PiDash SettingsPanel global_only parity (#1491)", () => {
         value: { fetch_content: { "*": "ask", "github.com": "allow" } },
       },
     });
-    await view.emit(securitySettingsPayload("project"));
+  });
 
-    // 5. agent_overrides: textarea edits and saves cleanly
+  it("saves agent_overrides JSON object (#1854)", async () => {
+    const view = await mountWithPayload(securitySettingsPayload("project"));
     const aoTextarea = elements(view.container, "textarea").find(
       (el) => el.getAttribute("aria-label") === "agent_overrides",
     ) as HTMLTextAreaElement | undefined;
@@ -509,9 +521,10 @@ describe("PiDash SettingsPanel global_only parity (#1491)", () => {
       command: "settings-set",
       extra: { scope: "project", key: "agent_overrides", value: { worker: { thinking: "high" } } },
     });
-    await view.emit(securitySettingsPayload("project"));
+  });
 
-    // Clear button is shown for stored security keys and sends settings-set without value
+  it("clears stored security settings from Project scope (#1854)", async () => {
+    const view = await mountWithPayload(securitySettingsPayload("project"));
     const clearBtns = elements(view.container, "button").filter((b) => b.textContent.trim() === "clear");
     assert.ok(clearBtns.length >= 5, `expected clear buttons for stored keys, got ${clearBtns.length}`);
     await act(async () => { clearBtns[0]!.dispatchEvent(new MouseEvent("click", { bubbles: true })); });
@@ -519,8 +532,10 @@ describe("PiDash SettingsPanel global_only parity (#1491)", () => {
       command: "settings-set",
       extra: { scope: "project", key: "untrusted_tool_fencing" },
     });
+  });
 
-    // Global scope also allows editing with no terminal-only lockout
+  it("allows editing security settings in Global scope (#1854)", async () => {
+    const view = await mountWithPayload(securitySettingsPayload("project"));
     const globalBtn = elements(view.container, "button").find((b) => b.textContent.trim() === "Global");
     await act(async () => { globalBtn!.dispatchEvent(new MouseEvent("click", { bubbles: true })); });
     await view.emit(securitySettingsPayload("global"));

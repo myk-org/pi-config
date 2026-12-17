@@ -194,14 +194,19 @@ describe("tool_permissions schema & agent-edit protection (#1450)", () => {
     }
   });
 
-  it("blocks direct agent file edits while allowing validated PiDash edits to tool_permissions", () => {
+  it("blocks direct agent file edits to tool_permissions", () => {
     const cwd = makeTempDir("prot-settings-");
     fs.mkdirSync(path.join(cwd, ".pi"), { recursive: true });
     const editDecision = evaluateFileWritePolicy(path.join(cwd, ".pi", "pi-config-settings.json"), cwd);
     assert.ok(editDecision?.block, "direct edit/write to .pi/pi-config-settings.json must be blocked");
     assert.match(editDecision!.reason, /tool permissions/i);
+  });
 
+  it("accepts valid PiDash tool_permissions rules in validateSettingValue", () => {
     assert.equal(validateSettingValue("tool_permissions", { "*": "allow" }), null);
+  });
+
+  it("rejects invalid PiDash tool_permissions actions in validateSettingValue", () => {
     assert.ok(validateSettingValue("tool_permissions", { "*": "maybe" }), "invalid action must still be rejected");
   });
 

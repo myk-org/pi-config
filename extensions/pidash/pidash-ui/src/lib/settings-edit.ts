@@ -49,18 +49,19 @@ export function parseTypedSetting(raw: string, def: SettingsKey): { value: unkno
   }
   if (t === "string_list") {
     const trimmed = raw.trim();
-    let list: string[] | null = null;
+    let list: string[];
     if (trimmed.startsWith("[")) {
+      let parsed: unknown;
       try {
-        const parsed = JSON.parse(trimmed);
-        if (Array.isArray(parsed) && parsed.every((item) => typeof item === "string")) {
-          list = parsed.map((s) => s.trim()).filter(Boolean);
-        }
+        parsed = JSON.parse(trimmed);
       } catch {
-        // Fall through to comma-separated parsing (e.g. globs starting with "[")
+        return { value: null, error: 'invalid JSON string array (e.g. ["entry1", "entry2"])' };
       }
-    }
-    if (list === null) {
+      if (!Array.isArray(parsed) || !parsed.every((item) => typeof item === "string")) {
+        return { value: null, error: 'must be a JSON array of strings (e.g. ["entry1", "entry2"])' };
+      }
+      list = parsed.map((s) => s.trim()).filter(Boolean);
+    } else {
       list = raw.split(",").map((s) => s.trim()).filter(Boolean);
     }
     if (def.key === "backup_models") {
@@ -172,7 +173,13 @@ export function parseTypedSetting(raw: string, def: SettingsKey): { value: unkno
 export function displaySettingValue(v: unknown): string {
   if (v === undefined) return "";
   if (v === null) return "null";
-  if (Array.isArray(v)) return v.join(", ");
+  if (Array.isArray(v)) {
+    // Preserve commas and bracket-prefixed entries losslessly across edit round-trips.
+    if (v.some((item) => typeof item === "string" && (item.includes(",") || item.trim().startsWith("[")))) {
+      return JSON.stringify(v);
+    }
+    return v.join(", ");
+  }
   if (typeof v === "object") return JSON.stringify(v, null, 2);
   return String(v);
 }
