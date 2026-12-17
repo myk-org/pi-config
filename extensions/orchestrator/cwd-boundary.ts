@@ -4788,23 +4788,107 @@ export async function evaluateCwdBoundaryConcreteFloor(
   return evaluateCwdBoundaryTargets(opts, undefined, { ignoreUnresolvedDynamic: true });
 }
 
-const OBFUSCATED_OR_DYNAMIC_ESCAPE_RE =
-  /\$\{|\$\(|`|\$[A-Za-z_@*#?!0-9]|(?<![A-Za-z0-9_.-])(?:python3?(?:\.\d+)?|node|tsx|perl|ruby|php|lua|deno|bun)(?![A-Za-z0-9_.-])[^\n;|&]*(?:\s-(?:[a-zA-Z]*[ceEr]|-eval|-print)(?![A-Za-z0-9_.-])|\s-m(?![A-Za-z0-9_.-]))|(?<![A-Za-z0-9_.-])(?:ba|z|da|k)?sh\s+-[a-zA-Z]*c(?![A-Za-z0-9_.-])|(?<![A-Za-z0-9_./-])(?:eval|base64|xxd|rev)(?![A-Za-z0-9_.-])|(?<![A-Za-z0-9_.-])printf(?![A-Za-z0-9_.-])[^\n;|&]*\\x|(?:<<|\|)\s*(?:env\s+)?(?:python3?|node|tsx|perl|ruby|php|lua|(?:ba|z|da|k)?sh)(?![A-Za-z0-9_.-])/i;
+const INLINE_OR_OBFUSCATED_EXEC_RE =
+  /\$\(|`|(?<![A-Za-z0-9_.-])(?:python3?(?:\.\d+)?|node|tsx|perl|ruby|php|lua|deno|bun)(?![A-Za-z0-9_.-])[^\n;|&]*(?:\s-(?:[a-zA-Z]*[ceEr]|-eval|-print)(?![A-Za-z0-9_.-])|\s-m(?![A-Za-z0-9_.-]))|(?<![A-Za-z0-9_.-])(?:ba|z|da|k)?sh\s+-[a-zA-Z]*c(?![A-Za-z0-9_.-])|(?<![A-Za-z0-9_./-])(?:eval|base64|xxd|rev|g?m?n?awk|sed)(?![A-Za-z0-9_.-])|(?<![A-Za-z0-9_.-])printf(?![A-Za-z0-9_.-])[^\n;|&]*\\x|(?:<<|\|)\s*(?:env\s+)?(?:python3?|node|tsx|perl|ruby|php|lua|(?:ba|z|da|k)?sh)(?![A-Za-z0-9_.-])/i;
 
+const SHELL_VAR_TOKEN_RE = /\$\{([^}]+)\}|\$([A-Za-z_][A-Za-z0-9_]*|\d|[@*#?!$-])/g;
 const DOTDOT_TRAVERSAL_RE = /(?:^|[\s"'`=:(/<>|;&/])\.\.(?:$|[\s"'`/:;|&)])/;
 const TILDE_HOME_RE = /(?:^|[\s"'`=:(/<>|;&])~(?:\/|$|[\s"'`;|&)])/;
 const SAFE_DEV_NULL_PATHS = new Set(["/dev/null", "/dev/stdin", "/dev/stdout", "/dev/stderr"]);
 
 /**
+ * Strip single-quoted literal spans (which do not perform `$VAR` expansion in shell)
+ * so variable-resolution checks inspect only expandable regions.
+ */
+function stripSingleQuotedRegions(command: string): string {
+  let out = "";
+  let inSingle = false;
+  let inDouble = false;
+  for (let i = 0; i < command.length; i++) {
+    const ch = command[i]!;
+    if (ch === "\\" && !inSingle && i + 1 < command.length) {
+      out += ch + command[i + 1]!;
+      i++;
+      continue;
+    }
+    if (ch === "'" && !inDouble) {
+      inSingle = !inSingle;
+      out += " ";
+      continue;
+    }
+    if (ch === '"' && !inSingle) {
+      inDouble = !inDouble;
+    }
+    out += inSingle ? " " : ch;
+  }
+  return out;
+}
+
+/**
+ * Return `true` when `command` either uses no shell variable expansions, or every
+ * referenced simple `$VAR`/`${VAR}` has a literal (non-dynamic) assignment inside
+ * `command` AND `scanBashOutsideCwdTargets` resolved concrete target(s) with zero
+ * unresolved expansions (e.g. `FILE=/opt/data/input; cat "$FILE"` where `/opt/data`
+ * is allowlisted). Unassigned env vars (e.g. `cat "$OUTSIDE_DIR/secret.txt"`) or
+ * parameter-transformation syntax (`${VAR:-...}`) return `false`.
+ */
+function allShellVarsLocallyResolved(
+  command: string,
+  rawScan: ReturnType<typeof scanBashOutsideCwdTargets>,
+): boolean {
+  const expandable = stripSingleQuotedRegions(command);
+  const referencedVars = new Set<string>();
+  let sawUnsupportedVarSyntax = false;
+  SHELL_VAR_TOKEN_RE.lastIndex = 0;
+  let m: RegExpExecArray | null;
+  while ((m = SHELL_VAR_TOKEN_RE.exec(expandable)) !== null) {
+    const braced = m[1];
+    const bare = m[2];
+    const name = braced ?? bare ?? "";
+    if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(name)) {
+      sawUnsupportedVarSyntax = true;
+      break;
+    }
+    referencedVars.add(name);
+  }
+  if (sawUnsupportedVarSyntax) return false;
+  if (referencedVars.size === 0) return true;
+  if (rawScan.unresolved.length > 0 || rawScan.targets.length === 0) return false;
+
+  // Collect literal (non-dynamic) variable assignments from the command segments.
+  const assignedVars = new Set<string>();
+  const cleaned = stripUnquotedShellComments(preprocessAnsiCQuotes(command));
+  for (const seg of unquotedSegments(cleaned)) {
+    for (const rawTok of tokenize(seg.text)) {
+      const assign = /^([A-Za-z_][A-Za-z0-9_]*)=(.*)$/.exec(rawTok);
+      if (!assign) continue;
+      let val = assign[2]!;
+      if ((val.startsWith('"') && val.endsWith('"')) || (val.startsWith("'") && val.endsWith("'"))) {
+        val = val.slice(1, -1);
+      }
+      if (DYNAMIC_EXPANSION_RE.test(val)) continue;
+      assignedVars.add(assign[1]!);
+    }
+  }
+  for (const name of referencedVars) {
+    if (!assignedVars.has(name)) return false;
+  }
+  return true;
+}
+
+/**
  * Deterministic Stage-A verification that every explicit path/token in `command`
  * stays strictly inside `workspace_cwd` (or Stage-A allowlists / read-only installed
- * skills) with zero `..`, zero `~` or outside absolute paths, zero dynamic/inline-code/
- * obfuscation constructs, and zero disallowed escaping symlinks.
+ * skills) with zero `..`, zero unallowlisted outside absolute/`~` paths (including
+ * option-attached paths like `-C/etc` or `--dir=/etc`), zero inline/obfuscated exec
+ * (`python3 -c`, `node -e`, `bash -c`, `awk`, `sed`, `eval`, `base64`, `xxd`, `rev`),
+ * zero unresolved `$VAR` expansions, and zero disallowed escaping symlinks.
  *
  * Prevents speculative classifier false positives on local workspace commands/scripts
- * like `bash ./development/deploy-all.sh`, `git status`, or `node scripts/foo.mjs`
- * while keeping `python3 -c`, `node -e`, `$VAR`, `..`, escaping symlinks, and outside
- * paths 100% enforced by Stage B.
+ * like `bash ./development/deploy-all.sh`, `git status`, or `node scripts/foo.mjs`,
+ * as well as allowlisted local-var commands like `FILE=/opt/data/input; cat "$FILE"`,
+ * while keeping `git -C/etc`, `tar -C/etc`, `awk system(...)`, `python3 -c`, `node -e`,
+ * unassigned `$VAR`, `..`, escaping symlinks, and outside paths 100% enforced by Stage B.
  */
 function isCommandStrictlyInsideWorkspaceOrExempt(
   command: string,
@@ -4817,7 +4901,8 @@ function isCommandStrictlyInsideWorkspaceOrExempt(
   homeDir: string,
 ): boolean {
   if (rawScan.unresolved.length > 0) return false;
-  if (OBFUSCATED_OR_DYNAMIC_ESCAPE_RE.test(command)) return false;
+  if (INLINE_OR_OBFUSCATED_EXEC_RE.test(command)) return false;
+  if (!allShellVarsLocallyResolved(command, rawScan)) return false;
   if (DOTDOT_TRAVERSAL_RE.test(command)) return false;
 
   const isTargetPermitted = (rawPath: string, readExecOnly: boolean, allowBundledAsset: boolean): boolean => {
@@ -4851,8 +4936,48 @@ function isCommandStrictlyInsideWorkspaceOrExempt(
     return false;
   }
 
-  // Reject any literal token containing an unallowlisted outside absolute path (e.g. `/etc/passwd`,
-  // `FOO=/etc/passwd`, `>/tmp/out`) not already verified inside workspace_cwd / exemptions.
+  const checkCandidatePath = (candidate: string): boolean => {
+    const trimmed = candidate.trim();
+    if (!trimmed) return true;
+    if (DOTDOT_TRAVERSAL_RE.test(trimmed)) return false;
+    if (trimmed === "~" || trimmed.startsWith("~/")) {
+      const matchedTarget = rawScan.targets.find(
+        (t) => t.path === trimmed || normalizeToolPath(t.path) === normalizeToolPath(trimmed),
+      );
+      return isTargetPermitted(
+        trimmed,
+        matchedTarget?.readExecOnly ?? false,
+        matchedTarget?.allowBundledAsset ?? false,
+      );
+    }
+    if (trimmed.startsWith("/") && !trimmed.startsWith("//")) {
+      const matchedTarget = rawScan.targets.find(
+        (t) => t.path === trimmed || normalizeToolPath(t.path) === normalizeToolPath(trimmed),
+      );
+      return isTargetPermitted(
+        trimmed,
+        matchedTarget?.readExecOnly ?? false,
+        matchedTarget?.allowBundledAsset ?? false,
+      );
+    }
+    if (!trimmed.startsWith("-")) {
+      const esc = findEscapingSymlinkInCwd(trimmed, cwd, boundaryRoot, homeDir);
+      if (esc) {
+        const matchedTarget = rawScan.targets.find(
+          (t) => t.path === trimmed || normalizeToolPath(t.path) === normalizeToolPath(trimmed),
+        );
+        return isTargetPermitted(
+          trimmed,
+          matchedTarget?.readExecOnly ?? false,
+          matchedTarget?.allowBundledAsset ?? false,
+        );
+      }
+    }
+    return true;
+  };
+
+  // Reject any literal token containing an unallowlisted outside absolute path, option-attached
+  // path (e.g. `-C/etc`, `--directory=/etc`, `-f/etc/passwd`, `-C../other`), or escaping symlink.
   const cleaned = stripUnquotedShellComments(preprocessAnsiCQuotes(command));
   for (const rawTok of tokenize(cleaned)) {
     let tok = rawTok.trim();
@@ -4867,22 +4992,26 @@ function isCommandStrictlyInsideWorkspaceOrExempt(
       tok = tok.slice(1, -1);
     }
     if (!tok) continue;
-    if (tok.startsWith("/") && !tok.startsWith("//")) {
-      const matchedTarget = rawScan.targets.find((t) => t.path === tok || normalizeToolPath(t.path) === normalizeToolPath(tok));
-      if (!isTargetPermitted(tok, matchedTarget?.readExecOnly ?? false, matchedTarget?.allowBundledAsset ?? false)) {
-        return false;
-      }
-    }
-    // Check literal tokens against on-disk escaping symlinks (including any not_allowlisted or read_only writes).
-    if (!tok.startsWith("-")) {
-      const esc = findEscapingSymlinkInCwd(tok, cwd, boundaryRoot, homeDir);
-      if (esc) {
-        const matchedTarget = rawScan.targets.find((t) => t.path === tok || normalizeToolPath(t.path) === normalizeToolPath(tok));
-        if (!isTargetPermitted(tok, matchedTarget?.readExecOnly ?? false, matchedTarget?.allowBundledAsset ?? false)) {
+
+    // Inspect option-attached paths: `--flag=/path`, `-C/etc`, `-f../secret`, `-C~/dir`, `-C./link`
+    if (tok.startsWith("-")) {
+      const eqIdx = tok.indexOf("=");
+      if (eqIdx !== -1 && eqIdx + 1 < tok.length) {
+        let rhs = tok.slice(eqIdx + 1).trim();
+        if ((rhs.startsWith('"') && rhs.endsWith('"')) || (rhs.startsWith("'") && rhs.endsWith("'"))) {
+          rhs = rhs.slice(1, -1);
+        }
+        if (!checkCandidatePath(rhs)) return false;
+      } else {
+        const shortAttached = /^-[A-Za-z]((?:\/|~|\.).+)$/.exec(tok);
+        if (shortAttached && shortAttached[1] && !checkCandidatePath(shortAttached[1])) {
           return false;
         }
       }
+      continue;
     }
+
+    if (!checkCandidatePath(tok)) return false;
   }
 
   // Guard against any not_allowlisted escaping symlink mention or write through a read_only escaping symlink.
