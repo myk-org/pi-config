@@ -42,6 +42,7 @@ import {
 import { getPiLogPath, setLogLevelPin } from "../../../extensions/shared/file-logger.js";
 import { makeTempDir } from "../helpers/temp-dirs.js";
 import { isolatedGitEnv } from "../helpers/isolated-env.js";
+import { withSubagentChildEnv, withSupervisedComsPeerEnv } from "../helpers/subagent-env.js";
 
 const cleanups: Array<() => void> = [];
 
@@ -96,6 +97,7 @@ function toCommands(skills: readonly RegisteredSkillInfo[]): Array<Record<string
 function createMockPi(getCommandsImpl?: () => unknown[]) {
   const handlers = new Map<string, Array<(...args: any[]) => any>>();
   const commands = new Map<string, any>();
+  const tools = new Map<string, any>();
   const messages: Array<{ msg: any; opts: any }> = [];
   const pi: any = {
     on(event: string, fn: (...args: any[]) => any) {
@@ -106,7 +108,9 @@ function createMockPi(getCommandsImpl?: () => unknown[]) {
     registerCommand(name: string, def: any) {
       commands.set(name, def);
     },
-    registerTool() {},
+    registerTool(def: any) {
+      if (def?.name) tools.set(def.name, def);
+    },
     sendMessage(msg: any, opts: any) {
       messages.push({ msg, opts });
     },
@@ -121,7 +125,13 @@ function createMockPi(getCommandsImpl?: () => unknown[]) {
     }
     return last;
   };
-  return { pi, handlers, commands, messages, emit };
+  return { pi, handlers, commands, tools, messages, emit };
+}
+
+function registerSkillMaintenanceParent(pi: any): void {
+  withSubagentChildEnv(undefined, () => {
+    registerSkillMaintenance(pi);
+  });
 }
 
 function makeCtx(cwd: string, sessionId = "sess-1") {
@@ -612,7 +622,7 @@ describe("registerSkillMaintenance", () => {
     ];
 
     const { pi, emit } = createMockPi(() => toCommands(skills));
-    registerSkillMaintenance(pi);
+    registerSkillMaintenanceParent(pi);
     const ctx = makeCtx(cwd);
 
     for (const filePath of [projFile, globalFile, agentsFile, path.join(root, "shared-u", "SKILL.md"), sharedFile]) {
@@ -633,7 +643,7 @@ describe("registerSkillMaintenance", () => {
     const skills = [makeSkillInfo("unmarked-s", file, "project")];
 
     const { pi, emit } = createMockPi(() => toCommands(skills));
-    registerSkillMaintenance(pi);
+    registerSkillMaintenanceParent(pi);
     const ctx = makeCtx(cwd);
 
     const commands = [
@@ -664,7 +674,7 @@ describe("registerSkillMaintenance", () => {
     execFileSync("git", ["worktree", "add", "-q", "-b", "feat", wtDir], { cwd: mainRepo, env: isolatedGitEnv() });
 
     const { pi, emit } = createMockPi(() => []);
-    registerSkillMaintenance(pi);
+    registerSkillMaintenanceParent(pi);
 
     // 1. Main checkout brand-new unmarked write -> auto-stamped
     const mainInput = { path: ".pi/skills/new-main/SKILL.md", content: UNMARKED };
@@ -703,7 +713,7 @@ describe("registerSkillMaintenance", () => {
     ];
 
     const { pi, messages, emit } = createMockPi(() => toCommands(skills));
-    registerSkillMaintenance(pi);
+    registerSkillMaintenanceParent(pi);
     const ctx = makeCtx(cwd);
 
     // Turn 1: /skill:proj-adopted invoked before turn_start -> error triggers exactly one steer nudge
@@ -745,7 +755,7 @@ describe("registerSkillMaintenance", () => {
     const skills = [makeSkillInfo("proj-adopted", projAdopted, "project")];
 
     const { pi, messages, emit } = createMockPi(() => toCommands(skills));
-    registerSkillMaintenance(pi);
+    registerSkillMaintenanceParent(pi);
     const ctx = makeCtx(cwd);
 
     emit("input", { text: "Run /skill:proj-adopted" }, ctx);
@@ -776,7 +786,7 @@ describe("registerSkillMaintenance", () => {
     ];
 
     const { pi, messages, emit } = createMockPi(() => toCommands(skills));
-    registerSkillMaintenance(pi);
+    registerSkillMaintenanceParent(pi);
     const ctx = makeCtx(cwd, "sess-prov");
 
     emit("session_start", {}, ctx);
@@ -831,7 +841,7 @@ describe("registerSkillMaintenance", () => {
 
     for (const impl of [undefined, () => { throw new Error("boom"); }]) {
       const { pi, commands, emit } = createMockPi(impl);
-      registerSkillMaintenance(pi);
+      registerSkillMaintenanceParent(pi);
 
       assert.doesNotThrow(() => emit("session_start", {}, ctx));
       assert.doesNotThrow(() => emit("turn_start", { turnIndex: 1 }, ctx));
@@ -866,7 +876,7 @@ describe("registerSkillMaintenance", () => {
     ];
 
     const { pi, emit, messages } = createMockPi(() => toCommands(skills));
-    registerSkillMaintenance(pi);
+    registerSkillMaintenanceParent(pi);
     const ctx = makeCtx(cwd);
 
     emit("session_start", {}, ctx);
@@ -887,7 +897,7 @@ describe("registerSkillMaintenance", () => {
       makeSkillInfo("skill-0", writeSkill(root, "skill-0", MARKED), "project", "top-level"),
     ];
     const { pi, emit, messages } = createMockPi(() => toCommands(currentSkills));
-    registerSkillMaintenance(pi);
+    registerSkillMaintenanceParent(pi);
     const ctx = makeCtx(cwd);
 
     emit("session_start", {}, ctx);
@@ -906,7 +916,7 @@ describe("registerSkillMaintenance", () => {
     const { cwd, root } = project();
     const diskSkill = writeSkill(root, "disk-only", MARKED);
     const { pi, emit, messages } = createMockPi(() => []);
-    registerSkillMaintenance(pi);
+    registerSkillMaintenanceParent(pi);
     const ctx = makeCtx(cwd);
 
     emit("session_start", {}, ctx);
@@ -923,7 +933,7 @@ describe("registerSkillMaintenance", () => {
     fs.mkdirSync(existingDir, { recursive: true });
 
     const { pi, emit, messages } = createMockPi(undefined);
-    registerSkillMaintenance(pi);
+    registerSkillMaintenanceParent(pi);
     const ctx = makeCtx(cwd);
 
     emit("session_start", {}, ctx);
@@ -949,7 +959,7 @@ describe("registerSkillMaintenance", () => {
     fs.symlinkSync(path.dirname(targetFile), path.join(root, "sym-tool"));
 
     const { pi, emit, messages } = createMockPi(undefined);
-    registerSkillMaintenance(pi);
+    registerSkillMaintenanceParent(pi);
     const ctx = makeCtx(cwd);
 
     emit("session_start", {}, ctx);
@@ -991,7 +1001,7 @@ describe("registerSkillMaintenance", () => {
     const skills = [makeSkillInfo("adopted-s", adoptedFile, "project")];
 
     const { pi, emit } = createMockPi(() => toCommands(skills));
-    registerSkillMaintenance(pi);
+    registerSkillMaintenanceParent(pi);
     const ctx = makeCtx(cwd);
 
     emit("session_start", {}, ctx);
@@ -1078,7 +1088,7 @@ describe("registerSkillMaintenance", () => {
     const skills = [makeSkillInfo("adopted-s", adoptedFile, "project")];
 
     const { pi, messages, emit } = createMockPi(() => toCommands(skills));
-    registerSkillMaintenance(pi);
+    registerSkillMaintenanceParent(pi);
     const ctx = makeCtx(cwd);
 
     emit("session_start", {}, ctx);
@@ -1112,7 +1122,7 @@ describe("registerSkillMaintenance", () => {
     const skills = [makeSkillInfo("unmarked-s", unmarkedFile, "project")];
 
     const { pi, commands, emit } = createMockPi(() => toCommands(skills));
-    registerSkillMaintenance(pi);
+    registerSkillMaintenanceParent(pi);
     const ctx = makeCtx(cwd);
 
     emit("session_start", {}, ctx);
@@ -1137,6 +1147,73 @@ describe("registerSkillMaintenance", () => {
     await adoptCmd.handler("", { cwd, hasUI: false, ui: { notify: (m: string) => adoptNotices.push(m) } });
     assert.match(adoptNotices[0] ?? "", /unmarked-s/);
     emit("turn_end", {}, ctx);
+  });
+
+  it("skips listener, command, and tool registration in PI_SUBAGENT_CHILD=1 subagents (#1864)", () => {
+    invalidateSkillMaintenanceCache();
+    const { cwd, root } = project();
+    const skillFile = writeSkill(root, "alpha", MARKED);
+    const skills = [makeSkillInfo("alpha", skillFile, "project")];
+    const { pi, handlers, commands, tools, messages, emit } = createMockPi(() => toCommands(skills));
+
+    inTempLogHome("subagent-skip-1864", () => {
+      withSubagentChildEnv("1", () => {
+        registerSkillMaintenance(pi);
+      });
+
+      const logFile = getPiLogPath("skill-maintenance");
+      assert.ok(logFile);
+      assert.match(fs.readFileSync(logFile, "utf-8"), /skill_maintenance_skipped_subagent_child/);
+    });
+
+    assert.equal(handlers.size, 0, "expected zero event listeners registered for subagent child");
+    assert.equal(commands.size, 0, "expected /adopt-skill not registered for subagent child");
+    assert.equal(tools.size, 0, "expected skill_adopt not registered for subagent child");
+
+    // Simulate disk mutation during subagent execution (e.g. git checkout/pull in git-expert)
+    const ctx = makeCtx(cwd);
+    emit("session_start", {}, ctx);
+    emit("turn_start", { turnIndex: 1 }, ctx);
+    fs.writeFileSync(skillFile, `${MARKED}\n# Changed on disk\n`);
+    writeSkill(root, "beta", MARKED);
+    emit("input", { text: "Run /skill:alpha" }, ctx);
+    emit("tool_call", { toolName: "edit", toolCallId: "e1", input: { path: skillFile } }, ctx);
+    emit("tool_result", { toolCallId: "e1", input: { path: skillFile }, isError: false }, ctx);
+    emit("tool_result", { toolCallId: "err-1", input: { command: "false" }, isError: true }, ctx);
+    emit("turn_end", {}, ctx);
+
+    assert.equal(messages.length, 0, "expected zero skill-maintenance or nudge messages in subagent child");
+  });
+
+  it("registers listeners, /adopt-skill, and skill_adopt when PI_SUBAGENT_CHILD is unset, including supervised COMS peers (#1864)", () => {
+    for (const supervisedPeer of [undefined, "1"] as const) {
+      invalidateSkillMaintenanceCache();
+      const { cwd, root } = project();
+      const skillFile = writeSkill(root, "alpha", MARKED);
+      const skills = [makeSkillInfo("alpha", skillFile, "project")];
+      const { pi, handlers, commands, tools, messages, emit } = createMockPi(() => toCommands(skills));
+
+      withSubagentChildEnv(undefined, () => {
+        withSupervisedComsPeerEnv(supervisedPeer, () => {
+          registerSkillMaintenance(pi);
+        });
+      });
+
+      assert.ok(handlers.has("session_start"));
+      assert.ok(handlers.has("turn_start"));
+      assert.ok(handlers.has("turn_end"));
+      assert.ok(commands.has("adopt-skill"));
+      assert.ok(tools.has("skill_adopt"));
+
+      const ctx = makeCtx(cwd);
+      emit("session_start", {}, ctx);
+      fs.writeFileSync(skillFile, `${MARKED}\n# Updated in parent/peer\n`);
+      emit("turn_end", {}, ctx);
+
+      const reviews = messages.filter((m) => m.msg.customType === "skill-maintenance");
+      assert.equal(reviews.length, 1, `expected skill-maintenance notice when PI_COMS_SUPERVISED_PEER=${String(supervisedPeer)}`);
+      assert.match(reviews[0].msg.content, /Skill 'alpha' patched/);
+    }
   });
 });
 
