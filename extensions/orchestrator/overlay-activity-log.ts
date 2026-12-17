@@ -19,6 +19,7 @@ import {
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { createLogger } from "../shared/logger.js";
+import { formatAsyncRetryOrErrorEvent } from "../shared/pidash-transcript-reducer.js";
 import {
   borderSegment,
   DEFAULT_NOTICE_MS,
@@ -305,17 +306,36 @@ function parseJobOutputLogCached(logPath: string): ParsedLogEntry[] {
             flushDelta();
           }
         }
+      } else if (ev.type === "auto_retry_start" || ev.type === "auto_retry_end") {
+        flushDelta();
+        const formatted = formatAsyncRetryOrErrorEvent(ev, 120);
+        if (formatted) {
+          parsedLogEntries.push({
+            category: formatted.kind === "error" ? "error" : "lifecycle",
+            summary: sanitizeActivityText(formatted.text, 120),
+            explicitTs,
+          });
+        }
       } else if (ev.type === "message_end") {
         flushDelta();
-        const msg = ev.message as { role?: string; content?: Array<{ type?: string; text?: string }> } | undefined;
-        if (msg?.role === "assistant" && Array.isArray(msg.content)) {
-          const text = msg.content
-            .filter((p) => p?.type === "text" && typeof p.text === "string")
-            .map((p) => p.text)
-            .join(" ");
-          const clean = sanitizeActivityText(text, 120);
-          if (clean) {
-            parsedLogEntries.push({ category: "message", summary: clean, explicitTs });
+        const errFormatted = formatAsyncRetryOrErrorEvent(ev, 120);
+        if (errFormatted) {
+          parsedLogEntries.push({
+            category: "error",
+            summary: sanitizeActivityText(errFormatted.text, 120),
+            explicitTs,
+          });
+        } else {
+          const msg = ev.message as { role?: string; content?: Array<{ type?: string; text?: string }> } | undefined;
+          if (msg?.role === "assistant" && Array.isArray(msg.content)) {
+            const text = msg.content
+              .filter((p) => p?.type === "text" && typeof p.text === "string")
+              .map((p) => p.text)
+              .join(" ");
+            const clean = sanitizeActivityText(text, 120);
+            if (clean) {
+              parsedLogEntries.push({ category: "message", summary: clean, explicitTs });
+            }
           }
         }
       } else if (ev.type === "agent_end") {

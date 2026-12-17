@@ -3103,7 +3103,7 @@ describe("discord messageCreate routing (dedicated server mode)", () => {
     await bot.interaction(interaction);
     assert.equal(replies.length, 1);
     assert.match(replies[0]!, /outside_cwd_access/);
-    assert.match(replies[0]!, /terminal-only/);
+    assert.doesNotMatch(replies[0]!, /terminal-only|🔒/);
     assert.match(replies[0]!, /Read-only/);
     assert.deepEqual(bot.sends, [], "read-only /settings must never dispatch a settings-set command");
   });

@@ -1586,6 +1586,24 @@ describe("DecisionModelSection (#1857, #1858)", () => {
         costUsd: 0.0005,
         lastError: null,
         lastUpdatedAt: "2026-12-17T12:00:00.000Z",
+        advisorPreGate: {
+          skippedClean: 0,
+          escalated: 0,
+          fallbacks: 0,
+          estimatedTokensSaved: 0,
+          lastAttribution: null,
+          lastDecisionAt: null,
+        },
+        agentRouter: {
+          classifications: 0,
+          agreements: 0,
+          suggestions: 0,
+          fallbacks: 0,
+          lastSuggestedAgent: null,
+          lastConfidence: null,
+          lastAttribution: null,
+          lastRoutedAt: null,
+        },
       },
     };
     const formatted = formatDecisionModelCopyText(sample);
@@ -1781,6 +1799,55 @@ describe("DecisionModelSection (#1857, #1858)", () => {
       assert.ok(text.includes("provider-b/model-b"));
       assert.equal(text.includes("provider-a/model-a"), false);
       assert.equal(text.includes("stale error"), false);
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+  });
+
+  it("refetches live counters automatically when statsRevision changes from WS update_info (Qodo fix)", async () => {
+    const { container } = installReactDomShim();
+    const origFetch = globalThis.fetch;
+    let callCount = 0;
+    globalThis.fetch = (async () => {
+      callCount += 1;
+      return {
+        ok: true,
+        json: async () => ({
+          cwd: "/repo/demo",
+          enabled: true,
+          configured: true,
+          provider: "google",
+          modelId: "gemini-decision-2",
+          timeoutMs: 2500,
+          stats: {
+            calls: callCount,
+            flagged: 0,
+            fallbacks: 0,
+            avgLatencyMs: 180,
+            totalLatencyMs: callCount * 180,
+            totalInputTokens: callCount * 500,
+            totalTokens: callCount * 500,
+            costUsd: callCount * 0.00005,
+            lastError: null,
+            lastUpdatedAt: "2026-12-17T12:20:00.000Z",
+          },
+        }),
+      };
+    }) as any;
+
+    try {
+      const root = createRoot(container);
+      mounted.push(root);
+      await act(async () => {
+        root.render(createElement(DecisionModelSection, { activeCwd: "/repo/demo", statsRevision: "s1:1" }));
+      });
+      assert.equal(callCount, 1);
+
+      await act(async () => {
+        root.render(createElement(DecisionModelSection, { activeCwd: "/repo/demo", statsRevision: "s1:2" }));
+      });
+      assert.equal(callCount, 2);
+      assert.match(container.textContent ?? "", /on \(2\)/);
     } finally {
       globalThis.fetch = origFetch;
     }

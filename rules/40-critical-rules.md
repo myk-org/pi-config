@@ -95,6 +95,7 @@ Git-backed shadow-tree snapshots are captured before mutating turns (`write`/`ed
 Users can run `/undo` to revert the last mutating turn's working-tree changes and `/redo` to reapply it (last 20 turns per session; configure via `turn_snapshots`).
 
 ---
+{{/IF}}
 
 ## Opt-In Decision Model (`decision_model_*`)
 
@@ -107,7 +108,6 @@ params), other providers use Pi's `modelRegistry.classify()`, every consumer ver
 status, advisor pre-gate savings, and specialist agent router telemetry on PiDash's Decision Model card or `GET /api/decision-model`.
 
 ---
-{{/IF}}
 
 {{IF:outside_cwd_access!=allow}}
 

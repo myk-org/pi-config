@@ -50,7 +50,7 @@ Declares what is actually code-enforced versus prompt-only. A tier is about
 - Working-directory boundary (`outside_cwd_access`, `outside_cwd_allowlist`, `outside_symlinks_cwd_allowlist`
   in `cwd-boundary.ts`, wired through `enforcement.ts` and `subagent-child-spec.ts`): governed by
   `outside_cwd_access` (`"allow"` default, `"ask"`, `"deny"`, env `PI_OUTSIDE_CWD_ACCESS`; most-restrictive-wins
-  `deny > ask > allow` between global and project layers; all three keys are terminal-only and agent-edit
+  `deny > ask > allow` between global and project layers; all three keys are agent-edit
   protected, with project allowlists honored only when `.pi/pi-config-settings.json` is untracked).
   Blocks or prompts on outside-`cwd` targets across `read`, `write`, `edit`, `grep`, `find`, `ls`, `bash`,
   `subagent` (`cwd`, `tasks[]`, `chain[]`), `coms_peer_spawn`, and local-file `fetch_content` (with canonical
@@ -74,8 +74,8 @@ Declares what is actually code-enforced versus prompt-only. A tier is about
   shared `.pi/{memory,data}`, and peer coordination state.
 - Runaway loop guards: `sleep`-loop and long-sleep blocking in `bash-policy.ts`
   (`enforcement_loop_sleep_threshold_s` / `enforcement_sleep_threshold_s`, orchestrator only) and streaming
-  repetition abort in `stream-loop-guard.ts`; repeated identical bash commands are intentionally allowed
-  (no consecutive repeat-command block)
+  repetition / missing-`<EOS>` hallucinated role-turn abort in `stream-loop-guard.ts`; repeated identical bash
+  commands are intentionally allowed (no consecutive repeat-command block)
 - `comment_signature`: injects `Assisted-by: PI (<model>)` into `gh pr|issue create|comment|edit` `--body` / heredoc (`injectGhBodySignature`)
 - Conflict handoff: in `git-expert`, `git add` / `git restore` / `git rm` / `git update-index` / `git reset` /
   `git checkout --ours|--theirs` and the `--continue` / `--skip` / `--quit` flags of
