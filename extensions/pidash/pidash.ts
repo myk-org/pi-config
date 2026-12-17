@@ -2983,6 +2983,8 @@ export function registerPidash(
     log.debug("session_start", (event as any)?.reason);
     if (["new", "fork"].includes(event?.reason)) trailTokenSavings = 0;
     if (["new", "resume", "fork"].includes(event?.reason)) {
+      decisionModelStats = undefined;
+      resetDecisionModelStats();
       afkActive = false;
       afkReason = undefined;
       afkScope = undefined;

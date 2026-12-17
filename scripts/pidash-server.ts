@@ -18,6 +18,7 @@ import {
   applyPiAsyncStatusFrame,
   buildSessionNotification,
   buildSessionUpdatedBroadcast,
+  classifyBrowserBroadcastAccess,
   clearPendingUiRequests,
   createAsyncAgentRegistry,
   decodePidashBridgeIdentity,
@@ -263,7 +264,7 @@ function handlePiMessage(ws: any, parsed: any, getPiClient: () => any, setPiClie
       typeof parsed.statuspagePort === "number" && parsed.statuspagePort > 0 ? parsed.statuspagePort : null;
     piClient.session.statuspageSlug =
       typeof parsed.statuspageSlug === "string" && parsed.statuspageSlug.trim() ? parsed.statuspageSlug.trim() : null;
-    // Clear prior session's usage and decision-model stats before applying switched session payload so counts never leak across switches.
+    // Clear prior session's usage and decision-model counters before applying switched session payload so stats never leak across switches.
     piClient.session.sessionCostUsd = undefined;
     piClient.session.sessionUsageTotals = undefined;
     piClient.session.decisionModelStats = undefined;
@@ -294,6 +295,7 @@ function handlePiMessage(ws: any, parsed: any, getPiClient: () => any, setPiClie
         ...parsed,
         ...(piClient.session.sessionCostUsd === undefined ? { sessionCostUsd: null } : {}),
         ...(piClient.session.sessionUsageTotals === undefined ? { sessionUsageTotals: null } : {}),
+        ...(piClient.session.decisionModelStats === undefined ? { decisionModelStats: null } : {}),
       }),
     );
     if (piClient.session.active && piClient.session.subagentChild !== true) {
@@ -685,35 +687,33 @@ const { piClients, browserClients, browserWatchMap, broadcastToBrowsers, sendToM
 });
 
 /**
- * Broadcast session lifecycle events (`session_added`, `session_updated`) to all
- * connected browsers while redacting private spend/usage fields on protected
- * (`supervisedPeer` / `localhostOnly`) sessions for non-loopback viewers (#1769).
+ * Broadcast session lifecycle and session-scoped (`async_agent_*`) events to connected
+ * browsers while redacting private spend/usage fields on protected (`supervisedPeer` /
+ * `localhostOnly`) sessions and dropping session-scoped private payloads (such as
+ * `async_agent_event` and `async_agent_complete.error`) for unauthorized remote viewers (#1769, #1865).
  */
 function broadcastSessionAware(eventOrRaw: object | string): void {
-  if (
-    eventOrRaw &&
-    typeof eventOrRaw === "object" &&
-    "session" in eventOrRaw &&
-    (eventOrRaw as { session?: unknown }).session &&
-    typeof (eventOrRaw as { session?: unknown }).session === "object"
-  ) {
-    const ev = eventOrRaw as { session: Record<string, unknown>; [key: string]: unknown };
-    const sess = ev.session as Pick<SessionInfo, "supervisedPeer" | "localhostOnly">;
-    if (sess.supervisedPeer === true || sess.localhostOnly === true) {
+  if (eventOrRaw && typeof eventOrRaw === "object") {
+    const ev = eventOrRaw as Record<string, unknown>;
+    const hasSession = Boolean(ev.session && typeof ev.session === "object");
+    const hasSessionId = ev.type !== "session_removed" && typeof ev.sessionId === "string" && ev.sessionId.trim().length > 0;
+    if (hasSession || hasSessionId) {
+      const resolveSession = (sid: string) => piClients.get(sid)?.session;
       let fullJson: string | null = null;
       let sanitizedJson: string | null = null;
       for (const browser of browserClients) {
         const remoteAddr = browserRemoteAddrMap.get(browser);
-        const allowed = shouldDeliverSupervisedPeerBroadcast({ session: sess, remoteAddress: remoteAddr });
+        const decision = classifyBrowserBroadcastAccess({ event: ev, remoteAddress: remoteAddr, resolveSession });
+        if (decision === "drop") continue;
         let data: string;
-        if (allowed) {
+        if (decision === "full") {
           if (fullJson === null) fullJson = JSON.stringify(ev);
           data = fullJson;
         } else {
           if (sanitizedJson === null) {
             sanitizedJson = JSON.stringify({
               ...ev,
-              session: sanitizeSessionForRemoteViewer(ev.session, remoteAddr),
+              session: sanitizeSessionForRemoteViewer(ev.session as Record<string, unknown>, remoteAddr),
             });
           }
           data = sanitizedJson;

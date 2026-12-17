@@ -23,7 +23,7 @@ import { registerEnforcement } from "./enforcement.js";
 import { registerMalformedResponseRecovery } from "./malformed-response-recovery.js";
 import { registerStreamLoopGuard } from "./stream-loop-guard.js";
 import { registerToolArgGuard } from "./tool-arg-guard.js";
-import { ensureGlobalSettingsDefaults, getSetting, registerProjectSettings } from "./project-settings.js";
+import { ensureGlobalSettingsDefaults, registerProjectSettings, resolveSetting } from "./project-settings.js";
 import { appendSessionUsage } from "./usage-recording.js";
 import {
   type DecisionModelRegistryLike,
@@ -577,9 +577,9 @@ export default function (pi: ExtensionAPI) {
   registerMagicKeywords(pi);
   // Opt-in background read-only advisor/watchdog model (default disabled) (#1419).
   registerAdvisor(pi);
-  // Wire opt-in decision-model runtime settings + usage recording (#1857, #1855).
+  // Wire opt-in decision-model runtime settings (mtime-fresh) + usage recording (#1857, #1855).
   registerDecisionModelRuntime({
-    getSetting: (cwd, key) => getSetting(cwd, key as any),
+    getSetting: (cwd, key) => resolveSetting(cwd, key, { verifyFresh: true })?.value,
     appendSessionUsage,
     pi,
     getModelRegistry: () => lastModelRegistry,

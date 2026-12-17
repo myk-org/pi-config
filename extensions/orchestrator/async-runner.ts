@@ -124,11 +124,42 @@ async function run(config: RunConfig): Promise<void> {
 
   let lineCount = 0;
   let finalOutput = "";
+  let lastStopReason: string | undefined;
+  let lastErrorMessage: string | undefined;
   // Keep a small tail for fallback when no message_end is found
   const MAX_TAIL = 4000;
   let stdoutTail = "";
   // Buffer for incomplete lines across chunk boundaries
   let lineBuf = "";
+
+  const processStreamEvent = (ev: any): void => {
+    if (ev.type === "message_end" && ev.message?.role === "assistant") {
+      for (const p of ev.message.content || []) {
+        if (p.type === "text" && typeof p.text === "string") finalOutput = p.text;
+      }
+      if (ev.message.usage) {
+        lastUsage = ev.message.usage;
+        usageAcc.add(ev.message, { model: config.model });
+      }
+      const stopReason = typeof ev.message.stopReason === "string" ? ev.message.stopReason : undefined;
+      if (stopReason === "error" || stopReason === "aborted") {
+        lastStopReason = stopReason;
+        lastErrorMessage =
+          typeof ev.message.errorMessage === "string" && ev.message.errorMessage.trim()
+            ? ev.message.errorMessage.trim()
+            : undefined;
+      } else {
+        // Subsequent non-error assistant message_end supersedes any earlier retry error.
+        lastStopReason = stopReason;
+        lastErrorMessage = undefined;
+      }
+    } else if (ev.type === "auto_retry_end" && ev.success === false) {
+      if (lastStopReason !== "aborted") lastStopReason = "error";
+      if (typeof ev.finalError === "string" && ev.finalError.trim()) {
+        lastErrorMessage = ev.finalError.trim();
+      }
+    }
+  };
 
   const exitCode = await new Promise<number | null>((resolve) => {
     const proc = spawn(config.piCommand, config.piArgs, {
@@ -178,16 +209,8 @@ async function run(config: RunConfig): Promise<void> {
             writeJson(statusPath, status);
           }
 
-          // Extract final output and usage from message_end events inline
-          if (ev.type === "message_end" && ev.message?.role === "assistant") {
-            for (const p of ev.message.content || []) {
-              if (p.type === "text") finalOutput = p.text;
-            }
-            if (ev.message.usage) {
-              lastUsage = ev.message.usage;
-              usageAcc.add(ev.message, { model: config.model });
-            }
-          }
+          // Extract final output, usage, and terminal error state from stream events inline
+          processStreamEvent(ev);
 
           // Forward events to pidash
           if (pidashWs?.readyState === 1) {
@@ -224,35 +247,22 @@ async function run(config: RunConfig): Promise<void> {
   if (lineBuf.trim()) {
     try {
       const ev = JSON.parse(lineBuf.trim());
-      if (ev.type === "message_end" && ev.message?.role === "assistant") {
-        for (const p of ev.message.content || []) {
-          if (p.type === "text") finalOutput = p.text;
-        }
-        if (ev.message.usage) {
-          lastUsage = ev.message.usage;
-          usageAcc.add(ev.message, { model: config.model });
-        }
+      processStreamEvent(ev);
+      if (pidashWs?.readyState === 1) {
+        pidashWs.send(JSON.stringify({ type: "async_event", id: config.id, event: ev }));
       }
     } catch (e: any) { log.error(`final line parse failed: ${e?.message || e}`); }
   }
 
-  // Write final status
-  delete status.tool;
-  status.state = exitCode === 0 ? "complete" : "failed";
-  status.endedAt = endedAt;
-  status.lastUpdate = endedAt;
-  status.exitCode = exitCode;
-  status.outputLines = lineCount;
-  writeJson(statusPath, status);
+  let effectiveExitCode = exitCode;
+  let terminalFailure = lastStopReason === "error" || lastStopReason === "aborted";
+  let terminalErrorDetail = terminalFailure
+    ? (lastErrorMessage || `Assistant terminated with stopReason=${lastStopReason}`)
+    : undefined;
+  let succeeded = effectiveExitCode === 0 && !terminalFailure;
 
-  // Notify pidash of completion and close
-  if (pidashWs?.readyState === 1) {
-    pidashWs.send(JSON.stringify({ type: "async_complete", id: config.id, success: exitCode === 0 }));
-    pidashWs.close();
-  }
-
-  // For code reviewers: validate output is JSON, retry if not
-  if (config.agent.startsWith("code-reviewer-") && exitCode === 0) {
+  // For code reviewers: validate output is JSON, retry if not (before finalizing status/PiDash)
+  if (config.agent.startsWith("code-reviewer-") && succeeded) {
     let validJson = false;
     // Extract only assistant text deltas so tool/agent annotations do not corrupt valid JSON.
     let retryOutput = finalOutput || extractAsyncFallbackOutput(stdoutTail, 2000, { textOnly: true });
@@ -290,6 +300,9 @@ async function run(config: RunConfig): Promise<void> {
         // Re-run with same session, asking for JSON
         const retryArgs = config.piArgs.slice(0, -1); // Remove the last arg (the task)
         retryArgs.push("Your output is not valid JSON. Return ONLY a raw JSON object: {\"findings\": [...]}. No markdown fences, no text before or after.");
+        let retryStopReason: string | undefined;
+        let retryErrorMessage: string | undefined;
+        let retrySpawnError: string | undefined;
         const retryCode = await new Promise<number | null>((resolve) => {
           const retryProc = spawn(config.piCommand, retryArgs, {
             cwd: config.cwd,
@@ -304,28 +317,99 @@ async function run(config: RunConfig): Promise<void> {
             outputStream.write(chunk.toString());
           });
           retryProc.on("close", (code) => {
-            // Extract final output from the retry
+            // Extract final output and terminal error state from the retry
             for (const line of retryBuf.split("\n")) {
+              const trimmed = line.trim();
+              if (!trimmed) continue;
               try {
-                const ev = JSON.parse(line.trim());
+                const ev = JSON.parse(trimmed);
                 if (ev.type === "message_end" && ev.message?.role === "assistant") {
                   for (const p of ev.message.content || []) {
-                    if (p.type === "text") retryOutput = p.text;
+                    if (p.type === "text" && typeof p.text === "string") retryOutput = p.text;
                   }
                   if (ev.message.usage) {
                     lastUsage = ev.message.usage;
                     usageAcc.add(ev.message, { model: config.model });
                   }
+                  const stopReason = typeof ev.message.stopReason === "string" ? ev.message.stopReason : undefined;
+                  if (stopReason === "error" || stopReason === "aborted") {
+                    retryStopReason = stopReason;
+                    retryErrorMessage =
+                      typeof ev.message.errorMessage === "string" && ev.message.errorMessage.trim()
+                        ? ev.message.errorMessage.trim()
+                        : undefined;
+                  } else {
+                    retryStopReason = stopReason;
+                    retryErrorMessage = undefined;
+                  }
+                } else if (ev.type === "auto_retry_end" && ev.success === false) {
+                  if (retryStopReason !== "aborted") retryStopReason = "error";
+                  if (typeof ev.finalError === "string" && ev.finalError.trim()) {
+                    retryErrorMessage = ev.finalError.trim();
+                  }
+                }
+                if (pidashWs?.readyState === 1) {
+                  pidashWs.send(JSON.stringify({ type: "async_event", id: config.id, event: ev }));
                 }
               } catch { /* skip */ }
             }
             resolve(code);
           });
-          retryProc.on("error", () => resolve(1));
+          retryProc.on("error", (err) => {
+            retrySpawnError = err.message;
+            resolve(1);
+          });
         });
-        if (retryCode !== 0) break; // pi itself failed, stop retrying
+        const retryFailedByStop = retryStopReason === "error" || retryStopReason === "aborted";
+        if (retryCode !== 0 || retryFailedByStop) {
+          if (retryCode !== 0) effectiveExitCode = retryCode;
+          lastStopReason = retryStopReason ?? (retryCode !== 0 ? "error" : lastStopReason);
+          lastErrorMessage =
+            retryErrorMessage ||
+            retrySpawnError ||
+            (retryCode !== 0 ? `Reviewer JSON retry exited with code ${retryCode}` : undefined);
+          terminalFailure = true;
+          terminalErrorDetail = lastErrorMessage || `Assistant terminated with stopReason=${lastStopReason ?? "error"}`;
+          succeeded = false;
+          break;
+        }
       }
     }
+  }
+
+  const finalEndedAt = Date.now();
+
+  if (terminalFailure) {
+    log.error("async_terminal_stop_error", {
+      id: config.id,
+      agent: config.agent,
+      exitCode: effectiveExitCode,
+      stopReason: lastStopReason,
+      error: terminalErrorDetail,
+    });
+  }
+
+  // Write final status
+  delete status.tool;
+  status.state = succeeded ? "complete" : "failed";
+  if (terminalErrorDetail && !status.error) {
+    status.error = terminalErrorDetail;
+  }
+  status.endedAt = finalEndedAt;
+  status.lastUpdate = finalEndedAt;
+  status.exitCode = effectiveExitCode;
+  status.outputLines = lineCount;
+  writeJson(statusPath, status);
+
+  // Notify pidash of completion and close
+  if (pidashWs?.readyState === 1) {
+    pidashWs.send(JSON.stringify({
+      type: "async_complete",
+      id: config.id,
+      success: succeeded,
+      ...(terminalErrorDetail ? { error: terminalErrorDetail } : {}),
+    }));
+    pidashWs.close();
   }
 
   // End the output stream after all retries are done
@@ -343,7 +427,19 @@ async function run(config: RunConfig): Promise<void> {
   }
 
   // Write result for the watcher to pick up
-  const resolvedOutput = finalOutput || extractAsyncFallbackOutput(stdoutTail);
+  const baseOutput = finalOutput || extractAsyncFallbackOutput(stdoutTail);
+  let resolvedOutput = baseOutput;
+  if (terminalFailure && terminalErrorDetail) {
+    const collapsedDetail = terminalErrorDetail.replace(/\s+/g, " ").trim();
+    const alreadySurfaced =
+      resolvedOutput.includes(terminalErrorDetail) ||
+      (collapsedDetail.length > 0 && resolvedOutput.includes(collapsedDetail));
+    if (!resolvedOutput) {
+      resolvedOutput = `✗ Error: ${terminalErrorDetail}`;
+    } else if (!alreadySurfaced) {
+      resolvedOutput = `${resolvedOutput}\n\n✗ Error: ${terminalErrorDetail}`;
+    }
+  }
   if (!finalOutput && resolvedOutput) {
     log.debug("async_fallback_output_extracted", { id: config.id, rawLen: stdoutTail.length, outLen: resolvedOutput.length });
   }
@@ -351,12 +447,14 @@ async function run(config: RunConfig): Promise<void> {
     id: config.id,
     agent: config.agent,
     task: config.task,
-    success: exitCode === 0,
+    success: succeeded,
+    ...(terminalErrorDetail ? { error: terminalErrorDetail } : {}),
+    ...(lastStopReason ? { stopReason: lastStopReason } : {}),
     output: resolvedOutput,
-    exitCode,
+    exitCode: effectiveExitCode,
     startedAt,
-    endedAt,
-    durationMs: endedAt - startedAt,
+    endedAt: finalEndedAt,
+    durationMs: finalEndedAt - startedAt,
     cwd: config.cwd,
     sessionId: config.sessionId,
     workerDir: config.workerDir,
