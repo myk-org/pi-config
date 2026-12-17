@@ -50,7 +50,11 @@ import {
   resolveReachableUrl,
 } from "../shared/lan-host.js";
 import { createLogger } from "../shared/logger.js";
-import { sanitizeDecisionModelStats, type DecisionModelRuntimeStats } from "../shared/decision-model.js";
+import {
+  resetDecisionModelStats,
+  sanitizeDecisionModelStats,
+  type DecisionModelRuntimeStats,
+} from "../shared/decision-model.js";
 import { extractToolContentText } from "../shared/pidash-transcript-reducer.js";
 import {
   hasAnySessionUsage,
@@ -2979,6 +2983,8 @@ export function registerPidash(
     log.debug("session_start", (event as any)?.reason);
     if (["new", "fork"].includes(event?.reason)) trailTokenSavings = 0;
     if (["new", "resume", "fork"].includes(event?.reason)) {
+      decisionModelStats = undefined;
+      resetDecisionModelStats();
       afkActive = false;
       afkReason = undefined;
       afkScope = undefined;
@@ -3052,7 +3058,7 @@ export function registerPidash(
         statuspagePort: null,
         statuspageSlug: null,
         trailTokenSavings,
-        ...(decisionModelStats ? { decisionModelStats } : {}),
+        decisionModelStats: decisionModelStats ?? null,
         sessionCostUsd: switchUsage.sessionCostUsd,
         sessionUsageTotals: switchUsage.sessionUsageTotals,
         afkActive,

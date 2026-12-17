@@ -707,9 +707,17 @@ describe("PiDash UI live session cost rendering (#1769)", () => {
     const updated = mergeSessionUpdate(prev, { sessionCostUsd: 2.75 });
     assert.equal(updated.sessionCostUsd, 2.75);
 
-    const cleared = mergeSessionUpdate(updated, { sessionCostUsd: null as any, sessionUsageTotals: null as any });
+    const cleared = mergeSessionUpdate(updated, {
+      sessionCostUsd: null as any,
+      sessionUsageTotals: null as any,
+      decisionModelStats: null as any,
+    });
     assert.equal("sessionCostUsd" in cleared, false);
     assert.equal("sessionUsageTotals" in cleared, false);
+    assert.equal("decisionModelStats" in cleared, false);
+
+    const broadcast = buildSessionUpdatedBroadcast(cleared, { decisionModelStats: null });
+    assert.equal(broadcast.session.decisionModelStats, null);
   });
 
   it("includes kind='decision' usage in scanSessionUsage, formatSessionCostTooltip, and live TUI footer refresh (#1857)", () => {

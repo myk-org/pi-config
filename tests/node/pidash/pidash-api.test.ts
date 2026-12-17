@@ -1710,6 +1710,17 @@ describe("pidash loopback /api/* surface", () => {
     });
     assert.equal(statusRes.response.statusCode, 200);
     assert.equal(statusRes.response.json().decisionModel.stats.calls, 8);
+
+    // Unrelated project directory must NOT inherit another project's decision counters (Qodo fix)
+    const otherRepoDir = path.join(tmpRoot, "unrelated-repo");
+    fs.mkdirSync(otherRepoDir, { recursive: true });
+    const otherDmRes = await invokeRouter(router, {
+      urlPath: `/api/decision-model?cwd=${encodeURIComponent(otherRepoDir)}`,
+    });
+    assert.equal(otherDmRes.response.statusCode, 200);
+    assert.equal(otherDmRes.response.json().stats.calls, 0);
+    assert.equal(otherDmRes.response.json().stats.totalInputTokens, 0);
+    assert.equal(otherDmRes.response.json().stats.costUsd, 0);
   });
 
   it("rolls up kind='decision' rows in /api/usage across totals, models, kinds (By Source), projects, and sessions (#1857)", async () => {

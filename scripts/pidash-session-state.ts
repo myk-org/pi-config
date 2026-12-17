@@ -174,6 +174,7 @@ export function buildSessionUpdatedBroadcast(
     afkActivatedAt?: unknown;
     sessionCostUsd?: unknown;
     sessionUsageTotals?: unknown;
+    decisionModelStats?: unknown;
   },
 ): { type: "session_updated"; session: Record<string, unknown> } {
   const wire: Record<string, unknown> = { ...session };
@@ -187,6 +188,7 @@ export function buildSessionUpdatedBroadcast(
   if (parsed?.afkActive === false || parsed?.afkActivatedAt === null) wire.afkActivatedAt = null;
   if (parsed?.sessionCostUsd === null) wire.sessionCostUsd = null;
   if (parsed?.sessionUsageTotals === null) wire.sessionUsageTotals = null;
+  if (parsed?.decisionModelStats === null) wire.decisionModelStats = null;
   return { type: "session_updated", session: wire };
 }
 
