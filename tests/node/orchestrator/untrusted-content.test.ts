@@ -133,16 +133,19 @@ describe("untrusted_tool_fencing settings schema parity (#1576)", () => {
     assert.equal(entry.effective, true);
   });
 
-  it("refuses browser-originated attempts to disable untrusted_tool_fencing", () => {
+  it("allows PiDash applySetting to toggle untrusted_tool_fencing with schema validation", () => {
     const cwd = trackTempDir("pi-untrusted-browser-");
-    const projectRes = applySetting(cwd, "project", "untrusted_tool_fencing", false);
-    assert.equal(projectRes.ok, false);
-    assert.match(projectRes.error!, /managed by the terminal settings editor/);
+    const badRes = applySetting(cwd, "project", "untrusted_tool_fencing", "no");
+    assert.equal(badRes.ok, false);
     assert.equal(fs.existsSync(path.join(cwd, ".pi", "pi-config-settings.json")), false);
 
-    const globalRes = applySetting(cwd, "global", "untrusted_tool_fencing", false);
-    assert.equal(globalRes.ok, false);
-    assert.match(globalRes.error!, /managed by the terminal settings editor/);
+    const projectRes = applySetting(cwd, "project", "untrusted_tool_fencing", false);
+    assert.equal(projectRes.ok, true, projectRes.error);
+    const saved = JSON.parse(fs.readFileSync(path.join(cwd, ".pi", "pi-config-settings.json"), "utf8"));
+    assert.equal(saved.untrusted_tool_fencing, false);
+
+    const clearRes = applySetting(cwd, "project", "untrusted_tool_fencing", null);
+    assert.equal(clearRes.ok, true, clearRes.error);
   });
 });
 

@@ -194,16 +194,15 @@ describe("tool_permissions schema & agent-edit protection (#1450)", () => {
     }
   });
 
-  it("blocks direct agent file edits and browser writes to tool_permissions", () => {
+  it("blocks direct agent file edits while allowing validated PiDash edits to tool_permissions", () => {
     const cwd = makeTempDir("prot-settings-");
     fs.mkdirSync(path.join(cwd, ".pi"), { recursive: true });
     const editDecision = evaluateFileWritePolicy(path.join(cwd, ".pi", "pi-config-settings.json"), cwd);
     assert.ok(editDecision?.block, "direct edit/write to .pi/pi-config-settings.json must be blocked");
     assert.match(editDecision!.reason, /tool permissions/i);
 
-    const browserErr = validateSettingValue("tool_permissions", { "*": "allow" });
-    assert.ok(browserErr, "browser write to tool_permissions must be refused");
-    assert.match(browserErr!, /terminal settings editor/);
+    assert.equal(validateSettingValue("tool_permissions", { "*": "allow" }), null);
+    assert.ok(validateSettingValue("tool_permissions", { "*": "maybe" }), "invalid action must still be rejected");
   });
 
   it("blocks bash tampering with tool_host_approvals in state.db", async () => {

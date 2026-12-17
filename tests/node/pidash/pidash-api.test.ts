@@ -567,7 +567,7 @@ describe("pidash loopback /api/* surface", () => {
       assert.equal(ov.response.bodyText.includes("ghp_1234567890abcdef"), false);
       assert.equal(ov.response.bodyText.includes("MTIzNDU2Nzg5MDEyMzQ1Njc4OTAxMjM0NTY3ODkw"), false);
       const allowlist = ov.response.json().settings.find((s: any) => s.key === "dangerous_command_allowlist");
-      assert.equal(allowlist.terminal_only, true);
+      assert.equal("terminal_only" in allowlist, false);
       assert.match(allowlist.effective[0], /\[REDACTED\]/);
 
       const git = (await invokeRouter(router, { urlPath: `/api/settings?cwd=${encodeURIComponent(projDir)}&category=Git` })).response.json();

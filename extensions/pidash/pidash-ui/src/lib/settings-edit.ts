@@ -48,7 +48,21 @@ export function parseTypedSetting(raw: string, def: SettingsKey): { value: unkno
     return { value: p };
   }
   if (t === "string_list") {
-    const list = raw.split(",").map((s) => s.trim()).filter(Boolean);
+    const trimmed = raw.trim();
+    let list: string[] | null = null;
+    if (trimmed.startsWith("[")) {
+      try {
+        const parsed = JSON.parse(trimmed);
+        if (Array.isArray(parsed) && parsed.every((item) => typeof item === "string")) {
+          list = parsed.map((s) => s.trim()).filter(Boolean);
+        }
+      } catch {
+        // Fall through to comma-separated parsing (e.g. globs starting with "[")
+      }
+    }
+    if (list === null) {
+      list = raw.split(",").map((s) => s.trim()).filter(Boolean);
+    }
     if (def.key === "backup_models") {
       for (const entry of list) {
         const slashIdx = entry.indexOf("/");
@@ -79,6 +93,46 @@ export function parseTypedSetting(raw: string, def: SettingsKey): { value: unkno
               ? 'must be a JSON object: {"fetch_content": {"*": "ask", "github.com": "allow"}}'
               : 'must be a JSON object: {"agent": {"provider": "...", "model": "...", "thinking": "low"}}',
         };
+      }
+      if (t === "tool_permissions") {
+        const normalizeAction = (v: unknown): "allow" | "ask" | "deny" | null => {
+          if (typeof v !== "string") return null;
+          const lower = v.trim().toLowerCase();
+          return lower === "allow" || lower === "ask" || lower === "deny" ? lower : null;
+        };
+        const rules: Record<string, "allow" | "ask" | "deny" | Record<string, "allow" | "ask" | "deny">> = {};
+        for (const [rawSelector, rawVal] of Object.entries(parsed as Record<string, unknown>)) {
+          const selector = rawSelector.trim();
+          if (!selector) {
+            return { value: null, error: `${def.key} contains an empty rule selector` };
+          }
+          const action = normalizeAction(rawVal);
+          if (action !== null) {
+            rules[selector] = action;
+            continue;
+          }
+          if (typeof rawVal === "object" && rawVal !== null && !Array.isArray(rawVal)) {
+            const nested: Record<string, "allow" | "ask" | "deny"> = {};
+            for (const [rawPattern, rawAction] of Object.entries(rawVal as Record<string, unknown>)) {
+              const pattern = rawPattern.trim();
+              const nestedAction = normalizeAction(rawAction);
+              if (!pattern || nestedAction === null) {
+                return {
+                  value: null,
+                  error: `${def.key}.${selector}.${rawPattern} must map a non-empty pattern to "allow", "ask", or "deny"`,
+                };
+              }
+              nested[pattern] = nestedAction;
+            }
+            rules[selector] = nested;
+            continue;
+          }
+          return {
+            value: null,
+            error: `${def.key}.${selector} must be "allow", "ask", "deny", or an object mapping patterns to actions`,
+          };
+        }
+        return { value: rules };
       }
       if (t === "agent_overrides") {
         for (const [name, entry] of Object.entries(parsed as Record<string, unknown>)) {

@@ -50,7 +50,7 @@ Declares what is actually code-enforced versus prompt-only. A tier is about
 - Working-directory boundary (`outside_cwd_access`, `outside_cwd_allowlist`, `outside_symlinks_cwd_allowlist`
   in `cwd-boundary.ts`, wired through `enforcement.ts` and `subagent-child-spec.ts`): governed by
   `outside_cwd_access` (`"allow"` default, `"ask"`, `"deny"`, env `PI_OUTSIDE_CWD_ACCESS`; most-restrictive-wins
-  `deny > ask > allow` between global and project layers; all three keys are terminal-only and agent-edit
+  `deny > ask > allow` between global and project layers; all three keys are agent-edit
   protected, with project allowlists honored only when `.pi/pi-config-settings.json` is untracked).
   Blocks or prompts on outside-`cwd` targets across `read`, `write`, `edit`, `grep`, `find`, `ls`, `bash`,
   `subagent` (`cwd`, `tasks[]`, `chain[]`), `coms_peer_spawn`, and local-file `fetch_content` (with canonical

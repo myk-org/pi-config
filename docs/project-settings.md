@@ -36,7 +36,7 @@ parent repositories or blocked stop directories.
 precedence (`deny > ask > allow`) across global and all enclosing project layers (plus inherited
 `PI_CWD_BOUNDARY_MODE` in subagent/peer children) so neither a project nor a nested repository can
 weaken a stricter parent or global restriction. Its paired allowlists (`outside_cwd_allowlist` for external paths and
-`outside_symlinks_cwd_allowlist` for symlinks inside `cwd`) are terminal-only, agent-edit protected,
+`outside_symlinks_cwd_allowlist` for symlinks inside `cwd`) are agent-edit protected,
 and honor global entries plus **untracked** project settings only (mirroring
 `dangerous_command_allowlist`). When a global value is deep-equal to the schema default and neither project nor env
 overrides it, resolvers report source `D` rather than `G` so TUI/PiDash badges and `only_overrides`

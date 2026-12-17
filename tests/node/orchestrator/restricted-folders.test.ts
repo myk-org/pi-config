@@ -147,7 +147,7 @@ describe("restricted_folders schema, agent-edit protection & tamper-resistant fl
     assert.equal(def.group, "Enforcement");
   });
 
-  it("blocks direct, @-prefixed, fragmented bash, and browser edits to restricted_folders", async () => {
+  it("blocks direct, @-prefixed, and fragmented bash edits while allowing validated PiDash edits to restricted_folders", async () => {
     const cwd = trackTempDir("rf-protect-");
     const projSettings = path.join(cwd, ".pi", "pi-config-settings.json");
     const direct = evaluateFileWritePolicy(projSettings, cwd);
@@ -162,9 +162,9 @@ describe("restricted_folders schema, agent-edit protection & tamper-resistant fl
       assert.equal((await evaluateBashPolicy({ command: cmd, cwd, ui: null })).action, "block", cmd);
     }
 
-    const browserErr = validateSettingValue("restricted_folders", []);
-    assert.ok(browserErr);
-    assert.match(browserErr!, /terminal settings editor/);
+    assert.equal(validateSettingValue("restricted_folders", []), null);
+    assert.equal(validateSettingValue("restricted_folders", ["secrets/prod"]), null);
+    assert.ok(validateSettingValue("restricted_folders", "not-an-array"));
   });
 
   it("retains pinned floor against external overwrites and unrelated updates while honoring authorized updateSetting()", () => {

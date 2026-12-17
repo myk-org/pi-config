@@ -174,8 +174,25 @@ describe("parseTypedSetting", () => {
     assert.deepEqual(parseTypedSetting("1.5", key("number")), { value: 1.5 });
   });
 
-  it("string_list splits and trims", () => {
+  it("tool_permissions validates selectors, actions, and nested host maps (#1854)", () => {
+    const def = key("tool_permissions", { key: "tool_permissions" });
+    assert.deepEqual(
+      parseTypedSetting('{"mcp__*": "ASK", "fetch_content": {"*": "ask", "github.com": "ALLOW"}}', def),
+      { value: { "mcp__*": "ask", fetch_content: { "*": "ask", "github.com": "allow" } } },
+    );
+    assert.ok(parseTypedSetting('["bad"]', def).error);
+    assert.ok(parseTypedSetting('{"mcp__*": "maybe"}', def).error);
+    assert.ok(parseTypedSetting('{"fetch_content": {"*": "bogus"}}', def).error);
+    assert.ok(parseTypedSetting('{" ": "allow"}', def).error);
+  });
+
+  it("string_list splits comma-separated text and accepts JSON string arrays", () => {
     assert.deepEqual(parseTypedSetting("a, b ,,c", key("string_list")), { value: ["a", "b", "c"] });
+    assert.deepEqual(
+      parseTypedSetting('["git push --force", "echo a,b"]', key("string_list")),
+      { value: ["git push --force", "echo a,b"] },
+    );
+    assert.deepEqual(parseTypedSetting("[a-z]*, foo", key("string_list")), { value: ["[a-z]*", "foo"] });
   });
 
   it("enum rejects values outside the set", () => {
