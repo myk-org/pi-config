@@ -609,39 +609,34 @@ export function redactDecisionState(
   return { text: redactedJson, object: { input: redactedJson } };
 }
 
-const MAX_IDENTIFIER_UNDERSCORE_BOUNDARIES = 16;
-
 /**
  * Detect whether a question ID or choice key contains secret material, including
- * underscore-prefixed/suffixed forms like `q_sk-proj-...`, `opt_sk-proj-...`,
- * or `q_ghp_...` where `_` (a regex word char) would otherwise suppress `\b`.
+ * underscore-delimited forms of arbitrary length (e.g. `q_sk-proj-...`,
+ * `opt_sk-proj-...`, `a_b_..._ghp_<36>_v2`, `a_..._github_pat_...`) where `_`
+ * (a regex word char) would otherwise suppress `\b`.
+ *
+ * Runs in O(N) time via at most 4 bounded `redactChatSecrets` passes over:
+ * 1. The raw key (catches exact env literals and non-underscore-prefixed tokens).
+ * 2. Single underscore-split segments (`w=1`: catches `sk-proj-...`, `AIza...`, etc.).
+ * 3. Adjacent 2-segment windows (`w=2`: catches 1-underscore tokens like `ghp_<36>`, `glpat_...`, `npm_...`).
+ * 4. Adjacent 3-segment windows (`w=3`: catches 2-underscore tokens like `github_pat_...`).
  */
 function containsSecretInIdentifier(key: string, env: NodeJS.ProcessEnv): boolean {
   if (!key) return false;
   if (redactChatSecrets(key, { env }) !== key) return true;
   if (!key.includes("_")) return false;
 
-  const spaced = key.replace(/_/g, " ");
-  if (redactChatSecrets(spaced, { env }) !== spaced) return true;
+  const parts = key.split("_").filter((p) => p.length > 0);
+  if (parts.length === 0) return false;
 
-  const starts: number[] = [0];
-  const ends: number[] = [];
-  for (let i = 0; i < key.length && starts.length <= MAX_IDENTIFIER_UNDERSCORE_BOUNDARIES; i += 1) {
-    if (key[i] === "_") {
-      ends.push(i);
-      if (i + 1 < key.length) starts.push(i + 1);
+  for (const width of [1, 2, 3]) {
+    if (parts.length < width) continue;
+    const windows: string[] = [];
+    for (let i = 0; i <= parts.length - width; i += 1) {
+      windows.push(width === 1 ? parts[i] : parts.slice(i, i + width).join("_"));
     }
-  }
-  ends.push(key.length);
-
-  for (const start of starts) {
-    const suffix = key.slice(start);
-    if (suffix && redactChatSecrets(suffix, { env }) !== suffix) return true;
-    for (const end of ends) {
-      if (end <= start || (start === 0 && end === key.length)) continue;
-      const slice = key.slice(start, end);
-      if (slice.length >= 8 && redactChatSecrets(slice, { env }) !== slice) return true;
-    }
+    const candidate = windows.join(" ");
+    if (redactChatSecrets(candidate, { env }) !== candidate) return true;
   }
   return false;
 }

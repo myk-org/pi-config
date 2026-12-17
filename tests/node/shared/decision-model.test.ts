@@ -204,8 +204,17 @@ describe("decision-model settings schema, validation, and PiDash/terminal editab
       modelId: "gemini-decision-2",
       timeoutMs: DEFAULT_DECISION_MODEL_TIMEOUT_MS,
     });
+  });
 
-    // Live on-disk edit without clearSettingsCache() reflects immediately via verifyFresh: true (E2E T08)
+  it("refreshes resolved config immediately after an on-disk settings edit without waiting for cache TTL (#1857 E2E T08)", () => {
+    registerDecisionModelRuntime({ getSetting: (cwd, key) => resolveSetting(cwd, key, { verifyFresh: true })?.value });
+    applySetting(projectDir, "project", "decision_model_enabled", true);
+    applySetting(projectDir, "project", "decision_model_provider", "google");
+    applySetting(projectDir, "project", "decision_model_id", "gemini-decision-2");
+    clearSettingsCache();
+    assert.equal(resolveDecisionModelConfig(projectDir, undefined, {}).provider, "google");
+
+    // Mutate on disk without clearSettingsCache() and verify immediate mtime-fresh pickup
     const projectSettingsPath = path.join(projectDir, ".pi", "pi-config-settings.json");
     fs.writeFileSync(
       projectSettingsPath,
@@ -783,24 +792,35 @@ describe("decision-model mandatory pre-egress secret redaction (#1857)", () => {
     assert.equal(egressAttempted, false);
     assert.equal(choiceKeySecretBlocked.ok, false);
     if (!choiceKeySecretBlocked.ok) assert.equal(choiceKeySecretBlocked.fallbackReason, "invalid_request");
+  });
 
-    // Underscore-prefixed/suffixed provider tokens (E2E T03: q_sk-proj-..., opt_sk-proj-..., q_ghp_...)
+  it("scrubs secret tokens embedded in underscore-delimited question and choice keys (#1857 E2E T03)", () => {
     const openaiKey = "sk-proj-" + "1234567890abcdefghijklmnop"; // pragma: allowlist secret
-    const scrubbedUnderscore = redactDecisionQuestions(
+    const ghToken = "ghp_" + "1234567890abcdefghijklmnopqrstuvwxyz"; // pragma: allowlist secret
+    const manyUnderscorePrefix = "p_".repeat(20);
+    const scrubbed = redactDecisionQuestions(
       {
         [`q_${openaiKey}`]: {
           type: "choice",
           instructions: "Classify",
           criteria: {
             [`opt_${openaiKey}`]: "a",
-            [`opt_${ghToken}_v2`]: "b",
+            [`${manyUnderscorePrefix}${ghToken}_v2`]: "b",
           },
         },
       },
-      env,
+      {},
     );
-    assert.equal(JSON.stringify(scrubbedUnderscore).includes(openaiKey), false);
-    assert.equal(JSON.stringify(scrubbedUnderscore).includes(ghToken), false);
+    const serialized = JSON.stringify(scrubbed);
+    assert.equal(serialized.includes(openaiKey), false);
+    assert.equal(serialized.includes(ghToken), false);
+  });
+
+  it("fails closed before egress on underscore-prefixed and >16-underscore secret keys (#1857 E2E T03)", async () => {
+    const openaiKey = "sk-proj-" + "1234567890abcdefghijklmnop"; // pragma: allowlist secret
+    const ghToken = "ghp_" + "1234567890abcdefghijklmnopqrstuvwxyz"; // pragma: allowlist secret
+    const manyUnderscorePrefix = "seg_".repeat(20);
+    let egressAttempted = false;
 
     for (const [label, questions] of [
       [
@@ -824,12 +844,22 @@ describe("decision-model mandatory pre-egress secret redaction (#1857)", () => {
         },
       ],
       [
-        "underscore-prefixed/suffixed GitHub token in question ID",
+        "long >16-underscore prefix before GitHub token in question ID",
         {
-          [`q_${ghToken}_v2`]: {
+          [`${manyUnderscorePrefix}${ghToken}_v2`]: {
             type: "bool" as const,
             instructions: "Check?",
             criteria: { true: "yes", false: "no" },
+          },
+        },
+      ],
+      [
+        "long >16-underscore prefix before GitHub token in choice key",
+        {
+          classify: {
+            type: "choice" as const,
+            instructions: "Pick?",
+            criteria: { [`${manyUnderscorePrefix}${ghToken}`]: "a", safe: "b" },
           },
         },
       ],
@@ -839,7 +869,7 @@ describe("decision-model mandatory pre-egress secret redaction (#1857)", () => {
         { state: { ok: true }, questions },
         {
           config: { enabled: true, provider: "google", modelId: "gemini-decision-2", timeoutMs: 1000 },
-          env: { ...env, GEMINI_API_KEY: "test-key" }, // pragma: allowlist secret
+          env: { GEMINI_API_KEY: "test-key" }, // pragma: allowlist secret
           fetchImpl: (async () => {
             egressAttempted = true;
             throw new Error(`must not send request for ${label}`);
