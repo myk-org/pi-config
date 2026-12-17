@@ -39,7 +39,7 @@ import {
   SETTINGS_KEYS,
   validateSetting,
 } from "../../../extensions/orchestrator/project-settings.ts";
-import { CATEGORIES, TERMINAL_ONLY_SETTING_KEYS } from "../../../extensions/orchestrator/settings-tui-helpers.ts";
+import { CATEGORIES } from "../../../extensions/orchestrator/settings-tui-helpers.ts";
 import { appendSessionUsage } from "../../../extensions/orchestrator/usage-recording.ts";
 import { applySetting, buildSettingsPayload } from "../../../extensions/pidash/browser-ops.ts";
 
@@ -125,15 +125,6 @@ describe("decision-model settings schema, validation, and PiDash/terminal editab
     assert.equal(SETTINGS_KEYS.decision_model_timeout_ms?.max, 30000);
     assert.equal(SETTINGS_KEYS.decision_model_timeout_ms?.env, "PI_DECISION_MODEL_TIMEOUT_MS");
 
-    for (const key of [
-      "decision_model_enabled",
-      "decision_model_provider",
-      "decision_model_id",
-      "decision_model_timeout_ms",
-    ]) {
-      assert.equal(TERMINAL_ONLY_SETTING_KEYS.has(key), false, `${key} must NOT be terminal-only`);
-    }
-
     const dmCat = CATEGORIES.find((c) => c.label === "Decision Model");
     assert.ok(dmCat, "Decision Model category must exist in TUI CATEGORIES");
     assert.deepEqual(dmCat.keys, [
@@ -167,7 +158,6 @@ describe("decision-model settings schema, validation, and PiDash/terminal editab
     ]) {
       const item = payload.keys.find((k) => k.key === key);
       assert.ok(item, `expected ${key} in PiDash settings payload`);
-      assert.notEqual(item.terminalOnly, true, `${key} must be editable in PiDash`);
     }
 
     assert.deepEqual(applySetting(projectDir, "project", "decision_model_enabled", true), { ok: true });

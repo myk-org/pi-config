@@ -1680,7 +1680,7 @@ describe("pidash loopback /api/* surface", () => {
     assert.equal(sec.decision_model.flagged, 3);
     assert.equal(sec.decision_model.fallbacks, 1);
 
-    // /api/settings includes decisionModel summary and all 4 keys editable (terminal_only: false)
+    // /api/settings includes decisionModel summary and all 4 keys under the Decision Model category
     const setRes = await invokeRouter(router, {
       urlPath: `/api/settings?cwd=${encodeURIComponent(repoDir)}`,
     });
@@ -1701,7 +1701,7 @@ describe("pidash loopback /api/* surface", () => {
     ]) {
       const entry = setData.settings.find((s: any) => s.key === key);
       assert.ok(entry, `expected ${key} in /api/settings`);
-      assert.equal(entry.terminal_only, false);
+      assert.equal(entry.category, "Decision Model");
     }
 
     // /api/status includes decisionModel
