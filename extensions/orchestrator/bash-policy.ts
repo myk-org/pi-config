@@ -8,7 +8,7 @@
 
 import { createLogger } from "../shared/logger.js";
 import { createHash } from "node:crypto";
-import { lstatSync, readdirSync, readFileSync, realpathSync, mkdirSync } from "node:fs";
+import { lstatSync, readdirSync, readFileSync, realpathSync, mkdirSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { execFileSync, spawnSync } from "node:child_process";
 import * as path from "node:path";
@@ -13113,11 +13113,144 @@ export async function evaluateBashPolicy(input: BashPolicyInput): Promise<BashPo
     const NESTED_SCRIPT_IGNORES_ARGS_RE =
       /^[ \t]*(?:(?:echo|printf)(?:[ \t]+(?:-[A-Za-z]+|[A-Za-z0-9_.,:%+=/@-]+|'(?:[^'\r\n]*)'|"(?:[^"$`\\\r\n]*)"))*|true|false|:)[ \t]*$/;
 
+    const globSegToRegExp = (seg: string): RegExp => {
+      const escaped = seg.replace(/[.+^${}()|[\]\\]/g, "\\$&").replace(/\*/g, "[^/]*").replace(/\?/g, "[^/]");
+      return new RegExp(`^${escaped}$`);
+    };
+
+    const isSafePiAgentSubdirOnDisk = (rawPath: string, allowBareSubdir: boolean): boolean => {
+      const m =
+        /^(~|\$HOME|\$\{HOME\}|\/[A-Za-z0-9_.@/-]*|\.?)\/?\.pi\/agent\/(sessions|logs|skills|prompts|themes)(?:\/(.*))?$/.exec(
+          rawPath,
+        );
+      if (!m) return false;
+      const rawPrefix = m[1]!;
+      const subdir = m[2]!;
+      const rest = (m[3] ?? "").replace(/\/+$/, "");
+      const segments = rest ? rest.split("/").filter(Boolean) : [];
+
+      const baseDir =
+        rawPrefix === "~" || rawPrefix === "$HOME" || rawPrefix === "${HOME}"
+          ? homedir()
+          : rawPrefix === "" || rawPrefix === "."
+            ? input.cwd
+            : rawPrefix;
+
+      const subdirPath = resolve(baseDir, ".pi", "agent", subdir);
+      let subdirStat;
+      try {
+        subdirStat = lstatSync(subdirPath);
+      } catch (err: unknown) {
+        const code = (err as NodeJS.ErrnoException)?.code;
+        if (code === "ENOENT" || code === "ENOTDIR") return true;
+        return false;
+      }
+      if (subdirStat.isSymbolicLink() || !subdirStat.isDirectory()) return false;
+
+      let realSubdir: string;
+      try {
+        realSubdir = realpathSync(subdirPath);
+      } catch {
+        return false;
+      }
+      const realSubdirPrefix = `${realSubdir}/`;
+      const isEntrySafeTarget = (entryPath: string): boolean => {
+        let st;
+        try {
+          st = lstatSync(entryPath);
+        } catch (err: unknown) {
+          const code = (err as NodeJS.ErrnoException)?.code;
+          if (code === "ENOENT" || code === "ENOTDIR") return true;
+          return false;
+        }
+        if (!st.isSymbolicLink()) return true;
+        let realTarget: string;
+        try {
+          realTarget = realpathSync(entryPath);
+        } catch {
+          return false;
+        }
+        if (/(?:^|\/)\.approval-hmac-key$/i.test(realTarget)) return false;
+        return realTarget === realSubdir || realTarget.startsWith(realSubdirPrefix);
+      };
+
+      const isTraversableDir = (entryPath: string): boolean | null => {
+        try {
+          return statSync(entryPath).isDirectory();
+        } catch (err: unknown) {
+          const code = (err as NodeJS.ErrnoException)?.code;
+          if (code === "ENOENT" || code === "ENOTDIR") return false;
+          return null;
+        }
+      };
+
+      let frontier: string[] = [subdirPath];
+      const MAX_VISITED = 5000;
+      let visited = 0;
+
+      for (const seg of segments) {
+        const nextFrontier: string[] = [];
+        const isGlob = seg.includes("*") || seg.includes("?");
+        const segRe = isGlob ? globSegToRegExp(seg) : null;
+
+        for (const dir of frontier) {
+          if (!isGlob) {
+            const candidate = join(dir, seg);
+            if (!isEntrySafeTarget(candidate)) return false;
+            const isDir = isTraversableDir(candidate);
+            if (isDir === null) return false;
+            if (isDir) nextFrontier.push(candidate);
+          } else {
+            let entries: string[];
+            try {
+              entries = readdirSync(dir);
+            } catch (err: unknown) {
+              const code = (err as NodeJS.ErrnoException)?.code;
+              if (code === "ENOENT" || code === "ENOTDIR") continue;
+              return false;
+            }
+            for (const name of entries) {
+              if (!segRe!.test(name)) continue;
+              if (++visited > MAX_VISITED) return false;
+              const candidate = join(dir, name);
+              if (!isEntrySafeTarget(candidate)) return false;
+              const isDir = isTraversableDir(candidate);
+              if (isDir === null) return false;
+              if (isDir) nextFrontier.push(candidate);
+            }
+          }
+        }
+        frontier = nextFrontier;
+      }
+
+      if (allowBareSubdir) {
+        for (const dir of frontier) {
+          let entries: string[];
+          try {
+            entries = readdirSync(dir);
+          } catch (err: unknown) {
+            const code = (err as NodeJS.ErrnoException)?.code;
+            if (code === "ENOENT" || code === "ENOTDIR") continue;
+            return false;
+          }
+          for (const name of entries) {
+            if (++visited > MAX_VISITED) return false;
+            if (!isEntrySafeTarget(join(dir, name))) return false;
+          }
+        }
+      }
+
+      return true;
+    };
+
     const isSafePiAgentPath = (rawPath: string, allowBareSubdir: boolean): boolean => {
       if (!rawPath || rawPath.includes("..") || rawPath.includes("**") || hmacKeyRe.test(rawPath)) {
         return false;
       }
-      return (allowBareSubdir ? SAFE_PI_AGENT_DIR_OR_GLOB_PATH_RE : SAFE_PI_AGENT_GLOB_PATH_RE).test(rawPath);
+      if (!(allowBareSubdir ? SAFE_PI_AGENT_DIR_OR_GLOB_PATH_RE : SAFE_PI_AGENT_GLOB_PATH_RE).test(rawPath)) {
+        return false;
+      }
+      return isSafePiAgentSubdirOnDisk(rawPath, allowBareSubdir);
     };
 
     const normalizeSafeShellPathToken = (rawToken: string): string | null => {
@@ -13347,21 +13480,80 @@ export async function evaluateBashPolicy(input: BashPolicyInput): Promise<BashPo
       "-M", "--max-columns", "-r", "--replace",
     ]);
 
-    const isCwdSafeForRg = (cwdPath: string): boolean => {
-      const resolvedCwd = resolve(cwdPath);
-      if (/(?:^|\/)\.pi\/agent(?:\/|$)/i.test(resolvedCwd)) return false;
-      const resolvedHome = resolve(homedir());
-      const piAgentDir = resolve(resolvedHome, ".pi", "agent");
+    const hmacKeyPathRe = /\.pi(?:\/agent)?\/[^\s"'`;|&)]*approval[-_]?hmac[-_]?key\b/i;
+
+    const isPathTouchingPiAgentOrKey = (candidatePath: string, homeDir: string): boolean => {
+      const resolved = resolve(candidatePath);
+      const real = realpathNearestExisting(resolved);
+      const resolvedHome = resolve(homeDir);
+      const realHome = realpathNearestExisting(resolvedHome);
+      if (!real || !realHome) return true;
+      const realPiAgent = realpathNearestExisting(resolve(homeDir, ".pi", "agent"));
+      const piAgentCandidates = [
+        resolve(homeDir, ".pi", "agent"),
+        resolve(realHome, ".pi", "agent"),
+        ...(realPiAgent ? [realPiAgent] : []),
+      ];
+      for (const p of [resolved, real]) {
+        if (/(?:^|\/)\.pi\/agent(?:\/|$)/i.test(p) || /(?:^|\/)\.approval-hmac-key$/i.test(p)) {
+          return true;
+        }
+        const pPrefix = p === "/" ? "/" : `${p}/`;
+        for (const piAgentDir of piAgentCandidates) {
+          if (p === piAgentDir || p.startsWith(`${piAgentDir}/`) || piAgentDir.startsWith(pPrefix)) {
+            return true;
+          }
+        }
+      }
+      return false;
+    };
+
+    const isCwdSafeForRg = (cwdPath: string, homeDir: string): boolean => !isPathTouchingPiAgentOrKey(cwdPath, homeDir);
+
+    const isRgOperandSafe = (tok: string, resolvedCwd: string, realCwd: string, homeDir: string): boolean => {
+      if (
+        !tok ||
+        hmacKeyRe.test(tok) ||
+        tok.startsWith("/") ||
+        tok.startsWith("~") ||
+        tok.includes("..") ||
+        /(?:^|\/)\.pi(?:\/|$)/i.test(tok)
+      ) {
+        return false;
+      }
+      const candidate = resolve(resolvedCwd, tok);
       const cwdPrefix = resolvedCwd === "/" ? "/" : `${resolvedCwd}/`;
-      if (piAgentDir === resolvedCwd || piAgentDir.startsWith(cwdPrefix)) return false;
-      if (resolvedCwd.startsWith(`${piAgentDir}/`)) return false;
-      return true;
+      if (candidate !== resolvedCwd && !candidate.startsWith(cwdPrefix)) return false;
+
+      // Reject any symlinked operand or parent directory: ripgrep follows explicit file symlinks even without -L.
+      const rel = candidate === resolvedCwd ? "" : candidate.slice(cwdPrefix.length);
+      if (rel) {
+        let cur = resolvedCwd;
+        for (const part of rel.split("/")) {
+          if (!part) continue;
+          cur = join(cur, part);
+          try {
+            if (lstatSync(cur).isSymbolicLink()) return false;
+          } catch (err: unknown) {
+            const code = (err as NodeJS.ErrnoException)?.code;
+            if (code === "ENOENT" || code === "ENOTDIR") break;
+            return false;
+          }
+        }
+      }
+
+      const realCandidate = realpathNearestExisting(candidate);
+      if (!realCandidate) return false;
+      const realCwdPrefix = realCwd === "/" ? "/" : `${realCwd}/`;
+      if (realCandidate !== realCwd && !realCandidate.startsWith(realCwdPrefix)) return false;
+      return !isPathTouchingPiAgentOrKey(realCandidate, homeDir);
     };
 
     /**
      * Strictly verify whether a segment mentioning `.approval-hmac-key` is a non-file-reading
      * prose/search command (`gh issue|pr|search`, `git commit|tag|notes`, or repo-local `rg`)
-     * with zero shell expansions, redirects, subshells, file-reading flags, or `.pi/agent` targets.
+     * with zero literal `.pi/agent/.approval-hmac-key` paths, shell expansions, redirects,
+     * subshells, file-reading flags, or symlink escapes.
      */
     const isSafeHmacProseSegment = (
       rawSegText: string,
@@ -13370,6 +13562,7 @@ export async function evaluateBashPolicy(input: BashPolicyInput): Promise<BashPo
       cmdWord: string,
     ): boolean => {
       if (effectiveCmdIdx >= tokens.length) return false;
+      if (hmacKeyPathRe.test(rawSegText) || hmacKeyPathRe.test(collapseFragments(rawSegText))) return false;
       if (!hasSafeProseShellSyntax(rawSegText)) return false;
       for (let i = 0; i < effectiveCmdIdx; i++) {
         if (hmacKeyRe.test(tokens[i]!)) return false;
@@ -13473,7 +13666,11 @@ export async function evaluateBashPolicy(input: BashPolicyInput): Promise<BashPo
       }
 
       if (cmdWord === "rg") {
-        if (!isCwdSafeForRg(input.cwd)) return false;
+        const homeDir = homedir();
+        if (!isCwdSafeForRg(input.cwd, homeDir)) return false;
+        const resolvedCwd = resolve(input.cwd);
+        const realCwd = realpathNearestExisting(resolvedCwd);
+        if (!realCwd) return false;
         let afterDoubleDash = false;
         let hasExplicitPattern = false;
         let positionalIdx = 0;
@@ -13529,13 +13726,7 @@ export async function evaluateBashPolicy(input: BashPolicyInput): Promise<BashPo
             continue;
           }
           positionalIdx++;
-          if (
-            hmacKeyRe.test(tok) ||
-            tok.startsWith("/") ||
-            tok.startsWith("~") ||
-            tok.includes("..") ||
-            /(?:^|\/)\.pi(?:\/|$)/i.test(tok)
-          ) {
+          if (!isRgOperandSafe(tok, resolvedCwd, realCwd, homeDir)) {
             return false;
           }
         }
