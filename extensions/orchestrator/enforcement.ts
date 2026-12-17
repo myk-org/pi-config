@@ -12,12 +12,12 @@ import { createLogger } from "../shared/logger.js";
 import { READ_ONLY_LOCAL_ANNOTATIONS, TOOL_NAMESPACES } from "../shared/tool-namespaces.js";
 import { createBridgedUi, hasInteractiveTui } from "../shared/ui-bridge.js";
 import { buildAfkDeferredApprovalNote, getAfkState } from "./afk-state.js";
+import { evaluateBashTwoStage, type BashTwoStageDecision } from "./bash-decision-stage.js";
 import {
   checkExternalIssueRulesGate,
   checkSpecialistDelegationBlock,
   clearDangerousSessionApprovals,
   clearExternalIssueRuleInspections,
-  evaluateBashPolicy,
   evaluateFileWritePolicy,
   failedFileEditSkipMessage,
   getCachedBranch,
@@ -31,7 +31,7 @@ import {
 } from "./bash-policy.js";
 import {
   clearCwdBoundarySessionGrants,
-  evaluateCwdBoundaryAccess,
+  evaluateCwdBoundaryStageAForFileTools,
   type LoadedSkillFilePin,
   pinLoadedSkillFiles,
   renderPinnedSkillReadResult,
@@ -275,7 +275,7 @@ export function registerEnforcement(
             ? "read"
             : (event as any).toolName || "";
     const eventInput = ((event as any).input || {}) as Record<string, unknown>;
-    let pendingBashDecision: Awaited<ReturnType<typeof evaluateBashPolicy>> | null = null;
+    let pendingBashDecision: BashTwoStageDecision | null = null;
     let toolPermInput: Record<string, unknown> = eventInput;
 
     // Direct edit/write guards (hard security invariants — never weakened by tool_permissions).
@@ -356,8 +356,9 @@ export function registerEnforcement(
       });
       if (restrictedRead) return withAfkDeferredNote(restrictedRead);
     } else if (isToolCallEventType("bash", event)) {
-      const decision = await evaluateBashPolicy({
+      const decision = await evaluateBashTwoStage({
         command: event.input.command,
+        rawToolInput: event.input as unknown as Record<string, unknown>,
         cwd: ctx.cwd,
         hasTimeout: Boolean(event.input.timeout),
         inContainer,
@@ -366,6 +367,12 @@ export function registerEnforcement(
         ctxModelId: (ctx as any).model?.id,
         sessionId: sessionIdOf(ctx),
         ui,
+        pi: pi as any,
+        decisionCtx: {
+          cwd: ctx.cwd,
+          modelRegistry: (ctx as any).modelRegistry,
+          pi: pi as any,
+        },
         trailerSelection: {
           get: () => cachedTrailerSelection,
           set: (value: string) => {
@@ -394,24 +401,17 @@ export function registerEnforcement(
         return withAfkDeferredNote({ block: true, reason: decision.reason });
       }
       const effectiveCommand = decision.modifiedCommand ?? event.input.command;
-      const restrictedBash = await evaluateRestrictedFolderAccess({
-        toolName: "bash",
-        input: { ...event.input, command: effectiveCommand },
-        cwd: ctx.cwd,
-        sessionId: sessionIdOf(ctx),
-        ui,
-      });
-      if (restrictedBash) return withAfkDeferredNote(restrictedBash);
       pendingBashDecision = decision;
       toolPermInput = { ...event.input, command: effectiveCommand };
     }
 
     // Working-directory boundary guard (`outside_cwd_access`, issue #1732).
-    // Runs strictly AFTER restricted_folders and BEFORE tool_permissions so user tool rules can never weaken it.
+    // For direct file/non-bash tools this always runs deterministic Stage A (`realpathSync`);
+    // `bash` calls were already evaluated by `evaluateBashTwoStage` above (Stage A + Stage B).
     let matchedPinnedSkillRead: LoadedSkillFilePin | null = null;
     const toolCallId = typeof (event as any).toolCallId === "string" ? (event as any).toolCallId : null;
-    if (eventToolName) {
-      const cwdBoundaryDecision = await evaluateCwdBoundaryAccess({
+    if (eventToolName && eventToolName !== "bash") {
+      const cwdBoundaryDecision = await evaluateCwdBoundaryStageAForFileTools({
         toolName: eventToolName,
         input: toolPermInput,
         cwd: ctx.cwd,

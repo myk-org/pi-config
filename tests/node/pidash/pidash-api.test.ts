@@ -1593,6 +1593,12 @@ describe("pidash loopback /api/* surface", () => {
               costUsd: 0.00042,
               lastError: "HTTP 503: temporary outage",
               lastUpdatedAt: "2026-12-17T10:05:00.000Z",
+              bashCalls: 3,
+              bashBlocks: 1,
+              bashFallbacks: 1,
+              injectionScans: 2,
+              injectionDetections: 1,
+              injectionFallbacks: 0,
             },
           },
         },
@@ -1622,6 +1628,12 @@ describe("pidash loopback /api/* surface", () => {
               costUsd: 0.00018,
               lastError: null,
               lastUpdatedAt: "2026-12-17T10:06:00.000Z",
+              bashCalls: 2,
+              bashBlocks: 1,
+              bashFallbacks: 0,
+              injectionScans: 1,
+              injectionDetections: 0,
+              injectionFallbacks: 1,
             },
           },
         },
@@ -1656,6 +1668,12 @@ describe("pidash loopback /api/* surface", () => {
     assert.equal(dm.stats.totalInputTokens, 6000);
     assert.equal(dm.stats.costUsd, 0.0006);
     assert.equal(dm.stats.lastError, "HTTP 503: temporary outage");
+    assert.equal(dm.stats.bashCalls, 5);
+    assert.equal(dm.stats.bashBlocks, 2);
+    assert.equal(dm.stats.bashFallbacks, 1);
+    assert.equal(dm.stats.injectionScans, 3);
+    assert.equal(dm.stats.injectionDetections, 1);
+    assert.equal(dm.stats.injectionFallbacks, 1);
 
     // Remote caller excludes supervised peer stats
     const remoteDmRes = await invokeRouter(router, {
@@ -1679,6 +1697,12 @@ describe("pidash loopback /api/* surface", () => {
     assert.equal(sec.decision_model.calls, 8);
     assert.equal(sec.decision_model.flagged, 3);
     assert.equal(sec.decision_model.fallbacks, 1);
+    assert.equal(sec.decision_model.bashCalls, 5);
+    assert.equal(sec.decision_model.bashBlocks, 2);
+    assert.equal(sec.decision_model.bashFallbacks, 1);
+    assert.equal(sec.decision_model.injectionScans, 3);
+    assert.equal(sec.decision_model.injectionDetections, 1);
+    assert.equal(sec.decision_model.injectionFallbacks, 1);
 
     // /api/settings includes decisionModel summary and all 4 keys editable (terminal_only: false)
     const setRes = await invokeRouter(router, {

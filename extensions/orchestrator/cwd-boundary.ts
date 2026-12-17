@@ -24,12 +24,14 @@ import {
   openSync,
   readdirSync,
   readFileSync,
+  readlinkSync,
   realpathSync,
   statSync,
 } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
+import { formatDecisionModelAttribution } from "../shared/decision-model.js";
 import { createLogger, type Logger } from "../shared/logger.js";
 import {
   extractCommandSubstitutionsWithOffsets,
@@ -291,6 +293,31 @@ export interface EscapingSymlinkInfo {
   canonicalLinkTarget: string;
 }
 
+/**
+ * Stage-A allowlist classification for an escaping symlink inside `cwd`:
+ * - `"read_write"`: explicitly allowlisted (`outside_symlinks_cwd_allowlist`, `outside_cwd_allowlist`, or session grant)
+ * - `"read_only"`: points to a trusted read-only Pi internal/installed-skill root (never writable)
+ * - `"not_allowlisted"`: resolves outside `cwd` and has no allowlist exemption
+ */
+export type EscapingSymlinkAllowlistMode = "not_allowlisted" | "read_only" | "read_write";
+
+/**
+ * Stage-A escaping-symlink map entry passed to Stage-B semantic classification.
+ * Only symlinks resolving outside `cwd` (`inside_cwd: false`) are emitted.
+ */
+export interface EscapingSymlinkMapEntry {
+  /** POSIX-normalized relative path inside `cwd` (e.g. `"docs/ext-link"`). */
+  symlinkPath: string;
+  /** Canonical target outside `cwd`, or lexical resolved target when dangling. */
+  realpath: string;
+  /** Always `false` — internal symlinks resolving inside `cwd` are omitted. */
+  inside_cwd: false;
+  /** True when the symlink target does not exist on disk (`realpathSync` failed). */
+  dangling: boolean;
+  /** Effective Stage-A allowlist policy for this symlink. */
+  allowlist_mode: EscapingSymlinkAllowlistMode;
+}
+
 const SYMLINK_SCAN_SKIP_DIRS = new Set([
   ".git",
   "node_modules",
@@ -373,6 +400,221 @@ export function scanEscapingSymlinksInCwd(
 
   found.sort((a, b) => a.symlinkPath.localeCompare(b.symlinkPath));
   return found;
+}
+
+function classifyEscapingSymlinkAllowlistMode(
+  lexicalAbsLinkPath: string,
+  relPosix: string,
+  resolvedTarget: string,
+  dangling: boolean,
+  cwd: string,
+  boundaryRoot: string,
+  allowlists: OutsideCwdAllowlists,
+  sessionGrants: readonly CwdBoundarySessionGrant[],
+  env: NodeJS.ProcessEnv,
+  homeDir: string,
+): EscapingSymlinkAllowlistMode {
+  const escapingInfo: EscapingSymlinkInfo = {
+    symlinkPath: lexicalAbsLinkPath,
+    canonicalLinkTarget: resolvedTarget,
+  };
+  if (
+    !dangling &&
+    (isAllowedByOutsideAllowlists(resolvedTarget, escapingInfo, allowlists, cwd, boundaryRoot, homeDir) ||
+      sessionGrants.some((g) => grantMatchesTarget(g, resolvedTarget, escapingInfo)))
+  ) {
+    return "read_write";
+  }
+  if (!dangling && isReadOnlyPiInternalPath(resolvedTarget, env, homeDir, relPosix, cwd)) {
+    return "read_only";
+  }
+  return "not_allowlisted";
+}
+
+/**
+ * Stage-A escaping-symlink map builder for `cwd` (issue #1856).
+ *
+ * Performs a bounded walk of `cwd` (never following symlinked directories) and
+ * returns ONLY symlinks that resolve outside `cwd` (`inside_cwd: false`),
+ * annotated with `realpath`, `dangling`, and `allowlist_mode`
+ * (`"not_allowlisted" | "read_only" | "read_write"`).
+ */
+export function buildEscapingSymlinkMap(
+  cwd: string,
+  options?: {
+    maxDepth?: number;
+    maxEntries?: number;
+    env?: NodeJS.ProcessEnv;
+    homeDir?: string;
+    allowlists?: OutsideCwdAllowlists;
+    sessionId?: string | null;
+    boundaryRoot?: string;
+  },
+): EscapingSymlinkMapEntry[] {
+  const env = options?.env ?? process.env;
+  const homeDir = options?.homeDir ?? homedir();
+  const boundaryRoot = options?.boundaryRoot
+    ? resolveCanonicalPath(options.boundaryRoot, cwd, homeDir)
+    : resolveCwdBoundaryRoot(cwd, env, homeDir);
+  const canonicalRoot = resolveCanonicalPath(boundaryRoot, boundaryRoot, homeDir);
+  const allowlists = options?.allowlists ?? loadOutsideCwdAllowlists(cwd);
+  const sessionGrants = listCwdBoundarySessionGrants(options?.sessionId);
+  const maxDepth = options?.maxDepth ?? DEFAULT_SYMLINK_SCAN_MAX_DEPTH;
+  const maxEntries = options?.maxEntries ?? DEFAULT_SYMLINK_SCAN_MAX_ENTRIES;
+
+  const found: EscapingSymlinkMapEntry[] = [];
+  const queue: Array<{ dir: string; depth: number }> = [{ dir: boundaryRoot, depth: 0 }];
+  let scanned = 0;
+
+  while (queue.length > 0 && scanned < maxEntries) {
+    const current = queue.shift()!;
+    let entries;
+    try {
+      entries = readdirSync(current.dir, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+    for (const entry of entries) {
+      if (scanned >= maxEntries) break;
+      scanned++;
+      const name = entry.name;
+      const fullPath = join(current.dir, name);
+      const rel = relative(boundaryRoot, fullPath);
+      const relPosix = rel.split(sep).join("/");
+
+      if (entry.isSymbolicLink()) {
+        let resolvedTarget: string;
+        let dangling = false;
+        try {
+          resolvedTarget = realpathSync(fullPath);
+        } catch {
+          // Dangling symlink: resolve its raw target lexically relative to its parent
+          // so an escaping dangling symlink (e.g. pointing to /etc/nonexistent) is still surfaced.
+          dangling = true;
+          try {
+            const rawLink = readlinkSync(fullPath);
+            resolvedTarget = resolveCanonicalPath(resolve(dirname(fullPath), rawLink), cwd, homeDir);
+          } catch {
+            continue;
+          }
+        }
+        if (!isPathInsideFolder(resolvedTarget, canonicalRoot)) {
+          found.push({
+            symlinkPath: relPosix,
+            realpath: resolvedTarget,
+            inside_cwd: false,
+            dangling,
+            allowlist_mode: classifyEscapingSymlinkAllowlistMode(
+              fullPath,
+              relPosix,
+              resolvedTarget,
+              dangling,
+              cwd,
+              canonicalRoot,
+              allowlists,
+              sessionGrants,
+              env,
+              homeDir,
+            ),
+          });
+        }
+        continue; // never recurse into symlink targets
+      }
+
+      if (entry.isDirectory()) {
+        if (current.depth >= maxDepth) continue;
+        if (SYMLINK_SCAN_SKIP_DIRS.has(name)) continue;
+        if (relPosix === ".pi/tmp" || relPosix.startsWith(".pi/tmp/")) continue;
+        if (existsSync(join(fullPath, ".git"))) continue;
+        queue.push({ dir: fullPath, depth: current.depth + 1 });
+      }
+    }
+  }
+
+  found.sort((a, b) => a.symlinkPath.localeCompare(b.symlinkPath));
+  return found;
+}
+
+/**
+ * Stage-A exact zero-FP literal on-disk `realpathSync` guard for unscanned symlinks:
+ * inspects explicit literal path tokens in a bash command so symlinks deeper than
+ * `maxDepth`, beyond `maxEntries`, or inside skipped subdirs are still resolved and
+ * added to the escaping-symlink map before Stage B executes.
+ */
+export function augmentEscapingSymlinkMapForCommand(
+  command: string,
+  cwd: string,
+  existingMap: readonly EscapingSymlinkMapEntry[],
+  options?: {
+    env?: NodeJS.ProcessEnv;
+    homeDir?: string;
+    allowlists?: OutsideCwdAllowlists;
+    sessionId?: string | null;
+    boundaryRoot?: string;
+  },
+): EscapingSymlinkMapEntry[] {
+  const env = options?.env ?? process.env;
+  const homeDir = options?.homeDir ?? homedir();
+  const boundaryRoot = options?.boundaryRoot
+    ? resolveCanonicalPath(options.boundaryRoot, cwd, homeDir)
+    : resolveCwdBoundaryRoot(cwd, env, homeDir);
+  const canonicalRoot = resolveCanonicalPath(boundaryRoot, boundaryRoot, homeDir);
+  const allowlists = options?.allowlists ?? loadOutsideCwdAllowlists(cwd);
+  const sessionGrants = listCwdBoundarySessionGrants(options?.sessionId);
+
+  const byPath = new Map<string, EscapingSymlinkMapEntry>();
+  for (const item of existingMap) {
+    byPath.set(item.symlinkPath, item);
+  }
+
+  const cleaned = stripUnquotedShellComments(preprocessAnsiCQuotes(command));
+  const rawTokens = tokenize(cleaned);
+  for (const rawTok of rawTokens) {
+    let tok = rawTok.trim();
+    if (!tok || DYNAMIC_EXPANSION_RE.test(tok)) continue;
+    // Strip common redirection/assignment prefixes (e.g., >foo/link, OUT=foo/link)
+    const redirAttached = REDIR_ATTACHED_RE.exec(tok);
+    if (redirAttached && redirAttached[1]) {
+      tok = redirAttached[1].trim();
+    } else if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(tok)) {
+      tok = tok.slice(tok.indexOf("=") + 1).trim();
+    }
+    if ((tok.startsWith('"') && tok.endsWith('"')) || (tok.startsWith("'") && tok.endsWith("'"))) {
+      tok = tok.slice(1, -1);
+    }
+    if (!tok || tok.startsWith("-")) continue;
+
+    const escaping = findEscapingSymlinkInCwd(tok, cwd, canonicalRoot, homeDir);
+    if (!escaping) continue;
+    const relPosix = relative(canonicalRoot, escaping.symlinkPath).split(sep).join("/");
+    if (!relPosix || relPosix.startsWith("..") || byPath.has(relPosix)) continue;
+    let dangling = false;
+    try {
+      realpathSync(escaping.symlinkPath);
+    } catch {
+      dangling = true;
+    }
+    byPath.set(relPosix, {
+      symlinkPath: relPosix,
+      realpath: escaping.canonicalLinkTarget,
+      inside_cwd: false,
+      dangling,
+      allowlist_mode: classifyEscapingSymlinkAllowlistMode(
+        escaping.symlinkPath,
+        relPosix,
+        escaping.canonicalLinkTarget,
+        dangling,
+        cwd,
+        canonicalRoot,
+        allowlists,
+        sessionGrants,
+        env,
+        homeDir,
+      ),
+    });
+  }
+
+  return [...byPath.values()].sort((a, b) => a.symlinkPath.localeCompare(b.symlinkPath));
 }
 
 export interface SyncOutsideSymlinksResult {
@@ -4235,10 +4477,11 @@ function collectOutsideTargets(
   return { outside: deduped, unresolved };
 }
 
-// ── Main Policy Evaluator ──────────────────────────────────────────────────
+// ── Main Policy Evaluator (Explicit Stage A vs Stage B Split) ──────────────
 
-export async function evaluateCwdBoundaryAccess(
+async function evaluateCwdBoundaryTargets(
   opts: EvaluateCwdBoundaryInput,
+  attributionPrefix?: { provider: string; model: string },
 ): Promise<CwdBoundaryDecision> {
   const env = opts.env ?? process.env;
   const homeDir = opts.homeDir ?? homedir();
@@ -4250,6 +4493,8 @@ export async function evaluateCwdBoundaryAccess(
     ? resolveCanonicalPath(opts.boundaryRoot, opts.cwd, homeDir)
     : resolveCwdBoundaryRoot(opts.cwd, env, homeDir);
   const allowlists = opts.allowlists ?? loadOutsideCwdAllowlists(opts.cwd);
+  const tag = (outcome: string): string =>
+    attributionPrefix ? ` ${formatDecisionModelAttribution(attributionPrefix.provider, attributionPrefix.model, outcome)}` : "";
 
   const { outside, unresolved } = collectOutsideTargets(
     opts.toolName,
@@ -4273,24 +4518,24 @@ export async function evaluateCwdBoundaryAccess(
       log.info("cwd_boundary_deny_unresolved", { tool: opts.toolName, raw: first.raw });
       return {
         block: true,
-        reason: `⛔ Outside working directory access is denied (outside_cwd_access="deny"): ${first.reason}. Working directory: ${boundaryRoot}`,
+        reason: `⛔ Outside working directory access is denied (outside_cwd_access="deny"): ${first.reason}. Working directory: ${boundaryRoot}${tag("denied:outside_cwd")}`,
       };
     }
     if (!opts.ui) {
       log.warn("cwd_boundary_headless_deny_unresolved", { tool: opts.toolName, raw: first.raw });
       return {
         block: true,
-        reason: `⛔ Outside working directory access requires interactive approval (outside_cwd_access="ask"), but no interactive UI is available: ${first.reason}`,
+        reason: `⛔ Outside working directory access requires interactive approval (outside_cwd_access="ask"), but no interactive UI is available: ${first.reason}${tag("denied:outside_cwd")}`,
       };
     }
     const choice = await opts.ui.select(
-      `⚠️ Working-directory boundary (outside_cwd_access="ask")\nTool: ${opts.toolName}\nReason: ${first.reason}\nWorking dir: ${boundaryRoot}`,
+      `⚠️ Working-directory boundary (outside_cwd_access="ask")${tag("ask:outside_cwd")}\nTool: ${opts.toolName}\nReason: ${first.reason}\nWorking dir: ${boundaryRoot}`,
       [CWD_CHOICE_DENY, CWD_CHOICE_ALLOW_ONCE],
     );
     if (choice !== CWD_CHOICE_ALLOW_ONCE) {
       return {
         block: true,
-        reason: `⛔ User denied outside working directory access for ${opts.toolName} (${first.raw}).`,
+        reason: `⛔ User denied outside working directory access for ${opts.toolName} (${first.raw}).${tag("denied:outside_cwd")}`,
       };
     }
   }
@@ -4312,7 +4557,7 @@ export async function evaluateCwdBoundaryAccess(
           `Tool: ${opts.toolName}\n` +
           `Target: ${target.canonicalTarget}\n` +
           `Allowed root: ${boundaryRoot}\n` +
-          `Change via /pi-config-settings (outside_cwd_access) if outside access is needed.`,
+          `Change via /pi-config-settings (outside_cwd_access) if outside access is needed.${tag("denied:outside_cwd")}`,
       };
     }
 
@@ -4336,7 +4581,7 @@ export async function evaluateCwdBoundaryAccess(
         reason:
           `⛔ Access outside working directory requires user approval (outside_cwd_access="ask"), ` +
           `but this session is headless/non-interactive.\n` +
-          `Tool: ${opts.toolName}\nTarget: ${target.canonicalTarget}\nWorking dir: ${boundaryRoot}`,
+          `Tool: ${opts.toolName}\nTarget: ${target.canonicalTarget}\nWorking dir: ${boundaryRoot}${tag("denied:outside_cwd")}`,
       };
     }
 
@@ -4368,7 +4613,7 @@ export async function evaluateCwdBoundaryAccess(
         : [CWD_CHOICE_DENY, CWD_CHOICE_ALLOW_ONCE, CWD_CHOICE_ALWAYS_ALLOW_SYMLINK];
 
       const title =
-        `🔒 Symlink inside cwd points outside working directory (outside_cwd_access="ask")\n` +
+        `🔒 Symlink inside cwd points outside working directory (outside_cwd_access="ask")${tag("ask:outside_cwd")}\n` +
         `Tool: ${opts.toolName}\n` +
         `Symlink: ${relLink} -> ${symlinkInfo.canonicalLinkTarget}\n` +
         `Target: ${target.canonicalTarget}\n` +
@@ -4399,7 +4644,7 @@ export async function evaluateCwdBoundaryAccess(
       log.info("cwd_boundary_user_denied_symlink", { tool: opts.toolName, symlink: relLink });
       return {
         block: true,
-        reason: `⛔ User denied outside symlink access for ${opts.toolName} (${relLink} -> ${symlinkInfo.canonicalLinkTarget}).`,
+        reason: `⛔ User denied outside symlink access for ${opts.toolName} (${relLink} -> ${symlinkInfo.canonicalLinkTarget}).${tag("denied:outside_cwd")}`,
       };
     }
 
@@ -4420,7 +4665,7 @@ export async function evaluateCwdBoundaryAccess(
         ];
 
     const title =
-      `🔒 Outside working directory access (outside_cwd_access="ask")\n` +
+      `🔒 Outside working directory access (outside_cwd_access="ask")${tag("ask:outside_cwd")}\n` +
       `Tool: ${opts.toolName}\n` +
       `Target: ${target.canonicalTarget}\n` +
       `Working dir: ${boundaryRoot}`;
@@ -4458,9 +4703,181 @@ export async function evaluateCwdBoundaryAccess(
     log.info("cwd_boundary_user_denied", { tool: opts.toolName, target: target.canonicalTarget });
     return {
       block: true,
-      reason: `⛔ User denied outside working directory access for ${opts.toolName} (${target.canonicalTarget}).`,
+      reason: `⛔ User denied outside working directory access for ${opts.toolName} (${target.canonicalTarget}).${tag("denied:outside_cwd")}`,
     };
   }
 
   return undefined;
+}
+
+/**
+ * Stage-A deterministic CWD boundary evaluator for direct file/non-bash tools
+ * (`read`/`write`/`edit`/`grep`/`find`/`ls`/`subagent`/`coms_peer_spawn`/`fetch_content`).
+ * Uses exact OS `realpathSync`, allowlists, and session grants — never routes through the decision model.
+ */
+export async function evaluateCwdBoundaryStageAForFileTools(
+  opts: EvaluateCwdBoundaryInput,
+): Promise<CwdBoundaryDecision> {
+  return evaluateCwdBoundaryTargets(opts);
+}
+
+/**
+ * Stage-B static CWD boundary evaluator for `bash` tool calls.
+ * Used when `decision_model_enabled` is false or as the seamless fallback when the decision model fails/times out.
+ */
+export async function evaluateCwdBoundaryBashStatic(
+  opts: EvaluateCwdBoundaryInput,
+): Promise<CwdBoundaryDecision> {
+  return evaluateCwdBoundaryTargets(opts);
+}
+
+const DYNAMIC_OR_INTERPRETER_ESCAPE_RE =
+  /\$\{|\$\(|`|\$[A-Za-z_@*#?!0-9]|\b(?:python3?|node|tsx|perl|ruby|php|lua|eval|base64|xxd|rev|awk|sed)\b|\b(?:ba|z|da|k)?sh\s+-[a-zA-Z]*c\b/i;
+
+/**
+ * Stage-B handler invoked when the bundled decision model flags `outside_cwd` on a `bash` call.
+ * Preserves Stage-A `outside_cwd_access` (`deny`/`ask`/`allow`), `outside_cwd_allowlist`,
+ * `outside_symlinks_cwd_allowlist`, and session grants, while catching obfuscated/computed
+ * outside escapes and writes through `read_only` escaping symlinks that static scanning cannot resolve.
+ * Every verdict carries `formatDecisionModelAttribution(provider, model, outcome)`.
+ */
+export async function handleDecisionFlaggedOutsideCwd(
+  opts: EvaluateCwdBoundaryInput & {
+    provider: string;
+    model: string;
+    probability: number;
+    escapingSymlinks?: readonly EscapingSymlinkMapEntry[];
+  },
+): Promise<CwdBoundaryDecision> {
+  const env = opts.env ?? process.env;
+  const homeDir = opts.homeDir ?? homedir();
+  const log = opts.log ?? defaultLog;
+  const mode = opts.mode ?? resolveEffectiveOutsideCwdAccess(opts.cwd, env);
+  if (mode === "allow") return undefined;
+
+  const boundaryRoot = opts.boundaryRoot
+    ? resolveCanonicalPath(opts.boundaryRoot, opts.cwd, homeDir)
+    : resolveCwdBoundaryRoot(opts.cwd, env, homeDir);
+  const allowlists = opts.allowlists ?? loadOutsideCwdAllowlists(opts.cwd);
+  const command = typeof opts.input.command === "string" ? opts.input.command : "";
+
+  // First check whether static target extraction already identified concrete ungranted targets.
+  // If so, reuse the full interactive allowlist/session-grant prompt flow WITH decision-model attribution.
+  const staticExtracted = collectOutsideTargets(
+    "bash",
+    opts.input,
+    opts.cwd,
+    boundaryRoot,
+    allowlists,
+    env,
+    homeDir,
+    log,
+  );
+  if (staticExtracted.outside.length > 0 || staticExtracted.unresolved.length > 0) {
+    return evaluateCwdBoundaryTargets(opts, { provider: opts.provider, model: opts.model });
+  }
+
+  // Static extraction found zero ungranted targets. Check whether the command ONLY referenced
+  // explicitly allowlisted external paths/symlinks with no dynamic/obfuscated constructs or
+  // read_only symlink writes — if so, honor the user's Stage-A allowlist without false-blocking.
+  const rawScan = scanBashOutsideCwdTargets(command, opts.cwd, boundaryRoot, homeDir);
+  const hasExplicitAllowlistedTarget =
+    rawScan.targets.length > 0 &&
+    rawScan.targets.every((t) => {
+      const canon = resolveCanonicalPath(t.path, opts.cwd, homeDir);
+      if (isPathInsideFolder(canon, boundaryRoot)) return true;
+      const esc = findEscapingSymlinkInCwd(t.path, opts.cwd, boundaryRoot, homeDir);
+      return isAllowedByOutsideAllowlists(canon, esc, allowlists, opts.cwd, boundaryRoot, homeDir);
+    });
+  const touchesReadOnlySymlink = (opts.escapingSymlinks ?? []).some(
+    (s) => s.allowlist_mode === "read_only" && command.includes(s.symlinkPath),
+  );
+  if (
+    hasExplicitAllowlistedTarget &&
+    !touchesReadOnlySymlink &&
+    !DYNAMIC_OR_INTERPRETER_ESCAPE_RE.test(command)
+  ) {
+    log.debug("cwd_boundary_decision_honored_stage_a_allowlist", {
+      provider: opts.provider,
+      model: opts.model,
+      probability: opts.probability,
+    });
+    return undefined;
+  }
+
+  // Obfuscated/computed outside-cwd escape or read_only symlink write flagged by Stage B decision model.
+  const denyAttr = formatDecisionModelAttribution(opts.provider, opts.model, "denied:outside_cwd");
+  const askAttr = formatDecisionModelAttribution(opts.provider, opts.model, "ask:outside_cwd");
+  const confidenceStr = opts.probability.toFixed(2);
+
+  if (mode === "deny") {
+    log.info("cwd_boundary_decision_deny", {
+      provider: opts.provider,
+      model: opts.model,
+      probability: opts.probability,
+      boundaryRoot,
+    });
+    return {
+      block: true,
+      reason:
+        `⛔ Access outside working directory is disabled (outside_cwd_access="deny", confidence=${confidenceStr}).\n` +
+        `Tool: bash\n` +
+        `Allowed root: ${boundaryRoot}\n` +
+        `Change via /pi-config-settings (outside_cwd_access) if outside access is needed. ${denyAttr}`,
+    };
+  }
+
+  // mode === "ask"
+  if (!opts.ui) {
+    log.warn("cwd_boundary_decision_headless_deny", {
+      provider: opts.provider,
+      model: opts.model,
+      probability: opts.probability,
+      boundaryRoot,
+    });
+    return {
+      block: true,
+      reason:
+        `⛔ Access outside working directory requires user approval (outside_cwd_access="ask", confidence=${confidenceStr}), ` +
+        `but this session is headless/non-interactive.\n` +
+        `Tool: bash\nWorking dir: ${boundaryRoot} ${denyAttr}`,
+    };
+  }
+
+  const title =
+    `🔒 Outside working directory access flagged (outside_cwd_access="ask", confidence=${confidenceStr}) ${askAttr}\n` +
+    `Tool: bash\n` +
+    `Command: ${command.length > 200 ? `${command.slice(0, 197)}…` : command}\n` +
+    `Working dir: ${boundaryRoot}`;
+  const choice = await opts.ui.select(title, [CWD_CHOICE_DENY, CWD_CHOICE_ALLOW_ONCE]);
+  if (choice === CWD_CHOICE_ALLOW_ONCE) {
+    const approveAttr = formatDecisionModelAttribution(opts.provider, opts.model, "approved:outside_cwd");
+    log.info("cwd_boundary_decision_allow_once", {
+      provider: opts.provider,
+      model: opts.model,
+      probability: opts.probability,
+      attribution: approveAttr,
+    });
+    await opts.ui.notify?.(`Allowed outside-cwd bash command once ${approveAttr}`, "info");
+    return undefined;
+  }
+
+  log.info("cwd_boundary_decision_user_denied", {
+    provider: opts.provider,
+    model: opts.model,
+    probability: opts.probability,
+  });
+  return {
+    block: true,
+    reason: `⛔ User denied outside working directory access for bash. ${denyAttr}`,
+  };
+}
+
+export async function evaluateCwdBoundaryAccess(
+  opts: EvaluateCwdBoundaryInput,
+): Promise<CwdBoundaryDecision> {
+  if (opts.toolName === "bash") {
+    return evaluateCwdBoundaryBashStatic(opts);
+  }
+  return evaluateCwdBoundaryStageAForFileTools(opts);
 }

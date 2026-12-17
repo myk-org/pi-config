@@ -161,6 +161,14 @@ export interface DecisionModelConfig {
   timeoutMs: number;
 }
 
+export type DecisionSecurityMetric =
+  | "bash_call"
+  | "bash_block"
+  | "bash_fallback"
+  | "injection_scan"
+  | "injection_detected"
+  | "injection_fallback";
+
 export interface DecisionModelRuntimeStats {
   calls: number;
   flagged: number;
@@ -172,6 +180,18 @@ export interface DecisionModelRuntimeStats {
   costUsd: number;
   lastError: string | null;
   lastUpdatedAt: string | null;
+  /** Stage-B bash security decision-model evaluations completed. */
+  bashCalls: number;
+  /** Stage-B bash commands blocked/denied via decision model. */
+  bashBlocks: number;
+  /** Stage-B bash evaluations that fell back to static Stage B on error/timeout. */
+  bashFallbacks: number;
+  /** Untrusted tool outputs scanned for indirect prompt injection. */
+  injectionScans: number;
+  /** Untrusted tool outputs flagged for indirect prompt injection (prob >= 0.50). */
+  injectionDetections: number;
+  /** Indirect prompt-injection scans that fell back to static XML fencing on error/timeout. */
+  injectionFallbacks: number;
 }
 
 export interface DecisionRequest {
@@ -294,6 +314,7 @@ export interface DecisionModelStatsStore {
     nowMs: number;
   }): DecisionModelRuntimeStats;
   recordFlagged(count?: number, nowMs?: number): DecisionModelRuntimeStats;
+  recordSecurityMetric(metric: DecisionSecurityMetric, count?: number, nowMs?: number): DecisionModelRuntimeStats;
   snapshot(): DecisionModelRuntimeStats;
   reset(): void;
 }
@@ -310,6 +331,12 @@ export function createEmptyDecisionModelStats(): DecisionModelRuntimeStats {
     costUsd: 0,
     lastError: null,
     lastUpdatedAt: null,
+    bashCalls: 0,
+    bashBlocks: 0,
+    bashFallbacks: 0,
+    injectionScans: 0,
+    injectionDetections: 0,
+    injectionFallbacks: 0,
   };
 }
 
@@ -352,6 +379,12 @@ export function sanitizeDecisionModelStats(raw: unknown): DecisionModelRuntimeSt
     typeof r.lastUpdatedAt === "string" && r.lastUpdatedAt.trim()
       ? r.lastUpdatedAt.trim().slice(0, 64)
       : null;
+  const bashCalls = nonNegativeInt(r.bashCalls);
+  const bashBlocks = nonNegativeInt(r.bashBlocks);
+  const bashFallbacks = nonNegativeInt(r.bashFallbacks);
+  const injectionScans = nonNegativeInt(r.injectionScans);
+  const injectionDetections = nonNegativeInt(r.injectionDetections);
+  const injectionFallbacks = nonNegativeInt(r.injectionFallbacks);
 
   return {
     calls,
@@ -364,12 +397,18 @@ export function sanitizeDecisionModelStats(raw: unknown): DecisionModelRuntimeSt
     costUsd,
     lastError,
     lastUpdatedAt,
+    bashCalls,
+    bashBlocks,
+    bashFallbacks,
+    injectionScans,
+    injectionDetections,
+    injectionFallbacks,
   };
 }
 
 /** Aggregate multiple per-session runtime stats into a single summary snapshot. */
 export function aggregateDecisionModelStats(
-  items: Iterable<DecisionModelRuntimeStats | null | undefined>,
+  items: Iterable<Partial<DecisionModelRuntimeStats> | null | undefined>,
 ): DecisionModelRuntimeStats {
   const agg = createEmptyDecisionModelStats();
   let latestMs = -1;
@@ -384,6 +423,12 @@ export function aggregateDecisionModelStats(
     agg.totalInputTokens += s.totalInputTokens;
     agg.totalTokens += s.totalTokens;
     agg.costUsd = Math.round((agg.costUsd + s.costUsd) * 1e9) / 1e9;
+    agg.bashCalls += s.bashCalls;
+    agg.bashBlocks += s.bashBlocks;
+    agg.bashFallbacks += s.bashFallbacks;
+    agg.injectionScans += s.injectionScans;
+    agg.injectionDetections += s.injectionDetections;
+    agg.injectionFallbacks += s.injectionFallbacks;
     const parsedMs = s.lastUpdatedAt ? Date.parse(s.lastUpdatedAt) : Number.NaN;
     if (Number.isFinite(parsedMs) && parsedMs >= latestMs) {
       latestMs = parsedMs;
@@ -444,6 +489,33 @@ export function createDecisionModelStatsStore(): DecisionModelStatsStore {
       }
       return snapshot();
     },
+    recordSecurityMetric(metric, count = 1, nowMs = Date.now()) {
+      const inc = nonNegativeInt(count);
+      if (inc > 0) {
+        switch (metric) {
+          case "bash_call":
+            state.bashCalls += inc;
+            break;
+          case "bash_block":
+            state.bashBlocks += inc;
+            break;
+          case "bash_fallback":
+            state.bashFallbacks += inc;
+            break;
+          case "injection_scan":
+            state.injectionScans += inc;
+            break;
+          case "injection_detected":
+            state.injectionDetections += inc;
+            break;
+          case "injection_fallback":
+            state.injectionFallbacks += inc;
+            break;
+        }
+        state.lastUpdatedAt = new Date(nowMs).toISOString();
+      }
+      return snapshot();
+    },
     snapshot,
     reset() {
       state = createEmptyDecisionModelStats();
@@ -469,6 +541,18 @@ export function recordDecisionModelFlagged(
   count = 1,
 ): DecisionModelRuntimeStats {
   const snap = defaultStatsStore.recordFlagged(count);
+  emitStatsEvent(pi, snap);
+  return snap;
+}
+
+/** Increment a security-specific decision-model counter (Stage-B bash / prompt injection) and notify PiDash. */
+export function recordDecisionModelSecurityMetric(
+  metric: DecisionSecurityMetric,
+  pi?: PiAppendUsageLike | null,
+  count = 1,
+  statsStore: DecisionModelStatsStore = defaultStatsStore,
+): DecisionModelRuntimeStats {
+  const snap = statsStore.recordSecurityMetric(metric, count);
   emitStatsEvent(pi, snap);
   return snap;
 }

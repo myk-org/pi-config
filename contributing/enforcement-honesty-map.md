@@ -48,15 +48,29 @@ Declares what is actually code-enforced versus prompt-only. A tier is about
   (`/bin/bash -c`), while allowing a safe `VAR=$(curl ...)` capture followed by an unrelated interpreter/`eval` call
   (still blocking if exec consumes the captured var or reads untrackable stdin/file input)
 - Working-directory boundary (`outside_cwd_access`, `outside_cwd_allowlist`, `outside_symlinks_cwd_allowlist`
-  in `cwd-boundary.ts`, wired through `enforcement.ts` and `subagent-child-spec.ts`): governed by
+  in `cwd-boundary.ts`, wired through `enforcement.ts`, `bash-decision-stage.ts`, and `subagent-child-spec.ts`): governed by
   `outside_cwd_access` (`"allow"` default, `"ask"`, `"deny"`, env `PI_OUTSIDE_CWD_ACCESS`; most-restrictive-wins
   `deny > ask > allow` between global and project layers; all three keys are terminal-only and agent-edit
   protected, with project allowlists honored only when `.pi/pi-config-settings.json` is untracked).
-  Blocks or prompts on outside-`cwd` targets across `read`, `write`, `edit`, `grep`, `find`, `ls`, `bash`,
-  `subagent` (`cwd`, `tasks[]`, `chain[]`), `coms_peer_spawn`, and local-file `fetch_content` (with canonical
-  symlink resolution, separate `outside_cwd_allowlist` for real external paths vs `outside_symlinks_cwd_allowlist`
-  with optional `link -> target` pinning for symlinks inside `cwd`, prefix-boundary safety, and headless/AFK
-  fail-closed). Trusted installed skill roots (`~/.pi/agent/skills/`, `~/.agents/skills/`, installed package
+  Direct file/non-bash tools (`read`, `write`, `edit`, `grep`, `find`, `ls`, `subagent`, `coms_peer_spawn`, local-file
+  `fetch_content`) always run deterministic Stage-A `realpathSync` (`evaluateCwdBoundaryStageAForFileTools`).
+  `bash` tool calls run through `evaluateBashTwoStage` (`bash-decision-stage.ts`): Stage A always executes deterministic
+  0 ms mechanics (rewrites, HMAC-SHA256 SQLite grants, allowlists, exact protected-branch/conflict/storage guards, and
+  `buildEscapingSymlinkMap` + `augmentEscapingSymlinkMapForCommand` returning `inside_cwd: false` entries with `realpath`,
+  `dangling`, and `allowlist_mode`); Stage B runs static bash scanning when `decision_model_enabled: false` (default) or
+  one bundled 4-question decision call (`outside_cwd`, `dangerous_command`, `settings_or_restricted`,
+  `blocked_agent_routing`) when `decision_model_enabled: true`, with automatic fallback to static Stage B on any error
+  or timeout and `[decision-model: <provider>/<model>]` attribution on every approve/deny verdict. `secret-obfuscation.ts`
+  and `stream-loop-guard.ts` remain 100% local/static.
+- Indirect prompt-injection scanner (`untrusted-content.ts`): wraps external web/MCP/nested-`codemode` outputs in
+  delimiter-neutralized `<untrusted_tool_result>` fences (`untrusted_tool_fencing`, default `true`). When
+  `decision_model_enabled: true`, scans untrusted text with `prompt_injection` (`bool`/`noul`), injecting
+  `[⚠️ PROMPT INJECTION DETECTED (confidence=0.XX)]` + `[decision-model: <provider>/<model>]` inside the fence when
+  `prob >= 0.50` (and clean attribution on pass-through), falling back cleanly to static XML fencing on error/timeout.
+  External scripts, `SKILL.md`, and `postinstall` hooks can also be pre-screened via `classifyExternalCodeRisk()`
+  (`external-code-risk.ts`, 0–3 rubric) alongside — never replacing — full `security-auditor` reviews.
+- Working-directory boundary exemptions & limits:
+  Trusted installed skill roots (`~/.pi/agent/skills/`, `~/.agents/skills/`, installed package
   `skills/`, and validated symlinked skill dirs with traversal/re-escape guards — never arbitrary `~/.pi/`
   files like `auth.json` or `pi-config-settings.json`) are exempt fail-closed for read-only `read`/`ls`/`grep`/`find`
   and statically verified read/execute-only `bash` invocations (direct skill executables, `uv run`, `python`/`python3`,
