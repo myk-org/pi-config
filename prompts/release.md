@@ -375,12 +375,13 @@ notes.
    - **Important:** The branch creation and commit MUST be in separate bash calls
      (enforcement checks branch before execution)
 
-2. **Delegate to `github-expert`:** Create PR and merge:
+2. **Delegate to `github-expert`:** Create PR, pass CI, and merge (never use `--admin`):
    - Create PR: title `chore: bump version to <VERSION>`, base `<target_branch>`
-   - Merge with `--merge --admin --delete-branch`
-   - If admin merge fails (permission denied): ask user to merge manually,
+   - Wait for all required CI checks to pass (follow any repo/user pre-release skills if applicable)
+   - Once the PR is ready (all required checks passing and mergeable), merge with `--merge --delete-branch` (NEVER `--admin`)
+   - If repo merge gates still block or merge fails on permissions: ask user to merge manually,
      wait for confirmation, verify PR state is MERGED
-   - If other errors: abort the release
+   - If CI checks fail or other errors occur: abort the release
 
 3. **Delegate to `git-expert`:** Sync local target branch:
    - Checkout `<target_branch>` and pull from origin
