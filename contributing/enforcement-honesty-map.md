@@ -55,6 +55,18 @@ Declares what is actually code-enforced versus prompt-only. A tier is about
   graphql`) and opaque scripts are not parsed at this layer. Logs blocks, inspections, and LRU evictions via
   `createLogger("enforcement")` (`external_issue_rules_blocked`, `external_issue_rules_inspected`,
   `external_issue_rules_inspections_evicted`)
+- Subagent parent confirmation bridge (`subagent-confirm-bridge.ts`, wired through `index.ts`,
+  `subagent-child-spec.ts`, `subagent-tool.ts`, `async-agents.ts`, and `enforcement.ts`): when an
+  interactive TUI parent (`hasInteractiveTui(ctx)`) spawns a non-background sync or async subagent
+  (never `fireAndForget`, cron, dream, or `pr-retro`), the parent issues a per-spawn 32-byte hex
+  token over a `0o600` local Unix domain socket (verified via `crypto.timingSafeEqual`, 64 KiB line
+  cap, revoked unconditionally on child exit/abort/kill/shutdown, and scrubbed from inherited env in
+  `buildSubagentChildSpec`). Subagent `enforcement.ts` security prompts (`bash` dangerous commands,
+  `outside_cwd_access`, `restricted_folders`, `tool_permissions`) forward to the parent's
+  `bridgedUi.select(..., { blockedKind: "permission" })` through a FIFO queue that re-checks live
+  `hasInteractiveTui` and `getAfkState` before prompting and returns parent AFK deferral notes.
+  Headless parents, background spawns, nested children, and any transport/auth error fail closed
+  (`undefined`); `ask_user` remains blocked in subagents.
 - Remote script exec blocks (`checkRemoteExecBlock` in `bash-policy.ts`): blocks `curl \| bash`,
   `eval $(curl)`, nested `$(bash -c "$(curl)")`, prefix assignments (`VAR=$(curl) cmd`), and path-prefixed exec
   (`/bin/bash -c`), while allowing a safe `VAR=$(curl ...)` capture followed by an unrelated interpreter/`eval` call

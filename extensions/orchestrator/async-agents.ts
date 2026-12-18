@@ -23,6 +23,7 @@ import { isThinkingLevel, type ThinkingLevel } from "../shared/thinking-levels.j
 import type { AgentConfig, AgentDiscoveryResult } from "./agents.js";
 import { resolveAgentModelProvider } from "./resolve-agent-model.js";
 import { buildSubagentChildSpec, type SubagentModelRegistryLike } from "./subagent-child-spec.js";
+import type { IssuedConfirmBridgeToken, SubagentConfirmBridgeServer } from "./subagent-confirm-bridge.js";
 import { appendModelUsageRecords, normalizeUsage, type ModelUsageSummary } from "./usage-recording.js";
 import {
   djb2Hash,
@@ -63,7 +64,7 @@ import {
   type TooltipContent,
 } from "../shared/tui-tooltip.js";
 import { getSetting } from "./project-settings.js";
-import { emitIfLive, isLiveExtensionCtx } from "../shared/live-ctx.js";
+import { emitIfLive, hasInteractiveTui, isLiveExtensionCtx } from "../shared/live-ctx.js";
 import { sendSystemNote } from "../shared/system-note.js";
 import {
   createCompactOneLineComponent,
@@ -135,6 +136,8 @@ export interface AsyncJob {
   restoredPid?: number;
   /** Who killed this job, if it was killed. Drives the attribution suffix in delivery headers. */
   killOrigin?: AsyncKillOrigin;
+  /** Revokes this child's interactive parent confirmation bridge token when it finishes or is killed (#1879). */
+  revokeConfirmBridge?: () => void;
 }
 
 /**
@@ -708,6 +711,8 @@ export function registerAsyncAgents(
     discoverAgents?: (cwd: string, scope: "both") => Pick<AgentDiscoveryResult, "agents">;
     /** Bounded window (ms) to coalesce rapid sibling completions into one followUp turn. Default: 1500ms; 0 disables buffering. */
     coalesceWindowMs?: number;
+    /** Parent confirmation bridge for forwarding subagent security prompts to an interactive parent UI (#1879). */
+    confirmBridge?: SubagentConfirmBridgeServer;
   } = {},
 ): {
   spawnAsyncAgent: (agentName: string, task: string, cwd: string, agents: AgentConfig[], options?: { fireAndForget?: boolean; disablePidash?: boolean; cronTaskId?: string; quietOnNoop?: boolean; name?: string; usageKind?: "subagent" | "cron" | "dream"; parentModelId?: string; parentProvider?: string; parentModel?: Model<Api>; modelRegistry?: SubagentModelRegistryLike; parentThinkingLevel?: ThinkingLevel; groupId?: string; taskId?: string; projectCwd?: string; sessionId?: string; onComplete?: (result: { text: string; isError: boolean }) => void; persistSession?: boolean; explicit?: { model?: string; provider?: string }; chain?: AsyncChainState }) => { id: string; error?: string; model?: string };
@@ -1747,6 +1752,8 @@ export function registerAsyncAgents(
       }
 
       // Update job state immediately (before group check)
+      job.revokeConfirmBridge?.();
+      job.revokeConfirmBridge = undefined;
       job.status = data.success ? "complete" : "failed";
       job.output = data.output;
       job.exitCode = data.exitCode;
@@ -1977,73 +1984,101 @@ export function registerAsyncAgents(
       (inheritsLiveModel && !withoutLiveFallback.provider
         ? (resolvedParentModel?.provider as string | undefined)
         : undefined);
-    const spec = buildSubagentChildSpec({
-      mode: "async",
-      agentName,
-      agent,
-      task,
-      cwd,
-      persistSession,
-      parentModelId: resolvedParentModelId,
-      parentProvider: resolvedParentProvider,
-      parentModel: resolvedParentModel,
-      modelRegistry: options?.modelRegistry ?? (liveCtx?.modelRegistry as SubagentModelRegistryLike | undefined),
-      parentThinkingLevel: resolvedParentThinkingLevel,
-      parentSessionId,
-      displayName: options?.name,
-      parentPidashSessionId: `${process.pid}:${process.cwd()}`,
-      disablePidash: options?.disablePidash === true,
-      explicit: options?.explicit,
-      extraEnv,
-      onWarn: (msg) => log.warn("agent conditional evaluation:", msg),
-    });
-    const effectiveModel = spec.effectiveModel;
-    const piArgs = spec.args;
+    const allowConfirmBridge =
+      Boolean(runtime.confirmBridge) &&
+      hasInteractiveTui(liveCtx) &&
+      !options?.fireAndForget &&
+      !options?.cronTaskId &&
+      usageKind !== "cron" &&
+      usageKind !== "dream" &&
+      agentName !== "pr-retro";
+    const issuedConfirmBridge: IssuedConfirmBridgeToken | undefined = allowConfirmBridge
+      ? runtime.confirmBridge!.issueToken({ agentName, mode: "async", cwd })
+      : undefined;
 
-    if (spec.resolvedPrompt) {
-      const promptPath = path.join(workerDir, "system-prompt.md");
-      fs.writeFileSync(promptPath, spec.resolvedPrompt, { mode: 0o600 });
-      piArgs.push("--append-system-prompt", promptPath);
+    let spec: ReturnType<typeof buildSubagentChildSpec>;
+    let effectiveModel: string | undefined;
+    let configPath: string;
+    let jitiCliPath: string | null | undefined;
+    let jitiProbes: string[];
+    let runnerPath: string;
+    let startedAt: number;
+    try {
+      spec = buildSubagentChildSpec({
+        mode: "async",
+        agentName,
+        agent,
+        task,
+        cwd,
+        persistSession,
+        parentModelId: resolvedParentModelId,
+        parentProvider: resolvedParentProvider,
+        parentModel: resolvedParentModel,
+        modelRegistry: options?.modelRegistry ?? (liveCtx?.modelRegistry as SubagentModelRegistryLike | undefined),
+        parentThinkingLevel: resolvedParentThinkingLevel,
+        parentSessionId,
+        displayName: options?.name,
+        parentPidashSessionId: `${process.pid}:${process.cwd()}`,
+        disablePidash: options?.disablePidash === true,
+        explicit: options?.explicit,
+        extraEnv,
+        confirmBridgeEnv: issuedConfirmBridge?.env,
+        onWarn: (msg) => log.warn("agent conditional evaluation:", msg),
+      });
+      effectiveModel = spec.effectiveModel;
+      const piArgs = spec.args;
+
+      if (spec.resolvedPrompt) {
+        const promptPath = path.join(workerDir, "system-prompt.md");
+        fs.writeFileSync(promptPath, spec.resolvedPrompt, { mode: 0o600 });
+        piArgs.push("--append-system-prompt", promptPath);
+      }
+
+      piArgs.push(`Task: ${task}`);
+
+      const inv = getPiInvocation(piArgs);
+
+      startedAt = Date.now();
+
+      // Write config for the runner
+      configPath = path.join(PROJECT_TMP_DIR, `async-cfg-${id}.json`);
+      fs.writeFileSync(configPath, JSON.stringify({
+        id,
+        name: options?.name || agentName,
+        agent: agentName,
+        mode: "async",
+        task,
+        cwd,
+        taskId: options?.taskId ?? null,
+        startedAt,
+        model: effectiveModel,
+        contextWindow: getLiveAsyncCtx()?.model?.contextWindow || 0,
+        resultPath,
+        reviewerOutputPath: agentName.startsWith("code-reviewer-")
+          ? reviewerOutputArchivePath(PROJECT_TMP_DIR, id)
+          : undefined,
+        workerDir,
+        sessionId: `${process.pid}:${process.cwd()}`,
+        piSessionId: resolvedSessionId || null,
+        piCommand: inv.command,
+        piArgs: inv.args,
+      }), { mode: 0o600 });
+
+      // Find the runner script
+      runnerPath = path.join(path.dirname(fileURLToPath(import.meta.url)), "async-runner.ts");
+
+      const resolvedJiti = resolveJitiCliPath();
+      jitiCliPath = resolvedJiti.path;
+      jitiProbes = resolvedJiti.probes;
+    } catch (err) {
+      issuedConfirmBridge?.revoke();
+      throw err;
     }
-
-    piArgs.push(`Task: ${task}`);
-
-    const inv = getPiInvocation(piArgs);
-
-    const startedAt = Date.now();
-
-    // Write config for the runner
-    const configPath = path.join(PROJECT_TMP_DIR, `async-cfg-${id}.json`);
-    fs.writeFileSync(configPath, JSON.stringify({
-      id,
-      name: options?.name || agentName,
-      agent: agentName,
-      mode: "async",
-      task,
-      cwd,
-      taskId: options?.taskId ?? null,
-      startedAt,
-      model: effectiveModel,
-      contextWindow: getLiveAsyncCtx()?.model?.contextWindow || 0,
-      resultPath,
-      reviewerOutputPath: agentName.startsWith("code-reviewer-")
-        ? reviewerOutputArchivePath(PROJECT_TMP_DIR, id)
-        : undefined,
-      workerDir,
-      sessionId: `${process.pid}:${process.cwd()}`,
-      piSessionId: resolvedSessionId || null,
-      piCommand: inv.command,
-      piArgs: inv.args,
-    }), { mode: 0o600 });
-
-    // Find the runner script
-    const runnerPath = path.join(path.dirname(fileURLToPath(import.meta.url)), "async-runner.ts");
-
-    const { path: jitiCliPath, probes: jitiProbes } = resolveJitiCliPath();
 
     // Fail fast with a self-explanatory error instead of spawning a child that
     // cannot load TypeScript (bare node dies on ".js"→".ts" specifiers).
     if (!jitiCliPath && !runtime.spawnProcess) {
+      issuedConfirmBridge?.revoke();
       log.error(`async-spawn: ${id} — no jiti-cli.mjs found. Probes:\n  ${(jitiProbes.slice(-14)).join("\n  ")}`);
       // Clean up the artifacts we already created — nothing will consume them.
       try { fs.rmSync(configPath, { force: true }); } catch {}
@@ -2082,6 +2117,7 @@ export function registerAsyncAgents(
       persistSession,
       usageKind,
       model: effectiveModel,
+      revokeConfirmBridge: issuedConfirmBridge?.revoke,
     };
     asyncState.jobs.set(id, job);
 
@@ -2090,15 +2126,24 @@ export function registerAsyncAgents(
     stderrLog.on("error", () => {}); // never let a log write failure crash the session
     log.debug(`async-spawn: ${job.id} stderr → ${stderrLogPath}`);
 
-    const proc = (runtime.spawnProcess ?? spawn)(process.execPath, spawnArgs, {
-      cwd,
-      stdio: ["ignore", "ignore", "pipe"],
-      windowsHide: true,
-      env: spawnEnv,
-    });
+    let proc: ReturnType<typeof spawn>;
+    try {
+      proc = (runtime.spawnProcess ?? spawn)(process.execPath, spawnArgs, {
+        cwd,
+        stdio: ["ignore", "ignore", "pipe"],
+        windowsHide: true,
+        env: spawnEnv,
+      });
+    } catch (err) {
+      issuedConfirmBridge?.revoke();
+      job.revokeConfirmBridge = undefined;
+      throw err;
+    }
     proc.stderr?.pipe(stderrLog);
 
     proc.once("error", (err) => {
+      issuedConfirmBridge?.revoke();
+      job.revokeConfirmBridge = undefined;
       try { stderrLog.destroy(); } catch {}
       log.info(`spawn-error: ${job.id} — ${err.message}`);
       if (job.status === "complete" || job.status === "failed") return;
@@ -2113,6 +2158,8 @@ export function registerAsyncAgents(
     });
 
     proc.once("exit", (code, signal) => {
+      issuedConfirmBridge?.revoke();
+      job.revokeConfirmBridge = undefined;
       if (job.status === "complete" || job.status === "failed") return;
       if (code !== 0) {
         // Give 2s for result file to be written by async-runner
@@ -2809,6 +2856,8 @@ export function registerAsyncAgents(
         continue;
       }
       killed.push(label);
+      job.revokeConfirmBridge?.();
+      job.revokeConfirmBridge = undefined;
       job.status = "failed";
       job.updatedAt = Date.now();
       job.durationMs = Date.now() - job.startedAt;

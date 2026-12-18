@@ -79,6 +79,8 @@ import { registerQaOverlay } from "./qa-overlay.js";
 import { assertMinPiVersionOnLoad, ensureGitSshTimeout, isRunningInContainer, terminalNotify } from "./utils.js";
 import { createLogger } from "../shared/logger.js";
 import { emitIfLive, hasInteractiveTui, isLiveExtensionCtx } from "../shared/live-ctx.js";
+import { createBridgedUi } from "../shared/ui-bridge.js";
+import { createSubagentConfirmBridgeServer } from "./subagent-confirm-bridge.js";
 import {
   TOGGLE_ALL_WIDGETS_EVENT,
   registerWidgetShortcut,
@@ -106,10 +108,21 @@ export default function (pi: ExtensionAPI) {
   // Seed missing schema defaults into ~/.pi/pi-config-settings.json once per interactive TUI startup.
   let seededGlobalDefaults = false;
   let lastModelRegistry: DecisionModelRegistryLike | null = null;
+  let liveSessionCtx: any | null = null;
+  const getLiveSessionCtx = (): any | null => {
+    if (!isLiveExtensionCtx(liveSessionCtx)) {
+      liveSessionCtx = null;
+      return null;
+    }
+    return liveSessionCtx;
+  };
   pi.on("session_start", (_event, ctx) => {
     const reason = (_event as any)?.reason ?? "unknown";
     const sid = ctx.sessionManager?.getSessionId?.();
     log.info("session_start", reason, sid ?? "?");
+    if (isLiveExtensionCtx(ctx)) {
+      liveSessionCtx = ctx;
+    }
     if (sid) setGlobalSessionId(sid);
     if ((ctx as any)?.modelRegistry) {
       lastModelRegistry = (ctx as any).modelRegistry;
@@ -122,6 +135,9 @@ export default function (pi: ExtensionAPI) {
     }
   });
   pi.on("before_agent_start", (_event, ctx) => {
+    if (isLiveExtensionCtx(ctx)) {
+      liveSessionCtx = ctx;
+    }
     if ((ctx as any)?.modelRegistry) {
       lastModelRegistry = (ctx as any).modelRegistry;
     }
@@ -478,8 +494,17 @@ export default function (pi: ExtensionAPI) {
   // Registered before `registerAdvisor` so `input` peeks human-relayed markers before advisor consumes them.
   registerAfkState(pi);
   registerAskUser(pi, sessionTerminalNotify);
-  const { spawnAsyncAgent, killAsyncAgent, getAsyncJobs } = registerAsyncAgents(pi, sessionTerminalNotify);
-  registerSubagentTool(pi, spawnAsyncAgent, killAsyncAgent);
+  const bridgedUi = createBridgedUi(pi);
+  const subagentConfirmBridge =
+    process.env.PI_SUBAGENT_CHILD !== "1"
+      ? createSubagentConfirmBridgeServer(pi, { bridgedUi, getLiveCtx: getLiveSessionCtx })
+      : undefined;
+  const { spawnAsyncAgent, killAsyncAgent, getAsyncJobs } = registerAsyncAgents(pi, sessionTerminalNotify, {
+    confirmBridge: subagentConfirmBridge,
+  });
+  registerSubagentTool(pi, spawnAsyncAgent, killAsyncAgent, {
+    confirmBridge: subagentConfirmBridge,
+  });
   registerProjectSettings(pi);
   registerTrail(pi);
   // Reversible secret obfuscation (#1413): restore tool_call placeholders BEFORE
@@ -537,6 +562,7 @@ export default function (pi: ExtensionAPI) {
   // or hold open SQLite state DB handles.
   pi.on("session_shutdown", () => {
     log.debug("session_shutdown", "clearing workload sources and closing state DBs");
+    liveSessionCtx = null;
     if (onAllWidgetsShortcut) setWidgetShortcutActive("widget_all_shortcut", false, onAllWidgetsShortcut);
     unregisterWorkload?.();
     unregisterWorkload = null;

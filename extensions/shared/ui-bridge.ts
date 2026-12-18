@@ -196,20 +196,20 @@ export interface BridgedUi {
     ctx: any,
     title: string,
     options: string[],
-    opts?: { blockedKind?: BridgedBlockedKind },
+    opts?: { blockedKind?: BridgedBlockedKind; signal?: AbortSignal },
   ): Promise<string | undefined>;
   /** Yes/no. Resolves false when cancelled or denied. */
   confirm(
     ctx: any,
     title: string,
     message?: string,
-    opts?: { blockedKind?: BridgedBlockedKind },
+    opts?: { blockedKind?: BridgedBlockedKind; signal?: AbortSignal },
   ): Promise<boolean>;
   /** Free text. Resolves undefined when cancelled. */
   input(
     ctx: any,
     title: string,
-    opts?: { blockedKind?: BridgedBlockedKind },
+    opts?: { blockedKind?: BridgedBlockedKind; signal?: AbortSignal },
   ): Promise<string | undefined>;
 }
 
@@ -233,8 +233,11 @@ export function createBridgedUi(pi: ExtensionAPI): BridgedUi {
     title: string,
     options: string[] = [],
     message?: string,
-    opts?: { blockedKind?: BridgedBlockedKind },
+    opts?: { blockedKind?: BridgedBlockedKind; signal?: AbortSignal },
   ): Promise<T | undefined> {
+    if (opts?.signal?.aborted) {
+      return undefined;
+    }
     if (!hasInteractiveTui(ctx)) {
       let hasUI = false;
       let mode: string | null = null;
@@ -271,6 +274,8 @@ export function createBridgedUi(pi: ExtensionAPI): BridgedUi {
       log.debug("bridged prompt degraded — no ui.custom", { method, blockedKind });
       let degradedTimedOutMinutes: number | null = null;
       const ac = new AbortController();
+      const onCallerAbort = () => ac.abort();
+      opts?.signal?.addEventListener("abort", onCallerAbort, { once: true });
       const degradedTimer = startAutoAfkTimer(
         cwd,
         (minutes) => {
@@ -286,11 +291,12 @@ export function createBridgedUi(pi: ExtensionAPI): BridgedUi {
               return undefined;
             })
           : undefined;
+      const useSignal = degradedTimer.active || Boolean(opts?.signal);
       const dialogOpts: Record<string, unknown> | undefined =
-        opts?.blockedKind || degradedTimer.active
+        opts?.blockedKind || useSignal
           ? {
               ...(opts?.blockedKind ? { blockedKind: opts.blockedKind } : {}),
-              ...(degradedTimer.active ? { signal: ac.signal } : {}),
+              ...(useSignal ? { signal: ac.signal } : {}),
             }
           : undefined;
       try {
@@ -303,7 +309,7 @@ export function createBridgedUi(pi: ExtensionAPI): BridgedUi {
           // The confirm wrapper compares against the "__confirmed__"/"Yes" sentinels, so a raw
           // boolean here was always rejected — every prompt without ui.custom cancelled, and an
           // approval could never succeed. Translate the answer to the sentinel the caller expects.
-          const confirmOpts = degradedTimer.active ? { blockedKind, signal: ac.signal } : { blockedKind };
+          const confirmOpts = useSignal ? { blockedKind, signal: ac.signal } : { blockedKind };
           const confirmed = await ctx.ui.confirm(title, message, confirmOpts);
           degradedResult = (confirmed ? "__confirmed__" : "__denied__") as T | undefined;
         } else {
@@ -324,6 +330,7 @@ export function createBridgedUi(pi: ExtensionAPI): BridgedUi {
         }
         return degradedResult;
       } finally {
+        opts?.signal?.removeEventListener("abort", onCallerAbort);
         degradedTimer.dispose();
         unsubInput?.();
       }
@@ -393,6 +400,12 @@ export function createBridgedUi(pi: ExtensionAPI): BridgedUi {
     const blocked = { kind: blockedKind, message: firstLine(title) || firstLine(message) || title };
     log.debug("bridged prompt opened with blocked status", { id, method, kind: blocked.kind });
 
+    const onExternalAbort = () => {
+      autoAfkTimer.dispose();
+      externalDone?.(undefined);
+    };
+    opts?.signal?.addEventListener("abort", onExternalAbort, { once: true });
+
     try {
       const result = (await ctx.ui.custom((tui: any, theme: any, _kb: any, done: (v: any) => void) => {
         let resolved = false;
@@ -410,7 +423,7 @@ export function createBridgedUi(pi: ExtensionAPI): BridgedUi {
         // Route browser answers through resolve (first-answer-wins)
         externalDone = resolve;
 
-        if (timedOutMinutes !== null) {
+        if (timedOutMinutes !== null || opts?.signal?.aborted) {
           resolve(undefined);
         }
 
@@ -741,6 +754,7 @@ export function createBridgedUi(pi: ExtensionAPI): BridgedUi {
       }
       return result;
     } finally {
+      opts?.signal?.removeEventListener("abort", onExternalAbort);
       autoAfkTimer.dispose();
       unsubscribe?.();
     }

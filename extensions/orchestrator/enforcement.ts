@@ -62,6 +62,7 @@ import { clearSubagentModelOverrideSessionGrants } from "./resolve-agent-model.j
 import { createSecretVault } from "./secret-obfuscation.js";
 import { skillsFromCommands } from "./skill-maintenance.js";
 import { getProjectStateDbPath } from "./state-db.js";
+import { createParentConfirmBridgeUi } from "./subagent-confirm-bridge.js";
 import { evaluateToolPermissions, forgetToolHostApprovals } from "./tool-permissions.js";
 import { resolveWorktreeRoot } from "./utils.js";
 
@@ -248,7 +249,16 @@ export function registerEnforcement(
     }
 
     let promptedInThisCall = false;
-    const ui: BashPolicyUi | null = hasInteractiveTui(ctx)
+    let remoteAfkNote: string | null = null;
+    const interactiveLocalUi = hasInteractiveTui(ctx);
+    const parentBridgeUi = !interactiveLocalUi
+      ? createParentConfirmBridgeUi({
+          onAfkNote: (note) => {
+            remoteAfkNote = note;
+          },
+        })
+      : null;
+    const ui: BashPolicyUi | null = interactiveLocalUi
       ? {
           select: (title, options) => {
             promptedInThisCall = true;
@@ -256,10 +266,24 @@ export function registerEnforcement(
           },
           notify: (message, level) => ctx.ui.notify(message, level),
         }
-      : null;
+      : parentBridgeUi
+        ? {
+            select: (title, options) => {
+              promptedInThisCall = true;
+              return parentBridgeUi.select(title, options);
+            },
+            notify: (message, level) => parentBridgeUi.notify(message, level),
+          }
+        : null;
 
     const withAfkDeferredNote = <T extends { block: true; reason: string } | undefined>(decision: T): T => {
       if (!decision?.block || !promptedInThisCall) return decision;
+      if (remoteAfkNote) {
+        return {
+          ...decision,
+          reason: `${decision.reason}\n\n${remoteAfkNote}`,
+        };
+      }
       const afkState = getAfkState(ctx);
       if (!afkState.afkActive) return decision;
       return {

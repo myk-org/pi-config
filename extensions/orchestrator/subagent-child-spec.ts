@@ -27,6 +27,10 @@ import { CODEMODE_TOOL_NAME } from "./codemode-activation.js";
 import { trailToolsArgs } from "./trail.js";
 import { djb2Hash } from "./utils.js";
 
+/** Env vars passed ONLY to interactive non-background direct subagent children (#1879). */
+export const CONFIRM_BRIDGE_SOCK_ENV = "__PI_CONFIRM_BRIDGE_SOCK";
+export const CONFIRM_BRIDGE_TOKEN_ENV = "__PI_CONFIRM_BRIDGE_TOKEN";
+
 const log = createLogger("subagent");
 
 /** Precomputed setting key names — avoids calling Object.keys(SETTINGS_KEYS) on every spawn. */
@@ -64,6 +68,8 @@ export interface SubagentChildSpecOptions {
   disablePidash?: boolean;
   explicit?: { model?: string; provider?: string };
   extraEnv?: Record<string, string | undefined>;
+  /** Per-spawn interactive parent confirmation bridge credentials (only supplied by interactive TUI parents, #1879). */
+  confirmBridgeEnv?: Record<string, string>;
   /** Override CLI argv inspected for `--agent-dir` propagation (defaults to `process.argv.slice(2)`). */
   argv?: readonly string[];
   onWarn?: (msg: string) => void;
@@ -299,6 +305,7 @@ export function buildSubagentChildSpec(opts: SubagentChildSpecOptions): Subagent
     disablePidash = false,
     explicit,
     extraEnv,
+    confirmBridgeEnv,
     onWarn,
   } = opts;
 
@@ -429,6 +436,19 @@ export function buildSubagentChildSpec(opts: SubagentChildSpecOptions): Subagent
     __PI_PARENT_SESSION_ID: sessionId,
     ...extraEnv,
   };
+
+  // Always scrub inherited parent confirmation bridge credentials so nested children
+  // never receive them; attach only freshly issued per-spawn credentials when provided (#1879).
+  delete env[CONFIRM_BRIDGE_SOCK_ENV];
+  delete env[CONFIRM_BRIDGE_TOKEN_ENV];
+  if (confirmBridgeEnv) {
+    if (confirmBridgeEnv[CONFIRM_BRIDGE_SOCK_ENV]) {
+      env[CONFIRM_BRIDGE_SOCK_ENV] = confirmBridgeEnv[CONFIRM_BRIDGE_SOCK_ENV];
+    }
+    if (confirmBridgeEnv[CONFIRM_BRIDGE_TOKEN_ENV]) {
+      env[CONFIRM_BRIDGE_TOKEN_ENV] = confirmBridgeEnv[CONFIRM_BRIDGE_TOKEN_ENV];
+    }
+  }
 
   log.debug("subagent_child_spec_built", {
     mode,
