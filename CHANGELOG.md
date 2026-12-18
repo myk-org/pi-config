@@ -1,5 +1,21 @@
 # Changelog
 
+## [8.10.0] - 2026-12-18
+
+- **Subagent Security Confirmation Bridge** — Bridge headless subagent security confirmation
+  prompts (`dangerous_command`, `outside_cwd_access`, `restricted_folders`, `tool_permissions`)
+  over a `0o600` local Unix domain socket under parent `.pi/run/` (with exclusive `0o700`
+  `mkdtempSync` fallback) to the interactive parent TUI, with per-spawn 32-byte constant-time
+  tokens, FIFO serialization, live AFK/TUI re-checks, child `process.env` credential stripping,
+  `AbortSignal` dismissal on disconnect/kill, and fail-closed rejection of oversized prompts
+  (#1882).
+- **Release Bump-PR Merge Flow** — Remove `--admin` from `/release` bump-PR merge instructions
+  and wait for required CI checks before merging with `--merge --delete-branch` (#1880).
+- **Test-Runner AFK Isolation & Test-Automator Rules** — Isolate `PI_AFK_FILE` automatically
+  (including whitespace-only values, with cleanup) in `scripts/run-guarded-tests.mjs`, add Rule #7
+  (*When NOT to write tests*) to `agents/test-automator.md`, and purge redundant test bloat across
+  `#1859`–`#1877` (#1881).
+
 ## [8.9.0] - 2026-12-18
 
 - **Decision Model Foundation** — Add opt-in decision model client, settings, usage tracking, and
