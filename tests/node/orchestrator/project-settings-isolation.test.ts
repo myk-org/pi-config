@@ -5,7 +5,7 @@
  */
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdirSync, readFileSync, realpathSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, realpathSync, symlinkSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { describe, it } from "node:test";
 import {
@@ -203,6 +203,43 @@ describe("test temp-tree repo-root ceiling (issue #1659)", () => {
     assert.equal(guarded.PI_AGENT_NAME, undefined);
     assert.equal(guarded.PI_SUBAGENT_CHILD, undefined);
     assert.equal(guarded.PI_SUBAGENT_NAME, undefined);
+  });
+
+  it("buildGuardedEnv assigns an isolated temporary PI_AFK_FILE when unset", () => {
+    const guarded = buildGuardedEnv({ PATH: process.env.PATH });
+    assert.equal(typeof guarded.PI_AFK_FILE, "string");
+    assert.match(path.basename(guarded.PI_AFK_FILE!), /^pi-guarded-afk-\d+-[0-9a-f]{8}\.json$/);
+  });
+
+  it("buildGuardedEnv replaces a whitespace-only PI_AFK_FILE with an isolated temporary path", () => {
+    const guarded = buildGuardedEnv({ PATH: process.env.PATH, PI_AFK_FILE: "   \t\n  " });
+    assert.equal(typeof guarded.PI_AFK_FILE, "string");
+    assert.match(path.basename(guarded.PI_AFK_FILE!), /^pi-guarded-afk-\d+-[0-9a-f]{8}\.json$/);
+  });
+
+  it("buildGuardedEnv preserves an explicit non-empty PI_AFK_FILE", () => {
+    const customPath = "/tmp/custom-pi-afk-test.json";
+    const guarded = buildGuardedEnv({ PATH: process.env.PATH, PI_AFK_FILE: customPath });
+    assert.equal(guarded.PI_AFK_FILE, customPath);
+  });
+
+  it("runGuardedTests removes an auto-assigned PI_AFK_FILE after the child finishes", () => {
+    let seenAfkPath: string | undefined;
+    const exitCode = runGuardedTests(["fake-cmd"], {
+      cwd: REPO_ROOT,
+      env: { PATH: process.env.PATH },
+      guardedPaths: [],
+      spawnSyncFn: (_cmd: string, _args: string[], opts: { env: NodeJS.ProcessEnv }) => {
+        seenAfkPath = opts.env.PI_AFK_FILE;
+        assert.ok(seenAfkPath, "expected auto-assigned PI_AFK_FILE");
+        writeFileSync(seenAfkPath, JSON.stringify({ active: true }), "utf-8");
+        assert.equal(existsSync(seenAfkPath), true);
+        return { status: 0 } as any;
+      },
+    });
+    assert.equal(exitCode, 0);
+    assert.ok(seenAfkPath);
+    assert.equal(existsSync(seenAfkPath), false);
   });
 
   it("usesNodeImportTsx detects node --import tsx flags (#1670)", () => {

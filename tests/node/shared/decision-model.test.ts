@@ -87,6 +87,12 @@ function makeFakePi(): {
   };
 }
 
+const BOOL_Q: DecisionQuestion = {
+  type: "bool",
+  instructions: "ok?",
+  criteria: { true: "y", false: "n" },
+};
+
 describe("decision-model settings schema, validation, and PiDash/terminal editability (#1857)", () => {
   let tmpRoot: string;
   let globalSettingsFile: string;
@@ -411,7 +417,7 @@ describe("decision-model Google REST adapter (#1857)", () => {
       { cwd: tmpRoot },
       {
         state: "hello",
-        questions: { q: { type: "bool", instructions: "ok?", criteria: { true: "y", false: "n" } } },
+        questions: { q: BOOL_Q },
       },
       {
         config: { enabled: true, provider: "google", modelId: "gemini-decision-2", timeoutMs: 2500 },
@@ -457,7 +463,7 @@ describe("decision-model Google REST adapter (#1857)", () => {
       { cwd: tmpRoot, pi: fakePi.pi, modelRegistry: catalogRegistry },
       {
         state: "pricing check",
-        questions: { q: { type: "bool", instructions: "ok?", criteria: { true: "y", false: "n" } } },
+        questions: { q: BOOL_Q },
       },
       {
         config: { enabled: true, provider: "google", modelId: "custom-decision-x", timeoutMs: 2500 },
@@ -486,7 +492,7 @@ describe("decision-model Google REST adapter (#1857)", () => {
       { cwd: tmpRoot, pi: fakePi.pi, modelRegistry: catalogRegistry },
       {
         state: "unknown model check",
-        questions: { q: { type: "bool", instructions: "ok?", criteria: { true: "y", false: "n" } } },
+        questions: { q: BOOL_Q },
       },
       {
         config: { enabled: true, provider: "google", modelId: "unlisted-decision-model", timeoutMs: 2500 },
@@ -515,7 +521,7 @@ describe("decision-model Google REST adapter (#1857)", () => {
       { cwd: tmpRoot, pi: fakePi.pi },
       {
         state: "proxy cost check",
-        questions: { q: { type: "bool", instructions: "ok?", criteria: { true: "y", false: "n" } } },
+        questions: { q: BOOL_Q },
       },
       {
         config: { enabled: true, provider: "google", modelId: "gemini-decision-2", timeoutMs: 2500 },
@@ -632,7 +638,7 @@ describe("decision-model Pi 1.10 modelRegistry.classify() delegation (#1857)", (
       { cwd: os.tmpdir(), modelRegistry: null },
       {
         state: { x: 1 },
-        questions: { q: { type: "bool", instructions: "ok?", criteria: { true: "y", false: "n" } } },
+        questions: { q: BOOL_Q },
       },
       {
         config: { enabled: true, provider: "typesafe", modelId: "jev-latest", timeoutMs: 2500 },
@@ -654,7 +660,7 @@ describe("decision-model Pi 1.10 modelRegistry.classify() delegation (#1857)", (
       },
       {
         state: { x: 1 },
-        questions: { q: { type: "bool", instructions: "ok?", criteria: { true: "y", false: "n" } } },
+        questions: { q: BOOL_Q },
       },
       {
         config: { enabled: true, provider: "openai", modelId: "gpt-6-luna", timeoutMs: 2500 },
@@ -893,7 +899,7 @@ describe("decision-model timeout, HTTP, auth, and malformed fallback guarantees 
       { cwd: os.tmpdir() },
       {
         state: { cmd: "ls" },
-        questions: { q: { type: "bool", instructions: "ok?", criteria: { true: "y", false: "n" } } },
+        questions: { q: BOOL_Q },
       },
       {
         config: { enabled: false, provider: "google", modelId: "gemini-decision-2" },
@@ -918,7 +924,7 @@ describe("decision-model timeout, HTTP, auth, and malformed fallback guarantees 
       { cwd: os.tmpdir() },
       {
         state: "slow test",
-        questions: { q: { type: "bool", instructions: "ok?", criteria: { true: "y", false: "n" } } },
+        questions: { q: BOOL_Q },
       },
       {
         config: { enabled: true, provider: "google", modelId: "gemini-decision-2", timeoutMs: 500 },
@@ -950,7 +956,7 @@ describe("decision-model timeout, HTTP, auth, and malformed fallback guarantees 
       },
       {
         state: { text: "hang" },
-        questions: { q: { type: "bool", instructions: "ok?", criteria: { true: "y", false: "n" } } },
+        questions: { q: BOOL_Q },
       },
       {
         config: { enabled: true, provider: "openai", modelId: "gpt-6-luna", timeoutMs: 500 },
@@ -964,81 +970,65 @@ describe("decision-model timeout, HTTP, auth, and malformed fallback guarantees 
 
   it("maps missing auth, HTTP 401/500, malformed JSON, and missing answers to typed fallback reasons", async () => {
     const stats = createDecisionModelStatsStore();
-    const noAuth = await classifyDecision(
-      { cwd: os.tmpdir() },
+    const missingAuth = path.join(os.tmpdir(), "does-not-exist-auth.json");
+    const cases: Array<{
+      label: string;
+      reason: string;
+      env?: Record<string, string>;
+      body?: () => Response;
+      check?: (res: any) => void;
+    }> = [
+      { label: "missing auth", reason: "missing_auth", env: {} },
       {
-        state: "test",
-        questions: { q: { type: "bool", instructions: "ok?", criteria: { true: "y", false: "n" } } },
-      },
-      {
-        config: { enabled: true, provider: "google", modelId: "gemini-decision-2", timeoutMs: 1000 },
-        env: {},
-        authJsonPath: path.join(os.tmpdir(), "does-not-exist-auth.json"),
-        stats,
-      },
-    );
-    assert.equal(noAuth.ok, false);
-    if (!noAuth.ok) assert.equal(noAuth.fallbackReason, "missing_auth");
-
-    const http401 = await classifyDecision(
-      { cwd: os.tmpdir() },
-      {
-        state: "test",
-        questions: { q: { type: "bool", instructions: "ok?", criteria: { true: "y", false: "n" } } },
-      },
-      {
-        config: { enabled: true, provider: "google", modelId: "gemini-decision-2", timeoutMs: 1000 },
+        label: "HTTP 401",
+        reason: "missing_auth",
         env: { GEMINI_API_KEY: "AIza" + "SyBadKey12345678901234567890" }, // pragma: allowlist secret
-        authJsonPath: path.join(os.tmpdir(), "does-not-exist-auth.json"),
-        fetchImpl: (async () =>
+        body: () =>
           new Response(
             JSON.stringify({ error: { message: "API key " + "AIza" + "SyBadKey12345678901234567890 not valid" } }),
             { status: 401 },
-          )) as typeof fetch,
-        stats,
+          ),
+        // Secret key must be redacted from returned/stored error
+        check: (res) => assert.equal(res.error?.includes("AIza" + "SyBadKey12345678901234567890"), false),
       },
-    );
-    assert.equal(http401.ok, false);
-    if (!http401.ok) {
-      assert.equal(http401.fallbackReason, "missing_auth");
-      // Secret key must be redacted from returned/stored error
-      assert.equal(http401.error?.includes("AIza" + "SyBadKey12345678901234567890"), false);
+      {
+        label: "HTTP 500",
+        reason: "http_error",
+        env: { GEMINI_API_KEY: "test-key" }, // pragma: allowlist secret
+        body: () => new Response("Internal Server Error", { status: 500 }),
+      },
+      {
+        label: "malformed answers payload",
+        reason: "invalid_response",
+        env: { GEMINI_API_KEY: "test-key" }, // pragma: allowlist secret
+        body: () =>
+          new Response(JSON.stringify({ answers: {}, usage: { total_input_tokens: 500 } }), { status: 200 }),
+      },
+    ];
+
+    for (const tc of cases) {
+      const res = await classifyDecision(
+        { cwd: os.tmpdir() },
+        { state: "test", questions: { q: BOOL_Q } },
+        {
+          config: { enabled: true, provider: "google", modelId: "gemini-decision-2", timeoutMs: 1000 },
+          env: tc.env ?? {},
+          authJsonPath: missingAuth,
+          fetchImpl: (tc.body
+            ? (async () => tc.body!()) as typeof fetch
+            : (async () => {
+                throw new Error(`must not fetch for ${tc.label}`);
+              }) as typeof fetch),
+          stats,
+        },
+      );
+      assert.equal(res.ok, false, tc.label);
+      if (!res.ok) {
+        assert.equal(res.fallbackReason, tc.reason, tc.label);
+        tc.check?.(res);
+      }
     }
 
-    const http500 = await classifyDecision(
-      { cwd: os.tmpdir() },
-      {
-        state: "test",
-        questions: { q: { type: "bool", instructions: "ok?", criteria: { true: "y", false: "n" } } },
-      },
-      {
-        config: { enabled: true, provider: "google", modelId: "gemini-decision-2", timeoutMs: 1000 },
-        env: { GEMINI_API_KEY: "test-key" }, // pragma: allowlist secret
-        authJsonPath: path.join(os.tmpdir(), "does-not-exist-auth.json"),
-        fetchImpl: (async () => new Response("Internal Server Error", { status: 500 })) as typeof fetch,
-        stats,
-      },
-    );
-    assert.equal(http500.ok, false);
-    if (!http500.ok) assert.equal(http500.fallbackReason, "http_error");
-
-    const badPayload = await classifyDecision(
-      { cwd: os.tmpdir() },
-      {
-        state: "test",
-        questions: { q: { type: "bool", instructions: "ok?", criteria: { true: "y", false: "n" } } },
-      },
-      {
-        config: { enabled: true, provider: "google", modelId: "gemini-decision-2", timeoutMs: 1000 },
-        env: { GEMINI_API_KEY: "test-key" }, // pragma: allowlist secret
-        authJsonPath: path.join(os.tmpdir(), "does-not-exist-auth.json"),
-        fetchImpl: (async () =>
-          new Response(JSON.stringify({ answers: {}, usage: { total_input_tokens: 500 } }), { status: 200 })) as typeof fetch,
-        stats,
-      },
-    );
-    assert.equal(badPayload.ok, false);
-    if (!badPayload.ok) assert.equal(badPayload.fallbackReason, "invalid_response");
     // Billed tokens still tracked even when response answers were malformed
     assert.equal(stats.snapshot().totalInputTokens, 500);
     assert.equal(stats.snapshot().fallbacks, 4);
@@ -1053,7 +1043,7 @@ describe("decision-model timeout, HTTP, auth, and malformed fallback guarantees 
       },
       {
         state: "ping",
-        questions: { q: { type: "bool", instructions: "ok?", criteria: { true: "y", false: "n" } } },
+        questions: { q: BOOL_Q },
       },
       {
         config: { enabled: true, provider: "google", modelId: "gemini-decision-2", timeoutMs: 500 },
@@ -1152,7 +1142,7 @@ describe("decision-model timeout, HTTP, auth, and malformed fallback guarantees 
       { cwd: os.tmpdir() },
       {
         state: "x",
-        questions: { q: { type: "bool", instructions: "ok?", criteria: { true: "y", false: "n" } } },
+        questions: { q: BOOL_Q },
       },
       {
         config: { enabled: false, provider: "google", modelId: "gemini-decision-2" },
@@ -1166,83 +1156,46 @@ describe("decision-model timeout, HTTP, auth, and malformed fallback guarantees 
   });
 
   it("rejects malformed rubrics, invalid provider answers on both paths, and hanging Google key lookups (Qodo fixes)", async () => {
-    // 1. Malformed rubrics (non-string choice desc, non-string score level, missing bool criteria) -> invalid_request
-    const badChoice = await classifyDecision(
-      { cwd: os.tmpdir() },
-      {
-        state: "x",
-        questions: {
-          c: { type: "choice", instructions: "pick", criteria: { a: 123 as any, b: "ok" } },
-        },
-      },
-      { config: { enabled: true, provider: "google", modelId: "gemini-decision-2", timeoutMs: 1000 } },
-    );
-    assert.equal(badChoice.ok, false);
-    if (!badChoice.ok) assert.equal(badChoice.fallbackReason, "invalid_request");
-
-    const badScore = await classifyDecision(
-      { cwd: os.tmpdir() },
-      {
-        state: "x",
-        questions: {
-          s: { type: "score", instructions: "rate", criteria: ["low", 42 as any] },
-        },
-      },
-      { config: { enabled: true, provider: "google", modelId: "gemini-decision-2", timeoutMs: 1000 } },
-    );
-    assert.equal(badScore.ok, false);
-    if (!badScore.ok) assert.equal(badScore.fallbackReason, "invalid_request");
+    // 1. Malformed rubrics (non-string choice desc, non-string score level) -> invalid_request
+    const badRubrics: Record<string, DecisionQuestion>[] = [
+      { c: { type: "choice", instructions: "pick", criteria: { a: 123 as any, b: "ok" } } },
+      { s: { type: "score", instructions: "rate", criteria: ["low", 42 as any] } },
+    ];
+    for (const questions of badRubrics) {
+      const res = await classifyDecision(
+        { cwd: os.tmpdir() },
+        { state: "x", questions },
+        { config: { enabled: true, provider: "google", modelId: "gemini-decision-2", timeoutMs: 1000 } },
+      );
+      assert.equal(res.ok, false);
+      if (!res.ok) assert.equal(res.fallbackReason, "invalid_request");
+    }
 
     // 2. Google REST unknown choice & out-of-range score -> invalid_response
-    const unknownGoogleChoice = await classifyDecision(
-      { cwd: os.tmpdir() },
-      {
-        state: "x",
-        questions: {
-          c: { type: "choice", instructions: "pick", criteria: { allow: "a", deny: "d" } },
+    const badRestAnswers: Array<[Record<string, DecisionQuestion>, Record<string, unknown>]> = [
+      [
+        { c: { type: "choice", instructions: "pick", criteria: { allow: "a", deny: "d" } } },
+        { c: { type: "choice", choice: "hallucinated", probabilities: { allow: 0.5, deny: 0.5 }, confidence: 0.9 } },
+      ],
+      [
+        { s: { type: "score", instructions: "rate", criteria: ["low", "high"] } },
+        { s: { type: "score", score: 5, confidence: 0.9 } },
+      ],
+    ];
+    for (const [questions, answers] of badRestAnswers) {
+      const res = await classifyDecision(
+        { cwd: os.tmpdir() },
+        { state: "x", questions },
+        {
+          config: { enabled: true, provider: "google", modelId: "gemini-decision-2", timeoutMs: 1000 },
+          env: { GEMINI_API_KEY: "test-key" }, // pragma: allowlist secret
+          authJsonPath: path.join(os.tmpdir(), "no-auth.json"),
+          fetchImpl: (async () => new Response(JSON.stringify({ answers }), { status: 200 })) as typeof fetch,
         },
-      },
-      {
-        config: { enabled: true, provider: "google", modelId: "gemini-decision-2", timeoutMs: 1000 },
-        env: { GEMINI_API_KEY: "test-key" }, // pragma: allowlist secret
-        authJsonPath: path.join(os.tmpdir(), "no-auth.json"),
-        fetchImpl: (async () =>
-          new Response(
-            JSON.stringify({
-              answers: {
-                c: { type: "choice", choice: "hallucinated", probabilities: { allow: 0.5, deny: 0.5 }, confidence: 0.9 },
-              },
-            }),
-            { status: 200 },
-          )) as typeof fetch,
-      },
-    );
-    assert.equal(unknownGoogleChoice.ok, false);
-    if (!unknownGoogleChoice.ok) assert.equal(unknownGoogleChoice.fallbackReason, "invalid_response");
-
-    const outOfRangeGoogleScore = await classifyDecision(
-      { cwd: os.tmpdir() },
-      {
-        state: "x",
-        questions: {
-          s: { type: "score", instructions: "rate", criteria: ["low", "high"] },
-        },
-      },
-      {
-        config: { enabled: true, provider: "google", modelId: "gemini-decision-2", timeoutMs: 1000 },
-        env: { GEMINI_API_KEY: "test-key" }, // pragma: allowlist secret
-        authJsonPath: path.join(os.tmpdir(), "no-auth.json"),
-        fetchImpl: (async () =>
-          new Response(
-            JSON.stringify({
-              answers: { s: { type: "score", score: 5, confidence: 0.9 } },
-            }),
-            { status: 200 },
-          )) as typeof fetch,
-      },
-    );
-    assert.equal(outOfRangeGoogleScore.ok, false);
-    if (!outOfRangeGoogleScore.ok) assert.equal(outOfRangeGoogleScore.fallbackReason, "invalid_response");
+      );
+      assert.equal(res.ok, false);
+      if (!res.ok) assert.equal(res.fallbackReason, "invalid_response");
+    }
 
     // 3. Native modelRegistry.classify() invalid probability / unknown choice -> invalid_response
     const fakeModel = makeFakeClassifierModel("openai", "gpt-6-luna");
@@ -1265,7 +1218,7 @@ describe("decision-model timeout, HTTP, auth, and malformed fallback guarantees 
       },
       {
         state: { text: "x" },
-        questions: { q: { type: "bool", instructions: "ok?", criteria: { true: "y", false: "n" } } },
+        questions: { q: BOOL_Q },
       },
       { config: { enabled: true, provider: "openai", modelId: "gpt-6-luna", timeoutMs: 1000 } },
     );
@@ -1282,7 +1235,7 @@ describe("decision-model timeout, HTTP, auth, and malformed fallback guarantees 
       },
       {
         state: "x",
-        questions: { q: { type: "bool", instructions: "ok?", criteria: { true: "y", false: "n" } } },
+        questions: { q: BOOL_Q },
       },
       {
         config: { enabled: true, provider: "google", modelId: "gemini-decision-2", timeoutMs: 500 },

@@ -54,6 +54,9 @@ If code was written before the test — delete it, start over from the test.
 4. **Test behavior, not cosmetics:** Assert state transitions, invariants, and contracts rather than CSS tokens, emojis, favicons, or button-label prose.
 5. **Never grep prose or source to prove runtime behavior:** Do not assert on `.md` documentation text or `.ts`/`.py` source strings as a substitute for executing the code.
 6. **Test public contracts:** Exercise exported interfaces and real boundaries rather than private helpers or standard-library guarantees.
+7. **When NOT to write tests:** Skip writing tests for markdown/prompt/docs/comment-only edits — only test executable
+   behavior, state transitions, parsers, contracts, and security boundaries. Never encode personal or external
+   workflow commands inside public repository tests.
 
 ## Output
 
