@@ -132,6 +132,13 @@ export function buildGuardedEnv(baseEnv = process.env) {
   if (process.platform !== "win32") {
     env.TMPDIR = "/tmp";
   }
+  // Isolate global AFK presence so tests never fail closed when the host session is in `/afk`.
+  if (!env.PI_AFK_FILE) {
+    env.PI_AFK_FILE = path.join(
+      env.TMPDIR || os.tmpdir(),
+      `pi-guarded-afk-${process.pid}-${crypto.randomBytes(4).toString("hex")}.json`,
+    );
+  }
   return env;
 }
 
@@ -198,7 +205,19 @@ export function runGuardedTests(argv, options = {}) {
   log.debug("guarded_tests_start", { cmd, argc: args.length, guardedCount: guardedPaths.length });
 
   const childEnv = buildGuardedEnv(env);
-  const result = spawn(cmd, args, { cwd, env: childEnv, stdio: options.stdio ?? "inherit" });
+  const autoAfkFile = !env.PI_AFK_FILE ? childEnv.PI_AFK_FILE : null;
+  let result;
+  try {
+    result = spawn(cmd, args, { cwd, env: childEnv, stdio: options.stdio ?? "inherit" });
+  } finally {
+    if (autoAfkFile) {
+      try {
+        fs.rmSync(autoAfkFile, { force: true });
+      } catch {
+        // best-effort cleanup
+      }
+    }
+  }
   const after = snapshotSettingsFiles(guardedPaths);
   const changed = diffSnapshots(before, after);
 

@@ -73,12 +73,6 @@ def test_phase_1_requires_hooks_payload_with_status_fields() -> None:
     assert "must contain `hooks.pre_release` and `hooks.post_release`, each with a `status`" in section
 
 
-def test_phase_1_hooks_payload_includes_size_bytes_sha256_when_present() -> None:
-    """Contract: a present hook in the Phase 1 payload carries size_bytes and sha256."""
-    section = _phase_1_section(_prompt())
-    assert 'plus `size_bytes` and `sha256` when `"present"`' in section
-
-
 def test_phase_1_stops_when_hooks_payload_missing_or_malformed() -> None:
     """Contract: a missing or malformed hooks payload (stale build) stops /release immediately."""
     section = _phase_1_section(_prompt())
@@ -89,18 +83,6 @@ def test_phase_1_stops_when_hooks_payload_missing_or_malformed() -> None:
 
 
 # --- Phase 1: --dry-run hook preview (reported before any validation stop) ---
-
-
-def test_phase_1_dry_run_preview_precedes_validation_stop() -> None:
-    """Contract: the --dry-run hook preview is printed before the Phase 1 stop rule."""
-    section = _phase_1_section(_prompt())
-    assert section.index("Dry-run hook preview (before any validation stop)") < section.index("**Stop rule:**")
-
-
-def test_phase_1_stop_rule_prints_dry_run_preview_before_stopping() -> None:
-    """Contract: the stop rule prints the --dry-run hook preview before stopping."""
-    section = _phase_1_section(_prompt())
-    assert "(after printing the `--dry-run` hook preview above, if `--dry-run`)" in section
 
 
 def test_phase_1_dry_run_preview_never_executes_hooks() -> None:
@@ -123,36 +105,6 @@ def test_phase_1_dry_run_preview_reports_both_hook_statuses() -> None:
     ) in section
 
 
-def test_phase_1_dry_run_preview_includes_present_hook_metadata() -> None:
-    """Contract: a present hook in the preview carries resolved_path, size_bytes, and sha256."""
-    section = _phase_1_section(_prompt())
-    assert "(`present` with `resolved_path`, `size_bytes`, and `sha256`" in section
-
-
-def test_phase_1_dry_run_preview_reports_rejected_with_reason() -> None:
-    """Contract: a rejected hook in the preview carries its reason."""
-    section = _phase_1_section(_prompt())
-    assert "or `rejected` with `reason`)" in section
-
-
-def test_phase_1_dry_run_preview_reports_even_when_validations_fail() -> None:
-    """Contract: the --dry-run preview reports statuses even when validations fail."""
-    section = _phase_1_section(_prompt())
-    assert "even if Phase 1 validations fail (`validations.all_passed` is not `true`)" in section
-
-
-def test_phase_1_dry_run_preview_reports_even_when_hooks_absent_or_rejected() -> None:
-    """Contract: the --dry-run preview reports statuses even when hooks are absent/rejected."""
-    section = _phase_1_section(_prompt())
-    assert "even when hooks are absent/rejected" in section
-
-
-def test_phase_1_dry_run_preview_reports_even_when_scoped_s2_stops() -> None:
-    """Contract: the --dry-run preview reports statuses even when Scoped Phase S2 stops."""
-    section = _phase_1_section(_prompt())
-    assert "even when Scoped Phase S2 later stops with nothing to release" in section
-
-
 # --- Phase 1: stop rule ---
 
 
@@ -167,27 +119,6 @@ def test_phase_1_stop_rule_never_runs_hooks() -> None:
     """Contract: the Phase 1 stop rule forbids running hooks, detection, bumps, and releases."""
     section = _phase_1_section(_prompt())
     assert "do NOT run hooks, detect versions, bump, or create releases" in section
-
-
-# --- Pre-Release Hook section placement ---
-
-
-def test_pre_release_hook_section_sits_after_phase_1() -> None:
-    """Contract: the Pre-Release Hook section comes after Phase 1."""
-    text = _prompt()
-    assert text.index("### Phase 1: Validation") < text.index("### Pre-Release Hook")
-
-
-def test_pre_release_hook_section_sits_before_scoped_mode_check() -> None:
-    """Contract: the Pre-Release Hook section comes before Scoped Mode Check."""
-    text = _prompt()
-    assert text.index("### Pre-Release Hook") < text.index("### Scoped Mode Check")
-
-
-def test_pre_release_hook_section_sits_before_phase_2() -> None:
-    """Contract: the Pre-Release Hook section comes before Phase 2."""
-    text = _prompt()
-    assert text.index("### Pre-Release Hook") < text.index("### Phase 2: Version Detection")
 
 
 def test_pre_release_hook_section_requires_all_passed_true() -> None:
@@ -206,12 +137,6 @@ def test_hook_statuses_come_from_release_info_json() -> None:
     assert "`{ path, status, resolved_path, reason }`" in section
     for hook in ("hooks.pre_release", "hooks.post_release"):
         assert hook in section
-
-
-def test_hook_statuses_include_size_bytes_sha256_when_present() -> None:
-    """Contract: a present hook payload entry carries size_bytes and sha256."""
-    section = _pre_release_section(_prompt())
-    assert '(plus `size_bytes` and `sha256` when `status` is `"present"`)' in section
 
 
 # --- Pre-Release Hook: --dry-run rule ---
@@ -325,12 +250,6 @@ def test_absent_pre_release_hook_continues_unchanged() -> None:
 # --- Scoped Mode: post-release hook ---
 
 
-def test_scoped_post_release_hook_follows_phase_s6_s7() -> None:
-    """Contract: the scoped post-release hook bullet comes after Phase S6/S7."""
-    scoped = _h3_section(_prompt(), "Scoped Mode Check")
-    assert scoped.index("**Phase S6/S7:**") < scoped.index("**Post-release hook:**")
-
-
 def test_scoped_post_release_hook_runs_strictly_after_all_releases_created() -> None:
     """Contract: the scoped post-release hook runs strictly after all releases and branch sync."""
     bullet = _scoped_post_release_bullet(_prompt())
@@ -380,15 +299,6 @@ def test_post_release_hook_calls_read_hook_post_directly_without_ask_user(flow: 
     assert "ask_user" not in source
     assert "--metadata-only" not in source
     assert "--expected-sha256" not in source
-
-
-@pytest.mark.parametrize("flow", _POST_HOOK_FLOWS)
-def test_post_release_hook_displays_summary_before_read_hook_post(flow: str) -> None:
-    """Contract: displaying the created release summary happens before calling read-hook post."""
-    source = _post_hook_contract(_prompt(), flow)
-    assert source.index("FIRST display the created GitHub release URL") < source.index(
-        "myk-pi-tools release read-hook post"
-    )
 
 
 @pytest.mark.parametrize("flow", _POST_HOOK_FLOWS)

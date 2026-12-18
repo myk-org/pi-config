@@ -102,6 +102,15 @@ function makeAssistantResponse(text: string): AssistantMessage {
   } as AssistantMessage;
 }
 
+const PREGATE_SETTINGS = {
+  advisor_enabled: true,
+  advisor_model: "example-provider/example-advisor-model",
+  advisor_interval_turns: 1,
+  decision_model_enabled: true,
+  decision_model_provider: "acme-decider",
+  decision_model_id: "fast-classifier-v1",
+};
+
 describe("advisor decision-model pre-gate (#1858)", () => {
   let tmpRoot: string;
   const savedEnv: Record<string, string | undefined> = {};
@@ -244,14 +253,7 @@ describe("advisor decision-model pre-gate (#1858)", () => {
 
     const harness = createHarness({
       sessionId: "pregate-clean",
-      settings: {
-        advisor_enabled: true,
-        advisor_model: "example-provider/example-advisor-model",
-        advisor_interval_turns: 1,
-        decision_model_enabled: true,
-        decision_model_provider: "acme-decider",
-        decision_model_id: "fast-classifier-v1",
-      },
+      settings: PREGATE_SETTINGS,
       completeFn: async () => {
         generativeCalls += 1;
         return makeAssistantResponse('{"status":"clean"}');
@@ -310,14 +312,7 @@ describe("advisor decision-model pre-gate (#1858)", () => {
     const seenStates: string[] = [];
     const harness = createHarness({
       sessionId: "pregate-watermark",
-      settings: {
-        advisor_enabled: true,
-        advisor_model: "example-provider/example-advisor-model",
-        advisor_interval_turns: 1,
-        decision_model_enabled: true,
-        decision_model_provider: "acme-decider",
-        decision_model_id: "fast-classifier-v1",
-      },
+      settings: PREGATE_SETTINGS,
       completeFn: async () => makeAssistantResponse('{"status":"clean"}'),
       classifyFn: async (_ctx, request) => {
         seenStates.push(String(request.state));
@@ -349,14 +344,7 @@ describe("advisor decision-model pre-gate (#1858)", () => {
 
     const harness = createHarness({
       sessionId: "pregate-escalate",
-      settings: {
-        advisor_enabled: true,
-        advisor_model: "example-provider/example-advisor-model",
-        advisor_interval_turns: 1,
-        decision_model_enabled: true,
-        decision_model_provider: "acme-decider",
-        decision_model_id: "fast-classifier-v1",
-      },
+      settings: PREGATE_SETTINGS,
       completeFn: async (_model, context) => {
         capturedTools.push(context.tools);
         return makeAssistantResponse(
@@ -483,12 +471,7 @@ describe("advisor decision-model pre-gate (#1858)", () => {
 
     const harness = createHarness({
       sessionId: "pregate-dm-off",
-      settings: {
-        advisor_enabled: true,
-        advisor_model: "example-provider/example-advisor-model",
-        advisor_interval_turns: 1,
-        decision_model_enabled: false,
-      },
+      settings: { ...PREGATE_SETTINGS, decision_model_enabled: false },
       completeFn: async () => {
         genCalls += 1;
         return makeAssistantResponse('{"status":"clean"}');
@@ -511,13 +494,7 @@ describe("advisor decision-model pre-gate (#1858)", () => {
 
     const harness = createHarness({
       sessionId: "pregate-adv-off",
-      settings: {
-        advisor_enabled: false,
-        advisor_interval_turns: 1,
-        decision_model_enabled: true,
-        decision_model_provider: "acme-decider",
-        decision_model_id: "fast-classifier-v1",
-      },
+      settings: { ...PREGATE_SETTINGS, advisor_enabled: false },
       completeFn: async () => {
         genCalls += 1;
         return makeAssistantResponse('{"status":"clean"}');
@@ -553,14 +530,7 @@ describe("advisor decision-model pre-gate (#1858)", () => {
 
     const harness = createHarness({
       sessionId: "pregate-e2e-google",
-      settings: {
-        advisor_enabled: true,
-        advisor_model: "example-provider/example-advisor-model",
-        advisor_interval_turns: 1,
-        decision_model_enabled: true,
-        decision_model_provider: "google",
-        decision_model_id: "custom-decision-model",
-      },
+      settings: { ...PREGATE_SETTINGS, decision_model_provider: "google", decision_model_id: "custom-decision-model" },
       completeFn: async () => {
         genCalls += 1;
         return makeAssistantResponse('{"status":"clean"}');

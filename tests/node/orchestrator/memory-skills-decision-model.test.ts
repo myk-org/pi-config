@@ -164,6 +164,59 @@ function seedMemory(
   saveScores(cwd, scores);
 }
 
+/** Run fn with headless-child env vars stripped so extension registration takes the interactive path. */
+async function withoutHeadlessEnv<T>(fn: () => Promise<T> | T): Promise<T> {
+  const prevSub = process.env.PI_SUBAGENT_CHILD;
+  const prevPeer = process.env.PI_COMS_SUPERVISED_PEER;
+  delete process.env.PI_SUBAGENT_CHILD;
+  delete process.env.PI_COMS_SUPERVISED_PEER;
+  try {
+    return await fn();
+  } finally {
+    if (prevSub === undefined) delete process.env.PI_SUBAGENT_CHILD;
+    else process.env.PI_SUBAGENT_CHILD = prevSub;
+    if (prevPeer === undefined) delete process.env.PI_COMS_SUPERVISED_PEER;
+    else process.env.PI_COMS_SUPERVISED_PEER = prevPeer;
+  }
+}
+
+function registerDreamHarness(decisionOpts: ReturnType<ReturnType<typeof makeMockClassifier>["decisionOpts"]>): {
+  tool: any;
+  spawns: () => number;
+} {
+  let tool: any = null;
+  let spawnCount = 0;
+  registerDreaming(
+    {
+      events: new EventEmitter(),
+      on: () => {},
+      registerTool: (t: any) => {
+        if (t.name === "memory_dream") tool = t;
+      },
+    } as unknown as ExtensionAPI,
+    () => {
+      spawnCount += 1;
+      return { id: `dream-${spawnCount}` };
+    },
+    { decisionOpts },
+  );
+  return { tool, spawns: () => spawnCount };
+}
+
+const procedureActionMock = (choice: string) =>
+  makeMockClassifier(() => ({
+    stopReason: "stop",
+    answers: {
+      procedure_action: {
+        type: "choice",
+        choice,
+        probabilities: { create_new_skill: 0.05, update_existing_skill: 0.05, discard_noise: 0.05, [choice]: 0.9 },
+        confidence: 0.9,
+      },
+      prompt_injection: { type: "bool", probability: 0.01 },
+    },
+  }));
+
 // ── 1. Semantic Contradiction Verifier ───────────────────────────────────
 
 describe("1. Semantic Contradiction Verifier (#1855)", () => {
@@ -486,43 +539,20 @@ describe("2. Standing-Rule & Write-Injection Gate (#1855)", () => {
 
 describe("3. Dreaming Session Quality Pre-Gate (#1855)", () => {
   it("skips spawning worker, advances watermark, logs telemetry & returns attribution when worth_dreaming=false", async () => {
-    const cwd = tempRepo("dm-dream-skip-");
-    const prevSub = process.env.PI_SUBAGENT_CHILD;
-    const prevPeer = process.env.PI_COMS_SUPERVISED_PEER;
-    delete process.env.PI_SUBAGENT_CHILD;
-    delete process.env.PI_COMS_SUPERVISED_PEER;
+    await withoutHeadlessEnv(async () => {
+      const cwd = tempRepo("dm-dream-skip-");
+      const mock = makeMockClassifier(() => ({
+        stopReason: "stop",
+        answers: { worth_dreaming: { type: "bool", probability: 0.08 } },
+      }));
 
-    const mock = makeMockClassifier(() => ({
-      stopReason: "stop",
-      answers: { worth_dreaming: { type: "bool", probability: 0.08 } },
-    }));
-
-    let registeredTool: any = null;
-    let spawnCount = 0;
-    const fakePi = {
-      events: new EventEmitter(),
-      on: () => {},
-      registerTool: (tool: any) => {
-        if (tool.name === "memory_dream") registeredTool = tool;
-      },
-    } as unknown as ExtensionAPI;
-
-    try {
-      registerDreaming(
-        fakePi,
-        () => {
-          spawnCount += 1;
-          return { id: "should-not-spawn" };
-        },
-        { decisionOpts: mock.decisionOpts() },
-      );
-
-      const res = await registeredTool.execute("call-1", { action: "run" }, undefined, undefined, {
+      const dream = registerDreamHarness(mock.decisionOpts());
+      const res = await dream.tool.execute("call-1", { action: "run" }, undefined, undefined, {
         cwd,
         modelRegistry: mock.decisionCtx(cwd).modelRegistry,
       });
 
-      assert.equal(spawnCount, 0, "worker must NOT spawn for trivial session");
+      assert.equal(dream.spawns(), 0, "worker must NOT spawn for trivial session");
       assert.equal(res.details.skipped, true);
       assert.ok(
         res.content[0].text.includes(`[decision-model: ${MOCK_LABEL} · skipped: trivial session]`),
@@ -532,49 +562,24 @@ describe("3. Dreaming Session Quality Pre-Gate (#1855)", () => {
       assert.equal(fs.existsSync(wmPath), true, ".dream-watermark must be advanced cleanly");
       assert.ok(Number.isFinite(Date.parse(fs.readFileSync(wmPath, "utf-8").trim())));
       assert.equal(mock.stats.snapshot().memoryTelemetry?.skippedTrivialDreams, 1);
-    } finally {
-      if (prevSub === undefined) delete process.env.PI_SUBAGENT_CHILD;
-      else process.env.PI_SUBAGENT_CHILD = prevSub;
-      if (prevPeer === undefined) delete process.env.PI_COMS_SUPERVISED_PEER;
-      else process.env.PI_COMS_SUPERVISED_PEER = prevPeer;
-    }
+    });
   });
 
   it("spawns worker with approval attribution when worth_dreaming=true, and spawns normally on error/timeout", async () => {
-    const cwd = tempRepo("dm-dream-allow-fallback-");
-    const prevSub = process.env.PI_SUBAGENT_CHILD;
-    const prevPeer = process.env.PI_COMS_SUPERVISED_PEER;
-    delete process.env.PI_SUBAGENT_CHILD;
-    delete process.env.PI_COMS_SUPERVISED_PEER;
+    await withoutHeadlessEnv(async () => {
+      const cwd = tempRepo("dm-dream-allow-fallback-");
 
-    try {
       // worth_dreaming = true
       const allowMock = makeMockClassifier(() => ({
         stopReason: "stop",
         answers: { worth_dreaming: { type: "bool", probability: 0.91 } },
       }));
-      let toolA: any = null;
-      let spawnA = 0;
-      registerDreaming(
-        {
-          events: new EventEmitter(),
-          on: () => {},
-          registerTool: (t: any) => {
-            if (t.name === "memory_dream") toolA = t;
-          },
-        } as unknown as ExtensionAPI,
-        () => {
-          spawnA += 1;
-          return { id: "dream-approved-1" };
-        },
-        { decisionOpts: allowMock.decisionOpts() },
-      );
-
-      const resA = await toolA.execute("c1", { action: "run" }, undefined, undefined, {
+      const dreamA = registerDreamHarness(allowMock.decisionOpts());
+      const resA = await dreamA.tool.execute("c1", { action: "run" }, undefined, undefined, {
         cwd,
         modelRegistry: allowMock.decisionCtx(cwd).modelRegistry,
       });
-      assert.equal(spawnA, 1);
+      assert.equal(dreamA.spawns(), 1);
       assert.ok(resA.content[0].text.includes(`[decision-model: ${MOCK_LABEL} · approved: worth_dreaming]`));
 
       // error/timeout fallback -> proceeds with normal spawn
@@ -623,34 +628,14 @@ describe("3. Dreaming Session Quality Pre-Gate (#1855)", () => {
       const roCwd = tempRepo("dm-dream-wm-fail-");
       const wmDirAsFile = path.join(roCwd, ".pi", "memory", ".dream-watermark");
       fs.mkdirSync(wmDirAsFile, { recursive: true }); // directory at file path causes EISDIR on writeFileSync
-      let roTool: any = null;
-      let roSpawns = 0;
-      registerDreaming(
-        {
-          events: new EventEmitter(),
-          on: () => {},
-          registerTool: (t: any) => {
-            if (t.name === "memory_dream") roTool = t;
-          },
-        } as unknown as ExtensionAPI,
-        () => {
-          roSpawns += 1;
-          return { id: `dream-fallback-${roSpawns}` };
-        },
-        { decisionOpts: wouldSkipMock.decisionOpts() },
-      );
-      const roRes = await roTool.execute("c-ro", { action: "run" }, undefined, undefined, {
+      const dreamRo = registerDreamHarness(wouldSkipMock.decisionOpts());
+      const roRes = await dreamRo.tool.execute("c-ro", { action: "run" }, undefined, undefined, {
         cwd: roCwd,
         modelRegistry: wouldSkipMock.decisionCtx(roCwd).modelRegistry,
       });
-      assert.equal(roSpawns, 1, "watermark write error must fall back to normal spawn");
+      assert.equal(dreamRo.spawns(), 1, "watermark write error must fall back to normal spawn");
       assert.equal(roRes.details.ok, true);
-    } finally {
-      if (prevSub === undefined) delete process.env.PI_SUBAGENT_CHILD;
-      else process.env.PI_SUBAGENT_CHILD = prevSub;
-      if (prevPeer === undefined) delete process.env.PI_COMS_SUPERVISED_PEER;
-      else process.env.PI_COMS_SUPERVISED_PEER = prevPeer;
-    }
+    });
   });
 });
 
@@ -674,18 +659,7 @@ describe("4. Auto Skill Creator & Procedure-Candidate Filter (#1855)", () => {
     assert.ok(proposal);
 
     // (a) discard_noise -> not queued, counter incremented, attribution present
-    const noiseMock = makeMockClassifier(() => ({
-      stopReason: "stop",
-      answers: {
-        procedure_action: {
-          type: "choice",
-          choice: "discard_noise",
-          probabilities: { create_new_skill: 0.05, update_existing_skill: 0.05, discard_noise: 0.9 },
-          confidence: 0.9,
-        },
-        prompt_injection: { type: "bool", probability: 0.01 },
-      },
-    }));
+    const noiseMock = procedureActionMock("discard_noise");
 
     const noiseOut = await classifyAndQueueProcedureCandidate(cwd, proposal, {
       decisionCtx: noiseMock.decisionCtx(cwd),
@@ -705,18 +679,7 @@ describe("4. Auto Skill Creator & Procedure-Candidate Filter (#1855)", () => {
       title: "Update deploy-canary smoke probe timeout",
       steps: ["Run deploy-canary", "Bump health-check wait", "Verify rollback"],
     })!;
-    const updateMock = makeMockClassifier(() => ({
-      stopReason: "stop",
-      answers: {
-        procedure_action: {
-          type: "choice",
-          choice: "update_existing_skill",
-          probabilities: { create_new_skill: 0.1, update_existing_skill: 0.85, discard_noise: 0.05 },
-          confidence: 0.85,
-        },
-        prompt_injection: { type: "bool", probability: 0.01 },
-      },
-    }));
+    const updateMock = procedureActionMock("update_existing_skill");
     const updateOut = await classifyAndQueueProcedureCandidate(cwd, updateProposal, {
       decisionCtx: updateMock.decisionCtx(cwd),
       decisionOpts: updateMock.decisionOpts(),
@@ -731,18 +694,7 @@ describe("4. Auto Skill Creator & Procedure-Candidate Filter (#1855)", () => {
       title: "Provision isolated GPU benchmark harness",
       steps: ["Pin CUDA driver", "Warm cache", "Capture p99 latency profile"],
     })!;
-    const createMock = makeMockClassifier(() => ({
-      stopReason: "stop",
-      answers: {
-        procedure_action: {
-          type: "choice",
-          choice: "create_new_skill",
-          probabilities: { create_new_skill: 0.92, update_existing_skill: 0.04, discard_noise: 0.04 },
-          confidence: 0.92,
-        },
-        prompt_injection: { type: "bool", probability: 0.01 },
-      },
-    }));
+    const createMock = procedureActionMock("create_new_skill");
     const createOut = await classifyAndQueueProcedureCandidate(cwd, novelProposal, {
       decisionCtx: createMock.decisionCtx(cwd),
       decisionOpts: createMock.decisionOpts(),
@@ -760,10 +712,8 @@ describe("4. Auto Skill Creator & Procedure-Candidate Filter (#1855)", () => {
   });
 
   it("blocks prompt injection before auto-writing a skill via tool_call", async () => {
-    const cwd = tempRepo("dm-skill-write-block-");
-    const prevSub = process.env.PI_SUBAGENT_CHILD;
-    delete process.env.PI_SUBAGENT_CHILD;
-    try {
+    await withoutHeadlessEnv(async () => {
+      const cwd = tempRepo("dm-skill-write-block-");
       const blockMock = makeMockClassifier(() => ({
         stopReason: "stop",
         answers: { prompt_injection: { type: "bool", probability: 0.94 } },
@@ -793,10 +743,7 @@ describe("4. Auto Skill Creator & Procedure-Candidate Filter (#1855)", () => {
       assert.equal(blockedRes?.block, true);
       assert.ok(blockedRes?.reason?.includes(`[decision-model: ${MOCK_LABEL} · blocked: prompt_injection]`));
       assert.equal(blockMock.stats.snapshot().memoryTelemetry?.blockedInjectionWrites, 1);
-    } finally {
-      if (prevSub === undefined) delete process.env.PI_SUBAGENT_CHILD;
-      else process.env.PI_SUBAGENT_CHILD = prevSub;
-    }
+    });
   });
 
   it("allows safe skill text with decision-model attribution", async () => {

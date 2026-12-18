@@ -50,6 +50,19 @@ process.stdout.write(
 process.exit(0);
 `;
 
+const TEST_RUNNER_OVERRIDDEN = {
+  agent_overrides: {
+    "test-runner": { provider: "anthropic", model: "claude-haiku-4-5" },
+  },
+};
+
+function makeDirWithSettings(prefix: string, settings: Record<string, unknown>): string {
+  const dir = makeTempDir(prefix);
+  mkdirSync(join(dir, ".pi"), { recursive: true });
+  writeFileSync(join(dir, ".pi", "pi-config-settings.json"), JSON.stringify(settings), "utf-8");
+  return dir;
+}
+
 function createHarness(opts: {
   settings?: Record<string, unknown>;
   hasUI?: boolean;
@@ -83,6 +96,10 @@ function createHarness(opts: {
   writeFileSync(childScript, ARGV_ECHO_CHILD_SCRIPT, "utf-8");
   const prevArgv1 = process.argv[1];
   process.argv[1] = childScript;
+
+  // Isolate from the developer's real ~/.pi/afk.json so global AFK presence cannot leak into tests
+  const ambientAfkFile = process.env.PI_AFK_FILE;
+  process.env.PI_AFK_FILE = join(cwd, "afk-absent.json");
 
   const spawns: SpawnRecord[] = [];
   const selectCalls: SelectCall[] = [];
@@ -174,6 +191,8 @@ function createHarness(opts: {
         ctx,
       ),
     restore() {
+      if (ambientAfkFile === undefined) delete process.env.PI_AFK_FILE;
+      else process.env.PI_AFK_FILE = ambientAfkFile;
       process.argv[1] = prevArgv1;
       setGlobalSettingsPath(null);
       clearSettingsCache();
@@ -204,11 +223,7 @@ describe("subagent model-override gate (#1875)", () => {
     const h = createHarness({
       hasUI: false,
       mode: "rpc",
-      settings: {
-        agent_overrides: {
-          "test-runner": { provider: "anthropic", model: "claude-haiku-4-5" },
-        },
-      },
+      settings: TEST_RUNNER_OVERRIDDEN,
     });
     publishTaskStore(() => ({ get: () => undefined }), h.sessionId ?? undefined);
     try {
@@ -251,11 +266,7 @@ describe("subagent model-override gate (#1875)", () => {
     const h = createHarness({
       hasUI: false,
       mode: "rpc",
-      settings: {
-        agent_overrides: {
-          "test-runner": { provider: "anthropic", model: "claude-haiku-4-5" },
-        },
-      },
+      settings: TEST_RUNNER_OVERRIDDEN,
     });
     publishTaskStore(() => ({ get: () => undefined }), h.sessionId ?? undefined);
     try {
@@ -271,69 +282,39 @@ describe("subagent model-override gate (#1875)", () => {
   });
 
   it("detects model-only mismatch when provider is inherited from agent_overrides", () => {
-    const tmp = makeTempDir("subagent-conflict-model-");
-    const globalTmp = makeTempDir("subagent-conflict-model-global-");
-    mkdirSync(join(tmp, ".pi"), { recursive: true });
-    writeFileSync(
-      join(tmp, ".pi", "pi-config-settings.json"),
-      JSON.stringify({
-        agent_overrides: { "test-runner": { provider: "anthropic", model: "claude-haiku-4-5" } },
-      }),
-      "utf-8",
-    );
-    writeFileSync(join(globalTmp, "pi-config-settings.json"), "{}", "utf-8");
-    setGlobalSettingsPath(join(globalTmp, "pi-config-settings.json"));
-    clearSettingsCache();
+    const h = createHarness({ settings: TEST_RUNNER_OVERRIDDEN });
     try {
       const conflict = detectSubagentModelOverrideConflict(
         "test-runner",
         {},
         "claude-sonnet-4-5",
         "anthropic",
-        tmp,
+        h.cwd,
         { model: "claude-opus-4-6" },
       );
       assert.ok(conflict);
       assert.equal(conflict.configuredLabel, "anthropic/claude-haiku-4-5");
       assert.equal(conflict.requestedLabel, "anthropic/claude-opus-4-6");
     } finally {
-      setGlobalSettingsPath(null);
-      clearSettingsCache();
-      rmSync(tmp, { recursive: true, force: true });
-      rmSync(globalTmp, { recursive: true, force: true });
+      h.restore();
     }
   });
 
   it("detects provider-only mismatch when explicit provider differs from agent_overrides", () => {
-    const tmp = makeTempDir("subagent-conflict-provider-");
-    const globalTmp = makeTempDir("subagent-conflict-provider-global-");
-    mkdirSync(join(tmp, ".pi"), { recursive: true });
-    writeFileSync(
-      join(tmp, ".pi", "pi-config-settings.json"),
-      JSON.stringify({
-        agent_overrides: { "test-runner": { provider: "anthropic", model: "claude-haiku-4-5" } },
-      }),
-      "utf-8",
-    );
-    writeFileSync(join(globalTmp, "pi-config-settings.json"), "{}", "utf-8");
-    setGlobalSettingsPath(join(globalTmp, "pi-config-settings.json"));
-    clearSettingsCache();
+    const h = createHarness({ settings: TEST_RUNNER_OVERRIDDEN });
     try {
       const conflict = detectSubagentModelOverrideConflict(
         "test-runner",
         {},
         "claude-sonnet-4-5",
         "anthropic",
-        tmp,
+        h.cwd,
         { provider: "google", model: "claude-haiku-4-5" },
       );
       assert.ok(conflict);
       assert.equal(conflict.requestedLabel, "google/claude-haiku-4-5");
     } finally {
-      setGlobalSettingsPath(null);
-      clearSettingsCache();
-      rmSync(tmp, { recursive: true, force: true });
-      rmSync(globalTmp, { recursive: true, force: true });
+      h.restore();
     }
   });
 
@@ -341,11 +322,7 @@ describe("subagent model-override gate (#1875)", () => {
     const h = createHarness({
       hasUI: true,
       mode: "tui",
-      settings: {
-        agent_overrides: {
-          "test-runner": { provider: "anthropic", model: "claude-haiku-4-5" },
-        },
-      },
+      settings: TEST_RUNNER_OVERRIDDEN,
       selectAnswers: ["Allow once", "Allow once"],
     });
     try {
@@ -464,11 +441,7 @@ describe("subagent model-override gate (#1875)", () => {
       hasUI: true,
       mode: "tui",
       registerEnforcementCmds: true,
-      settings: {
-        agent_overrides: {
-          "test-runner": { provider: "anthropic", model: "claude-haiku-4-5" },
-        },
-      },
+      settings: TEST_RUNNER_OVERRIDDEN,
       selectAnswers: ["Allow for this session"],
     });
     try {
@@ -514,11 +487,7 @@ describe("subagent model-override gate (#1875)", () => {
     const h = createHarness({
       hasUI: true,
       mode: "tui",
-      settings: {
-        agent_overrides: {
-          "test-runner": { provider: "anthropic", model: "claude-haiku-4-5" },
-        },
-      },
+      settings: TEST_RUNNER_OVERRIDDEN,
       selectAnswers: ["Allow for this session"],
     });
     try {
@@ -555,11 +524,7 @@ describe("subagent model-override gate (#1875)", () => {
     const h = createHarness({
       hasUI: true,
       mode: "tui",
-      settings: {
-        agent_overrides: {
-          "test-runner": { provider: "anthropic", model: "claude-haiku-4-5" },
-        },
-      },
+      settings: TEST_RUNNER_OVERRIDDEN,
       selectAnswers: ["Allow for this session", "Allow once"],
     });
     try {
@@ -592,11 +557,7 @@ describe("subagent model-override gate (#1875)", () => {
     const h = createHarness({
       hasUI: true,
       mode: "tui",
-      settings: {
-        agent_overrides: {
-          "test-runner": { provider: "anthropic", model: "claude-haiku-4-5" },
-        },
-      },
+      settings: TEST_RUNNER_OVERRIDDEN,
       selectAnswers: ["Allow for this session", "Allow once"],
     });
     try {
@@ -630,11 +591,7 @@ describe("subagent model-override gate (#1875)", () => {
       hasUI: true,
       mode: "tui",
       sessionId: null,
-      settings: {
-        agent_overrides: {
-          "test-runner": { provider: "anthropic", model: "claude-haiku-4-5" },
-        },
-      },
+      settings: TEST_RUNNER_OVERRIDDEN,
       selectAnswers: ["Allow once"],
     });
     try {
@@ -695,11 +652,7 @@ describe("subagent model-override gate (#1875)", () => {
     const h = createHarness({
       hasUI: true,
       mode: "tui",
-      settings: {
-        agent_overrides: {
-          "test-runner": { provider: "anthropic", model: "claude-haiku-4-5" },
-        },
-      },
+      settings: TEST_RUNNER_OVERRIDDEN,
       selectAnswers: ["Use configured override instead"],
     });
     try {
@@ -723,11 +676,7 @@ describe("subagent model-override gate (#1875)", () => {
     const h = createHarness({
       hasUI: true,
       mode: "tui",
-      settings: {
-        agent_overrides: {
-          "test-runner": { provider: "anthropic", model: "claude-haiku-4-5" },
-        },
-      },
+      settings: TEST_RUNNER_OVERRIDDEN,
       selectAnswers: ["Use configured override instead"],
     });
     try {
@@ -752,11 +701,7 @@ describe("subagent model-override gate (#1875)", () => {
     const h = createHarness({
       hasUI: true,
       mode: "tui",
-      settings: {
-        agent_overrides: {
-          "test-runner": { provider: "anthropic", model: "claude-haiku-4-5" },
-        },
-      },
+      settings: TEST_RUNNER_OVERRIDDEN,
       selectAnswers: ["Deny"],
     });
     try {
@@ -781,11 +726,7 @@ describe("subagent model-override gate (#1875)", () => {
     const h = createHarness({
       hasUI: true,
       mode: "tui",
-      settings: {
-        agent_overrides: {
-          "test-runner": { provider: "anthropic", model: "claude-haiku-4-5" },
-        },
-      },
+      settings: TEST_RUNNER_OVERRIDDEN,
       selectAnswers: [undefined],
     });
     try {
@@ -810,11 +751,7 @@ describe("subagent model-override gate (#1875)", () => {
     const h = createHarness({
       hasUI: true,
       mode: "tui",
-      settings: {
-        agent_overrides: {
-          "test-runner": { provider: "anthropic", model: "claude-haiku-4-5" },
-        },
-      },
+      settings: TEST_RUNNER_OVERRIDDEN,
       selectImpl: async () => {
         ac.abort();
         return "Allow for this session";
@@ -841,17 +778,10 @@ describe("subagent model-override gate (#1875)", () => {
   });
 
   it("defers cleanly via buildAfkDeferredApprovalNote when AFK mode is active", async () => {
-    const afkTmp = makeTempDir("subagent-afk-");
-    const prevAfkFile = process.env.PI_AFK_FILE;
-    process.env.PI_AFK_FILE = join(afkTmp, "afk.json");
     const h = createHarness({
       hasUI: true,
       mode: "tui",
-      settings: {
-        agent_overrides: {
-          "test-runner": { provider: "anthropic", model: "claude-haiku-4-5" },
-        },
-      },
+      settings: TEST_RUNNER_OVERRIDDEN,
       selectAnswers: ["Allow once"],
     });
     try {
@@ -870,10 +800,7 @@ describe("subagent model-override gate (#1875)", () => {
       assert.equal(h.selectCalls.length, 0);
       assert.equal(h.spawns.length, 0);
     } finally {
-      if (prevAfkFile === undefined) delete process.env.PI_AFK_FILE;
-      else process.env.PI_AFK_FILE = prevAfkFile;
       h.restore();
-      rmSync(afkTmp, { recursive: true, force: true });
     }
   });
 
@@ -881,11 +808,7 @@ describe("subagent model-override gate (#1875)", () => {
     const h = createHarness({
       hasUI: false,
       mode: "rpc",
-      settings: {
-        agent_overrides: {
-          "test-runner": { provider: "anthropic", model: "claude-haiku-4-5" },
-        },
-      },
+      settings: TEST_RUNNER_OVERRIDDEN,
     });
     try {
       const res = await h.run({
@@ -913,11 +836,7 @@ describe("subagent model-override gate (#1875)", () => {
     const h = createHarness({
       hasUI: true,
       mode: "tui",
-      settings: {
-        agent_overrides: {
-          "test-runner": { provider: "anthropic", model: "claude-haiku-4-5" },
-        },
-      },
+      settings: TEST_RUNNER_OVERRIDDEN,
       selectAnswers: ["Allow once"],
     });
     try {
@@ -971,11 +890,7 @@ describe("subagent model-override gate (#1875)", () => {
     const h = createHarness({
       hasUI: false,
       mode: "print",
-      settings: {
-        agent_overrides: {
-          "test-runner": { provider: "anthropic", model: "claude-haiku-4-5" },
-        },
-      },
+      settings: TEST_RUNNER_OVERRIDDEN,
     });
     try {
       const res = await h.run({
@@ -998,11 +913,7 @@ describe("subagent model-override gate (#1875)", () => {
     const h = createHarness({
       hasUI: true,
       mode: "tui",
-      settings: {
-        agent_overrides: {
-          "test-runner": { provider: "anthropic", model: "claude-haiku-4-5" },
-        },
-      },
+      settings: TEST_RUNNER_OVERRIDDEN,
       selectAnswers: ["Use configured override instead"],
     });
     try {
@@ -1029,11 +940,7 @@ describe("subagent model-override gate (#1875)", () => {
     const h = createHarness({
       hasUI: true,
       mode: "tui",
-      settings: {
-        agent_overrides: {
-          "test-runner": { provider: "anthropic", model: "claude-haiku-4-5" },
-        },
-      },
+      settings: TEST_RUNNER_OVERRIDDEN,
       selectAnswers: ["Use configured override instead"],
     });
     try {
@@ -1059,11 +966,7 @@ describe("subagent model-override gate (#1875)", () => {
     const h = createHarness({
       hasUI: true,
       mode: "tui",
-      settings: {
-        agent_overrides: {
-          "test-runner": { provider: "anthropic", model: "claude-haiku-4-5" },
-        },
-      },
+      settings: TEST_RUNNER_OVERRIDDEN,
       selectAnswers: ["Deny"],
     });
     try {
@@ -1082,15 +985,7 @@ describe("subagent model-override gate (#1875)", () => {
   });
 
   it("strips only the conflicting per-step cwd override in async chain[] on Use configured override instead", async () => {
-    const step2Cwd = makeTempDir("subagent-chain-async-step2-");
-    mkdirSync(join(step2Cwd, ".pi"), { recursive: true });
-    writeFileSync(
-      join(step2Cwd, ".pi", "pi-config-settings.json"),
-      JSON.stringify({
-        agent_overrides: { "test-runner": { provider: "anthropic", model: "claude-haiku-4-5" } },
-      }),
-      "utf-8",
-    );
+    const step2Cwd = makeDirWithSettings("subagent-chain-async-step2-", TEST_RUNNER_OVERRIDDEN);
     const h = createHarness({
       hasUI: true,
       mode: "tui",
@@ -1121,15 +1016,7 @@ describe("subagent model-override gate (#1875)", () => {
   });
 
   it("strips only the conflicting per-step cwd override in sync chain[] on Use configured override instead", async () => {
-    const step2Cwd = makeTempDir("subagent-chain-sync-step2-");
-    mkdirSync(join(step2Cwd, ".pi"), { recursive: true });
-    writeFileSync(
-      join(step2Cwd, ".pi", "pi-config-settings.json"),
-      JSON.stringify({
-        agent_overrides: { "test-runner": { provider: "anthropic", model: "claude-haiku-4-5" } },
-      }),
-      "utf-8",
-    );
+    const step2Cwd = makeDirWithSettings("subagent-chain-sync-step2-", TEST_RUNNER_OVERRIDDEN);
     const h = createHarness({
       hasUI: true,
       mode: "tui",
@@ -1157,15 +1044,7 @@ describe("subagent model-override gate (#1875)", () => {
   });
 
   it("aborts chain[] before step 1 spawns on Deny", async () => {
-    const step2Cwd = makeTempDir("subagent-chain-deny-step2-");
-    mkdirSync(join(step2Cwd, ".pi"), { recursive: true });
-    writeFileSync(
-      join(step2Cwd, ".pi", "pi-config-settings.json"),
-      JSON.stringify({
-        agent_overrides: { "test-runner": { provider: "anthropic", model: "claude-haiku-4-5" } },
-      }),
-      "utf-8",
-    );
+    const step2Cwd = makeDirWithSettings("subagent-chain-deny-step2-", TEST_RUNNER_OVERRIDDEN);
     const h = createHarness({
       hasUI: true,
       mode: "tui",

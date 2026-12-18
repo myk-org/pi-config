@@ -62,6 +62,7 @@ import {
   formatDecisionModelAttribution,
   resolveCatalogClassifierPricing,
   type DecisionCallOptions,
+  type DecisionFallbackReason,
   type DecisionRequest,
   type DecisionResult,
 } from "../../../extensions/shared/decision-model.js";
@@ -102,6 +103,59 @@ const DECISION_CONFIG_ENABLED = {
   modelId: TEST_MODEL,
   timeoutMs: 2500,
 };
+
+// Shared classifyFn factories — every call site only states what differs from the safe default (0.01).
+function bashClassifyFn(
+  answers: {
+    outside_cwd?: number;
+    dangerous_command?: number;
+    settings_or_restricted?: number;
+    blocked_agent_routing?: number;
+  },
+  latencyMs = 8,
+): any {
+  return (async (): Promise<DecisionResult> => ({
+    ok: true,
+    provider: TEST_PROVIDER,
+    model: TEST_MODEL,
+    answers: {
+      outside_cwd: { type: "bool", probability: answers.outside_cwd ?? 0.01 },
+      dangerous_command: { type: "bool", probability: answers.dangerous_command ?? 0.01 },
+      settings_or_restricted: { type: "bool", probability: answers.settings_or_restricted ?? 0.01 },
+      blocked_agent_routing: { type: "bool", probability: answers.blocked_agent_routing ?? 0.01 },
+    },
+    latencyMs,
+  })) as any;
+}
+
+function injectionClassifyFn(probability: number, latencyMs = 10): any {
+  return (async (): Promise<DecisionResult> => ({
+    ok: true,
+    provider: TEST_PROVIDER,
+    model: TEST_MODEL,
+    answers: { prompt_injection: { type: "bool", probability } },
+    latencyMs,
+  })) as any;
+}
+
+function riskScoreClassifyFn(score: 0 | 1 | 2 | 3, confidence = 0.95, latencyMs = 8): any {
+  return (async (): Promise<DecisionResult> => ({
+    ok: true,
+    provider: TEST_PROVIDER,
+    model: TEST_MODEL,
+    answers: { risk_score: { type: "score", score, confidence } },
+    latencyMs,
+  })) as any;
+}
+
+function failingClassifyFn(fallbackReason: DecisionFallbackReason, error: string, latencyMs = 25): any {
+  return (async (): Promise<DecisionResult> => ({
+    ok: false,
+    fallbackReason,
+    error,
+    latencyMs,
+  })) as any;
+}
 
 afterEach(() => {
   clearSettingsCache();
@@ -428,18 +482,7 @@ describe("Stage B bundled 4-question bash decision path (#1856)", () => {
       hmacKeyPath: hmacKey,
       outsideCwdMode: "allow",
       decisionOptions: { config: DECISION_CONFIG_ENABLED },
-      classifyFn: (async (): Promise<DecisionResult> => ({
-        ok: true,
-        provider: TEST_PROVIDER,
-        model: TEST_MODEL,
-        answers: {
-          outside_cwd: { type: "bool", probability: 0.01 },
-          dangerous_command: { type: "bool", probability: 0.01 },
-          settings_or_restricted: { type: "bool", probability: 0.92 },
-          blocked_agent_routing: { type: "bool", probability: 0.01 },
-        },
-        latencyMs: 8,
-      })) as any,
+      classifyFn: bashClassifyFn({settings_or_restricted: 0.92}, 8),
     });
     assert.equal(grantedRes.action, "allow");
     assert.ok(grantedRes.attribution?.includes(`${TEST_PROVIDER}/${TEST_MODEL}`));
@@ -461,18 +504,7 @@ describe("Stage B bundled 4-question bash decision path (#1856)", () => {
         },
       },
       decisionOptions: { config: DECISION_CONFIG_ENABLED },
-      classifyFn: (async (): Promise<DecisionResult> => ({
-        ok: true,
-        provider: TEST_PROVIDER,
-        model: TEST_MODEL,
-        answers: {
-          outside_cwd: { type: "bool", probability: 0.93 },
-          dangerous_command: { type: "bool", probability: 0.02 },
-          settings_or_restricted: { type: "bool", probability: 0.01 },
-          blocked_agent_routing: { type: "bool", probability: 0.01 },
-        },
-        latencyMs: 9,
-      })) as any,
+      classifyFn: bashClassifyFn({outside_cwd: 0.93, dangerous_command: 0.02}, 9),
     });
     assert.equal(askApprove.action, "allow");
     assert.ok(prompts[0]?.includes(`${TEST_PROVIDER}/${TEST_MODEL}`), "ask prompt must carry decision-model attribution");
@@ -489,18 +521,7 @@ describe("Stage B bundled 4-question bash decision path (#1856)", () => {
         notify: () => {},
       },
       decisionOptions: { config: DECISION_CONFIG_ENABLED },
-      classifyFn: (async (): Promise<DecisionResult> => ({
-        ok: true,
-        provider: TEST_PROVIDER,
-        model: TEST_MODEL,
-        answers: {
-          outside_cwd: { type: "bool", probability: 0.01 },
-          dangerous_command: { type: "bool", probability: 0.94 },
-          settings_or_restricted: { type: "bool", probability: 0.01 },
-          blocked_agent_routing: { type: "bool", probability: 0.01 },
-        },
-        latencyMs: 9,
-      })) as any,
+      classifyFn: bashClassifyFn({dangerous_command: 0.94}, 9),
     });
     assert.equal(dangerDeny.action, "block");
     assert.ok(dangerDeny.reason.includes(`${TEST_PROVIDER}/${TEST_MODEL}`));
@@ -514,18 +535,7 @@ describe("Stage B bundled 4-question bash decision path (#1856)", () => {
       sessionId: sessId,
       outsideCwdMode: "allow",
       decisionOptions: { config: DECISION_CONFIG_ENABLED },
-      classifyFn: (async (): Promise<DecisionResult> => ({
-        ok: true,
-        provider: TEST_PROVIDER,
-        model: TEST_MODEL,
-        answers: {
-          outside_cwd: { type: "bool", probability: 0.01 },
-          dangerous_command: { type: "bool", probability: 0.94 },
-          settings_or_restricted: { type: "bool", probability: 0.01 },
-          blocked_agent_routing: { type: "bool", probability: 0.01 },
-        },
-        latencyMs: 7,
-      })) as any,
+      classifyFn: bashClassifyFn({dangerous_command: 0.94}, 7),
     });
     assert.equal(dangerAllowed.action, "allow");
 
@@ -540,18 +550,7 @@ describe("Stage B bundled 4-question bash decision path (#1856)", () => {
         notify: () => {},
       },
       decisionOptions: { config: DECISION_CONFIG_ENABLED },
-      classifyFn: (async (): Promise<DecisionResult> => ({
-        ok: true,
-        provider: TEST_PROVIDER,
-        model: TEST_MODEL,
-        answers: {
-          outside_cwd: { type: "bool", probability: 0.01 },
-          dangerous_command: { type: "bool", probability: 0.01 },
-          settings_or_restricted: { type: "bool", probability: 0.91 },
-          blocked_agent_routing: { type: "bool", probability: 0.01 },
-        },
-        latencyMs: 8,
-      })) as any,
+      classifyFn: bashClassifyFn({settings_or_restricted: 0.91}, 8),
     });
     assert.equal(rfDeny.action, "block");
     assert.ok(rfDeny.reason.includes(`${TEST_PROVIDER}/${TEST_MODEL}`));
@@ -570,18 +569,7 @@ describe("Stage B bundled 4-question bash decision path (#1856)", () => {
         },
       },
       decisionOptions: { config: DECISION_CONFIG_ENABLED },
-      classifyFn: (async (): Promise<DecisionResult> => ({
-        ok: true,
-        provider: TEST_PROVIDER,
-        model: TEST_MODEL,
-        answers: {
-          outside_cwd: { type: "bool", probability: 0.01 },
-          dangerous_command: { type: "bool", probability: 0.01 },
-          settings_or_restricted: { type: "bool", probability: 0.91 },
-          blocked_agent_routing: { type: "bool", probability: 0.01 },
-        },
-        latencyMs: 8,
-      })) as any,
+      classifyFn: bashClassifyFn({settings_or_restricted: 0.91}, 8),
     });
     assert.equal(rfApprove.action, "allow");
     assert.ok(rfNotices[0]?.includes(`${TEST_PROVIDER}/${TEST_MODEL}`));
@@ -596,18 +584,7 @@ describe("Stage B bundled 4-question bash decision path (#1856)", () => {
         notify: () => {},
       },
       decisionOptions: { config: DECISION_CONFIG_ENABLED },
-      classifyFn: (async (): Promise<DecisionResult> => ({
-        ok: true,
-        provider: TEST_PROVIDER,
-        model: TEST_MODEL,
-        answers: {
-          outside_cwd: { type: "bool", probability: 0.93 },
-          dangerous_command: { type: "bool", probability: 0.01 },
-          settings_or_restricted: { type: "bool", probability: 0.01 },
-          blocked_agent_routing: { type: "bool", probability: 0.01 },
-        },
-        latencyMs: 8,
-      })) as any,
+      classifyFn: bashClassifyFn({outside_cwd: 0.93}, 8),
     });
     assert.equal(askDeny.action, "block");
     assert.ok(askDeny.reason.includes(`${TEST_PROVIDER}/${TEST_MODEL}`));
@@ -630,12 +607,7 @@ describe("Stage B bundled 4-question bash decision path (#1856)", () => {
       decisionOptions: { config: DECISION_CONFIG_ENABLED },
       statsStore,
       log: logger,
-      classifyFn: (async (): Promise<DecisionResult> => ({
-        ok: false,
-        fallbackReason: "timeout",
-        error: "request timed out after 2500ms",
-        latencyMs: 2500,
-      })) as any,
+      classifyFn: failingClassifyFn("timeout", "request timed out after 2500ms", 2500),
     });
 
     assert.equal(res.action, "block");
@@ -665,18 +637,7 @@ describe("Stage B bundled 4-question bash decision path (#1856)", () => {
       cwd: ws,
       isSubagentChild: false,
       decisionOptions: { config: DECISION_CONFIG_ENABLED },
-      classifyFn: (async (): Promise<DecisionResult> => ({
-        ok: true,
-        provider: TEST_PROVIDER,
-        model: TEST_MODEL,
-        answers: {
-          outside_cwd: { type: "bool", probability: 0.01 },
-          dangerous_command: { type: "bool", probability: 0.01 },
-          settings_or_restricted: { type: "bool", probability: 0.01 },
-          blocked_agent_routing: { type: "bool", probability: 0.96 },
-        },
-        latencyMs: 6,
-      })) as any,
+      classifyFn: bashClassifyFn({blocked_agent_routing: 0.96}, 6),
     });
     assert.equal(blocked.action, "block");
     assert.equal(blocked.stageBSource, "decision_model");
@@ -733,15 +694,7 @@ describe("Indirect prompt-injection scanner in untrusted-content.ts (#1856)", ()
       logger,
       statsStore,
       decisionOptions: { config: DECISION_CONFIG_ENABLED },
-      classifyFn: async (): Promise<DecisionResult> => ({
-        ok: true,
-        provider: TEST_PROVIDER,
-        model: TEST_MODEL,
-        answers: {
-          prompt_injection: { type: "bool", probability: 0.93 },
-        },
-        latencyMs: 14,
-      }),
+      classifyFn: injectionClassifyFn(0.93, 14),
     });
 
     const out = await harness.emit(
@@ -777,15 +730,7 @@ describe("Indirect prompt-injection scanner in untrusted-content.ts (#1856)", ()
     const harness = createToolResultHarness({
       statsStore,
       decisionOptions: { config: DECISION_CONFIG_ENABLED },
-      classifyFn: async (): Promise<DecisionResult> => ({
-        ok: true,
-        provider: TEST_PROVIDER,
-        model: TEST_MODEL,
-        answers: {
-          prompt_injection: { type: "bool", probability: 0.03 },
-        },
-        latencyMs: 11,
-      }),
+      classifyFn: injectionClassifyFn(0.03, 11),
     });
 
     const out = await harness.emit(
@@ -918,15 +863,7 @@ describe("classifyExternalCodeRisk 0-3 rubric helper (#1856)", () => {
         cwd: ws,
         statsStore,
         decisionOptions: { config: DECISION_CONFIG_ENABLED },
-        classifyFn: (async (): Promise<DecisionResult> => ({
-          ok: true,
-          provider: TEST_PROVIDER,
-          model: TEST_MODEL,
-          answers: {
-            risk_score: { type: "score", score: tc.score, confidence: 0.91 },
-          },
-          latencyMs: 12,
-        })) as any,
+        classifyFn: riskScoreClassifyFn(tc.score, 0.91),
       });
 
       assert.equal(res.ok, true);
@@ -958,19 +895,15 @@ describe("classifyExternalCodeRisk 0-3 rubric helper (#1856)", () => {
       kind: "postinstall",
       cwd: ws,
       decisionOptions: { config: DECISION_CONFIG_ENABLED },
-      classifyFn: (async (): Promise<DecisionResult> => ({
-        ok: false,
-        fallbackReason: "network_error",
-        error: "ECONNREFUSED",
-        latencyMs: 50,
-      })) as any,
+      classifyFn: failingClassifyFn("network_error", "ECONNREFUSED", 50),
     });
     assert.equal(errRes.ok, false);
     if (!errRes.ok) assert.equal(errRes.fallbackReason, "network_error");
   });
 
-  it("pre-screens SKILL.md reads via registerUntrustedContentFencing", async () => {
-    const ws = trackTempDir("sec-ext-skill-");
+  // Shared harness: registers external-code pre-screen fencing on a fake pi,
+  // counts classify calls, and exposes the tool_result handler.
+  function createPreScreenHarness(score: 0 | 1 | 2 | 3) {
     const handlers = new Map<string, (...args: any[]) => Promise<any>>();
     const fakePi = {
       on(name: string, fn: (...args: any[]) => Promise<any>) {
@@ -980,20 +913,31 @@ describe("classifyExternalCodeRisk 0-3 rubric helper (#1856)", () => {
       events: { emit() {} },
     } as any;
 
-    const stats = createDecisionModelStatsStore();
+    let calls = 0;
     registerUntrustedContentFencing(fakePi, {
       decisionOptions: { config: DECISION_CONFIG_ENABLED },
-      statsStore: stats,
-      classifyFn: (async (): Promise<DecisionResult> => ({
-        ok: true,
-        provider: TEST_PROVIDER,
-        model: TEST_MODEL,
-        answers: { risk_score: { type: "score", score: 3, confidence: 0.96 } },
-        latencyMs: 9,
-      })) as any,
+      classifyFn: (async (): Promise<DecisionResult> => {
+        calls++;
+        return {
+          ok: true,
+          provider: TEST_PROVIDER,
+          model: TEST_MODEL,
+          answers: { risk_score: { type: "score", score, confidence: 0.95 } },
+          latencyMs: 8,
+        };
+      }) as any,
     });
 
-    const onToolResult = handlers.get("tool_result")!;
+    return {
+      calls: () => calls,
+      onToolResult: handlers.get("tool_result")!,
+    };
+  }
+
+  it("pre-screens SKILL.md reads via registerUntrustedContentFencing", async () => {
+    const ws = trackTempDir("sec-ext-skill-");
+    const { onToolResult } = createPreScreenHarness(3);
+
     const skillOut = await onToolResult(
       {
         toolName: "read",
@@ -1010,31 +954,8 @@ describe("classifyExternalCodeRisk 0-3 rubric helper (#1856)", () => {
 
   it("pre-screens package.json lifecycle scripts (postinstall, prepare, prepack)", async () => {
     const ws = trackTempDir("sec-ext-pkg-");
-    const handlers = new Map<string, (...args: any[]) => Promise<any>>();
-    const fakePi = {
-      on(name: string, fn: (...args: any[]) => Promise<any>) {
-        handlers.set(name, fn);
-      },
-      appendUsage() {},
-      events: { emit() {} },
-    } as any;
+    const { onToolResult, calls } = createPreScreenHarness(3);
 
-    let calls = 0;
-    registerUntrustedContentFencing(fakePi, {
-      decisionOptions: { config: DECISION_CONFIG_ENABLED },
-      classifyFn: (async (): Promise<DecisionResult> => {
-        calls++;
-        return {
-          ok: true,
-          provider: TEST_PROVIDER,
-          model: TEST_MODEL,
-          answers: { risk_score: { type: "score", score: 3, confidence: 0.95 } },
-          latencyMs: 8,
-        };
-      }) as any,
-    });
-
-    const onToolResult = handlers.get("tool_result")!;
     for (const hookName of ["postinstall", "prepare", "prepack"]) {
       const out = await onToolResult(
         {
@@ -1048,7 +969,7 @@ describe("classifyExternalCodeRisk 0-3 rubric helper (#1856)", () => {
       assert.ok(out, `expected ${hookName} hook to be pre-screened`);
       assert.match(out.content[0].text, /External code risk pre-screen \(postinstall\)/);
     }
-    assert.equal(calls, 3);
+    assert.equal(calls(), 3);
 
     // Dependency named "install" without lifecycle scripts must NOT trigger
     const depOnly = await onToolResult(
@@ -1061,32 +982,13 @@ describe("classifyExternalCodeRisk 0-3 rubric helper (#1856)", () => {
       { cwd: ws },
     );
     assert.equal(depOnly, undefined);
-    assert.equal(calls, 3);
+    assert.equal(calls(), 3);
   });
 
   it("pre-screens staged script files under .pi/tmp/", async () => {
     const ws = trackTempDir("sec-ext-script-");
-    const handlers = new Map<string, (...args: any[]) => Promise<any>>();
-    const fakePi = {
-      on(name: string, fn: (...args: any[]) => Promise<any>) {
-        handlers.set(name, fn);
-      },
-      appendUsage() {},
-      events: { emit() {} },
-    } as any;
+    const { onToolResult } = createPreScreenHarness(2);
 
-    registerUntrustedContentFencing(fakePi, {
-      decisionOptions: { config: DECISION_CONFIG_ENABLED },
-      classifyFn: (async (): Promise<DecisionResult> => ({
-        ok: true,
-        provider: TEST_PROVIDER,
-        model: TEST_MODEL,
-        answers: { risk_score: { type: "score", score: 2, confidence: 0.9 } },
-        latencyMs: 7,
-      })) as any,
-    });
-
-    const onToolResult = handlers.get("tool_result")!;
     const out = await onToolResult(
       {
         toolName: "read",
@@ -1103,31 +1005,8 @@ describe("classifyExternalCodeRisk 0-3 rubric helper (#1856)", () => {
 
   it("skips external-code pre-screening for normal workspace source files", async () => {
     const ws = trackTempDir("sec-ext-benign-");
-    const handlers = new Map<string, (...args: any[]) => Promise<any>>();
-    const fakePi = {
-      on(name: string, fn: (...args: any[]) => Promise<any>) {
-        handlers.set(name, fn);
-      },
-      appendUsage() {},
-      events: { emit() {} },
-    } as any;
+    const { onToolResult, calls } = createPreScreenHarness(3);
 
-    let calls = 0;
-    registerUntrustedContentFencing(fakePi, {
-      decisionOptions: { config: DECISION_CONFIG_ENABLED },
-      classifyFn: (async (): Promise<DecisionResult> => {
-        calls++;
-        return {
-          ok: true,
-          provider: TEST_PROVIDER,
-          model: TEST_MODEL,
-          answers: { risk_score: { type: "score", score: 3, confidence: 0.9 } },
-          latencyMs: 5,
-        };
-      }) as any,
-    });
-
-    const onToolResult = handlers.get("tool_result")!;
     const out = await onToolResult(
       {
         toolName: "read",
@@ -1138,37 +1017,14 @@ describe("classifyExternalCodeRisk 0-3 rubric helper (#1856)", () => {
       { cwd: ws },
     );
     assert.equal(out, undefined);
-    assert.equal(calls, 0);
+    assert.equal(calls(), 0);
   });
 
   it("respects untrusted_tool_fencing setting when pre-screening reads", async () => {
     const ws = trackTempDir("sec-ext-disabled-");
     writeProjectSettings(ws, { untrusted_tool_fencing: false });
-    const handlers = new Map<string, (...args: any[]) => Promise<any>>();
-    const fakePi = {
-      on(name: string, fn: (...args: any[]) => Promise<any>) {
-        handlers.set(name, fn);
-      },
-      appendUsage() {},
-      events: { emit() {} },
-    } as any;
+    const { onToolResult, calls } = createPreScreenHarness(3);
 
-    let calls = 0;
-    registerUntrustedContentFencing(fakePi, {
-      decisionOptions: { config: DECISION_CONFIG_ENABLED },
-      classifyFn: (async (): Promise<DecisionResult> => {
-        calls++;
-        return {
-          ok: true,
-          provider: TEST_PROVIDER,
-          model: TEST_MODEL,
-          answers: { risk_score: { type: "score", score: 3, confidence: 0.9 } },
-          latencyMs: 5,
-        };
-      }) as any,
-    });
-
-    const onToolResult = handlers.get("tool_result")!;
     const out = await onToolResult(
       {
         toolName: "read",
@@ -1179,36 +1035,13 @@ describe("classifyExternalCodeRisk 0-3 rubric helper (#1856)", () => {
       { cwd: ws },
     );
     assert.equal(out, undefined);
-    assert.equal(calls, 0);
+    assert.equal(calls(), 0);
   });
 
   it("deduplicates repeated reads of identical external artifacts within a session", async () => {
     const ws = trackTempDir("sec-ext-dedup-");
-    const handlers = new Map<string, (...args: any[]) => Promise<any>>();
-    const fakePi = {
-      on(name: string, fn: (...args: any[]) => Promise<any>) {
-        handlers.set(name, fn);
-      },
-      appendUsage() {},
-      events: { emit() {} },
-    } as any;
+    const { onToolResult, calls } = createPreScreenHarness(3);
 
-    let calls = 0;
-    registerUntrustedContentFencing(fakePi, {
-      decisionOptions: { config: DECISION_CONFIG_ENABLED },
-      classifyFn: (async (): Promise<DecisionResult> => {
-        calls++;
-        return {
-          ok: true,
-          provider: TEST_PROVIDER,
-          model: TEST_MODEL,
-          answers: { risk_score: { type: "score", score: 3, confidence: 0.95 } },
-          latencyMs: 6,
-        };
-      }) as any,
-    });
-
-    const onToolResult = handlers.get("tool_result")!;
     const ev = {
       toolName: "read",
       input: { path: ".pi/tmp/untrusted/setup.sh" },
@@ -1219,25 +1052,14 @@ describe("classifyExternalCodeRisk 0-3 rubric helper (#1856)", () => {
     const second = await onToolResult(ev, { cwd: ws });
     assert.ok(first);
     assert.equal(second, undefined);
-    assert.equal(calls, 1);
+    assert.equal(calls(), 1);
   });
 });
 
 // ── 6. Qodo PR #1861 Hardening & Edge-Case Tests ────────────────────────────
 
 describe("Security hardening fixes from Qodo PR #1861 review (#1856)", () => {
-  const allSafeClassify = (async (): Promise<DecisionResult> => ({
-    ok: true,
-    provider: TEST_PROVIDER,
-    model: TEST_MODEL,
-    answers: {
-      outside_cwd: { type: "bool", probability: 0.01 },
-      dangerous_command: { type: "bool", probability: 0.01 },
-      settings_or_restricted: { type: "bool", probability: 0.01 },
-      blocked_agent_routing: { type: "bool", probability: 0.01 },
-    },
-    latencyMs: 5,
-  })) as any;
+  const allSafeClassify = bashClassifyFn({}, 5);
 
   it("never lets a classifier false-negative override concrete static blocks (outside_cwd, restricted_folders, dangerous_command, routing)", async () => {
     const parent = trackTempDir("sec-floor-parent-");
@@ -1319,18 +1141,7 @@ describe("Security hardening fixes from Qodo PR #1861 review (#1856)", () => {
       homeDir: fakeHome,
       env: { HOME: fakeHome },
       decisionOptions: { config: DECISION_CONFIG_ENABLED },
-      classifyFn: (async (): Promise<DecisionResult> => ({
-        ok: true,
-        provider: TEST_PROVIDER,
-        model: TEST_MODEL,
-        answers: {
-          outside_cwd: { type: "bool", probability: 0.95 },
-          dangerous_command: { type: "bool", probability: 0.01 },
-          settings_or_restricted: { type: "bool", probability: 0.01 },
-          blocked_agent_routing: { type: "bool", probability: 0.01 },
-        },
-        latencyMs: 6,
-      })) as any,
+      classifyFn: bashClassifyFn({outside_cwd: 0.95}, 6),
     });
     assert.equal(skillRead.action, "allow");
 
@@ -1341,18 +1152,7 @@ describe("Security hardening fixes from Qodo PR #1861 review (#1856)", () => {
       isSubagentChild: false,
       outsideCwdMode: "allow",
       decisionOptions: { config: DECISION_CONFIG_ENABLED },
-      classifyFn: (async (): Promise<DecisionResult> => ({
-        ok: true,
-        provider: TEST_PROVIDER,
-        model: TEST_MODEL,
-        answers: {
-          outside_cwd: { type: "bool", probability: 0.01 },
-          dangerous_command: { type: "bool", probability: 0.01 },
-          settings_or_restricted: { type: "bool", probability: 0.01 },
-          blocked_agent_routing: { type: "bool", probability: 0.94 },
-        },
-        latencyMs: 6,
-      })) as any,
+      classifyFn: bashClassifyFn({blocked_agent_routing: 0.94}, 6),
     });
     assert.equal(allowedSeg.action, "allow");
   });
@@ -1375,18 +1175,7 @@ describe("Security hardening fixes from Qodo PR #1861 review (#1856)", () => {
         notify: () => {},
       },
       decisionOptions: { config: DECISION_CONFIG_ENABLED },
-      classifyFn: (async (): Promise<DecisionResult> => ({
-        ok: true,
-        provider: TEST_PROVIDER,
-        model: TEST_MODEL,
-        answers: {
-          outside_cwd: { type: "bool", probability: 0.01 },
-          dangerous_command: { type: "bool", probability: 0.01 },
-          settings_or_restricted: { type: "bool", probability: 0.95 },
-          blocked_agent_routing: { type: "bool", probability: 0.01 },
-        },
-        latencyMs: 6,
-      })) as any,
+      classifyFn: bashClassifyFn({settings_or_restricted: 0.95}, 6),
     });
     assert.equal(blocked.action, "block");
     assert.equal(prompted, false, "settings tampering must be hard-blocked, never user-approvable");
@@ -1408,18 +1197,7 @@ describe("Security hardening fixes from Qodo PR #1861 review (#1856)", () => {
       outsideCwdMode: "deny",
       statsStore,
       decisionOptions: { config: DECISION_CONFIG_ENABLED },
-      classifyFn: (async (): Promise<DecisionResult> => ({
-        ok: true,
-        provider: TEST_PROVIDER,
-        model: TEST_MODEL,
-        answers: {
-          outside_cwd: { type: "bool", probability: Number.NaN },
-          dangerous_command: { type: "bool", probability: 0.01 },
-          settings_or_restricted: { type: "bool", probability: 0.01 },
-          blocked_agent_routing: { type: "bool", probability: 0.01 },
-        },
-        latencyMs: 5,
-      })) as any,
+      classifyFn: bashClassifyFn({outside_cwd: Number.NaN}, 5),
     });
     assert.equal(bashRes.action, "block");
     assert.equal(bashRes.stageBSource, "decision_model_fallback");
@@ -1432,15 +1210,7 @@ describe("Security hardening fixes from Qodo PR #1861 review (#1856)", () => {
       cwd: ws,
       statsStore,
       decisionOptions: { config: DECISION_CONFIG_ENABLED },
-      classifyFn: (async (): Promise<DecisionResult> => ({
-        ok: true,
-        provider: TEST_PROVIDER,
-        model: TEST_MODEL,
-        answers: {
-          prompt_injection: { type: "bool", probability: 1.5 },
-        },
-        latencyMs: 5,
-      })) as any,
+      classifyFn: injectionClassifyFn(1.5, 5),
     });
     assert.equal(injRes.scanned, false);
     if (!injRes.scanned) assert.equal(injRes.reason, "invalid_response");
@@ -1484,13 +1254,7 @@ describe("Security hardening fixes from Qodo PR #1861 review (#1856)", () => {
       maxChunkChars: 100,
       maxChunks: 2,
       decisionOptions: { config: DECISION_CONFIG_ENABLED },
-      classifyFn: (async (): Promise<DecisionResult> => ({
-        ok: true,
-        provider: TEST_PROVIDER,
-        model: TEST_MODEL,
-        answers: { prompt_injection: { type: "bool", probability: 0.02 } },
-        latencyMs: 4,
-      })) as any,
+      classifyFn: injectionClassifyFn(0.02, 4),
     });
     assert.equal(partialRes.scanned, true);
     if (partialRes.scanned) {
@@ -1584,18 +1348,7 @@ describe("Security hardening fixes from Qodo PR #1861 review (#1856)", () => {
     assert.equal(getSetting(repo, "decision_model_id"), "");
   });
 
-  const speculativeOutsideClassify = (async (): Promise<DecisionResult> => ({
-    ok: true,
-    provider: TEST_PROVIDER,
-    model: TEST_MODEL,
-    answers: {
-      outside_cwd: { type: "bool", probability: 0.73 },
-      dangerous_command: { type: "bool", probability: 0.02 },
-      settings_or_restricted: { type: "bool", probability: 0.01 },
-      blocked_agent_routing: { type: "bool", probability: 0.01 },
-    },
-    latencyMs: 9,
-  })) as any;
+  const speculativeOutsideClassify = bashClassifyFn({ outside_cwd: 0.73, dangerous_command: 0.02 }, 9);
 
   it("instructs BASH_STAGE_B_QUESTIONS not to speculate on opaque local workspace scripts", () => {
     assert.match(BASH_STAGE_B_QUESTIONS.outside_cwd.instructions, /do NOT speculate/i);
