@@ -62,6 +62,7 @@ import { clearSubagentModelOverrideSessionGrants } from "./resolve-agent-model.j
 import { createSecretVault } from "./secret-obfuscation.js";
 import { skillsFromCommands } from "./skill-maintenance.js";
 import { getProjectStateDbPath } from "./state-db.js";
+import { createParentConfirmBridgeUi, type ParentConfirmBridgeUi } from "./subagent-confirm-bridge.js";
 import { evaluateToolPermissions, forgetToolHostApprovals } from "./tool-permissions.js";
 import { resolveWorktreeRoot } from "./utils.js";
 
@@ -220,6 +221,10 @@ export function registerEnforcement(
     }
   });
 
+  // Capture and strip bridge credentials from process.env eagerly so LLM-spawned bash
+  // subprocesses never inherit them, while caching the adapter for all tool calls in this child.
+  let cachedParentBridgeUi: ParentConfirmBridgeUi | null = createParentConfirmBridgeUi();
+
   pi.on("tool_call", async (event, ctx) => {
     // Memory-based enforcement — block rules checked before execution (all tool types).
     try {
@@ -248,7 +253,13 @@ export function registerEnforcement(
     }
 
     let promptedInThisCall = false;
-    const ui: BashPolicyUi | null = hasInteractiveTui(ctx)
+    let remoteAfkNote: string | null = null;
+    const interactiveLocalUi = hasInteractiveTui(ctx);
+    if (!interactiveLocalUi && !cachedParentBridgeUi) {
+      cachedParentBridgeUi = createParentConfirmBridgeUi();
+    }
+    const parentBridgeUi = !interactiveLocalUi ? cachedParentBridgeUi : null;
+    const ui: BashPolicyUi | null = interactiveLocalUi
       ? {
           select: (title, options) => {
             promptedInThisCall = true;
@@ -256,10 +267,28 @@ export function registerEnforcement(
           },
           notify: (message, level) => ctx.ui.notify(message, level),
         }
-      : null;
+      : parentBridgeUi
+        ? {
+            select: (title, options) => {
+              promptedInThisCall = true;
+              return parentBridgeUi.select(title, options, {
+                onAfkNote: (note) => {
+                  remoteAfkNote = note;
+                },
+              });
+            },
+            notify: (message, level) => parentBridgeUi.notify(message, level),
+          }
+        : null;
 
     const withAfkDeferredNote = <T extends { block: true; reason: string } | undefined>(decision: T): T => {
       if (!decision?.block || !promptedInThisCall) return decision;
+      if (remoteAfkNote) {
+        return {
+          ...decision,
+          reason: `${decision.reason}\n\n${remoteAfkNote}`,
+        };
+      }
       const afkState = getAfkState(ctx);
       if (!afkState.afkActive) return decision;
       return {

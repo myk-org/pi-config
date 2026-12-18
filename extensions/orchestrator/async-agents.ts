@@ -23,6 +23,7 @@ import { isThinkingLevel, type ThinkingLevel } from "../shared/thinking-levels.j
 import type { AgentConfig, AgentDiscoveryResult } from "./agents.js";
 import { resolveAgentModelProvider } from "./resolve-agent-model.js";
 import { buildSubagentChildSpec, type SubagentModelRegistryLike } from "./subagent-child-spec.js";
+import type { IssuedConfirmBridgeToken, SubagentConfirmBridgeServer } from "./subagent-confirm-bridge.js";
 import { appendModelUsageRecords, normalizeUsage, type ModelUsageSummary } from "./usage-recording.js";
 import {
   djb2Hash,
@@ -63,7 +64,7 @@ import {
   type TooltipContent,
 } from "../shared/tui-tooltip.js";
 import { getSetting } from "./project-settings.js";
-import { emitIfLive, isLiveExtensionCtx } from "../shared/live-ctx.js";
+import { emitIfLive, hasInteractiveTui, isLiveExtensionCtx } from "../shared/live-ctx.js";
 import { sendSystemNote } from "../shared/system-note.js";
 import {
   createCompactOneLineComponent,
@@ -135,6 +136,8 @@ export interface AsyncJob {
   restoredPid?: number;
   /** Who killed this job, if it was killed. Drives the attribution suffix in delivery headers. */
   killOrigin?: AsyncKillOrigin;
+  /** Revokes this child's interactive parent confirmation bridge token when it finishes or is killed (#1879). */
+  revokeConfirmBridge?: () => void;
 }
 
 /**
@@ -708,6 +711,8 @@ export function registerAsyncAgents(
     discoverAgents?: (cwd: string, scope: "both") => Pick<AgentDiscoveryResult, "agents">;
     /** Bounded window (ms) to coalesce rapid sibling completions into one followUp turn. Default: 1500ms; 0 disables buffering. */
     coalesceWindowMs?: number;
+    /** Parent confirmation bridge for forwarding subagent security prompts to an interactive parent UI (#1879). */
+    confirmBridge?: SubagentConfirmBridgeServer;
   } = {},
 ): {
   spawnAsyncAgent: (agentName: string, task: string, cwd: string, agents: AgentConfig[], options?: { fireAndForget?: boolean; disablePidash?: boolean; cronTaskId?: string; quietOnNoop?: boolean; name?: string; usageKind?: "subagent" | "cron" | "dream"; parentModelId?: string; parentProvider?: string; parentModel?: Model<Api>; modelRegistry?: SubagentModelRegistryLike; parentThinkingLevel?: ThinkingLevel; groupId?: string; taskId?: string; projectCwd?: string; sessionId?: string; onComplete?: (result: { text: string; isError: boolean }) => void; persistSession?: boolean; explicit?: { model?: string; provider?: string }; chain?: AsyncChainState }) => { id: string; error?: string; model?: string };
@@ -980,12 +985,18 @@ export function registerAsyncAgents(
   /** Track finished source jobs already claimed/revived to prevent duplicate concurrent replacements. */
   const revivedFromSource = new Map<string, { state: "in-flight" } | { state: "spawned"; replacementId: string }>();
 
+  function revokeJobConfirmBridge(job: Pick<AsyncJob, "revokeConfirmBridge">): void {
+    job.revokeConfirmBridge?.();
+    job.revokeConfirmBridge = undefined;
+  }
+
   /** Bounded recent finished/killed jobs retained for `/async` inspection, Activity Log, and `r` revive. */
   const RECENT_FINISHED_MAX = 20;
   const recentFinishedJobs = new Map<string, AsyncJob>();
   function archiveFinishedJob(job: AsyncJob): void {
+    revokeJobConfirmBridge(job);
     recentFinishedJobs.delete(job.id);
-    recentFinishedJobs.set(job.id, { ...job, onComplete: undefined });
+    recentFinishedJobs.set(job.id, { ...job, onComplete: undefined, revokeConfirmBridge: undefined });
     while (recentFinishedJobs.size > RECENT_FINISHED_MAX) {
       const oldest = recentFinishedJobs.keys().next();
       if (oldest.done) break;
@@ -1167,6 +1178,7 @@ export function registerAsyncAgents(
               }
               // else fall through to failure below (grace window exceeded)
             }
+            revokeJobConfirmBridge(job);
             job.status = "failed";
             job.output = "Agent process died without writing status";
             job.durationMs = Date.now() - job.startedAt;
@@ -1178,6 +1190,7 @@ export function registerAsyncAgents(
             // Worker dir exists but no status file — check timeout
             const elapsed = Date.now() - job.startedAt;
             if (elapsed > getSetting(jobCwd(job), "async_phantom_timeout_ms")) {
+              revokeJobConfirmBridge(job);
               job.status = "failed";
               job.output = `Agent process timed out — no status file after ${Math.round(elapsed / 1000)}s`;
               job.durationMs = elapsed;
@@ -1192,12 +1205,16 @@ export function registerAsyncAgents(
         }
         {
           job.status = status.state;
+          if (job.status === "complete" || job.status === "failed") {
+            revokeJobConfirmBridge(job);
+          }
           job.updatedAt = status.lastUpdate ?? Date.now();
           if (status.exitCode !== undefined) job.exitCode = status.exitCode;
 
           // Check if process is actually alive — clean up zombies
           if (job.status === "running" && !status.pid) {
             // Status file exists but no PID — process died before recording PID
+            revokeJobConfirmBridge(job);
             job.status = "failed";
             job.output = "Agent process died before recording PID";
             job.durationMs = Date.now() - job.startedAt;
@@ -1208,6 +1225,7 @@ export function registerAsyncAgents(
           } else if (job.status === "running" && status.pid) {
             try { process.kill(status.pid, 0); } catch {
               // Process exited — check if it wrote a result file first
+              revokeJobConfirmBridge(job);
               log.debug("poller_zombie", job.id, "pid", status.pid, "checking result file");
               const resultFilePath = path.join(ASYNC_RESULTS_DIR, `${job.id}.json`);
               if (fs.existsSync(resultFilePath)) {
@@ -1533,6 +1551,7 @@ export function registerAsyncAgents(
     const replacesEmptyFallback = existingBuffered?.noIngestedResult === true && job.output !== undefined;
     if ((job.delivered && !isLate) || deliveryInProgress.has(job.id) || (existingBuffered && !replacesEmptyFallback)) return;
     if (job.status !== "complete" && job.status !== "failed") return;
+    revokeJobConfirmBridge(job);
     deliveryInProgress.add(job.id);
     if (replacesEmptyFallback) {
       pendingCoalesce.delete(job.id);
@@ -1723,6 +1742,7 @@ export function registerAsyncAgents(
         // The timeout fallback already sent an empty result while this file was still being
         // written. The findings are the whole point — deliver them as a one-shot late result.
         if (job.deliveredWithoutResult && !job.lateResultSent) {
+          revokeJobConfirmBridge(job);
           job.status = data.success ? "complete" : "failed";
           job.output = data.output;
           job.exitCode = data.exitCode;
@@ -1747,6 +1767,7 @@ export function registerAsyncAgents(
       }
 
       // Update job state immediately (before group check)
+      revokeJobConfirmBridge(job);
       job.status = data.success ? "complete" : "failed";
       job.output = data.output;
       job.exitCode = data.exitCode;
@@ -1977,73 +1998,110 @@ export function registerAsyncAgents(
       (inheritsLiveModel && !withoutLiveFallback.provider
         ? (resolvedParentModel?.provider as string | undefined)
         : undefined);
-    const spec = buildSubagentChildSpec({
-      mode: "async",
-      agentName,
-      agent,
-      task,
-      cwd,
-      persistSession,
-      parentModelId: resolvedParentModelId,
-      parentProvider: resolvedParentProvider,
-      parentModel: resolvedParentModel,
-      modelRegistry: options?.modelRegistry ?? (liveCtx?.modelRegistry as SubagentModelRegistryLike | undefined),
-      parentThinkingLevel: resolvedParentThinkingLevel,
-      parentSessionId,
-      displayName: options?.name,
-      parentPidashSessionId: `${process.pid}:${process.cwd()}`,
-      disablePidash: options?.disablePidash === true,
-      explicit: options?.explicit,
-      extraEnv,
-      onWarn: (msg) => log.warn("agent conditional evaluation:", msg),
-    });
-    const effectiveModel = spec.effectiveModel;
-    const piArgs = spec.args;
-
-    if (spec.resolvedPrompt) {
-      const promptPath = path.join(workerDir, "system-prompt.md");
-      fs.writeFileSync(promptPath, spec.resolvedPrompt, { mode: 0o600 });
-      piArgs.push("--append-system-prompt", promptPath);
+    const allowConfirmBridge =
+      Boolean(runtime.confirmBridge) &&
+      hasInteractiveTui(liveCtx) &&
+      !options?.fireAndForget &&
+      !options?.cronTaskId &&
+      usageKind !== "cron" &&
+      usageKind !== "dream" &&
+      agentName !== "pr-retro";
+    let issuedConfirmBridge: IssuedConfirmBridgeToken | undefined;
+    if (allowConfirmBridge) {
+      try {
+        issuedConfirmBridge = runtime.confirmBridge!.issueToken({ agentName, mode: "async", cwd });
+      } catch (err) {
+        log.warn("confirm_bridge_issue_failed", {
+          agent: agentName,
+          mode: "async",
+          error: err instanceof Error ? err.message : String(err),
+        });
+      }
     }
 
-    piArgs.push(`Task: ${task}`);
+    let spec: ReturnType<typeof buildSubagentChildSpec>;
+    let effectiveModel: string | undefined;
+    let configPath: string;
+    let jitiCliPath: string | null | undefined;
+    let jitiProbes: string[];
+    let runnerPath: string;
+    let startedAt: number;
+    try {
+      spec = buildSubagentChildSpec({
+        mode: "async",
+        agentName,
+        agent,
+        task,
+        cwd,
+        persistSession,
+        parentModelId: resolvedParentModelId,
+        parentProvider: resolvedParentProvider,
+        parentModel: resolvedParentModel,
+        modelRegistry: options?.modelRegistry ?? (liveCtx?.modelRegistry as SubagentModelRegistryLike | undefined),
+        parentThinkingLevel: resolvedParentThinkingLevel,
+        parentSessionId,
+        displayName: options?.name,
+        parentPidashSessionId: `${process.pid}:${process.cwd()}`,
+        disablePidash: options?.disablePidash === true,
+        explicit: options?.explicit,
+        extraEnv,
+        confirmBridgeEnv: issuedConfirmBridge?.env,
+        onWarn: (msg) => log.warn("agent conditional evaluation:", msg),
+      });
+      effectiveModel = spec.effectiveModel;
+      const piArgs = spec.args;
 
-    const inv = getPiInvocation(piArgs);
+      if (spec.resolvedPrompt) {
+        const promptPath = path.join(workerDir, "system-prompt.md");
+        fs.writeFileSync(promptPath, spec.resolvedPrompt, { mode: 0o600 });
+        piArgs.push("--append-system-prompt", promptPath);
+      }
 
-    const startedAt = Date.now();
+      piArgs.push(`Task: ${task}`);
 
-    // Write config for the runner
-    const configPath = path.join(PROJECT_TMP_DIR, `async-cfg-${id}.json`);
-    fs.writeFileSync(configPath, JSON.stringify({
-      id,
-      name: options?.name || agentName,
-      agent: agentName,
-      mode: "async",
-      task,
-      cwd,
-      taskId: options?.taskId ?? null,
-      startedAt,
-      model: effectiveModel,
-      contextWindow: getLiveAsyncCtx()?.model?.contextWindow || 0,
-      resultPath,
-      reviewerOutputPath: agentName.startsWith("code-reviewer-")
-        ? reviewerOutputArchivePath(PROJECT_TMP_DIR, id)
-        : undefined,
-      workerDir,
-      sessionId: `${process.pid}:${process.cwd()}`,
-      piSessionId: resolvedSessionId || null,
-      piCommand: inv.command,
-      piArgs: inv.args,
-    }), { mode: 0o600 });
+      const inv = getPiInvocation(piArgs);
 
-    // Find the runner script
-    const runnerPath = path.join(path.dirname(fileURLToPath(import.meta.url)), "async-runner.ts");
+      startedAt = Date.now();
 
-    const { path: jitiCliPath, probes: jitiProbes } = resolveJitiCliPath();
+      // Write config for the runner
+      configPath = path.join(PROJECT_TMP_DIR, `async-cfg-${id}.json`);
+      fs.writeFileSync(configPath, JSON.stringify({
+        id,
+        name: options?.name || agentName,
+        agent: agentName,
+        mode: "async",
+        task,
+        cwd,
+        taskId: options?.taskId ?? null,
+        startedAt,
+        model: effectiveModel,
+        contextWindow: getLiveAsyncCtx()?.model?.contextWindow || 0,
+        resultPath,
+        reviewerOutputPath: agentName.startsWith("code-reviewer-")
+          ? reviewerOutputArchivePath(PROJECT_TMP_DIR, id)
+          : undefined,
+        workerDir,
+        sessionId: `${process.pid}:${process.cwd()}`,
+        piSessionId: resolvedSessionId || null,
+        piCommand: inv.command,
+        piArgs: inv.args,
+      }), { mode: 0o600 });
+
+      // Find the runner script
+      runnerPath = path.join(path.dirname(fileURLToPath(import.meta.url)), "async-runner.ts");
+
+      const resolvedJiti = resolveJitiCliPath();
+      jitiCliPath = resolvedJiti.path;
+      jitiProbes = resolvedJiti.probes;
+    } catch (err) {
+      issuedConfirmBridge?.revoke();
+      throw err;
+    }
 
     // Fail fast with a self-explanatory error instead of spawning a child that
     // cannot load TypeScript (bare node dies on ".js"→".ts" specifiers).
     if (!jitiCliPath && !runtime.spawnProcess) {
+      issuedConfirmBridge?.revoke();
       log.error(`async-spawn: ${id} — no jiti-cli.mjs found. Probes:\n  ${(jitiProbes.slice(-14)).join("\n  ")}`);
       // Clean up the artifacts we already created — nothing will consume them.
       try { fs.rmSync(configPath, { force: true }); } catch {}
@@ -2082,6 +2140,7 @@ export function registerAsyncAgents(
       persistSession,
       usageKind,
       model: effectiveModel,
+      revokeConfirmBridge: issuedConfirmBridge?.revoke,
     };
     asyncState.jobs.set(id, job);
 
@@ -2090,15 +2149,22 @@ export function registerAsyncAgents(
     stderrLog.on("error", () => {}); // never let a log write failure crash the session
     log.debug(`async-spawn: ${job.id} stderr → ${stderrLogPath}`);
 
-    const proc = (runtime.spawnProcess ?? spawn)(process.execPath, spawnArgs, {
-      cwd,
-      stdio: ["ignore", "ignore", "pipe"],
-      windowsHide: true,
-      env: spawnEnv,
-    });
+    let proc: ReturnType<typeof spawn>;
+    try {
+      proc = (runtime.spawnProcess ?? spawn)(process.execPath, spawnArgs, {
+        cwd,
+        stdio: ["ignore", "ignore", "pipe"],
+        windowsHide: true,
+        env: spawnEnv,
+      });
+    } catch (err) {
+      revokeJobConfirmBridge(job);
+      throw err;
+    }
     proc.stderr?.pipe(stderrLog);
 
     proc.once("error", (err) => {
+      revokeJobConfirmBridge(job);
       try { stderrLog.destroy(); } catch {}
       log.info(`spawn-error: ${job.id} — ${err.message}`);
       if (job.status === "complete" || job.status === "failed") return;
@@ -2113,6 +2179,7 @@ export function registerAsyncAgents(
     });
 
     proc.once("exit", (code, signal) => {
+      revokeJobConfirmBridge(job);
       if (job.status === "complete" || job.status === "failed") return;
       if (code !== 0) {
         // Give 2s for result file to be written by async-runner
@@ -2393,6 +2460,9 @@ export function registerAsyncAgents(
   // Clean up on shutdown
   pi.on("session_shutdown", () => {
     log.info(`shutdown: jobs=${asyncState.jobs.size}`);
+    for (const job of asyncState.jobs.values()) {
+      revokeJobConfirmBridge(job);
+    }
     // Flush any buffered coalesced completions before clearing lastCtx so no result is lost.
     flushCoalescedDeliveries("shutdown");
     asyncState.lastCtx = null;
@@ -2809,6 +2879,7 @@ export function registerAsyncAgents(
         continue;
       }
       killed.push(label);
+      revokeJobConfirmBridge(job);
       job.status = "failed";
       job.updatedAt = Date.now();
       job.durationMs = Date.now() - job.startedAt;

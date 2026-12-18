@@ -97,6 +97,7 @@ import {
   type SubagentModelOverrideConflict,
 } from "./resolve-agent-model.js";
 import { buildSubagentChildSpec, type SubagentModelRegistryLike } from "./subagent-child-spec.js";
+import type { IssuedConfirmBridgeToken, SubagentConfirmBridgeServer } from "./subagent-confirm-bridge.js";
 import { parseModelOverride, mergeModelOverride } from "./parse-model-override.js";
 import { clockHHMM, formatElapsedDuration, getPiInvocation, getProjectTmpDir } from "./utils.js";
 
@@ -141,7 +142,15 @@ function withPrevious(task: string, previous: string): string {
 export interface SubagentToolOptions {
   /** Whether async LLM execution/delivery is supported in this runtime (defaults to true unless oneshot print/json). */
   supportsAsyncLlm?: boolean | (() => boolean);
+  /** Parent confirmation bridge for forwarding subagent security prompts to an interactive parent UI (#1879). */
+  confirmBridge?: SubagentConfirmBridgeServer;
 }
+
+type SyncConfirmBridgeIssuer = (
+  agentName: string,
+  cwd: string,
+  signal?: AbortSignal,
+) => IssuedConfirmBridgeToken | undefined;
 
 interface SyncAutoPromotion {
   reason: "estimate" | "penalty";
@@ -511,6 +520,7 @@ export async function runSingleAgent(
   displayName?: string,
   appendUsagePi?: PiAppendUsageTarget,
   thinkingContext?: SubagentThinkingContext,
+  issueConfirmBridgeToken?: SyncConfirmBridgeIssuer,
 ): Promise<SingleResult> {
   const agent = agents.find((a) => a.name === agentName);
   if (!agent) {
@@ -535,23 +545,40 @@ export async function runSingleAgent(
     };
   }
 
-  const spec = buildSubagentChildSpec({
-    mode: "sync",
-    agentName,
-    agent,
-    task,
-    cwd,
-    persistSession: persistSession === true,
-    parentModelId,
-    parentProvider,
-    parentModel: thinkingContext?.parentModel,
-    modelRegistry: thinkingContext?.modelRegistry,
-    parentThinkingLevel: thinkingContext?.parentThinkingLevel,
-    displayName,
-    parentPidashSessionId: `${process.pid}:${process.cwd()}`,
-    explicit,
-    onWarn: (msg) => log.warn("agent conditional evaluation:", msg),
-  });
+  let issuedConfirmBridge: IssuedConfirmBridgeToken | undefined;
+  try {
+    issuedConfirmBridge = issueConfirmBridgeToken?.(agentName, cwd, signal);
+  } catch (err) {
+    log.warn("confirm_bridge_issue_failed", {
+      agent: agentName,
+      mode: "sync",
+      error: err instanceof Error ? err.message : String(err),
+    });
+  }
+  let spec: ReturnType<typeof buildSubagentChildSpec>;
+  try {
+    spec = buildSubagentChildSpec({
+      mode: "sync",
+      agentName,
+      agent,
+      task,
+      cwd,
+      persistSession: persistSession === true,
+      parentModelId,
+      parentProvider,
+      parentModel: thinkingContext?.parentModel,
+      modelRegistry: thinkingContext?.modelRegistry,
+      parentThinkingLevel: thinkingContext?.parentThinkingLevel,
+      displayName,
+      parentPidashSessionId: `${process.pid}:${process.cwd()}`,
+      explicit,
+      confirmBridgeEnv: issuedConfirmBridge?.env,
+      onWarn: (msg) => log.warn("agent conditional evaluation:", msg),
+    });
+  } catch (err) {
+    issuedConfirmBridge?.revoke();
+    throw err;
+  }
   const args = spec.args;
   const effectiveModel = spec.effectiveModel;
 
@@ -595,7 +622,13 @@ export async function runSingleAgent(
 
   // Registered before the spawn so the footer/overlay see the run from its first instant,
   // and cleared in the finally below so abort, throw and error paths cannot leak it.
-  const syncRun = beginSyncAgentRun({ agent: agentName, task, cwd });
+  let syncRun: ReturnType<typeof beginSyncAgentRun>;
+  try {
+    syncRun = beginSyncAgentRun({ agent: agentName, task, cwd });
+  } catch (err) {
+    issuedConfirmBridge?.revoke();
+    throw err;
+  }
   // Two independent flags, because both can happen: a shutdown abort landing right after a
   // /async-status stop must still cancel the call instead of returning a failed result.
   // A parent abort cancels the whole call; a registry stop only fails this one result so the
@@ -753,6 +786,7 @@ export async function runSingleAgent(
     }
     return cur;
   } finally {
+    issuedConfirmBridge?.revoke();
     const usageRecords = usageAcc.toRecords();
     if (usageRecords.length > 0) {
       cur.usageByModel = usageRecords;
@@ -1740,6 +1774,7 @@ export function registerSubagentTool(
     projectCwd?: string,
     thinkingContext?: SubagentThinkingContext,
     stepExplicits?: Array<{ model?: string; provider?: string } | undefined>,
+    issueConfirmBridgeToken?: SyncConfirmBridgeIssuer,
   ) {
     const results: SingleResult[] = [];
     let prev = "";
@@ -1812,6 +1847,7 @@ export function registerSubagentTool(
         (s as any).name,
         pi,
         thinkingContext,
+        issueConfirmBridgeToken,
       );
       activeAgents.delete(s.agent);
       updateWorking();
@@ -1866,6 +1902,7 @@ export function registerSubagentTool(
     projectCwd?: string,
     thinkingContext?: SubagentThinkingContext,
     taskExplicits?: Array<{ model?: string; provider?: string } | undefined>,
+    issueConfirmBridgeToken?: SyncConfirmBridgeIssuer,
   ) {
     if (params.tasks.length > MAX_PARALLEL_TASKS)
       return {
@@ -1973,6 +2010,7 @@ export function registerSubagentTool(
           t.name,
           pi,
           thinkingContext,
+          issueConfirmBridgeToken,
         );
         all[i] = r;
         activeAgents.delete(t.name || t.agent);
@@ -2024,6 +2062,7 @@ export function registerSubagentTool(
     projectCwd?: string,
     thinkingContext?: SubagentThinkingContext,
     precheckedSyncLimit?: number,
+    issueConfirmBridgeToken?: SyncConfirmBridgeIssuer,
   ) {
     if (!params.cwd) {
       return {
@@ -2074,6 +2113,7 @@ export function registerSubagentTool(
       params.name,
       pi,
       thinkingContext,
+      issueConfirmBridgeToken,
     );
     const actualSeconds = Math.round((Date.now() - syncStartTime) / 1000);
     // A registry stop is the user killing a runaway child, not an overrun: penalising it would
@@ -2680,20 +2720,31 @@ export function registerSubagentTool(
         parentModel: ctx.model as Model<Api> | undefined,
         modelRegistry: ctx.modelRegistry as SubagentModelRegistryLike | undefined,
       };
+      const issueConfirmBridgeToken: SyncConfirmBridgeIssuer | undefined = options?.confirmBridge
+        ? (agentName, targetCwd, childSignal) =>
+            hasInteractiveTui(ctx)
+              ? options.confirmBridge!.issueToken({
+                  agentName,
+                  mode: "sync",
+                  cwd: targetCwd,
+                  abortSignal: childSignal,
+                })
+              : undefined
+        : undefined;
 
       // Chain mode
       if (params.chain && params.chain.length > 0) {
-        return await executeChain(params, agents, mkd, signal, onUpdate, activeAgents, updateWorking, parentModelId, parentProvider, sessionId, explicit, projectCwd, thinkingContext, stepExplicits);
+        return await executeChain(params, agents, mkd, signal, onUpdate, activeAgents, updateWorking, parentModelId, parentProvider, sessionId, explicit, projectCwd, thinkingContext, stepExplicits, issueConfirmBridgeToken);
       }
 
       // Parallel mode
       if (params.tasks && params.tasks.length > 0) {
-        return await executeParallel(params, agents, mkd, signal, onUpdate, activeAgents, updateWorking, parentModelId, parentProvider, sessionId, explicit, projectCwd, thinkingContext, stepExplicits);
+        return await executeParallel(params, agents, mkd, signal, onUpdate, activeAgents, updateWorking, parentModelId, parentProvider, sessionId, explicit, projectCwd, thinkingContext, stepExplicits, issueConfirmBridgeToken);
       }
 
       // Single mode
       if (params.agent && params.task) {
-        return await executeSingle(params, agents, mkd, signal, onUpdate, activeAgents, updateWorking, parentModelId, parentProvider, sessionId, explicit, projectCwd, thinkingContext, precheckedSyncLimit);
+        return await executeSingle(params, agents, mkd, signal, onUpdate, activeAgents, updateWorking, parentModelId, parentProvider, sessionId, explicit, projectCwd, thinkingContext, precheckedSyncLimit, issueConfirmBridgeToken);
       }
 
       return {

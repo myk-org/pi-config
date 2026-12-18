@@ -55,6 +55,23 @@ Declares what is actually code-enforced versus prompt-only. A tier is about
   graphql`) and opaque scripts are not parsed at this layer. Logs blocks, inspections, and LRU evictions via
   `createLogger("enforcement")` (`external_issue_rules_blocked`, `external_issue_rules_inspected`,
   `external_issue_rules_inspections_evicted`)
+- Subagent parent confirmation bridge (`subagent-confirm-bridge.ts`, wired through `index.ts`,
+  `subagent-child-spec.ts`, `subagent-tool.ts`, `async-agents.ts`, and `enforcement.ts`): when an
+  interactive TUI parent (`hasInteractiveTui(ctx)`) spawns a non-background sync or async subagent
+  (never `fireAndForget`, cron, dream, or `pr-retro`), the parent issues a per-spawn 32-byte hex
+  token over a `0o600` local Unix domain socket under its own `.pi/run/` (`0o700` dir, or an
+  exclusive randomized `0o700` `mkdtemp` fallback dir when paths exceed `sun_path` limits). Tokens
+  are verified via `crypto.timingSafeEqual`, limited to 1 in-flight `select` per token (`busy`),
+  bounded to 64 KiB lines with sanitized/capped titles and options, revoked unconditionally on child
+  exit/abort/phantom/timeout/kill/shutdown, scrubbed from inherited env in `buildSubagentChildSpec`,
+  and stripped from child `process.env` into closure memory on adapter init so LLM `bash`
+  subprocesses never inherit credentials. Subagent `enforcement.ts` security prompts (`bash`
+  dangerous commands, `outside_cwd_access`, `restricted_folders`, `tool_permissions`) forward to the
+  parent's `bridgedUi.select(..., { blockedKind: "permission" })` through a FIFO queue showing child
+  `agent`, `mode`, and `cwd`, re-checking live `hasInteractiveTui` and `getAfkState` both before and
+  after prompting, and returning parent AFK deferral notes. Bridge setup errors degrade cleanly to
+  headless fail-closed spawns; headless parents, background spawns, nested children, and any
+  transport/auth error fail closed (`undefined`); `ask_user` remains blocked in subagents.
 - Remote script exec blocks (`checkRemoteExecBlock` in `bash-policy.ts`): blocks `curl \| bash`,
   `eval $(curl)`, nested `$(bash -c "$(curl)")`, prefix assignments (`VAR=$(curl) cmd`), and path-prefixed exec
   (`/bin/bash -c`), while allowing a safe `VAR=$(curl ...)` capture followed by an unrelated interpreter/`eval` call
