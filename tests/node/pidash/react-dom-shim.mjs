@@ -51,6 +51,14 @@ class FakeNode {
     return !event.defaultPrevented;
   }
   contains(node) { return node === this || this.childNodes.some((child) => child.contains?.(node)); }
+  getRootNode() {
+    let cur = this;
+    while (cur.parentNode) cur = cur.parentNode;
+    return cur;
+  }
+  get isConnected() {
+    return this.getRootNode() === this.ownerDocument;
+  }
   querySelector() { return null; }
   querySelectorAll() { return []; }
   get nodeValue() { return this.nodeType === 3 ? this.data : null; }

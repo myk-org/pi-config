@@ -2904,6 +2904,265 @@ function classifySafeCommandSubst(
   return null;
 }
 
+const SAFE_FOREIGN_EXEC_WRAPPER_BINARIES = new Set([
+  "docker",
+  "podman",
+  "nerdctl",
+  "crictl",
+  "docker-compose",
+  "podman-compose",
+  "kubectl",
+  "oc",
+]);
+
+function validateSafeForeignExecWrapperTokens(
+  rawText: string,
+  boundaryRoot: string,
+  homeDir: string,
+  activeCwd: string,
+): ForeignExecSpec | null {
+  if (!rawText || /[\n\r'"`$\\;|&<>(){}*?[\]]/.test(rawText)) return null;
+  const tokens = rawText.trim().split(/[ \t]+/).filter(Boolean);
+  if (tokens.length === 0) return null;
+  const cmd0 = tokens[0]!;
+  const base0 = cmd0.split("/").pop() ?? "";
+  if (
+    !SAFE_FOREIGN_EXEC_WRAPPER_BINARIES.has(base0) ||
+    !isTrustedCommandInvocation(cmd0, boundaryRoot, homeDir, activeCwd)
+  ) {
+    return null;
+  }
+  let stage: ForeignExecSpec | null = FOREIGN_EXEC_SPECS[base0] ?? null;
+  if (!stage) return null;
+  for (let i = 1; i < tokens.length; i++) {
+    const tok = tokens[i]!;
+    const step = stepForeignExecStage(stage, tok, tok, false, false, false);
+    if (step.nextStage === "other" || step.nextStage === "foreign-args") return null;
+    if (step.action === "skip") {
+      stage = step.nextStage;
+      continue;
+    }
+    if (step.action === "skip-next-non-path") {
+      if (i + 1 >= tokens.length || tokens[i + 1]!.startsWith("-")) return null;
+      stage = step.nextStage;
+      i++;
+      continue;
+    }
+    return null;
+  }
+  return stage;
+}
+
+function splitShellBranchSegments(text: string): Array<{ text: string; sep: string }> | null {
+  const parts: Array<{ text: string; sep: string }> = [];
+  let start = 0;
+  let quote: "'" | '"' | null = null;
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i]!;
+    if (quote === "'") {
+      if (ch === "'") quote = null;
+      continue;
+    }
+    if (quote === '"') {
+      if (ch === "\\" && i + 1 < text.length) {
+        i++;
+        continue;
+      }
+      if (ch === '"') quote = null;
+      continue;
+    }
+    if (ch === "\\" && i + 1 < text.length) {
+      i++;
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+      continue;
+    }
+    if (ch === "(" || ch === ")") return null;
+    const two = text.slice(i, i + 2);
+    if (two === "&&" || two === "||") {
+      parts.push({ text: text.slice(start, i).trim(), sep: two });
+      i++;
+      start = i + 1;
+      continue;
+    }
+    if (ch === "|" || ch === "&") return null;
+    if (ch === ";" || ch === "\n") {
+      parts.push({ text: text.slice(start, i).trim(), sep: ch });
+      start = i + 1;
+    }
+  }
+  if (quote !== null) return null;
+  parts.push({ text: text.slice(start).trim(), sep: "" });
+  return parts;
+}
+
+function classifySafeForeignExecCommandSubst(
+  substText: string,
+  vars: Map<string, string>,
+  dynamicVars: ReadonlySet<string>,
+  activeCwd: string,
+  boundaryRoot: string,
+  homeDir: string,
+): ForeignExecSpec | null {
+  if (!substText.startsWith("$(") || !substText.endsWith(")")) return null;
+  if (findBalancedCommandSubstEnd(substText, 0) !== substText.length - 1) return null;
+  const inner = substText.slice(2, -1).trim();
+  if (!inner || inner.includes("`") || inner.includes("$(") || inner.includes("<(") || inner.includes(">(")) {
+    return null;
+  }
+  const rawParts = splitShellBranchSegments(inner);
+  if (!rawParts) return null;
+
+  const hasDisallowedMeta = (toks: readonly ScannedBashToken[]): boolean =>
+    toks.some(
+      (t) =>
+        SHELL_OPERATORS.has(t.text) ||
+        REDIR_OP_ONLY_RE.test(t.text) ||
+        REDIR_ATTACHED_RE.test(t.text) ||
+        HEREDOC_OR_HERESTRING_OP_ONLY_RE.test(t.text) ||
+        HEREDOC_OR_HERESTRING_ATTACHED_RE.test(t.text),
+    );
+
+  const isSilentTestCondition = (segText: string): boolean => {
+    const toks = tokenizeBashForCwdScan(segText);
+    if (toks.length === 0 || hasDisallowedMeta(toks)) return false;
+    let idx = 0;
+    if (toks[0]!.text === "!" && toks[0]!.parts.every((p) => p.unquoted)) idx = 1;
+    if (idx >= toks.length) return false;
+    const head = toks[idx]!;
+    if (!head.parts.every((p) => p.unquoted)) return false;
+    if (head.text === "[") {
+      const tail = toks[toks.length - 1]!;
+      return toks.length - idx >= 3 && tail.text === "]" && tail.parts.every((p) => p.unquoted);
+    }
+    if (head.text === "[[") {
+      const tail = toks[toks.length - 1]!;
+      return toks.length - idx >= 3 && tail.text === "]]" && tail.parts.every((p) => p.unquoted);
+    }
+    return head.text === "test" && toks.length - idx >= 2;
+  };
+
+  const extractStaticOutputBranch = (segText: string): string | null => {
+    const toks = tokenizeBashForCwdScan(segText);
+    if (toks.length < 2 || hasDisallowedMeta(toks) || toks.some((t) => t.hasUnquotedGlob)) return null;
+    const unq0 = stripOuterQuotes(toks[0]!.text);
+    const base0 = unq0.split("/").pop() ?? "";
+    if (
+      (base0 !== "echo" && base0 !== "printf") ||
+      !isTrustedCommandInvocation(unq0, boundaryRoot, homeDir, activeCwd)
+    ) {
+      return null;
+    }
+    const args: string[] = [];
+    for (let i = 1; i < toks.length; i++) {
+      const exp = expandTokenParts(toks[i]!.parts, vars, dynamicVars);
+      if (exp.hasDynamic || exp.expandedUnquotedGlob) return null;
+      args.push(exp.text);
+    }
+    if (base0 === "echo") {
+      if (args[0] === "-n") args.shift();
+      if (args.length === 0 || args[0]!.startsWith("-")) return null;
+      return args.join(" ");
+    }
+    if (args[0]?.startsWith("-")) return null;
+    if (args.length === 1 && !args[0]!.includes("%") && !args[0]!.includes("\\")) return args[0]!;
+    if (args.length === 2 && (args[0] === "%s" || args[0] === "%s\\n")) return args[1]!;
+    return null;
+  };
+
+  const outputs: string[] = [];
+  const firstNonEmpty = rawParts.find((p) => p.text.length > 0);
+  if (!firstNonEmpty) return null;
+
+  if (rawParts.length === 1) {
+    const out = extractStaticOutputBranch(rawParts[0]!.text);
+    if (!out) return null;
+    outputs.push(out);
+  } else if (/^if(?:[ \t]|$)/.test(firstNonEmpty.text)) {
+    // Parse `if COND; then OUT; [elif COND; then OUT;]* else OUT; fi` (single-line or multi-line).
+    const items: Array<{ text: string; sep: string }> = [];
+    for (const part of rawParts) {
+      if (!part.text) {
+        if (part.sep === "&&" || part.sep === "||") return null;
+        continue;
+      }
+      const kw = /^(if|then|elif|else|fi)(?:[ \t]+([\s\S]+))?$/.exec(part.text);
+      if (kw) {
+        const keyword = kw[1]!;
+        const rest = kw[2]?.trim() ?? "";
+        if (rest) {
+          items.push({ text: keyword, sep: "" });
+          items.push({ text: rest, sep: part.sep });
+        } else {
+          items.push({ text: keyword, sep: part.sep });
+        }
+      } else {
+        items.push(part);
+      }
+    }
+    type IfState = "start" | "cond" | "expect-then" | "branch" | "branch-after" | "else" | "else-after" | "done";
+    let state: IfState = "start";
+    for (const item of items) {
+      if (state === "start") {
+        if (item.text !== "if") return null;
+        state = "cond";
+      } else if (state === "cond") {
+        if (!isSilentTestCondition(item.text)) return null;
+        state = item.sep === "&&" || item.sep === "||" ? "cond" : "expect-then";
+      } else if (state === "expect-then") {
+        if (item.text !== "then") return null;
+        state = "branch";
+      } else if (state === "branch") {
+        if (item.sep === "&&" || item.sep === "||") return null;
+        const out = extractStaticOutputBranch(item.text);
+        if (!out) return null;
+        outputs.push(out);
+        state = "branch-after";
+      } else if (state === "branch-after") {
+        if (item.text === "elif") state = "cond";
+        else if (item.text === "else") state = "else";
+        else return null;
+      } else if (state === "else") {
+        if (item.sep === "&&" || item.sep === "||") return null;
+        const out = extractStaticOutputBranch(item.text);
+        if (!out) return null;
+        outputs.push(out);
+        state = "else-after";
+      } else if (state === "else-after") {
+        if (item.text !== "fi") return null;
+        state = "done";
+      } else {
+        return null;
+      }
+    }
+    if (state !== "done" || outputs.length < 2) return null;
+  } else {
+    // Parse `COND [&& COND]* && OUT1 || OUT2`.
+    if (rawParts.length < 3 || rawParts.some((p) => !p.text)) return null;
+    const last = rawParts[rawParts.length - 1]!;
+    const prev = rawParts[rawParts.length - 2]!;
+    if (prev.sep !== "||" || last.sep !== "") return null;
+    for (let i = 0; i < rawParts.length - 2; i++) {
+      if (rawParts[i]!.sep !== "&&" || !isSilentTestCondition(rawParts[i]!.text)) return null;
+    }
+    const out1 = extractStaticOutputBranch(prev.text);
+    const out2 = extractStaticOutputBranch(last.text);
+    if (!out1 || !out2) return null;
+    outputs.push(out1, out2);
+  }
+
+  let sharedSpec: ForeignExecSpec | null = null;
+  for (const out of outputs) {
+    const spec = validateSafeForeignExecWrapperTokens(out, boundaryRoot, homeDir, activeCwd);
+    if (!spec) return null;
+    if (sharedSpec === null) sharedSpec = spec;
+    else if (spec !== sharedSpec) return null;
+  }
+  return sharedSpec;
+}
+
 function replaceSafeCommandSubstsInParts(
   parts: readonly TokenPart[],
   vars: Map<string, string>,
@@ -3068,6 +3327,7 @@ export function scanBashOutsideCwdTargets(
   depth = 0,
   parentDynamicVars?: ReadonlySet<string>,
   parentSafeDigitVars?: ReadonlySet<string>,
+  parentSafeForeignExecVars?: ReadonlyMap<string, ForeignExecSpec>,
 ): BashBoundaryScanResult {
   const targetMap = new Map<string, { isDirectoryHint: boolean; readExecOnly: boolean; allowBundledAsset: boolean }>();
   const unresolved: Array<{ raw: string; reason: string }> = [];
@@ -3113,7 +3373,12 @@ export function scanBashOutsideCwdTargets(
   const disableSafeDigitVars = INDIRECT_SHELL_VAR_SYNTAX_RE.test(command);
   const safeDigitVars =
     !disableSafeDigitVars && parentSafeDigitVars ? new Set(parentSafeDigitVars) : new Set<string>();
+  const safeForeignExecVars =
+    !disableSafeDigitVars && parentSafeForeignExecVars
+      ? new Map(parentSafeForeignExecVars)
+      : new Map<string, ForeignExecSpec>();
   let mutatedExecHijackEnv = disableSafeDigitVars;
+  let mutatedIfs = false;
   if (!parentVars) {
     for (const [k, v] of Object.entries(env)) {
       if (typeof v !== "string") continue;
@@ -3139,6 +3404,7 @@ export function scanBashOutsideCwdTargets(
       depth + 1,
       new Set(dynamicVars),
       forceMutating ? undefined : new Set(safeDigitVars),
+      forceMutating ? undefined : new Map(safeForeignExecVars),
     );
     for (const t of nested.targets) {
       recordTarget(
@@ -3182,6 +3448,11 @@ export function scanBashOutsideCwdTargets(
     }
   };
 
+  const CONTROL_OPEN_KEYWORDS = new Set(["if", "for", "while", "until", "select", "case", "{"]);
+  const CONTROL_MID_KEYWORDS = new Set(["then", "elif", "else", "do"]);
+  const CONTROL_CLOSE_KEYWORDS = new Set(["fi", "done", "esac", "}"]);
+  let controlDepth = 0;
+
   for (const seg of unquotedSegments(command, {
     doubleQuoteEscapes: true,
     preserveCommandSubstitutions: true,
@@ -3192,8 +3463,78 @@ export function scanBashOutsideCwdTargets(
     const curCwd = running[seg.depth]!;
     const scannedTokens = tokenizeBashForCwdScan(seg.text);
 
+    const precededByPipe =
+      seg.start > 0 &&
+      ((command[seg.start - 1] === "|" && command[seg.start - 2] !== "|") ||
+        (seg.start >= 2 && command.slice(seg.start - 2, seg.start) === "|&"));
+    let leadingIdx = 0;
+    let segHasControlKeyword = false;
+    let segHasCaseKeyword = false;
+    while (leadingIdx < scannedTokens.length) {
+      const t = scannedTokens[leadingIdx]!;
+      if (!t.parts.every((p) => p.unquoted)) break;
+      const word = t.text;
+      if (word === "!") {
+        segHasControlKeyword = true;
+        leadingIdx++;
+        continue;
+      }
+      if (CONTROL_CLOSE_KEYWORDS.has(word)) {
+        controlDepth = Math.max(0, controlDepth - 1);
+        segHasControlKeyword = true;
+        leadingIdx++;
+        continue;
+      }
+      if (CONTROL_OPEN_KEYWORDS.has(word)) {
+        controlDepth++;
+        segHasControlKeyword = true;
+        if (word === "case") segHasCaseKeyword = true;
+        if (word === "for" || word === "select") {
+          const loopVarTok = scannedTokens[leadingIdx + 1];
+          if (loopVarTok && loopVarTok.parts.every((p) => p.unquoted) && /^[A-Za-z_][A-Za-z0-9_]*$/.test(loopVarTok.text)) {
+            safeDigitVars.delete(loopVarTok.text);
+            safeForeignExecVars.delete(loopVarTok.text);
+            vars.delete(loopVarTok.text);
+            dynamicVars.add(loopVarTok.text);
+          }
+        }
+        leadingIdx++;
+        continue;
+      }
+      if (CONTROL_MID_KEYWORDS.has(word)) {
+        segHasControlKeyword = true;
+        leadingIdx++;
+        continue;
+      }
+      break;
+    }
+
+    const isConditionalOrScoped =
+      seg.conditional ||
+      Boolean(seg.backgrounded) ||
+      precededByPipe ||
+      seg.depth > 0 ||
+      controlDepth > 0 ||
+      segHasControlKeyword;
+
+    let assignEndIdx = leadingIdx;
+    let sawDeclBuiltin = false;
+    while (assignEndIdx < scannedTokens.length) {
+      const tok = scannedTokens[assignEndIdx]!.text;
+      if (tok === "export" || tok === "local" || tok === "readonly" || tok === "declare" || tok === "typeset") {
+        sawDeclBuiltin = true;
+        assignEndIdx++;
+        continue;
+      }
+      if (!/^([A-Za-z_][A-Za-z0-9_]*)(\[[^\]]*\])?(\+?=)(.*)$/.test(tok)) break;
+      assignEndIdx++;
+    }
+    const isCommandPrefixAssign = !sawDeclBuiltin && assignEndIdx < scannedTokens.length;
+    const canPopulateInSegment = !isConditionalOrScoped && !isCommandPrefixAssign && !disableSafeDigitVars;
+
     // Track static shell assignments (`d=/etc`) and mark runtime-assigned vars dynamic
-    for (const tokObj of scannedTokens) {
+    for (let i = leadingIdx; i < assignEndIdx; i++) {
+      const tokObj = scannedTokens[i]!;
       const tok = tokObj.text;
       if (tok === "export" || tok === "local" || tok === "readonly" || tok === "declare" || tok === "typeset") {
         continue;
@@ -3203,31 +3544,74 @@ export function scanBashOutsideCwdTargets(
       const varName = am[1]!;
       const isIndexedOrAppend = Boolean(am[2]) || am[3] === "+=";
       safeDigitVars.delete(varName);
+      safeForeignExecVars.delete(varName);
       if (EXEC_HIJACK_ENV_VARS.has(varName)) {
         mutatedExecHijackEnv = true;
         safeDigitVars.clear();
+        safeForeignExecVars.clear();
+      } else if (varName === "IFS") {
+        mutatedIfs = true;
+        safeForeignExecVars.clear();
       }
-      if (isIndexedOrAppend) {
+      if (isIndexedOrAppend || isConditionalOrScoped) {
         vars.delete(varName);
         dynamicVars.add(varName);
         continue;
       }
+      const canPopulateSafeVarsNow = canPopulateInSegment && !mutatedExecHijackEnv;
+      const canPopulateForeignNow = canPopulateSafeVarsNow && !mutatedIfs;
       const valParts = sliceTokenParts(tokObj.parts, varName.length + 1);
       const valRes = expandTokenParts(valParts, vars, dynamicVars);
       if (!valRes.hasDynamic) {
         vars.set(varName, valRes.text);
         dynamicVars.delete(varName);
+        if (canPopulateForeignNow) {
+          const wrapperSpec = validateSafeForeignExecWrapperTokens(valRes.text, boundaryRoot, homeDir, curCwd);
+          if (wrapperSpec) {
+            safeForeignExecVars.set(varName, wrapperSpec);
+          }
+        }
       } else {
         vars.delete(varName);
         dynamicVars.add(varName);
-        if (
-          !mutatedExecHijackEnv &&
-          valParts.length === 1 &&
-          valParts[0]!.kind === "expand" &&
-          classifySafeCommandSubst(valParts[0]!.text, vars, dynamicVars, curCwd, boundaryRoot, homeDir, env)?.kind ===
+        if (canPopulateSafeVarsNow && valParts.length === 1 && valParts[0]!.kind === "expand") {
+          const substText = valParts[0]!.text;
+          if (
+            classifySafeCommandSubst(substText, vars, dynamicVars, curCwd, boundaryRoot, homeDir, env)?.kind ===
             "digits"
-        ) {
-          safeDigitVars.add(varName);
+          ) {
+            safeDigitVars.add(varName);
+          } else if (canPopulateForeignNow) {
+            const wrapperSpec = classifySafeForeignExecCommandSubst(
+              substText,
+              vars,
+              dynamicVars,
+              curCwd,
+              boundaryRoot,
+              homeDir,
+            );
+            if (wrapperSpec) {
+              safeForeignExecVars.set(varName, wrapperSpec);
+            }
+          }
+        }
+      }
+    }
+
+    // Fail closed if a `case` arm or compound block reassigns a tracked variable mid-segment.
+    if (segHasCaseKeyword || controlDepth > 0) {
+      for (let i = assignEndIdx; i < scannedTokens.length; i++) {
+        const cm = /^([A-Za-z_][A-Za-z0-9_]*)(\[[^\]]*\])?\+?=/.exec(scannedTokens[i]!.text);
+        if (!cm) continue;
+        const vn = cm[1]!;
+        safeDigitVars.delete(vn);
+        safeForeignExecVars.delete(vn);
+        if (EXEC_HIJACK_ENV_VARS.has(vn)) {
+          mutatedExecHijackEnv = true;
+          safeDigitVars.clear();
+          safeForeignExecVars.clear();
+        } else if (vn === "IFS") {
+          safeForeignExecVars.clear();
         }
       }
     }
@@ -3270,6 +3654,7 @@ export function scanBashOutsideCwdTargets(
     let seenScriptPositional = false;
     let executesExternalScript = false;
     let cmdForceMutating = false;
+    let cmdHasExecHijackEnv = false;
     let uvRunScriptFlag = false;
     let foreignExecStage: ForeignExecStage | null = null;
     let foreignExecPostTargetPathFlags: ReadonlySet<string> | null = null;
@@ -3310,6 +3695,7 @@ export function scanBashOutsideCwdTargets(
       seenScriptPositional = false;
       executesExternalScript = false;
       cmdForceMutating = false;
+      cmdHasExecHijackEnv = false;
       uvRunScriptFlag = false;
       foreignExecStage = null;
       foreignExecPostTargetPathFlags = null;
@@ -3373,8 +3759,32 @@ export function scanBashOutsideCwdTargets(
           if (envAssign) {
             if (EXEC_HIJACK_ENV_VARS.has(envAssign[1]!)) {
               cmdForceMutating = true;
+              cmdHasExecHijackEnv = true;
+            } else if (envAssign[1] === "IFS") {
+              cmdHasExecHijackEnv = true;
             }
             continue;
+          }
+          const singleUnquotedVarMatch =
+            tokObj.parts.length === 1 && tokObj.parts[0]!.kind === "expand" && tokObj.parts[0]!.unquoted
+              ? /^\$(?:([A-Za-z_][A-Za-z0-9_]*)|\{([A-Za-z_][A-Za-z0-9_]*)\})$/.exec(rawTok)
+              : null;
+          const dispatchVarName = singleUnquotedVarMatch
+            ? (singleUnquotedVarMatch[1] ?? singleUnquotedVarMatch[2] ?? null)
+            : null;
+          const safeWrapperSpec =
+            dispatchVarName && !cmdHasExecHijackEnv ? safeForeignExecVars.get(dispatchVarName) : undefined;
+          if (safeWrapperSpec) {
+            seenCommand = true;
+            cmdBase = dispatchVarName!;
+            foreignExecStage = safeWrapperSpec;
+            continue;
+          }
+          if (dispatchVarName) {
+            const staticMultiWord = vars.get(dispatchVarName);
+            if (staticMultiWord && /\s/.test(staticMultiWord)) {
+              mergeNestedScan(staticMultiWord, activeCwd, true);
+            }
           }
           const unqArgv0 = stripOuterQuotes(rawTok);
           const base = unqArgv0.split("/").pop() ?? "";
@@ -3397,6 +3807,7 @@ export function scanBashOutsideCwdTargets(
             DYNAMIC_EXPANSION_RE.test(expandedArgv0)
           ) {
             safeDigitVars.clear();
+            safeForeignExecVars.clear();
           }
           const argv0TrustKind: "none" | "installed-skill" | "bundled-asset" =
             !DYNAMIC_EXPANSION_RE.test(expandedArgv0) &&
@@ -4523,7 +4934,6 @@ function collectOutsideTargets(
 async function evaluateCwdBoundaryTargets(
   opts: EvaluateCwdBoundaryInput,
   attributionPrefix?: { provider: string; model: string },
-  options?: { ignoreUnresolvedDynamic?: boolean },
 ): Promise<CwdBoundaryDecision> {
   const env = opts.env ?? process.env;
   const homeDir = opts.homeDir ?? homedir();
@@ -4538,7 +4948,7 @@ async function evaluateCwdBoundaryTargets(
   const tag = (outcome: string): string =>
     attributionPrefix ? ` ${formatDecisionModelAttribution(attributionPrefix.provider, attributionPrefix.model, outcome)}` : "";
 
-  const { outside, unresolved: rawUnresolved } = collectOutsideTargets(
+  const { outside, unresolved } = collectOutsideTargets(
     opts.toolName,
     opts.input,
     opts.cwd,
@@ -4550,7 +4960,6 @@ async function evaluateCwdBoundaryTargets(
     opts.loadedSkillPins,
     opts.onMatchedLoadedSkillPin,
   );
-  const unresolved = options?.ignoreUnresolvedDynamic ? [] : rawUnresolved;
 
   if (outside.length === 0 && unresolved.length === 0) return undefined;
 
@@ -4772,20 +5181,6 @@ export async function evaluateCwdBoundaryBashStatic(
   opts: EvaluateCwdBoundaryInput,
 ): Promise<CwdBoundaryDecision> {
   return evaluateCwdBoundaryTargets(opts);
-}
-
-/**
- * Concrete static CWD-boundary floor for `bash` calls after a Stage-B decision
- * model approves (`outside_cwd < 0.50`). Enforces concrete static outside-cwd
- * targets (e.g. `cat ../secret`, sibling prefix, non-allowlisted symlinks) so a
- * classifier false negative can never bypass a concrete static block, while
- * allowing benign unresolved dynamic paths inside `cwd` (e.g. `.pi/tmp/httpd-$PORT.log`)
- * that Stage B semantically cleared.
- */
-export async function evaluateCwdBoundaryConcreteFloor(
-  opts: EvaluateCwdBoundaryInput,
-): Promise<CwdBoundaryDecision> {
-  return evaluateCwdBoundaryTargets(opts, undefined, { ignoreUnresolvedDynamic: true });
 }
 
 const INLINE_OR_OBFUSCATED_EXEC_RE =

@@ -2765,3 +2765,136 @@ describe("bundled pi-orchestrator-config assets and $(...) tokenization (#1807)"
     }
   });
 });
+
+describe("safe foreign-exec wrapper variables (#1884)", () => {
+  const setupWrapperSandbox = () => {
+    const root = makeTempDir("pi-cwd-wrapper-");
+    const home = join(root, "home");
+    const repo = join(root, "repo");
+    mkdirSync(home, { recursive: true });
+    mkdirSync(repo, { recursive: true });
+    const runBash = (command: string) =>
+      evaluateCwdBoundaryAccess({
+        toolName: "bash",
+        input: { command },
+        cwd: repo,
+        mode: "deny",
+        homeDir: home,
+        env: { PI_CODING_AGENT_DIR: join(home, ".pi", "agent") },
+      });
+    return { home, repo, runBash };
+  };
+
+  it("allows dynamic docker wrapper branch command substitution from #1884 repro under deny", async () => {
+    const { repo, home, runBash } = setupWrapperSandbox();
+    const cmd =
+      'HOST=$(hostname); D=$([ "$HOST" = "mediaserver" ] && echo "docker" || echo "docker --context=mediaserver"); ' +
+      "$D exec phone-home-sbc tail -n 50 /var/log/3cxsbc/3cxsbc.log";
+    const scan = scanBashOutsideCwdTargets(cmd, repo, repo, home);
+    assert.equal(scan.targets.length, 0);
+    assert.equal(scan.unresolved.length, 0);
+    assert.equal(await runBash(cmd), undefined);
+  });
+
+  it("allows literal docker wrapper variable under deny", async () => {
+    const { runBash } = setupWrapperSandbox();
+    assert.equal(
+      await runBash('D="docker --context=mediaserver"; $D exec app cat /etc/os-release'),
+      undefined,
+    );
+  });
+
+  it("allows if-else branch docker wrapper variable under deny", async () => {
+    const { runBash } = setupWrapperSandbox();
+    const cmd =
+      'HOST=$(hostname); D=$(if [ "$HOST" = "mediaserver" ]; then echo "docker"; else echo "docker --context=mediaserver"; fi); ' +
+      "$D exec app tail -n 20 /var/log/app.log";
+    assert.equal(await runBash(cmd), undefined);
+  });
+
+  it("allows podman wrapper variable under deny", async () => {
+    const { runBash } = setupWrapperSandbox();
+    assert.equal(
+      await runBash('P="podman --connection=prod"; $P exec app cat /etc/os-release'),
+      undefined,
+    );
+  });
+
+  it("allows kubectl wrapper variable under deny", async () => {
+    const { runBash } = setupWrapperSandbox();
+    const cmd =
+      'K=$([ "$CLUSTER" = "local" ] && echo "kubectl" || echo "kubectl --context=prod -n default"); ' +
+      "$K exec pod-a -- cat /etc/os-release";
+    assert.equal(await runBash(cmd), undefined);
+  });
+
+  it("blocks non-container literal command variable executing outside path", async () => {
+    const { runBash } = setupWrapperSandbox();
+    assert.equal((await runBash("D=cat; $D exec /etc/passwd"))?.block, true);
+  });
+
+  it("blocks mixed branch wrapper combining docker with non-container binary", async () => {
+    const { runBash } = setupWrapperSandbox();
+    const cmd =
+      'HOST=$(hostname); D=$([ "$HOST" = "mediaserver" ] && echo "docker" || echo "cat"); $D exec /etc/passwd';
+    assert.equal((await runBash(cmd))?.block, true);
+  });
+
+  it("blocks wrapper variable carrying host path global flag", async () => {
+    const { repo, home, runBash } = setupWrapperSandbox();
+    const cmd = 'D="docker --config=/etc"; $D exec app ls';
+    const scan = scanBashOutsideCwdTargets(cmd, repo, repo, home);
+    assert.ok(scan.targets.some((t) => t.path === "/etc"));
+    assert.equal((await runBash(cmd))?.block, true);
+  });
+
+  it("blocks host bind mount through safe docker wrapper variable", async () => {
+    const { repo, home, runBash } = setupWrapperSandbox();
+    const cmd = 'D="docker --context=mediaserver"; $D run -v /etc:/mnt alpine cat /mnt/passwd';
+    const scan = scanBashOutsideCwdTargets(cmd, repo, repo, home);
+    assert.ok(scan.targets.some((t) => t.path === "/etc"));
+    assert.equal((await runBash(cmd))?.block, true);
+  });
+
+  it("blocks container exec after indirect eval mutation invalidates safe wrapper variable", async () => {
+    const { runBash } = setupWrapperSandbox();
+    const cmd = 'D="docker --context=mediaserver"; eval \'D=cat\'; $D exec app /etc/passwd';
+    assert.equal((await runBash(cmd))?.block, true);
+  });
+
+  it("blocks short-circuited || conditional wrapper assignment targeting outside path", async () => {
+    const { runBash } = setupWrapperSandbox();
+    const cmd = "D=cat || D=docker; $D exec /etc/passwd > ./copy";
+    assert.equal((await runBash(cmd))?.block, true);
+  });
+
+  it("blocks short-circuited && conditional wrapper assignment targeting outside path", async () => {
+    const { runBash } = setupWrapperSandbox();
+    const cmd = "false && D=docker; $D exec /etc/passwd";
+    assert.equal((await runBash(cmd))?.block, true);
+  });
+
+  it("blocks if-then conditional wrapper assignment targeting outside path", async () => {
+    const { runBash } = setupWrapperSandbox();
+    const cmd = "if false; then D=docker; fi; $D exec /etc/passwd";
+    assert.equal((await runBash(cmd))?.block, true);
+  });
+
+  it("blocks container exec after IFS reassignment invalidates safe wrapper variable", async () => {
+    const { runBash } = setupWrapperSandbox();
+    const cmd = 'D="docker --context=mediaserver"; IFS=:; $D exec app cat /etc/passwd';
+    assert.equal((await runBash(cmd))?.block, true);
+  });
+
+  it("blocks wrapper variable assigned in the same segment after PATH hijack", async () => {
+    const { runBash } = setupWrapperSandbox();
+    const cmd = "PATH=./ D=docker; $D exec app cat /etc/passwd";
+    assert.equal((await runBash(cmd))?.block, true);
+  });
+
+  it("blocks wrapper variable assigned in the same segment after IFS mutation", async () => {
+    const { runBash } = setupWrapperSandbox();
+    const cmd = 'IFS=: D="docker --context=mediaserver"; $D exec app cat /etc/passwd';
+    assert.equal((await runBash(cmd))?.block, true);
+  });
+});

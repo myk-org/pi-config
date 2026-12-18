@@ -59,7 +59,6 @@ import {
   augmentEscapingSymlinkMapForCommand,
   buildEscapingSymlinkMap,
   evaluateCwdBoundaryBashStatic,
-  evaluateCwdBoundaryConcreteFloor,
   handleDecisionFlaggedOutsideCwd,
   loadOutsideCwdAllowlists,
   resolveCwdBoundaryRoot,
@@ -72,7 +71,6 @@ import {
 } from "./project-settings.js";
 import {
   checkRestrictedFolderStageA,
-  evaluateRestrictedFolderConcreteFloor,
   evaluateRestrictedFolderStatic,
   handleDecisionFlaggedRestrictedBash,
   loadRestrictedFolders,
@@ -509,7 +507,9 @@ export async function evaluateBashTwoStage(
   }
 
   // 2. Settings / enforcement storage or restricted folders
-  //    (classifier flag OR concrete static restricted-folder floor — a classifier "no" never bypasses a concrete static match)
+  //    When the decision model succeeds, its `settings_or_restricted` verdict is authoritative
+  //    (Stage A already enforces exact settings/state-DB guards and supplies `restricted_folders`);
+  //    static fallback (`runStaticStageB`) applies only when disabled or on error/timeout.
   if (pRestricted >= BASH_STAGE_B_DECISION_THRESHOLD) {
     const restrictedDecision = await handleDecisionFlaggedRestrictedBash({
       toolName: "bash",
@@ -537,94 +537,45 @@ export async function evaluateBashTwoStage(
         attribution: attr,
       };
     }
-  } else if (rfStageA.folders.length > 0) {
-    const concreteRestrictedFloor = await evaluateRestrictedFolderConcreteFloor({
+  }
+
+  // 3. Outside working-directory boundary
+  //    When the decision model succeeds, its `outside_cwd` verdict is authoritative
+  //    (Stage A already supplied `workspace_cwd`, `outside_cwd_access`, `outside_cwd_allowlist`,
+  //    and `escaping_symlinks`); static fallback (`runStaticStageB`) applies only when disabled or on error/timeout.
+  if (stageAContext.outside_cwd_access !== "allow" && pOutside >= BASH_STAGE_B_DECISION_THRESHOLD) {
+    const cwdDecision = await handleDecisionFlaggedOutsideCwd({
       toolName: "bash",
       input: effectiveToolInput,
       cwd: input.cwd,
       sessionId: stageA.sessionId,
+      mode: stageAContext.outside_cwd_access,
+      allowlists: input.outsideAllowlists,
+      boundaryRoot: stageAContext.workspace_cwd,
       ui: input.ui,
-      restrictedFolders: rfStageA.folders,
-      dbPath: input.dbPath,
-      hmacKeyPath: input.hmacKeyPath,
       homeDir: input.homeDir,
       env,
       log,
+      provider: res.provider,
+      model: res.model,
+      probability: pOutside,
+      escapingSymlinks: stageAContext.escaping_symlinks,
     });
-    if (concreteRestrictedFloor) {
-      const attr = formatDecisionModelAttribution(res.provider, res.model, "denied:restricted_folder_static_floor");
+    if (cwdDecision) {
+      const attr = formatDecisionModelAttribution(res.provider, res.model, "denied:outside_cwd");
       recordBlock();
       return {
         action: "block",
-        reason: `${concreteRestrictedFloor.reason} ${attr}`,
+        reason: cwdDecision.reason,
         stageBSource: "decision_model",
         attribution: attr,
       };
     }
   }
 
-  // 3. Outside working-directory boundary
-  //    (classifier flag OR concrete static outside-cwd floor — concrete escapes like `cat ../secret`
-  //    are never bypassed by a classifier "no", while benign unresolved dynamic paths like `.pi/tmp/httpd-$PORT.log`
-  //    stay allowed when Stage B clears them)
-  if (stageAContext.outside_cwd_access !== "allow") {
-    if (pOutside >= BASH_STAGE_B_DECISION_THRESHOLD) {
-      const cwdDecision = await handleDecisionFlaggedOutsideCwd({
-        toolName: "bash",
-        input: effectiveToolInput,
-        cwd: input.cwd,
-        sessionId: stageA.sessionId,
-        mode: stageAContext.outside_cwd_access,
-        allowlists: input.outsideAllowlists,
-        boundaryRoot: stageAContext.workspace_cwd,
-        ui: input.ui,
-        homeDir: input.homeDir,
-        env,
-        log,
-        provider: res.provider,
-        model: res.model,
-        probability: pOutside,
-        escapingSymlinks: stageAContext.escaping_symlinks,
-      });
-      if (cwdDecision) {
-        const attr = formatDecisionModelAttribution(res.provider, res.model, "denied:outside_cwd");
-        recordBlock();
-        return {
-          action: "block",
-          reason: cwdDecision.reason,
-          stageBSource: "decision_model",
-          attribution: attr,
-        };
-      }
-    } else {
-      const concreteCwdFloor = await evaluateCwdBoundaryConcreteFloor({
-        toolName: "bash",
-        input: effectiveToolInput,
-        cwd: input.cwd,
-        sessionId: stageA.sessionId,
-        mode: stageAContext.outside_cwd_access,
-        allowlists: input.outsideAllowlists,
-        boundaryRoot: stageAContext.workspace_cwd,
-        ui: input.ui,
-        homeDir: input.homeDir,
-        env,
-        log,
-      });
-      if (concreteCwdFloor) {
-        const attr = formatDecisionModelAttribution(res.provider, res.model, "denied:outside_cwd_static_floor");
-        recordBlock();
-        return {
-          action: "block",
-          reason: `${concreteCwdFloor.reason} ${attr}`,
-          stageBSource: "decision_model",
-          attribution: attr,
-        };
-      }
-    }
-  }
-
   // 4. Dangerous / destructive commands
-  //    (classifier flag OR concrete static DANGEROUS_RULES floor — a classifier "no" never overrides `rm -rf /`)
+  //    When the decision model succeeds, its `dangerous_command` verdict is authoritative;
+  //    static fallback (`runStaticStageB`) applies only when disabled or on error/timeout.
   if (pDangerous >= BASH_STAGE_B_DECISION_THRESHOLD) {
     const dangerDecision = await handleDecisionFlaggedDangerousBash({
       command: effectiveCommand,
@@ -643,18 +594,6 @@ export async function evaluateBashTwoStage(
       return {
         action: "block",
         reason: dangerDecision.reason,
-        stageBSource: "decision_model",
-        attribution: attr,
-      };
-    }
-  } else {
-    const staticDangerFloor = await evaluateBashStageBStatic(input, stageA);
-    if (staticDangerFloor.action === "block") {
-      const attr = formatDecisionModelAttribution(res.provider, res.model, "denied:dangerous_command_static_floor");
-      recordBlock();
-      return {
-        action: "block",
-        reason: `${staticDangerFloor.reason} ${attr}`,
         stageBSource: "decision_model",
         attribution: attr,
       };
