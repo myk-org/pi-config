@@ -85,6 +85,12 @@ def test_phase_1_stops_when_hooks_payload_missing_or_malformed() -> None:
 # --- Phase 1: --dry-run hook preview (reported before any validation stop) ---
 
 
+def test_phase_1_dry_run_preview_precedes_validation_stop() -> None:
+    """Contract: the --dry-run hook preview is printed before the Phase 1 stop rule."""
+    section = _phase_1_section(_prompt())
+    assert section.index("Dry-run hook preview (before any validation stop)") < section.index("**Stop rule:**")
+
+
 def test_phase_1_dry_run_preview_never_executes_hooks() -> None:
     """Contract: the --dry-run preview never executes either hook."""
     section = _phase_1_section(_prompt())

@@ -133,7 +133,7 @@ export function buildGuardedEnv(baseEnv = process.env) {
     env.TMPDIR = "/tmp";
   }
   // Isolate global AFK presence so tests never fail closed when the host session is in `/afk`.
-  if (!env.PI_AFK_FILE) {
+  if (!env.PI_AFK_FILE?.trim()) {
     env.PI_AFK_FILE = path.join(
       env.TMPDIR || os.tmpdir(),
       `pi-guarded-afk-${process.pid}-${crypto.randomBytes(4).toString("hex")}.json`,
@@ -205,7 +205,7 @@ export function runGuardedTests(argv, options = {}) {
   log.debug("guarded_tests_start", { cmd, argc: args.length, guardedCount: guardedPaths.length });
 
   const childEnv = buildGuardedEnv(env);
-  const autoAfkFile = !env.PI_AFK_FILE ? childEnv.PI_AFK_FILE : null;
+  const autoAfkFile = !env.PI_AFK_FILE?.trim() ? childEnv.PI_AFK_FILE : null;
   let result;
   try {
     result = spawn(cmd, args, { cwd, env: childEnv, stdio: options.stdio ?? "inherit" });
