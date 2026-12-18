@@ -28,20 +28,22 @@ import { createBridgedUi, type BridgedUi } from "../shared/ui-bridge.js";
 import { buildAfkDeferredApprovalNote, getAfkState } from "./afk-state.js";
 import type { BashPolicyUi } from "./bash-policy.js";
 import { CONFIRM_BRIDGE_SOCK_ENV, CONFIRM_BRIDGE_TOKEN_ENV } from "./subagent-child-spec.js";
-import { getProjectTmpDir } from "./utils.js";
 
 const log = createLogger("subagent_confirm_bridge");
 
 export { CONFIRM_BRIDGE_SOCK_ENV, CONFIRM_BRIDGE_TOKEN_ENV };
 
 const MAX_LINE_BYTES = 64 * 1024;
+const MAX_TITLE_CHARS = 1024;
+const MAX_OPTIONS_COUNT = 8;
+const MAX_OPTION_CHARS = 256;
 const SERVER_HEADER_TIMEOUT_MS = 5_000;
 const DEFAULT_SELECT_TIMEOUT_MS = 300_000;
 const DEFAULT_NOTIFY_TIMEOUT_MS = 5_000;
 const CONNECT_RETRY_DELAY_MS = 15;
 const MAX_CONNECT_RETRIES = 4;
 /** Safe margin under macOS (104) and Linux (108) `sockaddr_un.sun_path` limits. */
-const UNIX_SOCK_MAX_BYTES = 100;
+const UNIX_SOCK_MAX_BYTES = 95;
 
 export interface SubagentConfirmTokenInput {
   agentName: string;
@@ -63,7 +65,7 @@ export interface SubagentConfirmBridgeServerOptions {
   getLiveCtx: () => any | null;
   /** Optional shared BridgedUi instance (defaults to `createBridgedUi(pi)`). */
   bridgedUi?: BridgedUi;
-  /** Optional socket directory override (defaults to `getProjectTmpDir(cwd)`). */
+  /** Optional socket directory override (defaults to parent session `<cwd>/.pi/run`). */
   socketDir?: string;
   /** Optional parent process environment override for `hasInteractiveTui` checks (defaults to `process.env`). */
   parentEnv?: NodeJS.ProcessEnv;
@@ -82,12 +84,25 @@ export interface SubagentConfirmBridgeServer {
 export interface ParentConfirmBridgeUiOptions {
   /** Environment override (defaults to `process.env`). */
   env?: NodeJS.ProcessEnv;
+  /**
+   * Delete bridge credentials from `env` after capturing them in closure memory.
+   * Defaults to `true` when reading `process.env`, and `false` for explicit test env objects.
+   */
+  consumeEnv?: boolean;
   /** Invoked when the parent denies a prompt because parent AFK mode is active. */
   onAfkNote?: (note: string) => void;
   /** Timeout for interactive `select` round-trip in ms (default 300_000). */
   selectTimeoutMs?: number;
   /** Timeout for `notify` round-trip in ms (default 5_000). */
   notifyTimeoutMs?: number;
+}
+
+export interface ParentConfirmBridgeUi extends BashPolicyUi {
+  select(
+    title: string,
+    options: string[],
+    callOpts?: { onAfkNote?: (note: string) => void },
+  ): Promise<string | undefined>;
 }
 
 interface TokenRecord {
@@ -97,6 +112,7 @@ interface TokenRecord {
   mode: "sync" | "async";
   cwd: string;
   revoked: boolean;
+  activeSelects: number;
   sockets: Set<net.Socket>;
   abortControllers: Set<AbortController>;
   detachAbort?: () => void;
@@ -106,36 +122,53 @@ type BridgeResponse =
   | { ok: true; value?: string | null }
   | { ok: false; error: string; afkNote?: string };
 
-function resolveSocketPath(baseDir: string): string {
+interface ResolvedSocketLocation {
+  socketPath: string;
+  ownedFallbackDir: string | null;
+}
+
+/** Strip ASCII control chars (preserving `\n` when allowed) and cap string length. */
+function sanitizeBridgeText(raw: string, maxChars: number, allowNewline: boolean): string {
+  const normalized = allowNewline ? raw.replace(/\r\n/g, "\n") : raw;
+  const cleaned = allowNewline
+    ? normalized.replace(/[\x00-\x09\x0b-\x1f\x7f]/g, "")
+    : normalized.replace(/[\x00-\x1f\x7f]/g, "");
+  return cleaned.slice(0, maxChars);
+}
+
+function resolveSocketPath(baseDir: string): ResolvedSocketLocation {
   const hex6 = crypto.randomBytes(6).toString("hex");
   if (process.platform === "win32") {
-    return `\\\\.\\pipe\\pi-subagent-confirm-${process.pid}-${hex6}`;
+    return {
+      socketPath: `\\\\.\\pipe\\pi-subagent-confirm-${process.pid}-${hex6}`,
+      ownedFallbackDir: null,
+    };
   }
 
-  fs.mkdirSync(baseDir, { recursive: true });
   const primary = path.join(baseDir, `subagent-confirm-${process.pid}-${hex6}.sock`);
   if (Buffer.byteLength(primary, "utf8") <= UNIX_SOCK_MAX_BYTES) {
-    return primary;
+    fs.mkdirSync(baseDir, { recursive: true, mode: 0o700 });
+    return { socketPath: primary, ownedFallbackDir: null };
   }
 
   const compact = path.join(baseDir, `scb-${process.pid}-${hex6.slice(0, 8)}.sock`);
   if (Buffer.byteLength(compact, "utf8") <= UNIX_SOCK_MAX_BYTES) {
-    return compact;
+    fs.mkdirSync(baseDir, { recursive: true, mode: 0o700 });
+    return { socketPath: compact, ownedFallbackDir: null };
   }
 
-  // Deep worktree paths can exceed sun_path limits (~104-108 bytes); fall back to a
-  // user-private 0o700 directory under os.tmpdir() so bind never fails with EINVAL.
-  const uidTag = typeof process.getuid === "function" ? String(process.getuid()) : String(process.pid);
-  const fallbackDir = path.join(os.tmpdir(), `pi-scb-${uidTag}`);
-  fs.mkdirSync(fallbackDir, { recursive: true, mode: 0o700 });
+  // Deep worktree paths can exceed sun_path limits (~104-108 bytes); create an
+  // exclusive randomized 0o700 temp directory instead of a predictable /tmp path.
+  const fallbackDir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-scb-"));
   try {
-    if (!fs.lstatSync(fallbackDir).isSymbolicLink()) {
-      fs.chmodSync(fallbackDir, 0o700);
-    }
+    fs.chmodSync(fallbackDir, 0o700);
   } catch {
     /* best-effort */
   }
-  return path.join(fallbackDir, `scb-${process.pid}-${hex6}.sock`);
+  return {
+    socketPath: path.join(fallbackDir, "b.sock"),
+    ownedFallbackDir: fallbackDir,
+  };
 }
 
 function sendJsonLine(socket: net.Socket, payload: BridgeResponse): void {
@@ -160,6 +193,7 @@ export function createSubagentConfirmBridgeServer(
   const allSockets = new Set<net.Socket>();
   let server: net.Server | null = null;
   let socketPath: string | null = null;
+  let ownedFallbackDir: string | null = null;
   let readyPromise: Promise<void> = Promise.resolve();
   let closed = false;
   let exitListenerAttached = false;
@@ -181,14 +215,27 @@ export function createSubagentConfirmBridgeServer(
     return matched;
   }
 
-  function unlinkSocketFile(): void {
-    if (!socketPath || process.platform === "win32") return;
-    try {
-      fs.unlinkSync(socketPath);
-    } catch (err: unknown) {
-      if ((err as NodeJS.ErrnoException)?.code !== "ENOENT") {
-        log.debug("confirm_bridge_unlink_failed", {
-          socketPath,
+  function cleanupSocketArtifacts(): void {
+    if (socketPath && process.platform !== "win32") {
+      try {
+        fs.unlinkSync(socketPath);
+      } catch (err: unknown) {
+        if ((err as NodeJS.ErrnoException)?.code !== "ENOENT") {
+          log.debug("confirm_bridge_unlink_failed", {
+            socketPath,
+            error: err instanceof Error ? err.message : String(err),
+          });
+        }
+      }
+    }
+    if (ownedFallbackDir) {
+      const dirToRemove = ownedFallbackDir;
+      ownedFallbackDir = null;
+      try {
+        fs.rmSync(dirToRemove, { recursive: true, force: true });
+      } catch (err: unknown) {
+        log.debug("confirm_bridge_fallback_rmdir_failed", {
+          dir: dirToRemove,
           error: err instanceof Error ? err.message : String(err),
         });
       }
@@ -242,7 +289,7 @@ export function createSubagentConfirmBridgeServer(
         /* best-effort */
       }
     }
-    unlinkSocketFile();
+    cleanupSocketArtifacts();
     if (exitListenerAttached) {
       exitListenerAttached = false;
       process.removeListener("exit", onProcessExit);
@@ -290,14 +337,15 @@ export function createSubagentConfirmBridgeServer(
     });
 
     if (msg.type === "notify") {
-      const message = typeof msg.message === "string" ? msg.message : "";
+      const message =
+        typeof msg.message === "string" ? sanitizeBridgeText(msg.message, MAX_TITLE_CHARS, true) : "";
       const rawLevel = msg.level;
       const level: "info" | "warning" | "error" =
         rawLevel === "warning" || rawLevel === "error" ? rawLevel : "info";
       const parentCtx = options.getLiveCtx();
       if (hasInteractiveTui(parentCtx, options.parentEnv) && typeof parentCtx?.ui?.notify === "function" && message) {
         try {
-          parentCtx.ui.notify(`[${rec.agentName}] ${message}`, level);
+          parentCtx.ui.notify(`[${sanitizeBridgeText(rec.agentName, 128, false)}] ${message}`, level);
         } catch (err) {
           log.debug("confirm_bridge_notify_failed", {
             agent: rec.agentName,
@@ -320,8 +368,23 @@ export function createSubagentConfirmBridgeServer(
         return;
       }
 
-      const title = msg.title;
-      const selectOptions = msg.options as string[];
+      const selectOptions = (msg.options as string[])
+        .slice(0, MAX_OPTIONS_COUNT)
+        .map((opt) => sanitizeBridgeText(opt, MAX_OPTION_CHARS, false))
+        .filter((opt) => opt.length > 0);
+      if (selectOptions.length === 0) {
+        sendJsonLine(socket, { ok: false, error: "invalid_request" });
+        return;
+      }
+
+      if (rec.activeSelects >= 1) {
+        log.warn("confirm_bridge_concurrent_select_rejected", { agent: rec.agentName });
+        sendJsonLine(socket, { ok: false, error: "busy" });
+        return;
+      }
+      rec.activeSelects++;
+
+      const title = sanitizeBridgeText(msg.title, MAX_TITLE_CHARS, true);
       let disconnected = socket.destroyed;
       const promptAc = new AbortController();
       rec.abortControllers.add(promptAc);
@@ -370,7 +433,9 @@ export function createSubagentConfirmBridgeServer(
             return;
           }
 
-          const prefixedTitle = `[Subagent: ${rec.agentName}]\n${title}`;
+          const headerAgent = sanitizeBridgeText(rec.agentName, 128, false);
+          const headerCwd = sanitizeBridgeText(rec.cwd, 512, false);
+          const prefixedTitle = `[Subagent: ${headerAgent} · ${rec.mode} · ${headerCwd}]\n${title}`;
           const selectPromise = Promise.resolve(
             bridgedUi.select(parentCtx, prefixedTitle, selectOptions, {
               blockedKind: "permission",
@@ -385,16 +450,21 @@ export function createSubagentConfirmBridgeServer(
             return;
           }
 
-          if (outcome === undefined) {
-            const afkAfter = getAfkState(parentCtx);
-            if (afkAfter.afkActive) {
-              sendJsonLine(socket, {
-                ok: false,
-                error: "afk",
-                afkNote: buildAfkDeferredApprovalNote(afkAfter),
-              });
-              return;
-            }
+          // Re-check interactive TUI and AFK state even when a selection resolved.
+          const liveCtxAfter = options.getLiveCtx();
+          if (!hasInteractiveTui(liveCtxAfter, options.parentEnv)) {
+            sendJsonLine(socket, { ok: false, error: "no_ui" });
+            return;
+          }
+
+          const afkAfter = getAfkState(liveCtxAfter);
+          if (afkAfter.afkActive) {
+            sendJsonLine(socket, {
+              ok: false,
+              error: "afk",
+              afkNote: buildAfkDeferredApprovalNote(afkAfter),
+            });
+            return;
           }
 
           sendJsonLine(socket, { ok: true, value: outcome ?? null });
@@ -407,6 +477,7 @@ export function createSubagentConfirmBridgeServer(
             sendJsonLine(socket, { ok: false, error: "prompt_failed" });
           }
         } finally {
+          rec.activeSelects = Math.max(0, rec.activeSelects - 1);
           rec.abortControllers.delete(promptAc);
           socket.removeListener("close", onDisconnect);
           socket.removeListener("error", onDisconnect);
@@ -498,15 +569,18 @@ export function createSubagentConfirmBridgeServer(
     });
   }
 
-  function ensureListening(cwd: string): string {
+  function ensureListening(): string {
     if (server && socketPath) return socketPath;
     if (closed) {
       throw new Error("Subagent confirm bridge server is closed");
     }
 
-    const baseDir = options.socketDir ?? getProjectTmpDir(cwd);
-    const resolvedPath = resolveSocketPath(baseDir);
+    const parentCwd = options.getLiveCtx()?.cwd || process.cwd();
+    const baseDir = options.socketDir ?? path.join(parentCwd, ".pi", "run");
+    const resolved = resolveSocketPath(baseDir);
+    const resolvedPath = resolved.socketPath;
     socketPath = resolvedPath;
+    ownedFallbackDir = resolved.ownedFallbackDir;
 
     const srv = net.createServer((socket) => handleConnection(socket));
     server = srv;
@@ -541,8 +615,15 @@ export function createSubagentConfirmBridgeServer(
       });
     });
 
-    srv.listen(resolvedPath);
-    srv.unref();
+    try {
+      srv.listen(resolvedPath);
+      srv.unref();
+    } catch (err) {
+      server = null;
+      cleanupSocketArtifacts();
+      socketPath = null;
+      throw err;
+    }
 
     if (!exitListenerAttached) {
       exitListenerAttached = true;
@@ -558,7 +639,7 @@ export function createSubagentConfirmBridgeServer(
 
   return {
     issueToken(input: SubagentConfirmTokenInput): IssuedConfirmBridgeToken {
-      const sock = ensureListening(input.cwd);
+      const sock = ensureListening();
       const token = crypto.randomBytes(32).toString("hex");
       const rec: TokenRecord = {
         token,
@@ -567,6 +648,7 @@ export function createSubagentConfirmBridgeServer(
         mode: input.mode,
         cwd: input.cwd,
         revoked: false,
+        activeSelects: 0,
         sockets: new Set(),
         abortControllers: new Set(),
       };
@@ -744,12 +826,17 @@ function sendBridgeRequest(
  */
 export function createParentConfirmBridgeUi(
   options?: ParentConfirmBridgeUiOptions,
-): BashPolicyUi | null {
+): ParentConfirmBridgeUi | null {
   const env = options?.env ?? process.env;
   if (env.PI_SUBAGENT_CHILD !== "1") return null;
 
   const sockPath = (env[CONFIRM_BRIDGE_SOCK_ENV] ?? "").trim();
   const token = (env[CONFIRM_BRIDGE_TOKEN_ENV] ?? "").trim();
+  const shouldConsume = options?.consumeEnv ?? (options?.env === undefined || env === process.env);
+  if (shouldConsume) {
+    delete env[CONFIRM_BRIDGE_SOCK_ENV];
+    delete env[CONFIRM_BRIDGE_TOKEN_ENV];
+  }
   if (!sockPath || !token) return null;
 
   const selectTimeoutMs =
@@ -762,7 +849,11 @@ export function createParentConfirmBridgeUi(
       : DEFAULT_NOTIFY_TIMEOUT_MS;
 
   return {
-    async select(title: string, selectOptions: string[]): Promise<string | undefined> {
+    async select(
+      title: string,
+      selectOptions: string[],
+      callOpts?: { onAfkNote?: (note: string) => void },
+    ): Promise<string | undefined> {
       const resp = await sendBridgeRequest(
         sockPath,
         { token, type: "select", title, options: selectOptions },
@@ -772,7 +863,7 @@ export function createParentConfirmBridgeUi(
       if (!resp.ok) {
         if (resp.error === "afk" && typeof resp.afkNote === "string" && resp.afkNote.trim()) {
           try {
-            options?.onAfkNote?.(resp.afkNote);
+            (callOpts?.onAfkNote ?? options?.onAfkNote)?.(resp.afkNote);
           } catch {
             /* best-effort */
           }

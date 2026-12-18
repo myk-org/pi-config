@@ -545,7 +545,16 @@ export async function runSingleAgent(
     };
   }
 
-  const issuedConfirmBridge = issueConfirmBridgeToken?.(agentName, cwd, signal);
+  let issuedConfirmBridge: IssuedConfirmBridgeToken | undefined;
+  try {
+    issuedConfirmBridge = issueConfirmBridgeToken?.(agentName, cwd, signal);
+  } catch (err) {
+    log.warn("confirm_bridge_issue_failed", {
+      agent: agentName,
+      mode: "sync",
+      error: err instanceof Error ? err.message : String(err),
+    });
+  }
   let spec: ReturnType<typeof buildSubagentChildSpec>;
   try {
     spec = buildSubagentChildSpec({

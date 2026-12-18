@@ -116,11 +116,30 @@ Read-only commands with dangerous patterns in args are also excluded from confir
 
 ## Subagent Parent Confirmation Bridge (`subagent-confirm-bridge.ts`)
 
-Sync and async subagents run with `PI_SUBAGENT_CHILD=1` and no local terminal UI. When an interactive TUI parent (`hasInteractiveTui(ctx)`) spawns a non-background subagent (never `fireAndForget`, cron, dream, or `pr-retro`), the parent lazily binds a `0o600` local Unix domain socket under `.pi/tmp/subagent-confirm-<pid>-<hex>.sock` (falling back to a `0o700` per-user directory in `os.tmpdir()` if a deep worktree path would exceed `sun_path` limits) and passes per-spawn `__PI_CONFIRM_BRIDGE_SOCK` and 32-byte hex `__PI_CONFIRM_BRIDGE_TOKEN` env vars:
+Sync and async subagents run with `PI_SUBAGENT_CHILD=1` and no local terminal UI. When an interactive TUI parent
+(`hasInteractiveTui(ctx)`) spawns a non-background subagent (never `fireAndForget`, cron, dream, or `pr-retro`), the
+parent lazily binds a `0o600` local Unix domain socket under its own `.pi/run/subagent-confirm-<pid>-<hex>.sock`
+(`0o700` dir, falling back to an exclusive randomized `0o700` `mkdtempSync` directory `pi-scb-*/b.sock` under
+`os.tmpdir()` when the primary path exceeds `sun_path` limits) and passes per-spawn `__PI_CONFIRM_BRIDGE_SOCK` and
+32-byte hex `__PI_CONFIRM_BRIDGE_TOKEN` env vars:
 
-- **Token lifecycle & scoping:** Verified in constant time via `crypto.timingSafeEqual`, revoked unconditionally in sync `finally` and async `exit`/`error`/`kill`/completion handlers, scrubbed from inherited `process.env` by `buildSubagentChildSpec()` so nested children never receive credentials, and cleaned up on `session_shutdown` and process exit.
-- **Parent-side serialization & live checks:** Concurrent subagent prompts serialize through a FIFO queue, re-check `hasInteractiveTui(parentCtx)` and `getAfkState(parentCtx)` live before opening each dialog, prefix titles with `[Subagent: <agentName>]`, and render through `bridgedUi.select(..., { blockedKind: "permission" })` (TUI + PiDash + Discord + voice). Child disconnects abort the active dialog without wedging queued prompts.
-- **Fail-closed child adapter:** `createParentConfirmBridgeUi()` in `enforcement.ts` returns `null` when env vars are absent or outside `PI_SUBAGENT_CHILD=1`, enforces bounded timeouts (300 s `select`, 5 s `notify`) and a 64 KiB line cap, fails closed (`undefined`) on any error/disconnect/`unauthorized`/`no_ui`/`afk`, and preserves parent AFK deferral notes via `withAfkDeferredNote`. `ask_user` remains blocked in subagents.
+- **Token lifecycle & scoping:** Verified in constant time via `crypto.timingSafeEqual`, revoked unconditionally in
+  sync `finally` and every async completion/failure/phantom/timeout/kill/shutdown path, scrubbed from inherited
+  `process.env` by `buildSubagentChildSpec()` so nested children never receive credentials, and cleaned up (socket +
+  owned fallback dir) on `session_shutdown` and process exit. Bridge setup/issue errors degrade gracefully to
+  headless fail-closed spawns without aborting subagent creation.
+- **Parent-side serialization & live checks:** Concurrent subagent prompts serialize through a FIFO queue with at
+  most 1 in-flight/queued `select` per token (rejecting duplicates with `busy`), cap and strip control chars from
+  titles (1024 chars, `\n` preserved) and options (8 max, 256 chars each), re-check `hasInteractiveTui(parentCtx)`
+  and `getAfkState(parentCtx)` live both before AND after opening each dialog, prefix titles with
+  `[Subagent: <agentName> · <mode> · <cwd>]`, and render through `bridgedUi.select(..., { blockedKind: "permission" })`
+  (TUI + PiDash + Discord + voice). Child disconnects abort the active dialog without wedging queued prompts.
+- **Fail-closed child adapter:** `createParentConfirmBridgeUi()` in `enforcement.ts` captures and immediately deletes
+  `__PI_CONFIRM_BRIDGE_SOCK` and `__PI_CONFIRM_BRIDGE_TOKEN` from `process.env` into closure memory (cached as a
+  singleton across tool calls) so LLM-spawned `bash` subprocesses never inherit bridge credentials. It returns `null`
+  when env vars are absent or outside `PI_SUBAGENT_CHILD=1`, enforces bounded timeouts (300 s `select`, 5 s `notify`)
+  and a 64 KiB line cap, fails closed (`undefined`) on any error/disconnect/`unauthorized`/`busy`/`no_ui`/`afk`, and
+  preserves parent AFK deferral notes via `withAfkDeferredNote`. `ask_user` remains blocked in subagents.
 
 ## Argv and mode guards
 
@@ -252,7 +271,7 @@ instead of assuming sole ownership.
 | `session_shutdown` | `extensions/coms/coms-wrapper.ts` → `coms-p2p.ts` (`ComsPeerRuntime.stop()`) | Unsubscribes the single `pidash:request-commands` listener and calls `runtime.stop()`, which stops watchers/timers, broadcasts `"leaving"` presence, closes P2P socket/server and ping worker, unsubscribes malformed-recovery abort listener, removes `SIGINT`/`SIGTERM` handlers, and clears UI widget/status while preserving persisted reload state. | Reload cleans up old sockets and reactivates directly via `ComsPeerRuntime.start()` on `session_start` (`reason: "reload"`). |
 | `session_shutdown` | `extensions/openai-compatible-discovery/index.ts` | `restoreSources()` aborts in-flight discovery requests, increments `lifecycleGeneration`, unregisters augmented providers. | — |
 | `session_shutdown` | `extensions/orchestrator/index.ts` | Unregisters its session workload slot in `extensions/shared/session-bridge.ts` and clears `liveSessionCtx` so torn-down runtimes do not serve coms drilldowns or bridged prompts from dead getters. | — |
-| `session_shutdown` | `extensions/orchestrator/subagent-confirm-bridge.ts` | Revokes all active per-spawn tokens, aborts active bridged prompts, closes the Unix domain socket server, and unlinks its `0o600` socket file. | Also runs on `process.once("exit")`. |
+| `session_shutdown` | `extensions/orchestrator/subagent-confirm-bridge.ts` | Revokes all active per-spawn tokens, aborts active bridged prompts, closes the Unix domain socket server, unlinks its `0o600` socket file, and removes any owned `pi-scb-*` fallback dir. | Also runs on `process.once("exit")`. |
 | `session_shutdown` | `extensions/orchestrator/async-agents.ts` | Flushes buffered coalesced deliveries (and clears coalesce timer), nulls `asyncState.lastCtx`, stops poller interval and FS watcher, unsubscribes sync-run listener, calls `abortAllSyncAgentRuns()`. | — |
 | `session_shutdown` | `extensions/orchestrator/cron.ts` | `cleanupRuntime()` clears timers/watchers and releases durable leader locks; unlinks session cron file on `reason` in `["new", "fork", "quit"]`. | Preserves session cron file on `reload`/`resume`. |
 | `session_shutdown` | `extensions/orchestrator/dreaming.ts` | Stops auto-dream timer; spawns `runDreamAsync()` on `quit` (or unset `reason`). | Skipped when `shouldSkipOneshotShutdownDream(lastCtx?.mode)`, `dreamInFlight`, or `reason !== "quit"`. |

@@ -10,6 +10,7 @@ import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
 import * as fs from "node:fs";
 import * as net from "node:net";
+import * as os from "node:os";
 import * as path from "node:path";
 import { makeFileTempDir, makeTempDir } from "../helpers/temp-dirs.js";
 import {
@@ -21,7 +22,11 @@ import {
 } from "../../../extensions/orchestrator/subagent-confirm-bridge.js";
 import { buildSubagentChildSpec } from "../../../extensions/orchestrator/subagent-child-spec.js";
 import { activateAfk, deactivateAfk } from "../../../extensions/orchestrator/afk-state.js";
-import { handleDecisionFlaggedDangerousBash } from "../../../extensions/orchestrator/bash-policy.js";
+import { registerAskUser } from "../../../extensions/orchestrator/ask-user.js";
+import {
+  clearDangerousSessionApprovals,
+  handleDecisionFlaggedDangerousBash,
+} from "../../../extensions/orchestrator/bash-policy.js";
 import { registerEnforcement } from "../../../extensions/orchestrator/enforcement.js";
 import { registerAsyncAgents } from "../../../extensions/orchestrator/async-agents.js";
 import {
@@ -29,7 +34,7 @@ import {
   getGlobalSettingsPath,
   setGlobalSettingsPath,
 } from "../../../extensions/orchestrator/project-settings.js";
-import type { BridgedUi } from "../../../extensions/shared/ui-bridge.js";
+import { createBridgedUi, type BridgedUi } from "../../../extensions/shared/ui-bridge.js";
 
 const openServers: SubagentConfirmBridgeServer[] = [];
 const ambientEnv = new Map<string, string | undefined>();
@@ -169,9 +174,37 @@ describe("subagent confirmation bridge over Unix domain sockets (#1879)", () => 
     const chosen = await ui.select("Run sudo apt update?", ["Allow once", "No"]);
     assert.equal(chosen, "Allow once");
     assert.equal(seen.length, 1);
-    assert.equal(seen[0].title, "[Subagent: backend-developer]\nRun sudo apt update?");
+    assert.equal(seen[0].title, `[Subagent: backend-developer · sync · ${tmpDir}]\nRun sudo apt update?`);
     assert.deepEqual(seen[0].options, ["Allow once", "No"]);
     assert.equal(seen[0].blockedKind, "permission");
+  });
+
+  it("includes child mode alongside cwd in parent prompt header", async () => {
+    const parentDir = makeTempDir("scb-header-parent-");
+    const childDir = makeTempDir("scb-header-child-");
+    const { pi } = createMockPi();
+    const { ctx } = createInteractiveCtx(parentDir);
+    let capturedTitle = "";
+
+    const server = createSubagentConfirmBridgeServer(pi, {
+      getLiveCtx: () => ctx,
+      socketDir: parentDir,
+      bridgedUi: createMockBridgedUi(async (_c, title) => {
+        capturedTitle = title;
+        return "Allow once";
+      }),
+    });
+    openServers.push(server);
+
+    const issued = server.issueToken({ agentName: "worker", mode: "async", cwd: childDir });
+    await server.whenReady();
+
+    const ui = createParentConfirmBridgeUi({
+      env: { PI_SUBAGENT_CHILD: "1", ...issued.env },
+      selectTimeoutMs: 5_000,
+    })!;
+    assert.equal(await ui.select("Run check?", ["Allow once", "No"]), "Allow once");
+    assert.equal(capturedTitle, `[Subagent: worker · async · ${childDir}]\nRun check?`);
   });
 
   it("returns undefined fail-closed when interactive parent cancels select", async () => {
@@ -240,6 +273,109 @@ describe("subagent confirmation bridge over Unix domain sockets (#1879)", () => 
         deactivateAfk(pi, ctx, "test", { clearGlobal: false });
       }
     });
+  });
+
+  it("rejects select with afk when parent enters AFK while dialog is open", async () => {
+    const tmpDir = makeTempDir("scb-afk-mid-");
+    const afkFile = path.join(tmpDir, "afk.json");
+    const { pi } = createMockPi();
+    const { ctx } = createInteractiveCtx(tmpDir, "afk-mid-parent-sess");
+
+    await withIsolatedEnv({ PI_AFK_FILE: afkFile }, async () => {
+      try {
+        const server = createSubagentConfirmBridgeServer(pi, {
+          getLiveCtx: () => ctx,
+          socketDir: tmpDir,
+          bridgedUi: createMockBridgedUi(async () => {
+            activateAfk(pi, ctx, "manual", undefined, { scope: "local" });
+            return "Allow once";
+          }),
+        });
+        openServers.push(server);
+
+        const issued = server.issueToken({ agentName: "worker", mode: "sync", cwd: tmpDir });
+        await server.whenReady();
+
+        let capturedAfkNote = "";
+        const ui = createParentConfirmBridgeUi({
+          env: { PI_SUBAGENT_CHILD: "1", ...issued.env },
+          onAfkNote: (note) => {
+            capturedAfkNote = note;
+          },
+          selectTimeoutMs: 5_000,
+        })!;
+
+        const chosen = await ui.select("Allow dangerous bash?", ["Allow once", "No"]);
+        assert.equal(chosen, undefined);
+        assert.match(capturedAfkNote, /AFK mode is active/i);
+      } finally {
+        deactivateAfk(pi, ctx, "test", { clearGlobal: false });
+      }
+    });
+  });
+
+  it("rejects select with no_ui when parent loses interactive UI while dialog is open", async () => {
+    const tmpDir = makeTempDir("scb-noui-mid-");
+    const { pi } = createMockPi();
+    const { ctx } = createInteractiveCtx(tmpDir);
+    let liveCtx: any = ctx;
+
+    const server = createSubagentConfirmBridgeServer(pi, {
+      getLiveCtx: () => liveCtx,
+      socketDir: tmpDir,
+      bridgedUi: createMockBridgedUi(async () => {
+        liveCtx = null;
+        return "Allow once";
+      }),
+    });
+    openServers.push(server);
+
+    const issued = server.issueToken({ agentName: "worker", mode: "sync", cwd: tmpDir });
+    await server.whenReady();
+
+    const ui = createParentConfirmBridgeUi({
+      env: { PI_SUBAGENT_CHILD: "1", ...issued.env },
+      selectTimeoutMs: 5_000,
+    })!;
+    assert.equal(await ui.select("Allow?", ["Allow once", "No"]), undefined);
+  });
+
+  it("integrates with real createBridgedUi to resolve select prompts", async () => {
+    const tmpDir = makeTempDir("scb-real-ui-");
+    const { pi } = createMockPi();
+    const { ctx: baseCtx } = createInteractiveCtx(tmpDir);
+    const ctx = {
+      ...baseCtx,
+      ui: {
+        ...baseCtx.ui,
+        custom: (render: any) =>
+          new Promise((resolve) => {
+            const comp = render(
+              { requestRender: () => {}, terminal: { rows: 24, columns: 80 } },
+              { fg: (_c: string, s: string) => s },
+              {},
+              (v: any) => resolve(v),
+            );
+            comp.handleInput("\r");
+          }),
+      },
+    };
+
+    const server = createSubagentConfirmBridgeServer(pi, {
+      getLiveCtx: () => ctx,
+      socketDir: tmpDir,
+      bridgedUi: createBridgedUi(pi),
+    });
+    openServers.push(server);
+
+    const issued = server.issueToken({ agentName: "worker", mode: "sync", cwd: tmpDir });
+    await server.whenReady();
+
+    const ui = createParentConfirmBridgeUi({
+      env: { PI_SUBAGENT_CHILD: "1", ...issued.env },
+      selectTimeoutMs: 5_000,
+    })!;
+    assert.equal(await ui.select("Allow?", ["Allow once", "No"]), "Allow once");
   });
 
   it("returns null adapter when bridge environment variables are absent", () => {
@@ -482,9 +618,9 @@ describe("subagent confirmation bridge over Unix domain sockets (#1879)", () => 
     ]);
   });
 
-  it("creates 0o600 Unix socket file removed cleanly on session_shutdown", async () => {
+  it("creates 0o600 Unix socket file on lazy startup", async () => {
     const tmpDir = makeTempDir("scb-perms-");
-    const { pi, hooks } = createMockPi();
+    const { pi } = createMockPi();
     const { ctx } = createInteractiveCtx(tmpDir);
 
     const server = createSubagentConfirmBridgeServer(pi, {
@@ -503,13 +639,251 @@ describe("subagent confirmation bridge over Unix domain sockets (#1879)", () => 
       const mode = fs.statSync(sockPath).mode & 0o777;
       assert.equal(mode, 0o600);
     }
+  });
 
+  it("unlinks Unix socket file on session_shutdown", async () => {
+    const tmpDir = makeTempDir("scb-unlink-");
+    const { pi, hooks } = createMockPi();
+    const { ctx } = createInteractiveCtx(tmpDir);
+
+    const server = createSubagentConfirmBridgeServer(pi, {
+      getLiveCtx: () => ctx,
+      socketDir: tmpDir,
+      bridgedUi: createMockBridgedUi(async () => undefined),
+    });
+    openServers.push(server);
+
+    server.issueToken({ agentName: "worker", mode: "sync", cwd: tmpDir });
+    await server.whenReady();
+
+    const sockPath = server.getSocketPath();
+    assert.ok(sockPath);
     for (const handler of hooks.get("session_shutdown") ?? []) {
       handler({ reason: "quit" }, ctx);
     }
     if (process.platform !== "win32") {
       assert.equal(fs.existsSync(sockPath), false);
     }
+  });
+
+  it("binds default socket under parent session .pi/run directory", async () => {
+    const parentDir = makeTempDir("scb-parent-run-");
+    const childDir = makeTempDir("scb-child-other-");
+    const { pi } = createMockPi();
+    const { ctx } = createInteractiveCtx(parentDir);
+
+    const server = createSubagentConfirmBridgeServer(pi, {
+      getLiveCtx: () => ctx,
+      bridgedUi: createMockBridgedUi(async () => undefined),
+    });
+    openServers.push(server);
+
+    server.issueToken({ agentName: "worker", mode: "sync", cwd: childDir });
+    await server.whenReady();
+
+    const sockPath = server.getSocketPath();
+    assert.ok(sockPath);
+    if (process.platform !== "win32") {
+      const expectedParentRunDir = path.join(parentDir, ".pi", "run");
+      if (Buffer.byteLength(path.join(expectedParentRunDir, "scb-12345-12345678.sock"), "utf8") <= 95) {
+        assert.equal(path.dirname(sockPath), expectedParentRunDir);
+      } else {
+        assert.match(path.basename(path.dirname(sockPath)), /^pi-scb-/);
+      }
+      assert.equal(sockPath.startsWith(childDir), false);
+    }
+  });
+
+  it("falls back to exclusive 0o700 pi-scb temp dir when socketDir exceeds sun_path limit", async () => {
+    if (process.platform === "win32") return;
+    const base = makeTempDir("scb-deep-");
+    const deepDir = path.join(base, "a".repeat(35), "b".repeat(35), "c".repeat(35));
+    const { pi } = createMockPi();
+    const { ctx } = createInteractiveCtx(base);
+
+    const server = createSubagentConfirmBridgeServer(pi, {
+      getLiveCtx: () => ctx,
+      socketDir: deepDir,
+      bridgedUi: createMockBridgedUi(async () => "Allow once"),
+    });
+    openServers.push(server);
+
+    const issued = server.issueToken({ agentName: "worker", mode: "sync", cwd: base });
+    await server.whenReady();
+
+    const sockPath = server.getSocketPath()!;
+    const fallbackDir = path.dirname(sockPath);
+    assert.equal(path.basename(sockPath), "b.sock");
+    assert.equal(path.dirname(fallbackDir), os.tmpdir());
+    assert.match(path.basename(fallbackDir), /^pi-scb-/);
+    assert.notEqual(
+      path.basename(fallbackDir),
+      `pi-scb-${typeof process.getuid === "function" ? process.getuid() : process.pid}`,
+    );
+    assert.equal(fs.statSync(fallbackDir).mode & 0o777, 0o700);
+
+    const ui = createParentConfirmBridgeUi({
+      env: { PI_SUBAGENT_CHILD: "1", ...issued.env },
+      selectTimeoutMs: 5_000,
+    })!;
+    assert.equal(await ui.select("Deep path?", ["Allow once", "No"]), "Allow once");
+  });
+
+  it("removes owned fallback temp dir on session_shutdown", async () => {
+    if (process.platform === "win32") return;
+    const base = makeTempDir("scb-deep-rm-");
+    const deepDir = path.join(base, "a".repeat(35), "b".repeat(35), "c".repeat(35));
+    const { pi, hooks } = createMockPi();
+    const { ctx } = createInteractiveCtx(base);
+
+    const server = createSubagentConfirmBridgeServer(pi, {
+      getLiveCtx: () => ctx,
+      socketDir: deepDir,
+      bridgedUi: createMockBridgedUi(async () => undefined),
+    });
+    openServers.push(server);
+
+    server.issueToken({ agentName: "worker", mode: "sync", cwd: base });
+    await server.whenReady();
+
+    const fallbackDir = path.dirname(server.getSocketPath()!);
+    assert.equal(fs.existsSync(fallbackDir), true);
+
+    for (const handler of hooks.get("session_shutdown") ?? []) {
+      handler({ reason: "quit" }, ctx);
+    }
+    assert.equal(fs.existsSync(fallbackDir), false);
+  });
+
+  it("rejects concurrent select for the same token with busy", async () => {
+    const tmpDir = makeTempDir("scb-busy-");
+    const { pi } = createMockPi();
+    const { ctx } = createInteractiveCtx(tmpDir);
+
+    let markFirstOpen!: () => void;
+    const firstOpen = new Promise<void>((r) => {
+      markFirstOpen = r;
+    });
+    let releaseFirst!: (v: string) => void;
+    const firstResult = new Promise<string>((r) => {
+      releaseFirst = r;
+    });
+
+    const server = createSubagentConfirmBridgeServer(pi, {
+      getLiveCtx: () => ctx,
+      socketDir: tmpDir,
+      bridgedUi: createMockBridgedUi(async () => {
+        markFirstOpen();
+        return await firstResult;
+      }),
+    });
+    openServers.push(server);
+
+    const issued = server.issueToken({ agentName: "worker", mode: "sync", cwd: tmpDir });
+    await server.whenReady();
+
+    const ui = createParentConfirmBridgeUi({
+      env: { PI_SUBAGENT_CHILD: "1", ...issued.env },
+      selectTimeoutMs: 5_000,
+    })!;
+    const firstPending = ui.select("First?", ["Allow once", "No"]);
+    await firstOpen;
+
+    const rawResponse = await new Promise<any>((resolve, reject) => {
+      const sock = net.createConnection(issued.env[CONFIRM_BRIDGE_SOCK_ENV]);
+      let data = "";
+      sock.once("error", reject);
+      sock.once("connect", () => {
+        sock.write(
+          `${JSON.stringify({
+            token: issued.env[CONFIRM_BRIDGE_TOKEN_ENV],
+            type: "select",
+            title: "Flood?",
+            options: ["Allow once", "No"],
+          })}\n`,
+        );
+      });
+      sock.on("data", (chunk) => {
+        data += chunk.toString("utf8");
+      });
+      sock.once("close", () => {
+        resolve(JSON.parse(data.trim()));
+      });
+    });
+
+    assert.deepEqual(rawResponse, { ok: false, error: "busy" });
+    releaseFirst("Allow once");
+    assert.equal(await firstPending, "Allow once");
+  });
+
+  it("sanitizes control characters while capping title length alongside option count", async () => {
+    const tmpDir = makeTempDir("scb-sanitize-");
+    const { pi } = createMockPi();
+    const { ctx } = createInteractiveCtx(tmpDir);
+    let capturedTitle = "";
+    let capturedOptions: string[] = [];
+
+    const server = createSubagentConfirmBridgeServer(pi, {
+      getLiveCtx: () => ctx,
+      socketDir: tmpDir,
+      bridgedUi: createMockBridgedUi(async (_c, title, options) => {
+        capturedTitle = title;
+        capturedOptions = options;
+        return options[0];
+      }),
+    });
+    openServers.push(server);
+
+    const issued = server.issueToken({ agentName: "worker", mode: "sync", cwd: tmpDir });
+    await server.whenReady();
+
+    const ui = createParentConfirmBridgeUi({
+      env: { PI_SUBAGENT_CHILD: "1", ...issued.env },
+      selectTimeoutMs: 5_000,
+    })!;
+    const dirtyTitle = `line1\x1b[31m\x07\n${"a".repeat(1500)}`;
+    const manyOptions = Array.from({ length: 12 }, (_, i) => `opt-${i}-${"b".repeat(300)}`);
+    await ui.select(dirtyTitle, manyOptions);
+
+    const body = capturedTitle.split("\n").slice(1).join("\n");
+    assert.equal(body.includes("\x1b"), false);
+    assert.equal(body.includes("\x07"), false);
+    assert.equal(body.includes("\n"), true);
+    assert.ok(body.length <= 1024);
+    assert.equal(capturedOptions.length, 8);
+    assert.ok(capturedOptions.every((o) => o.length <= 256));
+  });
+
+  it("strips bridge credentials from process.env while preserving in-memory access", async () => {
+    const tmpDir = makeTempDir("scb-strip-env-");
+    const { pi } = createMockPi();
+    const { ctx } = createInteractiveCtx(tmpDir);
+
+    const server = createSubagentConfirmBridgeServer(pi, {
+      getLiveCtx: () => ctx,
+      socketDir: tmpDir,
+      parentEnv: {},
+      bridgedUi: createMockBridgedUi(async () => "Allow once"),
+    });
+    openServers.push(server);
+
+    const issued = server.issueToken({ agentName: "worker", mode: "sync", cwd: tmpDir });
+    await server.whenReady();
+
+    await withIsolatedEnv(
+      {
+        PI_SUBAGENT_CHILD: "1",
+        ...issued.env,
+      },
+      async () => {
+        const ui = createParentConfirmBridgeUi({ selectTimeoutMs: 5_000 });
+        assert.ok(ui);
+        assert.equal(process.env[CONFIRM_BRIDGE_SOCK_ENV], undefined);
+        assert.equal(process.env[CONFIRM_BRIDGE_TOKEN_ENV], undefined);
+        assert.equal(await ui.select("First?", ["Allow once", "No"]), "Allow once");
+        assert.equal(await ui.select("Second?", ["Allow once", "No"]), "Allow once");
+      },
+    );
   });
 
   it("rejects oversized request lines over 64 KiB fail-closed", async () => {
@@ -582,8 +956,8 @@ describe("buildSubagentChildSpec confirmation bridge env scrubbing (#1879)", () 
 });
 
 describe("async subagent confirmation bridge gating (#1879)", () => {
-  it("attaches bridge credentials for interactive async spawns then revokes on child exit", async () => {
-    const tmpDir = makeTempDir("scb-async-gate-");
+  it("attaches bridge credentials for interactive async spawns", async () => {
+    const tmpDir = makeTempDir("scb-async-attach-");
     const { pi, hooks } = createMockPi();
     const { ctx } = createInteractiveCtx(tmpDir);
 
@@ -620,11 +994,150 @@ describe("async subagent confirmation bridge gating (#1879)", () => {
     assert.ok(childEnv[CONFIRM_BRIDGE_SOCK_ENV]);
     assert.ok(childEnv[CONFIRM_BRIDGE_TOKEN_ENV]);
 
-    const uiBeforeExit = createParentConfirmBridgeUi({ env: childEnv, selectTimeoutMs: 5_000 })!;
-    assert.equal(await uiBeforeExit.select("Run?", ["Allow once", "No"]), "Allow once");
+    const ui = createParentConfirmBridgeUi({ env: childEnv, selectTimeoutMs: 5_000 })!;
+    assert.equal(await ui.select("Run?", ["Allow once", "No"]), "Allow once");
+    for (const h of hooks.get("session_shutdown") ?? []) {
+      h({ reason: "quit" }, ctx);
+    }
+  });
 
+  it("revokes async bridge token on child process exit", async () => {
+    const tmpDir = makeTempDir("scb-async-revoke-");
+    const { pi, hooks } = createMockPi();
+    const { ctx } = createInteractiveCtx(tmpDir);
+
+    const server = createSubagentConfirmBridgeServer(pi, {
+      getLiveCtx: () => ctx,
+      socketDir: tmpDir,
+      bridgedUi: createMockBridgedUi(async () => "Allow once"),
+    });
+    openServers.push(server);
+
+    const spawned: Array<{ env: Record<string, string | undefined>; proc: EventEmitter }> = [];
+    const fakeSpawn = ((_cmd: string, _args: string[], opts: any) => {
+      const proc = new EventEmitter() as any;
+      proc.stderr = null;
+      proc.pid = 99999;
+      spawned.push({ env: opts.env, proc });
+      return proc;
+    }) as any;
+
+    const { spawnAsyncAgent } = registerAsyncAgents(pi, () => {}, {
+      spawnProcess: fakeSpawn,
+      confirmBridge: server,
+    });
+    for (const h of hooks.get("session_start") ?? []) {
+      h({ reason: "new" }, ctx);
+    }
+
+    const agent = { name: "backend-developer", description: "dev", systemPrompt: "", source: "package" as const, filePath: "" };
+    spawnAsyncAgent("backend-developer", "run task", tmpDir, [agent]);
+    await server.whenReady();
+
+    const ui = createParentConfirmBridgeUi({ env: spawned[0].env, selectTimeoutMs: 5_000 })!;
     spawned[0].proc.emit("exit", 0, null);
-    assert.equal(await uiBeforeExit.select("After exit?", ["Allow once", "No"]), undefined);
+    assert.equal(await ui.select("After exit?", ["Allow once", "No"]), undefined);
+    for (const h of hooks.get("session_shutdown") ?? []) {
+      h({ reason: "quit" }, ctx);
+    }
+  });
+
+  it("degrades async spawn to headless mode when issueToken throws", () => {
+    const tmpDir = makeTempDir("scb-async-degrade-");
+    const { pi, hooks } = createMockPi();
+    const { ctx } = createInteractiveCtx(tmpDir);
+
+    const brokenBridge: SubagentConfirmBridgeServer = {
+      issueToken() {
+        throw new Error("socket dir unwritable");
+      },
+      whenReady: async () => {},
+      getSocketPath: () => null,
+      close() {},
+    };
+
+    const capturedEnvs: Array<Record<string, string | undefined>> = [];
+    const fakeSpawn = ((_cmd: string, _args: string[], opts: any) => {
+      const proc = new EventEmitter() as any;
+      proc.stderr = null;
+      capturedEnvs.push(opts.env);
+      return proc;
+    }) as any;
+
+    const { spawnAsyncAgent } = registerAsyncAgents(pi, () => {}, {
+      spawnProcess: fakeSpawn,
+      confirmBridge: brokenBridge,
+    });
+    for (const h of hooks.get("session_start") ?? []) {
+      h({ reason: "new" }, ctx);
+    }
+
+    const agent = { name: "backend-developer", description: "dev", systemPrompt: "", source: "package" as const, filePath: "" };
+    const result = spawnAsyncAgent("backend-developer", "run task", tmpDir, [agent]);
+
+    assert.equal(result.error, undefined);
+    assert.equal(capturedEnvs.length, 1);
+    assert.equal(capturedEnvs[0][CONFIRM_BRIDGE_SOCK_ENV], undefined);
+    assert.equal(capturedEnvs[0][CONFIRM_BRIDGE_TOKEN_ENV], undefined);
+    for (const h of hooks.get("session_shutdown") ?? []) {
+      h({ reason: "quit" }, ctx);
+    }
+  });
+
+  it("revokes async bridge token when phantom worker failure occurs", async () => {
+    const tmpDir = makeTempDir("scb-async-phantom-");
+    const globalDir = makeTempDir("scb-async-phantom-global-");
+    const prevGlobal = getGlobalSettingsPath();
+    const globalPath = path.join(globalDir, "pi-config-settings.json");
+    fs.writeFileSync(globalPath, JSON.stringify({ async_poll_interval_ms: 500, async_phantom_timeout_ms: 5000 }));
+    setGlobalSettingsPath(globalPath);
+    clearSettingsCache();
+
+    const { pi, hooks } = createMockPi();
+    const { ctx } = createInteractiveCtx(tmpDir);
+    const server = createSubagentConfirmBridgeServer(pi, {
+      getLiveCtx: () => ctx,
+      socketDir: tmpDir,
+      bridgedUi: createMockBridgedUi(async () => "Allow once"),
+    });
+    openServers.push(server);
+
+    const spawned: Array<{ env: Record<string, string | undefined> }> = [];
+    const fakeSpawn = ((_cmd: string, _args: string[], opts: any) => {
+      const proc = new EventEmitter() as any;
+      proc.stderr = null;
+      spawned.push({ env: opts.env });
+      return proc;
+    }) as any;
+
+    try {
+      const { spawnAsyncAgent, getAsyncJobs } = registerAsyncAgents(pi, () => {}, {
+        spawnProcess: fakeSpawn,
+        confirmBridge: server,
+      });
+      for (const h of hooks.get("session_start") ?? []) {
+        h({ reason: "new" }, ctx);
+      }
+
+      const agent = { name: "worker", description: "w", systemPrompt: "", source: "package" as const, filePath: "" };
+      spawnAsyncAgent("worker", "phantom task", tmpDir, [agent]);
+      await server.whenReady();
+
+      const ui = createParentConfirmBridgeUi({ env: spawned[0].env, selectTimeoutMs: 5_000 })!;
+      const [job] = getAsyncJobs();
+      assert.ok(job);
+      // Remove workerDir without writing status.json so the poller marks phantom failure.
+      fs.rmSync(job.workerDir, { recursive: true, force: true });
+
+      await new Promise((r) => setTimeout(r, 700));
+      assert.equal(await ui.select("After phantom?", ["Allow once", "No"]), undefined);
+    } finally {
+      for (const h of hooks.get("session_shutdown") ?? []) {
+        h({ reason: "quit" }, ctx);
+      }
+      setGlobalSettingsPath(prevGlobal);
+      clearSettingsCache();
+    }
   });
 
   for (const bg of [
@@ -803,5 +1316,108 @@ describe("enforcement integration with parent confirmation bridge (#1879)", () =
       setGlobalSettingsPath(prevGlobal);
       clearSettingsCache();
     }
+  });
+
+  it("persists session grant when parent selects Allow for this session through the bridge", async () => {
+    const tmpDir = makeTempDir("scb-enf-session-");
+    const globalDir = makeTempDir("scb-enf-session-global-");
+    const prevGlobal = getGlobalSettingsPath();
+    const globalPath = path.join(globalDir, "pi-config-settings.json");
+    fs.writeFileSync(globalPath, JSON.stringify({}));
+    setGlobalSettingsPath(globalPath);
+    clearSettingsCache();
+
+    const childSessionId = "child-sess-grant-1879";
+    const { pi: parentPi } = createMockPi();
+    const { ctx: parentCtx } = createInteractiveCtx(tmpDir, "parent-session-grant");
+    const { pi: childPi, hooks: childHooks } = createMockPi();
+    let promptCount = 0;
+
+    try {
+      const server = createSubagentConfirmBridgeServer(parentPi, {
+        getLiveCtx: () => parentCtx,
+        socketDir: tmpDir,
+        parentEnv: {},
+        bridgedUi: createMockBridgedUi(async (_c, _title, opts) => {
+          promptCount++;
+          return opts.find((o) => o.startsWith("Allow for this session:"));
+        }),
+      });
+      openServers.push(server);
+
+      const issued = server.issueToken({ agentName: "worker", mode: "sync", cwd: tmpDir });
+      await server.whenReady();
+
+      await withIsolatedEnv(
+        {
+          PI_SUBAGENT_CHILD: "1",
+          ...issued.env,
+        },
+        async () => {
+          registerEnforcement(childPi, false);
+          assert.equal(process.env[CONFIRM_BRIDGE_SOCK_ENV], undefined);
+          assert.equal(process.env[CONFIRM_BRIDGE_TOKEN_ENV], undefined);
+
+          const childCtx = {
+            cwd: tmpDir,
+            hasUI: false,
+            mode: "json",
+            sessionManager: { getSessionId: () => childSessionId },
+            ui: { notify() {} },
+          };
+          const handlers = childHooks.get("tool_call") ?? [];
+          const runBashHook = async () => {
+            for (const fn of handlers) {
+              const decision = await fn(
+                { type: "tool_call", toolName: "bash", input: { command: "sudo ls ." } },
+                childCtx,
+              );
+              if (decision) return decision;
+            }
+            return undefined;
+          };
+
+          assert.equal(await runBashHook(), undefined);
+          assert.equal(promptCount, 1);
+          assert.equal(await runBashHook(), undefined);
+          assert.equal(promptCount, 1);
+        },
+      );
+    } finally {
+      clearDangerousSessionApprovals(childSessionId);
+      setGlobalSettingsPath(prevGlobal);
+      clearSettingsCache();
+    }
+  });
+
+  it("keeps ask_user blocked inside PI_SUBAGENT_CHILD even with bridge env vars present", async () => {
+    const tmpDir = makeTempDir("scb-ask-user-blocked-");
+    const { pi: parentPi } = createMockPi();
+    const { ctx: parentCtx } = createInteractiveCtx(tmpDir);
+    const server = createSubagentConfirmBridgeServer(parentPi, {
+      getLiveCtx: () => parentCtx,
+      socketDir: tmpDir,
+      bridgedUi: createMockBridgedUi(async () => "Allow once"),
+    });
+    openServers.push(server);
+
+    const issued = server.issueToken({ agentName: "worker", mode: "sync", cwd: tmpDir });
+    await server.whenReady();
+
+    await withIsolatedEnv(
+      {
+        PI_SUBAGENT_CHILD: "1",
+        ...issued.env,
+      },
+      () => {
+        const registeredTools: string[] = [];
+        const { pi: childPi } = createMockPi();
+        childPi.registerTool = (tool: any) => {
+          registeredTools.push(tool.name);
+        };
+        registerAskUser(childPi, () => {});
+        assert.equal(registeredTools.includes("ask_user"), false);
+      },
+    );
   });
 });

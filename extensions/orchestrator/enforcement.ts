@@ -62,7 +62,7 @@ import { clearSubagentModelOverrideSessionGrants } from "./resolve-agent-model.j
 import { createSecretVault } from "./secret-obfuscation.js";
 import { skillsFromCommands } from "./skill-maintenance.js";
 import { getProjectStateDbPath } from "./state-db.js";
-import { createParentConfirmBridgeUi } from "./subagent-confirm-bridge.js";
+import { createParentConfirmBridgeUi, type ParentConfirmBridgeUi } from "./subagent-confirm-bridge.js";
 import { evaluateToolPermissions, forgetToolHostApprovals } from "./tool-permissions.js";
 import { resolveWorktreeRoot } from "./utils.js";
 
@@ -221,6 +221,10 @@ export function registerEnforcement(
     }
   });
 
+  // Capture and strip bridge credentials from process.env eagerly so LLM-spawned bash
+  // subprocesses never inherit them, while caching the adapter for all tool calls in this child.
+  let cachedParentBridgeUi: ParentConfirmBridgeUi | null = createParentConfirmBridgeUi();
+
   pi.on("tool_call", async (event, ctx) => {
     // Memory-based enforcement — block rules checked before execution (all tool types).
     try {
@@ -251,13 +255,10 @@ export function registerEnforcement(
     let promptedInThisCall = false;
     let remoteAfkNote: string | null = null;
     const interactiveLocalUi = hasInteractiveTui(ctx);
-    const parentBridgeUi = !interactiveLocalUi
-      ? createParentConfirmBridgeUi({
-          onAfkNote: (note) => {
-            remoteAfkNote = note;
-          },
-        })
-      : null;
+    if (!interactiveLocalUi && !cachedParentBridgeUi) {
+      cachedParentBridgeUi = createParentConfirmBridgeUi();
+    }
+    const parentBridgeUi = !interactiveLocalUi ? cachedParentBridgeUi : null;
     const ui: BashPolicyUi | null = interactiveLocalUi
       ? {
           select: (title, options) => {
@@ -270,7 +271,11 @@ export function registerEnforcement(
         ? {
             select: (title, options) => {
               promptedInThisCall = true;
-              return parentBridgeUi.select(title, options);
+              return parentBridgeUi.select(title, options, {
+                onAfkNote: (note) => {
+                  remoteAfkNote = note;
+                },
+              });
             },
             notify: (message, level) => parentBridgeUi.notify(message, level),
           }

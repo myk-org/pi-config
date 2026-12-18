@@ -175,6 +175,38 @@ describe("ui-bridge", () => {
     pi.fire("pidash:ui-response", { id: (req.data as any).id, value: "a" });
     assert.equal(await p, "a");
   });
+
+  it("returns undefined immediately without opening dialog for an already-aborted signal", async () => {
+    const pi = fakePi();
+    const ctx = fakeCtx();
+    const bridged = createBridgedUi(pi as any);
+
+    const value = await bridged.select(ctx as any, "Allow?", ["Yes", "No"], {
+      blockedKind: "permission",
+      signal: AbortSignal.abort(),
+    });
+
+    assert.equal(value, undefined);
+    assert.equal(ctx.calls.length, 0);
+    assert.equal(pi.emitted.filter((e) => e.channel === "pidash:ui-request").length, 0);
+  });
+
+  it("settles bridged select to undefined when signal aborts mid-dialog", async () => {
+    const pi = fakePi();
+    const ctx = fakeCtx();
+    const bridged = createBridgedUi(pi as any);
+    const ac = new AbortController();
+
+    const pending = bridged.select(ctx as any, "Allow?", ["Yes", "No"], {
+      blockedKind: "permission",
+      signal: ac.signal,
+    });
+    assert.equal(ctx.calls.length, 1);
+
+    ac.abort();
+    assert.equal(await pending, undefined);
+    assert.equal(pi.emitted.filter((e) => e.channel === "pidash:ui-dismiss").length, 1);
+  });
 });
 
 
@@ -197,6 +229,34 @@ describe("ui-bridge degrade path (no ctx.ui.custom)", () => {
     const ctx = { hasUI: false, ui: { confirm: async () => { called = true; return true; } } };
     assert.equal(await bridged.confirm(ctx as any, "Run?"), false);
     assert.equal(called, false);
+  });
+
+  it("forwards abort signal with blockedKind permission on degraded select fallback", async () => {
+    const bridged = createBridgedUi(fakePi() as any);
+    const ac = new AbortController();
+    let capturedOpts: any;
+    const ctx = {
+      hasUI: true,
+      ui: {
+        select: (_title: string, _options: string[], opts?: any) => {
+          capturedOpts = opts;
+          return new Promise<string | undefined>((resolve) => {
+            opts?.signal?.addEventListener("abort", () => resolve(undefined), { once: true });
+          });
+        },
+      },
+    };
+
+    const pending = bridged.select(ctx as any, "Allow?", ["Yes", "No"], {
+      blockedKind: "permission",
+      signal: ac.signal,
+    });
+    assert.equal(capturedOpts?.blockedKind, "permission");
+    assert.ok(capturedOpts?.signal instanceof AbortSignal);
+
+    ac.abort();
+    assert.equal(await pending, undefined);
+    assert.equal(capturedOpts.signal.aborted, true);
   });
 });
 

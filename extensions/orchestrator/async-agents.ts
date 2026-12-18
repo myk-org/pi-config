@@ -985,12 +985,18 @@ export function registerAsyncAgents(
   /** Track finished source jobs already claimed/revived to prevent duplicate concurrent replacements. */
   const revivedFromSource = new Map<string, { state: "in-flight" } | { state: "spawned"; replacementId: string }>();
 
+  function revokeJobConfirmBridge(job: Pick<AsyncJob, "revokeConfirmBridge">): void {
+    job.revokeConfirmBridge?.();
+    job.revokeConfirmBridge = undefined;
+  }
+
   /** Bounded recent finished/killed jobs retained for `/async` inspection, Activity Log, and `r` revive. */
   const RECENT_FINISHED_MAX = 20;
   const recentFinishedJobs = new Map<string, AsyncJob>();
   function archiveFinishedJob(job: AsyncJob): void {
+    revokeJobConfirmBridge(job);
     recentFinishedJobs.delete(job.id);
-    recentFinishedJobs.set(job.id, { ...job, onComplete: undefined });
+    recentFinishedJobs.set(job.id, { ...job, onComplete: undefined, revokeConfirmBridge: undefined });
     while (recentFinishedJobs.size > RECENT_FINISHED_MAX) {
       const oldest = recentFinishedJobs.keys().next();
       if (oldest.done) break;
@@ -1172,6 +1178,7 @@ export function registerAsyncAgents(
               }
               // else fall through to failure below (grace window exceeded)
             }
+            revokeJobConfirmBridge(job);
             job.status = "failed";
             job.output = "Agent process died without writing status";
             job.durationMs = Date.now() - job.startedAt;
@@ -1183,6 +1190,7 @@ export function registerAsyncAgents(
             // Worker dir exists but no status file — check timeout
             const elapsed = Date.now() - job.startedAt;
             if (elapsed > getSetting(jobCwd(job), "async_phantom_timeout_ms")) {
+              revokeJobConfirmBridge(job);
               job.status = "failed";
               job.output = `Agent process timed out — no status file after ${Math.round(elapsed / 1000)}s`;
               job.durationMs = elapsed;
@@ -1197,12 +1205,16 @@ export function registerAsyncAgents(
         }
         {
           job.status = status.state;
+          if (job.status === "complete" || job.status === "failed") {
+            revokeJobConfirmBridge(job);
+          }
           job.updatedAt = status.lastUpdate ?? Date.now();
           if (status.exitCode !== undefined) job.exitCode = status.exitCode;
 
           // Check if process is actually alive — clean up zombies
           if (job.status === "running" && !status.pid) {
             // Status file exists but no PID — process died before recording PID
+            revokeJobConfirmBridge(job);
             job.status = "failed";
             job.output = "Agent process died before recording PID";
             job.durationMs = Date.now() - job.startedAt;
@@ -1213,6 +1225,7 @@ export function registerAsyncAgents(
           } else if (job.status === "running" && status.pid) {
             try { process.kill(status.pid, 0); } catch {
               // Process exited — check if it wrote a result file first
+              revokeJobConfirmBridge(job);
               log.debug("poller_zombie", job.id, "pid", status.pid, "checking result file");
               const resultFilePath = path.join(ASYNC_RESULTS_DIR, `${job.id}.json`);
               if (fs.existsSync(resultFilePath)) {
@@ -1538,6 +1551,7 @@ export function registerAsyncAgents(
     const replacesEmptyFallback = existingBuffered?.noIngestedResult === true && job.output !== undefined;
     if ((job.delivered && !isLate) || deliveryInProgress.has(job.id) || (existingBuffered && !replacesEmptyFallback)) return;
     if (job.status !== "complete" && job.status !== "failed") return;
+    revokeJobConfirmBridge(job);
     deliveryInProgress.add(job.id);
     if (replacesEmptyFallback) {
       pendingCoalesce.delete(job.id);
@@ -1728,6 +1742,7 @@ export function registerAsyncAgents(
         // The timeout fallback already sent an empty result while this file was still being
         // written. The findings are the whole point — deliver them as a one-shot late result.
         if (job.deliveredWithoutResult && !job.lateResultSent) {
+          revokeJobConfirmBridge(job);
           job.status = data.success ? "complete" : "failed";
           job.output = data.output;
           job.exitCode = data.exitCode;
@@ -1752,8 +1767,7 @@ export function registerAsyncAgents(
       }
 
       // Update job state immediately (before group check)
-      job.revokeConfirmBridge?.();
-      job.revokeConfirmBridge = undefined;
+      revokeJobConfirmBridge(job);
       job.status = data.success ? "complete" : "failed";
       job.output = data.output;
       job.exitCode = data.exitCode;
@@ -1992,9 +2006,18 @@ export function registerAsyncAgents(
       usageKind !== "cron" &&
       usageKind !== "dream" &&
       agentName !== "pr-retro";
-    const issuedConfirmBridge: IssuedConfirmBridgeToken | undefined = allowConfirmBridge
-      ? runtime.confirmBridge!.issueToken({ agentName, mode: "async", cwd })
-      : undefined;
+    let issuedConfirmBridge: IssuedConfirmBridgeToken | undefined;
+    if (allowConfirmBridge) {
+      try {
+        issuedConfirmBridge = runtime.confirmBridge!.issueToken({ agentName, mode: "async", cwd });
+      } catch (err) {
+        log.warn("confirm_bridge_issue_failed", {
+          agent: agentName,
+          mode: "async",
+          error: err instanceof Error ? err.message : String(err),
+        });
+      }
+    }
 
     let spec: ReturnType<typeof buildSubagentChildSpec>;
     let effectiveModel: string | undefined;
@@ -2135,15 +2158,13 @@ export function registerAsyncAgents(
         env: spawnEnv,
       });
     } catch (err) {
-      issuedConfirmBridge?.revoke();
-      job.revokeConfirmBridge = undefined;
+      revokeJobConfirmBridge(job);
       throw err;
     }
     proc.stderr?.pipe(stderrLog);
 
     proc.once("error", (err) => {
-      issuedConfirmBridge?.revoke();
-      job.revokeConfirmBridge = undefined;
+      revokeJobConfirmBridge(job);
       try { stderrLog.destroy(); } catch {}
       log.info(`spawn-error: ${job.id} — ${err.message}`);
       if (job.status === "complete" || job.status === "failed") return;
@@ -2158,8 +2179,7 @@ export function registerAsyncAgents(
     });
 
     proc.once("exit", (code, signal) => {
-      issuedConfirmBridge?.revoke();
-      job.revokeConfirmBridge = undefined;
+      revokeJobConfirmBridge(job);
       if (job.status === "complete" || job.status === "failed") return;
       if (code !== 0) {
         // Give 2s for result file to be written by async-runner
@@ -2440,6 +2460,9 @@ export function registerAsyncAgents(
   // Clean up on shutdown
   pi.on("session_shutdown", () => {
     log.info(`shutdown: jobs=${asyncState.jobs.size}`);
+    for (const job of asyncState.jobs.values()) {
+      revokeJobConfirmBridge(job);
+    }
     // Flush any buffered coalesced completions before clearing lastCtx so no result is lost.
     flushCoalescedDeliveries("shutdown");
     asyncState.lastCtx = null;
@@ -2856,8 +2879,7 @@ export function registerAsyncAgents(
         continue;
       }
       killed.push(label);
-      job.revokeConfirmBridge?.();
-      job.revokeConfirmBridge = undefined;
+      revokeJobConfirmBridge(job);
       job.status = "failed";
       job.updatedAt = Date.now();
       job.durationMs = Date.now() - job.startedAt;
