@@ -15,8 +15,11 @@ import time
 from datetime import UTC, datetime
 
 from myk_pi_tools.github import get_pr_info, post_issue_comment, run_gh_api
+from myk_pi_tools.logger import create_logger
 from myk_pi_tools.reviews.constants import QODO_USERS
 from myk_pi_tools.utils import print_stderr
+
+log = create_logger(__name__)
 
 
 def post_and_wait_for_qodo_reply(
@@ -102,26 +105,48 @@ def ask_qodo(owner: str, repo: str, pr_number: str, question: str) -> str:
     )
 
 
-def run(args: list[str]) -> None:
+def _validate_pr_target(owner_repo: str, pr_number: str) -> tuple[str, str, str]:
+    owner, sep, repo = owner_repo.partition("/")
+    if not sep or not owner or not repo or "/" in repo:
+        log.warning("Invalid --pr repository format: %r", owner_repo)
+        print("Error: --pr repository must be in <owner/repo> format", file=sys.stderr)
+        sys.exit(1)
+    if not (pr_number.isascii() and pr_number.isdigit() and int(pr_number) > 0):
+        log.warning("Invalid --pr number: %r", pr_number)
+        print("Error: --pr number must be a positive integer", file=sys.stderr)
+        sys.exit(1)
+    return owner, repo, pr_number
+
+
+def run(
+    args: list[str],
+    *,
+    pr_target: tuple[str, str] | None = None,
+    parse_pr_flag: bool = True,
+) -> None:
     """Run the ask-qodo command.
 
     Args:
         args: Command line arguments. Last arg is the question.
               Optional: --pr owner/repo pr_number before the question.
+        pr_target: Pre-parsed (owner/repo, pr_number) tuple from CLI options.
+        parse_pr_flag: Whether to parse --pr and -h/--help flags from args.
     """
-    if not args or args[0] in ("-h", "--help"):
+    if (not args and pr_target is None) or (parse_pr_flag and args and args[0] in ("-h", "--help")):
         print(__doc__ or "", file=sys.stderr)
         sys.exit(0)
 
-    # Parse args
-    if "--pr" in args:
+    if pr_target is not None:
+        owner_repo, pr_number = pr_target
+        owner, repo, pr_number = _validate_pr_target(owner_repo, pr_number)
+        question = " ".join(args)
+    elif parse_pr_flag and "--pr" in args:
         pr_idx = args.index("--pr")
         if pr_idx + 2 >= len(args):
+            log.warning("Invalid --pr usage: missing <owner/repo> <pr_number>")
             print("Error: --pr requires <owner/repo> <pr_number>", file=sys.stderr)
             sys.exit(1)
-        owner_repo = args[pr_idx + 1]
-        pr_number = args[pr_idx + 2]
-        owner, repo = owner_repo.split("/", 1)
+        owner, repo, pr_number = _validate_pr_target(args[pr_idx + 1], args[pr_idx + 2])
         # Question is everything except --pr and its args
         question_parts = args[:pr_idx] + args[pr_idx + 3 :]
         question = " ".join(question_parts)

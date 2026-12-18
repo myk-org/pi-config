@@ -192,8 +192,17 @@ def reviews_status(pr: int | None, output_dir: str) -> None:
 
 
 @reviews.command("ask-qodo")
+@click.option(
+    "--pr",
+    "pr_target",
+    nargs=2,
+    type=(str, str),
+    default=None,
+    metavar="<owner/repo> <pr_number>",
+    help="Target PR as <owner/repo> <pr_number> (default: auto-detect from current branch)",
+)
 @click.argument("args", nargs=-1)
-def reviews_ask_qodo(args: tuple[str, ...]) -> None:
+def reviews_ask_qodo(pr_target: tuple[str, str] | None, args: tuple[str, ...]) -> None:
     """Ask Qodo a question about the current PR and wait for reply.
 
     Posts /qodo comment with your question, waits up to 10 min for reply.
@@ -204,7 +213,8 @@ def reviews_ask_qodo(args: tuple[str, ...]) -> None:
     """
     from myk_pi_tools.reviews.ask_qodo import run
 
-    run(list(args))
+    log.info("reviews ask-qodo: pr=%s", pr_target)
+    run(list(args), pr_target=pr_target, parse_pr_flag=False)
 
 
 @reviews.command("store")
