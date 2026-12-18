@@ -1,5 +1,14 @@
 # Changelog
 
+## [8.10.1] - 2026-12-18
+
+- **Safe Foreign-Exec Wrappers & Stage-B Decision Model Authority** — Resolve safe dynamic
+  container-exec wrapper variables (`$D exec ...` via verified `echo`/`printf` branches, failing
+  closed on conditional/scoped assignments and `PATH`/`IFS` mutation inside the assignment loop)
+  in `cwd-boundary.ts`, and remove Stage-B static floor overrides (`outside_cwd`,
+  `restricted_folders`, `dangerous_command`) when `decision_model_enabled: true` succeeds while
+  keeping Stage-A deterministic guards and error/timeout/malformed static fallback intact (#1885).
+
 ## [8.10.0] - 2026-12-18
 
 - **Subagent Security Confirmation Bridge** — Bridge headless subagent security confirmation
