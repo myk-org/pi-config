@@ -5,12 +5,11 @@
 - Fresh checkout / Podman sandbox Node deps (needed before TS tests or commits):
   `npm install --no-audit --no-fund --legacy-peer-deps && npm --prefix extensions/pidash/pidash-ui install --no-audit --no-fund --legacy-peer-deps`
 - Pre-commit verify (1× workflow): run targeted tests for changed files + `uv run --group tests pytest` (when Python/docs
-  changed), then let `git commit`'s installed `prek` hook run staged gates once
+  changed), then let `git commit`'s installed `prek` hook run staged gates **once** (never chain `prek run --all-files` + `tox` +
+  `typecheck` right before committing; install hook via `prek install` if missing).
 - Full repo verify (non-commit / release): `tox` (runs root Python + Node + sidecar + `packages/pi-docsite` Python/JS suites,
   `check:arch`, `check:test-isolation`, and `typecheck`); add `prek run --all-files` only if linters/secret scanners did not run
-  via commit hooks (note: `uv run --group tests pytest && prek run --all-files` omits `packages/pi-docsite/tests`)
-- All tests: `tox`
-- Pre-commit hooks (all files): `prek run --all-files`
+  via commit hooks (note: `uv run --group tests pytest && prek run --all-files` omits `packages/pi-docsite/tests`).
 - Python tests: `uv run --group tests pytest`
 - Docsite tests (`packages/pi-docsite/`): `uv run --group docs --group tests pytest packages/pi-docsite/tests` and
   `node scripts/run-guarded-tests.mjs node --import tsx --test --test-concurrency=4 "packages/pi-docsite/tests/js/**/*.test.ts"`
@@ -23,32 +22,28 @@
 
 ## Definition of Done
 
-1. All gates exit 0: Python tests (`uv run --group tests pytest`, plus `packages/pi-docsite/tests` when `packages/pi-docsite/`
-   changed) and the `prek` gates (`node-tests`, `sidecar-tests`, `tsc-typecheck`, `check-arch`, `check-test-isolation`, and
-   linters). Before `git commit`, run targeted tests for changed files + `uv run --group tests pytest` (when Python/docs/feature-table
-   files changed), and let `git commit`'s installed `prek` hook run the staged full gates **once** (never chain
-   `prek run --all-files` + `tox` + `typecheck` right before committing). Use `tox` (plus `prek run --all-files` when linters
-   have not run) for non-commit full-repo verification.
+1. All verification gates exit 0 (`pytest` + `packages/pi-docsite/tests` when changed, plus `prek` staged gates on commit or `tox` for full-repo verification).
 2. Update docs when code/features change:
    - New, changed, or removed feature/command/tool → `docs/features.md` + `README.md` feature table;
      new prompt template → `docs/features.md` + `README.md` prompt table; new CLI tool/dep → `docs/features.md` + `README.md` tools table.
    - New/modified extension module → `contributing/repo-structure.md`; new/removed agent → `contributing/repo-structure.md` +
-     `rules/10-agent-routing.md` + `rules/50-agent-bug-reporting.md`; dev workflow → `DEVELOPMENT.md`.
-3. **LLM-facing capability is TAUGHT, not just built:** document new tools, params, keys, or modes in BOTH `rules/` (injected every
-   turn) and the tool/schema description (`docs/` alone is for humans).
-4. **PiDash TUI Parity (MANDATORY):** every new user-facing feature, slash command, overlay, tool output, or TUI view change MUST
+     `rules/10-agent-routing.md`; dev workflow → `DEVELOPMENT.md`.
+3. **PiDash TUI Parity (MANDATORY):** every new user-facing feature, slash command, overlay, tool output, or TUI view change MUST
    also be reflected in PiDash (`extensions/pidash/`) in the same PR — collapsible by default, never hiding or truncating data when
    expanded, with a visible Copy button on every section.
-5. **PiDash Loopback `/api/*` Exposure (MANDATORY):** whenever a PR adds or changes observable `pi-config` runtime state or features
+4. **PiDash `/api/*` Exposure (MANDATORY):** whenever a PR adds or changes observable `pi-config` runtime state or features
    (peers, worktrees, tasks, agents, crons, settings, memory, review, trail, skills, daemons, security, sandboxes, etc.), it MUST
-   also expose or update that state on PiDash's loopback-only read-only `/api/*` JSON surface (`scripts/pidash-api.ts`) in the same PR
-   so external scripts and dashboards share one authoritative source of truth (never importing `@earendil-works/*` or `typebox` at
-   runtime, never leaking secrets or private tool outputs).
-6. **Installer & Podman Container Tool Parity (MANDATORY):** whenever a PR adds, changes, or removes any external CLI tool or
+   also expose or update that state on PiDash's read-only `/api/*` JSON surface (`scripts/pidash-api.ts`, honoring `pidash_bind` and
+   remote-caller redaction) in the same PR so external scripts and dashboards share one authoritative source of truth (never importing
+   `@earendil-works/*` or `typebox` at runtime, never leaking secrets or private tool outputs).
+5. **Installer & Podman Container Tool Parity (MANDATORY):** whenever a PR adds, changes, or removes any external CLI tool or
    binary used by `pi-config`, it MUST update BOTH `scripts/install.py` (optional selectable step in interactive mode, included in
    `--all` — or removed cleanly when dropped) AND `Containerfile.peer` (built once into the cached Podman peer image via
    `install.py --all`, with matching `PATH`/`ENV` and host auth/config mirroring in `scripts/podman-peer-image.mjs` and
    `scripts/podman-peer-entrypoint.sh` when applicable — or removed cleanly when dropped) in the same PR.
+6. **Dogfood on `stage` before opening a PR:** once code and local tests pass on your issue branch, merge into local `stage` in the
+   main checkout, deploy (`development/deploy-all.sh`), and dogfood live — fixing any real bugs found (broken behavior only, not
+   changing intended logic) — before opening the PR (never push `stage`).
 7. Commit as `type(scope): description`.
 
 ## Logging Requirements
@@ -74,7 +69,8 @@ flow, `warn` recoverable issues, `error` failures) — use `createLogger`, never
 - **Memory architecture & enforcement honesty map (`checkRemoteExecBlock`, `*(enforced)*`):** `docs/memory-architecture.md`, `contributing/enforcement-honesty-map.md`
 - **MCP (`builtin:mcp`) & stream logging (`log_providers`):** `docs/mcp-servers.md`, `docs/configuration.md`
 - **Skill self-improvement (`/adopt-skill`, provenance):** `docs/skill-self-improvement.md`
-- **Reviews CLI, `qodo_cli_state`, & mandatory Reviews DB ↔ `extensions/orchestrator/review-learning.ts` coupling:** `docs/automating-code-reviews.md`, `docs/curating-project-memory.md`
+- **Reviews CLI, `qodo_cli_state` (`README.md`), & mandatory Reviews DB ↔ `extensions/orchestrator/review-learning.ts` coupling:** `docs/automating-code-reviews.md`,
+  `docs/curating-project-memory.md`, `README.md`
 - **Local review workflows (`/qodo-review`) & docs site (`docs/*.md` sources only):** `docs/built-in-workflows.md`, `docs/pi-docsite.md`
 
 ## Boundaries & When Blocked
@@ -83,14 +79,11 @@ flow, `warn` recoverable issues, `error` failures) — use `createLogger`, never
 - **No backwards compatibility below `MIN_PI_VERSION`:** Do not keep compatibility shims, feature-detection fallbacks, or legacy
   code paths for Pi versions older than `MIN_PI_VERSION`. Enforce `MIN_PI_VERSION` with a clear actionable upgrade error and delete
   obsolete pre-floor compatibility code whenever `MIN_PI_VERSION` is bumped.
-- **Always:** run targeted tests + `uv run --group tests pytest` (when Python/docs changed) before committing and let
-  `git commit`'s installed `prek` hook run the staged full gates once (install via `prek install` if missing; use `tox` for
-  non-commit full-repo verification including `packages/pi-docsite/tests`); use `uv run` for Python (never bare `python`/`pip`);
-  update `AGENTS.md`/`README.md` when structure, commands, or features change.
-- **Ask first:** modifying `rules/` (affects all users) or changing enforcement logic.
+- **Always:** use `uv run` for Python (never bare `python`/`pip`); update `AGENTS.md`/`README.md` when structure, commands, or features change.
+- **Ask first:** modifying `rules/` (injected every turn for all users — keep `rules/` strictly for concise LLM behavioral rules; put
+  internals/telemetry/architecture in `docs/`) or changing enforcement logic.
 - **Never (do this instead):**
-  - Never `git add .` — stage explicit file paths.
-  - Never `--no-verify`, force push, or commit to `main`/protected branches — fix hooks and work on an issue branch.
+  - Never `git add .`, `--no-verify`, force push, or commit to `main`/protected branches — stage explicit file paths, fix hooks, and work on an issue branch.
   - Never hand-edit generated `docs/*.html` or run `pi-docsite` in PRs — edit `docs/*.md` and let `.github/workflows/docs.yml` build on `main`.
-  - Never edit `.pi/pi-config-settings.json(c)` or `~/.pi/...` settings via agent tools (`dangerous_command_allowlist` protection;
-    code-enforced) — ask the user to update settings via `/pi-config-settings`.
+  - Never edit `.pi/pi-config-settings.json(c)` or `~/.pi/...` settings via file tools (code-enforced) — use `settings_set` (with user approval),
+`/pi-config-settings`, or PiDash.

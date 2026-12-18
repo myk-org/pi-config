@@ -16,6 +16,7 @@
  * already-fenced results, and preserves `structuredContent` for tools with an `outputSchema`.
  */
 
+import { createHash } from "node:crypto";
 import type { ExtensionAPI, ToolResultEventResult } from "@earendil-works/pi-coding-agent";
 import type { ImageContent, TextContent } from "@earendil-works/pi-ai";
 import {
@@ -33,6 +34,7 @@ import {
   type PiAppendUsageLike,
 } from "../shared/decision-model.js";
 import { createLogger, type Logger } from "../shared/logger.js";
+import { classifyExternalCodeRisk, type ExternalCodeArtifactKind } from "./external-code-risk.js";
 import { getSetting } from "./project-settings.js";
 
 const defaultLog = createLogger("untrusted-content");
@@ -531,6 +533,65 @@ function recordTaintedParent(
   }
 }
 
+const NPM_LIFECYCLE_HOOK_KEYS = [
+  "preinstall",
+  "install",
+  "postinstall",
+  "prepare",
+  "prepack",
+  "postpack",
+  "prepublish",
+  "prepublishOnly",
+] as const;
+
+const MAX_SCREENED_EXTERNAL_ARTIFACTS = 256;
+
+function hasPackageLifecycleHook(text: string): boolean {
+  try {
+    const parsed = JSON.parse(text) as { scripts?: Record<string, unknown> } | null;
+    if (!parsed || typeof parsed !== "object" || !parsed.scripts || typeof parsed.scripts !== "object") {
+      return false;
+    }
+    return NPM_LIFECYCLE_HOOK_KEYS.some((key) => {
+      const val = parsed.scripts?.[key];
+      return typeof val === "string" && val.trim().length > 0;
+    });
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Detect whether a `read` tool result is an external-code artifact eligible for
+ * opt-in 0–3 risk pre-screening (`SKILL.md`, `package.json` with executable
+ * lifecycle scripts, or script files staged under `.pi/tmp/`).
+ */
+export function detectExternalCodeArtifact(
+  toolName: string,
+  input: unknown,
+  text: string,
+): { kind: ExternalCodeArtifactKind; source: string } | null {
+  if (toolName !== "read" || !text.trim()) return null;
+  const rawPath =
+    input && typeof input === "object" && typeof (input as Record<string, unknown>).path === "string"
+      ? String((input as Record<string, unknown>).path).trim()
+      : "";
+  if (!rawPath) return null;
+  const normalized = rawPath.replace(/\\/g, "/");
+  const base = normalized.split("/").pop() ?? normalized;
+
+  if (base === "SKILL.md") {
+    return { kind: "skill", source: rawPath };
+  }
+  if (base === "package.json" && hasPackageLifecycleHook(text)) {
+    return { kind: "postinstall", source: rawPath };
+  }
+  if (/(?:^|\/)\.pi\/tmp\//.test(normalized) && /\.(?:sh|bash|zsh|py|mjs|cjs|js|ts)$/i.test(base)) {
+    return { kind: "script", source: rawPath };
+  }
+  return null;
+}
+
 /**
  * Register the `tool_result` untrusted-content fencing hook on the Pi extension API.
  * Must be registered before `registerSessionSpill` so spilled previews stay fenced.
@@ -541,13 +602,16 @@ export function registerUntrustedContentFencing(
 ): void {
   const log = options.log ?? defaultLog;
   const taintedParents = new Map<string, Set<string>>();
+  const screenedExternalArtifacts = new Set<string>();
 
   pi.on("session_start", () => {
     taintedParents.clear();
+    screenedExternalArtifacts.clear();
   });
 
   pi.on("session_shutdown", () => {
     taintedParents.clear();
+    screenedExternalArtifacts.clear();
   });
 
   pi.on("tool_result", async (event, ctx): Promise<ToolResultEventResult | undefined> => {
@@ -641,7 +705,69 @@ export function registerUntrustedContentFencing(
       return out;
     }
 
-    if (!isUntrustedTool(event.toolName)) return undefined;
+    if (!isUntrustedTool(event.toolName)) {
+      if (event.toolName !== "read" || event.isError || !Array.isArray(event.content) || event.content.length === 0) {
+        return undefined;
+      }
+      const cwd = ctx?.cwd || process.cwd();
+      if (!getSetting(cwd, "untrusted_tool_fencing")) return undefined;
+
+      const readText = event.content
+        .filter((b): b is TextContent => Boolean(b && b.type === "text" && typeof b.text === "string"))
+        .map((b) => b.text)
+        .join("\n\n");
+      const artifact = detectExternalCodeArtifact(event.toolName, (event as any).input, readText);
+      if (!artifact) return undefined;
+
+      const digest = createHash("sha256").update(readText).digest("hex").slice(0, 16);
+      const dedupKey = `${artifact.kind}:${artifact.source}:${digest}`;
+      if (screenedExternalArtifacts.has(dedupKey)) return undefined;
+
+      const risk = await classifyExternalCodeRisk({
+        content: readText,
+        kind: artifact.kind,
+        source: artifact.source,
+        cwd,
+        decisionCtx: {
+          cwd,
+          modelRegistry: (ctx as any)?.modelRegistry,
+          pi: pi as any,
+        },
+        decisionOptions: options.decisionOptions,
+        pi: pi as any,
+        classifyFn: options.classifyFn,
+        statsStore: options.statsStore,
+        log,
+      });
+      if (!risk.ok) return undefined;
+
+      if (screenedExternalArtifacts.size >= MAX_SCREENED_EXTERNAL_ARTIFACTS) {
+        const oldest = screenedExternalArtifacts.values().next().value;
+        if (oldest !== undefined) screenedExternalArtifacts.delete(oldest);
+      }
+      screenedExternalArtifacts.add(dedupKey);
+
+      if (!risk.flagged) return undefined;
+
+      log.warn("external_code_risk_prescreen_flagged", {
+        kind: artifact.kind,
+        source: artifact.source,
+        score: risk.score,
+        label: risk.label,
+        attribution: risk.attribution,
+      });
+      const warningBlock: TextContent = {
+        type: "text",
+        text: `⚠️ External code risk pre-screen (${artifact.kind}): ${risk.summary}`,
+      };
+      const out: ToolResultEventResult = {
+        content: [warningBlock, ...event.content],
+      };
+      if (event.structuredContent !== undefined) {
+        out.structuredContent = event.structuredContent;
+      }
+      return out;
+    }
 
     if (parentId) {
       recordTaintedParent(taintedParents, parentId, [event.toolName]);

@@ -125,7 +125,7 @@ Before ANY `git commit`, if `review_loop_enforcement` is `true`:
   ```
 
 - NEVER use `--no-verify` flag
-- Branch prefixes: `feature/`, `fix/`, `hotfix/`, `refactor/`
+- Branch prefixes: `feat/`, `fix/`, `refactor/`, `docs/`, `hotfix/`
 
 ## Merge Conflicts
 

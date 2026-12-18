@@ -48,25 +48,28 @@ Two things to be clear about, because this is easy to get wrong:
 - If, after all layers, **no** rule file loads successfully, the orchestrator falls back to a single hardcoded line: `[ORCHESTRATOR RULES] You are a MANAGER. Delegate work to subagents.` This is the only guaranteed behaviour if rules are broken.
 - Rules are injected only for the orchestrator. When `PI_SUBAGENT_CHILD === "1"`, the entire rules block is skipped. Several rule files open with a "if you are a specialist agent, ignore this" scope note for the same reason.
 
-## The thirteen package rules
+## The sixteen package rules
 
 | File | What it is for |
 | --- | --- |
 | `00-orchestrator-core.md` | The core contract: the delegation model (orchestrator delegates, never implements directly), the allowed direct actions, and a mandatory pre-implementation checklist. Most of the file is gated behind `orchestrator_edit_write_block`. |
-| `05-issue-first-workflow.md` | The pre-implementation checklist for any code change: root-cause investigation first, then branch and issue creation, a defined issue format, and a "Done" definition. Includes the SKIP list for work that does not need the workflow, and edge cases. |
-| `10-agent-routing.md` | The domain-to-agent routing table (Python, Go, TS, Java, shell, Markdown, Docker, Kubernetes, Jenkins, Git, GitHub, tests, debugging). Also covers routing by intent rather than by tool, documentation routing, which agents are dispatched internally rather than by the table, the `worker` fallback, and how to pass a model override to `subagent`. |
-| `20-code-review-loop.md` | The mandatory review loop: six reviewers plus `test-runner` in parallel after any code change, the cycle definition and max-cycles budget, review agent list, finding deduplication, responding to findings, test tracking, and baseline test comparison. Entirely gated on `review_loop_enforcement`. |
-| `25-documentation-updates.md` | A reminder to update `README.md`, `AGENTS.md`, and repo-specific doc files after adding, changing, or removing code, features, commands, agents, or dependencies, ending with "documentation drift is a bug". |
+| `05-issue-first-workflow.md` | Concise pre-implementation checklist (root cause, issue creation, confirmation, branch), issue format, target-template precedence, external-repo policy handoff, and `## Done` completion rule. |
+| `10-agent-routing.md` | Intent-based domain-to-agent routing table, internal agents, `worker` fallback, and model override usage. |
+| `20-code-review-loop.md` | The mandatory review loop (gated on `review_loop_enforcement`), post-merge PR retrospective (`pr_retro_on_merge`), and the untrusted advisor observation note (`advisor_enabled`). |
+| `25-documentation-updates.md` | A reminder to update `README.md`, `AGENTS.md`, and repo-specific doc files after adding, changing, or removing code, features, commands, agents, or dependencies. |
 | `30-prompt-templates.md` | What happens when a `/command` prompt template is invoked: the prompt is the authority, the orchestrator executes it, and sub-steps are delegated only when the prompt says so. |
-| `35-memory.md` | The project memory system: the mandatory memory tools (`memory_search`, `memory_reinforce`, `memory_add`, `memory_remove`, `memory_topics`, `session_search`), the three auto-injection mechanisms (situation report, vector recall above 0.65 similarity, session history recall), storage layout, the scoring system, and the capacity signal. |
-| `40-critical-rules.md` | Cross-cutting mandates: questions are not instructions, task focus on multi-step workflows, parallel execution, async agent and sync agent time estimates, subagent cwd, multi-PR/multi-branch work, user interaction, technical honesty, web access tooling, and the external code security audit gate. |
-| `45-file-preview.md` | How to make generated HTML or frontend output viewable: save under the project dir, find a free port, launch `httpd.py`, report the URL. |
-| `50-agent-bug-reporting.md` | What to do when the orchestrator finds a logic flaw in an agent defined in this repo: the workflow for filing a bug, the required issue format, and the agents it covers. |
-| `55-coms-protocol.md` | Concise always-on COMS core: activation (`coms_start`/`coms_stop`), `coms` `codemode` namespace pointer, inbound reply rule, outbound send rule, peer-spawning discipline, and headless `ask_user` prohibition. Gated by `requires: coms_active` frontmatter, so it is absent unless coms is running. |
-| `56-coms-reference.md` | Detailed COMS reference (peer-spawning table, Podman file-provisioning guide, full tool reference, queue management, and structured remote task delegation). Gated by `requires: coms_active` and scoped as a lazy rule (`alwaysApply: false`, `tools: ["coms_*"]`, `keywords: ["coms", "peer*", "spawn*"]`) so it adds zero tokens to the base prompt until COMS is active and COMS/peers/spawning are mentioned or a `coms_*` tool is called. |
-| `60-task-tracking.md` | Mandatory task list for workflows of 3+ steps: when to create tasks, granularity, lifecycle, side questions, and the async agent `taskId` requirement. |
+| `35-memory.md` | Concise always-on project memory core: proactive search/reinforce/add rules, standing test, capacity threshold, and contradiction conflict resolution. |
+| `36-memory-reference.md` | Lazy-loaded (`alwaysApply: false`, `tools: ["memory_*"]`, memory/dream/promotion keywords) detailed reference: when-to-write table, code-enforced triggers/actions/verifiers, dreaming actions, skills, and promotions. |
+| `40-critical-rules.md` | Concise cross-cutting mandates: questions-are-not-instructions, parallel execution & `fireAndForget` dreaming-only, `codemode` & `runtime` tools pointer, headless user interaction (`{{IFNOT:interactive_tui}}` / `coms_active`), technical honesty, and web/files/`uv`/rtk/external-repo basics. |
+| `45-file-preview.md` | Lazy-loaded (`alwaysApply: false`, HTML/SVG/TSX/JSX globs and `html`/`preview`/`browser`/`frontend`/`localhost`/`mockup`/`httpd` keywords) workflow to serve generated HTML/frontend files via `httpd.py`. |
+| `46-external-security-audit.md` | Lazy-loaded (`alwaysApply: false`, package-manifest globs and external-code/adopt/install/MCP/skill keywords) detailed security audit checklist complementing the always-on `security-auditor` guard in `40-critical-rules.md`. |
+| `47-cron-manage.md` | Lazy-loaded (`alwaysApply: false`, `tools: ["cron_manage"]`, cron/schedule keywords) guidance for `cron_manage` `edit`/`pause`/`resume` and `quiet_on_noop`. |
+| `50-agent-bug-reporting.md` | Concise workflow for asking the user before filing a bug report on flawed instructions in bundled agents under `agents/`. |
+| `55-coms-protocol.md` | Concise always-on COMS core: activation (`coms_start`/`coms_stop`), inbound reply rule, outbound send rule, and peer-spawning discipline. Gated by `requires: coms_active`. |
+| `56-coms-reference.md` | Detailed COMS reference (peer-spawning table, Podman file-provisioning guide, full tool reference, queue management, and structured remote task delegation). Gated by `requires: coms_active` and lazy-loaded (`alwaysApply: false`). |
+| `60-task-tracking.md` | Mandatory task tracking for multi-action work: `TaskBulkCreate` first, board reconciliation, lifecycle, side questions, `[you]` user-assigned tasks, and async `taskId` enforcement. |
 
-Note that `25-documentation-updates.md` and `45-file-preview.md` contain little or no conditional syntax — the list of settings the rules actually branch on is much smaller than the number of rules.
+Rules with `alwaysApply: false` contribute zero tokens to the base system prompt until a matching tool, file glob, or prompt keyword triggers them.
 
 ## Conditional assembly
 

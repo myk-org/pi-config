@@ -970,6 +970,46 @@ describe("#1415 path/tool-scoped lazy rule injection", () => {
     }
   });
 
+  it("resets lazy rule deduplication on session_tree rewind", async () => {
+    const cwd = makeTempDir("lazy-rules-tree-");
+    const pkgRulesDir = makeTempDir("lazy-rules-tree-pkg-");
+    try {
+      fs.writeFileSync(
+        path.join(pkgRulesDir, "10-py.md"),
+        '---\nalwaysApply: false\nglobs: ["*.py"]\n---\n# Python Tree Rule\n',
+      );
+
+      const { pi, handlers } = makeMockPi();
+      registerRules(pi, undefined, { packageRulesDir: pkgRulesDir });
+      const onToolResult = getHandler(handlers, "tool_result");
+      const onTree = getHandler(handlers, "session_tree");
+      const ctx = { cwd, sessionManager: { getSessionId: () => "sess-1874-tree" } };
+
+      const tr1 = await onToolResult.fn(
+        { type: "tool_result", toolCallId: "tc1", toolName: "write", input: { path: "a.py" }, content: [{ type: "text", text: "ok" }] },
+        ctx,
+      );
+      assert.ok(tr1?.content[1]?.text.includes("# Python Tree Rule"));
+
+      const trDedup = await onToolResult.fn(
+        { type: "tool_result", toolCallId: "tc2", toolName: "write", input: { path: "b.py" }, content: [{ type: "text", text: "ok" }] },
+        ctx,
+      );
+      assert.equal(trDedup, undefined);
+
+      await onTree.fn({ type: "session_tree", newLeafId: "leaf-old", oldLeafId: "leaf-new" }, ctx);
+
+      const tr3 = await onToolResult.fn(
+        { type: "tool_result", toolCallId: "tc3", toolName: "write", input: { path: "c.py" }, content: [{ type: "text", text: "ok" }] },
+        ctx,
+      );
+      assert.ok(tr3?.content[1]?.text.includes("# Python Tree Rule"));
+    } finally {
+      fs.rmSync(cwd, { recursive: true, force: true });
+      fs.rmSync(pkgRulesDir, { recursive: true, force: true });
+    }
+  });
+
   it("preserves project > package override precedence for lazy scoping", async () => {
     const cwd = makeTempDir("lazy-rules-prec-");
     const pkgRulesDir = makeTempDir("lazy-rules-prec-pkg-");
@@ -1126,6 +1166,135 @@ describe("#1684 COMS core/lazy-reference split", () => {
         cmCtx,
       );
       assert.equal(outerRes2, undefined, "already-delivered lazy rule must not re-inject");
+    } finally {
+      fs.rmSync(cwd, { recursive: true, force: true });
+    }
+  });
+});
+
+// ═══════════════════════════════════════════════════════════════════════════
+// #1874: Newly lazy-loaded package rules stay out of the cached base prompt
+// until a matching trigger delivers them via the #1415 scoped-lazy machinery.
+// ═══════════════════════════════════════════════════════════════════════════
+
+describe("#1874 newly lazy package rules", () => {
+  const lazyPackageRules = [
+    { file: "36-memory-reference.md", heading: "# Project Memory — Reference" },
+    { file: "45-file-preview.md", heading: "# File Preview" },
+    { file: "46-external-security-audit.md", heading: "# External Code Security Audit" },
+    { file: "47-cron-manage.md", heading: "# Scheduled Tasks (`cron_manage`)" },
+  ];
+
+  for (const { file, heading } of lazyPackageRules) {
+    it(`omits rules/${file} from orchestrator_rules on a neutral prompt (0 idle tokens)`, async () => {
+      const cwd = makeTempDir("lazy-pkg-neutral-");
+      try {
+        const { pi, handlers } = makeMockPi();
+        registerRules(pi);
+        const beforeStart = getHandler(handlers, "before_agent_start");
+        const ctx = { cwd, sessionManager: { getSessionId: () => `sess-1874-neutral-${file}` } };
+
+        const e = makeBeforeAgentStartEvent(cwd, "Check git status and summarize recent commits");
+        const res = await beforeStart.fn(e, ctx);
+        assert.ok(
+          !e.systemPromptOptions.sections.orchestrator_rules.includes(heading),
+          `rules/${file} must not be in the cached base rules on a neutral prompt`,
+        );
+        assert.equal(res, undefined, "neutral prompt must inject zero dynamic content");
+      } finally {
+        fs.rmSync(cwd, { recursive: true, force: true });
+      }
+    });
+  }
+
+  it("lazy-loads rules/36-memory-reference.md on a memory_* tool call without mutating base rules", async () => {
+    const cwd = makeTempDir("lazy-pkg-memory-");
+    try {
+      const { pi, handlers } = makeMockPi();
+      registerRules(pi);
+      const onToolCall = getHandler(handlers, "tool_call");
+      const onToolResult = getHandler(handlers, "tool_result");
+      const ctx = { cwd, sessionManager: { getSessionId: () => "sess-1874-memory-tool" } };
+
+      const input = { text: "Always run typecheck", category: "preference" };
+      await onToolCall.fn({ type: "tool_call", toolCallId: "tc-mem-1", toolName: "memory_add", input }, ctx);
+      const tr = await onToolResult.fn(
+        { type: "tool_result", toolCallId: "tc-mem-1", toolName: "memory_add", input, content: [{ type: "text", text: "stored" }] },
+        ctx,
+      );
+      assert.ok(
+        tr?.content[1]?.text.includes("# Project Memory — Reference"),
+        "memory_add tool result must deliver the memory reference rule",
+      );
+    } finally {
+      fs.rmSync(cwd, { recursive: true, force: true });
+    }
+  });
+
+  it("lazy-loads rules/47-cron-manage.md on a cron_manage tool call without mutating base rules", async () => {
+    const cwd = makeTempDir("lazy-pkg-cron-");
+    try {
+      const { pi, handlers } = makeMockPi();
+      registerRules(pi);
+      const onToolCall = getHandler(handlers, "tool_call");
+      const onToolResult = getHandler(handlers, "tool_result");
+      const ctx = { cwd, sessionManager: { getSessionId: () => "sess-1874-cron-tool" } };
+
+      const input = { action: "list" };
+      await onToolCall.fn({ type: "tool_call", toolCallId: "tc-cron-1", toolName: "cron_manage", input }, ctx);
+      const tr = await onToolResult.fn(
+        { type: "tool_result", toolCallId: "tc-cron-1", toolName: "cron_manage", input, content: [{ type: "text", text: "no crons" }] },
+        ctx,
+      );
+      assert.ok(
+        tr?.content[1]?.text.includes("# Scheduled Tasks (`cron_manage`)"),
+        "cron_manage tool result must deliver the cron rule",
+      );
+    } finally {
+      fs.rmSync(cwd, { recursive: true, force: true });
+    }
+  });
+
+  it("lazy-loads rules/45-file-preview.md on an HTML/preview keyword prompt without mutating base rules", async () => {
+    const cwd = makeTempDir("lazy-pkg-preview-");
+    try {
+      const { pi, handlers } = makeMockPi();
+      registerRules(pi);
+      const beforeStart = getHandler(handlers, "before_agent_start");
+      const ctx = { cwd, sessionManager: { getSessionId: () => "sess-1874-preview" } };
+
+      const e1 = makeBeforeAgentStartEvent(cwd, "Check git status and summarize recent commits");
+      await beforeStart.fn(e1, ctx);
+      const base1 = e1.systemPromptOptions.sections.orchestrator_rules;
+
+      const e2 = makeBeforeAgentStartEvent(cwd, "Create an HTML preview page for the new dashboard");
+      const res2 = await beforeStart.fn(e2, ctx);
+      assert.equal(e2.systemPromptOptions.sections.orchestrator_rules, base1);
+      assert.ok(res2?.message?.content.includes("# File Preview"), "preview keyword prompt must deliver the file preview rule");
+    } finally {
+      fs.rmSync(cwd, { recursive: true, force: true });
+    }
+  });
+
+  it("lazy-loads rules/46-external-security-audit.md on an external adopt keyword prompt without mutating base rules", async () => {
+    const cwd = makeTempDir("lazy-pkg-adopt-");
+    try {
+      const { pi, handlers } = makeMockPi();
+      registerRules(pi);
+      const beforeStart = getHandler(handlers, "before_agent_start");
+      const ctx = { cwd, sessionManager: { getSessionId: () => "sess-1874-adopt" } };
+
+      const e1 = makeBeforeAgentStartEvent(cwd, "Check git status and summarize recent commits");
+      await beforeStart.fn(e1, ctx);
+      const base1 = e1.systemPromptOptions.sections.orchestrator_rules;
+
+      const e2 = makeBeforeAgentStartEvent(cwd, "Adopt an external MCP server from pypi");
+      const res2 = await beforeStart.fn(e2, ctx);
+      assert.equal(e2.systemPromptOptions.sections.orchestrator_rules, base1);
+      assert.ok(
+        res2?.message?.content.includes("# External Code Security Audit"),
+        "external adopt keyword prompt must deliver the security audit rule",
+      );
     } finally {
       fs.rmSync(cwd, { recursive: true, force: true });
     }

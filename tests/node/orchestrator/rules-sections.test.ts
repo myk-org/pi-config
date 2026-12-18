@@ -541,7 +541,7 @@ describe("before_agent_start section injection", () => {
     }
   });
 
-  it("includes ask_user User Interaction rule for interactive TUI sessions (#1403)", async () => {
+  it("omits the headless ask_user block for interactive TUI sessions (#1403)", async () => {
     const cwd = makeTempDir("rules-tui-ask-");
     try {
       const { pi, handlers } = makeMockPi();
@@ -550,8 +550,10 @@ describe("before_agent_start section injection", () => {
       const event = makeEvent(cwd);
       await h.fn(event, { cwd, hasUI: true, mode: "tui", sessionManager: { getSessionId: () => "sess-tui-1403" } });
       const rules = event.systemPromptOptions.sections.orchestrator_rules;
-      assert.match(rules, /always use the `ask_user` tool/);
-      assert.doesNotMatch(rules, /No interactive TUI is attached to this session/);
+      // ask-user.ts promptGuidelines already injects ask_user guidance — the rules file
+      // must not duplicate it in the interactive-TUI case (#1874).
+      assert.ok(!rules.includes("Headless User Interaction"));
+      assert.ok(!rules.includes("No interactive TUI is attached"));
     } finally {
       resetSessionBridge({ all: true });
       clearRulesCache();
@@ -573,7 +575,7 @@ describe("before_agent_start section injection", () => {
       await h.fn(event, { cwd, hasUI: true, mode: "rpc", sessionManager: { getSessionId: () => "sess-sup-1403" } });
       const rules = event.systemPromptOptions.sections.orchestrator_rules;
       assert.doesNotMatch(rules, /always use the `ask_user` tool/);
-      assert.match(rules, /No interactive TUI is attached to this session/);
+      assert.match(rules, /No interactive TUI is attached — `ask_user` is blocked/);
       assert.match(rules, /via `coms_send`/);
     } finally {
       if (prev === undefined) delete process.env.PI_COMS_SUPERVISED_PEER;
@@ -596,7 +598,7 @@ describe("before_agent_start section injection", () => {
       await h.fn(event, { cwd, hasUI: false, mode: "print", sessionManager: { getSessionId: () => "sess-print-1403" } });
       const rules = event.systemPromptOptions.sections.orchestrator_rules;
       assert.doesNotMatch(rules, /always use the `ask_user` tool/);
-      assert.match(rules, /No interactive TUI is attached to this session/);
+      assert.match(rules, /No interactive TUI is attached — `ask_user` is blocked/);
       assert.match(rules, /stop and report the blocker/);
     } finally {
       resetSessionBridge({ all: true });

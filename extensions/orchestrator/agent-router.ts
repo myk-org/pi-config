@@ -41,8 +41,12 @@ export const DEFAULT_ROUTER_MIN_CONFIDENCE = 0.55;
 const MAX_TASK_TEXT_CHARS = 4_000;
 const MAX_AGENT_DESC_CHARS = 240;
 
-/** Internal-only reviewer agent names excluded from general specialist intent routing. */
-export const INTERNAL_REVIEWER_AGENT_NAMES: ReadonlySet<string> = new Set(["reviewer"]);
+/** Internal-only agent names excluded from general specialist intent routing. */
+export const INTERNAL_REVIEWER_AGENT_NAMES: ReadonlySet<string> = new Set([
+  "reviewer",
+  "planner",
+  "scout",
+]);
 
 /** Internal-only reviewer agent prefixes excluded from general specialist intent routing. */
 export const INTERNAL_REVIEWER_AGENT_PREFIXES: readonly string[] = [

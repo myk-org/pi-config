@@ -92,14 +92,14 @@ export function registerTaskTools(
 		exposure: "codemode",
 		namespace: TOOL_NAMESPACES.tasks,
 		annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
-		description: `Create a task (starts \`pending\`) for multi-step work (3+ steps), plan mode, or user-listed items. Skip single trivial or conversational tasks. Check \`TaskList\` first to avoid duplicates; wire dependencies via \`TaskUpdate\`.
+		description: `Create a single task (starts \`pending\`) for a step added later (for 2+ distinct actions, prefer \`TaskBulkCreate\` for the initial plan). Skip single trivial or conversational tasks. Check \`TaskList\` first to avoid duplicates; wire dependencies via \`TaskUpdate\`.
 
 - **subject** / **description**: imperative outcome title + context/acceptance criteria.
 - **activeForm**: present-continuous spinner text while \`in_progress\` (defaults to \`subject\`).
 - **assignee**: \`llm\` (default) or \`user\` (owner-only actions: merge, live UI check, approval — one task per action; never assign \`user\` to work an agent could do itself, and never start/edit/complete a \`user\` task — owners close it in \`/tasks\`; delete only still-\`pending\` obsolete ones when verified done externally or created in error via \`TaskUpdate(status: "deleted")\` or \`TaskBulkDelete\`).
 - **agentType**: optional descriptive metadata only; does not dispatch or execute an agent.`,
 		promptGuidelines: [
-			"When working on complex multi-step tasks, use TaskCreate to track progress and TaskUpdate to update status.",
+			"For 2+ distinct actions, plan all steps in one TaskBulkCreate call (use TaskCreate only for a single step added later) and TaskUpdate to update status.",
 			"Mark tasks as in_progress before starting work and completed when done.",
 			"TaskUpdate and TaskBulkUpdate return a remaining open-task summary; call TaskList only when you need the full board state.",
 		],
@@ -235,6 +235,19 @@ export function registerTaskTools(
 				log.debug("task_update_owner_transition_refused", { taskId, status: fields.status });
 				return Promise.resolve(textResult(`Task #${taskId}: only the user may start or complete a user-assigned task`));
 			}
+			if (existing?.assignee === "user" && (existing.status === "in_progress" || existing.status === "completed") &&
+				((fields.status !== undefined && fields.status !== existing.status) ||
+					(fields.assignee !== undefined && fields.assignee !== "user"))) {
+				log.debug("task_update_owner_locked_refused", {
+					taskId,
+					existingStatus: existing.status,
+					requestedStatus: fields.status ?? null,
+					requestedAssignee: fields.assignee ?? null,
+				});
+				return Promise.resolve(
+					textResult(`Task #${taskId}: cannot modify status or assignee of ${existing.status} user-assigned task`),
+				);
+			}
 			const { task, changedFields, warnings } = store.update(taskId, fields);
 			if (changedFields.length === 0 && !task) return Promise.resolve(textResult(`Task #${taskId} not found`));
 			if (fields.status === "in_progress") { widget.setActiveTask(taskId); }
@@ -294,8 +307,21 @@ export function registerTaskTools(
 		}),
 		async execute(_callId, params) {
 			const store = getStore();
-			const count = store.deleteTasks(params.taskIds);
+			const refused: string[] = [];
+			const allowedIds = (params.taskIds as string[]).filter((id) => {
+				const existing = store.get(id);
+				if (existing?.assignee === "user" && (existing.status === "in_progress" || existing.status === "completed")) {
+					refused.push(`#${id}: cannot delete ${existing.status} user-assigned task`);
+					log.debug("task_bulk_delete_owner_refused", { taskId: id, existingStatus: existing.status });
+					return false;
+				}
+				return true;
+			});
+			const count = allowedIds.length > 0 ? store.deleteTasks(allowedIds) : 0;
 			widget.update();
+			if (refused.length > 0) {
+				return textResult(`Deleted ${count} task(s)\nRefused:\n${refused.join("\n")}`);
+			}
 			return textResult(`Deleted ${count} task(s)`);
 		},
 		renderResult(result, options, theme) {
@@ -326,9 +352,20 @@ export function registerTaskTools(
 			const store = getStore();
 			const refused: string[] = [];
 			const allowed = params.updates.filter(u => {
-				if ((u.status === "in_progress" || u.status === "completed") && store.get(u.taskId)?.assignee === "user") {
+				const existing = store.get(u.taskId);
+				if ((u.status === "in_progress" || u.status === "completed") && existing?.assignee === "user") {
 					refused.push(`#${u.taskId}: only the user may start or complete a user-assigned task`);
 					log.debug("task_bulk_owner_transition_refused", { taskId: u.taskId, status: u.status });
+					return false;
+				}
+				if (existing?.assignee === "user" && (existing.status === "in_progress" || existing.status === "completed") &&
+					u.status !== undefined && u.status !== existing.status) {
+					refused.push(`#${u.taskId}: cannot modify status of ${existing.status} user-assigned task`);
+					log.debug("task_bulk_owner_locked_refused", {
+						taskId: u.taskId,
+						existingStatus: existing.status,
+						requestedStatus: u.status,
+					});
 					return false;
 				}
 				return true;

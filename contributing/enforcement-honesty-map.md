@@ -169,4 +169,4 @@ sqlite3 .pi/data/state.db "SELECT payload FROM kv_state WHERE store_key='memory-
 2. Or evidence accumulates → `memory-promotion.ts` auto-applies high-confidence `block`/`warn`
 3. Ambiguous mechanical lessons stay `proposed` in `promotions.md` until filled in
 
-See also: `docs/memory-architecture.md` Layer 5–6, `rules/35-memory.md`.
+See also: `docs/memory-architecture.md` (Promotion queue), `rules/36-memory-reference.md`.

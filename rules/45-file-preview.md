@@ -1,3 +1,8 @@
+---
+alwaysApply: false
+globs: ["*.html", "*.htm", "*.svg", "*.tsx", "*.jsx"]
+keywords: ["html", "preview", "browser", "frontend", "localhost", "mockup", "httpd"]
+---
 # File Preview
 
 When generating or modifying HTML, frontend, or browser-viewable files:
