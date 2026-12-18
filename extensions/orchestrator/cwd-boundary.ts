@@ -3378,6 +3378,7 @@ export function scanBashOutsideCwdTargets(
       ? new Map(parentSafeForeignExecVars)
       : new Map<string, ForeignExecSpec>();
   let mutatedExecHijackEnv = disableSafeDigitVars;
+  let mutatedIfs = false;
   if (!parentVars) {
     for (const [k, v] of Object.entries(env)) {
       if (typeof v !== "string") continue;
@@ -3529,7 +3530,7 @@ export function scanBashOutsideCwdTargets(
       assignEndIdx++;
     }
     const isCommandPrefixAssign = !sawDeclBuiltin && assignEndIdx < scannedTokens.length;
-    const canPopulateSafeVars = !isConditionalOrScoped && !isCommandPrefixAssign && !mutatedExecHijackEnv && !disableSafeDigitVars;
+    const canPopulateInSegment = !isConditionalOrScoped && !isCommandPrefixAssign && !disableSafeDigitVars;
 
     // Track static shell assignments (`d=/etc`) and mark runtime-assigned vars dynamic
     for (let i = leadingIdx; i < assignEndIdx; i++) {
@@ -3549,6 +3550,7 @@ export function scanBashOutsideCwdTargets(
         safeDigitVars.clear();
         safeForeignExecVars.clear();
       } else if (varName === "IFS") {
+        mutatedIfs = true;
         safeForeignExecVars.clear();
       }
       if (isIndexedOrAppend || isConditionalOrScoped) {
@@ -3556,12 +3558,14 @@ export function scanBashOutsideCwdTargets(
         dynamicVars.add(varName);
         continue;
       }
+      const canPopulateSafeVarsNow = canPopulateInSegment && !mutatedExecHijackEnv;
+      const canPopulateForeignNow = canPopulateSafeVarsNow && !mutatedIfs;
       const valParts = sliceTokenParts(tokObj.parts, varName.length + 1);
       const valRes = expandTokenParts(valParts, vars, dynamicVars);
       if (!valRes.hasDynamic) {
         vars.set(varName, valRes.text);
         dynamicVars.delete(varName);
-        if (canPopulateSafeVars) {
+        if (canPopulateForeignNow) {
           const wrapperSpec = validateSafeForeignExecWrapperTokens(valRes.text, boundaryRoot, homeDir, curCwd);
           if (wrapperSpec) {
             safeForeignExecVars.set(varName, wrapperSpec);
@@ -3570,14 +3574,14 @@ export function scanBashOutsideCwdTargets(
       } else {
         vars.delete(varName);
         dynamicVars.add(varName);
-        if (canPopulateSafeVars && valParts.length === 1 && valParts[0]!.kind === "expand") {
+        if (canPopulateSafeVarsNow && valParts.length === 1 && valParts[0]!.kind === "expand") {
           const substText = valParts[0]!.text;
           if (
             classifySafeCommandSubst(substText, vars, dynamicVars, curCwd, boundaryRoot, homeDir, env)?.kind ===
             "digits"
           ) {
             safeDigitVars.add(varName);
-          } else {
+          } else if (canPopulateForeignNow) {
             const wrapperSpec = classifySafeForeignExecCommandSubst(
               substText,
               vars,

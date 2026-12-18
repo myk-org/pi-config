@@ -2885,4 +2885,16 @@ describe("safe foreign-exec wrapper variables (#1884)", () => {
     const cmd = 'D="docker --context=mediaserver"; IFS=:; $D exec app cat /etc/passwd';
     assert.equal((await runBash(cmd))?.block, true);
   });
+
+  it("blocks wrapper variable assigned in the same segment after PATH hijack", async () => {
+    const { runBash } = setupWrapperSandbox();
+    const cmd = "PATH=./ D=docker; $D exec app cat /etc/passwd";
+    assert.equal((await runBash(cmd))?.block, true);
+  });
+
+  it("blocks wrapper variable assigned in the same segment after IFS mutation", async () => {
+    const { runBash } = setupWrapperSandbox();
+    const cmd = 'IFS=: D="docker --context=mediaserver"; $D exec app cat /etc/passwd';
+    assert.equal((await runBash(cmd))?.block, true);
+  });
 });
