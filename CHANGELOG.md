@@ -1,5 +1,35 @@
 # Changelog
 
+## [8.9.0] - 2026-12-18
+
+- **Decision Model Foundation** — Add opt-in decision model client, settings, usage tracking, and
+  PiDash telemetry parity (#1860).
+- **Security Decision Model** — Add 2-stage bash/cwd/restricted decision path, indirect
+  prompt-injection scanner, and external code 0–3 risk rubric (#1861).
+- **Advisor Pre-Gate & Specialist Agent Router** — Add opt-in decision model advisor pre-gate and
+  dynamic specialist agent intent router with attribution (#1862).
+- **Memory, Dreaming & Skills Decision Model** — Integrate opt-in decision model across memory
+  contradiction/promotion, dreaming, and skill maintenance (#1863).
+- **PiDash Full Settings Editing** — Allow editing all settings in PiDash by removing the
+  terminal-only lockout (#1859).
+- **Subagent Model Override Gate** — Require user confirmation (interactive TUI) or fail closed
+  (headless) before explicit `subagent` `model` overrides configured `agent_overrides[agent]`
+  (#1876).
+- **Unioned Security Settings Breakdown** — Show exact runtime-unioned effective values and `P+G`
+  source attribution for merged security list keys (#1873).
+- **Bash Policy HMAC & Subdir Globs** — Allow safe read-only `~/.pi/agent/` subdir globs and inert
+  approval-key prose while hardening symlink checks (#1872).
+- **Async Runner Terminal Error Handling** — Fail `async-runner` on terminal
+  `stopReason=error`/`aborted` and surface retry/error events across TUI and PiDash (#1871).
+- **Subagent Skill Maintenance Isolation** — Disable `registerSkillMaintenance` inside
+  `PI_SUBAGENT_CHILD` subagents (#1870).
+- **Stream Loop Guard Missing-EOS Protection** — Abort hallucinated role-turn continuations when
+  EOS is missing (#1869).
+- **Rules & AGENTS.md Overhaul** — Cut always-on `rules/` tokens by ~55%, add 4 lazy rules (`36`,
+  `45`, `46`, `47`), reset lazy-rule dedup on `session_tree`, wire live external-code
+  pre-screening, lock `in_progress`/`completed` `[you]` tasks, and exclude internal agents
+  (`planner`/`scout`) from intent routing (#1877).
+
 ## [8.8.0] - 2026-12-17
 
 - **Discord dedicated server channel-per-session mode** — Mirror PiDash's 3-level
