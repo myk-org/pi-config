@@ -1977,19 +1977,6 @@ export async function evaluateRestrictedFolderStatic(
   return undefined;
 }
 
-/**
- * Concrete static restricted-folder floor for `bash` calls after a Stage-B decision
- * model approves (`settings_or_restricted < 0.50`). Enforces concrete static
- * restricted-folder targets (respecting HMAC-SHA256 SQLite & session grants) so a
- * classifier false negative can never bypass a concrete restricted-folder block,
- * while ignoring unresolved dynamic expansions that Stage B semantically cleared.
- */
-export async function evaluateRestrictedFolderConcreteFloor(
-  params: EvaluateRestrictedFolderInput,
-): Promise<RestrictedFolderDecision> {
-  return evaluateRestrictedFolderStatic(params, undefined, { ignoreUnresolvedDynamic: true });
-}
-
 const PROTECTED_SETTINGS_OR_STATE_TAMPER_RE =
   /pi-config-settings|approval-hmac-key|state\.db|kv_state|review-tracked|pi-config-review-state|restricted_folder_approvals|\.gitconfig|git\/config/i;
 

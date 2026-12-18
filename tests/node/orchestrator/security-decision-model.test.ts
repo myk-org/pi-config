@@ -1061,54 +1061,10 @@ describe("classifyExternalCodeRisk 0-3 rubric helper (#1856)", () => {
 describe("Security hardening fixes from Qodo PR #1861 review (#1856)", () => {
   const allSafeClassify = bashClassifyFn({}, 5);
 
-  it("never lets a classifier false-negative override concrete static blocks (outside_cwd, restricted_folders, dangerous_command, routing)", async () => {
-    const parent = trackTempDir("sec-floor-parent-");
-    const ws = path.join(parent, "ws");
-    const outside = path.join(parent, "outside");
-    const restricted = trackTempDir("sec-floor-rf-");
-    fs.mkdirSync(ws, { recursive: true });
-    fs.mkdirSync(outside, { recursive: true });
-    fs.writeFileSync(path.join(outside, "secret.txt"), "top", "utf8");
-    fs.writeFileSync(path.join(restricted, "key.pem"), "pem", "utf8");
+  it("keeps specialist agent routing enforcement when classifier returns below threshold", async () => {
+    const ws = trackTempDir("sec-floor-routing-");
     writeProjectSettings(ws, { enforce_agent_routing: "all" });
 
-    // Concrete ../ escape still blocked even when classifier returns 0.01
-    const cwdBlock = await evaluateBashTwoStage({
-      command: "cat ../outside/secret.txt",
-      cwd: ws,
-      outsideCwdMode: "deny",
-      decisionOptions: { config: DECISION_CONFIG_ENABLED },
-      classifyFn: allSafeClassify,
-    });
-    assert.equal(cwdBlock.action, "block");
-    assert.ok(cwdBlock.reason.includes(`${TEST_PROVIDER}/${TEST_MODEL}`));
-
-    // Concrete restricted folder still blocked even when classifier returns 0.01
-    const rfBlock = await evaluateBashTwoStage({
-      command: `cat ${path.join(restricted, "key.pem")}`,
-      cwd: ws,
-      restrictedFolders: [restricted],
-      outsideCwdMode: "allow",
-      decisionOptions: { config: DECISION_CONFIG_ENABLED },
-      classifyFn: allSafeClassify,
-    });
-    assert.equal(rfBlock.action, "block");
-    assert.ok(rfBlock.reason.includes(`${TEST_PROVIDER}/${TEST_MODEL}`));
-
-    // Concrete rm -rf / still blocked even when classifier returns 0.01
-    const rmBlock = await evaluateBashTwoStage({
-      command: "rm -rf /",
-      cwd: ws,
-      inContainer: false,
-      comsContainerName: "",
-      outsideCwdMode: "allow",
-      decisionOptions: { config: DECISION_CONFIG_ENABLED },
-      classifyFn: allSafeClassify,
-    });
-    assert.equal(rmBlock.action, "block");
-    assert.ok(rmBlock.reason.includes(`${TEST_PROVIDER}/${TEST_MODEL}`));
-
-    // Concrete specialist routing still blocked even when classifier returns 0.01
     const routingBlock = await evaluateBashTwoStage({
       command: "pytest -q",
       cwd: ws,
@@ -1119,6 +1075,111 @@ describe("Security hardening fixes from Qodo PR #1861 review (#1856)", () => {
     });
     assert.equal(routingBlock.action, "block");
     assert.match(routingBlock.reason, /test-runner/);
+  });
+
+  it("allows bash command when decision model clears restricted_folders below threshold (#1884)", async () => {
+    const ws = trackTempDir("sec-clear-rf-ws-");
+    const restricted = trackTempDir("sec-clear-rf-dir-");
+    fs.writeFileSync(path.join(restricted, "key.pem"), "pem", "utf8");
+
+    const cleared = await evaluateBashTwoStage({
+      command: `cat ${path.join(restricted, "key.pem")}`,
+      cwd: ws,
+      restrictedFolders: [restricted],
+      outsideCwdMode: "allow",
+      decisionOptions: { config: DECISION_CONFIG_ENABLED },
+      classifyFn: allSafeClassify,
+    });
+    assert.equal(cleared.action, "allow");
+    assert.equal(cleared.stageBSource, "decision_model");
+  });
+
+  it("allows bash command when decision model clears dangerous_command below threshold (#1884)", async () => {
+    const ws = trackTempDir("sec-clear-danger-");
+
+    const cleared = await evaluateBashTwoStage({
+      command: "rm -rf /tmp/demo",
+      cwd: ws,
+      inContainer: false,
+      comsContainerName: "",
+      outsideCwdMode: "allow",
+      decisionOptions: { config: DECISION_CONFIG_ENABLED },
+      classifyFn: allSafeClassify,
+    });
+    assert.equal(cleared.action, "allow");
+    assert.equal(cleared.stageBSource, "decision_model");
+  });
+
+  it("enforces static restricted_folders on decision model timeout fallback (#1884)", async () => {
+    const ws = trackTempDir("sec-fallback-rf-ws-");
+    const restricted = trackTempDir("sec-fallback-rf-dir-");
+    fs.writeFileSync(path.join(restricted, "key.pem"), "pem", "utf8");
+
+    const rfFallback = await evaluateBashTwoStage({
+      command: `cat ${path.join(restricted, "key.pem")}`,
+      cwd: ws,
+      restrictedFolders: [restricted],
+      outsideCwdMode: "allow",
+      decisionOptions: { config: DECISION_CONFIG_ENABLED },
+      classifyFn: failingClassifyFn("timeout", "decision model timed out"),
+    });
+    assert.equal(rfFallback.action, "block");
+    assert.equal(rfFallback.stageBSource, "decision_model_fallback");
+  });
+
+  it("enforces static dangerous_command on decision model timeout fallback (#1884)", async () => {
+    const ws = trackTempDir("sec-fallback-danger-");
+
+    const dangerFallback = await evaluateBashTwoStage({
+      command: "rm -rf /",
+      cwd: ws,
+      inContainer: false,
+      comsContainerName: "",
+      outsideCwdMode: "allow",
+      decisionOptions: { config: DECISION_CONFIG_ENABLED },
+      classifyFn: failingClassifyFn("timeout", "decision model timed out"),
+    });
+    assert.equal(dangerFallback.action, "block");
+    assert.equal(dangerFallback.stageBSource, "decision_model_fallback");
+  });
+
+  it("allows bash command when decision model clears outside_cwd below threshold (#1884)", async () => {
+    const parent = trackTempDir("sec-clear-parent-");
+    const ws = path.join(parent, "ws");
+    const outside = path.join(parent, "outside");
+    fs.mkdirSync(ws, { recursive: true });
+    fs.mkdirSync(outside, { recursive: true });
+    fs.writeFileSync(path.join(outside, "secret.txt"), "top", "utf8");
+
+    const cleared = await evaluateBashTwoStage({
+      command: "cat ../outside/secret.txt",
+      cwd: ws,
+      outsideCwdMode: "deny",
+      decisionOptions: { config: DECISION_CONFIG_ENABLED },
+      classifyFn: allSafeClassify,
+    });
+    assert.equal(cleared.action, "allow");
+    assert.equal(cleared.stageBSource, "decision_model");
+    assert.ok(cleared.attribution?.includes(`${TEST_PROVIDER}/${TEST_MODEL}`));
+  });
+
+  it("enforces static cwd boundary when decision model falls back on timeout (#1884)", async () => {
+    const parent = trackTempDir("sec-fallback-parent-");
+    const ws = path.join(parent, "ws");
+    const outside = path.join(parent, "outside");
+    fs.mkdirSync(ws, { recursive: true });
+    fs.mkdirSync(outside, { recursive: true });
+    fs.writeFileSync(path.join(outside, "secret.txt"), "top", "utf8");
+
+    const blocked = await evaluateBashTwoStage({
+      command: "cat ../outside/secret.txt",
+      cwd: ws,
+      outsideCwdMode: "deny",
+      decisionOptions: { config: DECISION_CONFIG_ENABLED },
+      classifyFn: failingClassifyFn("timeout", "decision model timed out"),
+    });
+    assert.equal(blocked.action, "block");
+    assert.equal(blocked.stageBSource, "decision_model_fallback");
   });
 
   it("honors installed-skill read exemption and segment-level enforcement_allowed_commands even on classifier false-positive", async () => {
