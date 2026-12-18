@@ -8,7 +8,8 @@ promotion rules load automatically on `memory_*` calls or memory/dream/promotion
 
 - **`memory_search`** — call first before answering questions about prior sessions, user preferences, or past decisions.
 - **`memory_reinforce`** — call whenever an existing memory is relevant to the current task to prevent decay.
-- **`memory_add`** — save immediately after any turn worth remembering (do NOT wait for dreaming or shutdown). Duplicates auto-reinforce.
+- **`memory_add`** — save immediately after any turn worth remembering (do NOT wait for dreaming or shutdown).
+  Duplicates auto-reinforce. For mechanical rules ("never/always do X"), pass `trigger` + `action`.
 - **`memory_remove` / `memory_edit`** — remove or update outdated, inaccurate, or superseded entries.
 - **`memory_topics` / `session_search`** — inspect topic counts or search past conversation summaries.
 

@@ -1,7 +1,7 @@
 ---
 alwaysApply: false
 globs: ["package.json", "pyproject.toml", "requirements.txt", "Dockerfile"]
-keywords: ["security-auditor", "untrusted", "mcp", "pypi", "uv add", "npx", "pip install", "npm install", "git clone", "curl |"]
+keywords: ["security-auditor", "untrusted", "adopt*", "install*", "clone*", "mcp", "pypi", "npm", "docker*", "curl", "uv add", "npx", "skill*"]
 ---
 # External Code Security Audit
 

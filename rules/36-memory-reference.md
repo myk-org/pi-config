@@ -1,7 +1,7 @@
 ---
 alwaysApply: false
 tools: ["memory_*"]
-keywords: ["remember", "dream*", "promotion*", "memory_add", "memory_dream", "memory_consolidate"]
+keywords: ["memory*", "remember", "dream*", "promotion*", "prefer*", "never*", "always*"]
 ---
 # Project Memory — Reference
 

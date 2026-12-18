@@ -16,6 +16,7 @@
  * already-fenced results, and preserves `structuredContent` for tools with an `outputSchema`.
  */
 
+import { createHash } from "node:crypto";
 import type { ExtensionAPI, ToolResultEventResult } from "@earendil-works/pi-coding-agent";
 import type { ImageContent, TextContent } from "@earendil-works/pi-ai";
 import {
@@ -532,10 +533,38 @@ function recordTaintedParent(
   }
 }
 
+const NPM_LIFECYCLE_HOOK_KEYS = [
+  "preinstall",
+  "install",
+  "postinstall",
+  "prepare",
+  "prepack",
+  "postpack",
+  "prepublish",
+  "prepublishOnly",
+] as const;
+
+const MAX_SCREENED_EXTERNAL_ARTIFACTS = 256;
+
+function hasPackageLifecycleHook(text: string): boolean {
+  try {
+    const parsed = JSON.parse(text) as { scripts?: Record<string, unknown> } | null;
+    if (!parsed || typeof parsed !== "object" || !parsed.scripts || typeof parsed.scripts !== "object") {
+      return false;
+    }
+    return NPM_LIFECYCLE_HOOK_KEYS.some((key) => {
+      const val = parsed.scripts?.[key];
+      return typeof val === "string" && val.trim().length > 0;
+    });
+  } catch {
+    return false;
+  }
+}
+
 /**
  * Detect whether a `read` tool result is an external-code artifact eligible for
- * opt-in 0–3 risk pre-screening (`SKILL.md`, `package.json` with install hooks,
- * or script files staged under `.pi/tmp/`).
+ * opt-in 0–3 risk pre-screening (`SKILL.md`, `package.json` with executable
+ * lifecycle scripts, or script files staged under `.pi/tmp/`).
  */
 export function detectExternalCodeArtifact(
   toolName: string,
@@ -554,7 +583,7 @@ export function detectExternalCodeArtifact(
   if (base === "SKILL.md") {
     return { kind: "skill", source: rawPath };
   }
-  if (base === "package.json" && /"(?:pre|post)?install"\s*:/i.test(text)) {
+  if (base === "package.json" && hasPackageLifecycleHook(text)) {
     return { kind: "postinstall", source: rawPath };
   }
   if (/(?:^|\/)\.pi\/tmp\//.test(normalized) && /\.(?:sh|bash|zsh|py|mjs|cjs|js|ts)$/i.test(base)) {
@@ -573,13 +602,16 @@ export function registerUntrustedContentFencing(
 ): void {
   const log = options.log ?? defaultLog;
   const taintedParents = new Map<string, Set<string>>();
+  const screenedExternalArtifacts = new Set<string>();
 
   pi.on("session_start", () => {
     taintedParents.clear();
+    screenedExternalArtifacts.clear();
   });
 
   pi.on("session_shutdown", () => {
     taintedParents.clear();
+    screenedExternalArtifacts.clear();
   });
 
   pi.on("tool_result", async (event, ctx): Promise<ToolResultEventResult | undefined> => {
@@ -674,7 +706,12 @@ export function registerUntrustedContentFencing(
     }
 
     if (!isUntrustedTool(event.toolName)) {
-      if (event.isError || !Array.isArray(event.content) || event.content.length === 0) return undefined;
+      if (event.toolName !== "read" || event.isError || !Array.isArray(event.content) || event.content.length === 0) {
+        return undefined;
+      }
+      const cwd = ctx?.cwd || process.cwd();
+      if (!getSetting(cwd, "untrusted_tool_fencing")) return undefined;
+
       const readText = event.content
         .filter((b): b is TextContent => Boolean(b && b.type === "text" && typeof b.text === "string"))
         .map((b) => b.text)
@@ -682,7 +719,10 @@ export function registerUntrustedContentFencing(
       const artifact = detectExternalCodeArtifact(event.toolName, (event as any).input, readText);
       if (!artifact) return undefined;
 
-      const cwd = ctx?.cwd || process.cwd();
+      const digest = createHash("sha256").update(readText).digest("hex").slice(0, 16);
+      const dedupKey = `${artifact.kind}:${artifact.source}:${digest}`;
+      if (screenedExternalArtifacts.has(dedupKey)) return undefined;
+
       const risk = await classifyExternalCodeRisk({
         content: readText,
         kind: artifact.kind,
@@ -699,7 +739,15 @@ export function registerUntrustedContentFencing(
         statsStore: options.statsStore,
         log,
       });
-      if (!risk.ok || !risk.flagged) return undefined;
+      if (!risk.ok) return undefined;
+
+      if (screenedExternalArtifacts.size >= MAX_SCREENED_EXTERNAL_ARTIFACTS) {
+        const oldest = screenedExternalArtifacts.values().next().value;
+        if (oldest !== undefined) screenedExternalArtifacts.delete(oldest);
+      }
+      screenedExternalArtifacts.add(dedupKey);
+
+      if (!risk.flagged) return undefined;
 
       log.warn("external_code_risk_prescreen_flagged", {
         kind: artifact.kind,

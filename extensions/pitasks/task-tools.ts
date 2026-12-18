@@ -235,10 +235,18 @@ export function registerTaskTools(
 				log.debug("task_update_owner_transition_refused", { taskId, status: fields.status });
 				return Promise.resolve(textResult(`Task #${taskId}: only the user may start or complete a user-assigned task`));
 			}
-			if (fields.status === "deleted" && existing?.assignee === "user" &&
-				(existing.status === "in_progress" || existing.status === "completed")) {
-				log.debug("task_update_owner_delete_refused", { taskId, existingStatus: existing.status });
-				return Promise.resolve(textResult(`Task #${taskId}: cannot delete ${existing.status} user-assigned task`));
+			if (existing?.assignee === "user" && (existing.status === "in_progress" || existing.status === "completed") &&
+				((fields.status !== undefined && fields.status !== existing.status) ||
+					(fields.assignee !== undefined && fields.assignee !== "user"))) {
+				log.debug("task_update_owner_locked_refused", {
+					taskId,
+					existingStatus: existing.status,
+					requestedStatus: fields.status ?? null,
+					requestedAssignee: fields.assignee ?? null,
+				});
+				return Promise.resolve(
+					textResult(`Task #${taskId}: cannot modify status or assignee of ${existing.status} user-assigned task`),
+				);
 			}
 			const { task, changedFields, warnings } = store.update(taskId, fields);
 			if (changedFields.length === 0 && !task) return Promise.resolve(textResult(`Task #${taskId} not found`));
@@ -350,10 +358,14 @@ export function registerTaskTools(
 					log.debug("task_bulk_owner_transition_refused", { taskId: u.taskId, status: u.status });
 					return false;
 				}
-				if (u.status === "deleted" && existing?.assignee === "user" &&
-					(existing.status === "in_progress" || existing.status === "completed")) {
-					refused.push(`#${u.taskId}: cannot delete ${existing.status} user-assigned task`);
-					log.debug("task_bulk_owner_delete_refused", { taskId: u.taskId, existingStatus: existing.status });
+				if (existing?.assignee === "user" && (existing.status === "in_progress" || existing.status === "completed") &&
+					u.status !== undefined && u.status !== existing.status) {
+					refused.push(`#${u.taskId}: cannot modify status of ${existing.status} user-assigned task`);
+					log.debug("task_bulk_owner_locked_refused", {
+						taskId: u.taskId,
+						existingStatus: existing.status,
+						requestedStatus: u.status,
+					});
 					return false;
 				}
 				return true;
