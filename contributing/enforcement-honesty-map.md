@@ -26,6 +26,18 @@ Declares what is actually code-enforced versus prompt-only. A tier is about
   `"overrides"`, blocks only specialists explicitly configured via non-null `agent_overrides` or when `agent_model` is
   set; under `"all"`, blocks all mapped CLI specialists. Logs deflections via `createLogger("enforcement")`
   (`specialist_delegation_blocked`)
+- Subagent explicit model-override gate (`detectSubagentModelOverrideConflict` in `resolve-agent-model.ts`, wired
+  pre-dispatch in `subagent-tool.ts` and cleared in `enforcement.ts`): before dispatching single, parallel `tasks[]`,
+  or `chain[]` (sync or async), checks whether any step supplies an explicit `model` (or `provider/model`) whose
+  resolved provider/model differs from a non-null `agent_overrides[agentName]` (`provider` or `model`) for that step's
+  `cwd`. Interactive TUI sessions (`hasInteractiveTui(ctx)`) prompt via `bridgedUi.select` (`blockedKind: "permission"`)
+  with `Allow once`, `Allow for this session` (session-scoped per `(agent, provider/model)`, preserved across `/reload`,
+  cleared on `/forget-approvals` and session reset/switch/shutdown), `Use configured override instead` (strips the
+  explicit override only for the conflicting step(s)), and `Deny` (with AFK deferral via `getAfkState` +
+  `buildAfkDeferredApprovalNote`). Headless/non-TUI sessions (`!hasInteractiveTui(ctx)` — COMS peers, `--mode
+  rpc`/`print`, subagents) fail closed with `isError: true`. Calls omitting `model`, matching `agent_overrides[agent]`,
+  or targeting agents with no non-null `provider`/`model` override pass through with zero prompts. Logs blocks and
+  approvals via `createLogger("subagent")`
 - External-repo issue-rules pre-flight gate (`checkExternalIssueRulesGate` in `bash-policy.ts`, wired through
   `evaluateBashPolicy` and `enforcement.ts` `tool_result`): tracks per-session inspected external repositories keyed
   by canonical `<host>/<owner>/<repo>` (default host `github.com`, respecting `--hostname` and `GH_HOST`; strictly

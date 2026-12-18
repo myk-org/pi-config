@@ -8,7 +8,208 @@
  */
 
 import { isThinkingLevel, type ThinkingLevel } from "../shared/thinking-levels.js";
-import { getSetting } from "./project-settings.js";
+import { getSetting, type AgentOverrideEntry } from "./project-settings.js";
+
+export interface SubagentModelOverrideConflict {
+  agentName: string;
+  configuredProvider: string | undefined;
+  configuredModel: string | undefined;
+  configuredLabel: string;
+  requestedProvider: string | undefined;
+  requestedModel: string | undefined;
+  requestedLabel: string;
+}
+
+const MODEL_OVERRIDE_SESSION_GRANTS_KEY = Symbol.for("pi-config:subagent-model-override-session-grants");
+const MAX_MODEL_OVERRIDE_GRANT_SESSIONS = 64;
+
+type ModelOverrideGrantRecord = {
+  agentName: string;
+  provider?: string;
+  model?: string;
+};
+
+type ModelOverrideGrantStore = Map<string, Map<string, ModelOverrideGrantRecord>>;
+
+function getModelOverrideGrantStore(): ModelOverrideGrantStore {
+  const g = globalThis as Record<PropertyKey, unknown>;
+  let store = g[MODEL_OVERRIDE_SESSION_GRANTS_KEY] as ModelOverrideGrantStore | undefined;
+  if (!store) {
+    store = new Map();
+    g[MODEL_OVERRIDE_SESSION_GRANTS_KEY] = store;
+  }
+  return store;
+}
+
+function normalizeSessionKey(sessionId?: string | null): string | null {
+  if (typeof sessionId !== "string") return null;
+  const trimmed = sessionId.trim();
+  return trimmed.length > 0 ? trimmed : null;
+}
+
+function normalizeModelPart(value: string | undefined): string {
+  return typeof value === "string" ? value.trim() : "";
+}
+
+function modelOverrideGrantKey(
+  agentName: string,
+  requestedProvider: string | undefined,
+  requestedModel: string | undefined,
+): string {
+  return JSON.stringify([agentName, normalizeModelPart(requestedProvider), normalizeModelPart(requestedModel)]);
+}
+
+/** Format a resolved provider/model pair for display in prompts, logs, and errors. */
+export function formatResolvedModelLabel(
+  provider: string | undefined,
+  model: string | undefined,
+): string {
+  const p = normalizeModelPart(provider);
+  const m = normalizeModelPart(model);
+  if (p && m) return `${p}/${m}`;
+  return m || p || "(inherited)";
+}
+
+/** True when `agent_overrides[agentName]` sets a non-null provider or model string. */
+export function hasConfiguredAgentModelOverride(entry: AgentOverrideEntry | undefined): boolean {
+  if (!entry || typeof entry !== "object") return false;
+  const hasProvider = typeof entry.provider === "string" && entry.provider.trim().length > 0;
+  const hasModel = typeof entry.model === "string" && entry.model.trim().length > 0;
+  return hasProvider || hasModel;
+}
+
+/**
+ * Detect whether an explicit `subagent(model=...)` override conflicts with a non-null
+ * configured `agent_overrides[agentName]` entry for `cwd`.
+ *
+ * Returns `null` when:
+ * - no explicit model/provider override is supplied,
+ * - `agent_overrides[agentName]` has no non-null provider or model configured, or
+ * - the effective provider/model with `explicit` matches the configured override.
+ */
+export function detectSubagentModelOverrideConflict(
+  agentName: string,
+  agent: { model?: string; provider?: string; thinking?: ThinkingLevel } | undefined,
+  parentModelId: string | undefined,
+  parentProvider: string | undefined,
+  cwd: string,
+  explicit?: { model?: string; provider?: string },
+): SubagentModelOverrideConflict | null {
+  if (!explicit) return null;
+  const hasExplicit =
+    normalizeModelPart(explicit.model).length > 0 || normalizeModelPart(explicit.provider).length > 0;
+  if (!hasExplicit) return null;
+
+  const overrides = getSetting(cwd, "agent_overrides");
+  const entry = overrides?.[agentName];
+  if (!hasConfiguredAgentModelOverride(entry)) return null;
+
+  const agentDef = agent ?? {};
+  const configured = resolveAgentModelProvider(
+    agentName,
+    agentDef,
+    parentModelId,
+    parentProvider,
+    cwd,
+    undefined,
+  );
+  const requested = resolveAgentModelProvider(
+    agentName,
+    agentDef,
+    parentModelId,
+    parentProvider,
+    cwd,
+    explicit,
+  );
+
+  const cfgProvider = normalizeModelPart(configured.provider) || undefined;
+  const cfgModel = normalizeModelPart(configured.model) || undefined;
+  const reqProvider = normalizeModelPart(requested.provider) || undefined;
+  const reqModel = normalizeModelPart(requested.model) || undefined;
+
+  if (cfgProvider === reqProvider && cfgModel === reqModel) {
+    return null;
+  }
+
+  return {
+    agentName,
+    configuredProvider: cfgProvider,
+    configuredModel: cfgModel,
+    configuredLabel: formatResolvedModelLabel(cfgProvider, cfgModel),
+    requestedProvider: reqProvider,
+    requestedModel: reqModel,
+    requestedLabel: formatResolvedModelLabel(reqProvider, reqModel),
+  };
+}
+
+export function hasSubagentModelOverrideSessionGrant(
+  sessionId: string | null | undefined,
+  agentName: string,
+  requestedProvider: string | undefined,
+  requestedModel: string | undefined,
+): boolean {
+  const sid = normalizeSessionKey(sessionId);
+  if (!sid) return false;
+  const bucket = getModelOverrideGrantStore().get(sid);
+  if (!bucket) return false;
+  return bucket.has(modelOverrideGrantKey(agentName, requestedProvider, requestedModel));
+}
+
+export function addSubagentModelOverrideSessionGrant(
+  sessionId: string | null | undefined,
+  agentName: string,
+  requestedProvider: string | undefined,
+  requestedModel: string | undefined,
+): boolean {
+  const sid = normalizeSessionKey(sessionId);
+  if (!sid) return false;
+  const store = getModelOverrideGrantStore();
+  let bucket = store.get(sid);
+  if (bucket) {
+    // Refresh LRU order on write
+    store.delete(sid);
+  } else {
+    if (store.size >= MAX_MODEL_OVERRIDE_GRANT_SESSIONS) {
+      const oldest = store.keys().next().value;
+      if (oldest !== undefined) store.delete(oldest);
+    }
+    bucket = new Map();
+  }
+  store.set(sid, bucket);
+  const provider = normalizeModelPart(requestedProvider) || undefined;
+  const model = normalizeModelPart(requestedModel) || undefined;
+  bucket.set(modelOverrideGrantKey(agentName, provider, model), {
+    agentName,
+    ...(provider ? { provider } : {}),
+    ...(model ? { model } : {}),
+  });
+  return true;
+}
+
+export function listSubagentModelOverrideSessionGrants(
+  sessionId?: string | null,
+): ModelOverrideGrantRecord[] {
+  const sid = normalizeSessionKey(sessionId);
+  if (!sid) return [];
+  const bucket = getModelOverrideGrantStore().get(sid);
+  return bucket ? [...bucket.values()] : [];
+}
+
+export function clearSubagentModelOverrideSessionGrants(sessionId?: string | null): number {
+  const store = getModelOverrideGrantStore();
+  if (sessionId === undefined) {
+    let total = 0;
+    for (const bucket of store.values()) total += bucket.size;
+    store.clear();
+    return total;
+  }
+  const sid = normalizeSessionKey(sessionId);
+  if (!sid) return 0;
+  const bucket = store.get(sid);
+  const count = bucket ? bucket.size : 0;
+  store.delete(sid);
+  return count;
+}
 
 export function resolveAgentModelProvider(
   agentName: string,
