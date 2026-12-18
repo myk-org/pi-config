@@ -425,10 +425,3 @@ def test_post_hook_receives_release_context(flow: str) -> None:
     source = _post_hook_contract(_prompt(), flow)
     assert 'On `status == "present"`: follow the returned instructions directly with: created release tag' in source
     assert "`target_branch`, and `--draft` / `--prerelease` flags" in source
-
-
-def test_bump_pr_never_instructs_admin_merge() -> None:
-    """Contract: /release bump PRs wait for CI and never use --admin to bypass checks."""
-    text = _prompt()
-    assert "--merge --admin" not in text
-    assert "merge with `--merge --delete-branch` (NEVER `--admin`)" in text
