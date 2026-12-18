@@ -5,7 +5,11 @@ from __future__ import annotations
 import subprocess
 from unittest.mock import patch
 
+import pytest
+from click.testing import CliRunner
+
 from myk_pi_tools.reviews.ask_qodo import ask_qodo, run
+from myk_pi_tools.reviews.commands import reviews
 
 
 class TestAskQodo:
@@ -285,3 +289,89 @@ class TestRun:
             run(["--pr", "o/r"])
         except SystemExit as e:
             assert e.code == 1
+
+
+class TestAskQodoCli:
+    """Test the 'reviews ask-qodo' Click CLI: --pr option parsing and validation."""
+
+    def test_cli_pr_option_passes_owner_repo_and_number(self) -> None:
+        """--pr owner/repo number question → ask_qodo receives the parsed target."""
+        with patch("myk_pi_tools.reviews.ask_qodo.ask_qodo", return_value="reply") as mock_ask:
+            result = CliRunner().invoke(reviews, ["ask-qodo", "--pr", "myk-org/pi-config", "1885", "Why?"])
+
+        assert result.exit_code == 0
+        mock_ask.assert_called_once_with("myk-org", "pi-config", "1885", "Why?")
+
+    def test_cli_pr_option_interleaved_with_question(self) -> None:
+        """Question words before and after --pr are joined into one question."""
+        with patch("myk_pi_tools.reviews.ask_qodo.ask_qodo", return_value="reply") as mock_ask:
+            result = CliRunner().invoke(reviews, ["ask-qodo", "part1", "--pr", "o/r", "7", "part2"])
+
+        assert result.exit_code == 0
+        mock_ask.assert_called_once_with("o", "r", "7", "part1 part2")
+
+    def test_cli_without_pr_option_auto_detects(self) -> None:
+        """No --pr → get_pr_info auto-detects the PR, then ask_qodo runs."""
+        with (
+            patch("myk_pi_tools.reviews.ask_qodo.get_pr_info", return_value=("o", "r", "5")) as mock_info,
+            patch("myk_pi_tools.reviews.ask_qodo.ask_qodo", return_value="reply") as mock_ask,
+        ):
+            result = CliRunner().invoke(reviews, ["ask-qodo", "How?"])
+
+        assert result.exit_code == 0
+        mock_info.assert_called_once_with("")
+        mock_ask.assert_called_once_with("o", "r", "5", "How?")
+
+    def test_cli_literal_pr_token_after_double_dash_not_reparsed(self) -> None:
+        """Tokens after -- stay question words, never reparsed as the --pr option."""
+        with (
+            patch("myk_pi_tools.reviews.ask_qodo.get_pr_info", return_value=("o", "r", "5")) as mock_info,
+            patch("myk_pi_tools.reviews.ask_qodo.ask_qodo", return_value="reply") as mock_ask,
+        ):
+            result = CliRunner().invoke(reviews, ["ask-qodo", "--", "--pr", "token", "in", "question"])
+
+        assert result.exit_code == 0
+        mock_info.assert_called_once_with("")
+        mock_ask.assert_called_once_with("o", "r", "5", "--pr token in question")
+
+    def test_cli_pr_option_missing_question_exits_1(self) -> None:
+        """--pr with no question → exit 1 with an error, not exit 0 with help."""
+        with patch("myk_pi_tools.reviews.ask_qodo.ask_qodo") as mock_ask:
+            result = CliRunner().invoke(reviews, ["ask-qodo", "--pr", "o/r", "7"])
+
+        assert result.exit_code == 1
+        assert "question is required" in result.stderr
+        mock_ask.assert_not_called()
+
+    def test_cli_pr_option_missing_number_exits_2(self) -> None:
+        """--pr without <pr_number> → Click usage error, exit 2."""
+        result = CliRunner().invoke(reviews, ["ask-qodo", "--pr", "o/r"])
+
+        assert result.exit_code == 2
+
+    def test_cli_help_lists_pr_option(self) -> None:
+        """--help exits 0 and documents --pr."""
+        result = CliRunner().invoke(reviews, ["ask-qodo", "--help"])
+
+        assert result.exit_code == 0
+        assert "--pr" in result.output
+
+    @pytest.mark.parametrize("owner_repo", ["noslash", "/repo", "owner/", "a/b/c"])
+    def test_cli_pr_option_rejects_malformed_owner_repo(self, owner_repo: str) -> None:
+        """Malformed owner/repo → exit 1, ask_qodo never called."""
+        with patch("myk_pi_tools.reviews.ask_qodo.ask_qodo") as mock_ask:
+            result = CliRunner().invoke(reviews, ["ask-qodo", "--pr", owner_repo, "7", "Why?"])
+
+        assert result.exit_code == 1
+        assert "owner/repo" in result.stderr
+        mock_ask.assert_not_called()
+
+    @pytest.mark.parametrize("pr_number", ["abc", "0", "-5"])
+    def test_cli_pr_option_rejects_non_positive_pr_number(self, pr_number: str) -> None:
+        """Non-numeric or non-positive pr number → exit 1, ask_qodo never called."""
+        with patch("myk_pi_tools.reviews.ask_qodo.ask_qodo") as mock_ask:
+            result = CliRunner().invoke(reviews, ["ask-qodo", "--pr", "o/r", pr_number, "Why?"])
+
+        assert result.exit_code == 1
+        assert "positive integer" in result.stderr
+        mock_ask.assert_not_called()
