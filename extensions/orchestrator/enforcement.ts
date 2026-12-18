@@ -58,6 +58,7 @@ import {
   normalizeToolPath,
   resolveCanonicalPath,
 } from "./restricted-folders.js";
+import { clearSubagentModelOverrideSessionGrants } from "./resolve-agent-model.js";
 import { createSecretVault } from "./secret-obfuscation.js";
 import { skillsFromCommands } from "./skill-maintenance.js";
 import { getProjectStateDbPath } from "./state-db.js";
@@ -207,12 +208,14 @@ export function registerEnforcement(
     clearExternalIssueRuleInspections(sessionId);
     const clearedRestricted = clearRestrictedFolderSessionApprovals(sessionId);
     const clearedCwdGrants = clearCwdBoundarySessionGrants(sessionId);
+    const clearedModelOverrideGrants = clearSubagentModelOverrideSessionGrants(sessionId);
     log.debug("dangerous_session_approvals_cleared", { reason: event?.reason, hasSessionId: sessionId !== null });
-    if (clearedRestricted > 0 || clearedCwdGrants > 0) {
+    if (clearedRestricted > 0 || clearedCwdGrants > 0 || clearedModelOverrideGrants > 0) {
       log.debug("restricted_folder_session_approvals_cleared", {
         reason: event?.reason,
         cleared: clearedRestricted,
         cwdBoundaryCleared: clearedCwdGrants,
+        subagentModelOverrideCleared: clearedModelOverrideGrants,
       });
     }
   });
@@ -761,10 +764,10 @@ export function registerEnforcement(
     }
   });
 
-  // ── /forget-approvals command (issues #1416, #1450) ─────────────────
+  // ── /forget-approvals command (issues #1416, #1450, #1875) ───────────
   pi.registerCommand("forget-approvals", {
     description:
-      "Clear cached restricted-folder and tool host approvals (session and persistent SQLite grants). Optional arg: session | persistent",
+      "Clear cached restricted-folder, cwd-boundary, subagent model-override, and tool host approvals (session and persistent SQLite grants). Optional arg: session | persistent",
     handler: async (args, ctx) => {
       const raw = (args ?? "").trim().toLowerCase();
       const mode: "all" | "session" | "persistent" =
@@ -776,7 +779,9 @@ export function registerEnforcement(
       );
       const sessId = sessionIdOf(ctx);
       const cwdSessionCleared = mode === "persistent" ? 0 : clearCwdBoundarySessionGrants(sessId);
-      const sessionCleared = folderSessionCleared + cwdSessionCleared;
+      const modelOverrideSessionCleared =
+        mode === "persistent" ? 0 : clearSubagentModelOverrideSessionGrants(sessId);
+      const sessionCleared = folderSessionCleared + cwdSessionCleared + modelOverrideSessionCleared;
       const hostResult = forgetToolHostApprovals(ctx.cwd, mode);
       if (hostResult.failed) {
         const errSummary =
