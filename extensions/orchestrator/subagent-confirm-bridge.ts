@@ -34,8 +34,8 @@ const log = createLogger("subagent_confirm_bridge");
 export { CONFIRM_BRIDGE_SOCK_ENV, CONFIRM_BRIDGE_TOKEN_ENV };
 
 const MAX_LINE_BYTES = 64 * 1024;
-const MAX_TITLE_CHARS = 1024;
-const MAX_OPTIONS_COUNT = 8;
+const MAX_TITLE_CHARS = 4096;
+const MAX_OPTIONS_COUNT = 16;
 const MAX_OPTION_CHARS = 256;
 const SERVER_HEADER_TIMEOUT_MS = 5_000;
 const DEFAULT_SELECT_TIMEOUT_MS = 300_000;
@@ -127,13 +127,17 @@ interface ResolvedSocketLocation {
   ownedFallbackDir: string | null;
 }
 
-/** Strip ASCII control chars (preserving `\n` when allowed) and cap string length. */
-function sanitizeBridgeText(raw: string, maxChars: number, allowNewline: boolean): string {
+/** Strip ASCII control chars (preserving `\n` when allowed). */
+function stripBridgeControlChars(raw: string, allowNewline: boolean): string {
   const normalized = allowNewline ? raw.replace(/\r\n/g, "\n") : raw;
-  const cleaned = allowNewline
+  return allowNewline
     ? normalized.replace(/[\x00-\x09\x0b-\x1f\x7f]/g, "")
     : normalized.replace(/[\x00-\x1f\x7f]/g, "");
-  return cleaned.slice(0, maxChars);
+}
+
+/** Strip ASCII control chars (preserving `\n` when allowed) and cap string length (for non-interactive notices). */
+function sanitizeBridgeText(raw: string, maxChars: number, allowNewline: boolean): string {
+  return stripBridgeControlChars(raw, allowNewline).slice(0, maxChars);
 }
 
 function resolveSocketPath(baseDir: string): ResolvedSocketLocation {
@@ -368,10 +372,24 @@ export function createSubagentConfirmBridgeServer(
         return;
       }
 
-      const selectOptions = (msg.options as string[])
-        .slice(0, MAX_OPTIONS_COUNT)
-        .map((opt) => sanitizeBridgeText(opt, MAX_OPTION_CHARS, false))
-        .filter((opt) => opt.length > 0);
+      const rawTitle = stripBridgeControlChars(msg.title, true);
+      const rawOptions = (msg.options as string[]).map((opt) => stripBridgeControlChars(opt, false));
+      // Fail closed on oversized select prompts rather than silently truncating destructive command suffixes.
+      if (
+        rawTitle.length > MAX_TITLE_CHARS ||
+        rawOptions.length > MAX_OPTIONS_COUNT ||
+        rawOptions.some((opt) => opt.length > MAX_OPTION_CHARS)
+      ) {
+        log.warn("confirm_bridge_oversized_select_rejected", {
+          agent: rec.agentName,
+          titleLength: rawTitle.length,
+          optionCount: rawOptions.length,
+        });
+        sendJsonLine(socket, { ok: false, error: "invalid_request" });
+        return;
+      }
+
+      const selectOptions = rawOptions.filter((opt) => opt.length > 0);
       if (selectOptions.length === 0) {
         sendJsonLine(socket, { ok: false, error: "invalid_request" });
         return;
@@ -384,7 +402,7 @@ export function createSubagentConfirmBridgeServer(
       }
       rec.activeSelects++;
 
-      const title = sanitizeBridgeText(msg.title, MAX_TITLE_CHARS, true);
+      const title = rawTitle;
       let disconnected = socket.destroyed;
       const promptAc = new AbortController();
       rec.abortControllers.add(promptAc);

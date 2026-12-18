@@ -816,19 +816,17 @@ describe("subagent confirmation bridge over Unix domain sockets (#1879)", () => 
     assert.equal(await firstPending, "Allow once");
   });
 
-  it("sanitizes control characters while capping title length alongside option count", async () => {
+  it("strips control characters from select titles while preserving newlines", async () => {
     const tmpDir = makeTempDir("scb-sanitize-");
     const { pi } = createMockPi();
     const { ctx } = createInteractiveCtx(tmpDir);
     let capturedTitle = "";
-    let capturedOptions: string[] = [];
 
     const server = createSubagentConfirmBridgeServer(pi, {
       getLiveCtx: () => ctx,
       socketDir: tmpDir,
       bridgedUi: createMockBridgedUi(async (_c, title, options) => {
         capturedTitle = title;
-        capturedOptions = options;
         return options[0];
       }),
     });
@@ -841,17 +839,72 @@ describe("subagent confirmation bridge over Unix domain sockets (#1879)", () => 
       env: { PI_SUBAGENT_CHILD: "1", ...issued.env },
       selectTimeoutMs: 5_000,
     })!;
-    const dirtyTitle = `line1\x1b[31m\x07\n${"a".repeat(1500)}`;
-    const manyOptions = Array.from({ length: 12 }, (_, i) => `opt-${i}-${"b".repeat(300)}`);
-    await ui.select(dirtyTitle, manyOptions);
+    const dirtyTitle = "line1\x1b[31m\x07\nrm -rf /tmp/demo";
+    await ui.select(dirtyTitle, ["Yes — run once", "No"]);
 
     const body = capturedTitle.split("\n").slice(1).join("\n");
     assert.equal(body.includes("\x1b"), false);
     assert.equal(body.includes("\x07"), false);
     assert.equal(body.includes("\n"), true);
-    assert.ok(body.length <= 1024);
-    assert.equal(capturedOptions.length, 8);
-    assert.ok(capturedOptions.every((o) => o.length <= 256));
+    assert.ok(body.includes("rm -rf /tmp/demo"));
+  });
+
+  it("rejects oversized select titles fail-closed without prompting parent", async () => {
+    const tmpDir = makeTempDir("scb-oversize-title-");
+    const { pi } = createMockPi();
+    const { ctx } = createInteractiveCtx(tmpDir);
+    let promptCalls = 0;
+
+    const server = createSubagentConfirmBridgeServer(pi, {
+      getLiveCtx: () => ctx,
+      socketDir: tmpDir,
+      bridgedUi: createMockBridgedUi(async () => {
+        promptCalls++;
+        return "Yes — run once";
+      }),
+    });
+    openServers.push(server);
+
+    const issued = server.issueToken({ agentName: "worker", mode: "sync", cwd: tmpDir });
+    await server.whenReady();
+
+    const ui = createParentConfirmBridgeUi({
+      env: { PI_SUBAGENT_CHILD: "1", ...issued.env },
+      selectTimeoutMs: 5_000,
+    })!;
+    const longTitle = `${"echo safe; ".repeat(450)}rm -rf /important`;
+    const result = await ui.select(longTitle, ["Yes — run once", "No"]);
+    assert.equal(result, undefined);
+    assert.equal(promptCalls, 0);
+  });
+
+  it("rejects select requests exceeding option count or option length fail-closed", async () => {
+    const tmpDir = makeTempDir("scb-oversize-opts-");
+    const { pi } = createMockPi();
+    const { ctx } = createInteractiveCtx(tmpDir);
+    let promptCalls = 0;
+
+    const server = createSubagentConfirmBridgeServer(pi, {
+      getLiveCtx: () => ctx,
+      socketDir: tmpDir,
+      bridgedUi: createMockBridgedUi(async () => {
+        promptCalls++;
+        return "Yes";
+      }),
+    });
+    openServers.push(server);
+
+    const issued = server.issueToken({ agentName: "worker", mode: "sync", cwd: tmpDir });
+    await server.whenReady();
+
+    const ui = createParentConfirmBridgeUi({
+      env: { PI_SUBAGENT_CHILD: "1", ...issued.env },
+      selectTimeoutMs: 5_000,
+    })!;
+    const tooManyOptions = Array.from({ length: 20 }, (_, i) => `opt-${i}`);
+    assert.equal(await ui.select("Allow?", tooManyOptions), undefined);
+    assert.equal(await ui.select("Allow?", ["x".repeat(300)]), undefined);
+    assert.equal(promptCalls, 0);
   });
 
   it("strips bridge credentials from process.env while preserving in-memory access", async () => {
