@@ -2861,4 +2861,28 @@ describe("safe foreign-exec wrapper variables (#1884)", () => {
     const cmd = 'D="docker --context=mediaserver"; eval \'D=cat\'; $D exec app /etc/passwd';
     assert.equal((await runBash(cmd))?.block, true);
   });
+
+  it("blocks short-circuited || conditional wrapper assignment targeting outside path", async () => {
+    const { runBash } = setupWrapperSandbox();
+    const cmd = "D=cat || D=docker; $D exec /etc/passwd > ./copy";
+    assert.equal((await runBash(cmd))?.block, true);
+  });
+
+  it("blocks short-circuited && conditional wrapper assignment targeting outside path", async () => {
+    const { runBash } = setupWrapperSandbox();
+    const cmd = "false && D=docker; $D exec /etc/passwd";
+    assert.equal((await runBash(cmd))?.block, true);
+  });
+
+  it("blocks if-then conditional wrapper assignment targeting outside path", async () => {
+    const { runBash } = setupWrapperSandbox();
+    const cmd = "if false; then D=docker; fi; $D exec /etc/passwd";
+    assert.equal((await runBash(cmd))?.block, true);
+  });
+
+  it("blocks container exec after IFS reassignment invalidates safe wrapper variable", async () => {
+    const { runBash } = setupWrapperSandbox();
+    const cmd = 'D="docker --context=mediaserver"; IFS=:; $D exec app cat /etc/passwd';
+    assert.equal((await runBash(cmd))?.block, true);
+  });
 });

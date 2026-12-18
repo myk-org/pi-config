@@ -3447,6 +3447,11 @@ export function scanBashOutsideCwdTargets(
     }
   };
 
+  const CONTROL_OPEN_KEYWORDS = new Set(["if", "for", "while", "until", "select", "case", "{"]);
+  const CONTROL_MID_KEYWORDS = new Set(["then", "elif", "else", "do"]);
+  const CONTROL_CLOSE_KEYWORDS = new Set(["fi", "done", "esac", "}"]);
+  let controlDepth = 0;
+
   for (const seg of unquotedSegments(command, {
     doubleQuoteEscapes: true,
     preserveCommandSubstitutions: true,
@@ -3457,8 +3462,78 @@ export function scanBashOutsideCwdTargets(
     const curCwd = running[seg.depth]!;
     const scannedTokens = tokenizeBashForCwdScan(seg.text);
 
+    const precededByPipe =
+      seg.start > 0 &&
+      ((command[seg.start - 1] === "|" && command[seg.start - 2] !== "|") ||
+        (seg.start >= 2 && command.slice(seg.start - 2, seg.start) === "|&"));
+    let leadingIdx = 0;
+    let segHasControlKeyword = false;
+    let segHasCaseKeyword = false;
+    while (leadingIdx < scannedTokens.length) {
+      const t = scannedTokens[leadingIdx]!;
+      if (!t.parts.every((p) => p.unquoted)) break;
+      const word = t.text;
+      if (word === "!") {
+        segHasControlKeyword = true;
+        leadingIdx++;
+        continue;
+      }
+      if (CONTROL_CLOSE_KEYWORDS.has(word)) {
+        controlDepth = Math.max(0, controlDepth - 1);
+        segHasControlKeyword = true;
+        leadingIdx++;
+        continue;
+      }
+      if (CONTROL_OPEN_KEYWORDS.has(word)) {
+        controlDepth++;
+        segHasControlKeyword = true;
+        if (word === "case") segHasCaseKeyword = true;
+        if (word === "for" || word === "select") {
+          const loopVarTok = scannedTokens[leadingIdx + 1];
+          if (loopVarTok && loopVarTok.parts.every((p) => p.unquoted) && /^[A-Za-z_][A-Za-z0-9_]*$/.test(loopVarTok.text)) {
+            safeDigitVars.delete(loopVarTok.text);
+            safeForeignExecVars.delete(loopVarTok.text);
+            vars.delete(loopVarTok.text);
+            dynamicVars.add(loopVarTok.text);
+          }
+        }
+        leadingIdx++;
+        continue;
+      }
+      if (CONTROL_MID_KEYWORDS.has(word)) {
+        segHasControlKeyword = true;
+        leadingIdx++;
+        continue;
+      }
+      break;
+    }
+
+    const isConditionalOrScoped =
+      seg.conditional ||
+      Boolean(seg.backgrounded) ||
+      precededByPipe ||
+      seg.depth > 0 ||
+      controlDepth > 0 ||
+      segHasControlKeyword;
+
+    let assignEndIdx = leadingIdx;
+    let sawDeclBuiltin = false;
+    while (assignEndIdx < scannedTokens.length) {
+      const tok = scannedTokens[assignEndIdx]!.text;
+      if (tok === "export" || tok === "local" || tok === "readonly" || tok === "declare" || tok === "typeset") {
+        sawDeclBuiltin = true;
+        assignEndIdx++;
+        continue;
+      }
+      if (!/^([A-Za-z_][A-Za-z0-9_]*)(\[[^\]]*\])?(\+?=)(.*)$/.test(tok)) break;
+      assignEndIdx++;
+    }
+    const isCommandPrefixAssign = !sawDeclBuiltin && assignEndIdx < scannedTokens.length;
+    const canPopulateSafeVars = !isConditionalOrScoped && !isCommandPrefixAssign && !mutatedExecHijackEnv && !disableSafeDigitVars;
+
     // Track static shell assignments (`d=/etc`) and mark runtime-assigned vars dynamic
-    for (const tokObj of scannedTokens) {
+    for (let i = leadingIdx; i < assignEndIdx; i++) {
+      const tokObj = scannedTokens[i]!;
       const tok = tokObj.text;
       if (tok === "export" || tok === "local" || tok === "readonly" || tok === "declare" || tok === "typeset") {
         continue;
@@ -3476,7 +3551,7 @@ export function scanBashOutsideCwdTargets(
       } else if (varName === "IFS") {
         safeForeignExecVars.clear();
       }
-      if (isIndexedOrAppend) {
+      if (isIndexedOrAppend || isConditionalOrScoped) {
         vars.delete(varName);
         dynamicVars.add(varName);
         continue;
@@ -3486,7 +3561,7 @@ export function scanBashOutsideCwdTargets(
       if (!valRes.hasDynamic) {
         vars.set(varName, valRes.text);
         dynamicVars.delete(varName);
-        if (!mutatedExecHijackEnv && !disableSafeDigitVars) {
+        if (canPopulateSafeVars) {
           const wrapperSpec = validateSafeForeignExecWrapperTokens(valRes.text, boundaryRoot, homeDir, curCwd);
           if (wrapperSpec) {
             safeForeignExecVars.set(varName, wrapperSpec);
@@ -3495,12 +3570,7 @@ export function scanBashOutsideCwdTargets(
       } else {
         vars.delete(varName);
         dynamicVars.add(varName);
-        if (
-          !mutatedExecHijackEnv &&
-          !disableSafeDigitVars &&
-          valParts.length === 1 &&
-          valParts[0]!.kind === "expand"
-        ) {
+        if (canPopulateSafeVars && valParts.length === 1 && valParts[0]!.kind === "expand") {
           const substText = valParts[0]!.text;
           if (
             classifySafeCommandSubst(substText, vars, dynamicVars, curCwd, boundaryRoot, homeDir, env)?.kind ===
@@ -3520,6 +3590,24 @@ export function scanBashOutsideCwdTargets(
               safeForeignExecVars.set(varName, wrapperSpec);
             }
           }
+        }
+      }
+    }
+
+    // Fail closed if a `case` arm or compound block reassigns a tracked variable mid-segment.
+    if (segHasCaseKeyword || controlDepth > 0) {
+      for (let i = assignEndIdx; i < scannedTokens.length; i++) {
+        const cm = /^([A-Za-z_][A-Za-z0-9_]*)(\[[^\]]*\])?\+?=/.exec(scannedTokens[i]!.text);
+        if (!cm) continue;
+        const vn = cm[1]!;
+        safeDigitVars.delete(vn);
+        safeForeignExecVars.delete(vn);
+        if (EXEC_HIJACK_ENV_VARS.has(vn)) {
+          mutatedExecHijackEnv = true;
+          safeDigitVars.clear();
+          safeForeignExecVars.clear();
+        } else if (vn === "IFS") {
+          safeForeignExecVars.clear();
         }
       }
     }

@@ -1182,6 +1182,110 @@ describe("Security hardening fixes from Qodo PR #1861 review (#1856)", () => {
     assert.equal(blocked.stageBSource, "decision_model_fallback");
   });
 
+  it("enforces static cwd boundary when decision model falls back on HTTP error (#1884)", async () => {
+    const parent = trackTempDir("sec-fallback-http-");
+    const ws = path.join(parent, "ws");
+    const outside = path.join(parent, "outside");
+    fs.mkdirSync(ws, { recursive: true });
+    fs.mkdirSync(outside, { recursive: true });
+    fs.writeFileSync(path.join(outside, "secret.txt"), "top", "utf8");
+
+    const blocked = await evaluateBashTwoStage({
+      command: "cat ../outside/secret.txt",
+      cwd: ws,
+      outsideCwdMode: "deny",
+      decisionOptions: { config: DECISION_CONFIG_ENABLED },
+      classifyFn: failingClassifyFn("http_error", "HTTP 503 service unavailable"),
+    });
+    assert.equal(blocked.action, "block");
+    assert.equal(blocked.stageBSource, "decision_model_fallback");
+  });
+
+  it("falls back to static cwd boundary when decision model returns null probability (#1884)", async () => {
+    const parent = trackTempDir("sec-fallback-null-");
+    const ws = path.join(parent, "ws");
+    const outside = path.join(parent, "outside");
+    fs.mkdirSync(ws, { recursive: true });
+    fs.mkdirSync(outside, { recursive: true });
+    fs.writeFileSync(path.join(outside, "secret.txt"), "top", "utf8");
+
+    const blocked = await evaluateBashTwoStage({
+      command: "cat ../outside/secret.txt",
+      cwd: ws,
+      outsideCwdMode: "deny",
+      decisionOptions: { config: DECISION_CONFIG_ENABLED },
+      classifyFn: (async () => ({
+        ok: true,
+        provider: TEST_PROVIDER,
+        model: TEST_MODEL,
+        answers: {
+          outside_cwd: { type: "bool", value: false, probability: null as any },
+          dangerous_command: { type: "bool", probability: 0.01 },
+          settings_or_restricted: { type: "bool", probability: 0.01 },
+          blocked_agent_routing: { type: "bool", probability: 0.01 },
+        },
+        latencyMs: 5,
+      })) as any,
+    });
+    assert.equal(blocked.action, "block");
+    assert.equal(blocked.stageBSource, "decision_model_fallback");
+  });
+
+  it("blocks outside_cwd command via decision_model when probability meets threshold (#1884)", async () => {
+    const parent = trackTempDir("sec-thresh-cwd-");
+    const ws = path.join(parent, "ws");
+    const outside = path.join(parent, "outside");
+    fs.mkdirSync(ws, { recursive: true });
+    fs.mkdirSync(outside, { recursive: true });
+    fs.writeFileSync(path.join(outside, "secret.txt"), "top", "utf8");
+
+    const blocked = await evaluateBashTwoStage({
+      command: "cat ../outside/secret.txt",
+      cwd: ws,
+      outsideCwdMode: "deny",
+      decisionOptions: { config: DECISION_CONFIG_ENABLED },
+      classifyFn: bashClassifyFn({ outside_cwd: 0.85 }, 5),
+    });
+    assert.equal(blocked.action, "block");
+    assert.equal(blocked.stageBSource, "decision_model");
+    assert.ok(blocked.attribution?.includes(`${TEST_PROVIDER}/${TEST_MODEL}`));
+  });
+
+  it("blocks restricted folder command via decision_model when probability meets threshold (#1884)", async () => {
+    const ws = trackTempDir("sec-thresh-rf-ws-");
+    const restricted = trackTempDir("sec-thresh-rf-dir-");
+    fs.writeFileSync(path.join(restricted, "key.pem"), "pem", "utf8");
+
+    const blocked = await evaluateBashTwoStage({
+      command: `cat ${path.join(restricted, "key.pem")}`,
+      cwd: ws,
+      restrictedFolders: [restricted],
+      outsideCwdMode: "allow",
+      decisionOptions: { config: DECISION_CONFIG_ENABLED },
+      classifyFn: bashClassifyFn({ settings_or_restricted: 0.85 }, 5),
+    });
+    assert.equal(blocked.action, "block");
+    assert.equal(blocked.stageBSource, "decision_model");
+    assert.ok(blocked.attribution?.includes(`${TEST_PROVIDER}/${TEST_MODEL}`));
+  });
+
+  it("blocks dangerous command via decision_model when probability meets threshold (#1884)", async () => {
+    const ws = trackTempDir("sec-thresh-danger-");
+
+    const blocked = await evaluateBashTwoStage({
+      command: "rm -rf /",
+      cwd: ws,
+      inContainer: false,
+      comsContainerName: "",
+      outsideCwdMode: "allow",
+      decisionOptions: { config: DECISION_CONFIG_ENABLED },
+      classifyFn: bashClassifyFn({ dangerous_command: 0.85 }, 5),
+    });
+    assert.equal(blocked.action, "block");
+    assert.equal(blocked.stageBSource, "decision_model");
+    assert.ok(blocked.attribution?.includes(`${TEST_PROVIDER}/${TEST_MODEL}`));
+  });
+
   it("honors installed-skill read exemption and segment-level enforcement_allowed_commands even on classifier false-positive", async () => {
     const ws = trackTempDir("sec-fp-ws-");
     const fakeHome = trackTempDir("sec-fp-home-");

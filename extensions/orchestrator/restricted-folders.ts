@@ -1710,15 +1710,13 @@ export function checkRestrictedFolderStageA(params: {
 export async function evaluateRestrictedFolderStatic(
   params: EvaluateRestrictedFolderInput,
   attribution?: { provider: string; model: string },
-  options?: { ignoreUnresolvedDynamic?: boolean },
 ): Promise<RestrictedFolderDecision> {
   const log = params.log ?? defaultLog;
   const home = params.homeDir ?? homedir();
   const stageA = checkRestrictedFolderStageA(params);
   if (stageA.block) return stageA.block;
 
-  const { folders, targets } = stageA;
-  const unresolved = options?.ignoreUnresolvedDynamic ? [] : stageA.unresolved;
+  const { folders, targets, unresolved } = stageA;
   if (folders.length === 0) return undefined;
 
   const tag = (outcome: string): string =>
