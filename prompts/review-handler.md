@@ -72,9 +72,12 @@ Returns JSON with `metadata` (`owner`, `repo`, `pr_number`, `json_path`), `human
   4. **Every actionable Qodo finding (`qodo_bug`, `qodo_rule_violation`, `qodo_requirement_gap`, `qodo_ux_issue`, `qodo_cross_repo`, `qodo_finding`) is mandatory** — "not
      realistic", "by design", or "not applicable" are NOT valid skip reasons. **Scope:** "mandatory" covers bugs/regressions/gaps **within the PR's intended design** —
      if a Qodo suggestion contradicts explicit user/maintainer requirements or changes intended functionality, do NOT silently change behavior (skip with rationale citing
-     the issue/user requirement via `--set skipped`, update the issue spec only with user approval, or ask the user via `ask_user` — see Disclaimer above). Each MUST produce:
+     the issue/user requirement via `--set skipped`, update the issue spec only with user approval, or ask the user via `ask_user` — see Disclaimer above). Each MUST
+     produce one of THREE valid outcomes:
      - **Code fix** (commit & push), OR
-     - **Issue spec update** (`gh issue edit` to match design, then reply citing updated issue `#N` spec — only for spec mismatches).
+     - **Issue spec update** (`gh issue edit` to match design, then reply citing updated issue `#N` spec — only for spec mismatches), OR
+     - **Requirement-backed skip (`--set skipped`)** when the comment contradicts an explicit user/issue/PR requirement or would alter intended functionality (per the
+       Disclaimer — cite the exact requirement/issue `#N`).
   5. **No bare assertions without proof:** ❌ "Already addressed" / "By design" / "Not applicable" without citing a commit SHA/diff link or updated issue `#N` spec. If a
      sticky re-appears after your reply, fix the code or fix the spec — NEVER repeat the same reply.
 - **Combined behavior:** `human` comments ALWAYS use the interactive flow below; if ALL items are from auto-approved sources, skip the rest of Phase 2 and go straight to
@@ -108,14 +111,16 @@ Delegate each approved comment to the appropriate specialist, passing the **FULL
 - **Qodo findings:** read `code_diff`, `evidence`, `evidence_refs`, `agent_prompt`, `qodo_response` (read FIRST), `previous_reply`. If `code_diff` is empty, locate code
   via every `evidence_refs` entry, `path`/`line`/`end_line`, or snippet from `evidence`.
 - Implement provided code suggestions/diffs **exactly** (do not simplify or half-fix) — ONLY for approved findings that **preserve intended functionality**. NEVER apply
-  a reviewer's diff that silently changes user-facing behavior or contradicts user/maintainer requirements (see Disclaimer above). **NO SKIP WITHOUT USER APPROVAL** (if you
-  disagree, ask user first).
+  a reviewer's diff that silently changes user-facing behavior or contradicts user/maintainer requirements (see Disclaimer above). **NO SKIP WITHOUT USER APPROVAL** —
+  EXCEPT requirement-backed skips declined under the Disclaimer: declining a comment that contradicts an explicit user/issue/PR requirement via `--set skipped` (citing
+  it) never requires re-asking; only skipping a non-conflicting approved fix requires user approval (if you disagree with such a fix, ask the user first).
 - Read the ENTIRE thread (top-level + replies) and fix ALL parts, secondary instructions, and `"Also applies to: X-Y"` multi-location references.
 - **Post-fix check:** re-read original thread in full and verify every diff, file/line range, `"Also applies to"`, and reply clarification was addressed.
 
 ### Phase 3b: Finding Verification (MANDATORY)
 
-After all fixes, verify EVERY finding against the actual files:
+After all fixes, verify EVERY **implemented** finding against the actual files. Items explicitly declined under the Disclaimer (`--set skipped` citing the requirement)
+are skipped here — do NOT try to "repair" intentional behavior that preserves stated user requirements:
 
 1. Read full description + code block (`code_diff` first; if empty, check `evidence_refs` like `file[28-52]`/`file[R28-52]`, `path`/`line`/`end_line`, and body — never
    skip due to empty `code_diff` or group by title).
@@ -181,9 +186,11 @@ uvx myk-pi-tools@latest reviews address --json {json_path} --replies {mapping_fi
 Skip if NEITHER flag was passed.
 
 🚨 **ABSOLUTE RULE: NO USER INTERACTION DURING PHASE 9.** Never call `AskUserQuestion` or present options/questions — run silently until an exit condition holds. **Sole
-exceptions:** (a) a `qodo_requirement_gap` requires an issue spec update (not a code fix) — ask via `ask_user` first; (b) ANY Qodo/CodeRabbit finding that would alter
-intended user-facing behavior or redirect PR scope — escalate via `ask_user` rather than silently altering behavior (see Disclaimer above; preserving maintainer intent
-always overrides silent auto-fixes).
+exceptions:** (a) a `qodo_requirement_gap` requires an issue spec update (not a code fix) — ask via `ask_user` first; (b) a proposed behavior/scope change that is
+genuinely ambiguous/unsettled — escalate via `ask_user` rather than silently altering behavior (see Disclaimer above; preserving maintainer intent always overrides
+silent auto-fixes). A comment that CLEARLY contradicts an explicit user/issue/PR requirement is NOT ambiguous: handle it directly via `--set skipped` citing the
+requirement — no `ask_user` needed. In headless peer sessions where `ask_user` is unavailable, preserve intended behavior via `--set skipped` (citing the requirement)
+and surface the tradeoff to the parent session instead of blocking the loop.
 
 #### 9a+9b: Wait and Fetch (combined async)
 
