@@ -25,6 +25,7 @@ import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { hasInteractiveTui } from "../shared/live-ctx.js";
 import { createLogger } from "../shared/logger.js";
 import { createBridgedUi, type BridgedUi } from "../shared/ui-bridge.js";
+import { createWsHubClient, type WsHubClient } from "../shared/ws-hub-client.js";
 import { buildAfkDeferredApprovalNote, getAfkState } from "./afk-state.js";
 import type { BashPolicyUi } from "./bash-policy.js";
 import { CONFIRM_BRIDGE_SOCK_ENV, CONFIRM_BRIDGE_TOKEN_ENV } from "./subagent-child-spec.js";
@@ -95,6 +96,8 @@ export interface ParentConfirmBridgeUiOptions {
   selectTimeoutMs?: number;
   /** Timeout for `notify` round-trip in ms (default 5_000). */
   notifyTimeoutMs?: number;
+  /** Optional bearer token when forwarding confirmations over `pi-ws-server` (`ws://` / `wss://`). */
+  wsHubToken?: string;
 }
 
 export interface ParentConfirmBridgeUi extends BashPolicyUi {
@@ -835,9 +838,192 @@ function sendBridgeRequest(
   });
 }
 
+function isWsHubConfirmUrl(raw: string): boolean {
+  return /^wss?:\/\//i.test(raw);
+}
+
+/**
+ * Attach a parent-side `confirm:prompt` RPC handler on a connected `pi-ws-server` peer client
+ * so child/peer `confirm.request` calls flow through the interactive parent TUI with identical
+ * serialization, AFK, and fail-closed guarantees as the local UDS bridge (#1891).
+ */
+export function attachWsHubConfirmBridge(
+  client: WsHubClient,
+  pi: ExtensionAPI,
+  options: SubagentConfirmBridgeServerOptions,
+): () => void {
+  const bridgedUi = options.bridgedUi ?? createBridgedUi(pi);
+  let selectQueue: Promise<void> = Promise.resolve();
+  let disposed = false;
+
+  const off = client.handleRpc("confirm", "prompt", async (params) => {
+    if (disposed) return { ok: false, error: "closed" };
+    const p = (params ?? {}) as Record<string, unknown>;
+    const agentName = typeof p.agentName === "string" && p.agentName.trim() ? p.agentName.trim() : "subagent";
+    const mode = p.mode === "async" ? "async" : "sync";
+    const cwd = typeof p.cwd === "string" ? p.cwd : "";
+
+    if (p.type === "notify") {
+      const message =
+        typeof p.message === "string" ? sanitizeBridgeText(p.message, MAX_TITLE_CHARS, true) : "";
+      const level: "info" | "warning" | "error" =
+        p.level === "warning" || p.level === "error" ? p.level : "info";
+      const parentCtx = options.getLiveCtx();
+      if (hasInteractiveTui(parentCtx, options.parentEnv) && typeof parentCtx?.ui?.notify === "function" && message) {
+        try {
+          parentCtx.ui.notify(`[${sanitizeBridgeText(agentName, 128, false)}] ${message}`, level);
+        } catch (err) {
+          log.debug("ws_confirm_bridge_notify_failed", {
+            agent: agentName,
+            error: err instanceof Error ? err.message : String(err),
+          });
+        }
+      }
+      return { ok: true };
+    }
+
+    if (p.type !== "select") {
+      return { ok: false, error: "unknown_type" };
+    }
+
+    if (
+      typeof p.title !== "string" ||
+      !Array.isArray(p.options) ||
+      p.options.length === 0 ||
+      !p.options.every((opt) => typeof opt === "string")
+    ) {
+      return { ok: false, error: "invalid_request" };
+    }
+
+    const rawTitle = stripBridgeControlChars(p.title, true);
+    const rawOptions = (p.options as string[]).map((opt) => stripBridgeControlChars(opt, false));
+    if (
+      rawTitle.length > MAX_TITLE_CHARS ||
+      rawOptions.length > MAX_OPTIONS_COUNT ||
+      rawOptions.some((opt) => opt.length > MAX_OPTION_CHARS)
+    ) {
+      return { ok: false, error: "invalid_request" };
+    }
+    const selectOptions = rawOptions.filter((opt) => opt.length > 0);
+    if (selectOptions.length === 0) {
+      return { ok: false, error: "invalid_request" };
+    }
+
+    return await new Promise<BridgeResponse>((resolve) => {
+      const run = async () => {
+        if (disposed) {
+          resolve({ ok: false, error: "closed" });
+          return;
+        }
+        const parentCtx = options.getLiveCtx();
+        if (!hasInteractiveTui(parentCtx, options.parentEnv)) {
+          resolve({ ok: false, error: "no_ui" });
+          return;
+        }
+        const afkBefore = getAfkState(parentCtx);
+        if (afkBefore.afkActive) {
+          resolve({ ok: false, error: "afk", afkNote: buildAfkDeferredApprovalNote(afkBefore) });
+          return;
+        }
+        const headerAgent = sanitizeBridgeText(agentName, 128, false);
+        const headerCwd = sanitizeBridgeText(cwd, 512, false);
+        const prefixedTitle = `[Subagent: ${headerAgent} · ${mode} · ${headerCwd}]\n${rawTitle}`;
+        try {
+          const outcome = await Promise.resolve(
+            bridgedUi.select(parentCtx, prefixedTitle, selectOptions, { blockedKind: "permission" }),
+          );
+          if (disposed) {
+            resolve({ ok: false, error: "closed" });
+            return;
+          }
+          const liveCtxAfter = options.getLiveCtx();
+          if (!hasInteractiveTui(liveCtxAfter, options.parentEnv)) {
+            resolve({ ok: false, error: "no_ui" });
+            return;
+          }
+          const afkAfter = getAfkState(liveCtxAfter);
+          if (afkAfter.afkActive) {
+            resolve({ ok: false, error: "afk", afkNote: buildAfkDeferredApprovalNote(afkAfter) });
+            return;
+          }
+          resolve({ ok: true, value: outcome ?? null });
+        } catch (err) {
+          log.warn("ws_confirm_bridge_select_failed", {
+            agent: agentName,
+            error: err instanceof Error ? err.message : String(err),
+          });
+          resolve({ ok: false, error: "prompt_failed" });
+        }
+      };
+      selectQueue = selectQueue.then(run, run);
+    });
+  });
+
+  const detach = () => {
+    if (disposed) return;
+    disposed = true;
+    off();
+  };
+  pi.on("session_shutdown", detach);
+  return detach;
+}
+
+/**
+ * Forward a single `confirm.request` (`select` or `notify`) over `pi-ws-server`.
+ * Always fails closed (`null`) on connection failure, timeout, or invalid response.
+ */
+export function sendWsHubConfirmRequest(
+  wsUrl: string,
+  payload: Record<string, unknown>,
+  timeoutMs: number,
+  wsToken?: string,
+): Promise<BridgeResponse | null> {
+  return new Promise((resolve) => {
+    let settled = false;
+    const client = createWsHubClient({
+      url: wsUrl,
+      token: wsToken,
+      reconnect: false,
+      defaultRpcTimeoutMs: timeoutMs,
+    });
+    const finish = (res: BridgeResponse | null) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      try { client.close(); } catch { /* ignore */ }
+      resolve(res);
+    };
+    const timer = setTimeout(() => {
+      log.warn("ws_confirm_bridge_client_timeout", { type: payload.type, timeoutMs });
+      finish(null);
+    }, timeoutMs + 1_000);
+    timer.unref?.();
+
+    client.onClose(() => finish(null));
+    client.onWelcome(() => {
+      void client
+        .rpc<BridgeResponse>(
+          "confirm",
+          "request",
+          { ...payload, confirmToken: payload.token, timeoutMs },
+          { timeoutMs },
+        )
+        .then((resp) => {
+          if (resp && typeof resp === "object" && typeof resp.ok === "boolean") {
+            finish(resp);
+          } else {
+            finish(null);
+          }
+        })
+        .catch(() => finish(null));
+    });
+    client.connect();
+  });
+}
+
 /**
  * Child-side `BashPolicyUi` adapter that forwards security confirmation prompts
- * to the interactive parent over the local Unix socket bridge.
+ * to the interactive parent over `pi-ws-server` (`ws://`/`wss://`) or the local Unix socket bridge.
  *
  * Returns `null` unless running inside a subagent child (`PI_SUBAGENT_CHILD === "1"`)
  * with both `__PI_CONFIRM_BRIDGE_SOCK` and `__PI_CONFIRM_BRIDGE_TOKEN` populated.
@@ -850,6 +1036,7 @@ export function createParentConfirmBridgeUi(
 
   const sockPath = (env[CONFIRM_BRIDGE_SOCK_ENV] ?? "").trim();
   const token = (env[CONFIRM_BRIDGE_TOKEN_ENV] ?? "").trim();
+  const wsHubToken = (options?.wsHubToken ?? env.PI_WS_TOKEN ?? "").trim() || undefined;
   const shouldConsume = options?.consumeEnv ?? (options?.env === undefined || env === process.env);
   if (shouldConsume) {
     delete env[CONFIRM_BRIDGE_SOCK_ENV];
@@ -865,6 +1052,12 @@ export function createParentConfirmBridgeUi(
     typeof options?.notifyTimeoutMs === "number" && options.notifyTimeoutMs > 0
       ? options.notifyTimeoutMs
       : DEFAULT_NOTIFY_TIMEOUT_MS;
+  const useWsHub = isWsHubConfirmUrl(sockPath);
+
+  const sendReq = (payload: Record<string, unknown>, timeoutMs: number): Promise<BridgeResponse | null> =>
+    useWsHub
+      ? sendWsHubConfirmRequest(sockPath, payload, timeoutMs, wsHubToken)
+      : sendBridgeRequest(sockPath, payload, timeoutMs);
 
   return {
     async select(
@@ -872,8 +1065,7 @@ export function createParentConfirmBridgeUi(
       selectOptions: string[],
       callOpts?: { onAfkNote?: (note: string) => void },
     ): Promise<string | undefined> {
-      const resp = await sendBridgeRequest(
-        sockPath,
+      const resp = await sendReq(
         { token, type: "select", title, options: selectOptions },
         selectTimeoutMs,
       );
@@ -895,8 +1087,7 @@ export function createParentConfirmBridgeUi(
     },
 
     async notify(message: string, level: "info" | "warning" | "error"): Promise<void> {
-      await sendBridgeRequest(
-        sockPath,
+      await sendReq(
         { token, type: "notify", message, level },
         notifyTimeoutMs,
       );

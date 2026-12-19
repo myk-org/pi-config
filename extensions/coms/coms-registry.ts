@@ -9,15 +9,29 @@
  */
 
 import * as fs from "node:fs";
+import * as http from "node:http";
 import * as net from "node:net";
 import * as os from "node:os";
 import * as path from "node:path";
 import { getSetting } from "../orchestrator/project-settings.js";
 import { createLogger } from "../shared/logger.js";
+import { resolveWsHubConnection } from "../shared/ws-hub-client.js";
 import { isFreshHeartbeat, type RegistryRow } from "./coms-registry-core.js";
 import type { PeerWorkloadCounts } from "./coms-workload.js";
 
 const log = createLogger("coms");
+
+/** Prefix identifying a peer whose COMS transport runs over `pi-ws-server` instead of a local UDS socket. */
+export const WS_HUB_ENDPOINT_PREFIX = "ws-hub://";
+
+export function isWsHubEndpoint(endpoint: unknown): endpoint is string {
+	return typeof endpoint === "string" && endpoint.startsWith(WS_HUB_ENDPOINT_PREFIX) && endpoint.length > WS_HUB_ENDPOINT_PREFIX.length;
+}
+
+export function extractWsHubSessionId(endpoint: string): string | null {
+	if (!isWsHubEndpoint(endpoint)) return null;
+	return endpoint.slice(WS_HUB_ENDPOINT_PREFIX.length);
+}
 
 const PROBE_CONCURRENCY = 10;
 const STARTUP_PING_TIMEOUT_MS = 500;
@@ -415,8 +429,9 @@ export function isRegistryRowAlive(
 	const fresh = isFreshHeartbeat(row.heartbeatAt, now) ||
 		(!row.heartbeatAt && isFreshHeartbeat(row.startedAt, now));
 	if (!fresh) return false;
-	// On Windows the endpoint is a named pipe, which fs.existsSync cannot see.
-	if (platform !== "win32" && row.endpoint && !fs.existsSync(row.endpoint)) return false;
+	// On Windows the endpoint is a named pipe, and ws-hub:// endpoints are managed by pi-ws-server.
+	if (platform !== "win32" && row.endpoint && !isWsHubEndpoint(row.endpoint) && !fs.existsSync(row.endpoint)) return false;
+	if (isWsHubEndpoint(row.endpoint)) return true;
 	// #1748: when the caller runs inside a rootless Podman sandbox, host/native peer PIDs live
 	// in another PID namespace and cannot be probed with kill(pid, 0) — fresh heartbeat +
 	// shared POSIX socket existence is authoritative.
@@ -804,6 +819,13 @@ export class ComsRegistry {
 		for (const entry of entries) {
 			if (!entry.endpoint || typeof entry.endpoint !== "string") {
 				this.removeEntry(project, entry.coms_session_id);
+				continue;
+			}
+			if (isWsHubEndpoint(entry.endpoint)) {
+				const fresh = isFreshHeartbeat(entry.heartbeat_at, Date.now()) ||
+					(!entry.heartbeat_at && isFreshHeartbeat(entry.started_at, Date.now()));
+				if (fresh) youngEntries.push(entry);
+				else this.removeEntry(project, entry.coms_session_id);
 				continue;
 			}
 			// On Windows, endpoints are named pipes — fs.existsSync doesn't apply
@@ -1198,4 +1220,141 @@ export class ComsRegistry {
 			});
 		});
 	}
+}
+
+/**
+ * Query live COMS peers from `pi-ws-server` (`GET /api/coms/peers`).
+ * Returns `null` when `pi-ws-server` is unavailable or unreachable so callers can
+ * fall back to local filesystem registry rows cleanly.
+ */
+export function fetchWsHubComsPeers(opts?: {
+	project?: string;
+	wsHubUrl?: string;
+	wsHubToken?: string;
+	timeoutMs?: number;
+	env?: NodeJS.ProcessEnv;
+}): Promise<Array<RegistryEntry & { project: string }> | null> {
+	const target = resolveWsHubConnection({
+		wsHubUrl: opts?.wsHubUrl,
+		wsHubToken: opts?.wsHubToken,
+		env: opts?.env,
+	});
+	if (!target) return Promise.resolve(null);
+
+	const timeoutMs = opts?.timeoutMs ?? 800;
+	const qs = opts?.project ? `?project=${encodeURIComponent(opts.project)}` : "";
+	let parsedUrl: URL;
+	try {
+		parsedUrl = new URL(`/api/coms/peers${qs}`, target.httpBaseUrl);
+	} catch {
+		return Promise.resolve(null);
+	}
+
+	return new Promise((resolve) => {
+		let settled = false;
+		const finish = (val: Array<RegistryEntry & { project: string }> | null) => {
+			if (settled) return;
+			settled = true;
+			resolve(val);
+		};
+		const headers: Record<string, string> = {};
+		if (target.token) headers.Authorization = `Bearer ${target.token}`;
+		const req = http.request(
+			{
+				hostname: parsedUrl.hostname.replace(/^\[|\]$/g, ""),
+				port: parsedUrl.port ? Number(parsedUrl.port) : 80,
+				path: `${parsedUrl.pathname}${parsedUrl.search}`,
+				method: "GET",
+				headers,
+				timeout: timeoutMs,
+				agent: false,
+			},
+			(res) => {
+				let body = "";
+				res.setEncoding("utf8");
+				res.on("data", (chunk: string) => {
+					if (body.length < 512 * 1024) body += chunk;
+				});
+				res.on("end", () => {
+					if (res.statusCode !== 200) {
+						finish(null);
+						return;
+					}
+					try {
+						const json = JSON.parse(body);
+						if (!json || !Array.isArray(json.peers)) {
+							finish(null);
+							return;
+						}
+						const out: Array<RegistryEntry & { project: string }> = [];
+						for (const p of json.peers) {
+							if (!p || typeof p !== "object" || typeof p.coms_session_id !== "string" || typeof p.name !== "string") continue;
+							out.push({
+								coms_session_id: p.coms_session_id,
+								name: p.name,
+								project: typeof p.project === "string" ? p.project : "default",
+								purpose: typeof p.purpose === "string" ? p.purpose : "",
+								...(typeof p.provider === "string" ? { provider: p.provider } : {}),
+								model: typeof p.model === "string" ? p.model : "unknown",
+								color: typeof p.color === "string" ? p.color : "#88c0d0",
+								pid: Number.isInteger(p.pid) ? p.pid : 0,
+								endpoint: typeof p.endpoint === "string" && p.endpoint ? p.endpoint : `${WS_HUB_ENDPOINT_PREFIX}${p.coms_session_id}`,
+								cwd: typeof p.cwd === "string" ? p.cwd : "",
+								started_at: typeof p.started_at === "string" ? p.started_at : new Date().toISOString(),
+								heartbeat_at: typeof p.heartbeat_at === "string" ? p.heartbeat_at : new Date().toISOString(),
+								explicit: p.explicit === true,
+								version: 1,
+								...(typeof p.pi_session_id === "string" ? { pi_session_id: p.pi_session_id } : {}),
+								...(typeof p.task_store_path === "string" ? { task_store_path: p.task_store_path } : {}),
+								...(typeof p.origin === "string" ? { origin: p.origin } : {}),
+								...(typeof p.container === "string" ? { container: p.container } : {}),
+								...(Number.isInteger(p.host_pid) ? { host_pid: p.host_pid } : {}),
+								...(typeof p.instance_id === "string" ? { instance_id: p.instance_id } : {}),
+								busy: p.busy === true,
+								queue_depth: typeof p.queue_depth === "number" ? p.queue_depth : 0,
+								context_used_pct: typeof p.context_used_pct === "number" ? p.context_used_pct : 0,
+								workload: parseRegistryWorkload(p.workload),
+							});
+						}
+						finish(out);
+					} catch {
+						finish(null);
+					}
+				});
+			},
+		);
+		req.on("socket", (sock) => sock.unref?.());
+		req.on("error", () => finish(null));
+		req.on("timeout", () => {
+			req.destroy();
+			finish(null);
+		});
+		req.end();
+	});
+}
+
+/** Convert WS hub COMS peer entries to `RegistryRow[]` for `coms_peers` / overlay / kill planning. */
+export function wsHubPeersToRegistryRows(entries: Array<RegistryEntry & { project: string }>): RegistryRow[] {
+	return entries.map((entry) => ({
+		project: entry.project,
+		name: entry.name,
+		pid: Number.isInteger(entry.pid) && entry.pid > 0 ? entry.pid : null,
+		cwd: entry.cwd,
+		purpose: entry.purpose,
+		provider: typeof entry.provider === "string" && entry.provider.trim() ? entry.provider.trim() : null,
+		model: entry.model,
+		endpoint: entry.endpoint,
+		busy: entry.busy === true,
+		queueDepth: typeof entry.queue_depth === "number" ? entry.queue_depth : null,
+		contextUsedPct: typeof entry.context_used_pct === "number" ? entry.context_used_pct : null,
+		startedAt: entry.started_at ?? null,
+		heartbeatAt: entry.heartbeat_at ?? null,
+		origin: typeof entry.origin === "string" ? entry.origin : null,
+		createdBy: null,
+		piSessionId: typeof entry.pi_session_id === "string" ? entry.pi_session_id : null,
+		workload: parseRegistryWorkload(entry.workload),
+		container: typeof entry.container === "string" && entry.container.trim() ? entry.container.trim() : null,
+		hostPid: Number.isInteger(entry.host_pid) && (entry.host_pid as number) > 0 ? (entry.host_pid as number) : null,
+		instanceId: typeof entry.instance_id === "string" && entry.instance_id.trim() ? entry.instance_id.trim() : null,
+	}));
 }

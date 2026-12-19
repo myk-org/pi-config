@@ -43,6 +43,11 @@ const CHILD_STRIP_KEYS = [
 	"PI_PIDASH_BRIDGE_TOKEN",
 	"PI_PIDASH_HOST",
 	"PI_PIDASH_PORT",
+	"PI_WS_URL",
+	"PI_WS_HOST",
+	"PI_WS_PORT",
+	"PI_WS_TOKEN",
+	"PI_WS_LOCKFILE",
 	"DISCORD_BOT_TOKEN",
 ] as const;
 
@@ -54,6 +59,11 @@ const IN_PROCESS_COMS_STRIP_KEYS = [
 	"PI_PIDASH_BRIDGE_TOKEN",
 	"PI_PIDASH_HOST",
 	"PI_PIDASH_PORT",
+	"PI_WS_URL",
+	"PI_WS_HOST",
+	"PI_WS_PORT",
+	"PI_WS_TOKEN",
+	"PI_WS_LOCKFILE",
 ] as const;
 
 function applyExtra(env: NodeJS.ProcessEnv, extra?: NodeJS.ProcessEnv): NodeJS.ProcessEnv {

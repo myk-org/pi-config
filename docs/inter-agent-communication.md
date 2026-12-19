@@ -4,13 +4,13 @@
 
 ## The Big Picture
 
-`coms` is a peer-to-peer messaging system. Each Pi session opens its own local endpoint and registers it in a project-scoped registry, so sessions in the same repository find each other directly. There is no central hub.
+`coms` routes inter-agent messaging, peer presence, queue management, graceful shutdown, and confirmation forwarding through the shared `pi-ws-server` control-plane hub (`scripts/ws-hub/coms-handler.ts`) when reachable — for both native host sessions and rootless Podman containers (over `host.containers.internal` with per-peer minted bearer tokens, retiring Podman COMS socket bind mounts). When `pi-ws-server` is not running, sessions fall back to the legacy per-session local socket mesh.
 
 | Aspect | How it works |
 | :--- | :--- |
-| Transport | Unix domain socket on POSIX, named pipe on Windows |
-| Registry | `~/.pi/coms/projects/<project>/agents/<name>.json` |
-| Sockets | `~/.pi/coms/sockets/<session-id>.sock` |
+| Primary transport | `pi-ws-server` WebSocket RPC (`ws-hub://<session-id>`) with disk-backed durable priority-FIFO queue & idempotent `msg_id` dedup (`~/.pi/coms/ws-hub-queue.json`) |
+| Fallback transport | Local Unix domain socket on POSIX (`~/.pi/coms/sockets/<session-id>.sock`), named pipe on Windows |
+| Registry | Live peer cards in `pi-ws-server` (`GET /api/coms/peers` / `coms.peers` RPC); legacy fallback `~/.pi/coms/projects/<project>/agents/<name>.json` |
 | Heartbeat | Every 30 seconds |
 | Inactivity timeout | `coms_timeout_ms`, default 30 minutes |
 | Max relay hops | `coms_max_hops`, default 5 |

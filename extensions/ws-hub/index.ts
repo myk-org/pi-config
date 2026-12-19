@@ -31,7 +31,7 @@ import {
 import { hasInteractiveTui, isHeadlessChildSession } from "../shared/live-ctx.js";
 import { createLogger } from "../shared/logger.js";
 import { shouldSkipOneshotRegister } from "../shared/oneshot.js";
-import { createWsHubClient, type WsHubClient } from "../shared/ws-hub-client.js";
+import { createWsHubClient, resolveWsHubConnection, type WsHubClient } from "../shared/ws-hub-client.js";
 import { DEFAULT_PI_WS_PORT, WS_HUB_PROTOCOL_VERSION } from "../shared/ws-hub-protocol.js";
 import { getSetting } from "../orchestrator/project-settings.js";
 import { tryResolveMainCheckoutRoot } from "../orchestrator/utils.js";
@@ -200,6 +200,11 @@ export default function (pi: ExtensionAPI): void {
   }
 
   async function detectRunning(cwd: string): Promise<{ health: PiWsHealthInfo; probeHost: string } | null> {
+    const explicit = resolveWsHubConnection();
+    if (explicit?.explicit) {
+      const h = await probePiWsHealth(explicit.port, explicit.host);
+      if (h?.ok) return { health: h, probeHost: explicit.host };
+    }
     const configuredPort = resolveConfiguredPort(cwd);
     const configuredBind = resolveConfiguredBind(cwd);
     const configuredHost = resolveLocalProbeHost(configuredBind);
@@ -223,7 +228,7 @@ export default function (pi: ExtensionAPI): void {
     }
   }
 
-  function connectPeer(ctx: any, port: number, bind: string): void {
+  function connectPeer(ctx: any, port: number, bind: string, overrideHost?: string): void {
     if (disposed) return;
     disconnectClient();
     const cwd = currentCwd(ctx);
@@ -233,7 +238,7 @@ export default function (pi: ExtensionAPI): void {
       (typeof ctx?.sessionManager?.getSessionId === "function" ? ctx.sessionManager.getSessionId() : null) ||
       process.env.PI_SESSION_ID ||
       crypto.randomUUID();
-    const probeHost = resolveLocalProbeHost(bind);
+    const probeHost = overrideHost || resolveLocalProbeHost(bind);
     const url = `ws://${formatHostForUrl(probeHost)}:${port}/ws/peer`;
     const modelId = typeof ctx?.model?.id === "string" ? ctx.model.id : undefined;
     const branch = getGitBranch(cwd) || undefined;
@@ -246,8 +251,8 @@ export default function (pi: ExtensionAPI): void {
         project,
         cwd,
         machine: os.hostname(),
-        backend: process.env.PI_PODMAN_PEER === "1" ? "podman" : "native",
-        supervised: Boolean(process.env.PI_COMS_SUPERVISED === "1"),
+        backend: process.env.PI_COMS_CONTAINER_NAME || process.env.PI_PODMAN_PEER === "1" ? "podman" : "native",
+        supervised: Boolean(process.env.PI_COMS_SUPERVISED_PEER === "1" || process.env.PI_COMS_SUPERVISED === "1"),
         pid: process.pid,
         ...(branch ? { branch } : {}),
         ...(modelId ? { model: modelId } : {}),
@@ -265,7 +270,7 @@ export default function (pi: ExtensionAPI): void {
     const cwd = currentCwd(ctx);
     const detected = await detectRunning(cwd);
     if (detected) {
-      connectPeer(ctx, detected.health.port, detected.health.bind);
+      connectPeer(ctx, detected.health.port, detected.health.bind, detected.probeHost);
       return detected.health;
     }
     if (!allowSpawn) return null;

@@ -16,7 +16,7 @@ import {
     type ComsPeerFlagOverrides,
     type ComsPeerRuntime,
 } from "./coms-p2p.js";
-import { ComsRegistry, isRegistryRowAlive, probeAlive, resolveComsDir, resolveSafeProjectDir, type RegistryEntry } from "./coms-registry.js";
+import { ComsRegistry, fetchWsHubComsPeers, isRegistryRowAlive, probeAlive, resolveComsDir, resolveSafeProjectDir, wsHubPeersToRegistryRows, type RegistryEntry } from "./coms-registry.js";
 import { resolveBridgeSessionKey, setComsActive } from "../shared/session-bridge.js";
 import { resolvePiAgentDir, withPropagatedPiAgentDirEnv } from "../shared/pi-agent-dir.js";
 import { createLogger } from "../shared/logger.js";
@@ -1843,8 +1843,21 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
         return derived;
     };
 
-    const listPeers = (params: { project?: string; name?: string }): string => {
-        const rows = filterRegistry(attachCreatedBy(getRegistry().readLiveRows()), { project: params.project, name: params.name });
+    const mergeLiveRowsWithWsHub = (localRows: RegistryRow[], hubRows: RegistryRow[] | null): RegistryRow[] => {
+        if (!hubRows || hubRows.length === 0) return localRows;
+        const merged = new Map<string, RegistryRow>();
+        for (const row of localRows) {
+            merged.set(`${row.project}\0${row.name}`, row);
+        }
+        for (const row of hubRows) {
+            merged.set(`${row.project}\0${row.name}`, row);
+        }
+        return [...merged.values()];
+    };
+
+    const listPeers = (params: { project?: string; name?: string }, hubRows?: RegistryRow[] | null): string => {
+        const baseRows = mergeLiveRowsWithWsHub(getRegistry().readLiveRows(), hubRows ?? null);
+        const rows = filterRegistry(attachCreatedBy(baseRows), { project: params.project, name: params.name });
         log.debug("coms_list_peers", { project: params.project ?? "*", name: params.name ?? null, count: rows.length });
         if (rows.length > 0) return formatPeerTable(rows);
         const scope = params.project ? `project "${params.project}"` : "any project";
@@ -2194,9 +2207,12 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
         }
     };
 
-    const killPeers = (params: { name?: string; project?: string; all?: boolean }): { text: string; killed: number } => {
+    const killPeers = (
+        params: { name?: string; project?: string; all?: boolean },
+        hubRows?: RegistryRow[] | null,
+    ): { text: string; killed: number } => {
         const records = readSupervisionRecords();
-        const rows = attachCreatedBy(getRegistry().readRows(), records);
+        const rows = attachCreatedBy(mergeLiveRowsWithWsHub(getRegistry().readRows(), hubRows ?? null), records);
         const plan = planPeerKills({
             rows,
             supervisedKeys: supervisedPeerKeys(records),
@@ -2258,7 +2274,9 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
             async execute(_id: string, params: any) {
                 const scope = resolvePeerScope(params?.project, ownProject());
                 log.debug("coms_peers_scope", { project: scope.project, everyProject: scope.everyProject });
-                return { content: [{ type: "text" as const, text: listPeers({ project: scope.project ?? undefined, name: params?.name }) }], details: {} };
+                const hubEntries = await fetchWsHubComsPeers({ project: scope.project ?? undefined });
+                const hubRows = hubEntries ? wsHubPeersToRegistryRows(hubEntries) : null;
+                return { content: [{ type: "text" as const, text: listPeers({ project: scope.project ?? undefined, name: params?.name }, hubRows) }], details: {} };
             },
         });
         if (!isHeadlessChildSession()) {
@@ -2336,7 +2354,9 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
                     }
                     const scope = resolveKillScope({ name: params?.name, project: params?.project, all: params?.all }, ownProject(), log);
                     if (scope.refused) return { content: [{ type: "text" as const, text: scope.refused }], details: { ok: false, killed: 0 } as { ok: boolean; killed: number; blocked?: boolean } };
-                    const result = killPeers(scope);
+                    const hubEntries = await fetchWsHubComsPeers({ project: scope.project ?? undefined });
+                    const hubRows = hubEntries ? wsHubPeersToRegistryRows(hubEntries) : null;
+                    const result = killPeers(scope, hubRows);
                     return { content: [{ type: "text" as const, text: result.text }], details: { ok: result.killed > 0, killed: result.killed } as { ok: boolean; killed: number; blocked?: boolean } };
                 },
             });

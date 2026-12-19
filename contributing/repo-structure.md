@@ -291,8 +291,9 @@ pi-config/
 │   │   ├── verify_statuspage.py     # Invariant verifier (generic + strict gated repos)
 │   │   └── e2e-checks.schema.json   # Local E2E check record schema
 │   ├── pi-ws-server.ts             # Zero-UI control-plane WebSocket & HTTP hub daemon (bearer-token auth, lockfile ~/.pi/pi-ws-server.lock) (#1889)
-│   ├── ws-hub/                     # Pluggable pi-ws-server domain handlers (#1889)
+│   ├── ws-hub/                     # Pluggable pi-ws-server domain handlers (#1889, #1891)
 │   │   ├── auth.ts                 # Bearer token store (SHA-256 digests, constant-time verify, TTL mint/revoke)
+│   │   ├── coms-handler.ts         # COMS routing, durable FIFO/priority queues, msg_id dedup, shutdown & confirm.* bridge (#1891)
 │   │   ├── hub.ts                  # Domain handler registry, RPC router, and event broadcaster
 │   │   └── sessions-handler.ts     # Live session & peer registry domain handler
 │   ├── serve-ui.ts                  # Shared static UI serving + auto-build for daemon servers

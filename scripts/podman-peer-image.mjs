@@ -39,6 +39,8 @@ const MAX_PODMAN_MEMORY_BYTES = 512 * 1024 ** 3;
 export const DEFAULT_PIDASH_PORT = 19190;
 export const DEFAULT_PIDASH_HOST = "host.containers.internal";
 export const DEFAULT_PIDIFF_HOST = "host.containers.internal";
+export const DEFAULT_PI_WS_PORT = 19192;
+export const DEFAULT_PI_WS_HOST = "host.containers.internal";
 export const CONTAINER_PIDASH_BRIDGE_DIR = "/opt/pidash-bridge";
 export const CONTAINER_PIDASH_BRIDGE_SOCK = `${CONTAINER_PIDASH_BRIDGE_DIR}/bridge.sock`;
 export const CONTAINER_PIDIFF_BRIDGE_DIR = "/run/pi-pidiff";
@@ -4744,6 +4746,15 @@ export function buildPodmanRunArgs(opts) {
     typeof opts.pidiffBridgeDir === "string" &&
     opts.pidiffBridgeDir.trim().length > 0 &&
     !/[:\x00-\x1f]/.test(opts.pidiffBridgeDir);
+  const hasWsHub =
+    Number.isInteger(opts.wsHubPort) &&
+    opts.wsHubPort > 0 &&
+    opts.wsHubPort <= 65535 &&
+    opts.wsHubEnabled !== false;
+  const wsHubHost =
+    typeof opts.wsHubHost === "string" && opts.wsHubHost.trim() && !/[\s/\\@\x00-\x1f]/.test(opts.wsHubHost.trim())
+      ? opts.wsHubHost.trim()
+      : DEFAULT_PI_WS_HOST;
 
   args.push(
     "-v", `${opts.entrypointPath}:/opt/entrypoint.sh:ro`,
@@ -4755,8 +4766,11 @@ export function buildPodmanRunArgs(opts) {
     "-v", `${opts.workspacePath}:${opts.workspacePath}:rw`,
     ...(hasHostProjectMemoryDir ? ["-v", `${opts.hostProjectMemoryDir}:${workspaceMemoryTarget}:rw`] : []),
     ...(hasHostProjectDataDir ? ["-v", `${opts.hostProjectDataDir}:${workspaceDataTarget}:rw`] : []),
-    "-v", `${projectComsDir}:${projectComsDir}:rw`,
-    "-v", `${socketsComsDir}:${socketsComsDir}:rw`,
+    // Retire legacy COMS UDS socket & project registry bind mounts when pi-ws-server is active (#1891).
+    ...(!hasWsHub ? [
+      "-v", `${projectComsDir}:${projectComsDir}:rw`,
+      "-v", `${socketsComsDir}:${socketsComsDir}:rw`,
+    ] : []),
     ...(hasPidashBridge ? ["-v", `${opts.pidashBridgeDir}:${CONTAINER_PIDASH_BRIDGE_DIR}:rw`] : []),
     ...(hasPidiffBridge ? ["-v", `${opts.pidiffBridgeDir}:${CONTAINER_PIDIFF_BRIDGE_DIR}:rw`] : []),
     "-w", opts.workspacePath,
@@ -4774,6 +4788,17 @@ export function buildPodmanRunArgs(opts) {
     "-e", `PI_PEER_CNAME=${opts.cname}`,
     "-e", `PI_PEER_PROJECT=${opts.project}`,
   ];
+  if (hasWsHub) {
+    envFlags.push(
+      "-e", `PI_WS_HOST=${wsHubHost}`,
+      "-e", `PI_WS_PORT=${opts.wsHubPort}`,
+      "-e", `PI_WS_URL=ws://${wsHubHost}:${opts.wsHubPort}/ws/peer`,
+    );
+    if (opts.wsHubTokenEnv === true || (env && typeof env.PI_WS_TOKEN === "string" && env.PI_WS_TOKEN.length > 0)) {
+      // Pass by env key name only — never expose the minted bearer token in `podman run` argv.
+      envFlags.push("-e", "PI_WS_TOKEN");
+    }
+  }
   const inheritedBoundaryMode = String(opts.env?.PI_CWD_BOUNDARY_MODE ?? process.env.PI_CWD_BOUNDARY_MODE ?? "").trim().toLowerCase();
   if (inheritedBoundaryMode === "ask" || inheritedBoundaryMode === "deny") {
     envFlags.push("-e", `PI_CWD_BOUNDARY_MODE=${inheritedBoundaryMode}`);
@@ -5507,6 +5532,186 @@ export function runPeerImageBuildWorker(opts) {
     }
     lock.release();
   }
+}
+
+// ── Host `pi-ws-server` discovery, per-peer token mint/revoke, and graceful shutdown (#1891) ──
+
+function piWsHttpJson(probeHost, port, method, pathname, body, timeoutMs = 1500) {
+  return new Promise((resolve) => {
+    const payload = body === undefined ? null : JSON.stringify(body);
+    const headers = {};
+    if (payload !== null) {
+      headers["Content-Type"] = "application/json";
+      headers["Content-Length"] = String(Buffer.byteLength(payload, "utf8"));
+    }
+    let settled = false;
+    const finish = (res) => {
+      if (settled) return;
+      settled = true;
+      resolve(res);
+    };
+    const req = http.request(
+      {
+        hostname: probeHost,
+        port,
+        path: pathname,
+        method,
+        headers,
+        timeout: timeoutMs,
+        agent: false,
+      },
+      (res) => {
+        let raw = "";
+        res.setEncoding("utf8");
+        res.on("data", (chunk) => {
+          if (raw.length < 32 * 1024) raw += chunk;
+        });
+        res.on("end", () => {
+          let json = null;
+          try { json = JSON.parse(raw); } catch { /* ignore */ }
+          finish({ status: res.statusCode ?? 0, body: json });
+        });
+      },
+    );
+    req.on("socket", (sock) => sock.unref?.());
+    req.on("error", () => finish(null));
+    req.on("timeout", () => {
+      req.destroy();
+      finish(null);
+    });
+    if (payload !== null) req.write(payload);
+    req.end();
+  });
+}
+
+function readPiWsLockfile(lockfilePath) {
+  try {
+    const st = fs.lstatSync(lockfilePath);
+    if (!st.isFile() || st.size > 4096) return null;
+    const raw = JSON.parse(fs.readFileSync(lockfilePath, "utf8"));
+    if (!raw || typeof raw !== "object") return null;
+    const port = Number(raw.port);
+    const pid = Number(raw.pid);
+    if (!Number.isInteger(port) || port <= 0 || port > 65535) return null;
+    return {
+      pid: Number.isInteger(pid) && pid > 0 ? pid : null,
+      port,
+      bind: typeof raw.bind === "string" && raw.bind ? raw.bind : DEFAULT_BIND_ADDRESS,
+    };
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Probe host `pi-ws-server` (`/api/health`) via `PI_WS_LOCKFILE` / `~/.pi/pi-ws-server.lock`
+ * (or `PI_WS_PORT` / `PI_WS_BIND`). Returns `{ port, bind, probeHost }` when healthy, else `null`.
+ */
+export async function resolveHostPiWsTarget(opts = {}) {
+  const env = opts.env ?? process.env;
+  if (env.PI_WS_DISABLE === "1" || env.PI_WS_DISABLE === "true") return null;
+  const homeDir = opts.homeDir ?? os.homedir();
+  const lockfilePath = (opts.lockfilePath ?? env.PI_WS_LOCKFILE ?? "").trim()
+    || path.join(homeDir, ".pi", "pi-ws-server.lock");
+  const timeoutMs = opts.timeoutMs ?? 1000;
+
+  const candidates = [];
+  const lock = readPiWsLockfile(lockfilePath);
+  if (lock) {
+    candidates.push({ port: lock.port, bind: lock.bind });
+  }
+  const envPort = parseValidPort(env.PI_WS_PORT);
+  if (envPort !== null && !candidates.some((c) => c.port === envPort)) {
+    candidates.push({ port: envPort, bind: env.PI_WS_BIND || DEFAULT_BIND_ADDRESS });
+  }
+
+  for (const cand of candidates) {
+    const probeHost = resolveLocalProbeHost(cand.bind);
+    const res = await piWsHttpJson(probeHost, cand.port, "GET", "/api/health", undefined, timeoutMs);
+    if (res && res.status === 200 && res.body?.service === "pi-ws-server" && res.body?.status === "ok") {
+      return {
+        port: Number.isInteger(res.body.port) ? res.body.port : cand.port,
+        bind: typeof res.body.bind === "string" && res.body.bind ? res.body.bind : cand.bind,
+        probeHost,
+      };
+    }
+  }
+  return null;
+}
+
+/** Mint a scoped `role: "peer"` bearer token on host `pi-ws-server` over loopback `/api/tokens`. */
+export async function mintHostPiWsPeerToken(target, meta = {}) {
+  if (!target?.probeHost || !target?.port) return null;
+  const res = await piWsHttpJson(
+    target.probeHost,
+    target.port,
+    "POST",
+    "/api/tokens",
+    {
+      role: "peer",
+      ...(meta.label ? { label: meta.label } : {}),
+      ...(meta.sessionId ? { sessionId: meta.sessionId } : {}),
+      ...(meta.machine ? { machine: meta.machine } : {}),
+    },
+    1500,
+  );
+  if (res && res.status === 201 && typeof res.body?.token === "string" && typeof res.body?.tokenId === "string") {
+    return { token: res.body.token, tokenId: res.body.tokenId };
+  }
+  return null;
+}
+
+/** Revoke a previously minted `pi-ws-server` peer bearer token on container exit/stop. */
+export async function revokeHostPiWsPeerToken(target, tokenId) {
+  if (!target?.probeHost || !target?.port || !tokenId) return false;
+  const res = await piWsHttpJson(
+    target.probeHost,
+    target.port,
+    "DELETE",
+    `/api/tokens/${encodeURIComponent(tokenId)}`,
+    undefined,
+    1000,
+  );
+  return Boolean(res && res.status === 200);
+}
+
+/** Request graceful in-process peer shutdown through `pi-ws-server` (`POST /api/coms/shutdown`). */
+export async function requestHostPiWsPeerShutdown(target, opts = {}) {
+  if (!target?.probeHost || !target?.port) {
+    return { ok: false, reason: "no-ws-hub" };
+  }
+  const timeoutMs =
+    typeof opts.timeoutMs === "number" && Number.isFinite(opts.timeoutMs) && opts.timeoutMs > 0
+      ? opts.timeoutMs
+      : 1000;
+  const res = await piWsHttpJson(
+    target.probeHost,
+    target.port,
+    "POST",
+    "/api/coms/shutdown",
+    {
+      ...(opts.instanceId ? { instanceId: opts.instanceId } : {}),
+      ...(opts.name ? { name: opts.name } : {}),
+      ...(opts.project ? { project: opts.project } : {}),
+      ...(opts.senderSession ? { senderSession: opts.senderSession } : {}),
+      ...(opts.reason ? { reason: opts.reason } : {}),
+      ...(opts.shutdownToken ? { shutdownToken: opts.shutdownToken } : {}),
+      timeoutMs,
+    },
+    timeoutMs + 500,
+  );
+  if (res && res.status === 200 && res.body?.ok) {
+    return {
+      ok: true,
+      busy: res.body.busy === true,
+      alreadyShuttingDown: res.body.alreadyShuttingDown === true,
+    };
+  }
+  return {
+    ok: false,
+    reason: res?.body?.code || (res ? `http-${res.status}` : "unreachable"),
+    error: res?.body?.error,
+  };
 }
 
 // ── CLI entry point (`node scripts/podman-peer-image.mjs build ...`) ──

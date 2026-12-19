@@ -155,6 +155,10 @@ export interface PodmanRunArgsOptions {
   pidashBridgeDir?: string;
   pidiffPort?: number;
   pidiffBridgeDir?: string;
+  wsHubPort?: number;
+  wsHubHost?: string;
+  wsHubEnabled?: boolean;
+  wsHubTokenEnv?: boolean;
   passthroughEnvKeys?: string[];
   env?: Record<string, string | undefined>;
 }

@@ -5,9 +5,15 @@
  */
 
 import * as crypto from "node:crypto";
+import * as fs from "node:fs";
+import * as http from "node:http";
 import { createRequire } from "node:module";
+import * as os from "node:os";
+import * as path from "node:path";
+import { DEFAULT_BIND_ADDRESS, formatHostForUrl, resolveLocalProbeHost } from "./lan-host.js";
 import { createLogger } from "./logger.js";
 import {
+  DEFAULT_PI_WS_PORT,
   WS_HUB_PROTOCOL_VERSION,
   parseWsHubMessage,
   type WsHubDomain,
@@ -64,11 +70,177 @@ export interface WsHubClient {
     domain: WsHubDomain,
     method: string,
     params?: Record<string, unknown>,
-    opts?: { targetSessionId?: string; timeoutMs?: number },
+    opts?: { targetSessionId?: string; timeoutMs?: number; msgId?: string },
   ): Promise<T>;
   handleRpc(domain: WsHubDomain, method: string, fn: WsHubRpcHandler): () => void;
   onEvent(fn: (ev: WsHubEventMessage) => void): () => void;
   onWelcome(fn: (welcome: WsHubWelcomeMessage) => void): () => void;
+  onClose(fn: () => void): () => void;
+}
+
+export interface WsHubConnectionTarget {
+  wsPeerUrl: string;
+  wsClientUrl: string;
+  httpBaseUrl: string;
+  host: string;
+  port: number;
+  token?: string;
+  explicit: boolean;
+}
+
+function buildTarget(host: string, port: number, token: string | undefined, explicit: boolean, secure = false): WsHubConnectionTarget {
+  const authority = `${formatHostForUrl(host)}:${port}`;
+  const wsProto = secure ? "wss" : "ws";
+  const httpProto = secure ? "https" : "http";
+  return {
+    wsPeerUrl: `${wsProto}://${authority}/ws/peer`,
+    wsClientUrl: `${wsProto}://${authority}/ws/client`,
+    httpBaseUrl: `${httpProto}://${authority}`,
+    host,
+    port,
+    ...(token ? { token } : {}),
+    explicit,
+  };
+}
+
+function readWsHubLockfile(lockfilePath: string): { pid: number; port: number; bind?: string } | null {
+  try {
+    const st = fs.lstatSync(lockfilePath);
+    if (!st.isFile() || st.size > 4096) return null;
+    const raw = JSON.parse(fs.readFileSync(lockfilePath, "utf8"));
+    if (!raw || typeof raw !== "object") return null;
+    const pid = Number(raw.pid);
+    const port = Number(raw.port);
+    if (!Number.isInteger(pid) || pid <= 0 || !Number.isInteger(port) || port <= 0 || port > 65535) {
+      return null;
+    }
+    return {
+      pid,
+      port,
+      bind: typeof raw.bind === "string" && raw.bind ? raw.bind : undefined,
+    };
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Resolve the reachable `pi-ws-server` target from env vars (`PI_WS_URL`, `PI_WS_HOST` +
+ * `PI_WS_PORT`, `PI_WS_LOCKFILE`) or the host lockfile (`~/.pi/pi-ws-server.lock`).
+ *
+ * Under `NODE_TEST_CONTEXT`, refuses to dial the ambient host lockfile unless an explicit
+ * override (`PI_WS_URL`, `PI_WS_HOST`, `PI_WS_LOCKFILE`, or `opts.wsHubUrl`) is supplied.
+ */
+export function resolveWsHubConnection(opts?: {
+  wsHubUrl?: string;
+  wsHubToken?: string;
+  env?: NodeJS.ProcessEnv;
+  lockfilePath?: string;
+  homeDir?: string;
+  allowAmbientInNodeTest?: boolean;
+}): WsHubConnectionTarget | null {
+  const env = opts?.env ?? process.env;
+  if (env.PI_WS_DISABLE === "1" || env.PI_WS_DISABLE === "true") return null;
+
+  const token = (opts?.wsHubToken ?? env.PI_WS_TOKEN ?? "").trim() || undefined;
+  const rawUrl = (opts?.wsHubUrl ?? env.PI_WS_URL ?? "").trim();
+  if (rawUrl) {
+    try {
+      const parsed = new URL(rawUrl);
+      const secure = parsed.protocol === "wss:" || parsed.protocol === "https:";
+      const host = parsed.hostname.replace(/^\[|\]$/g, "");
+      const port = parsed.port ? Number(parsed.port) : secure ? 443 : DEFAULT_PI_WS_PORT;
+      if (host && Number.isInteger(port) && port > 0 && port <= 65535) {
+        return buildTarget(host, port, token, true, secure);
+      }
+    } catch {
+      return null;
+    }
+  }
+
+  const rawHost = (env.PI_WS_HOST ?? "").trim();
+  const rawPort = (env.PI_WS_PORT ?? "").trim();
+  if (rawHost) {
+    const port = rawPort ? Number(rawPort) : DEFAULT_PI_WS_PORT;
+    if (Number.isInteger(port) && port > 0 && port <= 65535) {
+      return buildTarget(rawHost, port, token, true, false);
+    }
+  }
+
+  const explicitLock = (opts?.lockfilePath ?? env.PI_WS_LOCKFILE ?? "").trim();
+  if (explicitLock) {
+    const info = readWsHubLockfile(explicitLock);
+    if (!info) return null;
+    const host = resolveLocalProbeHost(info.bind ?? DEFAULT_BIND_ADDRESS);
+    return buildTarget(host, info.port, token, true, false);
+  }
+
+  if (env.NODE_TEST_CONTEXT && opts?.allowAmbientInNodeTest !== true) {
+    return null;
+  }
+
+  const homeDir = opts?.homeDir ?? env.HOME ?? os.homedir();
+  const defaultLock = path.join(homeDir, ".pi", "pi-ws-server.lock");
+  const info = readWsHubLockfile(defaultLock);
+  if (!info) return null;
+  const host = resolveLocalProbeHost(info.bind ?? DEFAULT_BIND_ADDRESS);
+  return buildTarget(host, info.port, token, false, false);
+}
+
+/** Lightweight HTTP probe against `pi-ws-server` `/api/health`. */
+export function probeWsHubHealth(httpBaseUrl: string, timeoutMs = 800): Promise<boolean> {
+  return new Promise((resolve) => {
+    let parsed: URL;
+    try {
+      parsed = new URL("/api/health", httpBaseUrl);
+    } catch {
+      resolve(false);
+      return;
+    }
+    let settled = false;
+    const finish = (ok: boolean) => {
+      if (settled) return;
+      settled = true;
+      resolve(ok);
+    };
+    const req = http.request(
+      {
+        hostname: parsed.hostname.replace(/^\[|\]$/g, ""),
+        port: parsed.port ? Number(parsed.port) : 80,
+        path: parsed.pathname,
+        method: "GET",
+        timeout: timeoutMs,
+        agent: false,
+      },
+      (res) => {
+        let body = "";
+        res.setEncoding("utf8");
+        res.on("data", (chunk: string) => {
+          if (body.length < 8192) body += chunk;
+        });
+        res.on("end", () => {
+          try {
+            const json = JSON.parse(body);
+            finish(
+              res.statusCode === 200 &&
+                Boolean(json) &&
+                json.service === "pi-ws-server" &&
+                json.status === "ok",
+            );
+          } catch {
+            finish(false);
+          }
+        });
+      },
+    );
+    req.on("socket", (sock) => sock.unref?.());
+    req.on("error", () => finish(false));
+    req.on("timeout", () => {
+      req.destroy();
+      finish(false);
+    });
+    req.end();
+  });
 }
 
 interface PendingRpc {
@@ -110,6 +282,7 @@ export function createWsHubClient(opts: WsHubClientOptions): WsHubClient {
   const rpcHandlers = new Map<string, WsHubRpcHandler>();
   const eventListeners = new Set<(ev: WsHubEventMessage) => void>();
   const welcomeListeners = new Set<(welcome: WsHubWelcomeMessage) => void>();
+  const closeListeners = new Set<() => void>();
 
   function clearHeartbeat(): void {
     if (heartbeatTimer) {
@@ -315,6 +488,11 @@ export function createWsHubClient(opts: WsHubClientOptions): WsHubClient {
       ws = null;
       clearHeartbeat();
       rejectAllPending("WebSocket disconnected");
+      for (const fn of closeListeners) {
+        try { fn(); } catch (err: any) {
+          log.warn("ws_hub_close_listener_error", { error: err?.message ?? String(err) });
+        }
+      }
       scheduleReconnect();
     });
   }
@@ -364,12 +542,12 @@ export function createWsHubClient(opts: WsHubClientOptions): WsHubClient {
       domain: WsHubDomain,
       method: string,
       params?: Record<string, unknown>,
-      rpcOpts?: { targetSessionId?: string; timeoutMs?: number },
+      rpcOpts?: { targetSessionId?: string; timeoutMs?: number; msgId?: string },
     ): Promise<T> {
       if (!isConnected()) {
         return Promise.reject(new WsHubRpcError("not_connected", "WebSocket hub client is not connected"));
       }
-      const msgId = crypto.randomUUID();
+      const msgId = rpcOpts?.msgId && rpcOpts.msgId.trim() ? rpcOpts.msgId.trim() : crypto.randomUUID();
       const timeoutMs = Math.max(100, rpcOpts?.timeoutMs ?? defaultRpcTimeoutMs);
       const reqMsg: WsHubRpcRequestMessage = {
         type: "rpc.request",
@@ -413,6 +591,11 @@ export function createWsHubClient(opts: WsHubClientOptions): WsHubClient {
     onWelcome(fn: (welcome: WsHubWelcomeMessage) => void): () => void {
       welcomeListeners.add(fn);
       return () => { welcomeListeners.delete(fn); };
+    },
+
+    onClose(fn: () => void): () => void {
+      closeListeners.add(fn);
+      return () => { closeListeners.delete(fn); };
     },
   };
 }

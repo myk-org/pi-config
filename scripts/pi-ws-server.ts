@@ -29,6 +29,12 @@ import {
   type WsHubRole,
 } from "../extensions/shared/ws-hub-protocol.ts";
 import { WsHubTokenStore, extractBearerToken, type WsHubTokenMetadata } from "./ws-hub/auth.ts";
+import {
+  createComsHandler,
+  createConfirmHandler,
+  type ComsDomainHandler,
+  type ConfirmDomainHandler,
+} from "./ws-hub/coms-handler.ts";
 import { createWsHub, type WsHub, type WsHubDomainHandler } from "./ws-hub/hub.ts";
 import { createSessionsHandler, type SessionsDomainHandler } from "./ws-hub/sessions-handler.ts";
 
@@ -42,6 +48,7 @@ export interface StartPiWsServerOptions {
   port?: number;
   bind?: string;
   lockfilePath?: string | null;
+  comsQueuePath?: string | null;
   serverId?: string;
   handlers?: WsHubDomainHandler[];
   registerSignalHandlers?: boolean;
@@ -56,6 +63,8 @@ export interface PiWsServerHandle {
   readonly hub: WsHub;
   readonly tokenStore: WsHubTokenStore;
   readonly sessionsHandler: SessionsDomainHandler;
+  readonly comsHandler: ComsDomainHandler;
+  readonly confirmHandler: ConfirmDomainHandler;
   stop(): Promise<void>;
 }
 
@@ -196,11 +205,21 @@ function cleanupLockfile(lockfilePath: string, expectedPid: number): void {
   } catch {}
 }
 
-function isAllowedHostHeader(hostHeader: string | undefined, bind: string, pathname: string): boolean {
+function isContainerHostHeader(hostHeader: string | undefined): boolean {
+  return extractHostnameFromHostHeader(hostHeader) === "host.containers.internal";
+}
+
+function isAllowedHostHeader(
+  hostHeader: string | undefined,
+  bind: string,
+  pathname: string,
+  hasBearerAuth = false,
+): boolean {
   if (isValidDaemonHostHeader(hostHeader, bind)) return true;
-  if (pathname === "/api/health") {
-    const hostname = extractHostnameFromHostHeader(hostHeader);
-    if (hostname === "host.containers.internal") return true;
+  if (isContainerHostHeader(hostHeader)) {
+    if (pathname === "/api/health") return true;
+    // Allow rootless Podman peers/clients over `host.containers.internal` only when presenting a Bearer token.
+    if (hasBearerAuth && (pathname === "/ws/peer" || pathname === "/api/coms/peers")) return true;
   }
   return false;
 }
@@ -227,7 +246,14 @@ export async function startPiWsServer(opts: StartPiWsServerOptions = {}): Promis
   const sessionsHandler = createSessionsHandler({
     broadcastEvent: (ev) => hub.broadcastEvent(ev),
   });
+  const comsHandler = createComsHandler({
+    hub,
+    queueStorePath: opts.comsQueuePath !== undefined ? opts.comsQueuePath : lockfilePath === null ? null : undefined,
+  });
+  const confirmHandler = createConfirmHandler({ hub });
   hub.registerHandler(sessionsHandler);
+  hub.registerHandler(comsHandler);
+  hub.registerHandler(confirmHandler);
   for (const extraHandler of opts.handlers ?? []) {
     hub.registerHandler(extraHandler);
   }
@@ -259,7 +285,7 @@ export async function startPiWsServer(opts: StartPiWsServerOptions = {}): Promis
       return { ok: true, remoteCaller: !isLocal, token: verified };
     }
 
-    if (isLocal) {
+    if (isLocal && !isContainerHostHeader(req.headers.host)) {
       return { ok: true, remoteCaller: false, token: null };
     }
 
@@ -275,7 +301,7 @@ export async function startPiWsServer(opts: StartPiWsServerOptions = {}): Promis
       return;
     }
 
-    if (!isAllowedHostHeader(req.headers.host, bind, url.pathname)) {
+    if (!isAllowedHostHeader(req.headers.host, bind, url.pathname, Boolean(extractBearerToken(req)))) {
       log.warn("ws_server_rejected_host_header", {
         host: req.headers.host,
         pathname: url.pathname,
@@ -419,7 +445,7 @@ export async function startPiWsServer(opts: StartPiWsServerOptions = {}): Promis
       return;
     }
 
-    if (!isAllowedHostHeader(req.headers.host, bind, url.pathname)) {
+    if (!isAllowedHostHeader(req.headers.host, bind, url.pathname, Boolean(extractBearerToken(req)))) {
       log.warn("ws_server_rejected_upgrade_host", { host: req.headers.host, pathname: url.pathname });
       rejectUpgrade(socket, 403, "Forbidden", "Invalid Host header");
       return;
@@ -530,6 +556,8 @@ export async function startPiWsServer(opts: StartPiWsServerOptions = {}): Promis
     hub,
     tokenStore,
     sessionsHandler,
+    comsHandler,
+    confirmHandler,
     stop,
   };
 }
