@@ -16,6 +16,8 @@
  * automatically, and the outer `globalThis` Map is deleted once empty.
  */
 import { createLogger } from "./logger.js";
+import type { WsHubClient, WsHubRpcHandler } from "./ws-hub-client.js";
+import type { WsHubDomain } from "./ws-hub-protocol.js";
 
 const log = createLogger("session-bridge");
 
@@ -76,6 +78,22 @@ export interface MalformedRecoveryBridgeSlot {
   onRecoveryAborted: Set<() => void>;
 }
 
+export interface WsHubRpcHandlerEntry {
+  readonly domain: WsHubDomain;
+  readonly method: string;
+  readonly handler: WsHubRpcHandler;
+}
+
+interface WsHubClientBinding {
+  readonly getClient: () => WsHubClient | null;
+  readonly onHandlersChanged?: () => void;
+}
+
+export interface WsHubBridgeSlot {
+  client?: WsHubClientBinding;
+  rpcHandlers?: Map<string, WsHubRpcHandlerEntry>;
+}
+
 export interface SessionBridgeSlot {
   taskStore?: TaskStoreBridgeSlot;
   workload?: WorkloadSources;
@@ -86,6 +104,7 @@ export interface SessionBridgeSlot {
   streamLoopAborted?: boolean;
   humanRelayedPrompts?: string[];
   humanRelayedImageCount?: number;
+  wsHub?: WsHubBridgeSlot;
 }
 
 export type SessionBridgeSlotName = keyof SessionBridgeSlot;
@@ -151,6 +170,14 @@ function getOrCreateTaskStoreSlot(key: string): TaskStoreBridgeSlot {
     slot.taskStore = {};
   }
   return slot.taskStore;
+}
+
+function getOrCreateWsHubSlot(key: string): WsHubBridgeSlot {
+  const slot = getOrCreateSessionSlot(key);
+  if (!slot.wsHub || typeof slot.wsHub !== "object") {
+    slot.wsHub = {};
+  }
+  return slot.wsHub;
 }
 
 function getOrCreateMalformedRecoverySlot(key: string): MalformedRecoveryBridgeSlot {
@@ -613,6 +640,90 @@ export function consumeHumanRelayedImagePrompt(sessionKey?: string): boolean {
   }
   log.debug("human_relayed_image_prompt_consumed", { sessionKey: key, remaining: count - 1 });
   return true;
+}
+
+// ── wsHub slot ──────────────────────────────────────────────────────────────
+
+/** Publish the live `WsHubClient` getter for a session. Returns an idempotent unregister callback. */
+export function publishWsHubClient(
+  getClient: () => WsHubClient | null,
+  sessionKey?: string,
+  onHandlersChanged?: () => void,
+): () => void {
+  const key = normalizeBridgeSessionKey(sessionKey);
+  const binding: WsHubClientBinding = { getClient, ...(onHandlersChanged ? { onHandlersChanged } : {}) };
+  getOrCreateWsHubSlot(key).client = binding;
+  log.debug("ws_hub_client_bridge_published", { sessionKey: key });
+  return () => {
+    const map = getExistingBridgeMap();
+    const wsSlot = map?.get(key)?.wsHub;
+    if (wsSlot && wsSlot.client === binding) {
+      delete wsSlot.client;
+      pruneSessionSlot(map, key);
+      log.debug("ws_hub_client_bridge_unregistered", { sessionKey: key });
+    }
+  };
+}
+
+/** Return the published `WsHubClient` for `sessionKey`, or null when absent for that exact key. */
+export function publishedWsHubClient(sessionKey?: string): WsHubClient | null {
+  const key = normalizeBridgeSessionKey(sessionKey);
+  const binding = getSessionSlot(key)?.wsHub?.client;
+  const client = binding && typeof binding.getClient === "function" ? (binding.getClient() ?? null) : null;
+  log.debug("ws_hub_client_bridge_read", { sessionKey: key, found: Boolean(client) });
+  return client;
+}
+
+/**
+ * Register a session-scoped `pi-ws-server` RPC handler on the session bridge.
+ * Survives `ws-hub` connect order and reconnects. Returns an idempotent unregister callback.
+ */
+export function registerWsHubRpcHandler(
+  domain: WsHubDomain,
+  method: string,
+  handler: WsHubRpcHandler,
+  sessionKey?: string,
+): () => void {
+  const key = normalizeBridgeSessionKey(sessionKey);
+  const wsSlot = getOrCreateWsHubSlot(key);
+  if (!(wsSlot.rpcHandlers instanceof Map)) {
+    wsSlot.rpcHandlers = new Map<string, WsHubRpcHandlerEntry>();
+  }
+  const mapKey = `${domain}:${method}`;
+  const entry: WsHubRpcHandlerEntry = { domain, method, handler };
+  wsSlot.rpcHandlers.set(mapKey, entry);
+  try {
+    wsSlot.client?.onHandlersChanged?.();
+  } catch (err: any) {
+    log.warn("ws_hub_handlers_changed_callback_failed", {
+      sessionKey: key,
+      domain,
+      method,
+      error: err?.message ?? String(err),
+    });
+  }
+  return () => {
+    const map = getExistingBridgeMap();
+    const curSlot = map?.get(key)?.wsHub;
+    if (!curSlot?.rpcHandlers || curSlot.rpcHandlers.get(mapKey) !== entry) return;
+    curSlot.rpcHandlers.delete(mapKey);
+    if (curSlot.rpcHandlers.size === 0) {
+      delete curSlot.rpcHandlers;
+    }
+    const notify = curSlot.client?.onHandlersChanged;
+    pruneSessionSlot(map, key);
+    try {
+      notify?.();
+    } catch {}
+  };
+}
+
+/** Return all registered `WsHubRpcHandlerEntry` records for `sessionKey` (exact key match). */
+export function publishedWsHubRpcHandlers(sessionKey?: string): WsHubRpcHandlerEntry[] {
+  const key = normalizeBridgeSessionKey(sessionKey);
+  const handlers = getSessionSlot(key)?.wsHub?.rpcHandlers;
+  if (!(handlers instanceof Map)) return [];
+  return Array.from(handlers.values());
 }
 
 // ── Unified teardown & test reset ───────────────────────────────────────────

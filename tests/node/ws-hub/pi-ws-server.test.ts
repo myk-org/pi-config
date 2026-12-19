@@ -346,7 +346,7 @@ describe("pi-ws-server", () => {
       hello: { sessionId: "sess-rpc-1", project: "pi-config", cwd: "/tmp/rpc-peer" },
     });
     hubClients.push(peer);
-    peer.handleRpc("task", "echo", (params, req) => ({
+    peer.handleRpc("task", "get", (params, req) => ({
       echoed: params,
       targetSessionId: req.targetSessionId,
     }));
@@ -360,11 +360,11 @@ describe("pi-ws-server", () => {
     await nextWelcome(client);
 
     const [first, second] = await Promise.all([
-      client.rpc("task", "echo", { n: 1 }, { targetSessionId: "sess-rpc-1" }),
-      client.rpc("task", "echo", { n: 2 }, { targetSessionId: "sess-rpc-1" }),
+      client.rpc("task", "get", { taskId: "1", n: 1 }, { targetSessionId: "sess-rpc-1" }),
+      client.rpc("task", "get", { taskId: "2", n: 2 }, { targetSessionId: "sess-rpc-1" }),
     ]);
-    assert.deepEqual(first, { echoed: { n: 1 }, targetSessionId: "sess-rpc-1" });
-    assert.deepEqual(second, { echoed: { n: 2 }, targetSessionId: "sess-rpc-1" });
+    assert.deepEqual(first, { echoed: { taskId: "1", n: 1 }, targetSessionId: "sess-rpc-1" });
+    assert.deepEqual(second, { echoed: { taskId: "2", n: 2 }, targetSessionId: "sess-rpc-1" });
   });
 
   it("returns a peer_offline rpc error for an offline targetSessionId", async () => {
@@ -375,7 +375,7 @@ describe("pi-ws-server", () => {
     await nextWelcome(client);
 
     await assert.rejects(
-      client.rpc("task", "echo", {}, { targetSessionId: "ghost-session" }),
+      client.rpc("task", "get", { taskId: "1" }, { targetSessionId: "ghost-session" }),
       (err: unknown) => err instanceof WsHubRpcError && err.code === "peer_offline",
     );
   });
