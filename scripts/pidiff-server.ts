@@ -21,6 +21,7 @@ import {
   formatHostForUrl,
   isAllowedDaemonOrigin,
   isLocalHostClient,
+  isLoopbackBindAddress,
   isValidDaemonHostHeader,
   parseBindAddress,
   resolveLocalProbeHost,
@@ -118,6 +119,7 @@ export interface StartPidiffServerOptions {
   registerPidFile?: boolean;
   registerSignalHandlers?: boolean;
   autoExitWhenEmpty?: boolean;
+  isLocalClient?: (remoteAddress: string | undefined, bind: string, localAddress: string | undefined) => boolean;
 }
 
 export interface PidiffServerHandle {
@@ -223,6 +225,10 @@ export async function startPidiffServer(opts: StartPidiffServerOptions = {}): Pr
   const wsHubUrl = resolveWsHubUrl(opts);
   const wsHubToken = opts.wsHubToken ?? (process.env.PI_WS_TOKEN?.trim() || undefined);
   const autoExitWhenEmpty = opts.autoExitWhenEmpty ?? false;
+  const checkLocalClient =
+    opts.isLocalClient ??
+    ((remote: string | undefined, bind: string, local: string | undefined) =>
+      isLocalHostClient(remote, bind, local));
 
   const projectBasename = projectCwd ? path.basename(normalizePathSafe(projectCwd)) : "";
   const projectSlug = resolveProjectSlug(projectCwd);
@@ -912,13 +918,16 @@ export async function startPidiffServer(opts: StartPidiffServerOptions = {}): Pr
 
       if (parsed.type === "publish-review") {
         const sockAddr = browserRemoteAddrMap.get(ws);
-        if (!isLocalHostClient(sockAddr?.remote, listenAddress, sockAddr?.local)) {
+        if (
+          isLoopbackBindAddress(listenAddress) &&
+          !checkLocalClient(sockAddr?.remote, listenAddress, sockAddr?.local)
+        ) {
           slog.warn("pidiff_publish_review_rejected_nonlocal", {
             remoteAddress: sockAddr?.remote ?? "unknown",
           });
           safeBrowserSend(ws, {
             type: "publish-review-error",
-            error: "Publishing review comments is restricted to localhost clients.",
+            error: "Publishing review comments is restricted to localhost clients when pidiff is bound to loopback.",
           });
           return;
         }

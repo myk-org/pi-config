@@ -9,6 +9,7 @@
  */
 
 import * as path from "node:path";
+import { DEFAULT_BIND_ADDRESS, isLoopbackBindAddress } from "../../extensions/shared/lan-host.ts";
 import { createLogger } from "../../extensions/shared/logger.ts";
 import {
   isValidSessionId,
@@ -36,6 +37,8 @@ const FORWARDED_DIFF_METHODS = new Set([
 
 export interface DiffHandlerOptions {
   broadcastEvent?: (ev: WsHubEventInput) => void;
+  /** Configured `pi-ws-server` bind address; loopback-only restrictions apply ONLY when this is loopback. */
+  listenAddress?: string;
 }
 
 export interface DiffDomainHandler extends WsHubDomainHandler {
@@ -77,6 +80,7 @@ function redactDiffResultForRemote(result: unknown): unknown {
 }
 
 export function createDiffHandler(opts: DiffHandlerOptions = {}): DiffDomainHandler {
+  const loopbackOnly = isLoopbackBindAddress(opts.listenAddress ?? DEFAULT_BIND_ADDRESS);
   const emit = (ev: WsHubEventInput) => {
     opts.broadcastEvent?.(ev);
   };
@@ -135,9 +139,9 @@ export function createDiffHandler(opts: DiffHandlerOptions = {}): DiffDomainHand
         throw rpcError("method_not_found", `Unknown diff RPC method: ${req.method}`);
       }
 
-      if (action === "review" && ctx.remoteCaller) {
+      if (action === "review" && loopbackOnly && ctx.remoteCaller) {
         log.warn("diff_review_rejected_remote", { callerRole: ctx.callerRole });
-        throw rpcError("forbidden", "Publishing review comments is restricted to local callers");
+        throw rpcError("forbidden", "Publishing review comments is restricted to loopback callers when bound to loopback");
       }
 
       const targetSessionId =
@@ -164,7 +168,7 @@ export function createDiffHandler(opts: DiffHandlerOptions = {}): DiffDomainHand
         timeoutMs: req.timeoutMs,
       });
 
-      return ctx.remoteCaller ? redactDiffResultForRemote(result) : result;
+      return loopbackOnly && ctx.remoteCaller ? redactDiffResultForRemote(result) : result;
     },
   };
 }

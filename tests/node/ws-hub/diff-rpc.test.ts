@@ -197,57 +197,135 @@ describe("pi-ws-server diff domain handler & peer diff.* RPCs (#1892)", () => {
     assert.equal(invalidation?.sessionId, "peer-diff-1");
   });
 
-  it("blocks remote diff.review with forbidden and redacts remote host paths", async () => {
-    const repoDir = makeRepo("ws-diff-remote-");
-    const server = await startPiWsServer({
+  it("enforces loopback-only diff.review & path redaction only when bound to loopback, and honors LAN bind (0.0.0.0)", async () => {
+    const repoDir = makeRepo("ws-diff-bind-");
+
+    // 1. Loopback bind (127.0.0.1): non-local caller is redacted and blocked from diff.review
+    const loopbackServer = await startPiWsServer({
       port: 0,
       bind: "127.0.0.1",
       lockfilePath: null,
       isLocalClient: () => false,
     });
-    wsServers.push(server);
-    const peerToken = server.tokenStore.mint({ role: "peer" });
-    const clientToken = server.tokenStore.mint({ role: "client" });
+    wsServers.push(loopbackServer);
+    const lbPeerToken = loopbackServer.tokenStore.mint({ role: "peer" });
+    const lbClientToken = loopbackServer.tokenStore.mint({ role: "client" });
 
-    const peer = createWsHubClient({
-      url: `ws://127.0.0.1:${server.port}/ws/peer`,
-      token: peerToken.token,
+    const lbPeer = createWsHubClient({
+      url: `ws://127.0.0.1:${loopbackServer.port}/ws/peer`,
+      token: lbPeerToken.token,
       hello: {
-        sessionId: "peer-remote-diff",
+        sessionId: "peer-lb-diff",
         project: path.basename(repoDir),
         cwd: repoDir,
         capabilities: ["session", "diff"],
       },
       reconnect: false,
     });
-    hubClients.push(peer);
+    hubClients.push(lbPeer);
     for (const [m, fn] of Object.entries(createPeerDiffRpcHandlers(() => ({ cwd: repoDir, onReview: () => {} })))) {
-      peer.handleRpc("diff", m, fn);
+      lbPeer.handleRpc("diff", m, fn);
     }
-    peer.connect();
-    await nextWelcome(peer);
+    lbPeer.connect();
+    await nextWelcome(lbPeer);
 
-    const client = createWsHubClient({
-      url: `ws://127.0.0.1:${server.port}/ws/client`,
-      token: clientToken.token,
+    const lbClient = createWsHubClient({
+      url: `ws://127.0.0.1:${loopbackServer.port}/ws/client`,
+      token: lbClientToken.token,
       reconnect: false,
     });
-    hubClients.push(client);
-    client.connect();
-    await nextWelcome(client);
+    hubClients.push(lbClient);
+    lbClient.connect();
+    await nextWelcome(lbClient);
 
-    const wt = await client.rpc<any>("diff", "worktrees", {}, { targetSessionId: "peer-remote-diff" });
-    assert.equal(wt.cwd, path.basename(repoDir));
-
+    const lbWt = await lbClient.rpc<any>("diff", "worktrees", {}, { targetSessionId: "peer-lb-diff" });
+    assert.equal(lbWt.cwd, path.basename(repoDir));
     await assert.rejects(
-      client.rpc(
+      lbClient.rpc(
         "diff",
         "review",
-        { comments: [{ file: "base.txt", line: 1, side: "new", body: "injected" }] },
-        { targetSessionId: "peer-remote-diff" },
+        { comments: [{ file: "base.txt", line: 1, side: "new", body: "blocked" }] },
+        { targetSessionId: "peer-lb-diff" },
       ),
       (err: unknown) => err instanceof WsHubRpcError && err.code === "forbidden",
     );
+
+    // 2. Non-loopback LAN bind (0.0.0.0): authenticated LAN caller gets full paths and diff.review + publish-review work
+    const lanServer = await startPiWsServer({
+      port: 0,
+      bind: "0.0.0.0",
+      lockfilePath: null,
+      isLocalClient: () => false,
+    });
+    wsServers.push(lanServer);
+    const lanPeerToken = lanServer.tokenStore.mint({ role: "peer" });
+    const lanClientToken = lanServer.tokenStore.mint({ role: "client" });
+
+    const lanReviews: any[] = [];
+    const lanPeer = createWsHubClient({
+      url: `ws://127.0.0.1:${lanServer.port}/ws/peer`,
+      token: lanPeerToken.token,
+      hello: {
+        sessionId: "peer-lan-diff",
+        project: path.basename(repoDir),
+        cwd: repoDir,
+        branch: "feat/diff-rpc",
+        capabilities: ["session", "diff"],
+      },
+      reconnect: false,
+    });
+    hubClients.push(lanPeer);
+    for (const [m, fn] of Object.entries(
+      createPeerDiffRpcHandlers(() => ({ cwd: repoDir, onReview: (r) => { lanReviews.push(r); } })),
+    )) {
+      lanPeer.handleRpc("diff", m, fn);
+    }
+    lanPeer.connect();
+    await nextWelcome(lanPeer);
+
+    const lanClient = createWsHubClient({
+      url: `ws://127.0.0.1:${lanServer.port}/ws/client`,
+      token: lanClientToken.token,
+      reconnect: false,
+    });
+    hubClients.push(lanClient);
+    lanClient.connect();
+    await nextWelcome(lanClient);
+
+    const lanWt = await lanClient.rpc<any>("diff", "worktrees", {}, { targetSessionId: "peer-lan-diff" });
+    assert.equal(lanWt.cwd, repoDir);
+    const rpcReview = await lanClient.rpc<any>(
+      "diff",
+      "review",
+      { comments: [{ file: "base.txt", line: 1, side: "new", body: "lan rpc ok" }] },
+      { targetSessionId: "peer-lan-diff" },
+    );
+    assert.equal(rpcReview.ok, true);
+    assert.equal(lanReviews.length, 1);
+
+    // pidiff-server bound to 0.0.0.0 honors LAN bind for publish-review even when socket is non-local
+    const lanPidiff = await startPidiffServer({
+      port: 0,
+      bind: "0.0.0.0",
+      projectCwd: repoDir,
+      wsHubUrl: `ws://127.0.0.1:${lanServer.port}/ws/client`,
+      wsHubToken: lanClientToken.token,
+      isLocalClient: () => false,
+    });
+    diffServers.push(lanPidiff);
+
+    const browser = await connectBrowserWs(`ws://127.0.0.1:${lanPidiff.port}/ws/browser`);
+    await browser.waitFor((m) => m.type === "sessions-list");
+    await browser.waitFor((m) => m.type === "diff_update");
+    browser.ws.send(
+      JSON.stringify({
+        type: "publish-review",
+        comments: [{ file: "base.txt", line: 2, side: "new", body: "lan browser ok" }],
+      }),
+    );
+    for (let i = 0; i < 40 && lanReviews.length < 2; i++) await new Promise((r) => setTimeout(r, 25));
+    assert.equal(lanReviews.length, 2);
+    assert.equal(lanReviews[1].comments[0].body, "lan browser ok");
   });
 
   it("serves pidiff-server /ws/browser from pi-ws-server, hydrates deferred large files via diff.file, and retires /ws/pi with 404", async () => {

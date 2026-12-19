@@ -229,7 +229,7 @@ export async function startPiWsServer(opts: StartPiWsServerOptions = {}): Promis
     broadcastEvent: (ev) => hub.broadcastEvent(ev),
   });
   hub.registerHandler(sessionsHandler);
-  hub.registerHandler(createDiffHandler({ broadcastEvent: (ev) => hub.broadcastEvent(ev) }));
+  hub.registerHandler(createDiffHandler({ broadcastEvent: (ev) => hub.broadcastEvent(ev), listenAddress: bind }));
   for (const extraHandler of opts.handlers ?? []) {
     hub.registerHandler(extraHandler);
   }
