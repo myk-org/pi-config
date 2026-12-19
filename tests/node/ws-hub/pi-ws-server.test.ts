@@ -1,0 +1,518 @@
+/**
+ * Real-contract integration tests for `scripts/pi-ws-server.ts`.
+ *
+ * Zero mocks: every test drives the real `startPiWsServer({ port: 0 })` HTTP server
+ * with real HTTP requests and real WebSocket connections. Remote-caller behavior is
+ * exercised through the injectable `isLocalClient` hook (the socket is always
+ * 127.0.0.1 in-process).
+ */
+
+import { afterEach, describe, it } from "node:test";
+import assert from "node:assert/strict";
+import * as fs from "node:fs";
+import * as http from "node:http";
+import * as os from "node:os";
+import * as path from "node:path";
+import { setTimeout as sleep } from "node:timers/promises";
+import { WebSocket } from "ws";
+import { collectDaemons } from "../../../scripts/pidash-api.ts";
+import {
+  startPiWsServer,
+  type PiWsServerHandle,
+  type StartPiWsServerOptions,
+} from "../../../scripts/pi-ws-server.ts";
+import {
+  createWsHubClient,
+  WsHubRpcError,
+  type WsHubClient,
+} from "../../../extensions/shared/ws-hub-client.ts";
+import {
+  WS_HUB_PROTOCOL_VERSION,
+  type WsHubWelcomeMessage,
+} from "../../../extensions/shared/ws-hub-protocol.ts";
+
+const CONNECT_TIMEOUT_MS = 5_000;
+
+const servers: PiWsServerHandle[] = [];
+const sockets: WebSocket[] = [];
+const hubClients: WsHubClient[] = [];
+const tmpDirs: string[] = [];
+
+async function startServer(opts: StartPiWsServerOptions = {}): Promise<PiWsServerHandle> {
+  const handle = await startPiWsServer({
+    port: 0,
+    bind: "127.0.0.1",
+    lockfilePath: null,
+    ...opts,
+  });
+  servers.push(handle);
+  return handle;
+}
+
+function makeTmpDir(prefix: string): string {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  tmpDirs.push(dir);
+  return dir;
+}
+
+function httpJson(
+  port: number,
+  method: string,
+  pathname: string,
+  opts: { headers?: Record<string, string>; body?: unknown } = {},
+): Promise<{ status: number; body: any }> {
+  return new Promise((resolve, reject) => {
+    const payload = opts.body === undefined ? null : JSON.stringify(opts.body);
+    const headers: Record<string, string> = { ...(opts.headers ?? {}) };
+    if (payload !== null) headers["Content-Type"] = "application/json";
+    const req = http.request(
+      { hostname: "127.0.0.1", port, path: pathname, method, headers, agent: false },
+      (res) => {
+        let raw = "";
+        res.setEncoding("utf8");
+        res.on("data", (chunk: string) => (raw += chunk));
+        res.on("end", () => {
+          let body: any = null;
+          try {
+            body = JSON.parse(raw);
+          } catch {
+            body = null;
+          }
+          resolve({ status: res.statusCode ?? 0, body });
+        });
+      },
+    );
+    req.on("error", reject);
+    if (payload !== null) req.write(payload);
+    req.end();
+  });
+}
+
+interface RawWs {
+  readonly ws: WebSocket;
+  send(obj: unknown): void;
+  next(timeoutMs?: number): Promise<any>;
+}
+
+function connectWs(url: string, headers?: Record<string, string>): Promise<RawWs> {
+  return new Promise((resolve, reject) => {
+    const ws = new WebSocket(url, headers ? { headers } : undefined);
+    sockets.push(ws);
+    const queue: any[] = [];
+    const waiters: ((msg: any) => void)[] = [];
+    ws.on("message", (data) => {
+      const msg = JSON.parse(String(data));
+      const waiter = waiters.shift();
+      if (waiter) waiter(msg);
+      else queue.push(msg);
+    });
+    const openTimer = setTimeout(() => reject(new Error(`connect timeout: ${url}`)), CONNECT_TIMEOUT_MS);
+    if (typeof openTimer.unref === "function") openTimer.unref();
+    ws.on("open", () => {
+      clearTimeout(openTimer);
+      resolve({
+        ws,
+        send: (obj) => ws.send(JSON.stringify(obj)),
+        next: (timeoutMs = CONNECT_TIMEOUT_MS) =>
+          new Promise((resolveNext, rejectNext) => {
+            const queued = queue.shift();
+            if (queued) {
+              resolveNext(queued);
+              return;
+            }
+            const waiter = (msg: any) => {
+              clearTimeout(timer);
+              resolveNext(msg);
+            };
+            const timer = setTimeout(() => {
+              const idx = waiters.indexOf(waiter);
+              if (idx !== -1) waiters.splice(idx, 1);
+              rejectNext(new Error("ws message timeout"));
+            }, timeoutMs);
+            if (typeof timer.unref === "function") timer.unref();
+            waiters.push(waiter);
+          }),
+      });
+    });
+    ws.on("error", (err) => {
+      clearTimeout(openTimer);
+      reject(err);
+    });
+  });
+}
+
+/** Connect a raw WebSocket upgrade and resolve with the HTTP status the server answered. */
+function upgradeStatus(url: string, headers?: Record<string, string>): Promise<number> {
+  return new Promise((resolve, reject) => {
+    const ws = new WebSocket(url, headers ? { headers } : undefined);
+    sockets.push(ws);
+    let settled = false;
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      reject(new Error(`upgrade timeout: ${url}`));
+    }, CONNECT_TIMEOUT_MS);
+    if (typeof timer.unref === "function") timer.unref();
+    const finish = (status: number) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      try {
+        ws.terminate();
+      } catch {}
+      resolve(status);
+    };
+    ws.on("unexpected-response", (_req, res) => finish(res.statusCode ?? 0));
+    ws.on("open", () => finish(101));
+    ws.on("error", () => {
+      if (!settled) {
+        settled = true;
+        clearTimeout(timer);
+        reject(new Error(`upgrade failed: ${url}`));
+      }
+    });
+  });
+}
+
+function nextWelcome(client: WsHubClient, timeoutMs = 15_000): Promise<WsHubWelcomeMessage> {
+  return new Promise((resolve, reject) => {
+    const off = client.onWelcome((welcome) => {
+      clearTimeout(timer);
+      off();
+      resolve(welcome);
+    });
+    const timer = setTimeout(() => {
+      off();
+      reject(new Error("welcome timeout"));
+    }, timeoutMs);
+    if (typeof timer.unref === "function") timer.unref();
+  });
+}
+
+afterEach(async () => {
+  for (const client of hubClients.splice(0)) {
+    try {
+      client.close();
+    } catch {}
+  }
+  for (const socket of sockets.splice(0)) {
+    try {
+      socket.terminate();
+    } catch {}
+  }
+  for (const server of servers.splice(0)) {
+    try {
+      await server.stop();
+    } catch {}
+  }
+  for (const dir of tmpDirs.splice(0)) {
+    try {
+      fs.rmSync(dir, { recursive: true, force: true });
+    } catch {}
+  }
+});
+
+describe("pi-ws-server", () => {
+  it("rejects tampered, revoked, expired bearer tokens with 401", async () => {
+    const server = await startServer();
+
+    const minted = await httpJson(server.port, "POST", "/api/tokens", {
+      body: { role: "client", label: "integration" },
+    });
+    assert.equal(minted.status, 201);
+    assert.match(String(minted.body.token), /^piws_/);
+    const auth = { Authorization: `Bearer ${minted.body.token}` };
+    assert.equal((await httpJson(server.port, "GET", "/api/sessions", { headers: auth })).status, 200);
+
+    const lastChar = String(minted.body.token).slice(-1);
+    const tampered = `${String(minted.body.token).slice(0, -1)}${lastChar === "a" ? "b" : "a"}`;
+    assert.equal(
+      (
+        await httpJson(server.port, "GET", "/api/sessions", {
+          headers: { Authorization: `Bearer ${tampered}` },
+        })
+      ).status,
+      401,
+    );
+
+    const revoked = await httpJson(server.port, "DELETE", `/api/tokens/${minted.body.tokenId}`);
+    assert.equal(revoked.status, 200);
+    assert.equal((await httpJson(server.port, "GET", "/api/sessions", { headers: auth })).status, 401);
+
+    const shortLived = await httpJson(server.port, "POST", "/api/tokens", {
+      body: { role: "client", ttlMs: 25 },
+    });
+    assert.equal(shortLived.status, 201);
+    await sleep(40);
+    assert.equal(
+      (
+        await httpJson(server.port, "GET", "/api/sessions", {
+          headers: { Authorization: `Bearer ${shortLived.body.token}` },
+        })
+      ).status,
+      401,
+    );
+  });
+
+  it("enforces peer versus client token roles on WebSocket upgrade", async () => {
+    const server = await startServer();
+    const tokens = await Promise.all(
+      (["peer", "client"] as const).map((role) =>
+        httpJson(server.port, "POST", "/api/tokens", { body: { role } }).then((res) => {
+          assert.equal(res.status, 201);
+          return String(res.body.token);
+        }),
+      ),
+    );
+    const [peerToken, clientToken] = tokens;
+    const base = `ws://127.0.0.1:${server.port}`;
+    const bearer = (token: string) => ({ Authorization: `Bearer ${token}` });
+
+    assert.equal(await upgradeStatus(`${base}/ws/peer`, bearer(peerToken)), 101);
+    assert.equal(await upgradeStatus(`${base}/ws/peer`, bearer(clientToken)), 401);
+    assert.equal(await upgradeStatus(`${base}/ws/client`, bearer(clientToken)), 101);
+    assert.equal(await upgradeStatus(`${base}/ws/client`, bearer(peerToken)), 401);
+  });
+
+  it("rejects DNS-rebinding Host headers with 403", async () => {
+    const server = await startServer();
+    const evil = { Host: `rebind.evil.com:${server.port}` };
+    assert.equal((await httpJson(server.port, "GET", "/api/health", { headers: evil })).status, 403);
+    assert.equal((await httpJson(server.port, "GET", "/api/sessions", { headers: evil })).status, 403);
+    assert.equal(await upgradeStatus(`ws://127.0.0.1:${server.port}/ws/peer`, evil), 403);
+
+    const containerHost = { Host: `host.containers.internal:${server.port}` };
+    assert.equal((await httpJson(server.port, "GET", "/api/health", { headers: containerHost })).status, 200);
+    assert.equal((await httpJson(server.port, "GET", "/api/sessions", { headers: containerHost })).status, 403);
+  });
+
+  it("broadcasts the peer session lifecycle to /ws/client", async () => {
+    const server = await startServer();
+    const base = `ws://127.0.0.1:${server.port}`;
+
+    const client = await connectWs(`${base}/ws/client`);
+    const clientWelcome = await client.next();
+    assert.equal(clientWelcome.type, "welcome");
+    assert.equal(clientWelcome.role, "client");
+
+    const peer = await connectWs(`${base}/ws/peer`);
+    peer.send({
+      type: "hello",
+      protocolVersion: WS_HUB_PROTOCOL_VERSION,
+      sessionId: "sess-life-1",
+      project: "pi-config",
+      cwd: "/var/lib/pi-projects/secret-project",
+      machine: "testbox",
+      pid: 4242,
+    });
+    const peerWelcome = await peer.next();
+    assert.equal(peerWelcome.type, "welcome");
+    assert.equal(peerWelcome.role, "peer");
+    assert.equal(peerWelcome.sessionId, "sess-life-1");
+
+    const joined = await client.next();
+    assert.equal(joined.type, "event");
+    assert.equal(joined.event, "session.joined");
+    assert.equal(joined.payload.session.cwd, "/var/lib/pi-projects/secret-project");
+
+    const sessions = await httpJson(server.port, "GET", "/api/sessions");
+    assert.equal(sessions.body.sessions.length, 1);
+    assert.equal(sessions.body.sessions[0].sessionId, "sess-life-1");
+    assert.equal(sessions.body.sessions[0].pid, 4242);
+    const peers = await httpJson(server.port, "GET", "/api/peers");
+    assert.equal(peers.body.peers[0].sessionId, "sess-life-1");
+
+    peer.send({ type: "session.update", sessionId: "sess-life-1", patch: { status: "working" } });
+    const updated = await client.next();
+    assert.equal(updated.event, "session.updated");
+    assert.equal(updated.payload.session.status, "working");
+    const working = await httpJson(server.port, "GET", "/api/sessions");
+    assert.equal(working.body.sessions[0].status, "working");
+
+    peer.ws.close(1000, "done");
+    const left = await client.next();
+    assert.equal(left.event, "session.left");
+    assert.equal(left.sessionId, "sess-life-1");
+    const after = await httpJson(server.port, "GET", "/api/sessions");
+    assert.equal(after.body.sessions.length, 0);
+  });
+
+  it("returns the peer's correlated rpc.response for a targeted rpc.request", async () => {
+    const server = await startServer();
+    const base = `ws://127.0.0.1:${server.port}`;
+
+    const peer = createWsHubClient({
+      url: `${base}/ws/peer`,
+      hello: { sessionId: "sess-rpc-1", project: "pi-config", cwd: "/tmp/rpc-peer" },
+    });
+    hubClients.push(peer);
+    peer.handleRpc("task", "echo", (params, req) => ({
+      echoed: params,
+      targetSessionId: req.targetSessionId,
+    }));
+    peer.connect();
+    const peerWelcome = await nextWelcome(peer);
+    assert.equal(peerWelcome.role, "peer");
+
+    const client = createWsHubClient({ url: `${base}/ws/client` });
+    hubClients.push(client);
+    client.connect();
+    await nextWelcome(client);
+
+    const [first, second] = await Promise.all([
+      client.rpc("task", "echo", { n: 1 }, { targetSessionId: "sess-rpc-1" }),
+      client.rpc("task", "echo", { n: 2 }, { targetSessionId: "sess-rpc-1" }),
+    ]);
+    assert.deepEqual(first, { echoed: { n: 1 }, targetSessionId: "sess-rpc-1" });
+    assert.deepEqual(second, { echoed: { n: 2 }, targetSessionId: "sess-rpc-1" });
+  });
+
+  it("returns a peer_offline rpc error for an offline targetSessionId", async () => {
+    const server = await startServer();
+    const client = createWsHubClient({ url: `ws://127.0.0.1:${server.port}/ws/client` });
+    hubClients.push(client);
+    client.connect();
+    await nextWelcome(client);
+
+    await assert.rejects(
+      client.rpc("task", "echo", {}, { targetSessionId: "ghost-session" }),
+      (err: unknown) => err instanceof WsHubRpcError && err.code === "peer_offline",
+    );
+  });
+
+  it("dispatches domain RPC to a pluggable WsHubDomainHandler", async () => {
+    const server = await startServer();
+    server.hub.registerHandler({
+      domain: "task",
+      onRpc: async (ctx, req) => ({
+        method: req.method,
+        params: req.params,
+        callerRole: ctx.callerRole,
+        remoteCaller: ctx.remoteCaller,
+      }),
+    });
+
+    const client = createWsHubClient({ url: `ws://127.0.0.1:${server.port}/ws/client` });
+    hubClients.push(client);
+    client.connect();
+    const welcome = await nextWelcome(client);
+    assert.ok(welcome.capabilities.includes("task"));
+
+    const result = await client.rpc("task", "status", { kind: "jobs" });
+    assert.deepEqual(result, {
+      method: "status",
+      params: { kind: "jobs" },
+      callerRole: "client",
+      remoteCaller: false,
+    });
+  });
+
+  it("replays hello after reconnecting to a restarted server", async () => {
+    const first = await startServer();
+    const peer = createWsHubClient({
+      url: `ws://127.0.0.1:${first.port}/ws/peer`,
+      hello: { sessionId: "sess-reconnect-1", project: "pi-config", cwd: "/tmp/reconnect-peer" },
+    });
+    hubClients.push(peer);
+    peer.connect();
+    const firstWelcome = await nextWelcome(peer);
+    assert.equal(firstWelcome.sessionId, "sess-reconnect-1");
+
+    const port = first.port;
+    await first.stop();
+    const second = await startServer({ port });
+
+    const secondWelcome = await nextWelcome(peer);
+    assert.equal(secondWelcome.role, "peer");
+    assert.equal(secondWelcome.sessionId, "sess-reconnect-1");
+    assert.notEqual(secondWelcome.serverId, firstWelcome.serverId);
+
+    const sessions = await httpJson(port, "GET", "/api/sessions");
+    assert.deepEqual(
+      sessions.body.sessions.map((s: { sessionId: string }) => s.sessionId),
+      ["sess-reconnect-1"],
+    );
+  });
+
+  it("rejects non-loopback POST /api/tokens with 403", async () => {
+    const server = await startServer({ isLocalClient: () => false });
+    const res = await httpJson(server.port, "POST", "/api/tokens", { body: { role: "client" } });
+    assert.equal(res.status, 403);
+    assert.match(String(res.body.error), /loopback/);
+  });
+
+  it("redacts host-sensitive fields for remote callers", async () => {
+    const tmp = makeTmpDir("pi-ws-remote-");
+    const server = await startServer({
+      isLocalClient: () => false,
+      lockfilePath: path.join(tmp, ".pi", "pi-ws-server.lock"),
+    });
+    const peerToken = server.tokenStore.mint({ role: "peer" });
+    const clientToken = server.tokenStore.mint({ role: "client" });
+    const base = `ws://127.0.0.1:${server.port}`;
+    const bearer = (minted: { token: string }) => ({ Authorization: `Bearer ${minted.token}` });
+
+    const client = await connectWs(`${base}/ws/client`, bearer(clientToken));
+    await client.next();
+
+    const peer = await connectWs(`${base}/ws/peer`, bearer(peerToken));
+    peer.send({
+      type: "hello",
+      protocolVersion: WS_HUB_PROTOCOL_VERSION,
+      sessionId: "sess-remote-1",
+      project: "pi-config",
+      cwd: "/var/lib/secrets/project-x",
+      machine: "testbox",
+      pid: 6502,
+    });
+    await peer.next();
+
+    const joined = await client.next();
+    assert.equal(joined.event, "session.joined");
+    assert.equal(joined.payload.session.cwd, "project-x");
+    assert.equal("pid" in joined.payload.session, false);
+
+    const sessions = await httpJson(server.port, "GET", "/api/sessions", {
+      headers: bearer(clientToken),
+    });
+    const record = sessions.body.sessions.find(
+      (s: { sessionId: string }) => s.sessionId === "sess-remote-1",
+    );
+    assert.ok(record);
+    assert.equal(record.cwd, "project-x");
+    assert.equal("pid" in record, false);
+
+    const deps = {
+      getPort: () => 19190,
+      getBind: () => "127.0.0.1",
+      getPiClients: () => new Map(),
+      getBrowserCount: () => 0,
+      getAsyncAgents: () => [] as never[],
+      env: {},
+      homeDir: tmp,
+    };
+    const remote = await collectDaemons(deps, tmp, { remoteCaller: true });
+    assert.equal(remote.piWs.running, true);
+    assert.equal(remote.piWs.port, server.port);
+    assert.equal(remote.piWs.pid, null);
+    assert.equal(remote.piWs.sessions, 1);
+
+    const local = await collectDaemons(deps, tmp);
+    assert.equal(local.piWs.pid, process.pid);
+  });
+
+  it("writes a 0o600 lockfile on startup, removed on stop", async () => {
+    const tmp = makeTmpDir("pi-ws-lock-");
+    const lockfilePath = path.join(tmp, "pi-ws-server.lock");
+    const server = await startServer({ lockfilePath });
+
+    const info = JSON.parse(fs.readFileSync(lockfilePath, "utf8"));
+    assert.equal(info.pid, process.pid);
+    assert.equal(info.port, server.port);
+    assert.equal(info.protocolVersion, WS_HUB_PROTOCOL_VERSION);
+    assert.equal(fs.statSync(lockfilePath).mode & 0o777, 0o600);
+
+    await server.stop();
+    assert.equal(fs.existsSync(lockfilePath), false);
+  });
+});

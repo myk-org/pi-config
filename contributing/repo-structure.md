@@ -168,6 +168,8 @@ pi-config/
 │   ├── statuspage/                  # Built-in loopback PR & work Status Page extension (standalone)
 │   │   ├── index.ts                 # Entry point
 │   │   └── statuspage.ts            # Daemon lifecycle, /statuspage command, TUI status link, PiDash info publisher
+│   ├── ws-hub/                      # pi-ws-server lifecycle & peer-client extension (standalone)
+│   │   └── index.ts                 # /pi-ws command + daemon_manage("pi-ws") lifecycle, interactive-session /ws/peer registration, pi_ws_port/pi_ws_bind hot-restart (#1889)
 │   ├── reload-flag/                 # Agent-triggered extension reload (deploy → flag → ctx.reload → done marker)
 │   │   └── index.ts                 # Watches .pi/run/reload.flag; nonce handshake via reload.pending/reload.done
 │   ├── shared/                      # Shared extension utilities
@@ -196,6 +198,8 @@ pi-config/
 │   │   ├── tui-tooltip.ts           # Shared zero-dep floating TUI hover/click-pin tooltip controller (`TuiTooltipController`, `renderTooltipBox`, `wrapHoverPreview`) with Kitty/iTerm2 inline image support & cleanup backed by Pi non-capturing overlays (#1614, #1822)
 │   │   ├── qr-unicode.ts            # Shared zero-dep QR Code Byte-mode encoder (ECC Level L, Versions 1–6, GF(256) 0x11d RS, BCH(15,5), 8-mask) with Unicode half-block ANSI and grayscale PNG renderers (#1614, #1822)
 │   │   ├── lan-host.ts              # Shared daemon bind-address validator (`parseBindAddress`), LAN IPv4 discovery (`resolveLanIpv4`), and reachable-URL builder (`resolveReachableUrl`) used by daemon servers, Discord bot, and footer QR tooltips (#1614)
+│   │   ├── ws-hub-protocol.ts       # Shared pi-ws-server wire protocol types, frame validation, and remote-caller redaction (#1889)
+│   │   ├── ws-hub-client.ts         # Reconnecting WsHub WebSocket client for `/ws/peer` and `/ws/client` (hello handshake, session updates, RPC, events) (#1889)
 │   │   ├── thinking-levels.ts       # Zero-dependency canonical Pi thinking levels (`THINKING_LEVELS`, `ThinkingLevel`, `isThinkingLevel`) shared across settings, frontmatter, subagents, providers, and TUI (#1657)
 │   │   ├── widget-visibility.ts     # Shared collapse/expand widget state (expanded/collapsed, header-always-visible), globalThis reload persistence, shortcut validation/registration, and ui:toggle-all-widgets bridge
 │   │   └── ui/                      # Shared UI components, canonical dark theme CSS (`theme-tokens.css` shared by pidash-ui, pidiff-ui, and statuspage), and browser helpers (cn, createBrowserLogger, useSharedWebSocket)
@@ -286,6 +290,11 @@ pi-config/
 │   │   ├── statuspage.render.mjs    # ESM Node SSR pre-renderer
 │   │   ├── verify_statuspage.py     # Invariant verifier (generic + strict gated repos)
 │   │   └── e2e-checks.schema.json   # Local E2E check record schema
+│   ├── pi-ws-server.ts             # Zero-UI control-plane WebSocket & HTTP hub daemon (bearer-token auth, lockfile ~/.pi/pi-ws-server.lock) (#1889)
+│   ├── ws-hub/                     # Pluggable pi-ws-server domain handlers (#1889)
+│   │   ├── auth.ts                 # Bearer token store (SHA-256 digests, constant-time verify, TTL mint/revoke)
+│   │   ├── hub.ts                  # Domain handler registry, RPC router, and event broadcaster
+│   │   └── sessions-handler.ts     # Live session & peer registry domain handler
 │   ├── serve-ui.ts                  # Shared static UI serving + auto-build for daemon servers
 │   ├── pr-retro-collect.mjs         # Deterministic $0 PR + session + check-config telemetry collector (issue #1343)
 │   ├── diagnostic-report-collect.mjs # Deterministic $0 runtime snapshot & redacted session warn/error log collector (issue #1446)

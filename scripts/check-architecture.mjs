@@ -16,6 +16,9 @@
  *      `extensions/orchestrator/`.
  *   4. `extensions/` must never import `scripts/podman-peer-image.mjs`
  *      (preventing `/reload` stale Node ESM cache crashes).
+ *   5. Runtime files under `extensions/` and `scripts/` must not instantiate
+ *      new WebSocket servers (`new WebSocketServer(...)` / `new <ws>.Server(...)`)
+ *      outside the explicit `SINGLE_WS_HUB_ALLOWLIST`.
  *
  * Usage:
  *   node scripts/check-architecture.mjs [--root <dir>]
@@ -91,6 +94,7 @@ export const HIGHER_EXTENSION_DIRS = new Set([
   "pitasks",
   "providers",
   "statuspage",
+  "ws-hub",
 ]);
 
 /**
@@ -124,6 +128,23 @@ export const SHARED_TO_HIGHER_ALLOWLIST = new Map([
 ]);
 
 const PIDASH_API_FILE_RE = /^scripts\/pidash-api(?:-[^/]+)?\.(?:ts|tsx|mts|cts|js|mjs|cjs)$/;
+const WS_HUB_SERVER_FILE_RE = /^scripts\/(?:pi-ws-server|ws-hub\/[^/]+)\.(?:ts|tsx|mts|cts|js|mjs|cjs)$/;
+const WS_SERVER_MEMBER_NAMES = new Set(["Server", "WebSocketServer"]);
+
+/**
+ * Explicit allowlist of runtime files permitted to instantiate a WebSocket server.
+ * All new real-time features must register a pluggable domain handler under
+ * `scripts/ws-hub/` instead of creating a separate WebSocket server.
+ */
+export const SINGLE_WS_HUB_ALLOWLIST = new Map([
+  ["scripts/pi-ws-server.ts", "Single control-plane WebSocket hub."],
+  [
+    "scripts/daemon-shared.ts",
+    "Legacy PiDash/PiDiff server helper until Wave 2 (#1892/#1893) completes.",
+  ],
+  ["scripts/pidash-server.ts", "Legacy PiDash server until #1893 completes."],
+  ["scripts/pidiff-server.ts", "Legacy PiDiff server until #1892 completes."],
+]);
 
 function toPosix(p) {
   return p.replaceAll("\\", "/");
@@ -255,24 +276,8 @@ function collectRequireBindings(sf, ts) {
   return { requireNames, isCreateRequireCall };
 }
 
-/**
- * Extract all module specifiers from a TS/JS file using `ts.createSourceFile`.
- *
- * @param {string} filePath
- * @param {string} sourceText
- * @param {typeof import("typescript")} [tsModule]
- * @returns {Array<{ specifier: string, line: number, kind: string, isTypeOnly: boolean }>}
- */
-export function extractSpecifiers(filePath, sourceText, tsModule) {
-  const ts = tsModule ?? loadTypeScript(path.dirname(path.resolve(filePath)));
-  const sf = ts.createSourceFile(
-    filePath,
-    sourceText,
-    ts.ScriptTarget.Latest,
-    true,
-    scriptKindForFile(filePath, ts),
-  );
-  const { requireNames, isCreateRequireCall } = collectRequireBindings(sf, ts);
+function extractSpecifiersFromSourceFile(sf, ts, reqBindings) {
+  const { requireNames, isCreateRequireCall } = reqBindings;
   const specs = [];
 
   function push(specifierNode, kind, isTypeOnly) {
@@ -345,6 +350,148 @@ export function extractSpecifiers(filePath, sourceText, tsModule) {
 
   visit(sf);
   return specs;
+}
+
+/**
+ * Extract all module specifiers from a TS/JS file using `ts.createSourceFile`.
+ *
+ * @param {string} filePath
+ * @param {string} sourceText
+ * @param {typeof import("typescript")} [tsModule]
+ * @returns {Array<{ specifier: string, line: number, kind: string, isTypeOnly: boolean }>}
+ */
+export function extractSpecifiers(filePath, sourceText, tsModule) {
+  const ts = tsModule ?? loadTypeScript(path.dirname(path.resolve(filePath)));
+  const sf = ts.createSourceFile(
+    filePath,
+    sourceText,
+    ts.ScriptTarget.Latest,
+    true,
+    scriptKindForFile(filePath, ts),
+  );
+  return extractSpecifiersFromSourceFile(sf, ts, collectRequireBindings(sf, ts));
+}
+
+function checkSingleWsHubBoundary(sf, relFile, ts, reqBindings, violations) {
+  if (SINGLE_WS_HUB_ALLOWLIST.has(relFile)) return;
+  const { requireNames, isCreateRequireCall } = reqBindings;
+  const wsNamespaces = new Set(["WebSocket"]);
+  const wsServerCtors = new Set(["WebSocketServer"]);
+
+  function isWsModuleCall(expr) {
+    let cur = unwrapExpression(expr, ts);
+    while (ts.isAwaitExpression(cur)) cur = unwrapExpression(cur.expression, ts);
+    if (!ts.isCallExpression(cur)) return false;
+    const arg0 = cur.arguments[0];
+    if (!arg0 || !isStaticStringNode(arg0, ts) || arg0.text !== "ws") return false;
+    if (cur.expression.kind === ts.SyntaxKind.ImportKeyword) return true;
+    const callee = unwrapExpression(cur.expression, ts);
+    return (
+      (ts.isIdentifier(callee) && requireNames.has(callee.text)) ||
+      isCreateRequireCall(callee)
+    );
+  }
+
+  function isWsNamespaceExpr(expr) {
+    const cur = unwrapExpression(expr, ts);
+    return (ts.isIdentifier(cur) && wsNamespaces.has(cur.text)) || isWsModuleCall(cur);
+  }
+
+  function wsServerMemberAccess(expr) {
+    const cur = unwrapExpression(expr, ts);
+    if (
+      ts.isPropertyAccessExpression(cur) &&
+      WS_SERVER_MEMBER_NAMES.has(cur.name.text) &&
+      isWsNamespaceExpr(cur.expression)
+    ) {
+      return cur.name.text;
+    }
+    if (
+      ts.isElementAccessExpression(cur) &&
+      cur.argumentExpression &&
+      isStaticStringNode(cur.argumentExpression, ts) &&
+      WS_SERVER_MEMBER_NAMES.has(cur.argumentExpression.text) &&
+      isWsNamespaceExpr(cur.expression)
+    ) {
+      return cur.argumentExpression.text;
+    }
+    return null;
+  }
+
+  function collectWsBindings(node) {
+    if (
+      ts.isImportDeclaration(node) &&
+      isStaticStringNode(node.moduleSpecifier, ts) &&
+      node.moduleSpecifier.text === "ws" &&
+      node.importClause &&
+      !node.importClause.isTypeOnly
+    ) {
+      if (node.importClause.name) wsNamespaces.add(node.importClause.name.text);
+      const nb = node.importClause.namedBindings;
+      if (nb && ts.isNamespaceImport(nb)) {
+        wsNamespaces.add(nb.name.text);
+      } else if (nb && ts.isNamedImports(nb)) {
+        for (const el of nb.elements) {
+          if (el.isTypeOnly) continue;
+          const imported = el.propertyName ? el.propertyName.text : el.name.text;
+          if (WS_SERVER_MEMBER_NAMES.has(imported)) wsServerCtors.add(el.name.text);
+        }
+      }
+    } else if (
+      ts.isImportEqualsDeclaration(node) &&
+      !node.isTypeOnly &&
+      ts.isExternalModuleReference(node.moduleReference) &&
+      node.moduleReference.expression &&
+      isStaticStringNode(node.moduleReference.expression, ts) &&
+      node.moduleReference.expression.text === "ws"
+    ) {
+      wsNamespaces.add(node.name.text);
+    } else if (ts.isVariableDeclaration(node) && node.initializer) {
+      if (ts.isIdentifier(node.name)) {
+        if (isWsModuleCall(node.initializer)) {
+          wsNamespaces.add(node.name.text);
+        } else if (wsServerMemberAccess(node.initializer)) {
+          wsServerCtors.add(node.name.text);
+        }
+      } else if (ts.isObjectBindingPattern(node.name) && isWsNamespaceExpr(node.initializer)) {
+        for (const el of node.name.elements) {
+          if (!ts.isIdentifier(el.name)) continue;
+          const prop = el.propertyName
+            ? ts.isIdentifier(el.propertyName) || isStaticStringNode(el.propertyName, ts)
+              ? el.propertyName.text
+              : null
+            : el.name.text;
+          if (prop && WS_SERVER_MEMBER_NAMES.has(prop)) {
+            wsServerCtors.add(el.name.text);
+          }
+        }
+      }
+    }
+    ts.forEachChild(node, collectWsBindings);
+  }
+
+  collectWsBindings(sf);
+
+  function visit(node) {
+    if (ts.isNewExpression(node)) {
+      const ctor = unwrapExpression(node.expression, ts);
+      const isDirectCtor = ts.isIdentifier(ctor) && wsServerCtors.has(ctor.text);
+      const isMemberCtor = Boolean(wsServerMemberAccess(ctor));
+      if (isDirectCtor || isMemberCtor) {
+        const line = sf.getLineAndCharacterOfPosition(node.getStart(sf)).line + 1;
+        const ctorText = ctor.getText(sf);
+        violations.push({
+          rule: "single-ws-hub",
+          file: relFile,
+          line,
+          reason: `Do not instantiate a new WebSocket server (new ${ctorText}(...)) outside scripts/pi-ws-server.ts; register a pluggable domain handler under scripts/ws-hub/ instead.`,
+        });
+      }
+    }
+    ts.forEachChild(node, visit);
+  }
+
+  visit(sf);
 }
 
 function stripQueryAndHash(specifier) {
@@ -422,25 +569,49 @@ export function checkArchitecture(rootDir) {
   }
 
   const parsedCache = new Map();
-  function getSpecifiers(fileAbs) {
+  function getParsedFile(fileAbs) {
     const cached = parsedCache.get(fileAbs);
     if (cached) return cached;
     const sourceText = fs.readFileSync(fileAbs, "utf8");
-    const specs = extractSpecifiers(fileAbs, sourceText, ts);
-    parsedCache.set(fileAbs, specs);
-    return specs;
+    const sf = ts.createSourceFile(
+      fileAbs,
+      sourceText,
+      ts.ScriptTarget.Latest,
+      true,
+      scriptKindForFile(fileAbs, ts),
+    );
+    const reqBindings = collectRequireBindings(sf, ts);
+    const specs = extractSpecifiersFromSourceFile(sf, ts, reqBindings);
+    const entry = { sf, reqBindings, specs };
+    parsedCache.set(fileAbs, entry);
+    return entry;
+  }
+
+  function getSpecifiers(fileAbs) {
+    return getParsedFile(fileAbs).specs;
   }
 
   const violations = [];
   const pidashApiEntries = [];
+  const wsHubServerEntries = [];
 
   for (const fileAbs of filesAbs) {
     const relFile = toPosix(path.relative(absRoot, fileAbs));
-    const specs = getSpecifiers(fileAbs);
+    const { sf, reqBindings, specs } = getParsedFile(fileAbs);
+
+    // Rule 5: Single WS hub boundary for runtime files under extensions/ and scripts/.
+    if (relFile.startsWith("extensions/") || relFile.startsWith("scripts/")) {
+      checkSingleWsHubBoundary(sf, relFile, ts, reqBindings, violations);
+    }
 
     // Rule 1 entry collection: scripts/pidash-api.ts and scripts/pidash-api-*.ts
     if (PIDASH_API_FILE_RE.test(relFile)) {
       pidashApiEntries.push({ fileAbs, relFile });
+    }
+
+    // Rule 1b entry collection: scripts/pi-ws-server.ts and scripts/ws-hub/*.ts
+    if (WS_HUB_SERVER_FILE_RE.test(relFile)) {
+      wsHubServerEntries.push({ fileAbs, relFile });
     }
 
     // Rule 2: extensions/shared/ must not import from higher-level extension directories.
@@ -549,6 +720,46 @@ export function checkArchitecture(rootDir) {
     }
 
     walkPidashApi(entry.fileAbs, [entry.relFile]);
+  }
+
+  // Rule 1b: scripts/pi-ws-server.ts and scripts/ws-hub/*.ts must never import
+  // @earendil-works/* or typebox at runtime (directly or transitively).
+  const seenWsHubViolations = new Set();
+  for (const entry of wsHubServerEntries) {
+    const visited = new Set();
+
+    function walkWsHub(currentAbs, chain) {
+      if (visited.has(currentAbs)) return;
+      visited.add(currentAbs);
+      const currentRel = toPosix(path.relative(absRoot, currentAbs));
+      const specs = getSpecifiers(currentAbs);
+      for (const imp of specs) {
+        if (imp.isTypeOnly) continue;
+        const cleanSpec = stripQueryAndHash(imp.specifier);
+        if (isForbiddenPidashApiRuntimePackage(cleanSpec)) {
+          const dedupKey = `${currentRel}:${imp.line}:${cleanSpec}`;
+          if (!seenWsHubViolations.has(dedupKey)) {
+            seenWsHubViolations.add(dedupKey);
+            const viaSuffix =
+              chain.length > 1 ? ` (reachable from ${chain.join(" -> ")})` : "";
+            violations.push({
+              rule: "ws-hub-no-pi-runtime",
+              file: currentRel,
+              line: imp.line,
+              reason: `scripts/pi-ws-server.ts and scripts/ws-hub/* must not import "${imp.specifier}" at runtime${viaSuffix}`,
+            });
+          }
+          continue;
+        }
+        const nextAbs = resolveLocalFile(absRoot, currentAbs, cleanSpec);
+        if (nextAbs) {
+          const nextRel = toPosix(path.relative(absRoot, nextAbs));
+          walkWsHub(nextAbs, [...chain, nextRel]);
+        }
+      }
+    }
+
+    walkWsHub(entry.fileAbs, [entry.relFile]);
   }
 
   violations.sort(

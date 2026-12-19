@@ -507,4 +507,42 @@ describe("AST architecture boundary gate (scripts/check-architecture.mjs, #1581)
     );
     assert.ok(specs.some((s) => s.specifier === "typebox" && s.kind === "require"));
   });
+
+  it("forbids unauthorized WebSocket server instantiation outside the single WS hub allowlist", () => {
+    const root = createFixtureRoot({
+      "extensions/foo/bad-wss.ts": [
+        'import { WebSocketServer } from "ws";',
+        "export const wss = new WebSocketServer({ noServer: true });",
+      ].join("\n"),
+      "scripts/bad-alias-ws.mjs": [
+        'import wsMod from "ws";',
+        "export const wss = new wsMod.Server({ noServer: true });",
+      ].join("\n"),
+      "scripts/pi-ws-server.ts": [
+        'import { WebSocketServer } from "ws";',
+        "export const hub = new WebSocketServer({ noServer: true });",
+      ].join("\n"),
+      "scripts/daemon-shared.ts": [
+        'import WebSocket from "ws";',
+        "export const legacy = new WebSocket.Server({ noServer: true });",
+      ].join("\n"),
+      "scripts/pidash-server.ts": [
+        'import WebSocket from "ws";',
+        "export const legacy = new WebSocket.Server({ noServer: true });",
+      ].join("\n"),
+      "scripts/pidiff-server.ts": [
+        'import WebSocket from "ws";',
+        "export const legacy = new WebSocket.Server({ noServer: true });",
+      ].join("\n"),
+    });
+
+    const cli = runCli(["--root", root]);
+    assert.equal(cli.status, 1);
+    assert.match(cli.stderr, /extensions\/foo\/bad-wss\.ts:2:.*single-ws-hub.*scripts\/ws-hub\//);
+    assert.match(cli.stderr, /scripts\/bad-alias-ws\.mjs:2:.*single-ws-hub.*scripts\/ws-hub\//);
+    assert.doesNotMatch(
+      cli.stderr,
+      /^scripts\/(?:pi-ws-server|daemon-shared|pidash-server|pidiff-server)\.ts:/m,
+    );
+  });
 });

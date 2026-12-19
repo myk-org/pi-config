@@ -184,6 +184,7 @@ export interface PidashApiDeps {
   packageRoot?: string;
   sidecarPort?: number;
   statuspagePort?: number;
+  piWsPort?: number;
   env?: NodeJS.ProcessEnv;
   interfaces?: Parameters<typeof resolveReachableUrl>[0]["interfaces"];
   now?: () => number;
@@ -2109,13 +2110,14 @@ export function collectSkills(deps: PidashApiDeps, cwd: string) {
   };
 }
 
-export async function collectDaemons(deps: PidashApiDeps, cwd: string) {
+export async function collectDaemons(deps: PidashApiDeps, cwd: string, opts: { remoteCaller?: boolean } = {}) {
   const probe = deps.probeLocalHttp ?? defaultProbeLocalHttp;
   const env = deps.env ?? process.env;
   const pidashPort = deps.getPort();
   const pidashBind = deps.getBind?.() || String(getSetting(cwd, "pidash_bind") || "127.0.0.1");
   const configuredPidiffBind = String(getSetting(cwd, "pidiff_bind") || "127.0.0.1");
   const configuredStatuspageBind = String(getSetting(cwd, "statuspage_bind") || "127.0.0.1");
+  const configuredPiWsBind = String(getSetting(cwd, "pi_ws_bind") || "127.0.0.1");
   const startupError = deps.getStartupError?.() ?? null;
   const piClients = deps.getPiClients();
 
@@ -2195,13 +2197,58 @@ export async function collectDaemons(deps: PidashApiDeps, cwd: string) {
     }
   }
 
+  const piWsLockPath = env.PI_WS_LOCKFILE?.trim() || path.join(homeDir, ".pi", "pi-ws-server.lock");
+  const piWsLockRaw = readRegularSmallTextFile(piWsLockPath, 4096);
+  let piWsPort: number | null = deps.piWsPort ?? null;
+  let piWsPid: number | null = null;
+  let piWsLockBind: string | null = null;
+  let piWsLockProtocolVersion: number | null = null;
+  if (piWsLockRaw) {
+    try {
+      const parsed = JSON.parse(piWsLockRaw);
+      if (parsed && typeof parsed === "object") {
+        const lockPort = Number((parsed as { port?: unknown }).port);
+        const lockPid = Number((parsed as { pid?: unknown }).pid);
+        const lockBind = (parsed as { bind?: unknown }).bind;
+        const lockProto = Number((parsed as { protocolVersion?: unknown }).protocolVersion);
+        if (piWsPort === null && Number.isInteger(lockPort) && lockPort > 0 && lockPort <= 65535) {
+          piWsPort = lockPort;
+        }
+        if (Number.isInteger(lockPid) && lockPid > 0) {
+          piWsPid = lockPid;
+        }
+        if (typeof lockBind === "string" && lockBind.trim()) {
+          piWsLockBind = lockBind.trim();
+        }
+        if (Number.isInteger(lockProto) && lockProto > 0) {
+          piWsLockProtocolVersion = lockProto;
+        }
+      }
+    } catch {
+      /* ignore corrupt lockfile */
+    }
+  }
+  if (piWsPort === null) {
+    const envPiWsPort = parsePositiveInt(env.PI_WS_PORT ?? null);
+    if (envPiWsPort !== null) {
+      piWsPort = envPiWsPort;
+    } else {
+      const settingPiWsPort = getSetting(cwd, "pi_ws_port");
+      if (typeof settingPiWsPort === "number" && Number.isInteger(settingPiWsPort) && settingPiWsPort > 0 && settingPiWsPort <= 65535) {
+        piWsPort = settingPiWsPort;
+      }
+    }
+  }
+
   const pidiffProbeHost = resolveLocalProbeHost(configuredPidiffBind);
   const statuspageProbeHost = resolveLocalProbeHost(statuspageLockBind ?? configuredStatuspageBind);
+  const piWsProbeHost = resolveLocalProbeHost(piWsLockBind ?? configuredPiWsBind);
 
-  const [pidiffProbe, sidecarProbe, statuspageProbe] = await Promise.all([
+  const [pidiffProbe, sidecarProbe, statuspageProbe, piWsProbe] = await Promise.all([
     pidiffPort !== null ? probe(pidiffPort, "/api/health", HEALTH_PROBE_TIMEOUT_MS, pidiffProbeHost) : Promise.resolve(null),
     probe(sidecarPort, "/health", HEALTH_PROBE_TIMEOUT_MS, "127.0.0.1"),
     statuspagePort !== null ? probe(statuspagePort, "/api/health", HEALTH_PROBE_TIMEOUT_MS, statuspageProbeHost) : Promise.resolve(null),
+    piWsPort !== null ? probe(piWsPort, "/api/health", HEALTH_PROBE_TIMEOUT_MS, piWsProbeHost) : Promise.resolve(null),
   ]);
 
   const pidiffRunning = Boolean(pidiffProbe?.ok && pidiffProbe.body && typeof pidiffProbe.body === "object");
@@ -2269,6 +2316,30 @@ export async function collectDaemons(deps: PidashApiDeps, cwd: string) {
       ? (pidiffProbe.body.bind as string)
       : configuredPidiffBind;
 
+  const piWsBody =
+    piWsProbe?.ok && piWsProbe.body && typeof piWsProbe.body === "object"
+      ? piWsProbe.body
+      : null;
+  const piWsRunning = Boolean(
+    piWsBody && piWsBody.service === "pi-ws-server" && piWsBody.status === "ok",
+  );
+  const resolvedPiWsPort =
+    piWsRunning && Number.isInteger(piWsBody.port)
+      ? (piWsBody.port as number)
+      : piWsRunning
+        ? piWsPort
+        : null;
+  const resolvedPiWsPid =
+    piWsRunning && Number.isInteger(piWsBody.pid)
+      ? (piWsBody.pid as number)
+      : piWsRunning
+        ? piWsPid
+        : null;
+  const resolvedPiWsBind =
+    piWsRunning && typeof piWsBody?.bind === "string" && piWsBody.bind
+      ? (piWsBody.bind as string)
+      : piWsLockBind ?? configuredPiWsBind;
+
   return {
     cwd,
     lanHost,
@@ -2299,6 +2370,25 @@ export async function collectDaemons(deps: PidashApiDeps, cwd: string) {
       hub: statuspageRunning ? Boolean(statuspageBody?.hub) : false,
       repos: statuspageRunning && typeof statuspageBody?.repos === "number" ? (statuspageBody.repos as number) : 0,
       autoRefresh: resolvedSpAutoRefresh,
+    },
+    piWs: {
+      running: piWsRunning,
+      healthy: piWsRunning,
+      status: piWsRunning ? "ok" : "stopped",
+      port: resolvedPiWsPort,
+      bind: resolvedPiWsBind,
+      pid: opts.remoteCaller ? null : resolvedPiWsPid,
+      sessions: piWsRunning && typeof piWsBody?.sessions === "number" ? (piWsBody.sessions as number) : 0,
+      peers: piWsRunning && typeof piWsBody?.peers === "number" ? (piWsBody.peers as number) : 0,
+      clients: piWsRunning && typeof piWsBody?.clients === "number" ? (piWsBody.clients as number) : 0,
+      protocolVersion:
+        piWsRunning && typeof piWsBody?.protocolVersion === "number"
+          ? (piWsBody.protocolVersion as number)
+          : piWsLockProtocolVersion,
+      url:
+        resolvedPiWsPort !== null
+          ? resolveReachableUrl({ bind: resolvedPiWsBind, port: resolvedPiWsPort, interfaces: deps.interfaces }).url
+          : null,
     },
     piSidecar: {
       running: sidecarRunning,
@@ -3563,7 +3653,7 @@ export function createPidashApiRouter(deps: PidashApiDeps) {
           return;
         }
         case "/api/daemons": {
-          sendJson(res, 200, await collectDaemons(deps, cwd));
+          sendJson(res, 200, await collectDaemons(deps, cwd, { remoteCaller }));
           return;
         }
         case "/api/security": {
@@ -3585,7 +3675,7 @@ export function createPidashApiRouter(deps: PidashApiDeps) {
 
           const [worktrees, daemons, version] = await Promise.all([
             collectWorktrees(deps, cwd),
-            collectDaemons(deps, cwd),
+            collectDaemons(deps, cwd, { remoteCaller }),
             collectVersion(),
           ]);
 

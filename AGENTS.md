@@ -36,15 +36,20 @@
    also expose or update that state on PiDash's read-only `/api/*` JSON surface (`scripts/pidash-api.ts`, honoring `pidash_bind` and
    remote-caller redaction) in the same PR so external scripts and dashboards share one authoritative source of truth (never importing
    `@earendil-works/*` or `typebox` at runtime, never leaking secrets or private tool outputs).
-5. **Installer & Podman Container Tool Parity (MANDATORY):** whenever a PR adds, changes, or removes any external CLI tool or
+5. **`pi-ws-server` Control-Plane Parity (MANDATORY):** whenever a PR adds or changes live runtime state or cross-session/peer
+   features where hub routing or storage makes sense (sessions, peers, async agents, tasks, crons, diffs, confirmations, COMS, etc.),
+   it MUST integrate via `pi-ws-server` (`scripts/ws-hub/` pluggable domain handler + `extensions/shared/ws-hub-protocol.ts`, honoring
+   `pi_ws_bind`, bearer token auth, and remote-caller redaction) in the same PR — never spin up a new ad-hoc WebSocket/UDS server
+   (mechanically enforced by `npm run check:arch`) or direct cross-session local-disk IPC.
+6. **Installer & Podman Container Tool Parity (MANDATORY):** whenever a PR adds, changes, or removes any external CLI tool or
    binary used by `pi-config`, it MUST update BOTH `scripts/install.py` (optional selectable step in interactive mode, included in
    `--all` — or removed cleanly when dropped) AND `Containerfile.peer` (built once into the cached Podman peer image via
    `install.py --all`, with matching `PATH`/`ENV` and host auth/config mirroring in `scripts/podman-peer-image.mjs` and
    `scripts/podman-peer-entrypoint.sh` when applicable — or removed cleanly when dropped) in the same PR.
-6. **Dogfood on `stage` before opening a PR:** once code and local tests pass on your issue branch, merge into local `stage` in the
+7. **Dogfood on `stage` before opening a PR:** once code and local tests pass on your issue branch, merge into local `stage` in the
    main checkout, deploy (`development/deploy-all.sh`), and dogfood live — fixing any real bugs found (broken behavior only, not
    changing intended logic) — before opening the PR (never push `stage`).
-7. Commit as `type(scope): description`.
+8. Commit as `type(scope): description`.
 
 ## Logging Requirements
 
@@ -63,7 +68,7 @@ flow, `warn` recoverable issues, `error` failures) — use `createLogger`, never
 - **Prompts, slash commands, templates, & autocomplete:** `docs/custom-slash-commands.md`, `docs/extension-commands.md`
 - **Async internals, oneshot guards, providers restore/thinking-level, & timer lifecycle:** `docs/async-internals.md`
 - **Self-reload handshake (`reload.flag` / `reload.pending` / `reload.done`):** `docs/configuration.md#reload-handshake`
-- **Daemons (`pidash` / `pidiff`), WebSockets, & lockfiles:** `docs/daemon-and-websockets.md`
+- **Daemons (`pi-ws-server` / `pidash` / `pidiff`), WebSockets, & lockfiles:** `docs/daemon-and-websockets.md`
 - **Inter-agent messaging (`coms` steer, priority, broadcast, origin, queue recovery):** `docs/inter-agent-communication.md`
 - **Trail code-map gate (`trail_*`):** `docs/commands-and-tools.md`
 - **Memory architecture & enforcement honesty map (`checkRemoteExecBlock`, `*(enforced)*`):** `docs/memory-architecture.md`, `contributing/enforcement-honesty-map.md`

@@ -1,0 +1,351 @@
+/**
+ * Shared wire protocol types, validation, and redaction helpers for `pi-ws-server`.
+ *
+ * Pure protocol module — zero imports from higher extension layers.
+ */
+
+import * as path from "node:path";
+
+export const WS_HUB_PROTOCOL_VERSION = 1;
+export const DEFAULT_PI_WS_PORT = 19192;
+export const MAX_WS_HUB_FRAME_BYTES = 2 * 1024 * 1024;
+
+export type WsHubDomain = "session" | "task" | "coms" | "diff" | "confirm";
+export type WsHubBackend = "native" | "podman";
+export type WsHubRole = "peer" | "client";
+export type WsHubSessionStatus = "idle" | "working" | "waiting_for_input";
+
+export const WS_HUB_DOMAINS: readonly WsHubDomain[] = ["session", "task", "coms", "diff", "confirm"] as const;
+const WS_HUB_DOMAIN_SET = new Set<string>(WS_HUB_DOMAINS);
+const WS_HUB_STATUS_SET = new Set<string>(["idle", "working", "waiting_for_input"]);
+
+export interface WsHubSessionRecord {
+  sessionId: string;
+  project: string;
+  cwd: string;
+  cname?: string;
+  purpose?: string;
+  machine: string;
+  backend: WsHubBackend;
+  supervised: boolean;
+  pid?: number;
+  branch?: string;
+  model?: string;
+  status: WsHubSessionStatus;
+  capabilities: WsHubDomain[];
+  connectedAt: string;
+  lastSeenAt: string;
+}
+
+export type WsHubSessionPatch = Partial<
+  Pick<WsHubSessionRecord, "cwd" | "cname" | "purpose" | "branch" | "model" | "status" | "capabilities">
+>;
+
+export interface WsHubHelloMessage {
+  type: "hello";
+  protocolVersion: number;
+  sessionId: string;
+  project: string;
+  cwd: string;
+  cname?: string;
+  purpose?: string;
+  machine?: string;
+  backend?: WsHubBackend;
+  supervised?: boolean;
+  pid?: number;
+  branch?: string;
+  model?: string;
+  capabilities?: WsHubDomain[];
+}
+
+export interface WsHubWelcomeMessage {
+  type: "welcome";
+  protocolVersion: number;
+  serverId: string;
+  role: WsHubRole;
+  sessionId?: string;
+  capabilities: WsHubDomain[];
+}
+
+export interface WsHubSessionUpdateMessage {
+  type: "session.update";
+  sessionId: string;
+  patch: WsHubSessionPatch;
+}
+
+export interface WsHubRpcRequestMessage {
+  type: "rpc.request";
+  msgId: string;
+  domain: WsHubDomain;
+  method: string;
+  targetSessionId?: string;
+  params?: Record<string, unknown>;
+  timeoutMs?: number;
+}
+
+export interface WsHubRpcResponseMessage {
+  type: "rpc.response";
+  msgId: string;
+  ok: boolean;
+  result?: unknown;
+  error?: { code: string; message: string };
+}
+
+export interface WsHubEventMessage {
+  type: "event";
+  domain: WsHubDomain;
+  event: string;
+  sessionId?: string;
+  payload?: unknown;
+  ts: string;
+}
+
+export interface WsHubPingPongMessage {
+  type: "ping" | "pong";
+  ts: number;
+}
+
+export type WsHubMessage =
+  | WsHubHelloMessage
+  | WsHubWelcomeMessage
+  | WsHubSessionUpdateMessage
+  | WsHubRpcRequestMessage
+  | WsHubRpcResponseMessage
+  | WsHubEventMessage
+  | WsHubPingPongMessage;
+
+function isPlainObject(v: unknown): v is Record<string, unknown> {
+  return Boolean(v) && typeof v === "object" && !Array.isArray(v);
+}
+
+function isNonEmptyString(v: unknown, maxLen = 256): v is string {
+  return typeof v === "string" && v.length > 0 && v.length <= maxLen;
+}
+
+export function isValidWsHubDomain(v: unknown): v is WsHubDomain {
+  return typeof v === "string" && WS_HUB_DOMAIN_SET.has(v);
+}
+
+/** Valid session ID: 1–128 chars, no control characters or whitespace. */
+export function isValidSessionId(v: unknown): v is string {
+  if (typeof v !== "string" || v.length < 1 || v.length > 128) return false;
+  return !/[\x00-\x1f\x7f\s]/.test(v);
+}
+
+function parseCapabilities(v: unknown): WsHubDomain[] | null {
+  if (!Array.isArray(v)) return null;
+  const out: WsHubDomain[] = [];
+  for (const item of v) {
+    if (!isValidWsHubDomain(item)) return null;
+    if (!out.includes(item)) out.push(item);
+  }
+  return out;
+}
+
+export function parseWsHubMessage(raw: string): WsHubMessage | null {
+  if (typeof raw !== "string") return null;
+  if (Buffer.byteLength(raw, "utf8") > MAX_WS_HUB_FRAME_BYTES) return null;
+
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return null;
+  }
+  if (!isPlainObject(parsed) || typeof parsed.type !== "string") return null;
+
+  switch (parsed.type) {
+    case "hello": {
+      if (
+        typeof parsed.protocolVersion !== "number" ||
+        !Number.isInteger(parsed.protocolVersion) ||
+        parsed.protocolVersion < 1 ||
+        !isValidSessionId(parsed.sessionId) ||
+        !isNonEmptyString(parsed.project, 256) ||
+        typeof parsed.cwd !== "string"
+      ) {
+        return null;
+      }
+      if (parsed.backend !== undefined && parsed.backend !== "native" && parsed.backend !== "podman") {
+        return null;
+      }
+      if (parsed.capabilities !== undefined && parseCapabilities(parsed.capabilities) === null) {
+        return null;
+      }
+      if (parsed.pid !== undefined && (typeof parsed.pid !== "number" || !Number.isInteger(parsed.pid) || parsed.pid <= 0)) {
+        return null;
+      }
+      const msg: WsHubHelloMessage = {
+        type: "hello",
+        protocolVersion: parsed.protocolVersion,
+        sessionId: parsed.sessionId,
+        project: parsed.project,
+        cwd: parsed.cwd,
+      };
+      if (typeof parsed.cname === "string") msg.cname = parsed.cname;
+      if (typeof parsed.purpose === "string") msg.purpose = parsed.purpose;
+      if (typeof parsed.machine === "string") msg.machine = parsed.machine;
+      if (parsed.backend) msg.backend = parsed.backend;
+      if (typeof parsed.supervised === "boolean") msg.supervised = parsed.supervised;
+      if (typeof parsed.pid === "number") msg.pid = parsed.pid;
+      if (typeof parsed.branch === "string") msg.branch = parsed.branch;
+      if (typeof parsed.model === "string") msg.model = parsed.model;
+      if (parsed.capabilities !== undefined) msg.capabilities = parseCapabilities(parsed.capabilities)!;
+      return msg;
+    }
+
+    case "welcome": {
+      const caps = parseCapabilities(parsed.capabilities);
+      if (
+        typeof parsed.protocolVersion !== "number" ||
+        !Number.isInteger(parsed.protocolVersion) ||
+        parsed.protocolVersion < 1 ||
+        !isNonEmptyString(parsed.serverId, 128) ||
+        (parsed.role !== "peer" && parsed.role !== "client") ||
+        caps === null
+      ) {
+        return null;
+      }
+      if (parsed.sessionId !== undefined && !isValidSessionId(parsed.sessionId)) return null;
+      const msg: WsHubWelcomeMessage = {
+        type: "welcome",
+        protocolVersion: parsed.protocolVersion,
+        serverId: parsed.serverId,
+        role: parsed.role,
+        capabilities: caps,
+      };
+      if (typeof parsed.sessionId === "string") msg.sessionId = parsed.sessionId;
+      return msg;
+    }
+
+    case "session.update": {
+      if (!isValidSessionId(parsed.sessionId) || !isPlainObject(parsed.patch)) return null;
+      const rawPatch = parsed.patch;
+      const patch: WsHubSessionPatch = {};
+      if (rawPatch.cwd !== undefined) {
+        if (typeof rawPatch.cwd !== "string") return null;
+        patch.cwd = rawPatch.cwd;
+      }
+      if (rawPatch.cname !== undefined) {
+        if (typeof rawPatch.cname !== "string") return null;
+        patch.cname = rawPatch.cname;
+      }
+      if (rawPatch.purpose !== undefined) {
+        if (typeof rawPatch.purpose !== "string") return null;
+        patch.purpose = rawPatch.purpose;
+      }
+      if (rawPatch.branch !== undefined) {
+        if (typeof rawPatch.branch !== "string") return null;
+        patch.branch = rawPatch.branch;
+      }
+      if (rawPatch.model !== undefined) {
+        if (typeof rawPatch.model !== "string") return null;
+        patch.model = rawPatch.model;
+      }
+      if (rawPatch.status !== undefined) {
+        if (typeof rawPatch.status !== "string" || !WS_HUB_STATUS_SET.has(rawPatch.status)) return null;
+        patch.status = rawPatch.status as WsHubSessionStatus;
+      }
+      if (rawPatch.capabilities !== undefined) {
+        const caps = parseCapabilities(rawPatch.capabilities);
+        if (caps === null) return null;
+        patch.capabilities = caps;
+      }
+      return { type: "session.update", sessionId: parsed.sessionId, patch };
+    }
+
+    case "rpc.request": {
+      if (
+        !isNonEmptyString(parsed.msgId, 128) ||
+        !isValidWsHubDomain(parsed.domain) ||
+        !isNonEmptyString(parsed.method, 128)
+      ) {
+        return null;
+      }
+      if (parsed.targetSessionId !== undefined && !isValidSessionId(parsed.targetSessionId)) return null;
+      if (parsed.params !== undefined && !isPlainObject(parsed.params)) return null;
+      if (
+        parsed.timeoutMs !== undefined &&
+        (typeof parsed.timeoutMs !== "number" || !Number.isFinite(parsed.timeoutMs) || parsed.timeoutMs <= 0)
+      ) {
+        return null;
+      }
+      const msg: WsHubRpcRequestMessage = {
+        type: "rpc.request",
+        msgId: parsed.msgId,
+        domain: parsed.domain,
+        method: parsed.method,
+      };
+      if (typeof parsed.targetSessionId === "string") msg.targetSessionId = parsed.targetSessionId;
+      if (parsed.params !== undefined) msg.params = parsed.params;
+      if (typeof parsed.timeoutMs === "number") msg.timeoutMs = parsed.timeoutMs;
+      return msg;
+    }
+
+    case "rpc.response": {
+      if (!isNonEmptyString(parsed.msgId, 128) || typeof parsed.ok !== "boolean") return null;
+      let errObj: { code: string; message: string } | undefined;
+      if (parsed.error !== undefined) {
+        if (
+          !isPlainObject(parsed.error) ||
+          !isNonEmptyString(parsed.error.code, 128) ||
+          typeof parsed.error.message !== "string"
+        ) {
+          return null;
+        }
+        errObj = { code: parsed.error.code, message: parsed.error.message };
+      }
+      const msg: WsHubRpcResponseMessage = {
+        type: "rpc.response",
+        msgId: parsed.msgId,
+        ok: parsed.ok,
+      };
+      if ("result" in parsed && parsed.result !== undefined) msg.result = parsed.result;
+      if (errObj) msg.error = errObj;
+      return msg;
+    }
+
+    case "event": {
+      if (
+        !isValidWsHubDomain(parsed.domain) ||
+        !isNonEmptyString(parsed.event, 128) ||
+        !isNonEmptyString(parsed.ts, 64)
+      ) {
+        return null;
+      }
+      if (parsed.sessionId !== undefined && !isValidSessionId(parsed.sessionId)) return null;
+      const msg: WsHubEventMessage = {
+        type: "event",
+        domain: parsed.domain,
+        event: parsed.event,
+        ts: parsed.ts,
+      };
+      if (typeof parsed.sessionId === "string") msg.sessionId = parsed.sessionId;
+      if ("payload" in parsed && parsed.payload !== undefined) msg.payload = parsed.payload;
+      return msg;
+    }
+
+    case "ping":
+    case "pong": {
+      if (typeof parsed.ts !== "number" || !Number.isFinite(parsed.ts)) return null;
+      return { type: parsed.type, ts: parsed.ts };
+    }
+
+    default:
+      return null;
+  }
+}
+
+/**
+ * Redact host-sensitive fields from a session record before returning it to remote callers:
+ * reduces absolute host `cwd` to its final directory basename and omits host `pid`.
+ */
+export function redactSessionForRemote(s: WsHubSessionRecord): WsHubSessionRecord {
+  const { pid: _pid, ...rest } = s;
+  const trimmed = s.cwd.replace(/[\\/]+$/, "");
+  const safeCwd = trimmed ? path.posix.basename(trimmed.replaceAll("\\", "/")) || "." : "";
+  return {
+    ...rest,
+    cwd: safeCwd,
+  };
+}

@@ -954,7 +954,7 @@ export function validateSetting(
         }
         return { ok: true, value: parsed };
       }
-      if (key === "pidash_bind" || key === "pidiff_bind" || key === "statuspage_bind") {
+      if (key === "pidash_bind" || key === "pidiff_bind" || key === "statuspage_bind" || key === "pi_ws_bind") {
         const parsed = parseBindAddress(trimmed);
         if (!parsed) {
           return {
