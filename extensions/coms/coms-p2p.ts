@@ -8,7 +8,7 @@
  * ~/.pi/coms/projects/<project>/agents/<name>.json.
  *
  * Phase A (foundation): identity resolution, registry I/O, transport bind/send,
- * connection handlers. Phase B: tools (coms_list/send/get), agent_end
+ * connection handlers. Phase B: tools (coms_send/get), agent_end
  * response capture. Phase C: live pool widget, ping + keepalive cycles, /coms
  * slash command, clean shutdown lifecycle.
  *
@@ -21,7 +21,7 @@ import { Type } from "typebox";
 import { assertMinPiVersionOnLoad } from "../shared/pi-version.js";
 import { applyExtensionDefaults } from "./themeMap.js";
 import {
-	buildBundledContent, buildComsPeersPayload, ulid, hexFg, isValidHex, fallbackColor, comsParseYamlFrontmatter as parseFrontmatter, nowIso, abbreviateModel, findSystemPromptPath, readFrontmatterFromArgv, readTaskSummary, buildInboundContent, renderQueuePart, formatQueueStr, formatComsResponseText, formatComsResponseType, formatComsResponseBody, formatComsInboundType, sanitizeComsName, createComsInboundTasks, resolvePeerTaskStorePath, shouldEvictOnLeaving, shouldAnnouncePeerLeft, isSessionStillRegistered, FALLBACK_PALETTE, type TasksSummary, insertInboundByPriority, shouldAcceptSteer, summarizeBroadcast, formatBusyStr, selectSenderBundle, deadPeerCardIds, isPeerTaskCreator, isPeerCardActive, countUnfinishedComsOriginTasks, type BroadcastTargetResult, resolvePromptOrigin, receivedPromptOrigin, type PromptOrigin, loadPitasks, summarizeTaskList, getComsOriginTask, getComsOriginTasks,
+	buildBundledContent, buildComsPeersPayload, ulid, hexFg, isValidHex, fallbackColor, comsParseYamlFrontmatter as parseFrontmatter, nowIso, abbreviateModel, findSystemPromptPath, readFrontmatterFromArgv, readTaskSummary, buildInboundContent, renderQueuePart, formatComsResponseText, formatComsResponseType, formatComsResponseBody, formatComsInboundType, sanitizeComsName, createComsInboundTasks, resolvePeerTaskStorePath, shouldEvictOnLeaving, shouldAnnouncePeerLeft, isSessionStillRegistered, FALLBACK_PALETTE, type TasksSummary, insertInboundByPriority, shouldAcceptSteer, summarizeBroadcast, selectSenderBundle, deadPeerCardIds, isPeerTaskCreator, isPeerCardActive, countUnfinishedComsOriginTasks, type BroadcastTargetResult, resolvePromptOrigin, receivedPromptOrigin, type PromptOrigin, loadPitasks, summarizeTaskList, getComsOriginTask, getComsOriginTasks,
 	COMS_INBOUND_CUSTOM_TYPE, COMS_RESPONSE_CUSTOM_TYPE, COMS_PEER_JOINED_CUSTOM_TYPE, COMS_PEER_LEFT_CUSTOM_TYPE, COMS_PEER_STALLED_CUSTOM_TYPE,
 	type ComsInboundDetails, type ComsResponseDetails, type ComsPeerEventDetails, type ComsPeerCard,
 } from "./coms-shared.js";
@@ -62,8 +62,6 @@ import {
 	WS_HUB_ENDPOINT_PREFIX,
 	extractWsHubSessionId,
 	fitRegistryEntry,
-	isRegistryEntryAlive,
-	isValidProjectNamespace,
 	isWsHubEndpoint,
 	parseRegistryWorkload,
 	probeAlive,
@@ -227,6 +225,8 @@ export interface ComsPeerRuntime {
 	markPendingSpawnedPeer(project: string, name: string, options?: { instanceId?: string }): symbol;
 	clearPendingSpawnedPeer(project: string, name: string, token?: symbol): void;
 	markPeerKilled(target: { name?: string; project?: string; sessionId?: string }): void;
+	/** Evict confirmed-dead UDS peer cards and trigger departure wakes (#1682). */
+	pruneDeadPeerCards(): void;
 	/** Active `pi-ws-server` client when COMS transport is running over WS hub, else `null`. */
 	getWsHubClient(): WsHubClient | null;
 	readonly gatedToolNames: ReadonlySet<string>;
@@ -1276,6 +1276,7 @@ export function createComsPeerRuntime(
 			markPendingSpawnedPeer: () => Symbol("noop-spawn"),
 			clearPendingSpawnedPeer: () => {},
 			markPeerKilled: () => {},
+			pruneDeadPeerCards: () => {},
 			getWsHubClient: () => null,
 			gatedToolNames,
 		};
@@ -4266,7 +4267,7 @@ export function createComsPeerRuntime(
 				? [...peerCards.values()]
 					.map(card => `● ${card.name} (${card.model})${card.purpose ? ` — ${card.purpose}` : ""}`)
 					.join("\n")
-				: "(none in this project yet — use coms_list(project=\"*\") or coms_peers(project=\"*\") for other projects)";
+				: "(none in this project yet — use coms_peers(project=\"*\") for other projects)";
 			const headless = isHeadlessOrSupervisedPeer(currentCtx ?? ctx);
 			const headlessLine = headless ? `\n- ${HEADLESS_PEER_ASK_USER_GUIDANCE}` : "";
 			const welcomeMsg = `📡 Connected to coms · You are "${identity.name}" on project "${identity.project}"
@@ -5249,185 +5250,19 @@ Do not respond to this message.`;
 
 	// ━━ Tools ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 
-	registerPeerTool({
-		name: "coms_list",
-		label: "Coms List",
-		annotations: READ_ONLY_LOCAL_ANNOTATIONS,
-		description:
-			"List peer agents discoverable via coms. Returns names, models, and live context-window usage. " +
-			"Use project=\"*\" to scan all projects. include_explicit=true reveals agents marked --explicit.",
-		parameters: Type.Object({
-			project: Type.Optional(Type.String({ description: "Project name, or \"*\" for all projects. Defaults to caller's project." })),
-			include_explicit: Type.Optional(Type.Boolean({ description: "Include agents launched with --explicit. Default false." })),
-		}),
-		async execute(_callId, params) {
-			const defaultProject = identity?.project ?? "default";
-			// Preserve non-empty project names verbatim so padded namespaces match coms_start (#1748).
-			const rawProject = typeof params?.project === "string" ? params.project : "";
-			const projectFilter = rawProject.length > 0 ? rawProject : defaultProject;
-			const scanAll = projectFilter === "*";
-			const includeExplicit = params?.include_explicit === true;
-
-			// Drop cards whose socket is gone BEFORE listing (legacy UDS mode only — pi-ws-server pushes peer.left).
-			if (!wsHubActive) {
-				for (const deadId of deadPeerCardIds(peerCards as Map<string, { endpoint?: string | null }>, (p) => fs.existsSync(p))) {
-					const card: any = peerCards.get(deadId);
-					if (isPeerConfirmedExited(deadId)) {
-						peerCards.delete(deadId);
-						announcePeerLeft(deadId, card?.name);
-						log.debug("coms_list dropped dead peer", { peer: card?.name ?? deadId, endpoint: card?.endpoint });
-					} else {
-						log.debug("coms_list_socket_missing_peer_still_alive", { peer: card?.name ?? deadId, sid: deadId, endpoint: card?.endpoint });
-					}
-				}
-			}
-
-			let targetProjects: string[];
-			if (scanAll) {
-				targetProjects = registry.listProjects().sort();
-			} else if (isValidProjectNamespace(projectFilter)) {
-				targetProjects = [projectFilter];
+	function pruneDeadPeerCards(): void {
+		if (wsHubActive) return;
+		for (const deadId of deadPeerCardIds(peerCards as Map<string, { endpoint?: string | null }>, (p) => fs.existsSync(p))) {
+			const card: any = peerCards.get(deadId);
+			if (isPeerConfirmedExited(deadId)) {
+				peerCards.delete(deadId);
+				announcePeerLeft(deadId, card?.name);
+				log.debug("coms_peers dropped dead peer", { peer: card?.name ?? deadId, endpoint: card?.endpoint });
 			} else {
-				log.warn("coms_list_invalid_project", { project: projectFilter });
-				targetProjects = [];
+				log.debug("coms_peers_socket_missing_peer_still_alive", { peer: card?.name ?? deadId, sid: deadId, endpoint: card?.endpoint });
 			}
-
-			const seenSessions = new Set<string>();
-			const agents: Array<{
-				name: string;
-				session_id: string;
-				purpose: string;
-				model: string;
-				cwd: string;
-				project: string;
-				alive: boolean;
-				context_used_pct: number | null;
-				queue_depth: number;
-				busy: boolean;
-				workload: PeerWorkloadCounts | null;
-				container: string | null;
-				color: string;
-			}> = [];
-
-			const pushAgentEntry = (proj: string, entry: RegistryEntry) => {
-				if (typeof entry.name !== "string" || !entry.name) return;
-				if (identity && entry.coms_session_id === identity.coms_session_id) return;
-				if (seenSessions.has(entry.coms_session_id)) return;
-				if (!includeExplicit && entry.explicit === true) return;
-				if (!wsHubActive && !isRegistryEntryAlive(entry)) return;
-				seenSessions.add(entry.coms_session_id);
-				const card = proj === identity?.project ? peerCards.get(entry.coms_session_id) : undefined;
-				const workload = card !== undefined ? (card.workload ?? null) : parseRegistryWorkload(entry.workload);
-				const rawBusy = card?.busy ?? entry.busy ?? false;
-				const entryContainer = typeof entry.container === "string" && entry.container.trim() ? entry.container.trim() : null;
-				const rawCtx = card?.context_used_pct ?? entry.context_used_pct;
-				const contextUsedPct = typeof rawCtx === "number" && Number.isFinite(rawCtx) ? Math.round(rawCtx) : null;
-				const rawQueue = card?.queue_depth ?? entry.queue_depth;
-				const queueDepth = typeof rawQueue === "number" && Number.isFinite(rawQueue) && rawQueue >= 0 ? Math.trunc(rawQueue) : 0;
-				agents.push({
-					name: entry.name,
-					session_id: entry.coms_session_id,
-					purpose: typeof entry.purpose === "string" ? entry.purpose : (card?.purpose ?? ""),
-					model: typeof entry.model === "string" && entry.model ? entry.model : (card?.model ?? ""),
-					cwd: typeof entry.cwd === "string" ? entry.cwd : "",
-					project: proj,
-					alive: true,
-					context_used_pct: contextUsedPct,
-					queue_depth: queueDepth,
-					busy: isPeerBusy({ busy: rawBusy, workload }),
-					workload,
-					container: card !== undefined ? (card.container ?? null) : entryContainer,
-					color: typeof entry.color === "string" && entry.color ? entry.color : (card?.color ?? ""),
-				});
-			};
-
-			if (wsHubActive && wsHubClient?.isConnected()) {
-				const hubPeers = await listWsHubPeers(scanAll ? undefined : projectFilter);
-				for (const entry of hubPeers) {
-					pushAgentEntry(entry.project, entry);
-				}
-			} else {
-				// Read live registry entries across the requested project scope (no network ping needed),
-				// keeping registry identity authoritative and merging live same-project peerCards status (#1748).
-				for (const proj of targetProjects) {
-					for (const entry of registry.readEntries(proj)) {
-						pushAgentEntry(proj, entry);
-					}
-				}
-			}
-
-			agents.sort((a, b) => (a.project === b.project ? a.name.localeCompare(b.name) : a.project.localeCompare(b.project)));
-			log.debug("coms_list", { project: projectFilter, include_explicit: includeExplicit, count: agents.length });
-
-			const showProject = scanAll || projectFilter !== defaultProject;
-			const busyCount = agents.filter((a) => isPeerBusy(a)).length;
-			const busyHeader = busyCount > 0 ? ` (${busyCount} busy)` : "";
-			const safeFilter = sanitizePeerText(projectFilter, 120);
-			const lines = agents.length === 0
-				? (scanAll
-					? "No peer agents found."
-					: `No peer agents found in project "${safeFilter}". Pass project="*" to scan all projects.`)
-				: agents.map((a) => {
-					const safeName = sanitizePeerText(a.name, 80);
-					const safeProj = sanitizePeerText(a.project, 120);
-					const safeModel = sanitizePeerText(a.model, 80);
-					const safePurpose = sanitizePeerText(a.purpose, 120);
-					const safeSessionId = sanitizePeerText(a.session_id, 64);
-					const projStr = showProject ? ` [${safeProj}]` : "";
-					const ctxStr = a.context_used_pct != null ? ` ${a.context_used_pct}%` : " ?%";
-					const live = a.alive ? "●" : "✗";
-					const queueStr = formatQueueStr(a.queue_depth);
-					const busyStr = formatBusyStr(a.busy);
-					const agentsCount = typeof a.workload?.agents === "number" && a.workload.agents > 0 ? a.workload.agents : 0;
-					const agentsStr = agentsCount > 0 ? ` ⏳${agentsCount}` : "";
-					return `${live} ${safeName}${projStr} (${safeModel})${ctxStr}${queueStr}${busyStr}${agentsStr} [id:${safeSessionId}]${safePurpose ? ` — ${safePurpose}` : ""}`;
-				}).join("\n");
-
-			return {
-				content: [{ type: "text" as const, text: `${agents.length} peer(s)${busyHeader}:\n${lines}` }],
-				details: { agents, project: projectFilter },
-			};
-		},
-		renderCall(args, theme) {
-			const proj = typeof (args as any)?.project === "string" ? sanitizePeerText((args as any).project, 120) : "";
-			const filter = proj ? ` ${proj}` : "";
-			return new Text(
-				theme.fg("toolTitle", theme.bold("coms_list")) + theme.fg("dim", filter),
-				0, 0,
-			);
-		},
-		renderResult(result, options, theme) {
-			const details = result.details as any;
-			const agents: any[] = details?.agents ?? [];
-			const showProject = details?.project === "*" || agents.some((a) => a.project && a.project !== (identity?.project ?? "default"));
-			const busyCount = agents.filter((a) => isPeerBusy(a)).length;
-			const header = theme.fg("accent", `📡 ${agents.length} peer(s)${busyCount > 0 ? ` (${busyCount} busy)` : ""}`);
-			const rows = agents.map((a) => {
-				const dot = a.alive ? theme.fg("success", "●") : theme.fg("error", "✗");
-				const safeName = sanitizePeerText(a.name, 80);
-				const safeProj = a.project ? sanitizePeerText(a.project, 120) : "";
-				const safeModel = sanitizePeerText(a.model, 80);
-				const projPart = showProject && safeProj ? ` ${theme.fg("dim", `[${safeProj}]`)}` : "";
-				const pct = a.context_used_pct != null ? `${a.context_used_pct}%` : "?%";
-				const busy = isPeerBusy(a) ? ` ${theme.fg("warning", "⚙busy")}` : "";
-				const agentsCount = typeof a.workload?.agents === "number" && a.workload.agents > 0 ? a.workload.agents : 0;
-				const agentsPart = agentsCount > 0 ? ` ${theme.fg("accent", `⏳${agentsCount}`)}` : "";
-				return `${dot} ${theme.fg("accent", safeName)}${projPart} ${theme.fg("dim", safeModel)} ${theme.fg("warning", pct)}${busy}${agentsPart}`;
-			}).join("\n");
-			if (options.expanded) {
-				return new Text(agents.length === 0 ? header : header + "\n" + rows, 0, 0);
-			}
-			const compact = new Text(header, 0, 0);
-			if (agents.length === 0) return compact;
-			return wrapHoverPreview(compact, {
-				expanded: false,
-				pinOnClick: false,
-				maxLines: 14,
-				theme,
-				getPreview: () => buildPreviewTooltipContent(`coms_list (${agents.length})`, rows, { maxLines: 14, footerHint: "click or ctrl+o to expand" }),
-			});
-		},
-	});
+		}
+	}
 
 	registerPeerTool({
 		name: "coms_send",
@@ -7729,6 +7564,7 @@ Do not respond to this message.`;
 		markPendingSpawnedPeer,
 		clearPendingSpawnedPeer,
 		markPeerKilled,
+		pruneDeadPeerCards,
 		getWsHubClient: () => wsHubClient,
 		gatedToolNames,
 	};

@@ -1,8 +1,8 @@
 /**
- * Unit tests for #1748: coms_list project/include_explicit scoping, liveness filtering,
- * symlink/FIFO/size-cap containment, nested/padded/agents namespaces, terminal sanitization,
- * session_id rendering, reload label refresh, welcome banner wording, aligned schemas,
- * and structured logging.
+ * Unit tests for #1748 / #1891: consolidated coms_peers project/include_explicit scoping,
+ * liveness filtering, symlink/FIFO/size-cap containment, nested/padded/agents namespaces,
+ * terminal sanitization, session_id rendering, reload label refresh, welcome banner wording,
+ * aligned schemas, and structured logging.
  */
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
@@ -66,7 +66,7 @@ function trySymlinkOrSkip(t: TestContext, target: string, linkPath: string): boo
 	}
 }
 
-describe("coms_list scoping, containment, liveness, and schema contract (#1748)", () => {
+describe("coms_peers scoping, containment, liveness, and schema contract (#1748/#1891)", () => {
 	const activePeers: Array<{ shutdown: () => Promise<void> }> = [];
 	const comsEnvRestorers: Array<() => void> = [];
 	const shortSocketDirs: string[] = [];
@@ -128,13 +128,13 @@ describe("coms_list scoping, containment, liveness, and schema contract (#1748)"
 			appendEntry() {},
 			events: { emit() {}, on: () => () => {} },
 		};
-		const runtime: ComsPeerRuntime = createComsPeerRuntime(pi, {
-			deferred: true,
+		const registered = registerComsWrapper(pi, {
 			comsDir: opts.comsDir,
 			sessionId: opts.sessionId,
 			allowSubagentChild: true,
 			registerSignalHandlers: false,
 		});
+		const runtime: ComsPeerRuntime = registered.runtime;
 		let idle = true;
 		const ctx: any = {
 			cwd: opts.cwd,
@@ -170,21 +170,15 @@ describe("coms_list scoping, containment, liveness, and schema contract (#1748)"
 		const same = await bootPeer({ name: "same-worker", sessionId: "sid-same", project: "proj-a", cwd: repoA, comsDir, purpose: "local helper" });
 		const caller = await bootPeer({ name: "caller", sessionId: "sid-caller", project: "proj-a", cwd: repoA, comsDir });
 
-		const res = await caller.tools.get("coms_list").execute("c-def", {});
+		assert.equal(caller.tools.has("coms_list"), false);
+		const res = await caller.tools.get("coms_peers").execute("c-def", {});
 		assert.equal(res.details.project, "proj-a");
-		assert.deepEqual(res.details.agents.map((a: any) => a.name), ["same-worker"]);
-		assert.equal(res.details.agents[0].project, "proj-a");
-		assert.equal(res.details.agents[0].cwd, repoA);
-		assert.equal(res.details.agents[0].session_id, same.self.sessionId);
-		assert.doesNotMatch(res.content[0].text, /\[proj-a\]/);
-	});
-
-	it("excludes self from default coms_list results", async () => {
-		const { comsDir, repoA } = setupWorkspace("coms-list-def-self-");
-		const caller = await bootPeer({ name: "caller", sessionId: "sid-caller", project: "proj-a", cwd: repoA, comsDir });
-
-		const res = await caller.tools.get("coms_list").execute("c-self", {});
-		assert.equal(res.details.agents.length, 0);
+		const samePeer = res.details.peers.find((a: any) => a.name === "same-worker");
+		assert.ok(samePeer);
+		assert.equal(samePeer.project, "proj-a");
+		assert.equal(samePeer.cwd, repoA);
+		assert.equal(samePeer.session_id, same.self.sessionId);
+		assert.equal(samePeer.purpose, "local helper");
 	});
 
 	it("excludes peers from other projects by default", async () => {
@@ -192,8 +186,8 @@ describe("coms_list scoping, containment, liveness, and schema contract (#1748)"
 		await bootPeer({ name: "other-worker", sessionId: "sid-other", project: "proj-b", cwd: repoB, comsDir });
 		const caller = await bootPeer({ name: "caller", sessionId: "sid-caller", project: "proj-a", cwd: repoA, comsDir });
 
-		const res = await caller.tools.get("coms_list").execute("c-other", {});
-		assert.equal(res.details.agents.length, 0);
+		const res = await caller.tools.get("coms_peers").execute("c-other", {});
+		assert.deepEqual(res.details.peers.map((a: any) => a.name), ["caller"]);
 	});
 
 	it("scans all projects with wildcard project='*'", async () => {
@@ -202,21 +196,19 @@ describe("coms_list scoping, containment, liveness, and schema contract (#1748)"
 		await bootPeer({ name: "other-worker", sessionId: "sid-other", project: "proj-b", cwd: repoB, comsDir });
 		const caller = await bootPeer({ name: "caller", sessionId: "sid-caller", project: "proj-a", cwd: repoA, comsDir });
 
-		const comsList = caller.tools.get("coms_list");
-		const res = await comsList.execute("c-all", { project: "*" });
+		const comsPeers = caller.tools.get("coms_peers");
+		const res = await comsPeers.execute("c-all", { project: "*" });
 		assert.equal(res.details.project, "*");
 		assert.deepEqual(
-			res.details.agents.map((a: any) => ({ name: a.name, project: a.project, cwd: a.cwd })),
+			res.details.peers.map((a: any) => ({ name: a.name, project: a.project, cwd: a.cwd })),
 			[
+				{ name: "caller", project: "proj-a", cwd: repoA },
 				{ name: "same-worker", project: "proj-a", cwd: repoA },
 				{ name: "other-worker", project: "proj-b", cwd: repoB },
 			],
 		);
-		assert.match(res.content[0].text, /same-worker \[proj-a\]/);
-		assert.match(res.content[0].text, /other-worker \[proj-b\]/);
-		const rendered = comsList.renderResult(res, { expanded: true }, plainTheme).render(160).join("\n");
-		assert.match(rendered, /\[proj-a\]/);
-		assert.match(rendered, /\[proj-b\]/);
+		assert.match(res.content[0].text, /same-worker · proj-a/);
+		assert.match(res.content[0].text, /other-worker · proj-b/);
 	});
 
 	it("filters to a specific cross-project namespace", async () => {
@@ -225,13 +217,13 @@ describe("coms_list scoping, containment, liveness, and schema contract (#1748)"
 		const other = await bootPeer({ name: "other-worker", sessionId: "sid-other", project: "proj-b", cwd: repoB, comsDir });
 		const caller = await bootPeer({ name: "caller", sessionId: "sid-caller", project: "proj-a", cwd: repoA, comsDir });
 
-		const res = await caller.tools.get("coms_list").execute("c-proj-b", { project: "proj-b" });
+		const res = await caller.tools.get("coms_peers").execute("c-proj-b", { project: "proj-b" });
 		assert.equal(res.details.project, "proj-b");
-		assert.deepEqual(res.details.agents.map((a: any) => a.name), ["other-worker"]);
-		assert.equal(res.details.agents[0].project, "proj-b");
-		assert.equal(res.details.agents[0].cwd, repoB);
-		assert.equal(res.details.agents[0].session_id, other.self.sessionId);
-		assert.match(res.content[0].text, /other-worker \[proj-b\]/);
+		assert.deepEqual(res.details.peers.map((a: any) => a.name), ["other-worker"]);
+		assert.equal(res.details.peers[0].project, "proj-b");
+		assert.equal(res.details.peers[0].cwd, repoB);
+		assert.equal(res.details.peers[0].session_id, other.self.sessionId);
+		assert.match(res.content[0].text, /other-worker · proj-b/);
 	});
 
 	it("reveals explicit peers only when include_explicit is true", async () => {
@@ -240,16 +232,16 @@ describe("coms_list scoping, containment, liveness, and schema contract (#1748)"
 		const otherExp = await bootPeer({ name: "other-explicit", sessionId: "sid-other-exp", project: "proj-b", cwd: repoB, comsDir, explicit: true });
 		const caller = await bootPeer({ name: "caller", sessionId: "sid-caller", project: "proj-a", cwd: repoA, comsDir });
 
-		const comsList = caller.tools.get("coms_list");
-		assert.equal((await comsList.execute("c1", { project: "*" })).details.agents.length, 0);
+		const comsPeers = caller.tools.get("coms_peers");
+		assert.deepEqual((await comsPeers.execute("c1", { project: "*" })).details.peers.map((p: any) => p.session_id), [caller.self.sessionId]);
 
-		const sameRes = await comsList.execute("c2", { include_explicit: true });
-		assert.deepEqual(sameRes.details.agents.map((a: any) => a.session_id), [sameExp.self.sessionId]);
+		const sameRes = await comsPeers.execute("c2", { include_explicit: true });
+		assert.deepEqual(sameRes.details.peers.map((a: any) => a.session_id).sort(), [caller.self.sessionId, sameExp.self.sessionId].sort());
 
-		const allRes = await comsList.execute("c3", { project: "*", include_explicit: true });
+		const allRes = await comsPeers.execute("c3", { project: "*", include_explicit: true });
 		assert.deepEqual(
-			allRes.details.agents.map((a: any) => a.session_id),
-			[sameExp.self.sessionId, otherExp.self.sessionId],
+			allRes.details.peers.map((a: any) => a.session_id).sort(),
+			[caller.self.sessionId, sameExp.self.sessionId, otherExp.self.sessionId].sort(),
 		);
 	});
 
@@ -258,8 +250,8 @@ describe("coms_list scoping, containment, liveness, and schema contract (#1748)"
 		const caller = await bootPeer({ name: "caller", sessionId: "sid-caller", project: "proj-a", cwd: repoA, comsDir });
 		new ComsRegistry(comsDir).writeEntryAtomic(makeEntry({ coms_session_id: "sid-empty-ep", name: "empty-ep", endpoint: "", cwd: repoB }), "proj-b");
 
-		const res = await caller.tools.get("coms_list").execute("c-empty-ep", { project: "proj-b" });
-		assert.equal(res.details.agents.length, 0);
+		const res = await caller.tools.get("coms_peers").execute("c-empty-ep", { project: "proj-b" });
+		assert.equal(res.details.peers.length, 0);
 	});
 
 	it("excludes entries with missing Unix socket", async (t) => {
@@ -272,8 +264,8 @@ describe("coms_list scoping, containment, liveness, and schema contract (#1748)"
 		const caller = await bootPeer({ name: "caller", sessionId: "sid-caller", project: "proj-a", cwd: repoA, comsDir });
 
 		unlinkSync(liveOther.self.endpoint);
-		const res = await caller.tools.get("coms_list").execute("c-nosock", { project: "proj-b" });
-		assert.equal(res.details.agents.length, 0);
+		const res = await caller.tools.get("coms_peers").execute("c-nosock", { project: "proj-b" });
+		assert.equal(res.details.peers.length, 0);
 	});
 
 	it("excludes entries whose PID is dead on host", async () => {
@@ -283,8 +275,8 @@ describe("coms_list scoping, containment, liveness, and schema contract (#1748)"
 		const endpoint = makePortableEndpoint(reg, "sid-dead-pid");
 		reg.writeEntryAtomic(makeEntry({ coms_session_id: "sid-dead-pid", name: "dead-pid", pid: 2_000_000_000, endpoint, cwd: repoB }), "proj-b");
 
-		const res = await caller.tools.get("coms_list").execute("c-dead-pid", { project: "proj-b" });
-		assert.equal(res.details.agents.length, 0);
+		const res = await caller.tools.get("coms_peers").execute("c-dead-pid", { project: "proj-b" });
+		assert.equal(res.details.peers.length, 0);
 	});
 
 	it("excludes entries with stale heartbeat", async () => {
@@ -295,8 +287,8 @@ describe("coms_list scoping, containment, liveness, and schema contract (#1748)"
 		const staleIso = new Date(Date.now() - 300_000).toISOString();
 		reg.writeEntryAtomic(makeEntry({ coms_session_id: "sid-stale", name: "stale-hb", started_at: staleIso, heartbeat_at: staleIso, endpoint, cwd: repoB }), "proj-b");
 
-		const res = await caller.tools.get("coms_list").execute("c-stale", { project: "proj-b" });
-		assert.equal(res.details.agents.length, 0);
+		const res = await caller.tools.get("coms_peers").execute("c-stale", { project: "proj-b" });
+		assert.equal(res.details.peers.length, 0);
 	});
 
 	it("keeps live host peers visible inside a verified container runtime", () => {
@@ -330,8 +322,8 @@ describe("coms_list scoping, containment, liveness, and schema contract (#1748)"
 		writeFileSync(outsideJson, JSON.stringify(makeEntry({ coms_session_id: "sid-escaped-file", name: "escaped-file", endpoint, cwd: repoB })));
 		if (!trySymlinkOrSkip(t, outsideJson, join(reg.projectAgentsDir("proj-b"), "sid-escaped-file.json"))) return;
 
-		const res = await caller.tools.get("coms_list").execute("c-sym-file", { project: "proj-b" });
-		assert.equal(res.details.agents.length, 0);
+		const res = await caller.tools.get("coms_peers").execute("c-sym-file", { project: "proj-b" });
+		assert.equal(res.details.peers.length, 0);
 	});
 
 	it("blocks symlinked project directories", async (t) => {
@@ -344,8 +336,8 @@ describe("coms_list scoping, containment, liveness, and schema contract (#1748)"
 		writeFileSync(join(outsideProj, "agents", "sid-escaped-proj.json"), JSON.stringify(makeEntry({ coms_session_id: "sid-escaped-proj", name: "escaped-proj", endpoint, cwd: repoB })));
 		if (!trySymlinkOrSkip(t, outsideProj, join(reg.projectsDir(), "symlink-proj"))) return;
 
-		assert.equal((await caller.tools.get("coms_list").execute("c-sp-star", { project: "*" })).details.agents.length, 0);
-		assert.equal((await caller.tools.get("coms_list").execute("c-sp-named", { project: "symlink-proj" })).details.agents.length, 0);
+		assert.deepEqual((await caller.tools.get("coms_peers").execute("c-sp-star", { project: "*" })).details.peers.map((p: any) => p.name), ["caller"]);
+		assert.equal((await caller.tools.get("coms_peers").execute("c-sp-named", { project: "symlink-proj" })).details.peers.length, 0);
 	});
 
 	it("blocks symlinked agents directories", async (t) => {
@@ -359,16 +351,16 @@ describe("coms_list scoping, containment, liveness, and schema contract (#1748)"
 		mkdirSync(join(reg.projectsDir(), "proj-sym-agents"), { recursive: true });
 		if (!trySymlinkOrSkip(t, outsideAgents, join(reg.projectsDir(), "proj-sym-agents", "agents"))) return;
 
-		assert.equal((await caller.tools.get("coms_list").execute("c-sa-star", { project: "*" })).details.agents.length, 0);
-		assert.equal((await caller.tools.get("coms_list").execute("c-sa-named", { project: "proj-sym-agents" })).details.agents.length, 0);
+		assert.deepEqual((await caller.tools.get("coms_peers").execute("c-sa-star", { project: "*" })).details.peers.map((p: any) => p.name), ["caller"]);
+		assert.equal((await caller.tools.get("coms_peers").execute("c-sa-named", { project: "proj-sym-agents" })).details.peers.length, 0);
 	});
 
 	it("rejects path-traversal project lookups", async () => {
 		const { comsDir, repoA } = setupWorkspace("coms-list-trav-");
 		const caller = await bootPeer({ name: "caller", sessionId: "sid-caller", project: "proj-a", cwd: repoA, comsDir });
 
-		const res = await caller.tools.get("coms_list").execute("c-trav", { project: "../outside" });
-		assert.equal(res.details.agents.length, 0);
+		const res = await caller.tools.get("coms_peers").execute("c-trav", { project: "../outside" });
+		assert.equal(res.details.peers.length, 0);
 	});
 
 	it("supports a symlinked projects root directory", async (t) => {
@@ -381,8 +373,8 @@ describe("coms_list scoping, containment, liveness, and schema contract (#1748)"
 		await bootPeer({ name: "linked-peer", sessionId: "sid-linked", project: "proj-b", cwd: repoB, comsDir });
 		const caller = await bootPeer({ name: "caller", sessionId: "sid-caller", project: "proj-a", cwd: repoA, comsDir });
 
-		const res = await caller.tools.get("coms_list").execute("c-linked", { project: "*" });
-		assert.deepEqual(res.details.agents.map((a: any) => a.name), ["linked-peer"]);
+		const res = await caller.tools.get("coms_peers").execute("c-linked", { project: "proj-b" });
+		assert.deepEqual(res.details.peers.map((a: any) => a.name), ["linked-peer"]);
 	});
 
 	it("skips oversized registry JSON files", async () => {
@@ -397,8 +389,8 @@ describe("coms_list scoping, containment, liveness, and schema contract (#1748)"
 			JSON.stringify(makeEntry({ coms_session_id: "sid-big", name: "big-peer", purpose: "x".repeat(70_000), endpoint: bigEndpoint, cwd: repoB })),
 		);
 
-		const res = await caller.tools.get("coms_list").execute("c-big", { project: "proj-b" });
-		assert.deepEqual(res.details.agents.map((a: any) => a.name), ["good-peer"]);
+		const res = await caller.tools.get("coms_peers").execute("c-big", { project: "proj-b" });
+		assert.deepEqual(res.details.peers.map((a: any) => a.name), ["good-peer"]);
 	});
 
 	it("skips non-regular directory entries named *.json", async () => {
@@ -409,8 +401,8 @@ describe("coms_list scoping, containment, liveness, and schema contract (#1748)"
 		const reg = new ComsRegistry(comsDir);
 		mkdirSync(join(reg.projectAgentsDir("proj-b"), "dir-entry.json"));
 
-		const res = await caller.tools.get("coms_list").execute("c-dirjson", { project: "proj-b" });
-		assert.deepEqual(res.details.agents.map((a: any) => a.name), ["good-peer"]);
+		const res = await caller.tools.get("coms_peers").execute("c-dirjson", { project: "proj-b" });
+		assert.deepEqual(res.details.peers.map((a: any) => a.name), ["good-peer"]);
 	});
 
 	it("skips FIFO entries named *.json without blocking", async (t) => {
@@ -428,8 +420,8 @@ describe("coms_list scoping, containment, liveness, and schema contract (#1748)"
 		assert.equal(mk.status, 0, "mkfifo must create a real FIFO fixture");
 		assert.equal(lstatSync(fifoPath).isFIFO(), true);
 
-		const res = await caller.tools.get("coms_list").execute("c-fifo", { project: "proj-b" });
-		assert.deepEqual(res.details.agents.map((a: any) => a.name), ["good-peer"]);
+		const res = await caller.tools.get("coms_peers").execute("c-fifo", { project: "proj-b" });
+		assert.deepEqual(res.details.peers.map((a: any) => a.name), ["good-peer"]);
 	});
 
 	it("truncates oversized purpose on write so registered peers remain readable", async () => {
@@ -438,9 +430,9 @@ describe("coms_list scoping, containment, liveness, and schema contract (#1748)"
 		await bootPeer({ name: "long-purpose-peer", sessionId: "sid-long-p", project: "proj-b", cwd: repoB, comsDir, purpose: longPurpose });
 		const caller = await bootPeer({ name: "caller", sessionId: "sid-caller", project: "proj-a", cwd: repoA, comsDir });
 
-		const res = await caller.tools.get("coms_list").execute("c-trunc", { project: "proj-b" });
-		assert.deepEqual(res.details.agents.map((a: any) => a.name), ["long-purpose-peer"]);
-		assert.ok(res.details.agents[0].purpose.length > 0 && res.details.agents[0].purpose.length < longPurpose.length);
+		const res = await caller.tools.get("coms_peers").execute("c-trunc", { project: "proj-b" });
+		assert.deepEqual(res.details.peers.map((a: any) => a.name), ["long-purpose-peer"]);
+		assert.ok(res.details.peers[0].purpose.length > 0 && res.details.peers[0].purpose.length < longPurpose.length);
 	});
 
 	it("warns at most once when an oversized purpose triggers startup truncation", async () => {
@@ -533,10 +525,10 @@ describe("coms_list scoping, containment, liveness, and schema contract (#1748)"
 		await bootPeer({ name: "trimmed-peer", sessionId: "sid-trim", project: "padded-proj", cwd: repoB, comsDir });
 		const caller = await bootPeer({ name: "caller", sessionId: "sid-caller", project: "proj-a", cwd: repoA, comsDir });
 
-		const res = await caller.tools.get("coms_list").execute("c-pad", { project: paddedProject });
+		const res = await caller.tools.get("coms_peers").execute("c-pad", { project: paddedProject });
 		assert.equal(res.details.project, paddedProject);
-		assert.deepEqual(res.details.agents.map((a: any) => a.name), ["padded-peer"]);
-		assert.equal(res.details.agents[0].project, paddedProject);
+		assert.deepEqual(res.details.peers.map((a: any) => a.name), ["padded-peer"]);
+		assert.equal(res.details.peers[0].project, paddedProject);
 	});
 
 	it("rejects multi-segment project namespaces at registration", () => {
@@ -558,9 +550,9 @@ describe("coms_list scoping, containment, liveness, and schema contract (#1748)"
 		const ep = makePortableEndpoint(reg, "sid-forged-sub");
 		writeFileSync(join(forgedAgentsDir, "sid-forged-sub.json"), JSON.stringify(makeEntry({ coms_session_id: "sid-forged-sub", name: "forged-sub", endpoint: ep, cwd: repoB })));
 
-		const comsList = caller.tools.get("coms_list");
-		assert.equal((await comsList.execute("c-f-star", { project: "*" })).details.agents.length, 0);
-		assert.equal((await comsList.execute("c-f-sub", { project: "proj-b/forged" })).details.agents.length, 0);
+		const comsPeers = caller.tools.get("coms_peers");
+		assert.deepEqual((await comsPeers.execute("c-f-star", { project: "*" })).details.peers.map((p: any) => p.name), ["caller"]);
+		assert.equal((await comsPeers.execute("c-f-sub", { project: "proj-b/forged" })).details.peers.length, 0);
 	});
 
 	it("discovers peers registered under a project literally named agents", async () => {
@@ -568,10 +560,13 @@ describe("coms_list scoping, containment, liveness, and schema contract (#1748)"
 		await bootPeer({ name: "agents-peer", sessionId: "sid-agents-p", project: "agents", cwd: repoB, comsDir });
 		const caller = await bootPeer({ name: "caller", sessionId: "sid-caller", project: "proj-a", cwd: repoA, comsDir });
 
-		const namedRes = await caller.tools.get("coms_list").execute("c-agents-named", { project: "agents" });
-		assert.deepEqual(namedRes.details.agents.map((a: any) => a.name), ["agents-peer"]);
-		const starRes = await caller.tools.get("coms_list").execute("c-agents-star", { project: "*" });
-		assert.deepEqual(starRes.details.agents.map((a: any) => ({ name: a.name, project: a.project })), [{ name: "agents-peer", project: "agents" }]);
+		const namedRes = await caller.tools.get("coms_peers").execute("c-agents-named", { project: "agents" });
+		assert.deepEqual(namedRes.details.peers.map((a: any) => a.name), ["agents-peer"]);
+		const starRes = await caller.tools.get("coms_peers").execute("c-agents-star", { project: "*" });
+		assert.deepEqual(
+			starRes.details.peers.map((a: any) => ({ name: a.name, project: a.project })),
+			[{ name: "agents-peer", project: "agents" }, { name: "caller", project: "proj-a" }],
+		);
 	});
 
 	it("strips ANSI escape sequences from text output", async () => {
@@ -587,14 +582,11 @@ describe("coms_list scoping, containment, liveness, and schema contract (#1748)"
 			cwd: repoB,
 		}), "proj-b");
 
-		const comsList = caller.tools.get("coms_list");
-		const res = await comsList.execute("c-ansi", { project: "*" });
+		const comsPeers = caller.tools.get("coms_peers");
+		const res = await comsPeers.execute("c-ansi", { project: "proj-b" });
 		const text: string = res.content[0].text;
 		assert.equal(text.includes("\x1b"), false);
 		assert.equal(text.includes("\u0007"), false);
-		const rendered = comsList.renderResult(res, { expanded: true }, plainTheme).render(160).join("\n");
-		assert.equal(rendered.includes("\x1b"), false);
-		assert.equal(rendered.includes("\u0007"), false);
 	});
 
 	it("collapses injected newlines in peer labels", async () => {
@@ -610,7 +602,7 @@ describe("coms_list scoping, containment, liveness, and schema contract (#1748)"
 			cwd: repoB,
 		}), "proj-b");
 
-		const res = await caller.tools.get("coms_list").execute("c-nl", { project: "*" });
+		const res = await caller.tools.get("coms_peers").execute("c-nl", { project: "proj-b" });
 		assert.equal(res.content[0].text.split("\n").length, 2);
 	});
 
@@ -624,12 +616,11 @@ describe("coms_list scoping, containment, liveness, and schema contract (#1748)"
 			context_used_pct: "42%\x1b[2J\n● forged" as any,
 		}, "proj-b");
 
-		const comsList = caller.tools.get("coms_list");
-		const res = await comsList.execute("c-badpct", { project: "*" });
-		assert.equal(res.details.agents[0].context_used_pct, null);
+		const comsPeers = caller.tools.get("coms_peers");
+		const res = await comsPeers.execute("c-badpct", { project: "proj-b" });
+		assert.equal(res.details.peers[0].context_used_pct, null);
 		assert.equal(res.content[0].text.includes("\x1b"), false);
 		assert.equal(res.content[0].text.split("\n").length, 2);
-		assert.match(res.content[0].text, /\?%/);
 	});
 
 	it("includes session_id in text output", async () => {
@@ -637,8 +628,8 @@ describe("coms_list scoping, containment, liveness, and schema contract (#1748)"
 		const other = await bootPeer({ name: "other-worker", sessionId: "sid-visible-123", project: "proj-b", cwd: repoB, comsDir });
 		const caller = await bootPeer({ name: "caller", sessionId: "sid-caller", project: "proj-a", cwd: repoA, comsDir });
 
-		const res = await caller.tools.get("coms_list").execute("c-sid", { project: "*" });
-		assert.match(res.content[0].text, new RegExp(`\\[id:${other.self.sessionId}\\]`));
+		const res = await caller.tools.get("coms_peers").execute("c-sid", { project: "proj-b" });
+		assert.match(res.content[0].text, new RegExp(`id:${other.self.sessionId}`));
 	});
 
 	it("reflects updated registry identity labels after peer reload", async () => {
@@ -656,15 +647,15 @@ describe("coms_list scoping, containment, liveness, and schema contract (#1748)"
 			cwd: repoA,
 		}), "proj-a");
 
-		const res = await caller.tools.get("coms_list").execute("c-reload", {});
-		assert.equal(res.details.agents[0].name, "new-name");
-		assert.equal(res.details.agents[0].purpose, "new purpose");
-		assert.equal(res.details.agents[0].color, "#FF00AA");
+		const res = await caller.tools.get("coms_peers").execute("c-reload", {});
+		const updated = res.details.peers.find((p: any) => p.session_id === peer.self.sessionId);
+		assert.equal(updated.name, "new-name");
+		assert.equal(updated.purpose, "new purpose");
 		assert.match(res.content[0].text, /new-name/);
 		assert.doesNotMatch(res.content[0].text, /old-name/);
 	});
 
-	it("survives malformed JSON null in isPeerConfirmedExited during coms_list", async (t) => {
+	it("survives malformed JSON null in isPeerConfirmedExited during coms_peers", async (t) => {
 		if (process.platform === "win32") {
 			t.skip("deadPeerCardIds socket check is POSIX-only");
 			return;
@@ -676,8 +667,8 @@ describe("coms_list scoping, containment, liveness, and schema contract (#1748)"
 		unlinkSync(peer.self.endpoint);
 		writeFileSync(peer.self.registryFile, "null");
 
-		const res = await caller.tools.get("coms_list").execute("c-null-reg", {});
-		assert.equal(res.details.agents.length, 0);
+		const res = await caller.tools.get("coms_peers").execute("c-null-reg", {});
+		assert.deepEqual(res.details.peers.map((p: any) => p.name), ["caller"]);
 	});
 
 	it("stops the ping worker when startup registry write fails", async () => {
@@ -739,8 +730,8 @@ describe("coms_list scoping, containment, liveness, and schema contract (#1748)"
 			}
 			assert.deepEqual(uncaught, []);
 			assert.equal(caller.runtime.getPeerCards().some((c) => c.name === "valid-after-bad"), true);
-			const res = await caller.tools.get("coms_list").execute("c-badname", {});
-			assert.deepEqual(res.details.agents.map((a: any) => a.session_id), [validPeer.self.sessionId]);
+			const res = await caller.tools.get("coms_peers").execute("c-badname", {});
+			assert.deepEqual(res.details.peers.map((a: any) => a.session_id).sort(), [caller.self.sessionId, validPeer.self.sessionId].sort());
 		} finally {
 			process.off("uncaughtException", onUncaught);
 		}
@@ -753,12 +744,11 @@ describe("coms_list scoping, containment, liveness, and schema contract (#1748)"
 
 		const welcome = solo.messages.find((m) => m.msg?.customType === "coms-welcome")?.msg?.content ?? "";
 		assert.match(welcome, /none in this project yet/i);
-		assert.match(welcome, /coms_list\(project="\*"\)/);
+		assert.doesNotMatch(welcome, /coms_list/);
 		assert.match(welcome, /coms_peers\(project="\*"\)/);
 
-		const soloDefault = await solo.tools.get("coms_list").execute("c-solo-def", {});
-		assert.equal(soloDefault.details.agents.length, 0);
-		assert.match(soloDefault.content[0].text, /project="\*"/);
+		const soloDefault = await solo.tools.get("coms_peers").execute("c-solo-def", {});
+		assert.deepEqual(soloDefault.details.peers.map((p: any) => p.name), ["solo-peer"]);
 	});
 
 	it("documents cross-project bare-name fallback in coms_send target schema", async () => {
@@ -770,7 +760,7 @@ describe("coms_list scoping, containment, liveness, and schema contract (#1748)"
 		assert.match(targetDesc, /session_id \(global\)/i);
 	});
 
-	it("aligns coms_peers description with cross-project targeting", () => {
+	it("aligns coms_peers description with cross-project targeting and include_explicit", () => {
 		const wrapTools = new Map<string, any>();
 		const wrapPi: any = {
 			registerFlag() {},
@@ -788,13 +778,15 @@ describe("coms_list scoping, containment, liveness, and schema contract (#1748)"
 			events: { emit() {}, on: () => () => {} },
 		};
 		registerComsWrapper(wrapPi);
+		assert.equal(wrapTools.has("coms_list"), false);
 		const comsPeersDesc: string = wrapTools.get("coms_peers")?.description ?? "";
 		assert.match(comsPeersDesc, /coms_send/i);
 		assert.match(comsPeersDesc, /cross-project fallback/i);
-		assert.match(comsPeersDesc, /session_id from coms_list/i);
+		assert.match(comsPeersDesc, /session_id/i);
+		assert.match(comsPeersDesc, /include_explicit/i);
 	});
 
-	it("emits coms_list debug logs with scope metadata", async () => {
+	it("emits coms_peers debug logs with scope metadata", async () => {
 		const savedHome = process.env.HOME;
 		const savedProfile = process.env.USERPROFILE;
 		const savedParent = process.env.__PI_PARENT_SESSION_ID;
@@ -812,13 +804,13 @@ describe("coms_list scoping, containment, liveness, and schema contract (#1748)"
 			await bootPeer({ name: "other-worker", sessionId: "sid-log-other", project: "proj-b", cwd: repoB, comsDir });
 			const caller = await bootPeer({ name: "caller", sessionId: "sid-log-caller", project: "proj-a", cwd: repoA, comsDir });
 
-			await caller.tools.get("coms_list").execute("c-log", { project: "*", include_explicit: true });
+			await caller.tools.get("coms_peers").execute("c-log", { project: "*", include_explicit: true });
 			const logPath = getPiLogPath("coms");
 			assert.ok(logPath && existsSync(logPath));
-			const lines = readFileSync(logPath, "utf-8").split("\n").filter((l) => l.includes("coms_list ") && l.includes("\"include_explicit\":true"));
-			assert.ok(lines.length > 0, "expected coms_list debug log entry");
+			const lines = readFileSync(logPath, "utf-8").split("\n").filter((l) => l.includes("coms_peers ") && l.includes("\"include_explicit\":true"));
+			assert.ok(lines.length > 0, "expected coms_peers debug log entry");
 			const payload = JSON.parse(lines[lines.length - 1].slice(lines[lines.length - 1].indexOf("{")));
-			assert.deepEqual(payload, { project: "*", include_explicit: true, count: 1 });
+			assert.deepEqual(payload, { project: "*", name: null, include_explicit: true, count: 2 });
 		} finally {
 			if (savedHome === undefined) delete process.env.HOME; else process.env.HOME = savedHome;
 			if (savedProfile === undefined) delete process.env.USERPROFILE; else process.env.USERPROFILE = savedProfile;
@@ -828,7 +820,7 @@ describe("coms_list scoping, containment, liveness, and schema contract (#1748)"
 		}
 	});
 
-	it("emits coms_list_invalid_project warning logs on traversal input", async () => {
+	it("emits coms_peers_invalid_project warning logs on traversal input", async () => {
 		const savedHome = process.env.HOME;
 		const savedProfile = process.env.USERPROFILE;
 		const savedParent = process.env.__PI_PARENT_SESSION_ID;
@@ -845,12 +837,12 @@ describe("coms_list scoping, containment, liveness, and schema contract (#1748)"
 			const { comsDir, repoA } = setupWorkspace("coms-list-warn-");
 			const caller = await bootPeer({ name: "caller", sessionId: "sid-warn-caller", project: "proj-a", cwd: repoA, comsDir });
 
-			const res = await caller.tools.get("coms_list").execute("c-warn", { project: "../escape" });
-			assert.equal(res.details.agents.length, 0);
+			const res = await caller.tools.get("coms_peers").execute("c-warn", { project: "../escape" });
+			assert.equal(res.details.peers.length, 0);
 			const logPath = getPiLogPath("coms");
 			assert.ok(logPath && existsSync(logPath));
-			const lines = readFileSync(logPath, "utf-8").split("\n").filter((l) => l.includes("coms_list_invalid_project"));
-			assert.ok(lines.length > 0, "expected coms_list_invalid_project warning log entry");
+			const lines = readFileSync(logPath, "utf-8").split("\n").filter((l) => l.includes("coms_peers_invalid_project"));
+			assert.ok(lines.length > 0, "expected coms_peers_invalid_project warning log entry");
 			const payload = JSON.parse(lines[lines.length - 1].slice(lines[lines.length - 1].indexOf("{")));
 			assert.deepEqual(payload, { project: "../escape" });
 		} finally {

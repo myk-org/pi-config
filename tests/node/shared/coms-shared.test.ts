@@ -457,7 +457,7 @@ describe("registerComs lifecycle, /coms-queue gating, and reload reactivation", 
 			registerSignalHandlers: false,
 		});
 		try {
-			syncComsActiveTools(pi as any, new Set(["coms_list", "coms_stop"]), true);
+			syncComsActiveTools(pi as any, new Set(["coms_send", "coms_stop"]), true);
 			const startHandlers = events.get("session_start") ?? [];
 			await startHandlers[0](
 				{ reason: "reload" },
@@ -479,7 +479,7 @@ describe("registerComs lifecycle, /coms-queue gating, and reload reactivation", 
 			);
 			assert.equal(isComsActive("reload-fail-sess"), false);
 			assert.equal(registered.runtime.isActive(), false);
-			assert.equal(getActive().includes("coms_list"), false);
+			assert.equal(getActive().includes("coms_send"), false);
 			assert.equal(getActive().includes("coms_stop"), false);
 			assert.ok(persisted.some((p) => p.key === "coms-state" && p.data?.active === false));
 		} finally {
@@ -586,7 +586,7 @@ describe("defaultActive gating for COMS tools (#1158)", () => {
 		});
 
 		const gatedNames = [
-			"coms_list", "coms_send", "coms_broadcast", "coms_history", "coms_get",
+			"coms_send", "coms_broadcast", "coms_history", "coms_get",
 			"coms_queue_inspect", "coms_queue_delete", "coms_queue_edit", "coms_queue_clear", "coms_queue_prioritize",
 			"coms_local_queue",
 			"coms_tasks_create", "coms_task_delete", "coms_task_list", "coms_task_get", "coms_task_update",
@@ -644,7 +644,7 @@ describe("defaultActive gating for COMS tools (#1158)", () => {
 	}
 
 	const gatedNames = [
-		"coms_list", "coms_send", "coms_broadcast", "coms_history", "coms_get",
+		"coms_send", "coms_broadcast", "coms_history", "coms_get",
 		"coms_queue_inspect", "coms_queue_delete", "coms_queue_edit", "coms_queue_clear", "coms_queue_prioritize",
 		"coms_local_queue",
 		"coms_tasks_create", "coms_task_delete", "coms_task_list", "coms_task_get", "coms_task_update",

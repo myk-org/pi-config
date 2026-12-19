@@ -272,11 +272,11 @@ describe("COMS push-wake helpers & runtime (#1682)", () => {
 		await waitFor(() => parent.sent.some((s) => s.msg.customType === COMS_PEER_LEFT_CUSTOM_TYPE && s.msg.content.includes("twin-w")));
 		assert.deepEqual(parent.sent.find((s) => s.msg.customType === COMS_PEER_LEFT_CUSTOM_TYPE && s.msg.content.includes("twin-w"))!.opts, { deliverAs: "followUp", triggerTurn: true });
 
-		// 2. coms_list wakes on dead socket + stale heartbeat, but stays silent on live PID rebinding
+		// 2. pruneDeadPeerCards (invoked by coms_peers) wakes on dead socket + stale heartbeat, but stays silent on live PID rebinding
 		writeRegistryAtomic(agentsDir, "dead-s", peerEntry({ sid: "dead-s", name: "dead-sock", project, cwd: workspace, taskStorePath: mkStore("dead-s"), busy: true, endpoint: join(workspace, "gone.sock"), heartbeat_at: new Date(Date.now() - 120_000).toISOString() }));
 		writeRegistryAtomic(agentsDir, "live-r", peerEntry({ sid: "live-r", name: "rebind-w", project, cwd: workspace, taskStorePath: mkStore("live-r"), busy: true, endpoint: join(workspace, "tmp-miss.sock"), pid: process.pid, heartbeat_at: new Date().toISOString() }));
 		await waitFor(() => parent.runtime.getPeerCards().some((c) => c.name === "dead-sock") && parent.runtime.getPeerCards().some((c) => c.name === "rebind-w"));
-		await parent.tools.get("coms_list").execute("c1", {});
+		parent.runtime.pruneDeadPeerCards();
 		assert.equal(parent.sent.some((s) => s.msg.customType === COMS_PEER_LEFT_CUSTOM_TYPE && s.msg.content.includes("dead-sock") && s.opts?.triggerTurn === true), true);
 		assert.equal(parent.sent.some((s) => s.msg.customType === COMS_PEER_LEFT_CUSTOM_TYPE && s.msg.content.includes("rebind-w")), false);
 

@@ -16,7 +16,8 @@ import {
     type ComsPeerFlagOverrides,
     type ComsPeerRuntime,
 } from "./coms-p2p.js";
-import { ComsRegistry, fetchWsHubComsPeers, isRegistryRowAlive, probeAlive, resolveComsDir, resolveSafeProjectDir, wsHubPeersToRegistryRows, type RegistryEntry } from "./coms-registry.js";
+import { ComsRegistry, fetchWsHubComsPeers, isRegistryRowAlive, isValidProjectNamespace, probeAlive, resolveComsDir, resolveSafeProjectDir, wsHubPeersToRegistryRows, type RegistryEntry } from "./coms-registry.js";
+import { isPeerBusy } from "./coms-registry-core.js";
 import { resolveBridgeSessionKey, setComsActive } from "../shared/session-bridge.js";
 import { resolvePiAgentDir, withPropagatedPiAgentDirEnv } from "../shared/pi-agent-dir.js";
 import { createLogger } from "../shared/logger.js";
@@ -1549,7 +1550,7 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
             const name = peerName ?? "peer";
             const project = String(flagValues.get("project"));
             log.info("coms activated", { name, project, via: "tool-or-command" });
-            return { ok: true, message: `📡 coms active — you are "${name}" on project "${project}". Peers: use coms_list.` };
+            return { ok: true, message: `📡 coms active — you are "${name}" on project "${project}". Peers: use coms_peers.` };
         } catch (err: unknown) {
             syncComsActive(false, ctx);
             const msg = err instanceof Error ? err.message : String(err);
@@ -1776,7 +1777,7 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
             exposure: "codemode",
             namespace: TOOL_NAMESPACES.coms,
             annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
-            description: "Activate coms for THIS session (registers identity and enables coms_send/coms_list; starts no new process).",
+            description: "Activate coms for THIS session (registers identity and enables coms_send/coms_broadcast/coms_queue_*/coms_tasks_*; starts no new process).",
             parameters: Type.Object({
                 cname: Type.Optional(Type.String({ description: "Peer name (default: agent-<id suffix>)" })),
                 purpose: Type.Optional(Type.String({ description: "One-line work summary" })),
@@ -1832,6 +1833,11 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
         attachSupervisionMeta(rows, records);
 
     const ownProject = (): string => {
+        const selfProj = runtime.getSelf()?.project;
+        if (selfProj) {
+            log.debug("coms_own_project", { project: selfProj, source: "runtime-self" });
+            return selfProj;
+        }
         const activeProj = String(flagValues.get("project") ?? "").trim();
         if (active && activeProj) {
             log.debug("coms_own_project", { project: activeProj, source: "active-flag" });
@@ -1855,15 +1861,60 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
         return [...merged.values()];
     };
 
-    const listPeers = (params: { project?: string; name?: string }, hubRows?: RegistryRow[] | null): string => {
+    const queryLivePeers = (
+        params: { project?: string; name?: string; includeExplicit?: boolean },
+        hubRows?: RegistryRow[] | null,
+    ): { rows: RegistryRow[]; text: string } => {
+        if (params.project && !isValidProjectNamespace(params.project)) {
+            log.warn("coms_peers_invalid_project", { project: params.project });
+            return {
+                rows: [],
+                text: `No peers in project "${params.project}". Pass project:"*" for every project on this machine.`,
+            };
+        }
         const baseRows = mergeLiveRowsWithWsHub(getRegistry().readLiveRows(), hubRows ?? null);
-        const rows = filterRegistry(attachCreatedBy(baseRows), { project: params.project, name: params.name });
-        log.debug("coms_list_peers", { project: params.project ?? "*", name: params.name ?? null, count: rows.length });
-        if (rows.length > 0) return formatPeerTable(rows);
+        const rows = filterRegistry(attachCreatedBy(baseRows), {
+            project: params.project,
+            name: params.name,
+            includeExplicit: params.includeExplicit,
+        });
+        rows.sort((a, b) => (a.project === b.project ? a.name.localeCompare(b.name) : a.project.localeCompare(b.project)));
+        log.debug("coms_peers", {
+            project: params.project ?? "*",
+            name: params.name ?? null,
+            include_explicit: params.includeExplicit === true,
+            count: rows.length,
+        });
+        if (rows.length > 0) return { rows, text: formatPeerTable(rows) };
         const scope = params.project ? `project "${params.project}"` : "any project";
         const sought = params.name ? `peer "${params.name}"` : "peers";
         const hint = params.project ? " Pass project:\"*\" for every project on this machine." : "";
-        return `No ${sought} in ${scope}.${hint}`;
+        return { rows, text: `No ${sought} in ${scope}.${hint}` };
+    };
+
+    const listPeers = (
+        params: { project?: string; name?: string; includeExplicit?: boolean },
+        hubRows?: RegistryRow[] | null,
+    ): string => queryLivePeers(params, hubRows).text;
+
+    const fetchHubRows = async (project?: string): Promise<RegistryRow[] | null> => {
+        const activeHub = runtime.getWsHubClient();
+        if (activeHub?.isConnected()) {
+            try {
+                const res = await activeHub.rpc<{ peers?: any[] }>(
+                    "coms",
+                    "peers",
+                    project && project !== "*" ? { project } : {},
+                );
+                if (Array.isArray(res?.peers)) {
+                    return wsHubPeersToRegistryRows(
+                        res.peers.filter((p) => p && typeof p.coms_session_id === "string" && typeof p.name === "string"),
+                    );
+                }
+            } catch { /* fall through to HTTP fetch */ }
+        }
+        const hubEntries = await fetchWsHubComsPeers({ project });
+        return hubEntries ? wsHubPeersToRegistryRows(hubEntries) : null;
     };
 
     /** Record a peer's piSessionId into its supervisor state JSON before shutdown so `r` revive can resume it. */
@@ -2266,17 +2317,47 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
             exposure: "codemode",
             namespace: TOOL_NAMESPACES.coms,
             annotations: READ_ONLY_LOCAL_ANNOTATIONS,
-            description: "List live peers from the registry (name, project, busy/idle, queue, context, pid). Defaults to this project; pass project:\"*\" for all. Works when coms is inactive. Address peers in coms_send by name (this project preferred; cross-project fallback) or by session_id from coms_list.",
+            description: "List live peers with full status (name, project, session_id, purpose, model, busy/idle, queue depth, live context %, pid, container/host runtime, cwd). Defaults to this project; pass project:\"*\" for all, name to filter to one peer, or include_explicit=true to include --explicit agents. Works even when coms is inactive. Address peers in coms_send by name (this project preferred; cross-project fallback) or by session_id returned here.",
             parameters: Type.Object({
                 project: Type.Optional(Type.String({ description: "Project namespace, or \"*\" for all (default: this project)" })),
                 name: Type.Optional(Type.String({ description: "Filter to this peer name" })),
+                include_explicit: Type.Optional(Type.Boolean({ description: "Include agents launched with --explicit. Default false." })),
             }),
             async execute(_id: string, params: any) {
-                const scope = resolvePeerScope(params?.project, ownProject());
-                log.debug("coms_peers_scope", { project: scope.project, everyProject: scope.everyProject });
-                const hubEntries = await fetchWsHubComsPeers({ project: scope.project ?? undefined });
-                const hubRows = hubEntries ? wsHubPeersToRegistryRows(hubEntries) : null;
-                return { content: [{ type: "text" as const, text: listPeers({ project: scope.project ?? undefined, name: params?.name }, hubRows) }], details: {} };
+                runtime.pruneDeadPeerCards();
+                const rawProj = typeof params?.project === "string" ? params.project : undefined;
+                const scope = resolvePeerScope(rawProj, ownProject());
+                // Preserve non-empty explicit project namespaces verbatim if they contain only leading/trailing spaces (#1748).
+                const effectiveProject = !scope.everyProject && rawProj && rawProj.length > 0 && rawProj.trim() !== "*" && rawProj.trim().toLowerCase() !== "all"
+                    ? rawProj
+                    : scope.project ?? undefined;
+                const includeExplicit = params?.include_explicit === true;
+                log.debug("coms_peers_scope", { project: effectiveProject ?? null, everyProject: scope.everyProject, include_explicit: includeExplicit });
+                const hubRows = await fetchHubRows(effectiveProject);
+                const { rows, text } = queryLivePeers(
+                    { project: effectiveProject, name: params?.name, includeExplicit },
+                    hubRows,
+                );
+                const peers = rows.map((row) => ({
+                    name: row.name,
+                    project: row.project,
+                    session_id: row.comsSessionId ?? null,
+                    purpose: row.purpose,
+                    provider: row.provider ?? null,
+                    model: row.model ?? "",
+                    busy: isPeerBusy(row),
+                    queue_depth: row.queueDepth ?? 0,
+                    context_used_pct: row.contextUsedPct,
+                    pid: row.hostPid ?? row.pid,
+                    container: row.container ?? null,
+                    cwd: row.cwd,
+                    workload: row.workload ?? null,
+                    explicit: row.explicit === true,
+                }));
+                return {
+                    content: [{ type: "text" as const, text }],
+                    details: { peers, project: effectiveProject ?? "*" },
+                };
             },
         });
         if (!isHeadlessChildSession()) {
@@ -2354,8 +2435,7 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
                     }
                     const scope = resolveKillScope({ name: params?.name, project: params?.project, all: params?.all }, ownProject(), log);
                     if (scope.refused) return { content: [{ type: "text" as const, text: scope.refused }], details: { ok: false, killed: 0 } as { ok: boolean; killed: number; blocked?: boolean } };
-                    const hubEntries = await fetchWsHubComsPeers({ project: scope.project ?? undefined });
-                    const hubRows = hubEntries ? wsHubPeersToRegistryRows(hubEntries) : null;
+                    const hubRows = await fetchHubRows(scope.project ?? undefined);
                     const result = killPeers(scope, hubRows);
                     return { content: [{ type: "text" as const, text: result.text }], details: { ok: result.killed > 0, killed: result.killed } as { ok: boolean; killed: number; blocked?: boolean } };
                 },

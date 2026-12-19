@@ -68,6 +68,10 @@ export interface RegistryRow {
   resources?: PeerSandboxResources | null;
   /** #1488 / #1770: per-launch supervisor instance UUID (`PI_COMS_INSTANCE_ID`) for exact launch matching. */
   instanceId?: string | null;
+  /** Wire COMS session id (`entry.coms_session_id`) for unambiguous `coms_send` addressing. */
+  comsSessionId?: string | null;
+  /** True when the peer was started with `--explicit` (hidden from default `coms_peers` unless `include_explicit=true`). */
+  explicit?: boolean;
 }
 
 /** Shape of a supervisor state JSON written to `~/.pi/coms/peers/<cname>@<project>.json`. */

@@ -423,6 +423,7 @@ export function isRegistryRowAlive(
 	platform: NodeJS.Platform = process.platform,
 	inContainer = isVerifiedComsContainer(),
 ): boolean {
+	if (typeof row.endpoint !== "string" || !row.endpoint.trim()) return false;
 	// Heartbeat first: a reused pid would otherwise make a dead peer look alive. The FIRST
 	// registry write has no heartbeat yet, so a just-spawned peer falls back to its start time
 	// instead of vanishing for a keepalive interval.
@@ -457,7 +458,7 @@ export function isRegistryRowAlive(
 }
 
 /**
- * Synchronous liveness check for a raw `RegistryEntry` (used by `coms_list`),
+ * Synchronous liveness check for a raw `RegistryEntry`,
  * sharing heartbeat, POSIX socket existence, and host/local PID liveness rules with `isRegistryRowAlive`.
  */
 export function isRegistryEntryAlive(
@@ -764,6 +765,8 @@ export class ComsRegistry {
 					container: typeof entry.container === "string" && entry.container.trim() ? entry.container.trim() : null,
 					hostPid: Number.isInteger(entry.host_pid) && entry.host_pid > 0 ? entry.host_pid : null,
 					instanceId: typeof entry.instance_id === "string" && entry.instance_id.trim() ? entry.instance_id.trim() : null,
+					comsSessionId: typeof entry.coms_session_id === "string" && entry.coms_session_id.trim() ? entry.coms_session_id.trim() : null,
+					explicit: entry.explicit === true,
 				});
 			}
 		}
@@ -1356,5 +1359,7 @@ export function wsHubPeersToRegistryRows(entries: Array<RegistryEntry & { projec
 		container: typeof entry.container === "string" && entry.container.trim() ? entry.container.trim() : null,
 		hostPid: Number.isInteger(entry.host_pid) && (entry.host_pid as number) > 0 ? (entry.host_pid as number) : null,
 		instanceId: typeof entry.instance_id === "string" && entry.instance_id.trim() ? entry.instance_id.trim() : null,
+		comsSessionId: typeof entry.coms_session_id === "string" && entry.coms_session_id.trim() ? entry.coms_session_id.trim() : null,
+		explicit: entry.explicit === true,
 	}));
 }

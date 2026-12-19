@@ -28,8 +28,10 @@ import {
 } from "../../../extensions/coms/coms-p2p.ts";
 import {
   WS_HUB_ENDPOINT_PREFIX,
+  fetchWsHubComsPeers,
   isWsHubEndpoint,
 } from "../../../extensions/coms/coms-registry.ts";
+import { registerComs } from "../../../extensions/coms/coms-wrapper.ts";
 import {
   CONFIRM_BRIDGE_SOCK_ENV,
   CONFIRM_BRIDGE_TOKEN_ENV,
@@ -264,22 +266,52 @@ afterEach(async () => {
 });
 
 describe("COMS & Confirm bridge over pi-ws-server (#1891)", () => {
-  it("routes coms_list, coms_send, and auto-captured replies over pi-ws-server without UDS sockets", async () => {
+  it("routes coms_peers (incl. when inactive & include_explicit), coms_send, and auto-captured replies over pi-ws-server without UDS sockets", async () => {
     const server = await startServer();
     const wsUrl = `ws://127.0.0.1:${server.port}/ws/peer`;
     const workspace = makeTmpDir("coms-ws-send-");
     const comsDir = path.join(workspace, "coms");
-    envRestorers.push(withIsolatedComsEnv(comsDir));
+    const prevWsUrl = process.env.PI_WS_URL;
+    envRestorers.push(withIsolatedComsEnv(comsDir), () => {
+      if (prevWsUrl === undefined) delete process.env.PI_WS_URL; else process.env.PI_WS_URL = prevWsUrl;
+    });
+    process.env.PI_WS_URL = wsUrl;
 
     const sender = await bootWsPeer({ name: "alpha", sessionId: "ws-alpha", project: "demo", cwd: workspace, comsDir, wsHubUrl: wsUrl });
     const receiver = await bootWsPeer({ name: "beta", sessionId: "ws-beta", project: "demo", cwd: workspace, comsDir, wsHubUrl: wsUrl });
+    await bootWsPeer({ name: "secret-peer", sessionId: "ws-secret", project: "demo", cwd: workspace, comsDir, wsHubUrl: wsUrl, explicit: true });
 
+    assert.equal(sender.tools.has("coms_list"), false);
     assert.equal(sender.runtime.getSelf()?.endpoint, `${WS_HUB_ENDPOINT_PREFIX}ws-alpha`);
     assert.equal(isWsHubEndpoint(receiver.runtime.getSelf()?.endpoint), true);
     assert.equal(fs.existsSync(path.join(comsDir, "sockets")), false);
 
-    const listRes = await sender.tools.get("coms_list").execute("c1", {});
-    assert.match(listRes.content[0].text, /beta/);
+    // Consolidated coms_peers works even from an inactive session, returns session_id/model/status, and honors include_explicit.
+    const observerTools = new Map<string, any>();
+    const observerPi: any = {
+      events: new EventEmitter(),
+      on() {},
+      registerTool(t: any) { observerTools.set(t.name, t); },
+      registerCommand() {},
+      registerShortcut() {},
+      registerMessageRenderer() {},
+      registerFlag() {},
+      getFlag() { return undefined; },
+      getActiveTools: () => [...observerTools.keys()],
+      setActiveTools() {},
+    };
+    const obs = registerComs(observerPi, { comsDir, allowSubagentChild: true, registerSignalHandlers: false });
+    runtimes.push(obs.runtime);
+    assert.equal(observerTools.has("coms_list"), false);
+    const defaultPeers = await observerTools.get("coms_peers").execute("p1", { project: "demo" });
+    assert.match(defaultPeers.content[0].text, /beta/);
+    assert.match(defaultPeers.content[0].text, /id:ws-beta/);
+    assert.match(defaultPeers.content[0].text, /model:test\/test-model/);
+    assert.doesNotMatch(defaultPeers.content[0].text, /secret-peer/);
+    const withExplicit = await observerTools.get("coms_peers").execute("p2", { project: "demo", include_explicit: true });
+    assert.match(withExplicit.content[0].text, /secret-peer/);
+    const hubFetched = await fetchWsHubComsPeers({ project: "demo", wsHubUrl: wsUrl });
+    assert.equal(hubFetched?.length, 3);
 
     const sendRes = await sender.tools.get("coms_send").execute("c2", { target: "beta", prompt: "ping over ws" });
     assert.equal(sendRes.details.target, "beta");

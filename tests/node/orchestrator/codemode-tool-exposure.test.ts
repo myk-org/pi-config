@@ -193,7 +193,6 @@ describe("Pi 1.6 tool exposure, namespaces, and annotations (#1451)", () => {
         coms_peers: ro,
         coms_peer_spawn: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
         coms_peer_kill: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: false },
-        coms_list: ro,
         coms_send: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
         coms_broadcast: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
         coms_history: ro,

@@ -74,13 +74,16 @@ const log = createLogger("coms-peers");
 export interface PeerFilter {
   project?: string | null;
   name?: string | null;
+  /** When `false`, excludes `--explicit` peers. Defaults to `true` (no explicit filtering). */
+  includeExplicit?: boolean;
 }
 
-/** Apply the optional `project` / `name` filters. No filter means every peer on the machine. */
+/** Apply the optional `project` / `name` / `includeExplicit` filters. No filter means every peer on the machine. */
 export function filterRegistry(rows: RegistryRow[], filter: PeerFilter = {}): RegistryRow[] {
   return rows.filter((row) => {
     if (filter.project && row.project !== filter.project) return false;
     if (filter.name && row.name !== filter.name) return false;
+    if (filter.includeExplicit === false && row.explicit === true) return false;
     return true;
   });
 }
@@ -125,8 +128,15 @@ export function formatPeerTable(rows: RegistryRow[]): string {
       const runtime = isPeerSandboxed(row)
         ? (container ? ` 🐳 ${sanitizePeerText(container, 48)}` : " 🐳")
         : " 💻";
+      const sessionPart = row.comsSessionId ? ` id:${sanitizePeerText(row.comsSessionId, 64)}` : "";
+      const modelLabel = row.provider && row.model
+        ? `${row.provider}/${row.model}`
+        : (row.model || "");
+      const modelPart = modelLabel ? ` model:${sanitizePeerText(modelLabel, 64)}` : "";
+      const purposeClean = row.purpose ? sanitizePeerText(row.purpose, 120) : "";
+      const purposePart = purposeClean ? ` · ${purposeClean}` : "";
       // #1084: peer-supplied text is sanitized before it reaches a terminal.
-      return `● ${sanitizePeerText(row.name, 40)} · ${sanitizePeerText(row.project, 40)} (${state}${queue}${ctx}${pid}${runtime})${formatWorkloadSuffix(row.workload)} — ${sanitizePeerText(row.cwd, 120) || "?"}`;
+      return `● ${sanitizePeerText(row.name, 40)} · ${sanitizePeerText(row.project, 40)} (${state}${queue}${ctx}${pid}${runtime})${formatWorkloadSuffix(row.workload)}${sessionPart}${modelPart} — ${sanitizePeerText(row.cwd, 120) || "?"}${purposePart}`;
     });
   const busyCount = rows.filter((row) => isPeerBusy(row)).length;
   const busyHeader = busyCount > 0 ? ` (${busyCount} busy)` : "";
