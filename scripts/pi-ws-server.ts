@@ -30,6 +30,7 @@ import {
 } from "../extensions/shared/ws-hub-protocol.ts";
 import { WsHubTokenStore, extractBearerToken, type WsHubTokenMetadata } from "./ws-hub/auth.ts";
 import { createWsHub, type WsHub, type WsHubDomainHandler } from "./ws-hub/hub.ts";
+import { createRuntimeHandler, type RuntimeDomainHandler } from "./ws-hub/runtime-handler.ts";
 import { createSessionsHandler, type SessionsDomainHandler } from "./ws-hub/sessions-handler.ts";
 
 const log = createLogger("pi-ws-server");
@@ -56,6 +57,7 @@ export interface PiWsServerHandle {
   readonly hub: WsHub;
   readonly tokenStore: WsHubTokenStore;
   readonly sessionsHandler: SessionsDomainHandler;
+  readonly runtimeHandler: RuntimeDomainHandler;
   stop(): Promise<void>;
 }
 
@@ -198,7 +200,7 @@ function cleanupLockfile(lockfilePath: string, expectedPid: number): void {
 
 function isAllowedHostHeader(hostHeader: string | undefined, bind: string, pathname: string): boolean {
   if (isValidDaemonHostHeader(hostHeader, bind)) return true;
-  if (pathname === "/api/health") {
+  if (pathname === "/api/health" || pathname === "/ws/peer") {
     const hostname = extractHostnameFromHostHeader(hostHeader);
     if (hostname === "host.containers.internal") return true;
   }
@@ -227,7 +229,11 @@ export async function startPiWsServer(opts: StartPiWsServerOptions = {}): Promis
   const sessionsHandler = createSessionsHandler({
     broadcastEvent: (ev) => hub.broadcastEvent(ev),
   });
+  const runtimeHandler = createRuntimeHandler({
+    broadcastEvent: (ev) => hub.broadcastEvent(ev),
+  });
   hub.registerHandler(sessionsHandler);
+  hub.registerHandler(runtimeHandler);
   for (const extraHandler of opts.handlers ?? []) {
     hub.registerHandler(extraHandler);
   }
@@ -530,6 +536,7 @@ export async function startPiWsServer(opts: StartPiWsServerOptions = {}): Promis
     hub,
     tokenStore,
     sessionsHandler,
+    runtimeHandler,
     stop,
   };
 }

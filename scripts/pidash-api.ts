@@ -44,6 +44,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { fileURLToPath } from "node:url";
+import type { RuntimeCronSnapshot } from "./ws-hub/runtime-handler.ts";
 
 import {
   DEFAULT_BIND_ADDRESS,
@@ -174,6 +175,7 @@ export interface PidashApiDeps {
   getBrowserCount: () => number;
   getAsyncAgents: () => Iterable<ActiveAsyncAgentInfo>;
   getSyncAgents?: () => Iterable<ActiveAsyncAgentInfo>;
+  getLiveCrons?: () => Iterable<RuntimeCronSnapshot>;
   getStartupError?: () => string | null;
   getDiscordStatus?: (cwd?: string | null) => DiscordGuildStatusSnapshot | null;
   getDecisionModelStats?: () => DecisionModelRuntimeStats | null;
@@ -1387,24 +1389,73 @@ export function collectAgents(
   };
 }
 
-export function collectCrons(cwd: string) {
+export function collectCrons(cwd: string, liveSnapshots?: Iterable<RuntimeCronSnapshot>) {
   const storePath = path.join(cwd, ".pi", "cron", "crons.json");
   const outcome = readDurableCronStoreOutcome(storePath);
   const rawTasks = outcome.status === "ok" ? outcome.tasks : [];
 
-  const crons = rawTasks.map((t) => ({
-    id: t.id,
-    description: t.description,
-    intervalSeconds: typeof t.intervalMs === "number" ? Math.round(t.intervalMs / 1000) : null,
-    atHour: typeof t.atHour === "number" ? t.atHour : null,
-    atMinute: typeof t.atMinute === "number" ? t.atMinute : null,
-    persist: t.scope === "project",
-    paused: Boolean(t.paused),
-    quietOnNoop: Boolean(t.quiet_on_noop),
-    lastOutcome: t.lastOutcome ?? null,
-    lastRunAt: typeof t.lastRun === "number" ? new Date(t.lastRun).toISOString() : null,
-    runCount: typeof t.runCount === "number" ? t.runCount : 0,
-  }));
+  const seenIds = new Set<string>();
+  const crons: Array<{
+    id: string;
+    description: string;
+    intervalSeconds: number | null;
+    atHour: number | null;
+    atMinute: number | null;
+    persist: boolean;
+    paused: boolean;
+    quietOnNoop: boolean;
+    lastOutcome: string | null;
+    lastRunAt: string | null;
+    runCount: number;
+    schedule?: string;
+    scope?: string;
+    sessionId?: string;
+  }> = rawTasks.map((t) => {
+    seenIds.add(t.id);
+    seenIds.add(`project:${t.id}`);
+    return {
+      id: t.id,
+      description: t.description,
+      intervalSeconds: typeof t.intervalMs === "number" ? Math.round(t.intervalMs / 1000) : null,
+      atHour: typeof t.atHour === "number" ? t.atHour : null,
+      atMinute: typeof t.atMinute === "number" ? t.atMinute : null,
+      persist: t.scope === "project",
+      paused: Boolean(t.paused),
+      quietOnNoop: Boolean(t.quiet_on_noop),
+      lastOutcome: t.lastOutcome ?? null,
+      lastRunAt: typeof t.lastRun === "number" ? new Date(t.lastRun).toISOString() : null,
+      runCount: typeof t.runCount === "number" ? t.runCount : 0,
+    };
+  });
+
+  if (liveSnapshots) {
+    const resolvedCwd = path.resolve(cwd);
+    for (const snap of liveSnapshots) {
+      if (!snap || path.resolve(snap.cwd) !== resolvedCwd) continue;
+      for (const t of snap.tasks) {
+        if (!t?.id || seenIds.has(t.id)) continue;
+        const bareId = t.id.startsWith("project:") ? t.id.slice("project:".length) : t.id;
+        if (t.scope === "project" && seenIds.has(bareId)) continue;
+        seenIds.add(t.id);
+        crons.push({
+          id: t.id,
+          description: t.description ?? "",
+          intervalSeconds: null,
+          atHour: null,
+          atMinute: null,
+          persist: t.scope === "project",
+          paused: Boolean(t.paused),
+          quietOnNoop: Boolean(t.quiet_on_noop),
+          lastOutcome: t.lastOutcome ?? null,
+          lastRunAt: typeof t.lastRun === "number" ? new Date(t.lastRun).toISOString() : null,
+          runCount: typeof t.runCount === "number" ? t.runCount : 0,
+          ...(t.schedule ? { schedule: t.schedule } : {}),
+          ...(t.scope ? { scope: t.scope } : {}),
+          sessionId: snap.sessionId,
+        });
+      }
+    }
+  }
 
   const paused = crons.filter((c) => c.paused).length;
   return {
@@ -3625,7 +3676,7 @@ export function createPidashApiRouter(deps: PidashApiDeps) {
           return;
         }
         case "/api/crons": {
-          sendJson(res, 200, collectCrons(cwd));
+          sendJson(res, 200, collectCrons(cwd, deps.getLiveCrons?.()));
           return;
         }
         case "/api/settings": {
@@ -3682,7 +3733,7 @@ export function createPidashApiRouter(deps: PidashApiDeps) {
           const peers = collectPeers(deps, projectParam, cwd);
           const tasksRes = collectTasks(cwd, sessionParam, "all", env);
           const agents = collectAgents(deps, sessionParam, cwd, { remoteCaller });
-          const crons = collectCrons(cwd);
+          const crons = collectCrons(cwd, deps.getLiveCrons?.());
           const settingsAll = collectSettings(cwd, null, null);
           const settingsOverrides = settingsAll.settings.filter((s) => s.source !== "D");
           const memory = collectMemory(cwd, deps, { remoteCaller });

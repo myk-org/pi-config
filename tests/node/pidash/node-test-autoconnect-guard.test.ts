@@ -198,7 +198,7 @@ describe("NODE_TEST_CONTEXT PiDash auto-connect guard (#1653)", () => {
   it("connects to an explicitly passed isolated test port even when ambient Podman bridge env is inherited", async () => {
     const dir = makeTempDir("pidash-guard-explicit-port-");
     const server = createServer((_req, res) => { res.end(JSON.stringify({ status: "ok" })); });
-    const sockets = new WebSocketServer({ server, path: "/ws/pi" });
+    const sockets = new WebSocketServer({ server, path: "/ws/peer" });
     const restoreEnv = saveAndSetEnv({
       NODE_TEST_CONTEXT: "child-v8",
       PI_SUBAGENT_CHILD: undefined,
@@ -230,7 +230,11 @@ describe("NODE_TEST_CONTEXT PiDash auto-connect guard (#1653)", () => {
         timer.unref();
         sockets.once("connection", (ws) => {
           ws.on("message", (raw) => {
-            const parsed = JSON.parse(raw.toString()) as Record<string, unknown>;
+            const outer = JSON.parse(raw.toString()) as Record<string, unknown>;
+            const parsed =
+              outer.type === "event" && outer.domain === "runtime" && outer.event === "pi.frame" && outer.payload && typeof outer.payload === "object"
+                ? (outer.payload as Record<string, unknown>)
+                : outer;
             if (parsed.type === "register") {
               clearTimeout(timer);
               resolve(parsed);
@@ -262,7 +266,7 @@ describe("NODE_TEST_CONTEXT PiDash auto-connect guard (#1653)", () => {
   it("prefers isolated temp settings pidash_port over inherited Podman bridge sock under NODE_TEST_CONTEXT", async () => {
     const dir = makeTempDir("pidash-guard-temp-settings-");
     const server = createServer((_req, res) => { res.end(JSON.stringify({ status: "ok" })); });
-    const sockets = new WebSocketServer({ server, path: "/ws/pi" });
+    const sockets = new WebSocketServer({ server, path: "/ws/peer" });
     const restoreEnv = saveAndSetEnv({
       NODE_TEST_CONTEXT: "child-v8",
       PI_SUBAGENT_CHILD: undefined,
@@ -296,7 +300,11 @@ describe("NODE_TEST_CONTEXT PiDash auto-connect guard (#1653)", () => {
         timer.unref();
         sockets.once("connection", (ws) => {
           ws.on("message", (raw) => {
-            const parsed = JSON.parse(raw.toString()) as Record<string, unknown>;
+            const outer = JSON.parse(raw.toString()) as Record<string, unknown>;
+            const parsed =
+              outer.type === "event" && outer.domain === "runtime" && outer.event === "pi.frame" && outer.payload && typeof outer.payload === "object"
+                ? (outer.payload as Record<string, unknown>)
+                : outer;
             if (parsed.type === "register") {
               clearTimeout(timer);
               resolve(parsed);
@@ -350,7 +358,7 @@ describe("NODE_TEST_CONTEXT PiDash auto-connect guard (#1653)", () => {
   it("ignores an inherited non-loopback PI_PIDASH_HOST when given an explicit isolated test port", async () => {
     const dir = makeTempDir("pidash-guard-explicit-host-");
     const server = createServer((_req, res) => { res.end(JSON.stringify({ status: "ok" })); });
-    const sockets = new WebSocketServer({ server, path: "/ws/pi" });
+    const sockets = new WebSocketServer({ server, path: "/ws/peer" });
     const restoreEnv = saveAndSetEnv({
       NODE_TEST_CONTEXT: "child-v8",
       PI_SUBAGENT_CHILD: undefined,
@@ -382,7 +390,11 @@ describe("NODE_TEST_CONTEXT PiDash auto-connect guard (#1653)", () => {
         timer.unref();
         sockets.once("connection", (ws) => {
           ws.on("message", (raw) => {
-            const parsed = JSON.parse(raw.toString()) as Record<string, unknown>;
+            const outer = JSON.parse(raw.toString()) as Record<string, unknown>;
+            const parsed =
+              outer.type === "event" && outer.domain === "runtime" && outer.event === "pi.frame" && outer.payload && typeof outer.payload === "object"
+                ? (outer.payload as Record<string, unknown>)
+                : outer;
             if (parsed.type === "register") {
               clearTimeout(timer);
               resolve(parsed);

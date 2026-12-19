@@ -88,13 +88,21 @@ async function closeServer(server: Server, sockets?: WebSocketServer): Promise<v
   if (server.listening) await new Promise<void>((resolve) => server.close(() => resolve()));
 }
 
+function unwrapRuntimeFrame(raw: Buffer): Record<string, unknown> {
+  const outer = JSON.parse(raw.toString()) as Record<string, unknown>;
+  if (outer.type === "event" && outer.domain === "runtime" && outer.event === "pi.frame" && outer.payload && typeof outer.payload === "object") {
+    return outer.payload as Record<string, unknown>;
+  }
+  return outer;
+}
+
 function waitForFrame(sockets: WebSocketServer, predicate: (p: Record<string, unknown>) => boolean, timeoutMs = 3000): Promise<Record<string, unknown>> {
   return new Promise((resolve, reject) => {
     const timer = setTimeout(() => reject(new Error("timed out waiting for frame")), timeoutMs);
     timer.unref();
     const attach = (socket: { on: (ev: string, fn: (raw: Buffer) => void) => void }) => {
       socket.on("message", (raw) => {
-        const parsed = JSON.parse(raw.toString()) as Record<string, unknown>;
+        const parsed = unwrapRuntimeFrame(raw);
         if (predicate(parsed)) { clearTimeout(timer); resolve(parsed); }
       });
     };
@@ -128,7 +136,7 @@ describe("isPidashConnectableCtx & registration identity (#1470)", () => {
   it("populates coms flags for supervised rpc, omits them for non-COMS tui, and preserves null clear across stop+reconnect", async () => {
     const dir = makeTempDir("pidash-coms-reg-");
     const server = createServer((_req, res) => { res.end(JSON.stringify({ status: "ok" })); });
-    const sockets = new WebSocketServer({ server, path: "/ws/pi" });
+    const sockets = new WebSocketServer({ server, path: "/ws/peer" });
     const prevChild = process.env.PI_SUBAGENT_CHILD;
     const prevSupervised = process.env.PI_COMS_SUPERVISED_PEER;
     const hRpc = createHarness({ coms: true, cname: "worker-1", purpose: "reviews", project: "pi-config" });
@@ -169,7 +177,7 @@ describe("isPidashConnectableCtx & registration identity (#1470)", () => {
       const secondRegP = new Promise<Record<string, unknown>>((resolve, reject) => {
         const onConn = (socket: import("ws").WebSocket) => {
           socket.on("message", (raw) => {
-            const parsed = JSON.parse(raw.toString()) as Record<string, unknown>;
+            const parsed = unwrapRuntimeFrame(raw as Buffer);
             if (parsed.type === "register" && parsed.cwd === stopCtx.cwd) {
               clearTimeout(t);
               sockets.off("connection", onConn);
@@ -211,7 +219,7 @@ describe("isPidashConnectableCtx & registration identity (#1470)", () => {
   it("snapshots PI_PEER_CNAME and PI_PEER_PURPOSE into the initial PiDash register frame", async () => {
     const dir = makeTempDir("pidash-env-purpose-");
     const server = createServer((_req, res) => { res.end(JSON.stringify({ status: "ok" })); });
-    const sockets = new WebSocketServer({ server, path: "/ws/pi" });
+    const sockets = new WebSocketServer({ server, path: "/ws/peer" });
     const prevChild = process.env.PI_SUBAGENT_CHILD;
     const prevSupervised = process.env.PI_COMS_SUPERVISED_PEER;
     const prevCname = process.env.PI_PEER_CNAME;
@@ -257,7 +265,7 @@ describe("pidash supervised rpc reconnect paths (#1470)", () => {
     await closeServer(probe);
 
     const server = createServer((_req, res) => { res.end(JSON.stringify({ status: "ok" })); });
-    const sockets = new WebSocketServer({ server, path: "/ws/pi" });
+    const sockets = new WebSocketServer({ server, path: "/ws/peer" });
     const prevChild = process.env.PI_SUBAGENT_CHILD;
     const prevSupervised = process.env.PI_COMS_SUPERVISED_PEER;
     const hPoll = createHarness({ coms: true, cname: "peer-poll", project: "pi-config" });
@@ -296,7 +304,7 @@ describe("pidash supervised rpc reconnect paths (#1470)", () => {
   it("skips pidash and pidiff connections for unsupervised rpc and non-connectable modes", async () => {
     const dir = makeTempDir("pidash-skip-modes-");
     const server = createServer((_req, res) => { res.end(JSON.stringify({ status: "ok" })); });
-    const sockets = new WebSocketServer({ server, path: "/ws/pi" });
+    const sockets = new WebSocketServer({ server, path: "/ws/peer" });
     const prevChild = process.env.PI_SUBAGENT_CHILD;
     const prevSupervised = process.env.PI_COMS_SUPERVISED_PEER;
     let connections = 0;
@@ -434,7 +442,7 @@ describe("supervised peer periodic status scaling (#1470)", () => {
 
     const dir = makeTempDir("pidash-multi-peer-perf-");
     const server = createServer((_req, res) => { res.end(JSON.stringify({ status: "ok" })); });
-    const sockets = new WebSocketServer({ server, path: "/ws/pi" });
+    const sockets = new WebSocketServer({ server, path: "/ws/peer" });
     const prevChild = process.env.PI_SUBAGENT_CHILD;
     const prevSupervised = process.env.PI_COMS_SUPERVISED_PEER;
     let gitCalls = 0;
@@ -454,7 +462,7 @@ describe("supervised peer periodic status scaling (#1470)", () => {
         const t = setTimeout(() => reject(new Error("timeout")), 3000);
         t.unref();
         sockets.on("connection", (s) => s.on("message", (r) => {
-          if (JSON.parse(r.toString()).type === "register" && ++regs === peers.length) { clearTimeout(t); resolve(); }
+          if (unwrapRuntimeFrame(r as Buffer).type === "register" && ++regs === peers.length) { clearTimeout(t); resolve(); }
         }));
       });
       const fetchGitStatus = async () => { gitCalls++; await new Promise((r) => setTimeout(r, 15)); return { branch: "main", dirty: false, changes: 0 }; };
@@ -480,7 +488,7 @@ describe("supervised peer periodic status scaling (#1470)", () => {
   it("throttles RPC git polls, invalidates cache on session switch/shutdown+new, and drops stale switch scans", async () => {
     const dir = makeTempDir("pidash-rpc-cache-");
     const server = createServer((_req, res) => { res.end(JSON.stringify({ status: "ok" })); });
-    const sockets = new WebSocketServer({ server, path: "/ws/pi" });
+    const sockets = new WebSocketServer({ server, path: "/ws/peer" });
     const prevChild = process.env.PI_SUBAGENT_CHILD;
     const prevSupervised = process.env.PI_COMS_SUPERVISED_PEER;
     let currentChanges = 0;

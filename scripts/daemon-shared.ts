@@ -253,6 +253,10 @@ export interface DaemonServerOptions {
   originPattern?: RegExp;
   /** When true, restrict `/ws/pi` upgrades strictly to loopback clients even when bound non-loopback. */
   loopbackOnlyPiWs?: boolean;
+  /** When true, disable the legacy `/ws/pi` WebSocket endpoint (used when `pi-ws-server` is the live source). */
+  disablePiWs?: boolean;
+  /** Register process signal handlers in `start()` (default: true; set false in tests). */
+  registerSignalHandlers?: boolean;
   /** Optional async cleanup hook awaited on SIGTERM/SIGINT (bounded by shutdownTimeoutMs). */
   onShutdown?: () => Promise<void> | void;
   /** Max time to wait for onShutdown before exiting on SIGTERM/SIGINT (default: 2000ms). */
@@ -271,9 +275,13 @@ export function createDaemonServer(opts: DaemonServerOptions) {
     listenAddress = DEFAULT_BIND_ADDRESS,
     originPattern,
     loopbackOnlyPiWs = false,
+    disablePiWs = false,
+    registerSignalHandlers = true,
     onShutdown,
     shutdownTimeoutMs = 2000,
   } = opts;
+
+  let actualPort = port;
 
   const piClients = new Map<string, any>();
   const browserClients = new Set<any>();
@@ -322,7 +330,7 @@ export function createDaemonServer(opts: DaemonServerOptions) {
       res.end(JSON.stringify({
         status: startupError ? "degraded" : "ok",
         ...(startupError ? { startupError } : {}),
-        port, bind: listenAddress, sessions: piClients.size, browsers: browserClients.size, uptime: process.uptime(),
+        port: actualPort, bind: listenAddress, sessions: piClients.size, browsers: browserClients.size, uptime: process.uptime(),
       }));
       return;
     }
@@ -357,8 +365,8 @@ export function createDaemonServer(opts: DaemonServerOptions) {
 
   // ── Pi WebSocket ────────────────────────────────────────────────
 
-  const piWss = new WebSocket.Server({ noServer: true });
-  piWss.on("connection", (ws: any, req?: IncomingMessage) => {
+  const piWss = disablePiWs ? null : new WebSocket.Server({ noServer: true });
+  piWss?.on("connection", (ws: any, req?: IncomingMessage) => {
     let piClient: any = null;
     if (onPiConnect) onPiConnect(ws, req);
 
@@ -446,7 +454,7 @@ export function createDaemonServer(opts: DaemonServerOptions) {
       socket.destroy();
       return;
     }
-    if (url.pathname === "/ws/pi") {
+    if (url.pathname === "/ws/pi" && piWss) {
       if (
         loopbackOnlyPiWs &&
         !isLocalHostClient(req.socket?.remoteAddress, listenAddress, req.socket?.localAddress)
@@ -468,12 +476,14 @@ export function createDaemonServer(opts: DaemonServerOptions) {
 
   // ── Ping interval ──────────────────────────────────────────────
 
-  const pingInterval = setInterval(() => {
-    for (const [, client] of piClients) {
-      if (client.ws) { try { client.ws.ping(); } catch {} }
-    }
-  }, 30000);
-  if (pingInterval.unref) pingInterval.unref();
+  const pingInterval = disablePiWs
+    ? null
+    : setInterval(() => {
+        for (const [, client] of piClients) {
+          if (client.ws && typeof client.ws.ping === "function") { try { client.ws.ping(); } catch {} }
+        }
+      }, 30000);
+  if (pingInterval?.unref) pingInterval.unref();
 
   // ── Broadcast helpers ──────────────────────────────────────────
 
@@ -511,8 +521,10 @@ export function createDaemonServer(opts: DaemonServerOptions) {
   function start(afterListen?: () => void) {
     onListening = afterListen ?? null;
     server.listen(port, listenAddress, () => {
-      const listenUrl = `http://${formatHostForUrl(listenAddress)}:${port}`;
-      const reachable = resolveReachableUrl({ bind: listenAddress, port });
+      const addr = server.address();
+      if (addr && typeof addr === "object") actualPort = addr.port;
+      const listenUrl = `http://${formatHostForUrl(listenAddress)}:${actualPort}`;
+      const reachable = resolveReachableUrl({ bind: listenAddress, port: actualPort });
       const logLine = isWildcardBindAddress(listenAddress)
         ? `listening on ${listenUrl} (reachable at ${reachable.url})`
         : `listening on ${listenUrl}`;
@@ -538,30 +550,55 @@ export function createDaemonServer(opts: DaemonServerOptions) {
       return;
     });
 
-    let shuttingDown = false;
-    const handleShutdownSignal = () => {
-      if (shuttingDown) return;
-      shuttingDown = true;
-      server.close();
-      const finish = () => { process.exit(0); };
-      if (!onShutdown) {
-        finish();
-        return;
-      }
-      const forceExitTimer = setTimeout(finish, Math.max(0, shutdownTimeoutMs));
-      if (forceExitTimer.unref) forceExitTimer.unref();
-      Promise.resolve()
-        .then(() => onShutdown())
-        .catch((error: any) => { daemonLog.warn("onShutdown error", error); })
-        .finally(() => {
-          clearTimeout(forceExitTimer);
+    if (registerSignalHandlers) {
+      let shuttingDown = false;
+      const handleShutdownSignal = () => {
+        if (shuttingDown) return;
+        shuttingDown = true;
+        server.close();
+        const finish = () => { process.exit(0); };
+        if (!onShutdown) {
           finish();
-        });
-    };
+          return;
+        }
+        const forceExitTimer = setTimeout(finish, Math.max(0, shutdownTimeoutMs));
+        if (forceExitTimer.unref) forceExitTimer.unref();
+        Promise.resolve()
+          .then(() => onShutdown())
+          .catch((error: any) => { daemonLog.warn("onShutdown error", error); })
+          .finally(() => {
+            clearTimeout(forceExitTimer);
+            finish();
+          });
+      };
 
-    process.on("SIGHUP", () => {});
-    process.on("SIGTERM", handleShutdownSignal);
-    process.on("SIGINT", handleShutdownSignal);
+      process.on("SIGHUP", () => {});
+      process.on("SIGTERM", handleShutdownSignal);
+      process.on("SIGINT", handleShutdownSignal);
+    }
+  }
+
+  async function stop(): Promise<void> {
+    if (pingInterval) clearInterval(pingInterval);
+    for (const browser of browserClients) {
+      try { browser.close(1001, "Server shutting down"); } catch {}
+    }
+    browserClients.clear();
+    await new Promise<void>((resolve) => {
+      const closeServer = () => {
+        if (server.listening) server.close(() => resolve());
+        else resolve();
+      };
+      browserWss.close(() => {
+        if (piWss) piWss.close(closeServer);
+        else closeServer();
+      });
+    });
+    if (onShutdown) {
+      await Promise.resolve(onShutdown()).catch((error: any) => {
+        daemonLog.warn("onShutdown error", error);
+      });
+    }
   }
 
   return {
@@ -573,7 +610,9 @@ export function createDaemonServer(opts: DaemonServerOptions) {
     sendToMatchingBrowsers,
     piWss,
     browserWss,
+    getPort: () => actualPort,
     getStartupError: () => startupError,
     start,
+    stop,
   };
 }

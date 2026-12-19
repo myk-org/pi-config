@@ -6,15 +6,43 @@
 
 import { spawn } from "node:child_process";
 import * as fs from "node:fs";
+import * as os from "node:os";
 import * as path from "node:path";
 import { createRequire } from "node:module";
 import { getSetting } from "./project-settings.js";
+import { formatHostForUrl, parseBindAddress, resolveLocalProbeHost } from "../shared/lan-host.js";
 import { createLogger } from "../shared/logger.js";
+import { DEFAULT_PI_WS_PORT } from "../shared/ws-hub-protocol.js";
 import { extractAsyncFallbackOutput } from "./async-status-parse.js";
 import { archiveReviewerOutput } from "./reviewer-output-archive.js";
 import { createModelUsageAccumulator } from "./usage-recording.js";
 
 const log = createLogger("async_agents");
+
+function resolvePiWsClientUrl(cwd: string): string {
+  const explicitUrl = process.env.PI_WS_URL?.trim();
+  if (explicitUrl) return explicitUrl;
+  const envPort = Number(process.env.PI_WS_PORT);
+  const envBind = parseBindAddress(process.env.PI_WS_BIND);
+  if (Number.isInteger(envPort) && envPort > 0 && envPort <= 65535) {
+    const host = resolveLocalProbeHost(envBind ?? "127.0.0.1");
+    return `ws://${formatHostForUrl(host)}:${envPort}/ws/client`;
+  }
+  const lockPath = process.env.PI_WS_LOCKFILE?.trim() || path.join(os.homedir(), ".pi", "pi-ws-server.lock");
+  try {
+    const raw = JSON.parse(fs.readFileSync(lockPath, "utf8"));
+    const lockPort = Number(raw?.port);
+    if (Number.isInteger(lockPort) && lockPort > 0 && lockPort <= 65535) {
+      const host = resolveLocalProbeHost(parseBindAddress(raw?.bind) ?? "127.0.0.1");
+      return `ws://${formatHostForUrl(host)}:${lockPort}/ws/client`;
+    }
+  } catch { /* fall back to settings/default */ }
+  const settingPort = Number(getSetting(cwd, "pi_ws_port"));
+  const port = Number.isInteger(settingPort) && settingPort > 0 && settingPort <= 65535 ? settingPort : DEFAULT_PI_WS_PORT;
+  const settingBind = parseBindAddress(getSetting(cwd, "pi_ws_bind"));
+  const host = resolveLocalProbeHost(settingBind ?? "127.0.0.1");
+  return `ws://${formatHostForUrl(host)}:${port}/ws/client`;
+}
 
 interface RunConfig {
   id: string;
@@ -90,21 +118,33 @@ async function run(config: RunConfig): Promise<void> {
 
   const outputStream = fs.createWriteStream(outputPath, { flags: "w", mode: 0o600 });
 
-  // Connect to pidash server to stream events
-  const pidashPort = getSetting(config.cwd, "pidash_port");
-  let pidashWs: any = null;
-  const pidashLog = path.join(config.workerDir, "pidash-ws.log");
-  fs.writeFileSync(pidashLog, `START port=${pidashPort} id=${config.id}\n`);
+  // Connect to pi-ws-server /ws/client to stream async worker events
+  const piWsUrl = resolvePiWsClientUrl(config.cwd);
+  let wsHubConn: any = null;
+  const sendRuntimeAsyncEvent = (event: "async.register" | "async.event" | "async.complete", payload: Record<string, unknown>): void => {
+    if (wsHubConn?.readyState !== 1) return;
+    try {
+      wsHubConn.send(JSON.stringify({
+        type: "event",
+        domain: "runtime",
+        event,
+        ...(config.sessionId ? { sessionId: config.sessionId } : {}),
+        payload,
+        ts: new Date().toISOString(),
+      }));
+    } catch (e: any) {
+      log.debug("async_ws_send_failed", { event, id: config.id, error: e?.message ?? String(e) });
+    }
+  };
   try {
     const _require = createRequire(import.meta.url);
-    fs.appendFileSync(pidashLog, `require ok, importing ws\n`);
     const WebSocket = _require("ws");
-    fs.appendFileSync(pidashLog, `ws loaded, connecting...\n`);
-    pidashWs = new WebSocket(`ws://127.0.0.1:${pidashPort}/ws/async`);
-    pidashWs.on("open", () => {
-      fs.appendFileSync(pidashLog, `connected!\n`);
-      pidashWs.send(JSON.stringify({
-        type: "async_register",
+    const token = process.env.PI_WS_TOKEN?.trim();
+    const wsOpts = token ? { headers: { Authorization: `Bearer ${token}` } } : undefined;
+    wsHubConn = new WebSocket(piWsUrl, wsOpts);
+    wsHubConn.on("open", () => {
+      log.debug("async_ws_connected", { id: config.id, url: piWsUrl });
+      sendRuntimeAsyncEvent("async.register", {
         id: config.id,
         name: config.name || config.agent,
         agent: config.agent,
@@ -115,11 +155,13 @@ async function run(config: RunConfig): Promise<void> {
         piSessionId: config.piSessionId ?? null,
         taskId: config.taskId ?? null,
         startedAt,
-      }));
+      });
     });
-    pidashWs.on("error", (e: any) => { fs.appendFileSync(pidashLog, `error: ${e.message}\n`); });
+    wsHubConn.on("error", (e: any) => {
+      log.debug("async_ws_error", { id: config.id, error: e?.message ?? String(e) });
+    });
   } catch (e: any) {
-    fs.appendFileSync(pidashLog, `CATCH: ${e.message}\n${e.stack}\n`);
+    log.warn("async_ws_init_failed", { id: config.id, error: e?.message ?? String(e) });
   }
 
   let lineCount = 0;
@@ -212,10 +254,8 @@ async function run(config: RunConfig): Promise<void> {
           // Extract final output, usage, and terminal error state from stream events inline
           processStreamEvent(ev);
 
-          // Forward events to pidash
-          if (pidashWs?.readyState === 1) {
-            pidashWs.send(JSON.stringify({ type: "async_event", id: config.id, event: ev }));
-          }
+          // Forward events to pi-ws-server
+          sendRuntimeAsyncEvent("async.event", { id: config.id, event: ev });
         } catch (e: any) { log.warn(`event processing skipped: ${e?.message || e}`); }
       }
 
@@ -248,9 +288,7 @@ async function run(config: RunConfig): Promise<void> {
     try {
       const ev = JSON.parse(lineBuf.trim());
       processStreamEvent(ev);
-      if (pidashWs?.readyState === 1) {
-        pidashWs.send(JSON.stringify({ type: "async_event", id: config.id, event: ev }));
-      }
+      sendRuntimeAsyncEvent("async.event", { id: config.id, event: ev });
     } catch (e: any) { log.error(`final line parse failed: ${e?.message || e}`); }
   }
 
@@ -348,9 +386,7 @@ async function run(config: RunConfig): Promise<void> {
                     retryErrorMessage = ev.finalError.trim();
                   }
                 }
-                if (pidashWs?.readyState === 1) {
-                  pidashWs.send(JSON.stringify({ type: "async_event", id: config.id, event: ev }));
-                }
+                sendRuntimeAsyncEvent("async.event", { id: config.id, event: ev });
               } catch { /* skip */ }
             }
             resolve(code);
@@ -401,15 +437,14 @@ async function run(config: RunConfig): Promise<void> {
   status.outputLines = lineCount;
   writeJson(statusPath, status);
 
-  // Notify pidash of completion and close
-  if (pidashWs?.readyState === 1) {
-    pidashWs.send(JSON.stringify({
-      type: "async_complete",
+  // Notify pi-ws-server of completion and close
+  if (wsHubConn?.readyState === 1) {
+    sendRuntimeAsyncEvent("async.complete", {
       id: config.id,
       success: succeeded,
       ...(terminalErrorDetail ? { error: terminalErrorDetail } : {}),
-    }));
-    pidashWs.close();
+    });
+    try { wsHubConn.close(); } catch {}
   }
 
   // End the output stream after all retries are done

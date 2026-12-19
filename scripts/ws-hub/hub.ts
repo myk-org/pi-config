@@ -50,20 +50,36 @@ export interface WsHubEventInput {
   sessionId?: string;
   payload?: unknown;
   ts?: string;
+  /**
+   * Optional per-client delivery/redaction hook for non-loopback subscribers.
+   * When omitted, remote callers receive `redactPayloadForRemote(payload)`.
+   */
+  filterForClient?: (meta: WsHubConnectionMeta) => "full" | "drop" | { payload: unknown };
+}
+
+export interface WsHubForwardRpcOptions {
+  domain: WsHubDomain;
+  method: string;
+  params?: Record<string, unknown>;
+  timeoutMs?: number;
 }
 
 export interface WsHubRpcContext {
   callerRole: WsHubRole;
   callerSessionId?: string;
+  callerConnId?: string;
   remoteCaller: boolean;
   token?: WsHubTokenMetadata | null;
   broadcastEvent: (ev: WsHubEventInput) => void;
+  forwardToPeer: (targetSessionId: string, req: WsHubForwardRpcOptions) => Promise<unknown>;
 }
 
 export interface WsHubEventContext {
   callerRole: WsHubRole;
   callerSessionId?: string;
+  callerConnId?: string;
   remoteCaller: boolean;
+  token?: WsHubTokenMetadata | null;
 }
 
 export interface WsHubHttpContext {
@@ -74,10 +90,13 @@ export interface WsHubHttpContext {
 export interface WsHubDomainHandler {
   readonly domain: WsHubDomain;
   onRpc?(ctx: WsHubRpcContext, req: WsHubRpcRequestMessage): Promise<unknown> | unknown;
-  onEvent?(ctx: WsHubEventContext, ev: WsHubEventMessage): void;
-  onPeerHello?(session: WsHubSessionRecord): void;
+  /** Return `true` to indicate the handler handled broadcasting and suppress raw hub echo. */
+  onEvent?(ctx: WsHubEventContext, ev: WsHubEventMessage): boolean | void;
+  onPeerHello?(session: WsHubSessionRecord, meta?: WsHubConnectionMeta): void;
   onSessionUpdate?(sessionId: string, patch: WsHubSessionPatch): void;
   onPeerDisconnect?(sessionId: string): void;
+  onClientDisconnect?(connId: string): void;
+  close?(): void;
   onHttpRoute?(
     url: URL,
     req: IncomingMessage,
@@ -93,19 +112,23 @@ export interface WsHubOptions {
 }
 
 interface PeerConn {
+  connId: string;
   ws: WsHubSocketLike;
   meta: WsHubConnectionMeta;
   sessionId: string | null;
 }
 
 interface ClientConn {
+  connId: string;
   ws: WsHubSocketLike;
   meta: WsHubConnectionMeta;
 }
 
 interface ForwardedRpc {
-  callerWs: WsHubSocketLike;
-  originalMsgId: string;
+  callerWs?: WsHubSocketLike;
+  originalMsgId?: string;
+  resolve?: (result: unknown) => void;
+  reject?: (err: Error & { code?: string }) => void;
   targetSessionId: string;
   timer: ReturnType<typeof setTimeout>;
 }
@@ -117,6 +140,7 @@ export interface WsHub {
   attachPeerSocket(ws: WsHubSocketLike, meta: WsHubConnectionMeta): void;
   attachClientSocket(ws: WsHubSocketLike, meta: WsHubConnectionMeta): void;
   broadcastEvent(ev: WsHubEventInput): void;
+  forwardToPeer(targetSessionId: string, req: WsHubForwardRpcOptions): Promise<unknown>;
   handleHttpRoute(url: URL, req: IncomingMessage, res: ServerResponse, ctx: WsHubHttpContext): Promise<boolean>;
   getPeerCount(): number;
   getClientCount(): number;
@@ -219,6 +243,19 @@ export function createWsHub(opts: WsHubOptions = {}): WsHub {
 
     let redactedMsg: WsHubEventMessage | null = null;
     for (const client of clients) {
+      if (ev.filterForClient) {
+        const decision = ev.filterForClient(client.meta);
+        if (decision === "drop") continue;
+        if (decision === "full") {
+          safeSend(client.ws, baseMsg);
+        } else {
+          safeSend(client.ws, {
+            ...baseMsg,
+            ...(decision.payload !== undefined ? { payload: decision.payload } : {}),
+          });
+        }
+        continue;
+      }
       if (client.meta.remoteCaller) {
         if (!redactedMsg) {
           redactedMsg = {
@@ -233,17 +270,75 @@ export function createWsHub(opts: WsHubOptions = {}): WsHub {
     }
   }
 
+  function makeCodedError(code: string, message: string): Error & { code: string } {
+    const err = new Error(message) as Error & { code: string };
+    err.code = code;
+    return err;
+  }
+
+  function forwardToPeer(targetSessionId: string, req: WsHubForwardRpcOptions): Promise<unknown> {
+    const target = peers.get(targetSessionId);
+    if (!target || target.ws.readyState !== WS_OPEN) {
+      return Promise.reject(makeCodedError("peer_offline", `Peer session "${targetSessionId}" is offline`));
+    }
+    const timeoutMs = Math.min(
+      Math.max(100, req.timeoutMs ?? defaultRpcTimeoutMs),
+      maxRpcTimeoutMs,
+    );
+    const forwardId = crypto.randomUUID();
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        const entry = forwardedRpcs.get(forwardId);
+        if (!entry) return;
+        forwardedRpcs.delete(forwardId);
+        reject(
+          makeCodedError(
+            "timeout",
+            `Forwarded RPC ${req.domain}.${req.method} to "${targetSessionId}" timed out after ${timeoutMs}ms`,
+          ),
+        );
+      }, timeoutMs);
+      if (typeof timer.unref === "function") timer.unref();
+
+      forwardedRpcs.set(forwardId, {
+        resolve,
+        reject,
+        targetSessionId,
+        timer,
+      });
+
+      const forwardedMsg: WsHubRpcRequestMessage = {
+        type: "rpc.request",
+        msgId: forwardId,
+        domain: req.domain,
+        method: req.method,
+        targetSessionId,
+        ...(req.params !== undefined ? { params: req.params } : {}),
+        timeoutMs,
+      };
+      if (!safeSend(target.ws, forwardedMsg)) {
+        clearTimeout(timer);
+        forwardedRpcs.delete(forwardId);
+        reject(makeCodedError("peer_offline", `Failed to forward RPC to peer "${targetSessionId}"`));
+      }
+    });
+  }
+
   function failForwardedForTarget(targetSessionId: string, code: string, message: string): void {
     for (const [forwardId, pending] of forwardedRpcs) {
       if (pending.targetSessionId !== targetSessionId) continue;
       clearTimeout(pending.timer);
       forwardedRpcs.delete(forwardId);
-      safeSend(pending.callerWs, {
-        type: "rpc.response",
-        msgId: pending.originalMsgId,
-        ok: false,
-        error: { code, message },
-      });
+      if (pending.reject) {
+        pending.reject(makeCodedError(code, message));
+      } else if (pending.callerWs && pending.originalMsgId) {
+        safeSend(pending.callerWs, {
+          type: "rpc.response",
+          msgId: pending.originalMsgId,
+          ok: false,
+          error: { code, message },
+        });
+      }
     }
   }
 
@@ -259,6 +354,7 @@ export function createWsHub(opts: WsHubOptions = {}): WsHub {
     callerWs: WsHubSocketLike,
     callerRole: WsHubRole,
     callerSessionId: string | undefined,
+    callerConnId: string,
     meta: WsHubConnectionMeta,
     req: WsHubRpcRequestMessage,
   ): Promise<void> {
@@ -267,9 +363,11 @@ export function createWsHub(opts: WsHubOptions = {}): WsHub {
       const ctx: WsHubRpcContext = {
         callerRole,
         callerSessionId,
+        callerConnId,
         remoteCaller: meta.remoteCaller,
         token: meta.token,
         broadcastEvent,
+        forwardToPeer,
       };
       try {
         const result = await handler.onRpc(ctx, req);
@@ -313,15 +411,17 @@ export function createWsHub(opts: WsHubOptions = {}): WsHub {
         const entry = forwardedRpcs.get(forwardId);
         if (!entry) return;
         forwardedRpcs.delete(forwardId);
-        safeSend(entry.callerWs, {
-          type: "rpc.response",
-          msgId: entry.originalMsgId,
-          ok: false,
-          error: {
-            code: "timeout",
-            message: `Forwarded RPC ${req.domain}.${req.method} to "${req.targetSessionId}" timed out after ${timeoutMs}ms`,
-          },
-        });
+        if (entry.callerWs && entry.originalMsgId) {
+          safeSend(entry.callerWs, {
+            type: "rpc.response",
+            msgId: entry.originalMsgId,
+            ok: false,
+            error: {
+              code: "timeout",
+              message: `Forwarded RPC ${req.domain}.${req.method} to "${req.targetSessionId}" timed out after ${timeoutMs}ms`,
+            },
+          });
+        }
       }, timeoutMs);
       if (typeof timer.unref === "function") timer.unref();
 
@@ -365,10 +465,22 @@ export function createWsHub(opts: WsHubOptions = {}): WsHub {
     if (!entry) return;
     forwardedRpcs.delete(resp.msgId);
     clearTimeout(entry.timer);
-    safeSend(entry.callerWs, {
-      ...resp,
-      msgId: entry.originalMsgId,
-    });
+    if (entry.resolve && entry.reject) {
+      if (resp.ok) {
+        entry.resolve(resp.result);
+      } else {
+        entry.reject(
+          makeCodedError(resp.error?.code ?? "rpc_error", resp.error?.message ?? "Forwarded RPC failed"),
+        );
+      }
+      return;
+    }
+    if (entry.callerWs && entry.originalMsgId) {
+      safeSend(entry.callerWs, {
+        ...resp,
+        msgId: entry.originalMsgId,
+      });
+    }
   }
 
   function decodeRaw(rawData: unknown): WsHubMessage | null {
@@ -382,7 +494,7 @@ export function createWsHub(opts: WsHubOptions = {}): WsHub {
   }
 
   function attachPeerSocket(ws: WsHubSocketLike, meta: WsHubConnectionMeta): void {
-    const conn: PeerConn = { ws, meta, sessionId: null };
+    const conn: PeerConn = { connId: crypto.randomUUID(), ws, meta, sessionId: null };
     allPeerSockets.add(conn);
 
     ws.on("message", (rawData: unknown) => {
@@ -439,7 +551,7 @@ export function createWsHub(opts: WsHubOptions = {}): WsHub {
           const sessionRecord = buildSessionRecord(msg, meta);
           for (const handler of handlers.values()) {
             try {
-              handler.onPeerHello?.(sessionRecord);
+              handler.onPeerHello?.(sessionRecord, meta);
             } catch (err: any) {
               log.warn("ws_hub_handler_hello_error", {
                 domain: handler.domain,
@@ -482,7 +594,7 @@ export function createWsHub(opts: WsHubOptions = {}): WsHub {
         }
 
         case "rpc.request":
-          void handleRpcRequest(ws, "peer", conn.sessionId ?? undefined, meta, msg);
+          void handleRpcRequest(ws, "peer", conn.sessionId ?? undefined, conn.connId, meta, msg);
           break;
 
         case "rpc.response":
@@ -491,21 +603,35 @@ export function createWsHub(opts: WsHubOptions = {}): WsHub {
 
         case "event": {
           const handler = handlers.get(msg.domain);
-          handler?.onEvent?.(
-            {
-              callerRole: "peer",
-              callerSessionId: conn.sessionId ?? undefined,
-              remoteCaller: meta.remoteCaller,
-            },
-            msg,
-          );
-          broadcastEvent({
-            domain: msg.domain,
-            event: msg.event,
-            sessionId: msg.sessionId ?? conn.sessionId ?? undefined,
-            payload: msg.payload,
-            ts: msg.ts,
-          });
+          let handled = false;
+          try {
+            handled =
+              handler?.onEvent?.(
+                {
+                  callerRole: "peer",
+                  callerSessionId: conn.sessionId ?? undefined,
+                  callerConnId: conn.connId,
+                  remoteCaller: meta.remoteCaller,
+                  token: meta.token,
+                },
+                msg,
+              ) === true;
+          } catch (err: any) {
+            log.warn("ws_hub_handler_event_error", {
+              domain: msg.domain,
+              event: msg.event,
+              error: err?.message ?? String(err),
+            });
+          }
+          if (!handled) {
+            broadcastEvent({
+              domain: msg.domain,
+              event: msg.event,
+              sessionId: conn.sessionId ?? msg.sessionId ?? undefined,
+              payload: msg.payload,
+              ts: msg.ts,
+            });
+          }
           break;
         }
 
@@ -545,7 +671,7 @@ export function createWsHub(opts: WsHubOptions = {}): WsHub {
   }
 
   function attachClientSocket(ws: WsHubSocketLike, meta: WsHubConnectionMeta): void {
-    const conn: ClientConn = { ws, meta };
+    const conn: ClientConn = { connId: crypto.randomUUID(), ws, meta };
     clients.add(conn);
 
     safeSend(ws, {
@@ -572,8 +698,30 @@ export function createWsHub(opts: WsHubOptions = {}): WsHub {
           break;
 
         case "rpc.request":
-          void handleRpcRequest(ws, "client", undefined, meta, msg);
+          void handleRpcRequest(ws, "client", undefined, conn.connId, meta, msg);
           break;
+
+        case "event": {
+          const handler = handlers.get(msg.domain);
+          try {
+            handler?.onEvent?.(
+              {
+                callerRole: "client",
+                callerConnId: conn.connId,
+                remoteCaller: meta.remoteCaller,
+                token: meta.token,
+              },
+              msg,
+            );
+          } catch (err: any) {
+            log.warn("ws_hub_client_event_error", {
+              domain: msg.domain,
+              event: msg.event,
+              error: err?.message ?? String(err),
+            });
+          }
+          break;
+        }
 
         default:
           break;
@@ -583,6 +731,16 @@ export function createWsHub(opts: WsHubOptions = {}): WsHub {
     ws.on("close", () => {
       clients.delete(conn);
       clearForwardedForCaller(ws);
+      for (const handler of handlers.values()) {
+        try {
+          handler.onClientDisconnect?.(conn.connId);
+        } catch (err: any) {
+          log.warn("ws_hub_handler_client_disconnect_error", {
+            domain: handler.domain,
+            error: err?.message ?? String(err),
+          });
+        }
+      }
     });
 
     ws.on("error", (err: any) => {
@@ -602,6 +760,7 @@ export function createWsHub(opts: WsHubOptions = {}): WsHub {
     attachPeerSocket,
     attachClientSocket,
     broadcastEvent,
+    forwardToPeer,
 
     async handleHttpRoute(
       url: URL,
@@ -621,8 +780,21 @@ export function createWsHub(opts: WsHubOptions = {}): WsHub {
     getClientCount: () => clients.size,
 
     close() {
+      for (const handler of handlers.values()) {
+        try {
+          handler.close?.();
+        } catch (err: any) {
+          log.warn("ws_hub_handler_close_error", {
+            domain: handler.domain,
+            error: err?.message ?? String(err),
+          });
+        }
+      }
       for (const [forwardId, pending] of forwardedRpcs) {
         clearTimeout(pending.timer);
+        if (pending.reject) {
+          pending.reject(makeCodedError("server_closing", "WebSocket hub is shutting down"));
+        }
         forwardedRpcs.delete(forwardId);
       }
       for (const conn of allPeerSockets) {

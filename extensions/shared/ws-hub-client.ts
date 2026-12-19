@@ -47,6 +47,10 @@ export interface WsHubClientOptions {
   reconnect?: boolean;
   heartbeatMs?: number;
   defaultRpcTimeoutMs?: number;
+  /** Unref the underlying TCP socket so short-lived child processes can exit cleanly. */
+  unrefSocket?: boolean;
+  /** Injectable WebSocket constructor for tests. */
+  createWebSocket?: (url: string, wsOpts?: Record<string, unknown>) => any;
 }
 
 export type WsHubRpcHandler = (
@@ -59,6 +63,7 @@ export interface WsHubClient {
   close(): void;
   isConnected(): boolean;
   send(msg: WsHubMessage): boolean;
+  emitEvent(domain: WsHubDomain, event: string, payload?: unknown, sessionId?: string): boolean;
   updateSession(patch: WsHubSessionPatch): boolean;
   rpc<T = unknown>(
     domain: WsHubDomain,
@@ -69,6 +74,7 @@ export interface WsHubClient {
   handleRpc(domain: WsHubDomain, method: string, fn: WsHubRpcHandler): () => void;
   onEvent(fn: (ev: WsHubEventMessage) => void): () => void;
   onWelcome(fn: (welcome: WsHubWelcomeMessage) => void): () => void;
+  onDisconnect(fn: () => void): () => void;
 }
 
 interface PendingRpc {
@@ -90,6 +96,7 @@ export function createWsHubClient(opts: WsHubClientOptions): WsHubClient {
   const shouldReconnect = opts.reconnect ?? true;
   const heartbeatMs = opts.heartbeatMs ?? DEFAULT_HEARTBEAT_MS;
   const defaultRpcTimeoutMs = opts.defaultRpcTimeoutMs ?? DEFAULT_RPC_TIMEOUT_MS;
+  const unrefSocket = opts.unrefSocket === true;
 
   let ws: any = null;
   let closed = false;
@@ -110,6 +117,7 @@ export function createWsHubClient(opts: WsHubClientOptions): WsHubClient {
   const rpcHandlers = new Map<string, WsHubRpcHandler>();
   const eventListeners = new Set<(ev: WsHubEventMessage) => void>();
   const welcomeListeners = new Set<(welcome: WsHubWelcomeMessage) => void>();
+  const disconnectListeners = new Set<() => void>();
 
   function clearHeartbeat(): void {
     if (heartbeatTimer) {
@@ -269,7 +277,6 @@ export function createWsHubClient(opts: WsHubClientOptions): WsHubClient {
     if (closed) return;
     if (ws && (ws.readyState === WS_OPEN || ws.readyState === 0)) return;
 
-    const WsCtor = getWsCtor();
     const wsOpts: Record<string, unknown> = {};
     if (opts.token) {
       wsOpts.headers = { Authorization: `Bearer ${opts.token}` };
@@ -277,16 +284,29 @@ export function createWsHubClient(opts: WsHubClientOptions): WsHubClient {
 
     let socket: any;
     try {
-      socket = new WsCtor(opts.url, wsOpts);
+      if (opts.createWebSocket) {
+        socket = opts.createWebSocket(opts.url, wsOpts);
+      } else {
+        const WsCtor = getWsCtor();
+        socket = new WsCtor(opts.url, wsOpts);
+      }
     } catch (err: any) {
       log.warn("ws_hub_connect_error", { url: opts.url, error: err?.message ?? String(err) });
       scheduleReconnect();
       return;
     }
+    if (unrefSocket) {
+      try { socket?._socket?.unref?.(); } catch {}
+      try { socket?._req?.socket?.unref?.(); } catch {}
+      try { socket?._req?.on?.("socket", (s: any) => s?.unref?.()); } catch {}
+    }
     ws = socket;
 
     socket.on("open", () => {
       if (ws !== socket) return;
+      if (unrefSocket) {
+        try { socket?._socket?.unref?.(); } catch {}
+      }
       reconnectDelayMs = INITIAL_RECONNECT_MS;
       log.debug("ws_hub_connected", { url: opts.url });
       startHeartbeat();
@@ -315,6 +335,11 @@ export function createWsHubClient(opts: WsHubClientOptions): WsHubClient {
       ws = null;
       clearHeartbeat();
       rejectAllPending("WebSocket disconnected");
+      for (const fn of disconnectListeners) {
+        try { fn(); } catch (err: any) {
+          log.warn("ws_hub_disconnect_listener_error", { error: err?.message ?? String(err) });
+        }
+      }
       scheduleReconnect();
     });
   }
@@ -344,6 +369,18 @@ export function createWsHubClient(opts: WsHubClientOptions): WsHubClient {
 
     isConnected,
     send,
+
+    emitEvent(domain: WsHubDomain, event: string, payload?: unknown, sessionId?: string): boolean {
+      const effectiveSessionId = sessionId ?? helloState?.sessionId;
+      return send({
+        type: "event",
+        domain,
+        event,
+        ...(effectiveSessionId ? { sessionId: effectiveSessionId } : {}),
+        ...(payload !== undefined ? { payload } : {}),
+        ts: new Date().toISOString(),
+      });
+    },
 
     updateSession(patch: WsHubSessionPatch): boolean {
       if (!helloState) return false;
@@ -413,6 +450,11 @@ export function createWsHubClient(opts: WsHubClientOptions): WsHubClient {
     onWelcome(fn: (welcome: WsHubWelcomeMessage) => void): () => void {
       welcomeListeners.add(fn);
       return () => { welcomeListeners.delete(fn); };
+    },
+
+    onDisconnect(fn: () => void): () => void {
+      disconnectListeners.add(fn);
+      return () => { disconnectListeners.delete(fn); };
     },
   };
 }

@@ -270,7 +270,7 @@ describe("pidash.ts live sessionCostUsd emission (#1769)", () => {
   it("emits live sessionCostUsd on register, turn_end, appendSessionUsage, agent_end, and session_switch", async () => {
     const dir = makeTempDir("pidash-session-cost-");
     const server = createServer((_req, res) => { res.end(JSON.stringify({ status: "ok" })); });
-    const sockets = new WebSocketServer({ server, path: "/ws/pi" });
+    const sockets = new WebSocketServer({ server, path: "/ws/peer" });
     const handlers = new Map<string, Array<(event: unknown, ctx: unknown) => void>>();
     const events = new EventEmitter();
     const frames: any[] = [];
@@ -358,7 +358,8 @@ describe("pidash.ts live sessionCostUsd emission (#1769)", () => {
         sockets.once("connection", (socket) => {
           clearTimeout(timer);
           socket.on("message", (raw) => {
-            const parsed = JSON.parse(raw.toString());
+            const outer = JSON.parse(raw.toString());
+            const parsed = outer?.type === "event" && outer?.domain === "runtime" && outer?.event === "pi.frame" ? outer.payload : outer;
             frames.push(parsed);
             frameEvents.emit("frame", parsed);
           });

@@ -51,7 +51,7 @@ async function withPidashControlHarness(
 ): Promise<void> {
   const dir = makeTempDir("pidash-turn-controls-");
   const server = createServer((_req, res) => { res.end(JSON.stringify({ status: "ok" })); });
-  const sockets = new WebSocketServer({ server, path: "/ws/pi" });
+  const sockets = new WebSocketServer({ server, path: "/ws/peer" });
   const previousChild = process.env.PI_SUBAGENT_CHILD;
   const previousSupervised = process.env.PI_COMS_SUPERVISED_PEER;
   const previousPidashHost = process.env.PI_PIDASH_HOST;
@@ -91,7 +91,12 @@ async function withPidashControlHarness(
   sockets.on("connection", (socket) => {
     activeSocket = socket;
     socket.on("message", (raw) => {
-      frames.push(JSON.parse(raw.toString()) as Record<string, unknown>);
+      const outer = JSON.parse(raw.toString()) as Record<string, unknown>;
+      const parsed =
+        outer.type === "event" && outer.domain === "runtime" && outer.event === "pi.frame" && outer.payload && typeof outer.payload === "object"
+          ? (outer.payload as Record<string, unknown>)
+          : outer;
+      frames.push(parsed);
     });
   });
 
@@ -115,7 +120,13 @@ async function withPidashControlHarness(
 
     const sendToPi = (payload: Record<string, unknown>) => {
       assert.ok(activeSocket, "expected connected pi socket");
-      activeSocket.send(JSON.stringify(payload));
+      activeSocket.send(JSON.stringify({
+        type: "rpc.request",
+        msgId: `test-rpc-${Date.now()}-${Math.random().toString(36).slice(2)}`,
+        domain: "runtime",
+        method: "peer.message",
+        params: { message: payload },
+      }));
     };
 
     await run({ events, emitPi, sendToPi, frames, sentUserMessages, ctx });
