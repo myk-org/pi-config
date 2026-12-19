@@ -40,7 +40,6 @@ import {
   resolveHostGlobalGitignore,
   resolveHostGlobalMemoryDir,
   resolveHostPidashTarget,
-  resolveHostPidiffPort,
   resolveHostProjectDataDir,
   resolveHostProjectMemoryDir,
   resolveHostQodoDir,
@@ -49,7 +48,6 @@ import {
   resolveSandboxBaseDir,
   stageHostGlobalGitignoreForPodman,
   startHostPidashBridge,
-  startHostPidiffBridge,
   writeGitconfigSeed,
 } from "./podman-peer-image.mjs";
 
@@ -499,34 +497,10 @@ async function startPodmanPeer() {
     pidashBridge = null;
   }
 
-  const pidiffPort = (await resolveHostPidiffPort(workspaceSourceCwd, {
-    homeDir: os.homedir(),
-    env: process.env,
-    logger: log,
-  })) ?? undefined;
-  let pidiffBridge = null;
-  if (pidiffPort) {
-    try {
-      pidiffBridge = await startHostPidiffBridge(pidiffPort, {
-        sourceCwd: workspaceSourceCwd,
-        homeDir: os.homedir(),
-        env: process.env,
-        workspacePath,
-        logger: log,
-      });
-    } catch (err) {
-      log.warn("podman_pidiff_bridge_start_failed", { pidiffPort, error: err?.message ?? String(err) });
-      pidiffBridge = null;
-    }
-  }
   const closeHostBridges = () => {
     if (pidashBridge) {
       try { pidashBridge.close(); } catch { /* ignore */ }
       pidashBridge = null;
-    }
-    if (pidiffBridge) {
-      try { pidiffBridge.close(); } catch { /* ignore */ }
-      pidiffBridge = null;
     }
   };
   process.on("exit", closeHostBridges);
@@ -570,8 +544,6 @@ async function startPodmanPeer() {
     parentSessionId: parentSessionId || undefined,
     pidashPort,
     pidashBridgeDir: pidashBridge?.bridgeDir,
-    pidiffPort: pidiffBridge ? pidiffPort : undefined,
-    pidiffBridgeDir: pidiffBridge?.bridgeDir,
     env: containerEnv,
   });
 
@@ -915,8 +887,6 @@ async function startPodmanPeer() {
     workspacePath,
     pidashPort,
     pidashBridge: Boolean(pidashBridge),
-    pidiffPort: pidiffPort ?? null,
-    pidiffBridge: Boolean(pidiffBridge),
     hostGlobalGitignore: Boolean(mountableGlobalGitignorePath),
     hostQodo: Boolean(hostQodoDir),
   });

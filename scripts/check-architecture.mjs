@@ -143,7 +143,10 @@ export const SINGLE_WS_HUB_ALLOWLIST = new Map([
     "Legacy PiDash/PiDiff server helper until Wave 2 (#1892/#1893) completes.",
   ],
   ["scripts/pidash-server.ts", "Legacy PiDash server until #1893 completes."],
-  ["scripts/pidiff-server.ts", "Legacy PiDiff server until #1892 completes."],
+  [
+    "scripts/pidiff-server.ts",
+    "Thin browser UI WebSocket (/ws/browser only); control-plane & peer RPCs consume pi-ws-server (#1892).",
+  ],
 ]);
 
 function toPosix(p) {

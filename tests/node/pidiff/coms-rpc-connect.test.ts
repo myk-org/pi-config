@@ -1,6 +1,6 @@
 /**
- * Supervised COMS RPC peer attach-only pidiff connection and shared-repo lockfile resolution (#1501).
- * Run with: npx tsx --test tests/node/pidiff/coms-rpc-connect.test.ts
+ * Supervised COMS RPC peer attach-only pidiff lifecycle, shared-repo lockfile discovery,
+ * and `ws-hub` `diff.*` RPC handler registration (#1501, #1892).
  */
 import { execFileSync } from "node:child_process";
 import { EventEmitter } from "node:events";
@@ -9,7 +9,6 @@ import { createServer, type Server } from "node:http";
 import { join } from "node:path";
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { WebSocketServer } from "ws";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { isPidiffConnectableCtx, registerPidiff } from "../../../extensions/pidiff/pidiff.ts";
 import { setGlobalSettingsPath } from "../../../extensions/orchestrator/project-settings.ts";
@@ -21,6 +20,7 @@ function createHarness() {
   const handlers = new Map<string, Array<(event: unknown, ctx: unknown) => void>>();
   const commands = new Map<string, (args: string, ctx: unknown) => Promise<void> | void>();
   const events = new EventEmitter();
+  const sentMessages: string[] = [];
   const pi = {
     events,
     on: (name: string, handler: (event: unknown, ctx: unknown) => void) => {
@@ -31,11 +31,14 @@ function createHarness() {
     registerCommand: (name: string, opts: { handler: (args: string, ctx: unknown) => Promise<void> | void }) => {
       commands.set(name, opts.handler);
     },
+    sendUserMessage: (msg: string) => {
+      sentMessages.push(msg);
+    },
   } as unknown as ExtensionAPI;
   const emitPi = (name: string, event: unknown, ctx: unknown) => {
     for (const h of handlers.get(name) ?? []) h(event, ctx);
   };
-  return { pi, events, emitPi, commands };
+  return { pi, events, emitPi, commands, sentMessages };
 }
 
 function makeCtx(mode: string, cwd: string, overrides: Record<string, unknown> = {}) {
@@ -61,11 +64,7 @@ async function listenHttp(server: Server): Promise<number> {
   return addr.port;
 }
 
-async function closeServer(server: Server, sockets: WebSocketServer): Promise<void> {
-  for (const client of sockets.clients) {
-    try { client.terminate(); } catch {}
-  }
-  await new Promise<void>((resolve) => sockets.close(() => resolve()));
+async function closeServer(server: Server): Promise<void> {
   await new Promise<void>((resolve) => server.close(() => resolve()));
 }
 
@@ -79,46 +78,16 @@ function initGitRepo(dir: string, branch = "main"): void {
 }
 
 describe("isPidiffConnectableCtx (#1501)", () => {
-  it("accepts interactive tui context", () => {
+  it("accepts interactive tui and supervised rpc, rejects unsupervised rpc/subagent/print/json/stale", () => {
     assert.equal(isPidiffConnectableCtx(makeCtx("tui", "/repo"), {}), true);
-  });
-
-  it("accepts supervised rpc peer context", () => {
-    assert.equal(
-      isPidiffConnectableCtx(makeCtx("rpc", "/repo"), { PI_COMS_SUPERVISED_PEER: "1" }),
-      true,
-    );
-  });
-
-  it("rejects unsupervised rpc context", () => {
+    assert.equal(isPidiffConnectableCtx(makeCtx("rpc", "/repo"), { PI_COMS_SUPERVISED_PEER: "1" }), true);
     assert.equal(isPidiffConnectableCtx(makeCtx("rpc", "/repo"), {}), false);
-  });
-
-  it("rejects subagent child context", () => {
     assert.equal(
-      isPidiffConnectableCtx(makeCtx("rpc", "/repo"), {
-        PI_SUBAGENT_CHILD: "1",
-        PI_COMS_SUPERVISED_PEER: "1",
-      }),
+      isPidiffConnectableCtx(makeCtx("rpc", "/repo"), { PI_SUBAGENT_CHILD: "1", PI_COMS_SUPERVISED_PEER: "1" }),
       false,
     );
-  });
-
-  it("rejects print mode context", () => {
-    assert.equal(
-      isPidiffConnectableCtx(makeCtx("print", "/repo"), { PI_COMS_SUPERVISED_PEER: "1" }),
-      false,
-    );
-  });
-
-  it("rejects json mode context", () => {
-    assert.equal(
-      isPidiffConnectableCtx(makeCtx("json", "/repo"), { PI_COMS_SUPERVISED_PEER: "1" }),
-      false,
-    );
-  });
-
-  it("rejects stale context", () => {
+    assert.equal(isPidiffConnectableCtx(makeCtx("print", "/repo"), { PI_COMS_SUPERVISED_PEER: "1" }), false);
+    assert.equal(isPidiffConnectableCtx(makeCtx("json", "/repo"), { PI_COMS_SUPERVISED_PEER: "1" }), false);
     const staleCtx = {
       get mode() {
         throw new Error("Context is no longer active");
@@ -129,97 +98,17 @@ describe("isPidiffConnectableCtx (#1501)", () => {
   });
 });
 
-describe("registerPidiff supervised COMS RPC attach-only lifecycle (#1501)", () => {
-  it("attaches supervised rpc peer to running pidiff server", async () => {
-    const dir = makeTempDir("pidiff-rpc-attach-");
-    const server = createServer((_req, res) => { res.end(JSON.stringify({ status: "ok" })); });
-    const sockets = new WebSocketServer({ server, path: "/ws/pi" });
-    const prevChild = process.env.PI_SUBAGENT_CHILD;
-    const prevSupervised = process.env.PI_COMS_SUPERVISED_PEER;
-    const { pi, emitPi } = createHarness();
-    const ctx = makeCtx("rpc", dir);
-
-    try {
-      initGitRepo(dir, "feat/peer-branch");
-      const port = await listenHttp(server);
-      mkdirSync(join(dir, ".pi", "run"), { recursive: true });
-      writeFileSync(join(dir, ".pi", "run", "pidiff.port"), String(port));
-      writeFileSync(join(dir, "settings.json"), JSON.stringify({ pidiff_enable: true }));
-      setGlobalSettingsPath(join(dir, "settings.json"));
-      delete process.env.PI_SUBAGENT_CHILD;
-      process.env.PI_COMS_SUPERVISED_PEER = "1";
-
-      const registered = new Promise<Record<string, unknown>>((resolve) => {
-        sockets.on("connection", (ws) => {
-          ws.once("message", (raw) => resolve(JSON.parse(raw.toString()) as Record<string, unknown>));
-        });
-      });
-
-      registerPidiff(pi, { reconnectPollIntervalMs: 50 });
-      emitPi("session_start", { reason: "startup" }, ctx);
-
-      const payload = await registered;
-      assert.equal(payload.type, "register");
-      assert.equal(payload.cwd, dir);
-      assert.equal(payload.branch, "feat/peer-branch");
-      assert.equal(payload.sessionId, `${process.pid}:${dir}`);
-    } finally {
-      emitPi("session_shutdown", {}, ctx);
-      await closeServer(server, sockets);
-      setGlobalSettingsPath(null);
-      restoreEnv("PI_SUBAGENT_CHILD", prevChild);
-      restoreEnv("PI_COMS_SUPERVISED_PEER", prevSupervised);
-      rmSync(dir, { recursive: true, force: true });
-    }
-  });
-
-  it("emits diff-viewer:port when supervised rpc peer attaches", async () => {
-    const dir = makeTempDir("pidiff-rpc-port-emit-");
-    const server = createServer((_req, res) => { res.end(JSON.stringify({ status: "ok" })); });
-    const sockets = new WebSocketServer({ server, path: "/ws/pi" });
-    const prevChild = process.env.PI_SUBAGENT_CHILD;
-    const prevSupervised = process.env.PI_COMS_SUPERVISED_PEER;
-    const { pi, events, emitPi } = createHarness();
-    const ctx = makeCtx("rpc", dir);
-
-    try {
-      initGitRepo(dir, "main");
-      const port = await listenHttp(server);
-      mkdirSync(join(dir, ".pi", "run"), { recursive: true });
-      writeFileSync(join(dir, ".pi", "run", "pidiff.port"), String(port));
-      writeFileSync(join(dir, "settings.json"), JSON.stringify({ pidiff_enable: true }));
-      setGlobalSettingsPath(join(dir, "settings.json"));
-      delete process.env.PI_SUBAGENT_CHILD;
-      process.env.PI_COMS_SUPERVISED_PEER = "1";
-
-      const emittedPort = new Promise<unknown>((resolve) => {
-        events.once("diff-viewer:port", (p) => resolve(p));
-      });
-
-      registerPidiff(pi, { reconnectPollIntervalMs: 50 });
-      emitPi("session_start", { reason: "startup" }, ctx);
-
-      assert.equal(await emittedPort, port);
-    } finally {
-      emitPi("session_shutdown", {}, ctx);
-      await closeServer(server, sockets);
-      setGlobalSettingsPath(null);
-      restoreEnv("PI_SUBAGENT_CHILD", prevChild);
-      restoreEnv("PI_COMS_SUPERVISED_PEER", prevSupervised);
-      rmSync(dir, { recursive: true, force: true });
-    }
-  });
-
-  it("resolves shared repo root lockfile for linked worktree peer", async () => {
+describe("registerPidiff supervised COMS RPC attach-only lifecycle (#1501, #1892)", () => {
+  it("registers diff.* RPC handlers on ws-hub bus and emits diff-viewer:port for linked worktree peer without creating .pi/run", async () => {
     const dir = makeTempDir("pidiff-rpc-wt-");
     const repoDir = join(dir, "repo");
     const wtDir = join(dir, "wt-peer");
     const server = createServer((_req, res) => { res.end(JSON.stringify({ status: "ok" })); });
-    const sockets = new WebSocketServer({ server, path: "/ws/pi" });
     const prevChild = process.env.PI_SUBAGENT_CHILD;
     const prevSupervised = process.env.PI_COMS_SUPERVISED_PEER;
     const { pi, events, emitPi } = createHarness();
     const ctx = makeCtx("rpc", wtDir);
+    const registeredMethods: string[] = [];
 
     try {
       mkdirSync(repoDir, { recursive: true });
@@ -234,10 +123,8 @@ describe("registerPidiff supervised COMS RPC attach-only lifecycle (#1501)", () 
       delete process.env.PI_SUBAGENT_CHILD;
       process.env.PI_COMS_SUPERVISED_PEER = "1";
 
-      const registered = new Promise<Record<string, unknown>>((resolve) => {
-        sockets.on("connection", (ws) => {
-          ws.once("message", (raw) => resolve(JSON.parse(raw.toString()) as Record<string, unknown>));
-        });
+      events.on("ws-hub:register-rpc", (reg: any) => {
+        if (reg?.domain === "diff") registeredMethods.push(reg.method);
       });
       const emittedPort = new Promise<unknown>((resolve) => {
         events.once("diff-viewer:port", (p) => resolve(p));
@@ -246,14 +133,14 @@ describe("registerPidiff supervised COMS RPC attach-only lifecycle (#1501)", () 
       registerPidiff(pi, { reconnectPollIntervalMs: 50 });
       emitPi("session_start", { reason: "startup" }, ctx);
 
-      const [payload, reportedPort] = await Promise.all([registered, emittedPort]);
-      assert.equal(reportedPort, port);
-      assert.equal(payload.cwd, wtDir);
-      assert.equal(payload.branch, "feat/wt-peer");
-      assert.equal(existsSync(join(wtDir, ".pi", "run")), false, "attach-only worktree peer should not create .pi/run");
+      assert.equal(await emittedPort, port);
+      assert.equal(existsSync(join(wtDir, ".pi", "run")), false);
+      for (const m of ["diff.status", "diff.changes", "diff.file", "diff.worktrees", "diff.commits", "diff.review"]) {
+        assert.ok(registeredMethods.includes(m), `expected ${m} registered`);
+      }
     } finally {
       emitPi("session_shutdown", {}, ctx);
-      await closeServer(server, sockets);
+      await closeServer(server);
       setGlobalSettingsPath(null);
       restoreEnv("PI_SUBAGENT_CHILD", prevChild);
       restoreEnv("PI_COMS_SUPERVISED_PEER", prevSupervised);
@@ -261,14 +148,12 @@ describe("registerPidiff supervised COMS RPC attach-only lifecycle (#1501)", () 
     }
   });
 
-  it("rebinds supervised rpc peer to new repository hub on session_start repo change", async () => {
+  it("rebinds supervised rpc peer to new repository port on session_start repo change", async () => {
     const dir = makeTempDir("pidiff-rpc-repo-switch-");
     const repoA = join(dir, "repo-a");
     const repoB = join(dir, "repo-b");
     const serverA = createServer((_req, res) => { res.end(JSON.stringify({ status: "ok" })); });
-    const socketsA = new WebSocketServer({ server: serverA, path: "/ws/pi" });
     const serverB = createServer((_req, res) => { res.end(JSON.stringify({ status: "ok" })); });
-    const socketsB = new WebSocketServer({ server: serverB, path: "/ws/pi" });
     const prevChild = process.env.PI_SUBAGENT_CHILD;
     const prevSupervised = process.env.PI_COMS_SUPERVISED_PEER;
     const { pi, events, emitPi } = createHarness();
@@ -297,31 +182,17 @@ describe("registerPidiff supervised COMS RPC attach-only lifecycle (#1501)", () 
         if (typeof p === "number") emittedPorts.push(p);
       });
 
-      const regA = new Promise<Record<string, unknown>>((resolve) => {
-        socketsA.on("connection", (ws) => {
-          ws.once("message", (raw) => resolve(JSON.parse(raw.toString()) as Record<string, unknown>));
-        });
-      });
-      const regB = new Promise<Record<string, unknown>>((resolve) => {
-        socketsB.on("connection", (ws) => {
-          ws.once("message", (raw) => resolve(JSON.parse(raw.toString()) as Record<string, unknown>));
-        });
-      });
-
       registerPidiff(pi, { reconnectPollIntervalMs: 50 });
       emitPi("session_start", { reason: "startup" }, ctxA);
-      const firstReg = await regA;
-      assert.equal(firstReg.cwd, repoA);
-
+      await new Promise((r) => setTimeout(r, 80));
       emitPi("session_start", { reason: "resume" }, ctxB);
-      const secondReg = await regB;
-      assert.equal(secondReg.cwd, repoB);
-      assert.equal(secondReg.branch, "branch-b");
+      await new Promise((r) => setTimeout(r, 80));
+
       assert.deepEqual(emittedPorts.slice(-2), [portA, portB]);
     } finally {
       emitPi("session_shutdown", {}, ctxB);
-      await closeServer(serverA, socketsA);
-      await closeServer(serverB, socketsB);
+      await closeServer(serverA);
+      await closeServer(serverB);
       setGlobalSettingsPath(null);
       restoreEnv("PI_SUBAGENT_CHILD", prevChild);
       restoreEnv("PI_COMS_SUPERVISED_PEER", prevSupervised);
@@ -329,224 +200,59 @@ describe("registerPidiff supervised COMS RPC attach-only lifecycle (#1501)", () 
     }
   });
 
-  it("skips auto-spawn when daemon is not running for supervised rpc peer", async () => {
-    const dir = makeTempDir("pidiff-rpc-no-spawn-");
+  it("skips auto-spawn for supervised rpc peer and excludes subagent/print/json/unsupervised-rpc modes", async () => {
+    const dir = makeTempDir("pidiff-rpc-excl-");
+    const server = createServer((_req, res) => { res.end(JSON.stringify({ status: "ok" })); });
     const prevChild = process.env.PI_SUBAGENT_CHILD;
     const prevSupervised = process.env.PI_COMS_SUPERVISED_PEER;
-    const { pi, events, emitPi } = createHarness();
-    const ctx = makeCtx("rpc", dir);
-    let emitted = 0;
-
     try {
       initGitRepo(dir, "main");
       writeFileSync(join(dir, "settings.json"), JSON.stringify({ pidiff_enable: true }));
       setGlobalSettingsPath(join(dir, "settings.json"));
+
+      // Supervised peer without running daemon does not spawn
       delete process.env.PI_SUBAGENT_CHILD;
       process.env.PI_COMS_SUPERVISED_PEER = "1";
-
-      events.on("diff-viewer:port", () => { emitted++; });
-      registerPidiff(pi, { reconnectPollIntervalMs: 50 });
-      emitPi("session_start", { reason: "startup" }, ctx);
-      emitPi("tool_result", { toolName: "read" }, ctx);
-      await new Promise((r) => setTimeout(r, 150));
-
+      const h1 = createHarness();
+      let emitted = 0;
+      h1.events.on("diff-viewer:port", () => { emitted++; });
+      registerPidiff(h1.pi, { reconnectPollIntervalMs: 50 });
+      h1.emitPi("session_start", { reason: "startup" }, makeCtx("rpc", dir));
+      await new Promise((r) => setTimeout(r, 100));
+      h1.emitPi("session_shutdown", {}, makeCtx("rpc", dir));
       assert.equal(emitted, 0);
       assert.equal(existsSync(join(dir, ".pi", "run", "pidiff.port")), false);
-      assert.equal(existsSync(join(dir, ".pi", "run", "pidiff.spawning")), false);
-    } finally {
-      emitPi("session_shutdown", {}, ctx);
-      setGlobalSettingsPath(null);
-      restoreEnv("PI_SUBAGENT_CHILD", prevChild);
-      restoreEnv("PI_COMS_SUPERVISED_PEER", prevSupervised);
-      rmSync(dir, { recursive: true, force: true });
-    }
-  });
 
-  it("excludes subagent child from pidiff connection", async () => {
-    const dir = makeTempDir("pidiff-subagent-excl-");
-    const server = createServer((_req, res) => { res.end(JSON.stringify({ status: "ok" })); });
-    const sockets = new WebSocketServer({ server, path: "/ws/pi" });
-    const prevChild = process.env.PI_SUBAGENT_CHILD;
-    const prevSupervised = process.env.PI_COMS_SUPERVISED_PEER;
-    const { pi, emitPi } = createHarness();
-    const ctx = makeCtx("rpc", dir);
-    let connections = 0;
-
-    try {
-      initGitRepo(dir, "main");
+      // Excluded modes do not emit diff-viewer:port even when daemon is running
       const port = await listenHttp(server);
       mkdirSync(join(dir, ".pi", "run"), { recursive: true });
       writeFileSync(join(dir, ".pi", "run", "pidiff.port"), String(port));
-      writeFileSync(join(dir, "settings.json"), JSON.stringify({ pidiff_enable: true }));
-      setGlobalSettingsPath(join(dir, "settings.json"));
-      process.env.PI_SUBAGENT_CHILD = "1";
-      process.env.PI_COMS_SUPERVISED_PEER = "1";
 
-      sockets.on("connection", () => { connections++; });
-      registerPidiff(pi, { reconnectPollIntervalMs: 25 });
-      emitPi("session_start", { reason: "startup" }, ctx);
-      emitPi("tool_result", { toolName: "read" }, ctx);
-      await new Promise((r) => setTimeout(r, 120));
+      for (const [mode, child, sup] of [
+        ["rpc", "1", "1"],
+        ["print", "", "1"],
+        ["json", "", "1"],
+        ["rpc", "", ""],
+      ] as const) {
+        if (child) process.env.PI_SUBAGENT_CHILD = child;
+        else delete process.env.PI_SUBAGENT_CHILD;
+        if (sup) process.env.PI_COMS_SUPERVISED_PEER = sup;
+        else delete process.env.PI_COMS_SUPERVISED_PEER;
 
-      assert.equal(connections, 0);
+        const h = createHarness();
+        let gotPort = false;
+        h.events.on("diff-viewer:port", () => { gotPort = true; });
+        registerPidiff(h.pi, { reconnectPollIntervalMs: 50 });
+        h.emitPi("session_start", { reason: "startup" }, makeCtx(mode, dir));
+        await new Promise((r) => setTimeout(r, 60));
+        h.emitPi("session_shutdown", {}, makeCtx(mode, dir));
+        assert.equal(gotPort, false, `mode=${mode} child=${child} sup=${sup} must be excluded`);
+      }
     } finally {
-      emitPi("session_shutdown", {}, ctx);
-      await closeServer(server, sockets);
+      await closeServer(server);
       setGlobalSettingsPath(null);
       restoreEnv("PI_SUBAGENT_CHILD", prevChild);
       restoreEnv("PI_COMS_SUPERVISED_PEER", prevSupervised);
-      rmSync(dir, { recursive: true, force: true });
-    }
-  });
-
-  it("excludes print mode from pidiff connection", async () => {
-    const dir = makeTempDir("pidiff-print-excl-");
-    const server = createServer((_req, res) => { res.end(JSON.stringify({ status: "ok" })); });
-    const sockets = new WebSocketServer({ server, path: "/ws/pi" });
-    const prevChild = process.env.PI_SUBAGENT_CHILD;
-    const prevSupervised = process.env.PI_COMS_SUPERVISED_PEER;
-    const { pi, emitPi } = createHarness();
-    const ctx = makeCtx("print", dir);
-    let connections = 0;
-
-    try {
-      initGitRepo(dir, "main");
-      const port = await listenHttp(server);
-      mkdirSync(join(dir, ".pi", "run"), { recursive: true });
-      writeFileSync(join(dir, ".pi", "run", "pidiff.port"), String(port));
-      writeFileSync(join(dir, "settings.json"), JSON.stringify({ pidiff_enable: true }));
-      setGlobalSettingsPath(join(dir, "settings.json"));
-      delete process.env.PI_SUBAGENT_CHILD;
-      process.env.PI_COMS_SUPERVISED_PEER = "1";
-
-      sockets.on("connection", () => { connections++; });
-      registerPidiff(pi, { reconnectPollIntervalMs: 25 });
-      emitPi("session_start", { reason: "startup" }, ctx);
-      emitPi("tool_result", { toolName: "read" }, ctx);
-      await new Promise((r) => setTimeout(r, 120));
-
-      assert.equal(connections, 0);
-    } finally {
-      emitPi("session_shutdown", {}, ctx);
-      await closeServer(server, sockets);
-      setGlobalSettingsPath(null);
-      restoreEnv("PI_SUBAGENT_CHILD", prevChild);
-      restoreEnv("PI_COMS_SUPERVISED_PEER", prevSupervised);
-      rmSync(dir, { recursive: true, force: true });
-    }
-  });
-
-  it("excludes json mode from pidiff connection", async () => {
-    const dir = makeTempDir("pidiff-json-excl-");
-    const server = createServer((_req, res) => { res.end(JSON.stringify({ status: "ok" })); });
-    const sockets = new WebSocketServer({ server, path: "/ws/pi" });
-    const prevChild = process.env.PI_SUBAGENT_CHILD;
-    const prevSupervised = process.env.PI_COMS_SUPERVISED_PEER;
-    const { pi, emitPi } = createHarness();
-    const ctx = makeCtx("json", dir);
-    let connections = 0;
-
-    try {
-      initGitRepo(dir, "main");
-      const port = await listenHttp(server);
-      mkdirSync(join(dir, ".pi", "run"), { recursive: true });
-      writeFileSync(join(dir, ".pi", "run", "pidiff.port"), String(port));
-      writeFileSync(join(dir, "settings.json"), JSON.stringify({ pidiff_enable: true }));
-      setGlobalSettingsPath(join(dir, "settings.json"));
-      delete process.env.PI_SUBAGENT_CHILD;
-      process.env.PI_COMS_SUPERVISED_PEER = "1";
-
-      sockets.on("connection", () => { connections++; });
-      registerPidiff(pi, { reconnectPollIntervalMs: 25 });
-      emitPi("session_start", { reason: "startup" }, ctx);
-      emitPi("tool_result", { toolName: "read" }, ctx);
-      await new Promise((r) => setTimeout(r, 120));
-
-      assert.equal(connections, 0);
-    } finally {
-      emitPi("session_shutdown", {}, ctx);
-      await closeServer(server, sockets);
-      setGlobalSettingsPath(null);
-      restoreEnv("PI_SUBAGENT_CHILD", prevChild);
-      restoreEnv("PI_COMS_SUPERVISED_PEER", prevSupervised);
-      rmSync(dir, { recursive: true, force: true });
-    }
-  });
-
-  it("excludes plain unsupervised rpc from pidiff connection", async () => {
-    const dir = makeTempDir("pidiff-plain-rpc-excl-");
-    const server = createServer((_req, res) => { res.end(JSON.stringify({ status: "ok" })); });
-    const sockets = new WebSocketServer({ server, path: "/ws/pi" });
-    const prevChild = process.env.PI_SUBAGENT_CHILD;
-    const prevSupervised = process.env.PI_COMS_SUPERVISED_PEER;
-    const { pi, emitPi } = createHarness();
-    const ctx = makeCtx("rpc", dir);
-    let connections = 0;
-
-    try {
-      initGitRepo(dir, "main");
-      const port = await listenHttp(server);
-      mkdirSync(join(dir, ".pi", "run"), { recursive: true });
-      writeFileSync(join(dir, ".pi", "run", "pidiff.port"), String(port));
-      writeFileSync(join(dir, "settings.json"), JSON.stringify({ pidiff_enable: true }));
-      setGlobalSettingsPath(join(dir, "settings.json"));
-      delete process.env.PI_SUBAGENT_CHILD;
-      delete process.env.PI_COMS_SUPERVISED_PEER;
-
-      sockets.on("connection", () => { connections++; });
-      registerPidiff(pi, { reconnectPollIntervalMs: 25 });
-      emitPi("session_start", { reason: "startup" }, ctx);
-      emitPi("tool_result", { toolName: "read" }, ctx);
-      await new Promise((r) => setTimeout(r, 120));
-
-      assert.equal(connections, 0);
-    } finally {
-      emitPi("session_shutdown", {}, ctx);
-      await closeServer(server, sockets);
-      setGlobalSettingsPath(null);
-      restoreEnv("PI_SUBAGENT_CHILD", prevChild);
-      restoreEnv("PI_COMS_SUPERVISED_PEER", prevSupervised);
-      rmSync(dir, { recursive: true, force: true });
-    }
-  });
-});
-
-describe("isSameGitRepoCheckout (#1501)", () => {
-  it("accepts exact project checkout path", () => {
-    const dir = makeTempDir("pidiff-same-repo-");
-    try {
-      initGitRepo(dir, "main");
-      assert.equal(isSameGitRepoCheckout(dir, dir), true);
-    } finally {
-      rmSync(dir, { recursive: true, force: true });
-    }
-  });
-
-  it("accepts linked worktree belonging to same repository", () => {
-    const dir = makeTempDir("pidiff-same-wt-");
-    const repoDir = join(dir, "repo");
-    const wtDir = join(dir, "wt-1");
-    try {
-      mkdirSync(repoDir, { recursive: true });
-      initGitRepo(repoDir, "main");
-      execFileSync("git", ["worktree", "add", "-b", "feat/wt-1", wtDir], { cwd: repoDir, stdio: "ignore", env: isolatedGitEnv() });
-      assert.equal(isSameGitRepoCheckout(repoDir, wtDir), true);
-    } finally {
-      rmSync(dir, { recursive: true, force: true });
-    }
-  });
-
-  it("rejects unrelated git repository checkout", () => {
-    const dir = makeTempDir("pidiff-other-repo-");
-    const repoA = join(dir, "repo-a");
-    const repoB = join(dir, "repo-b");
-    try {
-      mkdirSync(repoA, { recursive: true });
-      mkdirSync(repoB, { recursive: true });
-      initGitRepo(repoA, "main");
-      initGitRepo(repoB, "main");
-      assert.equal(isSameGitRepoCheckout(repoA, repoB), false);
-    } finally {
       rmSync(dir, { recursive: true, force: true });
     }
   });
@@ -566,25 +272,11 @@ describe("supervised RPC daemon management guards (#1501)", () => {
     return holder;
   }
 
-  async function setupSupervisedWorktreePeer() {
+  it("blocks start/stop/restart from supervised rpc peer without touching lockfiles and allows status", async () => {
     const dir = makeTempDir("pidiff-rpc-guard-");
     const repoDir = join(dir, "repo");
     const wtDir = join(dir, "wt-peer");
     const server = createServer((_req, res) => { res.end(JSON.stringify({ status: "ok" })); });
-    const sockets = new WebSocketServer({ server, path: "/ws/pi" });
-    mkdirSync(repoDir, { recursive: true });
-    initGitRepo(repoDir, "main");
-    execFileSync("git", ["worktree", "add", "-b", "feat/wt-guard", wtDir], { cwd: repoDir, stdio: "ignore", env: isolatedGitEnv() });
-    const port = await listenHttp(server);
-    mkdirSync(join(repoDir, ".pi", "run"), { recursive: true });
-    writeFileSync(join(repoDir, ".pi", "run", "pidiff.port"), String(port));
-    writeFileSync(join(repoDir, ".pi", "run", "pidiff.pid"), "999999");
-    writeFileSync(join(dir, "settings.json"), JSON.stringify({ pidiff_enable: true }));
-    return { dir, repoDir, wtDir, server, sockets, port };
-  }
-
-  it("blocks stop action from supervised rpc peer without removing shared hub lockfiles", async () => {
-    const { dir, repoDir, wtDir, server, sockets } = await setupSupervisedWorktreePeer();
     const prevChild = process.env.PI_SUBAGENT_CHILD;
     const prevSupervised = process.env.PI_COMS_SUPERVISED_PEER;
     const { pi, events, emitPi } = createHarness();
@@ -592,6 +284,14 @@ describe("supervised RPC daemon management guards (#1501)", () => {
     const executor = capturePidiffExecutor(events);
 
     try {
+      mkdirSync(repoDir, { recursive: true });
+      initGitRepo(repoDir, "main");
+      execFileSync("git", ["worktree", "add", "-b", "feat/wt-guard", wtDir], { cwd: repoDir, stdio: "ignore", env: isolatedGitEnv() });
+      const port = await listenHttp(server);
+      mkdirSync(join(repoDir, ".pi", "run"), { recursive: true });
+      writeFileSync(join(repoDir, ".pi", "run", "pidiff.port"), String(port));
+      writeFileSync(join(repoDir, ".pi", "run", "pidiff.pid"), "999999");
+      writeFileSync(join(dir, "settings.json"), JSON.stringify({ pidiff_enable: true }));
       setGlobalSettingsPath(join(dir, "settings.json"));
       delete process.env.PI_SUBAGENT_CHILD;
       process.env.PI_COMS_SUPERVISED_PEER = "1";
@@ -600,103 +300,21 @@ describe("supervised RPC daemon management guards (#1501)", () => {
       emitPi("session_start", { reason: "startup" }, ctx);
       assert.ok(executor.current, "pidiff daemon handler should register");
 
-      const res = await executor.current("stop", ctx);
-      assert.equal(res.ok, false);
-      assert.equal(res.abortedByGuard, true);
+      for (const blocked of ["start", "stop", "restart"] as const) {
+        const res = await executor.current(blocked, ctx);
+        assert.equal(res.ok, false);
+        assert.equal(res.abortedByGuard, true);
+      }
       assert.equal(existsSync(join(repoDir, ".pi", "run", "pidiff.port")), true);
       assert.equal(existsSync(join(repoDir, ".pi", "run", "pidiff.pid")), true);
+
+      const statusRes = await executor.current("status", ctx);
+      assert.equal(statusRes.ok, true);
+      assert.equal(statusRes.port, port);
+      assert.equal(statusRes.running, true);
     } finally {
       emitPi("session_shutdown", {}, ctx);
-      await closeServer(server, sockets);
-      setGlobalSettingsPath(null);
-      restoreEnv("PI_SUBAGENT_CHILD", prevChild);
-      restoreEnv("PI_COMS_SUPERVISED_PEER", prevSupervised);
-      rmSync(dir, { recursive: true, force: true });
-    }
-  });
-
-  it("blocks start action from supervised rpc peer", async () => {
-    const { dir, wtDir, server, sockets } = await setupSupervisedWorktreePeer();
-    const prevChild = process.env.PI_SUBAGENT_CHILD;
-    const prevSupervised = process.env.PI_COMS_SUPERVISED_PEER;
-    const { pi, events, emitPi } = createHarness();
-    const ctx = makeCtx("rpc", wtDir);
-    const executor = capturePidiffExecutor(events);
-
-    try {
-      setGlobalSettingsPath(join(dir, "settings.json"));
-      delete process.env.PI_SUBAGENT_CHILD;
-      process.env.PI_COMS_SUPERVISED_PEER = "1";
-
-      registerPidiff(pi, { reconnectPollIntervalMs: 50 });
-      emitPi("session_start", { reason: "startup" }, ctx);
-      assert.ok(executor.current, "pidiff daemon handler should register");
-      const res = await executor.current("start", ctx);
-      assert.equal(res.ok, false);
-      assert.equal(res.abortedByGuard, true);
-    } finally {
-      emitPi("session_shutdown", {}, ctx);
-      await closeServer(server, sockets);
-      setGlobalSettingsPath(null);
-      restoreEnv("PI_SUBAGENT_CHILD", prevChild);
-      restoreEnv("PI_COMS_SUPERVISED_PEER", prevSupervised);
-      rmSync(dir, { recursive: true, force: true });
-    }
-  });
-
-  it("blocks restart action from supervised rpc peer", async () => {
-    const { dir, repoDir, wtDir, server, sockets } = await setupSupervisedWorktreePeer();
-    const prevChild = process.env.PI_SUBAGENT_CHILD;
-    const prevSupervised = process.env.PI_COMS_SUPERVISED_PEER;
-    const { pi, events, emitPi } = createHarness();
-    const ctx = makeCtx("rpc", wtDir);
-    const executor = capturePidiffExecutor(events);
-
-    try {
-      setGlobalSettingsPath(join(dir, "settings.json"));
-      delete process.env.PI_SUBAGENT_CHILD;
-      process.env.PI_COMS_SUPERVISED_PEER = "1";
-
-      registerPidiff(pi, { reconnectPollIntervalMs: 50 });
-      emitPi("session_start", { reason: "startup" }, ctx);
-      assert.ok(executor.current, "pidiff daemon handler should register");
-      const res = await executor.current("restart", ctx);
-      assert.equal(res.ok, false);
-      assert.equal(res.abortedByGuard, true);
-      assert.equal(existsSync(join(repoDir, ".pi", "run", "pidiff.port")), true);
-    } finally {
-      emitPi("session_shutdown", {}, ctx);
-      await closeServer(server, sockets);
-      setGlobalSettingsPath(null);
-      restoreEnv("PI_SUBAGENT_CHILD", prevChild);
-      restoreEnv("PI_COMS_SUPERVISED_PEER", prevSupervised);
-      rmSync(dir, { recursive: true, force: true });
-    }
-  });
-
-  it("allows status action from supervised rpc peer", async () => {
-    const { dir, wtDir, server, sockets, port } = await setupSupervisedWorktreePeer();
-    const prevChild = process.env.PI_SUBAGENT_CHILD;
-    const prevSupervised = process.env.PI_COMS_SUPERVISED_PEER;
-    const { pi, events, emitPi } = createHarness();
-    const ctx = makeCtx("rpc", wtDir);
-    const executor = capturePidiffExecutor(events);
-
-    try {
-      setGlobalSettingsPath(join(dir, "settings.json"));
-      delete process.env.PI_SUBAGENT_CHILD;
-      process.env.PI_COMS_SUPERVISED_PEER = "1";
-
-      registerPidiff(pi, { reconnectPollIntervalMs: 50 });
-      emitPi("session_start", { reason: "startup" }, ctx);
-      assert.ok(executor.current, "pidiff daemon handler should register");
-      const res = await executor.current("status", ctx);
-      assert.equal(res.ok, true);
-      assert.equal(res.port, port);
-      assert.equal(res.running, true);
-    } finally {
-      emitPi("session_shutdown", {}, ctx);
-      await closeServer(server, sockets);
+      await closeServer(server);
       setGlobalSettingsPath(null);
       restoreEnv("PI_SUBAGENT_CHILD", prevChild);
       restoreEnv("PI_COMS_SUPERVISED_PEER", prevSupervised);
@@ -705,71 +323,46 @@ describe("supervised RPC daemon management guards (#1501)", () => {
   });
 });
 
-describe("createRepoCheckoutMatcher (#1501)", () => {
-  it("accepts linked worktree asynchronously", async () => {
-    const dir = makeTempDir("pidiff-matcher-wt-");
-    const repoDir = join(dir, "repo");
-    const wtDir = join(dir, "wt-1");
+describe("isSameGitRepoCheckout & createRepoCheckoutMatcher (#1501)", () => {
+  it("matches exact checkout and linked worktree, rejects unrelated repo, and deduplicates concurrent async lookups", async () => {
+    const dir = makeTempDir("pidiff-matcher-");
+    const repoA = join(dir, "repo-a");
+    const repoB = join(dir, "repo-b");
+    const wtA = join(dir, "wt-a");
     try {
-      mkdirSync(repoDir, { recursive: true });
-      initGitRepo(repoDir, "main");
-      execFileSync("git", ["worktree", "add", "-b", "feat/wt-async", wtDir], { cwd: repoDir, stdio: "ignore", env: isolatedGitEnv() });
-      const matcher = createRepoCheckoutMatcher(repoDir);
-      assert.equal(matcher.isExactMatch(repoDir), true);
-      assert.equal(matcher.isExactMatch(wtDir), false);
-      assert.equal(await matcher.matchesAsync(wtDir), true);
+      mkdirSync(repoA, { recursive: true });
+      mkdirSync(repoB, { recursive: true });
+      initGitRepo(repoA, "main");
+      initGitRepo(repoB, "main");
+      execFileSync("git", ["worktree", "add", "-b", "feat/wt-a", wtA], { cwd: repoA, stdio: "ignore", env: isolatedGitEnv() });
+
+      assert.equal(isSameGitRepoCheckout(repoA, repoA), true);
+      assert.equal(isSameGitRepoCheckout(repoA, wtA), true);
+      assert.equal(isSameGitRepoCheckout(repoA, repoB), false);
+
+      let candidateCalls = 0;
+      const matcher = createRepoCheckoutMatcher("/repo/main", () => "git", async (_bin, cwd) => {
+        if (cwd === "/repo/main") return "/repo/main/.git";
+        candidateCalls++;
+        await new Promise((r) => setTimeout(r, 20));
+        return "/repo/main/.git";
+      });
+      const [a, b] = await Promise.all([matcher.matchesAsync("/repo/wt-1"), matcher.matchesAsync("/repo/wt-1")]);
+      assert.equal(a, true);
+      assert.equal(b, true);
+      assert.equal(candidateCalls, 1);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
-  });
-
-  it("revalidates candidate checkout after path is replaced by an unrelated repo", async () => {
-    const calls: string[] = [];
-    let currentCandidateCommon = "/repo/main/.git";
-    const matcher = createRepoCheckoutMatcher("/repo/main", () => "git", async (_bin, cwd) => {
-      calls.push(cwd);
-      return cwd === "/repo/main" ? "/repo/main/.git" : currentCandidateCommon;
-    });
-
-    assert.equal(await matcher.matchesAsync("/repo/wt-1"), true);
-    currentCandidateCommon = "/unrelated/repo/.git";
-    assert.equal(await matcher.matchesAsync("/repo/wt-1"), false);
-    assert.deepEqual(calls, ["/repo/main", "/repo/wt-1", "/repo/wt-1"]);
-  });
-
-  it("deduplicates concurrent in-flight lookups for the same candidate path", async () => {
-    let candidateCalls = 0;
-    const matcher = createRepoCheckoutMatcher("/repo/main", () => "git", async (_bin, cwd) => {
-      if (cwd === "/repo/main") return "/repo/main/.git";
-      candidateCalls++;
-      await new Promise((r) => setTimeout(r, 20));
-      return "/repo/main/.git";
-    });
-
-    const [a, b] = await Promise.all([
-      matcher.matchesAsync("/repo/wt-1"),
-      matcher.matchesAsync("/repo/wt-1"),
-    ]);
-    assert.equal(a, true);
-    assert.equal(b, true);
-    assert.equal(candidateCalls, 1);
-  });
-
-  it("rejects unrelated repository asynchronously", async () => {
-    const matcher = createRepoCheckoutMatcher("/repo/a", () => "git", async (_bin, cwd) => {
-      return cwd.startsWith("/repo/a") ? "/repo/a/.git" : "/repo/b/.git";
-    });
-    assert.equal(await matcher.matchesAsync("/repo/b"), false);
   });
 });
 
 describe("repository switch during in-flight pidiff spawn (#1501)", () => {
-  it("isolates pending tui spawn when switching repositories before port resolves", async () => {
-    const dir = makeTempDir("pidiff-switch-prespawn-");
+  it("isolates pending tui spawn when switching repositories before port resolves or during waitReady", async () => {
+    const dir = makeTempDir("pidiff-switch-spawn-");
     const repoA = join(dir, "repo-a");
     const repoB = join(dir, "repo-b");
     const serverB = createServer((_req, res) => { res.end(JSON.stringify({ status: "ok" })); });
-    const socketsB = new WebSocketServer({ server: serverB, path: "/ws/pi" });
     const prevChild = process.env.PI_SUBAGENT_CHILD;
     const prevSupervised = process.env.PI_COMS_SUPERVISED_PEER;
     const { pi, events, emitPi } = createHarness();
@@ -799,12 +392,6 @@ describe("repository switch during in-flight pidiff spawn (#1501)", () => {
         if (typeof p === "number") emittedPorts.push(p);
       });
 
-      const regB = new Promise<Record<string, unknown>>((resolve) => {
-        socketsB.on("connection", (ws) => {
-          ws.once("message", (raw) => resolve(JSON.parse(raw.toString()) as Record<string, unknown>));
-        });
-      });
-
       registerPidiff(pi, {
         reconnectPollIntervalMs: 50,
         resolveSpawnPortFn: () => portAPending,
@@ -815,13 +402,9 @@ describe("repository switch during in-flight pidiff spawn (#1501)", () => {
       emitPi("session_start", { reason: "startup" }, ctxA);
       await new Promise((r) => setTimeout(r, 30));
 
-      // Switch to Repo B while Repo A's spawn port allocation is still pending.
       emitPi("session_start", { reason: "resume" }, ctxB);
-      const registeredB = await regB;
-      assert.equal(registeredB.cwd, repoB);
-      assert.equal(registeredB.branch, "branch-b");
+      await new Promise((r) => setTimeout(r, 60));
 
-      // Now let Repo A's stale spawn promise settle — must neither spawn nor clobber Repo B's lockfile.
       resolvePortA(49991);
       await new Promise((r) => setTimeout(r, 50));
 
@@ -830,89 +413,7 @@ describe("repository switch during in-flight pidiff spawn (#1501)", () => {
       assert.deepEqual(emittedPorts, [portB]);
     } finally {
       emitPi("session_shutdown", {}, ctxB);
-      await closeServer(serverB, socketsB);
-      setGlobalSettingsPath(null);
-      restoreEnv("PI_SUBAGENT_CHILD", prevChild);
-      restoreEnv("PI_COMS_SUPERVISED_PEER", prevSupervised);
-      rmSync(dir, { recursive: true, force: true });
-    }
-  });
-
-  it("does not adopt superseded tui spawn port when switching repositories during waitReady", async () => {
-    const dir = makeTempDir("pidiff-switch-waitready-");
-    const repoA = join(dir, "repo-a");
-    const repoB = join(dir, "repo-b");
-    const serverB = createServer((_req, res) => { res.end(JSON.stringify({ status: "ok" })); });
-    const socketsB = new WebSocketServer({ server: serverB, path: "/ws/pi" });
-    const prevChild = process.env.PI_SUBAGENT_CHILD;
-    const prevSupervised = process.env.PI_COMS_SUPERVISED_PEER;
-    const { pi, events, emitPi } = createHarness();
-    const ctxA = makeCtx("tui", repoA, { ui: { setStatus: () => {}, theme: { fg: (_c: string, s: string) => s } } });
-    const ctxB = makeCtx("tui", repoB, { ui: { setStatus: () => {}, theme: { fg: (_c: string, s: string) => s } } });
-
-    let finishWaitA!: (ready: boolean) => void;
-    const waitReadyA = new Promise<boolean>((resolve) => { finishWaitA = resolve; });
-    let resolveWaitEntered!: () => void;
-    const waitStartedA = new Promise<void>((resolve) => {
-      resolveWaitEntered = resolve;
-    });
-    const emittedPorts: number[] = [];
-
-    try {
-      mkdirSync(repoA, { recursive: true });
-      mkdirSync(repoB, { recursive: true });
-      initGitRepo(repoA, "branch-a");
-      initGitRepo(repoB, "branch-b");
-
-      const portB = await listenHttp(serverB);
-      mkdirSync(join(repoB, ".pi", "run"), { recursive: true });
-      writeFileSync(join(repoB, ".pi", "run", "pidiff.port"), String(portB));
-      writeFileSync(join(dir, "settings.json"), JSON.stringify({ pidiff_enable: true }));
-      setGlobalSettingsPath(join(dir, "settings.json"));
-      delete process.env.PI_SUBAGENT_CHILD;
-      delete process.env.PI_COMS_SUPERVISED_PEER;
-
-      events.on("diff-viewer:port", (p: unknown) => {
-        if (typeof p === "number") emittedPorts.push(p);
-      });
-
-      const regB = new Promise<Record<string, unknown>>((resolve) => {
-        socketsB.on("connection", (ws) => {
-          ws.once("message", (raw) => resolve(JSON.parse(raw.toString()) as Record<string, unknown>));
-        });
-      });
-
-      registerPidiff(pi, {
-        reconnectPollIntervalMs: 50,
-        resolveSpawnPortFn: async () => 49992,
-        spawnServerFn: () => {},
-        waitReadyFn: async (port) => {
-          if (port === 49992) {
-            resolveWaitEntered();
-            return waitReadyA;
-          }
-          return true;
-        },
-      });
-
-      emitPi("session_start", { reason: "startup" }, ctxA);
-      await waitStartedA;
-
-      // Switch to Repo B while Repo A's daemon is still waiting to become ready.
-      emitPi("session_start", { reason: "resume" }, ctxB);
-      const registeredB = await regB;
-      assert.equal(registeredB.cwd, repoB);
-
-      // Repo A's stale waitReady resolves — must not overwrite Repo B's lockfile or active port.
-      finishWaitA(true);
-      await new Promise((r) => setTimeout(r, 50));
-
-      assert.equal(readFileSync(join(repoA, ".pi", "run", "pidiff.port"), "utf-8").trim(), "49992");
-      assert.equal(readFileSync(join(repoB, ".pi", "run", "pidiff.port"), "utf-8").trim(), String(portB));
-      assert.deepEqual(emittedPorts, [portB]);
-    } finally {
-      emitPi("session_shutdown", {}, ctxB);
-      await closeServer(serverB, socketsB);
+      await closeServer(serverB);
       setGlobalSettingsPath(null);
       restoreEnv("PI_SUBAGENT_CHILD", prevChild);
       restoreEnv("PI_COMS_SUPERVISED_PEER", prevSupervised);

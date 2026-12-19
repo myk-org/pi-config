@@ -194,9 +194,9 @@ if [ -n "${GITHUB_TOKEN:-${GH_TOKEN:-}}" ]; then
 fi
 
 # 4. Launch Pi in RPC + COMS mode with Node stdin-holder keeping stdin open & draining stdout.
-#    No socat: when PI_PIDASH_BRIDGE_SOCK and/or PI_PIDIFF_BRIDGE_SOCK are mounted from the host
-#    supervisor, lightweight Node loopback TCP→UDS proxies forward 127.0.0.1:$PI_PIDASH_PORT and
-#    127.0.0.1:$PI_PIDIFF_PORT inside the container to the host daemons regardless of host bind IP.
+#    No socat: when PI_PIDASH_BRIDGE_SOCK is mounted from the host supervisor, a lightweight
+#    Node loopback TCP→UDS proxy forwards 127.0.0.1:$PI_PIDASH_PORT inside the container to
+#    the host daemon regardless of host bind IP.
 #    Pi is spawned in its own process group (`detached: true`) so SIGTERM/SIGINT and exit teardown
 #    reap detached child/grandchild process groups cleanly (escalating to SIGKILL after grace window).
 exec node -e '
@@ -256,12 +256,6 @@ const bridgeSpecs = [
     sock: (process.env.PI_PIDASH_BRIDGE_SOCK || "").trim(),
     port: Number.parseInt((process.env.PI_PIDASH_PORT || "").trim(), 10),
     stripEnvKeys: ["PI_PIDASH_PORT", "PI_PIDASH_HOST", "PI_PIDASH_BRIDGE_SOCK"],
-  },
-  {
-    name: "pidiff",
-    sock: (process.env.PI_PIDIFF_BRIDGE_SOCK || "").trim(),
-    port: Number.parseInt((process.env.PI_PIDIFF_PORT || "").trim(), 10),
-    stripEnvKeys: ["PI_PIDIFF_PORT", "PI_PIDIFF_HOST", "PI_PIDIFF_BRIDGE_SOCK"],
   },
 ];
 const bridgeServers = [];

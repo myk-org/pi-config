@@ -254,7 +254,7 @@ describe("Host-agnostic Podman run argv builder", () => {
     assert.ok(argv.includes(`${path.join(baseRunOpts.comsDir, "projects", "my-project")}:${path.join(baseRunOpts.comsDir, "projects", "my-project")}:rw`));
     assert.ok(argv.includes(`${path.join(baseRunOpts.comsDir, "sockets")}:${path.join(baseRunOpts.comsDir, "sockets")}:rw`));
     assert.ok(argv.includes("PI_PIDASH_HOST=host.containers.internal"));
-    assert.ok(argv.includes("PI_PIDIFF_HOST=host.containers.internal"));
+    assert.equal(argv.some((a) => a.startsWith("PI_PIDIFF_")), false);
     assert.ok(argv.includes(`PI_COMS_CONTAINER_NAME=${expectedContainer}`));
     assert.ok(argv.includes("GITHUB_TOKEN"));
     for (const arg of argv) {

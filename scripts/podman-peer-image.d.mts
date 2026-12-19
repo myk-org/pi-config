@@ -10,11 +10,8 @@ export declare const MIN_PODMAN_PIDS_LIMIT: number;
 export declare const MAX_PODMAN_PIDS_LIMIT: number;
 export declare const DEFAULT_PIDASH_PORT: number;
 export declare const DEFAULT_PIDASH_HOST: string;
-export declare const DEFAULT_PIDIFF_HOST: string;
 export declare const CONTAINER_PIDASH_BRIDGE_DIR: string;
 export declare const CONTAINER_PIDASH_BRIDGE_SOCK: string;
-export declare const CONTAINER_PIDIFF_BRIDGE_DIR: string;
-export declare const CONTAINER_PIDIFF_BRIDGE_SOCK: string;
 export declare const CONTAINER_GLOBAL_GITIGNORE_PATH: string;
 export declare const CONTAINER_HOST_QODO_DIR: string;
 export declare const MAX_SANDBOX_BACKUPS: number;
@@ -150,11 +147,8 @@ export interface PodmanRunArgsOptions {
   model?: string;
   parentSessionId?: string;
   pidashHost?: string;
-  pidiffHost?: string;
   pidashPort?: number;
   pidashBridgeDir?: string;
-  pidiffPort?: number;
-  pidiffBridgeDir?: string;
   passthroughEnvKeys?: string[];
   env?: Record<string, string | undefined>;
 }
@@ -355,50 +349,6 @@ export declare function resolveHostPidashTarget(
     logger?: ReturnType<typeof createPodmanLogger>;
   },
 ): HostDaemonDialTarget;
-export declare function resolveHostPidiffTarget(
-  sourceCwd?: string,
-  opts?: {
-    projectRoots?: string[];
-    bind?: string | null;
-    homeDir?: string;
-    globalSettingsPath?: string;
-    env?: Record<string, string | undefined>;
-    fallbackPort?: number;
-    pidAliveFn?: (pid: number) => boolean;
-    execFileSync?: (...args: any[]) => any;
-    logger?: ReturnType<typeof createPodmanLogger>;
-  },
-): HostDaemonDialTarget | null;
-export declare function probeLoopbackPidiffHealth(port: number, timeoutMs?: number, host?: string): Promise<boolean>;
-export declare function resolveHostPidiffPort(
-  sourceCwd: string,
-  opts?: {
-    bind?: string | null;
-    homeDir?: string;
-    globalSettingsPath?: string;
-    env?: Record<string, string | undefined>;
-    execFileSync?: (...args: any[]) => any;
-    pidAliveFn?: (pid: number) => boolean;
-    probeHealthFn?: (port: number, host?: string) => Promise<boolean>;
-    logger?: ReturnType<typeof createPodmanLogger>;
-  },
-): Promise<number | null>;
-export declare function startHostPidiffBridge(
-  pidiffPort: number,
-  opts?: {
-    tmpDir?: string;
-    workspacePath?: string;
-    sourceCwd?: string;
-    bind?: string | null;
-    homeDir?: string;
-    globalSettingsPath?: string;
-    env?: Record<string, string | undefined>;
-    pidAliveFn?: (pid: number) => boolean;
-    execFileSync?: (...args: any[]) => any;
-    resolveTarget?: () => { host: string; port: number } | null;
-    logger?: ReturnType<typeof createPodmanLogger>;
-  },
-): Promise<{ bridgeDir: string; socketPath: string; close: () => void }>;
 export declare function startHostPidashBridge(
   pidashPort?: number,
   opts?: {

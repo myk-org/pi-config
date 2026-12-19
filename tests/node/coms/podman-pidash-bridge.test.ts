@@ -15,18 +15,13 @@ import WebSocket, { WebSocketServer } from "ws";
 import {
   CONTAINER_PIDASH_BRIDGE_DIR,
   CONTAINER_PIDASH_BRIDGE_SOCK,
-  CONTAINER_PIDIFF_BRIDGE_DIR,
-  CONTAINER_PIDIFF_BRIDGE_SOCK,
   DEFAULT_PIDASH_HOST,
   DEFAULT_PIDASH_PORT,
   buildPodmanRunArgs,
   resolveHostDaemonBind,
   resolveHostPidashTarget,
-  resolveHostPidiffPort,
-  resolveHostPidiffTarget,
   resolveLocalProbeHost as resolveLocalProbeHostMjs,
   startHostPidashBridge,
-  startHostPidiffBridge,
 } from "../../../scripts/podman-peer-image.mjs";
 import {
   isLocalHostClient,
@@ -218,20 +213,17 @@ async function withDaemon(
 }
 
 describe("buildPodmanRunArgs & dynamic host target resolution (#1633)", () => {
-  it("wires PiDash/PiDiff bridge mounts, default port, fallback, and rejects bad bridge paths", () => {
+  it("wires PiDash bridge mount, default port, fallback, and rejects bad bridge paths", () => {
     assert.equal(CONTAINER_PIDASH_BRIDGE_DIR, "/opt/pidash-bridge");
     assert.equal(CONTAINER_PIDASH_BRIDGE_SOCK, "/opt/pidash-bridge/bridge.sock");
 
-    const both = buildPodmanRunArgs(makeBaseRunOpts({
+    const wired = buildPodmanRunArgs(makeBaseRunOpts({
       pidashBridgeDir: "/tmp/pi-pdash-both",
-      pidiffPort: 43210, pidiffBridgeDir: "/tmp/pi-pd-both",
     }));
-    assert.ok(both.includes(`/tmp/pi-pdash-both:${CONTAINER_PIDASH_BRIDGE_DIR}:rw`));
-    assert.ok(both.includes(`PI_PIDASH_PORT=${DEFAULT_PIDASH_PORT}`));
-    assert.ok(both.includes("PI_PIDASH_HOST=127.0.0.1"));
-    assert.ok(both.includes(`PI_PIDASH_BRIDGE_SOCK=${CONTAINER_PIDASH_BRIDGE_SOCK}`));
-    assert.ok(both.includes(`/tmp/pi-pd-both:${CONTAINER_PIDIFF_BRIDGE_DIR}:rw`));
-    assert.ok(both.includes(`PI_PIDIFF_BRIDGE_SOCK=${CONTAINER_PIDIFF_BRIDGE_SOCK}`));
+    assert.ok(wired.includes(`/tmp/pi-pdash-both:${CONTAINER_PIDASH_BRIDGE_DIR}:rw`));
+    assert.ok(wired.includes(`PI_PIDASH_PORT=${DEFAULT_PIDASH_PORT}`));
+    assert.ok(wired.includes("PI_PIDASH_HOST=127.0.0.1"));
+    assert.ok(wired.includes(`PI_PIDASH_BRIDGE_SOCK=${CONTAINER_PIDASH_BRIDGE_SOCK}`));
 
     for (const opts of [{}, { pidashBridgeDir: "/tmp/bad:dir" }]) {
       const fallback = buildPodmanRunArgs(makeBaseRunOpts(opts));
@@ -240,7 +232,7 @@ describe("buildPodmanRunArgs & dynamic host target resolution (#1633)", () => {
     }
   });
 
-  it("resolves IPv4/IPv6 binds with TS/MJS parity, project > env > global precedence, and 127.0.0.2 discovery", async () => {
+  it("resolves IPv4/IPv6 binds with TS/MJS parity and project > env > global precedence", async () => {
     const dir = makeTempDir("podman-bind-res-");
     const repoDir = join(dir, "repo");
     const globalSettings = join(dir, "global.json");
@@ -254,9 +246,8 @@ describe("buildPodmanRunArgs & dynamic host target resolution (#1633)", () => {
         ["fd00:0000:0000:0000:0000:0000:0000:0042", "fd00::42"], ["[fd00::42]", "fd00::42"],
       ]) {
         assert.equal(resolveLocalProbeHostMjs(bind), resolveLocalProbeHostTs(bind));
-        writeFileSync(globalSettings, JSON.stringify({ pidash_bind: bind, pidiff_bind: bind }));
+        writeFileSync(globalSettings, JSON.stringify({ pidash_bind: bind }));
         assert.equal(resolveHostPidashTarget("", { globalSettingsPath: globalSettings, env: {} }).host, expected);
-        assert.equal(resolveHostPidiffTarget("", { globalSettingsPath: globalSettings, env: {}, fallbackPort: 41000 })?.host, expected);
       }
 
       // Precedence: bind env > global; port project > env > global
@@ -265,20 +256,6 @@ describe("buildPodmanRunArgs & dynamic host target resolution (#1633)", () => {
       assert.deepEqual(resolveHostPidashTarget(repoDir, { globalSettingsPath: globalSettings, env: { PI_PIDASH_BIND: "0.0.0.0", PI_PIDASH_PORT: "19991" } }), { bind: "0.0.0.0", host: "127.0.0.1", port: 19991 });
       writeFileSync(join(repoDir, ".pi", "pi-config-settings.json"), JSON.stringify({ pidash_port: 19993 }));
       assert.deepEqual(resolveHostPidashTarget(repoDir, { globalSettingsPath: globalSettings, env: { PI_PIDASH_PORT: "19991" } }), { bind: "192.168.10.20", host: "192.168.10.20", port: 19993 });
-
-      if (await canBindHost("127.0.0.2")) {
-        const daemon = await startMockDaemon("127.0.0.2", "pidiff-127-2");
-        try {
-          const runDir = join(repoDir, ".pi", "run");
-          mkdirSync(runDir, { recursive: true });
-          writeFileSync(join(runDir, "pidiff.port"), `${daemon.port}\n`);
-          writeFileSync(join(runDir, "pidiff.pid"), `${process.pid}\n`);
-          writeFileSync(globalSettings, JSON.stringify({ pidiff_bind: "127.0.0.2" }));
-          assert.equal(await resolveHostPidiffPort(repoDir, { globalSettingsPath: globalSettings, env: {} }), daemon.port);
-        } finally {
-          await daemon.close();
-        }
-      }
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
@@ -411,23 +388,16 @@ describe("Host UDS->TCP bridges: forwarding, security, and live rebinds (#1633)"
 
     const dA = await startMockDaemon("127.0.0.1", "before");
     const dB = await startMockDaemon("127.0.0.2", "after");
-    writeFileSync(globalSettings, JSON.stringify({ pidash_bind: "127.0.0.1", pidash_port: dA.port, pidiff_bind: "127.0.0.1" }));
-    writeFileSync(join(runDir, "pidiff.port"), `${dA.port}\n`);
-    writeFileSync(join(runDir, "pidiff.pid"), `${process.pid}\n`);
+    writeFileSync(globalSettings, JSON.stringify({ pidash_bind: "127.0.0.1", pidash_port: dA.port }));
 
     const dashBridge = await startHostPidashBridge(dA.port, { globalSettingsPath: globalSettings, env: {} });
-    const diffBridge = await startHostPidiffBridge(dA.port, { sourceCwd: repoDir, globalSettingsPath: globalSettings, env: {} });
     const pDash = await startTcpToUdsProxy(dashBridge.socketPath);
-    const pDiff = await startTcpToUdsProxy(diffBridge.socketPath);
     try {
       assert.equal((await (await fetch(`http://127.0.0.1:${pDash.port}/api/health`)).json()).tag, "before");
-      assert.equal((await (await fetch(`http://127.0.0.1:${pDiff.port}/api/health`)).json()).tag, "before");
 
-      writeFileSync(globalSettings, JSON.stringify({ pidash_bind: "127.0.0.2", pidash_port: dB.port, pidiff_bind: "127.0.0.2" }));
-      writeFileSync(join(runDir, "pidiff.port"), `${dB.port}\n`);
+      writeFileSync(globalSettings, JSON.stringify({ pidash_bind: "127.0.0.2", pidash_port: dB.port }));
 
       assert.equal((await (await fetch(`http://127.0.0.1:${pDash.port}/api/health`)).json()).tag, "after");
-      assert.equal((await (await fetch(`http://127.0.0.1:${pDiff.port}/api/health`)).json()).tag, "after");
       const ws = new WebSocket(`ws://127.0.0.1:${pDash.port}/ws/pi`);
       const reply = await new Promise<string>((res, rej) => {
         ws.once("open", () => ws.send("rebound"));
@@ -438,9 +408,7 @@ describe("Host UDS->TCP bridges: forwarding, security, and live rebinds (#1633)"
       ws.close();
     } finally {
       await new Promise<void>((r) => pDash.proxy.close(() => r()));
-      await new Promise<void>((r) => pDiff.proxy.close(() => r()));
       dashBridge.close();
-      diffBridge.close();
       await dA.close();
       await dB.close();
       rmSync(dir, { recursive: true, force: true });
@@ -448,28 +416,24 @@ describe("Host UDS->TCP bridges: forwarding, security, and live rebinds (#1633)"
   });
 });
 
-describe("podman-peer-entrypoint dual PiDash + PiDiff proxy (#1633)", () => {
-  it("forwards TCP traffic for both bridges, releases ports on SIGTERM, and isolates bind failures", async () => {
-    const diffHost = (await canBindHost("127.0.0.2")) ? "127.0.0.2" : "127.0.0.1";
-    const dir = makeTempDir("podman-entry-dual-");
+describe("podman-peer-entrypoint PiDash proxy (#1633)", () => {
+  it("forwards TCP traffic for bridge, releases port on SIGTERM, and strips env on bind failure", async () => {
+    const dir = makeTempDir("podman-entry-dash-");
     const binDir = join(dir, "bin");
     const resultFile = join(dir, "result.json");
     const readyFile = join(dir, "ready");
     mkdirSync(binDir, { recursive: true });
 
-    const dashDaemon = await startMockDaemon("127.0.0.1", "dual-dash");
-    const diffDaemon = await startMockDaemon(diffHost, "dual-diff");
+    const dashDaemon = await startMockDaemon("127.0.0.1", "dash-ok");
     const dashBridge = await startHostPidashBridge(dashDaemon.port, { bind: "127.0.0.1" });
-    const diffBridge = await startHostPidiffBridge(diffDaemon.port, { bind: diffHost });
     const containerDashPort = await getFreePort();
-    const containerDiffPort = await getFreePort();
     const script = extractEntrypointNodeScript();
 
     try {
       const stubPi = join(binDir, "pi");
       writeFileSync(
         stubPi,
-        `#!/usr/bin/env node\nconst fs = require("node:fs");\n(async () => {\n  const d1 = await fetch("http://127.0.0.1:" + process.env.PI_PIDASH_PORT + "/api/health");\n  const d2 = await fetch("http://127.0.0.1:" + process.env.PI_PIDIFF_PORT + "/api/health");\n  fs.writeFileSync(${JSON.stringify(resultFile)}, JSON.stringify({ dash: await d1.json(), diff: await d2.json() }));\n  fs.writeFileSync(${JSON.stringify(readyFile)}, "ok");\n  setInterval(() => {}, 1000);\n})().catch((e) => { console.error(e); process.exit(1); });\n`,
+        `#!/usr/bin/env node\nconst fs = require("node:fs");\n(async () => {\n  const d1 = await fetch("http://127.0.0.1:" + process.env.PI_PIDASH_PORT + "/api/health");\n  fs.writeFileSync(${JSON.stringify(resultFile)}, JSON.stringify({ dash: await d1.json() }));\n  fs.writeFileSync(${JSON.stringify(readyFile)}, "ok");\n  setInterval(() => {}, 1000);\n})().catch((e) => { console.error(e); process.exit(1); });\n`,
       );
       chmodSync(stubPi, 0o755);
 
@@ -477,53 +441,46 @@ describe("podman-peer-entrypoint dual PiDash + PiDiff proxy (#1633)", () => {
         stdio: ["ignore", "pipe", "pipe"],
         env: {
           ...process.env, PATH: `${binDir}:${process.env.PATH || ""}`,
-          PI_PEER_CNAME: "peer-dual", PI_PEER_PROJECT: "demo", PI_PEER_REAP_GRACE_MS: "500",
+          PI_PEER_CNAME: "peer-dash", PI_PEER_PROJECT: "demo", PI_PEER_REAP_GRACE_MS: "500",
           PI_PIDASH_HOST: "127.0.0.1", PI_PIDASH_PORT: String(containerDashPort), PI_PIDASH_BRIDGE_SOCK: dashBridge.socketPath,
-          PI_PIDIFF_HOST: "127.0.0.1", PI_PIDIFF_PORT: String(containerDiffPort), PI_PIDIFF_BRIDGE_SOCK: diffBridge.socketPath,
         },
       });
       for (let i = 0; i < 320 && !existsSync(readyFile); i++) await new Promise((r) => setTimeout(r, 25));
       assert.equal(existsSync(readyFile), true);
       const parsed = JSON.parse(readFileSync(resultFile, "utf8"));
-      assert.equal(parsed.dash.tag, "dual-dash");
-      assert.equal(parsed.diff.tag, "dual-diff");
+      assert.equal(parsed.dash.tag, "dash-ok");
 
       proc.kill("SIGTERM");
       await new Promise<void>((res, rej) => {
         const timer = setTimeout(() => rej(new Error("entrypoint did not exit")), 5000);
         proc.once("exit", () => { clearTimeout(timer); res(); });
       });
-      for (const port of [containerDashPort, containerDiffPort]) {
-        const check = net.createServer();
-        await new Promise<void>((res, rej) => { check.once("error", rej); check.listen(port, "127.0.0.1", () => check.close(() => res())); });
-      }
+      const check = net.createServer();
+      await new Promise<void>((res, rej) => { check.once("error", rej); check.listen(containerDashPort, "127.0.0.1", () => check.close(() => res())); });
 
-      // Bind failure on PiDash strips only PI_PIDASH_* while preserving PI_PIDIFF_*
+      // Bind failure on PiDash strips PI_PIDASH_* cleanly
       const envOut = join(dir, "pi-env.json");
       const occupier = net.createServer();
       await new Promise<void>((r) => occupier.listen(0, "127.0.0.1", r));
       const occPort = (occupier.address() as net.AddressInfo).port;
       try {
-        writeFileSync(stubPi, `#!/usr/bin/env node\nrequire("node:fs").writeFileSync(${JSON.stringify(envOut)}, JSON.stringify({ dash: process.env.PI_PIDASH_PORT ?? null, diff: process.env.PI_PIDIFF_PORT ?? null }));\n`);
+        writeFileSync(stubPi, `#!/usr/bin/env node\nrequire("node:fs").writeFileSync(${JSON.stringify(envOut)}, JSON.stringify({ dash: process.env.PI_PIDASH_PORT ?? null }));\n`);
         const res = spawnSync(process.execPath, ["-e", script], {
           encoding: "utf8", timeout: 10_000,
           env: {
             ...process.env, PATH: `${binDir}:${process.env.PATH || ""}`,
             PI_PEER_CNAME: "peer-df", PI_PEER_PROJECT: "demo",
             PI_PIDASH_HOST: "127.0.0.1", PI_PIDASH_PORT: String(occPort), PI_PIDASH_BRIDGE_SOCK: join(dir, "dash.sock"),
-            PI_PIDIFF_HOST: "127.0.0.1", PI_PIDIFF_PORT: String(containerDiffPort), PI_PIDIFF_BRIDGE_SOCK: join(dir, "diff.sock"),
           },
         });
         assert.equal(res.status, 0);
-        assert.deepEqual(JSON.parse(readFileSync(envOut, "utf8")), { dash: null, diff: String(containerDiffPort) });
+        assert.deepEqual(JSON.parse(readFileSync(envOut, "utf8")), { dash: null });
       } finally {
         await new Promise<void>((r) => occupier.close(() => r()));
       }
     } finally {
       dashBridge.close();
-      diffBridge.close();
       await dashDaemon.close();
-      await diffDaemon.close();
       rmSync(dir, { recursive: true, force: true });
     }
   });

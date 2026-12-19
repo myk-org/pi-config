@@ -31,8 +31,13 @@ import {
 import { hasInteractiveTui, isHeadlessChildSession } from "../shared/live-ctx.js";
 import { createLogger } from "../shared/logger.js";
 import { shouldSkipOneshotRegister } from "../shared/oneshot.js";
-import { createWsHubClient, type WsHubClient } from "../shared/ws-hub-client.js";
-import { DEFAULT_PI_WS_PORT, WS_HUB_PROTOCOL_VERSION } from "../shared/ws-hub-protocol.js";
+import { createWsHubClient, type WsHubClient, type WsHubRpcHandler } from "../shared/ws-hub-client.js";
+import {
+  DEFAULT_PI_WS_PORT,
+  WS_HUB_PROTOCOL_VERSION,
+  isValidWsHubDomain,
+  type WsHubDomain,
+} from "../shared/ws-hub-protocol.js";
 import { getSetting } from "../orchestrator/project-settings.js";
 import { tryResolveMainCheckoutRoot } from "../orchestrator/utils.js";
 
@@ -156,6 +161,10 @@ function probePiWsHealth(port: number, host = "127.0.0.1"): Promise<PiWsHealthIn
 }
 
 function resolveConfiguredPort(cwd: string): number {
+  const envPort = Number.parseInt((process.env.PI_WS_PORT || "").trim(), 10);
+  if (Number.isInteger(envPort) && envPort >= 1 && envPort <= 65535) {
+    return envPort;
+  }
   const raw = getSetting(cwd, "pi_ws_port");
   if (typeof raw === "number" && Number.isInteger(raw) && raw >= 1 && raw <= 65535) {
     return raw;
@@ -164,9 +173,22 @@ function resolveConfiguredPort(cwd: string): number {
 }
 
 function resolveConfiguredBind(cwd: string): string {
+  const envHost = (process.env.PI_WS_HOST || "").trim();
+  if (envHost) return envHost;
   const raw = getSetting(cwd, "pi_ws_bind");
   const parsed = parseBindAddress(raw);
   return parsed ?? DEFAULT_BIND_ADDRESS;
+}
+
+function resolvePeerProject(cwd: string): string {
+  const repoRoot = tryResolveMainCheckoutRoot(cwd) ?? cwd;
+  const base = path.basename(repoRoot) || "pi";
+  const peerProject = (process.env.PI_PEER_PROJECT || "").trim();
+  if (process.env.PI_COMS_CONTAINER_NAME && peerProject && base === "workspace") {
+    const seg = peerProject.split("__").filter(Boolean).pop();
+    if (seg) return seg;
+  }
+  return base;
 }
 
 function stopPiWsProcess(lockfilePath: string, healthPid: number | null): void {
@@ -192,8 +214,66 @@ export default function (pi: ExtensionAPI): void {
 
   const lockfilePath = resolveLockfilePath();
   let client: WsHubClient | null = null;
+  let activeSessionId: string | null = null;
   let lastCtx: any = null;
   let disposed = false;
+
+  const registeredRpcs = new Map<string, { domain: WsHubDomain; method: string; handler: WsHubRpcHandler }>();
+  const registeredCapabilities = new Set<WsHubDomain>(["session"]);
+
+  function currentCapabilities(): WsHubDomain[] {
+    return Array.from(registeredCapabilities);
+  }
+
+  function registerExtensionRpc(domain: WsHubDomain, method: string, handler: WsHubRpcHandler): void {
+    const key = `${domain}:${method}`;
+    registeredRpcs.set(key, { domain, method, handler });
+    const addedCap = !registeredCapabilities.has(domain);
+    registeredCapabilities.add(domain);
+    if (client) {
+      client.handleRpc(domain, method, handler);
+      if (addedCap) {
+        client.updateSession({ capabilities: currentCapabilities() });
+      }
+    }
+  }
+
+  try {
+    pi.events?.on("ws-hub:register-rpc", (data: unknown) => {
+      if (!data || typeof data !== "object") return;
+      const { domain, method, handler } = data as {
+        domain?: unknown;
+        method?: unknown;
+        handler?: unknown;
+      };
+      if (!isValidWsHubDomain(domain) || typeof method !== "string" || !method || typeof handler !== "function") {
+        return;
+      }
+      registerExtensionRpc(domain, method, handler as WsHubRpcHandler);
+    });
+
+    pi.events?.on("ws-hub:emit-event", (data: unknown) => {
+      if (!client?.isConnected() || !data || typeof data !== "object") return;
+      const { domain, event, payload } = data as {
+        domain?: unknown;
+        event?: unknown;
+        payload?: unknown;
+      };
+      if (!isValidWsHubDomain(domain) || typeof event !== "string" || !event) return;
+      client.send({
+        type: "event",
+        domain,
+        event,
+        ...(activeSessionId ? { sessionId: activeSessionId } : {}),
+        ...(payload !== undefined ? { payload } : {}),
+        ts: new Date().toISOString(),
+      });
+    });
+
+    pi.events?.emit("ws-hub:request-handlers", {});
+  } catch (err: any) {
+    log.debug("pi_ws_event_bus_init_failed", { error: err?.message ?? String(err) });
+  }
 
   function currentCwd(ctx?: any): string {
     return (typeof ctx?.cwd === "string" && ctx.cwd) || process.cwd();
@@ -217,6 +297,7 @@ export default function (pi: ExtensionAPI): void {
   }
 
   function disconnectClient(): void {
+    activeSessionId = null;
     if (client) {
       client.close();
       client = null;
@@ -227,16 +308,21 @@ export default function (pi: ExtensionAPI): void {
     if (disposed) return;
     disconnectClient();
     const cwd = currentCwd(ctx);
-    const repoRoot = tryResolveMainCheckoutRoot(cwd) ?? cwd;
-    const project = path.basename(repoRoot) || "pi";
+    const project = resolvePeerProject(cwd);
     const sessionId =
       (typeof ctx?.sessionManager?.getSessionId === "function" ? ctx.sessionManager.getSessionId() : null) ||
       process.env.PI_SESSION_ID ||
       crypto.randomUUID();
-    const probeHost = resolveLocalProbeHost(bind);
+    activeSessionId = sessionId;
+    const explicitHost = (process.env.PI_WS_HOST || "").trim();
+    const probeHost = explicitHost || resolveLocalProbeHost(bind);
     const url = `ws://${formatHostForUrl(probeHost)}:${port}/ws/peer`;
     const modelId = typeof ctx?.model?.id === "string" ? ctx.model.id : undefined;
     const branch = getGitBranch(cwd) || undefined;
+    const cname = (process.env.PI_PEER_CNAME || "").trim() || undefined;
+    const purpose = (process.env.PI_PEER_PURPOSE || "").trim() || undefined;
+    const isPodman = Boolean((process.env.PI_COMS_CONTAINER_NAME || "").trim());
+    const isSupervised = process.env.PI_COMS_SUPERVISED_PEER === "1";
 
     client = createWsHubClient({
       url,
@@ -245,16 +331,21 @@ export default function (pi: ExtensionAPI): void {
         sessionId,
         project,
         cwd,
+        ...(cname ? { cname } : {}),
+        ...(purpose ? { purpose } : {}),
         machine: os.hostname(),
-        backend: process.env.PI_PODMAN_PEER === "1" ? "podman" : "native",
-        supervised: Boolean(process.env.PI_COMS_SUPERVISED === "1"),
+        backend: isPodman ? "podman" : "native",
+        supervised: isSupervised,
         pid: process.pid,
         ...(branch ? { branch } : {}),
         ...(modelId ? { model: modelId } : {}),
-        capabilities: ["session"],
+        capabilities: currentCapabilities(),
       },
       reconnect: true,
     });
+    for (const { domain, method, handler } of registeredRpcs.values()) {
+      client.handleRpc(domain, method, handler);
+    }
     client.onWelcome((w) => {
       log.info("pi_ws_peer_connected", { serverId: w.serverId, sessionId: w.sessionId, port, bind });
     });
@@ -268,7 +359,12 @@ export default function (pi: ExtensionAPI): void {
       connectPeer(ctx, detected.health.port, detected.health.bind);
       return detected.health;
     }
-    if (!allowSpawn) return null;
+    if (!allowSpawn) {
+      // Non-spawning peers (e.g. supervised RPC peers) still arm a reconnecting client
+      // so they attach automatically if `pi-ws-server` starts moments later.
+      connectPeer(ctx, resolveConfiguredPort(cwd), resolveConfiguredBind(cwd));
+      return null;
+    }
 
     const port = resolveConfiguredPort(cwd);
     const bind = resolveConfiguredBind(cwd);

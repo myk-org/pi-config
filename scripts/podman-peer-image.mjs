@@ -38,11 +38,8 @@ const MIN_PODMAN_MEMORY_BYTES = 128 * 1024 ** 2;
 const MAX_PODMAN_MEMORY_BYTES = 512 * 1024 ** 3;
 export const DEFAULT_PIDASH_PORT = 19190;
 export const DEFAULT_PIDASH_HOST = "host.containers.internal";
-export const DEFAULT_PIDIFF_HOST = "host.containers.internal";
 export const CONTAINER_PIDASH_BRIDGE_DIR = "/opt/pidash-bridge";
 export const CONTAINER_PIDASH_BRIDGE_SOCK = `${CONTAINER_PIDASH_BRIDGE_DIR}/bridge.sock`;
-export const CONTAINER_PIDIFF_BRIDGE_DIR = "/run/pi-pidiff";
-export const CONTAINER_PIDIFF_BRIDGE_SOCK = `${CONTAINER_PIDIFF_BRIDGE_DIR}/s`;
 export const CONTAINER_GLOBAL_GITIGNORE_PATH = "/opt/gitignore.global";
 export const CONTAINER_HOST_QODO_DIR = "/opt/host-qodo";
 export const MAX_SANDBOX_BACKUPS = 3;
@@ -2031,129 +2028,10 @@ export function resolveHostPidashTarget(sourceCwd = "", opts = {}) {
   return { bind, host, port: port ?? DEFAULT_PIDASH_PORT };
 }
 
-/**
- * Dynamically resolve the host PiDiff dial target `{ bind, host, port }` from live host
- * settings (`pidiff_bind`) and project lockfiles (`.pi/run/pidiff.{port,pid}` with `.pi/tmp`
- * fallback), falling back to `opts.fallbackPort` when provided.
- */
-export function resolveHostPidiffTarget(sourceCwd = "", opts = {}) {
-  const bind = resolveHostDaemonBind("pidiff_bind", "PI_PIDIFF_BIND", opts);
-  const host = resolveLocalProbeHost(bind);
-  const pidAliveFn = opts.pidAliveFn ?? isPidAlive;
-  const roots = Array.isArray(opts.projectRoots)
-    ? opts.projectRoots
-    : (typeof sourceCwd === "string" && sourceCwd.trim()
-      ? resolveProjectPiSourceRoots(sourceCwd, opts.execFileSync ?? execFileSync)
-      : []);
-
-  for (const root of roots) {
-    for (const sub of [".pi/run", ".pi/tmp"]) {
-      const dir = path.join(root, sub);
-      const port = readRegularSmallIntFile(path.join(dir, "pidiff.port"));
-      if (port === null || port > 65535) continue;
-      const pid = readRegularSmallIntFile(path.join(dir, "pidiff.pid"));
-      if (pid === null || !pidAliveFn(pid)) continue;
-      return { bind, host, port };
-    }
-  }
-
-  const fallbackPort = parseValidPort(opts.fallbackPort);
-  if (fallbackPort !== null) {
-    return { bind, host, port: fallbackPort };
-  }
-  return null;
-}
-
-/** Probe host `pidiff-server` `/api/health` on the resolved probe host without spawning anything. */
-export function probeLoopbackPidiffHealth(port, timeoutMs = 1000, host = DEFAULT_BIND_ADDRESS) {
-  if (!Number.isInteger(port) || port <= 0 || port > 65535) {
-    return Promise.resolve(false);
-  }
-  const probeHost = resolveLocalProbeHost(host);
-  return new Promise((resolve) => {
-    let settled = false;
-    const finish = (ok) => {
-      if (settled) return;
-      settled = true;
-      resolve(ok);
-    };
-    const req = http.get(
-      { host: probeHost, port, path: "/api/health", timeout: timeoutMs },
-      (res) => {
-        if (res.statusCode !== 200) {
-          res.resume();
-          finish(false);
-          return;
-        }
-        let body = "";
-        res.setEncoding("utf8");
-        res.on("data", (chunk) => {
-          if (body.length < 4096) body += chunk;
-        });
-        res.on("end", () => {
-          try {
-            const parsed = JSON.parse(body);
-            finish(Boolean(parsed && typeof parsed === "object" && parsed.status === "ok"));
-          } catch {
-            finish(false);
-          }
-        });
-      },
-    );
-    req.on("timeout", () => {
-      req.destroy();
-      finish(false);
-    });
-    req.on("error", () => finish(false));
-  });
-}
-
-/**
- * Discover the host repository's running `pidiff` daemon port from `<repoRoot>/.pi/run/pidiff.{port,pid}`
- * (falling back read-only to legacy `.pi/tmp`). Resolves the main repo root when `sourceCwd` is a linked
- * worktree, verifies the recorded PID is alive AND probes `<resolveLocalProbeHost(pidiff_bind)>:<port>/api/health`
- * (protecting against PID reuse on stale lockfiles), and returns `null` when `pidiff` is not running (never auto-spawns).
- */
-export async function resolveHostPidiffPort(sourceCwd, opts = {}) {
-  if (typeof sourceCwd !== "string" || !sourceCwd.trim()) return null;
-  const execFn = opts.execFileSync ?? execFileSync;
-  const pidAliveFn = opts.pidAliveFn ?? isPidAlive;
-  const bind = resolveHostDaemonBind("pidiff_bind", "PI_PIDIFF_BIND", opts);
-  const probeHost = resolveLocalProbeHost(bind);
-  const probeHealthFn = opts.probeHealthFn ?? ((p, h) => probeLoopbackPidiffHealth(p, 1000, h));
-  const log = opts.logger;
-  const roots = resolveProjectPiSourceRoots(sourceCwd, execFn);
-  const probedPorts = new Set();
-
-  for (const root of roots) {
-    for (const sub of [".pi/run", ".pi/tmp"]) {
-      const dir = path.join(root, sub);
-      const port = readRegularSmallIntFile(path.join(dir, "pidiff.port"));
-      if (port === null || port > 65535 || probedPorts.has(port)) continue;
-      const pid = readRegularSmallIntFile(path.join(dir, "pidiff.pid"));
-      if (pid === null || !pidAliveFn(pid)) {
-        log?.debug?.("podman_pidiff_lock_not_alive", { dir, port, pid });
-        continue;
-      }
-      probedPorts.add(port);
-      const healthy = await probeHealthFn(port, probeHost);
-      if (!healthy) {
-        log?.debug?.("podman_pidiff_health_failed", { dir, port, pid, probeHost });
-        continue;
-      }
-      log?.debug?.("podman_pidiff_port_resolved", { sourceCwd, dir, port, pid, probeHost });
-      return port;
-    }
-  }
-  log?.debug?.("podman_pidiff_port_not_found", { sourceCwd, roots, probeHost });
-  return null;
-}
-
 const MAX_BRIDGE_HEADER_BYTES = 8192;
 const BRIDGE_HEADER_TIMEOUT_MS = 5000;
 const BRIDGE_HEADER_END = Buffer.from("\r\n\r\n");
 const BRIDGE_GET_REQ_LINE_RE = /^GET (\/[^\s?#]*) HTTP\/1\.1$/;
-const BRIDGE_WORKSPACE_HEADER = "x-pi-pidiff-bridge-workspace";
 const PIDASH_BRIDGE_CONTAINER_HEADER = "x-pi-pidash-bridge-container";
 const PIDASH_BRIDGE_WORKSPACE_HEADER = "x-pi-pidash-bridge-workspace";
 
@@ -2398,52 +2276,6 @@ async function createHostHttpWsBridge(config) {
 
   log?.debug?.(`${logPrefix}_started`, { socketPath });
   return { bridgeDir, socketPath, close };
-}
-
-/**
- * Start a host-side application-aware Unix-domain-socket bridge dedicated to ONE rootless
- * Podman container for PiDiff, forwarding ONLY `GET /api/health` and `GET /ws/pi` upgrades
- * (bound via host-injected `X-Pi-Pidiff-Bridge-Workspace`) to the live host `pidiff` daemon
- * (`resolveLocalProbeHost(pidiff_bind)` + current lockfile/fallback port) and rejecting
- * `/ws/browser` and every other path with 403.
- */
-export async function startHostPidiffBridge(pidiffPort, opts = {}) {
-  if (!Number.isInteger(pidiffPort) || pidiffPort <= 0 || pidiffPort > 65535) {
-    throw new Error(`Invalid pidiffPort for host bridge: ${pidiffPort}`);
-  }
-  const rawWorkspace = typeof opts.workspacePath === "string" ? opts.workspacePath.trim() : "";
-  const boundWorkspacePath =
-    rawWorkspace && !/[\r\n\x00]/.test(rawWorkspace) ? safeRealPath(rawWorkspace) : "";
-  const extraWsHeaders = boundWorkspacePath
-    ? [`X-Pi-Pidiff-Bridge-Workspace: b64u:${Buffer.from(boundWorkspacePath, "utf8").toString("base64url")}`]
-    : [];
-  const cachedRoots = typeof opts.sourceCwd === "string" && opts.sourceCwd.trim()
-    ? resolveProjectPiSourceRoots(opts.sourceCwd, opts.execFileSync ?? execFileSync)
-    : [];
-  const resolveTarget = typeof opts.resolveTarget === "function"
-    ? opts.resolveTarget
-    : () => resolveHostPidiffTarget(opts.sourceCwd ?? "", {
-      projectRoots: cachedRoots,
-      bind: opts.bind,
-      homeDir: opts.homeDir,
-      globalSettingsPath: opts.globalSettingsPath,
-      env: opts.env,
-      pidAliveFn: opts.pidAliveFn,
-      fallbackPort: pidiffPort,
-    });
-
-  return createHostHttpWsBridge({
-    dirPrefix: "pi-pd-",
-    socketName: "s",
-    allowedPaths: new Set(["/api/health", "/ws/pi"]),
-    wsPaths: new Set(["/ws/pi"]),
-    stripHeaders: new Set([BRIDGE_WORKSPACE_HEADER, "origin"]),
-    extraWsHeaders,
-    resolveTarget,
-    logPrefix: "podman_pidiff_bridge",
-    tmpDir: opts.tmpDir,
-    logger: opts.logger,
-  });
 }
 
 /**
@@ -4637,7 +4469,6 @@ export function buildPodmanRunArgs(opts) {
     pidsLimit: opts.pidsLimit,
   });
   const pidashHost = opts.pidashHost || DEFAULT_PIDASH_HOST;
-  const pidiffHost = opts.pidiffHost || DEFAULT_PIDIFF_HOST;
   const uid = opts.uid ?? (typeof process.getuid === "function" ? process.getuid() : 1000);
   const gid = opts.gid ?? (typeof process.getgid === "function" ? process.getgid() : 1000);
   const env = opts.env ?? process.env;
@@ -4738,12 +4569,6 @@ export function buildPodmanRunArgs(opts) {
   const effectivePidashPort = hasValidPidashPort
     ? opts.pidashPort
     : (hasPidashBridge ? DEFAULT_PIDASH_PORT : undefined);
-  const hasValidPidiffPort = Number.isInteger(opts.pidiffPort) && opts.pidiffPort > 0 && opts.pidiffPort <= 65535;
-  const hasPidiffBridge =
-    hasValidPidiffPort &&
-    typeof opts.pidiffBridgeDir === "string" &&
-    opts.pidiffBridgeDir.trim().length > 0 &&
-    !/[:\x00-\x1f]/.test(opts.pidiffBridgeDir);
 
   args.push(
     "-v", `${opts.entrypointPath}:/opt/entrypoint.sh:ro`,
@@ -4758,19 +4583,16 @@ export function buildPodmanRunArgs(opts) {
     "-v", `${projectComsDir}:${projectComsDir}:rw`,
     "-v", `${socketsComsDir}:${socketsComsDir}:rw`,
     ...(hasPidashBridge ? ["-v", `${opts.pidashBridgeDir}:${CONTAINER_PIDASH_BRIDGE_DIR}:rw`] : []),
-    ...(hasPidiffBridge ? ["-v", `${opts.pidiffBridgeDir}:${CONTAINER_PIDIFF_BRIDGE_DIR}:rw`] : []),
     "-w", opts.workspacePath,
   );
 
   const effectivePidashHost = hasPidashBridge ? "127.0.0.1" : pidashHost;
-  const effectivePidiffHost = hasPidiffBridge ? "127.0.0.1" : pidiffHost;
   const envFlags = [
     "-e", "PI_COMS_SUPERVISED_PEER=1",
     "-e", "PI_CODING_AGENT_DIR=/home/peer/.pi/agent",
     "-e", `PI_COMS_DIR=${opts.comsDir}`,
     "-e", `PI_COMS_CONTAINER_NAME=${containerName}`,
     "-e", `PI_PIDASH_HOST=${effectivePidashHost}`,
-    "-e", `PI_PIDIFF_HOST=${effectivePidiffHost}`,
     "-e", `PI_PEER_CNAME=${opts.cname}`,
     "-e", `PI_PEER_PROJECT=${opts.project}`,
   ];
@@ -4784,12 +4606,6 @@ export function buildPodmanRunArgs(opts) {
   }
   if (hasPidashBridge) {
     envFlags.push("-e", `PI_PIDASH_BRIDGE_SOCK=${CONTAINER_PIDASH_BRIDGE_SOCK}`);
-  }
-  if (hasValidPidiffPort) {
-    envFlags.push("-e", `PI_PIDIFF_PORT=${opts.pidiffPort}`);
-  }
-  if (hasPidiffBridge) {
-    envFlags.push("-e", `PI_PIDIFF_BRIDGE_SOCK=${CONTAINER_PIDIFF_BRIDGE_SOCK}`);
   }
   if (
     hasHostQodoDir &&
