@@ -155,6 +155,7 @@ pi-config/
 │   │   ├── discord-commands.ts      # Slash-command payload canonicalization and diffing
 │   │   ├── discord-prompt-controls.ts # Discord button/select prompt control builders
 │   │   ├── discord-jobs-view.ts     # Async/cron job list rendering for Discord
+│   │   ├── discord-ws-hub.ts       # pi-ws-server /ws/client + /api/* bridge for Discord with PiDash fallback (#1894)
 │   │   └── pidash-ui/               # React + shadcn/ui web dashboard
 │   │       ├── src/                 # React source (components, hooks, types)
 │   │       └── dist/               # Built output (generated, gitignored)

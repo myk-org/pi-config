@@ -2463,6 +2463,8 @@ def _is_supervised_disk_peer(
 
 
 DEFAULT_PIDASH_PORT = 19190
+DEFAULT_PI_WS_PORT = 19192
+_PI_WS_LOCKFILE_MAX_BYTES = 4096
 _UNSET: Any = object()
 _ACTIVE_AGENT_STATUSES = frozenset({"running", "queued", "pending", "starting"})
 
@@ -2476,6 +2478,163 @@ def _parse_port(value: Any) -> int | None:
         port = int(value.strip())
         return port if 1 <= port <= 65535 else None
     return None
+
+
+def _resolve_local_probe_host(bind: str) -> str:
+    """Resolve a daemon bind address into a local HTTP probe host (IPv6 bracketed)."""
+    clean = bind.strip()
+    if clean.startswith("[") and clean.endswith("]"):
+        clean = clean[1:-1].strip()
+    lower = clean.lower()
+    if lower in ("", "0.0.0.0", "localhost"):
+        return "127.0.0.1"
+    if lower in ("::", "0:0:0:0:0:0:0:0", "::1", "0:0:0:0:0:0:0:1"):
+        return "[::1]"
+    if ":" in clean:
+        return f"[{clean}]"
+    return clean
+
+
+def _read_pi_ws_settings(repo_path: Path | str | None = None) -> tuple[int | None, str | None]:
+    """Read ``pi_ws_port`` and ``pi_ws_bind`` from project then global ``pi-config-settings.json(c)``."""
+    port: int | None = None
+    bind: str | None = None
+    candidates: list[Path] = []
+    if repo_path is not None and str(repo_path).strip():
+        repo_dir = Path(repo_path) / ".pi"
+        if _unavailable_network_mount(repo_dir) is None:
+            candidates.extend((repo_dir / "pi-config-settings.json", repo_dir / "pi-config-settings.jsonc"))
+    global_dir = Path.home() / ".pi"
+    if _unavailable_network_mount(global_dir) is None:
+        candidates.extend((global_dir / "pi-config-settings.json", global_dir / "pi-config-settings.jsonc"))
+    for candidate in candidates:
+        raw = _read_json_object(candidate)
+        if not raw:
+            continue
+        if port is None:
+            port = _parse_port(raw.get("pi_ws_port"))
+        if bind is None:
+            raw_bind = raw.get("pi_ws_bind")
+            if isinstance(raw_bind, str) and raw_bind.strip():
+                bind = raw_bind.strip()
+        if port is not None and bind is not None:
+            break
+    return port, bind
+
+
+def _read_pi_ws_lockfile() -> tuple[int | None, str | None]:
+    """Read ``{port, bind}`` from the pi-ws-server lockfile (regular file, no symlink, <= 4096B)."""
+    env_lock = (os.environ.get("PI_WS_LOCKFILE") or "").strip()
+    lock_path = Path(env_lock).expanduser() if env_lock else (Path.home() / ".pi" / "pi-ws-server.lock")
+    if _unavailable_network_mount(lock_path) is not None:
+        return None, None
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    try:
+        fd = os.open(lock_path, flags)
+    except OSError:
+        return None, None
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_size <= 0 or st.st_size > _PI_WS_LOCKFILE_MAX_BYTES:
+            return None, None
+        with os.fdopen(fd, "r", encoding="utf-8") as fh:
+            fd = -1
+            raw_text = fh.read(_PI_WS_LOCKFILE_MAX_BYTES + 1)
+        if len(raw_text.encode("utf-8")) > _PI_WS_LOCKFILE_MAX_BYTES:
+            return None, None
+        data = json.loads(raw_text)
+    except (OSError, UnicodeDecodeError, ValueError, json.JSONDecodeError):
+        return None, None
+    finally:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+    if not isinstance(data, dict):
+        return None, None
+    port = _parse_port(data.get("port"))
+    raw_bind = data.get("bind")
+    bind = raw_bind.strip() if isinstance(raw_bind, str) and raw_bind.strip() else None
+    return port, bind
+
+
+def _pi_ws_api_base(repo_path: Path | str | None = None) -> str:
+    """Discover pi-ws-server HTTP base URL from PI_WS_URL, lockfile, env, settings, or defaults."""
+    raw_url = (os.environ.get("PI_WS_URL") or "").strip()
+    if raw_url:
+        parsed = urllib.parse.urlsplit(raw_url)
+        if parsed.scheme in ("http", "https") and parsed.netloc:
+            return raw_url.rstrip("/")
+
+    port, bind = _read_pi_ws_lockfile()
+    if port is None:
+        port = _parse_port(os.environ.get("PI_WS_PORT"))
+    if bind is None:
+        env_bind = (os.environ.get("PI_WS_BIND") or "").strip()
+        bind = env_bind or None
+    if port is None or bind is None:
+        cfg_port, cfg_bind = _read_pi_ws_settings(repo_path)
+        if port is None:
+            port = cfg_port
+        if bind is None:
+            bind = cfg_bind
+
+    host = _resolve_local_probe_host(bind or "127.0.0.1")
+    return f"http://{host}:{port or DEFAULT_PI_WS_PORT}"
+
+
+def _fetch_pi_ws_json(path: str, *, timeout: float = 2.0, repo_path: Path | str | None = None) -> Any | None:
+    """GET a pi-ws-server JSON endpoint; return None quietly on any error."""
+    url = f"{_pi_ws_api_base(repo_path)}{path}"
+    headers = {"Accept": "application/json"}
+    token = (os.environ.get("PI_WS_TOKEN") or "").strip()
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    req = urllib.request.Request(url, method="GET", headers=headers)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            if not (200 <= resp.status < 300):
+                return None
+            return json.loads(resp.read().decode("utf-8"))
+    except (urllib.error.URLError, OSError, ValueError, TimeoutError):
+        return None
+
+
+def _probe_pi_ws_health(repo_path: Path | str | None = None, *, timeout: float = 1.5) -> dict[str, Any] | None:
+    """Probe pi-ws-server ``/api/health`` directly; return validated health payload or None."""
+    data = _fetch_pi_ws_json("/api/health", timeout=timeout, repo_path=repo_path)
+    if isinstance(data, dict) and data.get("service") == "pi-ws-server" and data.get("status") == "ok":
+        return data
+    return None
+
+
+def _normalize_pi_ws_session(raw: dict[str, Any]) -> dict[str, Any]:
+    """Normalize a ``WsHubSessionRecord`` for ``_match_pidash_session`` and ``collect_daemons``."""
+    record = dict(raw)
+    if "active" not in record:
+        record["active"] = True
+    if not record.get("comsProject") and record.get("project"):
+        record["comsProject"] = record["project"]
+    if not record.get("comsName") and record.get("cname"):
+        record["comsName"] = record["cname"]
+    return record
+
+
+def _fetch_sessions_json(*, repo_path: Path | str | None = None) -> list[dict[str, Any]] | None:
+    """Fetch live sessions from pi-ws-server ``/api/sessions`` first, falling back to PiDash."""
+    ws_data = _fetch_pi_ws_json("/api/sessions", repo_path=repo_path)
+    ws_sessions: list[dict[str, Any]] | None = None
+    if isinstance(ws_data, dict) and isinstance(ws_data.get("sessions"), list):
+        ws_sessions = [_normalize_pi_ws_session(s) for s in ws_data["sessions"] if isinstance(s, dict)]
+        if ws_sessions:
+            return ws_sessions
+    pidash_data = _fetch_pidash_json("/api/sessions")
+    if isinstance(pidash_data, list):
+        pidash_sessions = [s for s in pidash_data if isinstance(s, dict)]
+        if pidash_sessions or ws_sessions is None:
+            return pidash_sessions
+    return ws_sessions
 
 
 def _pidash_api_base() -> str:
@@ -2611,17 +2770,90 @@ def _collect_coms_peers_from_pidash(slugs: list[str]) -> list[dict[str, Any]] | 
     return peers
 
 
+def _collect_coms_peers_from_pi_ws(
+    slugs: list[str],
+    *,
+    repo_path: Path | None = None,
+) -> list[dict[str, Any]] | None:
+    """Query pi-ws-server ``/api/peers``; return None if pi-ws-server is unreachable."""
+    api_reachable = False
+    peers: list[dict[str, Any]] = []
+    seen_names: set[str] = set()
+
+    for slug in slugs:
+        query = urllib.parse.urlencode({"project": slug})
+        data = _fetch_pi_ws_json(f"/api/peers?{query}", repo_path=repo_path)
+        if not isinstance(data, dict) or not isinstance(data.get("peers"), list):
+            continue
+        api_reachable = True
+        for raw in data["peers"]:
+            if not isinstance(raw, dict) or raw.get("alive") is False:
+                continue
+            if not _is_supervised_pidash_peer(raw):
+                log.debug(
+                    "skipping non-supervised pi-ws-server coms peer %s (project=%s)",
+                    raw.get("cname") or raw.get("name") or raw.get("sessionId"),
+                    raw.get("project") or slug,
+                )
+                continue
+            name = str(raw.get("cname") or raw.get("name") or raw.get("sessionId") or "")
+            if not name or name in seen_names:
+                continue
+            seen_names.add(name)
+            workload_raw = raw.get("workload") if isinstance(raw.get("workload"), dict) else {}
+            ctx_pct = raw.get("contextUsedPct")
+            container = str(raw.get("container") or "").strip()
+            if not container and str(raw.get("backend") or "").strip().lower() == "podman":
+                machine = str(raw.get("machine") or "").strip()
+                if machine.startswith("pi-peer-"):
+                    container = machine
+            peer: dict[str, Any] = {
+                "name": name,
+                "project": str(raw.get("project") or slug),
+                "session_id": str(raw.get("sessionId") or raw.get("session_id") or ""),
+                "model": str(raw.get("model") or ""),
+                "cwd": str(raw.get("cwd") or "").rstrip("/"),
+                "busy": bool(raw.get("busy")) or str(raw.get("status") or "").lower() == "working",
+                "context_used_pct": (
+                    ctx_pct if isinstance(ctx_pct, (int, float)) and not isinstance(ctx_pct, bool) else None
+                ),
+                "queue_depth": int(raw.get("queueDepth") or 0),
+                "purpose": str(raw.get("purpose") or ""),
+                "heartbeat_at": str(raw.get("heartbeatAt") or raw.get("lastSeenAt") or ""),
+                "pr": None,
+                "branch": str(raw.get("branch") or ""),
+                "workload": {
+                    "tasks": int((workload_raw or {}).get("tasks") or 0),
+                    "agents": int((workload_raw or {}).get("agents") or 0),
+                    "crons": int((workload_raw or {}).get("crons") or 0),
+                },
+            }
+            if container:
+                peer["container"] = container
+            peers.append(peer)
+
+    if not api_reachable:
+        return None
+    peers.sort(key=lambda p: (not p["busy"], p["name"].lower()))
+    return peers
+
+
 def collect_coms_peers(
     repo_path: Path,
     *,
     coms_root: Path | None = None,
 ) -> list[dict[str, Any]]:
-    """Collect live COMS peers from PiDash /api/peers (primary) or disk fallback."""
+    """Collect live COMS peers from pi-ws-server (primary), PiDash (fallback), or disk."""
     slugs = coms_cwd_slugs(repo_path)
     if coms_root is None:
+        ws_peers = _collect_coms_peers_from_pi_ws(slugs, repo_path=repo_path)
+        if ws_peers:
+            return ws_peers
         api_peers = _collect_coms_peers_from_pidash(slugs)
         if api_peers is not None:
             return api_peers
+        if ws_peers is not None:
+            return ws_peers
 
     base = coms_root if coms_root is not None else (Path.home() / ".pi" / "coms" / "projects")
     supervision_records = _load_supervision_records(base.parent / "peers")
@@ -2967,7 +3199,7 @@ def collect_running_agents(
         nonlocal sessions_loaded, sessions_list
         if not sessions_loaded:
             sessions_loaded = True
-            fetched = _fetch_pidash_json("/api/sessions") if sessions_data is _UNSET else sessions_data
+            fetched = _fetch_sessions_json(repo_path=repo_path) if sessions_data is _UNSET else sessions_data
             sessions_list = fetched if isinstance(fetched, list) else []
         return sessions_list
 
@@ -3008,7 +3240,7 @@ def collect_running_agents(
         # 3. Lazy /api/sessions lookup when 1 and 2 didn't decide.
         matched_session = _match_pidash_session(_get_sessions(), raw_sid, target_cwds)
         if matched_session is not None:
-            sess_slug = _first_str(matched_session, "comsProject", "projectSlug")
+            sess_slug = _first_str(matched_session, "comsProject", "projectSlug", "project")
             sess_root = _first_str(matched_session, "projectRoot")
             if sess_slug or sess_root:
                 return _matches_slug_or_root(sess_slug, sess_root, repo, resolved)
@@ -3107,36 +3339,77 @@ def _format_daemon_display_url(port: int, bind: str, *, lan_host: str = "") -> s
     return f"http://{fmt}:{port}"
 
 
+def _non_neg_int(value: Any, default: int = 0) -> int:
+    return value if isinstance(value, int) and not isinstance(value, bool) and value >= 0 else default
+
+
 def collect_daemons(repo_path: str, *, sessions_data: Any = _UNSET) -> dict[str, Any] | None:
-    """Query PiDash /api/daemons?cwd=... (with /api/sessions diffPort fallback) for live daemon URLs."""
+    """Probe pi-ws-server ``/api/health`` directly and supplement with PiDash ``/api/daemons``."""
     abs_repo = str(Path(repo_path).resolve()) if repo_path else ""
+    pi_ws_health = _probe_pi_ws_health(repo_path)
     path = f"/api/daemons?{urllib.parse.urlencode({'cwd': abs_repo})}" if abs_repo else "/api/daemons"
     data = _fetch_pidash_json(path)
-    if not isinstance(data, dict):
-        return None
-    lan_host = str(data.get("lanHost") or "").strip()
+    lan_host = str(data.get("lanHost") or "").strip() if isinstance(data, dict) else ""
     result: dict[str, Any] = {}
-    for key in ("pidash", "pidiff"):
-        raw = data.get(key)
-        if not isinstance(raw, dict):
-            continue
-        running = bool(raw.get("running"))
-        port = _parse_port(raw.get("port"))
-        bind = str(raw.get("bind") or "")
-        raw_url = str(raw.get("url") or "").strip() if running and port else ""
-        url = raw_url or (_format_daemon_display_url(port, bind, lan_host=lan_host) if running and port else "")
-        result[key] = {
-            "running": running,
-            "healthy": bool(raw.get("healthy")),
-            "port": port,
-            "bind": bind,
-            "url": url,
+
+    if isinstance(data, dict):
+        for key in ("pidash", "pidiff"):
+            raw = data.get(key)
+            if not isinstance(raw, dict):
+                continue
+            running = bool(raw.get("running"))
+            port = _parse_port(raw.get("port"))
+            bind = str(raw.get("bind") or "")
+            raw_url = str(raw.get("url") or "").strip() if running and port else ""
+            url = raw_url or (_format_daemon_display_url(port, bind, lan_host=lan_host) if running and port else "")
+            result[key] = {
+                "running": running,
+                "healthy": bool(raw.get("healthy")),
+                "port": port,
+                "bind": bind,
+                "url": url,
+            }
+
+    if pi_ws_health is not None:
+        ws_port = _parse_port(pi_ws_health.get("port"))
+        ws_bind = str(pi_ws_health.get("bind") or "")
+        raw_proto = pi_ws_health.get("protocolVersion")
+        proto_ver = raw_proto if isinstance(raw_proto, int) and not isinstance(raw_proto, bool) else None
+        raw_domains = pi_ws_health.get("domains")
+        domains = [d for d in raw_domains if isinstance(d, str)] if isinstance(raw_domains, list) else []
+        result["piWs"] = {
+            "running": True,
+            "healthy": True,
+            "port": ws_port,
+            "bind": ws_bind,
+            "url": _format_daemon_display_url(ws_port, ws_bind, lan_host=lan_host) if ws_port else "",
+            "sessions": _non_neg_int(pi_ws_health.get("sessions")),
+            "peers": _non_neg_int(pi_ws_health.get("peers")),
+            "clients": _non_neg_int(pi_ws_health.get("clients")),
+            "domains": domains,
+            "protocolVersion": proto_ver,
+        }
+    elif isinstance(data, dict) and isinstance(data.get("piWs"), dict):
+        raw_ws = data["piWs"]
+        ws_running = bool(raw_ws.get("running"))
+        ws_port = _parse_port(raw_ws.get("port"))
+        ws_bind = str(raw_ws.get("bind") or "")
+        raw_ws_url = str(raw_ws.get("url") or "").strip() if ws_running and ws_port else ""
+        ws_url = raw_ws_url or (
+            _format_daemon_display_url(ws_port, ws_bind, lan_host=lan_host) if ws_running and ws_port else ""
+        )
+        result["piWs"] = {
+            "running": ws_running,
+            "healthy": bool(raw_ws.get("healthy")),
+            "port": ws_port,
+            "bind": ws_bind,
+            "url": ws_url,
         }
 
     # If /api/daemons did not report a running pidiff port, fall back to active session diffPort for this cwd.
     pidiff_info = result.get("pidiff") or {}
     if abs_repo and not (pidiff_info.get("running") and pidiff_info.get("port")):
-        sessions = _fetch_pidash_json("/api/sessions") if sessions_data is _UNSET else sessions_data
+        sessions = _fetch_sessions_json(repo_path=repo_path) if sessions_data is _UNSET else sessions_data
         if isinstance(sessions, list):
             for s in sessions:
                 if not isinstance(s, dict) or not s.get("active"):

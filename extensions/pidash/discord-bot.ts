@@ -182,6 +182,11 @@ import {
   type PrAlertEditResult,
   type PrAlertWatcher,
 } from "./discord-pr-alerts.ts";
+import {
+  createWsHubDiscordBridge,
+  type WsHubDiscordBridge,
+  type WsHubDiscordBridgeOptions,
+} from "./discord-ws-hub.ts";
 
 const log = createLogger("pidash-discord");
 
@@ -248,6 +253,7 @@ export function resolveDiscordDiffUrl(
 
 export interface DiscordBotHandle {
   getStatus: (cwd?: string | null) => DiscordGuildStatusSnapshot;
+  stop?: () => void;
 }
 
 const DEFAULT_DISCORD_ASK_DELAY_MINUTES = Number(SETTINGS_KEYS.discord_ask_delay_minutes?.default ?? 1);
@@ -305,16 +311,36 @@ export type DiscordUsageProvider = (opts: { period: UsagePeriodChoice }) =>
   | { ok: true; data: UsagePayloadLike }
   | { ok: false; status?: number; error: string };
 
-export function setupDiscordBot(opts: {
-  piClients: Map<string, any>;
-  piEventHooks: Array<(sessionId: string, event: any) => void>;
-  getActiveSessions: () => any[];
+function isWsHubDiscordBridge(value: unknown): value is WsHubDiscordBridge {
+  return (
+    Boolean(value) &&
+    typeof value === "object" &&
+    typeof (value as WsHubDiscordBridge).getClient === "function" &&
+    typeof (value as WsHubDiscordBridge).getMergedClients === "function" &&
+    typeof (value as WsHubDiscordBridge).sendCommand === "function" &&
+    typeof (value as WsHubDiscordBridge).start === "function" &&
+    typeof (value as WsHubDiscordBridge).stop === "function"
+  );
+}
+
+export interface SetupDiscordBotOptions {
+  piClients?: Map<string, any>;
+  piEventHooks?: Array<(sessionId: string, event: any) => void>;
+  getActiveSessions?: () => any[];
   log?: (msg: string) => void;
   bind?: string;
   worktreeOps?: DiscordWorktreeOps;
   getUsage?: DiscordUsageProvider;
-}): DiscordBotHandle {
-  const { piClients, piEventHooks, getActiveSessions } = opts;
+  wsHub?: WsHubDiscordBridgeOptions | WsHubDiscordBridge | false;
+}
+
+export function setupDiscordBot(opts: SetupDiscordBotOptions): DiscordBotHandle {
+  const piClients = opts.piClients ?? new Map<string, any>();
+  const piEventHooks =
+    opts.piEventHooks ??
+    (isWsHubDiscordBridge(opts.wsHub) ? opts.wsHub.piEventHooks : undefined) ??
+    [];
+  const fallbackGetActiveSessions = opts.getActiveSessions;
   const customWorktreeOps = opts.worktreeOps;
   const getUsage = opts.getUsage;
   const _require = createRequire(import.meta.url);
@@ -399,6 +425,63 @@ export function setupDiscordBot(opts: {
   let guildChannels!: GuildChannelManager;
   let prAlertWatcher: PrAlertWatcher | null = null;
 
+  // Primary `pi-ws-server` bridge (with fallback to in-process `piClients`).
+  let wsBridge: WsHubDiscordBridge | null = null;
+  if (opts.wsHub !== false) {
+    if (isWsHubDiscordBridge(opts.wsHub)) {
+      wsBridge = opts.wsHub;
+      wsBridge.start();
+    } else {
+      const effectiveHome = home || os.homedir();
+      const defaultWsLockfile = path.join(effectiveHome, ".pi", "pi-ws-server.lock");
+      const hasWsEnv = Boolean(process.env.PI_WS_URL?.trim() || process.env.PI_WS_LOCKFILE?.trim());
+      const shouldEnableWsHub =
+        opts.wsHub !== undefined ||
+        !opts.piClients ||
+        hasWsEnv ||
+        fs.existsSync(defaultWsLockfile);
+      if (shouldEnableWsHub) {
+        try {
+          wsBridge = createWsHubDiscordBridge({
+            ...(opts.wsHub ?? {}),
+            fallbackPiClients: opts.wsHub?.fallbackPiClients ?? piClients,
+            piEventHooks: opts.wsHub?.piEventHooks ?? piEventHooks,
+            homeDir: opts.wsHub?.homeDir ?? effectiveHome,
+          });
+          wsBridge.start();
+        } catch (error) {
+          log.warn("ws_hub_bridge_init_failed", { error: String(error) });
+          wsBridge = null;
+        }
+      }
+    }
+  }
+
+  const getClient = (sessionId: string): any =>
+    wsBridge ? wsBridge.getClient(sessionId) : piClients.get(sessionId);
+
+  const getMergedClients = (): Map<string, any> =>
+    wsBridge ? wsBridge.getMergedClients() : piClients;
+
+  const getActiveSessions = (): any[] => {
+    if (wsBridge) {
+      const merged = wsBridge.getActiveSessions();
+      if (!fallbackGetActiveSessions) return merged;
+      const byId = new Map<string, any>();
+      for (const s of fallbackGetActiveSessions()) {
+        if (s?.sessionId) byId.set(String(s.sessionId), s);
+      }
+      for (const s of merged) {
+        if (s?.sessionId) byId.set(String(s.sessionId), s);
+      }
+      return Array.from(byId.values());
+    }
+    if (fallbackGetActiveSessions) return fallbackGetActiveSessions();
+    return Array.from(piClients.values())
+      .map((c: any) => c?.session)
+      .filter((s: any) => s && s.active !== false && s.subagentChild !== true);
+  };
+
   function countOpenTasks(tasks: unknown): number | null {
     if (!Array.isArray(tasks)) return null;
     let count = 0;
@@ -454,7 +537,7 @@ export function setupDiscordBot(opts: {
 
   function scheduleHeaderRefresh(sessionId: string, overrides?: { working?: boolean; ended?: boolean }): void {
     if (!guildReady) return;
-    const client = piClients.get(sessionId);
+    const client = getClient(sessionId);
     const session = client?.session;
     if (!session || session.subagentChild === true) return;
     const descriptor = toGuildSessionDescriptor(sessionId, session);
@@ -511,7 +594,7 @@ export function setupDiscordBot(opts: {
     openTasks?: number | null;
     startedAt?: number | string | null;
   } {
-    const client = piClients.get(sessionId);
+    const client = getClient(sessionId);
     const contextPercent = computeContextPercent(client?.viewState?.tokens, session?.contextWindow);
     return {
       sessionId,
@@ -797,6 +880,9 @@ export function setupDiscordBot(opts: {
   }
 
   function command(sessionId: string, payload: Record<string, unknown>): boolean {
+    if (wsBridge) {
+      return wsBridge.sendCommand(sessionId, payload);
+    }
     const client = piClients.get(sessionId);
     if (!client?.ws || client.session?.subagentChild === true) return false;
     try {
@@ -816,6 +902,9 @@ export function setupDiscordBot(opts: {
       delivery?: "steer" | "followUp";
     },
   ): boolean {
+    if (wsBridge) {
+      return wsBridge.sendPrompt(sessionId, payload);
+    }
     const client = piClients.get(sessionId);
     if (!client?.ws || client.session?.subagentChild === true) return false;
     try {
@@ -833,7 +922,7 @@ export function setupDiscordBot(opts: {
   function findLiveSessionByCwd(targetCwd: string, targetRealPath?: string): { sessionId: string; session: any } | null {
     const normalizedTarget = path.resolve(targetCwd);
     const candidates: Array<{ sessionId: string; session: any }> = [];
-    for (const [sid, client] of piClients.entries()) {
+    for (const [sid, client] of getMergedClients().entries()) {
       if (!client?.ws || client?.session?.subagentChild === true || client?.session?.active === false) continue;
       const raw = typeof client.session?.cwd === "string" ? client.session.cwd.trim() : "";
       if (!raw || !path.isAbsolute(raw)) continue;
@@ -876,17 +965,17 @@ export function setupDiscordBot(opts: {
     },
     sendText: (channelId, text) => sendText(channelId, text),
     clearTyping,
-    listLiveSessions: () => [...piClients.entries()]
+    listLiveSessions: () => [...getMergedClients().entries()]
       .filter(([, client]) => Boolean(client?.ws) && client?.session?.subagentChild !== true)
       .map(([sessionId, client]) => ({
         sessionId,
         lastActivity: Number(client?.session?.lastActivity) || 0,
       })),
     isSessionLive: (sessionId) => {
-      const client = piClients.get(sessionId);
+      const client = getClient(sessionId);
       return Boolean(client?.ws) && client?.session?.subagentChild !== true;
     },
-    getSession: (sessionId) => piClients.get(sessionId)?.session ?? null,
+    getSession: (sessionId) => getClient(sessionId)?.session ?? null,
     getActiveSessions,
     sendCommand: command,
     sendPrompt: sendPromptToSession,
@@ -915,7 +1004,7 @@ export function setupDiscordBot(opts: {
     },
     getAskDelayMinutes: (cwd) => resolveDiscordAskDelayMinutes(cwd),
     deliverGuildUiRequest: async (sessionId, titled, bridgeRef, isEnded) => {
-      const session = piClients.get(sessionId)?.session;
+      const session = getClient(sessionId)?.session;
       const [sessionRes, askRes] = await Promise.allSettled([
         (async () => {
           const existingId = guildChannels.channelIdForSession(sessionId);
@@ -1162,7 +1251,7 @@ export function setupDiscordBot(opts: {
         return (fetched?.size ?? 0) > 0;
       },
       getRecentSessionMessages: (sessionId, limit) => {
-        const msgs = piClients.get(sessionId)?.viewState?.messages;
+        const msgs = getClient(sessionId)?.viewState?.messages;
         if (!Array.isArray(msgs)) return [];
         return msgs
           .filter((m: any) => (m?.role === "user" || m?.role === "assistant") && typeof m?.text === "string" && m.text.trim().length > 0)
@@ -1263,7 +1352,7 @@ export function setupDiscordBot(opts: {
         if (thread?.setArchived) await thread.setArchived(false, reason);
       },
       isSessionLive: (sessionId) => {
-        const client = piClients.get(sessionId);
+        const client = getClient(sessionId);
         return Boolean(client?.ws) && client?.session?.subagentChild !== true;
       },
       initialMappings: router.getPersistedGuildChannels(),
@@ -1457,7 +1546,7 @@ export function setupDiscordBot(opts: {
         const sessionChannelId = guildChannels.channelIdForSession(prompt.sessionId);
         const askChannelId = guildChannels.getAskChannelId();
         const sessionMeta = guildChannels.getSessionMeta(prompt.sessionId);
-        const sessionObj = piClients.get(prompt.sessionId)?.session;
+        const sessionObj = getClient(prompt.sessionId)?.session;
         const projectName = sessionMeta?.projectName ?? deriveProjectName(toGuildSessionDescriptor(prompt.sessionId, sessionObj));
         const deliveries: Array<Promise<boolean>> = [];
 
@@ -1603,6 +1692,9 @@ export function setupDiscordBot(opts: {
       else log.info("question delivered with controls", { promptId: prompt.id, controls: controls.length });
     },
     sendToSession: (sessionId, payload) => {
+      if (wsBridge) {
+        return wsBridge.sendUiResponse(sessionId, payload);
+      }
       const client = piClients.get(sessionId);
       if (!client?.ws) return false;
       try {
@@ -1616,7 +1708,7 @@ export function setupDiscordBot(opts: {
   });
 
   piEventHooks.push((sessionId: string, event: any) => {
-    const session = piClients.get(sessionId)?.session ?? event?.session;
+    const session = getClient(sessionId)?.session ?? event?.session;
     if (event?.type === "subagent_connected") {
       if (
         guildReady &&
@@ -1755,7 +1847,7 @@ export function setupDiscordBot(opts: {
       router.handleUiRequest(sessionId, event, bridge);
       return;
     }
-    const isReplaying = piClients.get(sessionId)?.replaying === true;
+    const isReplaying = getClient(sessionId)?.replaying === true;
     const activeTurnId = guildRuntimeState.streams?.[sessionId]?.turnId;
     if (!isReplaying) {
       if (event?.type === "agent_start") {
@@ -1807,7 +1899,7 @@ export function setupDiscordBot(opts: {
         const boundSession = trackedSession ?? (() => {
           const sid = resolveBoundGuildSession(String(message.guildId), channelId);
           if (!sid) return null;
-          const live = piClients.get(sid)?.session;
+          const live = getClient(sid)?.session;
           return live?.working === true || turnReactions.hasActiveTurn(sid) ? sid : null;
         })();
         if (!boundSession) return;
@@ -2276,7 +2368,7 @@ export function setupDiscordBot(opts: {
 
   async function statusCard(session: any, sessionId: string): Promise<any> {
     const state = session.active ? (session.working ? "busy" : "idle") : "ended";
-    const ctxPct = computeContextPercent(piClients.get(sessionId)?.viewState?.tokens, session.contextWindow);
+    const ctxPct = computeContextPercent(getClient(sessionId)?.viewState?.tokens, session.contextWindow);
     const openTasks = sessionOpenTasks.has(sessionId) ? sessionOpenTasks.get(sessionId)! : null;
     const embed = buildStatusEmbed({
       sessionName: router.sessionName(sessionId),
@@ -2366,7 +2458,7 @@ export function setupDiscordBot(opts: {
         }
         const sessionId = route.sessionId;
         const models = await getCachedAutocompleteModels(sessionId);
-        const currentModel = piClients.get(sessionId)?.session?.model ?? null;
+        const currentModel = getClient(sessionId)?.session?.model ?? null;
         const choices = filterModelChoices(models, String(focused?.value ?? ""), currentModel);
         log.debug("model autocomplete responded", {
           sessionId,
@@ -2401,7 +2493,7 @@ export function setupDiscordBot(opts: {
           await interaction.respond([]).catch(() => {});
           return;
         }
-        const cwd = String(piClients.get(route.sessionId)?.session?.cwd ?? "").trim();
+        const cwd = String(getClient(route.sessionId)?.session?.cwd ?? "").trim();
         if (!cwd) {
           await interaction.respond([]).catch(() => {});
           return;
@@ -2448,7 +2540,7 @@ export function setupDiscordBot(opts: {
             ?? router.interactionThreadSession(channelId)
             ?? state.watchedSessionId
             ?? null;
-          const preferredCwd = boundId ? (piClients.get(boundId)?.session?.cwd ?? null) : null;
+          const preferredCwd = boundId ? (getClient(boundId)?.session?.cwd ?? null) : null;
           const entries = collectKnownProjectPaths({
             sessions: sessionSummaries(),
           });
@@ -2466,7 +2558,7 @@ export function setupDiscordBot(opts: {
           if (enteredCwd) {
             if (enteredCwd.startsWith(NEW_SESSION_SID_VALUE_PREFIX)) {
               const candidateId = enteredCwd.slice(NEW_SESSION_SID_VALUE_PREFIX.length);
-              const candidate = piClients.get(candidateId);
+              const candidate = getClient(candidateId);
               if (candidate?.ws && candidate?.session?.subagentChild !== true && candidate?.session?.active !== false) {
                 targetSessionId = candidateId;
               }
@@ -2502,7 +2594,7 @@ export function setupDiscordBot(opts: {
             return;
           }
           const models = await getCachedAutocompleteModels(targetSessionId);
-          const currentModel = piClients.get(targetSessionId)?.session?.model ?? null;
+          const currentModel = getClient(targetSessionId)?.session?.model ?? null;
           const choices = filterModelChoices(models, String(focused?.value ?? ""), currentModel);
           log.debug("new-session model autocomplete responded", {
             sessionId: targetSessionId,
@@ -2670,7 +2762,7 @@ export function setupDiscordBot(opts: {
       const mcpReconnectBtn = customId.match(/^mcp-reconnect:([^:]+):(.+)$/);
       if (mcpReconnectBtn) {
         const [, targetSessionId, targetServer] = mcpReconnectBtn;
-        const targetClient = piClients.get(targetSessionId);
+        const targetClient = getClient(targetSessionId);
         if (!targetClient?.ws || targetClient.session?.subagentChild === true) {
           await acknowledge(interaction, "Session is not connected.");
           return;
@@ -2731,7 +2823,7 @@ export function setupDiscordBot(opts: {
           ?? boundGuildSessionId
           ?? threadSession
           ?? state.watchedSessionId;
-        if (!targetSessionId || !piClients.get(targetSessionId)?.ws) {
+        if (!targetSessionId || !getClient(targetSessionId)?.ws) {
           await acknowledge(interaction, "That session is no longer connected.");
           return;
         }
@@ -3042,7 +3134,7 @@ export function setupDiscordBot(opts: {
         } else {
           targetSessionId = boundGuildSessionId ?? threadSession ?? state.watchedSessionId;
         }
-        if (!targetSessionId || !piClients.get(targetSessionId)?.ws) {
+        if (!targetSessionId || !getClient(targetSessionId)?.ws) {
           await acknowledge(interaction, "That session is no longer connected.");
           return;
         }
@@ -3177,8 +3269,8 @@ export function setupDiscordBot(opts: {
         ? null
         : (resolveBoundGuildSession(interaction.guildId, channelId)
           ?? router.interactionThreadSession(channelId)
-          ?? (state.watchedSessionId && piClients.get(state.watchedSessionId)?.ws ? state.watchedSessionId : null));
-      const boundClient = candidateSessionId ? piClients.get(candidateSessionId) : null;
+          ?? (state.watchedSessionId && getClient(state.watchedSessionId)?.ws ? state.watchedSessionId : null));
+      const boundClient = candidateSessionId ? getClient(candidateSessionId) : null;
       const boundLive = Boolean(boundClient?.ws) && boundClient?.session?.subagentChild !== true;
       const boundSessionId = boundLive ? candidateSessionId : null;
       const boundSession = boundLive ? boundClient?.session ?? null : null;
@@ -3317,7 +3409,7 @@ export function setupDiscordBot(opts: {
           return;
         }
         targetSessionId = usageRoute.sessionId;
-        targetSession = piClients.get(targetSessionId)?.session ?? null;
+        targetSession = getClient(targetSessionId)?.session ?? null;
       }
 
       let didDeferUsage = false;
@@ -3382,7 +3474,7 @@ export function setupDiscordBot(opts: {
       if (rawCwd) {
         if (rawCwd.startsWith(NEW_SESSION_SID_VALUE_PREFIX)) {
           const candidateId = rawCwd.slice(NEW_SESSION_SID_VALUE_PREFIX.length);
-          const candidate = piClients.get(candidateId);
+          const candidate = getClient(candidateId);
           if (!candidate?.ws || candidate?.session?.subagentChild === true || candidate?.session?.active === false) {
             await acknowledge(interaction, "The selected session is no longer connected.");
             return;
@@ -3427,7 +3519,7 @@ export function setupDiscordBot(opts: {
           return;
         }
         targetSessionId = fallbackRoute.sessionId;
-        targetCwd = piClients.get(targetSessionId)?.session?.cwd ?? null;
+        targetCwd = getClient(targetSessionId)?.session?.cwd ?? null;
         useGuildEchoState = fallbackRoute.inbound.source === "guild-channel";
       }
 
@@ -3471,7 +3563,7 @@ export function setupDiscordBot(opts: {
       }
       let linkedChannelId = guildChannels.channelIdForSession(resolvedSessionId);
       if (!linkedChannelId && res.value?.ok === true) {
-        const resolvedSession = piClients.get(resolvedSessionId)?.session;
+        const resolvedSession = getClient(resolvedSessionId)?.session;
         if (resolvedSession) {
           const ensured = await guildChannels
             .ensureSessionChannel(toGuildSessionDescriptor(resolvedSessionId, resolvedSession))
@@ -3511,7 +3603,7 @@ export function setupDiscordBot(opts: {
       return;
     }
     const watched = route.sessionId;
-    const client = piClients.get(watched);
+    const client = getClient(watched);
     const session = client.session;
 
     if (name === "status") {
@@ -4480,7 +4572,7 @@ export function setupDiscordBot(opts: {
       guildId: message.guildId,
       threadSessionId,
       watchedSessionId: state.watchedSessionId ?? null,
-      watchLive: Boolean(state.watchedSessionId && piClients.get(state.watchedSessionId)?.ws),
+      watchLive: Boolean(state.watchedSessionId && getClient(state.watchedSessionId)?.ws),
       targets: state.targets,
       ownsTarget: authorOwnsChannel,
       userId,
@@ -4537,7 +4629,7 @@ export function setupDiscordBot(opts: {
       guildId: message.guildId,
       threadSessionId,
       watchedSessionId: state.watchedSessionId ?? null,
-      watchLive: Boolean(state.watchedSessionId && piClients.get(state.watchedSessionId)?.ws),
+      watchLive: Boolean(state.watchedSessionId && getClient(state.watchedSessionId)?.ws),
       targets: state.targets,
       inbound,
       answerSessionId: answerSession ?? null,
@@ -4608,7 +4700,7 @@ export function setupDiscordBot(opts: {
     if (hasPrompt) {
       let promptInputText = text;
       if (!promptInputText && hasAudioAttachment) {
-        const promptCwd = piClients.get(answerSession || inbound.sessionId || "")?.session?.cwd;
+        const promptCwd = getClient(answerSession || inbound.sessionId || "")?.session?.cwd;
         preTranscribedVoice.push(...(await transcribeAudioAttachments(promptCwd)));
         promptInputText = preTranscribedVoice.join("\n\n").trim();
       }
@@ -4674,7 +4766,7 @@ export function setupDiscordBot(opts: {
     if (inbound.source === "target") {
       log.debug("discord_prompt_via_target", { sessionId: targetSessionId, channelId: message.channelId });
     }
-    const client = piClients.get(targetSessionId);
+    const client = getClient(targetSessionId);
     if (!client?.ws) {
       drop("session-disconnected");
       const streams = router.streamsHere(state, targetSessionId, message.channelId);
@@ -4797,7 +4889,7 @@ export function setupDiscordBot(opts: {
       })),
     });
     guildReady = true;
-    const liveSubagents = [...piClients.values()]
+    const liveSubagents = [...getMergedClients().values()]
       .map((c: any) => c?.session)
       .filter((s: any) =>
         s &&
@@ -4849,6 +4941,7 @@ export function setupDiscordBot(opts: {
     mirroredPrompts.dispose();
     guildChannels.dispose();
     router.shutdown();
+    wsBridge?.stop();
     try { discord.destroy(); } catch {}
     log.info("discord bot stopped", { signal: signal ?? null });
   };
@@ -4867,7 +4960,7 @@ export function setupDiscordBot(opts: {
       const baseDelay = resolveDiscordAskDelayMinutes(cwd ?? null);
       const mappedSessions = snapshot.mappedSessions.map((entry) => {
         const sessionCwd =
-          piClients.get(entry.sessionId)?.session?.cwd ??
+          getClient(entry.sessionId)?.session?.cwd ??
           mappings[entry.sessionId]?.cwd ??
           null;
         if (!sessionCwd) return entry;
@@ -4882,5 +4975,6 @@ export function setupDiscordBot(opts: {
         mappedSessions,
       };
     },
+    stop: () => shutdown("stop"),
   };
 }
