@@ -77,9 +77,10 @@ Returns JSON with `metadata` (`owner`, `repo`, `pr_number`, `json_path`), `human
      - **Code fix** (commit & push), OR
      - **Issue spec update** (`gh issue edit` to match design, then reply citing updated issue `#N` spec — only for spec mismatches), OR
      - **Requirement-backed skip (`--set skipped`)** when the comment contradicts an explicit user/issue/PR requirement or would alter intended functionality (per the
-       Disclaimer — cite the exact requirement/issue `#N`).
-  5. **No bare assertions without proof:** ❌ "Already addressed" / "By design" / "Not applicable" without citing a commit SHA/diff link or updated issue `#N` spec. If a
-     sticky re-appears after your reply, fix the code or fix the spec — NEVER repeat the same reply.
+       Disclaimer — reply MUST cite `#<N>`, `PR #<N>`, a GitHub `/issues/<N>` or `/pull/<N>` URL, or an explicit user/maintainer requirement AND state that the finding
+       contradicts, conflicts with, or would alter that explicit intended requirement/behavior).
+  5. **No bare assertions without proof:** ❌ "Already addressed" / "By design" / "Not applicable" without citing a commit SHA/diff link, updated issue `#N` spec, or
+     requirement-backed conflict rationale. If a sticky re-appears after your reply, fix the code or fix the spec — NEVER repeat the same reply.
 - **Combined behavior:** `human` comments ALWAYS use the interactive flow below; if ALL items are from auto-approved sources, skip the rest of Phase 2 and go straight to
   Phase 3 (auto-approved items are NEVER presented for user decision).
 
@@ -112,8 +113,9 @@ Delegate each approved comment to the appropriate specialist, passing the **FULL
   via every `evidence_refs` entry, `path`/`line`/`end_line`, or snippet from `evidence`.
 - Implement provided code suggestions/diffs **exactly** (do not simplify or half-fix) — ONLY for approved findings that **preserve intended functionality**. NEVER apply
   a reviewer's diff that silently changes user-facing behavior or contradicts user/maintainer requirements (see Disclaimer above). **NO SKIP WITHOUT USER APPROVAL** —
-  EXCEPT requirement-backed skips declined under the Disclaimer: declining a comment that contradicts an explicit user/issue/PR requirement via `--set skipped` (citing
-  it) never requires re-asking; only skipping a non-conflicting approved fix requires user approval (if you disagree with such a fix, ask the user first).
+  EXCEPT requirement-backed skips declined under the Disclaimer: declining a comment via `--set skipped` with a reply citing `#<N>`, `PR #<N>`, a GitHub issue/PR URL, or
+  an explicit user/maintainer requirement and stating it contradicts/conflicts with/would alter that intended requirement/behavior never requires re-asking; only skipping
+  a non-conflicting approved fix requires user approval (if you disagree with such a fix, ask the user first).
 - Read the ENTIRE thread (top-level + replies) and fix ALL parts, secondary instructions, and `"Also applies to: X-Y"` multi-location references.
 - **Post-fix check:** re-read original thread in full and verify every diff, file/line range, `"Also applies to"`, and reply clarification was addressed.
 
@@ -150,8 +152,8 @@ src/a.py:*|Same reply for every finding in this file
   ONE sanctioned JSON edit) narrow `line`/`end_line` in the JSON.
 - **Statuses (`--set`):** `addressed` (post + resolve), `not_addressed` (post; human stays open, AI resolves), `skipped` (post skip reason; human stays open, AI
   resolves), `pending`, `failed`.
-- **Declining a behavior-changing reviewer suggestion:** use `--set skipped` with clear technical rationale citing maintainer/issue intent (see Disclaimer above) — never
-  silently implement it.
+- **Declining a behavior-changing reviewer suggestion:** use `--set skipped` with a reply citing `#<N>`, `PR #<N>`, a GitHub issue/PR URL, or an explicit user/maintainer
+  requirement and stating the finding contradicts/conflicts with/would alter that intended requirement/behavior (see Disclaimer above) — never silently implement it.
 - **Decision mapping:** `yes` + code fixed → `addressed`; `yes` + fix failed → `not_addressed`; `no`/`skip` → `skipped` (with reason).
 - **Autoqodo status rules (MANDATORY):** `addressed` means **code was changed**. If no code changed (by design, spec updated, deferred), status MUST be `skipped` (with
   reason referencing spec update if applicable) — never use `not_addressed` for "by design". 🚨 **NEVER skip/defer for "too much work"** (schema migration, refactoring,
