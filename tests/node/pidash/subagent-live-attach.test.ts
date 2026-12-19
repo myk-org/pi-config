@@ -375,7 +375,7 @@ describe("pidash read-only subagent attach client (#1610)", () => {
       assert.equal(reg.subagentChild, true);
       assert.equal(reg.subagentAgent, "code-reviewer-quality");
       assert.equal(reg.subagentName, "Quality Review");
-      assert.equal(reg.localhostOnly, true);
+      assert.equal(reg.localhostOnly, undefined);
       assert.equal(reg.projectRoot, "/home/dev/git/pi-config");
       assert.equal(reg.projectSlug, "home__dev__git__pi-config");
       assert.equal(reg.comsProject, undefined);
@@ -414,10 +414,13 @@ describe("pidash-session-state & /api/* subagent lifecycle (#1610)", () => {
     assert.equal(fallbackSub.session.parentSessionId, "100:/repo");
     assert.equal(peerSub.session.localhostOnly, true);
     assert.equal(authorizeSupervisedPeerBrowserAccess({ targetSession: peerSub.session, remoteAddress: "192.168.1.50" }).allowed, false);
+    assert.equal(authorizeSupervisedPeerBrowserAccess({ targetSession: peerSub.session, remoteAddress: "192.168.1.50", listenAddress: "0.0.0.0" }).allowed, true);
     assert.equal(shouldDeliverSupervisedPeerBroadcast({ session: peerSub.session, remoteAddress: "192.168.1.50" }), false);
+    assert.equal(shouldDeliverSupervisedPeerBroadcast({ session: peerSub.session, remoteAddress: "192.168.1.50", listenAddress: "0.0.0.0" }), true);
     assert.equal(handlePidashBrowserWatch({ ws: { send: () => {} }, watchId: peerSub.session.sessionId, client: peerSub, remoteAddress: "192.168.1.50" }), null);
+    assert.equal(handlePidashBrowserWatch({ ws: { send: () => {} }, watchId: peerSub.session.sessionId, client: peerSub, remoteAddress: "192.168.1.50", listenAddress: "0.0.0.0" }), peerSub.session.sessionId);
 
-    // Protected session async_agent_* broadcasts (including async_agent_complete.error) are dropped for remote browsers (#1865)
+    // Loopback bind drops remote async_agent_* for protected sessions; non-loopback bind delivers full events
     const resolveSession = (sid: string) => state.sessions.get(sid)?.session;
     const asyncCompleteErr = {
       type: "async_agent_complete",
@@ -427,6 +430,7 @@ describe("pidash-session-state & /api/* subagent lifecycle (#1610)", () => {
       sessionId: "200:/repo/.worktrees/p",
     };
     assert.equal(classifyBrowserBroadcastAccess({ event: asyncCompleteErr, remoteAddress: "192.168.1.50", resolveSession }), "drop");
+    assert.equal(classifyBrowserBroadcastAccess({ event: asyncCompleteErr, remoteAddress: "192.168.1.50", listenAddress: "0.0.0.0", resolveSession }), "full");
     assert.equal(classifyBrowserBroadcastAccess({ event: asyncCompleteErr, remoteAddress: "127.0.0.1", resolveSession }), "full");
     assert.equal(
       classifyBrowserBroadcastAccess({

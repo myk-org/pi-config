@@ -12,6 +12,7 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
 import * as path from "node:path";
 import { applyActivityEvent, shouldAcceptActivityEvent } from "../../extensions/pidash/activity-state.ts";
+import { isLoopbackBindAddress } from "../../extensions/shared/lan-host.ts";
 import { createLogger } from "../../extensions/shared/logger.ts";
 import type { SessionInfo } from "../../extensions/shared/types.ts";
 import type {
@@ -95,6 +96,7 @@ export interface SerializedAsyncAgentInfo {
 
 export interface RuntimeHandlerOptions {
   broadcastEvent?: (ev: WsHubEventInput) => void;
+  listenBind?: string;
   now?: () => number;
   cleanupIntervalMs?: number;
 }
@@ -216,6 +218,7 @@ const ACTIVITY_FRAME_TYPES = new Set([
 
 export function createRuntimeHandler(opts: RuntimeHandlerOptions = {}): RuntimeDomainHandler {
   const now = opts.now ?? Date.now;
+  const loopbackOnlyBind = !opts.listenBind || isLoopbackBindAddress(opts.listenBind);
   const piClients = new Map<string, PiClient>();
   const peerSessionToRuntimeId = new Map<string, string>();
   const runtimeIdToPeerSession = new Map<string, string>();
@@ -945,11 +948,11 @@ export function createRuntimeHandler(opts: RuntimeHandlerOptions = {}): RuntimeD
     if (piClient.session.subagentChild === true) {
       throw makeCodedError("subagent_read_only", "Subagent sessions are read-only.");
     }
-    if (ctx.remoteCaller && (piClient.session.supervisedPeer === true || piClient.session.localhostOnly === true)) {
-      throw makeCodedError("forbidden", "Supervised headless peers can only be controlled from localhost clients.");
+    if (loopbackOnlyBind && ctx.remoteCaller && (piClient.session.supervisedPeer === true || piClient.session.localhostOnly === true)) {
+      throw makeCodedError("forbidden", "Pi-ws-server is bound to localhost; non-loopback control is forbidden.");
     }
-    if (optsCheck.requireLoopback && ctx.remoteCaller) {
-      throw makeCodedError("forbidden", "This command is restricted to localhost clients.");
+    if (loopbackOnlyBind && optsCheck.requireLoopback && ctx.remoteCaller) {
+      throw makeCodedError("forbidden", "This command is restricted to localhost clients when bound to localhost.");
     }
     const peerSessionId = resolvePeerSessionId(sessionId);
     if (!peerSessionId) {
@@ -1109,8 +1112,8 @@ export function createRuntimeHandler(opts: RuntimeHandlerOptions = {}): RuntimeD
           if (!piClient) {
             throw makeCodedError("not_found", `Unknown session: ${sessionId}`);
           }
-          if (ctx.remoteCaller && (piClient.session.supervisedPeer === true || piClient.session.localhostOnly === true)) {
-            throw makeCodedError("forbidden", "Supervised headless peers can only be watched from localhost clients.");
+          if (loopbackOnlyBind && ctx.remoteCaller && (piClient.session.supervisedPeer === true || piClient.session.localhostOnly === true)) {
+            throw makeCodedError("forbidden", "Pi-ws-server is bound to localhost; non-loopback watch is forbidden.");
           }
           return {
             snapshot: buildSessionSnapshot(piClient),

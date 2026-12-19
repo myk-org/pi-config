@@ -296,6 +296,7 @@ export async function startPidashServer(opts: StartPidashServerOptions = {}): Pr
         shouldDeliverSupervisedPeerBroadcast({
           session,
           remoteAddress: browserRemoteAddrMap.get(browser),
+          listenAddress,
         }),
       eventOrRaw,
     );
@@ -307,6 +308,7 @@ export async function startPidashServer(opts: StartPidashServerOptions = {}): Pr
         shouldDeliverSupervisedPeerBroadcast({
           session,
           remoteAddress: browserRemoteAddrMap.get(browser),
+          listenAddress,
         }),
       eventOrRaw,
     );
@@ -342,6 +344,7 @@ export async function startPidashServer(opts: StartPidashServerOptions = {}): Pr
       piClients,
       watchedSessionId: browserWatchMap.get(ws),
       remoteAddress: browserRemoteAddrMap.get(ws),
+      listenAddress,
       onLog: log,
     });
   }
@@ -393,6 +396,7 @@ export async function startPidashServer(opts: StartPidashServerOptions = {}): Pr
       const auth = authorizeSupervisedPeerBrowserAccess({
         targetSession: client?.session,
         remoteAddress,
+        listenAddress,
       });
       if (!auth.allowed) {
         serverLog.warn("supervised_peer_watch_rejected", {
@@ -483,7 +487,12 @@ export async function startPidashServer(opts: StartPidashServerOptions = {}): Pr
         let sanitizedJson: string | null = null;
         for (const browser of browserClients) {
           const remoteAddr = browserRemoteAddrMap.get(browser);
-          const decision = classifyBrowserBroadcastAccess({ event: ev, remoteAddress: remoteAddr, resolveSession });
+          const decision = classifyBrowserBroadcastAccess({
+            event: ev,
+            remoteAddress: remoteAddr,
+            listenAddress,
+            resolveSession,
+          });
           if (decision === "drop") continue;
           let data: string;
           if (decision === "full") {
@@ -493,7 +502,7 @@ export async function startPidashServer(opts: StartPidashServerOptions = {}): Pr
             if (sanitizedJson === null) {
               sanitizedJson = JSON.stringify({
                 ...ev,
-                session: sanitizeSessionForRemoteViewer(ev.session as Record<string, unknown>, remoteAddr),
+                session: sanitizeSessionForRemoteViewer(ev.session as Record<string, unknown>, remoteAddr, listenAddress),
               });
             }
             data = sanitizedJson;

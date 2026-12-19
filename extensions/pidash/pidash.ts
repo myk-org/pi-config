@@ -2572,7 +2572,6 @@ export function registerPidash(
             env: registrationEnv,
           });
       const supervisedPeer = !subagentChild && isSupervisedRpcPeerCtx(ctx, registrationEnv);
-      const localhostOnly = subagentChild && registrationEnv.PI_PIDASH_LOCALHOST_ONLY === "1";
       const containerName = !subagentChild
         ? ((registrationEnv.PI_COMS_CONTAINER_NAME || "").trim() || undefined)
         : undefined;
@@ -2656,7 +2655,6 @@ export function registerPidash(
         comsPurpose: comsIdentity.comsPurpose,
         comsProject: comsIdentity.comsProject,
         ...(supervisedPeer ? { supervisedPeer: true } : {}),
-        ...(localhostOnly ? { localhostOnly: true } : {}),
         ...(subagentChild ? { subagentChild: true } : {}),
         ...(subagentAgent ? { subagentAgent } : {}),
         ...(subagentName ? { subagentName } : {}),

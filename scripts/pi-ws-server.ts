@@ -231,6 +231,7 @@ export async function startPiWsServer(opts: StartPiWsServerOptions = {}): Promis
   });
   const runtimeHandler = createRuntimeHandler({
     broadcastEvent: (ev) => hub.broadcastEvent(ev),
+    listenBind: bind,
   });
   hub.registerHandler(sessionsHandler);
   hub.registerHandler(runtimeHandler);

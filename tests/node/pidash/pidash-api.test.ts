@@ -495,7 +495,7 @@ describe("pidash loopback /api/* surface", () => {
     assert.equal(implicitAvail.find((a) => a.name === "e2e-test-planner")?.source, "project");
     assert.deepEqual(implicitAvail.find((a) => a.name === "custom-user-agent")?.tools, ["read", "bash"]);
 
-    // Non-loopback remote caller never sees user or project agents (even for an active session cwd)
+    // LAN caller on explicitly non-loopback bind (0.0.0.0) gets full available agents (no localhost-only stripping)
     const remoteRes = await invokeRouter(activeRouter, {
       urlPath: `/api/agents?cwd=${encodeURIComponent(overrideProj)}`,
       remoteAddress: "100.64.0.10",
@@ -503,9 +503,8 @@ describe("pidash loopback /api/* surface", () => {
     });
     assert.equal(remoteRes.response.statusCode, 200);
     const remoteAvail = remoteRes.response.json().available as Array<any>;
-    assert.equal(remoteAvail.some((a) => a.source !== "package"), false);
-    assert.equal(remoteAvail.some((a) => a.name === "custom-user-agent"), false);
-    assert.equal(remoteAvail.find((a) => a.name === "e2e-test-planner")?.source, "package");
+    assert.equal(remoteAvail.some((a) => a.name === "custom-user-agent"), true);
+    assert.equal(remoteAvail.find((a) => a.name === "e2e-test-planner")?.source, "project");
 
     // Nested workspace inside a git repo selects only the nearest .pi/agents (matching orchestrator runtime)
     const monoRepo = path.join(tmpRoot, "mono-repo");
@@ -1059,26 +1058,11 @@ describe("pidash loopback /api/* surface", () => {
       host: "192.168.1.10:19190",
     });
     assert.equal(remoteRes.response.statusCode, 200);
-    assert.deepEqual(remoteRes.response.json(), {
-      enabled: true,
-      mode: "guild",
-      guildId: null,
-      activeCategoryId: null,
-      archiveCategoryId: null,
-      askChannelId: null,
-      askChannelName: null,
-      prChannelId: null,
-      prChannelName: null,
-      prAlertsEnabled: true,
-      cleanupMode: "archive",
-      askDelayMinutes: 1,
-      voiceSttConfigured: false,
-      voiceSttBackend: null,
-      voiceSttModel: null,
-      commands: [],
-      mappedSessions: [],
-      mappedSubagents: [],
-    });
+    const remoteDiscord = remoteRes.response.json();
+    assert.equal(remoteDiscord.enabled, true);
+    assert.equal(remoteDiscord.guildId, "g-private");
+    assert.equal(remoteDiscord.mappedSessions.length, 1);
+    assert.equal(remoteDiscord.mappedSubagents.length, 1);
   });
 
   it("reports disabled /api/discord state when no bot token is configured", async () => {
@@ -1400,7 +1384,7 @@ describe("pidash loopback /api/* surface", () => {
     const body = remoteRes.response.json();
     assert.equal(body.voiceSttConfigured, true);
     assert.equal(body.voiceSttBackend, "gemini");
-    assert.equal(body.voiceSttModel, null);
+    assert.equal(body.voiceSttModel, "gemini-2.5-flash");
   });
 
   it("ignores ambient provider API keys on /api/discord", async () => {
@@ -1541,7 +1525,7 @@ describe("pidash loopback /api/* surface", () => {
       host: "192.168.1.10:19190",
     });
     assert.equal(remoteRes.response.statusCode, 200);
-    assert.deepEqual(remoteRes.response.json().mappedSessions, []);
+    assert.equal(remoteRes.response.json().mappedSessions[0]?.headerMessageId, "msg-header-20");
   });
 
   it("exposes the five turn/session control slash commands on loopback /api/discord (#1845)", async () => {
@@ -1578,7 +1562,7 @@ describe("pidash loopback /api/* surface", () => {
     }
   });
 
-  it("redacts registered slash commands on /api/discord for non-loopback remote callers (#1845)", async () => {
+  it("exposes registered slash commands on /api/discord for LAN callers when bound to 0.0.0.0 (#1845)", async () => {
     const emptyHome = path.join(tmpRoot, "discord-turn-controls-remote");
     fs.mkdirSync(emptyHome, { recursive: true });
     const router = createPidashApiRouter(
@@ -1611,7 +1595,7 @@ describe("pidash loopback /api/* surface", () => {
       host: "192.168.1.10:19190",
     });
     assert.equal(remoteRes.response.statusCode, 200);
-    assert.deepEqual(remoteRes.response.json().commands, []);
+    assert.deepEqual(remoteRes.response.json().commands, ["steer", "followup", "undo", "redo", "new-session"]);
   });
 
   function setupDecisionModelRouter() {
@@ -1822,16 +1806,17 @@ describe("pidash loopback /api/* surface", () => {
     assert.equal(memBody.decisionModel.telemetry.contradictionVerifications, 6);
     assert.equal(memBody.decisionModel.telemetry.blockedInjectionWrites, 2);
 
-    // Remote caller excludes supervised peer stats
+    // LAN caller on explicitly non-loopback bind (0.0.0.0) gets full aggregated stats without leaking secrets
     const remoteDmRes = await invokeRouter(router, {
       urlPath: `/api/decision-model?cwd=${encodeURIComponent(repoDir)}`,
       remoteAddress: "192.168.1.44",
       host: "192.168.1.10:19190",
     });
     assert.equal(remoteDmRes.response.statusCode, 200);
-    assert.equal(remoteDmRes.response.json().stats.calls, 5);
-    assert.equal(remoteDmRes.response.json().advisorPreGate.skippedClean, 4);
-    assert.equal(remoteDmRes.response.json().agentRouter.classifications, 3);
+    assert.equal(remoteDmRes.response.bodyText.includes(fakeGeminiKey), false);
+    assert.equal(remoteDmRes.response.json().stats.calls, 8);
+    assert.equal(remoteDmRes.response.json().advisorPreGate.skippedClean, 6);
+    assert.equal(remoteDmRes.response.json().agentRouter.classifications, 5);
   });
 
   it("isolates /api/decision-model counters per project without leaking unrelated project stats (#1857, #1858)", async () => {

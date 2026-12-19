@@ -446,7 +446,7 @@ export function useMessageHandler(
         const reason =
           (typeof ev.reason === "string" && ev.reason)
           || (typeof ev.message === "string" && ev.message)
-          || "Supervised headless peers can only be watched or controlled from localhost clients.";
+          || "Access to this session was denied.";
         const notice: ChatMessage = {
           id: nextId(),
           role: "system",

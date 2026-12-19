@@ -3616,7 +3616,10 @@ export function createPidashApiRouter(deps: PidashApiDeps) {
         return;
       }
 
-      const remoteCaller = !isLoopbackAddress(remoteAddress);
+      // Honor configured pidash_bind: when explicitly bound non-loopback, LAN callers
+      // reaching that bind receive full peer/session/cost/telemetry data (secrets/tokens/
+      // auth.json/HMAC keys are always excluded regardless of caller).
+      const remoteCaller = loopbackOnly && !isLoopbackAddress(remoteAddress);
 
       if (pathname === "/api/discord") {
         let discordCwd: string | null = null;
@@ -3720,7 +3723,7 @@ export function createPidashApiRouter(deps: PidashApiDeps) {
           const sessionParam = url.searchParams.get("session");
           const rawSessions = Array.from(deps.getPiClients().values()).map((c) => c.session);
           const allSessions = remoteCaller
-            ? rawSessions.map((s) => sanitizeSessionForRemoteViewer(s, remoteAddress))
+            ? rawSessions.map((s) => sanitizeSessionForRemoteViewer(s, remoteAddress, listenAddress))
             : rawSessions;
           const activeSessions = allSessions.filter((s) => s.active);
 

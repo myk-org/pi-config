@@ -397,6 +397,30 @@ describe("supervised peer browser authorization (#1470)", () => {
     const tui = makeServerFixture(false);
     assert.equal(handlePidashBrowserWatch({ ws: tui.browserWs, watchId: "peer-1", client: tui.client, remoteAddress: "192.168.1.42" }), "peer-1");
     assert.equal(shouldDeliverSupervisedPeerBroadcast({ session: { supervisedPeer: undefined }, remoteAddress: "192.168.1.42" }), true);
+
+    // Non-loopback configured listenAddress grants LAN clients full watch, control, settings, worktree, and broadcast access
+    const lanSup = makeServerFixture(true);
+    assert.equal(
+      handlePidashBrowserWatch({ ws: lanSup.browserWs, watchId: "peer-1", client: lanSup.client, remoteAddress: "192.168.1.42", listenAddress: "192.168.10.198" }),
+      "peer-1",
+    );
+    assert.equal(lanSup.browserSent[0]?.type, "session_snapshot");
+    for (const parsed of [
+      { type: "prompt", sessionId: "peer-1", text: "run shell" },
+      { type: "extension_ui_response", sessionId: "peer-1", id: "req-1", confirmed: true },
+      { type: "pidash-command", sessionId: "peer-1", command: "abort" },
+      { type: "pidash-command", sessionId: "peer-1", command: "settings-set", scope: "global", key: "dco", value: true },
+      { type: "pidash-command", sessionId: "peer-1", command: "worktrees-remove", paths: ["/repo/wt"], requestId: "r-lan" },
+    ]) {
+      assert.equal(
+        handlePidashBrowserMessage({ ws: lanSup.browserWs, parsed, piClients: lanSup.sessions, watchedSessionId: "peer-1", remoteAddress: "192.168.1.42", listenAddress: "0.0.0.0" }),
+        true,
+      );
+    }
+    assert.equal(
+      shouldDeliverSupervisedPeerBroadcast({ session: { supervisedPeer: true }, remoteAddress: "192.168.1.42", listenAddress: "0.0.0.0" }),
+      true,
+    );
   });
 
   it("clears COMS metadata via explicit nulls and renders watch_denied notice only for the matching sessionId", async () => {

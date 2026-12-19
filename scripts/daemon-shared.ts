@@ -15,6 +15,7 @@ import {
   formatHostForUrl,
   isAllowedDaemonOrigin,
   isLocalHostClient,
+  isLoopbackBindAddress,
   isValidDaemonHostHeader,
   isWildcardBindAddress,
   normalizeIpAddress,
@@ -336,13 +337,15 @@ export function createDaemonServer(opts: DaemonServerOptions) {
     }
 
     if (url.pathname === "/api/sessions") {
+      const loopbackBind = isLoopbackBindAddress(listenAddress);
       const normalizedRemote = normalizeIpAddress(req.socket?.remoteAddress);
       const isLoopbackRemote =
         normalizedRemote === "::1" || (net.isIPv4(normalizedRemote) && normalizedRemote.startsWith("127."));
+      const stripPrivateFields = loopbackBind && !isLoopbackRemote;
       const sessions = Array.from(piClients.values()).map((c: any) => {
         const s = c.session;
         if (
-          !isLoopbackRemote &&
+          stripPrivateFields &&
           s &&
           typeof s === "object" &&
           (s.supervisedPeer === true || s.localhostOnly === true) &&
@@ -466,6 +469,15 @@ export function createDaemonServer(opts: DaemonServerOptions) {
       }
       piWss.handleUpgrade(req, socket, head, (ws: any) => piWss.emit("connection", ws, req));
     } else if (url.pathname === "/ws/browser") {
+      if (
+        isLoopbackBindAddress(listenAddress) &&
+        !isLocalHostClient(req.socket?.remoteAddress, listenAddress, req.socket?.localAddress)
+      ) {
+        log(`rejected non-local /ws/browser upgrade on loopback bind from ${req.socket?.remoteAddress || "unknown"}`);
+        socket.write("HTTP/1.1 403 Forbidden\r\n\r\n");
+        socket.destroy();
+        return;
+      }
       browserWss.handleUpgrade(req, socket, head, (ws: any) => browserWss.emit("connection", ws, req));
     } else if (extraUpgrades && extraUpgrades(url.pathname, req, socket, head)) {
       // handled by caller
