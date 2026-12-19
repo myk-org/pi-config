@@ -3998,12 +3998,19 @@ def _commit_on_branch(repo_dir: Path, branch: str, filename: str, content: str, 
     return sha
 
 
-def _stage_payload(prs: list[dict[str, Any]], stage_data: dict[str, Any] | None) -> dict[str, Any]:
+def _stage_payload(
+    prs: list[dict[str, Any]],
+    stage_data: dict[str, Any] | None,
+    *,
+    no_pr: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
     payload = _make_payload("acme/stage-repo", prs)
     stage_active = bool(isinstance(stage_data, dict) and stage_data.get("available"))
     payload["gates"]["stage_branch"] = str(stage_data.get("branch") or "") if stage_active and stage_data else ""
     payload["gates"]["stage_active"] = stage_active
     payload["stage"] = stage_data
+    if no_pr is not None:
+        payload["no_pr"] = no_pr
     return payload
 
 
@@ -4803,3 +4810,189 @@ def test_stage_status_ignores_branch_reset_reflog_at_base(tmp_path: Path, monkey
     rendered, rc = _render_and_verify(monkeypatch, out, _stage_payload([pr], stage_data))
     assert rc == 0
     assert ">not in stage</span>" in rendered
+
+
+# ── Issue #1901: Per-Worktree (no_pr) Stage & Deployed Chips ──────────────
+
+
+def _make_no_pr_stub(
+    branch: str,
+    *,
+    head_short: str = "",
+    worktree: str | None = None,
+    reason: str = "no PR yet",
+    detached: bool = False,
+    stage_status: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    return {
+        "branch": branch,
+        "head_short": head_short,
+        "worktree": worktree if worktree is not None else f".worktrees/{branch.replace('/', '-')}",
+        "reason": reason,
+        "detached": detached,
+        "stage_status": stage_status,
+    }
+
+
+def test_no_pr_stage_status_latest_when_merged_into_deployed_stage(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo_dir = tmp_path / "repo"
+    _init_git_repo(repo_dir, with_stage=True)
+    wt_sha = _commit_on_branch(repo_dir, "feat/wt-latest", "wt.txt", "latest\n")
+    _git_run(repo_dir, "checkout", "stage")
+    _git_run(repo_dir, "merge", "--no-ff", "feat/wt-latest", "-m", "merge feat/wt-latest")
+    stage_head = _git_run(repo_dir, "rev-parse", "HEAD")
+    _git_run(repo_dir, "checkout", "main")
+
+    out = tmp_path / "out"
+    out.mkdir()
+    (out / "deployed.json").write_text(
+        json.dumps({"sha": stage_head, "branch": "stage", "deployed_at": "2026-05-03T12:00:00Z"}),
+        encoding="utf-8",
+    )
+    wt = _make_no_pr_stub("feat/wt-latest", head_short=wt_sha[:8])
+    stage_data = sp.collect_stage(str(repo_dir), out, [], [wt], stage_branch="stage")
+
+    assert wt["stage_status"] is not None
+    assert wt["stage_status"]["in_stage"] is True
+    assert wt["stage_status"]["stage_state"] == "latest"
+    assert wt["stage_status"]["deployed"] is True
+    assert wt["stage_status"]["deploy_state"] == "latest"
+    assert wt["stage_status"]["deployed_sha"] == stage_head[:8]
+    assert [entry["branch"] for entry in stage_data["worktrees"]] == ["feat/wt-latest"]
+
+    rendered, rc = _render_and_verify(monkeypatch, out, _stage_payload([], stage_data, no_pr=[wt]))
+    assert rc == 0
+    row_match = re.search(r'<div class="note wt-row" data-wt-branch="feat/wt-latest">.*?</div>', rendered, re.DOTALL)
+    assert row_match is not None
+    assert ">in stage</span>" in row_match.group(0)
+    assert ">deployed</span>" in row_match.group(0)
+
+
+def test_no_pr_stage_status_stale_after_new_commit(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    repo_dir = tmp_path / "repo"
+    _init_git_repo(repo_dir, with_stage=True)
+    v1_sha = _commit_on_branch(repo_dir, "feat/wt-stale", "wt.txt", "v1\n")
+    _git_run(repo_dir, "checkout", "stage")
+    _git_run(repo_dir, "merge", "--no-ff", "feat/wt-stale", "-m", "merge feat/wt-stale v1")
+    stage_head = _git_run(repo_dir, "rev-parse", "HEAD")
+    v2_sha = _commit_on_branch(repo_dir, "feat/wt-stale", "wt.txt", "v2\n", base=v1_sha)
+
+    out = tmp_path / "out"
+    out.mkdir()
+    (out / "deployed.json").write_text(
+        json.dumps({"sha": stage_head, "branch": "stage", "deployed_at": "2026-05-03T12:00:00Z"}),
+        encoding="utf-8",
+    )
+    wt = _make_no_pr_stub("feat/wt-stale", head_short=v2_sha[:8])
+    stage_data = sp.collect_stage(str(repo_dir), out, [], [wt], stage_branch="stage")
+
+    assert wt["stage_status"] is not None
+    assert wt["stage_status"]["in_stage"] is False
+    assert wt["stage_status"]["stage_state"] == "stale"
+    assert wt["stage_status"]["deployed"] is False
+    assert wt["stage_status"]["deploy_state"] == "stale"
+
+    rendered, rc = _render_and_verify(monkeypatch, out, _stage_payload([], stage_data, no_pr=[wt]))
+    assert rc == 0
+    row_match = re.search(r'<div class="note wt-row" data-wt-branch="feat/wt-stale">.*?</div>', rendered, re.DOTALL)
+    assert row_match is not None
+    assert ">in stage: behind</span>" in row_match.group(0)
+    assert ">deployed: behind</span>" in row_match.group(0)
+
+
+def test_no_pr_stage_status_absent(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    repo_dir = tmp_path / "repo"
+    _init_git_repo(repo_dir, with_stage=True)
+    wt_sha = _commit_on_branch(repo_dir, "feat/wt-absent", "wt.txt", "never merged\n")
+
+    out = tmp_path / "out"
+    out.mkdir()
+    wt = _make_no_pr_stub("feat/wt-absent", head_short=wt_sha[:8])
+    stage_data = sp.collect_stage(str(repo_dir), out, [], [wt], stage_branch="stage")
+
+    assert wt["stage_status"] is not None
+    assert wt["stage_status"]["in_stage"] is False
+    assert wt["stage_status"]["stage_state"] == "absent"
+    assert wt["stage_status"]["deployed"] is False
+    assert wt["stage_status"]["deploy_state"] == "absent"
+
+    rendered, rc = _render_and_verify(monkeypatch, out, _stage_payload([], stage_data, no_pr=[wt]))
+    assert rc == 0
+    row_match = re.search(r'<div class="note wt-row" data-wt-branch="feat/wt-absent">.*?</div>', rendered, re.DOTALL)
+    assert row_match is not None
+    assert ">not in stage</span>" in row_match.group(0)
+    assert ">not deployed</span>" in row_match.group(0)
+
+
+def test_no_pr_stage_status_omitted_when_stage_inactive(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    repo_dir = tmp_path / "repo"
+    head = _init_git_repo(repo_dir, with_stage=False)
+
+    out = tmp_path / "out"
+    out.mkdir()
+    wt = _make_no_pr_stub(
+        "feat/wt-no-stage",
+        head_short=head[:8],
+        stage_status={"branch": "stage", "in_stage": True},
+    )
+    stage_data = sp.collect_stage(str(repo_dir), out, [], [wt], stage_branch="stage")
+
+    assert stage_data["available"] is False
+    assert stage_data["worktrees"] == []
+    assert wt["stage_status"] is None
+
+    rendered, rc = _render_and_verify(monkeypatch, out, _stage_payload([], None, no_pr=[wt]))
+    assert rc == 0
+    row_match = re.search(r'<div class="note wt-row" data-wt-branch="feat/wt-no-stage">.*?</div>', rendered, re.DOTALL)
+    assert row_match is not None
+    assert '<span class="pill' not in row_match.group(0)
+
+
+def test_verify_statuspage_fails_when_no_pr_stage_chip_mismatches_status_json(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo_dir = tmp_path / "repo"
+    _init_git_repo(repo_dir, with_stage=True)
+    wt_sha = _commit_on_branch(repo_dir, "feat/wt-mismatch", "wt.txt", "mismatch\n")
+    _git_run(repo_dir, "checkout", "stage")
+    _git_run(repo_dir, "merge", "--no-ff", "feat/wt-mismatch", "-m", "merge feat/wt-mismatch")
+    _git_run(repo_dir, "checkout", "main")
+
+    out = tmp_path / "out"
+    out.mkdir()
+    wt = _make_no_pr_stub("feat/wt-mismatch", head_short=wt_sha[:8])
+    stage_data = sp.collect_stage(str(repo_dir), out, [], [wt], stage_branch="stage")
+    payload = _stage_payload([], stage_data, no_pr=[wt])
+    _rendered, rc_ok = _render_and_verify(monkeypatch, out, payload)
+    assert rc_ok == 0
+
+    payload["no_pr"][0]["stage_status"]["in_stage"] = False
+    (out / "status.json").write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+    assert sp_verify.main(["--out", str(out), "--repo", "acme/stage-repo"]) == 1
+
+
+def test_verify_statuspage_fails_when_no_pr_stage_status_present_without_active_stage(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo_dir = tmp_path / "repo"
+    head = _init_git_repo(repo_dir, with_stage=False)
+
+    out = tmp_path / "out"
+    out.mkdir()
+    wt = _make_no_pr_stub(
+        "feat/wt-stray-stage",
+        head_short=head[:8],
+        stage_status={
+            "branch": "stage",
+            "in_stage": True,
+            "stage_state": "latest",
+            "deployed": False,
+            "deploy_state": "absent",
+            "deployed_sha": "",
+            "deployed_at": "",
+        },
+    )
+    _rendered, rc = _render_and_verify(monkeypatch, out, _stage_payload([], None, no_pr=[wt]))
+    assert rc == 1
