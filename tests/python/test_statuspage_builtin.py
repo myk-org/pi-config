@@ -4818,13 +4818,15 @@ def test_stage_status_ignores_branch_reset_reflog_at_base(tmp_path: Path, monkey
 def _make_no_pr_stub(
     branch: str,
     *,
+    head: str = "",
     head_short: str = "",
+    pr: int | None = None,
     worktree: str | None = None,
     reason: str = "no PR yet",
     detached: bool = False,
     stage_status: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    return {
+    entry: dict[str, Any] = {
         "branch": branch,
         "head_short": head_short,
         "worktree": worktree if worktree is not None else f".worktrees/{branch.replace('/', '-')}",
@@ -4832,6 +4834,11 @@ def _make_no_pr_stub(
         "detached": detached,
         "stage_status": stage_status,
     }
+    if head:
+        entry["head"] = head
+    if pr is not None:
+        entry["pr"] = pr
+    return entry
 
 
 def test_no_pr_stage_status_latest_when_merged_into_deployed_stage(
@@ -4996,3 +5003,120 @@ def test_verify_statuspage_fails_when_no_pr_stage_status_present_without_active_
     )
     _rendered, rc = _render_and_verify(monkeypatch, out, _stage_payload([], None, no_pr=[wt]))
     assert rc == 1
+
+
+def test_no_pr_stage_summary_chip_reflects_undeployed_worktree(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    repo_dir = tmp_path / "repo"
+    initial_stage = _init_git_repo(repo_dir, with_stage=True)
+
+    out = tmp_path / "out"
+    out.mkdir()
+    (out / "deployed.json").write_text(
+        json.dumps({"sha": initial_stage, "branch": "stage", "deployed_at": "2026-05-03T12:00:00Z"}),
+        encoding="utf-8",
+    )
+
+    wt_sha = _commit_on_branch(repo_dir, "feat/wt-undeployed", "wt.txt", "undeployed\n")
+    _git_run(repo_dir, "checkout", "stage")
+    _git_run(repo_dir, "merge", "--no-ff", "feat/wt-undeployed", "-m", "merge feat/wt-undeployed")
+    _git_run(repo_dir, "checkout", "main")
+
+    wt = _make_no_pr_stub("feat/wt-undeployed", head_short=wt_sha[:8])
+    stage_data = sp.collect_stage(str(repo_dir), out, [], [wt], stage_branch="stage")
+
+    assert wt["stage_status"] is not None
+    assert wt["stage_status"]["stage_state"] == "latest"
+    assert wt["stage_status"]["deploy_state"] == "absent"
+    assert stage_data["deployed"]["sha_short"] == initial_stage[:8]
+
+    rendered, rc = _render_and_verify(monkeypatch, out, _stage_payload([], stage_data, no_pr=[wt]))
+    assert rc == 0
+    banner = re.search(r'<details class="card legend-card" data-key="stage">.*?</details>', rendered, re.DOTALL)
+    assert banner is not None
+    assert re.search(r'<span class="pill warn"[^>]*>feat/wt-undeployed in · not deployed</span>', banner.group(0))
+    assert ">feat/wt-undeployed in</span>" not in banner.group(0)
+
+
+def test_no_pr_stage_status_uses_captured_head_after_branch_moves(tmp_path: Path) -> None:
+    repo_dir = tmp_path / "repo"
+    _init_git_repo(repo_dir, with_stage=True)
+    v1_sha = _commit_on_branch(repo_dir, "feat/wt-captured", "wt.txt", "v1\n")
+    _git_run(repo_dir, "checkout", "stage")
+    _git_run(repo_dir, "merge", "--no-ff", "feat/wt-captured", "-m", "merge feat/wt-captured v1")
+    _commit_on_branch(repo_dir, "feat/wt-captured", "wt.txt", "v2\n", base=v1_sha)
+
+    out = tmp_path / "out"
+    out.mkdir()
+    wt = _make_no_pr_stub("feat/wt-captured", head=v1_sha, head_short=v1_sha[:8])
+    sp.collect_stage(str(repo_dir), out, [], [wt], stage_branch="stage")
+
+    assert wt["stage_status"] is not None
+    assert wt["stage_status"]["in_stage"] is True
+    assert wt["stage_status"]["stage_state"] == "latest"
+
+
+def test_no_pr_stage_status_skips_detached_worktree(tmp_path: Path) -> None:
+    repo_dir = tmp_path / "repo"
+    head = _init_git_repo(repo_dir, with_stage=True)
+
+    out = tmp_path / "out"
+    out.mkdir()
+    wt = _make_no_pr_stub("", detached=True, head_short=head[:8])
+    stage_data = sp.collect_stage(str(repo_dir), out, [], [wt], stage_branch="stage")
+
+    assert wt["stage_status"] is None
+    assert stage_data["worktrees"] == []
+
+
+def test_no_pr_stage_status_skips_unnamed_worktree(tmp_path: Path) -> None:
+    repo_dir = tmp_path / "repo"
+    head = _init_git_repo(repo_dir, with_stage=True)
+
+    out = tmp_path / "out"
+    out.mkdir()
+    wt = _make_no_pr_stub("", detached=False, head_short=head[:8])
+    stage_data = sp.collect_stage(str(repo_dir), out, [], [wt], stage_branch="stage")
+
+    assert wt["stage_status"] is None
+    assert stage_data["worktrees"] == []
+
+
+def test_no_pr_cleanup_row_matches_pr_number_in_stage_merge(tmp_path: Path) -> None:
+    repo_dir = tmp_path / "repo"
+    _init_git_repo(repo_dir, with_stage=True)
+    _commit_on_branch(repo_dir, "feat/other-name", "other.txt", "v1\n")
+    _git_run(repo_dir, "checkout", "stage")
+    _git_run(repo_dir, "merge", "--no-ff", "feat/other-name", "-m", "Merge pull request #77 from acme/old-name")
+    v2_sha = _commit_on_branch(repo_dir, "feat/wt-cleanup", "cleanup.txt", "v2\n")
+
+    out = tmp_path / "out"
+    out.mkdir()
+    wt = _make_no_pr_stub(
+        "feat/wt-cleanup",
+        head=v2_sha,
+        head_short=v2_sha[:8],
+        pr=77,
+        reason="PR #77 is MERGED — worktree due for cleanup",
+    )
+    sp.collect_stage(str(repo_dir), out, [], [wt], stage_branch="stage")
+
+    assert wt["stage_status"] is not None
+    assert wt["stage_status"]["in_stage"] is False
+    assert wt["stage_status"]["stage_state"] == "stale"
+
+
+def test_collect_stage_logs_counts_at_debug(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
+    repo_dir = tmp_path / "repo"
+    _init_git_repo(repo_dir, with_stage=True)
+    pr_sha = _commit_on_branch(repo_dir, "feat/pr-log", "pr.txt", "pr\n")
+    wt_sha = _commit_on_branch(repo_dir, "feat/wt-log", "wt.txt", "wt\n")
+
+    out = tmp_path / "out"
+    out.mkdir()
+    pr = _make_pr_stub(88, branch="feat/pr-log", head=pr_sha, head_short=pr_sha[:8])
+    wt = _make_no_pr_stub("feat/wt-log", head=wt_sha, head_short=wt_sha[:8])
+
+    with caplog.at_level(logging.DEBUG, logger=sp.log.name):
+        sp.collect_stage(str(repo_dir), out, [pr], [wt], stage_branch="stage")
+
+    assert "collect_stage branch=stage prs=1 worktrees=1" in caplog.text

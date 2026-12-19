@@ -2319,7 +2319,7 @@ def collect_stage(
             raw_short = str(wt.get("head_short") or "").strip()
             if _HEX_SHA_RE.fullmatch(raw_short):
                 wt_head = raw_short
-        st = _compute_entry_stage_status(wt_head, wt_branch, None, head_local=wt_head_local)
+        st = _compute_entry_stage_status(wt_head, wt_branch, wt.get("pr"), head_local=wt_head_local)
         wt["stage_status"] = st
         wt_inclusion.append({
             "branch": wt_branch,
@@ -4828,15 +4828,19 @@ def _run_refresh(
 
         def row(m: dict[str, Any], reason_text: str) -> dict[str, Any]:
             branch = m.get("branch") or ""
-            return {
+            entry: dict[str, Any] = {
                 "branch": branch,
                 "detached": not branch,
                 "worktree": m.get("worktree") or "",
                 "reason": reason_text,
+                "head": str(m.get("local_sha") or ""),
                 "head_short": (m.get("local_sha") or "")[:8],
                 "dirty": bool(m.get("dirty")),
                 "changed_files": int(m.get("changed_files") or 0),
             }
+            if m.get("pr") is not None:
+                entry["pr"] = m.get("pr")
+            return entry
 
         prs = sorted({m["pr"] for m in members if m.get("pr") and (m.get("pr_state") or "").upper() == "OPEN"})
         no_pr = [
@@ -5039,9 +5043,11 @@ def _run_refresh(
                         f"PR #{r.get('number')} unreadable "
                         f"({r.get('stale_reason') or r.get('error') or 'GitHub lookup failed'}) — status unknown"
                     ),
+                    "head": str((by_pr.get(r.get("number")) or {}).get("local_sha") or ""),
                     "head_short": str((by_pr.get(r.get("number")) or {}).get("local_sha") or "")[:8],
                     "dirty": bool((by_pr.get(r.get("number")) or {}).get("dirty")),
                     "changed_files": int((by_pr.get(r.get("number")) or {}).get("changed_files") or 0),
+                    **({"pr": r.get("number")} if r.get("number") is not None else {}),
                 }
                 for r in unreadable_worktrees
                 if (by_pr.get(r.get("number")) or {}).get("branch")
@@ -5057,9 +5063,11 @@ def _run_refresh(
                         f"PR #{r.get('number')} is no longer open "
                         f"({r.get('state') or 'merged or closed'}) — worktree due for cleanup"
                     ),
+                    "head": str((by_pr.get(r.get("number")) or {}).get("local_sha") or ""),
                     "head_short": str((by_pr.get(r.get("number")) or {}).get("local_sha") or "")[:8],
                     "dirty": bool((by_pr.get(r.get("number")) or {}).get("dirty")),
                     "changed_files": int((by_pr.get(r.get("number")) or {}).get("changed_files") or 0),
+                    **({"pr": r.get("number")} if r.get("number") is not None else {}),
                 }
                 for r in gone_for_cleanup
                 if (by_pr.get(r.get("number")) or {}).get("branch")
