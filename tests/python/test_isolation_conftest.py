@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import importlib.util
 import json
 import os
 import shutil
@@ -9,11 +10,24 @@ import subprocess
 import sys
 import tempfile
 from pathlib import Path
+from typing import Any
 
-import conftest
 import pytest
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
+
+
+def _load_python_conftest() -> Any:
+    """Load ``tests/python/conftest.py`` unambiguously (avoids mypy collision with other conftest.py files)."""
+    conftest_path = Path(__file__).with_name("conftest.py")
+    spec = importlib.util.spec_from_file_location("_tests_python_conftest", conftest_path)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+conftest: Any = _load_python_conftest()
 
 
 def test_autouse_fixture_isolates_home_dir() -> None:

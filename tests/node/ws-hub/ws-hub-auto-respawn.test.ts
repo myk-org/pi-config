@@ -151,7 +151,6 @@ describe("extensions/ws-hub mid-session auto-respawn (#1889)", () => {
       spawnDaemonFn: () => {
         spawnCount++;
       },
-      stopProcessFn: () => false,
     });
 
     const ctx = {
