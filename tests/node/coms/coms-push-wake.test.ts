@@ -4,8 +4,7 @@
  */
 import assert from "node:assert/strict";
 import { afterEach, describe, it } from "node:test";
-import { mkdirSync, renameSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
-import * as net from "node:net";
+import { mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
 import {
@@ -14,12 +13,16 @@ import {
 	COMS_RESPONSE_CUSTOM_TYPE,
 	countUnfinishedComsOriginTasks,
 	isPeerCardActive,
+	loadPitasks,
 } from "../../../extensions/coms/coms-shared.js";
 import { createComsPeerRuntime, type ComsPeerRuntime, type ComsPeerStopOptions } from "../../../extensions/coms/coms-p2p.js";
 import { hasBusyComsPeers, publishTaskStore, publishWorkloadSources, resetSessionBridge } from "../../../extensions/shared/session-bridge.js";
+import { createWsHubClient, type WsHubClient } from "../../../extensions/shared/ws-hub-client.js";
 import { withIsolatedComsEnv } from "../helpers/isolated-env.js";
 import { makeTempDir } from "../helpers/temp-dirs.js";
+import { useTestComsHub } from "../helpers/coms-ws-hub.js";
 
+const { getHub } = useTestComsHub();
 const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
 
 async function waitFor(predicate: () => boolean, timeoutMs = 2500, stepMs = 15): Promise<void> {
@@ -34,37 +37,64 @@ async function waitFor(predicate: () => boolean, timeoutMs = 2500, stepMs = 15):
 const writeTaskStore = (storePath: string, tasks: Array<Record<string, unknown>>) =>
 	writeFileSync(storePath, JSON.stringify({ nextId: tasks.length + 1, tasks }));
 
-function writeRegistryAtomic(agentsDir: string, sid: string, entry: Record<string, unknown>): string {
-	mkdirSync(agentsDir, { recursive: true });
-	const finalPath = join(agentsDir, `${sid}.json`);
-	const tmpPath = join(agentsDir, `${sid}.json.tmp`);
-	writeFileSync(tmpPath, JSON.stringify(entry));
-	renameSync(tmpPath, finalPath);
-	return finalPath;
-}
-
-function sendRawEnvelope(endpoint: string, envelope: Record<string, unknown>): Promise<void> {
-	return new Promise((res, rej) => {
-		const sock = net.createConnection(endpoint, () => sock.write(`${JSON.stringify(envelope)}\n`));
-		let buf = "";
-		sock.on("data", (c) => { buf += c.toString(); if (buf.includes("\n")) { sock.end(); res(); } });
-		sock.on("error", rej);
-		sock.setTimeout(2_000, () => { sock.destroy(); rej(new Error("raw envelope timed out")); });
-	});
-}
-
 describe("COMS push-wake helpers & runtime (#1682)", () => {
 	const activePeers: Array<{ shutdown: () => Promise<void> }> = [];
+	const simClients: WsHubClient[] = [];
 	const comsEnvRestorers: Array<() => void> = [];
 	const tempDirs: string[] = [];
 
 	afterEach(async () => {
+		for (const c of simClients.splice(0)) { try { c.close(); } catch { /* ignore */ } }
 		while (activePeers.length > 0) { try { await activePeers.pop()!.shutdown(); } catch { /* ignore */ } }
 		for (const restore of comsEnvRestorers.splice(0).reverse()) restore();
 		resetSessionBridge({ all: true });
 		delete (globalThis as any).__piConfigSessionId;
 		while (tempDirs.length > 0) { try { rmSync(tempDirs.pop()!, { recursive: true, force: true }); } catch { /* ignore */ } }
 	});
+
+	async function simPeer(o: {
+		sid: string; name: string; project: string; cwd: string; taskStorePath: string;
+		busy?: boolean; queue_depth?: number; agents?: number;
+	}) {
+		const client = createWsHubClient({
+			url: getHub().wsPeerUrl,
+			hello: { sessionId: o.sid, project: o.project, cwd: o.cwd, cname: o.name, capabilities: ["session", "coms"] },
+			reconnect: false,
+		});
+		simClients.push(client);
+		const welcomed = new Promise<void>((res) => { client.onWelcome(() => res()); });
+		client.connect();
+		await welcomed;
+		const reg = async (patch: { busy?: boolean; queue_depth?: number; agents?: number } = {}) => {
+			await client.rpc("coms", "register", {
+				coms_session_id: o.sid, name: o.name, purpose: "worker", color: "#00ffaa", project: o.project, explicit: false,
+				cwd: o.cwd, model: "test-model", endpoint: `ws-hub://${o.sid}`, pid: process.pid,
+				started_at: new Date().toISOString(), pi_session_id: o.sid, task_store_path: o.taskStorePath,
+				workload: { agents: patch.agents ?? o.agents ?? 0, tasks: 1, crons: 0 },
+			});
+			await client.rpc("coms", "heartbeat", {
+				busy: patch.busy ?? o.busy ?? false,
+				queue_depth: patch.queue_depth ?? o.queue_depth ?? 0,
+				workload: { agents: patch.agents ?? o.agents ?? 0, tasks: 1, crons: 0 },
+			});
+		};
+		await reg();
+		return {
+			client,
+			heartbeat: async (patch: { busy?: boolean; queue_depth?: number; agents?: number }) => {
+				await client.rpc("coms", "heartbeat", {
+					busy: patch.busy ?? false,
+					queue_depth: patch.queue_depth ?? 0,
+					workload: { agents: patch.agents ?? 0, tasks: 1, crons: 0 },
+				});
+			},
+			unregister: async (reason: string) => {
+				await client.rpc("coms", "unregister", { reason });
+				client.close();
+			},
+			disconnect: () => client.close(),
+		};
+	}
 
 	async function bootPeer(opts: {
 		name: string; sessionId: string; project: string; cwd: string; comsDir: string;
@@ -113,20 +143,7 @@ describe("COMS push-wake helpers & runtime (#1682)", () => {
 		writeFileSync(join(workspace, ".pi", "pi-config-settings.json"), JSON.stringify({ coms_dir: comsDir }));
 		comsEnvRestorers.push(withIsolatedComsEnv(comsDir));
 		const project = `p1682-${tag}`;
-		return { workspace, comsDir, project, agentsDir: join(comsDir, "projects", project, "agents") };
-	}
-
-	function peerEntry(o: {
-		sid: string; name: string; project: string; cwd: string; taskStorePath: string;
-		busy?: boolean; queue_depth?: number; agents?: number; endpoint?: string; pid?: number; heartbeat_at?: string;
-	}) {
-		return {
-			coms_session_id: o.sid, name: o.name, purpose: "worker", color: "#00ffaa", project: o.project, explicit: false,
-			cwd: o.cwd, model: "test-model", endpoint: o.endpoint ?? join(o.cwd, `${o.sid}.sock`), pid: o.pid ?? process.pid,
-			context_used_pct: 10, queue_depth: o.queue_depth ?? 0, busy: o.busy ?? false,
-			started_at: new Date().toISOString(), heartbeat_at: o.heartbeat_at ?? new Date().toISOString(),
-			pi_session_id: o.sid, task_store_path: o.taskStorePath, workload: { agents: o.agents ?? 0, tasks: 1, crons: 0 },
-		};
+		return { workspace, comsDir, project };
 	}
 
 	it("evaluates isPeerCardActive and countUnfinishedComsOriginTasks accurately", () => {
@@ -155,7 +172,7 @@ describe("COMS push-wake helpers & runtime (#1682)", () => {
 	});
 
 	it("fires stalled-idle wake once per idle episode, re-arms on busy->idle, retries send error, and skips 0-task peers", async () => {
-		const { workspace, comsDir, project, agentsDir } = setupWorkspace("oneshot");
+		const { workspace, comsDir, project } = setupWorkspace("oneshot");
 		const parentSid = "sess-parent-oneshot", workerSid = "sess-worker-oneshot", emptySid = "sess-worker-empty";
 		const workerStore = join(workspace, "worker-tasks.json");
 		const emptyStore = join(workspace, "empty-tasks.json");
@@ -171,31 +188,31 @@ describe("COMS push-wake helpers & runtime (#1682)", () => {
 			onSendMessage: (msg) => { if (msg.customType === COMS_PEER_STALLED_CUSTOM_TYPE && failFirst) { failFirst = false; throw new Error("transient"); } },
 		});
 
-		writeRegistryAtomic(agentsDir, emptySid, peerEntry({ sid: emptySid, name: "worker-empty", project, cwd: workspace, taskStorePath: emptyStore, busy: false }));
-		writeRegistryAtomic(agentsDir, workerSid, peerEntry({ sid: workerSid, name: "worker-a", project, cwd: workspace, taskStorePath: workerStore, busy: false }));
+		await simPeer({ sid: emptySid, name: "worker-empty", project, cwd: workspace, taskStorePath: emptyStore, busy: false });
+		const worker = await simPeer({ sid: workerSid, name: "worker-a", project, cwd: workspace, taskStorePath: workerStore, busy: false });
 		await waitFor(() => !failFirst);
 		assert.equal(parent.sent.filter((s) => s.msg.customType === COMS_PEER_STALLED_CUSTOM_TYPE).length, 0);
 
 		// Retry delivers once on next idle heartbeat
-		writeRegistryAtomic(agentsDir, workerSid, peerEntry({ sid: workerSid, name: "worker-a", project, cwd: workspace, taskStorePath: workerStore, busy: false }));
+		await worker.heartbeat({ busy: false });
 		await waitFor(() => parent.sent.filter((s) => s.msg.customType === COMS_PEER_STALLED_CUSTOM_TYPE).length === 1);
 		const first = parent.sent.find((s) => s.msg.customType === COMS_PEER_STALLED_CUSTOM_TYPE)!;
 		assert.deepEqual(first.opts, { deliverAs: "followUp", triggerTurn: true });
 		assert.match(first.msg.content, /worker-a.*2 unfinished tasks/s);
 
 		// Duplicate idle heartbeat stays silent; busy -> idle re-arms
-		writeRegistryAtomic(agentsDir, workerSid, peerEntry({ sid: workerSid, name: "worker-a", project, cwd: workspace, taskStorePath: workerStore, busy: false }));
+		await worker.heartbeat({ busy: false });
 		await sleep(140);
 		assert.equal(parent.sent.filter((s) => s.msg.customType === COMS_PEER_STALLED_CUSTOM_TYPE).length, 1);
 
-		writeRegistryAtomic(agentsDir, workerSid, peerEntry({ sid: workerSid, name: "worker-a", project, cwd: workspace, taskStorePath: workerStore, busy: true }));
+		await worker.heartbeat({ busy: true });
 		await waitFor(() => parent.runtime.getPeerCards().some((c) => c.name === "worker-a" && c.busy));
-		writeRegistryAtomic(agentsDir, workerSid, peerEntry({ sid: workerSid, name: "worker-a", project, cwd: workspace, taskStorePath: workerStore, busy: false }));
+		await worker.heartbeat({ busy: false });
 		await waitFor(() => parent.sent.filter((s) => s.msg.customType === COMS_PEER_STALLED_CUSTOM_TYPE).length === 2);
 	});
 
 	it("cancels stalled-idle timer on busy, agents>0, queue_depth>0, task completion, or normal COMS reply (but not old mid-work prompt)", async () => {
-		const { workspace, comsDir, project, agentsDir } = setupWorkspace("cancel");
+		const { workspace, comsDir, project } = setupWorkspace("cancel");
 		const parentSid = "sess-parent-c";
 		const parent = await bootPeer({ name: "parent", sessionId: parentSid, project, cwd: workspace, comsDir, stalledIdleWakeMs: 220 });
 
@@ -209,15 +226,16 @@ describe("COMS push-wake helpers & runtime (#1682)", () => {
 		for (const c of cases) {
 			const store = join(workspace, `${c.sid}.json`);
 			writeTaskStore(store, [{ id: "1", status: "pending", createdBy: { type: "coms", session: parentSid, origin: "parent" } }]);
-			writeRegistryAtomic(agentsDir, c.sid, peerEntry({ sid: c.sid, name: c.sid, project, cwd: workspace, taskStorePath: store, busy: false }));
+			const w = await simPeer({ sid: c.sid, name: c.sid, project, cwd: workspace, taskStorePath: store, busy: false });
 			await waitFor(() => parent.runtime.getPeerCards().some((p) => p.name === c.sid));
 			if (c.completeTask) writeTaskStore(store, [{ id: "1", status: "completed", createdBy: { type: "coms", session: parentSid, origin: "parent" } }]);
-			else writeRegistryAtomic(agentsDir, c.sid, peerEntry({ sid: c.sid, name: c.sid, project, cwd: workspace, taskStorePath: store, busy: false, ...c.patch }));
+			else await w.heartbeat(c.patch!);
 		}
 		await sleep(300);
 		assert.equal(parent.sent.filter((s) => s.msg.customType === COMS_PEER_STALLED_CUSTOM_TYPE).length, 0);
 
-		// Normal COMS reply suppresses stalled-idle wake
+		// Normal COMS reply suppresses stalled-idle wake (pre-warm pitasks dynamic import so tsx compile never races the 220ms timer)
+		await loadPitasks();
 		const replySid = "sess-worker-reply", replyStore = join(workspace, "reply.json");
 		writeTaskStore(replyStore, [{ id: "1", status: "in_progress", createdBy: { type: "coms", session: parentSid, origin: "parent" } }]);
 		publishTaskStore(() => ({ list: () => [], filePath: replyStore }), replySid);
@@ -230,6 +248,7 @@ describe("COMS push-wake helpers & runtime (#1682)", () => {
 		const inboundMsg = worker.sent.find((s) => s.msg.customType === "coms-inbound")!.msg;
 		worker.setIdle(false);
 		await worker.emit("agent_start", {});
+		await waitFor(() => parent.runtime.getPeerCards().some((c) => c.name === "worker-reply" && c.busy));
 		await worker.emit("message_start", { message: { role: "custom", ...inboundMsg } });
 		const replyMsg = { role: "assistant", stopReason: "stop", content: [{ type: "text", text: "Working" }] };
 		await worker.emit("turn_end", { type: "turn_end", turnIndex: 0, message: replyMsg, toolResults: [] });
@@ -237,24 +256,25 @@ describe("COMS push-wake helpers & runtime (#1682)", () => {
 		await worker.emit("agent_end", { messages: [replyMsg] });
 		await waitFor(() => parent.sent.some((s) => s.msg.customType === COMS_RESPONSE_CUSTOM_TYPE));
 		await sleep(300);
-		assert.equal(parent.sent.filter((s) => s.msg.customType === COMS_PEER_STALLED_CUSTOM_TYPE).length, 0);
+		assert.deepEqual(parent.sent.filter((s) => s.msg.customType === COMS_PEER_STALLED_CUSTOM_TYPE).map((s) => s.msg.content), []);
 
 		// Earlier mid-work prompt outside grace window still allows stalled-idle wake
 		const mwSid = "w-mw", mwStore = join(workspace, "mw.json");
 		writeTaskStore(mwStore, [{ id: "1", status: "in_progress", createdBy: { type: "coms", session: parentSid, origin: "parent" } }]);
-		writeRegistryAtomic(agentsDir, mwSid, peerEntry({ sid: mwSid, name: "worker-mw", project, cwd: workspace, taskStorePath: mwStore, busy: true }));
+		const mw = await simPeer({ sid: mwSid, name: "worker-mw", project, cwd: workspace, taskStorePath: mwStore, busy: true });
 		await waitFor(() => parent.runtime.getPeerCards().some((c) => c.name === "worker-mw" && c.busy));
-		await sendRawEnvelope(parent.self.endpoint, {
-			type: "prompt", msg_id: "mw-1", sender_session: mwSid, sender_endpoint: join(workspace, `${mwSid}.sock`),
+		await mw.client.rpc("coms", "send", {
+			type: "prompt", msg_id: "mw-1", sender_session: mwSid, sender_endpoint: `ws-hub://${mwSid}`,
 			sender_name: "worker-mw", sender_cwd: workspace, hops: 0, timestamp: new Date().toISOString(), prompt: "note",
-		});
+			targetSessionId: parentSid,
+		}, { targetSessionId: parentSid, msgId: "mw-1" });
 		await sleep(260);
-		writeRegistryAtomic(agentsDir, mwSid, peerEntry({ sid: mwSid, name: "worker-mw", project, cwd: workspace, taskStorePath: mwStore, busy: false }));
+		await mw.heartbeat({ busy: false });
 		await waitFor(() => parent.sent.some((s) => s.msg.customType === COMS_PEER_STALLED_CUSTOM_TYPE));
 	});
 
-	it("wakes on unexpected Peer left (unlink, dead socket, oversized store, twin name) while ignoring live rebind, explicit kill, reload, and clean exit", async () => {
-		const { workspace, comsDir, project, agentsDir } = setupWorkspace("left");
+	it("wakes on unexpected Peer left (disconnect, oversized store) while ignoring explicit kill, reload, and clean exit", async () => {
+		const { workspace, comsDir, project } = setupWorkspace("left");
 		const parentSid = "sess-parent-left";
 		const parent = await bootPeer({ name: "parent", sessionId: parentSid, project, cwd: workspace, comsDir, stalledIdleWakeMs: 120 });
 
@@ -264,44 +284,32 @@ describe("COMS push-wake helpers & runtime (#1682)", () => {
 			return p;
 		};
 
-		// 1. Unlink with unfinished tasks wakes & cancels idle timer; twin same-name peer still wakes
-		const twinDeadReg = writeRegistryAtomic(agentsDir, "twin-1", peerEntry({ sid: "twin-1", name: "twin-w", project, cwd: workspace, taskStorePath: mkStore("twin-1"), busy: false }));
-		writeRegistryAtomic(agentsDir, "twin-2", peerEntry({ sid: "twin-2", name: "twin-w", project, cwd: workspace, taskStorePath: mkStore("twin-2", "completed"), busy: false }));
-		await waitFor(() => parent.runtime.getPeerCards().length === 2);
-		unlinkSync(twinDeadReg);
-		await waitFor(() => parent.sent.some((s) => s.msg.customType === COMS_PEER_LEFT_CUSTOM_TYPE && s.msg.content.includes("twin-w")));
-		assert.deepEqual(parent.sent.find((s) => s.msg.customType === COMS_PEER_LEFT_CUSTOM_TYPE && s.msg.content.includes("twin-w"))!.opts, { deliverAs: "followUp", triggerTurn: true });
+		// 1. Disconnect with unfinished tasks wakes & cancels idle timer
+		const dropPeer = await simPeer({ sid: "drop-1", name: "drop-w", project, cwd: workspace, taskStorePath: mkStore("drop-1"), busy: false });
+		await waitFor(() => parent.runtime.getPeerCards().some((c) => c.name === "drop-w"));
+		dropPeer.disconnect();
+		await waitFor(() => parent.sent.some((s) => s.msg.customType === COMS_PEER_LEFT_CUSTOM_TYPE && s.msg.content.includes("drop-w")));
+		assert.deepEqual(parent.sent.find((s) => s.msg.customType === COMS_PEER_LEFT_CUSTOM_TYPE && s.msg.content.includes("drop-w"))!.opts, { deliverAs: "followUp", triggerTurn: true });
 
-		// 2. coms_list wakes on dead socket + stale heartbeat, but stays silent on live PID rebinding
-		writeRegistryAtomic(agentsDir, "dead-s", peerEntry({ sid: "dead-s", name: "dead-sock", project, cwd: workspace, taskStorePath: mkStore("dead-s"), busy: true, endpoint: join(workspace, "gone.sock"), heartbeat_at: new Date(Date.now() - 120_000).toISOString() }));
-		writeRegistryAtomic(agentsDir, "live-r", peerEntry({ sid: "live-r", name: "rebind-w", project, cwd: workspace, taskStorePath: mkStore("live-r"), busy: true, endpoint: join(workspace, "tmp-miss.sock"), pid: process.pid, heartbeat_at: new Date().toISOString() }));
-		await waitFor(() => parent.runtime.getPeerCards().some((c) => c.name === "dead-sock") && parent.runtime.getPeerCards().some((c) => c.name === "rebind-w"));
-		await parent.tools.get("coms_list").execute("c1", {});
-		assert.equal(parent.sent.some((s) => s.msg.customType === COMS_PEER_LEFT_CUSTOM_TYPE && s.msg.content.includes("dead-sock") && s.opts?.triggerTurn === true), true);
-		assert.equal(parent.sent.some((s) => s.msg.customType === COMS_PEER_LEFT_CUSTOM_TYPE && s.msg.content.includes("rebind-w")), false);
-
-		// 3. Oversized >2 MiB delegated task store wakes conservatively on crash
+		// 2. Oversized >2 MiB delegated task store wakes conservatively on crash
 		const bigStore = mkStore("big");
-		const bigReg = writeRegistryAtomic(agentsDir, "big-s", peerEntry({ sid: "big-s", name: "big-w", project, cwd: workspace, taskStorePath: bigStore, busy: false }));
+		const bigPeer = await simPeer({ sid: "big-s", name: "big-w", project, cwd: workspace, taskStorePath: bigStore, busy: false });
 		await waitFor(() => parent.sent.some((s) => s.msg.customType === COMS_PEER_STALLED_CUSTOM_TYPE && s.msg.content.includes("big-w")));
 		writeFileSync(bigStore, " ".repeat(2 * 1024 * 1024 + 64));
-		unlinkSync(bigReg);
+		bigPeer.disconnect();
 		await waitFor(() => parent.sent.some((s) => s.msg.customType === COMS_PEER_LEFT_CUSTOM_TYPE && s.msg.content.includes("big-w")));
 		assert.match(parent.sent.find((s) => s.msg.customType === COMS_PEER_LEFT_CUSTOM_TYPE && s.msg.content.includes("big-w"))!.msg.content, /exceeds size limit/);
 
-		// 4. Silent departures: explicit markPeerKilled (plus replacement invalidation), /reload presence leave, completed tasks
-		const killReg = writeRegistryAtomic(agentsDir, "kill-s", peerEntry({ sid: "kill-s", name: "killed-w", project, cwd: workspace, taskStorePath: mkStore("kill-s"), busy: true }));
-		const cleanReg = writeRegistryAtomic(agentsDir, "clean-s", peerEntry({ sid: "clean-s", name: "clean-w", project, cwd: workspace, taskStorePath: mkStore("clean-s", "completed"), busy: false }));
-		writeRegistryAtomic(agentsDir, "rl-s", peerEntry({ sid: "rl-s", name: "reload-w", project, cwd: workspace, taskStorePath: mkStore("rl-s"), busy: true }));
+		// 3. Silent departures: explicit markPeerKilled, /reload unregister, completed tasks
+		const killPeer = await simPeer({ sid: "kill-s", name: "killed-w", project, cwd: workspace, taskStorePath: mkStore("kill-s"), busy: true });
+		const cleanPeer = await simPeer({ sid: "clean-s", name: "clean-w", project, cwd: workspace, taskStorePath: mkStore("clean-s", "completed"), busy: false });
+		const rlPeer = await simPeer({ sid: "rl-s", name: "reload-w", project, cwd: workspace, taskStorePath: mkStore("rl-s"), busy: true });
 		await waitFor(() => parent.runtime.getPeerCards().some((c) => c.name === "reload-w"));
 
 		parent.runtime.markPeerKilled({ name: "killed-w", project });
-		unlinkSync(killReg);
-		unlinkSync(cleanReg);
-		await sendRawEnvelope(parent.self.endpoint, {
-			type: "presence", status: "leaving", reason: "reload", msg_id: "lv-1",
-			sender_session: "rl-s", sender_endpoint: join(workspace, "rl-s.sock"), sender_name: "reload-w", hops: 0, timestamp: new Date().toISOString(),
-		});
+		killPeer.disconnect();
+		cleanPeer.disconnect();
+		await rlPeer.unregister("reload");
 		for (const n of ["killed-w", "clean-w", "reload-w"]) {
 			await waitFor(() => parent.sent.some((s) => s.msg.customType === COMS_PEER_LEFT_CUSTOM_TYPE && s.msg.content.includes(n)));
 			assert.deepEqual(parent.sent.find((s) => s.msg.customType === COMS_PEER_LEFT_CUSTOM_TYPE && s.msg.content.includes(n))!.opts, { triggerTurn: false });
@@ -309,15 +317,15 @@ describe("COMS push-wake helpers & runtime (#1682)", () => {
 
 		// Replacement peer invalidates stale pre-registration kill marker
 		parent.runtime.markPeerKilled({ name: "reborn-w", project });
-		const rebornReg = writeRegistryAtomic(agentsDir, "reborn-s", peerEntry({ sid: "reborn-s", name: "reborn-w", project, cwd: workspace, taskStorePath: mkStore("reborn-s"), busy: true }));
+		const rebornPeer = await simPeer({ sid: "reborn-s", name: "reborn-w", project, cwd: workspace, taskStorePath: mkStore("reborn-s"), busy: true });
 		await waitFor(() => parent.runtime.getPeerCards().some((c) => c.name === "reborn-w"));
-		unlinkSync(rebornReg);
+		rebornPeer.disconnect();
 		await waitFor(() => parent.sent.some((s) => s.msg.customType === COMS_PEER_LEFT_CUSTOM_TYPE && s.msg.content.includes("reborn-w")));
 		assert.deepEqual(parent.sent.find((s) => s.msg.customType === COMS_PEER_LEFT_CUSTOM_TYPE && s.msg.content.includes("reborn-w"))!.opts, { deliverAs: "followUp", triggerTurn: true });
 	});
 
 	it("publishes live hasBusyComsPeers across busy/agents/queue transitions and clears on stop", async () => {
-		const { workspace, comsDir, project, agentsDir } = setupWorkspace("bridge");
+		const { workspace, comsDir, project } = setupWorkspace("bridge");
 		const parentSid = "sess-parent-br", workerSid = "sess-worker-br";
 		const store = join(workspace, "tasks.json");
 		writeTaskStore(store, []);
@@ -325,14 +333,15 @@ describe("COMS push-wake helpers & runtime (#1682)", () => {
 		const parent = await bootPeer({ name: "parent", sessionId: parentSid, project, cwd: workspace, comsDir });
 		assert.equal(hasBusyComsPeers(parentSid), false);
 
+		const w1 = await simPeer({ sid: workerSid, name: "w1", project, cwd: workspace, taskStorePath: store, busy: false });
 		for (const patch of [{ busy: true }, { agents: 1 }, { queue_depth: 1 }]) {
-			writeRegistryAtomic(agentsDir, workerSid, peerEntry({ sid: workerSid, name: "w1", project, cwd: workspace, taskStorePath: store, busy: false, agents: 0, queue_depth: 0, ...patch }));
+			await w1.heartbeat({ busy: false, agents: 0, queue_depth: 0, ...patch });
 			await waitFor(() => hasBusyComsPeers(parentSid) === true);
-			writeRegistryAtomic(agentsDir, workerSid, peerEntry({ sid: workerSid, name: "w1", project, cwd: workspace, taskStorePath: store, busy: false, agents: 0, queue_depth: 0 }));
+			await w1.heartbeat({ busy: false, agents: 0, queue_depth: 0 });
 			await waitFor(() => hasBusyComsPeers(parentSid) === false);
 		}
 
-		writeRegistryAtomic(agentsDir, workerSid, peerEntry({ sid: workerSid, name: "w1", project, cwd: workspace, taskStorePath: store, busy: true }));
+		await w1.heartbeat({ busy: true });
 		await waitFor(() => hasBusyComsPeers(parentSid) === true);
 		await parent.runtime.stop({ reason: "stop" });
 		assert.equal(hasBusyComsPeers(parentSid), false);

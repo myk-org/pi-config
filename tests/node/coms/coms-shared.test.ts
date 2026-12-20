@@ -42,11 +42,10 @@ describe("coms-shared & coms-peers pure helpers", () => {
     assert.equal(isFreshHeartbeat(null, now), false);
     assert.equal(isFreshHeartbeat("not-a-date", now), false);
 
-    assert.equal(activationVerified(null, "linux", () => true), false);
-    assert.equal(activationVerified({ endpoint: "/s" }, "linux", () => false), false);
-    assert.equal(activationVerified({ endpoint: "/s" }, "linux", () => true), true);
-    assert.equal(activationVerified({ endpoint: "\\.\pipe\coms" }, "win32", () => false), true);
-    assert.equal(planActiveClaim({ endpoint: "/s" }, "linux", () => true).action, "reuse");
+    assert.equal(activationVerified(null), false);
+    assert.equal(activationVerified({ endpoint: "/s" }), false);
+    assert.equal(activationVerified({ endpoint: "ws-hub://sess-123" }), true);
+    assert.equal(planActiveClaim({ endpoint: "ws-hub://sess-123" }, "linux", () => false).action, "reuse");
     assert.equal(planActiveClaim({ endpoint: "/gone" }, "linux", () => false).action, "restart");
 
     assert.deepEqual(resolvePeerScope(undefined, "own"), { project: "own", everyProject: false });
@@ -65,9 +64,10 @@ describe("coms-shared & coms-peers pure helpers", () => {
     assert.deepEqual(filterRegistry(rows, { project: "proj-b" }).map((r) => r.name), ["peer2"]);
     assert.deepEqual(filterRegistry(rows, { name: raw }).map((r) => r.name), [raw]);
 
-    const table = formatPeerTable([row({ name: raw, busy: true, queueDepth: 2, contextUsedPct: 41 })]);
+    const table = formatPeerTable([row({ name: raw, busy: true, queueDepth: 2, contextUsedPct: 41, workload: null })]);
     assert.equal(table.includes("\u0007") || table.includes("\x1b"), false);
     assert.match(table, /● peerone · proj-a \(busy queue:2 ctx:41% pid:100 💻\)/);
+    assert.equal(table.includes(" unknown"), false);
     assert.deepEqual(selectKillTargets(rows, { name: raw }, () => true).targets.map((r) => r.name), [raw]);
     assert.deepEqual(selectKillTargets(rows, { name: "peerone" }, () => true).missing, ["peerone"]);
 

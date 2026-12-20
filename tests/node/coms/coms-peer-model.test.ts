@@ -28,6 +28,9 @@ import { fakeCommandCtx, fakeCustom, type FakeCustomFactory } from "../helpers/f
 import { isolatedChildEnv } from "../helpers/isolated-env.js";
 import { withSubagentChildEnv } from "../helpers/subagent-env.js";
 import { makeTempDir } from "../helpers/temp-dirs.js";
+import { useTestComsHub } from "../helpers/coms-ws-hub.js";
+
+const { getHub } = useTestComsHub();
 
 const SUPERVISOR_SCRIPT = join(process.cwd(), "scripts", "coms-peer-supervisor.mjs");
 const ENTRYPOINT_SCRIPT = join(process.cwd(), "scripts", "podman-peer-entrypoint.sh");
@@ -657,7 +660,7 @@ describe("coms-peer-supervisor model flags (#1770)", { concurrency: false }, () 
       for (const fn of handlers.get("session_start") ?? []) {
         await fn({ reason: "startup" }, ctx);
       }
-      const rows = new ComsRegistry(comsDir).readRows().filter((r) => r.project === "demo");
+      const rows = await new ComsRegistry(comsDir).fetchLiveRows({ project: "demo", wsHubUrl: getHub().wsPeerUrl });
       assert.equal(rows.length, 1);
       assert.equal(rows[0]!.name, "env-peer");
       assert.equal(rows[0]!.purpose, "--model");
@@ -699,7 +702,7 @@ describe("coms-peer-supervisor model flags (#1770)", { concurrency: false }, () 
       for (const fn of handlers.get("session_start") ?? []) {
         await fn({ reason: "startup" }, ctx);
       }
-      const rows = new ComsRegistry(comsDir).readRows().filter((r) => r.project === "demo");
+      const rows = await new ComsRegistry(comsDir).fetchLiveRows({ project: "demo", wsHubUrl: getHub().wsPeerUrl });
       assert.equal(rows.length, 1);
       assert.equal(rows[0]!.name, "manual-peer");
       assert.equal(rows[0]!.purpose, "");
@@ -1274,46 +1277,44 @@ describe("PiDash /api/peers & /coms detail model exposure (#1770)", () => {
     const comsDir = join(root, "coms");
     const reg = new ComsRegistry(comsDir);
     const now = 1_750_000_000_000;
-    const mkSock = (name: string) => {
-      const p = join(comsDir, "sockets", `${name}.sock`);
-      mkdirSync(join(comsDir, "sockets"), { recursive: true });
-      writeFileSync(p, "");
-      return p;
-    };
-
-    reg.writeEntryAtomic({
-      coms_session_id: "s-1",
-      name: "carbon-peer",
-      purpose: "benchmark",
-      provider: "google",
-      model: "gemini-4-carbon",
-      color: "#fff",
-      pid: process.pid,
-      endpoint: mkSock("s-1"),
-      cwd: root,
-      started_at: new Date(now).toISOString(),
-      heartbeat_at: new Date(now).toISOString(),
-      explicit: false,
-      version: 1,
-      pi_session_id: "pi-sess-1",
-      instance_id: "inst-live-1",
-    }, "demo");
-
-    reg.writeEntryAtomic({
-      coms_session_id: "s-2",
-      name: "switched-peer",
-      purpose: "switched",
-      model: "claude-sonnet-4",
-      color: "#fff",
-      pid: process.pid,
-      endpoint: mkSock("s-2"),
-      cwd: root,
-      started_at: new Date(now).toISOString(),
-      heartbeat_at: new Date(now).toISOString(),
-      explicit: false,
-      version: 1,
-      instance_id: "inst-live-2",
-    }, "demo");
+    const liveRows = [
+      {
+        project: "demo",
+        comsSessionId: "s-1",
+        name: "carbon-peer",
+        purpose: "benchmark",
+        provider: "google",
+        model: "gemini-4-carbon",
+        pid: process.pid,
+        endpoint: "ws-hub://s-1",
+        cwd: root,
+        startedAt: new Date(now).toISOString(),
+        heartbeatAt: new Date(now).toISOString(),
+        busy: false,
+        queueDepth: null,
+        contextUsedPct: null,
+        explicit: false,
+        piSessionId: "pi-sess-1",
+        instanceId: "inst-live-1",
+      },
+      {
+        project: "demo",
+        comsSessionId: "s-2",
+        name: "switched-peer",
+        purpose: "switched",
+        model: "claude-sonnet-4",
+        pid: process.pid,
+        endpoint: "ws-hub://s-2",
+        cwd: root,
+        startedAt: new Date(now).toISOString(),
+        heartbeatAt: new Date(now).toISOString(),
+        busy: false,
+        queueDepth: null,
+        contextUsedPct: null,
+        explicit: false,
+        instanceId: "inst-live-2",
+      },
+    ];
 
     mkdirSync(reg.peersDir(), { recursive: true });
     writeFileSync(join(reg.peersDir(), "carbon-peer@demo.json"), JSON.stringify({
@@ -1340,6 +1341,7 @@ describe("PiDash /api/peers & /coms detail model exposure (#1770)", () => {
       {
         getPort: () => 19190,
         getPiClients: () => new Map(),
+        getLivePeers: () => liveRows,
         getBrowserCount: () => 0,
         getAsyncAgents: () => [],
         comsDir,
@@ -1362,7 +1364,7 @@ describe("PiDash /api/peers & /coms detail model exposure (#1770)", () => {
     assert.equal(switched.requestedProvider, "google");
     assert.equal(switched.requestedModel, "gemini-4-carbon");
 
-    const enriched = attachSupervisionMeta(reg.readLiveRows(now), reg.readSupervisionRecords());
+    const enriched = attachSupervisionMeta(liveRows, reg.readSupervisionRecords());
     const payload = buildPidashComsPeersPayload({
       rows: enriched,
       cards: [],
@@ -1383,49 +1385,45 @@ describe("PiDash /api/peers & /coms detail model exposure (#1770)", () => {
     const comsDir = join(root, "coms");
     const reg = new ComsRegistry(comsDir);
     const now = 1_750_000_000_000;
-    const mkSock = (name: string) => {
-      const p = join(comsDir, "sockets", `${name}.sock`);
-      mkdirSync(join(comsDir, "sockets"), { recursive: true });
-      writeFileSync(p, "");
-      return p;
-    };
-
-    // Resumed session with different instanceId
-    reg.writeEntryAtomic({
-      coms_session_id: "s-3",
-      name: "resumed-peer",
-      purpose: "resumed",
-      provider: "anthropic",
-      model: "claude-sonnet-4",
-      color: "#fff",
-      pid: process.pid,
-      endpoint: mkSock("s-3"),
-      cwd: root,
-      started_at: new Date(now).toISOString(),
-      heartbeat_at: new Date(now).toISOString(),
-      explicit: false,
-      version: 1,
-      pi_session_id: "shared-resumed-sess",
-      instance_id: "inst-new-3",
-    }, "demo");
-
-    // Legacy Podman container reuse with dead predecessor supervisor (no instanceId)
-    reg.writeEntryAtomic({
-      coms_session_id: "s-4",
-      name: "legacy-pod",
-      purpose: "restarted",
-      provider: "google",
-      model: "gemini-4-neon",
-      color: "#fff",
-      pid: 0,
-      container: "pi-peer-demo-legacy-pod-12345678",
-      endpoint: mkSock("s-4"),
-      cwd: root,
-      started_at: new Date(now).toISOString(),
-      heartbeat_at: new Date(now).toISOString(),
-      explicit: false,
-      version: 1,
-    }, "demo");
+    const liveRows = [
+      {
+        project: "demo",
+        comsSessionId: "s-3",
+        name: "resumed-peer",
+        purpose: "resumed",
+        provider: "anthropic",
+        model: "claude-sonnet-4",
+        pid: process.pid,
+        endpoint: "ws-hub://s-3",
+        cwd: root,
+        startedAt: new Date(now).toISOString(),
+        heartbeatAt: new Date(now).toISOString(),
+        busy: false,
+        queueDepth: null,
+        contextUsedPct: null,
+        explicit: false,
+        piSessionId: "shared-resumed-sess",
+        instanceId: "inst-new-3",
+      },
+      {
+        project: "demo",
+        comsSessionId: "s-4",
+        name: "legacy-pod",
+        purpose: "restarted",
+        provider: "google",
+        model: "gemini-4-neon",
+        pid: null,
+        container: "pi-peer-demo-legacy-pod-12345678",
+        endpoint: "ws-hub://s-4",
+        cwd: root,
+        startedAt: new Date(now).toISOString(),
+        heartbeatAt: new Date(now).toISOString(),
+        busy: false,
+        queueDepth: null,
+        contextUsedPct: null,
+        explicit: false,
+      },
+    ];
 
     mkdirSync(reg.peersDir(), { recursive: true });
     writeFileSync(join(reg.peersDir(), "resumed-peer@demo.json"), JSON.stringify({
@@ -1455,6 +1453,7 @@ describe("PiDash /api/peers & /coms detail model exposure (#1770)", () => {
       {
         getPort: () => 19190,
         getPiClients: () => new Map(),
+        getLivePeers: () => liveRows,
         getBrowserCount: () => 0,
         getAsyncAgents: () => [],
         comsDir,
@@ -1470,7 +1469,7 @@ describe("PiDash /api/peers & /coms detail model exposure (#1770)", () => {
 
     // attachSupervisionMeta must evaluate supervisionRecordMatchesRow BEFORE copying hostPid
     // so a dead legacy Podman record never leaks its requested model to a replacement container.
-    const enriched = attachSupervisionMeta(reg.readLiveRows(now), reg.readSupervisionRecords());
+    const enriched = attachSupervisionMeta(liveRows, reg.readSupervisionRecords());
     const legacyRow = enriched.find((r) => r.name === "legacy-pod")!;
     assert.equal(legacyRow.requestedProvider, undefined);
     assert.equal(legacyRow.requestedModel, undefined);

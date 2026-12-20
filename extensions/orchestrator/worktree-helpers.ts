@@ -4,20 +4,20 @@
  */
 
 import { execFile, spawn } from "node:child_process";
-import { existsSync, lstatSync, readdirSync, readFileSync } from "node:fs";
-import * as os from "node:os";
+import { lstatSync, readdirSync } from "node:fs";
+import * as http from "node:http";
+import * as https from "node:https";
 import * as path from "node:path";
 import { hyperlink } from "@earendil-works/pi-tui";
-import { isFreshHeartbeat, isPeerBusy } from "../coms/coms-peers.js";
 import { sanitizePeerText } from "../coms/peer-text.js";
 import { createLogger } from "../shared/logger.js";
+import { resolveWsHubConnection } from "../shared/ws-hub-client.js";
 import {
   countLinkedWorktrees,
   matchPathToWorktrees,
   type OpenPr,
   type WorktreeEntry,
 } from "./git-helpers.js";
-import { getSetting } from "./project-settings.js";
 
 const log = createLogger("worktree-helpers");
 
@@ -182,11 +182,14 @@ export type RemoveGuardResult =
   | { allowed: false; reason: string; needsForce?: boolean };
 
 export interface ReadLivePeersOptions {
-  comsDir?: string;
-  now?: number;
-  isPidAlive?: (pid: number) => boolean;
-  endpointExists?: (endpoint: string) => boolean;
-  /** When true (destructive removal guard), verify registry readability and keep stale-heartbeat entries whose PID/endpoint still look alive. */
+  wsHubUrl?: string;
+  wsHubToken?: string;
+  env?: NodeJS.ProcessEnv;
+  lockfilePath?: string;
+  homeDir?: string;
+  allowAmbientInNodeTest?: boolean;
+  timeoutMs?: number;
+  /** Retained for destructive removal guards; fails closed on malformed `/api/peers` payloads. */
   strict?: boolean;
 }
 
@@ -196,140 +199,157 @@ export interface PeerInspectionResult {
   error?: string;
 }
 
-/** Check whether a PID exists; treats EPERM (alive, owned by another user) as alive. */
-export function defaultIsPidAlive(
-  pid: number,
-  killFn: (p: number, sig: number) => boolean | void = process.kill,
-): boolean {
-  try {
-    killFn(pid, 0);
-    return true;
-  } catch (e: any) {
-    return e?.code === "EPERM";
-  }
+const DEFAULT_PEERS_QUERY_TIMEOUT_MS = 1_500;
+const MAX_PEERS_BODY_BYTES = 2 * 1024 * 1024;
+
+function fetchWsHubPeersRaw(
+  httpBaseUrl: string,
+  token: string | undefined,
+  timeoutMs: number,
+): Promise<{ ok: true; body: string } | { ok: false; reason: string }> {
+  return new Promise((resolve) => {
+    let parsed: URL;
+    try {
+      parsed = new URL("/api/peers", httpBaseUrl);
+    } catch {
+      resolve({ ok: false, reason: "invalid_url" });
+      return;
+    }
+
+    let settled = false;
+    const finish = (res: { ok: true; body: string } | { ok: false; reason: string }) => {
+      if (settled) return;
+      settled = true;
+      resolve(res);
+    };
+
+    const transport = parsed.protocol === "https:" ? https : http;
+    const headers: Record<string, string> = { accept: "application/json" };
+    if (token) headers.authorization = `Bearer ${token}`;
+
+    const req = transport.request(
+      {
+        hostname: parsed.hostname.replace(/^\[|\]$/g, ""),
+        port: parsed.port ? Number(parsed.port) : parsed.protocol === "https:" ? 443 : 80,
+        path: `${parsed.pathname}${parsed.search}`,
+        method: "GET",
+        headers,
+        timeout: timeoutMs,
+        agent: false,
+      },
+      (res) => {
+        if (res.statusCode !== 200) {
+          res.resume();
+          finish({ ok: false, reason: `http_${res.statusCode ?? 0}` });
+          return;
+        }
+        const chunks: Buffer[] = [];
+        let totalBytes = 0;
+        res.on("data", (chunk: Buffer | string) => {
+          const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk, "utf8");
+          totalBytes += buf.length;
+          if (totalBytes > MAX_PEERS_BODY_BYTES) {
+            req.destroy();
+            finish({ ok: false, reason: "response_too_large" });
+            return;
+          }
+          chunks.push(buf);
+        });
+        res.on("end", () => {
+          finish({ ok: true, body: Buffer.concat(chunks, totalBytes).toString("utf8") });
+        });
+      },
+    );
+    req.on("socket", (sock) => sock.unref?.());
+    req.on("error", (err) => finish({ ok: false, reason: err.message }));
+    req.on("timeout", () => {
+      req.destroy();
+      finish({ ok: false, reason: "timeout" });
+    });
+    req.end();
+  });
 }
 
 /**
- * Inspect the local COMS registry (`~/.pi/coms/projects/<project>/agents/<name>.json`).
- * Distinguishes a genuinely absent registry (ENOENT -> verified: true) from unreadable/corrupt
- * registry state (verified: false) so destructive removal guards fail closed.
+ * Query live peers from `pi-ws-server` (`GET /api/peers` via `resolveWsHubConnection()`).
+ * Zero legacy disk scanning; returns empty cleanly when unreachable.
  */
-export function inspectLiveComsPeers(
-  cwd: string,
+export async function inspectLiveComsPeers(
+  _cwd: string,
   opts: ReadLivePeersOptions = {},
-): PeerInspectionResult {
-  const envComsDir = (process.env.PI_COMS_DIR || "").trim();
-  const configuredComsDir = getSetting(cwd, "coms_dir");
-  const trimmedConfigured = typeof configuredComsDir === "string" ? configuredComsDir.trim() : "";
-  const baseDir =
-    opts.comsDir ||
-    (process.env.PI_COMS_CONTAINER_NAME && envComsDir) ||
-    trimmedConfigured ||
-    envComsDir ||
-    path.join(os.homedir(), ".pi", "coms");
-  const projectsRoot = path.join(baseDir, "projects");
-  const now = opts.now ?? Date.now();
-  const isPidAlive = opts.isPidAlive ?? defaultIsPidAlive;
-  const endpointExists = opts.endpointExists ?? existsSync;
-  const strict = opts.strict === true;
-
-  let projects: string[];
-  try {
-    projects = readdirSync(projectsRoot);
-  } catch (e: any) {
-    if (e?.code === "ENOENT") {
-      return { peers: [], verified: true };
-    }
-    const reason = `unreadable COMS registry (${e?.code || e?.message || "error"})`;
-    log.debug("coms_registry_unreadable", { projectsRoot, error: e?.message || String(e), code: e?.code });
-    return { peers: [], verified: false, error: reason };
+): Promise<PeerInspectionResult> {
+  const conn = resolveWsHubConnection({
+    wsHubUrl: opts.wsHubUrl,
+    wsHubToken: opts.wsHubToken,
+    env: opts.env,
+    lockfilePath: opts.lockfilePath,
+    homeDir: opts.homeDir,
+    allowAmbientInNodeTest: opts.allowAmbientInNodeTest,
+  });
+  if (!conn) {
+    return { peers: [], verified: true };
   }
 
-  let verified = true;
-  let error: string | undefined;
-  const markUnverified = (reason: string) => {
-    verified = false;
-    if (!error) error = reason;
-  };
+  const timeoutMs =
+    typeof opts.timeoutMs === "number" && opts.timeoutMs > 0
+      ? opts.timeoutMs
+      : DEFAULT_PEERS_QUERY_TIMEOUT_MS;
+  const fetched = await fetchWsHubPeersRaw(conn.httpBaseUrl, conn.token, timeoutMs);
+  if (!fetched.ok) {
+    log.debug("ws_hub_peers_unreachable", { httpBaseUrl: conn.httpBaseUrl, reason: fetched.reason });
+    return { peers: [], verified: true };
+  }
+
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(fetched.body);
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    log.debug("ws_hub_peers_invalid_json", { httpBaseUrl: conn.httpBaseUrl, error: msg });
+    return opts.strict
+      ? { peers: [], verified: false, error: "malformed /api/peers response" }
+      : { peers: [], verified: true };
+  }
+
+  const rawPeers = (parsed as { peers?: unknown } | null)?.peers;
+  if (!Array.isArray(rawPeers)) {
+    log.debug("ws_hub_peers_missing_array", { httpBaseUrl: conn.httpBaseUrl });
+    return opts.strict
+      ? { peers: [], verified: false, error: "malformed /api/peers response" }
+      : { peers: [], verified: true };
+  }
 
   const peers: WorktreePeerInfo[] = [];
-  for (const project of projects) {
-    const agentsDir = path.join(projectsRoot, project, "agents");
-    let files: string[];
-    try {
-      files = readdirSync(agentsDir);
-    } catch (e: any) {
-      if (e?.code === "ENOENT" || e?.code === "ENOTDIR") continue;
-      log.debug("coms_agents_dir_unreadable", { agentsDir, error: e?.message || String(e), code: e?.code });
-      markUnverified(`unreadable COMS agents directory (${e?.code || "error"})`);
-      continue;
-    }
-    for (const file of files) {
-      if (!file.endsWith(".json")) continue;
-      const filePath = path.join(agentsDir, file);
-      let entry: any;
-      try {
-        entry = JSON.parse(readFileSync(filePath, "utf-8"));
-      } catch (e: any) {
-        if (e?.code === "ENOENT") continue;
-        log.debug("coms_peer_entry_unreadable", { file: filePath, error: e?.message || String(e) });
-        markUnverified(`unreadable COMS peer entry ${file}`);
-        continue;
-      }
-      if (!entry || typeof entry !== "object" || typeof entry.name !== "string") {
-        log.debug("coms_peer_entry_malformed", { file: filePath });
-        markUnverified(`malformed COMS peer entry ${file}`);
-        continue;
-      }
+  for (const item of rawPeers) {
+    if (!item || typeof item !== "object") continue;
+    const entry = item as Record<string, unknown>;
+    const rawName =
+      (typeof entry.cname === "string" && entry.cname.trim()) ||
+      (typeof entry.name === "string" && entry.name.trim()) ||
+      (typeof entry.sessionId === "string" && entry.sessionId.trim()) ||
+      "";
+    if (!rawName) continue;
 
-      const heartbeatAt = typeof entry.heartbeat_at === "string" ? entry.heartbeat_at : null;
-      const startedAt = typeof entry.started_at === "string" ? entry.started_at : null;
-      const fresh =
-        isFreshHeartbeat(heartbeatAt, now) ||
-        (!heartbeatAt && isFreshHeartbeat(startedAt, now));
-      const endpoint = typeof entry.endpoint === "string" ? entry.endpoint : "";
-      const pid = Number.isInteger(entry.pid) ? (entry.pid as number) : null;
-
-      if (!fresh) {
-        if (!strict) continue;
-        // In strict removal-guard mode, a stale heartbeat may mean heartbeat writes failed
-        // while the peer is still running — confirm PID and endpoint before treating it as dead.
-        if (pid !== null) {
-          if (!isPidAlive(pid)) continue;
-          if (process.platform !== "win32" && endpoint && !endpointExists(endpoint)) continue;
-        } else if (process.platform !== "win32" && endpoint) {
-          if (!endpointExists(endpoint)) continue;
-        } else {
-          markUnverified(`unverifiable stale COMS peer entry ${file}`);
-          continue;
-        }
-      } else {
-        if (process.platform !== "win32" && endpoint && !endpointExists(endpoint)) continue;
-        if (pid !== null && !isPidAlive(pid)) continue;
-      }
-
-      peers.push({
-        name: sanitizePeerText(entry.name, 40),
-        project: sanitizePeerText(project, 60),
-        cwd: typeof entry.cwd === "string" ? entry.cwd : "",
-        busy: isPeerBusy(entry),
-        pid,
-        purpose: sanitizePeerText(typeof entry.purpose === "string" ? entry.purpose : "", 120),
-      });
-    }
+    peers.push({
+      name: sanitizePeerText(rawName, 40),
+      project: sanitizePeerText(typeof entry.project === "string" ? entry.project : "", 60),
+      cwd: typeof entry.cwd === "string" ? entry.cwd : "",
+      busy: entry.status === "working" || entry.busy === true,
+      pid: typeof entry.pid === "number" && Number.isInteger(entry.pid) ? entry.pid : null,
+      purpose: sanitizePeerText(typeof entry.purpose === "string" ? entry.purpose : "", 120),
+    });
   }
-  return { peers, verified, ...(error ? { error } : {}) };
+  return { peers, verified: true };
 }
 
 /**
- * Scan the local COMS registry (`~/.pi/coms/projects/<project>/agents/<name>.json`) and return
- * live peers (best-effort display discovery).
+ * Query live peers from `pi-ws-server` (`GET /api/peers`), returning an empty array when unreachable.
  */
-export function readLiveComsPeers(
+export async function readLiveComsPeers(
   cwd: string,
   opts: ReadLivePeersOptions = {},
-): WorktreePeerInfo[] {
-  return inspectLiveComsPeers(cwd, opts).peers;
+): Promise<WorktreePeerInfo[]> {
+  return (await inspectLiveComsPeers(cwd, opts)).peers;
 }
 
 /** Match live COMS peers (and optional open PRs by branch) to worktrees. */

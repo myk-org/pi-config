@@ -3,14 +3,16 @@
  */
 import assert from "node:assert/strict";
 import { afterEach, describe, it } from "node:test";
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import net from "node:net";
+import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
 import { createComsPeerRuntime, type ComsPeerRuntime } from "../../../extensions/coms/coms-p2p.js";
 import { withIsolatedComsEnv } from "../helpers/isolated-env.js";
 import { withSubagentChildEnv } from "../helpers/subagent-env.js";
 import { makeTempDir } from "../helpers/temp-dirs.js";
+import { useTestComsHub } from "../helpers/coms-ws-hub.js";
+
+const { getHub } = useTestComsHub();
 
 interface TestPeer {
   tools: Map<string, any>;
@@ -19,16 +21,15 @@ interface TestPeer {
   runtime: ComsPeerRuntime;
   shutdown: () => Promise<void>;
   endpoint: string;
+  sessionId: string;
 }
 
 const startedPeers: TestPeer[] = [];
-const activeServers: net.Server[] = [];
-const activeSockets: net.Socket[] = [];
+const senderClosers: Array<() => void> = [];
 const comsEnvRestorers: Array<() => void> = [];
 
 afterEach(async () => {
-  for (const sock of activeSockets.splice(0)) { try { sock.destroy(); } catch { /* ignore */ } }
-  for (const srv of activeServers.splice(0)) { try { srv.close(); } catch { /* ignore */ } }
+  for (const close of senderClosers.splice(0)) { try { close(); } catch { /* ignore */ } }
   for (const peer of startedPeers.splice(0)) { try { await peer.shutdown(); } catch { /* ignore */ } }
   for (const restore of comsEnvRestorers.splice(0).reverse()) restore();
 });
@@ -64,41 +65,48 @@ async function bootPeer(opts: { name: string; sessionId: string; project: string
     runtime = createComsPeerRuntime(fakePi, { deferred: false, comsDir: opts.comsDir, sessionId: opts.sessionId, registerSignalHandlers: false });
   });
   const ctx = { cwd: opts.cwd, model: { id: "test-model" }, hasUI: false, ui: { notify() {}, setWidget() {}, setStatus() {} }, sessionManager: { getSessionId: () => opts.sessionId, getBranch: () => [] } };
-  const peer: TestPeer = { tools, handlers, messages, get runtime() { return runtime; }, shutdown: async () => { await handlers.get("session_shutdown")?.(); }, endpoint: "" };
+  const peer: TestPeer = { tools, handlers, messages, get runtime() { return runtime; }, shutdown: async () => { await handlers.get("session_shutdown")?.(); }, endpoint: "", sessionId: opts.sessionId };
   startedPeers.push(peer);
   await handlers.get("session_start")!({}, ctx);
-  peer.endpoint = JSON.parse(readFileSync(runtime.getSelf()!.registryFile, "utf-8")).endpoint;
+  peer.endpoint = runtime.getSelf()!.endpoint;
   return peer;
 }
 
-async function createSenderServer(endpoint: string, senderSession: string, senderName: string, cwd: string) {
+async function createSenderServer(_unused: string, senderSession: string, senderName: string, cwd: string) {
   const received: any[] = [];
-  const srv = net.createServer((sock) => {
-    activeSockets.push(sock);
-    let buf = "";
-    sock.on("data", (c) => {
-      buf += c.toString("utf-8");
-      for (;;) {
-        const nl = buf.indexOf("\n");
-        if (nl === -1) break;
-        const env = JSON.parse(buf.slice(0, nl));
-        buf = buf.slice(nl + 1);
-        received.push(env);
-        try { sock.write(JSON.stringify({ type: "ack", msg_id: env.msg_id ?? "" }) + "\n"); } catch { /* ignore */ }
-      }
-    });
+  const registered = await getHub().registerPeer({
+    sessionId: senderSession,
+    name: senderName,
+    project: "test-proj",
+    cwd,
+    rpcHandlers: {
+      reply: async (params) => {
+        received.push({ type: "response", ...(params as Record<string, unknown>) });
+        return { ok: true };
+      },
+    },
   });
-  activeServers.push(srv);
-  await new Promise<void>((res, rej) => { srv.once("error", rej); srv.listen(endpoint, () => res()); });
-  const sendPrompt = (receiverEndpoint: string, msgId: string, prompt: string) =>
-    new Promise<any>((res, rej) => {
-      const sock = net.createConnection({ path: receiverEndpoint });
-      activeSockets.push(sock);
-      let buf = "";
-      sock.on("connect", () => sock.write(JSON.stringify({ type: "prompt", msg_id: msgId, sender_session: senderSession, sender_name: senderName, sender_endpoint: endpoint, sender_cwd: cwd, prompt, hops: 0, timestamp: new Date().toISOString() }) + "\n"));
-      sock.on("data", (c) => { buf += c.toString("utf-8"); const nl = buf.indexOf("\n"); if (nl !== -1) { sock.destroy(); res(JSON.parse(buf.slice(0, nl))); } });
-      sock.on("error", rej);
-    });
+  senderClosers.push(registered.close);
+  const sendPrompt = (receiverEndpoint: string, msgId: string, prompt: string) => {
+    const targetSessionId = receiverEndpoint.replace(/^ws-hub:\/\//, "");
+    return registered.client.rpc(
+      "coms",
+      "send",
+      {
+        type: "prompt",
+        msg_id: msgId,
+        sender_session: senderSession,
+        sender_name: senderName,
+        sender_endpoint: registered.endpoint,
+        sender_cwd: cwd,
+        prompt,
+        hops: 0,
+        timestamp: new Date().toISOString(),
+        targetSessionId,
+      },
+      { targetSessionId, msgId },
+    );
+  };
   return { received, sendPrompt };
 }
 

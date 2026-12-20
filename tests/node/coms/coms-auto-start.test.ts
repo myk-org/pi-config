@@ -3,8 +3,7 @@
  */
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { existsSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
-import * as net from "node:net";
+import { mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { afterEach, describe, it } from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -24,8 +23,10 @@ import { isComsActive, resetSessionBridge } from "../../../extensions/shared/ses
 import { useSupportedPiVersion } from "../helpers/pi-version-env.js";
 import { isolatedChildEnv, withIsolatedComsEnv } from "../helpers/isolated-env.js";
 import { makeTempDir } from "../helpers/temp-dirs.js";
+import { useTestComsHub } from "../helpers/coms-ws-hub.js";
 
 useSupportedPiVersion();
+const { getHub } = useTestComsHub();
 
 const execFileAsync = promisify(execFile);
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..", "..", "..");
@@ -122,72 +123,46 @@ function registerIsolatedComs(pi: any, comsDir: string, sessionId?: string, extr
 	return reg;
 }
 
-async function startDummyListeningSocket(socketPath: string): Promise<net.Server> {
-	return new Promise((res, rej) => {
-		const srv = net.createServer((s) => s.end());
-		srv.once("error", rej);
-		srv.listen(socketPath, () => {
-			srv.removeListener("error", rej);
-			cleanupFns.push(() => new Promise<void>((r) => { try { srv.close(() => r()); } catch { r(); } }));
-			res(srv);
-		});
-	});
-}
-
-describe("coms_auto_start naming, capacity, and stale pruning (#1503)", { concurrency: false }, () => {
-	it("sanitizes basenames, describes auto origin, resolves name collisions/exhaustion, and prunes stale entries", async () => {
+describe("coms_auto_start naming and capacity (#1503)", { concurrency: false }, () => {
+	it("sanitizes basenames, describes auto origin, and resolves name collisions/exhaustion", async () => {
 		assert.equal(deriveAutoStartBaseName("/home/user/git/pi-config"), "pi-config");
 		assert.equal(deriveAutoStartBaseName("/tmp/my repo (v2)"), "my-repo-v2");
 		assert.equal(deriveAutoStartBaseName("/tmp/.hidden-repo"), "hidden-repo");
 		assert.equal(deriveAutoStartBaseName("/tmp/..."), "session");
 		assert.deepEqual(
-			describePeerOrigin({ project: "p", name: "n", pid: 1, cwd: "/tmp", purpose: "", model: "m", endpoint: "/tmp/s", busy: false, queueDepth: 0, contextUsedPct: null, startedAt: null, heartbeatAt: null, origin: "auto", createdBy: null, piSessionId: null, workload: null }),
+			describePeerOrigin({ project: "p", name: "n", pid: 1, cwd: "/tmp", purpose: "", model: "m", endpoint: "ws-hub://n", busy: false, queueDepth: 0, contextUsedPct: null, startedAt: null, heartbeatAt: null, origin: "auto", createdBy: null, piSessionId: null, workload: null }),
 			{ by: "auto", via: "coms_auto_start" },
 		);
 
 		const { workspace, comsDir } = makeNamedWorkspace("crowded-repo");
 		const project = expectedCwdProject(workspace);
 		const registry = new ComsRegistry(comsDir);
-		registry.ensureProjectDirs(project);
-		const liveSock = join(comsDir, "sockets", "live.sock");
-		await startDummyListeningSocket(liveSock);
-
-		for (let i = 1; i <= 51; i++) {
-			registry.writeEntryAtomic(
-				{ coms_session_id: `live-${i}`, name: i === 1 ? "crowded-repo" : `crowded-repo-${i}`, purpose: "", model: "t", color: "#72F1B8", pid: process.pid, endpoint: liveSock, cwd: workspace, started_at: new Date().toISOString(), explicit: false, version: 1 },
-				project,
-			);
-		}
-		assert.equal(await resolveAutoStartName(registry, project, "crowded-repo"), "crowded-repo-52");
-		assert.equal(await resolveAutoStartName(registry, project, "crowded-repo", undefined, undefined, 3), null);
-
-		// pruneStaleStartup keeps entry with live main socket (no .ping) and unlinks entry with dead socket
-		const deadSock = join(comsDir, "sockets", "dead.sock");
-		writeFileSync(deadSock, "");
-		const liveFile = join(registry.projectsDir(), project, "agents", "live-1.json");
-		const deadFile = registry.writeEntryAtomic(
-			{ coms_session_id: "dead-1", name: "dead-peer", purpose: "", model: "t", color: "#72F1B8", pid: process.pid, endpoint: deadSock, cwd: workspace, started_at: new Date().toISOString(), explicit: false, version: 1 },
-			project,
-		);
-		await registry.pruneStaleStartup();
-		assert.equal(existsSync(liveFile), true);
-		assert.equal(existsSync(deadFile), false);
+		const syntheticEntries = Array.from({ length: 51 }, (_, idx) => {
+			const i = idx + 1;
+			return {
+				coms_session_id: `live-${i}`,
+				name: i === 1 ? "crowded-repo" : `crowded-repo-${i}`,
+				purpose: "",
+				model: "t",
+				color: "#72F1B8",
+				pid: process.pid,
+				endpoint: `ws-hub://live-${i}`,
+				cwd: workspace,
+				started_at: new Date().toISOString(),
+				explicit: false,
+				version: 1,
+			};
+		});
+		assert.equal(await resolveAutoStartName(registry, project, "crowded-repo", undefined, undefined, undefined, syntheticEntries), "crowded-repo-52");
+		assert.equal(await resolveAutoStartName(registry, project, "crowded-repo", undefined, undefined, 3, syntheticEntries), null);
 	});
 });
 
 describe("coms_auto_start interactive lifecycle (#1503)", { concurrency: false }, () => {
-	it("auto-starts with cwd-derived project, handles --cname, simultaneous collisions, stale reclaim, and double-dot reload queue", async () => {
+	it("auto-starts with cwd-derived project, handles --cname, simultaneous collisions, and double-dot reload queue", async () => {
 		resetAmbientComsEnv();
 		const { workspace, comsDir } = makeNamedWorkspace("foo..bar");
 		const project = expectedCwdProject(workspace);
-
-		// Seed a stale entry with dead PID to verify reclamation
-		const regObj = new ComsRegistry(comsDir);
-		regObj.ensureProjectDirs(project);
-		regObj.writeEntryAtomic(
-			{ coms_session_id: "dead-s", name: "foo..bar", purpose: "", model: "t", color: "#72F1B8", pid: 999999, endpoint: join(comsDir, "sockets", "dead-s.sock"), cwd: workspace, started_at: new Date().toISOString(), explicit: false, version: 1 },
-			project,
-		);
 
 		const w1 = createFakePi();
 		const w2 = createFakePi();
@@ -315,8 +290,9 @@ describe("coms_auto_start interactive lifecycle (#1503)", { concurrency: false }
 		const { workspace, comsDir } = makeNamedWorkspace("locked-repo");
 		const proj = expectedCwdProject(workspace);
 		const regObj = new ComsRegistry(comsDir);
-		regObj.ensureProjectDirs(proj);
-		const release = acquireTokenFileLock(join(regObj.projectsDir(), proj, ".autostart.lock"), { attempts: 1, uniqueClaim: true });
+		mkdirSync(regObj.peersDir(), { recursive: true });
+		const safeProj = proj.replace(/[^A-Za-z0-9._-]/g, "_");
+		const release = acquireTokenFileLock(join(regObj.peersDir(), `.autostart-${safeProj}.lock`), { attempts: 1, uniqueClaim: true });
 		assert.ok(release);
 		cleanupFns.push(() => release());
 		const fl = createFakePi();
@@ -384,13 +360,13 @@ describe("coms_auto_start interactive lifecycle (#1503)", { concurrency: false }
 					ui: { notify() {}, setStatus() {}, setWidget() {}, setTheme: () => ({ success: true }), setTitle() {} },
 					sessionManager: { getSessionId: () => "probe-sess", getEntries: () => [], getBranch: () => [] } };
 				await handlers.get("session_start")({ reason: "startup" }, ctx);
-				const rows = new ComsRegistry(${JSON.stringify(ws.comsDir)}).readRows();
+				const rows = await new ComsRegistry(${JSON.stringify(ws.comsDir)}).fetchLiveRows({ project: ${JSON.stringify(expectedCwdProject(ws.workspace))} });
 				await handlers.get("session_shutdown")({ reason: "quit" }, ctx);
 				process.stdout.write(JSON.stringify({ count: rows.length, names: rows.map((r) => r.name) }));
 			`;
 			const { stdout } = await execFileAsync(tsxBin, ["--input-type=module", "-e", script], {
 				cwd: ws.workspace,
-				env: isolatedChildEnv(makeTempDir("ca-probe-"), { PI_COMS_DIR: ws.comsDir, PI_SUBAGENT_CHILD: undefined, PI_COMS_SUPERVISED_PEER: undefined, PI_COMS_AUTO_START: envVal, __PI_CONFIG_SESSION_ID: undefined }),
+				env: isolatedChildEnv(makeTempDir("ca-probe-"), { PI_COMS_DIR: ws.comsDir, PI_WS_URL: getHub().wsPeerUrl, PI_SUBAGENT_CHILD: undefined, PI_COMS_SUPERVISED_PEER: undefined, PI_COMS_AUTO_START: envVal, __PI_CONFIG_SESSION_ID: undefined }),
 				timeout: 20_000,
 			});
 			const parsed = JSON.parse(stdout.trim());

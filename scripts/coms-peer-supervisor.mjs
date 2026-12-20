@@ -23,33 +23,34 @@ import os from "node:os";
 import path from "node:path";
 import { createLoggerCore } from "../extensions/shared/logger-core.mjs";
 import { extractAgentDirFromArgv, normalizeAgentDir } from "../extensions/shared/pi-agent-dir-parser.mjs";
-import { requestPeerShutdown } from "../extensions/coms/coms-shutdown-client.mjs";
 import {
+  DEFAULT_PI_WS_HOST,
   buildPeerContainerName,
   buildPodmanRunArgs,
   isPidAlive,
   isSelinuxEnforcing,
   isValidPeerContainerName,
   isValidPeerModelToken,
+  mintHostPiWsPeerToken,
   parseSupervisorPodmanFlags,
   prepareSandboxAgentDir,
   prepareSandboxWorkspace,
   prepareWorkspaceProjectDataMountpoint,
   prepareWorkspaceProjectMemoryMountpoint,
+  requestHostPiWsPeerShutdown,
   resolveHostGlobalDataDir,
   resolveHostGlobalGitignore,
   resolveHostGlobalMemoryDir,
+  resolveHostPiWsTarget,
   resolveHostPidashTarget,
-  resolveHostPidiffPort,
   resolveHostProjectDataDir,
   resolveHostProjectMemoryDir,
   resolveHostQodoDir,
   resolveHostQodoLauncher,
   resolvePackageRoot,
   resolveSandboxBaseDir,
+  revokeHostPiWsPeerToken,
   stageHostGlobalGitignoreForPodman,
-  startHostPidashBridge,
-  startHostPidiffBridge,
   writeGitconfigSeed,
 } from "./podman-peer-image.mjs";
 
@@ -157,8 +158,7 @@ const STOP_TIMEOUT_MS = (() => {
   return Number.isFinite(raw) && raw > 0 ? raw : STOP_TIMEOUT_DEFAULT_MS;
 })();
 
-const socketsDir = path.join(comsBase, "sockets");
-/** Per-launch instance identity written to the child's registry entry (`instance_id`) so an old supervisor never stops or erases a replacement peer.
+/** Per-launch instance identity sent to `pi-ws-server` (`instance_id`) so an old supervisor never stops or erases a replacement peer.
  *  Honors `PI_COMS_SPAWN_INSTANCE_ID` when provided by `coms_peer_spawn` so the spawning session can match its exact child on join (#1680). */
 const requestedSpawnInstanceId = (process.env.PI_COMS_SPAWN_INSTANCE_ID || "").trim();
 const instanceId = /^[A-Za-z0-9._-]{8,128}$/.test(requestedSpawnInstanceId)
@@ -170,55 +170,6 @@ const shutdownToken = crypto.randomBytes(32).toString("hex");
 /** Bounded grace window for Pi 1.7.0 in-process RPC `ctx.shutdown()` before escalating to SIGTERM / podman stop (#1488). */
 function computeGraceTimeoutMs(totalMs) {
   return Math.max(100, Math.min(3000, Math.floor(totalMs * 0.6)));
-}
-
-/** Verify a registry endpoint lives under this COMS sockets directory (or Windows pipe prefix) before connecting or unlinking. */
-function isEndpointUnderSocketsDir(endpoint) {
-  if (typeof endpoint !== "string" || !endpoint.trim()) return false;
-  if (process.platform === "win32") {
-    return endpoint.startsWith("\\\\.\\pipe\\pi-coms-");
-  }
-  const resolvedBase = path.resolve(socketsDir);
-  const resolvedEndpoint = path.resolve(endpoint);
-  return resolvedEndpoint.startsWith(`${resolvedBase}${path.sep}`);
-}
-
-/** Look up the live COMS registry entry owned by THIS supervisor's exact `instanceId` (never by reusable PID or container name). */
-function findOwnRegistryEntry() {
-  const agentsDir = path.join(comsBase, "projects", project, "agents");
-  let files;
-  try {
-    files = fs.readdirSync(agentsDir);
-  } catch {
-    return null;
-  }
-  for (const file of files) {
-    if (!file.endsWith(".json")) continue;
-    const filePath = path.join(agentsDir, file);
-    try {
-      const parsed = JSON.parse(fs.readFileSync(filePath, "utf8"));
-      if (!parsed || typeof parsed !== "object" || parsed.name !== cname) continue;
-      if (parsed.instance_id === instanceId) return { filePath, entry: parsed };
-    } catch {
-      /* ignore corrupt or racing entry */
-    }
-  }
-  return null;
-}
-
-/** Remove any leftover COMS registry/socket files for THIS supervisor's exact `instanceId` (e.g. after SIGKILL). */
-function cleanupOwnRegistryEntry() {
-  const found = findOwnRegistryEntry();
-  if (!found) return;
-  try {
-    fs.unlinkSync(found.filePath);
-    log.debug("stale_registry_entry_cleaned", { cname, filePath: found.filePath });
-  } catch { /* already gone */ }
-  const endpoint = found.entry?.endpoint;
-  if (process.platform !== "win32" && isEndpointUnderSocketsDir(endpoint)) {
-    try { fs.unlinkSync(endpoint); } catch { /* already gone */ }
-    try { fs.unlinkSync(`${endpoint}.ping`); } catch { /* already gone */ }
-  }
 }
 
 /** Set once: later records (stop/exit) must not rewrite the peer's real start time. */
@@ -369,9 +320,6 @@ async function startPodmanPeer() {
   // cannot access other peers' workspaces or host supervision records in `~/.pi/coms/peers/`.
   const sandboxDir = path.join(resolveSandboxBaseDir(), containerName);
   fs.mkdirSync(sandboxDir, { recursive: true, mode: 0o700 });
-  // Ensure minimal COMS subdirectories exist before bind-mounting into container.
-  fs.mkdirSync(path.join(comsBase, "projects", project, "agents"), { recursive: true, mode: 0o700 });
-  fs.mkdirSync(path.join(comsBase, "sockets"), { recursive: true, mode: 0o700 });
 
   // Write a provisional startup slot (`.slot-sup-<pid>.slot`, NOT `statePath`) BEFORE slow
   // workspace cloning/staging so cross-process `coms_max_concurrent_peers` checks immediately
@@ -484,52 +432,43 @@ async function startPodmanPeer() {
     logger: log,
   });
   const pidashPort = pidashTarget.port;
-  let pidashBridge = null;
+
+  // Connect Podman peer directly to host pi-ws-server over host.containers.internal + minted bearer token (#1891).
+  let wsHubTarget = null;
+  let mintedWsToken = null;
   try {
-    pidashBridge = await startHostPidashBridge(pidashPort, {
-      sourceCwd: workspaceSourceCwd,
-      homeDir: os.homedir(),
-      env: process.env,
-      containerName,
-      workspacePath,
-      logger: log,
-    });
+    wsHubTarget = await resolveHostPiWsTarget({ homeDir: os.homedir(), env: process.env });
+    if (wsHubTarget) {
+      mintedWsToken = await mintHostPiWsPeerToken(wsHubTarget, {
+        label: `podman:${cname}@${project}`,
+        machine: containerName,
+      });
+      if (mintedWsToken) {
+        containerEnv.PI_WS_TOKEN = mintedWsToken.token;
+        log.info("podman_ws_hub_token_minted", {
+          containerName,
+          port: wsHubTarget.port,
+          tokenId: mintedWsToken.tokenId,
+        });
+      } else {
+        log.warn("podman_ws_hub_token_mint_failed", { containerName, port: wsHubTarget.port });
+        wsHubTarget = null;
+      }
+    }
   } catch (err) {
-    log.warn("podman_pidash_bridge_start_failed", { pidashPort, error: err?.message ?? String(err) });
-    pidashBridge = null;
+    log.warn("podman_ws_hub_probe_failed", { containerName, error: err?.message ?? String(err) });
+    wsHubTarget = null;
+    mintedWsToken = null;
   }
 
-  const pidiffPort = (await resolveHostPidiffPort(workspaceSourceCwd, {
-    homeDir: os.homedir(),
-    env: process.env,
-    logger: log,
-  })) ?? undefined;
-  let pidiffBridge = null;
-  if (pidiffPort) {
-    try {
-      pidiffBridge = await startHostPidiffBridge(pidiffPort, {
-        sourceCwd: workspaceSourceCwd,
-        homeDir: os.homedir(),
-        env: process.env,
-        workspacePath,
-        logger: log,
-      });
-    } catch (err) {
-      log.warn("podman_pidiff_bridge_start_failed", { pidiffPort, error: err?.message ?? String(err) });
-      pidiffBridge = null;
-    }
-  }
-  const closeHostBridges = () => {
-    if (pidashBridge) {
-      try { pidashBridge.close(); } catch { /* ignore */ }
-      pidashBridge = null;
-    }
-    if (pidiffBridge) {
-      try { pidiffBridge.close(); } catch { /* ignore */ }
-      pidiffBridge = null;
+  const revokeWsTokenIfNeeded = () => {
+    if (wsHubTarget && mintedWsToken?.tokenId) {
+      const target = wsHubTarget;
+      const tokenId = mintedWsToken.tokenId;
+      mintedWsToken = null;
+      void revokeHostPiWsPeerToken(target, tokenId).catch(() => {});
     }
   };
-  process.on("exit", closeHostBridges);
 
   const runArgs = buildPodmanRunArgs({
     containerName,
@@ -569,9 +508,9 @@ async function startPodmanPeer() {
     ...(peerModel ? { model: peerModel } : {}),
     parentSessionId: parentSessionId || undefined,
     pidashPort,
-    pidashBridgeDir: pidashBridge?.bridgeDir,
-    pidiffPort: pidiffBridge ? pidiffPort : undefined,
-    pidiffBridgeDir: pidiffBridge?.bridgeDir,
+    ...(wsHubTarget && mintedWsToken
+      ? { wsHubPort: wsHubTarget.port, wsHubHost: DEFAULT_PI_WS_HOST, wsHubTokenEnv: true }
+      : {}),
     env: containerEnv,
   });
 
@@ -580,7 +519,7 @@ async function startPodmanPeer() {
     cid = execFileSync("podman", runArgs, { encoding: "utf8", env: containerEnv, timeout: 60_000 }).trim();
     if (!cid) throw new Error("podman run returned an empty container ID");
   } catch (err) {
-    closeHostBridges();
+    revokeWsTokenIfNeeded();
     const msg = err?.stderr ? String(err.stderr).trim() : (err?.message ?? String(err));
     log.error("podman_run_failed", { containerName, imageTag, error: msg });
     writeStateRecord(
@@ -703,15 +642,9 @@ async function startPodmanPeer() {
     // Always remove THIS supervisor's exited container (by immutable containerId) so stopped
     // containers never accumulate or block `pruneStalePeerImages`.
     removeOwnContainer();
-    closeHostBridges();
+    revokeWsTokenIfNeeded();
     log.info("podman_peer_exited", { containerName, cid: containerId.slice(0, 12), code, signal, forced, shutdownMode, containerRemoved });
     const { owned, preservedSessionId } = preserveSessionAndCheckOwner();
-    const ownEntry = findOwnRegistryEntry();
-    if (!capturedSessionId && typeof ownEntry?.entry?.pi_session_id === "string" && ownEntry.entry.pi_session_id.trim()) {
-      capturedSessionId = ownEntry.entry.pi_session_id.trim();
-    }
-    // Always clean up THIS supervisor's exact instanceId registry entry (never touches replacements).
-    cleanupOwnRegistryEntry();
     if (!owned) process.exit(0);
     const sessionField = preservedSessionId.piSessionId
       ? preservedSessionId
@@ -769,59 +702,62 @@ async function startPodmanPeer() {
       exited = true;
       stopWaiter();
       log.info("podman_stop_skipped_not_owner", { containerName, cid: containerId.slice(0, 12), signal });
-      // Still clean up ONLY our own containerId and instanceId (never touching the replacement).
+      // Still clean up ONLY our own containerId (never touching the replacement).
       removeOwnContainer();
-      cleanupOwnRegistryEntry();
-      closeHostBridges();
       process.exit(0);
     }
 
-    const ownEntry = findOwnRegistryEntry();
-    if (typeof ownEntry?.entry?.pi_session_id === "string" && ownEntry.entry.pi_session_id.trim()) {
-      capturedSessionId = ownEntry.entry.pi_session_id.trim();
-    }
-    const endpoint = ownEntry?.entry?.endpoint;
-    if (isEndpointUnderSocketsDir(endpoint)) {
-      const graceMs = computeGraceTimeoutMs(STOP_TIMEOUT_MS);
-      const ackTimeoutMs = Math.min(1000, Math.max(100, Math.floor(graceMs / 2)));
-      void requestPeerShutdown(endpoint, {
-        timeoutMs: ackTimeoutMs,
-        senderSession: `supervisor:${process.pid}`,
-        reason: `supervisor_${signal}`,
-        shutdownToken,
-      }).then((res) => {
-        if (exited) return;
-        if (res.ok) {
-          shutdownMode = "rpc-graceful";
-          log.info("podman_peer_graceful_shutdown_acked", {
+    const graceMs = computeGraceTimeoutMs(STOP_TIMEOUT_MS);
+    const ackTimeoutMs = Math.min(1000, Math.max(100, Math.floor(graceMs / 2)));
+
+    const tryGracefulPodmanShutdown = async () => {
+      let res = null;
+      if (wsHubTarget) {
+        res = await requestHostPiWsPeerShutdown(wsHubTarget, {
+          instanceId,
+          name: cname,
+          project,
+          timeoutMs: ackTimeoutMs,
+          senderSession: `supervisor:${process.pid}`,
+          reason: `supervisor_${signal}`,
+          shutdownToken,
+        });
+      }
+      if (exited) return;
+      if (res?.ok) {
+        shutdownMode = "rpc-graceful";
+        log.info("podman_peer_graceful_shutdown_acked", {
+          containerName,
+          cid: containerId.slice(0, 12),
+          signal,
+          busy: res.busy,
+          graceMs,
+        });
+        const remainingGraceMs = Math.max(50, graceMs - (Date.now() - stopStartedAt));
+        graceTimer = setTimeout(() => {
+          if (exited) return;
+          shutdownMode = "signal";
+          log.warn("podman_peer_graceful_shutdown_timeout", {
             containerName,
             cid: containerId.slice(0, 12),
             signal,
-            busy: res.busy,
-            graceMs,
+            timeoutMs: graceMs,
           });
-          const remainingGraceMs = Math.max(50, graceMs - (Date.now() - stopStartedAt));
-          graceTimer = setTimeout(() => {
-            if (exited) return;
-            shutdownMode = "signal";
-            log.warn("podman_peer_graceful_shutdown_timeout", {
-              containerName,
-              cid: containerId.slice(0, 12),
-              signal,
-              timeoutMs: graceMs,
-            });
-            escalateToPodmanStop(signal);
-          }, remainingGraceMs);
-          return;
-        }
-        shutdownMode = "signal";
-        log.debug("podman_peer_graceful_shutdown_fallback", {
-          containerName,
-          cid: containerId.slice(0, 12),
-          reason: res.reason,
-        });
-        escalateToPodmanStop(signal);
+          escalateToPodmanStop(signal);
+        }, remainingGraceMs);
+        return;
+      }
+      shutdownMode = "signal";
+      log.debug("podman_peer_graceful_shutdown_fallback", {
+        containerName,
+        cid: containerId.slice(0, 12),
+        reason: res?.reason ?? "ws_hub_unavailable",
       });
+      escalateToPodmanStop(signal);
+    };
+
+    if (wsHubTarget) {
+      void tryGracefulPodmanShutdown();
       return;
     }
 
@@ -914,9 +850,6 @@ async function startPodmanPeer() {
     resources: podmanResources,
     workspacePath,
     pidashPort,
-    pidashBridge: Boolean(pidashBridge),
-    pidiffPort: pidiffPort ?? null,
-    pidiffBridge: Boolean(pidiffBridge),
     hostGlobalGitignore: Boolean(mountableGlobalGitignorePath),
     hostQodo: Boolean(hostQodoDir),
   });
@@ -980,48 +913,49 @@ function startNativePeer() {
     const stopStartedAt = Date.now();
     log.info("native_peer_stopping", { cname, signal });
 
-    const ownEntry = findOwnRegistryEntry();
-    if (typeof ownEntry?.entry?.pi_session_id === "string" && ownEntry.entry.pi_session_id.trim()) {
-      capturedSessionId = ownEntry.entry.pi_session_id.trim();
-    }
-    const endpoint = ownEntry?.entry?.endpoint;
-    if (isEndpointUnderSocketsDir(endpoint)) {
-      const graceMs = computeGraceTimeoutMs(STOP_TIMEOUT_MS);
-      const ackTimeoutMs = Math.min(1000, Math.max(100, Math.floor(graceMs / 2)));
-      void requestPeerShutdown(endpoint, {
-        timeoutMs: ackTimeoutMs,
-        senderSession: `supervisor:${process.pid}`,
-        reason: `supervisor_${signal}`,
-        shutdownToken,
-      }).then((res) => {
-        if (childExited) return;
-        if (res.ok) {
-          shutdownMode = "rpc-graceful";
-          log.info("native_peer_graceful_shutdown_acked", { cname, signal, busy: res.busy, graceMs });
-          const remainingGraceMs = Math.max(50, graceMs - (Date.now() - stopStartedAt));
-          graceTimer = setTimeout(() => {
-            if (childExited) return;
-            shutdownMode = "signal";
-            log.warn("native_peer_graceful_shutdown_timeout", { cname, signal, timeoutMs: graceMs });
-            escalateToSignal(STOP_TIMEOUT_MS - (Date.now() - stopStartedAt));
-          }, remainingGraceMs);
-          graceTimer.unref?.();
-          return;
-        }
-        shutdownMode = "signal";
-        log.debug("native_peer_graceful_shutdown_fallback", {
-          cname,
-          signal,
-          reason: res.reason,
-          error: res.error ?? null,
-        });
-        escalateToSignal(STOP_TIMEOUT_MS - (Date.now() - stopStartedAt));
-      });
-      return;
-    }
+    const graceMs = computeGraceTimeoutMs(STOP_TIMEOUT_MS);
+    const ackTimeoutMs = Math.min(1000, Math.max(100, Math.floor(graceMs / 2)));
 
-    shutdownMode = "signal";
-    escalateToSignal(STOP_TIMEOUT_MS);
+    void (async () => {
+      let res = null;
+      try {
+        const wsTarget = await resolveHostPiWsTarget({ homeDir: os.homedir(), env: process.env, timeoutMs: 400 });
+        if (wsTarget) {
+          res = await requestHostPiWsPeerShutdown(wsTarget, {
+            instanceId,
+            name: cname,
+            project,
+            timeoutMs: ackTimeoutMs,
+            senderSession: `supervisor:${process.pid}`,
+            reason: `supervisor_${signal}`,
+            shutdownToken,
+          });
+        }
+      } catch { /* escalate to signal */ }
+
+      if (childExited) return;
+      if (res?.ok) {
+        shutdownMode = "rpc-graceful";
+        log.info("native_peer_graceful_shutdown_acked", { cname, signal, busy: res.busy, graceMs });
+        const remainingGraceMs = Math.max(50, graceMs - (Date.now() - stopStartedAt));
+        graceTimer = setTimeout(() => {
+          if (childExited) return;
+          shutdownMode = "signal";
+          log.warn("native_peer_graceful_shutdown_timeout", { cname, signal, timeoutMs: graceMs });
+          escalateToSignal(STOP_TIMEOUT_MS - (Date.now() - stopStartedAt));
+        }, remainingGraceMs);
+        graceTimer.unref?.();
+        return;
+      }
+      shutdownMode = "signal";
+      log.debug("native_peer_graceful_shutdown_fallback", {
+        cname,
+        signal,
+        reason: res?.reason ?? "ws_hub_unavailable",
+        error: res?.error ?? null,
+      });
+      escalateToSignal(STOP_TIMEOUT_MS - (Date.now() - stopStartedAt));
+    })();
   };
 
   // Register termination handlers before spawning the child or writing statePath (#1756).
@@ -1070,7 +1004,6 @@ function startNativePeer() {
     if (stopTimer) clearTimeout(stopTimer);
     log.info("native_peer_exited", { cname, code, signal, shutdownMode });
     const { owned, preservedSessionId } = preserveSessionAndCheckOwner();
-    cleanupOwnRegistryEntry();
     if (!owned) process.exit(0);
     const sessionField = preservedSessionId.piSessionId
       ? preservedSessionId

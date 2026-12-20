@@ -130,8 +130,7 @@ pi-config/
 │   │   ├── coms-peers.ts            # Peer inventory filtering, stopped supervised peer listing, activity log aggregation, table/detail formatting, spawn/kill planning
 │   │   ├── podman-peer-helpers.ts   # Reload-safe TypeScript Podman peer constants, validators, container naming, build status, and async image-resolution helpers (#1568; parity-tested against scripts/podman-peer-image.mjs)
 │   │   ├── coms-peers-ui.ts         # `/coms` interactive overlay (`r` revive, `1`/`2` Roster & Activity Log, `f` scope, `q` queue, multi-select composer/kill, drilldown)
-│   │   ├── coms-describe.ts         # Socket-based peer workload describe RPC client and validator
-│   │   ├── coms-shutdown-client.mjs # Zero-dependency Node ESM client for authenticated graceful supervised RPC peer `shutdown` envelopes (used by `scripts/coms-peer-supervisor.mjs`; typed via `coms-shutdown-client.d.mts`)
+│   │   ├── coms-describe.ts         # `pi-ws-server` peer workload describe RPC client and validator
 │   │   ├── coms-drilldown.ts        # Peer workload drilldown row builders
 │   │   ├── coms-workload.ts         # Active-only peer workload counts and formatting
 │   │   ├── coms-history.ts          # Size-rotated JSONL message history append/query helpers
@@ -291,8 +290,9 @@ pi-config/
 │   │   ├── verify_statuspage.py     # Invariant verifier (generic + strict gated repos)
 │   │   └── e2e-checks.schema.json   # Local E2E check record schema
 │   ├── pi-ws-server.ts             # Zero-UI control-plane WebSocket & HTTP hub daemon (bearer-token auth, lockfile ~/.pi/pi-ws-server.lock) (#1889)
-│   ├── ws-hub/                     # Pluggable pi-ws-server domain handlers (#1889)
+│   ├── ws-hub/                     # Pluggable pi-ws-server domain handlers (#1889, #1891)
 │   │   ├── auth.ts                 # Bearer token store (SHA-256 digests, constant-time verify, TTL mint/revoke)
+│   │   ├── coms-handler.ts         # COMS routing, durable FIFO/priority queues, msg_id dedup, shutdown & confirm.* bridge (#1891)
 │   │   ├── hub.ts                  # Domain handler registry, RPC router, and event broadcaster
 │   │   └── sessions-handler.ts     # Live session & peer registry domain handler
 │   ├── serve-ui.ts                  # Shared static UI serving + auto-build for daemon servers

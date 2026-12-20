@@ -72,7 +72,7 @@ describe("Rootless Podman COMS peer zero-mock E2E (#1512)", { skip: SKIP_REASON 
       const registry = new ComsRegistry(comsDir);
       let row = null;
       for (let i = 0; i < 60; i++) {
-        const live = registry.readLiveRows();
+        const live = await registry.fetchLiveRows();
         row = live.find((r) => r.name === cname && r.project === project) ?? null;
         if (row) break;
         await new Promise((r) => setTimeout(r, 1000));
@@ -90,7 +90,7 @@ describe("Rootless Podman COMS peer zero-mock E2E (#1512)", { skip: SKIP_REASON 
 
       // Stay alive past 60s heartbeat window
       await new Promise((r) => setTimeout(r, 62_000));
-      const refreshed = registry.readRows().find((r) => r.name === cname && r.project === project);
+      const refreshed = (await registry.fetchLiveRows()).find((r) => r.name === cname && r.project === project);
       assert.ok(refreshed, "peer registry row missing after 60s");
       assert.equal(isRegistryRowAlive(refreshed), true);
 

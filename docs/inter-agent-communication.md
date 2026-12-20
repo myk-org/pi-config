@@ -4,13 +4,12 @@
 
 ## The Big Picture
 
-`coms` is a peer-to-peer messaging system. Each Pi session opens its own local endpoint and registers it in a project-scoped registry, so sessions in the same repository find each other directly. There is no central hub.
+`coms` routes inter-agent messaging, peer presence, queue management, graceful shutdown, and confirmation forwarding exclusively through the shared `pi-ws-server` control-plane hub (`scripts/ws-hub/coms-handler.ts`) — for both native host sessions and rootless Podman containers (over `host.containers.internal` with per-peer minted bearer tokens, with zero UDS socket mounts or per-project disk registry files). If `pi-ws-server` is stopped, COMS tools fail closed and prompt you to run `/pi-ws start`.
 
 | Aspect | How it works |
 | :--- | :--- |
-| Transport | Unix domain socket on POSIX, named pipe on Windows |
-| Registry | `~/.pi/coms/projects/<project>/agents/<name>.json` |
-| Sockets | `~/.pi/coms/sockets/<session-id>.sock` |
+| Transport | `pi-ws-server` WebSocket RPC (`ws-hub://<session-id>`) with disk-backed durable priority-FIFO queue & idempotent `msg_id` dedup (`~/.pi/coms/ws-hub-queue.json`) |
+| Registry | Live peer cards in `pi-ws-server` (`GET /api/coms/peers` / `coms.peers` RPC) |
 | Heartbeat | Every 30 seconds |
 | Inactivity timeout | `coms_timeout_ms`, default 30 minutes |
 | Max relay hops | `coms_max_hops`, default 5 |
@@ -20,9 +19,9 @@
 | Component | What it does | User-visible effect |
 | :--- | :--- | :--- |
 | Launcher wrapper | Registers a session with its name, purpose, model, color, and cwd | Each session appears as a named peer |
-| Registry files | One JSON entry per live session, grouped by project | Peers from other repos stay invisible |
+| Live hub registry | Tracks connected peers in `pi-ws-server`, grouped by project | Peers from other repos stay invisible |
 | Pool widget | Renders connected peers, queue depth, context usage, and active workload | You can see who is online, busy, and how much work each peer is carrying |
-| Messaging tools | `coms_list`, `coms_send`, `coms_broadcast`, `coms_history`, `coms_get` | Agents can discover peers, delegate work, and inspect message state |
+| Messaging tools | `coms_peers`, `coms_send`, `coms_broadcast`, `coms_history`, `coms_get` | Agents can discover peers, delegate work, and inspect message state |
 | Queue and task tools | `coms_queue_*` and `coms_task_*` | Queued messages and delegated tasks can be inspected and edited |
 
 ### Message Flow
@@ -44,7 +43,7 @@
 
 `coms` isolates peers by project namespace. If you do not pass `--project`, the wrapper derives one from the current working directory, so sessions in different repos do not accidentally see each other.
 
-That is why the pool only shows peers from the same project group by default. The effect for users is simple: start multiple Pi sessions in one repo, and they naturally discover one another. Use `coms_list` with `project: "*"` to see across all projects.
+That is why the pool only shows peers from the same project group by default. The effect for users is simple: start multiple Pi sessions in one repo, and they naturally discover one another. Use `coms_peers` with `project: "*"` to see across all projects (and `include_explicit: true` to reveal `--explicit` peers).
 
 ### Named Identities & Interactive Auto-Start
 
@@ -192,7 +191,7 @@ Use steers sparingly. They are capped at 5 per turn on the receiver (excess stee
 
 ## Peer Status: Busy and Progress
 
-Peer cards, pool headers, `/coms`, `coms_list`, `coms_peers`, PiDash (`ComsPanel` and `SessionSidebar`), and `GET /api/peers` count a peer as busy (`⚙busy` / `busy`) whenever it is executing an active turn OR has running async subagents (`workload.agents > 0`), alongside queue depth and context usage. Pending tasks (`workload.tasks`) and scheduled crons (`workload.crons`) alone do not mark a peer busy, and the raw turn-active `busy` flag on the wire/registry stays `false` while waiting on async subagents so inbound COMS messages can still be delivered normally. While a peer is processing your prompt it also sends a progress signal roughly every 60 seconds — the signal annotates the pending reply in your session (it never resolves it), so long-running work does not look like radio silence.
+Peer cards, pool headers, `/coms`, `coms_peers`, PiDash (`ComsPanel` and `SessionSidebar`), and `GET /api/peers` count a peer as busy (`⚙busy` / `busy`) whenever it is executing an active turn OR has running async subagents (`workload.agents > 0`), alongside queue depth and context usage. Pending tasks (`workload.tasks`) and scheduled crons (`workload.crons`) alone do not mark a peer busy, and the raw turn-active `busy` flag on the wire/registry stays `false` while waiting on async subagents so inbound COMS messages can still be delivered normally. While a peer is processing your prompt it also sends a progress signal roughly every 60 seconds — the signal annotates the pending reply in your session (it never resolves it), so long-running work does not look like radio silence.
 
 ## Priority Messages
 
@@ -268,7 +267,7 @@ Supervised COMS peers run as native host processes by default (`coms_peer_sandbo
   - **Host packages & `settings.json`:** non-bundled packages and local `extensions`/`skills`/`prompts` entries from host `settings.json` (including `git:`, `npm:`, and local paths such as `ponytail`) are mirrored `:ro` under `/opt/host-packages/<slug>` and registered in the regenerated container `settings.json` with zero network downloads.
   - **Project-local `<repo>/.pi/` static sync (`syncProjectPiResources`):** all static project `.pi/` resource directories (`skills/`, `agents/`, `prompts/`, `rules/`, and any other static config subdirectories) and static top-level config files (`pi-config-settings.json`, `pi-config-settings.jsonc`, `settings.json`, `mcp.json`, `gortex.json`, `work-status.json`, `secrets.jsonc`, and other non-excluded static files) — resolving the main repository root via `git rev-parse --git-common-dir` for linked worktrees with worktree overrides on top — are dereference-copied into `<workspaceDir>/.pi/` with `.pi/` excluded via `.git/info/exclude` (keeping `git status` clean), tracked Git paths untouched, peer edits/deletions preserved via content-hash tracking, and sandbox workspace trust seeded in `agent-dir/trust.json`. Dynamic, runtime, log, cache, backup, and integrity paths under `<repo>/.pi/` are **strictly excluded**: directories `cron/`, `data/`, `git/`, `memory/`, `npm/`, `run/`, `tasks/`, `tmp/`, `logs/`, `cache/` and files `*.bak.*`, `*.log`, `*.lock`, `*.db`, `*.sqlite*`, `.approval-hmac-key`, `.env`, and `*.env`.
   - **Direct `:rw` shared memory & SQLite data bind-mounts (`~/.pi/{memory,data}` & `<main-repo-root>/.pi/{memory,data}`):** host `~/.pi/memory` and `~/.pi/data` (SQLite WAL embeddings/scoring/provenance/session-search/review-learning store; non-symlink verified) are bind-mounted directly read-write at `/home/peer/.pi/memory:rw` and `/home/peer/.pi/data:rw`, and the main repository root's `<main-repo-root>/.pi/memory` and `<main-repo-root>/.pi/data` (resolved via `git rev-parse --git-common-dir` so peers spawned from `.worktrees/...` share the real main repository memory and SQLite store) are bind-mounted directly read-write at `<workspaceDir>/.pi/memory:rw` and `<workspaceDir>/.pi/data:rw` (skipped if tracked in Git or colliding with an existing non-directory; `memory/` and `data/` stay excluded from `syncProjectPiResources` file copying so nothing is duplicated across the bind mounts, per-peer `pi-config-review-state` stays isolated in container-local `<workspaceDir>/.pi/run/state.db` via `getWorktreeStateDbPath`, host `~/.pi/agent/.approval-hmac-key` stays strictly unmounted, and `:Z`/`:z` relabeling is never applied).
-  - **Supervised-peer background/daemon guards (`isHeadlessChildSession`):** supervised COMS peers (`PI_COMS_SUPERVISED_PEER=1`) and subagent children (`PI_SUBAGENT_CHILD=1`) skip host-only background services (`statuspage` startup auto-spawn/registration while keeping read-only `status` inspection via `daemon_manage`, background memory `dreaming`, `review-learning` Part A LLM distillation while keeping read-only recall hooks active, post-merge `pr-retro`, and `cron` leader election/execution), omit `coms_peer_spawn`/`coms_peer_kill` (keeping read-only `coms_peers` and `coms_send`/`coms_list` active), and refuse mutating `daemon_manage` actions (`start`/`stop`/`restart`, permitting read-only `status`) so mirrored global settings and shared `:rw` `memory/`/`data/` mounts never launch duplicate background workers or disturb host daemons.
+  - **Supervised-peer background/daemon guards (`isHeadlessChildSession`):** supervised COMS peers (`PI_COMS_SUPERVISED_PEER=1`) and subagent children (`PI_SUBAGENT_CHILD=1`) skip host-only background services (`statuspage` startup auto-spawn/registration while keeping read-only `status` inspection via `daemon_manage`, background memory `dreaming`, `review-learning` Part A LLM distillation while keeping read-only recall hooks active, post-merge `pr-retro`, and `cron` leader election/execution), omit `coms_peer_spawn`/`coms_peer_kill` (keeping read-only `coms_peers` and `coms_send` active), and refuse mutating `daemon_manage` actions (`start`/`stop`/`restart`, permitting read-only `status`) so mirrored global settings and shared `:rw` `memory/`/`data/` mounts never launch duplicate background workers or disturb host daemons.
   - **Provisioning extra untracked/gitignored files into a running Podman peer:** because Podman peers start from a clean Git clone (plus mirrored static `~/.pi/` and project `.pi/` files), if a running peer needs extra untracked or gitignored repo files or folders (such as local helper/test directories or fixtures) to run tests or builds, copy them from the host:
     - **Into the peer's workspace (preferred):** `cp -a <host-src> <peer-workspace>/<rel-dest>` — the workspace path reported by `coms_peers` is bind-mounted `:rw` at the identical path inside the container, preserving permissions with zero container-layer overhead.
     - **Anywhere inside the container (including outside the workspace, e.g. `/home/peer/...`):** `podman cp <host-src> <container>:<container-dest>` using the container name reported by `coms_peers`.
