@@ -15,6 +15,7 @@ import * as path from "node:path";
 import { randomUUID } from "node:crypto";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
+import stripJsonComments from "strip-json-comments";
 import { formatWorkloadSuffix, type PeerWorkloadCounts } from "./coms-workload.js";
 import { sanitizePeerText } from "./peer-text.js";
 import { createLogger } from "../shared/logger.js";
@@ -1628,6 +1629,31 @@ export function resolveGitHttpsCloneSpec(
   return { ok: true, spec: { httpsUrl, branch, headSha } };
 }
 
+/**
+ * Return `{ ok: true, host }` iff `httpsUrl` is an HTTPS URL targeting `github.com`
+ * or a valid configured `GH_HOST` (so `GITHUB_TOKEN` / `GIT_ASKPASS` are never leaked to non-GitHub hosts).
+ */
+export function isGitHubHttpsUrl(
+  httpsUrl: string,
+  env: NodeJS.ProcessEnv = process.env,
+): { ok: boolean; host: string | null } {
+  let parsed: URL;
+  try {
+    parsed = new URL(httpsUrl);
+  } catch {
+    return { ok: false, host: null };
+  }
+  if (parsed.protocol !== "https:") return { ok: false, host: null };
+  const host = parsed.hostname.trim().toLowerCase();
+  if (!host) return { ok: false, host: null };
+  if (host === "github.com") return { ok: true, host };
+  const ghHost = (env.GH_HOST ?? "").trim().toLowerCase();
+  if (ghHost && /^[a-z0-9.-]+$/.test(ghHost) && host === ghHost) {
+    return { ok: true, host };
+  }
+  return { ok: false, host: null };
+}
+
 function resolveGithubTokenFromHost(env: NodeJS.ProcessEnv = process.env): string {
   const fromEnv = (env.GITHUB_TOKEN || env.GH_TOKEN || "").trim();
   if (fromEnv) return fromEnv;
@@ -1814,9 +1840,9 @@ function runSshWithStdin(
   });
 }
 
-function sanitizeBundledPiConfigSettings(rawText: string): string {
+export function sanitizeBundledPiConfigSettings(rawText: string): string {
   try {
-    const parsed = JSON.parse(rawText);
+    const parsed = JSON.parse(stripJsonComments(rawText));
     if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
       const clean = { ...(parsed as Record<string, unknown>) };
       // Never sync host-only pool secrets/hashes or remote tokens into a remote peer's settings file.
@@ -1826,10 +1852,15 @@ function sanitizeBundledPiConfigSettings(rawText: string): string {
       delete clean.pi_ws_remote_url;
       return `${JSON.stringify(clean, null, 2)}\n`;
     }
-  } catch {
-    /* keep raw text if unparseable */
+    remotePeerLog.warn("remote_config_bundle_settings_sanitize_failed", {
+      reason: "non-object JSON",
+    });
+  } catch (err: unknown) {
+    remotePeerLog.warn("remote_config_bundle_settings_sanitize_failed", {
+      reason: err instanceof Error ? err.message : String(err),
+    });
   }
-  return rawText;
+  return "{}\n";
 }
 
 /**
@@ -2198,7 +2229,8 @@ export async function spawnRemoteSupervisedPeer(args: SpawnRemotePeerArgs): Prom
       await syncFn(machine, bundle, absRemoteAgentDir, { runSsh, extraFiles });
 
       // 2. Write 0o600 raw unquoted KEY=VALUE env file over SSH stdin (NEVER in CLI argv, deleted immediately on launch!)
-      const githubToken = (args.deps?.resolveGithubToken ?? resolveGithubTokenFromHost)();
+      const githubOrigin = isGitHubHttpsUrl(gitRes.spec.httpsUrl);
+      const githubToken = githubOrigin.ok ? (args.deps?.resolveGithubToken ?? resolveGithubTokenFromHost)() : "";
       const effectiveAgentDir = machine.backend === "podman" ? PODMAN_CONTAINER_AGENT_DIR : absRemoteAgentDir;
       const envEntries: Array<readonly [string, string]> = [
         ["PI_WS_REMOTE_URL", hubTarget.wsPeerUrl],
@@ -2215,7 +2247,7 @@ export async function spawnRemoteSupervisedPeer(args: SpawnRemotePeerArgs): Prom
       ];
       const cleanedPurpose = args.purpose?.replace(/[\r\n\0]+/g, " ").trim();
       if (cleanedPurpose) envEntries.push(["PI_PEER_PURPOSE", cleanedPurpose]);
-      if (githubToken) envEntries.push(["GITHUB_TOKEN", githubToken]);
+      if (githubOrigin.ok && githubToken) envEntries.push(["GITHUB_TOKEN", githubToken]);
       if (containerName) {
         envEntries.push(["PI_COMS_CONTAINER_NAME", containerName]);
         envEntries.push(["PI_PODMAN_PEER", "1"]);
@@ -2236,16 +2268,22 @@ export async function spawnRemoteSupervisedPeer(args: SpawnRemotePeerArgs): Prom
       const refreshBranchCmd = gitRes.spec.branch
         ? `  git -C ${shellQuotePosix(absRemoteWorkspace)} checkout -B ${shellQuotePosix(gitRes.spec.branch)} FETCH_HEAD`
         : `  git -C ${shellQuotePosix(absRemoteWorkspace)} checkout --detach FETCH_HEAD`;
+      const askpassBlock =
+        githubOrigin.ok && githubOrigin.host && githubToken
+          ? [
+              `if [ -n "\${GITHUB_TOKEN:-}" ]; then`,
+              `  umask 077`,
+              `  printf '#!/bin/sh\\ncase "$1" in *${githubOrigin.host}*) case "$1" in *Username*) echo x-access-token;; *) printf "%%s\\\\n" "$GITHUB_TOKEN";; esac;; *) exit 1;; esac\\n' > ${shellQuotePosix(absRemoteAskpass)}`,
+              `  chmod 700 ${shellQuotePosix(absRemoteAskpass)}`,
+              `  export GIT_ASKPASS=${shellQuotePosix(absRemoteAskpass)}`,
+              `fi`,
+            ]
+          : [];
       const cloneScript = [
         "set -eu",
         ...buildPosixLoadEnvFileLines(absRemoteEnvFile),
         `export GIT_TERMINAL_PROMPT=0`,
-        `if [ -n "\${GITHUB_TOKEN:-}" ]; then`,
-        `  umask 077`,
-        `  printf '#!/bin/sh\\ncase "$1" in *Username*) echo x-access-token;; *) printf "%%s\\\\n" "$GITHUB_TOKEN";; esac\\n' > ${shellQuotePosix(absRemoteAskpass)}`,
-        `  chmod 700 ${shellQuotePosix(absRemoteAskpass)}`,
-        `  export GIT_ASKPASS=${shellQuotePosix(absRemoteAskpass)}`,
-        `fi`,
+        ...askpassBlock,
         `cleanup() { rm -f ${shellQuotePosix(absRemoteAskpass)}; }`,
         `trap cleanup EXIT`,
         `if [ -d ${shellQuotePosix(`${absRemoteWorkspace}/.git`)} ]; then`,
@@ -2310,11 +2348,11 @@ export async function spawnRemoteSupervisedPeer(args: SpawnRemotePeerArgs): Prom
           `trap 'rm -f -- "$ENV_FILE"' EXIT`,
           ...buildPosixLoadEnvFileLines(absRemoteEnvFile),
           `rm -f -- "$ENV_FILE"`,
-          `if [ -f ${shellQuotePosix(absSyncedSup)} ]; then`,
-          `  nohup node ${shellQuotePosix(absSyncedSup)} ${supArgs.map(shellQuotePosix).join(" ")} </dev/null >>${shellQuotePosix(remoteLog)} 2>&1 &`,
-          `else`,
-          `  nohup pi --mode rpc --coms --cname ${shellQuotePosix(cname)} --project ${shellQuotePosix(project)} </dev/null >>${shellQuotePosix(remoteLog)} 2>&1 &`,
+          `if ! [ -f ${shellQuotePosix(absSyncedSup)} ]; then`,
+          `  printf 'Synced supervisor %s not found on remote host\\n' ${shellQuotePosix(absSyncedSup)} >&2`,
+          `  exit 1`,
           `fi`,
+          `nohup node ${shellQuotePosix(absSyncedSup)} ${supArgs.map(shellQuotePosix).join(" ")} </dev/null >>${shellQuotePosix(remoteLog)} 2>&1 &`,
           `printf "REMOTE_PID=%s\\n" "$!"`,
         ].join("\n");
         const launchRes = await runSsh(machine, "/bin/sh", `${launchNativeScript}\n`, 30_000);

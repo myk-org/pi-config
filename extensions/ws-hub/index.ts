@@ -81,6 +81,8 @@ export interface WsHubExtensionOptions {
   stopProcessFn?: typeof stopPiWsProcess;
   /** Optional override for supervised peer reload exit (used by tests; defaults to `process.exit`). */
   onSupervisedReloadExit?: (exitCode: number) => void;
+  /** Optional override for process exit on supervised peer auth revocation (used by tests; defaults to `process.exit`). */
+  exitProcess?: (code: number) => void;
   /** Optional override for delay between RPC ack and reload trigger (default 25ms). */
   reloadDispatchDelayMs?: number;
   /** Optional override for bounded `ctx.waitForIdle()` timeout inside `/ws-reload` (default 15s). */
@@ -861,6 +863,22 @@ export function registerWsHub(pi: ExtensionAPI, opts: WsHubExtensionOptions = {}
     const connectedClient = createWsHubClient({
       url,
       token: resolvedToken,
+      ...(isSupervisedPeer && Boolean(resolvedToken)
+        ? {
+            onAuthRevoked: (info) => {
+              log.warn("pi_ws_supervised_peer_auth_revoked_exiting", {
+                sessionId,
+                url,
+                code: info.code ?? null,
+                statusCode: info.statusCode ?? null,
+                reason: info.reason ?? null,
+                exitCode: 43,
+              });
+              disconnectClient();
+              (opts.exitProcess ?? process.exit)(43);
+            },
+          }
+        : {}),
       hello: {
         sessionId,
         project,
@@ -935,9 +953,15 @@ export function registerWsHub(pi: ExtensionAPI, opts: WsHubExtensionOptions = {}
   }
 
   async function ensureRunningAndConnect(ctx: any, allowSpawn: boolean): Promise<PiWsHealthInfo | null> {
+    const disableEnv = (process.env.PI_WS_DISABLE || "").trim().toLowerCase();
+    if (disableEnv === "1" || disableEnv === "true" || disableEnv === "yes") return null;
     const cwd = currentCwd(ctx);
-    const remoteHub = resolveConfiguredRemoteHubTarget(cwd);
-    if (remoteHub) {
+    if (isRemoteHubMode(cwd)) {
+      const remoteHub = resolveConfiguredRemoteHubTarget(cwd);
+      if (!remoteHub) {
+        log.warn("pi_ws_remote_hub_target_unavailable", { cwd });
+        return null;
+      }
       log.info("pi_ws_remote_hub_mode", {
         url: remoteHub.wsPeerUrl,
         host: remoteHub.host,
@@ -997,8 +1021,22 @@ export function registerWsHub(pi: ExtensionAPI, opts: WsHubExtensionOptions = {}
       }
     };
 
-    const remoteHub = resolveConfiguredRemoteHubTarget(cwd);
-    if (remoteHub) {
+    if (isRemoteHubMode(cwd)) {
+      const remoteHub = resolveConfiguredRemoteHubTarget(cwd);
+      if (!remoteHub) {
+        log.warn("pi_ws_action_remote_hub_target_unavailable", { action, cwd });
+        if (action === "stop") {
+          userStopped = true;
+          clearRespawnTimer();
+          disconnectClient();
+        }
+        const text =
+          "pi-ws-server: remote_hub_mode target is unavailable or invalid (check pi_ws_remote_url / PI_WS_DISABLE; local daemon disabled).";
+        if (action !== "status") {
+          notify(text, action === "stop" ? "warning" : "error");
+        }
+        return { ok: false, running: false, connected: false, port: null, text };
+      }
       log.info("pi_ws_action_remote_hub_mode", { action, url: remoteHub.wsPeerUrl });
       if (action === "status") {
         const text = `pi-ws-server: remote_hub_mode (target ${remoteHub.wsPeerUrl}, connected=${Boolean(client?.isConnected())}; local daemon disabled).`;
@@ -1147,8 +1185,10 @@ export function registerWsHub(pi: ExtensionAPI, opts: WsHubExtensionOptions = {}
     if (isInteractive && (reason === "startup" || reason === "reload" || reason === "new")) {
       const cwd = currentCwd(ctx);
       const remoteHub = resolveConfiguredRemoteHubTarget(cwd);
-      const content = remoteHub
-        ? `pi-ws-server: remote_hub_mode (${remoteHub.wsPeerUrl}; local daemons disabled)`
+      const content = isRemoteHubMode(cwd)
+        ? remoteHub
+          ? `pi-ws-server: remote_hub_mode (${remoteHub.wsPeerUrl}; local daemons disabled)`
+          : "pi-ws-server: remote_hub_mode (target unavailable; local daemons disabled)"
         : (() => {
             const bind = health?.bind ?? resolveConfiguredBind(cwd);
             const port = health?.port ?? resolveConfiguredPort(cwd);

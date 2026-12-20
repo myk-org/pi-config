@@ -425,6 +425,22 @@ export interface SetupDiscordBotOptions {
   wsHub?: WsHubDiscordBridgeOptions | WsHubDiscordBridge | false;
 }
 
+function stripSshIdentityFlag(cmd: string): string {
+  // Strip `-i <identityFile>` emitted by `buildSshBaseArgs` before `-t` so Discord never receives local key paths.
+  const idx = cmd.indexOf(" -t ");
+  if (idx === -1) {
+    return cmd.replace(/\s+-i\s+(?:'(?:[^']|'\\'')*'|[^\s]+)/g, "");
+  }
+  const head = cmd.slice(0, idx).replace(/\s+-i\s+(?:'(?:[^']|'\\'')*'|[^\s]+)/g, "");
+  return `${head}${cmd.slice(idx)}`;
+}
+
+function redactComsPeerForDiscord(peer: DiscordComsPeerRecord): DiscordComsPeerRecord {
+  if (!peer || typeof peer.attachCommand !== "string" || !peer.attachCommand.trim()) return peer;
+  const redacted = stripSshIdentityFlag(peer.attachCommand);
+  return redacted === peer.attachCommand ? peer : { ...peer, attachCommand: redacted };
+}
+
 export function setupDiscordBot(opts: SetupDiscordBotOptions): DiscordBotHandle {
   const useLegacyTestClients = opts.wsHub === false;
   const wsHubOpts =
@@ -4455,7 +4471,9 @@ export function setupDiscordBot(opts: SetupDiscordBotOptions): DiscordBotHandle 
           }).catch(() => {});
           return;
         }
-        const rawLivePeers: DiscordComsPeerRecord[] = Array.isArray(res.value?.peers) ? res.value.peers : [];
+        const rawLivePeers: DiscordComsPeerRecord[] = Array.isArray(res.value?.peers)
+          ? res.value.peers.map(redactComsPeerForDiscord)
+          : [];
         const rawStoppedPeers: DiscordComsPeerRecord[] = Array.isArray(res.value?.stoppedPeers) ? res.value.stoppedPeers : [];
         const livePeers = explicitProject
           ? rawLivePeers.filter((p) => p?.project === explicitProject)
@@ -4466,9 +4484,12 @@ export function setupDiscordBot(opts: SetupDiscordBotOptions): DiscordBotHandle 
         if (rawLivePeers.length > 0 || rawStoppedPeers.length > 0) {
           rememberBounded(comsAutocompleteCache, watched, { fetchedAt: Date.now(), peers: rawLivePeers, stoppedPeers: rawStoppedPeers });
         }
-        const displayPayload = explicitProject
-          ? { ...res.value, peers: livePeers, stoppedPeers, ownProject: explicitProject }
-          : res.value;
+        const displayPayload = {
+          ...(res.value && typeof res.value === "object" ? res.value : {}),
+          peers: livePeers,
+          stoppedPeers,
+          ...(explicitProject ? { ownProject: explicitProject } : {}),
+        };
         await interaction.editReply({
           content: formatComsListResponse(displayPayload, router.sessionName(watched)),
           ...NO_MENTIONS,

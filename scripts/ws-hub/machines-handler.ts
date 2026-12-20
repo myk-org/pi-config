@@ -87,7 +87,10 @@ export interface MachinesDomainHandler extends WsHubDomainHandler {
   verifyStaticHubToken(
     rawToken: string,
     remoteAddress?: string,
-  ): { ok: true; matchedMachine: RemoteMachineRecord | null } | { ok: false; status: 401; error: string };
+  ): Promise<
+    | { ok: true; matchedMachine: RemoteMachineRecord | null }
+    | { ok: false; status: 401 | 403; error: string }
+  >;
   verifyBearerToken(
     rawToken: string,
     remoteAddress?: string,
@@ -175,13 +178,13 @@ export function createMachinesHandler(opts: MachinesHandlerOptions = {}): Machin
 
   async function provisionMachineWithHubConfig(
     machine: RemoteMachineRecord,
+    token: string,
   ): Promise<ProvisionRemoteHubConfigResult> {
     const wsTarget = resolveHubWsUrl();
     if (!wsTarget.ok) {
       return { ok: false, error: wsTarget.error };
     }
-    const staticToken = ensureHubTokenFn();
-    return await provisionFn(machine, wsTarget.wsUrl, staticToken);
+    return await provisionFn(machine, wsTarget.wsUrl, token);
   }
 
   function findMatchingMachine(info: { remoteAddress?: string; hostname?: string }): RemoteMachineRecord | null {
@@ -213,15 +216,64 @@ export function createMachinesHandler(opts: MachinesHandlerOptions = {}): Machin
     return null;
   }
 
-  function verifyStaticHubToken(
+  async function verifyStaticHubToken(
     rawToken: string,
     remoteAddress?: string,
-  ): { ok: true; matchedMachine: RemoteMachineRecord | null } | { ok: false; status: 401; error: string } {
-    const expected = loadHubTokenFn() || ensureHubTokenFn();
+  ): Promise<
+    | { ok: true; matchedMachine: RemoteMachineRecord | null }
+    | { ok: false; status: 401 | 403; error: string }
+  > {
+    if (typeof rawToken !== "string" || rawToken.length === 0) {
+      return { ok: false, status: 401, error: "Invalid or unauthorized bearer token" };
+    }
+    const expected = loadHubTokenFn();
     if (!expected || !verifyStaticHubTokenDigest(rawToken, expected)) {
       return { ok: false, status: 401, error: "Invalid or unauthorized bearer token" };
     }
-    const matchedMachine = findMatchingMachine({ remoteAddress });
+    let matchedMachine: RemoteMachineRecord | null = null;
+    if (remoteAddress) {
+      const machines = loadMachines();
+      for (const m of machines) {
+        if (verifyMachineSourceIp(remoteAddress, m.host)) {
+          matchedMachine = m;
+          break;
+        }
+      }
+      if (!matchedMachine) {
+        for (const m of machines) {
+          const trimmedHost = m.host.trim();
+          const strippedHost =
+            trimmedHost.startsWith("[") && trimmedHost.endsWith("]")
+              ? trimmedHost.slice(1, -1)
+              : trimmedHost;
+          if (net.isIP(strippedHost) === 0) {
+            const resolved = await lookupIps(strippedHost);
+            if (verifyMachineSourceIp(remoteAddress, m.host, resolved)) {
+              matchedMachine = m;
+              break;
+            }
+          }
+        }
+      }
+    }
+    if (matchedMachine) {
+      if (!matchedMachine.enabled) {
+        log.warn("remote_machine_static_token_disabled", { alias: matchedMachine.alias });
+        return { ok: false, status: 403, error: `Remote machine "${matchedMachine.alias}" is disabled` };
+      }
+      if (!(await checkSourceIp(matchedMachine, remoteAddress))) {
+        log.warn("remote_machine_static_token_source_ip_mismatch", {
+          alias: matchedMachine.alias,
+          expectedHost: matchedMachine.host,
+          remoteAddress: remoteAddress ?? null,
+        });
+        return {
+          ok: false,
+          status: 403,
+          error: `Source IP mismatch for remote machine "${matchedMachine.alias}"`,
+        };
+      }
+    }
     return { ok: true, matchedMachine };
   }
 
@@ -376,7 +428,7 @@ export function createMachinesHandler(opts: MachinesHandlerOptions = {}): Machin
       return {
         count: machines.length,
         machines,
-        ...(!isRemote ? { hubToken: ensureHubTokenFn(), hubWsUrl: wsRes.ok ? wsRes.wsUrl : null } : {}),
+        ...(!isRemote ? { hubToken: loadHubTokenFn(), hubWsUrl: wsRes.ok ? wsRes.wsUrl : null } : {}),
       };
     },
 
@@ -391,7 +443,7 @@ export function createMachinesHandler(opts: MachinesHandlerOptions = {}): Machin
       const wsRes = resolveHubWsUrl();
       sendJson(res, 200, {
         machines: listMachines({ remoteCaller: isRemote }),
-        ...(!isRemote ? { hubToken: ensureHubTokenFn(), hubWsUrl: wsRes.ok ? wsRes.wsUrl : null } : {}),
+        ...(!isRemote ? { hubToken: loadHubTokenFn(), hubWsUrl: wsRes.ok ? wsRes.wsUrl : null } : {}),
       });
       return true;
     },
@@ -406,7 +458,7 @@ export function createMachinesHandler(opts: MachinesHandlerOptions = {}): Machin
           const wsRes = resolveHubWsUrl();
           return {
             machines: listMachines({ remoteCaller: isRemote }),
-            ...(!isRemote ? { hubToken: ensureHubTokenFn(), hubWsUrl: wsRes.ok ? wsRes.wsUrl : null } : {}),
+            ...(!isRemote ? { hubToken: loadHubTokenFn(), hubWsUrl: wsRes.ok ? wsRes.wsUrl : null } : {}),
           };
         }
 
@@ -459,7 +511,7 @@ export function createMachinesHandler(opts: MachinesHandlerOptions = {}): Machin
           }
           const isRemote = ctx.remoteCaller || ctx.isLoopback === false;
           const hubToken = ensureHubTokenFn();
-          const provisioning = await provisionMachineWithHubConfig(normalized.value);
+          const provisioning = await provisionMachineWithHubConfig(normalized.value, plaintextToken);
           log.info("remote_machine_added", {
             alias: normalized.value.alias,
             host: normalized.value.host,
@@ -483,14 +535,31 @@ export function createMachinesHandler(opts: MachinesHandlerOptions = {}): Machin
           if (!aliasCheck.ok) {
             throw makeRpcError("invalid_request", aliasCheck.error);
           }
-          const machines = loadMachines();
-          const machine = machines.find((m) => m.alias === aliasCheck.value);
-          if (!machine) {
+          const current = loadMachines();
+          const idx = current.findIndex((m) => m.alias === aliasCheck.value);
+          if (idx === -1) {
             throw makeRpcError("not_found", `Remote machine "${aliasCheck.value}" not found`);
           }
-          const provisioning = await provisionMachineWithHubConfig(machine);
+          const machine = current[idx]!;
+          const { plaintextToken, tokenHash } = mintRemoteMachineToken();
+          const updated: RemoteMachineRecord = {
+            ...machine,
+            tokenHash,
+          };
+          const provisioning = await provisionMachineWithHubConfig(updated, plaintextToken);
           if (!provisioning.ok) {
             return { ok: false, alias: machine.alias, error: provisioning.error };
+          }
+          const latest = loadMachines();
+          const latestIdx = latest.findIndex((m) => m.alias === aliasCheck.value);
+          if (latestIdx === -1) {
+            throw makeRpcError("not_found", `Remote machine "${aliasCheck.value}" not found`);
+          }
+          const next = [...latest];
+          next[latestIdx] = { ...latest[latestIdx]!, tokenHash };
+          const saved = saveMachines(next);
+          if (!saved.ok) {
+            throw makeRpcError("persist_failed", saved.error);
           }
           return {
             ok: true,
@@ -602,7 +671,7 @@ export function createMachinesHandler(opts: MachinesHandlerOptions = {}): Machin
           const disconnectedPeers = disconnectExisting
             ? (opts.disconnectPeersByMachine?.(aliasCheck.value, "Remote machine token rotated") ?? 0)
             : 0;
-          const provisioning = await provisionMachineWithHubConfig(updated);
+          const provisioning = await provisionMachineWithHubConfig(updated, plaintextToken);
           log.info("remote_machine_token_rotated", {
             alias: aliasCheck.value,
             revokedTokens,

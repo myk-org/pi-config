@@ -19,8 +19,7 @@ import { createLogger } from "../shared/logger.js";
 import {
   DEFAULT_REMOTE_MAX_PEERS,
   DEFAULT_SSH_PORT,
-  buildSshBaseArgs,
-  formatSshDestination,
+  buildMachineSshCommand,
   validateRemoteMachineAlias,
   type ProvisionRemoteHubConfigResult,
   type RedactedRemoteMachineRecord,
@@ -195,7 +194,7 @@ async function showMachineDetailModal(
   hubWsUrl: string | null,
   lastProbe?: RemoteMachineProbeResult,
 ): Promise<void> {
-  const sshPreview = ["ssh", ...buildSshBaseArgs(machine), formatSshDestination(machine)].join(" ");
+  const sshPreview = buildMachineSshCommand(machine, { includeIdentityFile: true });
   const detail: Array<[string, string]> = [
     ["Alias", sanitizePeerText(machine.alias, 32)],
     ["Status", machine.enabled ? "enabled" : "disabled"],
@@ -398,11 +397,12 @@ export async function openComsMachinesOverlay(
             action = { kind: "rotate", machine: row };
             return "close";
           }
+          if (matchesOverlayKey(key, "x") && row) {
+            reselectId = row.id;
+            action = { kind: "remove", machine: row };
+            return "close";
+          }
           return false;
-        },
-        onX: (row) => {
-          reselectId = row.id;
-          action = { kind: "remove", machine: row };
         },
         onSelect: (row) => {
           reselectId = row.id;

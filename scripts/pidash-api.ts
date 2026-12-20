@@ -87,11 +87,11 @@ import { TaskStore, resolveStorePath } from "../extensions/pitasks/task-store.ts
 import { readDurableCronStoreOutcome } from "../extensions/orchestrator/cron-store.ts";
 import {
   SETTINGS_KEYS,
-  ensurePiWsHubToken,
   findSettingsFile,
   getCachedSettingsLayers,
   getEffectiveSettingsLayers,
   getHostResources,
+  getPiWsHubToken,
   getSetting,
   parseSettingInput,
   parseSettingsFile,
@@ -729,7 +729,7 @@ export function collectMachines(
   return {
     count: machines.length,
     machines,
-    hubToken: ensurePiWsHubToken(cwd),
+    hubToken: getPiWsHubToken(cwd),
     hubWsUrl: probeTarget.ok ? probeTarget.wsUrl : null,
   };
 }
@@ -3803,7 +3803,7 @@ export function createPidashApiRouter(deps: PidashApiDeps) {
           const tasksRes = collectTasks(cwd, sessionParam, "all", env);
           const agents = collectAgents(deps, sessionParam, cwd, { remoteCaller });
           const crons = collectCrons(cwd);
-          const settingsAll = collectSettings(cwd, null, null);
+          const settingsAll = collectSettings(cwd, null, null, { remoteCaller });
           const settingsOverrides = settingsAll.settings.filter((s) => s.source !== "D");
           const memory = collectMemory(cwd, deps, { remoteCaller });
           const review = collectReview(cwd);

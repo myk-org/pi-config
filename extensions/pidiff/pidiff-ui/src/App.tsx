@@ -214,6 +214,35 @@ export function App() {
   const [hunkSeparators, setHunkSeparators] = useState<"line-info" | "line-info-basic" | "metadata" | "simple">("line-info");
   const [fontSize, setFontSize] = useState(13);
   const [theme, setTheme] = useState<string>("pierre-dark");
+  const [copiedAttachCmd, setCopiedAttachCmd] = useState(false);
+  const copiedAttachTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => {
+    setCopiedAttachCmd(false);
+    if (copiedAttachTimerRef.current) {
+      clearTimeout(copiedAttachTimerRef.current);
+      copiedAttachTimerRef.current = null;
+    }
+    return () => {
+      if (copiedAttachTimerRef.current) {
+        clearTimeout(copiedAttachTimerRef.current);
+        copiedAttachTimerRef.current = null;
+      }
+    };
+  }, [activeSession?.sessionId, activeSession?.remoteAttachCommand]);
+
+  const handleCopyAttachCmd = useCallback(() => {
+    const cmd = activeSession?.remoteAttachCommand;
+    if (!cmd) return;
+    navigator.clipboard?.writeText(cmd).then(() => {
+      setCopiedAttachCmd(true);
+      if (copiedAttachTimerRef.current) clearTimeout(copiedAttachTimerRef.current);
+      copiedAttachTimerRef.current = setTimeout(() => {
+        setCopiedAttachCmd(false);
+        copiedAttachTimerRef.current = null;
+      }, 1500);
+    }).catch(() => {});
+  }, [activeSession?.remoteAttachCommand]);
 
   const scrollRef = useRef<HTMLDivElement>(null);
   const explorer = useExplorerWidth(280, 180, 600);
@@ -318,6 +347,17 @@ export function App() {
               >
                 {activeSession.machine ? `remote · ${activeSession.machine}` : "remote"}
               </span>
+            )}
+            {activeSession?.remote === true && activeSession.remoteAttachCommand && (
+              <button
+                type="button"
+                data-pidiff-remote-attach={activeSession.remoteAttachCommand}
+                title={activeSession.remoteAttachCommand}
+                onClick={handleCopyAttachCmd}
+                className="inline-flex items-center gap-1 rounded border border-indigo-500/40 bg-indigo-500/10 hover:bg-indigo-500/20 px-1.5 py-0.5 text-[10px] font-medium text-indigo-300 transition-colors cursor-pointer"
+              >
+                {copiedAttachCmd ? "Copied" : "Copy SSH"}
+              </button>
             )}
             {activeSession && (
               <div className="flex items-center gap-1.5">

@@ -50,6 +50,7 @@ export interface PiSession {
   peerName?: string;
   remote?: boolean;
   machine?: string | null;
+  remoteAttachCommand?: string | null;
 }
 
 export interface ReviewCommentReply {

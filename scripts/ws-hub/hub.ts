@@ -300,20 +300,10 @@ function canReplaceExistingPeer(
 function buildSessionRecord(
   msg: WsHubHelloMessage,
   meta: WsHubConnectionMeta,
-  resolveStaticHubMachine?: WsHubOptions["resolveStaticHubMachine"],
 ): WsHubSessionRecord {
   const nowIso = new Date().toISOString();
   if (meta.staticHubAuth === true) {
-    const matchedMachine =
-      meta.remoteMachine ??
-      resolveStaticHubMachine?.({
-        remoteAddress: meta.remoteAddress,
-        hostname: msg.hostname ?? msg.machine,
-      }) ??
-      null;
-    if (matchedMachine && !meta.remoteMachine) {
-      meta.remoteMachine = matchedMachine;
-    }
+    const matchedMachine = meta.remoteMachine ?? null;
     const machineLabel = matchedMachine
       ? matchedMachine.alias
       : sanitizeRemoteHostnameToAlias(msg.hostname ?? msg.machine);
@@ -825,6 +815,23 @@ export function createWsHub(opts: WsHubOptions = {}): WsHub {
             return;
           }
 
+          if (meta.staticHubAuth === true && !meta.remoteMachine) {
+            const claimedHostname =
+              typeof msg.hostname === "string" && msg.hostname.trim() ? msg.hostname : msg.machine;
+            const configuredMachine = claimedHostname
+              ? opts.resolveStaticHubMachine?.({ hostname: claimedHostname }) ?? null
+              : null;
+            if (configuredMachine) {
+              log.warn("ws_hub_static_token_configured_machine_rejected", {
+                sessionId: msg.sessionId,
+                claimedHostname,
+                matchedAlias: configuredMachine.alias,
+              });
+              ws.close(4003, "Configured remote machine must authenticate with its machine token");
+              return;
+            }
+          }
+
           const existing = peers.get(msg.sessionId);
           if (existing && existing !== conn) {
             if (!canReplaceExistingPeer(existing, meta, msg.sessionId)) {
@@ -863,7 +870,7 @@ export function createWsHub(opts: WsHubOptions = {}): WsHub {
           conn.sessionId = msg.sessionId;
           peers.set(msg.sessionId, conn);
 
-          const sessionRecord = buildSessionRecord(msg, meta, opts.resolveStaticHubMachine);
+          const sessionRecord = buildSessionRecord(msg, meta);
           for (const handler of handlers.values()) {
             try {
               handler.onPeerHello?.(sessionRecord, meta);

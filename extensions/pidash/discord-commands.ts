@@ -1656,6 +1656,7 @@ export interface DiscordComsPeerRecord {
   stopped?: boolean;
   remote?: boolean;
   machine?: string | null;
+  attachCommand?: string | null;
 }
 
 export function filterComsPeerChoices(
@@ -1725,6 +1726,13 @@ export function formatComsListResponse(payload: unknown, sessionName?: string | 
     const remoteBadge = peer.remote === true ? (peer.machine ? ` · [remote · ${peer.machine}]` : " · [remote]") : "";
     const purpose = peer.purpose ? ` — ${truncateLine(peer.purpose, 70)}` : "";
     lines.push(truncateLine(`• **${name}** (${status}${ctx}${q}${sandbox}${remoteBadge})${model}${purpose}`, 240));
+    const attachCmd =
+      peer.remote === true && typeof peer.attachCommand === "string"
+        ? peer.attachCommand.replace(/[\r\n`]+/g, " ").trim()
+        : "";
+    if (attachCmd) {
+      lines.push(`  \`${truncateLine(attachCmd, 230)}\``);
+    }
   }
   for (const peer of stopped) {
     const name = String(peer.name ?? "?").trim();

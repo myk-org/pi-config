@@ -414,7 +414,7 @@ export async function startPiWsServer(opts: StartPiWsServerOptions = {}): Promis
       if (requiredRole === "peer") {
         return machinesHandler
           .verifyBearerToken(rawBearer, req.socket.remoteAddress)
-          .then((machineAuth): AuthorizeResult => {
+          .then(async (machineAuth): Promise<AuthorizeResult> => {
             if (machineAuth.ok) {
               const machine = machineAuth.machine;
               return {
@@ -437,7 +437,7 @@ export async function startPiWsServer(opts: StartPiWsServerOptions = {}): Promis
               };
             }
             if (machineAuth.status === 401) {
-              const staticAuth = machinesHandler.verifyStaticHubToken(rawBearer, req.socket.remoteAddress);
+              const staticAuth = await machinesHandler.verifyStaticHubToken(rawBearer, req.socket.remoteAddress);
               if (staticAuth.ok) {
                 const matched = staticAuth.matchedMachine;
                 return {
@@ -457,6 +457,9 @@ export async function startPiWsServer(opts: StartPiWsServerOptions = {}): Promis
                     : null,
                   staticHubAuth: true,
                 };
+              }
+              if (staticAuth.status === 403) {
+                return { ok: false, status: 403, error: staticAuth.error };
               }
             }
             return { ok: false, status: machineAuth.status, error: machineAuth.error };

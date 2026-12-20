@@ -43,16 +43,24 @@ import {
 } from "../../../extensions/orchestrator/project-settings.ts";
 import { createDaemonClient, spawnDaemon } from "../../../extensions/shared/daemon-manager.ts";
 import { createLogger } from "../../../extensions/shared/logger.ts";
+import { createWsHubClient, type WsHubClient } from "../../../extensions/shared/ws-hub-client.ts";
+import { registerWsHub } from "../../../extensions/ws-hub/index.ts";
+import { formatComsListResponse } from "../../../extensions/pidash/discord-commands.ts";
 import { createPidashApiRouter, type PidashApiDeps } from "../../../scripts/pidash-api.ts";
+import { startPidiffServer, type PidiffServerHandle } from "../../../scripts/pidiff-server.ts";
 import {
   startPiWsServer,
   type PiWsServerHandle,
   type StartPiWsServerOptions,
 } from "../../../scripts/pi-ws-server.ts";
+import { createMachinesHandler } from "../../../scripts/ws-hub/machines-handler.ts";
 
 const servers: PiWsServerHandle[] = [];
+const pidiffServers: PidiffServerHandle[] = [];
+const wsClients: WsHubClient[] = [];
 const sockets: WebSocket[] = [];
 const tmpDirs: string[] = [];
+const cleanupCallbacks: Array<() => void> = [];
 
 function makeTmpDir(prefix: string): string {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
@@ -150,8 +158,17 @@ async function startServer(opts: StartPiWsServerOptions = {}): Promise<PiWsServe
 }
 
 afterEach(async () => {
+  for (const fn of cleanupCallbacks.splice(0)) {
+    try { fn(); } catch {}
+  }
+  for (const client of wsClients.splice(0)) {
+    try { client.close(); } catch {}
+  }
   for (const ws of sockets.splice(0)) {
     try { ws.terminate(); } catch {}
+  }
+  for (const p of pidiffServers.splice(0)) {
+    try { await p.stop(); } catch {}
   }
   for (const s of servers.splice(0)) {
     try { await s.stop(); } catch {}
@@ -161,13 +178,14 @@ afterEach(async () => {
   delete process.env.PI_WS_REMOTE_URL;
   delete process.env.PI_WS_REMOTE_TOKEN;
   delete process.env.PI_WS_HUB_TOKEN;
+  delete process.env.PI_WS_DISABLE;
   for (const dir of tmpDirs.splice(0)) {
     try { fs.rmSync(dir, { recursive: true, force: true }); } catch {}
   }
 });
 
 describe("remote-machines settings isolation & API redaction", () => {
-  it("rejects pi_ws_remote_url, pi_ws_remote_token, and remote_machines in project scope and masks secrets in /api/settings and /api/machines", async () => {
+  it("rejects remote-hub settings in project scope", () => {
     const tmp = makeTmpDir("pi-rm-settings-");
     const repoDir = path.join(tmp, "repo");
     const globalPath = path.join(tmp, "global-settings.json");
@@ -194,13 +212,59 @@ describe("remote-machines settings isolation & API redaction", () => {
     assert.equal(getSetting(repoDir, "pi_ws_remote_url"), "");
     assert.equal(getSetting(repoDir, "pi_ws_remote_token"), "");
     assert.deepEqual(getSetting(repoDir, "remote_machines"), []);
+  });
 
-    // Persist in global scope and verify masking across /api/settings and /api/machines
+  it("masks pi_ws_remote_token in /api/settings once persisted in global scope", async () => {
+    const tmp = makeTmpDir("pi-rm-settings-mask-");
+    const repoDir = path.join(tmp, "repo");
+    const globalPath = path.join(tmp, "global-settings.json");
+    fs.mkdirSync(path.join(repoDir, ".pi"), { recursive: true });
+    setGlobalSettingsPath(globalPath);
+    clearSettingsCache();
+
+    const { machine, plaintextToken } = makeMachine({ identityFile: "/home/user/.ssh/id_ed25519" });
     assert.equal(updateSetting(repoDir, "global", "pi_ws_remote_token", plaintextToken).ok, true);
     assert.equal(updateSetting(repoDir, "global", "remote_machines", [machine]).ok, true);
     clearSettingsCache();
 
-    const deps: PidashApiDeps = {
+    const router = createPidashApiRouter({
+      getPort: () => 19190,
+      getBind: () => "0.0.0.0",
+      getPiClients: () => new Map(),
+      getLivePeers: () => [],
+      getBrowserCount: () => 0,
+      getAsyncAgents: () => [],
+      defaultCwd: repoDir,
+    });
+
+    const settingsRes = await invokeRouter(router, {
+      urlPath: `/api/settings?cwd=${encodeURIComponent(repoDir)}`,
+    });
+    assert.equal(settingsRes.statusCode, 200);
+    const settingsJson = settingsRes.json();
+    const tokenEntry = settingsJson.settings.find((s: any) => s.key === "pi_ws_remote_token");
+    const machinesEntry = settingsJson.settings.find((s: any) => s.key === "remote_machines");
+    assert.ok(tokenEntry);
+    assert.ok(!JSON.stringify(tokenEntry).includes(plaintextToken));
+    assert.ok(String(tokenEntry.effective).includes("••••"));
+    assert.ok(machinesEntry);
+    assert.equal(machinesEntry.effective[0].tokenHash, "sha256:••••");
+    assert.ok(!JSON.stringify(machinesEntry).includes(machine.tokenHash));
+  });
+
+  it("omits tokenHash for all callers while redacting identityFile for remote callers in /api/machines", async () => {
+    const tmp = makeTmpDir("pi-rm-machines-redact-");
+    const repoDir = path.join(tmp, "repo");
+    const globalPath = path.join(tmp, "global-settings.json");
+    fs.mkdirSync(path.join(repoDir, ".pi"), { recursive: true });
+    setGlobalSettingsPath(globalPath);
+    clearSettingsCache();
+
+    const { machine } = makeMachine({ identityFile: "/home/user/.ssh/id_ed25519" });
+    assert.equal(updateSetting(repoDir, "global", "remote_machines", [machine]).ok, true);
+    clearSettingsCache();
+
+    const router = createPidashApiRouter({
       getPort: () => 19190,
       getBind: () => "0.0.0.0",
       getPiClients: () => new Map(),
@@ -225,22 +289,7 @@ describe("remote-machines settings isolation & API redaction", () => {
       getBrowserCount: () => 0,
       getAsyncAgents: () => [],
       defaultCwd: repoDir,
-    };
-    const router = createPidashApiRouter(deps);
-
-    const settingsRes = await invokeRouter(router, {
-      urlPath: `/api/settings?cwd=${encodeURIComponent(repoDir)}`,
     });
-    assert.equal(settingsRes.statusCode, 200);
-    const settingsJson = settingsRes.json();
-    const tokenEntry = settingsJson.settings.find((s: any) => s.key === "pi_ws_remote_token");
-    const machinesEntry = settingsJson.settings.find((s: any) => s.key === "remote_machines");
-    assert.ok(tokenEntry);
-    assert.ok(!JSON.stringify(tokenEntry).includes(plaintextToken));
-    assert.ok(String(tokenEntry.effective).includes("••••"));
-    assert.ok(machinesEntry);
-    assert.equal(machinesEntry.effective[0].tokenHash, "sha256:••••");
-    assert.ok(!JSON.stringify(machinesEntry).includes(machine.tokenHash));
 
     const localMachinesRes = await invokeRouter(router, {
       urlPath: "/api/machines",
@@ -268,6 +317,132 @@ describe("remote-machines settings isolation & API redaction", () => {
     assert.equal("identityFile" in remoteBody.machines[0], false);
     assert.ok(!String(remoteBody.machines[0].sshCommand).includes("-i"));
     assert.ok(!String(remoteBody.machines[0].sshCommand).includes("id_ed25519"));
+  });
+
+  it("redacts pi_ws_hub_token in /api/status for non-loopback callers", async () => {
+    const tmp = makeTmpDir("pi-rm-status-redact-");
+    const repoDir = path.join(tmp, "repo");
+    const globalPath = path.join(tmp, "global-settings.json");
+    fs.mkdirSync(path.join(repoDir, ".pi"), { recursive: true });
+    setGlobalSettingsPath(globalPath);
+    clearSettingsCache();
+
+    const hubToken = "pihub_status_secret_token_9999";
+    assert.equal(updateSetting(repoDir, "global", "pi_ws_hub_token", hubToken).ok, true);
+    clearSettingsCache();
+
+    const router = createPidashApiRouter({
+      getPort: () => 19190,
+      getBind: () => "0.0.0.0",
+      getPiClients: () => new Map(),
+      getLivePeers: () => [],
+      getBrowserCount: () => 0,
+      getAsyncAgents: () => [],
+      defaultCwd: repoDir,
+    });
+
+    const remoteStatus = await invokeRouter(router, {
+      urlPath: `/api/status?cwd=${encodeURIComponent(repoDir)}`,
+      remoteAddress: "10.0.0.55",
+      host: "10.0.0.1:19190",
+    });
+    assert.equal(remoteStatus.statusCode, 200);
+    const remoteBody = remoteStatus.json();
+    assert.equal(JSON.stringify(remoteBody.settings?.overrides).includes(hubToken), false);
+    assert.equal(JSON.stringify(remoteBody).includes(hubToken), false);
+
+    const localStatus = await invokeRouter(router, {
+      urlPath: `/api/status?cwd=${encodeURIComponent(repoDir)}`,
+      remoteAddress: "127.0.0.1",
+      host: "127.0.0.1:19190",
+    });
+    assert.equal(localStatus.statusCode, 200);
+    const localBody = localStatus.json();
+    const localOverride = localBody.settings?.overrides?.find((s: any) => s.key === "pi_ws_hub_token");
+    assert.equal(localOverride?.effective, hubToken);
+    assert.equal(localBody.machines?.hubToken, hubToken);
+  });
+
+  it("does not mint pi_ws_hub_token into global settings on read-only /api/machines or /api/status requests", async () => {
+    const tmp = makeTmpDir("pi-rm-readonly-no-mint-");
+    const repoDir = path.join(tmp, "repo");
+    const globalPath = path.join(tmp, "global-settings.json");
+    fs.mkdirSync(path.join(repoDir, ".pi"), { recursive: true });
+    setGlobalSettingsPath(globalPath);
+    clearSettingsCache();
+
+    const router = createPidashApiRouter({
+      getPort: () => 19190,
+      getBind: () => "0.0.0.0",
+      getPiClients: () => new Map(),
+      getLivePeers: () => [],
+      getBrowserCount: () => 0,
+      getAsyncAgents: () => [],
+      defaultCwd: repoDir,
+    });
+
+    const machinesRes = await invokeRouter(router, {
+      urlPath: "/api/machines",
+      remoteAddress: "127.0.0.1",
+      host: "127.0.0.1:19190",
+    });
+    assert.equal(machinesRes.statusCode, 200);
+
+    const statusRes = await invokeRouter(router, {
+      urlPath: `/api/status?cwd=${encodeURIComponent(repoDir)}`,
+      remoteAddress: "127.0.0.1",
+      host: "127.0.0.1:19190",
+    });
+    assert.equal(statusRes.statusCode, 200);
+
+    assert.equal(fs.existsSync(globalPath), false);
+    assert.equal(getSetting(repoDir, "pi_ws_hub_token"), "");
+  });
+
+  it("createMachinesHandler read-only routes do not invoke ensureHubToken when loadHubToken returns empty", async () => {
+    let ensureCalled = 0;
+    const handler = createMachinesHandler({
+      loadMachines: () => [],
+      loadHubToken: () => "",
+      ensureHubToken: () => {
+        ensureCalled++;
+        return "pihub_should_not_be_minted";
+      },
+      getHubBind: () => "10.0.0.1",
+      getHubPort: () => 19192,
+    });
+
+    let httpStatus = 0;
+    let httpBody = "";
+    const req = { method: "GET" } as IncomingMessage;
+    const res = {
+      writeHead(code: number) { httpStatus = code; },
+      end(chunk?: string | Buffer) { if (chunk !== undefined) httpBody += String(chunk); },
+    } as unknown as ServerResponse;
+
+    const handled = handler.onHttpRoute!(
+      new URL("http://127.0.0.1:19192/api/machines"),
+      req,
+      res,
+      { remoteCaller: false, isLoopback: true },
+    );
+    assert.equal(handled, true);
+    assert.equal(httpStatus, 200);
+    assert.equal(JSON.parse(httpBody).hubToken, "");
+
+    const rpcRes: any = await handler.onRpc!(
+      {
+        callerRole: "client",
+        remoteCaller: false,
+        isLoopback: true,
+        broadcastEvent: () => {},
+        callPeerRpc: async () => { throw new Error("unused"); },
+        forwardToPeer: async () => { throw new Error("unused"); },
+      },
+      { type: "rpc.request", msgId: "list-1", domain: "machines", method: "machines.list", params: {} },
+    );
+    assert.equal(rpcRes.hubToken, "");
+    assert.equal(ensureCalled, 0);
   });
 });
 
@@ -631,7 +806,7 @@ describe("remote-machines security & lifecycle regressions (#1895)", () => {
     assert.equal(server.tokenStore.verify(peerToken2.token, "peer"), null);
   });
 
-  it("createHubLeaseWatchdog resets on recovery, fires onLeaseExpired past leaseMs, and stops cleanly", async () => {
+  it("createHubLeaseWatchdog resets unreachable timer when hub recovers before leaseMs", async () => {
     let clock = 1_000;
     let reachable = false;
     let expiredCalls = 0;
@@ -647,32 +822,50 @@ describe("remote-machines security & lifecycle regressions (#1895)", () => {
     await wd.tick(); // fail_since = 1000
     clock = 6_000;
     await wd.tick(); // 5s unreachable < 10s
-    assert.equal(expiredCalls, 0);
-
-    // Hub recovers -> resets failure timer
     reachable = true;
     clock = 7_000;
-    await wd.tick();
-    assert.equal(expiredCalls, 0);
-
-    // Hub drops again -> expires after full 10s
+    await wd.tick(); // recovery resets fail_since
     reachable = false;
     clock = 8_000;
-    await wd.tick(); // fail_since = 8000
-    clock = 18_000;
+    await wd.tick(); // new fail_since = 8000
+    clock = 17_999;
+    await wd.tick(); // 9.999s since new outage < 10s
+    assert.equal(expiredCalls, 0);
+  });
+
+  it("createHubLeaseWatchdog fires onLeaseExpired when hub remains unreachable past leaseMs", async () => {
+    let clock = 1_000;
+    let expiredCalls = 0;
+    const wd = createHubLeaseWatchdog({
+      leaseMs: 10_000,
+      probeHub: async () => false,
+      onLeaseExpired: () => { expiredCalls++; },
+      healthyIntervalMs: 50,
+      initialBackoffMs: 50,
+      now: () => clock,
+    });
+
+    await wd.tick(); // fail_since = 1000
+    clock = 11_000;
     await wd.tick(); // 10s >= 10s -> expires
     assert.equal(expiredCalls, 1);
+  });
 
-    // Stopped watchdog never fires again
-    const wd2 = createHubLeaseWatchdog({
+  it("createHubLeaseWatchdog does not fire onLeaseExpired after stop()", async () => {
+    let clock = 1_000;
+    let expiredCalls = 0;
+    const wd = createHubLeaseWatchdog({
       leaseMs: 100,
       probeHub: async () => false,
       onLeaseExpired: () => { expiredCalls++; },
       now: () => clock,
     });
-    wd2.stop();
-    await wd2.tick();
-    assert.equal(expiredCalls, 1);
+
+    wd.stop();
+    await wd.tick();
+    clock = 5_000;
+    await wd.tick();
+    assert.equal(expiredCalls, 0);
   });
 
   it("probeHubHealthUrl returns true on valid 200 pi-ws-server health and false on non-200 or network error", async () => {
@@ -1243,5 +1436,464 @@ describe("static pi_ws_hub_token & automatic SSH remote provisioning (#1895)", (
     assert.equal(merged.custom_keep, "preserve-me");
     assert.equal(merged.pi_ws_remote_url, hubWsUrl);
     assert.equal(merged.pi_ws_remote_token, hubToken);
+  });
+});
+
+describe("per-machine provisioning, auth revocation, remote-hub guard, and remote attach surfaces", () => {
+  const localRpcCtx = {
+    callerRole: "client" as const,
+    remoteCaller: false,
+    isLoopback: true,
+    broadcastEvent: () => {},
+    callPeerRpc: async () => { throw new Error("unused"); },
+    forwardToPeer: async () => { throw new Error("unused"); },
+  };
+
+  it("machines.add provisions the machine's unique plaintextToken rather than pi_ws_hub_token", async () => {
+    let machines: RemoteMachineRecord[] = [];
+    const provisionedTokens: string[] = [];
+    const sharedHubToken = "pihub_shared_static_secret_1111";
+
+    const handler = createMachinesHandler({
+      loadMachines: () => machines,
+      saveMachines: (next) => {
+        machines = next;
+        return { ok: true };
+      },
+      getHubBind: () => "10.0.0.1",
+      getHubPort: () => 19192,
+      ensureHubToken: () => sharedHubToken,
+      provisionMachineFn: async (_machine, hubWsUrl, token) => {
+        provisionedTokens.push(token);
+        return { ok: true, remoteSettingsPath: "/home/worker/.pi/pi-config-settings.json", hubWsUrl };
+      },
+    });
+
+    const addRes: any = await handler.onRpc!(localRpcCtx, {
+      type: "rpc.request",
+      msgId: "add-1",
+      domain: "machines",
+      method: "machines.add",
+      params: { alias: "gpu-add", host: "10.0.0.42", user: "worker", backend: "podman" },
+    });
+
+    assert.equal(addRes.ok, true);
+    assert.equal(provisionedTokens.length, 1);
+    assert.equal(provisionedTokens[0], addRes.plaintextToken);
+    assert.notEqual(provisionedTokens[0], sharedHubToken);
+    assert.equal(verifyMachineToken(provisionedTokens[0]!, machines[0]!.tokenHash), true);
+  });
+
+  it("machines.rotate_token provisions the newly rotated per-machine token rather than pi_ws_hub_token", async () => {
+    const initial = makeMachine({ alias: "gpu-rot", host: "10.0.0.42", user: "worker" });
+    let machines: RemoteMachineRecord[] = [initial.machine];
+    const provisionedTokens: string[] = [];
+    const sharedHubToken = "pihub_shared_static_secret_2222";
+
+    const handler = createMachinesHandler({
+      loadMachines: () => machines,
+      saveMachines: (next) => {
+        machines = next;
+        return { ok: true };
+      },
+      getHubBind: () => "10.0.0.1",
+      getHubPort: () => 19192,
+      loadHubToken: () => sharedHubToken,
+      ensureHubToken: () => sharedHubToken,
+      provisionMachineFn: async (_machine, hubWsUrl, token) => {
+        provisionedTokens.push(token);
+        return { ok: true, remoteSettingsPath: "/home/worker/.pi/pi-config-settings.json", hubWsUrl };
+      },
+    });
+
+    const rotRes: any = await handler.onRpc!(localRpcCtx, {
+      type: "rpc.request",
+      msgId: "rot-provision-1",
+      domain: "machines",
+      method: "machines.rotate_token",
+      params: { alias: "gpu-rot" },
+    });
+
+    assert.equal(rotRes.ok, true);
+    assert.equal(provisionedTokens.length, 1);
+    assert.equal(provisionedTokens[0], rotRes.plaintextToken);
+    assert.notEqual(provisionedTokens[0], sharedHubToken);
+    assert.notEqual(provisionedTokens[0], initial.plaintextToken);
+    assert.equal(verifyMachineToken(provisionedTokens[0]!, machines[0]!.tokenHash), true);
+  });
+
+  it("machines.sync persists a newly minted tokenHash only when SSH provisioning succeeds", async () => {
+    const initial = makeMachine({ alias: "gpu-sync", host: "10.0.0.42", user: "worker" });
+    const originalHash = initial.machine.tokenHash;
+    let machines: RemoteMachineRecord[] = [initial.machine];
+    let shouldSucceed = false;
+    let lastProvisionedToken = "";
+
+    const handler = createMachinesHandler({
+      loadMachines: () => machines,
+      saveMachines: (next) => {
+        machines = next;
+        return { ok: true };
+      },
+      getHubBind: () => "10.0.0.1",
+      getHubPort: () => 19192,
+      provisionMachineFn: async (_machine, hubWsUrl, token) => {
+        lastProvisionedToken = token;
+        if (!shouldSucceed) return { ok: false, error: "ssh unreachable" };
+        return { ok: true, remoteSettingsPath: "/home/worker/.pi/pi-config-settings.json", hubWsUrl };
+      },
+    });
+
+    const failRes: any = await handler.onRpc!(localRpcCtx, {
+      type: "rpc.request",
+      msgId: "sync-fail",
+      domain: "machines",
+      method: "machines.sync",
+      params: { alias: "gpu-sync" },
+    });
+    assert.equal(failRes.ok, false);
+    assert.equal(machines[0]!.tokenHash, originalHash);
+
+    shouldSucceed = true;
+    const okRes: any = await handler.onRpc!(localRpcCtx, {
+      type: "rpc.request",
+      msgId: "sync-ok",
+      domain: "machines",
+      method: "machines.sync",
+      params: { alias: "gpu-sync" },
+    });
+    assert.equal(okRes.ok, true);
+    assert.notEqual(machines[0]!.tokenHash, originalHash);
+    assert.notEqual(lastProvisionedToken, initial.plaintextToken);
+    assert.equal(verifyMachineToken(lastProvisionedToken, machines[0]!.tokenHash), true);
+  });
+
+  it("verifyStaticHubToken rejects a disabled configured machine's source IP with 403", async () => {
+    const disabled = makeMachine({ alias: "paused-gpu", host: "10.0.0.77", enabled: false });
+    const hubToken = "pihub_static_disabled_check_3333";
+
+    const handler = createMachinesHandler({
+      loadMachines: () => [disabled.machine],
+      loadHubToken: () => hubToken,
+    });
+
+    const result = await handler.verifyStaticHubToken(hubToken, "10.0.0.77");
+    assert.equal(result.ok, false);
+    if (!result.ok) {
+      assert.equal(result.status, 403);
+    }
+  });
+
+  it("/ws/peer with static pi_ws_hub_token closes with 4003 when hello claims a configured machine alias from another IP", async () => {
+    const configured = makeMachine({ alias: "gpu-strict", host: "10.99.88.77", enabled: true });
+    const hubToken = "pihub_static_spoof_check_4444";
+
+    const server = await startServer({
+      isLocalClient: () => false,
+      hubToken,
+      machinesOptions: { loadMachines: () => [configured.machine] },
+    });
+
+    const conn = await connectWsPeer(server.port, hubToken);
+    assert.equal(conn.ok, true);
+    if (!conn.ok) return;
+
+    const closeCodePromise = new Promise<number>((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error("timed out waiting for close 4003")), 3_000);
+      conn.ws.once("close", (code) => {
+        clearTimeout(timer);
+        resolve(code);
+      });
+    });
+
+    conn.ws.send(
+      JSON.stringify({
+        type: "hello",
+        role: "peer",
+        protocolVersion: 1,
+        sessionId: "spoof-static-sess",
+        project: "demo",
+        cwd: "/remote/demo",
+        hostname: "gpu-strict",
+      }),
+    );
+
+    assert.equal(await closeCodePromise, 4003);
+  });
+
+  it("createWsHubClient fires onAuthRevoked once without reconnecting on WS close 4003", async () => {
+    const rec = makeMachine({ alias: "gpu-revoke", host: "127.0.0.1", enabled: true });
+    const server = await startServer({
+      isLocalClient: () => false,
+      machinesOptions: { loadMachines: () => [rec.machine] },
+    });
+
+    const revoked: Array<{ code?: number; statusCode?: number; reason?: string }> = [];
+    let connectAttempts = 0;
+    let welcomeResolve!: () => void;
+    const welcomed = new Promise<void>((r) => { welcomeResolve = r; });
+    let revokedResolve!: () => void;
+    const revokedOnce = new Promise<void>((r) => { revokedResolve = r; });
+
+    const client = createWsHubClient({
+      url: `ws://127.0.0.1:${server.port}/ws/peer`,
+      token: rec.plaintextToken,
+      reconnect: true,
+      createWebSocket: (url, wsOpts) => {
+        connectAttempts++;
+        return new WebSocket(url, wsOpts as any);
+      },
+      hello: {
+        sessionId: "revoke-close-sess",
+        project: "demo",
+        cwd: "/remote/demo",
+      },
+      onAuthRevoked: (info) => {
+        revoked.push(info);
+        revokedResolve();
+      },
+    });
+    wsClients.push(client);
+    client.onWelcome(() => welcomeResolve());
+    client.connect();
+
+    await welcomed;
+    assert.equal(server.hub.disconnectPeersByMachine("gpu-revoke", "Remote machine revoked"), 1);
+    await revokedOnce;
+    await new Promise((r) => setTimeout(r, 600));
+
+    assert.equal(revoked.length, 1);
+    assert.equal(revoked[0]?.code, 4003);
+    assert.equal(connectAttempts, 1);
+    assert.equal(client.isConnected(), false);
+  });
+
+  it("createWsHubClient fires onAuthRevoked once without reconnecting on HTTP 401/403 upgrade rejection", async () => {
+    const disabled = makeMachine({ alias: "gpu-http-reject", host: "127.0.0.1", enabled: false });
+    const server = await startServer({
+      isLocalClient: () => false,
+      machinesOptions: { loadMachines: () => [disabled.machine] },
+    });
+
+    const revoked: Array<{ code?: number; statusCode?: number; reason?: string }> = [];
+    let connectAttempts = 0;
+    let revokedResolve!: () => void;
+    const revokedOnce = new Promise<void>((r) => { revokedResolve = r; });
+
+    const client = createWsHubClient({
+      url: `ws://127.0.0.1:${server.port}/ws/peer`,
+      token: disabled.plaintextToken,
+      reconnect: true,
+      createWebSocket: (url, wsOpts) => {
+        connectAttempts++;
+        return new WebSocket(url, wsOpts as any);
+      },
+      hello: {
+        sessionId: "revoke-http-sess",
+        project: "demo",
+        cwd: "/remote/demo",
+      },
+      onAuthRevoked: (info) => {
+        revoked.push(info);
+        revokedResolve();
+      },
+    });
+    wsClients.push(client);
+    client.connect();
+
+    await revokedOnce;
+    await new Promise((r) => setTimeout(r, 600));
+
+    assert.equal(revoked.length, 1);
+    assert.equal(revoked[0]?.statusCode, 403);
+    assert.equal(connectAttempts, 1);
+    assert.equal(client.isConnected(), false);
+  });
+
+  it("registerWsHub never probes or spawns a local daemon when remote-hub target fails resolution", async () => {
+    const tmp = makeTmpDir("pi-ws-remote-guard-");
+    const globalPath = path.join(tmp, "global-settings.json");
+    setGlobalSettingsPath(globalPath);
+    clearSettingsCache();
+    assert.equal(updateSetting(tmp, "global", "pi_ws_remote_url", "ws://10.0.0.5:19192/ws/peer").ok, true);
+    clearSettingsCache();
+
+    const prevSubagentChild = process.env.PI_SUBAGENT_CHILD;
+    const prevOneshot = process.env.PI_ONESHOT;
+    delete process.env.PI_SUBAGENT_CHILD;
+    delete process.env.PI_ONESHOT;
+    process.env.PI_WS_DISABLE = "1";
+    cleanupCallbacks.push(() => {
+      if (prevSubagentChild === undefined) delete process.env.PI_SUBAGENT_CHILD;
+      else process.env.PI_SUBAGENT_CHILD = prevSubagentChild;
+      if (prevOneshot === undefined) delete process.env.PI_ONESHOT;
+      else process.env.PI_ONESHOT = prevOneshot;
+    });
+
+    let probeCalls = 0;
+    let spawnCalls = 0;
+    const eventHandlers = new Map<string, Array<(...args: any[]) => any>>();
+    const daemonExecutors = new Map<string, (action: string, ctx: any, opts?: any) => Promise<any>>();
+    const fakePi = {
+      on(event: string, fn: (...args: any[]) => any) {
+        const list = eventHandlers.get(event) ?? [];
+        list.push(fn);
+        eventHandlers.set(event, list);
+      },
+      registerCommand() {},
+      sendMessage() {},
+      sendUserMessage() {},
+      events: {
+        on() {},
+        emit(ev: string, payload: any) {
+          if (ev === "daemon:register-handler" && payload?.name && typeof payload?.execute === "function") {
+            daemonExecutors.set(payload.name, payload.execute);
+          }
+        },
+      },
+    } as any;
+
+    registerWsHub(fakePi, {
+      probeHealthFn: async () => {
+        probeCalls++;
+        return null;
+      },
+      spawnDaemonFn: () => {
+        spawnCalls++;
+      },
+    });
+    cleanupCallbacks.push(() => {
+      for (const fn of eventHandlers.get("session_shutdown") ?? []) fn();
+    });
+
+    const fakeCtx = {
+      cwd: tmp,
+      hasUI: true,
+      ui: { notify() {} },
+      sessionManager: { getSessionId: () => "remote-guard-sess" },
+    };
+
+    for (const fn of eventHandlers.get("session_start") ?? []) {
+      await fn({ reason: "startup" }, fakeCtx);
+    }
+    const piWsExec = daemonExecutors.get("pi-ws");
+    assert.ok(piWsExec);
+    const startRes = await piWsExec("start", fakeCtx, { notifyProgress: false });
+    assert.equal(startRes.ok, false);
+    assert.equal(probeCalls, 0);
+    assert.equal(spawnCalls, 0);
+  });
+
+  it("startPidiffServer attaches remoteAttachCommand for configured remote peers with loopback-only identityFile", async () => {
+    const tmp = makeTmpDir("pi-pidiff-remote-attach-");
+    const globalPath = path.join(tmp, "global-settings.json");
+    setGlobalSettingsPath(globalPath);
+    clearSettingsCache();
+
+    const rec = makeMachine({
+      alias: "gpu-diff",
+      host: "100.64.0.15",
+      port: 2222,
+      user: "worker",
+      backend: "podman",
+      identityFile: "/home/user/.ssh/id_diff_key",
+    });
+    assert.equal(updateSetting(tmp, "global", "remote_machines", [rec.machine]).ok, true);
+    clearSettingsCache();
+
+    const server = await startServer({
+      isLocalClient: (req) => req.url?.startsWith("/ws/client") === true,
+      machinesOptions: { loadMachines: () => [rec.machine] },
+    });
+    const clientToken = server.tokenStore.mint({ role: "client" });
+
+    const peerClient = createWsHubClient({
+      url: `ws://127.0.0.1:${server.port}/ws/peer`,
+      token: rec.plaintextToken,
+      hello: {
+        sessionId: "remote-diff-peer-1",
+        project: "demo",
+        cwd: "/workspace/demo",
+        capabilities: ["session", "diff"],
+      },
+    });
+    wsClients.push(peerClient);
+    peerClient.handleRpc("diff", "diff.worktrees", async () => ({
+      cwd: "/workspace/demo",
+      branch: "main",
+      repo: "demo",
+      worktrees: [{ path: "/workspace/demo", branch: "main", head: "abc123", isMain: true }],
+      sandbox: "podman",
+      containerName: "pi-peer-demo-worker",
+      peerName: "worker",
+    }));
+
+    await new Promise<void>((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error("timed out waiting for peer welcome")), 3_000);
+      peerClient.onWelcome(() => {
+        clearTimeout(timer);
+        resolve();
+      });
+      peerClient.connect();
+    });
+
+    let simulateLocalBrowser = true;
+    const pidiff = await startPidiffServer({
+      port: 0,
+      bind: "127.0.0.1",
+      wsHubUrl: `ws://127.0.0.1:${server.port}/ws/client`,
+      wsHubToken: clientToken.token,
+      registerPidFile: false,
+      registerSignalHandlers: false,
+      isLocalClient: () => simulateLocalBrowser,
+    });
+    pidiffServers.push(pidiff);
+
+    const deadline = Date.now() + 3_000;
+    while (Date.now() < deadline && pidiff.getSessions().length === 0) {
+      await new Promise((r) => setTimeout(r, 25));
+    }
+    assert.equal(pidiff.getSessions().length, 1);
+
+    const localSessions = await httpReq(pidiff.port, "GET", "/api/sessions");
+    assert.equal(localSessions.status, 200);
+    const localCmd = String(localSessions.body[0]?.remoteAttachCommand ?? "");
+    assert.ok(localCmd.includes("-i /home/user/.ssh/id_diff_key"));
+    assert.ok(localCmd.includes("podman exec -it 'pi-peer-demo-worker' bash"));
+
+    simulateLocalBrowser = false;
+    const remoteSessions = await httpReq(pidiff.port, "GET", "/api/sessions");
+    assert.equal(remoteSessions.status, 200);
+    const remoteCmd = String(remoteSessions.body[0]?.remoteAttachCommand ?? "");
+    assert.ok(remoteCmd.includes("worker@100.64.0.15"));
+    assert.ok(remoteCmd.includes("podman exec -it 'pi-peer-demo-worker' bash"));
+    assert.equal(remoteCmd.includes(" -i "), false);
+    assert.equal(remoteCmd.includes("id_diff_key"), false);
+  });
+
+  it("formatComsListResponse renders a copyable attachCommand for live remote peers", () => {
+    const attachCmd = "ssh -F /dev/null -p 2222 worker@100.64.0.9 -t \"podman exec -it 'pi-peer-demo-worker' bash\"";
+    const output = formatComsListResponse(
+      {
+        ownProject: "demo",
+        peers: [
+          {
+            name: "remote-worker",
+            project: "demo",
+            busy: false,
+            remote: true,
+            machine: "gpu-box",
+            container: "pi-peer-demo-worker",
+            attachCommand: attachCmd,
+          },
+        ],
+        stoppedPeers: [],
+      },
+      "main-session",
+    );
+
+    assert.ok(output.includes("remote-worker"));
+    assert.ok(output.includes("[remote · gpu-box]"));
+    assert.ok(output.includes(`\`${attachCmd}\``));
   });
 });
