@@ -548,6 +548,9 @@ export async function runSingleAgent(
   let issuedConfirmBridge: IssuedConfirmBridgeToken | undefined;
   try {
     issuedConfirmBridge = issueConfirmBridgeToken?.(agentName, cwd, signal);
+    if (issuedConfirmBridge?.tokenReady) {
+      await issuedConfirmBridge.tokenReady;
+    }
   } catch (err) {
     log.warn("confirm_bridge_issue_failed", {
       agent: agentName,

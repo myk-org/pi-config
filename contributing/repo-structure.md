@@ -117,21 +117,20 @@ pi-config/
 │   │   ├── project-settings.ts        # Deep settings store — schema-driven validation/parsing (settings-keys.json), legacy .jsonc migration, single coordinated cache, source detection, and locked atomic persistence with backups
 │   │   ├── situation-report.ts        # Token-budgeted memory context for system prompts and pre-compaction standing memory context
 │   │   ├── subagent-child-spec.ts     # Shared sync/async subagent child CLI args, prompt, and env builder
-│   │   ├── subagent-confirm-bridge.ts # Token-authenticated 0o600 Unix-socket bridge forwarding subagent enforcement confirmations to interactive parent UI (#1879)
+│   │   ├── subagent-confirm-bridge.ts # Token-authenticated `pi-ws-server` (`confirm.*` RPC) confirmation bridge forwarding subagent enforcement prompts to interactive parent UI (#1879, #1891)
 │   │   ├── subagent-tool.ts         # Subagent tool + runSingleAgent (async-only enforcement for reviewers)
 │   │   └── utils.ts                 # Shared utilities (getProjectTmpDir, tryGetSystemPromptOptions, etc.)
 │   ├── coms/                        # Inter-agent communication extension (standalone)
 │   │   ├── index.ts                 # Entry point — registers coms
 │   │   ├── coms-wrapper.ts          # On-demand `/coms` controller — drives `ComsPeerRuntime` and `ComsRegistry` directly (lifecycle, reload, inventory, pidash)
 │   │   ├── coms-registry-core.ts    # Pure zero-TUI registry types and helpers (`RegistryRow`, `SupervisionRecord`, `isFreshHeartbeat`, `pickSupervisionRecord`) safe for standalone daemons
-│   │   ├── coms-registry.ts         # Unified peer registry, supervision inventory, socket probes (`probeStaleSocket`, `probeAlive`), and stale/orphan pruning
-│   │   ├── coms-p2p.ts              # Instantiable P2P peer runtime (`createComsPeerRuntime`, sockets, queue drain, tools incl. `coms_local_queue`, inbound queue overlay)
+│   │   ├── coms-registry.ts         # Unified peer registry (`pi-ws-server` peer query + supervision inventory) and stale/orphan record cleanup
+│   │   ├── coms-p2p.ts              # Instantiable P2P peer runtime (`createComsPeerRuntime`, `pi-ws-server` RPC transport, queue drain, tools incl. `coms_local_queue`, inbound queue overlay)
 │   │   ├── coms-shared.ts           # Shared utilities: flag parser, state persistence, active-tool sync, response formatting, inbound bundling
 │   │   ├── coms-peers.ts            # Peer inventory filtering, stopped supervised peer listing, activity log aggregation, table/detail formatting, spawn/kill planning
 │   │   ├── podman-peer-helpers.ts   # Reload-safe TypeScript Podman peer constants, validators, container naming, build status, and async image-resolution helpers (#1568; parity-tested against scripts/podman-peer-image.mjs)
 │   │   ├── coms-peers-ui.ts         # `/coms` interactive overlay (`r` revive, `1`/`2` Roster & Activity Log, `f` scope, `q` queue, multi-select composer/kill, drilldown)
-│   │   ├── coms-describe.ts         # Socket-based peer workload describe RPC client and validator
-│   │   ├── coms-shutdown-client.mjs # Zero-dependency Node ESM client for authenticated graceful supervised RPC peer `shutdown` envelopes (used by `scripts/coms-peer-supervisor.mjs`; typed via `coms-shutdown-client.d.mts`)
+│   │   ├── coms-describe.ts         # `pi-ws-server` peer workload describe RPC client and validator
 │   │   ├── coms-drilldown.ts        # Peer workload drilldown row builders
 │   │   ├── coms-workload.ts         # Active-only peer workload counts and formatting
 │   │   ├── coms-history.ts          # Size-rotated JSONL message history append/query helpers
@@ -293,8 +292,9 @@ pi-config/
 │   │   ├── verify_statuspage.py     # Invariant verifier (generic + strict gated repos)
 │   │   └── e2e-checks.schema.json   # Local E2E check record schema
 │   ├── pi-ws-server.ts             # Zero-UI control-plane WebSocket & HTTP hub daemon (bearer-token auth, lockfile ~/.pi/pi-ws-server.lock) (#1889)
-│   ├── ws-hub/                     # Pluggable pi-ws-server domain handlers (#1889)
+│   ├── ws-hub/                     # Pluggable pi-ws-server domain handlers (#1889, #1891)
 │   │   ├── auth.ts                 # Bearer token store (SHA-256 digests, constant-time verify, TTL mint/revoke)
+│   │   ├── coms-handler.ts         # COMS routing, durable FIFO/priority queues, msg_id dedup, shutdown & confirm.* bridge (#1891)
 │   │   ├── hub.ts                  # Domain handler registry, RPC router, and event broadcaster
 │   │   └── sessions-handler.ts     # Live session & peer registry domain handler
 │   ├── serve-ui.ts                  # Shared static UI serving + auto-build for daemon servers

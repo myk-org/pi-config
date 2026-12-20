@@ -13,8 +13,10 @@ import { withIsolatedComsEnv } from "../helpers/isolated-env.js";
 import { withSubagentChildEnv } from "../helpers/subagent-env.js";
 import { makeTempDir } from "../helpers/temp-dirs.js";
 import { useSupportedPiVersion } from "../helpers/pi-version-env.js";
+import { useTestComsHub } from "../helpers/coms-ws-hub.js";
 
 useSupportedPiVersion();
+useTestComsHub();
 
 type Handler = (...args: any[]) => any;
 interface PeerHarness {

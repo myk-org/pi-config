@@ -24,6 +24,9 @@ import { sanitizePeerText } from "../../../extensions/coms/peer-text.js";
 import { userTargetProblem } from "../../../extensions/coms/coms-peers.js";
 import { withIsolatedComsEnv } from "../helpers/isolated-env.js";
 import { makeTempDir } from "../helpers/temp-dirs.js";
+import { useTestComsHub } from "../helpers/coms-ws-hub.js";
+
+useTestComsHub();
 
 describe("prompt origin pure contracts & anti-spoofing (#1077, #1084)", () => {
 	it("stamps user only for literal true, validates received origin, and handles composer target/trim rules", () => {

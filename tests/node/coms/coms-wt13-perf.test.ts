@@ -1,11 +1,9 @@
 import assert from "node:assert/strict";
 import { afterEach, describe, it } from "node:test";
-import { existsSync, mkdirSync, writeFileSync } from "node:fs";
-import * as net from "node:net";
+import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
 import comsP2p from "../../../extensions/coms/coms-p2p.js";
-import { ComsRegistry } from "../../../extensions/coms/coms-registry.js";
 import { registerComs } from "../../../extensions/coms/coms-wrapper.js";
 import { isComsInboundCustomType, loadPitasks, summarizeTaskList } from "../../../extensions/coms/coms-shared.js";
 import { publishTaskStore, publishWorkloadSources, resetSessionBridge } from "../../../extensions/shared/session-bridge.js";
@@ -14,8 +12,10 @@ import { withIsolatedComsEnv } from "../helpers/isolated-env.js";
 import { withSubagentChildEnv } from "../helpers/subagent-env.js";
 import { makeTempDir } from "../helpers/temp-dirs.js";
 import { useSupportedPiVersion } from "../helpers/pi-version-env.js";
+import { useTestComsHub } from "../helpers/coms-ws-hub.js";
 
 useSupportedPiVersion();
+useTestComsHub();
 
 interface FakePi {
 	tools: Map<string, any>;
@@ -98,7 +98,7 @@ afterEach(async () => {
 	delete (globalThis as any).__piConfigSessionId;
 });
 
-async function startP2pPeer(opts: { name: string; sessionId: string; project?: string; cwd: string; piTasks?: string; hasUI?: boolean; mode?: string }): Promise<FakePi> {
+async function startP2pPeer(opts: { name: string; sessionId: string; piSessionId?: string; project?: string; cwd: string; piTasks?: string; hasUI?: boolean; mode?: string }): Promise<FakePi> {
 	const pi = createFakePi({ cname: opts.name, project: opts.project ?? "default" });
 	startedPeers.push(pi);
 	const prev = process.env.PI_TASKS;
@@ -106,36 +106,39 @@ async function startP2pPeer(opts: { name: string; sessionId: string; project?: s
 	try { withSubagentChildEnv(undefined, () => { comsP2p(pi as any); }); }
 	finally { if (prev === undefined) delete process.env.PI_TASKS; else process.env.PI_TASKS = prev; }
 	(globalThis as any).__piConfigSessionId = opts.sessionId;
-	await pi.handlers.get("session_start")!({}, makeCtx(opts.cwd, opts.sessionId, undefined, { hasUI: opts.hasUI, mode: opts.mode }));
+	await pi.handlers.get("session_start")!({}, makeCtx(opts.cwd, opts.piSessionId ?? opts.sessionId, undefined, { hasUI: opts.hasUI, mode: opts.mode }));
 	return pi;
 }
 
 describe("WT-13 coms & tasks performance/correctness", { concurrency: false }, () => {
-	it("#1239: staleCheckTimer does not leak intervals across stop/start and resolveTarget works cross-project", async () => {
+	it("#1239: keepaliveTimer does not leak intervals across stop/start (and zero legacy staleCheckTimer) and resolveTarget works cross-project", async () => {
 		const { workspace } = makeWorkspace();
 		const pi = createFakePi();
 		startedPeers.push(pi);
 		withSubagentChildEnv(undefined, () => { registerComs(pi as any); });
 
 		const origSet = globalThis.setInterval, origClr = globalThis.clearInterval;
+		const active30s = new Set<any>();
 		const active60s = new Set<any>();
 		(globalThis as any).setInterval = (fn: any, ms?: number, ...args: any[]) => {
 			const h = origSet(fn, ms, ...args);
+			if (ms === 30_000 && typeof fn === "function" && fn.toString().includes("writeLiveRegistry")) active30s.add(h);
 			if (ms === 60_000 && typeof fn === "function" && fn.toString().includes("stale_check")) active60s.add(h);
 			return h;
 		};
-		(globalThis as any).clearInterval = (h: any) => { active60s.delete(h); return origClr(h); };
+		(globalThis as any).clearInterval = (h: any) => { active30s.delete(h); active60s.delete(h); return origClr(h); };
 		try {
 			const ctx = makeCtx(workspace, "wrapper-timer-session");
 			await pi.handlers.get("session_start")!({ reason: "startup" }, ctx);
 			for (let i = 1; i <= 2; i++) {
 				await pi.tools.get("coms_start").execute(`s-${i}`, { cname: "timer-peer", project: "timer-proj" }, undefined, undefined, ctx);
-				assert.equal(active60s.size, 1);
-				await pi.tools.get("coms_stop").execute(`e-${i}`, {}, undefined, undefined, ctx);
+				assert.equal(active30s.size, 1);
 				assert.equal(active60s.size, 0);
+				await pi.tools.get("coms_stop").execute(`e-${i}`, {}, undefined, undefined, ctx);
+				assert.equal(active30s.size, 0);
 			}
 		} finally {
-			for (const h of active60s) origClr(h);
+			for (const h of [...active30s, ...active60s]) origClr(h);
 			globalThis.setInterval = origSet;
 			globalThis.clearInterval = origClr;
 		}
@@ -211,24 +214,6 @@ describe("WT-13 coms & tasks performance/correctness", { concurrency: false }, (
 		await sender.tools.get("coms_send").execute("busy", { target: "card-peer", prompt: "hi" });
 		await new Promise((r) => setTimeout(r, 30));
 		assert.equal(listCalls, 1);
-
-		// Orphan socket pruning
-		const comsDir = makeTempDir("coms-prune-");
-		const socketsDir = join(comsDir, "sockets"), agentsDir = join(comsDir, "projects", "proj-p", "agents");
-		mkdirSync(socketsDir, { recursive: true }); mkdirSync(agentsDir, { recursive: true });
-		const aliveSock = join(socketsDir, "alive.sock"), orphanSock = join(socketsDir, "orphan.sock");
-		writeFileSync(aliveSock, ""); writeFileSync(orphanSock, ""); writeFileSync(`${orphanSock}.ping`, "");
-		const pingSrv = net.createServer((s) => s.destroy());
-		await new Promise<void>((r) => pingSrv.listen(`${aliveSock}.ping`, r));
-		writeFileSync(join(agentsDir, "alive-sess.json"), JSON.stringify({ coms_session_id: "alive-sess", name: "alive", pid: process.pid, endpoint: aliveSock }));
-		try {
-			await new ComsRegistry(comsDir).pruneStaleStartup();
-			assert.equal(existsSync(orphanSock), false);
-			assert.equal(existsSync(`${orphanSock}.ping`), false);
-			assert.equal(existsSync(aliveSock), true);
-		} finally {
-			await new Promise<void>((r) => pingSrv.close(() => r()));
-		}
 	});
 
 	it("#1246/#1248: coms_task_list/get filter completed blockers and delete/update enforce creator & in_progress guards", async () => {

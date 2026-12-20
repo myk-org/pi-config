@@ -22,7 +22,6 @@ import {
   resolveDefaultBaseBranch,
   setBoundedMapEntry,
 } from "../../../scripts/pidiff-git-diff.ts";
-import { startHostPidiffBridge } from "../../../scripts/podman-peer-image.mjs";
 import { findFreePort } from "../../../extensions/pidiff/lockfile.ts";
 import { isolatedChildEnv, isolatedGitEnv } from "../helpers/isolated-env.js";
 import { makeTempDir } from "../helpers/temp-dirs.js";
@@ -79,9 +78,9 @@ interface WsHandle {
   waitFor: (pred: (m: any) => boolean, timeoutMs?: number) => Promise<any>;
 }
 
-function connectWs(url: string): Promise<WsHandle> {
+function connectWs(url: string, headers?: Record<string, string>): Promise<WsHandle> {
   return new Promise((resolveConn, rejectConn) => {
-    const ws = new WebSocket(url);
+    const ws = new WebSocket(url, headers ? { headers } : undefined);
     const messages: any[] = [];
     const waiters: Array<{ pred: (m: any) => boolean; resolve: (m: any) => void; timer: ReturnType<typeof setTimeout> }> = [];
     ws.on("message", (raw) => {
@@ -347,19 +346,10 @@ describe("pidiff-server Podman sandbox live integration (#1542)", () => {
     const evilScript = join(fx.validSb.workspaceDir, "evil.sh");
     const includedCfg = join(fx.validSb.workspaceDir, ".git", "included.cfg");
     const secretFile = join(fx.dir, "host-secret.txt");
-    const bridge = await startHostPidiffBridge(fx.port, { workspacePath: fx.validSb.workspaceDir });
-    const proxy = net.createServer((s) => {
-      const u = net.connect(bridge.socketPath);
-      const done = () => { if (!s.destroyed) s.destroy(); if (!u.destroyed) u.destroy(); };
-      s.on("error", done); u.on("error", done); s.on("close", done); u.on("close", done);
-      s.pipe(u); u.pipe(s);
-    });
+    const bridgeHeader = `b64u:${Buffer.from(realpathSync(fx.validSb.workspaceDir), "utf8").toString("base64url")}`;
     try {
-      await new Promise<void>((r) => proxy.listen(0, "127.0.0.1", r));
-      const pAddr = proxy.address() as { port: number };
-
       // Bridge impersonation of host checkout/sessionId must close with 1008 without disrupting host session
-      const attacker = await connectWs(`ws://127.0.0.1:${pAddr.port}/ws/pi`);
+      const attacker = await connectWs(`ws://127.0.0.1:${fx.port}/ws/pi`, { "X-Pi-Pidiff-Bridge-Workspace": bridgeHeader });
       fx.trackSocket(attacker.ws);
       const closed = new Promise<number>((res) => attacker.ws.once("close", (code) => res(code)));
       attacker.ws.send(JSON.stringify({ type: "register", pid: 999, sessionId: fx.hostSessionId, cwd: fx.repoDir, branch: "main" }));
@@ -434,8 +424,6 @@ describe("pidiff-server Podman sandbox live integration (#1542)", () => {
       assert.equal(diff2.unstaged.find((f: any) => f.name === "README.md")?.unavailableReason, "oversized");
       assert.equal(existsSync(marker), false);
     } finally {
-      await new Promise<void>((r) => proxy.close(() => r()));
-      bridge.close();
       fx.cleanup();
     }
   });

@@ -1,10 +1,13 @@
 import assert from "node:assert/strict";
 import { afterEach, describe, it } from "node:test";
-import { mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { createComsPeerRuntime } from "../../../extensions/coms/coms-p2p.js";
 import { withIsolatedComsEnv } from "../helpers/isolated-env.js";
 import { makeTempDir } from "../helpers/temp-dirs.js";
+import { useTestComsHub } from "../helpers/coms-ws-hub.js";
+
+useTestComsHub();
 
 interface FakePi {
 	tools: Map<string, any>;
@@ -54,40 +57,21 @@ async function startPeer(name: string, sessionId: string): Promise<FakePi> {
 }
 
 describe("coms_queue_inspect, clear, shutdown & fast-reply lifecycle", () => {
-	it("waits for ping worker shutdown removing .ping socket, cleans failed sends without unhandled rejection, and captures fast replies during task creation", async () => {
-		// 1. Ping worker graceful shutdown & socket removal
+	it("cleans failed sends without unhandled rejection and captures fast replies during task creation", async () => {
 		setupWs("coms-qi-shut-");
-		const shutPeer = await startPeer("shutdown", "shutdown-session");
-		const sockets = join(workspace!, "coms", "sockets");
-		for (let i = 0; i < 20 && !readdirSync(sockets).some((f) => f.endsWith(".ping")); i++) await new Promise((r) => setTimeout(r, 25));
-		assert.ok(readdirSync(sockets).some((f) => f.endsWith(".ping")));
-		let finished = false;
-		const p = shutPeer.shutdown?.().then(() => { finished = true; });
-		await Promise.resolve();
-		assert.equal(finished, false);
-		await p;
-		assert.equal(readdirSync(sockets).some((f) => f.endsWith(".ping")), false);
-
-		// 2. Failed send cleans pending outbound without unhandledRejection
+		// 1. Failed send (unknown target) cleans pending outbound without unhandledRejection
 		const sender = await startPeer("sender", "fail-sender");
-		const receiver = await startPeer("receiver", "fail-receiver");
-		const projects = join(workspace!, "coms", "projects");
-		const regPath = join(projects, readdirSync(projects)[0], "agents", "fail-receiver.json");
-		const entry = JSON.parse(readFileSync(regPath, "utf8"));
-		entry.endpoint = join(workspace!, "missing.sock");
-		writeFileSync(regPath, JSON.stringify(entry));
 		const unhandled: unknown[] = [];
 		const onU = (e: unknown) => unhandled.push(e);
 		process.on("unhandledRejection", onU);
 		try {
-			await assert.rejects(sender.tools.get("coms_send").execute("f1", { target: "receiver", prompt: "fail" }));
+			await assert.rejects(sender.tools.get("coms_send").execute("f1", { target: "missing-receiver", prompt: "fail" }));
 			await new Promise((r) => setImmediate(r));
 			assert.deepEqual(unhandled, []);
-			assert.doesNotMatch(JSON.stringify(await sender.tools.get("coms_list").execute("l1", {})), /pending/);
+			assert.equal(sender.tools.has("coms_list"), false);
 		} finally { process.off("unhandledRejection", onU); }
 
-		// 3. Fast reply arriving while task creation is suspended is captured cleanly
-		await receiver.shutdown?.();
+		// 2. Fast reply arriving while task creation is suspended is captured cleanly
 		const fastRecv = await startPeer("fast-recv", "fast-receiver");
 		(fastRecv as any).sendMessage = (message: any) => {
 			queueMicrotask(async () => {

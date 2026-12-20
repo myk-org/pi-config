@@ -2,20 +2,35 @@
  * #1481 — Unit tests for coms-wrapper PiDash bridge (`pidash:coms-peers-request`,
  * `pidash:coms-kill`, tab-isolated `allPeers`) and dreaming PiDash bridge (`pidash:memory-dream-request`).
  */
-import { afterEach, describe, it } from "node:test";
+import { after, afterEach, before, describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import net from "node:net";
+import { mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { createComsPeerRuntime, type ComsPeerRuntime } from "../../../extensions/coms/coms-p2p.ts";
 import { registerComs } from "../../../extensions/coms/coms-wrapper.ts";
 import { registerDreaming } from "../../../extensions/orchestrator/dreaming.ts";
+import { createWsHubClient, type WsHubClient } from "../../../extensions/shared/ws-hub-client.ts";
+import { startPiWsServer, type PiWsServerHandle } from "../../../scripts/pi-ws-server.ts";
 import { withIsolatedComsEnv } from "../helpers/isolated-env.js";
 import { makeTempDir } from "../helpers/temp-dirs.js";
 import { withSubagentChildEnv } from "../helpers/subagent-env.js";
 
+let wsServer: PiWsServerHandle;
+let wsPeerUrl = "";
+const seededClients: WsHubClient[] = [];
 const comsEnvRestorers: Array<() => void> = [];
+
+before(async () => {
+  wsServer = await startPiWsServer({ port: 0, lockfilePath: null, comsQueuePath: null });
+  wsPeerUrl = `ws://127.0.0.1:${wsServer.port}/ws/peer`;
+});
+
+after(async () => {
+  await wsServer?.stop();
+});
+
 afterEach(() => {
+  for (const c of seededClients.splice(0)) c.close();
   for (const restore of comsEnvRestorers.splice(0).reverse()) restore();
 });
 
@@ -99,6 +114,7 @@ async function bootActiveQueuePeer(workspace: string, sessionId: string) {
     deferred: false,
     comsDir,
     sessionId,
+    wsHubUrl: wsPeerUrl,
     allowSubagentChild: true,
     registerSignalHandlers: false,
   });
@@ -115,105 +131,88 @@ async function bootActiveQueuePeer(workspace: string, sessionId: string) {
   };
   await fake.fireLifecycle("session_start", {}, ctx);
   const self = runtime.getSelf();
-  assert.ok(self?.registryFile, "peer wrote registry file");
-  const reg = JSON.parse(readFileSync(self.registryFile, "utf-8"));
-  return { fake, runtime, comsDir, endpoint: reg.endpoint as string };
+  assert.ok(self?.endpoint, "peer registered on pi-ws-server");
+  return { fake, runtime, comsDir, endpoint: self.endpoint, sessionId: self.sessionId };
 }
 
-async function createPromptSender(endpoint: string, senderSession: string, senderName: string, cwd: string) {
+async function createPromptSender(senderSession: string, senderName: string, cwd: string) {
   const received: any[] = [];
-  const sockets: net.Socket[] = [];
-  const srv = net.createServer((sock) => {
-    sockets.push(sock);
-    let buf = "";
-    sock.on("data", (chunk) => {
-      buf += chunk.toString("utf-8");
-      for (;;) {
-        const nl = buf.indexOf("\n");
-        if (nl === -1) break;
-        const line = buf.slice(0, nl);
-        buf = buf.slice(nl + 1);
-        const env = JSON.parse(line);
-        received.push(env);
-        try {
-          sock.write(JSON.stringify({ type: "ack", msg_id: env.msg_id ?? "" }) + "\n");
-        } catch { /* ignore */ }
-      }
-    });
+  const client = createWsHubClient({
+    url: wsPeerUrl,
+    hello: { sessionId: senderSession, project: "test-proj", cwd, cname: senderName, capabilities: ["session", "coms"] },
+    reconnect: false,
   });
-  await new Promise<void>((resolve, reject) => {
-    srv.once("error", reject);
-    srv.listen(endpoint, () => resolve());
+  client.handleRpc("coms", "reply", async (params) => {
+    received.push(params);
+    return { ok: true };
+  });
+  const welcomed = new Promise<void>((resolve) => { client.onWelcome(() => resolve()); });
+  client.connect();
+  await welcomed;
+  await client.rpc("coms", "register", {
+    coms_session_id: senderSession,
+    name: senderName,
+    project: "test-proj",
+    purpose: "",
+    model: "test-model",
+    color: "#88c0d0",
+    pid: process.pid,
+    endpoint: `ws-hub://${senderSession}`,
+    cwd,
+    started_at: new Date().toISOString(),
+    explicit: false,
   });
 
-  const sendPrompt = (receiverEndpoint: string, msgId: string, prompt: string) =>
-    new Promise<any>((resolve, reject) => {
-      const sock = net.createConnection({ path: receiverEndpoint });
-      sockets.push(sock);
-      let buf = "";
-      sock.on("connect", () => {
-        sock.write(
-          JSON.stringify({
-            type: "prompt",
-            msg_id: msgId,
-            sender_session: senderSession,
-            sender_name: senderName,
-            sender_endpoint: endpoint,
-            sender_cwd: cwd,
-            prompt,
-            hops: 0,
-            timestamp: new Date().toISOString(),
-          }) + "\n",
-        );
-      });
-      sock.on("data", (chunk) => {
-        buf += chunk.toString("utf-8");
-        const nl = buf.indexOf("\n");
-        if (nl !== -1) {
-          sock.destroy();
-          resolve(JSON.parse(buf.slice(0, nl)));
-        }
-      });
-      sock.on("error", reject);
-    });
+  const sendPrompt = (targetSessionId: string, msgId: string, prompt: string) =>
+    client.rpc(
+      "coms",
+      "send",
+      {
+        type: "prompt",
+        msg_id: msgId,
+        sender_session: senderSession,
+        sender_name: senderName,
+        sender_endpoint: `ws-hub://${senderSession}`,
+        sender_cwd: cwd,
+        prompt,
+        hops: 0,
+        timestamp: new Date().toISOString(),
+        targetSessionId,
+      },
+      { targetSessionId, msgId },
+    );
 
   const close = () => {
-    for (const s of sockets.splice(0)) {
-      try { s.destroy(); } catch { /* ignore */ }
-    }
-    try { srv.close(); } catch { /* ignore */ }
+    client.close();
   };
 
   return { received, sendPrompt, close };
 }
 
-function seedLivePeer(comsDir: string, project: string, name: string, pid: number): void {
-  const dir = join(comsDir, "projects", project, "agents");
-  const sockDir = join(comsDir, "sockets");
-  const endpoint = join(sockDir, `${name}.sock`);
-  mkdirSync(dir, { recursive: true });
-  mkdirSync(sockDir, { recursive: true });
-  writeFileSync(endpoint, "");
-  writeFileSync(
-    join(dir, `${name}.json`),
-    JSON.stringify({
-      coms_session_id: `sid-${project}-${name}`,
-      name,
-      purpose: `work-${name}`,
-      model: "gemini-4-neon",
-      color: "#00bcd4",
-      pid,
-      endpoint,
-      cwd: `/tmp/${project}`,
-      started_at: new Date().toISOString(),
-      heartbeat_at: new Date().toISOString(),
-      busy: false,
-      queue_depth: 0,
-      context_used_pct: 15,
-      explicit: false,
-      version: 1,
-    }),
-  );
+async function seedLivePeer(project: string, name: string, pid: number): Promise<void> {
+  const sid = `sid-${project}-${name}-${Math.random().toString(36).slice(2, 8)}`;
+  const client = createWsHubClient({
+    url: wsPeerUrl,
+    hello: { sessionId: sid, project, cwd: `/tmp/${project}`, cname: name, capabilities: ["session", "coms"] },
+    reconnect: false,
+  });
+  seededClients.push(client);
+  const welcomed = new Promise<void>((resolve) => { client.onWelcome(() => resolve()); });
+  client.connect();
+  await welcomed;
+  await client.rpc("coms", "register", {
+    coms_session_id: sid,
+    name,
+    purpose: `work-${name}`,
+    project,
+    model: "gemini-4-neon",
+    color: "#00bcd4",
+    pid,
+    endpoint: `ws-hub://${sid}`,
+    cwd: `/tmp/${project}`,
+    started_at: new Date().toISOString(),
+    explicit: false,
+  });
 }
 
 describe("coms-wrapper PiDash bridge (#1481)", () => {
@@ -222,11 +221,12 @@ describe("coms-wrapper PiDash bridge (#1481)", () => {
     const fake = createFakePi();
     try {
       const ownProj = process.cwd().replace(/^[\\/]+/, "").replace(/[\\/]+/g, "__");
-      seedLivePeer(dir, ownProj, "peer-local", process.pid);
-      seedLivePeer(dir, "other-project", "peer-remote", process.pid);
+      await seedLivePeer(ownProj, "peer-local", process.pid);
+      await seedLivePeer("other-project", "peer-remote", process.pid);
 
-      registerComs(fake.pi, { comsDir: dir, allowSubagentChild: true, registerSignalHandlers: false });
+      registerComs(fake.pi, { comsDir: dir, wsHubUrl: wsPeerUrl, allowSubagentChild: true, registerSignalHandlers: false });
       fake.fireEvent("pidash:coms-peers-request", { scope: "project", requestId: "req-1" });
+      await waitUntil(() => fake.emitted.some((e) => e.channel === "pidash:coms-peers"));
 
       const evt = [...fake.emitted].reverse().find((e) => e.channel === "pidash:coms-peers");
       assert.ok(evt, "pidash:coms-peers emitted");
@@ -248,11 +248,12 @@ describe("coms-wrapper PiDash bridge (#1481)", () => {
     const fake = createFakePi();
     try {
       const ownProj = process.cwd().replace(/^[\\/]+/, "").replace(/[\\/]+/g, "__");
-      seedLivePeer(dir, ownProj, "peer-local", process.pid);
-      seedLivePeer(dir, "other-project", "peer-remote", process.pid);
+      await seedLivePeer(ownProj, "peer-local", process.pid);
+      await seedLivePeer("other-project", "peer-remote", process.pid);
 
-      registerComs(fake.pi, { comsDir: dir, allowSubagentChild: true, registerSignalHandlers: false });
+      registerComs(fake.pi, { comsDir: dir, wsHubUrl: wsPeerUrl, allowSubagentChild: true, registerSignalHandlers: false });
       fake.fireEvent("pidash:coms-peers-request", { scope: "all", requestId: "req-all" });
+      await waitUntil(() => fake.emitted.some((e) => e.channel === "pidash:coms-peers"));
 
       const evt = [...fake.emitted].reverse().find((e) => e.channel === "pidash:coms-peers");
       assert.ok(evt);
@@ -271,8 +272,8 @@ describe("coms-wrapper PiDash bridge (#1481)", () => {
     const dir = makeTempDir("coms-bridge-kill-empty-");
     const fake = createFakePi();
     try {
-      registerComs(fake.pi, { comsDir: dir, allowSubagentChild: true, registerSignalHandlers: false });
-      fake.fireEvent("pidash:coms-kill", { requestId: "kill-empty", name: "" });
+      registerComs(fake.pi, { comsDir: dir, wsHubUrl: wsPeerUrl, allowSubagentChild: true, registerSignalHandlers: false });
+      await fake.fireEventAsync("pidash:coms-kill", { requestId: "kill-empty", name: "" });
 
       const evt = [...fake.emitted].reverse().find((e) => e.channel === "pidash:coms-kill-result");
       assert.ok(evt);
@@ -290,10 +291,10 @@ describe("coms-wrapper PiDash bridge (#1481)", () => {
     const fake = createFakePi();
     try {
       const ownProj = process.cwd().replace(/^[\\/]+/, "").replace(/[\\/]+/g, "__");
-      seedLivePeer(dir, ownProj, "human-session", process.pid);
+      await seedLivePeer(ownProj, "human-session", process.pid);
 
-      registerComs(fake.pi, { comsDir: dir, allowSubagentChild: true, registerSignalHandlers: false });
-      fake.fireEvent("pidash:coms-kill", {
+      registerComs(fake.pi, { comsDir: dir, wsHubUrl: wsPeerUrl, allowSubagentChild: true, registerSignalHandlers: false });
+      await fake.fireEventAsync("pidash:coms-kill", {
         requestId: "kill-unsup",
         name: "human-session",
         project: ownProj,
@@ -314,9 +315,8 @@ describe("coms-wrapper PiDash bridge (#1481)", () => {
     const dir = makeTempDir("coms-bridge-revive-empty-");
     const fake = createFakePi();
     try {
-      registerComs(fake.pi, { comsDir: dir, allowSubagentChild: true, registerSignalHandlers: false });
-      fake.fireEvent("pidash:coms-revive", { requestId: "revive-empty", name: "" });
-      await new Promise((r) => setImmediate(r));
+      registerComs(fake.pi, { comsDir: dir, wsHubUrl: wsPeerUrl, allowSubagentChild: true, registerSignalHandlers: false });
+      await fake.fireEventAsync("pidash:coms-revive", { requestId: "revive-empty", name: "" });
 
       const evt = [...fake.emitted].reverse().find((e) => e.channel === "pidash:coms-revive-result");
       assert.ok(evt);
@@ -334,11 +334,10 @@ describe("coms-wrapper PiDash bridge (#1481)", () => {
     const fake = createFakePi();
     try {
       const ownProj = process.cwd().replace(/^[\\/]+/, "").replace(/[\\/]+/g, "__");
-      seedLivePeer(dir, ownProj, "running-peer", process.pid);
+      await seedLivePeer(ownProj, "running-peer", process.pid);
 
-      registerComs(fake.pi, { comsDir: dir, allowSubagentChild: true, registerSignalHandlers: false });
-      fake.fireEvent("pidash:coms-revive", { requestId: "revive-live", name: "running-peer", project: ownProj });
-      await new Promise((r) => setImmediate(r));
+      registerComs(fake.pi, { comsDir: dir, wsHubUrl: wsPeerUrl, allowSubagentChild: true, registerSignalHandlers: false });
+      await fake.fireEventAsync("pidash:coms-revive", { requestId: "revive-live", name: "running-peer", project: ownProj });
 
       const evt = [...fake.emitted].reverse().find((e) => e.channel === "pidash:coms-revive-result");
       assert.ok(evt);
@@ -368,9 +367,8 @@ describe("coms-wrapper PiDash bridge (#1481)", () => {
         "utf8",
       );
 
-      registerComs(fake.pi, { comsDir: dir, allowSubagentChild: true, registerSignalHandlers: false });
-      fake.fireEvent("pidash:coms-revive", { requestId: "revive-ambig", name: "dup", scope: "all" });
-      await new Promise((r) => setImmediate(r));
+      registerComs(fake.pi, { comsDir: dir, wsHubUrl: wsPeerUrl, allowSubagentChild: true, registerSignalHandlers: false });
+      await fake.fireEventAsync("pidash:coms-revive", { requestId: "revive-ambig", name: "dup", scope: "all" });
 
       const evt = [...fake.emitted].reverse().find((e) => e.channel === "pidash:coms-revive-result");
       assert.ok(evt);
@@ -387,16 +385,15 @@ describe("coms-wrapper PiDash bridge (#1481)", () => {
     const dir = makeTempDir("coms-bridge-revive-proj-");
     const fake = createFakePi();
     try {
-      seedLivePeer(dir, "other-proj", "shared-name", process.pid);
+      await seedLivePeer("other-proj", "shared-name", process.pid);
 
-      registerComs(fake.pi, { comsDir: dir, allowSubagentChild: true, registerSignalHandlers: false });
-      fake.fireEvent("pidash:coms-revive", {
+      registerComs(fake.pi, { comsDir: dir, wsHubUrl: wsPeerUrl, allowSubagentChild: true, registerSignalHandlers: false });
+      await fake.fireEventAsync("pidash:coms-revive", {
         requestId: "revive-proj",
         name: "shared-name",
         project: "target-proj",
         scope: "all",
       });
-      await new Promise((r) => setImmediate(r));
 
       const evt = [...fake.emitted].reverse().find((e) => e.channel === "pidash:coms-revive-result");
       assert.ok(evt);
@@ -493,11 +490,11 @@ describe("coms-p2p PiDash queue bridge (#1481)", () => {
     let sender: Awaited<ReturnType<typeof createPromptSender>> | null = null;
     try {
       peer = await bootActiveQueuePeer(dir, "sess-qkill-real");
-      sender = await createPromptSender(join(peer.comsDir, "sender-qkill.sock"), "sess-sender", "coordinator", dir);
+      sender = await createPromptSender("sess-sender", "coordinator", dir);
 
-      await sender.sendPrompt(peer.endpoint, "msg-active", "Active work");
+      await sender.sendPrompt(peer.sessionId, "msg-active", "Active work");
       await waitUntil(() => peer!.fake.messages.some((m) => m?.details?.msg_id === "msg-active"));
-      await sender.sendPrompt(peer.endpoint, "msg-queued", "Queued work to cancel");
+      await sender.sendPrompt(peer.sessionId, "msg-queued", "Queued work to cancel");
 
       await peer.fake.fireEventAsync("pidash:coms-queue-kill", {
         requestId: "qkill-ok-1",
@@ -531,9 +528,9 @@ describe("coms-p2p PiDash queue bridge (#1481)", () => {
     let sender: Awaited<ReturnType<typeof createPromptSender>> | null = null;
     try {
       peer = await bootActiveQueuePeer(dir, "sess-qstop");
-      sender = await createPromptSender(join(peer.comsDir, "sender-qstop.sock"), "sess-sender", "coordinator", dir);
+      sender = await createPromptSender("sess-sender", "coordinator", dir);
 
-      await sender.sendPrompt(peer.endpoint, "msg-inflight", "In-flight work");
+      await sender.sendPrompt(peer.sessionId, "msg-inflight", "In-flight work");
       await waitUntil(() => peer!.fake.messages.some((m) => m?.details?.msg_id === "msg-inflight"));
 
       await peer.runtime.stop();

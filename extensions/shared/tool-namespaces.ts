@@ -18,7 +18,7 @@ export const TOOL_NAMESPACES = {
     name: "coms",
     description: "Peer-to-peer inter-agent communication, peer supervision, queue recovery, and remote tasks.",
     instructions:
-      "Call via codemode (`await tools.coms_peers(...)`, `await tools.coms_send(...)`). Call `coms_start` before using gated P2P tools (`coms_send`, `coms_list`, `coms_tasks_create`, etc.). Never call `coms_send` to reply to an inbound `[from <peer>]` message — your final assistant text auto-replies.",
+      "Call via codemode (`await tools.coms_peers(...)`, `await tools.coms_send(...)`). Call `coms_start` before using gated P2P tools (`coms_send`, `coms_broadcast`, `coms_tasks_create`, etc.). Never call `coms_send` to reply to an inbound `[from <peer>]` message — your final assistant text auto-replies.",
   },
   tasks: {
     name: "tasks",
