@@ -38,6 +38,7 @@ import {
   type ComsDomainHandler,
   type ConfirmDomainHandler,
 } from "./ws-hub/coms-handler.ts";
+import { createDiffHandler } from "./ws-hub/diff-handler.ts";
 import { createWsHub, type WsHub, type WsHubDomainHandler } from "./ws-hub/hub.ts";
 import {
   createSessionsHandler,
@@ -272,6 +273,7 @@ export async function startPiWsServer(opts: StartPiWsServerOptions = {}): Promis
   });
   const confirmHandler = createConfirmHandler({ hub });
   hub.registerHandler(sessionsHandler);
+  hub.registerHandler(createDiffHandler({ broadcastEvent: (ev) => hub.broadcastEvent(ev), listenAddress: bind }));
   hub.registerHandler(comsHandler);
   hub.registerHandler(confirmHandler);
   for (const extraHandler of opts.handlers ?? []) {
