@@ -2174,6 +2174,21 @@ export function buildRemotePodmanLaunchScript(opts: RemotePodmanLaunchScriptOpti
   const quotedImage = shellQuotePosix(opts.podmanImage);
   const quotedAgentDir = shellQuotePosix(opts.agentDir);
   const quotedWorkspaceDir = shellQuotePosix(opts.workspaceDir);
+  // Keep stdin open on an O_RDWR FIFO inside the container so `pi --mode rpc` never receives
+  // premature EOF after `podman run -d` detaches, while `exec pi "$@"` keeps `pi` as the direct
+  // child of `--init` so SIGTERM (`podman stop`) and `coms.shutdown` exit cleanly without hanging.
+  const containerStdinWrapper = [
+    "set -e",
+    'd=$(mktemp -d "${TMPDIR:-/tmp}/pi-stdin.XXXXXX")',
+    'cleanup() { rm -rf -- "$d"; }',
+    "trap cleanup EXIT",
+    'mkfifo "$d/in"',
+    'exec 0<>"$d/in"',
+    'rm -rf -- "$d"',
+    "trap - EXIT",
+    'exec pi "$@"',
+  ].join("; ");
+  const piArgsSuffix = opts.piArgs.length > 0 ? ` ${opts.piArgs.map(shellQuotePosix).join(" ")}` : "";
 
   return [
     "set -eu",
@@ -2193,18 +2208,121 @@ export function buildRemotePodmanLaunchScript(opts: RemotePodmanLaunchScriptOpti
     `if [ -r /sys/fs/selinux/enforce ] && [ "$(cat /sys/fs/selinux/enforce 2>/dev/null || true)" = "1" ]; then`,
     `  set -- "$@" --security-opt label=disable`,
     `fi`,
-    `CID=$(podman run -d --name ${quotedContainer} "$@" ` +
+    `CID=$(podman run -d -i --name ${quotedContainer} "$@" ` +
       `--env-file "$ENV_FILE" ` +
       `-v ${shellQuotePosix(`${opts.workspaceDir}:/workspace:rw`)} ` +
       `-v ${shellQuotePosix(`${opts.agentDir}:${PODMAN_CONTAINER_AGENT_DIR}:rw`)} ` +
       `-w /workspace ${quotedImage} ` +
-      `pi ${opts.piArgs.map(shellQuotePosix).join(" ")})`,
+      `/bin/sh -c ${shellQuotePosix(containerStdinWrapper)} _${piArgsSuffix} </dev/null)`,
     `rm -f -- "$ENV_FILE"`,
     // Arm detached orphan lease watchdog on the remote host to remove the container if hub stays unreachable past hubLeaseMs
     `WATCH_URL=${shellQuotePosix(opts.probeUrl)}`,
     `LEASE_SEC=$(( (${safeLeaseMs} + 999) / 1000 ))`,
     `nohup /bin/sh -c ${shellQuotePosix(podmanWatchdogBody)} _ ${quotedContainer} "$WATCH_URL" "$LEASE_SEC" </dev/null >/dev/null 2>&1 &`,
     `printf "REMOTE_PID=%s\\n" "$!"`,
+  ].join("\n");
+}
+
+export interface RemoteGitCloneScriptOptions {
+  workspaceDir: string;
+  httpsUrl: string;
+  branch: string | null;
+  envFile?: string | null;
+  askpassFile?: string | null;
+  githubHost?: string | null;
+  hasGithubToken?: boolean;
+}
+
+/**
+ * Build the POSIX `/bin/sh` script that clones or refreshes a remote peer's Git workspace.
+ * When `branch` is specified, checks `refs/heads/<branch>` on `origin` first:
+ * - Present (rc 0): clones/fetches that branch directly.
+ * - Absent (rc 2 — unpushed local branch such as `stage`): clones/fetches `origin`'s default `HEAD`,
+ *   checks out `-B <branch>`, and prints `REMOTE_GIT_BRANCH_FALLBACK=<branch>` for caller logging.
+ * - Any other `git ls-remote` failure (auth/network/bad URL) exits immediately with that status.
+ */
+export function buildRemoteGitCloneScript(opts: RemoteGitCloneScriptOptions): string {
+  const quotedWorkspace = shellQuotePosix(opts.workspaceDir);
+  const quotedWorkspaceGit = shellQuotePosix(`${opts.workspaceDir}/.git`);
+  const quotedUrl = shellQuotePosix(opts.httpsUrl);
+  const quotedBranch = opts.branch ? shellQuotePosix(opts.branch) : null;
+  const quotedBranchRef = opts.branch ? shellQuotePosix(`refs/heads/${opts.branch}`) : null;
+
+  const envLoadLines = opts.envFile ? buildPosixLoadEnvFileLines(opts.envFile) : [];
+  const askpassBlock =
+    opts.askpassFile && opts.githubHost && opts.hasGithubToken
+      ? [
+          `if [ -n "\${GITHUB_TOKEN:-}" ]; then`,
+          `  umask 077`,
+          `  printf '#!/bin/sh\\ncase "$1" in *${opts.githubHost}*) case "$1" in *Username*) echo x-access-token;; *) printf "%%s\\\\n" "$GITHUB_TOKEN";; esac;; *) exit 1;; esac\\n' > ${shellQuotePosix(opts.askpassFile)}`,
+          `  chmod 700 ${shellQuotePosix(opts.askpassFile)}`,
+          `  export GIT_ASKPASS=${shellQuotePosix(opts.askpassFile)}`,
+          `fi`,
+        ]
+      : [];
+  const cleanupBlock = opts.askpassFile
+    ? [`cleanup() { rm -f ${shellQuotePosix(opts.askpassFile)}; }`, `trap cleanup EXIT`]
+    : [];
+
+  const branchProbeBlock =
+    quotedBranch && quotedBranchRef
+      ? [
+          `REMOTE_HAS_BRANCH=0`,
+          `LS_RC=0`,
+          `git ls-remote --exit-code --heads -- ${quotedUrl} ${quotedBranchRef} >/dev/null || LS_RC=$?`,
+          `if [ "$LS_RC" -eq 0 ]; then`,
+          `  REMOTE_HAS_BRANCH=1`,
+          `elif [ "$LS_RC" -ne 2 ]; then`,
+          `  exit "$LS_RC"`,
+          `fi`,
+        ]
+      : [];
+
+  const refreshBlock = quotedBranch && quotedBranchRef
+    ? [
+        `  if [ "$REMOTE_HAS_BRANCH" -eq 1 ]; then`,
+        `    git -C ${quotedWorkspace} fetch --depth 1 origin ${quotedBranchRef}`,
+        `  else`,
+        `    git -C ${quotedWorkspace} fetch --depth 1 origin HEAD`,
+        `  fi`,
+        `  git -C ${quotedWorkspace} checkout -B ${quotedBranch} FETCH_HEAD`,
+        `  git -C ${quotedWorkspace} reset --hard FETCH_HEAD`,
+        `  if [ "$REMOTE_HAS_BRANCH" -eq 0 ]; then`,
+        `    printf 'REMOTE_GIT_BRANCH_FALLBACK=%s\\n' ${quotedBranch}`,
+        `  fi`,
+      ]
+    : [
+        `  git -C ${quotedWorkspace} fetch --depth 1 origin HEAD`,
+        `  git -C ${quotedWorkspace} checkout --detach FETCH_HEAD`,
+        `  git -C ${quotedWorkspace} reset --hard FETCH_HEAD`,
+      ];
+
+  const freshCloneBlock = quotedBranch
+    ? [
+        `  if [ "$REMOTE_HAS_BRANCH" -eq 1 ]; then`,
+        `    git clone --depth 1 --branch ${quotedBranch} ${quotedUrl} ${quotedWorkspace}`,
+        `  else`,
+        `    git clone --depth 1 ${quotedUrl} ${quotedWorkspace}`,
+        `    git -C ${quotedWorkspace} checkout -B ${quotedBranch}`,
+        `    printf 'REMOTE_GIT_BRANCH_FALLBACK=%s\\n' ${quotedBranch}`,
+        `  fi`,
+      ]
+    : [`  git clone --depth 1 ${quotedUrl} ${quotedWorkspace}`];
+
+  return [
+    "set -eu",
+    ...envLoadLines,
+    `export GIT_TERMINAL_PROMPT=0`,
+    ...askpassBlock,
+    ...cleanupBlock,
+    ...branchProbeBlock,
+    `if [ -d ${quotedWorkspaceGit} ]; then`,
+    `  git -C ${quotedWorkspace} remote set-url origin ${quotedUrl}`,
+    ...refreshBlock,
+    `else`,
+    `  rm -rf ${quotedWorkspace}`,
+    ...freshCloneBlock,
+    `fi`,
   ].join("\n");
 }
 
@@ -2640,38 +2758,25 @@ export async function spawnRemoteSupervisedPeer(args: SpawnRemotePeerArgs): Prom
       envFileWritten = true;
 
       // 3. Clone (or refresh & update working tree cleanly) via HTTPS + ephemeral GIT_ASKPASS (never stores token in .git/config!)
-      const refreshBranchCmd = gitRes.spec.branch
-        ? `  git -C ${shellQuotePosix(absRemoteWorkspace)} checkout -B ${shellQuotePosix(gitRes.spec.branch)} FETCH_HEAD`
-        : `  git -C ${shellQuotePosix(absRemoteWorkspace)} checkout --detach FETCH_HEAD`;
-      const askpassBlock =
-        githubOrigin.ok && githubOrigin.host && githubToken
-          ? [
-              `if [ -n "\${GITHUB_TOKEN:-}" ]; then`,
-              `  umask 077`,
-              `  printf '#!/bin/sh\\ncase "$1" in *${githubOrigin.host}*) case "$1" in *Username*) echo x-access-token;; *) printf "%%s\\\\n" "$GITHUB_TOKEN";; esac;; *) exit 1;; esac\\n' > ${shellQuotePosix(absRemoteAskpass)}`,
-              `  chmod 700 ${shellQuotePosix(absRemoteAskpass)}`,
-              `  export GIT_ASKPASS=${shellQuotePosix(absRemoteAskpass)}`,
-              `fi`,
-            ]
-          : [];
-      const cloneScript = [
-        "set -eu",
-        ...buildPosixLoadEnvFileLines(absRemoteEnvFile),
-        `export GIT_TERMINAL_PROMPT=0`,
-        ...askpassBlock,
-        `cleanup() { rm -f ${shellQuotePosix(absRemoteAskpass)}; }`,
-        `trap cleanup EXIT`,
-        `if [ -d ${shellQuotePosix(`${absRemoteWorkspace}/.git`)} ]; then`,
-        `  git -C ${shellQuotePosix(absRemoteWorkspace)} remote set-url origin ${shellQuotePosix(gitRes.spec.httpsUrl)}`,
-        `  git -C ${shellQuotePosix(absRemoteWorkspace)} fetch --depth 1 origin ${shellQuotePosix(gitRes.spec.branch || "HEAD")}`,
-        refreshBranchCmd,
-        `  git -C ${shellQuotePosix(absRemoteWorkspace)} reset --hard FETCH_HEAD`,
-        `else`,
-        `  rm -rf ${shellQuotePosix(absRemoteWorkspace)}`,
-        `  git clone --depth 1 ${gitRes.spec.branch ? `--branch ${shellQuotePosix(gitRes.spec.branch)} ` : ""}${shellQuotePosix(gitRes.spec.httpsUrl)} ${shellQuotePosix(absRemoteWorkspace)}`,
-        `fi`,
-      ].join("\n");
-      await runSsh(machine, "/bin/sh", `${cloneScript}\n`, 120_000);
+      const cloneScript = buildRemoteGitCloneScript({
+        workspaceDir: absRemoteWorkspace,
+        httpsUrl: gitRes.spec.httpsUrl,
+        branch: gitRes.spec.branch,
+        envFile: absRemoteEnvFile,
+        askpassFile: absRemoteAskpass,
+        githubHost: githubOrigin.ok ? githubOrigin.host : null,
+        hasGithubToken: Boolean(githubOrigin.ok && githubToken),
+      });
+      const cloneRes = await runSsh(machine, "/bin/sh", `${cloneScript}\n`, 120_000);
+      if (gitRes.spec.branch && (cloneRes?.stdout ?? "").includes("REMOTE_GIT_BRANCH_FALLBACK=")) {
+        remotePeerLog.info("remote_peer_git_branch_fallback", {
+          cname,
+          project,
+          machine: machine.alias,
+          branch: gitRes.spec.branch,
+          httpsUrl: gitRes.spec.httpsUrl,
+        });
+      }
 
       // 4. Launch remote peer (podman container OR native supervised pi) wired to hub lease watchdog, deleting peer.env immediately
       let remotePid: number | null = null;

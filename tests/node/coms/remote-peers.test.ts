@@ -3,7 +3,7 @@
  * native supervisor fail-fast, SSH identityFile quoting, and /coms-machines single-key removal.
  */
 import assert from "node:assert/strict";
-import { execFileSync, spawnSync } from "node:child_process";
+import { execFileSync, spawn, spawnSync } from "node:child_process";
 import * as fs from "node:fs";
 import * as http from "node:http";
 import * as path from "node:path";
@@ -15,6 +15,8 @@ import {
   type RemoteMachineView,
 } from "../../../extensions/coms/coms-machines-ui.js";
 import {
+  buildRemoteGitCloneScript,
+  buildRemotePodmanLaunchScript,
   checkRemoteMachinePeerLimit,
   formatRemotePeerBadge,
   isGitHubHttpsUrl,
@@ -35,6 +37,7 @@ import {
   type RemoteMachineRecord,
 } from "../../../extensions/shared/remote-machines.js";
 import { fakeCommandCtx, fakeCustom, type FakeCustomFactory } from "../helpers/fake-extension-ctx.js";
+import { isolatedGitEnv } from "../helpers/isolated-env.js";
 import { makeTempDir } from "../helpers/temp-dirs.js";
 
 function makeMachine(overrides: Partial<RemoteMachineRecord> = {}): RemoteMachineRecord {
@@ -832,5 +835,312 @@ describe("openComsMachinesOverlay single-key x removal", () => {
     assert.equal(inputPrompts.length, 1);
     assert.match(inputPrompts[0], /Remove remote machine "gpu-box"/);
     assert.deepEqual(removedAliases, ["gpu-box"]);
+  });
+});
+
+describe("buildRemotePodmanLaunchScript stdin keepalive", () => {
+  function capturePodmanRunArgv(piArgs: readonly string[]): {
+    podmanImage: string;
+    runArgv: string[];
+    containerCmd: string[];
+  } {
+    const tmp = makeTempDir("remote-podman-stdin-");
+    const agentDir = path.join(tmp, "agent");
+    const workspaceDir = path.join(tmp, "workspace");
+    const envFile = path.join(tmp, "peer.env");
+    const binDir = path.join(tmp, "bin");
+    const argvDump = path.join(tmp, "podman-run.argv");
+    fs.mkdirSync(agentDir, { recursive: true, mode: 0o700 });
+    fs.mkdirSync(workspaceDir, { recursive: true });
+    fs.mkdirSync(binDir, { recursive: true });
+    fs.writeFileSync(envFile, "PI_WS_TOKEN=tok\n", { mode: 0o600 });
+
+    const podmanImage = "localhost/pi-peer:test123";
+    const script = buildRemotePodmanLaunchScript({
+      containerName: "pi-peer-demo-worker1",
+      podmanImage,
+      cpus: 4,
+      memory: "4g",
+      pidsLimit: 512,
+      envFile,
+      workspaceDir,
+      agentDir,
+      piArgs,
+      probeUrl: "http://10.0.0.1:7878/api/health",
+      hubLeaseMs: 60_000,
+    });
+
+    fs.writeFileSync(path.join(binDir, "id"), "#!/bin/sh\necho 1001\n", { mode: 0o755 });
+    fs.writeFileSync(
+      path.join(binDir, "podman"),
+      [
+        "#!/bin/sh",
+        'case "$1" in',
+        "  image|rm) exit 0 ;;",
+        "  inspect) exit 1 ;;",
+        "  run)",
+        `    printf '%s\\0' "$@" > ${JSON.stringify(argvDump)}`,
+        "    echo fake-cid-456",
+        "    exit 0 ;;",
+        "esac",
+        "exit 0",
+      ].join("\n") + "\n",
+      { mode: 0o755 },
+    );
+
+    execFileSync("/bin/sh", [], {
+      input: `${script}\n`,
+      encoding: "utf8",
+      env: { ...process.env, PATH: `${binDir}:${process.env.PATH || "/usr/bin:/bin"}` },
+    });
+
+    const runArgv = fs.readFileSync(argvDump, "utf8").split("\0").slice(0, -1);
+    const imgIdx = runArgv.indexOf(podmanImage);
+    assert.notEqual(imgIdx, -1, "expected podman image in podman run argv");
+    return { podmanImage, runArgv, containerCmd: runArgv.slice(imgIdx + 1) };
+  }
+
+  it("passes -i for detached podman run stdin keepalive", () => {
+    const { runArgv } = capturePodmanRunArgv(["--mode", "rpc", "--coms", "--cname", "worker1", "--project", "demo"]);
+    assert.equal(runArgv[0], "run");
+    assert.ok(runArgv.includes("-d"), "expected -d flag");
+    assert.ok(runArgv.includes("-i"), "expected -i flag to keep detached stdin open");
+    assert.ok(runArgv.includes("--init"), "expected --init flag for signal forwarding");
+  });
+
+  it("keeps process.stdin open without premature EOF under /dev/null stdin", () => {
+    const piArgs = ["--mode", "rpc", "--coms", "--cname", "worker1", "--project", "demo"];
+    const { containerCmd } = capturePodmanRunArgv(piArgs);
+    const tmp = makeTempDir("remote-podman-eof-");
+    const binDir = path.join(tmp, "bin");
+    fs.mkdirSync(binDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(binDir, "pi"),
+      [
+        `#!${process.execPath}`,
+        "let eofSeen = false;",
+        'process.stdin.on("data", () => {});',
+        'process.stdin.on("end", () => { eofSeen = true; process.stdout.write("PREMATURE_EOF\\n"); process.exit(9); });',
+        "process.stdin.resume();",
+        "setTimeout(() => {",
+        '  process.stdout.write(JSON.stringify({ eofSeen, argv: process.argv.slice(2) }) + "\\n");',
+        "  process.exit(0);",
+        "}, 200);",
+      ].join("\n") + "\n",
+      { mode: 0o755 },
+    );
+
+    const res = spawnSync(containerCmd[0], containerCmd.slice(1), {
+      stdio: ["ignore", "pipe", "pipe"],
+      encoding: "utf8",
+      timeout: 5_000,
+      env: { ...process.env, TMPDIR: tmp, PATH: `${binDir}:${process.env.PATH || "/usr/bin:/bin"}` },
+    });
+
+    assert.equal(res.status, 0, `wrapper failed: stderr=${res.stderr} stdout=${res.stdout}`);
+    const parsed = JSON.parse(res.stdout.trim()) as { eofSeen: boolean; argv: string[] };
+    assert.equal(parsed.eofSeen, false);
+    assert.deepEqual(parsed.argv, piArgs);
+  });
+
+  it("forwards SIGTERM directly to the exec'd pi process without hanging", async () => {
+    const { containerCmd } = capturePodmanRunArgv(["--mode", "rpc", "--coms", "--cname", "worker1", "--project", "demo"]);
+    const tmp = makeTempDir("remote-podman-term-");
+    const binDir = path.join(tmp, "bin");
+    fs.mkdirSync(binDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(binDir, "pi"),
+      [
+        `#!${process.execPath}`,
+        'process.stdin.on("data", () => {});',
+        'process.stdin.on("end", () => { process.exit(9); });',
+        "process.stdin.resume();",
+        'process.on("SIGTERM", () => { process.stdout.write("CLEAN_SIGTERM\\n"); process.exit(143); });',
+        'process.stdout.write("READY\\n");',
+        "setInterval(() => {}, 60000);",
+      ].join("\n") + "\n",
+      { mode: 0o755 },
+    );
+
+    const child = spawn(containerCmd[0], containerCmd.slice(1), {
+      stdio: ["ignore", "pipe", "pipe"],
+      env: { ...process.env, TMPDIR: tmp, PATH: `${binDir}:${process.env.PATH || "/usr/bin:/bin"}` },
+    });
+
+    let stdout = "";
+    const exited = await new Promise<{ code: number | null; signal: NodeJS.Signals | null }>((resolve, reject) => {
+      const timeout = setTimeout(() => {
+        child.kill("SIGKILL");
+        reject(new Error(`timed out waiting for SIGTERM exit; stdout=${stdout}`));
+      }, 5_000);
+      child.stdout.setEncoding("utf8");
+      child.stdout.on("data", (chunk: string) => {
+        stdout += chunk;
+        if (stdout.includes("READY\n")) {
+          child.kill("SIGTERM");
+        }
+      });
+      child.on("error", (err) => {
+        clearTimeout(timeout);
+        reject(err);
+      });
+      child.on("exit", (code, signal) => {
+        clearTimeout(timeout);
+        resolve({ code, signal });
+      });
+    });
+
+    assert.equal(exited.code, 143);
+    assert.equal(exited.signal, null);
+    assert.match(stdout, /CLEAN_SIGTERM/);
+  });
+});
+
+describe("buildRemoteGitCloneScript branch handling", () => {
+  function runGit(dir: string, args: string[]): string {
+    const env = isolatedGitEnv();
+    return execFileSync("git", ["-C", dir, ...args], { env, encoding: "utf8" }).trim();
+  }
+
+  function setupBareOriginRepo(): {
+    root: string;
+    originUrl: string;
+    seedDir: string;
+    mainSha: string;
+    featureSha: string;
+  } {
+    const root = makeTempDir("remote-git-origin-");
+    const bareDir = path.join(root, "origin.git");
+    const seedDir = path.join(root, "seed");
+    const env = isolatedGitEnv();
+
+    execFileSync("git", ["init", "--bare", "-b", "main", bareDir], { env, stdio: "ignore" });
+    execFileSync("git", ["clone", bareDir, seedDir], { env, stdio: "ignore" });
+    runGit(seedDir, ["config", "user.name", "Test User"]);
+    runGit(seedDir, ["config", "user.email", "test@example.com"]);
+
+    fs.writeFileSync(path.join(seedDir, "README.md"), "main-v1\n");
+    runGit(seedDir, ["add", "README.md"]);
+    runGit(seedDir, ["commit", "-m", "main v1"]);
+    runGit(seedDir, ["push", "-u", "origin", "main"]);
+    const mainSha = runGit(seedDir, ["rev-parse", "HEAD"]);
+
+    runGit(seedDir, ["checkout", "-b", "feat/remote-branch"]);
+    fs.writeFileSync(path.join(seedDir, "feature.txt"), "feat-v1\n");
+    runGit(seedDir, ["add", "feature.txt"]);
+    runGit(seedDir, ["commit", "-m", "feature v1"]);
+    runGit(seedDir, ["push", "-u", "origin", "feat/remote-branch"]);
+    const featureSha = runGit(seedDir, ["rev-parse", "HEAD"]);
+
+    return { root, originUrl: `file://${bareDir}`, seedDir, mainSha, featureSha };
+  }
+
+  function runCloneScript(script: string): { status: number | null; stdout: string; stderr: string } {
+    const env = isolatedGitEnv();
+    const res = spawnSync("/bin/sh", [], {
+      input: `${script}\n`,
+      encoding: "utf8",
+      env,
+      timeout: 15_000,
+    });
+    return { status: res.status, stdout: res.stdout, stderr: res.stderr };
+  }
+
+  it("clones a pushed remote branch directly on a fresh workspace", () => {
+    const { root, originUrl, featureSha } = setupBareOriginRepo();
+    const workspaceDir = path.join(root, "ws-pushed");
+
+    const script = buildRemoteGitCloneScript({
+      workspaceDir,
+      httpsUrl: originUrl,
+      branch: "feat/remote-branch",
+    });
+    const res = runCloneScript(script);
+
+    assert.equal(res.status, 0, `expected exit 0, got stderr=${res.stderr}`);
+    assert.equal(runGit(workspaceDir, ["rev-parse", "--abbrev-ref", "HEAD"]), "feat/remote-branch");
+    assert.equal(runGit(workspaceDir, ["rev-parse", "HEAD"]), featureSha);
+    assert.doesNotMatch(res.stdout, /REMOTE_GIT_BRANCH_FALLBACK=/);
+  });
+
+  it("falls back to origin default HEAD for an unpushed local branch on fresh clone", () => {
+    const { root, originUrl, mainSha } = setupBareOriginRepo();
+    const workspaceDir = path.join(root, "ws-unpushed");
+
+    const script = buildRemoteGitCloneScript({
+      workspaceDir,
+      httpsUrl: originUrl,
+      branch: "stage",
+    });
+    const res = runCloneScript(script);
+
+    assert.equal(res.status, 0, `expected exit 0, got stderr=${res.stderr}`);
+    assert.equal(runGit(workspaceDir, ["rev-parse", "--abbrev-ref", "HEAD"]), "stage");
+    assert.equal(runGit(workspaceDir, ["rev-parse", "HEAD"]), mainSha);
+    assert.match(res.stdout, /REMOTE_GIT_BRANCH_FALLBACK=stage/);
+  });
+
+  it("refreshes an existing workspace onto origin default HEAD for an unpushed local branch", () => {
+    const { root, originUrl, seedDir } = setupBareOriginRepo();
+    const workspaceDir = path.join(root, "ws-refresh-unpushed");
+
+    const initialRes = runCloneScript(
+      buildRemoteGitCloneScript({ workspaceDir, httpsUrl: originUrl, branch: "feat/remote-branch" }),
+    );
+    assert.equal(initialRes.status, 0, initialRes.stderr);
+
+    // Advance default branch `main` on origin
+    runGit(seedDir, ["checkout", "main"]);
+    fs.writeFileSync(path.join(seedDir, "README.md"), "main-v2\n");
+    runGit(seedDir, ["add", "README.md"]);
+    runGit(seedDir, ["commit", "-m", "main v2"]);
+    runGit(seedDir, ["push", "origin", "main"]);
+    const newMainSha = runGit(seedDir, ["rev-parse", "HEAD"]);
+
+    const refreshRes = runCloneScript(
+      buildRemoteGitCloneScript({ workspaceDir, httpsUrl: originUrl, branch: "stage" }),
+    );
+    assert.equal(refreshRes.status, 0, `expected exit 0, got stderr=${refreshRes.stderr}`);
+    assert.equal(runGit(workspaceDir, ["rev-parse", "--abbrev-ref", "HEAD"]), "stage");
+    assert.equal(runGit(workspaceDir, ["rev-parse", "HEAD"]), newMainSha);
+    assert.match(refreshRes.stdout, /REMOTE_GIT_BRANCH_FALLBACK=stage/);
+  });
+
+  it("refreshes an existing workspace onto the latest commit of a pushed remote branch", () => {
+    const { root, originUrl, seedDir } = setupBareOriginRepo();
+    const workspaceDir = path.join(root, "ws-refresh-pushed");
+
+    const initialRes = runCloneScript(
+      buildRemoteGitCloneScript({ workspaceDir, httpsUrl: originUrl, branch: "feat/remote-branch" }),
+    );
+    assert.equal(initialRes.status, 0, initialRes.stderr);
+
+    fs.writeFileSync(path.join(seedDir, "feature.txt"), "feat-v2\n");
+    runGit(seedDir, ["add", "feature.txt"]);
+    runGit(seedDir, ["commit", "-m", "feature v2"]);
+    runGit(seedDir, ["push", "origin", "feat/remote-branch"]);
+    const newFeatureSha = runGit(seedDir, ["rev-parse", "HEAD"]);
+
+    const refreshRes = runCloneScript(
+      buildRemoteGitCloneScript({ workspaceDir, httpsUrl: originUrl, branch: "feat/remote-branch" }),
+    );
+    assert.equal(refreshRes.status, 0, `expected exit 0, got stderr=${refreshRes.stderr}`);
+    assert.equal(runGit(workspaceDir, ["rev-parse", "HEAD"]), newFeatureSha);
+    assert.doesNotMatch(refreshRes.stdout, /REMOTE_GIT_BRANCH_FALLBACK=/);
+  });
+
+  it("aborts non-zero when git ls-remote fails on an unreachable origin", () => {
+    const root = makeTempDir("remote-git-fail-");
+    const workspaceDir = path.join(root, "ws-unreachable");
+
+    const script = buildRemoteGitCloneScript({
+      workspaceDir,
+      httpsUrl: `file://${path.join(root, "missing.git")}`,
+      branch: "stage",
+    });
+    const res = runCloneScript(script);
+
+    assert.notEqual(res.status, 0);
+    assert.equal(fs.existsSync(workspaceDir), false);
   });
 });
