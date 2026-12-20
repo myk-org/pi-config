@@ -85,26 +85,22 @@ describe("PiDash /api/peers & /api/settings resource parity (#1562)", () => {
     clearSettingsCache();
 
     const nowIso = new Date().toISOString();
-    const peersDir = path.join(comsDir, "peers");
-    fs.mkdirSync(peersDir, { recursive: true });
-    fs.writeFileSync(
-      path.join(peersDir, "pod-peer@demo.json"),
-      JSON.stringify({
-        cname: "pod-peer",
-        project: "demo",
-        pid: process.pid,
-        childPid: process.pid,
-        sandbox: "podman",
-        container: "pi-peer-demo-pod-peer-12345678",
-        resources: { cpus: 8, memory: "16g", pidsLimit: 1024 },
-        startedAt: nowIso,
-      }),
-    );
-
     const res = collectPeers(
       {
         getPort: () => 19190,
         getPiClients: () => new Map(),
+        getSupervisionRecords: () => [
+          {
+            cname: "pod-peer",
+            project: "demo",
+            pid: process.pid,
+            childPid: process.pid,
+            sandbox: "podman",
+            container: "pi-peer-demo-pod-peer-12345678",
+            resources: { cpus: 8, memory: "16g", pidsLimit: 1024 },
+            startedAt: nowIso,
+          },
+        ],
         getLivePeers: () => [
           {
             project: "demo",
@@ -159,25 +155,21 @@ describe("PiDash /api/peers & /api/settings resource parity (#1562)", () => {
   });
 
   it("excludes reused non-supervisor PIDs from activeSupervisedPeers on collectPeers", () => {
-    const peersDir = path.join(comsDir, "peers");
-    fs.mkdirSync(peersDir, { recursive: true });
-    // Write a stale non-retired record pointing to process.pid (tsx, NOT coms-peer-supervisor.mjs)
+    // Stale non-retired record pointing to process.pid (tsx, NOT coms-peer-supervisor.mjs)
     // with no matching live registry row.
-    fs.writeFileSync(
-      path.join(peersDir, "stale-reused@demo.json"),
-      JSON.stringify({
-        cname: "stale-reused",
-        project: "demo",
-        pid: process.pid,
-        childPid: 999998,
-        startedAt: new Date().toISOString(),
-      }),
-    );
-
     const res = collectPeers(
       {
         getPort: () => 19190,
         getPiClients: () => new Map(),
+        getSupervisionRecords: () => [
+          {
+            cname: "stale-reused",
+            project: "demo",
+            pid: process.pid,
+            childPid: 999998,
+            startedAt: new Date().toISOString(),
+          },
+        ],
         getBrowserCount: () => 0,
         getAsyncAgents: () => [],
         comsDir,
@@ -438,27 +430,18 @@ describe("PiDash ComsPanel & SettingsPanel resource UI parity (#1562)", () => {
     assert.equal(hint, undefined);
   });
 
-  it("exposes sanitized spawnWaiters and waitingForSlot on collectPeers (#1832)", () => {
+  it("exposes sanitized spawnWaiters and waitingForSlot on collectPeers (#1832, #1934)", () => {
     const comsDir = makeTempDir("pidash-waiters-coms-");
     const repoDir = makeTempDir("pidash-waiters-repo-");
     fs.mkdirSync(path.join(repoDir, ".git"), { recursive: true });
-    const peersDir = path.join(comsDir, "peers");
-    fs.mkdirSync(peersDir, { recursive: true });
-    const liveWaiterPath = path.join(peersDir, ".waiter-live.waiter");
-    const deadWaiterPath = path.join(peersDir, ".waiter-dead.waiter");
-    fs.writeFileSync(
-      liveWaiterPath,
-      JSON.stringify({ token: "live", ownerPid: process.pid, createdAt: new Date().toISOString() }),
-    );
-    fs.writeFileSync(
-      deadWaiterPath,
-      JSON.stringify({ token: "dead", ownerPid: 999_999_999, createdAt: new Date().toISOString() }),
-    );
 
     const snap = collectPeers(
       {
         getPort: () => 19190,
         getPiClients: () => new Map(),
+        getSpawnWaiters: () => [
+          { token: "live", ownerPid: process.pid, createdAt: new Date().toISOString(), pending: [{ name: "peer-2", project: "demo" }] },
+        ],
         getBrowserCount: () => 0,
         getAsyncAgents: () => [],
         comsDir,
@@ -469,8 +452,6 @@ describe("PiDash ComsPanel & SettingsPanel resource UI parity (#1562)", () => {
     );
     assert.equal(snap.spawnWaiters, 1);
     assert.equal(snap.waitingForSlot, true);
-    // Read-only /api/peers must never prune files on disk
-    assert.equal(fs.existsSync(deadWaiterPath), true);
   });
 
   it("renders waiting badge in ComsPanel when spawnWaiters is positive (#1832)", async () => {

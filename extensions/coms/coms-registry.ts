@@ -1,12 +1,13 @@
 /**
- * coms-registry.ts — Unified COMS peer inventory client (`pi-ws-server` only)
- * and local supervision metadata (`~/.pi/coms/peers/`) helper.
+ * coms-registry.ts — Unified COMS peer inventory & coordination client (`pi-ws-server` only).
  *
- * `pi-ws-server` is the sole COMS presence store (zero legacy JSON-registry or UDS fallback).
+ * `pi-ws-server` is the sole COMS presence, spawn-slot, waitlist, autostart, and supervision
+ * state store (zero legacy JSON-registry, UDS, or `~/.pi/coms/peers/` disk IPC fallback).
  */
 
 import * as fs from "node:fs";
 import * as http from "node:http";
+import * as https from "node:https";
 import * as os from "node:os";
 import * as path from "node:path";
 import { getSetting } from "../orchestrator/project-settings.js";
@@ -17,7 +18,11 @@ import {
 	extractWsHubSessionId,
 	isFreshHeartbeat,
 	isWsHubEndpoint,
+	type PendingPeerWaitMetadata,
 	type RegistryRow,
+	type SpawnSlotReservation,
+	type SpawnSlotWaiter,
+	type SupervisionRecord,
 } from "./coms-registry-core.js";
 import type { PeerWorkloadCounts } from "./coms-workload.js";
 
@@ -154,11 +159,6 @@ export class ComsRegistry {
 		return new ComsRegistry(resolveComsDir(cwd));
 	}
 
-	/** Supervised-peer lifecycle metadata directory (`~/.pi/coms/peers/`). */
-	peersDir(): string {
-		return path.join(this.comsDir, "peers");
-	}
-
 	historyPath(): string {
 		return path.join(this.comsDir, "history.jsonl");
 	}
@@ -173,36 +173,6 @@ export class ComsRegistry {
 			throw new Error(`Invalid coms session id for reload queue: ${JSON.stringify(sessionId)}`);
 		}
 		return path.join(this.comsDir, "reload-queues", project, `${safeId}.json`);
-	}
-
-	/**
-	 * Read supervisor records from this registry's `peers/` directory plus any extra dirs
-	 * (such as `PI_COMS_DIR/peers` when configured differently).
-	 */
-	readSupervisionRecords(extraDirs: string[] = []): any[] {
-		const dirs = new Set<string>([this.peersDir()]);
-		for (const dir of extraDirs) {
-			const trimmed = dir.trim();
-			if (trimmed) dirs.add(trimmed);
-		}
-		const records: any[] = [];
-		for (const dir of dirs) {
-			let files: string[] = [];
-			try { files = fs.readdirSync(dir); } catch { continue; }
-			for (const file of files) {
-				if (!file.endsWith(".json")) continue;
-				const filePath = path.join(dir, file);
-				try {
-					records.push(JSON.parse(fs.readFileSync(filePath, "utf-8")));
-				} catch (error: unknown) {
-					log.warn("coms_supervision_record_unreadable", {
-						file: filePath,
-						error: error instanceof Error ? error.message : String(error),
-					});
-				}
-			}
-		}
-		return records;
 	}
 
 	/** Query live COMS peer entries from `pi-ws-server` (`GET /api/coms/peers`). */
@@ -229,17 +199,29 @@ export class ComsRegistry {
 	}
 }
 
-/**
- * Query live COMS peers from `pi-ws-server` (`GET /api/coms/peers`).
- * Returns `null` when `pi-ws-server` is unavailable or unreachable.
- */
-export function fetchWsHubComsPeers(opts?: {
-	project?: string;
+export interface WsHubComsConnectionOpts {
 	wsHubUrl?: string;
 	wsHubToken?: string;
 	timeoutMs?: number;
 	env?: NodeJS.ProcessEnv;
-}): Promise<Array<RegistryEntry & { project: string }> | null> {
+}
+
+export interface WsHubComsSnapshot {
+	peers: Array<RegistryEntry & { project: string }>;
+	activeSupervisedPeers: number;
+	spawnSlots: SpawnSlotReservation[];
+	spawnWaiters: number;
+	waitingForSlot: boolean;
+	waiters: SpawnSlotWaiter[];
+	supervisionRecords: SupervisionRecord[];
+}
+
+function wsHubHttpJson<T = Record<string, unknown>>(
+	method: "GET" | "POST",
+	urlPath: string,
+	body: unknown,
+	opts?: WsHubComsConnectionOpts,
+): Promise<{ status: number; body: T } | null> {
 	const target = resolveWsHubConnection({
 		wsHubUrl: opts?.wsHubUrl,
 		wsHubToken: opts?.wsHubToken,
@@ -247,84 +229,50 @@ export function fetchWsHubComsPeers(opts?: {
 	});
 	if (!target) return Promise.resolve(null);
 
-	const timeoutMs = opts?.timeoutMs ?? 800;
-	const qs = opts?.project ? `?project=${encodeURIComponent(opts.project)}` : "";
+	const timeoutMs = opts?.timeoutMs ?? 1_500;
 	let parsedUrl: URL;
 	try {
-		parsedUrl = new URL(`/api/coms/peers${qs}`, target.httpBaseUrl);
+		parsedUrl = new URL(urlPath, target.httpBaseUrl);
 	} catch {
 		return Promise.resolve(null);
 	}
+	const isHttps = parsedUrl.protocol === "https:";
+	const transport = isHttps ? https : http;
+	const payload = body !== undefined ? JSON.stringify(body) : null;
 
 	return new Promise((resolve) => {
 		let settled = false;
-		const finish = (val: Array<RegistryEntry & { project: string }> | null) => {
+		const finish = (val: { status: number; body: T } | null) => {
 			if (settled) return;
 			settled = true;
 			resolve(val);
 		};
 		const headers: Record<string, string> = {};
 		if (target.token) headers.Authorization = `Bearer ${target.token}`;
-		const req = http.request(
+		if (payload !== null) {
+			headers["Content-Type"] = "application/json; charset=utf-8";
+			headers["Content-Length"] = String(Buffer.byteLength(payload, "utf8"));
+		}
+		const req = transport.request(
 			{
 				hostname: parsedUrl.hostname.replace(/^\[|\]$/g, ""),
-				port: parsedUrl.port ? Number(parsedUrl.port) : 80,
+				port: parsedUrl.port ? Number(parsedUrl.port) : (isHttps ? 443 : 80),
 				path: `${parsedUrl.pathname}${parsedUrl.search}`,
-				method: "GET",
+				method,
 				headers,
 				timeout: timeoutMs,
 				agent: false,
 			},
 			(res) => {
-				let body = "";
+				let raw = "";
 				res.setEncoding("utf8");
 				res.on("data", (chunk: string) => {
-					if (body.length < 512 * 1024) body += chunk;
+					if (raw.length < 1024 * 1024) raw += chunk;
 				});
 				res.on("end", () => {
-					if (res.statusCode !== 200) {
-						finish(null);
-						return;
-					}
 					try {
-						const json = JSON.parse(body);
-						if (!json || !Array.isArray(json.peers)) {
-							finish(null);
-							return;
-						}
-						const out: Array<RegistryEntry & { project: string }> = [];
-						for (const p of json.peers) {
-							if (!p || typeof p !== "object" || typeof p.coms_session_id !== "string" || typeof p.name !== "string") continue;
-							out.push({
-								coms_session_id: p.coms_session_id,
-								name: p.name,
-								project: typeof p.project === "string" ? p.project : "default",
-								purpose: typeof p.purpose === "string" ? p.purpose : "",
-								...(typeof p.provider === "string" ? { provider: p.provider } : {}),
-								model: typeof p.model === "string" ? p.model : "unknown",
-								color: typeof p.color === "string" ? p.color : "#88c0d0",
-								pid: Number.isInteger(p.pid) ? p.pid : 0,
-								endpoint: typeof p.endpoint === "string" && p.endpoint ? p.endpoint : `${WS_HUB_ENDPOINT_PREFIX}${p.coms_session_id}`,
-								cwd: typeof p.cwd === "string" ? p.cwd : "",
-								started_at: typeof p.started_at === "string" ? p.started_at : new Date().toISOString(),
-								heartbeat_at: typeof p.heartbeat_at === "string" ? p.heartbeat_at : new Date().toISOString(),
-								explicit: p.explicit === true,
-								version: 1,
-								...(typeof p.pi_session_id === "string" ? { pi_session_id: p.pi_session_id } : {}),
-								...(typeof p.task_store_path === "string" || p.task_store_path === null ? { task_store_path: p.task_store_path } : {}),
-								...(typeof p.origin === "string" ? { origin: p.origin } : {}),
-								...(typeof p.container === "string" ? { container: p.container } : {}),
-								...(Number.isInteger(p.host_pid) ? { host_pid: p.host_pid } : {}),
-								...(typeof p.instance_id === "string" ? { instance_id: p.instance_id } : {}),
-								...(typeof p.machine === "string" && p.machine.trim() ? { machine: p.machine.trim() } : {}),
-								...(p.remote === true ? { remote: true } : {}),
-								busy: p.busy === true,
-								queue_depth: typeof p.queue_depth === "number" ? p.queue_depth : 0,
-								context_used_pct: typeof p.context_used_pct === "number" ? p.context_used_pct : 0,
-								workload: parseRegistryWorkload(p.workload),
-							});
-						}
-						finish(out);
+						const parsed = raw ? (JSON.parse(raw) as T) : ({} as T);
+						finish({ status: res.statusCode ?? 0, body: parsed });
 					} catch {
 						finish(null);
 					}
@@ -336,8 +284,235 @@ export function fetchWsHubComsPeers(opts?: {
 			req.destroy();
 			finish(null);
 		});
+		if (payload !== null) req.write(payload);
 		req.end();
 	});
+}
+
+function normalizeHubPeerEntries(rawPeers: unknown): Array<RegistryEntry & { project: string }> {
+	if (!Array.isArray(rawPeers)) return [];
+	const out: Array<RegistryEntry & { project: string }> = [];
+	for (const p of rawPeers) {
+		if (!p || typeof p !== "object" || typeof p.coms_session_id !== "string" || typeof p.name !== "string") continue;
+		out.push({
+			coms_session_id: p.coms_session_id,
+			name: p.name,
+			project: typeof p.project === "string" ? p.project : "default",
+			purpose: typeof p.purpose === "string" ? p.purpose : "",
+			...(typeof p.provider === "string" ? { provider: p.provider } : {}),
+			model: typeof p.model === "string" ? p.model : "unknown",
+			color: typeof p.color === "string" ? p.color : "#88c0d0",
+			pid: Number.isInteger(p.pid) ? p.pid : 0,
+			endpoint: typeof p.endpoint === "string" && p.endpoint ? p.endpoint : `${WS_HUB_ENDPOINT_PREFIX}${p.coms_session_id}`,
+			cwd: typeof p.cwd === "string" ? p.cwd : "",
+			started_at: typeof p.started_at === "string" ? p.started_at : new Date().toISOString(),
+			heartbeat_at: typeof p.heartbeat_at === "string" ? p.heartbeat_at : new Date().toISOString(),
+			explicit: p.explicit === true,
+			version: 1,
+			...(typeof p.pi_session_id === "string" ? { pi_session_id: p.pi_session_id } : {}),
+			...(typeof p.task_store_path === "string" || p.task_store_path === null ? { task_store_path: p.task_store_path } : {}),
+			...(typeof p.origin === "string" ? { origin: p.origin } : {}),
+			...(typeof p.container === "string" ? { container: p.container } : {}),
+			...(Number.isInteger(p.host_pid) ? { host_pid: p.host_pid } : {}),
+			...(typeof p.instance_id === "string" ? { instance_id: p.instance_id } : {}),
+			...(typeof p.machine === "string" && p.machine.trim() ? { machine: p.machine.trim() } : {}),
+			...(p.remote === true ? { remote: true } : {}),
+			busy: p.busy === true,
+			queue_depth: typeof p.queue_depth === "number" ? p.queue_depth : 0,
+			context_used_pct: typeof p.context_used_pct === "number" ? p.context_used_pct : 0,
+			workload: parseRegistryWorkload(p.workload),
+		});
+	}
+	return out;
+}
+
+/**
+ * Query live COMS peers plus spawn-slot, waitlist, and supervision coordination state
+ * from `pi-ws-server` (`GET /api/coms/peers`). Returns `null` when `pi-ws-server` is unreachable.
+ */
+export async function fetchWsHubComsSnapshot(opts?: WsHubComsConnectionOpts & { project?: string }): Promise<WsHubComsSnapshot | null> {
+	const qs = opts?.project ? `?project=${encodeURIComponent(opts.project)}` : "";
+	const res = await wsHubHttpJson<Record<string, unknown>>("GET", `/api/coms/peers${qs}`, undefined, {
+		...opts,
+		timeoutMs: opts?.timeoutMs ?? 800,
+	});
+	if (!res || res.status !== 200 || !res.body || !Array.isArray(res.body.peers)) return null;
+	const peers = normalizeHubPeerEntries(res.body.peers);
+	const spawnSlots = Array.isArray(res.body.spawnSlots) ? (res.body.spawnSlots as SpawnSlotReservation[]) : [];
+	const waiters = Array.isArray(res.body.waiters) ? (res.body.waiters as SpawnSlotWaiter[]) : [];
+	const supervisionRecords = Array.isArray(res.body.supervisionRecords)
+		? (res.body.supervisionRecords as SupervisionRecord[])
+		: [];
+	const spawnWaiters = typeof res.body.spawnWaiters === "number" ? res.body.spawnWaiters : waiters.length;
+	const activeSupervisedPeers =
+		typeof res.body.activeSupervisedPeers === "number" ? res.body.activeSupervisedPeers : spawnSlots.length;
+	return {
+		peers,
+		activeSupervisedPeers,
+		spawnSlots,
+		spawnWaiters,
+		waitingForSlot: typeof res.body.waitingForSlot === "boolean" ? res.body.waitingForSlot : spawnWaiters > 0,
+		waiters,
+		supervisionRecords,
+	};
+}
+
+/**
+ * Query live COMS peers from `pi-ws-server` (`GET /api/coms/peers`).
+ * Returns `null` when `pi-ws-server` is unavailable or unreachable.
+ */
+export async function fetchWsHubComsPeers(opts?: WsHubComsConnectionOpts & { project?: string }): Promise<Array<RegistryEntry & { project: string }> | null> {
+	const snap = await fetchWsHubComsSnapshot(opts);
+	return snap ? snap.peers : null;
+}
+
+export async function reserveWsHubSpawnSlot(
+	params: {
+		name?: string;
+		project?: string;
+		maxConcurrentPeers?: number;
+		token?: string;
+		ownerPid?: number;
+		ttlMs?: number;
+	},
+	opts?: WsHubComsConnectionOpts,
+): Promise<
+	| { ok: true; allowed: true; slot: SpawnSlotReservation; activeCount: number; maxPeers: number }
+	| { ok: false; allowed: false; activeCount: number; maxPeers: number; message: string }
+	| null
+> {
+	const res = await wsHubHttpJson<any>("POST", "/api/coms/slots/reserve", params, opts);
+	if (!res || res.status !== 200 || !res.body) return null;
+	return res.body;
+}
+
+export async function releaseWsHubSpawnSlot(
+	params: { token?: string; name?: string; project?: string },
+	opts?: WsHubComsConnectionOpts,
+): Promise<boolean> {
+	const res = await wsHubHttpJson<{ ok?: boolean }>("POST", "/api/coms/slots/release", params, opts);
+	return Boolean(res && res.status === 200 && res.body?.ok);
+}
+
+export async function registerWsHubSpawnWaiter(
+	params: {
+		token: string;
+		sessionId?: string | null;
+		ownerPid?: number;
+		pending: PendingPeerWaitMetadata[];
+		ttlMs?: number;
+	},
+	opts?: WsHubComsConnectionOpts,
+): Promise<{ ok: boolean; spawnWaiters: number; waitingForSlot: boolean } | null> {
+	const res = await wsHubHttpJson<{ ok?: boolean; spawnWaiters?: number; waitingForSlot?: boolean }>(
+		"POST",
+		"/api/coms/waiters/register",
+		params,
+		opts,
+	);
+	if (!res || res.status !== 200 || !res.body?.ok) return null;
+	return {
+		ok: true,
+		spawnWaiters: typeof res.body.spawnWaiters === "number" ? res.body.spawnWaiters : 0,
+		waitingForSlot: res.body.waitingForSlot === true,
+	};
+}
+
+export async function cancelWsHubSpawnWaiter(
+	token: string,
+	opts?: WsHubComsConnectionOpts,
+): Promise<boolean> {
+	const res = await wsHubHttpJson<{ ok?: boolean }>("POST", "/api/coms/waiters/cancel", { token }, opts);
+	return Boolean(res && res.status === 200 && res.body?.ok);
+}
+
+export async function acquireWsHubAutostartLease(
+	params: { project: string; ownerPid?: number; ttlMs?: number },
+	opts?: WsHubComsConnectionOpts,
+): Promise<{ acquired: boolean; token?: string; expiresAt?: number } | null> {
+	const res = await wsHubHttpJson<{ ok?: boolean; acquired?: boolean; token?: string; expiresAt?: number }>(
+		"POST",
+		"/api/coms/autostart/acquire",
+		params,
+		opts,
+	);
+	if (!res || res.status !== 200 || !res.body?.ok) return null;
+	return {
+		acquired: res.body.acquired === true,
+		...(typeof res.body.token === "string" ? { token: res.body.token } : {}),
+		...(typeof res.body.expiresAt === "number" ? { expiresAt: res.body.expiresAt } : {}),
+	};
+}
+
+export async function releaseWsHubAutostartLease(
+	params: { project: string; token: string },
+	opts?: WsHubComsConnectionOpts,
+): Promise<boolean> {
+	const res = await wsHubHttpJson<{ ok?: boolean; released?: boolean }>(
+		"POST",
+		"/api/coms/autostart/release",
+		params,
+		opts,
+	);
+	return Boolean(res && res.status === 200 && res.body?.released);
+}
+
+export async function upsertWsHubSupervisionRecord(
+	record: SupervisionRecord,
+	opts?: WsHubComsConnectionOpts & { checkOwnerPid?: number; preserveSession?: boolean },
+): Promise<{ ok: boolean; owned: boolean } | null> {
+	const res = await wsHubHttpJson<{ ok?: boolean; owned?: boolean }>(
+		"POST",
+		"/api/coms/supervision",
+		{
+			record,
+			...(typeof opts?.checkOwnerPid === "number" ? { checkOwnerPid: opts.checkOwnerPid } : {}),
+			...(opts?.preserveSession !== undefined ? { preserveSession: opts.preserveSession } : {}),
+		},
+		opts,
+	);
+	if (!res || res.status !== 200 || !res.body?.ok) return null;
+	return { ok: true, owned: res.body.owned !== false };
+}
+
+export async function setWsHubSupervisionSession(
+	params: { name: string; project: string; piSessionId: string; expectedChildPid?: number },
+	opts?: WsHubComsConnectionOpts,
+): Promise<boolean> {
+	const res = await wsHubHttpJson<{ ok?: boolean; updated?: boolean }>(
+		"POST",
+		"/api/coms/supervision/session",
+		params,
+		opts,
+	);
+	return Boolean(res && res.status === 200 && res.body?.ok);
+}
+
+export async function markWsHubSupervisionStopped(
+	params: { name: string; project: string; stoppedAt?: string },
+	opts?: WsHubComsConnectionOpts,
+): Promise<boolean> {
+	const res = await wsHubHttpJson<{ ok?: boolean; updated?: boolean }>(
+		"POST",
+		"/api/coms/supervision/stop",
+		params,
+		opts,
+	);
+	return Boolean(res && res.status === 200 && res.body?.ok);
+}
+
+export async function fetchWsHubSupervisionRecords(
+	opts?: WsHubComsConnectionOpts & { project?: string },
+): Promise<SupervisionRecord[] | null> {
+	const qs = opts?.project ? `?project=${encodeURIComponent(opts.project)}` : "";
+	const res = await wsHubHttpJson<{ records?: SupervisionRecord[] }>(
+		"GET",
+		`/api/coms/supervision${qs}`,
+		undefined,
+		opts,
+	);
+	if (!res || res.status !== 200 || !Array.isArray(res.body?.records)) return null;
+	return res.body.records;
 }
 
 /** Convert WS hub COMS peer entries to `RegistryRow[]` for `coms_peers` / overlay / kill planning. */

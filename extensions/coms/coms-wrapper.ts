@@ -21,13 +21,27 @@ import {
     type ComsPeerFlagOverrides,
     type ComsPeerRuntime,
 } from "./coms-p2p.js";
-import { ComsRegistry, fetchWsHubComsPeers, isRegistryRowAlive, isValidProjectNamespace, resolveComsDir, wsHubPeersToRegistryRows, type RegistryEntry } from "./coms-registry.js";
-import { isPeerBusy } from "./coms-registry-core.js";
+import {
+    ComsRegistry,
+    acquireWsHubAutostartLease,
+    cancelWsHubSpawnWaiter,
+    fetchWsHubComsSnapshot,
+    isRegistryRowAlive,
+    isValidProjectNamespace,
+    registerWsHubSpawnWaiter,
+    releaseWsHubAutostartLease,
+    releaseWsHubSpawnSlot,
+    reserveWsHubSpawnSlot,
+    resolveComsDir,
+    setWsHubSupervisionSession,
+    wsHubPeersToRegistryRows,
+    type RegistryEntry,
+} from "./coms-registry.js";
+import { isPeerBusy, type SpawnSlotReservation, type SpawnSlotWaiter, type SupervisionRecord } from "./coms-registry-core.js";
 import { publishedWsHubClient, resolveBridgeSessionKey, setComsActive, waitForPublishedWsHubClient } from "../shared/session-bridge.js";
 import { resolveWsHubConnection } from "../shared/ws-hub-client.js";
 import { resolvePiAgentDir, withPropagatedPiAgentDirEnv } from "../shared/pi-agent-dir.js";
 import { createLogger } from "../shared/logger.js";
-import { acquireTokenFileLock } from "../shared/file-lock.js";
 import { isPiOneshotInvocation } from "../shared/oneshot.js";
 import { READ_ONLY_LOCAL_ANNOTATIONS, TOOL_NAMESPACES } from "../shared/tool-namespaces.js";
 import { emitIfLive, hasInteractiveTui, isBrowserDispatch, isHeadlessChildSession, isLiveExtensionCtx } from "../shared/live-ctx.js";
@@ -38,7 +52,7 @@ import {
     setWidgetShortcutActive,
 } from "../shared/widget-visibility.js";
 import { Type } from "typebox";
-import { existsSync, mkdirSync, promises as fsPromises, readFileSync, unlinkSync, watch, writeFileSync, type FSWatcher } from "node:fs";
+import { existsSync, promises as fsPromises } from "node:fs";
 import { randomUUID } from "node:crypto";
 import { execFile, spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
@@ -82,8 +96,6 @@ import {
     pickSupervisionRecord,
     planActiveClaim,
     planPeerKills,
-    readActiveSpawnReservations,
-    readActiveSpawnWaiters,
     resolveKillScope,
     resolvePeerScope,
     resolveRemoteAttachCommand,
@@ -139,25 +151,32 @@ function hasExplicitCliProjectFlag(argv: string[] = process.argv): boolean {
 }
 
 async function acquireAutoStartProjectLock(
-    registry: ComsRegistry,
     project: string,
+    wsOpts: { wsHubUrl?: string; wsHubToken?: string },
     timeoutMs: number = AUTO_START_LOCK_TIMEOUT_MS,
-): Promise<(() => void) | null> {
+): Promise<(() => Promise<void>) | null> {
     if (!isValidProjectNamespace(project)) return null;
-    const peersDir = registry.peersDir();
-    try {
-        mkdirSync(peersDir, { recursive: true, mode: 0o700 });
-    } catch {
-        return null;
-    }
-    const safeProject = project.replace(/[^A-Za-z0-9._-]/g, "_");
-    const lockPath = path.join(peersDir, `.autostart-${safeProject}.lock`);
     const deadline = Date.now() + Math.max(0, timeoutMs);
+    const leaseTtlMs = Math.max(timeoutMs + 2_000, 10_000);
     while (true) {
-        const release = acquireTokenFileLock(lockPath, { attempts: 1, uniqueClaim: true });
-        if (release) return release;
+        const res = await acquireWsHubAutostartLease(
+            { project, ownerPid: process.pid, ttlMs: leaseTtlMs },
+            wsOpts,
+        );
+        if (res === null) {
+            log.warn("coms_auto_start_lock_hub_unavailable", { project });
+            return null;
+        }
+        if (res.acquired && res.token) {
+            const token = res.token;
+            return async () => {
+                try {
+                    await releaseWsHubAutostartLease({ project, token }, wsOpts);
+                } catch { /* best-effort */ }
+            };
+        }
         if (Date.now() >= deadline) {
-            log.warn("coms_auto_start_lock_timeout", { project, lockPath });
+            log.warn("coms_auto_start_lock_timeout", { project });
             return null;
         }
         await new Promise<void>((resolve) => {
@@ -1058,13 +1077,10 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
     let podmanReadyClearTimer: ReturnType<typeof setTimeout> | null = null;
     let pidashInterested = false;
     let pidashPeersDebounceTimer: ReturnType<typeof setTimeout> | null = null;
-    let pidashPeersDirWatcher: FSWatcher | null = null;
-    let pidashPeersDirWatchedPath: string | null = null;
     const PIDASH_PEERS_DEBOUNCE_MS = 600;
     /** In-flight peer revives keyed by `project::name`, tagged per launch token so an older exit never clears a newer claim. */
     const revivingPeers = new Map<string, { claimedAt: number; token: symbol }>();
     const REVIVE_CLAIM_TTL_MS = 45_000;
-    const SPAWN_CAP_LOCK_TIMEOUT_MS = options.spawnCapLockTimeoutMs ?? 3_000;
     const spawnProcessFn = options.spawnProcess ?? spawn;
     const resolvePodmanImageFn = options.resolvePodmanImage ?? resolveImageForSpawnAsync;
     const readSettingFn = options.readSetting ?? getSetting;
@@ -1181,6 +1197,12 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
         wsHubUrl: options.wsHubUrl,
         wsHubToken: options.wsHubToken,
         onPeersChanged: () => schedulePidashComsSnapshot(),
+        onCoordinationEvent: (event) => {
+            if (event === "coms.slot.released" || event === "coms.peer.left") {
+                peerSlotWaitlist.notifySlotReleased(event);
+            }
+            schedulePidashComsSnapshot();
+        },
     });
 
     const gatedTools = new Set<string>(runtime.gatedToolNames);
@@ -1222,21 +1244,27 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
     };
 
     let cachedHubRows: RegistryRow[] = [];
+    let cachedSupervisionRecords: SupervisionRecord[] = [];
+    let cachedSpawnSlots: SpawnSlotReservation[] = [];
+    let cachedSpawnWaiters: SpawnSlotWaiter[] = [];
 
     const emitPidashComsSnapshot = async (scopeOverride: "project" | "all" = "all", requestId?: string): Promise<void> => {
         try {
             const ownProj = ownProject();
-            const records = readSupervisionRecords();
+            const snap = await fetchHubSnapshot();
+            const records = snap?.supervisionRecords ?? cachedSupervisionRecords;
             const supervisedKeys = supervisedPeerKeys(records);
-            const hubRows = (await fetchHubRows()) ?? cachedHubRows;
+            const hubRows = snap?.rows ?? cachedHubRows;
             const allLiveRows = attachCreatedBy(hubRows, records);
             const activeSupervised = listActiveSupervisedPeers(records, allLiveRows);
             const activeKeySet = new Set(activeSupervised.map((p) => `${p.project}::${p.name}`));
-            const pendingSlots = readActiveSpawnReservations(getRegistry().peersDir(), activeKeySet);
-            const activeSupervisedPeers = activeSupervised.length + pendingSlots.length;
+            const pendingSlots = (snap?.spawnSlots ?? cachedSpawnSlots).filter(
+                (s) => !activeKeySet.has(`${s.project}::${s.name}`),
+            );
+            const activeSupervisedPeers = snap?.activeSupervisedPeers ?? (activeSupervised.length + pendingSlots.length);
             const maxConcurrentPeers = readMaxConcurrentPeers(liveCtx?.cwd || process.cwd());
-            const activeWaiters = readActiveSpawnWaiters(getRegistry().peersDir());
-            const spawnWaiters = Math.max(activeWaiters.length, peerSlotWaitlist.isWaiting() ? 1 : 0);
+            const hubWaiterCount = snap ? snap.spawnWaiters : cachedSpawnWaiters.length;
+            const spawnWaiters = Math.max(hubWaiterCount, peerSlotWaitlist.isWaiting() ? 1 : 0);
             const waitingForSlot = spawnWaiters > 0;
             const selfInfo = runtime.getSelf();
             const selfObj = selfInfo
@@ -1315,13 +1343,22 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
     };
 
     let waitlistCwd: string | undefined;
-    const checkPeerSlotCapacity = () => {
+    const checkPeerSlotCapacity = async () => {
         const maxConcurrentPeers = readMaxConcurrentPeers(waitlistCwd);
-        const supervisionRecords = readSupervisionRecords();
+        const snap = await fetchHubSnapshot();
+        if (snap) {
+            const activeCount = snap.activeSupervisedPeers;
+            return {
+                available: maxConcurrentPeers === 0 || activeCount < maxConcurrentPeers,
+                activeCount,
+                maxPeers: maxConcurrentPeers,
+            };
+        }
+        const supervisionRecords = cachedSupervisionRecords;
         const liveRows = cachedHubRows;
         const activeSupervised = listActiveSupervisedPeers(supervisionRecords, liveRows);
         const activeKeySet = new Set(activeSupervised.map((p) => `${p.project}::${p.name}`));
-        const activeReservations = readActiveSpawnReservations(getRegistry().peersDir(), activeKeySet, { prune: false });
+        const activeReservations = cachedSpawnSlots.filter((s) => !activeKeySet.has(`${s.project}::${s.name}`));
         const cap = checkConcurrentPeerLimit({
             maxConcurrentPeers,
             activeSupervised,
@@ -1346,10 +1383,50 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
         return trimmed || null;
     };
 
+    const registerWaiterOnHub = async (payload: {
+        token: string;
+        sessionId?: string | null;
+        pending: Array<{ name: string; project?: string; cwd?: string; model?: string }>;
+    }): Promise<void> => {
+        const params = {
+            token: payload.token,
+            ...(payload.sessionId ? { sessionId: payload.sessionId } : {}),
+            ownerPid: process.pid,
+            pending: payload.pending,
+            ...(options.slotWaitlistTtlMs ? { ttlMs: options.slotWaitlistTtlMs } : {}),
+        };
+        const activeHub = runtime.getWsHubClient();
+        if (activeHub?.isConnected()) {
+            try {
+                await activeHub.rpc("coms", "waiter.register", params, { timeoutMs: 2_000 });
+                return;
+            } catch { /* fall through to HTTP */ }
+        }
+        await registerWsHubSpawnWaiter(params, {
+            wsHubUrl: options.wsHubUrl,
+            wsHubToken: options.wsHubToken,
+        });
+    };
+
+    const cancelWaiterOnHub = async (token: string): Promise<void> => {
+        const activeHub = runtime.getWsHubClient();
+        if (activeHub?.isConnected()) {
+            try {
+                await activeHub.rpc("coms", "waiter.cancel", { token }, { timeoutMs: 2_000 });
+                return;
+            } catch { /* fall through to HTTP */ }
+        }
+        await cancelWsHubSpawnWaiter(token, {
+            wsHubUrl: options.wsHubUrl,
+            wsHubToken: options.wsHubToken,
+        });
+    };
+
     const peerSlotWaitlist = createPeerSlotWaitlist({
-        getPeersDir: () => getRegistry().peersDir(),
         getSessionId: () => resolveWaiterSessionId(),
         checkCapacity: checkPeerSlotCapacity,
+        registerWaiter: registerWaiterOnHub,
+        cancelWaiter: cancelWaiterOnHub,
         onSlotAvailable: ({ message }) => {
             try {
                 pi.sendUserMessage(message, { deliverAs: "followUp" });
@@ -1368,49 +1445,6 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
         logger: log,
     });
 
-    const stopPidashPeersDirWatcher = (): void => {
-        if (!pidashPeersDirWatcher) return;
-        try { pidashPeersDirWatcher.close(); } catch { /* ignore */ }
-        pidashPeersDirWatcher = null;
-        pidashPeersDirWatchedPath = null;
-    };
-
-    const ensurePidashPeersDirWatcher = (): void => {
-        if (!pidashInterested) return;
-        const peersDir = getRegistry().peersDir();
-        if (pidashPeersDirWatcher && pidashPeersDirWatchedPath === peersDir) return;
-        if (pidashPeersDirWatcher) {
-            stopPidashPeersDirWatcher();
-        }
-        try {
-            mkdirSync(peersDir, { recursive: true, mode: 0o700 });
-            const w = watch(peersDir, (_eventType, filename) => {
-                const name = typeof filename === "string" ? filename : "";
-                if (name === ".spawn-cap.lock" || name.endsWith(".tmp")) return;
-                schedulePidashComsSnapshot();
-            });
-            w.on?.("error", (err: unknown) => {
-                log.warn("pidash_coms_peers_watch_error", {
-                    peersDir,
-                    error: err instanceof Error ? err.message : String(err),
-                });
-                if (pidashPeersDirWatcher === w) {
-                    try { w.close(); } catch { /* ignore */ }
-                    pidashPeersDirWatcher = null;
-                    pidashPeersDirWatchedPath = null;
-                }
-            });
-            w.unref?.();
-            pidashPeersDirWatcher = w;
-            pidashPeersDirWatchedPath = peersDir;
-        } catch (err: unknown) {
-            log.warn("pidash_coms_peers_watch_failed", {
-                peersDir,
-                error: err instanceof Error ? err.message : String(err),
-            });
-        }
-    };
-
     const ensurePidashRegistration = (): void => {
         if (pidashUnsubscribe) return;
         try {
@@ -1428,7 +1462,6 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
                     const scope: "project" | "all" = req?.scope === "all" ? "all" : "project";
                     const requestId = typeof req?.requestId === "string" ? req.requestId : undefined;
                     pidashInterested = true;
-                    ensurePidashPeersDirWatcher();
                     clearPidashPeersDebounce();
                     log.debug("pidash_coms_peers_request", { scope });
                     void emitPidashComsSnapshot(scope, requestId);
@@ -1579,7 +1612,6 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
             );
             pidashUnsubscribe = () => {
                 clearPidashPeersDebounce();
-                stopPidashPeersDirWatcher();
                 pidashInterested = false;
                 for (const u of unsubs) {
                     try { u(); } catch { /* ignore */ }
@@ -1871,7 +1903,11 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
                 includeProject: false,
             });
             const registry = getRegistry(cwd);
-            const releaseLock = await acquireAutoStartProjectLock(registry, project, options.autoStartLockTimeoutMs);
+            const releaseLock = await acquireAutoStartProjectLock(
+                project,
+                { wsHubUrl: options.wsHubUrl, wsHubToken: options.wsHubToken },
+                options.autoStartLockTimeoutMs,
+            );
             if (!releaseLock) {
                 log.warn("coms_auto_start_lock_unavailable", { project, cwd });
                 persistCurrentState();
@@ -1934,7 +1970,7 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
                     }
                 }
             } finally {
-                releaseLock();
+                await releaseLock();
             }
             if (!started) {
                 if (triedNames.size >= MAX_AUTO_START_COLLISION_RETRIES) {
@@ -2886,12 +2922,8 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
         log.warn("registering coms_start/coms_stop failed", e instanceof Error ? e.message : String(e));
     }
 
-    // ── PC-wide peer inventory (delegated to unified ComsRegistry) ───────
-    const readSupervisionRecords = (): any[] => {
-        const envDir = (process.env.PI_COMS_DIR || "").trim();
-        const extraDirs = envDir ? [path.join(envDir, "peers")] : [];
-        return getRegistry().readSupervisionRecords(extraDirs);
-    };
+    // ── PC-wide peer inventory & coordination (100% via pi-ws-server) ───
+    const readSupervisionRecords = (): SupervisionRecord[] => cachedSupervisionRecords;
 
     const attachCreatedBy = (rows: RegistryRow[], records = readSupervisionRecords()): RegistryRow[] =>
         attachSupervisionMeta(rows, records);
@@ -2949,63 +2981,169 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
         hubRows?: RegistryRow[] | null,
     ): string => queryLivePeers(params, hubRows).text;
 
-    const fetchHubRows = async (project?: string): Promise<RegistryRow[] | null> => {
+    const fetchHubSnapshot = async (project?: string): Promise<{
+        rows: RegistryRow[];
+        supervisionRecords: SupervisionRecord[];
+        spawnSlots: SpawnSlotReservation[];
+        waiters: SpawnSlotWaiter[];
+        spawnWaiters: number;
+        waitingForSlot: boolean;
+        activeSupervisedPeers: number;
+    } | null> => {
         const scopedProject = project && project !== "*" ? project : undefined;
-        let rows: RegistryRow[] | null = null;
+        let rawSnap: {
+            peers?: any[];
+            supervisionRecords?: SupervisionRecord[];
+            spawnSlots?: SpawnSlotReservation[];
+            waiters?: SpawnSlotWaiter[];
+            spawnWaiters?: number;
+            waitingForSlot?: boolean;
+            activeSupervisedPeers?: number;
+        } | null = null;
         const activeHub = runtime.getWsHubClient();
         if (activeHub?.isConnected()) {
             try {
-                const res = await activeHub.rpc<{ peers?: any[] }>(
+                const res = await activeHub.rpc<any>(
                     "coms",
                     "peers",
                     scopedProject ? { project: scopedProject } : {},
                 );
-                if (Array.isArray(res?.peers)) {
-                    rows = wsHubPeersToRegistryRows(
-                        res.peers.filter((p) => p && typeof p.coms_session_id === "string" && typeof p.name === "string"),
-                    );
+                if (res && Array.isArray(res.peers)) {
+                    rawSnap = res;
                 }
             } catch { /* fall through to HTTP fetch */ }
         }
-        if (rows === null) {
-            const hubEntries = await fetchWsHubComsPeers({
+        if (rawSnap === null) {
+            rawSnap = await fetchWsHubComsSnapshot({
                 project: scopedProject,
                 wsHubUrl: options.wsHubUrl,
                 wsHubToken: options.wsHubToken,
             });
-            rows = hubEntries ? wsHubPeersToRegistryRows(hubEntries) : null;
         }
-        if (rows === null) {
-            cachedHubRows = [];
-        } else if (!scopedProject) {
+        if (rawSnap === null) {
+            if (!scopedProject) {
+                cachedHubRows = [];
+                cachedSupervisionRecords = [];
+                cachedSpawnSlots = [];
+                cachedSpawnWaiters = [];
+            }
+            return null;
+        }
+        const rows = wsHubPeersToRegistryRows(
+            (rawSnap.peers ?? []).filter((p) => p && typeof p.coms_session_id === "string" && typeof p.name === "string"),
+        );
+        const supervisionRecords = Array.isArray(rawSnap.supervisionRecords) ? rawSnap.supervisionRecords : [];
+        const spawnSlots = Array.isArray(rawSnap.spawnSlots) ? rawSnap.spawnSlots : [];
+        const waiters = Array.isArray(rawSnap.waiters) ? rawSnap.waiters : [];
+        const spawnWaiters = typeof rawSnap.spawnWaiters === "number" ? rawSnap.spawnWaiters : waiters.length;
+        const waitingForSlot = typeof rawSnap.waitingForSlot === "boolean" ? rawSnap.waitingForSlot : spawnWaiters > 0;
+        const activeSupervisedPeers =
+            typeof rawSnap.activeSupervisedPeers === "number" ? rawSnap.activeSupervisedPeers : spawnSlots.length;
+        if (!scopedProject) {
             cachedHubRows = rows;
+            cachedSupervisionRecords = supervisionRecords;
+            cachedSpawnSlots = spawnSlots;
+            cachedSpawnWaiters = waiters;
+        } else if (supervisionRecords.length > 0 || cachedSupervisionRecords.length === 0) {
+            // Merge scoped supervision records so project-filtered fetches keep supervision metadata fresh.
+            const merged = new Map<string, SupervisionRecord>(
+                cachedSupervisionRecords.map((r) => [`${r.project ?? "default"}::${r.cname}`, r]),
+            );
+            for (const rec of supervisionRecords) {
+                if (rec?.cname) merged.set(`${rec.project ?? "default"}::${rec.cname}`, rec);
+            }
+            cachedSupervisionRecords = [...merged.values()];
         }
-        return rows;
+        return {
+            rows,
+            supervisionRecords,
+            spawnSlots,
+            waiters,
+            spawnWaiters,
+            waitingForSlot,
+            activeSupervisedPeers,
+        };
     };
 
-    /** Record a peer's piSessionId into its supervisor state JSON before shutdown so `r` revive can resume it. */
+    const fetchHubRows = async (project?: string): Promise<RegistryRow[] | null> => {
+        const snap = await fetchHubSnapshot(project);
+        return snap ? snap.rows : null;
+    };
+
+    const reserveSpawnSlotOnHub = async (params: {
+        name: string;
+        project: string;
+        maxConcurrentPeers: number;
+        ownerPid: number;
+    }) => {
+        const activeHub = runtime.getWsHubClient();
+        if (activeHub?.isConnected()) {
+            try {
+                return await activeHub.rpc<
+                    | { ok: true; allowed: true; slot: SpawnSlotReservation; activeCount: number; maxPeers: number }
+                    | { ok: false; allowed: false; activeCount: number; maxPeers: number; message: string }
+                >("coms", "slot.reserve", params, { timeoutMs: 3_000 });
+            } catch { /* fall through to HTTP */ }
+        }
+        return await reserveWsHubSpawnSlot(params, {
+            wsHubUrl: options.wsHubUrl,
+            wsHubToken: options.wsHubToken,
+            timeoutMs: 3_000,
+        });
+    };
+
+    const releaseSpawnSlotOnHub = async (params: { token?: string; name?: string; project?: string }): Promise<void> => {
+        const activeHub = runtime.getWsHubClient();
+        if (activeHub?.isConnected()) {
+            try {
+                await activeHub.rpc("coms", "slot.release", params, { timeoutMs: 2_000 });
+                return;
+            } catch { /* fall through to HTTP */ }
+        }
+        try {
+            await releaseWsHubSpawnSlot(params, {
+                wsHubUrl: options.wsHubUrl,
+                wsHubToken: options.wsHubToken,
+                timeoutMs: 2_000,
+            });
+        } catch { /* best-effort */ }
+    };
+
+    /** Record a peer's piSessionId into its supervision record on `pi-ws-server` before shutdown so `r` revive can resume it (#1934). */
     const persistPeerSessionForRevive = (row: RegistryRow): void => {
         if (!row.piSessionId) return;
-        const envDir = (process.env.PI_COMS_DIR || "").trim();
-        const dirs = [getRegistry().peersDir(), ...(envDir ? [path.join(envDir, "peers")] : [])];
-        for (const dir of dirs) {
-            const statePath = path.join(dir, `${row.name}@${row.project}.json`);
-            if (!existsSync(statePath)) continue;
-            try {
-                const parsed = JSON.parse(readFileSync(statePath, "utf-8"));
-                if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-                    parsed.piSessionId = row.piSessionId;
-                    writeFileSync(statePath, JSON.stringify(parsed, null, 2), { mode: 0o600 });
-                    log.debug("coms_peer_session_persisted_for_revive", { name: row.name, project: row.project });
-                    return;
-                }
-            } catch (err: unknown) {
-                log.debug("coms_peer_session_persist_failed", {
-                    statePath,
-                    error: err instanceof Error ? err.message : String(err),
+        const payload = {
+            name: row.name,
+            project: row.project,
+            piSessionId: row.piSessionId,
+        };
+        const activeHub = runtime.getWsHubClient();
+        if (activeHub?.isConnected()) {
+            void activeHub
+                .rpc("coms", "supervision.set_session", payload, { timeoutMs: 1_500 })
+                .then(() => {
+                    log.debug("coms_peer_session_persisted_for_revive", { name: row.name, project: row.project, via: "ws" });
+                })
+                .catch((err: unknown) => {
+                    log.debug("coms_peer_session_persist_failed", {
+                        name: row.name,
+                        project: row.project,
+                        error: err instanceof Error ? err.message : String(err),
+                    });
                 });
-            }
+            return;
         }
+        void setWsHubSupervisionSession(payload, {
+            wsHubUrl: options.wsHubUrl,
+            wsHubToken: options.wsHubToken,
+            timeoutMs: 1_500,
+        }).catch((err: unknown) => {
+            log.debug("coms_peer_session_persist_failed", {
+                name: row.name,
+                project: row.project,
+                error: err instanceof Error ? err.message : String(err),
+            });
+        });
     };
 
     const spawnSupervisedPeer = async (params: {
@@ -3057,7 +3195,6 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
                 hubPort,
                 localHubHttpBaseUrl,
                 agentDir: resolvePiAgentDir(),
-                peersDir: getRegistry().peersDir(),
                 podmanCpus: Number(getSetting(resolvedCwd, "coms_peer_sandbox_cpus")) || 4,
                 podmanMemory: String(getSetting(resolvedCwd, "coms_peer_sandbox_memory") || "4g"),
                 podmanPidsLimit: Number(getSetting(resolvedCwd, "coms_peer_sandbox_pids_limit")) || 512,
@@ -3084,128 +3221,61 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
 
         const maxConcurrentPeers = readMaxConcurrentPeers(resolvedCwd);
 
-        let slotFilePath: string | null = null;
+        let reservedSlotToken: string | null = null;
         const releaseSpawnSlot = () => {
-            if (!slotFilePath) return;
-            const target = slotFilePath;
-            slotFilePath = null;
-            try { unlinkSync(target); } catch { /* already cleaned up */ }
+            if (!reservedSlotToken) return;
+            const tok = reservedSlotToken;
+            reservedSlotToken = null;
+            void releaseSpawnSlotOnHub({ token: tok });
         };
 
         // Atomically enforce `coms_max_concurrent_peers` (0 = unlimited) across ALL Pi processes
-        // using a machine-wide file lock + cross-process `.slot-*.slot` reservation file in `peersDir`.
-        // Fails closed on lock timeout or reservation write error so concurrent launches can never
-        // bypass the cap. Interactive user TUI sessions never have supervision records or slots.
+        // via `pi-ws-server` (`coms.slot.reserve`) — zero local disk locks or `.slot-*.slot` files (#1934).
+        // Fails closed when `pi-ws-server` is unreachable so concurrent launches can never bypass the cap.
         if (maxConcurrentPeers > 0) {
-            const peersDir = getRegistry().peersDir();
-            try {
-                mkdirSync(peersDir, { recursive: true, mode: 0o700 });
-            } catch (err: unknown) {
-                const errMsg = err instanceof Error ? err.message : String(err);
-                log.warn("coms_spawn_peers_dir_failed", { peersDir, error: errMsg });
+            const slotRes = await reserveSpawnSlotOnHub({
+                name: trimmedName,
+                project: resolvedProject,
+                maxConcurrentPeers,
+                ownerPid: process.pid,
+            });
+            if (!slotRes) {
+                log.warn("coms_spawn_slot_hub_unavailable", { cname: trimmedName || null, project: resolvedProject });
                 return {
                     ok: false,
                     pid: null,
-                    message: `Cannot spawn peer "${trimmedName || "peer"}": failed to prepare supervision directory ${peersDir} (${errMsg}). Check permissions and disk space, or set coms_max_concurrent_peers to 0.`,
+                    message: `Cannot spawn peer "${trimmedName || "peer"}": pi-ws-server is unreachable (run /pi-ws start) — cannot verify coms_max_concurrent_peers cap.`,
                 };
             }
-            const capLockPath = path.join(peersDir, ".spawn-cap.lock");
-            const acquireCapLock = async (): Promise<(() => void) | null> => {
-                const deadline = Date.now() + Math.max(0, SPAWN_CAP_LOCK_TIMEOUT_MS);
-                while (true) {
-                    const release = acquireTokenFileLock(capLockPath, { attempts: 1, uniqueClaim: true });
-                    if (release) return release;
-                    if (Date.now() >= deadline) {
-                        log.warn("coms_spawn_cap_lock_timeout", { capLockPath });
-                        return null;
-                    }
-                    await new Promise<void>((resolve) => {
-                        setTimeout(resolve, AUTO_START_LOCK_POLL_MS);
-                    });
-                }
-            };
-
-            const releaseCapLock = await acquireCapLock();
-            if (!releaseCapLock) {
-                return {
-                    ok: false,
-                    pid: null,
-                    message: `Cannot spawn peer "${trimmedName || "peer"}": timed out acquiring concurrent peer cap lock (${capLockPath}). Retry shortly or inspect active peers with coms_peers.`,
-                };
-            }
-            try {
-                const now = Date.now();
-                const supervisionRecords = readSupervisionRecords();
-                const liveRegistryRows = (await fetchHubRows()) ?? cachedHubRows;
-                const activeSupervised = listActiveSupervisedPeers(supervisionRecords, liveRegistryRows);
-                const activeKeySet = new Set(activeSupervised.map((p) => `${p.project}::${p.name}`));
-                const activeReservations = readActiveSpawnReservations(peersDir, activeKeySet, { prune: true });
-                const capCheck = checkConcurrentPeerLimit({
-                    maxConcurrentPeers,
-                    activeSupervised,
-                    inFlightPeers: activeReservations,
-                    targetName: trimmedName,
-                    targetProject: resolvedProject,
+            if (!slotRes.allowed) {
+                log.warn("coms_peer_spawn_limit_reached", {
+                    cname: trimmedName || null,
+                    project: resolvedProject,
+                    activeCount: slotRes.activeCount,
+                    maxPeers: slotRes.maxPeers,
+                    waitlistTagged: Boolean(params.tagWaitlistOnCap),
                 });
-                if (!capCheck.allowed) {
-                    log.warn("coms_peer_spawn_limit_reached", {
-                        cname: trimmedName || null,
+                if (params.tagWaitlistOnCap) {
+                    waitlistCwd = resolvedCwd;
+                    const requestedModel = params.provider && params.model
+                        ? `${params.provider}/${params.model}`
+                        : (params.model || undefined);
+                    const tagged = peerSlotWaitlist.tagWaiting({
+                        name: trimmedName,
                         project: resolvedProject,
-                        activeCount: capCheck.activeCount,
-                        maxPeers: capCheck.maxPeers,
-                        waitlistTagged: Boolean(params.tagWaitlistOnCap),
-                    });
-                    if (params.tagWaitlistOnCap) {
-                        waitlistCwd = resolvedCwd;
-                        const requestedModel = params.provider && params.model
-                            ? `${params.provider}/${params.model}`
-                            : (params.model || undefined);
-                        const tagged = peerSlotWaitlist.tagWaiting({
-                            name: trimmedName,
-                            project: resolvedProject,
-                            cwd: resolvedCwd,
-                            model: requestedModel,
-                            sessionId: params.waitlistSessionId ?? resolveWaiterSessionId(),
-                        });
-                        return {
-                            ok: false,
-                            pid: null,
-                            message: tagged ? `${capCheck.message} ${PEER_SLOT_WAITLIST_ERROR_SUFFIX}` : capCheck.message,
-                        };
-                    }
-                    return { ok: false, pid: null, message: capCheck.message };
-                }
-
-                const slotToken = randomUUID();
-                const candidateSlotPath = path.join(peersDir, `.slot-${slotToken}.slot`);
-                try {
-                    writeFileSync(
-                        candidateSlotPath,
-                        JSON.stringify({
-                            name: trimmedName || `pending-${slotToken.slice(0, 8)}`,
-                            project: resolvedProject,
-                            ownerPid: process.pid,
-                            token: slotToken,
-                            createdAt: new Date(now).toISOString(),
-                        }),
-                        { mode: 0o600 },
-                    );
-                    slotFilePath = candidateSlotPath;
-                } catch (err: unknown) {
-                    const errMsg = err instanceof Error ? err.message : String(err);
-                    log.warn("coms_spawn_slot_write_failed", {
-                        path: candidateSlotPath,
-                        error: errMsg,
+                        cwd: resolvedCwd,
+                        model: requestedModel,
+                        sessionId: params.waitlistSessionId ?? resolveWaiterSessionId(),
                     });
                     return {
                         ok: false,
                         pid: null,
-                        message: `Cannot spawn peer "${trimmedName || "peer"}": failed to reserve concurrent peer slot in ${peersDir} (${errMsg}). Check permissions and disk space, or set coms_max_concurrent_peers to 0.`,
+                        message: tagged ? `${slotRes.message} ${PEER_SLOT_WAITLIST_ERROR_SUFFIX}` : slotRes.message,
                     };
                 }
-            } finally {
-                releaseCapLock();
+                return { ok: false, pid: null, message: slotRes.message };
             }
+            reservedSlotToken = slotRes.slot.token;
         }
 
         // Global `coms_peer_sandbox` setting is the sole authority for peer sandboxing.
@@ -3333,11 +3403,13 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
                 releaseSpawnSlot();
                 clearPendingSpawn();
                 params.onSpawnFailure?.();
-                if (clearedWaitEntry && !checkPeerSlotCapacity().available) {
-                    peerSlotWaitlist.tagWaiting(clearedWaitEntry);
-                } else {
-                    peerSlotWaitlist.scheduleCheck("child_error");
-                }
+                void (async () => {
+                    if (clearedWaitEntry && !(await checkPeerSlotCapacity()).available) {
+                        peerSlotWaitlist.tagWaiting(clearedWaitEntry);
+                    } else {
+                        peerSlotWaitlist.scheduleCheck("child_error");
+                    }
+                })();
                 log.error("coms_peer_spawn_async_error", { cname: params.cname, error: error instanceof Error ? error.message : String(error) });
             });
             child.on("exit", () => {
@@ -3436,7 +3508,6 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
                     }
                     await killRemoteSupervisedPeer(entry, machineRec, {
                         localHubHttpBaseUrl,
-                        peersDir: getRegistry().peersDir(),
                     });
                 })();
                 remoteKillPromises.push(remoteWork);
@@ -3460,11 +3531,7 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
             if (liveRow) persistPeerSessionForRevive(liveRow);
             if (executePeerKillEntry(entry, options.killDeps)) {
                 runtime.markPeerKilled({ name: entry.name, project: entry.project });
-                for (const slot of readActiveSpawnReservations(getRegistry().peersDir())) {
-                    if (slot.name === entry.name && slot.project === entry.project && slot.filePath) {
-                        try { unlinkSync(slot.filePath); } catch { /* ignore */ }
-                    }
-                }
+                void releaseSpawnSlotOnHub({ name: entry.name, project: entry.project });
                 killedEntries.push(entry);
                 killed.push(entry.container ? `${entry.name}·${entry.project} (${entry.container})` : `${entry.name}·${entry.project}`);
                 log.info("coms_peer_kill", {
@@ -3477,7 +3544,7 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
             }
         }
         if (killed.length === 0) return { text: "Nothing to kill: no supervised peer matched (see logs for why).", killed: 0, killedEntries: [] };
-        peerSlotWaitlist.checkNow("peer_kill");
+        void peerSlotWaitlist.checkNow("peer_kill");
         peerSlotWaitlist.scheduleCheck("peer_kill_settle");
         return {
             text: `Stopped: ${killed.join(", ")}`,
@@ -3719,12 +3786,10 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
                 }
                 if (evt?.key === "coms_max_concurrent_peers") {
                     if (evt.cwd) waitlistCwd = evt.cwd;
-                    peerSlotWaitlist.checkNow("settings_changed");
+                    void peerSlotWaitlist.checkNow("settings_changed");
                     schedulePidashComsSnapshot();
                 }
                 if (evt?.key === "coms_dir") {
-                    peerSlotWaitlist.syncPeersDir();
-                    ensurePidashPeersDirWatcher();
                     schedulePidashComsSnapshot();
                 }
             });

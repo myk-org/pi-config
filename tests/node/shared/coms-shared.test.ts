@@ -703,8 +703,6 @@ describe("defaultActive gating for COMS tools (#1158)", () => {
 		const workspace = path.join(tmpRoot, "workspace");
 		fs.mkdirSync(workspace, { recursive: true });
 		const ownProj = workspace.replace(/^[\\/]+/, "").replace(/[\\/]+/g, "__");
-		const peersDir = path.join(comsDir, "peers");
-		fs.mkdirSync(peersDir, { recursive: true });
 
 		const wsServer = await startPiWsServer({ port: 0, lockfilePath: null, comsQueuePath: null });
 		const wsUrl = `ws://127.0.0.1:${wsServer.port}/ws/peer`;
@@ -734,12 +732,14 @@ describe("defaultActive gating for COMS tools (#1158)", () => {
 				started_at: new Date().toISOString(),
 				explicit: false,
 			});
-			fs.writeFileSync(path.join(peersDir, `${name}@${project}.json`), JSON.stringify({
-				cname: name,
-				project,
-				pid,
-				childPid: pid,
-			}));
+			await client.rpc("coms", "supervision.upsert", {
+				record: {
+					cname: name,
+					project,
+					pid,
+					childPid: pid,
+				},
+			});
 		};
 
 		const { pi, commands, events } = makeStatefulPi();

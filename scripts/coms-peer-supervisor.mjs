@@ -14,7 +14,7 @@
  *     [--session <id|path>] [--provider <p>] [--model <m>] [--agent-dir <dir>]
  *     [--sandbox <off|podman>] [--image <tag>] [--cpus <n>] [--memory <str>] [--pids-limit <n>]
  *
- * State: ~/.pi/coms/peers/<cname>@<project>.json
+ * State: persisted in `pi-ws-server` (`POST /api/coms/supervision`, zero local disk IPC).
  */
 import { execFile, execFileSync, spawn } from "node:child_process";
 import crypto from "node:crypto";
@@ -30,6 +30,7 @@ import {
   DEFAULT_PI_WS_HOST,
   buildPeerContainerName,
   buildPodmanRunArgs,
+  fetchHostPiWsSupervisionRecord,
   isPidAlive,
   isSelinuxEnforcing,
   isValidPeerContainerName,
@@ -40,7 +41,9 @@ import {
   prepareSandboxWorkspace,
   prepareWorkspaceProjectDataMountpoint,
   prepareWorkspaceProjectMemoryMountpoint,
+  releaseHostPiWsSpawnSlot,
   requestHostPiWsPeerShutdown,
+  reserveHostPiWsSpawnSlot,
   resolveHostGlobalDataDir,
   resolveHostGlobalGitignore,
   resolveHostGlobalMemoryDir,
@@ -54,6 +57,7 @@ import {
   resolveSandboxBaseDir,
   revokeHostPiWsPeerToken,
   stageHostGlobalGitignoreForPodman,
+  upsertHostPiWsSupervisionRecord,
   validatePodmanWsHubBind,
   writeGitconfigSeed,
 } from "./podman-peer-image.mjs";
@@ -468,7 +472,7 @@ export async function runPodmanReloadCycle({
   await revokeWsToken?.();
   if (isStopping()) return { ok: false, reason: "stopping" };
 
-  const { owned, preservedSessionId } = preserveSessionAndCheckOwner();
+  const { owned, preservedSessionId } = await preserveSessionAndCheckOwner();
   if (!owned) {
     onNotOwned?.();
     return { ok: false, reason: "not_owner" };
@@ -662,11 +666,6 @@ const cliAgentDir = rawCliAgentDir ? normalizeAgentDir(rawCliAgentDir) : undefin
 const comsBase = process.env.PI_COMS_DIR && process.env.PI_COMS_DIR.trim()
   ? process.env.PI_COMS_DIR.trim()
   : path.join(os.homedir(), ".pi", "coms");
-const peersDir = path.join(comsBase, "peers");
-fs.mkdirSync(peersDir, { recursive: true, mode: 0o700 });
-// Keyed by name AND project: two peers may share a name in different projects,
-// and a shared key made one supervisor overwrite the other's record.
-const statePath = path.join(peersDir, `${cname}@${project}.json`);
 const logDir = path.join(os.homedir(), ".pi", "logs", "coms-peers");
 fs.mkdirSync(logDir, { recursive: true, mode: 0o700 });
 const peerLog = path.join(logDir, `${cname}@${project}.log`);
@@ -704,39 +703,46 @@ function computeGraceTimeoutMs(totalMs) {
 
 /** Set once: later records (stop/exit) must not rewrite the peer's real start time. */
 const startedAt = new Date().toISOString();
-const supervisorSlotPath = path.join(peersDir, `.slot-sup-${process.pid}.slot`);
-let supervisorSlotWritten = false;
+const supervisorSlotToken = `sup-${process.pid}-${crypto.randomBytes(4).toString("hex")}`;
+let supervisorSlotReserved = false;
+let cachedWsHubTarget = null;
 
-function writeSupervisorStartupSlot() {
+async function getLocalWsHubTarget() {
+  if (cachedWsHubTarget) return cachedWsHubTarget;
+  const target = await resolveHostPiWsTarget({ homeDir: os.homedir(), env: process.env, timeoutMs: 800 });
+  if (target) cachedWsHubTarget = target;
+  return target;
+}
+
+async function writeSupervisorStartupSlot() {
   try {
-    fs.writeFileSync(
-      supervisorSlotPath,
-      JSON.stringify({
-        name: cname,
-        project,
-        ownerPid: process.pid,
-        token: `sup-${process.pid}`,
-        createdAt: startedAt,
-      }),
-      { mode: 0o600 },
-    );
-    supervisorSlotWritten = true;
+    const target = await getLocalWsHubTarget();
+    if (!target) return;
+    const slot = await reserveHostPiWsSpawnSlot(target, {
+      name: cname,
+      project,
+      ownerPid: process.pid,
+      token: supervisorSlotToken,
+    });
+    if (slot) supervisorSlotReserved = true;
   } catch (error) {
-    log.debug("startup_slot_write_failed", { supervisorSlotPath, error: error?.message ?? String(error) });
+    log.debug("startup_slot_reserve_failed", { cname, project, error: error?.message ?? String(error) });
   }
 }
 
-function clearSupervisorStartupSlot() {
-  if (!supervisorSlotWritten) return;
-  supervisorSlotWritten = false;
-  try { fs.unlinkSync(supervisorSlotPath); } catch { /* already gone */ }
+async function clearSupervisorStartupSlot() {
+  if (!supervisorSlotReserved) return;
+  supervisorSlotReserved = false;
+  try {
+    const target = await getLocalWsHubTarget();
+    if (!target) return;
+    await releaseHostPiWsSpawnSlot(target, { token: supervisorSlotToken });
+  } catch { /* best-effort; hub also prunes dead ownerPid + TTL */ }
 }
-
-process.on("exit", clearSupervisorStartupSlot);
 
 let stateRecordWritten = false;
 
-function writeStateRecord(baseFields, extra = {}) {
+async function writeStateRecord(baseFields, extra = {}) {
   const state = {
     cname,
     instanceId,
@@ -755,20 +761,35 @@ function writeStateRecord(baseFields, extra = {}) {
     ...extra,
   };
   try {
-    fs.writeFileSync(statePath, JSON.stringify(state, null, 2), { mode: 0o600 });
-    stateRecordWritten = true;
-    clearSupervisorStartupSlot();
+    const target = await getLocalWsHubTarget();
+    if (target) {
+      const res = await upsertHostPiWsSupervisionRecord(target, {
+        record: state,
+        checkOwnerPid: process.pid,
+        stateRecordWritten,
+        preserveSession: true,
+      });
+      if (res?.ok && res.owned !== false) {
+        stateRecordWritten = true;
+        await clearSupervisorStartupSlot();
+      }
+    }
   } catch (error) {
-    log.warn("state_write_failed", { statePath, error: error?.message ?? String(error) });
+    log.warn("state_upsert_failed", { cname, project, error: error?.message ?? String(error) });
   }
   return state;
 }
 
-function preserveSessionAndCheckOwner() {
+async function preserveSessionAndCheckOwner() {
   let owner = null;
-  try { owner = JSON.parse(fs.readFileSync(statePath, "utf8")); } catch { /* no record yet */ }
-  if (owner && owner.pid !== process.pid) {
-    // A revived peer starts while its predecessor's stopped/failed record is still on disk.
+  try {
+    const target = await getLocalWsHubTarget();
+    if (target) {
+      owner = await fetchHostPiWsSupervisionRecord(target, cname, project);
+    }
+  } catch { /* hub unreachable or no record yet */ }
+  if (owner && owner.pid && owner.pid !== process.pid) {
+    // A revived peer starts while its predecessor's stopped/failed record is still in hub state.
     // Before this supervisor publishes its own record, supersede a retired predecessor rather
     // than misclassifying it as a replacement supervisor.
     const isRetiredPredecessor =
@@ -778,7 +799,7 @@ function preserveSessionAndCheckOwner() {
     if (isRetiredPredecessor) {
       return { owned: true, preservedSessionId: {} };
     }
-    log.info("record_owned_by_replacement", { statePath, ownerPid: owner.pid });
+    log.info("record_owned_by_replacement", { cname, project, ownerPid: owner.pid });
     return { owned: false, preservedSessionId: {} };
   }
   const preservedSessionId = owner && typeof owner.piSessionId === "string" && owner.piSessionId
@@ -851,10 +872,9 @@ async function startPodmanPeer() {
   const sandboxDir = path.join(resolveSandboxBaseDir(), containerName);
   fs.mkdirSync(sandboxDir, { recursive: true, mode: 0o700 });
 
-  // Write a provisional startup slot (`.slot-sup-<pid>.slot`, NOT `statePath`) BEFORE slow
-  // workspace cloning/staging so cross-process `coms_max_concurrent_peers` checks immediately
-  // count this supervisor while preserving `statePath`'s post-`podman run` contract (#1562).
-  writeSupervisorStartupSlot();
+  // Reserve a provisional startup slot on `pi-ws-server` BEFORE slow workspace cloning/staging
+  // so cross-process `coms_max_concurrent_peers` checks immediately count this supervisor (#1934).
+  await writeSupervisorStartupSlot();
 
   const hostGlobalGitignorePath = resolveHostGlobalGitignore({ logger: log });
   const mountableGlobalGitignorePath = stageHostGlobalGitignoreForPodman(
@@ -886,10 +906,11 @@ async function startPodmanPeer() {
   } catch (err) {
     const msg = err?.message ?? String(err);
     log.error("sandbox_workspace_prepare_failed", { containerName, cwd, error: msg });
-    writeStateRecord(
+    await writeStateRecord(
       { childPid: null, cwd, container: containerName, image: imageTag, sandbox: "podman", resources: podmanResources },
       { failedAt: new Date().toISOString(), failure: msg },
     );
+    await clearSupervisorStartupSlot();
     process.exit(1);
   }
 
@@ -958,11 +979,10 @@ async function startPodmanPeer() {
         error: bindCheck.error,
       });
       process.stderr.write(`coms-peer-supervisor: ${bindCheck.error}\n`);
-      writeStateRecord(
+      void writeStateRecord(
         { childPid: null, cwd: workspacePath, sourceCwd: workspaceSourceCwd, container: containerName, image: imageTag, sandbox: "podman", resources: podmanResources },
         { failedAt: new Date().toISOString(), failure: bindCheck.error },
-      );
-      process.exit(1);
+      ).finally(() => clearSupervisorStartupSlot().finally(() => process.exit(1)));
     },
     mintToken: (target) =>
       mintHostPiWsPeerToken(target, {
@@ -1104,12 +1124,15 @@ async function startPodmanPeer() {
     removeOwnContainer();
     await revokeWsTokenIfNeeded();
     log.info("podman_peer_exited", { containerName, cid: containerId.slice(0, 12), code, signal, forced, shutdownMode, containerRemoved });
-    const { owned, preservedSessionId } = preserveSessionAndCheckOwner();
-    if (!owned) process.exit(0);
+    const { owned, preservedSessionId } = await preserveSessionAndCheckOwner();
+    if (!owned) {
+      await clearSupervisorStartupSlot();
+      process.exit(0);
+    }
     const sessionField = preservedSessionId.piSessionId
       ? preservedSessionId
       : (capturedSessionId ? { piSessionId: capturedSessionId } : {});
-    writeStateRecord(getBaseFields(), {
+    await writeStateRecord(getBaseFields(), {
       ...sessionField,
       ...(stopping ? { stoppedAt, stopSignal } : {}),
       ...(shutdownMode ? { shutdownMode } : {}),
@@ -1119,6 +1142,7 @@ async function startPodmanPeer() {
       ...(forced ? { forced: true } : {}),
       ...(cleanupError ? { cleanupError } : {}),
     });
+    await clearSupervisorStartupSlot();
     process.exit(0);
   };
 
@@ -1162,74 +1186,74 @@ async function startPodmanPeer() {
     stoppedAt = new Date().toISOString();
     const stopStartedAt = Date.now();
     abortHostPidInspect();
-    const { owned } = preserveSessionAndCheckOwner();
-    if (!owned) {
-      exited = true;
-      stopWaiter();
-      log.info("podman_stop_skipped_not_owner", { containerName, cid: containerId.slice(0, 12), signal });
-      // Still clean up ONLY our own containerId (never touching the replacement) and revoke our bearer token.
-      removeOwnContainer();
-      void revokeWsTokenIfNeeded().finally(() => process.exit(0));
-      return;
-    }
-
-    const graceMs = computeGraceTimeoutMs(STOP_TIMEOUT_MS);
-    const ackTimeoutMs = Math.min(1000, Math.max(100, Math.floor(graceMs / 2)));
-
-    const tryGracefulPodmanShutdown = async () => {
-      let res = null;
-      const currentWsHubTarget = wsTokenLifecycle.getState().wsHubTarget;
-      if (currentWsHubTarget) {
-        res = await requestHostPiWsPeerShutdown(currentWsHubTarget, {
-          instanceId,
-          name: cname,
-          project,
-          timeoutMs: ackTimeoutMs,
-          senderSession: `supervisor:${process.pid}`,
-          reason: `supervisor_${signal}`,
-          shutdownToken,
-        });
+    void (async () => {
+      const { owned } = await preserveSessionAndCheckOwner();
+      if (!owned) {
+        exited = true;
+        stopWaiter();
+        log.info("podman_stop_skipped_not_owner", { containerName, cid: containerId.slice(0, 12), signal });
+        // Still clean up ONLY our own containerId (never touching the replacement) and revoke our bearer token.
+        removeOwnContainer();
+        await clearSupervisorStartupSlot();
+        await revokeWsTokenIfNeeded();
+        process.exit(0);
+        return;
       }
-      if (exited) return;
-      if (res?.ok) {
-        shutdownMode = "rpc-graceful";
-        log.info("podman_peer_graceful_shutdown_acked", {
-          containerName,
-          cid: containerId.slice(0, 12),
-          signal,
-          busy: res.busy,
-          graceMs,
-        });
-        const remainingGraceMs = Math.max(50, graceMs - (Date.now() - stopStartedAt));
-        graceTimer = setTimeout(() => {
-          if (exited) return;
-          shutdownMode = "signal";
-          log.warn("podman_peer_graceful_shutdown_timeout", {
+
+      const graceMs = computeGraceTimeoutMs(STOP_TIMEOUT_MS);
+      const ackTimeoutMs = Math.min(1000, Math.max(100, Math.floor(graceMs / 2)));
+
+      if (wsTokenLifecycle.getState().wsHubTarget && containerId) {
+        let res = null;
+        const currentWsHubTarget = wsTokenLifecycle.getState().wsHubTarget;
+        if (currentWsHubTarget) {
+          res = await requestHostPiWsPeerShutdown(currentWsHubTarget, {
+            instanceId,
+            name: cname,
+            project,
+            timeoutMs: ackTimeoutMs,
+            senderSession: `supervisor:${process.pid}`,
+            reason: `supervisor_${signal}`,
+            shutdownToken,
+          });
+        }
+        if (exited) return;
+        if (res?.ok) {
+          shutdownMode = "rpc-graceful";
+          log.info("podman_peer_graceful_shutdown_acked", {
             containerName,
             cid: containerId.slice(0, 12),
             signal,
-            timeoutMs: graceMs,
+            busy: res.busy,
+            graceMs,
           });
-          escalateToPodmanStop(signal);
-        }, remainingGraceMs);
+          const remainingGraceMs = Math.max(50, graceMs - (Date.now() - stopStartedAt));
+          graceTimer = setTimeout(() => {
+            if (exited) return;
+            shutdownMode = "signal";
+            log.warn("podman_peer_graceful_shutdown_timeout", {
+              containerName,
+              cid: containerId.slice(0, 12),
+              signal,
+              timeoutMs: graceMs,
+            });
+            escalateToPodmanStop(signal);
+          }, remainingGraceMs);
+          return;
+        }
+        shutdownMode = "signal";
+        log.debug("podman_peer_graceful_shutdown_fallback", {
+          containerName,
+          cid: containerId.slice(0, 12),
+          reason: res?.reason ?? "ws_hub_unavailable",
+        });
+        escalateToPodmanStop(signal);
         return;
       }
+
       shutdownMode = "signal";
-      log.debug("podman_peer_graceful_shutdown_fallback", {
-        containerName,
-        cid: containerId.slice(0, 12),
-        reason: res?.reason ?? "ws_hub_unavailable",
-      });
       escalateToPodmanStop(signal);
-    };
-
-    if (wsTokenLifecycle.getState().wsHubTarget && containerId) {
-      void tryGracefulPodmanShutdown();
-      return;
-    }
-
-    shutdownMode = "signal";
-    escalateToPodmanStop(signal);
+    })();
   };
 
   // Register termination handlers ONCE before launching any container so early signals,
@@ -1372,10 +1396,11 @@ async function startPodmanPeer() {
         throw err;
       }
       await revokeWsTokenIfNeeded();
-      writeStateRecord(
+      await writeStateRecord(
         { childPid: null, cwd: workspacePath, sourceCwd: workspaceSourceCwd, container: containerName, image: imageTag, sandbox: "podman", resources: podmanResources },
         { failedAt: new Date().toISOString(), failure: msg },
       );
+      await clearSupervisorStartupSlot();
       process.exit(1);
     }
 
@@ -1476,7 +1501,7 @@ async function startPodmanPeer() {
     }, 5000);
     pollTimer.unref?.();
 
-    writeStateRecord(getBaseFields());
+    await writeStateRecord(getBaseFields());
     log.info(isReload ? "podman_peer_reloaded" : "podman_peer_started", {
       cname,
       project,
@@ -1534,8 +1559,8 @@ function startNativePeer() {
     return nextArgs;
   };
 
-  // Provisional startup slot before child spawn completes so cross-process cap checks count it immediately.
-  writeSupervisorStartupSlot();
+  // Provisional startup slot on `pi-ws-server` before child spawn completes so cross-process cap checks count it immediately.
+  void writeSupervisorStartupSlot();
 
   let child = null;
   let stopping = false;
@@ -1648,12 +1673,12 @@ function startNativePeer() {
       if (graceTimer) clearTimeout(graceTimer);
       if (stopTimer) clearTimeout(stopTimer);
       log.error("native_peer_spawn_error", { cname, isReload, error: error?.message ?? String(error) });
-      writeStateRecord(baseFields(), { failedAt: new Date().toISOString(), failure: String(error?.message ?? error) });
-      process.exit(1);
+      void writeStateRecord(baseFields(), { failedAt: new Date().toISOString(), failure: String(error?.message ?? error) })
+        .finally(() => clearSupervisorStartupSlot().finally(() => process.exit(1)));
     });
     nextChild.once("spawn", () => {
       if (child !== nextChild || childExited) return;
-      writeStateRecord(baseFields());
+      void writeStateRecord(baseFields());
       log.info(isReload ? "native_peer_reloaded" : "native_peer_started", {
         cname,
         supervisorPid: process.pid,
@@ -1677,32 +1702,41 @@ function startNativePeer() {
       childExited = true;
       if (graceTimer) clearTimeout(graceTimer);
       if (stopTimer) clearTimeout(stopTimer);
-      if (code === PEER_RELOAD_EXIT_CODE && !stopping) {
-        const { owned, preservedSessionId } = preserveSessionAndCheckOwner();
-        if (!owned) process.exit(0);
-        reloadCount += 1;
-        lastReloadedAt = new Date().toISOString();
-        const nextSession = preservedSessionId.piSessionId || session || null;
-        log.info("native_peer_reloading", { cname, reloadCount, resumeSession: nextSession });
-        spawnNativeChild({ isReload: true, resumeSession: nextSession });
-        return;
-      }
-      log.info("native_peer_exited", { cname, code, signal, shutdownMode });
-      const { owned, preservedSessionId } = preserveSessionAndCheckOwner();
-      if (!owned) process.exit(0);
-      const sessionField = preservedSessionId.piSessionId
-        ? preservedSessionId
-        : (capturedSessionId ? { piSessionId: capturedSessionId } : {});
-      writeStateRecord(baseFields(), {
-        ...sessionField,
-        ...(stopping ? { stoppedAt, stopSignal } : {}),
-        ...(shutdownMode ? { shutdownMode } : {}),
-        exitedAt: new Date().toISOString(),
-        exitCode: code,
-        exitSignal: signal,
-        ...(forced ? { forced: true } : {}),
-      });
-      process.exit(0);
+      void (async () => {
+        if (code === PEER_RELOAD_EXIT_CODE && !stopping) {
+          const { owned, preservedSessionId } = await preserveSessionAndCheckOwner();
+          if (!owned) {
+            await clearSupervisorStartupSlot();
+            process.exit(0);
+          }
+          reloadCount += 1;
+          lastReloadedAt = new Date().toISOString();
+          const nextSession = preservedSessionId.piSessionId || session || null;
+          log.info("native_peer_reloading", { cname, reloadCount, resumeSession: nextSession });
+          spawnNativeChild({ isReload: true, resumeSession: nextSession });
+          return;
+        }
+        log.info("native_peer_exited", { cname, code, signal, shutdownMode });
+        const { owned, preservedSessionId } = await preserveSessionAndCheckOwner();
+        if (!owned) {
+          await clearSupervisorStartupSlot();
+          process.exit(0);
+        }
+        const sessionField = preservedSessionId.piSessionId
+          ? preservedSessionId
+          : (capturedSessionId ? { piSessionId: capturedSessionId } : {});
+        await writeStateRecord(baseFields(), {
+          ...sessionField,
+          ...(stopping ? { stoppedAt, stopSignal } : {}),
+          ...(shutdownMode ? { shutdownMode } : {}),
+          exitedAt: new Date().toISOString(),
+          exitCode: code,
+          exitSignal: signal,
+          ...(forced ? { forced: true } : {}),
+        });
+        await clearSupervisorStartupSlot();
+        process.exit(0);
+      })();
     });
   };
 

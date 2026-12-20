@@ -5,6 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, it } from "node:test";
 import { clearSettingsCache, setGlobalSettingsPath } from "../../../extensions/orchestrator/project-settings.ts";
+import { fetchWsHubComsSnapshot } from "../../../extensions/coms/coms-registry.ts";
 import { registerComs } from "../../../extensions/coms/coms-wrapper.ts";
 import type { RegistryRow } from "../../../extensions/coms/coms-peers.ts";
 import {
@@ -12,6 +13,7 @@ import {
   startBackgroundPeerImageBuildAsync as startBackgroundPeerImageBuildAsyncTs,
 } from "../../../extensions/coms/podman-peer-helpers.ts";
 import { resolveImageForSpawnAsync } from "../../../scripts/podman-peer-image.mjs";
+import { startPiWsServer } from "../../../scripts/pi-ws-server.ts";
 
 const tempDirs: string[] = [];
 
@@ -63,8 +65,10 @@ describe("Podman sandbox sole-authority enforcement (#1569)", () => {
   let globalDir: string;
   let repoDir: string;
   let savedEnvSandbox: string | undefined;
+  let wsServer: Awaited<ReturnType<typeof startPiWsServer>>;
+  let wsHubUrl: string;
 
-  beforeEach(() => {
+  beforeEach(async () => {
     savedEnvSandbox = process.env.PI_COMS_PEER_SANDBOX;
     delete process.env.PI_COMS_PEER_SANDBOX;
     comsDir = makeTempDir("coms-sole-auth-dir-");
@@ -73,9 +77,12 @@ describe("Podman sandbox sole-authority enforcement (#1569)", () => {
     fs.mkdirSync(path.join(repoDir, ".git"), { recursive: true });
     setGlobalSettingsPath(path.join(globalDir, "pi-config-settings.json"));
     clearSettingsCache();
+    wsServer = await startPiWsServer({ port: 0, lockfilePath: null, comsQueuePath: null });
+    wsHubUrl = `ws://127.0.0.1:${wsServer.port}/ws/peer`;
   });
 
-  afterEach(() => {
+  afterEach(async () => {
+    await wsServer?.stop();
     if (savedEnvSandbox === undefined) delete process.env.PI_COMS_PEER_SANDBOX;
     else process.env.PI_COMS_PEER_SANDBOX = savedEnvSandbox;
     setGlobalSettingsPath(null);
@@ -106,7 +113,7 @@ describe("Podman sandbox sole-authority enforcement (#1569)", () => {
     // 1. Global podman: schema omits sandbox; caller sandbox='off' ignored
     writeGlobalSettings({ coms_peer_sandbox: "podman" });
     const { pi, tools } = makeFakePi();
-    registerComs(pi, { comsDir, registerSignalHandlers: false, resolvePodmanImage: okImageResolver(), spawnProcess: spawnStub });
+    registerComs(pi, { comsDir, wsHubUrl, registerSignalHandlers: false, resolvePodmanImage: okImageResolver(), spawnProcess: spawnStub });
     assert.deepEqual(Object.keys(tools.get("coms_peer_spawn")!.parameters?.properties ?? {}).sort(), ["cname", "cwd", "machine", "model", "project", "purpose"]);
 
     const r1 = await tools.get("coms_peer_spawn")!.execute("tc-1", { cname: "p1", project: "demo", cwd: repoDir, sandbox: "off" });
@@ -126,7 +133,7 @@ describe("Podman sandbox sole-authority enforcement (#1569)", () => {
     clearSettingsCache();
     let resolverCalls = 0;
     const { pi: piOff, tools: toolsOff } = makeFakePi();
-    registerComs(piOff, { comsDir, registerSignalHandlers: false, resolvePodmanImage: async () => { resolverCalls++; return okImageResolver()(); }, spawnProcess: spawnStub });
+    registerComs(piOff, { comsDir, wsHubUrl, registerSignalHandlers: false, resolvePodmanImage: async () => { resolverCalls++; return okImageResolver()(); }, spawnProcess: spawnStub });
     const r3 = await toolsOff.get("coms_peer_spawn")!.execute("tc-3", { cname: "p3", project: "demo", cwd: repoDir, sandbox: "podman" });
     assert.equal(r3.details?.ok, true);
     assert.equal(resolverCalls, 0);
@@ -141,17 +148,17 @@ describe("Podman sandbox sole-authority enforcement (#1569)", () => {
     }) as any;
 
     writeGlobalSettings({ coms_peer_sandbox: "podman" });
-    const regPod = registerComs(makeFakePi().pi, { comsDir, registerSignalHandlers: false, resolvePodmanImage: okImageResolver(), spawnProcess: spawnStub });
+    const regPod = registerComs(makeFakePi().pi, { comsDir, wsHubUrl, registerSignalHandlers: false, resolvePodmanImage: okImageResolver(), spawnProcess: spawnStub });
     assert.equal((await regPod.revivePeer(makeStoppedRow({ name: "old-native", cwd: repoDir, sandbox: "off" }))).ok, true);
     assert.equal(spawned[0][spawned[0].indexOf("--sandbox") + 1], "podman");
 
     writeGlobalSettings({ coms_peer_sandbox: "off" });
-    const regOff = registerComs(makeFakePi().pi, { comsDir, registerSignalHandlers: false, resolvePodmanImage: okImageResolver(), spawnProcess: spawnStub });
+    const regOff = registerComs(makeFakePi().pi, { comsDir, wsHubUrl, registerSignalHandlers: false, resolvePodmanImage: okImageResolver(), spawnProcess: spawnStub });
     assert.equal((await regOff.revivePeer(makeStoppedRow({ name: "old-pod", cwd: repoDir, sandbox: "podman", container: "pi-peer-demo-old-pod-12345678" }))).ok, true);
     assert.equal(spawned[1].includes("--sandbox"), false);
   });
 
-  it("fails closed on Podman error/exception (releasing spawn slot) and directs cold-build/error messages to /pi-config-settings", async () => {
+  it("fails closed on Podman error/exception (releasing hub spawn slot) and directs cold-build/error messages to /pi-config-settings", async () => {
     writeGlobalSettings({ coms_peer_sandbox: "podman", coms_max_concurrent_peers: 1 });
     let spawnCount = 0;
     const spawnStub = (() => { spawnCount++; return Object.assign(new EventEmitter(), { pid: 40001, unref: () => {} }); }) as any;
@@ -159,28 +166,30 @@ describe("Podman sandbox sole-authority enforcement (#1569)", () => {
     // 1. Resolver returns error
     const p1 = makeFakePi();
     registerComs(p1.pi, {
-      comsDir, registerSignalHandlers: false, spawnProcess: spawnStub,
+      comsDir, wsHubUrl, registerSignalHandlers: false, spawnProcess: spawnStub,
       resolvePodmanImage: async () => ({ action: "error", imageTag: null, targetTag: null, usingFallback: false, logPath: "/tmp/b.log", error: "podman not found" }),
     });
     const rErr = await p1.tools.get("coms_peer_spawn")!.execute("tc-e", { cname: "no-pod", project: "demo", cwd: repoDir });
     assert.equal(rErr.isError, true);
     assert.equal(rErr.details?.ok, false);
 
-    // 2. Resolver throws -> slot released
+    // 2. Resolver throws -> hub spawn slot released
     const p2 = makeFakePi();
     registerComs(p2.pi, {
-      comsDir, registerSignalHandlers: false, spawnProcess: spawnStub,
+      comsDir, wsHubUrl, registerSignalHandlers: false, spawnProcess: spawnStub,
       resolvePodmanImage: async () => { throw new Error("podman socket crashed"); },
     });
     const rThrow = await p2.tools.get("coms_peer_spawn")!.execute("tc-t", { cname: "crash-pod", project: "demo", cwd: repoDir });
     assert.equal(rThrow.isError, true);
-    const peersDir = path.join(comsDir, "peers");
-    assert.deepEqual(fs.existsSync(peersDir) ? fs.readdirSync(peersDir).filter((f) => f.endsWith(".slot")) : [], []);
+    await new Promise((r) => setTimeout(r, 40));
+    const snap = await fetchWsHubComsSnapshot({ wsHubUrl });
+    assert.deepEqual(snap?.spawnSlots ?? [], []);
+    assert.equal(fs.existsSync(path.join(comsDir, "peers")), false);
 
     // 3. Cold build omits removed sandbox='off' hint
     const p3 = makeFakePi();
     registerComs(p3.pi, {
-      comsDir, registerSignalHandlers: false, spawnProcess: spawnStub,
+      comsDir, wsHubUrl, registerSignalHandlers: false, spawnProcess: spawnStub,
       resolvePodmanImage: async () => ({ action: "building", imageTag: null, targetTag: "localhost/pi-peer:deadbeef0001", usingFallback: false, logPath: "/tmp/b.log" }),
     });
     const rBuild = await p3.tools.get("coms_peer_spawn")!.execute("tc-b", { cname: "cold", project: "demo", cwd: repoDir });
@@ -202,12 +211,8 @@ describe("Podman sandbox sole-authority enforcement (#1569)", () => {
     }
   });
 
-  it("honors coms_peer_sandbox flipped while awaiting cap lock and falls back to env when getSetting throws", async () => {
-    writeGlobalSettings({ coms_peer_sandbox: "off", coms_max_concurrent_peers: 2 });
-    const peersDir = path.join(comsDir, "peers");
-    fs.mkdirSync(peersDir, { recursive: true });
-    const lockPath = path.join(peersDir, ".spawn-cap.lock");
-    fs.writeFileSync(lockPath, JSON.stringify({ pid: process.pid, token: "contender" }));
+  it("honors coms_peer_sandbox updated before spawn and falls back to env when getSetting throws", async () => {
+    writeGlobalSettings({ coms_peer_sandbox: "podman", coms_max_concurrent_peers: 2 });
 
     const spawned: string[][] = [];
     const spawnStub = ((_c: string, a: readonly string[]) => {
@@ -216,19 +221,16 @@ describe("Podman sandbox sole-authority enforcement (#1569)", () => {
     }) as any;
 
     const p1 = makeFakePi();
-    registerComs(p1.pi, { comsDir, registerSignalHandlers: false, spawnCapLockTimeoutMs: 2_000, resolvePodmanImage: okImageResolver(), spawnProcess: spawnStub });
-    const spawnPromise = p1.tools.get("coms_peer_spawn")!.execute("tc-lock", { cname: "lock-race", project: "demo", cwd: repoDir });
-    await new Promise<void>((r) => setTimeout(r, 40));
-    writeGlobalSettings({ coms_peer_sandbox: "podman", coms_max_concurrent_peers: 2 });
-    fs.rmSync(lockPath, { force: true });
-    assert.equal((await spawnPromise).details?.ok, true);
+    registerComs(p1.pi, { comsDir, wsHubUrl, registerSignalHandlers: false, resolvePodmanImage: okImageResolver(), spawnProcess: spawnStub });
+    const spawnRes = await p1.tools.get("coms_peer_spawn")!.execute("tc-lock", { cname: "lock-race", project: "demo", cwd: repoDir });
+    assert.equal(spawnRes.details?.ok, true);
     assert.equal(spawned[0][spawned[0].indexOf("--sandbox") + 1], "podman");
 
     // Fallback to env when readSetting throws
     process.env.PI_COMS_PEER_SANDBOX = "podman";
     const p2 = makeFakePi();
     registerComs(p2.pi, {
-      comsDir, registerSignalHandlers: false, resolvePodmanImage: okImageResolver(), spawnProcess: spawnStub,
+      comsDir, wsHubUrl, registerSignalHandlers: false, resolvePodmanImage: okImageResolver(), spawnProcess: spawnStub,
       readSetting: (() => { throw new Error("settings read failure"); }) as any,
     });
     assert.equal((await p2.tools.get("coms_peer_spawn")!.execute("tc-env", { cname: "env-fb", project: "demo", cwd: repoDir, sandbox: "off" })).details?.ok, true);

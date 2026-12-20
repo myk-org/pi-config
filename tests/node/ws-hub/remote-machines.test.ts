@@ -943,7 +943,6 @@ describe("remote-machines security & lifecycle regressions (#1895)", () => {
 
   it("spawnRemoteSupervisedPeer enforces maxPeers under concurrent spawns, writes unquoted container env, deletes peer.env, updates git checkout, and cleans up on post-launch failure", async () => {
     const tmp = makeTmpDir("pi-rm-spawn-");
-    const peersDir = path.join(tmp, "peers");
     const { machine } = makeMachine({ alias: "gpu-box", backend: "podman", maxPeers: 1 });
 
     let releaseFirstProbe!: () => void;
@@ -960,7 +959,6 @@ describe("remote-machines security & lifecycle regressions (#1895)", () => {
       hubPort: 19192,
       localHubHttpBaseUrl: "http://127.0.0.1:19192",
       agentDir: tmp,
-      peersDir,
       remoteMachinesEnabled: true,
     };
 
@@ -989,6 +987,7 @@ describe("remote-machines security & lifecycle regressions (#1895)", () => {
         revokeToken: async () => true,
         collectBundle: () => ({ files: [], excluded: [], totalBytes: 0 }),
         syncBundle: async () => {},
+        upsertSupervision: async () => true,
         runSsh: async (_m, cmd, stdin) => {
           sshCalls.push({ cmd, stdin: String(stdin) });
           if (cmd.includes('"$HOME"')) return { stdout: "/home/worker\n", stderr: "" };
@@ -1055,6 +1054,7 @@ describe("remote-machines security & lifecycle regressions (#1895)", () => {
         syncBundle: async (_m, _b, _d, opts) => {
           for (const f of opts?.extraFiles ?? []) syncedExtraPaths.push(f.relPath);
         },
+        upsertSupervision: async () => true,
         runSsh: async (_m, cmd) => ({ stdout: cmd.includes('"$HOME"') ? "/home/worker\n" : "REMOTE_PID=5151\n", stderr: "" }),
       },
     });
@@ -1063,14 +1063,11 @@ describe("remote-machines security & lifecycle regressions (#1895)", () => {
     assert.ok(syncedExtraPaths.includes("_runtime/extensions/shared/install-logger.mjs"));
 
     // Verify post-launch failure cleans up remote container and revokes token
-    const badPeersFile = path.join(tmp, "not-a-dir");
-    fs.writeFileSync(badPeersFile, "block-mkdir");
     let revokedOnFail = false;
     let removedContainerOnFail = false;
     const failRes = await spawnRemoteSupervisedPeer({
       ...baseArgs,
       cname: "worker-fail",
-      peersDir: badPeersFile,
       deps: {
         probeRemoteMachine: async () => ({
           ok: true,
@@ -1093,6 +1090,7 @@ describe("remote-machines security & lifecycle regressions (#1895)", () => {
         },
         collectBundle: () => ({ files: [], excluded: [], totalBytes: 0 }),
         syncBundle: async () => {},
+        upsertSupervision: async () => false,
         runSsh: async (_m, cmd) => {
           if (cmd.includes("podman rm -f --")) removedContainerOnFail = true;
           return { stdout: cmd.includes('"$HOME"') ? "/home/worker\n" : "REMOTE_PID=9999\n", stderr: "" };

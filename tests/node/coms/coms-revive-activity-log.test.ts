@@ -19,14 +19,18 @@ import {
 } from "../../../extensions/coms/coms-peers.js";
 import { openComsPeersOverlay, REVIVE_PENDING_TTL_MS } from "../../../extensions/coms/coms-peers-ui.js";
 import { createComsPeerRuntime } from "../../../extensions/coms/coms-p2p.js";
-import { ComsRegistry } from "../../../extensions/coms/coms-registry.js";
+import {
+  ComsRegistry,
+  fetchWsHubSupervisionRecords,
+  setWsHubSupervisionSession,
+} from "../../../extensions/coms/coms-registry.js";
 import { createTailHistoryReader, readRecentHistoryRecords, type HistoryRecord } from "../../../extensions/coms/coms-history.js";
 import { fakeCommandCtx, fakeCustom, type FakeCustomFactory } from "../helpers/fake-extension-ctx.js";
 import { isolatedChildEnv } from "../helpers/isolated-env.js";
 import { makeTempDir } from "../helpers/temp-dirs.js";
 import { useTestComsHub } from "../helpers/coms-ws-hub.js";
 
-useTestComsHub();
+const { getHub } = useTestComsHub();
 
 const tempDirs: string[] = [];
 const spawnedChildren: ChildProcess[] = [];
@@ -100,7 +104,7 @@ describe("listStoppedSupervisedPeers, buildPeerSpawn & supervisor --session (#14
     assert.equal(buildPeerSpawn("/path/sup.mjs", { cname: "beta", session: "bad\nsession" }).ok, false);
   });
 
-  it("forwards --session to pi while preserving piSessionId across shutdown", async () => {
+  it("forwards --session to pi while preserving piSessionId across shutdown via pi-ws-server", async () => {
     const root = makeTempDir("coms-sup-session-");
     tempDirs.push(root);
     const home = join(root, "home"), bin = join(root, "bin"), coms = join(root, "coms");
@@ -110,24 +114,31 @@ describe("listStoppedSupervisedPeers, buildPeerSpawn & supervisor --session (#14
     chmodSync(join(bin, "pi"), 0o755);
 
     const child = spawn(process.execPath, [join(process.cwd(), "scripts", "coms-peer-supervisor.mjs"), "revived-peer", "--project", "proj", "--cwd", root, "--session", "sess-resume-42"], {
-      env: isolatedChildEnv(home, { PI_COMS_DIR: coms, PATH: `${bin}:${process.env.PATH}` }), stdio: "ignore",
+      env: isolatedChildEnv(home, { PI_COMS_DIR: coms, PI_WS_URL: getHub().wsPeerUrl, PATH: `${bin}:${process.env.PATH}` }), stdio: "ignore",
     });
     spawnedChildren.push(child);
 
-    const statePath = join(coms, "peers", "revived-peer@proj.json");
-    for (let i = 0; i < 320 && (!existsSync(statePath) || !existsSync(ready)); i++) await new Promise((r) => setTimeout(r, 25));
-    assert.equal(existsSync(statePath) && existsSync(ready), true);
+    let liveRec: any = null;
+    for (let i = 0; i < 320; i++) {
+      const records = (await fetchWsHubSupervisionRecords({ wsHubUrl: getHub().wsPeerUrl, project: "proj" })) ?? [];
+      liveRec = records.find((r) => r?.cname === "revived-peer");
+      if (liveRec && existsSync(ready)) break;
+      await new Promise((r) => setTimeout(r, 25));
+    }
+    assert.equal(Boolean(liveRec) && existsSync(ready), true);
     const piArgs = readFileSync(argsFile, "utf8").split("\n").filter(Boolean);
     assert.equal(piArgs[piArgs.indexOf("--session") + 1], "sess-resume-42");
 
-    const liveState = JSON.parse(readFileSync(statePath, "utf8"));
-    liveState.piSessionId = "live-pi-session-99";
-    writeFileSync(statePath, JSON.stringify(liveState, null, 2));
+    await setWsHubSupervisionSession(
+      { name: "revived-peer", project: "proj", piSessionId: "live-pi-session-99" },
+      { wsHubUrl: getHub().wsPeerUrl },
+    );
 
     assert.equal(await new Promise<number | null>((r) => { child.on("exit", r); child.kill("SIGTERM"); }), 0);
-    const finalState = JSON.parse(readFileSync(statePath, "utf8"));
-    assert.equal(finalState.session, "sess-resume-42");
-    assert.equal(finalState.piSessionId, "live-pi-session-99");
+    const finalRecords = (await fetchWsHubSupervisionRecords({ wsHubUrl: getHub().wsPeerUrl, project: "proj" })) ?? [];
+    const finalState = finalRecords.find((r) => r?.cname === "revived-peer");
+    assert.equal(finalState?.session, "sess-resume-42");
+    assert.equal(finalState?.piSessionId, "live-pi-session-99");
   });
 });
 

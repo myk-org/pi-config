@@ -236,7 +236,6 @@ describe("pidash loopback /api/* surface", () => {
   it("returns live peer counts, metadata, format=array, project filter, and workload-based busy state on /api/peers", async () => {
     const now = 1_750_000_000_000;
     const deps = makeBaseDeps(tmpRoot, { now: () => now });
-    const reg = new ComsRegistry(deps.comsDir!);
     const base = {
       model: "m",
       pid: process.pid,
@@ -250,9 +249,9 @@ describe("pidash loopback /api/* surface", () => {
       { ...base, project: "proj-b", comsSessionId: "s-b", name: "beta", purpose: "idle", endpoint: "ws-hub://s-b", busy: false, contextUsedPct: null, queueDepth: null, workload: { agents: 0, tasks: 3, crons: 1 } },
       { ...base, project: "proj-a", comsSessionId: "s-dead", name: "ghost", purpose: "stale", endpoint: "ws-hub://s-dead", heartbeatAt: new Date(now - 300_000).toISOString(), busy: false, contextUsedPct: null, queueDepth: null },
     ];
-
-    fs.mkdirSync(reg.peersDir(), { recursive: true });
-    fs.writeFileSync(path.join(reg.peersDir(), "alpha@proj-a.json"), JSON.stringify({ cname: "alpha", project: "proj-a", childPid: process.pid, container: "pi-peer-proj-a-alpha" }));
+    deps.getSupervisionRecords = () => [
+      { cname: "alpha", project: "proj-a", childPid: process.pid, container: "pi-peer-proj-a-alpha" },
+    ];
 
     const router = createPidashApiRouter(deps);
     const all = (await invokeRouter(router, { urlPath: "/api/peers?project=*" })).response.json();
@@ -283,7 +282,6 @@ describe("pidash loopback /api/* surface", () => {
   it("classifies supervised/sandbox accurately against native supervised, stale, retired, and shared-name peers", async () => {
     const now = 1_750_000_000_000;
     const deps = makeBaseDeps(tmpRoot, { now: () => now });
-    const reg = new ComsRegistry(deps.comsDir!);
     const base = {
       model: "m",
       cwd: tmpRoot,
@@ -301,12 +299,12 @@ describe("pidash loopback /api/* surface", () => {
       { ...base, project: "proj-a", comsSessionId: "s-sh-sup", name: "shared", purpose: "sup", pid: process.pid, piSessionId: "sess-sup", endpoint: "ws-hub://s-sh-sup" },
       { ...base, project: "proj-a", comsSessionId: "s-sh-tui", name: "shared", purpose: "tui", pid: process.ppid, piSessionId: "sess-tui", endpoint: "ws-hub://s-sh-tui" },
     ];
-
-    fs.mkdirSync(reg.peersDir(), { recursive: true });
-    fs.writeFileSync(path.join(reg.peersDir(), "native-sup@proj-a.json"), JSON.stringify({ cname: "native-sup", project: "proj-a", childPid: process.pid, sandbox: "off" }));
-    fs.writeFileSync(path.join(reg.peersDir(), "reused@proj-a.json"), JSON.stringify({ cname: "reused", project: "proj-a", childPid: 999992, sandbox: "podman", container: "pi-peer-old", piSessionId: "old-sess" }));
-    fs.writeFileSync(path.join(reg.peersDir(), "retired@proj-a.json"), JSON.stringify({ cname: "retired", project: "proj-a", childPid: process.pid, exitedAt: new Date(now - 20_000).toISOString() }));
-    fs.writeFileSync(path.join(reg.peersDir(), "shared@proj-a.json"), JSON.stringify({ cname: "shared", project: "proj-a", childPid: process.pid, piSessionId: "sess-sup" }));
+    deps.getSupervisionRecords = () => [
+      { cname: "native-sup", project: "proj-a", childPid: process.pid, sandbox: "off" },
+      { cname: "reused", project: "proj-a", childPid: 999992, sandbox: "podman", container: "pi-peer-old", piSessionId: "old-sess" },
+      { cname: "retired", project: "proj-a", childPid: process.pid, exitedAt: new Date(now - 20_000).toISOString() },
+      { cname: "shared", project: "proj-a", childPid: process.pid, piSessionId: "sess-sup" },
+    ];
 
     const router = createPidashApiRouter(deps);
     const peers = (await invokeRouter(router, { urlPath: "/api/peers?project=proj-a" })).response.json().peers as any[];
