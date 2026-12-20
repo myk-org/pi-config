@@ -22,7 +22,6 @@ import { createLogger } from "../shared/logger.js";
 import { MIN_PI_VERSION } from "../shared/pi-version.js";
 import {
   DEFAULT_REMOTE_HUB_LEASE_MS,
-  DEFAULT_REMOTE_PODMAN_IMAGE,
   buildRemoteAttachCommand,
   buildSshBaseArgs,
   collectPlatformSafeConfigBundle,
@@ -31,11 +30,15 @@ import {
   resolveEffectiveMachineTransport,
   resolveHubProbeUrlForRemote,
   shellQuotePosix,
+  syncRemotePodmanImage,
+  updateRemoteMachineImageStatus,
   validateRemoteMachineAlias,
   type ConfigBundleManifest,
   type RemoteMachineProbeResult,
   type RemoteMachineRecord,
   type RemoteMachineTransport,
+  type SyncRemotePodmanImageDeps,
+  type SyncRemotePodmanImageResult,
 } from "../shared/remote-machines.js";
 import {
   buildRexAttachPlan,
@@ -63,6 +66,7 @@ import {
   isValidPeerContainerName,
   resolveTargetPeerImageAsync,
   validatePodmanMemory,
+  type TargetPeerImage,
 } from "./podman-peer-helpers.js";
 import {
   formatActivityEventPlain,
@@ -1725,6 +1729,9 @@ const remotePeerLog = createLogger("coms-remote-peers");
 /** In-flight remote peer spawns per machine alias to prevent concurrent bursts from exceeding `maxPeers`. */
 const inFlightRemoteSpawns = new Map<string, number>();
 
+/** In-flight remote Podman image syncs keyed by `alias::targetTag` to deduplicate parallel spawns. */
+const inFlightRemoteImageSyncs = new Map<string, Promise<SyncRemotePodmanImageResult>>();
+
 const ENV_KEY_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
 const PODMAN_CONTAINER_AGENT_DIR = "/home/peer/.pi/agent";
 
@@ -2242,12 +2249,12 @@ export function buildRemotePodmanLaunchScript(opts: RemotePodmanLaunchScriptOpti
     `if [ -r /sys/fs/selinux/enforce ] && [ "$(cat /sys/fs/selinux/enforce 2>/dev/null || true)" = "1" ]; then`,
     `  set -- "$@" --security-opt label=disable`,
     `fi`,
-    `CID=$(podman run -d --name ${quotedContainer} "$@" ` +
+    `CID=$(podman run -d -i --name ${quotedContainer} "$@" ` +
       `--env-file "$ENV_FILE" ` +
       `-v ${shellQuotePosix(`${opts.workspaceDir}:/workspace:rw`)} ` +
       `-v ${shellQuotePosix(`${opts.agentDir}:${PODMAN_CONTAINER_AGENT_DIR}:rw`)} ` +
       `-w /workspace ${quotedImage} ` +
-      `pi ${opts.piArgs.map(shellQuotePosix).join(" ")})`,
+      `/bin/sh -c 'tail -f /dev/null | exec pi "$@"' _ ${opts.piArgs.map(shellQuotePosix).join(" ")})`,
     `rm -f -- "$ENV_FILE"`,
   ];
 
@@ -2279,6 +2286,86 @@ export function buildRemotePodmanLaunchScript(opts: RemotePodmanLaunchScriptOpti
   ].join("\n");
 }
 
+export interface RemoteGitCloneScriptOptions {
+  envFile: string;
+  workspaceDir: string;
+  askpassPath: string;
+  httpsUrl: string;
+  branch?: string | null;
+  githubHost?: string | null;
+  githubToken?: string | null;
+  chmodEnvFile?: boolean;
+}
+
+/**
+ * Build the POSIX `/bin/sh` clone/refresh script for remote workspaces (shared by Rex and SSH).
+ * Handles unpushed local branches gracefully: if `--branch <branch>` / `fetch origin <branch>`
+ * is not on `origin`, clones/fetches the remote's default `HEAD` and creates local `<branch>`.
+ */
+export function buildRemoteGitCloneScript(opts: RemoteGitCloneScriptOptions): string {
+  const ws = shellQuotePosix(opts.workspaceDir);
+  const url = shellQuotePosix(opts.httpsUrl);
+  const branch = typeof opts.branch === "string" ? opts.branch.trim() : "";
+  const quotedBranch = branch ? shellQuotePosix(branch) : "";
+
+  const askpassBlock =
+    opts.githubHost && opts.githubToken
+      ? [
+          `if [ -n "\${GITHUB_TOKEN:-}" ]; then`,
+          `  umask 077`,
+          `  printf '#!/bin/sh\\ncase "$1" in *${opts.githubHost}*) case "$1" in *Username*) echo x-access-token;; *) printf "%%s\\\\n" "$GITHUB_TOKEN";; esac;; *) exit 1;; esac\\n' > ${shellQuotePosix(opts.askpassPath)}`,
+          `  chmod 700 ${shellQuotePosix(opts.askpassPath)}`,
+          `  export GIT_ASKPASS=${shellQuotePosix(opts.askpassPath)}`,
+          `fi`,
+        ]
+      : [];
+
+  const existingRepoLines = branch
+    ? [
+        `  git -C ${ws} remote set-url origin ${url}`,
+        `  if git -C ${ws} fetch --depth 1 origin ${quotedBranch} 2>/dev/null; then`,
+        `    git -C ${ws} checkout -B ${quotedBranch} FETCH_HEAD`,
+        `    git -C ${ws} reset --hard FETCH_HEAD`,
+        `  else`,
+        `    git -C ${ws} fetch --depth 1 origin HEAD`,
+        `    git -C ${ws} checkout -B ${quotedBranch} FETCH_HEAD`,
+        `    git -C ${ws} reset --hard FETCH_HEAD`,
+        `  fi`,
+      ]
+    : [
+        `  git -C ${ws} remote set-url origin ${url}`,
+        `  git -C ${ws} fetch --depth 1 origin HEAD`,
+        `  git -C ${ws} checkout --detach FETCH_HEAD`,
+        `  git -C ${ws} reset --hard FETCH_HEAD`,
+      ];
+
+  const freshCloneLines = branch
+    ? [
+        `  rm -rf ${ws}`,
+        `  if ! git clone --depth 1 --branch ${quotedBranch} ${url} ${ws} 2>/dev/null; then`,
+        `    rm -rf ${ws}`,
+        `    git clone --depth 1 ${url} ${ws}`,
+        `    git -C ${ws} checkout -B ${quotedBranch}`,
+        `  fi`,
+      ]
+    : [`  rm -rf ${ws}`, `  git clone --depth 1 ${url} ${ws}`];
+
+  return [
+    "set -eu",
+    ...(opts.chmodEnvFile ? [`chmod 600 ${shellQuotePosix(opts.envFile)}`] : []),
+    ...buildPosixLoadEnvFileLines(opts.envFile),
+    "export GIT_TERMINAL_PROMPT=0",
+    ...askpassBlock,
+    `cleanup() { rm -f ${shellQuotePosix(opts.askpassPath)}; }`,
+    "trap cleanup EXIT",
+    `if [ -d ${shellQuotePosix(`${opts.workspaceDir}/.git`)} ]; then`,
+    ...existingRepoLines,
+    "else",
+    ...freshCloneLines,
+    "fi",
+  ].join("\n");
+}
+
 /** Active Rex `forward share` reverse tunnel handles keyed by `${project}::${cname}`. */
 const activeRexForwards = new Map<string, RexForwardHandle>();
 
@@ -2299,6 +2386,7 @@ export interface SpawnRemotePeerArgs {
   peersDir: string;
   hubLeaseMs?: number;
   podmanImage?: string;
+  podmanBaseImage?: string;
   podmanCpus?: number;
   podmanMemory?: string;
   podmanPidsLimit?: number;
@@ -2312,6 +2400,11 @@ export interface SpawnRemotePeerArgs {
   /** Injectable hooks for unit tests. */
   deps?: {
     probeRemoteMachine?: (m: RemoteMachineRecord, probeUrl: string) => Promise<RemoteMachineProbeResult>;
+    resolveTargetImage?: () => Promise<TargetPeerImage>;
+    syncRemotePodmanImage?: (
+      m: RemoteMachineRecord,
+      opts?: SyncRemotePodmanImageDeps,
+    ) => Promise<SyncRemotePodmanImageResult>;
     mintToken?: typeof mintHubRemotePeerToken;
     revokeToken?: typeof revokeHubRemotePeerToken;
     resolveGitSpec?: (cwd: string) => { ok: true; spec: GitHttpsCloneSpec } | { ok: false; error: string };
@@ -2627,39 +2720,17 @@ async function spawnRemotePeerViaRex(
       }
     }
 
-    // 4. Clone/refresh git repo via Rex + copy optional workspaceExtras via `rex cp`
-    const refreshBranchCmd = gitRes.spec.branch
-      ? `  git -C ${shellQuotePosix(absRemoteWorkspace)} checkout -B ${shellQuotePosix(gitRes.spec.branch)} FETCH_HEAD`
-      : `  git -C ${shellQuotePosix(absRemoteWorkspace)} checkout --detach FETCH_HEAD`;
-    const askpassBlock =
-      githubOrigin.ok && githubOrigin.host && githubToken
-        ? [
-            `if [ -n "\${GITHUB_TOKEN:-}" ]; then`,
-            `  umask 077`,
-            `  printf '#!/bin/sh\\ncase "$1" in *${githubOrigin.host}*) case "$1" in *Username*) echo x-access-token;; *) printf "%%s\\\\n" "$GITHUB_TOKEN";; esac;; *) exit 1;; esac\\n' > ${shellQuotePosix(absRemoteAskpass)}`,
-            `  chmod 700 ${shellQuotePosix(absRemoteAskpass)}`,
-            `  export GIT_ASKPASS=${shellQuotePosix(absRemoteAskpass)}`,
-            `fi`,
-          ]
-        : [];
-    const cloneScript = [
-      "set -eu",
-      `chmod 600 ${shellQuotePosix(absRemoteEnvFile)}`,
-      ...buildPosixLoadEnvFileLines(absRemoteEnvFile),
-      "export GIT_TERMINAL_PROMPT=0",
-      ...askpassBlock,
-      `cleanup() { rm -f ${shellQuotePosix(absRemoteAskpass)}; }`,
-      "trap cleanup EXIT",
-      `if [ -d ${shellQuotePosix(`${absRemoteWorkspace}/.git`)} ]; then`,
-      `  git -C ${shellQuotePosix(absRemoteWorkspace)} remote set-url origin ${shellQuotePosix(gitRes.spec.httpsUrl)}`,
-      `  git -C ${shellQuotePosix(absRemoteWorkspace)} fetch --depth 1 origin ${shellQuotePosix(gitRes.spec.branch || "HEAD")}`,
-      refreshBranchCmd,
-      `  git -C ${shellQuotePosix(absRemoteWorkspace)} reset --hard FETCH_HEAD`,
-      "else",
-      `  rm -rf ${shellQuotePosix(absRemoteWorkspace)}`,
-      `  git clone --depth 1 ${gitRes.spec.branch ? `--branch ${shellQuotePosix(gitRes.spec.branch)} ` : ""}${shellQuotePosix(gitRes.spec.httpsUrl)} ${shellQuotePosix(absRemoteWorkspace)}`,
-      "fi",
-    ].join("\n");
+    // 4. Clone/refresh git repo via Rex (handles unpushed local branches) + copy optional workspaceExtras via `rex cp`
+    const cloneScript = buildRemoteGitCloneScript({
+      envFile: absRemoteEnvFile,
+      workspaceDir: absRemoteWorkspace,
+      askpassPath: absRemoteAskpass,
+      httpsUrl: gitRes.spec.httpsUrl,
+      branch: gitRes.spec.branch,
+      githubHost: githubOrigin.ok ? githubOrigin.host : null,
+      githubToken: githubOrigin.ok ? githubToken : null,
+      chmodEnvFile: true,
+    });
     const cloneRes = await rexExecScript(machine, cloneScript, { label: `clone-${cname}`, timeoutMs: 120_000 }, rexDeps);
     if (!cloneRes.ok) {
       throw new Error(cloneRes.error);
@@ -2938,18 +3009,175 @@ export async function spawnRemoteSupervisedPeer(args: SpawnRemotePeerArgs): Prom
       return { ok: false, pid: null, message: hubTarget.error };
     }
 
-    const podmanImage = (args.podmanImage || DEFAULT_REMOTE_PODMAN_IMAGE).trim();
+    let podmanImage = "";
+    let resolvedTarget: TargetPeerImage | null = null;
+    if (machine.backend === "podman") {
+      if (args.podmanImage?.trim()) {
+        const candidate = args.podmanImage.trim();
+        if (/:latest$/i.test(candidate) || !candidate.includes(":")) {
+          return {
+            ok: false,
+            pid: null,
+            message: `Remote Podman image "${candidate}" must use an explicit content-hashed tag (never untagged or :latest).`,
+          };
+        }
+        podmanImage = candidate;
+      } else {
+        try {
+          resolvedTarget = await (args.deps?.resolveTargetImage
+            ? args.deps.resolveTargetImage()
+            : resolveTargetPeerImageAsync({
+                ...(args.podmanBaseImage?.trim() ? { baseImage: args.podmanBaseImage.trim() } : {}),
+                minVersion: MIN_PI_VERSION,
+              }));
+          podmanImage = resolvedTarget.tag;
+        } catch (err: unknown) {
+          const detail = err instanceof Error ? err.message : String(err);
+          remotePeerLog.error("remote_peer_podman_target_image_resolve_failed", {
+            machine: machine.alias,
+            error: detail,
+          });
+          return {
+            ok: false,
+            pid: null,
+            message: `Failed to resolve target Podman peer image for "${machine.alias}": ${detail}`,
+          };
+        }
+      }
+    }
+
     const probeFn =
       args.deps?.probeRemoteMachine ??
       ((m: RemoteMachineRecord, url: string) =>
-        probeRemoteMachine(m, url, { minPiVersion: MIN_PI_VERSION, podmanImage, logger: remotePeerLog }));
+        probeRemoteMachine(m, url, {
+          minPiVersion: MIN_PI_VERSION,
+          ...(podmanImage ? { podmanImage } : {}),
+          ...(args.podmanBaseImage?.trim() ? { baseImage: args.podmanBaseImage.trim() } : {}),
+          logger: remotePeerLog,
+        }));
     const probe = await probeFn(machine, hubTarget.probeUrl);
     if (!probe.ok) {
-      return {
-        ok: false,
-        pid: null,
-        message: `Remote machine "${machine.alias}" preflight failed:\n- ${probe.errors.join("\n- ")}`,
-      };
+      const canAutoSyncMissingImage =
+        machine.backend === "podman" &&
+        probe.sshOk &&
+        probe.reverseHubOk &&
+        Boolean(probe.versions?.podman) &&
+        probe.imagePresent === false;
+
+      if (!canAutoSyncMissingImage) {
+        return {
+          ok: false,
+          pid: null,
+          message: `Remote machine "${machine.alias}" preflight failed:\n- ${probe.errors.join("\n- ")}`,
+        };
+      }
+
+      const syncTargetTag = probe.targetImage || podmanImage;
+      const syncKey = `${machine.alias}::${syncTargetTag}`;
+      const existingSync = inFlightRemoteImageSyncs.get(syncKey);
+      let syncRes: SyncRemotePodmanImageResult;
+      if (existingSync) {
+        remotePeerLog.debug("remote_peer_podman_image_auto_sync_deduplicated", {
+          machine: machine.alias,
+          targetImage: syncTargetTag,
+        });
+        syncRes = await existingSync;
+      } else {
+        remotePeerLog.info("remote_peer_podman_image_auto_sync_start", {
+          machine: machine.alias,
+          targetImage: syncTargetTag,
+          remoteImages: probe.remoteImages ?? [],
+        });
+        updateRemoteMachineImageStatus(
+          machine.alias,
+          {
+            targetImage: syncTargetTag,
+            imagePresent: false,
+            remoteImages: probe.remoteImages ?? [],
+            syncState: "syncing",
+            lastCheckedAt: new Date().toISOString(),
+            error: null,
+          },
+          undefined,
+          remotePeerLog,
+        );
+
+        const syncFn = args.deps?.syncRemotePodmanImage ?? syncRemotePodmanImage;
+        const syncPromise = syncFn(machine, {
+          targetImage: syncTargetTag,
+          ...(args.podmanBaseImage?.trim() ? { baseImage: args.podmanBaseImage.trim() } : {}),
+          minPiVersion: MIN_PI_VERSION,
+          ...(resolvedTarget ? { resolveTargetImage: async () => resolvedTarget! } : {}),
+          skipRemoteCheck: true,
+          logger: remotePeerLog,
+        });
+        inFlightRemoteImageSyncs.set(syncKey, syncPromise);
+        try {
+          syncRes = await syncPromise;
+        } finally {
+          if (inFlightRemoteImageSyncs.get(syncKey) === syncPromise) {
+            inFlightRemoteImageSyncs.delete(syncKey);
+          }
+        }
+      }
+      if (!syncRes.ok) {
+        updateRemoteMachineImageStatus(
+          machine.alias,
+          {
+            targetImage: syncTargetTag,
+            imagePresent: false,
+            remoteImages: probe.remoteImages ?? [],
+            syncState: "error",
+            syncMethod: syncRes.method ?? null,
+            lastCheckedAt: new Date().toISOString(),
+            error: syncRes.error,
+          },
+          undefined,
+          remotePeerLog,
+        );
+        remotePeerLog.error("remote_peer_podman_image_auto_sync_failed", {
+          machine: machine.alias,
+          targetImage: syncTargetTag,
+          error: syncRes.error,
+        });
+        return {
+          ok: false,
+          pid: null,
+          message: `Remote machine "${machine.alias}" auto-sync of Podman image "${syncTargetTag}" failed:\n${syncRes.error}`,
+        };
+      }
+      podmanImage = syncRes.targetImage;
+      updateRemoteMachineImageStatus(
+        machine.alias,
+        {
+          targetImage: syncRes.targetImage,
+          imagePresent: true,
+          remoteImages: Array.from(new Set([...(probe.remoteImages ?? []), syncRes.targetImage])),
+          syncState: "ready",
+          syncMethod: syncRes.method,
+          lastCheckedAt: new Date().toISOString(),
+          lastSyncedAt: new Date().toISOString(),
+          error: null,
+        },
+        undefined,
+        remotePeerLog,
+      );
+      remotePeerLog.info("remote_peer_podman_image_auto_sync_complete", {
+        machine: machine.alias,
+        targetImage: syncRes.targetImage,
+        method: syncRes.method,
+        durationMs: syncRes.durationMs,
+      });
+    } else if (machine.backend === "podman") {
+      if (probe.targetImage) podmanImage = probe.targetImage;
+      updateRemoteMachineImageStatus(machine.alias, {
+        targetImage: podmanImage,
+        imagePresent: true,
+        remoteImages: probe.remoteImages ?? [podmanImage],
+        syncState: "ready",
+        lastCheckedAt: new Date().toISOString(),
+        error: null,
+      });
     }
 
     const gitRes = (args.deps?.resolveGitSpec ?? resolveGitHttpsCloneSpec)(args.cwd);
@@ -3086,38 +3314,16 @@ export async function spawnRemoteSupervisedPeer(args: SpawnRemotePeerArgs): Prom
       await runSsh(machine, writeEnvCmd, envFileContent, 20_000);
       envFileWritten = true;
 
-      // 3. Clone (or refresh & update working tree cleanly) via HTTPS + ephemeral GIT_ASKPASS (never stores token in .git/config!)
-      const refreshBranchCmd = gitRes.spec.branch
-        ? `  git -C ${shellQuotePosix(absRemoteWorkspace)} checkout -B ${shellQuotePosix(gitRes.spec.branch)} FETCH_HEAD`
-        : `  git -C ${shellQuotePosix(absRemoteWorkspace)} checkout --detach FETCH_HEAD`;
-      const askpassBlock =
-        githubOrigin.ok && githubOrigin.host && githubToken
-          ? [
-              `if [ -n "\${GITHUB_TOKEN:-}" ]; then`,
-              `  umask 077`,
-              `  printf '#!/bin/sh\\ncase "$1" in *${githubOrigin.host}*) case "$1" in *Username*) echo x-access-token;; *) printf "%%s\\\\n" "$GITHUB_TOKEN";; esac;; *) exit 1;; esac\\n' > ${shellQuotePosix(absRemoteAskpass)}`,
-              `  chmod 700 ${shellQuotePosix(absRemoteAskpass)}`,
-              `  export GIT_ASKPASS=${shellQuotePosix(absRemoteAskpass)}`,
-              `fi`,
-            ]
-          : [];
-      const cloneScript = [
-        "set -eu",
-        ...buildPosixLoadEnvFileLines(absRemoteEnvFile),
-        `export GIT_TERMINAL_PROMPT=0`,
-        ...askpassBlock,
-        `cleanup() { rm -f ${shellQuotePosix(absRemoteAskpass)}; }`,
-        `trap cleanup EXIT`,
-        `if [ -d ${shellQuotePosix(`${absRemoteWorkspace}/.git`)} ]; then`,
-        `  git -C ${shellQuotePosix(absRemoteWorkspace)} remote set-url origin ${shellQuotePosix(gitRes.spec.httpsUrl)}`,
-        `  git -C ${shellQuotePosix(absRemoteWorkspace)} fetch --depth 1 origin ${shellQuotePosix(gitRes.spec.branch || "HEAD")}`,
-        refreshBranchCmd,
-        `  git -C ${shellQuotePosix(absRemoteWorkspace)} reset --hard FETCH_HEAD`,
-        `else`,
-        `  rm -rf ${shellQuotePosix(absRemoteWorkspace)}`,
-        `  git clone --depth 1 ${gitRes.spec.branch ? `--branch ${shellQuotePosix(gitRes.spec.branch)} ` : ""}${shellQuotePosix(gitRes.spec.httpsUrl)} ${shellQuotePosix(absRemoteWorkspace)}`,
-        `fi`,
-      ].join("\n");
+      // 3. Clone (or refresh & update working tree cleanly, handling unpushed local branches) via HTTPS + ephemeral GIT_ASKPASS
+      const cloneScript = buildRemoteGitCloneScript({
+        envFile: absRemoteEnvFile,
+        workspaceDir: absRemoteWorkspace,
+        askpassPath: absRemoteAskpass,
+        httpsUrl: gitRes.spec.httpsUrl,
+        branch: gitRes.spec.branch,
+        githubHost: githubOrigin.ok ? githubOrigin.host : null,
+        githubToken: githubOrigin.ok ? githubToken : null,
+      });
       await runSsh(machine, "/bin/sh", `${cloneScript}\n`, 120_000);
 
       // 4. Launch remote peer (podman container OR native supervised pi) wired to hub lease watchdog, deleting peer.env immediately

@@ -1784,6 +1784,12 @@ export async function probeRemoteMachineViaRex(
     backend: machine.backend,
     transport: "rex",
     rexStatus: bothEnds,
+    ...(machine.backend === "podman" && podmanImage
+      ? {
+          targetImage: podmanImage,
+          imagePresent: kv.get("PODMAN_IMAGE_OK") === "1",
+        }
+      : {}),
     sshOk: true,
     backendOk,
     reverseHubOk,

@@ -262,7 +262,8 @@ function isAllowedHostHeader(
     (pathname === "/ws/peer" ||
       pathname === "/ws/client" ||
       pathname === "/api/coms/peers" ||
-      pathname === "/api/machines")
+      pathname === "/api/machines" ||
+      pathname === "/api/machines/sync-image")
   ) {
     return true;
   }

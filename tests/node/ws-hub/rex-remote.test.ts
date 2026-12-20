@@ -1,5 +1,6 @@
 import { describe, it, afterEach } from "node:test";
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { EventEmitter } from "node:events";
 import * as fs from "node:fs";
 import * as http from "node:http";
@@ -43,6 +44,7 @@ import {
   type RexRunner,
 } from "../../../extensions/shared/rex-remote.ts";
 import {
+  buildRemoteGitCloneScript,
   buildRemotePodmanLaunchScript,
   killRemoteSupervisedPeer,
   resolveRemoteAttachCommand,
@@ -1039,9 +1041,43 @@ describe("Qodo review hardening helpers", () => {
       hubLeaseMs: 60_000,
       foregroundForRex: true,
     });
+    assert.match(script, /podman run -d -i /);
+    assert.match(script, /tail -f \/dev\/null \| exec pi "\$@"/);
     assert.match(script, /WATCH_URL=/);
     assert.match(script, /WATCH_PID=\$!/);
     assert.match(script, /trap 'cleanup_rex_podman; exit 130' INT TERM HUP/);
+  });
+
+  it("clones default branch creating local unpushed branch in buildRemoteGitCloneScript", () => {
+    const root = makeTempDir("pi-rex-unpushed-branch-");
+    const bare = path.join(root, "origin.git");
+    const seed = path.join(root, "seed");
+    const ws = path.join(root, "ws");
+    const envFile = path.join(root, "peer.env");
+    const askpass = path.join(root, "askpass.sh");
+    const gitEnv = { ...process.env, GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1" };
+    fs.writeFileSync(envFile, "PI_PEER_CNAME=test\n", { mode: 0o600 });
+    execFileSync("git", ["init", "--bare", bare], { stdio: "ignore", env: gitEnv });
+    execFileSync("git", ["clone", bare, seed], { stdio: "ignore", env: gitEnv });
+    execFileSync("git", ["-C", seed, "config", "user.email", "test@example.com"], { stdio: "ignore", env: gitEnv });
+    execFileSync("git", ["-C", seed, "config", "user.name", "Test"], { stdio: "ignore", env: gitEnv });
+    fs.writeFileSync(path.join(seed, "README.md"), "hello\n");
+    execFileSync("git", ["-C", seed, "add", "README.md"], { stdio: "ignore", env: gitEnv });
+    execFileSync("git", ["-C", seed, "commit", "-m", "init"], { stdio: "ignore", env: gitEnv });
+    execFileSync("git", ["-C", seed, "push", "origin", "HEAD"], { stdio: "ignore", env: gitEnv });
+
+    const script = buildRemoteGitCloneScript({
+      envFile,
+      workspaceDir: ws,
+      askpassPath: askpass,
+      httpsUrl: bare,
+      branch: "stage-unpushed-local",
+      chmodEnvFile: true,
+    });
+    execFileSync("/bin/sh", ["-c", script], { stdio: "pipe", env: gitEnv });
+    assert.equal(execFileSync("git", ["-C", ws, "branch", "--show-current"], { encoding: "utf8", env: gitEnv }).trim(), "stage-unpushed-local");
+    execFileSync("/bin/sh", ["-c", script], { stdio: "pipe", env: gitEnv });
+    assert.equal(execFileSync("git", ["-C", ws, "branch", "--show-current"], { encoding: "utf8", env: gitEnv }).trim(), "stage-unpushed-local");
   });
 
   it("suppresses Rex recommendation in formatComsMachinesPlainText when pool is disabled", () => {

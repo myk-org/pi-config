@@ -62,14 +62,19 @@ import { readGlobalAfkPresence, resolveGlobalAfkFilePath } from "../extensions/s
 import { createLogger } from "../extensions/shared/logger.ts";
 import { extractAgentDirFromArgv, normalizeAgentDir } from "../extensions/shared/pi-agent-dir-parser.mjs";
 import { MIN_PI_VERSION, getPiVersion } from "../extensions/shared/pi-version.ts";
+import { tryResolveTargetPeerImageSync } from "../extensions/shared/podman-image-target.ts";
 import {
   buildMachineSshCommand,
   buildRemoteAttachCommand,
+  buildRemoteMachineImageStatusView,
   normalizeRemoteMachinesList,
+  readRemoteMachineImageStatuses,
   redactRemoteMachine,
   resolveEffectiveMachineTransport,
   resolveHubProbeUrlForRemote,
+  resolveRemoteMachineImageStatusPath,
   type RedactedRemoteMachineRecord,
+  type RemoteMachineImageStatus,
   type RemoteMachineRecord,
   type RemoteMachineRexStatus,
   type RemoteMachineTransport,
@@ -227,6 +232,8 @@ export interface PidashApiDeps {
   interfaces?: Parameters<typeof resolveReachableUrl>[0]["interfaces"];
   now?: () => number;
   probeLocalHttp?: (port: number, urlPath: string, timeoutMs: number, host?: string) => Promise<{ ok: boolean; status: number; body: any } | null>;
+  readRemoteMachineImageStatuses?: () => Record<string, RemoteMachineImageStatus>;
+  resolvePodmanTargetImage?: () => string | null;
   execVersionCmd?: (cmd: string, args: string[], timeoutMs: number) => Promise<string | null>;
   readPodmanBuildStatus?: () => unknown;
   logger?: Pick<typeof log, "debug" | "info" | "warn" | "error">;
@@ -731,6 +738,7 @@ export interface PidashMachineView extends RedactedRemoteMachineRecord {
   sshCommand?: string;
   rexStatus?: RemoteMachineRexStatus | null;
   livePeers: PidashMachineLivePeerView[];
+  imageStatus?: RemoteMachineImageStatus;
 }
 
 export function collectMachines(
@@ -742,6 +750,7 @@ export function collectMachines(
   backend: RemoteMachineTransport;
   rexRecommendation: RexRecommendation | null;
   count: number;
+  podmanTargetImage: string | null;
   machines: PidashMachineView[];
   hubToken?: string;
   hubWsUrl?: string | null;
@@ -857,6 +866,18 @@ export function collectMachines(
     peerCounts.set(s.machine, (peerCounts.get(s.machine) ?? 0) + 1);
   }
   const rexSnap = !opts.remoteCaller ? (deps.getRexStatus?.() ?? null) : null;
+  const baseImage = String(getSetting(cwd, "coms_peer_sandbox_base_image") || "").trim() || undefined;
+  const podmanTargetImage = deps.resolvePodmanTargetImage
+    ? deps.resolvePodmanTargetImage()
+    : (tryResolveTargetPeerImageSync({
+        ...(baseImage ? { baseImage } : {}),
+        minVersion: MIN_PI_VERSION,
+        ...(deps.packageRoot ? { packageRoot: deps.packageRoot } : {}),
+      })?.tag ?? null);
+  const persistedStatuses = deps.readRemoteMachineImageStatuses
+    ? deps.readRemoteMachineImageStatuses()
+    : readRemoteMachineImageStatuses(resolveRemoteMachineImageStatusPath(deps.homeDir));
+
   const machines: PidashMachineView[] = configured.map((m) => {
     const rexTarget = formatRexSshTarget(m);
     const effectiveTransport = resolveEffectiveMachineTransport(m, backend);
@@ -872,13 +893,20 @@ export function collectMachines(
         : { sshCommand: buildMachineSshCommand(m, { includeIdentityFile: !opts.remoteCaller }) }),
       ...(rexStatus ? { rexStatus } : {}),
       livePeers: peersByMachine.get(m.alias) ?? [],
+      ...(m.backend === "podman"
+        ? {
+            imageStatus: buildRemoteMachineImageStatusView(m.alias, podmanTargetImage, persistedStatuses, {
+              remoteCaller: opts.remoteCaller,
+            }),
+          }
+        : {}),
     };
   });
   const sampleTarget = configured.length > 0 ? formatRexSshTarget(configured[0]!) : null;
   const rexRecommendation = buildRexRecommendation({ enabled, backend, target: sampleTarget });
   if (opts.remoteCaller) {
     // NEVER expose pi_ws_hub_token, local $REX_BLOCK, or local Rex status to non-loopback HTTP callers.
-    return { enabled, backend, rexRecommendation, count: machines.length, machines };
+    return { enabled, backend, rexRecommendation, count: machines.length, podmanTargetImage, machines };
   }
   const hubBind = String(getSetting(cwd, "pi_ws_bind") || DEFAULT_BIND_ADDRESS);
   const hubPort = Number(getSetting(cwd, "pi_ws_port")) || 19192;
@@ -889,6 +917,7 @@ export function collectMachines(
     backend,
     rexRecommendation,
     count: machines.length,
+    podmanTargetImage,
     machines,
     ...(enabled ? { hubToken: getPiWsHubToken(cwd) } : {}),
     hubWsUrl: probeTarget.ok ? probeTarget.wsUrl : null,
