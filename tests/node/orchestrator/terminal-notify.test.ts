@@ -33,6 +33,9 @@ import {
   setLogLevelPin,
 } from "../../../extensions/shared/file-logger.js";
 import { registerComs } from "../../../extensions/coms/coms-wrapper.js";
+import { useTestComsHub } from "../helpers/coms-ws-hub.js";
+
+useTestComsHub();
 import { resetSessionBridge, setComsActive } from "../../../extensions/shared/session-bridge.js";
 import { isolatedGitEnv } from "../helpers/isolated-env.js";
 import { makeTempDir } from "../helpers/temp-dirs.js";

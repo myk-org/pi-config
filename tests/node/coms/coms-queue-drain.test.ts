@@ -3,14 +3,17 @@
  */
 import assert from "node:assert/strict";
 import { afterEach, describe, it } from "node:test";
-import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import net from "node:net";
+import { mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
 import { createComsPeerRuntime, type ComsPeerRuntime } from "../../../extensions/coms/coms-p2p.js";
+import { fetchWsHubComsPeers } from "../../../extensions/coms/coms-registry.js";
 import { withIsolatedComsEnv } from "../helpers/isolated-env.js";
 import { withSubagentChildEnv } from "../helpers/subagent-env.js";
 import { makeTempDir } from "../helpers/temp-dirs.js";
+import { useTestComsHub } from "../helpers/coms-ws-hub.js";
+
+const { getHub } = useTestComsHub();
 
 interface FakePi {
 	tools: Map<string, any>;
@@ -20,20 +23,18 @@ interface FakePi {
 	start: (event: any, ctx: any) => Promise<void>;
 	shutdown: () => Promise<void>;
 	ctx: any;
-	registryFile: string;
+	endpoint: string;
 	sessionId: string;
 	onSendMessage?: (msg: any, opts?: any) => void;
 }
 
 const cleanupDirs: string[] = [];
 const startedPeers: FakePi[] = [];
-const activeServers: net.Server[] = [];
-const activeSockets: net.Socket[] = [];
+const senderClosers: Array<() => void> = [];
 const comsEnvRestorers: Array<() => void> = [];
 
 afterEach(async () => {
-	for (const sock of activeSockets.splice(0)) { try { sock.destroy(); } catch { /* ignore */ } }
-	for (const srv of activeServers.splice(0)) { try { srv.close(); } catch { /* ignore */ } }
+	for (const close of senderClosers.splice(0)) { try { close(); } catch { /* ignore */ } }
 	for (const peer of startedPeers.splice(0)) { try { await peer.shutdown(); } catch { /* ignore */ } }
 	for (const restore of comsEnvRestorers.splice(0).reverse()) restore();
 	for (const dir of cleanupDirs.splice(0)) { try { rmSync(dir, { recursive: true, force: true }); } catch { /* ignore */ } }
@@ -83,7 +84,7 @@ async function startPeer(opts: {
 	const peer: FakePi = {
 		tools, handlers, messages,
 		get runtime() { return runtime; },
-		start: async () => {}, shutdown: async () => {}, ctx: null, registryFile: "", sessionId: opts.sessionId,
+		start: async () => {}, shutdown: async () => {}, ctx: null, endpoint: "", sessionId: opts.sessionId,
 	};
 	const fakePi: any = {
 		tools, handlers, messages, registerFlag: () => {}, getFlag: (n: string) => flags.get(n),
@@ -103,11 +104,15 @@ async function startPeer(opts: {
 	await peer.start({}, peer.ctx);
 	const self = runtime.getSelf();
 	assert.ok(self?.sessionId);
-	peer.registryFile = self.registryFile;
+	peer.endpoint = self.endpoint;
 	return peer;
 }
 
-const readRegistry = (peer: FakePi): { busy?: boolean; queue_depth?: number; endpoint?: string } => JSON.parse(readFileSync(peer.registryFile, "utf-8"));
+async function readHubPeer(peer: FakePi): Promise<{ busy?: boolean; queue_depth?: number; endpoint?: string }> {
+	const list = (await fetchWsHubComsPeers({ wsHubUrl: getHub().wsPeerUrl })) ?? [];
+	const found = list.find((p) => p.coms_session_id === peer.sessionId);
+	return { busy: found?.busy, queue_depth: found?.queue_depth, endpoint: found?.endpoint };
+}
 
 async function deliverInbound(peer: FakePi, msgId: string) {
 	await waitUntil(() => peer.messages.some((m) => m?.details?.msg_id === msgId));
@@ -122,44 +127,47 @@ async function emitTurnEnd(peer: FakePi, opts: { text: string; stopReason?: stri
 	await peer.handlers.get("turn_end")!({ type: "turn_end", turnIndex: 0, message, toolResults: opts.toolResults ?? [] }, makeCtx(peer.ctx.cwd, peer.sessionId, opts.branchReply ?? ""));
 }
 
-async function createHoldableSenderServer(endpoint: string, opts: { holdMsgId?: string; senderSession: string; senderName: string; cwd: string }) {
+async function createHoldableSenderServer(_unused: string, opts: { holdMsgId?: string; senderSession: string; senderName: string; cwd: string }) {
 	const received: any[] = [];
 	const heldAcks: Array<() => void> = [];
-	const srv = net.createServer((sock) => {
-		activeSockets.push(sock);
-		let buf = "";
-		sock.on("data", (chunk) => {
-			buf += chunk.toString("utf-8");
-			const nl = buf.indexOf("\n");
-			if (nl === -1) return;
-			const env = JSON.parse(buf.slice(0, nl));
-			buf = buf.slice(nl + 1);
-			received.push(env);
-			const ack = () => { try { sock.write(JSON.stringify({ type: "ack", msg_id: env.msg_id ?? "" }) + "\n"); } catch { /* ignore */ } };
-			if (opts.holdMsgId && env.type === "response" && env.msg_id === opts.holdMsgId && env.error !== "session_closed") heldAcks.push(ack);
-			else ack();
-		});
+	const registered = await getHub().registerPeer({
+		sessionId: opts.senderSession,
+		name: opts.senderName,
+		project: "pgen-1226",
+		cwd: opts.cwd,
+		rpcHandlers: {
+			reply: async (params) => {
+				const env = { type: "response", ...(params as Record<string, unknown>) } as any;
+				received.push(env);
+				if (opts.holdMsgId && env.msg_id === opts.holdMsgId && env.error !== "session_closed") {
+					await new Promise<void>((resolve) => heldAcks.push(resolve));
+				}
+				return { ok: true };
+			},
+		},
 	});
-	activeServers.push(srv);
-	await new Promise<void>((res, rej) => { srv.once("error", rej); srv.listen(endpoint, () => res()); });
-	const sendPrompt = (receiverEndpoint: string, msgId: string, prompt: string) =>
-		new Promise<any>((res, rej) => {
-			const sock = net.createConnection({ path: receiverEndpoint });
-			activeSockets.push(sock);
-			let buf = "";
-			sock.once("error", rej).once("connect", () => sock.write(JSON.stringify({
-				type: "prompt", msg_id: msgId, sender_session: opts.senderSession, sender_endpoint: endpoint,
-				sender_name: opts.senderName, sender_cwd: opts.cwd, hops: 0, timestamp: new Date().toISOString(), prompt,
-			}) + "\n"));
-			sock.on("data", (c) => {
-				buf += c.toString("utf-8");
-				const nl = buf.indexOf("\n");
-				if (nl === -1) return;
-				try { sock.destroy(); } catch { /* ignore */ }
-				res(JSON.parse(buf.slice(0, nl)));
-			});
-		});
-	return { endpoint, received, sendPrompt, releaseAll: () => { for (const a of heldAcks.splice(0)) a(); } };
+	senderClosers.push(registered.close);
+	const sendPrompt = (receiverEndpoint: string, msgId: string, prompt: string) => {
+		const targetSessionId = receiverEndpoint.replace(/^ws-hub:\/\//, "");
+		return registered.client.rpc(
+			"coms",
+			"send",
+			{
+				type: "prompt",
+				msg_id: msgId,
+				sender_session: opts.senderSession,
+				sender_endpoint: registered.endpoint,
+				sender_name: opts.senderName,
+				sender_cwd: opts.cwd,
+				hops: 0,
+				timestamp: new Date().toISOString(),
+				prompt,
+				targetSessionId,
+			},
+			{ targetSessionId, msgId },
+		);
+	};
+	return { endpoint: registered.endpoint, received, sendPrompt, releaseAll: () => { for (const a of heldAcks.splice(0)) a(); } };
 }
 
 describe("COMS inbound FIFO queue drain & followUp starvation (#1226)", () => {
@@ -188,7 +196,7 @@ describe("COMS inbound FIFO queue drain & followUp starvation (#1226)", () => {
 		await waitUntil(async () => (await peerA.tools.get("coms_get").execute("g1", { msg_id: m1 })).details.status === "complete");
 		assert.equal((await peerA.tools.get("coms_get").execute("g1c", { msg_id: m1 })).details.response, "reply-1");
 		assert.ok(receiver.messages.some((m) => m?.details?.msg_id === m2));
-		assert.equal(readRegistry(receiver).queue_depth, 1);
+		await waitUntil(async () => (await readHubPeer(receiver)).queue_depth === 1);
 
 		// Intervening async-agent-result turn before m2 delivery must not misattribute reply to m2
 		await receiver.handlers.get("message_start")!({ message: { role: "custom", customType: "async-agent-result", details: { jobId: "async-42" }, content: "done" } });
@@ -203,8 +211,8 @@ describe("COMS inbound FIFO queue drain & followUp starvation (#1226)", () => {
 		await waitUntil(async () => (await peerC.tools.get("coms_get").execute("g3", { msg_id: m3 })).details.status === "complete");
 		assert.equal((await peerB.tools.get("coms_get").execute("g2c", { msg_id: m2 })).details.response, "reply-2");
 		assert.equal((await peerC.tools.get("coms_get").execute("g3c", { msg_id: m3 })).details.response, "reply-3");
-		assert.equal(readRegistry(receiver).busy, true, "busy stays true before agent_end");
-		assert.equal(readRegistry(receiver).queue_depth, 0);
+		await waitUntil(async () => (await readHubPeer(receiver)).busy === true);
+		assert.equal((await readHubPeer(receiver)).queue_depth, 0);
 	});
 
 	it("handles user-interrupted turns (coms_send unblock + hasMixedTurn precedence) and mid-user-turn inbound arrival", async () => {
@@ -268,7 +276,7 @@ describe("COMS inbound FIFO queue drain & followUp starvation (#1226)", () => {
 		await receiver.handlers.get("agent_end")!({}, makeCtx(workspace, "rde-1226", "partial B"));
 		await waitUntil(async () => (await peerB.tools.get("coms_get").execute("g2", { msg_id: m2 })).details.status === "complete");
 		assert.equal((await peerB.tools.get("coms_get").execute("g2c", { msg_id: m2 })).details.response, "partial B");
-		assert.equal(readRegistry(receiver).busy, false);
+		await waitUntil(async () => (await readHubPeer(receiver)).busy === false);
 	});
 
 	it("defers turn_end while mid-turn followUp steer is pending and delivers bundled same-sender replies directly", async () => {
@@ -287,7 +295,7 @@ describe("COMS inbound FIFO queue drain & followUp starvation (#1226)", () => {
 
 		const m2 = (await sender.tools.get("coms_send").execute("s2", { target: "receiver", prompt: "P2" })).details.msg_id as string;
 		const m3 = (await sender.tools.get("coms_send").execute("s3", { target: "receiver", prompt: "P3" })).details.msg_id as string;
-		assert.equal(readRegistry(receiver).queue_depth, 2);
+		await waitUntil(async () => (await readHubPeer(receiver)).queue_depth === 2);
 
 		// Pre-steer turn_end defers until steer delivery
 		await emitTurnEnd(receiver, { text: "pre-steer draft", stopReason: "stop", toolResults: [] });
@@ -305,7 +313,7 @@ describe("COMS inbound FIFO queue drain & followUp starvation (#1226)", () => {
 		assert.equal((await sender.tools.get("coms_get").execute("g2c", { msg_id: m2 })).details.response, "BUNDLE-OK");
 		assert.equal((await sender.tools.get("coms_get").execute("g3c", { msg_id: m3 })).details.error, "bundled");
 		await receiver.handlers.get("agent_end")!({ messages: [] }, receiver.ctx);
-		assert.equal(readRegistry(receiver).busy, false);
+		await waitUntil(async () => (await readHubPeer(receiver)).busy === false);
 	});
 
 	it("sends bundled envelopes in sentDirectlyToSender path without losing prior or subsequent replies", async () => {
@@ -350,7 +358,7 @@ describe("COMS inbound FIFO queue drain & followUp starvation (#1226)", () => {
 		const receiver = await startPeer({ name: "receiver", sessionId: "rgen-1226", project: "pgen-1226", cwd: workspace, comsDir });
 		const senderA = await createHoldableSenderServer(join(workspace, "hold-a.sock"), { holdMsgId: "msg-old-1", senderSession: "fake-a", senderName: "fake-a", cwd: workspace });
 
-		await senderA.sendPrompt(readRegistry(receiver).endpoint!, "msg-old-1", "old work");
+		await senderA.sendPrompt(receiver.endpoint, "msg-old-1", "old work");
 		const mQueued = (await peerB.tools.get("coms_send").execute("sq", { target: "receiver", prompt: "queued" })).details.msg_id as string;
 		await deliverInbound(receiver, "msg-old-1");
 
@@ -364,9 +372,9 @@ describe("COMS inbound FIFO queue drain & followUp starvation (#1226)", () => {
 
 		// Restart same closure before oldFinalize resolves
 		await receiver.start({}, receiver.ctx);
-		receiver.registryFile = receiver.runtime.getSelf()!.registryFile;
-		assert.equal(Boolean(readRegistry(receiver).busy), false);
-		assert.equal(readRegistry(receiver).queue_depth ?? 0, 0);
+		receiver.endpoint = receiver.runtime.getSelf()!.endpoint;
+		assert.equal(Boolean((await readHubPeer(receiver)).busy), false);
+		assert.equal((await readHubPeer(receiver)).queue_depth ?? 0, 0);
 
 		const n1 = (await peerB.tools.get("coms_send").execute("sn1", { target: "receiver", prompt: "new 1" })).details.msg_id as string;
 		const n2 = (await peerC.tools.get("coms_send").execute("sn2", { target: "receiver", prompt: "new 2" })).details.msg_id as string;
@@ -421,7 +429,7 @@ describe("COMS inbound FIFO queue drain & followUp starvation (#1226)", () => {
 
 		// 2. Restarted closure carrying stale + fresh prompt strips stale without aborting live prompt
 		await receiver.start({}, receiver.ctx);
-		receiver.registryFile = receiver.runtime.getSelf()!.registryFile;
+		receiver.endpoint = receiver.runtime.getSelf()!.endpoint;
 		const m2 = (await peerA.tools.get("coms_send").execute("s2", { target: "receiver", prompt: "fresh" })).details.msg_id as string;
 		await waitUntil(() => receiver.messages.some((m) => m?.details?.msg_id === m2));
 		const freshMsg = { role: "custom", ...receiver.messages.find((m) => m?.details?.msg_id === m2) };

@@ -21,7 +21,6 @@ import {
   getWorktreeStateDbPath,
   openStateDb,
 } from "../../../extensions/orchestrator/state-db.ts";
-import { inspectLiveComsPeers } from "../../../extensions/orchestrator/worktree-helpers.ts";
 import { registerDaemonCommand, registerDaemonManageTool } from "../../../extensions/shared/daemon-manager.ts";
 import { hasInteractiveTui, isHeadlessChildSession } from "../../../extensions/shared/live-ctx.ts";
 import { registerStatuspage } from "../../../extensions/statuspage/statuspage.ts";
@@ -206,7 +205,7 @@ describe("Supervised COMS peer (PI_COMS_SUPERVISED_PEER=1) background/control gu
     }
   });
 
-  it("honors PI_COMS_DIR in resolveComsDir and inspectLiveComsPeers (incl. inside Podman containers)", () => {
+  it("honors PI_COMS_DIR in resolveComsDir (incl. inside Podman containers)", () => {
     const repoDir = makeTempDir("pi-coms-dir-repo-"), globalDir = makeTempDir("pi-coms-dir-global-"), comsDir = makeTempDir("pi-coms-dir-val-");
     fs.mkdirSync(path.join(repoDir, ".git"), { recursive: true });
     const globalSettings = path.join(globalDir, "pi-config-settings.json");
@@ -214,18 +213,11 @@ describe("Supervised COMS peer (PI_COMS_SUPERVISED_PEER=1) background/control gu
     setGlobalSettingsPath(globalSettings);
     clearSettingsCache();
 
-    const agentsDir = path.join(comsDir, "projects", "demo", "agents");
-    fs.mkdirSync(agentsDir, { recursive: true });
-    const sockPath = path.join(comsDir, "demo.sock");
-    fs.writeFileSync(sockPath, "");
-    fs.writeFileSync(path.join(agentsDir, "peer-a.json"), JSON.stringify({ name: "peer-a", cwd: repoDir, pid: process.pid, endpoint: sockPath, heartbeat_at: new Date().toISOString() }));
-
     const prevComsDir = process.env.PI_COMS_DIR, prevContainer = process.env.PI_COMS_CONTAINER_NAME;
     try {
       delete process.env.PI_COMS_CONTAINER_NAME;
       process.env.PI_COMS_DIR = comsDir;
       assert.equal(resolveComsDir(repoDir), comsDir);
-      assert.equal(inspectLiveComsPeers(repoDir).peers[0]?.name, "peer-a");
 
       // Container-injected PI_COMS_DIR beats mirrored global coms_dir
       fs.writeFileSync(globalSettings, JSON.stringify({ coms_dir: "~/custom-host-coms" }));

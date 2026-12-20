@@ -1951,9 +1951,19 @@ def test_statuspage_html_rewrites_loopback_daemon_links_to_browser_hostname() ->
 
 
 def test_collect_daemons_fallback_preserves_pidiff_bind(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Fallback /api/sessions diffPort retains pidiff.bind reported by /api/daemons."""
+    """Fallback pidiff lockfile probe retains pidiff.bind reported by /api/daemons."""
     repo_dir = tmp_path / "repo"
     repo_dir.mkdir()
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.delenv("PI_PIDIFF_LOCKFILE", raising=False)
+    lock_dir = tmp_path / ".pi"
+    lock_dir.mkdir(parents=True, exist_ok=True)
+    (lock_dir / "pidiff-server.lock").write_text(json.dumps({"port": 19290, "bind": "0.0.0.0"}), encoding="utf-8")
+    monkeypatch.setattr(
+        sp,
+        "_probe_pidiff_health",
+        lambda port, _bind=None, **_kw: {"status": "ok", "port": port, "bind": "0.0.0.0"},
+    )
     monkeypatch.setattr(
         sp,
         "_fetch_pidash_json",
@@ -1962,8 +1972,7 @@ def test_collect_daemons_fallback_preserves_pidiff_bind(tmp_path: Path, monkeypa
             "pidiff": {"running": False, "healthy": False, "port": None, "bind": "127.0.0.1"},
         },
     )
-    sessions = [{"active": True, "cwd": str(repo_dir.resolve()), "diffPort": 19290}]
-    daemons = sp.collect_daemons(str(repo_dir), sessions_data=sessions)
+    daemons = sp.collect_daemons(str(repo_dir))
     assert daemons is not None
     assert daemons["pidiff"]["port"] == 19290
     assert daemons["pidiff"]["bind"] == "127.0.0.1"
@@ -2120,6 +2129,7 @@ def _stub_isolated_main_env(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> 
     monkeypatch.setenv("HOME", str(tmp_path / "home"))
     for key in ("PI_STATUSPAGE_AI_REVIEWER", "PI_STATUSPAGE_E2E_GATE", "PI_STATUSPAGE_STAGE_BRANCH"):
         monkeypatch.delenv(key, raising=False)
+    monkeypatch.setattr(sp, "_fetch_pi_ws_json", lambda *_a, **_kw: None)
     monkeypatch.setattr(sp, "_fetch_pidash_json", lambda *_a, **_kw: None)
     monkeypatch.setattr(sp, "collect_coms_peers", lambda *_a, **_kw: [])
     monkeypatch.setattr(sp, "collect_open_issues", lambda *_a, **_kw: [])
@@ -2882,23 +2892,29 @@ def _agent(
     return {"id": agent_id, "name": agent_id, "cwd": cwd, "status": status, "sessionId": session_id}
 
 
-def _stub_pidash(
+def _stub_pi_ws(
     monkeypatch: pytest.MonkeyPatch,
     agents: list[dict[str, Any]],
     *,
     subagent_sessions: list[dict[str, Any]] | None = None,
     sessions: list[dict[str, Any]] | None = None,
 ) -> None:
-    """Route every PiDash endpoint collect_running_agents may hit to deterministic fixtures."""
+    """Route pi-ws-server endpoints collect_running_agents hits; forbid PiDash live-state fallbacks."""
 
-    def fake_fetch(path: str, _timeout: float = 2.0) -> Any:
+    def fake_pi_ws(path: str, **_kw: Any) -> Any:
         if path == "/api/agents":
             return {"agents": agents, "subagentSessions": subagent_sessions or []}
         if path == "/api/sessions":
-            return sessions
+            return {"sessions": sessions} if sessions is not None else None
         return None
 
-    monkeypatch.setattr(sp, "_fetch_pidash_json", fake_fetch)
+    def fake_pidash(path: str, *_a: Any, **_kw: Any) -> Any:
+        if path in ("/api/agents", "/api/sessions"):
+            raise AssertionError(f"PiDash fallback must not be called for {path}")
+        return None
+
+    monkeypatch.setattr(sp, "_fetch_pi_ws_json", fake_pi_ws)
+    monkeypatch.setattr(sp, "_fetch_pidash_json", fake_pidash)
 
 
 def test_collect_running_agents_scopes_to_repo_paths_and_worktrees(
@@ -2924,7 +2940,7 @@ def test_collect_running_agents_scopes_to_repo_paths_and_worktrees(
     nested_wt = worktree / "nested"
     nested_wt.mkdir()
 
-    _stub_pidash(
+    _stub_pi_ws(
         monkeypatch,
         [
             _agent(str(repo), agent_id="mine"),
@@ -2968,7 +2984,7 @@ def test_collect_running_agents_ignores_available_catalog_entries(
     repo = tmp_path / "pi-config"
     repo.mkdir()
 
-    def fake_fetch(path: str) -> Any:
+    def fake_fetch(path: str, **_kw: Any) -> Any:
         if path == "/api/agents":
             return {
                 "agents": [_agent(str(repo), agent_id="live-e2e")],
@@ -2990,7 +3006,8 @@ def test_collect_running_agents_ignores_available_catalog_entries(
             }
         return None
 
-    monkeypatch.setattr(sp, "_fetch_pidash_json", fake_fetch)
+    monkeypatch.setattr(sp, "_fetch_pi_ws_json", fake_fetch)
+    monkeypatch.setattr(sp, "_fetch_pidash_json", lambda *_a, **_kw: None)
     running = sp.collect_running_agents(repo, sessions_data=[])
     assert [a["id"] for a in running] == ["live-e2e"]
 
@@ -3018,7 +3035,7 @@ def test_collect_running_agents_attributed_podman_sandboxes(tmp_path: Path, monk
     meta_workspace = base / "pi-peer-home__dev__git-worker-87654321" / "workspace"
     meta_workspace.mkdir(parents=True)
 
-    _stub_pidash(
+    _stub_pi_ws(
         monkeypatch,
         [
             _agent(str(slug_workspace), agent_id="by-slug"),
@@ -3082,7 +3099,7 @@ def test_collect_running_agents_rejects_foreign_and_untrusted_sandboxes(
     )
     foreign_workspace.mkdir(parents=True)
 
-    _stub_pidash(
+    _stub_pi_ws(
         monkeypatch,
         [
             _agent(str(named_workspace), agent_id="source-mismatch"),
@@ -3111,15 +3128,15 @@ def test_read_sandbox_source_metadata_rejects_fifo_without_blocking(tmp_path: Pa
 # ── COMS peers interactive TUI filtering (#1687) ──────────────────────────
 
 
-def test_collect_coms_peers_pidash_filters_interactive_tui_sessions(
+def test_collect_coms_peers_pi_ws_filters_interactive_tui_sessions(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """PiDash /api/peers keeps supervised peers (native, podman, legacy container) and drops interactive TUIs."""
+    """pi-ws-server /api/peers keeps supervised peers (native, podman, legacy container) and drops interactive TUIs."""
     repo = tmp_path / "demo-repo"
     repo.mkdir()
     slug = sp.coms_cwd_slugs(repo)[0]
 
-    def fake_fetch(url_path: str, _timeout: float = 2.0) -> Any:
+    def fake_fetch(url_path: str, **_kw: Any) -> Any:
         if url_path.startswith("/api/peers?"):
             return {
                 "project": slug,
@@ -3170,9 +3187,9 @@ def test_collect_coms_peers_pidash_filters_interactive_tui_sessions(
                     },
                 ],
             }
-        return []
+        return None
 
-    monkeypatch.setattr(sp, "_fetch_pidash_json", fake_fetch)
+    monkeypatch.setattr(sp, "_fetch_pi_ws_json", fake_fetch)
     peers = sp.collect_coms_peers(repo)
     assert sorted(p["name"] for p in peers) == ["legacy-podman", "native-worker", "podman-worker"]
     native = next(p for p in peers if p["name"] == "native-worker")
@@ -3181,112 +3198,19 @@ def test_collect_coms_peers_pidash_filters_interactive_tui_sessions(
     assert podman["container"] == "pi-peer-demo-worker-12345678"
 
 
-def test_collect_coms_peers_disk_fallback_keeps_supervised_peers(tmp_path: Path) -> None:
-    """Disk fallback keeps native, podman, and explicitly supervised peers."""
-    repo = tmp_path / "disk-repo"
+def test_collect_coms_peers_returns_empty_when_pi_ws_unreachable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """When pi-ws-server is unreachable, collect_coms_peers returns [] without PiDash or disk fallback."""
+    repo = tmp_path / "demo-repo"
     repo.mkdir()
-    slug = sp.coms_cwd_slugs(repo)[0]
-    coms_dir = tmp_path / "coms"
-    coms_projects = coms_dir / "projects"
-    agents_dir = coms_projects / slug / "agents"
-    peers_dir = coms_dir / "peers"
-    agents_dir.mkdir(parents=True)
-    peers_dir.mkdir(parents=True)
-
-    (agents_dir / "native.json").write_text(
-        json.dumps({"name": "native-worker", "pid": os.getpid(), "cwd": str(repo), "busy": False}),
-        encoding="utf-8",
+    monkeypatch.setattr(sp, "_fetch_pi_ws_json", lambda *_a, **_kw: None)
+    monkeypatch.setattr(
+        sp,
+        "_fetch_pidash_json",
+        lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("PiDash fallback must not be called")),
     )
-    (peers_dir / f"native-worker@{slug}.json").write_text(
-        json.dumps({"cname": "native-worker", "project": slug, "pid": 999990, "childPid": os.getpid()}),
-        encoding="utf-8",
-    )
-    (agents_dir / "podman.json").write_text(
-        json.dumps({
-            "name": "podman-worker",
-            "pid": 1,
-            "host_pid": os.getpid(),
-            "container": "pi-peer-disk-podman-worker-abcdef12",
-            "cwd": str(repo),
-            "busy": True,
-        }),
-        encoding="utf-8",
-    )
-    (agents_dir / "explicit.json").write_text(
-        json.dumps({"name": "explicit-worker", "pid": os.getpid(), "supervised": True, "cwd": str(repo)}),
-        encoding="utf-8",
-    )
-
-    peers = sp.collect_coms_peers(repo, coms_root=coms_projects)
-    assert sorted(p["name"] for p in peers) == ["explicit-worker", "native-worker", "podman-worker"]
-    podman = next(p for p in peers if p["name"] == "podman-worker")
-    assert podman["container"] == "pi-peer-disk-podman-worker-abcdef12"
-
-
-def test_collect_coms_peers_disk_fallback_excludes_interactive_and_retired_sessions(tmp_path: Path) -> None:
-    """Disk fallback excludes interactive TUI agents, retired supervision records, and name-sharing mismatches."""
-    repo = tmp_path / "disk-excl-repo"
-    repo.mkdir()
-    slug = sp.coms_cwd_slugs(repo)[0]
-    coms_dir = tmp_path / "coms"
-    coms_projects = coms_dir / "projects"
-    agents_dir = coms_projects / slug / "agents"
-    peers_dir = coms_dir / "peers"
-    agents_dir.mkdir(parents=True)
-    peers_dir.mkdir(parents=True)
-
-    # Live interactive TUI COMS agent with no supervision record or container
-    (agents_dir / "tui.json").write_text(
-        json.dumps({
-            "coms_session_id": "s-tui",
-            "name": "disk-excl-repo",
-            "pid": os.getpid(),
-            "cwd": str(repo),
-            "origin": "auto",
-            "busy": False,
-        }),
-        encoding="utf-8",
-    )
-
-    # Retired supervision record whose name matches an interactive TUI session
-    (agents_dir / "retired-name.json").write_text(
-        json.dumps({"name": "retired-name", "pid": os.getpid(), "cwd": str(repo), "origin": "auto"}),
-        encoding="utf-8",
-    )
-    (peers_dir / f"retired-name@{slug}.json").write_text(
-        json.dumps({
-            "cname": "retired-name",
-            "project": slug,
-            "pid": os.getpid(),
-            "childPid": os.getpid(),
-            "stoppedAt": "2026-01-01T00:00:00Z",
-        }),
-        encoding="utf-8",
-    )
-
-    # Interactive agent sharing a name with a live supervisor but with mismatched PID/session
-    (agents_dir / "interactive.json").write_text(
-        json.dumps({
-            "name": "shared-name",
-            "pid": os.getpid(),
-            "pi_session_id": "tui-sess",
-            "cwd": str(repo),
-            "origin": "auto",
-        }),
-        encoding="utf-8",
-    )
-    (peers_dir / f"shared-name@{slug}.json").write_text(
-        json.dumps({
-            "cname": "shared-name",
-            "project": slug,
-            "pid": os.getppid(),
-            "childPid": 999997,
-            "piSessionId": "supervised-sess",
-        }),
-        encoding="utf-8",
-    )
-
-    assert sp.collect_coms_peers(repo, coms_root=coms_projects) == []
+    assert sp.collect_coms_peers(repo) == []
 
 
 # ── Resilient gh_json(), Last-Known-Good Preservation & Stale UI (#1699) ──
@@ -4257,9 +4181,9 @@ def test_statuspage_server_fingerprint_tracks_deployed_json(tmp_path: Path) -> N
     out = tmp_path / "out"
     out.mkdir()
 
-    fp_before = sp_srv.compute_local_fingerprint(repo_dir, out, coms_root=tmp_path / "coms")
+    fp_before = sp_srv.compute_local_fingerprint(repo_dir, out)
     (out / "deployed.json").write_text('{"sha":"1234567"}\n', encoding="utf-8")
-    fp_after = sp_srv.compute_local_fingerprint(repo_dir, out, coms_root=tmp_path / "coms")
+    fp_after = sp_srv.compute_local_fingerprint(repo_dir, out)
     assert fp_before != fp_after
 
 
@@ -4498,11 +4422,11 @@ def test_statuspage_server_fingerprint_tracks_repo_default_deployed_json_for_cus
     custom_out = tmp_path / "custom-out"
     custom_out.mkdir()
 
-    fp_before = sp_srv.compute_local_fingerprint(repo_dir, custom_out, coms_root=tmp_path / "coms")
+    fp_before = sp_srv.compute_local_fingerprint(repo_dir, custom_out)
     default_stamp = repo_dir / ".pi" / "tmp" / "statuspage" / "deployed.json"
     default_stamp.parent.mkdir(parents=True, exist_ok=True)
     default_stamp.write_text('{"sha":"1234567"}\n', encoding="utf-8")
-    fp_after = sp_srv.compute_local_fingerprint(repo_dir, custom_out, coms_root=tmp_path / "coms")
+    fp_after = sp_srv.compute_local_fingerprint(repo_dir, custom_out)
     assert fp_before != fp_after
 
 
@@ -4803,3 +4727,318 @@ def test_stage_status_ignores_branch_reset_reflog_at_base(tmp_path: Path, monkey
     rendered, rc = _render_and_verify(monkeypatch, out, _stage_payload([pr], stage_data))
     assert rc == 0
     assert ">not in stage</span>" in rendered
+
+
+# ── Qodo PR Comment / CLI Detection & Probe Resilience (#1900) ────────────
+
+
+def _setup_auto_pr_env(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    head: str | None = None,
+    reviews: list[dict[str, Any]] | None = None,
+    comments: list[dict[str, Any]] | None = None,
+    checks: list[dict[str, Any]] | None = None,
+) -> tuple[Path, str, dict[str, Any]]:
+    repo_dir = tmp_path / "repo"
+    repo_head = _init_git_repo(repo_dir, with_stage=False) if not repo_dir.exists() else head or ""
+    effective_head = head or repo_head
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    for k in ("PI_STATUSPAGE_AI_REVIEWER", "PI_STATUSPAGE_E2E_GATE", "PI_STATUSPAGE_STAGE_BRANCH"):
+        monkeypatch.delenv(k, raising=False)
+    cfg = sp.load_config(repo_dir)
+
+    def fake_gh(args: list[str], cwd: str | None = None) -> Any:
+        _ = cwd
+        if args[:2] == ["pr", "view"]:
+            return {
+                "number": 1898,
+                "title": "Qodo-reviewed PR without check-runs",
+                "url": "https://github.com/acme/repo/pull/1898",
+                "headRefName": "feat/qodo-fix",
+                "headRefOid": effective_head,
+                "isDraft": False,
+                "mergeable": "MERGEABLE",
+                "mergeStateStatus": "CLEAN",
+                "reviewDecision": "APPROVED",
+                "updatedAt": "2026-06-01T00:00:00Z",
+                "body": "",
+                "state": "OPEN",
+                "mergedAt": None,
+                "author": {"login": "alice"},
+                "mergeCommit": None,
+                "reviews": reviews or [],
+                "comments": comments or [],
+            }
+        if args[:2] == ["pr", "checks"]:
+            return (
+                checks
+                if checks is not None
+                else [{"name": "ci / test", "state": "SUCCESS", "bucket": "pass", "link": ""}]
+            )
+        if args[:1] == ["api"]:
+            return {"check_runs": []}
+        return None
+
+    _patch_gh_json(monkeypatch, fake_gh)
+    monkeypatch.setattr(sp, "unresolved_threads", lambda _url: 0)
+    return repo_dir, effective_head, cfg
+
+
+def test_detect_ai_reviewers_uses_qodo_bot_review_without_check_runs(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    assert sp.detect_ai_reviewers(
+        str(repo),
+        [],
+        "auto",
+        pr_reviews=[{"author": {"login": "Qodo-Code-Review[bot]"}, "body": "LGTM"}],
+    ) == ["qodo"]
+
+
+def test_detect_ai_reviewers_uses_qodo_bot_comment_without_check_runs(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    assert sp.detect_ai_reviewers(
+        str(repo),
+        [],
+        "auto",
+        pr_comments=[{"author": {"login": "qodo-merge-pro"}, "body": "Reviewed"}],
+    ) == ["qodo"]
+
+
+def test_detect_ai_reviewers_uses_review_probe_cli_evidence(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    assert sp.detect_ai_reviewers(
+        str(repo),
+        [],
+        "auto",
+        review_probe={"available": True, "approved": True, "reviewed_sha": "abc12345"},
+    ) == ["qodo"]
+
+
+def test_detect_ai_reviewers_ignores_non_bot_comment_with_qodo_markers(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    assert (
+        sp.detect_ai_reviewers(
+            str(repo),
+            [],
+            "auto",
+            pr_reviews=[{"author": {"login": "alice"}, "body": "PR Reviewer Guide <!-- pr-agent -->"}],
+            pr_comments=[
+                {"author": {"login": "bob"}, "body": "<h3>Code Review by Qodo</h3>"},
+                {"author": {"login": "github-actions"}, "body": "<!-- qodo --> PR Code Suggestions"},
+            ],
+        )
+        == []
+    )
+
+
+def test_pr_report_detects_qodo_from_bot_review_without_check_runs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo_dir, _head, cfg = _setup_auto_pr_env(
+        tmp_path,
+        monkeypatch,
+        reviews=[{"author": {"login": "qodo-code-review[bot]"}, "body": "Approved"}],
+    )
+    monkeypatch.setattr(sp, "qodo_review", lambda *_a, **_kw: {"available": False, "error": "timed out"})
+
+    report = sp.pr_report("acme/repo", 1898, {}, str(repo_dir), cfg=cfg)
+
+    assert report["ai_reviewer"]["active"] is True
+    assert report["ai_reviewer"]["provider"] == "qodo"
+    assert report["ai_reviewer"]["providers"] == ["qodo"]
+    assert report["qodo"]["provider"] == "qodo"
+    assert report["qodo"]["skipped"] is False
+    assert report["qodo"]["probe_failed"] is True
+    assert report["qodo_verdict"] == "Qodo unavailable"
+    assert report["qodo"]["error"] == "Qodo probe unavailable (timed out)"
+    assert report["qodo"]["error"] != "AI reviewer inactive"
+
+    rendered, rc = _render_and_verify(
+        monkeypatch,
+        tmp_path / "out-qodo-failed",
+        _make_payload("acme/repo", [report], ai_reviewer="qodo"),
+    )
+    assert rc == 0
+    dom = rendered.split("<script>", 1)[0]
+    assert ">Qodo: unavailable</span>" in dom
+    assert ">Qodo: skipped</span>" not in dom
+
+
+def test_pr_report_skip_qodo_surfaces_probe_skipped_status(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    repo_dir, _head, cfg = _setup_auto_pr_env(tmp_path, monkeypatch)
+    probe_called = False
+
+    def fail_if_called(*_a: Any, **_kw: Any) -> dict[str, Any]:
+        nonlocal probe_called
+        probe_called = True
+        return {}
+
+    monkeypatch.setattr(sp, "qodo_review", fail_if_called)
+
+    report = sp.pr_report("acme/repo", 1898, {}, str(repo_dir), cfg=cfg, skip_qodo=True)
+
+    assert probe_called is False
+    assert report["qodo"]["skipped"] is True
+    assert report["qodo"]["probe_failed"] is False
+    assert report["qodo"]["error"] == "Qodo probe skipped"
+    assert report["qodo"]["provider"] != "off"
+    assert report["ai_reviewer"]["provider"] == "unknown"
+    assert report["ai_reviewer"]["skipped"] is True
+    assert report["ai_reviewer"]["probe_failed"] is False
+
+    rendered, rc = _render_and_verify(
+        monkeypatch,
+        tmp_path / "out-qodo-skipped",
+        _make_payload("acme/repo", [report], ai_reviewer="off"),
+    )
+    assert rc == 0
+    dom = rendered.split("<script>", 1)[0]
+    assert ">Qodo probe: skipped</span>" in dom
+    assert "<dt>Qodo probe</dt><dd>Qodo probe skipped</dd>" in dom
+
+
+def test_pr_report_failed_qodo_probe_without_other_signals_surfaces_unavailable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo_dir, _head, cfg = _setup_auto_pr_env(tmp_path, monkeypatch)
+    monkeypatch.setattr(sp, "qodo_review", lambda *_a, **_kw: {"available": False, "error": "timed out"})
+
+    report = sp.pr_report("acme/repo", 1898, {}, str(repo_dir), cfg=cfg)
+
+    assert report["ai_reviewer"]["active"] is False
+    assert report["ai_reviewer"]["provider"] == "unknown"
+    assert report["ai_reviewer"]["skipped"] is False
+    assert report["ai_reviewer"]["probe_failed"] is True
+    assert report["qodo"]["skipped"] is False
+    assert report["qodo"]["probe_failed"] is True
+    assert report["qodo"]["error"] == "Qodo probe unavailable (timed out)"
+
+    rendered, rc = _render_and_verify(
+        monkeypatch,
+        tmp_path / "out-qodo-probe-failed",
+        _make_payload("acme/repo", [report], ai_reviewer="off"),
+    )
+    assert rc == 0
+    dom = rendered.split("<script>", 1)[0]
+    assert ">Qodo probe: unavailable</span>" in dom
+    assert "<dt>Qodo probe</dt><dd>Qodo probe unavailable (timed out)</dd>" in dom
+
+
+def test_pr_report_skip_qodo_keeps_qodo_active_from_pr_comments(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo_dir, _head, cfg = _setup_auto_pr_env(
+        tmp_path,
+        monkeypatch,
+        comments=[{"author": {"login": "qodo-code-review[bot]"}, "body": "<h3>Code Review by Qodo</h3>"}],
+    )
+
+    report = sp.pr_report("acme/repo", 1898, {}, str(repo_dir), cfg=cfg, skip_qodo=True)
+
+    assert report["ai_reviewer"]["active"] is True
+    assert report["ai_reviewer"]["provider"] == "qodo"
+    assert report["qodo"]["skipped"] is True
+    assert report["qodo"]["provider"] == "qodo"
+    assert report["qodo"]["error"] == "Qodo probe skipped"
+
+
+def test_pr_report_transient_probe_failure_preserves_exact_head_qodo_approval(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo_dir, head, cfg = _setup_auto_pr_env(tmp_path, monkeypatch)
+    monkeypatch.setattr(
+        sp,
+        "qodo_review",
+        lambda *_a, **_kw: {
+            "available": True,
+            "approved": True,
+            "status": "completed",
+            "reviewed_sha": head,
+            "unresolved": 0,
+            "open": 0,
+            "total": 2,
+            "implemented": 2,
+            "dismissed": 0,
+            "findings": [{"id": 1, "attribution_status": "implemented"}],
+            "coderabbit_comments": [],
+            "threads_open": 0,
+        },
+    )
+    prior = sp.pr_report("acme/repo", 1898, {}, str(repo_dir), cfg=cfg)
+    assert prior["qodo_approved"] is True
+    assert prior["ai_reviewer"]["provider"] == "qodo"
+
+    monkeypatch.setattr(sp, "qodo_review", lambda *_a, **_kw: {"available": False, "error": "reviews fetch timed out"})
+    report = sp.pr_report("acme/repo", 1898, {}, str(repo_dir), cfg=cfg, previous_card=prior)
+
+    assert report["ai_reviewer"]["active"] is True
+    assert report["ai_reviewer"]["provider"] == "qodo"
+    assert report["qodo_approved"] is True
+    assert report["qodo"]["available"] is True
+    assert report["qodo"]["preserved"] is True
+    assert report["qodo"]["reviewed_sha"] == head
+    assert report["ready_for_user"] is True
+
+
+def test_pr_report_transient_probe_failure_rejects_stale_head_approval(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo_dir, old_head, cfg = _setup_auto_pr_env(tmp_path, monkeypatch)
+    monkeypatch.setattr(
+        sp,
+        "qodo_review",
+        lambda *_a, **_kw: {
+            "available": True,
+            "approved": True,
+            "status": "completed",
+            "reviewed_sha": old_head,
+            "unresolved": 0,
+            "open": 0,
+            "total": 1,
+            "implemented": 1,
+            "dismissed": 0,
+            "findings": [],
+            "coderabbit_comments": [],
+            "threads_open": 0,
+        },
+    )
+    prior = sp.pr_report("acme/repo", 1898, {}, str(repo_dir), cfg=cfg)
+    assert prior["qodo_approved"] is True
+
+    new_head = "9" * 40 if old_head != "9" * 40 else "8" * 40
+    _setup_auto_pr_env(
+        tmp_path,
+        monkeypatch,
+        head=new_head,
+        reviews=[{"author": {"login": "qodo-code-review[bot]"}, "body": "Previous review"}],
+    )
+    monkeypatch.setattr(sp, "qodo_review", lambda *_a, **_kw: {"available": False, "error": "timeout"})
+    report = sp.pr_report("acme/repo", 1898, {}, str(repo_dir), cfg=cfg, previous_card=prior)
+
+    assert report["ai_reviewer"]["active"] is True
+    assert report["ai_reviewer"]["provider"] == "qodo"
+    assert report["qodo_approved"] is False
+    assert report["ready_for_user"] is False
+    assert report["qodo"]["error"] == "Qodo probe unavailable (timeout)"
+
+
+def test_pr_report_unreviewed_pr_without_ai_evidence_reports_inactive(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo_dir, _head, cfg = _setup_auto_pr_env(tmp_path, monkeypatch)
+    monkeypatch.setattr(sp, "qodo_review", lambda *_a, **_kw: _empty_review_probe())
+
+    report = sp.pr_report("acme/repo", 1898, {}, str(repo_dir), cfg=cfg)
+
+    assert report["ai_reviewer"]["active"] is False
+    assert report["ai_reviewer"]["provider"] == "off"
+    assert report["ai_reviewer"]["providers"] == []
+    assert report["qodo"]["provider"] == "off"
+    assert report["qodo"]["error"] == "AI reviewer inactive"
+    assert report["ready_for_user"] is True

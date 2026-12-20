@@ -4,7 +4,6 @@
  */
 import assert from "node:assert/strict";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import * as net from "node:net";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, it } from "node:test";
@@ -24,13 +23,14 @@ import pitasks, {
 	taskStore,
 	updateTaskAtStorePath,
 } from "../../../extensions/pitasks/index.js";
-import { TaskStore } from "../../../extensions/pitasks/task-store.js";
-import { startPiWsServer } from "../../../scripts/pi-ws-server.ts";
+import type { TaskStore } from "../../../extensions/pitasks/task-store.js";
 import { withIsolatedComsEnv, withIsolatedHome } from "../helpers/isolated-env.js";
 import { makeTempDir } from "../helpers/temp-dirs.js";
 import { useSupportedPiVersion } from "../helpers/pi-version-env.js";
+import { useTestComsHub } from "../helpers/coms-ws-hub.js";
 
 useSupportedPiVersion();
+const { getHub } = useTestComsHub();
 
 interface FakePeer {
 	name: string;
@@ -144,42 +144,89 @@ async function bootPeerPitasks(opts: { cwd: string; piSessionId?: string; piTask
 	);
 }
 
-async function sendSocketTaskManage(root: string, peerEndpoint: string, payload: Record<string, any>): Promise<any> {
-	const replySock = join(root, `reply-${++seq}.sock`);
-	let server: net.Server | undefined;
-	cleanups.push(() => new Promise<void>((r) => (server ? server.close(() => r()) : r())));
-	const replyP = new Promise<any>((res) => {
-		server = net.createServer((sock) => {
-			let buf = "";
-			sock.on("data", (c) => {
-				buf += c.toString("utf8");
-				const nl = buf.indexOf("\n");
-				if (nl < 0) return;
-				const parsed = JSON.parse(buf.slice(0, nl));
-				sock.end(JSON.stringify({ type: "ack", msg_id: parsed.msg_id }) + "\n");
-				res(parsed);
-			});
-		});
+async function sendHubTaskManage(root: string, peerSessionId: string, payload: Record<string, any>): Promise<any> {
+	let resolveReply!: (v: any) => void;
+	const replyP = new Promise<any>((res) => { resolveReply = res; });
+	const probeSid = `creator-probe-${++seq}`;
+	const probe = await getHub().registerPeer({
+		sessionId: probeSid,
+		name: `creator-${seq}`,
+		project: "test-proj",
+		cwd: root,
+		rpcHandlers: {
+			reply: async (params) => {
+				resolveReply(params);
+				return { ok: true };
+			},
+		},
 	});
-	await new Promise<void>((r) => server!.listen(replySock, () => r()));
-	await new Promise<void>((res, rej) => {
-		const client = net.createConnection({ path: peerEndpoint }, () =>
-			client.write(
-				JSON.stringify({
-					type: "task_manage",
-					msg_id: `tm-${seq}`,
-					sender_session: "creator-s",
-					sender_endpoint: replySock,
-					sender_name: "creator",
-					hops: 0,
-					timestamp: new Date().toISOString(),
-					...payload,
-				}) + "\n",
-			),
-		);
-		client.on("data", () => { client.end(); res(); }).once("error", rej);
+	cleanups.push(() => probe.close());
+	await getHub().server.hub.callPeerRpc(peerSessionId, "coms", "task_manage", {
+		type: "task_manage",
+		msg_id: `tm-${seq}`,
+		sender_session: "creator-s",
+		sender_endpoint: probe.endpoint,
+		sender_name: "creator",
+		hops: 0,
+		timestamp: new Date().toISOString(),
+		...payload,
 	});
 	return replyP;
+}
+
+async function registerCustomHubPeer(opts: {
+	sessionId: string;
+	name: string;
+	cwd: string;
+	piSessionId?: string;
+	taskStorePath?: string | null;
+	onTaskManage?: (params: any, client: ReturnType<typeof createWsHubClient>) => Promise<any> | any;
+	onDeliver?: (params: any) => Promise<any> | any;
+}) {
+	const client = createWsHubClient({
+		url: getHub().wsPeerUrl,
+		hello: { sessionId: opts.sessionId, project: "test-proj", cwd: opts.cwd, cname: opts.name, capabilities: ["session", "coms"] },
+		reconnect: false,
+	});
+	cleanups.push(() => client.close());
+	if (opts.onTaskManage) {
+		client.handleRpc("coms", "task_manage", (p) => opts.onTaskManage!(p, client));
+	}
+	if (opts.onDeliver) {
+		client.handleRpc("coms", "deliver", (p) => opts.onDeliver!(p));
+	} else {
+		client.handleRpc("coms", "deliver", () => ({ ok: true }));
+	}
+	const welcomed = new Promise<void>((res) => { client.onWelcome(() => res()); });
+	client.connect();
+	await welcomed;
+	const register = async (overrides: { pi_session_id?: string; task_store_path?: string | null } = {}) => {
+		await client.rpc("coms", "register", {
+			coms_session_id: opts.sessionId,
+			name: opts.name,
+			project: "test-proj",
+			purpose: "",
+			model: "m",
+			color: "#36F9F6",
+			pid: process.pid,
+			endpoint: `ws-hub://${opts.sessionId}`,
+			cwd: opts.cwd,
+			started_at: new Date().toISOString(),
+			explicit: false,
+			...(overrides.pi_session_id !== undefined
+				? { pi_session_id: overrides.pi_session_id }
+				: opts.piSessionId !== undefined
+					? { pi_session_id: opts.piSessionId }
+					: {}),
+			...(overrides.task_store_path !== undefined
+				? { task_store_path: overrides.task_store_path }
+				: opts.taskStorePath !== undefined
+					? { task_store_path: opts.taskStorePath }
+					: {}),
+		});
+	};
+	await register();
+	return { client, register };
 }
 
 describe("resolveStorePath, store-path helpers & resolvePeerTaskStorePath (#1080)", () => {
@@ -233,8 +280,7 @@ describe("resolveStorePath, store-path helpers & resolvePeerTaskStorePath (#1080
 });
 
 describe("coms peer task lifecycle regression (#1080 / #1890)", { concurrency: false }, () => {
-	it("fails closed with actionable error when pi-ws-server task RPC is unavailable (never touches peer disk store)", async (t) => {
-		if (process.platform === "win32") return t.skip("unix sockets only");
+	it("fails closed with actionable error when pi-ws-server task RPC is unavailable (never touches peer disk store)", async () => {
 		const root = makeTempDir("c1890-fail-closed-");
 		const comsDir = join(root, "coms");
 		const peerDir = join(root, "peer");
@@ -273,8 +319,7 @@ describe("coms peer task lifecycle regression (#1080 / #1890)", { concurrency: f
 		assert.ok(peer.comsSessionId);
 	});
 
-	it("handles socket task_manage create against live taskStore", async (t) => {
-		if (process.platform === "win32") return t.skip("unix sockets only");
+	it("handles ws-hub task_manage create against live taskStore", async () => {
 		const root = makeTempDir("c1080-tm-create-");
 		const comsDir = join(root, "coms");
 		const peerDir = join(root, "peer");
@@ -282,13 +327,12 @@ describe("coms peer task lifecycle regression (#1080 / #1890)", { concurrency: f
 		await bootPeerPitasks({ cwd: peerDir, piSessionId: "worker-pi", piTaskScope: "project" });
 		const peer = await startComsPeer({ name: "worker", cwd: peerDir, comsDir, piSessionId: "worker-pi", presetGlobalSessionId: null, piTaskScope: "project" });
 
-		const createdReply = await sendSocketTaskManage(root, peer.endpoint, { action: "create", subject: "RPC task", description: "d", metadata: { tag: "v1" } });
+		const createdReply = await sendHubTaskManage(root, peer.comsSessionId, { action: "create", subject: "RPC task", description: "d", metadata: { tag: "v1" } });
 		assert.equal(createdReply.error, null);
 		assert.equal(createdReply.response.createdBy.session, "creator-s");
 	});
 
-	it("handles socket task_manage update against live taskStore", async (t) => {
-		if (process.platform === "win32") return t.skip("unix sockets only");
+	it("handles ws-hub task_manage update against live taskStore", async () => {
 		const root = makeTempDir("c1080-tm-update-");
 		const comsDir = join(root, "coms");
 		const peerDir = join(root, "peer");
@@ -296,14 +340,13 @@ describe("coms peer task lifecycle regression (#1080 / #1890)", { concurrency: f
 		await bootPeerPitasks({ cwd: peerDir, piSessionId: "worker-pi", piTaskScope: "project" });
 		const peer = await startComsPeer({ name: "worker", cwd: peerDir, comsDir, piSessionId: "worker-pi", presetGlobalSessionId: null, piTaskScope: "project" });
 
-		const createdReply = await sendSocketTaskManage(root, peer.endpoint, { action: "create", subject: "RPC task", description: "d" });
-		const updatedReply = await sendSocketTaskManage(root, peer.endpoint, { action: "update", task_id: createdReply.response.id, fields: { subject: "RPC updated" } });
+		const createdReply = await sendHubTaskManage(root, peer.comsSessionId, { action: "create", subject: "RPC task", description: "d" });
+		const updatedReply = await sendHubTaskManage(root, peer.comsSessionId, { action: "update", task_id: createdReply.response.id, fields: { subject: "RPC updated" } });
 		assert.equal(updatedReply.error, null);
 		assert.equal(taskStore.get(createdReply.response.id)?.subject, "RPC updated");
 	});
 
-	it("returns not-found error for socket task_manage update on unknown task id", async (t) => {
-		if (process.platform === "win32") return t.skip("unix sockets only");
+	it("returns not-found error for ws-hub task_manage update on unknown task id", async () => {
 		const root = makeTempDir("c1080-tm-missing-");
 		const comsDir = join(root, "coms");
 		const peerDir = join(root, "peer");
@@ -311,12 +354,11 @@ describe("coms peer task lifecycle regression (#1080 / #1890)", { concurrency: f
 		await bootPeerPitasks({ cwd: peerDir, piSessionId: "worker-pi", piTaskScope: "project" });
 		const peer = await startComsPeer({ name: "worker", cwd: peerDir, comsDir, piSessionId: "worker-pi", presetGlobalSessionId: null, piTaskScope: "project" });
 
-		const missingReply = await sendSocketTaskManage(root, peer.endpoint, { action: "update", task_id: "999", fields: { subject: "x" } });
+		const missingReply = await sendHubTaskManage(root, peer.comsSessionId, { action: "update", task_id: "999", fields: { subject: "x" } });
 		assert.match(String(missingReply.error), /Task #999 not found/);
 	});
 
-	it("logs tasks_auto_create_skipped on coms_send when ws-hub bridge is not connected", async (t) => {
-		if (process.platform === "win32") return t.skip("unix sockets only");
+	it("logs tasks_auto_create_skipped on coms_send when ws-hub bridge is not connected", async () => {
 		const root = makeTempDir("c1890-log-");
 		const tmpHome = join(root, "home");
 		const comsDir = join(root, "coms");
@@ -343,18 +385,15 @@ describe("coms peer task lifecycle regression (#1080 / #1890)", { concurrency: f
 		}
 	});
 
-	it("fails closed over connected ws-hub when target peer has no pi_session_id", async (t) => {
-		if (process.platform === "win32") return t.skip("unix sockets only");
+	it("fails closed over connected ws-hub when target peer has no pi_session_id", async () => {
 		const root = makeTempDir("c1890-no-pisid-");
 		const comsDir = join(root, "coms");
 		const senderDir = join(root, "sender");
 		const legDir = join(root, "leg");
-
-		const server = await startPiWsServer({ port: 0, bind: "127.0.0.1", lockfilePath: null });
-		cleanups.push(() => server.stop());
+		mkdirSync(legDir, { recursive: true });
 
 		const senderWs = createWsHubClient({
-			url: `ws://127.0.0.1:${server.port}/ws/peer`,
+			url: getHub().wsPeerUrl,
 			hello: { sessionId: "lead-pi", project: "test-proj", cwd: senderDir, cname: "lead", capabilities: ["session", "task"] },
 			reconnect: false,
 		});
@@ -365,12 +404,7 @@ describe("coms peer task lifecycle regression (#1080 / #1890)", { concurrency: f
 		cleanups.push(publishWsHubClient(() => senderWs, "lead-pi"));
 
 		const sender = await startComsPeer({ name: "lead", cwd: senderDir, comsDir, piSessionId: "lead-pi" });
-		const legPeer = await startComsPeer({ name: "leg-peer", cwd: legDir, comsDir, piSessionId: "tmp-sid", presetGlobalSessionId: null });
-		const legRegPath = join(comsDir, "projects", "test-proj", "agents", `${legPeer.comsSessionId}.json`);
-		const rawLeg = JSON.parse(readFileSync(legRegPath, "utf8"));
-		rawLeg.pi_session_id = "";
-		delete rawLeg.task_store_path;
-		writeFileSync(legRegPath, JSON.stringify(rawLeg, null, 2));
+		await registerCustomHubPeer({ sessionId: "leg-peer-sid", name: "leg-peer", cwd: legDir, piSessionId: "" });
 
 		await assert.rejects(
 			sender.tools.get("coms_tasks_create").execute("f2", { target: "leg-peer", tasks: [{ subject: "x", description: "" }] }),

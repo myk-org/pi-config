@@ -607,6 +607,10 @@ describe("COMS peer spawn no-self-cap & automatic slot waitlist (#1832)", () => 
     try {
       // Simulate PiDash ComsPanel subscribing to peer updates
       fake.pi.events.emit("pidash:coms-peers-request", { scope: "all", requestId: "req-1" });
+      await waitFor(
+        () => fake.emittedEvents.some((e) => e.name === "pidash:coms-peers"),
+        2_000,
+      );
       const initialSnapshots = fake.emittedEvents.filter((e) => e.name === "pidash:coms-peers");
       assert.equal(initialSnapshots.length, 1);
       assert.equal((initialSnapshots[0].data as any).spawnWaiters, 0);

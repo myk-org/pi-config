@@ -1,16 +1,10 @@
 // Forked from https://github.com/disler/pi-vs-claude-code (commit b93c3f1)
 // We own this code — check upstream periodically for relevant changes.
 /**
- * coms — Peer-to-peer messaging between Pi agents on the same machine
+ * coms — Peer-to-peer messaging between Pi agents via `pi-ws-server`
  *
- * Each agent listens on a single endpoint (unix socket on POSIX, named pipe on
- * Windows) and discovers peers through per-project registry files under
- * ~/.pi/coms/projects/<project>/agents/<name>.json.
- *
- * Phase A (foundation): identity resolution, registry I/O, transport bind/send,
- * connection handlers. Phase B: tools (coms_list/send/get), agent_end
- * response capture. Phase C: live pool widget, ping + keepalive cycles, /coms
- * slash command, clean shutdown lifecycle.
+ * Every agent registers and exchanges envelopes exclusively over `pi-ws-server`
+ * (`ws-hub://<sessionId>`). Zero local UDS sockets or disk presence files.
  *
  * Usage: loaded via extensions/coms/index.ts
  */
@@ -21,7 +15,7 @@ import { Type } from "typebox";
 import { assertMinPiVersionOnLoad } from "../shared/pi-version.js";
 import { applyExtensionDefaults } from "./themeMap.js";
 import {
-	buildBundledContent, buildComsPeersPayload, ulid, hexFg, isValidHex, fallbackColor, comsParseYamlFrontmatter as parseFrontmatter, nowIso, abbreviateModel, findSystemPromptPath, readFrontmatterFromArgv, readTaskSummary, buildInboundContent, renderQueuePart, formatQueueStr, formatComsResponseText, formatComsResponseType, formatComsResponseBody, formatComsInboundType, sanitizeComsName, createComsInboundTasks, isWsHubUnavailableError, resolvePeerTaskStorePath, shouldEvictOnLeaving, shouldAnnouncePeerLeft, isSessionStillRegistered, FALLBACK_PALETTE, type TasksSummary, insertInboundByPriority, shouldAcceptSteer, summarizeBroadcast, formatBusyStr, selectSenderBundle, deadPeerCardIds, isPeerTaskCreator, isPeerCardActive, countUnfinishedComsOriginTasks, type BroadcastTargetResult, resolvePromptOrigin, receivedPromptOrigin, type PromptOrigin, loadPitasks, summarizeTaskList, getComsOriginTask, getComsOriginTasks,
+	buildBundledContent, buildComsPeersPayload, ulid, hexFg, isValidHex, fallbackColor, comsParseYamlFrontmatter as parseFrontmatter, nowIso, abbreviateModel, findSystemPromptPath, readFrontmatterFromArgv, readTaskSummary, buildInboundContent, renderQueuePart, formatComsResponseText, formatComsResponseType, formatComsResponseBody, formatComsInboundType, sanitizeComsName, createComsInboundTasks, isWsHubUnavailableError, resolvePeerTaskStorePath, shouldAnnouncePeerLeft, FALLBACK_PALETTE, type TasksSummary, insertInboundByPriority, shouldAcceptSteer, summarizeBroadcast, selectSenderBundle, isPeerTaskCreator, isPeerCardActive, countUnfinishedComsOriginTasks, type BroadcastTargetResult, resolvePromptOrigin, receivedPromptOrigin, type PromptOrigin, loadPitasks, summarizeTaskList, getComsOriginTask, getComsOriginTasks,
 	COMS_INBOUND_CUSTOM_TYPE, COMS_RESPONSE_CUSTOM_TYPE, COMS_PEER_JOINED_CUSTOM_TYPE, COMS_PEER_LEFT_CUSTOM_TYPE, COMS_PEER_STALLED_CUSTOM_TYPE,
 	type ComsInboundDetails, type ComsResponseDetails, type ComsPeerEventDetails, type ComsPeerCard,
 } from "./coms-shared.js";
@@ -41,16 +35,28 @@ import { appendHistoryRecord, queryHistoryRecords, truncatePreview, type History
 import { openListDetailOverlay, OverlayScrollDetail } from "../orchestrator/overlay-dashboard.js";
 import { projectProblem, userTargetProblem } from "./coms-peers.js";
 import { READ_ONLY_LOCAL_ANNOTATIONS, TOOL_NAMESPACES } from "../shared/tool-namespaces.js";
-import * as net from "node:net";
 import * as fs from "node:fs";
+import * as os from "node:os";
 import * as path from "node:path";
 import * as crypto from "node:crypto";
-import { spawnSync } from "node:child_process";
-import { Worker } from "node:worker_threads";
 import { getSetting } from "../orchestrator/project-settings.js";
 import { createLogger } from "../shared/logger.js";
 import { setLogFilePrefix } from "../shared/file-logger.js";
-import { ComsRegistry, fitRegistryEntry, isRegistryEntryAlive, isValidProjectNamespace, parseRegistryWorkload, probeAlive, probeStaleSocket, readBoundedRegularJsonFile, resolveComsDir, type RegistryEntry } from "./coms-registry.js";
+import {
+	createWsHubClient,
+	probeWsHubHealth,
+	resolveWsHubConnection,
+	type WsHubClient,
+} from "../shared/ws-hub-client.js";
+import {
+	ComsRegistry,
+	WS_HUB_ENDPOINT_PREFIX,
+	extractWsHubSessionId,
+	isWsHubEndpoint,
+	parseRegistryWorkload,
+	resolveComsDir,
+	type RegistryEntry,
+} from "./coms-registry.js";
 import { isPeerBusy, isPeerSandboxed, peerRuntimeIcon } from "./coms-registry-core.js";
 import { isUserMessageDuringInbound, computeMixedTurn } from "./mixed-turn.js";
 import { buildQueuePreview, clearLocalQueue, type QueueRecoveryItem, type QueueRecoveryPreview } from "./queue-recovery.js";
@@ -66,8 +72,8 @@ import {
 	publishedWsHubClient,
 	resolveBridgeSessionKey,
 	shouldDeferForMalformedRecovery,
+	waitForPublishedWsHubClient,
 } from "../shared/session-bridge.js";
-import type { WsHubClient } from "../shared/ws-hub-client.js";
 import { sanitizePeerText, stripOriginMarker } from "./peer-text.js";
 import { isLiveExtensionCtx } from "../shared/live-ctx.js";
 import {
@@ -88,7 +94,14 @@ const tellLog = createLogger("coms-tell");
 const RECOVERY_PREVIEW_TTL_MS = 5 * 60 * 1000;
 const MAX_RECOVERY_PREVIEWS_PER_SESSION = 20;
 const KEEPALIVE_INTERVAL_MS = 30_000;
-const LINE_CAP_BYTES = 64 * 1024;
+
+/** Minimal sink interface bridging `pi-ws-server` RPC callbacks into envelope handlers. */
+interface RpcSocketLike {
+	write(data: string | Buffer): boolean;
+	end(data?: string | Buffer | (() => void), cb?: () => void): any;
+	destroy(): any;
+	unref?(): any;
+}
 /** #1430: safety TTL for persisted reload-handoff inbound queue files. */
 export const RELOAD_QUEUE_TTL_MS = 60_000;
 /** #1680: bounded TTL for session-initiated peer spawn wake-up markers (covers cold Podman startup). */
@@ -118,6 +131,10 @@ export interface ComsPeerStartOptions {
 	sessionId?: string;
 	/** #1430: true when starting as part of a `/reload` cycle (restores persisted inbound queue). */
 	reload?: boolean;
+	/** Explicit `pi-ws-server` URL override (takes precedence over lockfile discovery). */
+	wsHubUrl?: string;
+	/** Optional bearer token for `pi-ws-server`. */
+	wsHubToken?: string;
 }
 
 export interface ComsPeerStopOptions {
@@ -176,6 +193,10 @@ export interface ComsPeerRuntimeOptions {
 	stalledIdleWakeMs?: number;
 	/** Optional hook called when live peer cards/queue change (used by coms-wrapper to own pidash broadcasts). */
 	onPeersChanged?: () => void;
+	/** Explicit `pi-ws-server` URL override (primarily for integration tests or remote peers). */
+	wsHubUrl?: string;
+	/** Optional bearer token for `pi-ws-server`. */
+	wsHubToken?: string;
 }
 
 export interface LocalQueueItem {
@@ -200,6 +221,10 @@ export interface ComsPeerRuntime {
 	markPendingSpawnedPeer(project: string, name: string, options?: { instanceId?: string }): symbol;
 	clearPendingSpawnedPeer(project: string, name: string, token?: symbol): void;
 	markPeerKilled(target: { name?: string; project?: string; sessionId?: string }): void;
+	/** Evict confirmed-dead UDS peer cards and trigger departure wakes (#1682). */
+	pruneDeadPeerCards(): void;
+	/** Active `pi-ws-server` client when COMS transport is running over WS hub, else `null`. */
+	getWsHubClient(): WsHubClient | null;
 	readonly gatedToolNames: ReadonlySet<string>;
 }
 
@@ -454,72 +479,6 @@ interface ReloadQueueGuardRegistry {
 
 const RELOAD_QUEUE_GUARDS_SYMBOL = Symbol.for("pi.coms.reloadQueueGuards");
 
-const EXIT_NOTIFY_RELOAD_CLOSED_SCRIPT = [
-	'const net = require("net");',
-	'const fs = require("fs");',
-	'const data = JSON.parse(fs.readFileSync(0, "utf8"));',
-	'const items = Array.isArray(data.items) ? data.items : [];',
-	'const tasks = items.map((ib) => new Promise((resolve) => {',
-	'  let done = false;',
-	'  let buf = "";',
-	'  const finish = (ok) => { if (!done) { done = true; clearTimeout(t); try { sock.destroy(); } catch {} resolve(ok); } };',
-	'  const sock = net.createConnection({ path: ib.sender_endpoint });',
-	'  const t = setTimeout(() => finish(false), 450);',
-	'  sock.on("data", (chunk) => {',
-	'    if (done) return;',
-	'    buf += chunk.toString("utf8");',
-	'    if (buf.length > 65536) { finish(false); return; }',
-	'    const nl = buf.indexOf("\\n");',
-	'    if (nl < 0) return;',
-	'    try {',
-	'      const parsed = JSON.parse(buf.slice(0, nl));',
-	'      finish(Boolean(parsed && parsed.type === "ack" && parsed.msg_id === ib.msg_id));',
-	'    } catch { finish(false); }',
-	'  });',
-	'  sock.once("connect", () => {',
-	'    const line = JSON.stringify({',
-	'      type: "response",',
-	'      msg_id: ib.msg_id,',
-	'      sender_session: data.sessionId,',
-	'      sender_endpoint: data.endpoint,',
-	'      hops: 0,',
-	'      timestamp: new Date().toISOString(),',
-	'      response: null,',
-	'      error: "session_closed",',
-	'      queued_msg_ids: [],',
-	'    }) + "\\n";',
-	'    sock.write(line);',
-	'  });',
-	'  sock.once("end", () => finish(false));',
-	'  sock.once("close", () => finish(false));',
-	'  sock.once("error", () => finish(false));',
-	'}));',
-	'Promise.all(tasks).then((results) => { process.exit(results.every(Boolean) ? 0 : 1); });',
-].join("\n");
-
-function notifyClosedReloadItemsSync(
-	sessionId: string,
-	endpoint: string,
-	items: PersistedReloadInbound[],
-): boolean {
-	if (items.length === 0) return true;
-	try {
-		const res = spawnSync(process.execPath, ["-e", EXIT_NOTIFY_RELOAD_CLOSED_SCRIPT], {
-			input: JSON.stringify({ sessionId, endpoint, items }),
-			timeout: 750,
-			stdio: ["pipe", "ignore", "ignore"],
-		});
-		return res.status === 0;
-	} catch (err) {
-		log.error("reload_queue_exit_notify_failed", {
-			sessionId,
-			count: items.length,
-			error: err instanceof Error ? err.message : String(err),
-		});
-		return false;
-	}
-}
-
 function getReloadQueueGuardRegistry(): ReloadQueueGuardRegistry {
 	const g = globalThis as Record<symbol, ReloadQueueGuardRegistry | undefined>;
 	let reg = g[RELOAD_QUEUE_GUARDS_SYMBOL];
@@ -545,17 +504,7 @@ function getReloadQueueGuardRegistry(): ReloadQueueGuardRegistry {
 						try { clearTimeout(entry.timer); } catch { /* ignore */ }
 						entry.timer = null;
 					}
-					if (!fs.existsSync(entry.filePath)) continue;
-					const notified = notifyClosedReloadItemsSync(entry.sessionId, entry.endpoint, entry.items);
-					if (notified) {
-						try { fs.unlinkSync(entry.filePath); } catch { /* ignore */ }
-					} else {
-						log.error("reload_queue_exit_notify_incomplete", {
-							sessionId: entry.sessionId,
-							filePath: entry.filePath,
-							count: entry.items.length,
-						});
-					}
+					try { fs.unlinkSync(entry.filePath); } catch { /* ignore */ }
 				}
 			},
 		};
@@ -667,12 +616,47 @@ async function notifyClosedReloadItems(
 	sessionId: string,
 	endpoint: string,
 	items: PersistedReloadInbound[],
+	sendClosed?: (ib: PersistedReloadInbound) => Promise<unknown>,
 ): Promise<void> {
 	if (items.length === 0) return;
-	let notifyTimeout: NodeJS.Timeout | undefined;
-	await Promise.race([
-		Promise.allSettled(items.map((ib) =>
-			sendEnvelope(ib.sender_endpoint, {
+	let ephemeralClient: WsHubClient | null = null;
+	let dispatch = sendClosed;
+	if (!dispatch) {
+		const target = resolveWsHubConnection();
+		if (!target) return;
+		ephemeralClient = createWsHubClient({
+			url: target.wsPeerUrl,
+			token: target.token,
+			hello: {
+				sessionId,
+				project: "reload-cleanup",
+				cwd: process.cwd(),
+				capabilities: ["coms"],
+			},
+			reconnect: false,
+		});
+		const client = ephemeralClient;
+		const connected = await new Promise<boolean>((resolve) => {
+			let settled = false;
+			const done = (ok: boolean) => {
+				if (settled) return;
+				settled = true;
+				clearTimeout(t);
+				resolve(ok);
+			};
+			const t = setTimeout(() => done(false), 500);
+			t.unref?.();
+			client.onWelcome(() => done(true));
+			client.connect();
+		});
+		if (!connected) {
+			try { client.close(); } catch { /* ignore */ }
+			return;
+		}
+		dispatch = (ib) => {
+			const targetSessionId = extractWsHubSessionId(ib.sender_endpoint);
+			if (!targetSessionId) return Promise.resolve();
+			return client.rpc("coms", "reply", {
 				type: "response",
 				msg_id: ib.msg_id,
 				sender_session: sessionId,
@@ -682,20 +666,34 @@ async function notifyClosedReloadItems(
 				response: null,
 				error: "session_closed",
 				queued_msg_ids: [],
-			}).catch((err) => {
-				log.error("reload_queue_notify_closed_failed", {
-					msg_id: ib.msg_id,
-					sender: ib.sender_endpoint,
-					error: err instanceof Error ? err.message : String(err),
-				});
+				targetSessionId,
+			}, { targetSessionId, timeoutMs: 500 });
+		};
+	}
+	let notifyTimeout: NodeJS.Timeout | undefined;
+	try {
+		await Promise.race([
+			Promise.allSettled(items.map((ib) =>
+				dispatch!(ib).catch((err) => {
+					log.debug("reload_queue_notify_closed_failed", {
+						msg_id: ib.msg_id,
+						sessionId,
+						endpoint,
+						error: err instanceof Error ? err.message : String(err),
+					});
+				}),
+			)),
+			new Promise<void>((resolve) => {
+				notifyTimeout = setTimeout(resolve, 500);
+				notifyTimeout.unref?.();
 			}),
-		)),
-		new Promise<void>((resolve) => {
-			notifyTimeout = setTimeout(resolve, 500);
-			notifyTimeout.unref?.();
-		}),
-	]);
-	if (notifyTimeout) clearTimeout(notifyTimeout);
+		]);
+	} finally {
+		if (notifyTimeout) clearTimeout(notifyTimeout);
+		if (ephemeralClient) {
+			try { ephemeralClient.close(); } catch { /* ignore */ }
+		}
+	}
 }
 
 async function expireReloadQueueGuard(key: string, reason: string): Promise<void> {
@@ -788,6 +786,7 @@ async function discardReloadQueue(
 	project: string,
 	sessionId: string,
 	reason: string,
+	sendClosed?: (ib: PersistedReloadInbound) => Promise<unknown>,
 ): Promise<void> {
 	let filePath: string;
 	try {
@@ -804,68 +803,7 @@ async function discardReloadQueue(
 		project,
 		count: payload.items.length,
 	});
-	await notifyClosedReloadItems(payload.session_id, payload.endpoint, payload.items);
-}
-
-/** Inline ping worker — responds to pings on a separate socket, immune to main-thread event-loop blocks */
-function createPingWorker(pingEndpoint: string): Worker {
-	const workerCode = `
-const net = require("net");
-const fs = require("fs");
-const { parentPort, workerData } = require("worker_threads");
-
-let cachedPong = null;
-parentPort.on("message", (msg) => {
-	if (msg.type === "update_card") cachedPong = msg.pong;
-	if (msg.type === "shutdown") {
-		if (srv) try { srv.close(); } catch {}
-		try { fs.unlinkSync(workerData.endpoint); } catch {}
-		process.exit(0);
-	}
-});
-
-const srv = net.createServer((socket) => {
-	let buf = "";
-	socket.on("data", (chunk) => {
-		buf += chunk.toString("utf-8");
-		if (buf.length > 65536) { try { socket.destroy(); } catch {} return; }
-		const nl = buf.indexOf("\\n");
-		if (nl < 0) return;
-		const line = buf.slice(0, nl);
-		try {
-			const parsed = JSON.parse(line);
-			if (parsed.type === "ping" && cachedPong) {
-				const resp = { ...cachedPong, msg_id: parsed.msg_id };
-				socket.write(JSON.stringify(resp) + "\\n");
-			} else {
-				socket.write(JSON.stringify({ type: "nack", msg_id: parsed.msg_id || "", error: "not ready" }) + "\\n");
-			}
-		} catch {
-			socket.write(JSON.stringify({ type: "nack", msg_id: "", error: "parse error" }) + "\\n");
-		}
-		try { socket.end(); } catch {}
-	});
-	socket.once("error", () => { try { socket.destroy(); } catch {} });
-});
-
-// Clean up stale socket file
-if (fs.existsSync(workerData.endpoint)) {
-	try { fs.unlinkSync(workerData.endpoint); } catch {}
-}
-
-srv.listen(workerData.endpoint, () => {
-	parentPort.postMessage({ type: "ready" });
-});
-srv.on("error", (err) => {
-	parentPort.postMessage({ type: "error", message: err.message });
-});
-`;
-	const worker = new Worker(workerCode, {
-		eval: true,
-		workerData: { endpoint: pingEndpoint },
-	});
-	worker.unref();
-	return worker;
+	await notifyClosedReloadItems(payload.session_id, payload.endpoint, payload.items, sendClosed);
 }
 
 // ━━ CLI flag shape (read via pi.registerFlag/pi.getFlag) ━━━━━━━━━━━━━━━━━━━
@@ -876,103 +814,6 @@ interface CliFlags {
 	project?: string;
 	color?: string;
 	explicit?: boolean;
-}
-
-// ━━ Transport ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-
-async function bindEndpoint(
-	endpoint: string,
-	connHandler: (socket: net.Socket) => void,
-	cwd = process.cwd(),
-): Promise<net.Server> {
-	if (process.platform !== "win32" && fs.existsSync(endpoint)) {
-		const verdict = await probeStaleSocket(endpoint, undefined, cwd);
-		if (verdict === "in_use") {
-			throw new Error(`coms: endpoint already in use (${endpoint})`);
-		}
-		try {
-			fs.unlinkSync(endpoint);
-		} catch {
-			// best-effort
-		}
-	}
-	return await new Promise<net.Server>((resolve, reject) => {
-		const server = net.createServer(connHandler);
-		server.once("error", reject);
-		server.listen(endpoint, () => {
-			server.removeListener("error", reject);
-			resolve(server);
-		});
-	});
-}
-
-function readOneLine(socket: net.Socket): Promise<string> {
-	return new Promise((resolve, reject) => {
-		let buf = "";
-		let settled = false;
-		const onData = (chunk: Buffer) => {
-			buf += chunk.toString("utf-8");
-			if (buf.length > LINE_CAP_BYTES) {
-				if (settled) return;
-				settled = true;
-				socket.removeListener("data", onData);
-				reject(new Error("line too large"));
-				return;
-			}
-			const nl = buf.indexOf("\n");
-			if (nl >= 0) {
-				if (settled) return;
-				settled = true;
-				socket.removeListener("data", onData);
-				resolve(buf.slice(0, nl));
-			}
-		};
-		socket.on("data", onData);
-		socket.once("error", (err) => {
-			if (settled) return;
-			settled = true;
-			reject(err);
-		});
-		socket.once("close", () => {
-			if (settled) return;
-			settled = true;
-			reject(new Error("connection closed before line received"));
-		});
-	});
-}
-
-function sendEnvelope(endpoint: string, envelope: Envelope | Pong | { type: string; msg_id?: string; [k: string]: any }): Promise<any> {
-	return new Promise((resolve, reject) => {
-		const sock = net.createConnection({ path: endpoint });
-		let settled = false;
-		const fail = (err: Error) => {
-			if (settled) return;
-			settled = true;
-			try { sock.destroy(); } catch { /* ignore */ }
-			reject(err);
-		};
-		sock.once("error", fail);
-		sock.once("connect", async () => {
-			try {
-				sock.write(JSON.stringify(envelope) + "\n");
-				const line = await readOneLine(sock);
-				const parsed = JSON.parse(line);
-				// The response is complete. Destroy the outbound client now instead of
-				// waiting for the peer's half-close, which can outlive a test session.
-				try { sock.destroy(); } catch { /* ignore */ }
-				log.debug("coms_envelope_sent", { type: envelope.type, has_msg_id: !!envelope.msg_id });
-				if (settled) return;
-				settled = true;
-				if (parsed && parsed.type === "nack") {
-					reject(new Error(parsed.error || "nack"));
-				} else {
-					resolve(parsed);
-				}
-			} catch (err) {
-				fail(err instanceof Error ? err : new Error(String(err)));
-			}
-		});
-	});
 }
 
 export const PENDING_REPLY_CLEANUP_DELAY_MS = 60_000;
@@ -1245,6 +1086,8 @@ export function createComsPeerRuntime(
 			markPendingSpawnedPeer: () => Symbol("noop-spawn"),
 			clearPendingSpawnedPeer: () => {},
 			markPeerKilled: () => {},
+			pruneDeadPeerCards: () => {},
+			getWsHubClient: () => null,
 			gatedToolNames,
 		};
 	}
@@ -1395,6 +1238,19 @@ export function createComsPeerRuntime(
 	/** Track pending (unresponded) outbound msg_ids per target name. */
 	const pendingOutbound: Map<string, Set<string>> = new Map();
 	const inboundQueue: Map<string, InboundContext> = new Map();
+	/** Bounded recipient-side msg_id dedup across reconnect flushes after delivery timeouts (#1891). */
+	const MAX_SEEN_INBOUND_MSG_IDS = 2_000;
+	const seenInboundMsgIds: Map<string, { at: number; steered?: boolean }> = new Map();
+	function rememberSeenInboundMsgId(msgId: string, steered = false): void {
+		if (!msgId) return;
+		seenInboundMsgIds.delete(msgId);
+		seenInboundMsgIds.set(msgId, { at: Date.now(), ...(steered ? { steered: true } : {}) });
+		while (seenInboundMsgIds.size > MAX_SEEN_INBOUND_MSG_IDS) {
+			const oldest = seenInboundMsgIds.keys().next().value;
+			if (oldest === undefined) break;
+			seenInboundMsgIds.delete(oldest);
+		}
+	}
 	/** Destructive recovery is valid only after an explicit, short-lived inspect preview. */
 	const queueRecoveryPreviews = new Map<string, { targetSession: string; itemIds: string[]; expiresAt: number }>();
 	/** #1680: peers spawned by THIS session awaiting their first join notification (keyed by `project::name`). */
@@ -1404,7 +1260,6 @@ export function createComsPeerRuntime(
 		instanceId?: string;
 	}
 	const pendingSpawnedPeers = new Map<string, PendingSpawnEntry[]>();
-	const crossProjectWatchers = new Map<string, { watcher: fs.FSWatcher; expiryTimer: NodeJS.Timeout | null }>();
 	const pendingSpawnTtlMs =
 		typeof options.pendingSpawnTtlMs === "number" && Number.isFinite(options.pendingSpawnTtlMs) && options.pendingSpawnTtlMs >= 0
 			? options.pendingSpawnTtlMs
@@ -1425,31 +1280,11 @@ export function createComsPeerRuntime(
 		return false;
 	}
 
-	function closeCrossProjectWatcher(proj: string): void {
-		const handle = crossProjectWatchers.get(proj);
-		if (!handle) return;
-		crossProjectWatchers.delete(proj);
-		if (handle.expiryTimer) {
-			try { clearTimeout(handle.expiryTimer); } catch { /* ignore */ }
-		}
-		try { handle.watcher.close(); } catch { /* ignore */ }
-		log.debug("cross_project_spawn_watcher_closed", { project: proj });
-	}
-
-	function closeAllCrossProjectWatchers(): void {
-		for (const proj of [...crossProjectWatchers.keys()]) {
-			closeCrossProjectWatcher(proj);
-		}
-	}
-
 	function pruneExpiredPendingSpawns(now = Date.now()): void {
 		for (const [key, list] of pendingSpawnedPeers) {
 			const remaining = list.filter((entry) => entry.expiresAt > now);
 			if (remaining.length === 0) pendingSpawnedPeers.delete(key);
 			else if (remaining.length !== list.length) pendingSpawnedPeers.set(key, remaining);
-		}
-		for (const proj of [...crossProjectWatchers.keys()]) {
-			if (!hasPendingSpawnsForProject(proj)) closeCrossProjectWatcher(proj);
 		}
 	}
 
@@ -1507,86 +1342,21 @@ export function createComsPeerRuntime(
 		if (matchIdx === -1) return false;
 		list.splice(matchIdx, 1);
 		if (list.length === 0) pendingSpawnedPeers.delete(key);
-		if (!hasPendingSpawnsForProject(cleanProject)) closeCrossProjectWatcher(cleanProject);
 		return true;
 	}
 
 	function checkExistingCrossProjectSpawns(proj: string): void {
 		if (!identity || shuttingDown || !hasPendingSpawnsForProject(proj)) return;
-		for (const entry of registry.readEntries(proj)) {
-			if (!entry || !entry.coms_session_id || !entry.name) continue;
-			if (entry.coms_session_id === identity.coms_session_id) continue;
-			if (consumePendingSpawnedPeer(proj, entry.name, entry.instance_id)) {
-				emitPeerJoinedNotification(entry, proj, true, true);
-			}
-		}
-	}
-
-	function refreshCrossProjectWatcherExpiry(proj: string): void {
-		const handle = crossProjectWatchers.get(proj);
-		if (!handle) return;
-		if (handle.expiryTimer) {
-			try { clearTimeout(handle.expiryTimer); } catch { /* ignore */ }
-			handle.expiryTimer = null;
-		}
-		const prefix = `${proj}::`;
-		let maxExpiresAt = 0;
-		for (const [key, list] of pendingSpawnedPeers) {
-			if (!key.startsWith(prefix)) continue;
-			for (const entry of list) {
-				if (entry.expiresAt > maxExpiresAt) maxExpiresAt = entry.expiresAt;
-			}
-		}
-		if (maxExpiresAt <= 0) {
-			closeCrossProjectWatcher(proj);
-			return;
-		}
-		const delay = Math.max(1, maxExpiresAt - Date.now());
-		handle.expiryTimer = setTimeout(() => {
-			pruneExpiredPendingSpawns();
-		}, delay);
-		try { (handle.expiryTimer as any).unref?.(); } catch {}
-	}
-
-	function ensureCrossProjectWatcher(proj: string): void {
-		if (!identity || shuttingDown || proj === identity.project || !hasPendingSpawnsForProject(proj)) return;
-		if (crossProjectWatchers.has(proj)) {
-			refreshCrossProjectWatcherExpiry(proj);
-			return;
-		}
-		try {
-			registry.ensureProjectDirs(proj);
-			const dir = registry.projectAgentsDir(proj);
-			const watcher = fs.watch(dir, (eventType, filename) => {
-				if (!filename || !filename.endsWith(".json") || filename.endsWith(".tmp")) return;
-				if (!identity || shuttingDown) return;
-				const filePath = path.join(dir, filename);
-				if (eventType === "rename" && !fs.existsSync(filePath)) return;
-				try {
-					const res = readBoundedRegularJsonFile(filePath);
-					if (!res.ok || !res.data || typeof res.data !== "object" || Array.isArray(res.data)) return;
-					const entry = res.data as RegistryEntry;
-					if (typeof entry.coms_session_id !== "string" || !entry.coms_session_id) return;
-					if (typeof entry.name !== "string" || !entry.name) return;
-					if (eventType === "rename" && (typeof entry.endpoint !== "string" || !entry.endpoint)) return;
-					if (entry.coms_session_id === identity.coms_session_id) return;
-					if (consumePendingSpawnedPeer(proj, entry.name, entry.instance_id)) {
-						emitPeerJoinedNotification(entry, proj, true, true);
-					}
-				} catch (err) {
-					log.debug("cross_project_watch_entry_error", { project: proj, file: filename, error: err instanceof Error ? err.message : String(err) });
+		void listWsHubPeers(proj).then((entries) => {
+			if (!identity || shuttingDown) return;
+			for (const entry of entries) {
+				if (!entry || !entry.coms_session_id || !entry.name) continue;
+				if (entry.coms_session_id === identity.coms_session_id) continue;
+				if (consumePendingSpawnedPeer(proj, entry.name, entry.instance_id)) {
+					emitPeerJoinedNotification(entry, proj, true, true);
 				}
-			});
-			watcher.on("error", (err) => {
-				log.warn("cross_project_spawn_watcher_error", { project: proj, error: err instanceof Error ? err.message : String(err) });
-				closeCrossProjectWatcher(proj);
-			});
-			crossProjectWatchers.set(proj, { watcher, expiryTimer: null });
-			refreshCrossProjectWatcherExpiry(proj);
-			log.debug("cross_project_spawn_watcher_started", { project: proj, dir });
-		} catch (err) {
-			log.warn("cross_project_spawn_watcher_failed", { project: proj, error: err instanceof Error ? err.message : String(err) });
-		}
+			}
+		}).catch(() => { /* best-effort */ });
 	}
 
 	function syncPendingCrossProjectSpawns(ownProj: string): void {
@@ -1600,7 +1370,6 @@ export function createComsPeerRuntime(
 			if (proj !== ownProj) otherProjects.add(proj);
 		}
 		for (const proj of otherProjects) {
-			ensureCrossProjectWatcher(proj);
 			checkExistingCrossProjectSpawns(proj);
 		}
 	}
@@ -1629,7 +1398,6 @@ export function createComsPeerRuntime(
 			hasInstanceId: Boolean(cleanInstanceId),
 		});
 		if (identity && !shuttingDown && cleanProject !== identity.project) {
-			ensureCrossProjectWatcher(cleanProject);
 			checkExistingCrossProjectSpawns(cleanProject);
 		}
 		return token;
@@ -1649,7 +1417,6 @@ export function createComsPeerRuntime(
 			if (remaining.length === 0) pendingSpawnedPeers.delete(key);
 			else pendingSpawnedPeers.set(key, remaining);
 		}
-		if (!hasPendingSpawnsForProject(cleanProject)) closeCrossProjectWatcher(cleanProject);
 		log.debug("pending_spawn_cleared", { project: cleanProject, peer: peerName.trim() });
 	}
 
@@ -1671,13 +1438,13 @@ export function createComsPeerRuntime(
 		queueRecoveryPreviews.set(previewId, { targetSession, itemIds, expiresAt: Date.now() + RECOVERY_PREVIEW_TTL_MS });
 		log.debug("recovery_preview_retained", { session: targetSession, count: itemIds.length, active: queueRecoveryPreviews.size });
 	}
-	let server: net.Server | null = null;
-	const connections = new Set<net.Socket>();
-	let fsWatcher: fs.FSWatcher | null = null;
-	let pingWorker: Worker | null = null;
-	let pingWorkerReady = false;
+	let wsHubClient: WsHubClient | null = null;
+	let wsHubClientOwned = false;
+	let wsHubActive = false;
+	let wsHubRpcUnsubs: Array<() => void> = [];
+	let wsHubWelcomeOff: (() => void) | null = null;
+	let wsHubPeerEventOff: (() => void) | null = null;
 	let keepaliveTimer: NodeJS.Timeout | null = null;
-	let staleCheckTimer: NodeJS.Timeout | null = null;
 	const pendingReplyCleanupTimers = new Set<NodeJS.Timeout>();
 	let currentCtx: ExtensionContext | null = null;
 	let currentInbound: InboundContext | null = null;
@@ -1943,44 +1710,179 @@ export function createComsPeerRuntime(
 			const instanceId = (process.env.PI_COMS_INSTANCE_ID || "").trim() || undefined;
 			const effectivePid = hostPid ?? (containerName ? 0 : process.pid);
 			const liveProvider = (typeof ctx?.model?.provider === "string" && ctx.model.provider.trim() ? ctx.model.provider.trim() : undefined) ?? identity.provider;
-			const live: RegistryEntry = {
-				coms_session_id: identity.coms_session_id,
-				name: identity.name,
-				purpose: identity.purpose,
-				...(liveProvider ? { provider: liveProvider } : {}),
-				model: ctx?.model?.id ?? identity.model,
-				color: identity.color,
-				pid: effectivePid,
-				endpoint: identity.endpoint,
-				cwd: identity.cwd,
-				started_at: nowIso(),
-				explicit: identity.explicit,
-				version: 1,
-				context_used_pct: Math.round(ctx?.getContextUsage?.()?.percent ?? 0),
-				queue_depth: getPendingInboundCount(),
-				busy,
-				heartbeat_at: nowIso(),
-				pi_session_id: piSessionId,
-				task_store_path: taskStorePath,
-				// Rebuilt fields win: this writer rewrites the whole entry on every heartbeat, so a
-				// field missing here vanishes from the registry a few seconds after activation.
-				origin: identity.origin ?? null,
-				// #1083: counted from THIS peer's own state. A missing source is reported as no
-				// field at all, so a viewer shows `unknown` instead of a fabricated 0.
-				workload: workload?.counts ?? null,
-				...(containerName ? { container: containerName } : {}),
-				...(hostPid ? { host_pid: hostPid } : {}),
-				...(instanceId ? { instance_id: instanceId } : {}),
-			};
-			registry.writeEntryAtomic(live, identity.project);
-			const liveFit = fitRegistryEntry(live);
-			if (liveFit.truncated) {
-				identity.purpose = liveFit.entry.purpose;
+			const ctxPct = Math.round(ctx?.getContextUsage?.()?.percent ?? 0);
+			const queueDepth = getPendingInboundCount();
+			if (wsHubActive && wsHubClient?.isConnected()) {
+				void wsHubClient.rpc("coms", "heartbeat", {
+					purpose: identity.purpose,
+					...(liveProvider ? { provider: liveProvider } : {}),
+					model: ctx?.model?.id ?? identity.model,
+					context_used_pct: ctxPct,
+					queue_depth: queueDepth,
+					busy,
+					tasks_summary: workload?.tasksSummary ?? null,
+					workload: workload?.counts ?? null,
+				}).catch(() => { /* best-effort */ });
+				wsHubClient.updateSession({
+					status: busy ? "working" : "idle",
+					model: ctx?.model?.id ?? identity.model,
+					purpose: identity.purpose,
+				});
+				lastReportedBusy = busy;
+				return;
 			}
-			lastReportedBusy = busy;
-			void updatePingWorkerCard({ workloadCounts: workload?.counts ?? null, tasksSummary: workload?.tasksSummary, busy });
 		} catch (err) {
 			log.warn("live_registry_write_failed", err instanceof Error ? err.message : String(err));
+		}
+	}
+
+	/**
+	 * Unified outbound envelope transport: routes exclusively over `pi-ws-server` RPC.
+	 */
+	async function sendEnvelope(
+		endpoint: string,
+		envelope: Envelope | Pong | { type: string; msg_id?: string; [k: string]: any },
+	): Promise<any> {
+		if (!isWsHubEndpoint(endpoint)) {
+			throw new Error(`coms: invalid non-ws-hub endpoint (${endpoint})`);
+		}
+		const targetSessionId = extractWsHubSessionId(endpoint);
+		if (!targetSessionId) throw new Error(`Invalid ws-hub endpoint: ${endpoint}`);
+		if (!wsHubClient || !wsHubClient.isConnected()) {
+			throw new Error("coms: pi-ws-server client is not connected");
+		}
+		const envType = (envelope as any)?.type;
+		const baseParams = { ...(envelope as Record<string, unknown>), targetSessionId };
+		switch (envType) {
+			case "prompt":
+				return await wsHubClient.rpc(
+					"coms",
+					"send",
+					{ ...baseParams, queueIfOffline: true },
+					{ targetSessionId, msgId: typeof (envelope as any).msg_id === "string" ? (envelope as any).msg_id : undefined },
+				);
+			case "response":
+				return await wsHubClient.rpc("coms", "reply", baseParams, { targetSessionId });
+			case "progress":
+				return await wsHubClient.rpc("coms", "progress", baseParams, { targetSessionId });
+			case "queue_manage":
+				return await wsHubClient.rpc("coms", "queue", baseParams, { targetSessionId });
+			case "describe":
+				return await wsHubClient.rpc("coms", "describe", baseParams, { targetSessionId });
+			case "ping":
+				return await wsHubClient.rpc("coms", "ping", baseParams, { targetSessionId });
+			case "shutdown":
+				return await wsHubClient.rpc("coms", "shutdown", baseParams, { targetSessionId });
+			case "task_update":
+				return await wsHubClient.rpc("coms", "task_update", baseParams, { targetSessionId });
+			case "task_manage":
+				return await wsHubClient.rpc("coms", "task_manage", baseParams, { targetSessionId });
+			case "presence":
+				return { type: "ack", msg_id: (envelope as any).msg_id ?? "" };
+			default:
+				throw new Error(`Unsupported ws-hub COMS envelope type: ${String(envType)}`);
+		}
+	}
+
+	/** Lightweight virtual socket sink that bridges `pi-ws-server` RPC callbacks into envelope handlers. */
+	function createRpcSocketAdapter(): { socket: RpcSocketLike; result: Promise<any> } {
+		let buf = "";
+		let settled = false;
+		let resolveFn!: (val: any) => void;
+		const result = new Promise<any>((resolve) => { resolveFn = resolve; });
+		const finish = () => {
+			if (settled) return;
+			settled = true;
+			const firstLine = buf.trim().split("\n")[0] || "";
+			if (!firstLine) {
+				resolveFn({ ok: true });
+				return;
+			}
+			try {
+				resolveFn(JSON.parse(firstLine));
+			} catch {
+				resolveFn({ ok: true });
+			}
+		};
+		const fake: RpcSocketLike = {
+			write(data: string | Buffer) {
+				buf += typeof data === "string" ? data : data.toString("utf8");
+				return true;
+			},
+			end(data?: string | Buffer | (() => void), cb?: () => void) {
+				if (typeof data === "function") {
+					finish();
+					data();
+					return fake;
+				}
+				if (data !== undefined) {
+					buf += typeof data === "string" ? data : data.toString("utf8");
+				}
+				finish();
+				if (typeof cb === "function") cb();
+				return fake;
+			},
+			destroy() {
+				finish();
+				return fake;
+			},
+			unref() {
+				return fake;
+			},
+		};
+		return { socket: fake, result };
+	}
+
+	function mapHubPeerToRegistryEntry(p: any): (RegistryEntry & { project: string }) | null {
+		if (!p || typeof p !== "object" || typeof p.coms_session_id !== "string" || typeof p.name !== "string") {
+			return null;
+		}
+		return {
+			coms_session_id: p.coms_session_id,
+			name: p.name,
+			project: typeof p.project === "string" && p.project ? p.project : "default",
+			purpose: typeof p.purpose === "string" ? p.purpose : "",
+			...(typeof p.provider === "string" ? { provider: p.provider } : {}),
+			model: typeof p.model === "string" ? p.model : "unknown",
+			color: typeof p.color === "string" ? p.color : "#88c0d0",
+			pid: Number.isInteger(p.pid) ? p.pid : 0,
+			endpoint: typeof p.endpoint === "string" && p.endpoint ? p.endpoint : `${WS_HUB_ENDPOINT_PREFIX}${p.coms_session_id}`,
+			cwd: typeof p.cwd === "string" ? p.cwd : "",
+			started_at: typeof p.started_at === "string" ? p.started_at : nowIso(),
+			heartbeat_at: typeof p.heartbeat_at === "string" ? p.heartbeat_at : nowIso(),
+			explicit: p.explicit === true,
+			version: 1,
+			...(typeof p.pi_session_id === "string" ? { pi_session_id: p.pi_session_id } : {}),
+			...(typeof p.task_store_path === "string" || p.task_store_path === null ? { task_store_path: p.task_store_path } : {}),
+			...(typeof p.origin === "string" ? { origin: p.origin } : {}),
+			...(typeof p.container === "string" ? { container: p.container } : {}),
+			...(Number.isInteger(p.host_pid) ? { host_pid: p.host_pid } : {}),
+			...(typeof p.instance_id === "string" ? { instance_id: p.instance_id } : {}),
+			busy: p.busy === true,
+			queue_depth: typeof p.queue_depth === "number" ? p.queue_depth : 0,
+			context_used_pct: typeof p.context_used_pct === "number" ? p.context_used_pct : 0,
+			workload: parseRegistryWorkload(p.workload),
+		};
+	}
+
+	async function listWsHubPeers(project?: string): Promise<Array<RegistryEntry & { project: string }>> {
+		if (!wsHubActive || !wsHubClient?.isConnected()) return [];
+		try {
+			const res = await wsHubClient.rpc<{ peers?: any[] }>(
+				"coms",
+				"peers",
+				project && project !== "*" ? { project } : {},
+			);
+			const list = Array.isArray(res?.peers) ? res.peers : [];
+			const out: Array<RegistryEntry & { project: string }> = [];
+			for (const item of list) {
+				const mapped = mapHubPeerToRegistryEntry(item);
+				if (mapped) out.push(mapped);
+			}
+			return out;
+		} catch (err) {
+			log.debug("ws_hub_list_peers_failed", err instanceof Error ? err.message : String(err));
+			return [];
 		}
 	}
 
@@ -2033,15 +1935,7 @@ export function createComsPeerRuntime(
 
 	function getPeerUnfinishedOwnTaskCount(sid: string): number | null {
 		if (!identity) return 0;
-		let storePath = peerTaskStorePaths.get(sid);
-		if (!storePath) {
-			const regFile = registry.registryFilePath(identity.project, sid);
-			const res = readBoundedRegularJsonFile(regFile);
-			if (res.ok && res.data && typeof res.data === "object") {
-				storePath = resolvePeerTaskStorePath(res.data as RegistryEntry);
-				if (storePath) peerTaskStorePaths.set(sid, storePath);
-			}
-		}
+		const storePath = peerTaskStorePaths.get(sid);
 		const count = countUnfinishedComsOriginTasks(storePath, identity.coms_session_id);
 		if (count === null) {
 			return delegatedPeerSessions.has(sid) ? null : 0;
@@ -2224,40 +2118,6 @@ export function createComsPeerRuntime(
 		unregisterHasBusyComsPeers?.();
 		busyPeersBridgeSessionKey = sessionKey;
 		unregisterHasBusyComsPeers = publishHasBusyComsPeers(hasAnyBusySameProjectPeer, sessionKey);
-	}
-
-	const PEER_HEARTBEAT_STALE_MS = 90_000;
-	/** Confirm a missing-socket peer actually exited (unlinked registry, dead PID, or stale heartbeat) before announcing departure (#1682). */
-	function isPeerConfirmedExited(sid: string): boolean {
-		if (!identity) return true;
-		const regFile = registry.registryFilePath(identity.project, sid);
-		const res = readBoundedRegularJsonFile(regFile);
-		if (!res.ok) {
-			return res.code === "ENOENT";
-		}
-		if (!res.data || typeof res.data !== "object" || Array.isArray(res.data)) {
-			return false;
-		}
-		const entry = res.data as RegistryEntry;
-		const heartbeatMs = typeof entry.heartbeat_at === "string" ? Date.parse(entry.heartbeat_at) : Number.NaN;
-		if (Number.isFinite(heartbeatMs) && Date.now() - heartbeatMs > PEER_HEARTBEAT_STALE_MS) {
-			return true;
-		}
-		const checkPid =
-			typeof entry.host_pid === "number" && entry.host_pid > 0
-				? entry.host_pid
-				: !entry.container && typeof entry.pid === "number" && entry.pid > 0
-					? entry.pid
-					: null;
-		if (checkPid !== null) {
-			try {
-				process.kill(checkPid, 0);
-				return false;
-			} catch (err) {
-				return (err as NodeJS.ErrnoException)?.code === "ESRCH";
-			}
-		}
-		return !Number.isFinite(heartbeatMs);
 	}
 
 	function announcePeerLeft(sid: string, fallbackName?: string, opts?: { expectedLeave?: boolean }): boolean {
@@ -2596,16 +2456,16 @@ export function createComsPeerRuntime(
 	}
 
 	// Phase A stub handlers — each just acks valid envelopes. Phase B replaces these.
-	function ackOk(socket: net.Socket, msg_id: string): void {
+	function ackOk(socket: RpcSocketLike, msg_id: string, extra?: Record<string, unknown>): void {
 		try {
-			socket.write(JSON.stringify({ type: "ack", msg_id }) + "\n");
+			socket.write(JSON.stringify({ type: "ack", msg_id, ...(extra ?? {}) }) + "\n");
 		} catch {
 			// ignore
 		}
 		try { socket.end(); } catch { /* ignore */ }
 	}
 
-	function nack(socket: net.Socket, msg_id: string, error: string): void {
+	function nack(socket: RpcSocketLike, msg_id: string, error: string): void {
 		try {
 			socket.write(JSON.stringify({ type: "nack", msg_id, error }) + "\n");
 		} catch {
@@ -2636,7 +2496,7 @@ export function createComsPeerRuntime(
 
 	/** #924 §6: progress signal from the peer processing our prompt. Annotates
 	 *  the pending reply — NEVER resolves it — and refreshes the widget. */
-	function handleProgress(socket: net.Socket, env: ProgressEnvelope): void {
+	function handleProgress(socket: RpcSocketLike, env: ProgressEnvelope): void {
 		ackOk(socket, env.msg_id);
 		const pending = pendingReplies.get(env.msg_id);
 		if (pending) {
@@ -2648,11 +2508,25 @@ export function createComsPeerRuntime(
 		}
 	}
 
-	function handlePrompt(socket: net.Socket, env: PromptEnvelope): void {
+	function handlePrompt(socket: RpcSocketLike, env: PromptEnvelope): void {
 		// 1. Hop limit check
 		if (typeof env.hops !== "number" || env.hops >= maxHops) {
 			nack(socket, env.msg_id, "hops exceeded");
 			return;
+		}
+
+		// 1a. Bounded recipient-side seen-msg_id deduplication (#1891): a reconnect flush after a
+		// delivery ack timeout must never inject or execute the same msg_id twice.
+		if (env.msg_id) {
+			const seen = seenInboundMsgIds.get(env.msg_id);
+			if (seen || inboundQueue.has(env.msg_id)) {
+				log.debug("inbound_prompt_deduplicated", env.msg_id, "from", env.sender_name);
+				ackOk(socket, env.msg_id, {
+					...(seen?.steered ? { steered: true } : {}),
+					deduplicated: true,
+				});
+				return;
+			}
 		}
 
 		// 1b. STEER (#924 §1): inject into the receiver's IN-FLIGHT turn — never
@@ -2706,9 +2580,10 @@ export function createComsPeerRuntime(
 					log.warn("steer_inject_failed", env.msg_id, err instanceof Error ? err.message : String(err));
 				}
 				if (injected) {
+					rememberSeenInboundMsgId(env.msg_id, true);
 					markPeerReplied(env.sender_session, "prompt");
 					currentInbound.pendingSteers = (currentInbound.pendingSteers ?? 0) + 1;
-					ackOk(socket, env.msg_id);
+					ackOk(socket, env.msg_id, { steered: true });
 					log.info("steer_injected", env.msg_id, "into", currentInbound.msg_id, "from", env.sender_name, "count", currentInbound.steerCount);
 					appendComsHistory({
 						direction: "steer",
@@ -2795,6 +2670,7 @@ export function createComsPeerRuntime(
 
 		// 3. If already processing another inbound, just queue — turn_end/agent_end will drain FIFO.
 		if (processingInbound) {
+			rememberSeenInboundMsgId(env.msg_id, false);
 			markPeerReplied(env.sender_session, "prompt");
 			writeLiveRegistry();
 			emitComsQueue();
@@ -2825,6 +2701,7 @@ export function createComsPeerRuntime(
 			nack(socket, env.msg_id, "internal error");
 			return;
 		}
+		rememberSeenInboundMsgId(env.msg_id, false);
 		markPeerReplied(env.sender_session, "prompt");
 		emitComsQueue();
 
@@ -2834,7 +2711,7 @@ export function createComsPeerRuntime(
 		log.debug("inbound_prompt", env.msg_id, "from", env.sender_name, "hops", env.hops);
 	}
 
-	function handleResponse(socket: net.Socket, env: ResponseEnvelope): void {
+	function handleResponse(socket: RpcSocketLike, env: ResponseEnvelope): void {
 		const pending = pendingReplies.get(env.msg_id);
 		if (pending?.internal) {
 			if (pending.timer) {
@@ -2965,38 +2842,10 @@ export function createComsPeerRuntime(
 		};
 	}
 
-	/** Push current agent card to ping worker so it can respond independently */
-	async function updatePingWorkerCard(snapshot?: { workloadCounts?: PeerWorkloadCounts | null; tasksSummary?: TasksSummary | null; busy?: boolean; card?: AgentCard }): Promise<void> {
-		log.debug("update_ping_worker_card", { ready: pingWorkerReady });
-		if (!pingWorker || !pingWorkerReady) return;
-		try {
-			const card = snapshot?.card ?? await buildAgentCard(snapshot);
-			const pong: Pong = { type: "pong", msg_id: "", agent_card: card };
-			pingWorker.postMessage({ type: "update_card", pong });
-		} catch { /* ignore */ }
-	}
-
-	function startPingWorker(pingEndpoint: string): void {
-		try {
-			pingWorker = createPingWorker(pingEndpoint);
-			pingWorker.on("message", (msg: any) => {
-				if (msg.type === "ready") {
-					pingWorkerReady = true;
-					void updatePingWorkerCard();
-				}
-				if (msg.type === "error") log.warn("ping_worker_error", msg.message);
-			});
-			pingWorker.on("error", () => { pingWorkerReady = false; });
-			pingWorker.on("exit", () => { pingWorkerReady = false; pingWorker = null; });
-		} catch (err) {
-			log.warn("ping_worker_start_failed", err instanceof Error ? err.message : String(err));
-		}
-	}
-
 	/** #1083: the drilldown answer, built from this peer's own state — never from files. The
 	 *  payload is projected (no job output, no worker dirs); a peer whose sources are missing
 	 *  answers `detail: null`, which the requester renders as `unknown` — not as `none active`. */
-	function handleDescribe(socket: net.Socket, env: DescribeEnvelope): void {
+	function handleDescribe(socket: RpcSocketLike, env: DescribeEnvelope): void {
 		const workload = ownWorkload();
 		const detail = workload ? toDescribeDetail(workload.active) : null;
 		log.debug("describe_in", { msgId: env.msg_id, answered: workload !== null, agents: detail?.agents.length, tasks: detail?.tasks.length, crons: detail?.crons.length });
@@ -3008,7 +2857,7 @@ export function createComsPeerRuntime(
 		try { socket.end(); } catch { /* ignore */ }
 	}
 
-	async function handlePing(socket: net.Socket, env: PingEnvelope): Promise<void> {
+	async function handlePing(socket: RpcSocketLike, env: PingEnvelope): Promise<void> {
 		log.debug("handle_ping", { msgId: env.msg_id });
 		const card = await buildAgentCard();
 		const pong: Pong = { type: "pong", msg_id: env.msg_id, agent_card: card };
@@ -3018,116 +2867,10 @@ export function createComsPeerRuntime(
 			// ignore
 		}
 		try { socket.end(); } catch { /* ignore */ }
-		// Also update worker with latest card
-		await updatePingWorkerCard({ card });
-	}
-
-	function isValidEnvelope(obj: any): obj is Envelope {
-		return (
-			obj &&
-			typeof obj === "object" &&
-			typeof obj.type === "string" &&
-			typeof obj.msg_id === "string" &&
-			typeof obj.sender_session === "string" &&
-			typeof obj.sender_endpoint === "string"
-		);
-	}
-
-	function connHandler(socket: net.Socket): void {
-		connections.add(socket);
-		socket.once("close", () => connections.delete(socket));
-		let buf = "";
-		let handled = false;
-		const onData = (chunk: Buffer) => {
-			if (handled) return;
-			buf += chunk.toString("utf-8");
-			if (buf.length > LINE_CAP_BYTES) {
-				handled = true;
-				socket.removeListener("data", onData);
-				nack(socket, "", "malformed envelope");
-				return;
-			}
-			const nl = buf.indexOf("\n");
-			if (nl < 0) return;
-			handled = true;
-			socket.removeListener("data", onData);
-			const line = buf.slice(0, nl);
-			let parsed: any;
-			try {
-				parsed = JSON.parse(line);
-			} catch {
-				nack(socket, "", "malformed envelope");
-				return;
-			}
-			if (!isValidEnvelope(parsed)) {
-				const mid = parsed && typeof parsed.msg_id === "string" ? parsed.msg_id : "";
-				nack(socket, mid, "malformed envelope");
-				return;
-			}
-			log.debug("envelope_received", parsed.type, parsed.msg_id?.slice(-8) ?? "?");
-			try {
-				if (parsed.type === "prompt") {
-					handlePrompt(socket, parsed as PromptEnvelope);
-				} else if (parsed.type === "response") {
-					handleResponse(socket, parsed as ResponseEnvelope);
-				} else if (parsed.type === "ping") {
-					void handlePing(socket, parsed as PingEnvelope).catch(() => nack(socket, parsed.msg_id, "internal error"));
-				} else if (parsed.type === "describe") {
-					handleDescribe(socket, parsed as DescribeEnvelope);
-				} else if (parsed.type === "shutdown") {
-					handleShutdown(socket, parsed as ShutdownEnvelope);
-				} else if (parsed.type === "task_update") {
-					handleTaskUpdate(socket, parsed as TaskUpdateEnvelope);
-				} else if (parsed.type === "queue_manage") {
-					handleQueueManage(socket, parsed as QueueManageEnvelope);
-				} else if (parsed.type === "task_manage") {
-					handleTaskManage(socket, parsed as TaskManageEnvelope);
-				} else if (parsed.type === "presence") {
-					handlePresence(socket, parsed as PresenceEnvelope);
-				} else if (parsed.type === "progress") {
-					handleProgress(socket, parsed as ProgressEnvelope);
-				} else {
-					nack(socket, parsed.msg_id, "unknown type");
-				}
-			} catch {
-				nack(socket, parsed.msg_id, "internal error");
-			}
-		};
-		socket.on("data", onData);
-		socket.once("error", () => {
-			// connection failures during handshake — drop quietly
-			try { socket.destroy(); } catch { /* ignore */ }
-		});
-	}
-
-	// ━━ presence handler ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-	function handlePresence(socket: net.Socket, env: PresenceEnvelope): void {
-		ackOk(socket, env.msg_id);
-		if (env.status === "leaving" && env.sender_name) {
-			// Match the session that is actually leaving, not every session sharing that name.
-			// On /reload the outgoing session broadcasts this ~200ms AFTER the incoming one has
-			// already registered, so matching by name alone evicted the live session: the peer
-			// showed as disconnected until something forced it to re-register.
-			for (const [sid, card] of peerCards.entries()) {
-				const sameSession = shouldEvictOnLeaving(sid, card.name, env.sender_name, env.sender_session);
-				if (sameSession) {
-					peerCards.delete(sid);
-					// Also clean up knownPeerSessions and fire notification
-					if (knownPeerSessions.has(sid)) {
-						log.info("presence_leaving_received", "from", env.sender_name, "sid", sid, "reason", env.reason ?? "unknown");
-						announcePeerLeft(sid, card.name, { expectedLeave: env.reason === "reload" });
-					}
-					break;
-				}
-			}
-			maybeRefreshWidget();
-		}
-
-		log.debug("presence", env.status, "from", env.sender_name);
 	}
 
 	// ━━ task_update handler ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-	function handleTaskUpdate(socket: net.Socket, env: TaskUpdateEnvelope): void {
+	function handleTaskUpdate(socket: RpcSocketLike, env: TaskUpdateEnvelope): void {
 		ackOk(socket, env.msg_id);
 		log.debug("task_update_in", env.task_id, env.status, "from", env.sender_name);
 		if (env.sender_session && peerIdleWakeStates.get(env.sender_session)?.timer) {
@@ -3137,7 +2880,7 @@ export function createComsPeerRuntime(
 
 	// ━━ queue_manage handler ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 	// Only the message OWNER (sender_session match) can manage their messages.
-	function handleQueueManage(socket: net.Socket, env: QueueManageEnvelope): void {
+	function handleQueueManage(socket: RpcSocketLike, env: QueueManageEnvelope): void {
 		pruneQueueRecoveryPreviews();
 		const action = env.action;
 		let affected = 0;
@@ -3241,7 +2984,7 @@ export function createComsPeerRuntime(
 	}
 
 	// ━━ task_manage handler — remote task operations from peers ━━━━━━━━━━━
-	async function handleTaskManage(socket: net.Socket, env: TaskManageEnvelope): Promise<void> {
+	async function handleTaskManage(socket: RpcSocketLike, env: TaskManageEnvelope): Promise<void> {
 		ackOk(socket, env.msg_id);
 		let result: any = null;
 		let error: string | null = null;
@@ -3437,7 +3180,19 @@ export function createComsPeerRuntime(
 				sessionMismatch,
 				foreignOrphan,
 			});
-			await notifyClosedReloadItems(payload.session_id, payload.endpoint, payload.items);
+			await notifyClosedReloadItems(payload.session_id, payload.endpoint, payload.items, (ib) =>
+				sendEnvelope(ib.sender_endpoint, {
+					type: "response",
+					msg_id: ib.msg_id,
+					sender_session: payload.session_id,
+					sender_endpoint: payload.endpoint,
+					hops: 0,
+					timestamp: nowIso(),
+					response: null,
+					error: "session_closed",
+					queued_msg_ids: [],
+				}),
+			);
 			return [];
 		}
 		const restored: InboundContext[] = [];
@@ -3507,7 +3262,14 @@ export function createComsPeerRuntime(
 		const fm = readFrontmatterFromArgv(process.argv);
 		const project = flags.project || "default";
 		const explicit = flags.explicit === true;
-		const comsSessionId = (startOptions?.sessionId ?? options.sessionId ?? (globalThis as any).__piConfigSessionId) || ulid();
+		const explicitWsOverride = Boolean(startOptions?.wsHubUrl || options.wsHubUrl);
+		const sharedHubClient = !explicitWsOverride
+			? await waitForPublishedWsHubClient(resolveBridgeSessionKey(ctx), 12_000, ctx)
+			: null;
+		const comsSessionId =
+			sharedHubClient?.getSessionId() ||
+			(startOptions?.sessionId ?? options.sessionId ?? (globalThis as any).__piConfigSessionId) ||
+			ulid();
 
 		const defaultName = `agent-${comsSessionId.slice(-6)}`;
 		const name = flags.name || fm.name || defaultName;
@@ -3533,66 +3295,8 @@ export function createComsPeerRuntime(
 		timeoutMs = getSetting(cwd, "coms_timeout_ms");
 		const TASK_HEARTBEAT_MS: number = getSetting(cwd, "coms_task_heartbeat_ms") ?? 300_000;
 
-		const endpoint = registry.makeEndpoint(comsSessionId);
 		const provider = typeof ctx.model?.provider === "string" && ctx.model.provider.trim() ? ctx.model.provider.trim() : undefined;
 		const model = ctx.model?.id ?? "unknown";
-
-		// 2. Ensure storage dirs exist.
-		try {
-			registry.ensureProjectDirs(project);
-		} catch (err) {
-			ctx.ui?.notify?.(`📡 coms: failed to create dirs — ${err instanceof Error ? err.message : String(err)}`, "error");
-			return null;
-		}
-
-		// 2b. Reject duplicate names — each peer must have a unique name in the project.
-		const existingEntries = registry.readEntries(project);
-		for (const existing of existingEntries) {
-			if (existing.name === name && existing.coms_session_id !== comsSessionId) {
-				// Verify the existing peer is actually alive via .ping endpoint.
-				if (typeof existing.endpoint === "string" && existing.endpoint) {
-					const pingEp = `${existing.endpoint}.ping`;
-					const hasPing = process.platform === "win32" || fs.existsSync(pingEp);
-					const hasMain = process.platform === "win32" || fs.existsSync(existing.endpoint);
-
-					// Use strict probe — only "alive" on actual TCP connect.
-					// Transient errors (EMFILE, EACCES) resolve to false, not blocking startup.
-					let alive = false;
-					if (hasPing) {
-						alive = await probeAlive(pingEp);
-					}
-					if (!alive && hasMain) {
-						alive = await probeAlive(existing.endpoint);
-					}
-
-					if (alive) {
-						throw new Error(
-							`name "${name}" is already taken by a live peer. ` +
-							`Use --cname to pick a different name, or stop the other peer first.`
-						);
-					}
-
-					registry.removeEntry(project, existing.coms_session_id);
-				} else {
-					// No valid endpoint — remove stale entry
-					registry.removeEntry(project, existing.coms_session_id);
-				}
-			}
-		}
-
-		// 3. Bind the endpoint.
-		try {
-			server = await bindEndpoint(endpoint, connHandler, runtimeCwd);
-		} catch (err) {
-			ctx.ui?.notify?.(`📡 coms: bind failed — ${err instanceof Error ? err.message : String(err)}`, "error");
-			return null;
-		}
-
-		// 3b. Start ping worker on separate socket for liveness checks
-		const pingEndpoint = `${endpoint}.ping`;
-		startPingWorker(pingEndpoint);
-
-		// 4. Build + write registry entry atomically.
 		const piSessionId = resolveOwnPiSessionId(ctx);
 		const taskStorePath = resolveOwnTaskStorePath(piSessionId, cwd);
 		/** Which entry point activated coms: `coms_start`, `/coms start`, `pi --coms`, or `coms_auto_start`. */
@@ -3602,79 +3306,373 @@ export function createComsPeerRuntime(
 		const hostPid = Number.isInteger(hostPidParsed) && hostPidParsed > 0 ? hostPidParsed : undefined;
 		const instanceId = (process.env.PI_COMS_INSTANCE_ID || "").trim() || undefined;
 		const effectivePid = hostPid ?? (containerName ? 0 : process.pid);
-		const entry: RegistryEntry = {
-			coms_session_id: comsSessionId,
-			name,
-			purpose,
-			...(provider ? { provider } : {}),
-			model,
-			color,
-			pid: effectivePid,
-			endpoint,
-			cwd,
-			started_at: nowIso(),
-			explicit,
-			version: 1,
-			pi_session_id: piSessionId,
-			task_store_path: taskStorePath,
-			origin: activationOrigin,
-			...(containerName ? { container: containerName } : {}),
-			...(hostPid ? { host_pid: hostPid } : {}),
-			...(instanceId ? { instance_id: instanceId } : {}),
-		};
-		let registryFile: string;
-		let normalizedPurpose = purpose;
-		try {
-			// Fit against the worst-case live snapshot shape (including heartbeat_at, busy,
-			// queue_depth, context_used_pct, and workload) so a peer never starts only to fail
-			// every subsequent writeLiveRegistry() heartbeat (#1748).
-			const liveProbe: RegistryEntry = {
-				...entry,
-				context_used_pct: 100,
-				queue_depth: 999_999,
-				busy: true,
-				heartbeat_at: entry.started_at,
-				workload: { agents: 999_999, tasks: 999_999, crons: 999_999 },
-			};
-			const liveFit = fitRegistryEntry(liveProbe);
-			const startupEntry: RegistryEntry = liveFit.truncated
-				? { ...entry, purpose: liveFit.entry.purpose }
-				: entry;
-			if (liveFit.truncated) {
-				log.warn("coms_registry_entry_purpose_truncated", {
-					project,
-					sessionId: entry.coms_session_id,
-					originalLength: entry.purpose.length,
-					truncatedLength: liveFit.entry.purpose.length,
+
+		// pi-ws-server is the sole COMS transport and presence store (zero UDS/file fallback).
+		const endpoint = `${WS_HUB_ENDPOINT_PREFIX}${comsSessionId}`;
+		const registryFile = "";
+		const normalizedPurpose = purpose;
+		let pendingWsHubEvents: Array<{ event: string; payload: any }> = [];
+		let onWsHubPeerEventReady: ((event: string, payload: any) => void) | null = null;
+
+		let candidateHubClient: WsHubClient | null = null;
+		let ownedHubClient = false;
+		let wsHubUrlLabel = "shared-ws-hub";
+
+		if (sharedHubClient) {
+			candidateHubClient = sharedHubClient;
+			ownedHubClient = false;
+		} else {
+			const wsTarget = resolveWsHubConnection({
+				wsHubUrl: startOptions?.wsHubUrl ?? options.wsHubUrl,
+				wsHubToken: startOptions?.wsHubToken ?? options.wsHubToken,
+			});
+			let wsTargetHealthy = false;
+			if (wsTarget) {
+				wsTargetHealthy = await probeWsHubHealth(wsTarget.httpBaseUrl);
+				if (!wsTargetHealthy && (startOptions?.reload || wsTarget.explicit)) {
+					for (let attempt = 0; attempt < 3 && !wsTargetHealthy; attempt++) {
+						await new Promise<void>((r) => setTimeout(r, 400));
+						wsTargetHealthy = await probeWsHubHealth(wsTarget.httpBaseUrl);
+					}
+				}
+			}
+			if (wsTarget && wsTargetHealthy) {
+				wsHubUrlLabel = wsTarget.wsPeerUrl;
+				ownedHubClient = true;
+				candidateHubClient = createWsHubClient({
+					url: wsTarget.wsPeerUrl,
+					token: wsTarget.token,
+					hello: {
+						sessionId: comsSessionId,
+						project,
+						cwd,
+						cname: name,
+						purpose,
+						machine: os.hostname(),
+						backend: containerName ? "podman" : "native",
+						supervised: process.env.PI_COMS_SUPERVISED_PEER === "1",
+						pid: effectivePid > 0 ? effectivePid : process.pid,
+						model,
+						capabilities: ["session", "coms"],
+					},
+					reconnect: true,
 				});
 			}
-			registryFile = registry.writeEntryAtomic(startupEntry, project);
-			normalizedPurpose = startupEntry.purpose;
-		} catch (err) {
-			ctx.ui?.notify?.(`📡 coms: registry write failed — ${err instanceof Error ? err.message : String(err)}`, "error");
-			// Close main server, destroy accepted sockets, and unlink endpoint synchronously
-			// BEFORE awaiting ping-worker exit so a concurrent retry cannot have its socket unlinked (#1748).
-			const activeServer = server;
-			server = null;
-			if (activeServer) {
-				try {
-					for (const connection of connections) connection.destroy();
-					connections.clear();
-					(activeServer as net.Server & { closeAllConnections?: () => void }).closeAllConnections?.();
-					activeServer.close();
-					activeServer.unref();
-				} catch { /* ignore */ }
+		}
+
+		if (candidateHubClient) {
+			const client = candidateHubClient;
+			const hubEndpoint = `${WS_HUB_ENDPOINT_PREFIX}${comsSessionId}`;
+			const localRpcUnsubs: Array<() => void> = [];
+			let localPeerEventOff: (() => void) | null = null;
+			let localWelcomeOff: (() => void) | null = null;
+
+			// Wire incoming COMS RPC handlers onto existing envelope handlers before connect()
+			// so durably queued messages flushed on welcome/register are handled immediately.
+			localRpcUnsubs.push(client.handleRpc("coms", "deliver", async (params) => {
+				const p = (params ?? {}) as Record<string, unknown>;
+				const env: PromptEnvelope = {
+					type: "prompt",
+					msg_id: String(p.msg_id ?? ulid()),
+					sender_session: String(p.sender_session ?? ""),
+					sender_endpoint: String(p.sender_endpoint ?? `${WS_HUB_ENDPOINT_PREFIX}${String(p.sender_session ?? "")}`),
+					sender_name: String(p.sender_name ?? "peer"),
+					sender_cwd: String(p.sender_cwd ?? ""),
+					hops: typeof p.hops === "number" ? p.hops : 0,
+					timestamp: typeof p.timestamp === "string" ? p.timestamp : nowIso(),
+					prompt: typeof p.prompt === "string" ? p.prompt : "",
+					conversation_id: (p.conversation_id as string | null | undefined) ?? null,
+					response_schema: (p.response_schema as object | null | undefined) ?? null,
+					tasks: Array.isArray(p.tasks) ? (p.tasks as Array<{ subject: string; description: string }>) : null,
+					...(p.priority === true ? { priority: true } : {}),
+					...(p.steer === true ? { steer: true } : {}),
+					origin: inboundOrigin(p),
+				};
+				const sink = createRpcSocketAdapter();
+				handlePrompt(sink.socket, env);
+				const ack = await sink.result;
+				if (ack?.type === "nack") throw new Error(ack.error || "nack");
+				return {
+					ok: true,
+					steered: ack?.steered === true,
+					...(ack?.deduplicated === true ? { deduplicated: true } : {}),
+					queue_depth: getPendingInboundCount(),
+				};
+			}));
+
+			localRpcUnsubs.push(client.handleRpc("coms", "reply", async (params) => {
+				const p = (params ?? {}) as Record<string, unknown>;
+				const env: ResponseEnvelope = {
+					type: "response",
+					msg_id: String(p.msg_id ?? ""),
+					sender_session: String(p.sender_session ?? ""),
+					sender_endpoint: String(p.sender_endpoint ?? `${WS_HUB_ENDPOINT_PREFIX}${String(p.sender_session ?? "")}`),
+					hops: 0,
+					timestamp: typeof p.timestamp === "string" ? p.timestamp : nowIso(),
+					response: p.response ?? null,
+					error: typeof p.error === "string" ? p.error : null,
+					queued_msg_ids: Array.isArray(p.queued_msg_ids) ? (p.queued_msg_ids as string[]) : undefined,
+					your_pending: Array.isArray(p.your_pending) ? (p.your_pending as Array<{ msg_id: string; preview: string }>) : undefined,
+				};
+				const sink = createRpcSocketAdapter();
+				handleResponse(sink.socket, env);
+				const ack = await sink.result;
+				if (ack?.type === "nack") throw new Error(ack.error || "nack");
+				return { ok: true };
+			}));
+
+			localRpcUnsubs.push(client.handleRpc("coms", "progress", async (params) => {
+				const p = (params ?? {}) as Record<string, unknown>;
+				const env: ProgressEnvelope = {
+					type: "progress",
+					msg_id: String(p.msg_id ?? ""),
+					sender_session: String(p.sender_session ?? ""),
+					sender_endpoint: String(p.sender_endpoint ?? ""),
+					hops: 0,
+					timestamp: typeof p.timestamp === "string" ? p.timestamp : nowIso(),
+					note: typeof p.note === "string" ? p.note : "",
+					sender_name: typeof p.sender_name === "string" ? p.sender_name : "peer",
+				};
+				const sink = createRpcSocketAdapter();
+				handleProgress(sink.socket, env);
+				await sink.result;
+				return { ok: true };
+			}));
+
+			localRpcUnsubs.push(client.handleRpc("coms", "queue_manage", async (params) => {
+				const p = (params ?? {}) as Record<string, unknown>;
+				const env: QueueManageEnvelope = {
+					type: "queue_manage",
+					msg_id: String(p.msg_id ?? ulid()),
+					sender_session: String(p.sender_session ?? ""),
+					sender_endpoint: String(p.sender_endpoint ?? ""),
+					hops: 0,
+					timestamp: typeof p.timestamp === "string" ? p.timestamp : nowIso(),
+					action: (p.action as QueueManageEnvelope["action"]) ?? "inspect",
+					target_msg_id: typeof p.target_msg_id === "string" ? p.target_msg_id : undefined,
+					new_content: typeof p.new_content === "string" ? p.new_content : undefined,
+					preview_id: typeof p.preview_id === "string" ? p.preview_id : undefined,
+					sender_name: typeof p.sender_name === "string" ? p.sender_name : "peer",
+				};
+				const sink = createRpcSocketAdapter();
+				handleQueueManage(sink.socket, env);
+				return await sink.result;
+			}));
+
+			localRpcUnsubs.push(client.handleRpc("coms", "ping", async (params) => {
+				const p = (params ?? {}) as Record<string, unknown>;
+				const env: PingEnvelope = {
+					type: "ping",
+					msg_id: String(p.msg_id ?? ulid()),
+					sender_session: String(p.sender_session ?? ""),
+					sender_endpoint: String(p.sender_endpoint ?? ""),
+					hops: 0,
+					timestamp: nowIso(),
+				};
+				const sink = createRpcSocketAdapter();
+				await handlePing(sink.socket, env);
+				return await sink.result;
+			}));
+
+			localRpcUnsubs.push(client.handleRpc("coms", "describe", async (params) => {
+				const p = (params ?? {}) as Record<string, unknown>;
+				const env: DescribeEnvelope = {
+					type: "describe",
+					msg_id: String(p.msg_id ?? ulid()),
+					sender_session: String(p.sender_session ?? ""),
+					sender_endpoint: String(p.sender_endpoint ?? ""),
+					hops: 0,
+					timestamp: nowIso(),
+				};
+				const sink = createRpcSocketAdapter();
+				handleDescribe(sink.socket, env);
+				return await sink.result;
+			}));
+
+			localRpcUnsubs.push(client.handleRpc("coms", "shutdown", async (params) => {
+				const p = (params ?? {}) as Record<string, unknown>;
+				const env: ShutdownEnvelope = {
+					type: "shutdown",
+					msg_id: String(p.msg_id ?? ulid()),
+					sender_session: String(p.sender_session ?? "supervisor"),
+					sender_endpoint: "",
+					hops: 0,
+					timestamp: typeof p.timestamp === "string" ? p.timestamp : nowIso(),
+					reason: typeof p.reason === "string" ? p.reason : undefined,
+					shutdown_token: typeof p.shutdown_token === "string" ? p.shutdown_token : undefined,
+				};
+				const sink = createRpcSocketAdapter();
+				handleShutdown(sink.socket, env);
+				const ack = await sink.result;
+				if (ack?.type === "nack") throw new Error(ack.error || "nack");
+				return ack;
+			}));
+
+			localRpcUnsubs.push(client.handleRpc("coms", "task_update", async (params) => {
+				const p = (params ?? {}) as Record<string, unknown>;
+				const env: TaskUpdateEnvelope = {
+					type: "task_update",
+					msg_id: String(p.msg_id ?? ulid()),
+					sender_session: String(p.sender_session ?? ""),
+					sender_endpoint: String(p.sender_endpoint ?? ""),
+					hops: 0,
+					timestamp: typeof p.timestamp === "string" ? p.timestamp : nowIso(),
+					task_id: String(p.task_id ?? ""),
+					subject: String(p.subject ?? ""),
+					status: String(p.status ?? ""),
+					sender_name: String(p.sender_name ?? "peer"),
+				};
+				const sink = createRpcSocketAdapter();
+				handleTaskUpdate(sink.socket, env);
+				return await sink.result;
+			}));
+
+			localRpcUnsubs.push(client.handleRpc("coms", "task_manage", async (params) => {
+				const p = (params ?? {}) as Record<string, unknown>;
+				const env: TaskManageEnvelope = {
+					type: "task_manage",
+					msg_id: String(p.msg_id ?? ulid()),
+					sender_session: String(p.sender_session ?? ""),
+					sender_endpoint: String(p.sender_endpoint ?? `${WS_HUB_ENDPOINT_PREFIX}${String(p.sender_session ?? "")}`),
+					hops: 0,
+					timestamp: typeof p.timestamp === "string" ? p.timestamp : nowIso(),
+					action: (p.action as TaskManageEnvelope["action"]) ?? "list",
+					sender_name: String(p.sender_name ?? "peer"),
+					subject: typeof p.subject === "string" ? p.subject : undefined,
+					description: typeof p.description === "string" ? p.description : undefined,
+					metadata: (p.metadata as Record<string, any> | undefined) ?? undefined,
+					task_id: typeof p.task_id === "string" ? p.task_id : undefined,
+					fields: p.fields,
+				};
+				const sink = createRpcSocketAdapter();
+				await handleTaskManage(sink.socket, env);
+				return await sink.result;
+			}));
+
+			localPeerEventOff = client.onEvent((ev) => {
+				if (ev.domain !== "coms") return;
+				if (onWsHubPeerEventReady) {
+					onWsHubPeerEventReady(ev.event, ev.payload);
+				} else {
+					pendingWsHubEvents.push({ event: ev.event, payload: ev.payload });
+				}
+			});
+
+			const registerPayload = () => {
+				const workload = ownWorkload();
+				return {
+					coms_session_id: comsSessionId,
+					name,
+					project,
+					purpose: identity?.purpose ?? normalizedPurpose,
+					...(provider ? { provider } : {}),
+					model: currentCtx?.model?.id ?? model,
+					color,
+					pid: effectivePid,
+					endpoint: hubEndpoint,
+					cwd,
+					started_at: nowIso(),
+					explicit,
+					pi_session_id: piSessionId,
+					task_store_path: taskStorePath,
+					origin: activationOrigin,
+					...(containerName ? { container: containerName } : {}),
+					...(hostPid ? { host_pid: hostPid } : {}),
+					...(instanceId ? { instance_id: instanceId } : {}),
+					supervised: process.env.PI_COMS_SUPERVISED_PEER === "1",
+					...(process.env.PI_COMS_SHUTDOWN_TOKEN ? { shutdown_token: process.env.PI_COMS_SHUTDOWN_TOKEN } : {}),
+					...(workload ? { workload: workload.counts, tasks_summary: workload.tasksSummary } : {}),
+				};
+			};
+
+			let initialWelcomeDone = !ownedHubClient && client.isConnected();
+			const firstWelcome = initialWelcomeDone
+				? Promise.resolve()
+				: new Promise<void>((resolve, reject) => {
+					const timer = setTimeout(() => reject(new Error("pi-ws-server welcome timeout")), 4_000);
+					localWelcomeOff = client.onWelcome(() => {
+						if (!initialWelcomeDone) {
+							initialWelcomeDone = true;
+							clearTimeout(timer);
+							resolve();
+							return;
+						}
+						if (!shuttingDown && wsHubClient === client) {
+							client.addCapabilities(["coms"]);
+							void client.rpc("coms", "register", registerPayload()).catch((err) => {
+								log.warn("ws_hub_reregister_failed", err instanceof Error ? err.message : String(err));
+							});
+						}
+					});
+				});
+
+			if (initialWelcomeDone) {
+				localWelcomeOff = client.onWelcome(() => {
+					if (!shuttingDown && wsHubClient === client) {
+						client.addCapabilities(["coms"]);
+						void client.rpc("coms", "register", registerPayload()).catch((err) => {
+							log.warn("ws_hub_reregister_failed", err instanceof Error ? err.message : String(err));
+						});
+					}
+				});
 			}
-			if (process.platform !== "win32") {
-				try { fs.unlinkSync(endpoint); } catch { /* ignore */ }
+
+			if (ownedHubClient) {
+				client.connect();
 			}
-			if (pingWorker) {
-				const worker = pingWorker;
-				pingWorker = null;
-				pingWorkerReady = false;
-				try { await stopPingWorker(worker); } catch { /* ignore */ }
+			let connectedToHub = false;
+			try {
+				await firstWelcome;
+				client.addCapabilities(["coms"]);
+				client.updateSession({ cname: name, ...(purpose ? { purpose } : {}) });
+				await client.rpc("coms", "register", registerPayload());
+				connectedToHub = true;
+			} catch (err: any) {
+				for (const unsub of localRpcUnsubs.splice(0)) {
+					try { unsub(); } catch { /* ignore */ }
+				}
+				localPeerEventOff?.();
+				localPeerEventOff = null;
+				localWelcomeOff?.();
+				localWelcomeOff = null;
+				if (ownedHubClient) {
+					client.close();
+				}
+				if (err?.code === "name_taken") {
+					throw new Error(
+						`name "${name}" is already taken by a live peer. ` +
+						`Use --cname to pick a different name, or stop the other peer first.`,
+					);
+				}
+				log.error("coms_ws_hub_connect_failed", {
+					url: wsHubUrlLabel,
+					shared: !ownedHubClient,
+					error: err instanceof Error ? err.message : String(err),
+				});
 			}
-			return null;
+
+			if (connectedToHub) {
+				wsHubClient = client;
+				wsHubClientOwned = ownedHubClient;
+				wsHubRpcUnsubs = localRpcUnsubs;
+				wsHubPeerEventOff = localPeerEventOff;
+				wsHubWelcomeOff = localWelcomeOff;
+				wsHubActive = true;
+				log.info("coms_ws_hub_connected", {
+					sessionId: comsSessionId,
+					name,
+					project,
+					url: wsHubUrlLabel,
+					shared: !ownedHubClient,
+				});
+			}
+		}
+
+		if (!wsHubActive) {
+			const msg = "pi-ws-server is not running — run /pi-ws start";
+			log.error("coms_ws_hub_unavailable", { project, name, url: wsHubUrlLabel });
+			ctx.ui?.notify?.(`📡 coms: ${msg}`, "error");
+			throw new Error(msg);
 		}
 
 		identity = {
@@ -3725,8 +3723,8 @@ export function createComsPeerRuntime(
 		// 7. Start timers (skip in one-shot modes).
 		if (isLiveExtensionCtx(ctx) && ctx.mode !== "print" && ctx.mode !== "json") {
 
-		// Seed peerCards from existing registry entries
-		const existingPeers = registry.readEntries(project);
+		// Seed peerCards from pi-ws-server.
+		const existingPeers: RegistryEntry[] = await listWsHubPeers(project);
 		const bootWakeEntries: RegistryEntry[] = [];
 		for (const entry of existingPeers) {
 			if (entry.coms_session_id === identity.coms_session_id) continue;
@@ -3767,7 +3765,7 @@ export function createComsPeerRuntime(
 				? [...peerCards.values()]
 					.map(card => `● ${card.name} (${card.model})${card.purpose ? ` — ${card.purpose}` : ""}`)
 					.join("\n")
-				: "(none in this project yet — use coms_list(project=\"*\") or coms_peers(project=\"*\") for other projects)";
+				: "(none in this project yet — use coms_peers(project=\"*\") for other projects)";
 			const headless = isHeadlessOrSupervisedPeer(currentCtx ?? ctx);
 			const headlessLine = headless ? `\n- ${HEADLESS_PEER_ASK_USER_GUIDANCE}` : "";
 			const welcomeMsg = `📡 Connected to coms · You are "${identity.name}" on project "${identity.project}"
@@ -3861,66 +3859,32 @@ Do not respond to this message.`;
 			}
 		};
 
-		// Watch registry directory for peer changes (fs.watch)
-		const agentsDir = registry.projectAgentsDir(project);
-		try {
-			fsWatcher = fs.watch(agentsDir, (eventType, filename) => {
-				log.debug("fs_watch_event", eventType, filename);
-				if (!filename || !filename.endsWith(".json") || filename.endsWith(".tmp")) return;
-				if (!identity || shuttingDown) return;
-				const filePath = path.join(agentsDir, filename);
-				const sessionId = filename.replace(".json", "");
-				if (sessionId === identity.coms_session_id) return;
-
-				if (eventType === "rename") {
-					if (fs.existsSync(filePath)) {
-						try {
-							const res = readBoundedRegularJsonFile(filePath);
-							if (res.ok && res.data && typeof res.data === "object" && !Array.isArray(res.data)) {
-								upsertPeerFromEntry(res.data as RegistryEntry, { refreshOnUpdate: true, requireEndpoint: true });
-							}
-						} catch (err) {
-							log.debug("fs_watch_rename_entry_error", { file: filename, error: err instanceof Error ? err.message : String(err) });
-						}
-					} else {
-						if (peerCards.has(sessionId)) {
-							const card = peerCards.get(sessionId);
-							const name = knownPeerSessions.get(sessionId) ?? card?.name ?? sessionId;
-							// A peer can reload with a STABLE coms_session_id, so the outgoing session's
-							// cleanup unlinks the very file the incoming session just re-created. Deleting on
-							// that unlink evicted the live peer and announced a peer-left ~200ms after the
-							// join. Re-read the registry and match on the SESSION's own id, never the
-							// name: two sessions may legitimately share a name, and a name-only check
-							// would let the surviving twin keep a card whose session is genuinely gone.
-							const stillRegistered = isSessionStillRegistered(
-								registry.readEntries(identity.project),
-								sessionId,
-							);
-							if (stillRegistered) {
-								log.info("fs_watch_peer_unlink_ignored", name, sessionId);
-								maybeRefreshWidget();
-								return;
-							}
-							peerCards.delete(sessionId);
-							log.info("fs_watch_peer_removed", card?.name ?? sessionId);
-							maybeRefreshWidget();
-							announcePeerLeft(sessionId, name);
-						}
+		const handleWsHubPeerEvent = (eventName: string, payload: any) => {
+			if (!identity || shuttingDown) return;
+			if (eventName === "coms.peer.joined" || eventName === "coms.peer.updated") {
+				const mapped = mapHubPeerToRegistryEntry(payload?.peer);
+				if (!mapped || mapped.coms_session_id === identity.coms_session_id) return;
+				if (mapped.project !== identity.project) {
+					if (eventName === "coms.peer.joined" && consumePendingSpawnedPeer(mapped.project, mapped.name, mapped.instance_id)) {
+						emitPeerJoinedNotification(mapped, mapped.project, true, true);
 					}
-				} else if (eventType === "change") {
-					try {
-						const res = readBoundedRegularJsonFile(filePath);
-						if (res.ok && res.data && typeof res.data === "object" && !Array.isArray(res.data)) {
-							upsertPeerFromEntry(res.data as RegistryEntry, { refreshOnUpdate: false, requireEndpoint: false });
-						}
-					} catch (err) {
-						log.debug("fs_watch_change_entry_error", { file: filename, error: err instanceof Error ? err.message : String(err) });
-					}
+					return;
 				}
-			});
-			log.info("fs_watch_started", agentsDir);
-		} catch (err) {
-			log.error("fs_watch_failed", err instanceof Error ? err.message : String(err));
+				upsertPeerFromEntry(mapped, { refreshOnUpdate: eventName === "coms.peer.joined", requireEndpoint: false });
+			} else if (eventName === "coms.peer.left") {
+				const sid = typeof payload?.sessionId === "string" ? payload.sessionId : "";
+				if (!sid || sid === identity.coms_session_id) return;
+				const card = peerCards.get(sid);
+				const leftName = typeof payload?.name === "string" && payload.name ? payload.name : card?.name ?? sid;
+				if (peerCards.delete(sid) || knownPeerSessions.has(sid)) {
+					announcePeerLeft(sid, leftName, { expectedLeave: payload?.reason === "reload" });
+					maybeRefreshWidget();
+				}
+			}
+		};
+		onWsHubPeerEventReady = handleWsHubPeerEvent;
+		for (const queuedEv of pendingWsHubEvents.splice(0)) {
+			handleWsHubPeerEvent(queuedEv.event, queuedEv.payload);
 		}
 
 		// Start task heartbeat keepalive timer (#731)
@@ -3975,30 +3939,10 @@ Do not respond to this message.`;
 		}, PROGRESS_SIGNAL_INTERVAL_MS);
 		try { (progressSignalTimer as any).unref?.(); } catch {}
 
-		// Keepalive — write registry heartbeat + socket self-heal
-		keepaliveTimer = setInterval(async () => {
-			if (!identity) return;
-			if (shuttingDown) return;
+		// Keepalive — heartbeat to pi-ws-server
+		keepaliveTimer = setInterval(() => {
+			if (!identity || shuttingDown) return;
 			try {
-				if (!shuttingDown && process.platform !== "win32" && !fs.existsSync(identity.endpoint)) {
-					try {
-						log.warn("self_heal_socket_missing", identity.coms_session_id, identity.endpoint);
-						if (server) { try { server.close(); } catch {} server = null; }
-						server = await bindEndpoint(identity.endpoint, connHandler, runtimeCwd);
-						if (pingWorker) {
-							const oldWorker = pingWorker;
-							oldWorker.removeAllListeners();
-							try { oldWorker.postMessage({ type: "shutdown" }); } catch {}
-							try { oldWorker.terminate(); } catch {}
-							pingWorker = null;
-							pingWorkerReady = false;
-						}
-						const pingEndpoint = `${identity.endpoint}.ping`;
-						startPingWorker(pingEndpoint);
-					} catch (err) {
-						log.error("self_heal_socket_failed", identity.coms_session_id, err instanceof Error ? err.message : String(err));
-					}
-				}
 				if ((agentRunning || beforeAgentStartPending) && currentCtx && isLiveExtensionCtx(currentCtx) && typeof currentCtx.isIdle === "function") {
 					try {
 						if (currentCtx.isIdle() === true) {
@@ -4008,50 +3952,10 @@ Do not respond to this message.`;
 						}
 					} catch {}
 				}
-				const missingBeforeWrite = !fs.existsSync(identity.registryFile);
 				writeLiveRegistry();
-				if (missingBeforeWrite) {
-					log.warn("self_heal_registry", identity.coms_session_id);
-					if (!fs.existsSync(identity.registryFile)) {
-						writeLiveRegistry();
-					}
-				}
 			} catch {}
 		}, KEEPALIVE_INTERVAL_MS);
 		try { (keepaliveTimer as any).unref?.(); } catch {}
-
-		// Stale peer detection — runs every 60s, confirms with socket probe
-		const STALE_THRESHOLD_MS = 90_000;
-		if (staleCheckTimer) { try { clearInterval(staleCheckTimer); } catch { /* ignore */ } }
-		staleCheckTimer = setInterval(async () => {
-			if (!identity || shuttingDown) return;
-			for (const [sid, card] of peerCards.entries()) {
-				if (sid === identity.coms_session_id) continue;
-				const regFile = registry.registryFilePath(identity.project, sid);
-				try {
-					const stat = fs.statSync(regFile);
-					const age = Date.now() - stat.mtimeMs;
-					if (age > STALE_THRESHOLD_MS) {
-						log.debug("stale_check", card.name, "age", Math.round(age / 1000), "s");
-						if (card.endpoint) {
-							const alive = await probeAlive(card.endpoint);
-							if (!alive) {
-								log.info("stale_confirmed_dead", card.name, sid);
-								peerCards.delete(sid);
-								announcePeerLeft(sid, card.name);
-								registry.removeEntry(identity.project, sid);
-								maybeRefreshWidget();
-							} else {
-								log.debug("stale_but_alive", card.name, "resetting staleCount");
-								card.staleCount = 0;
-							}
-						}
-					}
-				} catch {}
-			}
-		}, 60_000);
-		log.debug("stale_check_timer_started", "interval", 60000, "threshold", STALE_THRESHOLD_MS);
-		try { (staleCheckTimer as any).unref?.(); } catch {}
 
 		} // end mode guard for timers
 
@@ -4065,6 +3969,7 @@ Do not respond to this message.`;
 		if (restoredInbounds.length > 0 && !shuttingDown && sessionGeneration === startGen && identity) {
 			for (const ib of restoredInbounds) {
 				inboundQueue.set(ib.msg_id, ib);
+				rememberSeenInboundMsgId(ib.msg_id, false);
 			}
 			// Mark busy immediately so newly arriving prompts queue behind restored items
 			// until the next-tick drain injects the head of the queue (after session_start
@@ -4278,45 +4183,29 @@ Do not respond to this message.`;
 
 	// ━━ Ping cycle ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 	async function resolveTargetWithProject(target: string): Promise<{ entry: RegistryEntry; project: string } | null> {
-		// Prefer exact session_id match first (unambiguous).
-		if (identity) {
-			const localEntries = await registry.pruneDeadEntries(identity.project, runtimeCwd);
-			// Try session_id match first (always unambiguous)
-			const bySession = localEntries.find((e) => e.coms_session_id === target);
-			if (bySession) { log.debug("resolveTarget", target, "→", bySession.name, "by_session"); return { entry: bySession, project: identity.project }; }
-			// Name match — warn if ambiguous
-			const byName = localEntries.filter((e) => e.name === target);
-			if (byName.length === 1) { log.debug("resolveTarget", target, "→", byName[0].name, "by_name"); return { entry: byName[0], project: identity.project }; }
-			if (byName.length > 1) {
-				// Ambiguous — sort deterministically: freshest heartbeat first, session_id tiebreaker
-				byName.sort((a, b) => {
-					const haRaw = a.heartbeat_at ? new Date(a.heartbeat_at).getTime() : 0;
-					const hbRaw = b.heartbeat_at ? new Date(b.heartbeat_at).getTime() : 0;
-					const ha = isNaN(haRaw) ? 0 : haRaw;
-					const hb = isNaN(hbRaw) ? 0 : hbRaw;
-					if (hb !== ha) return hb - ha; // freshest first
-					return a.coms_session_id.localeCompare(b.coms_session_id); // stable tiebreak
-				});
-				log.warn("ambiguous_target", target, "matches", byName.length, "selected", byName[0].coms_session_id);
-				return { entry: byName[0], project: identity.project };
-			}
+		if (!wsHubActive || !wsHubClient?.isConnected()) {
+			log.debug("resolveTarget", target, "→ not_found (ws-hub disconnected)");
+			return null;
 		}
-		const otherProjects = identity
-			? registry.listProjects().filter((p) => p !== identity!.project)
-			: registry.listProjects();
-		const cachedEntries: Array<{ project: string; entries: RegistryEntry[] }> = [];
-		// Fall back to scanning other projects by session_id.
-		for (const proj of otherProjects) {
-			const entries = await registry.pruneDeadEntries(proj, runtimeCwd);
-			cachedEntries.push({ project: proj, entries });
-			const bySession = entries.find((e) => e.coms_session_id === target);
-			if (bySession) return { entry: bySession, project: proj };
+		const allHubPeers = await listWsHubPeers();
+		const ownProject = identity?.project;
+		const sameProj = ownProject ? allHubPeers.filter((p) => p.project === ownProject) : [];
+		const byLocalSid = sameProj.find((p) => p.coms_session_id === target);
+		if (byLocalSid) return { entry: byLocalSid, project: byLocalSid.project };
+		const byLocalName = sameProj.filter((p) => p.name === target);
+		if (byLocalName.length > 0) {
+			byLocalName.sort((a, b) => {
+				const ha = a.heartbeat_at ? Date.parse(a.heartbeat_at) || 0 : 0;
+				const hb = b.heartbeat_at ? Date.parse(b.heartbeat_at) || 0 : 0;
+				if (hb !== ha) return hb - ha;
+				return a.coms_session_id.localeCompare(b.coms_session_id);
+			});
+			return { entry: byLocalName[0], project: byLocalName[0].project };
 		}
-		// Fall back to name match across those cached project entries.
-		for (const { project: proj, entries } of cachedEntries) {
-			const byName = entries.find((e) => e.name === target);
-			if (byName) return { entry: byName, project: proj };
-		}
+		const byAnySid = allHubPeers.find((p) => p.coms_session_id === target);
+		if (byAnySid) return { entry: byAnySid, project: byAnySid.project };
+		const byAnyName = allHubPeers.find((p) => p.name === target);
+		if (byAnyName) return { entry: byAnyName, project: byAnyName.project };
 		log.debug("resolveTarget", target, "→ not_found");
 		return null;
 	}
@@ -4326,15 +4215,31 @@ Do not respond to this message.`;
 		return hit?.entry ?? null;
 	}
 
+	const WS_HUB_NOT_RUNNING_ERROR = "pi-ws-server is not running — run /pi-ws start";
+
+	function assertWsHubConnected(): void {
+		if (!wsHubActive || !wsHubClient?.isConnected()) {
+			throw new Error(WS_HUB_NOT_RUNNING_ERROR);
+		}
+	}
+
 	async function resolveLiveTarget(ref: string): Promise<RegistryEntry> {
+		assertWsHubConnected();
 		const target = await resolveTarget(ref);
-		if (!target) throw new Error(`coms: no live agent matching "${ref}"`);
+		if (!target) {
+			assertWsHubConnected();
+			throw new Error(`coms: no live agent matching "${ref}"`);
+		}
 		return target;
 	}
 
 	async function resolveLiveTargetWithProject(ref: string): Promise<{ entry: RegistryEntry; project: string }> {
+		assertWsHubConnected();
 		const hit = await resolveTargetWithProject(ref);
-		if (!hit) throw new Error(`coms: no live agent matching "${ref}"`);
+		if (!hit) {
+			assertWsHubConnected();
+			throw new Error(`coms: no live agent matching "${ref}"`);
+		}
 		return hit;
 	}
 
@@ -4598,22 +4503,13 @@ Do not respond to this message.`;
 				return { error: `invalid --project: ${problem}` };
 			}
 		}
-		const ident = identity;
-		const projects = project ? [project] : [ident.project, ...registry.listProjects().filter((p) => p !== ident.project)];
-		const matches: Array<{ project: string; entry: RegistryEntry }> = [];
-		for (const proj of projects) {
-			let entries: RegistryEntry[] = [];
-			try { entries = await registry.pruneDeadEntries(proj, runtimeCwd); } catch (err) {
-				// One unreadable project must not abort the scan, and must not vanish either.
-				log.warn("user_target_scan_failed", { project: proj, error: err instanceof Error ? err.message : String(err) });
-				continue;
-			}
-			for (const entry of entries) {
-				if (entry.coms_session_id === name || entry.name === name) matches.push({ project: proj, entry });
-			}
-			// A session id is unique by construction: stop before a name scan reaches other projects.
-			if (matches.some((m) => m.entry.coms_session_id === name)) break;
+		if (!wsHubActive || !wsHubClient?.isConnected()) {
+			return { error: "pi-ws-server is not connected — run /pi-ws start." };
 		}
+		const hubPeers = await listWsHubPeers(project);
+		const matches = hubPeers
+			.filter((entry) => entry.coms_session_id === name || entry.name === name)
+			.map((entry) => ({ project: entry.project, entry }));
 		const bySession = matches.filter((m) => m.entry.coms_session_id === name);
 		const found = bySession.length > 0 ? bySession : matches;
 		const problem = userTargetProblem(found.map((m) => ({ name: m.entry.name, project: m.project })), name, project);
@@ -4663,174 +4559,9 @@ Do not respond to this message.`;
 
 	// ━━ Tools ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 
-	registerPeerTool({
-		name: "coms_list",
-		label: "Coms List",
-		annotations: READ_ONLY_LOCAL_ANNOTATIONS,
-		description:
-			"List peer agents discoverable via coms. Returns names, models, and live context-window usage. " +
-			"Use project=\"*\" to scan all projects. include_explicit=true reveals agents marked --explicit.",
-		parameters: Type.Object({
-			project: Type.Optional(Type.String({ description: "Project name, or \"*\" for all projects. Defaults to caller's project." })),
-			include_explicit: Type.Optional(Type.Boolean({ description: "Include agents launched with --explicit. Default false." })),
-		}),
-		async execute(_callId, params) {
-			const defaultProject = identity?.project ?? "default";
-			// Preserve non-empty project names verbatim so padded namespaces match coms_start (#1748).
-			const rawProject = typeof params?.project === "string" ? params.project : "";
-			const projectFilter = rawProject.length > 0 ? rawProject : defaultProject;
-			const scanAll = projectFilter === "*";
-			const includeExplicit = params?.include_explicit === true;
-
-			// Drop cards whose socket is gone BEFORE listing, but only announce departure when
-			// the peer is confirmed exited so a live peer transiently rebinding its socket in
-			// keepalive never triggers a false departure wake (#1682).
-			for (const deadId of deadPeerCardIds(peerCards as Map<string, { endpoint?: string | null }>, (p) => fs.existsSync(p))) {
-				const card: any = peerCards.get(deadId);
-				if (isPeerConfirmedExited(deadId)) {
-					peerCards.delete(deadId);
-					announcePeerLeft(deadId, card?.name);
-					log.debug("coms_list dropped dead peer", { peer: card?.name ?? deadId, endpoint: card?.endpoint });
-				} else {
-					log.debug("coms_list_socket_missing_peer_still_alive", { peer: card?.name ?? deadId, sid: deadId, endpoint: card?.endpoint });
-				}
-			}
-
-			let targetProjects: string[];
-			if (scanAll) {
-				targetProjects = registry.listProjects().sort();
-			} else if (isValidProjectNamespace(projectFilter)) {
-				targetProjects = [projectFilter];
-			} else {
-				log.warn("coms_list_invalid_project", { project: projectFilter });
-				targetProjects = [];
-			}
-
-			const seenSessions = new Set<string>();
-			const agents: Array<{
-				name: string;
-				session_id: string;
-				purpose: string;
-				model: string;
-				cwd: string;
-				project: string;
-				alive: boolean;
-				context_used_pct: number | null;
-				queue_depth: number;
-				busy: boolean;
-				workload: PeerWorkloadCounts | null;
-				container: string | null;
-				color: string;
-			}> = [];
-
-			// Read live registry entries across the requested project scope (no network ping needed),
-			// keeping registry identity authoritative and merging live same-project peerCards status (#1748).
-			for (const proj of targetProjects) {
-				for (const entry of registry.readEntries(proj)) {
-					if (typeof entry.name !== "string" || !entry.name) continue;
-					if (identity && entry.coms_session_id === identity.coms_session_id) continue;
-					if (seenSessions.has(entry.coms_session_id)) continue;
-					if (!includeExplicit && entry.explicit === true) continue;
-					if (!isRegistryEntryAlive(entry)) continue;
-					seenSessions.add(entry.coms_session_id);
-					const card = proj === identity?.project ? peerCards.get(entry.coms_session_id) : undefined;
-					const workload = card !== undefined ? (card.workload ?? null) : parseRegistryWorkload(entry.workload);
-					const rawBusy = card?.busy ?? entry.busy ?? false;
-					const entryContainer = typeof entry.container === "string" && entry.container.trim() ? entry.container.trim() : null;
-					const rawCtx = card?.context_used_pct ?? entry.context_used_pct;
-					const contextUsedPct = typeof rawCtx === "number" && Number.isFinite(rawCtx) ? Math.round(rawCtx) : null;
-					const rawQueue = card?.queue_depth ?? entry.queue_depth;
-					const queueDepth = typeof rawQueue === "number" && Number.isFinite(rawQueue) && rawQueue >= 0 ? Math.trunc(rawQueue) : 0;
-					agents.push({
-						name: entry.name,
-						session_id: entry.coms_session_id,
-						purpose: typeof entry.purpose === "string" ? entry.purpose : (card?.purpose ?? ""),
-						model: typeof entry.model === "string" && entry.model ? entry.model : (card?.model ?? ""),
-						cwd: typeof entry.cwd === "string" ? entry.cwd : "",
-						project: proj,
-						alive: true,
-						context_used_pct: contextUsedPct,
-						queue_depth: queueDepth,
-						busy: isPeerBusy({ busy: rawBusy, workload }),
-						workload,
-						container: card !== undefined ? (card.container ?? null) : entryContainer,
-						color: typeof entry.color === "string" && entry.color ? entry.color : (card?.color ?? ""),
-					});
-				}
-			}
-
-			agents.sort((a, b) => (a.project === b.project ? a.name.localeCompare(b.name) : a.project.localeCompare(b.project)));
-			log.debug("coms_list", { project: projectFilter, include_explicit: includeExplicit, count: agents.length });
-
-			const showProject = scanAll || projectFilter !== defaultProject;
-			const busyCount = agents.filter((a) => isPeerBusy(a)).length;
-			const busyHeader = busyCount > 0 ? ` (${busyCount} busy)` : "";
-			const safeFilter = sanitizePeerText(projectFilter, 120);
-			const lines = agents.length === 0
-				? (scanAll
-					? "No peer agents found."
-					: `No peer agents found in project "${safeFilter}". Pass project="*" to scan all projects.`)
-				: agents.map((a) => {
-					const safeName = sanitizePeerText(a.name, 80);
-					const safeProj = sanitizePeerText(a.project, 120);
-					const safeModel = sanitizePeerText(a.model, 80);
-					const safePurpose = sanitizePeerText(a.purpose, 120);
-					const safeSessionId = sanitizePeerText(a.session_id, 64);
-					const projStr = showProject ? ` [${safeProj}]` : "";
-					const ctxStr = a.context_used_pct != null ? ` ${a.context_used_pct}%` : " ?%";
-					const live = a.alive ? "●" : "✗";
-					const queueStr = formatQueueStr(a.queue_depth);
-					const busyStr = formatBusyStr(a.busy);
-					const agentsCount = typeof a.workload?.agents === "number" && a.workload.agents > 0 ? a.workload.agents : 0;
-					const agentsStr = agentsCount > 0 ? ` ⏳${agentsCount}` : "";
-					return `${live} ${safeName}${projStr} (${safeModel})${ctxStr}${queueStr}${busyStr}${agentsStr} [id:${safeSessionId}]${safePurpose ? ` — ${safePurpose}` : ""}`;
-				}).join("\n");
-
-			return {
-				content: [{ type: "text" as const, text: `${agents.length} peer(s)${busyHeader}:\n${lines}` }],
-				details: { agents, project: projectFilter },
-			};
-		},
-		renderCall(args, theme) {
-			const proj = typeof (args as any)?.project === "string" ? sanitizePeerText((args as any).project, 120) : "";
-			const filter = proj ? ` ${proj}` : "";
-			return new Text(
-				theme.fg("toolTitle", theme.bold("coms_list")) + theme.fg("dim", filter),
-				0, 0,
-			);
-		},
-		renderResult(result, options, theme) {
-			const details = result.details as any;
-			const agents: any[] = details?.agents ?? [];
-			const showProject = details?.project === "*" || agents.some((a) => a.project && a.project !== (identity?.project ?? "default"));
-			const busyCount = agents.filter((a) => isPeerBusy(a)).length;
-			const header = theme.fg("accent", `📡 ${agents.length} peer(s)${busyCount > 0 ? ` (${busyCount} busy)` : ""}`);
-			const rows = agents.map((a) => {
-				const dot = a.alive ? theme.fg("success", "●") : theme.fg("error", "✗");
-				const safeName = sanitizePeerText(a.name, 80);
-				const safeProj = a.project ? sanitizePeerText(a.project, 120) : "";
-				const safeModel = sanitizePeerText(a.model, 80);
-				const projPart = showProject && safeProj ? ` ${theme.fg("dim", `[${safeProj}]`)}` : "";
-				const pct = a.context_used_pct != null ? `${a.context_used_pct}%` : "?%";
-				const busy = isPeerBusy(a) ? ` ${theme.fg("warning", "⚙busy")}` : "";
-				const agentsCount = typeof a.workload?.agents === "number" && a.workload.agents > 0 ? a.workload.agents : 0;
-				const agentsPart = agentsCount > 0 ? ` ${theme.fg("accent", `⏳${agentsCount}`)}` : "";
-				return `${dot} ${theme.fg("accent", safeName)}${projPart} ${theme.fg("dim", safeModel)} ${theme.fg("warning", pct)}${busy}${agentsPart}`;
-			}).join("\n");
-			if (options.expanded) {
-				return new Text(agents.length === 0 ? header : header + "\n" + rows, 0, 0);
-			}
-			const compact = new Text(header, 0, 0);
-			if (agents.length === 0) return compact;
-			return wrapHoverPreview(compact, {
-				expanded: false,
-				pinOnClick: false,
-				maxLines: 14,
-				theme,
-				getPreview: () => buildPreviewTooltipContent(`coms_list (${agents.length})`, rows, { maxLines: 14, footerHint: "click or ctrl+o to expand" }),
-			});
-		},
-	});
+	function pruneDeadPeerCards(): void {
+		// Peer presence is managed exclusively by pi-ws-server (coms.peer.left events).
+	}
 
 	registerPeerTool({
 		name: "coms_send",
@@ -4959,12 +4690,13 @@ Do not respond to this message.`;
 			if (!identity) {
 				throw new Error("coms not initialised");
 			}
+			assertWsHubConnected();
 			// Resolve target list. "*" expands to every registry peer in the
 			// project — those entries are reused directly (no per-id
 			// re-resolve, which would re-probe every socket N times).
 			const resolved = new Map<string, { entry: RegistryEntry; project: string }>();
 			if (params.targets.includes("*")) {
-				const localEntries = await registry.pruneDeadEntries(identity.project, runtimeCwd);
+				const localEntries = await listWsHubPeers(identity.project);
 				for (const e of localEntries) {
 					if (e.coms_session_id === identity.coms_session_id) continue;
 					if (e.explicit) continue;
@@ -4985,6 +4717,7 @@ Do not respond to this message.`;
 				resolved.set(hit.entry.coms_session_id, hit);
 			}
 			if (resolved.size === 0) {
+				assertWsHubConnected();
 				const detail = sendResults.map((r) => r.error).join("; ");
 				throw new Error(`coms_broadcast: no live agent matching [${params.targets.join(", ")}]${detail ? ` — ${detail}` : ""}`);
 			}
@@ -6660,11 +6393,8 @@ Do not respond to this message.`;
 		}
 	}
 
-	/** Flush a shutdown ack line before `cleanShutdown()` closes the listening server. */
-	function flushShutdownAck(socket: net.Socket, payload: Record<string, unknown>): Promise<void> {
-		// Detach from `connections` so `cleanShutdown()` will not `destroy()` this socket
-		// before the client drains the ack bytes from the Unix socket buffer.
-		connections.delete(socket);
+	/** Flush a shutdown ack line before `cleanShutdown()` runs. */
+	function flushShutdownAck(socket: RpcSocketLike, payload: Record<string, unknown>): Promise<void> {
 		const p = new Promise<void>((resolve) => {
 			let done = false;
 			const finish = () => {
@@ -6703,16 +6433,12 @@ Do not respond to this message.`;
 		if (beforeCleanup) {
 			try { await beforeCleanup(); } catch { /* best-effort */ }
 		}
-		// Give already-connected concurrent shutdown requesters a brief tick to finish
-		// receiving their detached duplicate ack before `cleanShutdown()` closes the server.
-		if (connections.size > 0 || pendingShutdownAcks.size > 0) {
-			await new Promise<void>((resolve) => {
-				const t = setTimeout(resolve, 25);
-				t.unref?.();
-			});
-			if (pendingShutdownAcks.size > 0) {
-				await Promise.allSettled([...pendingShutdownAcks]);
-			}
+		await new Promise<void>((resolve) => {
+			const t = setTimeout(resolve, 25);
+			t.unref?.();
+		});
+		if (pendingShutdownAcks.size > 0) {
+			await Promise.allSettled([...pendingShutdownAcks]);
 		}
 		persistOwnSessionForRevive(identSnapshot);
 		try {
@@ -6736,7 +6462,7 @@ Do not respond to this message.`;
 		return true;
 	}
 
-	function handleShutdown(socket: net.Socket, env: ShutdownEnvelope): void {
+	function handleShutdown(socket: RpcSocketLike, env: ShutdownEnvelope): void {
 		const shutdownCtx = currentCtx;
 		if (!isSupervisedRpcShutdownCtx(shutdownCtx)) {
 			log.warn("shutdown_envelope_rejected", {
@@ -6764,16 +6490,6 @@ Do not respond to this message.`;
 			flushShutdownAck(socket, { type: "ack", msg_id: env.msg_id, busy }),
 		);
 	}
-	async function stopPingWorker(worker: Worker): Promise<void> {
-		let timeout: NodeJS.Timeout | undefined;
-		const exited = new Promise<boolean>((resolve) => worker.once("exit", () => resolve(true)));
-		log.info("ping_worker_stop", { outcome: "shutdown_requested" });
-		try { worker.postMessage({ type: "shutdown" }); } catch {}
-		const graceful = await Promise.race([exited, new Promise<boolean>((resolve) => { timeout = setTimeout(() => resolve(false), 1_000); })]);
-		if (timeout) clearTimeout(timeout);
-		if (!graceful) try { await worker.terminate(); } catch {}
-		log.info("ping_worker_stop", { outcome: graceful ? "graceful" : "terminated" });
-	}
 	async function cleanShutdown(stopOptions?: ComsPeerStopOptions): Promise<void> {
 		const isReloadShutdown = stopOptions?.reason === "reload";
 		if (shuttingDown) {
@@ -6786,7 +6502,25 @@ Do not respond to this message.`;
 				const discardSessionId = stopOptions?.sessionId ?? lastReloadHandoff?.sessionId;
 				lastReloadHandoff = null;
 				if (discardProject && discardSessionId) {
-					await discardReloadQueue(registry, discardProject, discardSessionId, nonReloadStopReason ?? "stop");
+					await discardReloadQueue(
+						registry,
+						discardProject,
+						discardSessionId,
+						nonReloadStopReason ?? "stop",
+						wsHubClient?.isConnected()
+							? (ib) => sendEnvelope(ib.sender_endpoint, {
+								type: "response",
+								msg_id: ib.msg_id,
+								sender_session: discardSessionId,
+								sender_endpoint: `${WS_HUB_ENDPOINT_PREFIX}${discardSessionId}`,
+								hops: 0,
+								timestamp: nowIso(),
+								response: null,
+								error: "session_closed",
+								queued_msg_ids: [],
+							})
+							: undefined,
+					);
 				}
 			}
 			return;
@@ -6803,9 +6537,7 @@ Do not respond to this message.`;
 		const shutdownCtx = currentCtx;
 		currentCtx = null;
 		identity = null; // null identity so old handlers from previous reload cycles exit via !identity check
-		if (fsWatcher) { try { fsWatcher.close(); } catch { /* ignore */ } fsWatcher = null; }
 		if (keepaliveTimer) { try { clearInterval(keepaliveTimer); } catch { /* ignore */ } keepaliveTimer = null; }
-		if (staleCheckTimer) { try { clearInterval(staleCheckTimer); } catch { /* ignore */ } staleCheckTimer = null; }
 		if (taskHeartbeatTimer) { try { clearInterval(taskHeartbeatTimer); } catch { /* ignore */ } taskHeartbeatTimer = null; }
 		if (progressSignalTimer) { try { clearInterval(progressSignalTimer); } catch { /* ignore */ } progressSignalTimer = null; }
 		if (pendingReplyCleanupTimers.size > 0) {
@@ -6815,62 +6547,18 @@ Do not respond to this message.`;
 			try { clearTimeout(timer); } catch { /* ignore */ }
 		}
 		pendingReplyCleanupTimers.clear();
-		// Broadcast "leaving" presence to all known peers (fire-and-forget)
-		if (ident) {
-			let fallbackEntries: RegistryEntry[] | null = null;
-			for (const [sid, card] of peerCards) {
-				if (sid === ident.coms_session_id) continue;
-				const endpoint = card.endpoint
-					?? (fallbackEntries ??= registry.readEntries(ident.project))
-						.find(e => e.name === card.name && e.coms_session_id !== ident!.coms_session_id)?.endpoint;
-				if (endpoint) {
-					log.info("shutdown_leaving_broadcast", "to", card.name, endpoint);
-					try {
-						const sock = net.createConnection({ path: endpoint });
-						sock.once("connect", () => {
-							try {
-								sock.write(JSON.stringify({
-									type: "presence",
-									status: "leaving",
-									sender_name: ident!.name,
-									msg_id: ulid(),
-									sender_session: ident!.coms_session_id,
-									sender_endpoint: ident!.endpoint,
-									hops: 0,
-									timestamp: nowIso(),
-									...(stopOptions?.reason ? { reason: stopOptions.reason } : {}),
-								}) + "\n");
-							} catch { /* ignore */ }
-							setTimeout(() => { try { sock.destroy(); } catch {} }, 200);
-						});
-						sock.once("error", () => { try { sock.destroy(); } catch {} });
-					} catch { /* ignore */ }
-				}
-			}
+		for (const unsub of wsHubRpcUnsubs.splice(0)) {
+			try { unsub(); } catch { /* ignore */ }
 		}
-		if (server) {
-			const activeServer = server;
-			server = null;
-			try {
-				for (const connection of connections) connection.destroy();
-				connections.clear();
-				// #951: net.Server has no closeAllConnections at runtime or in @types/node —
-				// the optional call is a graceful no-op; typed accordingly.
-				(activeServer as net.Server & { closeAllConnections?: () => void }).closeAllConnections?.(); activeServer.close(); activeServer.unref();
-			} catch { /* ignore */ }
+		if (wsHubWelcomeOff) {
+			try { wsHubWelcomeOff(); } catch { /* ignore */ }
+			wsHubWelcomeOff = null;
 		}
-		if (pingWorker) {
-			const worker = pingWorker;
-			pingWorker = null;
-			pingWorkerReady = false;
-			await stopPingWorker(worker);
-			log.info("ping_worker_shutdown", { outcome: "graceful_or_terminated" });
+		if (wsHubPeerEventOff) {
+			try { wsHubPeerEventOff(); } catch { /* ignore */ }
+			wsHubPeerEventOff = null;
 		}
 		if (ident) {
-			if (process.platform !== "win32") {
-				try { fs.unlinkSync(ident.endpoint); } catch { /* ignore */ }
-			}
-			try { registry.removeEntry(ident.project, ident.coms_session_id); } catch { /* ignore */ }
 			log.info("shutdown", ident.coms_session_id, "reason", stopOptions?.reason ?? "stop");
 		}
 		for (const pending of pendingReplies.values()) {
@@ -6880,7 +6568,6 @@ Do not respond to this message.`;
 		pendingReplies.clear();
 		pendingOutbound.clear();
 		queueRecoveryPreviews.clear();
-		closeAllCrossProjectWatchers();
 		pendingSpawnedPeers.clear();
 		// Snapshot waiting inbound senders and reset all in-memory inbound queue state so
 		// /coms stop -> /coms start (which reuses this closure) starts completely clean (#1226).
@@ -6999,7 +6686,25 @@ Do not respond to this message.`;
 			const discardSessionId = stopOptions?.sessionId ?? ident?.coms_session_id ?? lastReloadHandoff?.sessionId ?? options.sessionId;
 			lastReloadHandoff = null;
 			if (discardProject && discardSessionId) {
-				await discardReloadQueue(registry, discardProject, discardSessionId, stopOptions?.reason ?? "stop");
+				await discardReloadQueue(
+					registry,
+					discardProject,
+					discardSessionId,
+					stopOptions?.reason ?? "stop",
+					wsHubClient?.isConnected()
+						? (ib) => sendEnvelope(ib.sender_endpoint, {
+							type: "response",
+							msg_id: ib.msg_id,
+							sender_session: discardSessionId,
+							sender_endpoint: `${WS_HUB_ENDPOINT_PREFIX}${discardSessionId}`,
+							hops: 0,
+							timestamp: nowIso(),
+							response: null,
+							error: "session_closed",
+							queued_msg_ids: [],
+						})
+						: undefined,
+				);
 			}
 		}
 
@@ -7058,6 +6763,26 @@ Do not respond to this message.`;
 			]);
 			if (notifyTimeout) clearTimeout(notifyTimeout);
 		}
+		if (wsHubClient) {
+			const activeHubClient = wsHubClient;
+			const wasOwned = wsHubClientOwned;
+			wsHubClient = null;
+			wsHubClientOwned = false;
+			wsHubActive = false;
+			try {
+				if (activeHubClient.isConnected()) {
+					await activeHubClient.rpc(
+						"coms",
+						"unregister",
+						{ reason: stopOptions?.reason ?? "stop" },
+						{ timeoutMs: 1_000 },
+					);
+				}
+			} catch { /* best-effort */ }
+			if (wasOwned) {
+				try { activeHubClient.close(); } catch { /* ignore */ }
+			}
+		}
 		if (signalsBound) {
 			process.off("SIGINT", handleSigint);
 			process.off("SIGTERM", handleSigterm);
@@ -7111,6 +6836,8 @@ Do not respond to this message.`;
 		markPendingSpawnedPeer,
 		clearPendingSpawnedPeer,
 		markPeerKilled,
+		pruneDeadPeerCards,
+		getWsHubClient: () => wsHubClient,
 		gatedToolNames,
 	};
 }

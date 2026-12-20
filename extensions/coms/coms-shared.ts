@@ -1145,7 +1145,7 @@ export function summarizeBroadcast(results: BroadcastTargetResult[]): {
 }
 
 /**
- * Busy indicator string for peer cards / coms_list rows (#924 §3 presence).
+ * Busy indicator string for peer cards / coms_peers rows (#924 §3 presence).
  */
 /**
  * #924 §4 + drain bundling: which pending inbounds form the next drain bundle.
@@ -1172,7 +1172,7 @@ export function formatBusyStr(busy: boolean | undefined | null): string {
 
 /** Peer cards whose endpoint is gone.
  *
- *  `coms_list` reads a memory cache, so a peer that exited (or was killed) kept being advertised
+ *  Cached peer cards can lag behind a peer that exited (or was killed), keeping it advertised
  *  until some session happened to prune the registry — an agent could then message a corpse.
  *  Returns the ids to drop; the caller deletes them from the cache. */
 export function deadPeerCardIds<T extends { endpoint?: string | null }>(

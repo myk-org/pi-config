@@ -32,6 +32,12 @@ import {
   type WsHubRole,
 } from "../extensions/shared/ws-hub-protocol.ts";
 import { WsHubTokenStore, extractBearerToken, type WsHubTokenMetadata } from "./ws-hub/auth.ts";
+import {
+  createComsHandler,
+  createConfirmHandler,
+  type ComsDomainHandler,
+  type ConfirmDomainHandler,
+} from "./ws-hub/coms-handler.ts";
 import { createWsHub, type WsHub, type WsHubDomainHandler } from "./ws-hub/hub.ts";
 import { createSessionsHandler, type SessionsDomainHandler } from "./ws-hub/sessions-handler.ts";
 import { createTasksHandler, type TasksDomainHandler } from "./ws-hub/tasks-handler.ts";
@@ -49,6 +55,7 @@ export interface StartPiWsServerOptions {
   bind?: string;
   lockfilePath?: string | null;
   tokenStorePath?: string | null;
+  comsQueuePath?: string | null;
   serverId?: string;
   handlers?: WsHubDomainHandler[];
   registerSignalHandlers?: boolean;
@@ -65,6 +72,8 @@ export interface PiWsServerHandle {
   readonly tokenStore: WsHubTokenStore;
   readonly sessionsHandler: SessionsDomainHandler;
   readonly tasksHandler: TasksDomainHandler;
+  readonly comsHandler: ComsDomainHandler;
+  readonly confirmHandler: ConfirmDomainHandler;
   stop(): Promise<void>;
 }
 
@@ -219,7 +228,7 @@ function isAllowedHostHeader(
   if (isContainerHostHeader(hostHeader)) {
     if (pathname === "/api/health") return true;
     // Allow rootless Podman peers/clients over `host.containers.internal` only when presenting a Bearer token.
-    if (hasBearerAuth && pathname === "/ws/peer") return true;
+    if (hasBearerAuth && (pathname === "/ws/peer" || pathname === "/api/coms/peers")) return true;
   }
   return false;
 }
@@ -254,6 +263,11 @@ export async function startPiWsServer(opts: StartPiWsServerOptions = {}): Promis
   const sessionsHandler = createSessionsHandler({
     broadcastEvent: (ev) => hub.broadcastEvent(ev),
   });
+  const comsHandler = createComsHandler({
+    hub,
+    queueStorePath: opts.comsQueuePath !== undefined ? opts.comsQueuePath : lockfilePath === null ? null : undefined,
+  });
+  const confirmHandler = createConfirmHandler({ hub });
   hub.registerHandler(sessionsHandler);
   const tasksHandler = createTasksHandler({
     callPeerRpc: hub.callPeerRpc,
@@ -261,6 +275,8 @@ export async function startPiWsServer(opts: StartPiWsServerOptions = {}): Promis
     sessionsHandler,
   });
   hub.registerHandler(tasksHandler);
+  hub.registerHandler(comsHandler);
+  hub.registerHandler(confirmHandler);
   for (const extraHandler of opts.handlers ?? []) {
     hub.registerHandler(extraHandler);
   }
@@ -625,6 +641,8 @@ export async function startPiWsServer(opts: StartPiWsServerOptions = {}): Promis
     tokenStore,
     sessionsHandler,
     tasksHandler,
+    comsHandler,
+    confirmHandler,
     stop,
   };
 }

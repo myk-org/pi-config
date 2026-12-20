@@ -1825,6 +1825,12 @@ export function createDiscordSessionRouter(port: DiscordRoutingPort): DiscordSes
         threadId = ctx.createThread
           ? await ctx.createThread(threadName, reason)
           : await port.createThread(ctx.channelId!, threadName, reason);
+        for (const [oldSid, oldTid] of Object.entries(state.threads)) {
+          if (oldSid !== sessionId && oldTid === threadId && !port.isSessionLive(oldSid)) {
+            delete state.threads[oldSid];
+            if (state.targets) delete state.targets[oldSid];
+          }
+        }
         state.threads[sessionId] = threadId;
         const waiting = new Set([...Object.keys(state.pendingPrompts ?? {}), sessionId]);
         for (const stale of evictableSessions(state.threads, waiting, maxThreads)) {

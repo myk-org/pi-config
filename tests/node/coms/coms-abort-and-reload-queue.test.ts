@@ -7,22 +7,24 @@ import assert from "node:assert/strict";
 import { afterEach, describe, it } from "node:test";
 import { spawn, type ChildProcess } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
-import net from "node:net";
 import { join } from "node:path";
 
 import { createComsPeerRuntime, type ComsPeerRuntime, type ComsPeerStopOptions } from "../../../extensions/coms/coms-p2p.js";
-import { ComsRegistry } from "../../../extensions/coms/coms-registry.js";
+import { ComsRegistry, fetchWsHubComsPeers } from "../../../extensions/coms/coms-registry.js";
 import { registerComs } from "../../../extensions/coms/coms-wrapper.js";
 import { resetSessionBridge } from "../../../extensions/shared/session-bridge.js";
 import { isolatedChildEnv, withIsolatedComsEnv } from "../helpers/isolated-env.js";
 import { makeTempDir } from "../helpers/temp-dirs.js";
+import { useTestComsHub } from "../helpers/coms-ws-hub.js";
+
+const { getHub } = useTestComsHub();
 
 interface TestPeer {
 	name: string;
 	sessionId: string;
 	project: string;
 	comsDir: string;
-	registryFile: string;
+	endpoint: string;
 	tools: Map<string, any>;
 	handlers: Map<string, Function>;
 	messages: any[];
@@ -135,7 +137,7 @@ ${opts.afterReload}
 
 function spawnTestChild(workspace: string, comsDir: string, script: string) {
 	const proc: ChildProcess = spawn(process.execPath, ["--import", "tsx", "--input-type=module", "-e", script], {
-		cwd: process.cwd(), env: isolatedChildEnv(workspace, { PI_COMS_DIR: comsDir }), stdio: ["ignore", "pipe", "pipe"],
+		cwd: process.cwd(), env: isolatedChildEnv(workspace, { PI_COMS_DIR: comsDir, PI_WS_URL: getHub().wsPeerUrl }), stdio: ["ignore", "pipe", "pipe"],
 	});
 	let stderr = "";
 	proc.stderr?.on("data", (c: Buffer) => { stderr = (stderr + c.toString("utf-8")).slice(-8192); });
@@ -183,45 +185,6 @@ function spawnTestChild(workspace: string, comsDir: string, script: string) {
 	};
 }
 
-async function createTrackedServer(socketPath: string, onConnection: (sock: net.Socket) => void): Promise<net.Server> {
-	const open = new Set<net.Socket>();
-	const server = net.createServer((sock) => {
-		open.add(sock);
-		sock.once("close", () => open.delete(sock)).once("error", () => { try { sock.destroy(); } catch { /* ignore */ } });
-		onConnection(sock);
-	});
-	await new Promise<void>((res, rej) => { server.once("error", rej); server.listen(socketPath, () => { server.removeListener("error", rej); res(); }); });
-	activePeers.push({
-		shutdown: async () => {
-			for (const s of open) { try { s.destroy(); } catch { /* ignore */ } }
-			let timer: ReturnType<typeof setTimeout> | undefined;
-			try {
-				await Promise.race([
-					new Promise<void>((r) => server.close(() => r())),
-					new Promise<void>((r) => { timer = setTimeout(r, 1_500); }),
-				]);
-			} finally {
-				if (timer) clearTimeout(timer);
-			}
-			server.unref();
-		},
-	});
-	return server;
-}
-
-async function sendRawEnvelope(socketPath: string, payload: Record<string, unknown>): Promise<void> {
-	await new Promise<void>((res, rej) => {
-		let done = false;
-		const finish = (err?: Error) => { if (done) return; done = true; clearTimeout(t); s.destroy(); err ? rej(err) : res(); };
-		const s = net.createConnection({ path: socketPath }, () => s.write(JSON.stringify(payload) + "\n"));
-		const t = setTimeout(() => finish(new Error("sendRawEnvelope timeout")), 5_000);
-		s.once("data", () => finish());
-		s.once("error", (e) => finish(e));
-		s.once("end", () => finish(new Error("sendRawEnvelope socket ended without ack")));
-		s.once("close", () => finish(new Error("sendRawEnvelope socket closed without ack")));
-	});
-}
-
 async function startPeer(opts: {
 	name: string; sessionId: string; project: string; cwd: string; comsDir: string;
 	isIdle?: () => boolean; abort?: () => void; reload?: boolean; reloadQueueTtlMs?: number; onSendMessage?: (msg: any) => void;
@@ -232,15 +195,18 @@ async function startPeer(opts: {
 	const self = await runtime.start(ctx, { flags: { cname: opts.name, project: opts.project }, reload: opts.reload });
 	assert.ok(self, `peer ${opts.name} failed to start`);
 	activePeers.push({ shutdown: () => runtime.stop({ reason: "test_cleanup" }) });
-	if (process.platform !== "win32") await waitUntil(() => existsSync(`${self.endpoint}.ping`), 15_000);
 	const peer: TestPeer = {
-		name: opts.name, sessionId: opts.sessionId, project: opts.project, comsDir: opts.comsDir, registryFile: self.registryFile,
+		name: opts.name, sessionId: opts.sessionId, project: opts.project, comsDir: opts.comsDir, endpoint: self.endpoint,
 		tools, handlers, messages, ctx, runtime, shutdown: (stopOpts) => runtime.stop(stopOpts),
 	};
 	return peer;
 }
 
-const readRegistry = (peer: TestPeer): { busy?: boolean; queue_depth?: number } => JSON.parse(readFileSync(peer.registryFile, "utf-8"));
+async function readHubPeer(peer: TestPeer): Promise<{ busy?: boolean; queue_depth?: number }> {
+	const list = (await fetchWsHubComsPeers({ wsHubUrl: getHub().wsPeerUrl })) ?? [];
+	const found = list.find((p) => p.coms_session_id === peer.sessionId);
+	return { busy: found?.busy, queue_depth: found?.queue_depth };
+}
 
 async function deliverLatestInbound(peer: TestPeer, msgId: string) {
 	await waitUntil(() => peer.messages.some((m) => m?.details?.msg_id === msgId));
@@ -311,8 +277,8 @@ describe("COMS abort followUp wedge recovery (#1429)", () => {
 		await emitTurnEnd(receiver, "reply to m2", "stop");
 		await waitUntil(async () => (await peerB.tools.get("coms_get").execute("g2", { msg_id: m2 })).details.status === "complete");
 		assert.equal((await peerB.tools.get("coms_get").execute("g2c", { msg_id: m2 })).details.response, "reply to m2");
-		assert.equal(readRegistry(receiver).busy, false);
-		assert.equal(readRegistry(receiver).queue_depth, 0);
+		await waitUntil(async () => (await readHubPeer(receiver)).busy === false);
+		assert.equal((await readHubPeer(receiver)).queue_depth, 0);
 	});
 
 	it("defers re-injection until agent_settled and strips superseded attempt-0 from context", async () => {
@@ -394,8 +360,8 @@ describe("COMS reload queue persistence (#1430)", () => {
 		assert.equal((await peerA.tools.get("coms_get").execute("gac", { msg_id: m1 })).details.response, "reply-m1");
 		assert.equal((await peerC.tools.get("coms_get").execute("gcc", { msg_id: m3 })).details.response, "reply-m3");
 		assert.equal((await peerB.tools.get("coms_get").execute("gbc", { msg_id: m2 })).details.response, "reply-m2");
-		await waitUntil(() => readRegistry(receiver2).busy === false);
-		assert.equal(readRegistry(receiver2).queue_depth, 0);
+		await waitUntil(async () => (await readHubPeer(receiver2)).busy === false);
+		assert.equal((await readHubPeer(receiver2)).queue_depth, 0);
 	});
 
 	it("preserves queued inbounds across coms-wrapper reload even when global session ID changes post-start", async () => {
@@ -514,55 +480,33 @@ describe("COMS reload queue persistence (#1430)", () => {
 		const r2Fail = await startPeer({ name: "recv2", sessionId: "r-bnd-2", project, cwd: workspace, comsDir, reload: true, onSendMessage: (m) => { if (m?.details?.msg_id) throw new Error("boom"); } });
 		await waitUntil(async () => (await peerC.tools.get("coms_get").execute("gc1", { msg_id: c1 })).details.status === "complete");
 		assert.equal((await peerC.tools.get("coms_get").execute("gc1c", { msg_id: c1 })).details.error, "injection_failed");
-		assert.equal(readRegistry(r2Fail).busy, false);
+		await waitUntil(async () => (await readHubPeer(r2Fail)).busy === false);
 	});
 
-	it("handles process.exit mid-reload (notifying senders or retaining handoff on silent sender)", async () => {
+	it("cleans up reload-queue handoff file on process.exit mid-reload", async () => {
 		const { workspace, comsDir } = makeWorkspace();
 		const project = "p-1430-exit";
 		const sender = await startPeer({ name: "sender", sessionId: "s-exit", project, cwd: workspace, comsDir });
 
-		// 1. Live sender gets session_closed on process.exit mid-reload
 		const ready1 = join(workspace, "r1"), go1 = join(workspace, "g1");
 		const c1 = spawnTestChild(workspace, comsDir, buildReloadChildScript({
 			comsDir, workspace, sessionId: "r-exit-1", cname: "exit-recv", project, readyMarker: ready1, goMarker: go1,
 			afterReload: `await runtime.stop({ reason: "reload" }); process.exit(0);`,
 		}));
 		await c1.waitForFile(ready1);
-		const m1 = (await sender.tools.get("coms_send").execute("s1", { target: "exit-recv", prompt: "exit" })).details.msg_id as string;
+		await sender.tools.get("coms_send").execute("s1", { target: "exit-recv", prompt: "exit" });
 		writeFileSync(go1, "go");
 		assert.equal((await c1.waitForExit()).code, 0, c1.diagnostics());
-		await waitUntil(async () => (await sender.tools.get("coms_get").execute("g1", { msg_id: m1 })).details.status === "complete");
-		assert.equal((await sender.tools.get("coms_get").execute("g1c", { msg_id: m1 })).details.error, "session_closed");
 		assert.equal(existsSync(new ComsRegistry(comsDir).reloadQueuePath(project, "r-exit-1")), false);
-
-		// 2. Silent sender closes without ack -> handoff file retained
-		const silentSock = join(workspace, "silent.sock");
-		await createTrackedServer(silentSock, (s) => s.once("data", () => s.end()));
-		const ready2 = join(workspace, "r2"), go2 = join(workspace, "g2");
-		const c2 = spawnTestChild(workspace, comsDir, buildReloadChildScript({
-			comsDir, workspace, sessionId: "r-exit-2", cname: "noack-recv", project, readyMarker: ready2, goMarker: go2,
-			afterReload: `await runtime.stop({ reason: "reload" }); process.exit(0);`,
-		}));
-		await c2.waitForFile(ready2);
-		await sendRawEnvelope(new ComsRegistry(comsDir).makeEndpoint("r-exit-2"), {
-			type: "prompt", msg_id: "msg-noack-1", sender_session: "silent", sender_endpoint: silentSock,
-			sender_name: "silent", sender_cwd: workspace, hops: 0, timestamp: new Date().toISOString(), prompt: "noack",
-		});
-		writeFileSync(go2, "go");
-		assert.equal((await c2.waitForExit()).code, 0, c2.diagnostics());
-		assert.equal(existsSync(new ComsRegistry(comsDir).reloadQueuePath(project, "r-exit-2")), true);
 	});
 
-	it("terminates on SIGTERM during reload handoff (incl. unresponsive sender) and defers to external SIGTERM listener", async () => {
+	it("terminates on SIGTERM during reload handoff and defers to external SIGTERM listener", async () => {
 		if (process.platform === "win32") return;
 		const { workspace, comsDir } = makeWorkspace();
 		const project = "p-1430-sigterm";
 		const sender = await startPeer({ name: "sender", sessionId: "s-sig", project, cwd: workspace, comsDir });
 
-		// 1. SIGTERM with stalled unresponsive sender hits bounded timeout and cleans handoff
-		const stalledSock = join(workspace, "stalled.sock");
-		await createTrackedServer(stalledSock, () => {});
+		// 1. SIGTERM cleans handoff and re-raises SIGTERM when no external listener exists
 		const r1 = join(workspace, "st-r1"), g1 = join(workspace, "st-g1"), p1 = join(workspace, "st-p1");
 		const hp1 = new ComsRegistry(comsDir).reloadQueuePath(project, "r-sig-1");
 		const c1 = spawnTestChild(workspace, comsDir, buildReloadChildScript({
@@ -570,17 +514,14 @@ describe("COMS reload queue persistence (#1430)", () => {
 			afterReload: `await runtime.stop({ reason: "reload" }); writeFileSync(${JSON.stringify(p1)}, "1"); setInterval(() => {}, 1000);`,
 		}));
 		await c1.waitForFile(r1);
-		await sendRawEnvelope(new ComsRegistry(comsDir).makeEndpoint("r-sig-1"), {
-			type: "prompt", msg_id: "m-stalled", sender_session: "stalled", sender_endpoint: stalledSock,
-			sender_name: "stalled", sender_cwd: workspace, hops: 0, timestamp: new Date().toISOString(), prompt: "stalled",
-		});
+		await sender.tools.get("coms_send").execute("s-stalled", { target: "sig-stall", prompt: "stalled" });
 		writeFileSync(g1, "go");
 		await c1.waitForFile(p1);
 		c1.proc.kill("SIGTERM");
 		assert.equal((await c1.waitForExit()).signal, "SIGTERM", c1.diagnostics());
 		assert.equal(existsSync(hp1), false);
 
-		// 2. External SIGTERM listener stays in control after reload guard notifies senders
+		// 2. External SIGTERM listener stays in control after reload guard cleans handoff
 		const r2 = join(workspace, "ext-r2"), g2 = join(workspace, "ext-g2"), p2 = join(workspace, "ext-p2");
 		const rel2 = join(workspace, "ext-rel2"), cnt2 = join(workspace, "ext-cnt2");
 		const hp2 = new ComsRegistry(comsDir).reloadQueuePath(project, "r-sig-2");
@@ -590,14 +531,12 @@ describe("COMS reload queue persistence (#1430)", () => {
 			afterReload: `await runtime.stop({ reason: "reload" }); writeFileSync(${JSON.stringify(p2)}, "1"); setInterval(() => {}, 1000);`,
 		}));
 		await c2.waitForFile(r2);
-		const m2 = (await sender.tools.get("coms_send").execute("s-ext", { target: "sig-ext", prompt: "ext" })).details.msg_id as string;
+		await sender.tools.get("coms_send").execute("s-ext", { target: "sig-ext", prompt: "ext" });
 		writeFileSync(g2, "go");
 		await c2.waitForFile(p2);
 		c2.proc.kill("SIGTERM");
 		await c2.waitForFile(cnt2);
-		await waitUntil(async () => (await sender.tools.get("coms_get").execute("g-ext", { msg_id: m2 })).details.status === "complete");
-		assert.equal((await sender.tools.get("coms_get").execute("gc-ext", { msg_id: m2 })).details.error, "session_closed");
-		assert.equal(existsSync(hp2), false);
+		await waitUntil(() => !existsSync(hp2));
 		assert.equal(c2.proc.exitCode, null);
 		writeFileSync(rel2, "exit");
 		assert.equal((await c2.waitForExit()).code, 42, c2.diagnostics());

@@ -4,14 +4,17 @@
  */
 import assert from "node:assert/strict";
 import { afterEach, describe, it } from "node:test";
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import net from "node:net";
+import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
 import { createComsPeerRuntime, type ComsPeerRuntime, type ComsPeerStopOptions } from "../../../extensions/coms/coms-p2p.js";
+import { fetchWsHubComsPeers } from "../../../extensions/coms/coms-registry.js";
 import { resetSessionBridge } from "../../../extensions/shared/session-bridge.js";
 import { withIsolatedComsEnv } from "../helpers/isolated-env.js";
 import { makeTempDir } from "../helpers/temp-dirs.js";
+import { useTestComsHub } from "../helpers/coms-ws-hub.js";
+
+const { getHub } = useTestComsHub();
 
 interface TestPeer {
 	name: string; sessionId: string; endpoint: string; registryFile: string;
@@ -62,17 +65,22 @@ async function startPeer(opts: { name: string; sessionId: string; project: strin
 	return { name: opts.name, sessionId: opts.sessionId, endpoint: self.endpoint, registryFile: self.registryFile, tools, handlers, messages, ctx, runtime, shutdown };
 }
 
-const readRegistry = (peer: TestPeer): { busy?: boolean; queue_depth?: number } => JSON.parse(readFileSync(peer.registryFile, "utf-8"));
+async function readHubPeer(peer: TestPeer): Promise<{ busy?: boolean; queue_depth?: number }> {
+	const peers = (await fetchWsHubComsPeers({ wsHubUrl: getHub().wsPeerUrl })) ?? [];
+	const found = peers.find((p) => p.coms_session_id === peer.sessionId);
+	return { busy: found?.busy, queue_depth: found?.queue_depth };
+}
 
-function pingAgentCard(endpoint: string): Promise<{ busy: boolean; queue_depth: number }> {
-	return new Promise((res, rej) => {
-		const sock = net.createConnection({ path: endpoint });
-		let buf = "";
-		const timer = setTimeout(() => { sock.destroy(); rej(new Error(`ping timeout ${endpoint}`)); }, 10_000);
-		sock.on("connect", () => sock.write(JSON.stringify({ type: "ping", msg_id: "p", sender_session: "probe", sender_endpoint: "", hops: 0, timestamp: new Date().toISOString() }) + "\n"));
-		sock.on("data", (c) => { buf += c.toString("utf-8"); const nl = buf.indexOf("\n"); if (nl >= 0) { clearTimeout(timer); sock.destroy(); res(JSON.parse(buf.slice(0, nl)).agent_card); } });
-		sock.on("error", (e) => { clearTimeout(timer); rej(e); });
-	});
+async function pingAgentCard(peer: TestPeer): Promise<{ busy: boolean; queue_depth: number }> {
+	const client = peer.runtime.getWsHubClient();
+	assert.ok(client && client.isConnected(), "wsHubClient connected");
+	const res: any = await client.rpc(
+		"coms",
+		"ping",
+		{ type: "ping", msg_id: "p", sender_session: "probe", sender_endpoint: "", hops: 0, timestamp: new Date().toISOString(), targetSessionId: peer.sessionId },
+		{ targetSessionId: peer.sessionId },
+	);
+	return res.agent_card;
 }
 
 async function waitUntil(pred: () => boolean | Promise<boolean>, timeoutMs = 4_000): Promise<void> {
@@ -87,34 +95,32 @@ describe("COMS busy reporting during non-inbound agent turns (#1466)", () => {
 		let idle = true;
 		const peer = await startPeer({ name: "worker", sessionId: "s-busy-1466", project: "p-1466", cwd: workspace, comsDir, isIdle: () => idle });
 
-		assert.equal(Boolean(readRegistry(peer).busy), false);
-		assert.equal((await pingAgentCard(peer.endpoint)).busy, false);
+		assert.equal(Boolean((await readHubPeer(peer)).busy), false);
+		assert.equal((await pingAgentCard(peer)).busy, false);
 
-		// before_agent_start marks registry, main card, and .ping worker card busy
+		// before_agent_start marks pi-ws-server presence and ping card busy
 		idle = false;
 		await peer.handlers.get("before_agent_start")!({}, peer.ctx);
-		assert.equal(readRegistry(peer).busy, true);
-		assert.equal((await pingAgentCard(peer.endpoint)).busy, true);
-		await waitUntil(async () => { try { return (await pingAgentCard(`${peer.endpoint}.ping`)).busy === true; } catch { return false; } });
+		await waitUntil(async () => (await readHubPeer(peer)).busy === true);
+		assert.equal((await pingAgentCard(peer)).busy, true);
 
 		// agent_end while isIdle() === false stays busy until agent_settled clears it
 		await peer.handlers.get("agent_start")!({}, peer.ctx);
 		await peer.handlers.get("agent_end")!({ messages: [] }, peer.ctx);
-		assert.equal(readRegistry(peer).busy, true);
-		assert.equal((await pingAgentCard(peer.endpoint)).busy, true);
+		await waitUntil(async () => (await readHubPeer(peer)).busy === true);
+		assert.equal((await pingAgentCard(peer)).busy, true);
 
 		idle = true;
 		await peer.handlers.get("agent_settled")!({}, peer.ctx);
-		assert.equal(readRegistry(peer).busy, false);
-		assert.equal((await pingAgentCard(peer.endpoint)).busy, false);
-		await waitUntil(async () => { try { return (await pingAgentCard(`${peer.endpoint}.ping`)).busy === false; } catch { return false; } });
+		await waitUntil(async () => (await readHubPeer(peer)).busy === false);
+		assert.equal((await pingAgentCard(peer)).busy, false);
 
 		// Self-heals when live ctx.isIdle reports true after a missed agent_end
 		idle = false;
 		await peer.handlers.get("agent_start")!({}, peer.ctx);
-		assert.equal((await pingAgentCard(peer.endpoint)).busy, true);
+		assert.equal((await pingAgentCard(peer)).busy, true);
 		idle = true;
-		assert.equal((await pingAgentCard(peer.endpoint)).busy, false);
+		assert.equal((await pingAgentCard(peer)).busy, false);
 
 		// Stop + restart resets busy to false
 		idle = false;
@@ -124,7 +130,7 @@ describe("COMS busy reporting during non-inbound agent turns (#1466)", () => {
 		assert.ok(restarted);
 		peer.registryFile = restarted.registryFile;
 		peer.endpoint = restarted.endpoint;
-		assert.equal(Boolean(readRegistry(peer).busy), false);
+		assert.equal(Boolean((await readHubPeer(peer)).busy), false);
 	});
 
 	it("preserves inbound reply capture and FIFO drain while non-inbound busy tracking toggles", async () => {
@@ -156,7 +162,7 @@ describe("COMS busy reporting during non-inbound agent turns (#1466)", () => {
 		await receiver.handlers.get("agent_end")!({ messages: [] }, receiver.ctx);
 		await waitUntil(async () => (await peerB.tools.get("coms_get").execute("g2", { msg_id: m2 })).details.status === "complete");
 		assert.equal((await peerB.tools.get("coms_get").execute("g2c", { msg_id: m2 })).details.response, "reply-2");
-		assert.equal(readRegistry(receiver).busy, false);
-		assert.equal(readRegistry(receiver).queue_depth, 0);
+		await waitUntil(async () => (await readHubPeer(receiver)).busy === false);
+		assert.equal((await readHubPeer(receiver)).queue_depth, 0);
 	});
 });

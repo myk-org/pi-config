@@ -305,6 +305,8 @@ async function setupComsRpcFixture() {
       deferred: false,
       comsDir,
       sessionId: comsSessionId,
+      wsHubUrl: `${base}/ws/peer`,
+      allowSubagentChild: true,
       registerSignalHandlers: false,
     });
     cleanups.push(() => runtime.stop());
@@ -321,15 +323,9 @@ async function setupComsRpcFixture() {
     return { fakePi, self };
   };
 
-  const targetPeer = await startPeer("remote-worker", peerDir, "target-pi-sid", "target-coms-sid");
+  // Start target peer over pi-ws-server with an unreachable cwd (zero local-disk registry files).
+  const targetPeer = await startPeer("remote-worker", "/nonexistent/remote-container-only", "target-pi-sid", "target-coms-sid");
   const senderPeer = await startPeer("lead", senderDir, "sender-pi-sid", "sender-coms-sid");
-
-  // Strip task_store_path & point target cwd to an unreachable path so any disk access fails.
-  const targetRegPath = path.join(comsDir, "projects", "test-proj", "agents", `${targetPeer.self.sessionId}.json`);
-  const targetReg = JSON.parse(fs.readFileSync(targetRegPath, "utf8"));
-  targetReg.cwd = "/nonexistent/remote-container-only";
-  targetReg.task_store_path = null;
-  fs.writeFileSync(targetRegPath, JSON.stringify(targetReg, null, 2));
 
   return { server, targetStore, targetPeer, senderPeer };
 }

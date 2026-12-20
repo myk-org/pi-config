@@ -252,16 +252,16 @@ The orchestrator auto-activates Pi's built-in `codemode` tool on `session_start`
 | Exposure | Tools | How the model reaches them |
 |---|---|---|
 | `model-only` | `ask_user`, `subagent` | Declared top-level to the LLM; never callable from inside QuickJS `codemode` scripts |
-| `codemode` | `memory` (7), `coms` (21), `tasks` (7), `trail` (7), `runtime` (7) | Called via `codemode` (`await tools.<name>(args)`, batchable with `Promise.allSettled`), grouped under named namespaces |
+| `codemode` | `memory` (7), `coms` (20), `tasks` (7), `trail` (7), `runtime` (7) | Called via `codemode` (`await tools.<name>(args)`, batchable with `Promise.allSettled`), grouped under named namespaces |
 | `deferred` | `skill_adopt`, `memory_dream`, `memory_consolidate`, `review_status` | 0 top-level and 0 inline tokens; callable via `codemode` and discoverable via `searchTools()` / `describeNamespace()` |
 
-### coms_* (21 tools, `coms` namespace)
+### coms_* (20 tools, `coms` namespace)
 
-Messaging, queue, and remote-task tools (`coms_list`, `coms_send`, `coms_get`, `coms_queue_*`, `coms_local_queue`, `coms_tasks_create`, `coms_task_*`) require active coms (`coms_start`) and return `"coms not active"` while inactive; remote-task tools (`coms_tasks_create`, `coms_task_*`) route strictly through `pi-ws-server` `task.*` RPC with zero local-disk fallback (failing closed if `pi-ws-server` is stopped). Peer-management tools (`coms_peers`, `coms_peer_spawn`, `coms_peer_kill`) work even when coms is inactive. See [Inter-Agent Communication](inter-agent-communication.html) for the protocol, peer discovery, and queue semantics.
+Messaging, queue, and remote-task tools (`coms_send`, `coms_broadcast`, `coms_get`, `coms_queue_*`, `coms_local_queue`, `coms_tasks_create`, `coms_task_*`) require active coms (`coms_start`) and return `"coms not active"` while inactive; remote-task tools (`coms_tasks_create`, `coms_task_*`) route strictly through `pi-ws-server` `task.*` RPC with zero local-disk fallback (failing closed if `pi-ws-server` is stopped). Peer-discovery and peer-management tools (`coms_peers`, `coms_peer_spawn`, `coms_peer_kill`) work even when coms is inactive. See [Inter-Agent Communication](inter-agent-communication.html) for the protocol, peer discovery, and queue semantics.
 
 | Tool | Purpose | Key parameters |
 |---|---|---|
-| `coms_list` | List discoverable peer agents with model and live context-window usage; no network ping needed | `project` (name or `"*"` for all, defaults to caller's project), `include_explicit` (include `--explicit` agents, default false) |
+| `coms_peers` | List live peers with full status (name, project, `session_id`, purpose, model, busy/idle, queue depth, live context %, pid, container/host runtime, cwd); works even when coms is inactive | `project` (name or `"*"` for all, defaults to caller's project), `name` (filter to one peer), `include_explicit` (include `--explicit` agents, default false) |
 | `coms_send` | Send a prompt to a peer; returns a `msg_id` on ack and the reply auto-delivers as a followUp | `target` (peer name — this project preferred, cross-project fallback — or session_id), `prompt`, `conversation_id`, `response_schema` (JSON Schema), `tasks[]` (`subject`, `description`) to create on the peer. Rejected: `clearPrevious` |
 | `coms_get` | Non-blocking poll of a pending `coms_send` reply: `pending`, `complete`, or `error` | `msg_id` (from `coms_send`) |
 | `coms_queue_inspect` | Preview your queued inbound messages on a peer before any destructive recovery; shows ids, sender, age, FIFO position, delivery state — never message bodies | `target` |
@@ -276,7 +276,6 @@ Messaging, queue, and remote-task tools (`coms_list`, `coms_send`, `coms_get`, `
 | `coms_task_update` | Update a peer task you created (`createdBy` must match) | `target`, `task_id`, `status` (`pending`/`in_progress`/`completed`/`deleted`), `subject`, `description`, `activeForm`, `owner`, `metadata` (merge; `null` deletes), `addBlocks[]`, `addBlockedBy[]` |
 | `coms_task_delete` | Delete a peer task you created; refused while the task is `in_progress` | `target`, `task_id` |
 | `coms_peer_spawn` | Spawn a supervised `pi --coms` worker peer; runtime isolation is controlled exclusively by global `coms_peer_sandbox` (`"off"` = native, `"podman"` = rootless Podman container; fails closed if Podman is unavailable) and cannot be overridden by the LLM | `cname`, `purpose`, `project`, `cwd` |
-| `coms_peers` | List live peers from the registry (defaults to current project; works when coms is inactive) | `project` (name or `"*"` for all), `name` |
 | `coms_peer_kill` | Stop a running supervised peer by name or all supervised peers in scope | `name`, `project`, `all` |
 
 `coms_send`'s description carries an explicit anti-loop warning: do not call it to reply to an inbound `[from <peer>]` message — the extension auto-captures your final assistant text as the reply.
