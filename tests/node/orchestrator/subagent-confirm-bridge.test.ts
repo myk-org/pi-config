@@ -199,6 +199,44 @@ describe("subagent confirmation bridge over pi-ws-server (#1879, #1891)", () => 
     ]);
   });
 
+  it("strips leading blank lines before prefixing subagent header", async () => {
+    const tmpDir = makeTempDir("scb-ws-compact-title-");
+    const { pi } = createMockPi();
+    const { ctx } = createInteractiveCtx(tmpDir, "parent-compact-title");
+    const wsClient = await connectParentPeer("parent-compact-title", tmpDir);
+    let capturedTitle = "";
+
+    const bridge = createSubagentConfirmBridgeServer(pi, {
+      getLiveCtx: () => ctx,
+      wsClient,
+      wsClientUrl: `${wsBaseUrl}/ws/client`,
+      bridgedUi: createMockBridgedUi(async (_c, title) => {
+        capturedTitle = title;
+        return "Yes — run once";
+      }),
+    });
+    openBridges.push(bridge);
+
+    const issued = bridge.issueToken({ agentName: "git-expert", mode: "async", cwd: tmpDir });
+    await bridge.whenReady();
+
+    const ui = createParentConfirmBridgeUi({
+      env: { PI_SUBAGENT_CHILD: "1", ...issued.env },
+      selectTimeoutMs: 5_000,
+    })!;
+    assert.ok(ui);
+
+    const choice = await ui.select(
+      "\n\n⚠️ Dangerous statement (of the full command):\n  git reset --hard HEAD",
+      ["Yes — run once", "No"],
+    );
+    assert.equal(choice, "Yes — run once");
+    assert.equal(
+      capturedTitle,
+      `[Subagent: git-expert · async · ${tmpDir}]\n⚠️ Dangerous statement (of the full command):\n  git reset --hard HEAD`,
+    );
+  });
+
   it("fails closed on revoked, unknown, or non-WS (legacy .sock) credentials", async () => {
     const tmpDir = makeTempDir("scb-ws-fail-closed-");
     const { pi } = createMockPi();

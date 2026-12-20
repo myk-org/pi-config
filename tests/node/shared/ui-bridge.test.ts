@@ -5,6 +5,8 @@ import { rmSync } from "node:fs";
 import { join } from "node:path";
 import { Container } from "@earendil-works/pi-tui";
 import {
+  QuestionViewport,
+  computeQuestionViewportCap,
   createBridgedUi,
   hasInteractiveTui,
   isBrowserDispatch,
@@ -352,32 +354,32 @@ describe("ui-bridge Container & header caching (#1313)", () => {
   });
 });
 
-describe("ui-bridge bounded viewport, on-demand filter, peek, and Esc cancel (#1317, #1313)", () => {
-  function fakeCtxWithRows(rows: number) {
-    const calls: CustomCall[] = [];
-    let termRows = rows;
-    return {
-      hasUI: true,
-      ui: {
-        custom: (render: any) =>
-          new Promise((resolve) => {
-            const call: CustomCall = { render, done: resolve, component: null } as any;
-            calls.push(call);
-            const terminal = { columns: 80 };
-            Object.defineProperty(terminal, "rows", { get: () => termRows, configurable: true });
-            call.component = render(
-              { requestRender: () => {}, terminal },
-              { fg: (_c: string, s: string) => s },
-              {},
-              (v: any) => resolve(v),
-            );
-          }),
-      },
-      calls,
-      setRows: (next: number) => { termRows = next; },
-    };
-  }
+function fakeCtxWithRows(rows: number) {
+  const calls: CustomCall[] = [];
+  let termRows = rows;
+  return {
+    hasUI: true,
+    ui: {
+      custom: (render: any) =>
+        new Promise((resolve) => {
+          const call: CustomCall = { render, done: resolve, component: null } as any;
+          calls.push(call);
+          const terminal = { columns: 80 };
+          Object.defineProperty(terminal, "rows", { get: () => termRows, configurable: true });
+          call.component = render(
+            { requestRender: () => {}, terminal },
+            { fg: (_c: string, s: string) => s },
+            {},
+            (v: any) => resolve(v),
+          );
+        }),
+    },
+    calls,
+    setRows: (next: number) => { termRows = next; },
+  };
+}
 
+describe("ui-bridge bounded viewport, on-demand filter, peek, and Esc cancel (#1317, #1313)", () => {
   it("bounds a 25-line title in select mode so all options stay visible", async () => {
     const pi = fakePi();
     const ctx = fakeCtxWithRows(35);
@@ -389,11 +391,11 @@ describe("ui-bridge bounded viewport, on-demand filter, peek, and Esc cancel (#1
 
     const lines = comp.render(80);
     const joined = lines.join("\n");
-    assert.match(joined, /lines 1–4 of 25/);
+    assert.match(joined, /lines 1–14 of 25/);
     for (const opt of options) {
       assert.match(joined, new RegExp(opt));
     }
-    assert.ok(lines.length <= 16, `expected compact height <= 16 lines, got ${lines.length}`);
+    assert.ok(lines.length <= 25, `expected compact height <= 25 lines, got ${lines.length}`);
 
     comp.handleInput("\x1b");
     assert.equal(await p, undefined);
@@ -474,16 +476,16 @@ describe("ui-bridge bounded viewport, on-demand filter, peek, and Esc cancel (#1
     const pi = fakePi();
     const ctx = fakeCtxWithRows(35);
     const bridged = createBridgedUi(pi as any);
-    const longTitle = Array.from({ length: 12 }, (_, i) => `Detail ${i + 1}`).join("\n");
+    const longTitle = Array.from({ length: 20 }, (_, i) => `Detail ${i + 1}`).join("\n");
     const p = bridged.select(ctx as any, longTitle, ["run once", "no"]);
     const comp = ctx.calls[0].component;
 
     const frame = comp.render(80).join("\n");
-    assert.match(frame, /lines 1–4 of 12 · shift\+↑↓\/pgup\/pgdn scroll/);
+    assert.match(frame, /lines 1–14 of 20 · shift\+↑↓\/pgup\/pgdn scroll/);
     assert.doesNotMatch(frame, /ctrl\+e/i);
 
     comp.handleInput("\x05");
-    assert.doesNotMatch(comp.render(80).join("\n"), /Detail 12/);
+    assert.doesNotMatch(comp.render(80).join("\n"), /Detail 20/);
 
     comp.handleInput("\x1b");
     assert.equal(await p, undefined);
@@ -591,14 +593,14 @@ describe("ui-bridge bounded viewport, on-demand filter, peek, and Esc cancel (#1
     const pi = fakePi();
     const ctx = fakeCtxWithRows(35);
     const bridged = createBridgedUi(pi as any);
-    const longTitle = Array.from({ length: 12 }, (_, i) => `Prompt line ${i + 1}`).join("\n");
+    const longTitle = Array.from({ length: 20 }, (_, i) => `Prompt line ${i + 1}`).join("\n");
     const p = bridged.input(ctx as any, longTitle);
     const comp = ctx.calls[0].component;
 
-    assert.match(comp.render(60).join("\n"), /lines 1–4 of 12/);
+    assert.match(comp.render(60).join("\n"), /lines 1–14 of 20/);
 
     ctx.setRows(20);
-    assert.match(comp.render(60).join("\n"), /lines 1–3 of 12/);
+    assert.match(comp.render(60).join("\n"), /lines 1–8 of 20/);
 
     comp.handleInput("\x1b");
     assert.equal(await p, undefined);
@@ -608,14 +610,75 @@ describe("ui-bridge bounded viewport, on-demand filter, peek, and Esc cancel (#1
     const pi = fakePi();
     const ctx = fakeCtxWithRows(35);
     const bridged = createBridgedUi(pi as any);
-    const longTitle = Array.from({ length: 12 }, (_, i) => `Prompt line ${i + 1}`).join("\n");
+    const longTitle = Array.from({ length: 20 }, (_, i) => `Prompt line ${i + 1}`).join("\n");
     const p = bridged.select(ctx as any, longTitle, ["Yes", "No"]);
     const comp = ctx.calls[0].component;
 
-    assert.match(comp.render(60).join("\n"), /lines 1–4 of 12/);
+    assert.match(comp.render(60).join("\n"), /lines 1–14 of 20/);
 
     ctx.setRows(20);
-    assert.match(comp.render(60).join("\n"), /lines 1–3 of 12/);
+    assert.match(comp.render(60).join("\n"), /lines 1–8 of 20/);
+
+    comp.handleInput("\x1b");
+    assert.equal(await p, undefined);
+  });
+});
+
+describe("question viewport approval UX (#1931)", () => {
+  it("allocates 12 viewport lines on a 30-row terminal", () => {
+    assert.equal(computeQuestionViewportCap(30), 12);
+    assert.equal(computeQuestionViewportCap(24), 9);
+  });
+
+  it("shows full subagent dangerous command above the fold at 30 rows", () => {
+    const prompt = [
+      "[Subagent: git-expert · async · /repo]",
+      "⚠️ Dangerous statement (of the full command):",
+      "  git -C .worktrees/feat-issue-1895-remote-machines reset --hard HEAD",
+      "    ↳ git reset --hard — discards uncommitted changes",
+      "      · can be lost: uncommitted edits",
+      "      · approval covers: this exact command",
+      "",
+      "What each answer grants:",
+      "  • run once",
+      "  • this session",
+      "  • this project",
+      "  • everywhere",
+      "",
+      "Allow?",
+    ].join("\n");
+    const viewport = new QuestionViewport(
+      prompt,
+      () => 30,
+      { fg: (_c: string, s: string) => s },
+      () => true,
+      "accent",
+    );
+    const joined = viewport.render(80).join("\n");
+    assert.ok(joined.includes("git -C .worktrees/feat-issue-1895-remote-machines reset --hard HEAD"));
+    assert.ok(joined.includes("--hard HEAD"));
+  });
+
+  it("keeps options visible below expanded question viewport on a 24-row terminal", async () => {
+    const pi = fakePi();
+    const ctx = fakeCtxWithRows(24);
+    const bridged = createBridgedUi(pi as any);
+    const longTitle = Array.from({ length: 20 }, (_, i) => `Prompt line ${i + 1}`).join("\n");
+    const options = [
+      "Yes — run once",
+      "Allow for this session",
+      "Always allow (this project)",
+      "Always allow (everywhere)",
+      "No",
+    ];
+    const p = bridged.select(ctx as any, longTitle, options);
+    const comp = ctx.calls[0].component;
+
+    const lines = comp.render(80);
+    const joined = lines.join("\n");
+    assert.ok(lines.length <= 24, `expected rendered height <= 24 rows, got ${lines.length}`);
+    assert.ok(joined.includes("Yes — run once"));
+    assert.ok(joined.includes("esc cancel"));
 
     comp.handleInput("\x1b");
     assert.equal(await p, undefined);

@@ -41,11 +41,11 @@ const log = createLogger("ui-bridge");
 export const FILTER_AUTO_SHOW_THRESHOLD = 6;
 
 export function computeQuestionViewportCap(termRows: number): number {
-  return Math.max(3, Math.min(5, Math.floor(termRows * 0.14)));
+  return Math.max(6, Math.min(18, Math.floor(termRows * 0.4)));
 }
 
 export function computeBoxHeightBudget(termRows: number): number {
-  return Math.max(10, Math.floor(termRows * 0.4));
+  return Math.max(12, Math.floor(termRows * 0.7));
 }
 
 export function computeSelectMaxVisible(

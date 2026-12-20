@@ -127,21 +127,23 @@ describe("ask_user tool registration & sizing helpers", () => {
     assert.equal(tool.executionMode, "sequential");
   });
 
-  it("caps question viewport to ~14% of terminal height clamped to 3..5", () => {
-    assert.equal(computeQuestionViewportCap(10), 3);
-    assert.equal(computeQuestionViewportCap(20), 3);
-    assert.equal(computeQuestionViewportCap(24), 3);
-    assert.equal(computeQuestionViewportCap(30), 4);
-    assert.equal(computeQuestionViewportCap(35), 4);
-    assert.equal(computeQuestionViewportCap(40), 5);
-    assert.equal(computeQuestionViewportCap(60), 5);
+  it("caps question viewport to ~40% of terminal height clamped to 6..18", () => {
+    assert.equal(computeQuestionViewportCap(10), 6);
+    assert.equal(computeQuestionViewportCap(20), 8);
+    assert.equal(computeQuestionViewportCap(24), 9);
+    assert.equal(computeQuestionViewportCap(30), 12);
+    assert.equal(computeQuestionViewportCap(35), 14);
+    assert.equal(computeQuestionViewportCap(40), 16);
+    assert.equal(computeQuestionViewportCap(50), 18);
+    assert.equal(computeQuestionViewportCap(60), 18);
   });
 
-  it("caps total box height budget to ~40% of terminal height with a 10-row floor", () => {
-    assert.equal(computeBoxHeightBudget(10), 10);
-    assert.equal(computeBoxHeightBudget(20), 10);
-    assert.equal(computeBoxHeightBudget(35), 14);
-    assert.equal(computeBoxHeightBudget(50), 20);
+  it("caps total box height budget to ~70% of terminal height with a 12-row floor", () => {
+    assert.equal(computeBoxHeightBudget(10), 12);
+    assert.equal(computeBoxHeightBudget(20), 14);
+    assert.equal(computeBoxHeightBudget(24), 16);
+    assert.equal(computeBoxHeightBudget(35), 24);
+    assert.equal(computeBoxHeightBudget(50), 35);
   });
 
   it("sizes SelectList maxVisible dynamically to terminal height", () => {
@@ -155,10 +157,10 @@ describe("ask_user tool registration & sizing helpers", () => {
   });
 
   it("shrinks SelectList maxVisible to fit remaining box height budget when reserved rows are given", () => {
-    // On 35 rows, boxBudget = 14, byRatio = 8; with 10 reserved rows, remaining = 4
-    assert.equal(computeSelectMaxVisible(20, 35, 10), 4);
+    // On 35 rows, boxBudget = 24, byRatio = 8; with 20 reserved rows, remaining = 4
+    assert.equal(computeSelectMaxVisible(20, 35, 20), 4);
     // Floor stays at 3 even when reserved rows fill the budget
-    assert.equal(computeSelectMaxVisible(20, 35, 14), 3);
+    assert.equal(computeSelectMaxVisible(20, 35, 24), 3);
   });
 
   it("preserves headless COMS fallback when ctx.hasUI is false", async () => {
@@ -201,20 +203,20 @@ describe("ask_user question viewport and scrolling (#1317)", () => {
   });
 
   const makeLongQuestion = () =>
-    Array.from({ length: 16 }, (_, i) => `Line ${i + 1}: detail about change`).join("\n");
+    Array.from({ length: 32 }, (_, i) => `Line ${i + 1}: detail about change`).join("\n");
 
-  it("bounds overflowing questions to the 4-line viewport cap on a 35-row terminal", async () => {
+  it("bounds overflowing questions to the 14-line viewport cap on a 35-row terminal", async () => {
     const h = mountAskUser(
       { question: makeLongQuestion(), options: ["Approve", "Reject"] },
       { rows: 35 },
     );
 
-    // On 35-row terminal, cap = 4 lines
+    // On 35-row terminal, cap = 14 lines
     const initial = h.component.render(60).join("\n");
     assert.match(initial, /Line 1: detail/);
-    assert.match(initial, /Line 4: detail/);
-    assert.doesNotMatch(initial, /Line 5: detail/);
-    assert.match(initial, /lines 1–4 of 16/);
+    assert.match(initial, /Line 14: detail/);
+    assert.doesNotMatch(initial, /Line 15: detail/);
+    assert.match(initial, /lines 1–14 of 32/);
 
     h.component.handleInput("\x1b");
     const res = await h.resultPromise;
@@ -233,13 +235,13 @@ describe("ask_user question viewport and scrolling (#1317)", () => {
     const afterShiftDown = h.component.render(60).join("\n");
     assert.doesNotMatch(afterShiftDown, /Line 1: detail/);
     assert.match(afterShiftDown, /Line 2: detail/);
-    assert.match(afterShiftDown, /Line 5: detail/);
-    assert.match(afterShiftDown, /lines 2–5 of 16/);
+    assert.match(afterShiftDown, /Line 15: detail/);
+    assert.match(afterShiftDown, /lines 2–15 of 32/);
 
     // Shift+Up scrolls back up by 1 line
     h.component.handleInput("\x1b[1;2A");
     const afterShiftUp = h.component.render(60).join("\n");
-    assert.match(afterShiftUp, /lines 1–4 of 16/);
+    assert.match(afterShiftUp, /lines 1–14 of 32/);
 
     h.component.handleInput("\x1b");
     await h.resultPromise;
@@ -252,15 +254,15 @@ describe("ask_user question viewport and scrolling (#1317)", () => {
     );
     h.component.render(60);
 
-    // PgDn scrolls by a page (cap - 1 = 3 lines -> lines 4-7)
+    // PgDn scrolls by a page (cap - 1 = 13 lines -> lines 14-27)
     h.component.handleInput("\x1b[6~");
     const afterPgDn = h.component.render(60).join("\n");
-    assert.match(afterPgDn, /lines 4–7 of 16/);
+    assert.match(afterPgDn, /lines 14–27 of 32/);
 
-    // PgUp scrolls back to lines 1-4
+    // PgUp scrolls back to lines 1-14
     h.component.handleInput("\x1b[5~");
     const afterPgUp = h.component.render(60).join("\n");
-    assert.match(afterPgUp, /lines 1–4 of 16/);
+    assert.match(afterPgUp, /lines 1–14 of 32/);
 
     h.component.handleInput("\x1b");
     await h.resultPromise;
@@ -272,13 +274,13 @@ describe("ask_user question viewport and scrolling (#1317)", () => {
       { rows: 35 },
     );
     const initial = h.component.render(60).join("\n");
-    assert.match(initial, /lines 1–4 of 16 · shift\+↑↓\/pgup\/pgdn scroll/);
+    assert.match(initial, /lines 1–14 of 32 · shift\+↑↓\/pgup\/pgdn scroll/);
     assert.doesNotMatch(initial, /ctrl\+e/i);
 
     h.component.handleInput("\x05");
     const afterCtrlE = h.component.render(60).join("\n");
-    assert.doesNotMatch(afterCtrlE, /Line 16: detail/);
-    assert.match(afterCtrlE, /lines 1–4 of 16/);
+    assert.doesNotMatch(afterCtrlE, /Line 32: detail/);
+    assert.match(afterCtrlE, /lines 1–14 of 32/);
 
     h.component.handleInput("\x1b");
     await h.resultPromise;
@@ -369,17 +371,17 @@ describe("ask_user filter visibility and dynamic list height (#1317)", () => {
     const options = Array.from({ length: 18 }, (_, i) => `Option ${i + 1}`);
     const h = mountAskUser({ question: "Many choices", options }, { rows: 35 });
 
-    // 35 rows -> boxBudget = 14, reservedRows = 6 (2 borders + 2 question + 1 filter + 1 help) -> maxVisible = 8
+    // 35 rows -> boxBudget = 24, reservedRows = 6 (2 borders + 2 question + 1 filter + 1 help) -> byRatio = 8 -> maxVisible = 8
     const lines = h.component.render(70);
     const optionLines = lines.filter((line: string) => /Option \d+/.test(line));
     assert.equal(optionLines.length, 8);
     assert.match(lines.join("\n"), /\(1\/19\)/);
 
-    // Resize terminal to 20 rows -> boxBudget = 10, reservedRows = 6 -> maxVisible = 4
+    // Resize terminal to 20 rows -> boxBudget = 14, reservedRows = 6 -> remaining = 8, byRatio = 5 -> maxVisible = 5
     h.setTermRows(20);
     const mediumLines = h.component.render(70);
     const mediumOptionLines = mediumLines.filter((line: string) => /Option \d+/.test(line));
-    assert.equal(mediumOptionLines.length, 4);
+    assert.equal(mediumOptionLines.length, 5);
 
     // Resize terminal to 12 rows -> byRatio = 3 -> maxVisible = 3
     h.setTermRows(12);
@@ -392,13 +394,13 @@ describe("ask_user filter visibility and dynamic list height (#1317)", () => {
   });
 
   it("keeps total rendered height compact on a 35-row terminal with a long question", async () => {
-    const longQuestion = Array.from({ length: 10 }, (_, i) => `Detail line ${i + 1}`).join("\n");
+    const longQuestion = Array.from({ length: 20 }, (_, i) => `Detail line ${i + 1}`).join("\n");
     const options = Array.from({ length: 12 }, (_, i) => `Choice ${i + 1}`);
     const h = mountAskUser({ question: longQuestion, options }, { rows: 35 });
 
     const lines = h.component.render(70);
-    // 4 question + 1 indicator + 1 blank + 1 filter + 4 list + 1 scroll info + 1 help + 2 borders = 15 lines
-    assert.ok(lines.length <= 15, `expected <= 15 lines on 35-row terminal, got ${lines.length}`);
+    // 14 question + 1 indicator + 1 blank + 1 filter + 4 list + 1 scroll info + 1 help + 2 borders = 25 lines
+    assert.ok(lines.length <= 25, `expected <= 25 lines on 35-row terminal, got ${lines.length}`);
 
     h.component.handleInput("\x1b");
     await h.resultPromise;
@@ -452,17 +454,18 @@ describe("ask_user truncated option preview (#1317)", () => {
   });
 
   it("reserves OptionPreview height when allocating SelectList rows for a long highlighted option", async () => {
+    const question = Array.from({ length: 10 }, (_, i) => `Line ${i + 1}`).join("\n");
     const longOpt = Array.from({ length: 12 }, (_, i) => `detail-word-${i + 1}`).join(" ");
     const shortOpts = Array.from({ length: 10 }, (_, i) => `Opt ${i + 1}`);
     const h = mountAskUser(
-      { question: "Choose", options: [longOpt, ...shortOpts] },
+      { question, options: [longOpt, ...shortOpts] },
       { rows: 35 },
     );
 
-    // Highlighted longOpt wraps into 4 preview lines on 35-row terminal -> SelectList shrinks to stay within budget
+    // Highlighted longOpt wraps into 4 preview lines on 35-row terminal -> SelectList shrinks (8 -> 5) to stay within budget
     const withPreview = h.component.render(50);
     const listRowsWithPreview = withPreview.filter((l: string) => /^\s*(→ )?(detail-word-|Opt |✎)/.test(l)).length;
-    assert.ok(withPreview.length <= 16, `expected compact height <= 16 with preview, got ${withPreview.length}`);
+    assert.ok(withPreview.length <= 26, `expected compact height <= 26 with preview, got ${withPreview.length}`);
 
     // Move to a short option -> preview disappears and SelectList grows to use reclaimed rows
     h.component.handleInput("\x1b[B");
@@ -478,28 +481,28 @@ describe("ask_user truncated option preview (#1317)", () => {
   });
 
   it("refreshes input mode viewport when terminal height changes at the same width", async () => {
-    const longQuestion = Array.from({ length: 12 }, (_, i) => `Q line ${i + 1}`).join("\n");
+    const longQuestion = Array.from({ length: 20 }, (_, i) => `Q line ${i + 1}`).join("\n");
     const h = mountAskUser({ question: longQuestion }, { rows: 35 });
 
-    assert.match(h.component.render(60).join("\n"), /lines 1–4 of 12/);
+    assert.match(h.component.render(60).join("\n"), /lines 1–14 of 20/);
 
-    // Height-only resize at identical width 60: cap drops from 4 to 3
+    // Height-only resize at identical width 60: cap drops from 14 to 8
     h.setTermRows(20);
-    assert.match(h.component.render(60).join("\n"), /lines 1–3 of 12/);
+    assert.match(h.component.render(60).join("\n"), /lines 1–8 of 20/);
 
     h.component.handleInput("\x1b");
     await h.resultPromise;
   });
 
   it("refreshes select mode viewport when terminal height changes at the same width without changing list rows", async () => {
-    const longQuestion = Array.from({ length: 12 }, (_, i) => `Q line ${i + 1}`).join("\n");
+    const longQuestion = Array.from({ length: 20 }, (_, i) => `Q line ${i + 1}`).join("\n");
     // Only 2 options (+ Other = 3 items), so SelectList maxVisible stays 3 across both heights
     const h = mountAskUser({ question: longQuestion, options: ["Yes", "No"] }, { rows: 35 });
 
-    assert.match(h.component.render(60).join("\n"), /lines 1–4 of 12/);
+    assert.match(h.component.render(60).join("\n"), /lines 1–14 of 20/);
 
     h.setTermRows(20);
-    assert.match(h.component.render(60).join("\n"), /lines 1–3 of 12/);
+    assert.match(h.component.render(60).join("\n"), /lines 1–8 of 20/);
 
     h.component.handleInput("\x1b");
     await h.resultPromise;
@@ -572,7 +575,7 @@ describe("ask_user multi-line Editor free-text mode (#1317)", () => {
     h.component.handleInput("!");
 
     const frame = h.component.render(60).join("\n");
-    assert.match(frame, /lines 1–4 of 16/);
+    assert.match(frame, /lines 1–14 of 16/);
     assert.doesNotMatch(frame, /\(expanded\)/);
 
     h.component.handleInput("\r");
@@ -594,13 +597,13 @@ describe("ask_user multi-line Editor free-text mode (#1317)", () => {
     h.component.handleInput("\x1b[5~");
     h.component.handleInput("*");
     const afterPgUp = h.component.render(60).join("\n");
-    assert.match(afterPgUp, /lines 1–3 of 16/);
+    assert.match(afterPgUp, /lines 1–8 of 16/);
 
     // PageDown moves cursor back down 6 lines to L8 (index 7) without scrolling the question
     h.component.handleInput("\x1b[6~");
     h.component.handleInput("#");
     const afterPgDn = h.component.render(60).join("\n");
-    assert.match(afterPgDn, /lines 1–3 of 16/);
+    assert.match(afterPgDn, /lines 1–8 of 16/);
 
     h.component.handleInput("\r");
     const res = await h.resultPromise;
