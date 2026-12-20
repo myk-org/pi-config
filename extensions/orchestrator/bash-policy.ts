@@ -4333,6 +4333,81 @@ function extractRawSubshellBodies(cmd: string): string[] {
   return bodies;
 }
 
+/** Tokenize a GNU `env -S` / `--split-string` argument honoring whitespace (including newlines), quotes, and `\_` separators. */
+function tokenizeEnvSplitString(input: string): string[] {
+  const tokens: string[] = [];
+  let cur = "";
+  let hasTok = false;
+  let quote: "'" | '"' | null = null;
+  for (let i = 0; i < input.length; i++) {
+    const ch = input[i]!;
+    if (quote !== null) {
+      if (ch === "\\" && i + 1 < input.length) {
+        const next = input[i + 1]!;
+        if (next === quote || next === "\\") {
+          cur += next;
+          i++;
+          continue;
+        }
+        if (quote === '"') {
+          if (next === "_") { cur += " "; i++; continue; }
+          if (next === "n") { cur += "\n"; i++; continue; }
+          if (next === "t") { cur += "\t"; i++; continue; }
+          if (next === "r") { cur += "\r"; i++; continue; }
+          if (next === "f") { cur += "\f"; i++; continue; }
+          if (next === "v") { cur += "\v"; i++; continue; }
+          if (next === "$" || next === "`") { cur += next; i++; continue; }
+        }
+      }
+      if (ch === quote) {
+        quote = null;
+        continue;
+      }
+      cur += ch;
+      continue;
+    }
+    if (/\s/.test(ch)) {
+      if (hasTok) {
+        tokens.push(cur);
+        cur = "";
+        hasTok = false;
+      }
+      continue;
+    }
+    if (ch === "#" && !hasTok) {
+      break;
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+      hasTok = true;
+      continue;
+    }
+    if (ch === "\\" && i + 1 < input.length) {
+      const next = input[i + 1]!;
+      if (next === "_") {
+        if (hasTok) {
+          tokens.push(cur);
+          cur = "";
+          hasTok = false;
+        }
+        i++;
+        continue;
+      }
+      if (next === "c") {
+        break;
+      }
+      hasTok = true;
+      cur += next === "n" ? "\n" : next === "t" ? "\t" : next === "r" ? "\r" : next;
+      i++;
+      continue;
+    }
+    hasTok = true;
+    cur += ch;
+  }
+  if (hasTok) tokens.push(cur);
+  return tokens;
+}
+
 /** Extract shell-executed script payloads from `bash -c '...'`, `sh -c '...'`, `eval '...'`, and subshells. */
 function extractNestedShellScriptsForRemoteExec(cmd: string): string[] {
   const scripts: string[] = [];
@@ -4403,8 +4478,7 @@ function extractNestedShellScriptsForRemoteExec(cmd: string): string[] {
             if (splitArg !== null) {
               if (envSplitCount < 4) {
                 envSplitCount++;
-                const splitPipeTokens = tokenizeRemotePipeSegment(splitArg);
-                const splitTokens = splitPipeTokens ? splitPipeTokens.map((t) => t.value) : tokenize(splitArg);
+                const splitTokens = tokenizeEnvSplitString(splitArg);
                 tokens.splice(idx, replaceCount, ...splitTokens);
                 continue;
               }
