@@ -240,7 +240,8 @@ function createConfirmPromptHandler(
 
         const headerAgent = sanitizeBridgeText(agentName, 128, false);
         const headerCwd = sanitizeBridgeText(cwd, 512, false);
-        const prefixedTitle = `[Subagent: ${headerAgent} · ${mode} · ${headerCwd}]\n${rawTitle}`;
+        const compactTitle = rawTitle.replace(/^(?:[ \t]*\r?\n)+/, "");
+        const prefixedTitle = `[Subagent: ${headerAgent} · ${mode} · ${headerCwd}]\n${compactTitle}`;
         const promptAc = new AbortController();
         const promptEntry = { tokenId, ac: promptAc };
         state.activePrompts.add(promptEntry);

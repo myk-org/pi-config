@@ -23,6 +23,7 @@ import {
   evaluateBashPolicy,
   evaluateFileWritePolicy,
   executableText,
+  handleDecisionFlaggedDangerousBash,
   resolveCommentSignatureModelId,
   resolveCommitTrailerModelId,
   segmentRunsGit,
@@ -479,8 +480,8 @@ describe("approval-hmac-key & state.db protected storage guard (#1495)", () => {
   });
 });
 
-describe("dangerous command approval prompt formatting (#1601)", () => {
-  it("renders single-statement, multi-statement, and widened backtick fences at the top of the prompt", async () => {
+describe("dangerous command approval prompt formatting (#1601, #1931)", () => {
+  it("wraps dangerous-statement prompts in shell fences immediately below header", async () => {
     const dir = makeTempDir("pi-bash-policy-1601-");
     const captureTitle = async (command: string): Promise<string> => {
       let seen = "";
@@ -499,16 +500,102 @@ describe("dangerous command approval prompt formatting (#1601)", () => {
       return seen;
     };
 
-    const single = await captureTitle("rm -rf /var/lib/old-cache-data");
-    assert.ok(single.startsWith("⚠️ Dangerous statement (of the full command):\n\n```sh\nrm -rf /var/lib/old-cache-data\n```\n\n"));
-    assert.ok(single.indexOf("```sh") < single.indexOf("What each answer grants:"));
+    const singleCmd = "rm -rf /var/lib/old-cache-data";
+    const single = await captureTitle(singleCmd);
+    const singleFence = `\`\`\`sh\n${singleCmd}\n\`\`\``;
+    assert.ok(single.startsWith(`⚠️ Dangerous statement (of the full command):\n${singleFence}\n↳ `), single);
+    assert.equal(single.includes("What each answer grants:"), false, single);
+    assert.equal(single.split(singleCmd).length - 1, 1, single);
 
     const multi = await captureTitle("rm -rf /var/lib/a && sudo systemctl restart nginx");
-    assert.ok(multi.startsWith("⚠️ Dangerous statements (of the full command):\n\n```sh\nrm -rf /var/lib/a\nsudo systemctl restart nginx\n```\n\n"));
+    assert.ok(
+      multi.startsWith(
+        "⚠️ Dangerous statements (of the full command):\n```sh\nrm -rf /var/lib/a\nsudo systemctl restart nginx\n```\n\n",
+      ),
+      multi,
+    );
+    assert.equal(multi.includes("What each answer grants:"), false, multi);
 
     const ticksCmd = 'bash -c \'printf "```"\'';
     const widened = await captureTitle(ticksCmd);
-    assert.ok(widened.startsWith(`⚠️ Dangerous statement (of the full command):\n\n\`\`\`\`sh\n${ticksCmd}\n\`\`\`\`\n\n`));
+    assert.ok(
+      widened.startsWith(`⚠️ Dangerous statement (of the full command):\n\`\`\`\`sh\n${ticksCmd}\n\`\`\`\`\n↳ `),
+      widened,
+    );
+  });
+
+  it("indents every line of multiline dangerous statements in explanation list", async () => {
+    const dir = makeTempDir("pi-bash-policy-1931-multiline-");
+    let seenTitle = "";
+    const res = await evaluateBashPolicy({
+      command: "rm -rf /var/lib/a && bash -c 'echo a\nsudo systemctl restart nginx'",
+      cwd: dir,
+      ui: {
+        select: async (title) => {
+          seenTitle = title;
+          return "No";
+        },
+        notify: () => {},
+      },
+    });
+    assert.equal(res.action, "block");
+    const fenceClose = seenTitle.indexOf("\n```\n\n");
+    assert.ok(fenceClose !== -1, seenTitle);
+    const explanationSection = seenTitle.slice(fenceClose + "\n```\n\n".length);
+    assert.ok(explanationSection.includes("\n  sudo systemctl restart nginx'\n"), explanationSection);
+    for (const line of explanationSection.split("\n")) {
+      assert.ok(line.startsWith("  "), `expected indented explanation line, got: ${JSON.stringify(line)}`);
+    }
+  });
+
+  it("prints single dangerous command only once without grants boilerplate", async () => {
+    const dir = makeTempDir("pi-bash-policy-1936-single-");
+    const cmd = "git -C .pi/tmp/harmless-approval-preview-does-not-exist reset --hard HEAD";
+    let seenTitle = "";
+    const res = await evaluateBashPolicy({
+      command: cmd,
+      cwd: dir,
+      inContainer: false,
+      isSubagentChild: true,
+      agentName: "git-expert",
+      ui: {
+        select: async (title) => {
+          seenTitle = title;
+          return "No";
+        },
+        notify: () => {},
+      },
+    });
+    assert.equal(res.action, "block");
+    assert.equal(seenTitle.split(cmd).length - 1, 1, seenTitle);
+    assert.equal(seenTitle.includes("What each answer grants:"), false, seenTitle);
+  });
+
+  it("wraps decision-flagged command in shell fence immediately below header", async () => {
+    const dir = makeTempDir("pi-bash-policy-1931-decision-");
+    let seenTitle = "";
+    const res = await handleDecisionFlaggedDangerousBash({
+      command: "echo wipe-target --all",
+      cwd: dir,
+      sessionId: null,
+      provider: "test-provider",
+      model: "test-model",
+      probability: 0.92,
+      ui: {
+        select: async (title) => {
+          seenTitle = title;
+          return "No";
+        },
+        notify: () => {},
+      },
+    });
+    assert.ok(res && "block" in res && res.block);
+    const lines = seenTitle.split("\n");
+    assert.match(lines[0] ?? "", /^⚠️ Potentially dangerous bash command flagged/);
+    assert.equal(lines[1], "```sh");
+    assert.equal(lines[2], "echo wipe-target --all");
+    assert.equal(lines[3], "```");
+    assert.equal(lines[4], "Allow?");
   });
 });
 
@@ -594,7 +681,10 @@ describe("splitBashStatements subshell grouping & allowlist matching (#1733)", (
       },
     });
     assert.equal(promptRes.action, "block");
-    assert.ok(seenTitle.includes("```sh\nbash development/other.sh\n```"), seenTitle);
+    assert.ok(
+      seenTitle.startsWith("⚠️ Dangerous statement (of the full command):\n```sh\nbash development/other.sh\n```\n↳ "),
+      seenTitle,
+    );
   });
 
   it("allows arithmetic ((bash)) expressions without false bare-shell prompts", async () => {
