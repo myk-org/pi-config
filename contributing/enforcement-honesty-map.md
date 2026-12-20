@@ -72,14 +72,18 @@ Declares what is actually code-enforced versus prompt-only. A tier is about
   after prompting, and returning parent AFK deferral notes. Bridge setup errors degrade cleanly to
   headless fail-closed spawns; headless parents, background spawns, nested children, and any
   transport/auth error fail closed (`undefined`); `ask_user` remains blocked in subagents.
-- Remote script exec blocks (`remote_script_exec` in Stage B `bash-decision-stage.ts`, with static fallback
-  `checkRemoteExecBlock` in `bash-policy.ts` via `evaluateBashStageBStatic` when `decision_model_enabled: false`
-  or on decision-model error/timeout): blocks `curl \| bash`,
-  `eval $(curl)`, nested `$(bash -c "$(curl)")`, prefix assignments (`VAR=$(curl) cmd`), and path-prefixed exec
-  (`/bin/bash -c`), while allowing a safe `VAR=$(curl ...)` capture followed by an unrelated interpreter/`eval` call
-  (still blocking if exec consumes the captured var or reads untrackable stdin/file input), allowing purely local
-  scripts whose single-quoted literals mention `curl`/`wget` or contain JS template backticks (e.g.
-  ``node -e 'const s = `curl ...`;'``), and allowing `curl`/`wget`
+- Remote script exec blocks (`remote_script_exec` in Stage B `bash-decision-stage.ts`, with deterministic static
+  fallback `checkRemoteExecBlock` in `bash-policy.ts` via `evaluateBashStageBStatic` when `decision_model_enabled: false`
+  or on decision-model error/timeout/malformed answer): when `decision_model_enabled: true`, the Stage B decision model
+  verdict for `remote_script_exec` is authoritative on success (matching `outside_cwd`, `dangerous_command`, and
+  `settings_or_restricted` so static regexes never override semantic classification; honest limit: an adversarial or
+  erroneous model miss at `p < 0.5` is not second-guessed by the static regex path). When running static
+  `checkRemoteExecBlock`, blocks `curl \| bash`, `eval $(curl)`, nested `$(bash -c "$(curl)")`, shell-executed
+  single-quoted scripts (`bash -c 'curl ... | sh'`, `sh -c 'bash <(curl ...)'`, `eval '$(curl ...)'`), prefix
+  assignments (`VAR=$(curl) cmd`), and path-prefixed exec (`/bin/bash -c`), while allowing a safe `VAR=$(curl ...)`
+  capture followed by an unrelated interpreter/`eval` call (still blocking if exec consumes the captured var or reads
+  untrackable stdin/file input), allowing purely local non-shell scripts whose single-quoted data literals mention
+  `curl`/`wget` or contain JS template backticks (e.g. ``node -e 'const s = `curl ...`;'``), and allowing `curl`/`wget`
   piped into inline data parsers (`node -e/--eval/-p/--print`, `python[23]? -c/-m json.tool`, `ruby -e`, `perl -e/-E`,
   `bun -e/-p`, `deno eval`) when the inline code is statically free of dynamic-execution or process-spawn constructs
   (still blocking bare stdin execution, `sudo`, shell pipes, process substitutions, and inline `eval`/`exec`/`Function`/

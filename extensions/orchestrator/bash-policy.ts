@@ -4265,12 +4265,185 @@ function isSafeRemotePipeInterp(cmd: string): boolean {
   return analyzeRemotePipeInterp(cmd) === "safe";
 }
 
-/** Block remote script execution (pipe to shell, process substitution, command substitution/eval) */
-export function checkRemoteExecBlock(cmdLower: string): EnforcementResult {
+const NESTED_SHELL_EXEC_BINS = new Set(["sh", "bash", "dash", "ash", "ksh", "zsh", "csh", "tcsh", "fish"]);
+const NESTED_SHELL_WRAPPERS = new Set([
+  "sudo",
+  "env",
+  "command",
+  "builtin",
+  "exec",
+  "nohup",
+  "nice",
+  "time",
+  "stdbuf",
+  "timeout",
+]);
+const NESTED_SHELL_MAX_DEPTH = 3;
+
+/** Extract raw unquoted `$(...)`, `<(...)`, `>(...)`, and backtick bodies without stripping inner single quotes. */
+function extractRawSubshellBodies(cmd: string): string[] {
+  const bodies: string[] = [];
+  let quote: "'" | '"' | null = null;
+  for (let i = 0; i < cmd.length; i++) {
+    const ch = cmd[i]!;
+    if (quote === "'") {
+      if (ch === "'") quote = null;
+      continue;
+    }
+    if (quote === '"') {
+      if (ch === "\\" && i + 1 < cmd.length) {
+        i++;
+        continue;
+      }
+      if (ch === '"') {
+        quote = null;
+        continue;
+      }
+    } else {
+      if (ch === "\\" && i + 1 < cmd.length) {
+        i++;
+        continue;
+      }
+      if (ch === "'" || ch === '"') {
+        quote = ch;
+        continue;
+      }
+    }
+    if (
+      i + 1 < cmd.length &&
+      cmd[i + 1] === "(" &&
+      (ch === "$" || (quote === null && (ch === "<" || ch === ">")))
+    ) {
+      const close = scanBalancedParen(cmd, i + 1, { unquotedEscapes: true, honorAnsiC: true });
+      if (close !== null) {
+        bodies.push(cmd.slice(i + 2, close));
+        i = close;
+        continue;
+      }
+    }
+    if (ch === "`") {
+      const close = scanBacktickEnd(cmd, i);
+      if (close !== null) {
+        bodies.push(cmd.slice(i + 1, close));
+        i = close;
+        continue;
+      }
+    }
+  }
+  return bodies;
+}
+
+/** Extract shell-executed script payloads from `bash -c '...'`, `sh -c '...'`, `eval '...'`, and subshells. */
+function extractNestedShellScriptsForRemoteExec(cmd: string): string[] {
+  const scripts: string[] = [];
+  const normalized = preprocessAnsiCQuotes(cmd);
+  for (const sub of extractRawSubshellBodies(normalized)) {
+    const trimmed = sub.trim();
+    if (trimmed) scripts.push(trimmed);
+  }
+  for (const seg of unquotedSegments(normalized)) {
+    const trimmedSeg = seg.text.trim().replace(/^[({]+\s*/, "").replace(/\s*[)}]+$/, "");
+    if (!trimmedSeg) continue;
+    const tokens = tokenize(trimmedSeg);
+    if (tokens.length === 0) continue;
+    let idx = 0;
+    while (idx < tokens.length) {
+      const tok = tokens[idx]!;
+      if (/^(?:then|do|else|elif|!|\(|\{)$/.test(tok) || /^[a-z_]\w*=/.test(tok)) {
+        idx++;
+        continue;
+      }
+      if (BARE_REDIR_OP_RE.test(tok)) {
+        idx += 2;
+        continue;
+      }
+      if (/^(?:\d*(?:<<-|<<<|<<|<>|>>|>&|<&|>\||[<>])|&>>?)\S/.test(tok)) {
+        idx++;
+        continue;
+      }
+      const base = (tok.split("/").pop() ?? tok).toLowerCase();
+      if (NESTED_SHELL_WRAPPERS.has(base)) {
+        idx++;
+        if (base === "timeout") {
+          while (idx < tokens.length && tokens[idx]!.startsWith("-")) {
+            const flag = tokens[idx]!;
+            idx += /^-(?:k|s|-kill-after|-signal)$/.test(flag) ? 2 : 1;
+          }
+          if (idx < tokens.length) idx++;
+          continue;
+        }
+        while (idx < tokens.length && (tokens[idx]!.startsWith("-") || /^[a-z_]\w*=/.test(tokens[idx]!))) {
+          const wTok = tokens[idx]!;
+          if (wTok === "--") {
+            idx++;
+            break;
+          }
+          idx +=
+            (base === "sudo" && /^-[ugChpRT]$/.test(wTok)) || (base === "env" && /^-[uSC]$/.test(wTok))
+              ? 2
+              : 1;
+        }
+        continue;
+      }
+      break;
+    }
+    if (idx >= tokens.length) continue;
+    const cmdBase = (tokens[idx]!.split("/").pop() ?? tokens[idx]!).toLowerCase();
+    if (cmdBase === "eval") {
+      let argIdx = idx + 1;
+      if (argIdx < tokens.length && tokens[argIdx] === "--") argIdx++;
+      const joined = tokens.slice(argIdx).join(" ").trim();
+      if (joined) scripts.push(joined);
+      continue;
+    }
+    if (NESTED_SHELL_EXEC_BINS.has(cmdBase)) {
+      let sawC = false;
+      let argIdx = idx + 1;
+      while (argIdx < tokens.length) {
+        const tok = tokens[argIdx]!;
+        if (tok === "--") {
+          argIdx++;
+          break;
+        }
+        if (tok.startsWith("--")) {
+          if (tok === "--command") {
+            sawC = true;
+            argIdx++;
+            break;
+          }
+          if (tok.startsWith("--command=")) {
+            const val = tok.slice("--command=".length).trim();
+            if (val) scripts.push(val);
+            sawC = false;
+            break;
+          }
+          argIdx++;
+          continue;
+        }
+        if ((tok.startsWith("-") || tok.startsWith("+")) && tok.length > 1) {
+          if (tok.startsWith("-") && tok.includes("c")) sawC = true;
+          argIdx++;
+          if (tok === "-o" || tok === "+o") argIdx++;
+          continue;
+        }
+        break;
+      }
+      if (sawC && argIdx < tokens.length) {
+        const script = tokens[argIdx]!.trim();
+        if (script) scripts.push(script);
+      }
+    }
+  }
+  return scripts;
+}
+
+function checkRemoteExecBlockInner(cmdLower: string, depth: number): EnforcementResult {
   if (!cmdLower.includes("curl") && !cmdLower.includes("wget")) return undefined;
   const cmdForExecCheck = cmdLower.replace(REMOTE_HEREDOC_TAIL_RE, "");
   // Strip single-quoted bash literal content so JS template backticks (`curl ...`)
-  // or literal strings inside `node -e '...'` never trigger shell-level pipe/sub checks.
+  // or literal strings inside `node -e '...'` never trigger shell-level pipe/sub checks,
+  // while nested shell-executed arguments (`bash -c '...'`, `sh -c '...'`, `eval '...'`)
+  // are extracted and checked recursively below.
   const cmdNoSingleQuotes = stripSingleQuotedRegions(cmdForExecCheck);
   if (REMOTE_PIPE_SHELL_RE.test(cmdNoSingleQuotes)) {
     enfLog.debug("remote_exec_block", "pipe");
@@ -4341,7 +4514,24 @@ export function checkRemoteExecBlock(cmdLower: string): EnforcementResult {
       return { block: true, reason: REMOTE_EXEC_REASON };
     }
   }
+  // Recursively check shell-executed nested scripts (`bash -c '...'`, `sh -c '...'`, `eval '...'`, subshells).
+  const nestedScripts = extractNestedShellScriptsForRemoteExec(cmdForExecCheck);
+  for (const script of nestedScripts) {
+    const scriptLower = script.toLowerCase();
+    if (!scriptLower.includes("curl") && !scriptLower.includes("wget")) continue;
+    if (depth >= NESTED_SHELL_MAX_DEPTH) {
+      enfLog.debug("remote_exec_block", "nested-depth-limit");
+      return { block: true, reason: REMOTE_EXEC_REASON };
+    }
+    const nestedHit = checkRemoteExecBlockInner(scriptLower, depth + 1);
+    if (nestedHit) return nestedHit;
+  }
   return undefined;
+}
+
+/** Block remote script execution (pipe to shell, process substitution, command substitution/eval) */
+export function checkRemoteExecBlock(cmdLower: string): EnforcementResult {
+  return checkRemoteExecBlockInner(cmdLower, 0);
 }
 
 /** Enforce temp files go to .pi/tmp/ — not bare /tmp/ */
