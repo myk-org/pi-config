@@ -405,11 +405,18 @@ export function createMachinesHandler(opts: MachinesHandlerOptions = {}): Machin
     return counts;
   }
 
-  function listMachines(listOpts: { remoteCaller?: boolean } = {}): MachineListEntry[] {
+  const inFlightImageSyncs = new Map<string, Promise<SyncRemotePodmanImageResult>>();
+
+  function listMachines(listOpts: { remoteCaller?: boolean; targetTag?: string | null } = {}): MachineListEntry[] {
     const machines = loadMachines();
     const peerCounts = countActivePeersByMachine();
     const persistedStatuses = readRemoteMachineImageStatuses(opts.imageStatusPath);
-    const targetTag = machines.some((m) => m.backend === "podman") ? resolveTargetImageTag() : null;
+    const targetTag =
+      listOpts.targetTag !== undefined
+        ? listOpts.targetTag
+        : machines.some((m) => m.backend === "podman")
+          ? resolveTargetImageTag()
+          : null;
     return machines.map((m) => ({
       ...redactRemoteMachine(m, { remoteCaller: listOpts.remoteCaller }),
       activePeers: peerCounts.get(m.alias) ?? 0,
@@ -439,55 +446,77 @@ export function createMachinesHandler(opts: MachinesHandlerOptions = {}): Machin
         `Remote machine "${machine.alias}" uses backend "${machine.backend}", not "podman".`,
       );
     }
-    const prev = readRemoteMachineImageStatuses(opts.imageStatusPath)[machine.alias];
-    const targetTag = resolveTargetImageTag();
-    updateRemoteMachineImageStatus(
-      machine.alias,
-      {
-        targetImage: targetTag ?? prev?.targetImage ?? null,
-        imagePresent: prev?.imagePresent ?? null,
-        ...(prev?.remoteImages ? { remoteImages: prev.remoteImages } : {}),
-        syncState: "syncing",
-        lastCheckedAt: new Date().toISOString(),
-        error: null,
-      },
-      opts.imageStatusPath,
-    );
 
-    const res = await syncImageFn(machine);
-    const nowIso = new Date().toISOString();
-    if (res.ok) {
-      const nextImages = Array.from(new Set([...(prev?.remoteImages ?? []), res.targetImage]));
+    const existing = inFlightImageSyncs.get(machine.alias);
+    if (existing) {
+      log.debug("remote_machine_image_sync_deduplicated", { alias: machine.alias });
+      return await existing;
+    }
+
+    const task = (async (): Promise<SyncRemotePodmanImageResult> => {
+      const prev = readRemoteMachineImageStatuses(opts.imageStatusPath)[machine.alias];
+      const targetTag = resolveTargetImageTag();
       updateRemoteMachineImageStatus(
         machine.alias,
         {
-          targetImage: res.targetImage,
-          imagePresent: true,
-          remoteImages: nextImages,
-          syncState: "ready",
-          syncMethod: res.method,
-          lastCheckedAt: nowIso,
-          lastSyncedAt: nowIso,
+          targetImage: targetTag ?? prev?.targetImage ?? null,
+          imagePresent: prev?.imagePresent ?? null,
+          ...(prev?.remoteImages ? { remoteImages: prev.remoteImages } : {}),
+          syncState: "syncing",
+          lastCheckedAt: new Date().toISOString(),
           error: null,
         },
         opts.imageStatusPath,
+        log,
       );
-    } else {
-      updateRemoteMachineImageStatus(
-        machine.alias,
-        {
-          targetImage: res.targetImage ?? targetTag ?? prev?.targetImage ?? null,
-          imagePresent: false,
-          ...(prev?.remoteImages ? { remoteImages: prev.remoteImages } : {}),
-          syncState: "error",
-          syncMethod: res.method ?? null,
-          lastCheckedAt: nowIso,
-          error: res.error,
-        },
-        opts.imageStatusPath,
-      );
+
+      const res = await syncImageFn(machine);
+      const nowIso = new Date().toISOString();
+      const latestPrev = readRemoteMachineImageStatuses(opts.imageStatusPath)[machine.alias] ?? prev;
+      if (res.ok) {
+        const nextImages = Array.from(new Set([...(latestPrev?.remoteImages ?? []), res.targetImage]));
+        updateRemoteMachineImageStatus(
+          machine.alias,
+          {
+            targetImage: res.targetImage,
+            imagePresent: true,
+            remoteImages: nextImages,
+            syncState: "ready",
+            syncMethod: res.method,
+            lastCheckedAt: nowIso,
+            lastSyncedAt: nowIso,
+            error: null,
+          },
+          opts.imageStatusPath,
+          log,
+        );
+      } else {
+        updateRemoteMachineImageStatus(
+          machine.alias,
+          {
+            targetImage: res.targetImage ?? targetTag ?? latestPrev?.targetImage ?? null,
+            imagePresent: false,
+            ...(latestPrev?.remoteImages ? { remoteImages: latestPrev.remoteImages } : {}),
+            syncState: "error",
+            syncMethod: res.method ?? null,
+            lastCheckedAt: nowIso,
+            error: res.error,
+          },
+          opts.imageStatusPath,
+          log,
+        );
+      }
+      return res;
+    })();
+
+    inFlightImageSyncs.set(machine.alias, task);
+    try {
+      return await task;
+    } finally {
+      if (inFlightImageSyncs.get(machine.alias) === task) {
+        inFlightImageSyncs.delete(machine.alias);
+      }
     }
-    return res;
   }
 
   async function checkSourceIp(machine: RemoteMachineRecord, remoteAddress?: string): Promise<boolean> {
@@ -649,9 +678,9 @@ export function createMachinesHandler(opts: MachinesHandlerOptions = {}): Machin
         enforceDisabledIfNeeded();
       }
       const isRemote = ctx.remoteCaller || ctx.isLoopback === false;
-      const machines = listMachines({ remoteCaller: isRemote });
-      const wsRes = resolveHubWsUrl();
       const podmanTargetImage = resolveTargetImageTag();
+      const machines = listMachines({ remoteCaller: isRemote, targetTag: podmanTargetImage });
+      const wsRes = resolveHubWsUrl();
       return {
         enabled,
         count: machines.length,
@@ -730,10 +759,11 @@ export function createMachinesHandler(opts: MachinesHandlerOptions = {}): Machin
       }
       const isRemote = ctx.remoteCaller || ctx.isLoopback === false;
       const wsRes = resolveHubWsUrl();
+      const podmanTargetImage = resolveTargetImageTag();
       sendJson(res, 200, {
         enabled,
-        podmanTargetImage: resolveTargetImageTag(),
-        machines: listMachines({ remoteCaller: isRemote }),
+        podmanTargetImage,
+        machines: listMachines({ remoteCaller: isRemote, targetTag: podmanTargetImage }),
         ...(!isRemote
           ? {
               ...(enabled ? { hubToken: loadHubTokenFn() } : {}),
@@ -756,10 +786,11 @@ export function createMachinesHandler(opts: MachinesHandlerOptions = {}): Machin
           }
           const isRemote = ctx.remoteCaller || ctx.isLoopback === false;
           const wsRes = resolveHubWsUrl();
+          const podmanTargetImage = resolveTargetImageTag();
           return {
             enabled,
-            podmanTargetImage: resolveTargetImageTag(),
-            machines: listMachines({ remoteCaller: isRemote }),
+            podmanTargetImage,
+            machines: listMachines({ remoteCaller: isRemote, targetTag: podmanTargetImage }),
             ...(!isRemote
               ? {
                   ...(enabled ? { hubToken: loadHubTokenFn() } : {}),
@@ -797,28 +828,48 @@ export function createMachinesHandler(opts: MachinesHandlerOptions = {}): Machin
           const port = opts.getHubPort?.() ?? 19192;
           const probeTarget = resolveHubProbeUrlForRemote({ bind, port });
           const hubProbeUrl = probeTarget.ok ? probeTarget.probeUrl : `http://${bind}:${port}/api/health`;
+          const probeStartedAt = new Date().toISOString();
           const probeRes = await probeFn(machine, hubProbeUrl);
           if (machine.backend === "podman") {
             const prev = readRemoteMachineImageStatuses(opts.imageStatusPath)[machine.alias];
-            updateRemoteMachineImageStatus(
-              machine.alias,
-              {
-                targetImage: probeRes.targetImage ?? resolveTargetImageTag() ?? prev?.targetImage ?? null,
-                imagePresent: probeRes.imagePresent ?? null,
-                remoteImages: probeRes.remoteImages ?? prev?.remoteImages ?? [],
-                syncState:
-                  probeRes.imagePresent === true
-                    ? "ready"
-                    : probeRes.sshOk && Boolean(probeRes.versions.podman)
-                      ? "missing"
-                      : "error",
-                syncMethod: prev?.syncMethod ?? null,
-                lastCheckedAt: new Date().toISOString(),
+            const resolvedTarget = probeRes.targetImage ?? resolveTargetImageTag() ?? prev?.targetImage ?? null;
+            const supersededBySync =
+              inFlightImageSyncs.has(machine.alias) ||
+              prev?.syncState === "syncing" ||
+              Boolean(
+                prev?.lastSyncedAt &&
+                  prev.lastSyncedAt >= probeStartedAt &&
+                  (!resolvedTarget || prev.targetImage === resolvedTarget),
+              );
+            if (supersededBySync) {
+              log.debug("remote_machine_probe_stale_status_skipped", {
+                alias: machine.alias,
+                probeStartedAt,
                 lastSyncedAt: prev?.lastSyncedAt ?? null,
-                error: probeRes.ok ? null : (probeRes.errors[0] ?? null),
-              },
-              opts.imageStatusPath,
-            );
+                prevSyncState: prev?.syncState ?? null,
+              });
+            } else {
+              updateRemoteMachineImageStatus(
+                machine.alias,
+                {
+                  targetImage: resolvedTarget,
+                  imagePresent: probeRes.imagePresent ?? null,
+                  remoteImages: probeRes.remoteImages ?? prev?.remoteImages ?? [],
+                  syncState:
+                    probeRes.imagePresent === true
+                      ? "ready"
+                      : probeRes.sshOk && Boolean(probeRes.versions.podman)
+                        ? "missing"
+                        : "error",
+                  syncMethod: prev?.syncMethod ?? null,
+                  lastCheckedAt: new Date().toISOString(),
+                  lastSyncedAt: prev?.lastSyncedAt ?? null,
+                  error: probeRes.ok ? null : (probeRes.errors[0] ?? null),
+                },
+                opts.imageStatusPath,
+                log,
+              );
+            }
           }
           return probeRes;
         }

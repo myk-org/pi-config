@@ -1,6 +1,6 @@
 /**
  * Focused unit tests for content-hashed remote Podman image resolution,
- * probe reporting, automatic sync/build, and `/api/machines` + RPC exposure (#1930).
+ * probe reporting, automatic remote Containerfile build, and `/api/machines` + RPC exposure (#1930).
  */
 import assert from "node:assert/strict";
 import fs from "node:fs";
@@ -17,7 +17,9 @@ import {
   buildRemotePodmanImageBuildScript,
   mintRemoteMachineToken,
   probeRemoteMachine,
+  readRemoteMachineImageStatuses,
   syncRemotePodmanImage,
+  updateRemoteMachineImageStatus,
   type RemoteMachineImageStatus,
   type RemoteMachineRecord,
 } from "../../../extensions/shared/remote-machines.ts";
@@ -170,75 +172,32 @@ describe("remote Podman content-hashed image resolution (#1930)", () => {
 });
 
 describe("syncRemotePodmanImage (#1930)", () => {
-  it("streams local image over SSH podman load when local podman has target tag", async () => {
+  it("returns already_present immediately when remote host has target tag", async () => {
     const machine = makePodmanMachine("mediaserver");
     const target = makeTarget("localhost/pi-peer:8f00d03ffecf");
-    const events: string[] = [];
-    let checkCalls = 0;
+    let buildCalled = false;
 
     const res = await syncRemotePodmanImage(machine, {
       resolveTargetImage: async () => target,
-      checkRemoteImageExists: async (_m, tag) => {
-        checkCalls += 1;
-        events.push(`check:${checkCalls}:${tag}`);
-        return { exists: checkCalls > 1, exitCode: checkCalls > 1 ? 0 : 1, stderr: "", command: `ssh podman image exists ${tag}` };
-      },
-      isLocalPodmanAvailable: async () => true,
-      localImageExists: async (tag) => {
-        events.push(`localExists:${tag}`);
-        return true;
-      },
-      streamImageToRemote: async (_m, tag) => {
-        events.push(`stream:${tag}`);
-        return { ok: true, command: `podman save ${tag} | ssh podman load` };
+      checkRemoteImageExists: async (_m, tag) => ({
+        exists: true,
+        exitCode: 0,
+        stderr: "",
+        command: `ssh podman image exists ${tag}`,
+      }),
+      runRemoteBuild: async () => {
+        buildCalled = true;
+        return { ok: true, command: "ssh podman build" };
       },
     });
 
     assert.equal(res.ok, true);
     assert.equal(res.targetImage, "localhost/pi-peer:8f00d03ffecf");
-    assert.equal(res.method, "local_stream");
-    assert.deepEqual(events, [
-      "check:1:localhost/pi-peer:8f00d03ffecf",
-      "localExists:localhost/pi-peer:8f00d03ffecf",
-      "stream:localhost/pi-peer:8f00d03ffecf",
-      "check:2:localhost/pi-peer:8f00d03ffecf",
-    ]);
+    assert.equal(res.method, "already_present");
+    assert.equal(buildCalled, false);
   });
 
-  it("builds image locally before streaming when local podman lacks target tag", async () => {
-    const machine = makePodmanMachine("mediaserver");
-    const target = makeTarget("localhost/pi-peer:8f00d03ffecf");
-    const steps: string[] = [];
-    let checks = 0;
-
-    const res = await syncRemotePodmanImage(machine, {
-      resolveTargetImage: async () => target,
-      checkRemoteImageExists: async (_m, tag) => {
-        checks += 1;
-        return { exists: checks > 1, exitCode: checks > 1 ? 0 : 1, stderr: "", command: `ssh podman image exists ${tag}` };
-      },
-      isLocalPodmanAvailable: async () => true,
-      localImageExists: async () => false,
-      buildLocalImage: async (t) => {
-        steps.push(`localBuild:${t.tag}`);
-        return { ok: true, command: `node scripts/podman-peer-image.mjs build --target-tag ${t.tag}` };
-      },
-      streamImageToRemote: async (_m, tag) => {
-        steps.push(`stream:${tag}`);
-        return { ok: true, command: `podman save ${tag} | ssh podman load` };
-      },
-    });
-
-    assert.equal(res.ok, true);
-    assert.equal(res.method, "local_stream");
-    assert.equal(res.builtLocally, true);
-    assert.deepEqual(steps, [
-      "localBuild:localhost/pi-peer:8f00d03ffecf",
-      "stream:localhost/pi-peer:8f00d03ffecf",
-    ]);
-  });
-
-  it("falls back to remote Containerfile build when local podman is unavailable", async () => {
+  it("streams minimal build context to build natively on remote host when missing", async () => {
     const machine = makePodmanMachine("mediaserver");
     const target = makeTarget("localhost/pi-peer:8f00d03ffecf");
     let capturedBufSize = 0;
@@ -246,8 +205,12 @@ describe("syncRemotePodmanImage (#1930)", () => {
 
     const res = await syncRemotePodmanImage(machine, {
       resolveTargetImage: async () => target,
-      skipRemoteCheck: true,
-      isLocalPodmanAvailable: async () => false,
+      checkRemoteImageExists: async (_m, tag) => ({
+        exists: false,
+        exitCode: 1,
+        stderr: "",
+        command: `ssh podman image exists ${tag}`,
+      }),
       createBuildContextTar: async () => Buffer.from("tar-context-bytes"),
       runRemoteBuild: async (_m, t, buf) => {
         capturedBufSize = buf.length;
@@ -264,36 +227,56 @@ describe("syncRemotePodmanImage (#1930)", () => {
     assert.match(remoteScript, /mktemp -d/);
     assert.match(remoteScript, /trap 'rm -rf -- "\$BUILD_DIR"' EXIT INT TERM/);
     assert.match(remoteScript, /podman build --format docker -t 'localhost\/pi-peer:8f00d03ffecf'/);
+    assert.match(remoteScript, /--build-arg BASE_IMAGE='registry\.fedoraproject\.org\/fedora:45'/);
     assert.match(remoteScript, /--build-arg PI_VERSION='1\.10\.0'/);
+    assert.match(remoteScript, /podman image exists 'localhost\/pi-peer:8f00d03ffecf'/);
   });
 
-  it("fails loud with command, exit code, stderr on stream error", async () => {
+  it("fails loud with command, exit code, tail stderr on remote build error", async () => {
     const machine = makePodmanMachine("mediaserver");
     const target = makeTarget("localhost/pi-peer:8f00d03ffecf");
+    const longHead = "STEP 1: installing packages\n".repeat(80);
+    const tailError = "FATAL_TAIL_ERROR: no space left on device";
 
     const res = await syncRemotePodmanImage(machine, {
       resolveTargetImage: async () => target,
       skipRemoteCheck: true,
-      isLocalPodmanAvailable: async () => true,
-      localImageExists: async () => true,
-      streamImageToRemote: async () => ({
+      createBuildContextTar: async () => Buffer.from("ctx"),
+      runRemoteBuild: async () => ({
         ok: false,
-        command: "podman save localhost/pi-peer:8f00d03ffecf | ssh peer@100.64.0.20 podman load",
+        command: "ssh peer@100.64.0.20 'podman build -t localhost/pi-peer:8f00d03ffecf .'",
         exitCode: 125,
-        stderr: "Error: no space left on device",
+        stderr: `${longHead}${tailError}`,
       }),
     });
 
     assert.equal(res.ok, false);
     assert.equal(res.exitCode, 125);
     assert.match(res.error, /exit 125/);
-    assert.match(res.error, /podman save localhost\/pi-peer:8f00d03ffecf/);
-    assert.match(res.error, /no space left on device/);
+    assert.match(res.error, /podman build -t localhost\/pi-peer:8f00d03ffecf/);
+    assert.match(res.error, /FATAL_TAIL_ERROR: no space left on device/);
+  });
+
+  it("stores per-alias image statuses independently without clobbering sibling aliases", () => {
+    const statusDir = makeTmpDir("pi-1930-per-alias-");
+    updateRemoteMachineImageStatus(
+      "box-a",
+      { targetImage: "localhost/pi-peer:aaa111222333", imagePresent: true, syncState: "ready" },
+      statusDir,
+    );
+    updateRemoteMachineImageStatus(
+      "box-b",
+      { targetImage: "localhost/pi-peer:bbb444555666", imagePresent: false, syncState: "missing" },
+      statusDir,
+    );
+    const loaded = readRemoteMachineImageStatuses(statusDir);
+    assert.equal(loaded["box-a"]?.syncState, "ready");
+    assert.equal(loaded["box-b"]?.syncState, "missing");
   });
 });
 
 describe("spawnRemoteSupervisedPeer auto-sync (#1930)", () => {
-  it("auto-syncs missing target Podman image before container launch", async () => {
+  it("auto-builds missing target Podman image on remote host before container launch", async () => {
     const tmp = makeTmpDir("pi-1930-spawn-sync-");
     const peersDir = path.join(tmp, "peers");
     const machine = makePodmanMachine("mediaserver");
@@ -337,7 +320,7 @@ describe("spawnRemoteSupervisedPeer auto-sync (#1930)", () => {
             ok: true,
             alias: "mediaserver",
             targetImage: target.tag,
-            method: "local_stream",
+            method: "remote_build",
             durationMs: 420,
           };
         },
@@ -360,11 +343,11 @@ describe("spawnRemoteSupervisedPeer auto-sync (#1930)", () => {
     assert.equal(res.ok, true);
     assert.equal(syncedTag, "localhost/pi-peer:8f00d03ffecf");
     const launchCall = sshCalls.find((c) => c.stdin.includes("podman run"));
-    assert.ok(launchCall, "expected podman run launch call after auto-sync");
+    assert.ok(launchCall, "expected podman run launch call after auto-build");
     assert.ok(launchCall.stdin.includes("'localhost/pi-peer:8f00d03ffecf'"));
   });
 
-  it("aborts remote peer spawn loudly when auto-sync fails", async () => {
+  it("aborts remote peer spawn loudly when remote build fails", async () => {
     const tmp = makeTmpDir("pi-1930-spawn-fail-");
     const machine = makePodmanMachine("mediaserver");
     const target = makeTarget("localhost/pi-peer:8f00d03ffecf");
@@ -403,10 +386,10 @@ describe("spawnRemoteSupervisedPeer auto-sync (#1930)", () => {
           ok: false,
           alias: "mediaserver",
           targetImage: target.tag,
-          method: "local_stream",
-          exitCode: 255,
-          stderr: "broken pipe",
-          error: "Streaming failed (exit 255)\nstderr: broken pipe",
+          method: "remote_build",
+          exitCode: 125,
+          stderr: "dnf failed",
+          error: "Remote build failed (exit 125)\nstderr: dnf failed",
           durationMs: 50,
         }),
       },
@@ -414,14 +397,13 @@ describe("spawnRemoteSupervisedPeer auto-sync (#1930)", () => {
 
     assert.equal(res.ok, false);
     assert.match(res.message, /localhost\/pi-peer:8f00d03ffecf/);
-    assert.match(res.message, /broken pipe/);
+    assert.match(res.message, /dnf failed/);
   });
 });
 
 describe("machines-handler & pidash-api image state exposure (#1930)", () => {
   it("machines.sync_image RPC updates persisted image status exposed by machines.list", async () => {
-    const tmp = makeTmpDir("pi-1930-handler-");
-    const statusPath = path.join(tmp, "remote-machine-images.json");
+    const statusDir = makeTmpDir("pi-1930-handler-");
     const machine = makePodmanMachine("mediaserver");
     const target = makeTarget("localhost/pi-peer:8f00d03ffecf");
 
@@ -432,12 +414,12 @@ describe("machines-handler & pidash-api image state exposure (#1930)", () => {
       getHubBind: () => "10.0.0.1",
       getHubPort: () => 19192,
       resolveTargetImage: () => target,
-      imageStatusPath: statusPath,
+      imageStatusPath: statusDir,
       syncImageFn: async () => ({
         ok: true,
         alias: "mediaserver",
         targetImage: target.tag,
-        method: "local_stream",
+        method: "remote_build",
         durationMs: 120,
       }),
     });
@@ -466,7 +448,7 @@ describe("machines-handler & pidash-api image state exposure (#1930)", () => {
     assert.equal(listResult.machines[0].imageStatus.targetImage, target.tag);
     assert.equal(listResult.machines[0].imageStatus.imagePresent, true);
     assert.equal(listResult.machines[0].imageStatus.syncState, "ready");
-    assert.equal(listResult.machines[0].imageStatus.syncMethod, "local_stream");
+    assert.equal(listResult.machines[0].imageStatus.syncMethod, "remote_build");
   });
 
   it("collectMachines redacts imageStatus error for remote callers", () => {
@@ -504,5 +486,174 @@ describe("machines-handler & pidash-api image state exposure (#1930)", () => {
     assert.equal("hubToken" in remoteView, false);
     assert.equal(remoteView.machines[0]!.imageStatus?.targetImage, "localhost/pi-peer:8f00d03ffecf");
     assert.equal(remoteView.machines[0]!.imageStatus?.error, undefined);
+  });
+
+  it("late probe does not overwrite a newer completed sync status", async () => {
+    const statusDir = makeTmpDir("pi-1930-late-probe-");
+    const machine = makePodmanMachine("mediaserver");
+    const target = makeTarget("localhost/pi-peer:8f00d03ffecf");
+    let releaseProbe!: () => void;
+    const probeGate = new Promise<void>((r) => {
+      releaseProbe = r;
+    });
+
+    const handler = createMachinesHandler({
+      loadMachines: () => [machine],
+      isEnabled: () => true,
+      loadHubToken: () => "pihub_test_token",
+      getHubBind: () => "10.0.0.1",
+      getHubPort: () => 19192,
+      resolveTargetImage: () => target,
+      imageStatusPath: statusDir,
+      probeMachineFn: async () => {
+        await probeGate;
+        return {
+          ok: false,
+          alias: "mediaserver",
+          backend: "podman",
+          sshOk: true,
+          backendOk: false,
+          reverseHubOk: true,
+          hubProbeUrl: "http://10.0.0.1:19192/api/health",
+          versions: { podman: "podman version 5.4.0" },
+          targetImage: target.tag,
+          imagePresent: false,
+          remoteImages: [],
+          errors: ["image missing"],
+          latencyMs: 25,
+        };
+      },
+      syncImageFn: async () => ({
+        ok: true,
+        alias: "mediaserver",
+        targetImage: target.tag,
+        method: "remote_build",
+        durationMs: 80,
+      }),
+    });
+
+    const rpcCtx = {
+      callerRole: "client" as const,
+      remoteCaller: false,
+      isLoopback: true,
+      broadcastEvent: () => {},
+      callPeerRpc: async () => { throw new Error("unused"); },
+      forwardToPeer: async () => { throw new Error("unused"); },
+    };
+
+    const probePromise = handler.onRpc!(rpcCtx, {
+      type: "rpc.request",
+      msgId: "probe-1",
+      domain: "machines",
+      method: "machines.probe",
+      params: { alias: "mediaserver" },
+    });
+    await handler.onRpc!(rpcCtx, {
+      type: "rpc.request",
+      msgId: "sync-1",
+      domain: "machines",
+      method: "machines.sync_image",
+      params: { alias: "mediaserver" },
+    });
+    releaseProbe();
+    await probePromise;
+
+    const persisted = readRemoteMachineImageStatuses(statusDir);
+    assert.equal(persisted.mediaserver?.syncState, "ready");
+    assert.equal(persisted.mediaserver?.imagePresent, true);
+  });
+
+  it("deduplicates concurrent machines.sync_image calls per alias", async () => {
+    const statusDir = makeTmpDir("pi-1930-dedup-");
+    const machine = makePodmanMachine("mediaserver");
+    const target = makeTarget("localhost/pi-peer:8f00d03ffecf");
+    let syncInvocations = 0;
+    let releaseSync!: () => void;
+    const syncGate = new Promise<void>((r) => {
+      releaseSync = r;
+    });
+
+    const handler = createMachinesHandler({
+      loadMachines: () => [machine],
+      isEnabled: () => true,
+      loadHubToken: () => "pihub_test_token",
+      getHubBind: () => "10.0.0.1",
+      getHubPort: () => 19192,
+      resolveTargetImage: () => target,
+      imageStatusPath: statusDir,
+      syncImageFn: async () => {
+        syncInvocations += 1;
+        await syncGate;
+        return {
+          ok: true,
+          alias: "mediaserver",
+          targetImage: target.tag,
+          method: "remote_build",
+          durationMs: 40,
+        };
+      },
+    });
+
+    const rpcCtx = {
+      callerRole: "client" as const,
+      remoteCaller: false,
+      isLoopback: true,
+      broadcastEvent: () => {},
+      callPeerRpc: async () => { throw new Error("unused"); },
+      forwardToPeer: async () => { throw new Error("unused"); },
+    };
+
+    const p1 = handler.onRpc!(rpcCtx, {
+      type: "rpc.request",
+      msgId: "s1",
+      domain: "machines",
+      method: "machines.sync_image",
+      params: { alias: "mediaserver" },
+    });
+    const p2 = handler.onRpc!(rpcCtx, {
+      type: "rpc.request",
+      msgId: "s2",
+      domain: "machines",
+      method: "machines.sync_image",
+      params: { alias: "mediaserver" },
+    });
+    releaseSync();
+    const [r1, r2] = (await Promise.all([p1, p2])) as any[];
+    assert.equal(syncInvocations, 1);
+    assert.equal(r1.ok, true);
+    assert.equal(r2.ok, true);
+  });
+
+  it("machines.list resolves target image tag once per request", async () => {
+    const statusDir = makeTmpDir("pi-1930-once-");
+    const machine = makePodmanMachine("mediaserver");
+    const target = makeTarget("localhost/pi-peer:8f00d03ffecf");
+    let resolveCount = 0;
+
+    const handler = createMachinesHandler({
+      loadMachines: () => [machine],
+      isEnabled: () => true,
+      loadHubToken: () => "pihub_test_token",
+      getHubBind: () => "10.0.0.1",
+      getHubPort: () => 19192,
+      imageStatusPath: statusDir,
+      resolveTargetImage: () => {
+        resolveCount += 1;
+        return target;
+      },
+    });
+
+    await handler.onRpc!(
+      {
+        callerRole: "client",
+        remoteCaller: false,
+        isLoopback: true,
+        broadcastEvent: () => {},
+        callPeerRpc: async () => { throw new Error("unused"); },
+        forwardToPeer: async () => { throw new Error("unused"); },
+      },
+      { type: "rpc.request", msgId: "list-once", domain: "machines", method: "machines.list", params: {} },
+    );
+    assert.equal(resolveCount, 1);
   });
 });

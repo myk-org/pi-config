@@ -1684,6 +1684,9 @@ const remotePeerLog = createLogger("coms-remote-peers");
 /** In-flight remote peer spawns per machine alias to prevent concurrent bursts from exceeding `maxPeers`. */
 const inFlightRemoteSpawns = new Map<string, number>();
 
+/** In-flight remote Podman image syncs keyed by `alias::targetTag` to deduplicate parallel spawns. */
+const inFlightRemoteImageSyncs = new Map<string, Promise<SyncRemotePodmanImageResult>>();
+
 const ENV_KEY_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
 const PODMAN_CONTAINER_AGENT_DIR = "/home/peer/.pi/agent";
 
@@ -2395,39 +2398,68 @@ export async function spawnRemoteSupervisedPeer(args: SpawnRemotePeerArgs): Prom
       }
 
       const syncTargetTag = probe.targetImage || podmanImage;
-      remotePeerLog.info("remote_peer_podman_image_auto_sync_start", {
-        machine: machine.alias,
-        targetImage: syncTargetTag,
-        remoteImages: probe.remoteImages ?? [],
-      });
-      updateRemoteMachineImageStatus(machine.alias, {
-        targetImage: syncTargetTag,
-        imagePresent: false,
-        remoteImages: probe.remoteImages ?? [],
-        syncState: "syncing",
-        lastCheckedAt: new Date().toISOString(),
-        error: null,
-      });
-
-      const syncFn = args.deps?.syncRemotePodmanImage ?? syncRemotePodmanImage;
-      const syncRes = await syncFn(machine, {
-        targetImage: syncTargetTag,
-        ...(args.podmanBaseImage?.trim() ? { baseImage: args.podmanBaseImage.trim() } : {}),
-        minPiVersion: MIN_PI_VERSION,
-        ...(resolvedTarget ? { resolveTargetImage: async () => resolvedTarget! } : {}),
-        skipRemoteCheck: true,
-        logger: remotePeerLog,
-      });
-      if (!syncRes.ok) {
-        updateRemoteMachineImageStatus(machine.alias, {
+      const syncKey = `${machine.alias}::${syncTargetTag}`;
+      const existingSync = inFlightRemoteImageSyncs.get(syncKey);
+      let syncRes: SyncRemotePodmanImageResult;
+      if (existingSync) {
+        remotePeerLog.debug("remote_peer_podman_image_auto_sync_deduplicated", {
+          machine: machine.alias,
           targetImage: syncTargetTag,
-          imagePresent: false,
-          remoteImages: probe.remoteImages ?? [],
-          syncState: "error",
-          syncMethod: syncRes.method ?? null,
-          lastCheckedAt: new Date().toISOString(),
-          error: syncRes.error,
         });
+        syncRes = await existingSync;
+      } else {
+        remotePeerLog.info("remote_peer_podman_image_auto_sync_start", {
+          machine: machine.alias,
+          targetImage: syncTargetTag,
+          remoteImages: probe.remoteImages ?? [],
+        });
+        updateRemoteMachineImageStatus(
+          machine.alias,
+          {
+            targetImage: syncTargetTag,
+            imagePresent: false,
+            remoteImages: probe.remoteImages ?? [],
+            syncState: "syncing",
+            lastCheckedAt: new Date().toISOString(),
+            error: null,
+          },
+          undefined,
+          remotePeerLog,
+        );
+
+        const syncFn = args.deps?.syncRemotePodmanImage ?? syncRemotePodmanImage;
+        const syncPromise = syncFn(machine, {
+          targetImage: syncTargetTag,
+          ...(args.podmanBaseImage?.trim() ? { baseImage: args.podmanBaseImage.trim() } : {}),
+          minPiVersion: MIN_PI_VERSION,
+          ...(resolvedTarget ? { resolveTargetImage: async () => resolvedTarget! } : {}),
+          skipRemoteCheck: true,
+          logger: remotePeerLog,
+        });
+        inFlightRemoteImageSyncs.set(syncKey, syncPromise);
+        try {
+          syncRes = await syncPromise;
+        } finally {
+          if (inFlightRemoteImageSyncs.get(syncKey) === syncPromise) {
+            inFlightRemoteImageSyncs.delete(syncKey);
+          }
+        }
+      }
+      if (!syncRes.ok) {
+        updateRemoteMachineImageStatus(
+          machine.alias,
+          {
+            targetImage: syncTargetTag,
+            imagePresent: false,
+            remoteImages: probe.remoteImages ?? [],
+            syncState: "error",
+            syncMethod: syncRes.method ?? null,
+            lastCheckedAt: new Date().toISOString(),
+            error: syncRes.error,
+          },
+          undefined,
+          remotePeerLog,
+        );
         remotePeerLog.error("remote_peer_podman_image_auto_sync_failed", {
           machine: machine.alias,
           targetImage: syncTargetTag,
@@ -2440,16 +2472,21 @@ export async function spawnRemoteSupervisedPeer(args: SpawnRemotePeerArgs): Prom
         };
       }
       podmanImage = syncRes.targetImage;
-      updateRemoteMachineImageStatus(machine.alias, {
-        targetImage: syncRes.targetImage,
-        imagePresent: true,
-        remoteImages: Array.from(new Set([...(probe.remoteImages ?? []), syncRes.targetImage])),
-        syncState: "ready",
-        syncMethod: syncRes.method,
-        lastCheckedAt: new Date().toISOString(),
-        lastSyncedAt: new Date().toISOString(),
-        error: null,
-      });
+      updateRemoteMachineImageStatus(
+        machine.alias,
+        {
+          targetImage: syncRes.targetImage,
+          imagePresent: true,
+          remoteImages: Array.from(new Set([...(probe.remoteImages ?? []), syncRes.targetImage])),
+          syncState: "ready",
+          syncMethod: syncRes.method,
+          lastCheckedAt: new Date().toISOString(),
+          lastSyncedAt: new Date().toISOString(),
+          error: null,
+        },
+        undefined,
+        remotePeerLog,
+      );
       remotePeerLog.info("remote_peer_podman_image_auto_sync_complete", {
         machine: machine.alias,
         targetImage: syncRes.targetImage,

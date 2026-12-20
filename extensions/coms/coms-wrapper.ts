@@ -45,6 +45,7 @@ import { fileURLToPath } from "node:url";
 import { REMOTE_MACHINES_DISABLED_HINT, clearSettingsCache, ensurePiWsHubToken, getSetting, isRemoteMachinesEnabled, resolveEffectiveOutsideCwdAccess, updateSetting } from "../orchestrator/project-settings.js";
 import { MIN_PI_VERSION } from "../shared/pi-version.js";
 import {
+    buildRemoteMachineImageStatusView,
     mintRemoteMachineToken,
     normalizeRemoteMachineEntry,
     normalizeRemoteMachinesList,
@@ -2380,11 +2381,9 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
                 activePeers: counts.get(m.alias) ?? 0,
                 ...(m.backend === "podman"
                     ? {
-                        imageStatus: persistedImgStatuses[m.alias] ?? {
-                            targetImage: localTargetTag,
-                            imagePresent: null,
-                            syncState: "idle" as const,
-                        },
+                        imageStatus: buildRemoteMachineImageStatusView(m.alias, localTargetTag, persistedImgStatuses, {
+                            remoteCaller: false,
+                        }),
                     }
                     : {}),
             }));
@@ -2530,11 +2529,16 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
                 return { ok: true, alias, remoteSettingsPath: res.remoteSettingsPath, hubWsUrl: res.hubWsUrl };
             },
             syncMachineImage: async (alias: string): Promise<SyncRemotePodmanImageResult> => {
+                const startedAt = Date.now();
                 const hub = getHub();
                 if (hub) {
                     try {
-                        return await hub.rpc<SyncRemotePodmanImageResult>("machines", "sync_image", { alias }, { timeoutMs: 600_000 });
-                    } catch { /* fallback to local sync */ }
+                        return await hub.rpc<SyncRemotePodmanImageResult>("machines", "sync_image", { alias }, { timeoutMs: 1_800_000 });
+                    } catch (err) {
+                        // Never start a duplicate local sync when the hub RPC threw or timed out while the hub may still be syncing.
+                        const msg = err instanceof Error ? err.message : String(err);
+                        return { ok: false, alias, targetImage: null, error: msg, durationMs: Date.now() - startedAt };
+                    }
                 }
                 clearSettingsCache();
                 const machine = readConfiguredRemoteMachines(cwd).find((m) => m.alias === alias);
@@ -2549,24 +2553,34 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
                 });
                 const nowIso = new Date().toISOString();
                 if (syncRes.ok) {
-                    updateRemoteMachineImageStatus(machine.alias, {
-                        targetImage: syncRes.targetImage,
-                        imagePresent: true,
-                        syncState: "ready",
-                        syncMethod: syncRes.method,
-                        lastCheckedAt: nowIso,
-                        lastSyncedAt: nowIso,
-                        error: null,
-                    });
+                    updateRemoteMachineImageStatus(
+                        machine.alias,
+                        {
+                            targetImage: syncRes.targetImage,
+                            imagePresent: true,
+                            syncState: "ready",
+                            syncMethod: syncRes.method,
+                            lastCheckedAt: nowIso,
+                            lastSyncedAt: nowIso,
+                            error: null,
+                        },
+                        undefined,
+                        log,
+                    );
                 } else {
-                    updateRemoteMachineImageStatus(machine.alias, {
-                        targetImage: syncRes.targetImage,
-                        imagePresent: false,
-                        syncState: "error",
-                        syncMethod: syncRes.method ?? null,
-                        lastCheckedAt: nowIso,
-                        error: syncRes.error,
-                    });
+                    updateRemoteMachineImageStatus(
+                        machine.alias,
+                        {
+                            targetImage: syncRes.targetImage,
+                            imagePresent: false,
+                            syncState: "error",
+                            syncMethod: syncRes.method ?? null,
+                            lastCheckedAt: nowIso,
+                            error: syncRes.error,
+                        },
+                        undefined,
+                        log,
+                    );
                 }
                 return syncRes;
             },

@@ -549,7 +549,7 @@ export async function startPidashServer(opts: StartPidashServerOptions = {}): Pr
         return;
       }
       void hubClient
-        .rpc<Record<string, unknown>>("machines", "sync_image", { alias: aliasCheck.value }, { timeoutMs: 600_000 })
+        .rpc<Record<string, unknown>>("machines", "sync_image", { alias: aliasCheck.value }, { timeoutMs: 1_800_000 })
         .then((result) => {
           sendJson(result?.ok ? 200 : 502, result);
         })

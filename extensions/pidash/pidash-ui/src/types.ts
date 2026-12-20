@@ -155,7 +155,7 @@ export interface RemoteMachineImageStatus {
   imagePresent: boolean | null;
   remoteImages?: string[];
   syncState: "idle" | "syncing" | "ready" | "missing" | "error";
-  syncMethod?: "already_present" | "local_stream" | "remote_build" | null;
+  syncMethod?: "already_present" | "remote_build" | null;
   lastCheckedAt?: string | null;
   lastSyncedAt?: string | null;
   error?: string | null;

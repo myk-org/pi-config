@@ -51,9 +51,12 @@ export interface PodmanImageTargetOptions {
 }
 
 let cachedHostPiVersion: string | null = null;
+let cachedHostPiVersionFailure: { at: number; message: string } | null = null;
+const HOST_PI_VERSION_FAILURE_TTL_MS = 30_000;
 
 export function clearCachedHostPiVersion(): void {
   cachedHostPiVersion = null;
+  cachedHostPiVersionFailure = null;
 }
 
 export function resolvePackageRoot(moduleUrl: string = import.meta.url): string {
@@ -185,6 +188,13 @@ export function detectHostPiVersionSync(
   if (!hasCustomOverride && cachedHostPiVersion) {
     return validateParsedPiVersion(cachedHostPiVersion, minVersion);
   }
+  if (
+    !hasCustomOverride &&
+    cachedHostPiVersionFailure &&
+    Date.now() - cachedHostPiVersionFailure.at < HOST_PI_VERSION_FAILURE_TTL_MS
+  ) {
+    throw new Error(cachedHostPiVersionFailure.message);
+  }
 
   let raw = opts.piVersion;
   if (!raw && !opts.execFileSync) {
@@ -197,13 +207,18 @@ export function detectHostPiVersionSync(
       raw = String(out ?? "").trim();
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : String(err);
-      throw new Error(
-        `Could not detect host Pi version via \`pi --version\`: ${msg}. Run \`pi update\` and restart Pi.`,
-      );
+      const fullMsg = `Could not detect host Pi version via \`pi --version\`: ${msg}. Run \`pi update\` and restart Pi.`;
+      if (!hasCustomOverride) {
+        cachedHostPiVersionFailure = { at: Date.now(), message: fullMsg };
+      }
+      throw new Error(fullMsg);
     }
   }
   const version = validateParsedPiVersion(raw, minVersion);
-  if (!hasCustomOverride) cachedHostPiVersion = version;
+  if (!hasCustomOverride) {
+    cachedHostPiVersion = version;
+    cachedHostPiVersionFailure = null;
+  }
   return version;
 }
 
