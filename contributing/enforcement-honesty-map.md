@@ -112,17 +112,22 @@ Declares what is actually code-enforced versus prompt-only. A tier is about
   (`external-code-risk.ts`, 0–3 rubric) alongside — never replacing — full `security-auditor` reviews.
 - Unified settings-mutation authority (`extensions/orchestrator/settings-authority.ts`, wired across `settings-tui.ts`,
   `settings-tools.ts`, `browser-ops.ts`, `pidash.ts`, `coms-wrapper.ts`, `cwd-boundary.ts`, `bash-policy.ts`,
-  `pidash-server.ts`, `ws-hub/runtime-handler.ts`, and `ws-hub/machines-handler.ts`): all runtime writes to
-  `pi-config-settings.json` pass through `mutateSetting()` / `mutateSettingsTransaction()` with a non-forgeable
-  private-symbol `SettingsMutationProof` and fail closed (`forbidden`) in headless subagent/supervised-peer sessions.
+  `pidash-server.ts`, `ws-hub/runtime-handler.ts`, and `ws-hub/machines-handler.ts`): low-level writers in
+  `project-settings.ts` are unexported and single-sealed via `bindSettingsAuthorityWriters()` at module load; all
+  runtime writes to `pi-config-settings.json` pass through `mutateSetting()` / `mutateSettingsTransaction()` with a
+  non-forgeable private-symbol `SettingsMutationProof` (key-scoped for allowlist writes, evaluating the real
+  `settings_set` approval choice) and fail closed (`forbidden`) in headless subagent/supervised-peer sessions.
   Settings-mutating `pi-ws-server` RPCs (`machines.{add,remove,set_enabled,rotate_token,sync}`, `runtime.command`
   `settings-set`) verify a short-lived, action-bound, role-bound, single-use HMAC-SHA256 `_settingsAuth` proof derived
-  from `~/.pi/agent/.approval-hmac-key` (`0o600`, never in `process.env`), rejecting unauthenticated loopback
-  `/ws/client` and `/ws/peer` sockets (e.g. `node -e`), remote callers, supervised peers, and subagents with `forbidden`.
-  `scripts/check-architecture.mjs` (`single-settings-authority`) mechanically forbids calling `updateSetting()`,
-  `updateSettingsTransaction()`, `writeSettingsFile()`, or directly writing `pi-config-settings.json(c)` outside the
-  single authority. Honest limit: as noted below, opaque local host processes running as the same OS user without
-  Podman containment are not kernel-isolated from raw filesystem writes.
+  from `~/.pi/agent/.approval-hmac-key` (`0o600`, never in `process.env`, minted only from a verified proof), and
+  `pidash-server` requires both a validated same-origin `Origin` header and a RAM-only `HttpOnly; SameSite=Strict`
+  `pidash_ui_session` cookie on `/ws/browser` before relaying `settings-set` — rejecting unauthenticated loopback
+  `/ws/client`, `/ws/peer`, and `/ws/browser` sockets (e.g. `node -e`), remote callers, supervised peers, and
+  subagents with `forbidden`. `scripts/check-architecture.mjs` (`single-settings-authority`) mechanically forbids
+  direct, aliased, destructured, or dynamically loaded calls to low-level settings writers and direct or computed-path
+  filesystem mutations targeting `pi-config-settings.json(c)` outside the single authority. Honest limit: as noted
+  below, opaque local host processes running as the same OS user without Podman containment are not kernel-isolated
+  from raw filesystem access to files owned by that UID.
 - Working-directory boundary exemptions & limits:
   Trusted installed skill roots (`~/.pi/agent/skills/`, `~/.agents/skills/`, installed package
   `skills/`, and validated symlinked skill dirs with traversal/re-escape guards — never arbitrary `~/.pi/`

@@ -2480,7 +2480,7 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
                             "add",
                             {
                                 ...input,
-                                _settingsAuth: mintSettingsRpcAuth({ channel: "interactive_tui", action: "machines.add" }),
+                                _settingsAuth: mintSettingsRpcAuth(tuiProof, { action: "machines.add" }),
                             },
                             { timeoutMs: 25_000 },
                         );
@@ -2531,7 +2531,7 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
                             "sync",
                             {
                                 alias,
-                                _settingsAuth: mintSettingsRpcAuth({ channel: "interactive_tui", action: "machines.sync" }),
+                                _settingsAuth: mintSettingsRpcAuth(tuiProof, { action: "machines.sync" }),
                             },
                             { timeoutMs: 25_000 },
                         );
@@ -2652,7 +2652,7 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
                             {
                                 alias,
                                 enabled,
-                                _settingsAuth: mintSettingsRpcAuth({ channel: "interactive_tui", action: "machines.set_enabled" }),
+                                _settingsAuth: mintSettingsRpcAuth(tuiProof, { action: "machines.set_enabled" }),
                             },
                         );
                         if (res?.ok && res.machine) {
@@ -2688,7 +2688,7 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
                             "rotate_token",
                             {
                                 alias,
-                                _settingsAuth: mintSettingsRpcAuth({ channel: "interactive_tui", action: "machines.rotate_token" }),
+                                _settingsAuth: mintSettingsRpcAuth(tuiProof, { action: "machines.rotate_token" }),
                             },
                             { timeoutMs: 25_000 },
                         );
@@ -2727,7 +2727,7 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
                             "remove",
                             {
                                 alias,
-                                _settingsAuth: mintSettingsRpcAuth({ channel: "interactive_tui", action: "machines.remove" }),
+                                _settingsAuth: mintSettingsRpcAuth(tuiProof, { action: "machines.remove" }),
                             },
                         );
                         if (res?.ok) {

@@ -2807,8 +2807,9 @@ function rotateSettingsBackups(filePath: string, count: number): void {
 /**
  * Atomically write a settings object to `filePath` with sandbox guard, corrupt-file
  * refusal, locked backup rotation / visit snapshots, and automatic cache invalidation.
+ * Internal to `project-settings.ts`; bound once by `extensions/orchestrator/settings-authority.ts`.
  */
-export function writeSettingsFile(
+function writeSettingsFile(
   filePath: string,
   data: Record<string, unknown>,
   options: { dedupeBackup?: boolean; changedKey?: string; scope?: SettingsScope; cwd?: string; lockHeld?: boolean } = {},
@@ -2975,7 +2976,7 @@ export function validateProjectSettingsWriteTarget(
   return { ok: true, writeRoot, candidateFile };
 }
 
-export function updateSettingsTransaction(
+function updateSettingsTransaction(
   cwd: string,
   scope: SettingsScope,
   mutations: readonly SettingMutation[],
@@ -3161,9 +3162,31 @@ export function updateSettingsTransaction(
   }
 }
 
-// Note: `updateSetting` is intentionally NOT exported from `project-settings.ts`.
-// All runtime settings writes MUST pass through `mutateSetting` / `mutateSettingsTransaction`
-// in `extensions/orchestrator/settings-authority.ts` (enforced by `scripts/check-architecture.mjs`).
+// ── Single-seal authority binder (Issue #1941) ───────────────────────
+// `updateSetting`, `updateSettingsTransaction`, and `writeSettingsFile` are
+// intentionally NOT exported from `project-settings.ts`. Only
+// `extensions/orchestrator/settings-authority.ts` binds the low-level writers
+// once at module load (mechanically enforced by `scripts/check-architecture.mjs`).
+
+let settingsAuthorityWritersBound = false;
+
+export interface BoundSettingsAuthorityWriters {
+  updateSettingsTransaction: typeof updateSettingsTransaction;
+  writeSettingsFile: typeof writeSettingsFile;
+}
+
+/**
+ * Bind low-level settings persistence writers ONCE for `settings-authority.ts`.
+ * Any subsequent call fails closed by throwing an error.
+ */
+export function bindSettingsAuthorityWriters(): BoundSettingsAuthorityWriters {
+  if (settingsAuthorityWritersBound) {
+    log.warn("settings_authority_rebind_rejected");
+    throw new Error("Settings authority writers are already bound");
+  }
+  settingsAuthorityWritersBound = true;
+  return { updateSettingsTransaction, writeSettingsFile };
+}
 
 // ── Startup global defaults seeding ─────────────────────────────────
 

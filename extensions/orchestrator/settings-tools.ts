@@ -756,7 +756,11 @@ export function registerSettingsTools(pi: ExtensionAPI): void {
             });
           }
 
-          const auth = authorizeSettingsSetToolMutation(ctx, { approved: true }, "settings_set");
+          const auth = authorizeSettingsSetToolMutation(
+            ctx,
+            { choice, approveChoice: SETTINGS_APPROVAL_APPROVE },
+            "settings_set",
+          );
           if (!auth.ok) {
             log.warn("settings_set_auth_denied", { key, scope, action, error: auth.error });
             return errorResult(`Forbidden: ${auth.error}`);

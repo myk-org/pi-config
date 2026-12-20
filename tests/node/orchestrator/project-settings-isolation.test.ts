@@ -13,8 +13,8 @@ import {
   getSettingsPath,
   setRepoRootResolverForTests,
   tryResolveMainCheckoutRoot,
-  writeSettingsFile,
 } from "../../../extensions/orchestrator/project-settings.js";
+import { testWriteSettingsFile as writeSettingsFile } from "../helpers/settings-auth.js";
 import {
   buildGuardedEnv,
   collectGuardedSettingsPaths,

@@ -5,16 +5,21 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import * as http from "node:http";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, it } from "node:test";
 import { WebSocket } from "ws";
+import { addDangerousAllowlistEntry } from "../../../extensions/orchestrator/bash-policy.js";
+import { addOutsideCwdAllowlistEntry } from "../../../extensions/orchestrator/cwd-boundary.js";
 import {
+  bindSettingsAuthorityWriters,
   clearSettingsCache,
   getSetting,
   setGlobalSettingsPath,
 } from "../../../extensions/orchestrator/project-settings.js";
 import {
   SETTINGS_RPC_ACTION_RUNTIME_SETTINGS_SET,
+  authorizeInteractiveConfirmAllowlistMutation,
   authorizeInteractiveTuiSettingsMutation,
   authorizePidashBrowserSettingsMutation,
   authorizeSettingsSetToolMutation,
@@ -22,6 +27,8 @@ import {
   mintSettingsRpcAuth,
   mutateSetting,
   mutateSettingsTransaction,
+  setSettingsAuthSecretPathForTests,
+  writeAuthorizedSettingsFile,
   type SettingsMutationProof,
 } from "../../../extensions/orchestrator/settings-authority.js";
 import { applySetting } from "../../../extensions/pidash/browser-ops.js";
@@ -30,6 +37,7 @@ import { mintRemoteMachineToken, type RemoteMachineRecord } from "../../../exten
 import { startPiWsServer, type PiWsServerHandle } from "../../../scripts/pi-ws-server.ts";
 import { startPidashServer, type PidashServerHandle } from "../../../scripts/pidash-server.ts";
 import { isolatedGitEnv } from "../helpers/isolated-env.js";
+import { testPidashBrowserProof, testTuiSettingsProof } from "../helpers/settings-auth.js";
 import { makeTempDir } from "../helpers/temp-dirs.js";
 
 function makeMachine(alias = "gpu-1", enabled = true): RemoteMachineRecord {
@@ -80,8 +88,8 @@ function waitMessage(ws: WebSocket, predicate: (msg: any) => boolean, timeoutMs 
   });
 }
 
-async function openSocket(url: string): Promise<WebSocket> {
-  const ws = new WebSocket(url);
+async function openSocket(url: string, headers?: Record<string, string>): Promise<WebSocket> {
+  const ws = new WebSocket(url, headers ? { headers } : undefined);
   await new Promise<void>((resolve, reject) => {
     ws.once("open", () => resolve());
     ws.once("error", reject);
@@ -94,6 +102,27 @@ async function openClientSocket(url: string): Promise<WebSocket> {
   const welcomeP = waitMessage(ws, (m) => m.type === "welcome");
   await welcomeP;
   return ws;
+}
+
+async function fetchUiSessionCookie(port: number): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const req = http.request(
+      { hostname: "127.0.0.1", port, path: "/", method: "GET", headers: { Host: `127.0.0.1:${port}` } },
+      (res) => {
+        res.resume();
+        const setCookie = res.headers["set-cookie"];
+        const list = Array.isArray(setCookie) ? setCookie : setCookie ? [setCookie] : [];
+        const match = list.map((c) => c.split(";")[0]?.trim() ?? "").find((c) => c.startsWith("pidash_ui_session="));
+        if (!match) {
+          reject(new Error("GET / did not issue pidash_ui_session cookie"));
+          return;
+        }
+        resolve(match);
+      },
+    );
+    req.on("error", reject);
+    req.end();
+  });
 }
 
 describe("unified settings mutation authority (#1941)", () => {
@@ -110,6 +139,7 @@ describe("unified settings mutation authority (#1941)", () => {
     prevSupervisedPeer = process.env.PI_COMS_SUPERVISED_PEER;
     delete process.env.PI_SUBAGENT_CHILD;
     delete process.env.PI_COMS_SUPERVISED_PEER;
+    setSettingsAuthSecretPathForTests(null);
     clearSettingsAuthReplayCacheForTests();
     projectDir = makeTempDir("settings-auth-proj-");
     execFileSync("git", ["init", "-q", projectDir], { env: isolatedGitEnv() });
@@ -131,6 +161,7 @@ describe("unified settings mutation authority (#1941)", () => {
     for (const s of servers.splice(0)) {
       await s.stop();
     }
+    setSettingsAuthSecretPathForTests(null);
     setGlobalSettingsPath(null);
     clearSettingsCache();
     clearSettingsAuthReplayCacheForTests();
@@ -142,7 +173,7 @@ describe("unified settings mutation authority (#1941)", () => {
     rmSync(globalDir, { recursive: true, force: true });
   });
 
-  async function startHubWithMachines(initial: RemoteMachineRecord[], secret = "test-settings-secret-01") {
+  async function startHubWithMachines(initial: RemoteMachineRecord[], secret = "test-settings-fixture-01") { // pragma: allowlist secret — fake fixture
     let machines = [...initial];
     const server = await startPiWsServer({
       port: 0,
@@ -167,6 +198,39 @@ describe("unified settings mutation authority (#1941)", () => {
     });
     servers.push(server);
     return { server, getMachines: () => machines, secret };
+  }
+
+  async function registerLivePeerOnHub(server: PiWsServerHandle, sessionId: string) {
+    const receivedCommands: any[] = [];
+    const peerWs = await openSocket(`ws://127.0.0.1:${server.port}/ws/peer`);
+    sockets.push(peerWs);
+    const peerWelcomeP = waitMessage(peerWs, (m) => m.type === "welcome");
+    peerWs.send(JSON.stringify({
+      type: "hello",
+      protocolVersion: 1,
+      role: "peer",
+      sessionId,
+      project: "proj",
+      cwd: projectDir,
+      supervised: false,
+    }));
+    await peerWelcomeP;
+    peerWs.on("message", (raw) => {
+      const msg = JSON.parse(String(raw));
+      if (msg.type === "rpc.request" && msg.domain === "runtime" && msg.method === "peer.message") {
+        receivedCommands.push(msg.params?.message);
+        peerWs.send(JSON.stringify({ type: "rpc.response", msgId: msg.msgId, ok: true, result: { ok: true } }));
+      }
+    });
+    peerWs.send(JSON.stringify({
+      type: "event",
+      domain: "runtime",
+      event: "pi.frame",
+      sessionId,
+      payload: { type: "register", sessionId, pid: process.pid, cwd: projectDir, active: true },
+      ts: new Date().toISOString(),
+    }));
+    return { peerWs, receivedCommands };
   }
 
   for (const [method, params] of [
@@ -195,28 +259,7 @@ describe("unified settings mutation authority (#1941)", () => {
 
   it("rejects unauthenticated loopback /ws/client runtime.command settings-set with forbidden", async () => {
     const { server } = await startHubWithMachines([]);
-
-    const peerWs = await openSocket(`ws://127.0.0.1:${server.port}/ws/peer`);
-    sockets.push(peerWs);
-    const peerWelcomeP = waitMessage(peerWs, (m) => m.type === "welcome");
-    peerWs.send(JSON.stringify({
-      type: "hello",
-      protocolVersion: 1,
-      role: "peer",
-      sessionId: "sess-target",
-      project: "proj",
-      cwd: projectDir,
-      supervised: false,
-    }));
-    await peerWelcomeP;
-    peerWs.send(JSON.stringify({
-      type: "event",
-      domain: "runtime",
-      event: "pi.frame",
-      sessionId: "sess-target",
-      payload: { type: "register", sessionId: "sess-target", pid: process.pid, cwd: projectDir, active: true },
-      ts: new Date().toISOString(),
-    }));
+    await registerLivePeerOnHub(server, "sess-target");
 
     const clientWs = await openClientSocket(`ws://127.0.0.1:${server.port}/ws/client`);
     sockets.push(clientWs);
@@ -287,8 +330,7 @@ describe("unified settings mutation authority (#1941)", () => {
     }));
     await welcomeP;
 
-    const proofToken = mintSettingsRpcAuth({
-      channel: "interactive_tui",
+    const proofToken = mintSettingsRpcAuth(testTuiSettingsProof("coms-machines"), {
       action: "machines.set_enabled",
       secret,
     });
@@ -325,8 +367,7 @@ describe("unified settings mutation authority (#1941)", () => {
     }));
     await welcomeP;
 
-    const proofToken = mintSettingsRpcAuth({
-      channel: "interactive_tui",
+    const proofToken = mintSettingsRpcAuth(testTuiSettingsProof("coms-machines"), {
       action: "machines.set_enabled",
       secret,
     });
@@ -373,8 +414,7 @@ describe("unified settings mutation authority (#1941)", () => {
     }));
     await welcomeP;
 
-    const wrongActionProof = mintSettingsRpcAuth({
-      channel: "interactive_tui",
+    const wrongActionProof = mintSettingsRpcAuth(testTuiSettingsProof("coms-machines"), {
       action: "machines.set_enabled",
       secret,
     });
@@ -409,6 +449,10 @@ describe("unified settings mutation authority (#1941)", () => {
     assert.equal("tokenHash" in res.result.machines[0], false);
   });
 
+  it("seals bindSettingsAuthorityWriters after initial module load", () => {
+    assert.throws(() => bindSettingsAuthorityWriters(), /already bound/i);
+  });
+
   it("rejects forged plain-object proof in mutateSetting with forbidden", () => {
     const forged = { channel: "interactive_tui", source: "forged" } as unknown as SettingsMutationProof;
     const res = mutateSetting(forged, projectDir, "project", "dco", true);
@@ -416,24 +460,41 @@ describe("unified settings mutation authority (#1941)", () => {
     if (!res.ok) assert.equal(res.reason, "forbidden");
   });
 
-  it("rejects mutateSetting inside headless subagent session with forbidden", () => {
-    const auth = authorizeInteractiveTuiSettingsMutation({ hasUI: true, mode: "tui" }, "test", {});
-    assert.equal(auth.ok, true);
-    if (!auth.ok) return;
+  it("rejects forged proof in writeAuthorizedSettingsFile", () => {
+    const forged = { channel: "interactive_tui", source: "forged" } as unknown as SettingsMutationProof;
+    assert.throws(
+      () => writeAuthorizedSettingsFile(forged, join(projectDir, ".pi", "pi-config-settings.json"), { dco: true }),
+      /forbidden/i,
+    );
+  });
 
+  it("rejects forged proof in mintSettingsRpcAuth", () => {
+    const forged = { channel: "interactive_tui", source: "forged" } as unknown as SettingsMutationProof;
+    assert.throws(() => mintSettingsRpcAuth(forged, { action: "machines.set_enabled" }), /forbidden/i);
+  });
+
+  it("rejects allowlist proof channel in mintSettingsRpcAuth", () => {
+    const allowAuth = authorizeInteractiveConfirmAllowlistMutation("test-allowlist", {
+      allowedKey: "dangerous_command_allowlist",
+      confirmed: true,
+    });
+    assert.equal(allowAuth.ok, true);
+    if (!allowAuth.ok) return;
+    assert.throws(() => mintSettingsRpcAuth(allowAuth.proof, { action: "machines.set_enabled" }), /forbidden/i);
+  });
+
+  it("rejects mutateSetting inside headless subagent session with forbidden", () => {
+    const proof = testTuiSettingsProof("test");
     process.env.PI_SUBAGENT_CHILD = "1";
-    const res = mutateSetting(auth.proof, projectDir, "project", "dco", true);
+    const res = mutateSetting(proof, projectDir, "project", "dco", true);
     assert.equal(res.ok, false);
     if (!res.ok) assert.equal(res.reason, "forbidden");
   });
 
   it("rejects mutateSetting inside supervised peer session with forbidden", () => {
-    const auth = authorizeInteractiveTuiSettingsMutation({ hasUI: true, mode: "tui" }, "test", {});
-    assert.equal(auth.ok, true);
-    if (!auth.ok) return;
-
+    const proof = testTuiSettingsProof("test");
     process.env.PI_COMS_SUPERVISED_PEER = "1";
-    const res = mutateSetting(auth.proof, projectDir, "project", "dco", true);
+    const res = mutateSetting(proof, projectDir, "project", "dco", true);
     assert.equal(res.ok, false);
     if (!res.ok) assert.equal(res.reason, "forbidden");
   });
@@ -444,6 +505,86 @@ describe("unified settings mutation authority (#1941)", () => {
     const auth = authorizeInteractiveTuiSettingsMutation(ctx, "settings-tui");
     assert.equal(auth.ok, false);
     if (!auth.ok) assert.equal(auth.reason, "forbidden");
+  });
+
+  it("rejects non-matching user selection in authorizeSettingsSetToolMutation", () => {
+    const auth = authorizeSettingsSetToolMutation(
+      { hasUI: true, mode: "tui" },
+      { choice: "Deny", approveChoice: "Approve" },
+      "settings_set",
+    );
+    assert.equal(auth.ok, false);
+    if (!auth.ok) assert.equal(auth.reason, "forbidden");
+  });
+
+  it("rejects headless subagent in authorizeInteractiveConfirmAllowlistMutation", () => {
+    const auth = authorizeInteractiveConfirmAllowlistMutation("bash-policy", {
+      allowedKey: "dangerous_command_allowlist",
+      confirmed: true,
+      env: { PI_SUBAGENT_CHILD: "1" },
+    });
+    assert.equal(auth.ok, false);
+    if (!auth.ok) assert.equal(auth.reason, "forbidden");
+  });
+
+  it("rejects non-TUI ctx in authorizeInteractiveConfirmAllowlistMutation", () => {
+    const auth = authorizeInteractiveConfirmAllowlistMutation("bash-policy", {
+      allowedKey: "dangerous_command_allowlist",
+      confirmed: true,
+      ctx: { hasUI: true, mode: "rpc" },
+    });
+    assert.equal(auth.ok, false);
+    if (!auth.ok) assert.equal(auth.reason, "forbidden");
+  });
+
+  it("rejects unconfirmed request in authorizeInteractiveConfirmAllowlistMutation", () => {
+    const auth = authorizeInteractiveConfirmAllowlistMutation("bash-policy", {
+      allowedKey: "dangerous_command_allowlist",
+      confirmed: false,
+    });
+    assert.equal(auth.ok, false);
+    if (!auth.ok) assert.equal(auth.reason, "forbidden");
+  });
+
+  it("rejects non-allowlist key in authorizeInteractiveConfirmAllowlistMutation", () => {
+    const auth = authorizeInteractiveConfirmAllowlistMutation("bash-policy", {
+      allowedKey: "remote_machines" as any,
+      confirmed: true,
+    });
+    assert.equal(auth.ok, false);
+    if (!auth.ok) assert.equal(auth.reason, "forbidden");
+  });
+
+  it("rejects allowlist proof when mutating an unrelated setting key", () => {
+    const auth = authorizeInteractiveConfirmAllowlistMutation("bash-policy", {
+      allowedKey: "dangerous_command_allowlist",
+      confirmed: true,
+    });
+    assert.equal(auth.ok, true);
+    if (!auth.ok) return;
+
+    const res = mutateSetting(auth.proof, projectDir, "global", "remote_machines", []);
+    assert.equal(res.ok, false);
+    if (!res.ok) assert.equal(res.reason, "forbidden");
+  });
+
+  it("rejects addDangerousAllowlistEntry inside headless subagent session", () => {
+    process.env.PI_SUBAGENT_CHILD = "1";
+    const res = addDangerousAllowlistEntry(projectDir, "sudo reboot", "project");
+    assert.equal(res.ok, false);
+  });
+
+  it("rejects addOutsideCwdAllowlistEntry inside headless subagent session", () => {
+    process.env.PI_SUBAGENT_CHILD = "1";
+    const res = addOutsideCwdAllowlistEntry(projectDir, "outside_cwd_allowlist", "/tmp/outside-dir");
+    assert.equal(res.ok, false);
+  });
+
+  it("persists dangerous allowlist entry through unified authority when authorized", () => {
+    const res = addDangerousAllowlistEntry(projectDir, "sudo reboot", "project");
+    assert.equal(res.ok, true);
+    const saved = JSON.parse(readFileSync(join(projectDir, ".pi", "pi-config-settings.json"), "utf8"));
+    assert.ok(saved.dangerous_command_allowlist.includes("sudo reboot"));
   });
 
   it("rejects missing proof in applySetting", () => {
@@ -464,7 +605,11 @@ describe("unified settings mutation authority (#1941)", () => {
   });
 
   it("persists setting through mutateSettingsTransaction with approved settings_set proof", () => {
-    const auth = authorizeSettingsSetToolMutation({ hasUI: true, mode: "tui" }, { approved: true }, "settings_set");
+    const auth = authorizeSettingsSetToolMutation(
+      { hasUI: true, mode: "tui" },
+      { choice: "Approve", approveChoice: "Approve" },
+      "settings_set",
+    );
     assert.equal(auth.ok, true);
     if (!auth.ok) return;
 
@@ -475,14 +620,13 @@ describe("unified settings mutation authority (#1941)", () => {
   });
 
   it("persists setting through applySetting with authorized PiDash browser proof", () => {
-    const token = mintSettingsRpcAuth({
-      channel: "pidash_browser_ui",
+    const token = mintSettingsRpcAuth(testPidashBrowserProof(), {
       action: SETTINGS_RPC_ACTION_RUNTIME_SETTINGS_SET,
-      secret: "pidash-browser-test-secret", // pragma: allowlist secret — fake fixture
+      secret: "pidash-browser-test-fixture", // pragma: allowlist secret — fake fixture
     });
     const auth = authorizePidashBrowserSettingsMutation({
       proofToken: token,
-      secret: "pidash-browser-test-secret", // pragma: allowlist secret — fake fixture
+      secret: "pidash-browser-test-fixture", // pragma: allowlist secret — fake fixture
     });
     assert.equal(auth.ok, true);
     if (!auth.ok) return;
@@ -493,8 +637,8 @@ describe("unified settings mutation authority (#1941)", () => {
     assert.equal(saved.dco, true);
   });
 
-  it("forwards authorized PiDash browser settings-set through pidash-server to pi-ws-server", async () => {
-    const secret = "pidash-e2e-shared-secret"; // pragma: allowlist secret — fake fixture
+  it("rejects raw loopback /ws/browser settings-set without Origin or UI session cookie", async () => {
+    const secret = "pidash-raw-ws-test-fixture"; // pragma: allowlist secret — fake fixture
     const { server } = await startHubWithMachines([], secret);
     const pidash = await startPidashServer({
       port: 0,
@@ -508,44 +652,148 @@ describe("unified settings mutation authority (#1941)", () => {
     pidashServers.push(pidash);
     await pidash.waitForHubReady();
 
-    const receivedCommands: any[] = [];
-    const peerWs = await openSocket(`ws://127.0.0.1:${server.port}/ws/peer`);
-    sockets.push(peerWs);
-    const peerWelcomeP = waitMessage(peerWs, (m) => m.type === "welcome");
-    peerWs.send(JSON.stringify({
-      type: "hello",
-      protocolVersion: 1,
-      role: "peer",
-      sessionId: "sess-pidash-e2e",
-      project: "proj",
-      cwd: projectDir,
-      supervised: false,
-    }));
-    await peerWelcomeP;
-    peerWs.on("message", (raw) => {
-      const msg = JSON.parse(String(raw));
-      if (msg.type === "rpc.request" && msg.domain === "runtime" && msg.method === "peer.message") {
-        receivedCommands.push(msg.params?.message);
-        peerWs.send(JSON.stringify({ type: "rpc.response", msgId: msg.msgId, ok: true, result: { ok: true } }));
-      }
-    });
-    peerWs.send(JSON.stringify({
-      type: "event",
-      domain: "runtime",
-      event: "pi.frame",
-      sessionId: "sess-pidash-e2e",
-      payload: { type: "register", sessionId: "sess-pidash-e2e", pid: process.pid, cwd: projectDir, active: true },
-      ts: new Date().toISOString(),
-    }));
+    const { receivedCommands } = await registerLivePeerOnHub(server, "sess-pidash-raw");
+    const deadline = Date.now() + 3_000;
+    while (!pidash.piClients.has("sess-pidash-raw") && Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 25));
+    }
+    assert.ok(pidash.piClients.has("sess-pidash-raw"));
 
-    // Wait for pidash-server mirror to observe the registered session.
+    const rawWs = await openSocket(`ws://127.0.0.1:${pidash.port}/ws/browser`);
+    sockets.push(rawWs);
+    rawWs.send(JSON.stringify({ type: "watch", sessionId: "sess-pidash-raw" }));
+    await waitMessage(rawWs, (m) => m.type === "session_snapshot");
+
+    const errP = waitMessage(rawWs, (m) => m.type === "settings-error");
+    rawWs.send(JSON.stringify({
+      type: "pidash-command",
+      sessionId: "sess-pidash-raw",
+      command: "settings-set",
+      scope: "global",
+      key: "dco",
+      value: true,
+    }));
+    const errMsg = await errP;
+    assert.match(errMsg.error ?? "", /forbidden/i);
+    assert.equal(receivedCommands.length, 0);
+  });
+
+  it("rejects /ws/browser settings-set with Origin header when pidash_ui_session cookie is missing", async () => {
+    const secret = "pidash-nocookie-test-fixture"; // pragma: allowlist secret — fake fixture
+    const { server } = await startHubWithMachines([], secret);
+    const pidash = await startPidashServer({
+      port: 0,
+      bind: "127.0.0.1",
+      piWsUrl: `ws://127.0.0.1:${server.port}/ws/client`,
+      enableDiscord: false,
+      registerSignalHandlers: false,
+      enableDebugLogFile: false,
+      settingsAuthSecret: secret,
+    });
+    pidashServers.push(pidash);
+    await pidash.waitForHubReady();
+
+    const { receivedCommands } = await registerLivePeerOnHub(server, "sess-pidash-nocookie");
+    const deadline = Date.now() + 3_000;
+    while (!pidash.piClients.has("sess-pidash-nocookie") && Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 25));
+    }
+    assert.ok(pidash.piClients.has("sess-pidash-nocookie"));
+
+    const spoofedWs = await openSocket(`ws://127.0.0.1:${pidash.port}/ws/browser`, {
+      Host: `127.0.0.1:${pidash.port}`,
+      Origin: `http://127.0.0.1:${pidash.port}`,
+    });
+    sockets.push(spoofedWs);
+    spoofedWs.send(JSON.stringify({ type: "watch", sessionId: "sess-pidash-nocookie" }));
+    await waitMessage(spoofedWs, (m) => m.type === "session_snapshot");
+
+    const errP = waitMessage(spoofedWs, (m) => m.type === "settings-error");
+    spoofedWs.send(JSON.stringify({
+      type: "pidash-command",
+      sessionId: "sess-pidash-nocookie",
+      command: "settings-set",
+      scope: "global",
+      key: "dco",
+      value: true,
+    }));
+    const errMsg = await errP;
+    assert.match(errMsg.error ?? "", /forbidden/i);
+    assert.equal(receivedCommands.length, 0);
+  });
+
+  it("returns settings-error cleanly when pidash-server fails to mint settings auth proof", async () => {
+    const { server } = await startHubWithMachines([], "hub-secret-fixture"); // pragma: allowlist secret — fake fixture
+    const pidash = await startPidashServer({
+      port: 0,
+      bind: "127.0.0.1",
+      piWsUrl: `ws://127.0.0.1:${server.port}/ws/client`,
+      enableDiscord: false,
+      registerSignalHandlers: false,
+      enableDebugLogFile: false,
+      settingsAuthSecret: "",
+    });
+    pidashServers.push(pidash);
+    await pidash.waitForHubReady();
+
+    await registerLivePeerOnHub(server, "sess-pidash-mint-err");
+    const deadline = Date.now() + 3_000;
+    while (!pidash.piClients.has("sess-pidash-mint-err") && Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 25));
+    }
+    assert.ok(pidash.piClients.has("sess-pidash-mint-err"));
+
+    const cookie = await fetchUiSessionCookie(pidash.port);
+    const browserWs = await openSocket(`ws://127.0.0.1:${pidash.port}/ws/browser`, {
+      Host: `127.0.0.1:${pidash.port}`,
+      Origin: `http://127.0.0.1:${pidash.port}`,
+      Cookie: cookie,
+    });
+    sockets.push(browserWs);
+    browserWs.send(JSON.stringify({ type: "watch", sessionId: "sess-pidash-mint-err" }));
+    await waitMessage(browserWs, (m) => m.type === "session_snapshot");
+
+    const errP = waitMessage(browserWs, (m) => m.type === "settings-error");
+    browserWs.send(JSON.stringify({
+      type: "pidash-command",
+      sessionId: "sess-pidash-mint-err",
+      command: "settings-set",
+      scope: "project",
+      key: "dco",
+      value: true,
+    }));
+    const errMsg = await errP;
+    assert.match(errMsg.error ?? "", /authorize/i);
+  });
+
+  it("forwards authorized PiDash browser settings-set through pidash-server to pi-ws-server", async () => {
+    const secret = "pidash-e2e-shared-fixture"; // pragma: allowlist secret — fake fixture
+    const { server } = await startHubWithMachines([], secret);
+    const pidash = await startPidashServer({
+      port: 0,
+      bind: "127.0.0.1",
+      piWsUrl: `ws://127.0.0.1:${server.port}/ws/client`,
+      enableDiscord: false,
+      registerSignalHandlers: false,
+      enableDebugLogFile: false,
+      settingsAuthSecret: secret,
+    });
+    pidashServers.push(pidash);
+    await pidash.waitForHubReady();
+
+    const { receivedCommands } = await registerLivePeerOnHub(server, "sess-pidash-e2e");
     const deadline = Date.now() + 3_000;
     while (!pidash.piClients.has("sess-pidash-e2e") && Date.now() < deadline) {
       await new Promise((r) => setTimeout(r, 25));
     }
     assert.ok(pidash.piClients.has("sess-pidash-e2e"));
 
-    const browserWs = await openSocket(`ws://127.0.0.1:${pidash.port}/ws/browser`);
+    const cookie = await fetchUiSessionCookie(pidash.port);
+    const browserWs = await openSocket(`ws://127.0.0.1:${pidash.port}/ws/browser`, {
+      Host: `127.0.0.1:${pidash.port}`,
+      Origin: `http://127.0.0.1:${pidash.port}`,
+      Cookie: cookie,
+    });
     sockets.push(browserWs);
     browserWs.send(JSON.stringify({ type: "watch", sessionId: "sess-pidash-e2e" }));
     await waitMessage(browserWs, (m) => m.type === "session_snapshot");

@@ -8372,7 +8372,10 @@ export function addDangerousAllowlistEntry(
   }
   const file = scope === "project" ? getSettingsPath(cwd) : getGlobalSettingsPath();
   const entry = command.replace(/[\\*?]/g, (c) => `\\${c}`);
-  const auth = authorizeInteractiveConfirmAllowlistMutation("bash-policy:dangerous_command_allowlist");
+  const auth = authorizeInteractiveConfirmAllowlistMutation("bash-policy:dangerous_command_allowlist", {
+    allowedKey: "dangerous_command_allowlist",
+    confirmed: true,
+  });
   if (!auth.ok) {
     enfLog.warn("dangerous_allowlist_forbidden", {
       reason: auth.error,

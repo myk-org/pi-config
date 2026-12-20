@@ -17,9 +17,9 @@ import { dirname, join, relative, resolve } from "node:path";
 import { hasInteractiveTui, isBrowserDispatch, isHeadlessChildSession } from "../shared/live-ctx.js";
 import { createLogger } from "../shared/logger.js";
 import {
+  bindSettingsAuthorityWriters,
   getGlobalSettingsPath,
   getSettingsPath,
-  updateSettingsTransaction,
   type SettingMutation,
   type SettingsScope,
   type UpdateSettingOptions,
@@ -27,6 +27,12 @@ import {
 } from "./project-settings.js";
 
 const log = createLogger("settings-authority");
+
+// Bind low-level persistence writers once at module load and permanently seal `project-settings.ts`.
+const {
+  updateSettingsTransaction: boundUpdateSettingsTransaction,
+  writeSettingsFile: boundWriteSettingsFile,
+} = bindSettingsAuthorityWriters();
 
 /**
  * Private non-registered symbol brand (never `Symbol.for`).
@@ -43,10 +49,23 @@ export type SettingsMutationChannel =
 
 export type SettingsRpcAuthChannel = "interactive_tui" | "pidash_browser_ui";
 
+export type AllowlistSettingKey =
+  | "dangerous_command_allowlist"
+  | "outside_cwd_allowlist"
+  | "outside_symlinks_cwd_allowlist";
+
+export const ALLOWLIST_SETTING_KEYS: ReadonlySet<string> = new Set<AllowlistSettingKey>([
+  "dangerous_command_allowlist",
+  "outside_cwd_allowlist",
+  "outside_symlinks_cwd_allowlist",
+]);
+
 export interface SettingsMutationProof {
   readonly [SETTINGS_AUTH_BRAND]: true;
   readonly channel: SettingsMutationChannel;
   readonly source: string;
+  /** Optional key restriction: when present, every mutated key must be listed here. */
+  readonly allowedKeys?: readonly string[];
 }
 
 export type SettingsMutationAuthResult =
@@ -170,11 +189,16 @@ function deriveSettingsAuthKey(opts?: {
   return createHmac("sha256", raw).update(SETTINGS_KEY_DERIVATION_DOMAIN).digest();
 }
 
-function makeProof(channel: SettingsMutationChannel, source: string): SettingsMutationProof {
+function makeProof(
+  channel: SettingsMutationChannel,
+  source: string,
+  allowedKeys?: readonly string[],
+): SettingsMutationProof {
   return Object.freeze({
     [SETTINGS_AUTH_BRAND]: true as const,
     channel,
     source,
+    ...(allowedKeys ? { allowedKeys: Object.freeze([...allowedKeys]) } : {}),
   });
 }
 
@@ -191,26 +215,45 @@ export function isValidSettingsMutationProof(value: unknown): value is SettingsM
 
 /**
  * Mint a short-lived, action-bound HMAC-SHA256 capability token for `pi-ws-server`
- * settings mutations (interactive TUI `/coms-machines` and PiDash browser UI).
- * Never reads any secret from `process.env`.
+ * settings mutations (interactive TUI `/coms-machines` and authenticated PiDash browser UI).
+ *
+ * Requires a verified in-process `SettingsMutationProof` with channel `interactive_tui`
+ * or `pidash_browser_ui`, fails closed in headless child sessions, and never reads
+ * any secret from `process.env`.
  */
-export function mintSettingsRpcAuth(opts: {
-  channel: SettingsRpcAuthChannel;
-  action: string;
-  secret?: Buffer | string;
-  secretPath?: string;
-  homeDir?: string;
-  now?: number;
-}): string {
+export function mintSettingsRpcAuth(
+  proof: SettingsMutationProof,
+  opts: {
+    action: string;
+    secret?: Buffer | string;
+    secretPath?: string;
+    homeDir?: string;
+    now?: number;
+    env?: NodeJS.ProcessEnv;
+  },
+): string {
+  if (!isValidSettingsMutationProof(proof)) {
+    log.warn("settings_rpc_mint_denied_invalid_proof", { action: opts.action });
+    throw new Error("Forbidden: mintSettingsRpcAuth requires a verified SettingsMutationProof");
+  }
+  if (isHeadlessChildSession(opts.env ?? process.env)) {
+    log.warn("settings_rpc_mint_denied_headless", { action: opts.action, channel: proof.channel });
+    throw new Error("Forbidden: headless subagent and supervised peer sessions cannot mint settings RPC auth");
+  }
+  if (proof.channel !== "interactive_tui" && proof.channel !== "pidash_browser_ui") {
+    log.warn("settings_rpc_mint_denied_channel", { action: opts.action, channel: proof.channel });
+    throw new Error(`Forbidden: proof channel "${proof.channel}" cannot mint settings RPC auth`);
+  }
+  const channel: SettingsRpcAuthChannel = proof.channel;
   const key = deriveSettingsAuthKey(opts);
   if (!key) {
     throw new Error("Unable to derive daemon-internal settings authorization key");
   }
   const tsMs = String(Math.floor(opts.now ?? Date.now()));
   const nonceHex = randomBytes(16).toString("hex");
-  const payload = `${RPC_PROOF_VERSION}\0${opts.channel}\0${opts.action}\0${tsMs}\0${nonceHex}`;
+  const payload = `${RPC_PROOF_VERSION}\0${channel}\0${opts.action}\0${tsMs}\0${nonceHex}`;
   const sigHex = createHmac("sha256", key).update(payload).digest("hex");
-  return `${RPC_PROOF_VERSION}.${opts.channel}.${tsMs}.${nonceHex}.${sigHex}`;
+  return `${RPC_PROOF_VERSION}.${channel}.${tsMs}.${nonceHex}.${sigHex}`;
 }
 
 function recordNonceOnce(scope: string, nonce: string, expiresAtMs: number, nowMs: number): boolean {
@@ -330,10 +373,13 @@ export function authorizeInteractiveTuiSettingsMutation(
   return { ok: true, proof: makeProof("interactive_tui", source) };
 }
 
-/** Authorize a settings mutation approved via the code-enforced `settings_set` local terminal prompt. */
+/**
+ * Authorize a settings mutation approved via the code-enforced `settings_set` local terminal prompt.
+ * Evaluates the raw `ctx.ui.select()` answer directly against `approveChoice`.
+ */
 export function authorizeSettingsSetToolMutation(
   ctx: unknown,
-  approval: { approved: boolean },
+  approval: { choice: string | undefined; approveChoice: string },
   source = "settings_set",
   env: NodeJS.ProcessEnv = process.env,
 ): SettingsMutationAuthResult {
@@ -357,8 +403,16 @@ export function authorizeSettingsSetToolMutation(
       error: "settings_set requires local interactive TUI approval",
     };
   }
-  if (approval?.approved !== true) {
-    log.warn("settings_auth_denied_unapproved", { channel: "settings_set_tool", source });
+  if (
+    typeof approval?.approveChoice !== "string" ||
+    approval.approveChoice.length === 0 ||
+    approval.choice !== approval.approveChoice
+  ) {
+    log.warn("settings_auth_denied_unapproved", {
+      channel: "settings_set_tool",
+      source,
+      choice: approval?.choice ?? "cancelled",
+    });
     return {
       ok: false,
       reason: "forbidden",
@@ -368,10 +422,19 @@ export function authorizeSettingsSetToolMutation(
   return { ok: true, proof: makeProof("settings_set_tool", source) };
 }
 
-/** Authorize an interactive confirmation allowlist persistence (dangerous command / outside-CWD allowlists). */
+/**
+ * Authorize an interactive confirmation allowlist persistence (dangerous command / outside-CWD allowlists).
+ * Strictly scopes the minted proof to `opts.allowedKey` (must be in `ALLOWLIST_SETTING_KEYS`),
+ * requires `opts.confirmed === true`, and fails closed in headless child sessions or non-TUI ctx.
+ */
 export function authorizeInteractiveConfirmAllowlistMutation(
   source: string,
-  opts?: { ctx?: unknown; env?: NodeJS.ProcessEnv },
+  opts: {
+    allowedKey: AllowlistSettingKey;
+    confirmed: boolean;
+    ctx?: unknown;
+    env?: NodeJS.ProcessEnv;
+  },
 ): SettingsMutationAuthResult {
   const env = opts?.env ?? process.env;
   if (isHeadlessChildSession(env)) {
@@ -382,7 +445,31 @@ export function authorizeInteractiveConfirmAllowlistMutation(
       error: "Headless subagent and supervised peer sessions cannot persist allowlist settings",
     };
   }
-  if (opts?.ctx !== undefined && (isBrowserDispatch(opts.ctx) || !hasInteractiveTui(opts.ctx, env))) {
+  if (!opts || !ALLOWLIST_SETTING_KEYS.has(opts.allowedKey)) {
+    log.warn("settings_auth_denied_invalid_allowlist_key", {
+      channel: "interactive_confirm_allowlist",
+      source,
+      allowedKey: opts?.allowedKey ?? null,
+    });
+    return {
+      ok: false,
+      reason: "forbidden",
+      error: "Allowlist authorization is restricted to allowlist setting keys",
+    };
+  }
+  if (opts.confirmed !== true) {
+    log.warn("settings_auth_denied_allowlist_unconfirmed", {
+      channel: "interactive_confirm_allowlist",
+      source,
+      allowedKey: opts.allowedKey,
+    });
+    return {
+      ok: false,
+      reason: "forbidden",
+      error: "Allowlist persistence requires explicit user confirmation",
+    };
+  }
+  if (opts.ctx !== undefined && (isBrowserDispatch(opts.ctx) || !hasInteractiveTui(opts.ctx, env))) {
     log.warn("settings_auth_denied_non_tui", { channel: "interactive_confirm_allowlist", source });
     return {
       ok: false,
@@ -390,7 +477,44 @@ export function authorizeInteractiveConfirmAllowlistMutation(
       error: "Allowlist persistence requires a local interactive TUI session",
     };
   }
-  return { ok: true, proof: makeProof("interactive_confirm_allowlist", source) };
+  return { ok: true, proof: makeProof("interactive_confirm_allowlist", source, [opts.allowedKey]) };
+}
+
+/**
+ * Authorize `pidash-server` to relay a browser UI `settings-set` command to `pi-ws-server`.
+ * Requires BOTH a validated browser same-origin `Origin` header AND a verified per-daemon
+ * `HttpOnly; SameSite=Strict` `pidash_ui_session` cookie issued on `GET /`.
+ */
+export function authorizePidashServerBrowserRelay(opts: {
+  hasValidOrigin: boolean;
+  hasValidUiSession: boolean;
+  env?: NodeJS.ProcessEnv;
+  source?: string;
+}): SettingsMutationAuthResult {
+  const env = opts.env ?? process.env;
+  const source = opts.source ?? "pidash-server-browser-ui";
+  if (isHeadlessChildSession(env)) {
+    log.warn("settings_auth_denied_headless", { channel: "pidash_browser_ui", source });
+    return {
+      ok: false,
+      reason: "forbidden",
+      error: "Headless subagent and supervised peer sessions cannot relay browser settings mutations",
+    };
+  }
+  if (!opts.hasValidOrigin || !opts.hasValidUiSession) {
+    log.warn("settings_auth_denied_pidash_browser_session", {
+      source,
+      hasValidOrigin: opts.hasValidOrigin,
+      hasValidUiSession: opts.hasValidUiSession,
+    });
+    return {
+      ok: false,
+      reason: "forbidden",
+      error:
+        "Forbidden: settings-set requires an authenticated PiDash browser UI session (reload PiDash tab if the daemon restarted)",
+    };
+  }
+  return { ok: true, proof: makeProof("pidash_browser_ui", source) };
 }
 
 /**
@@ -564,8 +688,9 @@ function candidateSettingsFileForDenial(scope: SettingsScope, cwd: string): stri
 
 /**
  * Single authorized transactional settings-mutation entrypoint for ALL runtime writers.
- * Requires a non-forgeable `SettingsMutationProof` minted by this authority module
- * and fails closed in headless subagent / supervised COMS peer sessions.
+ * Requires a non-forgeable `SettingsMutationProof` minted by this authority module,
+ * enforces any `allowedKeys` scope on the proof, and fails closed in headless subagent
+ * and supervised COMS peer sessions.
  */
 export function mutateSettingsTransaction(
   proof: SettingsMutationProof,
@@ -600,13 +725,31 @@ export function mutateSettingsTransaction(
       error: "Forbidden: headless subagent and supervised peer sessions cannot mutate settings",
     };
   }
+  if (proof.allowedKeys) {
+    const disallowed = mutations.find((m) => !proof.allowedKeys!.includes(m.key));
+    if (disallowed) {
+      log.warn("settings_mutation_rejected_key_scope", {
+        scope,
+        key: disallowed.key,
+        allowedKeys: proof.allowedKeys,
+        channel: proof.channel,
+        source: proof.source,
+      });
+      return {
+        ok: false,
+        reason: "forbidden",
+        file: candidateSettingsFileForDenial(scope, cwd),
+        error: `Forbidden: authorization proof for "${proof.source}" is not permitted to mutate "${disallowed.key}"`,
+      };
+    }
+  }
   log.debug("settings_mutation_authorized", {
     scope,
     keys: mutations.map((m) => m.key),
     channel: proof.channel,
     source: proof.source,
   });
-  return updateSettingsTransaction(cwd, scope, mutations, options);
+  return boundUpdateSettingsTransaction(cwd, scope, mutations, options);
 }
 
 /**
@@ -628,4 +771,25 @@ export function mutateSetting(
     [{ key, value, expected: options.expected }],
     { dedupeBackup: options.dedupeBackup },
   );
+}
+
+/**
+ * Authorized raw settings-file writer for low-level persistence tests only.
+ * Forbidden in runtime code by `scripts/check-architecture.mjs`.
+ */
+export function writeAuthorizedSettingsFile(
+  proof: SettingsMutationProof,
+  filePath: string,
+  data: Record<string, unknown>,
+  options: { dedupeBackup?: boolean; changedKey?: string; scope?: SettingsScope; cwd?: string; lockHeld?: boolean } = {},
+): void {
+  if (!isValidSettingsMutationProof(proof)) {
+    log.warn("settings_raw_write_rejected_invalid_proof", { filePath });
+    throw new Error("Forbidden: writeAuthorizedSettingsFile requires a verified SettingsMutationProof");
+  }
+  if (isHeadlessChildSession()) {
+    log.warn("settings_raw_write_rejected_headless_child", { filePath, channel: proof.channel });
+    throw new Error("Forbidden: headless subagent and supervised peer sessions cannot write settings");
+  }
+  boundWriteSettingsFile(filePath, data, options);
 }

@@ -244,7 +244,10 @@ export function addOutsideCwdAllowlistEntry(
     return { ok: false, error: "cannot verify project settings trust (git check failed)" };
   }
   const scope: "project" | "global" = trust === "untracked" ? "project" : "global";
-  const auth = authorizeInteractiveConfirmAllowlistMutation(`cwd-boundary:${key}`);
+  const auth = authorizeInteractiveConfirmAllowlistMutation(`cwd-boundary:${key}`, {
+    allowedKey: key,
+    confirmed: true,
+  });
   if (!auth.ok) {
     log.warn("outside_cwd_allowlist_persist_forbidden", { key, scope, error: auth.error });
     return { ok: false, error: auth.error };
@@ -800,7 +803,10 @@ export function syncExistingOutsideSymlinksToAllowlist(
     }
 
     const merged = [...currentProject, ...added];
-    const auth = authorizeInteractiveConfirmAllowlistMutation("cwd-boundary:outside_symlinks_sync");
+    const auth = authorizeInteractiveConfirmAllowlistMutation("cwd-boundary:outside_symlinks_sync", {
+      allowedKey: "outside_symlinks_cwd_allowlist",
+      confirmed: true,
+    });
     if (!auth.ok) {
       log.warn("outside_symlinks_sync_forbidden", { cwd, count: added.length, error: auth.error });
       return { added: [], total: currentProject.length, skippedReason: "forbidden" };

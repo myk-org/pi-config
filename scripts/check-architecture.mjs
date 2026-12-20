@@ -19,7 +19,11 @@
  *   5. Runtime files under `extensions/` and `scripts/` must not instantiate
  *      new WebSocket servers (`new WebSocketServer(...)` / `new <ws>.Server(...)`)
  *      outside the explicit `SINGLE_WS_HUB_ALLOWLIST`.
- *   6. Runtime files under `extensions/`, `scripts/`, and `packages/pi-sidecar/src/`
+ *   6. `extensions/coms/*` and `scripts/pidash-api*.ts` must never reference
+ *      `resolvePeerTaskStorePath`, import cross-session disk `TaskStore`
+ *      readers, or read `.pi/tasks` directly from disk — all cross-session
+ *      task queries must route through `pi-ws-server` (`task` domain).
+ *   7. Runtime files under `extensions/`, `scripts/`, and `packages/pi-sidecar/src/`
  *      must not call low-level settings persistence functions (`updateSetting`,
  *      `updateSettingsTransaction`, `writeSettingsFile`) or write directly to
  *      `pi-config-settings.json(c)` outside `SINGLE_SETTINGS_AUTHORITY_ALLOWLIST`
@@ -136,6 +140,8 @@ export const SHARED_TO_HIGHER_ALLOWLIST = new Map([
 const PIDASH_API_FILE_RE = /^scripts\/pidash-api(?:-[^/]+)?\.(?:ts|tsx|mts|cts|js|mjs|cjs)$/;
 const WS_HUB_SERVER_FILE_RE = /^scripts\/(?:pi-ws-server|ws-hub\/[^/]+)\.(?:ts|tsx|mts|cts|js|mjs|cjs)$/;
 const WS_SERVER_MEMBER_NAMES = new Set(["Server", "WebSocketServer"]);
+const PI_TASKS_PATH_RE = /\.pi[\\/]+tasks(?:$|[\\/])/;
+const COMS_ALLOWED_TASK_STORE_EXPORTS = new Set(["resolveStorePath"]);
 
 /**
  * Explicit allowlist of runtime files permitted to instantiate a WebSocket server.
@@ -169,6 +175,8 @@ const FORBIDDEN_SETTINGS_MUTATOR_NAMES = new Set([
   "updateSetting",
   "updateSettingsTransaction",
   "writeSettingsFile",
+  "bindSettingsAuthorityWriters",
+  "writeAuthorizedSettingsFile",
 ]);
 
 const FS_SETTINGS_WRITE_METHODS = new Set([
@@ -179,6 +187,22 @@ const FS_SETTINGS_WRITE_METHODS = new Set([
   "createWriteStream",
   "renameSync",
   "rename",
+  "copyFileSync",
+  "copyFile",
+  "cpSync",
+  "cp",
+  "openSync",
+  "open",
+  "truncateSync",
+  "truncate",
+  "unlinkSync",
+  "unlink",
+  "rmSync",
+  "rm",
+  "linkSync",
+  "link",
+  "symlinkSync",
+  "symlink",
 ]);
 
 const SETTINGS_FILENAME_LITERAL_RE = /(?:^|[\\/"'`\s])pi-config-settings\.jsonc?(?:$|[\\/"'`\s])/i;
@@ -558,7 +582,161 @@ function checkSingleWsHubBoundary(sf, relFile, ts, reqBindings, violations) {
   visit(sf);
 }
 
-function expressionMentionsSettingsFilename(node, ts) {
+/**
+ * Rule 6 (#1933): Forbid cross-session task disk reads (`resolvePeerTaskStorePath`,
+ * `.pi/tasks` path construction, or `pitasks/task-store` disk readers) in
+ * `extensions/coms/*` and `scripts/pidash-api*.ts`.
+ */
+function checkNoCrossSessionTaskDiskReads(sf, relFile, absRoot, fileAbs, specs, ts, violations) {
+  const isPidashApi = PIDASH_API_FILE_RE.test(relFile);
+  const isComs = relFile.startsWith("extensions/coms/");
+  if (!isPidashApi && !isComs) return;
+
+  function pushViolation(node, reason) {
+    const line = sf.getLineAndCharacterOfPosition(node.getStart(sf)).line + 1;
+    violations.push({
+      rule: "no-cross-session-task-disk-reads",
+      file: relFile,
+      line,
+      reason,
+    });
+  }
+
+  function isPathJoinOrResolveCall(callee) {
+    if (ts.isIdentifier(callee)) {
+      return callee.text === "join" || callee.text === "resolve";
+    }
+    if (ts.isPropertyAccessExpression(callee)) {
+      return callee.name.text === "join" || callee.name.text === "resolve";
+    }
+    return false;
+  }
+
+  function isTaskStoreSpecifier(cleanSpec) {
+    const targetRel = resolveRelativeTargetRel(absRoot, fileAbs, cleanSpec);
+    const targetNoExt = targetRel ? stripKnownExtension(targetRel) : "";
+    return (
+      targetNoExt === "extensions/pitasks/task-store" ||
+      /(?:^|\/)pitasks\/task-store(?:\.[a-z]+)?$/.test(cleanSpec)
+    );
+  }
+
+  // Lines already checked via static ImportDeclaration in extensions/coms/, so every other
+  // import form (dynamic `import()`, `require()`, `createRequire`, `export ... from`) is caught below.
+  const handledComsStaticImportLines = new Set();
+
+  if (isPidashApi) {
+    for (const imp of specs) {
+      if (imp.isTypeOnly) continue;
+      const cleanSpec = stripQueryAndHash(imp.specifier);
+      if (isTaskStoreSpecifier(cleanSpec)) {
+        violations.push({
+          rule: "no-cross-session-task-disk-reads",
+          file: relFile,
+          line: imp.line,
+          reason: `scripts/pidash-api* must not import "${imp.specifier}" — route /api/tasks exclusively through pi-ws-server`,
+        });
+      }
+    }
+  }
+
+  function visit(node) {
+    if (ts.isIdentifier(node) && node.text === "resolvePeerTaskStorePath") {
+      pushViolation(
+        node,
+        'Do not reference "resolvePeerTaskStorePath" — route peer task lookups exclusively through pi-ws-server',
+      );
+    }
+
+    if (isComs && ts.isImportDeclaration(node) && !node.importClause?.isTypeOnly) {
+      if (isStaticStringNode(node.moduleSpecifier, ts)) {
+        const cleanSpec = stripQueryAndHash(node.moduleSpecifier.text);
+        if (isTaskStoreSpecifier(cleanSpec)) {
+          const line = sf.getLineAndCharacterOfPosition(node.getStart(sf)).line + 1;
+          handledComsStaticImportLines.add(line);
+          const clause = node.importClause;
+          const named = clause?.namedBindings;
+          if (!clause || clause.name || !named || !ts.isNamedImports(named)) {
+            pushViolation(
+              node,
+              `extensions/coms/ must not import "${cleanSpec}" via default/namespace/side-effect import — route peer tasks exclusively through pi-ws-server`,
+            );
+          } else {
+            for (const el of named.elements) {
+              if (el.isTypeOnly) continue;
+              const importedName = el.propertyName ? el.propertyName.text : el.name.text;
+              if (!COMS_ALLOWED_TASK_STORE_EXPORTS.has(importedName)) {
+                pushViolation(
+                  el,
+                  `extensions/coms/ must not import "${importedName}" from "${cleanSpec}" — route peer tasks exclusively through pi-ws-server`,
+                );
+              }
+            }
+          }
+        }
+      }
+    }
+
+    if (
+      (ts.isStringLiteral(node) || ts.isNoSubstitutionTemplateLiteral(node)) &&
+      PI_TASKS_PATH_RE.test(node.text)
+    ) {
+      pushViolation(
+        node,
+        `Direct ".pi/tasks" disk path access ("${node.text}") is forbidden — route tasks exclusively through pi-ws-server`,
+      );
+    } else if (ts.isTemplateExpression(node)) {
+      const fullStatic = [node.head.text, ...node.templateSpans.map((s) => s.literal.text)].join("");
+      if (PI_TASKS_PATH_RE.test(fullStatic)) {
+        pushViolation(
+          node,
+          'Direct ".pi/tasks" template path access is forbidden — route tasks exclusively through pi-ws-server',
+        );
+      }
+    }
+
+    if (ts.isCallExpression(node) && isPathJoinOrResolveCall(unwrapExpression(node.expression, ts))) {
+      for (let i = 0; i + 1 < node.arguments.length; i += 1) {
+        const a = unwrapExpression(node.arguments[i], ts);
+        const b = unwrapExpression(node.arguments[i + 1], ts);
+        if (
+          isStaticStringNode(a, ts) &&
+          isStaticStringNode(b, ts) &&
+          a.text === ".pi" &&
+          b.text === "tasks"
+        ) {
+          pushViolation(
+            node,
+            'Direct path construction for ".pi/tasks" is forbidden — route tasks exclusively through pi-ws-server',
+          );
+          break;
+        }
+      }
+    }
+
+    ts.forEachChild(node, visit);
+  }
+
+  visit(sf);
+
+  if (isComs) {
+    for (const imp of specs) {
+      if (imp.isTypeOnly) continue;
+      if (handledComsStaticImportLines.has(imp.line)) continue;
+      const cleanSpec = stripQueryAndHash(imp.specifier);
+      if (isTaskStoreSpecifier(cleanSpec)) {
+        violations.push({
+          rule: "no-cross-session-task-disk-reads",
+          file: relFile,
+          line: imp.line,
+          reason: `extensions/coms/ must not dynamically load or re-export "${imp.specifier}" — route peer tasks exclusively through pi-ws-server`,
+        });
+      }
+    }
+  }
+}
+
+function expressionMentionsSettingsFilename(node, ts, pathVars) {
   let found = false;
   function scan(n) {
     if (found) return;
@@ -567,6 +745,9 @@ function expressionMentionsSettingsFilename(node, ts) {
         found = true;
         return;
       }
+    } else if (ts.isIdentifier(n) && pathVars && pathVars.has(n.text)) {
+      found = true;
+      return;
     } else if (ts.isTemplateExpression(n)) {
       if (SETTINGS_FILENAME_LITERAL_RE.test(n.head.text)) {
         found = true;
@@ -588,14 +769,26 @@ function expressionMentionsSettingsFilename(node, ts) {
   return found;
 }
 
+function isProjectSettingsModuleSpec(specifier) {
+  const clean = stripQueryAndHash(specifier);
+  return /(?:^|\/)project-settings(?:\.[cm]?[jt]sx?)?$/.test(clean);
+}
+
+function isSettingsAuthorityModuleSpec(specifier) {
+  const clean = stripQueryAndHash(specifier);
+  return /(?:^|\/)settings-authority(?:\.[cm]?[jt]sx?)?$/.test(clean);
+}
+
 /**
- * Rule 6: Enforce one unified authorized settings-mutation interface (Issue #1941).
+ * Rule 7: Enforce one unified authorized settings-mutation interface (Issue #1941).
  *
- * Forbids importing or calling low-level settings persistence helpers (`updateSetting`,
- * `updateSettingsTransaction`, `writeSettingsFile`) or performing direct filesystem writes
- * targeting `pi-config-settings.json(c)` anywhere outside the single settings authority.
+ * Forbids importing, destructuring, dynamically loading, or calling low-level settings
+ * persistence helpers (`updateSetting`, `updateSettingsTransaction`, `writeSettingsFile`,
+ * `bindSettingsAuthorityWriters`, `writeAuthorizedSettingsFile`) or performing direct or
+ * computed-path filesystem mutations targeting `pi-config-settings.json(c)` anywhere
+ * outside the single settings authority.
  */
-function checkSingleSettingsAuthorityBoundary(sf, relFile, ts, violations) {
+function checkSingleSettingsAuthorityBoundary(sf, relFile, ts, reqBindings, violations) {
   if (relFile === "extensions/orchestrator/project-settings.ts") return;
 
   const isAuthorityModule = relFile === "extensions/orchestrator/settings-authority.ts";
@@ -604,24 +797,73 @@ function checkSingleSettingsAuthorityBoundary(sf, relFile, ts, violations) {
     : FORBIDDEN_SETTINGS_MUTATOR_NAMES;
 
   const forbiddenLocalAliases = new Map();
+  const forbiddenFsWriteAliases = new Map();
   const projectSettingsNamespaces = new Set();
+  const settingsPathVars = new Set();
 
-  function collectAliases(node) {
+  function addMap(map, key, val) {
+    if (map.has(key)) return false;
+    map.set(key, val);
+    return true;
+  }
+
+  function addSet(set, val) {
+    if (set.has(val)) return false;
+    set.add(val);
+    return true;
+  }
+
+  function unwrapAwait(expr) {
+    let cur = unwrapExpression(expr, ts);
+    while (ts.isAwaitExpression(cur)) {
+      cur = unwrapExpression(cur.expression, ts);
+    }
+    return cur;
+  }
+
+  function isSettingsModuleLoadCall(expr) {
+    const cur = unwrapAwait(expr);
+    if (!ts.isCallExpression(cur) || cur.arguments.length < 1) return false;
+    const firstArg = unwrapExpression(cur.arguments[0], ts);
+    if (!isStaticStringNode(firstArg, ts)) return false;
+    const spec = firstArg.text;
+    if (!isProjectSettingsModuleSpec(spec) && !isSettingsAuthorityModuleSpec(spec)) return false;
+    if (cur.expression.kind === ts.SyntaxKind.ImportKeyword) return true;
+    const callee = unwrapExpression(cur.expression, ts);
+    if (ts.isIdentifier(callee) && reqBindings.requireNames.has(callee.text)) return true;
+    return false;
+  }
+
+  function isSettingsNamespaceExpr(expr) {
+    const cur = unwrapAwait(expr);
+    if (isSettingsModuleLoadCall(cur)) return true;
+    return ts.isIdentifier(cur) && projectSettingsNamespaces.has(cur.text);
+  }
+
+  // First pass: check static imports & re-exports directly and seed namespace/alias maps.
+  function scanStaticImports(node) {
     if (ts.isImportDeclaration(node) && !node.importClause?.isTypeOnly) {
       const specText = isStaticStringNode(node.moduleSpecifier, ts) ? node.moduleSpecifier.text : "";
-      const isProjectSettingsImport = /(?:^|\/)project-settings(?:\.[cm]?[jt]sx?)?$/.test(
-        stripQueryAndHash(specText),
-      );
+      const isSettingsMod =
+        isProjectSettingsModuleSpec(specText) || isSettingsAuthorityModuleSpec(specText);
+      const isFsMod =
+        specText === "fs" ||
+        specText === "node:fs" ||
+        specText === "fs/promises" ||
+        specText === "node:fs/promises";
       const bindings = node.importClause?.namedBindings;
-      if (bindings && ts.isNamespaceImport(bindings) && isProjectSettingsImport) {
+      if (bindings && ts.isNamespaceImport(bindings) && isSettingsMod) {
         projectSettingsNamespaces.add(bindings.name.text);
       } else if (bindings && ts.isNamedImports(bindings)) {
         for (const el of bindings.elements) {
           if (el.isTypeOnly) continue;
           const imported = el.propertyName ? el.propertyName.text : el.name.text;
+          if (isFsMod && FS_SETTINGS_WRITE_METHODS.has(imported)) {
+            forbiddenFsWriteAliases.set(el.name.text, imported);
+          }
           if (forbiddenNames.has(imported)) {
             forbiddenLocalAliases.set(el.name.text, imported);
-            if (isProjectSettingsImport) {
+            if (isSettingsMod) {
               const line = sf.getLineAndCharacterOfPosition(el.getStart(sf)).line + 1;
               violations.push({
                 rule: "single-settings-authority",
@@ -633,24 +875,135 @@ function checkSingleSettingsAuthorityBoundary(sf, relFile, ts, violations) {
           }
         }
       }
-    } else if (ts.isVariableDeclaration(node) && node.initializer) {
-      const init = unwrapExpression(node.initializer, ts);
-      if (ts.isIdentifier(node.name)) {
-        if (ts.isIdentifier(init) && (forbiddenNames.has(init.text) || forbiddenLocalAliases.has(init.text))) {
-          forbiddenLocalAliases.set(node.name.text, forbiddenLocalAliases.get(init.text) ?? init.text);
-        } else if (
-          ts.isPropertyAccessExpression(init) &&
-          ts.isIdentifier(init.expression) &&
-          projectSettingsNamespaces.has(init.expression.text) &&
-          forbiddenNames.has(init.name.text)
-        ) {
-          forbiddenLocalAliases.set(node.name.text, init.name.text);
+    } else if (
+      ts.isExportDeclaration(node) &&
+      !node.isTypeOnly &&
+      node.moduleSpecifier &&
+      isStaticStringNode(node.moduleSpecifier, ts) &&
+      (isProjectSettingsModuleSpec(node.moduleSpecifier.text) ||
+        isSettingsAuthorityModuleSpec(node.moduleSpecifier.text)) &&
+      node.exportClause &&
+      ts.isNamedExports(node.exportClause)
+    ) {
+      const specText = node.moduleSpecifier.text;
+      for (const el of node.exportClause.elements) {
+        if (el.isTypeOnly) continue;
+        const exported = el.propertyName ? el.propertyName.text : el.name.text;
+        if (forbiddenNames.has(exported)) {
+          const line = sf.getLineAndCharacterOfPosition(el.getStart(sf)).line + 1;
+          violations.push({
+            rule: "single-settings-authority",
+            file: relFile,
+            line,
+            reason: `Do not re-export low-level settings mutator "${exported}" from "${specText}"; route all settings writes through extensions/orchestrator/settings-authority.ts.`,
+          });
         }
       }
+    } else if (
+      ts.isImportEqualsDeclaration(node) &&
+      !node.isTypeOnly &&
+      ts.isExternalModuleReference(node.moduleReference) &&
+      node.moduleReference.expression &&
+      isStaticStringNode(node.moduleReference.expression, ts) &&
+      (isProjectSettingsModuleSpec(node.moduleReference.expression.text) ||
+        isSettingsAuthorityModuleSpec(node.moduleReference.expression.text))
+    ) {
+      projectSettingsNamespaces.add(node.name.text);
     }
-    ts.forEachChild(node, collectAliases);
+    ts.forEachChild(node, scanStaticImports);
   }
-  collectAliases(sf);
+  scanStaticImports(sf);
+
+  // Fixed-point pass: track dynamic import/require namespaces, destructured aliases,
+  // reassignments, fs write aliases, and computed settings-path variables.
+  let changed = true;
+  while (changed) {
+    changed = false;
+    function propagate(node) {
+      if (ts.isVariableDeclaration(node) && node.initializer) {
+        const init = unwrapAwait(node.initializer);
+        if (ts.isIdentifier(node.name)) {
+          if (isSettingsNamespaceExpr(init)) {
+            if (addSet(projectSettingsNamespaces, node.name.text)) changed = true;
+          } else if (
+            ts.isIdentifier(init) &&
+            (forbiddenNames.has(init.text) || forbiddenLocalAliases.has(init.text))
+          ) {
+            if (addMap(forbiddenLocalAliases, node.name.text, forbiddenLocalAliases.get(init.text) ?? init.text)) {
+              changed = true;
+            }
+          } else if (
+            ts.isIdentifier(init) &&
+            (FS_SETTINGS_WRITE_METHODS.has(init.text) || forbiddenFsWriteAliases.has(init.text))
+          ) {
+            if (addMap(forbiddenFsWriteAliases, node.name.text, forbiddenFsWriteAliases.get(init.text) ?? init.text)) {
+              changed = true;
+            }
+          } else if (
+            ts.isPropertyAccessExpression(init) &&
+            isSettingsNamespaceExpr(init.expression) &&
+            forbiddenNames.has(init.name.text)
+          ) {
+            if (addMap(forbiddenLocalAliases, node.name.text, init.name.text)) changed = true;
+          } else if (
+            ts.isPropertyAccessExpression(init) &&
+            FS_SETTINGS_WRITE_METHODS.has(init.name.text)
+          ) {
+            if (addMap(forbiddenFsWriteAliases, node.name.text, init.name.text)) changed = true;
+          }
+          if (expressionMentionsSettingsFilename(node.initializer, ts, settingsPathVars)) {
+            if (addSet(settingsPathVars, node.name.text)) changed = true;
+          }
+        } else if (ts.isObjectBindingPattern(node.name)) {
+          const fromSettingsNs = isSettingsNamespaceExpr(init);
+          for (const el of node.name.elements) {
+            if (!ts.isIdentifier(el.name)) continue;
+            const prop = el.propertyName
+              ? ts.isIdentifier(el.propertyName) || isStaticStringNode(el.propertyName, ts)
+                ? el.propertyName.text
+                : null
+              : el.name.text;
+            if (!prop) continue;
+            if (fromSettingsNs && forbiddenNames.has(prop)) {
+              if (addMap(forbiddenLocalAliases, el.name.text, prop)) changed = true;
+            } else if (FS_SETTINGS_WRITE_METHODS.has(prop)) {
+              if (addMap(forbiddenFsWriteAliases, el.name.text, prop)) changed = true;
+            }
+          }
+        }
+      } else if (
+        ts.isBinaryExpression(node) &&
+        node.operatorToken.kind === ts.SyntaxKind.EqualsToken &&
+        ts.isIdentifier(node.left)
+      ) {
+        const rhs = unwrapAwait(node.right);
+        if (isSettingsNamespaceExpr(rhs)) {
+          if (addSet(projectSettingsNamespaces, node.left.text)) changed = true;
+        } else if (
+          ts.isIdentifier(rhs) &&
+          (forbiddenNames.has(rhs.text) || forbiddenLocalAliases.has(rhs.text))
+        ) {
+          if (addMap(forbiddenLocalAliases, node.left.text, forbiddenLocalAliases.get(rhs.text) ?? rhs.text)) {
+            changed = true;
+          }
+        } else if (
+          ts.isPropertyAccessExpression(rhs) &&
+          isSettingsNamespaceExpr(rhs.expression) &&
+          forbiddenNames.has(rhs.name.text)
+        ) {
+          if (addMap(forbiddenLocalAliases, node.left.text, rhs.name.text)) changed = true;
+        }
+        if (expressionMentionsSettingsFilename(node.right, ts, settingsPathVars)) {
+          if (addSet(settingsPathVars, node.left.text)) changed = true;
+        }
+      }
+      ts.forEachChild(node, propagate);
+    }
+    propagate(sf);
+  }
+
+  // Exempt Podman container build/mount staging descriptors (they never write host settings files).
+  const isPodmanStageDescriptorFile = relFile === "scripts/podman-peer-image.mjs";
 
   function visit(node) {
     if (ts.isCallExpression(node)) {
@@ -659,6 +1012,9 @@ function checkSingleSettingsAuthorityBoundary(sf, relFile, ts, violations) {
         const directForbidden = forbiddenNames.has(callee.text)
           ? callee.text
           : forbiddenLocalAliases.get(callee.text);
+        const fsMethod = FS_SETTINGS_WRITE_METHODS.has(callee.text)
+          ? callee.text
+          : forbiddenFsWriteAliases.get(callee.text);
         if (directForbidden) {
           const line = sf.getLineAndCharacterOfPosition(node.getStart(sf)).line + 1;
           violations.push({
@@ -668,15 +1024,16 @@ function checkSingleSettingsAuthorityBoundary(sf, relFile, ts, violations) {
             reason: `Do not call "${directForbidden}()" directly outside extensions/orchestrator/settings-authority.ts; use mutateSetting() / mutateSettingsTransaction() with a verified SettingsMutationProof.`,
           });
         } else if (
-          FS_SETTINGS_WRITE_METHODS.has(callee.text) &&
-          node.arguments.some((arg) => expressionMentionsSettingsFilename(arg, ts))
+          fsMethod &&
+          !isPodmanStageDescriptorFile &&
+          node.arguments.some((arg) => expressionMentionsSettingsFilename(arg, ts, settingsPathVars))
         ) {
           const line = sf.getLineAndCharacterOfPosition(node.getStart(sf)).line + 1;
           violations.push({
             rule: "single-settings-authority",
             file: relFile,
             line,
-            reason: `Do not write pi-config-settings.json(c) directly via ${callee.text}(); route all settings mutations through extensions/orchestrator/settings-authority.ts.`,
+            reason: `Do not write pi-config-settings.json(c) directly via ${fsMethod}(); route all settings mutations through extensions/orchestrator/settings-authority.ts.`,
           });
         }
       } else if (ts.isPropertyAccessExpression(callee)) {
@@ -684,10 +1041,10 @@ function checkSingleSettingsAuthorityBoundary(sf, relFile, ts, violations) {
         const recv = unwrapExpression(callee.expression, ts);
         if (
           forbiddenNames.has(memberName) &&
-          (memberName === "updateSetting" ||
-            memberName === "updateSettingsTransaction" ||
-            memberName === "writeSettingsFile") &&
-          (!ts.isIdentifier(recv) || projectSettingsNamespaces.has(recv.text) || memberName === "updateSetting")
+          (isSettingsNamespaceExpr(recv) ||
+            memberName === "updateSetting" ||
+            memberName === "bindSettingsAuthorityWriters" ||
+            memberName === "writeAuthorizedSettingsFile")
         ) {
           const line = sf.getLineAndCharacterOfPosition(node.getStart(sf)).line + 1;
           violations.push({
@@ -698,7 +1055,8 @@ function checkSingleSettingsAuthorityBoundary(sf, relFile, ts, violations) {
           });
         } else if (
           FS_SETTINGS_WRITE_METHODS.has(memberName) &&
-          node.arguments.some((arg) => expressionMentionsSettingsFilename(arg, ts))
+          !isPodmanStageDescriptorFile &&
+          node.arguments.some((arg) => expressionMentionsSettingsFilename(arg, ts, settingsPathVars))
         ) {
           const line = sf.getLineAndCharacterOfPosition(node.getStart(sf)).line + 1;
           violations.push({
@@ -826,8 +1184,13 @@ export function checkArchitecture(rootDir) {
       checkSingleWsHubBoundary(sf, relFile, ts, reqBindings, violations);
     }
 
-    // Rule 6: Single authorized settings-mutation interface for all runtime files.
-    checkSingleSettingsAuthorityBoundary(sf, relFile, ts, violations);
+    // Rule 6: No cross-session task disk reads in extensions/coms/* or scripts/pidash-api*.ts (#1933).
+    if (relFile.startsWith("extensions/coms/") || PIDASH_API_FILE_RE.test(relFile)) {
+      checkNoCrossSessionTaskDiskReads(sf, relFile, absRoot, fileAbs, specs, ts, violations);
+    }
+
+    // Rule 7: Single authorized settings-mutation interface for all runtime files (#1941).
+    checkSingleSettingsAuthorityBoundary(sf, relFile, ts, reqBindings, violations);
 
     // Rule 1 entry collection: scripts/pidash-api.ts and scripts/pidash-api-*.ts
     if (PIDASH_API_FILE_RE.test(relFile)) {

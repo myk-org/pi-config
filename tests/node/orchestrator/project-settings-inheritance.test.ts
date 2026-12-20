@@ -31,11 +31,13 @@ import {
   setRepoRootResolverForTests,
   setSettingsLogger,
   tryResolveMainCheckoutRoot,
-  updateSettingsTransaction,
   validateProjectSettingsWriteTarget,
-  writeSettingsFile,
 } from "../../../extensions/orchestrator/project-settings.js";
-import { testMutateSetting as updateSetting } from "../helpers/settings-auth.js";
+import {
+  testMutateSetting as updateSetting,
+  testMutateSettingsTransaction as updateSettingsTransaction,
+  testWriteSettingsFile as writeSettingsFile,
+} from "../helpers/settings-auth.js";
 import { buildSettingBreakdown } from "../../../extensions/orchestrator/settings-tui-helpers.js";
 import { runProjectTmpSweep } from "../../../extensions/orchestrator/tmp-cleanup.js";
 import { loadToolPermissionLayers } from "../../../extensions/orchestrator/tool-permissions.js";

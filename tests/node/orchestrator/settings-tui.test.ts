@@ -36,12 +36,14 @@ import {
   detectSource,
   loadSettingsSourceSnapshot,
   readSettingsFile,
-  writeSettingsFile,
   beginSettingsEditSession,
   endSettingsEditSession,
   getFilePathForScope,
 } from "../../../extensions/orchestrator/project-settings.js";
-import { testMutateSetting as updateSetting, testTuiSettingsProof } from "../helpers/settings-auth.js";
+import {
+  testMutateSetting as updateSetting,
+  testWriteSettingsFile as writeSettingsFile,
+} from "../helpers/settings-auth.js";
 import { makeTempDir } from "../helpers/temp-dirs.js";
 import { isolatedGitEnv, withIsolatedComsEnv } from "../helpers/isolated-env.js";
 import { clearTrackedSettingsCache } from "../../../extensions/orchestrator/bash-policy.js";

@@ -42,7 +42,7 @@ import {
   setGlobalSettingsPath,
 } from "../../../extensions/orchestrator/project-settings.ts";
 import { mintSettingsRpcAuth } from "../../../extensions/orchestrator/settings-authority.ts";
-import { testMutateSetting as updateSetting } from "../helpers/settings-auth.js";
+import { testMutateSetting as updateSetting, testPidashBrowserProof } from "../helpers/settings-auth.js";
 import { createDaemonClient, spawnDaemon } from "../../../extensions/shared/daemon-manager.ts";
 import { createLogger } from "../../../extensions/shared/logger.ts";
 import { createWsHubClient, type WsHubClient } from "../../../extensions/shared/ws-hub-client.ts";
@@ -791,7 +791,7 @@ describe("remote-machines security & lifecycle regressions (#1895)", () => {
         method: "rotate_token",
         params: {
           alias: "gpu-box",
-          _settingsAuth: mintSettingsRpcAuth({ channel: "pidash_browser_ui", action: "machines.rotate_token" }),
+          _settingsAuth: mintSettingsRpcAuth(testPidashBrowserProof(), { action: "machines.rotate_token" }),
         },
       },
     );
@@ -820,7 +820,7 @@ describe("remote-machines security & lifecycle regressions (#1895)", () => {
         params: {
           alias: "gpu-box",
           enabled: false,
-          _settingsAuth: mintSettingsRpcAuth({ channel: "pidash_browser_ui", action: "machines.set_enabled" }),
+          _settingsAuth: mintSettingsRpcAuth(testPidashBrowserProof(), { action: "machines.set_enabled" }),
         },
       },
     );
@@ -1654,7 +1654,7 @@ describe("per-machine provisioning, auth revocation, remote-hub guard, and remot
         host: "10.0.0.42",
         user: "worker",
         backend: "podman",
-        _settingsAuth: mintSettingsRpcAuth({ channel: "pidash_browser_ui", action: "machines.add" }),
+        _settingsAuth: mintSettingsRpcAuth(testPidashBrowserProof(), { action: "machines.add" }),
       },
     });
 
@@ -1695,7 +1695,7 @@ describe("per-machine provisioning, auth revocation, remote-hub guard, and remot
       method: "machines.rotate_token",
       params: {
         alias: "gpu-rot",
-        _settingsAuth: mintSettingsRpcAuth({ channel: "pidash_browser_ui", action: "machines.rotate_token" }),
+        _settingsAuth: mintSettingsRpcAuth(testPidashBrowserProof(), { action: "machines.rotate_token" }),
       },
     });
 
@@ -1737,7 +1737,7 @@ describe("per-machine provisioning, auth revocation, remote-hub guard, and remot
       method: "machines.sync",
       params: {
         alias: "gpu-sync",
-        _settingsAuth: mintSettingsRpcAuth({ channel: "pidash_browser_ui", action: "machines.sync" }),
+        _settingsAuth: mintSettingsRpcAuth(testPidashBrowserProof(), { action: "machines.sync" }),
       },
     });
     assert.equal(failRes.ok, false);
@@ -1751,7 +1751,7 @@ describe("per-machine provisioning, auth revocation, remote-hub guard, and remot
       method: "machines.sync",
       params: {
         alias: "gpu-sync",
-        _settingsAuth: mintSettingsRpcAuth({ channel: "pidash_browser_ui", action: "machines.sync" }),
+        _settingsAuth: mintSettingsRpcAuth(testPidashBrowserProof(), { action: "machines.sync" }),
       },
     });
     assert.equal(okRes.ok, true);
