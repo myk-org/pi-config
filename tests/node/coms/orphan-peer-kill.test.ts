@@ -1,6 +1,6 @@
 /**
- * Unit tests for disconnected/orphaned peer discovery, cleanup, and token revocation in
- * `coms_peer_kill` (#1921).
+ * Single-behavior unit tests for disconnected/orphaned peer discovery, kill planning,
+ * COMS-root isolation, and bearer token revocation in `coms_peer_kill` (#1921).
  *
  * Uses isolated temp directories, injected OS/Podman scanners, and an isolated in-process
  * `pi-ws-server` — never touches real `~/.pi/`, host processes, or real Podman containers.
@@ -14,7 +14,10 @@ import { afterEach, describe, it } from "node:test";
 
 import { parseSupervisorCommandArgs, planPeerKills } from "../../../extensions/coms/coms-peers.ts";
 import {
+  discoverOrphanPeers,
+  executePeerKillEntry,
   registerComs,
+  revokePeerWsTokens,
   scanLiveSupervisorProcesses,
   scanRunningPeerContainers,
   type RegisteredComs,
@@ -115,9 +118,9 @@ function createFakePi() {
 }
 
 describe("orphan peer discovery and coms_peer_kill cleanup (#1921)", () => {
-  it("parses supervisor argv into name, project, and deterministic Podman container name", () => {
-    const podman = parseSupervisorCommandArgs([
-      "node",
+  it("parses Podman supervisor argv into deterministic container name", () => {
+    const parsed = parseSupervisorCommandArgs([
+      "/usr/bin/node",
       "/opt/pi-config/scripts/coms-peer-supervisor.mjs",
       "ws-1",
       "--project",
@@ -127,21 +130,23 @@ describe("orphan peer discovery and coms_peer_kill cleanup (#1921)", () => {
       "--sandbox",
       "podman",
     ]);
-    assert.deepEqual(podman, {
+    assert.deepEqual(parsed, {
       name: "ws-1",
       project: "my-proj",
       sandbox: "podman",
       container: buildPeerContainerName("my-proj", "ws-1"),
     });
+  });
 
-    const native = parseSupervisorCommandArgs([
+  it("parses native supervisor argv without container name", () => {
+    const parsed = parseSupervisorCommandArgs([
       "node",
       "/opt/pi-config/scripts/coms-peer-supervisor.mjs",
       "worker",
       "--project",
       "my-proj",
     ]);
-    assert.deepEqual(native, {
+    assert.deepEqual(parsed, {
       name: "worker",
       project: "my-proj",
       sandbox: "off",
@@ -149,11 +154,29 @@ describe("orphan peer discovery and coms_peer_kill cleanup (#1921)", () => {
     });
   });
 
-  it("plans kills for disconnected orphan supervisors and headless containers with scope and ambiguity guards", () => {
+  it("rejects lookalike non-node or inline-eval command lines referencing coms-peer-supervisor.mjs", () => {
+    assert.equal(
+      parseSupervisorCommandArgs(["grep", "coms-peer-supervisor.mjs", "ws-1", "--project", "p1"]),
+      null,
+    );
+    assert.equal(
+      parseSupervisorCommandArgs(["vim", "/opt/scripts/coms-peer-supervisor.mjs", "ws-1"]),
+      null,
+    );
+    assert.equal(
+      parseSupervisorCommandArgs(["node", "-e", "console.log('coms-peer-supervisor.mjs')", "ws-1"]),
+      null,
+    );
+    assert.equal(
+      parseSupervisorCommandArgs(["node", "other-script.mjs", "/opt/scripts/coms-peer-supervisor.mjs", "ws-1"]),
+      null,
+    );
+  });
+
+  it("plans kill for a name-scoped disconnected orphan supervisor", () => {
     const orphanContainer = buildPeerContainerName("p1", "ws-1");
     const otherContainer = buildPeerContainerName("p2", "ws-1");
-
-    const byName = planPeerKills({
+    const plan = planPeerKills({
       rows: [],
       supervisedKeys: new Set(),
       records: [],
@@ -164,72 +187,135 @@ describe("orphan peer discovery and coms_peer_kill cleanup (#1921)", () => {
         { name: "ws-1", project: "p2", supervisorPid: null, container: otherContainer },
       ],
     });
-    assert.deepEqual(byName, [
+    assert.deepEqual(plan, [
       { name: "ws-1", project: "p1", signalPid: 4242, container: orphanContainer, reason: "supervisor" },
     ]);
+  });
 
-    const ambiguous = planPeerKills({
+  it("refuses ambiguous orphan peer name spanning multiple projects", () => {
+    const p1Ctr = buildPeerContainerName("p1", "ws-1");
+    const p2Ctr = buildPeerContainerName("p2", "ws-1");
+    const plan = planPeerKills({
       rows: [],
       supervisedKeys: new Set(),
       records: [],
       request: { name: "ws-1" },
       isAlive: () => false,
       orphans: [
-        { name: "ws-1", project: "p1", supervisorPid: 4242, container: orphanContainer },
-        { name: "ws-1", project: "p2", supervisorPid: null, container: otherContainer },
+        { name: "ws-1", project: "p1", supervisorPid: 4242, container: p1Ctr },
+        { name: "ws-1", project: "p2", supervisorPid: null, container: p2Ctr },
       ],
     });
     assert.deepEqual(
-      ambiguous.map((e) => [e.project, e.reason]).sort(),
+      plan.map((e) => [e.project, e.reason]).sort(),
       [
         ["p1", "ambiguous"],
         ["p2", "ambiguous"],
       ],
     );
+  });
 
-    const headlessContainer = planPeerKills({
+  it("plans kill for a project-scoped headless container", () => {
+    const validCtr = buildPeerContainerName("p2", "ws-1");
+    const plan = planPeerKills({
       rows: [],
       supervisedKeys: new Set(),
       records: [],
       request: { all: true, project: "p2" },
       isAlive: () => false,
-      orphans: [
-        { name: "ws-1", project: "p2", supervisorPid: null, container: otherContainer },
-        { name: "tampered", project: "p2", supervisorPid: null, container: "pi-peer-p2-tampered-00000000" },
-      ],
+      orphans: [{ name: "ws-1", project: "p2", supervisorPid: null, container: validCtr }],
     });
-    assert.deepEqual(headlessContainer, [
-      { name: "ws-1", project: "p2", signalPid: null, container: otherContainer, reason: "peer" },
+    assert.deepEqual(plan, [
+      { name: "ws-1", project: "p2", signalPid: null, container: validCtr, reason: "peer" },
     ]);
   });
 
-  it("scans /proc supervisors and verifies unrecorded Podman containers against deterministic hashes", () => {
-    const validCtr = buildPeerContainerName("proj-a", "orphan-a");
-    const supervisors = scanLiveSupervisorProcesses({
-      platform: "linux",
-      selfPid: 100,
-      readProcDir: () => ["100", "200", "300", "self"],
-      readProcCmdline: (pid) => {
-        if (pid === 200) {
-          return ["node", "/opt/scripts/coms-peer-supervisor.mjs", "orphan-a", "--project", "proj-a", "--sandbox", "podman"].join("\0");
-        }
-        return ["node", "/usr/bin/other-app"].join("\0");
-      },
+  it("ignores unverified container hashes in orphan kill plan", () => {
+    const plan = planPeerKills({
+      rows: [],
+      supervisedKeys: new Set(),
+      records: [],
+      request: { all: true, project: "p2" },
+      isAlive: () => false,
+      orphans: [{ name: "tampered", project: "p2", supervisorPid: null, container: "pi-peer-p2-tampered-00000000" }],
     });
+    assert.deepEqual(plan, []);
+  });
+
+  it("refuses signalling a native supervisor entry when PID fails supervisor identity verification", () => {
+    const signalled: Array<[number, string]> = [];
+    const ok = executePeerKillEntry(
+      { name: "native-peer", project: "p1", signalPid: 9999, reason: "supervisor" },
+      {
+        killPid: (pid, sig) => signalled.push([pid, sig]),
+        isSupervisorProcess: () => false,
+      },
+    );
+    assert.equal(ok, false);
+    assert.deepEqual(signalled, []);
+  });
+
+  it("scans Linux /proc supervisors strictly scoped to the requested comsDir", async () => {
+    const validCtr = buildPeerContainerName("proj-a", "orphan-a");
+    const supervisors = await scanLiveSupervisorProcesses(
+      { comsDir: "/tmp/coms-root-a", defaultComsDir: "/home/user/.pi/coms" },
+      {
+        platform: "linux",
+        selfPid: 100,
+        readProcDir: () => ["100", "200", "201", "300", "self"],
+        readProcCmdline: (pid) => {
+          if (pid === 200) {
+            return ["node", "/opt/scripts/coms-peer-supervisor.mjs", "orphan-a", "--project", "proj-a", "--sandbox", "podman"].join("\0");
+          }
+          if (pid === 201) {
+            return ["node", "/opt/scripts/coms-peer-supervisor.mjs", "orphan-b", "--project", "proj-a", "--sandbox", "podman"].join("\0");
+          }
+          return ["grep", "coms-peer-supervisor.mjs", "orphan-c"].join("\0");
+        },
+        readProcEnviron: (pid) => {
+          if (pid === 200) return ["PATH=/usr/bin", "PI_COMS_DIR=/tmp/coms-root-a"].join("\0");
+          return ["PATH=/usr/bin", "PI_COMS_DIR=/tmp/coms-root-b"].join("\0");
+        },
+      },
+    );
     assert.deepEqual(supervisors, [
       { name: "orphan-a", project: "proj-a", supervisorPid: 200, container: validCtr },
     ]);
+  });
 
-    const containers = scanRunningPeerContainers(
-      { knownPeers: [] },
+  it("verifies non-Linux supervisors against active supervision records without whitespace flag splitting", async () => {
+    const ctr = buildPeerContainerName("my project", "ws-1");
+    const supervisors = await scanLiveSupervisorProcesses(
       {
-        listContainers: () => [validCtr, "pi-peer-proj-a-forged-deadbeef", "postgres"],
+        comsDir: "/tmp/coms-mac",
+        records: [
+          { cname: "ws-1", project: "my project", pid: 400, container: ctr },
+          { cname: "retired", project: "my project", pid: 401, exitedAt: "2026-12-20T00:00:00.000Z" },
+        ],
+      },
+      {
+        platform: "darwin",
+        selfPid: 100,
+        runPsForPids: (pids) => {
+          assert.deepEqual(pids, [400]);
+          return "400 /usr/local/bin/node /Users/dev/My Dir/scripts/coms-peer-supervisor.mjs ws-1 --project my project --purpose fix spaces\n";
+        },
+      },
+    );
+    assert.deepEqual(supervisors, [
+      { name: "ws-1", project: "my project", supervisorPid: 400, container: ctr },
+    ]);
+  });
+
+  it("discovers running Podman containers matching the requested comsDir", async () => {
+    const validCtr = buildPeerContainerName("proj-a", "orphan-a");
+    const containers = await scanRunningPeerContainers(
+      { comsDir: "/tmp/coms-root-a" },
+      {
+        listContainers: () => [validCtr, "postgres"],
         inspectContainers: (names) => {
-          assert.deepEqual(names, [validCtr, "pi-peer-proj-a-forged-deadbeef"]);
-          return [
-            { container: validCtr, name: "orphan-a", project: "proj-a" },
-            { container: "pi-peer-proj-a-forged-deadbeef", name: "forged", project: "proj-a" },
-          ];
+          assert.deepEqual(names, [validCtr]);
+          return [{ container: validCtr, name: "orphan-a", project: "proj-a", comsDir: "/tmp/coms-root-a" }];
         },
       },
     );
@@ -238,10 +324,122 @@ describe("orphan peer discovery and coms_peer_kill cleanup (#1921)", () => {
     ]);
   });
 
-  it("coms_peer_kill stops an orphaned Podman container absent from pi-ws-server and revokes its persisted token", async () => {
+  it("excludes running Podman containers with mismatched hash or foreign comsDir", async () => {
+    const otherRootCtr = buildPeerContainerName("proj-a", "other-root");
+    const containers = await scanRunningPeerContainers(
+      { comsDir: "/tmp/coms-root-a" },
+      {
+        listContainers: () => [otherRootCtr, "pi-peer-proj-a-forged-deadbeef"],
+        inspectContainers: () => [
+          { container: otherRootCtr, name: "other-root", project: "proj-a", comsDir: "/tmp/coms-root-b" },
+          { container: "pi-peer-proj-a-forged-deadbeef", name: "forged", project: "proj-a", comsDir: "/tmp/coms-root-a" },
+        ],
+      },
+    );
+    assert.deepEqual(containers, []);
+  });
+
+  it("deduplicates matching supervisor with running container into one orphan entry", async () => {
+    const ctrShared = buildPeerContainerName("proj-a", "shared");
+    const ctrOnly = buildPeerContainerName("proj-a", "headless");
+    const merged = await discoverOrphanPeers(
+      { records: [], comsDir: "/tmp/coms-merge" },
+      {
+        scanSupervisors: async () => [
+          { name: "shared", project: "proj-a", supervisorPid: 700, container: null },
+        ],
+        containerDeps: {
+          listContainers: () => [ctrShared, ctrOnly],
+          inspectContainers: () => [
+            { container: ctrShared, name: "shared", project: "proj-a", comsDir: "/tmp/coms-merge" },
+            { container: ctrOnly, name: "headless", project: "proj-a", comsDir: "/tmp/coms-merge" },
+          ],
+        },
+      },
+    );
+    assert.deepEqual(merged, [
+      { name: "shared", project: "proj-a", supervisorPid: 700, container: ctrShared },
+      { name: "headless", project: "proj-a", supervisorPid: null, container: ctrOnly },
+    ]);
+  });
+
+  it("revokes killed peer tokens over loopback when wsHubUrl uses a non-loopback host", async () => {
+    const tmp = makeTempDir("coms-revoke-remote-url-");
+    cleanupFns.push(() => fs.rmSync(tmp, { recursive: true, force: true }));
+    const tokenStorePath = path.join(tmp, "pi-ws-tokens.json");
+
+    const server: PiWsServerHandle = await startPiWsServer({
+      port: 0,
+      bind: "0.0.0.0",
+      lockfilePath: null,
+      tokenStorePath,
+      comsQueuePath: null,
+    });
+    cleanupFns.push(() => server.stop());
+
+    const ctr = buildPeerContainerName("demo-proj", "lan-peer");
+    const minted = await httpJson(server.port, "POST", "/api/tokens", {
+      body: { role: "peer", label: "podman:lan-peer@demo-proj", machine: ctr },
+    });
+    assert.equal(minted.status, 201);
+
+    const revokedCount = await revokePeerWsTokens(
+      [{ name: "lan-peer", project: "demo-proj", container: ctr }],
+      { wsHubUrl: `ws://0.0.0.0:${server.port}/ws/peer` },
+    );
+    assert.equal(revokedCount, 1);
+    assert.deepEqual(JSON.parse(fs.readFileSync(tokenStorePath, "utf8")).tokens, []);
+  });
+
+  it("coms_peer_kill stops an orphaned Podman container absent from pi-ws-server", async () => {
     clearEnv("PI_COMS_SUPERVISED_PEER");
     clearEnv("PI_SUBAGENT_CHILD");
-    const tmp = makeTempDir("coms-orphan-kill-");
+    const tmp = makeTempDir("coms-orphan-stop-");
+    cleanupFns.push(() => fs.rmSync(tmp, { recursive: true, force: true }));
+    const comsDir = path.join(tmp, "coms");
+    cleanupFns.push(withIsolatedComsEnv(comsDir));
+
+    const server: PiWsServerHandle = await startPiWsServer({
+      port: 0,
+      bind: "127.0.0.1",
+      lockfilePath: null,
+      tokenStorePath: null,
+      comsQueuePath: null,
+    });
+    cleanupFns.push(() => server.stop());
+
+    const orphanContainer = buildPeerContainerName("demo-proj", "ws-orphan");
+    const removedContainers: string[] = [];
+    const signalledPids: Array<[number, string]> = [];
+    const { pi, tools } = createFakePi();
+    const reg: RegisteredComs = registerComs(pi, {
+      comsDir,
+      registerSignalHandlers: false,
+      wsHubUrl: `ws://127.0.0.1:${server.port}/ws/peer`,
+      discoverOrphanPeers: async ({ comsDir: passedDir }) => {
+        assert.equal(path.resolve(passedDir), path.resolve(comsDir));
+        return [{ name: "ws-orphan", project: "demo-proj", supervisorPid: null, container: orphanContainer }];
+      },
+      killDeps: {
+        killPid: (pid, sig) => signalledPids.push([pid, sig]),
+        removeContainer: (ctr) => removedContainers.push(ctr),
+        isSupervisorProcess: () => false,
+      },
+    });
+    cleanupFns.push(() => reg.runtime.stop({ reason: "test_cleanup" }));
+
+    const res = await tools.get("coms_peer_kill").execute("call-1", { name: "ws-orphan", project: "demo-proj" });
+    assert.equal(res.details.ok, true);
+    assert.equal(res.details.killed, 1);
+    assert.deepEqual(signalledPids, []);
+    assert.deepEqual(removedContainers, [orphanContainer]);
+    assert.match(res.content[0].text, /Stopped: ws-orphan·demo-proj/);
+  });
+
+  it("coms_peer_kill revokes the killed orphan peer token across pi-ws-server restart", async () => {
+    clearEnv("PI_COMS_SUPERVISED_PEER");
+    clearEnv("PI_SUBAGENT_CHILD");
+    const tmp = makeTempDir("coms-orphan-revoke-");
     cleanupFns.push(() => fs.rmSync(tmp, { recursive: true, force: true }));
     const comsDir = path.join(tmp, "coms");
     const tokenStorePath = path.join(tmp, "pi-ws-tokens.json");
@@ -263,8 +461,6 @@ describe("orphan peer discovery and coms_peer_kill cleanup (#1921)", () => {
     });
     assert.equal(minted.status, 201);
 
-    const removedContainers: string[] = [];
-    const signalledPids: Array<[number, string]> = [];
     const { pi, tools } = createFakePi();
     const reg: RegisteredComs = registerComs(pi, {
       comsDir,
@@ -274,24 +470,15 @@ describe("orphan peer discovery and coms_peer_kill cleanup (#1921)", () => {
         { name: "ws-orphan", project: "demo-proj", supervisorPid: null, container: orphanContainer },
       ],
       killDeps: {
-        killPid: (pid, sig) => signalledPids.push([pid, sig]),
-        removeContainer: (ctr) => removedContainers.push(ctr),
+        killPid: () => {},
+        removeContainer: () => {},
         isSupervisorProcess: () => false,
       },
     });
     cleanupFns.push(() => reg.runtime.stop({ reason: "test_cleanup" }));
 
-    const killTool = tools.get("coms_peer_kill");
-    assert.ok(killTool, "coms_peer_kill tool must be registered");
+    await tools.get("coms_peer_kill").execute("call-2", { name: "ws-orphan", project: "demo-proj" });
 
-    const res = await killTool.execute("call-1", { name: "ws-orphan", project: "demo-proj" });
-    assert.equal(res.details.ok, true);
-    assert.equal(res.details.killed, 1);
-    assert.deepEqual(signalledPids, []);
-    assert.deepEqual(removedContainers, [orphanContainer]);
-    assert.match(res.content[0].text, /Stopped: ws-orphan·demo-proj/);
-
-    // Restart pi-ws-server against the same tokenStorePath and verify the revoked token does not come back.
     await firstServer.stop();
     const restarted = await startPiWsServer({
       port,

@@ -246,17 +246,70 @@ const SUPERVISOR_VALUE_FLAGS = new Set([
 ]);
 
 const SUPERVISOR_SCRIPT_RE = /(?:^|[/\\])coms-peer-supervisor\.mjs$/;
+const NODE_EXECUTABLE_RE = /^node(?:js)?(?:\.exe)?$/i;
+const NODE_DISALLOWED_MODE_FLAGS = new Set(["-e", "--eval", "-p", "--print", "-c", "--check"]);
+const NODE_VALUE_FLAGS = new Set([
+  "-r",
+  "--require",
+  "--import",
+  "--loader",
+  "--experimental-loader",
+  "-C",
+  "--conditions",
+  "--env-file",
+  "--env-file-if-exists",
+  "--title",
+  "--redirect-warnings",
+  "--cpu-prof-dir",
+  "--cpu-prof-name",
+  "--heap-prof-dir",
+  "--heap-prof-name",
+  "--diagnostic-dir",
+  "--max-old-space-size",
+  "--v8-pool-size",
+]);
+
+function isNodeExecutable(arg0: string | undefined): boolean {
+  if (typeof arg0 !== "string" || !arg0.trim()) return false;
+  const base = arg0.trim().split(/[/\\]/).pop() ?? "";
+  return NODE_EXECUTABLE_RE.test(base);
+}
 
 /**
  * Parse a `coms-peer-supervisor.mjs` argv vector into its `(name, project, sandbox, container)` identity.
+ * Requires `argv[0]` to be a Node executable and the first positional script argument to be
+ * `coms-peer-supervisor.mjs` so lookalike processes (`grep`, `vim`, `node -e`) never match.
  * Mirrors the sequential flag scan in `scripts/coms-peer-supervisor.mjs` so flag-like values (e.g.
  * `--purpose --project`) never mis-parse (#1770, #1921).
  */
 export function parseSupervisorCommandArgs(
   argv: readonly string[],
 ): { name: string; project: string; sandbox: "podman" | "off"; container: string | null } | null {
-  const scriptIdx = argv.findIndex((token) => typeof token === "string" && SUPERVISOR_SCRIPT_RE.test(token));
-  if (scriptIdx < 0) return null;
+  if (argv.length < 3 || !isNodeExecutable(argv[0])) return null;
+
+  let scriptIdx = -1;
+  for (let i = 1; i < argv.length; i++) {
+    const token = argv[i];
+    if (typeof token !== "string" || !token) return null;
+    if (token === "--") {
+      scriptIdx = i + 1;
+      break;
+    }
+    if (token.startsWith("-")) {
+      const flagName = token.includes("=") ? token.slice(0, token.indexOf("=")) : token;
+      if (NODE_DISALLOWED_MODE_FLAGS.has(flagName)) return null;
+      if (!token.includes("=") && NODE_VALUE_FLAGS.has(flagName)) {
+        i++;
+      }
+      continue;
+    }
+    scriptIdx = i;
+    break;
+  }
+
+  if (scriptIdx < 1 || scriptIdx >= argv.length) return null;
+  if (!SUPERVISOR_SCRIPT_RE.test(argv[scriptIdx] ?? "")) return null;
+
   const rawName = (argv[scriptIdx + 1] ?? "").trim();
   if (!rawName || rawName.startsWith("-")) return null;
 
@@ -289,18 +342,17 @@ function verifyPeerContainer(project: string, name: string, candidate: string | 
  *  Scope decisions are the dangerous part, so they are pure and reported per peer: a peer with no
  *  live supervisor record is `not-supervised` (never signalled — that would hit a human session or a
  *  reused pid), and a retired record is `stale-record`. Disconnected/orphaned supervised peers
- *  discovered via live `coms-peer-supervisor.mjs` processes or running `pi-peer-*` containers are
- *  merged into the plan so `coms_peer_kill` cleans them up even when absent from `pi-ws-server` (#1921). */
+ *  discovered via verified host `coms-peer-supervisor.mjs` processes or running `pi-peer-*`
+ *  containers are merged into the plan so `coms_peer_kill` cleans them up even when absent from
+ *  `pi-ws-server` (#1921). */
 export function planPeerKills(args: {
   rows: RegistryRow[];
   supervisedKeys: Set<string>;
   records: Array<{ cname?: string; project?: string; pid?: number; childPid?: number | null; container?: string | null; stoppedAt?: string; exitedAt?: string; failedAt?: string }>;
   request: { name?: string | null; project?: string | null; all?: boolean | null };
   isAlive: (row: RegistryRow) => boolean;
-  /** Disconnected/orphaned supervisors or containers discovered outside `pi-ws-server` (#1921). */
+  /** Disconnected/orphaned supervisors or containers verified outside `pi-ws-server` (#1921). */
   orphans?: readonly DiscoveredOrphanPeer[];
-  /** Optional verifier for live supervisor PIDs referenced by supervision records (#1921). */
-  isSupervisorAlive?: (pid: number) => boolean;
   logger?: { debug: (msg: string, data?: unknown) => void };
 }): KillPlanEntry[] {
   const requestedProject = (args.request.project ?? "").trim();
@@ -316,17 +368,17 @@ export function planPeerKills(args: {
 
   // Collect matching disconnected/orphaned supervisors & containers, deduplicated by project::name.
   const orphanByKey = new Map<string, { name: string; project: string; supervisorPid: number | null; container: string | null }>();
-  const addOrphan = (raw: { name?: string; project?: string; supervisorPid?: number | null; container?: string | null }) => {
+  for (const raw of args.orphans ?? []) {
     const oName = (raw.name ?? "").trim();
-    if (!oName) return;
+    if (!oName) continue;
     const oProject = (raw.project ?? "").trim() || "default";
-    if (!everyProject && oProject !== requestedProject) return;
-    if (args.request.all !== true && (!name || oName !== name)) return;
+    if (!everyProject && oProject !== requestedProject) continue;
+    if (args.request.all !== true && (!name || oName !== name)) continue;
     const pid = typeof raw.supervisorPid === "number" && Number.isInteger(raw.supervisorPid) && raw.supervisorPid > 0
       ? raw.supervisorPid
       : null;
     const verifiedContainer = verifyPeerContainer(oProject, oName, raw.container);
-    if (pid === null && !verifiedContainer) return;
+    if (pid === null && !verifiedContainer) continue;
     const key = `${oProject}::${oName}`;
     const existing = orphanByKey.get(key);
     if (!existing) {
@@ -334,25 +386,6 @@ export function planPeerKills(args: {
     } else {
       if (existing.supervisorPid === null && pid !== null) existing.supervisorPid = pid;
       if (!existing.container && verifiedContainer) existing.container = verifiedContainer;
-    }
-  };
-
-  for (const orphan of args.orphans ?? []) {
-    addOrphan(orphan);
-  }
-  if (args.isSupervisorAlive) {
-    for (const rec of args.records) {
-      const recName = typeof rec?.cname === "string" ? rec.cname.trim() : "";
-      if (!recName) continue;
-      const recProject = typeof rec.project === "string" && rec.project.trim() ? rec.project.trim() : "default";
-      if (typeof rec.pid === "number" && Number.isInteger(rec.pid) && rec.pid > 0 && args.isSupervisorAlive(rec.pid)) {
-        addOrphan({
-          name: recName,
-          project: recProject,
-          supervisorPid: rec.pid,
-          container: rec.container ?? null,
-        });
-      }
     }
   }
 
