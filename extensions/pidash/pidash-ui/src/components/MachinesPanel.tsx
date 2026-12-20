@@ -1,0 +1,158 @@
+import { useCallback, useEffect, useState } from "react";
+import { ChevronDown, ChevronRight, RefreshCw, Server } from "lucide-react";
+import { cn } from "@/lib/utils";
+import type { RemoteMachineSummary } from "@/types";
+import { CopyButton } from "@/components/CopyButton";
+
+interface Props {
+  notify: (msg: string, level?: string) => void;
+}
+
+function buildMachineSshCommand(m: RemoteMachineSummary): string {
+  const host = m.host.startsWith("[") && m.host.endsWith("]") ? m.host.slice(1, -1) : m.host;
+  return `ssh -F /dev/null -o BatchMode=yes -p ${m.port} ${m.user}@${host}`;
+}
+
+function formatMachinesCopyText(machines: readonly RemoteMachineSummary[]): string {
+  if (machines.length === 0) return "No remote machines configured.";
+  return machines
+    .map((m) => {
+      const status = m.enabled ? "enabled" : "disabled";
+      return `${m.alias} (${m.backend}, ${status}, ${m.activePeers}/${m.maxPeers} peers) — ${m.user}@${m.host}:${m.port}`;
+    })
+    .join("\n");
+}
+
+/**
+ * Collapsible-by-default Remote Machines inventory backed by read-only `GET /api/machines` (#1895).
+ */
+export function MachinesPanel({ notify }: Props) {
+  const [open, setOpen] = useState(false);
+  const [machines, setMachines] = useState<RemoteMachineSummary[]>([]);
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  const loadMachines = useCallback(async () => {
+    setLoading(true);
+    setError(null);
+    try {
+      const res = await fetch("/api/machines");
+      if (!res.ok) {
+        setError(`HTTP ${res.status}`);
+        return;
+      }
+      const data = await res.json();
+      const list = Array.isArray(data?.machines) ? (data.machines as RemoteMachineSummary[]) : [];
+      setMachines(list);
+    } catch {
+      setError("Failed to load machines");
+    } finally {
+      setLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    void loadMachines();
+  }, [loadMachines]);
+
+  const totalActivePeers = machines.reduce((sum, m) => sum + (m.activePeers || 0), 0);
+
+  return (
+    <div
+      data-testid="remote-machines-section"
+      className="border-t border-border bg-card/40 shrink-0 min-w-0"
+    >
+      <div className="px-2.5 py-1.5 flex items-center gap-1.5 min-w-0">
+        <button
+          type="button"
+          data-testid="remote-machines-toggle"
+          aria-expanded={open}
+          onClick={() => setOpen((v) => !v)}
+          className="flex items-center gap-1 flex-1 min-w-0 text-left text-[11px] font-medium text-foreground hover:text-primary transition-colors"
+        >
+          {open ? <ChevronDown className="h-3 w-3 shrink-0" /> : <ChevronRight className="h-3 w-3 shrink-0" />}
+          <Server className="h-3 w-3 shrink-0 text-muted-foreground" />
+          <span className="truncate">Remote Machines</span>
+          <span className="text-[10px] text-muted-foreground shrink-0">
+            ({machines.length}{totalActivePeers > 0 ? ` · ${totalActivePeers} active` : ""})
+          </span>
+        </button>
+        <CopyButton
+          text={formatMachinesCopyText(machines)}
+          label="Copy"
+          title="Copy remote machines summary"
+          onCopied={() => notify("Copied remote machines summary")}
+        />
+        <button
+          type="button"
+          title="Refresh remote machines"
+          aria-label="Refresh remote machines"
+          disabled={loading}
+          onClick={() => void loadMachines()}
+          className="p-0.5 rounded text-muted-foreground hover:text-foreground hover:bg-muted/60 disabled:opacity-50"
+        >
+          <RefreshCw className={cn("h-3 w-3", loading && "animate-spin")} />
+        </button>
+      </div>
+
+      {open && (
+        <div className="px-2.5 pb-2 space-y-1.5 max-h-56 overflow-y-auto min-w-0">
+          {error && <div className="text-[10px] text-red-400">{error}</div>}
+          {!error && machines.length === 0 && (
+            <div className="text-[10px] text-muted-foreground py-1">
+              No remote machines configured. Use <code>/coms-machines</code> in Pi TUI to add one.
+            </div>
+          )}
+          {machines.map((m) => (
+            <div
+              key={m.alias}
+              data-testid="remote-machine-card"
+              data-machine-alias={m.alias}
+              className="rounded border border-border bg-card p-1.5 text-[10px] space-y-1 min-w-0"
+            >
+              <div className="flex items-center gap-1.5 min-w-0">
+                <span
+                  className={cn(
+                    "h-1.5 w-1.5 rounded-full shrink-0",
+                    m.enabled ? "bg-green-500" : "bg-muted-foreground/50",
+                  )}
+                  title={m.enabled ? "Enabled" : "Disabled"}
+                />
+                <span className="font-medium text-foreground truncate flex-1">{m.alias}</span>
+                <span className="px-1 py-0 rounded border border-border text-[9px] text-cyan-700 dark:text-cyan-400 shrink-0">
+                  {m.backend === "podman" ? "🐳 podman" : "💻 native"}
+                </span>
+                <span
+                  className={cn(
+                    "px-1 py-0 rounded border text-[9px] shrink-0",
+                    m.enabled
+                      ? "border-green-500/30 bg-green-500/10 text-green-600 dark:text-green-400"
+                      : "border-border bg-muted text-muted-foreground",
+                  )}
+                >
+                  {m.enabled ? "enabled" : "disabled"}
+                </span>
+              </div>
+              <div className="flex items-center justify-between gap-1.5 text-muted-foreground min-w-0">
+                <span className="truncate font-mono" title={`${m.user}@${m.host}:${m.port}`}>
+                  {m.user}@{m.host}:{m.port}
+                </span>
+                <span className="shrink-0">
+                  peers: {m.activePeers}/{m.maxPeers}
+                </span>
+              </div>
+              <div className="flex items-center justify-end">
+                <CopyButton
+                  text={buildMachineSshCommand(m)}
+                  label="Copy SSH"
+                  title={`Copy SSH command for ${m.alias}`}
+                  onCopied={() => notify(`Copied SSH command for ${m.alias}`)}
+                />
+              </div>
+            </div>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+}

@@ -328,6 +328,8 @@ interface SessionInfo {
   sandbox?: "podman";
   containerName?: string;
   peerName?: string;
+  remote?: boolean;
+  machine?: string | null;
 }
 
 interface PiClient {
@@ -605,6 +607,8 @@ const { piClients, browserClients, browserWatchMap, broadcastToBrowsers, sendToM
           ? (path.basename(PROJECT_CWD || sandbox.sourceCwd) || "workspace")
           : (path.basename(cwd) || "");
         const peerName = sandbox ? (sandbox.cname || sandbox.containerName) : undefined;
+        const remoteMachine = typeof parsed.machine === "string" && parsed.machine.trim() ? parsed.machine.trim() : null;
+        const isRemote = parsed.remote === true;
         const session: SessionInfo = {
           sessionId,
           cwd,
@@ -613,6 +617,8 @@ const { piClients, browserClients, browserWatchMap, broadcastToBrowsers, sendToM
           repo,
           worktrees: ownWorktrees,
           ...(sandbox ? { sandbox: "podman" as const, containerName: sandbox.containerName, peerName } : {}),
+          ...(isRemote ? { remote: true } : {}),
+          ...(remoteMachine ? { machine: remoteMachine } : {}),
         };
         const piClient: PiClient = {
           ws,

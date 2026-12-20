@@ -82,6 +82,10 @@ export interface RegistryRow {
   instanceId?: string | null;
   /** Wire COMS session id (`entry.coms_session_id`) for unambiguous `coms_send` addressing. */
   comsSessionId?: string | null;
+  /** Authoritative machine name/alias reported by `pi-ws-server`. */
+  machine?: string | null;
+  /** True when the peer is connected from a registered remote machine. */
+  remote?: boolean;
   /** True when the peer was started with `--explicit` (hidden from default `coms_peers` unless `include_explicit=true`). */
   explicit?: boolean;
 }
@@ -109,6 +113,20 @@ export interface SupervisionRecord {
   createdBy?: string | null;
   /** PiDash sessionId of the parent LLM session that spawned this peer (#1527). */
   parentSessionId?: string | null;
+  /** True when spawned onto a remote machine via `coms_peer_spawn(machine=...)` (#1895). */
+  remote?: boolean;
+  /** Configured remote machine alias (`remote_machines[].alias`). */
+  machine?: string | null;
+  /** Backend used on the remote machine (`"podman"` | `"native"`). */
+  remoteBackend?: "podman" | "native" | null;
+  /** Supervisor/container PID on the remote machine when known. */
+  remotePid?: number | null;
+  /** Workspace directory path on the remote machine. */
+  remoteWorkspace?: string | null;
+  /** Hub token ID minted for this remote peer (revoked on kill). */
+  wsTokenId?: string | null;
+  /** Copyable `ssh -F /dev/null` attach command for this remote peer. */
+  attachCommand?: string | null;
   startedAt?: string;
   stoppedAt?: string;
   exitedAt?: string;

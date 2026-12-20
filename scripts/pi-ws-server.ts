@@ -38,7 +38,17 @@ import {
   type ComsDomainHandler,
   type ConfirmDomainHandler,
 } from "./ws-hub/coms-handler.ts";
-import { createWsHub, type WsHub, type WsHubDomainHandler } from "./ws-hub/hub.ts";
+import {
+  createWsHub,
+  type WsHub,
+  type WsHubAuthenticatedRemoteMachine,
+  type WsHubDomainHandler,
+} from "./ws-hub/hub.ts";
+import {
+  createMachinesHandler,
+  type MachinesDomainHandler,
+  type MachinesHandlerOptions,
+} from "./ws-hub/machines-handler.ts";
 import {
   createSessionsHandler,
   parseSessionReloadParams,
@@ -63,6 +73,10 @@ export interface StartPiWsServerOptions {
   handlers?: WsHubDomainHandler[];
   registerSignalHandlers?: boolean;
   isLocalClient?: (req: IncomingMessage, bind: string) => boolean;
+  machinesOptions?: Omit<
+    MachinesHandlerOptions,
+    "sessionsHandler" | "getHubBind" | "getHubPort" | "disconnectPeersByMachine" | "revokeTokensByMachine"
+  >;
 }
 
 export interface PiWsServerHandle {
@@ -76,6 +90,7 @@ export interface PiWsServerHandle {
   readonly sessionsHandler: SessionsDomainHandler;
   readonly comsHandler: ComsDomainHandler;
   readonly confirmHandler: ConfirmDomainHandler;
+  readonly machinesHandler: MachinesDomainHandler;
   stop(): Promise<void>;
 }
 
@@ -232,6 +247,18 @@ function isAllowedHostHeader(
     // Allow rootless Podman peers/clients over `host.containers.internal` only when presenting a Bearer token.
     if (hasBearerAuth && (pathname === "/ws/peer" || pathname === "/api/coms/peers")) return true;
   }
+  // Allow authenticated remote machines/clients addressing the non-loopback hub via a DNS/Tailscale hostname.
+  if (
+    !isLoopbackBindAddress(bind) &&
+    hasBearerAuth &&
+    extractHostnameFromHostHeader(hostHeader) !== null &&
+    (pathname === "/ws/peer" ||
+      pathname === "/ws/client" ||
+      pathname === "/api/coms/peers" ||
+      pathname === "/api/machines")
+  ) {
+    return true;
+  }
   return false;
 }
 
@@ -271,9 +298,19 @@ export async function startPiWsServer(opts: StartPiWsServerOptions = {}): Promis
     queueStorePath: opts.comsQueuePath !== undefined ? opts.comsQueuePath : lockfilePath === null ? null : undefined,
   });
   const confirmHandler = createConfirmHandler({ hub });
+  let actualPort = requestedPort;
+  const machinesHandler = createMachinesHandler({
+    ...opts.machinesOptions,
+    sessionsHandler,
+    getHubBind: () => bind,
+    getHubPort: () => actualPort,
+    disconnectPeersByMachine: (alias, reason) => hub.disconnectPeersByMachine(alias, reason),
+    revokeTokensByMachine: (alias) => tokenStore.revokeByMachine(alias),
+  });
   hub.registerHandler(sessionsHandler);
   hub.registerHandler(comsHandler);
   hub.registerHandler(confirmHandler);
+  hub.registerHandler(machinesHandler);
   for (const extraHandler of opts.handlers ?? []) {
     hub.registerHandler(extraHandler);
   }
@@ -283,18 +320,25 @@ export async function startPiWsServer(opts: StartPiWsServerOptions = {}): Promis
     maxPayload: MAX_WS_HUB_FRAME_BYTES,
   });
 
-  let actualPort = requestedPort;
   const startedAt = new Date().toISOString();
   // Only enforce loopback-only redaction/restrictions when listenBind itself IS loopback.
   // When explicitly bound non-loopback (0.0.0.0, ::, LAN IP), clients reaching that bind get full data.
   const loopbackOnly = isLoopbackBindAddress(bind);
 
-  function authorizeRequest(
+  type AuthorizeResult =
+    | {
+        ok: true;
+        remoteCaller: boolean;
+        isLoopback: boolean;
+        token: WsHubTokenMetadata | null;
+        remoteMachine: WsHubAuthenticatedRemoteMachine | null;
+      }
+    | { ok: false; status: number; error: string };
+
+  function authorizeRequestSyncOrAsync(
     req: IncomingMessage,
     requiredRole?: WsHubRole,
-  ):
-    | { ok: true; remoteCaller: boolean; isLoopback: boolean; token: WsHubTokenMetadata | null }
-    | { ok: false; status: number; error: string } {
+  ): AuthorizeResult | Promise<AuthorizeResult> {
     const isLocal = checkLocal(req, bind);
     const isContainerHost = isContainerHostHeader(req.headers.host);
     const hasAuthHeader = typeof req.headers.authorization === "string" && req.headers.authorization.trim().length > 0;
@@ -305,22 +349,81 @@ export async function startPiWsServer(opts: StartPiWsServerOptions = {}): Promis
         return { ok: false, status: 401, error: "Invalid Authorization header (Bearer token required)" };
       }
       const verified = tokenStore.verify(rawBearer, requiredRole);
-      if (!verified) {
-        return { ok: false, status: 401, error: "Invalid or unauthorized bearer token" };
+      if (verified) {
+        if (verified.remote === true && verified.machine) {
+          return machinesHandler
+            .verifyMachineEnabledAndIp(verified.machine, req.socket.remoteAddress)
+            .then((machineCheck): AuthorizeResult => {
+              if (!machineCheck.ok) {
+                return { ok: false, status: machineCheck.status, error: machineCheck.error };
+              }
+              return {
+                ok: true,
+                remoteCaller: loopbackOnly && !isLocal,
+                isLoopback: false,
+                token: verified,
+                remoteMachine: {
+                  alias: machineCheck.machine.alias,
+                  host: machineCheck.machine.host,
+                  backend: machineCheck.machine.backend,
+                },
+              };
+            });
+        }
+        return {
+          ok: true,
+          remoteCaller: loopbackOnly && !isLocal,
+          isLoopback: isLocal && !isContainerHost,
+          token: verified,
+          remoteMachine: null,
+        };
       }
-      return {
-        ok: true,
-        remoteCaller: loopbackOnly && !isLocal,
-        isLoopback: isLocal && !isContainerHost,
-        token: verified,
-      };
+
+      // Accept hashed remote-machine bearer tokens for /ws/peer and read-only HTTP routes (never /ws/client).
+      if (requiredRole === "peer" || requiredRole === undefined) {
+        return machinesHandler
+          .verifyBearerToken(rawBearer, req.socket.remoteAddress)
+          .then((machineAuth): AuthorizeResult => {
+            if (machineAuth.ok) {
+              const machine = machineAuth.machine;
+              return {
+                ok: true,
+                remoteCaller: loopbackOnly && !isLocal,
+                isLoopback: false,
+                token: {
+                  tokenId: `machine:${machine.alias}`,
+                  role: "peer",
+                  label: `remote-machine:${machine.alias}`,
+                  machine: machine.alias,
+                  remote: true,
+                  createdAt: machine.createdAt,
+                },
+                remoteMachine: {
+                  alias: machine.alias,
+                  host: machine.host,
+                  backend: machine.backend,
+                },
+              };
+            }
+            return { ok: false, status: machineAuth.status, error: machineAuth.error };
+          });
+      }
+
+      return { ok: false, status: 401, error: "Invalid or unauthorized bearer token" };
     }
 
     if (isLocal && !isContainerHost) {
-      return { ok: true, remoteCaller: false, isLoopback: true, token: null };
+      return { ok: true, remoteCaller: false, isLoopback: true, token: null, remoteMachine: null };
     }
 
     return { ok: false, status: 401, error: "Bearer token required for non-loopback requests" };
+  }
+
+  async function authorizeRequest(
+    req: IncomingMessage,
+    requiredRole?: WsHubRole,
+  ): Promise<AuthorizeResult> {
+    return await authorizeRequestSyncOrAsync(req, requiredRole);
   }
 
   const server = http.createServer(async (req, res) => {
@@ -361,7 +464,7 @@ export async function startPiWsServer(opts: StartPiWsServerOptions = {}): Promis
     }
 
     if (method === "GET" && url.pathname === "/api/status") {
-      const auth = authorizeRequest(req);
+      const auth = await authorizeRequest(req);
       if (!auth.ok) {
         sendJson(res, auth.status, { error: auth.error });
         return;
@@ -418,6 +521,10 @@ export async function startPiWsServer(opts: StartPiWsServerOptions = {}): Promis
           sendJson(res, 400, { error: "machine must be a string" });
           return;
         }
+        if (body.remote !== undefined && typeof body.remote !== "boolean") {
+          sendJson(res, 400, { error: "remote must be a boolean" });
+          return;
+        }
         if (
           body.ttlMs !== undefined &&
           (typeof body.ttlMs !== "number" ||
@@ -433,6 +540,7 @@ export async function startPiWsServer(opts: StartPiWsServerOptions = {}): Promis
           label: body.label as string | undefined,
           sessionId: body.sessionId as string | undefined,
           machine: body.machine as string | undefined,
+          remote: body.remote === true ? true : undefined,
           ttlMs: body.ttlMs as number | undefined,
         });
         sendJson(res, 201, minted);
@@ -475,7 +583,7 @@ export async function startPiWsServer(opts: StartPiWsServerOptions = {}): Promis
         sendJson(res, 403, { error: "Forbidden Origin header" });
         return;
       }
-      const auth = authorizeRequest(req);
+      const auth = await authorizeRequest(req);
       if (!auth.ok) {
         sendJson(res, auth.status, { error: auth.error });
         return;
@@ -511,7 +619,7 @@ export async function startPiWsServer(opts: StartPiWsServerOptions = {}): Promis
     }
 
     if (method === "GET" && (url.pathname === "/api/sessions" || url.pathname === "/api/peers")) {
-      const auth = authorizeRequest(req);
+      const auth = await authorizeRequest(req);
       if (!auth.ok) {
         sendJson(res, auth.status, { error: auth.error });
         return;
@@ -530,7 +638,7 @@ export async function startPiWsServer(opts: StartPiWsServerOptions = {}): Promis
     }
 
     // Delegate remaining routes to registered domain handlers after auth.
-    const auth = authorizeRequest(req);
+    const auth = await authorizeRequest(req);
     if (!auth.ok) {
       sendJson(res, auth.status, { error: auth.error });
       return;
@@ -575,25 +683,46 @@ export async function startPiWsServer(opts: StartPiWsServerOptions = {}): Promis
       return;
     }
 
-    const auth = authorizeRequest(req, role);
-    if (!auth.ok) {
-      rejectUpgrade(socket, auth.status, "Unauthorized", auth.error);
+    const completeUpgrade = (auth: AuthorizeResult) => {
+      if (socket.destroyed) return;
+      if (!auth.ok) {
+        const statusText = auth.status === 403 ? "Forbidden" : "Unauthorized";
+        rejectUpgrade(socket, auth.status, statusText, auth.error);
+        return;
+      }
+
+      wss.handleUpgrade(req, socket, head, (ws: any) => {
+        const meta = {
+          remoteCaller: auth.remoteCaller,
+          isLoopback: auth.isLoopback,
+          token: auth.token,
+          remoteMachine: auth.remoteMachine,
+          remoteAddress: req.socket.remoteAddress,
+        };
+        if (role === "peer") {
+          hub.attachPeerSocket(ws, meta);
+        } else {
+          hub.attachClientSocket(ws, meta);
+        }
+      });
+    };
+
+    const authOrPromise = authorizeRequestSyncOrAsync(req, role);
+    if (authOrPromise instanceof Promise) {
+      socket.pause();
+      authOrPromise
+        .then((auth) => {
+          if (!socket.destroyed) socket.resume();
+          completeUpgrade(auth);
+        })
+        .catch((err: unknown) => {
+          log.warn("ws_server_upgrade_error", { error: err instanceof Error ? err.message : String(err) });
+          rejectUpgrade(socket, 500, "Internal Server Error", "Upgrade authentication failed");
+        });
       return;
     }
 
-    wss.handleUpgrade(req, socket, head, (ws: any) => {
-      const meta = {
-        remoteCaller: auth.remoteCaller,
-        isLoopback: auth.isLoopback,
-        token: auth.token,
-        remoteAddress: req.socket.remoteAddress,
-      };
-      if (role === "peer") {
-        hub.attachPeerSocket(ws, meta);
-      } else {
-        hub.attachClientSocket(ws, meta);
-      }
-    });
+    completeUpgrade(authOrPromise);
   });
 
   await new Promise<void>((resolve, reject) => {
@@ -685,6 +814,7 @@ export async function startPiWsServer(opts: StartPiWsServerOptions = {}): Promis
     sessionsHandler,
     comsHandler,
     confirmHandler,
+    machinesHandler,
     stop,
   };
 }

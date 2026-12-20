@@ -1,0 +1,466 @@
+/**
+ * /coms-machines TUI overlay (#1895) — manage the global `remote_machines` pool:
+ * list, add (mints hashed bearer token and shows plaintext ONCE), probe bidirectional
+ * SSH/hub connectivity, enable/disable, rotate token, and remove.
+ */
+
+import * as os from "node:os";
+import type { ExtensionCommandContext, Theme } from "@earendil-works/pi-coding-agent";
+import {
+  OVERLAY_OPTS,
+  OverlayScrollDetail,
+  matchesOverlayKey,
+  openListDetailOverlay,
+  type OverlayNotice,
+} from "../orchestrator/overlay-dashboard.js";
+import { hasInteractiveTui } from "../shared/live-ctx.js";
+import { createLogger } from "../shared/logger.js";
+import {
+  DEFAULT_REMOTE_MAX_PEERS,
+  DEFAULT_SSH_PORT,
+  buildSshBaseArgs,
+  formatSshDestination,
+  validateRemoteMachineAlias,
+  type RedactedRemoteMachineRecord,
+  type RemoteMachineBackend,
+  type RemoteMachineProbeResult,
+} from "../shared/remote-machines.js";
+import { sanitizePeerText } from "./peer-text.js";
+
+const log = createLogger("coms-machines-ui");
+
+export interface RemoteMachineView extends RedactedRemoteMachineRecord {
+  activePeers: number;
+}
+
+export interface AddRemoteMachineInput {
+  alias: string;
+  host: string;
+  port: number;
+  user: string;
+  backend: RemoteMachineBackend;
+  maxPeers: number;
+  identityFile?: string;
+}
+
+export type AddMachineOutcome =
+  | { ok: true; machine: RedactedRemoteMachineRecord; plaintextToken: string }
+  | { ok: false; error: string };
+
+export type RotateMachineTokenOutcome =
+  | { ok: true; machine: RedactedRemoteMachineRecord; plaintextToken: string; disconnectedPeers: number }
+  | { ok: false; error: string };
+
+export type ToggleMachineOutcome =
+  | { ok: true; machine: RedactedRemoteMachineRecord; disconnectedPeers: number }
+  | { ok: false; error: string };
+
+export type RemoveMachineOutcome =
+  | { ok: true; alias: string; revokedTokens: number; disconnectedPeers: number }
+  | { ok: false; error: string };
+
+export interface ComsMachinesOverlayDeps {
+  listMachines: () => RemoteMachineView[] | Promise<RemoteMachineView[]>;
+  addMachine: (input: AddRemoteMachineInput) => Promise<AddMachineOutcome>;
+  probeMachine: (alias: string) => Promise<RemoteMachineProbeResult>;
+  setMachineEnabled: (alias: string, enabled: boolean) => Promise<ToggleMachineOutcome>;
+  rotateMachineToken: (alias: string) => Promise<RotateMachineTokenOutcome>;
+  removeMachine: (alias: string) => Promise<RemoveMachineOutcome>;
+  openOverlay?: typeof openListDetailOverlay;
+}
+
+type MachineRow = RemoteMachineView & { id: string };
+
+/** Plain-text formatter for non-interactive / headless `/coms-machines` invocations. */
+export function formatComsMachinesPlainText(machines: readonly RemoteMachineView[]): string {
+  if (machines.length === 0) {
+    return "No remote machines configured. Run /coms-machines in an interactive TUI to add one.";
+  }
+  const lines = machines.map((m) => {
+    const status = m.enabled ? "enabled" : "disabled";
+    const icon = m.backend === "podman" ? "🐳" : "💻";
+    const target = `${sanitizePeerText(m.user, 40)}@${sanitizePeerText(m.host, 80)}:${m.port}`;
+    return `${m.enabled ? "●" : "○"} ${sanitizePeerText(m.alias, 32)} (${status} · ${icon} ${m.backend} · peers ${m.activePeers}/${m.maxPeers}) — ${target}`;
+  });
+  return `${machines.length} remote machine(s):\n${lines.join("\n")}`;
+}
+
+function formatProbeSummaryLines(res: RemoteMachineProbeResult): string[] {
+  const lines: string[] = [
+    `Machine     ${sanitizePeerText(res.alias, 32)} (${res.backend})`,
+    `Overall     ${res.ok ? "OK — ready for remote spawns" : "FAILED"}`,
+    `SSH         ${res.sshOk ? "ok" : "failed"}`,
+    `Backend     ${res.backendOk ? "ok" : "failed"}`,
+    `Hub reverse ${res.reverseHubOk ? "ok" : "failed"} (${sanitizePeerText(res.hubProbeUrl, 120)})`,
+    `Latency     ${res.latencyMs}ms`,
+  ];
+  const verParts: string[] = [];
+  if (res.versions.podman) verParts.push(`podman: ${sanitizePeerText(res.versions.podman, 60)}`);
+  if (res.versions.node) verParts.push(`node: ${sanitizePeerText(res.versions.node, 40)}`);
+  if (res.versions.pi) verParts.push(`pi: ${sanitizePeerText(res.versions.pi, 40)}`);
+  if (res.versions.git) verParts.push(`git: ${sanitizePeerText(res.versions.git, 40)}`);
+  if (res.versions.uv) verParts.push(`uv: ${sanitizePeerText(res.versions.uv, 40)}`);
+  if (verParts.length > 0) {
+    lines.push(`Versions    ${verParts.join(" · ")}`);
+  }
+  if (res.errors.length > 0) {
+    lines.push("");
+    lines.push("Errors:");
+    for (const err of res.errors) {
+      lines.push(`  • ${sanitizePeerText(err, 220)}`);
+    }
+  }
+  return lines;
+}
+
+async function showOneTimeTokenModal(
+  ctx: ExtensionCommandContext,
+  title: string,
+  alias: string,
+  plaintextToken: string,
+  note?: string,
+): Promise<void> {
+  const lines = [
+    `Machine: ${sanitizePeerText(alias, 32)}`,
+    "",
+    "⚠ COPY THIS BEARER TOKEN NOW — IT WILL NEVER BE SHOWN AGAIN.",
+    "Only its SHA-256 hash is persisted in global pi-config-settings.json.",
+    "",
+    `Token:`,
+    plaintextToken,
+    "",
+    "Remote host environment (for remote-hub mode):",
+    `  PI_WS_REMOTE_TOKEN=${plaintextToken}`,
+    ...(note ? ["", note] : []),
+  ];
+  await ctx.ui.custom(
+    (tui: any, theme: Theme, _kb: any, done: (value: null) => void) =>
+      new OverlayScrollDetail(
+        tui,
+        theme,
+        {
+          footerHints: "↑↓/jk scroll · Esc close (token will not be shown again)",
+          getHeader: (t) => t.fg("warning", t.bold(title)),
+          getBodyLines: (t) =>
+            lines.map((line) =>
+              line === plaintextToken
+                ? t.fg("accent", t.bold(line))
+                : line.startsWith("⚠")
+                  ? t.fg("warning", line)
+                  : line,
+            ),
+        },
+        done,
+      ),
+    OVERLAY_OPTS,
+  );
+}
+
+async function showMachineDetailModal(
+  ctx: ExtensionCommandContext,
+  machine: RemoteMachineView,
+  lastProbe?: RemoteMachineProbeResult,
+): Promise<void> {
+  const sshPreview = ["ssh", ...buildSshBaseArgs(machine), formatSshDestination(machine)].join(" ");
+  const detail: Array<[string, string]> = [
+    ["Alias", sanitizePeerText(machine.alias, 32)],
+    ["Status", machine.enabled ? "enabled" : "disabled"],
+    ["Target", `${sanitizePeerText(machine.user, 40)}@${sanitizePeerText(machine.host, 80)}:${machine.port}`],
+    ["Backend", machine.backend],
+    ["Capacity", `${machine.activePeers} active / ${machine.maxPeers} max peers`],
+    ["Token", machine.hasToken ? "sha256:•••• (hashed)" : "missing"],
+    ...(machine.identityFile ? [["Identity", sanitizePeerText(machine.identityFile, 120)] as [string, string]] : []),
+    ["Verify IP", machine.verifySourceIp ? "yes" : "no"],
+    ["Created", sanitizePeerText(machine.createdAt, 40)],
+    ["SSH base", sanitizePeerText(sshPreview, 200)],
+    ...(lastProbe
+      ? [
+          ["Last probe", `${lastProbe.ok ? "OK" : "FAILED"} (${lastProbe.latencyMs}ms)`] as [string, string],
+          ...lastProbe.errors.map((e, i): [string, string] => [i === 0 ? "Probe err" : "", sanitizePeerText(e, 200)]),
+        ]
+      : []),
+  ];
+  await ctx.ui.custom(
+    (tui: any, theme: Theme, _kb: any, done: (value: null) => void) =>
+      new OverlayScrollDetail(
+        tui,
+        theme,
+        {
+          footerHints: "↑↓/jk scroll · Esc back",
+          getHeader: (t) => t.fg("accent", t.bold(`Remote machine · ${sanitizePeerText(machine.alias, 32)}`)),
+          getBodyLines: (t) => detail.map(([label, value]) => `${t.fg("muted", label.padEnd(11))}  ${value}`),
+        },
+        done,
+      ),
+    OVERLAY_OPTS,
+  );
+}
+
+async function promptAddMachine(ctx: ExtensionCommandContext): Promise<AddRemoteMachineInput | null> {
+  const rawAlias = await ctx.ui.input("Add remote machine — alias", "e.g. gpu-box (lowercase a-z, 0-9, . _ -)");
+  if (!rawAlias || !rawAlias.trim()) return null;
+  const aliasCheck = validateRemoteMachineAlias(rawAlias);
+  if (!aliasCheck.ok) {
+    try { ctx.ui.notify(aliasCheck.error, "error"); } catch {}
+    return null;
+  }
+
+  const rawHost = await ctx.ui.input(`Machine "${aliasCheck.value}" — host or IP`, "e.g. 100.64.0.12 or gpu.tailnet.ts.net");
+  if (!rawHost || !rawHost.trim()) return null;
+
+  const defaultUser = (() => {
+    try { return os.userInfo().username || "root"; } catch { return "root"; }
+  })();
+  const rawUser = await ctx.ui.input(`Machine "${aliasCheck.value}" — SSH user`, defaultUser);
+  if (rawUser === undefined) return null;
+  const user = rawUser.trim() || defaultUser;
+
+  const rawPort = await ctx.ui.input(`Machine "${aliasCheck.value}" — SSH port`, String(DEFAULT_SSH_PORT));
+  if (rawPort === undefined) return null;
+  const port = rawPort.trim() ? Number(rawPort.trim()) : DEFAULT_SSH_PORT;
+  if (!Number.isInteger(port) || port < 1 || port > 65535) {
+    try { ctx.ui.notify("SSH port must be an integer between 1 and 65535.", "error"); } catch {}
+    return null;
+  }
+
+  const rawBackend = await ctx.ui.input(`Machine "${aliasCheck.value}" — backend (podman or native)`, "podman");
+  if (rawBackend === undefined) return null;
+  const backendNorm = (rawBackend.trim() || "podman").toLowerCase();
+  if (backendNorm !== "podman" && backendNorm !== "native") {
+    try { ctx.ui.notify('Backend must be "podman" or "native".', "error"); } catch {}
+    return null;
+  }
+
+  const rawMaxPeers = await ctx.ui.input(`Machine "${aliasCheck.value}" — max peers`, String(DEFAULT_REMOTE_MAX_PEERS));
+  if (rawMaxPeers === undefined) return null;
+  const maxPeers = rawMaxPeers.trim() ? Number(rawMaxPeers.trim()) : DEFAULT_REMOTE_MAX_PEERS;
+  if (!Number.isInteger(maxPeers) || maxPeers < 1 || maxPeers > 128) {
+    try { ctx.ui.notify("maxPeers must be an integer between 1 and 128.", "error"); } catch {}
+    return null;
+  }
+
+  const rawIdentity = await ctx.ui.input(`Machine "${aliasCheck.value}" — SSH identity file (optional)`, "leave blank for ssh-agent / default");
+  if (rawIdentity === undefined) return null;
+  const identityFile = rawIdentity.trim() || undefined;
+
+  return {
+    alias: aliasCheck.value,
+    host: rawHost.trim(),
+    port,
+    user,
+    backend: backendNorm,
+    maxPeers,
+    ...(identityFile ? { identityFile } : {}),
+  };
+}
+
+export async function openComsMachinesOverlay(
+  ctx: ExtensionCommandContext,
+  deps: ComsMachinesOverlayDeps,
+): Promise<void> {
+  const openOverlay = deps.openOverlay ?? openListDetailOverlay;
+  if (!hasInteractiveTui(ctx)) {
+    const machines = await deps.listMachines();
+    try { ctx.ui?.notify?.(formatComsMachinesPlainText(machines), "info"); } catch {}
+    return;
+  }
+
+  const probeCache = new Map<string, RemoteMachineProbeResult>();
+  let reselectId: string | undefined;
+  let pendingNotice: OverlayNotice | undefined;
+
+  type PendingAction =
+    | { kind: "add" }
+    | { kind: "probe"; machine: MachineRow }
+    | { kind: "toggle"; machine: MachineRow }
+    | { kind: "rotate"; machine: MachineRow }
+    | { kind: "remove"; machine: MachineRow }
+    | { kind: "inspect"; machine: MachineRow };
+
+  for (;;) {
+    const currentMachines = await deps.listMachines();
+    const rows: MachineRow[] = currentMachines.map((m) => ({ ...m, id: m.alias }));
+    let action: PendingAction | null = null;
+    const initialNotice = pendingNotice;
+    pendingNotice = undefined;
+
+    await openOverlay<string, MachineRow>(ctx, {
+      emptyMessage: "No remote machines configured. Press a to add a remote machine.",
+      allowEmpty: true,
+      initialSelectionId: reselectId,
+      initialNotice,
+      listSpec: {
+        title: "Remote machines",
+        countLabel: (items) => `${items.length} machine${items.length === 1 ? "" : "s"}`,
+        borderTitle: (items) => {
+          const enabled = items.filter((m) => m.enabled).length;
+          const activePeers = items.reduce((sum, m) => sum + m.activePeers, 0);
+          return `remote machines · ${enabled}/${items.length} enabled · ${activePeers} active peer${activePeers === 1 ? "" : "s"}`;
+        },
+        emptyBody: () => "No remote machines configured. Press a to add one and mint its hashed token.",
+        footerHints: "↑↓/jk navigate · Enter details · a add · p probe · e enable/disable · r rotate token · x remove · Esc close",
+        listItems: () => rows,
+        rowParts: (row, theme: Theme) => {
+          const probe = probeCache.get(row.alias);
+          return {
+            glyph: row.enabled ? theme.fg("success", "●") : theme.fg("muted", "○"),
+            title: sanitizePeerText(row.alias, 40),
+            idLabel: theme.fg("dim", `${sanitizePeerText(row.user, 32)}@${sanitizePeerText(row.host, 64)}:${row.port}`),
+            rightParts: [
+              row.enabled ? theme.fg("success", "enabled") : theme.fg("muted", "disabled"),
+              theme.fg("accent", row.backend === "podman" ? "🐳 podman" : "💻 native"),
+              theme.fg("dim", `peers:${row.activePeers}/${row.maxPeers}`),
+              ...(probe ? [probe.ok ? theme.fg("success", "probe:ok") : theme.fg("error", "probe:fail")] : []),
+            ],
+          };
+        },
+        onKey: (key, row) => {
+          if (matchesOverlayKey(key, "a")) {
+            action = { kind: "add" };
+            return "close";
+          }
+          if (matchesOverlayKey(key, "p") && row) {
+            reselectId = row.id;
+            action = { kind: "probe", machine: row };
+            return "close";
+          }
+          if (matchesOverlayKey(key, "e") && row) {
+            reselectId = row.id;
+            action = { kind: "toggle", machine: row };
+            return "close";
+          }
+          if (matchesOverlayKey(key, "r") && row) {
+            reselectId = row.id;
+            action = { kind: "rotate", machine: row };
+            return "close";
+          }
+          return false;
+        },
+        onX: (row) => {
+          reselectId = row.id;
+          action = { kind: "remove", machine: row };
+        },
+        onSelect: (row) => {
+          reselectId = row.id;
+          action = { kind: "inspect", machine: row };
+        },
+      },
+    });
+
+    const pending = action as PendingAction | null;
+    if (!pending) return;
+
+    if (pending.kind === "inspect") {
+      await showMachineDetailModal(ctx, pending.machine, probeCache.get(pending.machine.alias));
+      continue;
+    }
+
+    if (pending.kind === "add") {
+      const input = await promptAddMachine(ctx);
+      if (!input) continue;
+      const res = await deps.addMachine(input);
+      if (!res.ok) {
+        log.warn("coms_machines_add_failed", { alias: input.alias, error: res.error });
+        pendingNotice = { message: sanitizePeerText(res.error, 180), level: "error" };
+        continue;
+      }
+      reselectId = res.machine.alias;
+      await showOneTimeTokenModal(
+        ctx,
+        `Remote machine "${res.machine.alias}" added — copy token now`,
+        res.machine.alias,
+        res.plaintextToken,
+      );
+      pendingNotice = { message: `Added remote machine "${res.machine.alias}" (${res.machine.backend}).`, level: "info" };
+      continue;
+    }
+
+    if (pending.kind === "probe") {
+      try { ctx.ui?.notify?.(`Probing remote machine "${pending.machine.alias}"…`, "info"); } catch {}
+      const probeRes = await deps.probeMachine(pending.machine.alias);
+      probeCache.set(pending.machine.alias, probeRes);
+      const probeLines = formatProbeSummaryLines(probeRes);
+      await ctx.ui.custom(
+        (tui: any, theme: Theme, _kb: any, done: (value: null) => void) =>
+          new OverlayScrollDetail(
+            tui,
+            theme,
+            {
+              footerHints: "↑↓/jk scroll · Esc back",
+              getHeader: (t) =>
+                t.fg(
+                  probeRes.ok ? "success" : "error",
+                  t.bold(`Probe ${sanitizePeerText(probeRes.alias, 32)} — ${probeRes.ok ? "OK" : "FAILED"}`),
+                ),
+              getBodyLines: () => probeLines,
+            },
+            done,
+          ),
+        OVERLAY_OPTS,
+      );
+      continue;
+    }
+
+    if (pending.kind === "toggle") {
+      const nextEnabled = !pending.machine.enabled;
+      const res = await deps.setMachineEnabled(pending.machine.alias, nextEnabled);
+      if (!res.ok) {
+        pendingNotice = { message: sanitizePeerText(res.error, 180), level: "error" };
+      } else {
+        const disc = res.disconnectedPeers > 0 ? ` · disconnected ${res.disconnectedPeers} peer(s)` : "";
+        pendingNotice = {
+          message: `Machine "${res.machine.alias}" ${nextEnabled ? "enabled" : "disabled"}${disc}.`,
+          level: "info",
+        };
+      }
+      continue;
+    }
+
+    if (pending.kind === "rotate") {
+      const confirm = await ctx.ui.input(
+        `Rotate bearer token for "${pending.machine.alias}"? Type alias to confirm`,
+        pending.machine.alias,
+      );
+      if (!confirm || confirm.trim() !== pending.machine.alias) {
+        pendingNotice = { message: "Token rotation cancelled.", level: "info" };
+        continue;
+      }
+      const res = await deps.rotateMachineToken(pending.machine.alias);
+      if (!res.ok) {
+        pendingNotice = { message: sanitizePeerText(res.error, 180), level: "error" };
+        continue;
+      }
+      await showOneTimeTokenModal(
+        ctx,
+        `Rotated token for "${res.machine.alias}" — copy now`,
+        res.machine.alias,
+        res.plaintextToken,
+        res.disconnectedPeers > 0 ? `Disconnected ${res.disconnectedPeers} active peer(s) using the previous token.` : undefined,
+      );
+      pendingNotice = { message: `Rotated token for "${res.machine.alias}".`, level: "info" };
+      continue;
+    }
+
+    if (pending.kind === "remove") {
+      const confirm = await ctx.ui.input(
+        `Remove remote machine "${pending.machine.alias}"? Type alias to confirm`,
+        pending.machine.alias,
+      );
+      if (!confirm || confirm.trim() !== pending.machine.alias) {
+        pendingNotice = { message: "Machine removal cancelled.", level: "info" };
+        continue;
+      }
+      const res = await deps.removeMachine(pending.machine.alias);
+      if (!res.ok) {
+        pendingNotice = { message: sanitizePeerText(res.error, 180), level: "error" };
+      } else {
+        probeCache.delete(pending.machine.alias);
+        reselectId = undefined;
+        pendingNotice = {
+          message: `Removed remote machine "${res.alias}" (revoked ${res.revokedTokens} token(s), disconnected ${res.disconnectedPeers} peer(s)).`,
+          level: "info",
+        };
+      }
+    }
+  }
+}

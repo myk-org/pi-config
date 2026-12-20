@@ -28,6 +28,7 @@ import {
 import {
   clearSettingsCache,
   getSetting,
+  isRemoteHubMode,
   resolveSettingForScope,
   tryResolveMainCheckoutRoot,
 } from "../orchestrator/project-settings.js";
@@ -121,6 +122,10 @@ function resolvePidashConnectHost(bind: string, env: NodeJS.ProcessEnv = process
 }
 
 function spawnDaemon(port: number, bind = DEFAULT_BIND_ADDRESS): void {
+  if (isRemoteHubMode()) {
+    log.info("pidash_spawn_skipped_remote_hub_mode", { port, bind });
+    return;
+  }
   ensureUiBuilt(import.meta.url, "pidash-ui", debugLog);
   spawnDaemonGeneric({
     serverScript: "pidash-server.ts",
@@ -2303,6 +2308,7 @@ export function registerPidash(
     getBind: (ctx) => getPidashBind(ctx),
     getDisplayUrl: (port, ctx) => getPidashDisplayUrl(port, ctx),
     isEnabled: (ctx) => isPidashEnabled(ctx),
+    isRemoteHubMode: (ctx) => isRemoteHubMode(ctx?.cwd || process.cwd()),
     unrefSocket: isSubagentChild,
     startFailureHint: " — check ~/.pi/pidash-server.log",
     strictCommandUsage: true,
@@ -2311,7 +2317,7 @@ export function registerPidash(
     probeHealth: opts.probeHealthFn,
     waitReady: opts.waitReadyFn,
     createWebSocket: opts.createWebSocketFn,
-    shouldConnectCtx: (ctx) => isPidashEnabled(ctx) && canConnectCtx(ctx),
+    shouldConnectCtx: (ctx) => !isRemoteHubMode(ctx?.cwd || process.cwd()) && isPidashEnabled(ctx) && canConnectCtx(ctx),
     // Only interactive TUI sessions targeting the local host auto-spawn pidash-server; supervised
     // COMS RPC peers, live subagent children (#1610), containerized peers (`PI_PIDASH_HOST=...`
     // or `PI_PIDASH_BRIDGE_SOCK=...`), and `node:test` runs (#1653) never auto-spawn locally.
@@ -2319,6 +2325,7 @@ export function registerPidash(
       !isNodeTest &&
       !isSubagentChild &&
       !hasRawPidashBridge &&
+      !isRemoteHubMode(ctx?.cwd || process.cwd()) &&
       isPidashEnabled(ctx) &&
       ctx?.mode === "tui" &&
       (!hasExplicitHostEnv || isLocalDaemonHost(getPidashHost(ctx))),

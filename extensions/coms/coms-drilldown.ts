@@ -272,6 +272,9 @@ export interface PeerInfoSource {
   heartbeatAgeSeconds?: number | null;
   container?: string | null;
   hostPid?: number | null;
+  remote?: boolean;
+  machine?: string | null;
+  attachCommand?: string | null;
 }
 
 /**
@@ -299,9 +302,15 @@ export function buildPeerInfoRow(peer: PeerInfoSource): DrilldownRow {
     ["Model", dash(sanitizePeerText(primaryModel, 80))],
     ...(hasModelMismatch ? [["Requested", sanitizePeerText(requestedModel, 80)] as [string, string]] : []),
     ["Created by", origin.by === "unknown" ? "unknown (no record)" : `${sanitizePeerText(origin.by, 40)} · via ${sanitizePeerText(origin.via, 40)}`],
+    ...(peer.remote === true ? [
+      ["Remote", peer.machine ? `[remote · ${sanitizePeerText(peer.machine, 32)}]` : "[remote]"] as [string, string],
+    ] : []),
+    ...(peer.attachCommand ? [
+      ["Attach", sanitizePeerText(peer.attachCommand, 240)] as [string, string],
+    ] : []),
     ...(peer.container ? [
       ["Container", sanitizePeerText(peer.container, 64)] as [string, string],
-      ["Shell", `podman exec -it ${sanitizePeerText(peer.container, 64)} bash`] as [string, string],
+      ...(!peer.attachCommand ? [["Shell", `podman exec -it ${sanitizePeerText(peer.container, 64)} bash`] as [string, string]] : []),
     ] : []),
     ["pid", (peer.hostPid ?? peer.pid) === null || (peer.hostPid ?? peer.pid) === undefined ? "—" : String(peer.hostPid ?? peer.pid)],
     ["Socket", dash(sanitizePeerText(peer.endpoint ?? "", 80))],

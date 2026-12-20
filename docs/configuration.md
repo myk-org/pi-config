@@ -568,12 +568,15 @@ See [Using the Web Dashboard](using-the-web-dashboard.html) for details.
 }
 ```
 
-### `pi_ws_port` and `pi_ws_bind`
+### `pi_ws_port`, `pi_ws_bind`, `pi_ws_remote_url`, `pi_ws_remote_token`, and `remote_machines`
 
 | Parameter | Type | Default | Environment variable | Scope | Description |
 |---|---|---|---|---|---|
 | `pi_ws_port` | integer | `19192` | `PI_WS_PORT` | Project | HTTP and WebSocket port for the `pi-ws-server` control-plane hub daemon. |
-| `pi_ws_bind` | string | `"127.0.0.1"` | `PI_WS_BIND` | Global-only | Listen address for `pi-ws-server.ts` (IPv4, IPv6, or wildcard such as `127.0.0.1`, `0.0.0.0`, `::1`, `::`, or a specific interface IP). |
+| `pi_ws_bind` | string | `"127.0.0.1"` | `PI_WS_BIND` | Global-only | Listen address for `pi-ws-server.ts` (IPv4, IPv6, or wildcard such as `127.0.0.1`, `0.0.0.0`, `::1`, `::`, or a specific interface IP). Must be non-loopback for remote machines to connect. |
+| `pi_ws_remote_url` | string | `""` | `PI_WS_REMOTE_URL` | Global-only | Remote `pi-ws-server` WebSocket hub URL (`ws://` or `wss://`, no embedded credentials). When set, Pi connects directly as a `/ws/peer` in remote-hub mode and skips spawning all local daemons. |
+| `pi_ws_remote_token` | string (secret) | `""` | `PI_WS_REMOTE_TOKEN` | Global-only | Bearer token used to authenticate to `pi_ws_remote_url`. Masked in logs, `settings_get`, and `GET /api/settings`. |
+| `remote_machines` | array of machine records | `[]` | — | Global-only | Explicit remote machine pool managed via `/coms-machines` for `coms_peer_spawn(..., machine)`. Stores `alias`, `host`, `port`, `user`, `backend` (`"podman"` or `"native"`), `maxPeers`, `enabled`, optional `identityFile` / `verifySourceIp`, and `tokenHash` (`sha256:<64-hex>` only — raw tokens are rejected; `tokenHash` is masked in `/api/settings` and omitted from `GET /api/machines`). |
 
 > **Note:** Only valid IPv4/IPv6/wildcard addresses (no whitespace or control characters) are accepted for `pi_ws_bind`, which is `global_only` (stored in `~/.pi/pi-config-settings.json`, ignored in project scope). Changing either key via `/pi-config-settings` or `settings_set` auto-restarts the `pi-ws-server` daemon on the new port/bind in interactive sessions. See [Daemon and WebSockets](daemon-and-websockets.html) for the hub's endpoints and token auth.
 

@@ -34,11 +34,14 @@ import { buildTellRequest } from "./coms-shared.js";
 import {
   collectComsActivityEvents,
   formatComsPeersPlainText,
+  formatRemotePeerBadge,
   isPeerBusy,
   isPeerSandboxed,
   peerOverlayRowId,
+  resolveRemoteAttachCommand,
   type RegistryRow,
 } from "./coms-peers.js";
+import type { RemoteMachineRecord } from "../shared/remote-machines.js";
 
 const log = createLogger("coms-peers-ui");
 
@@ -78,6 +81,8 @@ export interface ComsPeersOverlayDeps {
    *  with nothing active); `reason` = it never did — rendered as `unknown`, never as zeros. */
   describePeer?: (row: RegistryRow) => Promise<DescribeResult>;
   heartbeatAgeSeconds?: (row: RegistryRow) => number | null;
+  /** Optional configured remote machines for displaying copyable SSH attach commands (#1895). */
+  listMachines?: () => readonly RemoteMachineRecord[];
   /** Optional clock override (primarily for tests verifying pending-revive TTL expiry). */
   now?: () => number;
   emptyMessage?: string;
@@ -112,6 +117,7 @@ export function buildComsPeerRowTooltip(
   row: RegistryRow,
   heartbeatAgeSeconds?: (row: RegistryRow) => number | null,
   theme?: Theme,
+  machines?: readonly RemoteMachineRecord[],
 ): TooltipContent {
   const fg = (color: Parameters<Theme["fg"]>[0], text: string): string => {
     if (!theme) return text;
@@ -133,6 +139,15 @@ export function buildComsPeerRowTooltip(
     ? (row.container?.trim() ? `🐳 ${sanitizePeerText(row.container, 80)}` : "🐳 podman")
     : "💻 native";
   lines.push(`${fg("muted", "Runtime:")} ${runtime} · ${fg("muted", "Project:")} ${sanitizePeerText(row.project, 80)}`);
+
+  const remoteBadge = formatRemotePeerBadge(row);
+  if (remoteBadge) {
+    lines.push(`${fg("muted", "Remote:")}  ${fg("accent", remoteBadge)}`);
+    const attachCmd = resolveRemoteAttachCommand(row, machines);
+    if (attachCmd) {
+      lines.push(`${fg("muted", "Attach:")}  ${sanitizePeerText(attachCmd, 200)}`);
+    }
+  }
 
   if (row.cwd) {
     lines.push(`${fg("muted", "CWD:")}     ${sanitizePeerText(row.cwd, 200)}`);
@@ -320,6 +335,7 @@ export async function openComsPeersOverlay(
       stopped,
       events,
       deps.emptyMessage ?? "No peers in the coms registry.",
+      deps.listMachines?.(),
     );
     log.debug("coms_overlay_plain_fallback", { live: live.length, stopped: stopped.length, events: events.length });
     try { ctx.ui?.notify?.(text, "info"); } catch {}
@@ -489,6 +505,7 @@ export async function openComsPeersOverlay(
         listItems: toRows,
         rowParts: (row, theme: Theme) => {
           const container = row.container?.trim() || "";
+          const remoteBadge = formatRemotePeerBadge(row);
           if (row.stopped) {
             const isReviving = isRevivePending(pendingRevives, peerKey(row), now());
             return {
@@ -497,6 +514,7 @@ export async function openComsPeersOverlay(
               idLabel: theme.fg("dim", sanitizePeerText(row.project, 100)),
               rightParts: [
                 isReviving ? theme.fg("warning", "reviving…") : theme.fg("muted", "stopped"),
+                ...(remoteBadge ? [theme.fg("accent", remoteBadge)] : []),
                 isPeerSandboxed(row)
                   ? theme.fg("accent", container ? `🐳 ${sanitizePeerText(container, 32)}` : "🐳")
                   : theme.fg("dim", "💻"),
@@ -518,6 +536,7 @@ export async function openComsPeersOverlay(
             idLabel: theme.fg("dim", sanitizePeerText(row.project, 100)),
             rightParts: [
               theme.fg("muted", busy ? "busy" : "idle"),
+              ...(remoteBadge ? [theme.fg("accent", remoteBadge)] : []),
               ...(row.queueDepth ? [theme.fg("dim", `queue:${row.queueDepth}`)] : []),
               ...(row.contextUsedPct === null ? [] : [theme.fg("dim", `ctx:${Math.round(row.contextUsedPct)}%`)]),
               isPeerSandboxed(row)
@@ -528,7 +547,7 @@ export async function openComsPeersOverlay(
             ],
           };
         },
-        rowTooltip: (row, theme) => buildComsPeerRowTooltip(row, deps.heartbeatAgeSeconds, theme),
+        rowTooltip: (row, theme) => buildComsPeerRowTooltip(row, deps.heartbeatAgeSeconds, theme, deps.listMachines?.()),
         onKey: (key, row, selected, notify) => {
           if (matchesOverlayKey(key, "2")) {
             if (row) reselectPeer = row.id;
@@ -719,6 +738,8 @@ export async function openComsPeersOverlay(
  *  old text pane is gone. */
 function peerHeader(row: Row, deps: ComsPeersOverlayDeps): string {
   const parts = [sanitizePeerText(row.name, 40), sanitizePeerText(row.project, 40), isPeerBusy(row) ? "busy" : "idle"];
+  const remoteBadge = formatRemotePeerBadge(row);
+  if (remoteBadge) parts.push(remoteBadge);
   const container = row.container?.trim() || "";
   parts.push(isPeerSandboxed(row) ? (container ? `🐳 ${sanitizePeerText(container, 32)}` : "🐳") : "💻");
   if (row.contextUsedPct !== null) parts.push(`ctx ${Math.round(row.contextUsedPct)}%`);
@@ -753,6 +774,11 @@ async function openPeerDrilldown(
       ["Name", dash(sanitizePeerText(row.name, 40))],
       ["Project", dash(sanitizePeerText(row.project, 40))],
       ["State", isReviving ? "reviving… (starting supervisor)" : "stopped (supervised peer)"],
+      ...(row.remote === true ? [["Remote", formatRemotePeerBadge(row)] as [string, string]] : []),
+      ...(() => {
+        const attachCmd = resolveRemoteAttachCommand(row, deps.listMachines?.());
+        return attachCmd ? [["Attach", sanitizePeerText(attachCmd, 240)] as [string, string]] : [];
+      })(),
       ...(row.container ? [["Container", sanitizePeerText(row.container, 64)] as [string, string]] : []),
       ["cwd", dash(sanitizePeerText(row.cwd, 120))],
       ["Purpose", dash(sanitizePeerText(row.purpose, 120))],
@@ -805,8 +831,13 @@ async function openPeerDrilldown(
   }
   // #1084 finding 2: identity and location come back as the first row — the same registry fields
   // the old text pane showed, read from the row this list already holds (no new RPC, no files).
+  const attachCommand = resolveRemoteAttachCommand(row, deps.listMachines?.());
   const rows = [
-    buildPeerInfoRow({ ...row, heartbeatAgeSeconds: deps.heartbeatAgeSeconds?.(row) ?? null }),
+    buildPeerInfoRow({
+      ...row,
+      heartbeatAgeSeconds: deps.heartbeatAgeSeconds?.(row) ?? null,
+      ...(attachCommand ? { attachCommand } : {}),
+    }),
     ...buildDrilldownRows(result),
   ];
   log.debug("drilldown_opened", { peer: row.name, rows: rows.length, answered: result.ok });

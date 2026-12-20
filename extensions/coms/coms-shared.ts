@@ -572,6 +572,9 @@ export interface PidashRegistryPeerRow {
 	workload?: PeerWorkloadCounts | null;
 	container?: string | null;
 	resources?: PeerSandboxResources | null;
+	remote?: boolean;
+	machine?: string | null;
+	attachCommand?: string | null;
 }
 
 /**
@@ -615,6 +618,9 @@ export function buildPidashComsPeersPayload(args: {
 		workload?: PeerWorkloadCounts | null;
 		container?: string | null;
 		resources?: PeerSandboxResources | null;
+		remote?: boolean;
+		machine?: string | null;
+		attachCommand?: string | null;
 	}>;
 } {
 	const cardByKey = new Map<string, ComsPeerCard>();
@@ -639,6 +645,9 @@ export function buildPidashComsPeersPayload(args: {
 		workload?: PeerWorkloadCounts | null;
 		container?: string | null;
 		resources?: PeerSandboxResources | null;
+		remote?: boolean;
+		machine?: string | null;
+		attachCommand?: string | null;
 	}> = [];
 	const seenKeys = new Set<string>();
 	for (const row of args.rows) {
@@ -677,6 +686,9 @@ export function buildPidashComsPeersPayload(args: {
 			...(workload ? { workload } : {}),
 			...(container ? { container } : {}),
 			...(resources ? { resources } : {}),
+			...(row.remote === true ? { remote: true } : {}),
+			...(row.machine ? { machine: row.machine } : {}),
+			...(row.attachCommand ? { attachCommand: row.attachCommand } : {}),
 		});
 	}
 	// Include any local peerCard not yet visible in registry rows.

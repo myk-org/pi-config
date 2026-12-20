@@ -32,7 +32,7 @@ import { createLogger } from "../shared/logger.js";
 import { markHumanRelayedPrompt, resolveBridgeSessionKey } from "../shared/session-bridge.js";
 import { hasInteractiveTui, isHeadlessChildSession, isLiveExtensionCtx } from "../shared/live-ctx.js";
 import { shouldSkipOneshotRegister } from "../shared/oneshot.js";
-import { clearSettingsCache, getSetting } from "../orchestrator/project-settings.js";
+import { clearSettingsCache, getSetting, isRemoteHubMode } from "../orchestrator/project-settings.js";
 import { buildDaemonQrTooltip, clearSlotTooltip, setSlotTooltip } from "../orchestrator/status-bar.js";
 import { getProjectLegacyRunDir, getProjectRunDir, resolveRepoRoot } from "../orchestrator/utils.js";
 import {
@@ -225,6 +225,10 @@ export function registerPidiff(pi: ExtensionAPI, opts: PidiffRegisterOptions = {
   }
 
   function doSpawn(port: number, cwd: string, bind?: string): void {
+    if (isRemoteHubMode(cwd)) {
+      log.info("pidiff_spawn_skipped_remote_hub_mode", { port, cwd });
+      return;
+    }
     ensureUiBuilt(import.meta.url, "pidiff-ui", debugLog);
     const effectiveBind = bind ?? getPidiffBind({ cwd });
     spawnDaemon({
@@ -258,16 +262,18 @@ export function registerPidiff(pi: ExtensionAPI, opts: PidiffRegisterOptions = {
     getBind: (ctx) => getPidiffBind(ctx),
     getDisplayUrl: (port, ctx) => getPidiffDisplayUrl(port, ctx),
     isEnabled: (ctx) => isPidiffEnabled(ctx),
+    isRemoteHubMode: (ctx) => isRemoteHubMode(ctx?.cwd || process.cwd()),
     log,
     reconnectPollIntervalMs: opts.reconnectPollIntervalMs,
     restartWaitMs: opts.restartWaitMs,
     probeHealth: probePidiffHealth,
     waitReady: opts.waitReadyFn,
     createWebSocket: opts.createWebSocketFn,
-    shouldConnectCtx: (ctx) => isPidiffEnabled(ctx) && canConnectCtx(ctx),
+    shouldConnectCtx: (ctx) => !isRemoteHubMode(ctx?.cwd || process.cwd()) && isPidiffEnabled(ctx) && canConnectCtx(ctx),
     // Only interactive TUI sessions targeting the local host auto-spawn pidiff-server;
     // supervised COMS RPC peers attach when a daemon is already running.
     shouldAutoSpawn: (ctx) => {
+      if (isRemoteHubMode(ctx?.cwd || process.cwd())) return false;
       if (!isPidiffEnabled(ctx)) return false;
       if (ctx?.mode !== "tui") return false;
       if (!hasExplicitHostEnv) return true;
@@ -364,12 +370,14 @@ export function registerPidiff(pi: ExtensionAPI, opts: PidiffRegisterOptions = {
       activePort = port;
       activePortRepoKey = currentRepoKey;
       setStatus(ctx);
+      const remoteMachine = process.env.PI_COMS_REMOTE_MACHINE?.trim() || "";
       wsClient.send(JSON.stringify({
         type: "register",
         pid: process.pid,
         sessionId: `${process.pid}:${ctx.cwd}`,
         cwd: ctx.cwd,
         branch: getGitBranch(ctx.cwd),
+        ...(remoteMachine ? { remote: true, machine: remoteMachine } : {}),
       }));
     },
 

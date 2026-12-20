@@ -1654,6 +1654,8 @@ export interface DiscordComsPeerRecord {
   container?: string | null;
   supervised?: boolean;
   stopped?: boolean;
+  remote?: boolean;
+  machine?: string | null;
 }
 
 export function filterComsPeerChoices(
@@ -1720,13 +1722,15 @@ export function formatComsListResponse(payload: unknown, sessionName?: string | 
     const q = typeof peer.queueDepth === "number" && peer.queueDepth > 0 ? ` · q:${peer.queueDepth}` : "";
     const model = peer.provider && peer.model ? ` · \`${peer.provider}/${peer.model}\`` : peer.model ? ` · \`${peer.model}\`` : "";
     const sandbox = peer.container ? " · 🐳" : "";
+    const remoteBadge = peer.remote === true ? (peer.machine ? ` · [remote · ${peer.machine}]` : " · [remote]") : "";
     const purpose = peer.purpose ? ` — ${truncateLine(peer.purpose, 70)}` : "";
-    lines.push(truncateLine(`• **${name}** (${status}${ctx}${q}${sandbox})${model}${purpose}`, 240));
+    lines.push(truncateLine(`• **${name}** (${status}${ctx}${q}${sandbox}${remoteBadge})${model}${purpose}`, 240));
   }
   for (const peer of stopped) {
     const name = String(peer.name ?? "?").trim();
+    const remoteBadge = peer.remote === true ? (peer.machine ? ` · [remote · ${peer.machine}]` : " · [remote]") : "";
     const purpose = peer.purpose ? ` — ${truncateLine(peer.purpose, 70)}` : "";
-    lines.push(truncateLine(`• **${name}** (⚫ stopped · revivable)${purpose}`, 240));
+    lines.push(truncateLine(`• **${name}** (⚫ stopped · revivable${remoteBadge})${purpose}`, 240));
   }
   return fitBoundedLines(
     `${header} (${live.length} live${stopped.length ? `, ${stopped.length} stopped` : ""}):`,

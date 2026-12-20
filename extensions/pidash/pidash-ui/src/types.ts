@@ -145,6 +145,24 @@ export interface ComsPeer {
   sandbox?: "podman" | "off";
   resources?: PeerSandboxResources | null;
   supervised?: boolean;
+  remote?: boolean;
+  machine?: string | null;
+  attachCommand?: string | null;
+}
+
+export interface RemoteMachineSummary {
+  alias: string;
+  host: string;
+  port: number;
+  user: string;
+  identityFile?: string;
+  backend: "podman" | "native";
+  maxPeers: number;
+  enabled: boolean;
+  hasToken: boolean;
+  verifySourceIp?: boolean;
+  createdAt: string;
+  activePeers: number;
 }
 
 export interface ComsQueueItem {

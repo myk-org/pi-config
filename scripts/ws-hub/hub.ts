@@ -41,10 +41,17 @@ export interface WsHubSocketLike {
   on(event: string, listener: (...args: any[]) => void): void;
 }
 
+export interface WsHubAuthenticatedRemoteMachine {
+  alias: string;
+  host: string;
+  backend: "podman" | "native";
+}
+
 export interface WsHubConnectionMeta {
   remoteCaller: boolean;
   isLoopback?: boolean;
   token?: WsHubTokenMetadata | null;
+  remoteMachine?: WsHubAuthenticatedRemoteMachine | null;
   remoteAddress?: string;
 }
 
@@ -80,7 +87,9 @@ export interface WsHubRpcContext {
   callerSessionId?: string;
   callerConnId?: string;
   remoteCaller: boolean;
+  isLoopback?: boolean;
   token?: WsHubTokenMetadata | null;
+  remoteMachine?: WsHubAuthenticatedRemoteMachine | null;
   broadcastEvent: (ev: WsHubEventInput) => void;
   callPeerRpc: <T = unknown>(
     targetSessionId: string,
@@ -182,6 +191,7 @@ export interface WsHub {
   hasPeer(sessionId: string): boolean;
   isPeerConnected(sessionId: string): boolean;
   getPeerSessionIds(): string[];
+  disconnectPeersByMachine(machineAlias: string, reason?: string): number;
   handleHttpRoute(url: URL, req: IncomingMessage, res: ServerResponse, ctx: WsHubHttpContext): Promise<boolean>;
   getPeerCount(): number;
   getClientCount(): number;
@@ -280,14 +290,20 @@ function canReplaceExistingPeer(
 
 function buildSessionRecord(msg: WsHubHelloMessage, meta: WsHubConnectionMeta): WsHubSessionRecord {
   const nowIso = new Date().toISOString();
+  const authoritativeRemoteAlias =
+    meta.remoteMachine?.alias ||
+    (meta.token?.remote === true && meta.token.machine ? meta.token.machine : null);
   return {
     sessionId: msg.sessionId,
     project: msg.project,
     cwd: msg.cwd,
     ...(msg.cname !== undefined ? { cname: msg.cname } : {}),
     ...(msg.purpose !== undefined ? { purpose: msg.purpose } : {}),
-    machine: meta.token?.machine || msg.machine || os.hostname(),
-    backend: msg.backend ?? "native",
+    // Authoritatively stamp machine & remote when authenticated via a remote machine token;
+    // never trust client-supplied machine/remote fields on remote connections.
+    machine: authoritativeRemoteAlias ?? (meta.token?.machine || msg.machine || os.hostname()),
+    ...(authoritativeRemoteAlias ? { remote: true } : {}),
+    backend: msg.backend ?? meta.remoteMachine?.backend ?? "native",
     supervised: Boolean(msg.supervised),
     ...(msg.pid !== undefined ? { pid: msg.pid } : {}),
     ...(msg.branch !== undefined ? { branch: msg.branch } : {}),
@@ -578,7 +594,9 @@ export function createWsHub(opts: WsHubOptions = {}): WsHub {
         callerSessionId,
         callerConnId,
         remoteCaller: meta.remoteCaller,
+        isLoopback: meta.isLoopback,
         token: meta.token,
+        remoteMachine: meta.remoteMachine ?? null,
         broadcastEvent,
         callPeerRpc,
         forwardToPeer: (targetSessionId, fwdReq) =>
@@ -739,7 +757,8 @@ export function createWsHub(opts: WsHubOptions = {}): WsHub {
             ws.close(1008, "Token session mismatch");
             return;
           }
-          if (meta.token?.machine && msg.machine && msg.machine !== meta.token.machine) {
+          const isAuthoritativeRemote = Boolean(meta.remoteMachine || meta.token?.remote === true);
+          if (!isAuthoritativeRemote && meta.token?.machine && msg.machine && msg.machine !== meta.token.machine) {
             log.warn("ws_hub_token_machine_mismatch", {
               tokenMachine: meta.token.machine,
               helloMachine: msg.machine,
@@ -1035,6 +1054,26 @@ export function createWsHub(opts: WsHubOptions = {}): WsHub {
     hasPeer: isPeerConnected,
     isPeerConnected,
     getPeerSessionIds: () => Array.from(peers.keys()),
+
+    disconnectPeersByMachine(machineAlias: string, reason = "Remote machine revoked or token rotated"): number {
+      let count = 0;
+      for (const conn of allPeerSockets) {
+        const alias =
+          conn.meta.remoteMachine?.alias ??
+          (conn.meta.token?.remote === true ? conn.meta.token.machine : undefined);
+        if (alias !== machineAlias) continue;
+        count++;
+        try {
+          conn.ws.close(4003, reason);
+        } catch {
+          try { conn.ws.terminate?.(); } catch {}
+        }
+      }
+      if (count > 0) {
+        log.info("ws_hub_disconnected_remote_machine_peers", { machine: machineAlias, count, reason });
+      }
+      return count;
+    },
 
     async handleHttpRoute(
       url: URL,

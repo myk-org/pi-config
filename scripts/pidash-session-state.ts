@@ -1569,6 +1569,8 @@ function registeredSession(parsed: any): SessionInfo {
     comsName: parsed.subagentChild === true ? undefined : (parsed.comsName || undefined),
     comsPurpose: parsed.subagentChild === true ? undefined : (parsed.comsPurpose || undefined),
     comsProject: parsed.subagentChild === true ? undefined : (parsed.comsProject || undefined),
+    ...(parsed.remote === true ? { remote: true } : {}),
+    ...(typeof parsed.machine === "string" && parsed.machine.trim() ? { machine: parsed.machine.trim() } : {}),
     ...(parsed.supervisedPeer === true && parsed.subagentChild !== true ? { supervisedPeer: true } : {}),
     ...(parsed.localhostOnly === true ? { localhostOnly: true } : {}),
     ...(parsed.subagentChild === true ? { subagentChild: true } : {}),

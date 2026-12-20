@@ -21,6 +21,7 @@
  *   15. GET /api/usage?period=all|today|7d|30d&from=YYYY-MM-DD&to=YYYY-MM-DD
  *   16. GET /api/discord
  *   17. GET /api/decision-model?cwd=<repo>
+ *   18. GET /api/machines
  *   +   GET /api/podman-build-status
  *
  * Security & runtime invariants:
@@ -60,6 +61,13 @@ import { readGlobalAfkPresence, resolveGlobalAfkFilePath } from "../extensions/s
 import { createLogger } from "../extensions/shared/logger.ts";
 import { extractAgentDirFromArgv, normalizeAgentDir } from "../extensions/shared/pi-agent-dir-parser.mjs";
 import { MIN_PI_VERSION, getPiVersion } from "../extensions/shared/pi-version.ts";
+import {
+  buildRemoteAttachCommand,
+  normalizeRemoteMachinesList,
+  redactRemoteMachine,
+  type RedactedRemoteMachineRecord,
+  type RemoteMachineRecord,
+} from "../extensions/shared/remote-machines.ts";
 import { ComsRegistry, isRegistryRowAlive, resolveComsDir } from "../extensions/coms/coms-registry.ts";
 import {
   isPeerBusy,
@@ -165,6 +173,7 @@ export const PIDASH_API_ROUTES: ReadonlySet<string> = new Set([
   "/api/usage",
   "/api/discord",
   "/api/decision-model",
+  "/api/machines",
   "/api/podman-build-status",
 ]);
 
@@ -664,7 +673,56 @@ export function collectDiscord(
 
 // ── Domain collectors ───────────────────────────────────────────────
 
-export function collectPeers(deps: PidashApiDeps, projectParam: string | null, cwd?: string) {
+function loadNormalizedRemoteMachines(cwd: string): RemoteMachineRecord[] {
+  try {
+    const raw = getSetting(cwd, "remote_machines");
+    const normalized = normalizeRemoteMachinesList(raw, { mode: "lenient" });
+    return normalized.ok ? normalized.value : [];
+  } catch {
+    return [];
+  }
+}
+
+export interface PidashMachineView extends RedactedRemoteMachineRecord {
+  activePeers: number;
+}
+
+export function collectMachines(
+  deps: PidashApiDeps,
+  cwd: string,
+  opts: { remoteCaller?: boolean } = {},
+): { count: number; machines: PidashMachineView[] } {
+  const now = (deps.now ?? Date.now)();
+  const configured = loadNormalizedRemoteMachines(cwd);
+  const peerCounts = new Map<string, number>();
+  const liveRows = (deps.getLivePeers ? deps.getLivePeers() : []).filter((row) => isRegistryRowAlive(row, now));
+  const countedKeys = new Set<string>();
+  for (const row of liveRows) {
+    if (row.remote === true && row.machine) {
+      const key = `${row.project}::${row.name}`;
+      countedKeys.add(key);
+      peerCounts.set(row.machine, (peerCounts.get(row.machine) ?? 0) + 1);
+    }
+  }
+  for (const client of deps.getPiClients().values()) {
+    const s = client?.session;
+    if (!s || !s.active || s.remote !== true || !s.machine) continue;
+    if (s.comsName && s.comsProject && countedKeys.has(`${s.comsProject}::${s.comsName}`)) continue;
+    peerCounts.set(s.machine, (peerCounts.get(s.machine) ?? 0) + 1);
+  }
+  const machines: PidashMachineView[] = configured.map((m) => ({
+    ...redactRemoteMachine(m, { remoteCaller: opts.remoteCaller }),
+    activePeers: peerCounts.get(m.alias) ?? 0,
+  }));
+  return { count: machines.length, machines };
+}
+
+export function collectPeers(
+  deps: PidashApiDeps,
+  projectParam: string | null,
+  cwd?: string,
+  opts: { remoteCaller?: boolean } = {},
+) {
   const now = (deps.now ?? Date.now)();
   const comsDir = deps.comsDir ?? resolveComsDir(cwd);
   const reg = new ComsRegistry(comsDir);
@@ -708,6 +766,9 @@ export function collectPeers(deps: PidashApiDeps, projectParam: string | null, c
     maxConcurrentPeers = Number(getSetting(cwd ?? deps.defaultCwd ?? process.cwd(), "coms_max_concurrent_peers"));
   } catch { /* default 5 */ }
 
+  const configuredMachines = loadNormalizedRemoteMachines(cwd ?? deps.defaultCwd ?? process.cwd());
+  const machineByAlias = new Map(configuredMachines.map((m) => [m.alias, m]));
+
   const peers = liveAllRows
     .filter((row) => !normalizedProject || row.project === normalizedProject)
     .map((row) => {
@@ -747,6 +808,23 @@ export function collectPeers(deps: PidashApiDeps, projectParam: string | null, c
       const parentSessionId =
         (typeof sup?.parentSessionId === "string" && sup.parentSessionId.trim() ? sup.parentSessionId.trim() : null)
         ?? findClientParentSessionId(row, container);
+      const isRemote = row.remote === true;
+      const machineAlias = typeof row.machine === "string" && row.machine.trim() ? row.machine.trim() : null;
+      let attachCommand: string | null = null;
+      if (isRemote && machineAlias) {
+        const machineRec = machineByAlias.get(machineAlias);
+        if (machineRec) {
+          try {
+            const targetMachine = opts.remoteCaller ? { ...machineRec, identityFile: undefined } : machineRec;
+            attachCommand = buildRemoteAttachCommand(targetMachine, {
+              containerName: container ?? undefined,
+              workspaceDir: row.cwd || undefined,
+            });
+          } catch {
+            attachCommand = null;
+          }
+        }
+      }
 
       return {
         name: row.name,
@@ -765,8 +843,11 @@ export function collectPeers(deps: PidashApiDeps, projectParam: string | null, c
         hostPid,
         container,
         sandbox,
-        supervised,
+        supervised: supervised || isRemote,
         resources,
+        ...(isRemote ? { remote: true } : {}),
+        ...(machineAlias ? { machine: machineAlias } : {}),
+        ...(attachCommand ? { attachCommand } : {}),
         ...(parentSessionId ? { parentSessionId } : {}),
         alive: true,
         startedAt: row.startedAt ?? (typeof sup?.startedAt === "string" ? sup.startedAt : null),
@@ -3593,13 +3674,23 @@ export function createPidashApiRouter(deps: PidashApiDeps) {
         return;
       }
 
+      if (pathname === "/api/machines") {
+        const cwdCheck = url.searchParams.has("cwd") ? resolveRequestedCwd(url, deps) : { ok: true as const, cwd: deps.defaultCwd ?? process.cwd() };
+        if (!cwdCheck.ok) {
+          sendJson(res, 400, { error: cwdCheck.error });
+          return;
+        }
+        sendJson(res, 200, collectMachines(deps, cwdCheck.cwd, { remoteCaller }));
+        return;
+      }
+
       if (pathname === "/api/peers") {
         const cwdCheck = url.searchParams.has("cwd") ? resolveRequestedCwd(url, deps) : { ok: true as const, cwd: deps.defaultCwd ?? process.cwd() };
         if (!cwdCheck.ok) {
           sendJson(res, 400, { error: cwdCheck.error });
           return;
         }
-        const summary = collectPeers(deps, url.searchParams.get("project"), cwdCheck.cwd);
+        const summary = collectPeers(deps, url.searchParams.get("project"), cwdCheck.cwd, { remoteCaller });
         const format = url.searchParams.get("format");
         sendJson(res, 200, format === "array" ? summary.peers : summary);
         return;
@@ -3681,7 +3772,8 @@ export function createPidashApiRouter(deps: PidashApiDeps) {
             collectVersion(),
           ]);
 
-          const peers = collectPeers(deps, projectParam, cwd);
+          const peers = collectPeers(deps, projectParam, cwd, { remoteCaller });
+          const machines = collectMachines(deps, cwd, { remoteCaller });
           const tasksRes = collectTasks(cwd, sessionParam, "all", env);
           const agents = collectAgents(deps, sessionParam, cwd, { remoteCaller });
           const crons = collectCrons(cwd);
@@ -3744,6 +3836,7 @@ export function createPidashApiRouter(deps: PidashApiDeps) {
               sessions: allSessions,
             },
             peers,
+            machines,
             worktrees,
             tasks: tasksRes.ok ? tasksRes.data : null,
             agents,

@@ -74,12 +74,16 @@ const SECRET_KEY_PATTERN = /token|secret|password|auth/i;
 
 /** Return true when a key or its env var looks like a secret that should be masked. */
 export function isSecretSettingKey(key: string, def?: SettingsKeyDef): boolean {
-  return SECRET_KEY_PATTERN.test(key) || (typeof def?.env === "string" && SECRET_KEY_PATTERN.test(def.env));
+  return (
+    def?.secret === true ||
+    SECRET_KEY_PATTERN.test(key) ||
+    (typeof def?.env === "string" && SECRET_KEY_PATTERN.test(def.env))
+  );
 }
 
 /** Mask secret-like string values while leaving non-secret values untouched. */
 export function maskSettingValue(key: string, value: unknown, def?: SettingsKeyDef): unknown {
-  if (def?.type === "string" && isSecretSettingKey(key, def) && typeof value === "string" && value !== "") {
+  if ((!def || def.type === "string") && isSecretSettingKey(key, def) && typeof value === "string" && value !== "") {
     return value.length > 4 ? "••••" + value.slice(-4) : "••••••••";
   }
   return value;
@@ -119,7 +123,7 @@ export function redactInlineCredentials(text: string): string {
  * Persistence paths must never pass their write payloads through this function.
  */
 export function sanitizeSettingValueForModel(key: string, value: unknown, def?: SettingsKeyDef): unknown {
-  if (def?.type === "string" && isSecretSettingKey(key, def)) {
+  if ((!def || def.type === "string") && isSecretSettingKey(key, def) && typeof value === "string") {
     return maskSettingValue(key, value, def);
   }
   if (typeof value === "string") {
@@ -133,6 +137,10 @@ export function sanitizeSettingValueForModel(key: string, value: unknown, def?: 
   if (value !== null && typeof value === "object") {
     const sanitized: Record<string, unknown> = {};
     for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+      if (k === "tokenHash" && typeof v === "string") {
+        sanitized[k] = v ? "sha256:••••" : "";
+        continue;
+      }
       sanitized[k] = sanitizeSettingValueForModel(k, v);
     }
     return sanitized;
@@ -465,6 +473,11 @@ export function formatValue(key: string, value: unknown, def: SettingsKeyDef): s
       if (typeof value === "object" && value !== null && !Array.isArray(value)) {
         const entries = Object.entries(value);
         return entries.length > 0 ? `${entries.length} rule(s)` : "(none)";
+      }
+      return "(none)";
+    case "remote_machines":
+      if (Array.isArray(value)) {
+        return value.length > 0 ? `${value.length} machine(s)` : "(none)";
       }
       return "(none)";
     default:

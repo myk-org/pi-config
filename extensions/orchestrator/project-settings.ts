@@ -44,8 +44,15 @@ import { fileURLToPath } from "node:url";
 import stripJsonComments from "strip-json-comments";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { parseBindAddress } from "../shared/lan-host.js";
+import {
+  normalizeRemoteMachinesList,
+  parseRemoteWsUrl,
+  type RemoteMachineRecord,
+} from "../shared/remote-machines.js";
 import { isThinkingLevel, THINKING_LEVELS, type ThinkingLevel } from "../shared/thinking-levels.js";
 type SettingsKeysSchema = typeof import("../../settings-keys.json");
+
+export type { RemoteMachineRecord };
 
 // ── Injected bootstrap logger (avoids cycle with extensions/shared/logger.ts) ──
 
@@ -94,6 +101,7 @@ type SpecialSettingValueMap = {
   backup_models: string[];
   tool_permissions: ToolPermissions;
   agent_overrides: AgentOverrides;
+  remote_machines: RemoteMachineRecord[];
 };
 
 export type SettingValue<K extends SettingKey> =
@@ -108,7 +116,14 @@ export type SettingValue<K extends SettingKey> =
           : unknown;
 
 export type ProjectSettings = { [K in SettingKey]?: SettingValue<K> };
-export type AnySettingValue = boolean | string | number | string[] | AgentOverrides | ToolPermissions;
+export type AnySettingValue =
+  | boolean
+  | string
+  | number
+  | string[]
+  | AgentOverrides
+  | ToolPermissions
+  | RemoteMachineRecord[];
 export type SettingsScope = "project" | "global";
 export type SettingSource = "P" | "G" | "P+G" | "E" | "D";
 
@@ -123,6 +138,7 @@ export interface SettingsKeyDef {
   strict_digits?: boolean;
   per_key_resolution?: boolean;
   global_only?: boolean;
+  secret?: boolean;
   enum?: string[];
   group?: string;
 }
@@ -964,6 +980,16 @@ export function validateSetting(
         }
         return { ok: true, value: parsed };
       }
+      if (key === "pi_ws_remote_url" && trimmed !== "") {
+        const parsed = parseRemoteWsUrl(trimmed);
+        if (!parsed) {
+          return {
+            ok: false,
+            error: `${key} must be empty or a valid ws:// or wss:// URL without embedded credentials`,
+          };
+        }
+        return { ok: true, value: parsed };
+      }
       if (Array.isArray(def.enum) && def.enum.length > 0 && !def.enum.includes(trimmed)) {
         return { ok: false, error: `${key} must be one of: ${def.enum.join(", ")}` };
       }
@@ -1016,6 +1042,9 @@ export function validateSetting(
 
     case "tool_permissions":
       return validateToolPermissions(key, value, mode);
+
+    case "remote_machines":
+      return normalizeRemoteMachinesList(value, { mode });
 
     default:
       return { ok: false, error: `${key} has unsupported type ${def.type}` };
@@ -1095,6 +1124,15 @@ export function parseSettingInput(key: string, rawValue: string): ValidationResu
         return validateSetting(key, parsed);
       } catch {
         return { ok: false, error: `${key} must be a valid JSON object` };
+      }
+    }
+
+    case "remote_machines": {
+      try {
+        const parsed = JSON.parse(rawValue);
+        return validateSetting(key, parsed);
+      } catch {
+        return { ok: false, error: `${key} must be a valid JSON array of remote machine records` };
       }
     }
 
@@ -2000,11 +2038,13 @@ export interface ResolvedSetting<T = AnySettingValue> {
 export function cloneDefaultValue(def: SettingsKeyDef): AnySettingValue {
   return def.type === "string_list"
     ? (Array.isArray(def.default) ? [...(def.default as string[])] : [])
-    : def.type === "agent_overrides"
-      ? (typeof def.default === "object" && def.default !== null ? { ...(def.default as AgentOverrides) } : {})
-      : def.type === "tool_permissions"
-        ? (typeof def.default === "object" && def.default !== null ? { ...(def.default as ToolPermissions) } : {})
-        : (def.default as AnySettingValue);
+    : def.type === "remote_machines"
+      ? (Array.isArray(def.default) ? (def.default as RemoteMachineRecord[]).map((m) => ({ ...m })) : [])
+      : def.type === "agent_overrides"
+        ? (typeof def.default === "object" && def.default !== null ? { ...(def.default as AgentOverrides) } : {})
+        : def.type === "tool_permissions"
+          ? (typeof def.default === "object" && def.default !== null ? { ...(def.default as ToolPermissions) } : {})
+          : (def.default as AnySettingValue);
 }
 
 /** Return true when `value` is deep-equal to the setting's schema default. */
@@ -2346,6 +2386,26 @@ export function resolveEffectiveOutsideCwdAccess(
 export function getSetting<K extends SettingKey>(cwd: string, key: K): SettingValue<K> {
   const resolved = resolveSetting(cwd, key);
   return (resolved ? resolved.value : false) as SettingValue<K>;
+}
+
+/**
+ * True when this Pi host is configured in remote-hub mode (`pi_ws_remote_url` set in global
+ * settings or `PI_WS_REMOTE_URL` env). In remote-hub mode, Pi connects directly as a `/ws/peer`
+ * to the remote hub and skips spawning all local daemons.
+ */
+export function isRemoteHubMode(cwd: string = process.cwd()): boolean {
+  return Boolean(String(getSetting(cwd, "pi_ws_remote_url") || "").trim());
+}
+
+/**
+ * Return the configured remote-hub target (`{ url, token }`) when `pi_ws_remote_url` is set,
+ * or `null` when operating in standard local-hub mode.
+ */
+export function getRemoteHubConfig(cwd: string = process.cwd()): { url: string; token: string } | null {
+  const url = String(getSetting(cwd, "pi_ws_remote_url") || "").trim();
+  if (!url) return null;
+  const token = String(getSetting(cwd, "pi_ws_remote_token") || "").trim();
+  return { url, token };
 }
 
 /**

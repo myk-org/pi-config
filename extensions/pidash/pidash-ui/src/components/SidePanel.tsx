@@ -13,6 +13,7 @@ import { McpPanel } from "./McpPanel";
 import { QaPanel } from "./QaPanel";
 import { UsagePanel } from "./UsagePanel";
 import { SettingsPanel } from "./SettingsPanel";
+import { MachinesPanel } from "./MachinesPanel";
 
 export type PanelTab = "tasks" | "worktrees" | "coms" | "memory" | "mcp" | "qa" | "usage" | "settings";
 
@@ -171,6 +172,7 @@ export function SidePanel({ session, activeTab, onTabChange, onClose, send, onMe
         {activeTab === "usage" && <UsagePanel session={session} notify={notify} />}
         {activeTab === "settings" && <SettingsPanel sendCmd={sendCmd} onMessage={onMessage} notify={notify} cwd={session.cwd} />}
       </div>
+      <MachinesPanel notify={notify} />
       {toast && (
         <div className={cn(
           "px-3 py-1.5 text-xs border-t",

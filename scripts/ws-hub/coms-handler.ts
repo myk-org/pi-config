@@ -69,6 +69,7 @@ export interface ComsHubPeerCard {
   host_pid?: number;
   instance_id?: string;
   machine: string;
+  remote?: boolean;
   backend: "native" | "podman";
   supervised: boolean;
   context_used_pct: number;
@@ -1177,6 +1178,7 @@ export function createComsHandler(opts: ComsHandlerOptions): ComsDomainHandler {
               ? { instance_id: params.instance_id }
               : {}),
             machine: base?.machine ?? os.hostname(),
+            ...(base?.remote === true ? { remote: true } : {}),
             backend: base?.backend ?? (params.container ? "podman" : "native"),
             supervised: base?.supervised ?? Boolean(params.supervised),
             context_used_pct: typeof params.context_used_pct === "number" ? params.context_used_pct : 0,

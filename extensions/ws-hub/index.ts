@@ -53,7 +53,7 @@ import {
   publishedWsHubRpcHandlers,
   resolveBridgeSessionKey,
 } from "../shared/session-bridge.js";
-import { getSetting } from "../orchestrator/project-settings.js";
+import { getRemoteHubConfig, getSetting, isRemoteHubMode } from "../orchestrator/project-settings.js";
 import { tryResolveMainCheckoutRoot } from "../orchestrator/utils.js";
 
 const log = createLogger("ws-hub");
@@ -231,6 +231,13 @@ function resolvePeerProject(cwd: string): string {
 
 const PI_WS_SERVER_CMD_RE = /(?:^|[\s/\\])scripts[/\\]pi-ws-server\.ts(?:\s|$)/;
 const PI_WS_RUNTIME_BIN_RE = /(?:^|[/\\])(?:node|nodejs|tsx|bun|env)(?:\.exe)?$/i;
+
+function resolveConfiguredRemoteHubTarget(cwd: string): WsHubConnectionTarget | null {
+  const cfg = getRemoteHubConfig(cwd);
+  if (!cfg) return null;
+  const token = cfg.token || process.env.PI_WS_TOKEN?.trim() || undefined;
+  return resolveWsHubConnection({ wsHubUrl: cfg.url, wsHubToken: token });
+}
 
 function resolveExplicitEnvTarget(): WsHubConnectionTarget | null {
   if (!process.env.PI_WS_URL?.trim() && !process.env.PI_WS_HOST?.trim()) return null;
@@ -734,7 +741,7 @@ export function registerWsHub(pi: ExtensionAPI, opts: WsHubExtensionOptions = {}
 
   async function runAutoRespawn(disconnectedClient: WsHubClient): Promise<void> {
     if (disposed || userStopped || client !== disconnectedClient || disconnectedClient.isConnected()) return;
-    if (resolveExplicitEnvTarget()) return;
+    if (isRemoteHubMode(currentCwd(lastCtx)) || resolveExplicitEnvTarget()) return;
     if (hasStoppedMarker()) {
       log.info("pi_ws_auto_respawn_suppressed_by_stop_marker", { stoppedMarkerPath });
       return;
@@ -792,7 +799,7 @@ export function registerWsHub(pi: ExtensionAPI, opts: WsHubExtensionOptions = {}
 
   function scheduleAutoRespawn(disconnectedClient: WsHubClient): void {
     if (disposed || userStopped || client !== disconnectedClient) return;
-    if (resolveExplicitEnvTarget()) return;
+    if (isRemoteHubMode(currentCwd(lastCtx)) || resolveExplicitEnvTarget()) return;
     if (hasStoppedMarker()) {
       log.info("pi_ws_auto_respawn_suppressed_by_stop_marker", { stoppedMarkerPath });
       return;
@@ -816,6 +823,7 @@ export function registerWsHub(pi: ExtensionAPI, opts: WsHubExtensionOptions = {}
     bind: string,
     probeHostOverride?: string,
     wsUrlOverride?: string,
+    tokenOverride?: string,
   ): void {
     if (disposed) return;
     disconnectClient();
@@ -829,6 +837,11 @@ export function registerWsHub(pi: ExtensionAPI, opts: WsHubExtensionOptions = {}
     activeSessionId = sessionId;
     const probeHost = probeHostOverride || resolveConfiguredHostOverride() || resolveLocalProbeHost(bind);
     const url = wsUrlOverride || `ws://${formatHostForUrl(probeHost)}:${port}/ws/peer`;
+    const resolvedToken =
+      tokenOverride?.trim() ||
+      process.env.PI_WS_REMOTE_TOKEN?.trim() ||
+      process.env.PI_WS_TOKEN?.trim() ||
+      undefined;
     const modelId = typeof ctx?.model?.id === "string" ? ctx.model.id : undefined;
     const branch = getGitBranch(cwd) || undefined;
     const isSubagentChild = process.env.PI_SUBAGENT_CHILD === "1";
@@ -844,7 +857,7 @@ export function registerWsHub(pi: ExtensionAPI, opts: WsHubExtensionOptions = {}
 
     const connectedClient = createWsHubClient({
       url,
-      token: process.env.PI_WS_TOKEN?.trim() || undefined,
+      token: resolvedToken,
       hello: {
         sessionId,
         project,
@@ -919,6 +932,17 @@ export function registerWsHub(pi: ExtensionAPI, opts: WsHubExtensionOptions = {}
 
   async function ensureRunningAndConnect(ctx: any, allowSpawn: boolean): Promise<PiWsHealthInfo | null> {
     const cwd = currentCwd(ctx);
+    const remoteHub = resolveConfiguredRemoteHubTarget(cwd);
+    if (remoteHub) {
+      log.info("pi_ws_remote_hub_mode", {
+        url: remoteHub.wsPeerUrl,
+        host: remoteHub.host,
+        port: remoteHub.port,
+        hasToken: Boolean(remoteHub.token),
+      });
+      connectPeer(ctx, remoteHub.port, resolveConfiguredBind(cwd), remoteHub.host, remoteHub.wsPeerUrl, remoteHub.token);
+      return null;
+    }
     const detected = await detectRunning(cwd);
     if (detected) {
       connectPeer(ctx, detected.health.port, detected.health.bind, detected.probeHost, detected.explicitUrl);
@@ -968,6 +992,42 @@ export function registerWsHub(pi: ExtensionAPI, opts: WsHubExtensionOptions = {}
         ctx.ui.notify(text, level);
       }
     };
+
+    const remoteHub = resolveConfiguredRemoteHubTarget(cwd);
+    if (remoteHub) {
+      log.info("pi_ws_action_remote_hub_mode", { action, url: remoteHub.wsPeerUrl });
+      if (action === "status") {
+        const text = `pi-ws-server: remote_hub_mode (target ${remoteHub.wsPeerUrl}, connected=${Boolean(client?.isConnected())}; local daemon disabled).`;
+        return {
+          ok: true,
+          running: Boolean(client?.isConnected()),
+          connected: Boolean(client?.isConnected()),
+          port: remoteHub.port,
+          text,
+        };
+      }
+      if (action === "stop") {
+        userStopped = true;
+        clearRespawnTimer();
+        disconnectClient();
+        const text = `pi-ws-server: remote_hub_mode — disconnected from ${remoteHub.wsPeerUrl} (no local daemon to stop).`;
+        notify(text, "info");
+        return { ok: true, running: false, connected: false, port: null, text };
+      }
+      // start / restart: reconnect directly to the remote hub without spawning any local daemon
+      userStopped = false;
+      clearRespawnTimer();
+      connectPeer(ctx ?? lastCtx, remoteHub.port, resolveConfiguredBind(cwd), remoteHub.host, remoteHub.wsPeerUrl, remoteHub.token);
+      const text = `pi-ws-server: remote_hub_mode — connecting to ${remoteHub.wsPeerUrl} (local daemon spawn skipped).`;
+      notify(text, "info");
+      return {
+        ok: true,
+        running: true,
+        connected: Boolean(client?.isConnected()),
+        port: remoteHub.port,
+        text,
+      };
+    }
 
     if (action === "status") {
       const detected = await detectRunning(cwd);
@@ -1056,7 +1116,7 @@ export function registerWsHub(pi: ExtensionAPI, opts: WsHubExtensionOptions = {}
 
   const unsubSettings = subscribeDaemonSettingsChanged(
     pi,
-    new Set(["pi_ws_port", "pi_ws_bind"]),
+    new Set(["pi_ws_port", "pi_ws_bind", "pi_ws_remote_url", "pi_ws_remote_token"]),
     async () => {
       if (disposed || !lastCtx) return;
       await executeAction("restart", lastCtx, { notifyProgress: false });
@@ -1081,12 +1141,17 @@ export function registerWsHub(pi: ExtensionAPI, opts: WsHubExtensionOptions = {}
     const health = lastHealth;
     if (isInteractive && (reason === "startup" || reason === "reload" || reason === "new")) {
       const cwd = currentCwd(ctx);
-      const bind = health?.bind ?? resolveConfiguredBind(cwd);
-      const port = health?.port ?? resolveConfiguredPort(cwd);
-      const reachable = resolveReachableUrl({ bind, port }).url;
-      const content = health
-        ? `pi-ws-server: running at ${reachable} (bind ${bind})`
-        : `pi-ws-server: stopped (${reachable}, bind ${bind})`;
+      const remoteHub = resolveConfiguredRemoteHubTarget(cwd);
+      const content = remoteHub
+        ? `pi-ws-server: remote_hub_mode (${remoteHub.wsPeerUrl}; local daemons disabled)`
+        : (() => {
+            const bind = health?.bind ?? resolveConfiguredBind(cwd);
+            const port = health?.port ?? resolveConfiguredPort(cwd);
+            const reachable = resolveReachableUrl({ bind, port }).url;
+            return health
+              ? `pi-ws-server: running at ${reachable} (bind ${bind})`
+              : `pi-ws-server: stopped (${reachable}, bind ${bind})`;
+          })();
       try {
         pi.sendMessage({ customType: "pi-ws-status", content, display: true }, { triggerTurn: false });
       } catch (err: any) {

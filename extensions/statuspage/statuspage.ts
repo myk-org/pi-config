@@ -36,7 +36,7 @@ import {
 } from "../shared/lan-host.js";
 import { createLogger } from "../shared/logger.js";
 import { shouldSkipOneshotRegister } from "../shared/oneshot.js";
-import { clearSettingsCache, getSetting, resolveSetting } from "../orchestrator/project-settings.js";
+import { clearSettingsCache, getSetting, isRemoteHubMode, resolveSetting } from "../orchestrator/project-settings.js";
 import {
   buildDaemonQrTooltip,
   clearSlot,
@@ -683,6 +683,16 @@ export function registerStatuspage(pi: ExtensionAPI, opts: StatuspageRegisterOpt
     expectedGen?: number,
   ): Promise<DaemonActionResult> {
     const cwd = ctx?.cwd || process.cwd();
+    if (isRemoteHubMode(cwd)) {
+      log.info("statuspage_spawn_skipped_remote_hub_mode", { cwd });
+      return {
+        ok: false,
+        running: false,
+        port: null,
+        disabled: true,
+        text: "statuspage: skipped in remote_hub_mode (local daemons are disabled).",
+      };
+    }
     stateEpoch++;
     const isStale = () => shutDown || (expectedGen !== undefined && expectedGen !== sessionGen);
     const existing = await detectRunning();
@@ -804,6 +814,20 @@ export function registerStatuspage(pi: ExtensionAPI, opts: StatuspageRegisterOpt
     ctx: any,
     actionOpts?: { notifyProgress?: boolean },
   ): Promise<DaemonActionResult> {
+    const actionCwd = ctx?.cwd || process.cwd();
+    if (isRemoteHubMode(actionCwd)) {
+      log.info("statuspage_action_skipped_remote_hub_mode", { action, cwd: actionCwd });
+      return {
+        ok: action === "status",
+        running: false,
+        port: null,
+        disabled: true,
+        text:
+          action === "status"
+            ? "statuspage: disabled (remote_hub_mode — local daemons are not spawned)."
+            : `statuspage: "${action}" skipped in remote_hub_mode (local daemons are disabled).`,
+      };
+    }
     if (supervisedPeer && action !== "status") {
       return {
         ok: false,
@@ -1074,8 +1098,13 @@ export function registerStatuspage(pi: ExtensionAPI, opts: StatuspageRegisterOpt
     const gen = ++sessionGen;
     stateEpoch++;
     lastCtx = ctx;
-    if (!isStatuspageEnabled(ctx)) return;
     const cwd = getSpCwd(ctx);
+    if (isRemoteHubMode(cwd)) {
+      log.info("statuspage_sync_skipped_remote_hub_mode", { cwd });
+      clearActiveState(ctx);
+      return;
+    }
+    if (!isStatuspageEnabled(ctx)) return;
     const isInteractiveTui = hasInteractiveTui(ctx);
     if (isInteractiveTui) {
       startExternalSync(ctx, gen);

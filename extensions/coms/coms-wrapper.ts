@@ -39,7 +39,18 @@ import { existsSync, mkdirSync, readFileSync, unlinkSync, watch, writeFileSync, 
 import { randomUUID } from "node:crypto";
 import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
-import { getSetting, resolveEffectiveOutsideCwdAccess } from "../orchestrator/project-settings.js";
+import { clearSettingsCache, getSetting, resolveEffectiveOutsideCwdAccess, updateSetting } from "../orchestrator/project-settings.js";
+import { MIN_PI_VERSION } from "../shared/pi-version.js";
+import {
+    mintRemoteMachineToken,
+    normalizeRemoteMachineEntry,
+    normalizeRemoteMachinesList,
+    probeRemoteMachine,
+    redactRemoteMachine,
+    resolveHubProbeUrlForRemote,
+    type RemoteMachineProbeResult,
+    type RemoteMachineRecord,
+} from "../shared/remote-machines.js";
 import {
     isValidPeerContainerName,
     readBuildStatus,
@@ -57,6 +68,7 @@ import {
     formatPeerTable,
     isSupervisorProcess,
     isValidPeerModelToken,
+    killRemoteSupervisedPeer,
     listActiveSupervisedPeers,
     listStoppedSupervisedPeers,
     parsePeerSandboxResources,
@@ -67,12 +79,20 @@ import {
     readActiveSpawnWaiters,
     resolveKillScope,
     resolvePeerScope,
+    resolveRemoteAttachCommand,
+    spawnRemoteSupervisedPeer,
     supervisedPeerKeys,
     supervisionRecordMatchesRow,
     type KillPlanEntry,
     type RegistryRow,
 } from "./coms-peers.js";
 import { openComsPeersOverlay, type RevivePeerOutcome } from "./coms-peers-ui.js";
+import {
+    formatComsMachinesPlainText,
+    openComsMachinesOverlay,
+    type AddRemoteMachineInput,
+    type RemoteMachineView,
+} from "./coms-machines-ui.js";
 import { createTailHistoryReader } from "./coms-history.js";
 import { requestDescribe } from "./coms-describe.js";
 
@@ -727,8 +747,13 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
                       endpoint: selfInfo.endpoint,
                   }
                 : null;
+            const configuredMachines = readConfiguredRemoteMachines(liveCtx?.cwd || process.cwd());
+            const rowsWithAttach = allLiveRows.map((row) => {
+                const attachCommand = resolveRemoteAttachCommand(row, configuredMachines);
+                return attachCommand ? { ...row, attachCommand } : row;
+            });
             const allPayload = buildPidashComsPeersPayload({
-                rows: allLiveRows,
+                rows: rowsWithAttach,
                 cards: runtime.getPeerCards(),
                 supervisedKeys,
                 self: selfObj,
@@ -752,6 +777,8 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
                 cwd: p.cwd || "",
                 stopped: true,
                 supervised: true,
+                ...(p.remote === true ? { remote: true } : {}),
+                ...(p.machine ? { machine: p.machine } : {}),
             }));
             pi.events.emit("pidash:coms-peers", {
                 ...allPayload,
@@ -925,6 +952,7 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
                     }
                     const hubRows = await fetchHubRows(project);
                     const result = killPeers({ name, project }, hubRows);
+                    if (result.pendingRemoteKills) await result.pendingRemoteKills;
                     log.info("pidash_coms_kill", { name, project, killed: result.killed });
                     pi.events.emit("pidash:coms-kill-result", {
                         requestId: req?.requestId,
@@ -1705,6 +1733,13 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
         };
     };
 
+    const readConfiguredRemoteMachines = (cwdOverride?: string): RemoteMachineRecord[] => {
+        const cwd = cwdOverride || liveCtx?.cwd || process.cwd();
+        const raw = getSetting(cwd, "remote_machines");
+        const normalized = normalizeRemoteMachinesList(raw, { mode: "lenient" });
+        return normalized.ok ? normalized.value : [];
+    };
+
     const comsCmdHandler = async (_args: string, ctx: any) => {
         log.debug("coms_command_open", { hasUI: !!ctx?.hasUI, browser: isBrowserDispatch(ctx), active });
         const initialHubRows = await fetchHubRows();
@@ -1724,6 +1759,7 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
                     project: scope === "all" ? undefined : ownProject(),
                 });
             },
+            listMachines: () => readConfiguredRemoteMachines(ctx?.cwd),
             revivePeer,
             listActivityEvents: (scope) => {
                 const allLive = attachCreatedBy(cachedHubRows);
@@ -1770,6 +1806,177 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
     pi.registerCommand("coms", {
         description: "Open the coms peers TUI overlay (r revive, 1/2 activity log, f scope, q queue, m message, x/X kill)",
         handler: comsCmdHandler,
+    });
+
+    const comsMachinesCmdHandler = async (_args: string, ctx: any) => {
+        const cwd = ctx?.cwd || liveCtx?.cwd || process.cwd();
+        const getHub = () => {
+            const client = runtime.getWsHubClient();
+            return client?.isConnected() ? client : null;
+        };
+
+        const listMachines = async (): Promise<RemoteMachineView[]> => {
+            const hub = getHub();
+            if (hub) {
+                try {
+                    const res = await hub.rpc<{ machines?: RemoteMachineView[] }>("machines", "list", {});
+                    if (Array.isArray(res?.machines)) return res.machines;
+                } catch { /* fallback to local global settings */ }
+            }
+            clearSettingsCache();
+            const configured = readConfiguredRemoteMachines(cwd);
+            const liveRows = (await fetchHubRows("*")) ?? cachedHubRows;
+            const counts = new Map<string, number>();
+            for (const row of liveRows) {
+                if (row.remote === true && row.machine) {
+                    counts.set(row.machine, (counts.get(row.machine) ?? 0) + 1);
+                }
+            }
+            return configured.map((m) => ({
+                ...redactRemoteMachine(m, { remoteCaller: false }),
+                activePeers: counts.get(m.alias) ?? 0,
+            }));
+        };
+
+        if (!hasInteractiveTui(ctx) || isBrowserDispatch(ctx)) {
+            const machines = await listMachines();
+            try { ctx?.ui?.notify?.(formatComsMachinesPlainText(machines), "info"); } catch {}
+            return;
+        }
+
+        await openComsMachinesOverlay(ctx, {
+            listMachines,
+            addMachine: async (input: AddRemoteMachineInput) => {
+                const hub = getHub();
+                if (hub) {
+                    try {
+                        const res = await hub.rpc<{ ok: boolean; machine: any; plaintextToken: string }>("machines", "add", { ...input });
+                        if (res?.ok && res.machine && res.plaintextToken) {
+                            return { ok: true, machine: res.machine, plaintextToken: res.plaintextToken };
+                        }
+                    } catch (err) {
+                        return { ok: false, error: err instanceof Error ? err.message : String(err) };
+                    }
+                }
+                clearSettingsCache();
+                const current = readConfiguredRemoteMachines(cwd);
+                if (current.some((m) => m.alias === input.alias)) {
+                    return { ok: false, error: `Remote machine "${input.alias}" already exists` };
+                }
+                const { plaintextToken, tokenHash } = mintRemoteMachineToken();
+                const normalized = normalizeRemoteMachineEntry({
+                    ...input,
+                    enabled: true,
+                    tokenHash,
+                    createdAt: new Date().toISOString(),
+                });
+                if (!normalized.ok) return { ok: false, error: normalized.error };
+                const saved = updateSetting(cwd, "global", "remote_machines", [...current, normalized.value]);
+                if (!saved.ok) return { ok: false, error: saved.error };
+                return { ok: true, machine: redactRemoteMachine(normalized.value), plaintextToken };
+            },
+            probeMachine: async (alias: string): Promise<RemoteMachineProbeResult> => {
+                const hub = getHub();
+                if (hub) {
+                    try {
+                        return await hub.rpc<RemoteMachineProbeResult>("machines", "probe", { alias }, { timeoutMs: 25_000 });
+                    } catch { /* fallback to local SSH probe */ }
+                }
+                clearSettingsCache();
+                const machine = readConfiguredRemoteMachines(cwd).find((m) => m.alias === alias);
+                const hubBind = String(getSetting(cwd, "pi_ws_bind") || "127.0.0.1");
+                const hubPort = Number(getSetting(cwd, "pi_ws_port")) || 19192;
+                const probeTarget = resolveHubProbeUrlForRemote({ bind: hubBind, port: hubPort });
+                const hubProbeUrl = probeTarget.ok ? probeTarget.probeUrl : `http://${hubBind}:${hubPort}/api/health`;
+                if (!machine) {
+                    return {
+                        ok: false,
+                        alias,
+                        backend: "podman",
+                        sshOk: false,
+                        backendOk: false,
+                        reverseHubOk: false,
+                        hubProbeUrl,
+                        versions: {},
+                        errors: [`Remote machine "${alias}" not found`],
+                        latencyMs: 0,
+                    };
+                }
+                return await probeRemoteMachine(machine, hubProbeUrl, { minPiVersion: MIN_PI_VERSION, logger: log });
+            },
+            setMachineEnabled: async (alias: string, enabled: boolean) => {
+                const hub = getHub();
+                if (hub) {
+                    try {
+                        const res = await hub.rpc<{ ok: boolean; machine: any; disconnectedPeers?: number }>("machines", "set_enabled", { alias, enabled });
+                        if (res?.ok && res.machine) {
+                            return { ok: true, machine: res.machine, disconnectedPeers: res.disconnectedPeers ?? 0 };
+                        }
+                    } catch (err) {
+                        return { ok: false, error: err instanceof Error ? err.message : String(err) };
+                    }
+                }
+                clearSettingsCache();
+                const current = readConfiguredRemoteMachines(cwd);
+                const idx = current.findIndex((m) => m.alias === alias);
+                if (idx === -1) return { ok: false, error: `Remote machine "${alias}" not found` };
+                const updated: RemoteMachineRecord = { ...current[idx]!, enabled };
+                const next = [...current];
+                next[idx] = updated;
+                const saved = updateSetting(cwd, "global", "remote_machines", next);
+                if (!saved.ok) return { ok: false, error: saved.error };
+                return { ok: true, machine: redactRemoteMachine(updated), disconnectedPeers: 0 };
+            },
+            rotateMachineToken: async (alias: string) => {
+                const hub = getHub();
+                if (hub) {
+                    try {
+                        const res = await hub.rpc<{ ok: boolean; machine: any; plaintextToken: string; disconnectedPeers?: number }>("machines", "rotate_token", { alias });
+                        if (res?.ok && res.machine && res.plaintextToken) {
+                            return { ok: true, machine: res.machine, plaintextToken: res.plaintextToken, disconnectedPeers: res.disconnectedPeers ?? 0 };
+                        }
+                    } catch (err) {
+                        return { ok: false, error: err instanceof Error ? err.message : String(err) };
+                    }
+                }
+                clearSettingsCache();
+                const current = readConfiguredRemoteMachines(cwd);
+                const idx = current.findIndex((m) => m.alias === alias);
+                if (idx === -1) return { ok: false, error: `Remote machine "${alias}" not found` };
+                const { plaintextToken, tokenHash } = mintRemoteMachineToken();
+                const updated: RemoteMachineRecord = { ...current[idx]!, tokenHash };
+                const next = [...current];
+                next[idx] = updated;
+                const saved = updateSetting(cwd, "global", "remote_machines", next);
+                if (!saved.ok) return { ok: false, error: saved.error };
+                return { ok: true, machine: redactRemoteMachine(updated), plaintextToken, disconnectedPeers: 0 };
+            },
+            removeMachine: async (alias: string) => {
+                const hub = getHub();
+                if (hub) {
+                    try {
+                        const res = await hub.rpc<{ ok: boolean; alias: string; revokedTokens?: number; disconnectedPeers?: number }>("machines", "remove", { alias });
+                        if (res?.ok) {
+                            return { ok: true, alias, revokedTokens: res.revokedTokens ?? 0, disconnectedPeers: res.disconnectedPeers ?? 0 };
+                        }
+                    } catch (err) {
+                        return { ok: false, error: err instanceof Error ? err.message : String(err) };
+                    }
+                }
+                clearSettingsCache();
+                const current = readConfiguredRemoteMachines(cwd);
+                const next = current.filter((m) => m.alias !== alias);
+                if (next.length === current.length) return { ok: false, error: `Remote machine "${alias}" not found` };
+                const saved = updateSetting(cwd, "global", "remote_machines", next);
+                if (!saved.ok) return { ok: false, error: saved.error };
+                return { ok: true, alias, revokedTokens: 0, disconnectedPeers: 0 };
+            },
+        });
+    };
+
+    pi.registerCommand("coms-machines", {
+        description: "Manage remote machine pool (add, probe SSH/hub, enable/disable, rotate token, remove)",
+        handler: comsMachinesCmdHandler,
     });
 
     interface SessionReloadResultItem {
@@ -2102,7 +2309,7 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
             include_explicit: params.includeExplicit === true,
             count: rows.length,
         });
-        if (rows.length > 0) return { rows, text: formatPeerTable(rows) };
+        if (rows.length > 0) return { rows, text: formatPeerTable(rows, readConfiguredRemoteMachines()) };
         const scope = params.project ? `project "${params.project}"` : "any project";
         const sought = params.name ? `peer "${params.name}"` : "peers";
         const hint = params.project ? " Pass project:\"*\" for every project on this machine." : "";
@@ -2182,20 +2389,65 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
         provider?: string | null;
         model?: string | null;
         sandbox?: "off" | "podman" | null;
+        machine?: string | null;
         wakeOnJoin?: boolean;
         onSpawnFailure?: () => void;
         tagWaitlistOnCap?: boolean;
         waitlistSessionId?: string | null;
     }): Promise<{ ok: true; pid: number | null; building?: boolean; message: string } | { ok: false; pid: null; message: string }> => {
+        const resolvedProject = params.project ?? ownProject();
+        const resolvedCwd = params.cwd ?? (liveCtx?.cwd || process.cwd());
+        const trimmedName = (params.cname ?? "").trim();
+        const requestedMachine = (params.machine ?? "").trim();
+
+        // #1895: Remote machine spawn path (SSH -F /dev/null, per-machine maxPeers, config sync, HTTPS clone, lease watchdog)
+        if (requestedMachine) {
+            const machines = getSetting(resolvedCwd, "remote_machines");
+            const hubBind = String(getSetting(resolvedCwd, "pi_ws_bind") || "127.0.0.1");
+            const hubPort = Number(getSetting(resolvedCwd, "pi_ws_port")) || 19192;
+            const hubConn = resolveWsHubConnection({
+                wsHubUrl: options.wsHubUrl,
+                wsHubToken: options.wsHubToken,
+            });
+            const localHubHttpBaseUrl = hubConn?.httpBaseUrl ?? `http://127.0.0.1:${hubPort}`;
+            const liveRows = (await fetchHubRows("*")) ?? cachedHubRows;
+            const remoteRes = await spawnRemoteSupervisedPeer({
+                cname: trimmedName,
+                project: resolvedProject,
+                cwd: resolvedCwd,
+                purpose: params.purpose,
+                provider: params.provider,
+                model: params.model,
+                machineAlias: requestedMachine,
+                machines: Array.isArray(machines) ? machines : [],
+                activeHubRows: liveRows,
+                hubBind,
+                hubPort,
+                localHubHttpBaseUrl,
+                agentDir: resolvePiAgentDir(),
+                peersDir: getRegistry().peersDir(),
+                podmanCpus: Number(getSetting(resolvedCwd, "coms_peer_sandbox_cpus")) || 4,
+                podmanMemory: String(getSetting(resolvedCwd, "coms_peer_sandbox_memory") || "4g"),
+                podmanPidsLimit: Number(getSetting(resolvedCwd, "coms_peer_sandbox_pids_limit")) || 512,
+                createdBy: "agent",
+                parentSessionId: params.waitlistSessionId ?? resolveWaiterSessionId(),
+            });
+            if (!remoteRes.ok) {
+                params.onSpawnFailure?.();
+                return remoteRes;
+            }
+            if (params.wakeOnJoin !== false && trimmedName.length > 0) {
+                runtime.markPendingSpawnedPeer(resolvedProject, trimmedName);
+            }
+            return { ok: true, pid: remoteRes.pid, message: remoteRes.message };
+        }
+
         const here = path.dirname(fileURLToPath(import.meta.url));
         const supervisor = [
             path.join(here, "..", "..", "scripts", "coms-peer-supervisor.mjs"),
             path.join(resolvePiAgentDir(), "npm", "node_modules", "pi-orchestrator-config", "scripts", "coms-peer-supervisor.mjs"),
             path.join(liveCtx?.cwd || process.cwd(), "scripts", "coms-peer-supervisor.mjs"),
         ].map(candidate => path.resolve(candidate)).find(candidate => existsSync(candidate)) ?? "";
-        const resolvedProject = params.project ?? ownProject();
-        const resolvedCwd = params.cwd ?? (liveCtx?.cwd || process.cwd());
-        const trimmedName = (params.cname ?? "").trim();
 
         const maxConcurrentPeers = readMaxConcurrentPeers(resolvedCwd);
 
@@ -2492,7 +2744,7 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
     const killPeers = (
         params: { name?: string; project?: string; all?: boolean },
         hubRows?: RegistryRow[] | null,
-    ): { text: string; killed: number } => {
+    ): { text: string; killed: number; pendingRemoteKills?: Promise<void> } => {
         const records = readSupervisionRecords();
         const rows = attachCreatedBy(hubRows ?? cachedHubRows, records);
         const plan = planPeerKills({
@@ -2510,11 +2762,60 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
         if (plan.length === 0) {
             return { text: params.name ? `No peer matches "${params.name}"${params.project ? ` in ${params.project}` : ""}.` : "Nothing to kill.", killed: 0 };
         }
-        for (const entry of plan.filter((e) => e.reason !== "supervisor" && e.reason !== "peer")) {
+        for (const entry of plan.filter((e) => e.reason !== "supervisor" && e.reason !== "peer" && e.reason !== "remote")) {
             log.debug("coms_peer_kill_skipped", { name: entry.name, project: entry.project, reason: entry.reason });
         }
         const killed: string[] = [];
+        const remoteKillPromises: Promise<void>[] = [];
+        const configuredMachines = getSetting(liveCtx?.cwd || process.cwd(), "remote_machines");
+        const hubConn = resolveWsHubConnection({
+            wsHubUrl: options.wsHubUrl,
+            wsHubToken: options.wsHubToken,
+        });
+        const localHubHttpBaseUrl = hubConn?.httpBaseUrl ?? null;
+
         for (const entry of plan) {
+            if (entry.remote === true && entry.machine) {
+                const liveRow = rows.find((r) => r.name === entry.name && r.project === entry.project);
+                if (liveRow) persistPeerSessionForRevive(liveRow);
+                const machineRec = Array.isArray(configuredMachines)
+                    ? configuredMachines.find((m) => m.alias === entry.machine)
+                    : undefined;
+                const activeHub = runtime.getWsHubClient();
+                const remoteWork = (async () => {
+                    // Best-effort graceful WS shutdown RPC before SSH hard kill
+                    if (activeHub?.isConnected() && liveRow?.comsSessionId) {
+                        try {
+                            await activeHub.rpc("coms", "shutdown", {
+                                name: entry.name,
+                                project: entry.project,
+                                reason: "coms_peer_kill",
+                            }, { targetSessionId: liveRow.comsSessionId, timeoutMs: 2_000 });
+                        } catch {
+                            /* fall through to SSH kill + token revocation */
+                        }
+                    }
+                    await killRemoteSupervisedPeer(entry, machineRec, {
+                        localHubHttpBaseUrl,
+                        peersDir: getRegistry().peersDir(),
+                    });
+                })();
+                remoteKillPromises.push(remoteWork);
+                runtime.markPeerKilled({ name: entry.name, project: entry.project });
+                killed.push(
+                    entry.container
+                        ? `${entry.name}·${entry.project} (${entry.machine}:${entry.container})`
+                        : `${entry.name}·${entry.project} (${entry.machine})`,
+                );
+                log.info("coms_peer_kill_remote", {
+                    name: entry.name,
+                    project: entry.project,
+                    machine: entry.machine,
+                    remotePid: entry.remotePid ?? null,
+                    container: entry.container ?? null,
+                });
+                continue;
+            }
             if (entry.signalPid === null && !entry.container) continue;
             const liveRow = rows.find((r) => r.name === entry.name && r.project === entry.project);
             if (liveRow) persistPeerSessionForRevive(liveRow);
@@ -2538,7 +2839,11 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
         if (killed.length === 0) return { text: "Nothing to kill: no supervised peer matched (see logs for why).", killed: 0 };
         peerSlotWaitlist.checkNow("peer_kill");
         peerSlotWaitlist.scheduleCheck("peer_kill_settle");
-        return { text: `Stopped: ${killed.join(", ")}`, killed: killed.length };
+        return {
+            text: `Stopped: ${killed.join(", ")}`,
+            killed: killed.length,
+            ...(remoteKillPromises.length > 0 ? { pendingRemoteKills: Promise.all(remoteKillPromises).then(() => undefined) } : {}),
+        };
     };
 
     try {
@@ -2608,6 +2913,7 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
                     project: Type.Optional(Type.String({ description: "Project namespace (default: this project)" })),
                     cwd: Type.Optional(Type.String({ description: "Working directory (default: this cwd)" })),
                     model: Type.Optional(Type.String({ description: "Optional model override as 'provider/model-id' or bare 'model-id' (validated against the model registry; call list_models first). Bare model-id inherits the caller's active provider when available, else unique match." })),
+                    machine: Type.Optional(Type.String({ description: "Optional configured remote machine alias from global remote_machines (spawns peer remotely over SSH -F /dev/null with lease watchdog)." })),
                 }),
                 async execute(_id: string, params: any, _signal?: any, _onUpdate?: any, ctx?: any) {
                     if (isHeadlessChildSession()) {
@@ -2636,6 +2942,7 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
                         provider: modelRes.provider,
                         model: modelRes.model,
                         sandbox: params?.sandbox,
+                        machine: params?.machine,
                         tagWaitlistOnCap: true,
                         waitlistSessionId: resolveWaiterSessionId(useCtx),
                     });
@@ -2671,6 +2978,7 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
                     if (scope.refused) return { content: [{ type: "text" as const, text: scope.refused }], details: { ok: false, killed: 0 } as { ok: boolean; killed: number; blocked?: boolean } };
                     const hubRows = await fetchHubRows(scope.project ?? undefined);
                     const result = killPeers(scope, hubRows);
+                    if (result.pendingRemoteKills) await result.pendingRemoteKills;
                     return { content: [{ type: "text" as const, text: result.text }], details: { ok: result.killed > 0, killed: result.killed } as { ok: boolean; killed: number; blocked?: boolean } };
                 },
             });

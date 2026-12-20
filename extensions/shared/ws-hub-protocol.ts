@@ -12,12 +12,12 @@ export const MAX_WS_HUB_FRAME_BYTES = 16 * 1024 * 1024;
 /** Exit code emitted by supervised COMS peers when requesting a clean supervisor `--continue` restart on `session.reload`. */
 export const WS_HUB_PEER_RELOAD_EXIT_CODE = 75;
 
-export type WsHubDomain = "session" | "runtime" | "task" | "coms" | "diff" | "confirm";
+export type WsHubDomain = "session" | "runtime" | "task" | "coms" | "diff" | "confirm" | "machines";
 export type WsHubBackend = "native" | "podman";
 export type WsHubRole = "peer" | "client";
 export type WsHubSessionStatus = "idle" | "working" | "waiting_for_input";
 
-export const WS_HUB_DOMAINS: readonly WsHubDomain[] = ["session", "runtime", "task", "coms", "diff", "confirm"] as const;
+export const WS_HUB_DOMAINS: readonly WsHubDomain[] = ["session", "runtime", "task", "coms", "diff", "confirm", "machines"] as const;
 const WS_HUB_DOMAIN_SET = new Set<string>(WS_HUB_DOMAINS);
 const WS_HUB_STATUS_SET = new Set<string>(["idle", "working", "waiting_for_input"]);
 
@@ -28,6 +28,8 @@ export interface WsHubSessionRecord {
   cname?: string;
   purpose?: string;
   machine: string;
+  /** Authoritatively stamped `true` by the hub when authenticated via a remote machine token. */
+  remote?: boolean;
   backend: WsHubBackend;
   supervised: boolean;
   pid?: number;

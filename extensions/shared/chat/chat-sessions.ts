@@ -37,6 +37,10 @@ export interface SessionSummary {
   name?: string;
   /** Set for async subagent sessions so they can be labelled. */
   agentType?: string;
+  /** True when the session runs on a remote machine (#1895). */
+  remote?: boolean;
+  /** Configured remote machine alias when `remote === true` (#1895). */
+  machine?: string | null;
 }
 
 export interface SessionPage {
@@ -88,23 +92,31 @@ export function checkoutName(session: SessionSummary): string {
  * name is its first user message ("local run is running, watch it…") and tells
  * you nothing about which project it belongs to. The name follows as context.
  */
+function remoteSessionBadge(session: Pick<SessionSummary, "remote" | "machine">): string {
+  if (session.remote !== true) return "";
+  const alias = typeof session.machine === "string" ? session.machine.trim() : "";
+  return alias ? ` [remote · ${alias}]` : " [remote]";
+}
+
 export function sessionLabel(session: SessionSummary): string {
   const checkout = checkoutName(session);
+  const remote = remoteSessionBadge(session);
   const agent = session.agentType ? ` (${session.agentType})` : "";
   const name = session.name ? ` — ${session.name}` : "";
-  return truncateLine(`${checkout}${agent}${name}`, 80);
+  return truncateLine(`${checkout}${remote}${agent}${name}`, 80);
 }
 
 export function sessionLine(session: SessionSummary, index: number, watched: boolean): string {
   const state = session.active ? (session.working ? "[active] " : "[idle] ") : "[idle] ";
   const checkout = checkoutName(session);
+  const remote = remoteSessionBadge(session);
   const agent = session.agentType ? ` (${session.agentType})` : "";
   // The name is the session's first user message: useful, but second.
   const name = session.name ? ` — ${truncateLine(session.name, 44)}` : "";
   const model = session.model ? ` — ${session.model}` : "";
   const branch = session.branch ? ` (${session.branch})` : "";
   const marker = watched ? " **← watching**" : "";
-  return `${state} **${index}.** 📁 **${checkout}**${agent}${name}${model}${branch}${marker}`;
+  return `${state} **${index}.** 📁 **${checkout}**${remote}${agent}${name}${model}${branch}${marker}`;
 }
 
 /**

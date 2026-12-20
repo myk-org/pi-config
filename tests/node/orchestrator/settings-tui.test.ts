@@ -86,7 +86,7 @@ describe("detectSource & CATEGORIES schema integrity", () => {
     const seen = new Set<string>();
     const validTypes = new Set([
       "bool", "bool_enable", "bool_or_string", "string", "int",
-      "port", "number", "agent_overrides", "string_list", "tool_permissions",
+      "port", "number", "agent_overrides", "string_list", "tool_permissions", "remote_machines",
     ]);
     for (const cat of CATEGORIES) {
       for (const key of cat.keys) {
@@ -141,6 +141,7 @@ describe("formatValue, parseRawValue, and secret prefill", () => {
         else if (key === "advisor_model") val = "google/gemini-2.5-flash";
         else if (key === "coms_peer_sandbox_memory") val = "8g";
         else if (key.endsWith("_bind")) val = "0.0.0.0";
+        else if (key === "pi_ws_remote_url") val = "ws://hub.example.com:3333/ws";
         else if (def.type === "int") {
           const min = def.min ?? 1;
           const max = def.max ?? min + 10;

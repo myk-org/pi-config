@@ -109,9 +109,16 @@ export interface SpawnOptions {
   log: (msg: string) => void;
   /** Override jiti lookup (tests). Default: findJitiPath(). */
   resolveJiti?: () => string | undefined;
+  /** Explicit remote-hub mode flag (skips local daemon spawn cleanly). */
+  remoteHubMode?: boolean;
 }
 
 export function spawnDaemon(opts: SpawnOptions): void {
+  if (opts.remoteHubMode === true || Boolean(process.env.PI_WS_REMOTE_URL?.trim())) {
+    log.info("daemon_spawn_skipped_remote_hub_mode", { serverScript: opts.serverScript });
+    opts.log(`remote_hub_mode: skipping local daemon spawn (${opts.serverScript})`);
+    return;
+  }
   const serverPath = path.resolve(
     path.dirname(fileURLToPath(import.meta.url)),
     "..", "..", "scripts", opts.serverScript,
@@ -606,6 +613,8 @@ export interface DaemonClientAdapter<TConnectData = void> {
   getDisplayUrl?: (port: number, ctx?: any) => string;
   /** Dynamic enable predicate (evaluated fresh on connect, commands, and live settings updates). */
   isEnabled?: (ctx?: any) => boolean;
+  /** True when Pi is in remote-hub mode (`pi_ws_remote_url` set) and must never spawn/attach local daemons. */
+  isRemoteHubMode?: (ctx?: any) => boolean;
   /** Unref pending and open HTTP/WebSocket sockets so optional attach-only clients never block process exit. */
   unrefSocket?: boolean;
   /** Optional readiness guard before `connect()` runs (e.g. pidiff requires `lockDir`). */
@@ -736,6 +745,8 @@ export function createDaemonClient<TConnectData = void>(
   };
   const resolvePort = (ctx?: any): number | undefined => adapter.getPort ? adapter.getPort(ctx) : adapter.port;
   const resolveEnabled = (ctx?: any): boolean => (adapter.isEnabled ? adapter.isEnabled(ctx) : true);
+  const resolveRemoteHubMode = (ctx?: any): boolean =>
+    Boolean(adapter.isRemoteHubMode?.(ctx) || process.env.PI_WS_REMOTE_URL?.trim());
   const createWs = adapter.createWebSocket ?? defaultCreateWebSocket;
   const unrefSocket = adapter.unrefSocket === true;
   const probeHealth = (port: number, ctx?: any): Promise<boolean> =>
@@ -921,6 +932,10 @@ export function createDaemonClient<TConnectData = void>(
   }
 
   async function connect(ctx: any, knownReadyPort?: number): Promise<void> {
+    if (resolveRemoteHubMode(ctx)) {
+      adapter.log.info("daemon_connect_skipped_remote_hub_mode", { daemon: adapter.name });
+      return;
+    }
     if (connected || shuttingDown || !resolveEnabled(ctx)) return;
     if (!isLiveExtensionCtx(ctx)) {
       adapter.log.debug("connect() skipped — stale ctx");
@@ -1090,6 +1105,25 @@ export function createDaemonClient<TConnectData = void>(
     ctx: any,
     opts?: { notifyProgress?: boolean },
   ): Promise<DaemonActionResult> {
+    if (resolveRemoteHubMode(ctx)) {
+      adapter.log.info("daemon_action_skipped_remote_hub_mode", { daemon: adapter.name, action });
+      if (action === "status") {
+        return {
+          ok: true,
+          running: false,
+          connected: false,
+          disabled: true,
+          text: `${adapter.name}: disabled (remote_hub_mode — connected to remote pi-ws-server hub; local daemons are not spawned).`,
+        };
+      }
+      return {
+        ok: false,
+        running: false,
+        connected: false,
+        disabled: true,
+        text: `${adapter.name}: "${action}" skipped in remote_hub_mode (connected to remote pi-ws-server hub; local daemons are disabled).`,
+      };
+    }
     if (adapter.beforeCommand?.(action, ctx) === false) {
       return {
         ok: false,

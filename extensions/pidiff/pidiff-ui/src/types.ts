@@ -34,6 +34,8 @@ export interface Worktree {
   sandbox?: "podman";
   containerName?: string;
   peerName?: string;
+  remote?: boolean;
+  machine?: string | null;
 }
 
 export interface PiSession {
@@ -46,6 +48,8 @@ export interface PiSession {
   sandbox?: "podman";
   containerName?: string;
   peerName?: string;
+  remote?: boolean;
+  machine?: string | null;
 }
 
 export interface ReviewCommentReply {

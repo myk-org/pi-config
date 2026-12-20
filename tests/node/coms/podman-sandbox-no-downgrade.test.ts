@@ -107,7 +107,7 @@ describe("Podman sandbox sole-authority enforcement (#1569)", () => {
     writeGlobalSettings({ coms_peer_sandbox: "podman" });
     const { pi, tools } = makeFakePi();
     registerComs(pi, { comsDir, registerSignalHandlers: false, resolvePodmanImage: okImageResolver(), spawnProcess: spawnStub });
-    assert.deepEqual(Object.keys(tools.get("coms_peer_spawn")!.parameters?.properties ?? {}).sort(), ["cname", "cwd", "model", "project", "purpose"]);
+    assert.deepEqual(Object.keys(tools.get("coms_peer_spawn")!.parameters?.properties ?? {}).sort(), ["cname", "cwd", "machine", "model", "project", "purpose"]);
 
     const r1 = await tools.get("coms_peer_spawn")!.execute("tc-1", { cname: "p1", project: "demo", cwd: repoDir, sandbox: "off" });
     assert.equal(r1.details?.ok, true);

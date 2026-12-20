@@ -2210,6 +2210,8 @@ export function setupDiscordBot(opts: {
       working: session.working,
       name: session.name,
       agentType: session.agentType,
+      ...(session.remote === true ? { remote: true } : {}),
+      ...(typeof session.machine === "string" && session.machine.trim() ? { machine: session.machine.trim() } : {}),
     }));
   }
 

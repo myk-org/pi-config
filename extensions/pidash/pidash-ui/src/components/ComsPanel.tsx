@@ -48,6 +48,8 @@ function formatPeerCopyText(p: ComsPeer): string {
   }
   if (activeModel) lines.push(`Model: ${activeModel}`);
   if (requestedModel && requestedModel !== activeModel) lines.push(`Requested model: ${requestedModel}`);
+  if (p.remote) lines.push(`Remote: ${p.machine ? `remote · ${p.machine}` : "remote"}`);
+  if (p.attachCommand) lines.push(`Attach: ${p.attachCommand}`);
   if (p.purpose) lines.push(`Purpose: ${p.purpose}`);
   if (p.cwd) lines.push(`CWD: ${p.cwd}`);
   if (p.supervised) lines.push("Supervised: yes");
@@ -426,6 +428,16 @@ export function ComsPanel({ sendCmd, sendRaw, onMessage, notify, sessions = [], 
                       💻
                     </span>
                   )}
+                  {p.remote && (
+                    <span
+                      data-testid="coms-peer-remote-badge"
+                      data-machine={p.machine ?? ""}
+                      className="px-1 py-0 text-[9px] rounded border border-indigo-500/40 bg-indigo-500/10 text-indigo-700 dark:text-indigo-300 shrink-0 max-w-[9rem] truncate"
+                      title={p.machine ? `Remote machine: ${p.machine}` : "Remote peer"}
+                    >
+                      {p.machine ? `remote · ${p.machine}` : "remote"}
+                    </span>
+                  )}
                   {p.supervised && (
                     <span className="px-1 py-0 text-[9px] rounded border border-border bg-muted text-muted-foreground shrink-0">
                       supervised
@@ -465,6 +477,22 @@ export function ComsPanel({ sendCmd, sendRaw, onMessage, notify, sessions = [], 
                   )}
                   {!peerSession && <span className="opacity-80"> · no local session</span>}
                 </div>
+                {p.remote && p.attachCommand && (
+                  <div
+                    data-testid="coms-peer-remote-attach"
+                    className="mt-1 flex items-center gap-1 rounded bg-muted/50 border border-border/70 px-1.5 py-0.5 min-w-0"
+                  >
+                    <code className="text-[9px] text-muted-foreground truncate flex-1" title={p.attachCommand}>
+                      {p.attachCommand}
+                    </code>
+                    <CopyButton
+                      text={p.attachCommand}
+                      label="Copy SSH"
+                      title={`Copy SSH attach command for ${p.name}`}
+                      onCopied={() => notify(`Copied SSH attach command for ${p.name}`)}
+                    />
+                  </div>
+                )}
               </div>
 
               {isConfirmingKill && p.supervised && (
