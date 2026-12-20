@@ -18,7 +18,7 @@ import { promisify } from "node:util";
 import stripJsonComments from "strip-json-comments";
 import { formatWorkloadSuffix, type PeerWorkloadCounts } from "./coms-workload.js";
 import { sanitizePeerText } from "./peer-text.js";
-import { createLogger } from "../shared/logger.js";
+import { createLogger, type Logger } from "../shared/logger.js";
 import { MIN_PI_VERSION } from "../shared/pi-version.js";
 import {
   DEFAULT_REMOTE_HUB_LEASE_MS,
@@ -2326,6 +2326,16 @@ export function buildRemoteGitCloneScript(opts: RemoteGitCloneScriptOptions): st
   ].join("\n");
 }
 
+function redactGitUrlForLog(rawUrl: string): string {
+  try {
+    const parsed = new URL(rawUrl);
+    if (parsed.origin === "null") return "[redacted]";
+    return `${parsed.origin}${parsed.pathname}`;
+  } catch {
+    return "[redacted]";
+  }
+}
+
 export interface SpawnRemotePeerArgs {
   cname: string;
   project: string;
@@ -2365,6 +2375,7 @@ export interface SpawnRemotePeerArgs {
     collectBundle?: (agentDir: string) => ConfigBundleManifest;
     syncBundle?: typeof syncConfigBundleToRemote;
     runSsh?: typeof runSshWithStdin;
+    logger?: Pick<Logger, "debug" | "info" | "warn" | "error">;
   };
 }
 
@@ -2768,13 +2779,13 @@ export async function spawnRemoteSupervisedPeer(args: SpawnRemotePeerArgs): Prom
         hasGithubToken: Boolean(githubOrigin.ok && githubToken),
       });
       const cloneRes = await runSsh(machine, "/bin/sh", `${cloneScript}\n`, 120_000);
-      if (gitRes.spec.branch && (cloneRes?.stdout ?? "").includes("REMOTE_GIT_BRANCH_FALLBACK=")) {
-        remotePeerLog.info("remote_peer_git_branch_fallback", {
+      if (gitRes.spec.branch && /^REMOTE_GIT_BRANCH_FALLBACK=/m.test(cloneRes?.stdout ?? "")) {
+        (args.deps?.logger ?? remotePeerLog).info("remote_peer_git_branch_fallback", {
           cname,
           project,
           machine: machine.alias,
           branch: gitRes.spec.branch,
-          httpsUrl: gitRes.spec.httpsUrl,
+          httpsUrl: redactGitUrlForLog(gitRes.spec.httpsUrl),
         });
       }
 

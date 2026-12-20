@@ -106,6 +106,7 @@ function makeSpawnArgs(
     agentDir,
     peersDir,
     podmanImage: "localhost/pi-peer:8f00d03ffecf",
+    ...overrides,
     deps: {
       probeRemoteMachine: async (m) => makeProbeOk(m),
       mintToken: async () => ({ tokenId: "tok_test_1", token: "piws_secret_token" }),
@@ -129,7 +130,6 @@ function makeSpawnArgs(
       },
       ...overrides.deps,
     },
-    ...overrides,
   };
 }
 
@@ -1142,5 +1142,78 @@ describe("buildRemoteGitCloneScript branch handling", () => {
 
     assert.notEqual(res.status, 0);
     assert.equal(fs.existsSync(workspaceDir), false);
+  });
+
+  it("logs remote_peer_git_branch_fallback with redacted origin URL when clone reports fallback", async () => {
+    const machine = makeMachine({ backend: "podman" });
+    const sshCalls: CapturedSshCall[] = [];
+    const infoCalls: Array<{ event: string; payload: Record<string, unknown> }> = [];
+    const logger = {
+      debug: () => {},
+      info: (event: string, payload?: Record<string, unknown>) => {
+        if (payload) infoCalls.push({ event, payload });
+      },
+      warn: () => {},
+      error: () => {},
+    };
+
+    const rawUrl = "https://github.com/org/repo.git?access_token=secret_query_tok#secret_frag";
+    const result = await spawnRemoteSupervisedPeer(
+      makeSpawnArgs(machine, "/home/worker", rawUrl, sshCalls, {
+        remoteMachinesEnabled: true,
+        deps: {
+          resolveGitSpec: () => ({
+            ok: true,
+            spec: { httpsUrl: rawUrl, branch: "stage", headSha: "deadbeef" },
+          }),
+          logger,
+          runSsh: async (_m, remoteCmd, stdinData) => {
+            const text = Buffer.isBuffer(stdinData) ? stdinData.toString("utf8") : stdinData;
+            sshCalls.push({ remoteCmd, stdinData: text });
+            if (remoteCmd.includes("$HOME")) return { stdout: "/home/worker\n", stderr: "" };
+            if (text.includes("git ls-remote")) {
+              return { stdout: "REMOTE_GIT_BRANCH_FALLBACK=stage\n", stderr: "" };
+            }
+            return { stdout: "REMOTE_PID=43210\n", stderr: "" };
+          },
+        },
+      }),
+    );
+
+    assert.equal(result.ok, true);
+    const fallbackLogs = infoCalls.filter((c) => c.event === "remote_peer_git_branch_fallback");
+    assert.equal(fallbackLogs.length, 1);
+    assert.deepEqual(fallbackLogs[0].payload, {
+      cname: "worker1",
+      project: "demo",
+      machine: "gpu-box",
+      branch: "stage",
+      httpsUrl: "https://github.com/org/repo.git",
+    });
+    assert.doesNotMatch(JSON.stringify(fallbackLogs[0].payload), /secret_query_tok|secret_frag/);
+  });
+
+  it("omits remote_peer_git_branch_fallback log when remote branch exists", async () => {
+    const machine = makeMachine({ backend: "podman" });
+    const sshCalls: CapturedSshCall[] = [];
+    const infoEvents: string[] = [];
+    const logger = {
+      debug: () => {},
+      info: (event: string) => {
+        infoEvents.push(event);
+      },
+      warn: () => {},
+      error: () => {},
+    };
+
+    const result = await spawnRemoteSupervisedPeer(
+      makeSpawnArgs(machine, "/home/worker", "https://github.com/org/repo.git", sshCalls, {
+        remoteMachinesEnabled: true,
+        deps: { logger },
+      }),
+    );
+
+    assert.equal(result.ok, true);
+    assert.equal(infoEvents.includes("remote_peer_git_branch_fallback"), false);
   });
 });
