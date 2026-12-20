@@ -71,6 +71,7 @@ import {
   type SessionUsageTotals,
 } from "../shared/session-usage.js";
 import {
+  hasPublishedWsHubClientProvider,
   markHumanRelayedImagePrompt,
   markHumanRelayedPrompt,
   publishedWsHubClient,
@@ -231,6 +232,106 @@ function createSharedWsHubSocketAdapter(
       adapter.close();
     },
   };
+  return adapter;
+}
+
+/**
+ * Deferred socket adapter used when `ws-hub` is registered in this process but its
+ * shared `WsHubClient` is still connecting. Awaits the published shared client and
+ * delegates to it instead of ever opening a second standalone `/ws/peer` socket.
+ */
+function createDeferredSharedWsHubSocketAdapter(
+  awaitSharedClient: () => Promise<WsHubClient | null>,
+  onAttached: (client: WsHubClient) => void,
+  onRuntimeMessage: (inner: unknown) => Promise<void>,
+): any {
+  const emitter = new EventEmitter();
+  let closed = false;
+  let innerAdapter: any = null;
+  const queuedSends: string[] = [];
+
+  const adapter: any = {
+    get readyState() {
+      if (closed) return 3;
+      return innerAdapter ? innerAdapter.readyState : 0;
+    },
+    on: (ev: string, fn: (...args: any[]) => void) => {
+      emitter.on(ev, fn);
+      return adapter;
+    },
+    once: (ev: string, fn: (...args: any[]) => void) => {
+      emitter.once(ev, fn);
+      return adapter;
+    },
+    off: (ev: string, fn: (...args: any[]) => void) => {
+      emitter.off(ev, fn);
+      return adapter;
+    },
+    removeListener: (ev: string, fn: (...args: any[]) => void) => {
+      emitter.removeListener(ev, fn);
+      return adapter;
+    },
+    send(raw: string) {
+      if (closed) return;
+      if (innerAdapter) {
+        innerAdapter.send(raw);
+      } else {
+        queuedSends.push(raw);
+      }
+    },
+    ping() {
+      if (!closed && innerAdapter) innerAdapter.ping();
+    },
+    close() {
+      if (closed) return;
+      closed = true;
+      queuedSends.length = 0;
+      if (innerAdapter) {
+        innerAdapter.close();
+      } else {
+        emitter.emit("close", 1000, Buffer.from("closed"));
+      }
+    },
+    terminate() {
+      adapter.close();
+    },
+  };
+
+  void awaitSharedClient()
+    .then((resolved) => {
+      if (closed) return;
+      if (!resolved) {
+        closed = true;
+        queuedSends.length = 0;
+        emitter.emit("close", 1006, Buffer.from("shared ws-hub unavailable"));
+        return;
+      }
+      onAttached(resolved);
+      const bound = createSharedWsHubSocketAdapter(resolved, onRuntimeMessage);
+      innerAdapter = bound;
+      bound.on("open", () => {
+        if (closed) return;
+        for (const msg of queuedSends.splice(0)) {
+          bound.send(msg);
+        }
+        emitter.emit("open");
+      });
+      bound.on("pong", () => {
+        if (!closed) emitter.emit("pong");
+      });
+      bound.on("close", (code: number, reason: Buffer) => {
+        if (closed) return;
+        closed = true;
+        emitter.emit("close", code, reason);
+      });
+    })
+    .catch(() => {
+      if (closed) return;
+      closed = true;
+      queuedSends.length = 0;
+      emitter.emit("close", 1006, Buffer.from("shared ws-hub wait failed"));
+    });
+
   return adapter;
 }
 
@@ -1264,15 +1365,15 @@ export function registerPidash(
     opts.wsHubToken?.trim() || (registrationEnv.PI_WS_TOKEN || "").trim() || undefined;
   const getPidashBind = (ctx?: any): string => {
     const cwd = getPidashCwd(ctx);
-    const pidashSetting = resolveSetting(cwd, "pidash_bind");
-    if (pidashSetting && pidashSetting.source !== "D") {
-      return parseBindAddress(pidashSetting.value) ?? DEFAULT_BIND_ADDRESS;
-    }
     const piWsSetting = resolveSetting(cwd, "pi_ws_bind");
     if (piWsSetting && piWsSetting.source !== "D") {
       return parseBindAddress(piWsSetting.value) ?? DEFAULT_BIND_ADDRESS;
     }
-    return parseBindAddress(pidashSetting?.value) ?? DEFAULT_BIND_ADDRESS;
+    const pidashSetting = resolveSetting(cwd, "pidash_bind");
+    if (pidashSetting && pidashSetting.source !== "D") {
+      return parseBindAddress(pidashSetting.value) ?? DEFAULT_BIND_ADDRESS;
+    }
+    return parseBindAddress(piWsSetting?.value ?? pidashSetting?.value) ?? DEFAULT_BIND_ADDRESS;
   };
   const getPidashHost = (ctx?: any): string => {
     if (explicitTestHost) return explicitTestHost;
@@ -1301,7 +1402,12 @@ export function registerPidash(
   const canConnectCtx = (ctx: unknown): boolean => {
     if (!isPidashConnectableCtx(ctx, registrationEnv)) return false;
     if (isNodeTest) {
-      if (!opts.createWebSocketFn && !opts.wsHubUrl && publishedWsHubClient(resolveBridgeSessionKey(ctx as any))) {
+      const bridgeKey = resolveBridgeSessionKey(ctx as any);
+      if (
+        !opts.createWebSocketFn &&
+        !opts.wsHubUrl &&
+        (publishedWsHubClient(bridgeKey) || hasPublishedWsHubClientProvider(bridgeKey))
+      ) {
         return true;
       }
       if (resolveNodeTestPort(ctx) === null) {
@@ -2538,10 +2644,28 @@ export function registerPidash(
     createWebSocket:
       opts.createWebSocketFn ??
       ((url: string, wsOpts?: Record<string, unknown>) => {
-        if (attachedSharedHubClient) {
-          return createSharedWsHubSocketAdapter(attachedSharedHubClient, async (inner) => {
+        const activeCtx = client.lastCtx ?? execCtx;
+        const bridgeKey = resolveBridgeSessionKey(activeCtx);
+        const canUseSharedHub = !opts.wsHubUrl && !opts.port;
+        const shared =
+          attachedSharedHubClient ??
+          (canUseSharedHub ? publishedWsHubClient(bridgeKey) : null);
+        if (shared) {
+          attachedSharedHubClient = shared;
+          return createSharedWsHubSocketAdapter(shared, async (inner) => {
             await handleWsMessage(Buffer.from(JSON.stringify(inner), "utf8"));
           });
+        }
+        if (canUseSharedHub && hasPublishedWsHubClientProvider(bridgeKey)) {
+          return createDeferredSharedWsHubSocketAdapter(
+            () => waitForPublishedWsHubClient(bridgeKey, 12_000, activeCtx),
+            (resolved) => {
+              attachedSharedHubClient = resolved;
+            },
+            async (inner) => {
+              await handleWsMessage(Buffer.from(JSON.stringify(inner), "utf8"));
+            },
+          );
         }
         const WebSocket = _pidashRequire("ws");
         return wsOpts ? new WebSocket(url, wsOpts) : new WebSocket(url);
@@ -2564,7 +2688,12 @@ export function registerPidash(
       const probeHubDirectly =
         (isNodeTest && !opts.probeHealthDetailsFn) || isSubagentChild || isContainerizedPeer || ctx?.mode !== "tui";
       if (probeHubDirectly) {
-        if (!opts.createWebSocketFn && !opts.wsHubUrl && publishedWsHubClient(resolveBridgeSessionKey(ctx))) {
+        const bridgeKey = resolveBridgeSessionKey(ctx);
+        if (
+          !opts.createWebSocketFn &&
+          !opts.wsHubUrl &&
+          (publishedWsHubClient(bridgeKey) || hasPublishedWsHubClientProvider(bridgeKey))
+        ) {
           return getPiWsPort(ctx);
         }
         const wsPort = getPiWsPort(ctx);
@@ -2696,8 +2825,13 @@ export function registerPidash(
 
     async beforeOpen(ctx) {
       const startEpoch = sessionEpoch;
+      const bridgeKey = resolveBridgeSessionKey(ctx);
       if (!opts.createWebSocketFn && !opts.wsHubUrl && !opts.port) {
-        attachedSharedHubClient = await waitForPublishedWsHubClient(resolveBridgeSessionKey(ctx), 3_000, ctx);
+        attachedSharedHubClient = await waitForPublishedWsHubClient(bridgeKey, 12_000, ctx);
+        if (!attachedSharedHubClient && hasPublishedWsHubClientProvider(bridgeKey)) {
+          log.debug("pidash_deferred_until_shared_ws_hub_ready", { bridgeKey });
+          return { abort: true };
+        }
       } else {
         attachedSharedHubClient = null;
       }
@@ -3013,7 +3147,11 @@ export function registerPidash(
 
       const nextBind = getPidashBind(effectiveCtx);
       const nextPort = getPidashPort(effectiveCtx);
-      const needsRestart = keys.has("pidash_bind") || keys.has("pi_ws_bind") || keys.has("pidash_port");
+      const needsRestart =
+        keys.has("pidash_bind") ||
+        keys.has("pi_ws_bind") ||
+        keys.has("pidash_port") ||
+        keys.has("pi_ws_port");
       const res = await client.executeAction(needsRestart ? "restart" : "start", effectiveCtx);
       if (res.ok) updatePidashFooterStatus(ctx, res.port ?? nextPort);
       if (ctx?.hasUI && isLiveExtensionCtx(ctx)) {
@@ -3037,6 +3175,15 @@ export function registerPidash(
       env: registrationEnv,
     },
   );
+
+  // Re-attach immediately if ws-hub publishes its shared client after an earlier deferred open.
+  pi.events.on("ws-hub:client-ready", () => {
+    if (client.shuttingDown || client.connected) return;
+    const ctx = client.lastCtx ?? execCtx;
+    if (ctx && isLiveExtensionCtx(ctx) && isPidashEnabled(ctx) && canConnectCtx(ctx)) {
+      void client.connect(ctx);
+    }
+  });
 
   // ── forward() helper ──────────────────────────────────────────────
 

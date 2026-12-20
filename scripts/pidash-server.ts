@@ -35,7 +35,6 @@ import {
   createSessionViewState,
   handlePidashBrowserMessage,
   sanitizeSessionForRemoteViewer,
-  sendSessionSnapshot,
   shouldDeliverSupervisedPeerBroadcast,
   shouldNotifyWorktreeChange,
   type ActiveAsyncAgentInfo,
@@ -95,32 +94,34 @@ const DIRECT_WATCHER_PANEL_TYPES = new Set([
   "new-session-result",
 ]);
 
-function resolvePiWsClientUrl(opts: { piWsUrl?: string; piWsLockfilePath?: string } = {}): string {
+export function resolvePiWsClientUrl(opts: { piWsUrl?: string; piWsLockfilePath?: string; env?: NodeJS.ProcessEnv } = {}): string {
+  const env = opts.env ?? process.env;
   if (opts.piWsUrl?.trim()) return opts.piWsUrl.trim();
-  const explicit = process.env.PI_WS_URL?.trim();
+  const explicit = env.PI_WS_URL?.trim();
   if (explicit) return explicit;
 
-  const envPort = Number(process.env.PI_WS_PORT);
-  const envBind = parseBindAddress(process.env.PI_WS_BIND);
+  const envHost = env.PI_WS_HOST?.trim() || "";
+  const envPort = Number(env.PI_WS_PORT);
+  const envBind = parseBindAddress(env.PI_WS_BIND);
   if (Number.isInteger(envPort) && envPort > 0 && envPort <= 65535) {
-    const host = resolveLocalProbeHost(envBind ?? DEFAULT_BIND_ADDRESS);
+    const host = envHost || resolveLocalProbeHost(envBind ?? DEFAULT_BIND_ADDRESS);
     return `ws://${formatHostForUrl(host)}:${envPort}/ws/client`;
   }
 
   const lockPath =
     opts.piWsLockfilePath?.trim() ||
-    process.env.PI_WS_LOCKFILE?.trim() ||
+    env.PI_WS_LOCKFILE?.trim() ||
     path.join(os.homedir(), ".pi", "pi-ws-server.lock");
   try {
     const raw = JSON.parse(fs.readFileSync(lockPath, "utf8"));
     const lockPort = Number(raw?.port);
     if (Number.isInteger(lockPort) && lockPort > 0 && lockPort <= 65535) {
-      const host = resolveLocalProbeHost(parseBindAddress(raw?.bind) ?? DEFAULT_BIND_ADDRESS);
+      const host = envHost || resolveLocalProbeHost(parseBindAddress(raw?.bind) ?? DEFAULT_BIND_ADDRESS);
       return `ws://${formatHostForUrl(host)}:${lockPort}/ws/client`;
     }
   } catch { /* fall back to default */ }
 
-  const host = resolveLocalProbeHost(envBind ?? DEFAULT_BIND_ADDRESS);
+  const host = envHost || resolveLocalProbeHost(envBind ?? DEFAULT_BIND_ADDRESS);
   return `ws://${formatHostForUrl(host)}:${DEFAULT_PI_WS_PORT}/ws/client`;
 }
 
@@ -431,16 +432,37 @@ export async function startPidashServer(opts: StartPidashServerOptions = {}): Pr
             } catch {}
           })
           .catch((err: any) => {
-            serverLog.debug("hub_session_snapshot_fallback", {
+            const detail = err?.message ?? String(err);
+            serverLog.warn("hub_session_snapshot_failed", {
               sessionId: watchId,
-              error: err?.message ?? String(err),
+              error: detail,
             });
-            if (client && browserWatchMap.get(ws) === watchId && browserClients.has(ws)) {
-              sendSessionSnapshot(ws, client);
+            if (browserWatchMap.get(ws) === watchId && browserClients.has(ws)) {
+              try {
+                ws.send(
+                  JSON.stringify({
+                    type: "error",
+                    code: "hub_unavailable",
+                    sessionId: watchId,
+                    message: "Unable to fetch session snapshot from pi-ws-server.",
+                    error: detail,
+                  }),
+                );
+              } catch {}
             }
           });
-      } else if (client) {
-        sendSessionSnapshot(ws, client);
+      } else {
+        serverLog.warn("hub_session_snapshot_unavailable", { sessionId: watchId });
+        try {
+          ws.send(
+            JSON.stringify({
+              type: "error",
+              code: "hub_unavailable",
+              sessionId: watchId,
+              message: "pi-ws-server is currently unavailable.",
+            }),
+          );
+        } catch {}
       }
 
       return watchId;
@@ -460,6 +482,8 @@ export async function startPidashServer(opts: StartPidashServerOptions = {}): Pr
     onBrowserMessage: handleBrowserMessage,
 
     onShutdown: async () => {
+      hydrateGeneration++;
+      clearHydrateRetry();
       hubClient.close();
       if (debugLogWriter) await debugLogWriter.flush();
     },
@@ -521,10 +545,23 @@ export async function startPidashServer(opts: StartPidashServerOptions = {}): Pr
 
   let hydratedOnce = false;
   const hubReadyWaiters: Array<() => void> = [];
+  const MAX_HYDRATE_RETRIES = 5;
+  const HYDRATE_RETRY_BASE_MS = 250;
+  let hydrateRetryTimer: ReturnType<typeof setTimeout> | null = null;
+  let hydrateGeneration = 0;
 
-  async function hydrateFromHub(): Promise<void> {
+  function clearHydrateRetry(): void {
+    if (hydrateRetryTimer) {
+      clearTimeout(hydrateRetryTimer);
+      hydrateRetryTimer = null;
+    }
+  }
+
+  async function hydrateFromHub(gen = hydrateGeneration, attempt = 0): Promise<void> {
     try {
       const snap = await hubClient.rpc<SnapshotAllResult>("runtime", "snapshot.all");
+      if (gen !== hydrateGeneration) return;
+      clearHydrateRetry();
       const incomingSessions = Array.isArray(snap?.sessions) ? snap.sessions : [];
       const seenSessionIds = new Set<string>();
 
@@ -579,7 +616,34 @@ export async function startPidashServer(opts: StartPidashServerOptions = {}): Pr
         crons: sessionCronSnapshots.size,
       });
     } catch (err: any) {
-      serverLog.warn("hub_hydrate_failed", { error: err?.message ?? String(err) });
+      const detail = err?.message ?? String(err);
+      if (gen !== hydrateGeneration || !hubClient.isConnected()) {
+        serverLog.warn("hub_hydrate_failed", { attempt, error: detail });
+        return;
+      }
+      if (attempt < MAX_HYDRATE_RETRIES) {
+        const nextAttempt = attempt + 1;
+        const delayMs = HYDRATE_RETRY_BASE_MS * 2 ** attempt;
+        serverLog.warn("hub_hydrate_failed", {
+          attempt: nextAttempt,
+          maxRetries: MAX_HYDRATE_RETRIES,
+          retryInMs: delayMs,
+          error: detail,
+        });
+        clearHydrateRetry();
+        hydrateRetryTimer = setTimeout(() => {
+          hydrateRetryTimer = null;
+          if (gen !== hydrateGeneration || !hubClient.isConnected()) return;
+          void hydrateFromHub(gen, nextAttempt);
+        }, delayMs);
+        if (typeof hydrateRetryTimer.unref === "function") hydrateRetryTimer.unref();
+      } else {
+        serverLog.warn("hub_hydrate_failed_exhausted", {
+          attempts: attempt,
+          maxRetries: MAX_HYDRATE_RETRIES,
+          error: detail,
+        });
+      }
     }
   }
 
@@ -814,10 +878,14 @@ export async function startPidashServer(opts: StartPidashServerOptions = {}): Pr
 
   hubClient.onWelcome(() => {
     log(`connected to pi-ws-server (${piWsUrl})`);
-    void hydrateFromHub();
+    hydrateGeneration++;
+    clearHydrateRetry();
+    void hydrateFromHub(hydrateGeneration, 0);
   });
   hubClient.onEvent(handleRuntimeEvent);
   hubClient.onDisconnect(() => {
+    hydrateGeneration++;
+    clearHydrateRetry();
     serverLog.debug("pi_ws_hub_disconnected", { piWsUrl });
   });
 
@@ -863,6 +931,8 @@ export async function startPidashServer(opts: StartPidashServerOptions = {}): Pr
       });
     },
     async stop(): Promise<void> {
+      hydrateGeneration++;
+      clearHydrateRetry();
       hubClient.close();
       await daemon.stop();
     },

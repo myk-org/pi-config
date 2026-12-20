@@ -385,8 +385,60 @@ describe("PiDash container badges", () => {
 });
 
 describe("PiDash extension reconnect over pi-ws-server /ws/peer (#1893)", () => {
-  it("routes registerPidash through pi-ws-server /ws/peer, skips auto-spawn, and reconnects after restart", async () => {
-    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-pidash-ws-ext-"));
+  async function startMockWsPeerServer(port: number, label: string) {
+    const server: Server = createServer((req, res) => {
+      if (req.url === "/api/health") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ status: "ok", service: "pi-ws-server", label }));
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+    const wss = new WebSocketServer({ noServer: true });
+    server.on("upgrade", (req, socket, head) => {
+      if (req.url === "/ws/peer") {
+        wss.handleUpgrade(req, socket, head, (ws) => wss.emit("connection", ws, req));
+      } else {
+        socket.destroy();
+      }
+    });
+    await new Promise<void>((resolve) => server.listen(port, "127.0.0.1", resolve));
+    const addr = server.address();
+    assert.ok(addr && typeof addr !== "string");
+    return {
+      server,
+      wss,
+      port: addr.port,
+      waitRegister: () =>
+        new Promise<Record<string, unknown>>((resolve, reject) => {
+          const timer = setTimeout(() => reject(new Error(`timed out waiting for register on ${label}`)), 4000);
+          timer.unref();
+          wss.once("connection", (ws) => {
+            ws.on("message", (raw) => {
+              const outer = JSON.parse(raw.toString()) as Record<string, unknown>;
+              const parsed =
+                outer.type === "event" && outer.domain === "runtime" && outer.event === "pi.frame" && outer.payload && typeof outer.payload === "object"
+                  ? (outer.payload as Record<string, unknown>)
+                  : outer;
+              if (parsed.type === "register") {
+                clearTimeout(timer);
+                resolve(parsed);
+              }
+            });
+          });
+        }),
+      close: async () => {
+        for (const c of wss.clients) {
+          try { c.close(); } catch {}
+        }
+        await new Promise<void>((r) => wss.close(() => r()));
+        await new Promise<void>((r) => server.close(() => r()));
+      },
+    };
+  }
+
+  function createSupervisedPiHarness(tmpDir: string, hubPort: number) {
     const prevEnv: Record<string, string | undefined> = {
       PI_SUBAGENT_CHILD: process.env.PI_SUBAGENT_CHILD,
       PI_COMS_SUPERVISED_PEER: process.env.PI_COMS_SUPERVISED_PEER,
@@ -397,64 +449,6 @@ describe("PiDash extension reconnect over pi-ws-server /ws/peer (#1893)", () => 
       PI_WS_PORT: process.env.PI_WS_PORT,
       PI_COMS_CONTAINER_NAME: process.env.PI_COMS_CONTAINER_NAME,
     };
-
-    const startTarget = async (port: number, label: string) => {
-      const server: Server = createServer((req, res) => {
-        if (req.url === "/api/health") {
-          res.writeHead(200, { "Content-Type": "application/json" });
-          res.end(JSON.stringify({ status: "ok", service: "pi-ws-server", label }));
-          return;
-        }
-        res.writeHead(404);
-        res.end();
-      });
-      const wss = new WebSocketServer({ noServer: true });
-      server.on("upgrade", (req, socket, head) => {
-        if (req.url === "/ws/peer") {
-          wss.handleUpgrade(req, socket, head, (ws) => wss.emit("connection", ws, req));
-        } else {
-          socket.destroy();
-        }
-      });
-      await new Promise<void>((resolve) => server.listen(port, "127.0.0.1", resolve));
-      const addr = server.address();
-      assert.ok(addr && typeof addr !== "string");
-      return {
-        server,
-        wss,
-        port: addr.port,
-        waitRegister: () =>
-          new Promise<Record<string, unknown>>((resolve, reject) => {
-            const timer = setTimeout(() => reject(new Error(`timed out waiting for register on ${label}`)), 4000);
-            timer.unref();
-            wss.once("connection", (ws) => {
-              ws.on("message", (raw) => {
-                const outer = JSON.parse(raw.toString()) as Record<string, unknown>;
-                const parsed =
-                  outer.type === "event" && outer.domain === "runtime" && outer.event === "pi.frame" && outer.payload && typeof outer.payload === "object"
-                    ? (outer.payload as Record<string, unknown>)
-                    : outer;
-                if (parsed.type === "register") {
-                  clearTimeout(timer);
-                  resolve(parsed);
-                }
-              });
-            });
-          }),
-        close: async () => {
-          for (const c of wss.clients) {
-            try { c.close(); } catch {}
-          }
-          await new Promise<void>((r) => wss.close(() => r()));
-          await new Promise<void>((r) => server.close(() => r()));
-        },
-      };
-    };
-
-    const target1 = await startTarget(0, "hub-1");
-    const hubPort = target1.port;
-    let target2: Awaited<ReturnType<typeof startTarget>> | null = null;
-
     const handlers = new Map<string, Array<(event: unknown, ctx: unknown) => void>>();
     const pi = {
       events: new EventEmitter(),
@@ -468,59 +462,88 @@ describe("PiDash extension reconnect over pi-ws-server /ws/peer (#1893)", () => 
       getFlag: () => undefined,
     } as unknown as ExtensionAPI;
 
+    const containerGlobalSettings = path.join(tmpDir, "container-global.json");
+    fs.writeFileSync(containerGlobalSettings, JSON.stringify({ pi_ws_bind: "192.0.2.99", pidash_port: 19999 }));
+    setGlobalSettingsPath(containerGlobalSettings);
+    clearSettingsCache();
+
+    delete process.env.PI_SUBAGENT_CHILD;
+    process.env.PI_COMS_SUPERVISED_PEER = "1";
+    process.env.PI_WS_HOST = "127.0.0.1";
+    process.env.PI_WS_PORT = String(hubPort);
+    process.env.PI_COMS_CONTAINER_NAME = "pi-peer-demo-bridge-12345678";
+
     let spawnCalls = 0;
+    registerPidash(pi, {
+      reconnectPollIntervalMs: 100,
+      spawnDaemonFn: () => { spawnCalls++; },
+      fetchGitStatus: async () => ({ branch: "main", dirty: false, changes: 0 }),
+      fetchWorktreeSummary: async () => ({ worktreeCount: 0, worktreeDirtyCount: 0, inLinkedWorktree: false }),
+    });
+
+    const ctx = {
+      mode: "rpc",
+      hasUI: false,
+      cwd: tmpDir,
+      model: null,
+      sessionManager: { getEntries: () => [], getSessionFile: () => "" },
+    };
+
+    return {
+      ctx,
+      emit: (name: string, ev: unknown) => {
+        for (const h of handlers.get(name) ?? []) h(ev, ctx);
+      },
+      getSpawnCalls: () => spawnCalls,
+      restore: () => {
+        for (const h of handlers.get("session_shutdown") ?? []) h({}, ctx);
+        for (const [k, v] of Object.entries(prevEnv)) {
+          if (v === undefined) delete process.env[k];
+          else process.env[k] = v;
+        }
+        setGlobalSettingsPath(null);
+        clearSettingsCache();
+      },
+    };
+  }
+
+  it("routes registerPidash through pi-ws-server /ws/peer without auto-spawning pidash", async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-pidash-ws-ext-"));
+    const target = await startMockWsPeerServer(0, "hub-1");
+    const harness = createSupervisedPiHarness(tmpDir, target.port);
     try {
-      const containerGlobalSettings = path.join(tmpDir, "container-global.json");
-      fs.writeFileSync(containerGlobalSettings, JSON.stringify({ pi_ws_bind: "192.0.2.99", pidash_port: 19999 }));
-      setGlobalSettingsPath(containerGlobalSettings);
-      clearSettingsCache();
+      const regPromise = target.waitRegister();
+      harness.emit("session_start", { reason: "startup" });
+      const reg = await regPromise;
+      assert.equal(reg.containerName, "pi-peer-demo-bridge-12345678");
+      assert.equal(harness.getSpawnCalls(), 0);
+    } finally {
+      harness.restore();
+      await target.close().catch(() => {});
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
 
-      delete process.env.PI_SUBAGENT_CHILD;
-      process.env.PI_COMS_SUPERVISED_PEER = "1";
-      process.env.PI_WS_HOST = "127.0.0.1";
-      process.env.PI_WS_PORT = String(hubPort);
-      process.env.PI_COMS_CONTAINER_NAME = "pi-peer-demo-bridge-12345678";
-
-      registerPidash(pi, {
-        reconnectPollIntervalMs: 100,
-        spawnDaemonFn: () => { spawnCalls++; },
-        fetchGitStatus: async () => ({ branch: "main", dirty: false, changes: 0 }),
-        fetchWorktreeSummary: async () => ({ worktreeCount: 0, worktreeDirtyCount: 0, inLinkedWorktree: false }),
-      });
-
+  it("reconnects registerPidash over /ws/peer after pi-ws-server restarts", async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-pidash-ws-reconnect-"));
+    const target1 = await startMockWsPeerServer(0, "hub-1");
+    const hubPort = target1.port;
+    let target2: Awaited<ReturnType<typeof startMockWsPeerServer>> | null = null;
+    const harness = createSupervisedPiHarness(tmpDir, hubPort);
+    try {
       const reg1Promise = target1.waitRegister();
-      const ctx = {
-        mode: "rpc",
-        hasUI: false,
-        cwd: tmpDir,
-        model: null,
-        sessionManager: { getEntries: () => [], getSessionFile: () => "" },
-      };
-      for (const h of handlers.get("session_start") ?? []) h({ reason: "startup" }, ctx);
+      harness.emit("session_start", { reason: "startup" });
+      await reg1Promise;
 
-      const reg1 = await reg1Promise;
-      assert.equal(reg1.containerName, "pi-peer-demo-bridge-12345678");
-      assert.equal(spawnCalls, 0);
-
-      // Restart pi-ws-server on the same port — extension reconnects via /ws/peer!
       await target1.close();
-      target2 = await startTarget(hubPort, "hub-2");
+      target2 = await startMockWsPeerServer(hubPort, "hub-2");
       const reg2Promise = target2.waitRegister();
-
-      // Trigger immediate reconnect via tool_result (same mechanism as live peer turn)
-      for (const h of handlers.get("tool_result") ?? []) h({}, ctx);
+      harness.emit("tool_result", {});
       const reg2 = await reg2Promise;
       assert.equal(reg2.containerName, "pi-peer-demo-bridge-12345678");
-      assert.equal(spawnCalls, 0);
-
-      for (const h of handlers.get("session_shutdown") ?? []) h({}, ctx);
+      assert.equal(harness.getSpawnCalls(), 0);
     } finally {
-      for (const [k, v] of Object.entries(prevEnv)) {
-        if (v === undefined) delete process.env[k];
-        else process.env[k] = v;
-      }
-      setGlobalSettingsPath(null);
-      clearSettingsCache();
+      harness.restore();
       await target1.close().catch(() => {});
       await target2?.close().catch(() => {});
       fs.rmSync(tmpDir, { recursive: true, force: true });

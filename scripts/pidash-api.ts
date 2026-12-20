@@ -87,6 +87,7 @@ import {
   parseSettingsFile,
   resolveEffectiveOutsideCwdAccess,
   resolveProjectSettingsRoots,
+  resolveSetting,
   tryResolveMainCheckoutRoot,
   validateSetting,
 } from "../extensions/orchestrator/project-settings.ts";
@@ -2180,8 +2181,16 @@ export async function collectDaemons(deps: PidashApiDeps, cwd: string, opts: { r
   const probe = deps.probeLocalHttp ?? defaultProbeLocalHttp;
   const env = deps.env ?? process.env;
   const pidashPort = deps.getPort();
-  const configuredPiWsBind = String(getSetting(cwd, "pi_ws_bind") || "127.0.0.1");
-  const pidashBind = deps.getBind?.() || String(getSetting(cwd, "pidash_bind") || configuredPiWsBind);
+  const piWsBindSetting = resolveSetting(cwd, "pi_ws_bind");
+  const pidashBindSetting = resolveSetting(cwd, "pidash_bind");
+  const configuredPiWsBind = String(piWsBindSetting?.value || "127.0.0.1");
+  const resolvedConfiguredPidashBind =
+    piWsBindSetting && piWsBindSetting.source !== "D"
+      ? String(piWsBindSetting.value || "127.0.0.1")
+      : pidashBindSetting && pidashBindSetting.source !== "D"
+        ? String(pidashBindSetting.value || "127.0.0.1")
+        : configuredPiWsBind;
+  const pidashBind = deps.getBind?.() || resolvedConfiguredPidashBind;
   const configuredPidiffBind = String(getSetting(cwd, "pidiff_bind") || "127.0.0.1");
   const configuredStatuspageBind = String(getSetting(cwd, "statuspage_bind") || "127.0.0.1");
   const startupError = deps.getStartupError?.() ?? null;

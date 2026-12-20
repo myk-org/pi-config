@@ -55,7 +55,7 @@ const log = createLogger("pi-ws-runtime");
 
 const INACTIVE_SESSION_TTL_MS = 5 * 60 * 1000;
 const CLEANUP_INTERVAL_MS = 60 * 1000;
-const MAX_CRON_TASKS_PER_SESSION = 200;
+const MAX_CRON_TASKS_PER_SESSION = 2000;
 
 export interface RuntimeCronTaskView {
   id: string;
@@ -727,7 +727,7 @@ export function createRuntimeHandler(opts: RuntimeHandlerOptions = {}): RuntimeD
       const snapshot: RuntimeCronSnapshot = {
         sessionId: sid,
         cwd: piClient.session.cwd,
-        count: typeof parsed.count === "number" && Number.isFinite(parsed.count) ? parsed.count : tasks.length,
+        count: tasks.length,
         tasks,
         updatedAt: new Date(now()).toISOString(),
       };
@@ -1166,7 +1166,9 @@ export function createRuntimeHandler(opts: RuntimeHandlerOptions = {}): RuntimeD
         }
 
         case "session.snapshot": {
-          const sessionId = typeof params.sessionId === "string" ? params.sessionId : "";
+          const sessionId =
+            (typeof params.sessionId === "string" && params.sessionId.trim()) ||
+            (typeof req.targetSessionId === "string" ? req.targetSessionId.trim() : "");
           const piClient = sessionId ? piClients.get(sessionId) : undefined;
           if (!piClient) {
             throw makeCodedError("not_found", `Unknown session: ${sessionId}`);

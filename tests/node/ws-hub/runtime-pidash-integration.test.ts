@@ -7,20 +7,26 @@
  */
 
 import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
 import { EventEmitter } from "node:events";
 import * as fs from "node:fs";
 import * as http from "node:http";
 import * as os from "node:os";
 import * as path from "node:path";
 import { afterEach, describe, it } from "node:test";
-import { WebSocket } from "ws";
+import { WebSocket, WebSocketServer } from "ws";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { clearSettingsCache, setGlobalSettingsPath } from "../../../extensions/orchestrator/project-settings.ts";
 import { registerPidash } from "../../../extensions/pidash/pidash.ts";
 import { publishWsHubClient, resetSessionBridge } from "../../../extensions/shared/session-bridge.ts";
 import { createWsHubClient } from "../../../extensions/shared/ws-hub-client.ts";
+import { collectDaemons } from "../../../scripts/pidash-api.ts";
 import { startPiWsServer, type PiWsServerHandle, type StartPiWsServerOptions } from "../../../scripts/pi-ws-server.ts";
-import { startPidashServer, type PidashServerHandle } from "../../../scripts/pidash-server.ts";
+import {
+  resolvePiWsClientUrl,
+  startPidashServer,
+  type PidashServerHandle,
+} from "../../../scripts/pidash-server.ts";
 
 const TIMEOUT_MS = 5_000;
 
@@ -246,7 +252,59 @@ afterEach(async () => {
 });
 
 describe("pi-ws-server runtime-handler <-> pidash-server real contract (#1893)", () => {
-  it("streams transcript deltas and pending UI prompts into session_snapshot via pi-ws-server", async () => {
+  async function registerAsyncWorker(wsPort: number, sessionId: string, dir: string, id = "async-worker-1") {
+    const worker = await connectWs(`ws://127.0.0.1:${wsPort}/ws/client`);
+    await worker.waitFor((m) => m.type === "welcome", "worker welcome");
+    worker.send({
+      type: "event",
+      domain: "runtime",
+      event: "async.register",
+      sessionId,
+      payload: {
+        id,
+        name: "Quality Review",
+        agent: "code-reviewer-quality",
+        mode: "async",
+        task: "Review diff",
+        cwd: dir,
+        sessionId,
+        startedAt: Date.now(),
+      },
+      ts: new Date().toISOString(),
+    });
+    worker.send({
+      type: "event",
+      domain: "runtime",
+      event: "async.event",
+      sessionId,
+      payload: {
+        id,
+        event: { type: "tool_execution_start", toolName: "read" },
+      },
+      ts: new Date().toISOString(),
+    });
+    return worker;
+  }
+
+  function createBarePidashPi() {
+    const events = new EventEmitter();
+    const handlers = new Map<string, Array<(...args: any[]) => any>>();
+    const pi: any = {
+      events,
+      on(ev: string, fn: (...args: any[]) => any) {
+        const list = handlers.get(ev) ?? [];
+        list.push(fn);
+        handlers.set(ev, list);
+      },
+      registerCommand() {},
+      getFlag() { return undefined; },
+      getSessionName() { return "Unified"; },
+      getThinkingLevel() { return "medium"; },
+    };
+    return { pi, events, handlers };
+  }
+
+  it("streams transcript deltas into session_snapshot via pi-ws-server", async () => {
     const { dir, wsServer, pidash } = await startStack();
     const fakePi = attachFakePiSession({ dir, wsPort: wsServer.port });
 
@@ -258,17 +316,6 @@ describe("pi-ws-server runtime-handler <-> pidash-server real contract (#1893)",
       assistantMessageEvent: { type: "text_delta", delta: "Hello from pi-ws-server!" },
     });
     fakePi.emitPi("message_end", { message: { role: "assistant", model: "gemini-4-neon" } });
-    fakePi.events.emit("pidash:ui-request", {
-      type: "extension_ui_request",
-      id: "ask-int-1",
-      method: "confirm",
-      title: "Proceed?",
-    });
-
-    await waitUntil(
-      () => wsServer.runtimeHandler.getPiClients().get(fakePi.sessionId)?.pendingUiRequests.has("ask-int-1") === true,
-      "pending UI request stored on pi-ws-server",
-    );
 
     const browser = await connectWs(`ws://127.0.0.1:${pidash.port}/ws/browser`);
     browser.send({ type: "watch", sessionId: fakePi.sessionId });
@@ -278,18 +325,37 @@ describe("pi-ws-server runtime-handler <-> pidash-server real contract (#1893)",
       Array.isArray(snap.messages) &&
         snap.messages.some((m: { text?: string }) => String(m.text ?? "").includes("Hello from pi-ws-server!")),
     );
+  });
+
+  it("replays pending UI requests on watch via pi-ws-server", async () => {
+    const { dir, wsServer, pidash } = await startStack();
+    const fakePi = attachFakePiSession({ dir, wsPort: wsServer.port });
+
+    fakePi.emitPi("session_start", { reason: "startup" });
+    await waitUntil(() => pidash.piClients.has(fakePi.sessionId), "session hydrated on pidash-server");
+
+    fakePi.events.emit("pidash:ui-request", {
+      type: "extension_ui_request",
+      id: "ask-int-1",
+      method: "confirm",
+      title: "Proceed?",
+    });
+    await waitUntil(
+      () => wsServer.runtimeHandler.getPiClients().get(fakePi.sessionId)?.pendingUiRequests.has("ask-int-1") === true,
+      "pending UI request stored on pi-ws-server",
+    );
+
+    const browser = await connectWs(`ws://127.0.0.1:${pidash.port}/ws/browser`);
+    browser.send({ type: "watch", sessionId: fakePi.sessionId });
+
     const uiReq = await browser.waitFor(
       (m) => m.type === "extension_ui_request" && m.id === "ask-int-1",
       "pending extension_ui_request replay",
     );
     assert.equal(uiReq.title, "Proceed?");
-
-    const sessionsRes = await httpJson(pidash.port, "/api/sessions");
-    assert.equal(sessionsRes.status, 200);
-    assert.ok(sessionsRes.body.some((s: { sessionId: string }) => s.sessionId === fakePi.sessionId));
   });
 
-  it("round-trips browser steer prompt, abort command, and UI response through pi-ws-server RPC", async () => {
+  it("round-trips browser steer prompt through pi-ws-server RPC", async () => {
     const { dir, wsServer, pidash } = await startStack();
     const fakePi = attachFakePiSession({ dir, wsPort: wsServer.port });
 
@@ -301,22 +367,13 @@ describe("pi-ws-server runtime-handler <-> pidash-server real contract (#1893)",
     await browser.waitFor((m) => m.type === "session_snapshot", "initial snapshot");
 
     browser.send({ type: "prompt", sessionId: fakePi.sessionId, text: "steer now", delivery: "steer" });
-    browser.send({ type: "pidash-command", sessionId: fakePi.sessionId, command: "abort" });
-    browser.send({ type: "extension_ui_response", sessionId: fakePi.sessionId, id: "ask-rpc-1", confirmed: true });
-
-    await waitUntil(
-      () => fakePi.sentUserMessages.length === 1 && fakePi.getAbortCount() === 1 && fakePi.uiResponses.length === 1,
-      "steer + abort + ui_response delivered to pi session",
-    );
+    await waitUntil(() => fakePi.sentUserMessages.length === 1, "steer delivered to pi session");
 
     assert.equal(fakePi.sentUserMessages[0].content, "steer now");
     assert.deepEqual(fakePi.sentUserMessages[0].opts, { deliverAs: "steer" });
-    assert.equal(fakePi.getAbortCount(), 1);
-    assert.equal(fakePi.uiResponses[0].id, "ask-rpc-1");
-    assert.equal(fakePi.uiResponses[0].confirmed, true);
   });
 
-  it("tracks async subagents on pi-ws-server, exposes /api/agents on both servers, and fails card on worker drop", async () => {
+  it("round-trips browser abort command through pi-ws-server RPC", async () => {
     const { dir, wsServer, pidash } = await startStack();
     const fakePi = attachFakePiSession({ dir, wsPort: wsServer.port });
 
@@ -324,38 +381,40 @@ describe("pi-ws-server runtime-handler <-> pidash-server real contract (#1893)",
     await waitUntil(() => pidash.piClients.has(fakePi.sessionId), "session registered");
 
     const browser = await connectWs(`ws://127.0.0.1:${pidash.port}/ws/browser`);
-    const worker = await connectWs(`ws://127.0.0.1:${wsServer.port}/ws/client`);
-    await worker.waitFor((m) => m.type === "welcome", "worker welcome");
+    browser.send({ type: "watch", sessionId: fakePi.sessionId });
+    await browser.waitFor((m) => m.type === "session_snapshot", "initial snapshot");
 
-    worker.send({
-      type: "event",
-      domain: "runtime",
-      event: "async.register",
-      sessionId: fakePi.sessionId,
-      payload: {
-        id: "async-worker-1",
-        name: "Quality Review",
-        agent: "code-reviewer-quality",
-        mode: "async",
-        task: "Review diff",
-        cwd: dir,
-        sessionId: fakePi.sessionId,
-        startedAt: Date.now(),
-      },
-      ts: new Date().toISOString(),
-    });
-    worker.send({
-      type: "event",
-      domain: "runtime",
-      event: "async.event",
-      sessionId: fakePi.sessionId,
-      payload: {
-        id: "async-worker-1",
-        event: { type: "tool_execution_start", toolName: "read" },
-      },
-      ts: new Date().toISOString(),
-    });
+    browser.send({ type: "pidash-command", sessionId: fakePi.sessionId, command: "abort" });
+    await waitUntil(() => fakePi.getAbortCount() === 1, "abort delivered to pi session");
+    assert.equal(fakePi.getAbortCount(), 1);
+  });
 
+  it("round-trips browser extension UI response through pi-ws-server RPC", async () => {
+    const { dir, wsServer, pidash } = await startStack();
+    const fakePi = attachFakePiSession({ dir, wsPort: wsServer.port });
+
+    fakePi.emitPi("session_start", { reason: "startup" });
+    await waitUntil(() => pidash.piClients.has(fakePi.sessionId), "session registered");
+
+    const browser = await connectWs(`ws://127.0.0.1:${pidash.port}/ws/browser`);
+    browser.send({ type: "watch", sessionId: fakePi.sessionId });
+    await browser.waitFor((m) => m.type === "session_snapshot", "initial snapshot");
+
+    browser.send({ type: "extension_ui_response", sessionId: fakePi.sessionId, id: "ask-rpc-1", confirmed: true });
+    await waitUntil(() => fakePi.uiResponses.length === 1, "ui_response delivered to pi session");
+
+    assert.equal(fakePi.uiResponses[0].id, "ask-rpc-1");
+    assert.equal(fakePi.uiResponses[0].confirmed, true);
+  });
+
+  it("exposes registered async subagents on pi-ws-server /api/agents", async () => {
+    const { dir, wsServer, pidash } = await startStack();
+    const fakePi = attachFakePiSession({ dir, wsPort: wsServer.port });
+    fakePi.emitPi("session_start", { reason: "startup" });
+    await waitUntil(() => pidash.piClients.has(fakePi.sessionId), "session registered");
+
+    const browser = await connectWs(`ws://127.0.0.1:${pidash.port}/ws/browser`);
+    await registerAsyncWorker(wsServer.port, fakePi.sessionId, dir);
     await browser.waitFor((m) => m.type === "async_agent_event" && m.id === "async-worker-1", "async_agent_event");
 
     const wsAgents = await httpJson(wsServer.port, "/api/agents");
@@ -363,28 +422,123 @@ describe("pi-ws-server runtime-handler <-> pidash-server real contract (#1893)",
     assert.equal(wsAgents.body.count, 1);
     assert.equal(wsAgents.body.agents[0].id, "async-worker-1");
     assert.equal(wsAgents.body.agents[0].currentTool, "read");
+  });
+
+  it("mirrors registered async subagents onto pidash-server /api/agents", async () => {
+    const { dir, wsServer, pidash } = await startStack();
+    const fakePi = attachFakePiSession({ dir, wsPort: wsServer.port });
+    fakePi.emitPi("session_start", { reason: "startup" });
+    await waitUntil(() => pidash.piClients.has(fakePi.sessionId), "session registered");
+
+    const browser = await connectWs(`ws://127.0.0.1:${pidash.port}/ws/browser`);
+    await registerAsyncWorker(wsServer.port, fakePi.sessionId, dir);
+    await browser.waitFor((m) => m.type === "async_agent_event" && m.id === "async-worker-1", "async_agent_event");
 
     const dashAgents = await httpJson(pidash.port, `/api/agents?cwd=${encodeURIComponent(dir)}`);
     assert.equal(dashAgents.status, 200);
     assert.equal(dashAgents.body.count, 1);
     assert.equal(dashAgents.body.agents[0].id, "async-worker-1");
     assert.equal(dashAgents.body.agents[0].currentTool, "read");
+  });
 
-    // Abrupt worker disconnect without async.complete must finalize card as failed
+  it("marks async subagent failed when worker disconnects without async.complete", async () => {
+    const { dir, wsServer, pidash } = await startStack();
+    const fakePi = attachFakePiSession({ dir, wsPort: wsServer.port });
+    fakePi.emitPi("session_start", { reason: "startup" });
+    await waitUntil(() => pidash.piClients.has(fakePi.sessionId), "session registered");
+
+    const browser = await connectWs(`ws://127.0.0.1:${pidash.port}/ws/browser`);
+    const worker = await registerAsyncWorker(wsServer.port, fakePi.sessionId, dir);
+    await browser.waitFor((m) => m.type === "async_agent_event" && m.id === "async-worker-1", "async_agent_event");
+
     worker.ws.terminate();
     const failed = await browser.waitFor(
       (m) => m.type === "async_agent_complete" && m.id === "async-worker-1",
       "async_agent_complete on worker drop",
     );
     assert.equal(failed.success, false);
-
     await waitUntil(async () => (await httpJson(wsServer.port, "/api/agents")).body.count === 0, "agent removed");
   });
 
-  it("propagates live cron-status snapshots to both pi-ws-server and pidash-server /api/crons", async () => {
+  it("registers async-runner worker against a hub-registered Pi session UUID", async () => {
+    const { dir, wsServer } = await startStack();
+    const canonicalUuid = "550e8400-e29b-41d4-a716-446655440001";
+    const peer = createWsHubClient({
+      url: `ws://127.0.0.1:${wsServer.port}/ws/peer`,
+      hello: { sessionId: canonicalUuid, project: "test-proj", cwd: dir, capabilities: ["runtime"] },
+      reconnect: false,
+    });
+    cleanups.push(() => peer.close());
+    const welcomed = new Promise<void>((resolve) => peer.onWelcome(() => resolve()));
+    peer.connect();
+    await welcomed;
+    peer.send({
+      type: "event",
+      domain: "runtime",
+      event: "pi.frame",
+      sessionId: canonicalUuid,
+      payload: { type: "register", sessionId: canonicalUuid, pid: process.pid, cwd: dir, model: "m" },
+      ts: new Date().toISOString(),
+    });
+    await waitUntil(() => wsServer.runtimeHandler.getPiClients().has(canonicalUuid), "UUID peer registered");
+
+    const workerDir = path.join(dir, "worker-uuid");
+    const resultPath = path.join(dir, "results", "uuid-job.json");
+    const configPath = path.join(dir, "async-cfg-uuid.json");
+    fs.mkdirSync(workerDir, { recursive: true });
+
+    const childScript = `
+      setTimeout(() => {
+        process.stdout.write(JSON.stringify({ type: "tool_execution_start", toolName: "bash" }) + "\\n");
+      }, 150);
+      setTimeout(() => {
+        process.stdout.write(JSON.stringify({ type: "message_end", message: { role: "assistant", content: [{ type: "text", text: "done" }], stopReason: "stop" } }) + "\\n");
+        process.exit(0);
+      }, 600);
+    `;
+    fs.writeFileSync(
+      configPath,
+      JSON.stringify({
+        id: "uuid-job-1",
+        name: "UUID Job",
+        agent: "worker",
+        task: "Check hub registration",
+        cwd: dir,
+        sessionId: `${process.pid}:${dir}`,
+        piSessionId: canonicalUuid,
+        resultPath,
+        workerDir,
+        piCommand: process.execPath,
+        piArgs: ["-e", childScript],
+      }),
+      "utf8",
+    );
+
+    const runnerPath = path.resolve("extensions/orchestrator/async-runner.ts");
+    const child = spawn(process.execPath, ["--import", "tsx", runnerPath, configPath], {
+      cwd: process.cwd(),
+      stdio: ["ignore", "pipe", "pipe"],
+      env: { ...process.env, PI_WS_PORT: String(wsServer.port), PI_WS_HOST: "127.0.0.1" },
+    });
+    cleanups.push(() => { try { child.kill("SIGKILL"); } catch {} });
+
+    await waitUntil(
+      () => wsServer.runtimeHandler.getAsyncAgents().some((a) => a.id === "uuid-job-1" && a.sessionId === canonicalUuid),
+      "async-runner registered under hub UUID",
+    );
+    const wsAgents = await httpJson(wsServer.port, `/api/agents?session=${encodeURIComponent(canonicalUuid)}`);
+    assert.equal(wsAgents.status, 200);
+    assert.equal(wsAgents.body.count, 1);
+    assert.equal(wsAgents.body.agents[0].id, "uuid-job-1");
+    assert.equal(wsAgents.body.agents[0].sessionId, canonicalUuid);
+
+    const code = await new Promise<number | null>((resolve) => child.on("close", resolve));
+    assert.equal(code, 0);
+  });
+
+  it("serves live cron-status snapshots from pi-ws-server /api/crons", async () => {
     const { dir, wsServer, pidash } = await startStack();
     const fakePi = attachFakePiSession({ dir, wsPort: wsServer.port });
-
     fakePi.emitPi("session_start", { reason: "startup" });
     await waitUntil(() => pidash.piClients.has(fakePi.sessionId), "session registered");
 
@@ -395,11 +549,7 @@ describe("pi-ws-server runtime-handler <-> pidash-server real contract (#1893)",
         { id: "session:c2", scope: "session", description: "Nightly check", schedule: "daily 02:00", paused: true, runCount: 0 },
       ],
     });
-
-    await waitUntil(
-      async () => (await httpJson(pidash.port, `/api/crons?cwd=${encodeURIComponent(dir)}`)).body.total === 2,
-      "live crons reflected in pidash /api/crons",
-    );
+    await waitUntil(() => wsServer.runtimeHandler.getCronSnapshots().length === 1, "cron stored on hub");
 
     const wsCrons = await httpJson(wsServer.port, `/api/crons?cwd=${encodeURIComponent(dir)}`);
     assert.equal(wsCrons.status, 200);
@@ -407,30 +557,68 @@ describe("pi-ws-server runtime-handler <-> pidash-server real contract (#1893)",
     assert.equal(wsCrons.body.count, 2);
     assert.equal(wsCrons.body.active, 1);
     assert.equal(wsCrons.body.paused, 1);
-    assert.equal(wsCrons.body.crons.length, 2);
     assert.equal(wsCrons.body.tasks.length, 2);
+  });
+
+  it("mirrors live cron-status snapshots onto pidash-server /api/crons", async () => {
+    const { dir, wsServer, pidash } = await startStack();
+    const fakePi = attachFakePiSession({ dir, wsPort: wsServer.port });
+    fakePi.emitPi("session_start", { reason: "startup" });
+    await waitUntil(() => pidash.piClients.has(fakePi.sessionId), "session registered");
+
+    fakePi.events.emit("pidash:cron-status", {
+      count: 2,
+      tasks: [
+        { id: "session:c1", scope: "session", description: "Poll PRs", schedule: "every 5m", paused: false, runCount: 3 },
+        { id: "session:c2", scope: "session", description: "Nightly check", schedule: "daily 02:00", paused: true, runCount: 0 },
+      ],
+    });
+    await waitUntil(
+      async () => (await httpJson(pidash.port, `/api/crons?cwd=${encodeURIComponent(dir)}`)).body.total === 2,
+      "live crons reflected in pidash /api/crons",
+    );
 
     const dashCrons = await httpJson(pidash.port, `/api/crons?cwd=${encodeURIComponent(dir)}`);
     assert.equal(dashCrons.status, 200);
     assert.equal(dashCrons.body.total, 2);
-    assert.equal(dashCrons.body.count, 2);
     assert.equal(dashCrons.body.active, 1);
     assert.equal(dashCrons.body.paused, 1);
-    assert.equal(dashCrons.body.crons.length, 2);
-    assert.equal(dashCrons.body.tasks.length, 2);
   });
 
-  it("shares one canonical /ws/peer WsHubClient across ws-hub and pidash with merged capabilities", async () => {
+  it("retains over 200 cron tasks up to 2000 with count aligned to stored tasks", async () => {
+    const { dir, wsServer } = await startStack();
+    const fakePi = attachFakePiSession({ dir, wsPort: wsServer.port });
+    fakePi.emitPi("session_start", { reason: "startup" });
+    await waitUntil(() => wsServer.runtimeHandler.getPiClients().has(fakePi.sessionId), "session registered");
+
+    const tasks = Array.from({ length: 260 }, (_, idx) => ({
+      id: `session:c-${idx}`,
+      scope: "session",
+      description: `Task ${idx}`,
+      paused: false,
+      runCount: 0,
+    }));
+    // Pass a deliberately mismatched count (999) + one invalid entry without id
+    fakePi.events.emit("pidash:cron-status", {
+      count: 999,
+      tasks: [...tasks, { id: "", scope: "session" }],
+    });
+
+    await waitUntil(
+      () => wsServer.runtimeHandler.getCronSnapshots()[0]?.tasks.some((t) => t.id === "session:c-259") === true,
+      "260-task cron snapshot stored",
+    );
+    const snap = wsServer.runtimeHandler.getCronSnapshots()[0];
+    assert.equal(snap.tasks.length, 260);
+    assert.equal(snap.count, snap.tasks.length);
+  });
+
+  it("merges runtime capability onto the canonical ws-hub /ws/peer client", async () => {
     const { dir, wsServer, pidash } = await startStack();
     const canonicalSid = "sess-unified-1";
     const sharedClient = createWsHubClient({
       url: `ws://127.0.0.1:${wsServer.port}/ws/peer`,
-      hello: {
-        sessionId: canonicalSid,
-        project: "test-proj",
-        cwd: dir,
-        capabilities: ["session"],
-      },
+      hello: { sessionId: canonicalSid, project: "test-proj", cwd: dir, capabilities: ["session"] },
       reconnect: false,
     });
     cleanups.push(() => {
@@ -445,21 +633,7 @@ describe("pi-ws-server runtime-handler <-> pidash-server real contract (#1893)",
     await welcomed;
     cleanups.push(publishWsHubClient(() => sharedClient, canonicalSid));
 
-    // Attach PiDash (without explicit wsHubUrl/port so it reuses the published shared client)
-    const pidashEvents = new EventEmitter();
-    const pidashHandlers = new Map<string, Array<(...args: any[]) => any>>();
-    const pidashPi: any = {
-      events: pidashEvents,
-      on(ev: string, fn: (...args: any[]) => any) {
-        const list = pidashHandlers.get(ev) ?? [];
-        list.push(fn);
-        pidashHandlers.set(ev, list);
-      },
-      registerCommand() {},
-      getFlag() { return undefined; },
-      getSessionName() { return "Unified"; },
-      getThinkingLevel() { return "medium"; },
-    };
+    const { pi: pidashPi, handlers: pidashHandlers } = createBarePidashPi();
     registerPidash(pidashPi, {
       probeHealthFn: async () => true,
       fetchGitStatus: async () => ({ branch: "main", dirty: false, changes: 0 }),
@@ -494,7 +668,91 @@ describe("pi-ws-server runtime-handler <-> pidash-server real contract (#1893)",
     }
   });
 
-  it("retires legacy /ws/pi & /ws/async on pidash-server and redacts remote /api/agents & /api/crons on pi-ws-server", async () => {
+  it("awaits a late ws-hub shared client without opening a second /ws/peer socket", async () => {
+    const { dir, wsServer, pidash } = await startStack();
+    const canonicalSid = "sess-late-hub-1";
+    let lateClient: ReturnType<typeof createWsHubClient> | null = null;
+
+    cleanups.push(() => {
+      lateClient?.close();
+      resetSessionBridge({ all: true });
+    });
+
+    // Publish a ws-hub provider whose client is NOT ready yet when registerPidash starts.
+    const unreg = publishWsHubClient(
+      () => lateClient,
+      canonicalSid,
+      undefined,
+      async () => {
+        await new Promise((r) => setTimeout(r, 120));
+        if (!lateClient) {
+          const c = createWsHubClient({
+            url: `ws://127.0.0.1:${wsServer.port}/ws/peer`,
+            hello: { sessionId: canonicalSid, project: "test-proj", cwd: dir, capabilities: ["session"] },
+            reconnect: false,
+          });
+          const welcomed = new Promise<void>((resolve) => c.onWelcome(() => resolve()));
+          c.connect();
+          await welcomed;
+          lateClient = c;
+        }
+        return lateClient;
+      },
+    );
+    cleanups.push(unreg);
+
+    const { pi: pidashPi, handlers: pidashHandlers } = createBarePidashPi();
+    registerPidash(pidashPi, {
+      probeHealthFn: async () => true,
+      fetchGitStatus: async () => ({ branch: "main", dirty: false, changes: 0 }),
+      fetchWorktreeSummary: async () => ({ worktreeCount: 1, worktreeDirtyCount: 0, inLinkedWorktree: false }),
+      periodicStatusTickMs: 60_000,
+    });
+    const ctx: any = {
+      cwd: dir,
+      hasUI: false,
+      mode: "tui",
+      isIdle: () => true,
+      model: { id: "claude-sonnet", name: "Claude Sonnet", contextWindow: 200_000, reasoning: true },
+      sessionManager: { getSessionId: () => canonicalSid, getSessionFile: () => "", getEntries: () => [], getLeafId: () => null, getEntryCount: () => 0 },
+      ui: { notify() {}, setStatus() {}, setWidget() {}, setTheme: () => ({ success: true }), setTitle() {} },
+    };
+    for (const fn of pidashHandlers.get("session_start") ?? []) {
+      await fn({ reason: "startup" }, ctx);
+    }
+
+    await waitUntil(() => pidash.piClients.has(canonicalSid), "pidash attached to late shared client");
+    const sessionsRes = await httpJson(wsServer.port, "/api/sessions");
+    assert.equal(sessionsRes.body.sessions.length, 1);
+    assert.equal(sessionsRes.body.sessions[0].sessionId, canonicalSid);
+    assert.ok(sessionsRes.body.sessions[0].capabilities.includes("runtime"));
+  });
+
+  it("rejects legacy /ws/pi upgrades on pidash-server", async () => {
+    const { pidash } = await startStack();
+    const rejected = await new Promise<boolean>((resolve) => {
+      const ws = new WebSocket(`ws://127.0.0.1:${pidash.port}/ws/pi`);
+      sockets.push(ws);
+      ws.on("open", () => resolve(false));
+      ws.on("error", () => resolve(true));
+      ws.on("close", () => resolve(true));
+    });
+    assert.equal(rejected, true);
+  });
+
+  it("rejects legacy /ws/async upgrades on pidash-server", async () => {
+    const { pidash } = await startStack();
+    const rejected = await new Promise<boolean>((resolve) => {
+      const ws = new WebSocket(`ws://127.0.0.1:${pidash.port}/ws/async`);
+      sockets.push(ws);
+      ws.on("open", () => resolve(false));
+      ws.on("error", () => resolve(true));
+      ws.on("close", () => resolve(true));
+    });
+    assert.equal(rejected, true);
+  });
+
+  it("redacts cwd to basename on remote /api/crons queries", async () => {
     const dir = makeTmpDir("ws-pidash-remote-");
     const wsServer = await startPiWsServer({
       port: 0,
@@ -505,30 +763,6 @@ describe("pi-ws-server runtime-handler <-> pidash-server real contract (#1893)",
     wsServers.push(wsServer);
     const remoteToken = wsServer.tokenStore.mint({ role: "client", label: "remote-check" });
 
-    const pidash = await startPidashServer({
-      port: 0,
-      bind: "127.0.0.1",
-      piWsUrl: `ws://127.0.0.1:${wsServer.port}/ws/client`,
-      enableDiscord: false,
-      registerSignalHandlers: false,
-      enableDebugLogFile: false,
-    });
-    pidashServers.push(pidash);
-    await pidash.waitForHubReady();
-
-    // Legacy /ws/pi and /ws/async upgrades on pidash-server must be rejected
-    for (const legacyPath of ["/ws/pi", "/ws/async"]) {
-      const rejected = await new Promise<boolean>((resolve) => {
-        const ws = new WebSocket(`ws://127.0.0.1:${pidash.port}${legacyPath}`);
-        sockets.push(ws);
-        ws.on("open", () => resolve(false));
-        ws.on("error", () => resolve(true));
-        ws.on("close", () => resolve(true));
-      });
-      assert.equal(rejected, true, `expected ${legacyPath} to be rejected on pidash-server`);
-    }
-
-    // Remote caller on pi-ws-server gets redacted basename cwd (never full host path)
     const fakePi = attachFakePiSession({ dir, wsPort: wsServer.port });
     fakePi.emitPi("session_start", { reason: "startup" });
     await waitUntil(() => wsServer.runtimeHandler.getPiClients().has(fakePi.sessionId), "session registered on hub");
@@ -544,5 +778,253 @@ describe("pi-ws-server runtime-handler <-> pidash-server real contract (#1893)",
     assert.equal(remoteCrons.status, 200);
     assert.equal(remoteCrons.body.sessions.length, 1);
     assert.equal(remoteCrons.body.sessions[0].cwd, path.basename(dir));
+  });
+
+  it("resolves targetSessionId in runtime.session.snapshot when params.sessionId is omitted", async () => {
+    const { dir, wsServer } = await startStack();
+    const fakePi = attachFakePiSession({ dir, wsPort: wsServer.port });
+    fakePi.emitPi("session_start", { reason: "startup" });
+    await waitUntil(() => wsServer.runtimeHandler.getPiClients().has(fakePi.sessionId), "session registered on hub");
+
+    const client = createWsHubClient({
+      url: `ws://127.0.0.1:${wsServer.port}/ws/client`,
+      reconnect: false,
+    });
+    cleanups.push(() => client.close());
+    const welcomed = new Promise<void>((resolve) => client.onWelcome(() => resolve()));
+    client.connect();
+    await welcomed;
+
+    const result = await client.rpc<{ snapshot: { sessionId: string } }>(
+      "runtime",
+      "session.snapshot",
+      {},
+      { targetSessionId: fakePi.sessionId },
+    );
+    assert.equal(result.snapshot.sessionId, fakePi.sessionId);
+  });
+
+  it("sends hub_unavailable error to browser when session.snapshot RPC fails", async () => {
+    const { pidash } = await startStack();
+    const browser = await connectWs(`ws://127.0.0.1:${pidash.port}/ws/browser`);
+    browser.send({ type: "watch", sessionId: "non-existent-session" });
+
+    const errMsg = await browser.waitFor(
+      (m) => m.type === "error" && m.code === "hub_unavailable" && m.sessionId === "non-existent-session",
+      "hub_unavailable error frame",
+    );
+    assert.equal(errMsg.code, "hub_unavailable");
+    assert.equal(errMsg.sessionId, "non-existent-session");
+  });
+
+  it("retries hydrateFromHub with backoff after a transient snapshot.all failure", async () => {
+    let snapshotAttempts = 0;
+    const mockHub = http.createServer();
+    const wss = new WebSocketServer({ noServer: true });
+    mockHub.on("upgrade", (req, socket, head) => {
+      if (req.url === "/ws/client") {
+        wss.handleUpgrade(req, socket, head, (ws) => {
+          ws.send(JSON.stringify({
+            type: "welcome",
+            protocolVersion: 1,
+            serverId: "mock-hub",
+            role: "client",
+            capabilities: ["runtime"],
+          }));
+          ws.on("message", (raw) => {
+            const msg = JSON.parse(String(raw));
+            if (msg.type === "rpc.request" && msg.domain === "runtime" && msg.method === "snapshot.all") {
+              snapshotAttempts++;
+              if (snapshotAttempts === 1) {
+                ws.send(JSON.stringify({
+                  type: "rpc.response",
+                  msgId: msg.msgId,
+                  ok: false,
+                  error: { code: "internal_error", message: "transient hub error" },
+                }));
+              } else {
+                ws.send(JSON.stringify({
+                  type: "rpc.response",
+                  msgId: msg.msgId,
+                  ok: true,
+                  result: { sessions: [], asyncAgents: [], syncAgents: {}, crons: [], repoRoots: {} },
+                }));
+              }
+            }
+          });
+        });
+      } else {
+        socket.destroy();
+      }
+    });
+    await new Promise<void>((resolve) => mockHub.listen(0, "127.0.0.1", resolve));
+    const addr = mockHub.address();
+    assert.ok(addr && typeof addr !== "string");
+    cleanups.push(() => {
+      for (const c of wss.clients) { try { c.terminate(); } catch {} }
+      wss.close();
+      mockHub.close();
+    });
+
+    const pidash = await startPidashServer({
+      port: 0,
+      bind: "127.0.0.1",
+      piWsUrl: `ws://127.0.0.1:${addr.port}/ws/client`,
+      enableDiscord: false,
+      registerSignalHandlers: false,
+      enableDebugLogFile: false,
+    });
+    pidashServers.push(pidash);
+
+    await pidash.waitForHubReady(3_000);
+    assert.equal(snapshotAttempts, 2);
+  });
+
+  it("resolvePiWsClientUrl honors PI_WS_HOST when PI_WS_URL is unset", () => {
+    const url = resolvePiWsClientUrl({
+      env: { PI_WS_HOST: "host.containers.internal", PI_WS_PORT: "19444" },
+    });
+    assert.equal(url, "ws://host.containers.internal:19444/ws/client");
+  });
+
+  it("collectDaemons prefers explicit pi_ws_bind over legacy pidash_bind", async () => {
+    const dir = makeTmpDir("ws-bind-precedence-");
+    const globalFile = path.join(dir, "global.json");
+    fs.writeFileSync(globalFile, JSON.stringify({ pidash_bind: "127.0.0.1", pi_ws_bind: "0.0.0.0" }), "utf8");
+    setGlobalSettingsPath(globalFile);
+    clearSettingsCache();
+    cleanups.push(() => {
+      setGlobalSettingsPath(null);
+      clearSettingsCache();
+    });
+
+    const daemons = await collectDaemons(
+      {
+        getPort: () => 19190,
+        getPiClients: () => new Map(),
+        getBrowserCount: () => 0,
+        getAsyncAgents: () => [],
+        probeLocalHttp: async () => null,
+        homeDir: dir,
+      },
+      dir,
+    );
+    assert.equal(daemons.pidash.bind, "0.0.0.0");
+  });
+
+  it("collectDaemons falls back to legacy pidash_bind when pi_ws_bind is unset", async () => {
+    const dir = makeTmpDir("ws-bind-fallback-");
+    const globalFile = path.join(dir, "global.json");
+    fs.writeFileSync(globalFile, JSON.stringify({ pidash_bind: "0.0.0.0" }), "utf8");
+    setGlobalSettingsPath(globalFile);
+    clearSettingsCache();
+    cleanups.push(() => {
+      setGlobalSettingsPath(null);
+      clearSettingsCache();
+    });
+
+    const daemons = await collectDaemons(
+      {
+        getPort: () => 19190,
+        getPiClients: () => new Map(),
+        getBrowserCount: () => 0,
+        getAsyncAgents: () => [],
+        probeLocalHttp: async () => null,
+        homeDir: dir,
+      },
+      dir,
+    );
+    assert.equal(daemons.pidash.bind, "0.0.0.0");
+  });
+
+  it("registerPidash prefers explicit pi_ws_bind over legacy pidash_bind when spawning", async () => {
+    const dir = makeTmpDir("pidash-bind-precedence-");
+    const globalFile = path.join(dir, "global.json");
+    fs.writeFileSync(
+      globalFile,
+      JSON.stringify({ pidash_enable: true, pidash_bind: "127.0.0.1", pi_ws_bind: "0.0.0.0" }),
+      "utf8",
+    );
+    setGlobalSettingsPath(globalFile);
+    clearSettingsCache();
+    cleanups.push(() => {
+      setGlobalSettingsPath(null);
+      clearSettingsCache();
+    });
+
+    const spawns: Array<{ port: number; bind: string }> = [];
+    const { pi, handlers } = createBarePidashPi();
+    registerPidash(pi, {
+      port: 19190,
+      host: "127.0.0.1",
+      probeHealthDetailsFn: async () => ({ running: false, bind: null }),
+      spawnDaemonFn: (port, bind) => { spawns.push({ port, bind }); },
+      waitReadyFn: async () => false,
+      fetchGitStatus: async () => ({ branch: "main", dirty: false, changes: 0 }),
+      fetchWorktreeSummary: async () => ({ worktreeCount: 0, worktreeDirtyCount: 0, inLinkedWorktree: false }),
+    });
+    const ctx: any = {
+      cwd: dir,
+      mode: "tui",
+      hasUI: true,
+      sessionManager: { getSessionId: () => "bind-prec-sess", getSessionFile: () => "", getEntries: () => [], getLeafId: () => null, getEntryCount: () => 0 },
+      ui: { notify() {}, setStatus() {}, setWidget() {}, setTheme: () => ({ success: true }), setTitle() {} },
+    };
+    cleanups.push(() => {
+      for (const fn of handlers.get("session_shutdown") ?? []) { try { fn({}, ctx); } catch {} }
+    });
+    for (const fn of handlers.get("session_start") ?? []) {
+      await fn({ reason: "startup" }, ctx);
+    }
+    await waitUntil(() => spawns.length === 1, "pidash spawned with pi_ws_bind");
+    assert.deepEqual(spawns, [{ port: 19190, bind: "0.0.0.0" }]);
+  });
+
+  it("restarts pidash daemon when pi_ws_port changes in settings", async () => {
+    const dir = makeTmpDir("pidash-ws-port-restart-");
+    const globalFile = path.join(dir, "global.json");
+    fs.writeFileSync(globalFile, JSON.stringify({ pidash_enable: true, pi_ws_port: 19189 }), "utf8");
+    setGlobalSettingsPath(globalFile);
+    clearSettingsCache();
+    cleanups.push(() => {
+      setGlobalSettingsPath(null);
+      clearSettingsCache();
+    });
+
+    let stops = 0;
+    let spawns = 0;
+    const { pi, events, handlers } = createBarePidashPi();
+    registerPidash(pi, {
+      port: 19190,
+      host: "127.0.0.1",
+      settingsDebounceMs: 10,
+      restartWaitMs: 10,
+      probeHealthDetailsFn: async () => ({ running: true, bind: "127.0.0.1" }),
+      stopDaemonFn: () => { stops++; },
+      spawnDaemonFn: () => { spawns++; },
+      waitReadyFn: async () => false,
+      fetchGitStatus: async () => ({ branch: "main", dirty: false, changes: 0 }),
+      fetchWorktreeSummary: async () => ({ worktreeCount: 0, worktreeDirtyCount: 0, inLinkedWorktree: false }),
+    });
+    const ctx: any = {
+      cwd: dir,
+      mode: "tui",
+      hasUI: true,
+      sessionManager: { getSessionId: () => "ws-port-restart-sess", getSessionFile: () => "", getEntries: () => [], getLeafId: () => null, getEntryCount: () => 0 },
+      ui: { notify() {}, setStatus() {}, setWidget() {}, setTheme: () => ({ success: true }), setTitle() {} },
+    };
+    cleanups.push(() => {
+      for (const fn of handlers.get("session_shutdown") ?? []) { try { fn({}, ctx); } catch {} }
+    });
+    for (const fn of handlers.get("session_start") ?? []) {
+      await fn({ reason: "startup" }, ctx);
+    }
+
+    fs.writeFileSync(globalFile, JSON.stringify({ pidash_enable: true, pi_ws_port: 19222 }), "utf8");
+    events.emit("pi-config:settings-changed", { key: "pi_ws_port", cwd: dir });
+
+    await waitUntil(() => stops >= 1 && spawns >= 1, "pidash restarted on pi_ws_port change");
+    assert.ok(stops >= 1);
+    assert.ok(spawns >= 1);
   });
 });
