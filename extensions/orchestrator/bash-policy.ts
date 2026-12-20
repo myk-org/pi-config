@@ -4479,6 +4479,23 @@ function extractNestedShellScriptsForRemoteExec(cmd: string): string[] {
               if (envSplitCount < 4) {
                 envSplitCount++;
                 const splitTokens = tokenizeEnvSplitString(splitArg);
+                // GNU `env -S` expands `${VAR}` before exec, which can supply a shell or `-c`.
+                if (splitTokens.some((t) => t.includes("${"))) {
+                  const firstCmd = splitTokens.find((t) => !t.startsWith("-") && !/^[a-z_]\w*=/.test(t)) ?? "";
+                  const firstBase = (firstCmd.split("/").pop() ?? firstCmd).toLowerCase();
+                  if (
+                    !firstBase ||
+                    firstBase.includes("${") ||
+                    firstBase === "eval" ||
+                    NESTED_SHELL_EXEC_BINS.has(firstBase) ||
+                    NESTED_SHELL_WRAPPERS.has(firstBase)
+                  ) {
+                    for (const candidate of [...splitTokens, ...tokens.slice(idx + replaceCount)]) {
+                      const trimmed = candidate.trim();
+                      if (trimmed) scripts.push(trimmed);
+                    }
+                  }
+                }
                 tokens.splice(idx, replaceCount, ...splitTokens);
                 continue;
               }
@@ -4538,6 +4555,12 @@ function extractNestedShellScriptsForRemoteExec(cmd: string): string[] {
             sawC = false;
             break;
           }
+          argIdx++;
+          continue;
+        }
+        if (tok.includes("$")) {
+          // Unexpanded variable token (e.g. `${x}` or `"$flag"`) can expand to `-c` at runtime.
+          sawC = true;
           argIdx++;
           continue;
         }
