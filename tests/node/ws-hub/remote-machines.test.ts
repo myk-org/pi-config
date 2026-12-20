@@ -54,6 +54,7 @@ import {
   type PiWsServerHandle,
   type StartPiWsServerOptions,
 } from "../../../scripts/pi-ws-server.ts";
+import { parseWsHubMessage } from "../../../extensions/shared/ws-hub-protocol.ts";
 import { createMachinesHandler } from "../../../scripts/ws-hub/machines-handler.ts";
 
 const servers: PiWsServerHandle[] = [];
@@ -1446,6 +1447,126 @@ describe("static pi_ws_hub_token & automatic SSH remote provisioning (#1895)", (
     assert.equal(merged.custom_keep, "preserve-me");
     assert.equal(merged.pi_ws_remote_url, hubWsUrl);
     assert.equal(merged.pi_ws_remote_token, hubToken);
+  });
+
+  it("parseWsHubMessage ignores unknown future capability strings in welcome while rejecting non-string or empty entries", () => {
+    const parsed = parseWsHubMessage(
+      JSON.stringify({
+        type: "welcome",
+        protocolVersion: 1,
+        serverId: "hub-1",
+        role: "peer",
+        sessionId: "sess-1",
+        capabilities: ["session", "coms", "future-domain", "coms"],
+      }),
+    );
+    assert.ok(parsed);
+    assert.equal(parsed.type, "welcome");
+    assert.deepEqual(parsed.capabilities, ["session", "coms"]);
+
+    assert.equal(
+      parseWsHubMessage(
+        JSON.stringify({
+          type: "welcome",
+          protocolVersion: 1,
+          serverId: "hub-1",
+          role: "peer",
+          capabilities: ["session", 123],
+        }),
+      ),
+      null,
+    );
+    assert.equal(
+      parseWsHubMessage(
+        JSON.stringify({
+          type: "welcome",
+          protocolVersion: 1,
+          serverId: "hub-1",
+          role: "peer",
+          capabilities: ["session", "   "],
+        }),
+      ),
+      null,
+    );
+  });
+
+  it("omits machines from welcome.capabilities for legacy peers and clients while keeping /api/health domains and machines RPC routable", async () => {
+    const server = await startServer({ machinesOptions: { loadMachines: () => [] } });
+
+    const waitMessage = (ws: WebSocket, pred: (msg: any) => boolean) =>
+      new Promise<any>((resolve, reject) => {
+        const timer = setTimeout(() => reject(new Error("timed out waiting for WS frame")), 3_000);
+        const onMsg = (raw: unknown) => {
+          const msg = JSON.parse(String(raw));
+          if (pred(msg)) {
+            clearTimeout(timer);
+            ws.off("message", onMsg);
+            resolve(msg);
+          }
+        };
+        ws.on("message", onMsg);
+      });
+
+    // Legacy 6-domain peer (hello omits "machines") does not receive "machines" in welcome
+    const legacyWs = new WebSocket(`ws://127.0.0.1:${server.port}/ws/peer`);
+    sockets.push(legacyWs);
+    await new Promise<void>((resolve, reject) => {
+      legacyWs.once("open", () => resolve());
+      legacyWs.once("error", reject);
+    });
+    const legacyWelcomeP = waitMessage(legacyWs, (m) => m.type === "welcome");
+    legacyWs.send(
+      JSON.stringify({
+        type: "hello",
+        protocolVersion: 1,
+        sessionId: "legacy-peer-1",
+        project: "demo",
+        cwd: "/tmp/demo",
+        capabilities: ["session", "runtime", "task", "diff", "coms", "confirm"],
+      }),
+    );
+    const legacyWelcome = await legacyWelcomeP;
+    assert.equal(legacyWelcome.capabilities.includes("machines"), false);
+    assert.equal(legacyWelcome.capabilities.includes("coms"), true);
+
+    // Peer whose hello explicitly includes "machines" still receives "machines" in welcome
+    const capableWs = new WebSocket(`ws://127.0.0.1:${server.port}/ws/peer`);
+    sockets.push(capableWs);
+    await new Promise<void>((resolve, reject) => {
+      capableWs.once("open", () => resolve());
+      capableWs.once("error", reject);
+    });
+    const capableWelcomeP = waitMessage(capableWs, (m) => m.type === "welcome");
+    capableWs.send(
+      JSON.stringify({
+        type: "hello",
+        protocolVersion: 1,
+        sessionId: "machines-peer-1",
+        project: "demo",
+        cwd: "/tmp/demo",
+        capabilities: ["session", "machines"],
+      }),
+    );
+    const capableWelcome = await capableWelcomeP;
+    assert.equal(capableWelcome.capabilities.includes("machines"), true);
+
+    // /ws/client omits "machines" in welcome, yet machines.list RPC remains routable
+    const clientWs = new WebSocket(`ws://127.0.0.1:${server.port}/ws/client`);
+    sockets.push(clientWs);
+    const clientWelcomeP = waitMessage(clientWs, (m) => m.type === "welcome");
+    const clientWelcome = await clientWelcomeP;
+    assert.equal(clientWelcome.capabilities.includes("machines"), false);
+
+    const rpcResP = waitMessage(clientWs, (m) => m.type === "rpc.response" && m.msgId === "m-list-1");
+    clientWs.send(JSON.stringify({ type: "rpc.request", msgId: "m-list-1", domain: "machines", method: "list" }));
+    const rpcRes = await rpcResP;
+    assert.equal(rpcRes.ok, true);
+    assert.ok(Array.isArray(rpcRes.result?.machines));
+
+    // /api/health still exposes "machines"
+    const health = await httpRequest(server.port, "GET", "/api/health");
+    assert.equal(health.status, 200);
+    assert.equal(JSON.parse(health.body).domains.includes("machines"), true);
   });
 });
 

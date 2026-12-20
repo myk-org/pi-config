@@ -412,6 +412,12 @@ export function createWsHub(opts: WsHubOptions = {}): WsHub {
     return Array.from(handlers.keys());
   }
 
+  // Omit "machines" unless the peer advertised it: pre-#1914 peers reject unknown welcome capabilities and drop the frame, breaking coms.register on hub restart.
+  function getWelcomeCapabilities(advertised?: readonly WsHubDomain[]): WsHubDomain[] {
+    const domains = getDomains();
+    return advertised?.includes("machines") ? domains : domains.filter((d) => d !== "machines");
+  }
+
   function getDomainSnapshots(ctx: { remoteCaller: boolean; isLoopback?: boolean }): Record<string, unknown> {
     const out: Record<string, unknown> = {};
     for (const handler of handlers.values()) {
@@ -937,7 +943,7 @@ export function createWsHub(opts: WsHubOptions = {}): WsHub {
             serverId,
             role: "peer",
             sessionId: msg.sessionId,
-            capabilities: getDomains(),
+            capabilities: getWelcomeCapabilities(msg.capabilities),
           });
           log.info("ws_hub_peer_registered", { sessionId: msg.sessionId, project: msg.project });
           break;
@@ -1069,7 +1075,7 @@ export function createWsHub(opts: WsHubOptions = {}): WsHub {
       protocolVersion: WS_HUB_PROTOCOL_VERSION,
       serverId,
       role: "client",
-      capabilities: getDomains(),
+      capabilities: getWelcomeCapabilities(),
     });
 
     ws.on("message", (rawData: unknown) => {

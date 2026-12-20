@@ -146,10 +146,11 @@ export function isValidSessionId(v: unknown): v is string {
 }
 
 function parseCapabilities(v: unknown): WsHubDomain[] | null {
-  if (!Array.isArray(v)) return null;
+  if (!Array.isArray(v) || v.length > 64) return null;
   const out: WsHubDomain[] = [];
   for (const item of v) {
-    if (!isValidWsHubDomain(item)) return null;
+    if (typeof item !== "string" || !item.trim()) return null;
+    if (!isValidWsHubDomain(item)) continue;
     if (!out.includes(item)) out.push(item);
   }
   return out;
