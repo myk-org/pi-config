@@ -270,7 +270,7 @@ describe("pidash.ts live sessionCostUsd emission (#1769)", () => {
   it("emits live sessionCostUsd on register, turn_end, appendSessionUsage, agent_end, and session_switch", async () => {
     const dir = makeTempDir("pidash-session-cost-");
     const server = createServer((_req, res) => { res.end(JSON.stringify({ status: "ok" })); });
-    const sockets = new WebSocketServer({ server, path: "/ws/pi" });
+    const sockets = new WebSocketServer({ server, path: "/ws/peer" });
     const handlers = new Map<string, Array<(event: unknown, ctx: unknown) => void>>();
     const events = new EventEmitter();
     const frames: any[] = [];
@@ -358,7 +358,8 @@ describe("pidash.ts live sessionCostUsd emission (#1769)", () => {
         sockets.once("connection", (socket) => {
           clearTimeout(timer);
           socket.on("message", (raw) => {
-            const parsed = JSON.parse(raw.toString());
+            const outer = JSON.parse(raw.toString());
+            const parsed = outer?.type === "event" && outer?.domain === "runtime" && outer?.event === "pi.frame" ? outer.payload : outer;
             frames.push(parsed);
             frameEvents.emit("frame", parsed);
           });
@@ -576,19 +577,26 @@ describe("PiDash daemon state & loopback /api/* sessionCostUsd exposure (#1769)"
       const localPeer = localRes.body.sessions.sessions.find((s: SessionInfo) => s.sessionId === "s-peer");
       assert.equal(localPeer.sessionCostUsd, 5.0);
 
-      // Remote caller on non-loopback bind must NOT see supervised peer spend or include it in activeCostUsd (1.5 + 2.25 + 0.75 = 4.5)
+      // LAN caller on explicitly non-loopback bind (0.0.0.0) gets full peer/session/cost data (no localhost-only stripping)
       const remoteRes = await invokeApi(router, `/api/status?cwd=${encodeURIComponent(cwd)}`, {
         remoteAddress: "192.168.1.50",
         host: "192.168.1.10:19190",
       });
       assert.equal(remoteRes.statusCode, 200);
-      assert.equal(remoteRes.body.sessions.activeCostUsd, 4.5);
+      assert.equal(remoteRes.body.sessions.activeCostUsd, 9.5);
       const remotePeer = remoteRes.body.sessions.sessions.find((s: SessionInfo) => s.sessionId === "s-peer");
       assert.ok(remotePeer);
-      assert.equal("sessionCostUsd" in remotePeer, false);
-      assert.equal("sessionUsageTotals" in remotePeer, false);
+      assert.equal(remotePeer.sessionCostUsd, 5.0);
+      assert.deepEqual(remotePeer.sessionUsageTotals, totalsA);
 
-      // sanitizeSessionForRemoteViewer strips private spend only for protected sessions on remote viewers
+      // sanitizeSessionForRemoteViewer preserves full spend on non-loopback bind, strips only on loopback bind
+      const lanPeer = sanitizeSessionForRemoteViewer(
+        { sessionId: "p1", supervisedPeer: true, sessionCostUsd: 4.2, sessionUsageTotals: totalsA },
+        "10.0.0.8",
+        "0.0.0.0",
+      );
+      assert.equal(lanPeer.sessionCostUsd, 4.2);
+      assert.deepEqual(lanPeer.sessionUsageTotals, totalsA);
       const sanitizedPeer = sanitizeSessionForRemoteViewer(
         { sessionId: "p1", supervisedPeer: true, sessionCostUsd: 4.2, sessionUsageTotals: totalsA },
         "10.0.0.8",

@@ -50,6 +50,7 @@ import {
   type MachinesDomainHandler,
   type MachinesHandlerOptions,
 } from "./ws-hub/machines-handler.ts";
+import { createRuntimeHandler, type RuntimeDomainHandler } from "./ws-hub/runtime-handler.ts";
 import {
   createSessionsHandler,
   parseSessionReloadParams,
@@ -91,6 +92,7 @@ export interface PiWsServerHandle {
   readonly hub: WsHub;
   readonly tokenStore: WsHubTokenStore;
   readonly sessionsHandler: SessionsDomainHandler;
+  readonly runtimeHandler: RuntimeDomainHandler;
   readonly comsHandler: ComsDomainHandler;
   readonly confirmHandler: ConfirmDomainHandler;
   readonly machinesHandler: MachinesDomainHandler;
@@ -303,6 +305,10 @@ export async function startPiWsServer(opts: StartPiWsServerOptions = {}): Promis
     broadcastEvent: (ev) => hub.broadcastEvent(ev),
     callPeerRpc: hub.callPeerRpc,
   });
+  const runtimeHandler = createRuntimeHandler({
+    broadcastEvent: (ev) => hub.broadcastEvent(ev),
+    listenBind: bind,
+  });
   const comsHandler = createComsHandler({
     hub,
     queueStorePath: opts.comsQueuePath !== undefined ? opts.comsQueuePath : lockfilePath === null ? null : undefined,
@@ -328,6 +334,7 @@ export async function startPiWsServer(opts: StartPiWsServerOptions = {}): Promis
   // Auto-generate static pi_ws_hub_token once on server startup if unset.
   machinesHandler.ensureHubToken();
   hub.registerHandler(sessionsHandler);
+  hub.registerHandler(runtimeHandler);
   hub.registerHandler(createDiffHandler({ broadcastEvent: (ev) => hub.broadcastEvent(ev), listenAddress: bind }));
   hub.registerHandler(comsHandler);
   hub.registerHandler(confirmHandler);
@@ -871,6 +878,7 @@ export async function startPiWsServer(opts: StartPiWsServerOptions = {}): Promis
     hub,
     tokenStore,
     sessionsHandler,
+    runtimeHandler,
     comsHandler,
     confirmHandler,
     machinesHandler,

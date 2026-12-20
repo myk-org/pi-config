@@ -10,7 +10,11 @@
  */
 
 import { execFile } from "node:child_process";
+import * as crypto from "node:crypto";
+import { EventEmitter } from "node:events";
 import * as fs from "node:fs";
+import * as http from "node:http";
+import { createRequire } from "node:module";
 import * as os from "node:os";
 import * as path from "node:path";
 import { promisify } from "node:util";
@@ -18,17 +22,21 @@ import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { SessionManager } from "@earendil-works/pi-coding-agent";
 import { hyperlink } from "@earendil-works/pi-tui";
 import {
+  checkHealth,
   createDaemonClient,
   ensureUiBuilt,
   getGitBranch,
   killDaemon,
+  parseHealth,
   spawnDaemon as spawnDaemonGeneric,
   subscribeDaemonSettingsChanged,
+  waitForDaemon,
 } from "../shared/daemon-manager.js";
 import {
   clearSettingsCache,
   getSetting,
   isRemoteHubMode,
+  resolveSetting,
   resolveSettingForScope,
   tryResolveMainCheckoutRoot,
 } from "../orchestrator/project-settings.js";
@@ -64,10 +72,14 @@ import {
   type SessionUsageTotals,
 } from "../shared/session-usage.js";
 import {
+  hasPublishedWsHubClientProvider,
   markHumanRelayedImagePrompt,
   markHumanRelayedPrompt,
+  publishedWsHubClient,
   resolveBridgeSessionKey,
+  waitForPublishedWsHubClient,
 } from "../shared/session-bridge.js";
+import type { WsHubClient } from "../shared/ws-hub-client.js";
 import { projectTurnEndEvent } from "./event-projection.js";
 import { pidashModelInfo } from "./model-info.js";
 import {
@@ -92,6 +104,12 @@ import {
   snapshotPendingUiRequests,
   supportsImagesFor,
 } from "../../scripts/pidash-session-state.ts";
+import {
+  DEFAULT_PI_WS_PORT,
+  WS_HUB_PROTOCOL_VERSION,
+  isValidSessionId,
+  parseWsHubMessage,
+} from "../shared/ws-hub-protocol.js";
 
 const log = createLogger("pidash");
 const debugLog = (msg: string) => log.debug(msg);
@@ -113,6 +131,213 @@ let lastCronStatus: Record<string, unknown> | null = null;
 // current runtime.
 let currentPiEvents: any = null;
 
+function createSharedWsHubSocketAdapter(
+  sharedClient: WsHubClient,
+  onRuntimeMessage: (inner: unknown) => Promise<void>,
+): any {
+  const emitter = new EventEmitter();
+  let closed = false;
+  let readyState = sharedClient.isConnected() ? 1 : 0;
+
+  const offRpc = sharedClient.handleRpc("runtime", "peer.message", async (params) => {
+    const inner = params?.message;
+    if (inner && typeof inner === "object") {
+      await onRuntimeMessage(inner);
+    }
+    return { ok: true };
+  });
+
+  const cleanup = () => {
+    if (closed) return;
+    closed = true;
+    readyState = 3;
+    offRpc();
+    offWelcome();
+    offDisconnect();
+  };
+
+  const offWelcome = sharedClient.onWelcome(() => {
+    if (closed || readyState === 1) return;
+    readyState = 1;
+    emitter.emit("open");
+  });
+
+  const offDisconnect = sharedClient.onDisconnect(() => {
+    if (closed) return;
+    cleanup();
+    emitter.emit("close", 1006, Buffer.from("shared ws-hub disconnected"));
+  });
+
+  if (readyState === 1) {
+    queueMicrotask(() => {
+      if (!closed) emitter.emit("open");
+    });
+  }
+
+  const adapter: any = {
+    get readyState() {
+      return readyState;
+    },
+    on: (ev: string, fn: (...args: any[]) => void) => {
+      emitter.on(ev, fn);
+      return adapter;
+    },
+    once: (ev: string, fn: (...args: any[]) => void) => {
+      emitter.once(ev, fn);
+      return adapter;
+    },
+    off: (ev: string, fn: (...args: any[]) => void) => {
+      emitter.off(ev, fn);
+      return adapter;
+    },
+    removeListener: (ev: string, fn: (...args: any[]) => void) => {
+      emitter.removeListener(ev, fn);
+      return adapter;
+    },
+    send(raw: string) {
+      if (closed) return;
+      const msg = parseWsHubMessage(raw);
+      if (!msg) return;
+      if (msg.type === "hello") {
+        sharedClient.addCapabilities(["runtime"]);
+        const patch: Record<string, unknown> = {};
+        if (msg.cname) patch.cname = msg.cname;
+        if (msg.purpose) patch.purpose = msg.purpose;
+        if (msg.branch) patch.branch = msg.branch;
+        if (msg.model) patch.model = msg.model;
+        if (Object.keys(patch).length > 0) {
+          sharedClient.updateSession(patch);
+        }
+        return;
+      }
+      if (msg.type === "event") {
+        const sid = sharedClient.getSessionId() ?? msg.sessionId;
+        sharedClient.send({ ...msg, ...(sid ? { sessionId: sid } : {}) });
+        return;
+      }
+      sharedClient.send(msg);
+    },
+    ping() {
+      if (!closed && sharedClient.isConnected()) {
+        queueMicrotask(() => {
+          if (!closed) emitter.emit("pong");
+        });
+      }
+    },
+    close() {
+      if (closed) return;
+      cleanup();
+      emitter.emit("close", 1000, Buffer.from("closed"));
+    },
+    terminate() {
+      adapter.close();
+    },
+  };
+  return adapter;
+}
+
+/**
+ * Deferred socket adapter used when `ws-hub` is registered in this process but its
+ * shared `WsHubClient` is still connecting. Awaits the published shared client and
+ * delegates to it instead of ever opening a second standalone `/ws/peer` socket.
+ */
+function createDeferredSharedWsHubSocketAdapter(
+  awaitSharedClient: () => Promise<WsHubClient | null>,
+  onAttached: (client: WsHubClient) => void,
+  onRuntimeMessage: (inner: unknown) => Promise<void>,
+): any {
+  const emitter = new EventEmitter();
+  let closed = false;
+  let innerAdapter: any = null;
+  const queuedSends: string[] = [];
+
+  const adapter: any = {
+    get readyState() {
+      if (closed) return 3;
+      return innerAdapter ? innerAdapter.readyState : 0;
+    },
+    on: (ev: string, fn: (...args: any[]) => void) => {
+      emitter.on(ev, fn);
+      return adapter;
+    },
+    once: (ev: string, fn: (...args: any[]) => void) => {
+      emitter.once(ev, fn);
+      return adapter;
+    },
+    off: (ev: string, fn: (...args: any[]) => void) => {
+      emitter.off(ev, fn);
+      return adapter;
+    },
+    removeListener: (ev: string, fn: (...args: any[]) => void) => {
+      emitter.removeListener(ev, fn);
+      return adapter;
+    },
+    send(raw: string) {
+      if (closed) return;
+      if (innerAdapter) {
+        innerAdapter.send(raw);
+      } else {
+        queuedSends.push(raw);
+      }
+    },
+    ping() {
+      if (!closed && innerAdapter) innerAdapter.ping();
+    },
+    close() {
+      if (closed) return;
+      closed = true;
+      queuedSends.length = 0;
+      if (innerAdapter) {
+        innerAdapter.close();
+      } else {
+        emitter.emit("close", 1000, Buffer.from("closed"));
+      }
+    },
+    terminate() {
+      adapter.close();
+    },
+  };
+
+  void awaitSharedClient()
+    .then((resolved) => {
+      if (closed) return;
+      if (!resolved) {
+        closed = true;
+        queuedSends.length = 0;
+        emitter.emit("close", 1006, Buffer.from("shared ws-hub unavailable"));
+        return;
+      }
+      onAttached(resolved);
+      const bound = createSharedWsHubSocketAdapter(resolved, onRuntimeMessage);
+      innerAdapter = bound;
+      bound.on("open", () => {
+        if (closed) return;
+        for (const msg of queuedSends.splice(0)) {
+          bound.send(msg);
+        }
+        emitter.emit("open");
+      });
+      bound.on("pong", () => {
+        if (!closed) emitter.emit("pong");
+      });
+      bound.on("close", (code: number, reason: Buffer) => {
+        if (closed) return;
+        closed = true;
+        emitter.emit("close", code, reason);
+      });
+    })
+    .catch(() => {
+      if (closed) return;
+      closed = true;
+      queuedSends.length = 0;
+      emitter.emit("close", 1006, Buffer.from("shared ws-hub wait failed"));
+    });
+
+  return adapter;
+}
+
+const _pidashRequire = createRequire(import.meta.url);
+
 // ── Helpers ──────────────────────────────────────────────────────────
 
 function resolvePidashConnectHost(bind: string, env: NodeJS.ProcessEnv = process.env): string {
@@ -121,7 +346,11 @@ function resolvePidashConnectHost(bind: string, env: NodeJS.ProcessEnv = process
   return resolveLocalProbeHost(bind);
 }
 
-function spawnDaemon(port: number, bind = DEFAULT_BIND_ADDRESS): void {
+function spawnDaemon(
+  port: number,
+  bind = DEFAULT_BIND_ADDRESS,
+  extraEnv: Record<string, string> = {},
+): void {
   if (isRemoteHubMode()) {
     log.info("pidash_spawn_skipped_remote_hub_mode", { port, bind });
     return;
@@ -130,9 +359,38 @@ function spawnDaemon(port: number, bind = DEFAULT_BIND_ADDRESS): void {
   spawnDaemonGeneric({
     serverScript: "pidash-server.ts",
     logFile: path.join(process.env.HOME || "/tmp", ".pi", "pidash-server.log"),
-    env: { PI_PIDASH_PORT: String(port), PI_PIDASH_BIND: bind },
+    env: { PI_PIDASH_PORT: String(port), PI_PIDASH_BIND: bind, ...extraEnv },
     log: debugLog,
   });
+}
+
+function readPiWsLockfile(lockfilePath?: string): { port: number; bind: string } | null {
+  const target = lockfilePath?.trim() || process.env.PI_WS_LOCKFILE?.trim() || path.join(os.homedir(), ".pi", "pi-ws-server.lock");
+  try {
+    const raw = JSON.parse(fs.readFileSync(target, "utf8"));
+    const port = Number(raw?.port);
+    if (!Number.isInteger(port) || port <= 0 || port > 65535) return null;
+    const bind = parseBindAddress(raw?.bind) ?? DEFAULT_BIND_ADDRESS;
+    return { port, bind };
+  } catch {
+    return null;
+  }
+}
+
+function isPiWsStopMarkerPresent(): boolean {
+  try {
+    return fs.existsSync(
+      `${(process.env.PI_WS_LOCKFILE || "").trim() || path.join(os.homedir(), ".pi", "pi-ws-server.lock")}.stopped`,
+    );
+  } catch {
+    return false;
+  }
+}
+
+function toValidWsHubSessionId(rawSessionId: string): string {
+  if (isValidSessionId(rawSessionId)) return rawSessionId;
+  const digest = crypto.createHash("sha256").update(rawSessionId, "utf8").digest("hex").slice(0, 24);
+  return `pidash-${process.pid}-${digest}`;
 }
 
 const execFileAsync = promisify(execFile);
@@ -692,7 +950,6 @@ export function isPidashConnectableCtx(
 const DEFAULT_PIDASH_PORT = 19190;
 const INITIAL_TMPDIR = nearestRealPath(os.tmpdir());
 const INITIAL_PIDASH_PORT = (process.env.PI_PIDASH_PORT || "").trim();
-const INITIAL_PIDASH_BRIDGE_SOCK = (process.env.PI_PIDASH_BRIDGE_SOCK || "").trim();
 
 function nearestRealPath(targetPath: string): string {
   const absolute = path.resolve(targetPath);
@@ -733,7 +990,6 @@ export function resolveIsolatedNodeTestPidashPort(opts: {
   explicitPort?: number;
   env?: NodeJS.ProcessEnv;
   initialPidashPort?: string;
-  initialBridgeSock?: string;
 }): number | null {
   const env = opts.env ?? process.env;
   if (env.NODE_TEST_CONTEXT === undefined) return null;
@@ -742,51 +998,30 @@ export function resolveIsolatedNodeTestPidashPort(opts: {
   if (explicit !== null) return explicit;
 
   const initPort = (opts.initialPidashPort ?? INITIAL_PIDASH_PORT).trim();
-  const initBridgeSock = (opts.initialBridgeSock ?? INITIAL_PIDASH_BRIDGE_SOCK).trim();
-  const bridgeSock = (env.PI_PIDASH_BRIDGE_SOCK || "").trim();
-  const hasBridgeUrlOrToken = Boolean(
-    (env.PI_PIDASH_BRIDGE_URL || "").trim() || (env.PI_PIDASH_BRIDGE_TOKEN || "").trim(),
-  );
   const rawEnvPort = (env.PI_PIDASH_PORT || "").trim();
   const parsedEnvPort = parseValidPidashPort(rawEnvPort);
 
-  // 1. Explicit isolated test UDS bridge inside os.tmpdir() (e.g. startHostPidashBridge tests).
-  if (bridgeSock && isInsideTempTree(bridgeSock)) {
-    if (
-      parsedEnvPort !== null &&
-      parsedEnvPort !== DEFAULT_PIDASH_PORT &&
-      (!initBridgeSock || isInsideTempTree(initBridgeSock) || rawEnvPort !== initPort)
-    ) {
-      return parsedEnvPort;
-    }
-    return null;
-  }
-
-  // 2. Explicit isolated project or global settings file inside os.tmpdir().
+  // 1. Explicit isolated project or global settings file inside os.tmpdir().
   for (const scope of ["project", "global"] as const) {
-    const resolved = resolveSettingForScope(opts.cwd, "pidash_port", scope);
-    if (
-      resolved &&
-      (resolved.source === "P" || resolved.source === "G") &&
-      resolved.path &&
-      isInsideTempTree(resolved.path)
-    ) {
-      const configured = parseValidPidashPort(resolved.value);
-      if (configured !== null && configured !== DEFAULT_PIDASH_PORT) {
-        return configured;
+    for (const key of ["pi_ws_port", "pidash_port"] as const) {
+      const resolved = resolveSettingForScope(opts.cwd, key, scope);
+      if (
+        resolved &&
+        (resolved.source === "P" || resolved.source === "G") &&
+        resolved.path &&
+        isInsideTempTree(resolved.path)
+      ) {
+        const configured = parseValidPidashPort(resolved.value);
+        const defaultForKey = key === "pi_ws_port" ? DEFAULT_PI_WS_PORT : DEFAULT_PIDASH_PORT;
+        if (configured !== null && configured !== defaultForKey) {
+          return configured;
+        }
       }
     }
   }
 
-  // 3. Explicit non-default PI_PIDASH_PORT set by the test (never ambient bridge URL/token or inherited port).
-  if (hasBridgeUrlOrToken) return null;
+  // 2. Explicit non-default PI_PIDASH_PORT set by the test (never inherited port).
   if (parsedEnvPort === null || parsedEnvPort === DEFAULT_PIDASH_PORT) return null;
-  if (bridgeSock) {
-    // Non-temp PI_PIDASH_BRIDGE_SOCK is the live Podman bridge; only allow if inherited at
-    // process start and the test explicitly overwrote PI_PIDASH_PORT to a different ephemeral port.
-    if (!initBridgeSock || rawEnvPort === initPort) return null;
-    return parsedEnvPort;
-  }
   if (initPort && rawEnvPort === initPort) return null;
   return parsedEnvPort;
 }
@@ -1028,6 +1263,12 @@ export interface PidashRegisterOptions {
   port?: number;
   /** Explicit isolated test host (defaults to 127.0.0.1 when `port` is set under NODE_TEST_CONTEXT). */
   host?: string;
+  /** Explicit `pi-ws-server` `/ws/peer` URL override (primarily for tests). */
+  wsHubUrl?: string;
+  /** Explicit `pi-ws-server` port override (primarily for tests). */
+  wsHubPort?: number;
+  /** Explicit `pi-ws-server` bearer token override. */
+  wsHubToken?: string;
   reconnectPollIntervalMs?: number;
   periodicStatusTickMs?: number;
   rpcStatusIntervalMs?: number;
@@ -1037,8 +1278,9 @@ export interface PidashRegisterOptions {
   spawnDaemonFn?: (port: number, bind: string) => void;
   stopDaemonFn?: () => void;
   probeHealthFn?: (port: number) => Promise<boolean>;
+  probeHealthDetailsFn?: (port: number, host: string) => Promise<{ running: boolean; bind: string | null }>;
   waitReadyFn?: (port: number, maxWaitSeconds: number, onLog: (msg: string) => void) => Promise<boolean>;
-  createWebSocketFn?: (url: string) => any;
+  createWebSocketFn?: (url: string, wsOpts?: Record<string, unknown>) => any;
   settingsDebounceMs?: number;
   restartWaitMs?: number;
 }
@@ -1069,34 +1311,78 @@ export function registerPidash(
     PI_COMS_SUPERVISED_PEER: process.env.PI_COMS_SUPERVISED_PEER,
     PI_PIDASH_HOST: process.env.PI_PIDASH_HOST,
     PI_PIDASH_PORT: process.env.PI_PIDASH_PORT,
-    PI_PIDASH_BRIDGE_SOCK: process.env.PI_PIDASH_BRIDGE_SOCK,
-    PI_PIDASH_BRIDGE_URL: process.env.PI_PIDASH_BRIDGE_URL,
-    PI_PIDASH_BRIDGE_TOKEN: process.env.PI_PIDASH_BRIDGE_TOKEN,
     PI_COMS_CONTAINER_NAME: process.env.PI_COMS_CONTAINER_NAME,
     PI_COMS_PARENT_SESSION_ID: process.env.PI_COMS_PARENT_SESSION_ID,
+    PI_WS_URL: process.env.PI_WS_URL,
+    PI_WS_HOST: process.env.PI_WS_HOST,
+    PI_WS_PORT: process.env.PI_WS_PORT,
+    PI_WS_BIND: process.env.PI_WS_BIND,
+    PI_WS_TOKEN: process.env.PI_WS_TOKEN,
+    PI_WS_LOCKFILE: process.env.PI_WS_LOCKFILE,
   };
   const projectCwd = process.cwd();
   const isNodeTest = registrationEnv.NODE_TEST_CONTEXT !== undefined;
   const explicitTestHost = (opts.host || "").trim();
-  const explicitTestPort = parseValidPidashPort(opts.port);
-  const hasExplicitHostEnv = Boolean((registrationEnv.PI_PIDASH_HOST || "").trim());
-  const rawBridgeSock = (registrationEnv.PI_PIDASH_BRIDGE_SOCK || "").trim();
-  const hasRawPidashBridge = Boolean(rawBridgeSock);
-  const hasIsolatedTestBridge = Boolean(rawBridgeSock) && isInsideTempTree(rawBridgeSock);
-  const useBridgeEndpoint = hasRawPidashBridge && (!isNodeTest || hasIsolatedTestBridge);
+  const explicitTestPort = parseValidPidashPort(opts.wsHubPort ?? opts.port);
+  const hasExplicitHostEnv = Boolean((registrationEnv.PI_PIDASH_HOST || registrationEnv.PI_WS_HOST || "").trim());
+  const isContainerizedPeer = Boolean((registrationEnv.PI_COMS_CONTAINER_NAME || "").trim());
   const getPidashCwd = (ctx?: any): string => (typeof ctx?.cwd === "string" && ctx.cwd ? ctx.cwd : projectCwd);
-  const resolveNodeTestPort = (ctx?: any): number | null =>
-    resolveIsolatedNodeTestPidashPort({
+  const resolveNodeTestPort = (ctx?: any): number | null => {
+    const explicitWs = parseValidPidashPort(opts.wsHubPort);
+    if (explicitWs !== null) return explicitWs;
+    const rawEnvWsPort = parseValidPidashPort(registrationEnv.PI_WS_PORT);
+    if (rawEnvWsPort !== null && rawEnvWsPort !== DEFAULT_PI_WS_PORT) return rawEnvWsPort;
+    return resolveIsolatedNodeTestPidashPort({
       cwd: getPidashCwd(ctx),
       explicitPort: opts.port,
       env: registrationEnv,
     });
-  const getPidashBind = (ctx?: any): string =>
-    parseBindAddress(getSetting(getPidashCwd(ctx), "pidash_bind")) ?? DEFAULT_BIND_ADDRESS;
+  };
+  const getPiWsBind = (ctx?: any): string =>
+    parseBindAddress(registrationEnv.PI_WS_BIND ?? getSetting(getPidashCwd(ctx), "pi_ws_bind")) ?? DEFAULT_BIND_ADDRESS;
+  const getPiWsPort = (ctx?: any): number => {
+    if (explicitTestPort !== null) return explicitTestPort;
+    if (isNodeTest) {
+      const testPort = resolveNodeTestPort(ctx);
+      if (testPort !== null) return testPort;
+    }
+    const envPort = parseValidPidashPort(registrationEnv.PI_WS_PORT);
+    if (envPort !== null) return envPort;
+    if (!isNodeTest) {
+      const lock = readPiWsLockfile(registrationEnv.PI_WS_LOCKFILE);
+      if (lock) return lock.port;
+    }
+    return parseValidPidashPort(getSetting(getPidashCwd(ctx), "pi_ws_port")) ?? DEFAULT_PI_WS_PORT;
+  };
+  const getPiWsHost = (ctx?: any): string => {
+    if (explicitTestHost) return explicitTestHost;
+    if (isNodeTest && explicitTestPort !== null) return "127.0.0.1";
+    const envHost = (registrationEnv.PI_WS_HOST || "").trim();
+    if (envHost) return envHost;
+    if ((registrationEnv.PI_PIDASH_HOST || "").trim()) return resolvePidashHost(registrationEnv);
+    if (!isNodeTest) {
+      const lock = readPiWsLockfile(registrationEnv.PI_WS_LOCKFILE);
+      if (lock) return resolveLocalProbeHost(lock.bind);
+    }
+    return resolveLocalProbeHost(getPiWsBind(ctx));
+  };
+  const getPiWsToken = (): string | undefined =>
+    opts.wsHubToken?.trim() || (registrationEnv.PI_WS_TOKEN || "").trim() || undefined;
+  const getPidashBind = (ctx?: any): string => {
+    const cwd = getPidashCwd(ctx);
+    const piWsSetting = resolveSetting(cwd, "pi_ws_bind");
+    if (piWsSetting && piWsSetting.source !== "D") {
+      return parseBindAddress(piWsSetting.value) ?? DEFAULT_BIND_ADDRESS;
+    }
+    const pidashSetting = resolveSetting(cwd, "pidash_bind");
+    if (pidashSetting && pidashSetting.source !== "D") {
+      return parseBindAddress(pidashSetting.value) ?? DEFAULT_BIND_ADDRESS;
+    }
+    return parseBindAddress(piWsSetting?.value ?? pidashSetting?.value) ?? DEFAULT_BIND_ADDRESS;
+  };
   const getPidashHost = (ctx?: any): string => {
     if (explicitTestHost) return explicitTestHost;
     if (isNodeTest && explicitTestPort !== null) return "127.0.0.1";
-    if (useBridgeEndpoint) return "127.0.0.1";
     return hasExplicitHostEnv
       ? resolvePidashHost(registrationEnv)
       : resolvePidashConnectHost(getPidashBind(ctx), registrationEnv);
@@ -1121,11 +1407,17 @@ export function registerPidash(
   const canConnectCtx = (ctx: unknown): boolean => {
     if (!isPidashConnectableCtx(ctx, registrationEnv)) return false;
     if (isNodeTest) {
+      const bridgeKey = resolveBridgeSessionKey(ctx as any);
+      if (
+        !opts.createWebSocketFn &&
+        !opts.wsHubUrl &&
+        (publishedWsHubClient(bridgeKey) || hasPublishedWsHubClientProvider(bridgeKey))
+      ) {
+        return true;
+      }
       if (resolveNodeTestPort(ctx) === null) {
         log.debug("pidash_autoconnect_blocked_in_node_test", {
           cwd: getPidashCwd(ctx),
-          hasBridgeSock: hasRawPidashBridge,
-          hasBridgeUrl: Boolean((registrationEnv.PI_PIDASH_BRIDGE_URL || "").trim()),
         });
         return false;
       }
@@ -1154,10 +1446,6 @@ export function registerPidash(
       const testPort = resolveNodeTestPort(ctx);
       if (testPort !== null) return testPort;
     }
-    if (useBridgeEndpoint) {
-      const bridgePort = parseValidPidashPort(registrationEnv.PI_PIDASH_PORT);
-      if (bridgePort !== null) return bridgePort;
-    }
     return Number(getSetting(getPidashCwd(ctx), "pidash_port")) || DEFAULT_PIDASH_PORT;
   };
   const isPidashEnabled = (ctx?: any): boolean => Boolean(getSetting(getPidashCwd(ctx), "pidash_enable"));
@@ -1167,6 +1455,33 @@ export function registerPidash(
   let lastCmdCtx: any = null;  // Command context with switchSession — updated by /pidash handler
   let statusInterval: ReturnType<typeof setInterval> | null = null;
   const sessionId = `${process.pid}:${process.cwd()}`;
+  const peerSessionId = toValidWsHubSessionId(sessionId);
+  let attachedSharedHubClient: WsHubClient | null = null;
+  const getActiveSessionId = (): string => attachedSharedHubClient?.getSessionId() || sessionId;
+  const getActivePeerSessionId = (): string => attachedSharedHubClient?.getSessionId() || peerSessionId;
+
+  function encodeRuntimeFrame(payload: string | object): string {
+    let parsedPayload: unknown = payload;
+    if (typeof payload === "string") {
+      try {
+        parsedPayload = JSON.parse(payload);
+      } catch {
+        parsedPayload = payload;
+      }
+    }
+    return JSON.stringify({
+      type: "event",
+      domain: "runtime",
+      event: "pi.frame",
+      sessionId: getActivePeerSessionId(),
+      payload: parsedPayload,
+      ts: new Date().toISOString(),
+    });
+  }
+
+  function sendRuntimeFrame(ws: any, payload: string | object): void {
+    ws.send(encodeRuntimeFrame(payload));
+  }
   const pendingUiStore = { pendingUiRequests: new Map<string, string>() };
   let activitySequence = 0;
   let activity: "working" | "waiting_for_input" | "idle" = "idle";
@@ -2303,8 +2618,8 @@ export function registerPidash(
     settingKey: "pidash_enable",
     statusKey: "9-pidash",
     log,
-    getPort: (ctx) => getPidashPort(ctx),
-    getHost: (ctx) => getPidashHost(ctx),
+    getPort: (ctx) => (isNodeTest ? getPiWsPort(ctx) : getPidashPort(ctx)),
+    getHost: (ctx) => (isNodeTest ? getPiWsHost(ctx) : getPidashHost(ctx)),
     getBind: (ctx) => getPidashBind(ctx),
     getDisplayUrl: (port, ctx) => getPidashDisplayUrl(port, ctx),
     isEnabled: (ctx) => isPidashEnabled(ctx),
@@ -2312,28 +2627,201 @@ export function registerPidash(
     unrefSocket: isSubagentChild,
     startFailureHint: " — check ~/.pi/pidash-server.log",
     strictCommandUsage: true,
+    wsPath: "/ws/peer",
+    formatOutbound: encodeRuntimeFrame,
+    getWsTarget: (ctx) => {
+      const token = getPiWsToken();
+      const headers = token ? { Authorization: `Bearer ${token}` } : undefined;
+      const explicitUrl = opts.wsHubUrl?.trim() || (registrationEnv.PI_WS_URL || "").trim();
+      if (explicitUrl) {
+        return { url: explicitUrl, ...(headers ? { headers } : {}) };
+      }
+      return {
+        host: getPiWsHost(ctx),
+        port: getPiWsPort(ctx),
+        path: "/ws/peer",
+        ...(headers ? { headers } : {}),
+      };
+    },
     reconnectPollIntervalMs: opts.reconnectPollIntervalMs,
     restartWaitMs: opts.restartWaitMs,
     probeHealth: opts.probeHealthFn,
     waitReady: opts.waitReadyFn,
-    createWebSocket: opts.createWebSocketFn,
+    createWebSocket:
+      opts.createWebSocketFn ??
+      ((url: string, wsOpts?: Record<string, unknown>) => {
+        const activeCtx = client.lastCtx ?? execCtx;
+        const bridgeKey = resolveBridgeSessionKey(activeCtx);
+        const canUseSharedHub = !opts.wsHubUrl && !opts.port;
+        const shared =
+          attachedSharedHubClient ??
+          (canUseSharedHub ? publishedWsHubClient(bridgeKey) : null);
+        if (shared) {
+          attachedSharedHubClient = shared;
+          return createSharedWsHubSocketAdapter(shared, async (inner) => {
+            await handleWsMessage(Buffer.from(JSON.stringify(inner), "utf8"));
+          });
+        }
+        if (canUseSharedHub && hasPublishedWsHubClientProvider(bridgeKey)) {
+          return createDeferredSharedWsHubSocketAdapter(
+            () => waitForPublishedWsHubClient(bridgeKey, 12_000, activeCtx),
+            (resolved) => {
+              attachedSharedHubClient = resolved;
+            },
+            async (inner) => {
+              await handleWsMessage(Buffer.from(JSON.stringify(inner), "utf8"));
+            },
+          );
+        }
+        const WebSocket = _pidashRequire("ws");
+        return wsOpts ? new WebSocket(url, wsOpts) : new WebSocket(url);
+      }),
     shouldConnectCtx: (ctx) => !isRemoteHubMode(ctx?.cwd || process.cwd()) && isPidashEnabled(ctx) && canConnectCtx(ctx),
     // Only interactive TUI sessions targeting the local host auto-spawn pidash-server; supervised
-    // COMS RPC peers, live subagent children (#1610), containerized peers (`PI_PIDASH_HOST=...`
-    // or `PI_PIDASH_BRIDGE_SOCK=...`), and `node:test` runs (#1653) never auto-spawn locally.
+    // COMS RPC peers, live subagent children (#1610), containerized peers (`PI_COMS_CONTAINER_NAME`,
+    // `PI_WS_HOST=...`, or `PI_PIDASH_HOST=...`), and `node:test` runs (#1653) never auto-spawn locally.
     shouldAutoSpawn: (ctx) =>
-      !isNodeTest &&
+      (!isNodeTest || Boolean(opts.probeHealthDetailsFn)) &&
       !isSubagentChild &&
-      !hasRawPidashBridge &&
+      !isContainerizedPeer &&
       !isRemoteHubMode(ctx?.cwd || process.cwd()) &&
       isPidashEnabled(ctx) &&
       ctx?.mode === "tui" &&
       (!hasExplicitHostEnv || isLocalDaemonHost(getPidashHost(ctx))),
 
-    spawn(ctx) {
+    async findRunningPort(ctx) {
+      // Non-TUI / subagent / test callers connect directly to pi-ws-server /ws/peer
+      // without requiring pidash-server (19190) to be up.
+      const probeHubDirectly =
+        (isNodeTest && !opts.probeHealthDetailsFn) || isSubagentChild || isContainerizedPeer || ctx?.mode !== "tui";
+      if (probeHubDirectly) {
+        const bridgeKey = resolveBridgeSessionKey(ctx);
+        if (
+          !opts.createWebSocketFn &&
+          !opts.wsHubUrl &&
+          (publishedWsHubClient(bridgeKey) || hasPublishedWsHubClientProvider(bridgeKey))
+        ) {
+          return getPiWsPort(ctx);
+        }
+        const wsPort = getPiWsPort(ctx);
+        const wsHost = getPiWsHost(ctx);
+        const ok = opts.probeHealthFn
+          ? await opts.probeHealthFn(wsPort)
+          : await checkHealth(wsPort, wsHost, isSubagentChild);
+        return ok ? wsPort : null;
+      }
+      const uiPort = getPidashPort(ctx);
+      const uiHost = getPidashHost(ctx);
+      const configuredBind = getPidashBind(ctx);
+      const probeUiHealth = async (): Promise<{ running: boolean; bind: string | null }> => {
+        if (opts.probeHealthDetailsFn) {
+          return opts.probeHealthDetailsFn(uiPort, uiHost);
+        }
+        if (opts.probeHealthFn) {
+          return { running: await opts.probeHealthFn(uiPort), bind: null };
+        }
+        return await new Promise<{ running: boolean; bind: string | null }>((resolve) => {
+          let settled = false;
+          const finish = (val: { running: boolean; bind: string | null }) => {
+            if (settled) return;
+            settled = true;
+            resolve(val);
+          };
+          const req = http.request(
+            { hostname: uiHost, port: uiPort, path: "/api/health", timeout: 2000 },
+            (res) => {
+              let body = "";
+              res.setEncoding("utf8");
+              res.on("data", (chunk) => {
+                if (body.length < 16_384) body += chunk;
+              });
+              res.on("end", () => {
+                const parsed = parseHealth(body);
+                let bind: string | null = null;
+                try {
+                  const data = JSON.parse(body);
+                  if (typeof data?.bind === "string" && data.bind.trim()) {
+                    bind = data.bind.trim();
+                  }
+                } catch {}
+                finish({ running: parsed.running, bind });
+              });
+            },
+          );
+          req.on("error", () => finish({ running: false, bind: null }));
+          req.on("timeout", () => {
+            req.destroy();
+            finish({ running: false, bind: null });
+          });
+          req.end();
+        });
+      };
+      const uiHealth = await probeUiHealth();
+      if (!uiHealth.running) return null;
+      const runningBind = parseBindAddress(uiHealth.bind);
+      if (runningBind && runningBind !== configuredBind) {
+        log.info("pidash_bind_mismatch_restart", {
+          port: uiPort,
+          runningBind,
+          configuredBind,
+        });
+        stopPidashDaemon();
+        const deadline = Date.now() + 1500;
+        while (Date.now() < deadline) {
+          await new Promise((r) => setTimeout(r, 100));
+          const stillUp = await probeUiHealth();
+          if (!stillUp.running) break;
+        }
+        return null;
+      }
+      // Ensure pi-ws-server is also up before connecting /ws/peer
+      const wsPort = getPiWsPort(ctx);
+      const wsHost = getPiWsHost(ctx);
+      const wsOk = await checkHealth(wsPort, wsHost, false);
+      if (!wsOk) {
+        if (isPiWsStopMarkerPresent()) {
+          log.debug("pidash_pi_ws_spawn_skipped_stop_marker", { phase: "detect", port: wsPort });
+        } else {
+          const wsBind = getPiWsBind(ctx);
+          spawnDaemonGeneric({
+            serverScript: "pi-ws-server.ts",
+            logFile: path.join(os.homedir(), ".pi", "logs", "pi-ws-server", "daemon.log"),
+            env: { PI_WS_PORT: String(wsPort), PI_WS_BIND: wsBind },
+            log: debugLog,
+          });
+          await waitForDaemon(wsPort, 10, debugLog, (p) => checkHealth(p, wsHost, false));
+        }
+      }
+      return uiPort;
+    },
+
+    async spawn(ctx) {
       const freshPort = getPidashPort(ctx);
       const freshBind = getPidashBind(ctx);
-      spawnPidashDaemon(freshPort, freshBind);
+      const wsPort = getPiWsPort(ctx);
+      const wsBind = getPiWsBind(ctx);
+      const wsHost = resolveLocalProbeHost(wsBind);
+      if (!opts.spawnDaemonFn && !(await checkHealth(wsPort, wsHost, false))) {
+        if (isPiWsStopMarkerPresent()) {
+          log.debug("pidash_pi_ws_spawn_skipped_stop_marker", { phase: "spawn", port: wsPort });
+        } else {
+          spawnDaemonGeneric({
+            serverScript: "pi-ws-server.ts",
+            logFile: path.join(os.homedir(), ".pi", "logs", "pi-ws-server", "daemon.log"),
+            env: { PI_WS_PORT: String(wsPort), PI_WS_BIND: wsBind },
+            log: debugLog,
+          });
+          await waitForDaemon(wsPort, 10, debugLog, (p) => checkHealth(p, wsHost, false));
+        }
+      }
+      if (opts.spawnDaemonFn) {
+        spawnPidashDaemon(freshPort, freshBind);
+      } else {
+        spawnDaemon(freshPort, freshBind, {
+          PI_WS_PORT: String(wsPort),
+          PI_WS_BIND: wsBind,
+        });
+      }
       return freshPort;
     },
 
@@ -2344,6 +2832,16 @@ export function registerPidash(
 
     async beforeOpen(ctx) {
       const startEpoch = sessionEpoch;
+      const bridgeKey = resolveBridgeSessionKey(ctx);
+      if (!opts.createWebSocketFn && !opts.wsHubUrl && !opts.port) {
+        attachedSharedHubClient = await waitForPublishedWsHubClient(bridgeKey, 12_000, ctx);
+        if (!attachedSharedHubClient && hasPublishedWsHubClientProvider(bridgeKey)) {
+          log.debug("pidash_deferred_until_shared_ws_hub_ready", { bridgeKey });
+          return { abort: true };
+        }
+      } else {
+        attachedSharedHubClient = null;
+      }
       const policy = getPeriodicStatusPolicy(ctx, registrationEnv, {
         tuiIntervalMs: periodicStatusTickMs,
         rpcIntervalMs: rpcStatusIntervalMs,
@@ -2401,7 +2899,6 @@ export function registerPidash(
             env: registrationEnv,
           });
       const supervisedPeer = !subagentChild && isSupervisedRpcPeerCtx(ctx, registrationEnv);
-      const localhostOnly = subagentChild && registrationEnv.PI_PIDASH_LOCALHOST_ONLY === "1";
       const containerName = !subagentChild
         ? ((registrationEnv.PI_COMS_CONTAINER_NAME || "").trim() || undefined)
         : undefined;
@@ -2432,10 +2929,36 @@ export function registerPidash(
       const initialUsage = readSessionUsage(ctx);
       lastSessionUsageTotals = initialUsage.sessionUsageTotals;
       lastUsageCacheKey = initialUsage.cacheKey;
-      const reg = JSON.stringify({
+      // 1. Register this peer session on pi-ws-server (/ws/peer) before emitting runtime frames.
+      const activeSessionId = getActiveSessionId();
+      const activePeerSessionId = getActivePeerSessionId();
+      const effectiveHelloParentSessionId = parentSessionId || parentPiSessionId;
+      const helloFrame = JSON.stringify({
+        type: "hello",
+        protocolVersion: WS_HUB_PROTOCOL_VERSION,
+        sessionId: activePeerSessionId,
+        project: path.basename(projectRoot || ctx.cwd) || "pi",
+        cwd: ctx.cwd,
+        ...(comsIdentity.comsName ? { cname: comsIdentity.comsName } : {}),
+        ...(comsIdentity.comsPurpose ? { purpose: comsIdentity.comsPurpose } : {}),
+        machine: os.hostname(),
+        backend: isContainer() || Boolean(containerName) ? "podman" : "native",
+        supervised: supervisedPeer,
+        pid: process.pid,
+        ...(resolvedGit.branch ? { branch: resolvedGit.branch } : {}),
+        ...(m?.id || m?.name ? { model: m?.id || m?.name } : {}),
+        ...(subagentChild ? { subagentChild: true } : {}),
+        ...(subagentChild && effectiveHelloParentSessionId ? { parentSessionId: effectiveHelloParentSessionId } : {}),
+        ...(subagentAgent ? { subagentAgent } : {}),
+        ...(subagentName ? { subagentName } : {}),
+        capabilities: ["runtime"],
+      });
+      wsClient.send(helloFrame);
+
+      const regObj = {
         type: "register",
         pid: process.pid,
-        sessionId,
+        sessionId: activeSessionId,
         piSessionId: ctx.sessionManager?.getSessionId?.() || null,
         connectionGeneration: thisConnectionGeneration,
         cwd: ctx.cwd,
@@ -2466,7 +2989,6 @@ export function registerPidash(
         comsPurpose: comsIdentity.comsPurpose,
         comsProject: comsIdentity.comsProject,
         ...(supervisedPeer ? { supervisedPeer: true } : {}),
-        ...(localhostOnly ? { localhostOnly: true } : {}),
         ...(subagentChild ? { subagentChild: true } : {}),
         ...(subagentAgent ? { subagentAgent } : {}),
         ...(subagentName ? { subagentName } : {}),
@@ -2482,13 +3004,14 @@ export function registerPidash(
         ...(afkActive && afkReason ? { afkReason } : {}),
         ...(afkActive && afkScope ? { afkScope } : {}),
         ...(afkActive && afkActivatedAt !== undefined ? { afkActivatedAt } : {}),
-      });
-      log.debug(`sending register: ${reg}`);
-      wsClient.send(reg);
+      };
+      log.debug("sending runtime register", { sessionId: activeSessionId, peerSessionId: activePeerSessionId });
+      sendRuntimeFrame(wsClient, regObj);
 
       // Always load history from session file (source of truth)
-      replaySessionHistory(wsClient, ctx, (ev: string) => {
-        wsClient.send(ev);
+      const runtimeWsShim = { send: (ev: string) => sendRuntimeFrame(wsClient, ev) };
+      replaySessionHistory(runtimeWsShim, ctx, (ev: string) => {
+        sendRuntimeFrame(wsClient, ev);
       });
 
       // Re-send still-open interactive prompts after replay_complete so the daemon
@@ -2497,26 +3020,73 @@ export function registerPidash(
       if (pendingUi.length > 0) {
         log.debug("resending pending UI requests after replay_complete", { count: pendingUi.length });
         for (const rawReq of pendingUi) {
-          try { wsClient.send(rawReq); } catch {}
+          try { sendRuntimeFrame(wsClient, rawReq); } catch {}
         }
       }
 
       // Replay live async + sync subagent status after reconnect so running sync children
-      // stay visible on pidash /api/agents even when no new status event fires.
+      // stay visible on /api/agents even when no new status event fires.
       const prevAsyncStatus = lastAsyncStatus;
       try { pi.events.emit("pidash:request-async-status", {}); } catch {}
       if (lastAsyncStatus && lastAsyncStatus === prevAsyncStatus) {
-        try { wsClient.send(JSON.stringify({ type: "async-status", ...lastAsyncStatus })); } catch {}
+        try { sendRuntimeFrame(wsClient, { type: "async-status", ...lastAsyncStatus }); } catch {}
+      }
+      if (lastCronStatus) {
+        try { sendRuntimeFrame(wsClient, { type: "cron-status", ...lastCronStatus }); } catch {}
       }
 
-      updatePidashFooterStatus(ctx, _port || getPidashPort(ctx));
+      updatePidashFooterStatus(ctx, getPidashPort(ctx));
     },
 
-    onMessage(data) {
+    async onMessage(data, wsClient) {
+      const raw = Buffer.isBuffer(data) ? data.toString("utf8") : String(data);
+      const hubMsg = parseWsHubMessage(raw);
+      if (hubMsg) {
+        if (hubMsg.type === "ping") {
+          try { wsClient.send(JSON.stringify({ type: "pong", ts: hubMsg.ts })); } catch {}
+          return;
+        }
+        if (hubMsg.type === "pong" || hubMsg.type === "welcome") {
+          return;
+        }
+        if (hubMsg.type === "rpc.request") {
+          if (hubMsg.domain === "runtime" && hubMsg.method === "peer.message") {
+            const inner = hubMsg.params?.message;
+            try {
+              if (inner && typeof inner === "object") {
+                await handleWsMessage(Buffer.from(JSON.stringify(inner), "utf8"));
+              }
+              wsClient.send(JSON.stringify({
+                type: "rpc.response",
+                msgId: hubMsg.msgId,
+                ok: true,
+                result: { ok: true },
+              }));
+            } catch (err: any) {
+              wsClient.send(JSON.stringify({
+                type: "rpc.response",
+                msgId: hubMsg.msgId,
+                ok: false,
+                error: { code: "rpc_error", message: err?.message ?? String(err) },
+              }));
+            }
+            return;
+          }
+          wsClient.send(JSON.stringify({
+            type: "rpc.response",
+            msgId: hubMsg.msgId,
+            ok: false,
+            error: { code: "method_not_found", message: `Unsupported peer RPC ${hubMsg.domain}.${hubMsg.method}` },
+          }));
+          return;
+        }
+        return;
+      }
       return handleWsMessage(data);
     },
 
     onDisconnect() {
+      attachedSharedHubClient = null;
       lastGitStatus = null;
       lastWorktreeSummary = null;
       lastWorktreeDirtyScanAt = 0;
@@ -2536,11 +3106,11 @@ export function registerPidash(
       if (cleared > 0) log.debug("cleared pending UI requests on session_shutdown", { count: cleared });
       if (activeWs && isConnected) {
         try {
-          activeWs.send(JSON.stringify({
+          sendRuntimeFrame(activeWs, {
             type: "session_shutdown",
             reason: (event as any)?.reason,
             targetSessionFile: (event as any)?.targetSessionFile,
-          }));
+          });
         } catch {}
       }
       if (statusInterval) {
@@ -2567,7 +3137,7 @@ export function registerPidash(
 
   unsubSettingsWatch = subscribeDaemonSettingsChanged(
     pi,
-    new Set(["pidash_bind", "pidash_port", "pidash_enable"]),
+    new Set(["pidash_bind", "pi_ws_bind", "pidash_port", "pidash_enable", "pi_ws_port"]),
     async ({ keys, cwd }) => {
       const ctx = client.lastCtx ?? execCtx;
       if (isHeadlessChildSession(registrationEnv) || (ctx != null && !hasInteractiveTui(ctx, registrationEnv))) return;
@@ -2584,7 +3154,11 @@ export function registerPidash(
 
       const nextBind = getPidashBind(effectiveCtx);
       const nextPort = getPidashPort(effectiveCtx);
-      const needsRestart = keys.has("pidash_bind") || keys.has("pidash_port");
+      const needsRestart =
+        keys.has("pidash_bind") ||
+        keys.has("pi_ws_bind") ||
+        keys.has("pidash_port") ||
+        keys.has("pi_ws_port");
       const res = await client.executeAction(needsRestart ? "restart" : "start", effectiveCtx);
       if (res.ok) updatePidashFooterStatus(ctx, res.port ?? nextPort);
       if (ctx?.hasUI && isLiveExtensionCtx(ctx)) {
@@ -2608,6 +3182,15 @@ export function registerPidash(
       env: registrationEnv,
     },
   );
+
+  // Re-attach immediately if ws-hub publishes its shared client after an earlier deferred open.
+  pi.events.on("ws-hub:client-ready", () => {
+    if (client.shuttingDown || client.connected) return;
+    const ctx = client.lastCtx ?? execCtx;
+    if (ctx && isLiveExtensionCtx(ctx) && isPidashEnabled(ctx) && canConnectCtx(ctx)) {
+      void client.connect(ctx);
+    }
+  });
 
   // ── forward() helper ──────────────────────────────────────────────
 
@@ -2968,7 +3551,7 @@ export function registerPidash(
         if (!gitChanged && !wtChanged) return;
         if (gitChanged) lastGitStatus = git;
         if (wtChanged && wtSummary !== null) lastWorktreeSummary = wtSummary;
-        activeWs.send(JSON.stringify({
+        sendRuntimeFrame(activeWs, {
           type: "update_info",
           ...(gitChanged ? { branch: git.branch, gitDirty: git.dirty, gitChanges: git.changes } : {}),
           ...(wtChanged && wtSummary !== null ? {
@@ -2976,7 +3559,7 @@ export function registerPidash(
             worktreeDirtyCount: wtSummary.worktreeDirtyCount,
             inLinkedWorktree: wtSummary.inLinkedWorktree,
           } : {}),
-        }));
+        });
       } catch (e: any) { log.debug(`periodic status error: ${e?.message || e}`); }
       finally { inFlight = false; }
     }, periodicStatusTickMs);
@@ -3093,12 +3676,12 @@ export function registerPidash(
           });
           if (gitChanged) {
             lastGitStatus = git;
-            switchWs.send(JSON.stringify({
+            sendRuntimeFrame(switchWs, {
               type: "update_info",
               branch: git.branch,
               gitDirty: git.dirty,
               gitChanges: git.changes,
-            }));
+            });
           }
         } catch (e: any) {
           log.debug("session_switch_git_status_failed", { error: e?.message || String(e) });
