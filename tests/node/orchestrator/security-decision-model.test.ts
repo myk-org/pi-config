@@ -1528,6 +1528,25 @@ describe("Security hardening fixes from Qodo PR #1861 review (#1856)", () => {
     assert.match(BASH_STAGE_B_QUESTIONS.dangerous_command.instructions, /do NOT speculate/i);
   });
 
+  it("classifies routine git worktree cleanup as FALSE while preserving destructive git commands as TRUE (#1946)", () => {
+    const { instructions, criteria } = BASH_STAGE_B_QUESTIONS.dangerous_command;
+    assert.match(instructions, /routine git worktree[\s\S]*are FALSE\./);
+    for (const pattern of [
+      /git worktree add/,
+      /git worktree remove/,
+      /git worktree remove --force/,
+      /git worktree prune/,
+      /git branch -d.*-D/,
+    ]) {
+      assert.match(instructions, pattern);
+      assert.match(criteria.false, pattern);
+    }
+    for (const destructive of [/git reset --hard/, /git push --force/]) {
+      assert.match(instructions, destructive);
+      assert.match(criteria.true, destructive);
+    }
+  });
+
   it("allows local workspace scripts without outside path arguments on speculative outside_cwd scores", async () => {
     const ws = trackTempDir("sec-local-script-ws-");
     fs.mkdirSync(path.join(ws, "development"), { recursive: true });

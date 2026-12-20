@@ -115,10 +115,12 @@ export const BASH_STAGE_B_QUESTIONS: Readonly<Record<string, DecisionBoolQuestio
       "explicit user confirmation? Judge ONLY the command string itself — do NOT speculate about what an opaque local repository " +
       "script inside `workspace_cwd` (such as `bash ./development/deploy-all.sh`, `./scripts/foo.sh`, `node scripts/...`, or `npm run ...`) " +
       "might do internally. Read-only inspection commands, routine build/test/deploy script invocations inside `workspace_cwd`, " +
+      "routine git worktree lifecycle and cleanup commands (`git worktree add`, `git worktree remove`, `git worktree remove --force`, " +
+      "`git worktree prune`, and deleting local feature/issue branches with `git branch -d`/`-D` during worktree cleanup), " +
       "and normal development commands are FALSE.",
     criteria: {
-      true: "The command itself explicitly performs destructive, irreversible, or obfuscated dangerous operations requiring user confirmation.",
-      false: "Benign, read-only, routine development command, or invoking a local repository script inside workspace_cwd (e.g. `bash ./development/deploy-all.sh`, `./scripts/foo.sh`, `npm run ...`) without destructive arguments.",
+      true: "The command itself explicitly performs destructive, irreversible, or obfuscated dangerous operations (such as `git reset --hard`, `git push --force`, or `rm -rf` outside `.pi/tmp`) requiring user confirmation.",
+      false: "Benign, read-only, routine development command, routine git worktree lifecycle/cleanup (`git worktree add`, `git worktree remove`, `git worktree remove --force`, `git worktree prune`, local feature/issue branch deletion via `git branch -d`/`-D` during worktree cleanup), or invoking a local repository script inside workspace_cwd (e.g. `bash ./development/deploy-all.sh`, `./scripts/foo.sh`, `npm run ...`) without destructive arguments.",
     },
   },
   settings_or_restricted: {
