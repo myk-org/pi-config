@@ -102,6 +102,7 @@ function makeSpawnArgs(
     localHubHttpBaseUrl: "http://127.0.0.1:7878",
     agentDir,
     peersDir,
+    podmanImage: "localhost/pi-peer:8f00d03ffecf",
     deps: {
       probeRemoteMachine: async (m) => makeProbeOk(m),
       mintToken: async () => ({ tokenId: "tok_test_1", token: "piws_secret_token" }),
