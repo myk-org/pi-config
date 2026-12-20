@@ -4543,28 +4543,28 @@ function extractNestedShellScriptsForRemoteExec(cmd: string): string[] {
           argIdx++;
           break;
         }
-        if (tok.startsWith("--")) {
-          if (tok === "--command") {
-            sawC = true;
-            argIdx++;
-            break;
-          }
-          if (tok.startsWith("--command=")) {
-            const val = tok.slice("--command=".length).trim();
-            if (val) scripts.push(val);
-            sawC = false;
-            break;
-          }
+        if (tok === "--command") {
+          sawC = true;
+          argIdx++;
+          break;
+        }
+        if (tok.startsWith("--command=")) {
+          const val = tok.slice("--command=".length).trim();
+          if (val) scripts.push(val);
+          sawC = false;
+          break;
+        }
+        if (/^--[a-z0-9-]+$/.test(tok)) {
           argIdx++;
           continue;
         }
-        if (tok.includes("$")) {
-          // Unexpanded variable token (e.g. `${x}` or `"$flag"`) can expand to `-c` at runtime.
+        if (!sawC && tok.includes("$")) {
+          // Unexpanded variable token before `-c` (e.g. `${x}` or `"$flag"`) can expand to `-c` at runtime.
           sawC = true;
           argIdx++;
           continue;
         }
-        if ((tok.startsWith("-") || tok.startsWith("+")) && tok.length > 1) {
+        if (/^[-+][a-zA-Z0-9]+$/.test(tok)) {
           if (tok.startsWith("-") && tok.includes("c")) sawC = true;
           argIdx++;
           if (tok === "-o" || tok === "+o") argIdx++;
