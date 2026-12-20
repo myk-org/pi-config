@@ -1,12 +1,12 @@
 #!/usr/bin/env node
 /**
- * Guarded test runner for pre-commit hooks (`node-tests`, `sidecar-tests`, issue #1659).
+ * Guarded test runner for pre-commit hooks (`node-tests`, `sidecar-tests`, issues #1659, #1916).
  *
- * Strips ambient host/git/Podman/TMPDIR environment variables, snapshots the
- * SHA-256 hashes of real project (cwd + main git checkout root) and global
- * `pi-config-settings.{json,jsonc}` files before and after running the target
- * command, and fails loudly if any unit test creates, deletes, or modifies a
- * real settings file.
+ * Strips ambient host/git/Podman/TMPDIR/daemon environment variables, isolates
+ * HOME/XDG/TMPDIR/PATH inside an ephemeral workspace with `pkill`/`killall`
+ * blocker shims, snapshots real project & global `pi-config-settings.{json,jsonc}`,
+ * host daemon lockfiles/PIDs, and `.pi/run/reload.flag` before and after running
+ * the target command, and fails loudly if any unit test violates host isolation.
  *
  * Usage:
  *   node scripts/run-guarded-tests.mjs <command> [args...]
@@ -53,6 +53,8 @@ export const STRIP_ENV_KEYS = Object.freeze([
   "PI_SUBAGENT_CHILD",
   "PI_SUBAGENT_NAME",
   "PI_AGENT_NAME",
+  "PI_AGENT_DIR",
+  "PI_CODING_AGENT_DIR",
   "PI_OUTSIDE_CWD_ACCESS",
   "PI_CWD_BOUNDARY_MODE",
   "PI_CWD_BOUNDARY_ROOT",
@@ -69,9 +71,80 @@ export const STRIP_ENV_KEYS = Object.freeze([
   "PI_PIDIFF_PORT",
 ]);
 
-/** Collect real project (cwd + main checkout root) and global settings paths to guard. */
-export function collectGuardedSettingsPaths(cwd = process.cwd(), homeDir = os.homedir()) {
-  const dirs = new Set([path.join(path.resolve(cwd), ".pi"), path.join(path.resolve(homeDir), ".pi")]);
+export const STRIP_ENV_PREFIXES = Object.freeze([
+  "PI_WS_",
+  "PI_STATUSPAGE_",
+  "PI_COMS_",
+  "PI_PEER_",
+  "PI_PIDASH_",
+  "PI_PIDIFF_",
+]);
+
+export const BLOCKED_SHIM_COMMANDS = Object.freeze(["pkill", "killall"]);
+
+export const DAEMON_LOCKFILE_NAMES = Object.freeze([
+  "pi-ws-server.lock",
+  "pidash-server.lock",
+  "pidash.lock",
+  "pidiff-server.lock",
+  "statuspage-server.lock",
+]);
+
+/** Create an ephemeral isolation workspace with HOME/XDG/TMPDIR and blocker PATH shims. */
+export function createIsolationWorkspace(tmpBase) {
+  const base = tmpBase ?? (process.platform === "win32" ? os.tmpdir() : "/tmp");
+  const isoRoot = fs.mkdtempSync(path.join(base, "pi-test-iso-"));
+  const homeDir = path.join(isoRoot, "home");
+  const piConfigDir = path.join(homeDir, ".pi");
+  const xdgConfigHome = path.join(isoRoot, "xdg-config");
+  const xdgDataHome = path.join(isoRoot, "xdg-data");
+  const xdgCacheHome = path.join(isoRoot, "xdg-cache");
+  const tmpDir = path.join(isoRoot, "tmp");
+  const shimBinDir = path.join(isoRoot, "bin");
+
+  for (const dir of [homeDir, piConfigDir, xdgConfigHome, xdgDataHome, xdgCacheHome, tmpDir, shimBinDir]) {
+    fs.mkdirSync(dir, { recursive: true });
+  }
+
+  for (const cmd of BLOCKED_SHIM_COMMANDS) {
+    if (process.platform === "win32") {
+      const shimPath = path.join(shimBinDir, `${cmd}.cmd`);
+      const script = `@echo off\r\necho BLOCKED BY TEST ISOLATION: '%~0' is disabled inside unit tests (inject a stub instead of killing host processes). 1>&2\r\nexit /b 126\r\n`;
+      fs.writeFileSync(shimPath, script, "utf8");
+    } else {
+      const shimPath = path.join(shimBinDir, cmd);
+      const script =
+        `#!/bin/sh\n` +
+        `echo "BLOCKED BY TEST ISOLATION: '$0' is disabled inside unit tests (inject a stub instead of killing host processes)." >&2\n` +
+        `exit 126\n`;
+      fs.writeFileSync(shimPath, script, { encoding: "utf8", mode: 0o755 });
+      fs.chmodSync(shimPath, 0o755);
+    }
+  }
+
+  const cleanup = () => {
+    try {
+      fs.rmSync(isoRoot, { recursive: true, force: true });
+    } catch {
+      // best-effort cleanup
+    }
+  };
+
+  return {
+    isoRoot,
+    homeDir,
+    piConfigDir,
+    xdgConfigHome,
+    xdgDataHome,
+    xdgCacheHome,
+    tmpDir,
+    shimBinDir,
+    cleanup,
+  };
+}
+
+/** Resolve the main git checkout root for `cwd` (works in linked worktrees), or `null`. */
+export function resolveGitCommonRepoRoot(cwd = process.cwd()) {
   try {
     const commonDir = execFileSync("git", ["rev-parse", "--path-format=absolute", "--git-common-dir"], {
       cwd,
@@ -80,10 +153,20 @@ export function collectGuardedSettingsPaths(cwd = process.cwd(), homeDir = os.ho
       timeout: 3000,
     }).trim();
     if (commonDir && !commonDir.startsWith("fatal")) {
-      dirs.add(path.join(path.dirname(path.resolve(cwd, commonDir)), ".pi"));
+      return path.dirname(path.resolve(cwd, commonDir));
     }
   } catch {
-    // Non-git cwd: still guard cwd/.pi and home/.pi
+    // Non-git cwd
+  }
+  return null;
+}
+
+/** Collect real project (cwd + main checkout root) and global settings paths to guard. */
+export function collectGuardedSettingsPaths(cwd = process.cwd(), homeDir = os.homedir()) {
+  const dirs = new Set([path.join(path.resolve(cwd), ".pi"), path.join(path.resolve(homeDir), ".pi")]);
+  const mainRoot = resolveGitCommonRepoRoot(cwd);
+  if (mainRoot) {
+    dirs.add(path.join(mainRoot, ".pi"));
   }
 
   const paths = [];
@@ -93,6 +176,129 @@ export function collectGuardedSettingsPaths(cwd = process.cwd(), homeDir = os.ho
     }
   }
   return Array.from(new Set(paths)).sort();
+}
+
+/** Return true when `pid` is a positive integer matching a live OS process. */
+export function isProcessAlive(pid) {
+  if (typeof pid !== "number" || !Number.isInteger(pid) || pid <= 0) {
+    return false;
+  }
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return err?.code === "EPERM";
+  }
+}
+
+/** Collect host daemon lockfile paths under `<homeDir>/.pi/`. */
+export function collectDaemonLockfilePaths(homeDir = os.homedir()) {
+  const resolvedHome = path.resolve(homeDir);
+  return DAEMON_LOCKFILE_NAMES.map((name) => path.join(resolvedHome, ".pi", name));
+}
+
+/** Collect real `.pi/run/reload.flag` paths for `cwd` and (if in a worktree) main checkout root. */
+export function collectReloadFlagPaths(cwd = process.cwd()) {
+  const paths = new Set([path.join(path.resolve(cwd), ".pi", "run", "reload.flag")]);
+  const mainRoot = resolveGitCommonRepoRoot(cwd);
+  if (mainRoot) {
+    paths.add(path.join(mainRoot, ".pi", "run", "reload.flag"));
+  }
+  return Array.from(paths).sort();
+}
+
+/** Parse a positive integer PID from a small regular lockfile (JSON `.pid` or plain digits). */
+export function readLockfilePid(filePath) {
+  try {
+    const stat = fs.lstatSync(filePath);
+    if (!stat.isFile() || stat.size > 8192) {
+      return null;
+    }
+    const raw = fs.readFileSync(filePath, "utf8").trim();
+    if (!raw) {
+      return null;
+    }
+    try {
+      const parsed = JSON.parse(raw);
+      if (
+        parsed &&
+        typeof parsed === "object" &&
+        typeof parsed.pid === "number" &&
+        Number.isInteger(parsed.pid) &&
+        parsed.pid > 0
+      ) {
+        return parsed.pid;
+      }
+    } catch {
+      // Fall through to plain integer text parsing
+    }
+    if (/^\d+$/.test(raw)) {
+      const pid = Number.parseInt(raw, 10);
+      if (Number.isInteger(pid) && pid > 0) {
+        return pid;
+      }
+    }
+  } catch {
+    // Missing or unreadable lockfile
+  }
+  return null;
+}
+
+/** Snapshot host daemon lockfile presence, PID, and liveness. */
+export function snapshotDaemonLockfiles(lockPaths, isPidAliveFn = isProcessAlive) {
+  const snapshot = {};
+  for (const filePath of lockPaths) {
+    if (!fs.existsSync(filePath)) {
+      snapshot[filePath] = { exists: false, pid: null, alive: false };
+      continue;
+    }
+    const pid = readLockfilePid(filePath);
+    const alive = pid !== null ? Boolean(isPidAliveFn(pid)) : false;
+    snapshot[filePath] = { exists: true, pid, alive };
+  }
+  return snapshot;
+}
+
+/** Diff before/after host daemon snapshots to detect killed daemons or lockfile tampering. */
+export function diffDaemonSnapshots(before, after, isPidAliveFn = isProcessAlive) {
+  const changes = [];
+  const allPaths = Array.from(new Set([...Object.keys(before), ...Object.keys(after)])).sort();
+  for (const filePath of allPaths) {
+    const b = before[filePath] ?? { exists: false, pid: null, alive: false };
+    const a = after[filePath] ?? { exists: false, pid: null, alive: false };
+    if (b.alive && ((b.pid !== null && !isPidAliveFn(b.pid)) || !a.exists || !a.alive)) {
+      changes.push({ path: filePath, reason: "live daemon died", before: b, after: a });
+    } else if (b.alive && a.pid !== b.pid) {
+      changes.push({ path: filePath, reason: "live daemon PID changed", before: b, after: a });
+    } else if (!b.exists && a.exists) {
+      changes.push({ path: filePath, reason: "daemon lockfile created", before: b, after: a });
+    } else if (b.exists && !a.exists) {
+      changes.push({ path: filePath, reason: "daemon lockfile deleted", before: b, after: a });
+    } else if (b.pid !== a.pid) {
+      changes.push({ path: filePath, reason: "daemon lockfile PID mutated", before: b, after: a });
+    }
+  }
+  return changes;
+}
+
+/** Snapshot reload flag paths as `"MISSING"` or `"<sha256>:<mtimeMs>"`. */
+export function snapshotReloadFlags(flagPaths) {
+  const snapshot = {};
+  for (const filePath of flagPaths) {
+    if (!fs.existsSync(filePath)) {
+      snapshot[filePath] = "MISSING";
+      continue;
+    }
+    const stat = fs.statSync(filePath);
+    const hash = crypto.createHash("sha256").update(fs.readFileSync(filePath)).digest("hex");
+    snapshot[filePath] = `${hash}:${stat.mtimeMs}`;
+  }
+  return snapshot;
+}
+
+/** Diff before/after reload flag snapshots. */
+export function diffReloadFlags(before, after) {
+  return diffSnapshots(before, after);
 }
 
 /** Hash each guarded file path (or `"MISSING"` when absent) for before/after comparison. */
@@ -121,17 +327,48 @@ export function diffSnapshots(before, after) {
 }
 
 /** Build a scrubbed child environment for test execution. */
-export function buildGuardedEnv(baseEnv = process.env) {
+export function buildGuardedEnv(baseEnv = process.env, isolation = null) {
   const env = { ...baseEnv };
   for (const key of STRIP_ENV_KEYS) {
     delete env[key];
   }
-  // Pin TMPDIR to `/tmp` on POSIX so child processes (such as `tsx` IPC pipes at
-  // `<TMPDIR>/tsx-<uid>/<pid>.pipe`) never inherit an oversized (>70 byte) or
-  // repo-internal temp directory (issues #1659, #1670).
-  if (process.platform !== "win32") {
+  for (const key of Object.keys(env)) {
+    if (STRIP_ENV_PREFIXES.some((prefix) => key.startsWith(prefix))) {
+      delete env[key];
+    }
+  }
+  env.PI_TEST_ISOLATED = "1";
+
+  if (isolation) {
+    const realHome = baseEnv.HOME?.trim() || os.homedir();
+    if (!env.UV_CACHE_DIR?.trim() && realHome) {
+      const realUvCache = path.join(realHome, ".cache", "uv");
+      if (fs.existsSync(realUvCache)) {
+        env.UV_CACHE_DIR = realUvCache;
+      }
+    }
+    env.HOME = isolation.homeDir;
+    env.USERPROFILE = isolation.homeDir;
+    env.XDG_CONFIG_HOME = isolation.xdgConfigHome;
+    env.XDG_DATA_HOME = isolation.xdgDataHome;
+    env.XDG_CACHE_HOME = isolation.xdgCacheHome;
+    env.PI_CONFIG_DIR = isolation.piConfigDir;
+    env.TMPDIR = isolation.tmpDir;
+    if (process.platform === "win32") {
+      env.TEMP = isolation.tmpDir;
+      env.TMP = isolation.tmpDir;
+    }
+    const existingPath = env.PATH ?? (process.platform === "win32" ? env.Path : undefined);
+    env.PATH = existingPath
+      ? `${isolation.shimBinDir}${path.delimiter}${existingPath}`
+      : isolation.shimBinDir;
+  } else if (process.platform !== "win32") {
+    // Pin TMPDIR to `/tmp` on POSIX so child processes (such as `tsx` IPC pipes at
+    // `<TMPDIR>/tsx-<uid>/<pid>.pipe`) never inherit an oversized (>70 byte) or
+    // repo-internal temp directory (issues #1659, #1670).
     env.TMPDIR = "/tmp";
   }
+
   // Isolate global AFK presence so tests never fail closed when the host session is in `/afk`.
   if (!env.PI_AFK_FILE?.trim()) {
     env.PI_AFK_FILE = path.join(
@@ -164,13 +401,14 @@ export function usesNodeImportTsx(cmd, args) {
   return false;
 }
 
-/** Execute `<cmd> [...args]` with scrubbed env and fail if any guarded settings file changed. */
+/** Execute `<cmd> [...args]` with isolated env and fail if any host tripwire fires. */
 export function runGuardedTests(argv, options = {}) {
   const cwd = options.cwd ?? process.cwd();
-  const homeDir = options.homeDir ?? os.homedir();
   const stderr = options.stderr ?? process.stderr;
   const env = options.env ?? process.env;
+  const realHomeDir = options.homeDir ?? (env.HOME?.trim() || os.homedir());
   const spawn = options.spawnSyncFn ?? spawnSync;
+  const isPidAliveFn = options.isPidAliveFn ?? isProcessAlive;
 
   if (!Array.isArray(argv) || argv.length === 0) {
     stderr.write("Usage: node scripts/run-guarded-tests.mjs <command> [args...]\n");
@@ -189,25 +427,40 @@ export function runGuardedTests(argv, options = {}) {
     return 1;
   }
 
+  const guardedPaths = options.guardedPaths ?? collectGuardedSettingsPaths(cwd, realHomeDir);
+  const daemonLockPaths = options.daemonLockPaths ?? collectDaemonLockfilePaths(realHomeDir);
+  const reloadFlagPaths = options.reloadFlagPaths ?? collectReloadFlagPaths(cwd);
+
+  const beforeSettings = snapshotSettingsFiles(guardedPaths);
+  const beforeDaemons = snapshotDaemonLockfiles(daemonLockPaths, isPidAliveFn);
+  const beforeReloadFlags = snapshotReloadFlags(reloadFlagPaths);
+
+  const isolation = createIsolationWorkspace();
   for (const key of ["TMPDIR", "TEMP", "TMP"]) {
     const val = env[key];
     if (typeof val === "string" && isOversizedTmpDir(val)) {
       log.warn("guarded_tests_normalized_oversized_tmpdir", {
         key,
         bytes: Buffer.byteLength(val, "utf8"),
-        fallback: "/tmp",
+        fallback: isolation.tmpDir,
       });
     }
   }
 
-  const guardedPaths = options.guardedPaths ?? collectGuardedSettingsPaths(cwd, homeDir);
-  const before = snapshotSettingsFiles(guardedPaths);
-  log.debug("guarded_tests_start", { cmd, argc: args.length, guardedCount: guardedPaths.length });
+  log.debug("guarded_tests_start", {
+    cmd,
+    argc: args.length,
+    guardedCount: guardedPaths.length,
+    daemonLockCount: daemonLockPaths.length,
+    reloadFlagCount: reloadFlagPaths.length,
+    isoRoot: isolation.isoRoot,
+  });
 
-  const childEnv = buildGuardedEnv(env);
-  const autoAfkFile = !env.PI_AFK_FILE?.trim() ? childEnv.PI_AFK_FILE : null;
+  let autoAfkFile = null;
   let result;
   try {
+    const childEnv = buildGuardedEnv(env, isolation);
+    autoAfkFile = !env.PI_AFK_FILE?.trim() ? childEnv.PI_AFK_FILE : null;
     result = spawn(cmd, args, { cwd, env: childEnv, stdio: options.stdio ?? "inherit" });
   } finally {
     if (autoAfkFile) {
@@ -217,16 +470,49 @@ export function runGuardedTests(argv, options = {}) {
         // best-effort cleanup
       }
     }
+    isolation.cleanup();
   }
-  const after = snapshotSettingsFiles(guardedPaths);
-  const changed = diffSnapshots(before, after);
 
-  if (changed.length > 0) {
-    log.error("guarded_tests_mutated_real_settings", { changed });
+  const afterSettings = snapshotSettingsFiles(guardedPaths);
+  const afterDaemons = snapshotDaemonLockfiles(daemonLockPaths, isPidAliveFn);
+  const afterReloadFlags = snapshotReloadFlags(reloadFlagPaths);
+
+  const settingsChanges = diffSnapshots(beforeSettings, afterSettings);
+  const daemonChanges = diffDaemonSnapshots(beforeDaemons, afterDaemons, isPidAliveFn);
+  const reloadFlagChanges = diffReloadFlags(beforeReloadFlags, afterReloadFlags);
+
+  let tripwireTripped = false;
+
+  if (settingsChanges.length > 0) {
+    tripwireTripped = true;
+    log.error("guarded_tests_mutated_real_settings", { changed: settingsChanges });
     stderr.write("ERROR: unit tests mutated real settings file(s)!\n");
-    for (const item of changed) {
+    for (const item of settingsChanges) {
       stderr.write(`  ${item.path}: ${item.before} -> ${item.after}\n`);
     }
+  }
+
+  if (daemonChanges.length > 0) {
+    tripwireTripped = true;
+    log.error("guarded_tests_host_daemon_tripwire", { changes: daemonChanges });
+    stderr.write("ERROR: unit tests affected live host daemon(s) or lockfile(s)!\n");
+    for (const item of daemonChanges) {
+      stderr.write(
+        `  ${item.path}: ${item.reason} (before=${JSON.stringify(item.before)}, after=${JSON.stringify(item.after)})\n`,
+      );
+    }
+  }
+
+  if (reloadFlagChanges.length > 0) {
+    tripwireTripped = true;
+    log.error("guarded_tests_mutated_reload_flag", { changed: reloadFlagChanges });
+    stderr.write("ERROR: unit tests mutated real .pi/run/reload.flag!\n");
+    for (const item of reloadFlagChanges) {
+      stderr.write(`  ${item.path}: ${item.before} -> ${item.after}\n`);
+    }
+  }
+
+  if (tripwireTripped) {
     return 1;
   }
 

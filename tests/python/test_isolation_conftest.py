@@ -1,12 +1,17 @@
-"""Regression tests verifying Python unit-test host/git/repo isolation (issue #1625)."""
+"""Regression tests verifying Python unit-test host/git/repo isolation (issues #1625, #1916)."""
 
 from __future__ import annotations
 
+import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
 from pathlib import Path
+
+import conftest
+import pytest
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
@@ -41,6 +46,14 @@ def test_autouse_fixture_nullifies_git_config_env() -> None:
     assert os.environ["PI_LOG_TRAIL_INSTALL"] == "off"
 
 
+def test_autouse_fixture_sets_pi_isolation_env() -> None:
+    """Every test runs with ``PI_TEST_ISOLATED=1`` and ``PI_CONFIG_DIR`` under temp ``HOME``."""
+    expected_pi_dir = Path(os.environ["HOME"]) / ".pi"
+    assert os.environ["PI_TEST_ISOLATED"] == "1"
+    assert os.environ["PI_CONFIG_DIR"] == str(expected_pi_dir)
+    assert expected_pi_dir.is_dir()
+
+
 def test_autouse_fixture_clears_ambient_host_env() -> None:
     """Ambient git/qodo/statuspage override variables are stripped before each test."""
     for cleared in (
@@ -53,6 +66,14 @@ def test_autouse_fixture_clears_ambient_host_env() -> None:
         "PI_STATUSPAGE_BIND",
     ):
         assert cleared not in os.environ, f"{cleared} must be cleared by conftest.py"
+
+
+def test_autouse_fixture_scrubs_prefixed_daemon_env() -> None:
+    """Prefix scrubbing removes PI_WS_*, PI_STATUSPAGE_*, PI_COMS_*, PI_PEER_*, PI_PIDASH_*, and PI_PIDIFF_*."""
+    prefixes = ("PI_WS_", "PI_STATUSPAGE_", "PI_COMS_", "PI_PEER_", "PI_PIDASH_", "PI_PIDIFF_")
+    assert set(prefixes).issubset(conftest.SCRUB_ENV_PREFIXES)
+    for key in os.environ:
+        assert not key.startswith(prefixes), f"{key} must be scrubbed by conftest.py"
 
 
 def test_git_subprocesses_do_not_read_host_global_config(tmp_path: Path) -> None:
@@ -84,6 +105,18 @@ def test_conftest_overrides_poisoned_ambient_env_in_child_pytest() -> None:
         "PI_STATUSPAGE_E2E_GATE": "on",
         "PI_STATUSPAGE_STAGE_BRANCH": "stage",
         "PI_STATUSPAGE_BIND": "0.0.0.0",
+        "PI_STATUSPAGE_PORT": "9996",
+        "PI_WS_PORT": "9999",
+        "PI_WS_LOCKFILE": "/nonexistent-poison-ws.lock",
+        "PI_COMS_DIR": "/nonexistent-poison-coms",
+        "PI_PEER_CNAME": "poison-peer",
+        "PI_PEER_PURPOSE": "poison-purpose",
+        "PI_PEER_PROJECT": "poison-project",
+        "PI_PEER_SESSION": "/nonexistent-poison-session",
+        "PI_PIDASH_PORT": "9998",
+        "PI_PIDIFF_PORT": "9997",
+        "PI_CONFIG_DIR": "/nonexistent-poison-pi-config",
+        "PI_TEST_ISOLATED": "0",
         "PI_LOG_TRAIL_INSTALL": "debug",
     }
     proc = subprocess.run(
@@ -124,3 +157,141 @@ def test_npm_pack_helper_never_writes_dist_into_real_repo(tmp_path: Path) -> Non
         assert p.exists() == existed_before[p], f"{p} existence mutated in REPO_ROOT"
         if existed_before[p]:
             assert p.stat().st_mtime_ns == mtimes_before[p], f"{p} was modified in REPO_ROOT"
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX PATH blocker shims only")
+@pytest.mark.parametrize("command", ["pkill", "killall"])
+def test_path_blocker_shims_block_process_kill_commands(command: str) -> None:
+    """``pkill`` and ``killall`` resolve to session blocker shims and exit 126."""
+    resolved = shutil.which(command)
+    assert resolved is not None
+    temp_root = Path(tempfile.gettempdir()).resolve()
+    assert Path(resolved).resolve().is_relative_to(temp_root)
+
+    proc = subprocess.run(  # test-isolation-ok: tests conftest pkill/killall blocker shim
+        [command, "-f", "nonexistent-test-pattern"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 126
+    assert "BLOCKED BY TEST ISOLATION" in proc.stderr
+
+
+@pytest.mark.parametrize(
+    ("lock_name", "before_pid", "after_pid", "before_alive", "after_alive", "expected_fragment"),
+    [
+        ("pi-ws-server.lock", 12345, 12345, frozenset({12345}), frozenset(), "died"),
+        ("pidash-server.lock", 111, 222, frozenset({111}), frozenset({111, 222}), "111 -> 222"),
+        ("pidiff-server.lock", None, 333, frozenset(), frozenset(), "created"),
+        ("statuspage-server.lock", 444, None, frozenset(), frozenset(), "deleted"),
+        ("pidash.lock", 555, 555, frozenset({555}), frozenset({555}), None),
+    ],
+    ids=["live_daemon_death", "pid_change", "lockfile_created", "lockfile_deleted", "unchanged"],
+)
+def test_daemon_lockfile_snapshot_and_diff(
+    tmp_path: Path,
+    lock_name: str,
+    before_pid: int | None,
+    after_pid: int | None,
+    before_alive: frozenset[int],
+    after_alive: frozenset[int],
+    expected_fragment: str | None,
+) -> None:
+    """``snapshot_daemon_lockfiles`` and ``diff_daemon_snapshots`` detect host daemon mutations."""
+    pi_dir = tmp_path / ".pi"
+    pi_dir.mkdir()
+    lock_path = pi_dir / lock_name
+
+    if before_pid is not None:
+        lock_path.write_text(json.dumps({"pid": before_pid}), encoding="utf-8")
+    before = conftest.snapshot_daemon_lockfiles(tmp_path, is_pid_alive_fn=lambda pid: pid in before_alive)
+
+    if after_pid is None:
+        lock_path.unlink(missing_ok=True)
+    else:
+        lock_path.write_text(json.dumps({"pid": after_pid}), encoding="utf-8")
+    after = conftest.snapshot_daemon_lockfiles(tmp_path, is_pid_alive_fn=lambda pid: pid in after_alive)
+
+    violations = conftest.diff_daemon_snapshots(before, after, is_pid_alive_fn=lambda pid: pid in after_alive)
+    if expected_fragment is None:
+        assert violations == []
+    else:
+        assert len(violations) == 1
+        assert lock_name in violations[0]
+        assert expected_fragment in violations[0]
+
+
+@pytest.mark.parametrize(
+    ("before_content", "after_content", "expect_violation"),
+    [
+        (None, "v1\n", True),
+        ("v1\n", "v2\n", True),
+        ("v1\n", None, True),
+        ("v1\n", "v1\n", False),
+    ],
+    ids=["created", "modified", "deleted", "unchanged"],
+)
+def test_reload_flag_snapshot_and_diff(
+    tmp_path: Path,
+    before_content: str | None,
+    after_content: str | None,
+    expect_violation: bool,
+) -> None:
+    """``snapshot_reload_flags`` and ``diff_reload_flags`` detect creation, modification, and deletion."""
+    flag_path = tmp_path / ".pi" / "run" / "reload.flag"
+    flag_path.parent.mkdir(parents=True)
+
+    if before_content is not None:
+        flag_path.write_text(before_content, encoding="utf-8")
+    before = conftest.snapshot_reload_flags([flag_path])
+
+    if after_content is None:
+        flag_path.unlink(missing_ok=True)
+    elif after_content != before_content:
+        flag_path.write_text(after_content, encoding="utf-8")
+    after = conftest.snapshot_reload_flags([flag_path])
+
+    violations = conftest.diff_reload_flags(before, after)
+    if expect_violation:
+        assert len(violations) == 1
+        assert str(flag_path) in violations[0]
+    else:
+        assert violations == []
+
+
+def test_session_teardown_fails_when_test_mutates_real_home_daemon_lockfile(tmp_path: Path) -> None:
+    """Child pytest fails loudly at session teardown if a test mutates a monitored host lockfile."""
+    fake_home = tmp_path / "fake-home"
+    (fake_home / ".pi").mkdir(parents=True)
+    lock_target = fake_home / ".pi" / "pi-ws-server.lock"
+
+    child_test = tmp_path / "test_mutate_daemon_lockfile.py"
+    child_test.write_text(
+        "from pathlib import Path\n\n"
+        "def test_mutates_host_lockfile() -> None:\n"
+        f"    Path({str(lock_target)!r}).write_text('{{\"pid\": 999999}}', encoding='utf-8')\n",
+        encoding="utf-8",
+    )
+
+    conftest_dir = str(REPO_ROOT / "tests" / "python")
+    existing_pythonpath = os.environ.get("PYTHONPATH", "")
+    pythonpath = f"{conftest_dir}{os.pathsep}{existing_pythonpath}" if existing_pythonpath else conftest_dir
+    child_env = os.environ | {
+        "HOME": str(fake_home),
+        "USERPROFILE": str(fake_home),
+        "PYTHONPATH": pythonpath,
+    }
+
+    proc = subprocess.run(
+        [sys.executable, "-m", "pytest", "-q", "-p", "conftest", str(child_test)],
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        env=child_env,
+        check=False,
+    )
+    output = proc.stdout + proc.stderr
+    assert proc.returncode != 0, f"expected session teardown failure, got rc=0:\n{output}"
+    assert "HOST ISOLATION VIOLATION" in output
+    assert "pi-ws-server.lock" in output

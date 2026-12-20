@@ -715,6 +715,149 @@ describe("test-isolation static checker (scripts/check-test-isolation.mjs, #1627
     assert.match(multilineReassign.stderr, /bad-multiline-reassign\.test\.ts:5: \[real-repo-write\]/);
   });
 
+  // ── Rule 7: unguarded-process-kill (issue #1916) ────────────────────────
+
+  it("flags pkill/killall across JS/TS and Python process APIs while allowing harmless strings", () => {
+    const tsBad = [
+      'execFileSync("pkill", ["-f", "pi-ws-server"]);',
+      'spawn("/usr/bin/killall", ["node"]);',
+      'spawnSync("/bin/bash", ["-c", "pkill -f foo"]);',
+      'execSync("pkill -f pi-ws-server");',
+      'exec("killall node");',
+      'execFile("sh", ["-c", `killall ${name}`]);',
+    ].join("\n");
+    const tsViolations = checkSource("tests/node/bad-kill.test.ts", tsBad);
+    assert.deepEqual(
+      tsViolations.map((v) => ({ rule: v.rule, line: v.line })),
+      [1, 2, 3, 4, 5, 6].map((line) => ({ rule: RULES.UNGUARDED_PROCESS_KILL, line })),
+    );
+
+    const tsGood = [
+      'const tmpRoot = makeTempDir("coms-killall-scope-");',
+      'const id = "killall-sess";',
+      'const m = /pkill/.exec("pkill -f foo");',
+      'execFileSync("pkill", ["-f", "x"]); // test-isolation-ok: asserts refusal',
+    ].join("\n");
+    assert.deepEqual(checkSource("tests/node/good-kill.test.ts", tsGood), []);
+
+    const pyBad = [
+      'subprocess.run(["pkill", "-f", "pi-ws-server"])',
+      'subprocess.Popen(["/usr/bin/killall", "node"])',
+      'subprocess.call("pkill -f foo", shell=True)',
+      'subprocess.check_output(["sh", "-c", "killall python"])',
+      'os.system("pkill -f pi-ws")',
+      'os.popen("killall -9 node")',
+    ].join("\n");
+    const pyViolations = checkSource("tests/python/test_bad_kill.py", pyBad);
+    assert.deepEqual(
+      pyViolations.map((v) => ({ rule: v.rule, line: v.line })),
+      [1, 2, 3, 4, 5, 6].map((line) => ({ rule: RULES.UNGUARDED_PROCESS_KILL, line })),
+    );
+
+    const pyGood = [
+      'name = "coms-killall-scope-"',
+      'subprocess.run(["pkill", "-f", "x"])  # test-isolation-ok: mocked subprocess',
+    ].join("\n");
+    assert.deepEqual(checkSource("tests/python/test_good_kill.py", pyGood), []);
+  });
+
+  // ── Rule 8: unguarded-ws-hub-register (issue #1916) ─────────────────────
+
+  it("flags unguarded registerWsHub/wsHubExtension and enforces scope-local PI_WS_LOCKFILE", () => {
+    const tsSrc = [
+      'import { registerWsHub } from "../ext.ts";',
+      'it("guarded by stopProcessFn", () => {',
+      "  registerWsHub(pi, { stopProcessFn: () => false });",
+      "});",
+      'it("guarded by withSavedEnv lockfile", () => {',
+      "  withSavedEnv({",
+      "    PI_WS_LOCKFILE: lockfilePath,",
+      "  });",
+      "  registerWsHub(pi, { reloadDispatchDelayMs: 5 });",
+      "});",
+      'it("guarded by single-line withSavedEnv lockfile", () => {',
+      "  withSavedEnv({ PI_WS_LOCKFILE: lockfilePath });",
+      "  registerWsHub(pi, { reloadDispatchDelayMs: 5 });",
+      "});",
+      'it("sibling test lacks guard", () => {',
+      "  registerWsHub(pi, { reloadDispatchDelayMs: 5 });",
+      "  wsHubExtension(pi);",
+      "});",
+      'it("null/undefined/empty/env/home guards do not count", () => {',
+      "  process.env.PI_WS_LOCKFILE = undefined;",
+      '  withSavedEnv({ PI_WS_LOCKFILE: "" });',
+      '  withSavedEnv({ PI_WS_LOCKFILE: "/home/alice/.pi/ws.lock" });',
+      "  registerWsHub(pi, { stopProcessFn: undefined });",
+      "  registerWsHub(pi, { stopProcessFn: null });",
+      "});",
+      'it("escaped", () => {',
+      "  registerWsHub(pi); // test-isolation-ok: unit test with stubbed pi",
+      "});",
+    ].join("\n");
+    const violations = checkSource("tests/node/ws-hub-guard.test.ts", tsSrc);
+    assert.deepEqual(
+      violations.map((v) => ({ rule: v.rule, line: v.line })),
+      [
+        { rule: RULES.UNGUARDED_WS_HUB_REGISTER, line: 16 },
+        { rule: RULES.UNGUARDED_WS_HUB_REGISTER, line: 17 },
+        { rule: RULES.UNGUARDED_WS_HUB_REGISTER, line: 23 },
+        { rule: RULES.UNGUARDED_WS_HUB_REGISTER, line: 24 },
+      ],
+    );
+  });
+
+  // ── Rule 9: real-reload-flag-write (issue #1916) ────────────────────────
+
+  it("flags real/relative reload.flag writes without duplicating real-repo-write or false-positiving on temp dirs", () => {
+    const tsBad = [
+      'fs.writeFileSync(".pi/run/reload.flag", "1");',
+      'fs.unlinkSync("./.pi/tmp/reload.flag");',
+      'const f = path.join(".pi", "run", "reload.flag");',
+      'fs.writeFileSync(f, "1");',
+      'fs.writeFileSync(path.join(process.cwd(), ".pi", "run", "reload.flag"), "1");',
+      'fs.writeFileSync(path.join(REPO_ROOT, ".pi", "run", "reload.flag"), "1");',
+    ].join("\n");
+    const tsViolations = checkSource("tests/node/bad-reload.test.ts", tsBad);
+    assert.deepEqual(
+      tsViolations.map((v) => ({ rule: v.rule, line: v.line })),
+      [1, 2, 4, 5, 6].map((line) => ({ rule: RULES.REAL_RELOAD_FLAG_WRITE, line })),
+    );
+
+    const tsGood = [
+      'fs.writeFileSync(path.join(tmpDir, ".pi", "run", "reload.flag"), "1");',
+      'fs.writeFileSync(path.join(tmpDir, ".pi/run/reload.flag"), "1");',
+      'writeFileSync(legacyPath(cwd, "reload.flag"), "nonce");',
+      'fs.existsSync(".pi/run/reload.flag");',
+      'fs.writeFileSync(".pi/run/reload.flag", "1"); // test-isolation-ok: intentional',
+    ].join("\n");
+    assert.deepEqual(checkSource("tests/node/good-reload.test.ts", tsGood), []);
+
+    const pyBad = [
+      "def test_bad():",
+      '    Path(".pi/run/reload.flag").write_text("1")',
+      '    p = Path(".pi") / "run" / "reload.flag"',
+      "    p.touch()",
+      '    os.unlink(".pi/tmp/reload.flag")',
+      '    (REPO_ROOT / ".pi" / "run" / "reload.flag").unlink()',
+      '    (Path.cwd() / ".pi" / "run" / "reload.flag").write_text("x")',
+      '    open(".pi/run/reload.flag", "w").write("1")',
+    ].join("\n");
+    const pyViolations = checkSource("tests/python/test_bad_reload.py", pyBad);
+    assert.deepEqual(
+      pyViolations.map((v) => ({ rule: v.rule, line: v.line })),
+      [2, 4, 5, 6, 7, 8].map((line) => ({ rule: RULES.REAL_RELOAD_FLAG_WRITE, line })),
+    );
+
+    const pyGood = [
+      "def test_good(tmp_path):",
+      '    (tmp_path / ".pi" / "run" / "reload.flag").write_text("1")',
+      '    (tmp_path / ".pi/run/reload.flag").touch()',
+      '    Path(".pi/run/reload.flag").exists()',
+      '    Path(".pi/run/reload.flag").touch()  # test-isolation-ok: intentional',
+    ].join("\n");
+    assert.deepEqual(checkSource("tests/python/test_good_reload.py", pyGood), []);
+  });
+
   it("emits structured error log on failure", () => {
     const dirtyRoot = createFixtureRoot({
       "tests/node/b.test.ts": 'fs.writeFileSync("/home/alice/.pi/x", "1");\n',

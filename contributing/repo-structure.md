@@ -274,8 +274,8 @@ pi-config/
 │   └── utils.py                     # Shared utilities (git root, atomic JSON, stderr, backwards-compat re-exports from github.py)
 ├── scripts/                         # Utility scripts
 │   ├── check-architecture.mjs       # TypeScript AST architecture boundary gate (`npm run check:arch`, issue #1581)
-│   ├── check-test-isolation.mjs     # Zero-dependency static unit-test sandbox isolation gate (`npm run check:test-isolation`, issue #1627)
-│   ├── run-guarded-tests.mjs        # Pre-commit test wrapper stripping host/TMPDIR env and verifying real settings files remain untouched (issue #1659)
+│   ├── check-test-isolation.mjs     # Zero-dependency static unit-test isolation gate (`npm run check:test-isolation`, issues #1627, #1916)
+│   ├── run-guarded-tests.mjs        # 4-layer guarded test wrapper: ephemeral HOME/XDG/TMPDIR, host env scrub, pkill/killall shims, and settings/daemon/reload.flag tripwires (issues #1659, #1916)
 │   ├── httpd.py                     # HTTP file server for file preview (used by rules/45-file-preview.md)
 │   ├── pidash-server.ts             # Pidash daemon (WebSocket hub for all pi sessions + Discord bot)
 │   ├── pidash-discord.ts            # Standalone/embedded Discord bot entry point consuming `pi-ws-server` directly (#1894)
