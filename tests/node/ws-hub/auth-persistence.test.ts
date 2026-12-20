@@ -27,9 +27,22 @@ describe("WsHubTokenStore persistence", () => {
     assert.equal(store2.verify(minted.token, "client"), null);
   });
 
-  it("writes the store file with mode 0o600 and never stores raw bearer tokens", () => {
+  it("writes the persisted token file with owner-only permissions", () => {
     const dir = makeTempDir("ws-auth-perms-");
     const storePath = path.join(dir, "nested", "tokens.json");
+
+    const store = createTokenStore({ storePath });
+    store.mint({ role: "client", label: "pidash-browser" });
+
+    if (process.platform !== "win32") {
+      assert.equal(fs.statSync(storePath).mode & 0o777, 0o600);
+      assert.equal(fs.statSync(path.dirname(storePath)).mode & 0o777, 0o700);
+    }
+  });
+
+  it("persists SHA-256 digests without writing raw bearer tokens", () => {
+    const dir = makeTempDir("ws-auth-digest-");
+    const storePath = path.join(dir, "tokens.json");
 
     const store = createTokenStore({ storePath });
     const minted = store.mint({ role: "client", label: "pidash-browser" });
@@ -41,38 +54,45 @@ describe("WsHubTokenStore persistence", () => {
     assert.equal(parsed.tokens.length, 1);
     assert.match(parsed.tokens[0].hashHex, /^[0-9a-f]{64}$/);
     assert.equal(parsed.tokens[0].scope, "client");
-
-    if (process.platform !== "win32") {
-      assert.equal(fs.statSync(storePath).mode & 0o777, 0o600);
-      assert.equal(fs.statSync(path.dirname(storePath)).mode & 0o777, 0o700);
-    }
   });
 
-  it("rejects revoked and expired tokens after reload and ignores malformed files safely", () => {
+  it("drops revoked tokens after store reload", () => {
     const dir = makeTempDir("ws-auth-revoke-");
     const storePath = path.join(dir, "tokens.json");
-    let nowMs = 1_750_000_000_000;
 
-    const store1 = createTokenStore({ storePath, now: () => nowMs });
+    const store1 = createTokenStore({ storePath });
     const kept = store1.mint({ role: "client", label: "keep" });
     const revokedDirect = store1.mint({ role: "client", label: "revoke-me" });
     const revokedSession = store1.mint({ role: "peer", sessionId: "sess-drop" });
-    const expiring = store1.mint({ role: "client", ttlMs: 1_000 });
 
     assert.equal(store1.revoke(revokedDirect.tokenId), true);
     assert.equal(store1.revokeBySession("sess-drop"), 1);
 
-    nowMs += 2_000;
-    const store2 = createTokenStore({ storePath, now: () => nowMs });
+    const store2 = createTokenStore({ storePath });
     assert.ok(store2.verify(kept.token, "client"));
     assert.equal(store2.verify(revokedDirect.token), null);
     assert.equal(store2.verify(revokedSession.token), null);
-    assert.equal(store2.verify(expiring.token), null);
+  });
 
-    // Malformed disk file is safely ignored on startup.
+  it("rejects expired tokens after store reload", () => {
+    const dir = makeTempDir("ws-auth-expire-");
+    const storePath = path.join(dir, "tokens.json");
+    let nowMs = 1_750_000_000_000;
+
+    const store1 = createTokenStore({ storePath, now: () => nowMs });
+    const expiring = store1.mint({ role: "client", ttlMs: 1_000 });
+
+    nowMs += 2_000;
+    const store2 = createTokenStore({ storePath, now: () => nowMs });
+    assert.equal(store2.verify(expiring.token), null);
+  });
+
+  it("ignores malformed token store JSON files safely on startup", () => {
+    const dir = makeTempDir("ws-auth-corrupt-");
     const badPath = path.join(dir, "corrupt.json");
     fs.writeFileSync(badPath, "{not-valid-json", { mode: 0o600 });
-    const store3 = createTokenStore({ storePath: badPath });
-    assert.deepEqual(store3.list(), []);
+
+    const store = createTokenStore({ storePath: badPath });
+    assert.deepEqual(store.list(), []);
   });
 });

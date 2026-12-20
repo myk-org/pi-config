@@ -5,6 +5,7 @@
  * and `daemon_manage(name="pi-ws")`) and registers this pi session as a live `/ws/peer`.
  */
 
+import { execFileSync } from "node:child_process";
 import * as crypto from "node:crypto";
 import * as fs from "node:fs";
 import * as http from "node:http";
@@ -24,6 +25,7 @@ import {
 import {
   DEFAULT_BIND_ADDRESS,
   formatHostForUrl,
+  isLoopbackBindAddress,
   parseBindAddress,
   resolveLocalProbeHost,
   resolveReachableUrl,
@@ -35,6 +37,7 @@ import {
   createWsHubClient,
   resolveWsHubConnection,
   type WsHubClient,
+  type WsHubConnectionTarget,
   type WsHubRpcHandler,
 } from "../shared/ws-hub-client.js";
 import {
@@ -70,6 +73,8 @@ export interface WsHubExtensionOptions {
   spawnDaemonFn?: typeof spawnDaemon;
   /** Optional override for probing daemon health (used by tests). */
   probeHealthFn?: (port: number, host?: string) => Promise<PiWsHealthInfo | null>;
+  /** Optional override for stopping a local daemon process (used by tests). */
+  stopProcessFn?: typeof stopPiWsProcess;
 }
 
 export interface PiWsLockInfo {
@@ -215,21 +220,97 @@ function resolvePeerProject(cwd: string): string {
   return repoRoot.replace(/^[\\/]+/, "").replace(/[\\/]+/g, "__") || "pi";
 }
 
-function stopPiWsProcess(lockfilePath: string, healthPid: number | null): void {
-  const lock = readLockfile(lockfilePath);
-  const targetPid = healthPid ?? lock?.pid ?? null;
-  if (targetPid && targetPid > 0) {
+const PI_WS_SERVER_CMD_RE = /(?:^|[\s/\\])scripts[/\\]pi-ws-server\.ts(?:\s|$)/;
+const PI_WS_RUNTIME_BIN_RE = /(?:^|[/\\])(?:node|nodejs|tsx|bun|env)(?:\.exe)?$/i;
+
+function resolveExplicitEnvTarget(): WsHubConnectionTarget | null {
+  if (!process.env.PI_WS_URL?.trim() && !process.env.PI_WS_HOST?.trim()) return null;
+  const conn = resolveWsHubConnection();
+  return conn?.explicit ? conn : null;
+}
+
+function resolveExplicitRemoteTarget(): WsHubConnectionTarget | null {
+  const explicit = resolveExplicitEnvTarget();
+  return explicit && !isLoopbackBindAddress(explicit.host) ? explicit : null;
+}
+
+export function matchesPiWsServerCmdline(args: readonly string[]): boolean {
+  const nonEmpty = args.map((s) => s.trim()).filter(Boolean);
+  if (nonEmpty.length === 0) return false;
+  if (!nonEmpty.slice(0, 2).some((tok) => PI_WS_RUNTIME_BIN_RE.test(tok))) return false;
+  return PI_WS_SERVER_CMD_RE.test(nonEmpty.join(" "));
+}
+
+export function isLocalPiWsServerPid(pid: number): boolean {
+  if (!Number.isInteger(pid) || pid <= 0 || pid === process.pid) return false;
+  if (process.platform === "linux") {
     try {
-      process.kill(targetPid, "SIGTERM");
-      log.info("pi_ws_sent_sigterm", { pid: targetPid });
-      return;
+      const raw = fs.readFileSync(`/proc/${pid}/cmdline`, "utf8");
+      if (!raw) return false;
+      return matchesPiWsServerCmdline(raw.split("\0"));
     } catch (err: any) {
-      if (err?.code !== "ESRCH") {
-        log.warn("pi_ws_kill_pid_failed", { pid: targetPid, error: err?.message ?? String(err) });
-      }
+      if (err?.code === "ENOENT") return false;
     }
   }
-  killDaemon("scripts/pi-ws-server.ts", (msg) => log.debug("pi_ws_kill_fallback", { msg }));
+  try {
+    const out = execFileSync("ps", ["-p", String(pid), "-o", "args="], {
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "ignore"],
+      timeout: 2000,
+    }).trim();
+    if (!out) return false;
+    return matchesPiWsServerCmdline(out.split(/\s+/));
+  } catch {
+    return false;
+  }
+}
+
+export function stopPiWsProcess(
+  lockfilePath: string,
+  healthPid: number | null,
+  deps?: {
+    isLocalPid?: (pid: number) => boolean;
+    killPid?: (pid: number, signal: NodeJS.Signals) => void;
+    killFallback?: () => void;
+  },
+): boolean {
+  const remoteTarget = resolveExplicitRemoteTarget();
+  if (remoteTarget) {
+    log.info("pi_ws_stop_skipped_remote_target", { host: remoteTarget.host, port: remoteTarget.port });
+    return false;
+  }
+  const verifyPid = deps?.isLocalPid ?? isLocalPiWsServerPid;
+  const sendSignal = deps?.killPid ?? ((pid: number, sig: NodeJS.Signals) => process.kill(pid, sig));
+  const lock = readLockfile(lockfilePath);
+  const candidates: number[] = [];
+  if (healthPid && Number.isInteger(healthPid) && healthPid > 0) candidates.push(healthPid);
+  if (lock?.pid && Number.isInteger(lock.pid) && lock.pid > 0 && !candidates.includes(lock.pid)) {
+    candidates.push(lock.pid);
+  }
+  if (candidates.length > 0) {
+    for (const targetPid of candidates) {
+      if (!verifyPid(targetPid)) {
+        log.warn("pi_ws_skip_unverified_pid", { pid: targetPid });
+        continue;
+      }
+      try {
+        sendSignal(targetPid, "SIGTERM");
+        log.info("pi_ws_sent_sigterm", { pid: targetPid });
+        return true;
+      } catch (err: any) {
+        if (err?.code !== "ESRCH") {
+          log.warn("pi_ws_kill_pid_failed", { pid: targetPid, error: err?.message ?? String(err) });
+        }
+      }
+    }
+    return false;
+  }
+  if (deps?.killFallback) {
+    deps.killFallback();
+  } else {
+    killDaemon("scripts/pi-ws-server.ts", (msg) => log.debug("pi_ws_kill_fallback", { msg }));
+  }
+  return true;
 }
 
 export function registerWsHub(pi: ExtensionAPI, opts: WsHubExtensionOptions = {}): void {
@@ -243,6 +324,7 @@ export function registerWsHub(pi: ExtensionAPI, opts: WsHubExtensionOptions = {}
   const startupWaitSeconds = opts.startupWaitSeconds ?? STARTUP_WAIT_SECONDS;
   const doSpawnDaemon = opts.spawnDaemonFn ?? spawnDaemon;
   const doProbeHealth = opts.probeHealthFn ?? probePiWsHealth;
+  const doStopProcess = opts.stopProcessFn ?? stopPiWsProcess;
 
   let client: WsHubClient | null = null;
   let activeSessionId: string | null = null;
@@ -368,7 +450,16 @@ export function registerWsHub(pi: ExtensionAPI, opts: WsHubExtensionOptions = {}
 
   syncWsHubBridge();
 
-  async function detectRunning(cwd: string): Promise<{ health: PiWsHealthInfo; probeHost: string } | null> {
+  async function detectRunning(
+    cwd: string,
+  ): Promise<{ health: PiWsHealthInfo; probeHost: string; explicitUrl?: string } | null> {
+    const explicitEnv = resolveExplicitEnvTarget();
+    if (explicitEnv) {
+      const h = await doProbeHealth(explicitEnv.port, explicitEnv.host);
+      if (h?.ok) return { health: h, probeHost: explicitEnv.host, explicitUrl: explicitEnv.wsPeerUrl };
+      // Never fall back to local lockfile/localhost probes when PI_WS_URL or PI_WS_HOST is explicitly configured.
+      return null;
+    }
     const explicit = resolveWsHubConnection();
     if (explicit?.explicit) {
       const h = await doProbeHealth(explicit.port, explicit.host);
@@ -475,6 +566,7 @@ export function registerWsHub(pi: ExtensionAPI, opts: WsHubExtensionOptions = {}
 
   async function runAutoRespawn(disconnectedClient: WsHubClient): Promise<void> {
     if (disposed || userStopped || client !== disconnectedClient || disconnectedClient.isConnected()) return;
+    if (resolveExplicitEnvTarget()) return;
     if (hasStoppedMarker()) {
       log.info("pi_ws_auto_respawn_suppressed_by_stop_marker", { stoppedMarkerPath });
       return;
@@ -502,7 +594,10 @@ export function registerWsHub(pi: ExtensionAPI, opts: WsHubExtensionOptions = {}
       lastRespawnAt = Date.now();
       log.warn("pi_ws_mid_session_dead_respawning", { cwd });
       const health = await spawnAndWaitForDaemon(cwd);
-      if (disposed || userStopped) return;
+      if (disposed || userStopped || hasStoppedMarker()) {
+        doStopProcess(lockfilePath, health?.pid ?? null);
+        return;
+      }
       if (health) {
         lastHealth = health;
         log.info("pi_ws_mid_session_respawned", {
@@ -529,6 +624,7 @@ export function registerWsHub(pi: ExtensionAPI, opts: WsHubExtensionOptions = {}
 
   function scheduleAutoRespawn(disconnectedClient: WsHubClient): void {
     if (disposed || userStopped || client !== disconnectedClient) return;
+    if (resolveExplicitEnvTarget()) return;
     if (hasStoppedMarker()) {
       log.info("pi_ws_auto_respawn_suppressed_by_stop_marker", { stoppedMarkerPath });
       return;
@@ -546,7 +642,13 @@ export function registerWsHub(pi: ExtensionAPI, opts: WsHubExtensionOptions = {}
     if (typeof respawnTimer.unref === "function") respawnTimer.unref();
   }
 
-  function connectPeer(ctx: any, port: number, bind: string, probeHostOverride?: string): void {
+  function connectPeer(
+    ctx: any,
+    port: number,
+    bind: string,
+    probeHostOverride?: string,
+    wsUrlOverride?: string,
+  ): void {
     if (disposed) return;
     disconnectClient();
     syncWsHubBridge(ctx);
@@ -558,7 +660,7 @@ export function registerWsHub(pi: ExtensionAPI, opts: WsHubExtensionOptions = {}
       crypto.randomUUID();
     activeSessionId = sessionId;
     const probeHost = probeHostOverride || resolveConfiguredHostOverride() || resolveLocalProbeHost(bind);
-    const url = `ws://${formatHostForUrl(probeHost)}:${port}/ws/peer`;
+    const url = wsUrlOverride || `ws://${formatHostForUrl(probeHost)}:${port}/ws/peer`;
     const modelId = typeof ctx?.model?.id === "string" ? ctx.model.id : undefined;
     const branch = getGitBranch(cwd) || undefined;
     const isSubagentChild = process.env.PI_SUBAGENT_CHILD === "1";
@@ -651,8 +753,18 @@ export function registerWsHub(pi: ExtensionAPI, opts: WsHubExtensionOptions = {}
     const cwd = currentCwd(ctx);
     const detected = await detectRunning(cwd);
     if (detected) {
-      connectPeer(ctx, detected.health.port, detected.health.bind, detected.probeHost);
+      connectPeer(ctx, detected.health.port, detected.health.bind, detected.probeHost, detected.explicitUrl);
       return detected.health;
+    }
+    const explicitEnv = resolveExplicitEnvTarget();
+    if (explicitEnv) {
+      log.info("pi_ws_explicit_target_unavailable_arming_reconnect", {
+        host: explicitEnv.host,
+        port: explicitEnv.port,
+        url: explicitEnv.wsPeerUrl,
+      });
+      connectPeer(ctx, explicitEnv.port, resolveConfiguredBind(cwd), explicitEnv.host, explicitEnv.wsPeerUrl);
+      return null;
     }
     const stoppedByMarker = allowSpawn && hasStoppedMarker();
     if (!allowSpawn || stoppedByMarker) {
@@ -663,7 +775,7 @@ export function registerWsHub(pi: ExtensionAPI, opts: WsHubExtensionOptions = {}
       // so they attach automatically if `pi-ws-server` starts moments later.
       const explicit = resolveWsHubConnection();
       if (explicit?.explicit) {
-        connectPeer(ctx, explicit.port, resolveConfiguredBind(cwd), explicit.host);
+        connectPeer(ctx, explicit.port, resolveConfiguredBind(cwd), explicit.host, explicit.wsPeerUrl);
       } else {
         connectPeer(ctx, resolveConfiguredPort(cwd), resolveConfiguredBind(cwd));
       }
@@ -715,7 +827,7 @@ export function registerWsHub(pi: ExtensionAPI, opts: WsHubExtensionOptions = {}
       clearRespawnTimer();
       disconnectClient();
       const detected = await detectRunning(cwd);
-      stopPiWsProcess(lockfilePath, detected?.health.pid ?? null);
+      doStopProcess(lockfilePath, detected?.health.pid ?? null);
       const text = "pi-ws-server stopped.";
       notify(text, "info");
       return { ok: true, running: false, connected: false, port: null, text };
@@ -727,7 +839,7 @@ export function registerWsHub(pi: ExtensionAPI, opts: WsHubExtensionOptions = {}
       clearRespawnTimer();
       disconnectClient();
       const detected = await detectRunning(cwd);
-      stopPiWsProcess(lockfilePath, detected?.health.pid ?? null);
+      doStopProcess(lockfilePath, detected?.health.pid ?? null);
       await new Promise((r) => setTimeout(r, 400));
       const health = await ensureRunningAndConnect(ctx ?? lastCtx, true);
       if (!health) {

@@ -612,6 +612,9 @@ export function createWsHubClient(opts: WsHubClientOptions): WsHubClient {
         return Promise.reject(new WsHubRpcError("not_connected", "WebSocket hub client is not connected"));
       }
       const msgId = rpcOpts?.msgId && rpcOpts.msgId.trim() ? rpcOpts.msgId.trim() : crypto.randomUUID();
+      if (pendingRpcs.has(msgId)) {
+        return Promise.reject(new Error(`Duplicate in-flight RPC msgId: ${msgId}`));
+      }
       const timeoutMs = Math.max(100, rpcOpts?.timeoutMs ?? defaultRpcTimeoutMs);
       const reqMsg: WsHubRpcRequestMessage = {
         type: "rpc.request",

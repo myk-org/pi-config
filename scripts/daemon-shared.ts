@@ -759,6 +759,14 @@ export function createDaemonServer(opts: DaemonServerOptions) {
       try { browser.close(1001, "Server shutting down"); } catch {}
     }
     browserClients.clear();
+    if (piWss) {
+      for (const peer of piWss.clients) {
+        try {
+          if (typeof peer.terminate === "function") peer.terminate();
+          else peer.close(1001, "Server shutting down");
+        } catch {}
+      }
+    }
     await new Promise<void>((resolve) => {
       const closeServer = () => {
         if (server.listening) server.close(() => resolve());

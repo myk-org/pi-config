@@ -7,6 +7,7 @@
 import * as crypto from "node:crypto";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import * as os from "node:os";
+import * as path from "node:path";
 import { createLogger } from "../../extensions/shared/logger.ts";
 import {
   MAX_WS_HUB_FRAME_BYTES,
@@ -42,6 +43,7 @@ export interface WsHubSocketLike {
 
 export interface WsHubConnectionMeta {
   remoteCaller: boolean;
+  isLoopback?: boolean;
   token?: WsHubTokenMetadata | null;
   remoteAddress?: string;
 }
@@ -206,6 +208,25 @@ function isSessionRecordLike(v: unknown): v is WsHubSessionRecord {
   );
 }
 
+function redactPatchForRemote(patch: Record<string, unknown>): Record<string, unknown> {
+  let changed = false;
+  const next: Record<string, unknown> = { ...patch };
+  if (typeof next.cwd === "string") {
+    const trimmed = next.cwd.replace(/[\\/]+$/, "");
+    next.cwd = trimmed ? path.posix.basename(trimmed.replaceAll("\\", "/")) || "." : "";
+    changed = true;
+  }
+  if ("pid" in next) {
+    delete next.pid;
+    changed = true;
+  }
+  if ("machine" in next) {
+    delete next.machine;
+    changed = true;
+  }
+  return changed ? next : patch;
+}
+
 function redactPayloadForRemote(payload: unknown): unknown {
   if (!payload || typeof payload !== "object") return payload;
   if (isSessionRecordLike(payload)) {
@@ -221,6 +242,13 @@ function redactPayloadForRemote(payload: unknown): unknown {
     next.session = redactSessionForRemote(obj.session);
     changed = true;
   }
+  if (obj.patch && typeof obj.patch === "object" && !Array.isArray(obj.patch)) {
+    const redactedPatch = redactPatchForRemote(obj.patch as Record<string, unknown>);
+    if (redactedPatch !== obj.patch) {
+      next.patch = redactedPatch;
+      changed = true;
+    }
+  }
   if (Array.isArray(obj.sessions)) {
     next.sessions = obj.sessions.map((item) => (isSessionRecordLike(item) ? redactSessionForRemote(item) : item));
     changed = true;
@@ -232,6 +260,22 @@ function redactPayloadForRemote(payload: unknown): unknown {
   return changed ? next : payload;
 }
 
+function canReplaceExistingPeer(
+  existing: PeerConn,
+  incomingMeta: WsHubConnectionMeta,
+  sessionId: string,
+): boolean {
+  const existingToken = existing.meta.token ?? null;
+  const incomingToken = incomingMeta.token ?? null;
+  if (incomingToken?.sessionId === sessionId) return true;
+  if (existingToken && incomingToken && existingToken.tokenId === incomingToken.tokenId) {
+    return true;
+  }
+  const existingLoopback = (existing.meta.isLoopback ?? !existing.meta.remoteCaller) && !existingToken;
+  const incomingLoopback = (incomingMeta.isLoopback ?? !incomingMeta.remoteCaller) && !incomingToken;
+  return existingLoopback && incomingLoopback;
+}
+
 function buildSessionRecord(msg: WsHubHelloMessage, meta: WsHubConnectionMeta): WsHubSessionRecord {
   const nowIso = new Date().toISOString();
   return {
@@ -240,7 +284,7 @@ function buildSessionRecord(msg: WsHubHelloMessage, meta: WsHubConnectionMeta): 
     cwd: msg.cwd,
     ...(msg.cname !== undefined ? { cname: msg.cname } : {}),
     ...(msg.purpose !== undefined ? { purpose: msg.purpose } : {}),
-    machine: msg.machine || meta.token?.machine || os.hostname(),
+    machine: meta.token?.machine || msg.machine || os.hostname(),
     backend: msg.backend ?? "native",
     supervised: Boolean(msg.supervised),
     ...(msg.pid !== undefined ? { pid: msg.pid } : {}),
@@ -494,21 +538,18 @@ export function createWsHub(opts: WsHubOptions = {}): WsHub {
     meta: WsHubConnectionMeta,
     req: WsHubRpcRequestMessage,
   ): Promise<void> {
-    const handler = handlers.get(req.domain);
-    if (handler?.onRpc) {
-      const ctx: WsHubRpcContext = {
-        callerRole,
-        callerSessionId,
-        callerConnId,
-        remoteCaller: meta.remoteCaller,
-        token: meta.token,
-        broadcastEvent,
-        callPeerRpc,
-        forwardToPeer: (targetSessionId, fwdReq) =>
-          forwardToPeer(targetSessionId, fwdReq, callerWs),
-      };
+    if (typeof req.targetSessionId === "string" && req.targetSessionId.length > 0) {
       try {
-        const result = await handler.onRpc(ctx, req);
+        const result = await forwardToPeer(
+          req.targetSessionId,
+          {
+            domain: req.domain,
+            method: req.method,
+            params: req.params,
+            timeoutMs: req.timeoutMs,
+          },
+          callerWs,
+        );
         safeSend(callerWs, {
           type: "rpc.response",
           msgId: req.msgId,
@@ -528,18 +569,21 @@ export function createWsHub(opts: WsHubOptions = {}): WsHub {
       return;
     }
 
-    if (req.targetSessionId) {
+    const handler = handlers.get(req.domain);
+    if (handler?.onRpc) {
+      const ctx: WsHubRpcContext = {
+        callerRole,
+        callerSessionId,
+        callerConnId,
+        remoteCaller: meta.remoteCaller,
+        token: meta.token,
+        broadcastEvent,
+        callPeerRpc,
+        forwardToPeer: (targetSessionId, fwdReq) =>
+          forwardToPeer(targetSessionId, fwdReq, callerWs),
+      };
       try {
-        const result = await forwardToPeer(
-          req.targetSessionId,
-          {
-            domain: req.domain,
-            method: req.method,
-            params: req.params,
-            timeoutMs: req.timeoutMs,
-          },
-          callerWs,
-        );
+        const result = await handler.onRpc(ctx, req);
         safeSend(callerWs, {
           type: "rpc.response",
           msgId: req.msgId,
@@ -693,6 +737,48 @@ export function createWsHub(opts: WsHubOptions = {}): WsHub {
             ws.close(1008, "Token session mismatch");
             return;
           }
+          if (meta.token?.machine && msg.machine && msg.machine !== meta.token.machine) {
+            log.warn("ws_hub_token_machine_mismatch", {
+              tokenMachine: meta.token.machine,
+              helloMachine: msg.machine,
+            });
+            safeSend(ws, {
+              type: "event",
+              domain: "session",
+              event: "session.error",
+              sessionId: msg.sessionId,
+              payload: { code: "token_machine_mismatch", message: "Token machine mismatch" },
+              ts: new Date().toISOString(),
+            });
+            ws.close(4003, "Token machine mismatch");
+            return;
+          }
+
+          const existing = peers.get(msg.sessionId);
+          if (existing && existing !== conn) {
+            if (!canReplaceExistingPeer(existing, meta, msg.sessionId)) {
+              log.warn("ws_hub_session_hijack_rejected", {
+                sessionId: msg.sessionId,
+                incomingTokenId: meta.token?.tokenId ?? null,
+                existingTokenId: existing.meta.token?.tokenId ?? null,
+              });
+              safeSend(ws, {
+                type: "event",
+                domain: "session",
+                event: "session.error",
+                sessionId: msg.sessionId,
+                payload: {
+                  code: "session_in_use",
+                  message: `Session "${msg.sessionId}" is already connected with a different identity`,
+                },
+                ts: new Date().toISOString(),
+              });
+              ws.close(4003, "Session already connected with different identity");
+              return;
+            }
+            existing.sessionId = null;
+            try { existing.ws.close(1000, "Replaced by newer connection"); } catch {}
+          }
 
           if (conn.sessionId && conn.sessionId !== msg.sessionId && peers.get(conn.sessionId) === conn) {
             const oldId = conn.sessionId;
@@ -701,12 +787,6 @@ export function createWsHub(opts: WsHubOptions = {}): WsHub {
             for (const handler of handlers.values()) {
               handler.onPeerDisconnect?.(oldId);
             }
-          }
-
-          const existing = peers.get(msg.sessionId);
-          if (existing && existing !== conn) {
-            existing.sessionId = null;
-            try { existing.ws.close(1000, "Replaced by newer connection"); } catch {}
           }
 
           conn.sessionId = msg.sessionId;
@@ -758,14 +838,32 @@ export function createWsHub(opts: WsHubOptions = {}): WsHub {
         }
 
         case "rpc.request":
-          void handleRpcRequest(ws, "peer", conn.sessionId ?? undefined, conn.connId, meta, msg);
+          if (!conn.sessionId) {
+            log.warn("ws_hub_peer_rpc_before_hello", { domain: msg.domain, method: msg.method });
+            safeSend(ws, {
+              type: "rpc.response",
+              msgId: msg.msgId,
+              ok: false,
+              error: {
+                code: "hello_required",
+                message: "Peer must complete hello handshake before sending RPC requests",
+              },
+            });
+            break;
+          }
+          void handleRpcRequest(ws, "peer", conn.sessionId, conn.connId, meta, msg);
           break;
 
         case "rpc.response":
+          if (!conn.sessionId) break;
           handleForwardedResponse(msg);
           break;
 
         case "event": {
+          if (!conn.sessionId) {
+            log.warn("ws_hub_peer_event_before_hello", { domain: msg.domain, event: msg.event });
+            break;
+          }
           const handler = handlers.get(msg.domain);
           let handled = false;
           try {
@@ -773,7 +871,7 @@ export function createWsHub(opts: WsHubOptions = {}): WsHub {
               handler?.onEvent?.(
                 {
                   callerRole: "peer",
-                  callerSessionId: conn.sessionId ?? undefined,
+                  callerSessionId: conn.sessionId,
                   callerConnId: conn.connId,
                   remoteCaller: meta.remoteCaller,
                   token: meta.token,
@@ -791,7 +889,7 @@ export function createWsHub(opts: WsHubOptions = {}): WsHub {
             broadcastEvent({
               domain: msg.domain,
               event: msg.event,
-              sessionId: conn.sessionId ?? msg.sessionId ?? undefined,
+              sessionId: conn.sessionId,
               payload: msg.payload,
               ts: msg.ts,
             });

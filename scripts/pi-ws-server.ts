@@ -16,6 +16,7 @@ import { fileURLToPath } from "node:url";
 import {
   DEFAULT_BIND_ADDRESS,
   extractHostnameFromHostHeader,
+  isAllowedDaemonOrigin,
   isLocalHostClient,
   isLoopbackBindAddress,
   isValidDaemonHostHeader,
@@ -40,6 +41,7 @@ const _require = createRequire(import.meta.url);
 const { WebSocketServer } = _require("ws");
 
 const MAX_JSON_BODY_BYTES = 16 * 1024;
+const MAX_TOKEN_TTL_MS = 365 * 24 * 60 * 60 * 1000;
 
 export interface StartPiWsServerOptions {
   port?: number;
@@ -269,8 +271,11 @@ export async function startPiWsServer(opts: StartPiWsServerOptions = {}): Promis
   function authorizeRequest(
     req: IncomingMessage,
     requiredRole?: WsHubRole,
-  ): { ok: true; remoteCaller: boolean; token: WsHubTokenMetadata | null } | { ok: false; status: number; error: string } {
+  ):
+    | { ok: true; remoteCaller: boolean; isLoopback: boolean; token: WsHubTokenMetadata | null }
+    | { ok: false; status: number; error: string } {
     const isLocal = checkLocal(req, bind);
+    const isContainerHost = isContainerHostHeader(req.headers.host);
     const hasAuthHeader = typeof req.headers.authorization === "string" && req.headers.authorization.trim().length > 0;
     const rawBearer = extractBearerToken(req);
 
@@ -282,11 +287,16 @@ export async function startPiWsServer(opts: StartPiWsServerOptions = {}): Promis
       if (!verified) {
         return { ok: false, status: 401, error: "Invalid or unauthorized bearer token" };
       }
-      return { ok: true, remoteCaller: loopbackOnly && !isLocal, token: verified };
+      return {
+        ok: true,
+        remoteCaller: loopbackOnly && !isLocal,
+        isLoopback: isLocal && !isContainerHost,
+        token: verified,
+      };
     }
 
-    if (isLocal && !isContainerHostHeader(req.headers.host)) {
-      return { ok: true, remoteCaller: false, token: null };
+    if (isLocal && !isContainerHost) {
+      return { ok: true, remoteCaller: false, isLoopback: true, token: null };
     }
 
     return { ok: false, status: 401, error: "Bearer token required for non-loopback requests" };
@@ -389,9 +399,12 @@ export async function startPiWsServer(opts: StartPiWsServerOptions = {}): Promis
         }
         if (
           body.ttlMs !== undefined &&
-          (typeof body.ttlMs !== "number" || !Number.isFinite(body.ttlMs) || body.ttlMs <= 0)
+          (typeof body.ttlMs !== "number" ||
+            !Number.isFinite(body.ttlMs) ||
+            body.ttlMs <= 0 ||
+            body.ttlMs > MAX_TOKEN_TTL_MS)
         ) {
-          sendJson(res, 400, { error: "ttlMs must be a positive number" });
+          sendJson(res, 400, { error: "Invalid ttlMs" });
           return;
         }
         const minted = tokenStore.mint({
@@ -406,7 +419,13 @@ export async function startPiWsServer(opts: StartPiWsServerOptions = {}): Promis
       }
 
       if (url.pathname.startsWith("/api/tokens/") && method === "DELETE") {
-        const tokenId = decodeURIComponent(url.pathname.slice("/api/tokens/".length));
+        let tokenId: string;
+        try {
+          tokenId = decodeURIComponent(url.pathname.slice("/api/tokens/".length));
+        } catch {
+          sendJson(res, 400, { error: "Invalid token ID encoding" });
+          return;
+        }
         if (!tokenId || tokenId.includes("/")) {
           sendJson(res, 400, { error: "Invalid tokenId" });
           return;
@@ -473,6 +492,13 @@ export async function startPiWsServer(opts: StartPiWsServerOptions = {}): Promis
       return;
     }
 
+    const origin = req.headers.origin;
+    if (origin && !isAllowedDaemonOrigin(origin, req.headers.host, bind)) {
+      log.warn("ws_server_rejected_upgrade_origin", { origin, host: req.headers.host, pathname: url.pathname });
+      rejectUpgrade(socket, 403, "Forbidden", "Forbidden Origin header");
+      return;
+    }
+
     let role: WsHubRole | null = null;
     if (url.pathname === "/ws/peer") role = "peer";
     else if (url.pathname === "/ws/client") role = "client";
@@ -491,6 +517,7 @@ export async function startPiWsServer(opts: StartPiWsServerOptions = {}): Promis
     wss.handleUpgrade(req, socket, head, (ws: any) => {
       const meta = {
         remoteCaller: auth.remoteCaller,
+        isLoopback: auth.isLoopback,
         token: auth.token,
         remoteAddress: req.socket.remoteAddress,
       };

@@ -418,59 +418,86 @@ function checkSingleWsHubBoundary(sf, relFile, ts, reqBindings, violations) {
     return null;
   }
 
-  function collectWsBindings(node) {
-    if (
-      ts.isImportDeclaration(node) &&
-      isStaticStringNode(node.moduleSpecifier, ts) &&
-      node.moduleSpecifier.text === "ws" &&
-      node.importClause &&
-      !node.importClause.isTypeOnly
-    ) {
-      if (node.importClause.name) wsNamespaces.add(node.importClause.name.text);
-      const nb = node.importClause.namedBindings;
-      if (nb && ts.isNamespaceImport(nb)) {
-        wsNamespaces.add(nb.name.text);
-      } else if (nb && ts.isNamedImports(nb)) {
-        for (const el of nb.elements) {
-          if (el.isTypeOnly) continue;
-          const imported = el.propertyName ? el.propertyName.text : el.name.text;
-          if (WS_SERVER_MEMBER_NAMES.has(imported)) wsServerCtors.add(el.name.text);
-        }
-      }
-    } else if (
-      ts.isImportEqualsDeclaration(node) &&
-      !node.isTypeOnly &&
-      ts.isExternalModuleReference(node.moduleReference) &&
-      node.moduleReference.expression &&
-      isStaticStringNode(node.moduleReference.expression, ts) &&
-      node.moduleReference.expression.text === "ws"
-    ) {
-      wsNamespaces.add(node.name.text);
-    } else if (ts.isVariableDeclaration(node) && node.initializer) {
-      if (ts.isIdentifier(node.name)) {
-        if (isWsModuleCall(node.initializer)) {
-          wsNamespaces.add(node.name.text);
-        } else if (wsServerMemberAccess(node.initializer)) {
-          wsServerCtors.add(node.name.text);
-        }
-      } else if (ts.isObjectBindingPattern(node.name) && isWsNamespaceExpr(node.initializer)) {
-        for (const el of node.name.elements) {
-          if (!ts.isIdentifier(el.name)) continue;
-          const prop = el.propertyName
-            ? ts.isIdentifier(el.propertyName) || isStaticStringNode(el.propertyName, ts)
-              ? el.propertyName.text
-              : null
-            : el.name.text;
-          if (prop && WS_SERVER_MEMBER_NAMES.has(prop)) {
-            wsServerCtors.add(el.name.text);
-          }
-        }
-      }
+  function addTo(set, name) {
+    if (!set.has(name)) {
+      set.add(name);
+      return true;
     }
-    ts.forEachChild(node, collectWsBindings);
+    return false;
   }
 
-  collectWsBindings(sf);
+  let changed = true;
+  while (changed) {
+    changed = false;
+    function collectWsBindings(node) {
+      if (
+        ts.isImportDeclaration(node) &&
+        isStaticStringNode(node.moduleSpecifier, ts) &&
+        node.moduleSpecifier.text === "ws" &&
+        node.importClause &&
+        !node.importClause.isTypeOnly
+      ) {
+        if (node.importClause.name && addTo(wsNamespaces, node.importClause.name.text)) {
+          changed = true;
+        }
+        const nb = node.importClause.namedBindings;
+        if (nb && ts.isNamespaceImport(nb)) {
+          if (addTo(wsNamespaces, nb.name.text)) changed = true;
+        } else if (nb && ts.isNamedImports(nb)) {
+          for (const el of nb.elements) {
+            if (el.isTypeOnly) continue;
+            const imported = el.propertyName ? el.propertyName.text : el.name.text;
+            if (WS_SERVER_MEMBER_NAMES.has(imported) && addTo(wsServerCtors, el.name.text)) {
+              changed = true;
+            }
+          }
+        }
+      } else if (
+        ts.isImportEqualsDeclaration(node) &&
+        !node.isTypeOnly &&
+        ts.isExternalModuleReference(node.moduleReference) &&
+        node.moduleReference.expression &&
+        isStaticStringNode(node.moduleReference.expression, ts) &&
+        node.moduleReference.expression.text === "ws"
+      ) {
+        if (addTo(wsNamespaces, node.name.text)) changed = true;
+      } else if (ts.isVariableDeclaration(node) && node.initializer) {
+        if (ts.isIdentifier(node.name)) {
+          const init = unwrapExpression(node.initializer, ts);
+          if (isWsModuleCall(init) || (ts.isIdentifier(init) && wsNamespaces.has(init.text))) {
+            if (addTo(wsNamespaces, node.name.text)) changed = true;
+          } else if (wsServerMemberAccess(init) || (ts.isIdentifier(init) && wsServerCtors.has(init.text))) {
+            if (addTo(wsServerCtors, node.name.text)) changed = true;
+          }
+        } else if (ts.isObjectBindingPattern(node.name) && isWsNamespaceExpr(node.initializer)) {
+          for (const el of node.name.elements) {
+            if (!ts.isIdentifier(el.name)) continue;
+            const prop = el.propertyName
+              ? ts.isIdentifier(el.propertyName) || isStaticStringNode(el.propertyName, ts)
+                ? el.propertyName.text
+                : null
+              : el.name.text;
+            if (prop && WS_SERVER_MEMBER_NAMES.has(prop) && addTo(wsServerCtors, el.name.text)) {
+              changed = true;
+            }
+          }
+        }
+      } else if (
+        ts.isBinaryExpression(node) &&
+        node.operatorToken.kind === ts.SyntaxKind.EqualsToken &&
+        ts.isIdentifier(node.left)
+      ) {
+        const rhs = unwrapExpression(node.right, ts);
+        if (isWsModuleCall(rhs) || (ts.isIdentifier(rhs) && wsNamespaces.has(rhs.text))) {
+          if (addTo(wsNamespaces, node.left.text)) changed = true;
+        } else if (wsServerMemberAccess(rhs) || (ts.isIdentifier(rhs) && wsServerCtors.has(rhs.text))) {
+          if (addTo(wsServerCtors, node.left.text)) changed = true;
+        }
+      }
+      ts.forEachChild(node, collectWsBindings);
+    }
+    collectWsBindings(sf);
+  }
 
   function visit(node) {
     if (ts.isNewExpression(node)) {

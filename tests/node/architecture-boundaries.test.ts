@@ -545,4 +545,25 @@ describe("AST architecture boundary gate (scripts/check-architecture.mjs, #1581)
       /^scripts\/(?:pi-ws-server|daemon-shared|pidash-server|pidiff-server)\.ts:/m,
     );
   });
+
+  it("forbids aliased WebSocketServer constructors outside the single WS hub allowlist", () => {
+    const root = createFixtureRoot({
+      "extensions/foo/const-alias-wss.ts": [
+        'import { WebSocketServer } from "ws";',
+        "const Ctor = WebSocketServer;",
+        "export const wss = new Ctor({ noServer: true });",
+      ].join("\n"),
+      "scripts/let-alias-wss.mjs": [
+        'import wsMod from "ws";',
+        "let Srv = wsMod.Server;",
+        "let Srv2 = Srv;",
+        "export const wss = new Srv2({ noServer: true });",
+      ].join("\n"),
+    });
+
+    const cli = runCli(["--root", root]);
+    assert.equal(cli.status, 1);
+    assert.match(cli.stderr, /extensions\/foo\/const-alias-wss\.ts:3:.*single-ws-hub/);
+    assert.match(cli.stderr, /scripts\/let-alias-wss\.mjs:4:.*single-ws-hub/);
+  });
 });

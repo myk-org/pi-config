@@ -27,6 +27,11 @@ import {
   type WsHubClient,
 } from "../../../extensions/shared/ws-hub-client.ts";
 import {
+  publishWsHubClient,
+  resetSessionBridge,
+  waitForPublishedWsHubClient,
+} from "../../../extensions/shared/session-bridge.ts";
+import {
   MAX_WS_HUB_FRAME_BYTES,
   WS_HUB_PROTOCOL_VERSION,
   type WsHubWelcomeMessage,
@@ -211,6 +216,7 @@ afterEach(async () => {
       fs.rmSync(dir, { recursive: true, force: true });
     } catch {}
   }
+  resetSessionBridge({ all: true });
 });
 
 describe("pi-ws-server", () => {
@@ -656,5 +662,321 @@ describe("pi-ws-server", () => {
     const delRes = await httpJson(third.port, "DELETE", `/api/tokens/${encodeURIComponent(tokenId)}`);
     assert.equal(delRes.status, 200);
     assert.deepEqual(JSON.parse(fs.readFileSync(expectedTokensPath, "utf8")).tokens, []);
+  });
+
+  it("rejects third-party browser Origin headers on WebSocket upgrade with 403", async () => {
+    const server = await startServer();
+    const status = await upgradeStatus(`ws://127.0.0.1:${server.port}/ws/client`, {
+      Origin: "https://evil.example.com",
+    });
+    assert.equal(status, 403);
+  });
+
+  it("allows loopback browser Origin headers on WebSocket upgrade", async () => {
+    const server = await startServer();
+    const status = await upgradeStatus(`ws://127.0.0.1:${server.port}/ws/client`, {
+      Origin: `http://localhost:${server.port}`,
+    });
+    assert.equal(status, 101);
+  });
+
+  it("allows same-origin LAN Origin headers on non-loopback WebSocket upgrade", async () => {
+    const server = await startServer({ bind: "0.0.0.0" });
+    const status = await upgradeStatus(`ws://127.0.0.1:${server.port}/ws/client`, {
+      Host: `192.168.1.50:${server.port}`,
+      Origin: `http://192.168.1.50:${server.port}`,
+    });
+    assert.equal(status, 101);
+  });
+
+  it("returns 400 on malformed percent-encoding in DELETE /api/tokens/:id", async () => {
+    const server = await startServer();
+    const res = await httpJson(server.port, "DELETE", "/api/tokens/%E0%A4%A");
+    assert.equal(res.status, 400);
+    assert.equal(res.body.error, "Invalid token ID encoding");
+  });
+
+  it("rejects POST /api/tokens when ttlMs exceeds 1 year with 400", async () => {
+    const server = await startServer();
+    const res = await httpJson(server.port, "POST", "/api/tokens", {
+      body: { role: "client", ttlMs: 1e20 },
+    });
+    assert.equal(res.status, 400);
+    assert.equal(res.body.error, "Invalid ttlMs");
+  });
+
+  it("redacts payload.patch sensitive fields on session.updated for remote callers", async () => {
+    const server = await startServer({ isLocalClient: () => false });
+    const peerToken = server.tokenStore.mint({ role: "peer" });
+    const clientToken = server.tokenStore.mint({ role: "client" });
+    const base = `ws://127.0.0.1:${server.port}`;
+
+    const client = await connectWs(`${base}/ws/client`, { Authorization: `Bearer ${clientToken.token}` });
+    await client.next();
+
+    const peer = await connectWs(`${base}/ws/peer`, { Authorization: `Bearer ${peerToken.token}` });
+    peer.send({
+      type: "hello",
+      protocolVersion: WS_HUB_PROTOCOL_VERSION,
+      sessionId: "sess-patch-redact",
+      project: "pi-config",
+      cwd: "/secret/root/project-a",
+      machine: "secret-host",
+      pid: 9001,
+    });
+    await peer.next();
+    await client.next(); // session.joined
+
+    peer.send({
+      type: "session.update",
+      sessionId: "sess-patch-redact",
+      patch: { cwd: "/secret/root/project-b" },
+    });
+    const updated = await client.next();
+    assert.equal(updated.event, "session.updated");
+    assert.equal(updated.payload.patch.cwd, "project-b");
+    assert.equal("pid" in updated.payload.patch, false);
+    assert.equal("machine" in updated.payload.patch, false);
+
+    // Direct hub broadcast with patch containing pid/machine also redacts them for remote callers.
+    server.hub.broadcastEvent({
+      domain: "session",
+      event: "session.updated",
+      sessionId: "sess-patch-redact",
+      payload: { patch: { cwd: "/private/path/repo", pid: 1234, machine: "host-x" } },
+    });
+    const direct = await client.next();
+    assert.equal(direct.payload.patch.cwd, "repo");
+    assert.equal("pid" in direct.payload.patch, false);
+    assert.equal("machine" in direct.payload.patch, false);
+  });
+
+  it("rejects rpc.request sent on a peer socket before hello handshake", async () => {
+    const server = await startServer();
+    const peer = await connectWs(`ws://127.0.0.1:${server.port}/ws/peer`);
+    peer.send({
+      type: "rpc.request",
+      msgId: "pre-hello-1",
+      domain: "session",
+      method: "list",
+    });
+    const resp = await peer.next();
+    assert.equal(resp.type, "rpc.response");
+    assert.equal(resp.msgId, "pre-hello-1");
+    assert.equal(resp.ok, false);
+    assert.equal(resp.error.code, "hello_required");
+  });
+
+  it("ignores event frames sent on a peer socket before hello handshake", async () => {
+    const server = await startServer();
+    const base = `ws://127.0.0.1:${server.port}`;
+    const client = await connectWs(`${base}/ws/client`);
+    await client.next(); // welcome
+
+    const peer = await connectWs(`${base}/ws/peer`);
+    peer.send({
+      type: "event",
+      domain: "task",
+      event: "task.spoofed",
+      payload: { evil: true },
+      ts: new Date().toISOString(),
+    });
+
+    await assert.rejects(client.next(150), /ws message timeout/);
+  });
+
+  it("rejects session hijack with close code 4003 when another unbound token claims an active sessionId", async () => {
+    const server = await startServer({ isLocalClient: () => false });
+    const tokenA = server.tokenStore.mint({ role: "peer", label: "peer-a" });
+    const tokenB = server.tokenStore.mint({ role: "peer", label: "peer-b" });
+    const base = `ws://127.0.0.1:${server.port}`;
+
+    const peerA = await connectWs(`${base}/ws/peer`, { Authorization: `Bearer ${tokenA.token}` });
+    peerA.send({
+      type: "hello",
+      protocolVersion: WS_HUB_PROTOCOL_VERSION,
+      sessionId: "sess-owned-1",
+      project: "pi-config",
+      cwd: "/tmp/a",
+    });
+    const welcomeA = await peerA.next();
+    assert.equal(welcomeA.type, "welcome");
+
+    const peerB = await connectWs(`${base}/ws/peer`, { Authorization: `Bearer ${tokenB.token}` });
+    const closedB = new Promise<number>((resolve) => peerB.ws.once("close", (code) => resolve(code)));
+    peerB.send({
+      type: "hello",
+      protocolVersion: WS_HUB_PROTOCOL_VERSION,
+      sessionId: "sess-owned-1",
+      project: "pi-config",
+      cwd: "/tmp/b",
+    });
+
+    const closeCode = await closedB;
+    assert.equal(closeCode, 4003);
+    assert.equal(peerA.ws.readyState, WebSocket.OPEN);
+    assert.equal(server.hub.getPeerCount(), 1);
+  });
+
+  it("allows session replacement when the same token reconnects for the same sessionId", async () => {
+    const server = await startServer({ isLocalClient: () => false });
+    const tokenA = server.tokenStore.mint({ role: "peer", label: "peer-a" });
+    const base = `ws://127.0.0.1:${server.port}`;
+
+    const peer1 = await connectWs(`${base}/ws/peer`, { Authorization: `Bearer ${tokenA.token}` });
+    peer1.send({
+      type: "hello",
+      protocolVersion: WS_HUB_PROTOCOL_VERSION,
+      sessionId: "sess-reconnect-same-token",
+      project: "pi-config",
+      cwd: "/tmp/a",
+    });
+    await peer1.next();
+
+    const closed1 = new Promise<number>((resolve) => peer1.ws.once("close", (code) => resolve(code)));
+    const peer2 = await connectWs(`${base}/ws/peer`, { Authorization: `Bearer ${tokenA.token}` });
+    peer2.send({
+      type: "hello",
+      protocolVersion: WS_HUB_PROTOCOL_VERSION,
+      sessionId: "sess-reconnect-same-token",
+      project: "pi-config",
+      cwd: "/tmp/a",
+    });
+    const welcome2 = await peer2.next();
+    assert.equal(welcome2.type, "welcome");
+    assert.equal(await closed1, 1000);
+  });
+
+  it("forwards targeted rpc.request to targetSessionId before local domain handler", async () => {
+    const server = await startServer();
+    let localHandlerCalled = false;
+    server.hub.registerHandler({
+      domain: "task",
+      onRpc: () => {
+        localHandlerCalled = true;
+        return { source: "hub" };
+      },
+    });
+
+    const base = `ws://127.0.0.1:${server.port}`;
+    const peer = createWsHubClient({
+      url: `${base}/ws/peer`,
+      hello: { sessionId: "sess-target-first", project: "pi-config", cwd: "/tmp/target" },
+    });
+    hubClients.push(peer);
+    peer.handleRpc("task", "ping", () => ({ source: "peer" }));
+    peer.connect();
+    await nextWelcome(peer);
+
+    const client = createWsHubClient({ url: `${base}/ws/client` });
+    hubClients.push(client);
+    client.connect();
+    await nextWelcome(client);
+
+    const peerRes = await client.rpc("task", "ping", {}, { targetSessionId: "sess-target-first" });
+    assert.deepEqual(peerRes, { source: "peer" });
+    assert.equal(localHandlerCalled, false);
+
+    const hubRes = await client.rpc("task", "ping", {});
+    assert.deepEqual(hubRes, { source: "hub" });
+    assert.equal(localHandlerCalled, true);
+  });
+
+  it("rejects peer hello with close code 4003 when hello.machine disagrees with token.machine", async () => {
+    const server = await startServer({ isLocalClient: () => false });
+    const token = server.tokenStore.mint({ role: "peer", machine: "box-alpha" });
+    const peer = await connectWs(`ws://127.0.0.1:${server.port}/ws/peer`, {
+      Authorization: `Bearer ${token.token}`,
+    });
+    const closed = new Promise<number>((resolve) => peer.ws.once("close", (code) => resolve(code)));
+    peer.send({
+      type: "hello",
+      protocolVersion: WS_HUB_PROTOCOL_VERSION,
+      sessionId: "sess-machine-mismatch",
+      project: "pi-config",
+      cwd: "/tmp/m",
+      machine: "box-evil",
+    });
+
+    assert.equal(await closed, 4003);
+    assert.equal(server.hub.getPeerCount(), 0);
+  });
+
+  it("populates session machine from token.machine when hello omits machine", async () => {
+    const server = await startServer({ isLocalClient: () => false });
+    const token = server.tokenStore.mint({ role: "peer", machine: "box-alpha" });
+    const peer = await connectWs(`ws://127.0.0.1:${server.port}/ws/peer`, {
+      Authorization: `Bearer ${token.token}`,
+    });
+    peer.send({
+      type: "hello",
+      protocolVersion: WS_HUB_PROTOCOL_VERSION,
+      sessionId: "sess-machine-token",
+      project: "pi-config",
+      cwd: "/tmp/m",
+    });
+    const welcome = await peer.next();
+    assert.equal(welcome.type, "welcome");
+
+    const session = server.sessionsHandler.getSession("sess-machine-token");
+    assert.equal(session?.machine, "box-alpha");
+  });
+
+  it("rejects duplicate in-flight rpc() msgId without overwriting the pending request", async () => {
+    const server = await startServer();
+    const base = `ws://127.0.0.1:${server.port}`;
+
+    let releaseFirst!: () => void;
+    const firstGate = new Promise<void>((r) => { releaseFirst = r; });
+
+    const peer = createWsHubClient({
+      url: `${base}/ws/peer`,
+      hello: { sessionId: "sess-dup-msgid", project: "pi-config", cwd: "/tmp/dup" },
+    });
+    hubClients.push(peer);
+    peer.handleRpc("task", "slow", async () => {
+      await firstGate;
+      return { ok: true };
+    });
+    peer.connect();
+    await nextWelcome(peer);
+
+    const client = createWsHubClient({ url: `${base}/ws/client` });
+    hubClients.push(client);
+    client.connect();
+    await nextWelcome(client);
+
+    const first = client.rpc("task", "slow", {}, { targetSessionId: "sess-dup-msgid", msgId: "dup-id-1" });
+    await assert.rejects(
+      client.rpc("task", "slow", {}, { targetSessionId: "sess-dup-msgid", msgId: "dup-id-1" }),
+      /Duplicate in-flight RPC msgId: dup-id-1/,
+    );
+
+    releaseFirst();
+    assert.deepEqual(await first, { ok: true });
+  });
+
+  it("waitForPublishedWsHubClient waits through waitForReady when existing client is disconnected", async () => {
+    let connected = false;
+    const disconnectedClient = { isConnected: () => connected } as unknown as WsHubClient;
+    const reconnectedClient = { isConnected: () => true } as unknown as WsHubClient;
+    let activeClient: WsHubClient = disconnectedClient;
+    let waitForReadyCalls = 0;
+
+    publishWsHubClient(
+      () => activeClient,
+      "sess-bridge-reconnect",
+      undefined,
+      async () => {
+        waitForReadyCalls++;
+        await sleep(25);
+        activeClient = reconnectedClient;
+        return reconnectedClient;
+      },
+    );
+
+    const resolved = await waitForPublishedWsHubClient("sess-bridge-reconnect", 1_000);
+    assert.equal(waitForReadyCalls, 1);
+    assert.equal(resolved, reconnectedClient);
   });
 });

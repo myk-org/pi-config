@@ -3,6 +3,7 @@ import { EventEmitter } from "node:events";
 import { readFileSync, rmSync, writeFileSync } from "node:fs";
 import * as path from "node:path";
 import { describe, it } from "node:test";
+import { WebSocket } from "ws";
 import { createAsyncDebugLogWriter, createDaemonServer, resolveUiDir } from "../../../scripts/daemon-shared.ts";
 import { buildUiDist } from "../../../scripts/serve-ui.ts";
 import { makeTempDir } from "../helpers/temp-dirs.js";
@@ -60,6 +61,40 @@ describe("daemon browser fanout helpers (#1265, #1283)", () => {
     daemon.broadcastToBrowsers('{"broadcast":1}');
     assert.deepEqual(receivedA, ['{"type":"ping"}', '{"broadcast":1}']);
     assert.deepEqual(receivedB, ['{"raw":true}', '{"broadcast":1}']);
+  });
+
+  it("stop() terminates connected /ws/pi peers without hanging", async () => {
+    const daemon = createDaemonServer({
+      port: 0,
+      uiDir: "/nonexistent",
+      uiName: "test",
+      log: () => {},
+      registerSignalHandlers: false,
+      onPiMessage: () => {},
+      onPiClose: () => {},
+    });
+
+    await new Promise<void>((resolve) => daemon.start(resolve));
+    const ws = new WebSocket(`ws://127.0.0.1:${daemon.getPort()}/ws/pi`);
+    try {
+      await new Promise<void>((resolve, reject) => {
+        ws.once("open", () => resolve());
+        ws.once("error", reject);
+      });
+      assert.equal(daemon.piWss?.clients.size, 1);
+
+      const closed = new Promise<void>((resolve) => ws.once("close", () => resolve()));
+      await Promise.race([
+        daemon.stop(),
+        new Promise<never>((_, reject) =>
+          setTimeout(() => reject(new Error("daemon.stop() hung with connected /ws/pi peer")), 2_000),
+        ),
+      ]);
+      await closed;
+      assert.equal(daemon.piWss?.clients.size, 0);
+    } finally {
+      try { ws.terminate(); } catch {}
+    }
   });
 });
 

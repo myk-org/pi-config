@@ -696,7 +696,7 @@ export async function waitForPublishedWsHubClient(
     exactBinding ?? (key !== DEFAULT_BRIDGE_SESSION_KEY ? getSessionSlot(DEFAULT_BRIDGE_SESSION_KEY)?.wsHub?.client : undefined);
   if (!binding) return null;
   const immediate = typeof binding.getClient === "function" ? (binding.getClient() ?? null) : null;
-  if (immediate) return immediate;
+  if (immediate?.isConnected()) return immediate;
   if (typeof binding.waitForReady !== "function") return null;
   let timer: ReturnType<typeof setTimeout> | null = null;
   try {
@@ -706,7 +706,9 @@ export async function waitForPublishedWsHubClient(
         timer = setTimeout(() => resolve(null), Math.max(0, timeoutMs));
       }),
     ]);
-    return (typeof binding.getClient === "function" ? binding.getClient() : null) ?? readyClient ?? null;
+    const current = typeof binding.getClient === "function" ? (binding.getClient() ?? null) : null;
+    if (current?.isConnected()) return current;
+    return readyClient ?? current ?? null;
   } finally {
     if (timer) clearTimeout(timer);
   }
