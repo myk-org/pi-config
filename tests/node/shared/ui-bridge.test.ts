@@ -393,11 +393,11 @@ describe("ui-bridge bounded viewport, on-demand filter, peek, and Esc cancel (#1
 
     const lines = comp.render(80);
     const joined = lines.join("\n");
-    assert.match(joined, /lines 1–14 of 25/);
+    assert.match(joined, /lines 1–5 of 25/);
     for (const opt of options) {
       assert.match(joined, new RegExp(opt));
     }
-    assert.ok(lines.length <= 25, `expected compact height <= 25 lines, got ${lines.length}`);
+    assert.ok(lines.length <= 16, `expected compact height <= 16 lines, got ${lines.length}`);
 
     comp.handleInput("\x1b");
     assert.equal(await p, undefined);
@@ -483,7 +483,7 @@ describe("ui-bridge bounded viewport, on-demand filter, peek, and Esc cancel (#1
     const comp = ctx.calls[0].component;
 
     const frame = comp.render(80).join("\n");
-    assert.match(frame, /lines 1–14 of 20 · shift\+↑↓\/pgup\/pgdn scroll/);
+    assert.match(frame, /lines 1–7 of 20 · shift\+↑↓\/pgup\/pgdn scroll/);
     assert.doesNotMatch(frame, /ctrl\+e/i);
 
     comp.handleInput("\x05");
@@ -599,10 +599,10 @@ describe("ui-bridge bounded viewport, on-demand filter, peek, and Esc cancel (#1
     const p = bridged.input(ctx as any, longTitle);
     const comp = ctx.calls[0].component;
 
-    assert.match(comp.render(60).join("\n"), /lines 1–14 of 20/);
+    assert.match(comp.render(60).join("\n"), /lines 1–7 of 20/);
 
     ctx.setRows(20);
-    assert.match(comp.render(60).join("\n"), /lines 1–8 of 20/);
+    assert.match(comp.render(60).join("\n"), /lines 1–4 of 20/);
 
     comp.handleInput("\x1b");
     assert.equal(await p, undefined);
@@ -616,10 +616,10 @@ describe("ui-bridge bounded viewport, on-demand filter, peek, and Esc cancel (#1
     const p = bridged.select(ctx as any, longTitle, ["Yes", "No"]);
     const comp = ctx.calls[0].component;
 
-    assert.match(comp.render(60).join("\n"), /lines 1–14 of 20/);
+    assert.match(comp.render(60).join("\n"), /lines 1–7 of 20/);
 
     ctx.setRows(20);
-    assert.match(comp.render(60).join("\n"), /lines 1–8 of 20/);
+    assert.match(comp.render(60).join("\n"), /lines 1–3 of 20/);
 
     comp.handleInput("\x1b");
     assert.equal(await p, undefined);
@@ -627,9 +627,10 @@ describe("ui-bridge bounded viewport, on-demand filter, peek, and Esc cancel (#1
 });
 
 describe("question viewport approval UX (#1931)", () => {
-  it("allocates 12 viewport lines on a 30-row terminal", () => {
-    assert.equal(computeQuestionViewportCap(30), 12);
-    assert.equal(computeQuestionViewportCap(24), 9);
+  it("allocates compact viewport lines across 24 to 35 rows", () => {
+    assert.equal(computeQuestionViewportCap(24), 5);
+    assert.equal(computeQuestionViewportCap(30), 6);
+    assert.equal(computeQuestionViewportCap(35), 7);
   });
 
   it("shows full subagent dangerous command above the fold at 30 rows", () => {
@@ -639,19 +640,9 @@ describe("question viewport approval UX (#1931)", () => {
       "```sh",
       "git -C .worktrees/feat-issue-1895-remote-machines reset --hard HEAD",
       "```",
-      "",
-      "  git -C .worktrees/feat-issue-1895-remote-machines reset --hard HEAD",
-      "    ↳ git reset --hard — discards uncommitted changes",
-      "      · can be lost: uncommitted edits",
-      "      · approval covers: this exact command",
-      "",
-      "What each answer grants:",
-      "  • run once",
-      "  • this session",
-      "  • this project",
-      "  • everywhere",
-      "",
-      "Allow?",
+      "↳ git reset --hard — discards uncommitted changes",
+      "  · can be lost: uncommitted edits",
+      "  · approval covers: this exact command",
     ].join("\n");
     const viewport = new QuestionViewport(
       prompt,
@@ -709,6 +700,9 @@ describe("question viewport approval UX (#1931)", () => {
       const res = await evaluateBashPolicy({
         command: "git -C .worktrees/feat-issue-1895-remote-machines reset --hard HEAD",
         cwd: tmpDir,
+        inContainer: false,
+        isSubagentChild: true,
+        agentName: "git-expert",
         ui: {
           select: async (title, opts) => {
             promptTitle = title;
@@ -774,6 +768,70 @@ describe("question viewport approval UX (#1931)", () => {
 
     comp.handleInput("\x1b");
     assert.equal(await p, undefined);
+  });
+
+  it("keeps 35-row subagent approval dialog with 5 options within 16 rows", async () => {
+    const tmpDir = makeTempDir("pi-ui-bridge-1936-");
+    const prevGlobalSettings = getGlobalSettingsPath();
+    setGlobalSettingsPath(join(tmpDir, "global-settings.json"));
+    clearSettingsCache();
+    try {
+      const cmd = "git -C .pi/tmp/harmless-approval-preview-does-not-exist reset --hard HEAD";
+      let promptTitle = "";
+      let options: string[] = [];
+      const res = await evaluateBashPolicy({
+        command: cmd,
+        cwd: tmpDir,
+        sessionId: "sess-1936",
+        inContainer: false,
+        isSubagentChild: true,
+        agentName: "git-expert",
+        ui: {
+          select: async (title, opts) => {
+            promptTitle = title;
+            options = opts;
+            return "No";
+          },
+          notify: () => {},
+        },
+      });
+      assert.equal(res.action, "block");
+      assert.equal(options.length, 5, `expected 5 options, got ${JSON.stringify(options)}`);
+      assert.equal(promptTitle.split(cmd).length - 1, 1, promptTitle);
+
+      const subagentTitle = `[Subagent: git-expert · sync · /home/myakove/git/pi-config]\n${promptTitle}`;
+      for (const width of [80, 100]) {
+        const pi = fakePi();
+        const ctx = fakeCtxWithRows(35);
+        const bridged = createBridgedUi(pi as any);
+        const p = bridged.select(ctx as any, subagentTitle, options);
+        const comp = ctx.calls[0].component;
+
+        const lines = comp.render(width);
+        const joined = lines.join("\n");
+        assert.ok(lines.length <= 16, `width=${width}: expected rendered height <= 16, got ${lines.length}`);
+        assert.ok(joined.includes(cmd), `width=${width}: missing full command`);
+        assert.ok(joined.includes("--hard HEAD"), `width=${width}: missing --hard HEAD`);
+        assert.equal(joined.includes("```"), false, `width=${width}: unexpected fence delimiter`);
+        for (const optLabel of [
+          "Yes — run once",
+          "Allow for this session",
+          "Always allow (this project)",
+          "Always allow (everywhere)",
+          "No",
+        ]) {
+          assert.ok(joined.includes(optLabel), `width=${width}: missing option ${optLabel}`);
+        }
+        assert.ok(joined.includes("esc cancel"), `width=${width}: missing esc cancel`);
+
+        comp.handleInput("\x1b");
+        assert.equal(await p, undefined);
+      }
+    } finally {
+      setGlobalSettingsPath(prevGlobalSettings);
+      clearSettingsCache();
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
   });
 });
 

@@ -211,15 +211,6 @@ bash scripts/build-extension-uis.sh
       · can be lost: an arbitrary, unreviewed script runs with your full user rights
       · approval covers: this exact command — a different script still prompts
 
-What each answer grants:
-  • run once — this command, now, nothing else
-  • this session — every later run of the SAME statement until the session ends (memory only, never written to settings)
-  • this project — stored in the project settings file, applies to future sessions in this folder
-  • everywhere — stored in your global settings, applies to every future session on this machine
-  • no — blocked, nothing is approved
-
-Allow?
-
   → Yes — run once
     Allow for this session: sudo zsh
     Always allow (this project): sudo zsh

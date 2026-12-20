@@ -13493,34 +13493,27 @@ async function checkDangerousCommands(
 
   const projectTrustable = projectSettingsTrust(cwd) === "untracked";
   const decide = async (remaining: string[]): Promise<EnforcementResult | undefined> => {
-    const list = remaining
-      .map((stmt) => {
-        const rules = dangerousPatternExplanations(DANGEROUS.filter((p) => p.test(stmt)))
-          .map(
-            (e) =>
-              `    ↳ ${e.why}\n      · can be lost: ${e.consequence}\n      · approval covers: ${e.grants}`,
-          )
-          .join("\n");
-        const stdinFed = isStdinFedShellStatement(stmt)
-          ? "\n    ↳ reads its script from stdin — run-once only, never approvable beyond this run"
-          : "";
-        const indentedStmt = stmt
-          .split("\n")
-          .map((line) => `  ${line}`)
-          .join("\n");
-        return `${indentedStmt}\n${rules}${stdinFed}`;
-      })
-      .join("\n");
+    const formatRules = (stmt: string, indent: string): string => {
+      const rules = dangerousPatternExplanations(DANGEROUS.filter((p) => p.test(stmt)))
+        .map(
+          (e) =>
+            `${indent}↳ ${e.why}\n${indent}  · can be lost: ${e.consequence}\n${indent}  · approval covers: ${e.grants}`,
+        )
+        .join("\n");
+      const stdinFed = isStdinFedShellStatement(stmt)
+        ? `\n${indent}↳ reads its script from stdin — run-once only, never approvable beyond this run`
+        : "";
+      return `${rules}${stdinFed}`;
+    };
     const scopeNote = projectTrustable
       ? ""
-      : "\n\nℹ️ The project settings file is not trustable for approvals (git-tracked or\nsymlinked) — persistent approvals can only be stored globally.";
+      : "\nℹ️ Project settings file is not trustable (git-tracked/symlinked) — persistent approvals are global only.";
     const persistable = remaining.filter((stmt) => !isStdinFedShellStatement(stmt));
     const offeredScopes = dangerousApprovalScopes({
       approvableBeyondRun: persistable.length > 0,
       projectTrustable,
       sessionAvailable: sessionId !== null,
     });
-    const grants = offeredScopes.map((s) => `  • ${DANGEROUS_SCOPE_GRANTS[s]}`).join("\n");
     const seen = new Map<string, number>();
     const labelFor = (stmt: string): string => {
       const base = stmt.length > 60 ? `${stmt.slice(0, 57)}…` : stmt;
@@ -13545,7 +13538,20 @@ async function checkDangerousCommands(
       "No",
     ];
     const commandBlock = fenceShellBlock(remaining.join("\n"));
-    const promptTitle = `⚠️ Dangerous statement${remaining.length > 1 ? "s" : ""} (of the full command):\n${commandBlock}\n\n${list}${scopeNote}\n\nWhat each answer grants:\n${grants}\n\nAllow?`;
+    const details =
+      remaining.length === 1
+        ? formatRules(remaining[0], "")
+        : "\n" +
+          remaining
+            .map((stmt) => {
+              const indentedStmt = stmt
+                .split("\n")
+                .map((line) => `  ${line}`)
+                .join("\n");
+              return `${indentedStmt}\n${formatRules(stmt, "    ")}`;
+            })
+            .join("\n");
+    const promptTitle = `⚠️ Dangerous statement${remaining.length > 1 ? "s" : ""} (of the full command):\n${commandBlock}\n${details}${scopeNote}`;
     const ok = await ui.select(promptTitle, options);
     if (ok === "No" || ok === undefined) {
       return {
@@ -13734,7 +13740,7 @@ export async function handleDecisionFlaggedDangerousBash(opts: {
   ];
   const promptTitle =
     `⚠️ Potentially dangerous bash command flagged (confidence=${confidenceStr}) ${askAttr}\n` +
-    `${commandBlock}\n\nAllow?`;
+    `${commandBlock}\nAllow?`;
   const ok = await opts.ui.select(promptTitle, options);
   if (ok === "No" || ok === undefined) {
     return {

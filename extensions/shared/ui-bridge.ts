@@ -42,12 +42,12 @@ export const FILTER_AUTO_SHOW_THRESHOLD = 6;
 
 export function computeQuestionViewportCap(termRows: number): number {
   const rows = Math.floor(termRows);
-  return Math.max(2, Math.min(18, Math.floor(rows * 0.4), rows - 8));
+  return Math.max(2, Math.min(8, Math.floor(rows * 0.22), rows - 8));
 }
 
 export function computeBoxHeightBudget(termRows: number): number {
   const rows = Math.max(1, Math.floor(termRows));
-  return Math.min(rows, Math.max(10, Math.floor(rows * 0.7)));
+  return Math.min(rows, Math.max(10, Math.floor(rows * 0.45)));
 }
 
 export function computeSelectMaxVisible(
@@ -131,7 +131,14 @@ export class QuestionViewport implements Component {
     private readonly theme: PromptTheme,
     private readonly isSelectMode: () => boolean,
     private readonly textColor: "text" | "accent" = "text",
+    private readonly getMaxCap?: (width: number, totalWrappedLines: number) => number,
   ) {}
+
+  private resolveCap(width: number, totalWrappedLines: number): number {
+    return this.getMaxCap
+      ? this.getMaxCap(width, totalWrappedLines)
+      : computeQuestionViewportCap(this.getTermRows());
+  }
 
   private getWrapped(width: number): { wrapped: string[]; pad: number; contentWidth: number } {
     const pad = Math.min(1, Math.max(0, Math.floor((width - 1) / 2)));
@@ -153,12 +160,13 @@ export class QuestionViewport implements Component {
   isOverflowed(width?: number): boolean {
     const w = width ?? this.getEffectiveWidth();
     const { wrapped } = this.getWrapped(w);
-    return wrapped.length > computeQuestionViewportCap(this.getTermRows());
+    return wrapped.length > this.resolveCap(w, wrapped.length);
   }
 
   scrollBy(delta: number): boolean {
-    const { wrapped } = this.getWrapped(this.getEffectiveWidth());
-    const cap = computeQuestionViewportCap(this.getTermRows());
+    const w = this.getEffectiveWidth();
+    const { wrapped } = this.getWrapped(w);
+    const cap = this.resolveCap(w, wrapped.length);
     if (wrapped.length <= cap) return false;
     const maxOffset = wrapped.length - cap;
     const next = Math.max(0, Math.min(maxOffset, this.scrollOffset + delta));
@@ -169,7 +177,9 @@ export class QuestionViewport implements Component {
   }
 
   scrollPage(direction: -1 | 1): boolean {
-    const cap = computeQuestionViewportCap(this.getTermRows());
+    const w = this.getEffectiveWidth();
+    const { wrapped } = this.getWrapped(w);
+    const cap = this.resolveCap(w, wrapped.length);
     return this.scrollBy(direction * Math.max(1, cap - 1));
   }
 
@@ -182,19 +192,19 @@ export class QuestionViewport implements Component {
     this.lastWidth = width;
     const termRows = this.getTermRows();
     const selectMode = this.isSelectMode();
-    const key = `${width}:${termRows}:${this.scrollOffset}:${selectMode ? 1 : 0}`;
+    const { wrapped, pad, contentWidth } = this.getWrapped(width);
+    const cap = this.resolveCap(width, wrapped.length);
+    const key = `${width}:${termRows}:${cap}:${this.scrollOffset}:${selectMode ? 1 : 0}`;
     if (this.cachedLines && this.cachedRenderKey === key) {
       return this.cachedLines;
     }
 
-    const { wrapped, pad, contentWidth } = this.getWrapped(width);
     if (wrapped.length === 0) {
       this.cachedRenderKey = key;
       this.cachedLines = [];
       return this.cachedLines;
     }
 
-    const cap = computeQuestionViewportCap(termRows);
     const total = wrapped.length;
     const overflowed = total > cap;
     let visible: string[];
@@ -221,7 +231,7 @@ export class QuestionViewport implements Component {
 
     lines.push("");
 
-    this.cachedRenderKey = `${width}:${termRows}:${this.scrollOffset}:${selectMode ? 1 : 0}`;
+    this.cachedRenderKey = `${width}:${termRows}:${cap}:${this.scrollOffset}:${selectMode ? 1 : 0}`;
     this.cachedLines = lines;
     return lines;
   }
@@ -578,7 +588,6 @@ export function createBridgedUi(pi: ExtensionAPI): BridgedUi {
           scrollInfo: (t: string) => theme.fg("dim", t),
           noMatch: (t: string) => theme.fg("warning", t),
         };
-        const questionViewport = new QuestionViewport(fullTitle, getTermRows, theme, () => true, "accent");
         const searchInput = new Input();
         const help = new Text("", 1, 0);
         const updateHelp = () => {
@@ -593,6 +602,32 @@ export function createBridgedUi(pi: ExtensionAPI): BridgedUi {
           );
         };
         updateHelp();
+        const getQuestionCap = (width: number, totalWrappedLines: number): number => {
+          const termRows = getTermRows();
+          const baseCap = computeQuestionViewportCap(termRows);
+          const budget = computeBoxHeightBudget(termRows);
+          const helpLines = width > 0 ? help.render(width).length : 1;
+          const optionRows = Math.min(
+            currentItems.length,
+            Math.min(6, Math.max(3, Math.floor(termRows * 0.25))),
+          );
+          const scrollInfoRows = currentItems.length > optionRows ? 1 : 0;
+          const nonQuestionRows = 2 + (filterVisible ? 1 : 0) + optionRows + scrollInfoRows + helpLines + 1;
+          const available = budget - nonQuestionRows;
+          const minCap = termRows >= 16 ? 3 : 2;
+          if (totalWrappedLines <= Math.min(baseCap, available)) {
+            return Math.min(baseCap, Math.max(minCap, available));
+          }
+          return Math.max(minCap, Math.min(baseCap, available - 1));
+        };
+        const questionViewport = new QuestionViewport(
+          fullTitle,
+          getTermRows,
+          theme,
+          () => true,
+          "accent",
+          getQuestionCap,
+        );
 
         const getSelectMaxVisible = (itemCount: number, width = lastRenderWidth): number => {
           const termRows = getTermRows();
