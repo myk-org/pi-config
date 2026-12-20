@@ -18,6 +18,8 @@ import {
   type StartPiWsServerOptions,
 } from "../../../scripts/pi-ws-server.ts";
 import { buildPodmanRunArgs } from "../../../scripts/podman-peer-image.mjs";
+import { runPodmanReloadCycle } from "../../../scripts/coms-peer-supervisor.mjs";
+import { handlePidashBrowserSessionReload } from "../../../scripts/pidash-session-state.ts";
 import { createWsHubClient, type WsHubClient } from "../../../extensions/shared/ws-hub-client.ts";
 import { WS_HUB_PEER_RELOAD_EXIT_CODE } from "../../../extensions/shared/ws-hub-protocol.ts";
 import { publishWsHubClient, resetSessionBridge } from "../../../extensions/shared/session-bridge.ts";
@@ -92,11 +94,13 @@ async function startHub(opts: StartPiWsServerOptions = {}): Promise<PiWsServerHa
 
 async function connectPeerClient(
   port: number,
-  hello: { sessionId: string; project: string; cwd: string; cname?: string; supervised?: boolean },
+  hello: { sessionId: string; project: string; cwd: string; cname?: string; supervised?: boolean; machine?: string },
+  opts: { token?: string } = {},
 ): Promise<WsHubClient> {
   const client = createWsHubClient({
     url: `ws://127.0.0.1:${port}/ws/peer`,
     hello,
+    token: opts.token,
     reconnect: false,
   });
   clients.push(client);
@@ -135,9 +139,10 @@ function httpJson(
   opts: { headers?: Record<string, string>; body?: unknown } = {},
 ): Promise<{ status: number; body: any }> {
   return new Promise((resolve, reject) => {
-    const payload = opts.body === undefined ? null : JSON.stringify(opts.body);
+    const payload = opts.body === undefined ? null : typeof opts.body === "string" ? opts.body : JSON.stringify(opts.body);
     const headers: Record<string, string> = { ...(opts.headers ?? {}) };
-    if (payload !== null) headers["Content-Type"] = "application/json";
+    const hasContentType = Object.keys(headers).some((k) => k.toLowerCase() === "content-type");
+    if (payload !== null && !hasContentType) headers["Content-Type"] = "application/json";
     const req = http.request(
       { hostname: "127.0.0.1", port, path: pathname, method, headers, agent: false },
       (res) => {
@@ -254,6 +259,186 @@ describe("pi-ws-server session.reload (#1897)", () => {
       body: { name: "alpha" },
     });
     assert.equal(res.status, 401);
+  });
+
+  it("POST /api/reload rejects disallowed Origin header with 403", async () => {
+    const hub = await startHub();
+    const res = await httpJson(hub.port, "POST", "/api/reload", {
+      headers: { Origin: "https://evil.example.com" },
+      body: { name: "alpha" },
+    });
+    assert.equal(res.status, 403);
+  });
+
+  it("POST /api/reload rejects text/plain CSRF POST with 415", async () => {
+    const hub = await startHub();
+    const res = await httpJson(hub.port, "POST", "/api/reload", {
+      headers: { "Content-Type": "text/plain" },
+      body: JSON.stringify({ name: "alpha" }),
+    });
+    assert.equal(res.status, 415);
+  });
+
+  it("POST /api/reload rejects peer-role bearer token with 403", async () => {
+    const hub = await startHub();
+    const peerToken = hub.tokenStore.mint({ role: "peer", label: "podman:alpha@proj-a" });
+    const res = await httpJson(hub.port, "POST", "/api/reload", {
+      headers: { Authorization: `Bearer ${peerToken.token}` },
+      body: { name: "alpha" },
+    });
+    assert.equal(res.status, 403);
+  });
+
+  it("POST /api/reload allows client-role bearer token from non-loopback caller", async () => {
+    const hub = await startHub({ isLocalClient: () => false });
+    const peerToken = hub.tokenStore.mint({ role: "peer", label: "alpha-peer" });
+    const peer = await connectPeerClient(
+      hub.port,
+      {
+        sessionId: "sess-client-tok-1",
+        project: "proj-a",
+        cwd: "/tmp/proj-a",
+        cname: "alpha",
+        supervised: true,
+      },
+      { token: peerToken.token },
+    );
+    peer.handleRpc("session", "reload", async () => ({
+      ok: true,
+      reloaded: true,
+      queued: false,
+      mode: "supervisor-restart",
+    }));
+    const clientToken = hub.tokenStore.mint({ role: "client", label: "remote-ui" });
+    const res = await httpJson(hub.port, "POST", "/api/reload", {
+      headers: { Authorization: `Bearer ${clientToken.token}` },
+      body: { name: "alpha" },
+    });
+    assert.equal(res.status, 200);
+    assert.equal(res.body.results.length, 1);
+    assert.equal(res.body.results[0].reloaded, true);
+  });
+
+  it("session.reload RPC rejects token-authenticated peer callers with forbidden", async () => {
+    const hub = await startHub();
+    const hostPeer = await connectPeerClient(hub.port, {
+      sessionId: "sess-host-1",
+      project: "proj-a",
+      cwd: "/tmp/proj-a",
+      cname: "host",
+    });
+    let hostReloaded = false;
+    hostPeer.handleRpc("session", "reload", async () => {
+      hostReloaded = true;
+      return { ok: true, reloaded: true, mode: "reload" };
+    });
+
+    const peerToken = hub.tokenStore.mint({ role: "peer", label: "sandbox", machine: "box-1" });
+    const sandboxPeer = await connectPeerClient(
+      hub.port,
+      {
+        sessionId: "sess-sandbox-1",
+        project: "proj-a",
+        cwd: "/workspace",
+        cname: "sandbox",
+        machine: "box-1",
+      },
+      { token: peerToken.token },
+    );
+
+    await assert.rejects(
+      () => sandboxPeer.rpc("session", "reload", { sessionId: "sess-host-1", force: true }),
+      (err: any) => err?.code === "forbidden",
+    );
+    await assert.rejects(
+      () => sandboxPeer.rpc("session", "reload", { force: true }, { targetSessionId: "sess-host-1" }),
+      (err: any) => err?.code === "forbidden",
+    );
+    assert.equal(hostReloaded, false);
+  });
+
+  it("session.reload RPC rejects supervised peer callers with forbidden", async () => {
+    const hub = await startHub();
+    const hostPeer = await connectPeerClient(hub.port, {
+      sessionId: "sess-host-2",
+      project: "proj-a",
+      cwd: "/tmp/proj-a",
+    });
+    let hostReloaded = false;
+    hostPeer.handleRpc("session", "reload", async () => {
+      hostReloaded = true;
+      return { ok: true, reloaded: true, mode: "reload" };
+    });
+
+    const supervisedPeer = await connectPeerClient(hub.port, {
+      sessionId: "sess-supervised-caller",
+      project: "proj-a",
+      cwd: "/tmp/proj-a",
+      cname: "worker",
+      supervised: true,
+    });
+
+    await assert.rejects(
+      () => supervisedPeer.rpc("session", "reload", { sessionId: "sess-host-2" }),
+      (err: any) => err?.code === "forbidden",
+    );
+    assert.equal(hostReloaded, false);
+  });
+
+  it("reloadSessions enforces project alongside sessionId", async () => {
+    const hub = await startHub();
+    const peer = await connectPeerClient(hub.port, {
+      sessionId: "sess-proj-check",
+      project: "proj-a",
+      cwd: "/tmp/proj-a",
+      cname: "alpha",
+      supervised: true,
+    });
+    let called = 0;
+    peer.handleRpc("session", "reload", async () => {
+      called += 1;
+      return { ok: true, reloaded: true, mode: "supervisor-restart" };
+    });
+
+    const wrongProj = await hub.sessionsHandler.reloadSessions({
+      sessionId: "sess-proj-check",
+      project: "proj-b",
+    });
+    assert.equal(wrongProj.results.length, 0);
+    assert.equal(called, 0);
+
+    const rightProj = await hub.sessionsHandler.reloadSessions({
+      sessionId: "sess-proj-check",
+      project: "proj-a",
+    });
+    assert.equal(rightProj.results.length, 1);
+    assert.equal(rightProj.results[0].reloaded, true);
+    assert.equal(called, 1);
+  });
+
+  it("reloadSessions maps rejected or timed-out peer RPC to { ok: false, reason }", async () => {
+    const hub = await startHub();
+    const peer = await connectPeerClient(hub.port, {
+      sessionId: "sess-timeout-1",
+      project: "proj-a",
+      cwd: "/tmp/proj-a",
+      cname: "slow-peer",
+      supervised: true,
+    });
+    peer.handleRpc("session", "reload", async () => {
+      await sleep(500);
+      return { ok: true, reloaded: true };
+    });
+
+    const res = await hub.sessionsHandler.reloadSessions({
+      sessionId: "sess-timeout-1",
+      timeoutMs: 200,
+    });
+    assert.equal(res.ok, true);
+    assert.equal(res.results.length, 1);
+    assert.equal(res.results[0].ok, false);
+    assert.equal(res.results[0].reloaded, false);
+    assert.equal(res.results[0].reason, "timeout");
   });
 
   it("POST /api/reload rejects missing target selector with 400", async () => {
@@ -503,6 +688,161 @@ describe("pi-ws-server session.reload (#1897)", () => {
     await emit("session_shutdown", {}, ctx);
   });
 
+  it("unsupervised RPC ws-hub session does NOT exit with code 75 on session.reload", async () => {
+    const hub = await startHub();
+    const cwd = makeTmpDir("pi-ws-reload-unsup-rpc-");
+    const { pi, sentUserMessages, emit } = createFakePi();
+
+    withSavedEnv({
+      PI_WS_URL: `ws://127.0.0.1:${hub.port}/ws/peer`,
+      PI_SUBAGENT_CHILD: undefined,
+      PI_ONESHOT: undefined,
+      PI_COMS_SUPERVISED_PEER: undefined,
+      PI_COMS_SUPERVISED: undefined,
+    });
+
+    const exitCodes: number[] = [];
+    registerWsHub(pi, {
+      reloadDispatchDelayMs: 5,
+      onSupervisedReloadExit: (code) => exitCodes.push(code),
+    });
+    const ctx = {
+      cwd,
+      hasUI: false,
+      mode: "rpc",
+      isIdle: () => true,
+      sessionManager: { getSessionId: () => "sess-unsup-rpc-1" },
+    };
+    await emit("session_start", { reason: "startup" }, ctx);
+    await sleep(100);
+
+    const res = await httpJson(hub.port, "POST", "/api/reload", {
+      body: { sessionId: "sess-unsup-rpc-1" },
+    });
+    assert.equal(res.status, 200);
+    assert.equal(res.body.results.length, 1);
+    assert.equal(res.body.results[0].mode, "reload");
+
+    await sleep(50);
+    assert.deepEqual(exitCodes, []);
+    assert.equal(sentUserMessages.length, 1);
+    assert.equal(sentUserMessages[0].content, "/ws-reload");
+    await emit("session_shutdown", {}, ctx);
+  });
+
+  it("runPodmanReloadCycle re-prepares agent dir, re-mints WS token, and launches replacement with PI_PEER_CONTINUE=1", async () => {
+    const cwd = makeTmpDir("pi-podman-cycle-");
+    const steps: string[] = [];
+    let launchedArgs: string[] = [];
+
+    const result = await runPodmanReloadCycle({
+      containerName: "pi-peer-proj-worker-1234",
+      cname: "worker",
+      project: "proj-r",
+      removeOwnContainer: () => {
+        steps.push("remove");
+        return true;
+      },
+      revokeWsToken: () => {
+        steps.push("revoke");
+      },
+      preserveSessionAndCheckOwner: () => {
+        steps.push("owner");
+        return { owned: true, preservedSessionId: {} };
+      },
+      prepareAgentDir: () => {
+        steps.push("prepareAgentDir");
+        return { agentDir: cwd };
+      },
+      mintWsToken: async () => {
+        steps.push("mintToken");
+        return { wsHubTarget: { port: 19192 }, mintedWsToken: { tokenId: "tok-2", token: "secret-2" } };
+      },
+      buildRunArgs: ({ isReload, resumeSession, continueSession, agentMounts, wsAuth }) => {
+        steps.push("buildArgs");
+        return buildPodmanRunArgs({
+          containerName: "pi-peer-proj-worker-1234",
+          imageTag: "localhost/pi-peer:latest",
+          uid: 1000,
+          gid: 1000,
+          selinuxEnforcing: false,
+          cpus: 2,
+          memory: "2g",
+          pidsLimit: 256,
+          piConfigDir: cwd,
+          agentDir: agentMounts.agentDir,
+          entrypointPath: path.join(cwd, "entrypoint.sh"),
+          gitconfigSeedPath: path.join(cwd, "gitconfig"),
+          workspacePath: cwd,
+          comsDir: cwd,
+          cname: "worker",
+          project: "proj-r",
+          ...(resumeSession ? { session: resumeSession } : {}),
+          ...(isReload && continueSession ? { continueSession: true } : {}),
+          wsHubPort: wsAuth.wsHubTarget.port,
+          wsHubTokenEnv: true,
+        });
+      },
+      launchContainer: async ({ runArgs }) => {
+        steps.push("launch");
+        launchedArgs = runArgs;
+        return "cid-new-123456";
+      },
+      retryDelayMs: 0,
+    });
+
+    assert.equal(result.ok, true);
+    assert.equal(result.continueSession, true);
+    assert.equal(result.cid, "cid-new-123456");
+    assert.deepEqual(steps, ["remove", "revoke", "owner", "prepareAgentDir", "mintToken", "buildArgs", "launch"]);
+    assert.ok(launchedArgs.includes("PI_PEER_CONTINUE=1"));
+  });
+
+  it("runPodmanReloadCycle retries container removal once and aborts cleanly if removal fails", async () => {
+    let removeCalls = 0;
+    let launchCalls = 0;
+    let revokeCalls = 0;
+    const logged: string[] = [];
+
+    const result = await runPodmanReloadCycle({
+      containerName: "pi-peer-stuck-1234",
+      cname: "stuck",
+      project: "proj-r",
+      removeOwnContainer: () => {
+        removeCalls += 1;
+        return false;
+      },
+      revokeWsToken: () => {
+        revokeCalls += 1;
+      },
+      preserveSessionAndCheckOwner: () => ({ owned: true, preservedSessionId: {} }),
+      prepareAgentDir: () => ({ agentDir: "/tmp" }),
+      mintWsToken: async () => ({ wsHubTarget: null, mintedWsToken: null }),
+      buildRunArgs: () => [],
+      launchContainer: async () => {
+        launchCalls += 1;
+        return "should-not-launch";
+      },
+      retryDelayMs: 1,
+      sleepFn: async () => {},
+      logger: {
+        warn: (ev: string) => logged.push(`warn:${ev}`),
+        error: (ev: string) => logged.push(`error:${ev}`),
+        info: (ev: string) => logged.push(`info:${ev}`),
+      },
+    });
+
+    assert.equal(result.ok, false);
+    assert.equal(result.reason, "container_remove_failed");
+    assert.equal(removeCalls, 2);
+    assert.equal(revokeCalls, 1);
+    assert.equal(launchCalls, 0);
+    assert.deepEqual(logged, [
+      "warn:podman_peer_reload_remove_retry",
+      "error:podman_peer_reload_remove_failed",
+    ]);
+  });
+
   it("buildPodmanRunArgs sets PI_PEER_CONTINUE=1 when continueSession is true", () => {
     const cwd = makeTmpDir("pi-podman-continue-");
     const podmanArgs = buildPodmanRunArgs({
@@ -584,19 +924,26 @@ if (count === 0) {
     sup.kill("SIGTERM");
   });
 
-  it("coms_peer_reload tool reloads connected peers excluding caller session", async () => {
+  it("coms_peer_reload tool scopes to ownProject by default and excludes caller session", async () => {
     const hub = await startHub();
     const selfPeer = await connectPeerClient(hub.port, {
       sessionId: "sess-caller",
-      project: "proj-c",
+      project: "tmp__proj-c",
       cwd: "/tmp/proj-c",
       cname: "lead",
     });
     const targetPeer = await connectPeerClient(hub.port, {
       sessionId: "sess-target",
-      project: "proj-c",
+      project: "tmp__proj-c",
       cwd: "/tmp/proj-c",
       cname: "helper",
+      supervised: true,
+    });
+    const otherProjectPeer = await connectPeerClient(hub.port, {
+      sessionId: "sess-other-proj",
+      project: "other-proj",
+      cwd: "/tmp/other-proj",
+      cname: "foreign-helper",
       supervised: true,
     });
 
@@ -607,6 +954,10 @@ if (count === 0) {
     });
     targetPeer.handleRpc("session", "reload", async () => {
       reloads.push("helper");
+      return { ok: true, reloaded: true, mode: "supervisor-restart" };
+    });
+    otherProjectPeer.handleRpc("session", "reload", async () => {
+      reloads.push("foreign-helper");
       return { ok: true, reloaded: true, mode: "supervisor-restart" };
     });
 
@@ -637,25 +988,36 @@ if (count === 0) {
     assert.deepEqual(reloads, ["helper"]);
   });
 
-  it("/reload-peers command dispatches session.reload for named peer", async () => {
+  it("/reload-peers command dispatches session.reload scoped to ownProject for named peer", async () => {
     const hub = await startHub();
     const selfPeer = await connectPeerClient(hub.port, {
       sessionId: "sess-cmd-caller",
-      project: "proj-c",
+      project: "tmp__proj-c",
       cwd: "/tmp/proj-c",
       cname: "lead",
     });
     const targetPeer = await connectPeerClient(hub.port, {
       sessionId: "sess-cmd-target",
-      project: "proj-c",
+      project: "tmp__proj-c",
       cwd: "/tmp/proj-c",
+      cname: "helper",
+      supervised: true,
+    });
+    const foreignPeer = await connectPeerClient(hub.port, {
+      sessionId: "sess-cmd-foreign",
+      project: "other-proj",
+      cwd: "/tmp/other-proj",
       cname: "helper",
       supervised: true,
     });
 
     const reloads: string[] = [];
     targetPeer.handleRpc("session", "reload", async () => {
-      reloads.push("helper");
+      reloads.push("tmp__proj-c:helper");
+      return { ok: true, reloaded: true, mode: "supervisor-restart" };
+    });
+    foreignPeer.handleRpc("session", "reload", async () => {
+      reloads.push("other-proj:helper");
       return { ok: true, reloaded: true, mode: "supervisor-restart" };
     });
 
@@ -682,7 +1044,58 @@ if (count === 0) {
     const cmd = commands.get("reload-peers");
     assert.ok(cmd, "/reload-peers command should be registered");
     await cmd!("helper", ctx);
-    assert.deepEqual(reloads, ["helper"]);
+    assert.deepEqual(reloads, ["tmp__proj-c:helper"]);
+  });
+
+  it("/reload-peers command refuses execution inside supervised COMS peer sessions", async () => {
+    withSavedEnv({
+      PI_COMS_SUPERVISED_PEER: "1",
+    });
+
+    const { pi, commands } = createFakePi();
+    registerComs(pi, {
+      allowSubagentChild: true,
+      registerSignalHandlers: false,
+    });
+
+    const notices: Array<{ msg: string; level: string }> = [];
+    const ctx = {
+      cwd: "/tmp/proj-c",
+      hasUI: true,
+      ui: { notify(msg: string, level: string) { notices.push({ msg, level }); } },
+      sessionManager: { getSessionId: () => "sess-sup-cmd" },
+    };
+
+    const cmd = commands.get("reload-peers");
+    assert.ok(cmd, "/reload-peers command should be registered");
+    await cmd!("all", ctx);
+    assert.equal(notices.length, 1);
+    assert.equal(notices[0].level, "warning");
+    assert.match(notices[0].msg, /Refused: \/reload-peers is blocked/);
+  });
+
+  it("PiDash browser session-reload rejects non-loopback client when bound to loopback", () => {
+    const sent: any[] = [];
+    let postCalled = false;
+
+    handlePidashBrowserSessionReload({
+      ws: { send: (raw) => sent.push(JSON.parse(raw)) },
+      parsed: { type: "session-reload", sessionId: "sess-1", requestId: "req-nonloop" },
+      listenAddress: "127.0.0.1",
+      remoteAddress: "192.168.1.50",
+      piClients: new Map(),
+      postReload: async () => {
+        postCalled = true;
+        return { ok: true, results: [] };
+      },
+    });
+
+    assert.equal(postCalled, false);
+    assert.equal(sent.length, 1);
+    assert.equal(sent[0].type, "session-reload-result");
+    assert.equal(sent[0].requestId, "req-nonloop");
+    assert.equal(sent[0].ok, false);
+    assert.match(sent[0].message, /restricted to localhost/);
   });
 
   it("PiDash browser session-reload routes through pi-ws-server POST /api/reload", async () => {

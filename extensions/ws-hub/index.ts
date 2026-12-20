@@ -371,11 +371,10 @@ export function registerWsHub(pi: ExtensionAPI, opts: WsHubExtensionOptions = {}
     }
   }
 
-  function isSupervisedPeerMode(ctx?: any): boolean {
+  function isSupervisedPeerMode(): boolean {
     return (
       process.env.PI_COMS_SUPERVISED_PEER === "1" ||
-      process.env.PI_COMS_SUPERVISED === "1" ||
-      ctx?.mode === "rpc"
+      process.env.PI_COMS_SUPERVISED === "1"
     );
   }
 
@@ -438,7 +437,7 @@ export function registerWsHub(pi: ExtensionAPI, opts: WsHubExtensionOptions = {}
     const force = params?.force === true;
     const busy = isSessionCurrentlyBusy(lastCtx);
 
-    if (isSupervisedPeerMode(lastCtx)) {
+    if (isSupervisedPeerMode()) {
       if (busy && !force) {
         pendingSupervisedReload = true;
         log.info("pi_ws_session_reload_queued", {

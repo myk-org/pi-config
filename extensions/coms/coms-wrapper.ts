@@ -1865,10 +1865,14 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
         },
         useCtx?: any,
     ): Promise<{ ok: boolean; results: SessionReloadResultItem[]; text: string }> => {
+        const ctxRef = useCtx ?? liveCtx;
         const name = typeof params.name === "string" && params.name.trim() ? params.name.trim() : undefined;
         const all = params.all === true;
         const rawProject = typeof params.project === "string" && params.project.trim() ? params.project.trim() : undefined;
-        const scopedProject = rawProject === "*" || rawProject?.toLowerCase() === "all" ? undefined : rawProject;
+        const scopedProject =
+            rawProject === "*" || rawProject?.toLowerCase() === "all"
+                ? undefined
+                : (rawProject ?? ownProject(ctxRef));
         if (!name && !all) {
             return {
                 ok: false,
@@ -1876,7 +1880,6 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
                 text: "Specify peer `name` or `all: true` to reload peers.",
             };
         }
-        const ctxRef = useCtx ?? liveCtx;
         const selfSessionId =
             (typeof ctxRef?.sessionManager?.getSessionId === "function" ? ctxRef.sessionManager.getSessionId() : null) ||
             process.env.PI_SESSION_ID ||
@@ -1947,8 +1950,18 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
     };
 
     pi.registerCommand("reload-peers", {
-        description: "Reload connected COMS peers via pi-ws-server (/reload-peers [name|all] [--sessions] [--force])",
+        description: "Reload connected COMS peers via pi-ws-server (/reload-peers [name|all] [--project <p|*>] [--sessions] [--force])",
         handler: async (args: string, ctx: any) => {
+            if (isHeadlessChildSession()) {
+                log.warn("coms_reload_peers_supervised_peer_blocked", { args: (args || "").trim() || null });
+                if (ctx?.hasUI && typeof ctx?.ui?.notify === "function") {
+                    ctx.ui.notify(
+                        "Refused: /reload-peers is blocked inside supervised COMS peers and subagent children. Ask the host orchestrator to reload peers.",
+                        "warning",
+                    );
+                }
+                return;
+            }
             const tokens = (args || "").trim().split(/\s+/).filter(Boolean);
             let targetName: string | undefined;
             let all = false;
@@ -1973,13 +1986,13 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
             }
             if (!targetName && !all) {
                 all = true;
-                if (!project) project = ownProject();
             }
+            if (!project) project = ownProject(ctx);
             const res = await reloadPeersViaWsHub(
                 { name: targetName, all, project, includeSessions, force },
                 ctx,
             );
-            if (ctx?.hasUI) {
+            if (ctx?.hasUI && typeof ctx?.ui?.notify === "function") {
                 ctx.ui.notify(res.text, res.ok ? "info" : "warning");
             }
         },
@@ -2048,7 +2061,7 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
     const attachCreatedBy = (rows: RegistryRow[], records = readSupervisionRecords()): RegistryRow[] =>
         attachSupervisionMeta(rows, records);
 
-    const ownProject = (): string => {
+    const ownProject = (ctxOverride?: any): string => {
         const selfProj = runtime.getSelf()?.project;
         if (selfProj) {
             log.debug("coms_own_project", { project: selfProj, source: "runtime-self" });
@@ -2059,7 +2072,7 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
             log.debug("coms_own_project", { project: activeProj, source: "active-flag" });
             return activeProj;
         }
-        const cwd = liveCtx?.cwd || process.cwd();
+        const cwd = ctxOverride?.cwd || liveCtx?.cwd || process.cwd();
         const derived = cwd.replace(/^[\\/]+/, "").replace(/[\\/]+/g, "__");
         log.debug("coms_own_project", { project: derived, source: "cwd" });
         return derived;
@@ -2667,11 +2680,11 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
                 exposure: "codemode",
                 namespace: TOOL_NAMESPACES.coms,
                 annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
-                description: "Reload one or all connected COMS peers (and optionally interactive Pi sessions via include_sessions:true) over pi-ws-server. Excludes the caller session by default. Busy peers queue the reload until idle unless force:true.",
+                description: "Reload one or all connected COMS peers (and optionally interactive Pi sessions via include_sessions:true) over pi-ws-server. Defaults to this project; pass project:\"*\" for all projects. Excludes the caller session by default. Busy peers queue the reload until idle unless force:true.",
                 parameters: Type.Object({
                     name: Type.Optional(Type.String({ description: "Peer name (cname) to reload" })),
                     all: Type.Optional(Type.Boolean({ description: "Reload all connected peers in scope" })),
-                    project: Type.Optional(Type.String({ description: "Project namespace filter (or \"*\" for all projects)" })),
+                    project: Type.Optional(Type.String({ description: "Project namespace filter, or \"*\" for all projects (default: this project)" })),
                     include_sessions: Type.Optional(Type.Boolean({ description: "When all:true, also reload interactive non-peer Pi sessions (default false)" })),
                     force: Type.Optional(Type.Boolean({ description: "Force immediate reload even if target is mid-turn (default false)" })),
                 }),

@@ -21,6 +21,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { createLoggerCore } from "../extensions/shared/logger-core.mjs";
 import { extractAgentDirFromArgv, normalizeAgentDir } from "../extensions/shared/pi-agent-dir-parser.mjs";
 import {
@@ -54,6 +55,133 @@ import {
   writeGitconfigSeed,
 } from "./podman-peer-image.mjs";
 
+/** Exit code emitted by supervised COMS peers requesting a clean `--continue` reload restart (matches WS_HUB_PEER_RELOAD_EXIT_CODE). */
+export const PEER_RELOAD_EXIT_CODE = 75;
+
+/**
+ * Execute one Podman peer exit-75 reload cycle:
+ * 1. Remove the exited container (retrying once after a short delay if initial removal fails).
+ *    Abort cleanly on failure instead of hitting a Podman container-name conflict.
+ * 2. Revoke the previous WS hub token.
+ * 3. Verify supervisor ownership and resolve resumed session (or `--continue` / `PI_PEER_CONTINUE=1`).
+ * 4. Re-run `prepareSandboxAgentDir`, re-mint the WS token, build Podman run args, and launch replacement.
+ *
+ * @param {object} opts
+ * @param {string} opts.containerName
+ * @param {string} opts.cname
+ * @param {string} opts.project
+ * @param {string | null} [opts.fallbackSession]
+ * @param {() => boolean | Promise<boolean>} opts.removeOwnContainer
+ * @param {() => void | Promise<void>} [opts.revokeWsToken]
+ * @param {() => { owned: boolean; preservedSessionId?: { piSessionId?: string } }} opts.preserveSessionAndCheckOwner
+ * @param {() => any | Promise<any>} opts.prepareAgentDir
+ * @param {() => any | Promise<any>} opts.mintWsToken
+ * @param {(input: { isReload: boolean; resumeSession: string | null; continueSession: boolean; agentMounts: any; wsAuth: any }) => string[]} opts.buildRunArgs
+ * @param {(input: { isReload: boolean; resumeSession: string | null; continueSession: boolean; agentMounts: any; wsAuth: any; runArgs: string[] }) => string | Promise<string>} opts.launchContainer
+ * @param {() => void} [opts.onNotOwned]
+ * @param {() => boolean} [opts.isStopping]
+ * @param {number} [opts.retryDelayMs]
+ * @param {(ms: number) => Promise<void>} [opts.sleepFn]
+ * @param {{ info?: (ev: string, meta?: any) => void; warn?: (ev: string, meta?: any) => void; error?: (ev: string, meta?: any) => void } | null} [opts.logger]
+ * @returns {Promise<{ ok: true; cid: string; resumeSession: string | null; continueSession: boolean; runArgs: string[] } | { ok: false; reason: string }>}
+ */
+export async function runPodmanReloadCycle({
+  containerName,
+  cname,
+  project,
+  fallbackSession = null,
+  removeOwnContainer,
+  revokeWsToken = undefined,
+  preserveSessionAndCheckOwner,
+  prepareAgentDir,
+  mintWsToken,
+  buildRunArgs,
+  launchContainer,
+  onNotOwned = undefined,
+  isStopping = () => false,
+  retryDelayMs = 250,
+  sleepFn = (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
+  logger = null,
+}) {
+  let removed = Boolean(await removeOwnContainer());
+  if (!removed) {
+    logger?.warn?.("podman_peer_reload_remove_retry", { containerName, retryDelayMs });
+    if (retryDelayMs > 0) await sleepFn(retryDelayMs);
+    if (isStopping()) return { ok: false, reason: "stopping" };
+    removed = Boolean(await removeOwnContainer());
+  }
+  if (!removed) {
+    await revokeWsToken?.();
+    logger?.error?.("podman_peer_reload_remove_failed", { containerName });
+    return { ok: false, reason: "container_remove_failed" };
+  }
+
+  await revokeWsToken?.();
+  if (isStopping()) return { ok: false, reason: "stopping" };
+
+  const { owned, preservedSessionId } = preserveSessionAndCheckOwner();
+  if (!owned) {
+    onNotOwned?.();
+    return { ok: false, reason: "not_owner" };
+  }
+
+  const nextSession = preservedSessionId?.piSessionId || fallbackSession || null;
+  const continueSession = !nextSession;
+
+  const agentMounts = await prepareAgentDir();
+  if (isStopping()) return { ok: false, reason: "stopping" };
+
+  const wsAuth = await mintWsToken();
+  if (isStopping()) {
+    await revokeWsToken?.();
+    return { ok: false, reason: "stopping" };
+  }
+
+  const runArgs = buildRunArgs({
+    isReload: true,
+    resumeSession: nextSession,
+    continueSession,
+    agentMounts,
+    wsAuth,
+  });
+
+  logger?.info?.("podman_peer_reloading", {
+    cname,
+    project,
+    containerName,
+    resumeSession: nextSession,
+    continueSession,
+  });
+
+  const cid = await launchContainer({
+    isReload: true,
+    resumeSession: nextSession,
+    continueSession,
+    agentMounts,
+    wsAuth,
+    runArgs,
+  });
+
+  return {
+    ok: true,
+    cid,
+    resumeSession: nextSession,
+    continueSession,
+    runArgs,
+  };
+}
+
+function isDirectExecution() {
+  if (!process.argv[1]) return false;
+  const selfPath = fileURLToPath(import.meta.url);
+  try {
+    return fs.realpathSync(process.argv[1]) === fs.realpathSync(selfPath);
+  } catch {
+    return path.resolve(process.argv[1]) === selfPath;
+  }
+}
+
+function runSupervisorCli() {
 // Provenance, read before the env is scrubbed below: a supervisor started from an agent's bash
 // tool inherits the parent session id, a human's own shell does not.
 const spawnerSessionId = (process.env.__PI_CONFIG_SESSION_ID || process.env.__PI_PARENT_SESSION_ID || "").trim() || null;
@@ -157,8 +285,6 @@ const STOP_TIMEOUT_MS = (() => {
   const raw = Number(process.env.PI_COMS_STOP_TIMEOUT_MS ?? STOP_TIMEOUT_DEFAULT_MS);
   return Number.isFinite(raw) && raw > 0 ? raw : STOP_TIMEOUT_DEFAULT_MS;
 })();
-/** Exit code emitted by supervised COMS peers requesting a clean `--continue` reload restart (matches WS_HUB_PEER_RELOAD_EXIT_CODE). */
-const PEER_RELOAD_EXIT_CODE = 75;
 
 /** Per-launch instance identity sent to `pi-ws-server` (`instance_id`) so an old supervisor never stops or erases a replacement peer.
  *  Honors `PI_COMS_SPAWN_INSTANCE_ID` when provided by `coms_peer_spawn` so the spawning session can match its exact child on join (#1680). */
@@ -738,10 +864,7 @@ async function startPodmanPeer() {
     }
   });
 
-  const launchPodmanContainer = async ({ isReload, resumeSession }) => {
-    if (stopping || exited) return;
-    // Re-run `prepareSandboxAgentDir` on every start AND reload so Podman peers pick up
-    // freshly deployed host extensions, skills, prompts, and settings without re-cloning workspace.
+  const buildContainerRunArgs = ({ isReload, resumeSession, agentMounts, wsAuth }) => {
     const {
       agentDir,
       hostAuthJsonPath,
@@ -752,21 +875,10 @@ async function startPodmanPeer() {
       hostPromptsDir,
       hostPackageMounts,
       hostGlobalPiMounts,
-    } = prepareSandboxAgentDir({
-      sandboxDir,
-      hostAgentDir,
-      workspacePath,
-      piConfigDir: pkgRoot,
-      logger: log,
-    });
-
-    await ensureWsHubToken();
-    if (stopping || exited) {
-      revokeWsTokenIfNeeded();
-      return;
-    }
-
-    const runArgs = buildPodmanRunArgs({
+    } = agentMounts;
+    const activeTarget = wsAuth?.wsHubTarget ?? wsHubTarget;
+    const activeToken = wsAuth?.mintedWsToken ?? mintedWsToken;
+    return buildPodmanRunArgs({
       containerName,
       imageTag,
       uid: typeof process.getuid === "function" ? process.getuid() : 1000,
@@ -805,11 +917,47 @@ async function startPodmanPeer() {
       ...(peerModel ? { model: peerModel } : {}),
       parentSessionId: parentSessionId || undefined,
       pidashPort,
-      ...(wsHubTarget && mintedWsToken
-        ? { wsHubPort: wsHubTarget.port, wsHubHost: DEFAULT_PI_WS_HOST, wsHubTokenEnv: true }
+      ...(activeTarget && activeToken
+        ? { wsHubPort: activeTarget.port, wsHubHost: DEFAULT_PI_WS_HOST, wsHubTokenEnv: true }
         : {}),
       env: containerEnv,
     });
+  };
+
+  const launchPodmanContainer = async ({ isReload, resumeSession, prebuilt = null }) => {
+    if (stopping || exited) return;
+    let runArgs;
+    if (prebuilt?.runArgs) {
+      runArgs = prebuilt.runArgs;
+    } else {
+      // Re-run `prepareSandboxAgentDir` on every start AND reload so Podman peers pick up
+      // freshly deployed host extensions, skills, prompts, and settings without re-cloning workspace.
+      const agentMounts = prepareSandboxAgentDir({
+        sandboxDir,
+        hostAgentDir,
+        workspacePath,
+        piConfigDir: pkgRoot,
+        logger: log,
+      });
+
+      await ensureWsHubToken();
+      if (stopping || exited) {
+        revokeWsTokenIfNeeded();
+        return;
+      }
+
+      runArgs = buildContainerRunArgs({
+        isReload,
+        resumeSession,
+        agentMounts,
+        wsAuth: { wsHubTarget, mintedWsToken },
+      });
+    }
+
+    if (stopping || exited) {
+      revokeWsTokenIfNeeded();
+      return;
+    }
 
     let cid = "";
     try {
@@ -845,21 +993,46 @@ async function startPodmanPeer() {
           clearInterval(pollTimer);
           pollTimer = null;
         }
-        removeOwnContainer();
-        revokeWsTokenIfNeeded();
-        const { owned, preservedSessionId } = preserveSessionAndCheckOwner();
-        if (!owned) process.exit(0);
-        reloadCount += 1;
-        lastReloadedAt = new Date().toISOString();
-        const nextSession = preservedSessionId.piSessionId || session || null;
-        log.info("podman_peer_reloading", {
+        void runPodmanReloadCycle({
+          containerName,
           cname,
           project,
-          containerName,
-          reloadCount,
-          resumeSession: nextSession,
-        });
-        void launchPodmanContainer({ isReload: true, resumeSession: nextSession }).catch((err) => {
+          fallbackSession: session || null,
+          removeOwnContainer,
+          revokeWsToken: revokeWsTokenIfNeeded,
+          preserveSessionAndCheckOwner,
+          prepareAgentDir: () => prepareSandboxAgentDir({
+            sandboxDir,
+            hostAgentDir,
+            workspacePath,
+            piConfigDir: pkgRoot,
+            logger: log,
+          }),
+          mintWsToken: async () => {
+            await ensureWsHubToken();
+            return { wsHubTarget, mintedWsToken };
+          },
+          buildRunArgs: ({ isReload: nextIsReload, resumeSession: nextResume, agentMounts, wsAuth }) =>
+            buildContainerRunArgs({ isReload: nextIsReload, resumeSession: nextResume, agentMounts, wsAuth }),
+          launchContainer: async ({ isReload: nextIsReload, resumeSession: nextResume, agentMounts, wsAuth, runArgs: nextRunArgs }) => {
+            reloadCount += 1;
+            lastReloadedAt = new Date().toISOString();
+            await launchPodmanContainer({
+              isReload: nextIsReload,
+              resumeSession: nextResume,
+              prebuilt: { agentMounts, wsAuth, runArgs: nextRunArgs },
+            });
+            return containerId;
+          },
+          onNotOwned: () => process.exit(0),
+          isStopping: () => stopping || exited,
+          logger: log,
+        }).then((cycleRes) => {
+          if (!cycleRes.ok && cycleRes.reason !== "not_owner" && cycleRes.reason !== "stopping") {
+            log.error("podman_peer_reload_aborted", { containerName, reason: cycleRes.reason });
+            finalize(1, null);
+          }
+        }).catch((err) => {
           log.error("podman_peer_reload_failed", { containerName, error: err?.message ?? String(err) });
           finalize(1, null);
         });
@@ -1126,4 +1299,9 @@ if (sandbox === "podman") {
   });
 } else {
   startNativePeer();
+}
+}
+
+if (isDirectExecution()) {
+  runSupervisorCli();
 }

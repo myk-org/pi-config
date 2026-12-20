@@ -10,7 +10,8 @@ import type {
   SessionSnapshotPayload,
   TokenUsage,
 } from "../extensions/shared/types.ts";
-import { isLocalHostClient, normalizeIpAddress } from "../extensions/shared/lan-host.ts";
+import { isLocalHostClient, isLoopbackBindAddress, normalizeIpAddress } from "../extensions/shared/lan-host.ts";
+import type { SessionReloadResponse } from "./ws-hub/sessions-handler.ts";
 import {
   appendAsyncAgentEventText,
   applyTranscriptEvent,
@@ -470,6 +471,113 @@ export function handlePidashBrowserMessage(opts: {
   }
 
   return false;
+}
+
+export function handlePidashBrowserSessionReload(opts: {
+  ws: { send: (data: string) => void };
+  parsed: any;
+  listenAddress: string;
+  remoteAddress: string | undefined | null;
+  piClients: Map<string, PiClient>;
+  postReload: (
+    payload: Record<string, unknown>,
+  ) => Promise<SessionReloadResponse | { ok: false; error: string } | null>;
+}): void {
+  const { ws, parsed, listenAddress, remoteAddress, piClients, postReload } = opts;
+  const requestId = typeof parsed?.requestId === "string" ? parsed.requestId : undefined;
+  const sessionId = typeof parsed?.sessionId === "string" && parsed.sessionId.trim() ? parsed.sessionId.trim() : undefined;
+  const name = typeof parsed?.name === "string" && parsed.name.trim() ? parsed.name.trim() : undefined;
+  const project = typeof parsed?.project === "string" && parsed.project.trim() ? parsed.project.trim() : undefined;
+  const all = parsed?.all === true;
+  const force = parsed?.force === true;
+  const includeSessions = typeof parsed?.includeSessions === "boolean" ? parsed.includeSessions : undefined;
+  const excludeSessionId =
+    typeof parsed?.excludeSessionId === "string" && parsed.excludeSessionId.trim()
+      ? parsed.excludeSessionId.trim()
+      : undefined;
+
+  const reply = (payload: Record<string, unknown>) => {
+    try {
+      ws.send(JSON.stringify({ type: "session-reload-result", ...(requestId ? { requestId } : {}), ...payload }));
+    } catch {
+      // ignore send failures on closing sockets
+    }
+  };
+
+  if (isLoopbackBindAddress(listenAddress) && !isLocalHostClient(remoteAddress, listenAddress)) {
+    log.warn("session_reload_rejected_non_loopback", {
+      sessionId: sessionId ?? null,
+      name: name ?? null,
+      remoteAddress: remoteAddress ?? "unknown",
+    });
+    reply({
+      ok: false,
+      sessionId,
+      name,
+      message: "Reload is restricted to localhost clients when PiDash is bound to localhost.",
+    });
+    return;
+  }
+
+  if (sessionId && piClients.get(sessionId)?.session?.subagentChild === true) {
+    reply({ ok: false, sessionId, name, message: SUBAGENT_READ_ONLY_REASON });
+    return;
+  }
+
+  if (!sessionId && !name && !all && !project) {
+    reply({ ok: false, sessionId, name, message: "Specify sessionId, name, project, or all: true." });
+    return;
+  }
+
+  const rpcParams: Record<string, unknown> = {
+    ...(sessionId ? { sessionId } : {}),
+    ...(name ? { name } : {}),
+    ...(project ? { project } : {}),
+    ...(all ? { all: true } : {}),
+    ...(force ? { force: true } : {}),
+    ...(includeSessions !== undefined ? { includeSessions } : {}),
+    ...(excludeSessionId ? { excludeSessionId } : {}),
+  };
+
+  void postReload(rpcParams).then((res) => {
+    if (!res) {
+      reply({ ok: false, sessionId, name, message: "pi-ws-server is disconnected." });
+      return;
+    }
+    if (!res.ok) {
+      log.warn("browser_session_reload_failed", {
+        sessionId: sessionId ?? null,
+        name: name ?? null,
+        error: res.error,
+      });
+      reply({ ok: false, sessionId, name, message: `Reload failed: ${res.error}` });
+      return;
+    }
+    const results = Array.isArray(res.results) ? res.results : [];
+    const okCount = results.filter((r) => r.ok && r.reloaded).length;
+    const queuedCount = results.filter((r) => r.ok && r.queued).length;
+    const ok = results.length > 0 && okCount > 0;
+    let message: string;
+    if (results.length === 0) {
+      message = name ? `Peer "${name}" is not connected to pi-ws-server.` : "No matching connected session to reload.";
+    } else if (results.length === 1) {
+      const item = results[0];
+      const label = item.cname || name || item.sessionId;
+      if (!item.ok) message = `Reload failed for ${label}: ${item.reason ?? "unknown error"}`;
+      else if (item.queued) message = `Queued reload for ${label} (will reload when idle)`;
+      else message = `Reloading ${label}${item.mode ? ` (${item.mode})` : ""}…`;
+    } else {
+      message = `Reloading ${okCount}/${results.length} target(s)${queuedCount > 0 ? ` (${queuedCount} queued until idle)` : ""}`;
+    }
+    log.info("browser_session_reload", {
+      sessionId: sessionId ?? null,
+      name: name ?? null,
+      all,
+      matched: results.length,
+      okCount,
+    });
+    reply({ ok, sessionId, name, results, message });
+  });
 }
 
 export function isQaCommand(command: unknown): boolean {

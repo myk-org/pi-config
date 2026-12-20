@@ -163,7 +163,7 @@ export function createSessionsHandler(opts: SessionsHandlerOptions = {}): Sessio
     for (const record of sessions.values()) {
       if (excludeSessionId && record.sessionId === excludeSessionId) continue;
       if (sessionId) {
-        if (record.sessionId === sessionId) matched.push(record);
+        if (record.sessionId === sessionId && matchesProject(record)) matched.push(record);
         continue;
       }
       if (name) {
@@ -251,6 +251,7 @@ export function createSessionsHandler(opts: SessionsHandlerOptions = {}): Sessio
 
   return {
     domain: "session",
+    handlesTargetedRpc: true,
 
     count(): number {
       return sessions.size;
@@ -344,11 +345,41 @@ export function createSessionsHandler(opts: SessionsHandlerOptions = {}): Sessio
 
         case "reload":
         case "session.reload": {
+          if (ctx.callerRole === "peer") {
+            const callerSession = ctx.callerSessionId ? sessions.get(ctx.callerSessionId) : undefined;
+            if (ctx.token || callerSession?.supervised === true) {
+              log.warn("session_reload_rpc_forbidden", {
+                callerSessionId: ctx.callerSessionId ?? null,
+                hasToken: Boolean(ctx.token),
+                supervised: callerSession?.supervised === true,
+              });
+              throw makeRpcError(
+                "forbidden",
+                "Supervised or token-authenticated peers are not authorized to reload sessions",
+              );
+            }
+          }
+          if (typeof req.targetSessionId === "string" && req.targetSessionId.length > 0) {
+            return await ctx.forwardToPeer(req.targetSessionId, {
+              domain: req.domain,
+              method: req.method,
+              params: req.params,
+              timeoutMs: req.timeoutMs,
+            });
+          }
           const reloadParams = parseSessionReloadParams(req.params);
           return await reloadSessions(reloadParams, ctx.callPeerRpc);
         }
 
         default: {
+          if (typeof req.targetSessionId === "string" && req.targetSessionId.length > 0) {
+            return await ctx.forwardToPeer(req.targetSessionId, {
+              domain: req.domain,
+              method: req.method,
+              params: req.params,
+              timeoutMs: req.timeoutMs,
+            });
+          }
           throw makeRpcError("method_not_found", `Unknown session RPC method: ${req.method}`);
         }
       }
