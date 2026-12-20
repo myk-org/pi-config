@@ -179,7 +179,7 @@ describe("Pi 1.6 tool exposure, namespaces, and annotations (#1451)", () => {
     }
   });
 
-  it("registers all 20 coms tools under coms namespace with codemode exposure and annotations", async () => {
+  it("registers all 21 coms tools under coms namespace with codemode exposure and annotations", async () => {
     const { pi, registered, emit } = createMockPi();
     try {
       withSubagentChildEnv(undefined, () => {
@@ -193,6 +193,7 @@ describe("Pi 1.6 tool exposure, namespaces, and annotations (#1451)", () => {
         coms_peers: ro,
         coms_peer_spawn: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
         coms_peer_kill: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: false },
+        coms_peer_reload: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
         coms_send: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
         coms_broadcast: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
         coms_history: ro,

@@ -70,6 +70,7 @@ export function App() {
   const [showNewSession, setShowNewSession] = useState(false);
   const [voiceInputEnabled, setVoiceInputEnabled] = useState(false);
   const [voiceAuthToken, setVoiceAuthToken] = useState<string | null>(null);
+  const [reloadingSessionIds, setReloadingSessionIds] = useState<Set<string>>(() => new Set());
   const saved = useRef(loadState());
   const pendingDeepLinkRef = useRef<PidashDeepLinkTarget | null | undefined>(undefined);
   if (pendingDeepLinkRef.current === undefined) {
@@ -199,6 +200,36 @@ export function App() {
   const renameSession = useCallback((sessionId: string, name: string) => {
     send({ type: "pidash-command", command: "rename-session", sessionId, name });
   }, [send]);
+
+  const reloadSession = useCallback((s: SessionInfo) => {
+    if (!s.active || s.subagentChild === true) return;
+    setReloadingSessionIds((prev) => {
+      const next = new Set(prev);
+      next.add(s.sessionId);
+      return next;
+    });
+    log.debug("session_reload_dispatched", { sessionId: s.sessionId });
+    send({ type: "session-reload", sessionId: s.sessionId, requestId: `sreload-${Date.now()}` });
+  }, [send]);
+
+  useEffect(() => {
+    return onMessage((msg) => {
+      if (msg?.type === "session-reload-result") {
+        const sid = typeof msg.sessionId === "string" ? msg.sessionId : null;
+        if (sid) {
+          setReloadingSessionIds((prev) => {
+            if (!prev.has(sid)) return prev;
+            const next = new Set(prev);
+            next.delete(sid);
+            return next;
+          });
+        }
+        if (typeof msg.message === "string" && msg.message && sid && sid === watchedSessionIdRef.current) {
+          addMsg("system", msg.message);
+        }
+      }
+    });
+  }, [onMessage, addMsg]);
 
   const hasPendingPrompt = useMemo(
     () => messages.some((m) => Boolean(m.className?.startsWith("ask|"))),
@@ -442,6 +473,8 @@ export function App() {
             connected={connected}
             onSelect={selectSession}
             onRename={renameSession}
+            onReload={reloadSession}
+            reloadingSessionIds={reloadingSessionIds}
             onNewSession={() => setShowNewSession(true)}
             collapsed={false}
             onToggle={() => setSidebarCollapsed(true)}

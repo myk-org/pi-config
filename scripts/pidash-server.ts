@@ -9,10 +9,13 @@
  * - HTTP requests (web UI at /, API at /api/*)
  */
 
+import * as http from "node:http";
+import * as https from "node:https";
 import * as path from "node:path";
 import { createRequire } from "node:module";
 import { createAsyncDebugLogWriter, createDaemonServer, parseBindArgFromArgv, resolveUiDir } from "./daemon-shared.ts";
 import { isLocalHostClient } from "../extensions/shared/lan-host.ts";
+import { resolveWsHubConnection } from "../extensions/shared/ws-hub-client.ts";
 import type { SessionInfo } from "../extensions/shared/types.ts";
 import {
   applyPiAsyncStatusFrame,
@@ -25,6 +28,7 @@ import {
   disconnectPidashSession,
   dismissAllViewAsks,
   handlePidashBrowserMessage,
+  handlePidashBrowserSessionReload,
   handlePidashBrowserWatch,
   isCwdWithinBridgeWorkspace,
   isInteractiveUiRequest,
@@ -47,6 +51,7 @@ import { resolveVoiceSttConfig } from "../extensions/pidash/discord-voice.ts";
 import { createVoiceSessionTokenStore, createVoiceTranscribeRouter } from "../extensions/pidash/voice-route.ts";
 import { applyActivityEvent, initialActivityState, shouldAcceptActivityEvent } from "../extensions/pidash/activity-state.ts";
 import { createLogger } from "../extensions/shared/logger.ts";
+import type { SessionReloadResponse } from "./ws-hub/sessions-handler.ts";
 
 const activityLog = createLogger("pidash");
 const serverLog = createLogger("pidash-server");
@@ -530,9 +535,77 @@ function sendVoiceCapabilities(ws: any, remoteAddress: string | undefined): void
   }
 }
 
+function postWsHubReload(
+  payload: Record<string, unknown>,
+): Promise<SessionReloadResponse | { ok: false; error: string } | null> {
+  const target = resolveWsHubConnection();
+  if (!target) return Promise.resolve(null);
+  return new Promise((resolve) => {
+    const body = JSON.stringify(payload);
+    const headers: Record<string, string | number> = {
+      "Content-Type": "application/json",
+      "Content-Length": Buffer.byteLength(body, "utf8"),
+      ...(target.token ? { Authorization: `Bearer ${target.token}` } : {}),
+    };
+    const reqFn = target.httpBaseUrl.startsWith("https:") ? https.request : http.request;
+    const req = reqFn(
+      {
+        hostname: target.host,
+        port: target.port,
+        path: "/api/reload",
+        method: "POST",
+        headers,
+        timeout: 12_000,
+        agent: false,
+      },
+      (res) => {
+        let raw = "";
+        res.setEncoding("utf8");
+        res.on("data", (chunk: string) => {
+          if (raw.length < 256_000) raw += chunk;
+        });
+        res.on("end", () => {
+          try {
+            const parsed = JSON.parse(raw);
+            if (res.statusCode && res.statusCode >= 200 && res.statusCode < 300) {
+              resolve(parsed as SessionReloadResponse);
+              return;
+            }
+            resolve({ ok: false, error: parsed?.error ?? `HTTP ${res.statusCode}` });
+          } catch {
+            resolve({ ok: false, error: `HTTP ${res.statusCode ?? 0}` });
+          }
+        });
+      },
+    );
+    req.on("error", (err) => resolve({ ok: false, error: err?.message ?? String(err) }));
+    req.on("timeout", () => {
+      req.destroy();
+      resolve({ ok: false, error: "timeout" });
+    });
+    req.write(body);
+    req.end();
+  });
+}
+
+function handleBrowserSessionReload(ws: any, parsed: any): void {
+  handlePidashBrowserSessionReload({
+    ws,
+    parsed,
+    listenAddress,
+    remoteAddress: browserRemoteAddrMap.get(ws),
+    piClients,
+    postReload: postWsHubReload,
+  });
+}
+
 function handleBrowserMessage(ws: any, parsed: any): void {
   if (parsed?.type === "voice-capabilities") {
     sendVoiceCapabilities(ws, browserRemoteAddrMap.get(ws));
+    return;
+  }
+  if (parsed?.type === "session-reload") {
+    handleBrowserSessionReload(ws, parsed);
     return;
   }
   handlePidashBrowserMessage({
