@@ -1,0 +1,994 @@
+/**
+ * Peer-side hardened git diff executor for `diff.*` RPC handlers (#1892).
+ *
+ * Runs strictly inside the Pi session's own workspace (native, linked worktree,
+ * Podman sandbox, or remote machine) so host `pidiff-server` never needs direct
+ * local disk access to peer workspaces.
+ */
+
+import { execFileSync } from "node:child_process";
+import * as fs from "node:fs";
+import * as path from "node:path";
+import { createLogger } from "../shared/logger.js";
+import type { WsHubRpcHandler } from "../shared/ws-hub-client.js";
+
+const log = createLogger("pidiff-ops");
+
+const GIT_TIMEOUT_MS = 5_000;
+const CAT_FILE_BATCH_TIMEOUT_MS = 15_000;
+const CAT_FILE_BATCH_MAX_BUFFER = 64 * 1024 * 1024;
+const MAX_WORKSPACE_READ_BYTES = 10 * 1024 * 1024;
+/** Stay comfortably beneath `MAX_WS_HUB_FRAME_BYTES` (16 MiB) after JSON escaping. */
+const MAX_INLINE_FILE_BYTES = 1024 * 1024;
+const MAX_TOTAL_INLINE_BYTES = 6 * 1024 * 1024;
+const MAX_SINGLE_RPC_FILE_BYTES = 6 * 1024 * 1024;
+
+const DEFAULT_BASE_BRANCH_NAMES = new Set(["main", "master", "develop"]);
+const GIT_LOG_FORMAT = "%H%x01%h%x01%s%x01%ai";
+
+const SAFE_GIT_FLAGS = [
+  "-c", "core.fsmonitor=false",
+  "-c", "core.hooksPath=/dev/null",
+  "-c", "core.sshCommand=false",
+  "-c", "core.pager=cat",
+  "-c", "core.editor=false",
+  "-c", "core.attributesFile=/dev/null",
+  "-c", "diff.external=",
+  "-c", "diff.textconv=",
+  "-c", "diff.ignoreSubmodules=all",
+  "-c", "status.submoduleSummary=false",
+  "-c", "submodule.recurse=false",
+  "-c", "gpg.program=false",
+  "-c", "log.showSignature=false",
+  "-c", "credential.helper=",
+] as const;
+
+const DRIVER_ENUM_ARGS = [
+  ...SAFE_GIT_FLAGS,
+  "config",
+  "--includes",
+  "--show-origin",
+  "--null",
+  "--name-only",
+  "--get-regexp",
+  "^(filter|diff|include|includeIf)\\.",
+] as const;
+
+export type WorkspaceFileUnavailableReason = "oversized" | "symlink" | "unavailable";
+
+export interface PeerFileContentsData {
+  name: string;
+  oldName?: string;
+  oldContents: string;
+  newContents: string;
+  status: "added" | "modified" | "deleted" | "renamed";
+  contentUnavailable?: boolean;
+  unavailableReason?: WorkspaceFileUnavailableReason;
+  deferred?: boolean;
+  baseRef?: string;
+  headRef?: string;
+}
+
+export interface PeerWorktreeInfo {
+  path: string;
+  canonicalPath?: string;
+  branch: string;
+  head: string;
+  isMain: boolean;
+  sandbox?: "podman";
+  containerName?: string;
+  peerName?: string;
+}
+
+export interface PeerGitLogEntry {
+  hash: string;
+  short: string;
+  subject: string;
+  date: string;
+}
+
+export interface PeerDiffStatusResult {
+  cwd: string;
+  branch: string;
+  head: string;
+  defaultBranch: string;
+  dirty: boolean;
+  changes: number;
+}
+
+export interface PeerDiffChangesResult {
+  mode: "branch" | "commits";
+  committed: PeerFileContentsData[];
+  staged: PeerFileContentsData[];
+  unstaged: PeerFileContentsData[];
+  branch: string;
+  cwd: string;
+  defaultBranch?: string;
+  fromRef?: string;
+  toRef?: string;
+  commits?: PeerGitLogEntry[];
+}
+
+export interface PeerDiffWorktreesResult {
+  cwd: string;
+  canonicalPath?: string;
+  branch: string;
+  repo: string;
+  worktrees: PeerWorktreeInfo[];
+  sandbox?: "podman";
+  containerName?: string;
+  peerName?: string;
+}
+
+export interface PeerDiffCommitsResult {
+  commits: PeerGitLogEntry[];
+  cwd: string;
+  branch: string;
+}
+
+export interface PeerDiffSessionContext {
+  cwd: string;
+  containerName?: string;
+  peerName?: string;
+  peerProject?: string;
+  onReview?: (payload: { comments: unknown[]; summary?: string }) => void | Promise<void>;
+}
+
+function rpcError(code: string, message: string): Error & { code: string } {
+  const err = new Error(message) as Error & { code: string };
+  err.code = code;
+  return err;
+}
+
+function normalizeFsPath(p: string): string {
+  const resolved = path.resolve(p);
+  try {
+    return fs.realpathSync(resolved);
+  } catch {
+    return resolved;
+  }
+}
+
+function buildSafeGitEnv(baseEnv: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = { ...baseEnv };
+  delete env.GIT_CONFIG_COUNT;
+  delete env.GIT_CONFIG_PARAMETERS;
+  for (const key of Object.keys(env)) {
+    if (key.startsWith("GIT_CONFIG_KEY_") || key.startsWith("GIT_CONFIG_VALUE_")) {
+      delete env[key];
+    }
+  }
+  env.GIT_CONFIG_NOSYSTEM = "1";
+  env.GIT_CONFIG_GLOBAL = "/dev/null";
+  env.GIT_CONFIG_SYSTEM = "/dev/null";
+  env.GIT_ATTR_NOSYSTEM = "1";
+  return env;
+}
+
+function collectRepoDriverDisableFlags(cwd: string): string[] {
+  let raw = "";
+  try {
+    raw = execFileSync("git", [...DRIVER_ENUM_ARGS], {
+      cwd,
+      encoding: "utf-8",
+      timeout: 2_000,
+      env: buildSafeGitEnv(),
+      stdio: ["ignore", "pipe", "ignore"],
+      maxBuffer: 1024 * 1024,
+    });
+  } catch (err: any) {
+    const code = typeof err?.status === "number" ? err.status : err?.code;
+    if (code === 1 && !err?.killed && !err?.signal) {
+      return [];
+    }
+    throw err;
+  }
+
+  const filterDrivers = new Set<string>();
+  const diffDrivers = new Set<string>();
+  const tokens = raw.split("\0");
+  for (let i = 1; i < tokens.length; i += 2) {
+    const key = tokens[i];
+    if (!key) continue;
+    if (key.startsWith("filter.")) {
+      const lastDot = key.lastIndexOf(".");
+      if (lastDot > 7) {
+        const attr = key.slice(lastDot + 1);
+        if (attr === "clean" || attr === "smudge" || attr === "process" || attr === "required") {
+          const driver = key.slice(7, lastDot);
+          if (driver) filterDrivers.add(driver);
+        }
+      }
+    } else if (key.startsWith("diff.")) {
+      const lastDot = key.lastIndexOf(".");
+      if (lastDot > 5) {
+        const attr = key.slice(lastDot + 1);
+        if (attr === "command" || attr === "textconv") {
+          const driver = key.slice(5, lastDot);
+          if (driver) diffDrivers.add(driver);
+        }
+      }
+    }
+  }
+
+  const flags: string[] = [];
+  for (const name of filterDrivers) {
+    flags.push(
+      "-c", `filter.${name}.clean=`,
+      "-c", `filter.${name}.smudge=`,
+      "-c", `filter.${name}.process=`,
+      "-c", `filter.${name}.required=false`,
+    );
+  }
+  for (const name of diffDrivers) {
+    flags.push(
+      "-c", `diff.${name}.command=`,
+      "-c", `diff.${name}.textconv=`,
+    );
+  }
+  return flags;
+}
+
+function gitExec(args: readonly string[], cwd: string): string {
+  const driverFlags = collectRepoDriverDisableFlags(cwd);
+  return execFileSync("git", [...SAFE_GIT_FLAGS, ...driverFlags, ...args], {
+    cwd,
+    encoding: "utf-8",
+    timeout: GIT_TIMEOUT_MS,
+    env: buildSafeGitEnv(),
+    stdio: ["ignore", "pipe", "ignore"],
+    maxBuffer: 10 * 1024 * 1024,
+  }).trim();
+}
+
+export function sanitizeCommitRef(ref: unknown): string | null {
+  if (typeof ref !== "string") return null;
+  if (/[\r\n\x00-\x1f\x7f]/.test(ref)) return null;
+  const trimmed = ref.trim();
+  if (!trimmed || trimmed.startsWith("-") || /\s/.test(trimmed)) return null;
+  return trimmed;
+}
+
+function parseDiffEntries(raw: string): Array<{ name: string; oldName: string; status: PeerFileContentsData["status"] }> {
+  const entries: Array<{ name: string; oldName: string; status: PeerFileContentsData["status"] }> = [];
+  for (const line of raw.split("\n")) {
+    if (!line) continue;
+    const parts = line.split("\t");
+    if (parts.length < 2 || !parts[0]) continue;
+    const statusChar = parts[0][0];
+    const name = parts.length > 2 ? parts[2] : parts[1];
+    const oldName = parts.length > 2 ? parts[1] : name;
+    let status: PeerFileContentsData["status"] = "modified";
+    if (statusChar === "A") status = "added";
+    else if (statusChar === "D") status = "deleted";
+    else if (statusChar === "R") status = "renamed";
+    entries.push({ name, oldName, status });
+  }
+  return entries;
+}
+
+function parseCatFileBatch(specs: readonly string[], output: Buffer): { blobs: Map<string, string>; nonBlobSpecs: string[] } {
+  const blobs = new Map<string, string>();
+  const nonBlobSpecs: string[] = [];
+  let offset = 0;
+
+  for (const spec of specs) {
+    if (offset >= output.length) break;
+    const nl = output.indexOf(0x0a, offset);
+    if (nl === -1) break;
+    const header = output.toString("utf-8", offset, nl);
+    offset = nl + 1;
+
+    const parts = header.split(" ");
+    if (parts.length !== 3 || !/^\d+$/.test(parts[2])) continue;
+
+    const type = parts[1];
+    const size = parseInt(parts[2], 10);
+    if (offset + size > output.length) break;
+
+    if (type === "blob") {
+      blobs.set(spec, output.toString("utf-8", offset, offset + size));
+    } else {
+      nonBlobSpecs.push(spec);
+    }
+    offset += size + 1;
+  }
+
+  return { blobs, nonBlobSpecs };
+}
+
+function batchReadGitObjects(cwd: string, specs: readonly string[]): Map<string, string> {
+  if (specs.length === 0) return new Map();
+
+  const batchable: string[] = [];
+  const fallbackSpecs: string[] = [];
+  const seen = new Set<string>();
+  for (const spec of specs) {
+    if (seen.has(spec)) continue;
+    seen.add(spec);
+    if (spec.includes("\n") || spec.includes("\r")) fallbackSpecs.push(spec);
+    else batchable.push(spec);
+  }
+
+  const results = new Map<string, string>();
+  const driverFlags = collectRepoDriverDisableFlags(cwd);
+  const safeEnv = buildSafeGitEnv();
+
+  const runShowFallback = (targetSpecs: readonly string[]) => {
+    for (const spec of targetSpecs) {
+      try {
+        const content = execFileSync("git", [...SAFE_GIT_FLAGS, ...driverFlags, "show", spec], {
+          cwd,
+          encoding: "utf-8",
+          timeout: GIT_TIMEOUT_MS,
+          env: safeEnv,
+          stdio: ["ignore", "pipe", "ignore"],
+          maxBuffer: 5 * 1024 * 1024,
+        });
+        results.set(spec, content);
+      } catch {
+        // Missing/unreadable object maps to empty string at caller.
+      }
+    }
+  };
+
+  if (batchable.length > 0) {
+    try {
+      const output = execFileSync("git", [...SAFE_GIT_FLAGS, ...driverFlags, "cat-file", "--batch"], {
+        cwd,
+        input: `${batchable.join("\n")}\n`,
+        timeout: CAT_FILE_BATCH_TIMEOUT_MS,
+        env: safeEnv,
+        stdio: ["pipe", "pipe", "ignore"],
+        maxBuffer: CAT_FILE_BATCH_MAX_BUFFER,
+      });
+      const { blobs, nonBlobSpecs } = parseCatFileBatch(batchable, output);
+      for (const [k, v] of blobs) results.set(k, v);
+      if (nonBlobSpecs.length > 0) runShowFallback(nonBlobSpecs);
+    } catch (err: any) {
+      log.warn("peer_cat_file_batch_fallback", { cwd, count: batchable.length, error: err?.message });
+      runShowFallback(batchable);
+    }
+  }
+
+  if (fallbackSpecs.length > 0) runShowFallback(fallbackSpecs);
+  return results;
+}
+
+function readWorkspaceFileSafelyDetailed(
+  workspaceRoot: string,
+  relFile: string,
+): { ok: true; content: string } | { ok: false; reason: WorkspaceFileUnavailableReason } {
+  if (typeof workspaceRoot !== "string" || !workspaceRoot.trim()) return { ok: false, reason: "unavailable" };
+  if (typeof relFile !== "string" || !relFile || relFile.includes("\0") || path.isAbsolute(relFile)) {
+    return { ok: false, reason: "unavailable" };
+  }
+
+  let realRoot: string;
+  try {
+    realRoot = fs.realpathSync(path.resolve(workspaceRoot));
+  } catch {
+    return { ok: false, reason: "unavailable" };
+  }
+
+  const segments = relFile.split(/[\\/]+/).filter(Boolean);
+  if (segments.length === 0 || segments.some((s) => s === "." || s === "..")) {
+    return { ok: false, reason: "unavailable" };
+  }
+
+  let current = realRoot;
+  for (let i = 0; i < segments.length - 1; i++) {
+    current = path.join(current, segments[i]);
+    try {
+      const st = fs.lstatSync(current);
+      if (st.isSymbolicLink()) return { ok: false, reason: "symlink" };
+      if (!st.isDirectory()) return { ok: false, reason: "unavailable" };
+    } catch {
+      return { ok: false, reason: "unavailable" };
+    }
+  }
+
+  const targetPath = path.join(current, segments[segments.length - 1]);
+  try {
+    const preStat = fs.lstatSync(targetPath);
+    if (preStat.isSymbolicLink()) return { ok: false, reason: "symlink" };
+    if (!preStat.isFile()) return { ok: false, reason: "unavailable" };
+    if (preStat.size > MAX_WORKSPACE_READ_BYTES) return { ok: false, reason: "oversized" };
+  } catch {
+    return { ok: false, reason: "unavailable" };
+  }
+
+  let fd: number | null = null;
+  try {
+    const flags =
+      fs.constants.O_RDONLY |
+      (fs.constants.O_NOFOLLOW ?? 0) |
+      (fs.constants.O_NONBLOCK ?? 0);
+    fd = fs.openSync(targetPath, flags);
+    const fstat = fs.fstatSync(fd);
+    if (!fstat.isFile()) return { ok: false, reason: "unavailable" };
+    if (fstat.size > MAX_WORKSPACE_READ_BYTES) return { ok: false, reason: "oversized" };
+    const realTarget = fs.realpathSync(targetPath);
+    if (!realTarget.startsWith(`${realRoot}${path.sep}`)) return { ok: false, reason: "symlink" };
+    const postStat = fs.lstatSync(realTarget);
+    if (postStat.isSymbolicLink() || postStat.dev !== fstat.dev || postStat.ino !== fstat.ino) {
+      return { ok: false, reason: "symlink" };
+    }
+    return { ok: true, content: fs.readFileSync(fd, "utf-8") };
+  } catch (err: any) {
+    if (err?.code === "ELOOP") return { ok: false, reason: "symlink" };
+    return { ok: false, reason: "unavailable" };
+  } finally {
+    if (fd !== null) {
+      try { fs.closeSync(fd); } catch {}
+    }
+  }
+}
+
+function parseWorktreeList(raw: string): PeerWorktreeInfo[] {
+  const worktrees: PeerWorktreeInfo[] = [];
+  let current: Partial<PeerWorktreeInfo> = {};
+  const pushIfValid = () => {
+    if (current.path) {
+      worktrees.push({
+        path: current.path,
+        branch: current.branch || "(unknown)",
+        head: current.head || "",
+        isMain: current.isMain || false,
+      });
+    }
+  };
+  for (const line of raw.split("\n")) {
+    if (line.startsWith("worktree ")) {
+      pushIfValid();
+      current = { path: line.slice(9), isMain: worktrees.length === 0 };
+    } else if (line.startsWith("HEAD ")) {
+      current.head = line.slice(5);
+    } else if (line.startsWith("branch ")) {
+      current.branch = line.slice(7).replace("refs/heads/", "");
+    } else if (line === "detached") {
+      current.branch = "(detached)";
+    } else if (line === "") {
+      pushIfValid();
+      current = {};
+    }
+  }
+  pushIfValid();
+  return worktrees;
+}
+
+function getRawWorktrees(cwd: string): PeerWorktreeInfo[] {
+  try {
+    const raw = gitExec(["worktree", "list", "--porcelain"], cwd);
+    return parseWorktreeList(raw);
+  } catch (err: any) {
+    log.debug("peer_get_worktrees_failed", { cwd, error: err?.message });
+    return [];
+  }
+}
+
+function getBranch(cwd: string): string {
+  try {
+    return gitExec(["branch", "--show-current"], cwd);
+  } catch {
+    return "";
+  }
+}
+
+function getHead(cwd: string): string {
+  try {
+    return gitExec(["rev-parse", "HEAD"], cwd);
+  } catch {
+    return "";
+  }
+}
+
+function resolveDefaultBaseBranch(cwd: string): string {
+  const currentBranch = getBranch(cwd);
+  try {
+    const ref = gitExec(["symbolic-ref", "refs/remotes/origin/HEAD"], cwd);
+    const branch = ref.replace("refs/remotes/", "");
+    const isSelfFeature =
+      Boolean(currentBranch) &&
+      branch === `origin/${currentBranch}` &&
+      !DEFAULT_BASE_BRANCH_NAMES.has(currentBranch);
+    if (branch && !isSelfFeature) return branch;
+  } catch {
+    // Fall through to standard default branch refs.
+  }
+
+  for (const candidate of ["origin/main", "origin/master", "origin/develop", "main", "master"]) {
+    try {
+      gitExec(["rev-parse", "--verify", candidate], cwd);
+      return candidate;
+    } catch {
+      // Try next candidate.
+    }
+  }
+  return "";
+}
+
+function parseGitLog(raw: string): PeerGitLogEntry[] {
+  if (!raw) return [];
+  const commits: PeerGitLogEntry[] = [];
+  for (const record of raw.split("\0")) {
+    const cleaned = record.replace(/^\r?\n+|\r?\n+$/g, "");
+    if (!cleaned) continue;
+    const fields = cleaned.split("\x01");
+    if (fields.length >= 4) {
+      const hash = fields[0].trim();
+      const short = fields[1].trim();
+      const subject = fields[2];
+      const date = fields[3].trim();
+      if (hash && short) commits.push({ hash, short, subject, date });
+    }
+  }
+  return commits;
+}
+
+function readGitLog(cwd: string, count = 30, defaultBranch?: string): PeerGitLogEntry[] {
+  const clamped = Number.isFinite(count) ? Math.max(0, Math.min(Math.floor(count), 100)) : 30;
+  if (clamped === 0) return [];
+  const args = ["log", "-z", `--format=${GIT_LOG_FORMAT}`, `-${clamped}`];
+  const safeBase = defaultBranch ? sanitizeCommitRef(defaultBranch) : null;
+  if (safeBase) args.push(`${safeBase}..HEAD`);
+  try {
+    return parseGitLog(gitExec(args, cwd));
+  } catch (err: any) {
+    log.debug("peer_read_git_log_failed", { cwd, error: err?.message });
+    return [];
+  }
+}
+
+/**
+ * Validate `requestedWorktreePath` strictly against the peer's own `sessionCwd`
+ * and its own git worktree list so a caller cannot read arbitrary paths.
+ */
+function resolveAllowedTargetCwd(sessionCwd: string, requestedWorktreePath?: unknown): { targetCwd: string; displayCwd: string } {
+  if (typeof requestedWorktreePath !== "string" || !requestedWorktreePath.trim()) {
+    return { targetCwd: sessionCwd, displayCwd: sessionCwd };
+  }
+  const canonicalSession = normalizeFsPath(sessionCwd);
+  const canonicalReq = normalizeFsPath(requestedWorktreePath);
+  if (canonicalReq === canonicalSession) {
+    return { targetCwd: sessionCwd, displayCwd: requestedWorktreePath };
+  }
+  const worktrees = getRawWorktrees(sessionCwd);
+  for (const wt of worktrees) {
+    if (normalizeFsPath(wt.path) === canonicalReq) {
+      return { targetCwd: wt.path, displayCwd: wt.path };
+    }
+  }
+  throw rpcError("invalid_params", `Worktree path is outside peer workspace: ${requestedWorktreePath}`);
+}
+
+function readChangedFilesBetweenRefs(cwd: string, baseRef: string, headRef = "HEAD"): PeerFileContentsData[] {
+  const from = sanitizeCommitRef(baseRef);
+  const to = sanitizeCommitRef(headRef);
+  if (!from || !to) return [];
+  try {
+    const raw = gitExec(
+      ["diff", "--no-ext-diff", "--no-textconv", "--ignore-submodules=all", "--name-status", from, to, "--"],
+      cwd,
+    );
+    if (!raw) return [];
+    const entries = parseDiffEntries(raw);
+    const specs: string[] = [];
+    for (const entry of entries) {
+      if (entry.status !== "added") specs.push(`${from}:${entry.oldName}`);
+      if (entry.status !== "deleted") specs.push(`${to}:${entry.name}`);
+    }
+    const blobs = batchReadGitObjects(cwd, specs);
+    return entries.map((entry) => ({
+      name: entry.name,
+      ...(entry.oldName !== entry.name ? { oldName: entry.oldName } : {}),
+      oldContents: entry.status !== "added" ? (blobs.get(`${from}:${entry.oldName}`) ?? "") : "",
+      newContents: entry.status !== "deleted" ? (blobs.get(`${to}:${entry.name}`) ?? "") : "",
+      status: entry.status,
+      baseRef: from,
+      headRef: to,
+    }));
+  } catch (err: any) {
+    log.warn("peer_read_changed_files_failed", { cwd, from, to, error: err?.message });
+    return [];
+  }
+}
+
+function readStagedFiles(cwd: string): PeerFileContentsData[] {
+  try {
+    const raw = gitExec(
+      ["diff", "--no-ext-diff", "--no-textconv", "--ignore-submodules=all", "--name-status", "--staged"],
+      cwd,
+    );
+    if (!raw) return [];
+    const entries = parseDiffEntries(raw);
+    const specs: string[] = [];
+    for (const entry of entries) {
+      if (entry.status !== "added") specs.push(`HEAD:${entry.oldName}`);
+      if (entry.status !== "deleted") specs.push(`:${entry.name}`);
+    }
+    const blobs = batchReadGitObjects(cwd, specs);
+    return entries.map((entry) => ({
+      name: entry.name,
+      ...(entry.oldName !== entry.name ? { oldName: entry.oldName } : {}),
+      oldContents: entry.status !== "added" ? (blobs.get(`HEAD:${entry.oldName}`) ?? "") : "",
+      newContents: entry.status !== "deleted" ? (blobs.get(`:${entry.name}`) ?? "") : "",
+      status: entry.status,
+    }));
+  } catch (err: any) {
+    log.warn("peer_read_staged_failed", { cwd, error: err?.message });
+    return [];
+  }
+}
+
+function readUnstagedFiles(cwd: string): PeerFileContentsData[] {
+  const unstaged: PeerFileContentsData[] = [];
+  try {
+    const raw = gitExec(
+      ["diff", "--no-ext-diff", "--no-textconv", "--ignore-submodules=all", "--name-status"],
+      cwd,
+    );
+    if (raw) {
+      const entries = parseDiffEntries(raw);
+      const specs: string[] = [];
+      for (const entry of entries) {
+        if (entry.status !== "added") specs.push(`:${entry.oldName}`);
+      }
+      const blobs = batchReadGitObjects(cwd, specs);
+      for (const entry of entries) {
+        if (entry.status !== "deleted") {
+          const readRes = readWorkspaceFileSafelyDetailed(cwd, entry.name);
+          if (!readRes.ok) {
+            unstaged.push({
+              name: entry.name,
+              ...(entry.oldName !== entry.name ? { oldName: entry.oldName } : {}),
+              oldContents: "",
+              newContents: "",
+              status: entry.status,
+              contentUnavailable: true,
+              unavailableReason: readRes.reason,
+            });
+            continue;
+          }
+          unstaged.push({
+            name: entry.name,
+            ...(entry.oldName !== entry.name ? { oldName: entry.oldName } : {}),
+            oldContents: entry.status !== "added" ? (blobs.get(`:${entry.oldName}`) ?? "") : "",
+            newContents: readRes.content,
+            status: entry.status,
+          });
+          continue;
+        }
+        unstaged.push({
+          name: entry.name,
+          ...(entry.oldName !== entry.name ? { oldName: entry.oldName } : {}),
+          oldContents: blobs.get(`:${entry.oldName}`) ?? "",
+          newContents: "",
+          status: entry.status,
+        });
+      }
+    }
+    const untrackedRaw = gitExec(["ls-files", "--others", "--exclude-standard"], cwd);
+    if (untrackedRaw) {
+      for (const file of untrackedRaw.split("\n").filter(Boolean)) {
+        const readRes = readWorkspaceFileSafelyDetailed(cwd, file);
+        if (readRes.ok) {
+          unstaged.push({ name: file, oldContents: "", newContents: readRes.content, status: "added" });
+        }
+      }
+    }
+  } catch (err: any) {
+    log.warn("peer_read_unstaged_failed", { cwd, error: err?.message });
+  }
+  return unstaged;
+}
+
+/**
+ * Enforce WebSocket frame budget by deferring oversized/overflow file payloads
+ * so the caller can hydrate them one-by-one via `diff.file`.
+ */
+function applyInlineFrameBudget(files: PeerFileContentsData[], budget: { remaining: number }): PeerFileContentsData[] {
+  return files.map((file) => {
+    if (file.contentUnavailable) return file;
+    const bytes = Buffer.byteLength(file.oldContents, "utf8") + Buffer.byteLength(file.newContents, "utf8");
+    if (bytes > MAX_SINGLE_RPC_FILE_BYTES) {
+      return {
+        ...file,
+        oldContents: "",
+        newContents: "",
+        contentUnavailable: true,
+        unavailableReason: "oversized" as const,
+      };
+    }
+    if (bytes > MAX_INLINE_FILE_BYTES || bytes > budget.remaining) {
+      return {
+        ...file,
+        oldContents: "",
+        newContents: "",
+        deferred: true,
+      };
+    }
+    budget.remaining -= bytes;
+    return file;
+  });
+}
+
+export function executeDiffStatus(
+  sessionCwd: string,
+  params?: Record<string, unknown>,
+): PeerDiffStatusResult {
+  const { targetCwd, displayCwd } = resolveAllowedTargetCwd(sessionCwd, params?.worktreePath);
+  const branch = getBranch(targetCwd);
+  const head = getHead(targetCwd);
+  const defaultBranch = resolveDefaultBaseBranch(targetCwd);
+  let changes = 0;
+  try {
+    const s = gitExec(["status", "--porcelain", "--ignore-submodules=all"], targetCwd);
+    changes = s ? s.split("\n").filter(Boolean).length : 0;
+  } catch {
+    changes = 0;
+  }
+  return {
+    cwd: displayCwd,
+    branch,
+    head,
+    defaultBranch,
+    dirty: changes > 0,
+    changes,
+  };
+}
+
+export function executeDiffChanges(
+  sessionCwd: string,
+  params?: Record<string, unknown>,
+): PeerDiffChangesResult {
+  const { targetCwd, displayCwd } = resolveAllowedTargetCwd(sessionCwd, params?.worktreePath);
+  const mode: "branch" | "commits" = params?.mode === "commits" ? "commits" : "branch";
+  const branch = getBranch(targetCwd);
+  const budget = { remaining: MAX_TOTAL_INLINE_BYTES };
+
+  if (mode === "commits") {
+    const from = sanitizeCommitRef(params?.fromRef);
+    const to = sanitizeCommitRef(params?.toRef);
+    if (!from || !to) {
+      return { mode: "commits", committed: [], staged: [], unstaged: [], branch, cwd: displayCwd };
+    }
+    const committed = applyInlineFrameBudget(readChangedFilesBetweenRefs(targetCwd, from, to), budget);
+    return {
+      mode: "commits",
+      committed,
+      staged: [],
+      unstaged: [],
+      branch,
+      cwd: displayCwd,
+      fromRef: from,
+      toRef: to,
+    };
+  }
+
+  const defaultBranch = resolveDefaultBaseBranch(targetCwd);
+  let base = "";
+  if (defaultBranch) {
+    try {
+      base = gitExec(["merge-base", defaultBranch, "HEAD"], targetCwd);
+    } catch {
+      base = "";
+    }
+  }
+  const committed = base ? applyInlineFrameBudget(readChangedFilesBetweenRefs(targetCwd, base, "HEAD"), budget) : [];
+  let dirty = false;
+  try {
+    dirty = Boolean(gitExec(["status", "--porcelain", "--ignore-submodules=all"], targetCwd));
+  } catch {
+    dirty = false;
+  }
+  const staged = dirty ? applyInlineFrameBudget(readStagedFiles(targetCwd), budget) : [];
+  const unstaged = dirty ? applyInlineFrameBudget(readUnstagedFiles(targetCwd), budget) : [];
+
+  const includeCommits = Boolean(params?.includeCommits);
+  const commitCount = typeof params?.commitCount === "number" ? params.commitCount : 30;
+  const commits = includeCommits ? readGitLog(targetCwd, commitCount, defaultBranch) : undefined;
+
+  return {
+    mode: "branch",
+    committed,
+    staged,
+    unstaged,
+    branch,
+    cwd: displayCwd,
+    defaultBranch,
+    ...(commits !== undefined ? { commits } : {}),
+  };
+}
+
+export function executeDiffFile(
+  sessionCwd: string,
+  params?: Record<string, unknown>,
+): PeerFileContentsData {
+  const name = typeof params?.name === "string" ? params.name : "";
+  if (!name || name.includes("\0") || path.isAbsolute(name)) {
+    throw rpcError("invalid_params", "diff.file requires a valid relative file name");
+  }
+  const oldName = typeof params?.oldName === "string" && params.oldName ? params.oldName : name;
+  const area = params?.area === "committed" || params?.area === "staged" || params?.area === "unstaged"
+    ? params.area
+    : "unstaged";
+  const status: PeerFileContentsData["status"] =
+    params?.status === "added" || params?.status === "deleted" || params?.status === "renamed"
+      ? params.status
+      : "modified";
+  const { targetCwd } = resolveAllowedTargetCwd(sessionCwd, params?.worktreePath);
+
+  let oldContents = "";
+  let newContents = "";
+
+  if (area === "committed") {
+    const baseRef = sanitizeCommitRef(params?.baseRef);
+    const headRef = sanitizeCommitRef(params?.headRef ?? "HEAD");
+    if (!baseRef || !headRef) {
+      throw rpcError("invalid_params", "diff.file (committed) requires valid baseRef and headRef");
+    }
+    const specs: string[] = [];
+    if (status !== "added") specs.push(`${baseRef}:${oldName}`);
+    if (status !== "deleted") specs.push(`${headRef}:${name}`);
+    const blobs = batchReadGitObjects(targetCwd, specs);
+    oldContents = status !== "added" ? (blobs.get(`${baseRef}:${oldName}`) ?? "") : "";
+    newContents = status !== "deleted" ? (blobs.get(`${headRef}:${name}`) ?? "") : "";
+  } else if (area === "staged") {
+    const specs: string[] = [];
+    if (status !== "added") specs.push(`HEAD:${oldName}`);
+    if (status !== "deleted") specs.push(`:${name}`);
+    const blobs = batchReadGitObjects(targetCwd, specs);
+    oldContents = status !== "added" ? (blobs.get(`HEAD:${oldName}`) ?? "") : "";
+    newContents = status !== "deleted" ? (blobs.get(`:${name}`) ?? "") : "";
+  } else {
+    if (status !== "added") {
+      const blobs = batchReadGitObjects(targetCwd, [`:${oldName}`]);
+      oldContents = blobs.get(`:${oldName}`) ?? "";
+    }
+    if (status !== "deleted") {
+      const readRes = readWorkspaceFileSafelyDetailed(targetCwd, name);
+      if (!readRes.ok) {
+        return {
+          name,
+          ...(oldName !== name ? { oldName } : {}),
+          oldContents: "",
+          newContents: "",
+          status,
+          contentUnavailable: true,
+          unavailableReason: readRes.reason,
+        };
+      }
+      newContents = readRes.content;
+    }
+  }
+
+  const totalBytes = Buffer.byteLength(oldContents, "utf8") + Buffer.byteLength(newContents, "utf8");
+  if (totalBytes > MAX_SINGLE_RPC_FILE_BYTES) {
+    return {
+      name,
+      ...(oldName !== name ? { oldName } : {}),
+      oldContents: "",
+      newContents: "",
+      status,
+      contentUnavailable: true,
+      unavailableReason: "oversized",
+    };
+  }
+
+  return {
+    name,
+    ...(oldName !== name ? { oldName } : {}),
+    oldContents,
+    newContents,
+    status,
+  };
+}
+
+export function executeDiffCommits(
+  sessionCwd: string,
+  params?: Record<string, unknown>,
+): PeerDiffCommitsResult {
+  const { targetCwd, displayCwd } = resolveAllowedTargetCwd(sessionCwd, params?.worktreePath);
+  const count = typeof params?.count === "number" ? params.count : 30;
+  const defaultBranch =
+    typeof params?.defaultBranch === "string"
+      ? params.defaultBranch
+      : resolveDefaultBaseBranch(targetCwd);
+  return {
+    commits: readGitLog(targetCwd, count, defaultBranch),
+    cwd: displayCwd,
+    branch: getBranch(targetCwd),
+  };
+}
+
+function resolveRepoDisplayName(cwd: string, containerName?: string, peerProject?: string): string {
+  if (containerName && peerProject) {
+    const seg = peerProject.split("__").filter(Boolean).pop();
+    if (seg) return seg;
+  }
+  return path.basename(cwd) || "workspace";
+}
+
+export function executeDiffWorktrees(ctx: PeerDiffSessionContext): PeerDiffWorktreesResult {
+  const { cwd, containerName, peerName, peerProject } = ctx;
+  const branch = getBranch(cwd);
+  const rawWorktrees = getRawWorktrees(cwd);
+  const canonicalCwd = normalizeFsPath(cwd);
+  const isPodman = Boolean(containerName);
+  const resolvedPeerName = isPodman ? (peerName || containerName) : peerName;
+  const canonicalAlias = canonicalCwd !== path.resolve(cwd) ? { canonicalPath: canonicalCwd } : {};
+
+  let worktrees: PeerWorktreeInfo[];
+  if (isPodman) {
+    if (rawWorktrees.length === 0) {
+      worktrees = [{
+        path: cwd,
+        ...canonicalAlias,
+        branch: branch || "(unknown)",
+        head: getHead(cwd),
+        isMain: true,
+        sandbox: "podman",
+        containerName,
+        peerName: resolvedPeerName,
+      }];
+    } else {
+      worktrees = rawWorktrees.map((wt, idx) => {
+        const isSelf = normalizeFsPath(wt.path) === canonicalCwd || idx === 0;
+        return {
+          ...wt,
+          path: isSelf ? cwd : wt.path,
+          ...(isSelf ? canonicalAlias : {}),
+          isMain: isSelf,
+          sandbox: "podman" as const,
+          containerName,
+          peerName: resolvedPeerName,
+        };
+      });
+    }
+  } else {
+    worktrees = rawWorktrees.length > 0
+      ? rawWorktrees
+      : [{ path: cwd, ...canonicalAlias, branch: branch || "(unknown)", head: getHead(cwd), isMain: true }];
+  }
+
+  return {
+    cwd,
+    ...canonicalAlias,
+    branch: branch || worktrees[0]?.branch || "",
+    repo: resolveRepoDisplayName(cwd, containerName, peerProject),
+    worktrees,
+    ...(isPodman ? { sandbox: "podman" as const, containerName, peerName: resolvedPeerName } : {}),
+  };
+}
+
+export function createPeerDiffRpcHandlers(
+  getCtx: () => PeerDiffSessionContext | null,
+): Record<string, WsHubRpcHandler> {
+  const requireCtx = (): PeerDiffSessionContext => {
+    const ctx = getCtx();
+    if (!ctx?.cwd) throw rpcError("unavailable", "Peer session workspace is not initialized");
+    return ctx;
+  };
+
+  return {
+    "diff.status": (params) => executeDiffStatus(requireCtx().cwd, params),
+    "diff.changes": (params) => executeDiffChanges(requireCtx().cwd, params),
+    "diff.file": (params) => executeDiffFile(requireCtx().cwd, params),
+    "diff.worktrees": () => executeDiffWorktrees(requireCtx()),
+    "diff.commits": (params) => executeDiffCommits(requireCtx().cwd, params),
+    "diff.review": async (params) => {
+      const ctx = requireCtx();
+      const comments = Array.isArray(params?.comments) ? params.comments : [];
+      if (comments.length === 0) {
+        throw rpcError("invalid_params", "diff.review requires a non-empty comments array");
+      }
+      if (!ctx.onReview) {
+        throw rpcError("unavailable", "Review handler not attached on peer");
+      }
+      const summary = typeof params?.summary === "string" ? params.summary : undefined;
+      await ctx.onReview({ comments, summary });
+      return { ok: true, commentCount: comments.length };
+    },
+  };
+}

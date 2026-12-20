@@ -32,6 +32,7 @@ import {
   type WsHubRole,
 } from "../extensions/shared/ws-hub-protocol.ts";
 import { WsHubTokenStore, extractBearerToken, type WsHubTokenMetadata } from "./ws-hub/auth.ts";
+import { createDiffHandler } from "./ws-hub/diff-handler.ts";
 import { createWsHub, type WsHub, type WsHubDomainHandler } from "./ws-hub/hub.ts";
 import { createSessionsHandler, type SessionsDomainHandler } from "./ws-hub/sessions-handler.ts";
 import { readGlobalPiWsBind } from "./daemon-shared.ts";
@@ -253,6 +254,7 @@ export async function startPiWsServer(opts: StartPiWsServerOptions = {}): Promis
     broadcastEvent: (ev) => hub.broadcastEvent(ev),
   });
   hub.registerHandler(sessionsHandler);
+  hub.registerHandler(createDiffHandler({ broadcastEvent: (ev) => hub.broadcastEvent(ev), listenAddress: bind }));
   for (const extraHandler of opts.handlers ?? []) {
     hub.registerHandler(extraHandler);
   }

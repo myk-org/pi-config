@@ -1,402 +1,189 @@
 #!/usr/bin/env node
 /**
- * pidiff-server — multi-session diff viewer hub.
+ * pidiff-server — thin browser UI client consuming `pi-ws-server` (#1892).
  *
- * Single server on a fixed port (like pidash-server).
- * Pi sessions connect via /ws/pi and register their cwd.
- * Browsers connect via /ws/browser, pick a session, and get diffs.
+ * Serves the `/pidiff` React UI over HTTP and `/ws/browser` WebSockets while
+ * sourcing live session discovery, worktrees, git diffs, commits, file contents,
+ * change invalidations (`diff.changed`), and review publishing (`diff.review`)
+ * exclusively over `pi-ws-server` `/ws/client` RPCs.
  *
- * The server runs git commands for the selected session's cwd.
+ * Hosts zero `/ws/pi` sockets and requires zero local disk access to peer workspaces.
  */
 
-import { execFile, execFileSync } from "node:child_process";
 import * as fs from "node:fs";
+import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
+import { createRequire } from "node:module";
+import * as os from "node:os";
 import * as path from "node:path";
-import { promisify } from "node:util";
-import { createDaemonServer, parseBindArgFromArgv, resolveUiDir } from "./daemon-shared.ts";
-import { isLocalHostClient } from "../extensions/shared/lan-host.ts";
+import { fileURLToPath } from "node:url";
 import {
-  batchReadGitObjects,
-  buildCommitsDiffPayload,
-  buildSafeGitArgs,
-  buildSafeGitArgsAsync,
-  buildSafeGitEnv,
-  collectOwnerWatcherKeysForPath,
+  DEFAULT_BIND_ADDRESS,
+  formatHostForUrl,
+  isAllowedDaemonOrigin,
+  isLocalHostClient,
+  isLoopbackBindAddress,
+  isValidDaemonHostHeader,
+  parseBindAddress,
+  resolveLocalProbeHost,
+} from "../extensions/shared/lan-host.ts";
+import { createLogger } from "../extensions/shared/logger.ts";
+import { createWsHubClient, type WsHubClient } from "../extensions/shared/ws-hub-client.ts";
+import {
+  DEFAULT_PI_WS_PORT,
+  type WsHubEventMessage,
+  type WsHubSessionRecord,
+} from "../extensions/shared/ws-hub-protocol.ts";
+import { findRunningPidiffPort, readLockfile, registerServerPidFile } from "../extensions/pidiff/lockfile.ts";
+import { checkHealth } from "../extensions/shared/daemon-manager.ts";
+import { isPidAlive } from "../extensions/shared/file-lock.ts";
+import { parseBindArgFromArgv, resolveUiDir } from "./daemon-shared.ts";
+import {
   createRepoCheckoutMatcher,
-  inspectVerifiedPodmanSandbox,
-  parseDiffEntries,
-  parseWorktreeList,
-  readChangedFiles,
-  readGitIgnoredDirs,
-  readGitLog,
-  readWorkspaceFileSafely,
-  readWorkspaceFileSafelyDetailed,
-  resolveDefaultBaseBranch,
-  resolveGitCommonDir,
-  resolveHostGlobalGitignore,
   resolveRequestDiffsParams,
-  setBoundedMapEntry,
   type FileContentsData,
   type GitLogEntry,
-  type VerifiedPodmanSandbox,
   type WorktreeInfo,
 } from "./pidiff-git-diff.ts";
-import { isGitIgnoredRelPath, type GitIgnoredWatchFilter } from "./pidiff-git-ignore.ts";
-import { registerServerPidFile } from "../extensions/pidiff/lockfile.ts";
-import { createLogger } from "../extensions/shared/logger.ts";
-
-const execFileAsync = promisify(execFile);
-
-const DEFAULT_PORT = 19290;
-const port = parseInt(process.env.PI_PIDIFF_PORT || "", 10) || DEFAULT_PORT;
-const listenAddress = parseBindArgFromArgv(process.argv, process.env.PI_PIDIFF_BIND, "127.0.0.1");
-
-const PROJECT_CWD = process.env.PI_PIDIFF_CWD || "";
-if (!PROJECT_CWD) {
-  console.log(`${new Date().toISOString()} [pidiff] WARNING: PI_PIDIFF_CWD not set — server will only work when sessions register`);
-}
-
-function log(msg: string) {
-  console.log(`${new Date().toISOString()} [pidiff] ${msg}`);
-}
+import { serveUi } from "./serve-ui.ts";
 
 const slog = createLogger("pidiff");
+const _require = createRequire(import.meta.url);
+const { WebSocketServer } = _require("ws");
 
-// ── Git helpers ─────────────────────────────────────────────────────
+const DEFAULT_PORT = 19290;
+const WS_OPEN = 1;
+const BROWSER_PING_MS = 30_000;
+const EMPTY_SHUTDOWN_GRACE_MS = 10_000;
+const DIFF_CHANGES_RPC_TIMEOUT_MS = 45_000;
+const HYDRATE_FILE_CONCURRENCY = 8;
 
-const GIT_OPTS = { encoding: "utf-8" as const, timeout: 3000, stdio: ["ignore", "pipe", "ignore"] as const, maxBuffer: 10 * 1024 * 1024 };
-
-// Resolve git binary — search common paths, no PI_GIT_BIN dependency
-let GIT_BIN = "git";
-let gitBinResolved = false;
-
-const GIT_SEARCH_PATHS = [
-  "git",                                    // PATH lookup
-  "/usr/bin/git",                            // standard Linux/container
-  "/usr/local/bin/git",                      // macOS / manual install
-  "/home/linuxbrew/.linuxbrew/bin/git",      // Homebrew on Linux
-  "/opt/homebrew/bin/git",                   // Homebrew on macOS ARM
-];
-
-function resolveGitBin(): string {
-  for (const candidate of GIT_SEARCH_PATHS) {
-    try {
-      execFileSync(candidate, ["--version"], { stdio: "ignore", timeout: 3000 });
-      GIT_BIN = candidate;
-      gitBinResolved = true;
-      if (candidate !== "git") log(`resolved git binary: ${candidate}`);
-      return GIT_BIN;
-    } catch {}
-  }
-  log("WARNING: git binary not found in any known location");
-  gitBinResolved = false;
-  return GIT_BIN;
-}
-
-// Initial resolution
-resolveGitBin();
-
-const repoCheckoutMatcher = createRepoCheckoutMatcher(PROJECT_CWD, () => GIT_BIN);
-
-function gitExec(args: string[], cwd: string): string {
-  const fullArgs = buildSafeGitArgs(GIT_BIN, cwd, args);
-  const safeEnv = buildSafeGitEnv();
-  try {
-    return execFileSync(GIT_BIN, fullArgs, { ...GIT_OPTS, cwd, env: safeEnv }).trim();
-  } catch (e: any) {
-    if (e.code === "ENOENT") {
-      slog.warn("gitExec ENOENT — re-resolving git binary", { binary: GIT_BIN, args: args.join(" "), cwd });
-      resolveGitBin();
-      if (gitBinResolved) {
-        return execFileSync(GIT_BIN, buildSafeGitArgs(GIT_BIN, cwd, args), { ...GIT_OPTS, cwd, env: safeEnv }).trim();
-      }
-    }
-    throw e;
-  }
-}
-
-function getDefaultRemoteBranch(cwd: string): string {
-  const branch = resolveDefaultBaseBranch(gitExec, cwd);
-  slog.debug("getDefaultRemoteBranch", { cwd, branch: branch || "(none)" });
-  return branch;
-}
-
-function getBranch(cwd: string): string {
-  try { return gitExec(["branch", "--show-current"], cwd); } catch { return ""; }
-}
-
-function getHead(cwd: string): string {
-  try { return gitExec(["rev-parse", "HEAD"], cwd); } catch { return ""; }
-}
-
-function getWorktrees(cwd: string): WorktreeInfo[] {
-  try {
-    const raw = execFileSync(GIT_BIN, buildSafeGitArgs(GIT_BIN, cwd, ["worktree", "list", "--porcelain"]), {
-      cwd, encoding: "utf-8", timeout: 5000, env: buildSafeGitEnv(),
-      stdio: ["ignore", "pipe", "ignore"], maxBuffer: 1024 * 1024,
-    });
-    return parseWorktreeList(raw);
-  } catch (e: any) { slog.warn("getWorktrees error", { cwd, err: e?.message }); return []; }
-}
-
-async function getWorktreesAsync(cwd: string): Promise<WorktreeInfo[]> {
-  try {
-    const args = await buildSafeGitArgsAsync(GIT_BIN, cwd, ["worktree", "list", "--porcelain"]);
-    const { stdout } = await execFileAsync(GIT_BIN, args, {
-      cwd, encoding: "utf-8", timeout: 5000, env: buildSafeGitEnv(), maxBuffer: 1024 * 1024,
-    });
-    return parseWorktreeList(stdout);
-  } catch (e: any) {
-    slog.warn("getWorktreesAsync error", { cwd, err: e?.message });
-    return [];
-  }
-}
-
-function getStatus(cwd: string): { dirty: boolean; changes: number } {
-  try {
-    const s = gitExec(["status", "--porcelain", "--ignore-submodules=all"], cwd);
-    const changes = s ? s.split("\n").length : 0;
-    return { dirty: changes > 0, changes };
-  } catch { return { dirty: false, changes: 0 }; }
-}
-
-
-
-function getLog(
-  cwd: string,
-  count: number = 30,
-  resolvedDefaultBranch?: string,
-): GitLogEntry[] {
-  const defaultBranch = resolvedDefaultBranch !== undefined ? resolvedDefaultBranch : getDefaultRemoteBranch(cwd);
-  return readGitLog(GIT_BIN, cwd, count, defaultBranch, () => resolveGitBin());
-}
-
-// ── File-contents diff helpers ───────────────────────────────────────
-
-function readGitObjects(cwd: string, specs: string[]): Map<string, string> {
-  return batchReadGitObjects(GIT_BIN, cwd, specs, () => resolveGitBin());
-}
-
-function getChangedFiles(cwd: string, baseRef: string, headRef: string = "HEAD"): FileContentsData[] {
-  return readChangedFiles(GIT_BIN, cwd, baseRef, headRef, () => resolveGitBin());
-}
-
-function getStagedFiles(cwd: string): FileContentsData[] {
-  try {
-    const stagedRaw = gitExec(["diff", "--no-ext-diff", "--no-textconv", "--ignore-submodules=all", "--name-status", "--staged"], cwd);
-    if (!stagedRaw) return [];
-    const entries = parseDiffEntries(stagedRaw);
-    const specs: string[] = [];
-    for (const entry of entries) {
-      if (entry.status !== "added") specs.push(`HEAD:${entry.oldName}`);
-      if (entry.status !== "deleted") specs.push(`:${entry.name}`);
-    }
-    const blobs = readGitObjects(cwd, specs);
-    return entries.map((entry) => ({
-      name: entry.name,
-      oldContents: entry.status !== "added" ? (blobs.get(`HEAD:${entry.oldName}`) ?? "") : "",
-      newContents: entry.status !== "deleted" ? (blobs.get(`:${entry.name}`) ?? "") : "",
-      status: entry.status,
-    }));
-  } catch (e: any) { log(`getWorkingTreeFiles staged error: ${e.message}`); return []; }
-}
-
-function getUnstagedFiles(cwd: string): FileContentsData[] {
-  const unstaged: FileContentsData[] = [];
-  try {
-    const unstagedRaw = gitExec(["diff", "--no-ext-diff", "--no-textconv", "--ignore-submodules=all", "--name-status"], cwd);
-    if (unstagedRaw) {
-      const entries = parseDiffEntries(unstagedRaw);
-      const specs: string[] = [];
-      for (const entry of entries) {
-        if (entry.status !== "added") specs.push(`:${entry.oldName}`);
-      }
-      const blobs = readGitObjects(cwd, specs);
-      for (const entry of entries) {
-        if (entry.status !== "deleted") {
-          const readRes = readWorkspaceFileSafelyDetailed(cwd, entry.name);
-          if (!readRes.ok) {
-            // Retain the tracked change row explicitly marked unavailable so oversized files,
-            // tracked symlinks, or submodules never render as full-content deletions.
-            unstaged.push({
-              name: entry.name,
-              oldContents: "",
-              newContents: "",
-              status: entry.status,
-              contentUnavailable: true,
-              unavailableReason: readRes.reason,
-            });
-            continue;
-          }
-          unstaged.push({
-            name: entry.name,
-            oldContents: entry.status !== "added" ? (blobs.get(`:${entry.oldName}`) ?? "") : "",
-            newContents: readRes.content,
-            status: entry.status,
-          });
-          continue;
-        }
-        unstaged.push({
-          name: entry.name,
-          oldContents: blobs.get(`:${entry.oldName}`) ?? "",
-          newContents: "",
-          status: entry.status,
-        });
-      }
-    }
-    const untrackedRaw = gitExec(["ls-files", "--others", "--exclude-standard"], cwd);
-    if (untrackedRaw) {
-      for (const file of untrackedRaw.split("\n").filter(Boolean)) {
-        const newContents = readWorkspaceFileSafely(cwd, file);
-        if (newContents !== null) {
-          unstaged.push({ name: file, oldContents: "", newContents, status: "added" });
-        }
-      }
-    }
-  } catch (e: any) { slog.warn("getWorkingTreeFiles unstaged error", { cwd, err: e?.message }); }
-  return unstaged;
-}
-
-function getWorkingTreeFiles(cwd: string): { staged: FileContentsData[]; unstaged: FileContentsData[] } {
-  return { staged: getStagedFiles(cwd), unstaged: getUnstagedFiles(cwd) };
-}
-
-// ── Diff modes ──────────────────────────────────────────────────────
-
-type DiffMode = "branch" | "commits";
-
-function buildDiffPayloadWithBranch(
-  cwd: string,
-  mode: DiffMode,
-  refs?: { from: string; to: string },
-  displayCwd?: string,
-): { payload: object; defaultBranch?: string } {
-  const reportedCwd = displayCwd || cwd;
-  const branch = getBranch(cwd);
-  const status = getStatus(cwd);
-
-  if (mode === "branch") {
-    const defaultBranch = getDefaultRemoteBranch(cwd);
-    let base = "";
-    try {
-      base = defaultBranch ? gitExec(["merge-base", defaultBranch, "HEAD"], cwd) : "";
-    } catch (e: any) {
-      log(`buildDiffPayload: merge-base failed (defaultBranch=${defaultBranch}): ${e.message}`);
-    }
-    const committed = base ? getChangedFiles(cwd, base, "HEAD") : [];
-    const working = status.dirty ? getWorkingTreeFiles(cwd) : { staged: [], unstaged: [] };
-    log(`buildDiffPayload: branch mode, cwd=${cwd} defaultBranch=${defaultBranch} base=${base.slice(0, 8) || "(empty)"} branch=${branch} committed=${committed.length} staged=${working.staged.length} unstaged=${working.unstaged.length}`);
-    return {
-      payload: { type: "diff_update", mode: "branch", committed, staged: working.staged, unstaged: working.unstaged, branch, cwd: reportedCwd },
-      defaultBranch,
-    };
-  }
-
-  if (mode === "commits") {
-    return {
-      payload: {
-        ...buildCommitsDiffPayload(GIT_BIN, cwd, branch, refs, () => resolveGitBin()),
-        cwd: reportedCwd,
-      },
-    };
-  }
-
-  return { payload: { type: "diff_update", mode, committed: [], staged: [], unstaged: [], branch, cwd: reportedCwd } };
-}
-
-function buildDiffPayload(cwd: string, mode: DiffMode, refs?: { from: string; to: string }, displayCwd?: string): object {
-  return buildDiffPayloadWithBranch(cwd, mode, refs, displayCwd).payload;
-}
-
-function sendBranchDiffAndCommits(ws: any, cwd: string, displayCwd?: string): void {
-  const reportedCwd = displayCwd || cwd;
-  const { payload, defaultBranch } = buildDiffPayloadWithBranch(cwd, "branch", undefined, reportedCwd);
-  try { ws.send(JSON.stringify(payload)); } catch {}
-  const commits = getLog(cwd, 30, defaultBranch);
-  try { ws.send(JSON.stringify({ type: "commits-list", commits, cwd: reportedCwd })); } catch {}
-}
-
-// ── Session state ───────────────────────────────────────────────────
-
-interface SessionInfo {
+export interface PiDiffSessionInfo {
   sessionId: string;
   cwd: string;
   canonicalPath?: string;
   branch: string;
-  repo: string; // basename of repo (host repo name for Podman sandboxes)
+  repo: string;
   worktrees: WorktreeInfo[];
   sandbox?: "podman";
   containerName?: string;
   peerName?: string;
 }
 
-interface PiClient {
-  ws: any;
-  session: SessionInfo;
+interface TrackedSession {
+  record: WsHubSessionRecord;
+  session: PiDiffSessionInfo;
   ownWorktrees: WorktreeInfo[];
-  repoKey: string | null;
 }
 
-function resolveClientRepoKey(cwd: string, sandbox: VerifiedPodmanSandbox | null): string | null {
-  if (PROJECT_CWD) {
-    return resolveGitCommonDir(GIT_BIN, PROJECT_CWD) || path.resolve(PROJECT_CWD);
-  }
-  const source = sandbox ? sandbox.sourceCwd : cwd;
-  return resolveGitCommonDir(GIT_BIN, source);
+interface BrowserWatchInfo {
+  sessionId: string | null;
+  targetSessionId: string | null;
+  worktreePath: string | null;
+  displayWorktreePath?: string;
 }
 
-function findOwningClientForWorktree(worktreePath: string): PiClient | null {
-  const target = normalizeFsPath(worktreePath);
-  // First pass: prefer a client whose active session cwd matches the target checkout exactly
-  // (covers both Podman sandbox peers and linked-worktree agents when multiple agents share a repo).
-  for (const client of piClients.values() as Iterable<PiClient>) {
-    if (normalizeFsPath(client.session.cwd) === target) return client;
-  }
-  // Second pass: only fall back to a dedicated Podman sandbox entry in ownWorktrees; unmanaged
-  // native worktrees fall back to the browser's watched session at the caller.
-  for (const client of piClients.values() as Iterable<PiClient>) {
-    if (client.ownWorktrees?.some((wt) => wt.sandbox === "podman" && normalizeFsPath(wt.path) === target)) {
-      return client;
+interface DiffChangesRpcResponse {
+  mode: "branch" | "commits";
+  committed: Array<FileContentsData & { oldName?: string; deferred?: boolean; baseRef?: string; headRef?: string }>;
+  staged: Array<FileContentsData & { oldName?: string; deferred?: boolean }>;
+  unstaged: Array<FileContentsData & { oldName?: string; deferred?: boolean }>;
+  branch: string;
+  cwd: string;
+  fromRef?: string;
+  toRef?: string;
+  defaultBranch?: string;
+  commits?: GitLogEntry[];
+}
+
+interface DiffWorktreesRpcResponse {
+  cwd: string;
+  canonicalPath?: string;
+  branch: string;
+  repo: string;
+  worktrees: WorktreeInfo[];
+  sandbox?: "podman";
+  containerName?: string;
+  peerName?: string;
+}
+
+interface DiffCommitsRpcResponse {
+  commits: GitLogEntry[];
+  cwd: string;
+  branch: string;
+}
+
+export interface StartPidiffServerOptions {
+  port?: number;
+  bind?: string;
+  projectCwd?: string;
+  uiDir?: string;
+  wsHubUrl?: string;
+  wsHubToken?: string;
+  wsLockfilePath?: string;
+  registerPidFile?: boolean;
+  registerSignalHandlers?: boolean;
+  autoExitWhenEmpty?: boolean;
+  isLocalClient?: (remoteAddress: string | undefined, bind: string, localAddress: string | undefined) => boolean;
+}
+
+export interface PidiffServerHandle {
+  readonly port: number;
+  readonly bind: string;
+  readonly wsClient: WsHubClient;
+  getSessions(): PiDiffSessionInfo[];
+  stop(): Promise<void>;
+}
+
+function normalizePathSafe(p: string): string {
+  const trimmed = p.trim();
+  if (!trimmed) return "";
+  if (path.isAbsolute(trimmed)) {
+    const resolved = path.resolve(trimmed);
+    try {
+      return fs.realpathSync(resolved);
+    } catch {
+      return resolved;
     }
   }
-  return null;
+  return trimmed.replace(/\/+$/, "");
 }
 
-function tagOwnWorktrees(
-  cwd: string,
-  branch: string,
-  rawWorktrees: WorktreeInfo[],
-  sandbox: VerifiedPodmanSandbox | null,
-): WorktreeInfo[] {
-  if (!sandbox) return rawWorktrees;
-  const peerName = sandbox.cname || sandbox.containerName;
-  const canonicalCwd = normalizeFsPath(cwd);
-  const canonicalAlias =
-    sandbox.workspaceDir !== sandbox.displayWorkspacePath ? { canonicalPath: sandbox.workspaceDir } : {};
-  if (rawWorktrees.length === 0) {
-    return [{
-      path: sandbox.displayWorkspacePath,
-      ...canonicalAlias,
-      branch: branch || getBranch(sandbox.workspaceDir) || "(unknown)",
-      head: "",
-      isMain: true,
-      sandbox: "podman",
-      containerName: sandbox.containerName,
-      peerName,
-    }];
+function resolveProjectSlug(projectCwd: string): string {
+  if (!projectCwd) return "";
+  const norm = normalizePathSafe(projectCwd);
+  return norm.replace(/^\/+/, "").replaceAll("/", "__");
+}
+
+function resolveWsHubUrl(opts: StartPidiffServerOptions): string {
+  if (opts.wsHubUrl) return opts.wsHubUrl;
+  const envUrl = (process.env.PI_WS_URL || "").trim();
+  if (envUrl) return envUrl;
+
+  const envHost = (process.env.PI_WS_HOST || "").trim();
+  const envPort = Number.parseInt((process.env.PI_WS_PORT || "").trim(), 10);
+  if (envHost || (Number.isInteger(envPort) && envPort > 0 && envPort <= 65535)) {
+    const host = envHost || DEFAULT_BIND_ADDRESS;
+    const port = Number.isInteger(envPort) && envPort > 0 && envPort <= 65535 ? envPort : DEFAULT_PI_WS_PORT;
+    return `ws://${formatHostForUrl(host)}:${port}/ws/client`;
   }
-  return rawWorktrees.map((wt, idx) => {
-    const isSelf = normalizeFsPath(wt.path) === canonicalCwd || idx === 0;
-    return {
-      ...wt,
-      path: isSelf ? sandbox.displayWorkspacePath : wt.path,
-      ...(isSelf ? canonicalAlias : {}),
-      isMain: isSelf,
-      sandbox: "podman" as const,
-      containerName: sandbox.containerName,
-      peerName,
-    };
-  });
+
+  const lockPath = opts.wsLockfilePath || process.env.PI_WS_LOCKFILE?.trim() || path.join(os.homedir(), ".pi", "pi-ws-server.lock");
+  try {
+    const st = fs.lstatSync(lockPath);
+    if (st.isFile() && st.size <= 4096) {
+      const parsed = JSON.parse(fs.readFileSync(lockPath, "utf8"));
+      const port = Number(parsed?.port);
+      const bind = typeof parsed?.bind === "string" && parsed.bind ? parsed.bind : DEFAULT_BIND_ADDRESS;
+      if (Number.isInteger(port) && port > 0 && port <= 65535) {
+        const host = resolveLocalProbeHost(bind);
+        return `ws://${formatHostForUrl(host)}:${port}/ws/client`;
+      }
+    }
+  } catch {
+    // Fall back to default loopback pi-ws-server address.
+  }
+
+  return `ws://127.0.0.1:${DEFAULT_PI_WS_PORT}/ws/client`;
 }
 
 function worktreesFingerprint(worktrees: readonly WorktreeInfo[]): string {
@@ -406,718 +193,1040 @@ function worktreesFingerprint(worktrees: readonly WorktreeInfo[]): string {
     .join("|");
 }
 
-const MAX_ON_DISK_SANDBOXES = 32;
-const ON_DISK_SANDBOX_WATCH_OWNER = "__on_disk_sandbox__";
-const onDiskVerifiedSandboxes = new Map<string, { worktree: WorktreeInfo; repoKey: string; canonicalPath: string }>();
-const browserWatchGen = new WeakMap<object, number>();
-
-function nextBrowserWatchGen(ws: object): number {
-  const next = (browserWatchGen.get(ws) ?? 0) + 1;
-  browserWatchGen.set(ws, next);
-  return next;
-}
-
-function buildOnDiskSandboxWorktree(sandbox: VerifiedPodmanSandbox): WorktreeInfo {
+function buildFallbackSession(record: WsHubSessionRecord): { session: PiDiffSessionInfo; ownWorktrees: WorktreeInfo[] } {
+  const isPodman = record.backend === "podman";
+  const peerName = isPodman ? (record.cname || record.sessionId) : record.cname;
+  const wt: WorktreeInfo = {
+    path: record.cwd,
+    branch: record.branch || "(unknown)",
+    head: "",
+    isMain: true,
+    ...(isPodman ? { sandbox: "podman" as const, peerName } : {}),
+  };
   return {
-    path: sandbox.displayWorkspacePath,
-    ...(sandbox.workspaceDir !== sandbox.displayWorkspacePath ? { canonicalPath: sandbox.workspaceDir } : {}),
-    branch: getBranch(sandbox.workspaceDir) || "(unknown)",
-    head: getHead(sandbox.workspaceDir),
-    isMain: false,
-    sandbox: "podman",
-    containerName: sandbox.containerName,
-    peerName: sandbox.cname || sandbox.containerName,
+    ownWorktrees: [wt],
+    session: {
+      sessionId: record.sessionId,
+      cwd: record.cwd,
+      branch: record.branch || "",
+      repo: record.project || path.basename(record.cwd) || "workspace",
+      worktrees: [wt],
+      ...(isPodman ? { sandbox: "podman" as const, peerName } : {}),
+    },
   };
 }
 
-async function verifyOnDiskPodmanSandboxForClient(
-  client: PiClient,
-  requestedPath: string,
-): Promise<VerifiedPodmanSandbox | null> {
-  if (!client.repoKey) return null;
-  const sandbox = inspectVerifiedPodmanSandbox(requestedPath);
-  if (!sandbox) return null;
-  if (PROJECT_CWD) {
-    const allowed = await repoCheckoutMatcher.matchesAsync(sandbox.workspaceDir);
-    return allowed ? sandbox : null;
+export async function startPidiffServer(opts: StartPidiffServerOptions = {}): Promise<PidiffServerHandle> {
+  const requestedPort =
+    opts.port !== undefined
+      ? opts.port
+      : parseInt(process.env.PI_PIDIFF_PORT || "", 10) || DEFAULT_PORT;
+  const rawBind =
+    opts.bind ??
+    parseBindArgFromArgv(process.argv, process.env.PI_WS_BIND || process.env.PI_PIDIFF_BIND, DEFAULT_BIND_ADDRESS);
+  const listenAddress = parseBindAddress(rawBind) ?? DEFAULT_BIND_ADDRESS;
+  const projectCwd = opts.projectCwd ?? (process.env.PI_PIDIFF_CWD || "");
+  const uiDir =
+    opts.uiDir ?? resolveUiDir(process.argv[1], import.meta.url, "..", "extensions", "pidiff", "pidiff-ui", "dist");
+  const wsHubUrl = resolveWsHubUrl(opts);
+  const wsHubToken = opts.wsHubToken ?? (process.env.PI_WS_TOKEN?.trim() || undefined);
+  const autoExitWhenEmpty = opts.autoExitWhenEmpty ?? false;
+  const checkLocalClient =
+    opts.isLocalClient ??
+    ((remote: string | undefined, bind: string, local: string | undefined) =>
+      isLocalHostClient(remote, bind, local));
+
+  const projectBasename = projectCwd ? path.basename(normalizePathSafe(projectCwd)) : "";
+  const projectSlug = resolveProjectSlug(projectCwd);
+  const repoCheckoutMatcher = projectCwd ? createRepoCheckoutMatcher(projectCwd) : null;
+
+  const sessions = new Map<string, TrackedSession>();
+  const activeHubSessionIds = new Set<string>();
+  const sessionGen = new Map<string, number>();
+  const browserClients = new Set<any>();
+  const browserWatchMap = new WeakMap<any, BrowserWatchInfo>();
+  const browserRemoteAddrMap = new WeakMap<any, { remote?: string; local?: string }>();
+  const browserRequestGen = new WeakMap<any, number>();
+
+  let actualPort = requestedPort;
+  let hadSession = false;
+  let emptyShutdownTimer: ReturnType<typeof setTimeout> | null = null;
+  let stopped = false;
+
+  function bumpSessionGen(sessionId: string): number {
+    const next = (sessionGen.get(sessionId) ?? 0) + 1;
+    sessionGen.set(sessionId, next);
+    return next;
   }
-  const sourceCommon = resolveGitCommonDir(GIT_BIN, sandbox.sourceCwd);
-  return sourceCommon !== null && sourceCommon === client.repoKey ? sandbox : null;
-}
 
-function stopOnDiskSandboxWatchers(workspacePath: string): void {
-  // Always close only the dedicated on-disk watcher entry (`__on_disk_sandbox__:<path>`),
-  // leaving any session-owned watchers untouched (even if a live peer also watches this path).
-  const keysToClose = collectOwnerWatcherKeysForPath(
-    activeWatchers.keys(),
-    ON_DISK_SANDBOX_WATCH_OWNER,
-    workspacePath,
-    normalizeFsPath,
-  );
-  for (const wKey of keysToClose) {
-    const state = activeWatchers.get(wKey);
-    if (!state) continue;
-    if (state.debounceTimer) clearTimeout(state.debounceTimer);
-    state.watcher.close();
-    if (state.gitignoreWatcher) state.gitignoreWatcher.close();
-    activeWatchers.delete(wKey);
+  function nextReqGen(ws: any): number {
+    const next = (browserRequestGen.get(ws) ?? 0) + 1;
+    browserRequestGen.set(ws, next);
+    return next;
   }
-}
 
-function recordOnDiskVerifiedSandbox(sandbox: VerifiedPodmanSandbox, repoKey: string): WorktreeInfo {
-  const key = normalizeFsPath(sandbox.workspaceDir);
-  const worktree = buildOnDiskSandboxWorktree(sandbox);
-  setBoundedMapEntry(
-    onDiskVerifiedSandboxes,
-    key,
-    { worktree, repoKey, canonicalPath: sandbox.workspaceDir },
-    MAX_ON_DISK_SANDBOXES,
-    (_evictedKey, evicted) => stopOnDiskSandboxWatchers(evicted.canonicalPath),
-  );
-  return worktree;
-}
-
-function buildMergedWorktrees(targetClient: PiClient): WorktreeInfo[] {
-  const merged: WorktreeInfo[] = targetClient.ownWorktrees.map((wt) => ({ ...wt }));
-  if (!targetClient.repoKey) return merged;
-  const seen = new Set(merged.map((wt) => normalizeFsPath(wt.path)));
-  for (const other of piClients.values() as Iterable<PiClient>) {
-    if (other === targetClient) continue;
-    if (!other.repoKey || other.repoKey !== targetClient.repoKey) continue;
-    for (const wt of other.ownWorktrees || []) {
-      const norm = normalizeFsPath(wt.path);
-      if (seen.has(norm)) continue;
-      seen.add(norm);
-      merged.push({ ...wt, isMain: false });
-    }
-  }
-  for (const entry of onDiskVerifiedSandboxes.values()) {
-    if (entry.repoKey !== targetClient.repoKey) continue;
-    const norm = normalizeFsPath(entry.canonicalPath);
-    if (seen.has(norm)) continue;
-    seen.add(norm);
-    merged.push({ ...entry.worktree, isMain: false });
-  }
-  return merged;
-}
-
-function syncMergedWorktreesAcrossSessions(skipBroadcastSessionId?: string): void {
-  for (const client of piClients.values() as Iterable<PiClient>) {
-    const merged = buildMergedWorktrees(client);
-    if (worktreesFingerprint(client.session.worktrees) !== worktreesFingerprint(merged)) {
-      client.session.worktrees = merged;
-      if (client.session.sessionId !== skipBroadcastSessionId) {
-        broadcastToBrowsers({ type: "session_updated", session: client.session });
-      }
-    }
-  }
-}
-
-const piBridgeWorkspaceMap = new WeakMap<object, string>();
-const browserRemoteAddrMap = new WeakMap<object, { remote?: string; local?: string }>();
-
-function normalizeFsPath(p: string): string {
-  const resolved = path.resolve(p);
-  try {
-    return fs.realpathSync(resolved);
-  } catch {
-    return resolved;
-  }
-}
-
-function decodeBridgeWorkspaceHeader(raw: string): string | null {
-  const trimmed = raw.trim();
-  if (!trimmed) return null;
-  if (trimmed.startsWith("b64u:")) {
-    const encoded = trimmed.slice(5);
-    if (!encoded || !/^[A-Za-z0-9_-]+$/.test(encoded)) return null;
+  function safeBrowserSend(ws: any, payload: object): boolean {
+    if (!ws || ws.readyState !== WS_OPEN) return false;
     try {
-      const decoded = Buffer.from(encoded, "base64url").toString("utf8");
-      if (!decoded || decoded.includes("\0") || !path.isAbsolute(decoded)) return null;
-      return normalizeFsPath(decoded);
+      ws.send(JSON.stringify(payload));
+      return true;
     } catch {
-      return null;
+      browserClients.delete(ws);
+      return false;
     }
   }
-  if (trimmed.includes("\0") || !path.isAbsolute(trimmed)) return null;
-  return normalizeFsPath(trimmed);
-}
 
-// Default bind is strictly host loopback (127.0.0.1), configurable via --bind / PI_PIDIFF_BIND.
-// `/ws/pi` (workspace registration and Podman bridge) remains strictly loopback-only even when
-// the read-only diff UI/browser WebSocket is bound to a non-loopback address.
-const { piClients, browserClients, browserWatchMap, broadcastToBrowsers, sendToMatchingBrowsers, start } = createDaemonServer({
-  port,
-  uiDir: resolveUiDir(process.argv[1], import.meta.url, "..", "extensions", "pidiff", "pidiff-ui", "dist"),
-  uiName: "pidiff-ui",
-  log,
-  listenAddress,
-  loopbackOnlyPiWs: true,
-
-  onPiConnect: (ws, req) => {
-    const rawHeader = req?.headers?.["x-pi-pidiff-bridge-workspace"];
-    const bound = Array.isArray(rawHeader) ? rawHeader[0] : rawHeader;
-    if (typeof bound === "string" && bound.trim()) {
-      const decoded = decodeBridgeWorkspaceHeader(bound);
-      if (!decoded) {
-        slog.warn("rejected malformed bridge workspace header");
-        try { ws.close(1008, "invalid bridge workspace header"); } catch {}
-        return;
+  function broadcastToBrowsers(payload: object): void {
+    const json = JSON.stringify(payload);
+    for (const browser of browserClients) {
+      if (browser.readyState !== WS_OPEN) continue;
+      try {
+        browser.send(json);
+      } catch {
+        browserClients.delete(browser);
       }
-      piBridgeWorkspaceMap.set(ws, decoded);
     }
-  },
+  }
 
-  onPiMessage: (ws, parsed, getPiClient, setPiClient) => {
-    if (parsed.type === "register") {
-      const sessionId = parsed.sessionId || `${parsed.pid}:${parsed.cwd}`;
-      const cwd = parsed.cwd || "";
-      if (!cwd) { slog.warn("register rejected: empty cwd", { sessionId }); return; }
-
-      // Enforce per-container bridge binding so a sandboxed container cannot register
-      // another checkout or impersonate a host session.
-      const boundBridgeWorkspace = piBridgeWorkspaceMap.get(ws);
-      if (boundBridgeWorkspace && normalizeFsPath(cwd) !== boundBridgeWorkspace) {
-        slog.warn("register rejected: bridged container cwd mismatch", {
-          sessionId,
-          cwd,
-          boundBridgeWorkspace,
-        });
-        try { ws.close(1008, "workspace mismatch"); } catch {}
-        return;
+  function sendToMatchingBrowsers(
+    predicate: (browser: any, watchInfo: BrowserWatchInfo | undefined) => boolean,
+    payload: object,
+  ): void {
+    const json = JSON.stringify(payload);
+    for (const browser of browserClients) {
+      if (browser.readyState !== WS_OPEN) continue;
+      if (!predicate(browser, browserWatchMap.get(browser))) continue;
+      try {
+        browser.send(json);
+      } catch {
+        browserClients.delete(browser);
       }
+    }
+  }
 
-      const existing = piClients.get(sessionId) as PiClient | undefined;
-      if (existing && existing.ws !== ws && existing.ws?.readyState === 1) {
-        slog.warn("register rejected: sessionId already owned by an active connection", { sessionId, cwd });
-        return;
+  function buildMergedWorktrees(target: TrackedSession): WorktreeInfo[] {
+    const merged: WorktreeInfo[] = target.ownWorktrees.map((wt) => ({ ...wt }));
+    const seen = new Set(merged.map((wt) => normalizePathSafe(wt.path)));
+    for (const other of sessions.values()) {
+      if (other === target) continue;
+      if (other.record.project !== target.record.project) continue;
+      for (const wt of other.ownWorktrees) {
+        const norm = normalizePathSafe(wt.path);
+        if (seen.has(norm)) continue;
+        seen.add(norm);
+        merged.push({ ...wt, isMain: false });
       }
+    }
+    return merged;
+  }
 
-      const completeRegister = (rawWorktrees: WorktreeInfo[], sandbox: VerifiedPodmanSandbox | null) => {
-        if (ws.readyState !== 1) return;
-        const currentOwner = piClients.get(sessionId) as PiClient | undefined;
-        if (currentOwner && currentOwner.ws !== ws && currentOwner.ws?.readyState === 1) {
-          slog.warn("register rejected: sessionId claimed while validation was in flight", { sessionId, cwd });
-          return;
+  function syncMergedWorktrees(skipBroadcastSessionId?: string): void {
+    for (const entry of sessions.values()) {
+      const merged = buildMergedWorktrees(entry);
+      if (worktreesFingerprint(entry.session.worktrees) !== worktreesFingerprint(merged)) {
+        entry.session.worktrees = merged;
+        if (entry.session.sessionId !== skipBroadcastSessionId) {
+          broadcastToBrowsers({ type: "session_updated", session: entry.session });
         }
-        const ownWorktrees = tagOwnWorktrees(cwd, parsed.branch || "", rawWorktrees, sandbox);
-        const repo = sandbox
-          ? (path.basename(PROJECT_CWD || sandbox.sourceCwd) || "workspace")
-          : (path.basename(cwd) || "");
-        const peerName = sandbox ? (sandbox.cname || sandbox.containerName) : undefined;
-        const session: SessionInfo = {
-          sessionId,
-          cwd,
-          ...(sandbox && sandbox.workspaceDir !== cwd ? { canonicalPath: sandbox.workspaceDir } : {}),
-          branch: parsed.branch || ownWorktrees[0]?.branch || "",
-          repo,
-          worktrees: ownWorktrees,
-          ...(sandbox ? { sandbox: "podman" as const, containerName: sandbox.containerName, peerName } : {}),
+      }
+    }
+  }
+
+  function findOwningSessionForWorktree(worktreePath: string, fallbackSessionId?: string | null): TrackedSession | null {
+    const targetNorm = normalizePathSafe(worktreePath);
+    for (const entry of sessions.values()) {
+      if (
+        normalizePathSafe(entry.session.cwd) === targetNorm ||
+        (entry.session.canonicalPath && normalizePathSafe(entry.session.canonicalPath) === targetNorm)
+      ) {
+        return entry;
+      }
+    }
+    for (const entry of sessions.values()) {
+      if (
+        entry.ownWorktrees.some(
+          (wt) =>
+            normalizePathSafe(wt.path) === targetNorm ||
+            (wt.canonicalPath && normalizePathSafe(wt.canonicalPath) === targetNorm),
+        )
+      ) {
+        return entry;
+      }
+    }
+    if (fallbackSessionId) {
+      return sessions.get(fallbackSessionId) ?? null;
+    }
+    return null;
+  }
+
+  async function matchesProjectScope(record: WsHubSessionRecord): Promise<boolean> {
+    if (!Array.isArray(record.capabilities) || !record.capabilities.includes("diff")) {
+      return false;
+    }
+    if (!projectCwd) return true;
+    if (record.project === projectBasename || (projectSlug && record.project === projectSlug)) {
+      return true;
+    }
+    if (repoCheckoutMatcher && record.cwd) {
+      try {
+        if (await repoCheckoutMatcher.matchesAsync(record.cwd)) return true;
+      } catch {}
+    }
+    return false;
+  }
+
+  function cancelEmptyShutdown(): void {
+    if (emptyShutdownTimer) {
+      clearTimeout(emptyShutdownTimer);
+      emptyShutdownTimer = null;
+    }
+  }
+
+  function scheduleEmptyShutdownIfNeeded(): void {
+    if (!autoExitWhenEmpty || !hadSession || sessions.size > 0 || stopped) return;
+    if (emptyShutdownTimer) return;
+    emptyShutdownTimer = setTimeout(() => {
+      emptyShutdownTimer = null;
+      if (!stopped && wsClient.isConnected() && sessions.size === 0 && browserClients.size === 0) {
+        slog.info("pidiff_empty_shutdown", { port: actualPort });
+        void stop().finally(() => process.exit(0));
+      }
+    }, EMPTY_SHUTDOWN_GRACE_MS);
+    if (typeof emptyShutdownTimer.unref === "function") emptyShutdownTimer.unref();
+  }
+
+  // ── `pi-ws-server` `/ws/client` connection ────────────────────────
+
+  const wsClient = createWsHubClient({
+    url: wsHubUrl,
+    token: wsHubToken,
+    reconnect: true,
+  });
+
+  async function hydrateDeferredFiles(
+    targetSessionId: string,
+    worktreePath: string | undefined,
+    area: "committed" | "staged" | "unstaged",
+    files: Array<FileContentsData & { oldName?: string; deferred?: boolean; baseRef?: string; headRef?: string }>,
+  ): Promise<FileContentsData[]> {
+    const out: FileContentsData[] = new Array(files.length);
+    const deferredIndices: number[] = [];
+
+    for (let i = 0; i < files.length; i++) {
+      const f = files[i];
+      if (!f.deferred) {
+        out[i] = {
+          name: f.name,
+          oldContents: f.oldContents,
+          newContents: f.newContents,
+          status: f.status,
+          ...(f.contentUnavailable ? { contentUnavailable: true, unavailableReason: f.unavailableReason } : {}),
         };
-        const piClient: PiClient = {
-          ws,
-          session,
-          ownWorktrees,
-          repoKey: resolveClientRepoKey(cwd, sandbox),
-        };
-        setPiClient(piClient);
-        piClients.set(sessionId, piClient);
-        session.worktrees = buildMergedWorktrees(piClient);
-        slog.info("session registered", {
-          sessionId,
-          repo: session.repo,
-          sandbox: session.sandbox ?? "native",
-          containerName: session.containerName ?? null,
-          peerName: session.peerName ?? null,
-        });
-        syncMergedWorktreesAcrossSessions(sessionId);
-        broadcastToBrowsers({ type: "session_added", session });
-        // Auto-watch for browsers without a session (per-project mode); build payloads once lazily
-        let diffJson: string | null = null;
-        let commitsJson: string | null = null;
-        for (const browser of browserClients) {
-          const watchInfo = browserWatchMap.get(browser);
-          if (!watchInfo?.sessionId) {
-            browserWatchMap.set(browser, { sessionId, worktreePath: null });
-            if (diffJson === null) {
-              const { payload, defaultBranch } = buildDiffPayloadWithBranch(cwd, "branch");
-              diffJson = JSON.stringify(payload);
-              commitsJson = JSON.stringify({ type: "commits-list", commits: getLog(cwd, 30, defaultBranch), cwd });
-            }
-            try { browser.send(diffJson); } catch { browserClients.delete(browser); continue; }
-            try { browser.send(commitsJson!); } catch { browserClients.delete(browser); }
+      } else {
+        deferredIndices.push(i);
+      }
+    }
+
+    if (deferredIndices.length === 0) return out;
+
+    let cursor = 0;
+    const workerCount = Math.min(HYDRATE_FILE_CONCURRENCY, deferredIndices.length);
+    await Promise.all(
+      Array.from({ length: workerCount }, async () => {
+        while (cursor < deferredIndices.length) {
+          const idx = deferredIndices[cursor++];
+          const f = files[idx];
+          try {
+            out[idx] = await wsClient.rpc<FileContentsData>(
+              "diff",
+              "file",
+              {
+                name: f.name,
+                oldName: f.oldName ?? f.name,
+                area,
+                status: f.status,
+                ...(worktreePath ? { worktreePath } : {}),
+                ...(f.baseRef ? { baseRef: f.baseRef } : {}),
+                ...(f.headRef ? { headRef: f.headRef } : {}),
+              },
+              { targetSessionId },
+            );
+          } catch (err: any) {
+            slog.warn("pidiff_hydrate_file_failed", {
+              targetSessionId,
+              file: f.name,
+              area,
+              error: err?.message ?? String(err),
+            });
+            out[idx] = {
+              name: f.name,
+              oldContents: "",
+              newContents: "",
+              status: f.status,
+              contentUnavailable: true,
+              unavailableReason: "unavailable",
+            };
           }
         }
-        for (const wt of piClient.ownWorktrees) startWatching(sessionId, wt.path);
-        if (piClient.ownWorktrees.length === 0) startWatching(sessionId, session.cwd);
-      };
+      }),
+    );
 
-      // In per-project mode, allow the project checkout, linked worktrees, and host-verified Podman sandboxes
-      if (!PROJECT_CWD || repoCheckoutMatcher.isExactMatch(cwd)) {
-        const sandbox = inspectVerifiedPodmanSandbox(cwd);
-        completeRegister(getWorktrees(cwd), sandbox);
+    return out;
+  }
+
+  async function fetchDiffChanges(
+    targetSessionId: string,
+    params: {
+      mode: "branch" | "commits";
+      worktreePath?: string;
+      fromRef?: string;
+      toRef?: string;
+      includeCommits?: boolean;
+      commitCount?: number;
+    },
+    displayCwd: string,
+  ): Promise<{ diffPayload: object; commits?: GitLogEntry[] }> {
+    const res = await wsClient.rpc<DiffChangesRpcResponse>(
+      "diff",
+      "changes",
+      {
+        mode: params.mode,
+        ...(params.worktreePath ? { worktreePath: params.worktreePath } : {}),
+        ...(params.fromRef ? { fromRef: params.fromRef } : {}),
+        ...(params.toRef ? { toRef: params.toRef } : {}),
+        ...(params.includeCommits ? { includeCommits: true, commitCount: params.commitCount ?? 30 } : {}),
+      },
+      { targetSessionId, timeoutMs: DIFF_CHANGES_RPC_TIMEOUT_MS },
+    );
+
+    const [committed, staged, unstaged] = await Promise.all([
+      hydrateDeferredFiles(targetSessionId, params.worktreePath, "committed", res.committed ?? []),
+      hydrateDeferredFiles(targetSessionId, params.worktreePath, "staged", res.staged ?? []),
+      hydrateDeferredFiles(targetSessionId, params.worktreePath, "unstaged", res.unstaged ?? []),
+    ]);
+
+    return {
+      diffPayload: {
+        type: "diff_update",
+        mode: res.mode || params.mode,
+        committed,
+        staged,
+        unstaged,
+        branch: res.branch || "",
+        cwd: displayCwd || res.cwd,
+        ...(res.fromRef ? { fromRef: res.fromRef } : {}),
+        ...(res.toRef ? { toRef: res.toRef } : {}),
+      },
+      commits: res.commits,
+    };
+  }
+
+  async function sendBranchDiffAndCommits(
+    ws: any,
+    targetSessionId: string,
+    worktreePath: string | undefined,
+    displayCwd: string,
+    expectedGen: number,
+  ): Promise<void> {
+    try {
+      const { diffPayload, commits } = await fetchDiffChanges(
+        targetSessionId,
+        { mode: "branch", worktreePath, includeCommits: true, commitCount: 30 },
+        displayCwd,
+      );
+      if (ws.readyState !== WS_OPEN || (browserRequestGen.get(ws) ?? 0) !== expectedGen) return;
+      safeBrowserSend(ws, diffPayload);
+      safeBrowserSend(ws, { type: "commits-list", commits: commits ?? [], cwd: displayCwd });
+    } catch (err: any) {
+      slog.warn("pidiff_fetch_branch_diff_failed", {
+        targetSessionId,
+        worktreePath: worktreePath ?? null,
+        error: err?.message ?? String(err),
+      });
+      if (err?.code === "peer_offline") {
+        activeHubSessionIds.delete(targetSessionId);
+        bumpSessionGen(targetSessionId);
+        removeTrackedSession(targetSessionId);
+      }
+    }
+  }
+
+  async function upsertSessionFromRecord(record: WsHubSessionRecord): Promise<void> {
+    if (stopped || !activeHubSessionIds.has(record.sessionId)) return;
+    const gen = bumpSessionGen(record.sessionId);
+    const isStillActive = () =>
+      !stopped && activeHubSessionIds.has(record.sessionId) && sessionGen.get(record.sessionId) === gen;
+
+    if (!(await matchesProjectScope(record))) {
+      // If a previously tracked session dropped diff capability, remove it cleanly.
+      if (sessions.has(record.sessionId)) {
+        removeTrackedSession(record.sessionId);
+      }
+      return;
+    }
+    if (!isStillActive()) return;
+
+    const existed = sessions.has(record.sessionId);
+    let sessionInfo: PiDiffSessionInfo;
+    let ownWorktrees: WorktreeInfo[];
+
+    try {
+      const wtRes = await wsClient.rpc<DiffWorktreesRpcResponse>(
+        "diff",
+        "worktrees",
+        {},
+        { targetSessionId: record.sessionId },
+      );
+      if (!isStillActive()) return;
+      ownWorktrees = Array.isArray(wtRes.worktrees) ? wtRes.worktrees : [];
+      sessionInfo = {
+        sessionId: record.sessionId,
+        cwd: wtRes.cwd || record.cwd,
+        ...(wtRes.canonicalPath ? { canonicalPath: wtRes.canonicalPath } : {}),
+        branch: wtRes.branch || record.branch || "",
+        repo: wtRes.repo || record.project || path.basename(record.cwd) || "workspace",
+        worktrees: ownWorktrees,
+        ...(wtRes.sandbox ? { sandbox: wtRes.sandbox } : record.backend === "podman" ? { sandbox: "podman" as const } : {}),
+        ...(wtRes.containerName ? { containerName: wtRes.containerName } : {}),
+        ...(wtRes.peerName ? { peerName: wtRes.peerName } : record.cname ? { peerName: record.cname } : {}),
+      };
+    } catch (err: any) {
+      // Never resurrect a session that disconnected while diff.worktrees was in flight.
+      if (!isStillActive() || err?.code === "peer_offline" || err?.code === "connection_closed") {
+        slog.debug("pidiff_worktrees_rpc_aborted_offline", {
+          sessionId: record.sessionId,
+          error: err?.message ?? String(err),
+        });
         return;
       }
-      void repoCheckoutMatcher.matchesAsync(cwd).then(async (allowed) => {
-        if (!allowed) {
-          slog.warn("register rejected: cwd does not match PROJECT_CWD", { cwd, projectCwd: PROJECT_CWD });
-          return;
-        }
-        if (ws.readyState !== 1) return;
-        const sandbox = inspectVerifiedPodmanSandbox(cwd);
-        const worktrees = await getWorktreesAsync(cwd);
-        completeRegister(worktrees, sandbox);
-      }).catch((err: unknown) => {
-        slog.error("register checkout validation failed", { sessionId, cwd, err });
+      slog.debug("pidiff_worktrees_rpc_fallback", {
+        sessionId: record.sessionId,
+        error: err?.message ?? String(err),
       });
-      return;
+      const fallback = buildFallbackSession(record);
+      sessionInfo = fallback.session;
+      ownWorktrees = fallback.ownWorktrees;
     }
 
-    if (parsed.type === "update_info" && getPiClient()) {
-      const piClient = getPiClient() as PiClient;
-      const branchChanged = parsed.branch !== undefined && parsed.branch !== piClient.session.branch;
-      if (parsed.branch !== undefined) {
-        piClient.session.branch = parsed.branch;
-        const canonicalCwd = normalizeFsPath(piClient.session.cwd);
-        piClient.ownWorktrees = piClient.ownWorktrees.map((wt) =>
-          normalizeFsPath(wt.path) === canonicalCwd ? { ...wt, branch: parsed.branch } : wt,
-        );
-        piClient.session.worktrees = buildMergedWorktrees(piClient);
-      }
-      broadcastToBrowsers({ type: "session_updated", session: piClient.session });
-      if (branchChanged) {
-        syncMergedWorktreesAcrossSessions(piClient.session.sessionId);
-        slog.info("branch changed", { sessionId: piClient.session.sessionId, branch: parsed.branch });
-        notifyWatchingBrowsers(piClient.session.sessionId, [piClient.session.cwd]);
-      }
-      return;
-    }
-  },
+    if (!isStillActive()) return;
 
-  onPiClose: (piClient) => {
-    if (piClients.get(piClient.session.sessionId) !== piClient) return;
-    stopAllWatchers(piClient.session.sessionId);
-    piClients.delete(piClient.session.sessionId);
-    slog.info("session disconnected", { sessionId: piClient.session.sessionId });
-    broadcastToBrowsers({ type: "session_removed", sessionId: piClient.session.sessionId });
-    // Last session gone — server exits
-    if (piClients.size === 0) {
-      slog.info("last session disconnected — shutting down");
-      process.exit(0);
+    const entry: TrackedSession = {
+      record,
+      session: sessionInfo,
+      ownWorktrees,
+    };
+    sessions.set(record.sessionId, entry);
+    hadSession = true;
+    cancelEmptyShutdown();
+
+    entry.session.worktrees = buildMergedWorktrees(entry);
+    syncMergedWorktrees(record.sessionId);
+
+    if (existed) {
+      broadcastToBrowsers({ type: "session_updated", session: entry.session });
+    } else {
+      slog.info("pidiff_session_added", {
+        sessionId: record.sessionId,
+        project: record.project,
+        backend: record.backend,
+      });
+      broadcastToBrowsers({ type: "session_added", session: entry.session });
+      for (const browser of browserClients) {
+        const watchInfo = browserWatchMap.get(browser);
+        if (!watchInfo?.sessionId) {
+          browserWatchMap.set(browser, {
+            sessionId: record.sessionId,
+            targetSessionId: record.sessionId,
+            worktreePath: null,
+          });
+          const gen = nextReqGen(browser);
+          void sendBranchDiffAndCommits(browser, record.sessionId, undefined, entry.session.cwd, gen);
+        }
+      }
     }
-    // Prune any on-disk verified sandboxes whose repoKey no longer has a live session.
-    const activeRepoKeys = new Set(
-      Array.from(piClients.values() as Iterable<PiClient>)
-        .map((c) => c.repoKey)
-        .filter((k): k is string => Boolean(k)),
+  }
+
+  function removeTrackedSession(sessionId: string): void {
+    if (!sessions.delete(sessionId)) return;
+    slog.info("pidiff_session_removed", { sessionId });
+    broadcastToBrowsers({ type: "session_removed", sessionId });
+    syncMergedWorktrees();
+    scheduleEmptyShutdownIfNeeded();
+  }
+
+  function handleDiffChangedEvent(ev: WsHubEventMessage): void {
+    const sessionId = ev.sessionId;
+    if (!sessionId) return;
+    const entry = sessions.get(sessionId);
+    if (!entry) return;
+
+    const payload = (ev.payload && typeof ev.payload === "object" ? ev.payload : {}) as Record<string, unknown>;
+    const rawWorktrees = Array.isArray(payload.worktrees)
+      ? payload.worktrees.filter((w): w is string => typeof w === "string" && w.length > 0)
+      : [];
+    const changedWorktrees =
+      rawWorktrees.length > 0
+        ? rawWorktrees
+        : [typeof payload.cwd === "string" && payload.cwd ? payload.cwd : entry.session.cwd];
+    const changedNorm = new Set(changedWorktrees.map(normalizePathSafe));
+
+    const reportedSet = new Set(changedWorktrees);
+    for (const s of sessions.values()) {
+      for (const wt of s.session.worktrees) {
+        if (changedNorm.has(normalizePathSafe(wt.path))) reportedSet.add(wt.path);
+      }
+    }
+    const reportedWorktrees = Array.from(reportedSet);
+
+    sendToMatchingBrowsers(
+      (_browser, watchInfo) => {
+        if (!watchInfo?.sessionId) return false;
+        if (watchInfo.sessionId === sessionId || watchInfo.targetSessionId === sessionId) return true;
+        if (watchInfo.worktreePath && changedNorm.has(normalizePathSafe(watchInfo.worktreePath))) return true;
+        const watched = sessions.get(watchInfo.sessionId);
+        return Boolean(watched?.session.worktrees.some((wt) => changedNorm.has(normalizePathSafe(wt.path))));
+      },
+      { type: "status_changed", sessionId, changedWorktrees: reportedWorktrees },
     );
-    for (const [key, entry] of [...onDiskVerifiedSandboxes.entries()]) {
-      if (!activeRepoKeys.has(entry.repoKey)) {
-        onDiskVerifiedSandboxes.delete(key);
-        stopOnDiskSandboxWatchers(entry.canonicalPath);
+  }
+
+  async function syncInitialSessionsFromHub(): Promise<void> {
+    try {
+      const res = await wsClient.rpc<{ sessions: WsHubSessionRecord[] }>("session", "list");
+      const list = Array.isArray(res?.sessions) ? res.sessions : [];
+      const listedIds = new Set(list.map((r) => r.sessionId));
+      for (const oldId of [...activeHubSessionIds]) {
+        if (!listedIds.has(oldId)) {
+          activeHubSessionIds.delete(oldId);
+          bumpSessionGen(oldId);
+        }
       }
-    }
-    syncMergedWorktreesAcrossSessions();
-  },
+      for (const id of listedIds) {
+        activeHubSessionIds.add(id);
+      }
 
-  onBrowserWatch: (ws, watchId, client) => {
-    nextBrowserWatchGen(ws);
-    if (client) {
-      sendBranchDiffAndCommits(ws, client.session.cwd);
+      const activeIds = new Set<string>();
+      for (const rec of list) {
+        if (!activeHubSessionIds.has(rec.sessionId)) continue;
+        if (await matchesProjectScope(rec)) {
+          if (!activeHubSessionIds.has(rec.sessionId)) continue;
+          activeIds.add(rec.sessionId);
+          await upsertSessionFromRecord(rec);
+        }
+      }
+      for (const existingId of [...sessions.keys()]) {
+        if (!activeIds.has(existingId) || !activeHubSessionIds.has(existingId)) {
+          removeTrackedSession(existingId);
+        }
+      }
+      broadcastToBrowsers({
+        type: "sessions-list",
+        sessions: Array.from(sessions.values()).map((e) => e.session),
+      });
+    } catch (err: any) {
+      slog.warn("pidiff_hub_session_sync_failed", { error: err?.message ?? String(err) });
     }
-    return { sessionId: watchId, worktreePath: null };  // pidiff stores {sessionId, worktreePath}
-  },
+  }
 
-  onBrowserConnect: (ws, req) => {
+  wsClient.onWelcome((welcome) => {
+    slog.info("pidiff_ws_hub_connected", { serverId: welcome.serverId, url: wsHubUrl });
+    cancelEmptyShutdown();
+    void syncInitialSessionsFromHub();
+  });
+
+  wsClient.onDisconnect(() => {
+    for (const sid of activeHubSessionIds) {
+      bumpSessionGen(sid);
+    }
+    activeHubSessionIds.clear();
+  });
+
+  wsClient.onEvent((ev) => {
+    if (ev.domain === "session") {
+      const payload = (ev.payload && typeof ev.payload === "object" ? ev.payload : {}) as Record<string, unknown>;
+      if (ev.event === "session.joined" || ev.event === "session.updated") {
+        const record = payload.session as WsHubSessionRecord | undefined;
+        if (record && typeof record.sessionId === "string") {
+          activeHubSessionIds.add(record.sessionId);
+          void upsertSessionFromRecord(record);
+        }
+      } else if (ev.event === "session.left") {
+        const sid = ev.sessionId ?? (typeof payload.sessionId === "string" ? payload.sessionId : undefined);
+        if (sid) {
+          activeHubSessionIds.delete(sid);
+          bumpSessionGen(sid);
+          removeTrackedSession(sid);
+        }
+      }
+      return;
+    }
+
+    if (ev.domain === "diff" && ev.event === "diff.changed") {
+      handleDiffChangedEvent(ev);
+    }
+  });
+
+  // ── HTTP Server + Browser-only WebSocket (`/ws/browser`) ──────────
+
+  const server = createServer((req: IncomingMessage, res: ServerResponse) => {
+    const url = new URL(req.url || "/", `http://localhost:${actualPort}`);
+
+    if (req.headers.host && !isValidDaemonHostHeader(req.headers.host, listenAddress)) {
+      slog.warn("pidiff_rejected_host_header", { host: req.headers.host });
+      res.writeHead(403, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ error: "Forbidden host" }));
+      return;
+    }
+
+    const origin = req.headers.origin || "";
+    const originAllowed = !origin || isAllowedDaemonOrigin(origin, req.headers.host, listenAddress);
+    const allowedOrigin = origin && originAllowed ? origin : `http://localhost:${actualPort}`;
+    res.setHeader("Access-Control-Allow-Origin", allowedOrigin);
+    res.setHeader("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
+    res.setHeader("Access-Control-Allow-Headers", "Content-Type");
+    if (req.method === "OPTIONS") {
+      res.writeHead(204);
+      res.end();
+      return;
+    }
+
+    if (url.pathname === "/api/health") {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(
+        JSON.stringify({
+          status: "ok",
+          port: actualPort,
+          bind: listenAddress,
+          sessions: sessions.size,
+          browsers: browserClients.size,
+          wsHubConnected: wsClient.isConnected(),
+          uptime: process.uptime(),
+        }),
+      );
+      return;
+    }
+
+    if (url.pathname === "/api/sessions") {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify(Array.from(sessions.values()).map((e) => e.session)));
+      return;
+    }
+
+    serveUi(url.pathname, res, { uiDir, name: "pidiff-ui", log: (m) => slog.debug(m) });
+  });
+
+  const browserWss = new WebSocketServer({ noServer: true });
+
+  browserWss.on("connection", (ws: any, req?: IncomingMessage) => {
+    browserClients.add(ws);
+    cancelEmptyShutdown();
     browserRemoteAddrMap.set(ws, {
       remote: req?.socket?.remoteAddress,
       local: req?.socket?.localAddress,
     });
-    browserWatchMap.set(ws, { sessionId: null, worktreePath: null });
-    const sessions = Array.from(piClients.values()).map((c: any) => c.session);
-    try { ws.send(JSON.stringify({ type: "sessions-list", sessions })); } catch {}
-    // In per-project mode, auto-watch the first registered session
-    if (PROJECT_CWD && sessions.length > 0) {
-      const firstSession = sessions[0];
-      browserWatchMap.set(ws, { sessionId: firstSession.sessionId, worktreePath: null });
-      sendBranchDiffAndCommits(ws, firstSession.cwd);
+    browserWatchMap.set(ws, { sessionId: null, targetSessionId: null, worktreePath: null });
+    slog.debug("pidiff_browser_connected", { total: browserClients.size });
+
+    const sessionList = Array.from(sessions.values()).map((e) => e.session);
+    safeBrowserSend(ws, { type: "sessions-list", sessions: sessionList });
+
+    if (projectCwd && sessionList.length > 0) {
+      const first = sessionList[0];
+      browserWatchMap.set(ws, {
+        sessionId: first.sessionId,
+        targetSessionId: first.sessionId,
+        worktreePath: null,
+      });
+      const gen = nextReqGen(ws);
+      void sendBranchDiffAndCommits(ws, first.sessionId, undefined, first.cwd, gen);
     }
-    // Refresh worktrees asynchronously if they drifted while no browser was connected
-    void refreshWorktreesForAllSessions();
-  },
 
-  onBrowserMessage: (ws, parsed) => {
-    // Watch a specific worktree within a session
-    if (parsed.type === "watch-worktree") {
-      const watchInfo = browserWatchMap.get(ws);
-      if (!watchInfo?.sessionId) return;
-      const client = piClients.get(watchInfo.sessionId) as PiClient | undefined;
-      if (!client) return;
-
-      const requestedPath = parsed.worktreePath || client.session.cwd;
-      const reqGen = nextBrowserWatchGen(ws);
-      // Validate: allow known worktree paths (matching logical or canonical paths), session cwd,
-      // or a host-verified same-repo on-disk Podman sandbox (e.g. deep-linked from Statuspage).
-      const allowedPathMap = new Map<string, { canonicalPath: string; displayPath: string }>();
-      const registerAllowed = (displayPath: string) => {
-        const canonicalPath = normalizeFsPath(displayPath);
-        allowedPathMap.set(canonicalPath, { canonicalPath, displayPath });
-        allowedPathMap.set(path.resolve(displayPath), { canonicalPath, displayPath });
-      };
-      registerAllowed(client.session.cwd);
-      for (const w of client.session.worktrees as WorktreeInfo[]) {
-        registerAllowed(w.path);
+    ws.on("message", (rawData: Buffer | string) => {
+      let parsed: any;
+      try {
+        parsed = JSON.parse(typeof rawData === "string" ? rawData : rawData.toString("utf8"));
+      } catch {
+        return;
       }
+      if (!parsed || typeof parsed !== "object") return;
 
-      const resolvedPath = normalizeFsPath(requestedPath);
-      const allowed = allowedPathMap.get(resolvedPath) ?? allowedPathMap.get(path.resolve(requestedPath));
-      if (allowed) {
+      if (parsed.type === "watch") {
+        const watchId = typeof parsed.sessionId === "string" ? parsed.sessionId : null;
+        const entry = watchId ? sessions.get(watchId) : undefined;
+        const gen = nextReqGen(ws);
         browserWatchMap.set(ws, {
-          ...watchInfo,
-          worktreePath: allowed.canonicalPath,
-          displayWorktreePath: allowed.displayPath,
+          sessionId: watchId,
+          targetSessionId: entry ? entry.session.sessionId : watchId,
+          worktreePath: null,
         });
-        slog.debug("browser watching worktree", {
-          worktreePath: allowed.canonicalPath,
-          displayWorktreePath: allowed.displayPath,
-        });
-        sendBranchDiffAndCommits(ws, allowed.canonicalPath, allowed.displayPath);
+        if (entry) {
+          void sendBranchDiffAndCommits(ws, entry.session.sessionId, undefined, entry.session.cwd, gen);
+        }
         return;
       }
 
-      const expectedSessionId = watchInfo.sessionId;
-      void verifyOnDiskPodmanSandboxForClient(client, requestedPath).then((sandbox) => {
-        if (!sandbox) {
-          slog.warn("watch-worktree rejected", { requestedPath, sessionId: expectedSessionId });
+      if (parsed.type === "watch-worktree") {
+        const watchInfo = browserWatchMap.get(ws);
+        if (!watchInfo?.sessionId) return;
+        const watched = sessions.get(watchInfo.sessionId);
+        if (!watched) return;
+
+        const requestedPath = typeof parsed.worktreePath === "string" && parsed.worktreePath
+          ? parsed.worktreePath
+          : watched.session.cwd;
+        const requestedNorm = normalizePathSafe(requestedPath);
+
+        const matchedWt = watched.session.worktrees.find(
+          (w) =>
+            normalizePathSafe(w.path) === requestedNorm ||
+            (w.canonicalPath && normalizePathSafe(w.canonicalPath) === requestedNorm),
+        );
+        const isWatchedRoot =
+          normalizePathSafe(watched.session.cwd) === requestedNorm ||
+          (watched.session.canonicalPath && normalizePathSafe(watched.session.canonicalPath) === requestedNorm);
+
+        const owner = findOwningSessionForWorktree(requestedPath, isWatchedRoot || matchedWt ? watched.session.sessionId : null);
+        if (!owner || (!isWatchedRoot && !matchedWt && owner === watched)) {
+          slog.warn("pidiff_watch_worktree_rejected", { requestedPath, sessionId: watchInfo.sessionId });
           return;
         }
-        if (ws.readyState !== 1) return;
-        if ((browserWatchGen.get(ws) ?? 0) !== reqGen) return;
-        const latestWatch = browserWatchMap.get(ws);
-        if (!latestWatch || latestWatch.sessionId !== expectedSessionId) return;
-        if (piClients.get(expectedSessionId) !== client) return;
 
-        recordOnDiskVerifiedSandbox(sandbox, client.repoKey!);
-        // Use a session-independent watch owner so retained sandboxes keep reporting edits
-        // even if the initial session disconnects while another same-repo session survives.
-        startWatching(ON_DISK_SANDBOX_WATCH_OWNER, sandbox.workspaceDir);
-        syncMergedWorktreesAcrossSessions();
+        const displayPath = matchedWt?.path ?? (isWatchedRoot ? watched.session.cwd : owner.session.cwd);
+        const rpcWorktreePath =
+          normalizePathSafe(owner.session.cwd) === normalizePathSafe(displayPath) ? undefined : displayPath;
+
         browserWatchMap.set(ws, {
-          ...latestWatch,
-          worktreePath: sandbox.workspaceDir,
-          displayWorktreePath: sandbox.displayWorkspacePath,
+          sessionId: watchInfo.sessionId,
+          targetSessionId: owner.session.sessionId,
+          worktreePath: displayPath,
+          displayWorktreePath: displayPath,
         });
-        slog.info("browser watching verified on-disk Podman sandbox", {
-          sessionId: expectedSessionId,
-          workspaceDir: sandbox.workspaceDir,
-          displayWorkspacePath: sandbox.displayWorkspacePath,
-          containerName: sandbox.containerName,
-          peerName: sandbox.cname ?? sandbox.containerName,
+        const gen = nextReqGen(ws);
+        void sendBranchDiffAndCommits(ws, owner.session.sessionId, rpcWorktreePath, displayPath, gen);
+        return;
+      }
+
+      if (parsed.type === "request-diffs") {
+        const watchInfo = browserWatchMap.get(ws);
+        if (!watchInfo?.sessionId) return;
+        const targetId = watchInfo.targetSessionId || watchInfo.sessionId;
+        const target = sessions.get(targetId) ?? sessions.get(watchInfo.sessionId);
+        if (!target) return;
+
+        const displayCwd = watchInfo.displayWorktreePath || watchInfo.worktreePath || target.session.cwd;
+        const rpcWorktreePath =
+          watchInfo.worktreePath && normalizePathSafe(watchInfo.worktreePath) !== normalizePathSafe(target.session.cwd)
+            ? watchInfo.worktreePath
+            : undefined;
+        const resolved = resolveRequestDiffsParams(parsed);
+        if (resolved.rejected) {
+          slog.warn("pidiff_request_diffs_invalid_refs", {
+            targetSessionId: target.session.sessionId,
+            fromRef: parsed.fromRef,
+            toRef: parsed.toRef,
+          });
+          safeBrowserSend(ws, {
+            type: "diff_update",
+            mode: "commits",
+            committed: [],
+            staged: [],
+            unstaged: [],
+            branch: target.session.branch,
+            cwd: displayCwd,
+          });
+          return;
+        }
+
+        const gen = nextReqGen(ws);
+        void fetchDiffChanges(
+          target.session.sessionId,
+          {
+            mode: resolved.mode,
+            worktreePath: rpcWorktreePath,
+            fromRef: resolved.refs?.from,
+            toRef: resolved.refs?.to,
+          },
+          displayCwd,
+        )
+          .then(({ diffPayload }) => {
+            if (ws.readyState === WS_OPEN && (browserRequestGen.get(ws) ?? 0) === gen) {
+              safeBrowserSend(ws, diffPayload);
+            }
+          })
+          .catch((err: any) => {
+            slog.warn("pidiff_request_diffs_failed", {
+              targetSessionId: target.session.sessionId,
+              error: err?.message ?? String(err),
+            });
+            if (err?.code === "peer_offline") {
+              activeHubSessionIds.delete(target.session.sessionId);
+              bumpSessionGen(target.session.sessionId);
+              removeTrackedSession(target.session.sessionId);
+            }
+          });
+        return;
+      }
+
+      if (parsed.type === "request-commits") {
+        const watchInfo = browserWatchMap.get(ws);
+        if (!watchInfo?.sessionId) return;
+        const targetId = watchInfo.targetSessionId || watchInfo.sessionId;
+        const target = sessions.get(targetId) ?? sessions.get(watchInfo.sessionId);
+        if (!target) return;
+
+        const displayCwd = watchInfo.displayWorktreePath || watchInfo.worktreePath || target.session.cwd;
+        const rpcWorktreePath =
+          watchInfo.worktreePath && normalizePathSafe(watchInfo.worktreePath) !== normalizePathSafe(target.session.cwd)
+            ? watchInfo.worktreePath
+            : undefined;
+
+        void wsClient
+          .rpc<DiffCommitsRpcResponse>(
+            "diff",
+            "commits",
+            { count: 30, ...(rpcWorktreePath ? { worktreePath: rpcWorktreePath } : {}) },
+            { targetSessionId: target.session.sessionId },
+          )
+          .then((res) => {
+            safeBrowserSend(ws, { type: "commits-list", commits: res.commits ?? [], cwd: displayCwd });
+          })
+          .catch((err: any) => {
+            slog.warn("pidiff_request_commits_failed", {
+              targetSessionId: target.session.sessionId,
+              error: err?.message ?? String(err),
+            });
+          });
+        return;
+      }
+
+      if (parsed.type === "publish-review") {
+        const sockAddr = browserRemoteAddrMap.get(ws);
+        if (
+          isLoopbackBindAddress(listenAddress) &&
+          !checkLocalClient(sockAddr?.remote, listenAddress, sockAddr?.local)
+        ) {
+          slog.warn("pidiff_publish_review_rejected_nonlocal", {
+            remoteAddress: sockAddr?.remote ?? "unknown",
+          });
+          safeBrowserSend(ws, {
+            type: "publish-review-error",
+            error: "Publishing review comments is restricted to localhost clients when pidiff is bound to loopback.",
+          });
+          return;
+        }
+        const watchInfo = browserWatchMap.get(ws);
+        if (!watchInfo?.sessionId) return;
+        const owner =
+          (watchInfo.worktreePath
+            ? findOwningSessionForWorktree(watchInfo.worktreePath, watchInfo.targetSessionId || watchInfo.sessionId)
+            : null) ??
+          sessions.get(watchInfo.targetSessionId || watchInfo.sessionId) ??
+          sessions.get(watchInfo.sessionId);
+        if (!owner) return;
+
+        const comments = Array.isArray(parsed.comments) ? parsed.comments : [];
+        if (comments.length === 0) return;
+
+        slog.info("pidiff_review_published", {
+          watchedSessionId: watchInfo.sessionId,
+          targetSessionId: owner.session.sessionId,
+          comments: comments.length,
         });
-        sendBranchDiffAndCommits(ws, sandbox.workspaceDir, sandbox.displayWorkspacePath);
-      }).catch((err: unknown) => {
-        slog.error("watch-worktree sandbox validation failed", { requestedPath, sessionId: expectedSessionId, err });
+        void wsClient
+          .rpc(
+            "diff",
+            "review",
+            {
+              comments,
+              ...(typeof parsed.summary === "string" ? { summary: parsed.summary } : {}),
+            },
+            { targetSessionId: owner.session.sessionId },
+          )
+          .catch((err: any) => {
+            slog.warn("pidiff_publish_review_rpc_failed", {
+              targetSessionId: owner.session.sessionId,
+              error: err?.message ?? String(err),
+            });
+            safeBrowserSend(ws, {
+              type: "publish-review-error",
+              error: err?.message ?? "Failed to deliver review comments to peer session.",
+            });
+          });
+      }
+    });
+
+    ws.on("close", () => {
+      browserClients.delete(ws);
+      slog.debug("pidiff_browser_disconnected", { total: browserClients.size });
+      scheduleEmptyShutdownIfNeeded();
+    });
+    ws.on("error", () => {
+      browserClients.delete(ws);
+    });
+  });
+
+  server.on("upgrade", (req: IncomingMessage, socket: any, head: Buffer) => {
+    const url = new URL(req.url || "/", `http://localhost:${actualPort}`);
+
+    if (req.headers.host && !isValidDaemonHostHeader(req.headers.host, listenAddress)) {
+      slog.warn("pidiff_rejected_upgrade_host", { host: req.headers.host, pathname: url.pathname });
+      socket.write("HTTP/1.1 403 Forbidden\r\n\r\n");
+      socket.destroy();
+      return;
+    }
+
+    const origin = req.headers.origin || "";
+    if (origin && !isAllowedDaemonOrigin(origin, req.headers.host, listenAddress)) {
+      slog.warn("pidiff_rejected_upgrade_origin", { origin, pathname: url.pathname });
+      socket.write("HTTP/1.1 403 Forbidden\r\n\r\n");
+      socket.destroy();
+      return;
+    }
+
+    if (url.pathname === "/ws/browser") {
+      browserWss.handleUpgrade(req, socket, head, (ws: any) => {
+        browserWss.emit("connection", ws, req);
       });
       return;
     }
 
-    // Request diffs for watched session
-    if (parsed.type === "request-diffs") {
-      const watchInfo = browserWatchMap.get(ws);
-      if (!watchInfo?.sessionId) return;
-      const client = piClients.get(watchInfo.sessionId);
-      if (!client) return;
-
-      const cwd = watchInfo.worktreePath || client.session.cwd;
-      const displayCwd = watchInfo.displayWorktreePath || watchInfo.worktreePath || client.session.cwd;
-      const resolved = resolveRequestDiffsParams(parsed);
-      if (resolved.rejected) {
-        slog.warn("request-diffs rejected invalid commit refs", {
-          cwd,
-          displayCwd,
-          fromRef: parsed.fromRef,
-          toRef: parsed.toRef,
-        });
-        const payload = buildDiffPayload(cwd, "commits", undefined, displayCwd);
-        try { ws.send(JSON.stringify(payload)); } catch {}
-        return;
-      }
-      slog.debug("request-diffs", { cwd, displayCwd, mode: resolved.mode, fromRef: resolved.refs?.from, toRef: resolved.refs?.to });
-      const payload = buildDiffPayload(cwd, resolved.mode, resolved.refs, displayCwd);
-      try { ws.send(JSON.stringify(payload)); } catch {}
-      return;
-    }
-
-    // Request commits
-    if (parsed.type === "request-commits") {
-      const watchInfo = browserWatchMap.get(ws);
-      if (!watchInfo?.sessionId) return;
-      const client = piClients.get(watchInfo.sessionId);
-      if (!client) return;
-
-      const cwd = watchInfo.worktreePath || client.session.cwd;
-      const displayCwd = watchInfo.displayWorktreePath || watchInfo.worktreePath || client.session.cwd;
-      const commits = getLog(cwd, 30);
-      try { ws.send(JSON.stringify({ type: "commits-list", commits, cwd: displayCwd })); } catch {}
-      return;
-    }
-
-    // Publish review comments → restricted strictly to local host clients so non-loopback
-    // diff viewers remain read-only and cannot inject prompts into interactive Pi sessions.
-    if (parsed.type === "publish-review") {
-      const sockAddr = browserRemoteAddrMap.get(ws);
-      if (!isLocalHostClient(sockAddr?.remote, listenAddress, sockAddr?.local)) {
-        slog.warn("publish-review rejected for non-local browser client", {
-          remoteAddress: sockAddr?.remote ?? "unknown",
-        });
-        try {
-          ws.send(JSON.stringify({
-            type: "publish-review-error",
-            error: "Publishing review comments is restricted to localhost clients.",
-          }));
-        } catch {}
-        return;
-      }
-      const watchInfo = browserWatchMap.get(ws);
-      if (!watchInfo?.sessionId) return;
-      const targetClient =
-        (typeof watchInfo.worktreePath === "string" && watchInfo.worktreePath
-          ? findOwningClientForWorktree(watchInfo.worktreePath)
-          : null) ?? (piClients.get(watchInfo.sessionId) as PiClient | undefined);
-      if (targetClient?.ws) {
-        slog.info("review published", {
-          watchedSessionId: watchInfo.sessionId,
-          targetSessionId: targetClient.session.sessionId,
-          worktreePath: watchInfo.worktreePath ?? null,
-          comments: parsed.comments?.length || 0,
-        });
-        try { targetClient.ws.send(JSON.stringify(parsed)); } catch {}
-      }
-      return;
-    }
-  },
-});
-
-// ── Change detection — notify browsers ──────────────────────────────
-
-// ── File watcher (chokidar) ─ real-time change detection ───────────────
-
-function notifyWatchingBrowsers(sessionId: string, changedWorktrees: string[]): void {
-  const changedCanonical = new Set(changedWorktrees.map((p) => normalizeFsPath(p)));
-  // Include any matching logical display paths (e.g. symlinked ~/.pi/sandboxes/...) alongside
-  // canonical paths so browsers match stale tabs regardless of Stow/symlinked home dirs.
-  const reportedSet = new Set(changedWorktrees);
-  for (const entry of onDiskVerifiedSandboxes.values()) {
-    if (changedCanonical.has(normalizeFsPath(entry.canonicalPath))) {
-      reportedSet.add(entry.worktree.path);
-    }
-  }
-  for (const client of piClients.values() as Iterable<PiClient>) {
-    for (const wt of client.session.worktrees) {
-      if (changedCanonical.has(normalizeFsPath(wt.path))) {
-        reportedSet.add(wt.path);
-      }
-    }
-  }
-  const reportedWorktrees = Array.from(reportedSet);
-  sendToMatchingBrowsers(
-    (_browser, watchInfo) => {
-      if (!watchInfo?.sessionId) return false;
-      if (watchInfo.sessionId === sessionId) return true;
-      if (typeof watchInfo.worktreePath === "string" && changedCanonical.has(normalizeFsPath(watchInfo.worktreePath))) {
-        return true;
-      }
-      const watchedClient = piClients.get(watchInfo.sessionId) as PiClient | undefined;
-      return Boolean(watchedClient?.session.worktrees.some((wt) => changedCanonical.has(normalizeFsPath(wt.path))));
-    },
-    { type: "status_changed", sessionId, changedWorktrees: reportedWorktrees },
-  );
-}
-
-let _chokidar: any = null;
-import("chokidar").then(m => { _chokidar = m; log("chokidar loaded"); }).catch(e => log(`chokidar load failed: ${e.message}`));
-const activeWatchers = new Map<string, { watcher: any; debounceTimer: ReturnType<typeof setTimeout> | null }>();
-
-const chokidarRetries = new Map<string, number>();
-const MAX_CHOKIDAR_RETRIES = 10;
-
-/** Gitignored paths for chokidar: whole top-level dirs plus nested prefixes. */
-function getGitIgnoredDirs(worktreePath: string): GitIgnoredWatchFilter {
-  try {
-    const filter = readGitIgnoredDirs(GIT_BIN, worktreePath);
-    slog.info("gitignored watch filter", { worktreePath, topLevel: [...filter.topLevel].join(",") || "(none)", nested: filter.nested.length });
-    return filter;
-  } catch (e: any) {
-    slog.error("getGitIgnoredDirs failed", { worktreePath, err: e.message });
-    return { topLevel: new Set(), nested: [] };
-  }
-}
-
-function startWatching(sessionId: string, worktreePath: string) {
-  const retryKey = `${sessionId}:${worktreePath}`;
-  if (!_chokidar) {
-    const retries = chokidarRetries.get(retryKey) || 0;
-    if (retries >= MAX_CHOKIDAR_RETRIES) {
-      slog.error("chokidar failed to load", { worktreePath, retries: MAX_CHOKIDAR_RETRIES });
-      return;
-    }
-    chokidarRetries.set(retryKey, retries + 1);
-    setTimeout(() => startWatching(sessionId, worktreePath), 1000 * Math.min(retries + 1, 5));
-    return;
-  }
-  chokidarRetries.delete(retryKey);
-  const key = `${sessionId}:${worktreePath}`;
-  if (activeWatchers.has(key)) {
-    slog.debug("startWatching already active", { worktreePath });
-    return;
-  }
-
-  let gitIgnoredDirs = getGitIgnoredDirs(worktreePath);
-  slog.info("starting chokidar watch", { worktreePath });
-
-  const watcher = _chokidar.watch(worktreePath, {
-    ignoreInitial: true,
-    persistent: true,
-    ignored: (filePath: string) => {
-      const rel = path.relative(worktreePath, filePath);
-      if (rel === "") return false;
-      if (rel.startsWith("..")) return true;
-      const relPosix = rel.split(path.sep).join("/");
-      return isGitIgnoredRelPath(relPosix, gitIgnoredDirs);
-    },
-    depth: 20,
+    socket.write("HTTP/1.1 404 Not Found\r\n\r\n");
+    socket.destroy();
   });
 
-  const state = { watcher, debounceTimer: null as ReturnType<typeof setTimeout> | null, gitignoreWatcher: null as any };
-  activeWatchers.set(key, state);
+  const pingInterval = setInterval(() => {
+    for (const ws of browserClients) {
+      if (ws.readyState === WS_OPEN) {
+        try { ws.ping(); } catch {}
+      }
+    }
+  }, BROWSER_PING_MS);
+  if (typeof pingInterval.unref === "function") pingInterval.unref();
 
-  const onChange = () => {
-    if (state.debounceTimer) clearTimeout(state.debounceTimer);
-    state.debounceTimer = setTimeout(() => {
-      state.debounceTimer = null;
-      notifyWatchingBrowsers(sessionId, [worktreePath]);
-    }, 500);
+  let cleanupPidFile: (() => void) | null = null;
+  if (opts.registerPidFile) {
+    if (projectCwd) {
+      const runDir = path.join(projectCwd, ".pi", "run");
+      const legacyRunDir = path.join(projectCwd, ".pi", "tmp");
+      const probeHost = resolveLocalProbeHost(listenAddress);
+      const existingLock = readLockfile(runDir, legacyRunDir);
+      if (existingLock && existingLock.pid !== process.pid && (existingLock.pid === null || isPidAlive(existingLock.pid))) {
+        const livePort = await findRunningPidiffPort(runDir, legacyRunDir, existingLock.port, (p) =>
+          checkHealth(p, probeHost),
+        );
+        if (livePort) {
+          const dupErr = new Error(`pidiff-server already running on port ${livePort}`) as Error & { code: string; existingPort: number; existingPid: number | null };
+          dupErr.code = "PIDIFF_ALREADY_RUNNING";
+          dupErr.existingPort = livePort;
+          dupErr.existingPid = existingLock.pid;
+          throw dupErr;
+        }
+      }
+    }
+    cleanupPidFile = registerServerPidFile(projectCwd, (m) => slog.debug(m));
+    process.on("exit", cleanupPidFile);
+  }
+
+  await new Promise<void>((resolve, reject) => {
+    const onError = (err: Error) => {
+      server.off("listening", onListening);
+      reject(err);
+    };
+    const onListening = () => {
+      server.off("error", onError);
+      const addr = server.address();
+      if (addr && typeof addr === "object") {
+        actualPort = addr.port;
+      }
+      resolve();
+    };
+    server.once("error", onError);
+    server.once("listening", onListening);
+    server.listen(requestedPort, listenAddress);
+  });
+
+  wsClient.connect();
+  slog.info("pidiff_server_listening", {
+    port: actualPort,
+    bind: listenAddress,
+    projectCwd: projectCwd || "(all)",
+    wsHubUrl,
+  });
+
+  const stop = async (): Promise<void> => {
+    if (stopped) return;
+    stopped = true;
+    cancelEmptyShutdown();
+    clearInterval(pingInterval);
+    wsClient.close();
+    for (const ws of browserClients) {
+      try { ws.close(1001, "Server shutting down"); } catch {}
+    }
+    browserClients.clear();
+    await new Promise<void>((resolve) => {
+      browserWss.close(() => {
+        server.close(() => resolve());
+      });
+    });
+    if (cleanupPidFile) {
+      cleanupPidFile();
+      cleanupPidFile = null;
+    }
   };
 
-  watcher.on("add", onChange);
-  watcher.on("change", onChange);
-  watcher.on("unlink", onChange);
-  watcher.on("addDir", onChange);
-  watcher.on("unlinkDir", onChange);
+  if (opts.registerSignalHandlers) {
+    const onSignal = (sig: string) => {
+      slog.info("pidiff_server_signal", { signal: sig });
+      void stop().finally(() => process.exit(0));
+    };
+    process.once("SIGTERM", () => onSignal("SIGTERM"));
+    process.once("SIGINT", () => onSignal("SIGINT"));
+  }
 
-  // Watch .gitignore files for changes and refresh ignored dirs.
-  // Note: refreshing gitIgnoredDirs only affects event filtering for future changes.
-  // Chokidar won't start watching previously-ignored dirs that become un-ignored,
-  // and won't release watchers for newly-ignored dirs (they just get filtered).
-  // A pidiff restart is needed for full gitignore changes to take effect.
-  const gitignoreFiles = [path.join(worktreePath, ".gitignore")];
-  const globalGitignore = resolveHostGlobalGitignore({ gitBin: GIT_BIN, logger: slog });
-  if (globalGitignore) gitignoreFiles.push(globalGitignore);
-
-  try {
-    const gitignoreWatcher = _chokidar.watch(gitignoreFiles, {
-      ignoreInitial: true,
-      persistent: true,
-    });
-    gitignoreWatcher.on("change", () => {
-      slog.info("gitignore changed, refreshing ignored dirs", { worktreePath });
-      gitIgnoredDirs = getGitIgnoredDirs(worktreePath);
-    });
-    state.gitignoreWatcher = gitignoreWatcher;
-  } catch (e: any) { slog.warn("gitignore watcher setup failed", { err: e.message }); }
+  return {
+    port: actualPort,
+    bind: listenAddress,
+    wsClient,
+    getSessions: () => Array.from(sessions.values()).map((e) => e.session),
+    stop,
+  };
 }
 
-function stopWatching(sessionId: string, worktreePath: string) {
-  const key = `${sessionId}:${worktreePath}`;
-  const state = activeWatchers.get(key);
-  if (state) {
-    log(`stopping chokidar watch: ${worktreePath}`);
-    if (state.debounceTimer) clearTimeout(state.debounceTimer);
-    state.watcher.close();
-    if (state.gitignoreWatcher) state.gitignoreWatcher.close();
-    activeWatchers.delete(key);
+function isDirectExecution(): boolean {
+  if (!process.argv[1]) return false;
+  const selfPath = fileURLToPath(import.meta.url);
+  try {
+    return fs.realpathSync(process.argv[1]) === fs.realpathSync(selfPath);
+  } catch {
+    return path.resolve(process.argv[1]) === selfPath;
   }
 }
 
-function stopAllWatchers(sessionId: string) {
-  for (const [key, state] of activeWatchers) {
-    if (key.startsWith(`${sessionId}:`)) {
-      if (state.debounceTimer) clearTimeout(state.debounceTimer);
-      state.watcher.close();
-      if (state.gitignoreWatcher) state.gitignoreWatcher.close();
-      activeWatchers.delete(key);
+if (isDirectExecution()) {
+  void startPidiffServer({
+    registerPidFile: true,
+    registerSignalHandlers: true,
+    autoExitWhenEmpty: true,
+  }).catch(async (err: any) => {
+    if (err?.code === "PIDIFF_ALREADY_RUNNING") {
+      slog.info("pidiff_server_already_running", {
+        port: err.existingPort ?? null,
+        existingPid: err.existingPid ?? null,
+      });
+      process.exit(0);
     }
-  }
-}
-
-// Periodically refresh worktree list asynchronously (skipped when no browser is connected)
-let worktreeRefreshInFlight = false;
-async function refreshWorktreesForAllSessions(): Promise<void> {
-  if (worktreeRefreshInFlight || piClients.size === 0) return;
-  worktreeRefreshInFlight = true;
-  try {
-    for (const [sessionId, client] of [...(piClients.entries() as Iterable<[string, PiClient]>)]) {
-      try {
-        const freshRaw = await getWorktreesAsync(client.session.cwd);
-        if (piClients.get(sessionId) !== client) continue;
-        const sandbox = client.session.sandbox === "podman"
-          ? inspectVerifiedPodmanSandbox(client.session.cwd)
-          : null;
-        const freshOwn = tagOwnWorktrees(client.session.cwd, client.session.branch, freshRaw, sandbox);
-        if (worktreesFingerprint(client.ownWorktrees) !== worktreesFingerprint(freshOwn)) {
-          // Start/stop watchers for new/removed own worktrees
-          const oldPaths = new Set(client.ownWorktrees.map((w: WorktreeInfo) => w.path));
-          const newPaths = new Set(freshOwn.map((w) => w.path));
-          for (const wt of freshOwn) {
-            if (!oldPaths.has(wt.path)) startWatching(sessionId, wt.path);
-          }
-          for (const wt of client.ownWorktrees) {
-            if (!newPaths.has(wt.path)) stopWatching(sessionId, wt.path);
-          }
-          client.ownWorktrees = freshOwn;
-        }
-      } catch (e: any) { slog.warn("worktreeRefresh error", { sessionId, err: e?.message }); }
-    }
-    // Revalidate and refresh any on-disk verified Podman sandboxes so deleted/tampered
-    // or re-targeted sandboxes are dropped and branch/head changes stay up to date.
-    for (const [key, entry] of [...onDiskVerifiedSandboxes.entries()]) {
-      const stillValid = inspectVerifiedPodmanSandbox(entry.canonicalPath);
-      const stillSameRepo = stillValid
-        ? (PROJECT_CWD
-            ? await repoCheckoutMatcher.matchesAsync(stillValid.workspaceDir)
-            : resolveGitCommonDir(GIT_BIN, stillValid.sourceCwd) === entry.repoKey)
-        : false;
-      if (!stillValid || !stillSameRepo) {
-        onDiskVerifiedSandboxes.delete(key);
-        stopOnDiskSandboxWatchers(entry.canonicalPath);
-        continue;
+    if (err?.code === "EADDRINUSE") {
+      const port = parseInt(process.env.PI_PIDIFF_PORT || "", 10) || DEFAULT_PORT;
+      const bind =
+        parseBindAddress(
+          parseBindArgFromArgv(process.argv, process.env.PI_WS_BIND || process.env.PI_PIDIFF_BIND, DEFAULT_BIND_ADDRESS),
+        ) ?? DEFAULT_BIND_ADDRESS;
+      if (await checkHealth(port, resolveLocalProbeHost(bind))) {
+        slog.info("pidiff_server_already_running", { port, bind });
+        process.exit(0);
       }
-      const freshRaw = await getWorktreesAsync(stillValid.workspaceDir);
-      const primary = freshRaw[0];
-      entry.worktree = {
-        ...entry.worktree,
-        path: stillValid.displayWorkspacePath,
-        branch: primary?.branch || getBranch(stillValid.workspaceDir) || "(unknown)",
-        head: primary?.head || getHead(stillValid.workspaceDir),
-      };
     }
-    syncMergedWorktreesAcrossSessions();
-  } finally {
-    worktreeRefreshInFlight = false;
-  }
+    slog.error("pidiff_server_fatal", { error: err?.message ?? String(err) });
+    process.exit(1);
+  });
 }
-
-const worktreeRefreshInterval = setInterval(() => {
-  if (browserClients.size === 0) return;
-  void refreshWorktreesForAllSessions();
-}, 10000);
-if (worktreeRefreshInterval.unref) worktreeRefreshInterval.unref();
-
-// ── Start ───────────────────────────────────────────────────────────
-
-// Write PID file for lockfile-based management (before start so /pidiff stop works during startup)
-// and remove it on exit. Control files live in .pi/run; dead pre-#1020 .pi/tmp copies are cleaned (#1020).
-const cleanupPidFile = registerServerPidFile(PROJECT_CWD, (msg) => log(msg));
-process.on("exit", cleanupPidFile);
-
-start();
