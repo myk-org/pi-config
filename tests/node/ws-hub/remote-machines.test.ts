@@ -1785,6 +1785,112 @@ describe("per-machine provisioning, auth revocation, remote-hub guard, and remot
     assert.equal(spawnCalls, 0);
   });
 
+  function registerPiWsExecutor(
+    probeHealthFn: () => Promise<any>,
+  ): (action: string, ctx: any, opts?: any) => Promise<any> {
+    const prevSubagentChild = process.env.PI_SUBAGENT_CHILD;
+    const prevOneshot = process.env.PI_ONESHOT;
+    delete process.env.PI_SUBAGENT_CHILD;
+    delete process.env.PI_ONESHOT;
+
+    const eventHandlers = new Map<string, Array<(...args: any[]) => any>>();
+    const daemonExecutors = new Map<string, (action: string, ctx: any, opts?: any) => Promise<any>>();
+    const fakePi = {
+      on(event: string, fn: (...args: any[]) => any) {
+        const list = eventHandlers.get(event) ?? [];
+        list.push(fn);
+        eventHandlers.set(event, list);
+      },
+      registerCommand() {},
+      sendMessage() {},
+      sendUserMessage() {},
+      events: {
+        on() {},
+        emit(ev: string, payload: any) {
+          if (ev === "daemon:register-handler" && payload?.name && typeof payload?.execute === "function") {
+            daemonExecutors.set(payload.name, payload.execute);
+          }
+        },
+      },
+    } as any;
+
+    registerWsHub(fakePi, {
+      probeHealthFn,
+      spawnDaemonFn: () => {},
+      stopProcessFn: () => false,
+    });
+    cleanupCallbacks.push(() => {
+      for (const fn of eventHandlers.get("session_shutdown") ?? []) fn();
+      if (prevSubagentChild === undefined) delete process.env.PI_SUBAGENT_CHILD;
+      else process.env.PI_SUBAGENT_CHILD = prevSubagentChild;
+      if (prevOneshot === undefined) delete process.env.PI_ONESHOT;
+      else process.env.PI_ONESHOT = prevOneshot;
+    });
+
+    const exec = daemonExecutors.get("pi-ws");
+    assert.ok(exec);
+    return exec;
+  }
+
+  it("pi-ws status omits plaintext pi_ws_hub_token for both stopped and running states", async () => {
+    const tmp = makeTmpDir("pi-ws-status-redact-");
+    const globalPath = path.join(tmp, "global-settings.json");
+    setGlobalSettingsPath(globalPath);
+    clearSettingsCache();
+    const secretToken = "pihub_status_plaintext_secret_9876"; // pragma: allowlist secret — synthetic test sentinel
+    assert.equal(updateSetting(tmp, "global", "pi_ws_hub_token", secretToken).ok, true);
+    clearSettingsCache();
+
+    let running = false;
+    const piWsExec = registerPiWsExecutor(async () =>
+      running
+        ? {
+            ok: true,
+            status: "ok",
+            port: 19192,
+            bind: "127.0.0.1",
+            pid: 4242,
+            sessions: 1,
+            peers: 1,
+            clients: 0,
+            domains: ["coms"],
+            protocolVersion: 1,
+          }
+        : null,
+    );
+    const fakeCtx = { cwd: tmp, hasUI: false };
+
+    const stoppedRes = await piWsExec("status", fakeCtx, { notifyProgress: false });
+    assert.equal(stoppedRes.ok, true);
+    assert.equal(stoppedRes.running, false);
+    assert.equal(stoppedRes.text.includes(secretToken), false);
+    assert.ok(stoppedRes.text.includes("configured"));
+
+    running = true;
+    const runningRes = await piWsExec("status", fakeCtx, { notifyProgress: false });
+    assert.equal(runningRes.ok, true);
+    assert.equal(runningRes.running, true);
+    assert.equal(runningRes.text.includes(secretToken), false);
+    assert.ok(runningRes.text.includes("configured"));
+  });
+
+  it("pi-ws status is read-only when pi_ws_hub_token is unset and does not write global settings", async () => {
+    const tmp = makeTmpDir("pi-ws-status-unset-");
+    const globalPath = path.join(tmp, "global-settings.json");
+    setGlobalSettingsPath(globalPath);
+    clearSettingsCache();
+
+    const piWsExec = registerPiWsExecutor(async () => null);
+    const fakeCtx = { cwd: tmp, hasUI: false };
+
+    const res = await piWsExec("status", fakeCtx, { notifyProgress: false });
+    assert.equal(res.ok, true);
+    assert.equal(res.running, false);
+    assert.ok(res.text.includes("unset"));
+    assert.equal(fs.existsSync(globalPath), false);
+    assert.equal(getSetting(tmp, "pi_ws_hub_token"), "");
+  });
+
   it("startPidiffServer attaches remoteAttachCommand for configured remote peers with loopback-only identityFile", async () => {
     const tmp = makeTmpDir("pi-pidiff-remote-attach-");
     const globalPath = path.join(tmp, "global-settings.json");

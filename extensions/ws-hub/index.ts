@@ -54,7 +54,7 @@ import {
   publishedWsHubRpcHandlers,
   resolveBridgeSessionKey,
 } from "../shared/session-bridge.js";
-import { ensurePiWsHubToken, getRemoteHubConfig, getSetting, isRemoteHubMode } from "../orchestrator/project-settings.js";
+import { getPiWsHubToken, getRemoteHubConfig, getSetting, isRemoteHubMode } from "../orchestrator/project-settings.js";
 import { tryResolveMainCheckoutRoot } from "../orchestrator/utils.js";
 
 const log = createLogger("ws-hub");
@@ -1081,16 +1081,16 @@ export function registerWsHub(pi: ExtensionAPI, opts: WsHubExtensionOptions = {}
 
     if (action === "status") {
       const detected = await detectRunning(cwd);
-      const hubToken = ensurePiWsHubToken(cwd);
+      const hasHubToken = Boolean(getPiWsHubToken(cwd));
       if (!detected) {
         const port = resolveConfiguredPort(cwd);
         const bind = resolveConfiguredBind(cwd);
-        const text = `pi-ws-server is stopped (configured: ${bind}:${port}; hub token: ${hubToken}).`;
+        const text = `pi-ws-server is stopped (configured: ${bind}:${port}; hub token: ${hasHubToken ? "configured (view in /coms-machines or /pi-config-settings)" : "unset"}).`;
         return { ok: true, running: false, connected: false, port: null, text };
       }
       const h = detected.health;
       const url = resolveReachableUrl({ bind: h.bind, port: h.port }).url;
-      const text = `pi-ws-server is running at ${url} (bind ${h.bind}, pid ${h.pid ?? "?"}, sessions=${h.sessions}, peers=${h.peers}, clients=${h.clients}, connected=${Boolean(client?.isConnected())}; hub token: ${hubToken}).`;
+      const text = `pi-ws-server is running at ${url} (bind ${h.bind}, pid ${h.pid ?? "?"}, sessions=${h.sessions}, peers=${h.peers}, clients=${h.clients}, connected=${Boolean(client?.isConnected())}; hub token: ${hasHubToken ? "configured (view in /coms-machines or /pi-config-settings)" : "unset"}).`;
       return {
         ok: true,
         running: true,
