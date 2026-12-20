@@ -37,8 +37,13 @@ export interface TestComsHub {
 	stop(): Promise<void>;
 }
 
-export async function startTestComsHub(): Promise<TestComsHub> {
-	const server = await startPiWsServer({ port: 0, lockfilePath: null, comsQueuePath: null });
+export async function startTestComsHub(opts: { bind?: string } = {}): Promise<TestComsHub> {
+	const server = await startPiWsServer({
+		port: 0,
+		...(opts.bind ? { bind: opts.bind } : {}),
+		lockfilePath: null,
+		comsQueuePath: null,
+	});
 	const wsPeerUrl = `ws://127.0.0.1:${server.port}/ws/peer`;
 	const httpBaseUrl = `http://127.0.0.1:${server.port}`;
 	const openClients = new Set<WsHubClient>();
@@ -117,12 +122,12 @@ export async function startTestComsHub(): Promise<TestComsHub> {
  * Register file-scoped `before`/`after` hooks that spin up one ephemeral in-process
  * `pi-ws-server` and point `PI_WS_URL` at it (restoring the prior value on exit).
  */
-export function useTestComsHub(): { getHub: () => TestComsHub } {
+export function useTestComsHub(opts: { bind?: string } = {}): { getHub: () => TestComsHub } {
 	let hub: TestComsHub | null = null;
 	let prevWsUrl: string | undefined;
 	before(async () => {
 		prevWsUrl = process.env.PI_WS_URL;
-		hub = await startTestComsHub();
+		hub = await startTestComsHub(opts);
 		setActiveTestWsHubUrl(hub.wsPeerUrl);
 		process.env.PI_WS_URL = hub.wsPeerUrl;
 	});

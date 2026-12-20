@@ -275,21 +275,44 @@ describe("COMS peer matching & cleanup guards (#1316)", () => {
     }
   });
 
-  it("returns empty verified result cleanly when pi-ws-server is unconfigured or unreachable", async () => {
+  it("returns unverified result when pi-ws-server is unconfigured", async () => {
     const unconfigured = await inspectLiveComsPeers("/repo", {
       env: { NODE_TEST_CONTEXT: "1" },
       strict: true,
     });
-    assert.equal(unconfigured.verified, true);
+    assert.equal(unconfigured.verified, false);
     assert.deepEqual(unconfigured.peers, []);
+    assert.ok(unconfigured.error);
+  });
 
+  it("returns unverified result when pi-ws-server is unreachable", async () => {
     const unreachable = await inspectLiveComsPeers("/repo", {
       wsHubUrl: "ws://127.0.0.1:1",
       timeoutMs: 300,
       strict: true,
     });
-    assert.equal(unreachable.verified, true);
+    assert.equal(unreachable.verified, false);
     assert.deepEqual(unreachable.peers, []);
+    assert.ok(unreachable.error);
+  });
+
+  it("returns unverified result when /api/peers responds with non-200 status", async () => {
+    const srv = http.createServer((_req, res) => {
+      res.writeHead(503, { "content-type": "application/json" });
+      res.end(JSON.stringify({ error: "unavailable" }));
+    });
+    await new Promise<void>((resolve) => srv.listen(0, "127.0.0.1", resolve));
+    const port = (srv.address() as { port: number }).port;
+    try {
+      const res = await inspectLiveComsPeers("/repo", {
+        wsHubUrl: `ws://127.0.0.1:${port}`,
+      });
+      assert.equal(res.verified, false);
+      assert.deepEqual(res.peers, []);
+      assert.match(res.error ?? "", /http_503/);
+    } finally {
+      await new Promise<void>((resolve) => srv.close(() => resolve()));
+    }
   });
 
   it("marks malformed /api/peers responses as unverified in strict mode", async () => {

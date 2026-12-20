@@ -413,6 +413,14 @@ export declare function resolveImageForSpawn(opts?: Record<string, any>): Resolv
 export declare function resolveImageForSpawnAsync(opts?: Record<string, any>): Promise<ResolveImageForSpawnResult>;
 export declare function runPeerImageBuildWorker(opts: Record<string, any>): { ok: boolean; skipped: boolean; targetTag: string; logPath: string; error?: string };
 export declare function isCliEntrypoint(argv1: string | undefined, moduleUrl?: string): boolean;
+export declare function isLoopbackBindAddress(bind: unknown): boolean;
+export declare function validatePodmanWsHubBind(
+  wsHubTarget: { bind: string; port: number } | null | undefined,
+): { ok: true } | { ok: false; bind: string; error: string };
+export declare function revokeHostPiWsPeerToken(
+  target: { probeHost: string; port: number } | null | undefined,
+  tokenId: string,
+): Promise<boolean>;
 export declare function requestHostPiWsPeerShutdown(
   target: { probeHost: string; port: number } | null | undefined,
   opts?: {

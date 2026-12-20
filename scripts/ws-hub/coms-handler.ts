@@ -34,7 +34,9 @@ const log = createLogger("pi-ws-coms");
 
 const MAX_SEEN_MSG_IDS = 5_000;
 const SEEN_MSG_TTL_MS = 24 * 60 * 60 * 1_000;
+const QUEUE_TTL_MS = 24 * 60 * 60 * 1_000;
 const MAX_QUEUE_PER_PEER = 500;
+const MAX_OFFLINE_TARGETS = 200;
 const MAX_HTTP_BODY_BYTES = 32 * 1024;
 const PREVIEW_TTL_MS = 5 * 60 * 1_000;
 const MAX_CONFIRM_TITLE_CHARS = 4_096;
@@ -129,6 +131,7 @@ interface PersistedComsQueueState {
   replyQueues: Record<string, QueuedComsReply[]>;
   seenMsgIds: SeenMsgRecord[];
   replyRoutes: Array<{ msg_id: string; senderSessionId: string; targetSessionId: string; createdAt: number }>;
+  knownPeers?: Array<{ sessionId: string; lastSeenAt: number }>;
 }
 
 interface StoredComsPeer {
@@ -293,6 +296,7 @@ export function createComsHandler(opts: ComsHandlerOptions): ComsDomainHandler {
 
   const peersBySession = new Map<string, StoredComsPeer>();
   const baseSessions = new Map<string, WsHubSessionRecord>();
+  const knownPeers = new Map<string, number>();
   const queues = new Map<string, QueuedComsMessage[]>();
   const replyQueues = new Map<string, QueuedComsReply[]>();
   const seenMsgIds = new Map<string, SeenMsgRecord>();
@@ -300,8 +304,37 @@ export function createComsHandler(opts: ComsHandlerOptions): ComsDomainHandler {
   const flushingSessions = new Set<string>();
   const queuePreviews = new Map<string, HubQueuePreview>();
 
+  function requirePeerCaller(ctx: WsHubRpcContext, action: string): string {
+    if (ctx.callerRole !== "peer" || !ctx.callerSessionId) {
+      throw makeRpcError("unauthorized", `${action} requires an authenticated /ws/peer session`);
+    }
+    return ctx.callerSessionId;
+  }
+
   function pruneOldRecords(): void {
     const cutoff = now() - SEEN_MSG_TTL_MS;
+    const queueCutoff = now() - QUEUE_TTL_MS;
+    for (const [sid, list] of queues) {
+      const fresh = list.filter((m) => {
+        const ts = Date.parse(m.queued_at || m.timestamp);
+        return !Number.isFinite(ts) || ts >= queueCutoff;
+      });
+      if (fresh.length === 0) queues.delete(sid);
+      else if (fresh.length !== list.length) queues.set(sid, fresh);
+    }
+    for (const [sid, list] of replyQueues) {
+      const fresh = list.filter((r) => {
+        const ts = Date.parse(r.timestamp);
+        return !Number.isFinite(ts) || ts >= queueCutoff;
+      });
+      if (fresh.length === 0) replyQueues.delete(sid);
+      else if (fresh.length !== list.length) replyQueues.set(sid, fresh);
+    }
+    for (const [sid, lastSeenAt] of knownPeers) {
+      if (!peersBySession.has(sid) && !queues.has(sid) && !replyQueues.has(sid) && lastSeenAt < queueCutoff) {
+        knownPeers.delete(sid);
+      }
+    }
     for (const [key, rec] of seenMsgIds) {
       if (rec.acceptedAt < cutoff) seenMsgIds.delete(key);
     }
@@ -324,8 +357,8 @@ export function createComsHandler(opts: ComsHandlerOptions): ComsDomainHandler {
     }
   }
 
-  function persistState(): void {
-    if (!queueStorePath) return;
+  function persistState(): boolean {
+    if (!queueStorePath) return true;
     pruneOldRecords();
     const state: PersistedComsQueueState = {
       version: 1,
@@ -342,14 +375,20 @@ export function createComsHandler(opts: ComsHandlerOptions): ComsDomainHandler {
         targetSessionId: r.targetSessionId,
         createdAt: r.createdAt,
       })),
+      knownPeers: Array.from(knownPeers.entries()).map(([sessionId, lastSeenAt]) => ({
+        sessionId,
+        lastSeenAt,
+      })),
     };
     try {
       writeJsonAtomic(queueStorePath, state);
+      return true;
     } catch (err: any) {
-      log.warn("coms_queue_persist_failed", {
+      log.error("coms_queue_persist_failed", {
         queueStorePath,
         error: err?.message ?? String(err),
       });
+      return false;
     }
   }
 
@@ -359,17 +398,28 @@ export function createComsHandler(opts: ComsHandlerOptions): ComsDomainHandler {
     try {
       const raw = JSON.parse(fs.readFileSync(queueStorePath, "utf8")) as Partial<PersistedComsQueueState>;
       if (!raw || typeof raw !== "object") return;
+      if (Array.isArray(raw.knownPeers)) {
+        for (const kp of raw.knownPeers) {
+          if (kp && typeof kp.sessionId === "string" && kp.sessionId) {
+            knownPeers.set(kp.sessionId, typeof kp.lastSeenAt === "number" ? kp.lastSeenAt : now());
+          }
+        }
+      }
       if (raw.queues && typeof raw.queues === "object") {
         for (const [sid, list] of Object.entries(raw.queues)) {
+          if (queues.size >= MAX_OFFLINE_TARGETS) break;
           if (Array.isArray(list) && list.length > 0) {
             queues.set(sid, list.slice(0, MAX_QUEUE_PER_PEER));
+            if (!knownPeers.has(sid)) knownPeers.set(sid, now());
           }
         }
       }
       if (raw.replyQueues && typeof raw.replyQueues === "object") {
         for (const [sid, list] of Object.entries(raw.replyQueues)) {
+          if (replyQueues.size >= MAX_OFFLINE_TARGETS) break;
           if (Array.isArray(list) && list.length > 0) {
             replyQueues.set(sid, list.slice(0, MAX_QUEUE_PER_PEER));
+            if (!knownPeers.has(sid)) knownPeers.set(sid, now());
           }
         }
       }
@@ -487,82 +537,100 @@ export function createComsHandler(opts: ComsHandlerOptions): ComsDomainHandler {
     flushingSessions.add(sessionId);
     try {
       // 1. Drain buffered outbound prompts in FIFO/priority order.
-      const pending = queues.get(sessionId);
-      if (pending && pending.length > 0) {
-        while (pending.length > 0 && hub.isPeerConnected(sessionId)) {
-          const msg = pending[0];
-          try {
-            const ack = await hub.invokePeerRpc<{ steered?: boolean }>(
-              sessionId,
-              "coms",
-              "deliver",
-              msg as unknown as Record<string, unknown>,
-              15_000,
-            );
-            pending.shift();
-            const seen = seenMsgIds.get(msg.msg_id);
-            if (seen) {
-              seen.status = ack?.steered ? "steered" : "delivered";
-              seen.deliveredAt = now();
-            }
-            persistState();
-            log.debug("coms_durable_msg_flushed", {
-              msgId: msg.msg_id,
-              targetSessionId: sessionId,
-              remaining: pending.length,
-            });
-          } catch (err: any) {
-            const code = err?.code;
-            if (code === "peer_offline" || code === "timeout" || code === "method_not_found") {
-              log.debug("coms_durable_flush_paused", {
-                targetSessionId: sessionId,
-                code,
-                remaining: pending.length,
-              });
-              break;
-            }
-            // Non-transient delivery rejection (e.g. malformed) — drop to avoid head-of-line poison pill.
-            pending.shift();
-            persistState();
-            log.warn("coms_durable_msg_dropped", {
-              msgId: msg.msg_id,
-              targetSessionId: sessionId,
-              error: err?.message ?? String(err),
-            });
-          }
-        }
-        if (pending.length === 0) {
+      // Always re-read `queues.get(sessionId)` across awaits so concurrent enqueues or clears
+      // never lose items or delete newly-enqueued messages.
+      while (hub.isPeerConnected(sessionId)) {
+        const liveQueue = queues.get(sessionId);
+        if (!liveQueue || liveQueue.length === 0) {
           queues.delete(sessionId);
+          break;
+        }
+        const msg = liveQueue[0];
+        try {
+          const ack = await hub.invokePeerRpc<{ steered?: boolean }>(
+            sessionId,
+            "coms",
+            "deliver",
+            msg as unknown as Record<string, unknown>,
+            15_000,
+          );
+          const current = queues.get(sessionId);
+          if (current) {
+            const idx = current.findIndex((m) => m.msg_id === msg.msg_id);
+            if (idx !== -1) current.splice(idx, 1);
+            if (current.length === 0) queues.delete(sessionId);
+          }
+          const seen = seenMsgIds.get(msg.msg_id);
+          if (seen) {
+            seen.status = ack?.steered ? "steered" : "delivered";
+            seen.deliveredAt = now();
+          }
           persistState();
+          log.debug("coms_durable_msg_flushed", {
+            msgId: msg.msg_id,
+            targetSessionId: sessionId,
+            remaining: queues.get(sessionId)?.length ?? 0,
+          });
+        } catch (err: any) {
+          const code = err?.code;
+          if (code === "peer_offline" || code === "timeout" || code === "method_not_found") {
+            log.debug("coms_durable_flush_paused", {
+              targetSessionId: sessionId,
+              code,
+              remaining: queues.get(sessionId)?.length ?? 0,
+            });
+            break;
+          }
+          // Non-transient delivery rejection (e.g. malformed) — drop by msg_id to avoid head-of-line poison pill.
+          const current = queues.get(sessionId);
+          if (current) {
+            const idx = current.findIndex((m) => m.msg_id === msg.msg_id);
+            if (idx !== -1) current.splice(idx, 1);
+            if (current.length === 0) queues.delete(sessionId);
+          }
+          persistState();
+          log.warn("coms_durable_msg_dropped", {
+            msgId: msg.msg_id,
+            targetSessionId: sessionId,
+            error: err?.message ?? String(err),
+          });
         }
       }
 
       // 2. Drain buffered replies in FIFO order.
-      const pendingReplies = replyQueues.get(sessionId);
-      if (pendingReplies && pendingReplies.length > 0) {
-        while (pendingReplies.length > 0 && hub.isPeerConnected(sessionId)) {
-          const rep = pendingReplies[0];
-          try {
-            await hub.invokePeerRpc(
-              sessionId,
-              "coms",
-              "reply",
-              rep as unknown as Record<string, unknown>,
-              15_000,
-            );
-            pendingReplies.shift();
-            persistState();
-          } catch (err: any) {
-            const code = err?.code;
-            if (code === "peer_offline" || code === "timeout" || code === "method_not_found") {
-              break;
-            }
-            pendingReplies.shift();
-            persistState();
-          }
-        }
-        if (pendingReplies.length === 0) {
+      while (hub.isPeerConnected(sessionId)) {
+        const liveReplies = replyQueues.get(sessionId);
+        if (!liveReplies || liveReplies.length === 0) {
           replyQueues.delete(sessionId);
+          break;
+        }
+        const rep = liveReplies[0];
+        try {
+          await hub.invokePeerRpc(
+            sessionId,
+            "coms",
+            "reply",
+            rep as unknown as Record<string, unknown>,
+            15_000,
+          );
+          const current = replyQueues.get(sessionId);
+          if (current) {
+            const idx = current.findIndex((r) => r === rep || (r.msg_id === rep.msg_id && r.timestamp === rep.timestamp));
+            if (idx !== -1) current.splice(idx, 1);
+            if (current.length === 0) replyQueues.delete(sessionId);
+          }
+          persistState();
+        } catch (err: any) {
+          const code = err?.code;
+          if (code === "peer_offline" || code === "timeout" || code === "method_not_found") {
+            break;
+          }
+          const current = replyQueues.get(sessionId);
+          if (current) {
+            const idx = current.findIndex((r) => r === rep || (r.msg_id === rep.msg_id && r.timestamp === rep.timestamp));
+            if (idx !== -1) current.splice(idx, 1);
+            if (current.length === 0) replyQueues.delete(sessionId);
+          }
           persistState();
         }
       }
@@ -572,10 +640,25 @@ export function createComsHandler(opts: ComsHandlerOptions): ComsDomainHandler {
   }
 
   function enqueueDurableMessage(msg: QueuedComsMessage): number {
-    const existing = queues.get(msg.targetSessionId) ?? [];
+    pruneOldRecords();
+    if (!knownPeers.has(msg.targetSessionId) && !peersBySession.has(msg.targetSessionId)) {
+      throw makeRpcError(
+        "unknown_target",
+        `Cannot queue message for unknown peer session "${msg.targetSessionId}"`,
+      );
+    }
+    if (!queues.has(msg.targetSessionId) && queues.size >= MAX_OFFLINE_TARGETS) {
+      throw makeRpcError(
+        "offline_targets_limit",
+        `Offline target queue limit reached (${MAX_OFFLINE_TARGETS})`,
+      );
+    }
+    const prevQueue = queues.get(msg.targetSessionId);
+    const existing = prevQueue ?? [];
     if (existing.length >= MAX_QUEUE_PER_PEER) {
       throw makeRpcError("queue_full", `Durable queue for "${msg.targetSessionId}" is full (${MAX_QUEUE_PER_PEER})`);
     }
+    const prevSeen = seenMsgIds.get(msg.msg_id);
     const next = insertByPriority(existing, msg);
     queues.set(msg.targetSessionId, next);
     seenMsgIds.set(msg.msg_id, {
@@ -584,7 +667,13 @@ export function createComsHandler(opts: ComsHandlerOptions): ComsDomainHandler {
       status: "queued",
       acceptedAt: now(),
     });
-    persistState();
+    if (!persistState()) {
+      if (prevQueue) queues.set(msg.targetSessionId, prevQueue);
+      else queues.delete(msg.targetSessionId);
+      if (prevSeen) seenMsgIds.set(msg.msg_id, prevSeen);
+      else seenMsgIds.delete(msg.msg_id);
+      throw makeRpcError("persist_failed", "Failed to persist durable COMS queue state");
+    }
     return next.length;
   }
 
@@ -593,6 +682,7 @@ export function createComsHandler(opts: ComsHandlerOptions): ComsDomainHandler {
     params: Record<string, unknown>,
     callerProject?: string,
   ): Promise<Record<string, unknown>> {
+    const senderSession = requirePeerCaller(ctx, "coms.send");
     const prompt = typeof params.prompt === "string" ? params.prompt : "";
     if (!prompt && params.prompt !== "") {
       throw makeRpcError("invalid_params", "coms.send requires string prompt");
@@ -624,21 +714,15 @@ export function createComsHandler(opts: ComsHandlerOptions): ComsDomainHandler {
       };
     }
 
-    const senderSession =
-      (typeof params.sender_session === "string" && params.sender_session.trim()) ||
-      ctx.callerSessionId ||
-      "unknown";
+    const senderCard = peersBySession.get(senderSession)?.card;
     const senderName =
+      senderCard?.name ||
       (typeof params.sender_name === "string" && params.sender_name.trim()) ||
-      peersBySession.get(senderSession)?.card.name ||
       senderSession;
     const senderCwd =
-      typeof params.sender_cwd === "string"
-        ? params.sender_cwd
-        : peersBySession.get(senderSession)?.card.cwd ?? "";
-    const senderEndpoint =
-      (typeof params.sender_endpoint === "string" && params.sender_endpoint.trim()) ||
-      `${WS_HUB_COMS_ENDPOINT_PREFIX}${senderSession}`;
+      senderCard?.cwd ??
+      (typeof params.sender_cwd === "string" ? params.sender_cwd : "");
+    const senderEndpoint = `${WS_HUB_COMS_ENDPOINT_PREFIX}${senderSession}`;
     const hops = typeof params.hops === "number" && Number.isInteger(params.hops) && params.hops >= 0 ? params.hops : 0;
     const origin: "user" | "peer" = params.origin === "user" ? "user" : "peer";
     const nowIsoStr = new Date(now()).toISOString();
@@ -1026,13 +1110,7 @@ export function createComsHandler(opts: ComsHandlerOptions): ComsDomainHandler {
       switch (req.method) {
         case "register":
         case "coms.register": {
-          const sessionId =
-            callerSid ||
-            (typeof params.coms_session_id === "string" && params.coms_session_id.trim()) ||
-            "";
-          if (!sessionId) {
-            throw makeRpcError("invalid_params", "coms.register requires an active peer session");
-          }
+          const sessionId = requirePeerCaller(ctx, "coms.register");
           const name = typeof params.name === "string" ? params.name.trim() : "";
           const project = typeof params.project === "string" ? params.project.trim() : "";
           if (!name || !project) {
@@ -1119,6 +1197,9 @@ export function createComsHandler(opts: ComsHandlerOptions): ComsDomainHandler {
               ? sha256Digest(shutdownToken)
               : prev?.shutdownTokenHash ?? null,
           });
+          const wasKnown = knownPeers.has(sessionId);
+          knownPeers.set(sessionId, now());
+          if (!wasKnown) persistState();
 
           emitComsEvent(prev ? "coms.peer.updated" : "coms.peer.joined", sessionId, {
             peer: formatPeer(card, false),
@@ -1133,10 +1214,7 @@ export function createComsHandler(opts: ComsHandlerOptions): ComsDomainHandler {
 
         case "unregister":
         case "coms.unregister": {
-          const sessionId =
-            callerSid ||
-            (typeof params.coms_session_id === "string" && params.coms_session_id.trim()) ||
-            "";
+          const sessionId = requirePeerCaller(ctx, "coms.unregister");
           const reason = typeof params.reason === "string" && params.reason ? params.reason : "stop";
           const existing = peersBySession.get(sessionId);
           if (existing) {
@@ -1161,10 +1239,7 @@ export function createComsHandler(opts: ComsHandlerOptions): ComsDomainHandler {
         case "coms.heartbeat":
         case "card.update":
         case "coms.card.update": {
-          const sessionId =
-            callerSid ||
-            (typeof params.coms_session_id === "string" && params.coms_session_id.trim()) ||
-            "";
+          const sessionId = requirePeerCaller(ctx, "coms.card.update");
           const stored = peersBySession.get(sessionId);
           if (!stored) {
             return { ok: false, error: "not_registered" };
@@ -1344,16 +1419,20 @@ export function createComsHandler(opts: ComsHandlerOptions): ComsDomainHandler {
 
         case "reply":
         case "coms.reply": {
+          const replyingSession = requirePeerCaller(ctx, "coms.reply");
           const msgId = typeof params.msg_id === "string" ? params.msg_id.trim() : "";
           if (!msgId) {
             throw makeRpcError("invalid_params", "coms.reply requires msg_id");
           }
           const route = replyRoutes.get(msgId);
-          const targetSessionId =
-            (typeof req.targetSessionId === "string" && req.targetSessionId) ||
-            (typeof params.targetSessionId === "string" && params.targetSessionId.trim()) ||
-            route?.senderSessionId ||
-            "";
+          if (route && route.targetSessionId !== replyingSession) {
+            throw makeRpcError("unauthorized", `Session "${replyingSession}" is not authorized to reply to msg_id "${msgId}"`);
+          }
+          const targetSessionId = route
+            ? route.senderSessionId
+            : (typeof req.targetSessionId === "string" && req.targetSessionId) ||
+              (typeof params.targetSessionId === "string" && params.targetSessionId.trim()) ||
+              "";
           if (!targetSessionId) {
             throw makeRpcError("peer_not_found", `No reply target for msg_id "${msgId}"`);
           }
@@ -1361,13 +1440,8 @@ export function createComsHandler(opts: ComsHandlerOptions): ComsDomainHandler {
           const replyPayload: QueuedComsReply = {
             msg_id: msgId,
             targetSessionId,
-            sender_session:
-              (typeof params.sender_session === "string" && params.sender_session) ||
-              callerSid ||
-              "unknown",
-            sender_endpoint:
-              (typeof params.sender_endpoint === "string" && params.sender_endpoint) ||
-              `${WS_HUB_COMS_ENDPOINT_PREFIX}${callerSid ?? "unknown"}`,
+            sender_session: replyingSession,
+            sender_endpoint: `${WS_HUB_COMS_ENDPOINT_PREFIX}${replyingSession}`,
             ...(typeof params.sender_name === "string" ? { sender_name: params.sender_name } : {}),
             response: params.response ?? null,
             error: typeof params.error === "string" ? params.error : null,
@@ -1398,29 +1472,45 @@ export function createComsHandler(opts: ComsHandlerOptions): ComsDomainHandler {
           }
 
           // Sender temporarily disconnected — buffer reply durably for reconnect flush.
+          pruneOldRecords();
+          if (!route && !knownPeers.has(targetSessionId) && !peersBySession.has(targetSessionId)) {
+            return { ok: false, delivered: false, queued: false, reason: "unknown_target", targetSessionId };
+          }
+          if (!replyQueues.has(targetSessionId) && replyQueues.size >= MAX_OFFLINE_TARGETS) {
+            return { ok: false, delivered: false, queued: false, reason: "offline_targets_limit", targetSessionId };
+          }
           const q = replyQueues.get(targetSessionId) ?? [];
-          if (q.length < MAX_QUEUE_PER_PEER) {
-            q.push(replyPayload);
-            replyQueues.set(targetSessionId, q);
-            persistState();
+          if (q.length >= MAX_QUEUE_PER_PEER) {
+            return { ok: false, delivered: false, queued: false, reason: "queue_full", targetSessionId };
+          }
+          q.push(replyPayload);
+          replyQueues.set(targetSessionId, q);
+          if (!persistState()) {
+            q.pop();
+            if (q.length === 0) replyQueues.delete(targetSessionId);
+            return { ok: false, delivered: false, queued: false, reason: "persist_failed", targetSessionId };
           }
           return { ok: true, delivered: false, queued: true, targetSessionId };
         }
 
         case "progress":
         case "coms.progress": {
+          const caller = requirePeerCaller(ctx, "coms.progress");
           const msgId = typeof params.msg_id === "string" ? params.msg_id.trim() : "";
           const route = msgId ? replyRoutes.get(msgId) : undefined;
-          const targetSessionId =
-            (typeof req.targetSessionId === "string" && req.targetSessionId) ||
-            (typeof params.targetSessionId === "string" && params.targetSessionId.trim()) ||
-            route?.senderSessionId ||
-            "";
+          if (route && route.targetSessionId !== caller) {
+            throw makeRpcError("unauthorized", `Session "${caller}" is not authorized to report progress for msg_id "${msgId}"`);
+          }
+          const targetSessionId = route
+            ? route.senderSessionId
+            : (typeof req.targetSessionId === "string" && req.targetSessionId) ||
+              (typeof params.targetSessionId === "string" && params.targetSessionId.trim()) ||
+              "";
           if (!targetSessionId || !hub.isPeerConnected(targetSessionId)) {
             return { ok: false, delivered: false };
           }
           try {
-            await hub.invokePeerRpc(targetSessionId, "coms", "progress", params, 5_000);
+            await hub.invokePeerRpc(targetSessionId, "coms", "progress", { ...params, sender_session: caller }, 5_000);
             return { ok: true, delivered: true };
           } catch {
             return { ok: false, delivered: false };
@@ -1434,6 +1524,7 @@ export function createComsHandler(opts: ComsHandlerOptions): ComsDomainHandler {
         case "queue.edit":
         case "queue.clear":
         case "queue.prioritize": {
+          const senderSession = requirePeerCaller(ctx, "coms.queue");
           const derivedAction = req.method.startsWith("queue.")
             ? req.method.slice("queue.".length)
             : typeof params.action === "string"
@@ -1446,10 +1537,6 @@ export function createComsHandler(opts: ComsHandlerOptions): ComsDomainHandler {
           if (!targetSessionId) {
             throw makeRpcError("peer_not_found", "Target peer not found");
           }
-          const senderSession =
-            (typeof params.sender_session === "string" && params.sender_session) ||
-            callerSid ||
-            "";
 
           if (hub.isPeerConnected(targetSessionId) && (queues.get(targetSessionId)?.length ?? 0) === 0) {
             return await hub.invokePeerRpc(
@@ -1493,7 +1580,21 @@ export function createComsHandler(opts: ComsHandlerOptions): ComsDomainHandler {
           if (!targetSessionId || !hub.isPeerConnected(targetSessionId)) {
             throw makeRpcError("peer_offline", `Peer "${targetSessionId || "unknown"}" is offline`);
           }
-          return await hub.invokePeerRpc(targetSessionId, "coms", "task_manage", params, 10_000);
+          const taskMsgId = typeof params.msg_id === "string" ? params.msg_id.trim() : "";
+          if (taskMsgId && callerSid) {
+            replyRoutes.set(taskMsgId, {
+              senderSessionId: callerSid,
+              targetSessionId,
+              createdAt: now(),
+            });
+          }
+          return await hub.invokePeerRpc(
+            targetSessionId,
+            "coms",
+            "task_manage",
+            callerSid ? { ...params, sender_session: callerSid } : params,
+            10_000,
+          );
         }
 
         case "shutdown":
@@ -1806,6 +1907,8 @@ export function createConfirmHandler(opts: ConfirmHandlerOptions): ConfirmDomain
                       cwd: rec.cwd,
                       title: rawTitle,
                       options: selectOptions,
+                      timeoutMs,
+                      expiresAt: now() + timeoutMs,
                     },
                     timeoutMs,
                   )

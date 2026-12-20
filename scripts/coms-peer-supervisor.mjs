@@ -51,6 +51,7 @@ import {
   resolveSandboxBaseDir,
   revokeHostPiWsPeerToken,
   stageHostGlobalGitignoreForPodman,
+  validatePodmanWsHubBind,
   writeGitconfigSeed,
 } from "./podman-peer-image.mjs";
 
@@ -439,6 +440,21 @@ async function startPodmanPeer() {
   try {
     wsHubTarget = await resolveHostPiWsTarget({ homeDir: os.homedir(), env: process.env });
     if (wsHubTarget) {
+      const bindCheck = validatePodmanWsHubBind(wsHubTarget);
+      if (!bindCheck.ok) {
+        log.error("podman_ws_hub_loopback_bind", {
+          containerName,
+          bind: wsHubTarget.bind,
+          port: wsHubTarget.port,
+          error: bindCheck.error,
+        });
+        process.stderr.write(`coms-peer-supervisor: ${bindCheck.error}\n`);
+        writeStateRecord(
+          { childPid: null, cwd: workspacePath, sourceCwd: workspaceSourceCwd, container: containerName, image: imageTag, sandbox: "podman", resources: podmanResources },
+          { failedAt: new Date().toISOString(), failure: bindCheck.error },
+        );
+        process.exit(1);
+      }
       mintedWsToken = await mintHostPiWsPeerToken(wsHubTarget, {
         label: `podman:${cname}@${project}`,
         machine: containerName,
@@ -461,13 +477,28 @@ async function startPodmanPeer() {
     mintedWsToken = null;
   }
 
-  const revokeWsTokenIfNeeded = () => {
-    if (wsHubTarget && mintedWsToken?.tokenId) {
-      const target = wsHubTarget;
-      const tokenId = mintedWsToken.tokenId;
-      mintedWsToken = null;
-      void revokeHostPiWsPeerToken(target, tokenId).catch(() => {});
-    }
+  let revokeTokenPromise = null;
+  const revokeWsTokenIfNeeded = (timeoutMs = 2_000) => {
+    if (revokeTokenPromise) return revokeTokenPromise;
+    if (!wsHubTarget || !mintedWsToken?.tokenId) return Promise.resolve(false);
+    const target = wsHubTarget;
+    const tokenId = mintedWsToken.tokenId;
+    mintedWsToken = null;
+    revokeTokenPromise = new Promise((resolve) => {
+      let settled = false;
+      const done = (ok) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        resolve(ok);
+      };
+      const timer = setTimeout(() => done(false), timeoutMs);
+      timer.unref?.();
+      revokeHostPiWsPeerToken(target, tokenId)
+        .then((ok) => done(Boolean(ok)))
+        .catch(() => done(false));
+    });
+    return revokeTokenPromise;
   };
 
   const runArgs = buildPodmanRunArgs({
@@ -519,7 +550,7 @@ async function startPodmanPeer() {
     cid = execFileSync("podman", runArgs, { encoding: "utf8", env: containerEnv, timeout: 60_000 }).trim();
     if (!cid) throw new Error("podman run returned an empty container ID");
   } catch (err) {
-    revokeWsTokenIfNeeded();
+    await revokeWsTokenIfNeeded();
     const msg = err?.stderr ? String(err.stderr).trim() : (err?.message ?? String(err));
     log.error("podman_run_failed", { containerName, imageTag, error: msg });
     writeStateRecord(
@@ -631,7 +662,7 @@ async function startPodmanPeer() {
     return false;
   };
 
-  const finalize = (code, signal) => {
+  const finalize = async (code, signal) => {
     if (exited) return;
     exited = true;
     abortHostPidInspect();
@@ -642,7 +673,7 @@ async function startPodmanPeer() {
     // Always remove THIS supervisor's exited container (by immutable containerId) so stopped
     // containers never accumulate or block `pruneStalePeerImages`.
     removeOwnContainer();
-    revokeWsTokenIfNeeded();
+    await revokeWsTokenIfNeeded();
     log.info("podman_peer_exited", { containerName, cid: containerId.slice(0, 12), code, signal, forced, shutdownMode, containerRemoved });
     const { owned, preservedSessionId } = preserveSessionAndCheckOwner();
     if (!owned) process.exit(0);
@@ -702,9 +733,10 @@ async function startPodmanPeer() {
       exited = true;
       stopWaiter();
       log.info("podman_stop_skipped_not_owner", { containerName, cid: containerId.slice(0, 12), signal });
-      // Still clean up ONLY our own containerId (never touching the replacement).
+      // Still clean up ONLY our own containerId (never touching the replacement) and revoke our bearer token.
       removeOwnContainer();
-      process.exit(0);
+      void revokeWsTokenIfNeeded().finally(() => process.exit(0));
+      return;
     }
 
     const graceMs = computeGraceTimeoutMs(STOP_TIMEOUT_MS);

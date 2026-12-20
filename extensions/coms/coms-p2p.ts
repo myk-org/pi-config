@@ -628,7 +628,7 @@ async function notifyClosedReloadItems(
 			url: target.wsPeerUrl,
 			token: target.token,
 			hello: {
-				sessionId: `${sessionId}-reload-cleanup-${ulid().slice(-6)}`,
+				sessionId,
 				project: "reload-cleanup",
 				cwd: process.cwd(),
 				capabilities: ["coms"],
@@ -1238,6 +1238,19 @@ export function createComsPeerRuntime(
 	/** Track pending (unresponded) outbound msg_ids per target name. */
 	const pendingOutbound: Map<string, Set<string>> = new Map();
 	const inboundQueue: Map<string, InboundContext> = new Map();
+	/** Bounded recipient-side msg_id dedup across reconnect flushes after delivery timeouts (#1891). */
+	const MAX_SEEN_INBOUND_MSG_IDS = 2_000;
+	const seenInboundMsgIds: Map<string, { at: number; steered?: boolean }> = new Map();
+	function rememberSeenInboundMsgId(msgId: string, steered = false): void {
+		if (!msgId) return;
+		seenInboundMsgIds.delete(msgId);
+		seenInboundMsgIds.set(msgId, { at: Date.now(), ...(steered ? { steered: true } : {}) });
+		while (seenInboundMsgIds.size > MAX_SEEN_INBOUND_MSG_IDS) {
+			const oldest = seenInboundMsgIds.keys().next().value;
+			if (oldest === undefined) break;
+			seenInboundMsgIds.delete(oldest);
+		}
+	}
 	/** Destructive recovery is valid only after an explicit, short-lived inspect preview. */
 	const queueRecoveryPreviews = new Map<string, { targetSession: string; itemIds: string[]; expiresAt: number }>();
 	/** #1680: peers spawned by THIS session awaiting their first join notification (keyed by `project::name`). */
@@ -2502,6 +2515,20 @@ export function createComsPeerRuntime(
 			return;
 		}
 
+		// 1a. Bounded recipient-side seen-msg_id deduplication (#1891): a reconnect flush after a
+		// delivery ack timeout must never inject or execute the same msg_id twice.
+		if (env.msg_id) {
+			const seen = seenInboundMsgIds.get(env.msg_id);
+			if (seen || inboundQueue.has(env.msg_id)) {
+				log.debug("inbound_prompt_deduplicated", env.msg_id, "from", env.sender_name);
+				ackOk(socket, env.msg_id, {
+					...(seen?.steered ? { steered: true } : {}),
+					deduplicated: true,
+				});
+				return;
+			}
+		}
+
 		// 1b. STEER (#924 §1): inject into the receiver's IN-FLIGHT turn — never
 		// queued, never fulfilled, FIFO state untouched. The running turn's
 		// agent_end response (to the ORIGINAL msg_id) naturally reflects the
@@ -2553,6 +2580,7 @@ export function createComsPeerRuntime(
 					log.warn("steer_inject_failed", env.msg_id, err instanceof Error ? err.message : String(err));
 				}
 				if (injected) {
+					rememberSeenInboundMsgId(env.msg_id, true);
 					markPeerReplied(env.sender_session, "prompt");
 					currentInbound.pendingSteers = (currentInbound.pendingSteers ?? 0) + 1;
 					ackOk(socket, env.msg_id, { steered: true });
@@ -2642,6 +2670,7 @@ export function createComsPeerRuntime(
 
 		// 3. If already processing another inbound, just queue — turn_end/agent_end will drain FIFO.
 		if (processingInbound) {
+			rememberSeenInboundMsgId(env.msg_id, false);
 			markPeerReplied(env.sender_session, "prompt");
 			writeLiveRegistry();
 			emitComsQueue();
@@ -2672,6 +2701,7 @@ export function createComsPeerRuntime(
 			nack(socket, env.msg_id, "internal error");
 			return;
 		}
+		rememberSeenInboundMsgId(env.msg_id, false);
 		markPeerReplied(env.sender_session, "prompt");
 		emitComsQueue();
 
@@ -3362,7 +3392,12 @@ export function createComsPeerRuntime(
 				handlePrompt(sink.socket, env);
 				const ack = await sink.result;
 				if (ack?.type === "nack") throw new Error(ack.error || "nack");
-				return { ok: true, steered: ack?.steered === true, queue_depth: getPendingInboundCount() };
+				return {
+					ok: true,
+					steered: ack?.steered === true,
+					...(ack?.deduplicated === true ? { deduplicated: true } : {}),
+					queue_depth: getPendingInboundCount(),
+				};
 			}));
 
 			localRpcUnsubs.push(client.handleRpc("coms", "reply", async (params) => {
@@ -3934,6 +3969,7 @@ Do not respond to this message.`;
 		if (restoredInbounds.length > 0 && !shuttingDown && sessionGeneration === startGen && identity) {
 			for (const ib of restoredInbounds) {
 				inboundQueue.set(ib.msg_id, ib);
+				rememberSeenInboundMsgId(ib.msg_id, false);
 			}
 			// Mark busy immediately so newly arriving prompts queue behind restored items
 			// until the next-tick drain injects the head of the queue (after session_start

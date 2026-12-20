@@ -45,6 +45,8 @@ const MAX_OPTIONS_COUNT = 16;
 const MAX_OPTION_CHARS = 256;
 const DEFAULT_SELECT_TIMEOUT_MS = 300_000;
 const DEFAULT_NOTIFY_TIMEOUT_MS = 5_000;
+const INITIAL_AUTH_RETRY_DELAY_MS = 100;
+const INITIAL_AUTH_RETRY_WINDOW_MS = 2_000;
 
 export interface SubagentConfirmTokenInput {
   agentName: string;
@@ -58,6 +60,8 @@ export interface IssuedConfirmBridgeToken {
     [CONFIRM_BRIDGE_SOCK_ENV]: string;
     [CONFIRM_BRIDGE_TOKEN_ENV]: string;
   };
+  /** Resolves once `confirm.issue_token` registration on `pi-ws-server` has settled (never rejects). */
+  tokenReady?: Promise<void>;
   revoke: () => void;
 }
 
@@ -203,10 +207,24 @@ function createConfirmPromptHandler(
       return { ok: false, error: "invalid_request" };
     }
 
+    const requestTimeoutMs =
+      typeof p.timeoutMs === "number" && Number.isFinite(p.timeoutMs) && p.timeoutMs > 0
+        ? p.timeoutMs
+        : DEFAULT_SELECT_TIMEOUT_MS;
+    const expiresAt =
+      typeof p.expiresAt === "number" && Number.isFinite(p.expiresAt)
+        ? p.expiresAt
+        : Date.now() + requestTimeoutMs;
+
     return await new Promise<BridgeResponse>((resolve) => {
       const run = async () => {
         if (state.isDisposed()) {
           resolve({ ok: false, error: "closed" });
+          return;
+        }
+        if (Date.now() >= expiresAt) {
+          log.debug("ws_confirm_bridge_select_expired_in_queue", { agent: agentName });
+          resolve({ ok: false, error: "timeout" });
           return;
         }
         const parentCtx = options.getLiveCtx();
@@ -226,6 +244,22 @@ function createConfirmPromptHandler(
         const promptAc = new AbortController();
         const promptEntry = { tokenId, ac: promptAc };
         state.activePrompts.add(promptEntry);
+        let expired = false;
+        const remainingMs = expiresAt - Date.now();
+        if (remainingMs <= 0) {
+          state.activePrompts.delete(promptEntry);
+          resolve({ ok: false, error: "timeout" });
+          return;
+        }
+        const expiryTimer = setTimeout(() => {
+          expired = true;
+          try {
+            promptAc.abort();
+          } catch {
+            /* best-effort */
+          }
+        }, remainingMs);
+        expiryTimer.unref?.();
 
         try {
           const outcome = await Promise.resolve(
@@ -234,6 +268,10 @@ function createConfirmPromptHandler(
               signal: promptAc.signal,
             }),
           );
+          if (expired) {
+            resolve({ ok: false, error: "timeout" });
+            return;
+          }
           if (state.isDisposed() || promptAc.signal.aborted) {
             resolve({ ok: false, error: "closed" });
             return;
@@ -251,12 +289,17 @@ function createConfirmPromptHandler(
           }
           resolve({ ok: true, value: outcome ?? null });
         } catch (err) {
+          if (expired) {
+            resolve({ ok: false, error: "timeout" });
+            return;
+          }
           log.warn("ws_confirm_bridge_select_failed", {
             agent: agentName,
             error: err instanceof Error ? err.message : String(err),
           });
           resolve({ ok: false, error: "prompt_failed" });
         } finally {
+          clearTimeout(expiryTimer);
           state.activePrompts.delete(promptEntry);
         }
       };
@@ -473,20 +516,21 @@ export function createSubagentConfirmBridgeServer(
         }
       }
 
+      let tokenReady: Promise<void> = Promise.resolve();
       if (!rec.revoked) {
-        const regPromise = client
+        tokenReady = client
           .rpc<{ confirmToken: string; tokenId: string }>("confirm", "issue_token", {
             confirmToken,
             agentName: input.agentName,
             mode: input.mode,
             cwd: input.cwd,
           })
-          .then((res) => {
+          .then(async (res) => {
             const tokenId = typeof res?.tokenId === "string" ? res.tokenId : null;
             rec.tokenId = tokenId;
             if ((rec.revoked || closed) && tokenId && client.isConnected()) {
               abortPromptsForToken(tokenId);
-              return client.rpc("confirm", "revoke_token", { tokenId }).catch(() => {});
+              await client.rpc("confirm", "revoke_token", { tokenId }).catch(() => {});
             }
           })
           .catch((err) => {
@@ -496,7 +540,7 @@ export function createSubagentConfirmBridgeServer(
               error: err instanceof Error ? err.message : String(err),
             });
           });
-        trackOp(regPromise);
+        trackOp(tokenReady);
       }
 
       log.debug("confirm_bridge_token_issued", {
@@ -509,6 +553,7 @@ export function createSubagentConfirmBridgeServer(
           [CONFIRM_BRIDGE_SOCK_ENV]: wsUrl,
           [CONFIRM_BRIDGE_TOKEN_ENV]: confirmToken,
         },
+        tokenReady,
         revoke: () => {
           revokeRecord(rec);
           log.debug("confirm_bridge_token_revoked", {
@@ -619,6 +664,34 @@ export function createParentConfirmBridgeUi(
     typeof options?.notifyTimeoutMs === "number" && options.notifyTimeoutMs > 0
       ? options.notifyTimeoutMs
       : DEFAULT_NOTIFY_TIMEOUT_MS;
+  const initializedAt = Date.now();
+
+  async function sendWithInitialAuthRetry(
+    payload: Record<string, unknown>,
+    timeoutMs: number,
+  ): Promise<BridgeResponse | null> {
+    const first = await sendWsHubConfirmRequest(wsUrl, payload, timeoutMs, wsHubToken);
+    if (
+      first &&
+      !first.ok &&
+      first.error === "unauthorized" &&
+      Date.now() - initializedAt <= INITIAL_AUTH_RETRY_WINDOW_MS &&
+      timeoutMs > INITIAL_AUTH_RETRY_DELAY_MS
+    ) {
+      // Async parent spawn may still be finishing confirm.issue_token registration; retry once.
+      await new Promise<void>((resolve) => {
+        const t = setTimeout(resolve, INITIAL_AUTH_RETRY_DELAY_MS);
+        t.unref?.();
+      });
+      return await sendWsHubConfirmRequest(
+        wsUrl,
+        payload,
+        Math.max(1, timeoutMs - INITIAL_AUTH_RETRY_DELAY_MS),
+        wsHubToken,
+      );
+    }
+    return first;
+  }
 
   return {
     async select(
@@ -626,11 +699,9 @@ export function createParentConfirmBridgeUi(
       selectOptions: string[],
       callOpts?: { onAfkNote?: (note: string) => void },
     ): Promise<string | undefined> {
-      const resp = await sendWsHubConfirmRequest(
-        wsUrl,
+      const resp = await sendWithInitialAuthRetry(
         { token, type: "select", title, options: selectOptions },
         selectTimeoutMs,
-        wsHubToken,
       );
       if (!resp) return undefined;
       if (!resp.ok) {
@@ -650,11 +721,9 @@ export function createParentConfirmBridgeUi(
     },
 
     async notify(message: string, level: "info" | "warning" | "error"): Promise<void> {
-      await sendWsHubConfirmRequest(
-        wsUrl,
+      await sendWithInitialAuthRetry(
         { token, type: "notify", message, level },
         notifyTimeoutMs,
-        wsHubToken,
       );
     },
   };
