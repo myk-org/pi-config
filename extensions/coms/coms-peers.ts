@@ -1821,6 +1821,7 @@ function sanitizeBundledPiConfigSettings(rawText: string): string {
       const clean = { ...(parsed as Record<string, unknown>) };
       // Never sync host-only pool secrets/hashes or remote tokens into a remote peer's settings file.
       delete clean.remote_machines;
+      delete clean.pi_ws_hub_token;
       delete clean.pi_ws_remote_token;
       delete clean.pi_ws_remote_url;
       return `${JSON.stringify(clean, null, 2)}\n`;

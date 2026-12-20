@@ -6,11 +6,14 @@ import { join } from "node:path";
 import { SettingsList } from "@earendil-works/pi-tui";
 import { InputSubmenu, PickerSubmenu, StringListSubmenu } from "../../../extensions/orchestrator/settings-tui-submenus.js";
 import {
+  OPEN_REMOTE_MACHINES_EVENT,
   SettingsOverlay,
   buildCategoryItems,
   buildSettingItems,
   buildSettingRowTooltip,
   getSettingsListState,
+  openSettingsTui,
+  type OpenRemoteMachinesEventPayload,
 } from "../../../extensions/orchestrator/settings-tui.js";
 import {
   formatValue,
@@ -575,5 +578,138 @@ describe("settings TUI union P+G display (#1866)", () => {
     assert.doesNotMatch(globText, /P\+G/);
     assert.doesNotMatch(globText, /unioned/);
     assert.match(globText, /\[accent:G\]/);
+  });
+});
+
+describe("remote_machines settings TUI submenu (#1895)", () => {
+  let projectDir: string;
+  let globalDir: string;
+  const mockTheme = { fg: (_c: string, s: string) => s, bold: (s: string) => s } as any;
+
+  beforeEach(() => {
+    projectDir = makeTempDir("settings-tui-rm-proj-");
+    mkdirSync(join(projectDir, ".git"), { recursive: true });
+    mkdirSync(join(projectDir, ".pi"), { recursive: true });
+    globalDir = makeTempDir("settings-tui-rm-global-");
+    setGlobalSettingsPath(join(globalDir, "pi-config-settings.json"));
+    clearSettingsCache();
+  });
+
+  afterEach(() => {
+    setGlobalSettingsPath(null);
+    clearSettingsCache();
+    rmSync(projectDir, { recursive: true, force: true });
+    rmSync(globalDir, { recursive: true, force: true });
+  });
+
+  it("buildSettingItems attaches a submenu handler for remote_machines", () => {
+    const items = buildSettingItems(projectDir, "global", mockTheme);
+    const rmItem = items.find((i) => i.id === "remote_machines");
+    assert.ok(rmItem, "remote_machines item should exist");
+    assert.equal(typeof rmItem.submenu, "function");
+
+    let closed = false;
+    const comp = rmItem.submenu!("(none)", () => { closed = true; });
+    assert.match(comp.render(80).join("\n"), /\/coms-machines/);
+    comp.handleInput?.("\x1b");
+    assert.equal(closed, true);
+  });
+
+  it("triggering remote_machines submenu invokes onOpenRemoteMachines and closes without sticking", async () => {
+    let opened = 0;
+    const items = buildSettingItems(projectDir, "global", mockTheme, undefined, {
+      categories: [{ label: "Coms", keys: ["remote_machines"] }],
+      onOpenRemoteMachines: () => { opened++; },
+    });
+    const list = new SettingsList(items, 10, {} as any, () => {}, () => {});
+    list.handleInput("\r");
+    await Promise.resolve();
+    assert.equal(opened, 1);
+    assert.equal(getSettingsListState(list).hasActiveSubmenu, false);
+  });
+
+  it("openSettingsTui emits coms:open-machines-overlay on Enter and refreshes count on return", async () => {
+    const { initTheme } = await import("@earendil-works/pi-coding-agent");
+    initTheme();
+    const { mintRemoteMachineToken } = await import("../../../extensions/shared/remote-machines.js");
+
+    let openCount = 0;
+    let machinesOpened = 0;
+    let renderedAfterReturn = "";
+    const stripAnsi = (s: string) => s.replace(/\x1b\[[0-9;]*m/g, "");
+
+    const piStub = {
+      events: {
+        emit: (channel: string, data: unknown) => {
+          if (channel !== OPEN_REMOTE_MACHINES_EVENT) return;
+          const payload = data as OpenRemoteMachinesEventPayload;
+          payload.handled = true;
+          payload.done = (async () => {
+            machinesOpened++;
+            const { tokenHash } = mintRemoteMachineToken();
+            const saved = updateSetting(projectDir, "global", "remote_machines", [{
+              alias: "gpu-box",
+              host: "100.64.0.12",
+              port: 22,
+              user: "dev",
+              backend: "podman",
+              maxPeers: 2,
+              enabled: true,
+              tokenHash,
+              createdAt: new Date().toISOString(),
+            }]);
+            assert.equal(saved.ok, true);
+          })();
+        },
+      },
+    } as any;
+
+    const ctxStub = {
+      cwd: projectDir,
+      hasUI: true,
+      mode: "tui",
+      ui: {
+        notify: () => {},
+        custom: async (factory: any) => {
+          openCount++;
+          await new Promise<void>((resolve) => {
+            const comp = factory(
+              { terminal: { rows: 30 }, requestRender: () => {} },
+              mockTheme,
+              {},
+              () => resolve(),
+            );
+            if (openCount === 1) {
+              // Switch to Global scope, search for remote_machines, and press Enter.
+              comp.handleInput("\t");
+              for (const ch of "remote_machines") comp.handleInput(ch);
+              comp.handleInput("\r");
+            } else {
+              renderedAfterReturn = stripAnsi(comp.render(120).join("\n"));
+              comp.handleInput("\x1b");
+              comp.handleInput("\x1b");
+            }
+          });
+        },
+      },
+    } as any;
+
+    await openSettingsTui(ctxStub, piStub);
+    assert.equal(machinesOpened, 1);
+    assert.equal(openCount, 2);
+    assert.match(renderedAfterReturn, /1 machine\(s\)/);
+  });
+
+  it("displays pi_ws_hub_token unmasked in local /pi-config-settings while keeping pi_ws_remote_token masked", () => {
+    assert.equal(SETTINGS_KEYS.pi_ws_hub_token.global_only, true);
+    assert.equal(SETTINGS_KEYS.pi_ws_hub_token.group, "Dashboard");
+    assert.equal(
+      formatValue("pi_ws_hub_token", "pihub_visible_token_1234", SETTINGS_KEYS.pi_ws_hub_token),
+      "pihub_visible_token_1234",
+    );
+    assert.equal(
+      formatValue("pi_ws_remote_token", "pihub_secret_remote_1234", SETTINGS_KEYS.pi_ws_remote_token),
+      "••••1234",
+    );
   });
 });

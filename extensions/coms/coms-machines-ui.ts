@@ -1,7 +1,8 @@
 /**
  * /coms-machines TUI overlay (#1895) — manage the global `remote_machines` pool:
- * list, add (mints hashed bearer token and shows plaintext ONCE), probe bidirectional
- * SSH/hub connectivity, enable/disable, rotate token, and remove.
+ * list, add (auto-provisions remote `~/.pi/pi-config-settings.json` over passwordless SSH),
+ * sync config, probe bidirectional SSH/hub connectivity, view reusable `pi_ws_hub_token`,
+ * enable/disable, rotate token, and remove.
  */
 
 import * as os from "node:os";
@@ -21,6 +22,7 @@ import {
   buildSshBaseArgs,
   formatSshDestination,
   validateRemoteMachineAlias,
+  type ProvisionRemoteHubConfigResult,
   type RedactedRemoteMachineRecord,
   type RemoteMachineBackend,
   type RemoteMachineProbeResult,
@@ -44,11 +46,27 @@ export interface AddRemoteMachineInput {
 }
 
 export type AddMachineOutcome =
-  | { ok: true; machine: RedactedRemoteMachineRecord; plaintextToken: string }
+  | {
+      ok: true;
+      machine: RedactedRemoteMachineRecord;
+      plaintextToken?: string;
+      hubToken?: string;
+      provisioning?: ProvisionRemoteHubConfigResult;
+    }
   | { ok: false; error: string };
 
 export type RotateMachineTokenOutcome =
-  | { ok: true; machine: RedactedRemoteMachineRecord; plaintextToken: string; disconnectedPeers: number }
+  | {
+      ok: true;
+      machine: RedactedRemoteMachineRecord;
+      plaintextToken?: string;
+      disconnectedPeers: number;
+      provisioning?: ProvisionRemoteHubConfigResult;
+    }
+  | { ok: false; error: string };
+
+export type SyncMachineOutcome =
+  | { ok: true; alias: string; remoteSettingsPath: string; hubWsUrl: string }
   | { ok: false; error: string };
 
 export type ToggleMachineOutcome =
@@ -62,6 +80,9 @@ export type RemoveMachineOutcome =
 export interface ComsMachinesOverlayDeps {
   listMachines: () => RemoteMachineView[] | Promise<RemoteMachineView[]>;
   addMachine: (input: AddRemoteMachineInput) => Promise<AddMachineOutcome>;
+  syncMachine?: (alias: string) => Promise<SyncMachineOutcome>;
+  getHubToken?: () => string | Promise<string>;
+  getHubWsUrl?: () => string | null | Promise<string | null>;
   probeMachine: (alias: string) => Promise<RemoteMachineProbeResult>;
   setMachineEnabled: (alias: string, enabled: boolean) => Promise<ToggleMachineOutcome>;
   rotateMachineToken: (alias: string) => Promise<RotateMachineTokenOutcome>;
@@ -72,9 +93,21 @@ export interface ComsMachinesOverlayDeps {
 type MachineRow = RemoteMachineView & { id: string };
 
 /** Plain-text formatter for non-interactive / headless `/coms-machines` invocations. */
-export function formatComsMachinesPlainText(machines: readonly RemoteMachineView[]): string {
+export function formatComsMachinesPlainText(
+  machines: readonly RemoteMachineView[],
+  hubToken?: string,
+  hubWsUrl?: string | null,
+): string {
+  const tokenLines: string[] = [];
+  if (hubToken) {
+    tokenLines.push(`Hub token (pi_ws_hub_token): ${hubToken}`);
+  }
+  if (hubWsUrl) {
+    tokenLines.push(`Hub WS URL: ${hubWsUrl}`);
+  }
+  const suffix = tokenLines.length > 0 ? `\n${tokenLines.join("\n")}` : "";
   if (machines.length === 0) {
-    return "No remote machines configured. Run /coms-machines in an interactive TUI to add one.";
+    return `No remote machines configured. Run /coms-machines in an interactive TUI to add one (or connect directly with pi_ws_hub_token).${suffix}`;
   }
   const lines = machines.map((m) => {
     const status = m.enabled ? "enabled" : "disabled";
@@ -82,7 +115,7 @@ export function formatComsMachinesPlainText(machines: readonly RemoteMachineView
     const target = `${sanitizePeerText(m.user, 40)}@${sanitizePeerText(m.host, 80)}:${m.port}`;
     return `${m.enabled ? "●" : "○"} ${sanitizePeerText(m.alias, 32)} (${status} · ${icon} ${m.backend} · peers ${m.activePeers}/${m.maxPeers}) — ${target}`;
   });
-  return `${machines.length} remote machine(s):\n${lines.join("\n")}`;
+  return `${machines.length} remote machine(s):\n${lines.join("\n")}${suffix}`;
 }
 
 function formatProbeSummaryLines(res: RemoteMachineProbeResult): string[] {
@@ -113,25 +146,30 @@ function formatProbeSummaryLines(res: RemoteMachineProbeResult): string[] {
   return lines;
 }
 
-async function showOneTimeTokenModal(
+async function showHubTokenModal(
   ctx: ExtensionCommandContext,
-  title: string,
-  alias: string,
-  plaintextToken: string,
-  note?: string,
+  hubToken: string,
+  hubWsUrl: string | null,
 ): Promise<void> {
+  const effectiveUrl = hubWsUrl || "ws://<hub-lan-ip>:19192";
   const lines = [
-    `Machine: ${sanitizePeerText(alias, 32)}`,
+    "Reusable static hub token (pi_ws_hub_token) — viewable & copyable anytime.",
+    "Any remote Pi using this token connects to /ws/peer with zero pre-registration.",
     "",
-    "⚠ COPY THIS BEARER TOKEN NOW — IT WILL NEVER BE SHOWN AGAIN.",
-    "Only its SHA-256 hash is persisted in global pi-config-settings.json.",
+    "Hub Token (pi_ws_hub_token):",
+    hubToken || "(unset)",
     "",
-    `Token:`,
-    plaintextToken,
+    `Hub WS URL: ${hubWsUrl ?? "(pi_ws_bind is loopback — set a LAN/Tailscale IP or 0.0.0.0 & /pi-ws restart)"}`,
     "",
-    "Remote host environment (for remote-hub mode):",
-    `  PI_WS_REMOTE_TOKEN=${plaintextToken}`,
-    ...(note ? ["", note] : []),
+    "Manual remote ~/.pi/pi-config-settings.json snippet:",
+    `  {`,
+    `    "pi_ws_remote_url": "${effectiveUrl}",`,
+    `    "pi_ws_remote_token": "${hubToken}"`,
+    `  }`,
+    "",
+    "Or environment variables on any remote host:",
+    `  PI_WS_REMOTE_URL=${effectiveUrl}`,
+    `  PI_WS_REMOTE_TOKEN=${hubToken}`,
   ];
   await ctx.ui.custom(
     (tui: any, theme: Theme, _kb: any, done: (value: null) => void) =>
@@ -139,16 +177,10 @@ async function showOneTimeTokenModal(
         tui,
         theme,
         {
-          footerHints: "↑↓/jk scroll · Esc close (token will not be shown again)",
-          getHeader: (t) => t.fg("warning", t.bold(title)),
+          footerHints: "↑↓/jk scroll · Esc back",
+          getHeader: (t) => t.fg("accent", t.bold("Hub Token (pi_ws_hub_token)")),
           getBodyLines: (t) =>
-            lines.map((line) =>
-              line === plaintextToken
-                ? t.fg("accent", t.bold(line))
-                : line.startsWith("⚠")
-                  ? t.fg("warning", line)
-                  : line,
-            ),
+            lines.map((line) => (line === hubToken && hubToken ? t.fg("accent", t.bold(line)) : line)),
         },
         done,
       ),
@@ -159,6 +191,8 @@ async function showOneTimeTokenModal(
 async function showMachineDetailModal(
   ctx: ExtensionCommandContext,
   machine: RemoteMachineView,
+  hubToken: string,
+  hubWsUrl: string | null,
   lastProbe?: RemoteMachineProbeResult,
 ): Promise<void> {
   const sshPreview = ["ssh", ...buildSshBaseArgs(machine), formatSshDestination(machine)].join(" ");
@@ -168,7 +202,8 @@ async function showMachineDetailModal(
     ["Target", `${sanitizePeerText(machine.user, 40)}@${sanitizePeerText(machine.host, 80)}:${machine.port}`],
     ["Backend", machine.backend],
     ["Capacity", `${machine.activePeers} active / ${machine.maxPeers} max peers`],
-    ["Token", machine.hasToken ? "sha256:•••• (hashed)" : "missing"],
+    ["Hub token", hubToken || "(unset)"],
+    ...(hubWsUrl ? [["Hub WS URL", sanitizePeerText(hubWsUrl, 120)] as [string, string]] : []),
     ...(machine.identityFile ? [["Identity", sanitizePeerText(machine.identityFile, 120)] as [string, string]] : []),
     ["Verify IP", machine.verifySourceIp ? "yes" : "no"],
     ["Created", sanitizePeerText(machine.createdAt, 40)],
@@ -260,8 +295,12 @@ export async function openComsMachinesOverlay(
 ): Promise<void> {
   const openOverlay = deps.openOverlay ?? openListDetailOverlay;
   if (!hasInteractiveTui(ctx)) {
-    const machines = await deps.listMachines();
-    try { ctx.ui?.notify?.(formatComsMachinesPlainText(machines), "info"); } catch {}
+    const [machines, hubToken, hubWsUrl] = await Promise.all([
+      deps.listMachines(),
+      deps.getHubToken ? deps.getHubToken() : Promise.resolve(""),
+      deps.getHubWsUrl ? deps.getHubWsUrl() : Promise.resolve(null),
+    ]);
+    try { ctx.ui?.notify?.(formatComsMachinesPlainText(machines, hubToken, hubWsUrl), "info"); } catch {}
     return;
   }
 
@@ -271,6 +310,8 @@ export async function openComsMachinesOverlay(
 
   type PendingAction =
     | { kind: "add" }
+    | { kind: "token" }
+    | { kind: "sync"; machine: MachineRow }
     | { kind: "probe"; machine: MachineRow }
     | { kind: "toggle"; machine: MachineRow }
     | { kind: "rotate"; machine: MachineRow }
@@ -278,27 +319,40 @@ export async function openComsMachinesOverlay(
     | { kind: "inspect"; machine: MachineRow };
 
   for (;;) {
-    const currentMachines = await deps.listMachines();
+    const [currentMachines, hubToken, hubWsUrl] = await Promise.all([
+      deps.listMachines(),
+      deps.getHubToken ? deps.getHubToken() : Promise.resolve(""),
+      deps.getHubWsUrl ? deps.getHubWsUrl() : Promise.resolve(null),
+    ]);
     const rows: MachineRow[] = currentMachines.map((m) => ({ ...m, id: m.alias }));
     let action: PendingAction | null = null;
     const initialNotice = pendingNotice;
     pendingNotice = undefined;
 
     await openOverlay<string, MachineRow>(ctx, {
-      emptyMessage: "No remote machines configured. Press a to add a remote machine.",
+      emptyMessage: "No remote machines configured. Press a to add a remote machine or t to view hub token.",
       allowEmpty: true,
       initialSelectionId: reselectId,
       initialNotice,
       listSpec: {
         title: "Remote machines",
+        ...(hubToken
+          ? {
+              headerSuffix: (theme: Theme) =>
+                theme.fg("muted", "hub token: ") + theme.fg("accent", hubToken),
+            }
+          : {}),
         countLabel: (items) => `${items.length} machine${items.length === 1 ? "" : "s"}`,
         borderTitle: (items) => {
           const enabled = items.filter((m) => m.enabled).length;
           const activePeers = items.reduce((sum, m) => sum + m.activePeers, 0);
           return `remote machines · ${enabled}/${items.length} enabled · ${activePeers} active peer${activePeers === 1 ? "" : "s"}`;
         },
-        emptyBody: () => "No remote machines configured. Press a to add one and mint its hashed token.",
-        footerHints: "↑↓/jk navigate · Enter details · a add · p probe · e enable/disable · r rotate token · x remove · Esc close",
+        emptyBody: () =>
+          hubToken
+            ? `No remote machines configured. Press a to add one (auto-configures via SSH) or t to view hub token.`
+            : "No remote machines configured. Press a to add one.",
+        footerHints: "↑↓/jk navigate · Enter details · a add · s sync · p probe · t token · e enable/disable · r rotate · x remove · Esc close",
         listItems: () => rows,
         rowParts: (row, theme: Theme) => {
           const probe = probeCache.get(row.alias);
@@ -317,6 +371,16 @@ export async function openComsMachinesOverlay(
         onKey: (key, row) => {
           if (matchesOverlayKey(key, "a")) {
             action = { kind: "add" };
+            return "close";
+          }
+          if (matchesOverlayKey(key, "t")) {
+            if (row) reselectId = row.id;
+            action = { kind: "token" };
+            return "close";
+          }
+          if (matchesOverlayKey(key, "s") && row) {
+            reselectId = row.id;
+            action = { kind: "sync", machine: row };
             return "close";
           }
           if (matchesOverlayKey(key, "p") && row) {
@@ -350,8 +414,13 @@ export async function openComsMachinesOverlay(
     const pending = action as PendingAction | null;
     if (!pending) return;
 
+    if (pending.kind === "token") {
+      await showHubTokenModal(ctx, hubToken, hubWsUrl);
+      continue;
+    }
+
     if (pending.kind === "inspect") {
-      await showMachineDetailModal(ctx, pending.machine, probeCache.get(pending.machine.alias));
+      await showMachineDetailModal(ctx, pending.machine, hubToken, hubWsUrl, probeCache.get(pending.machine.alias));
       continue;
     }
 
@@ -365,13 +434,43 @@ export async function openComsMachinesOverlay(
         continue;
       }
       reselectId = res.machine.alias;
-      await showOneTimeTokenModal(
-        ctx,
-        `Remote machine "${res.machine.alias}" added — copy token now`,
-        res.machine.alias,
-        res.plaintextToken,
-      );
-      pendingNotice = { message: `Added remote machine "${res.machine.alias}" (${res.machine.backend}).`, level: "info" };
+      if (res.provisioning?.ok) {
+        pendingNotice = {
+          message: `Added ${res.machine.alias} — remote ~/.pi/pi-config-settings.json auto-configured to connect to ${res.provisioning.hubWsUrl} (just run pi on ${res.machine.host}!).`,
+          level: "info",
+        };
+      } else if (res.provisioning && !res.provisioning.ok) {
+        pendingNotice = {
+          message: `Added ${res.machine.alias}, but remote SSH auto-config failed: ${sanitizePeerText(res.provisioning.error, 200)} (press s to retry sync or t to view hub token).`,
+          level: "warning",
+        };
+      } else {
+        pendingNotice = {
+          message: `Added remote machine "${res.machine.alias}" (${res.machine.backend}).`,
+          level: "info",
+        };
+      }
+      continue;
+    }
+
+    if (pending.kind === "sync") {
+      if (!deps.syncMachine) {
+        pendingNotice = { message: "SSH config sync is unavailable in this environment.", level: "warning" };
+        continue;
+      }
+      try { ctx.ui?.notify?.(`Syncing hub config to "${pending.machine.alias}" via SSH…`, "info"); } catch {}
+      const syncRes = await deps.syncMachine(pending.machine.alias);
+      if (syncRes.ok) {
+        pendingNotice = {
+          message: `Synced ${pending.machine.alias} — remote ~/.pi/pi-config-settings.json auto-configured to connect to ${syncRes.hubWsUrl} (just run pi on ${pending.machine.host}!).`,
+          level: "info",
+        };
+      } else {
+        pendingNotice = {
+          message: `SSH config sync failed for ${pending.machine.alias}: ${sanitizePeerText(syncRes.error, 200)}`,
+          level: "warning",
+        };
+      }
       continue;
     }
 
@@ -430,14 +529,20 @@ export async function openComsMachinesOverlay(
         pendingNotice = { message: sanitizePeerText(res.error, 180), level: "error" };
         continue;
       }
-      await showOneTimeTokenModal(
-        ctx,
-        `Rotated token for "${res.machine.alias}" — copy now`,
-        res.machine.alias,
-        res.plaintextToken,
-        res.disconnectedPeers > 0 ? `Disconnected ${res.disconnectedPeers} active peer(s) using the previous token.` : undefined,
-      );
-      pendingNotice = { message: `Rotated token for "${res.machine.alias}".`, level: "info" };
+      const disc = res.disconnectedPeers > 0 ? ` (disconnected ${res.disconnectedPeers} active peer(s))` : "";
+      if (res.provisioning?.ok) {
+        pendingNotice = {
+          message: `Rotated token for ${res.machine.alias}${disc} — remote ~/.pi/pi-config-settings.json synced to ${res.provisioning.hubWsUrl}.`,
+          level: "info",
+        };
+      } else if (res.provisioning && !res.provisioning.ok) {
+        pendingNotice = {
+          message: `Rotated token for ${res.machine.alias}${disc}, but SSH sync failed: ${sanitizePeerText(res.provisioning.error, 180)}`,
+          level: "warning",
+        };
+      } else {
+        pendingNotice = { message: `Rotated token for "${res.machine.alias}"${disc}.`, level: "info" };
+      }
       continue;
     }
 

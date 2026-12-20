@@ -72,6 +72,12 @@ export const CATEGORIES: CategoryDef[] = (() => {
 
 const SECRET_KEY_PATTERN = /token|secret|password|auth/i;
 
+/**
+ * Token keys intentionally viewable & copyable in local TUI and loopback-only local HTTP APIs,
+ * while still redacted for non-loopback HTTP callers, WS broadcasts, and model-visible tool output.
+ */
+export const LOCAL_VIEWABLE_TOKEN_KEYS: ReadonlySet<string> = new Set(["pi_ws_hub_token"]);
+
 /** Return true when a key or its env var looks like a secret that should be masked. */
 export function isSecretSettingKey(key: string, def?: SettingsKeyDef): boolean {
   return (
@@ -286,6 +292,7 @@ export function buildSettingBreakdown(
   cwd: string,
   key: string,
   layers?: { global: Record<string, unknown>; project: Record<string, unknown> },
+  opts?: { revealLocalViewableTokens?: boolean },
 ): SettingBreakdown | null {
   const def = SETTINGS_KEYS[key];
   if (!def) return null;
@@ -364,6 +371,9 @@ export function buildSettingBreakdown(
   if (hasEnv) setIn.push("env");
   if (hasGlobalOverride) setIn.push("global");
 
+  const revealValue = opts?.revealLocalViewableTokens === true && LOCAL_VIEWABLE_TOKEN_KEYS.has(key);
+  const sanitize = (v: unknown) => (revealValue ? v : sanitizeSettingValueForModel(key, v, def));
+
   return {
     key,
     category: def.group || "Other",
@@ -373,12 +383,12 @@ export function buildSettingBreakdown(
     global_only: def.global_only === true,
     env_var: def.env ?? null,
     source,
-    effective: sanitizeSettingValueForModel(key, effectiveRaw, def),
+    effective: sanitize(effectiveRaw),
     scopes: {
-      env: hasEnv ? sanitizeSettingValueForModel(key, envRaw, def) : null,
-      project: hasProject ? sanitizeSettingValueForModel(key, resolvedLayers.project[key], def) : null,
-      global: hasGlobal ? sanitizeSettingValueForModel(key, resolvedLayers.global[key], def) : null,
-      default: sanitizeSettingValueForModel(key, defaultVal, def),
+      env: hasEnv ? sanitize(envRaw) : null,
+      project: hasProject ? sanitize(resolvedLayers.project[key]) : null,
+      global: hasGlobal ? sanitize(resolvedLayers.global[key]) : null,
+      default: sanitize(defaultVal),
     },
     set_in: setIn,
   };
@@ -442,8 +452,14 @@ export function filterSettingsAcrossCategories<T extends { id: string; descripti
 export function formatValue(key: string, value: unknown, def: SettingsKeyDef): string {
   if (value === undefined || value === null) return String(def.default);
 
-  // Mask secret-like keys
-  if (def.type === "string" && isSecretSettingKey(key, def) && typeof value === "string" && value !== "") {
+  // Mask secret-like keys (except locally viewable tokens such as pi_ws_hub_token)
+  if (
+    def.type === "string" &&
+    isSecretSettingKey(key, def) &&
+    !LOCAL_VIEWABLE_TOKEN_KEYS.has(key) &&
+    typeof value === "string" &&
+    value !== ""
+  ) {
     return value.length > 4 ? "••••" + value.slice(-4) : "••••••••";
   }
 

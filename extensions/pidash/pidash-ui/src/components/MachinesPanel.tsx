@@ -6,6 +6,8 @@ import { CopyButton } from "@/components/CopyButton";
 
 interface Props {
   notify: (msg: string, level?: string) => void;
+  open?: boolean;
+  onOpenChange?: (open: boolean) => void;
 }
 
 function shellQuotePosix(arg: string): string {
@@ -50,9 +52,16 @@ function formatMachinesCopyText(machines: readonly RemoteMachineSummary[]): stri
 /**
  * Collapsible-by-default Remote Machines inventory backed by read-only `GET /api/machines` (#1895).
  */
-export function MachinesPanel({ notify }: Props) {
-  const [open, setOpen] = useState(false);
+export function MachinesPanel({ notify, open: controlledOpen, onOpenChange }: Props) {
+  const [uncontrolledOpen, setUncontrolledOpen] = useState(false);
+  const open = controlledOpen ?? uncontrolledOpen;
+  const setOpen = (next: boolean) => {
+    if (onOpenChange) onOpenChange(next);
+    else setUncontrolledOpen(next);
+  };
   const [machines, setMachines] = useState<RemoteMachineSummary[]>([]);
+  const [hubToken, setHubToken] = useState<string | null>(null);
+  const [hubWsUrl, setHubWsUrl] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -68,6 +77,8 @@ export function MachinesPanel({ notify }: Props) {
       const data = await res.json();
       const list = Array.isArray(data?.machines) ? (data.machines as RemoteMachineSummary[]) : [];
       setMachines(list);
+      setHubToken(typeof data?.hubToken === "string" && data.hubToken.trim() ? data.hubToken.trim() : null);
+      setHubWsUrl(typeof data?.hubWsUrl === "string" && data.hubWsUrl.trim() ? data.hubWsUrl.trim() : null);
     } catch {
       setError("Failed to load machines");
     } finally {
@@ -91,7 +102,7 @@ export function MachinesPanel({ notify }: Props) {
           type="button"
           data-testid="remote-machines-toggle"
           aria-expanded={open}
-          onClick={() => setOpen((v) => !v)}
+          onClick={() => setOpen(!open)}
           className="flex items-center gap-1 flex-1 min-w-0 text-left text-[11px] font-medium text-foreground hover:text-primary transition-colors"
         >
           {open ? <ChevronDown className="h-3 w-3 shrink-0" /> : <ChevronRight className="h-3 w-3 shrink-0" />}
@@ -120,11 +131,46 @@ export function MachinesPanel({ notify }: Props) {
       </div>
 
       {open && (
-        <div className="px-2.5 pb-2 space-y-1.5 max-h-56 overflow-y-auto min-w-0">
+        <div className="px-2.5 pb-2 space-y-1.5 max-h-64 overflow-y-auto min-w-0">
           {error && <div className="text-[10px] text-red-400">{error}</div>}
+          {hubToken && (
+            <div
+              data-testid="remote-hub-token-box"
+              className="rounded border border-border bg-card/80 p-1.5 text-[10px] space-y-1 min-w-0"
+            >
+              <div className="flex items-center justify-between gap-1.5 min-w-0">
+                <span className="font-medium text-foreground truncate">Hub Token (pi_ws_hub_token)</span>
+                <CopyButton
+                  text={hubToken}
+                  label="Copy token"
+                  title="Copy reusable pi_ws_hub_token"
+                  onCopied={() => notify("Copied hub token")}
+                />
+              </div>
+              <div
+                data-testid="remote-hub-token-value"
+                className="font-mono text-[9.5px] text-muted-foreground break-all select-all"
+              >
+                {hubToken}
+              </div>
+              {hubWsUrl && (
+                <div className="flex items-center justify-between gap-1.5 text-[9.5px] text-muted-foreground min-w-0">
+                  <span className="font-mono truncate" title={hubWsUrl}>
+                    {hubWsUrl}
+                  </span>
+                  <CopyButton
+                    text={hubWsUrl}
+                    label="Copy URL"
+                    title="Copy hub WebSocket URL"
+                    onCopied={() => notify("Copied hub WebSocket URL")}
+                  />
+                </div>
+              )}
+            </div>
+          )}
           {!error && machines.length === 0 && (
             <div className="text-[10px] text-muted-foreground py-1">
-              No remote machines configured. Use <code>/coms-machines</code> in Pi TUI to add one.
+              No remote machines configured. Use <code>/coms-machines</code> in Pi TUI to add one (or connect directly with the Hub Token above).
             </div>
           )}
           {machines.map((m) => (

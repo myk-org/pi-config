@@ -881,4 +881,43 @@ describe("PiDash SettingsPanel global_only parity (#1491)", () => {
     assert.equal(view.sent.at(-1)?.command, "settings-get");
     assert.deepEqual(view.sent.at(-1)?.extra, { scope: "project", refreshReason: "ancestor" });
   });
+
+  it("renders remote_machines as a concise summary with Copy button and panel action (never raw input or [object Object])", async () => {
+    const view = await mountWithPayload({
+      type: "settings-data",
+      scope: "project",
+      keys: [
+        {
+          key: "remote_machines",
+          type: "remote_machines",
+          default: [],
+          stored: undefined,
+          effective: [
+            { alias: "gpu-box", host: "100.64.0.12", port: 22, user: "dev", backend: "podman" },
+            { alias: "arm-node", host: "100.64.0.13", port: 22, user: "dev", backend: "native" },
+          ],
+          source: "G",
+          globalOnly: true,
+          description: "Remote machine pool",
+          group: "Coms",
+        },
+      ],
+    });
+    const summaryEl = elements(view.container, "div").find(
+      (el) => el.getAttribute("data-testid") === "remote-machines-setting-remote_machines",
+    );
+    assert.ok(summaryEl, "remote_machines summary card must render");
+    assert.match(summaryEl!.textContent, /2 configured: gpu-box, arm-node/);
+    assert.match(summaryEl!.textContent, /\/coms-machines/);
+    assert.doesNotMatch(view.container.textContent ?? "", /\[object Object\]/);
+    assert.equal(
+      elements(view.container, "input").some((el) => el.getAttribute("aria-label") === "remote_machines"),
+      false,
+      "remote_machines must not render a raw <input>",
+    );
+    assert.ok(
+      elements(view.container, "button").some((el) => el.getAttribute("aria-label") === "Copy remote_machines value"),
+      "Copy button must remain visible for remote_machines",
+    );
+  });
 });

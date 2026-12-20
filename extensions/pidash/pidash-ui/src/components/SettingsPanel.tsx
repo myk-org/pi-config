@@ -6,6 +6,7 @@ import {
   buildSettingsCategories,
   displaySettingValue as displayValue,
   filterSettingsKeys,
+  formatRemoteMachinesSummary,
   getCopyableSettingValue,
   parseTypedSetting as parseTyped,
 } from "@/lib/settings-edit";
@@ -19,6 +20,7 @@ interface Props {
   onMessage: (handler: (data: any) => void) => () => void;
   notify: (msg: string, level?: string) => void;
   cwd?: string;
+  onOpenRemoteMachines?: () => void;
 }
 
 type Draft = Record<string, unknown>;
@@ -52,7 +54,7 @@ function sourceBadgeMeta(source: SettingsKey["source"]): { label: string; classN
 
 /** #968 G + #1473 — full /pi-config-settings parity: left category sidebar,
  *  cross-category search, strict project/global scopes, and Copy value button. */
-export function SettingsPanel({ sendCmd, onMessage, notify, cwd }: Props) {
+export function SettingsPanel({ sendCmd, onMessage, notify, cwd, onOpenRemoteMachines }: Props) {
   const [scope, setScope] = useState<"project" | "global">("project");
   const [data, setData] = useState<SettingsData | null>(null);
   const [draft, setDraft] = useState<Draft>({});
@@ -483,6 +485,10 @@ export function SettingsPanel({ sendCmd, onMessage, notify, cwd }: Props) {
             const isBool = def.type === "bool" || def.type === "bool_enable";
             const isEnum = Array.isArray(def.enum) && def.enum.length > 0;
             const isJsonObject = def.type === "agent_overrides" || def.type === "tool_permissions";
+            const isRemoteMachines = def.type === "remote_machines";
+            const remoteSummary = isRemoteMachines
+              ? formatRemoteMachinesSummary(def.stored !== undefined ? def.stored : def.effective)
+              : null;
             // Strictly scope-aware boolean state: draft > stored > scope effective > default
             const effectiveBoolBase =
               def.stored !== undefined
@@ -594,8 +600,35 @@ export function SettingsPanel({ sendCmd, onMessage, notify, cwd }: Props) {
                 </div>
 
                 {/* Editor control + Copy button (full width row prevents overflow even in narrow drawers) */}
-                <div className={cn("flex gap-1 min-w-0", isJsonObject ? "items-start" : "items-center")}>
-                  {isBool ? (
+                <div className={cn("flex gap-1 min-w-0", isJsonObject || isRemoteMachines ? "items-start" : "items-center")}>
+                  {isRemoteMachines && remoteSummary ? (
+                    <div
+                      data-testid={`remote-machines-setting-${def.key}`}
+                      className="flex-1 min-w-0 rounded border border-border bg-muted/20 px-2 py-1.5 text-[11px] space-y-1"
+                    >
+                      <div className="font-mono text-foreground break-words">{remoteSummary.text}</div>
+                      <div className="flex items-center justify-between flex-wrap gap-1.5 text-[10px] text-muted-foreground">
+                        <span>
+                          Manage via{" "}
+                          {onOpenRemoteMachines ? (
+                            <button
+                              type="button"
+                              className="underline font-medium text-primary hover:text-primary/80 cursor-pointer"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                onOpenRemoteMachines();
+                              }}
+                            >
+                              Remote Machines panel
+                            </button>
+                          ) : (
+                            <span className="font-medium text-foreground">Remote Machines panel</span>
+                          )}{" "}
+                          or <code>/coms-machines</code> in TUI
+                        </span>
+                      </div>
+                    </div>
+                  ) : isBool ? (
                     <button
                       type="button"
                       className={cn(
@@ -796,7 +829,7 @@ export function SettingsPanel({ sendCmd, onMessage, notify, cwd }: Props) {
                   </div>
                 )}
 
-                {!isBool && !isEnum && (dirty || errors[def.key]) && (
+                {!isBool && !isEnum && !isRemoteMachines && (dirty || errors[def.key]) && (
                   <div className="flex items-center gap-2 justify-end flex-wrap">
                     {errors[def.key] && <span className="text-[10px] text-red-400 break-words">{errors[def.key]}</span>}
                     {dirty && !errors[def.key] && !editBlocked && (
@@ -821,7 +854,7 @@ export function SettingsPanel({ sendCmd, onMessage, notify, cwd }: Props) {
                   </div>
                 )}
 
-                {isSet && !dirty && !editBlocked && (
+                {isSet && !dirty && !editBlocked && !isRemoteMachines && (
                   <div className="text-right">
                     <button
                       type="button"

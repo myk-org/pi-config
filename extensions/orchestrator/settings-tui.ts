@@ -59,6 +59,7 @@ import {
   getCategoryLabelForKey,
   isSecretNoChange,
   isSecretSettingKey,
+  LOCAL_VIEWABLE_TOKEN_KEYS,
   isUnionedSecurityListKey,
   registerSettingsTuiCommand,
   resolveModelKeySubmenu,
@@ -85,6 +86,22 @@ import {
 // Re-export helpers for external consumers
 const log = createLogger("settings_tui");
 log.debug("settings-tui module loaded");
+
+/** Event emitted by `/pi-config-settings` to launch the interactive Remote Machines overlay owned by `coms`. */
+export const OPEN_REMOTE_MACHINES_EVENT = "coms:open-machines-overlay";
+
+export interface OpenRemoteMachinesEventPayload {
+  ctx: ExtensionCommandContext;
+  handled?: boolean;
+  done?: Promise<void>;
+}
+
+export interface SettingsOverlayResumeState {
+  editScope: SettingsScope;
+  categoryIndex: number;
+  searchQuery: string;
+  selectedId?: string;
+}
 
 export {
   CATEGORIES,
@@ -310,6 +327,7 @@ export interface BuildCategoryItemsOptions {
   getAvailableAgents?: () => string[];
   showCategoryTag?: boolean;
   categories?: readonly CategoryDef[];
+  onOpenRemoteMachines?: () => void;
 }
 
 export function buildCategoryItems(
@@ -446,7 +464,7 @@ export function buildCategoryItems(
             break;
           }
 
-          const isSecret = isSecretSettingKey(key, def);
+          const isSecret = isSecretSettingKey(key, def) && !LOCAL_VIEWABLE_TOKEN_KEYS.has(key);
           item.submenu = (current: string, done: (val?: string) => void): Component => {
             // Re-read secret scope info fresh on open so repeated edits never see stale state.
             const secretInfo = isSecret ? resolveSecretPrefill(key, editScope, cwd) : null;
@@ -548,6 +566,34 @@ export function buildCategoryItems(
           };
           break;
         }
+
+        case "remote_machines": {
+          item.submenu = (_current: string, done: (val?: string) => void): Component => {
+            const trigger = options?.onOpenRemoteMachines;
+            if (trigger) {
+              // Defer close until after SettingsList assigns submenuComponent so it never stays stuck open.
+              Promise.resolve().then(() => {
+                done(undefined);
+                trigger();
+              });
+              return { render: () => [], invalidate: () => {} };
+            }
+            return {
+              render: () => [
+                theme.fg("accent", theme.bold("Remote machines")),
+                theme.fg("dim", "  Run /coms-machines to add, probe, toggle, rotate token, or remove remote machines."),
+                theme.fg("dim", "  Press Esc or Enter to return"),
+              ],
+              handleInput: (data: string) => {
+                if (matchesKey(data, Key.escape) || matchesKey(data, Key.enter)) {
+                  done(undefined);
+                }
+              },
+              invalidate: () => {},
+            };
+          };
+          break;
+        }
       }
     }
 
@@ -563,7 +609,10 @@ export function buildSettingItems(
   editScope: SettingsScope,
   theme: Theme,
   modelRegistry?: ModelRegistry,
-  options?: Pick<BuildCategoryItemsOptions, "showCategoryTag" | "categories" | "getAvailableAgents" | "getProviderModelInfo">,
+  options?: Pick<
+    BuildCategoryItemsOptions,
+    "showCategoryTag" | "categories" | "getAvailableAgents" | "getProviderModelInfo" | "onOpenRemoteMachines"
+  >,
 ): SettingItem[] {
   const categories = options?.categories ?? CATEGORIES;
   const snapshot = loadSettingsSourceSnapshot(cwd);
@@ -575,6 +624,7 @@ export function buildSettingItems(
     showCategoryTag: options?.showCategoryTag,
     getProviderModelInfo: options?.getProviderModelInfo ?? (() => (pmInfoCache ??= getProviderModelInfo(modelRegistry))),
     getAvailableAgents: options?.getAvailableAgents ?? (() => (agentsCache ??= getAvailableAgentNames(cwd))),
+    onOpenRemoteMachines: options?.onOpenRemoteMachines,
   };
   const all: SettingItem[] = [];
   for (let i = 0; i < categories.length; i++) {
@@ -618,6 +668,11 @@ function deleteFromScope(key: string, scope: SettingsScope, cwd: string) {
 
 export interface SettingsOverlayOptions {
   categories?: readonly CategoryDef[];
+  initialCategoryIndex?: number;
+  initialSearchQuery?: string;
+  initialSelectedId?: string;
+  initialStatusBanner?: { text: string; level: "warning" | "error" | "info" };
+  onOpenRemoteMachines?: (state: SettingsOverlayResumeState) => void;
 }
 
 export class SettingsOverlay implements Component {
@@ -632,6 +687,7 @@ export class SettingsOverlay implements Component {
   private done: (value: undefined) => void;
   private notify: (msg: string, level: "info" | "error") => void;
   private onSettingChanged?: (key: string) => void;
+  private onOpenRemoteMachines?: (state: SettingsOverlayResumeState) => void;
   private searchInput: Input;
   private settingsList!: SettingsList;
   private currentItems: SettingItem[];
@@ -661,17 +717,45 @@ export class SettingsOverlay implements Component {
     this.cwd = cwd;
     this.modelRegistry = modelRegistry;
     this.editScope = initialScope;
-    this.categoryIndex = 0;
-    this.focusPane = "items";
     this.categories = options?.categories && options.categories.length > 0 ? options.categories : CATEGORIES;
+    const rawIdx = options?.initialCategoryIndex ?? 0;
+    this.categoryIndex = Math.max(0, Math.min(this.categories.length - 1, rawIdx));
+    this.focusPane = "items";
     this.done = done;
     this.notify = notify;
     this.onSettingChanged = onSettingChanged;
+    this.onOpenRemoteMachines = options?.onOpenRemoteMachines;
     this.searchInput = new Input();
+    if (options?.initialSearchQuery) {
+      this.searchInput.setValue(options.initialSearchQuery);
+    }
+    if (options?.initialStatusBanner) {
+      this.statusBanner = options.initialStatusBanner;
+    }
     this.currentItems = [];
     this.allSearchItemsCache = null;
     this.rebuild();
+    if (options?.initialSelectedId) {
+      this.settingsList.selectItem(options.initialSelectedId);
+    }
   }
+
+  private captureResumeState(): SettingsOverlayResumeState {
+    const state = getSettingsListState(this.settingsList);
+    const selectedId = state.displayItems[state.selectedIndex]?.id;
+    return {
+      editScope: this.editScope,
+      categoryIndex: this.categoryIndex,
+      searchQuery: this.searchInput.getValue(),
+      selectedId,
+    };
+  }
+
+  private handleOpenRemoteMachines = (): void => {
+    if (!this.onOpenRemoteMachines) return;
+    this.invalidate();
+    this.onOpenRemoteMachines(this.captureResumeState());
+  };
 
   private get searchQuery(): string {
     return this.searchInput.getValue().trim();
@@ -699,6 +783,7 @@ export class SettingsOverlay implements Component {
           categories: this.categories,
           showCategoryTag: true,
           getAvailableAgents: () => (this.cachedAvailableAgents ??= getAvailableAgentNames(this.cwd)),
+          onOpenRemoteMachines: this.onOpenRemoteMachines ? this.handleOpenRemoteMachines : undefined,
         },
       );
     }
@@ -832,6 +917,7 @@ export class SettingsOverlay implements Component {
           categories: this.categories,
           showCategoryTag: false,
           getAvailableAgents: () => (this.cachedAvailableAgents ??= getAvailableAgentNames(this.cwd)),
+          onOpenRemoteMachines: this.onOpenRemoteMachines ? this.handleOpenRemoteMachines : undefined,
         },
       );
       this.settingsList = this.createSettingsList(this.currentItems, false);
@@ -1360,39 +1446,76 @@ export class SettingsOverlay implements Component {
 
 // ── Main command handler ────────────────────────────────────────
 
-async function openSettingsTui(ctx: ExtensionCommandContext, pi?: ExtensionAPI): Promise<void> {
+export async function openSettingsTui(ctx: ExtensionCommandContext, pi?: ExtensionAPI): Promise<void> {
   log.info("settings_opened");
   if (!hasInteractiveTui(ctx)) {
     if (ctx?.hasUI) ctx.ui.notify("/pi-config-settings requires TUI mode", "error");
     return;
   }
 
-  const editScope: SettingsScope = "project";
   const cwd = ctx.cwd;
   const modelRegistry = ctx.modelRegistry;
-
-  // Clear cached settings so TUI always shows fresh values
-  clearSettingsCache();
+  let resumeState: SettingsOverlayResumeState = {
+    editScope: "project",
+    categoryIndex: 0,
+    searchQuery: "",
+  };
+  let initialStatusBanner: { text: string; level: "warning" | "error" | "info" } | undefined;
 
   // One backup per visit, not per keystroke-saved value.
   beginSettingsEditSession();
   try {
-    await ctx.ui.custom<undefined>(
-      (tui, theme, _kb, done) =>
-        new SettingsOverlay(
-          tui,
-          theme,
-          cwd,
-          modelRegistry,
-          editScope,
-          done,
-          (msg, level) => ctx.ui.notify(msg, level),
-          (key) => {
-            try { pi?.events?.emit?.("orchestrator:settings-changed", { key, cwd }); } catch {}
-          },
-        ),
-      OVERLAY_OPTS,
-    );
+    for (;;) {
+      // Clear cached settings so TUI always shows fresh values on open and return
+      clearSettingsCache();
+      let pendingRemoteMachines: SettingsOverlayResumeState | null = null;
+      await ctx.ui.custom<undefined>(
+        (tui, theme, _kb, done) =>
+          new SettingsOverlay(
+            tui,
+            theme,
+            cwd,
+            modelRegistry,
+            resumeState.editScope,
+            done,
+            (msg, level) => ctx.ui.notify(msg, level),
+            (key) => {
+              try { pi?.events?.emit?.("orchestrator:settings-changed", { key, cwd }); } catch {}
+            },
+            {
+              initialCategoryIndex: resumeState.categoryIndex,
+              initialSearchQuery: resumeState.searchQuery,
+              initialSelectedId: resumeState.selectedId,
+              initialStatusBanner,
+              onOpenRemoteMachines: (state) => {
+                pendingRemoteMachines = state;
+                done(undefined);
+              },
+            },
+          ),
+        OVERLAY_OPTS,
+      );
+      initialStatusBanner = undefined;
+      if (!pendingRemoteMachines) break;
+
+      resumeState = pendingRemoteMachines;
+      const req: OpenRemoteMachinesEventPayload = { ctx };
+      try { pi?.events?.emit?.(OPEN_REMOTE_MACHINES_EVENT, req); } catch {}
+      if (req.handled && req.done) {
+        try {
+          await req.done;
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          initialStatusBanner = { text: `Remote machines error: ${msg}`, level: "error" };
+        }
+        try { pi?.events?.emit?.("orchestrator:settings-changed", { key: "remote_machines", cwd }); } catch {}
+      } else {
+        initialStatusBanner = {
+          text: "Remote machines manager unavailable — enable the coms extension or run /coms-machines",
+          level: "warning",
+        };
+      }
+    }
   } finally {
     dismissTooltip();
     endSettingsEditSession();

@@ -45,6 +45,7 @@ import stripJsonComments from "strip-json-comments";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { parseBindAddress } from "../shared/lan-host.js";
 import {
+  mintStaticHubToken,
   normalizeRemoteMachinesList,
   parseRemoteWsUrl,
   type RemoteMachineRecord,
@@ -644,6 +645,7 @@ let globalSettingsPathOverride: string | null = null;
 
 export function setGlobalSettingsPath(path: string | null): void {
   globalSettingsPathOverride = path;
+  inMemoryFallbackHubToken = null;
   clearSettingsCache();
 }
 
@@ -989,6 +991,15 @@ export function validateSetting(
           };
         }
         return { ok: true, value: parsed };
+      }
+      if (key === "pi_ws_hub_token" && trimmed !== "") {
+        if (/[\x00-\x1f\x7f\s]/.test(trimmed)) {
+          return {
+            ok: false,
+            error: `${key} must not contain whitespace or control characters`,
+          };
+        }
+        return { ok: true, value: trimmed };
       }
       if (Array.isArray(def.enum) && def.enum.length > 0 && !def.enum.includes(trimmed)) {
         return { ok: false, error: `${key} must be one of: ${def.enum.join(", ")}` };
@@ -2406,6 +2417,53 @@ export function getRemoteHubConfig(cwd: string = process.cwd()): { url: string; 
   if (!url) return null;
   const token = String(getSetting(cwd, "pi_ws_remote_token") || "").trim();
   return { url, token };
+}
+
+/** Return the configured static hub bearer token (`pi_ws_hub_token` / `PI_WS_HUB_TOKEN`), or `""` if unset. */
+export function getPiWsHubToken(cwd: string = process.cwd()): string {
+  return String(getSetting(cwd, "pi_ws_hub_token") || "").trim();
+}
+
+let inMemoryFallbackHubToken: string | null = null;
+
+/**
+ * Return the reusable static hub token (`pi_ws_hub_token`), auto-generating and persisting it
+ * ONCE to global `~/.pi/pi-config-settings.json` (`0o600`) when unset.
+ */
+export function ensurePiWsHubToken(cwd: string = process.cwd()): string {
+  clearSettingsCache();
+  const existing = getPiWsHubToken(cwd);
+  if (existing) {
+    inMemoryFallbackHubToken = null;
+    return existing;
+  }
+  const generated = mintStaticHubToken();
+  // First attempt CAS insert when key is absent; if key exists as "", replace empty value.
+  let saved = updateSettingsTransaction(cwd, "global", [
+    { key: "pi_ws_hub_token", value: generated, expected: { exists: false } },
+  ]);
+  if (!saved.ok && saved.reason === "conflict") {
+    clearSettingsCache();
+    const raced = getPiWsHubToken(cwd);
+    if (raced) return raced;
+    saved = updateSettingsTransaction(cwd, "global", [
+      { key: "pi_ws_hub_token", value: generated, expected: { exists: true, value: "" } },
+    ]);
+    if (!saved.ok && saved.reason === "conflict") {
+      clearSettingsCache();
+      const raced2 = getPiWsHubToken(cwd);
+      if (raced2) return raced2;
+    }
+  }
+  if (saved.ok) {
+    inMemoryFallbackHubToken = null;
+    return generated;
+  }
+  // E.g. under NODE_TEST_CONTEXT without a temp global settings path — keep a process-local fallback
+  // so tests never touch real ~/.pi/pi-config-settings.json.
+  log.debug("pi_ws_hub_token_persist_skipped", { reason: saved.reason, error: saved.error });
+  if (!inMemoryFallbackHubToken) inMemoryFallbackHubToken = generated;
+  return inMemoryFallbackHubToken;
 }
 
 /**

@@ -39,15 +39,17 @@ import { existsSync, mkdirSync, readFileSync, unlinkSync, watch, writeFileSync, 
 import { randomUUID } from "node:crypto";
 import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
-import { clearSettingsCache, getSetting, resolveEffectiveOutsideCwdAccess, updateSetting } from "../orchestrator/project-settings.js";
+import { clearSettingsCache, ensurePiWsHubToken, getSetting, resolveEffectiveOutsideCwdAccess, updateSetting } from "../orchestrator/project-settings.js";
 import { MIN_PI_VERSION } from "../shared/pi-version.js";
 import {
     mintRemoteMachineToken,
     normalizeRemoteMachineEntry,
     normalizeRemoteMachinesList,
     probeRemoteMachine,
+    provisionRemoteHubConfig,
     redactRemoteMachine,
     resolveHubProbeUrlForRemote,
+    type ProvisionRemoteHubConfigResult,
     type RemoteMachineProbeResult,
     type RemoteMachineRecord,
 } from "../shared/remote-machines.js";
@@ -1838,21 +1840,73 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
             }));
         };
 
+        const resolveLocalHubWsUrl = (): string | null => {
+            const hubBind = String(getSetting(cwd, "pi_ws_bind") || "127.0.0.1");
+            const hubPort = Number(getSetting(cwd, "pi_ws_port")) || 19192;
+            const target = resolveHubProbeUrlForRemote({ bind: hubBind, port: hubPort });
+            return target.ok ? target.wsUrl : null;
+        };
+
+        const provisionLocally = async (machine: RemoteMachineRecord): Promise<ProvisionRemoteHubConfigResult> => {
+            const hubBind = String(getSetting(cwd, "pi_ws_bind") || "127.0.0.1");
+            const hubPort = Number(getSetting(cwd, "pi_ws_port")) || 19192;
+            const target = resolveHubProbeUrlForRemote({ bind: hubBind, port: hubPort });
+            if (!target.ok) return { ok: false, error: target.error };
+            const hubToken = ensurePiWsHubToken(cwd);
+            return await provisionRemoteHubConfig(machine, target.wsUrl, hubToken, { logger: log });
+        };
+
+        const getHubToken = async (): Promise<string> => {
+            const hub = getHub();
+            if (hub) {
+                try {
+                    const res = await hub.rpc<{ hubToken?: string }>("machines", "list", {});
+                    if (typeof res?.hubToken === "string" && res.hubToken.trim()) return res.hubToken.trim();
+                } catch { /* fallback to local global settings */ }
+            }
+            return ensurePiWsHubToken(cwd);
+        };
+
+        const getHubWsUrl = async (): Promise<string | null> => {
+            const hub = getHub();
+            if (hub) {
+                try {
+                    const res = await hub.rpc<{ hubWsUrl?: string | null }>("machines", "list", {});
+                    if (typeof res?.hubWsUrl === "string" && res.hubWsUrl.trim()) return res.hubWsUrl.trim();
+                } catch { /* fallback to local global settings */ }
+            }
+            return resolveLocalHubWsUrl();
+        };
+
         if (!hasInteractiveTui(ctx) || isBrowserDispatch(ctx)) {
-            const machines = await listMachines();
-            try { ctx?.ui?.notify?.(formatComsMachinesPlainText(machines), "info"); } catch {}
+            const [machines, hubToken, hubWsUrl] = await Promise.all([listMachines(), getHubToken(), getHubWsUrl()]);
+            try { ctx?.ui?.notify?.(formatComsMachinesPlainText(machines, hubToken, hubWsUrl), "info"); } catch {}
             return;
         }
 
         await openComsMachinesOverlay(ctx, {
             listMachines,
+            getHubToken,
+            getHubWsUrl,
             addMachine: async (input: AddRemoteMachineInput) => {
                 const hub = getHub();
                 if (hub) {
                     try {
-                        const res = await hub.rpc<{ ok: boolean; machine: any; plaintextToken: string }>("machines", "add", { ...input });
-                        if (res?.ok && res.machine && res.plaintextToken) {
-                            return { ok: true, machine: res.machine, plaintextToken: res.plaintextToken };
+                        const res = await hub.rpc<{
+                            ok: boolean;
+                            machine: any;
+                            plaintextToken?: string;
+                            hubToken?: string;
+                            provisioning?: ProvisionRemoteHubConfigResult;
+                        }>("machines", "add", { ...input }, { timeoutMs: 25_000 });
+                        if (res?.ok && res.machine) {
+                            return {
+                                ok: true,
+                                machine: res.machine,
+                                plaintextToken: res.plaintextToken,
+                                hubToken: res.hubToken,
+                                provisioning: res.provisioning,
+                            };
                         }
                     } catch (err) {
                         return { ok: false, error: err instanceof Error ? err.message : String(err) };
@@ -1873,7 +1927,37 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
                 if (!normalized.ok) return { ok: false, error: normalized.error };
                 const saved = updateSetting(cwd, "global", "remote_machines", [...current, normalized.value]);
                 if (!saved.ok) return { ok: false, error: saved.error };
-                return { ok: true, machine: redactRemoteMachine(normalized.value), plaintextToken };
+                const hubToken = ensurePiWsHubToken(cwd);
+                const provisioning = await provisionLocally(normalized.value);
+                return { ok: true, machine: redactRemoteMachine(normalized.value), plaintextToken, hubToken, provisioning };
+            },
+            syncMachine: async (alias: string) => {
+                const hub = getHub();
+                if (hub) {
+                    try {
+                        const res = await hub.rpc<{
+                            ok: boolean;
+                            alias: string;
+                            remoteSettingsPath?: string;
+                            hubWsUrl?: string;
+                            error?: string;
+                        }>("machines", "sync", { alias }, { timeoutMs: 25_000 });
+                        if (res?.ok && res.remoteSettingsPath && res.hubWsUrl) {
+                            return { ok: true, alias: res.alias, remoteSettingsPath: res.remoteSettingsPath, hubWsUrl: res.hubWsUrl };
+                        }
+                        if (res && !res.ok) {
+                            return { ok: false, error: res.error || `SSH config sync failed for "${alias}"` };
+                        }
+                    } catch (err) {
+                        return { ok: false, error: err instanceof Error ? err.message : String(err) };
+                    }
+                }
+                clearSettingsCache();
+                const machine = readConfiguredRemoteMachines(cwd).find((m) => m.alias === alias);
+                if (!machine) return { ok: false, error: `Remote machine "${alias}" not found` };
+                const res = await provisionLocally(machine);
+                if (!res.ok) return { ok: false, error: res.error };
+                return { ok: true, alias, remoteSettingsPath: res.remoteSettingsPath, hubWsUrl: res.hubWsUrl };
             },
             probeMachine: async (alias: string): Promise<RemoteMachineProbeResult> => {
                 const hub = getHub();
@@ -1931,9 +2015,21 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
                 const hub = getHub();
                 if (hub) {
                     try {
-                        const res = await hub.rpc<{ ok: boolean; machine: any; plaintextToken: string; disconnectedPeers?: number }>("machines", "rotate_token", { alias });
-                        if (res?.ok && res.machine && res.plaintextToken) {
-                            return { ok: true, machine: res.machine, plaintextToken: res.plaintextToken, disconnectedPeers: res.disconnectedPeers ?? 0 };
+                        const res = await hub.rpc<{
+                            ok: boolean;
+                            machine: any;
+                            plaintextToken?: string;
+                            disconnectedPeers?: number;
+                            provisioning?: ProvisionRemoteHubConfigResult;
+                        }>("machines", "rotate_token", { alias }, { timeoutMs: 25_000 });
+                        if (res?.ok && res.machine) {
+                            return {
+                                ok: true,
+                                machine: res.machine,
+                                plaintextToken: res.plaintextToken,
+                                disconnectedPeers: res.disconnectedPeers ?? 0,
+                                provisioning: res.provisioning,
+                            };
                         }
                     } catch (err) {
                         return { ok: false, error: err instanceof Error ? err.message : String(err) };
@@ -1949,7 +2045,8 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
                 next[idx] = updated;
                 const saved = updateSetting(cwd, "global", "remote_machines", next);
                 if (!saved.ok) return { ok: false, error: saved.error };
-                return { ok: true, machine: redactRemoteMachine(updated), plaintextToken, disconnectedPeers: 0 };
+                const provisioning = await provisionLocally(updated);
+                return { ok: true, machine: redactRemoteMachine(updated), plaintextToken, disconnectedPeers: 0, provisioning };
             },
             removeMachine: async (alias: string) => {
                 const hub = getHub();
@@ -3032,6 +3129,7 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
     const ensureSettingsChangedRegistration = (): void => {
         if (settingsChangedUnsubscribe) return;
         try {
+            const unsubs: Array<() => void> = [];
             const unsub = pi.events?.on?.("orchestrator:settings-changed", (data: unknown) => {
                 const evt = data as { key?: string; cwd?: string } | null;
                 if (evt?.key === "coms_peer_sandbox" || evt?.key === "coms_peer_sandbox_base_image") {
@@ -3048,7 +3146,21 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
                     schedulePidashComsSnapshot();
                 }
             });
-            if (typeof unsub === "function") settingsChangedUnsubscribe = unsub;
+            if (typeof unsub === "function") unsubs.push(unsub);
+            const openMachinesUnsub = pi.events?.on?.("coms:open-machines-overlay", (raw: unknown) => {
+                const req = raw as { ctx?: any; handled?: boolean; done?: Promise<void> } | null;
+                if (!req || typeof req !== "object" || !req.ctx) return;
+                req.handled = true;
+                req.done = comsMachinesCmdHandler("", req.ctx);
+            });
+            if (typeof openMachinesUnsub === "function") unsubs.push(openMachinesUnsub);
+            if (unsubs.length > 0) {
+                settingsChangedUnsubscribe = () => {
+                    for (const u of unsubs) {
+                        try { u(); } catch { /* ignore */ }
+                    }
+                };
+            }
         } catch { /* ignore */ }
     };
     ensureSettingsChangedRegistration();

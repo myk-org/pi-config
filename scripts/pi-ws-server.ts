@@ -73,6 +73,8 @@ export interface StartPiWsServerOptions {
   handlers?: WsHubDomainHandler[];
   registerSignalHandlers?: boolean;
   isLocalClient?: (req: IncomingMessage, bind: string) => boolean;
+  /** Optional explicit static hub token override (tests); defaults to global `pi_ws_hub_token`. */
+  hubToken?: string;
   machinesOptions?: Omit<
     MachinesHandlerOptions,
     "sessionsHandler" | "getHubBind" | "getHubPort" | "disconnectPeersByMachine" | "revokeTokensByMachine"
@@ -288,7 +290,14 @@ export async function startPiWsServer(opts: StartPiWsServerOptions = {}): Promis
       isLocalHostClient(req.socket.remoteAddress, listenBind, req.socket.localAddress));
 
   const tokenStore = new WsHubTokenStore({ storePath: tokenStorePath });
-  const hub = createWsHub({ serverId: opts.serverId });
+  let machinesHandlerRef: MachinesDomainHandler | null = null;
+  const hub = createWsHub({
+    serverId: opts.serverId,
+    resolveStaticHubMachine: (info) => {
+      const m = machinesHandlerRef?.findMatchingMachine(info) ?? null;
+      return m ? { alias: m.alias, host: m.host, backend: m.backend } : null;
+    },
+  });
   const sessionsHandler = createSessionsHandler({
     broadcastEvent: (ev) => hub.broadcastEvent(ev),
     callPeerRpc: hub.callPeerRpc,
@@ -299,14 +308,24 @@ export async function startPiWsServer(opts: StartPiWsServerOptions = {}): Promis
   });
   const confirmHandler = createConfirmHandler({ hub });
   let actualPort = requestedPort;
+  const explicitHubToken = typeof opts.hubToken === "string" && opts.hubToken.trim() ? opts.hubToken.trim() : null;
   const machinesHandler = createMachinesHandler({
     ...opts.machinesOptions,
+    ...(explicitHubToken
+      ? {
+          loadHubToken: () => explicitHubToken,
+          ensureHubToken: () => explicitHubToken,
+        }
+      : {}),
     sessionsHandler,
     getHubBind: () => bind,
     getHubPort: () => actualPort,
     disconnectPeersByMachine: (alias, reason) => hub.disconnectPeersByMachine(alias, reason),
     revokeTokensByMachine: (alias) => tokenStore.revokeByMachine(alias),
   });
+  machinesHandlerRef = machinesHandler;
+  // Auto-generate static pi_ws_hub_token once on server startup if unset.
+  machinesHandler.ensureHubToken();
   hub.registerHandler(sessionsHandler);
   hub.registerHandler(comsHandler);
   hub.registerHandler(confirmHandler);
@@ -332,6 +351,7 @@ export async function startPiWsServer(opts: StartPiWsServerOptions = {}): Promis
         isLoopback: boolean;
         token: WsHubTokenMetadata | null;
         remoteMachine: WsHubAuthenticatedRemoteMachine | null;
+        staticHubAuth?: boolean;
       }
     | { ok: false; status: number; error: string };
 
@@ -387,7 +407,8 @@ export async function startPiWsServer(opts: StartPiWsServerOptions = {}): Promis
         };
       }
 
-      // Accept hashed remote-machine bearer tokens ONLY for `/ws/peer` sessions (NEVER HTTP routes or `/ws/client`).
+      // Accept hashed remote-machine bearer tokens AND the static reusable `pi_ws_hub_token`
+      // strictly for `/ws/peer` sessions (NEVER HTTP routes or `/ws/client`).
       if (requiredRole === "peer") {
         return machinesHandler
           .verifyBearerToken(rawBearer, req.socket.remoteAddress)
@@ -412,6 +433,29 @@ export async function startPiWsServer(opts: StartPiWsServerOptions = {}): Promis
                   backend: machine.backend,
                 },
               };
+            }
+            if (machineAuth.status === 401) {
+              const staticAuth = machinesHandler.verifyStaticHubToken(rawBearer, req.socket.remoteAddress);
+              if (staticAuth.ok) {
+                const matched = staticAuth.matchedMachine;
+                return {
+                  ok: true,
+                  remoteCaller: true,
+                  isLoopback: false,
+                  token: {
+                    tokenId: "static-hub-token",
+                    role: "peer",
+                    label: "static-hub-token",
+                    ...(matched ? { machine: matched.alias } : {}),
+                    remote: true,
+                    createdAt: startedAt,
+                  },
+                  remoteMachine: matched
+                    ? { alias: matched.alias, host: matched.host, backend: matched.backend }
+                    : null,
+                  staticHubAuth: true,
+                };
+              }
             }
             return { ok: false, status: machineAuth.status, error: machineAuth.error };
           });
@@ -707,6 +751,7 @@ export async function startPiWsServer(opts: StartPiWsServerOptions = {}): Promis
           token: auth.token,
           remoteMachine: auth.remoteMachine,
           remoteAddress: req.socket.remoteAddress,
+          ...(auth.staticHubAuth ? { staticHubAuth: true } : {}),
         };
         if (role === "peer") {
           hub.attachPeerSocket(ws, meta);

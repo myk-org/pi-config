@@ -169,6 +169,23 @@ export function parseTypedSetting(raw: string, def: SettingsKey): { value: unkno
   return { value: raw };
 }
 
+/** Summarize `remote_machines` records for display/copy without rendering raw objects or token hashes. */
+export function formatRemoteMachinesSummary(raw: unknown): { count: number; aliases: string[]; text: string } {
+  if (!Array.isArray(raw) || raw.length === 0) {
+    return { count: 0, aliases: [], text: "No remote machines configured" };
+  }
+  const aliases = raw
+    .map((item) =>
+      item && typeof item === "object" && typeof (item as { alias?: unknown }).alias === "string"
+        ? (item as { alias: string }).alias.trim()
+        : "",
+    )
+    .filter(Boolean);
+  const count = raw.length;
+  const text = aliases.length > 0 ? `${count} configured: ${aliases.join(", ")}` : `${count} configured`;
+  return { count, aliases, text };
+}
+
 /** Format a stored setting value for the editor input. */
 export function displaySettingValue(v: unknown): string {
   if (v === undefined) return "";
@@ -176,6 +193,9 @@ export function displaySettingValue(v: unknown): string {
   if (Array.isArray(v)) {
     // Preserve commas and bracket-prefixed entries losslessly across edit round-trips.
     if (v.some((item) => typeof item === "string" && (item.includes(",") || item.trim().startsWith("[")))) {
+      return JSON.stringify(v);
+    }
+    if (v.some((item) => typeof item === "object" && item !== null)) {
       return JSON.stringify(v);
     }
     return v.join(", ");
@@ -233,6 +253,7 @@ export function getCopyableSettingValue(def: SettingsKey, hasDraft: boolean, dra
       : def.effective !== undefined
         ? def.effective
         : def.default;
+  if (def.type === "remote_machines") return formatRemoteMachinesSummary(raw).text;
   if (raw === undefined || raw === null) return "";
   if (typeof raw === "string") return raw;
   if (typeof raw === "boolean" || typeof raw === "number") return String(raw);

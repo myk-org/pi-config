@@ -6,7 +6,7 @@
  * `coms`, `pidash`, etc.) or `@earendil-works/*`.
  */
 
-import { execFile } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import * as crypto from "node:crypto";
 import * as fs from "node:fs";
 import * as net from "node:net";
@@ -273,6 +273,25 @@ export function validateRemoteMachineAlias(
   return { ok: true, value: trimmed };
 }
 
+/**
+ * Sanitize an arbitrary remote peer hostname into a strict lowercase machine alias slug
+ * validated via `validateRemoteMachineAlias` (fallback `"remote"`).
+ */
+export function sanitizeRemoteHostnameToAlias(rawHostname: unknown): string {
+  if (typeof rawHostname !== "string") return "remote";
+  const cleaned = rawHostname
+    .replace(/[\x00-\x1f\x7f]/g, "")
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9._-]+/g, "-")
+    .replace(/^[^a-z0-9]+/, "")
+    .replace(/-{2,}/g, "-")
+    .slice(0, 32)
+    .replace(/[-._]+$/, "");
+  const check = validateRemoteMachineAlias(cleaned);
+  return check.ok ? check.value : "remote";
+}
+
 // ── Token Hashing & Constant-Time Verification ──────────────────────
 
 /** Compute the canonical persisted SHA-256 digest (`sha256:<64-hex>`) for a machine bearer token. */
@@ -304,6 +323,23 @@ export function mintRemoteMachineToken(): { plaintextToken: string; tokenHash: s
   const plaintextToken = `pirm_${crypto.randomBytes(32).toString("base64url")}`;
   const tokenHash = hashMachineToken(plaintextToken);
   return { plaintextToken, tokenHash };
+}
+
+/** Mint a reusable 256-bit static hub token (`pi_ws_hub_token`) for zero-registration `/ws/peer` auth. */
+export function mintStaticHubToken(): string {
+  return `pihub_${crypto.randomBytes(32).toString("base64url")}`;
+}
+
+/**
+ * Verify a candidate bearer token against the configured `pi_ws_hub_token` in constant time
+ * (comparing SHA-256 digests via `crypto.timingSafeEqual` so custom tokens of any length are safe).
+ */
+export function verifyStaticHubToken(rawToken: string, expectedToken: string): boolean {
+  if (typeof rawToken !== "string" || rawToken.length === 0) return false;
+  if (typeof expectedToken !== "string" || expectedToken.length === 0) return false;
+  const candidateDigest = crypto.createHash("sha256").update(rawToken, "utf8").digest();
+  const expectedDigest = crypto.createHash("sha256").update(expectedToken, "utf8").digest();
+  return crypto.timingSafeEqual(candidateDigest, expectedDigest);
 }
 
 // ── Machine Record Normalization & Redaction ────────────────────────
@@ -611,7 +647,7 @@ export function resolveHubProbeUrlForRemote(opts: {
   port: number;
   interfaces?: NodeJS.Dict<os.NetworkInterfaceInfo[]>;
 }):
-  | { ok: true; probeUrl: string; wsPeerUrl: string; host: string; port: number }
+  | { ok: true; probeUrl: string; wsUrl: string; wsPeerUrl: string; host: string; port: number }
   | { ok: false; error: string } {
   const parsedBind = parseBindAddress(opts.bind);
   if (!parsedBind) {
@@ -652,8 +688,220 @@ export function resolveHubProbeUrlForRemote(opts: {
     host,
     port: opts.port,
     probeUrl: `http://${authority}/api/health`,
+    wsUrl: `ws://${authority}`,
     wsPeerUrl: `ws://${authority}/ws/peer`,
   };
+}
+
+export type ProvisionRemoteHubConfigResult =
+  | { ok: true; remoteSettingsPath: string; hubWsUrl: string }
+  | { ok: false; error: string };
+
+export interface ProvisionRemoteHubConfigDeps {
+  sshBin?: string;
+  timeoutMs?: number;
+  logger?: RemoteMachinesLogger;
+  runSsh?: (
+    sshBin: string,
+    args: readonly string[],
+    stdinData: string,
+    timeoutMs: number,
+  ) => Promise<{ exitCode: number; stdout: string; stderr: string }>;
+}
+
+function defaultRunSshWithStdin(
+  sshBin: string,
+  args: readonly string[],
+  stdinData: string,
+  timeoutMs: number,
+): Promise<{ exitCode: number; stdout: string; stderr: string }> {
+  return new Promise((resolve, reject) => {
+    const child = spawn(sshBin, [...args], { stdio: ["pipe", "pipe", "pipe"] });
+    const stdoutChunks: Buffer[] = [];
+    const stderrChunks: Buffer[] = [];
+    let settled = false;
+    let totalStdout = 0;
+    let totalStderr = 0;
+    const maxBytes = 64 * 1024;
+
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      try { child.kill("SIGTERM"); } catch {}
+      reject(new Error(`SSH provisioning timed out after ${timeoutMs}ms`));
+    }, timeoutMs);
+    if (typeof timer.unref === "function") timer.unref();
+
+    child.stdout.on("data", (chunk: Buffer) => {
+      if (totalStdout < maxBytes) {
+        stdoutChunks.push(chunk);
+        totalStdout += chunk.length;
+      }
+    });
+    child.stderr.on("data", (chunk: Buffer) => {
+      if (totalStderr < maxBytes) {
+        stderrChunks.push(chunk);
+        totalStderr += chunk.length;
+      }
+    });
+    child.on("error", (err) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      reject(err);
+    });
+    child.on("close", (code) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve({
+        exitCode: code ?? 1,
+        stdout: Buffer.concat(stdoutChunks).toString("utf8"),
+        stderr: Buffer.concat(stderrChunks).toString("utf8"),
+      });
+    });
+    child.stdin.on("error", () => { /* handled via close/error */ });
+    child.stdin.end(stdinData, "utf8");
+  });
+}
+
+function buildRemoteProvisionHubConfigScript(): string {
+  const nodeCode = [
+    "const fs=require('fs'),os=require('os'),path=require('path');",
+    "const p=JSON.parse(fs.readFileSync(0,'utf8'));",
+    "if(!p||typeof p.url!=='string'||typeof p.token!=='string')throw new Error('Invalid payload');",
+    "const dir=path.join(os.homedir(),'.pi');",
+    "fs.mkdirSync(dir,{recursive:true,mode:0o700});",
+    "try{fs.chmodSync(dir,0o700);}catch{}",
+    "const dst=path.join(dir,'pi-config-settings.json');",
+    "let obj={};",
+    "if(fs.existsSync(dst)){",
+    "const raw=fs.readFileSync(dst,'utf8').trim();",
+    "if(raw){const parsed=JSON.parse(raw);if(!parsed||typeof parsed!=='object'||Array.isArray(parsed))throw new Error('Existing pi-config-settings.json is not a JSON object');obj=parsed;}",
+    "}",
+    "obj.pi_ws_remote_url=p.url;",
+    "obj.pi_ws_remote_token=p.token;",
+    "const tmp=dst+'.'+process.pid+'.'+Date.now()+'.tmp';",
+    "try{fs.writeFileSync(tmp,JSON.stringify(obj,null,2)+'\\n',{encoding:'utf8',mode:0o600,flag:'wx'});try{fs.chmodSync(tmp,0o600);}catch{}fs.renameSync(tmp,dst);}catch(e){try{fs.unlinkSync(tmp);}catch{}throw e;}",
+    "process.stdout.write('REMOTE_SETTINGS_PATH='+dst+'\\n');",
+  ].join("");
+
+  const pythonCode = [
+    "import json,os,sys,time",
+    "p=json.loads(sys.stdin.read())",
+    "assert isinstance(p,dict) and isinstance(p.get('url'),str) and isinstance(p.get('token'),str)",
+    "d=os.path.join(os.path.expanduser('~'),'.pi')",
+    "os.makedirs(d,mode=0o700,exist_ok=True)",
+    "try: os.chmod(d,0o700)",
+    "except OSError: pass",
+    "dst=os.path.join(d,'pi-config-settings.json')",
+    "obj={}",
+    "if os.path.exists(dst):",
+    " raw=open(dst,'r',encoding='utf-8').read().strip()",
+    " if raw:",
+    "  parsed=json.loads(raw)",
+    "  if not isinstance(parsed,dict): raise ValueError('Existing pi-config-settings.json is not a JSON object')",
+    "  obj=parsed",
+    "obj['pi_ws_remote_url']=p['url']",
+    "obj['pi_ws_remote_token']=p['token']",
+    "tmp=f'{dst}.{os.getpid()}.{int(time.time()*1000)}.tmp'",
+    "fd=os.open(tmp,os.O_WRONLY|os.O_CREAT|os.O_EXCL,0o600)",
+    "try:",
+    " with os.fdopen(fd,'w',encoding='utf-8') as f: f.write(json.dumps(obj,indent=2)+'\\n')",
+    " try: os.chmod(tmp,0o600)",
+    " except OSError: pass",
+    " os.replace(tmp,dst)",
+    "except Exception:",
+    " try: os.unlink(tmp)",
+    " except OSError: pass",
+    " raise",
+    "sys.stdout.write('REMOTE_SETTINGS_PATH='+dst+'\\n')",
+  ].join("\n");
+
+  return [
+    `if command -v node >/dev/null 2>&1; then exec node -e ${shellQuotePosix(nodeCode)};`,
+    `elif command -v python3 >/dev/null 2>&1; then exec python3 -c ${shellQuotePosix(pythonCode)};`,
+    `else echo 'Neither node nor python3 is installed on the remote machine' >&2; exit 127; fi`,
+  ].join(" ");
+}
+
+/**
+ * Automatically provision a remote machine's `~/.pi/pi-config-settings.json` over passwordless SSH
+ * (`ssh -F /dev/null -o BatchMode=yes ...`), piping `{ url, token }` exclusively over SSH `stdin`
+ * (never in CLI argv or remote process tables) and atomically merging into `0o600` settings.
+ */
+export async function provisionRemoteHubConfig(
+  machine: Pick<RemoteMachineRecord, "alias" | "host" | "port" | "user" | "identityFile">,
+  hubWsUrl: string,
+  hubToken: string,
+  deps: ProvisionRemoteHubConfigDeps = {},
+): Promise<ProvisionRemoteHubConfigResult> {
+  const normalizedUrl = parseRemoteWsUrl(hubWsUrl);
+  if (!normalizedUrl) {
+    return {
+      ok: false,
+      error: `Invalid hub WebSocket URL "${hubWsUrl}". Set global pi_ws_bind to a non-loopback IP or 0.0.0.0 and restart pi-ws-server.`,
+    };
+  }
+  const parsedUrl = new URL(normalizedUrl);
+  const urlHost = parsedUrl.hostname.replace(/^\[|\]$/g, "");
+  if (isLoopbackBindAddress(urlHost)) {
+    return {
+      ok: false,
+      error: `Hub URL "${normalizedUrl}" is loopback (${urlHost}); remote machines cannot reach it. Set global pi_ws_bind to a non-loopback IP or 0.0.0.0 and run /pi-ws restart.`,
+    };
+  }
+  const trimmedToken = typeof hubToken === "string" ? hubToken.trim() : "";
+  if (!trimmedToken || CONTROL_CHAR_RE.test(trimmedToken) || /\s/.test(trimmedToken)) {
+    return { ok: false, error: "Hub token (pi_ws_hub_token) must be a non-empty token without whitespace" };
+  }
+
+  const sshBin = deps.sshBin ?? "ssh";
+  const timeoutMs = deps.timeoutMs ?? DEFAULT_REMOTE_PROBE_TIMEOUT_MS;
+  const runSsh = deps.runSsh ?? defaultRunSshWithStdin;
+  const sshArgs = [
+    ...buildSshBaseArgs(machine),
+    formatSshDestination(machine),
+    buildRemoteProvisionHubConfigScript(),
+  ];
+  const stdinPayload = JSON.stringify({ url: normalizedUrl, token: trimmedToken });
+
+  try {
+    const res = await runSsh(sshBin, sshArgs, stdinPayload, timeoutMs);
+    if (res.exitCode !== 0) {
+      const detail = (res.stderr || res.stdout || `ssh exited with code ${res.exitCode}`).trim();
+      deps.logger?.warn?.("remote_hub_config_provision_failed", {
+        alias: machine.alias,
+        host: machine.host,
+        exitCode: res.exitCode,
+        error: detail.slice(0, 200),
+      });
+      return {
+        ok: false,
+        error: `SSH config sync to ${formatSshDestination(machine)}:${machine.port} failed: ${detail.slice(0, 300)}`,
+      };
+    }
+    const kv = parseProbeKeyValues(res.stdout);
+    const remoteSettingsPath = kv.get("REMOTE_SETTINGS_PATH") || "~/.pi/pi-config-settings.json";
+    deps.logger?.info?.("remote_hub_config_provisioned", {
+      alias: machine.alias,
+      host: machine.host,
+      hubWsUrl: normalizedUrl,
+      remoteSettingsPath,
+    });
+    return { ok: true, remoteSettingsPath, hubWsUrl: normalizedUrl };
+  } catch (err: any) {
+    const detail = err instanceof Error ? err.message : String(err);
+    deps.logger?.warn?.("remote_hub_config_provision_error", {
+      alias: machine.alias,
+      host: machine.host,
+      error: detail.slice(0, 200),
+    });
+    return {
+      ok: false,
+      error: `SSH config sync to ${formatSshDestination(machine)}:${machine.port} failed: ${detail.slice(0, 300)}`,
+    };
+  }
 }
 
 function extractSemverToken(raw: string | null | undefined): string | null {

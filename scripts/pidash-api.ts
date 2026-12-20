@@ -66,6 +66,7 @@ import {
   buildRemoteAttachCommand,
   normalizeRemoteMachinesList,
   redactRemoteMachine,
+  resolveHubProbeUrlForRemote,
   type RedactedRemoteMachineRecord,
   type RemoteMachineRecord,
 } from "../extensions/shared/remote-machines.ts";
@@ -86,6 +87,7 @@ import { TaskStore, resolveStorePath } from "../extensions/pitasks/task-store.ts
 import { readDurableCronStoreOutcome } from "../extensions/orchestrator/cron-store.ts";
 import {
   SETTINGS_KEYS,
+  ensurePiWsHubToken,
   findSettingsFile,
   getCachedSettingsLayers,
   getEffectiveSettingsLayers,
@@ -693,7 +695,7 @@ export function collectMachines(
   deps: PidashApiDeps,
   cwd: string,
   opts: { remoteCaller?: boolean } = {},
-): { count: number; machines: PidashMachineView[] } {
+): { count: number; machines: PidashMachineView[]; hubToken?: string; hubWsUrl?: string | null } {
   const now = (deps.now ?? Date.now)();
   const configured = loadNormalizedRemoteMachines(cwd);
   const peerCounts = new Map<string, number>();
@@ -717,7 +719,19 @@ export function collectMachines(
     activePeers: peerCounts.get(m.alias) ?? 0,
     sshCommand: buildMachineSshCommand(m, { includeIdentityFile: !opts.remoteCaller }),
   }));
-  return { count: machines.length, machines };
+  if (opts.remoteCaller) {
+    // NEVER expose pi_ws_hub_token to non-loopback HTTP callers.
+    return { count: machines.length, machines };
+  }
+  const hubBind = String(getSetting(cwd, "pi_ws_bind") || DEFAULT_BIND_ADDRESS);
+  const hubPort = Number(getSetting(cwd, "pi_ws_port")) || 19192;
+  const probeTarget = resolveHubProbeUrlForRemote({ bind: hubBind, port: hubPort });
+  return {
+    count: machines.length,
+    machines,
+    hubToken: ensurePiWsHubToken(cwd),
+    hubWsUrl: probeTarget.ok ? probeTarget.wsUrl : null,
+  };
 }
 
 export function collectPeers(
@@ -1502,7 +1516,12 @@ export function collectCrons(cwd: string) {
   };
 }
 
-export function collectSettings(cwd: string, categoryParam: string | null, onlyOverridesParam: string | null) {
+export function collectSettings(
+  cwd: string,
+  categoryParam: string | null,
+  onlyOverridesParam: string | null,
+  opts: { remoteCaller?: boolean } = {},
+) {
   const layers = getEffectiveSettingsLayers(cwd, { verifyFresh: true }) as {
     global: Record<string, unknown>;
     project: Record<string, unknown>;
@@ -1513,7 +1532,9 @@ export function collectSettings(cwd: string, categoryParam: string | null, onlyO
 
   const settings: SettingBreakdown[] = [];
   for (const key of Object.keys(SETTINGS_KEYS)) {
-    const breakdown = buildSettingBreakdown(cwd, key, layers);
+    const breakdown = buildSettingBreakdown(cwd, key, layers, {
+      revealLocalViewableTokens: !opts.remoteCaller,
+    });
     if (!breakdown) continue;
     if (categoryFilter && breakdown.category.toLowerCase() !== categoryFilter) continue;
     if (onlyOverrides && breakdown.source === "D") continue;
@@ -3728,7 +3749,9 @@ export function createPidashApiRouter(deps: PidashApiDeps) {
           sendJson(
             res,
             200,
-            collectSettings(cwd, url.searchParams.get("category"), url.searchParams.get("only_overrides")),
+            collectSettings(cwd, url.searchParams.get("category"), url.searchParams.get("only_overrides"), {
+              remoteCaller,
+            }),
           );
           return;
         }

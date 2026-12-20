@@ -58,6 +58,7 @@ export interface WsHubHelloMessage {
   cname?: string;
   purpose?: string;
   machine?: string;
+  hostname?: string;
   backend?: WsHubBackend;
   supervised?: boolean;
   pid?: number;
@@ -197,6 +198,7 @@ export function parseWsHubMessage(raw: string): WsHubMessage | null {
       if (typeof parsed.cname === "string") msg.cname = parsed.cname;
       if (typeof parsed.purpose === "string") msg.purpose = parsed.purpose;
       if (typeof parsed.machine === "string") msg.machine = parsed.machine;
+      if (typeof parsed.hostname === "string") msg.hostname = parsed.hostname;
       if (parsed.backend) msg.backend = parsed.backend;
       if (typeof parsed.supervised === "boolean") msg.supervised = parsed.supervised;
       if (typeof parsed.pid === "number") msg.pid = parsed.pid;

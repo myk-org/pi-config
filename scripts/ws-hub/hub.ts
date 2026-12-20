@@ -9,6 +9,7 @@ import type { IncomingMessage, ServerResponse } from "node:http";
 import * as os from "node:os";
 import * as path from "node:path";
 import { createLogger } from "../../extensions/shared/logger.ts";
+import { sanitizeRemoteHostnameToAlias } from "../../extensions/shared/remote-machines.ts";
 import {
   MAX_WS_HUB_FRAME_BYTES,
   WS_HUB_PROTOCOL_VERSION,
@@ -53,6 +54,8 @@ export interface WsHubConnectionMeta {
   token?: WsHubTokenMetadata | null;
   remoteMachine?: WsHubAuthenticatedRemoteMachine | null;
   remoteAddress?: string;
+  /** True when `/ws/peer` authenticated via the reusable static `pi_ws_hub_token`. */
+  staticHubAuth?: boolean;
 }
 
 export interface WsHubEventInput {
@@ -141,6 +144,11 @@ export interface WsHubOptions {
   serverId?: string;
   defaultRpcTimeoutMs?: number;
   maxRpcTimeoutMs?: number;
+  /** Resolve a configured `remote_machines` entry matching a static-hub-token peer's IP or hello hostname. */
+  resolveStaticHubMachine?: (info: {
+    remoteAddress?: string;
+    hostname?: string;
+  }) => WsHubAuthenticatedRemoteMachine | null;
 }
 
 interface PeerConn {
@@ -289,8 +297,49 @@ function canReplaceExistingPeer(
   return existingLoopback && incomingLoopback;
 }
 
-function buildSessionRecord(msg: WsHubHelloMessage, meta: WsHubConnectionMeta): WsHubSessionRecord {
+function buildSessionRecord(
+  msg: WsHubHelloMessage,
+  meta: WsHubConnectionMeta,
+  resolveStaticHubMachine?: WsHubOptions["resolveStaticHubMachine"],
+): WsHubSessionRecord {
   const nowIso = new Date().toISOString();
+  if (meta.staticHubAuth === true) {
+    const matchedMachine =
+      meta.remoteMachine ??
+      resolveStaticHubMachine?.({
+        remoteAddress: meta.remoteAddress,
+        hostname: msg.hostname ?? msg.machine,
+      }) ??
+      null;
+    if (matchedMachine && !meta.remoteMachine) {
+      meta.remoteMachine = matchedMachine;
+    }
+    const machineLabel = matchedMachine
+      ? matchedMachine.alias
+      : sanitizeRemoteHostnameToAlias(msg.hostname ?? msg.machine);
+    return {
+      sessionId: msg.sessionId,
+      project: msg.project,
+      cwd: msg.cwd,
+      ...(msg.cname !== undefined ? { cname: msg.cname } : {}),
+      ...(msg.purpose !== undefined ? { purpose: msg.purpose } : {}),
+      machine: machineLabel,
+      remote: true,
+      backend: msg.backend ?? matchedMachine?.backend ?? "native",
+      supervised: Boolean(msg.supervised),
+      ...(msg.pid !== undefined ? { pid: msg.pid } : {}),
+      ...(msg.branch !== undefined ? { branch: msg.branch } : {}),
+      ...(msg.model !== undefined ? { model: msg.model } : {}),
+      ...(msg.subagentChild === true ? { subagentChild: true } : {}),
+      ...(msg.parentSessionId !== undefined ? { parentSessionId: msg.parentSessionId } : {}),
+      ...(msg.subagentAgent !== undefined ? { subagentAgent: msg.subagentAgent } : {}),
+      ...(msg.subagentName !== undefined ? { subagentName: msg.subagentName } : {}),
+      status: "idle",
+      capabilities: msg.capabilities && msg.capabilities.length > 0 ? [...msg.capabilities] : ["session"],
+      connectedAt: nowIso,
+      lastSeenAt: nowIso,
+    };
+  }
   const authoritativeRemoteAlias =
     meta.remoteMachine?.alias ||
     (meta.token?.remote === true && meta.token.machine ? meta.token.machine : null);
@@ -814,7 +863,7 @@ export function createWsHub(opts: WsHubOptions = {}): WsHub {
           conn.sessionId = msg.sessionId;
           peers.set(msg.sessionId, conn);
 
-          const sessionRecord = buildSessionRecord(msg, meta);
+          const sessionRecord = buildSessionRecord(msg, meta, opts.resolveStaticHubMachine);
           for (const handler of handlers.values()) {
             try {
               handler.onPeerHello?.(sessionRecord, meta);
