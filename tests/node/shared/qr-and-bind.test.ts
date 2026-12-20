@@ -953,6 +953,7 @@ describe("live auto-apply on settings-changed across pidash, pidiff, and statusp
     PI_PIDASH_BIND: process.env.PI_PIDASH_BIND,
     PI_PIDASH_PORT: process.env.PI_PIDASH_PORT,
     PI_PIDASH_ENABLE: process.env.PI_PIDASH_ENABLE,
+    PI_WS_BIND: process.env.PI_WS_BIND,
     PI_PIDIFF_BIND: process.env.PI_PIDIFF_BIND,
     PI_PIDIFF_ENABLE: process.env.PI_PIDIFF_ENABLE,
     PI_STATUSPAGE_BIND: process.env.PI_STATUSPAGE_BIND,
@@ -1121,7 +1122,7 @@ describe("live auto-apply on settings-changed across pidash, pidiff, and statusp
     }
   });
 
-  it("restarts pidiff live on pi-config:settings-changed (pidiff_bind)", async () => {
+  it("restarts pidiff live on pi-config:settings-changed (pi_ws_bind)", async () => {
     delete process.env.PI_COMS_SUPERVISED_PEER;
     delete process.env.PI_SUBAGENT_CHILD;
     const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "pi-live-pidiff-"));
@@ -1133,7 +1134,7 @@ describe("live auto-apply on settings-changed across pidash, pidiff, and statusp
       const spawns: Array<{ port: number; cwd: string; bind?: string }> = [];
       let stops = 0;
 
-      process.env.PI_PIDIFF_BIND = "127.0.0.1";
+      process.env.PI_WS_BIND = "127.0.0.1";
       clearSettingsCache();
 
       registerPidiff(pi, {
@@ -1154,9 +1155,9 @@ describe("live auto-apply on settings-changed across pidash, pidiff, and statusp
 
       await emitLifecycle("session_start", { reason: "startup" }, ctx);
 
-      process.env.PI_PIDIFF_BIND = "0.0.0.0";
+      process.env.PI_WS_BIND = "0.0.0.0";
       clearSettingsCache();
-      pi.events.emit("pi-config:settings-changed", { key: "pidiff_bind", cwd: tmp });
+      pi.events.emit("pi-config:settings-changed", { key: "pi_ws_bind", cwd: tmp });
       await new Promise((r) => setTimeout(r, 30));
 
       assert.equal(stops, 1);
@@ -1276,7 +1277,7 @@ describe("live auto-apply on settings-changed across pidash, pidiff, and statusp
     }
   });
 
-  it("renders pidiff OSC-8 status-bar hyperlink matching QR code URL when pidiff_bind is 0.0.0.0", async () => {
+  it("renders pidiff OSC-8 status-bar hyperlink matching QR code URL when pi_ws_bind is 0.0.0.0", async () => {
     delete process.env.PI_COMS_SUPERVISED_PEER;
     delete process.env.PI_SUBAGENT_CHILD;
     const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "pi-osc8-pidiff-"));
@@ -1284,7 +1285,7 @@ describe("live auto-apply on settings-changed across pidash, pidiff, and statusp
       execFileSync("git", ["init", "-q"], { cwd: tmp, env: isolatedGitEnv() });
       const { pi, emitLifecycle } = makeEventPi();
       const { ctx, statuses } = makeTuiCtx(tmp);
-      process.env.PI_PIDIFF_BIND = "0.0.0.0";
+      process.env.PI_WS_BIND = "0.0.0.0";
       clearSettingsCache();
 
       registerPidiff(pi, {

@@ -141,15 +141,11 @@ export function createDiffHandler(opts: DiffHandlerOptions = {}): DiffDomainHand
       const action = normalizeDiffMethod(req.method);
 
       if (action === "notify") {
-        const sessionId =
-          ctx.callerSessionId ||
-          (typeof req.targetSessionId === "string" && isValidSessionId(req.targetSessionId)
-            ? req.targetSessionId
-            : undefined);
-        if (!sessionId) {
-          throw rpcError("invalid_params", "diff.notify requires a registered peer sessionId");
+        if (ctx.callerRole !== "peer" || !ctx.callerSessionId) {
+          log.warn("diff_notify_rejected_non_peer", { callerRole: ctx.callerRole });
+          throw rpcError("forbidden", "diff.notify is restricted to authenticated peer sessions");
         }
-        notifyChanged(sessionId, req.params ?? {});
+        notifyChanged(ctx.callerSessionId, req.params ?? {});
         return { ok: true };
       }
 
@@ -157,9 +153,18 @@ export function createDiffHandler(opts: DiffHandlerOptions = {}): DiffDomainHand
         throw rpcError("method_not_found", `Unknown diff RPC method: ${req.method}`);
       }
 
-      if (action === "review" && loopbackOnly && ctx.remoteCaller) {
-        log.warn("diff_review_rejected_remote", { callerRole: ctx.callerRole });
-        throw rpcError("forbidden", "Publishing review comments is restricted to loopback callers when bound to loopback");
+      if (action === "review") {
+        if (ctx.callerRole !== "client" || ctx.callerSessionId) {
+          log.warn("diff_review_rejected_non_client", {
+            callerRole: ctx.callerRole,
+            callerSessionId: ctx.callerSessionId,
+          });
+          throw rpcError("forbidden", "diff.review is restricted to /ws/client callers");
+        }
+        if (loopbackOnly && ctx.remoteCaller) {
+          log.warn("diff_review_rejected_remote", { callerRole: ctx.callerRole });
+          throw rpcError("forbidden", "Publishing review comments is restricted to loopback callers when bound to loopback");
+        }
       }
 
       const targetSessionId =

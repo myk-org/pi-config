@@ -54,7 +54,7 @@ const DEFAULT_PORT = 19290;
 const WS_OPEN = 1;
 const BROWSER_PING_MS = 30_000;
 const EMPTY_SHUTDOWN_GRACE_MS = 10_000;
-const DIFF_CHANGES_RPC_TIMEOUT_MS = 45_000;
+const DIFF_RPC_TIMEOUT_MS = 45_000;
 const HYDRATE_FILE_CONCURRENCY = 8;
 
 export interface PiDiffSessionInfo {
@@ -387,7 +387,7 @@ export async function startPidiffServer(opts: StartPidiffServerOptions = {}): Pr
     if (emptyShutdownTimer) return;
     emptyShutdownTimer = setTimeout(() => {
       emptyShutdownTimer = null;
-      if (!stopped && wsClient.isConnected() && sessions.size === 0 && browserClients.size === 0) {
+      if (!stopped && sessions.size === 0 && browserClients.size === 0) {
         slog.info("pidiff_empty_shutdown", { port: actualPort });
         void stop().finally(() => process.exit(0));
       }
@@ -403,53 +403,92 @@ export async function startPidiffServer(opts: StartPidiffServerOptions = {}): Pr
     reconnect: true,
   });
 
-  async function hydrateDeferredFiles(
+  type DeferredFileInput = FileContentsData & {
+    oldName?: string;
+    deferred?: boolean;
+    baseRef?: string;
+    headRef?: string;
+  };
+
+  const peerHydratePools = new Map<string, { active: number; queue: Array<() => void> }>();
+  async function withPeerHydrateSlot<T>(sessionId: string, fn: () => Promise<T>): Promise<T> {
+    let pool = peerHydratePools.get(sessionId);
+    if (!pool) {
+      pool = { active: 0, queue: [] };
+      peerHydratePools.set(sessionId, pool);
+    }
+    if (pool.active >= HYDRATE_FILE_CONCURRENCY) {
+      await new Promise<void>((resolve) => pool!.queue.push(resolve));
+    }
+    pool.active++;
+    try {
+      return await fn();
+    } finally {
+      pool.active--;
+      const next = pool.queue.shift();
+      if (next) next();
+      else if (pool.active === 0) peerHydratePools.delete(sessionId);
+    }
+  }
+
+  async function hydrateDeferredAreas(
     targetSessionId: string,
     worktreePath: string | undefined,
-    area: "committed" | "staged" | "unstaged",
-    files: Array<FileContentsData & { oldName?: string; deferred?: boolean; baseRef?: string; headRef?: string }>,
-  ): Promise<FileContentsData[]> {
-    const out: FileContentsData[] = new Array(files.length);
-    const deferredIndices: number[] = [];
+    areas: {
+      committed: DeferredFileInput[];
+      staged: DeferredFileInput[];
+      unstaged: DeferredFileInput[];
+    },
+  ): Promise<{ committed: FileContentsData[]; staged: FileContentsData[]; unstaged: FileContentsData[] }> {
+    const out: { committed: FileContentsData[]; staged: FileContentsData[]; unstaged: FileContentsData[] } = {
+      committed: new Array(areas.committed.length),
+      staged: new Array(areas.staged.length),
+      unstaged: new Array(areas.unstaged.length),
+    };
+    const tasks: Array<{ area: "committed" | "staged" | "unstaged"; index: number; file: DeferredFileInput }> = [];
 
-    for (let i = 0; i < files.length; i++) {
-      const f = files[i];
-      if (!f.deferred) {
-        out[i] = {
-          name: f.name,
-          oldContents: f.oldContents,
-          newContents: f.newContents,
-          status: f.status,
-          ...(f.contentUnavailable ? { contentUnavailable: true, unavailableReason: f.unavailableReason } : {}),
-        };
-      } else {
-        deferredIndices.push(i);
+    for (const area of ["committed", "staged", "unstaged"] as const) {
+      const files = areas[area];
+      for (let i = 0; i < files.length; i++) {
+        const f = files[i];
+        if (!f.deferred) {
+          out[area][i] = {
+            name: f.name,
+            oldContents: f.oldContents,
+            newContents: f.newContents,
+            status: f.status,
+            ...(f.contentUnavailable ? { contentUnavailable: true, unavailableReason: f.unavailableReason } : {}),
+          };
+        } else {
+          tasks.push({ area, index: i, file: f });
+        }
       }
     }
 
-    if (deferredIndices.length === 0) return out;
+    if (tasks.length === 0) return out;
 
     let cursor = 0;
-    const workerCount = Math.min(HYDRATE_FILE_CONCURRENCY, deferredIndices.length);
+    const workerCount = Math.min(HYDRATE_FILE_CONCURRENCY, tasks.length);
     await Promise.all(
       Array.from({ length: workerCount }, async () => {
-        while (cursor < deferredIndices.length) {
-          const idx = deferredIndices[cursor++];
-          const f = files[idx];
+        while (cursor < tasks.length) {
+          const { area, index, file: f } = tasks[cursor++];
           try {
-            out[idx] = await wsClient.rpc<FileContentsData>(
-              "diff",
-              "file",
-              {
-                name: f.name,
-                oldName: f.oldName ?? f.name,
-                area,
-                status: f.status,
-                ...(worktreePath ? { worktreePath } : {}),
-                ...(f.baseRef ? { baseRef: f.baseRef } : {}),
-                ...(f.headRef ? { headRef: f.headRef } : {}),
-              },
-              { targetSessionId },
+            out[area][index] = await withPeerHydrateSlot(targetSessionId, () =>
+              wsClient.rpc<FileContentsData>(
+                "diff",
+                "file",
+                {
+                  name: f.name,
+                  oldName: f.oldName ?? f.name,
+                  area,
+                  status: f.status,
+                  ...(worktreePath ? { worktreePath } : {}),
+                  ...(f.baseRef ? { baseRef: f.baseRef } : {}),
+                  ...(f.headRef ? { headRef: f.headRef } : {}),
+                },
+                { targetSessionId, timeoutMs: DIFF_RPC_TIMEOUT_MS },
+              ),
             );
           } catch (err: any) {
             slog.warn("pidiff_hydrate_file_failed", {
@@ -458,7 +497,7 @@ export async function startPidiffServer(opts: StartPidiffServerOptions = {}): Pr
               area,
               error: err?.message ?? String(err),
             });
-            out[idx] = {
+            out[area][index] = {
               name: f.name,
               oldContents: "",
               newContents: "",
@@ -496,14 +535,14 @@ export async function startPidiffServer(opts: StartPidiffServerOptions = {}): Pr
         ...(params.toRef ? { toRef: params.toRef } : {}),
         ...(params.includeCommits ? { includeCommits: true, commitCount: params.commitCount ?? 30 } : {}),
       },
-      { targetSessionId, timeoutMs: DIFF_CHANGES_RPC_TIMEOUT_MS },
+      { targetSessionId, timeoutMs: DIFF_RPC_TIMEOUT_MS },
     );
 
-    const [committed, staged, unstaged] = await Promise.all([
-      hydrateDeferredFiles(targetSessionId, params.worktreePath, "committed", res.committed ?? []),
-      hydrateDeferredFiles(targetSessionId, params.worktreePath, "staged", res.staged ?? []),
-      hydrateDeferredFiles(targetSessionId, params.worktreePath, "unstaged", res.unstaged ?? []),
-    ]);
+    const { committed, staged, unstaged } = await hydrateDeferredAreas(targetSessionId, params.worktreePath, {
+      committed: res.committed ?? [],
+      staged: res.staged ?? [],
+      unstaged: res.unstaged ?? [],
+    });
 
     return {
       diffPayload: {
@@ -723,6 +762,7 @@ export async function startPidiffServer(opts: StartPidiffServerOptions = {}): Pr
         type: "sessions-list",
         sessions: Array.from(sessions.values()).map((e) => e.session),
       });
+      if (sessions.size === 0) scheduleEmptyShutdownIfNeeded();
     } catch (err: any) {
       slog.warn("pidiff_hub_session_sync_failed", { error: err?.message ?? String(err) });
     }
@@ -735,10 +775,14 @@ export async function startPidiffServer(opts: StartPidiffServerOptions = {}): Pr
   });
 
   wsClient.onDisconnect(() => {
-    for (const sid of activeHubSessionIds) {
+    const allIds = new Set<string>([...activeHubSessionIds, ...sessions.keys()]);
+    for (const sid of allIds) {
       bumpSessionGen(sid);
     }
     activeHubSessionIds.clear();
+    for (const sid of [...sessions.keys()]) {
+      removeTrackedSession(sid);
+    }
   });
 
   wsClient.onEvent((ev) => {
@@ -980,6 +1024,7 @@ export async function startPidiffServer(opts: StartPidiffServerOptions = {}): Pr
             ? watchInfo.worktreePath
             : undefined;
 
+        const gen = nextReqGen(ws);
         void wsClient
           .rpc<DiffCommitsRpcResponse>(
             "diff",
@@ -988,6 +1033,7 @@ export async function startPidiffServer(opts: StartPidiffServerOptions = {}): Pr
             { targetSessionId: target.session.sessionId },
           )
           .then((res) => {
+            if (ws.readyState !== WS_OPEN || browserRequestGen.get(ws) !== gen) return;
             safeBrowserSend(ws, { type: "commits-list", commits: res.commits ?? [], cwd: displayCwd });
           })
           .catch((err: any) => {

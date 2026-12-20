@@ -22,7 +22,7 @@ import {
   type WsHubClient,
 } from "../../../extensions/shared/ws-hub-client.ts";
 import type { WsHubEventMessage } from "../../../extensions/shared/ws-hub-protocol.ts";
-import { createPeerDiffRpcHandlers } from "../../../extensions/pidiff/diff-ops.ts";
+import { createPeerDiffRpcHandlers, executeDiffChanges, executeDiffStatus } from "../../../extensions/pidiff/diff-ops.ts";
 import { isolatedGitEnv } from "../helpers/isolated-env.js";
 
 const wsServers: PiWsServerHandle[] = [];
@@ -653,5 +653,346 @@ describe("pi-ws-server diff domain handler & peer diff.* RPCs (#1892)", () => {
     assert.equal(diff.committed[15].name, "file-15.ts");
     assert.equal(diff.committed[15].newContents, "new:file-15.ts");
     assert.ok(maxInFlight > 1, `expected concurrent diff.file hydration, saw maxInFlight=${maxInFlight}`);
+  });
+
+  it("caps concurrent diff.file hydrations at 8 across committed, staged, and unstaged combined", async () => {
+    const repoDir = makeRepo("ws-diff-shared-pool-");
+    const wsHub = await startPiWsServer({ port: 0, bind: "127.0.0.1", lockfilePath: null });
+    wsServers.push(wsHub);
+    const pidiff = await startPidiffServer({
+      port: 0,
+      bind: "127.0.0.1",
+      projectCwd: repoDir,
+      wsHubUrl: `ws://127.0.0.1:${wsHub.port}/ws/client`,
+    });
+    diffServers.push(pidiff);
+
+    let inFlight = 0;
+    let maxInFlight = 0;
+    const makeDeferred = (prefix: string) =>
+      Array.from({ length: 10 }, (_, i) => ({
+        name: `${prefix}-${i}.ts`,
+        oldContents: "",
+        newContents: "",
+        status: "modified" as const,
+        deferred: true,
+        ...(prefix === "c" ? { baseRef: "main", headRef: "HEAD" } : {}),
+      }));
+
+    const peer = createWsHubClient({
+      url: `ws://127.0.0.1:${wsHub.port}/ws/peer`,
+      hello: {
+        sessionId: "peer-shared-pool",
+        project: path.basename(repoDir),
+        cwd: repoDir,
+        branch: "pool-branch",
+        capabilities: ["session", "diff"],
+      },
+      reconnect: false,
+    });
+    hubClients.push(peer);
+    peer.handleRpc("diff", "diff.worktrees", () => ({
+      cwd: repoDir,
+      branch: "pool-branch",
+      repo: path.basename(repoDir),
+      worktrees: [{ path: repoDir, branch: "pool-branch", head: "abc1234", isMain: true }],
+    }));
+    peer.handleRpc("diff", "diff.changes", () => ({
+      mode: "branch",
+      branch: "pool-branch",
+      cwd: repoDir,
+      committed: makeDeferred("c"),
+      staged: makeDeferred("s"),
+      unstaged: makeDeferred("u"),
+      commits: [],
+    }));
+    peer.handleRpc("diff", "diff.file", async (params) => {
+      inFlight++;
+      maxInFlight = Math.max(maxInFlight, inFlight);
+      await new Promise((r) => setTimeout(r, 20));
+      inFlight--;
+      const name = String(params?.name ?? "");
+      return { name, oldContents: `o:${name}`, newContents: `n:${name}`, status: "modified" };
+    });
+
+    const browser = await connectBrowserWs(`ws://127.0.0.1:${pidiff.port}/ws/browser`);
+    await browser.waitFor((m) => m.type === "sessions-list");
+    peer.connect();
+    await browser.waitFor((m) => m.type === "session_added" && m.session?.sessionId === "peer-shared-pool");
+    const diff = await browser.waitFor((m) => m.type === "diff_update" && m.branch === "pool-branch");
+
+    assert.equal(diff.committed.length, 10);
+    assert.equal(diff.staged.length, 10);
+    assert.equal(diff.unstaged.length, 10);
+    assert.ok(maxInFlight > 1, `expected concurrency > 1, got ${maxInFlight}`);
+    assert.ok(maxInFlight <= 8, `expected maxInFlight <= 8 across all 3 areas, got ${maxInFlight}`);
+  });
+
+  it("rejects diff.notify from /ws/client callers attempting to spoof targetSessionId with forbidden", async () => {
+    const repoDir = makeRepo("ws-diff-notify-spoof-");
+    const server = await startPiWsServer({ port: 0, bind: "127.0.0.1", lockfilePath: null });
+    wsServers.push(server);
+
+    const peer = createWsHubClient({
+      url: `ws://127.0.0.1:${server.port}/ws/peer`,
+      hello: {
+        sessionId: "peer-victim-notify",
+        project: path.basename(repoDir),
+        cwd: repoDir,
+        branch: "main",
+        capabilities: ["session", "diff"],
+      },
+      reconnect: false,
+    });
+    hubClients.push(peer);
+    peer.connect();
+    await nextWelcome(peer);
+
+    const client = createWsHubClient({
+      url: `ws://127.0.0.1:${server.port}/ws/client`,
+      reconnect: false,
+    });
+    hubClients.push(client);
+    const events: WsHubEventMessage[] = [];
+    client.onEvent((ev) => events.push(ev));
+    client.connect();
+    await nextWelcome(client);
+
+    await assert.rejects(
+      client.rpc("diff", "notify", { worktrees: [repoDir] }, { targetSessionId: "peer-victim-notify" }),
+      (err: unknown) => err instanceof WsHubRpcError && err.code === "forbidden",
+    );
+    await new Promise((r) => setTimeout(r, 50));
+    assert.equal(events.some((e) => e.domain === "diff" && e.event === "diff.changed"), false);
+  });
+
+  it("rejects diff.review from /ws/peer callers with forbidden even when bound to 0.0.0.0", async () => {
+    const repoDir = makeRepo("ws-diff-peer-review-");
+    const server = await startPiWsServer({ port: 0, bind: "0.0.0.0", lockfilePath: null });
+    wsServers.push(server);
+
+    const reviews: any[] = [];
+    const targetPeer = createWsHubClient({
+      url: `ws://127.0.0.1:${server.port}/ws/peer`,
+      hello: {
+        sessionId: "peer-target-review",
+        project: path.basename(repoDir),
+        cwd: repoDir,
+        branch: "main",
+        capabilities: ["session", "diff"],
+      },
+      reconnect: false,
+    });
+    hubClients.push(targetPeer);
+    for (const [m, fn] of Object.entries(
+      createPeerDiffRpcHandlers(() => ({ cwd: repoDir, onReview: (r) => { reviews.push(r); } })),
+    )) {
+      targetPeer.handleRpc("diff", m, fn);
+    }
+    targetPeer.connect();
+    await nextWelcome(targetPeer);
+
+    const sandboxPeer = createWsHubClient({
+      url: `ws://127.0.0.1:${server.port}/ws/peer`,
+      hello: {
+        sessionId: "peer-sandbox-attacker",
+        project: path.basename(repoDir),
+        cwd: repoDir,
+        branch: "main",
+        backend: "podman",
+        capabilities: ["session", "diff"],
+      },
+      reconnect: false,
+    });
+    hubClients.push(sandboxPeer);
+    sandboxPeer.connect();
+    await nextWelcome(sandboxPeer);
+
+    await assert.rejects(
+      sandboxPeer.rpc(
+        "diff",
+        "review",
+        { comments: [{ file: "base.txt", line: 1, side: "new", body: "injected" }] },
+        { targetSessionId: "peer-target-review" },
+      ),
+      (err: unknown) => err instanceof WsHubRpcError && err.code === "forbidden",
+    );
+    assert.equal(reviews.length, 0);
+  });
+
+  it("drops stale request-commits responses when browser switches watched session before RPC resolves", async () => {
+    const repoA = makeRepo("ws-diff-commits-a-");
+    const repoB = makeRepo("ws-diff-commits-b-");
+    const wsHub = await startPiWsServer({ port: 0, bind: "127.0.0.1", lockfilePath: null });
+    wsServers.push(wsHub);
+    const pidiff = await startPidiffServer({
+      port: 0,
+      bind: "127.0.0.1",
+      wsHubUrl: `ws://127.0.0.1:${wsHub.port}/ws/client`,
+    });
+    diffServers.push(pidiff);
+
+    let commitsACalled!: () => void;
+    let releaseCommitsA!: () => void;
+    const commitsAStarted = new Promise<void>((r) => { commitsACalled = r; });
+    const commitsAGate = new Promise<void>((r) => { releaseCommitsA = r; });
+
+    const peerA = createWsHubClient({
+      url: `ws://127.0.0.1:${wsHub.port}/ws/peer`,
+      hello: {
+        sessionId: "peer-commits-a",
+        project: path.basename(repoA),
+        cwd: repoA,
+        branch: "branch-a",
+        capabilities: ["session", "diff"],
+      },
+      reconnect: false,
+    });
+    hubClients.push(peerA);
+    peerA.handleRpc("diff", "diff.worktrees", () => ({
+      cwd: repoA,
+      branch: "branch-a",
+      repo: path.basename(repoA),
+      worktrees: [{ path: repoA, branch: "branch-a", head: "aaa", isMain: true }],
+    }));
+    peerA.handleRpc("diff", "diff.changes", () => ({
+      mode: "branch",
+      branch: "branch-a",
+      cwd: repoA,
+      committed: [],
+      staged: [],
+      unstaged: [],
+      commits: [],
+    }));
+    peerA.handleRpc("diff", "diff.commits", async () => {
+      commitsACalled();
+      await commitsAGate;
+      return {
+        cwd: repoA,
+        branch: "branch-a",
+        commits: [{ hash: "aaaa", short: "aaaa", subject: "stale commit A", date: "2026-01-01" }],
+      };
+    });
+
+    const peerB = createWsHubClient({
+      url: `ws://127.0.0.1:${wsHub.port}/ws/peer`,
+      hello: {
+        sessionId: "peer-commits-b",
+        project: path.basename(repoB),
+        cwd: repoB,
+        branch: "branch-b",
+        capabilities: ["session", "diff"],
+      },
+      reconnect: false,
+    });
+    hubClients.push(peerB);
+    peerB.handleRpc("diff", "diff.worktrees", () => ({
+      cwd: repoB,
+      branch: "branch-b",
+      repo: path.basename(repoB),
+      worktrees: [{ path: repoB, branch: "branch-b", head: "bbb", isMain: true }],
+    }));
+    peerB.handleRpc("diff", "diff.changes", () => ({
+      mode: "branch",
+      branch: "branch-b",
+      cwd: repoB,
+      committed: [],
+      staged: [],
+      unstaged: [],
+      commits: [{ hash: "bbbb", short: "bbbb", subject: "fresh commit B", date: "2026-01-02" }],
+    }));
+
+    peerA.connect();
+    peerB.connect();
+    await Promise.all([nextWelcome(peerA), nextWelcome(peerB)]);
+
+    const browser = await connectBrowserWs(`ws://127.0.0.1:${pidiff.port}/ws/browser`);
+    await browser.waitFor((m) => m.type === "sessions-list" && m.sessions.length === 2);
+
+    browser.ws.send(JSON.stringify({ type: "watch", sessionId: "peer-commits-a" }));
+    await browser.waitFor((m) => m.type === "diff_update" && m.cwd === repoA);
+
+    browser.ws.send(JSON.stringify({ type: "request-commits" }));
+    await commitsAStarted;
+
+    // Switch to peer B before peer A's commits RPC resolves.
+    browser.ws.send(JSON.stringify({ type: "watch", sessionId: "peer-commits-b" }));
+    await browser.waitFor((m) => m.type === "commits-list" && m.cwd === repoB);
+
+    releaseCommitsA();
+    await new Promise((r) => setTimeout(r, 80));
+
+    const staleCommits = browser.messages.filter(
+      (m) => m.type === "commits-list" && Array.isArray(m.commits) && m.commits.some((c: any) => c.hash === "aaaa"),
+    );
+    assert.equal(staleCommits.length, 0);
+  });
+
+  it("clears tracked sessions from /api/sessions and notifies browsers when pi-ws-server disconnects", async () => {
+    const repoDir = makeRepo("ws-diff-hub-down-");
+    const wsHub = await startPiWsServer({ port: 0, bind: "127.0.0.1", lockfilePath: null });
+    wsServers.push(wsHub);
+    const pidiff = await startPidiffServer({
+      port: 0,
+      bind: "127.0.0.1",
+      projectCwd: repoDir,
+      wsHubUrl: `ws://127.0.0.1:${wsHub.port}/ws/client`,
+    });
+    diffServers.push(pidiff);
+
+    const peer = createWsHubClient({
+      url: `ws://127.0.0.1:${wsHub.port}/ws/peer`,
+      hello: {
+        sessionId: "peer-hub-down",
+        project: path.basename(repoDir),
+        cwd: repoDir,
+        branch: "feat/diff-rpc",
+        capabilities: ["session", "diff"],
+      },
+      reconnect: false,
+    });
+    hubClients.push(peer);
+    for (const [m, fn] of Object.entries(createPeerDiffRpcHandlers(() => ({ cwd: repoDir })))) {
+      peer.handleRpc("diff", m, fn);
+    }
+
+    const browser = await connectBrowserWs(`ws://127.0.0.1:${pidiff.port}/ws/browser`);
+    await browser.waitFor((m) => m.type === "sessions-list");
+    peer.connect();
+    await browser.waitFor((m) => m.type === "session_added" && m.session?.sessionId === "peer-hub-down");
+
+    const beforeRes = await fetch(`http://127.0.0.1:${pidiff.port}/api/sessions`);
+    const beforeList = await beforeRes.json() as any[];
+    assert.equal(beforeList.length, 1);
+
+    // Stop the hub and verify pidiff-server clears tracked sessions promptly.
+    await wsHub.stop();
+    await browser.waitFor((m) => m.type === "session_removed" && m.sessionId === "peer-hub-down");
+
+    const afterRes = await fetch(`http://127.0.0.1:${pidiff.port}/api/sessions`);
+    const afterList = await afterRes.json() as any[];
+    assert.deepEqual(afterList, []);
+    assert.deepEqual(pidiff.getSessions(), []);
+  });
+
+  it("runs executeDiffStatus and executeDiffChanges asynchronously without blocking the event loop", async () => {
+    const repoDir = makeRepo("ws-diff-async-git-");
+    let timerTickedDuringGit = false;
+    const statusPromise = executeDiffStatus(repoDir);
+    const changesPromise = executeDiffChanges(repoDir, { mode: "branch", includeCommits: true });
+    assert.ok(statusPromise instanceof Promise);
+    assert.ok(changesPromise instanceof Promise);
+
+    const timerPromise = new Promise<void>((resolve) => {
+      setTimeout(() => {
+        timerTickedDuringGit = true;
+        resolve();
+      }, 0);
+    });
+
+    const [status, changes] = await Promise.all([statusPromise, changesPromise, timerPromise]);
+    assert.equal(timerTickedDuringGit, true);
+    assert.equal(status.branch, "feat/diff-rpc");
+    assert.equal(changes.committed.some((f) => f.name === "committed.ts"), true);
   });
 });

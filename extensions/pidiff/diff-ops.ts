@@ -6,7 +6,7 @@
  * local disk access to peer workspaces.
  */
 
-import { execFileSync } from "node:child_process";
+import { execFile } from "node:child_process";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { createLogger } from "../shared/logger.js";
@@ -165,15 +165,66 @@ function buildSafeGitEnv(baseEnv: NodeJS.ProcessEnv = process.env): NodeJS.Proce
   return env;
 }
 
-function collectRepoDriverDisableFlags(cwd: string): string[] {
+function execGitUtf8(
+  args: readonly string[],
+  cwd: string,
+  opts: { timeout: number; maxBuffer: number; env?: NodeJS.ProcessEnv },
+): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const child = execFile(
+      "git",
+      args,
+      {
+        cwd,
+        encoding: "utf-8",
+        timeout: opts.timeout,
+        env: opts.env ?? buildSafeGitEnv(),
+        maxBuffer: opts.maxBuffer,
+      },
+      (err, stdout) => {
+        if (err) reject(err);
+        else resolve(typeof stdout === "string" ? stdout : String(stdout));
+      },
+    );
+    child.stdin?.on("error", () => {});
+    child.stdin?.end();
+  });
+}
+
+function execGitBufferWithStdin(
+  args: readonly string[],
+  cwd: string,
+  stdinPayload: string,
+  opts: { timeout: number; maxBuffer: number; env?: NodeJS.ProcessEnv },
+): Promise<Buffer> {
+  return new Promise((resolve, reject) => {
+    const child = execFile(
+      "git",
+      args,
+      {
+        cwd,
+        encoding: "buffer",
+        timeout: opts.timeout,
+        env: opts.env ?? buildSafeGitEnv(),
+        maxBuffer: opts.maxBuffer,
+      },
+      (err, stdout) => {
+        if (err) reject(err);
+        else resolve(Buffer.isBuffer(stdout) ? stdout : Buffer.from(stdout));
+      },
+    );
+    if (child.stdin) {
+      child.stdin.on("error", () => {});
+      child.stdin.end(stdinPayload);
+    }
+  });
+}
+
+async function collectRepoDriverDisableFlags(cwd: string): Promise<string[]> {
   let raw = "";
   try {
-    raw = execFileSync("git", [...DRIVER_ENUM_ARGS], {
-      cwd,
-      encoding: "utf-8",
+    raw = await execGitUtf8([...DRIVER_ENUM_ARGS], cwd, {
       timeout: 2_000,
-      env: buildSafeGitEnv(),
-      stdio: ["ignore", "pipe", "ignore"],
       maxBuffer: 1024 * 1024,
     });
   } catch (err: any) {
@@ -229,16 +280,13 @@ function collectRepoDriverDisableFlags(cwd: string): string[] {
   return flags;
 }
 
-function gitExec(args: readonly string[], cwd: string): string {
-  const driverFlags = collectRepoDriverDisableFlags(cwd);
-  return execFileSync("git", [...SAFE_GIT_FLAGS, ...driverFlags, ...args], {
-    cwd,
-    encoding: "utf-8",
+async function gitExecAsync(args: readonly string[], cwd: string): Promise<string> {
+  const driverFlags = await collectRepoDriverDisableFlags(cwd);
+  const stdout = await execGitUtf8([...SAFE_GIT_FLAGS, ...driverFlags, ...args], cwd, {
     timeout: GIT_TIMEOUT_MS,
-    env: buildSafeGitEnv(),
-    stdio: ["ignore", "pipe", "ignore"],
     maxBuffer: 10 * 1024 * 1024,
-  }).trim();
+  });
+  return stdout.trim();
 }
 
 export function sanitizeCommitRef(ref: unknown): string | null {
@@ -297,7 +345,7 @@ function parseCatFileBatch(specs: readonly string[], output: Buffer): { blobs: M
   return { blobs, nonBlobSpecs };
 }
 
-function batchReadGitObjects(cwd: string, specs: readonly string[]): Map<string, string> {
+async function batchReadGitObjects(cwd: string, specs: readonly string[]): Promise<Map<string, string>> {
   if (specs.length === 0) return new Map();
 
   const batchable: string[] = [];
@@ -311,18 +359,15 @@ function batchReadGitObjects(cwd: string, specs: readonly string[]): Map<string,
   }
 
   const results = new Map<string, string>();
-  const driverFlags = collectRepoDriverDisableFlags(cwd);
+  const driverFlags = await collectRepoDriverDisableFlags(cwd);
   const safeEnv = buildSafeGitEnv();
 
-  const runShowFallback = (targetSpecs: readonly string[]) => {
+  const runShowFallback = async (targetSpecs: readonly string[]) => {
     for (const spec of targetSpecs) {
       try {
-        const content = execFileSync("git", [...SAFE_GIT_FLAGS, ...driverFlags, "show", spec], {
-          cwd,
-          encoding: "utf-8",
+        const content = await execGitUtf8([...SAFE_GIT_FLAGS, ...driverFlags, "show", spec], cwd, {
           timeout: GIT_TIMEOUT_MS,
           env: safeEnv,
-          stdio: ["ignore", "pipe", "ignore"],
           maxBuffer: 5 * 1024 * 1024,
         });
         results.set(spec, content);
@@ -334,24 +379,26 @@ function batchReadGitObjects(cwd: string, specs: readonly string[]): Map<string,
 
   if (batchable.length > 0) {
     try {
-      const output = execFileSync("git", [...SAFE_GIT_FLAGS, ...driverFlags, "cat-file", "--batch"], {
+      const output = await execGitBufferWithStdin(
+        [...SAFE_GIT_FLAGS, ...driverFlags, "cat-file", "--batch"],
         cwd,
-        input: `${batchable.join("\n")}\n`,
-        timeout: CAT_FILE_BATCH_TIMEOUT_MS,
-        env: safeEnv,
-        stdio: ["pipe", "pipe", "ignore"],
-        maxBuffer: CAT_FILE_BATCH_MAX_BUFFER,
-      });
+        `${batchable.join("\n")}\n`,
+        {
+          timeout: CAT_FILE_BATCH_TIMEOUT_MS,
+          env: safeEnv,
+          maxBuffer: CAT_FILE_BATCH_MAX_BUFFER,
+        },
+      );
       const { blobs, nonBlobSpecs } = parseCatFileBatch(batchable, output);
       for (const [k, v] of blobs) results.set(k, v);
-      if (nonBlobSpecs.length > 0) runShowFallback(nonBlobSpecs);
+      if (nonBlobSpecs.length > 0) await runShowFallback(nonBlobSpecs);
     } catch (err: any) {
       log.warn("peer_cat_file_batch_fallback", { cwd, count: batchable.length, error: err?.message });
-      runShowFallback(batchable);
+      await runShowFallback(batchable);
     }
   }
 
-  if (fallbackSpecs.length > 0) runShowFallback(fallbackSpecs);
+  if (fallbackSpecs.length > 0) await runShowFallback(fallbackSpecs);
   return results;
 }
 
@@ -457,9 +504,9 @@ function parseWorktreeList(raw: string): PeerWorktreeInfo[] {
   return worktrees;
 }
 
-function getRawWorktrees(cwd: string): PeerWorktreeInfo[] {
+async function getRawWorktrees(cwd: string): Promise<PeerWorktreeInfo[]> {
   try {
-    const raw = gitExec(["worktree", "list", "--porcelain"], cwd);
+    const raw = await gitExecAsync(["worktree", "list", "--porcelain"], cwd);
     return parseWorktreeList(raw);
   } catch (err: any) {
     log.debug("peer_get_worktrees_failed", { cwd, error: err?.message });
@@ -467,26 +514,26 @@ function getRawWorktrees(cwd: string): PeerWorktreeInfo[] {
   }
 }
 
-function getBranch(cwd: string): string {
+async function getBranch(cwd: string): Promise<string> {
   try {
-    return gitExec(["branch", "--show-current"], cwd);
+    return await gitExecAsync(["branch", "--show-current"], cwd);
   } catch {
     return "";
   }
 }
 
-function getHead(cwd: string): string {
+async function getHead(cwd: string): Promise<string> {
   try {
-    return gitExec(["rev-parse", "HEAD"], cwd);
+    return await gitExecAsync(["rev-parse", "HEAD"], cwd);
   } catch {
     return "";
   }
 }
 
-function resolveDefaultBaseBranch(cwd: string): string {
-  const currentBranch = getBranch(cwd);
+async function resolveDefaultBaseBranch(cwd: string): Promise<string> {
+  const currentBranch = await getBranch(cwd);
   try {
-    const ref = gitExec(["symbolic-ref", "refs/remotes/origin/HEAD"], cwd);
+    const ref = await gitExecAsync(["symbolic-ref", "refs/remotes/origin/HEAD"], cwd);
     const branch = ref.replace("refs/remotes/", "");
     const isSelfFeature =
       Boolean(currentBranch) &&
@@ -499,7 +546,7 @@ function resolveDefaultBaseBranch(cwd: string): string {
 
   for (const candidate of ["origin/main", "origin/master", "origin/develop", "main", "master"]) {
     try {
-      gitExec(["rev-parse", "--verify", candidate], cwd);
+      await gitExecAsync(["rev-parse", "--verify", candidate], cwd);
       return candidate;
     } catch {
       // Try next candidate.
@@ -526,14 +573,14 @@ function parseGitLog(raw: string): PeerGitLogEntry[] {
   return commits;
 }
 
-function readGitLog(cwd: string, count = 30, defaultBranch?: string): PeerGitLogEntry[] {
+async function readGitLog(cwd: string, count = 30, defaultBranch?: string): Promise<PeerGitLogEntry[]> {
   const clamped = Number.isFinite(count) ? Math.max(0, Math.min(Math.floor(count), 100)) : 30;
   if (clamped === 0) return [];
   const args = ["log", "-z", `--format=${GIT_LOG_FORMAT}`, `-${clamped}`];
   const safeBase = defaultBranch ? sanitizeCommitRef(defaultBranch) : null;
   if (safeBase) args.push(`${safeBase}..HEAD`);
   try {
-    return parseGitLog(gitExec(args, cwd));
+    return parseGitLog(await gitExecAsync(args, cwd));
   } catch (err: any) {
     log.debug("peer_read_git_log_failed", { cwd, error: err?.message });
     return [];
@@ -544,7 +591,10 @@ function readGitLog(cwd: string, count = 30, defaultBranch?: string): PeerGitLog
  * Validate `requestedWorktreePath` strictly against the peer's own `sessionCwd`
  * and its own git worktree list so a caller cannot read arbitrary paths.
  */
-function resolveAllowedTargetCwd(sessionCwd: string, requestedWorktreePath?: unknown): { targetCwd: string; displayCwd: string } {
+async function resolveAllowedTargetCwd(
+  sessionCwd: string,
+  requestedWorktreePath?: unknown,
+): Promise<{ targetCwd: string; displayCwd: string }> {
   if (typeof requestedWorktreePath !== "string" || !requestedWorktreePath.trim()) {
     return { targetCwd: sessionCwd, displayCwd: sessionCwd };
   }
@@ -553,7 +603,7 @@ function resolveAllowedTargetCwd(sessionCwd: string, requestedWorktreePath?: unk
   if (canonicalReq === canonicalSession) {
     return { targetCwd: sessionCwd, displayCwd: requestedWorktreePath };
   }
-  const worktrees = getRawWorktrees(sessionCwd);
+  const worktrees = await getRawWorktrees(sessionCwd);
   for (const wt of worktrees) {
     if (normalizeFsPath(wt.path) === canonicalReq) {
       return { targetCwd: wt.path, displayCwd: wt.path };
@@ -562,12 +612,12 @@ function resolveAllowedTargetCwd(sessionCwd: string, requestedWorktreePath?: unk
   throw rpcError("invalid_params", `Worktree path is outside peer workspace: ${requestedWorktreePath}`);
 }
 
-function readChangedFilesBetweenRefs(cwd: string, baseRef: string, headRef = "HEAD"): PeerFileContentsData[] {
+async function readChangedFilesBetweenRefs(cwd: string, baseRef: string, headRef = "HEAD"): Promise<PeerFileContentsData[]> {
   const from = sanitizeCommitRef(baseRef);
   const to = sanitizeCommitRef(headRef);
   if (!from || !to) return [];
   try {
-    const raw = gitExec(
+    const raw = await gitExecAsync(
       ["diff", "--no-ext-diff", "--no-textconv", "--ignore-submodules=all", "--name-status", from, to, "--"],
       cwd,
     );
@@ -578,7 +628,7 @@ function readChangedFilesBetweenRefs(cwd: string, baseRef: string, headRef = "HE
       if (entry.status !== "added") specs.push(`${from}:${entry.oldName}`);
       if (entry.status !== "deleted") specs.push(`${to}:${entry.name}`);
     }
-    const blobs = batchReadGitObjects(cwd, specs);
+    const blobs = await batchReadGitObjects(cwd, specs);
     return entries.map((entry) => ({
       name: entry.name,
       ...(entry.oldName !== entry.name ? { oldName: entry.oldName } : {}),
@@ -594,9 +644,9 @@ function readChangedFilesBetweenRefs(cwd: string, baseRef: string, headRef = "HE
   }
 }
 
-function readStagedFiles(cwd: string): PeerFileContentsData[] {
+async function readStagedFiles(cwd: string): Promise<PeerFileContentsData[]> {
   try {
-    const raw = gitExec(
+    const raw = await gitExecAsync(
       ["diff", "--no-ext-diff", "--no-textconv", "--ignore-submodules=all", "--name-status", "--staged"],
       cwd,
     );
@@ -607,7 +657,7 @@ function readStagedFiles(cwd: string): PeerFileContentsData[] {
       if (entry.status !== "added") specs.push(`HEAD:${entry.oldName}`);
       if (entry.status !== "deleted") specs.push(`:${entry.name}`);
     }
-    const blobs = batchReadGitObjects(cwd, specs);
+    const blobs = await batchReadGitObjects(cwd, specs);
     return entries.map((entry) => ({
       name: entry.name,
       ...(entry.oldName !== entry.name ? { oldName: entry.oldName } : {}),
@@ -621,10 +671,10 @@ function readStagedFiles(cwd: string): PeerFileContentsData[] {
   }
 }
 
-function readUnstagedFiles(cwd: string): PeerFileContentsData[] {
+async function readUnstagedFiles(cwd: string): Promise<PeerFileContentsData[]> {
   const unstaged: PeerFileContentsData[] = [];
   try {
-    const raw = gitExec(
+    const raw = await gitExecAsync(
       ["diff", "--no-ext-diff", "--no-textconv", "--ignore-submodules=all", "--name-status"],
       cwd,
     );
@@ -634,7 +684,7 @@ function readUnstagedFiles(cwd: string): PeerFileContentsData[] {
       for (const entry of entries) {
         if (entry.status !== "added") specs.push(`:${entry.oldName}`);
       }
-      const blobs = batchReadGitObjects(cwd, specs);
+      const blobs = await batchReadGitObjects(cwd, specs);
       for (const entry of entries) {
         if (entry.status !== "deleted") {
           const readRes = readWorkspaceFileSafelyDetailed(cwd, entry.name);
@@ -668,7 +718,7 @@ function readUnstagedFiles(cwd: string): PeerFileContentsData[] {
         });
       }
     }
-    const untrackedRaw = gitExec(["ls-files", "--others", "--exclude-standard"], cwd);
+    const untrackedRaw = await gitExecAsync(["ls-files", "--others", "--exclude-standard"], cwd);
     if (untrackedRaw) {
       for (const file of untrackedRaw.split("\n").filter(Boolean)) {
         const readRes = readWorkspaceFileSafelyDetailed(cwd, file);
@@ -713,17 +763,19 @@ function applyInlineFrameBudget(files: PeerFileContentsData[], budget: { remaini
   });
 }
 
-export function executeDiffStatus(
+export async function executeDiffStatus(
   sessionCwd: string,
   params?: Record<string, unknown>,
-): PeerDiffStatusResult {
-  const { targetCwd, displayCwd } = resolveAllowedTargetCwd(sessionCwd, params?.worktreePath);
-  const branch = getBranch(targetCwd);
-  const head = getHead(targetCwd);
-  const defaultBranch = resolveDefaultBaseBranch(targetCwd);
+): Promise<PeerDiffStatusResult> {
+  const { targetCwd, displayCwd } = await resolveAllowedTargetCwd(sessionCwd, params?.worktreePath);
+  const [branch, head, defaultBranch] = await Promise.all([
+    getBranch(targetCwd),
+    getHead(targetCwd),
+    resolveDefaultBaseBranch(targetCwd),
+  ]);
   let changes = 0;
   try {
-    const s = gitExec(["status", "--porcelain", "--ignore-submodules=all"], targetCwd);
+    const s = await gitExecAsync(["status", "--porcelain", "--ignore-submodules=all"], targetCwd);
     changes = s ? s.split("\n").filter(Boolean).length : 0;
   } catch {
     changes = 0;
@@ -738,13 +790,13 @@ export function executeDiffStatus(
   };
 }
 
-export function executeDiffChanges(
+export async function executeDiffChanges(
   sessionCwd: string,
   params?: Record<string, unknown>,
-): PeerDiffChangesResult {
-  const { targetCwd, displayCwd } = resolveAllowedTargetCwd(sessionCwd, params?.worktreePath);
+): Promise<PeerDiffChangesResult> {
+  const { targetCwd, displayCwd } = await resolveAllowedTargetCwd(sessionCwd, params?.worktreePath);
   const mode: "branch" | "commits" = params?.mode === "commits" ? "commits" : "branch";
-  const branch = getBranch(targetCwd);
+  const branch = await getBranch(targetCwd);
   const budget = { remaining: MAX_TOTAL_INLINE_BYTES };
 
   if (mode === "commits") {
@@ -753,7 +805,7 @@ export function executeDiffChanges(
     if (!from || !to) {
       return { mode: "commits", committed: [], staged: [], unstaged: [], branch, cwd: displayCwd };
     }
-    const committed = applyInlineFrameBudget(readChangedFilesBetweenRefs(targetCwd, from, to), budget);
+    const committed = applyInlineFrameBudget(await readChangedFilesBetweenRefs(targetCwd, from, to), budget);
     return {
       mode: "commits",
       committed,
@@ -766,28 +818,28 @@ export function executeDiffChanges(
     };
   }
 
-  const defaultBranch = resolveDefaultBaseBranch(targetCwd);
+  const defaultBranch = await resolveDefaultBaseBranch(targetCwd);
   let base = "";
   if (defaultBranch) {
     try {
-      base = gitExec(["merge-base", defaultBranch, "HEAD"], targetCwd);
+      base = await gitExecAsync(["merge-base", defaultBranch, "HEAD"], targetCwd);
     } catch {
       base = "";
     }
   }
-  const committed = base ? applyInlineFrameBudget(readChangedFilesBetweenRefs(targetCwd, base, "HEAD"), budget) : [];
+  const committed = base ? applyInlineFrameBudget(await readChangedFilesBetweenRefs(targetCwd, base, "HEAD"), budget) : [];
   let dirty = false;
   try {
-    dirty = Boolean(gitExec(["status", "--porcelain", "--ignore-submodules=all"], targetCwd));
+    dirty = Boolean(await gitExecAsync(["status", "--porcelain", "--ignore-submodules=all"], targetCwd));
   } catch {
     dirty = false;
   }
-  const staged = dirty ? applyInlineFrameBudget(readStagedFiles(targetCwd), budget) : [];
-  const unstaged = dirty ? applyInlineFrameBudget(readUnstagedFiles(targetCwd), budget) : [];
+  const staged = dirty ? applyInlineFrameBudget(await readStagedFiles(targetCwd), budget) : [];
+  const unstaged = dirty ? applyInlineFrameBudget(await readUnstagedFiles(targetCwd), budget) : [];
 
   const includeCommits = Boolean(params?.includeCommits);
   const commitCount = typeof params?.commitCount === "number" ? params.commitCount : 30;
-  const commits = includeCommits ? readGitLog(targetCwd, commitCount, defaultBranch) : undefined;
+  const commits = includeCommits ? await readGitLog(targetCwd, commitCount, defaultBranch) : undefined;
 
   return {
     mode: "branch",
@@ -801,10 +853,10 @@ export function executeDiffChanges(
   };
 }
 
-export function executeDiffFile(
+export async function executeDiffFile(
   sessionCwd: string,
   params?: Record<string, unknown>,
-): PeerFileContentsData {
+): Promise<PeerFileContentsData> {
   const name = typeof params?.name === "string" ? params.name : "";
   if (!name || name.includes("\0") || path.isAbsolute(name)) {
     throw rpcError("invalid_params", "diff.file requires a valid relative file name");
@@ -817,7 +869,7 @@ export function executeDiffFile(
     params?.status === "added" || params?.status === "deleted" || params?.status === "renamed"
       ? params.status
       : "modified";
-  const { targetCwd } = resolveAllowedTargetCwd(sessionCwd, params?.worktreePath);
+  const { targetCwd } = await resolveAllowedTargetCwd(sessionCwd, params?.worktreePath);
 
   let oldContents = "";
   let newContents = "";
@@ -831,19 +883,19 @@ export function executeDiffFile(
     const specs: string[] = [];
     if (status !== "added") specs.push(`${baseRef}:${oldName}`);
     if (status !== "deleted") specs.push(`${headRef}:${name}`);
-    const blobs = batchReadGitObjects(targetCwd, specs);
+    const blobs = await batchReadGitObjects(targetCwd, specs);
     oldContents = status !== "added" ? (blobs.get(`${baseRef}:${oldName}`) ?? "") : "";
     newContents = status !== "deleted" ? (blobs.get(`${headRef}:${name}`) ?? "") : "";
   } else if (area === "staged") {
     const specs: string[] = [];
     if (status !== "added") specs.push(`HEAD:${oldName}`);
     if (status !== "deleted") specs.push(`:${name}`);
-    const blobs = batchReadGitObjects(targetCwd, specs);
+    const blobs = await batchReadGitObjects(targetCwd, specs);
     oldContents = status !== "added" ? (blobs.get(`HEAD:${oldName}`) ?? "") : "";
     newContents = status !== "deleted" ? (blobs.get(`:${name}`) ?? "") : "";
   } else {
     if (status !== "added") {
-      const blobs = batchReadGitObjects(targetCwd, [`:${oldName}`]);
+      const blobs = await batchReadGitObjects(targetCwd, [`:${oldName}`]);
       oldContents = blobs.get(`:${oldName}`) ?? "";
     }
     if (status !== "deleted") {
@@ -885,20 +937,24 @@ export function executeDiffFile(
   };
 }
 
-export function executeDiffCommits(
+export async function executeDiffCommits(
   sessionCwd: string,
   params?: Record<string, unknown>,
-): PeerDiffCommitsResult {
-  const { targetCwd, displayCwd } = resolveAllowedTargetCwd(sessionCwd, params?.worktreePath);
+): Promise<PeerDiffCommitsResult> {
+  const { targetCwd, displayCwd } = await resolveAllowedTargetCwd(sessionCwd, params?.worktreePath);
   const count = typeof params?.count === "number" ? params.count : 30;
   const defaultBranch =
     typeof params?.defaultBranch === "string"
       ? params.defaultBranch
-      : resolveDefaultBaseBranch(targetCwd);
+      : await resolveDefaultBaseBranch(targetCwd);
+  const [commits, branch] = await Promise.all([
+    readGitLog(targetCwd, count, defaultBranch),
+    getBranch(targetCwd),
+  ]);
   return {
-    commits: readGitLog(targetCwd, count, defaultBranch),
+    commits,
     cwd: displayCwd,
-    branch: getBranch(targetCwd),
+    branch,
   };
 }
 
@@ -910,10 +966,9 @@ function resolveRepoDisplayName(cwd: string, containerName?: string, peerProject
   return path.basename(cwd) || "workspace";
 }
 
-export function executeDiffWorktrees(ctx: PeerDiffSessionContext): PeerDiffWorktreesResult {
+export async function executeDiffWorktrees(ctx: PeerDiffSessionContext): Promise<PeerDiffWorktreesResult> {
   const { cwd, containerName, peerName, peerProject } = ctx;
-  const branch = getBranch(cwd);
-  const rawWorktrees = getRawWorktrees(cwd);
+  const [branch, rawWorktrees] = await Promise.all([getBranch(cwd), getRawWorktrees(cwd)]);
   const canonicalCwd = normalizeFsPath(cwd);
   const isPodman = Boolean(containerName);
   const resolvedPeerName = isPodman ? (peerName || containerName) : peerName;
@@ -926,7 +981,7 @@ export function executeDiffWorktrees(ctx: PeerDiffSessionContext): PeerDiffWorkt
         path: cwd,
         ...canonicalAlias,
         branch: branch || "(unknown)",
-        head: getHead(cwd),
+        head: await getHead(cwd),
         isMain: true,
         sandbox: "podman",
         containerName,
@@ -949,7 +1004,7 @@ export function executeDiffWorktrees(ctx: PeerDiffSessionContext): PeerDiffWorkt
   } else {
     worktrees = rawWorktrees.length > 0
       ? rawWorktrees
-      : [{ path: cwd, ...canonicalAlias, branch: branch || "(unknown)", head: getHead(cwd), isMain: true }];
+      : [{ path: cwd, ...canonicalAlias, branch: branch || "(unknown)", head: await getHead(cwd), isMain: true }];
   }
 
   return {
@@ -972,11 +1027,11 @@ export function createPeerDiffRpcHandlers(
   };
 
   return {
-    "diff.status": (params) => executeDiffStatus(requireCtx().cwd, params),
-    "diff.changes": (params) => executeDiffChanges(requireCtx().cwd, params),
-    "diff.file": (params) => executeDiffFile(requireCtx().cwd, params),
-    "diff.worktrees": () => executeDiffWorktrees(requireCtx()),
-    "diff.commits": (params) => executeDiffCommits(requireCtx().cwd, params),
+    "diff.status": async (params) => executeDiffStatus(requireCtx().cwd, params),
+    "diff.changes": async (params) => executeDiffChanges(requireCtx().cwd, params),
+    "diff.file": async (params) => executeDiffFile(requireCtx().cwd, params),
+    "diff.worktrees": async () => executeDiffWorktrees(requireCtx()),
+    "diff.commits": async (params) => executeDiffCommits(requireCtx().cwd, params),
     "diff.review": async (params) => {
       const ctx = requireCtx();
       const comments = Array.isArray(params?.comments) ? params.comments : [];
