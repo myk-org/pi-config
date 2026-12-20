@@ -145,9 +145,29 @@ export function spawnDaemon(opts: SpawnOptions): void {
   }
 }
 
-export function killDaemon(pattern: string, onLog: (msg: string) => void): void {
+export interface KillDaemonOptions {
+  /** Override environment checked for test isolation (tests). */
+  env?: NodeJS.ProcessEnv;
+  /** Test-only override to permit execution under NODE_TEST_CONTEXT / PI_TEST_ISOLATED. */
+  allowInTestContext?: boolean;
+  /** Override command runner (tests). */
+  exec?: (cmd: string) => void;
+}
+
+export function killDaemon(
+  pattern: string,
+  onLog: (msg: string) => void,
+  opts?: KillDaemonOptions,
+): void {
+  const env = opts?.env ?? process.env;
+  if (!opts?.allowInTestContext && (Boolean(env.NODE_TEST_CONTEXT) || env.PI_TEST_ISOLATED === "1")) {
+    log.warn("kill_daemon_skipped_in_test_context", { pattern });
+    onLog(`kill_daemon_skipped_in_test_context: ${pattern}`);
+    return;
+  }
   try {
-    execSync(`pkill -f "${pattern}"`, { stdio: "ignore" });
+    const run = opts?.exec ?? ((cmd: string) => execSync(cmd, { stdio: "ignore" }));
+    run(`pkill -f "${pattern}"`);
     log.info("killed_daemon_pattern", { pattern });
     onLog(`killed processes matching: ${pattern}`);
   } catch {}
