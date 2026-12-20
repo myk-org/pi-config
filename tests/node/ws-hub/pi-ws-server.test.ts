@@ -664,6 +664,70 @@ describe("pi-ws-server", () => {
     assert.deepEqual(JSON.parse(fs.readFileSync(expectedTokensPath, "utf8")).tokens, []);
   });
 
+  it("reconnects Podman peer /ws/peer after restart using persisted token (#1921)", async () => {
+    const tmp = makeTmpDir("pi-ws-podman-restart-alive-");
+    const tokenStorePath = path.join(tmp, "pi-ws-tokens.json");
+
+    const first = await startServer({ bind: "0.0.0.0", lockfilePath: null, tokenStorePath });
+    const port = first.port;
+    const aliveRes = await httpJson(port, "POST", "/api/tokens", {
+      body: { role: "peer", label: "podman:ws-1@proj", machine: "pi-peer-proj-ws-1-12345678" },
+    });
+    assert.equal(aliveRes.status, 201);
+
+    await first.stop();
+    const second = await startServer({ port, bind: "0.0.0.0", lockfilePath: null, tokenStorePath, isLocalClient: () => false });
+    const status = await upgradeStatus(`ws://127.0.0.1:${second.port}/ws/peer`, {
+      Host: `host.containers.internal:${second.port}`,
+      Authorization: `Bearer ${aliveRes.body.token}`,
+    });
+    assert.equal(status, 101);
+  });
+
+  it("rejects revoked peer token on /ws/peer after restart (#1921)", async () => {
+    const tmp = makeTmpDir("pi-ws-podman-restart-revoked-");
+    const tokenStorePath = path.join(tmp, "pi-ws-tokens.json");
+
+    const first = await startServer({ bind: "0.0.0.0", lockfilePath: null, tokenStorePath });
+    const port = first.port;
+    const revokedRes = await httpJson(port, "POST", "/api/tokens", {
+      body: { role: "peer", label: "podman:ws-2@proj", machine: "pi-peer-proj-ws-2-12345678" },
+    });
+    assert.equal(revokedRes.status, 201);
+    const delRes = await httpJson(port, "DELETE", `/api/tokens/${encodeURIComponent(revokedRes.body.tokenId)}`);
+    assert.equal(delRes.status, 200);
+
+    await first.stop();
+    const second = await startServer({ port, bind: "0.0.0.0", lockfilePath: null, tokenStorePath, isLocalClient: () => false });
+    const status = await upgradeStatus(`ws://127.0.0.1:${second.port}/ws/peer`, {
+      Host: `host.containers.internal:${second.port}`,
+      Authorization: `Bearer ${revokedRes.body.token}`,
+    });
+    assert.equal(status, 401);
+  });
+
+  it("rejects expired peer token on /ws/peer after restart (#1921)", async () => {
+    const tmp = makeTmpDir("pi-ws-podman-restart-expired-");
+    const tokenStorePath = path.join(tmp, "pi-ws-tokens.json");
+
+    const first = await startServer({ bind: "0.0.0.0", lockfilePath: null, tokenStorePath });
+    const port = first.port;
+    const expiringRes = await httpJson(port, "POST", "/api/tokens", {
+      body: { role: "peer", label: "podman:ws-3@proj", ttlMs: 30 },
+    });
+    assert.equal(expiringRes.status, 201);
+
+    await new Promise((r) => setTimeout(r, 60));
+    await first.stop();
+    const second = await startServer({ port, bind: "0.0.0.0", lockfilePath: null, tokenStorePath, isLocalClient: () => false });
+    const status = await upgradeStatus(`ws://127.0.0.1:${second.port}/ws/peer`, {
+      Host: `host.containers.internal:${second.port}`,
+      Authorization: `Bearer ${expiringRes.body.token}`,
+    });
+    assert.equal(status, 401);
+    assert.deepEqual(JSON.parse(fs.readFileSync(tokenStorePath, "utf8")).tokens, []);
+  });
+
   it("rejects third-party browser Origin headers on WebSocket upgrade with 403", async () => {
     const server = await startServer();
     const status = await upgradeStatus(`ws://127.0.0.1:${server.port}/ws/client`, {

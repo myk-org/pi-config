@@ -10,7 +10,10 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import * as http from "node:http";
 import * as https from "node:https";
+import * as os from "node:os";
 import * as path from "node:path";
+import { promisify } from "node:util";
+import { isLoopbackBindAddress } from "../shared/lan-host.js";
 import { buildPidashComsPeersPayload, parseFlags, persistState, syncComsActiveTools } from "./coms-shared.js";
 import {
     createComsPeerRuntime,
@@ -35,9 +38,9 @@ import {
     setWidgetShortcutActive,
 } from "../shared/widget-visibility.js";
 import { Type } from "typebox";
-import { existsSync, mkdirSync, readFileSync, unlinkSync, watch, writeFileSync, type FSWatcher } from "node:fs";
+import { existsSync, mkdirSync, promises as fsPromises, readFileSync, unlinkSync, watch, writeFileSync, type FSWatcher } from "node:fs";
 import { randomUUID } from "node:crypto";
-import { spawn } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { REMOTE_MACHINES_DISABLED_HINT, clearSettingsCache, ensurePiWsHubToken, getSetting, isRemoteMachinesEnabled, resolveEffectiveOutsideCwdAccess, updateSetting } from "../orchestrator/project-settings.js";
 import { MIN_PI_VERSION } from "../shared/pi-version.js";
@@ -54,6 +57,7 @@ import {
     type RemoteMachineRecord,
 } from "../shared/remote-machines.js";
 import {
+    buildPeerContainerName,
     isValidPeerContainerName,
     readBuildStatus,
     resolveImageForSpawnAsync,
@@ -74,6 +78,7 @@ import {
     listActiveSupervisedPeers,
     listStoppedSupervisedPeers,
     parsePeerSandboxResources,
+    parseSupervisorCommandArgs,
     pickSupervisionRecord,
     planActiveClaim,
     planPeerKills,
@@ -85,6 +90,7 @@ import {
     spawnRemoteSupervisedPeer,
     supervisedPeerKeys,
     supervisionRecordMatchesRow,
+    type DiscoveredOrphanPeer,
     type KillPlanEntry,
     type RegistryRow,
 } from "./coms-peers.js";
@@ -98,6 +104,7 @@ import {
 import { createTailHistoryReader } from "./coms-history.js";
 import { requestDescribe } from "./coms-describe.js";
 
+const execFileAsync = promisify(execFile);
 const log = createLogger("coms");
 
 const AUTO_START_SESSION_REASONS = new Set(["startup", "new", "resume", "fork"]);
@@ -460,7 +467,7 @@ export function executePeerKillEntry(
 
     let supervisorSignalled = false;
     if (entry.signalPid !== null && entry.signalPid > 0) {
-        const verifiedSupervisor = entry.reason !== "supervisor" || !validContainer || checkSupervisor(entry.signalPid);
+        const verifiedSupervisor = entry.reason !== "supervisor" || checkSupervisor(entry.signalPid);
         if (!verifiedSupervisor) {
             log.warn("coms_peer_supervisor_pid_reused", {
                 name: entry.name,
@@ -501,6 +508,489 @@ export function executePeerKillEntry(
     return supervisorSignalled;
 }
 
+export interface ScanSupervisorOptions {
+    /** Target COMS root directory; supervisors from other COMS roots are excluded (#1921). */
+    comsDir?: string;
+    /** Default COMS root used when a supervisor process has no `PI_COMS_DIR` env var. */
+    defaultComsDir?: string;
+    /** Supervision records from `comsDir` (used to verify ownership on non-Linux hosts without `/proc`). */
+    records?: readonly any[];
+}
+
+export interface ScanSupervisorDeps {
+    platform?: NodeJS.Platform;
+    selfPid?: number;
+    readProcDir?: () => Promise<string[]> | string[];
+    readProcCmdline?: (pid: number) => Promise<string> | string;
+    readProcEnviron?: (pid: number) => Promise<string> | string;
+    runPsForPids?: (pids: readonly number[]) => Promise<string> | string;
+}
+
+function extractComsDirFromEnviron(rawEnviron: string, fallbackComsDir: string): string {
+    for (const entry of rawEnviron.split("\0")) {
+        if (entry.startsWith("PI_COMS_DIR=")) {
+            const val = entry.slice("PI_COMS_DIR=".length).trim();
+            if (val) return path.resolve(val);
+        }
+    }
+    return path.resolve(fallbackComsDir);
+}
+
+/**
+ * Scan live `coms-peer-supervisor.mjs` processes on the host asynchronously so `coms_peer_kill`
+ * can stop disconnected/orphaned supervised peers that are absent from `pi-ws-server` without
+ * blocking the event loop or crossing `comsDir` boundaries (#1921).
+ *
+ * Returns `[]` under `NODE_TEST_CONTEXT` unless explicit test `deps` are injected.
+ */
+export async function scanLiveSupervisorProcesses(
+    opts: ScanSupervisorOptions = {},
+    deps?: ScanSupervisorDeps,
+): Promise<DiscoveredOrphanPeer[]> {
+    if (!deps && process.env.NODE_TEST_CONTEXT) return [];
+    const platform = deps?.platform ?? process.platform;
+    const selfPid = deps?.selfPid ?? process.pid;
+    const targetComsDir = typeof opts.comsDir === "string" && opts.comsDir.trim()
+        ? path.resolve(opts.comsDir.trim())
+        : null;
+    const defaultComsDir = path.resolve(
+        opts.defaultComsDir?.trim() || path.join(os.homedir(), ".pi", "coms"),
+    );
+    const activeRecordsByPid = new Map<number, { name: string; project: string; container: string | null }>();
+    for (const rec of opts.records ?? []) {
+        if (rec?.stoppedAt || rec?.exitedAt || rec?.failedAt) continue;
+        const pid = typeof rec?.pid === "number" && Number.isInteger(rec.pid) && rec.pid > 0 ? rec.pid : null;
+        const name = typeof rec?.cname === "string" ? rec.cname.trim() : "";
+        if (!pid || !name) continue;
+        const project = typeof rec?.project === "string" && rec.project.trim() ? rec.project.trim() : "default";
+        const expectedCtr = buildPeerContainerName(project, name);
+        const recCtr = typeof rec?.container === "string" && rec.container.trim() === expectedCtr ? expectedCtr : null;
+        activeRecordsByPid.set(pid, { name, project, container: recCtr });
+    }
+
+    const out: DiscoveredOrphanPeer[] = [];
+
+    if (platform === "linux" || deps?.readProcDir || deps?.readProcCmdline) {
+        let entries: string[];
+        try {
+            entries = await (deps?.readProcDir ? deps.readProcDir() : fsPromises.readdir("/proc"));
+        } catch {
+            return [];
+        }
+        const readCmdline = deps?.readProcCmdline ?? ((pid: number) => fsPromises.readFile(`/proc/${pid}/cmdline`, "utf8"));
+        const readEnviron = deps?.readProcEnviron ?? ((pid: number) => fsPromises.readFile(`/proc/${pid}/environ`, "utf8"));
+        for (const entry of entries) {
+            if (!/^\d+$/.test(entry)) continue;
+            const pid = Number.parseInt(entry, 10);
+            if (!Number.isInteger(pid) || pid <= 0 || pid === selfPid) continue;
+            let raw: string;
+            try {
+                raw = await readCmdline(pid);
+            } catch {
+                continue;
+            }
+            if (!raw || !raw.includes("coms-peer-supervisor.mjs")) continue;
+            const argv = raw.split("\0").filter((part) => part.length > 0);
+            const parsed = parseSupervisorCommandArgs(argv);
+            if (!parsed) continue;
+
+            if (targetComsDir) {
+                let matchesComsDir = false;
+                try {
+                    const rawEnv = await readEnviron(pid);
+                    matchesComsDir = extractComsDirFromEnviron(rawEnv, defaultComsDir) === targetComsDir;
+                } catch {
+                    // If /proc/<pid>/environ is unreadable, accept only if an active supervision record
+                    // from this comsDir matches the exact pid + (project, name).
+                    const rec = activeRecordsByPid.get(pid);
+                    matchesComsDir = Boolean(rec && rec.name === parsed.name && rec.project === parsed.project);
+                }
+                if (!matchesComsDir) continue;
+            }
+
+            out.push({
+                name: parsed.name,
+                project: parsed.project,
+                supervisorPid: pid,
+                container: parsed.container,
+            });
+        }
+        return out;
+    }
+
+    // Non-Linux hosts without /proc: never split `ps` lines on whitespace to infer flags (spaces
+    // in cwd/purpose/project corrupt argument boundaries). Instead verify only active non-retired
+    // supervision records belonging to this comsDir against `ps -o pid=,args= -p <pids>`.
+    const candidatePids = [...activeRecordsByPid.keys()].filter((pid) => pid !== selfPid);
+    if (candidatePids.length === 0) return [];
+
+    let psOutput = "";
+    try {
+        psOutput = await (deps?.runPsForPids
+            ? deps.runPsForPids(candidatePids)
+            : execFileAsync("ps", ["-o", "pid=,args=", "-p", candidatePids.join(",")], {
+                encoding: "utf8",
+                timeout: 2_000,
+            }).then((res) => res.stdout));
+    } catch {
+        return [];
+    }
+
+    for (const rawLine of psOutput.split(/\r?\n/)) {
+        const match = /^\s*(\d+)\s+(.+)$/.exec(rawLine);
+        if (!match) continue;
+        const pid = Number.parseInt(match[1]!, 10);
+        const rec = activeRecordsByPid.get(pid);
+        if (!rec) continue;
+        const cmdline = match[2]!.trim();
+        const firstToken = cmdline.split(/\s+/, 1)[0] ?? "";
+        const baseExe = firstToken.split(/[/\\]/).pop() ?? "";
+        if (!/^node(?:js)?(?:\.exe)?$/i.test(baseExe)) continue;
+        if (!/(?:^|[\s/\\])coms-peer-supervisor\.mjs(?:\s|$)/.test(cmdline)) continue;
+        const escapedName = rec.name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+        if (!new RegExp(`(?:^|[\\s/\\\\])coms-peer-supervisor\\.mjs\\s+${escapedName}(?:\\s|$)`).test(cmdline)) continue;
+        out.push({
+            name: rec.name,
+            project: rec.project,
+            supervisorPid: pid,
+            container: rec.container,
+        });
+    }
+    return out;
+}
+
+export interface InspectedPeerContainer {
+    container: string;
+    name?: string;
+    project?: string;
+    comsDir?: string;
+}
+
+export interface ScanRunningContainersDeps {
+    listContainers?: () => Promise<string[]> | string[];
+    inspectContainers?: (containerNames: readonly string[]) => Promise<InspectedPeerContainer[]> | InspectedPeerContainer[];
+}
+
+async function defaultListRunningPeerContainers(): Promise<string[]> {
+    try {
+        const { stdout } = await execFileAsync("podman", ["ps", "--format", "{{.Names}}"], {
+            encoding: "utf8",
+            timeout: 3_000,
+        });
+        return stdout
+            .split(/\r?\n/)
+            .map((line) => line.trim())
+            .filter((name) => isValidPeerContainerName(name));
+    } catch {
+        return [];
+    }
+}
+
+async function defaultInspectPeerContainers(
+    containerNames: readonly string[],
+): Promise<InspectedPeerContainer[]> {
+    const valid = containerNames.filter((name) => isValidPeerContainerName(name));
+    if (valid.length === 0) return [];
+    try {
+        const { stdout } = await execFileAsync("podman", ["inspect", "--", ...valid], {
+            encoding: "utf8",
+            timeout: 3_000,
+        });
+        const parsed = JSON.parse(stdout);
+        if (!Array.isArray(parsed)) return [];
+        const out: InspectedPeerContainer[] = [];
+        for (const item of parsed) {
+            if (!item || typeof item !== "object") continue;
+            const rawContainer = typeof (item as any).Name === "string"
+                ? (item as any).Name.replace(/^\/+/, "").trim()
+                : "";
+            if (!isValidPeerContainerName(rawContainer)) continue;
+            const envList: unknown[] = Array.isArray((item as any)?.Config?.Env) ? (item as any).Config.Env : [];
+            let name: string | undefined;
+            let project: string | undefined;
+            let comsDir: string | undefined;
+            for (const kv of envList) {
+                if (typeof kv !== "string") continue;
+                if (kv.startsWith("PI_PEER_CNAME=")) name = kv.slice("PI_PEER_CNAME=".length).trim() || undefined;
+                else if (kv.startsWith("PI_PEER_PROJECT=")) project = kv.slice("PI_PEER_PROJECT=".length).trim() || undefined;
+                else if (kv.startsWith("PI_COMS_DIR=")) comsDir = kv.slice("PI_COMS_DIR=".length).trim() || undefined;
+            }
+            out.push({ container: rawContainer, name, project, comsDir });
+        }
+        return out;
+    } catch {
+        return [];
+    }
+}
+
+/**
+ * Discover running `pi-peer-*` Podman containers asynchronously and verify each container's
+ * `(project, name)` hash (`buildPeerContainerName`) and owning `PI_COMS_DIR` (#1921).
+ *
+ * Returns `[]` under `NODE_TEST_CONTEXT` unless explicit test `deps` are injected.
+ */
+export async function scanRunningPeerContainers(
+    opts: {
+        comsDir?: string;
+        knownPeers?: ReadonlyArray<{ name?: string; project?: string }>;
+        request?: { name?: string; project?: string; all?: boolean };
+    } = {},
+    deps?: ScanRunningContainersDeps,
+): Promise<DiscoveredOrphanPeer[]> {
+    if (!deps && process.env.NODE_TEST_CONTEXT) return [];
+    const running = (await (deps?.listContainers ? deps.listContainers() : defaultListRunningPeerContainers()))
+        .map((c) => c.trim())
+        .filter((c) => isValidPeerContainerName(c));
+    if (running.length === 0) return [];
+
+    const targetComsDir = typeof opts.comsDir === "string" && opts.comsDir.trim()
+        ? path.resolve(opts.comsDir.trim())
+        : null;
+
+    // When comsDir is specified, inspect all running `pi-peer-*` containers in one batched call
+    // so PI_COMS_DIR ownership is verified before any container enters the kill plan.
+    if (targetComsDir) {
+        const inspected = await (deps?.inspectContainers ? deps.inspectContainers(running) : defaultInspectPeerContainers(running));
+        const out: DiscoveredOrphanPeer[] = [];
+        for (const item of inspected) {
+            const name = typeof item.name === "string" ? item.name.trim() : "";
+            const project = typeof item.project === "string" ? item.project.trim() : "";
+            const ctrComsDir = typeof item.comsDir === "string" ? item.comsDir.trim() : "";
+            if (!name || !project || !ctrComsDir) continue;
+            if (!isValidPeerContainerName(item.container)) continue;
+            if (buildPeerContainerName(project, name) !== item.container) continue;
+            if (path.resolve(ctrComsDir) !== targetComsDir) continue;
+            out.push({ name, project, supervisorPid: null, container: item.container });
+        }
+        return out;
+    }
+
+    const byContainer = new Map<string, { name: string; project: string }>();
+    for (const peer of opts.knownPeers ?? []) {
+        const name = typeof peer?.name === "string" ? peer.name.trim() : "";
+        if (!name) continue;
+        const project = typeof peer?.project === "string" && peer.project.trim() ? peer.project.trim() : "default";
+        byContainer.set(buildPeerContainerName(project, name), { name, project });
+    }
+    const reqName = typeof opts.request?.name === "string" ? opts.request.name.trim() : "";
+    const reqProject = typeof opts.request?.project === "string" ? opts.request.project.trim() : "";
+    if (reqName && reqProject && reqProject !== "*") {
+        const expected = buildPeerContainerName(reqProject, reqName);
+        if (!byContainer.has(expected)) byContainer.set(expected, { name: reqName, project: reqProject });
+    }
+
+    const out: DiscoveredOrphanPeer[] = [];
+    const unmapped: string[] = [];
+    for (const container of running) {
+        const known = byContainer.get(container);
+        if (known) {
+            out.push({ name: known.name, project: known.project, supervisorPid: null, container });
+        } else {
+            unmapped.push(container);
+        }
+    }
+
+    if (unmapped.length > 0) {
+        const inspected = await (deps?.inspectContainers ? deps.inspectContainers(unmapped) : defaultInspectPeerContainers(unmapped));
+        for (const item of inspected) {
+            const name = typeof item.name === "string" ? item.name.trim() : "";
+            const project = typeof item.project === "string" ? item.project.trim() : "";
+            if (!name || !project) continue;
+            if (!isValidPeerContainerName(item.container)) continue;
+            if (buildPeerContainerName(project, name) !== item.container) continue;
+            out.push({ name, project, supervisorPid: null, container: item.container });
+        }
+    }
+
+    return out;
+}
+
+/**
+ * Combine live host `coms-peer-supervisor.mjs` processes and running `pi-peer-*` Podman containers
+ * belonging to `args.comsDir` into deduplicated `DiscoveredOrphanPeer` records (#1921).
+ */
+export async function discoverOrphanPeers(
+    args: {
+        records: readonly any[];
+        comsDir?: string;
+        request?: { name?: string; project?: string; all?: boolean };
+    },
+    deps?: {
+        scanSupervisors?: () => Promise<DiscoveredOrphanPeer[]> | DiscoveredOrphanPeer[];
+        containerDeps?: ScanRunningContainersDeps;
+    },
+): Promise<DiscoveredOrphanPeer[]> {
+    const supervisors = deps?.scanSupervisors
+        ? await deps.scanSupervisors()
+        : await scanLiveSupervisorProcesses({ comsDir: args.comsDir, records: args.records });
+    const knownPeers: Array<{ name?: string; project?: string }> = [];
+    for (const rec of args.records) {
+        if (typeof rec?.cname === "string" && rec.cname.trim()) {
+            knownPeers.push({ name: rec.cname, project: rec.project });
+        }
+    }
+    for (const sup of supervisors) {
+        knownPeers.push({ name: sup.name, project: sup.project });
+    }
+    const containers = await scanRunningPeerContainers(
+        { comsDir: args.comsDir, knownPeers, request: args.request },
+        deps?.containerDeps,
+    );
+
+    const byKey = new Map<string, DiscoveredOrphanPeer>();
+    const merge = (item: DiscoveredOrphanPeer) => {
+        const key = `${item.project}::${item.name}`;
+        const existing = byKey.get(key);
+        if (!existing) {
+            byKey.set(key, { ...item });
+            return;
+        }
+        if ((existing.supervisorPid == null || existing.supervisorPid <= 0) && item.supervisorPid && item.supervisorPid > 0) {
+            existing.supervisorPid = item.supervisorPid;
+        }
+        if (!existing.container && item.container) {
+            existing.container = item.container;
+        }
+    };
+    for (const sup of supervisors) merge(sup);
+    for (const ctr of containers) merge(ctr);
+    const merged = [...byKey.values()];
+    if (merged.length > 0) {
+        log.debug("coms_peer_kill_orphans_discovered", { count: merged.length });
+    }
+    return merged;
+}
+
+function wsHubHttpJson(
+    baseUrl: string,
+    method: "GET" | "DELETE",
+    pathname: string,
+    timeoutMs = 800,
+): Promise<{ status: number; body: any } | null> {
+    let parsed: URL;
+    try {
+        parsed = new URL(pathname, baseUrl);
+    } catch {
+        return Promise.resolve(null);
+    }
+    const transport = parsed.protocol === "https:" ? https : http;
+    return new Promise((resolve) => {
+        let settled = false;
+        const finish = (val: { status: number; body: any } | null) => {
+            if (settled) return;
+            settled = true;
+            resolve(val);
+        };
+        const req = transport.request(
+            {
+                hostname: parsed.hostname.replace(/^\[|\]$/g, ""),
+                port: parsed.port ? Number(parsed.port) : parsed.protocol === "https:" ? 443 : 80,
+                path: `${parsed.pathname}${parsed.search}`,
+                method,
+                timeout: timeoutMs,
+                agent: false,
+            },
+            (res) => {
+                let raw = "";
+                res.setEncoding("utf8");
+                res.on("data", (chunk: string) => {
+                    if (raw.length < 131072) raw += chunk;
+                });
+                res.on("end", () => {
+                    try {
+                        finish({ status: res.statusCode ?? 0, body: raw ? JSON.parse(raw) : null });
+                    } catch {
+                        finish({ status: res.statusCode ?? 0, body: null });
+                    }
+                });
+            },
+        );
+        req.on("error", () => finish(null));
+        req.on("timeout", () => {
+            req.destroy();
+            finish(null);
+        });
+        req.end();
+    });
+}
+
+/**
+ * Best-effort revocation of persisted `pi-ws-server` peer bearer tokens belonging to killed peers.
+ * Because `/api/tokens` is strictly loopback-only on `pi-ws-server`, resolves loopback candidate
+ * URLs (`127.0.0.1:<port>` / `[::1]:<port>`) when `wsHubUrl` uses a non-loopback address (#1921).
+ */
+export async function revokePeerWsTokens(
+    entries: readonly Pick<KillPlanEntry, "name" | "project" | "container">[],
+    wsHubOpts?: { wsHubUrl?: string; wsHubToken?: string },
+): Promise<number> {
+    if (entries.length === 0) return 0;
+    const target = resolveWsHubConnection({
+        wsHubUrl: wsHubOpts?.wsHubUrl,
+        wsHubToken: wsHubOpts?.wsHubToken,
+    });
+    if (!target) return 0;
+
+    const proto = target.httpBaseUrl.startsWith("https://") ? "https" : "http";
+    const candidateBaseUrls = isLoopbackBindAddress(target.host)
+        ? [target.httpBaseUrl]
+        : [`${proto}://127.0.0.1:${target.port}`, `${proto}://[::1]:${target.port}`];
+
+    let activeBaseUrl: string | null = null;
+    let listRes: { status: number; body: any } | null = null;
+    for (const baseUrl of candidateBaseUrls) {
+        const res = await wsHubHttpJson(baseUrl, "GET", "/api/tokens");
+        if (res?.status === 200) {
+            activeBaseUrl = baseUrl;
+            listRes = res;
+            break;
+        }
+        listRes = res;
+    }
+
+    if (!activeBaseUrl || listRes?.status !== 200) {
+        log.warn("coms_peer_kill_token_list_failed", {
+            status: listRes?.status ?? null,
+            candidates: candidateBaseUrls,
+        });
+        return 0;
+    }
+
+    const tokens = Array.isArray(listRes.body?.tokens) ? listRes.body.tokens : [];
+    if (tokens.length === 0) return 0;
+
+    const matchContainers = new Set<string>();
+    const matchLabels = new Set<string>();
+    for (const entry of entries) {
+        if (entry.container && isValidPeerContainerName(entry.container)) {
+            matchContainers.add(entry.container);
+        }
+        matchContainers.add(buildPeerContainerName(entry.project, entry.name));
+        matchLabels.add(`podman:${entry.name}@${entry.project}`);
+    }
+
+    let revoked = 0;
+    for (const tok of tokens) {
+        if (!tok || typeof tok !== "object") continue;
+        if (tok.role !== "peer" || typeof tok.tokenId !== "string" || !tok.tokenId) continue;
+        const machineMatch = typeof tok.machine === "string" && matchContainers.has(tok.machine);
+        const labelMatch = typeof tok.label === "string" && matchLabels.has(tok.label);
+        if (!machineMatch && !labelMatch) continue;
+        const delRes = await wsHubHttpJson(
+            activeBaseUrl,
+            "DELETE",
+            `/api/tokens/${encodeURIComponent(tok.tokenId)}`,
+        );
+        if (delRes?.status === 200) {
+            revoked++;
+        }
+    }
+
+    if (revoked > 0) {
+        log.info("coms_peer_kill_tokens_revoked", { revoked, peers: entries.length });
+    }
+    return revoked;
+}
+
 export interface RegisterComsOptions {
     /** Override COMS directory (primarily for isolated tests). */
     comsDir?: string;
@@ -536,6 +1026,14 @@ export interface RegisterComsOptions {
     wsHubUrl?: string;
     /** Explicit `pi-ws-server` bearer token override (primarily for isolated tests). */
     wsHubToken?: string;
+    /** Override orphan supervisor/container discovery for `coms_peer_kill` (primarily for isolated tests). */
+    discoverOrphanPeers?: (args: {
+        records: readonly any[];
+        comsDir: string;
+        request: { name?: string; project?: string; all?: boolean };
+    }) => Promise<DiscoveredOrphanPeer[]> | DiscoveredOrphanPeer[];
+    /** Override low-level kill dispatch hooks for `coms_peer_kill` (primarily for isolated tests). */
+    killDeps?: ExecutePeerKillDeps;
 }
 
 export interface RegisteredComs {
@@ -953,8 +1451,14 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
                         return;
                     }
                     const hubRows = await fetchHubRows(project);
-                    const result = killPeers({ name, project }, hubRows);
+                    const result = await killPeersAsync({ name, project }, hubRows);
                     if (result.pendingRemoteKills) await result.pendingRemoteKills;
+                    if (result.killedEntries.length > 0) {
+                        await revokePeerWsTokens(result.killedEntries, {
+                            wsHubUrl: options.wsHubUrl,
+                            wsHubToken: options.wsHubToken,
+                        });
+                    }
                     log.info("pidash_coms_kill", { name, project, killed: result.killed });
                     pi.events.emit("pidash:coms-kill-result", {
                         requestId: req?.requestId,
@@ -1782,10 +2286,16 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
             // #1083: the drilldown asks the PEER for its own state via pi-ws-server.
             describePeer: (row) => requestDescribe(row.endpoint, { wsHubClient: runtime.getWsHubClient() }),
             killPeer: (row) => {
-                const text = killPeers({ name: row.name, project: row.project }, cachedHubRows).text;
+                const res = executeKillPlan({ name: row.name, project: row.project }, cachedHubRows, []);
+                if (res.killedEntries.length > 0) {
+                    void revokePeerWsTokens(res.killedEntries, {
+                        wsHubUrl: options.wsHubUrl,
+                        wsHubToken: options.wsHubToken,
+                    });
+                }
                 cachedHubRows = cachedHubRows.filter((r) => !(r.name === row.name && r.project === row.project));
                 void fetchHubRows();
-                return text;
+                return res.text;
             },
             killAll: (scope) => {
                 const resolved = resolveKillScope(
@@ -1794,11 +2304,28 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
                     log,
                 );
                 if (resolved.refused) return resolved.refused;
-                const text = killPeers(resolved, cachedHubRows).text;
+                const res = executeKillPlan(resolved, cachedHubRows, []);
+                if (res.killedEntries.length > 0) {
+                    void revokePeerWsTokens(res.killedEntries, {
+                        wsHubUrl: options.wsHubUrl,
+                        wsHubToken: options.wsHubToken,
+                    });
+                }
+                // Run async orphan discovery in background so the interactive TUI overlay never blocks on Podman (#1921).
+                const alreadyKilledKeys = new Set(res.killedEntries.map((e) => `${e.project}::${e.name}`));
+                void killPeersAsync(resolved, [], alreadyKilledKeys).then((orphanRes) => {
+                    if (orphanRes.killedEntries.length > 0) {
+                        return revokePeerWsTokens(orphanRes.killedEntries, {
+                            wsHubUrl: options.wsHubUrl,
+                            wsHubToken: options.wsHubToken,
+                        });
+                    }
+                    return 0;
+                }).catch(() => {});
                 if (resolved.project === "*") cachedHubRows = [];
                 else if (resolved.project) cachedHubRows = cachedHubRows.filter((r) => r.project !== resolved.project);
                 void fetchHubRows();
-                return text;
+                return res.text;
             },
             tellPeer: (request) => tellPeer(request.target, request.prompt, request.project, request.expectedEndpoint),
             openQueue: () => runtime.openQueueOverlay("", ctx),
@@ -2847,31 +3374,38 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
         }
     };
 
-    const killPeers = (
+    const executeKillPlan = (
         params: { name?: string; project?: string; all?: boolean },
-        hubRows?: RegistryRow[] | null,
-    ): { text: string; killed: number; pendingRemoteKills?: Promise<void> } => {
+        hubRows: RegistryRow[] | null | undefined,
+        orphans: readonly DiscoveredOrphanPeer[],
+        skipKeys?: ReadonlySet<string>,
+    ): { text: string; killed: number; killedEntries: KillPlanEntry[]; pendingRemoteKills?: Promise<void> } => {
         const records = readSupervisionRecords();
         const rows = attachCreatedBy(hubRows ?? cachedHubRows, records);
+        const filteredOrphans = skipKeys && skipKeys.size > 0
+            ? orphans.filter((o) => !skipKeys.has(`${o.project}::${o.name}`))
+            : orphans;
         const plan = planPeerKills({
             rows,
             supervisedKeys: supervisedPeerKeys(records),
             records,
             request: params,
             isAlive: (row) => isRegistryRowAlive(row),
+            orphans: filteredOrphans,
             logger: log,
         });
         const ambiguous = plan.filter((entry) => entry.reason === "ambiguous");
         if (ambiguous.length > 1) {
-            return { text: `"${params.name}" exists in ${ambiguous.map((e) => e.project).join(", ")} — pass project to choose.`, killed: 0 };
+            return { text: `"${params.name}" exists in ${ambiguous.map((e) => e.project).join(", ")} — pass project to choose.`, killed: 0, killedEntries: [] };
         }
         if (plan.length === 0) {
-            return { text: params.name ? `No peer matches "${params.name}"${params.project ? ` in ${params.project}` : ""}.` : "Nothing to kill.", killed: 0 };
+            return { text: params.name ? `No peer matches "${params.name}"${params.project ? ` in ${params.project}` : ""}.` : "Nothing to kill.", killed: 0, killedEntries: [] };
         }
         for (const entry of plan.filter((e) => e.reason !== "supervisor" && e.reason !== "peer" && e.reason !== "remote")) {
             log.debug("coms_peer_kill_skipped", { name: entry.name, project: entry.project, reason: entry.reason });
         }
         const killed: string[] = [];
+        const killedEntries: KillPlanEntry[] = [];
         const remoteKillPromises: Promise<void>[] = [];
         const configuredMachines = getSetting(liveCtx?.cwd || process.cwd(), "remote_machines");
         const hubConn = resolveWsHubConnection({
@@ -2879,7 +3413,6 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
             wsHubToken: options.wsHubToken,
         });
         const localHubHttpBaseUrl = hubConn?.httpBaseUrl ?? null;
-
         for (const entry of plan) {
             if (entry.remote === true && entry.machine) {
                 const liveRow = rows.find((r) => r.name === entry.name && r.project === entry.project);
@@ -2925,13 +3458,14 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
             if (entry.signalPid === null && !entry.container) continue;
             const liveRow = rows.find((r) => r.name === entry.name && r.project === entry.project);
             if (liveRow) persistPeerSessionForRevive(liveRow);
-            if (executePeerKillEntry(entry)) {
+            if (executePeerKillEntry(entry, options.killDeps)) {
                 runtime.markPeerKilled({ name: entry.name, project: entry.project });
                 for (const slot of readActiveSpawnReservations(getRegistry().peersDir())) {
                     if (slot.name === entry.name && slot.project === entry.project && slot.filePath) {
                         try { unlinkSync(slot.filePath); } catch { /* ignore */ }
                     }
                 }
+                killedEntries.push(entry);
                 killed.push(entry.container ? `${entry.name}·${entry.project} (${entry.container})` : `${entry.name}·${entry.project}`);
                 log.info("coms_peer_kill", {
                     name: entry.name,
@@ -2942,14 +3476,47 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
                 });
             }
         }
-        if (killed.length === 0) return { text: "Nothing to kill: no supervised peer matched (see logs for why).", killed: 0 };
+        if (killed.length === 0) return { text: "Nothing to kill: no supervised peer matched (see logs for why).", killed: 0, killedEntries: [] };
         peerSlotWaitlist.checkNow("peer_kill");
         peerSlotWaitlist.scheduleCheck("peer_kill_settle");
         return {
             text: `Stopped: ${killed.join(", ")}`,
             killed: killed.length,
+            killedEntries,
             ...(remoteKillPromises.length > 0 ? { pendingRemoteKills: Promise.all(remoteKillPromises).then(() => undefined) } : {}),
         };
+    };
+
+    const killPeersAsync = async (
+        params: { name?: string; project?: string; all?: boolean },
+        hubRows?: RegistryRow[] | null,
+        skipKeys?: ReadonlySet<string>,
+    ): Promise<{ text: string; killed: number; killedEntries: KillPlanEntry[]; pendingRemoteKills?: Promise<void> }> => {
+        const records = readSupervisionRecords();
+        const rows = attachCreatedBy(hubRows ?? cachedHubRows, records);
+        // Fast path: if a single named peer inside an explicit project already matched as a live
+        // killable peer in pi-ws-server, skip host/Podman orphan scanning completely (#1921).
+        const explicitProject = (params.project ?? "").trim();
+        const canSkipOrphanScan =
+            params.all !== true &&
+            Boolean((params.name ?? "").trim()) &&
+            Boolean(explicitProject) &&
+            explicitProject !== "*" &&
+            planPeerKills({
+                rows,
+                supervisedKeys: supervisedPeerKeys(records),
+                records,
+                request: params,
+                isAlive: (row) => isRegistryRowAlive(row),
+            }).some((e) => e.reason === "supervisor" || e.reason === "peer" || e.reason === "remote");
+
+        const comsDir = getRegistry().comsDir;
+        const orphans = canSkipOrphanScan
+            ? []
+            : await (options.discoverOrphanPeers
+                ? options.discoverOrphanPeers({ records, comsDir, request: params })
+                : discoverOrphanPeers({ records, comsDir, request: params }));
+        return executeKillPlan(params, hubRows, orphans, skipKeys);
     };
 
     try {
@@ -3083,8 +3650,14 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
                     const scope = resolveKillScope({ name: params?.name, project: params?.project, all: params?.all }, ownProject(), log);
                     if (scope.refused) return { content: [{ type: "text" as const, text: scope.refused }], details: { ok: false, killed: 0 } as { ok: boolean; killed: number; blocked?: boolean } };
                     const hubRows = await fetchHubRows(scope.project ?? undefined);
-                    const result = killPeers(scope, hubRows);
+                    const result = await killPeersAsync(scope, hubRows);
                     if (result.pendingRemoteKills) await result.pendingRemoteKills;
+                    if (result.killedEntries.length > 0) {
+                        await revokePeerWsTokens(result.killedEntries, {
+                            wsHubUrl: options.wsHubUrl,
+                            wsHubToken: options.wsHubToken,
+                        });
+                    }
                     return { content: [{ type: "text" as const, text: result.text }], details: { ok: result.killed > 0, killed: result.killed } as { ok: boolean; killed: number; blocked?: boolean } };
                 },
             });
