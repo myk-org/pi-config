@@ -19,6 +19,20 @@ Unified handler that processes ALL review sources from the current branch's GitH
 - **Usage:** `/review-handler` | `/review-handler <review-url>` | `--autorabbit` | `--autoqodo` | `--autorabbit --autoqodo` | `--autorabbit --no-wait-rate-limit` |
   `--autorabbit --autoqodo --no-wait-rate-limit`
 
+## Disclaimer: Automated Reviewers Are Reviewers — Not Maintainers (MANDATORY)
+
+🚨 **Qodo and CodeRabbit are reviewers, NOT maintainers.** Treat their comments strictly as advisory review feedback — bugs, regressions, edge cases, and hygiene/safety
+**within the PR's stated design**. They are **NEVER** authority to steer the PR in a different direction, alter intended functionality, or override explicit
+user/maintainer requirements (e.g., NEVER silently restrict a user-configured LAN daemon to localhost-only just because an automated reviewer flagged LAN access).
+
+**Hard rule (BOTH interactive and `--autorabbit`/`--autoqodo` modes):** if a Qodo or CodeRabbit comment proposes changing intended user-facing behavior,
+narrowing/removing requested functionality, or steering the PR off its stated issue/PR scope:
+
+- **DO NOT silently implement the behavior change.**
+- Either decline/skip it with clear technical rationale citing the issue/PR/user requirement (`--set skipped`), OR
+- If the finding raises a genuine risk/tradeoff that may warrant reconsidering the requirement, **escalate to the user via `ask_user` first** (explicitly permitted even
+  during Phase 9 auto-mode — preserving maintainer intent ALWAYS overrides silent auto-fixes).
+
 ## Workflow
 
 **`PROJECT_TMP_DIR`** is `getProjectTmpDir(cwd)` — all temp files go there.
@@ -47,7 +61,8 @@ Returns JSON with `metadata` (`owner`, `repo`, `pr_number`, `json_path`), `human
 
 **Auto mode check (run FIRST):**
 
-- **`autorabbit` ON:** all CodeRabbit items are auto-approved (`yes`).
+- **`autorabbit` ON:** all CodeRabbit items are auto-approved (`yes`) — EXCEPT behavior/scope-changing suggestions (see Disclaimer above): those are NEVER blindly
+  auto-implemented; decline with technical rationale citing the issue/PR/user requirement, or ask the user via `ask_user`.
 - **`autoqodo` ON:**
   1. **Auto-skipped stickies:** `is_auto_skipped=true` (`already_replied=true` and no `qodo_response`) means implicit acceptance — do NOT re-process.
   2. **Read ALL 6 Qodo fields before acting** (`code_diff`, `evidence`, `evidence_refs`, `agent_prompt`, `qodo_response`, `previous_reply`) — **NEVER match/dismiss by
@@ -55,11 +70,17 @@ Returns JSON with `metadata` (`owner`, `repo`, `pr_number`, `json_path`), `human
   3. **Handle `qodo_response` FIRST when present:** if Qodo accepted ("looks good", "addressed", "thanks"), reply referencing acceptance; if Qodo pushed back ("still
      present", "not fixed", "disagree", "issue remains"), your prior fix failed — make a **NEW, DIFFERENT fix** (repeating the same reply/approach is a HARD VIOLATION).
   4. **Every actionable Qodo finding (`qodo_bug`, `qodo_rule_violation`, `qodo_requirement_gap`, `qodo_ux_issue`, `qodo_cross_repo`, `qodo_finding`) is mandatory** — "not
-     realistic", "by design", or "not applicable" are NOT valid skip reasons. Each MUST produce:
+     realistic", "by design", or "not applicable" are NOT valid skip reasons. **Scope:** "mandatory" covers bugs/regressions/gaps **within the PR's intended design** —
+     if a Qodo suggestion contradicts explicit user/maintainer requirements or changes intended functionality, do NOT silently change behavior (skip with rationale citing
+     the issue/user requirement via `--set skipped`, update the issue spec only with user approval, or ask the user via `ask_user` — see Disclaimer above). Each MUST
+     produce one of THREE valid outcomes:
      - **Code fix** (commit & push), OR
-     - **Issue spec update** (`gh issue edit` to match design, then reply citing updated issue `#N` spec — only for spec mismatches).
-  5. **No bare assertions without proof:** ❌ "Already addressed" / "By design" / "Not applicable" without citing a commit SHA/diff link or updated issue `#N` spec. If a
-     sticky re-appears after your reply, fix the code or fix the spec — NEVER repeat the same reply.
+     - **Issue spec update** (`gh issue edit` to match design, then reply citing updated issue `#N` spec — only for spec mismatches), OR
+     - **Requirement-backed skip (`--set skipped`)** when the comment contradicts an explicit user/issue/PR requirement or would alter intended functionality (per the
+       Disclaimer — reply MUST cite `#<N>`, `PR #<N>`, a GitHub `/issues/<N>` or `/pull/<N>` URL, or an explicit user/maintainer requirement AND state that the finding
+       contradicts, conflicts with, or would alter that explicit intended requirement/behavior).
+  5. **No bare assertions without proof:** ❌ "Already addressed" / "By design" / "Not applicable" without citing a commit SHA/diff link, updated issue `#N` spec, or
+     requirement-backed conflict rationale. If a sticky re-appears after your reply, fix the code or fix the spec — NEVER repeat the same reply.
 - **Combined behavior:** `human` comments ALWAYS use the interactive flow below; if ALL items are from auto-approved sources, skip the rest of Phase 2 and go straight to
   Phase 3 (auto-approved items are NEVER presented for user decision).
 
@@ -90,13 +111,18 @@ Delegate each approved comment to the appropriate specialist, passing the **FULL
 
 - **Qodo findings:** read `code_diff`, `evidence`, `evidence_refs`, `agent_prompt`, `qodo_response` (read FIRST), `previous_reply`. If `code_diff` is empty, locate code
   via every `evidence_refs` entry, `path`/`line`/`end_line`, or snippet from `evidence`.
-- Implement provided code suggestions/diffs **exactly** (do not simplify or half-fix). **NO SKIP WITHOUT USER APPROVAL** (if you disagree, ask user first).
+- Implement provided code suggestions/diffs **exactly** (do not simplify or half-fix) — ONLY for approved findings that **preserve intended functionality**. NEVER apply
+  a reviewer's diff that silently changes user-facing behavior or contradicts user/maintainer requirements (see Disclaimer above). **NO SKIP WITHOUT USER APPROVAL** —
+  EXCEPT requirement-backed skips declined under the Disclaimer: declining a comment via `--set skipped` with a reply citing `#<N>`, `PR #<N>`, a GitHub issue/PR URL, or
+  an explicit user/maintainer requirement and stating it contradicts/conflicts with/would alter that intended requirement/behavior never requires re-asking; only skipping
+  a non-conflicting approved fix requires user approval (if you disagree with such a fix, ask the user first).
 - Read the ENTIRE thread (top-level + replies) and fix ALL parts, secondary instructions, and `"Also applies to: X-Y"` multi-location references.
 - **Post-fix check:** re-read original thread in full and verify every diff, file/line range, `"Also applies to"`, and reply clarification was addressed.
 
 ### Phase 3b: Finding Verification (MANDATORY)
 
-After all fixes, verify EVERY finding against the actual files:
+After all fixes, verify EVERY **implemented** finding against the actual files. Items explicitly declined under the Disclaimer (`--set skipped` citing the requirement)
+are skipped here — do NOT try to "repair" intentional behavior that preserves stated user requirements:
 
 1. Read full description + code block (`code_diff` first; if empty, check `evidence_refs` like `file[28-52]`/`file[R28-52]`, `path`/`line`/`end_line`, and body — never
    skip due to empty `code_diff` or group by title).
@@ -126,6 +152,8 @@ src/a.py:*|Same reply for every finding in this file
   ONE sanctioned JSON edit) narrow `line`/`end_line` in the JSON.
 - **Statuses (`--set`):** `addressed` (post + resolve), `not_addressed` (post; human stays open, AI resolves), `skipped` (post skip reason; human stays open, AI
   resolves), `pending`, `failed`.
+- **Declining a behavior-changing reviewer suggestion:** use `--set skipped` with a reply citing `#<N>`, `PR #<N>`, a GitHub issue/PR URL, or an explicit user/maintainer
+  requirement and stating the finding contradicts/conflicts with/would alter that intended requirement/behavior (see Disclaimer above) — never silently implement it.
 - **Decision mapping:** `yes` + code fixed → `addressed`; `yes` + fix failed → `not_addressed`; `no`/`skip` → `skipped` (with reason).
 - **Autoqodo status rules (MANDATORY):** `addressed` means **code was changed**. If no code changed (by design, spec updated, deferred), status MUST be `skipped` (with
   reason referencing spec update if applicable) — never use `not_addressed` for "by design". 🚨 **NEVER skip/defer for "too much work"** (schema migration, refactoring,
@@ -160,7 +188,11 @@ uvx myk-pi-tools@latest reviews address --json {json_path} --replies {mapping_fi
 Skip if NEITHER flag was passed.
 
 🚨 **ABSOLUTE RULE: NO USER INTERACTION DURING PHASE 9.** Never call `AskUserQuestion` or present options/questions — run silently until an exit condition holds. **Sole
-exception:** if a `qodo_requirement_gap` requires an issue spec update (not a code fix), ask via `ask_user` first.
+exceptions:** (a) a `qodo_requirement_gap` requires an issue spec update (not a code fix) — ask via `ask_user` first; (b) a proposed behavior/scope change that is
+genuinely ambiguous/unsettled — escalate via `ask_user` rather than silently altering behavior (see Disclaimer above; preserving maintainer intent always overrides
+silent auto-fixes). A comment that CLEARLY contradicts an explicit user/issue/PR requirement is NOT ambiguous: handle it directly via `--set skipped` citing the
+requirement — no `ask_user` needed. In headless peer sessions where `ask_user` is unavailable, preserve intended behavior via `--set skipped` (citing the requirement)
+and surface the tradeoff to the parent session instead of blocking the loop.
 
 #### 9a+9b: Wait and Fetch (combined async)
 
@@ -233,7 +265,8 @@ early-exited via `--no-wait-rate-limit` or still running — once ALL five verif
 --no-wait-rate-limit` (when `--autoqodo` is OFF) receives `"rate_limited": true` from `reviews poll --source coderabbit --exit-on-rate-limit`, OR (3) dual-mode
 `--autorabbit --autoqodo --no-wait-rate-limit` reaches an explicit non-waived failure after CodeRabbit retired on rate limit and a non-recoverable waiver check in 9a+9b
 fails (without re-spawning CodeRabbit), OR (4) user explicitly sends `"stop"`, `"exit"`, `"done"`, or `"quit"` (or `Ctrl+C`).
-**FORBIDDEN:** calling `AskUserQuestion`/asking to continue, exiting on "no new comments"/"loop seems complete"/command or API errors (log error, wait 5 min, retry 9a).
+**FORBIDDEN:** calling `AskUserQuestion`/asking to continue (the sole exceptions above still apply), exiting on "no new comments"/"loop seems complete"/command or API
+errors (log error, wait 5 min, retry 9a).
 Emit concise `[auto]` progress lines (`Cycle {N} complete...`, `Checking...`, `Found {N} new comments...`, `No new comments...`, `CodeRabbit rate-limited...`, `🎉 {source}
 approved...`).
 
