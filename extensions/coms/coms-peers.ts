@@ -220,17 +220,87 @@ export interface KillPlanEntry {
   reason: "supervisor" | "peer" | "not-supervised" | "stale-record" | "ambiguous";
 }
 
+/** Disconnected/orphaned supervised peer discovered from host supervisor processes or Podman containers (#1921). */
+export interface DiscoveredOrphanPeer {
+  name: string;
+  project: string;
+  /** Live verified `coms-peer-supervisor.mjs` PID when running. */
+  supervisorPid?: number | null;
+  /** Running deterministic `pi-peer-*` container name when containerized. */
+  container?: string | null;
+}
+
+const SUPERVISOR_VALUE_FLAGS = new Set([
+  "--project",
+  "--cwd",
+  "--purpose",
+  "--session",
+  "--provider",
+  "--model",
+  "--agent-dir",
+  "--sandbox",
+  "--image",
+  "--cpus",
+  "--memory",
+  "--pids-limit",
+]);
+
+const SUPERVISOR_SCRIPT_RE = /(?:^|[/\\])coms-peer-supervisor\.mjs$/;
+
+/**
+ * Parse a `coms-peer-supervisor.mjs` argv vector into its `(name, project, sandbox, container)` identity.
+ * Mirrors the sequential flag scan in `scripts/coms-peer-supervisor.mjs` so flag-like values (e.g.
+ * `--purpose --project`) never mis-parse (#1770, #1921).
+ */
+export function parseSupervisorCommandArgs(
+  argv: readonly string[],
+): { name: string; project: string; sandbox: "podman" | "off"; container: string | null } | null {
+  const scriptIdx = argv.findIndex((token) => typeof token === "string" && SUPERVISOR_SCRIPT_RE.test(token));
+  if (scriptIdx < 0) return null;
+  const rawName = (argv[scriptIdx + 1] ?? "").trim();
+  if (!rawName || rawName.startsWith("-")) return null;
+
+  const parsedFlags = new Map<string, string>();
+  for (let i = scriptIdx + 2; i < argv.length; i++) {
+    const token = argv[i];
+    if (SUPERVISOR_VALUE_FLAGS.has(token)) {
+      const hasValue = i + 1 < argv.length;
+      parsedFlags.set(token, hasValue ? String(argv[i + 1] ?? "") : "");
+      if (hasValue) i++;
+    }
+  }
+
+  const project = (parsedFlags.get("--project") ?? "").trim() || "default";
+  const sandbox: "podman" | "off" = (parsedFlags.get("--sandbox") ?? "").trim() === "podman" ? "podman" : "off";
+  const candidateContainer = sandbox === "podman" ? buildPeerContainerName(project, rawName) : null;
+  const container = candidateContainer && isValidPeerContainerName(candidateContainer) ? candidateContainer : null;
+  return { name: rawName, project, sandbox, container };
+}
+
+function verifyPeerContainer(project: string, name: string, candidate: string | null | undefined): string | null {
+  if (typeof candidate !== "string") return null;
+  const trimmed = candidate.trim();
+  if (!trimmed || !isValidPeerContainerName(trimmed)) return null;
+  return trimmed === buildPeerContainerName(project, name) ? trimmed : null;
+}
+
 /** Decide what a kill request may signal.
  *
  *  Scope decisions are the dangerous part, so they are pure and reported per peer: a peer with no
  *  live supervisor record is `not-supervised` (never signalled — that would hit a human session or a
- *  reused pid), and a retired record is `stale-record`. */
+ *  reused pid), and a retired record is `stale-record`. Disconnected/orphaned supervised peers
+ *  discovered via live `coms-peer-supervisor.mjs` processes or running `pi-peer-*` containers are
+ *  merged into the plan so `coms_peer_kill` cleans them up even when absent from `pi-ws-server` (#1921). */
 export function planPeerKills(args: {
   rows: RegistryRow[];
   supervisedKeys: Set<string>;
   records: Array<{ cname?: string; project?: string; pid?: number; childPid?: number | null; container?: string | null; stoppedAt?: string; exitedAt?: string; failedAt?: string }>;
   request: { name?: string | null; project?: string | null; all?: boolean | null };
   isAlive: (row: RegistryRow) => boolean;
+  /** Disconnected/orphaned supervisors or containers discovered outside `pi-ws-server` (#1921). */
+  orphans?: readonly DiscoveredOrphanPeer[];
+  /** Optional verifier for live supervisor PIDs referenced by supervision records (#1921). */
+  isSupervisorAlive?: (pid: number) => boolean;
   logger?: { debug: (msg: string, data?: unknown) => void };
 }): KillPlanEntry[] {
   const requestedProject = (args.request.project ?? "").trim();
@@ -239,64 +309,154 @@ export function planPeerKills(args: {
   const scope = everyProject
     ? args.rows
     : args.rows.filter((row) => row.project === requestedProject);
-  args.logger?.debug("coms_kill_plan_scope", { project: requestedProject || "<none>", everyProject, rows: scope.length });
   const name = (args.request.name ?? "").trim();
   const candidates = args.request.all === true
     ? scope
     : name ? scope.filter((row) => row.name === name) : [];
 
-  // Two peers sharing a name across projects: refusing beats stopping the wrong one.
-  if (!args.request.all && name && everyProject && candidates.length > 1) {
-    return candidates.map((row) => ({ name: row.name, project: row.project, signalPid: null, reason: "ambiguous" as const }));
+  // Collect matching disconnected/orphaned supervisors & containers, deduplicated by project::name.
+  const orphanByKey = new Map<string, { name: string; project: string; supervisorPid: number | null; container: string | null }>();
+  const addOrphan = (raw: { name?: string; project?: string; supervisorPid?: number | null; container?: string | null }) => {
+    const oName = (raw.name ?? "").trim();
+    if (!oName) return;
+    const oProject = (raw.project ?? "").trim() || "default";
+    if (!everyProject && oProject !== requestedProject) return;
+    if (args.request.all !== true && (!name || oName !== name)) return;
+    const pid = typeof raw.supervisorPid === "number" && Number.isInteger(raw.supervisorPid) && raw.supervisorPid > 0
+      ? raw.supervisorPid
+      : null;
+    const verifiedContainer = verifyPeerContainer(oProject, oName, raw.container);
+    if (pid === null && !verifiedContainer) return;
+    const key = `${oProject}::${oName}`;
+    const existing = orphanByKey.get(key);
+    if (!existing) {
+      orphanByKey.set(key, { name: oName, project: oProject, supervisorPid: pid, container: verifiedContainer });
+    } else {
+      if (existing.supervisorPid === null && pid !== null) existing.supervisorPid = pid;
+      if (!existing.container && verifiedContainer) existing.container = verifiedContainer;
+    }
+  };
+
+  for (const orphan of args.orphans ?? []) {
+    addOrphan(orphan);
+  }
+  if (args.isSupervisorAlive) {
+    for (const rec of args.records) {
+      const recName = typeof rec?.cname === "string" ? rec.cname.trim() : "";
+      if (!recName) continue;
+      const recProject = typeof rec.project === "string" && rec.project.trim() ? rec.project.trim() : "default";
+      if (typeof rec.pid === "number" && Number.isInteger(rec.pid) && rec.pid > 0 && args.isSupervisorAlive(rec.pid)) {
+        addOrphan({
+          name: recName,
+          project: recProject,
+          supervisorPid: rec.pid,
+          container: rec.container ?? null,
+        });
+      }
+    }
   }
 
-  return candidates.map((row) => {
-    const key = `${row.project}::${row.name}`;
-    if (!args.supervisedKeys.has(key)) return { name: row.name, project: row.project, signalPid: null, reason: "not-supervised" };
-    if (!args.isAlive(row)) return { name: row.name, project: row.project, signalPid: null, reason: "stale-record" };
-    const record = args.records.find(
-      (r) => r?.cname === row.name && (r?.project ?? "default") === row.project,
-    );
-    if (!record) return { name: row.name, project: row.project, signalPid: null, reason: "stale-record" };
-    // #1512: derive container kill target strictly from the host-owned supervision record
-    // verified against the deterministic identity-hashed container name (never trust an
-    // arbitrary peer-written registry container name or peer-written host_pid).
-    const expectedContainer = buildPeerContainerName(row.project, row.name);
-    const recordContainer =
-      typeof record.container === "string" && isValidPeerContainerName(record.container.trim())
-        ? record.container.trim()
-        : null;
-    const verifiedContainer = recordContainer === expectedContainer ? recordContainer : null;
-    const isContainerized = Boolean(verifiedContainer);
-
-    // A retired record is leftover bookkeeping, not a reason to leave a LIVE peer running.
-    if (record.stoppedAt || record.exitedAt || record.failedAt) {
-      return {
-        name: row.name,
-        project: row.project,
-        signalPid: isContainerized ? null : (row.pid ?? null),
-        ...(verifiedContainer ? { container: verifiedContainer } : {}),
-        reason: "peer",
-      };
-    }
-    // Signal the host supervisor when its recorded child matches or it owns the verified container.
-    if (Number.isInteger(record.pid) && (record.childPid === row.pid || Boolean(verifiedContainer))) {
-      return {
-        name: row.name,
-        project: row.project,
-        signalPid: record.pid as number,
-        ...(verifiedContainer ? { container: verifiedContainer } : {}),
-        reason: "supervisor",
-      };
-    }
-    return {
-      name: row.name,
-      project: row.project,
-      signalPid: isContainerized ? null : (row.pid ?? null),
-      ...(verifiedContainer ? { container: verifiedContainer } : {}),
-      reason: "peer",
-    };
+  args.logger?.debug("coms_kill_plan_scope", {
+    project: requestedProject || "<none>",
+    everyProject,
+    rows: scope.length,
+    orphans: orphanByKey.size,
   });
+
+  // Two peers sharing a name across projects (live or orphaned): refusing beats stopping the wrong one.
+  if (!args.request.all && name && everyProject) {
+    const matchedProjects = new Set<string>();
+    for (const row of candidates) matchedProjects.add(row.project);
+    for (const orphan of orphanByKey.values()) matchedProjects.add(orphan.project);
+    if (matchedProjects.size > 1) {
+      return [...matchedProjects].map((project) => ({ name, project, signalPid: null, reason: "ambiguous" as const }));
+    }
+  }
+
+  const plannedByKey = new Map<string, KillPlanEntry>();
+  const orderedKeys: string[] = [];
+
+  for (const row of candidates) {
+    const key = `${row.project}::${row.name}`;
+    let entry: KillPlanEntry;
+    if (!args.supervisedKeys.has(key)) {
+      entry = { name: row.name, project: row.project, signalPid: null, reason: "not-supervised" };
+    } else if (!args.isAlive(row)) {
+      entry = { name: row.name, project: row.project, signalPid: null, reason: "stale-record" };
+    } else {
+      const record = args.records.find(
+        (r) => r?.cname === row.name && (r?.project ?? "default") === row.project,
+      );
+      if (!record) {
+        entry = { name: row.name, project: row.project, signalPid: null, reason: "stale-record" };
+      } else {
+        // #1512: derive container kill target strictly from the host-owned supervision record
+        // verified against the deterministic identity-hashed container name (never trust an
+        // arbitrary peer-written registry container name or peer-written host_pid).
+        const verifiedContainer = verifyPeerContainer(row.project, row.name, record.container);
+        const isContainerized = Boolean(verifiedContainer);
+
+        // A retired record is leftover bookkeeping, not a reason to leave a LIVE peer running.
+        if (record.stoppedAt || record.exitedAt || record.failedAt) {
+          entry = {
+            name: row.name,
+            project: row.project,
+            signalPid: isContainerized ? null : (row.pid ?? null),
+            ...(verifiedContainer ? { container: verifiedContainer } : {}),
+            reason: "peer",
+          };
+        } else if (Number.isInteger(record.pid) && (record.childPid === row.pid || Boolean(verifiedContainer))) {
+          // Signal the host supervisor when its recorded child matches or it owns the verified container.
+          entry = {
+            name: row.name,
+            project: row.project,
+            signalPid: record.pid as number,
+            ...(verifiedContainer ? { container: verifiedContainer } : {}),
+            reason: "supervisor",
+          };
+        } else {
+          entry = {
+            name: row.name,
+            project: row.project,
+            signalPid: isContainerized ? null : (row.pid ?? null),
+            ...(verifiedContainer ? { container: verifiedContainer } : {}),
+            reason: "peer",
+          };
+        }
+      }
+    }
+    if (!plannedByKey.has(key)) orderedKeys.push(key);
+    plannedByKey.set(key, entry);
+  }
+
+  for (const [key, orphan] of orphanByKey) {
+    const existing = plannedByKey.get(key);
+    if (existing && (existing.reason === "supervisor" || existing.reason === "peer")) {
+      if (!existing.container && orphan.container) {
+        existing.container = orphan.container;
+      }
+      continue;
+    }
+    const orphanEntry: KillPlanEntry = orphan.supervisorPid !== null
+      ? {
+          name: orphan.name,
+          project: orphan.project,
+          signalPid: orphan.supervisorPid,
+          ...(orphan.container ? { container: orphan.container } : {}),
+          reason: "supervisor",
+        }
+      : {
+          name: orphan.name,
+          project: orphan.project,
+          signalPid: null,
+          container: orphan.container,
+          reason: "peer",
+        };
+    if (!plannedByKey.has(key)) orderedKeys.push(key);
+    plannedByKey.set(key, orphanEntry);
+  }
+
+  return orderedKeys.map((key) => plannedByKey.get(key)!);
 }
 
 /** Explain who created a peer.

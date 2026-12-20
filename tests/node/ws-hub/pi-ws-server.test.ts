@@ -664,6 +664,53 @@ describe("pi-ws-server", () => {
     assert.deepEqual(JSON.parse(fs.readFileSync(expectedTokensPath, "utf8")).tokens, []);
   });
 
+  it("reconnects Podman peer /ws/peer after restart and rejects revoked or expired tokens (#1921)", async () => {
+    const tmp = makeTmpDir("pi-ws-podman-restart-");
+    const tokenStorePath = path.join(tmp, "pi-ws-tokens.json");
+
+    const first = await startServer({ bind: "0.0.0.0", lockfilePath: null, tokenStorePath });
+    const port = first.port;
+
+    const aliveRes = await httpJson(port, "POST", "/api/tokens", {
+      body: { role: "peer", label: "podman:ws-1@proj", machine: "pi-peer-proj-ws-1-12345678" },
+    });
+    const revokedRes = await httpJson(port, "POST", "/api/tokens", {
+      body: { role: "peer", label: "podman:ws-2@proj", machine: "pi-peer-proj-ws-2-12345678" },
+    });
+    const expiringRes = await httpJson(port, "POST", "/api/tokens", {
+      body: { role: "peer", label: "podman:ws-3@proj", ttlMs: 30 },
+    });
+    assert.equal(aliveRes.status, 201);
+    assert.equal(revokedRes.status, 201);
+    assert.equal(expiringRes.status, 201);
+
+    const delRes = await httpJson(port, "DELETE", `/api/tokens/${encodeURIComponent(revokedRes.body.tokenId)}`);
+    assert.equal(delRes.status, 200);
+
+    await new Promise((r) => setTimeout(r, 60));
+    await first.stop();
+
+    const second = await startServer({ port, bind: "0.0.0.0", lockfilePath: null, tokenStorePath, isLocalClient: () => false });
+    const peerUrl = `ws://127.0.0.1:${second.port}/ws/peer`;
+    const containerHost = `host.containers.internal:${second.port}`;
+
+    assert.equal(
+      await upgradeStatus(peerUrl, { Host: containerHost, Authorization: `Bearer ${aliveRes.body.token}` }),
+      101,
+    );
+    assert.equal(
+      await upgradeStatus(peerUrl, { Host: containerHost, Authorization: `Bearer ${revokedRes.body.token}` }),
+      401,
+    );
+    assert.equal(
+      await upgradeStatus(peerUrl, { Host: containerHost, Authorization: `Bearer ${expiringRes.body.token}` }),
+      401,
+    );
+
+    const persistedIds = JSON.parse(fs.readFileSync(tokenStorePath, "utf8")).tokens.map((t: { id: string }) => t.id);
+    assert.deepEqual(persistedIds, [aliveRes.body.tokenId]);
+  });
+
   it("rejects third-party browser Origin headers on WebSocket upgrade with 403", async () => {
     const server = await startServer();
     const status = await upgradeStatus(`ws://127.0.0.1:${server.port}/ws/client`, {

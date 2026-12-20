@@ -177,6 +177,14 @@ export class WsHubTokenStore {
     if (prunedExpired) {
       this.persistToDisk();
     }
+
+    if (this.records.size > 0 || prunedExpired) {
+      log.info("ws_hub_token_store_loaded", {
+        storePath: this.storePath,
+        loaded: this.records.size,
+        prunedExpired,
+      });
+    }
   }
 
   private persistToDisk(): void {
