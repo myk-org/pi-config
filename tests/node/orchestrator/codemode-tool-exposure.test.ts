@@ -328,6 +328,25 @@ describe("Pi 1.6 tool exposure, namespaces, and annotations (#1451)", () => {
       await emit("session_shutdown", {}, {});
     }
   });
+
+  it("advertises discoverable capabilities in namespace descriptions (#1922)", () => {
+    const expected: Array<[keyof typeof TOOL_NAMESPACES, RegExp[]]> = [
+      ["coms", [/peer and Pi session reload/i]],
+      ["memory", [/reflect/i, /topics/i, /dream/i]],
+      ["trail", [/refresh/i]],
+      ["runtime", [/skill adoption/i, /review status/i]],
+    ];
+
+    for (const [namespace, patterns] of expected) {
+      for (const pattern of patterns) {
+        assert.match(
+          TOOL_NAMESPACES[namespace].description,
+          pattern,
+          `TOOL_NAMESPACES.${namespace}.description must match ${pattern}`,
+        );
+      }
+    }
+  });
 });
 
 describe("session_start codemode auto-activation (#1451)", () => {
