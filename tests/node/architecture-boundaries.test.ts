@@ -567,6 +567,76 @@ describe("AST architecture boundary gate (scripts/check-architecture.mjs, #1581)
     assert.match(cli.stderr, /scripts\/let-alias-wss\.mjs:4:.*single-ws-hub/);
   });
 
+  it("forbids resolvePeerTaskStorePath references in extensions/coms/", () => {
+    const root = createFixtureRoot({
+      "extensions/coms/bad-peer-tasks.ts": [
+        "export function resolvePeerTaskStorePath(x: unknown) { return x; }",
+      ].join("\n"),
+    });
+
+    const cli = runCli(["--root", root]);
+    assert.equal(cli.status, 1);
+    assert.match(cli.stderr, /extensions\/coms\/bad-peer-tasks\.ts:1:.*no-cross-session-task-disk-reads/);
+  });
+
+  it("forbids direct .pi/tasks disk path access in scripts/pidash-api.ts", () => {
+    const root = createFixtureRoot({
+      "scripts/pidash-api.ts": [
+        'import * as path from "node:path";',
+        'export const d1 = path.join("/repo", ".pi", "tasks");',
+        'export const d2 = "/repo/.pi/tasks/tasks-1.json";',
+      ].join("\n"),
+    });
+
+    const cli = runCli(["--root", root]);
+    assert.equal(cli.status, 1);
+    assert.match(cli.stderr, /scripts\/pidash-api\.ts:2:.*no-cross-session-task-disk-reads/);
+    assert.match(cli.stderr, /scripts\/pidash-api\.ts:3:.*no-cross-session-task-disk-reads/);
+  });
+
+  it("forbids pitasks/task-store imports in scripts/pidash-api.ts", () => {
+    const root = createFixtureRoot({
+      "scripts/pidash-api.ts": [
+        'import { TaskStore } from "../extensions/pitasks/task-store.ts";',
+        "export const S = TaskStore;",
+      ].join("\n"),
+    });
+
+    const cli = runCli(["--root", root]);
+    assert.equal(cli.status, 1);
+    assert.match(cli.stderr, /scripts\/pidash-api\.ts:1:.*no-cross-session-task-disk-reads/);
+  });
+
+  it("forbids cross-session TaskStore disk readers in extensions/coms/", () => {
+    const root = createFixtureRoot({
+      "extensions/coms/bad-disk-reader.ts": [
+        'import { listTasksAtStorePath } from "../pitasks/task-store.js";',
+        "export const read = listTasksAtStorePath;",
+      ].join("\n"),
+    });
+
+    const cli = runCli(["--root", root]);
+    assert.equal(cli.status, 1);
+    assert.match(cli.stderr, /extensions\/coms\/bad-disk-reader\.ts:1:.*no-cross-session-task-disk-reads/);
+  });
+
+  it("forbids dynamic or namespace imports of pitasks/task-store in extensions/coms/", () => {
+    const root = createFixtureRoot({
+      "extensions/coms/bad-ns-import.ts": [
+        'import * as storeMod from "../pitasks/task-store.js";',
+        "export const m = storeMod;",
+      ].join("\n"),
+      "extensions/coms/bad-dynamic-import.ts": [
+        'export async function load() { return await import("../pitasks/task-store.js"); }',
+      ].join("\n"),
+    });
+
+    const cli = runCli(["--root", root]);
+    assert.equal(cli.status, 1);
+    assert.match(cli.stderr, /extensions\/coms\/bad-ns-import\.ts:1:.*no-cross-session-task-disk-reads/);
+    assert.match(cli.stderr, /extensions\/coms\/bad-dynamic-import\.ts:1:.*no-cross-session-task-disk-reads/);
+  });
+
   it("forbids removed legacy compatibility shims in runtime code (#1935)", () => {
     const root = createFixtureRoot({
       "extensions/pidash/bad-discord.ts": "export const useLegacyTestClients = true;\n",

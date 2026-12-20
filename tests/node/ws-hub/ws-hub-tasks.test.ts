@@ -1114,4 +1114,96 @@ describe("ws-hub tasks handler & cross-session task RPC (#1890)", { concurrency:
     unregCreate();
     unregClient();
   });
+
+  it("forwards task.changed events to same-project peers while excluding source session", async () => {
+    const server = await startServer();
+    const base = `ws://127.0.0.1:${server.port}`;
+
+    const sourcePeer = createWsHubClient({
+      url: `${base}/ws/peer`,
+      hello: { sessionId: "proj-a-source", project: "proj-a", cwd: "/tmp/a", cname: "worker-a", capabilities: ["session", "task"] },
+      reconnect: false,
+    });
+    const sameProjectPeer = createWsHubClient({
+      url: `${base}/ws/peer`,
+      hello: { sessionId: "proj-a-watcher", project: "proj-a", cwd: "/tmp/a", cname: "lead-a", capabilities: ["session", "coms"] },
+      reconnect: false,
+    });
+    clients.push(sourcePeer, sameProjectPeer);
+
+    const w1 = nextWelcome(sourcePeer);
+    const w2 = nextWelcome(sameProjectPeer);
+    sourcePeer.connect();
+    sameProjectPeer.connect();
+    await Promise.all([w1, w2]);
+
+    const sourceEvents: WsHubEventMessage[] = [];
+    sourcePeer.onEvent((ev) => { if (ev.domain === "task") sourceEvents.push(ev); });
+    const received = nextEvent(
+      sameProjectPeer,
+      (ev) => ev.domain === "task" && ev.event === "task.changed" && ev.sessionId === "proj-a-source",
+    );
+
+    sourcePeer.emitEvent(
+      "task",
+      "task.changed",
+      { sessionId: "proj-a-source", action: "sync", tasks: [{ id: "1", subject: "Ship it", status: "in_progress" }] },
+      "proj-a-source",
+    );
+
+    const ev = await received;
+    const payload = ev.payload as Record<string, any>;
+    assert.equal(payload.project, "proj-a");
+    assert.equal(payload.cname, "worker-a");
+    assert.equal(payload.tasks.length, 1);
+    assert.equal(payload.tasks[0].subject, "Ship it");
+    await new Promise((r) => setTimeout(r, 40));
+    assert.equal(sourceEvents.length, 0);
+  });
+
+  it("does not forward task.changed events to peers in other projects", async () => {
+    const server = await startServer();
+    const base = `ws://127.0.0.1:${server.port}`;
+
+    const sourcePeer = createWsHubClient({
+      url: `${base}/ws/peer`,
+      hello: { sessionId: "proj-x-source", project: "proj-x", cwd: "/tmp/x", cname: "worker-x", capabilities: ["session", "task"] },
+      reconnect: false,
+    });
+    const otherProjectPeer = createWsHubClient({
+      url: `${base}/ws/peer`,
+      hello: { sessionId: "proj-y-peer", project: "proj-y", cwd: "/tmp/y", cname: "lead-y", capabilities: ["session", "coms"] },
+      reconnect: false,
+    });
+    const sameProjectPeer = createWsHubClient({
+      url: `${base}/ws/peer`,
+      hello: { sessionId: "proj-x-watcher", project: "proj-x", cwd: "/tmp/x", cname: "lead-x", capabilities: ["session", "coms"] },
+      reconnect: false,
+    });
+    clients.push(sourcePeer, otherProjectPeer, sameProjectPeer);
+
+    const welcomes = [nextWelcome(sourcePeer), nextWelcome(otherProjectPeer), nextWelcome(sameProjectPeer)];
+    sourcePeer.connect();
+    otherProjectPeer.connect();
+    sameProjectPeer.connect();
+    await Promise.all(welcomes);
+
+    const leakedEvents: WsHubEventMessage[] = [];
+    otherProjectPeer.onEvent((ev) => { if (ev.domain === "task") leakedEvents.push(ev); });
+    const sameReceived = nextEvent(
+      sameProjectPeer,
+      (ev) => ev.domain === "task" && ev.event === "task.changed" && ev.sessionId === "proj-x-source",
+    );
+
+    sourcePeer.emitEvent(
+      "task",
+      "task.changed",
+      { sessionId: "proj-x-source", action: "snapshot", tasks: [{ id: "1", subject: "Secret proj-x task", status: "pending" }] },
+      "proj-x-source",
+    );
+
+    await sameReceived;
+    await new Promise((r) => setTimeout(r, 40));
+    assert.equal(leakedEvents.length, 0);
+  });
 });

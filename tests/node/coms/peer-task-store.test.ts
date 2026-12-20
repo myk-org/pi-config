@@ -8,7 +8,7 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, it } from "node:test";
 
-import { createComsInboundTasks, resolvePeerTaskStorePath } from "../../../extensions/coms/coms-shared.js";
+import { createComsInboundTasks } from "../../../extensions/coms/coms-shared.js";
 import { createComsPeerRuntime } from "../../../extensions/coms/coms-p2p.js";
 import { clearSettingsCache } from "../../../extensions/orchestrator/project-settings.js";
 import { clearLogLevelCache, getPiLogPath, setGlobalSessionId } from "../../../extensions/shared/file-logger.js";
@@ -230,7 +230,7 @@ async function registerCustomHubPeer(opts: {
 	return { client, register };
 }
 
-describe("resolveStorePath, store-path helpers & resolvePeerTaskStorePath (#1080)", () => {
+describe("resolveStorePath & store-path helpers (#1080)", () => {
 	it("resolves canonical store paths across task scope modes", () => {
 		const prev = process.env.PI_TASKS;
 		process.env.PI_TASKS = "off";
@@ -264,13 +264,7 @@ describe("resolveStorePath, store-path helpers & resolvePeerTaskStorePath (#1080
 		);
 	});
 
-	it("resolves peer task store paths safely without guessing from coms_session_id", async () => {
-		assert.equal(resolvePeerTaskStorePath({ name: "i", cwd: "/w", coms_session_id: "u1", pi_session_id: "p1", task_store_path: "/w/.pi/tasks/tasks.json" }), "/w/.pi/tasks/tasks.json");
-		assert.equal(resolvePeerTaskStorePath({ name: "i", cwd: "/w", coms_session_id: "u1", pi_session_id: "p1", task_store_path: null }), undefined);
-		assert.equal(resolvePeerTaskStorePath({ name: "i", cwd: "/w", coms_session_id: "u1", pi_session_id: "p1", task_store_path: "rel/tasks.json" }), undefined);
-		assert.equal(resolvePeerTaskStorePath({ name: "i", cwd: "/w", coms_session_id: "u1", pi_session_id: "real-pi" }), "/w/.pi/tasks/tasks-real-pi.json");
-		assert.equal(resolvePeerTaskStorePath({ name: "i", cwd: "/w", coms_session_id: "u1", pi_session_id: "" }), undefined);
-
+	it("fails closed in createComsInboundTasks when pi-ws-server is unavailable without creating disk dirs", async () => {
 		const emptyDir = makeTempDir("inbound-unres-");
 		await assert.rejects(
 			createComsInboundTasks([{ subject: "Orphan", description: "" }], { sender_session: "s", sender_name: "p" }, "", null),
