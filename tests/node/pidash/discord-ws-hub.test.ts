@@ -904,7 +904,7 @@ function withMockedDiscordJs<T>(
   }
 }
 
-import { createMockDiscordWsBridge } from "../helpers/mock-discord-ws-bridge.ts";
+import { createTestDiscordWsHubBridge } from "../helpers/discord-ws-hub-harness.ts";
 
 describe("setupDiscordBot wsHub isolation and thread scoping", () => {
   it("fails closed with zero mapped sessions when wsHub init fails", () => {
@@ -936,11 +936,11 @@ describe("setupDiscordBot wsHub isolation and thread scoping", () => {
   it("wires Discord bot event listeners onto wsHub.piEventHooks", () => {
     const tmp = makeTmpDir("discord-ws-hooks-");
     const bridgeHooks: Array<(sessionId: string, event: any) => void> = [];
-    const fakeBridge = createMockDiscordWsBridge({ piEventHooks: bridgeHooks, homeDir: tmp });
+    const { bridge } = createTestDiscordWsHubBridge({ piEventHooks: bridgeHooks, homeDir: tmp });
 
     withMockedDiscordJs({}, () => {
       const handle = setupDiscordBot({
-        wsHub: fakeBridge,
+        wsHub: bridge,
         homeDir: tmp,
         env: {
           HOME: tmp,
@@ -983,7 +983,7 @@ describe("scripts/pidash-discord standalone helpers", () => {
     const handle = startStandaloneDiscordBot({
       homeDir: tmp,
       env: { HOME: tmp },
-      wsHub: createMockDiscordWsBridge({ homeDir: tmp }),
+      wsHub: createTestDiscordWsHubBridge({ homeDir: tmp }).bridge,
     });
     const status = handle.getStatus();
     assert.equal(status.enabled, false);
@@ -1006,7 +1006,7 @@ describe("scripts/pidash-discord standalone helpers", () => {
       const handle = startStandaloneDiscordBot({
         homeDir: tmp,
         env: { HOME: tmp },
-        wsHub: createMockDiscordWsBridge({ homeDir: tmp }),
+        wsHub: createTestDiscordWsHubBridge({ homeDir: tmp }).bridge,
       });
       try {
         const status = handle.getStatus();
@@ -1038,7 +1038,7 @@ describe("scripts/pidash-discord standalone helpers", () => {
       "utf8",
     );
     assert.throws(
-      () => startStandaloneDiscordBot({ homeDir: tmp, env: { HOME: tmp }, wsHub: createMockDiscordWsBridge({ homeDir: tmp }) }),
+      () => startStandaloneDiscordBot({ homeDir: tmp, env: { HOME: tmp }, wsHub: createTestDiscordWsHubBridge({ homeDir: tmp }).bridge }),
       /Refusing to start standalone Discord bot/,
     );
 
@@ -1050,7 +1050,7 @@ describe("scripts/pidash-discord standalone helpers", () => {
       "utf8",
     );
     assert.throws(
-      () => startStandaloneDiscordBot({ homeDir: tmp, env: { HOME: tmp }, wsHub: createMockDiscordWsBridge({ homeDir: tmp }) }),
+      () => startStandaloneDiscordBot({ homeDir: tmp, env: { HOME: tmp }, wsHub: createTestDiscordWsHubBridge({ homeDir: tmp }).bridge }),
       /Refusing to start standalone Discord bot/,
     );
 
@@ -1060,7 +1060,7 @@ describe("scripts/pidash-discord standalone helpers", () => {
         homeDir: tmp,
         env: { HOME: tmp },
         allowDuplicate: true,
-        wsHub: createMockDiscordWsBridge({ homeDir: tmp }),
+        wsHub: createTestDiscordWsHubBridge({ homeDir: tmp }).bridge,
       });
       try {
         assert.equal(handle.getStatus().enabled, true);
