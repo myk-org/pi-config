@@ -432,7 +432,7 @@ export async function startPidashServer(opts: StartPidashServerOptions = {}): Pr
     });
   }
 
-  const ALLOWED_MACHINES_ACTIONS = new Set(["rex_status", "peer_logs", "attach", "set_transport", "probe"]);
+  const ALLOWED_MACHINES_ACTIONS = new Set(["rex_status", "peer_logs", "attach", "probe"]);
   const rexStatusCache: {
     local?: { ok: boolean; version: string | null };
     machines: Record<string, RemoteMachineRexStatus>;
@@ -474,7 +474,7 @@ export async function startPidashServer(opts: StartPidashServerOptions = {}): Pr
       try {
         const records = new ComsRegistry(resolveComsDir(process.cwd())).readSupervisionRecords();
         for (const rec of records) {
-          if (rec.remote !== true || rec.remoteTransport !== "rex" || !rec.machine || !rec.rexBlockId || rec.stoppedAt) {
+          if (rec.remote !== true || !rec.machine || !rec.rexBlockId || rec.stoppedAt) {
             continue;
           }
           const logRes = await hubClient

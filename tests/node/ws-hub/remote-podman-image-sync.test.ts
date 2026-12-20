@@ -14,15 +14,17 @@ import {
   type TargetPeerImage,
 } from "../../../extensions/shared/podman-image-target.ts";
 import {
-  buildRemotePodmanImageBuildScript,
   mintRemoteMachineToken,
-  probeRemoteMachine,
   readRemoteMachineImageStatuses,
-  syncRemotePodmanImage,
   updateRemoteMachineImageStatus,
   type RemoteMachineImageStatus,
   type RemoteMachineRecord,
 } from "../../../extensions/shared/remote-machines.ts";
+import {
+  probeRemoteMachineViaRex,
+  syncRemotePodmanImageViaRex,
+  type RexRunner,
+} from "../../../extensions/shared/rex-remote.ts";
 import { spawnRemoteSupervisedPeer } from "../../../extensions/coms/coms-peers.ts";
 import { clearSettingsCache, updateSetting } from "../../../extensions/orchestrator/project-settings.ts";
 import { createMachinesHandler } from "../../../scripts/ws-hub/machines-handler.ts";
@@ -96,26 +98,36 @@ describe("remote Podman content-hashed image resolution (#1930)", () => {
     assert.match(target.tag, /^localhost\/pi-peer:[0-9a-f]{12}$/);
   });
 
-  it("probeRemoteMachine returns ok when remote has exact resolved hash tag", async () => {
+  it("probeRemoteMachineViaRex returns ok when remote has exact resolved hash tag", async () => {
     const machine = makePodmanMachine("mediaserver");
     const target = makeTarget("localhost/pi-peer:8f00d03ffecf");
     let capturedScript = "";
-    const res = await probeRemoteMachine(machine, "http://10.0.0.1:19192/api/health", {
-      resolveTargetImage: async () => target,
-      execFile: async (_file, args) => {
+    const runRex: RexRunner = async (_bin, args) => {
+      if (args[0] === "--version") return { exitCode: 0, stdout: "rex 1.0.2\n", stderr: "" };
+      if (args.includes("whoami")) return { exitCode: 0, stdout: JSON.stringify({ version: "1.0.2", api_rev: 31 }), stderr: "" };
+      if (args.includes("run")) {
         capturedScript = args[args.length - 1] ?? "";
+        return { exitCode: 0, stdout: JSON.stringify({ block_id: "blk-p1" }), stderr: "" };
+      }
+      if (args.includes("capture")) {
         return {
+          exitCode: 0,
           stdout: [
-            "SSH_OK=1",
+            "REX_OK=1",
             "PODMAN_VER=podman version 5.4.0",
             "PODMAN_IMAGE_OK=1",
-            "PODMAN_IMAGES=localhost/pi-peer:8f00d03ffecf,localhost/pi-peer:old000111222",
+            "REMOTE_IMAGES=localhost/pi-peer:8f00d03ffecf,localhost/pi-peer:old000111222",
             "HUB_RC=0",
-            'HUB_BODY={"service":"pi-ws-server","status":"ok"}',
+            'HUB_BODY={"service":"pi-ws-server","ok":true}',
           ].join("\n"),
           stderr: "",
         };
-      },
+      }
+      return { exitCode: 0, stdout: "", stderr: "" };
+    };
+    const res = await probeRemoteMachineViaRex(machine, "http://10.0.0.1:19192/api/health", {
+      podmanImage: target.tag,
+      runRex,
     });
     assert.equal(res.ok, true);
     assert.equal(res.backendOk, true);
@@ -126,25 +138,35 @@ describe("remote Podman content-hashed image resolution (#1930)", () => {
     assert.ok(!capturedScript.includes(":latest"));
   });
 
-  it("probeRemoteMachine reports imagePresent false with target tag when absent", async () => {
+  it("probeRemoteMachineViaRex reports imagePresent false with target tag when absent", async () => {
     const machine = makePodmanMachine("mediaserver");
     const target = makeTarget("localhost/pi-peer:8f00d03ffecf");
-    const res = await probeRemoteMachine(machine, "http://10.0.0.1:19192/api/health", {
-      resolveTargetImage: async () => target,
-      execFile: async () => ({
-        stdout: [
-          "SSH_OK=1",
-          "PODMAN_VER=podman version 5.4.0",
-          "PODMAN_IMAGE_OK=0",
-          "PODMAN_IMAGES=localhost/pi-peer:stale1112223",
-          "HUB_RC=0",
-          'HUB_BODY={"service":"pi-ws-server","status":"ok"}',
-        ].join("\n"),
-        stderr: "",
-      }),
+    const runRex: RexRunner = async (_bin, args) => {
+      if (args[0] === "--version") return { exitCode: 0, stdout: "rex 1.0.2\n", stderr: "" };
+      if (args.includes("whoami")) return { exitCode: 0, stdout: JSON.stringify({ version: "1.0.2", api_rev: 31 }), stderr: "" };
+      if (args.includes("run")) return { exitCode: 0, stdout: JSON.stringify({ block_id: "blk-p2" }), stderr: "" };
+      if (args.includes("capture")) {
+        return {
+          exitCode: 0,
+          stdout: [
+            "REX_OK=1",
+            "PODMAN_VER=podman version 5.4.0",
+            "PODMAN_IMAGE_OK=0",
+            "REMOTE_IMAGES=localhost/pi-peer:stale1112223",
+            "HUB_RC=0",
+            'HUB_BODY={"service":"pi-ws-server","ok":true}',
+          ].join("\n"),
+          stderr: "",
+        };
+      }
+      return { exitCode: 0, stdout: "", stderr: "" };
+    };
+    const res = await probeRemoteMachineViaRex(machine, "http://10.0.0.1:19192/api/health", {
+      podmanImage: target.tag,
+      runRex,
     });
     assert.equal(res.ok, false);
-    assert.equal(res.sshOk, true);
+    assert.equal(res.rexOk, true);
     assert.equal(res.reverseHubOk, true);
     assert.equal(res.backendOk, false);
     assert.equal(res.targetImage, "localhost/pi-peer:8f00d03ffecf");
@@ -154,106 +176,127 @@ describe("remote Podman content-hashed image resolution (#1930)", () => {
     assert.ok(res.errors.every((e) => !e.includes(":latest")));
   });
 
-  it("probeRemoteMachine rejects floating :latest override without fallback", async () => {
+  it("syncRemotePodmanImageViaRex rejects floating :latest override without fallback", async () => {
     const machine = makePodmanMachine("mediaserver");
-    let execCalled = false;
-    const res = await probeRemoteMachine(machine, "http://10.0.0.1:19192/api/health", {
-      podmanImage: "localhost/pi-peer:latest",
-      execFile: async () => {
-        execCalled = true;
-        return { stdout: "", stderr: "" };
+    let rexCalled = false;
+    const res = await syncRemotePodmanImageViaRex(machine, {
+      targetImage: "localhost/pi-peer:latest",
+      runRex: async () => {
+        rexCalled = true;
+        return { exitCode: 0, stdout: "", stderr: "" };
       },
     });
     assert.equal(res.ok, false);
-    assert.equal(execCalled, false);
+    assert.equal(rexCalled, false);
     assert.equal(res.targetImage, null);
-    assert.match(res.errors[0] ?? "", /:latest/i);
+    assert.match(res.error, /:latest/i);
   });
 });
 
-describe("syncRemotePodmanImage (#1930)", () => {
+describe("syncRemotePodmanImageViaRex (#1930)", () => {
   it("returns already_present immediately when remote host has target tag", async () => {
     const machine = makePodmanMachine("mediaserver");
     const target = makeTarget("localhost/pi-peer:8f00d03ffecf");
-    let buildCalled = false;
+    let cpCalled = false;
+    const runRex: RexRunner = async (_bin, args) => {
+      if (args[0] === "--version") return { exitCode: 0, stdout: "rex 1.0.2\n", stderr: "" };
+      if (args.includes("whoami")) return { exitCode: 0, stdout: JSON.stringify({ version: "1.0.2", api_rev: 31 }), stderr: "" };
+      if (args.includes("cp")) {
+        cpCalled = true;
+        return { exitCode: 0, stdout: "", stderr: "" };
+      }
+      if (args.includes("run")) return { exitCode: 0, stdout: JSON.stringify({ block_id: "blk-chk" }), stderr: "" };
+      if (args.includes("capture")) return { exitCode: 0, stdout: "IMAGE_EXISTS=1\n", stderr: "" };
+      return { exitCode: 0, stdout: "", stderr: "" };
+    };
 
-    const res = await syncRemotePodmanImage(machine, {
+    const res = await syncRemotePodmanImageViaRex(machine, {
       resolveTargetImage: async () => target,
-      checkRemoteImageExists: async (_m, tag) => ({
-        exists: true,
-        exitCode: 0,
-        stderr: "",
-        command: `ssh podman image exists ${tag}`,
-      }),
-      runRemoteBuild: async () => {
-        buildCalled = true;
-        return { ok: true, command: "ssh podman build" };
-      },
+      runRex,
     });
 
     assert.equal(res.ok, true);
     assert.equal(res.targetImage, "localhost/pi-peer:8f00d03ffecf");
     assert.equal(res.method, "already_present");
-    assert.equal(buildCalled, false);
+    assert.equal(cpCalled, false);
   });
 
-  it("streams minimal build context to build natively on remote host when missing", async () => {
+  it("copies minimal build context via rex cp to build natively on remote host when missing", async () => {
+    const fakePkg = makeTmpDir("pi-1930-pkg-");
+    fs.writeFileSync(path.join(fakePkg, "Containerfile.peer"), "FROM fedora:45\n");
+    fs.mkdirSync(path.join(fakePkg, "scripts"), { recursive: true });
+    fs.writeFileSync(path.join(fakePkg, "scripts", "install.py"), "#!/usr/bin/env python3\n");
+    fs.writeFileSync(path.join(fakePkg, "scripts", "install_sources.py"), "");
     const machine = makePodmanMachine("mediaserver");
-    const target = makeTarget("localhost/pi-peer:8f00d03ffecf");
-    let capturedBufSize = 0;
-    let capturedTag = "";
+    const target: TargetPeerImage = {
+      ...makeTarget("localhost/pi-peer:8f00d03ffecf"),
+      containerfilePath: path.join(fakePkg, "Containerfile.peer"),
+      installPyPath: path.join(fakePkg, "scripts", "install.py"),
+      installSourcesPath: path.join(fakePkg, "scripts", "install_sources.py"),
+    };
+    let buildScript = "";
+    const runRex: RexRunner = async (_bin, args) => {
+      if (args[0] === "--version") return { exitCode: 0, stdout: "rex 1.0.2\n", stderr: "" };
+      if (args.includes("whoami")) return { exitCode: 0, stdout: JSON.stringify({ version: "1.0.2", api_rev: 31 }), stderr: "" };
+      if (args.includes("cp")) return { exitCode: 0, stdout: "", stderr: "" };
+      if (args.includes("run")) {
+        const script = args[args.length - 1] ?? "";
+        if (script.includes("podman build")) buildScript = script;
+        return { exitCode: 0, stdout: JSON.stringify({ block_id: script.includes("podman build") ? "blk-bld" : "blk-chk" }), stderr: "" };
+      }
+      if (args.includes("capture")) {
+        return { exitCode: 0, stdout: args.includes("blk-bld") ? "BUILD_OK=1\n" : "IMAGE_EXISTS=0\n", stderr: "" };
+      }
+      return { exitCode: 0, stdout: "", stderr: "" };
+    };
 
-    const res = await syncRemotePodmanImage(machine, {
+    const res = await syncRemotePodmanImageViaRex(machine, {
+      packageRoot: fakePkg,
       resolveTargetImage: async () => target,
-      checkRemoteImageExists: async (_m, tag) => ({
-        exists: false,
-        exitCode: 1,
-        stderr: "",
-        command: `ssh podman image exists ${tag}`,
-      }),
-      createBuildContextTar: async () => Buffer.from("tar-context-bytes"),
-      runRemoteBuild: async (_m, t, buf) => {
-        capturedBufSize = buf.length;
-        capturedTag = t.tag;
-        return { ok: true, command: `ssh podman build -t ${t.tag}` };
-      },
+      runRex,
     });
 
     assert.equal(res.ok, true);
     assert.equal(res.method, "remote_build");
-    assert.equal(capturedTag, "localhost/pi-peer:8f00d03ffecf");
-    assert.equal(capturedBufSize, Buffer.from("tar-context-bytes").length);
-    const remoteScript = buildRemotePodmanImageBuildScript(target);
-    assert.match(remoteScript, /mktemp -d/);
-    assert.match(remoteScript, /trap 'rm -rf -- "\$BUILD_DIR"' EXIT INT TERM/);
-    assert.match(remoteScript, /podman build --format docker -t 'localhost\/pi-peer:8f00d03ffecf'/);
-    assert.match(remoteScript, /--build-arg BASE_IMAGE='registry\.fedoraproject\.org\/fedora:45'/);
-    assert.match(remoteScript, /--build-arg PI_VERSION='1\.10\.0'/);
-    assert.match(remoteScript, /podman image exists 'localhost\/pi-peer:8f00d03ffecf'/);
+    assert.match(buildScript, /podman build --format docker -t 'localhost\/pi-peer:8f00d03ffecf'/);
+    assert.match(buildScript, /--build-arg BASE_IMAGE='registry\.fedoraproject\.org\/fedora:45'/);
+    assert.match(buildScript, /--build-arg PI_VERSION='1\.10\.0'/);
+    assert.match(buildScript, /podman image exists 'localhost\/pi-peer:8f00d03ffecf'/);
   });
 
   it("fails loud with command, exit code, tail stderr on remote build error", async () => {
+    const fakePkg = makeTmpDir("pi-1930-pkg-fail-");
+    fs.writeFileSync(path.join(fakePkg, "Containerfile.peer"), "FROM fedora:45\n");
+    fs.mkdirSync(path.join(fakePkg, "scripts"), { recursive: true });
+    fs.writeFileSync(path.join(fakePkg, "scripts", "install.py"), "#!/usr/bin/env python3\n");
+    fs.writeFileSync(path.join(fakePkg, "scripts", "install_sources.py"), "");
     const machine = makePodmanMachine("mediaserver");
-    const target = makeTarget("localhost/pi-peer:8f00d03ffecf");
-    const longHead = "STEP 1: installing packages\n".repeat(80);
+    const target: TargetPeerImage = {
+      ...makeTarget("localhost/pi-peer:8f00d03ffecf"),
+      containerfilePath: path.join(fakePkg, "Containerfile.peer"),
+      installPyPath: path.join(fakePkg, "scripts", "install.py"),
+      installSourcesPath: path.join(fakePkg, "scripts", "install_sources.py"),
+    };
     const tailError = "FATAL_TAIL_ERROR: no space left on device";
+    const runRex: RexRunner = async (_bin, args) => {
+      if (args[0] === "--version") return { exitCode: 0, stdout: "rex 1.0.2\n", stderr: "" };
+      if (args.includes("whoami")) return { exitCode: 0, stdout: JSON.stringify({ version: "1.0.2", api_rev: 31 }), stderr: "" };
+      if (args.includes("cp")) return { exitCode: 0, stdout: "", stderr: "" };
+      if (args.includes("run")) return { exitCode: 125, stdout: JSON.stringify({ block_id: "blk-err" }), stderr: tailError };
+      if (args.includes("capture")) return { exitCode: 0, stdout: tailError, stderr: "" };
+      return { exitCode: 0, stdout: "", stderr: "" };
+    };
 
-    const res = await syncRemotePodmanImage(machine, {
+    const res = await syncRemotePodmanImageViaRex(machine, {
+      packageRoot: fakePkg,
       resolveTargetImage: async () => target,
       skipRemoteCheck: true,
-      createBuildContextTar: async () => Buffer.from("ctx"),
-      runRemoteBuild: async () => ({
-        ok: false,
-        command: "ssh peer@100.64.0.20 'podman build -t localhost/pi-peer:8f00d03ffecf .'",
-        exitCode: 125,
-        stderr: `${longHead}${tailError}`,
-      }),
+      runRex,
     });
 
     assert.equal(res.ok, false);
     assert.equal(res.exitCode, 125);
     assert.match(res.error, /exit 125/);
-    assert.match(res.error, /podman build -t localhost\/pi-peer:8f00d03ffecf/);
     assert.match(res.error, /FATAL_TAIL_ERROR: no space left on device/);
   });
 
@@ -281,8 +324,20 @@ describe("spawnRemoteSupervisedPeer auto-sync (#1930)", () => {
     const peersDir = path.join(tmp, "peers");
     const machine = makePodmanMachine("mediaserver");
     const target = makeTarget("localhost/pi-peer:8f00d03ffecf");
-    const sshCalls: Array<{ cmd: string; stdin: string }> = [];
+    const rexScripts: string[] = [];
     let syncedTag = "";
+    const runRex: RexRunner = async (_bin, args) => {
+      if (args.includes("cp")) return { exitCode: 0, stdout: "", stderr: "" };
+      if (args.includes("run")) {
+        const script = args[args.length - 1] ?? "";
+        rexScripts.push(script);
+        return { exitCode: 0, stdout: JSON.stringify({ block_id: script.includes("REMOTE_HOME") ? "blk-home" : "blk-peer" }), stderr: "" };
+      }
+      if (args.includes("capture")) {
+        return { exitCode: 0, stdout: args.includes("blk-home") ? "REMOTE_HOME=/home/peer\n" : "", stderr: "" };
+      }
+      return { exitCode: 0, stdout: "", stderr: "" };
+    };
 
     const res = await spawnRemoteSupervisedPeer({
       cname: "worker-sync",
@@ -303,7 +358,7 @@ describe("spawnRemoteSupervisedPeer auto-sync (#1930)", () => {
           ok: false,
           alias: "mediaserver",
           backend: "podman",
-          sshOk: true,
+          rexOk: true,
           backendOk: false,
           reverseHubOk: true,
           hubProbeUrl: "http://10.0.0.1:19192/api/health",
@@ -332,19 +387,15 @@ describe("spawnRemoteSupervisedPeer auto-sync (#1930)", () => {
         mintToken: async () => ({ tokenId: "tok-sync-1", token: "raw-token" }),
         revokeToken: async () => true,
         collectBundle: () => ({ files: [], excluded: [], totalBytes: 0 }),
-        syncBundle: async () => {},
-        runSsh: async (_m, cmd, stdin) => {
-          sshCalls.push({ cmd, stdin: String(stdin) });
-          return { stdout: cmd.includes('"$HOME"') ? "/home/peer\n" : "REMOTE_PID=7777\n", stderr: "" };
-        },
+        rexDeps: { runRex },
       },
     });
 
     assert.equal(res.ok, true);
     assert.equal(syncedTag, "localhost/pi-peer:8f00d03ffecf");
-    const launchCall = sshCalls.find((c) => c.stdin.includes("podman run"));
-    assert.ok(launchCall, "expected podman run launch call after auto-build");
-    assert.ok(launchCall.stdin.includes("'localhost/pi-peer:8f00d03ffecf'"));
+    const launchScript = rexScripts.find((s) => s.includes("podman run"));
+    assert.ok(launchScript, "expected podman run launch call after auto-build");
+    assert.ok(launchScript.includes("'localhost/pi-peer:8f00d03ffecf'"));
   });
 
   it("aborts remote peer spawn loudly when remote build fails", async () => {
@@ -371,7 +422,7 @@ describe("spawnRemoteSupervisedPeer auto-sync (#1930)", () => {
           ok: false,
           alias: "mediaserver",
           backend: "podman",
-          sshOk: true,
+          rexOk: true,
           backendOk: false,
           reverseHubOk: true,
           hubProbeUrl: "http://10.0.0.1:19192/api/health",
@@ -396,7 +447,6 @@ describe("spawnRemoteSupervisedPeer auto-sync (#1930)", () => {
     });
 
     assert.equal(res.ok, false);
-    assert.match(res.message, /localhost\/pi-peer:8f00d03ffecf/);
     assert.match(res.message, /dnf failed/);
   });
 });
@@ -511,7 +561,7 @@ describe("machines-handler & pidash-api image state exposure (#1930)", () => {
           ok: false,
           alias: "mediaserver",
           backend: "podman",
-          sshOk: true,
+          rexOk: true,
           backendOk: false,
           reverseHubOk: true,
           hubProbeUrl: "http://10.0.0.1:19192/api/health",

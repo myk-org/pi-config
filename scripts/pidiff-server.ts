@@ -37,7 +37,8 @@ import { findRunningPidiffPort, readLockfile, registerServerPidFile } from "../e
 import { getSetting } from "../extensions/orchestrator/project-settings.ts";
 import { checkHealth } from "../extensions/shared/daemon-manager.ts";
 import { isPidAlive } from "../extensions/shared/file-lock.ts";
-import { buildRemoteAttachCommand, normalizeRemoteMachinesList } from "../extensions/shared/remote-machines.ts";
+import { normalizeRemoteMachinesList } from "../extensions/shared/remote-machines.ts";
+import { buildRexAttachPlan } from "../extensions/shared/rex-remote.ts";
 import { parseBindArgFromArgv, resolveUiDir } from "./daemon-shared.ts";
 import {
   createRepoCheckoutMatcher,
@@ -211,13 +212,11 @@ function resolveSessionRemoteAttachCommand(
     if (!normalized.ok) return null;
     const machine = normalized.value.find((m) => m.alias === machineAlias);
     if (!machine) return null;
-    return buildRemoteAttachCommand(
-      includeIdentityFile ? machine : { ...machine, identityFile: undefined },
-      {
-        containerName: containerName?.trim() || undefined,
-        workspaceDir: workspaceDir.trim() || undefined,
-      },
-    );
+    return buildRexAttachPlan(machine, {
+      containerName: containerName?.trim() || undefined,
+      workspaceDir: workspaceDir.trim() || undefined,
+      remoteCaller: !includeIdentityFile,
+    }).command;
   } catch {
     return null;
   }

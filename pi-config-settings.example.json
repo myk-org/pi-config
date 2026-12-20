@@ -19,7 +19,6 @@
   "pidiff_enable": true,
   "pidash_port": 19190,
   "remote_machines_enabled": false,
-  "remote_machine_backend": "ssh",
   "statuspage_refresh_interval_minutes": 10,
   "pidiff_stale_lock_timeout_ms": 60000,
   "pidiff_daemon_startup_timeout_s": 60,

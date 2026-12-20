@@ -33,12 +33,7 @@ import {
 import { hasInteractiveTui, isHeadlessChildSession } from "../shared/live-ctx.js";
 import { createLogger } from "../shared/logger.js";
 import { shouldSkipOneshotRegister } from "../shared/oneshot.js";
-import {
-  buildRexRecommendation,
-  formatRexSshTarget,
-  type RexRecommendation,
-} from "../shared/rex-remote.js";
-import { normalizeRemoteMachinesList, parseRemoteWsUrl } from "../shared/remote-machines.js";
+import { parseRemoteWsUrl } from "../shared/remote-machines.js";
 import {
   createWsHubClient,
   resolveWsHubConnection,
@@ -63,7 +58,6 @@ import {
   clearSettingsCache,
   getPiWsHubToken,
   getRemoteHubConfig,
-  getRemoteMachineBackend,
   getSetting,
   isRemoteHubMode,
   isRemoteMachinesEnabled,
@@ -352,29 +346,6 @@ export function stopPiWsProcess(
     killDaemon("scripts/pi-ws-server.ts", (msg) => log.debug("pi_ws_kill_fallback", { msg }));
   }
   return true;
-}
-
-/**
- * Compute the Rex recommendation message for startup/activation when
- * `remote_machines_enabled === true` AND `remote_machine_backend === "ssh"`.
- * Returns `null` when remote machines are disabled or already using `"rex"`.
- */
-export function resolveStartupRexRecommendation(cwd: string = process.cwd()): RexRecommendation | null {
-  if (isRemoteHubMode(cwd)) return null;
-  const enabled = isRemoteMachinesEnabled(cwd);
-  const backend = getRemoteMachineBackend(cwd);
-  if (!enabled || backend !== "ssh") return null;
-  let sampleTarget: string | null = null;
-  try {
-    const raw = getSetting(cwd, "remote_machines");
-    const norm = normalizeRemoteMachinesList(raw, { mode: "lenient" });
-    if (norm.ok && norm.value.length > 0) {
-      sampleTarget = formatRexSshTarget(norm.value[0]!);
-    }
-  } catch {
-    sampleTarget = null;
-  }
-  return buildRexRecommendation({ enabled, backend, target: sampleTarget });
 }
 
 export function registerWsHub(pi: ExtensionAPI, opts: WsHubExtensionOptions = {}): void {
@@ -1218,28 +1189,11 @@ export function registerWsHub(pi: ExtensionAPI, opts: WsHubExtensionOptions = {}
 
   const unsubRemoteMachinesSettings = subscribeDaemonSettingsChanged(
     pi,
-    new Set(["remote_machines_enabled", "remote_machine_backend"]),
+    new Set(["remote_machines_enabled"]),
     async () => {
       if (disposed || !lastCtx) return;
       clearSettingsCache();
-      const cwd = currentCwd(lastCtx);
-      if (isRemoteMachinesEnabled(cwd)) {
-        const isInteractive = Boolean(lastCtx?.hasUI) && !isHeadlessChildSession();
-        if (isInteractive) {
-          const rec = resolveStartupRexRecommendation(cwd);
-          if (rec) {
-            try {
-              pi.sendMessage(
-                { customType: "remote-machines-rex-recommendation", content: rec.message, display: true },
-                { triggerTurn: false },
-              );
-            } catch (err: any) {
-              log.warn("rex_recommendation_activation_message_failed", { error: err?.message ?? String(err) });
-            }
-          }
-        }
-        return;
-      }
+      if (isRemoteMachinesEnabled(currentCwd(lastCtx))) return;
       if (!client?.isConnected()) return;
       try {
         await client.rpc("machines", "enforce_disabled", {});
@@ -1286,17 +1240,6 @@ export function registerWsHub(pi: ExtensionAPI, opts: WsHubExtensionOptions = {}
         pi.sendMessage({ customType: "pi-ws-status", content, display: true }, { triggerTurn: false });
       } catch (err: any) {
         log.warn("pi_ws_status_message_failed", { error: err?.message ?? String(err) });
-      }
-      const rexRec = resolveStartupRexRecommendation(cwd);
-      if (rexRec) {
-        try {
-          pi.sendMessage(
-            { customType: "remote-machines-rex-recommendation", content: rexRec.message, display: true },
-            { triggerTurn: false },
-          );
-        } catch (err: any) {
-          log.warn("rex_recommendation_startup_message_failed", { error: err?.message ?? String(err) });
-        }
       }
     }
   });

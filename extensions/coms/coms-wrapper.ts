@@ -42,30 +42,26 @@ import { existsSync, mkdirSync, promises as fsPromises, readFileSync, unlinkSync
 import { randomUUID } from "node:crypto";
 import { execFile, spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
-import { REMOTE_MACHINES_DISABLED_HINT, clearSettingsCache, ensurePiWsHubToken, getRemoteMachineBackend, getSetting, isRemoteMachinesEnabled, resolveEffectiveOutsideCwdAccess, updateSetting } from "../orchestrator/project-settings.js";
+import { REMOTE_MACHINES_DISABLED_HINT, clearSettingsCache, ensurePiWsHubToken, getSetting, isRemoteMachinesEnabled, resolveEffectiveOutsideCwdAccess, updateSetting } from "../orchestrator/project-settings.js";
 import { MIN_PI_VERSION } from "../shared/pi-version.js";
 import {
     buildRemoteMachineImageStatusView,
     mintRemoteMachineToken,
     normalizeRemoteMachineEntry,
     normalizeRemoteMachinesList,
-    probeRemoteMachine,
-    provisionRemoteHubConfig,
     readRemoteMachineImageStatuses,
     redactRemoteMachine,
-    resolveEffectiveMachineTransport,
     resolveHubProbeUrlForRemote,
-    syncRemotePodmanImage,
     updateRemoteMachineImageStatus,
     type ProvisionRemoteHubConfigResult,
     type RemoteMachineProbeResult,
     type RemoteMachineRecord,
-    type RemoteMachineTransport,
     type SyncRemotePodmanImageResult,
 } from "../shared/remote-machines.js";
 import {
     probeRemoteMachineViaRex,
     provisionRemoteHubConfigViaRex,
+    syncRemotePodmanImageViaRex,
 } from "../shared/rex-remote.js";
 import {
     buildPeerContainerName,
@@ -2404,29 +2400,13 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
             return target.ok ? target.wsUrl : null;
         };
 
-        const getGlobalBackend = async (): Promise<RemoteMachineTransport> => {
-            const hub = getHub();
-            if (hub) {
-                try {
-                    const res = await hub.rpc<{ backend?: RemoteMachineTransport }>("machines", "list", {});
-                    if (res?.backend === "rex" || res?.backend === "ssh") return res.backend;
-                } catch { /* fallback to local global settings */ }
-            }
-            clearSettingsCache();
-            return getRemoteMachineBackend(cwd);
-        };
-
         const provisionLocally = async (machine: RemoteMachineRecord): Promise<ProvisionRemoteHubConfigResult> => {
             const hubBind = String(getSetting(cwd, "pi_ws_bind") || "127.0.0.1");
             const hubPort = Number(getSetting(cwd, "pi_ws_port")) || 19192;
             const target = resolveHubProbeUrlForRemote({ bind: hubBind, port: hubPort });
             if (!target.ok) return { ok: false, error: target.error };
             const hubToken = ensurePiWsHubToken(cwd);
-            const effTransport = resolveEffectiveMachineTransport(machine, getRemoteMachineBackend(cwd));
-            if (effTransport === "rex") {
-                return await provisionRemoteHubConfigViaRex(machine, target.wsUrl, hubToken, { logger: log });
-            }
-            return await provisionRemoteHubConfig(machine, target.wsUrl, hubToken, { logger: log });
+            return await provisionRemoteHubConfigViaRex(machine, target.wsUrl, hubToken, { logger: log });
         };
 
         const getHubToken = async (): Promise<string> => {
@@ -2466,14 +2446,13 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
         };
 
         if (!hasInteractiveTui(ctx) || isBrowserDispatch(ctx)) {
-            const [machines, hubToken, hubWsUrl, globalBackend, podmanTargetImage] = await Promise.all([
+            const [machines, hubToken, hubWsUrl, podmanTargetImage] = await Promise.all([
                 listMachines(),
                 getHubToken(),
                 getHubWsUrl(),
-                getGlobalBackend(),
                 getPodmanTargetImage(),
             ]);
-            try { ctx?.ui?.notify?.(formatComsMachinesPlainText(machines, hubToken, hubWsUrl, globalBackend, isRemoteMachinesEnabled(cwd), podmanTargetImage), "info"); } catch {}
+            try { ctx?.ui?.notify?.(formatComsMachinesPlainText(machines, hubToken, hubWsUrl, podmanTargetImage), "info"); } catch {}
             return;
         }
 
@@ -2482,14 +2461,11 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
             getHubToken,
             getHubWsUrl,
             getPodmanTargetImage,
-            isEnabled: () => isRemoteMachinesEnabled(cwd),
-            getGlobalBackend,
             inspectRexPeers: async (alias: string) => {
                 const records = readSupervisionRecords().filter(
                     (r) =>
                         r.remote === true &&
                         r.machine === alias &&
-                        r.remoteTransport === "rex" &&
                         typeof r.rexBlockId === "string" &&
                         r.rexBlockId.trim().length > 0 &&
                         !r.stoppedAt,
@@ -2533,34 +2509,6 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
                     });
                 }
                 return results;
-            },
-            setMachineTransport: async (alias: string, transport: RemoteMachineTransport | null) => {
-                const hub = getHub();
-                if (hub) {
-                    try {
-                        const res = await hub.rpc<{ ok: boolean; machine?: any }>("machines", "set_transport", {
-                            alias,
-                            transport,
-                        });
-                        if (res?.ok && res.machine) {
-                            return { ok: true, machine: res.machine };
-                        }
-                    } catch (err) {
-                        return { ok: false, error: err instanceof Error ? err.message : String(err) };
-                    }
-                }
-                clearSettingsCache();
-                const current = readConfiguredRemoteMachines(cwd);
-                const idx = current.findIndex((m) => m.alias === alias);
-                if (idx === -1) return { ok: false, error: `Remote machine "${alias}" not found` };
-                const base = { ...current[idx]! };
-                if (transport) base.transport = transport;
-                else delete base.transport;
-                const next = [...current];
-                next[idx] = base;
-                const saved = updateSetting(cwd, "global", "remote_machines", next);
-                if (!saved.ok) return { ok: false, error: saved.error };
-                return { ok: true, machine: redactRemoteMachine(base) };
             },
             addMachine: async (input: AddRemoteMachineInput) => {
                 const hub = getHub();
@@ -2651,7 +2599,7 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
                     return { ok: false, alias, targetImage: null, error: `Remote machine "${alias}" not found`, durationMs: 0 };
                 }
                 const baseImage = String(getSetting(cwd, "coms_peer_sandbox_base_image") || "").trim() || undefined;
-                const syncRes = await syncRemotePodmanImage(machine, {
+                const syncRes = await syncRemotePodmanImageViaRex(machine, {
                     minPiVersion: MIN_PI_VERSION,
                     ...(baseImage ? { baseImage } : {}),
                     logger: log,
@@ -2707,7 +2655,7 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
                         ok: false,
                         alias,
                         backend: "podman",
-                        sshOk: false,
+                        rexOk: false,
                         backendOk: false,
                         reverseHubOk: false,
                         hubProbeUrl,
@@ -2716,26 +2664,34 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
                         latencyMs: 0,
                     };
                 }
-                const effTransport = resolveEffectiveMachineTransport(machine, getRemoteMachineBackend(cwd));
                 const baseImage = String(getSetting(cwd, "coms_peer_sandbox_base_image") || "").trim() || undefined;
-                if (effTransport === "rex") {
-                    let podmanImage: string | undefined;
-                    if (machine.backend === "podman") {
+                let podmanImage: string | undefined;
+                if (machine.backend === "podman") {
+                    try {
                         const targetImg = await resolveTargetPeerImageAsync({
                             ...(baseImage ? { baseImage } : {}),
                             minVersion: MIN_PI_VERSION,
                         });
                         podmanImage = targetImg.tag;
+                    } catch (err: unknown) {
+                        const detail = err instanceof Error ? err.message : String(err);
+                        return {
+                            ok: false,
+                            alias,
+                            backend: machine.backend,
+                            rexOk: false,
+                            backendOk: false,
+                            reverseHubOk: false,
+                            hubProbeUrl,
+                            versions: {},
+                            errors: [`Failed to resolve content-hashed Podman peer image for Rex probe on "${alias}": ${detail}`],
+                            latencyMs: 0,
+                        };
                     }
-                    return await probeRemoteMachineViaRex(machine, hubProbeUrl, {
-                        minPiVersion: MIN_PI_VERSION,
-                        ...(podmanImage ? { podmanImage } : {}),
-                        logger: log,
-                    });
                 }
-                return await probeRemoteMachine(machine, hubProbeUrl, {
+                return await probeRemoteMachineViaRex(machine, hubProbeUrl, {
                     minPiVersion: MIN_PI_VERSION,
-                    ...(baseImage ? { baseImage } : {}),
+                    ...(podmanImage ? { podmanImage } : {}),
                     logger: log,
                 });
             },
@@ -3283,7 +3239,6 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
                 podmanMemory: String(getSetting(resolvedCwd, "coms_peer_sandbox_memory") || "4g"),
                 podmanPidsLimit: Number(getSetting(resolvedCwd, "coms_peer_sandbox_pids_limit")) || 512,
                 remoteMachinesEnabled: isRemoteMachinesEnabled(resolvedCwd),
-                remoteBackendTransport: getRemoteMachineBackend(resolvedCwd),
                 createdBy: "agent",
                 parentSessionId: params.waitlistSessionId ?? resolveWaiterSessionId(),
             });
@@ -3659,7 +3614,6 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
                     await killRemoteSupervisedPeer(entry, machineRec, {
                         localHubHttpBaseUrl,
                         peersDir: getRegistry().peersDir(),
-                        globalBackend: getRemoteMachineBackend(liveCtx?.cwd || process.cwd()),
                     });
                 })();
                 remoteKillPromises.push(remoteWork);

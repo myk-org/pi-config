@@ -28,6 +28,7 @@ import {
   REMOTE_MIN_PI_VERSION,
   parseRemoteWsUrl,
   shellQuotePosix,
+  validateExplicitRemotePodmanImage,
   type BuildRemoteAttachOptions,
   type ProvisionRemoteHubConfigResult,
   type RemoteMachineBackend,
@@ -35,10 +36,16 @@ import {
   type RemoteMachineProbeVersions,
   type RemoteMachineRecord,
   type RemoteMachineRexStatus,
-  type RemoteMachineTransport,
   type RemoteMachinesLogger,
   type RexMissingEnd,
+  type SyncRemotePodmanImageResult,
 } from "./remote-machines.js";
+import {
+  parsePeerImageLines,
+  resolvePackageRoot,
+  resolveTargetPeerImageAsync,
+  type TargetPeerImage,
+} from "./podman-image-target.js";
 
 const defaultLog = createLogger("rex-remote");
 
@@ -69,16 +76,6 @@ export interface RexDeps {
   timeoutMs?: number;
   logger?: RemoteMachinesLogger;
   env?: NodeJS.ProcessEnv;
-}
-
-export interface RexRecommendation {
-  recommendedBackend: "rex";
-  activeBackend: "ssh";
-  headline: string;
-  localInstallUrl: string;
-  remoteInstallCommand: string;
-  switchInstructions: string;
-  message: string;
 }
 
 export interface RexLocalProbeResult {
@@ -227,38 +224,6 @@ export function formatRexInstallCommand(target?: string | null): string {
   return `rex server install ${trimmed.startsWith("ssh://") ? trimmed : `ssh://${trimmed}`}`;
 }
 
-/**
- * Build the startup/activation Rex recommendation when `remote_machines_enabled === true`
- * AND `remote_machine_backend === "ssh"`. Returns `null` otherwise.
- */
-export function buildRexRecommendation(opts: {
-  enabled: boolean;
-  backend: RemoteMachineTransport;
-  target?: string | null;
-}): RexRecommendation | null {
-  if (!opts.enabled || opts.backend !== "ssh") return null;
-  const remoteInstallCommand = formatRexInstallCommand(opts.target);
-  const headline =
-    "Rex server is recommended as the remote machine backend (persistent 64 MiB scrollback, real exit codes, native reverse hub tunneling, and live Rex tab/split attach).";
-  const switchInstructions =
-    'Switch backend to "rex": set remote_machine_backend to "rex" in /pi-config-settings (Remote Machines) or PiDash Settings, or ask Pi to switch it for you (settings_set).';
-  const message = [
-    `[Remote Machines] ${headline}`,
-    `  1. Install rex CLI on this local hub: ${REX_INSTALL_DOCS_URL}`,
-    `  2. Install rex server on each remote machine: ${remoteInstallCommand}`,
-    `  3. ${switchInstructions}`,
-  ].join("\n");
-  return {
-    recommendedBackend: "rex",
-    activeBackend: "ssh",
-    headline,
-    localInstallUrl: REX_INSTALL_DOCS_URL,
-    remoteInstallCommand,
-    switchInstructions,
-    message,
-  };
-}
-
 /** Classify which end(s) of a both-ends Rex probe are missing. */
 export function classifyRexMissingEnds(localOk: boolean, remoteOk: boolean | null): RexMissingEnd {
   if (localOk && remoteOk === true) return "none";
@@ -268,7 +233,7 @@ export function classifyRexMissingEnds(localOk: boolean, remoteOk: boolean | nul
 }
 
 /**
- * Format a loud, actionable Rex failure message with zero silent SSH fallback.
+ * Format a loud, actionable Rex failure message.
  * Always includes the exact command, exit code, stderr, missing-end diagnosis, and both-ends install steps.
  */
 export function formatRexFailureMessage(opts: {
@@ -283,9 +248,9 @@ export function formatRexFailureMessage(opts: {
   const trimmedStderr = opts.stderr.trim();
   const missingLine =
     opts.missing === "both"
-      ? "Missing on BOTH ends: local `rex` CLI and remote `rex server` are unavailable."
+      ? "Missing on BOTH ends: `rex server` is unavailable on the local hub and on the remote machine."
       : opts.missing === "local"
-        ? "Missing on LOCAL hub: `rex` CLI was not found or failed to run."
+        ? "Missing on LOCAL hub: `rex server` (`rex` binary) was not found or failed to run."
         : opts.missing === "remote"
           ? `Missing or unreachable on REMOTE machine (${opts.target ?? "target"}): \`rex server\` is not installed or not reachable.`
           : null;
@@ -295,10 +260,9 @@ export function formatRexFailureMessage(opts: {
     `Command: ${opts.command}`,
     ...(trimmedStderr ? [`Stderr: ${trimmedStderr.slice(0, 600)}`] : []),
     ...(missingLine ? [missingLine] : []),
-    `Install Rex on BOTH ends:`,
-    `  - Local hub CLI: ${REX_INSTALL_DOCS_URL}`,
-    `  - Remote server: ${remoteInstallCmd}`,
-    `No automatic fallback to SSH was performed (Rex backend is selected). To use SSH instead, set remote_machine_backend to "ssh" in /pi-config-settings or ask Pi.`,
+    `\`rex server\` is required on BOTH ends for remote machines (installing \`rex server\` brings the \`rex\` CLI):`,
+    `  - Local hub \`rex server\`: ${REX_INSTALL_DOCS_URL}`,
+    `  - Remote \`rex server\`: ${remoteInstallCmd}`,
   ];
   return lines.join("\n");
 }
@@ -1565,7 +1529,6 @@ export async function executeRexAttach(
       error: [
         "Cannot open a live Rex split/tab: not running inside a Rex terminal ($REX_BLOCK is unset).",
         `Run via Rex CLI directly:\n  ${plan.rexRemoteCommand}`,
-        "No automatic fallback to raw SSH was performed (Rex backend is selected).",
       ].join("\n"),
     };
   }
@@ -1621,6 +1584,7 @@ function buildRexRemoteProbeScript(
       ? [
           'printf "PODMAN_VER=%s\\n" "$(podman --version 2>/dev/null | head -n 1 || true)"',
           `if command -v podman >/dev/null 2>&1 && podman image exists ${quotedImage} >/dev/null 2>&1; then printf "PODMAN_IMAGE_OK=1\\n"; else printf "PODMAN_IMAGE_OK=0\\n"; fi`,
+          'if command -v podman >/dev/null 2>&1; then printf "REMOTE_IMAGES=%s\\n" "$(podman images --format \'{{.Repository}}:{{.Tag}}\' localhost/pi-peer 2>/dev/null | tr \'\\r\\n\' \',\' | sed \'s/,$//\')"; fi',
         ]
       : [
           'printf "NODE_VER=%s\\n" "$(node -v 2>/dev/null | head -n 1 || true)"',
@@ -1670,9 +1634,8 @@ export async function probeRemoteMachineViaRex(
       ok: false,
       alias: machine.alias,
       backend: machine.backend,
-      transport: "rex",
       rexStatus: bothEnds,
-      sshOk: false,
+      rexOk: false,
       backendOk: false,
       reverseHubOk: false,
       hubProbeUrl,
@@ -1687,9 +1650,8 @@ export async function probeRemoteMachineViaRex(
       ok: false,
       alias: machine.alias,
       backend: machine.backend,
-      transport: "rex",
       rexStatus: bothEnds,
-      sshOk: true,
+      rexOk: true,
       backendOk: false,
       reverseHubOk: false,
       hubProbeUrl,
@@ -1717,9 +1679,8 @@ export async function probeRemoteMachineViaRex(
       ok: false,
       alias: machine.alias,
       backend: machine.backend,
-      transport: "rex",
       rexStatus: bothEnds,
-      sshOk: true,
+      rexOk: true,
       backendOk: false,
       reverseHubOk: false,
       hubProbeUrl,
@@ -1778,19 +1739,25 @@ export async function probeRemoteMachineViaRex(
     );
   }
 
+  const remoteImagesRaw = kv.get("REMOTE_IMAGES") ?? "";
+  const remoteImages =
+    machine.backend === "podman" && remoteImagesRaw
+      ? parsePeerImageLines(remoteImagesRaw.replaceAll(",", "\n"))
+      : undefined;
+
   return {
     ok: backendOk && reverseHubOk && errors.length === 0,
     alias: machine.alias,
     backend: machine.backend,
-    transport: "rex",
     rexStatus: bothEnds,
     ...(machine.backend === "podman" && podmanImage
       ? {
           targetImage: podmanImage,
           imagePresent: kv.get("PODMAN_IMAGE_OK") === "1",
+          ...(remoteImages ? { remoteImages } : {}),
         }
       : {}),
-    sshOk: true,
+    rexOk: true,
     backendOk,
     reverseHubOk,
     hubProbeUrl,
@@ -1798,6 +1765,232 @@ export async function probeRemoteMachineViaRex(
     errors,
     latencyMs: Date.now() - startedAt,
   };
+}
+
+// ── Rex-Only Native Remote Podman Image Build (#1930, #1928) ────────
+
+export interface SyncRemotePodmanImageViaRexDeps extends RexDeps {
+  targetImage?: string;
+  baseImage?: string;
+  piVersion?: string;
+  minPiVersion?: string;
+  packageRoot?: string;
+  skipRemoteCheck?: boolean;
+  remoteBuildTimeoutMs?: number;
+  resolveTargetImage?: () => Promise<TargetPeerImage>;
+}
+
+const DEFAULT_REX_REMOTE_BUILD_TIMEOUT_MS = 20 * 60_000;
+
+/**
+ * Ensure the content-hashed `localhost/pi-peer:<hash>` Podman image exists on a remote host
+ * strictly via Rex (`rex cp` minimal build context + `rex run` native `podman build`).
+ * Zero `:latest` fallback and zero raw `ssh` binary calls.
+ */
+export async function syncRemotePodmanImageViaRex(
+  machine: RemoteMachineRecord,
+  deps: SyncRemotePodmanImageViaRexDeps = {},
+): Promise<SyncRemotePodmanImageResult> {
+  const startedAt = Date.now();
+  const logger = deps.logger ?? defaultLog;
+
+  if (machine.backend !== "podman") {
+    return {
+      ok: false,
+      alias: machine.alias,
+      targetImage: null,
+      error: `Remote machine "${machine.alias}" uses runtime backend "${machine.backend}", not "podman".`,
+      durationMs: Date.now() - startedAt,
+    };
+  }
+
+  const minPiVersion = deps.minPiVersion ?? REMOTE_MIN_PI_VERSION;
+  const packageRoot = deps.packageRoot ?? resolvePackageRoot();
+
+  let explicitTag: string | undefined;
+  if (deps.targetImage !== undefined) {
+    const check = validateExplicitRemotePodmanImage(deps.targetImage);
+    if (!check.ok) {
+      return {
+        ok: false,
+        alias: machine.alias,
+        targetImage: null,
+        error: check.error,
+        durationMs: Date.now() - startedAt,
+      };
+    }
+    explicitTag = check.value;
+  }
+
+  const bothEnds = await probeRexBothEnds(machine, deps);
+  if (!bothEnds.ok) {
+    return {
+      ok: false,
+      alias: machine.alias,
+      targetImage: explicitTag ?? null,
+      command: bothEnds.command,
+      exitCode: bothEnds.exitCode,
+      stderr: bothEnds.stderr,
+      error: bothEnds.error ?? "Rex both-ends check failed",
+      durationMs: Date.now() - startedAt,
+    };
+  }
+
+  let resolvedTarget: TargetPeerImage | null = null;
+  const ensureTarget = async (): Promise<TargetPeerImage> => {
+    if (resolvedTarget) return resolvedTarget;
+    resolvedTarget = await (deps.resolveTargetImage
+      ? deps.resolveTargetImage()
+      : resolveTargetPeerImageAsync({
+          ...(deps.baseImage ? { baseImage: deps.baseImage } : {}),
+          ...(deps.piVersion ? { piVersion: deps.piVersion } : {}),
+          minVersion: minPiVersion,
+          packageRoot,
+        }));
+    if (explicitTag && resolvedTarget.tag !== explicitTag) {
+      resolvedTarget = { ...resolvedTarget, tag: explicitTag };
+    }
+    return resolvedTarget;
+  };
+
+  let target: TargetPeerImage;
+  try {
+    target = await ensureTarget();
+  } catch (err: unknown) {
+    const msg = err instanceof Error ? err.message : String(err);
+    return {
+      ok: false,
+      alias: machine.alias,
+      targetImage: explicitTag ?? null,
+      error: `Failed to resolve content-hashed Podman peer image: ${msg}`,
+      durationMs: Date.now() - startedAt,
+    };
+  }
+
+  const quotedTag = shellQuotePosix(target.tag);
+  if (!deps.skipRemoteCheck) {
+    const checkRes = await rexExecScript(
+      machine,
+      `if podman image exists ${quotedTag} >/dev/null 2>&1; then printf "IMAGE_EXISTS=1\\n"; else printf "IMAGE_EXISTS=0\\n"; fi`,
+      { label: `img-check-${machine.alias}`, timeoutMs: deps.timeoutMs ?? DEFAULT_REX_TIMEOUT_MS },
+      deps,
+    );
+    if (!checkRes.ok) {
+      return {
+        ok: false,
+        alias: machine.alias,
+        targetImage: target.tag,
+        command: checkRes.command,
+        exitCode: checkRes.exitCode,
+        stderr: checkRes.stderr,
+        error: checkRes.error,
+        durationMs: Date.now() - startedAt,
+      };
+    }
+    if (parseKeyValues(checkRes.stdout).get("IMAGE_EXISTS") === "1") {
+      logger.info?.("remote_podman_image_sync_already_present_rex", {
+        alias: machine.alias,
+        targetImage: target.tag,
+      });
+      return {
+        ok: true,
+        alias: machine.alias,
+        targetImage: target.tag,
+        method: "already_present",
+        durationMs: Date.now() - startedAt,
+      };
+    }
+  }
+
+  const stageParent = fs.mkdtempSync(path.join(os.tmpdir(), "pi-rex-podman-ctx-"));
+  const nonce = crypto.randomBytes(6).toString("hex");
+  const buildDirName = `.pi-rex-podman-build-${nonce}`;
+  const stageDir = path.join(stageParent, buildDirName);
+  fs.mkdirSync(stageDir, { recursive: true, mode: 0o700 });
+  try {
+    fs.copyFileSync(target.containerfilePath, path.join(stageDir, "Containerfile.peer"));
+    fs.copyFileSync(target.installPyPath, path.join(stageDir, "install.py"));
+    if (fs.existsSync(target.installSourcesPath)) {
+      fs.copyFileSync(target.installSourcesPath, path.join(stageDir, "install_sources.py"));
+    }
+    const entrypointPath = path.join(packageRoot, "scripts", "podman-peer-entrypoint.sh");
+    if (fs.existsSync(entrypointPath)) {
+      fs.mkdirSync(path.join(stageDir, "scripts"), { recursive: true });
+      fs.copyFileSync(entrypointPath, path.join(stageDir, "scripts", "podman-peer-entrypoint.sh"));
+    }
+
+    const cpRes = await rexCopyToRemote(machine, [stageDir], ".", { recursive: true, timeoutMs: 60_000 }, deps);
+    if (!cpRes.ok) {
+      return {
+        ok: false,
+        alias: machine.alias,
+        targetImage: target.tag,
+        method: "remote_build",
+        command: cpRes.command,
+        exitCode: cpRes.exitCode,
+        stderr: cpRes.stderr,
+        error: cpRes.error,
+        durationMs: Date.now() - startedAt,
+      };
+    }
+
+    const quotedBase = shellQuotePosix(target.baseImage);
+    const quotedPiVer = shellQuotePosix(target.piVersion);
+    const buildScript = [
+      "set -eu",
+      `BUILD_DIR="$HOME/${buildDirName}"`,
+      'trap \'rm -rf -- "$BUILD_DIR"\' EXIT INT TERM',
+      'cd "$BUILD_DIR"',
+      `podman build --format docker -t ${quotedTag} -f Containerfile.peer --build-arg BASE_IMAGE=${quotedBase} --build-arg PI_VERSION=${quotedPiVer} . </dev/null`,
+      `podman image exists ${quotedTag}`,
+      'printf "BUILD_OK=1\\n"',
+    ].join("\n");
+
+    const buildRes = await rexExecScript(
+      machine,
+      buildScript,
+      {
+        label: `podman-build-${machine.alias}`,
+        timeoutMs: deps.remoteBuildTimeoutMs ?? DEFAULT_REX_REMOTE_BUILD_TIMEOUT_MS,
+      },
+      deps,
+    );
+    if (!buildRes.ok || parseKeyValues(buildRes.stdout).get("BUILD_OK") !== "1") {
+      return {
+        ok: false,
+        alias: machine.alias,
+        targetImage: target.tag,
+        method: "remote_build",
+        command: buildRes.command,
+        exitCode: buildRes.ok ? 1 : buildRes.exitCode,
+        stderr: buildRes.ok ? buildRes.stdout : buildRes.stderr,
+        error: buildRes.ok
+          ? `Remote Podman build on "${machine.alias}" did not confirm BUILD_OK=1 for "${target.tag}".`
+          : buildRes.error,
+        durationMs: Date.now() - startedAt,
+      };
+    }
+
+    logger.info?.("remote_podman_image_sync_complete_rex", {
+      alias: machine.alias,
+      targetImage: target.tag,
+      method: "remote_build",
+      durationMs: Date.now() - startedAt,
+    });
+    return {
+      ok: true,
+      alias: machine.alias,
+      targetImage: target.tag,
+      method: "remote_build",
+      durationMs: Date.now() - startedAt,
+    };
+  } finally {
+    try {
+      fs.rmSync(stageParent, { recursive: true, force: true });
+    } catch {
+      /* ignore */
+    }
+  }
 }
 
 /**

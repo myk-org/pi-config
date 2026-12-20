@@ -5,7 +5,6 @@ import type {
   RemoteMachineLivePeer,
   RemoteMachineRexStatusSummary,
   RemoteMachineSummary,
-  RexRecommendationSummary,
 } from "@/types";
 import { CopyButton } from "@/components/CopyButton";
 
@@ -26,53 +25,30 @@ interface PeerLogState {
   error: string | null;
 }
 
-function shellQuotePosix(arg: string): string {
-  return /^[A-Za-z0-9._/:=-]+$/.test(arg) ? arg : `'${arg.replace(/'/g, "'\\''")}'`;
-}
-
-function buildMachineSshCommand(m: RemoteMachineSummary): string {
-  if (typeof m.sshCommand === "string" && m.sshCommand.trim()) {
-    return m.sshCommand.trim();
+function buildMachineRexCommand(m: RemoteMachineSummary): string {
+  if (typeof m.rexCommand === "string" && m.rexCommand.trim()) {
+    return m.rexCommand.trim();
   }
-  const host = m.host.startsWith("[") && m.host.endsWith("]") ? m.host.slice(1, -1) : m.host;
-  const parts = [
-    "ssh",
-    "-F",
-    "/dev/null",
-    "-o",
-    "BatchMode=yes",
-    "-o",
-    "StrictHostKeyChecking=accept-new",
-    "-o",
-    "ConnectTimeout=10",
-    "-p",
-    String(m.port),
-  ];
-  if (m.identityFile?.trim()) {
-    parts.push("-i", shellQuotePosix(m.identityFile.trim()));
-  }
-  parts.push(`${m.user}@${host}`);
-  return parts.join(" ");
+  const target = m.rexTarget || `ssh://${m.user}@${m.host}${m.port === 22 ? "" : `:${m.port}`}`;
+  return `rex -S ${target} run --focus=true -- /bin/sh -l`;
 }
 
 function formatMachinesCopyText(
   machines: readonly RemoteMachineSummary[],
-  backend: "ssh" | "rex",
   podmanTargetImage?: string | null,
 ): string {
   const headerLines = [
-    `Default transport backend: ${backend}`,
+    "Transport: rex",
     ...(podmanTargetImage ? [`Target Podman image: ${podmanTargetImage}`] : []),
   ];
   if (machines.length === 0) return `${headerLines.join("\n")}\nNo remote machines configured.`;
   const rows = machines.map((m) => {
     const status = m.enabled ? "enabled" : "disabled";
-    const eff = m.effectiveTransport ?? m.transport ?? backend;
     const img =
       m.backend === "podman" && m.imageStatus
         ? `, image=${m.imageStatus.syncState}${m.imageStatus.targetImage ? ` (${m.imageStatus.targetImage})` : ""}`
         : "";
-    return `${m.alias} (${m.backend}, transport: ${eff}, ${status}, ${m.activePeers}/${m.maxPeers} peers${img}) — ${m.user}@${m.host}:${m.port}`;
+    return `${m.alias} (${m.backend}, rex, ${status}, ${m.activePeers}/${m.maxPeers} peers${img}) — ${m.user}@${m.host}:${m.port}`;
   });
   return [...headerLines, ...rows].join("\n");
 }
@@ -87,7 +63,7 @@ function imageStateBadgeClass(state: string): string {
 
 /**
  * Collapsible-by-default Remote Machines inventory backed by `GET /api/machines` and
- * `pi-ws-server` `machines.*` RPCs (#1895, #1928).
+ * `pi-ws-server` Rex-only `machines.*` RPCs (#1895, #1928, #1930).
  */
 export function MachinesPanel({ notify, sendRaw, onMessage, activeRexBlock, open: controlledOpen, onOpenChange }: Props) {
   const [uncontrolledOpen, setUncontrolledOpen] = useState(false);
@@ -97,10 +73,7 @@ export function MachinesPanel({ notify, sendRaw, onMessage, activeRexBlock, open
     else setUncontrolledOpen(next);
   };
   const [enabled, setEnabled] = useState(true);
-  const [backend, setBackend] = useState<"ssh" | "rex">("ssh");
   const [inRex, setInRex] = useState(false);
-  const [rexRecommendation, setRexRecommendation] = useState<RexRecommendationSummary | null>(null);
-  const [rexBannerOpen, setRexBannerOpen] = useState(false);
   const [machines, setMachines] = useState<RemoteMachineSummary[]>([]);
   const [podmanTargetImage, setPodmanTargetImage] = useState<string | null>(null);
   const [hubToken, setHubToken] = useState<string | null>(null);
@@ -111,7 +84,6 @@ export function MachinesPanel({ notify, sendRaw, onMessage, activeRexBlock, open
 
   const [rexStatusByAlias, setRexStatusByAlias] = useState<Record<string, RemoteMachineRexStatusSummary>>({});
   const [checkingRexAlias, setCheckingRexAlias] = useState<string | null>(null);
-  const [savingTransportAlias, setSavingTransportAlias] = useState<string | null>(null);
   const [openPeerLogsKey, setOpenPeerLogsKey] = useState<string | null>(null);
   const [peerLogsByKey, setPeerLogsByKey] = useState<Record<string, PeerLogState>>({});
   const pendingReqsRef = useRef<Map<string, (res: any) => void>>(new Map());
@@ -127,9 +99,7 @@ export function MachinesPanel({ notify, sendRaw, onMessage, activeRexBlock, open
       }
       const data = await res.json();
       setEnabled(typeof data?.enabled === "boolean" ? data.enabled : true);
-      setBackend(data?.backend === "rex" ? "rex" : "ssh");
       setInRex(data?.inRex === true);
-      setRexRecommendation(data?.rexRecommendation ?? null);
       const list = Array.isArray(data?.machines) ? (data.machines as RemoteMachineSummary[]) : [];
       setMachines(list);
       setPodmanTargetImage(
@@ -155,17 +125,17 @@ export function MachinesPanel({ notify, sendRaw, onMessage, activeRexBlock, open
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ alias }),
         });
-        const data = await res.json().catch(() => ({}));
+        const data = await res.json().catch(() => null);
         if (!res.ok || !data?.ok) {
-          notify(`Podman image sync failed for ${alias}: ${data?.error || `HTTP ${res.status}`}`, "error");
+          notify(data?.error || `Image sync failed (HTTP ${res.status})`, "error");
         } else {
-          notify(`Synced ${data.targetImage || "Podman image"} to ${alias} (${data.method || "ok"})`);
+          notify(`Synced ${data.targetImage} to ${alias} (${data.method})`);
         }
       } catch {
-        notify(`Podman image sync request failed for ${alias}`, "error");
+        notify(`Image sync request failed for ${alias}`, "error");
       } finally {
         setSyncingAlias(null);
-        await loadMachines();
+        void loadMachines();
       }
     },
     [loadMachines, notify],
@@ -231,22 +201,6 @@ export function MachinesPanel({ notify, sendRaw, onMessage, activeRexBlock, open
     }
   };
 
-  const updateMachineTransport = async (alias: string, rawVal: string) => {
-    const transport = rawVal === "rex" || rawVal === "ssh" ? rawVal : null;
-    setSavingTransportAlias(alias);
-    try {
-      const res = await callMachineAction("set_transport", { alias, transport });
-      if (!res.ok) {
-        notify(res.error || `Failed to update transport for ${alias}`, "error");
-        return;
-      }
-      notify(`Transport for ${alias} set to ${transport ?? `default (${backend})`}`);
-      await loadMachines();
-    } finally {
-      setSavingTransportAlias(null);
-    }
-  };
-
   const loadPeerLogs = async (alias: string, peer: RemoteMachineLivePeer) => {
     if (!peer.rexBlockId) return;
     const key = `${alias}::${peer.project}::${peer.name}`;
@@ -257,7 +211,13 @@ export function MachinesPanel({ notify, sendRaw, onMessage, activeRexBlock, open
     setOpenPeerLogsKey(key);
     setPeerLogsByKey((prev) => ({
       ...prev,
-      [key]: { loading: true, text: prev[key]?.text ?? null, running: prev[key]?.running ?? null, lastExit: prev[key]?.lastExit ?? null, error: null },
+      [key]: {
+        loading: true,
+        text: prev[key]?.text ?? peer.scrollbackTail ?? null,
+        running: prev[key]?.running ?? peer.exitStatus?.running ?? null,
+        lastExit: prev[key]?.lastExit ?? peer.exitStatus?.lastExit ?? null,
+        error: null,
+      },
     }));
     const res = await callMachineAction("peer_logs", { alias, blockId: peer.rexBlockId });
     if (!res.ok) {
@@ -316,14 +276,9 @@ export function MachinesPanel({ notify, sendRaw, onMessage, activeRexBlock, open
           <span className="truncate">Remote Machines</span>
           <span
             data-testid="remote-machines-backend-badge"
-            className={cn(
-              "px-1 py-0 rounded border text-[9px] shrink-0",
-              backend === "rex"
-                ? "border-cyan-500/40 bg-cyan-500/10 text-cyan-700 dark:text-cyan-300"
-                : "border-border bg-muted text-muted-foreground",
-            )}
+            className="px-1 py-0 rounded border border-cyan-500/40 bg-cyan-500/10 text-[9px] text-cyan-700 dark:text-cyan-300 shrink-0"
           >
-            {backend}
+            rex
           </span>
           {!enabled && (
             <span className="px-1 py-0 rounded border border-border bg-muted text-[9px] text-muted-foreground shrink-0">
@@ -335,7 +290,7 @@ export function MachinesPanel({ notify, sendRaw, onMessage, activeRexBlock, open
           </span>
         </button>
         <CopyButton
-          text={formatMachinesCopyText(machines, backend, podmanTargetImage)}
+          text={formatMachinesCopyText(machines, podmanTargetImage)}
           label="Copy"
           title="Copy remote machines summary"
           onCopied={() => notify("Copied remote machines summary")}
@@ -360,59 +315,7 @@ export function MachinesPanel({ notify, sendRaw, onMessage, activeRexBlock, open
               data-testid="remote-machines-disabled-hint"
               className="rounded border border-amber-500/30 bg-amber-500/10 px-2 py-1.5 text-[10px] text-amber-700 dark:text-amber-300"
             >
-              Remote machine pool is disabled. Enable <code>remote_machines_enabled</code> in Settings → Remote Machines (or <code>PI_REMOTE_MACHINES_ENABLED=1</code>).
-            </div>
-          )}
-          {enabled && rexRecommendation && (
-            <div
-              data-testid="rex-recommendation-banner"
-              className="rounded border border-cyan-500/30 bg-cyan-500/10 px-2 py-1.5 text-[10px] space-y-1 min-w-0"
-            >
-              <div className="flex items-center justify-between gap-1.5 min-w-0">
-                <button
-                  type="button"
-                  aria-expanded={rexBannerOpen}
-                  onClick={() => setRexBannerOpen(!rexBannerOpen)}
-                  className="flex items-center gap-1 flex-1 min-w-0 text-left font-medium text-cyan-800 dark:text-cyan-200"
-                >
-                  {rexBannerOpen ? <ChevronDown className="h-3 w-3 shrink-0" /> : <ChevronRight className="h-3 w-3 shrink-0" />}
-                  <span className="truncate">Rex server backend recommended</span>
-                </button>
-                <CopyButton
-                  text={rexRecommendation.message}
-                  label="Copy"
-                  title="Copy Rex install & switch instructions"
-                  onCopied={() => notify("Copied Rex recommendation")}
-                />
-              </div>
-              {rexBannerOpen && (
-                <div className="space-y-1 text-muted-foreground whitespace-pre-wrap break-words">
-                  <div>{rexRecommendation.headline}</div>
-                  <div>
-                    1. Local hub CLI:{" "}
-                    <a
-                      href={rexRecommendation.localInstallUrl}
-                      target="_blank"
-                      rel="noreferrer"
-                      className="underline text-cyan-700 dark:text-cyan-300 break-all"
-                    >
-                      {rexRecommendation.localInstallUrl}
-                    </a>
-                  </div>
-                  <div className="flex items-center justify-between gap-1.5 min-w-0">
-                    <span className="font-mono break-all">
-                      2. Remote server: <code>{rexRecommendation.remoteInstallCommand}</code>
-                    </span>
-                    <CopyButton
-                      text={rexRecommendation.remoteInstallCommand}
-                      label="Copy cmd"
-                      title="Copy rex server install command"
-                      onCopied={() => notify("Copied rex server install command")}
-                    />
-                  </div>
-                  <div>3. {rexRecommendation.switchInstructions}</div>
-                </div>
-              )}
+              Remote machine pool is disabled. Enable <code>remote_machines_enabled</code> in Settings → Remote Machines (or <code>PI_REMOTE_MACHINES_ENABLED=1</code>). Requires <code>rex server</code> on both the local hub and remote machines.
             </div>
           )}
 
@@ -438,6 +341,7 @@ export function MachinesPanel({ notify, sendRaw, onMessage, activeRexBlock, open
               </div>
             </div>
           )}
+
           {hubToken && (
             <div
               data-testid="remote-hub-token-box"
@@ -473,13 +377,14 @@ export function MachinesPanel({ notify, sendRaw, onMessage, activeRexBlock, open
               )}
             </div>
           )}
+
           {!error && machines.length === 0 && (
             <div className="text-[10px] text-muted-foreground py-1">
-              No remote machines configured. Use <code>/coms-machines</code> in Pi TUI to add one (or connect directly with the Hub Token above).
+              No remote machines configured. Use <code>/coms-machines</code> in Pi TUI to add one (requires Rex on both ends).
             </div>
           )}
+
           {machines.map((m) => {
-            const effTransport = m.effectiveTransport ?? m.transport ?? backend;
             const rexStatus = rexStatusByAlias[m.alias] ?? m.rexStatus ?? null;
             const livePeers = Array.isArray(m.livePeers) ? m.livePeers : [];
             return (
@@ -501,9 +406,6 @@ export function MachinesPanel({ notify, sendRaw, onMessage, activeRexBlock, open
                   <span className="px-1 py-0 rounded border border-border text-[9px] text-cyan-700 dark:text-cyan-400 shrink-0">
                     {m.backend === "podman" ? "🐳 podman" : "💻 native"}
                   </span>
-                  <span className="px-1 py-0 rounded border border-border text-[9px] text-muted-foreground shrink-0">
-                    {effTransport}
-                  </span>
                   <span
                     className={cn(
                       "px-1 py-0 rounded border text-[9px] shrink-0",
@@ -515,6 +417,7 @@ export function MachinesPanel({ notify, sendRaw, onMessage, activeRexBlock, open
                     {m.enabled ? "enabled" : "disabled"}
                   </span>
                 </div>
+
                 <div className="flex items-center justify-between gap-1.5 text-muted-foreground min-w-0">
                   <span className="truncate font-mono" title={`${m.user}@${m.host}:${m.port}`}>
                     {m.user}@{m.host}:{m.port}
@@ -527,9 +430,9 @@ export function MachinesPanel({ notify, sendRaw, onMessage, activeRexBlock, open
                 {m.backend === "podman" && (m.imageStatus || podmanTargetImage) && (
                   <div
                     data-testid="remote-machine-image-status"
-                    className="rounded border border-border/70 bg-muted/30 px-1.5 py-1 space-y-1 text-[9.5px] min-w-0"
+                    className="rounded border border-border/70 bg-muted/20 px-1.5 py-1 space-y-1 text-[9.5px] min-w-0"
                   >
-                    <div className="flex items-center justify-between gap-1.5 flex-wrap">
+                    <div className="flex items-center justify-between gap-1.5 min-w-0">
                       <span className="text-muted-foreground">Podman image</span>
                       <span
                         className={cn(
@@ -573,64 +476,36 @@ export function MachinesPanel({ notify, sendRaw, onMessage, activeRexBlock, open
                   </div>
                 )}
 
-                <div className="flex items-center justify-between gap-1.5 flex-wrap min-w-0">
-                  <label className="flex items-center gap-1 text-[9.5px] text-muted-foreground">
-                    <span>transport:</span>
-                    <select
-                      aria-label={`Transport override for ${m.alias}`}
-                      disabled={!sendRaw || savingTransportAlias === m.alias}
-                      value={m.transport ?? ""}
-                      onChange={(e) => void updateMachineTransport(m.alias, e.target.value)}
-                      className="rounded border border-border bg-background px-1 py-0 text-[9.5px] text-foreground"
+                <div className="flex items-center justify-end gap-1 flex-wrap min-w-0">
+                  {enabled && hubToken && m.backend === "podman" && (
+                    <button
+                      type="button"
+                      data-testid="remote-machine-sync-image-btn"
+                      disabled={syncingAlias !== null}
+                      onClick={() => void syncMachineImage(m.alias)}
+                      className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded border border-border bg-background hover:bg-muted text-[9.5px] text-foreground disabled:opacity-50"
+                      title={`Build/sync target Podman image on ${m.alias} via Rex`}
                     >
-                      <option value="">default ({backend})</option>
-                      <option value="rex">rex</option>
-                      <option value="ssh">ssh</option>
-                    </select>
-                  </label>
-                  <div className="flex items-center gap-1 flex-wrap">
-                    {enabled && hubToken && m.backend === "podman" && (
-                      <button
-                        type="button"
-                        data-testid="remote-machine-sync-image-btn"
-                        disabled={syncingAlias !== null}
-                        onClick={() => void syncMachineImage(m.alias)}
-                        className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded border border-border bg-background hover:bg-muted text-[9.5px] text-foreground disabled:opacity-50"
-                        title={`Sync target Podman image to ${m.alias}`}
-                      >
-                        <Download className={cn("h-2.5 w-2.5", syncingAlias === m.alias && "animate-bounce")} />
-                        <span>{syncingAlias === m.alias ? "Syncing…" : "Sync image"}</span>
-                      </button>
-                    )}
-                    {sendRaw && (
-                      <button
-                        type="button"
-                        disabled={checkingRexAlias === m.alias}
-                        onClick={() => void checkRexStatus(m.alias)}
-                        className="px-1.5 py-0.5 rounded border border-border bg-muted/40 hover:bg-muted text-[9.5px] text-foreground disabled:opacity-50"
-                      >
-                        {checkingRexAlias === m.alias ? "Checking…" : "Check Rex"}
-                      </button>
-                    )}
-                    {effTransport === "rex" ? (
-                      <CopyButton
-                        text={
-                          m.rexCommand?.trim() ||
-                          `rex -S ${m.rexTarget || `ssh://${m.user}@${m.host}${m.port === 22 ? "" : `:${m.port}`}`} run --focus=true -- /bin/sh -l`
-                        }
-                        label="Copy Rex"
-                        title={`Copy Rex connect command for ${m.alias}`}
-                        onCopied={() => notify(`Copied Rex command for ${m.alias}`)}
-                      />
-                    ) : (
-                      <CopyButton
-                        text={buildMachineSshCommand(m)}
-                        label="Copy SSH"
-                        title={`Copy SSH command for ${m.alias}`}
-                        onCopied={() => notify(`Copied SSH command for ${m.alias}`)}
-                      />
-                    )}
-                  </div>
+                      <Download className={cn("h-2.5 w-2.5", syncingAlias === m.alias && "animate-bounce")} />
+                      <span>{syncingAlias === m.alias ? "Syncing…" : "Sync image"}</span>
+                    </button>
+                  )}
+                  {sendRaw && (
+                    <button
+                      type="button"
+                      disabled={checkingRexAlias === m.alias}
+                      onClick={() => void checkRexStatus(m.alias)}
+                      className="px-1.5 py-0.5 rounded border border-border bg-muted/40 hover:bg-muted text-[9.5px] text-foreground disabled:opacity-50"
+                    >
+                      {checkingRexAlias === m.alias ? "Checking…" : "Check Rex"}
+                    </button>
+                  )}
+                  <CopyButton
+                    text={buildMachineRexCommand(m)}
+                    label="Copy Rex"
+                    title={`Copy Rex connect command for ${m.alias}`}
+                    onCopied={() => notify(`Copied Rex command for ${m.alias}`)}
+                  />
                 </div>
 
                 {rexStatus && (
@@ -674,9 +549,6 @@ export function MachinesPanel({ notify, sendRaw, onMessage, activeRexBlock, open
                           <div className="flex items-center justify-between gap-1 flex-wrap">
                             <span className="font-mono text-[9.5px] text-foreground truncate">
                               {peer.name} ({peer.project})
-                              {peer.remoteTransport === "rex" && (
-                                <span className="ml-1 text-cyan-600 dark:text-cyan-400">[rex]</span>
-                              )}
                             </span>
                             <div className="flex items-center gap-1">
                               {peer.rexBlockId && sendRaw && (
@@ -688,7 +560,7 @@ export function MachinesPanel({ notify, sendRaw, onMessage, activeRexBlock, open
                                   {logsOpen ? "Hide logs" : "Logs"}
                                 </button>
                               )}
-                              {peer.remoteTransport === "rex" && (Boolean(activeRexBlock) || inRex) && sendRaw && (
+                              {(Boolean(activeRexBlock) || inRex) && sendRaw && (
                                 <button
                                   type="button"
                                   onClick={() => void triggerRexAttach(m.alias, peer, "split")}
@@ -701,9 +573,9 @@ export function MachinesPanel({ notify, sendRaw, onMessage, activeRexBlock, open
                               )}
                               <CopyButton
                                 text={peer.attachCommand}
-                                label={peer.remoteTransport === "rex" ? "Copy Rex" : "Copy SSH"}
-                                title={`Copy ${peer.remoteTransport === "rex" ? "Rex" : "SSH"} attach command for ${peer.name}`}
-                                onCopied={() => notify(`Copied attach command for ${peer.name}`)}
+                                label="Copy Rex"
+                                title={`Copy Rex attach command for ${peer.name}`}
+                                onCopied={() => notify(`Copied Rex attach command for ${peer.name}`)}
                               />
                             </div>
                           </div>

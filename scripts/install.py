@@ -1457,7 +1457,7 @@ def build_steps(prereqs: dict[str, bool]) -> list[Step]:
             ),
             Tool(
                 "rex",
-                "Rex CLI & server transport for remote machine peers",
+                "Rex server (includes rex CLI) required on both hub & remote machines for remote peers",
                 installed=rex_installed,
                 disabled=rex_disabled,
                 install_fn=install_rex,
