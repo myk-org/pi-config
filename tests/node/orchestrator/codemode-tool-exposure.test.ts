@@ -331,7 +331,7 @@ describe("Pi 1.6 tool exposure, namespaces, and annotations (#1451)", () => {
 
   it("advertises discoverable capabilities in namespace descriptions (#1922)", () => {
     const expected: Array<[keyof typeof TOOL_NAMESPACES, RegExp[]]> = [
-      ["coms", [/peer/i, /session/i, /reload/i]],
+      ["coms", [/peer and Pi session reload/i]],
       ["memory", [/reflect/i, /topics/i, /dream/i]],
       ["trail", [/refresh/i]],
       ["runtime", [/skill adoption/i, /review status/i]],
