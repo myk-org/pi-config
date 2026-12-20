@@ -8,6 +8,7 @@ import * as path from "node:path";
 import * as crypto from "node:crypto";
 import { createLogger } from "../shared/logger.js";
 import { resolveStorePath } from "../pitasks/task-store.js";
+import { WsHubRpcError, type WsHubClient } from "../shared/ws-hub-client.js";
 import { isPeerBusy, type PeerSandboxResources } from "./coms-registry-core.js";
 import type { PeerWorkloadCounts } from "./coms-workload.js";
 import { stripOriginMarker } from "./peer-text.js";
@@ -861,9 +862,25 @@ const MAX_INBOUND_TASKS = 20;
 /** Max length for task subject/description fields. */
 const MAX_TASK_FIELD_LEN = 2000;
 
+const WS_HUB_UNAVAILABLE_CODES = new Set([
+	"not_connected",
+	"peer_offline",
+	"connection_closed",
+	"unhandled_domain",
+	"send_failed",
+]);
+
+/** True when a `pi-ws-server` RPC error means the hub or target peer is unreachable (not a domain error). */
+export function isWsHubUnavailableError(err: unknown): boolean {
+	return err instanceof WsHubRpcError && WS_HUB_UNAVAILABLE_CODES.has(err.code);
+}
+
 /**
- * Auto-create tasks on a peer's task store via owned TaskStore API.
- * Runs on the SENDER side — writes into the exact store path the target peer reads.
+ * Auto-create tasks on a peer's task store.
+ * Primary transport: `pi-ws-server` `task.create` RPC when a connected `wsClient` and
+ * `targetSessionId` are available (works across native, Podman, and remote peers with zero
+ * local filesystem access). Falls back to direct TaskStore file writes only when the hub
+ * is unavailable during transition.
  */
 export async function createComsInboundTasks(
 	tasks: Array<{ subject: string; description: string }>,
@@ -871,28 +888,15 @@ export async function createComsInboundTasks(
 	targetSessionId: string,
 	targetCwd?: string,
 	targetStorePath?: string,
+	wsClient?: WsHubClient | null,
 ): Promise<number> {
-	log.debug("create_coms_inbound_tasks", { targetSessionId, hasStorePath: Boolean(targetStorePath), count: tasks?.length ?? 0 });
+	log.debug("create_coms_inbound_tasks", {
+		targetSessionId,
+		hasStorePath: Boolean(targetStorePath),
+		viaWsHub: Boolean(wsClient?.isConnected() && targetSessionId),
+		count: tasks?.length ?? 0,
+	});
 	if (!tasks || tasks.length === 0) return 0;
-
-	const storePath = targetStorePath || (
-		targetSessionId
-			? resolveStorePath(targetSessionId, { cwd: targetCwd, piTasks: undefined, taskScope: "session" })
-			: undefined
-	);
-	if (!storePath) {
-		log.debug("create_coms_inbound_tasks_skipped", { reason: "store_path_unresolved", hasSessionId: Boolean(targetSessionId) });
-		return 0;
-	}
-
-	let createTasksAtStorePath: ((path: string, defs: any[]) => any[]) | undefined;
-	try {
-		createTasksAtStorePath = (await loadPitasks()).createTasksAtStorePath;
-	} catch (error) {
-		log.error("create_coms_inbound_tasks_import_failed", { storePath, error: error instanceof Error ? error.message : String(error) });
-		return 0;
-	}
-	if (!createTasksAtStorePath) return 0;
 
 	const defs: Array<{ subject: string; description: string; createdBy: any; metadata?: Record<string, any> }> = [];
 	const capped = tasks.slice(0, MAX_INBOUND_TASKS);
@@ -913,6 +917,52 @@ export async function createComsInboundTasks(
 		});
 	}
 	if (defs.length === 0) return 0;
+
+	if (wsClient?.isConnected() && targetSessionId) {
+		try {
+			const res = await wsClient.rpc<{ created?: unknown[] }>(
+				"task",
+				"create",
+				{ tasks: defs },
+				{ targetSessionId },
+			);
+			return Array.isArray(res?.created) ? res.created.length : defs.length;
+		} catch (error) {
+			if (!isWsHubUnavailableError(error)) {
+				log.error("create_coms_inbound_tasks_rpc_failed", {
+					targetSessionId,
+					count: defs.length,
+					error: error instanceof Error ? error.message : String(error),
+				});
+				return 0;
+			}
+			log.warn("create_coms_inbound_tasks_ws_fallback", {
+				targetSessionId,
+				code: (error as WsHubRpcError).code,
+				error: error instanceof Error ? error.message : String(error),
+			});
+		}
+	}
+
+	const storePath = targetStorePath || (
+		targetSessionId
+			? resolveStorePath(targetSessionId, { cwd: targetCwd, piTasks: undefined, taskScope: "session" })
+			: undefined
+	);
+	if (!storePath) {
+		log.debug("create_coms_inbound_tasks_skipped", { reason: "store_path_unresolved", hasSessionId: Boolean(targetSessionId) });
+		return 0;
+	}
+
+	let createTasksAtStorePath: ((path: string, defs: any[]) => any[]) | undefined;
+	try {
+		createTasksAtStorePath = (await loadPitasks()).createTasksAtStorePath;
+	} catch (error) {
+		log.error("create_coms_inbound_tasks_import_failed", { storePath, error: error instanceof Error ? error.message : String(error) });
+		return 0;
+	}
+	if (!createTasksAtStorePath) return 0;
+
 	try {
 		return createTasksAtStorePath(storePath, defs).length;
 	} catch (error) {

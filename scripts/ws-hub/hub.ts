@@ -107,6 +107,8 @@ export interface WsHubHttpContext {
 
 export interface WsHubDomainHandler {
   readonly domain: WsHubDomain;
+  /** Opt in to intercepting targeted RPCs (`req.targetSessionId`) before hub direct forwarding. */
+  readonly handlesTargetedRpc?: boolean;
   onRpc?(ctx: WsHubRpcContext, req: WsHubRpcRequestMessage): Promise<unknown> | unknown;
   /** Return `true` to indicate the handler handled broadcasting and suppress raw hub echo. */
   onEvent?(ctx: WsHubEventContext, ev: WsHubEventMessage): boolean | void;
@@ -538,7 +540,8 @@ export function createWsHub(opts: WsHubOptions = {}): WsHub {
     meta: WsHubConnectionMeta,
     req: WsHubRpcRequestMessage,
   ): Promise<void> {
-    if (typeof req.targetSessionId === "string" && req.targetSessionId.length > 0) {
+    const handler = handlers.get(req.domain);
+    if (typeof req.targetSessionId === "string" && req.targetSessionId.length > 0 && !handler?.handlesTargetedRpc) {
       try {
         const result = await forwardToPeer(
           req.targetSessionId,
@@ -569,7 +572,6 @@ export function createWsHub(opts: WsHubOptions = {}): WsHub {
       return;
     }
 
-    const handler = handlers.get(req.domain);
     if (handler?.onRpc) {
       const ctx: WsHubRpcContext = {
         callerRole,

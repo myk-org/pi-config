@@ -28,9 +28,12 @@ import {
 	publishTaskTelemetryActive,
 	publishedTaskTelemetryActive,
 	publishedWorkloadSources,
+	publishedWsHubClient,
+	registerWsHubRpcHandler,
 	resolveBridgeSessionKey,
 	type TaskTelemetryActiveCallback,
 } from "../shared/session-bridge.js";
+import type { WsHubRpcHandler } from "../shared/ws-hub-client.js";
 import { openTasksOverlay } from "./tasks-ui.js";
 import {
 	COMPLETION_NOTE_MAX,
@@ -282,6 +285,180 @@ export function deleteTaskForSession(sessionId: string, taskId: string, targetCw
 	return deleteTaskAtStorePath(requireSessionStorePath(sessionId, targetCwd), taskId);
 }
 
+function makeTaskRpcError(code: string, message: string): Error & { code: string } {
+	const err = new Error(message) as Error & { code: string };
+	err.code = code;
+	return err;
+}
+
+function isComsTaskOwner(createdBy: any, callerSession: unknown): boolean {
+	return (
+		typeof callerSession === "string" &&
+		callerSession.length > 0 &&
+		createdBy?.type === "coms" &&
+		createdBy?.session === callerSession
+	);
+}
+
+const VALID_TASK_SORT_ORDERS = new Set(["id", "status", "recent", "oldest"]);
+
+/**
+ * Create `task.{create,list,get,update,delete}` RPC handlers backed by a live `TaskStore`.
+ * Registered on the session's `pi-ws-server` peer connection via `session-bridge.ts`.
+ */
+export function createSessionTaskRpcHandlers(opts: {
+	getStore: () => TaskStore | null;
+	getScopeId: () => string;
+	isTasksDisabled?: () => boolean;
+	onStatusChange?: (taskId: string, active: boolean) => void;
+	runMutation?: <T>(fn: () => T) => T;
+}): Record<"create" | "list" | "get" | "update" | "delete", WsHubRpcHandler> {
+	const runMutation = opts.runMutation ?? (<T>(fn: () => T) => fn());
+	const requireStore = (): TaskStore => {
+		if (opts.isTasksDisabled?.()) {
+			throw makeTaskRpcError("tasks_disabled", "Tasks are disabled on this session (PI_TASKS=off)");
+		}
+		const s = opts.getStore();
+		if (!s) {
+			throw makeTaskRpcError("store_unavailable", "Task store is unavailable on this session");
+		}
+		return s;
+	};
+
+	return {
+		list: (params) => {
+			const s = requireStore();
+			const rawSort = typeof params?.sortOrder === "string" ? params.sortOrder : "id";
+			const sortOrder = VALID_TASK_SORT_ORDERS.has(rawSort)
+				? (rawSort as "id" | "status" | "recent" | "oldest")
+				: "id";
+			return { tasks: s.list(sortOrder) };
+		},
+
+		get: (params) => {
+			const s = requireStore();
+			const taskId = typeof params?.taskId === "string" ? params.taskId.trim() : "";
+			if (!taskId) throw makeTaskRpcError("invalid_params", "task.get requires a non-empty taskId");
+			const task = s.get(taskId) ?? null;
+			if (!task) return { task: null };
+			const openBlockedBy =
+				Array.isArray(task.blockedBy) && task.blockedBy.length > 0
+					? task.blockedBy.filter((bid) => {
+							const blocker = s.get(bid);
+							return !blocker || blocker.status !== "completed";
+						})
+					: [];
+			return { task, openBlockedBy };
+		},
+
+		create: (params) => {
+			const s = requireStore();
+			const defaultCreatedBy = { type: "local" as const, origin: "system", session: "", project: "" };
+			const rawTasks = Array.isArray(params?.tasks) ? params.tasks : null;
+			if (rawTasks && rawTasks.length > 0) {
+				const defs = rawTasks.map((t: any) => {
+					const subject = typeof t?.subject === "string" ? t.subject.trim() : "";
+					if (!subject) throw makeTaskRpcError("invalid_params", "Each task requires a non-empty subject");
+					return {
+						subject,
+						description: typeof t?.description === "string" ? t.description : "",
+						createdBy: t?.createdBy && typeof t.createdBy === "object" ? t.createdBy : defaultCreatedBy,
+						...(Array.isArray(t?.blockedBy) ? { blockedBy: t.blockedBy.map(String) } : {}),
+						...(typeof t?.activeForm === "string" ? { activeForm: t.activeForm } : {}),
+						...(t?.metadata && typeof t.metadata === "object" && !Array.isArray(t.metadata) ? { metadata: t.metadata } : {}),
+						...(t?.assignee === "user" || t?.assignee === "llm" ? { assignee: t.assignee } : {}),
+					};
+				});
+				const created = runMutation(() => s.createTasks(defs));
+				return { created, task: created[0] ?? null, tasks: s.list() };
+			}
+			const subject = typeof params?.subject === "string" ? params.subject.trim() : "";
+			if (!subject) throw makeTaskRpcError("invalid_params", "task.create requires subject or non-empty tasks[]");
+			const createdBy =
+				params?.createdBy && typeof params.createdBy === "object" ? (params.createdBy as any) : defaultCreatedBy;
+			const created = runMutation(() =>
+				s.createTasks([
+					{
+						subject,
+						description: typeof params?.description === "string" ? params.description : "",
+						createdBy,
+						...(Array.isArray(params?.blockedBy) ? { blockedBy: params.blockedBy.map(String) } : {}),
+						...(typeof params?.activeForm === "string" ? { activeForm: params.activeForm } : {}),
+						...(params?.metadata && typeof params.metadata === "object" && !Array.isArray(params.metadata)
+							? { metadata: params.metadata as Record<string, any> }
+							: {}),
+						...(params?.assignee === "user" || params?.assignee === "llm" ? { assignee: params.assignee } : {}),
+					},
+				]),
+			);
+			return { created, task: created[0] ?? null, tasks: s.list() };
+		},
+
+		update: (params) => {
+			const s = requireStore();
+			const taskId = typeof params?.taskId === "string" ? params.taskId.trim() : "";
+			if (!taskId) throw makeTaskRpcError("invalid_params", "task.update requires a non-empty taskId");
+			const fields =
+				params?.fields && typeof params.fields === "object" && !Array.isArray(params.fields)
+					? (params.fields as Record<string, any>)
+					: null;
+			if (!fields) throw makeTaskRpcError("invalid_params", "task.update requires a fields object");
+
+			const existing = s.get(taskId);
+			if (!existing) throw makeTaskRpcError("not_found", `Task #${taskId} not found`);
+			if (params?.enforceOwnership === true && !isComsTaskOwner(existing.createdBy, params?.callerSession)) {
+				throw makeTaskRpcError("ownership_denied", "Ownership denied — can only update tasks you created");
+			}
+			if (params?.blockInProgress === true && existing.status === "in_progress") {
+				return { blocked: true, reason: "in_progress", task: existing };
+			}
+			guardPeerTaskTransition(existing.assignee, opts.getScopeId(), taskId, fields);
+			const result = runMutation(() => s.update(taskId, fields));
+			if (result.changedFields.includes("status")) {
+				opts.onStatusChange?.(taskId, fields.status === "in_progress");
+			}
+			return {
+				task: result.task ?? null,
+				changedFields: result.changedFields,
+				warnings: result.warnings,
+				tasks: s.list(),
+			};
+		},
+
+		delete: (params) => {
+			const s = requireStore();
+			if (Array.isArray(params?.taskIds) && params.taskIds.length > 0) {
+				const ids = params.taskIds.map((id) => String(id).trim()).filter(Boolean);
+				if (ids.length === 0) throw makeTaskRpcError("invalid_params", "task.delete requires non-empty taskIds");
+				if (params?.enforceOwnership === true) {
+					for (const id of ids) {
+						const existing = s.get(id);
+						if (existing && !isComsTaskOwner(existing.createdBy, params?.callerSession)) {
+							throw makeTaskRpcError("ownership_denied", `Ownership denied — can only delete tasks you created (#${id})`);
+						}
+					}
+				}
+				const deletedCount = runMutation(() => s.deleteTasks(ids));
+				for (const id of ids) opts.onStatusChange?.(id, false);
+				return { deletedCount, taskIds: ids, tasks: s.list() };
+			}
+			const taskId = typeof params?.taskId === "string" ? params.taskId.trim() : "";
+			if (!taskId) throw makeTaskRpcError("invalid_params", "task.delete requires taskId or taskIds[]");
+			const existing = s.get(taskId);
+			if (!existing) throw makeTaskRpcError("not_found", `Task #${taskId} not found`);
+			if (params?.enforceOwnership === true && !isComsTaskOwner(existing.createdBy, params?.callerSession)) {
+				throw makeTaskRpcError("ownership_denied", "Ownership denied — can only delete tasks you created");
+			}
+			if (params?.blockInProgress === true && existing.status === "in_progress") {
+				return { blocked: true, reason: "in_progress", task: existing };
+			}
+			const deleted = runMutation(() => s.delete(taskId));
+			if (deleted) opts.onStatusChange?.(taskId, false);
+			return { deleted, taskId, tasks: s.list() };
+		},
+	};
+}
+
 function normalizeTaskRefId(raw: unknown): string | null {
 	const id = typeof raw === "string"
 		? raw.trim()
@@ -432,9 +609,29 @@ export default function (pi: ExtensionAPI) {
 		}
 	}
 
+	let suppressWsHubBroadcastDepth = 0;
+
 	const onStoreChange = () => {
 		widget.update();
 		broadcastTasks();
+		if (suppressWsHubBroadcastDepth === 0) {
+			const wsClient = publishedWsHubClient(bridgeSessionKey);
+			if (wsClient?.isConnected()) {
+				const sid = bridgeSessionKey !== DEFAULT_BRIDGE_SESSION_KEY ? bridgeSessionKey : undefined;
+				wsClient.send({
+					type: "event",
+					domain: "task",
+					event: "task.changed",
+					...(sid ? { sessionId: sid } : {}),
+					payload: {
+						...(sid ? { sessionId: sid } : {}),
+						action: "sync",
+						tasks: store.list().filter((t: any) => t.status !== "deleted"),
+					},
+					ts: new Date().toISOString(),
+				});
+			}
+		}
 		const nextFp = openTasksFingerprint(store.list());
 		if (nextFp !== lastOpenTasksFingerprint) {
 			lastOpenTasksFingerprint = nextFp;
@@ -448,7 +645,29 @@ export default function (pi: ExtensionAPI) {
 	// concurrent sessions in pi-sidecar never clobber each other's store or telemetry callback.
 	let unregisterTaskStore: (() => void) | null = null;
 	let unregisterTaskTelemetry: (() => void) | null = null;
+	let unregisterWsHubTaskRpcs: Array<() => void> = [];
 	const getLiveStore = () => (shuttingDown ? null : store);
+	const taskRpcHandlers = createSessionTaskRpcHandlers({
+		getStore: getLiveStore,
+		getScopeId: () => bridgeSessionKey,
+		isTasksDisabled: () => piTasks === "off",
+		onStatusChange: (taskId, active) => {
+			if (!shuttingDown) widget.setActiveTask(taskId, active);
+		},
+		runMutation: (fn) => {
+			suppressWsHubBroadcastDepth++;
+			try {
+				return fn();
+			} finally {
+				suppressWsHubBroadcastDepth--;
+			}
+		},
+	});
+	const clearWsHubTaskRpcs = (): void => {
+		for (const unsub of unregisterWsHubTaskRpcs.splice(0)) {
+			try { unsub(); } catch {}
+		}
+	};
 	const onTelemetryActive: TaskTelemetryActiveCallback = (taskId, active = true) => {
 		log.debug("task_telemetry_active_bridged", { taskId, active, hasWidget: Boolean(!shuttingDown && widget) });
 		if (!shuttingDown) widget.setActiveTask(taskId, active);
@@ -461,12 +680,16 @@ export default function (pi: ExtensionAPI) {
 			bridgeSessionKey !== DEFAULT_BRIDGE_SESSION_KEY
 				? bridgeSessionKey
 				: resolvedKey;
-		if (unregisterTaskStore && unregisterTaskTelemetry && nextKey === bridgeSessionKey) return;
+		if (unregisterTaskStore && unregisterTaskTelemetry && unregisterWsHubTaskRpcs.length > 0 && nextKey === bridgeSessionKey) return;
 		unregisterTaskStore?.();
 		unregisterTaskTelemetry?.();
+		clearWsHubTaskRpcs();
 		bridgeSessionKey = nextKey;
 		unregisterTaskStore = publishTaskStore(getLiveStore, bridgeSessionKey);
 		unregisterTaskTelemetry = publishTaskTelemetryActive(onTelemetryActive, bridgeSessionKey);
+		for (const [method, handler] of Object.entries(taskRpcHandlers)) {
+			unregisterWsHubTaskRpcs.push(registerWsHubRpcHandler("task", method, handler, bridgeSessionKey));
+		}
 	};
 	syncTaskBridge();
 	const instanceId = Math.random().toString(36).slice(2, 8);
@@ -867,6 +1090,7 @@ export default function (pi: ExtensionAPI) {
 		unregisterTaskStore = null;
 		unregisterTaskTelemetry?.();
 		unregisterTaskTelemetry = null;
+		clearWsHubTaskRpcs();
 		turnTaskRefs.clear();
 		if (gcTimer) { clearInterval(gcTimer); gcTimer = null; }
 		if (reminderTimer) { clearInterval(reminderTimer); reminderTimer = null; }

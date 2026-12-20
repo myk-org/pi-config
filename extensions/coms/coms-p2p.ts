@@ -21,7 +21,7 @@ import { Type } from "typebox";
 import { assertMinPiVersionOnLoad } from "../shared/pi-version.js";
 import { applyExtensionDefaults } from "./themeMap.js";
 import {
-	buildBundledContent, buildComsPeersPayload, ulid, hexFg, isValidHex, fallbackColor, comsParseYamlFrontmatter as parseFrontmatter, nowIso, abbreviateModel, findSystemPromptPath, readFrontmatterFromArgv, readTaskSummary, buildInboundContent, renderQueuePart, formatQueueStr, formatComsResponseText, formatComsResponseType, formatComsResponseBody, formatComsInboundType, sanitizeComsName, createComsInboundTasks, resolvePeerTaskStorePath, shouldEvictOnLeaving, shouldAnnouncePeerLeft, isSessionStillRegistered, FALLBACK_PALETTE, type TasksSummary, insertInboundByPriority, shouldAcceptSteer, summarizeBroadcast, formatBusyStr, selectSenderBundle, deadPeerCardIds, isPeerTaskCreator, isPeerCardActive, countUnfinishedComsOriginTasks, type BroadcastTargetResult, resolvePromptOrigin, receivedPromptOrigin, type PromptOrigin, loadPitasks, summarizeTaskList, getComsOriginTask, getComsOriginTasks,
+	buildBundledContent, buildComsPeersPayload, ulid, hexFg, isValidHex, fallbackColor, comsParseYamlFrontmatter as parseFrontmatter, nowIso, abbreviateModel, findSystemPromptPath, readFrontmatterFromArgv, readTaskSummary, buildInboundContent, renderQueuePart, formatQueueStr, formatComsResponseText, formatComsResponseType, formatComsResponseBody, formatComsInboundType, sanitizeComsName, createComsInboundTasks, isWsHubUnavailableError, resolvePeerTaskStorePath, shouldEvictOnLeaving, shouldAnnouncePeerLeft, isSessionStillRegistered, FALLBACK_PALETTE, type TasksSummary, insertInboundByPriority, shouldAcceptSteer, summarizeBroadcast, formatBusyStr, selectSenderBundle, deadPeerCardIds, isPeerTaskCreator, isPeerCardActive, countUnfinishedComsOriginTasks, type BroadcastTargetResult, resolvePromptOrigin, receivedPromptOrigin, type PromptOrigin, loadPitasks, summarizeTaskList, getComsOriginTask, getComsOriginTasks,
 	COMS_INBOUND_CUSTOM_TYPE, COMS_RESPONSE_CUSTOM_TYPE, COMS_PEER_JOINED_CUSTOM_TYPE, COMS_PEER_LEFT_CUSTOM_TYPE, COMS_PEER_STALLED_CUSTOM_TYPE,
 	type ComsInboundDetails, type ComsResponseDetails, type ComsPeerEventDetails, type ComsPeerCard,
 } from "./coms-shared.js";
@@ -63,9 +63,11 @@ import {
 	publishHasBusyComsPeers,
 	publishedTaskStore,
 	publishedWorkloadSources,
+	publishedWsHubClient,
 	resolveBridgeSessionKey,
 	shouldDeferForMalformedRecovery,
 } from "../shared/session-bridge.js";
+import type { WsHubClient } from "../shared/ws-hub-client.js";
 import { sanitizePeerText, stripOriginMarker } from "./peer-text.js";
 import { isLiveExtensionCtx } from "../shared/live-ctx.js";
 import {
@@ -4336,93 +4338,85 @@ Do not respond to this message.`;
 		return hit;
 	}
 
-	/** #1080: resolve a peer's TaskStore file path or fail explicitly — never fall back to coms_session_id. */
-	function requirePeerTaskStorePath(target: RegistryEntry): string {
-		const storePath = resolvePeerTaskStorePath(target);
-		if (!storePath) {
-			log.error("peer_task_store_unavailable", {
-				peer: target.name,
-				comsSessionId: target.coms_session_id,
-				hasPiSessionId: Boolean(target.pi_session_id),
-				advertisedStorePath: target.task_store_path ?? null,
-			});
-			throw new Error(`peer "${target.name}" has no addressable task store (missing pi_session_id or tasks disabled)`);
-		}
-		return storePath;
+	/** Resolve this session's connected `pi-ws-server` client via `session-bridge.ts`. */
+	function resolveSessionWsHubClient(): WsHubClient | null {
+		const sessionKey =
+			identity?.pi_session_id?.trim() ||
+			(currentCtx ? resolveBridgeSessionKey(currentCtx) : DEFAULT_BRIDGE_SESSION_KEY);
+		const exact = publishedWsHubClient(sessionKey);
+		if (exact) return exact;
+		return sessionKey !== DEFAULT_BRIDGE_SESSION_KEY ? publishedWsHubClient() : null;
 	}
 
-	/** #1080: query a peer's live in-memory TaskStore over its socket via task_manage(list).
-	 *  Required when an older peer lacks task_store_path in its registry entry, so reading a
-	 *  guessed session file on disk cannot prove the peer's TaskStore reads that file. */
-	async function requestPeerTaskListOverSocket(target: RegistryEntry): Promise<any[]> {
-		if (!identity) throw new Error("coms not initialised");
-		if (!target.endpoint) {
-			log.error("peer_task_manage_list_no_endpoint", { peer: target.name, comsSessionId: target.coms_session_id });
-			throw new Error(`peer "${target.name}" has no task_store_path and no live endpoint to confirm tasks`);
+	/**
+	 * Primary peer-task transport (#1890): invoke `task.{create,list,get,update,delete}`
+	 * on `pi-ws-server`, which forwards to the owning peer's live `TaskStore`.
+	 * Returns `{ ok: false }` only when the hub or target peer is unreachable on WS
+	 * (never swallowing domain errors like `not_found`, `ownership_denied`, or `tasks_disabled`).
+	 */
+	async function tryPeerTaskRpc<T>(
+		target: RegistryEntry,
+		method: "create" | "list" | "get" | "update" | "delete",
+		params?: Record<string, unknown>,
+		opts?: { timeoutMs?: number },
+	): Promise<{ ok: true; result: T } | { ok: false; reason: string }> {
+		const wsClient = resolveSessionWsHubClient();
+		const targetSessionId = typeof target.pi_session_id === "string" ? target.pi_session_id.trim() : "";
+		if (!wsClient?.isConnected()) {
+			return { ok: false, reason: "ws_hub_not_connected" };
 		}
-		const timeoutMs = getSetting(identity.cwd, "coms_probe_timeout_ms");
-		const msg_id = ulid();
-		let resolveReply!: (value: { response?: any; error?: string | null }) => void;
-		const replyPromise = new Promise<{ response?: any; error?: string | null }>((res) => {
-			resolveReply = res;
-		});
-		const timer = setTimeout(() => {
-			pendingReplies.delete(msg_id);
-			// Resolve, never reject: this timer can fire while sendEnvelope is still in flight,
-			// and an unawaited rejection would surface as an unhandled rejection instead of the
-			// documented failure.
-			resolveReply({ error: `timed out waiting for task_manage list from "${target.name}"` });
-		}, timeoutMs);
-		try { (timer as any).unref?.(); } catch { /* ignore */ }
-		pendingReplies.set(msg_id, {
-			internal: true,
-			resolve: resolveReply,
-			timer,
-			target_name: target.name,
-			created_at: nowIso(),
-		});
+		if (!targetSessionId) {
+			return { ok: false, reason: "missing_pi_session_id" };
+		}
 		try {
-			await sendEnvelope(target.endpoint, {
-				type: "task_manage",
-				msg_id,
-				sender_session: identity.coms_session_id,
-				sender_endpoint: identity.endpoint,
-				sender_name: identity.name,
-				hops: 0,
-				timestamp: nowIso(),
-				action: "list",
+			const result = await wsClient.rpc<T>("task", method, params, {
+				targetSessionId,
+				...(opts?.timeoutMs ? { timeoutMs: opts.timeoutMs } : {}),
 			});
-			const reply = await replyPromise;
-			if (reply.error) {
-				throw new Error(reply.error);
+			return { ok: true, result };
+		} catch (err) {
+			if (isWsHubUnavailableError(err)) {
+				const code = (err as any)?.code ?? "ws_hub_unavailable";
+				log.warn("coms_task_ws_hub_fallback", {
+					op: method,
+					target: target.name,
+					targetSessionId,
+					code,
+					error: err instanceof Error ? err.message : String(err),
+				});
+				return { ok: false, reason: code };
 			}
-			if (!Array.isArray(reply.response)) {
-				throw new Error("invalid task_manage list response");
-			}
-			log.debug("peer_task_manage_listed", { peer: target.name, count: reply.response.length });
-			return reply.response;
-		} catch (error) {
-			clearTimeout(timer);
-			pendingReplies.delete(msg_id);
-			const reason = error instanceof Error ? error.message : String(error);
-			log.error("peer_task_manage_list_failed", { peer: target.name, error: reason });
-			throw new Error(`peer "${target.name}" did not confirm live TaskStore via task_manage: ${reason}`);
+			throw err;
 		}
 	}
 
-	/** #1080: shared peer task read path used by both coms_task_list and coms_tasks_create post-write verification. */
-	async function listPeerTasksByTarget(targetOrRef: string | RegistryEntry): Promise<{ target: RegistryEntry; storePath: string; tasks: any[] }> {
-		const target = typeof targetOrRef === "string" ? await resolveLiveTarget(targetOrRef) : targetOrRef;
-		const storePath = requirePeerTaskStorePath(target);
-		if (!target.task_store_path) {
-			const tasks = await requestPeerTaskListOverSocket(target);
-			log.debug("peer_tasks_listed", { peer: target.name, storePath, source: "task_manage_rpc", count: tasks.length });
-			return { target, storePath, tasks };
+	function formatPeerTaskRpcError(target: RegistryEntry, reason: string): string {
+		if (
+			reason === "ws_hub_not_connected" ||
+			reason === "not_connected" ||
+			reason === "connection_closed" ||
+			reason === "ws_hub_unavailable"
+		) {
+			return "pi-ws-server is not running — run /pi-ws start";
 		}
-		const { listTasksAtStorePath } = await loadPitasks();
-		const tasks = listTasksAtStorePath(storePath) || [];
-		log.debug("peer_tasks_listed", { peer: target.name, storePath, source: "store_path", count: tasks.length });
-		return { target, storePath, tasks };
+		if (reason === "missing_pi_session_id") {
+			return `peer "${target.name}" has no pi_session_id registered on pi-ws-server`;
+		}
+		return `pi-ws-server task RPC failed for "${target.name}" (${reason}) — ensure pi-ws-server is running (/pi-ws status)`;
+	}
+
+	/** #1890: shared peer task read path — strictly over `pi-ws-server` `task.*` RPC (zero local-disk fallback). */
+	async function listPeerTasksByTarget(
+		targetOrRef: string | RegistryEntry,
+	): Promise<{ target: RegistryEntry; tasks: any[]; transport: "ws-hub" }> {
+		const target = typeof targetOrRef === "string" ? await resolveLiveTarget(targetOrRef) : targetOrRef;
+		const rpcRes = await tryPeerTaskRpc<{ tasks?: any[] }>(target, "list", {});
+		if (!rpcRes.ok) {
+			throw new Error(formatPeerTaskRpcError(target, rpcRes.reason));
+		}
+		const tasks = Array.isArray(rpcRes.result?.tasks) ? rpcRes.result.tasks : [];
+		log.debug("peer_tasks_listed", { peer: target.name, source: "ws_hub_rpc", count: tasks.length });
+		return { target, tasks, transport: "ws-hub" };
 	}
 
 	/** Shared prompt delivery (#924 §2): builds the envelope (with the sender's
@@ -4453,13 +4447,12 @@ Do not respond to this message.`;
 			throw new Error(`coms: hop limit reached (${hops} >= ${maxHops})`);
 		}
 		const msg_id = ulid();
-		// Append sender's active tasks for this peer to the prompt
+		// Append sender's active tasks for this peer to the prompt via `pi-ws-server` RPC only.
 		let promptText = params.prompt;
-		const reminderStorePath = resolvePeerTaskStorePath(target);
-		if (reminderStorePath) {
-			try {
-				const { listTasksAtStorePath } = await loadPitasks();
-				const allTasks = listTasksAtStorePath(reminderStorePath) || [];
+		try {
+			const rpcList = await tryPeerTaskRpc<{ tasks?: any[] }>(target, "list", {}, { timeoutMs: 3_000 });
+			const allTasks = rpcList.ok && Array.isArray(rpcList.result?.tasks) ? rpcList.result.tasks : null;
+			if (allTasks) {
 				const myTasks = allTasks.filter((t: any) =>
 					(t.status === "pending" || t.status === "in_progress") &&
 					t.createdBy?.session === identity!.coms_session_id
@@ -4469,13 +4462,13 @@ Do not respond to this message.`;
 					promptText += `\n\n---\nReminder - Tasks assigned to you by ${identity!.name}:\n${taskLines}`;
 					log.debug("outbound_task_reminder_attached", { msg_id, target: target.name, count: myTasks.length });
 				}
-			} catch (error) {
-				log.debug("outbound_task_reminder_skipped", {
-					msg_id,
-					target: target.name,
-					error: error instanceof Error ? error.message : String(error),
-				});
 			}
+		} catch (error) {
+			log.debug("outbound_task_reminder_skipped", {
+				msg_id,
+				target: target.name,
+				error: error instanceof Error ? error.message : String(error),
+			});
 		}
 		const env: PromptEnvelope = {
 			type: "prompt",
@@ -4554,9 +4547,10 @@ Do not respond to this message.`;
 		if (params.userAuthored !== true) comsSendCalledThisTurn.add(target.coms_session_id);
 
 		if (params.tasks && params.tasks.length > 0 && target.coms_session_id) {
-			const autoStorePath = resolvePeerTaskStorePath(target);
-			if (!autoStorePath) {
-				log.error("tasks_auto_create_skipped", { msg_id, target: target.name, reason: "peer_task_store_unavailable" });
+			const wsClient = resolveSessionWsHubClient();
+			const hasWsRoute = Boolean(wsClient?.isConnected() && target.pi_session_id?.trim());
+			if (!hasWsRoute) {
+				log.error("tasks_auto_create_skipped", { msg_id, target: target.name, reason: "ws_hub_not_connected" });
 			} else {
 				try {
 					const count = await createComsInboundTasks(
@@ -4564,10 +4558,10 @@ Do not respond to this message.`;
 						{ sender_session: identity.coms_session_id, sender_name: identity.name, sender_endpoint: identity.endpoint },
 						target.pi_session_id ?? "",
 						target.cwd,
-						autoStorePath,
+						undefined,
+						wsClient,
 					);
 					if (count > 0) {
-						peerTaskStorePaths.set(target.coms_session_id, autoStorePath);
 						delegatedPeerSessions.add(target.coms_session_id);
 						evaluatePeerIdleWake(target.coms_session_id);
 						log.info("tasks_auto_created", msg_id, "to", target.name, "count", count);
@@ -5450,31 +5444,6 @@ Do not respond to this message.`;
 		},
 	});
 
-	async function loadMutablePeerTask(
-		storePath: string,
-		targetName: string,
-		taskId: string,
-		action: "delete" | "update",
-	): Promise<{ task: any } | { blocked: AgentToolResult<ComsTaskDeleteDetails> }> {
-		const { getTaskAtStorePath } = await loadPitasks();
-		const task = getTaskAtStorePath(storePath, taskId);
-		if (!task) {
-			throw new Error(action === "update" ? `Task #${taskId} not found on ${targetName}` : `Task #${taskId} not found`);
-		}
-		if (!isPeerTaskCreator(task.createdBy, identity?.coms_session_id)) {
-			throw new Error(`Ownership denied — can only ${action} tasks you created`);
-		}
-		if (task.status === "in_progress") {
-			return {
-				blocked: {
-					content: [{ type: "text" as const, text: `Cannot ${action} task #${taskId} — task is in_progress. Wait for the peer to finish.` }],
-					details: { blocked: true, reason: "in_progress" },
-				},
-			};
-		}
-		return { task };
-	}
-
 	registerPeerTool({
 		name: "coms_tasks_create",
 		label: "Coms Tasks Create",
@@ -5503,138 +5472,76 @@ Do not respond to this message.`;
 			if (identity.endpoint) meta.sender_endpoint = identity.endpoint;
 
 			try {
-				const storePath = requirePeerTaskStorePath(target);
-				const storeExistedBeforeWrite = fs.existsSync(storePath);
-				const { createTasksAtStorePath, deleteTaskAtStorePath, getTaskAtStorePath, listTasksAtStorePath, updateTaskAtStorePath } = await loadPitasks();
+				const taskDefs = params.tasks.map(t => ({
+					subject: t.subject,
+					description: t.description,
+					createdBy,
+					metadata: { ...meta },
+				}));
 
-				// Check if "Report completion to sender" already exists from this sender before mutating
-				const existingTasks = listTasksAtStorePath(storePath) || [];
+				// Route purely through pi-ws-server task.* RPC (zero local-disk fallback).
+				const rpcList = await tryPeerTaskRpc<{ tasks?: any[] }>(target, "list", {});
+				if (!rpcList.ok) {
+					throw new Error(formatPeerTaskRpcError(target, rpcList.reason));
+				}
+				const existingTasks = Array.isArray(rpcList.result?.tasks) ? rpcList.result.tasks : [];
 				const existingReport = existingTasks.find((t: any) =>
 					t.createdBy?.session === identity!.coms_session_id &&
 					t.subject === "Report completion to sender" &&
 					t.status !== "completed" && t.status !== "deleted"
 				);
 
-				let created: any[] = [];
-				let createdIds: string[] = [];
-				let createdReportTaskId = "";
-				let updatedReportTask: { id: string; addedBlockerIds: string[] } | null = null;
-
-				const rollbackCreatedTasks = (reason: unknown): void => {
-					if (createdIds.length === 0 && !createdReportTaskId && !updatedReportTask) return;
-					try {
-						for (const id of createdIds) {
-							deleteTaskAtStorePath(storePath, id);
-						}
-						if (createdReportTaskId) {
-							deleteTaskAtStorePath(storePath, createdReportTaskId);
-						}
-						if (updatedReportTask && updatedReportTask.addedBlockerIds.length > 0) {
-							// The deletes above already stripped our IDs from every blockedBy list under the
-							// store lock, so an unconditional array rewrite would only clobber blockers another
-							// writer added meanwhile. Rewrite (bounded compare-and-set) only if one of our IDs
-							// came back, and always recompute against the freshly read array.
-							const rollbackReportId = updatedReportTask.id;
-							const ourBlockerIds = new Set<string>(updatedReportTask.addedBlockerIds);
-							for (let attempt = 1; attempt <= 3; attempt++) {
-								const currentReport = getTaskAtStorePath(storePath, rollbackReportId);
-								if (!currentReport) break;
-								const snapshot: string[] = Array.isArray(currentReport.blockedBy) ? currentReport.blockedBy : [];
-								if (!snapshot.some((id) => ourBlockerIds.has(id))) break;
-								updateTaskAtStorePath(storePath, rollbackReportId, { blockedBy: snapshot.filter((id) => !ourBlockerIds.has(id)) });
-								const confirmedReport = getTaskAtStorePath(storePath, rollbackReportId);
-								const remaining: string[] = Array.isArray(confirmedReport?.blockedBy) ? confirmedReport.blockedBy : [];
-								if (!remaining.some((id) => ourBlockerIds.has(id))) break;
-								if (attempt === 3) log.warn("peer_report_rollback_unconfirmed", { taskId: rollbackReportId });
-								else log.warn("peer_report_rollback_retry", { attempt });
-							}
-						}
-						if (!storeExistedBeforeWrite) {
-							const remaining = listTasksAtStorePath(storePath) || [];
-							if (remaining.length === 0) {
-								try { fs.unlinkSync(storePath); } catch { /* ignore */ }
-							}
-						}
-						log.warn("coms_tasks_create_rolled_back", {
-							target: target.name,
-							storePath,
-							rolledBackIds: createdIds,
-							createdReportTaskId: createdReportTaskId || null,
-							restoredReportTaskId: updatedReportTask?.id ?? null,
-							reason: reason instanceof Error ? reason.message : String(reason),
-						});
-					} catch (rollbackErr: any) {
-						log.error("coms_tasks_create_rollback_failed", {
-							target: target.name,
-							storePath,
-							error: rollbackErr?.message ?? String(rollbackErr),
-						});
-					}
-				};
+				const createRes = await tryPeerTaskRpc<{ created?: any[] }>(target, "create", { tasks: taskDefs });
+				if (!createRes.ok) {
+					throw new Error(formatPeerTaskRpcError(target, createRes.reason));
+				}
+				const created: any[] = Array.isArray(createRes.result?.created) ? createRes.result.created : [];
+				const createdIds: string[] = created.map((t: any) => String(t.id));
 
 				try {
-					// Create all tasks in one batch
-					const taskDefs = params.tasks.map(t => ({
-						subject: t.subject,
-						description: t.description,
-						createdBy,
-						metadata: { ...meta },
-					}));
-					created = createTasksAtStorePath(storePath, taskDefs);
-					createdIds = created.map((t: any) => String(t.id));
-
-					let reportTaskId = "";
 					if (existingReport) {
 						const priorBlockedBy = Array.isArray(existingReport.blockedBy) ? [...existingReport.blockedBy] : [];
 						const newBlockedBy = [...new Set([...priorBlockedBy, ...createdIds])];
-						updateTaskAtStorePath(storePath, existingReport.id, { blockedBy: newBlockedBy });
-						reportTaskId = String(existingReport.id);
-						updatedReportTask = { id: reportTaskId, addedBlockerIds: createdIds.filter((id) => !priorBlockedBy.includes(id)) };
+						const updRes = await tryPeerTaskRpc(target, "update", {
+							taskId: String(existingReport.id),
+							fields: { blockedBy: newBlockedBy },
+							callerSession: identity!.coms_session_id,
+							enforceOwnership: true,
+							blockInProgress: false,
+						});
+						if (!updRes.ok) throw new Error(formatPeerTaskRpcError(target, updRes.reason));
 					} else {
-						const [reportTask] = createTasksAtStorePath(storePath, [{
-							subject: "Report completion to sender",
-							description: `When all tasks are done, use coms_send to report back to ${identity!.name}.`,
-							createdBy,
-							blockedBy: createdIds,
-							metadata: { ...meta },
-						}]);
-						reportTaskId = String(reportTask?.id ?? "");
-						createdReportTaskId = reportTaskId;
+						const repRes = await tryPeerTaskRpc<{ created?: any[] }>(target, "create", {
+							tasks: [{
+								subject: "Report completion to sender",
+								description: `When all tasks are done, use coms_send to report back to ${identity!.name}.`,
+								createdBy,
+								blockedBy: createdIds,
+								metadata: { ...meta },
+							}],
+						});
+						if (!repRes.ok) throw new Error(formatPeerTaskRpcError(target, repRes.reason));
 					}
-
-					// #1080: verify created tasks are persisted and visible through the exact read path
-					// coms_task_list uses before reporting success — never claim a silent false success.
-					if (!fs.existsSync(storePath)) {
-						throw new Error(`task store file was not persisted at ${storePath}`);
+				} catch (reportErr) {
+					if (createdIds.length > 0) {
+						try {
+							await tryPeerTaskRpc(target, "delete", {
+								taskIds: createdIds,
+								callerSession: identity!.coms_session_id,
+								enforceOwnership: true,
+							});
+						} catch (rollbackErr: any) {
+							log.error("coms_tasks_create_rpc_rollback_failed", {
+								target: target.name,
+								createdIds,
+								error: rollbackErr?.message ?? String(rollbackErr),
+							});
+						}
 					}
-					const verified = await listPeerTasksByTarget(params.target);
-					if (verified.storePath !== storePath) {
-						throw new Error(`write store (${storePath}) disagreed with read store (${verified.storePath})`);
-					}
-					const expectedTasks = new Map<string, string>(
-						created.map((t: any) => [String(t.id), String(t.subject)]),
-					);
-					if (reportTaskId) {
-						expectedTasks.set(reportTaskId, "Report completion to sender");
-					}
-					const visibleById = new Map(verified.tasks.map((t: any) => [String(t?.id), t]));
-					const missingIds = [...expectedTasks.entries()]
-						.filter(([id, subject]) => {
-							const found = visibleById.get(id);
-							return !found
-								|| found.subject !== subject
-								|| found.createdBy?.session !== identity!.coms_session_id;
-						})
-						.map(([id]) => id);
-					if (created.length !== params.tasks.length || missingIds.length > 0) {
-						throw new Error(`task write verification failed — missing task ID(s) on readback: ${missingIds.join(", ") || "count_mismatch"}`);
-					}
-				} catch (writeOrVerifyErr) {
-					rollbackCreatedTasks(writeOrVerifyErr);
-					throw writeOrVerifyErr;
+					throw reportErr;
 				}
+				const detailsExtra: Record<string, unknown> = { transport: "ws-hub" };
 
-				peerTaskStorePaths.set(target.coms_session_id, storePath);
 				delegatedPeerSessions.add(target.coms_session_id);
 				evaluatePeerIdleWake(target.coms_session_id);
 				log.info("coms_tasks_create", created.length, "tasks on", target.name);
@@ -5665,7 +5572,7 @@ Do not respond to this message.`;
 				const lines = created.map((t: any) => `#${t.id}: ${t.subject}`);
 				return {
 					content: [{ type: "text" as const, text: `Created ${created.length} tasks on ${target.name}:\n${lines.join("\n")}` }],
-					details: { target: target.name, count: created.length, taskIds: createdIds, storePath },
+					details: { target: target.name, count: created.length, taskIds: createdIds, ...detailsExtra },
 				};
 			} catch (e: any) {
 				log.error("coms_tasks_create_failed", { target: target.name, error: e?.message ?? String(e) });
@@ -5689,12 +5596,28 @@ Do not respond to this message.`;
 			const target = await resolveLiveTarget(params.target);
 
 			try {
-				const storePath = requirePeerTaskStorePath(target);
-				const loaded = await loadMutablePeerTask(storePath, target.name, params.task_id, "delete");
-				if ("blocked" in loaded) return loaded.blocked;
-				const { deleteTaskAtStorePath } = await loadPitasks();
-				const deleted = deleteTaskAtStorePath(storePath, params.task_id);
-				if (!deleted) throw new Error(`Task #${params.task_id} could not be deleted`);
+				const rpcRes = await tryPeerTaskRpc<{ deleted?: boolean; blocked?: boolean; reason?: string }>(
+					target,
+					"delete",
+					{
+						taskId: params.task_id,
+						callerSession: identity.coms_session_id,
+						enforceOwnership: true,
+						blockInProgress: true,
+					},
+				);
+				if (!rpcRes.ok) {
+					throw new Error(formatPeerTaskRpcError(target, rpcRes.reason));
+				}
+				if (rpcRes.result?.blocked) {
+					return {
+						content: [{ type: "text" as const, text: `Cannot delete task #${params.task_id} — task is in_progress. Wait for the peer to finish.` }],
+						details: { blocked: true, reason: "in_progress" },
+					};
+				}
+				if (!rpcRes.result?.deleted) {
+					throw new Error(`Task #${params.task_id} could not be deleted`);
+				}
 				log.info("coms_task_delete", params.task_id, "on", target.name);
 			} catch (e: any) {
 				log.error("coms_task_delete_failed", { target: target.name, taskId: params.task_id, error: e?.message ?? String(e) });
@@ -5722,13 +5645,18 @@ Do not respond to this message.`;
 			const resolvedTarget = await resolveLiveTarget(params.target);
 
 			try {
-				const { target, storePath, tasks } = await listPeerTasksByTarget(resolvedTarget);
+				const { target, tasks, transport } = await listPeerTasksByTarget(resolvedTarget);
 				log.debug("coms_task_list", target.name, "tasks", tasks.length);
 
 				if (tasks.length === 0) {
 					return {
 						content: [{ type: "text" as const, text: "No tasks found" }],
-						details: { target: target.name, count: 0, taskIds: [] as string[], storePath },
+						details: {
+							target: target.name,
+							count: 0,
+							taskIds: [] as string[],
+							transport,
+						},
 					};
 				}
 
@@ -5751,7 +5679,12 @@ Do not respond to this message.`;
 				});
 				return {
 					content: [{ type: "text" as const, text: lines.join("\n") }],
-					details: { target: target.name, count: sorted.length, taskIds: sorted.map((t: any) => String(t.id)), storePath },
+					details: {
+						target: target.name,
+						count: sorted.length,
+						taskIds: sorted.map((t: any) => String(t.id)),
+						transport,
+					},
 				};
 			} catch (e: any) {
 				log.error("coms_task_list_failed", { target: resolvedTarget.name, error: e?.message ?? String(e) });
@@ -5775,9 +5708,16 @@ Do not respond to this message.`;
 			const target = await resolveLiveTarget(params.target);
 
 			try {
-				const storePath = requirePeerTaskStorePath(target);
-				const { getTaskAtStorePath, listTasksAtStorePath } = await loadPitasks();
-				const task = getTaskAtStorePath(storePath, params.task_id);
+				const rpcRes = await tryPeerTaskRpc<{ task?: any; openBlockedBy?: string[] }>(target, "get", {
+					taskId: params.task_id,
+				});
+				if (!rpcRes.ok) {
+					throw new Error(formatPeerTaskRpcError(target, rpcRes.reason));
+				}
+				const task: any = rpcRes.result?.task ?? null;
+				const openBlockersList: string[] | null = Array.isArray(rpcRes.result?.openBlockedBy)
+					? rpcRes.result.openBlockedBy
+					: null;
 				if (!task) throw new Error(`Task #${params.task_id} not found on ${target.name}`);
 
 				log.debug("coms_task_get", target.name, "task", params.task_id);
@@ -5788,9 +5728,7 @@ Do not respond to this message.`;
 				if (task.owner) lines.push(`Owner: ${task.owner}`);
 				lines.push(`Description: ${desc}`);
 				if (task.blockedBy?.length > 0) {
-					const allTasks = listTasksAtStorePath(storePath) || [];
-					const taskById = new Map<string, any>(allTasks.map((t: any) => [String(t.id), t]));
-					const blockers = openTaskBlockers(task, (id) => taskById.get(id));
+					const blockers = openBlockersList ?? task.blockedBy;
 					if (blockers.length > 0) lines.push(`Blocked by: ${blockers.map((id: string) => "#" + id).join(", ")}`);
 				}
 				if (task.blocks?.length > 0) lines.push(`Blocks: ${task.blocks.map((id: string) => "#" + id).join(", ")}`);
@@ -5829,13 +5767,30 @@ Do not respond to this message.`;
 			const target = await resolveLiveTarget(params.target);
 
 			try {
-				const storePath = requirePeerTaskStorePath(target);
-				const loaded = await loadMutablePeerTask(storePath, target.name, params.task_id, "update");
-				if ("blocked" in loaded) return loaded.blocked;
-				const { updateTaskAtStorePath } = await loadPitasks();
-
 				const { target: _t, task_id: _tid, ...fields } = params;
-				const result = updateTaskAtStorePath(storePath, params.task_id, fields);
+				const rpcRes = await tryPeerTaskRpc<{
+					task?: any;
+					changedFields?: string[];
+					warnings?: string[];
+					blocked?: boolean;
+				}>(target, "update", {
+					taskId: params.task_id,
+					fields,
+					callerSession: identity.coms_session_id,
+					enforceOwnership: true,
+					blockInProgress: true,
+				});
+				if (!rpcRes.ok) {
+					throw new Error(formatPeerTaskRpcError(target, rpcRes.reason));
+				}
+				if (rpcRes.result?.blocked) {
+					return {
+						content: [{ type: "text" as const, text: `Cannot update task #${params.task_id} — task is in_progress. Wait for the peer to finish.` }],
+						details: { blocked: true, reason: "in_progress" },
+					};
+				}
+				const result: any = rpcRes.result;
+
 				const deletedByUpdate = fields.status === "deleted"
 					&& Array.isArray(result?.changedFields)
 					&& result.changedFields.includes("deleted");
