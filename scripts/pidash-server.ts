@@ -34,7 +34,7 @@ import { loadMergedDiscordEnv } from "../extensions/pidash/discord-config.ts";
 import { resolveVoiceSttConfig } from "../extensions/pidash/discord-voice.ts";
 import { createVoiceSessionTokenStore, createVoiceTranscribeRouter } from "../extensions/pidash/voice-route.ts";
 import { createAsyncDebugLogWriter, createDaemonServer, parseBindArgFromArgv, resolveUiDir } from "./daemon-shared.ts";
-import { collectUsage, createPidashApiRouter } from "./pidash-api.ts";
+import { collectUsage, createPidashApiRouter, type LiveTaskRecord } from "./pidash-api.ts";
 import { setupDiscordBot, type DiscordBotHandle } from "./pidash-discord.ts";
 import {
   authorizeSupervisedPeerBrowserAccess,
@@ -210,7 +210,9 @@ export async function startPidashServer(opts: StartPidashServerOptions = {}): Pr
   let comsSupervisionRecords: SupervisionRecord[] = [];
   let comsSpawnSlots: SpawnSlotReservation[] = [];
   let comsSpawnWaiters: SpawnSlotWaiter[] = [];
+  const liveSessionTasks = new Map<string, { project: string | null; cname: string | null; tasks: LiveTaskRecord[] }>();
   let hubHasComs = false;
+  let hubHasTask = false;
   const browserRemoteAddrMap = new WeakMap<any, string>();
 
   const hubClient = createWsHubClient({
@@ -457,6 +459,74 @@ export async function startPidashServer(opts: StartPidashServerOptions = {}): Pr
     getBind: () => listenAddress,
   });
 
+  function resolveSessionTaskMeta(sessionId: string): { project: string | null; cname: string | null } {
+    const existing = liveSessionTasks.get(sessionId);
+    const client = piClients.get(sessionId)?.session;
+    let peerRow: RegistryRow | undefined = liveComsPeers.get(sessionId);
+    if (!peerRow) {
+      for (const row of liveComsPeers.values()) {
+        if (row.piSessionId === sessionId) {
+          peerRow = row;
+          break;
+        }
+      }
+    }
+    const project = client?.comsProject ?? peerRow?.project ?? existing?.project ?? null;
+    const cname = client?.comsName ?? peerRow?.name ?? existing?.cname ?? null;
+    return { project, cname };
+  }
+
+  function getCachedLiveTasks(): LiveTaskRecord[] {
+    const out: LiveTaskRecord[] = [];
+    for (const [sessionId, entry] of liveSessionTasks.entries()) {
+      const meta = resolveSessionTaskMeta(sessionId);
+      const project = entry.project ?? meta.project;
+      const cname = entry.cname ?? meta.cname;
+      for (const task of entry.tasks) {
+        out.push({
+          ...task,
+          sessionId: task.sessionId ?? sessionId,
+          ...(project || task.project ? { project: task.project ?? project } : {}),
+          ...(cname || task.cname ? { cname: task.cname ?? cname } : {}),
+        });
+      }
+    }
+    return out;
+  }
+
+  function replaceSessionTasksSnapshot(
+    allTasks: LiveTaskRecord[],
+    touched?: Set<string> | null,
+  ): void {
+    const grouped = new Map<string, { project: string | null; cname: string | null; tasks: LiveTaskRecord[] }>();
+    for (const raw of allTasks) {
+      if (!raw || typeof raw !== "object") continue;
+      const sid = typeof raw.sessionId === "string" && raw.sessionId.trim() ? raw.sessionId.trim() : "";
+      if (!sid) continue;
+      let bucket = grouped.get(sid);
+      if (!bucket) {
+        const meta = resolveSessionTaskMeta(sid);
+        bucket = {
+          project: (typeof raw.project === "string" && raw.project.trim() ? raw.project.trim() : null) ?? meta.project,
+          cname: (typeof raw.cname === "string" && raw.cname.trim() ? raw.cname.trim() : null) ?? meta.cname,
+          tasks: [],
+        };
+        grouped.set(sid, bucket);
+      }
+      bucket.tasks.push(raw);
+    }
+    for (const [sid, bucket] of grouped.entries()) {
+      if (!touched?.has(sid)) {
+        liveSessionTasks.set(sid, bucket);
+      }
+    }
+    for (const existingSid of Array.from(liveSessionTasks.keys())) {
+      if (!grouped.has(existingSid) && !touched?.has(existingSid)) {
+        liveSessionTasks.delete(existingSid);
+      }
+    }
+  }
+
   const pidashApiDeps = {
     getPort: () => daemon.getPort(),
     getBind: () => listenAddress,
@@ -465,6 +535,35 @@ export async function startPidashServer(opts: StartPidashServerOptions = {}): Pr
     getSupervisionRecords: () => comsSupervisionRecords,
     getSpawnSlots: () => comsSpawnSlots,
     getSpawnWaiters: () => comsSpawnWaiters,
+    getLiveTasks: () => getCachedLiveTasks(),
+    fetchLiveTasks: async (query: {
+      session: string | null;
+      project: string | null;
+      assignee: "all" | "user" | "llm";
+      remoteCaller: boolean;
+    }): Promise<LiveTaskRecord[] | null> => {
+      if (!hubClient.isConnected() || !hubHasTask) return null;
+      try {
+        const res = await hubClient.rpc<{ tasks?: LiveTaskRecord[] }>(
+          "task",
+          "list",
+          {
+            ...(query.session ? { session: query.session } : {}),
+            ...(query.project ? { project: query.project } : {}),
+            assignee: query.assignee,
+          },
+          { timeoutMs: 3_000 },
+        );
+        return Array.isArray(res?.tasks) ? res.tasks : [];
+      } catch (err: any) {
+        serverLog.warn("hub_tasks_fetch_failed", {
+          session: query.session,
+          project: query.project,
+          error: err?.message ?? String(err),
+        });
+        return null;
+      }
+    },
     getBrowserCount: () => browserClients.size,
     getAsyncAgents: () => activeAsyncAgents.values(),
     getSyncAgents: () => Array.from(sessionSyncAgentsMap.values()).flat(),
@@ -686,6 +785,7 @@ export async function startPidashServer(opts: StartPidashServerOptions = {}): Pr
       hydrateGeneration++;
       clearHydrateRetry();
       activeComsFetchTouched = null;
+      activeTasksFetchTouched = null;
       hubClient.close();
       if (debugLogWriter) await debugLogWriter.flush();
     },
@@ -751,8 +851,10 @@ export async function startPidashServer(opts: StartPidashServerOptions = {}): Pr
   const HYDRATE_RETRY_BASE_MS = 250;
   let hydrateRetryTimer: ReturnType<typeof setTimeout> | null = null;
   let comsHydrateRetryTimer: ReturnType<typeof setTimeout> | null = null;
+  let tasksHydrateRetryTimer: ReturnType<typeof setTimeout> | null = null;
   let activeComsFetchTouched: Set<string> | null = null;
   let comsEventVersion = 0;
+  let activeTasksFetchTouched: Set<string> | null = null;
   let hydrateGeneration = 0;
 
   function clearComsHydrateRetry(): void {
@@ -762,12 +864,66 @@ export async function startPidashServer(opts: StartPidashServerOptions = {}): Pr
     }
   }
 
+  function clearTasksHydrateRetry(): void {
+    if (tasksHydrateRetryTimer) {
+      clearTimeout(tasksHydrateRetryTimer);
+      tasksHydrateRetryTimer = null;
+    }
+  }
+
   function clearHydrateRetry(): void {
     if (hydrateRetryTimer) {
       clearTimeout(hydrateRetryTimer);
       hydrateRetryTimer = null;
     }
     clearComsHydrateRetry();
+    clearTasksHydrateRetry();
+  }
+
+  async function hydrateTasks(gen: number, attempt = 0): Promise<void> {
+    if (!hubHasTask) {
+      liveSessionTasks.clear();
+      return;
+    }
+    const touched = new Set<string>();
+    activeTasksFetchTouched = touched;
+    try {
+      const taskSnap = await hubClient.rpc<{ tasks?: LiveTaskRecord[] }>("task", "list", { assignee: "all" });
+      if (gen !== hydrateGeneration) return;
+      clearTasksHydrateRetry();
+      replaceSessionTasksSnapshot(Array.isArray(taskSnap?.tasks) ? taskSnap.tasks : [], touched);
+    } catch (err: any) {
+      const detail = err?.message ?? String(err);
+      if (gen !== hydrateGeneration || !hubClient.isConnected()) {
+        serverLog.warn("hub_tasks_hydrate_failed", { attempt, error: detail });
+        return;
+      }
+      if (attempt < MAX_HYDRATE_RETRIES) {
+        const nextAttempt = attempt + 1;
+        const delayMs = HYDRATE_RETRY_BASE_MS * 2 ** attempt;
+        serverLog.warn("hub_tasks_hydrate_failed", {
+          attempt: nextAttempt,
+          maxRetries: MAX_HYDRATE_RETRIES,
+          retryInMs: delayMs,
+          error: detail,
+        });
+        clearTasksHydrateRetry();
+        tasksHydrateRetryTimer = setTimeout(() => {
+          tasksHydrateRetryTimer = null;
+          if (gen !== hydrateGeneration || !hubClient.isConnected()) return;
+          void hydrateTasks(gen, nextAttempt);
+        }, delayMs);
+        if (typeof tasksHydrateRetryTimer.unref === "function") tasksHydrateRetryTimer.unref();
+      } else {
+        serverLog.warn("hub_tasks_hydrate_failed_exhausted", {
+          attempts: attempt,
+          maxRetries: MAX_HYDRATE_RETRIES,
+          error: detail,
+        });
+      }
+    } finally {
+      if (activeTasksFetchTouched === touched) activeTasksFetchTouched = null;
+    }
   }
 
   async function hydrateComsPeers(gen: number, attempt = 0): Promise<void> {
@@ -908,7 +1064,7 @@ export async function startPidashServer(opts: StartPidashServerOptions = {}): Pr
         }
       }
 
-      await hydrateComsPeers(gen, 0);
+      await Promise.all([hydrateComsPeers(gen, 0), hydrateTasks(gen, 0)]);
       if (gen !== hydrateGeneration) return;
 
       hydratedOnce = true;
@@ -918,6 +1074,7 @@ export async function startPidashServer(opts: StartPidashServerOptions = {}): Pr
         asyncAgents: activeAsyncAgents.size,
         crons: sessionCronSnapshots.size,
         peers: liveComsPeers.size,
+        taskSessions: liveSessionTasks.size,
       });
     } catch (err: any) {
       const detail = err?.message ?? String(err);
@@ -952,6 +1109,35 @@ export async function startPidashServer(opts: StartPidashServerOptions = {}): Pr
   }
 
   function handleRuntimeEvent(ev: WsHubEventMessage): void {
+    if (ev.domain === "task" && ev.event === "task.changed") {
+      const payload = ev.payload as any;
+      const sid =
+        typeof ev.sessionId === "string" && ev.sessionId.trim()
+          ? ev.sessionId.trim()
+          : typeof payload?.sessionId === "string" && payload.sessionId.trim()
+            ? payload.sessionId.trim()
+            : "";
+      if (!sid) return;
+      if (payload?.action === "disconnected") {
+        liveSessionTasks.delete(sid);
+        activeTasksFetchTouched?.add(sid);
+        return;
+      }
+      if (Array.isArray(payload?.tasks)) {
+        const meta = resolveSessionTaskMeta(sid);
+        const eventProject =
+          typeof payload?.project === "string" && payload.project.trim() ? payload.project.trim() : null;
+        const eventCname =
+          typeof payload?.cname === "string" && payload.cname.trim() ? payload.cname.trim() : null;
+        liveSessionTasks.set(sid, {
+          project: eventProject ?? meta.project,
+          cname: eventCname ?? meta.cname,
+          tasks: payload.tasks as LiveTaskRecord[],
+        });
+        activeTasksFetchTouched?.add(sid);
+      }
+      return;
+    }
     if (ev.domain === "coms") {
       const payload = ev.payload as any;
       if (ev.event === "coms.peer.joined" || ev.event === "coms.peer.updated") {
@@ -1027,6 +1213,7 @@ export async function startPidashServer(opts: StartPidashServerOptions = {}): Pr
           sessionRepoRootMap.delete(sid);
           sessionSyncAgentsMap.delete(sid);
           sessionCronSnapshots.delete(sid);
+          liveSessionTasks.delete(sid);
           broadcastToBrowsers({ type: "session_removed", sessionId: sid });
           if (prev?.session.subagentChild !== true) {
             emitPiEventHooks(sid, { type: "session_removed", sessionId: sid });
@@ -1224,6 +1411,7 @@ export async function startPidashServer(opts: StartPidashServerOptions = {}): Pr
   hubClient.onWelcome((welcome) => {
     log(`connected to pi-ws-server (${piWsUrl})`);
     hubHasComs = Array.isArray(welcome?.capabilities) && welcome.capabilities.includes("coms");
+    hubHasTask = Array.isArray(welcome?.capabilities) && welcome.capabilities.includes("task");
     hydrateGeneration++;
     clearHydrateRetry();
     void hydrateFromHub(hydrateGeneration, 0);
@@ -1231,6 +1419,7 @@ export async function startPidashServer(opts: StartPidashServerOptions = {}): Pr
   hubClient.onEvent(handleRuntimeEvent);
   hubClient.onDisconnect(() => {
     hubHasComs = false;
+    hubHasTask = false;
     liveComsPeers.clear();
     comsSupervisionRecords = [];
     comsSpawnSlots = [];
@@ -1238,6 +1427,7 @@ export async function startPidashServer(opts: StartPidashServerOptions = {}): Pr
     hydrateGeneration++;
     clearHydrateRetry();
     activeComsFetchTouched = null;
+    activeTasksFetchTouched = null;
     serverLog.debug("pi_ws_hub_disconnected", { piWsUrl });
   });
 
@@ -1288,6 +1478,7 @@ export async function startPidashServer(opts: StartPidashServerOptions = {}): Pr
       hydrateGeneration++;
       clearHydrateRetry();
       activeComsFetchTouched = null;
+      activeTasksFetchTouched = null;
       discordBotHandle?.stop?.();
       hubClient.close();
       await daemon.stop();

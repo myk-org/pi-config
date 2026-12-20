@@ -346,6 +346,7 @@ export async function startPiWsServer(opts: StartPiWsServerOptions = {}): Promis
   const tasksHandler = createTasksHandler({
     callPeerRpc: hub.callPeerRpc,
     broadcastEvent: (ev) => hub.broadcastEvent(ev),
+    sendEventToPeer: hub.sendEventToPeer,
     sessionsHandler,
   });
   hub.registerHandler(tasksHandler);

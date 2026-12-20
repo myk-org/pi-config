@@ -135,13 +135,16 @@ session stays asleep until a genuine state transition occurs:
 - **Debounced stalled-idle wake:** If a peer holding unfinished (`pending` or `in_progress`) tasks assigned by this
   session stays truly idle (`!busy`, `0` running async agents, `queue_depth === 0`) for 60 seconds without sending a
   COMS reply or inbound message, COMS fires one `{ deliverAs: "followUp", triggerTurn: true }` wake-up reporting the
-  peer name and unfinished task count. The timer cancels immediately if the peer becomes busy, spawns async agents,
-  receives queued work, replies, completes its tasks, or disconnects, and fires at most once per idle episode until the
-  peer becomes active again.
+  peer name and unfinished task count. Unfinished task counts come exclusively from `pi-ws-server` (`task.list` RPC
+  and same-project `task.changed` snapshots, with zero local-disk `tasks-*.json` fallback), so stall detection works
+  identically for native host, Podman sandbox, and remote-machine peers. The timer cancels immediately if the peer
+  becomes busy, spawns async agents, receives queued work, replies, completes its tasks, or disconnects, and fires at
+  most once per idle episode until the peer becomes active again.
 - **Unexpected `Peer left` wake:** When a peer disconnects unexpectedly (not stopped via this session's `coms_peer_kill`
-  and not during local shutdown) while unfinished tasks assigned by this session remain, `Peer left` is delivered with
-  `{ deliverAs: "followUp", triggerTurn: true }` and the unfinished task count so the parent session can recover
-  immediately. Explicit `coms_peer_kill` stops and clean completions stay silent (`triggerTurn: false`).
+  and not during local shutdown) while unfinished tasks assigned by this session remain in the last `pi-ws-server`
+  snapshot, `Peer left` is delivered with `{ deliverAs: "followUp", triggerTurn: true }` and the unfinished task count
+  so the parent session can recover immediately. Explicit `coms_peer_kill` stops and clean completions stay silent
+  (`triggerTurn: false`).
 
 This makes delegation clearer and easier to track when the receiving session uses the task system. For users, it means you can send a prompt plus a checklist, not just a paragraph.
 

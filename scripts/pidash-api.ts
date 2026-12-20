@@ -6,7 +6,7 @@
  * internal `.pi/` files:
  *   1.  GET /api/peers?project=<slug|*>&format=array
  *   2.  GET /api/worktrees?cwd=<repo>
- *   3.  GET /api/tasks?cwd=<repo>&session=<id>&assignee=<user|llm|all>
+ *   3.  GET /api/tasks?cwd=<repo>&project=<slug|*>&session=<id>&assignee=<user|llm|all>
  *   4.  GET /api/agents?session=<id>&cwd=<repo>
  *   5.  GET /api/crons?cwd=<repo>
  *   6.  GET /api/settings?cwd=<repo>&category=<cat>&only_overrides=true
@@ -90,7 +90,6 @@ import {
 } from "../extensions/coms/coms-registry-core.ts";
 import { readBuildStatus } from "../extensions/coms/podman-peer-helpers.ts";
 import { isGitRepo, listWorktreesCheckedAsync, matchPathToWorktrees, type WorktreeEntry } from "../extensions/orchestrator/git-helpers.ts";
-import { TaskStore, resolveStorePath } from "../extensions/pitasks/task-store.ts";
 import { readDurableCronStoreOutcome } from "../extensions/orchestrator/cron-store.ts";
 import {
   SETTINGS_KEYS,
@@ -189,6 +188,18 @@ export const PIDASH_API_ROUTES: ReadonlySet<string> = new Set([
   "/api/podman-build-status",
 ]);
 
+export interface LiveTaskRecord {
+  id: string;
+  subject: string;
+  status: string;
+  assignee?: "user" | "llm" | string;
+  blockedBy?: string[];
+  blocks?: string[];
+  sessionId?: string | null;
+  project?: string | null;
+  cname?: string | null;
+}
+
 export interface PidashApiDeps {
   getPort: () => number;
   getBind?: () => string;
@@ -197,6 +208,13 @@ export interface PidashApiDeps {
   getSupervisionRecords?: () => SupervisionRecord[];
   getSpawnSlots?: () => SpawnSlotReservation[];
   getSpawnWaiters?: () => SpawnSlotWaiter[];
+  getLiveTasks?: () => Iterable<LiveTaskRecord>;
+  fetchLiveTasks?: (query: {
+    session: string | null;
+    project: string | null;
+    assignee: "all" | "user" | "llm";
+    remoteCaller: boolean;
+  }) => Promise<LiveTaskRecord[] | null>;
   getBrowserCount: () => number;
   getAsyncAgents: () => Iterable<ActiveAsyncAgentInfo>;
   getSyncAgents?: () => Iterable<ActiveAsyncAgentInfo>;
@@ -1002,12 +1020,67 @@ export async function collectWorktrees(deps: PidashApiDeps, cwd: string) {
   };
 }
 
-export function collectTasks(
+function redactTaskProjectForRemote(raw: string): string {
+  const trimmed = raw.replace(/[\\/]+$/, "");
+  if (!trimmed) return "";
+  if (trimmed.includes("/") || trimmed.includes("\\")) {
+    return path.posix.basename(trimmed.replaceAll("\\", "/")) || ".";
+  }
+  return trimmed;
+}
+
+function projectSlugFromPath(dirPath: string): string {
+  const resolved = path.resolve(dirPath).replace(/[\\/]+$/, "");
+  return resolved.replace(/^\/+/, "").replaceAll("\\", "/").replaceAll("/", "__");
+}
+
+function buildCwdTaskScopeMatchers(
+  cwd: string,
+  piClients?: Map<string, PiClient>,
+): { projectKeys: Set<string>; sessionIds: Set<string> } {
+  const resolvedCwd = path.resolve(cwd);
+  const mainRoot = resolveMainRootReadOnly(resolvedCwd);
+  const projectKeys = new Set<string>();
+  for (const p of [resolvedCwd, mainRoot]) {
+    if (!p) continue;
+    projectKeys.add(p);
+    const slug = projectSlugFromPath(p);
+    if (slug) projectKeys.add(slug);
+    const base = path.basename(p);
+    if (base) projectKeys.add(base);
+  }
+  const sessionIds = new Set<string>();
+  if (piClients) {
+    for (const [sid, client] of piClients.entries()) {
+      const s = client?.session;
+      if (!s) continue;
+      const sRoot = s.projectRoot
+        ? resolveMainRootReadOnly(s.projectRoot)
+        : s.cwd
+          ? resolveMainRootReadOnly(s.cwd)
+          : "";
+      if (sRoot && sRoot === mainRoot) {
+        sessionIds.add(sid);
+        if (typeof s.projectSlug === "string" && s.projectSlug.trim()) projectKeys.add(s.projectSlug.trim());
+        if (typeof s.comsProject === "string" && s.comsProject.trim()) projectKeys.add(s.comsProject.trim());
+      }
+    }
+  }
+  return { projectKeys, sessionIds };
+}
+
+/**
+ * Collect tasks exclusively from `pi-ws-server` (`deps.getLiveTasks` pushed via `task.changed`,
+ * or `deps.fetchLiveTasks` when explicitly refreshing / when no cache is supplied) with zero
+ * local `.pi/tasks/` filesystem scanning (#1933).
+ */
+export async function collectTasks(
+  deps: Pick<PidashApiDeps, "getLiveTasks" | "fetchLiveTasks"> & Partial<Pick<PidashApiDeps, "getPiClients">>,
   cwd: string,
   sessionParam: string | null,
   assigneeParam: string | null,
-  env: NodeJS.ProcessEnv = process.env,
-): { ok: true; data: any } | { ok: false; error: string } {
+  opts: { project?: string | null; remoteCaller?: boolean; scopeToCwd?: boolean; liveRefresh?: boolean } = {},
+): Promise<{ ok: true; data: any } | { ok: false; error: string }> {
   const assigneeFilter = (assigneeParam || "all").trim().toLowerCase();
   if (assigneeFilter !== "all" && assigneeFilter !== "user" && assigneeFilter !== "llm") {
     return { ok: false, error: "Invalid assignee: must be 'user', 'llm', or 'all'" };
@@ -1018,43 +1091,38 @@ export function collectTasks(
     return { ok: false, error: "Invalid session: must not contain path separators" };
   }
 
-  const piTasks = env.PI_TASKS;
-  const taskScope: "session" | "project" = env.PI_TASK_SCOPE === "project" ? "project" : "session";
+  const rawProjectParam = opts.project ? opts.project.trim() : "";
+  const allProjectsRequested = rawProjectParam === "*";
+  const project = rawProjectParam && !allProjectsRequested ? rawProjectParam : null;
+  const remoteCaller = opts.remoteCaller === true;
+  const applyCwdScope = opts.scopeToCwd === true && !project && !allProjectsRequested && !session;
+  const cwdMatchers = applyCwdScope ? buildCwdTaskScopeMatchers(cwd, deps.getPiClients?.()) : null;
 
-  const files: Array<{ filePath: string; sessionId: string | null }> = [];
-  if (piTasks === "off") {
-    // Tasks persistence explicitly disabled — return empty without scanning stale files.
-  } else if (piTasks) {
-    const resolved = resolveStorePath(session ?? undefined, { cwd, piTasks, taskScope });
-    if (resolved && fs.existsSync(resolved)) {
-      files.push({ filePath: resolved, sessionId: null });
-    }
-  } else if (taskScope === "project") {
-    const resolved = resolveStorePath(session ?? undefined, { cwd, piTasks: undefined, taskScope: "project" });
-    if (resolved && fs.existsSync(resolved)) {
-      files.push({ filePath: resolved, sessionId: null });
-    }
-  } else if (session) {
-    const resolved = resolveStorePath(session, { cwd, piTasks: undefined, taskScope: "session" });
-    if (resolved && fs.existsSync(resolved)) {
-      files.push({ filePath: resolved, sessionId: session });
-    }
-  } else {
-    const tasksDir = path.join(cwd, ".pi", "tasks");
+  let rawTasks: Iterable<LiveTaskRecord> = [];
+  let fetchedFromHub = false;
+  const shouldFetchLive = Boolean(deps.fetchLiveTasks) && (opts.liveRefresh === true || !deps.getLiveTasks);
+  if (shouldFetchLive && deps.fetchLiveTasks) {
     try {
-      const dirents = fs.readdirSync(tasksDir, { withFileTypes: true });
-      for (const d of dirents) {
-        if (!d.isFile() || !d.name.endsWith(".json")) continue;
-        if (d.name === "tasks.json") {
-          files.push({ filePath: path.join(tasksDir, d.name), sessionId: null });
-        } else if (d.name.startsWith("tasks-")) {
-          const sid = d.name.slice("tasks-".length, -".json".length);
-          files.push({ filePath: path.join(tasksDir, d.name), sessionId: sid || null });
-        }
+      const live = await deps.fetchLiveTasks({
+        session,
+        project,
+        assignee: assigneeFilter,
+        remoteCaller,
+      });
+      if (Array.isArray(live)) {
+        rawTasks = live;
+        fetchedFromHub = true;
       }
-    } catch {
-      /* no .pi/tasks dir */
+    } catch (err: any) {
+      log.warn("pidash_api_live_tasks_fetch_failed", {
+        session,
+        project,
+        error: String(err?.message ?? err),
+      });
     }
+  }
+  if (!fetchedFromHub && deps.getLiveTasks) {
+    rawTasks = deps.getLiveTasks();
   }
 
   const tasks: Array<{
@@ -1064,27 +1132,40 @@ export function collectTasks(
     assignee: "user" | "llm";
     blockedBy: string[];
     sessionId: string | null;
+    project?: string;
+    cname?: string;
   }> = [];
 
-  for (const { filePath, sessionId } of files) {
-    try {
-      const store = new TaskStore(filePath, { watch: false });
-      for (const task of store.list()) {
-        if ((task.status as string) === "deleted") continue;
-        const taskAssignee: "user" | "llm" = task.assignee === "user" ? "user" : "llm";
-        if (assigneeFilter !== "all" && taskAssignee !== assigneeFilter) continue;
-        tasks.push({
-          id: task.id,
-          subject: task.subject,
-          status: task.status,
-          assignee: taskAssignee,
-          blockedBy: Array.isArray(task.blockedBy) ? [...task.blockedBy] : [],
-          sessionId,
-        });
-      }
-    } catch (err: any) {
-      log.warn("task_store_read_failed", { filePath, error: String(err?.message ?? err) });
+  for (const task of rawTasks) {
+    if (!task || typeof task !== "object") continue;
+    if (String(task.status ?? "") === "deleted") continue;
+    const taskSessionId = typeof task.sessionId === "string" && task.sessionId.trim() ? task.sessionId.trim() : null;
+    if (session && taskSessionId !== session) continue;
+    const taskProject = typeof task.project === "string" && task.project.trim() ? task.project.trim() : null;
+    if (project && taskProject !== project) continue;
+    if (cwdMatchers) {
+      const matchesProject = Boolean(taskProject && cwdMatchers.projectKeys.has(taskProject));
+      const matchesSession = Boolean(taskSessionId && cwdMatchers.sessionIds.has(taskSessionId));
+      if (!matchesProject && !matchesSession) continue;
     }
+    const taskAssignee: "user" | "llm" = task.assignee === "user" ? "user" : "llm";
+    if (assigneeFilter !== "all" && taskAssignee !== assigneeFilter) continue;
+    const projectedProject = taskProject
+      ? remoteCaller
+        ? redactTaskProjectForRemote(taskProject)
+        : taskProject
+      : null;
+    const cname = typeof task.cname === "string" && task.cname.trim() ? task.cname.trim() : null;
+    tasks.push({
+      id: String(task.id ?? ""),
+      subject: String(task.subject ?? ""),
+      status: String(task.status ?? "pending"),
+      assignee: taskAssignee,
+      blockedBy: Array.isArray(task.blockedBy) ? task.blockedBy.map((b) => String(b)) : [],
+      sessionId: taskSessionId,
+      ...(projectedProject ? { project: projectedProject } : {}),
+      ...(cname ? { cname } : {}),
+    });
   }
 
   let pending = 0;
@@ -1103,8 +1184,9 @@ export function collectTasks(
   return {
     ok: true,
     data: {
-      cwd,
+      ...(remoteCaller ? {} : { cwd }),
       session,
+      project,
       assignee: assigneeFilter,
       total: tasks.length,
       open: pending + inProgress,
@@ -3839,6 +3921,34 @@ export function createPidashApiRouter(deps: PidashApiDeps) {
         return;
       }
 
+      if (pathname === "/api/tasks") {
+        const hasExplicitCwd = url.searchParams.has("cwd");
+        const cwdCheck = hasExplicitCwd ? resolveRequestedCwd(url, deps) : { ok: true as const, cwd: deps.defaultCwd ?? process.cwd() };
+        if (!cwdCheck.ok) {
+          sendJson(res, 400, { error: cwdCheck.error });
+          return;
+        }
+        const refreshParam = url.searchParams.get("refresh");
+        const result = await collectTasks(
+          deps,
+          cwdCheck.cwd,
+          url.searchParams.get("session"),
+          url.searchParams.get("assignee"),
+          {
+            project: url.searchParams.get("project"),
+            remoteCaller: nonLoopbackCaller,
+            scopeToCwd: hasExplicitCwd,
+            liveRefresh: refreshParam === "1" || refreshParam === "true",
+          },
+        );
+        if (!result.ok) {
+          sendJson(res, 400, { error: result.error });
+          return;
+        }
+        sendJson(res, 200, result.data);
+        return;
+      }
+
       const cwdResult = resolveRequestedCwd(url, deps);
       if (!cwdResult.ok) {
         sendJson(res, 400, { error: cwdResult.error });
@@ -3849,15 +3959,6 @@ export function createPidashApiRouter(deps: PidashApiDeps) {
       switch (pathname) {
         case "/api/worktrees": {
           sendJson(res, 200, await collectWorktrees(deps, cwd));
-          return;
-        }
-        case "/api/tasks": {
-          const result = collectTasks(cwd, url.searchParams.get("session"), url.searchParams.get("assignee"), env);
-          if (!result.ok) {
-            sendJson(res, 400, { error: result.error });
-            return;
-          }
-          sendJson(res, 200, result.data);
           return;
         }
         case "/api/crons": {
@@ -3911,15 +4012,19 @@ export function createPidashApiRouter(deps: PidashApiDeps) {
             : rawSessions;
           const activeSessions = allSessions.filter((s) => s.active);
 
-          const [worktrees, daemons, version] = await Promise.all([
+          const [worktrees, daemons, version, tasksRes] = await Promise.all([
             collectWorktrees(deps, cwd),
             collectDaemons(deps, cwd, { remoteCaller }),
             collectVersion(),
+            collectTasks(deps, cwd, sessionParam, "all", {
+              project: projectParam,
+              remoteCaller: nonLoopbackCaller,
+              scopeToCwd: true,
+            }),
           ]);
 
           const peers = collectPeers(deps, projectParam, cwd, { remoteCaller: nonLoopbackCaller });
           const machines = collectMachines(deps, cwd, { remoteCaller: nonLoopbackCaller });
-          const tasksRes = collectTasks(cwd, sessionParam, "all", env);
           const agents = collectAgents(deps, sessionParam, cwd, { remoteCaller });
           const crons = collectCrons(cwd, deps.getLiveCrons?.());
           const settingsAll = collectSettings(cwd, null, null, { remoteCaller: nonLoopbackCaller });
