@@ -131,6 +131,16 @@ export function probeHubHealthUrl(hubUrl, timeoutMs = 4_000) {
  * Probes hub liveness periodically; on failure, retries with exponential backoff so transient
  * network drops recover cleanly, and triggers `onLeaseExpired` if the hub stays unreachable
  * past `leaseMs`.
+ *
+ * @param {object} opts
+ * @param {number} opts.leaseMs
+ * @param {() => Promise<boolean> | boolean} opts.probeHub
+ * @param {(info: { unreachableForMs: number; consecutiveFailures: number }) => void} opts.onLeaseExpired
+ * @param {number} [opts.healthyIntervalMs]
+ * @param {number} [opts.initialBackoffMs]
+ * @param {number} [opts.maxBackoffMs]
+ * @param {() => number} [opts.now]
+ * @param {{ info?: (ev: string, meta?: any) => void; warn?: (ev: string, meta?: any) => void; debug?: (ev: string, meta?: any) => void } | null} [opts.logger]
  */
 export function createHubLeaseWatchdog({
   leaseMs,

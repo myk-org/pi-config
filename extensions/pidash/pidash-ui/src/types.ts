@@ -163,6 +163,7 @@ export interface RemoteMachineSummary {
   verifySourceIp?: boolean;
   createdAt: string;
   activePeers: number;
+  sshCommand?: string;
 }
 
 export interface ComsQueueItem {

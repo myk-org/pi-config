@@ -985,7 +985,7 @@ export function validateSetting(
         if (!parsed) {
           return {
             ok: false,
-            error: `${key} must be empty or a valid ws:// or wss:// URL without embedded credentials`,
+            error: `${key} must be empty or a valid ws:// or wss:// URL without credentials or custom path (only "", "/", or "/ws/peer" is allowed)`,
           };
         }
         return { ok: true, value: parsed };

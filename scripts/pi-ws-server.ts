@@ -351,6 +351,14 @@ export async function startPiWsServer(opts: StartPiWsServerOptions = {}): Promis
       const verified = tokenStore.verify(rawBearer, requiredRole);
       if (verified) {
         if (verified.remote === true && verified.machine) {
+          // Remote-machine peer tokens MUST ONLY authenticate `/ws/peer` sessions, NEVER HTTP routes or `/ws/client`.
+          if (requiredRole !== "peer") {
+            return {
+              ok: false,
+              status: 403,
+              error: "Remote machine tokens are only authorized for /ws/peer",
+            };
+          }
           return machinesHandler
             .verifyMachineEnabledAndIp(verified.machine, req.socket.remoteAddress)
             .then((machineCheck): AuthorizeResult => {
@@ -359,7 +367,7 @@ export async function startPiWsServer(opts: StartPiWsServerOptions = {}): Promis
               }
               return {
                 ok: true,
-                remoteCaller: loopbackOnly && !isLocal,
+                remoteCaller: true,
                 isLoopback: false,
                 token: verified,
                 remoteMachine: {
@@ -379,8 +387,8 @@ export async function startPiWsServer(opts: StartPiWsServerOptions = {}): Promis
         };
       }
 
-      // Accept hashed remote-machine bearer tokens for /ws/peer and read-only HTTP routes (never /ws/client).
-      if (requiredRole === "peer" || requiredRole === undefined) {
+      // Accept hashed remote-machine bearer tokens ONLY for `/ws/peer` sessions (NEVER HTTP routes or `/ws/client`).
+      if (requiredRole === "peer") {
         return machinesHandler
           .verifyBearerToken(rawBearer, req.socket.remoteAddress)
           .then((machineAuth): AuthorizeResult => {
@@ -388,7 +396,7 @@ export async function startPiWsServer(opts: StartPiWsServerOptions = {}): Promis
               const machine = machineAuth.machine;
               return {
                 ok: true,
-                remoteCaller: loopbackOnly && !isLocal,
+                remoteCaller: true,
                 isLoopback: false,
                 token: {
                   tokenId: `machine:${machine.alias}`,
@@ -480,7 +488,7 @@ export async function startPiWsServer(opts: StartPiWsServerOptions = {}): Promis
         sessions: sessionsHandler.count(),
         peers: hub.getPeerCount(),
         clients: hub.getClientCount(),
-        domains: hub.getDomainSnapshots({ remoteCaller: auth.remoteCaller }),
+        domains: hub.getDomainSnapshots({ remoteCaller: auth.remoteCaller, isLoopback: auth.isLoopback }),
       });
       return;
     }
@@ -645,6 +653,7 @@ export async function startPiWsServer(opts: StartPiWsServerOptions = {}): Promis
     }
     const handled = await hub.handleHttpRoute(url, req, res, {
       remoteCaller: auth.remoteCaller,
+      isLoopback: auth.isLoopback,
       token: auth.token,
     });
     if (!handled && !res.writableEnded) {

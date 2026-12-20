@@ -5,19 +5,31 @@
 import { afterEach, describe, it } from "node:test";
 import assert from "node:assert/strict";
 import * as fs from "node:fs";
+import * as http from "node:http";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import * as os from "node:os";
 import * as path from "node:path";
 import { WebSocket } from "ws";
 import {
+  buildMachineSshCommand,
   buildRemoteAttachCommand,
   buildSshBaseArgs,
   collectPlatformSafeConfigBundle,
   mintRemoteMachineToken,
+  parseRemoteWsUrl,
+  probeRemoteMachine,
   resolveHubProbeUrlForRemote,
   verifyMachineToken,
   type RemoteMachineRecord,
 } from "../../../extensions/shared/remote-machines.ts";
+import {
+  formatPodmanEnvFile,
+  spawnRemoteSupervisedPeer,
+} from "../../../extensions/coms/coms-peers.ts";
+import {
+  createHubLeaseWatchdog,
+  probeHubHealthUrl,
+} from "../../../scripts/coms-peer-supervisor.mjs";
 import {
   clearSettingsCache,
   getSetting,
@@ -237,6 +249,7 @@ describe("remote-machines settings isolation & API redaction", () => {
     assert.equal(localBody.machines[0].activePeers, 1);
     assert.equal(localBody.machines[0].hasToken, true);
     assert.equal(localBody.machines[0].identityFile, "/home/user/.ssh/id_ed25519");
+    assert.ok(String(localBody.machines[0].sshCommand).includes("-i /home/user/.ssh/id_ed25519"));
     assert.equal("tokenHash" in localBody.machines[0], false);
 
     const remoteMachinesRes = await invokeRouter(router, {
@@ -248,6 +261,8 @@ describe("remote-machines settings isolation & API redaction", () => {
     const remoteBody = remoteMachinesRes.json();
     assert.equal("tokenHash" in remoteBody.machines[0], false);
     assert.equal("identityFile" in remoteBody.machines[0], false);
+    assert.ok(!String(remoteBody.machines[0].sshCommand).includes("-i"));
+    assert.ok(!String(remoteBody.machines[0].sshCommand).includes("id_ed25519"));
   });
 });
 
@@ -421,6 +436,7 @@ describe("SSH builders, platform-safe config bundle, remote-hub daemon guard, an
     assert.ok(logs.some((l) => l.includes("remote_hub_mode")));
 
     let spawnCalled = false;
+    let stopCalled = 0;
     const fakePi = {
       on() {},
       registerCommand() {},
@@ -437,7 +453,9 @@ describe("SSH builders, platform-safe config bundle, remote-hub daemon guard, an
         return 19190;
       },
       getStartupTimeoutSeconds: () => 5,
-      stopDaemon: async () => {},
+      stopDaemon: async () => {
+        stopCalled++;
+      },
       onOpen: () => {},
       onMessage: () => {},
       log: createLogger("test-daemon"),
@@ -445,11 +463,16 @@ describe("SSH builders, platform-safe config bundle, remote-hub daemon guard, an
     await client.connect({ cwd: tmp });
     const startRes = await client.executeAction("start", { cwd: tmp });
     const statusRes = await client.executeAction("status", { cwd: tmp });
+    const stopRes = await client.executeAction("stop", { cwd: tmp });
+    const restartRes = await client.executeAction("restart", { cwd: tmp });
     assert.equal(spawnCalled, false);
     assert.equal(startRes.ok, false);
     assert.equal(startRes.disabled, true);
     assert.equal(statusRes.ok, true);
     assert.equal(statusRes.disabled, true);
+    assert.equal(stopRes.ok, true);
+    assert.equal(restartRes.ok, false);
+    assert.equal(stopCalled, 2);
   });
 
   it("resolveHubProbeUrlForRemote rejects loopback pi_ws_bind and accepts non-loopback bind", () => {
@@ -467,5 +490,410 @@ describe("SSH builders, platform-safe config bundle, remote-hub daemon guard, an
       assert.equal(lan.probeUrl, "http://100.64.0.2:19192/api/health");
       assert.equal(lan.wsPeerUrl, "ws://100.64.0.2:19192/ws/peer");
     }
+  });
+});
+
+function httpReq(
+  port: number,
+  method: string,
+  urlPath: string,
+  opts: { headers?: Record<string, string>; body?: unknown } = {},
+): Promise<{ status: number; body: any }> {
+  return new Promise((resolve, reject) => {
+    const payload = opts.body !== undefined ? JSON.stringify(opts.body) : undefined;
+    const req = http.request(
+      {
+        hostname: "127.0.0.1",
+        port,
+        path: urlPath,
+        method,
+        headers: {
+          ...(payload ? { "Content-Type": "application/json", "Content-Length": String(Buffer.byteLength(payload)) } : {}),
+          ...(opts.headers ?? {}),
+        },
+      },
+      (res) => {
+        let raw = "";
+        res.setEncoding("utf8");
+        res.on("data", (c) => { raw += c; });
+        res.on("end", () => {
+          let parsed: any = raw;
+          try { parsed = JSON.parse(raw); } catch {}
+          resolve({ status: res.statusCode ?? 0, body: parsed });
+        });
+      },
+    );
+    req.on("error", reject);
+    if (payload) req.write(payload);
+    req.end();
+  });
+}
+
+describe("remote-machines security & lifecycle regressions (#1895)", () => {
+  it("rejects hashed machine tokens and minted remote-peer tokens on HTTP routes and redacts identityFile for non-loopback clients", async () => {
+    const rec = makeMachine({ alias: "gpu-box", host: "127.0.0.1", identityFile: "/home/me/.ssh/secret_key" });
+    const machines = [rec.machine];
+    const server = await startServer({
+      bind: "0.0.0.0",
+      isLocalClient: () => false,
+      machinesOptions: {
+        loadMachines: () => machines,
+        saveMachines: () => ({ ok: true }),
+      },
+    });
+    const mintedRemotePeer = server.tokenStore.mint({ role: "peer", machine: "gpu-box", remote: true });
+    const clientToken = server.tokenStore.mint({ role: "client" });
+
+    for (const token of [rec.plaintextToken, mintedRemotePeer.token]) {
+      const headers = { Authorization: `Bearer ${token}` };
+      const rMachines = await httpReq(server.port, "GET", "/api/machines", { headers });
+      const rSessions = await httpReq(server.port, "GET", "/api/sessions", { headers });
+      const rStatus = await httpReq(server.port, "GET", "/api/status", { headers });
+      const rShutdown = await httpReq(server.port, "POST", "/api/coms/shutdown", {
+        headers,
+        body: { instanceId: "x", shutdownToken: "y" },
+      });
+      assert.ok(rMachines.status === 401 || rMachines.status === 403);
+      assert.ok(rSessions.status === 401 || rSessions.status === 403);
+      assert.ok(rStatus.status === 401 || rStatus.status === 403);
+      assert.ok(rShutdown.status === 401 || rShutdown.status === 403);
+    }
+
+    // Non-loopback client token can read /api/machines, but identityFile is redacted.
+    const clientMachines = await httpReq(server.port, "GET", "/api/machines", {
+      headers: { Authorization: `Bearer ${clientToken.token}` },
+    });
+    assert.equal(clientMachines.status, 200);
+    assert.equal("identityFile" in clientMachines.body.machines[0], false);
+  });
+
+  it("machines.rotate_token and machines.set_enabled(false) revoke previously minted peer tokens for that machine", async () => {
+    const rec = makeMachine({ alias: "gpu-box", host: "127.0.0.1", enabled: true });
+    let machines = [rec.machine];
+    const server = await startServer({
+      isLocalClient: () => false,
+      machinesOptions: {
+        loadMachines: () => machines,
+        saveMachines: (next) => {
+          machines = next;
+          return { ok: true };
+        },
+      },
+    });
+
+    const peerToken1 = server.tokenStore.mint({ role: "peer", machine: "gpu-box", remote: true });
+    const firstConn = await connectWsPeer(server.port, peerToken1.token);
+    assert.equal(firstConn.ok, true);
+
+    const rotateRes: any = await server.machinesHandler.onRpc!(
+      {
+        callerRole: "client",
+        remoteCaller: false,
+        isLoopback: true,
+        broadcastEvent: () => {},
+        callPeerRpc: async () => { throw new Error("unused"); },
+        forwardToPeer: async () => { throw new Error("unused"); },
+      },
+      { type: "rpc.request", msgId: "rot-1", domain: "machines", method: "rotate_token", params: { alias: "gpu-box" } },
+    );
+    assert.equal(rotateRes.ok, true);
+    assert.equal(rotateRes.revokedTokens, 1);
+
+    const reconnectAfterRotate = await connectWsPeer(server.port, peerToken1.token);
+    assert.deepEqual(reconnectAfterRotate, { ok: false, status: 401 });
+
+    // Also verify set_enabled(false) revokes minted peer tokens
+    const peerToken2 = server.tokenStore.mint({ role: "peer", machine: "gpu-box", remote: true });
+    const disableRes: any = await server.machinesHandler.onRpc!(
+      {
+        callerRole: "client",
+        remoteCaller: false,
+        isLoopback: true,
+        broadcastEvent: () => {},
+        callPeerRpc: async () => { throw new Error("unused"); },
+        forwardToPeer: async () => { throw new Error("unused"); },
+      },
+      {
+        type: "rpc.request",
+        msgId: "dis-1",
+        domain: "machines",
+        method: "set_enabled",
+        params: { alias: "gpu-box", enabled: false },
+      },
+    );
+    assert.equal(disableRes.ok, true);
+    assert.equal(disableRes.revokedTokens, 1);
+    assert.equal(server.tokenStore.verify(peerToken2.token, "peer"), null);
+  });
+
+  it("createHubLeaseWatchdog resets on recovery, fires onLeaseExpired past leaseMs, and stops cleanly", async () => {
+    let clock = 1_000;
+    let reachable = false;
+    let expiredCalls = 0;
+    const wd = createHubLeaseWatchdog({
+      leaseMs: 10_000,
+      probeHub: async () => reachable,
+      onLeaseExpired: () => { expiredCalls++; },
+      healthyIntervalMs: 50,
+      initialBackoffMs: 50,
+      now: () => clock,
+    });
+
+    await wd.tick(); // fail_since = 1000
+    clock = 6_000;
+    await wd.tick(); // 5s unreachable < 10s
+    assert.equal(expiredCalls, 0);
+
+    // Hub recovers -> resets failure timer
+    reachable = true;
+    clock = 7_000;
+    await wd.tick();
+    assert.equal(expiredCalls, 0);
+
+    // Hub drops again -> expires after full 10s
+    reachable = false;
+    clock = 8_000;
+    await wd.tick(); // fail_since = 8000
+    clock = 18_000;
+    await wd.tick(); // 10s >= 10s -> expires
+    assert.equal(expiredCalls, 1);
+
+    // Stopped watchdog never fires again
+    const wd2 = createHubLeaseWatchdog({
+      leaseMs: 100,
+      probeHub: async () => false,
+      onLeaseExpired: () => { expiredCalls++; },
+      now: () => clock,
+    });
+    wd2.stop();
+    await wd2.tick();
+    assert.equal(expiredCalls, 1);
+  });
+
+  it("probeHubHealthUrl returns true on valid 200 pi-ws-server health and false on non-200 or network error", async () => {
+    const server = await startServer();
+    assert.equal(await probeHubHealthUrl(`ws://127.0.0.1:${server.port}/ws/peer`, 2_000), true);
+
+    const badServer = http.createServer((_req, res) => {
+      res.writeHead(503, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ status: "degraded" }));
+    });
+    await new Promise<void>((r) => badServer.listen(0, "127.0.0.1", () => r()));
+    const badPort = (badServer.address() as any).port;
+    try {
+      assert.equal(await probeHubHealthUrl(`http://127.0.0.1:${badPort}`, 2_000), false);
+    } finally {
+      await new Promise<void>((r) => badServer.close(() => r()));
+    }
+
+    assert.equal(await probeHubHealthUrl("not-a-url", 500), false);
+  });
+
+  it("formatPodmanEnvFile emits unquoted KEY=VALUE lines and rejects newlines or invalid keys", () => {
+    const out = formatPodmanEnvFile([
+      ["PI_WS_URL", "ws://10.0.0.1:19192/ws/peer"],
+      ["PI_WS_TOKEN", "tok_abc123"],
+      ["PI_PEER_PURPOSE", "fix auth & tests"],
+    ]);
+    assert.equal(
+      out,
+      "PI_WS_URL=ws://10.0.0.1:19192/ws/peer\nPI_WS_TOKEN=tok_abc123\nPI_PEER_PURPOSE=fix auth & tests\n",
+    );
+    assert.ok(!out.includes("'"));
+    assert.ok(!out.includes('"'));
+    assert.throws(() => formatPodmanEnvFile([["PI_WS_TOKEN", "bad\nline"]]), /newline/i);
+    assert.throws(() => formatPodmanEnvFile([["BAD-KEY", "v"]]), /Invalid remote peer env key/);
+  });
+
+  it("parseRemoteWsUrl accepts root or /ws/peer paths and rejects arbitrary paths, queries, or fragments", () => {
+    assert.equal(parseRemoteWsUrl("ws://10.0.0.5:19192"), "ws://10.0.0.5:19192");
+    assert.equal(parseRemoteWsUrl("wss://hub.example/"), "wss://hub.example/");
+    assert.equal(parseRemoteWsUrl("wss://hub.example:8443/ws/peer"), "wss://hub.example:8443/ws/peer");
+    assert.equal(parseRemoteWsUrl("wss://hub.example/base"), null);
+    assert.equal(parseRemoteWsUrl("wss://hub.example/ws/peer?foo=1"), null);
+    assert.equal(parseRemoteWsUrl("wss://hub.example/ws/peer#frag"), null);
+  });
+
+  it("probeRemoteMachine reports actionable error when Podman image is missing", async () => {
+    const { machine } = makeMachine({ backend: "podman" });
+    const res = await probeRemoteMachine(machine, "http://10.0.0.1:19192/api/health", {
+      podmanImage: "localhost/pi-peer:custom",
+      execFile: async () => ({
+        stdout: [
+          "SSH_OK=1",
+          "PODMAN_VER=podman version 5.2.0",
+          "PODMAN_IMAGE_OK=0",
+          "HUB_RC=0",
+          'HUB_BODY={"service":"pi-ws-server","status":"ok"}',
+        ].join("\n"),
+        stderr: "",
+      }),
+    });
+    assert.equal(res.ok, false);
+    assert.equal(res.backendOk, false);
+    assert.ok(res.errors.some((e) => e.includes("localhost/pi-peer:custom") && e.includes("podman build")));
+  });
+
+  it("spawnRemoteSupervisedPeer enforces maxPeers under concurrent spawns, writes unquoted container env, deletes peer.env, updates git checkout, and cleans up on post-launch failure", async () => {
+    const tmp = makeTmpDir("pi-rm-spawn-");
+    const peersDir = path.join(tmp, "peers");
+    const { machine } = makeMachine({ alias: "gpu-box", backend: "podman", maxPeers: 1 });
+
+    let releaseFirstProbe!: () => void;
+    const probeGate = new Promise<void>((r) => { releaseFirstProbe = r; });
+    const sshCalls: Array<{ cmd: string; stdin: string }> = [];
+
+    const baseArgs = {
+      project: "demo",
+      cwd: tmp,
+      machineAlias: "gpu-box",
+      machines: [machine],
+      activeHubRows: [],
+      hubBind: "10.0.0.1",
+      hubPort: 19192,
+      localHubHttpBaseUrl: "http://127.0.0.1:19192",
+      agentDir: tmp,
+      peersDir,
+    };
+
+    const p1 = spawnRemoteSupervisedPeer({
+      ...baseArgs,
+      cname: "worker-1",
+      deps: {
+        probeRemoteMachine: async () => {
+          await probeGate;
+          return {
+            ok: true,
+            alias: "gpu-box",
+            backend: "podman",
+            sshOk: true,
+            backendOk: true,
+            reverseHubOk: true,
+            hubProbeUrl: "http://10.0.0.1:19192/api/health",
+            versions: { podman: "5.2.0" },
+            errors: [],
+            latencyMs: 5,
+          };
+        },
+        resolveGitSpec: () => ({ ok: true, spec: { httpsUrl: "https://github.com/org/repo.git", branch: "main", headSha: "abc" } }),
+        resolveGithubToken: () => "ghp_secret",
+        mintToken: async () => ({ tokenId: "tok-1", token: "raw-peer-token" }),
+        revokeToken: async () => true,
+        collectBundle: () => ({ files: [], excluded: [], totalBytes: 0 }),
+        syncBundle: async () => {},
+        runSsh: async (_m, cmd, stdin) => {
+          sshCalls.push({ cmd, stdin: String(stdin) });
+          if (cmd.includes('"$HOME"')) return { stdout: "/home/worker\n", stderr: "" };
+          return { stdout: "REMOTE_PID=4242\n", stderr: "" };
+        },
+      },
+    });
+
+    // Second concurrent spawn against maxPeers=1 must fail atomically before probe resolves!
+    const r2 = await spawnRemoteSupervisedPeer({
+      ...baseArgs,
+      cname: "worker-2",
+    });
+    assert.equal(r2.ok, false);
+    assert.match(r2.message, /maxPeers/i);
+
+    releaseFirstProbe();
+    const r1 = await p1;
+    assert.equal(r1.ok, true);
+
+    const envWrite = sshCalls.find((c) => c.cmd.includes("peer.env"));
+    assert.ok(envWrite);
+    assert.ok(envWrite.stdin.includes("PI_WS_TOKEN=raw-peer-token\n"));
+    assert.ok(envWrite.stdin.includes("PI_CODING_AGENT_DIR=/home/peer/.pi/agent\n"));
+    assert.ok(!envWrite.stdin.includes("'raw-peer-token'"));
+
+    const cloneCall = sshCalls.find((c) => c.stdin.includes("git -C"));
+    assert.ok(cloneCall);
+    assert.ok(cloneCall.stdin.includes("checkout -B 'main' FETCH_HEAD"));
+    assert.ok(cloneCall.stdin.includes("reset --hard FETCH_HEAD"));
+
+    const launchCall = sshCalls.find((c) => c.stdin.includes("podman run"));
+    assert.ok(launchCall);
+    assert.ok(launchCall.stdin.includes("trap 'rm -f -- \"$ENV_FILE\"' EXIT"));
+    assert.ok(launchCall.stdin.includes(":/home/peer/.pi/agent:rw"));
+    assert.ok(launchCall.stdin.includes("command -v wget"));
+
+    // Verify native runtime sync includes podman-peer-image.mjs and install-logger.mjs
+    const nativeMachine = makeMachine({ alias: "cpu-box", backend: "native", maxPeers: 2 }).machine;
+    const syncedExtraPaths: string[] = [];
+    const nativeRes = await spawnRemoteSupervisedPeer({
+      ...baseArgs,
+      cname: "native-1",
+      machineAlias: "cpu-box",
+      machines: [nativeMachine],
+      deps: {
+        probeRemoteMachine: async () => ({
+          ok: true,
+          alias: "cpu-box",
+          backend: "native",
+          sshOk: true,
+          backendOk: true,
+          reverseHubOk: true,
+          hubProbeUrl: "http://10.0.0.1:19192/api/health",
+          versions: {},
+          errors: [],
+          latencyMs: 1,
+        }),
+        resolveGitSpec: () => ({ ok: true, spec: { httpsUrl: "https://github.com/org/repo.git", branch: "main", headSha: "abc" } }),
+        resolveGithubToken: () => "",
+        mintToken: async () => ({ tokenId: "tok-2", token: "raw-native-token" }),
+        revokeToken: async () => true,
+        collectBundle: () => ({ files: [], excluded: [], totalBytes: 0 }),
+        syncBundle: async (_m, _b, _d, opts) => {
+          for (const f of opts?.extraFiles ?? []) syncedExtraPaths.push(f.relPath);
+        },
+        runSsh: async (_m, cmd) => ({ stdout: cmd.includes('"$HOME"') ? "/home/worker\n" : "REMOTE_PID=5151\n", stderr: "" }),
+      },
+    });
+    assert.equal(nativeRes.ok, true);
+    assert.ok(syncedExtraPaths.includes("_runtime/scripts/podman-peer-image.mjs"));
+    assert.ok(syncedExtraPaths.includes("_runtime/extensions/shared/install-logger.mjs"));
+
+    // Verify post-launch failure cleans up remote container and revokes token
+    const badPeersFile = path.join(tmp, "not-a-dir");
+    fs.writeFileSync(badPeersFile, "block-mkdir");
+    let revokedOnFail = false;
+    let removedContainerOnFail = false;
+    const failRes = await spawnRemoteSupervisedPeer({
+      ...baseArgs,
+      cname: "worker-fail",
+      peersDir: badPeersFile,
+      deps: {
+        probeRemoteMachine: async () => ({
+          ok: true,
+          alias: "gpu-box",
+          backend: "podman",
+          sshOk: true,
+          backendOk: true,
+          reverseHubOk: true,
+          hubProbeUrl: "http://10.0.0.1:19192/api/health",
+          versions: { podman: "5.2.0" },
+          errors: [],
+          latencyMs: 1,
+        }),
+        resolveGitSpec: () => ({ ok: true, spec: { httpsUrl: "https://github.com/org/repo.git", branch: "main", headSha: "abc" } }),
+        resolveGithubToken: () => "",
+        mintToken: async () => ({ tokenId: "tok-fail", token: "raw-fail" }),
+        revokeToken: async (_url, id) => {
+          if (id === "tok-fail") revokedOnFail = true;
+          return true;
+        },
+        collectBundle: () => ({ files: [], excluded: [], totalBytes: 0 }),
+        syncBundle: async () => {},
+        runSsh: async (_m, cmd) => {
+          if (cmd.includes("podman rm -f --")) removedContainerOnFail = true;
+          return { stdout: cmd.includes('"$HOME"') ? "/home/worker\n" : "REMOTE_PID=9999\n", stderr: "" };
+        },
+      },
+    });
+    assert.equal(failRes.ok, false);
+    assert.equal(revokedOnFail, true);
+    assert.equal(removedContainerOnFail, true);
+    assert.ok(buildMachineSshCommand(machine, { includeIdentityFile: true }).startsWith("ssh -F /dev/null "));
   });
 });

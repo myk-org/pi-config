@@ -62,6 +62,7 @@ import { createLogger } from "../extensions/shared/logger.ts";
 import { extractAgentDirFromArgv, normalizeAgentDir } from "../extensions/shared/pi-agent-dir-parser.mjs";
 import { MIN_PI_VERSION, getPiVersion } from "../extensions/shared/pi-version.ts";
 import {
+  buildMachineSshCommand,
   buildRemoteAttachCommand,
   normalizeRemoteMachinesList,
   redactRemoteMachine,
@@ -685,6 +686,7 @@ function loadNormalizedRemoteMachines(cwd: string): RemoteMachineRecord[] {
 
 export interface PidashMachineView extends RedactedRemoteMachineRecord {
   activePeers: number;
+  sshCommand: string;
 }
 
 export function collectMachines(
@@ -713,6 +715,7 @@ export function collectMachines(
   const machines: PidashMachineView[] = configured.map((m) => ({
     ...redactRemoteMachine(m, { remoteCaller: opts.remoteCaller }),
     activePeers: peerCounts.get(m.alias) ?? 0,
+    sshCommand: buildMachineSshCommand(m, { includeIdentityFile: !opts.remoteCaller }),
   }));
   return { count: machines.length, machines };
 }

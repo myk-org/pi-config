@@ -33,6 +33,7 @@ import {
 import { hasInteractiveTui, isHeadlessChildSession } from "../shared/live-ctx.js";
 import { createLogger } from "../shared/logger.js";
 import { shouldSkipOneshotRegister } from "../shared/oneshot.js";
+import { parseRemoteWsUrl } from "../shared/remote-machines.js";
 import {
   createWsHubClient,
   resolveWsHubConnection,
@@ -235,8 +236,10 @@ const PI_WS_RUNTIME_BIN_RE = /(?:^|[/\\])(?:node|nodejs|tsx|bun|env)(?:\.exe)?$/
 function resolveConfiguredRemoteHubTarget(cwd: string): WsHubConnectionTarget | null {
   const cfg = getRemoteHubConfig(cwd);
   if (!cfg) return null;
+  const validatedUrl = parseRemoteWsUrl(cfg.url);
+  if (!validatedUrl) return null;
   const token = cfg.token || process.env.PI_WS_TOKEN?.trim() || undefined;
-  return resolveWsHubConnection({ wsHubUrl: cfg.url, wsHubToken: token });
+  return resolveWsHubConnection({ wsHubUrl: validatedUrl, wsHubToken: token });
 }
 
 function resolveExplicitEnvTarget(): WsHubConnectionTarget | null {

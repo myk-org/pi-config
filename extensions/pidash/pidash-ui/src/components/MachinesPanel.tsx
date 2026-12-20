@@ -8,9 +8,33 @@ interface Props {
   notify: (msg: string, level?: string) => void;
 }
 
+function shellQuotePosix(arg: string): string {
+  return /^[A-Za-z0-9._/:=-]+$/.test(arg) ? arg : `'${arg.replace(/'/g, "'\\''")}'`;
+}
+
 function buildMachineSshCommand(m: RemoteMachineSummary): string {
+  if (typeof m.sshCommand === "string" && m.sshCommand.trim()) {
+    return m.sshCommand.trim();
+  }
   const host = m.host.startsWith("[") && m.host.endsWith("]") ? m.host.slice(1, -1) : m.host;
-  return `ssh -F /dev/null -o BatchMode=yes -p ${m.port} ${m.user}@${host}`;
+  const parts = [
+    "ssh",
+    "-F",
+    "/dev/null",
+    "-o",
+    "BatchMode=yes",
+    "-o",
+    "StrictHostKeyChecking=accept-new",
+    "-o",
+    "ConnectTimeout=10",
+    "-p",
+    String(m.port),
+  ];
+  if (m.identityFile?.trim()) {
+    parts.push("-i", shellQuotePosix(m.identityFile.trim()));
+  }
+  parts.push(`${m.user}@${host}`);
+  return parts.join(" ");
 }
 
 function formatMachinesCopyText(machines: readonly RemoteMachineSummary[]): string {

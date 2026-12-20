@@ -268,8 +268,8 @@ export function createMachinesHandler(opts: MachinesHandlerOptions = {}): Machin
     verifyBearerToken,
     verifyMachineEnabledAndIp,
 
-    getStatusSnapshot(ctx: { remoteCaller: boolean }): unknown {
-      const machines = listMachines({ remoteCaller: ctx.remoteCaller });
+    getStatusSnapshot(ctx: { remoteCaller: boolean; isLoopback?: boolean }): unknown {
+      const machines = listMachines({ remoteCaller: ctx.remoteCaller || ctx.isLoopback === false });
       return { count: machines.length, machines };
     },
 
@@ -280,7 +280,9 @@ export function createMachinesHandler(opts: MachinesHandlerOptions = {}): Machin
         sendJson(res, 405, { error: "Method not allowed" });
         return true;
       }
-      sendJson(res, 200, { machines: listMachines({ remoteCaller: ctx.remoteCaller }) });
+      sendJson(res, 200, {
+        machines: listMachines({ remoteCaller: ctx.remoteCaller || ctx.isLoopback === false }),
+      });
       return true;
     },
 
@@ -290,7 +292,7 @@ export function createMachinesHandler(opts: MachinesHandlerOptions = {}): Machin
       switch (req.method) {
         case "list":
         case "machines.list": {
-          return { machines: listMachines({ remoteCaller: ctx.remoteCaller }) };
+          return { machines: listMachines({ remoteCaller: ctx.remoteCaller || ctx.isLoopback === false }) };
         }
 
         case "probe":
@@ -348,7 +350,7 @@ export function createMachinesHandler(opts: MachinesHandlerOptions = {}): Machin
           });
           return {
             ok: true,
-            machine: redactRemoteMachine(normalized.value, { remoteCaller: ctx.remoteCaller }),
+            machine: redactRemoteMachine(normalized.value, { remoteCaller: ctx.remoteCaller || ctx.isLoopback === false }),
             plaintextToken,
           };
         }
@@ -407,17 +409,22 @@ export function createMachinesHandler(opts: MachinesHandlerOptions = {}): Machin
           if (!saved.ok) {
             throw makeRpcError("persist_failed", saved.error);
           }
+          const revokedTokens = !p.enabled
+            ? (opts.revokeTokensByMachine?.(aliasCheck.value) ?? 0)
+            : 0;
           const disconnectedPeers = !p.enabled
             ? (opts.disconnectPeersByMachine?.(aliasCheck.value, "Remote machine disabled") ?? 0)
             : 0;
           log.info("remote_machine_enabled_changed", {
             alias: aliasCheck.value,
             enabled: p.enabled,
+            revokedTokens,
             disconnectedPeers,
           });
           return {
             ok: true,
-            machine: redactRemoteMachine(updated, { remoteCaller: ctx.remoteCaller }),
+            machine: redactRemoteMachine(updated, { remoteCaller: ctx.remoteCaller || ctx.isLoopback === false }),
+            revokedTokens,
             disconnectedPeers,
           };
         }
@@ -445,18 +452,21 @@ export function createMachinesHandler(opts: MachinesHandlerOptions = {}): Machin
           if (!saved.ok) {
             throw makeRpcError("persist_failed", saved.error);
           }
+          const revokedTokens = opts.revokeTokensByMachine?.(aliasCheck.value) ?? 0;
           const disconnectExisting = p.disconnectExisting !== false;
           const disconnectedPeers = disconnectExisting
             ? (opts.disconnectPeersByMachine?.(aliasCheck.value, "Remote machine token rotated") ?? 0)
             : 0;
           log.info("remote_machine_token_rotated", {
             alias: aliasCheck.value,
+            revokedTokens,
             disconnectedPeers,
           });
           return {
             ok: true,
-            machine: redactRemoteMachine(updated, { remoteCaller: ctx.remoteCaller }),
+            machine: redactRemoteMachine(updated, { remoteCaller: ctx.remoteCaller || ctx.isLoopback === false }),
             plaintextToken,
+            revokedTokens,
             disconnectedPeers,
           };
         }

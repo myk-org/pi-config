@@ -814,8 +814,29 @@ export function registerStatuspage(pi: ExtensionAPI, opts: StatuspageRegisterOpt
     ctx: any,
     actionOpts?: { notifyProgress?: boolean },
   ): Promise<DaemonActionResult> {
+    if (supervisedPeer && action !== "status") {
+      return {
+        ok: false,
+        text: `Refused: statuspage "${action}" is blocked inside supervised COMS peers. Only read-only "status" is permitted.`,
+      };
+    }
     const actionCwd = ctx?.cwd || process.cwd();
     if (isRemoteHubMode(actionCwd)) {
+      if (action === "stop") {
+        const stopRes = await stopDaemon(ctx);
+        return { ...stopRes, disabled: true };
+      }
+      if (action === "restart") {
+        await stopDaemon(ctx);
+        log.info("statuspage_action_skipped_remote_hub_mode", { action, cwd: actionCwd });
+        return {
+          ok: false,
+          running: false,
+          port: null,
+          disabled: true,
+          text: 'statuspage: stopped any lingering local daemon; "restart" is disabled in remote_hub_mode (local daemons are disabled).',
+        };
+      }
       log.info("statuspage_action_skipped_remote_hub_mode", { action, cwd: actionCwd });
       return {
         ok: action === "status",
@@ -826,12 +847,6 @@ export function registerStatuspage(pi: ExtensionAPI, opts: StatuspageRegisterOpt
           action === "status"
             ? "statuspage: disabled (remote_hub_mode — local daemons are not spawned)."
             : `statuspage: "${action}" skipped in remote_hub_mode (local daemons are disabled).`,
-      };
-    }
-    if (supervisedPeer && action !== "status") {
-      return {
-        ok: false,
-        text: `Refused: statuspage "${action}" is blocked inside supervised COMS peers. Only read-only "status" is permitted.`,
       };
     }
     const notifyProgress = actionOpts?.notifyProgress ?? false;

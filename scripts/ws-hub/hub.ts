@@ -111,6 +111,7 @@ export interface WsHubEventContext {
 
 export interface WsHubHttpContext {
   remoteCaller: boolean;
+  isLoopback?: boolean;
   token?: WsHubTokenMetadata | null;
 }
 
@@ -126,7 +127,7 @@ export interface WsHubDomainHandler {
   onPeerDisconnect?(sessionId: string): void;
   onClientDisconnect?(connId: string): void;
   redactEventPayload?(payload: unknown): unknown;
-  getStatusSnapshot?(ctx: { remoteCaller: boolean }): unknown;
+  getStatusSnapshot?(ctx: { remoteCaller: boolean; isLoopback?: boolean }): unknown;
   close?(): void;
   onHttpRoute?(
     url: URL,
@@ -167,7 +168,7 @@ export interface WsHub {
   readonly serverId: string;
   registerHandler(handler: WsHubDomainHandler): void;
   getDomains(): WsHubDomain[];
-  getDomainSnapshots(ctx: { remoteCaller: boolean }): Record<string, unknown>;
+  getDomainSnapshots(ctx: { remoteCaller: boolean; isLoopback?: boolean }): Record<string, unknown>;
   attachPeerSocket(ws: WsHubSocketLike, meta: WsHubConnectionMeta): void;
   attachClientSocket(ws: WsHubSocketLike, meta: WsHubConnectionMeta): void;
   broadcastEvent(ev: WsHubEventInput): void;
@@ -340,7 +341,7 @@ export function createWsHub(opts: WsHubOptions = {}): WsHub {
     return Array.from(handlers.keys());
   }
 
-  function getDomainSnapshots(ctx: { remoteCaller: boolean }): Record<string, unknown> {
+  function getDomainSnapshots(ctx: { remoteCaller: boolean; isLoopback?: boolean }): Record<string, unknown> {
     const out: Record<string, unknown> = {};
     for (const handler of handlers.values()) {
       if (!handler.getStatusSnapshot) continue;

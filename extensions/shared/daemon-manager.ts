@@ -1105,7 +1105,45 @@ export function createDaemonClient<TConnectData = void>(
     ctx: any,
     opts?: { notifyProgress?: boolean },
   ): Promise<DaemonActionResult> {
+    if (adapter.beforeCommand?.(action, ctx) === false) {
+      return {
+        ok: false,
+        abortedByGuard: true,
+        text: `${adapter.name} is unavailable in the current mode.`,
+      };
+    }
+
     if (resolveRemoteHubMode(ctx)) {
+      if (action === "stop") {
+        disconnect();
+        await adapter.stopDaemon(ctx);
+        if (ctx?.hasUI) {
+          ctx.ui.setStatus(adapter.statusKey, undefined);
+        }
+        return {
+          ok: true,
+          running: false,
+          connected: false,
+          disabled: true,
+          text: `${adapter.name} server stopped (remote_hub_mode)`,
+        };
+      }
+      if (action === "restart") {
+        // Stop any lingering local daemon rather than stranding it, while still blocking local respawn.
+        disconnect();
+        await adapter.stopDaemon(ctx);
+        if (ctx?.hasUI) {
+          ctx.ui.setStatus(adapter.statusKey, undefined);
+        }
+        adapter.log.info("daemon_action_skipped_remote_hub_mode", { daemon: adapter.name, action });
+        return {
+          ok: false,
+          running: false,
+          connected: false,
+          disabled: true,
+          text: `${adapter.name}: stopped any lingering local daemon; "restart" is disabled in remote_hub_mode (connected to remote pi-ws-server hub).`,
+        };
+      }
       adapter.log.info("daemon_action_skipped_remote_hub_mode", { daemon: adapter.name, action });
       if (action === "status") {
         return {
@@ -1122,13 +1160,6 @@ export function createDaemonClient<TConnectData = void>(
         connected: false,
         disabled: true,
         text: `${adapter.name}: "${action}" skipped in remote_hub_mode (connected to remote pi-ws-server hub; local daemons are disabled).`,
-      };
-    }
-    if (adapter.beforeCommand?.(action, ctx) === false) {
-      return {
-        ok: false,
-        abortedByGuard: true,
-        text: `${adapter.name} is unavailable in the current mode.`,
       };
     }
 

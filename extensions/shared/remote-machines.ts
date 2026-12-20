@@ -136,6 +136,7 @@ export interface ProbeRemoteMachineDeps {
   ) => Promise<{ stdout: string; stderr: string }>;
   timeoutMs?: number;
   minPiVersion?: string;
+  podmanImage?: string;
   logger?: RemoteMachinesLogger;
 }
 
@@ -163,6 +164,7 @@ export const DEFAULT_REMOTE_MAX_PEERS = 4;
 export const MAX_REMOTE_MAX_PEERS = 128;
 export const DEFAULT_REMOTE_PROBE_TIMEOUT_MS = 20_000;
 export const DEFAULT_REMOTE_HUB_LEASE_MS = 300_000;
+export const DEFAULT_REMOTE_PODMAN_IMAGE = "localhost/pi-peer:latest";
 
 const CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/;
 const SAFE_HOST_RE = /^[A-Za-z0-9._:\[\]-]{1,253}$/;
@@ -240,6 +242,8 @@ export function parseRemoteWsUrl(raw: unknown): string | null {
   if (parsed.protocol !== "ws:" && parsed.protocol !== "wss:") return null;
   if (!parsed.hostname) return null;
   if (parsed.username || parsed.password) return null;
+  if (parsed.search || parsed.hash) return null;
+  if (parsed.pathname !== "" && parsed.pathname !== "/" && parsed.pathname !== "/ws/peer") return null;
   if (parsed.port) {
     const portNum = Number(parsed.port);
     if (!Number.isInteger(portNum) || portNum < 1 || portNum > 65535) return null;
@@ -554,6 +558,23 @@ export function buildSshBaseArgs(
 }
 
 /**
+ * Build a copyable SSH login command matching `buildSshBaseArgs` (always `-F /dev/null`).
+ * Set `includeIdentityFile: false` for remote callers so local private key paths are never exposed.
+ */
+export function buildMachineSshCommand(
+  machine: Pick<RemoteMachineRecord, "host" | "port" | "user" | "identityFile">,
+  opts: { includeIdentityFile?: boolean } = {},
+): string {
+  const effective = opts.includeIdentityFile === false ? { ...machine, identityFile: undefined } : machine;
+  const sshArgs = buildSshBaseArgs(effective).map((a) =>
+    /^[A-Za-z0-9._/:=-]+$/.test(a) ? a : shellQuotePosix(a),
+  );
+  const dest = formatSshDestination(machine);
+  const formattedDest = /^[A-Za-z0-9._@:/-]+$/.test(dest) ? dest : shellQuotePosix(dest);
+  return ["ssh", ...sshArgs, formattedDest].join(" ");
+}
+
+/**
  * Build a copyable shell command to interactively attach to a remote peer over SSH `-F /dev/null`.
  * - `podman`: `ssh -F /dev/null ... -t user@host podman exec -it <container> bash`
  * - `native`: `ssh -F /dev/null ... -t user@host 'cd <ws> && exec ${SHELL:-/bin/sh} -l'`
@@ -641,11 +662,19 @@ function extractSemverToken(raw: string | null | undefined): string | null {
   return match ? match[1]! : null;
 }
 
-function buildRemoteProbeScript(backend: RemoteMachineBackend, hubProbeUrl: string): string {
+function buildRemoteProbeScript(
+  backend: RemoteMachineBackend,
+  hubProbeUrl: string,
+  podmanImage: string = DEFAULT_REMOTE_PODMAN_IMAGE,
+): string {
   const quotedUrl = shellQuotePosix(hubProbeUrl);
+  const quotedImage = shellQuotePosix(podmanImage);
   const backendLines =
     backend === "podman"
-      ? ['printf "PODMAN_VER=%s\\n" "$(podman --version 2>/dev/null | head -n 1 || true)"']
+      ? [
+          'printf "PODMAN_VER=%s\\n" "$(podman --version 2>/dev/null | head -n 1 || true)"',
+          `if command -v podman >/dev/null 2>&1 && podman image exists ${quotedImage} >/dev/null 2>&1; then printf "PODMAN_IMAGE_OK=1\\n"; else printf "PODMAN_IMAGE_OK=0\\n"; fi`,
+        ]
       : [
           'printf "NODE_VER=%s\\n" "$(node -v 2>/dev/null | head -n 1 || true)"',
           'printf "PI_VER=%s\\n" "$(pi --version 2>/dev/null | head -n 1 || true)"',
@@ -659,10 +688,12 @@ function buildRemoteProbeScript(backend: RemoteMachineBackend, hubProbeUrl: stri
     'HUB_RC=1',
     'if command -v curl >/dev/null 2>&1; then',
     '  HUB_BODY=$(curl -fsS --max-time 5 "$HUB_URL" 2>/dev/null) && HUB_RC=0 || HUB_RC=$?',
-    'elif command -v node >/dev/null 2>&1; then',
-    '  HUB_BODY=$(node -e "fetch(process.argv[1],{signal:AbortSignal.timeout(5000)}).then(r=>r.ok?r.text():Promise.reject(r.status)).then(t=>process.stdout.write(t)).catch(()=>process.exit(1))" "$HUB_URL" 2>/dev/null) && HUB_RC=0 || HUB_RC=$?',
+    'elif command -v wget >/dev/null 2>&1; then',
+    '  HUB_BODY=$(wget -qO- -T 5 "$HUB_URL" 2>/dev/null) && HUB_RC=0 || HUB_RC=$?',
     'elif command -v python3 >/dev/null 2>&1; then',
     '  HUB_BODY=$(python3 -c "import sys,urllib.request;print(urllib.request.urlopen(sys.argv[1],timeout=5).read().decode())" "$HUB_URL" 2>/dev/null) && HUB_RC=0 || HUB_RC=$?',
+    'elif command -v node >/dev/null 2>&1; then',
+    '  HUB_BODY=$(node -e "fetch(process.argv[1],{signal:AbortSignal.timeout(5000)}).then(r=>r.ok?r.text():Promise.reject(r.status)).then(t=>process.stdout.write(t)).catch(()=>process.exit(1))" "$HUB_URL" 2>/dev/null) && HUB_RC=0 || HUB_RC=$?',
     'else',
     '  HUB_RC=127',
     'fi',
@@ -699,6 +730,7 @@ export async function probeRemoteMachine(
 ): Promise<RemoteMachineProbeResult> {
   const startedAt = Date.now();
   const minPiVersion = deps.minPiVersion ?? REMOTE_MIN_PI_VERSION;
+  const podmanImage = (deps.podmanImage || DEFAULT_REMOTE_PODMAN_IMAGE).trim();
   const timeoutMs = deps.timeoutMs ?? DEFAULT_REMOTE_PROBE_TIMEOUT_MS;
   const execFn =
     deps.execFile ??
@@ -758,7 +790,7 @@ export async function probeRemoteMachine(
   const sshArgs = [
     ...buildSshBaseArgs(machine),
     formatSshDestination(machine),
-    buildRemoteProbeScript(machine.backend, hubProbeUrl),
+    buildRemoteProbeScript(machine.backend, hubProbeUrl, podmanImage),
   ];
 
   let stdout = "";
@@ -804,6 +836,13 @@ export async function probeRemoteMachine(
     if (!podmanVer) {
       backendOk = false;
       errors.push(`Remote machine "${machine.alias}" (podman backend): "podman" was not found on PATH.`);
+    } else if (kv.get("PODMAN_IMAGE_OK") !== "1") {
+      backendOk = false;
+      errors.push(
+        `Remote machine "${machine.alias}" (podman backend): required image "${podmanImage}" was not found. ` +
+          `Build it on the remote host (\`podman build -t ${podmanImage} -f Containerfile.peer --build-arg PI_VERSION=${minPiVersion} .\`) ` +
+          `or transfer an existing local image (\`podman save <local-image> | ssh ${formatSshDestination(machine)} podman load && podman tag <local-image> ${podmanImage}\`).`,
+      );
     }
   } else {
     const nodeVer = kv.get("NODE_VER") || null;
@@ -857,7 +896,7 @@ export async function probeRemoteMachine(
   if (!reverseHubOk) {
     const hint =
       hubRc === "127"
-        ? "neither curl, node, nor python3 is installed on the remote machine to probe the hub"
+        ? "neither curl, wget, python3, nor node is installed on the remote machine to probe the hub"
         : `remote host could not reach ${hubProbeUrl} (verify pi_ws_bind is non-loopback and firewall/Tailscale allows inbound traffic to the hub port)`;
     errors.push(`Reverse connectivity check (remote "${machine.alias}" -> hub) failed: ${hint}.`);
   }
