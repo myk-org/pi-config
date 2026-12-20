@@ -47,7 +47,7 @@ export function computeQuestionViewportCap(termRows: number): number {
 
 export function computeBoxHeightBudget(termRows: number): number {
   const rows = Math.max(1, Math.floor(termRows));
-  return Math.min(rows, Math.max(10, Math.floor(rows * 0.45)));
+  return Math.min(rows, Math.max(13, Math.floor(rows * 0.45)));
 }
 
 export function computeSelectMaxVisible(
@@ -58,7 +58,12 @@ export function computeSelectMaxVisible(
   if (itemCount <= 0) return 0;
   const byRatio = Math.max(3, Math.floor(termRows * 0.25));
   if (reservedRows <= 0) return Math.min(itemCount, byRatio);
-  const remaining = Math.max(3, computeBoxHeightBudget(termRows) - reservedRows);
+  const rawRemaining = computeBoxHeightBudget(termRows) - reservedRows;
+  if (termRows < 16) {
+    const fit = itemCount > rawRemaining ? rawRemaining - 1 : rawRemaining;
+    return Math.min(itemCount, Math.max(1, Math.min(byRatio, fit)));
+  }
+  const remaining = Math.max(3, rawRemaining);
   return Math.min(itemCount, Math.min(byRatio, remaining));
 }
 

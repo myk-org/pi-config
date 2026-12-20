@@ -8109,16 +8109,6 @@ export function dangerousApprovalScopes(opts: {
   ];
 }
 
-/** What each scope grants, and for how long — shown on the prompt so the
- *  user picks a scope knowing its lifetime. */
-export const DANGEROUS_SCOPE_GRANTS: Record<DangerousApprovalScope, string> = {
-  once: "run once — this command, now, nothing else",
-  session: "this session — every later run of the SAME statement until the session ends (memory only, never written to settings)",
-  project: "this project — stored in the project settings file, applies to future sessions in this folder",
-  everywhere: "everywhere — stored in your global settings, applies to every future session on this machine",
-  deny: "no — blocked, nothing is approved",
-};
-
 export interface DangerousAllowlistMatch {
   /** The matched settings entry (may contain wildcards). */
   entry: string;

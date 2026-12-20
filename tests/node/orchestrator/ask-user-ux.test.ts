@@ -147,8 +147,8 @@ describe("ask_user tool registration & sizing helpers", () => {
     for (const [rows, expected] of [
       [8, 8],
       [10, 10],
-      [20, 10],
-      [24, 10],
+      [20, 13],
+      [24, 13],
       [30, 13],
       [35, 15],
       [40, 18],
@@ -389,11 +389,11 @@ describe("ask_user filter visibility and dynamic list height (#1317)", () => {
     assert.equal(optionLines.length, 8);
     assert.match(lines.join("\n"), /\(1\/19\)/);
 
-    // Resize terminal to 20 rows -> boxBudget = 10, reservedRows = 6 -> remaining = 4, byRatio = 5 -> maxVisible = 4
+    // Resize terminal to 20 rows -> boxBudget = 13, reservedRows = 6 -> remaining = 7, byRatio = 5 -> maxVisible = 5
     h.setTermRows(20);
     const mediumLines = h.component.render(70);
     const mediumOptionLines = mediumLines.filter((line: string) => /Option \d+/.test(line));
-    assert.equal(mediumOptionLines.length, 4);
+    assert.equal(mediumOptionLines.length, 5);
 
     // Resize terminal to 12 rows -> byRatio = 3 -> maxVisible = 3
     h.setTermRows(12);

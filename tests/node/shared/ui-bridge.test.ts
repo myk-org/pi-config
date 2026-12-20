@@ -619,7 +619,7 @@ describe("ui-bridge bounded viewport, on-demand filter, peek, and Esc cancel (#1
     assert.match(comp.render(60).join("\n"), /lines 1–7 of 20/);
 
     ctx.setRows(20);
-    assert.match(comp.render(60).join("\n"), /lines 1–3 of 20/);
+    assert.match(comp.render(60).join("\n"), /lines 1–4 of 20/);
 
     comp.handleInput("\x1b");
     assert.equal(await p, undefined);
@@ -689,6 +689,31 @@ describe("question viewport approval UX (#1931)", () => {
     assert.equal(await p, undefined);
   });
 
+  it("keeps 10-row five-option approval dialog within terminal height", async () => {
+    const pi = fakePi();
+    const ctx = fakeCtxWithRows(10);
+    const bridged = createBridgedUi(pi as any);
+    const longTitle = Array.from({ length: 20 }, (_, i) => `Prompt line ${i + 1}`).join("\n");
+    const options = [
+      "Yes — run once",
+      "Allow for this session",
+      "Always allow (this project)",
+      "Always allow (everywhere)",
+      "No",
+    ];
+    const p = bridged.select(ctx as any, longTitle, options);
+    const comp = ctx.calls[0].component;
+
+    const lines = comp.render(80);
+    const joined = lines.join("\n");
+    assert.ok(lines.length <= 10, `expected rendered height <= 10 rows, got ${lines.length}`);
+    assert.ok(joined.includes("Yes — run once"));
+    assert.ok(joined.includes("esc cancel"));
+
+    comp.handleInput("\x1b");
+    assert.equal(await p, undefined);
+  });
+
   it("renders real bash-policy subagent command above the fold across 24 to 40 rows", async () => {
     const tmpDir = makeTempDir("pi-ui-bridge-1931-");
     const prevGlobalSettings = getGlobalSettingsPath();
@@ -700,6 +725,7 @@ describe("question viewport approval UX (#1931)", () => {
       const res = await evaluateBashPolicy({
         command: "git -C .worktrees/feat-issue-1895-remote-machines reset --hard HEAD",
         cwd: tmpDir,
+        sessionId: "sess-1936",
         inContainer: false,
         isSubagentChild: true,
         agentName: "git-expert",
@@ -713,7 +739,8 @@ describe("question viewport approval UX (#1931)", () => {
         },
       });
       assert.equal(res.action, "block");
-      assert.ok(promptTitle.length > 0 && options.length > 0);
+      assert.ok(promptTitle.length > 0);
+      assert.equal(options.length, 5, `expected 5 options, got ${JSON.stringify(options)}`);
 
       const subagentTitle = `[Subagent: git-expert · async · /repo]\n${promptTitle}`;
       for (const rows of [24, 30, 40]) {
@@ -733,6 +760,10 @@ describe("question viewport approval UX (#1931)", () => {
         assert.ok(joined.includes("--hard HEAD"), `rows=${rows}: missing --hard HEAD`);
         assert.equal(joined.includes("```"), false, `rows=${rows}: unexpected fence delimiter`);
         assert.ok(joined.includes("Yes — run once"), `rows=${rows}: missing Yes — run once`);
+        assert.ok(joined.includes("Allow for this session"), `rows=${rows}: missing Allow for this session`);
+        assert.ok(joined.includes("Always allow (this project)"), `rows=${rows}: missing Always allow (this project)`);
+        assert.ok(joined.includes("Always allow (everywhere)"), `rows=${rows}: missing Always allow (everywhere)`);
+        assert.ok(joined.includes("  No"), `rows=${rows}: missing No`);
         assert.ok(joined.includes("esc cancel"), `rows=${rows}: missing esc cancel`);
 
         comp.handleInput("\x1b");
