@@ -2807,6 +2807,7 @@ describe("setupDiscordBot dedicated guild channel mode wiring", () => {
       process.env.PI_DISCORD_ASK_DELAY_MINUTES = "0";
 
       const { setupDiscordBot } = await import(`../../../extensions/pidash/discord-bot.ts?guild-test=${Date.now()}`);
+      const { createMockDiscordWsBridge } = await import("../helpers/mock-discord-ws-bridge.ts");
       const sentToPi: Array<{ sessionId: string; payload: any }> = [];
       const piClients = new Map<string, any>([
         ["101:/work/alpha", {
@@ -2818,9 +2819,8 @@ describe("setupDiscordBot dedicated guild channel mode wiring", () => {
       const piEventHooks: Array<(sessionId: string, event: any) => void> = [];
 
       const handle = setupDiscordBot({
-        piClients,
-        piEventHooks,
-        wsHub: false,
+        wsHub: createMockDiscordWsBridge({ clients: piClients, piEventHooks }),
+        allowDuplicate: true,
       });
 
       assert.ok(clientInstance);
@@ -3988,14 +3988,14 @@ describe("Session Header Card edge cases from Qodo review (#1828)", () => {
       process.env.DISCORD_GUILD_ID = "guild-repin";
 
       const { setupDiscordBot } = await import(`../../../extensions/pidash/discord-bot.ts?repin-test=${Date.now()}`);
+      const { createMockDiscordWsBridge } = await import("../helpers/mock-discord-ws-bridge.ts");
       const piClients = new Map<string, any>([
         ["1:/work/alpha", { session: { sessionId: "1:/work/alpha", cwd: "/work/alpha", projectRoot: "/work/alpha", active: true }, ws: { send: () => {} }, replaying: false }],
         ["2:/work/beta", { session: { sessionId: "2:/work/beta", cwd: "/work/beta", projectRoot: "/work/alpha", active: true }, ws: { send: () => {} }, replaying: false }],
       ]);
       setupDiscordBot({
-        piClients,
-        piEventHooks: [],
-        wsHub: false,
+        wsHub: createMockDiscordWsBridge({ clients: piClients }),
+        allowDuplicate: true,
       });
       for (const listener of clientInstance.listeners("ready")) {
         await listener(clientInstance);
@@ -4616,6 +4616,7 @@ describe("setupDiscordBot #ask-user mirror clearing (#1831)", () => {
     process.env.PI_DISCORD_ASK_DELAY_MINUTES = "0";
 
     const { setupDiscordBot } = await import(`../../../extensions/pidash/discord-bot.ts?ask-clear=${Date.now()}-${Math.random()}`);
+    const { createMockDiscordWsBridge } = await import("../helpers/mock-discord-ws-bridge.ts");
     const sentToPi: Array<{ sessionId: string; payload: any }> = [];
     const piClients = new Map<string, any>([
       ["201:/work/beta", {
@@ -4626,9 +4627,8 @@ describe("setupDiscordBot #ask-user mirror clearing (#1831)", () => {
     ]);
     const piEventHooks: Array<(sessionId: string, event: any) => void> = [];
     const handle = setupDiscordBot({
-      piClients,
-      piEventHooks,
-      wsHub: false,
+      wsHub: createMockDiscordWsBridge({ clients: piClients, piEventHooks }),
+      allowDuplicate: true,
     });
     for (const listener of clientInstance.listeners("ready")) {
       await listener(clientInstance);

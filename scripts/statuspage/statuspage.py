@@ -2471,7 +2471,7 @@ def coms_cwd_slugs(repo_path: Path) -> list[str]:
 
 
 def _is_supervised_peer(raw: dict[str, Any]) -> bool:
-    """Return True for supervised COMS peers in a pi-ws-server /api/peers payload."""
+    """Return True for supervised COMS peers in a pi-ws-server /api/coms/peers payload."""
     supervised = raw.get("supervised")
     if isinstance(supervised, bool):
         return supervised
@@ -2665,9 +2665,6 @@ def _fetch_pi_ws_json(path: str, *, timeout: float = 2.0, repo_path: Path | str 
     return data
 
 
-_DEFAULT_FETCH_PI_WS_JSON = _fetch_pi_ws_json
-
-
 def _probe_pi_ws_health(repo_path: Path | str | None = None, *, timeout: float = 1.5) -> dict[str, Any] | None:
     """Probe pi-ws-server ``/api/health`` directly; return validated health payload or None."""
     data = _fetch_pi_ws_json("/api/health", timeout=timeout, repo_path=repo_path)
@@ -2739,29 +2736,14 @@ def _collect_coms_peers_from_pi_ws(
     *,
     repo_path: Path | None = None,
 ) -> list[dict[str, Any]] | None:
-    """Query pi-ws-server ``/api/coms/peers`` (falling back to ``/api/peers`` on 404); return None if unreachable."""
+    """Query pi-ws-server ``/api/coms/peers``; return None if unreachable."""
     api_reachable = False
-    use_fallback_peers = False
-    use_patched_fetch = _fetch_pi_ws_json is not _DEFAULT_FETCH_PI_WS_JSON
     peers: list[dict[str, Any]] = []
     seen_names: set[str] = set()
 
     for slug in slugs:
         query = urllib.parse.urlencode({"project": slug})
-        data: Any | None = None
-        if use_patched_fetch:
-            if not use_fallback_peers:
-                data = _fetch_pi_ws_json(f"/api/coms/peers?{query}", repo_path=repo_path)
-            if data is None:
-                data = _fetch_pi_ws_json(f"/api/peers?{query}", repo_path=repo_path)
-        else:
-            if not use_fallback_peers:
-                status, data = _fetch_pi_ws_json_status(f"/api/coms/peers?{query}", repo_path=repo_path)
-                if status == 404:
-                    use_fallback_peers = True
-                    _, data = _fetch_pi_ws_json_status(f"/api/peers?{query}", repo_path=repo_path)
-            else:
-                _, data = _fetch_pi_ws_json_status(f"/api/peers?{query}", repo_path=repo_path)
+        data = _fetch_pi_ws_json(f"/api/coms/peers?{query}", repo_path=repo_path)
         if not isinstance(data, dict) or not isinstance(data.get("peers"), list):
             continue
         api_reachable = True

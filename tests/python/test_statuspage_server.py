@@ -290,10 +290,11 @@ class _FakePiWsServer:
                     body = {"sessions": outer._sessions}
                 elif parsed.path == "/api/coms/peers":
                     if outer._coms_peers_by_project is None:
-                        self._respond(404, {"error": "Not found"})
-                        return
-                    slug = (parse_qs(parsed.query).get("project") or [""])[0]
-                    body = {"peers": outer._coms_peers_by_project.get(slug, [])}
+                        slug = (parse_qs(parsed.query).get("project") or [""])[0]
+                        body = {"peers": outer._peers_by_project.get(slug, [])}
+                    else:
+                        slug = (parse_qs(parsed.query).get("project") or [""])[0]
+                        body = {"peers": outer._coms_peers_by_project.get(slug, [])}
                 elif parsed.path == "/api/peers":
                     slug = (parse_qs(parsed.query).get("project") or [""])[0]
                     body = {"peers": outer._peers_by_project.get(slug, [])}
@@ -653,6 +654,29 @@ def test_collect_coms_peers_prefers_api_coms_peers_telemetry(tmp_path: Path, mon
     assert peers[0]["workload"] == {"tasks": 4, "agents": 2, "crons": 1}
     assert "/api/coms/peers" in server.requested_paths
     assert "/api/peers" not in server.requested_paths
+
+
+def test_collect_coms_peers_does_not_fallback_to_api_peers_on_404(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    lock_path = _isolate_pi_ws_env(monkeypatch, tmp_path)
+    monkeypatch.setenv("PI_WS_TOKEN", "coms-token")
+    monkeypatch.setattr(sp, "_fetch_pidash_json", lambda _path: None)
+    repo_dir = tmp_path / "repo"
+    repo_dir.mkdir()
+    slugs = sp.coms_cwd_slugs(str(repo_dir))
+    requested: list[str] = []
+
+    def fake_fetch(path: str, **_kw: Any) -> Any:
+        requested.append(path)
+        return None
+
+    monkeypatch.setattr(sp, "_fetch_pi_ws_json", fake_fetch)
+    peers = sp._collect_coms_peers_from_pi_ws(slugs, repo_path=repo_dir)
+    assert peers is None
+    assert all(p.startswith("/api/coms/peers?") for p in requested)
+    assert not any(p.startswith("/api/peers") for p in requested)
+    assert not lock_path.exists()
 
 
 def test_collect_coms_peers_warns_when_pi_ws_unreachable(

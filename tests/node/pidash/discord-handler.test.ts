@@ -15,6 +15,7 @@ import { createRequire } from "node:module";
 import { after, beforeEach, describe, it, mock } from "node:test";
 
 import { setupDiscordBot } from "../../../extensions/pidash/discord-bot.ts";
+import { createMockDiscordWsBridge } from "../helpers/mock-discord-ws-bridge.ts";
 import { readGlobalAfkPresence } from "../../../extensions/shared/afk-presence.ts";
 import { clearPendingLogLines, getLastFileLogError, getPiLogPath, setLogLevelPin } from "../../../extensions/shared/file-logger.ts";
 
@@ -210,9 +211,8 @@ function startBot(opts: {
   const emitter: NodeJS.EventEmitter = process;
   const previousListeners = new Map(signals.map((signal) => [signal, new Set(emitter.listeners(signal))] as const));
   const handle = setupDiscordBot({
-    piClients,
-    piEventHooks: hooks,
-    wsHub: false,
+    wsHub: createMockDiscordWsBridge({ clients: piClients, piEventHooks: hooks, homeDir: tmp }),
+    allowDuplicate: true,
     log: () => {},
     ...(opts.worktreeOps ? { worktreeOps: opts.worktreeOps } : {}),
     ...(opts.getUsage ? { getUsage: opts.getUsage } : {}),

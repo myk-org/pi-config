@@ -10,7 +10,7 @@ import { EventEmitter } from "node:events";
 import * as path from "node:path";
 import { makeFileTempDir, makeTempDir } from "../helpers/temp-dirs.js";
 import {
-  CONFIRM_BRIDGE_SOCK_ENV,
+  CONFIRM_BRIDGE_URL_ENV,
   CONFIRM_BRIDGE_TOKEN_ENV,
   createParentConfirmBridgeUi,
   createSubagentConfirmBridgeServer,
@@ -32,7 +32,7 @@ const ISOLATED_AMBIENT_KEYS = [
   "PI_SUBAGENT_CHILD",
   "PI_COMS_SUPERVISED_PEER",
   "PI_AFK_FILE",
-  CONFIRM_BRIDGE_SOCK_ENV,
+  CONFIRM_BRIDGE_URL_ENV,
   CONFIRM_BRIDGE_TOKEN_ENV,
 ] as const;
 
@@ -180,7 +180,7 @@ describe("subagent confirmation bridge over pi-ws-server (#1879, #1891)", () => 
     const issued = bridge.issueToken({ agentName: "backend-developer", mode: "sync", cwd: tmpDir });
     await bridge.whenReady();
 
-    assert.equal(issued.env[CONFIRM_BRIDGE_SOCK_ENV], `${wsBaseUrl}/ws/client`);
+    assert.equal(issued.env[CONFIRM_BRIDGE_URL_ENV], `${wsBaseUrl}/ws/client`);
     const ui = createParentConfirmBridgeUi({
       env: { PI_SUBAGENT_CHILD: "1", ...issued.env },
       selectTimeoutMs: 5_000,
@@ -213,12 +213,22 @@ describe("subagent confirmation bridge over pi-ws-server (#1879, #1891)", () => 
     });
     openBridges.push(bridge);
 
-    // Legacy Unix socket path is rejected outright (zero UDS fallback).
+    // Legacy Unix socket path and legacy env var name are rejected outright (zero UDS fallback).
     assert.equal(
       createParentConfirmBridgeUi({
         env: {
           PI_SUBAGENT_CHILD: "1",
-          [CONFIRM_BRIDGE_SOCK_ENV]: "/tmp/legacy.sock",
+          [CONFIRM_BRIDGE_URL_ENV]: "/tmp/legacy.sock",
+          [CONFIRM_BRIDGE_TOKEN_ENV]: "a".repeat(64),
+        },
+      }),
+      null,
+    );
+    assert.equal(
+      createParentConfirmBridgeUi({
+        env: {
+          PI_SUBAGENT_CHILD: "1",
+          __PI_CONFIRM_BRIDGE_SOCK: `${wsBaseUrl}/ws/client`,
           [CONFIRM_BRIDGE_TOKEN_ENV]: "a".repeat(64),
         },
       }),
@@ -231,7 +241,7 @@ describe("subagent confirmation bridge over pi-ws-server (#1879, #1891)", () => 
     const badUi = createParentConfirmBridgeUi({
       env: {
         PI_SUBAGENT_CHILD: "1",
-        [CONFIRM_BRIDGE_SOCK_ENV]: `${wsBaseUrl}/ws/client`,
+        [CONFIRM_BRIDGE_URL_ENV]: `${wsBaseUrl}/ws/client`,
         [CONFIRM_BRIDGE_TOKEN_ENV]: "f".repeat(64),
       },
       selectTimeoutMs: 3_000,
@@ -405,7 +415,7 @@ describe("subagent confirmation bridge over pi-ws-server (#1879, #1891)", () => 
     await withIsolatedEnv({ PI_SUBAGENT_CHILD: "1", ...issued.env }, async () => {
       const ui = createParentConfirmBridgeUi({ selectTimeoutMs: 5_000 });
       assert.ok(ui);
-      assert.equal(process.env[CONFIRM_BRIDGE_SOCK_ENV], undefined);
+      assert.equal(process.env[CONFIRM_BRIDGE_URL_ENV], undefined);
       assert.equal(process.env[CONFIRM_BRIDGE_TOKEN_ENV], undefined);
       assert.equal(await ui.select("First?", ["Allow once", "No"]), "Allow once");
       assert.equal(await ui.select("Second?", ["Allow once", "No"]), "Allow once");
@@ -418,7 +428,7 @@ describe("buildSubagentChildSpec confirmation bridge env scrubbing (#1879)", () 
     const tmpDir = makeTempDir("scb-scrub-");
     await withIsolatedEnv(
       {
-        [CONFIRM_BRIDGE_SOCK_ENV]: "ws://127.0.0.1:19192/ws/client",
+        [CONFIRM_BRIDGE_URL_ENV]: "ws://127.0.0.1:19192/ws/client",
         [CONFIRM_BRIDGE_TOKEN_ENV]: "leaked-secret-token",
       },
       () => {
@@ -430,7 +440,7 @@ describe("buildSubagentChildSpec confirmation bridge env scrubbing (#1879)", () 
           cwd: tmpDir,
           persistSession: false,
         });
-        assert.equal(CONFIRM_BRIDGE_SOCK_ENV in scrubbed.env, false);
+        assert.equal(CONFIRM_BRIDGE_URL_ENV in scrubbed.env, false);
         assert.equal(CONFIRM_BRIDGE_TOKEN_ENV in scrubbed.env, false);
 
         const attached = buildSubagentChildSpec({
@@ -441,11 +451,11 @@ describe("buildSubagentChildSpec confirmation bridge env scrubbing (#1879)", () 
           cwd: tmpDir,
           persistSession: false,
           confirmBridgeEnv: {
-            [CONFIRM_BRIDGE_SOCK_ENV]: "ws://127.0.0.1:19192/ws/client",
+            [CONFIRM_BRIDGE_URL_ENV]: "ws://127.0.0.1:19192/ws/client",
             [CONFIRM_BRIDGE_TOKEN_ENV]: "fresh-token-value",
           },
         });
-        assert.equal(attached.env[CONFIRM_BRIDGE_SOCK_ENV], "ws://127.0.0.1:19192/ws/client");
+        assert.equal(attached.env[CONFIRM_BRIDGE_URL_ENV], "ws://127.0.0.1:19192/ws/client");
         assert.equal(attached.env[CONFIRM_BRIDGE_TOKEN_ENV], "fresh-token-value");
       },
     );
@@ -527,7 +537,7 @@ describe("async subagent confirmation bridge gating (#1879)", () => {
     const agent = { name: "backend-developer", description: "dev", systemPrompt: "", source: "package" as const, filePath: "" };
     const result = spawnAsyncAgent("backend-developer", "run task", tmpDir, [agent]);
     assert.equal(result.error, undefined);
-    assert.equal(capturedEnvs[0][CONFIRM_BRIDGE_SOCK_ENV], undefined);
+    assert.equal(capturedEnvs[0][CONFIRM_BRIDGE_URL_ENV], undefined);
     assert.equal(capturedEnvs[0][CONFIRM_BRIDGE_TOKEN_ENV], undefined);
 
     for (const h of hooks.get("session_shutdown") ?? []) h({ reason: "quit" }, ctx);

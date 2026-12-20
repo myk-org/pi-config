@@ -38,7 +38,7 @@ import { hasInteractiveTui, isHeadlessChildSession, isLiveExtensionCtx } from ".
 import { shouldSkipOneshotRegister } from "../shared/oneshot.js";
 import { clearSettingsCache, getSetting, isRemoteHubMode } from "../orchestrator/project-settings.js";
 import { buildDaemonQrTooltip, clearSlotTooltip, setSlotTooltip } from "../orchestrator/status-bar.js";
-import { getProjectLegacyRunDir, getProjectRunDir, resolveRepoRoot } from "../orchestrator/utils.js";
+import { getProjectRunDir, resolveRepoRoot } from "../orchestrator/utils.js";
 import { createPeerDiffRpcHandlers } from "./diff-ops.js";
 import {
   acquireSpawnLocks,
@@ -192,7 +192,6 @@ export function registerPidiff(pi: ExtensionAPI, opts: PidiffRegisterOptions = {
   let shuttingDown = false;
   let userStopped = false;
   let lockDir = "";
-  let legacyLockDir = "";
   let attachLockDirs: string[] = [];
   let isSupervisedPeerSession = false;
   let currentRepoKey = "";
@@ -336,11 +335,10 @@ export function registerPidiff(pi: ExtensionAPI, opts: PidiffRegisterOptions = {
   ): Promise<number | null> {
     const myRepoKey = currentRepoKey;
     const myLockDir = lockDir;
-    const myLegacyLockDir = legacyLockDir;
     const isStale = () => shuttingDown || currentRepoKey !== myRepoKey || (expectedGen !== undefined && connectGen !== expectedGen);
     if (!myLockDir) return null;
 
-    const { held, contended } = acquireSpawnLocks([myLegacyLockDir, myLockDir]);
+    const { held, contended } = acquireSpawnLocks([myLockDir]);
     if (contended !== null) {
       const lockDecision = evaluateSpawnLock(contended, getSetting(ctx.cwd, "pidiff_stale_lock_timeout_ms"));
       if (lockDecision.action === "recover" || lockDecision.action === "recover_pid_reuse") {
@@ -355,7 +353,7 @@ export function registerPidiff(pi: ExtensionAPI, opts: PidiffRegisterOptions = {
       for (let i = 0; i < 30; i++) {
         await new Promise((r) => setTimeout(r, 1000));
         if (isStale() || !isLiveExtensionCtx(ctx)) return null;
-        const lock = readLockfile(myLockDir, myLegacyLockDir);
+        const lock = readLockfile(myLockDir);
         if (lock && await probePidiffHealth(lock.port)) {
           return lock.port;
         }
@@ -375,7 +373,7 @@ export function registerPidiff(pi: ExtensionAPI, opts: PidiffRegisterOptions = {
       }
       const preferred = mode === "restart"
         ? (preferredPort || null)
-        : (getScopedActivePort() || readLockfile(myLockDir, myLegacyLockDir)?.port || null);
+        : (getScopedActivePort() || readLockfile(myLockDir)?.port || null);
       const effectiveBind = getPidiffBind(ctx);
       const port = await resolvePortForSpawn(preferred, effectiveBind);
       if (isStale()) {
@@ -445,7 +443,7 @@ export function registerPidiff(pi: ExtensionAPI, opts: PidiffRegisterOptions = {
     if (opts.stopDaemonFn) {
       opts.stopDaemonFn();
     } else if (lockDir) {
-      stopPidiffDaemon(lockDir, legacyLockDir, debugLog);
+      stopPidiffDaemon(lockDir, debugLog);
     }
     activePort = 0;
     activePortRepoKey = "";
@@ -542,7 +540,7 @@ export function registerPidiff(pi: ExtensionAPI, opts: PidiffRegisterOptions = {
 
     if (action === "restart") {
       userStopped = false;
-      const preferredPort = lockDir ? (getScopedActivePort() || readLockfile(lockDir, legacyLockDir)?.port || null) : null;
+      const preferredPort = lockDir ? (getScopedActivePort() || readLockfile(lockDir)?.port || null) : null;
       connectGen++;
       const restartGen = connectGen;
       inFlightConnect = null;
@@ -689,8 +687,7 @@ export function registerPidiff(pi: ExtensionAPI, opts: PidiffRegisterOptions = {
 
       if (!lockDir && effectiveCtx.cwd && isGitRepo(effectiveCtx.cwd)) {
         lockDir = path.join(effectiveCtx.cwd, ".pi", "run");
-        legacyLockDir = path.join(effectiveCtx.cwd, ".pi", "tmp");
-        attachLockDirs = [lockDir, legacyLockDir];
+        attachLockDirs = [lockDir];
         currentRepoKey = path.resolve(effectiveCtx.cwd);
       }
       if (!lockDir) return;
@@ -763,25 +760,21 @@ export function registerPidiff(pi: ExtensionAPI, opts: PidiffRegisterOptions = {
 
     if (!inGitRepo) {
       lockDir = "";
-      legacyLockDir = "";
       attachLockDirs = [];
       return;
     }
     if (isSupervisedPeerSession) {
       lockDir = "";
-      legacyLockDir = "";
       attachLockDirs = [
         path.join(repoRoot, ".pi", "run"),
-        path.join(repoRoot, ".pi", "tmp"),
         ...(path.resolve(ctx.cwd) !== path.resolve(repoRoot)
-          ? [path.join(ctx.cwd, ".pi", "run"), path.join(ctx.cwd, ".pi", "tmp")]
+          ? [path.join(ctx.cwd, ".pi", "run")]
           : []),
       ];
       log.debug("supervised_rpc_attach_dirs_resolved", { cwd: ctx.cwd, repoRoot, attachLockDirs });
     } else {
       lockDir = getProjectRunDir(ctx.cwd);
-      legacyLockDir = getProjectLegacyRunDir(ctx.cwd);
-      attachLockDirs = [lockDir, legacyLockDir];
+      attachLockDirs = [lockDir];
     }
 
     if (!isRemoteHubMode(ctx.cwd) && isPidiffEnabled(ctx) && canConnectCtx(ctx)) {
