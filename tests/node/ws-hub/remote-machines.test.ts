@@ -38,6 +38,7 @@ import {
   ensurePiWsHubToken,
   getSetting,
   isRemoteHubMode,
+  isRemoteMachinesEnabled,
   setGlobalSettingsPath,
   updateSetting,
 } from "../../../extensions/orchestrator/project-settings.ts";
@@ -152,6 +153,10 @@ async function startServer(opts: StartPiWsServerOptions = {}): Promise<PiWsServe
     bind: "127.0.0.1",
     lockfilePath: null,
     ...opts,
+    machinesOptions: {
+      isEnabled: () => true,
+      ...opts.machinesOptions,
+    },
   });
   servers.push(handle);
   return handle;
@@ -179,6 +184,7 @@ afterEach(async () => {
   delete process.env.PI_WS_REMOTE_TOKEN;
   delete process.env.PI_WS_HUB_TOKEN;
   delete process.env.PI_WS_DISABLE;
+  delete process.env.PI_REMOTE_MACHINES_ENABLED;
   for (const dir of tmpDirs.splice(0)) {
     try { fs.rmSync(dir, { recursive: true, force: true }); } catch {}
   }
@@ -328,6 +334,7 @@ describe("remote-machines settings isolation & API redaction", () => {
     clearSettingsCache();
 
     const hubToken = "pihub_status_secret_token_9999";
+    assert.equal(updateSetting(repoDir, "global", "remote_machines_enabled", true).ok, true);
     assert.equal(updateSetting(repoDir, "global", "pi_ws_hub_token", hubToken).ok, true);
     clearSettingsCache();
 
@@ -402,6 +409,7 @@ describe("remote-machines settings isolation & API redaction", () => {
   it("createMachinesHandler read-only routes do not invoke ensureHubToken when loadHubToken returns empty", async () => {
     let ensureCalled = 0;
     const handler = createMachinesHandler({
+      isEnabled: () => true,
       loadMachines: () => [],
       loadHubToken: () => "",
       ensureHubToken: () => {
@@ -1341,6 +1349,7 @@ describe("static pi_ws_hub_token & automatic SSH remote provisioning (#1895)", (
     clearSettingsCache();
 
     const customHubToken = "pihub_visible_local_only_9876";
+    assert.equal(updateSetting(repoDir, "global", "remote_machines_enabled", true).ok, true);
     assert.equal(updateSetting(repoDir, "global", "pi_ws_hub_token", customHubToken).ok, true);
     clearSettingsCache();
 
@@ -1455,6 +1464,7 @@ describe("per-machine provisioning, auth revocation, remote-hub guard, and remot
     const sharedHubToken = "pihub_shared_static_secret_1111";
 
     const handler = createMachinesHandler({
+      isEnabled: () => true,
       loadMachines: () => machines,
       saveMachines: (next) => {
         machines = next;
@@ -1491,6 +1501,7 @@ describe("per-machine provisioning, auth revocation, remote-hub guard, and remot
     const sharedHubToken = "pihub_shared_static_secret_2222";
 
     const handler = createMachinesHandler({
+      isEnabled: () => true,
       loadMachines: () => machines,
       saveMachines: (next) => {
         machines = next;
@@ -1530,6 +1541,7 @@ describe("per-machine provisioning, auth revocation, remote-hub guard, and remot
     let lastProvisionedToken = "";
 
     const handler = createMachinesHandler({
+      isEnabled: () => true,
       loadMachines: () => machines,
       saveMachines: (next) => {
         machines = next;
@@ -1573,6 +1585,7 @@ describe("per-machine provisioning, auth revocation, remote-hub guard, and remot
     const hubToken = "pihub_static_disabled_check_3333";
 
     const handler = createMachinesHandler({
+      isEnabled: () => true,
       loadMachines: () => [disabled.machine],
       loadHubToken: () => hubToken,
     });
@@ -2002,5 +2015,162 @@ describe("per-machine provisioning, auth revocation, remote-hub guard, and remot
     assert.ok(output.includes("remote-worker"));
     assert.ok(output.includes("[remote · gpu-box]"));
     assert.ok(output.includes(`\`${attachCmd}\``));
+  });
+});
+
+describe("remote_machines_enabled master toggle", () => {
+  const localRpcCtx = {
+    callerRole: "client" as const,
+    remoteCaller: false,
+    isLoopback: true,
+    broadcastEvent: () => {},
+    callPeerRpc: async () => { throw new Error("unused"); },
+    forwardToPeer: async () => { throw new Error("unused"); },
+  };
+
+  function setupIsolatedSettings(prefix: string): { repoDir: string; globalPath: string } {
+    const tmp = makeTmpDir(prefix);
+    const repoDir = path.join(tmp, "repo");
+    const globalPath = path.join(tmp, "global-settings.json");
+    fs.mkdirSync(path.join(repoDir, ".pi"), { recursive: true });
+    setGlobalSettingsPath(globalPath);
+    clearSettingsCache();
+    return { repoDir, globalPath };
+  }
+
+  function makePidashRouter(defaultCwd: string) {
+    return createPidashApiRouter({
+      getPort: () => 19190,
+      getBind: () => "0.0.0.0",
+      getPiClients: () => new Map(),
+      getLivePeers: () => [],
+      getBrowserCount: () => 0,
+      getAsyncAgents: () => [],
+      defaultCwd,
+    });
+  }
+
+  it("defaults remote_machines_enabled to false", () => {
+    const { repoDir } = setupIsolatedSettings("pi-rm-toggle-default-");
+
+    assert.equal(getSetting(repoDir, "remote_machines_enabled"), false);
+    assert.equal(isRemoteMachinesEnabled(repoDir), false);
+  });
+
+  it("rejects remote_machines_enabled updates in project scope", () => {
+    const { repoDir } = setupIsolatedSettings("pi-rm-toggle-project-reject-");
+
+    assert.equal(updateSetting(repoDir, "project", "remote_machines_enabled", true).ok, false);
+  });
+
+  it("ignores remote_machines_enabled written directly to project settings", () => {
+    const { repoDir } = setupIsolatedSettings("pi-rm-toggle-project-ignore-");
+
+    fs.writeFileSync(
+      path.join(repoDir, ".pi", "pi-config-settings.json"),
+      JSON.stringify({ remote_machines_enabled: true }),
+    );
+    clearSettingsCache();
+
+    assert.equal(getSetting(repoDir, "remote_machines_enabled"), false);
+    assert.equal(isRemoteMachinesEnabled(repoDir), false);
+  });
+
+  it("enables isRemoteMachinesEnabled when PI_REMOTE_MACHINES_ENABLED=1", () => {
+    const { repoDir } = setupIsolatedSettings("pi-rm-toggle-env-");
+
+    process.env.PI_REMOTE_MACHINES_ENABLED = "1";
+    clearSettingsCache();
+
+    assert.equal(isRemoteMachinesEnabled(repoDir), true);
+  });
+
+  it("rejects machines.add RPC with disabled error when remote machines are disabled", async () => {
+    const handler = createMachinesHandler({
+      isEnabled: () => false,
+      loadMachines: () => [],
+      saveMachines: () => ({ ok: true }),
+    });
+
+    await assert.rejects(
+      async () =>
+        handler.onRpc!(localRpcCtx, {
+          type: "rpc.request",
+          msgId: "add-disabled-1",
+          domain: "machines",
+          method: "machines.add",
+          params: { alias: "gpu-off", host: "10.0.0.42", user: "worker", backend: "podman" },
+        }),
+      (err: any) => err?.code === "disabled" && String(err?.message).includes("remote_machines_enabled"),
+    );
+  });
+
+  it("rejects /ws/peer machine token auth with 403 when remote machines are disabled", async () => {
+    const rec = makeMachine({ alias: "gpu-disabled", host: "127.0.0.1", enabled: true });
+    const server = await startServer({
+      isLocalClient: () => false,
+      machinesOptions: {
+        isEnabled: () => false,
+        loadMachines: () => [rec.machine],
+      },
+    });
+
+    const conn = await connectWsPeer(server.port, rec.plaintextToken);
+    assert.equal(conn.ok, false);
+    if (!conn.ok) {
+      assert.equal(conn.status, 403);
+    }
+  });
+
+  it("rejects /ws/peer static hub token auth with 403 when remote machines are disabled", async () => {
+    const hubToken = "pihub_disabled_gate_static_token";
+    const server = await startServer({
+      isLocalClient: () => false,
+      hubToken,
+      machinesOptions: {
+        isEnabled: () => false,
+        loadMachines: () => [],
+      },
+    });
+
+    const conn = await connectWsPeer(server.port, hubToken);
+    assert.equal(conn.ok, false);
+    if (!conn.ok) {
+      assert.equal(conn.status, 403);
+    }
+  });
+
+  it("omits hubToken with enabled false on PiDash /api/machines when remote_machines_enabled is false", async () => {
+    const { repoDir } = setupIsolatedSettings("pi-rm-toggle-pidash-off-");
+    assert.equal(updateSetting(repoDir, "global", "pi_ws_hub_token", "pihub_hidden_when_disabled_001").ok, true);
+    clearSettingsCache();
+
+    const router = makePidashRouter(repoDir);
+    const res = await invokeRouter(router, {
+      urlPath: "/api/machines",
+      remoteAddress: "127.0.0.1",
+      host: "127.0.0.1:19190",
+    });
+
+    assert.equal(res.statusCode, 200);
+    const body = res.json();
+    assert.equal(body.enabled, false);
+    assert.equal("hubToken" in body, false);
+  });
+
+  it("reports enabled true on PiDash /api/machines when remote_machines_enabled is true", async () => {
+    const { repoDir } = setupIsolatedSettings("pi-rm-toggle-pidash-on-");
+    assert.equal(updateSetting(repoDir, "global", "remote_machines_enabled", true).ok, true);
+    clearSettingsCache();
+
+    const router = makePidashRouter(repoDir);
+    const res = await invokeRouter(router, {
+      urlPath: "/api/machines",
+      remoteAddress: "127.0.0.1",
+      host: "127.0.0.1:19190",
+    });
+
+    assert.equal(res.statusCode, 200);
+    assert.equal(res.json().enabled, true);
   });
 });

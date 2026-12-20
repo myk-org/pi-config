@@ -50,6 +50,7 @@ import {
   type ActivityCategory,
   type ActivityEvent,
 } from "../orchestrator/overlay-activity-log.js";
+import { REMOTE_MACHINES_DISABLED_HINT } from "../orchestrator/project-settings.js";
 import {
   isFreshHeartbeat,
   isPeerBusy,
@@ -1847,6 +1848,7 @@ export function sanitizeBundledPiConfigSettings(rawText: string): string {
       const clean = { ...(parsed as Record<string, unknown>) };
       // Never sync host-only pool secrets/hashes or remote tokens into a remote peer's settings file.
       delete clean.remote_machines;
+      delete clean.remote_machines_enabled;
       delete clean.pi_ws_hub_token;
       delete clean.pi_ws_remote_token;
       delete clean.pi_ws_remote_url;
@@ -2021,6 +2023,7 @@ export interface SpawnRemotePeerArgs {
   podmanCpus?: number;
   podmanMemory?: string;
   podmanPidsLimit?: number;
+  remoteMachinesEnabled?: boolean;
   createdBy?: string | null;
   parentSessionId?: string | null;
   /** Injectable hooks for unit tests. */
@@ -2051,6 +2054,9 @@ export type SpawnRemotePeerResult =
  * 7. Persists a host-side supervision record for `coms_peer_kill` and attach commands.
  */
 export async function spawnRemoteSupervisedPeer(args: SpawnRemotePeerArgs): Promise<SpawnRemotePeerResult> {
+  if (args.remoteMachinesEnabled === false) {
+    return { ok: false, pid: null, message: REMOTE_MACHINES_DISABLED_HINT };
+  }
   const cname = args.cname.trim();
   if (!cname || !/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(cname)) {
     return {

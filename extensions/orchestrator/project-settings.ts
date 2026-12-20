@@ -2425,6 +2425,15 @@ export function getRemoteHubConfig(cwd: string = process.cwd()): { url: string; 
   return { url, token };
 }
 
+/** Actionable hint shown when `remote_machines_enabled` is off. */
+export const REMOTE_MACHINES_DISABLED_HINT =
+  "Remote machines pool is disabled. Enable global setting remote_machines_enabled (in /pi-config-settings → Remote Machines, PiDash Settings, or PI_REMOTE_MACHINES_ENABLED=1) to use remote machines.";
+
+/** Return true when the global `remote_machines_enabled` gate is turned on. */
+export function isRemoteMachinesEnabled(cwd: string = process.cwd()): boolean {
+  return getSetting(cwd, "remote_machines_enabled") === true;
+}
+
 /** Return the configured static hub bearer token (`pi_ws_hub_token` / `PI_WS_HUB_TOKEN`), or `""` if unset. */
 export function getPiWsHubToken(cwd: string = process.cwd()): string {
   return String(getSetting(cwd, "pi_ws_hub_token") || "").trim();

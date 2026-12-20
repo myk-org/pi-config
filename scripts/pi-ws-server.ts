@@ -333,8 +333,10 @@ export async function startPiWsServer(opts: StartPiWsServerOptions = {}): Promis
     revokeTokensByMachine: (alias) => tokenStore.revokeByMachine(alias),
   });
   machinesHandlerRef = machinesHandler;
-  // Auto-generate static pi_ws_hub_token once on server startup if unset.
-  machinesHandler.ensureHubToken();
+  // Auto-generate static pi_ws_hub_token once on server startup if unset (only when remote machines are enabled or an explicit hubToken is provided).
+  if (opts.hubToken !== undefined || machinesHandler.isEnabled()) {
+    machinesHandler.ensureHubToken();
+  }
   hub.registerHandler(sessionsHandler);
   hub.registerHandler(runtimeHandler);
   const tasksHandler = createTasksHandler({

@@ -14,10 +14,12 @@ import * as dns from "node:dns";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import * as net from "node:net";
 import {
+  REMOTE_MACHINES_DISABLED_HINT,
   clearSettingsCache,
   ensurePiWsHubToken,
   getPiWsHubToken,
   getSetting,
+  isRemoteMachinesEnabled,
   updateSetting,
 } from "../../extensions/orchestrator/project-settings.ts";
 import { createLogger } from "../../extensions/shared/logger.ts";
@@ -74,10 +76,13 @@ export interface MachinesHandlerOptions {
   ensureHubToken?: () => string;
   /** Optional override for DNS host resolution when `verifySourceIp` is enabled (tests). */
   lookupHostIps?: (host: string) => Promise<string[]>;
+  /** Optional feature-gate override (tests). Defaults to `remote_machines_enabled` setting. */
+  isEnabled?: () => boolean;
 }
 
 export interface MachinesDomainHandler extends WsHubDomainHandler {
   readonly domain: "machines";
+  isEnabled(): boolean;
   getMachines(): RemoteMachineRecord[];
   listMachines(opts?: { remoteCaller?: boolean }): MachineListEntry[];
   getHubToken(): string;
@@ -166,6 +171,12 @@ export function createMachinesHandler(opts: MachinesHandlerOptions = {}): Machin
     opts.ensureHubToken ??
     (() => ensurePiWsHubToken(process.cwd()));
   const lookupIps = opts.lookupHostIps ?? defaultLookupHostIps;
+  const isEnabledFn =
+    opts.isEnabled ??
+    (() => {
+      clearSettingsCache();
+      return isRemoteMachinesEnabled(process.cwd());
+    });
 
   function resolveHubWsUrl(): { ok: true; wsUrl: string } | { ok: false; error: string } {
     const bind = opts.getHubBind?.() ?? "127.0.0.1";
@@ -229,6 +240,10 @@ export function createMachinesHandler(opts: MachinesHandlerOptions = {}): Machin
     const expected = loadHubTokenFn();
     if (!expected || !verifyStaticHubTokenDigest(rawToken, expected)) {
       return { ok: false, status: 401, error: "Invalid or unauthorized bearer token" };
+    }
+    if (!isEnabledFn()) {
+      log.warn("remote_machines_feature_disabled_auth", { kind: "static_hub_token" });
+      return { ok: false, status: 403, error: REMOTE_MACHINES_DISABLED_HINT };
     }
     let matchedMachine: RemoteMachineRecord | null = null;
     if (remoteAddress) {
@@ -328,6 +343,10 @@ export function createMachinesHandler(opts: MachinesHandlerOptions = {}): Machin
     if (!matched) {
       return { ok: false, status: 401, error: "Invalid or unauthorized bearer token" };
     }
+    if (!isEnabledFn()) {
+      log.warn("remote_machines_feature_disabled_auth", { kind: "machine_bearer_token", alias: matched.alias });
+      return { ok: false, status: 403, error: REMOTE_MACHINES_DISABLED_HINT };
+    }
     if (!matched.enabled) {
       log.warn("remote_machine_auth_disabled", { alias: matched.alias });
       return { ok: false, status: 403, error: `Remote machine "${matched.alias}" is disabled` };
@@ -352,6 +371,10 @@ export function createMachinesHandler(opts: MachinesHandlerOptions = {}): Machin
     alias: string,
     remoteAddress?: string,
   ): Promise<{ ok: true; machine: RemoteMachineRecord } | { ok: false; status: 403; error: string }> {
+    if (!isEnabledFn()) {
+      log.warn("remote_machines_feature_disabled_auth", { kind: "machine_token", alias });
+      return { ok: false, status: 403, error: REMOTE_MACHINES_DISABLED_HINT };
+    }
     const machines = loadMachines();
     const matched = machines.find((m) => m.alias === alias);
     if (!matched) {
@@ -372,6 +395,13 @@ export function createMachinesHandler(opts: MachinesHandlerOptions = {}): Machin
       return { ok: false, status: 403, error: `Source IP mismatch for remote machine "${alias}"` };
     }
     return { ok: true, machine: matched };
+  }
+
+  function assertMachinesEnabled(action: string): void {
+    if (!isEnabledFn()) {
+      log.warn("machines_rpc_disabled", { action });
+      throw makeRpcError("disabled", REMOTE_MACHINES_DISABLED_HINT);
+    }
   }
 
   function assertTrustedCaller(ctx: WsHubRpcContext, action: string): void {
@@ -408,6 +438,8 @@ export function createMachinesHandler(opts: MachinesHandlerOptions = {}): Machin
   return {
     domain: "machines",
 
+    isEnabled: () => isEnabledFn(),
+
     getMachines(): RemoteMachineRecord[] {
       return loadMachines();
     },
@@ -422,13 +454,20 @@ export function createMachinesHandler(opts: MachinesHandlerOptions = {}): Machin
     verifyMachineEnabledAndIp,
 
     getStatusSnapshot(ctx: { remoteCaller: boolean; isLoopback?: boolean }): unknown {
+      const enabled = isEnabledFn();
       const isRemote = ctx.remoteCaller || ctx.isLoopback === false;
       const machines = listMachines({ remoteCaller: isRemote });
       const wsRes = resolveHubWsUrl();
       return {
+        enabled,
         count: machines.length,
         machines,
-        ...(!isRemote ? { hubToken: loadHubTokenFn(), hubWsUrl: wsRes.ok ? wsRes.wsUrl : null } : {}),
+        ...(!isRemote
+          ? {
+              ...(enabled ? { hubToken: loadHubTokenFn() } : {}),
+              hubWsUrl: wsRes.ok ? wsRes.wsUrl : null,
+            }
+          : {}),
       };
     },
 
@@ -439,11 +478,18 @@ export function createMachinesHandler(opts: MachinesHandlerOptions = {}): Machin
         sendJson(res, 405, { error: "Method not allowed" });
         return true;
       }
+      const enabled = isEnabledFn();
       const isRemote = ctx.remoteCaller || ctx.isLoopback === false;
       const wsRes = resolveHubWsUrl();
       sendJson(res, 200, {
+        enabled,
         machines: listMachines({ remoteCaller: isRemote }),
-        ...(!isRemote ? { hubToken: loadHubTokenFn(), hubWsUrl: wsRes.ok ? wsRes.wsUrl : null } : {}),
+        ...(!isRemote
+          ? {
+              ...(enabled ? { hubToken: loadHubTokenFn() } : {}),
+              hubWsUrl: wsRes.ok ? wsRes.wsUrl : null,
+            }
+          : {}),
       });
       return true;
     },
@@ -454,16 +500,24 @@ export function createMachinesHandler(opts: MachinesHandlerOptions = {}): Machin
       switch (req.method) {
         case "list":
         case "machines.list": {
+          const enabled = isEnabledFn();
           const isRemote = ctx.remoteCaller || ctx.isLoopback === false;
           const wsRes = resolveHubWsUrl();
           return {
+            enabled,
             machines: listMachines({ remoteCaller: isRemote }),
-            ...(!isRemote ? { hubToken: loadHubTokenFn(), hubWsUrl: wsRes.ok ? wsRes.wsUrl : null } : {}),
+            ...(!isRemote
+              ? {
+                  ...(enabled ? { hubToken: loadHubTokenFn() } : {}),
+                  hubWsUrl: wsRes.ok ? wsRes.wsUrl : null,
+                }
+              : {}),
           };
         }
 
         case "probe":
         case "machines.probe": {
+          assertMachinesEnabled("machines.probe");
           assertTrustedCaller(ctx, "machines.probe");
           const aliasCheck = validateRemoteMachineAlias(p.alias);
           if (!aliasCheck.ok) {
@@ -483,6 +537,7 @@ export function createMachinesHandler(opts: MachinesHandlerOptions = {}): Machin
 
         case "add":
         case "machines.add": {
+          assertMachinesEnabled("machines.add");
           assertTrustedCaller(ctx, "machines.add");
           const { plaintextToken, tokenHash } = mintRemoteMachineToken();
           const normalized = normalizeRemoteMachineEntry({
@@ -530,6 +585,7 @@ export function createMachinesHandler(opts: MachinesHandlerOptions = {}): Machin
 
         case "sync":
         case "machines.sync": {
+          assertMachinesEnabled("machines.sync");
           assertTrustedCaller(ctx, "machines.sync");
           const aliasCheck = validateRemoteMachineAlias(p.alias);
           if (!aliasCheck.ok) {
@@ -571,6 +627,7 @@ export function createMachinesHandler(opts: MachinesHandlerOptions = {}): Machin
 
         case "remove":
         case "machines.remove": {
+          assertMachinesEnabled("machines.remove");
           assertTrustedCaller(ctx, "machines.remove");
           const aliasCheck = validateRemoteMachineAlias(p.alias);
           if (!aliasCheck.ok) {
@@ -603,6 +660,7 @@ export function createMachinesHandler(opts: MachinesHandlerOptions = {}): Machin
 
         case "set_enabled":
         case "machines.set_enabled": {
+          assertMachinesEnabled("machines.set_enabled");
           assertTrustedCaller(ctx, "machines.set_enabled");
           const aliasCheck = validateRemoteMachineAlias(p.alias);
           if (!aliasCheck.ok) {
@@ -645,6 +703,7 @@ export function createMachinesHandler(opts: MachinesHandlerOptions = {}): Machin
 
         case "rotate_token":
         case "machines.rotate_token": {
+          assertMachinesEnabled("machines.rotate_token");
           assertTrustedCaller(ctx, "machines.rotate_token");
           const aliasCheck = validateRemoteMachineAlias(p.alias);
           if (!aliasCheck.ok) {

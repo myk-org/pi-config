@@ -82,6 +82,28 @@ describe("PiDash settings payload scope isolation (#1473)", () => {
     assert.equal(categories[categories.length - 1].name, "Session");
   });
 
+  it("groups remote machine schema keys into Remote Machines while keeping hub port/bind in Dashboard", () => {
+    const payload = buildSettingsPayload(projectDir, "project");
+    const categories = buildSettingsCategories(payload.keys);
+    const remoteCat = categories.find((c) => c.name === "Remote Machines");
+    assert.ok(remoteCat, "Remote Machines category should exist");
+    assert.deepEqual(
+      remoteCat.keys.map((k) => k.key),
+      [
+        "remote_machines_enabled",
+        "remote_machines",
+        "pi_ws_hub_token",
+        "pi_ws_remote_url",
+        "pi_ws_remote_token",
+      ],
+    );
+    const dashboardCat = categories.find((c) => c.name === "Dashboard");
+    assert.ok(dashboardCat, "Dashboard category should exist");
+    const dashboardKeys = dashboardCat.keys.map((k) => k.key);
+    assert.ok(dashboardKeys.includes("pi_ws_port"));
+    assert.ok(dashboardKeys.includes("pi_ws_bind"));
+  });
+
   it("filters real schema keys across all categories", () => {
     const payload = buildSettingsPayload(projectDir, "project");
     const sandboxMatches = filterSettingsKeys(payload.keys, "coms_peer_sandbox");

@@ -94,6 +94,7 @@ import {
   getHostResources,
   getPiWsHubToken,
   getSetting,
+  isRemoteMachinesEnabled,
   parseSettingInput,
   parseSettingsFile,
   resolveEffectiveOutsideCwdAccess,
@@ -698,7 +699,8 @@ export function collectMachines(
   deps: PidashApiDeps,
   cwd: string,
   opts: { remoteCaller?: boolean } = {},
-): { count: number; machines: PidashMachineView[]; hubToken?: string; hubWsUrl?: string | null } {
+): { enabled: boolean; count: number; machines: PidashMachineView[]; hubToken?: string; hubWsUrl?: string | null } {
+  const enabled = isRemoteMachinesEnabled(cwd);
   const now = (deps.now ?? Date.now)();
   const configured = loadNormalizedRemoteMachines(cwd);
   const peerCounts = new Map<string, number>();
@@ -724,15 +726,16 @@ export function collectMachines(
   }));
   if (opts.remoteCaller) {
     // NEVER expose pi_ws_hub_token to non-loopback HTTP callers.
-    return { count: machines.length, machines };
+    return { enabled, count: machines.length, machines };
   }
   const hubBind = String(getSetting(cwd, "pi_ws_bind") || DEFAULT_BIND_ADDRESS);
   const hubPort = Number(getSetting(cwd, "pi_ws_port")) || 19192;
   const probeTarget = resolveHubProbeUrlForRemote({ bind: hubBind, port: hubPort });
   return {
+    enabled,
     count: machines.length,
     machines,
-    hubToken: getPiWsHubToken(cwd),
+    ...(enabled ? { hubToken: getPiWsHubToken(cwd) } : {}),
     hubWsUrl: probeTarget.ok ? probeTarget.wsUrl : null,
   };
 }

@@ -424,6 +424,22 @@ describe("sanitizeBundledPiConfigSettings", () => {
     assert.equal("remote_machines" in parsed, false);
   });
 
+  it("strips remote_machines_enabled alongside other host-only remote-pool keys", () => {
+    const rawJson = JSON.stringify({
+      dco: true,
+      remote_machines_enabled: true,
+      remote_machines: [{ alias: "gpu-box", tokenHash: "sha256:deadbeef" }],
+      pi_ws_hub_token: "hub-secret-123",
+      pi_ws_remote_token: "remote-secret-456",
+      pi_ws_remote_url: "ws://10.0.0.1:7878/ws/peer",
+    });
+
+    const sanitized = sanitizeBundledPiConfigSettings(rawJson);
+    const parsed = JSON.parse(sanitized) as Record<string, unknown>;
+    assert.deepEqual(parsed, { dco: true });
+    assert.equal("remote_machines_enabled" in parsed, false);
+  });
+
   it("fails closed to empty JSON object on malformed JSON without leaking secrets", () => {
     const malformed = `{ "pi_ws_hub_token": "top-secret", "remote_machines": [{"alias":"a"}], broken`;
     const sanitized = sanitizeBundledPiConfigSettings(malformed);
@@ -529,6 +545,24 @@ describe("isGitHubHttpsUrl & non-GitHub origin token isolation", () => {
     assert.ok(cloneCall, "expected git clone call");
     assert.match(cloneCall.stdinData, /export GIT_ASKPASS=/);
     assert.match(cloneCall.stdinData, /\*github\.com\*/);
+  });
+});
+
+describe("spawnRemoteSupervisedPeer remote_machines_enabled gate", () => {
+  it("rejects spawning with an actionable remote_machines_enabled hint when disabled", async () => {
+    const machine = makeMachine({ backend: "podman" });
+    const sshCalls: CapturedSshCall[] = [];
+
+    const result = await spawnRemoteSupervisedPeer(
+      makeSpawnArgs(machine, "/home/worker", "https://github.com/org/repo.git", sshCalls, {
+        remoteMachinesEnabled: false,
+      }),
+    );
+
+    assert.equal(result.ok, false);
+    assert.equal(result.pid, null);
+    assert.match(result.message, /remote_machines_enabled/);
+    assert.equal(sshCalls.length, 0);
   });
 });
 

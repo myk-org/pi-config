@@ -59,6 +59,7 @@ export function MachinesPanel({ notify, open: controlledOpen, onOpenChange }: Pr
     if (onOpenChange) onOpenChange(next);
     else setUncontrolledOpen(next);
   };
+  const [enabled, setEnabled] = useState(true);
   const [machines, setMachines] = useState<RemoteMachineSummary[]>([]);
   const [hubToken, setHubToken] = useState<string | null>(null);
   const [hubWsUrl, setHubWsUrl] = useState<string | null>(null);
@@ -75,6 +76,7 @@ export function MachinesPanel({ notify, open: controlledOpen, onOpenChange }: Pr
         return;
       }
       const data = await res.json();
+      setEnabled(typeof data?.enabled === "boolean" ? data.enabled : true);
       const list = Array.isArray(data?.machines) ? (data.machines as RemoteMachineSummary[]) : [];
       setMachines(list);
       setHubToken(typeof data?.hubToken === "string" && data.hubToken.trim() ? data.hubToken.trim() : null);
@@ -108,6 +110,11 @@ export function MachinesPanel({ notify, open: controlledOpen, onOpenChange }: Pr
           {open ? <ChevronDown className="h-3 w-3 shrink-0" /> : <ChevronRight className="h-3 w-3 shrink-0" />}
           <Server className="h-3 w-3 shrink-0 text-muted-foreground" />
           <span className="truncate">Remote Machines</span>
+          {!enabled && (
+            <span className="px-1 py-0 rounded border border-border bg-muted text-[9px] text-muted-foreground shrink-0">
+              off
+            </span>
+          )}
           <span className="text-[10px] text-muted-foreground shrink-0">
             ({machines.length}{totalActivePeers > 0 ? ` · ${totalActivePeers} active` : ""})
           </span>
@@ -133,6 +140,14 @@ export function MachinesPanel({ notify, open: controlledOpen, onOpenChange }: Pr
       {open && (
         <div className="px-2.5 pb-2 space-y-1.5 max-h-64 overflow-y-auto min-w-0">
           {error && <div className="text-[10px] text-red-400">{error}</div>}
+          {!enabled && (
+            <div
+              data-testid="remote-machines-disabled-hint"
+              className="rounded border border-amber-500/30 bg-amber-500/10 px-2 py-1.5 text-[10px] text-amber-700 dark:text-amber-300"
+            >
+              Remote machine pool is disabled. Enable <code>remote_machines_enabled</code> in Settings → Remote Machines (or <code>PI_REMOTE_MACHINES_ENABLED=1</code>).
+            </div>
+          )}
           {hubToken && (
             <div
               data-testid="remote-hub-token-box"

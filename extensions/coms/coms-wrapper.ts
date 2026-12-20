@@ -39,7 +39,7 @@ import { existsSync, mkdirSync, readFileSync, unlinkSync, watch, writeFileSync, 
 import { randomUUID } from "node:crypto";
 import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
-import { clearSettingsCache, ensurePiWsHubToken, getSetting, resolveEffectiveOutsideCwdAccess, updateSetting } from "../orchestrator/project-settings.js";
+import { REMOTE_MACHINES_DISABLED_HINT, clearSettingsCache, ensurePiWsHubToken, getSetting, isRemoteMachinesEnabled, resolveEffectiveOutsideCwdAccess, updateSetting } from "../orchestrator/project-settings.js";
 import { MIN_PI_VERSION } from "../shared/pi-version.js";
 import {
     mintRemoteMachineToken,
@@ -1812,6 +1812,10 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
 
     const comsMachinesCmdHandler = async (_args: string, ctx: any) => {
         const cwd = ctx?.cwd || liveCtx?.cwd || process.cwd();
+        if (!isRemoteMachinesEnabled(cwd)) {
+            ctx?.ui?.notify?.(REMOTE_MACHINES_DISABLED_HINT, "warning");
+            return;
+        }
         const getHub = () => {
             const client = runtime.getWsHubClient();
             return client?.isConnected() ? client : null;
@@ -2499,6 +2503,10 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
 
         // #1895: Remote machine spawn path (SSH -F /dev/null, per-machine maxPeers, config sync, HTTPS clone, lease watchdog)
         if (requestedMachine) {
+            if (!isRemoteMachinesEnabled(resolvedCwd)) {
+                params.onSpawnFailure?.();
+                return { ok: false, pid: null, message: REMOTE_MACHINES_DISABLED_HINT };
+            }
             const machines = getSetting(resolvedCwd, "remote_machines");
             const hubBind = String(getSetting(resolvedCwd, "pi_ws_bind") || "127.0.0.1");
             const hubPort = Number(getSetting(resolvedCwd, "pi_ws_port")) || 19192;
@@ -2526,6 +2534,7 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
                 podmanCpus: Number(getSetting(resolvedCwd, "coms_peer_sandbox_cpus")) || 4,
                 podmanMemory: String(getSetting(resolvedCwd, "coms_peer_sandbox_memory") || "4g"),
                 podmanPidsLimit: Number(getSetting(resolvedCwd, "coms_peer_sandbox_pids_limit")) || 512,
+                remoteMachinesEnabled: isRemoteMachinesEnabled(resolvedCwd),
                 createdBy: "agent",
                 parentSessionId: params.waitlistSessionId ?? resolveWaiterSessionId(),
             });
