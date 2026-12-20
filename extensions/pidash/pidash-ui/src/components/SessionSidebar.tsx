@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { GitBranch, Circle, Pause, PanelLeftClose, ChevronRight, ChevronDown, Folder, Settings, Pencil, Plus, Sun, Moon, Pin, PinOff, Archive, ArchiveRestore } from "lucide-react";
+import { GitBranch, Circle, Pause, PanelLeftClose, ChevronRight, ChevronDown, Folder, Settings, Pencil, Plus, Sun, Moon, Pin, PinOff, Archive, ArchiveRestore, RotateCw } from "lucide-react";
 import { Badge } from "@ui/badge";
 import { Button } from "@ui/button";
 import { NotificationSettings } from "@/components/NotificationSettings";
@@ -51,6 +51,8 @@ interface Props {
   onSettings?: () => void;
   onNewSession?: () => void;
   onRename?: (sessionId: string, name: string) => void;
+  onReload?: (s: SessionInfo) => void;
+  reloadingSessionIds?: ReadonlySet<string>;
   pinnedSessionIds?: ReadonlySet<string>;
   archivedSessionIds?: ReadonlySet<string>;
   extraAttentionIds?: ReadonlySet<string>;
@@ -127,6 +129,8 @@ export function SessionSidebar({
   onSettings,
   onNewSession,
   onRename,
+  onReload,
+  reloadingSessionIds,
   pinnedSessionIds,
   archivedSessionIds,
   extraAttentionIds,
@@ -508,8 +512,29 @@ export function SessionSidebar({
                 </button>
                 );
               })()}
-              {(onRename || onTogglePin || onToggleArchive) && (
+              {(onRename || onReload || onTogglePin || onToggleArchive) && (
                 <span className="flex items-center gap-0.5 shrink-0">
+                  {onReload && s.active && (
+                    <button
+                      type="button"
+                      data-reload-session={s.sessionId}
+                      disabled={Boolean(reloadingSessionIds?.has(s.sessionId))}
+                      className={cn(
+                        "p-0.5 rounded hover:bg-accent/50 cursor-pointer transition-opacity disabled:opacity-50",
+                        reloadingSessionIds?.has(s.sessionId)
+                          ? "opacity-100 text-primary"
+                          : "opacity-0 group-hover/session:opacity-100 focus-visible:opacity-100 text-muted-foreground hover:text-primary",
+                      )}
+                      title="Reload session via pi-ws-server"
+                      aria-label="Reload session"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        onReload(s);
+                      }}
+                    >
+                      <RotateCw className={cn("h-3 w-3", reloadingSessionIds?.has(s.sessionId) && "animate-spin")} />
+                    </button>
+                  )}
                   {onRename && (
                     <button
                       type="button"
