@@ -32,6 +32,8 @@ import {
   isWsHubEndpoint,
 } from "../../../extensions/coms/coms-registry.ts";
 import { registerComs } from "../../../extensions/coms/coms-wrapper.ts";
+import { registerWsHub } from "../../../extensions/ws-hub/index.ts";
+import { resetSessionBridge } from "../../../extensions/shared/session-bridge.ts";
 import {
   CONFIRM_BRIDGE_SOCK_ENV,
   CONFIRM_BRIDGE_TOKEN_ENV,
@@ -1176,5 +1178,93 @@ describe("COMS & Confirm bridge over pi-ws-server (#1891)", () => {
       }),
       401,
     );
+  });
+
+  it("completes hello -> welcome with PI_COMS_CONTAINER_NAME when bearer token pins machine (#1918)", async () => {
+    const tmp = makeTmpDir("coms-ws-podman-machine-");
+    const server = await startServer();
+    const containerName = "pi-peer-demo-worker-1918";
+    const sessionId = "podman-peer-1918";
+    assert.notEqual(containerName, os.hostname());
+
+    const minted = server.tokenStore.mint({
+      role: "peer",
+      label: "podman:worker@demo",
+      machine: containerName,
+    });
+
+    const envKeys = [
+      "PI_WS_URL",
+      "PI_WS_TOKEN",
+      "PI_COMS_CONTAINER_NAME",
+      "PI_COMS_SUPERVISED_PEER",
+      "PI_SUBAGENT_CHILD",
+      "PI_ONESHOT",
+    ] as const;
+    const savedEnv: Record<string, string | undefined> = {};
+    for (const key of envKeys) savedEnv[key] = process.env[key];
+
+    const handlers = new Map<string, (...args: any[]) => any>();
+    const pi: any = {
+      events: new EventEmitter(),
+      on: (ev: string, fn: (...args: any[]) => any) => handlers.set(ev, fn),
+      registerCommand: () => {},
+      registerTool: () => {},
+      sendMessage: () => {},
+    };
+
+    envRestorers.push(() => {
+      try { handlers.get("session_shutdown")?.(); } catch {}
+      resetSessionBridge({ all: true });
+      for (const key of envKeys) {
+        if (savedEnv[key] === undefined) delete process.env[key];
+        else process.env[key] = savedEnv[key];
+      }
+    });
+
+    process.env.PI_WS_URL = `ws://127.0.0.1:${server.port}/ws/peer`;
+    process.env.PI_WS_TOKEN = minted.token;
+    process.env.PI_COMS_CONTAINER_NAME = containerName;
+    process.env.PI_COMS_SUPERVISED_PEER = "1";
+    delete process.env.PI_SUBAGENT_CHILD;
+    delete process.env.PI_ONESHOT;
+
+    const connected = new Promise<{ client: WsHubClient; welcome: any }>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        reject(new Error("welcome timeout (possible 4003 Token machine mismatch)"));
+      }, 5_000);
+      timer.unref?.();
+      pi.events.once("ws-hub:client-ready", ({ client }: { client: WsHubClient }) => {
+        const off = client.onWelcome((welcome) => {
+          clearTimeout(timer);
+          off();
+          resolve({ client, welcome });
+        });
+      });
+    });
+
+    registerWsHub(pi);
+
+    await handlers.get("session_start")?.(
+      { reason: "startup" },
+      {
+        cwd: tmp,
+        hasUI: false,
+        mode: "rpc",
+        ui: { notify: () => {} },
+        sessionManager: { getSessionId: () => sessionId },
+      },
+    );
+
+    const { client, welcome } = await connected;
+    assert.equal(welcome.sessionId, sessionId);
+    assert.equal(client.isConnected(), true);
+
+    const sessionsRes = await httpJson(server.port, "GET", "/api/sessions");
+    assert.equal(sessionsRes.status, 200);
+    const record = (sessionsRes.body?.sessions ?? []).find((s: any) => s.sessionId === sessionId);
+    assert.ok(record, "connected Podman peer should appear in /api/sessions");
+    assert.equal(record.machine, containerName);
+    assert.equal(record.backend, "podman");
   });
 });

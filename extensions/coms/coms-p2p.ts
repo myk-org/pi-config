@@ -3348,7 +3348,7 @@ export function createComsPeerRuntime(
 						cwd,
 						cname: name,
 						purpose,
-						machine: os.hostname(),
+						machine: containerName || os.hostname(),
 						backend: containerName ? "podman" : "native",
 						supervised: process.env.PI_COMS_SUPERVISED_PEER === "1",
 						pid: effectivePid > 0 ? effectivePid : process.pid,
