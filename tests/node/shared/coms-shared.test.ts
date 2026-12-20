@@ -10,6 +10,8 @@ import assert from "node:assert/strict";
 import { formatComsResponseText, formatComsResponseType, formatComsResponseBody, formatComsInboundType, buildInboundContent, formatQueueStr, renderQueuePart, sanitizeComsName, syncComsActiveTools } from "../../../extensions/coms/coms-shared.js";
 import { createComsPeerRuntime } from "../../../extensions/coms/coms-p2p.js";
 import { registerComs } from "../../../extensions/coms/coms-wrapper.js";
+import { createWsHubClient } from "../../../extensions/shared/ws-hub-client.js";
+import { startPiWsServer } from "../../../scripts/pi-ws-server.ts";
 import { setComsActive, isComsActive, resetSessionBridge } from "../../../extensions/shared/session-bridge.js";
 import { withSubagentChildEnv } from "../helpers/subagent-env.js";
 import { makeTempDir } from "../helpers/temp-dirs.js";
@@ -362,9 +364,12 @@ describe("registerComs lifecycle, /coms-queue gating, and reload reactivation", 
 		resetSessionBridge({ all: true });
 		const tmpRoot = makeTempDir("coms-reload-ok-");
 		const comsDir = path.join(tmpRoot, "coms");
+		const wsServer = await startPiWsServer({ port: 0, lockfilePath: null, comsQueuePath: null });
+		const wsHubUrl = `ws://127.0.0.1:${wsServer.port}/ws/peer`;
 		const { pi, events, getActive } = makeStatefulPi();
 		const registered = registerComs(pi as any, {
 			comsDir,
+			wsHubUrl,
 			sessionId: "reload-ok-sess",
 			allowSubagentChild: true,
 			registerSignalHandlers: false,
@@ -397,6 +402,7 @@ describe("registerComs lifecycle, /coms-queue gating, and reload reactivation", 
 			assert.equal(getActive().includes("coms_stop"), true);
 		} finally {
 			await registered.runtime.stop();
+			await wsServer.stop();
 			resetSessionBridge({ all: true });
 			fs.rmSync(tmpRoot, { recursive: true, force: true });
 		}
@@ -406,9 +412,12 @@ describe("registerComs lifecycle, /coms-queue gating, and reload reactivation", 
 		resetSessionBridge({ all: true });
 		const tmpRoot = makeTempDir("coms-reload-iso-");
 		const comsDir = path.join(tmpRoot, "coms");
+		const wsServer = await startPiWsServer({ port: 0, lockfilePath: null, comsQueuePath: null });
+		const wsHubUrl = `ws://127.0.0.1:${wsServer.port}/ws/peer`;
 		const { pi, events } = makeStatefulPi();
 		const registered = registerComs(pi as any, {
 			comsDir,
+			wsHubUrl,
 			sessionId: "sess-coms-a",
 			allowSubagentChild: true,
 			registerSignalHandlers: false,
@@ -437,6 +446,7 @@ describe("registerComs lifecycle, /coms-queue gating, and reload reactivation", 
 			assert.equal(isComsActive("sess-coms-a"), false);
 		} finally {
 			await registered.runtime.stop();
+			await wsServer.stop();
 			resetSessionBridge({ all: true });
 			fs.rmSync(tmpRoot, { recursive: true, force: true });
 		}
@@ -457,7 +467,7 @@ describe("registerComs lifecycle, /coms-queue gating, and reload reactivation", 
 			registerSignalHandlers: false,
 		});
 		try {
-			syncComsActiveTools(pi as any, new Set(["coms_list", "coms_stop"]), true);
+			syncComsActiveTools(pi as any, new Set(["coms_send", "coms_stop"]), true);
 			const startHandlers = events.get("session_start") ?? [];
 			await startHandlers[0](
 				{ reason: "reload" },
@@ -479,7 +489,7 @@ describe("registerComs lifecycle, /coms-queue gating, and reload reactivation", 
 			);
 			assert.equal(isComsActive("reload-fail-sess"), false);
 			assert.equal(registered.runtime.isActive(), false);
-			assert.equal(getActive().includes("coms_list"), false);
+			assert.equal(getActive().includes("coms_send"), false);
 			assert.equal(getActive().includes("coms_stop"), false);
 			assert.ok(persisted.some((p) => p.key === "coms-state" && p.data?.active === false));
 		} finally {
@@ -586,7 +596,7 @@ describe("defaultActive gating for COMS tools (#1158)", () => {
 		});
 
 		const gatedNames = [
-			"coms_list", "coms_send", "coms_broadcast", "coms_history", "coms_get",
+			"coms_send", "coms_broadcast", "coms_history", "coms_get",
 			"coms_queue_inspect", "coms_queue_delete", "coms_queue_edit", "coms_queue_clear", "coms_queue_prioritize",
 			"coms_local_queue",
 			"coms_tasks_create", "coms_task_delete", "coms_task_list", "coms_task_get", "coms_task_update",
@@ -616,9 +626,11 @@ describe("defaultActive gating for COMS tools (#1158)", () => {
 		const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "coms-gate-test-"));
 		const prevComsDir = process.env.PI_COMS_DIR;
 		process.env.PI_COMS_DIR = tmpRoot;
+		const wsServer = await startPiWsServer({ port: 0, lockfilePath: null, comsQueuePath: null });
+		const wsHubUrl = `ws://127.0.0.1:${wsServer.port}/ws/peer`;
 		const { pi, tools, commands, getActive } = makeStatefulPi();
 		withSubagentChildEnv(undefined, () => {
-			registerComs(pi as any);
+			registerComs(pi as any, { wsHubUrl });
 			return undefined;
 		});
 		const sessionCtx = {
@@ -636,6 +648,7 @@ describe("defaultActive gating for COMS tools (#1158)", () => {
 			await fn({ pi, tools, commands, getActive, sessionCtx });
 		} finally {
 			try { await tools.get("coms_stop").execute("cleanup", {}); } catch {}
+			await wsServer.stop();
 			resetSessionBridge({ all: true });
 			if (prevComsDir === undefined) delete process.env.PI_COMS_DIR;
 			else process.env.PI_COMS_DIR = prevComsDir;
@@ -644,7 +657,7 @@ describe("defaultActive gating for COMS tools (#1158)", () => {
 	}
 
 	const gatedNames = [
-		"coms_list", "coms_send", "coms_broadcast", "coms_history", "coms_get",
+		"coms_send", "coms_broadcast", "coms_history", "coms_get",
 		"coms_queue_inspect", "coms_queue_delete", "coms_queue_edit", "coms_queue_clear", "coms_queue_prioritize",
 		"coms_local_queue",
 		"coms_tasks_create", "coms_task_delete", "coms_task_list", "coms_task_get", "coms_task_update",
@@ -691,23 +704,36 @@ describe("defaultActive gating for COMS tools (#1158)", () => {
 		fs.mkdirSync(workspace, { recursive: true });
 		const ownProj = workspace.replace(/^[\\/]+/, "").replace(/[\\/]+/g, "__");
 		const peersDir = path.join(comsDir, "peers");
-		const socketsDir = path.join(comsDir, "sockets");
 		fs.mkdirSync(peersDir, { recursive: true });
-		fs.mkdirSync(socketsDir, { recursive: true });
 
-		const seedPeer = (name: string, project: string, pid: number) => {
-			const agentsDir = path.join(comsDir, "projects", project, "agents");
-			fs.mkdirSync(agentsDir, { recursive: true });
-			const sock = path.join(socketsDir, `${name}.sock`);
-			fs.writeFileSync(sock, "");
-			fs.writeFileSync(path.join(agentsDir, `${name}.json`), JSON.stringify({
-				coms_session_id: `sess-${name}`,
+		const wsServer = await startPiWsServer({ port: 0, lockfilePath: null, comsQueuePath: null });
+		const wsUrl = `ws://127.0.0.1:${wsServer.port}/ws/peer`;
+		const peerClients: ReturnType<typeof createWsHubClient>[] = [];
+
+		const seedPeer = async (name: string, project: string, pid: number) => {
+			const sid = `sess-${name}`;
+			const client = createWsHubClient({
+				url: wsUrl,
+				hello: { sessionId: sid, project, cwd: workspace, cname: name, capabilities: ["session", "coms"] },
+				reconnect: false,
+			});
+			peerClients.push(client);
+			const welcomed = new Promise<void>((resolve) => { client.onWelcome(() => resolve()); });
+			client.connect();
+			await welcomed;
+			await client.rpc("coms", "register", {
+				coms_session_id: sid,
 				name,
+				project,
+				purpose: "",
+				model: "m",
+				color: "#fff",
 				pid,
+				endpoint: `ws-hub://${sid}`,
 				cwd: workspace,
-				endpoint: sock,
-				heartbeat_at: new Date().toISOString(),
-			}));
+				started_at: new Date().toISOString(),
+				explicit: false,
+			});
 			fs.writeFileSync(path.join(peersDir, `${name}@${project}.json`), JSON.stringify({
 				cname: name,
 				project,
@@ -715,11 +741,9 @@ describe("defaultActive gating for COMS tools (#1158)", () => {
 				childPid: pid,
 			}));
 		};
-		seedPeer("local-worker", ownProj, 999991);
-		seedPeer("other-worker", "other-project", 999992);
 
 		const { pi, commands, events } = makeStatefulPi();
-		registerComs(pi as any, { comsDir, allowSubagentChild: true, registerSignalHandlers: false });
+		registerComs(pi as any, { comsDir, wsHubUrl: wsUrl, allowSubagentChild: true, registerSignalHandlers: false });
 		const killedPids: number[] = [];
 		const origKill = process.kill;
 		(process as any).kill = (pid: number, sig?: string | number) => {
@@ -728,6 +752,8 @@ describe("defaultActive gating for COMS tools (#1158)", () => {
 			return true;
 		};
 		try {
+			await seedPeer("local-worker", ownProj, 999991);
+			await seedPeer("other-worker", "other-project", 999992);
 			const sessionCtx: any = {
 				cwd: workspace,
 				hasUI: true,
@@ -752,6 +778,8 @@ describe("defaultActive gating for COMS tools (#1158)", () => {
 		} finally {
 			process.kill = origKill;
 			for (const fn of events.get("session_shutdown") ?? []) await fn({}, {});
+			for (const c of peerClients) c.close();
+			await wsServer.stop();
 		}
 	});
 });

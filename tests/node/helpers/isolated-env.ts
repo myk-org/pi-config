@@ -43,6 +43,11 @@ const CHILD_STRIP_KEYS = [
 	"PI_PIDASH_BRIDGE_TOKEN",
 	"PI_PIDASH_HOST",
 	"PI_PIDASH_PORT",
+	"PI_WS_URL",
+	"PI_WS_HOST",
+	"PI_WS_PORT",
+	"PI_WS_TOKEN",
+	"PI_WS_LOCKFILE",
 	"DISCORD_BOT_TOKEN",
 ] as const;
 
@@ -54,6 +59,11 @@ const IN_PROCESS_COMS_STRIP_KEYS = [
 	"PI_PIDASH_BRIDGE_TOKEN",
 	"PI_PIDASH_HOST",
 	"PI_PIDASH_PORT",
+	"PI_WS_URL",
+	"PI_WS_HOST",
+	"PI_WS_PORT",
+	"PI_WS_TOKEN",
+	"PI_WS_LOCKFILE",
 ] as const;
 
 function applyExtra(env: NodeJS.ProcessEnv, extra?: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
@@ -135,11 +145,21 @@ export function isolatedChildEnv(homeDir: string, extra?: NodeJS.ProcessEnv): No
  * Preserves `PI_COMS_SUPERVISED_PEER` so in-process tests that set it before workspace setup keep it.
  * Returns an idempotent restore callback to invoke in `afterEach` / `finally`.
  */
+let activeTestWsHubUrl: string | null = null;
+
+/** Register the ephemeral in-process `pi-ws-server` URL managed by `useTestComsHub()`. */
+export function setActiveTestWsHubUrl(url: string | null): void {
+	activeTestWsHubUrl = url;
+}
+
 export function withIsolatedComsEnv(comsDir: string): () => void {
 	const prevStripped = new Map<string, string | undefined>();
 	for (const key of IN_PROCESS_COMS_STRIP_KEYS) {
 		prevStripped.set(key, process.env[key]);
 		delete process.env[key];
+	}
+	if (activeTestWsHubUrl) {
+		process.env.PI_WS_URL = activeTestWsHubUrl;
 	}
 	const prevComsDir = process.env.PI_COMS_DIR;
 	process.env.PI_COMS_DIR = comsDir;

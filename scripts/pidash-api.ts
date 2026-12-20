@@ -69,6 +69,7 @@ import {
   readActiveSpawnReservations,
   readActiveSpawnWaiters,
   supervisionRecordMatchesRow,
+  type RegistryRow,
 } from "../extensions/coms/coms-registry-core.ts";
 import { readBuildStatus } from "../extensions/coms/podman-peer-helpers.ts";
 import { isGitRepo, listWorktreesCheckedAsync, matchPathToWorktrees, type WorktreeEntry } from "../extensions/orchestrator/git-helpers.ts";
@@ -171,6 +172,7 @@ export interface PidashApiDeps {
   getPort: () => number;
   getBind?: () => string;
   getPiClients: () => Map<string, PiClient>;
+  getLivePeers?: () => RegistryRow[];
   getBrowserCount: () => number;
   getAsyncAgents: () => Iterable<ActiveAsyncAgentInfo>;
   getSyncAgents?: () => Iterable<ActiveAsyncAgentInfo>;
@@ -666,7 +668,7 @@ export function collectPeers(deps: PidashApiDeps, projectParam: string | null, c
   const now = (deps.now ?? Date.now)();
   const comsDir = deps.comsDir ?? resolveComsDir(cwd);
   const reg = new ComsRegistry(comsDir);
-  const allRows = reg.readRows();
+  const allRows = deps.getLivePeers ? deps.getLivePeers() : [];
   const supervisionRecords = reg.readSupervisionRecords();
 
   const normalizedProject = projectParam && projectParam !== "*" ? projectParam.trim() : null;

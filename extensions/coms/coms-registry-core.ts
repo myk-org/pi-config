@@ -10,6 +10,18 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 
+/** Prefix identifying a peer whose COMS transport runs over `pi-ws-server` instead of a local UDS socket. */
+export const WS_HUB_ENDPOINT_PREFIX = "ws-hub://";
+
+export function isWsHubEndpoint(endpoint: unknown): endpoint is string {
+  return typeof endpoint === "string" && endpoint.startsWith(WS_HUB_ENDPOINT_PREFIX) && endpoint.length > WS_HUB_ENDPOINT_PREFIX.length;
+}
+
+export function extractWsHubSessionId(endpoint: string): string | null {
+  if (!isWsHubEndpoint(endpoint)) return null;
+  return endpoint.slice(WS_HUB_ENDPOINT_PREFIX.length);
+}
+
 export interface PeerWorkloadCounts {
   agents: number;
   tasks: number;
@@ -68,6 +80,10 @@ export interface RegistryRow {
   resources?: PeerSandboxResources | null;
   /** #1488 / #1770: per-launch supervisor instance UUID (`PI_COMS_INSTANCE_ID`) for exact launch matching. */
   instanceId?: string | null;
+  /** Wire COMS session id (`entry.coms_session_id`) for unambiguous `coms_send` addressing. */
+  comsSessionId?: string | null;
+  /** True when the peer was started with `--explicit` (hidden from default `coms_peers` unless `include_explicit=true`). */
+  explicit?: boolean;
 }
 
 /** Shape of a supervisor state JSON written to `~/.pi/coms/peers/<cname>@<project>.json`. */

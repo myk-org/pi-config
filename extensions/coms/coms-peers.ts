@@ -32,6 +32,7 @@ import {
   isPeerBusy,
   isPeerSandboxed,
   isSupervisorProcess,
+  isWsHubEndpoint,
   listActiveSupervisedPeers,
   parsePeerSandboxResources,
   peerRuntimeIcon,
@@ -74,13 +75,16 @@ const log = createLogger("coms-peers");
 export interface PeerFilter {
   project?: string | null;
   name?: string | null;
+  /** When `false`, excludes `--explicit` peers. Defaults to `true` (no explicit filtering). */
+  includeExplicit?: boolean;
 }
 
-/** Apply the optional `project` / `name` filters. No filter means every peer on the machine. */
+/** Apply the optional `project` / `name` / `includeExplicit` filters. No filter means every peer on the machine. */
 export function filterRegistry(rows: RegistryRow[], filter: PeerFilter = {}): RegistryRow[] {
   return rows.filter((row) => {
     if (filter.project && row.project !== filter.project) return false;
     if (filter.name && row.name !== filter.name) return false;
+    if (filter.includeExplicit === false && row.explicit === true) return false;
     return true;
   });
 }
@@ -112,7 +116,7 @@ export function selectKillTargets(
 
 /** One row per peer: name, project, ids, and the live state that makes the list worth reading. */
 export function formatPeerTable(rows: RegistryRow[]): string {
-  if (rows.length === 0) return "No peers found in the coms registry (~/.pi/coms/projects).";
+  if (rows.length === 0) return "No peers found in pi-ws-server.";
   const lines = rows
     .slice()
     .sort((a, b) => (a.project === b.project ? a.name.localeCompare(b.name) : a.project.localeCompare(b.project)))
@@ -125,8 +129,16 @@ export function formatPeerTable(rows: RegistryRow[]): string {
       const runtime = isPeerSandboxed(row)
         ? (container ? ` 🐳 ${sanitizePeerText(container, 48)}` : " 🐳")
         : " 💻";
+      const sessionPart = row.comsSessionId ? ` id:${sanitizePeerText(row.comsSessionId, 64)}` : "";
+      const modelLabel = row.provider && row.model
+        ? `${row.provider}/${row.model}`
+        : (row.model || "");
+      const modelPart = modelLabel ? ` model:${sanitizePeerText(modelLabel, 64)}` : "";
+      const purposeClean = row.purpose ? sanitizePeerText(row.purpose, 120) : "";
+      const purposePart = purposeClean ? ` · ${purposeClean}` : "";
+      const workloadPart = row.workload ? formatWorkloadSuffix(row.workload) : "";
       // #1084: peer-supplied text is sanitized before it reaches a terminal.
-      return `● ${sanitizePeerText(row.name, 40)} · ${sanitizePeerText(row.project, 40)} (${state}${queue}${ctx}${pid}${runtime})${formatWorkloadSuffix(row.workload)} — ${sanitizePeerText(row.cwd, 120) || "?"}`;
+      return `● ${sanitizePeerText(row.name, 40)} · ${sanitizePeerText(row.project, 40)} (${state}${queue}${ctx}${pid}${runtime})${workloadPart}${sessionPart}${modelPart} — ${sanitizePeerText(row.cwd, 120) || "?"}${purposePart}`;
     });
   const busyCount = rows.filter((row) => isPeerBusy(row)).length;
   const busyHeader = busyCount > 0 ? ` (${busyCount} busy)` : "";
@@ -309,16 +321,14 @@ export function describePeerOrigin(row: RegistryRow): { by: string; via: string 
   return { by: "unknown", via: "no record" };
 }
 
-/** Did activation actually produce a peer? The upstream start handler swallows socket-bind and
- *  registry failures, so a normal return is not proof. */
+/** Verify a peer activation handle carries a live `ws-hub://` endpoint. */
 export function activationVerified(
   self: { endpoint?: string | null } | null | undefined,
-  platform: string,
-  exists: (path: string) => boolean,
+  _platform?: string,
+  _exists?: (path: string) => boolean,
 ): boolean {
   if (!self?.endpoint) return false;
-  if (platform === "win32") return true; // named pipe: not on the filesystem
-  return exists(self.endpoint);
+  return isWsHubEndpoint(self.endpoint);
 }
 
 /** What to do with a persisted "active" claim.

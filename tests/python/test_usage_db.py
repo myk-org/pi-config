@@ -1271,11 +1271,8 @@ def test_native_peer_sessions_receive_unified_peer_label(tmp_path: Path) -> None
     sessions_dir = tmp_path / "sessions"
     wt_dir = sessions_dir / "--home-alice-git-demo-wt--"
     wt_dir.mkdir(parents=True)
-    coms_dir = tmp_path / "coms"
-    peers_dir = coms_dir / "peers"
-    agents_dir = coms_dir / "projects" / "home__alice__git__demo" / "agents"
+    peers_dir = tmp_path / "coms" / "peers"
     peers_dir.mkdir(parents=True)
-    agents_dir.mkdir(parents=True)
     db_path = tmp_path / "usage.db"
 
     # Stopped native peer recorded via piSessionId in peers/*.json
@@ -1290,30 +1287,14 @@ def test_native_peer_sessions_receive_unified_peer_label(tmp_path: Path) -> None
         }),
         encoding="utf-8",
     )
-    # Live native peer: supervision record in peers/*.json + live pi_session_id in projects/*/agents/*.json
+    # Live native peer recorded via piSessionId in peers/*.json
     (peers_dir / "native-live@home__alice__git__demo.json").write_text(
         json.dumps({
             "cname": "native-live",
             "project": "home__alice__git__demo",
             "cwd": "/home/alice/git/demo/.worktrees/native-2",
+            "piSessionId": "native-sess-2",
             "startedAt": "2026-05-10T10:00:00Z",
-        }),
-        encoding="utf-8",
-    )
-    (agents_dir / "native-live.json").write_text(
-        json.dumps({
-            "name": "native-live",
-            "pi_session_id": "native-sess-2",
-            "cwd": "/home/alice/git/demo/.worktrees/native-2",
-        }),
-        encoding="utf-8",
-    )
-    # Interactive user TUI in projects/*/agents/*.json (NO supervision record -> must NOT get peer: label)
-    (agents_dir / "main-tui.json").write_text(
-        json.dumps({
-            "name": "main-tui",
-            "pi_session_id": "tui-sess-3",
-            "cwd": "/home/alice/git/demo",
         }),
         encoding="utf-8",
     )
@@ -2573,16 +2554,13 @@ def test_usage_db_prefers_transcript_hint_over_sandbox_owner_on_reuse(tmp_path: 
     assert by_id["new-s2"]["parent_session_id"] == "main-new"
 
 
-def test_usage_db_native_live_peer_links_parent_via_registry(tmp_path: Path) -> None:
-    """Live native peer links createdBySession via matching live supervision record and registry entry."""
+def test_usage_db_native_peer_links_parent_via_supervision_record(tmp_path: Path) -> None:
+    """Native peer links createdBySession via its supervision record in peers/*.json."""
     sessions_dir = tmp_path / "sessions"
     host_dir = sessions_dir / "--home-alice-demo--"
     host_dir.mkdir(parents=True)
-    coms_root = tmp_path / "coms"
-    peers_dir = coms_root / "peers"
-    agents_dir = coms_root / "projects" / "home__alice__demo" / "agents"
+    peers_dir = tmp_path / "coms" / "peers"
     peers_dir.mkdir(parents=True)
-    agents_dir.mkdir(parents=True)
     db_path = tmp_path / "usage.db"
 
     (peers_dir / "nat-live@home__alice__demo.json").write_text(
@@ -2590,18 +2568,10 @@ def test_usage_db_native_live_peer_links_parent_via_registry(tmp_path: Path) -> 
             "cname": "nat-live",
             "project": "home__alice__demo",
             "instanceId": "inst-live-1",
+            "piSessionId": "nat-live-s1",
             "cwd": "/home/alice/demo",
             "createdBySession": "main-uuid-live",
             "startedAt": "2026-05-10T09:00:00Z",
-        }),
-        encoding="utf-8",
-    )
-    (agents_dir / "nat-live.json").write_text(
-        json.dumps({
-            "name": "nat-live",
-            "instance_id": "inst-live-1",
-            "pi_session_id": "nat-live-s1",
-            "supervised": True,
         }),
         encoding="utf-8",
     )
@@ -2681,11 +2651,8 @@ def test_usage_db_does_not_inherit_stopped_peer_parent_for_interactive_session(t
     sessions_dir = tmp_path / "sessions"
     host_dir = sessions_dir / "--home-alice-demo--"
     host_dir.mkdir(parents=True)
-    coms_root = tmp_path / "coms"
-    peers_dir = coms_root / "peers"
-    agents_dir = coms_root / "projects" / "home__alice__demo" / "agents"
+    peers_dir = tmp_path / "coms" / "peers"
     peers_dir.mkdir(parents=True)
-    agents_dir.mkdir(parents=True)
     db_path = tmp_path / "usage.db"
 
     (peers_dir / "worker@home__alice__demo.json").write_text(
@@ -2696,14 +2663,6 @@ def test_usage_db_does_not_inherit_stopped_peer_parent_for_interactive_session(t
             "createdBySession": "old-main-uuid",
             "startedAt": "2026-05-10T08:00:00Z",
             "exitedAt": "2026-05-10T08:30:00Z",
-        }),
-        encoding="utf-8",
-    )
-    (agents_dir / "worker.json").write_text(
-        json.dumps({
-            "name": "worker",
-            "pi_session_id": "interactive-tui-s1",
-            "pid": 8888,
         }),
         encoding="utf-8",
     )
@@ -2921,57 +2880,6 @@ def test_usage_db_compares_offset_timestamps_as_utc_instants(tmp_path: Path) -> 
     assert res["projects"][0]["sessions"][0]["parent_session_id"] == ""
 
 
-def test_usage_db_rejects_stale_container_entry_with_mismatched_child_pid(tmp_path: Path) -> None:
-    """Stale registry entry sharing container name but differing childPid does not inherit current owner."""
-    sessions_dir = tmp_path / "sessions"
-    host_dir = sessions_dir / "--home-alice-demo--"
-    host_dir.mkdir(parents=True)
-    coms_root = tmp_path / "coms"
-    peers_dir = coms_root / "peers"
-    agents_dir = coms_root / "projects" / "home__alice__demo" / "agents"
-    peers_dir.mkdir(parents=True)
-    agents_dir.mkdir(parents=True)
-    db_path = tmp_path / "usage.db"
-
-    (peers_dir / "pod@home__alice__demo.json").write_text(
-        json.dumps({
-            "cname": "pod",
-            "project": "home__alice__demo",
-            "container": "pi-peer-home__alice__demo-pod-11112222",
-            "childPid": 5555,
-            "createdBySession": "main-current",
-            "startedAt": "2026-05-10T10:00:00Z",
-        }),
-        encoding="utf-8",
-    )
-    (agents_dir / "pod-stale.json").write_text(
-        json.dumps({
-            "name": "pod",
-            "container": "pi-peer-home__alice__demo-pod-11112222",
-            "host_pid": 4444,
-            "pi_session_id": "stale-pod-s1",
-        }),
-        encoding="utf-8",
-    )
-    (host_dir / "stale.jsonl").write_text(
-        _session_header("stale-pod-s1", "/home/alice/demo", "2026-05-10T09:00:00Z")
-        + _assistant_turn(
-            ts="2026-05-10T09:01:00Z", provider="google", model="gemini-4-neon", inp=100, out=50, cost_total=0.20
-        ),
-        encoding="utf-8",
-    )
-
-    res = usage_db.sync_and_query_usage(
-        period="all",
-        db_path=db_path,
-        sessions_dir=sessions_dir,
-        sandboxes_dir=tmp_path / "empty-sandboxes",
-        coms_peers_dir=peers_dir,
-        force=True,
-    )
-    assert res["projects"][0]["sessions"][0]["parent_session_id"] == ""
-
-
 def test_usage_db_handles_out_of_range_utc_offset_timestamp_without_crashing(tmp_path: Path) -> None:
     """Overflowing UTC offset timestamps in a sandbox transcript fail soft instead of aborting sync."""
     sessions_dir = tmp_path / "sessions"
@@ -3011,3 +2919,48 @@ def test_usage_db_handles_out_of_range_utc_offset_timestamp_without_crashing(tmp
     )
     assert res["totals"]["turns"] == 1
     assert res["projects"][0]["sessions"][0]["parent_session_id"] == ""
+
+
+def test_peer_attribution_index_reads_supervision_records_without_scanning_projects(tmp_path: Path) -> None:
+    """Supervision records in peers/*.json attribute piSessionId/parent while projects/*/agents/*.json is ignored."""
+    coms_root = tmp_path / "coms"
+    peers_dir = coms_root / "peers"
+    agents_dir = coms_root / "projects" / "home__alice__demo" / "agents"
+    peers_dir.mkdir(parents=True)
+    agents_dir.mkdir(parents=True)
+
+    (peers_dir / "worker-a@home__alice__demo.json").write_text(
+        json.dumps({
+            "piSessionId": "peer-sid-a",
+            "createdBySession": "parent-uuid-a",
+            "startedAt": "2026-05-10T10:00:00Z",
+        }),
+        encoding="utf-8",
+    )
+    (peers_dir / "worker-b@home__alice__demo.json").write_text(
+        json.dumps({
+            "cname": "worker-b",
+            "session": "/tmp/sessions/--demo--/2026-05-10T10-00-00Z_peer-sid-b.jsonl",
+            "parent_pi_session_id": "parent-uuid-b",
+            "startedAt": "2026-05-10T10:01:00Z",
+        }),
+        encoding="utf-8",
+    )
+    # Legacy COMS registry under projects/ must never be read.
+    (agents_dir / "legacy-tui.json").write_text(
+        json.dumps({
+            "name": "legacy-tui",
+            "pi_session_id": "legacy-sid-ignored",
+            "supervised": True,
+            "createdBySession": "legacy-parent-ignored",
+        }),
+        encoding="utf-8",
+    )
+
+    idx = usage_db._build_peer_attribution_index([peers_dir])
+    assert idx["by_session_id"]["peer-sid-a"] == "worker-a"
+    assert idx["parent_by_session_id"]["peer-sid-a"] == "parent-uuid-a"
+    assert idx["by_session_id"]["peer-sid-b"] == "worker-b"
+    assert idx["parent_by_session_id"]["peer-sid-b"] == "parent-uuid-b"
+    assert "legacy-sid-ignored" not in idx["by_session_id"]
+    assert "legacy-sid-ignored" not in idx["parent_by_session_id"]

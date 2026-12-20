@@ -85,51 +85,8 @@ describe("PiDash /api/peers & /api/settings resource parity (#1562)", () => {
     clearSettingsCache();
 
     const nowIso = new Date().toISOString();
-    const agentsDir = path.join(comsDir, "projects", "demo", "agents");
-    const socketsDir = path.join(comsDir, "sockets");
     const peersDir = path.join(comsDir, "peers");
-    fs.mkdirSync(agentsDir, { recursive: true });
-    fs.mkdirSync(socketsDir, { recursive: true });
     fs.mkdirSync(peersDir, { recursive: true });
-
-    const podSock = path.join(socketsDir, "pod.sock");
-    const tuiSock = path.join(socketsDir, "tui.sock");
-    fs.writeFileSync(podSock, "");
-    fs.writeFileSync(tuiSock, "");
-
-    fs.writeFileSync(
-      path.join(agentsDir, "pod.json"),
-      JSON.stringify({
-        coms_session_id: "s-pod",
-        name: "pod-peer",
-        purpose: "build",
-        model: "m",
-        color: "#fff",
-        pid: 1,
-        endpoint: podSock,
-        cwd: repoDir,
-        started_at: nowIso,
-        heartbeat_at: nowIso,
-        container: "pi-peer-demo-pod-peer-12345678",
-        host_pid: process.pid,
-      }),
-    );
-    fs.writeFileSync(
-      path.join(agentsDir, "tui.json"),
-      JSON.stringify({
-        coms_session_id: "s-tui",
-        name: "user-session",
-        purpose: "",
-        model: "m",
-        color: "#fff",
-        pid: process.pid,
-        endpoint: tuiSock,
-        cwd: repoDir,
-        started_at: nowIso,
-        heartbeat_at: nowIso,
-        origin: "auto",
-      }),
-    );
     fs.writeFileSync(
       path.join(peersDir, "pod-peer@demo.json"),
       JSON.stringify({
@@ -148,6 +105,41 @@ describe("PiDash /api/peers & /api/settings resource parity (#1562)", () => {
       {
         getPort: () => 19190,
         getPiClients: () => new Map(),
+        getLivePeers: () => [
+          {
+            project: "demo",
+            comsSessionId: "s-pod",
+            name: "pod-peer",
+            purpose: "build",
+            model: "m",
+            pid: 1,
+            endpoint: "ws-hub://s-pod",
+            cwd: repoDir,
+            startedAt: nowIso,
+            heartbeatAt: nowIso,
+            busy: false,
+            queueDepth: null,
+            contextUsedPct: null,
+            container: "pi-peer-demo-pod-peer-12345678",
+            hostPid: process.pid,
+          },
+          {
+            project: "demo",
+            comsSessionId: "s-tui",
+            name: "user-session",
+            purpose: "",
+            model: "m",
+            pid: process.pid,
+            endpoint: "ws-hub://s-tui",
+            cwd: repoDir,
+            startedAt: nowIso,
+            heartbeatAt: nowIso,
+            busy: false,
+            queueDepth: null,
+            contextUsedPct: null,
+            origin: "auto",
+          },
+        ],
         getBrowserCount: () => 0,
         getAsyncAgents: () => [],
         comsDir,

@@ -5,10 +5,11 @@
  */
 import assert from "node:assert/strict";
 import { afterEach, describe, it } from "node:test";
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
 import { isPeerBusy, type RegistryRow } from "../../../extensions/coms/coms-registry-core.js";
+import { fetchWsHubComsPeers, wsHubPeersToRegistryRows } from "../../../extensions/coms/coms-registry.js";
 import { formatPeerDetailLines, formatPeerTable } from "../../../extensions/coms/coms-peers.js";
 import { buildPeerInfoRow } from "../../../extensions/coms/coms-drilldown.js";
 import { openComsPeersOverlay } from "../../../extensions/coms/coms-peers-ui.js";
@@ -18,6 +19,9 @@ import { publishTaskStore, publishWorkloadSources, resetSessionBridge } from "..
 import { withIsolatedComsEnv } from "../helpers/isolated-env.js";
 import { makeTempDir } from "../helpers/temp-dirs.js";
 import { fakeCommandCtx } from "../helpers/fake-extension-ctx.js";
+import { useTestComsHub } from "../helpers/coms-ws-hub.js";
+
+const { getHub } = useTestComsHub();
 
 function makeRow(overrides: Partial<RegistryRow> = {}): RegistryRow {
 	return {
@@ -111,7 +115,7 @@ describe("createComsPeerRuntime live busy-agent rendering (#1509)", () => {
 		};
 	}
 
-	it("keeps raw registry busy=false while reporting async-agent peers busy in coms_list and collapsed widget", async () => {
+	it("keeps raw registry busy=false while reporting async-agent peers busy in coms_peers and collapsed widget", async () => {
 		const workspace = makeTempDir("coms-busy-1509-");
 		const comsDir = join(workspace, "coms");
 		mkdirSync(join(workspace, ".pi"), { recursive: true });
@@ -127,17 +131,19 @@ describe("createComsPeerRuntime live busy-agent rendering (#1509)", () => {
 		await bootPeer({ name: "idle-worker", sessionId: "sess-idle-w", project: "p1509", cwd: workspace, comsDir });
 
 		// Raw protocol busy stays false so inbound COMS messages can still deliver
-		const rawEntry = JSON.parse(readFileSync(busyWorker.self.registryFile, "utf-8"));
+		const entries = (await fetchWsHubComsPeers({ wsHubUrl: getHub().wsPeerUrl, project: "p1509" })) ?? [];
+		const rawEntry = entries.find((e) => e.coms_session_id === busyWorker.self.sessionId)!;
 		assert.equal(rawEntry.busy, false);
 		assert.equal(rawEntry.workload?.agents, 1);
 
 		let widgetFactory: any = null;
-		const viewer = await bootPeer({ name: "viewer", sessionId: "sess-viewer", project: "p1509", cwd: workspace, comsDir, hasUI: true, onWidget: (id, f) => { if (id === "coms-pool") widgetFactory = f; } });
+		await bootPeer({ name: "viewer", sessionId: "sess-viewer", project: "p1509", cwd: workspace, comsDir, hasUI: true, onWidget: (id, f) => { if (id === "coms-pool") widgetFactory = f; } });
 
-		const res = await viewer.tools.get("coms_list").execute("c1", {});
-		assert.match(res.content[0]?.text ?? "", /^2 peer\(s\) \(1 busy\):/);
-		assert.equal(res.details.agents.find((a: any) => a.name === "async-worker")?.busy, true);
-		assert.equal(res.details.agents.find((a: any) => a.name === "idle-worker")?.busy, false);
+		const rows = wsHubPeersToRegistryRows((await fetchWsHubComsPeers({ wsHubUrl: getHub().wsPeerUrl, project: "p1509" })) ?? []).filter((r) => r.name !== "viewer");
+		const table = formatPeerTable(rows);
+		assert.match(table, /^2 peer\(s\) \(1 busy\):/);
+		assert.equal(isPeerBusy(rows.find((r) => r.name === "async-worker")!), true);
+		assert.equal(isPeerBusy(rows.find((r) => r.name === "idle-worker")!), false);
 		assert.match((widgetFactory(null, plainTheme).render(120) as string[])[0] ?? "", /2 peers \(1 busy\)/);
 	});
 });

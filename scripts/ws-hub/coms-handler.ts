@@ -1,0 +1,1984 @@
+/**
+ * Pluggable COMS & Confirmation domain handlers for `pi-ws-server` (#1891).
+ *
+ * Implements:
+ * - Domain `"coms"`: peer discovery/cards, `coms.send` (FIFO + priority queue, steer,
+ *   idempotent `msg_id` dedup with disk-backed queue durability across reconnects/restarts),
+ *   `coms.broadcast`, `coms.reply`, `coms.progress`, `coms.queue` (inspect/delete/edit/clear/prioritize),
+ *   `coms.describe`, `coms.ping`, `coms.task_update`, `coms.task_manage`, and `coms.shutdown` (`coms_peer_kill`).
+ * - Domain `"confirm"`: token-authenticated `confirm.request` / `confirm.response` forwarding
+ *   between child/peer sessions and their interactive parent TUI (fail-closed on error/timeout/disconnect).
+ *
+ * Zero `@earendil-works/*` or `typebox` runtime imports.
+ */
+
+import * as crypto from "node:crypto";
+import * as fs from "node:fs";
+import type { IncomingMessage, ServerResponse } from "node:http";
+import * as os from "node:os";
+import * as path from "node:path";
+import { createLogger } from "../../extensions/shared/logger.ts";
+import type {
+  WsHubRpcRequestMessage,
+  WsHubSessionPatch,
+  WsHubSessionRecord,
+} from "../../extensions/shared/ws-hub-protocol.ts";
+import type {
+  WsHub,
+  WsHubDomainHandler,
+  WsHubHttpContext,
+  WsHubRpcContext,
+} from "./hub.ts";
+
+const log = createLogger("pi-ws-coms");
+
+const MAX_SEEN_MSG_IDS = 5_000;
+const SEEN_MSG_TTL_MS = 24 * 60 * 60 * 1_000;
+const QUEUE_TTL_MS = 24 * 60 * 60 * 1_000;
+const MAX_QUEUE_PER_PEER = 500;
+const MAX_OFFLINE_TARGETS = 200;
+const MAX_HTTP_BODY_BYTES = 32 * 1024;
+const PREVIEW_TTL_MS = 5 * 60 * 1_000;
+const MAX_CONFIRM_TITLE_CHARS = 4_096;
+const MAX_CONFIRM_OPTIONS_COUNT = 16;
+const MAX_CONFIRM_OPTION_CHARS = 256;
+const DEFAULT_CONFIRM_SELECT_TIMEOUT_MS = 300_000;
+const DEFAULT_CONFIRM_NOTIFY_TIMEOUT_MS = 5_000;
+
+export const WS_HUB_COMS_ENDPOINT_PREFIX = "ws-hub://";
+
+export interface ComsHubPeerCard {
+  coms_session_id: string;
+  name: string;
+  project: string;
+  purpose: string;
+  provider?: string;
+  model: string;
+  color: string;
+  pid: number;
+  endpoint: string;
+  cwd: string;
+  started_at: string;
+  heartbeat_at: string;
+  explicit: boolean;
+  version: number;
+  pi_session_id?: string;
+  task_store_path?: string | null;
+  origin?: string;
+  container?: string | null;
+  host_pid?: number;
+  instance_id?: string;
+  machine: string;
+  backend: "native" | "podman";
+  supervised: boolean;
+  context_used_pct: number;
+  queue_depth: number;
+  busy: boolean;
+  tasks_summary?: { total: number; completed: number; in_progress: number } | null;
+  workload?: { agents: number; tasks: number; crons: number } | null;
+  online: boolean;
+}
+
+export interface QueuedComsMessage {
+  msg_id: string;
+  targetSessionId: string;
+  sender_session: string;
+  sender_name: string;
+  sender_cwd: string;
+  sender_endpoint: string;
+  hops: number;
+  prompt: string;
+  conversation_id?: string | null;
+  response_schema?: object | null;
+  tasks?: Array<{ subject: string; description: string }> | null;
+  priority?: boolean;
+  steer?: boolean;
+  origin: "user" | "peer";
+  queued_at: string;
+  timestamp: string;
+}
+
+export interface QueuedComsReply {
+  msg_id: string;
+  targetSessionId: string;
+  sender_session: string;
+  sender_endpoint: string;
+  sender_name?: string;
+  response: unknown;
+  error?: string | null;
+  queued_msg_ids?: string[];
+  your_pending?: Array<{ msg_id: string; preview: string }>;
+  timestamp: string;
+}
+
+interface SeenMsgRecord {
+  msg_id: string;
+  targetSessionId: string;
+  status: "queued" | "delivered" | "steered";
+  acceptedAt: number;
+  deliveredAt?: number;
+}
+
+interface ReplyRouteRecord {
+  senderSessionId: string;
+  targetSessionId: string;
+  createdAt: number;
+}
+
+interface PersistedComsQueueState {
+  version: 1;
+  queues: Record<string, QueuedComsMessage[]>;
+  replyQueues: Record<string, QueuedComsReply[]>;
+  seenMsgIds: SeenMsgRecord[];
+  replyRoutes: Array<{ msg_id: string; senderSessionId: string; targetSessionId: string; createdAt: number }>;
+  knownPeers?: Array<{ sessionId: string; lastSeenAt: number }>;
+}
+
+interface StoredComsPeer {
+  card: ComsHubPeerCard;
+  shutdownTokenHash: Buffer | null;
+}
+
+interface HubQueuePreview {
+  previewId: string;
+  targetSessionId: string;
+  senderSession: string;
+  itemIds: string[];
+  createdAt: number;
+}
+
+export interface ComsHandlerOptions {
+  hub: WsHub;
+  /** Disk path for durable queue & dedup state (`null` disables disk persistence, e.g. in unit tests). */
+  queueStorePath?: string | null;
+  now?: () => number;
+}
+
+export interface ComsDomainHandler extends WsHubDomainHandler {
+  readonly domain: "coms";
+  getPeers(opts?: { project?: string; remoteCaller?: boolean; includeExplicit?: boolean }): ComsHubPeerCard[];
+  getQueuedCount(targetSessionId: string): number;
+  getSeenRecord(msgId: string): SeenMsgRecord | null;
+}
+
+export interface ConfirmHandlerOptions {
+  hub: WsHub;
+  now?: () => number;
+}
+
+export interface ConfirmDomainHandler extends WsHubDomainHandler {
+  readonly domain: "confirm";
+  activeTokenCount(): number;
+  pendingRequestCount(): number;
+}
+
+function makeRpcError(code: string, message: string): Error & { code: string } {
+  const err = new Error(message) as Error & { code: string };
+  err.code = code;
+  return err;
+}
+
+function sha256Digest(raw: string): Buffer {
+  return crypto.createHash("sha256").update(raw, "utf8").digest();
+}
+
+function safeCwdBasename(cwd: string): string {
+  const trimmed = cwd.replace(/[\\/]+$/, "");
+  return trimmed ? path.posix.basename(trimmed.replaceAll("\\", "/")) || "." : "";
+}
+
+export function redactComsPeerForRemote(card: ComsHubPeerCard): ComsHubPeerCard {
+  const {
+    host_pid: _hostPid,
+    task_store_path: _taskStorePath,
+    instance_id: _instanceId,
+    ...rest
+  } = card;
+  return {
+    ...rest,
+    pid: 0,
+    cwd: safeCwdBasename(card.cwd),
+  };
+}
+
+function insertByPriority<T extends { priority?: boolean }>(items: T[], item: T): T[] {
+  if (!item.priority) return [...items, item];
+  const firstNormalIdx = items.findIndex((x) => !x.priority);
+  if (firstNormalIdx === -1) return [...items, item];
+  return [...items.slice(0, firstNormalIdx), item, ...items.slice(firstNormalIdx)];
+}
+
+function stripControlChars(raw: string, allowNewline: boolean): string {
+  const normalized = allowNewline ? raw.replace(/\r\n/g, "\n") : raw;
+  return allowNewline
+    ? normalized.replace(/[\x00-\x09\x0b-\x1f\x7f]/g, "")
+    : normalized.replace(/[\x00-\x1f\x7f]/g, "");
+}
+
+function defaultQueueStorePath(): string {
+  const envPath = process.env.PI_WS_COMS_QUEUE_PATH?.trim();
+  if (envPath) return envPath;
+  const comsDir = process.env.PI_COMS_DIR?.trim() || path.join(os.homedir(), ".pi", "coms");
+  return path.join(comsDir, "ws-hub-queue.json");
+}
+
+function sendJson(res: ServerResponse, statusCode: number, body: unknown): void {
+  const payload = JSON.stringify(body);
+  res.writeHead(statusCode, {
+    "Content-Type": "application/json; charset=utf-8",
+    "Cache-Control": "no-store",
+    "Content-Length": Buffer.byteLength(payload, "utf8"),
+  });
+  res.end(payload);
+}
+
+function readJsonBody(
+  req: IncomingMessage,
+): Promise<{ ok: true; data: Record<string, unknown> } | { ok: false; status: number; error: string }> {
+  return new Promise((resolve) => {
+    const chunks: Buffer[] = [];
+    let total = 0;
+    let settled = false;
+    const finish = (
+      result: { ok: true; data: Record<string, unknown> } | { ok: false; status: number; error: string },
+    ) => {
+      if (settled) return;
+      settled = true;
+      resolve(result);
+    };
+    req.on("data", (chunk: Buffer | string) => {
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk, "utf8");
+      total += buf.length;
+      if (total > MAX_HTTP_BODY_BYTES) {
+        req.destroy();
+        finish({ ok: false, status: 413, error: "Request body too large" });
+        return;
+      }
+      chunks.push(buf);
+    });
+    req.on("end", () => {
+      if (total === 0) {
+        finish({ ok: true, data: {} });
+        return;
+      }
+      try {
+        const parsed = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+        if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+          finish({ ok: false, status: 400, error: "JSON object body required" });
+          return;
+        }
+        finish({ ok: true, data: parsed as Record<string, unknown> });
+      } catch {
+        finish({ ok: false, status: 400, error: "Invalid JSON body" });
+      }
+    });
+    req.on("error", () => finish({ ok: false, status: 400, error: "Request stream error" }));
+  });
+}
+
+function writeJsonAtomic(filePath: string, data: unknown): void {
+  const dir = path.dirname(filePath);
+  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const tmpPath = `${filePath}.${process.pid}.${crypto.randomBytes(4).toString("hex")}.tmp`;
+  fs.writeFileSync(tmpPath, JSON.stringify(data), { encoding: "utf8", mode: 0o600 });
+  try {
+    fs.chmodSync(tmpPath, 0o600);
+  } catch { /* best-effort */ }
+  fs.renameSync(tmpPath, filePath);
+}
+
+// ── COMS Domain Handler ──────────────────────────────────────────────────
+
+export function createComsHandler(opts: ComsHandlerOptions): ComsDomainHandler {
+  const { hub } = opts;
+  const now = opts.now ?? Date.now;
+  const queueStorePath = opts.queueStorePath === undefined ? defaultQueueStorePath() : opts.queueStorePath;
+
+  const peersBySession = new Map<string, StoredComsPeer>();
+  const baseSessions = new Map<string, WsHubSessionRecord>();
+  const knownPeers = new Map<string, number>();
+  const queues = new Map<string, QueuedComsMessage[]>();
+  const replyQueues = new Map<string, QueuedComsReply[]>();
+  const seenMsgIds = new Map<string, SeenMsgRecord>();
+  const replyRoutes = new Map<string, ReplyRouteRecord>();
+  const flushingSessions = new Set<string>();
+  const queuePreviews = new Map<string, HubQueuePreview>();
+
+  function requirePeerCaller(ctx: WsHubRpcContext, action: string): string {
+    if (ctx.callerRole !== "peer" || !ctx.callerSessionId) {
+      throw makeRpcError("unauthorized", `${action} requires an authenticated /ws/peer session`);
+    }
+    return ctx.callerSessionId;
+  }
+
+  function pruneOldRecords(): void {
+    const cutoff = now() - SEEN_MSG_TTL_MS;
+    const queueCutoff = now() - QUEUE_TTL_MS;
+    for (const [sid, list] of queues) {
+      const fresh = list.filter((m) => {
+        const ts = Date.parse(m.queued_at || m.timestamp);
+        return !Number.isFinite(ts) || ts >= queueCutoff;
+      });
+      if (fresh.length === 0) queues.delete(sid);
+      else if (fresh.length !== list.length) queues.set(sid, fresh);
+    }
+    for (const [sid, list] of replyQueues) {
+      const fresh = list.filter((r) => {
+        const ts = Date.parse(r.timestamp);
+        return !Number.isFinite(ts) || ts >= queueCutoff;
+      });
+      if (fresh.length === 0) replyQueues.delete(sid);
+      else if (fresh.length !== list.length) replyQueues.set(sid, fresh);
+    }
+    for (const [sid, lastSeenAt] of knownPeers) {
+      if (!peersBySession.has(sid) && !queues.has(sid) && !replyQueues.has(sid) && lastSeenAt < queueCutoff) {
+        knownPeers.delete(sid);
+      }
+    }
+    for (const [key, rec] of seenMsgIds) {
+      if (rec.acceptedAt < cutoff) seenMsgIds.delete(key);
+    }
+    while (seenMsgIds.size > MAX_SEEN_MSG_IDS) {
+      const oldestKey = seenMsgIds.keys().next().value;
+      if (!oldestKey) break;
+      seenMsgIds.delete(oldestKey);
+    }
+    for (const [key, route] of replyRoutes) {
+      if (route.createdAt < cutoff) replyRoutes.delete(key);
+    }
+    while (replyRoutes.size > MAX_SEEN_MSG_IDS) {
+      const oldestKey = replyRoutes.keys().next().value;
+      if (!oldestKey) break;
+      replyRoutes.delete(oldestKey);
+    }
+    const previewCutoff = now() - PREVIEW_TTL_MS;
+    for (const [id, pv] of queuePreviews) {
+      if (pv.createdAt < previewCutoff) queuePreviews.delete(id);
+    }
+  }
+
+  function persistState(): boolean {
+    if (!queueStorePath) return true;
+    pruneOldRecords();
+    const state: PersistedComsQueueState = {
+      version: 1,
+      queues: Object.fromEntries(
+        Array.from(queues.entries()).filter(([, list]) => list.length > 0),
+      ),
+      replyQueues: Object.fromEntries(
+        Array.from(replyQueues.entries()).filter(([, list]) => list.length > 0),
+      ),
+      seenMsgIds: Array.from(seenMsgIds.values()),
+      replyRoutes: Array.from(replyRoutes.entries()).map(([msg_id, r]) => ({
+        msg_id,
+        senderSessionId: r.senderSessionId,
+        targetSessionId: r.targetSessionId,
+        createdAt: r.createdAt,
+      })),
+      knownPeers: Array.from(knownPeers.entries()).map(([sessionId, lastSeenAt]) => ({
+        sessionId,
+        lastSeenAt,
+      })),
+    };
+    try {
+      writeJsonAtomic(queueStorePath, state);
+      return true;
+    } catch (err: any) {
+      log.error("coms_queue_persist_failed", {
+        queueStorePath,
+        error: err?.message ?? String(err),
+      });
+      return false;
+    }
+  }
+
+  function loadPersistedState(): void {
+    if (!queueStorePath) return;
+    if (!fs.existsSync(queueStorePath)) return;
+    try {
+      const raw = JSON.parse(fs.readFileSync(queueStorePath, "utf8")) as Partial<PersistedComsQueueState>;
+      if (!raw || typeof raw !== "object") return;
+      if (Array.isArray(raw.knownPeers)) {
+        for (const kp of raw.knownPeers) {
+          if (kp && typeof kp.sessionId === "string" && kp.sessionId) {
+            knownPeers.set(kp.sessionId, typeof kp.lastSeenAt === "number" ? kp.lastSeenAt : now());
+          }
+        }
+      }
+      if (raw.queues && typeof raw.queues === "object") {
+        for (const [sid, list] of Object.entries(raw.queues)) {
+          if (queues.size >= MAX_OFFLINE_TARGETS) break;
+          if (Array.isArray(list) && list.length > 0) {
+            queues.set(sid, list.slice(0, MAX_QUEUE_PER_PEER));
+            if (!knownPeers.has(sid)) knownPeers.set(sid, now());
+          }
+        }
+      }
+      if (raw.replyQueues && typeof raw.replyQueues === "object") {
+        for (const [sid, list] of Object.entries(raw.replyQueues)) {
+          if (replyQueues.size >= MAX_OFFLINE_TARGETS) break;
+          if (Array.isArray(list) && list.length > 0) {
+            replyQueues.set(sid, list.slice(0, MAX_QUEUE_PER_PEER));
+            if (!knownPeers.has(sid)) knownPeers.set(sid, now());
+          }
+        }
+      }
+      if (Array.isArray(raw.seenMsgIds)) {
+        for (const rec of raw.seenMsgIds) {
+          if (rec && typeof rec.msg_id === "string" && typeof rec.targetSessionId === "string") {
+            seenMsgIds.set(rec.msg_id, rec);
+          }
+        }
+      }
+      if (Array.isArray(raw.replyRoutes)) {
+        for (const r of raw.replyRoutes) {
+          if (r && typeof r.msg_id === "string" && typeof r.senderSessionId === "string") {
+            replyRoutes.set(r.msg_id, {
+              senderSessionId: r.senderSessionId,
+              targetSessionId: r.targetSessionId,
+              createdAt: typeof r.createdAt === "number" ? r.createdAt : now(),
+            });
+          }
+        }
+      }
+      pruneOldRecords();
+      log.info("coms_queue_loaded", {
+        queueStorePath,
+        queuedPeers: queues.size,
+        seenCount: seenMsgIds.size,
+      });
+    } catch (err: any) {
+      log.warn("coms_queue_load_failed", {
+        queueStorePath,
+        error: err?.message ?? String(err),
+      });
+    }
+  }
+
+  loadPersistedState();
+
+  function formatPeer(card: ComsHubPeerCard, remoteCaller?: boolean): ComsHubPeerCard {
+    const copy: ComsHubPeerCard = {
+      ...card,
+      ...(card.tasks_summary ? { tasks_summary: { ...card.tasks_summary } } : {}),
+      ...(card.workload ? { workload: { ...card.workload } } : {}),
+    };
+    return remoteCaller ? redactComsPeerForRemote(copy) : copy;
+  }
+
+  function queryPeers(queryOpts: { project?: string; remoteCaller?: boolean; includeExplicit?: boolean } = {}): ComsHubPeerCard[] {
+    const out: ComsHubPeerCard[] = [];
+    for (const stored of peersBySession.values()) {
+      if (!stored.card.online) continue;
+      if (queryOpts.project && queryOpts.project !== "*" && stored.card.project !== queryOpts.project) {
+        continue;
+      }
+      if (queryOpts.includeExplicit === false && stored.card.explicit) {
+        continue;
+      }
+      out.push(formatPeer(stored.card, queryOpts.remoteCaller));
+    }
+    return out;
+  }
+
+  function resolveTargetSessionId(params: Record<string, unknown>, fallbackProject?: string): string | null {
+    const directId = typeof params.targetSessionId === "string" ? params.targetSessionId.trim() : "";
+    if (directId) return directId;
+
+    const instanceId = typeof params.instanceId === "string" ? params.instanceId.trim() : "";
+    if (instanceId) {
+      for (const stored of peersBySession.values()) {
+        if (stored.card.instance_id === instanceId) return stored.card.coms_session_id;
+      }
+      // Strict instance_id isolation: never fall back to name/project and hit a replacement peer.
+      return null;
+    }
+
+    const ref =
+      typeof params.target === "string"
+        ? params.target.trim()
+        : typeof params.name === "string"
+          ? params.name.trim()
+          : "";
+    if (!ref) return null;
+
+    if (peersBySession.has(ref)) return ref;
+
+    const project = typeof params.project === "string" && params.project.trim()
+      ? params.project.trim()
+      : fallbackProject;
+
+    // Prefer same-project live match first.
+    if (project) {
+      for (const stored of peersBySession.values()) {
+        if (stored.card.online && stored.card.project === project && stored.card.name === ref) {
+          return stored.card.coms_session_id;
+        }
+      }
+    }
+    // Fallback across projects if unambiguous or first online match.
+    for (const stored of peersBySession.values()) {
+      if (stored.card.online && stored.card.name === ref) {
+        return stored.card.coms_session_id;
+      }
+    }
+    return null;
+  }
+
+  function emitComsEvent(event: string, sessionId: string | undefined, payload: unknown): void {
+    const ev = { domain: "coms" as const, event, sessionId, payload };
+    hub.broadcastEvent(ev);
+    hub.broadcastEventToPeers(ev);
+  }
+
+  async function flushQueuesForPeer(sessionId: string): Promise<void> {
+    if (flushingSessions.has(sessionId)) return;
+    if (!hub.isPeerConnected(sessionId)) return;
+    flushingSessions.add(sessionId);
+    try {
+      // 1. Drain buffered outbound prompts in FIFO/priority order.
+      // Always re-read `queues.get(sessionId)` across awaits so concurrent enqueues or clears
+      // never lose items or delete newly-enqueued messages.
+      while (hub.isPeerConnected(sessionId)) {
+        const liveQueue = queues.get(sessionId);
+        if (!liveQueue || liveQueue.length === 0) {
+          queues.delete(sessionId);
+          break;
+        }
+        const msg = liveQueue[0];
+        try {
+          const ack = await hub.invokePeerRpc<{ steered?: boolean }>(
+            sessionId,
+            "coms",
+            "deliver",
+            msg as unknown as Record<string, unknown>,
+            15_000,
+          );
+          const current = queues.get(sessionId);
+          if (current) {
+            const idx = current.findIndex((m) => m.msg_id === msg.msg_id);
+            if (idx !== -1) current.splice(idx, 1);
+            if (current.length === 0) queues.delete(sessionId);
+          }
+          const seen = seenMsgIds.get(msg.msg_id);
+          if (seen) {
+            seen.status = ack?.steered ? "steered" : "delivered";
+            seen.deliveredAt = now();
+          }
+          persistState();
+          log.debug("coms_durable_msg_flushed", {
+            msgId: msg.msg_id,
+            targetSessionId: sessionId,
+            remaining: queues.get(sessionId)?.length ?? 0,
+          });
+        } catch (err: any) {
+          const code = err?.code;
+          if (code === "peer_offline" || code === "timeout" || code === "method_not_found") {
+            log.debug("coms_durable_flush_paused", {
+              targetSessionId: sessionId,
+              code,
+              remaining: queues.get(sessionId)?.length ?? 0,
+            });
+            break;
+          }
+          // Non-transient delivery rejection (e.g. malformed) — drop by msg_id to avoid head-of-line poison pill.
+          const current = queues.get(sessionId);
+          if (current) {
+            const idx = current.findIndex((m) => m.msg_id === msg.msg_id);
+            if (idx !== -1) current.splice(idx, 1);
+            if (current.length === 0) queues.delete(sessionId);
+          }
+          persistState();
+          log.warn("coms_durable_msg_dropped", {
+            msgId: msg.msg_id,
+            targetSessionId: sessionId,
+            error: err?.message ?? String(err),
+          });
+        }
+      }
+
+      // 2. Drain buffered replies in FIFO order.
+      while (hub.isPeerConnected(sessionId)) {
+        const liveReplies = replyQueues.get(sessionId);
+        if (!liveReplies || liveReplies.length === 0) {
+          replyQueues.delete(sessionId);
+          break;
+        }
+        const rep = liveReplies[0];
+        try {
+          await hub.invokePeerRpc(
+            sessionId,
+            "coms",
+            "reply",
+            rep as unknown as Record<string, unknown>,
+            15_000,
+          );
+          const current = replyQueues.get(sessionId);
+          if (current) {
+            const idx = current.findIndex((r) => r === rep || (r.msg_id === rep.msg_id && r.timestamp === rep.timestamp));
+            if (idx !== -1) current.splice(idx, 1);
+            if (current.length === 0) replyQueues.delete(sessionId);
+          }
+          persistState();
+        } catch (err: any) {
+          const code = err?.code;
+          if (code === "peer_offline" || code === "timeout" || code === "method_not_found") {
+            break;
+          }
+          const current = replyQueues.get(sessionId);
+          if (current) {
+            const idx = current.findIndex((r) => r === rep || (r.msg_id === rep.msg_id && r.timestamp === rep.timestamp));
+            if (idx !== -1) current.splice(idx, 1);
+            if (current.length === 0) replyQueues.delete(sessionId);
+          }
+          persistState();
+        }
+      }
+    } finally {
+      flushingSessions.delete(sessionId);
+    }
+  }
+
+  function enqueueDurableMessage(msg: QueuedComsMessage): number {
+    pruneOldRecords();
+    if (!knownPeers.has(msg.targetSessionId) && !peersBySession.has(msg.targetSessionId)) {
+      throw makeRpcError(
+        "unknown_target",
+        `Cannot queue message for unknown peer session "${msg.targetSessionId}"`,
+      );
+    }
+    if (!queues.has(msg.targetSessionId) && queues.size >= MAX_OFFLINE_TARGETS) {
+      throw makeRpcError(
+        "offline_targets_limit",
+        `Offline target queue limit reached (${MAX_OFFLINE_TARGETS})`,
+      );
+    }
+    const prevQueue = queues.get(msg.targetSessionId);
+    const existing = prevQueue ?? [];
+    if (existing.length >= MAX_QUEUE_PER_PEER) {
+      throw makeRpcError("queue_full", `Durable queue for "${msg.targetSessionId}" is full (${MAX_QUEUE_PER_PEER})`);
+    }
+    const prevSeen = seenMsgIds.get(msg.msg_id);
+    const next = insertByPriority(existing, msg);
+    queues.set(msg.targetSessionId, next);
+    seenMsgIds.set(msg.msg_id, {
+      msg_id: msg.msg_id,
+      targetSessionId: msg.targetSessionId,
+      status: "queued",
+      acceptedAt: now(),
+    });
+    if (!persistState()) {
+      if (prevQueue) queues.set(msg.targetSessionId, prevQueue);
+      else queues.delete(msg.targetSessionId);
+      if (prevSeen) seenMsgIds.set(msg.msg_id, prevSeen);
+      else seenMsgIds.delete(msg.msg_id);
+      throw makeRpcError("persist_failed", "Failed to persist durable COMS queue state");
+    }
+    return next.length;
+  }
+
+  async function handleComsSend(
+    ctx: WsHubRpcContext,
+    params: Record<string, unknown>,
+    callerProject?: string,
+  ): Promise<Record<string, unknown>> {
+    const senderSession = requirePeerCaller(ctx, "coms.send");
+    const prompt = typeof params.prompt === "string" ? params.prompt : "";
+    if (!prompt && params.prompt !== "") {
+      throw makeRpcError("invalid_params", "coms.send requires string prompt");
+    }
+
+    const targetSessionId = resolveTargetSessionId(params, callerProject);
+    if (!targetSessionId) {
+      throw makeRpcError(
+        "peer_not_found",
+        `No live peer matching "${String(params.target ?? params.targetSessionId ?? "")}"`,
+      );
+    }
+
+    const msgId =
+      typeof params.msg_id === "string" && params.msg_id.trim()
+        ? params.msg_id.trim()
+        : `msg-${crypto.randomUUID()}`;
+
+    // Idempotent msg_id deduplication across reconnects & daemon restarts.
+    const prior = seenMsgIds.get(msgId);
+    if (prior && prior.targetSessionId === targetSessionId) {
+      log.debug("coms_send_deduplicated", { msgId, targetSessionId, status: prior.status });
+      return {
+        ok: true,
+        msg_id: msgId,
+        deduplicated: true,
+        delivery: prior.status,
+        targetSessionId,
+      };
+    }
+
+    const senderCard = peersBySession.get(senderSession)?.card;
+    const senderName =
+      senderCard?.name ||
+      (typeof params.sender_name === "string" && params.sender_name.trim()) ||
+      senderSession;
+    const senderCwd =
+      senderCard?.cwd ??
+      (typeof params.sender_cwd === "string" ? params.sender_cwd : "");
+    const senderEndpoint = `${WS_HUB_COMS_ENDPOINT_PREFIX}${senderSession}`;
+    const hops = typeof params.hops === "number" && Number.isInteger(params.hops) && params.hops >= 0 ? params.hops : 0;
+    const origin: "user" | "peer" = params.origin === "user" ? "user" : "peer";
+    const nowIsoStr = new Date(now()).toISOString();
+
+    const queuedMsg: QueuedComsMessage = {
+      msg_id: msgId,
+      targetSessionId,
+      sender_session: senderSession,
+      sender_name: senderName,
+      sender_cwd: senderCwd,
+      sender_endpoint: senderEndpoint,
+      hops,
+      prompt,
+      ...(params.conversation_id !== undefined ? { conversation_id: (params.conversation_id as string | null) ?? null } : {}),
+      ...(params.response_schema !== undefined ? { response_schema: (params.response_schema as object | null) ?? null } : {}),
+      ...(Array.isArray(params.tasks) ? { tasks: params.tasks as Array<{ subject: string; description: string }> } : {}),
+      ...(params.priority === true ? { priority: true } : {}),
+      ...(params.steer === true ? { steer: true } : {}),
+      origin,
+      queued_at: nowIsoStr,
+      timestamp: typeof params.timestamp === "string" && params.timestamp ? params.timestamp : nowIsoStr,
+    };
+
+    replyRoutes.set(msgId, {
+      senderSessionId: senderSession,
+      targetSessionId,
+      createdAt: now(),
+    });
+
+    const queueIfOffline = params.queueIfOffline !== false;
+
+    if (hub.isPeerConnected(targetSessionId)) {
+      try {
+        const ack = await hub.invokePeerRpc<{ ok?: boolean; steered?: boolean; queue_depth?: number }>(
+          targetSessionId,
+          "coms",
+          "deliver",
+          queuedMsg as unknown as Record<string, unknown>,
+          15_000,
+        );
+        const delivery = ack?.steered ? "steered" : "delivered";
+        seenMsgIds.set(msgId, {
+          msg_id: msgId,
+          targetSessionId,
+          status: delivery,
+          acceptedAt: now(),
+          deliveredAt: now(),
+        });
+        persistState();
+        return {
+          ok: true,
+          msg_id: msgId,
+          deduplicated: false,
+          delivery,
+          targetSessionId,
+          ack: ack ?? { ok: true },
+        };
+      } catch (err: any) {
+        if ((err?.code === "peer_offline" || err?.code === "timeout") && queueIfOffline) {
+          const queuedDepth = enqueueDurableMessage(queuedMsg);
+          log.info("coms_send_buffered_after_disconnect", { msgId, targetSessionId, queuedDepth });
+          return {
+            ok: true,
+            msg_id: msgId,
+            deduplicated: false,
+            delivery: "queued",
+            queuedDepth,
+            targetSessionId,
+          };
+        }
+        throw err;
+      }
+    }
+
+    if (!queueIfOffline) {
+      throw makeRpcError("peer_offline", `Peer session "${targetSessionId}" is offline`);
+    }
+
+    const queuedDepth = enqueueDurableMessage(queuedMsg);
+    log.debug("coms_send_queued_offline", { msgId, targetSessionId, queuedDepth, priority: Boolean(queuedMsg.priority) });
+    return {
+      ok: true,
+      msg_id: msgId,
+      deduplicated: false,
+      delivery: "queued",
+      queuedDepth,
+      targetSessionId,
+    };
+  }
+
+  function handleHubQueueManage(
+    targetSessionId: string,
+    senderSession: string,
+    params: Record<string, unknown>,
+  ): { affected: number; error: string | null; preview?: unknown } {
+    pruneOldRecords();
+    const action = typeof params.action === "string" ? params.action : "";
+    const list = queues.get(targetSessionId) ?? [];
+    const targetName = peersBySession.get(targetSessionId)?.card.name ?? targetSessionId;
+
+    if (action === "inspect") {
+      const owned = list.filter((m) => m.sender_session === senderSession);
+      const nowMs = now();
+      const previewId = `hub-preview-${crypto.randomBytes(6).toString("hex")}`;
+      const items = owned.map((m, idx) => ({
+        id: m.msg_id,
+        sender: m.sender_name,
+        target: targetName,
+        queuedAt: m.queued_at,
+        ageMs: Math.max(0, nowMs - Date.parse(m.queued_at || new Date(nowMs).toISOString())),
+        position: idx + 1,
+        deliveryState: "queued" as const,
+      }));
+      queuePreviews.set(previewId, {
+        previewId,
+        targetSessionId,
+        senderSession,
+        itemIds: owned.map((m) => m.msg_id),
+        createdAt: nowMs,
+      });
+      return {
+        affected: 0,
+        error: null,
+        preview: {
+          outcome: "supported",
+          provider: "local",
+          previewId,
+          createdAt: nowMs,
+          items,
+        },
+      };
+    }
+
+    if (action === "delete") {
+      const targetMsgId = typeof params.target_msg_id === "string" ? params.target_msg_id : "";
+      const previewId = typeof params.preview_id === "string" ? params.preview_id : "";
+      if (!previewId) return { affected: 0, error: "preview_required" };
+      const pv = queuePreviews.get(previewId);
+      if (!pv || pv.senderSession !== senderSession || pv.targetSessionId !== targetSessionId || !pv.itemIds.includes(targetMsgId)) {
+        return { affected: 0, error: "invalid_preview" };
+      }
+      const idx = list.findIndex((m) => m.msg_id === targetMsgId);
+      if (idx === -1) return { affected: 0, error: "not_found" };
+      if (list[idx].sender_session !== senderSession) return { affected: 0, error: "not_owned" };
+      list.splice(idx, 1);
+      if (list.length === 0) queues.delete(targetSessionId);
+      queuePreviews.delete(previewId);
+      persistState();
+      return { affected: 1, error: null };
+    }
+
+    if (action === "edit") {
+      const targetMsgId = typeof params.target_msg_id === "string" ? params.target_msg_id : "";
+      const newContent = typeof params.new_content === "string" ? params.new_content : null;
+      if (!targetMsgId || newContent === null) return { affected: 0, error: "invalid_params" };
+      const msg = list.find((m) => m.msg_id === targetMsgId);
+      if (!msg) return { affected: 0, error: "not_found" };
+      if (msg.sender_session !== senderSession) return { affected: 0, error: "not_owned" };
+      msg.prompt = newContent;
+      persistState();
+      return { affected: 1, error: null };
+    }
+
+    if (action === "clear") {
+      const previewId = typeof params.preview_id === "string" ? params.preview_id : "";
+      if (!previewId) return { affected: 0, error: "preview_required" };
+      const pv = queuePreviews.get(previewId);
+      if (!pv || pv.senderSession !== senderSession || pv.targetSessionId !== targetSessionId) {
+        return { affected: 0, error: "invalid_preview" };
+      }
+      const allowSet = new Set(pv.itemIds);
+      let affected = 0;
+      const kept: QueuedComsMessage[] = [];
+      for (const m of list) {
+        if (m.sender_session === senderSession && allowSet.has(m.msg_id)) {
+          affected++;
+        } else {
+          kept.push(m);
+        }
+      }
+      if (kept.length === 0) queues.delete(targetSessionId);
+      else queues.set(targetSessionId, kept);
+      queuePreviews.delete(previewId);
+      persistState();
+      return { affected, error: null };
+    }
+
+    if (action === "prioritize") {
+      const targetMsgId = typeof params.target_msg_id === "string" ? params.target_msg_id : "";
+      const idx = list.findIndex((m) => m.msg_id === targetMsgId);
+      if (idx === -1) return { affected: 0, error: "not_found" };
+      if (list[idx].sender_session !== senderSession) return { affected: 0, error: "not_owned" };
+      const [item] = list.splice(idx, 1);
+      item.priority = true;
+      list.unshift(item);
+      queues.set(targetSessionId, list);
+      persistState();
+      return { affected: 1, error: null };
+    }
+
+    return { affected: 0, error: `unknown_action:${action}` };
+  }
+
+  async function executeShutdownRequest(
+    params: Record<string, unknown>,
+    callerSessionId?: string,
+  ): Promise<{ ok: boolean; busy: boolean; alreadyShuttingDown: boolean; targetSessionId: string }> {
+    const targetSessionId = resolveTargetSessionId(params);
+    if (!targetSessionId) {
+      throw makeRpcError("peer_not_found", "No matching live peer for shutdown");
+    }
+    const stored = peersBySession.get(targetSessionId);
+    const providedToken =
+      typeof params.shutdown_token === "string"
+        ? params.shutdown_token
+        : typeof params.shutdownToken === "string"
+          ? params.shutdownToken
+          : undefined;
+
+    if (stored?.shutdownTokenHash) {
+      if (!providedToken) {
+        throw makeRpcError("unauthorized", "shutdown_token required for supervised peer");
+      }
+      const providedHash = sha256Digest(providedToken);
+      if (
+        providedHash.length !== stored.shutdownTokenHash.length ||
+        !crypto.timingSafeEqual(providedHash, stored.shutdownTokenHash)
+      ) {
+        throw makeRpcError("unauthorized", "Invalid shutdown_token");
+      }
+    }
+
+    const timeoutMs =
+      typeof params.timeoutMs === "number" && Number.isFinite(params.timeoutMs) && params.timeoutMs > 0
+        ? Math.min(params.timeoutMs, 10_000)
+        : 2_000;
+
+    const ack = await hub.invokePeerRpc<{ ok?: boolean; busy?: boolean; alreadyShuttingDown?: boolean; already_shutting_down?: boolean }>(
+      targetSessionId,
+      "coms",
+      "shutdown",
+      {
+        msg_id: typeof params.msg_id === "string" ? params.msg_id : `shutdown-${crypto.randomUUID()}`,
+        sender_session:
+          (typeof params.sender_session === "string" && params.sender_session) ||
+          (typeof params.senderSession === "string" && params.senderSession) ||
+          callerSessionId ||
+          "supervisor",
+        reason: typeof params.reason === "string" && params.reason ? params.reason : "supervisor_stop",
+        ...(providedToken ? { shutdown_token: providedToken } : {}),
+        timestamp: new Date(now()).toISOString(),
+      },
+      timeoutMs,
+    );
+
+    return {
+      ok: ack?.ok !== false,
+      busy: ack?.busy === true,
+      alreadyShuttingDown: ack?.alreadyShuttingDown === true || ack?.already_shutting_down === true,
+      targetSessionId,
+    };
+  }
+
+  return {
+    domain: "coms",
+    handlesTargetedRpc: true,
+
+    getPeers: queryPeers,
+
+    getQueuedCount(targetSessionId: string): number {
+      return queues.get(targetSessionId)?.length ?? 0;
+    },
+
+    getSeenRecord(msgId: string): SeenMsgRecord | null {
+      const rec = seenMsgIds.get(msgId);
+      return rec ? { ...rec } : null;
+    },
+
+    getStatusSnapshot(ctx: { remoteCaller: boolean }): unknown {
+      const peers = queryPeers({ remoteCaller: ctx.remoteCaller });
+      let queuedMessages = 0;
+      for (const list of queues.values()) queuedMessages += list.length;
+      for (const list of replyQueues.values()) queuedMessages += list.length;
+      return {
+        peerCount: peers.length,
+        queuedMessages,
+        peers,
+      };
+    },
+
+    onPeerHello(session: WsHubSessionRecord): void {
+      baseSessions.set(session.sessionId, { ...session, capabilities: [...session.capabilities] });
+      const existing = peersBySession.get(session.sessionId);
+      if (existing) {
+        existing.card.online = true;
+        existing.card.heartbeat_at = new Date(now()).toISOString();
+      }
+      if (queues.has(session.sessionId) || replyQueues.has(session.sessionId)) {
+        // Slight defer lets the peer complete handler registration on welcome before flush.
+        const t = setTimeout(() => {
+          void flushQueuesForPeer(session.sessionId);
+        }, 10);
+        if (typeof t.unref === "function") t.unref();
+      }
+    },
+
+    onSessionUpdate(sessionId: string, patch: WsHubSessionPatch): void {
+      const base = baseSessions.get(sessionId);
+      if (base) {
+        baseSessions.set(sessionId, { ...base, ...patch, lastSeenAt: new Date(now()).toISOString() });
+      }
+      const stored = peersBySession.get(sessionId);
+      if (!stored) return;
+      if (patch.cwd !== undefined) stored.card.cwd = patch.cwd;
+      if (patch.cname !== undefined) stored.card.name = patch.cname;
+      if (patch.purpose !== undefined) stored.card.purpose = patch.purpose;
+      if (patch.model !== undefined) stored.card.model = patch.model;
+      if (patch.status !== undefined) stored.card.busy = patch.status === "working";
+      stored.card.heartbeat_at = new Date(now()).toISOString();
+    },
+
+    onPeerDisconnect(sessionId: string): void {
+      baseSessions.delete(sessionId);
+      const existing = peersBySession.get(sessionId);
+      if (!existing) return;
+      peersBySession.delete(sessionId);
+      emitComsEvent("coms.peer.left", sessionId, {
+        sessionId,
+        name: existing.card.name,
+        project: existing.card.project,
+        reason: "disconnect",
+      });
+      log.info("coms_peer_disconnected", {
+        sessionId,
+        name: existing.card.name,
+        project: existing.card.project,
+      });
+    },
+
+    async onHttpRoute(
+      url: URL,
+      req: IncomingMessage,
+      res: ServerResponse,
+      ctx: WsHubHttpContext,
+    ): Promise<boolean> {
+      const method = (req.method || "GET").toUpperCase();
+
+      if (method === "GET" && url.pathname === "/api/coms/peers") {
+        const project = url.searchParams.get("project") ?? undefined;
+        sendJson(res, 200, {
+          peers: queryPeers({ project, remoteCaller: ctx.remoteCaller }),
+        });
+        return true;
+      }
+
+      if (method === "POST" && url.pathname === "/api/coms/shutdown") {
+        if (ctx.remoteCaller) {
+          sendJson(res, 403, { error: "COMS HTTP shutdown endpoint is restricted to loopback clients" });
+          return true;
+        }
+        const bodyRes = await readJsonBody(req);
+        if (!bodyRes.ok) {
+          sendJson(res, bodyRes.status, { error: bodyRes.error });
+          return true;
+        }
+        try {
+          const result = await executeShutdownRequest(bodyRes.data);
+          sendJson(res, 200, result);
+        } catch (err: any) {
+          const code = err?.code;
+          const status = code === "unauthorized" ? 403 : code === "peer_not_found" ? 404 : 502;
+          sendJson(res, status, { ok: false, error: err?.message ?? String(err), code: code ?? "shutdown_failed" });
+        }
+        return true;
+      }
+
+      return false;
+    },
+
+    async onRpc(ctx: WsHubRpcContext, req: WsHubRpcRequestMessage): Promise<unknown> {
+      const params = req.params ?? {};
+      const callerSid = ctx.callerSessionId;
+      const callerCard = callerSid ? peersBySession.get(callerSid)?.card : undefined;
+
+      switch (req.method) {
+        case "register":
+        case "coms.register": {
+          const sessionId = requirePeerCaller(ctx, "coms.register");
+          const name = typeof params.name === "string" ? params.name.trim() : "";
+          const project = typeof params.project === "string" ? params.project.trim() : "";
+          if (!name || !project) {
+            throw makeRpcError("invalid_params", "coms.register requires non-empty name and project");
+          }
+
+          // Enforce unique live name per project (matching legacy ComsRegistry check).
+          for (const [sid, existing] of peersBySession) {
+            if (
+              sid !== sessionId &&
+              existing.card.online &&
+              existing.card.project === project &&
+              existing.card.name === name &&
+              hub.isPeerConnected(sid)
+            ) {
+              throw makeRpcError(
+                "name_taken",
+                `name "${name}" is already taken by a live peer in project "${project}".`,
+              );
+            }
+          }
+
+          const base = baseSessions.get(sessionId);
+          const nowIsoStr = new Date(now()).toISOString();
+          const prev = peersBySession.get(sessionId);
+          const shutdownToken =
+            typeof params.shutdown_token === "string" && params.shutdown_token
+              ? params.shutdown_token
+              : undefined;
+
+          const card: ComsHubPeerCard = {
+            coms_session_id: sessionId,
+            name,
+            project,
+            purpose: typeof params.purpose === "string" ? params.purpose : base?.purpose ?? "",
+            ...(typeof params.provider === "string" && params.provider ? { provider: params.provider } : {}),
+            model: typeof params.model === "string" ? params.model : base?.model ?? "unknown",
+            color: typeof params.color === "string" && params.color ? params.color : "#88c0d0",
+            pid: typeof params.pid === "number" && Number.isInteger(params.pid) ? params.pid : base?.pid ?? 0,
+            endpoint:
+              typeof params.endpoint === "string" && params.endpoint
+                ? params.endpoint
+                : `${WS_HUB_COMS_ENDPOINT_PREFIX}${sessionId}`,
+            cwd: typeof params.cwd === "string" ? params.cwd : base?.cwd ?? "",
+            started_at:
+              typeof params.started_at === "string" && params.started_at
+                ? params.started_at
+                : prev?.card.started_at ?? nowIsoStr,
+            heartbeat_at: nowIsoStr,
+            explicit: params.explicit === true,
+            version: 1,
+            ...(typeof params.pi_session_id === "string" && params.pi_session_id
+              ? { pi_session_id: params.pi_session_id }
+              : {}),
+            ...(typeof params.task_store_path === "string" || params.task_store_path === null
+              ? { task_store_path: params.task_store_path }
+              : {}),
+            ...(typeof params.origin === "string" && params.origin ? { origin: params.origin } : {}),
+            ...(params.container !== undefined ? { container: (params.container as string | null) ?? null } : {}),
+            ...(typeof params.host_pid === "number" && Number.isInteger(params.host_pid)
+              ? { host_pid: params.host_pid }
+              : {}),
+            ...(typeof params.instance_id === "string" && params.instance_id
+              ? { instance_id: params.instance_id }
+              : {}),
+            machine: base?.machine ?? os.hostname(),
+            backend: base?.backend ?? (params.container ? "podman" : "native"),
+            supervised: base?.supervised ?? Boolean(params.supervised),
+            context_used_pct: typeof params.context_used_pct === "number" ? params.context_used_pct : 0,
+            queue_depth: typeof params.queue_depth === "number" ? params.queue_depth : 0,
+            busy: params.busy === true,
+            ...(params.tasks_summary !== undefined
+              ? { tasks_summary: params.tasks_summary as ComsHubPeerCard["tasks_summary"] }
+              : {}),
+            ...(params.workload !== undefined
+              ? { workload: params.workload as ComsHubPeerCard["workload"] }
+              : {}),
+            online: true,
+          };
+
+          peersBySession.set(sessionId, {
+            card,
+            shutdownTokenHash: shutdownToken
+              ? sha256Digest(shutdownToken)
+              : prev?.shutdownTokenHash ?? null,
+          });
+          const wasKnown = knownPeers.has(sessionId);
+          knownPeers.set(sessionId, now());
+          if (!wasKnown) persistState();
+
+          emitComsEvent(prev ? "coms.peer.updated" : "coms.peer.joined", sessionId, {
+            peer: formatPeer(card, false),
+          });
+          log.info("coms_peer_registered", { sessionId, name, project, backend: card.backend });
+
+          // Flush any durably queued messages/replies waiting for this peer.
+          void flushQueuesForPeer(sessionId);
+
+          return { ok: true, peer: formatPeer(card, ctx.remoteCaller) };
+        }
+
+        case "unregister":
+        case "coms.unregister": {
+          const sessionId = requirePeerCaller(ctx, "coms.unregister");
+          const reason = typeof params.reason === "string" && params.reason ? params.reason : "stop";
+          const existing = peersBySession.get(sessionId);
+          if (existing) {
+            peersBySession.delete(sessionId);
+            emitComsEvent("coms.peer.left", sessionId, {
+              sessionId,
+              name: existing.card.name,
+              project: existing.card.project,
+              reason,
+            });
+            log.info("coms_peer_unregistered", {
+              sessionId,
+              name: existing.card.name,
+              project: existing.card.project,
+              reason,
+            });
+          }
+          return { ok: true };
+        }
+
+        case "heartbeat":
+        case "coms.heartbeat":
+        case "card.update":
+        case "coms.card.update": {
+          const sessionId = requirePeerCaller(ctx, "coms.card.update");
+          const stored = peersBySession.get(sessionId);
+          if (!stored) {
+            return { ok: false, error: "not_registered" };
+          }
+          const c = stored.card;
+          if (typeof params.purpose === "string") c.purpose = params.purpose;
+          if (typeof params.model === "string") c.model = params.model;
+          if (typeof params.provider === "string") c.provider = params.provider;
+          if (typeof params.context_used_pct === "number") c.context_used_pct = params.context_used_pct;
+          if (typeof params.queue_depth === "number") c.queue_depth = params.queue_depth;
+          if (typeof params.busy === "boolean") c.busy = params.busy;
+          if (params.tasks_summary !== undefined) {
+            c.tasks_summary = params.tasks_summary as ComsHubPeerCard["tasks_summary"];
+          }
+          if (params.workload !== undefined) {
+            c.workload = params.workload as ComsHubPeerCard["workload"];
+          }
+          c.heartbeat_at = new Date(now()).toISOString();
+          emitComsEvent("coms.peer.updated", sessionId, { peer: formatPeer(c, false) });
+          return { ok: true };
+        }
+
+        case "peers":
+        case "coms.peers":
+        case "list":
+        case "coms.list": {
+          const project = typeof params.project === "string" ? params.project : undefined;
+          const includeExplicit = params.includeExplicit !== false;
+          return {
+            peers: queryPeers({ project, remoteCaller: ctx.remoteCaller, includeExplicit }),
+          };
+        }
+
+        case "ping":
+        case "coms.ping": {
+          const targetSessionId = resolveTargetSessionId(
+            { ...params, ...(req.targetSessionId ? { targetSessionId: req.targetSessionId } : {}) },
+            callerCard?.project,
+          );
+          if (!targetSessionId) {
+            throw makeRpcError("peer_not_found", "Target peer not found");
+          }
+          const stored = peersBySession.get(targetSessionId);
+          if (hub.isPeerConnected(targetSessionId)) {
+            try {
+              const live = await hub.invokePeerRpc<{ agent_card?: Record<string, unknown> }>(
+                targetSessionId,
+                "coms",
+                "ping",
+                { msg_id: req.msgId, sender_session: callerSid ?? "" },
+                5_000,
+              );
+              if (live?.agent_card) {
+                return {
+                  type: "pong",
+                  msg_id: req.msgId,
+                  agent_card: live.agent_card,
+                };
+              }
+            } catch { /* fall back to stored card */ }
+          }
+          if (!stored) {
+            throw makeRpcError("peer_offline", `Peer "${targetSessionId}" is offline`);
+          }
+          return {
+            type: "pong",
+            msg_id: req.msgId,
+            agent_card: formatPeer(stored.card, ctx.remoteCaller),
+          };
+        }
+
+        case "describe":
+        case "coms.describe": {
+          const targetSessionId = resolveTargetSessionId(
+            { ...params, ...(req.targetSessionId ? { targetSessionId: req.targetSessionId } : {}) },
+            callerCard?.project,
+          );
+          if (!targetSessionId) {
+            throw makeRpcError("peer_not_found", "Target peer not found");
+          }
+          return await hub.invokePeerRpc(
+            targetSessionId,
+            "coms",
+            "describe",
+            { msg_id: req.msgId, sender_session: callerSid ?? "" },
+            5_000,
+          );
+        }
+
+        case "send":
+        case "coms.send": {
+          return await handleComsSend(
+            ctx,
+            { ...params, ...(req.targetSessionId ? { targetSessionId: req.targetSessionId } : {}) },
+            callerCard?.project,
+          );
+        }
+
+        case "broadcast":
+        case "coms.broadcast": {
+          const rawTargets = Array.isArray(params.targets)
+            ? params.targets.filter((t): t is string => typeof t === "string" && t.trim().length > 0)
+            : [];
+          if (rawTargets.length === 0) {
+            throw makeRpcError("invalid_params", "coms.broadcast requires non-empty targets array");
+          }
+          const project =
+            (typeof params.project === "string" && params.project.trim()) || callerCard?.project;
+          const resolvedIds = new Map<string, string>(); // sessionId -> display name
+          const results: Array<{
+            target: string;
+            targetSessionId?: string;
+            msg_id?: string;
+            status: "sent" | "queued" | "error";
+            error?: string;
+          }> = [];
+
+          if (rawTargets.includes("*")) {
+            for (const stored of peersBySession.values()) {
+              if (!stored.card.online) continue;
+              if (stored.card.coms_session_id === callerSid) continue;
+              if (stored.card.explicit) continue;
+              if (project && stored.card.project !== project) continue;
+              resolvedIds.set(stored.card.coms_session_id, stored.card.name);
+            }
+          }
+
+          for (const t of rawTargets) {
+            if (t === "*") continue;
+            const sid = resolveTargetSessionId({ target: t, project }, project);
+            if (!sid) {
+              results.push({ target: t, status: "error", error: `no live agent matching "${t}"` });
+              continue;
+            }
+            const name = peersBySession.get(sid)?.card.name ?? t;
+            resolvedIds.set(sid, name);
+          }
+
+          await Promise.allSettled(
+            Array.from(resolvedIds.entries()).map(async ([sid, name]) => {
+              const perTargetMsgId =
+                typeof params.msg_id_prefix === "string" && params.msg_id_prefix
+                  ? `${params.msg_id_prefix}:${sid}`
+                  : `bcast-${crypto.randomUUID()}`;
+              try {
+                const res = await handleComsSend(
+                  ctx,
+                  {
+                    ...params,
+                    msg_id: perTargetMsgId,
+                    targetSessionId: sid,
+                    queueIfOffline: params.queueIfOffline === true,
+                  },
+                  project,
+                );
+                results.push({
+                  target: name,
+                  targetSessionId: sid,
+                  msg_id: String(res.msg_id),
+                  status: res.delivery === "queued" ? "queued" : "sent",
+                });
+              } catch (err: any) {
+                results.push({
+                  target: name,
+                  targetSessionId: sid,
+                  status: "error",
+                  error: err?.message ?? String(err),
+                });
+              }
+            }),
+          );
+
+          const sent = results.filter((r) => r.status === "sent" || r.status === "queued").length;
+          const failed = results.length - sent;
+          return { results, sent, failed };
+        }
+
+        case "reply":
+        case "coms.reply": {
+          const replyingSession = requirePeerCaller(ctx, "coms.reply");
+          const msgId = typeof params.msg_id === "string" ? params.msg_id.trim() : "";
+          if (!msgId) {
+            throw makeRpcError("invalid_params", "coms.reply requires msg_id");
+          }
+          const route = replyRoutes.get(msgId);
+          if (route && route.targetSessionId !== replyingSession) {
+            throw makeRpcError("unauthorized", `Session "${replyingSession}" is not authorized to reply to msg_id "${msgId}"`);
+          }
+          const targetSessionId = route
+            ? route.senderSessionId
+            : (typeof req.targetSessionId === "string" && req.targetSessionId) ||
+              (typeof params.targetSessionId === "string" && params.targetSessionId.trim()) ||
+              "";
+          if (!targetSessionId) {
+            throw makeRpcError("peer_not_found", `No reply target for msg_id "${msgId}"`);
+          }
+
+          const replyPayload: QueuedComsReply = {
+            msg_id: msgId,
+            targetSessionId,
+            sender_session: replyingSession,
+            sender_endpoint: `${WS_HUB_COMS_ENDPOINT_PREFIX}${replyingSession}`,
+            ...(typeof params.sender_name === "string" ? { sender_name: params.sender_name } : {}),
+            response: params.response ?? null,
+            error: typeof params.error === "string" ? params.error : null,
+            ...(Array.isArray(params.queued_msg_ids)
+              ? { queued_msg_ids: params.queued_msg_ids.filter((id): id is string => typeof id === "string") }
+              : {}),
+            ...(Array.isArray(params.your_pending)
+              ? { your_pending: params.your_pending as Array<{ msg_id: string; preview: string }> }
+              : {}),
+            timestamp: typeof params.timestamp === "string" ? params.timestamp : new Date(now()).toISOString(),
+          };
+
+          if (hub.isPeerConnected(targetSessionId)) {
+            try {
+              await hub.invokePeerRpc(
+                targetSessionId,
+                "coms",
+                "reply",
+                replyPayload as unknown as Record<string, unknown>,
+                10_000,
+              );
+              return { ok: true, delivered: true, targetSessionId };
+            } catch (err: any) {
+              if (err?.code !== "peer_offline" && err?.code !== "timeout") {
+                throw err;
+              }
+            }
+          }
+
+          // Sender temporarily disconnected — buffer reply durably for reconnect flush.
+          pruneOldRecords();
+          if (!route && !knownPeers.has(targetSessionId) && !peersBySession.has(targetSessionId)) {
+            return { ok: false, delivered: false, queued: false, reason: "unknown_target", targetSessionId };
+          }
+          if (!replyQueues.has(targetSessionId) && replyQueues.size >= MAX_OFFLINE_TARGETS) {
+            return { ok: false, delivered: false, queued: false, reason: "offline_targets_limit", targetSessionId };
+          }
+          const q = replyQueues.get(targetSessionId) ?? [];
+          if (q.length >= MAX_QUEUE_PER_PEER) {
+            return { ok: false, delivered: false, queued: false, reason: "queue_full", targetSessionId };
+          }
+          q.push(replyPayload);
+          replyQueues.set(targetSessionId, q);
+          if (!persistState()) {
+            q.pop();
+            if (q.length === 0) replyQueues.delete(targetSessionId);
+            return { ok: false, delivered: false, queued: false, reason: "persist_failed", targetSessionId };
+          }
+          return { ok: true, delivered: false, queued: true, targetSessionId };
+        }
+
+        case "progress":
+        case "coms.progress": {
+          const caller = requirePeerCaller(ctx, "coms.progress");
+          const msgId = typeof params.msg_id === "string" ? params.msg_id.trim() : "";
+          const route = msgId ? replyRoutes.get(msgId) : undefined;
+          if (route && route.targetSessionId !== caller) {
+            throw makeRpcError("unauthorized", `Session "${caller}" is not authorized to report progress for msg_id "${msgId}"`);
+          }
+          const targetSessionId = route
+            ? route.senderSessionId
+            : (typeof req.targetSessionId === "string" && req.targetSessionId) ||
+              (typeof params.targetSessionId === "string" && params.targetSessionId.trim()) ||
+              "";
+          if (!targetSessionId || !hub.isPeerConnected(targetSessionId)) {
+            return { ok: false, delivered: false };
+          }
+          try {
+            await hub.invokePeerRpc(targetSessionId, "coms", "progress", { ...params, sender_session: caller }, 5_000);
+            return { ok: true, delivered: true };
+          } catch {
+            return { ok: false, delivered: false };
+          }
+        }
+
+        case "queue":
+        case "coms.queue":
+        case "queue.inspect":
+        case "queue.delete":
+        case "queue.edit":
+        case "queue.clear":
+        case "queue.prioritize": {
+          const senderSession = requirePeerCaller(ctx, "coms.queue");
+          const derivedAction = req.method.startsWith("queue.")
+            ? req.method.slice("queue.".length)
+            : typeof params.action === "string"
+              ? params.action
+              : "";
+          const targetSessionId = resolveTargetSessionId(
+            { ...params, ...(req.targetSessionId ? { targetSessionId: req.targetSessionId } : {}) },
+            callerCard?.project,
+          );
+          if (!targetSessionId) {
+            throw makeRpcError("peer_not_found", "Target peer not found");
+          }
+
+          if (hub.isPeerConnected(targetSessionId) && (queues.get(targetSessionId)?.length ?? 0) === 0) {
+            return await hub.invokePeerRpc(
+              targetSessionId,
+              "coms",
+              "queue_manage",
+              {
+                ...params,
+                action: derivedAction,
+                sender_session: senderSession,
+              },
+              10_000,
+            );
+          }
+
+          return handleHubQueueManage(targetSessionId, senderSession, {
+            ...params,
+            action: derivedAction,
+          });
+        }
+
+        case "task_update":
+        case "coms.task_update": {
+          const targetSessionId = resolveTargetSessionId(
+            { ...params, ...(req.targetSessionId ? { targetSessionId: req.targetSessionId } : {}) },
+            callerCard?.project,
+          );
+          if (!targetSessionId || !hub.isPeerConnected(targetSessionId)) {
+            return { ok: false, delivered: false };
+          }
+          await hub.invokePeerRpc(targetSessionId, "coms", "task_update", params, 5_000);
+          return { ok: true, delivered: true };
+        }
+
+        case "task_manage":
+        case "coms.task_manage": {
+          const targetSessionId = resolveTargetSessionId(
+            { ...params, ...(req.targetSessionId ? { targetSessionId: req.targetSessionId } : {}) },
+            callerCard?.project,
+          );
+          if (!targetSessionId || !hub.isPeerConnected(targetSessionId)) {
+            throw makeRpcError("peer_offline", `Peer "${targetSessionId || "unknown"}" is offline`);
+          }
+          const taskMsgId = typeof params.msg_id === "string" ? params.msg_id.trim() : "";
+          if (taskMsgId && callerSid) {
+            replyRoutes.set(taskMsgId, {
+              senderSessionId: callerSid,
+              targetSessionId,
+              createdAt: now(),
+            });
+          }
+          return await hub.invokePeerRpc(
+            targetSessionId,
+            "coms",
+            "task_manage",
+            callerSid ? { ...params, sender_session: callerSid } : params,
+            10_000,
+          );
+        }
+
+        case "shutdown":
+        case "coms.shutdown": {
+          return await executeShutdownRequest(
+            { ...params, ...(req.targetSessionId ? { targetSessionId: req.targetSessionId } : {}) },
+            callerSid,
+          );
+        }
+
+        default:
+          throw makeRpcError("method_not_found", `Unknown coms RPC method: ${req.method}`);
+      }
+    },
+  };
+}
+
+// ── Confirm Domain Handler ───────────────────────────────────────────────
+
+interface ConfirmTokenRecord {
+  tokenId: string;
+  tokenHash: Buffer;
+  parentSessionId: string;
+  agentName: string;
+  mode: "sync" | "async";
+  cwd: string;
+  revoked: boolean;
+  activeSelects: number;
+  createdAt: number;
+}
+
+interface PendingConfirmRequest {
+  requestId: string;
+  parentSessionId: string;
+  tokenId: string;
+  resolve: (result: { ok: boolean; value?: string | null; error?: string; afkNote?: string }) => void;
+  timer: ReturnType<typeof setTimeout>;
+}
+
+export function createConfirmHandler(opts: ConfirmHandlerOptions): ConfirmDomainHandler {
+  const { hub } = opts;
+  const now = opts.now ?? Date.now;
+
+  const tokens = new Map<string, ConfirmTokenRecord>();
+  const pendingRequests = new Map<string, PendingConfirmRequest>();
+
+  function findTokenConstantTime(provided: unknown): ConfirmTokenRecord | null {
+    if (typeof provided !== "string" || provided.length === 0) return null;
+    const candidateHash = sha256Digest(provided);
+    let matched: ConfirmTokenRecord | null = null;
+    for (const rec of tokens.values()) {
+      if (
+        !rec.revoked &&
+        rec.tokenHash.length === candidateHash.length &&
+        crypto.timingSafeEqual(rec.tokenHash, candidateHash)
+      ) {
+        matched = rec;
+      }
+    }
+    return matched;
+  }
+
+  function failPendingForToken(tokenId: string, error: string): void {
+    for (const [reqId, pending] of pendingRequests) {
+      if (pending.tokenId !== tokenId) continue;
+      clearTimeout(pending.timer);
+      pendingRequests.delete(reqId);
+      pending.resolve({ ok: false, error });
+    }
+  }
+
+  function failPendingForParent(parentSessionId: string, error: string): void {
+    for (const [reqId, pending] of pendingRequests) {
+      if (pending.parentSessionId !== parentSessionId) continue;
+      clearTimeout(pending.timer);
+      pendingRequests.delete(reqId);
+      pending.resolve({ ok: false, error });
+    }
+  }
+
+  function revokeToken(tokenId: string): boolean {
+    const rec = tokens.get(tokenId);
+    if (!rec) return false;
+    rec.revoked = true;
+    tokens.delete(tokenId);
+    failPendingForToken(tokenId, "unauthorized");
+    log.debug("confirm_token_revoked", { tokenId, parentSessionId: rec.parentSessionId });
+    return true;
+  }
+
+  return {
+    domain: "confirm",
+    handlesTargetedRpc: true,
+
+    activeTokenCount(): number {
+      return tokens.size;
+    },
+
+    pendingRequestCount(): number {
+      return pendingRequests.size;
+    },
+
+    getStatusSnapshot(): { activeTokens: number; pendingRequests: number } {
+      return {
+        activeTokens: tokens.size,
+        pendingRequests: pendingRequests.size,
+      };
+    },
+
+    onPeerDisconnect(sessionId: string): void {
+      const ownedTokenIds: string[] = [];
+      for (const [tokenId, rec] of tokens) {
+        if (rec.parentSessionId === sessionId) ownedTokenIds.push(tokenId);
+      }
+      for (const tokenId of ownedTokenIds) {
+        tokens.delete(tokenId);
+      }
+      failPendingForParent(sessionId, "parent_disconnected");
+      if (ownedTokenIds.length > 0) {
+        log.info("confirm_tokens_revoked_on_disconnect", {
+          parentSessionId: sessionId,
+          count: ownedTokenIds.length,
+        });
+      }
+    },
+
+    async onRpc(ctx: WsHubRpcContext, req: WsHubRpcRequestMessage): Promise<unknown> {
+      const params = req.params ?? {};
+
+      switch (req.method) {
+        case "issue_token":
+        case "confirm.issue_token": {
+          if (ctx.callerRole !== "peer" || !ctx.callerSessionId) {
+            throw makeRpcError("unauthorized", "Only connected peer sessions can issue confirm tokens");
+          }
+          const agentName = typeof params.agentName === "string" && params.agentName.trim()
+            ? stripControlChars(params.agentName.trim(), false).slice(0, 128)
+            : "subagent";
+          const mode: "sync" | "async" = params.mode === "async" ? "async" : "sync";
+          const cwd = typeof params.cwd === "string" ? stripControlChars(params.cwd, false).slice(0, 512) : "";
+
+          const providedToken = typeof params.confirmToken === "string" ? params.confirmToken.trim() : "";
+          if (providedToken) {
+            if (!/^[0-9a-f]{64}$/.test(providedToken)) {
+              throw makeRpcError("invalid_request", "confirmToken must be a 64-character lowercase hex string");
+            }
+            if (findTokenConstantTime(providedToken)) {
+              throw makeRpcError("invalid_request", "Duplicate confirmToken");
+            }
+          }
+          const tokenId = `cfmtok_${crypto.randomBytes(8).toString("hex")}`;
+          const confirmToken = providedToken || crypto.randomBytes(32).toString("hex");
+          tokens.set(tokenId, {
+            tokenId,
+            tokenHash: sha256Digest(confirmToken),
+            parentSessionId: ctx.callerSessionId,
+            agentName,
+            mode,
+            cwd,
+            revoked: false,
+            activeSelects: 0,
+            createdAt: now(),
+          });
+          log.debug("confirm_token_issued", {
+            tokenId,
+            parentSessionId: ctx.callerSessionId,
+            agentName,
+            mode,
+          });
+          return {
+            confirmToken,
+            tokenId,
+            parentSessionId: ctx.callerSessionId,
+          };
+        }
+
+        case "revoke_token":
+        case "confirm.revoke_token": {
+          const tokenId = typeof params.tokenId === "string" ? params.tokenId.trim() : "";
+          const rec = tokens.get(tokenId);
+          if (!rec) return { ok: true, revoked: false };
+          if (ctx.callerSessionId && rec.parentSessionId !== ctx.callerSessionId) {
+            throw makeRpcError("unauthorized", "Cannot revoke another session's confirm token");
+          }
+          return { ok: true, revoked: revokeToken(tokenId) };
+        }
+
+        case "request":
+        case "confirm.request": {
+          const rec = findTokenConstantTime(params.confirmToken ?? params.token);
+          if (!rec) {
+            log.warn("confirm_request_unauthorized");
+            return { ok: false, error: "unauthorized" };
+          }
+
+          const promptType = params.type;
+          if (promptType !== "select" && promptType !== "notify") {
+            return { ok: false, error: "invalid_request" };
+          }
+
+          if (!hub.isPeerConnected(rec.parentSessionId)) {
+            return { ok: false, error: "parent_offline" };
+          }
+
+          if (promptType === "notify") {
+            const message =
+              typeof params.message === "string"
+                ? stripControlChars(params.message, true).slice(0, MAX_CONFIRM_TITLE_CHARS)
+                : "";
+            const level: "info" | "warning" | "error" =
+              params.level === "warning" || params.level === "error" ? params.level : "info";
+            const timeoutMs =
+              typeof params.timeoutMs === "number" && Number.isFinite(params.timeoutMs) && params.timeoutMs > 0
+                ? Math.min(params.timeoutMs, 30_000)
+                : DEFAULT_CONFIRM_NOTIFY_TIMEOUT_MS;
+            try {
+              const res = await hub.invokePeerRpc<{ ok?: boolean; error?: string }>(
+                rec.parentSessionId,
+                "confirm",
+                "prompt",
+                {
+                  requestId: `cfm_${crypto.randomUUID()}`,
+                  type: "notify",
+                  agentName: rec.agentName,
+                  mode: rec.mode,
+                  cwd: rec.cwd,
+                  message,
+                  level,
+                },
+                timeoutMs,
+              );
+              return res?.ok === false ? { ok: false, error: res.error ?? "notify_failed" } : { ok: true };
+            } catch (err: any) {
+              return { ok: false, error: err?.code ?? "parent_error" };
+            }
+          }
+
+          // promptType === "select"
+          if (
+            typeof params.title !== "string" ||
+            !Array.isArray(params.options) ||
+            params.options.length === 0 ||
+            !params.options.every((opt) => typeof opt === "string")
+          ) {
+            return { ok: false, error: "invalid_request" };
+          }
+
+          const rawTitle = stripControlChars(params.title, true);
+          const rawOptions = (params.options as string[]).map((opt) => stripControlChars(opt, false));
+          if (
+            rawTitle.length > MAX_CONFIRM_TITLE_CHARS ||
+            rawOptions.length > MAX_CONFIRM_OPTIONS_COUNT ||
+            rawOptions.some((opt) => opt.length > MAX_CONFIRM_OPTION_CHARS)
+          ) {
+            return { ok: false, error: "invalid_request" };
+          }
+
+          const selectOptions = rawOptions.filter((opt) => opt.length > 0);
+          if (selectOptions.length === 0) {
+            return { ok: false, error: "invalid_request" };
+          }
+
+          if (rec.activeSelects >= 1) {
+            return { ok: false, error: "busy" };
+          }
+          rec.activeSelects++;
+
+          const requestId = `cfm_${crypto.randomUUID()}`;
+          const timeoutMs =
+            typeof params.timeoutMs === "number" && Number.isFinite(params.timeoutMs) && params.timeoutMs > 0
+              ? Math.min(params.timeoutMs, 360_000)
+              : DEFAULT_CONFIRM_SELECT_TIMEOUT_MS;
+
+          try {
+            const result = await new Promise<{ ok: boolean; value?: string | null; error?: string; afkNote?: string }>(
+              (resolve) => {
+                let settled = false;
+                const finish = (res: { ok: boolean; value?: string | null; error?: string; afkNote?: string }) => {
+                  if (settled) return;
+                  settled = true;
+                  clearTimeout(timer);
+                  pendingRequests.delete(requestId);
+                  resolve(res);
+                };
+
+                const timer = setTimeout(() => {
+                  finish({ ok: false, error: "timeout" });
+                }, timeoutMs);
+                if (typeof timer.unref === "function") timer.unref();
+
+                pendingRequests.set(requestId, {
+                  requestId,
+                  parentSessionId: rec.parentSessionId,
+                  tokenId: rec.tokenId,
+                  resolve: finish,
+                  timer,
+                });
+
+                void hub
+                  .invokePeerRpc<{ ok?: boolean; value?: string | null; error?: string; afkNote?: string; deferred?: boolean }>(
+                    rec.parentSessionId,
+                    "confirm",
+                    "prompt",
+                    {
+                      requestId,
+                      tokenId: rec.tokenId,
+                      type: "select",
+                      agentName: rec.agentName,
+                      mode: rec.mode,
+                      cwd: rec.cwd,
+                      title: rawTitle,
+                      options: selectOptions,
+                      timeoutMs,
+                      expiresAt: now() + timeoutMs,
+                    },
+                    timeoutMs,
+                  )
+                  .then((parentRes) => {
+                    // Parent may either return the decision inline OR return `{ deferred: true }`
+                    // and submit `confirm.response` asynchronously.
+                    if (parentRes && parentRes.deferred === true) return;
+                    if (!parentRes || typeof parentRes !== "object" || typeof parentRes.ok !== "boolean") {
+                      finish({ ok: false, error: "malformed_response" });
+                      return;
+                    }
+                    if (!parentRes.ok) {
+                      finish({
+                        ok: false,
+                        error: typeof parentRes.error === "string" ? parentRes.error : "denied",
+                        ...(typeof parentRes.afkNote === "string" ? { afkNote: parentRes.afkNote } : {}),
+                      });
+                      return;
+                    }
+                    const val = parentRes.value ?? null;
+                    if (val !== null && (typeof val !== "string" || !selectOptions.includes(val))) {
+                      finish({ ok: false, error: "invalid_selection" });
+                      return;
+                    }
+                    finish({ ok: true, value: val });
+                  })
+                  .catch((err: any) => {
+                    finish({ ok: false, error: err?.code ?? "parent_error" });
+                  });
+              },
+            );
+            return result;
+          } finally {
+            rec.activeSelects = Math.max(0, rec.activeSelects - 1);
+          }
+        }
+
+        case "response":
+        case "confirm.response": {
+          const requestId = typeof params.requestId === "string" ? params.requestId.trim() : "";
+          const pending = pendingRequests.get(requestId);
+          if (!pending) {
+            return { ok: false, error: "not_found" };
+          }
+          if (!ctx.callerSessionId || ctx.callerSessionId !== pending.parentSessionId) {
+            log.warn("confirm_response_unauthorized", {
+              requestId,
+              callerSessionId: ctx.callerSessionId ?? null,
+            });
+            throw makeRpcError("unauthorized", "Only the owning parent session can respond to a confirmation request");
+          }
+          const ok = params.ok === true;
+          pending.resolve({
+            ok,
+            ...(ok ? { value: typeof params.value === "string" ? params.value : null } : {}),
+            ...(!ok ? { error: typeof params.error === "string" ? params.error : "denied" } : {}),
+            ...(typeof params.afkNote === "string" ? { afkNote: params.afkNote } : {}),
+          });
+          hub.broadcastEvent({
+            domain: "confirm",
+            event: "confirm.resolved",
+            sessionId: pending.parentSessionId,
+            payload: { requestId, ok },
+          });
+          return { ok: true };
+        }
+
+        default:
+          throw makeRpcError("method_not_found", `Unknown confirm RPC method: ${req.method}`);
+      }
+    },
+  };
+}

@@ -54,8 +54,8 @@ const MAX_STATUS_LINES = 60;
 
 export interface WorktreeDeps {
   runGitAsync?: GitAsyncRunner;
-  readLivePeers?: (cwd: string) => WorktreePeerInfo[];
-  inspectLivePeers?: (cwd: string, opts?: { strict?: boolean }) => PeerInspectionResult;
+  readLivePeers?: (cwd: string) => WorktreePeerInfo[] | Promise<WorktreePeerInfo[]>;
+  inspectLivePeers?: (cwd: string, opts?: { strict?: boolean }) => PeerInspectionResult | Promise<PeerInspectionResult>;
   fetchOpenPrs?: (cwd: string, opts?: { forceRefresh?: boolean }) => Promise<Map<string, OpenPr>>;
   copyToClipboard?: (text: string) => Promise<{ ok: boolean; method?: string; error?: string }>;
   openOverlay?: typeof openListDetailOverlay;
@@ -131,10 +131,10 @@ export async function loadWorktreeViewsChecked(
     return { ok: false, views: [], error: listed.error };
   }
   const peerInspection: PeerInspectionResult = deps.inspectLivePeers
-    ? deps.inspectLivePeers(cwd, { strict: opts.strictPeers })
+    ? await deps.inspectLivePeers(cwd, { strict: opts.strictPeers })
     : deps.readLivePeers
-      ? { peers: deps.readLivePeers(cwd), verified: true }
-      : inspectLiveComsPeers(cwd, { strict: opts.strictPeers });
+      ? { peers: await deps.readLivePeers(cwd), verified: true }
+      : await inspectLiveComsPeers(cwd, { strict: opts.strictPeers });
   const unverifiedReason = peerInspection.verified
     ? undefined
     : (peerInspection.error || "COMS registry unreadable");
@@ -469,10 +469,10 @@ export async function pruneOrphanedWorktreeShells(
   }
 
   const peerInspection: PeerInspectionResult = deps.inspectLivePeers
-    ? deps.inspectLivePeers(cwd, { strict: true })
+    ? await deps.inspectLivePeers(cwd, { strict: true })
     : deps.readLivePeers
-      ? { peers: deps.readLivePeers(cwd), verified: true }
-      : inspectLiveComsPeers(cwd, { strict: true });
+      ? { peers: await deps.readLivePeers(cwd), verified: true }
+      : await inspectLiveComsPeers(cwd, { strict: true });
   if (!peerInspection.verified) {
     const error = peerInspection.error || "COMS registry unreadable";
     logger.warn("worktree_ghost_prune_peers_unverified", { cwd, error });

@@ -1,18 +1,16 @@
 /**
- * `coms_describe` — the drilldown data, requested from the peer over its own socket (#1083).
+ * `coms_describe` — the drilldown data, requested from the peer over `pi-ws-server` RPC (#1083).
  *
  * The requester asks; the peer answers from its own memory. There is no fallback: no reply means
- * `unknown`, never a filesystem scan of another process's tasks/crons (§#1072, #1080 — two
- * components disagreeing about another process's state).
+ * `unknown`, never a filesystem scan of another process's tasks/crons.
  *
  * The reply is untrusted peer input, so every entry is shape-checked before it can reach a
- * renderer: an invalid element is dropped (and logged), never passed through. The buffer and each
- * section are capped, so a hostile or broken peer cannot exhaust this process's memory.
- *
- * Only `node:net`: this module never reads or stats a file.
+ * renderer: an invalid element is dropped (and logged), never passed through.
  */
-import * as net from "node:net";
 import { createLogger } from "../shared/logger.js";
+import { publishedWsHubClient } from "../shared/session-bridge.js";
+import type { WsHubClient } from "../shared/ws-hub-client.js";
+import { extractWsHubSessionId, isWsHubEndpoint } from "./coms-registry-core.js";
 import type {
   DescribeAgent,
   DescribeCron,
@@ -60,86 +58,101 @@ export function classifyNack(error: unknown): { ok: false; reason: DescribeFailu
   return { ok: false, reason: "peer-error", code };
 }
 
-/** Ask one peer for its active workload. */
-export function requestDescribe(
+/** Ask one peer for its active workload over `pi-ws-server` (`coms.describe`). */
+export async function requestDescribe(
   endpoint: string,
-  opts: { timeoutMs?: number; msgId?: string } = {},
+  opts: { timeoutMs?: number; msgId?: string; wsHubClient?: WsHubClient | null } = {},
 ): Promise<DescribeResult> {
   const timeoutMs = opts.timeoutMs ?? DESCRIBE_TIMEOUT_MS;
   const msgId = opts.msgId ?? `describe-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
   if (!endpoint) {
     log.debug("describe_unknown", { peer: "", reason: "not-reported" });
-    return Promise.resolve({ ok: false, reason: "not-reported" });
+    return { ok: false, reason: "not-reported" };
+  }
+  if (!isWsHubEndpoint(endpoint)) {
+    log.debug("describe_unknown", { peer: endpoint, reason: "unreachable" });
+    return { ok: false, reason: "unreachable" };
+  }
+  const targetSessionId = extractWsHubSessionId(endpoint);
+  if (!targetSessionId) {
+    log.debug("describe_unknown", { peer: endpoint, reason: "unreachable" });
+    return { ok: false, reason: "unreachable" };
+  }
+  const client = opts.wsHubClient ?? publishedWsHubClient();
+  if (!client || !client.isConnected()) {
+    log.debug("describe_unknown", { peer: endpoint, reason: "unreachable" });
+    return { ok: false, reason: "unreachable" };
   }
   log.debug("describe_request", { peer: endpoint, timeoutMs });
-  return new Promise((resolve) => {
-    const socket = net.createConnection({ path: endpoint });
-    let settled = false;
-    let buf = "";
-    const finish = (result: DescribeResult, reason: string): void => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      try { socket.destroy(); } catch { /* ignore */ }
-      if (result.ok) {
-        log.debug("describe_finished", { peer: endpoint, reason, agents: result.detail.agents.length, tasks: result.detail.tasks.length, crons: result.detail.crons.length });
-      } else {
-        log.debug("describe_unknown", { peer: endpoint, reason: result.reason });
-      }
-      resolve(result);
-    };
-    const invalid = (section: string, field: string, reason: DescribeFailure): void => {
-      log.debug("describe_reply_invalid", { section, field });
-      finish({ ok: false, reason }, "invalid");
-    };
-    const timer = setTimeout(() => finish({ ok: false, reason: "timeout" }, "timeout"), timeoutMs);
-    socket.once("connect", () => {
-      const request = { type: "describe", msg_id: msgId, sender_session: "", sender_endpoint: "", hops: 0, timestamp: new Date().toISOString() };
-      try { socket.write(JSON.stringify(request) + "\n"); } catch { finish({ ok: false, reason: "malformed" }, "write_failed"); }
-    });
-    socket.on("data", (chunk: Buffer) => {
-      buf += chunk.toString("utf-8");
-      if (Buffer.byteLength(buf, "utf-8") > DESCRIBE_MAX_REPLY_BYTES) {
-        invalid("reply", "size", "oversize");
-        return;
-      }
-      const nl = buf.indexOf("\n");
-      if (nl < 0) return;
-      let reply: any;
-      try {
-        reply = JSON.parse(buf.slice(0, nl));
-      } catch {
-        invalid("reply", "json", "malformed");
-        return;
-      }
-      if (reply?.type === "nack") {
-        // An older peer does not know `describe`; any other nack is a real failure, not silence.
-        finish(classifyNack(reply.error), "nack");
-        return;
-      }
-      if (reply?.type !== "describe_reply") {
-        invalid("reply", "type", "malformed");
-        return;
-      }
-      if (reply.detail === null) {
-        // The peer answered, and said it cannot report — not the same as silence.
-        finish({ ok: false, reason: "not-reported" }, "not_reported");
-        return;
-      }
-      if (!reply.detail || typeof reply.detail !== "object" || Array.isArray(reply.detail)) {
-        // Anything that is not a detail object is unparseable, never "nothing active".
-        invalid("reply", "detail", "malformed");
-        return;
-      }
-      const { detail, malformed, truncated } = validateDetail(reply.detail);
-      if (malformed) {
-        finish({ ok: false, reason: "malformed" }, "malformed_sections");
-        return;
-      }
-      finish({ ok: true, detail, truncated }, "ok");
-    });
-    socket.once("error", (err: Error) => finish({ ok: false, reason: "unreachable" }, `error:${err.message}`));
+  let reply: any;
+  try {
+    reply = await client.rpc(
+      "coms",
+      "describe",
+      {
+        type: "describe",
+        msg_id: msgId,
+        sender_session: client.getSessionId() ?? "",
+        sender_endpoint: "",
+        hops: 0,
+        timestamp: new Date().toISOString(),
+        targetSessionId,
+      },
+      { targetSessionId, timeoutMs },
+    );
+  } catch (err: any) {
+    const code = typeof err?.code === "string" ? err.code : "";
+    const msg = err instanceof Error ? err.message : String(err);
+    if (code === "timeout" || /timeout/i.test(msg)) {
+      log.debug("describe_unknown", { peer: endpoint, reason: "timeout" });
+      return { ok: false, reason: "timeout" };
+    }
+    if (code === "peer_offline" || code === "not_connected" || code === "hub_closed") {
+      log.debug("describe_unknown", { peer: endpoint, reason: "unreachable" });
+      return { ok: false, reason: "unreachable" };
+    }
+    return classifyNack(msg);
+  }
+
+  let serializedBytes = 0;
+  try {
+    serializedBytes = Buffer.byteLength(JSON.stringify(reply ?? null), "utf-8");
+  } catch {
+    log.debug("describe_reply_invalid", { section: "reply", field: "json" });
+    return { ok: false, reason: "malformed" };
+  }
+  if (serializedBytes > DESCRIBE_MAX_REPLY_BYTES) {
+    log.debug("describe_reply_invalid", { section: "reply", field: "size" });
+    return { ok: false, reason: "oversize" };
+  }
+  if (reply?.type === "nack") {
+    return classifyNack(reply.error);
+  }
+  if (reply?.type !== "describe_reply") {
+    log.debug("describe_reply_invalid", { section: "reply", field: "type" });
+    return { ok: false, reason: "malformed" };
+  }
+  if (reply.detail === null) {
+    log.debug("describe_unknown", { peer: endpoint, reason: "not-reported" });
+    return { ok: false, reason: "not-reported" };
+  }
+  if (!reply.detail || typeof reply.detail !== "object" || Array.isArray(reply.detail)) {
+    log.debug("describe_reply_invalid", { section: "reply", field: "detail" });
+    return { ok: false, reason: "malformed" };
+  }
+  const { detail, malformed, truncated } = validateDetail(reply.detail);
+  if (malformed) {
+    log.debug("describe_unknown", { peer: endpoint, reason: "malformed" });
+    return { ok: false, reason: "malformed" };
+  }
+  log.debug("describe_finished", {
+    peer: endpoint,
+    reason: "ok",
+    agents: detail.agents.length,
+    tasks: detail.tasks.length,
+    crons: detail.crons.length,
   });
+  return { ok: true, detail, truncated };
 }
 
 /**
