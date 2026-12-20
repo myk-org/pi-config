@@ -49,6 +49,7 @@ import { runPromotionPassAsync } from "./memory-promotion.js";
 import { mergeProvenancePending } from "./memory-provenance.js";
 import { drainProcedureCandidates, snapshotProcedureQueueLines } from "./skill-maintenance.js";
 import { formatLintSummary, loadLastLintSummary, runMemoryLint } from "./memory-lint.js";
+import { getProjectSessionsDir } from "./session-search.js";
 import { getProjectMemoryDir, getProjectDataDir, shouldSkipOneshotShutdownDream } from "./utils.js";
 import { fileLog } from "../shared/file-logger.js";
 
@@ -72,8 +73,10 @@ const DREAM_CANDIDATE_QUEUES = [
   "procedure-candidates.jsonl",
 ] as const;
 // Linux kernel mtime uses CLOCK_REALTIME_COARSE (~1-4ms behind Date.now());
-// tolerate a tiny skew window before skipping the tail scan on the active session file.
+// tolerate a tiny skew window before treating an unmodified file as pre-watermark.
 const MTIME_COARSE_SKEW_MS = 10;
+// Cap tail probes for older-mtime sibling/project sessions (matches dream prompt's 5 sessions/cycle).
+const MAX_OLDER_MTIME_SESSION_PROBES = 5;
 
 export interface DreamSessionDeltaExcerpt {
   excerpt: string;
@@ -84,9 +87,9 @@ export interface DreamSessionDeltaExcerpt {
 }
 
 /** Read at most the last `maxBytes` of a file without loading multi-MB sessions into memory. */
-function readTailUtf8Bounded(filePath: string, maxBytes: number): { text: string; truncated: boolean } {
+function readTailUtf8Bounded(filePath: string, maxBytes: number): { text: string; truncated: boolean; mtimeMs: number } {
   const stat = fs.statSync(filePath);
-  if (stat.size <= 0) return { text: "", truncated: false };
+  if (stat.size <= 0) return { text: "", truncated: false, mtimeMs: stat.mtimeMs };
   const truncated = stat.size > maxBytes;
   const readSize = truncated ? maxBytes : stat.size;
   const startOffset = truncated ? stat.size - readSize : 0;
@@ -105,31 +108,82 @@ function readTailUtf8Bounded(filePath: string, maxBytes: number): { text: string
       const nl = text.indexOf("\n");
       if (nl >= 0) text = text.slice(nl + 1);
     }
-    return { text, truncated };
+    return { text, truncated, mtimeMs: stat.mtimeMs };
   } finally {
     fs.closeSync(fd);
   }
 }
 
-/** Check if sibling `.jsonl` sessions in the same directory were modified after `watermarkMs`. */
-function hasSiblingNewerSessions(sessionFile: string, watermarkMs: number): boolean {
+/** Return true when a session file's bounded tail contains any JSONL record timestamped strictly after `watermarkMs`. */
+function hasExplicitPostWatermarkTimestamp(filePath: string, watermarkMs: number): boolean {
   try {
-    const dir = path.dirname(sessionFile);
-    const currentBase = path.basename(sessionFile);
-    for (const name of fs.readdirSync(dir)) {
-      if (name === currentBase || !name.endsWith(".jsonl")) continue;
+    const { text } = readTailUtf8Bounded(filePath, MAX_DREAM_SESSION_READ_BYTES);
+    for (const line of text.split("\n")) {
+      const trimmed = line.trim();
+      if (!trimmed) continue;
+      let parsed: any;
       try {
-        const st = fs.statSync(path.join(dir, name));
+        parsed = JSON.parse(trimmed);
+      } catch {
+        continue;
+      }
+      const tsMs = parseSessionLineTimestampMs(parsed);
+      if (Number.isFinite(tsMs) && tsMs > watermarkMs) {
+        return true;
+      }
+    }
+  } catch {
+    /* ignore unreadable session file */
+  }
+  return false;
+}
+
+/** Check if `.jsonl` sessions in `dir` have activity newer than `watermarkMs` (by mtime or post-watermark timestamps). */
+function hasNewerSessionsInDir(dir: string, watermarkMs: number, excludeBase?: string): boolean {
+  try {
+    const olderCandidates: Array<{ fullPath: string; mtimeMs: number }> = [];
+    for (const name of fs.readdirSync(dir)) {
+      if ((excludeBase && name === excludeBase) || !name.endsWith(".jsonl")) continue;
+      const fullPath = path.join(dir, name);
+      try {
+        const st = fs.statSync(fullPath);
         if (!st.isFile() || st.size === 0) continue;
         if (!Number.isFinite(watermarkMs) || st.mtimeMs > watermarkMs) {
           return true;
         }
+        olderCandidates.push({ fullPath, mtimeMs: st.mtimeMs });
       } catch {
         /* ignore disappearing file */
       }
     }
+    if (olderCandidates.length > 0 && Number.isFinite(watermarkMs)) {
+      // Probe recent older-mtime files so restored/copied or coarse-mtime sessions with post-watermark records are not skipped.
+      olderCandidates.sort((a, b) => b.mtimeMs - a.mtimeMs);
+      for (const candidate of olderCandidates.slice(0, MAX_OLDER_MTIME_SESSION_PROBES)) {
+        if (hasExplicitPostWatermarkTimestamp(candidate.fullPath, watermarkMs)) {
+          return true;
+        }
+      }
+    }
   } catch {
     /* ignore unreadable sessions dir */
+  }
+  return false;
+}
+
+/** Check sibling `.jsonl` sessions alongside `sessionFile` and in the project's pi sessions directory. */
+function hasProjectNewerSessions(cwd: string, watermarkMs: number, sessionFile?: string): boolean {
+  const checkedDirs = new Set<string>();
+  if (sessionFile) {
+    const dir = path.resolve(path.dirname(sessionFile));
+    checkedDirs.add(dir);
+    if (hasNewerSessionsInDir(dir, watermarkMs, path.basename(sessionFile))) {
+      return true;
+    }
+  }
+  const projectDir = path.resolve(getProjectSessionsDir(cwd));
+  if (!checkedDirs.has(projectDir) && hasNewerSessionsInDir(projectDir, watermarkMs)) {
+    return true;
   }
   return false;
 }
@@ -221,16 +275,14 @@ export function extractDreamSessionDeltaExcerpt(
   const { watermarkIso, watermarkMs } = readDreamWatermark(cwd);
 
   const lines: string[] = [];
-  let hasUnexaminedWork = false;
+  let hasUnexaminedWork = hasProjectNewerSessions(cwd, watermarkMs, options?.sessionFile);
   if (options?.sessionFile && fs.existsSync(options.sessionFile)) {
     try {
-      if (hasSiblingNewerSessions(options.sessionFile, watermarkMs)) {
-        hasUnexaminedWork = true;
-      }
-      const { text: tailRaw, truncated: truncatedByBytes } = readTailUtf8Bounded(
+      const { text: tailRaw, truncated: truncatedByBytes, mtimeMs } = readTailUtf8Bounded(
         options.sessionFile,
         MAX_DREAM_SESSION_READ_BYTES,
       );
+      const mtimeAfterWatermark = !Number.isFinite(watermarkMs) || mtimeMs > watermarkMs - MTIME_COARSE_SKEW_MS;
       const jsonlLines = tailRaw.split("\n").filter((l) => l.trim().length > 0);
       const postWatermarkDialogue: Array<{ role: string; text: string }> = [];
       let sawPreWatermarkLine = false;
@@ -243,9 +295,14 @@ export function extractDreamSessionDeltaExcerpt(
           continue;
         }
         const tsMs = parseSessionLineTimestampMs(parsed);
-        if (Number.isFinite(watermarkMs) && Number.isFinite(tsMs) && tsMs <= watermarkMs) {
-          sawPreWatermarkLine = true;
-          continue;
+        if (Number.isFinite(watermarkMs)) {
+          if (Number.isFinite(tsMs) && tsMs <= watermarkMs) {
+            sawPreWatermarkLine = true;
+            continue;
+          }
+          if (!Number.isFinite(tsMs) && !mtimeAfterWatermark) {
+            continue;
+          }
         }
         if (Number.isFinite(tsMs)) {
           sawPostWatermarkLine = true;
@@ -258,12 +315,17 @@ export function extractDreamSessionDeltaExcerpt(
         postWatermarkDialogue.push({ role, text });
       }
 
-      // Only flag unexamined work when lines NEWER than watermarkMs were truncated —
+      // Only flag unexamined work when lines NEWER than watermarkMs were truncated (or an oversized
+      // >64 KiB final record in a modified session prevented parsing any complete line) —
       // never when historical pre-watermark lines exceed MAX_DREAM_TAIL_LINES or read bytes (#1899).
       if (postWatermarkDialogue.length > MAX_DREAM_TAIL_LINES) {
         hasUnexaminedWork = true;
       }
-      if (truncatedByBytes && !sawPreWatermarkLine && (postWatermarkDialogue.length > 0 || sawPostWatermarkLine)) {
+      if (
+        truncatedByBytes &&
+        !sawPreWatermarkLine &&
+        (postWatermarkDialogue.length > 0 || sawPostWatermarkLine || mtimeAfterWatermark)
+      ) {
         hasUnexaminedWork = true;
       }
       const tail = postWatermarkDialogue.slice(-MAX_DREAM_TAIL_LINES);
@@ -313,42 +375,23 @@ export function hasDreamActivitySinceWatermark(
   cwd: string,
   sessionFile?: string,
 ): boolean {
-  const { watermarkMs } = readDreamWatermark(cwd);
-
   // Any non-empty pending candidate queue entry warrants dreaming even if mtime <= watermarkMs.
   if (hasPendingCandidateEntries(cwd)) {
     return true;
   }
 
-  if (!Number.isFinite(watermarkMs)) {
+  const { watermarkMs } = readDreamWatermark(cwd);
+  if (!Number.isFinite(watermarkMs) && !sessionFile) {
     // Without a watermark or sessionFile we cannot prove a fresh project is idle.
-    if (!sessionFile) return true;
-    if (hasSiblingNewerSessions(sessionFile, watermarkMs)) return true;
-    const delta = extractDreamSessionDeltaExcerpt(cwd, { sessionFile });
-    return delta.hasDelta || Boolean(delta.hasUnexaminedWork);
+    return true;
   }
 
-  if (sessionFile) {
-    if (hasSiblingNewerSessions(sessionFile, watermarkMs)) {
-      return true;
-    }
-    let sessionMayHaveNewLines = false;
-    try {
-      const st = fs.statSync(sessionFile);
-      if (st.isFile() && st.size > 0 && st.mtimeMs > watermarkMs - MTIME_COARSE_SKEW_MS) {
-        sessionMayHaveNewLines = true;
-      }
-    } catch {
-      /* missing/unreadable session file -> treat as unmodified */
-    }
-    if (!sessionMayHaveNewLines) {
-      return false;
-    }
-    const delta = extractDreamSessionDeltaExcerpt(cwd, { sessionFile });
-    return delta.hasDelta || Boolean(delta.hasUnexaminedWork);
+  if (!sessionFile) {
+    return hasProjectNewerSessions(cwd, watermarkMs);
   }
 
-  return false;
+  const delta = extractDreamSessionDeltaExcerpt(cwd, { sessionFile });
+  return delta.hasDelta || Boolean(delta.hasUnexaminedWork);
 }
 
 /**
@@ -832,7 +875,11 @@ export function registerDreaming(
   ): DreamRunOutcome | Promise<DreamRunOutcome> {
     if (dreamInFlight) return { started: false, id: "", error: "Dream already running" }; // Prevent concurrent dreams
 
-    const sessionFile = lastSessionFile || lastCtx?.sessionManager?.getSessionFile?.() || undefined;
+    const ctxSessionFile =
+      !lastCtx?.cwd || path.resolve(lastCtx.cwd) === path.resolve(cwd)
+        ? lastCtx?.sessionManager?.getSessionFile?.()
+        : undefined;
+    const sessionFile = lastSessionFile || ctxSessionFile || undefined;
 
     // Cheap $0 idle skip before calling decision model or spawning dream worker (#1899).
     // Applies to both decision_model_enabled: true and decision_model_enabled: false.

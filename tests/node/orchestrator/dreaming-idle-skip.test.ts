@@ -17,6 +17,7 @@ import {
   hasDreamActivitySinceWatermark,
   registerDreaming,
 } from "../../../extensions/orchestrator/dreaming.js";
+import { getProjectSessionsDir } from "../../../extensions/orchestrator/session-search.js";
 import type {
   DecisionCallContext,
   DecisionCallOptions,
@@ -123,10 +124,18 @@ function writeJsonlLines(
 
 function createDreamHarness(decisionOpts?: DecisionCallOptions) {
   const handlers = new Map<string, (...args: any[]) => any>();
+  const emitter = new EventEmitter();
+  const events = {
+    on: (ch: string, fn: (...args: any[]) => void) => {
+      emitter.on(ch, fn);
+      return () => emitter.off(ch, fn);
+    },
+    emit: (ch: string, data: unknown) => emitter.emit(ch, data),
+  };
   let tool: any = null;
   let spawnCount = 0;
   const pi = {
-    events: new EventEmitter(),
+    events,
     on: (event: string, fn: (...args: any[]) => any) => {
       handlers.set(event, fn);
     },
@@ -146,6 +155,7 @@ function createDreamHarness(decisionOpts?: DecisionCallOptions) {
 
   return {
     tool,
+    events,
     handlers,
     spawns: () => spawnCount,
   };
@@ -188,6 +198,55 @@ describe("extractDreamSessionDeltaExcerpt watermark truncation (#1899)", () => {
     const delta = extractDreamSessionDeltaExcerpt(cwd, { sessionFile });
     assert.equal(delta.hasUnexaminedWork, true);
     assert.equal(delta.hasDelta, true);
+  });
+
+  it("sets hasUnexaminedWork true when final post-watermark JSONL record exceeds 64KB (with or without trailing newline)", () => {
+    for (const trailingNewline of [true, false]) {
+      const cwd = createTempRepo(`dream-oversized-record-${trailingNewline ? "nl" : "nonl"}-`);
+      const sessionFile = path.join(cwd, "sessions", "oversized.jsonl");
+      const wmMs = Date.now() - 60_000;
+      advanceDreamWatermark(cwd, new Date(wmMs));
+      fs.mkdirSync(path.dirname(sessionFile), { recursive: true });
+      const oldLine = JSON.stringify({
+        role: "user",
+        content: "old turn",
+        timestamp: new Date(wmMs - 30_000).toISOString(),
+      });
+      const hugeNewLine = JSON.stringify({
+        role: "assistant",
+        content: `oversized-analysis: ${"z".repeat(70 * 1024)}`,
+        timestamp: new Date(Date.now()).toISOString(),
+      });
+      fs.writeFileSync(
+        sessionFile,
+        `${oldLine}\n${hugeNewLine}${trailingNewline ? "\n" : ""}`,
+        "utf-8",
+      );
+
+      const delta = extractDreamSessionDeltaExcerpt(cwd, { sessionFile });
+      assert.equal(delta.hasUnexaminedWork, true);
+      assert.equal(hasDreamActivitySinceWatermark(cwd, sessionFile), true);
+    }
+  });
+
+  it("stays idle when an oversized (>64KB) record belongs to an unmodified pre-watermark session", () => {
+    const cwd = createTempRepo("dream-oversized-prewm-");
+    const sessionFile = path.join(cwd, "sessions", "oversized-old.jsonl");
+    const wmMs = Date.now();
+    advanceDreamWatermark(cwd, new Date(wmMs));
+    fs.mkdirSync(path.dirname(sessionFile), { recursive: true });
+    const hugeOldLine = JSON.stringify({
+      role: "assistant",
+      content: `historical: ${"y".repeat(70 * 1024)}`,
+      timestamp: new Date(wmMs - 60_000).toISOString(),
+    });
+    fs.writeFileSync(sessionFile, `${hugeOldLine}\n`, "utf-8");
+    const oldDt = new Date(wmMs - 60_000);
+    fs.utimesSync(sessionFile, oldDt, oldDt);
+
+    const delta = extractDreamSessionDeltaExcerpt(cwd, { sessionFile });
+    assert.equal(delta.hasUnexaminedWork, false);
+    assert.equal(hasDreamActivitySinceWatermark(cwd, sessionFile), false);
   });
 });
 
@@ -260,6 +319,61 @@ describe("hasDreamActivitySinceWatermark (#1899)", () => {
     writeJsonlLines(siblingFile, 2, Date.now(), "sibling-work");
 
     assert.equal(hasDreamActivitySinceWatermark(cwd, sessionFile), true);
+  });
+
+  it("detects post-watermark turns in a restored session file with preserved older mtime", () => {
+    const cwd = createTempRepo("dream-restored-mtime-");
+    const sessionFile = path.join(cwd, "sessions", "restored.jsonl");
+    const wmMs = Date.now() - 60_000;
+    advanceDreamWatermark(cwd, new Date(wmMs));
+    // File mtime is preserved older than watermark, but JSONL timestamps are newer than watermark
+    writeJsonlLines(sessionFile, 2, Date.now(), "restored-turn", wmMs - 120_000);
+
+    assert.equal(hasDreamActivitySinceWatermark(cwd, sessionFile), true);
+  });
+
+  it("detects post-watermark turns in a restored sibling session with preserved older mtime", () => {
+    const cwd = createTempRepo("dream-restored-sibling-");
+    const sessionsDir = path.join(cwd, "sessions");
+    const sessionFile = path.join(sessionsDir, "idle.jsonl");
+    const restoredSibling = path.join(sessionsDir, "restored-sibling.jsonl");
+    const wmMs = Date.now() - 60_000;
+    advanceDreamWatermark(cwd, new Date(wmMs));
+    writeJsonlLines(sessionFile, 2, wmMs - 90_000, "old", wmMs - 90_000);
+    writeJsonlLines(restoredSibling, 2, Date.now(), "restored-sibling-turn", wmMs - 120_000);
+
+    assert.equal(hasDreamActivitySinceWatermark(cwd, sessionFile), true);
+  });
+
+  it("checks project sessions dir when watermark exists and sessionFile is undefined", async () => {
+    const cwd = createTempRepo("dream-no-sessionfile-");
+    const agentDir = createTempRepo("dream-agent-dir-");
+    const prevAgentDir = process.env.PI_CODING_AGENT_DIR;
+    process.env.PI_CODING_AGENT_DIR = agentDir;
+    try {
+      const wmMs = Date.now() - 60_000;
+      advanceDreamWatermark(cwd, new Date(wmMs));
+
+      const projectSessionsDir = getProjectSessionsDir(cwd, agentDir);
+      const oldSess = path.join(projectSessionsDir, "2026-01-01T00-00-00-000Z_old.jsonl");
+      writeJsonlLines(oldSess, 2, wmMs - 30_000, "old-work", wmMs - 30_000);
+      assert.equal(hasDreamActivitySinceWatermark(cwd, undefined), false);
+
+      const newSess = path.join(projectSessionsDir, "2026-01-02T00-00-00-000Z_new.jsonl");
+      writeJsonlLines(newSess, 2, Date.now(), "new-project-session-work");
+      assert.equal(hasDreamActivitySinceWatermark(cwd, undefined), true);
+
+      const mock = makeDecisionMock(0.05);
+      const evalRes = await evaluateWorthDreaming(cwd, {
+        decisionCtx: mock.decisionCtx(cwd),
+        decisionOpts: mock.decisionOpts(true),
+      });
+      assert.equal(evalRes.worthDreaming, true);
+      assert.equal(evalRes.fallbackReason, "unexamined_session_work");
+    } finally {
+      if (prevAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+      else process.env.PI_CODING_AGENT_DIR = prevAgentDir;
+    }
   });
 });
 
@@ -457,6 +571,48 @@ describe("registerDreaming $0 idle skip (#1899)", () => {
       assert.equal(mock.calls, 0);
       assert.equal(res.details.ok, true);
       assert.equal(res.details.id, "dream-1");
+    });
+  });
+
+  it("pidash:memory-dream-request emits skip reason on idle session and spawns when force is true", async () => {
+    await withoutHeadlessEnv(async () => {
+      const cwd = createTempRepo("dream-pidash-force-");
+      const sessionFile = path.join(cwd, "sessions", "idle.jsonl");
+      const wmMs = Date.now();
+      advanceDreamWatermark(cwd, new Date(wmMs));
+      writeJsonlLines(sessionFile, 4, wmMs - 60_000, "old", wmMs - 60_000);
+
+      const mock = makeDecisionMock(0.05);
+      const harness = createDreamHarness(mock.decisionOpts(true));
+      const results: any[] = [];
+      harness.events.on("pidash:memory-dream-result", (data) => results.push(data));
+
+      const sessionStart = harness.handlers.get("session_start");
+      assert.ok(sessionStart);
+      sessionStart(
+        { reason: "startup" },
+        { cwd, mode: "interactive", modelRegistry: mock.registry, sessionManager: { getSessionFile: () => sessionFile } },
+      );
+
+      // Without force: idle skip emits ok:true, skipped:true, reason:"no_activity_since_watermark"
+      harness.events.emit("pidash:memory-dream-request", { cwd, requestId: "req-idle" });
+      assert.equal(harness.spawns(), 0);
+      assert.equal(mock.calls, 0);
+      assert.equal(results.length, 1);
+      assert.equal(results[0].requestId, "req-idle");
+      assert.equal(results[0].ok, true);
+      assert.equal(results[0].skipped, true);
+      assert.equal(results[0].reason, "no_activity_since_watermark");
+
+      // With force:true: bypasses idle skip and decision model and spawns dream worker
+      harness.events.emit("pidash:memory-dream-request", { cwd, requestId: "req-force", force: true });
+      assert.equal(harness.spawns(), 1);
+      assert.equal(mock.calls, 0);
+      assert.equal(results.length, 2);
+      assert.equal(results[1].requestId, "req-force");
+      assert.equal(results[1].ok, true);
+      assert.equal(results[1].skipped, undefined);
+      assert.equal(results[1].id, "dream-1");
     });
   });
 });
