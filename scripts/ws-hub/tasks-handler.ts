@@ -30,6 +30,7 @@ const VALID_ASSIGNEES = new Set(["all", "user", "llm"]);
 export interface TasksHandlerOptions {
   callPeerRpc: WsHub["callPeerRpc"];
   broadcastEvent: (ev: WsHubEventInput) => void;
+  sendEventToPeer?: WsHub["sendEventToPeer"];
   sessionsHandler: SessionsDomainHandler;
   httpRpcTimeoutMs?: number;
 }
@@ -103,6 +104,9 @@ function redactTaskPayload(payload: unknown): unknown {
   const next: Record<string, unknown> = { ...payload };
   delete next.storePath;
   delete next.filePath;
+  if (typeof next.project === "string" && next.project.length > 0 && (next.project.includes("/") || next.project.includes("\\"))) {
+    next.project = redactHostPath(next.project);
+  }
   if (isPlainObject(next.task)) next.task = redactTaskForRemote(next.task);
   if (Array.isArray(next.tasks)) next.tasks = next.tasks.map((t) => redactTaskForRemote(t));
   if (Array.isArray(next.created)) next.created = next.created.map((t) => redactTaskForRemote(t));
@@ -122,6 +126,25 @@ function normalizeMethod(method: string): string {
 export function createTasksHandler(opts: TasksHandlerOptions): TasksDomainHandler {
   const httpRpcTimeoutMs = opts.httpRpcTimeoutMs ?? DEFAULT_HTTP_LIST_TIMEOUT_MS;
   const sessionTasks = new Map<string, unknown[]>();
+
+  function notifySameProjectPeers(sessionId: string, ev: WsHubEventInput): void {
+    if (!opts.sendEventToPeer) return;
+    const sourceSession = opts.sessionsHandler.getSession(sessionId);
+    if (!sourceSession?.project) return;
+    for (const peer of opts.sessionsHandler.getSessions({ project: sourceSession.project })) {
+      if (peer.sessionId === sessionId) continue;
+      opts.sendEventToPeer(peer.sessionId, ev);
+    }
+  }
+
+  function sessionTaskMeta(sessionId: string): { project?: string; cname?: string } {
+    const sourceSession = opts.sessionsHandler.getSession(sessionId);
+    if (!sourceSession) return {};
+    return {
+      ...(sourceSession.project ? { project: sourceSession.project } : {}),
+      ...(sourceSession.cname ? { cname: sourceSession.cname } : {}),
+    };
+  }
 
   async function fetchSessionTasks(sessionId: string, timeoutMs: number): Promise<unknown[]> {
     try {
@@ -291,11 +314,29 @@ export function createTasksHandler(opts: TasksHandlerOptions): TasksDomainHandle
       const tasks = extractTaskArray(ev.payload);
       if (tasks) {
         sessionTasks.set(sessionId, tasks);
+        const action = isPlainObject(ev.payload) && typeof ev.payload.action === "string" ? ev.payload.action : undefined;
         log.debug("ws_tasks_cache_updated_from_event", {
           sessionId,
-          action: isPlainObject(ev.payload) && typeof ev.payload.action === "string" ? ev.payload.action : undefined,
+          action,
           count: tasks.length,
         });
+        const meta = sessionTaskMeta(sessionId);
+        const enrichedEv: WsHubEventInput = {
+          domain: "task",
+          event: "task.changed",
+          sessionId,
+          payload: {
+            ...(isPlainObject(ev.payload) ? ev.payload : {}),
+            sessionId,
+            ...meta,
+            ...(action ? { action } : {}),
+            tasks,
+          },
+          ts: ev.ts,
+        };
+        opts.broadcastEvent(enrichedEv);
+        notifySameProjectPeers(sessionId, enrichedEv);
+        return true;
       }
     },
 
@@ -373,17 +414,20 @@ export function createTasksHandler(opts: TasksHandlerOptions): TasksDomainHandle
             : isPlainObject(rawRes) && rawRes.task
               ? [rawRes.task]
               : undefined;
-          opts.broadcastEvent({
+          const createEv: WsHubEventInput = {
             domain: "task",
             event: "task.changed",
             sessionId: targetSessionId,
             payload: {
               sessionId: targetSessionId,
+              ...sessionTaskMeta(targetSessionId),
               action: "create",
               ...(created ? { created } : {}),
               ...(updatedTasks ? { tasks: updatedTasks } : {}),
             },
-          });
+          };
+          opts.broadcastEvent(createEv);
+          notifySameProjectPeers(targetSessionId, createEv);
           log.info("ws_tasks_rpc_create", {
             targetSessionId,
             callerSessionId: ctx.callerSessionId,
@@ -411,18 +455,21 @@ export function createTasksHandler(opts: TasksHandlerOptions): TasksDomainHandle
           }
           const blocked = isPlainObject(rawRes) && rawRes.blocked === true;
           if (!blocked) {
-            opts.broadcastEvent({
+            const updateEv: WsHubEventInput = {
               domain: "task",
               event: "task.changed",
               sessionId: targetSessionId,
               payload: {
                 sessionId: targetSessionId,
+                ...sessionTaskMeta(targetSessionId),
                 action: "update",
                 taskId: params.taskId,
                 ...(isPlainObject(rawRes) && rawRes.task ? { task: rawRes.task } : {}),
                 ...(updatedTasks ? { tasks: updatedTasks } : {}),
               },
-            });
+            };
+            opts.broadcastEvent(updateEv);
+            notifySameProjectPeers(targetSessionId, updateEv);
             log.info("ws_tasks_rpc_update", {
               targetSessionId,
               taskId: params.taskId,
@@ -454,18 +501,21 @@ export function createTasksHandler(opts: TasksHandlerOptions): TasksDomainHandle
           const blocked = isPlainObject(rawRes) && rawRes.blocked === true;
           const noOpDelete = isPlainObject(rawRes) && rawRes.deleted === false;
           if (!blocked && !noOpDelete) {
-            opts.broadcastEvent({
+            const deleteEv: WsHubEventInput = {
               domain: "task",
               event: "task.changed",
               sessionId: targetSessionId,
               payload: {
                 sessionId: targetSessionId,
+                ...sessionTaskMeta(targetSessionId),
                 action: "delete",
                 ...(hasId ? { taskId: params.taskId } : {}),
                 ...(hasIds ? { taskIds: params.taskIds } : {}),
                 ...(updatedTasks ? { tasks: updatedTasks } : {}),
               },
-            });
+            };
+            opts.broadcastEvent(deleteEv);
+            notifySameProjectPeers(targetSessionId, deleteEv);
             log.info("ws_tasks_rpc_delete", {
               targetSessionId,
               taskId: hasId ? params.taskId : undefined,
