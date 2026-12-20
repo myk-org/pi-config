@@ -2311,11 +2311,15 @@ class StatusPageHandler(BaseHTTPRequestHandler):
         self._serve_file(primary.out_dir, route, fallback_target=primary)
 
 
-def _read_global_pi_ws_bind(settings_dir: Path | None = None) -> str | None:
-    """Read global ``pi_ws_bind`` (with ``statuspage_bind`` fallback) from ``~/.pi/pi-config-settings.json(c)``."""
+def _read_global_bind_key(key: str, settings_dir: Path | None = None) -> tuple[bool, str | None]:
+    """Read a global bind setting ``key`` from ``~/.pi/pi-config-settings.json(c)``.
+
+    Returns ``(present, parsed_value)`` so callers can distinguish an absent key from
+    an explicitly configured (possibly invalid) key.
+    """
     base_dir = settings_dir if settings_dir is not None else (Path.home() / ".pi")
     if _unavailable_network_mount(base_dir) is not None:
-        return None
+        return False, None
     for path in _settings_file_candidates(base_dir):
         try:
             st = os.stat(path)
@@ -2331,26 +2335,38 @@ def _read_global_pi_ws_bind(settings_dir: Path | None = None) -> str | None:
             parsed = json.loads(_strip_jsonc_comments(raw))
         except (OSError, UnicodeDecodeError, json.JSONDecodeError, ValueError):
             continue
-        if not isinstance(parsed, dict):
+        if not isinstance(parsed, dict) or key not in parsed:
             continue
-        for key in ("pi_ws_bind", "statuspage_bind"):
-            if key not in parsed:
-                continue
-            val = _parse_bind_address(parsed.get(key))
-            if val is not None:
-                return val
-            log.warning("ignoring invalid %s in path=%s", key, path)
-            return None
-    return None
+        val = _parse_bind_address(parsed.get(key))
+        if val is not None:
+            return True, val
+        log.warning("ignoring invalid %s in path=%s", key, path)
+        return True, None
+    return False, None
+
+
+def _read_global_pi_ws_bind(settings_dir: Path | None = None) -> str | None:
+    """Read global ``pi_ws_bind`` (falling back to retired ``statuspage_bind`` only when absent)."""
+    present, val = _read_global_bind_key("pi_ws_bind", settings_dir)
+    if present:
+        return val
+    _, legacy_val = _read_global_bind_key("statuspage_bind", settings_dir)
+    return legacy_val
 
 
 def _resolve_default_bind(settings_dir: Path | None = None) -> str:
-    """Resolve default bind address: PI_STATUSPAGE_BIND > PI_WS_BIND > global pi_ws_bind/statuspage_bind > 127.0.0.1."""
-    for env_key in ("PI_STATUSPAGE_BIND", "PI_WS_BIND"):
-        raw_env = os.environ.get(env_key)
-        if raw_env is not None and raw_env.strip() != "":
-            return raw_env
-    return _read_global_pi_ws_bind(settings_dir) or "127.0.0.1"
+    """Resolve default bind: PI_WS_BIND > global pi_ws_bind > legacy PI_STATUSPAGE_BIND/statuspage_bind > 127.0.0.1."""
+    raw_ws = os.environ.get("PI_WS_BIND")
+    if raw_ws is not None and raw_ws.strip() != "":
+        return raw_ws
+    ws_present, ws_val = _read_global_bind_key("pi_ws_bind", settings_dir)
+    if ws_present:
+        return ws_val or "127.0.0.1"
+    raw_legacy = os.environ.get("PI_STATUSPAGE_BIND")
+    if raw_legacy is not None and raw_legacy.strip() != "":
+        return raw_legacy
+    _, legacy_val = _read_global_bind_key("statuspage_bind", settings_dir)
+    return legacy_val or "127.0.0.1"
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -2359,7 +2375,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--bind",
         default=_resolve_default_bind(),
-        help="Bind address (default: PI_STATUSPAGE_BIND, PI_WS_BIND, global pi_ws_bind/statuspage_bind, or 127.0.0.1)",
+        help="Bind address (default: PI_WS_BIND, global pi_ws_bind, or 127.0.0.1)",
     )
     parser.add_argument("--out", "--out-dir", dest="out", default="", help="Output directory (single-repo mode)")
     parser.add_argument(

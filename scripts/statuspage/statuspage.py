@@ -2456,10 +2456,8 @@ def _read_pi_ws_settings(repo_path: Path | str | None = None) -> tuple[int | Non
     return port, bind
 
 
-def _read_pi_ws_lockfile() -> tuple[int | None, str | None]:
-    """Read ``{port, bind}`` from the pi-ws-server lockfile (regular file, no symlink, <= 4096B)."""
-    env_lock = (os.environ.get("PI_WS_LOCKFILE") or "").strip()
-    lock_path = Path(env_lock).expanduser() if env_lock else (Path.home() / ".pi" / "pi-ws-server.lock")
+def _read_daemon_lockfile(lock_path: Path) -> tuple[int | None, str | None]:
+    """Read ``{port, bind}`` from a daemon lockfile (regular file, no symlink, <= 4096B)."""
     if _unavailable_network_mount(lock_path) is not None:
         return None, None
     flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
@@ -2493,13 +2491,48 @@ def _read_pi_ws_lockfile() -> tuple[int | None, str | None]:
     return port, bind
 
 
+def _read_pi_ws_lockfile() -> tuple[int | None, str | None]:
+    """Read ``{port, bind}`` from the pi-ws-server lockfile (regular file, no symlink, <= 4096B)."""
+    env_lock = (os.environ.get("PI_WS_LOCKFILE") or "").strip()
+    lock_path = Path(env_lock).expanduser() if env_lock else (Path.home() / ".pi" / "pi-ws-server.lock")
+    return _read_daemon_lockfile(lock_path)
+
+
+def _read_pidiff_lockfile() -> tuple[int | None, str | None]:
+    """Read ``{port, bind}`` from ``~/.pi/pidiff-server.lock`` (regular file, no symlink, <= 4096B)."""
+    env_lock = (os.environ.get("PI_PIDIFF_LOCKFILE") or "").strip()
+    lock_path = Path(env_lock).expanduser() if env_lock else (Path.home() / ".pi" / "pidiff-server.lock")
+    return _read_daemon_lockfile(lock_path)
+
+
+def _probe_pidiff_health(port: int, bind: str | None = None, *, timeout: float = 1.5) -> dict[str, Any] | None:
+    """Probe pidiff-server ``/api/health`` directly; return validated health payload or None."""
+    host = _resolve_local_probe_host(bind or "127.0.0.1")
+    url = f"http://{host}:{port}/api/health"
+    req = urllib.request.Request(url, method="GET", headers={"Accept": "application/json"})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            if not (200 <= resp.status < 300):
+                return None
+            data = json.loads(resp.read().decode("utf-8"))
+    except (urllib.error.URLError, OSError, ValueError, TimeoutError):
+        return None
+    if isinstance(data, dict) and (data.get("status") == "ok" or data.get("ok") is True):
+        return data
+    return None
+
+
 def _pi_ws_api_base(repo_path: Path | str | None = None) -> str:
     """Discover pi-ws-server HTTP base URL from PI_WS_URL, lockfile, env, settings, or defaults."""
     raw_url = (os.environ.get("PI_WS_URL") or "").strip()
     if raw_url:
         parsed = urllib.parse.urlsplit(raw_url)
-        if parsed.scheme in ("http", "https") and parsed.netloc:
-            return raw_url.rstrip("/")
+        scheme = parsed.scheme.lower()
+        if scheme in ("http", "https", "ws", "wss") and parsed.netloc:
+            http_scheme = "https" if scheme in ("https", "wss") else "http"
+            trimmed_path = re.sub(r"/ws/(?:client|peer)$", "", parsed.path.rstrip("/"), flags=re.IGNORECASE)
+            base_path = "" if trimmed_path == "/" else trimmed_path
+            return f"{http_scheme}://{parsed.netloc}{base_path}"
 
     port, bind = _read_pi_ws_lockfile()
     if port is None:
@@ -2518,8 +2551,10 @@ def _pi_ws_api_base(repo_path: Path | str | None = None) -> str:
     return f"http://{host}:{port or DEFAULT_PI_WS_PORT}"
 
 
-def _fetch_pi_ws_json(path: str, *, timeout: float = 2.0, repo_path: Path | str | None = None) -> Any | None:
-    """GET a pi-ws-server JSON endpoint; return None quietly on any error."""
+def _fetch_pi_ws_json_status(
+    path: str, *, timeout: float = 2.0, repo_path: Path | str | None = None
+) -> tuple[int | None, Any | None]:
+    """GET a pi-ws-server JSON endpoint, returning ``(http_status, data)``."""
     url = f"{_pi_ws_api_base(repo_path)}{path}"
     headers = {"Accept": "application/json"}
     token = (os.environ.get("PI_WS_TOKEN") or "").strip()
@@ -2528,11 +2563,23 @@ def _fetch_pi_ws_json(path: str, *, timeout: float = 2.0, repo_path: Path | str 
     req = urllib.request.Request(url, method="GET", headers=headers)
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
-            if not (200 <= resp.status < 300):
-                return None
-            return json.loads(resp.read().decode("utf-8"))
+            status = resp.status
+            if not (200 <= status < 300):
+                return status, None
+            return status, json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        return exc.code, None
     except (urllib.error.URLError, OSError, ValueError, TimeoutError):
-        return None
+        return None, None
+
+
+def _fetch_pi_ws_json(path: str, *, timeout: float = 2.0, repo_path: Path | str | None = None) -> Any | None:
+    """GET a pi-ws-server JSON endpoint; return None quietly on any error."""
+    _, data = _fetch_pi_ws_json_status(path, timeout=timeout, repo_path=repo_path)
+    return data
+
+
+_DEFAULT_FETCH_PI_WS_JSON = _fetch_pi_ws_json
 
 
 def _probe_pi_ws_health(repo_path: Path | str | None = None, *, timeout: float = 1.5) -> dict[str, Any] | None:
@@ -2606,14 +2653,29 @@ def _collect_coms_peers_from_pi_ws(
     *,
     repo_path: Path | None = None,
 ) -> list[dict[str, Any]] | None:
-    """Query pi-ws-server ``/api/peers``; return None if pi-ws-server is unreachable."""
+    """Query pi-ws-server ``/api/coms/peers`` (falling back to ``/api/peers`` on 404); return None if unreachable."""
     api_reachable = False
+    use_fallback_peers = False
+    use_patched_fetch = _fetch_pi_ws_json is not _DEFAULT_FETCH_PI_WS_JSON
     peers: list[dict[str, Any]] = []
     seen_names: set[str] = set()
 
     for slug in slugs:
         query = urllib.parse.urlencode({"project": slug})
-        data = _fetch_pi_ws_json(f"/api/peers?{query}", repo_path=repo_path)
+        data: Any | None = None
+        if use_patched_fetch:
+            if not use_fallback_peers:
+                data = _fetch_pi_ws_json(f"/api/coms/peers?{query}", repo_path=repo_path)
+            if data is None:
+                data = _fetch_pi_ws_json(f"/api/peers?{query}", repo_path=repo_path)
+        else:
+            if not use_fallback_peers:
+                status, data = _fetch_pi_ws_json_status(f"/api/coms/peers?{query}", repo_path=repo_path)
+                if status == 404:
+                    use_fallback_peers = True
+                    _, data = _fetch_pi_ws_json_status(f"/api/peers?{query}", repo_path=repo_path)
+            else:
+                _, data = _fetch_pi_ws_json_status(f"/api/peers?{query}", repo_path=repo_path)
         if not isinstance(data, dict) or not isinstance(data.get("peers"), list):
             continue
         api_reachable = True
@@ -2632,7 +2694,10 @@ def _collect_coms_peers_from_pi_ws(
                 continue
             seen_names.add(name)
             workload_raw = raw.get("workload") if isinstance(raw.get("workload"), dict) else {}
-            ctx_pct = raw.get("contextUsedPct")
+            ctx_pct = (
+                raw.get("contextUsedPct") if raw.get("contextUsedPct") is not None else raw.get("context_used_pct")
+            )
+            raw_queue = raw.get("queueDepth") if raw.get("queueDepth") is not None else raw.get("queue_depth")
             container = str(raw.get("container") or "").strip()
             if not container and str(raw.get("backend") or "").strip().lower() == "podman":
                 machine = str(raw.get("machine") or "").strip()
@@ -2648,9 +2713,9 @@ def _collect_coms_peers_from_pi_ws(
                 "context_used_pct": (
                     ctx_pct if isinstance(ctx_pct, (int, float)) and not isinstance(ctx_pct, bool) else None
                 ),
-                "queue_depth": int(raw.get("queueDepth") or 0),
+                "queue_depth": int(raw_queue or 0),
                 "purpose": str(raw.get("purpose") or ""),
-                "heartbeat_at": str(raw.get("heartbeatAt") or raw.get("lastSeenAt") or ""),
+                "heartbeat_at": str(raw.get("heartbeatAt") or raw.get("heartbeat_at") or raw.get("lastSeenAt") or ""),
                 "pr": None,
                 "branch": str(raw.get("branch") or ""),
                 "workload": {
@@ -2670,10 +2735,18 @@ def _collect_coms_peers_from_pi_ws(
 
 
 def collect_coms_peers(repo_path: Path) -> list[dict[str, Any]]:
-    """Collect live COMS peers from pi-ws-server (returns [] when unreachable)."""
+    """Collect live COMS peers from pi-ws-server (warns with /pi-ws start guidance when unreachable)."""
     slugs = coms_cwd_slugs(repo_path)
     ws_peers = _collect_coms_peers_from_pi_ws(slugs, repo_path=repo_path)
-    return ws_peers if ws_peers is not None else []
+    if ws_peers is None:
+        if slugs:
+            log.warning(
+                "pi-ws-server unreachable at %s while collecting COMS peers for %s — run /pi-ws start",
+                _pi_ws_api_base(repo_path),
+                repo_path,
+            )
+        return []
+    return ws_peers
 
 
 def _fetch_pidash_worktrees(repo_path: str) -> dict[str, Any] | None:
@@ -3099,7 +3172,7 @@ def _non_neg_int(value: Any, default: int = 0) -> int:
     return value if isinstance(value, int) and not isinstance(value, bool) and value >= 0 else default
 
 
-def collect_daemons(repo_path: str, *, sessions_data: Any = _UNSET) -> dict[str, Any] | None:
+def collect_daemons(repo_path: str) -> dict[str, Any] | None:
     """Probe pi-ws-server ``/api/health`` directly and supplement with PiDash ``/api/daemons``."""
     abs_repo = str(Path(repo_path).resolve()) if repo_path else ""
     pi_ws_health = _probe_pi_ws_health(repo_path)
@@ -3162,28 +3235,37 @@ def collect_daemons(repo_path: str, *, sessions_data: Any = _UNSET) -> dict[str,
             "url": ws_url,
         }
 
-    # If /api/daemons did not report a running pidiff port, fall back to active session diffPort for this cwd.
+    # When PiDash is unavailable or did not report a running pidiff port, probe
+    # ~/.pi/pidiff-server.lock + /api/health directly (never scan nonexistent diffPort on /api/sessions).
     pidiff_info = result.get("pidiff") or {}
-    if abs_repo and not (pidiff_info.get("running") and pidiff_info.get("port")):
-        sessions = _fetch_sessions_json(repo_path=repo_path) if sessions_data is _UNSET else sessions_data
-        if isinstance(sessions, list):
-            for s in sessions:
-                if not isinstance(s, dict) or not s.get("active"):
-                    continue
-                scwd = str(s.get("cwd") or "").rstrip("/")
-                if scwd != abs_repo.rstrip("/"):
-                    continue
-                dport = _parse_port(s.get("diffPort"))
-                if dport:
-                    pidiff_bind = str(pidiff_info.get("bind") or (result.get("piWs") or {}).get("bind") or "")
-                    result["pidiff"] = {
-                        "running": True,
-                        "healthy": True,
-                        "port": dport,
-                        "bind": pidiff_bind,
-                        "url": _format_daemon_display_url(dport, pidiff_bind, lan_host=lan_host),
-                    }
-                    break
+    if not (pidiff_info.get("running") and pidiff_info.get("port")):
+        lock_port, lock_bind = _read_pidiff_lockfile()
+        if lock_port is not None:
+            probe_bind = (
+                lock_bind
+                or str(pidiff_info.get("bind") or "")
+                or (os.environ.get("PI_PIDIFF_BIND") or "").strip()
+                or (os.environ.get("PI_WS_BIND") or "").strip()
+                or _read_pi_ws_settings(repo_path)[1]
+                or "127.0.0.1"
+            )
+            pidiff_health = _probe_pidiff_health(lock_port, probe_bind)
+            if pidiff_health is not None:
+                effective_port = _parse_port(pidiff_health.get("port")) or lock_port
+                pidiff_bind = str(
+                    pidiff_info.get("bind")
+                    or pidiff_health.get("bind")
+                    or lock_bind
+                    or (result.get("piWs") or {}).get("bind")
+                    or ""
+                )
+                result["pidiff"] = {
+                    "running": True,
+                    "healthy": True,
+                    "port": effective_port,
+                    "bind": pidiff_bind,
+                    "url": _format_daemon_display_url(effective_port, pidiff_bind, lan_host=lan_host),
+                }
     return result or None
 
 

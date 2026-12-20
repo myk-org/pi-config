@@ -16,10 +16,13 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
 import {
+  DISCORD_BOT_LOCKFILE_NAME,
+  readDiscordBotLockfile,
   setupDiscordBot,
   type DiscordBotHandle,
   type SetupDiscordBotOptions,
 } from "../extensions/pidash/discord-bot.ts";
+import { loadMergedDiscordEnv, resolveDiscordConfig } from "../extensions/pidash/discord-config.ts";
 import {
   createWsHubDiscordBridge,
   fetchPiWsJson,
@@ -30,6 +33,7 @@ import {
   type WsHubDiscordBridge,
   type WsHubDiscordBridgeOptions,
 } from "../extensions/pidash/discord-ws-hub.ts";
+import { isPidAlive } from "../extensions/shared/file-lock.ts";
 import { DEFAULT_BIND_ADDRESS } from "../extensions/shared/lan-host.ts";
 import { createLogger } from "../extensions/shared/logger.ts";
 import { collectUsage, type PidashApiDeps } from "./pidash-api.ts";
@@ -48,6 +52,41 @@ export {
 };
 
 const log = createLogger("pidash-discord-cli");
+const MAX_LOCKFILE_BYTES = 4096;
+
+function readPidashLockPid(lockPath: string): number | null {
+  try {
+    const st = fs.lstatSync(lockPath);
+    if (!st.isFile() || st.size <= 0 || st.size > MAX_LOCKFILE_BYTES) return null;
+    const parsed = JSON.parse(fs.readFileSync(lockPath, "utf8"));
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
+    const pid = Number((parsed as { pid?: unknown }).pid);
+    return Number.isInteger(pid) && pid > 0 ? pid : null;
+  } catch {
+    return null;
+  }
+}
+
+function detectActiveDiscordOwner(
+  homeDir: string,
+  config: { guildId: string; envFile: string },
+): { source: "discord-lock" | "pidash-lock"; pid: number; mode: string; lockPath: string } | null {
+  const botLockPath = path.join(homeDir, ".pi", DISCORD_BOT_LOCKFILE_NAME);
+  const botLock = readDiscordBotLockfile(botLockPath);
+  if (botLock && isPidAlive(botLock.pid)) {
+    const sameGuild = Boolean(botLock.guildId && botLock.guildId === config.guildId);
+    const sameEnv = Boolean(botLock.envFile && path.resolve(botLock.envFile) === path.resolve(config.envFile));
+    if (sameGuild || sameEnv) {
+      return { source: "discord-lock", pid: botLock.pid, mode: botLock.mode, lockPath: botLockPath };
+    }
+  }
+  const pidashLockPath = path.join(homeDir, ".pi", "pidash.lock");
+  const pidashPid = readPidashLockPid(pidashLockPath);
+  if (pidashPid !== null && isPidAlive(pidashPid)) {
+    return { source: "pidash-lock", pid: pidashPid, mode: "pidash", lockPath: pidashLockPath };
+  }
+  return null;
+}
 
 export interface StartStandaloneDiscordBotOptions {
   wsUrl?: string;
@@ -60,6 +99,7 @@ export interface StartStandaloneDiscordBotOptions {
   homeDir?: string;
   env?: NodeJS.ProcessEnv;
   reconnect?: boolean;
+  allowDuplicate?: boolean;
   wsHub?: WsHubDiscordBridgeOptions | WsHubDiscordBridge | false;
 }
 
@@ -125,6 +165,26 @@ export function startStandaloneDiscordBot(opts: StartStandaloneDiscordBotOptions
           reconnect: opts.reconnect,
         };
 
+  const mergedDiscordEnv = loadMergedDiscordEnv(env, homeDir);
+  const resolvedDiscord = resolveDiscordConfig(mergedDiscordEnv, homeDir);
+  if (resolvedDiscord.ok && !opts.allowDuplicate) {
+    const conflict = detectActiveDiscordOwner(homeDir, resolvedDiscord.config);
+    if (conflict) {
+      const msg =
+        `Refusing to start standalone Discord bot: another active Discord bot (${conflict.mode}, pid ${conflict.pid}) ` +
+        `already owns this configuration (${conflict.lockPath}). Stop PiDash or the existing bot first to prevent duplicate replies.`;
+      log.error("discord_standalone_duplicate_owner", {
+        ownerPid: conflict.pid,
+        ownerMode: conflict.mode,
+        source: conflict.source,
+        lockPath: conflict.lockPath,
+        guildId: resolvedDiscord.config.guildId,
+        hint: "Stop PiDash or the existing Discord bot instance before starting standalone pidash-discord",
+      });
+      throw new Error(msg);
+    }
+  }
+
   log.info("discord_standalone_starting", {
     cwd,
     wsConfigured: wsHub !== false,
@@ -133,6 +193,10 @@ export function startStandaloneDiscordBot(opts: StartStandaloneDiscordBotOptions
 
   return setupDiscordBot({
     bind: opts.bind,
+    env,
+    homeDir,
+    allowDuplicate: opts.allowDuplicate,
+    ownerMode: "standalone",
     wsHub,
     getUsage: ({ period }) => collectUsage(minimalUsageDeps, period),
   });
@@ -150,11 +214,16 @@ function isDirectExecution(): boolean {
 
 if (isDirectExecution()) {
   const cli = parseStandaloneDiscordCliArgs(process.argv);
-  const handle = startStandaloneDiscordBot(cli);
-  const status = handle.getStatus();
-  if (!status.enabled) {
-    log.info("discord_standalone_disabled", { mode: status.mode });
-  } else {
-    log.info("discord_standalone_started", { guildId: status.guildId });
+  try {
+    const handle = startStandaloneDiscordBot(cli);
+    const status = handle.getStatus();
+    if (!status.enabled) {
+      log.info("discord_standalone_disabled", { mode: status.mode });
+    } else {
+      log.info("discord_standalone_started", { guildId: status.guildId });
+    }
+  } catch (error) {
+    log.error("discord_standalone_aborted", { error: error instanceof Error ? error.message : String(error) });
+    process.exitCode = 1;
   }
 }

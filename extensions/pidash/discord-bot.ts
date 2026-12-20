@@ -10,10 +10,12 @@
  * DISCORD_ALLOWED_USERS (or DISCORD_ALLOW_ALL=true) in ~/.pi/discord.env.
  */
 
+import * as crypto from "node:crypto";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { createRequire } from "node:module";
+import { isPidAlive } from "../shared/file-lock.ts";
 import { createLogger } from "../shared/logger.ts";
 import {
   DEFAULT_BIND_ADDRESS,
@@ -323,44 +325,147 @@ function isWsHubDiscordBridge(value: unknown): value is WsHubDiscordBridge {
   );
 }
 
+export const DISCORD_BOT_LOCKFILE_NAME = "discord-bot.lock";
+const MAX_DISCORD_LOCKFILE_BYTES = 4096;
+
+export interface DiscordBotLockInfo {
+  pid: number;
+  mode: string;
+  guildId: string;
+  envFile: string;
+  instanceId?: string;
+  startedAt?: string;
+}
+
+export function readDiscordBotLockfile(lockPath: string): DiscordBotLockInfo | null {
+  try {
+    const st = fs.lstatSync(lockPath);
+    if (!st.isFile() || st.size <= 0 || st.size > MAX_DISCORD_LOCKFILE_BYTES) return null;
+    const parsed = JSON.parse(fs.readFileSync(lockPath, "utf8"));
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
+    const pid = Number((parsed as { pid?: unknown }).pid);
+    if (!Number.isInteger(pid) || pid <= 0) return null;
+    return {
+      pid,
+      mode: typeof parsed.mode === "string" && parsed.mode.trim() ? parsed.mode.trim() : "unknown",
+      guildId: typeof parsed.guildId === "string" ? parsed.guildId.trim() : "",
+      envFile: typeof parsed.envFile === "string" ? parsed.envFile.trim() : "",
+      instanceId: typeof parsed.instanceId === "string" ? parsed.instanceId : undefined,
+      startedAt: typeof parsed.startedAt === "string" ? parsed.startedAt : undefined,
+    };
+  } catch {
+    return null;
+  }
+}
+
+function acquireDiscordBotLock(
+  homeDir: string,
+  info: Omit<DiscordBotLockInfo, "pid" | "instanceId" | "startedAt">,
+): (() => void) | null {
+  const lockDir = path.join(homeDir, ".pi");
+  const lockPath = path.join(lockDir, DISCORD_BOT_LOCKFILE_NAME);
+  const instanceId = crypto.randomUUID();
+  const payload = JSON.stringify({
+    pid: process.pid,
+    mode: info.mode,
+    guildId: info.guildId,
+    envFile: info.envFile,
+    instanceId,
+    startedAt: new Date().toISOString(),
+  });
+  try {
+    fs.mkdirSync(lockDir, { recursive: true, mode: 0o700 });
+  } catch {
+    return null;
+  }
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      fs.writeFileSync(lockPath, payload, { flag: "wx", mode: 0o600 });
+      return () => {
+        try {
+          const current = readDiscordBotLockfile(lockPath);
+          if (current && current.instanceId === instanceId) {
+            fs.unlinkSync(lockPath);
+          }
+        } catch {
+          /* best effort cleanup */
+        }
+      };
+    } catch (err: any) {
+      if (err?.code !== "EEXIST") return null;
+      const existing = readDiscordBotLockfile(lockPath);
+      if (existing && isPidAlive(existing.pid)) {
+        return null;
+      }
+      try {
+        fs.unlinkSync(lockPath);
+      } catch {
+        return null;
+      }
+    }
+  }
+  return null;
+}
+
 export interface SetupDiscordBotOptions {
+  /** Legacy unit-test injection only; honored ONLY when `wsHub: false` is explicitly passed. */
   piClients?: Map<string, any>;
+  /** Legacy unit-test injection only; honored ONLY when `wsHub: false` is explicitly passed. */
   piEventHooks?: Array<(sessionId: string, event: any) => void>;
-  /** @deprecated Ignored when `wsHub` is active; kept for pre-#1893 callers. */
+  /** @deprecated Legacy unit-test injection only; honored ONLY when `wsHub: false` is explicitly passed. */
   getActiveSessions?: () => any[];
   log?: (msg: string) => void;
   bind?: string;
+  env?: NodeJS.ProcessEnv;
+  homeDir?: string;
+  allowDuplicate?: boolean;
+  ownerMode?: "pidash" | "standalone";
   worktreeOps?: DiscordWorktreeOps;
   getUsage?: DiscordUsageProvider;
   wsHub?: WsHubDiscordBridgeOptions | WsHubDiscordBridge | false;
 }
 
 export function setupDiscordBot(opts: SetupDiscordBotOptions): DiscordBotHandle {
-  const piClients = opts.piClients ?? new Map<string, any>();
-  const piEventHooks =
-    opts.piEventHooks ??
-    (isWsHubDiscordBridge(opts.wsHub) ? opts.wsHub.piEventHooks : undefined) ??
-    [];
+  const useLegacyTestClients = opts.wsHub === false;
+  const wsHubOpts =
+    opts.wsHub !== undefined && opts.wsHub !== false && !isWsHubDiscordBridge(opts.wsHub)
+      ? opts.wsHub
+      : undefined;
+  const piClients = useLegacyTestClients ? (opts.piClients ?? new Map<string, any>()) : new Map<string, any>();
+  const emptyClients = new Map<string, any>();
+  // Never wire both PiDash `opts.piEventHooks` and `wsHub` simultaneously (prevents double delivery).
+  const piEventHooks: Array<(sessionId: string, event: any) => void> = useLegacyTestClients
+    ? (opts.piEventHooks ?? [])
+    : isWsHubDiscordBridge(opts.wsHub)
+      ? opts.wsHub.piEventHooks
+      : (wsHubOpts?.piEventHooks ?? []);
   const customWorktreeOps = opts.worktreeOps;
   const getUsage = opts.getUsage;
   const _require = createRequire(import.meta.url);
 
-  const home = process.env.HOME;
-  let envFile = process.env.PIDASH_DISCORD_ENV_FILE
-    || path.join(home || "", ".pi", "discord.env");
-  hardenFilePermissions(envFile);
-  try {
-    Object.assign(process.env, {
-      ...parseEnvFile(fs.readFileSync(envFile, "utf-8")),
-      ...Object.fromEntries(Object.entries(process.env).filter(([, v]) => v !== undefined)),
-    });
-  } catch {
-    // Missing file is the normal "bot disabled" case.
+  const baseEnv = opts.env ?? process.env;
+  const home = opts.homeDir ?? baseEnv.HOME;
+  let envFile = baseEnv.PIDASH_DISCORD_ENV_FILE || (home ? path.join(home, ".pi", "discord.env") : "");
+  if (envFile) hardenFilePermissions(envFile);
+  let fileEnv: Record<string, string> = {};
+  if (envFile) {
+    try {
+      fileEnv = parseEnvFile(fs.readFileSync(envFile, "utf-8"));
+    } catch {
+      // Missing file is the normal "bot disabled" case.
+    }
+  }
+  const definedBaseEnv = Object.fromEntries(
+    Object.entries(baseEnv).filter(([, v]) => v !== undefined),
+  ) as Record<string, string>;
+  const discordEnv: NodeJS.ProcessEnv = { ...fileEnv, ...definedBaseEnv };
+  if (!opts.env) {
+    Object.assign(process.env, discordEnv);
   }
 
-  const resolved = resolveDiscordConfig(process.env, home);
+  const resolved = resolveDiscordConfig(discordEnv, home);
   if (!resolved.ok) {
-    const standaloneVoice = getVoiceSttPublicStatus(resolveVoiceSttConfig(process.env));
+    const standaloneVoice = getVoiceSttPublicStatus(resolveVoiceSttConfig(discordEnv));
     log.info("discord bot disabled", {
       reason: resolved.reason,
       voiceSttConfigured: standaloneVoice.voiceSttConfigured,
@@ -426,45 +531,52 @@ export function setupDiscordBot(opts: SetupDiscordBotOptions): DiscordBotHandle 
   let prAlertWatcher: PrAlertWatcher | null = null;
 
   // `pi-ws-server` bridge (Discord consumes `pi-ws-server` only — zero PiDash WS fallback).
+  // Legacy in-process `piClients`/`getActiveSessions` injection is honored ONLY when `opts.wsHub === false`.
   let wsBridge: WsHubDiscordBridge | null = null;
-  if (opts.wsHub !== false) {
+  let releaseBotLock: (() => void) | null = null;
+  if (!useLegacyTestClients) {
+    const effectiveHome = home || os.homedir();
+    if (!opts.allowDuplicate) {
+      releaseBotLock = acquireDiscordBotLock(effectiveHome, {
+        mode: opts.ownerMode ?? "pidash",
+        guildId: config.guildId,
+        envFile: config.envFile,
+      });
+    }
     if (isWsHubDiscordBridge(opts.wsHub)) {
       wsBridge = opts.wsHub;
       wsBridge.start();
     } else {
-      const effectiveHome = home || os.homedir();
-      const defaultWsLockfile = path.join(effectiveHome, ".pi", "pi-ws-server.lock");
-      const hasWsEnv = Boolean(process.env.PI_WS_URL?.trim() || process.env.PI_WS_LOCKFILE?.trim());
-      const shouldEnableWsHub =
-        opts.wsHub !== undefined ||
-        !opts.piClients ||
-        hasWsEnv ||
-        fs.existsSync(defaultWsLockfile);
-      if (shouldEnableWsHub) {
-        try {
-          wsBridge = createWsHubDiscordBridge({
-            ...(opts.wsHub ?? {}),
-            piEventHooks: opts.wsHub?.piEventHooks ?? piEventHooks,
-            homeDir: opts.wsHub?.homeDir ?? effectiveHome,
-          });
-          wsBridge.start();
-        } catch (error) {
-          log.warn("ws_hub_bridge_init_failed", { error: String(error) });
-          wsBridge = null;
-        }
+      try {
+        wsBridge = createWsHubDiscordBridge({
+          ...(wsHubOpts ?? {}),
+          piEventHooks,
+          homeDir: wsHubOpts?.homeDir ?? effectiveHome,
+          env: wsHubOpts?.env ?? discordEnv,
+        });
+        wsBridge.start();
+      } catch (error) {
+        log.warn("ws_hub_bridge_init_failed", {
+          error: String(error),
+          hint: "Run /pi-ws start to start pi-ws-server or check PI_WS_URL",
+        });
+        wsBridge = null;
       }
     }
   }
 
   const getClient = (sessionId: string): any =>
-    wsBridge ? wsBridge.getClient(sessionId) : piClients.get(sessionId);
+    wsBridge ? wsBridge.getClient(sessionId) : useLegacyTestClients ? piClients.get(sessionId) : undefined;
 
   const getMergedClients = (): Map<string, any> =>
-    wsBridge ? wsBridge.getMergedClients() : piClients;
+    wsBridge ? wsBridge.getMergedClients() : useLegacyTestClients ? piClients : emptyClients;
 
   const getActiveSessions = (): any[] => {
     if (wsBridge) {
       return wsBridge.getActiveSessions();
+    }
+    if (!useLegacyTestClients) {
+      return [];
     }
     if (typeof opts.getActiveSessions === "function") {
       return opts.getActiveSessions().filter((s: any) => s && s.active !== false && s.subagentChild !== true && s.isSubagent !== true);
@@ -839,8 +951,8 @@ export function setupDiscordBot(opts: SetupDiscordBotOptions): DiscordBotHandle 
   }
 
   function dashboardUrl(): string | null {
-    const port = Number(process.env.PI_PIDASH_PORT) || 19190;
-    const bind = (opts as { bind?: string }).bind || process.env.PI_PIDASH_BIND || process.env.PI_WS_BIND || DEFAULT_BIND_ADDRESS;
+    const port = Number(discordEnv.PI_PIDASH_PORT) || 19190;
+    const bind = (opts as { bind?: string }).bind || discordEnv.PI_PIDASH_BIND || discordEnv.PI_WS_BIND || DEFAULT_BIND_ADDRESS;
     const resolved = resolveReachableUrl({ bind, port });
     // Never post a 127.0.0.1 loopback button to remote Discord users — omit the link when loopback-only.
     if (resolved.isLoopback) return null;
@@ -875,6 +987,7 @@ export function setupDiscordBot(opts: SetupDiscordBotOptions): DiscordBotHandle 
     if (wsBridge) {
       return wsBridge.sendCommand(sessionId, payload);
     }
+    if (!useLegacyTestClients) return false;
     const client = piClients.get(sessionId);
     if (!client?.ws || client.session?.subagentChild === true) return false;
     try {
@@ -897,6 +1010,7 @@ export function setupDiscordBot(opts: SetupDiscordBotOptions): DiscordBotHandle 
     if (wsBridge) {
       return wsBridge.sendPrompt(sessionId, payload);
     }
+    if (!useLegacyTestClients) return false;
     const client = piClients.get(sessionId);
     if (!client?.ws || client.session?.subagentChild === true) return false;
     try {
@@ -941,7 +1055,7 @@ export function setupDiscordBot(opts: SetupDiscordBotOptions): DiscordBotHandle 
   async function findOrReuseActiveThread(
     parent: any,
     predicate: (thread: any) => boolean,
-    archiveDuplicateReason: string,
+    archiveDuplicateReason: string | null,
   ): Promise<string | null> {
     if (!parent?.threads) return null;
     const rawCandidates: any[] = [];
@@ -979,16 +1093,20 @@ export function setupDiscordBot(opts: SetupDiscordBotOptions): DiscordBotHandle 
     );
     if (matches.length === 0) return null;
     const primary = matches[0];
-    for (const duplicate of matches.slice(1)) {
-      if (typeof duplicate?.setArchived === "function") {
-        void duplicate.setArchived(true, archiveDuplicateReason).catch(() => {});
+    let archivedDuplicates = 0;
+    if (archiveDuplicateReason) {
+      for (const duplicate of matches.slice(1)) {
+        if (typeof duplicate?.setArchived === "function") {
+          archivedDuplicates += 1;
+          void duplicate.setArchived(true, archiveDuplicateReason).catch(() => {});
+        }
       }
     }
     log.info("reused existing active discord thread", {
       parentChannelId: parent.id ?? null,
       threadId: String(primary.id),
       threadName: primary.name ?? null,
-      archivedDuplicates: matches.length - 1,
+      archivedDuplicates,
     });
     return String(primary.id);
   }
@@ -1146,12 +1264,20 @@ export function setupDiscordBot(opts: SetupDiscordBotOptions): DiscordBotHandle 
       });
       return { threadId: String(thread.id) };
     },
-    sendStarterAndStartThread: async (channelId, starterText, name) => {
+    sendStarterAndStartThread: async (channelId, starterText, name, anchorMessageId) => {
       const ch: any = await discord.channels.fetch(channelId);
+      const normalized = String(name ?? "").trim().toLowerCase();
+      // Scope reuse strictly to the current turn's anchor message ID (or exact untagged turn name),
+      // and never archive unrelated active Work Threads from other turns.
       const reused = await findOrReuseActiveThread(
         ch,
-        (t) => isWorkThreadName(String(t.name ?? "")),
-        "duplicate pi work thread",
+        anchorMessageId
+          ? (t) => String(t.id) === String(anchorMessageId)
+          : (t) =>
+              normalized.length > 0 &&
+              String(t.name ?? "").trim().toLowerCase() === normalized &&
+              !turnWorkThreads.isWorkThread(String(t.id)),
+        null,
       );
       if (reused) {
         return { messageId: null, threadId: reused };
@@ -1770,6 +1896,7 @@ export function setupDiscordBot(opts: SetupDiscordBotOptions): DiscordBotHandle 
       if (wsBridge) {
         return wsBridge.sendUiResponse(sessionId, payload);
       }
+      if (!useLegacyTestClients) return false;
       const client = piClients.get(sessionId);
       if (!client?.ws) return false;
       try {
@@ -5027,6 +5154,8 @@ export function setupDiscordBot(opts: SetupDiscordBotOptions): DiscordBotHandle 
     guildChannels.dispose();
     router.shutdown();
     wsBridge?.stop();
+    releaseBotLock?.();
+    releaseBotLock = null;
     try { discord.destroy(); } catch {}
     log.info("discord bot stopped", { signal: signal ?? null });
   };

@@ -2919,3 +2919,48 @@ def test_usage_db_handles_out_of_range_utc_offset_timestamp_without_crashing(tmp
     )
     assert res["totals"]["turns"] == 1
     assert res["projects"][0]["sessions"][0]["parent_session_id"] == ""
+
+
+def test_peer_attribution_index_reads_supervision_records_without_scanning_projects(tmp_path: Path) -> None:
+    """Supervision records in peers/*.json attribute piSessionId/parent while projects/*/agents/*.json is ignored."""
+    coms_root = tmp_path / "coms"
+    peers_dir = coms_root / "peers"
+    agents_dir = coms_root / "projects" / "home__alice__demo" / "agents"
+    peers_dir.mkdir(parents=True)
+    agents_dir.mkdir(parents=True)
+
+    (peers_dir / "worker-a@home__alice__demo.json").write_text(
+        json.dumps({
+            "piSessionId": "peer-sid-a",
+            "createdBySession": "parent-uuid-a",
+            "startedAt": "2026-05-10T10:00:00Z",
+        }),
+        encoding="utf-8",
+    )
+    (peers_dir / "worker-b@home__alice__demo.json").write_text(
+        json.dumps({
+            "cname": "worker-b",
+            "session": "/tmp/sessions/--demo--/2026-05-10T10-00-00Z_peer-sid-b.jsonl",
+            "parent_pi_session_id": "parent-uuid-b",
+            "startedAt": "2026-05-10T10:01:00Z",
+        }),
+        encoding="utf-8",
+    )
+    # Legacy COMS registry under projects/ must never be read.
+    (agents_dir / "legacy-tui.json").write_text(
+        json.dumps({
+            "name": "legacy-tui",
+            "pi_session_id": "legacy-sid-ignored",
+            "supervised": True,
+            "createdBySession": "legacy-parent-ignored",
+        }),
+        encoding="utf-8",
+    )
+
+    idx = usage_db._build_peer_attribution_index([peers_dir])
+    assert idx["by_session_id"]["peer-sid-a"] == "worker-a"
+    assert idx["parent_by_session_id"]["peer-sid-a"] == "parent-uuid-a"
+    assert idx["by_session_id"]["peer-sid-b"] == "worker-b"
+    assert idx["parent_by_session_id"]["peer-sid-b"] == "parent-uuid-b"
+    assert "legacy-sid-ignored" not in idx["by_session_id"]
+    assert "legacy-sid-ignored" not in idx["parent_by_session_id"]

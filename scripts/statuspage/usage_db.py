@@ -831,6 +831,10 @@ def _load_coms_peer_records(peers_dir: Path | None) -> list[dict[str, Any]]:
                     continue
                 parsed = _read_json_dict_safe(Path(entry.path))
                 if parsed is not None:
+                    if not (parsed.get("cname") or parsed.get("name")) and "@" in entry.name:
+                        inferred = entry.name.split("@", 1)[0].strip()
+                        if inferred:
+                            parsed = {**parsed, "cname": inferred}
                     records.append(parsed)
     except OSError as exc:
         log.debug("scandir_coms_peers_failed path=%s error=%s", peers_dir, exc)
@@ -842,11 +846,17 @@ def _extract_parent_session_id(rec: dict[str, Any] | None) -> str:
 
     Deliberately ignores ``parentSessionId`` (PiDash ``${pid}:${cwd}`` identifier),
     reading only Pi session UUID keys (``parentPiSessionId``, ``createdBySession``,
-    ``parent_session_id``).
+    ``parent_session_id``, ``parent_pi_session_id``, ``created_by_session``).
     """
     if not isinstance(rec, dict):
         return ""
-    for key in ("parentPiSessionId", "createdBySession", "parent_session_id"):
+    for key in (
+        "parentPiSessionId",
+        "createdBySession",
+        "parent_session_id",
+        "parent_pi_session_id",
+        "created_by_session",
+    ):
         val = rec.get(key)
         if isinstance(val, str) and val.strip():
             return val.strip()
@@ -886,7 +896,7 @@ def _is_ts_before(first_ts: str, boundary_ts: str) -> bool:
 
 
 def _build_peer_attribution_index(peers_dirs: list[Path]) -> dict[str, Any]:
-    """Build a unified attribution index covering both native and Podman supervised peers."""
+    """Build a unified attribution index from ``~/.pi/coms/peers/*.json`` supervision records only."""
     all_records: list[dict[str, Any]] = []
     by_session_id: dict[str, str] = {}
     by_session_path: dict[str, str] = {}
@@ -896,18 +906,25 @@ def _build_peer_attribution_index(peers_dirs: list[Path]) -> dict[str, Any]:
     for peers_dir in peers_dirs:
         all_records.extend(_load_coms_peer_records(peers_dir))
 
+    def _register_sid(sid: str, cname: str, parent_sid: str) -> None:
+        if not sid:
+            return
+        if cname:
+            by_session_id.setdefault(sid, cname)
+        if parent_sid and parent_sid != sid:
+            parent_by_session_id.setdefault(sid, parent_sid)
+
     def _register_session_hints(cname: str, rec: dict[str, Any], parent_sid: str = "") -> None:
         if not cname:
             return
         for key in ("piSessionId", "sessionId", "pi_session_id", "session_id"):
             val = rec.get(key)
             if isinstance(val, str) and val.strip():
-                sid = val.strip()
-                by_session_id.setdefault(sid, cname)
-                if parent_sid and parent_sid != sid:
-                    parent_by_session_id.setdefault(sid, parent_sid)
-        raw_sess = rec.get("session")
-        if isinstance(raw_sess, str) and raw_sess.strip():
+                _register_sid(val.strip(), cname, parent_sid)
+        for path_key in ("session", "sessionPath", "session_path", "sessionFile", "session_file"):
+            raw_sess = rec.get(path_key)
+            if not isinstance(raw_sess, str) or not raw_sess.strip():
+                continue
             s = raw_sess.strip()
             if s.endswith(".jsonl") or os.sep in s or "/" in s:
                 try:
@@ -919,13 +936,22 @@ def _build_peer_attribution_index(peers_dirs: list[Path]) -> dict[str, Any]:
                     parent_by_session_path.setdefault(resolved_s, parent_sid)
                 stem = Path(s).stem
                 if stem:
-                    by_session_id.setdefault(stem, cname)
-                    if parent_sid and parent_sid != stem:
-                        parent_by_session_id.setdefault(stem, parent_sid)
+                    _register_sid(stem, cname, parent_sid)
+                    if "_" in stem:
+                        suffix = stem.rsplit("_", 1)[1].strip()
+                        if suffix:
+                            _register_sid(suffix, cname, parent_sid)
             else:
-                by_session_id.setdefault(s, cname)
-                if parent_sid and parent_sid != s:
-                    parent_by_session_id.setdefault(s, parent_sid)
+                _register_sid(s, cname, parent_sid)
+        session_parents = rec.get("sessionParents")
+        if isinstance(session_parents, dict):
+            for raw_sid, raw_parent in session_parents.items():
+                if not isinstance(raw_sid, str) or not isinstance(raw_parent, str):
+                    continue
+                sid = raw_sid.strip()
+                psid = raw_parent.strip()
+                if sid:
+                    _register_sid(sid, cname, psid or parent_sid)
 
     sorted_records = sorted(
         all_records,
@@ -936,7 +962,7 @@ def _build_peer_attribution_index(peers_dirs: list[Path]) -> dict[str, Any]:
         reverse=True,
     )
     for rec in sorted_records:
-        cname = str(rec.get("cname") or "").strip()
+        cname = str(rec.get("cname") or rec.get("name") or "").strip()
         parent_sid = _extract_parent_session_id(rec)
         _register_session_hints(cname, rec, parent_sid)
 

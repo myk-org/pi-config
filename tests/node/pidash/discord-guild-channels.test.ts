@@ -2820,6 +2820,7 @@ describe("setupDiscordBot dedicated guild channel mode wiring", () => {
       const handle = setupDiscordBot({
         piClients,
         piEventHooks,
+        wsHub: false,
       });
 
       assert.ok(clientInstance);
@@ -3994,6 +3995,7 @@ describe("Session Header Card edge cases from Qodo review (#1828)", () => {
       setupDiscordBot({
         piClients,
         piEventHooks: [],
+        wsHub: false,
       });
       for (const listener of clientInstance.listeners("ready")) {
         await listener(clientInstance);
@@ -4626,6 +4628,7 @@ describe("setupDiscordBot #ask-user mirror clearing (#1831)", () => {
     const handle = setupDiscordBot({
       piClients,
       piEventHooks,
+      wsHub: false,
     });
     for (const listener of clientInstance.listeners("ready")) {
       await listener(clientInstance);
@@ -4841,13 +4844,13 @@ describe("setupDiscordBot #ask-user mirror clearing (#1831)", () => {
     mgr.dispose();
   });
 
-  it("reuses an existing active unarchived Work Thread and archives duplicates instead of spawning a new thread", async () => {
+  it("does not reuse or archive unrelated active Work Threads from prior turns when starting a new turn", async () => {
     const harness = await bootGuildHarness();
     try {
       const archivedIds: string[] = [];
-      const primaryThread = {
+      const priorThread1 = {
         id: "th-existing-1",
-        name: "Work · 10:00",
+        name: "Work: Prior turn alpha",
         parentId: harness.sessionChannelId,
         guildId: "guild-1831",
         archived: false,
@@ -4860,23 +4863,23 @@ describe("setupDiscordBot #ask-user mirror clearing (#1831)", () => {
         },
         setArchived: async () => { archivedIds.push("th-existing-1"); },
       };
-      const duplicateThread = {
-        id: "th-dup-2",
-        name: "Work · 10:01",
+      const priorThread2 = {
+        id: "th-prior-2",
+        name: "Work: Prior turn beta",
         parentId: harness.sessionChannelId,
         guildId: "guild-1831",
         archived: false,
-        setArchived: async () => { archivedIds.push("th-dup-2"); },
+        setArchived: async () => { archivedIds.push("th-prior-2"); },
       };
-      harness.guildChannelsMap.set(primaryThread.id, primaryThread);
-      harness.guildChannelsMap.set(duplicateThread.id, duplicateThread);
+      harness.guildChannelsMap.set(priorThread1.id, priorThread1);
+      harness.guildChannelsMap.set(priorThread2.id, priorThread2);
       const sessionCh = harness.guildChannelsMap.get(harness.sessionChannelId);
       const starterSendsBefore = (harness.sentByChannel.get(harness.sessionChannelId) ?? []).length;
       sessionCh.threads = {
         fetchActive: async () => ({
           threads: new Map([
-            [primaryThread.id, primaryThread],
-            [duplicateThread.id, duplicateThread],
+            [priorThread1.id, priorThread1],
+            [priorThread2.id, priorThread2],
           ]),
         }),
       };
@@ -4886,9 +4889,16 @@ describe("setupDiscordBot #ask-user mirror clearing (#1831)", () => {
       }
       await new Promise((r) => setTimeout(r, 30));
 
-      assert.equal((harness.sentByChannel.get(harness.sessionChannelId) ?? []).length, starterSendsBefore, "must not post a new starter message when reusing an active Work Thread");
-      assert.ok((harness.sentByChannel.get("th-existing-1") ?? []).some((m: any) => String(m.content ?? "").includes("bash")));
-      assert.deepEqual(archivedIds, ["th-dup-2"]);
+      assert.ok(
+        (harness.sentByChannel.get(harness.sessionChannelId) ?? []).length > starterSendsBefore,
+        "must post a fresh starter message instead of hijacking an unrelated prior Work Thread",
+      );
+      assert.equal(
+        (harness.sentByChannel.get("th-existing-1") ?? []).length,
+        0,
+        "must not write current-turn tool calls into an unrelated prior Work Thread",
+      );
+      assert.deepEqual(archivedIds, [], "must not silently archive unrelated active Work Threads");
     } finally {
       harness.cleanup();
     }

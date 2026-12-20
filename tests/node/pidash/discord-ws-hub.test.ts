@@ -4,12 +4,18 @@
  */
 
 import assert from "node:assert/strict";
+import { EventEmitter } from "node:events";
 import * as fs from "node:fs";
+import { createRequire } from "node:module";
 import * as os from "node:os";
 import * as path from "node:path";
 import { afterEach, describe, it } from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
 
+import {
+  DISCORD_BOT_LOCKFILE_NAME,
+  setupDiscordBot,
+} from "../../../extensions/pidash/discord-bot.ts";
 import {
   createWsHubDiscordBridge,
   fetchPiWsJson,
@@ -220,6 +226,33 @@ describe("resolvePiWsHubTarget", () => {
       () => resolvePiWsHubTarget({ url: "ftp://127.0.0.1:19192", homeDir: tmp, env: {} }),
       /Unsupported pi-ws-server URL protocol/,
     );
+  });
+
+  it("honors explicit opts > env > lockfile > default precedence", () => {
+    const tmp = makeTmpDir("ws-target-prec-");
+    const lockPath = path.join(tmp, "pi-ws-server.lock");
+    fs.writeFileSync(lockPath, JSON.stringify({ pid: process.pid, port: 19321, bind: "127.0.0.1" }), "utf8");
+
+    // env.PI_WS_PORT / PI_WS_BIND override lockfile
+    const envWins = resolvePiWsHubTarget({
+      lockfilePath: lockPath,
+      homeDir: tmp,
+      env: { PI_WS_PORT: "19444", PI_WS_BIND: "0.0.0.0" },
+    });
+    assert.equal(envWins.port, 19444);
+    assert.equal(envWins.bind, "0.0.0.0");
+
+    // explicit opts.port / opts.bind override env and lockfile
+    const optsWin = resolvePiWsHubTarget({
+      lockfilePath: lockPath,
+      homeDir: tmp,
+      port: 19555,
+      bind: "::1",
+      env: { PI_WS_PORT: "19444", PI_WS_BIND: "0.0.0.0" },
+    });
+    assert.equal(optsWin.port, 19555);
+    assert.equal(optsWin.bind, "::1");
+    assert.equal(optsWin.httpBase, "http://[::1]:19555");
   });
 });
 
@@ -724,6 +757,230 @@ describe("createWsHubDiscordBridge live integration", () => {
       "live turn delivered after replay",
     );
   });
+
+  it("clears entry.replaying on cached entries upon disconnect so live turns resume after reconnect", async () => {
+    const server = await startPiWsServer({
+      port: 0,
+      bind: "127.0.0.1",
+      lockfilePath: null,
+      isLocalClient: () => true,
+    });
+    servers.push(server);
+    attachTestRuntimeDomain(server);
+
+    const liveEvents: Array<{ sessionId: string; event: any }> = [];
+    const warnings: Array<{ msg: string; payload: any }> = [];
+    const bridge = createWsHubDiscordBridge({
+      url: `http://127.0.0.1:${server.port}`,
+      piEventHooks: [(sessionId, event) => liveEvents.push({ sessionId, event })],
+      reconnect: false,
+      log: {
+        debug: () => {},
+        info: () => {},
+        warn: (msg: string, payload?: any) => warnings.push({ msg, payload }),
+        error: () => {},
+      },
+    });
+    bridges.push(bridge);
+    bridge.start();
+    await waitFor(() => bridge.isConnected(), 3000, "bridge connect");
+
+    const peer = createWsHubClient({
+      url: `ws://127.0.0.1:${server.port}/ws/peer`,
+      reconnect: false,
+      hello: {
+        sessionId: "peer-replay-disc",
+        project: "pi-config",
+        cwd: "/tmp/pi-config",
+        capabilities: ["session", "runtime"],
+      },
+    });
+    peerClients.push(peer);
+    let welcomed = false;
+    peer.onWelcome(() => { welcomed = true; });
+    peer.connect();
+    await waitFor(() => welcomed, 3000, "peer welcome");
+    await waitFor(() => Boolean(bridge.getClient("peer-replay-disc")), 3000, "bridge session joined");
+
+    // Start replay and do NOT send replay_end before hub drops.
+    peer.send({
+      type: "event",
+      domain: "runtime",
+      event: "pi.frame",
+      sessionId: "peer-replay-disc",
+      payload: { type: "replay_start" },
+      ts: new Date().toISOString(),
+    });
+    await waitFor(() => bridge.getClient("peer-replay-disc")?.replaying === true, 3000, "entry.replaying true");
+
+    // Stop server to trigger onDisconnect while entry.replaying is true.
+    await server.stop();
+    await waitFor(() => !bridge.isConnected(), 3000, "bridge disconnect");
+    await waitFor(() => bridge.getClient("peer-replay-disc")?.replaying === false, 3000, "entry.replaying cleared");
+
+    // Outage warning includes /pi-ws start guidance.
+    assert.ok(
+      warnings.some((w) => String(w.payload?.hint ?? "").includes("/pi-ws start")),
+      `expected warn with /pi-ws start guidance, got: ${JSON.stringify(warnings)}`,
+    );
+
+    // refreshSessions while hub is down also warns with /pi-ws start.
+    const warnCountBefore = warnings.length;
+    await bridge.refreshSessions();
+    assert.ok(
+      warnings.slice(warnCountBefore).some((w) => String(w.payload?.hint ?? "").includes("/pi-ws start")),
+      "expected refreshSessions outage warn with /pi-ws start",
+    );
+  });
+});
+
+function withMockedDiscordJs<T>(
+  opts: {
+    channels?: Record<string, any>;
+    onCreateClient?: (client: any) => void;
+  },
+  fn: (clients: any[]) => T,
+): T {
+  const require_ = createRequire(import.meta.url);
+  const discordJsPath = require_.resolve("discord.js");
+  const prevCache = (require_.cache as any)[discordJsPath];
+  const built: any[] = [];
+
+  class MockDiscordClient extends EventEmitter {
+    user = { id: "bot-user" };
+    guilds = { cache: new Map() };
+    channels = {
+      fetch: async (id: string) => opts.channels?.[id] ?? null,
+    };
+    constructor() {
+      super();
+      built.push(this);
+      opts.onCreateClient?.(this);
+    }
+    login = async () => {};
+    destroy = () => {};
+  }
+
+  const anyBuilder = () => {
+    const proxy: any = new Proxy(
+      { toJSON: () => ({}) },
+      { get: (t, k) => (k in t ? (t as any)[k] : () => proxy) },
+    );
+    return proxy;
+  };
+
+  (require_.cache as any)[discordJsPath] = {
+    id: discordJsPath,
+    filename: discordJsPath,
+    loaded: true,
+    exports: new Proxy({}, {
+      get: (_t, name) => {
+        if (name === "Client") return MockDiscordClient;
+        if (name === "GatewayIntentBits" || name === "Partials" || name === "MessageFlags" || name === "ThreadAutoArchiveDuration") {
+          return new Proxy({}, { get: (_e, key) => String(key) });
+        }
+        if (name === "REST") {
+          return class {
+            setToken() { return this; }
+            put = async () => [];
+          };
+        }
+        if (name === "Routes") {
+          return {
+            applicationCommands: () => "/cmds",
+            applicationGuildCommands: () => "/guild-cmds",
+          };
+        }
+        return class { constructor() { return anyBuilder(); } };
+      },
+    }),
+  };
+
+  try {
+    return fn(built);
+  } finally {
+    if (prevCache) (require_.cache as any)[discordJsPath] = prevCache;
+    else delete (require_.cache as any)[discordJsPath];
+  }
+}
+
+describe("setupDiscordBot wsHub isolation and thread scoping", () => {
+  it("never falls back to piClients or getActiveSessions when wsHub init fails", () => {
+    const tmp = makeTmpDir("discord-no-fallback-");
+    const piClients = new Map<string, any>([
+      ["legacy-s1", { session: { sessionId: "legacy-s1", active: true, cwd: "/work" }, ws: { send: () => { throw new Error("must not send to legacy piClients"); } }, replaying: false }],
+    ]);
+    let legacyGetActiveCalled = false;
+
+    withMockedDiscordJs({}, () => {
+      const handle = setupDiscordBot({
+        piClients,
+        getActiveSessions: () => {
+          legacyGetActiveCalled = true;
+          return [{ sessionId: "legacy-s1", active: true, cwd: "/work" }];
+        },
+        homeDir: tmp,
+        env: {
+          HOME: tmp,
+          DISCORD_BOT_TOKEN: "tok",
+          DISCORD_GUILD_ID: "g-1",
+          DISCORD_ALLOWED_USERS: "u-1",
+          // Invalid protocol forces wsBridge init failure
+          PI_WS_URL: "ftp://invalid-hub:19192",
+        },
+        wsHub: { url: "ftp://invalid-hub:19192", reconnect: false },
+      });
+      try {
+        const status = handle.getStatus();
+        assert.equal(status.enabled, true);
+        assert.equal(legacyGetActiveCalled, false);
+        assert.deepEqual(status.mappedSessions, []);
+      } finally {
+        handle.stop?.();
+      }
+    });
+  });
+
+  it("never wires opts.piEventHooks simultaneously with wsHub", () => {
+    const tmp = makeTmpDir("discord-no-double-hooks-");
+    const externalHooks: Array<(sessionId: string, event: any) => void> = [];
+    const bridgeHooks: Array<(sessionId: string, event: any) => void> = [];
+    const fakeBridge: WsHubDiscordBridge = {
+      getClient: () => undefined,
+      getMergedClients: () => new Map(),
+      getActiveSessions: () => [],
+      sendCommand: () => false,
+      sendPrompt: () => false,
+      sendUiResponse: () => false,
+      start: () => {},
+      stop: () => {},
+      isConnected: () => false,
+      refreshSessions: async () => [],
+      getTarget: () => resolvePiWsHubTarget({ homeDir: tmp, env: {} }),
+      wsClient: {} as WsHubClient,
+      piEventHooks: bridgeHooks,
+    };
+
+    withMockedDiscordJs({}, () => {
+      const handle = setupDiscordBot({
+        piEventHooks: externalHooks,
+        wsHub: fakeBridge,
+        homeDir: tmp,
+        env: {
+          HOME: tmp,
+          DISCORD_BOT_TOKEN: "tok",
+          DISCORD_GUILD_ID: "g-1",
+          DISCORD_ALLOWED_USERS: "u-1",
+        },
+      });
+      try {
+        assert.equal(externalHooks.length, 0, "opts.piEventHooks must not receive listeners when wsHub is active");
+        assert.ok(bridgeHooks.length > 0, "wsHub.piEventHooks must receive the Discord bot listeners");
+      } finally {
+        handle.stop?.();
+      }
+    });
+  });
 });
 
 describe("scripts/pidash-discord standalone helpers", () => {
@@ -748,29 +1005,93 @@ describe("scripts/pidash-discord standalone helpers", () => {
 
   it("returns disabled handle cleanly when discord.env is absent", () => {
     const tmp = makeTmpDir("discord-standalone-");
-    const prevHome = process.env.HOME;
-    const prevToken = process.env.DISCORD_BOT_TOKEN;
-    const prevGuild = process.env.DISCORD_GUILD_ID;
-    const prevEnvFile = process.env.PIDASH_DISCORD_ENV_FILE;
-    try {
-      process.env.HOME = tmp;
-      delete process.env.DISCORD_BOT_TOKEN;
-      delete process.env.DISCORD_GUILD_ID;
-      delete process.env.PIDASH_DISCORD_ENV_FILE;
+    const handle = startStandaloneDiscordBot({
+      homeDir: tmp,
+      env: { HOME: tmp },
+      wsHub: false,
+    });
+    const status = handle.getStatus();
+    assert.equal(status.enabled, false);
+    assert.equal(status.mode, "disabled");
+  });
 
-      const handle = startStandaloneDiscordBot({ homeDir: tmp, wsHub: false });
-      const status = handle.getStatus();
-      assert.equal(status.enabled, false);
-      assert.equal(status.mode, "disabled");
-    } finally {
-      if (prevHome === undefined) delete process.env.HOME;
-      else process.env.HOME = prevHome;
-      if (prevToken === undefined) delete process.env.DISCORD_BOT_TOKEN;
-      else process.env.DISCORD_BOT_TOKEN = prevToken;
-      if (prevGuild === undefined) delete process.env.DISCORD_GUILD_ID;
-      else process.env.DISCORD_GUILD_ID = prevGuild;
-      if (prevEnvFile === undefined) delete process.env.PIDASH_DISCORD_ENV_FILE;
-      else process.env.PIDASH_DISCORD_ENV_FILE = prevEnvFile;
-    }
+  it("forwards env and homeDir into Discord config resolution without mutating process.env", () => {
+    const tmp = makeTmpDir("discord-standalone-env-");
+    const prevGuild = process.env.DISCORD_GUILD_ID;
+    const prevToken = process.env.DISCORD_BOT_TOKEN;
+    const envDir = path.join(tmp, ".pi");
+    fs.mkdirSync(envDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(envDir, "discord.env"),
+      "DISCORD_BOT_TOKEN=file-tok\nDISCORD_GUILD_ID=guild-from-homedir\nDISCORD_ALLOWED_USERS=u1\n", // pragma: allowlist secret — synthetic test fixture
+      "utf8",
+    );
+
+    withMockedDiscordJs({}, () => {
+      const handle = startStandaloneDiscordBot({
+        homeDir: tmp,
+        env: { HOME: tmp },
+        wsHub: false,
+      });
+      try {
+        const status = handle.getStatus();
+        assert.equal(status.enabled, true);
+        assert.equal(status.guildId, "guild-from-homedir");
+        assert.equal(process.env.DISCORD_GUILD_ID, prevGuild);
+        assert.equal(process.env.DISCORD_BOT_TOKEN, prevToken);
+      } finally {
+        handle.stop?.();
+      }
+    });
+  });
+
+  it("aborts standalone startup when another active Discord bot or PiDash owns the same config", () => {
+    const tmp = makeTmpDir("discord-standalone-dup-");
+    const piDir = path.join(tmp, ".pi");
+    fs.mkdirSync(piDir, { recursive: true });
+    const envFile = path.join(piDir, "discord.env");
+    fs.writeFileSync(
+      envFile,
+      "DISCORD_BOT_TOKEN=file-tok\nDISCORD_GUILD_ID=guild-dup\nDISCORD_ALLOWED_USERS=u1\n", // pragma: allowlist secret — synthetic test fixture
+      "utf8",
+    );
+
+    // 1. Active discord-bot.lock owned by a live process with the same guildId
+    fs.writeFileSync(
+      path.join(piDir, DISCORD_BOT_LOCKFILE_NAME),
+      JSON.stringify({ pid: process.pid, mode: "pidash", guildId: "guild-dup", envFile }),
+      "utf8",
+    );
+    assert.throws(
+      () => startStandaloneDiscordBot({ homeDir: tmp, env: { HOME: tmp }, wsHub: false }),
+      /Refusing to start standalone Discord bot/,
+    );
+
+    // 2. Active pidash.lock owned by a live PiDash daemon
+    fs.unlinkSync(path.join(piDir, DISCORD_BOT_LOCKFILE_NAME));
+    fs.writeFileSync(
+      path.join(piDir, "pidash.lock"),
+      JSON.stringify({ pid: process.pid, port: 19190, bind: "127.0.0.1" }),
+      "utf8",
+    );
+    assert.throws(
+      () => startStandaloneDiscordBot({ homeDir: tmp, env: { HOME: tmp }, wsHub: false }),
+      /Refusing to start standalone Discord bot/,
+    );
+
+    // 3. Explicit allowDuplicate bypasses the guard for tests
+    withMockedDiscordJs({}, () => {
+      const handle = startStandaloneDiscordBot({
+        homeDir: tmp,
+        env: { HOME: tmp },
+        allowDuplicate: true,
+        wsHub: false,
+      });
+      try {
+        assert.equal(handle.getStatus().enabled, true);
+      } finally {
+        handle.stop?.();
+      }
+    });
   });
 });

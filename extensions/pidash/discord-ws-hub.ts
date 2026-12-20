@@ -20,7 +20,7 @@ import {
   parseBindAddress,
   resolveLocalProbeHost,
 } from "../shared/lan-host.ts";
-import { createLogger } from "../shared/logger.ts";
+import { createLogger, type Logger } from "../shared/logger.ts";
 import {
   applyTranscriptEvent,
   type TranscriptRefs,
@@ -136,6 +136,7 @@ export interface WsHubDiscordBridgeOptions extends ResolvePiWsHubTargetOptions {
   httpTimeoutMs?: number;
   rpcTimeoutMs?: number;
   heartbeatMs?: number;
+  log?: Pick<Logger, "debug" | "info" | "warn" | "error">;
 }
 
 export interface WsHubDiscordBridge {
@@ -409,16 +410,16 @@ export function resolvePiWsHubTarget(opts: ResolvePiWsHubTargetOptions = {}): Pi
   }
 
   const port =
-    lock?.port ??
     parseValidPort(opts.port) ??
     parseValidPort(env.PI_WS_PORT) ??
+    lock?.port ??
     parseValidPort(readSettingSafe(cwd, "pi_ws_port")) ??
     DEFAULT_PI_WS_PORT;
 
   const bind =
-    lock?.bind ??
     parseBindAddress(opts.bind) ??
     parseBindAddress(env.PI_WS_BIND) ??
+    lock?.bind ??
     parseBindAddress(readSettingSafe(cwd, "pi_ws_bind")) ??
     DEFAULT_BIND_ADDRESS;
 
@@ -629,6 +630,7 @@ function applySessionPatch(
 }
 
 export function createWsHubDiscordBridge(opts: WsHubDiscordBridgeOptions = {}): WsHubDiscordBridge {
+  const bridgeLog = opts.log ?? log;
   const target = resolvePiWsHubTarget(opts);
   const piEventHooks = opts.piEventHooks ?? [];
   const wsSessions = new Map<string, WsHubSessionEntry>();
@@ -800,7 +802,16 @@ export function createWsHubDiscordBridge(opts: WsHubDiscordBridgeOptions = {}): 
     }
 
     if (!wsClient.isConnected() || !wsSessions.has(sessionId)) {
-      log.debug("ws_hub_command_dropped_disconnected", { sessionId, command: raw || "command" });
+      if (!wsClient.isConnected()) {
+        bridgeLog.warn("ws_hub_command_dropped_disconnected", {
+          sessionId,
+          command: raw || "command",
+          url: target.wsClientUrl,
+          hint: "Run /pi-ws start to start pi-ws-server",
+        });
+      } else {
+        bridgeLog.debug("ws_hub_command_dropped_unknown_session", { sessionId, command: raw || "command" });
+      }
       return false;
     }
 
@@ -860,7 +871,15 @@ export function createWsHubDiscordBridge(opts: WsHubDiscordBridgeOptions = {}): 
     if (client?.session?.subagentChild === true) return false;
 
     if (!wsClient.isConnected() || !wsSessions.has(sessionId)) {
-      log.debug("ws_hub_prompt_dropped_disconnected", { sessionId });
+      if (!wsClient.isConnected()) {
+        bridgeLog.warn("ws_hub_prompt_dropped_disconnected", {
+          sessionId,
+          url: target.wsClientUrl,
+          hint: "Run /pi-ws start to start pi-ws-server",
+        });
+      } else {
+        bridgeLog.debug("ws_hub_prompt_dropped_unknown_session", { sessionId });
+      }
       return false;
     }
 
@@ -885,7 +904,15 @@ export function createWsHubDiscordBridge(opts: WsHubDiscordBridgeOptions = {}): 
 
   function sendUiResponse(sessionId: string, payload: Record<string, unknown>): boolean {
     if (!wsClient.isConnected() || !wsSessions.has(sessionId)) {
-      log.debug("ws_hub_ui_dropped_disconnected", { sessionId });
+      if (!wsClient.isConnected()) {
+        bridgeLog.warn("ws_hub_ui_dropped_disconnected", {
+          sessionId,
+          url: target.wsClientUrl,
+          hint: "Run /pi-ws start to start pi-ws-server",
+        });
+      } else {
+        bridgeLog.debug("ws_hub_ui_dropped_unknown_session", { sessionId });
+      }
       return false;
     }
     const wire: Record<string, unknown> = { ...payload, sessionId };
@@ -923,10 +950,12 @@ export function createWsHubDiscordBridge(opts: WsHubDiscordBridgeOptions = {}): 
     }
 
     if (!records) {
-      log.debug("ws_hub_refresh_sessions_unavailable", {
+      bridgeLog.warn("ws_hub_refresh_sessions_unavailable", {
+        url: target.httpBase,
         httpOk: httpRes.ok,
         status: httpRes.status,
         error: httpRes.ok ? null : httpRes.error,
+        hint: "Run /pi-ws start to start pi-ws-server",
       });
       return Array.from(wsSessions.values(), (entry) => entry.session);
     }
@@ -1180,6 +1209,15 @@ export function createWsHubDiscordBridge(opts: WsHubDiscordBridgeOptions = {}): 
 
   wsClient.onDisconnect(() => {
     replayingSessions.clear();
+    for (const entry of wsSessions.values()) {
+      entry.replaying = false;
+    }
+    if (started) {
+      bridgeLog.warn("ws_hub_disconnected", {
+        url: target.wsClientUrl,
+        hint: "Run /pi-ws start to start or restart pi-ws-server",
+      });
+    }
   });
 
   wsClient.onEvent((ev) => {

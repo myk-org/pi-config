@@ -3582,11 +3582,12 @@ export function formatWorkThreadThinking(
 export interface TurnWorkThreadPort {
   /** Start a Public Thread attached directly to an existing message in the session channel. */
   startThreadFromMessage: (channelId: string, messageId: string, name: string) => Promise<{ threadId: string }>;
-  /** Send a compact starter message in the session channel and start a Public Thread on it (or reuse an active Work Thread with `messageId: null`). */
+  /** Send a compact starter message in the session channel and start a Public Thread on it (or reuse the current turn's matching Work Thread with `messageId: null`). */
   sendStarterAndStartThread: (
     channelId: string,
     starterText: string,
     name: string,
+    anchorMessageId?: string | null,
   ) => Promise<{ messageId: string | null; threadId: string }>;
   /** Post a formatted message inside the turn's Public Thread. */
   sendThreadMessage: (threadId: string, text: string) => Promise<void>;
@@ -3799,7 +3800,12 @@ export function createTurnWorkThreadManager(port: TurnWorkThreadPort): TurnWorkT
 
       if (state.cancelled) return null;
       try {
-        const started = await port.sendStarterAndStartThread(state.channelId, DEFAULT_WORK_STARTER_TEXT, name);
+        const started = await port.sendStarterAndStartThread(
+          state.channelId,
+          DEFAULT_WORK_STARTER_TEXT,
+          name,
+          state.anchorMessageId,
+        );
         state.starterMessageId = started.messageId ?? null;
         state.threadId = started.threadId;
         rememberThread(started.threadId);

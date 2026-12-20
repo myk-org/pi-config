@@ -62,12 +62,17 @@ def _install_nfs_traps(monkeypatch: pytest.MonkeyPatch, prefix: str = "/mnt/nfs/
     real_stat = os.stat
     real_resolve = Path.resolve
     real_open = os.open
+
+    def _hits_mount(p: Any) -> bool:
+        s = str(p)
+        return s == prefix or s.startswith(prefix + "/")
+
     monkeypatch.setattr(
         os,
         "stat",
         lambda p, *a, **k: (
             (_ for _ in ()).throw(AssertionError(f"os.stat touched unreachable NFS path: {p}"))
-            if str(p).startswith(prefix)
+            if _hits_mount(p)
             else real_stat(p, *a, **k)
         ),
     )
@@ -76,7 +81,7 @@ def _install_nfs_traps(monkeypatch: pytest.MonkeyPatch, prefix: str = "/mnt/nfs/
         "resolve",
         lambda self, *a, **k: (
             (_ for _ in ()).throw(AssertionError(f"Path.resolve touched unreachable NFS path: {self}"))
-            if str(self).startswith(prefix)
+            if _hits_mount(self)
             else real_resolve(self, *a, **k)
         ),
     )
@@ -85,7 +90,7 @@ def _install_nfs_traps(monkeypatch: pytest.MonkeyPatch, prefix: str = "/mnt/nfs/
         "open",
         lambda p, *a, **k: (
             (_ for _ in ()).throw(AssertionError(f"os.open touched unreachable NFS path: {p}"))
-            if str(p).startswith(prefix)
+            if _hits_mount(p)
             else real_open(p, *a, **k)
         ),
     )

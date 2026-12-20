@@ -1951,9 +1951,19 @@ def test_statuspage_html_rewrites_loopback_daemon_links_to_browser_hostname() ->
 
 
 def test_collect_daemons_fallback_preserves_pidiff_bind(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Fallback /api/sessions diffPort retains pidiff.bind reported by /api/daemons."""
+    """Fallback pidiff lockfile probe retains pidiff.bind reported by /api/daemons."""
     repo_dir = tmp_path / "repo"
     repo_dir.mkdir()
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.delenv("PI_PIDIFF_LOCKFILE", raising=False)
+    lock_dir = tmp_path / ".pi"
+    lock_dir.mkdir(parents=True, exist_ok=True)
+    (lock_dir / "pidiff-server.lock").write_text(json.dumps({"port": 19290, "bind": "0.0.0.0"}), encoding="utf-8")
+    monkeypatch.setattr(
+        sp,
+        "_probe_pidiff_health",
+        lambda port, _bind=None, **_kw: {"status": "ok", "port": port, "bind": "0.0.0.0"},
+    )
     monkeypatch.setattr(
         sp,
         "_fetch_pidash_json",
@@ -1962,8 +1972,7 @@ def test_collect_daemons_fallback_preserves_pidiff_bind(tmp_path: Path, monkeypa
             "pidiff": {"running": False, "healthy": False, "port": None, "bind": "127.0.0.1"},
         },
     )
-    sessions = [{"active": True, "cwd": str(repo_dir.resolve()), "diffPort": 19290}]
-    daemons = sp.collect_daemons(str(repo_dir), sessions_data=sessions)
+    daemons = sp.collect_daemons(str(repo_dir))
     assert daemons is not None
     assert daemons["pidiff"]["port"] == 19290
     assert daemons["pidiff"]["bind"] == "127.0.0.1"
