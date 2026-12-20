@@ -641,6 +641,36 @@ describe("COMS peer spawn no-self-cap & hub-backed slot waitlist (#1832, #1934)"
     );
   });
 
+  it("serializes hub register and cancel so a slow register cannot leave an abandoned waiter", async () => {
+    const ops: string[] = [];
+    let releaseSlowRegister!: () => void;
+    const slowRegisterGate = new Promise<void>((r) => { releaseSlowRegister = r; });
+
+    const waitlist = createPeerSlotWaitlist({
+      checkCapacity: () => ({ available: false, activeCount: 1, maxPeers: 1 }),
+      registerWaiter: async () => {
+        ops.push("register:start");
+        await slowRegisterGate;
+        ops.push("register:end");
+      },
+      cancelWaiter: async () => {
+        ops.push("cancel");
+      },
+      onSlotAvailable: () => {},
+      debounceMs: 50,
+      pollIntervalMs: 5_000,
+    });
+
+    waitlist.tagWaiting("peer-race");
+    // Let registerWaiter start before clearing
+    await new Promise((r) => setTimeout(r, 15));
+    waitlist.clear();
+    releaseSlowRegister();
+    await waitFor(() => ops.includes("cancel"));
+    assert.deepEqual(ops, ["register:start", "register:end", "cancel"]);
+    waitlist.dispose();
+  });
+
   it("includes spawnWaiters and waitingForSlot fields on buildPidashComsPeersPayload", () => {
     const payload = buildPidashComsPeersPayload({
       rows: [],

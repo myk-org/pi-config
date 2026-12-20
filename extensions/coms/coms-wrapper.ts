@@ -31,6 +31,7 @@ import {
     registerWsHubSpawnWaiter,
     releaseWsHubAutostartLease,
     releaseWsHubSpawnSlot,
+    renewWsHubAutostartLease,
     reserveWsHubSpawnSlot,
     resolveComsDir,
     setWsHubSupervisionSession,
@@ -175,7 +176,13 @@ async function acquireAutoStartProjectLock(
         }
         if (res.acquired && res.token) {
             const token = res.token;
+            const renewIntervalMs = Math.max(1_000, Math.floor(leaseTtlMs / 3));
+            const renewTimer = setInterval(() => {
+                void renewWsHubAutostartLease({ project, token, ttlMs: leaseTtlMs }, wsOpts).catch(() => {});
+            }, renewIntervalMs);
+            renewTimer.unref?.();
             return async () => {
+                clearInterval(renewTimer);
                 try {
                     await releaseWsHubAutostartLease({ project, token }, wsOpts);
                 } catch { /* best-effort */ }

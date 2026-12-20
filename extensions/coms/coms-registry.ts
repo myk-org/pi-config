@@ -444,6 +444,19 @@ export async function acquireWsHubAutostartLease(
 	};
 }
 
+export async function renewWsHubAutostartLease(
+	params: { project: string; token: string; ttlMs?: number },
+	opts?: WsHubComsConnectionOpts,
+): Promise<boolean> {
+	const res = await wsHubHttpJson<{ ok?: boolean; renewed?: boolean }>(
+		"POST",
+		"/api/coms/autostart/renew",
+		params,
+		opts,
+	);
+	return Boolean(res && res.status === 200 && res.body?.renewed);
+}
+
 export async function releaseWsHubAutostartLease(
 	params: { project: string; token: string },
 	opts?: WsHubComsConnectionOpts,
@@ -485,7 +498,7 @@ export async function setWsHubSupervisionSession(
 		params,
 		opts,
 	);
-	return Boolean(res && res.status === 200 && res.body?.ok);
+	return Boolean(res && res.status === 200 && res.body?.ok && res.body?.updated === true);
 }
 
 export async function markWsHubSupervisionStopped(

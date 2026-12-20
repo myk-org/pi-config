@@ -836,6 +836,10 @@ export async function startPidashServer(opts: StartPidashServerOptions = {}): Pr
         }, delayMs);
         if (typeof comsHydrateRetryTimer.unref === "function") comsHydrateRetryTimer.unref();
       } else {
+        liveComsPeers.clear();
+        comsSupervisionRecords = [];
+        comsSpawnSlots = [];
+        comsSpawnWaiters = [];
         serverLog.warn("hub_coms_peers_hydrate_failed_exhausted", {
           attempts: attempt,
           maxRetries: MAX_HYDRATE_RETRIES,
@@ -1218,6 +1222,10 @@ export async function startPidashServer(opts: StartPidashServerOptions = {}): Pr
   hubClient.onEvent(handleRuntimeEvent);
   hubClient.onDisconnect(() => {
     hubHasComs = false;
+    liveComsPeers.clear();
+    comsSupervisionRecords = [];
+    comsSpawnSlots = [];
+    comsSpawnWaiters = [];
     hydrateGeneration++;
     clearHydrateRetry();
     activeComsFetchTouched = null;

@@ -1336,42 +1336,56 @@ export function createPeerSlotWaitlist(options: PeerSlotWaitlistOptions): PeerSl
   let pollTimer: ReturnType<typeof setInterval> | null = null;
   let waiterSessionId: string | null = null;
   let registeredOnHub = false;
+  let hubSyncGen = 0;
+  let hubSyncChain: Promise<void> = Promise.resolve();
+
+  const enqueueHubSync = (fn: () => Promise<void>): void => {
+    hubSyncChain = hubSyncChain.then(fn, fn);
+  };
 
   const syncWaiterToHub = (): void => {
     if (!options.registerWaiter) return;
     const sessionId = waiterSessionId ?? sanitizePeerText((options.getSessionId?.() ?? "").trim(), 128);
     if (sessionId) waiterSessionId = sessionId;
     registeredOnHub = true;
+    const gen = ++hubSyncGen;
     const payload = {
       token: waiterToken,
       ...(waiterSessionId ? { sessionId: waiterSessionId } : {}),
       pending: [...pendingEntries.values()].map(toPublicPendingMetadata),
     };
-    void Promise.resolve()
-      .then(() => options.registerWaiter?.(payload))
-      .catch((err: unknown) => {
+    enqueueHubSync(async () => {
+      // Skip stale register if a newer register or cancel already superseded it.
+      if (gen !== hubSyncGen || disposed || !waiting) return;
+      try {
+        await options.registerWaiter?.(payload);
+      } catch (err: unknown) {
         logger.warn("coms_peer_slot_waiter_register_failed", {
           token: waiterToken,
           error: err instanceof Error ? err.message : String(err),
         });
-      });
+      }
+    });
   };
 
   const cancelWaiterOnHub = (): void => {
     waiterSessionId = null;
+    hubSyncGen++;
     if (!registeredOnHub || !options.cancelWaiter) {
       registeredOnHub = false;
       return;
     }
     registeredOnHub = false;
-    void Promise.resolve()
-      .then(() => options.cancelWaiter?.(waiterToken))
-      .catch((err: unknown) => {
+    enqueueHubSync(async () => {
+      try {
+        await options.cancelWaiter?.(waiterToken);
+      } catch (err: unknown) {
         logger.warn("coms_peer_slot_waiter_cancel_failed", {
           token: waiterToken,
           error: err instanceof Error ? err.message : String(err),
         });
-      });
+      }
+    });
   };
 
   const stopHandles = (): void => {

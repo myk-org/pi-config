@@ -6390,17 +6390,28 @@ Do not respond to this message.`;
 		};
 		try {
 			if (wsHubClient?.isConnected()) {
-				await wsHubClient.rpc("coms", "supervision.set_session", payload, { timeoutMs: 2_000 });
-				log.debug("rpc_shutdown_session_persisted", { name: ident.name, project: ident.project, via: "ws" });
+				const res = await wsHubClient.rpc<{ ok?: boolean; updated?: boolean }>(
+					"coms",
+					"supervision.set_session",
+					payload,
+					{ timeoutMs: 2_000 },
+				);
+				if (res?.updated === true) {
+					log.debug("rpc_shutdown_session_persisted", { name: ident.name, project: ident.project, via: "ws" });
+				} else {
+					log.warn("rpc_shutdown_session_not_persisted", { name: ident.name, project: ident.project, via: "ws" });
+				}
 				return;
 			}
-			const ok = await setWsHubSupervisionSession(payload, {
+			const updated = await setWsHubSupervisionSession(payload, {
 				wsHubUrl: options.wsHubUrl,
 				wsHubToken: options.wsHubToken,
 				timeoutMs: 1_500,
 			});
-			if (ok) {
+			if (updated) {
 				log.debug("rpc_shutdown_session_persisted", { name: ident.name, project: ident.project, via: "http" });
+			} else {
+				log.warn("rpc_shutdown_session_not_persisted", { name: ident.name, project: ident.project, via: "http" });
 			}
 		} catch (err) {
 			log.warn("rpc_shutdown_session_persist_failed", {

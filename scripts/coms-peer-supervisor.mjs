@@ -705,32 +705,80 @@ function computeGraceTimeoutMs(totalMs) {
 const startedAt = new Date().toISOString();
 const supervisorSlotToken = `sup-${process.pid}-${crypto.randomBytes(4).toString("hex")}`;
 let supervisorSlotReserved = false;
+let supervisorSlotCancelled = false;
+let supervisorSlotPromise = null;
+let supervisorSlotRenewTimer = null;
 let cachedWsHubTarget = null;
 
-async function getLocalWsHubTarget() {
-  if (cachedWsHubTarget) return cachedWsHubTarget;
+async function getLocalWsHubTarget(forceRefresh = false) {
+  if (!forceRefresh && cachedWsHubTarget) return cachedWsHubTarget;
   const target = await resolveHostPiWsTarget({ homeDir: os.homedir(), env: process.env, timeoutMs: 800 });
-  if (target) cachedWsHubTarget = target;
-  return target;
+  cachedWsHubTarget = target || null;
+  return cachedWsHubTarget;
 }
 
-async function writeSupervisorStartupSlot() {
-  try {
-    const target = await getLocalWsHubTarget();
-    if (!target) return;
-    const slot = await reserveHostPiWsSpawnSlot(target, {
-      name: cname,
-      project,
-      ownerPid: process.pid,
-      token: supervisorSlotToken,
-    });
-    if (slot) supervisorSlotReserved = true;
-  } catch (error) {
-    log.debug("startup_slot_reserve_failed", { cname, project, error: error?.message ?? String(error) });
+function stopStartupSlotRenewTimer() {
+  if (supervisorSlotRenewTimer) {
+    clearInterval(supervisorSlotRenewTimer);
+    supervisorSlotRenewTimer = null;
   }
 }
 
+async function writeSupervisorStartupSlot() {
+  if (supervisorSlotCancelled || stateRecordWritten) return;
+  const run = (async () => {
+    try {
+      const target = await getLocalWsHubTarget();
+      if (!target || supervisorSlotCancelled || stateRecordWritten) return;
+      const slot = await reserveHostPiWsSpawnSlot(target, {
+        name: cname,
+        project,
+        ownerPid: process.pid,
+        token: supervisorSlotToken,
+      });
+      if (!slot) return;
+      if (supervisorSlotCancelled || stateRecordWritten) {
+        // State record was already published or supervisor began exiting while reserve was in flight.
+        await releaseHostPiWsSpawnSlot(target, { token: supervisorSlotToken }).catch(() => {});
+        return;
+      }
+      supervisorSlotReserved = true;
+      if (!supervisorSlotRenewTimer) {
+        supervisorSlotRenewTimer = setInterval(() => {
+          if (supervisorSlotCancelled || stateRecordWritten || !supervisorSlotReserved) {
+            stopStartupSlotRenewTimer();
+            return;
+          }
+          void getLocalWsHubTarget()
+            .then((t) =>
+              t
+                ? reserveHostPiWsSpawnSlot(t, {
+                    name: cname,
+                    project,
+                    ownerPid: process.pid,
+                    token: supervisorSlotToken,
+                  })
+                : null,
+            )
+            .catch(() => {});
+        }, 60_000);
+        supervisorSlotRenewTimer.unref?.();
+      }
+    } catch (error) {
+      log.debug("startup_slot_reserve_failed", { cname, project, error: error?.message ?? String(error) });
+    }
+  })();
+  supervisorSlotPromise = run;
+  await run;
+  if (supervisorSlotPromise === run) supervisorSlotPromise = null;
+}
+
 async function clearSupervisorStartupSlot() {
+  supervisorSlotCancelled = true;
+  stopStartupSlotRenewTimer();
+  if (supervisorSlotPromise) {
+    try { await supervisorSlotPromise; } catch { /* ignore */ }
+  }
   if (!supervisorSlotReserved) return;
   supervisorSlotReserved = false;
   try {
@@ -760,23 +808,42 @@ async function writeStateRecord(baseFields, extra = {}) {
     ...baseFields,
     ...extra,
   };
-  try {
-    const target = await getLocalWsHubTarget();
-    if (target) {
-      const res = await upsertHostPiWsSupervisionRecord(target, {
-        record: state,
-        checkOwnerPid: process.pid,
-        stateRecordWritten,
-        preserveSession: true,
-      });
-      if (res?.ok && res.owned !== false) {
-        stateRecordWritten = true;
-        await clearSupervisorStartupSlot();
+  let lastTarget = null;
+  let lastError = null;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      const target = await getLocalWsHubTarget(attempt > 0);
+      lastTarget = target;
+      if (target) {
+        const res = await upsertHostPiWsSupervisionRecord(target, {
+          record: state,
+          checkOwnerPid: process.pid,
+          stateRecordWritten,
+          preserveSession: true,
+        });
+        if (res?.ok) {
+          if (res.owned !== false) {
+            stateRecordWritten = true;
+            await clearSupervisorStartupSlot();
+          } else {
+            log.info("state_upsert_skipped_not_owner", { cname, project });
+          }
+          return state;
+        }
       }
+    } catch (error) {
+      lastError = error?.message ?? String(error);
     }
-  } catch (error) {
-    log.warn("state_upsert_failed", { cname, project, error: error?.message ?? String(error) });
+    if (attempt === 0) {
+      await new Promise((r) => setTimeout(r, 150));
+    }
   }
+  log.warn("state_upsert_unavailable", {
+    cname,
+    project,
+    hasTarget: Boolean(lastTarget),
+    ...(lastError ? { error: lastError } : {}),
+  });
   return state;
 }
 

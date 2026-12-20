@@ -445,6 +445,7 @@ export function createComsHandler(opts: ComsHandlerOptions): ComsDomainHandler {
   const spawnWaiters = new Map<string, ComsSpawnWaiterRecord>();
   const autostartLeases = new Map<string, ComsAutostartLeaseRecord>();
   const supervisionRecords = new Map<string, ComsSupervisionRecord>();
+  let slotExpiryTimer: ReturnType<typeof setTimeout> | null = null;
 
   function requirePeerCaller(ctx: WsHubRpcContext, action: string): string {
     if (ctx.callerRole !== "peer" || !ctx.callerSessionId) {
@@ -453,10 +454,43 @@ export function createComsHandler(opts: ComsHandlerOptions): ComsDomainHandler {
     return ctx.callerSessionId;
   }
 
-  function requireLocalCaller(ctx: WsHubRpcContext, action: string): void {
-    if (ctx.remoteCaller) {
-      throw makeRpcError("unauthorized", `${action} is restricted to loopback/local callers`);
+  function isSupervisedPeerCaller(ctx: WsHubRpcContext): boolean {
+    if (ctx.token?.role === "peer") return true;
+    const sid = ctx.callerSessionId;
+    if (!sid) return false;
+    const card = peersBySession.get(sid)?.card;
+    const base = baseSessions.get(sid);
+    return Boolean(card?.supervised || base?.supervised);
+  }
+
+  function requireInteractiveOrHostCaller(ctx: WsHubRpcContext, action: string): void {
+    if (ctx.remoteCaller || isSupervisedPeerCaller(ctx)) {
+      throw makeRpcError("unauthorized", `${action} is restricted to local interactive sessions and host supervisors`);
     }
+  }
+
+  function clearSlotExpiryTimer(): void {
+    if (slotExpiryTimer) {
+      clearTimeout(slotExpiryTimer);
+      slotExpiryTimer = null;
+    }
+  }
+
+  function scheduleSlotExpiryTimer(): void {
+    clearSlotExpiryTimer();
+    if (spawnSlots.size === 0) return;
+    let earliest = Infinity;
+    for (const slot of spawnSlots.values()) {
+      if (slot.expiresAt < earliest) earliest = slot.expiresAt;
+    }
+    if (!Number.isFinite(earliest)) return;
+    const delayMs = Math.max(10, Math.min(earliest - now() + 5, 60_000));
+    slotExpiryTimer = setTimeout(() => {
+      slotExpiryTimer = null;
+      pruneCoordinationState({ emitSlotReleased: true });
+      scheduleSlotExpiryTimer();
+    }, delayMs);
+    if (typeof slotExpiryTimer.unref === "function") slotExpiryTimer.unref();
   }
 
   function pruneOldRecords(): void {
@@ -1294,7 +1328,7 @@ export function createComsHandler(opts: ComsHandlerOptions): ComsDomainHandler {
     remoteCaller?: boolean;
     includeExplicit?: boolean;
   } = {}): ComsCoordinationSnapshot {
-    const { activeSupervised, activeKeys } = pruneCoordinationState({ emitSlotReleased: false });
+    const { activeSupervised, activeKeys } = pruneCoordinationState({ emitSlotReleased: true });
     const rawSlots = getActiveSpawnSlots(activeKeys);
     const rawWaiters = Array.from(spawnWaiters.values()).map((w) => ({
       ...w,
@@ -1322,9 +1356,9 @@ export function createComsHandler(opts: ComsHandlerOptions): ComsDomainHandler {
     params: Record<string, unknown>,
     callerSessionId?: string | null,
   ):
-    | { ok: true; allowed: true; slot: ComsSpawnSlotRecord; activeCount: number; maxPeers: number }
+    | { ok: true; allowed: true; slot: ComsSpawnSlotRecord; activeCount: number; maxPeers: number; alreadyActive?: boolean }
     | { ok: false; allowed: false; activeCount: number; maxPeers: number; activePeers: Array<{ name: string; project: string }>; message: string } {
-    const { activeSupervised, activeKeys } = pruneCoordinationState({ emitSlotReleased: false });
+    const { activeSupervised, activeKeys } = pruneCoordinationState({ emitSlotReleased: true });
     const activeSlots = getActiveSpawnSlots(activeKeys);
     const project = sanitizeCoordinationText(params.project, 128) || "default";
     const token = sanitizeCoordinationText(params.token, 128) || `slot-${crypto.randomUUID()}`;
@@ -1336,6 +1370,33 @@ export function createComsHandler(opts: ComsHandlerOptions): ComsDomainHandler {
       params.maxConcurrentPeers >= 0
         ? params.maxConcurrentPeers
         : 0;
+    const ttlMs = clampTtl(params.ttlMs, MIN_SPAWN_SLOT_TTL_MS, MAX_SPAWN_SLOT_TTL_MS, DEFAULT_SPAWN_SLOT_TTL_MS);
+    const ownerPid =
+      typeof params.ownerPid === "number" && Number.isInteger(params.ownerPid) && params.ownerPid > 0
+        ? params.ownerPid
+        : null;
+    const currentNow = now();
+    const targetKey = `${project}::${name}`;
+
+    // Idempotent renewal of an existing slot by the same owner/token (prevents slow Podman clones from timing out).
+    const existingByToken = spawnSlots.get(token);
+    if (
+      existingByToken &&
+      existingByToken.project === project &&
+      existingByToken.name === name &&
+      (!existingByToken.ownerSessionId || existingByToken.ownerSessionId === (callerSessionId ?? null))
+    ) {
+      existingByToken.expiresAt = currentNow + ttlMs;
+      if (ownerPid !== null) existingByToken.ownerPid = ownerPid;
+      scheduleSlotExpiryTimer();
+      return {
+        ok: true,
+        allowed: true,
+        slot: { ...existingByToken },
+        activeCount: activeSupervised.length + activeSlots.length,
+        maxPeers: maxConcurrentPeers,
+      };
+    }
 
     const combined = new Map<string, { name: string; project: string }>();
     for (const p of activeSupervised) {
@@ -1344,6 +1405,27 @@ export function createComsHandler(opts: ComsHandlerOptions): ComsDomainHandler {
     for (const s of activeSlots) {
       const k = `${s.project}::${s.name}`;
       if (!combined.has(k)) combined.set(k, { name: s.name, project: s.project });
+    }
+
+    // If this peer is already actively tracked by supervision state and caller didn't ask for a cap rejection,
+    // avoid stranding a redundant provisional slot (#1934).
+    if (maxConcurrentPeers === 0 && activeKeys.has(targetKey)) {
+      return {
+        ok: true,
+        allowed: true,
+        alreadyActive: true,
+        slot: {
+          token,
+          name,
+          project,
+          ownerSessionId: callerSessionId ?? null,
+          ownerPid,
+          createdAt: new Date(currentNow).toISOString(),
+          expiresAt: currentNow + ttlMs,
+        },
+        activeCount: combined.size,
+        maxPeers: 0,
+      };
     }
 
     if (maxConcurrentPeers > 0 && combined.size >= maxConcurrentPeers) {
@@ -1368,12 +1450,6 @@ export function createComsHandler(opts: ComsHandlerOptions): ComsDomainHandler {
       };
     }
 
-    const ttlMs = clampTtl(params.ttlMs, MIN_SPAWN_SLOT_TTL_MS, MAX_SPAWN_SLOT_TTL_MS, DEFAULT_SPAWN_SLOT_TTL_MS);
-    const ownerPid =
-      typeof params.ownerPid === "number" && Number.isInteger(params.ownerPid) && params.ownerPid > 0
-        ? params.ownerPid
-        : null;
-    const currentNow = now();
     const slot: ComsSpawnSlotRecord = {
       token,
       name,
@@ -1384,7 +1460,8 @@ export function createComsHandler(opts: ComsHandlerOptions): ComsDomainHandler {
       expiresAt: currentNow + ttlMs,
     };
     spawnSlots.set(token, slot);
-    const activeCount = combined.has(`${project}::${name}`) ? combined.size : combined.size + 1;
+    scheduleSlotExpiryTimer();
+    const activeCount = combined.has(targetKey) ? combined.size : combined.size + 1;
     emitComsEvent("coms.slot.reserved", callerSessionId ?? undefined, {
       slot: { ...slot },
       activeSupervisedPeers: activeCount,
@@ -1409,15 +1486,16 @@ export function createComsHandler(opts: ComsHandlerOptions): ComsDomainHandler {
     const project = sanitizeCoordinationText(params.project, 128);
     let released = 0;
 
+    const canReleaseSlot = (slot: ComsSpawnSlotRecord): boolean =>
+      isLoopbackNonPeer ||
+      !slot.ownerSessionId ||
+      !callerSessionId ||
+      slot.ownerSessionId === callerSessionId;
+
     if (token) {
       const slot = spawnSlots.get(token);
       if (slot) {
-        const canRelease =
-          isLoopbackNonPeer ||
-          !slot.ownerSessionId ||
-          !callerSessionId ||
-          slot.ownerSessionId === callerSessionId;
-        if (!canRelease) {
+        if (!canReleaseSlot(slot)) {
           throw makeRpcError("unauthorized", "Cannot release another session's spawn slot");
         }
         spawnSlots.delete(token);
@@ -1426,6 +1504,7 @@ export function createComsHandler(opts: ComsHandlerOptions): ComsDomainHandler {
     } else if (name) {
       for (const [tok, slot] of spawnSlots) {
         if (slot.name === name && (!project || slot.project === project)) {
+          if (!canReleaseSlot(slot)) continue;
           spawnSlots.delete(tok);
           released++;
         }
@@ -1433,6 +1512,7 @@ export function createComsHandler(opts: ComsHandlerOptions): ComsDomainHandler {
     }
 
     if (released > 0) {
+      scheduleSlotExpiryTimer();
       log.debug("coms_spawn_slot_released", { token: token || null, name: name || null, project: project || null, released });
       emitSlotReleased("slot_released");
     }
@@ -1443,7 +1523,7 @@ export function createComsHandler(opts: ComsHandlerOptions): ComsDomainHandler {
     params: Record<string, unknown>,
     callerSessionId?: string | null,
   ): { ok: true; waiter: ComsSpawnWaiterRecord; spawnWaiters: number; waitingForSlot: boolean } {
-    pruneCoordinationState({ emitSlotReleased: false });
+    pruneCoordinationState({ emitSlotReleased: true });
     const token = sanitizeCoordinationText(params.token, 128) || `waiter-${crypto.randomUUID()}`;
     const existing = spawnWaiters.get(token);
     if (existing?.ownerSessionId && callerSessionId && existing.ownerSessionId !== callerSessionId) {
@@ -1561,6 +1641,18 @@ export function createComsHandler(opts: ComsHandlerOptions): ComsDomainHandler {
     });
     log.debug("coms_autostart_lease_acquired", { project, ownerPid, ttlMs });
     return { ok: true, acquired: true, project, token, expiresAt };
+  }
+
+  function renewAutostartLease(params: Record<string, unknown>): { ok: true; renewed: boolean; expiresAt?: number } {
+    const project = sanitizeCoordinationText(params.project, 256);
+    const token = sanitizeCoordinationText(params.token, 128);
+    if (!project || !token) return { ok: true, renewed: false };
+    const existing = autostartLeases.get(project);
+    if (!existing || existing.token !== token) return { ok: true, renewed: false };
+    const ttlMs = clampTtl(params.ttlMs, MIN_AUTOSTART_LEASE_MS, MAX_AUTOSTART_LEASE_MS, DEFAULT_AUTOSTART_LEASE_MS);
+    existing.expiresAt = now() + ttlMs;
+    log.debug("coms_autostart_lease_renewed", { project, ttlMs });
+    return { ok: true, renewed: true, expiresAt: existing.expiresAt };
   }
 
   function releaseAutostartLease(params: Record<string, unknown>): { ok: true; released: boolean } {
@@ -1690,7 +1782,7 @@ export function createComsHandler(opts: ComsHandlerOptions): ComsDomainHandler {
   function setSupervisionSession(
     params: Record<string, unknown>,
     callerSessionId?: string | null,
-    remoteCaller = false,
+    requireSelfPeerMatch = false,
   ): { ok: true; updated: boolean } {
     const name = sanitizeCoordinationText(params.name ?? params.cname, 64);
     const project = sanitizeCoordinationText(params.project, 128) || "default";
@@ -1698,10 +1790,10 @@ export function createComsHandler(opts: ComsHandlerOptions): ComsDomainHandler {
     if (!name || !piSessionId) {
       throw makeRpcError("invalid_params", "supervision.set_session requires non-empty name and piSessionId");
     }
-    if (remoteCaller) {
+    if (requireSelfPeerMatch) {
       const callerCard = callerSessionId ? peersBySession.get(callerSessionId)?.card : undefined;
       if (!callerCard || callerCard.name !== name || callerCard.project !== project) {
-        throw makeRpcError("unauthorized", "Remote peers may only persist their own revive session ID");
+        throw makeRpcError("unauthorized", "Supervised or remote peers may only persist their own revive session ID");
       }
     }
     const key = `${project}::${name}`;
@@ -1785,6 +1877,10 @@ export function createComsHandler(opts: ComsHandlerOptions): ComsDomainHandler {
     getSeenRecord(msgId: string): SeenMsgRecord | null {
       const rec = seenMsgIds.get(msgId);
       return rec ? { ...rec } : null;
+    },
+
+    close(): void {
+      clearSlotExpiryTimer();
     },
 
     redactEventPayload(payload: unknown): unknown {
@@ -1999,6 +2095,21 @@ export function createComsHandler(opts: ComsHandlerOptions): ComsDomainHandler {
         return true;
       }
 
+      if (method === "POST" && url.pathname === "/api/coms/autostart/renew") {
+        if (rejectNonLoopback("COMS autostart lease renewal")) return true;
+        const bodyRes = await readJsonBody(req);
+        if (!bodyRes.ok) {
+          sendJson(res, bodyRes.status, { error: bodyRes.error });
+          return true;
+        }
+        try {
+          sendJson(res, 200, renewAutostartLease(bodyRes.data));
+        } catch (err: any) {
+          sendJson(res, 400, { ok: false, error: err?.message ?? String(err), code: err?.code ?? "invalid_params" });
+        }
+        return true;
+      }
+
       if (method === "POST" && url.pathname === "/api/coms/autostart/release") {
         if (rejectNonLoopback("COMS autostart lease release")) return true;
         const bodyRes = await readJsonBody(req);
@@ -2030,11 +2141,32 @@ export function createComsHandler(opts: ComsHandlerOptions): ComsDomainHandler {
       }
 
       if (method === "POST" && url.pathname === "/api/coms/supervision/session") {
-        if (rejectNonLoopback("COMS supervision session update")) return true;
         const bodyRes = await readJsonBody(req);
         if (!bodyRes.ok) {
           sendJson(res, bodyRes.status, { error: bodyRes.error });
           return true;
+        }
+        if (ctx.remoteCaller || ctx.token?.role === "peer") {
+          // Allow an authenticated peer bearer token (e.g. Podman peer during WS-offline shutdown)
+          // strictly for its own supervision record matching its minted label or container machine.
+          const reqName = sanitizeCoordinationText(bodyRes.data.name ?? bodyRes.data.cname, 64);
+          const reqProj = sanitizeCoordinationText(bodyRes.data.project, 128) || "default";
+          const existing = reqName ? supervisionRecords.get(`${reqProj}::${reqName}`) : undefined;
+          const labelMatch = Boolean(
+            ctx.token?.role === "peer" &&
+            typeof ctx.token.label === "string" &&
+            ctx.token.label === `podman:${reqName}@${reqProj}`,
+          );
+          const containerMatch = Boolean(
+            ctx.token?.role === "peer" &&
+            typeof ctx.token.machine === "string" &&
+            ctx.token.machine &&
+            existing?.container === ctx.token.machine,
+          );
+          if (!labelMatch && !containerMatch) {
+            sendJson(res, 403, { error: "COMS supervision session update is restricted to loopback or matching peer token" });
+            return true;
+          }
         }
         try {
           sendJson(res, 200, setSupervisionSession(bodyRes.data, null, false));
@@ -2257,54 +2389,60 @@ export function createComsHandler(opts: ComsHandlerOptions): ComsDomainHandler {
 
         case "slot.reserve":
         case "coms.slot.reserve": {
-          requireLocalCaller(ctx, "coms.slot.reserve");
+          requireInteractiveOrHostCaller(ctx, "coms.slot.reserve");
           return reserveSpawnSlot(params, callerSid);
         }
 
         case "slot.release":
         case "coms.slot.release": {
-          requireLocalCaller(ctx, "coms.slot.release");
+          requireInteractiveOrHostCaller(ctx, "coms.slot.release");
           return releaseSpawnSlot(params, callerSid, ctx.callerRole !== "peer");
         }
 
         case "waiter.register":
         case "coms.waiter.register": {
-          requireLocalCaller(ctx, "coms.waiter.register");
+          requireInteractiveOrHostCaller(ctx, "coms.waiter.register");
           return registerSpawnWaiter(params, callerSid);
         }
 
         case "waiter.cancel":
         case "coms.waiter.cancel": {
-          requireLocalCaller(ctx, "coms.waiter.cancel");
+          requireInteractiveOrHostCaller(ctx, "coms.waiter.cancel");
           return cancelSpawnWaiter(params, callerSid, ctx.callerRole !== "peer");
         }
 
         case "autostart.acquire":
         case "coms.autostart.acquire": {
-          requireLocalCaller(ctx, "coms.autostart.acquire");
+          requireInteractiveOrHostCaller(ctx, "coms.autostart.acquire");
           return acquireAutostartLease(params, callerSid);
+        }
+
+        case "autostart.renew":
+        case "coms.autostart.renew": {
+          requireInteractiveOrHostCaller(ctx, "coms.autostart.renew");
+          return renewAutostartLease(params);
         }
 
         case "autostart.release":
         case "coms.autostart.release": {
-          requireLocalCaller(ctx, "coms.autostart.release");
+          requireInteractiveOrHostCaller(ctx, "coms.autostart.release");
           return releaseAutostartLease(params);
         }
 
         case "supervision.upsert":
         case "coms.supervision.upsert": {
-          requireLocalCaller(ctx, "coms.supervision.upsert");
+          requireInteractiveOrHostCaller(ctx, "coms.supervision.upsert");
           return upsertSupervisionRecord(params);
         }
 
         case "supervision.set_session":
         case "coms.supervision.set_session": {
-          return setSupervisionSession(params, callerSid, ctx.remoteCaller);
+          return setSupervisionSession(params, callerSid, ctx.remoteCaller || isSupervisedPeerCaller(ctx));
         }
 
         case "supervision.mark_stopped":
         case "coms.supervision.mark_stopped": {
-          requireLocalCaller(ctx, "coms.supervision.mark_stopped");
+          requireInteractiveOrHostCaller(ctx, "coms.supervision.mark_stopped");
           return markSupervisionStopped(params);
         }
 

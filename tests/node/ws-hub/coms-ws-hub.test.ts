@@ -1347,15 +1347,10 @@ describe("COMS spawn slots, waitlists, autostart leases & supervision on pi-ws-s
     return client;
   }
 
-  it("reserves spawn slots atomically, enforces cap, and releases on disconnect waking waiters", async () => {
+  it("enforces maxConcurrentPeers atomically on slot.reserve", async () => {
     server = await startPiWsServer({ port: 0, lockfilePath: null, comsQueuePath: null });
     const spawner = await connectSession(server.port, "s-spawner", "spawner");
     const waiter = await connectSession(server.port, "s-waiter", "waiter");
-
-    const releasedEvents: any[] = [];
-    waiter.onEvent((ev) => {
-      if (ev.domain === "coms" && ev.event === "coms.slot.released") releasedEvents.push(ev.payload);
-    });
 
     const first = await spawner.rpc<any>("coms", "slot.reserve", {
       name: "peer-1",
@@ -1372,20 +1367,30 @@ describe("COMS spawn slots, waitlists, autostart leases & supervision on pi-ws-s
     });
     assert.equal(capped.allowed, false);
     assert.match(capped.message, /1\/1 active: peer-1/);
+  });
 
+  it("releases uncommitted spawn slots on disconnect waking waiters via coms.slot.released", async () => {
+    server = await startPiWsServer({ port: 0, lockfilePath: null, comsQueuePath: null });
+    const spawner = await connectSession(server.port, "s-spawner-disc", "spawner");
+    const waiter = await connectSession(server.port, "s-waiter-disc", "waiter");
+
+    const releasedEvents: any[] = [];
+    waiter.onEvent((ev) => {
+      if (ev.domain === "coms" && ev.event === "coms.slot.released") releasedEvents.push(ev.payload);
+    });
+
+    await spawner.rpc("coms", "slot.reserve", { name: "peer-1", project: "demo", maxConcurrentPeers: 1 });
     await waiter.rpc("coms", "waiter.register", {
       token: "w-1",
-      sessionId: "s-waiter",
+      sessionId: "s-waiter-disc",
       pending: [{ name: "peer-2", project: "demo" }],
     });
 
     const snapBefore = await httpJson(server.port, "GET", "/api/coms/peers");
-    assert.equal(snapBefore.status, 200);
     assert.equal(snapBefore.body.activeSupervisedPeers, 1);
     assert.equal(snapBefore.body.spawnWaiters, 1);
     assert.equal(snapBefore.body.waitingForSlot, true);
 
-    // Disconnecting spawner releases its uncommitted slot and broadcasts coms.slot.released
     spawner.close();
     const deadline = Date.now() + 2_000;
     while (Date.now() < deadline && releasedEvents.length === 0) {
@@ -1402,7 +1407,114 @@ describe("COMS spawn slots, waitlists, autostart leases & supervision on pi-ws-s
     assert.equal(retry.allowed, true);
   });
 
-  it("coordinates per-project autostart leases exclusively via pi-ws-server", async () => {
+  it("prevents peers from releasing another session's spawn slot by name or token", async () => {
+    server = await startPiWsServer({ port: 0, lockfilePath: null, comsQueuePath: null });
+    const owner = await connectSession(server.port, "s-owner", "owner");
+    const other = await connectSession(server.port, "s-other", "other");
+
+    const reserved = await owner.rpc<any>("coms", "slot.reserve", {
+      name: "peer-owned",
+      project: "demo",
+      maxConcurrentPeers: 1,
+    });
+    assert.equal(reserved.allowed, true);
+
+    await assert.rejects(
+      () => other.rpc("coms", "slot.release", { token: reserved.slot.token }),
+      /Cannot release another session's spawn slot/,
+    );
+    const byName = await other.rpc<any>("coms", "slot.release", { name: "peer-owned", project: "demo" });
+    assert.equal(byName.released, 0);
+
+    const snap = await httpJson(server.port, "GET", "/api/coms/peers");
+    assert.equal(snap.body.activeSupervisedPeers, 1);
+  });
+
+  it("blocks supervised peer-token callers from altering other peers' supervision state", async () => {
+    const tmpDir = makeTmpDir("coms-hub-auth-sup-");
+    server = await startPiWsServer({
+      port: 0,
+      lockfilePath: null,
+      comsQueuePath: null,
+      tokenStorePath: path.join(tmpDir, "tokens.json"),
+    });
+
+    await httpJson(server.port, "POST", "/api/coms/supervision", {
+      body: { record: { cname: "victim", project: "demo", pid: 1001, childPid: 1002 } },
+    });
+    await httpJson(server.port, "POST", "/api/coms/supervision", {
+      body: { record: { cname: "attacker", project: "demo", pid: 2001, childPid: 2002, container: "pi-peer-demo-attacker-12345678" } },
+    });
+
+    const minted = await httpJson(server.port, "POST", "/api/tokens", {
+      body: { role: "peer", label: "podman:attacker@demo", machine: "pi-peer-demo-attacker-12345678" },
+    });
+    const peerClient = createWsHubClient({
+      url: `ws://127.0.0.1:${server.port}/ws/peer`,
+      token: minted.body.token,
+      hello: { sessionId: "s-attacker", project: "demo", cwd: "/repo", cname: "attacker", supervised: true, capabilities: ["session", "coms"] },
+      reconnect: false,
+    });
+    openClients.push(peerClient);
+    await new Promise<void>((resolve) => { peerClient.onWelcome(() => resolve()); peerClient.connect(); });
+    await peerClient.rpc("coms", "register", {
+      name: "attacker",
+      project: "demo",
+      model: "m",
+      cwd: "/repo",
+      supervised: true,
+    });
+
+    await assert.rejects(
+      () => peerClient.rpc("coms", "supervision.upsert", { record: { cname: "victim", project: "demo", pid: 9999 } }),
+      /restricted to local interactive sessions/,
+    );
+    await assert.rejects(
+      () => peerClient.rpc("coms", "supervision.mark_stopped", { name: "victim", project: "demo" }),
+      /restricted to local interactive sessions/,
+    );
+    await assert.rejects(
+      () => peerClient.rpc("coms", "supervision.set_session", { name: "victim", project: "demo", piSessionId: "hijacked" }),
+      /may only persist their own revive session ID/,
+    );
+
+    // Self-only HTTP fallback with matching peer token succeeds for attacker, 403 for victim
+    const selfHttp = await httpJson(server.port, "POST", "/api/coms/supervision/session", {
+      headers: { Authorization: `Bearer ${minted.body.token}` },
+      body: { name: "attacker", project: "demo", piSessionId: "own-sess-ok" },
+    });
+    assert.equal(selfHttp.status, 200);
+    assert.equal(selfHttp.body.updated, true);
+
+    const victimHttp = await httpJson(server.port, "POST", "/api/coms/supervision/session", {
+      headers: { Authorization: `Bearer ${minted.body.token}` },
+      body: { name: "victim", project: "demo", piSessionId: "hijacked" },
+    });
+    assert.equal(victimHttp.status, 403);
+  });
+
+  it("wakes waiters via coms.slot.released when a spawn slot lease expires", async () => {
+    server = await startPiWsServer({ port: 0, lockfilePath: null, comsQueuePath: null });
+    const waiter = await connectSession(server.port, "s-waiter-exp", "waiter");
+
+    const releasedEvents: any[] = [];
+    waiter.onEvent((ev) => {
+      if (ev.domain === "coms" && ev.event === "coms.slot.released") releasedEvents.push(ev.payload);
+    });
+
+    await httpJson(server.port, "POST", "/api/coms/slots/reserve", {
+      body: { name: "short-lived", project: "demo", ownerPid: process.pid, ttlMs: 1_000 },
+    });
+
+    const deadline = Date.now() + 2_500;
+    while (Date.now() < deadline && releasedEvents.length === 0) {
+      await new Promise((r) => setTimeout(r, 25));
+    }
+    assert.ok(releasedEvents.length >= 1, "expected coms.slot.released upon slot lease expiry");
+    assert.equal(releasedEvents[0].reason, "slot_expired");
+  });
+
+  it("coordinates per-project autostart leases with renewal exclusively via pi-ws-server", async () => {
     server = await startPiWsServer({ port: 0, lockfilePath: null, comsQueuePath: null });
     const a = await httpJson(server.port, "POST", "/api/coms/autostart/acquire", {
       body: { project: "proj-x", ownerPid: process.pid, ttlMs: 5_000 },
@@ -1410,6 +1522,11 @@ describe("COMS spawn slots, waitlists, autostart leases & supervision on pi-ws-s
     assert.equal(a.status, 200);
     assert.equal(a.body.acquired, true);
     assert.ok(a.body.token);
+
+    const renewed = await httpJson(server.port, "POST", "/api/coms/autostart/renew", {
+      body: { project: "proj-x", token: a.body.token, ttlMs: 8_000 },
+    });
+    assert.equal(renewed.body.renewed, true);
 
     const b = await httpJson(server.port, "POST", "/api/coms/autostart/acquire", {
       body: { project: "proj-x", ownerPid: process.pid, ttlMs: 5_000 },
@@ -1498,8 +1615,8 @@ describe("COMS spawn slots, waitlists, autostart leases & supervision on pi-ws-s
     assert.equal(rec.exitCode, 0);
   });
 
-  it("redacts supervision records, slots, and waiters for non-loopback callers", async () => {
-    const tmpDir = makeTmpDir("coms-hub-redact-");
+  it("redacts supervision records for non-loopback callers", async () => {
+    const tmpDir = makeTmpDir("coms-hub-redact-sup-");
     const tokenStorePath = path.join(tmpDir, "tokens.json");
     server = await startPiWsServer({
       port: 0,
@@ -1524,6 +1641,36 @@ describe("COMS spawn slots, waitlists, autostart leases & supervision on pi-ws-s
         },
       },
     });
+    const minted = await httpJson(server.port, "POST", "/api/tokens", {
+      body: { role: "client", label: "remote-ui" },
+    });
+    assert.equal(minted.status, 201);
+
+    const remoteRes = await httpJson(server.port, "GET", "/api/coms/peers", {
+      headers: { Authorization: `Bearer ${minted.body.token}`, "x-test-remote": "1" },
+    });
+    assert.equal(remoteRes.status, 200);
+    const rec = remoteRes.body.supervisionRecords[0];
+    assert.equal(rec.pid, 0);
+    assert.equal(rec.childPid, null);
+    assert.equal(rec.cwd, "repo");
+    assert.equal("piSessionId" in rec, false);
+    assert.equal("wsTokenId" in rec, false);
+    assert.equal("parentSessionId" in rec, false);
+  });
+
+  it("redacts spawn slots and waiters for non-loopback callers", async () => {
+    const tmpDir = makeTmpDir("coms-hub-redact-slots-");
+    const tokenStorePath = path.join(tmpDir, "tokens.json");
+    server = await startPiWsServer({
+      port: 0,
+      bind: "127.0.0.1",
+      lockfilePath: null,
+      comsQueuePath: null,
+      tokenStorePath,
+      isLocalClient: (req) => req.headers["x-test-remote"] !== "1",
+    });
+
     await httpJson(server.port, "POST", "/api/coms/slots/reserve", {
       body: { name: "pending-peer", project: "demo", ownerPid: process.pid },
     });
@@ -1541,37 +1688,10 @@ describe("COMS spawn slots, waitlists, autostart leases & supervision on pi-ws-s
     });
     assert.equal(minted.status, 201);
 
-    const remoteRes = await new Promise<{ status: number; body: any }>((resolve, reject) => {
-      const req = http.request(
-        {
-          hostname: "127.0.0.1",
-          port: server!.port,
-          path: "/api/coms/peers",
-          method: "GET",
-          headers: {
-            Authorization: `Bearer ${minted.body.token}`,
-            "x-test-remote": "1",
-          },
-        },
-        (res) => {
-          let raw = "";
-          res.on("data", (c) => (raw += c));
-          res.on("end", () => resolve({ status: res.statusCode ?? 0, body: JSON.parse(raw) }));
-        },
-      );
-      req.on("error", reject);
-      req.end();
+    const remoteRes = await httpJson(server.port, "GET", "/api/coms/peers", {
+      headers: { Authorization: `Bearer ${minted.body.token}`, "x-test-remote": "1" },
     });
-
     assert.equal(remoteRes.status, 200);
-    const rec = remoteRes.body.supervisionRecords[0];
-    assert.equal(rec.pid, 0);
-    assert.equal(rec.childPid, null);
-    assert.equal(rec.cwd, "repo");
-    assert.equal("piSessionId" in rec, false);
-    assert.equal("wsTokenId" in rec, false);
-    assert.equal("parentSessionId" in rec, false);
-
     assert.equal(remoteRes.body.spawnSlots[0].ownerPid, 0);
     assert.equal(remoteRes.body.waiters[0].ownerPid, 0);
     assert.equal("sessionId" in remoteRes.body.waiters[0], false);
