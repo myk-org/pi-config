@@ -4348,6 +4348,7 @@ function extractNestedShellScriptsForRemoteExec(cmd: string): string[] {
     const tokens = pipeTokens ? pipeTokens.map((t) => t.value) : tokenize(trimmedSeg);
     if (tokens.length === 0) continue;
     let idx = 0;
+    let envSplitCount = 0;
     while (idx < tokens.length) {
       const tok = tokens[idx]!;
       if (/^(?:if|while|until|then|do|else|elif|coproc|!|\(|\{)$/.test(tok) || /^[a-z_]\w*=/.test(tok)) {
@@ -4383,16 +4384,50 @@ function extractNestedShellScriptsForRemoteExec(cmd: string): string[] {
             idx++;
             break;
           }
+          if (base === "env") {
+            let splitArg: string | null = null;
+            let replaceCount = 0;
+            if (wTok === "--split-string" || /^-[a-zA-Z]*[sS]$/.test(wTok)) {
+              splitArg = idx + 1 < tokens.length ? tokens[idx + 1]! : "";
+              replaceCount = idx + 1 < tokens.length ? 2 : 1;
+            } else if (wTok.startsWith("--split-string=")) {
+              splitArg = wTok.slice("--split-string=".length);
+              replaceCount = 1;
+            } else {
+              const attachedS = /^-[a-zA-Z]*[sS](.+)$/.exec(wTok);
+              if (attachedS) {
+                splitArg = attachedS[1]!;
+                replaceCount = 1;
+              }
+            }
+            if (splitArg !== null) {
+              if (envSplitCount < 4) {
+                envSplitCount++;
+                const splitPipeTokens = tokenizeRemotePipeSegment(splitArg);
+                const splitTokens = splitPipeTokens ? splitPipeTokens.map((t) => t.value) : tokenize(splitArg);
+                tokens.splice(idx, replaceCount, ...splitTokens);
+                continue;
+              }
+              scripts.push(splitArg);
+              idx += replaceCount;
+              continue;
+            }
+          }
+          const nextTok = idx + 1 < tokens.length ? tokens[idx + 1]! : "";
+          const nextBase = (nextTok.split("/").pop() ?? nextTok).toLowerCase();
+          const nextIsTarget =
+            nextBase === "eval" || NESTED_SHELL_EXEC_BINS.has(nextBase) || NESTED_SHELL_WRAPPERS.has(nextBase);
           const consumesNextArg =
             (base === "sudo" &&
-              (/^-[a-zA-Z]*[ugChpRTaD]$/.test(wTok) ||
+              (/^-[a-zA-Z]*[ugpRTaDcrtd]$/.test(wTok) ||
+                (/^-[a-zA-Z]*[hH]$/.test(wTok) && !nextIsTarget) ||
                 /^--(?:user|group|chdir|host|prompt|role|type|close-from|other-user)$/.test(wTok))) ||
             (base === "env" &&
-              (/^-[a-zA-Z]*[uSC]$/.test(wTok) ||
-                /^--(?:unset|split-string|chdir|argv0|block-signal|default-signal|ignore-signal)$/.test(wTok))) ||
-            (base === "nice" && (/^-[a-zA-Z]*n$/.test(wTok) || wTok === "--adjustment")) ||
-            (base === "stdbuf" && (/^-[ioe]$/.test(wTok) || /^--(?:input|output|error)$/.test(wTok))) ||
-            (base === "exec" && /^-[a-zA-Z]*a$/.test(wTok));
+              (/^-[a-zA-Z]*[uCc]$/.test(wTok) ||
+                /^--(?:unset|chdir|argv0|block-signal|default-signal|ignore-signal)$/.test(wTok))) ||
+            (base === "nice" && (/^-[a-zA-Z]*[nN]$/.test(wTok) || wTok === "--adjustment")) ||
+            (base === "stdbuf" && (/^-[ioeIOE]$/.test(wTok) || /^--(?:input|output|error)$/.test(wTok))) ||
+            (base === "exec" && /^-[a-zA-Z]*[aA]$/.test(wTok));
           idx += consumesNextArg ? 2 : 1;
         }
         continue;
