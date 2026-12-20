@@ -372,8 +372,8 @@ describe("PiDash loopback /api/* AFK exposure", () => {
     assert.equal(statusCode, 200);
     assert.equal(body.globalAfk.away, true);
     assert.equal(body.globalAfk.reason, "manual");
-    assert.equal("sourceSessionKey" in body.globalAfk, false);
-    assert.equal("sourcePid" in body.globalAfk, false);
+    assert.equal(body.globalAfk.sourceSessionKey, "secret-session-key");
+    assert.equal(body.globalAfk.sourcePid, 4242);
   });
 
   it("drops unknown fields when reading ~/.pi/afk.json for /api/status", async () => {
