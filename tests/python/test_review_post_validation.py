@@ -11,7 +11,7 @@ import pytest
 
 from myk_pi_tools import github
 from myk_pi_tools.reviews import post
-from myk_pi_tools.reviews.post import is_linked_issue_spec_resolution
+from myk_pi_tools.reviews.post import is_linked_issue_spec_resolution, is_requirement_backed_skip
 
 
 @pytest.mark.parametrize(
@@ -41,6 +41,44 @@ def test_linked_issue_spec_resolution_accepts_explicit_completed_issue_reference
 def test_linked_issue_spec_resolution_rejects_incomplete_or_unaffirmative_updates(reply: str) -> None:
     """Only affirmative, completed updates tied to an allowed issue are accepted."""
     assert not is_linked_issue_spec_resolution(reply)
+
+
+@pytest.mark.parametrize(
+    "reply",
+    [
+        "Skipped: this suggestion contradicts #1896 by restricting LAN access.",
+        "Declined: implementing this conflicts with PR #1898.",
+        "Skipped: conflicts with https://github.com/myk-org/pi-config/issues/1896.",
+        "Skipped: would alter the intended behavior specified in https://github.com/myk-org/pi-config/pull/1898.",
+        "Skipped: applying this suggestion would alter intended functionality against the explicit user requirement.",
+        "Declined: contradicts the explicit maintainer requirement to honor configured LAN bind addresses.",
+    ],
+)
+def test_requirement_backed_skip_accepts_concrete_requirement_conflict(reply: str) -> None:
+    """Refusals citing a concrete requirement and stating a conflict are accepted."""
+    assert is_requirement_backed_skip(reply)
+
+
+@pytest.mark.parametrize(
+    "reply",
+    [
+        "",
+        "By design.",
+        "Not applicable.",
+        "Out of scope.",
+        "Won't fix.",
+        "By design; see #1896.",
+        "Not applicable for PR #1898.",
+        "Out of scope for https://github.com/myk-org/pi-config/issues/1896.",
+        "Would alter intended behavior.",
+        "This does not contradict #1896; skipping anyway.",
+        "There is no conflict with #1896.",
+        "The issue spec was not updated; see internal #782.",
+    ],
+)
+def test_requirement_backed_skip_rejects_bare_or_negated_refusals(reply: str) -> None:
+    """Bare skips, unlinked claims, and negated conflicts are rejected."""
+    assert not is_requirement_backed_skip(reply)
 
 
 def _write_sticky_review(tmp_path: Path, *, status: str, reply: str) -> Path:
@@ -254,16 +292,42 @@ def test_run_allows_valid_linked_issue_spec_skip(tmp_path: Path, monkeypatch: py
 
 
 @pytest.mark.parametrize(
+    "reply",
+    [
+        "Skipped: this suggestion contradicts #1896 by restricting LAN bind addresses.",
+        "Skipped: conflicts with https://github.com/myk-org/pi-config/issues/1896.",
+        "Skipped: would alter intended behavior against the explicit user requirement.",
+    ],
+)
+def test_run_allows_valid_requirement_backed_sticky_skip(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, reply: str
+) -> None:
+    """A requirement-backed refusal passes Qodo sticky validation and is posted."""
+    review_file = _write_sticky_review(tmp_path, status="skipped", reply=reply)
+    post_body_comments = Mock(return_value=(1, [{"cat": "qodo", "idx": 0, "field": "posted_at", "ts": "now"}]))
+    monkeypatch.setattr(post, "check_dependencies", lambda: None)
+    monkeypatch.setattr(post, "post_body_comment_replies", post_body_comments)
+
+    with pytest.raises(SystemExit, match="0"):
+        post.run(str(review_file))
+
+    post_body_comments.assert_called_once()
+
+
+@pytest.mark.parametrize(
     ("status", "reply"),
     [
         ("skipped", "The issue spec was not updated; see internal #782."),
+        ("skipped", "By design."),
+        ("skipped", "Not applicable."),
+        ("skipped", "Out of scope."),
         ("not_addressed", "Updated the issue spec in internal #782; this finding is resolved."),
     ],
 )
 def test_run_blocks_invalid_or_non_addressed_sticky_status(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, status: str, reply: str
 ) -> None:
-    """Only a valid linked skip can bypass the addressed sticky status."""
+    """Only a valid linked spec update or requirement-backed skip bypasses addressed sticky status."""
     review_file = _write_sticky_review(tmp_path, status=status, reply=reply)
     post_body_comments = Mock()
     monkeypatch.setattr(post, "check_dependencies", lambda: None)

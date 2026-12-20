@@ -61,6 +61,41 @@ log = create_logger(__name__)
 # Lazy reply patterns that indicate the AI didn't write a real response
 _INTERNAL_ISSUE_REFERENCE = re.compile(r"\binternal\s+(?:issue\s+)?#\d+\b", re.IGNORECASE)
 _GITHUB_ISSUE_URL = re.compile(r"https?://github\.com/[\w.-]+/[\w.-]+/issues/\d+(?:[/?#]|\b)", re.IGNORECASE)
+_ISSUE_OR_PR_REFERENCE = re.compile(
+    r"(?:^|[\s(\[,:;`\"'—–-])(?:(?:internal\s+)?(?:issue|pr|pull\s+request)\s+)?#\d+\b",
+    re.IGNORECASE,
+)
+_GITHUB_ISSUE_OR_PR_URL = re.compile(
+    r"https?://github\.com/[\w.-]+/[\w.-]+/(?:issues|pull)/\d+(?:[/?#]|\b)",
+    re.IGNORECASE,
+)
+_EXPLICIT_MAINTAINER_REQUIREMENT = re.compile(
+    r"\b(?:"
+    r"(?:explicit|stated)\s+(?:user|maintainer)(?:\s*/\s*(?:user|maintainer))?\s+(?:requirement|intent)s?"
+    r"|(?:user|maintainer)(?:\s*/\s*(?:user|maintainer))?(?:'s)?\s+(?:explicit|stated)\s+(?:requirement|intent)s?"
+    r"|(?:explicit|stated)\s+(?:requirement|intent)s?\s+(?:from|of|by)\s+(?:the\s+)?(?:user|maintainer)"
+    r")\b",
+    re.IGNORECASE,
+)
+_REQUIREMENT_CONFLICT = re.compile(
+    r"\b(?:"
+    r"(?:would\s+|will\s+)?(?:contradicts?|conflicts?\s+with|overrides?|violates?)\b"
+    r"|(?:contrary|incompatible)\s+(?:to|with)\b"
+    r"|(?:would\s+|will\s+)?(?:alter|change|break|narrow|remove|restrict|revert|undo)s?"
+    r"\s+(?:the\s+|that\s+|this\s+|its\s+)?"
+    r"(?:"
+    r"(?:(?:explicit|stated|intended|requested|required|documented|user-facing|(?:pr|issue|maintainer|user)(?:'s)?)\s+)+"
+    r"(?:behavior|functionality|design)"
+    r"|(?:(?:explicit|stated|intended|requested|required|documented|user-facing|(?:pr|issue|maintainer|user)(?:'s)?)\s+)*"
+    r"(?:requirements?|scope|intent)"
+    r")\b"
+    r")",
+    re.IGNORECASE,
+)
+_NEGATION_BEFORE_CONFLICT = re.compile(
+    r"\b(?:not|no|never|doesn't|don't|didn't|won't|wouldn't|cannot|can't)\s+$",
+    re.IGNORECASE,
+)
 _COMPLETED_ISSUE_SPEC_UPDATE = re.compile(
     r"\b(?:(?:have|has)\s+)?(?:updated|amended|clarified|revised|changed)\s+(?:the\s+)?issue\s+spec(?:ification)?\b"
     r"|\bissue\s+spec(?:ification)?\s+(?:was|has\s+been|is)\s+(?:updated|amended|clarified|revised|changed)\b",
@@ -112,6 +147,40 @@ def is_linked_issue_spec_resolution(reply: str) -> bool:
             return True
 
     log.debug("Rejected linked issue-spec resolution")
+    return False
+
+
+def is_requirement_backed_skip(reply: str) -> bool:
+    """Return whether a reply documents a requirement-backed refusal.
+
+    Accepts a skip rationale only when it cites a concrete requirement source
+    (``#<number>``, ``PR #<number>``, a GitHub ``/issues/<N>`` or ``/pull/<N>``
+    URL, or an explicit user/maintainer requirement) AND affirmatively states
+    that the finding contradicts, conflicts with, or would alter that explicit
+    intended requirement or behavior. Bare refusals such as "by design",
+    "not applicable", or "out of scope" without a requirement-conflict
+    rationale are rejected.
+    """
+    if not reply or not reply.strip():
+        return False
+
+    has_requirement_source = bool(
+        _ISSUE_OR_PR_REFERENCE.search(reply)
+        or _GITHUB_ISSUE_OR_PR_URL.search(reply)
+        or _EXPLICIT_MAINTAINER_REQUIREMENT.search(reply)
+    )
+    if not has_requirement_source:
+        log.debug("Rejected requirement-backed skip: missing concrete requirement source")
+        return False
+
+    has_affirmative_conflict = any(
+        not _NEGATION_BEFORE_CONFLICT.search(reply[: match.start()]) for match in _REQUIREMENT_CONFLICT.finditer(reply)
+    )
+    if has_affirmative_conflict:
+        log.debug("Accepted requirement-backed skip")
+        return True
+
+    log.debug("Rejected requirement-backed skip: missing requirement conflict rationale")
     return False
 
 
@@ -724,8 +793,9 @@ def run(json_path: str) -> None:
         sys.exit(1)
 
     # Enforce: Qodo sticky findings require a code fix unless a skipped reply
-    # truthfully documents a linked issue-spec update. This is enforced in code
-    # because LLMs find ways to bypass prompt rules.
+    # truthfully documents a linked issue-spec update or a requirement-backed
+    # refusal. This is enforced in code because LLMs find ways to bypass prompt
+    # rules.
     sticky_errors: list[str] = []
     for cat in categories:
         for comment in data.get(cat, []):
@@ -738,16 +808,21 @@ def run(json_path: str) -> None:
             if _is_auto_skipped(comment):
                 continue  # Auto-skipped from previous cycle — OK
             reply = str(comment.get("reply") or "")
-            is_linked_spec_skip = status == "skipped" and is_linked_issue_spec_resolution(reply)
-            if status != "addressed" and not is_linked_spec_skip:
+            is_valid_sticky_skip = status == "skipped" and (
+                is_linked_issue_spec_resolution(reply) or is_requirement_backed_skip(reply)
+            )
+            if status != "addressed" and not is_valid_sticky_skip:
                 path = comment.get("path", "unknown")
                 line = comment.get("line", "")
                 location = f"{path}:{line}" if line else path
                 sticky_errors.append(
                     f"{location}: Qodo sticky ({comment_type}) has status '{status}' — "
-                    f"MUST be 'addressed', unless status is 'skipped' with a reply that "
-                    f"explicitly documents an issue-spec update and references an internal issue "
-                    f"(for example, internal #782) or a GitHub issue URL."
+                    f"MUST be 'addressed', unless status is 'skipped' with a reply that either "
+                    f"documents a completed issue-spec update referencing an internal issue "
+                    f"(for example, internal #782) or GitHub issue URL, or states that the finding "
+                    f"contradicts/conflicts with/would alter an explicit requirement citing "
+                    f"#<number>, PR #<number>, a GitHub /issues/<number> or /pull/<number> URL, "
+                    f"or an explicit user/maintainer requirement."
                 )
     if sticky_errors:
         eprint(f"\n{'=' * 70}")
@@ -758,11 +833,15 @@ def run(json_path: str) -> None:
         eprint(
             "\n"
             "Qodo sticky findings MUST be fixed with code changes, except for a documented "
-            "issue-spec resolution.\n"
+            "issue-spec resolution or a requirement-backed refusal.\n"
             "  - 'not_addressed' is NOT allowed — fix the code\n"
-            "  - 'by design' is NOT a valid reason\n"
-            "  - 'skipped' is allowed only when its reply explicitly says the issue spec was "
-            "updated and includes internal #<number> or a GitHub /issues/<number> URL\n"
+            "  - bare 'by design' / 'not applicable' / 'out of scope' is NOT a valid reason\n"
+            "  - 'skipped' is allowed only when its reply either:\n"
+            "      1. explicitly says the issue spec was updated and includes internal #<number> "
+            "or a GitHub /issues/<number> URL, OR\n"
+            "      2. states the finding contradicts/conflicts with/would alter an explicit "
+            "requirement citing #<number>, PR #<number>, a GitHub /issues/<number> or "
+            "/pull/<number> URL, or an explicit user/maintainer requirement\n"
             "  - Otherwise, fix the code and set status to 'addressed'\n"
             "\n"
             "This validation is enforced in code and cannot be bypassed."

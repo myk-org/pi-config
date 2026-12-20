@@ -521,6 +521,35 @@ def test_apply_replies_sticky_status_validation() -> None:
     assert data["qodo"][2]["status"] == "skipped"
 
 
+@pytest.mark.parametrize(
+    "reply",
+    [
+        "Skipped: contradicts #1896 by restricting configured LAN access.",
+        "Skipped: conflicts with https://github.com/myk-org/pi-config/issues/1896.",
+        "Skipped: would alter intended behavior against the explicit user requirement.",
+    ],
+)
+def test_apply_replies_allows_requirement_backed_sticky_skip(reply: str) -> None:
+    """Requirement-backed refusals pass --set skipped validation for Qodo sticky findings."""
+    data = _sample_data()
+    rules = [{"path": "src/b.py", "line": 3, "reply": reply}]
+    groups = apply_replies(data, rules, "skipped")
+    assert len(groups) == 1
+    assert data["qodo"][2]["status"] == "skipped"
+    assert data["qodo"][2]["reply"] == reply
+
+
+@pytest.mark.parametrize("reply", ["By design", "Not applicable", "Out of scope"])
+def test_apply_replies_rejects_bare_sticky_skip(reply: str) -> None:
+    """Bare refusals without a concrete requirement conflict are still rejected."""
+    data = _sample_data()
+    rules = [{"path": "src/b.py", "line": 3, "reply": reply}]
+    with pytest.raises(AddressError, match="qodo_finding"):
+        apply_replies(data, rules, "skipped")
+    assert data["qodo"][2]["status"] == "pending"
+    assert data["qodo"][2]["reply"] == ""
+
+
 def test_cli_invalid_sticky_status_changes_nothing(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """The CLI rejects incompatible statuses before saving, posting, or storing."""
     calls = _patch_post_store(monkeypatch)
