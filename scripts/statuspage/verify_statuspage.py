@@ -278,6 +278,7 @@ _PR_PILL_ROW_RE = re.compile(
     r'<details class="card" data-key="pr-([^"]+)">(?:(?!</summary>).)*?<div class="head-row pills">(.*?)</div>',
     re.DOTALL,
 )
+_WT_ROW_RE = re.compile(r'<div class="note wt-row"(?: data-wt-branch="([^"]*)")?>(.*?)</div>', re.DOTALL)
 _PILL_SPAN_RE = re.compile(r'<span class="pill (yes|no|warn|mute|info|queued)"[^>]*>([^<]*)</span>')
 
 
@@ -301,8 +302,97 @@ def _extract_pr_card_pills(dom: str) -> dict[str, list[tuple[str, str]]]:
     return result
 
 
-def _stage_chips_match_json_ok(dom: str, prs: list[dict], stage: dict | None) -> bool:
-    """When stage is active, every non-error PR renders matching stage & deployed chips."""
+def _extract_no_pr_row_pills(dom: str) -> list[tuple[str, list[tuple[str, str]]]]:
+    """Return ``[(unescaped_branch, [(kind, unescaped_text), ...]), ...]`` for every ``no_pr`` row."""
+    rows: list[tuple[str, list[tuple[str, str]]]] = []
+    for raw_branch, row_html in _WT_ROW_RE.findall(dom):
+        branch = html_unescape(raw_branch) if raw_branch else ""
+        pills = [(kind, html_unescape(text)) for kind, text in _PILL_SPAN_RE.findall(row_html)]
+        rows.append((branch, pills))
+    return rows
+
+
+def _stage_status_pills_match(st: dict, pills: list[tuple[str, str]], default_branch: str) -> bool:
+    """Return True when ``pills`` render the exact stage & deployed chips described by ``st``."""
+    branch = str(st.get("branch") or default_branch).strip() or "stage"
+    in_stage = st.get("in_stage")
+    stage_state = str(
+        st.get("stage_state") or ("latest" if in_stage is True else "absent" if in_stage is False else "unknown")
+    )
+    in_label = _clip_pill_label(f"in {branch}")
+    stale_label = _clip_pill_label(f"in {branch}: behind")
+    not_in_label = _clip_pill_label(f"not in {branch}")
+    if stage_state == "latest":
+        if in_stage is not True:
+            return False
+        expected_stage = ("yes", in_label)
+    elif stage_state == "stale":
+        if in_stage is not False:
+            return False
+        expected_stage = ("warn", stale_label)
+    elif stage_state == "absent":
+        if in_stage is not False:
+            return False
+        expected_stage = ("warn", not_in_label)
+    else:
+        if in_stage is not None:
+            return False
+        expected_stage = ("mute", "stage: ?")
+    all_stage_pairs = {
+        ("yes", in_label),
+        ("warn", stale_label),
+        ("warn", not_in_label),
+        ("mute", "stage: ?"),
+    }
+    forbidden_stage_pairs = all_stage_pairs - {expected_stage}
+    if expected_stage not in pills:
+        return False
+    if any(pair in forbidden_stage_pairs for pair in pills):
+        return False
+
+    deployed_val = st.get("deployed")
+    deploy_state = str(
+        st.get("deploy_state")
+        or ("latest" if deployed_val is True else "absent" if deployed_val is False else "unknown")
+    )
+    if deploy_state == "latest":
+        if deployed_val is not True:
+            return False
+        expected_dep = ("yes", "deployed")
+    elif deploy_state == "stale":
+        if deployed_val is not False:
+            return False
+        expected_dep = ("warn", "deployed: behind")
+    elif deploy_state == "absent":
+        if deployed_val is not False:
+            return False
+        expected_dep = ("warn" if st.get("deployed_sha") else "mute", "not deployed")
+    else:
+        if deployed_val is not None:
+            return False
+        expected_dep = ("mute", "deploy: ?")
+    all_dep_pairs = {
+        ("yes", "deployed"),
+        ("warn", "deployed: behind"),
+        ("warn", "not deployed"),
+        ("mute", "not deployed"),
+        ("mute", "deploy: ?"),
+    }
+    forbidden_dep_pairs = all_dep_pairs - {expected_dep}
+    if expected_dep not in pills:
+        return False
+    if any(pair in forbidden_dep_pairs for pair in pills):
+        return False
+    return True
+
+
+def _stage_chips_match_json_ok(
+    dom: str,
+    prs: list[dict],
+    stage: dict | None,
+    no_pr: list[dict] | None = None,
+) -> bool:
+    """When stage is active, every non-error PR and non-detached no_pr row renders matching stage & deployed chips."""
     if not (isinstance(stage, dict) and stage.get("available")):
         return True
     card_pills = _extract_pr_card_pills(dom)
@@ -313,87 +403,41 @@ def _stage_chips_match_json_ok(dom: str, prs: list[dict], stage: dict | None) ->
         st = pr.get("stage_status")
         if not isinstance(st, dict):
             return False
-        pills = card_pills.get(str(pr.get("number")), [])
-        branch = str(st.get("branch") or default_branch).strip() or "stage"
-        in_stage = st.get("in_stage")
-        stage_state = str(
-            st.get("stage_state") or ("latest" if in_stage is True else "absent" if in_stage is False else "unknown")
-        )
-        in_label = _clip_pill_label(f"in {branch}")
-        stale_label = _clip_pill_label(f"in {branch}: behind")
-        not_in_label = _clip_pill_label(f"not in {branch}")
-        if stage_state == "latest":
-            if in_stage is not True:
-                return False
-            expected_stage = ("yes", in_label)
-        elif stage_state == "stale":
-            if in_stage is not False:
-                return False
-            expected_stage = ("warn", stale_label)
-        elif stage_state == "absent":
-            if in_stage is not False:
-                return False
-            expected_stage = ("warn", not_in_label)
-        else:
-            if in_stage is not None:
-                return False
-            expected_stage = ("mute", "stage: ?")
-        all_stage_pairs = {
-            ("yes", in_label),
-            ("warn", stale_label),
-            ("warn", not_in_label),
-            ("mute", "stage: ?"),
-        }
-        forbidden_stage_pairs = all_stage_pairs - {expected_stage}
-        if expected_stage not in pills:
+        if not _stage_status_pills_match(st, card_pills.get(str(pr.get("number")), []), default_branch):
             return False
-        if any(pair in forbidden_stage_pairs for pair in pills):
+    wt_pills = {branch: pills for branch, pills in _extract_no_pr_row_pills(dom) if branch}
+    for wt in no_pr or []:
+        wt_branch = str(wt.get("branch") or "").strip()
+        if wt.get("detached") or not wt_branch:
+            if wt.get("stage_status") is not None:
+                return False
+            continue
+        st = wt.get("stage_status")
+        if not isinstance(st, dict):
             return False
-
-        deployed_val = st.get("deployed")
-        deploy_state = str(
-            st.get("deploy_state")
-            or ("latest" if deployed_val is True else "absent" if deployed_val is False else "unknown")
-        )
-        if deploy_state == "latest":
-            if deployed_val is not True:
-                return False
-            expected_dep = ("yes", "deployed")
-        elif deploy_state == "stale":
-            if deployed_val is not False:
-                return False
-            expected_dep = ("warn", "deployed: behind")
-        elif deploy_state == "absent":
-            if deployed_val is not False:
-                return False
-            expected_dep = ("warn" if st.get("deployed_sha") else "mute", "not deployed")
-        else:
-            if deployed_val is not None:
-                return False
-            expected_dep = ("mute", "deploy: ?")
-        all_dep_pairs = {
-            ("yes", "deployed"),
-            ("warn", "deployed: behind"),
-            ("warn", "not deployed"),
-            ("mute", "not deployed"),
-            ("mute", "deploy: ?"),
-        }
-        forbidden_dep_pairs = all_dep_pairs - {expected_dep}
-        if expected_dep not in pills:
-            return False
-        if any(pair in forbidden_dep_pairs for pair in pills):
+        if not _stage_status_pills_match(st, wt_pills.get(str(wt.get("branch") or ""), []), default_branch):
             return False
     return True
 
 
-def _no_stage_chips_when_inactive_ok(dom: str, prs: list[dict], stage: dict | None) -> bool:
-    """When stage is inactive, no PR carries stage_status or renders stage/deployed chips."""
+def _no_stage_chips_when_inactive_ok(
+    dom: str,
+    prs: list[dict],
+    stage: dict | None,
+    no_pr: list[dict] | None = None,
+) -> bool:
+    """When stage is inactive, no PR or no_pr worktree carries stage_status or renders stage/deployed chips."""
     if isinstance(stage, dict) and stage.get("available"):
         return True
     if any(pr.get("stage_status") is not None for pr in prs):
         return False
-    card_pills = _extract_pr_card_pills(dom)
-    for pills in card_pills.values():
+    if any(wt.get("stage_status") is not None for wt in (no_pr or [])):
+        return False
+    pill_groups = [
+        *_extract_pr_card_pills(dom).values(),
+        *(pills for _branch, pills in _extract_no_pr_row_pills(dom)),
+    ]
+    for pills in pill_groups:
         for _kind, text in pills:
             if text in {
                 "deployed",
@@ -650,12 +694,12 @@ def main(argv: list[str] | None = None) -> int:
             all(not (p.get("e2e_visible") is False and (p.get("e2e_badge") or {}).get("text")) for p in prs),
         ),
         (
-            "per-PR stage & deployed chips match status.json when stage is active",
-            _stage_chips_match_json_ok(dom, prs, data.get("stage")),
+            "per-PR and no_pr worktree stage & deployed chips match status.json when stage is active",
+            _stage_chips_match_json_ok(dom, prs, data.get("stage"), data.get("no_pr") or []),
         ),
         (
-            "no per-PR stage or deployed chips rendered when stage is inactive",
-            _no_stage_chips_when_inactive_ok(dom, prs, data.get("stage")),
+            "no per-PR or no_pr worktree stage or deployed chips rendered when stage is inactive",
+            _no_stage_chips_when_inactive_ok(dom, prs, data.get("stage"), data.get("no_pr") or []),
         ),
         (
             "only an approval renders green",
