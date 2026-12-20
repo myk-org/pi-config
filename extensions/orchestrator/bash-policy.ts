@@ -4341,15 +4341,16 @@ function extractNestedShellScriptsForRemoteExec(cmd: string): string[] {
     const trimmed = sub.trim();
     if (trimmed) scripts.push(trimmed);
   }
-  for (const seg of unquotedSegments(normalized)) {
+  for (const seg of unquotedSegments(normalized, { doubleQuoteEscapes: true })) {
     const trimmedSeg = seg.text.trim().replace(/^[({]+\s*/, "").replace(/\s*[)}]+$/, "");
     if (!trimmedSeg) continue;
-    const tokens = tokenize(trimmedSeg);
+    const pipeTokens = tokenizeRemotePipeSegment(trimmedSeg);
+    const tokens = pipeTokens ? pipeTokens.map((t) => t.value) : tokenize(trimmedSeg);
     if (tokens.length === 0) continue;
     let idx = 0;
     while (idx < tokens.length) {
       const tok = tokens[idx]!;
-      if (/^(?:then|do|else|elif|!|\(|\{)$/.test(tok) || /^[a-z_]\w*=/.test(tok)) {
+      if (/^(?:if|while|until|then|do|else|elif|coproc|!|\(|\{)$/.test(tok) || /^[a-z_]\w*=/.test(tok)) {
         idx++;
         continue;
       }
@@ -4367,7 +4368,11 @@ function extractNestedShellScriptsForRemoteExec(cmd: string): string[] {
         if (base === "timeout") {
           while (idx < tokens.length && tokens[idx]!.startsWith("-")) {
             const flag = tokens[idx]!;
-            idx += /^-(?:k|s|-kill-after|-signal)$/.test(flag) ? 2 : 1;
+            if (flag === "--") {
+              idx++;
+              break;
+            }
+            idx += /^-[a-zA-Z]*[ks]$/.test(flag) || /^--(?:kill-after|signal)$/.test(flag) ? 2 : 1;
           }
           if (idx < tokens.length) idx++;
           continue;
@@ -4378,10 +4383,17 @@ function extractNestedShellScriptsForRemoteExec(cmd: string): string[] {
             idx++;
             break;
           }
-          idx +=
-            (base === "sudo" && /^-[ugChpRT]$/.test(wTok)) || (base === "env" && /^-[uSC]$/.test(wTok))
-              ? 2
-              : 1;
+          const consumesNextArg =
+            (base === "sudo" &&
+              (/^-[a-zA-Z]*[ugChpRTaD]$/.test(wTok) ||
+                /^--(?:user|group|chdir|host|prompt|role|type|close-from|other-user)$/.test(wTok))) ||
+            (base === "env" &&
+              (/^-[a-zA-Z]*[uSC]$/.test(wTok) ||
+                /^--(?:unset|split-string|chdir|argv0|block-signal|default-signal|ignore-signal)$/.test(wTok))) ||
+            (base === "nice" && (/^-[a-zA-Z]*n$/.test(wTok) || wTok === "--adjustment")) ||
+            (base === "stdbuf" && (/^-[ioe]$/.test(wTok) || /^--(?:input|output|error)$/.test(wTok))) ||
+            (base === "exec" && /^-[a-zA-Z]*a$/.test(wTok));
+          idx += consumesNextArg ? 2 : 1;
         }
         continue;
       }
@@ -4440,16 +4452,17 @@ function extractNestedShellScriptsForRemoteExec(cmd: string): string[] {
 function checkRemoteExecBlockInner(cmdLower: string, depth: number): EnforcementResult {
   if (!cmdLower.includes("curl") && !cmdLower.includes("wget")) return undefined;
   const cmdForExecCheck = cmdLower.replace(REMOTE_HEREDOC_TAIL_RE, "");
-  // Strip single-quoted bash literal content so JS template backticks (`curl ...`)
-  // or literal strings inside `node -e '...'` never trigger shell-level pipe/sub checks,
-  // while nested shell-executed arguments (`bash -c '...'`, `sh -c '...'`, `eval '...'`)
-  // are extracted and checked recursively below.
+  // Mask all quoted literals for pipe/process-substitution checks (neither `|` nor `<(...)`
+  // executes inside `'...'` or `"..."`), and strip single-quoted regions for command-substitution
+  // checks (`$(...)` and backticks still expand inside `"..."`). Shell-executed nested scripts
+  // (`bash -c '...'`, `sh -c '...'`, `eval '...'`, subshells) are inspected recursively below.
+  const cmdMaskedQuotes = maskQuotedRegions(cmdForExecCheck);
   const cmdNoSingleQuotes = stripSingleQuotedRegions(cmdForExecCheck);
-  if (REMOTE_PIPE_SHELL_RE.test(cmdNoSingleQuotes)) {
+  if (REMOTE_PIPE_SHELL_RE.test(cmdMaskedQuotes)) {
     enfLog.debug("remote_exec_block", "pipe");
     return { block: true, reason: REMOTE_EXEC_REASON };
   }
-  if (REMOTE_PIPE_INTERP_RE.test(cmdNoSingleQuotes)) {
+  if (REMOTE_PIPE_INTERP_RE.test(cmdMaskedQuotes)) {
     if (!isSafeRemotePipeInterp(cmdForExecCheck)) {
       enfLog.debug("remote_exec_block", "pipe-interp");
       return { block: true, reason: REMOTE_EXEC_REASON };
@@ -4468,9 +4481,9 @@ function checkRemoteExecBlockInner(cmdLower: string, depth: number): Enforcement
       enfLog.debug("remote_exec_allow", "safe-inline-pipe-parser");
     }
   }
-  if (REMOTE_PROCSUB_CMD_RE.test(cmdNoSingleQuotes) ||
-      REMOTE_PROCSUB_SRC_RE.test(cmdNoSingleQuotes) ||
-      REMOTE_PROCSUB_DOT_RE.test(cmdNoSingleQuotes)) {
+  if (REMOTE_PROCSUB_CMD_RE.test(cmdMaskedQuotes) ||
+      REMOTE_PROCSUB_SRC_RE.test(cmdMaskedQuotes) ||
+      REMOTE_PROCSUB_DOT_RE.test(cmdMaskedQuotes)) {
     enfLog.debug("remote_exec_block", "proc-sub");
     return { block: true, reason: REMOTE_EXEC_REASON };
   }
