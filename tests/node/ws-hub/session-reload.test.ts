@@ -1,0 +1,1351 @@
+/**
+ * Single-behavior integration tests for `session.reload` + `POST /api/reload` (#1897).
+ */
+
+import { afterEach, describe, it } from "node:test";
+import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import * as fs from "node:fs";
+import * as http from "node:http";
+import * as net from "node:net";
+import * as os from "node:os";
+import * as path from "node:path";
+import { setTimeout as sleep } from "node:timers/promises";
+import { WebSocket } from "ws";
+import {
+  startPiWsServer,
+  type PiWsServerHandle,
+  type StartPiWsServerOptions,
+} from "../../../scripts/pi-ws-server.ts";
+import { buildPodmanRunArgs } from "../../../scripts/podman-peer-image.mjs";
+import {
+  createWsHubTokenLifecycle,
+  runPodmanReloadCycle,
+} from "../../../scripts/coms-peer-supervisor.mjs";
+import { handlePidashBrowserSessionReload } from "../../../scripts/pidash-session-state.ts";
+import { createWsHubClient, type WsHubClient } from "../../../extensions/shared/ws-hub-client.ts";
+import { WS_HUB_PEER_RELOAD_EXIT_CODE } from "../../../extensions/shared/ws-hub-protocol.ts";
+import { publishWsHubClient, resetSessionBridge } from "../../../extensions/shared/session-bridge.ts";
+import { registerWsHub } from "../../../extensions/ws-hub/index.ts";
+import { registerComs } from "../../../extensions/coms/coms-wrapper.ts";
+import { isolatedChildEnv } from "../helpers/isolated-env.ts";
+
+const servers: PiWsServerHandle[] = [];
+const clients: WsHubClient[] = [];
+const rawSockets: WebSocket[] = [];
+const tmpDirs: string[] = [];
+const childProcs: ReturnType<typeof spawn>[] = [];
+const envCleanups: Array<() => void> = [];
+
+function withSavedEnv(overrides: Record<string, string | undefined>): void {
+  const saved: Record<string, string | undefined> = {};
+  for (const [k, v] of Object.entries(overrides)) {
+    saved[k] = process.env[k];
+    if (v === undefined) delete process.env[k];
+    else process.env[k] = v;
+  }
+  envCleanups.push(() => {
+    for (const [k, v] of Object.entries(saved)) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+  });
+}
+
+function makeTmpDir(prefix: string): string {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  tmpDirs.push(dir);
+  return dir;
+}
+
+function getFreePort(): Promise<number> {
+  return new Promise((resolve, reject) => {
+    const srv = net.createServer();
+    srv.unref();
+    srv.on("error", reject);
+    srv.listen(0, "127.0.0.1", () => {
+      const addr = srv.address();
+      const port = addr && typeof addr === "object" ? addr.port : 0;
+      srv.close((err) => (err ? reject(err) : resolve(port)));
+    });
+  });
+}
+
+async function waitForHttpOk(port: number, pathname: string, timeoutMs = 6000): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    try {
+      const res = await httpJson(port, "GET", pathname);
+      if (res.status === 200) return;
+    } catch {}
+    await sleep(50);
+  }
+  throw new Error(`Timed out waiting for http://127.0.0.1:${port}${pathname}`);
+}
+
+async function startHub(opts: StartPiWsServerOptions = {}): Promise<PiWsServerHandle> {
+  const handle = await startPiWsServer({
+    port: 0,
+    bind: "127.0.0.1",
+    lockfilePath: null,
+    comsQueuePath: null,
+    ...opts,
+  });
+  servers.push(handle);
+  return handle;
+}
+
+async function connectPeerClient(
+  port: number,
+  hello: {
+    sessionId: string;
+    project: string;
+    cwd: string;
+    cname?: string;
+    supervised?: boolean;
+    subagentChild?: boolean;
+    machine?: string;
+  },
+  opts: { token?: string } = {},
+): Promise<WsHubClient> {
+  const client = createWsHubClient({
+    url: `ws://127.0.0.1:${port}/ws/peer`,
+    hello,
+    token: opts.token,
+    reconnect: false,
+  });
+  clients.push(client);
+  await new Promise<void>((resolve, reject) => {
+    const t = setTimeout(() => reject(new Error("peer welcome timeout")), 4000);
+    client.onWelcome(() => {
+      clearTimeout(t);
+      resolve();
+    });
+    client.connect();
+  });
+  return client;
+}
+
+async function connectClient(port: number): Promise<WsHubClient> {
+  const client = createWsHubClient({
+    url: `ws://127.0.0.1:${port}/ws/client`,
+    reconnect: false,
+  });
+  clients.push(client);
+  await new Promise<void>((resolve, reject) => {
+    const t = setTimeout(() => reject(new Error("client welcome timeout")), 4000);
+    client.onWelcome(() => {
+      clearTimeout(t);
+      resolve();
+    });
+    client.connect();
+  });
+  return client;
+}
+
+function httpJson(
+  port: number,
+  method: string,
+  pathname: string,
+  opts: { headers?: Record<string, string>; body?: unknown } = {},
+): Promise<{ status: number; body: any }> {
+  return new Promise((resolve, reject) => {
+    const payload = opts.body === undefined ? null : typeof opts.body === "string" ? opts.body : JSON.stringify(opts.body);
+    const headers: Record<string, string> = { ...(opts.headers ?? {}) };
+    const hasContentType = Object.keys(headers).some((k) => k.toLowerCase() === "content-type");
+    if (payload !== null && !hasContentType) headers["Content-Type"] = "application/json";
+    const req = http.request(
+      { hostname: "127.0.0.1", port, path: pathname, method, headers, agent: false },
+      (res) => {
+        let raw = "";
+        res.setEncoding("utf8");
+        res.on("data", (chunk: string) => (raw += chunk));
+        res.on("end", () => {
+          let body: any = null;
+          try {
+            body = JSON.parse(raw);
+          } catch {}
+          resolve({ status: res.statusCode ?? 0, body });
+        });
+      },
+    );
+    req.on("error", reject);
+    if (payload !== null) req.write(payload);
+    req.end();
+  });
+}
+
+function createFakePi() {
+  const handlers = new Map<string, Array<(...args: any[]) => any>>();
+  const commands = new Map<string, (args: string, ctx: any) => any>();
+  const tools = new Map<string, any>();
+  const sentUserMessages: Array<{ content: string; opts?: any }> = [];
+  const bus = new Map<string, Array<(data: unknown) => void>>();
+
+  const pi: any = {
+    on(event: string, fn: (...args: any[]) => any) {
+      const list = handlers.get(event) ?? [];
+      list.push(fn);
+      handlers.set(event, list);
+    },
+    registerCommand(name: string, spec: { handler: (args: string, ctx: any) => any }) {
+      commands.set(name, spec.handler);
+    },
+    registerTool(spec: any) {
+      tools.set(spec.name, spec);
+    },
+    registerFlag() {},
+    registerMessageRenderer() {},
+    registerShortcut() {},
+    getActiveTools() {
+      return Array.from(tools.keys());
+    },
+    setActiveTools() {},
+    sendMessage() {},
+    sendUserMessage(content: string, opts?: any) {
+      sentUserMessages.push({ content, opts });
+    },
+    events: {
+      on(ev: string, fn: (data: unknown) => void) {
+        const list = bus.get(ev) ?? [];
+        list.push(fn);
+        bus.set(ev, list);
+        return () => {
+          const idx = list.indexOf(fn);
+          if (idx !== -1) list.splice(idx, 1);
+        };
+      },
+      emit(ev: string, data: unknown) {
+        for (const fn of bus.get(ev) ?? []) fn(data);
+      },
+    },
+  };
+
+  return {
+    pi,
+    commands,
+    tools,
+    sentUserMessages,
+    async emit(event: string, evObj: any, ctx: any) {
+      for (const fn of handlers.get(event) ?? []) {
+        await fn(evObj, ctx);
+      }
+    },
+  };
+}
+
+afterEach(async () => {
+  for (const fn of envCleanups.splice(0).reverse()) fn();
+  for (const proc of childProcs.splice(0)) {
+    try { proc.kill("SIGKILL"); } catch {}
+  }
+  for (const ws of rawSockets.splice(0)) {
+    try { ws.close(); } catch {}
+  }
+  for (const c of clients.splice(0)) {
+    try { c.close(); } catch {}
+  }
+  for (const s of servers.splice(0)) {
+    try { await s.stop(); } catch {}
+  }
+  resetSessionBridge({ all: true });
+  for (const dir of tmpDirs.splice(0)) {
+    try { fs.rmSync(dir, { recursive: true, force: true }); } catch {}
+  }
+});
+
+describe("pi-ws-server session.reload (#1897)", () => {
+  it("POST /api/reload rejects invalid Host header with 403", async () => {
+    const hub = await startHub();
+    const res = await httpJson(hub.port, "POST", "/api/reload", {
+      headers: { Host: "evil.example.com" },
+      body: { name: "alpha" },
+    });
+    assert.equal(res.status, 403);
+  });
+
+  it("POST /api/reload rejects unauthenticated non-loopback request with 401", async () => {
+    const hub = await startHub({ isLocalClient: () => false });
+    const res = await httpJson(hub.port, "POST", "/api/reload", {
+      body: { name: "alpha" },
+    });
+    assert.equal(res.status, 401);
+  });
+
+  it("POST /api/reload rejects disallowed Origin header with 403", async () => {
+    const hub = await startHub();
+    const res = await httpJson(hub.port, "POST", "/api/reload", {
+      headers: { Origin: "https://evil.example.com" },
+      body: { name: "alpha" },
+    });
+    assert.equal(res.status, 403);
+  });
+
+  it("POST /api/reload rejects text/plain CSRF POST with 415", async () => {
+    const hub = await startHub();
+    const res = await httpJson(hub.port, "POST", "/api/reload", {
+      headers: { "Content-Type": "text/plain" },
+      body: JSON.stringify({ name: "alpha" }),
+    });
+    assert.equal(res.status, 415);
+  });
+
+  it("POST /api/reload rejects peer-role bearer token with 403", async () => {
+    const hub = await startHub();
+    const peerToken = hub.tokenStore.mint({ role: "peer", label: "podman:alpha@proj-a" });
+    const res = await httpJson(hub.port, "POST", "/api/reload", {
+      headers: { Authorization: `Bearer ${peerToken.token}` },
+      body: { name: "alpha" },
+    });
+    assert.equal(res.status, 403);
+  });
+
+  it("POST /api/reload allows client-role bearer token from non-loopback caller", async () => {
+    const hub = await startHub({ isLocalClient: () => false });
+    const peerToken = hub.tokenStore.mint({ role: "peer", label: "alpha-peer" });
+    const peer = await connectPeerClient(
+      hub.port,
+      {
+        sessionId: "sess-client-tok-1",
+        project: "proj-a",
+        cwd: "/tmp/proj-a",
+        cname: "alpha",
+        supervised: true,
+      },
+      { token: peerToken.token },
+    );
+    peer.handleRpc("session", "reload", async () => ({
+      ok: true,
+      reloaded: true,
+      queued: false,
+      mode: "supervisor-restart",
+    }));
+    const clientToken = hub.tokenStore.mint({ role: "client", label: "remote-ui" });
+    const res = await httpJson(hub.port, "POST", "/api/reload", {
+      headers: { Authorization: `Bearer ${clientToken.token}` },
+      body: { name: "alpha" },
+    });
+    assert.equal(res.status, 200);
+    assert.equal(res.body.results.length, 1);
+    assert.equal(res.body.results[0].reloaded, true);
+  });
+
+  it("session.reload RPC rejects token-authenticated peer callers with forbidden", async () => {
+    const hub = await startHub();
+    const hostPeer = await connectPeerClient(hub.port, {
+      sessionId: "sess-host-1",
+      project: "proj-a",
+      cwd: "/tmp/proj-a",
+      cname: "host",
+    });
+    let hostReloaded = false;
+    hostPeer.handleRpc("session", "reload", async () => {
+      hostReloaded = true;
+      return { ok: true, reloaded: true, mode: "reload" };
+    });
+
+    const peerToken = hub.tokenStore.mint({ role: "peer", label: "sandbox", machine: "box-1" });
+    const sandboxPeer = await connectPeerClient(
+      hub.port,
+      {
+        sessionId: "sess-sandbox-1",
+        project: "proj-a",
+        cwd: "/workspace",
+        cname: "sandbox",
+        machine: "box-1",
+      },
+      { token: peerToken.token },
+    );
+
+    await assert.rejects(
+      () => sandboxPeer.rpc("session", "reload", { sessionId: "sess-host-1", force: true }),
+      (err: any) => err?.code === "forbidden",
+    );
+    await assert.rejects(
+      () => sandboxPeer.rpc("session", "reload", { force: true }, { targetSessionId: "sess-host-1" }),
+      (err: any) => err?.code === "forbidden",
+    );
+    assert.equal(hostReloaded, false);
+  });
+
+  it("session.reload RPC rejects supervised peer callers with forbidden", async () => {
+    const hub = await startHub();
+    const hostPeer = await connectPeerClient(hub.port, {
+      sessionId: "sess-host-2",
+      project: "proj-a",
+      cwd: "/tmp/proj-a",
+    });
+    let hostReloaded = false;
+    hostPeer.handleRpc("session", "reload", async () => {
+      hostReloaded = true;
+      return { ok: true, reloaded: true, mode: "reload" };
+    });
+
+    const supervisedPeer = await connectPeerClient(hub.port, {
+      sessionId: "sess-supervised-caller",
+      project: "proj-a",
+      cwd: "/tmp/proj-a",
+      cname: "worker",
+      supervised: true,
+    });
+
+    await assert.rejects(
+      () => supervisedPeer.rpc("session", "reload", { sessionId: "sess-host-2" }),
+      (err: any) => err?.code === "forbidden",
+    );
+    assert.equal(hostReloaded, false);
+  });
+
+  it("reloadSessions enforces project alongside sessionId", async () => {
+    const hub = await startHub();
+    const peer = await connectPeerClient(hub.port, {
+      sessionId: "sess-proj-check",
+      project: "proj-a",
+      cwd: "/tmp/proj-a",
+      cname: "alpha",
+      supervised: true,
+    });
+    let called = 0;
+    peer.handleRpc("session", "reload", async () => {
+      called += 1;
+      return { ok: true, reloaded: true, mode: "supervisor-restart" };
+    });
+
+    const wrongProj = await hub.sessionsHandler.reloadSessions({
+      sessionId: "sess-proj-check",
+      project: "proj-b",
+    });
+    assert.equal(wrongProj.results.length, 0);
+    assert.equal(called, 0);
+
+    const rightProj = await hub.sessionsHandler.reloadSessions({
+      sessionId: "sess-proj-check",
+      project: "proj-a",
+    });
+    assert.equal(rightProj.results.length, 1);
+    assert.equal(rightProj.results[0].reloaded, true);
+    assert.equal(called, 1);
+  });
+
+  it("reloadSessions skips subagentChild sessions when reloading with all: true or project selector", async () => {
+    const hub = await startHub();
+    const regularPeer = await connectPeerClient(hub.port, {
+      sessionId: "sess-regular-1",
+      project: "proj-sub",
+      cwd: "/tmp/proj-sub",
+      cname: "alpha",
+      supervised: true,
+    });
+    const childPeer = await connectPeerClient(hub.port, {
+      sessionId: "sess-child-1",
+      project: "proj-sub",
+      cwd: "/tmp/proj-sub",
+      cname: "child-worker",
+      subagentChild: true,
+    });
+
+    let regularCalls = 0;
+    let childCalls = 0;
+    regularPeer.handleRpc("session", "reload", async () => {
+      regularCalls += 1;
+      return { ok: true, reloaded: true, mode: "supervisor-restart" };
+    });
+    childPeer.handleRpc("session", "reload", async () => {
+      childCalls += 1;
+      return { ok: true, reloaded: true, mode: "reload" };
+    });
+
+    const byAll = await hub.sessionsHandler.reloadSessions({ all: true });
+    assert.equal(byAll.ok, true);
+    assert.deepEqual(
+      byAll.results.map((r) => r.sessionId),
+      ["sess-regular-1"],
+    );
+
+    const byProject = await hub.sessionsHandler.reloadSessions({ project: "proj-sub" });
+    assert.equal(byProject.ok, true);
+    assert.deepEqual(
+      byProject.results.map((r) => r.sessionId),
+      ["sess-regular-1"],
+    );
+
+    const byName = await hub.sessionsHandler.reloadSessions({ name: "child-worker" });
+    assert.equal(byName.ok, true);
+    assert.deepEqual(byName.results, []);
+
+    assert.equal(regularCalls, 2);
+    assert.equal(childCalls, 0);
+  });
+
+  it("reloadSessions refuses direct sessionId reload targeting a subagentChild", async () => {
+    const hub = await startHub();
+    const childPeer = await connectPeerClient(hub.port, {
+      sessionId: "sess-child-direct",
+      project: "proj-sub",
+      cwd: "/tmp/proj-sub",
+      subagentChild: true,
+    });
+
+    let childCalls = 0;
+    childPeer.handleRpc("session", "reload", async () => {
+      childCalls += 1;
+      return { ok: true, reloaded: true, mode: "reload" };
+    });
+
+    const res = await hub.sessionsHandler.reloadSessions({ sessionId: "sess-child-direct" });
+    assert.equal(res.ok, false);
+    assert.equal(res.results.length, 1);
+    assert.equal(res.results[0].sessionId, "sess-child-direct");
+    assert.equal(res.results[0].ok, false);
+    assert.equal(res.results[0].reloaded, false);
+    assert.equal(res.results[0].reason, "subagent_read_only");
+    assert.equal(childCalls, 0);
+  });
+
+  it("reloadSessions maps rejected or timed-out peer RPC to { ok: false, reason }", async () => {
+    const hub = await startHub();
+    const peer = await connectPeerClient(hub.port, {
+      sessionId: "sess-timeout-1",
+      project: "proj-a",
+      cwd: "/tmp/proj-a",
+      cname: "slow-peer",
+      supervised: true,
+    });
+    peer.handleRpc("session", "reload", async () => {
+      await sleep(500);
+      return { ok: true, reloaded: true };
+    });
+
+    const res = await hub.sessionsHandler.reloadSessions({
+      sessionId: "sess-timeout-1",
+      timeoutMs: 200,
+    });
+    assert.equal(res.ok, true);
+    assert.equal(res.results.length, 1);
+    assert.equal(res.results[0].ok, false);
+    assert.equal(res.results[0].reloaded, false);
+    assert.equal(res.results[0].reason, "timeout");
+  });
+
+  it("POST /api/reload rejects missing target selector with 400", async () => {
+    const hub = await startHub();
+    const res = await httpJson(hub.port, "POST", "/api/reload", { body: {} });
+    assert.equal(res.status, 400);
+  });
+
+  it("POST /api/reload targets a single peer by name", async () => {
+    const hub = await startHub();
+    const alpha = await connectPeerClient(hub.port, {
+      sessionId: "sess-alpha",
+      project: "proj-a",
+      cwd: "/tmp/proj-a",
+      cname: "alpha",
+      supervised: true,
+    });
+    const beta = await connectPeerClient(hub.port, {
+      sessionId: "sess-beta",
+      project: "proj-a",
+      cwd: "/tmp/proj-a",
+      cname: "beta",
+      supervised: true,
+    });
+
+    const received: string[] = [];
+    alpha.handleRpc("session", "reload", async (params) => {
+      received.push(`alpha:${Boolean(params?.force)}`);
+      return { ok: true, reloaded: true, queued: false, mode: "supervisor-restart" };
+    });
+    beta.handleRpc("session", "reload", async () => {
+      received.push("beta");
+      return { ok: true, reloaded: true, queued: false, mode: "supervisor-restart" };
+    });
+
+    const res = await httpJson(hub.port, "POST", "/api/reload", {
+      body: { name: "alpha", force: true },
+    });
+    assert.equal(res.status, 200);
+    assert.equal(res.body.ok, true);
+    assert.equal(res.body.results.length, 1);
+    assert.equal(res.body.results[0].sessionId, "sess-alpha");
+    assert.equal(res.body.results[0].cname, "alpha");
+    assert.equal(res.body.results[0].reloaded, true);
+    assert.deepEqual(received, ["alpha:true"]);
+  });
+
+  it("session.reload RPC with all:true excludes excludeSessionId", async () => {
+    const hub = await startHub();
+    const selfPeer = await connectPeerClient(hub.port, {
+      sessionId: "sess-self",
+      project: "proj-a",
+      cwd: "/tmp/proj-a",
+      cname: "orchestrator",
+    });
+    const peer1 = await connectPeerClient(hub.port, {
+      sessionId: "sess-p1",
+      project: "proj-a",
+      cwd: "/tmp/proj-a",
+      cname: "worker-1",
+      supervised: true,
+    });
+    const peer2 = await connectPeerClient(hub.port, {
+      sessionId: "sess-p2",
+      project: "proj-a",
+      cwd: "/tmp/proj-a",
+      cname: "worker-2",
+      supervised: true,
+    });
+
+    let selfCalled = false;
+    selfPeer.handleRpc("session", "reload", async () => {
+      selfCalled = true;
+      return { ok: true, reloaded: true, mode: "reload" };
+    });
+    peer1.handleRpc("session", "reload", async () => ({
+      ok: true,
+      reloaded: true,
+      queued: true,
+      mode: "supervisor-restart",
+    }));
+    peer2.handleRpc("session", "reload", async () => ({
+      ok: true,
+      reloaded: true,
+      queued: false,
+      mode: "supervisor-restart",
+    }));
+
+    const client = await connectClient(hub.port);
+    const resp = await client.rpc<{ ok: boolean; results: any[] }>("session", "reload", {
+      all: true,
+      excludeSessionId: "sess-self",
+    });
+
+    assert.equal(resp.ok, true);
+    assert.equal(selfCalled, false);
+    assert.equal(resp.results.length, 2);
+    const byId = new Map(resp.results.map((r) => [r.sessionId, r]));
+    assert.equal(byId.get("sess-p1")?.queued, true);
+    assert.equal(byId.get("sess-p2")?.queued, false);
+    assert.equal(byId.get("sess-p2")?.reloaded, true);
+  });
+
+  it("interactive ws-hub session queues session.reload while busy", async () => {
+    const hub = await startHub();
+    const cwd = makeTmpDir("pi-ws-reload-busy-");
+    const { pi, sentUserMessages, emit } = createFakePi();
+
+    withSavedEnv({
+      PI_WS_URL: `ws://127.0.0.1:${hub.port}/ws/peer`,
+      PI_SUBAGENT_CHILD: undefined,
+      PI_ONESHOT: undefined,
+      PI_COMS_SUPERVISED_PEER: undefined,
+    });
+
+    registerWsHub(pi, { reloadDispatchDelayMs: 5 });
+    const ctx = {
+      cwd,
+      hasUI: true,
+      mode: "tui",
+      isIdle: () => false,
+      sessionManager: { getSessionId: () => "sess-interactive-busy" },
+    };
+    await emit("session_start", { reason: "startup" }, ctx);
+    await sleep(100);
+    await emit("agent_start", {}, ctx);
+
+    const res = await httpJson(hub.port, "POST", "/api/reload", {
+      body: { sessionId: "sess-interactive-busy" },
+    });
+    assert.equal(res.status, 200);
+    assert.equal(res.body.results.length, 1);
+    assert.equal(res.body.results[0].queued, true);
+    assert.equal(res.body.results[0].mode, "reload");
+    assert.equal(sentUserMessages.length, 0);
+
+    await emit("session_shutdown", {}, ctx);
+  });
+
+  it("interactive ws-hub session dispatches /ws-reload on agent_end without writing reload.flag", async () => {
+    const hub = await startHub();
+    const cwd = makeTmpDir("pi-ws-reload-idle-");
+    const { pi, sentUserMessages, emit } = createFakePi();
+
+    withSavedEnv({
+      PI_WS_URL: `ws://127.0.0.1:${hub.port}/ws/peer`,
+      PI_SUBAGENT_CHILD: undefined,
+      PI_ONESHOT: undefined,
+      PI_COMS_SUPERVISED_PEER: undefined,
+    });
+
+    registerWsHub(pi, { reloadDispatchDelayMs: 5 });
+    let idle = false;
+    const ctx = {
+      cwd,
+      hasUI: true,
+      mode: "tui",
+      isIdle: () => idle,
+      sessionManager: { getSessionId: () => "sess-interactive-idle" },
+    };
+    await emit("session_start", { reason: "startup" }, ctx);
+    await sleep(100);
+    await emit("agent_start", {}, ctx);
+
+    await httpJson(hub.port, "POST", "/api/reload", {
+      body: { sessionId: "sess-interactive-idle" },
+    });
+
+    idle = true;
+    await emit("agent_end", {}, ctx);
+    assert.equal(sentUserMessages.length, 1);
+    assert.equal(sentUserMessages[0].content, "/ws-reload");
+    assert.equal(sentUserMessages[0].opts?.deliverAs, "followUp");
+    assert.equal(fs.existsSync(path.join(cwd, ".pi", "run", "reload.flag")), false);
+
+    await emit("session_shutdown", {}, ctx);
+  });
+
+  it("/ws-reload command invokes ctx.reload() when idle", async () => {
+    const { pi, commands } = createFakePi();
+
+    withSavedEnv({
+      PI_SUBAGENT_CHILD: undefined,
+      PI_ONESHOT: undefined,
+    });
+
+    registerWsHub(pi, { reloadDispatchDelayMs: 5 });
+    let reloadCalled = false;
+    const ctx = {
+      cwd: makeTmpDir("pi-ws-reload-cmd-"),
+      hasUI: true,
+      mode: "tui",
+      isIdle: () => true,
+      waitForIdle: async () => {},
+      reload: async () => {
+        reloadCalled = true;
+        return true;
+      },
+      sessionManager: { getSessionId: () => "sess-cmd-1" },
+    };
+
+    const wsReloadHandler = commands.get("ws-reload");
+    assert.ok(wsReloadHandler, "/ws-reload command should be registered");
+    await wsReloadHandler!("", ctx);
+    assert.equal(reloadCalled, true);
+  });
+
+  it("supervised ws-hub peer exits with WS_HUB_PEER_RELOAD_EXIT_CODE on session.reload", async () => {
+    const hub = await startHub();
+    const cwd = makeTmpDir("pi-ws-reload-supervised-");
+    const { pi, emit } = createFakePi();
+
+    withSavedEnv({
+      PI_WS_URL: `ws://127.0.0.1:${hub.port}/ws/peer`,
+      PI_SUBAGENT_CHILD: undefined,
+      PI_ONESHOT: undefined,
+      PI_COMS_SUPERVISED_PEER: "1",
+      PI_PEER_CNAME: "pod-worker",
+      PI_PEER_PROJECT: "proj-r",
+    });
+
+    const exitCodes: number[] = [];
+    registerWsHub(pi, {
+      reloadDispatchDelayMs: 5,
+      onSupervisedReloadExit: (code) => exitCodes.push(code),
+    });
+    const ctx = {
+      cwd,
+      hasUI: true,
+      mode: "rpc",
+      isIdle: () => true,
+      sessionManager: { getSessionId: () => "sess-sup-1" },
+    };
+    await emit("session_start", { reason: "startup" }, ctx);
+    await sleep(100);
+
+    const res = await httpJson(hub.port, "POST", "/api/reload", {
+      body: { name: "pod-worker" },
+    });
+    assert.equal(res.status, 200);
+    assert.equal(res.body.results.length, 1);
+    assert.equal(res.body.results[0].mode, "supervisor-restart");
+    assert.equal(res.body.results[0].reloaded, true);
+
+    await sleep(50);
+    assert.deepEqual(exitCodes, [WS_HUB_PEER_RELOAD_EXIT_CODE]);
+    await emit("session_shutdown", {}, ctx);
+  });
+
+  it("unsupervised RPC ws-hub session does NOT exit with code 75 on session.reload", async () => {
+    const hub = await startHub();
+    const cwd = makeTmpDir("pi-ws-reload-unsup-rpc-");
+    const { pi, sentUserMessages, emit } = createFakePi();
+
+    withSavedEnv({
+      PI_WS_URL: `ws://127.0.0.1:${hub.port}/ws/peer`,
+      PI_SUBAGENT_CHILD: undefined,
+      PI_ONESHOT: undefined,
+      PI_COMS_SUPERVISED_PEER: undefined,
+      PI_COMS_SUPERVISED: undefined,
+    });
+
+    const exitCodes: number[] = [];
+    registerWsHub(pi, {
+      reloadDispatchDelayMs: 5,
+      onSupervisedReloadExit: (code) => exitCodes.push(code),
+    });
+    const ctx = {
+      cwd,
+      hasUI: false,
+      mode: "rpc",
+      isIdle: () => true,
+      sessionManager: { getSessionId: () => "sess-unsup-rpc-1" },
+    };
+    await emit("session_start", { reason: "startup" }, ctx);
+    await sleep(100);
+
+    const res = await httpJson(hub.port, "POST", "/api/reload", {
+      body: { sessionId: "sess-unsup-rpc-1" },
+    });
+    assert.equal(res.status, 200);
+    assert.equal(res.body.results.length, 1);
+    assert.equal(res.body.results[0].mode, "reload");
+
+    await sleep(50);
+    assert.deepEqual(exitCodes, []);
+    assert.equal(sentUserMessages.length, 1);
+    assert.equal(sentUserMessages[0].content, "/ws-reload");
+    await emit("session_shutdown", {}, ctx);
+  });
+
+  it("runPodmanReloadCycle re-prepares agent dir, re-mints WS token, and launches replacement with PI_PEER_CONTINUE=1", async () => {
+    const cwd = makeTmpDir("pi-podman-cycle-");
+    const steps: string[] = [];
+    let launchedArgs: string[] = [];
+
+    const result = await runPodmanReloadCycle({
+      containerName: "pi-peer-proj-worker-1234",
+      cname: "worker",
+      project: "proj-r",
+      removeOwnContainer: () => {
+        steps.push("remove");
+        return true;
+      },
+      revokeWsToken: () => {
+        steps.push("revoke");
+      },
+      preserveSessionAndCheckOwner: () => {
+        steps.push("owner");
+        return { owned: true, preservedSessionId: {} };
+      },
+      prepareAgentDir: () => {
+        steps.push("prepareAgentDir");
+        return { agentDir: cwd };
+      },
+      mintWsToken: async () => {
+        steps.push("mintToken");
+        return { wsHubTarget: { port: 19192 }, mintedWsToken: { tokenId: "tok-2", token: "secret-2" } };
+      },
+      buildRunArgs: ({ isReload, resumeSession, continueSession, agentMounts, wsAuth }) => {
+        steps.push("buildArgs");
+        return buildPodmanRunArgs({
+          containerName: "pi-peer-proj-worker-1234",
+          imageTag: "localhost/pi-peer:latest",
+          uid: 1000,
+          gid: 1000,
+          selinuxEnforcing: false,
+          cpus: 2,
+          memory: "2g",
+          pidsLimit: 256,
+          piConfigDir: cwd,
+          agentDir: agentMounts.agentDir,
+          entrypointPath: path.join(cwd, "entrypoint.sh"),
+          gitconfigSeedPath: path.join(cwd, "gitconfig"),
+          workspacePath: cwd,
+          comsDir: cwd,
+          cname: "worker",
+          project: "proj-r",
+          ...(resumeSession ? { session: resumeSession } : {}),
+          ...(isReload && continueSession ? { continueSession: true } : {}),
+          wsHubPort: wsAuth.wsHubTarget.port,
+          wsHubTokenEnv: true,
+        });
+      },
+      launchContainer: async ({ runArgs }) => {
+        steps.push("launch");
+        launchedArgs = runArgs;
+        return "cid-new-123456";
+      },
+      retryDelayMs: 0,
+    });
+
+    assert.equal(result.ok, true);
+    assert.equal(result.continueSession, true);
+    assert.equal(result.cid, "cid-new-123456");
+    assert.deepEqual(steps, ["remove", "revoke", "owner", "prepareAgentDir", "mintToken", "buildArgs", "launch"]);
+    assert.ok(launchedArgs.includes("PI_PEER_CONTINUE=1"));
+  });
+
+  it("runPodmanReloadCycle retries container removal once and aborts cleanly if removal fails", async () => {
+    let removeCalls = 0;
+    let launchCalls = 0;
+    let revokeCalls = 0;
+    const logged: string[] = [];
+
+    const result = await runPodmanReloadCycle({
+      containerName: "pi-peer-stuck-1234",
+      cname: "stuck",
+      project: "proj-r",
+      removeOwnContainer: () => {
+        removeCalls += 1;
+        return false;
+      },
+      revokeWsToken: () => {
+        revokeCalls += 1;
+      },
+      preserveSessionAndCheckOwner: () => ({ owned: true, preservedSessionId: {} }),
+      prepareAgentDir: () => ({ agentDir: "/tmp" }),
+      mintWsToken: async () => ({ wsHubTarget: null, mintedWsToken: null }),
+      buildRunArgs: () => [],
+      launchContainer: async () => {
+        launchCalls += 1;
+        return "should-not-launch";
+      },
+      retryDelayMs: 1,
+      sleepFn: async () => {},
+      logger: {
+        warn: (ev: string) => logged.push(`warn:${ev}`),
+        error: (ev: string) => logged.push(`error:${ev}`),
+        info: (ev: string) => logged.push(`info:${ev}`),
+      },
+    });
+
+    assert.equal(result.ok, false);
+    assert.equal(result.reason, "container_remove_failed");
+    assert.equal(removeCalls, 2);
+    assert.equal(revokeCalls, 1);
+    assert.equal(launchCalls, 0);
+    assert.deepEqual(logged, [
+      "warn:podman_peer_reload_remove_retry",
+      "error:podman_peer_reload_remove_failed",
+    ]);
+  });
+
+  it("runPodmanReloadCycle retries a transient replacement launch failure once and succeeds", async () => {
+    let launchCalls = 0;
+    let revokeCalls = 0;
+    const sleepDelays: number[] = [];
+    const logged: string[] = [];
+
+    const result = await runPodmanReloadCycle({
+      containerName: "pi-peer-retry-1234",
+      cname: "retry-peer",
+      project: "proj-r",
+      removeOwnContainer: () => true,
+      revokeWsToken: () => {
+        revokeCalls += 1;
+      },
+      preserveSessionAndCheckOwner: () => ({ owned: true, preservedSessionId: {} }),
+      prepareAgentDir: () => ({ agentDir: "/tmp" }),
+      mintWsToken: async () => ({
+        wsHubTarget: { port: 19192 },
+        mintedWsToken: { tokenId: "tok-retry-1", token: "sec-retry-1" },
+      }),
+      buildRunArgs: () => ["run", "-d", "localhost/pi-peer:latest"],
+      launchContainer: async () => {
+        launchCalls += 1;
+        if (launchCalls === 1) throw new Error("transient podman run failure");
+        return "cid-retry-ok";
+      },
+      retryDelayMs: 5,
+      sleepFn: async (ms: number) => {
+        sleepDelays.push(ms);
+      },
+      logger: {
+        warn: (ev: string) => logged.push(`warn:${ev}`),
+        error: (ev: string) => logged.push(`error:${ev}`),
+        info: (ev: string) => logged.push(`info:${ev}`),
+      },
+    });
+
+    assert.equal(result.ok, true);
+    assert.equal(result.cid, "cid-retry-ok");
+    assert.equal(launchCalls, 2);
+    assert.equal(revokeCalls, 1);
+    assert.deepEqual(sleepDelays, [5]);
+    assert.ok(logged.includes("warn:podman_peer_reload_launch_retry"));
+  });
+
+  it("createWsHubTokenLifecycle awaits in-flight mint on shutdown and immediately revokes the freshly minted token", async () => {
+    let shuttingDown = false;
+    let mintedCallbackCalls = 0;
+    const revoked: Array<{ target: any; tokenId: string }> = [];
+    const target = { port: 19192, bind: "0.0.0.0" };
+
+    let resolveMint!: (val: { tokenId: string; token: string } | null) => void;
+    let mintStarted!: () => void;
+    const mintStartedPromise = new Promise<void>((resolve) => {
+      mintStarted = resolve;
+    });
+
+    const lifecycle = createWsHubTokenLifecycle({
+      resolveTarget: async () => target,
+      mintToken: () => {
+        mintStarted();
+        return new Promise((resolve) => {
+          resolveMint = resolve;
+        });
+      },
+      revokeToken: async (revTarget, tokenId) => {
+        revoked.push({ target: revTarget, tokenId });
+        return true;
+      },
+      isShuttingDown: () => shuttingDown,
+      onTokenMinted: () => {
+        mintedCallbackCalls += 1;
+      },
+      containerName: "pi-peer-race-1234",
+    });
+
+    const ensurePromise = lifecycle.ensureToken();
+    await mintStartedPromise;
+
+    shuttingDown = true;
+    let revokeSettled = false;
+    const revokePromise = lifecycle.revokeIfNeeded(2_000).then((ok) => {
+      revokeSettled = true;
+      return ok;
+    });
+
+    // Give microtasks a turn: revokeIfNeeded must wait for the in-flight mint before settling.
+    await Promise.resolve();
+    assert.equal(revokeSettled, false);
+
+    resolveMint({ tokenId: "tok-race-99", token: "sec-race-99" });
+
+    const [ensureResult, revokeResult] = await Promise.all([ensurePromise, revokePromise]);
+    assert.equal(ensureResult, null);
+    assert.equal(revokeResult, true);
+    assert.equal(mintedCallbackCalls, 0);
+    assert.deepEqual(revoked, [{ target, tokenId: "tok-race-99" }]);
+    assert.deepEqual(lifecycle.getState(), { wsHubTarget: null, mintedWsToken: null });
+  });
+
+  it("buildPodmanRunArgs sets PI_PEER_CONTINUE=1 when continueSession is true", () => {
+    const cwd = makeTmpDir("pi-podman-continue-");
+    const podmanArgs = buildPodmanRunArgs({
+      containerName: "pi-peer-test-1234",
+      imageTag: "localhost/pi-peer:latest",
+      uid: 1000,
+      gid: 1000,
+      selinuxEnforcing: false,
+      cpus: 2,
+      memory: "2g",
+      pidsLimit: 256,
+      piConfigDir: cwd,
+      agentDir: cwd,
+      entrypointPath: path.join(cwd, "entrypoint.sh"),
+      gitconfigSeedPath: path.join(cwd, "gitconfig"),
+      workspacePath: cwd,
+      comsDir: cwd,
+      cname: "pod-worker",
+      project: "proj-r",
+      continueSession: true,
+    });
+    assert.ok(podmanArgs.includes("PI_PEER_CONTINUE=1"));
+  });
+
+  it("coms-peer-supervisor restarts native peer with --continue after exit code 75", async () => {
+    const cwd = makeTmpDir("pi-sup-restart-cwd-");
+    const fakeBinDir = makeTmpDir("pi-fake-bin-");
+    const homeDir = makeTmpDir("pi-sup-home-");
+    const logPath = path.join(fakeBinDir, "invocations.jsonl");
+    const fakePiPath = path.join(fakeBinDir, "pi");
+    fs.writeFileSync(
+      fakePiPath,
+      `#!/usr/bin/env node
+const fs = require("node:fs");
+const args = process.argv.slice(2);
+const countFile = ${JSON.stringify(logPath)};
+let count = 0;
+if (fs.existsSync(countFile)) count = fs.readFileSync(countFile, "utf8").trim().split("\\n").filter(Boolean).length;
+fs.appendFileSync(countFile, JSON.stringify({ run: count + 1, args }) + "\\n");
+if (count === 0) {
+  setTimeout(() => process.exit(${WS_HUB_PEER_RELOAD_EXIT_CODE}), 40);
+} else {
+  setInterval(() => {}, 1000);
+}
+`,
+      { mode: 0o755 },
+    );
+    const supervisorScript = path.resolve("scripts/coms-peer-supervisor.mjs");
+    const sup = spawn(
+      process.execPath,
+      [supervisorScript, "reload-native", "--project", "proj-sup", "--cwd", cwd],
+      {
+        env: isolatedChildEnv(homeDir, {
+          PATH: `${fakeBinDir}:${process.env.PATH ?? ""}`,
+          PI_COMS_DIR: path.join(homeDir, ".pi", "coms"),
+        }),
+        stdio: "ignore",
+      },
+    );
+    childProcs.push(sup);
+
+    const deadline = Date.now() + 5000;
+    let lines: Array<{ run: number; args: string[] }> = [];
+    while (Date.now() < deadline) {
+      if (fs.existsSync(logPath)) {
+        lines = fs
+          .readFileSync(logPath, "utf8")
+          .trim()
+          .split("\n")
+          .filter(Boolean)
+          .map((l) => JSON.parse(l));
+        if (lines.length >= 2) break;
+      }
+      await sleep(40);
+    }
+    assert.equal(lines.length, 2, "supervisor should restart child once after exit code 75");
+    assert.equal(lines[0].args.includes("--continue"), false);
+    assert.equal(lines[1].args.includes("--continue"), true);
+    sup.kill("SIGTERM");
+  });
+
+  it("coms_peer_reload tool scopes to ownProject by default and excludes caller session", async () => {
+    const hub = await startHub();
+    const selfPeer = await connectPeerClient(hub.port, {
+      sessionId: "sess-caller",
+      project: "tmp__proj-c",
+      cwd: "/tmp/proj-c",
+      cname: "lead",
+    });
+    const targetPeer = await connectPeerClient(hub.port, {
+      sessionId: "sess-target",
+      project: "tmp__proj-c",
+      cwd: "/tmp/proj-c",
+      cname: "helper",
+      supervised: true,
+    });
+    const otherProjectPeer = await connectPeerClient(hub.port, {
+      sessionId: "sess-other-proj",
+      project: "other-proj",
+      cwd: "/tmp/other-proj",
+      cname: "foreign-helper",
+      supervised: true,
+    });
+
+    const reloads: string[] = [];
+    selfPeer.handleRpc("session", "reload", async () => {
+      reloads.push("lead");
+      return { ok: true, reloaded: true, mode: "reload" };
+    });
+    targetPeer.handleRpc("session", "reload", async () => {
+      reloads.push("helper");
+      return { ok: true, reloaded: true, mode: "supervisor-restart" };
+    });
+    otherProjectPeer.handleRpc("session", "reload", async () => {
+      reloads.push("foreign-helper");
+      return { ok: true, reloaded: true, mode: "supervisor-restart" };
+    });
+
+    withSavedEnv({
+      PI_SUBAGENT_CHILD: undefined,
+      PI_COMS_SUPERVISED_PEER: undefined,
+    });
+
+    const { pi, tools } = createFakePi();
+    registerComs(pi, {
+      wsHubUrl: `ws://127.0.0.1:${hub.port}/ws/peer`,
+      allowSubagentChild: true,
+      registerSignalHandlers: false,
+    });
+    publishWsHubClient(() => selfPeer, "sess-caller");
+
+    const ctx = {
+      cwd: "/tmp/proj-c",
+      hasUI: true,
+      ui: { notify() {} },
+      sessionManager: { getSessionId: () => "sess-caller" },
+    };
+
+    const reloadTool = tools.get("coms_peer_reload");
+    assert.ok(reloadTool, "coms_peer_reload tool should be registered");
+    const toolRes = await reloadTool.execute("t1", { all: true }, undefined, undefined, ctx);
+    assert.equal(toolRes.details.ok, true);
+    assert.deepEqual(reloads, ["helper"]);
+  });
+
+  it("/reload-peers command dispatches session.reload scoped to ownProject for named peer", async () => {
+    const hub = await startHub();
+    const selfPeer = await connectPeerClient(hub.port, {
+      sessionId: "sess-cmd-caller",
+      project: "tmp__proj-c",
+      cwd: "/tmp/proj-c",
+      cname: "lead",
+    });
+    const targetPeer = await connectPeerClient(hub.port, {
+      sessionId: "sess-cmd-target",
+      project: "tmp__proj-c",
+      cwd: "/tmp/proj-c",
+      cname: "helper",
+      supervised: true,
+    });
+    const foreignPeer = await connectPeerClient(hub.port, {
+      sessionId: "sess-cmd-foreign",
+      project: "other-proj",
+      cwd: "/tmp/other-proj",
+      cname: "helper",
+      supervised: true,
+    });
+
+    const reloads: string[] = [];
+    targetPeer.handleRpc("session", "reload", async () => {
+      reloads.push("tmp__proj-c:helper");
+      return { ok: true, reloaded: true, mode: "supervisor-restart" };
+    });
+    foreignPeer.handleRpc("session", "reload", async () => {
+      reloads.push("other-proj:helper");
+      return { ok: true, reloaded: true, mode: "supervisor-restart" };
+    });
+
+    withSavedEnv({
+      PI_SUBAGENT_CHILD: undefined,
+      PI_COMS_SUPERVISED_PEER: undefined,
+    });
+
+    const { pi, commands } = createFakePi();
+    registerComs(pi, {
+      wsHubUrl: `ws://127.0.0.1:${hub.port}/ws/peer`,
+      allowSubagentChild: true,
+      registerSignalHandlers: false,
+    });
+    publishWsHubClient(() => selfPeer, "sess-cmd-caller");
+
+    const ctx = {
+      cwd: "/tmp/proj-c",
+      hasUI: true,
+      ui: { notify() {} },
+      sessionManager: { getSessionId: () => "sess-cmd-caller" },
+    };
+
+    const cmd = commands.get("reload-peers");
+    assert.ok(cmd, "/reload-peers command should be registered");
+    await cmd!("helper", ctx);
+    assert.deepEqual(reloads, ["tmp__proj-c:helper"]);
+  });
+
+  it("/reload-peers command refuses execution inside supervised COMS peer sessions", async () => {
+    withSavedEnv({
+      PI_COMS_SUPERVISED_PEER: "1",
+    });
+
+    const { pi, commands } = createFakePi();
+    registerComs(pi, {
+      allowSubagentChild: true,
+      registerSignalHandlers: false,
+    });
+
+    const notices: Array<{ msg: string; level: string }> = [];
+    const ctx = {
+      cwd: "/tmp/proj-c",
+      hasUI: true,
+      ui: { notify(msg: string, level: string) { notices.push({ msg, level }); } },
+      sessionManager: { getSessionId: () => "sess-sup-cmd" },
+    };
+
+    const cmd = commands.get("reload-peers");
+    assert.ok(cmd, "/reload-peers command should be registered");
+    await cmd!("all", ctx);
+    assert.equal(notices.length, 1);
+    assert.equal(notices[0].level, "warning");
+    assert.match(notices[0].msg, /Refused: \/reload-peers is blocked/);
+  });
+
+  it("PiDash browser session-reload rejects non-loopback client when bound to loopback", () => {
+    const sent: any[] = [];
+    let postCalled = false;
+
+    handlePidashBrowserSessionReload({
+      ws: { send: (raw) => sent.push(JSON.parse(raw)) },
+      parsed: { type: "session-reload", sessionId: "sess-1", requestId: "req-nonloop" },
+      listenAddress: "127.0.0.1",
+      remoteAddress: "192.168.1.50",
+      piClients: new Map(),
+      postReload: async () => {
+        postCalled = true;
+        return { ok: true, results: [] };
+      },
+    });
+
+    assert.equal(postCalled, false);
+    assert.equal(sent.length, 1);
+    assert.equal(sent[0].type, "session-reload-result");
+    assert.equal(sent[0].requestId, "req-nonloop");
+    assert.equal(sent[0].ok, false);
+    assert.match(sent[0].message, /restricted to localhost/);
+  });
+
+  it("PiDash browser session-reload routes through pi-ws-server POST /api/reload", async () => {
+    const hub = await startHub();
+    const peer = await connectPeerClient(hub.port, {
+      sessionId: "sess-pidash-1",
+      project: "proj-ui",
+      cwd: "/tmp/proj-ui",
+      cname: "ui-peer",
+      supervised: true,
+    });
+    let reloadCount = 0;
+    peer.handleRpc("session", "reload", async () => {
+      reloadCount += 1;
+      return { ok: true, reloaded: true, queued: false, mode: "supervisor-restart" };
+    });
+
+    const pidashPort = await getFreePort();
+    const homeDir = makeTmpDir("pi-pidash-reload-home-");
+    const pidashProc = spawn(
+      process.execPath,
+      ["--import", "tsx", path.resolve("scripts/pidash-server.ts")],
+      {
+        env: isolatedChildEnv(homeDir, {
+          PI_PIDASH_PORT: String(pidashPort),
+          PI_PIDASH_BIND: "127.0.0.1",
+          PI_WS_URL: `http://127.0.0.1:${hub.port}`,
+        }),
+        stdio: "ignore",
+      },
+    );
+    childProcs.push(pidashProc);
+    await waitForHttpOk(pidashPort, "/api/health");
+
+    const browserWs = new WebSocket(`ws://127.0.0.1:${pidashPort}/ws/browser`);
+    rawSockets.push(browserWs);
+    await new Promise<void>((resolve, reject) => {
+      browserWs.once("open", () => resolve());
+      browserWs.once("error", reject);
+    });
+
+    const resultPromise = new Promise<any>((resolve, reject) => {
+      const t = setTimeout(() => reject(new Error("session-reload-result timeout")), 4000);
+      browserWs.on("message", (raw) => {
+        const msg = JSON.parse(String(raw));
+        if (msg.type === "session-reload-result") {
+          clearTimeout(t);
+          resolve(msg);
+        }
+      });
+    });
+
+    browserWs.send(
+      JSON.stringify({
+        type: "session-reload",
+        sessionId: "sess-pidash-1",
+        requestId: "req-1",
+      }),
+    );
+
+    const msg = await resultPromise;
+    assert.equal(msg.ok, true);
+    assert.equal(msg.requestId, "req-1");
+    assert.equal(msg.results.length, 1);
+    assert.equal(reloadCount, 1);
+  });
+});

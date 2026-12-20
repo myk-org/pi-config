@@ -61,14 +61,60 @@ def _load_network_mounts_mod() -> Any:
     return _NETWORK_MOUNTS_MOD
 
 
-def _unavailable_network_mount(path: Path | str) -> Any | None:
+def _unavailable_network_mount(
+    path: Path | str,
+    *,
+    mount_cache: dict[str, Any | None] | None = None,
+) -> Any | None:
+    if mount_cache is not None:
+        key = str(path)
+        if key in mount_cache:
+            return mount_cache[key]
+        mount = _load_network_mounts_mod().get_unreachable_network_mount(path)
+        mount_cache[key] = mount
+        return mount
     return _load_network_mounts_mod().get_unreachable_network_mount(path)
 
 
-def _safe_resolve_or_lexical(path: Path | str) -> Path:
-    if _unavailable_network_mount(path) is not None:
-        return Path(_load_network_mounts_mod().safe_lexical_path(path))
-    return Path(path).expanduser().resolve()
+def _safe_resolve_or_lexical(
+    path: Path | str,
+    *,
+    resolve_cache: dict[str, Path] | None = None,
+    mount_cache: dict[str, Any | None] | None = None,
+) -> Path:
+    key = str(path)
+    if resolve_cache is not None and key in resolve_cache:
+        return resolve_cache[key]
+    if _unavailable_network_mount(path, mount_cache=mount_cache) is not None:
+        resolved = Path(_load_network_mounts_mod().safe_lexical_path(path))
+    else:
+        resolved = Path(path).expanduser().resolve()
+    if resolve_cache is not None:
+        resolve_cache[key] = resolved
+    return resolved
+
+
+def _has_network_mount_under(
+    root_dir: Path,
+    *,
+    resolve_cache: dict[str, Path] | None = None,
+    mount_cache: dict[str, Any | None] | None = None,
+) -> bool:
+    """Return True if any mounted network filesystem lives strictly inside ``root_dir``."""
+    mounts = _load_network_mounts_mod().load_mounts()
+    if not mounts:
+        return False
+    roots = {os.path.normpath(str(root_dir))}
+    try:
+        roots.add(
+            os.path.normpath(
+                str(_safe_resolve_or_lexical(root_dir, resolve_cache=resolve_cache, mount_cache=mount_cache))
+            )
+        )
+    except OSError:
+        pass
+    prefixes = tuple("/" if r == "/" else r + "/" for r in roots)
+    return any(entry.is_network and entry.mountpoint.startswith(prefixes) for entry in mounts)
 
 
 VALID_PERIODS = frozenset({"all", "today", "7d", "30d"})
@@ -200,7 +246,11 @@ def _read_coms_dir_from_settings_file(settings_path: Path) -> Path | None:
     return None
 
 
-def default_coms_dirs(extra_project_roots: list[str] | None = None) -> list[Path]:
+def default_coms_dirs(
+    extra_project_roots: list[str] | None = None,
+    *,
+    mount_cache: dict[str, Any | None] | None = None,
+) -> list[Path]:
     """Resolve all candidate host COMS root directories (env, global/project ``coms_dir`` settings, default)."""
     candidates: list[Path] = []
     env_coms = os.environ.get("PI_COMS_DIR", "").strip()
@@ -213,20 +263,25 @@ def default_coms_dirs(extra_project_roots: list[str] | None = None) -> list[Path
         if cfg_dir is not None:
             candidates.append(cfg_dir)
 
+    seen_roots: set[str] = set()
     for root in extra_project_roots or ():
         if not root or not root.startswith("/"):
             continue
-        mount = _unavailable_network_mount(root)
+        norm_root = os.path.normpath(root)
+        if norm_root in seen_roots:
+            continue
+        seen_roots.add(norm_root)
+        mount = _unavailable_network_mount(norm_root, mount_cache=mount_cache)
         if mount is not None:
             log.warning(
                 "network_mount_unavailable action=skip_project_settings path=%s mountpoint=%s fstype=%s source=%s",
-                root,
+                norm_root,
                 mount.mountpoint,
                 mount.fstype,
                 mount.source,
             )
             continue
-        proj_pi = Path(root) / ".pi"
+        proj_pi = Path(norm_root) / ".pi"
         for name in ("pi-config-settings.json", "pi-config-settings.jsonc"):
             cfg_dir = _read_coms_dir_from_settings_file(proj_pi / name)
             if cfg_dir is not None:
@@ -237,7 +292,7 @@ def default_coms_dirs(extra_project_roots: list[str] | None = None) -> list[Path
     deduped: list[Path] = []
     seen: set[str] = set()
     for p in candidates:
-        mount = _unavailable_network_mount(p)
+        mount = _unavailable_network_mount(p, mount_cache=mount_cache)
         if mount is not None:
             log.warning(
                 "network_mount_unavailable action=skip_coms_dir path=%s mountpoint=%s fstype=%s source=%s",
@@ -584,22 +639,26 @@ def _extract_usage_from_entry(
 
 def _discover_session_files(
     sessions_dir: Path,
+    *,
+    skip_mount_check: bool = False,
+    mount_cache: dict[str, Any | None] | None = None,
 ) -> tuple[list[tuple[str, str, os.stat_result]], list[str], bool]:
     """Scan ``sessions_dir`` via ``os.scandir``.
 
     Returns ``(discovered_files, failed_subdirs, root_scan_failed)`` so transient
     I/O errors never cause previously indexed rows to be pruned.
     """
-    mount = _unavailable_network_mount(sessions_dir)
-    if mount is not None:
-        log.warning(
-            "network_mount_unavailable action=skip_sessions_scan path=%s mountpoint=%s fstype=%s source=%s",
-            sessions_dir,
-            mount.mountpoint,
-            mount.fstype,
-            mount.source,
-        )
-        return [], [], True
+    if not skip_mount_check:
+        mount = _unavailable_network_mount(sessions_dir, mount_cache=mount_cache)
+        if mount is not None:
+            log.warning(
+                "network_mount_unavailable action=skip_sessions_scan path=%s mountpoint=%s fstype=%s source=%s",
+                sessions_dir,
+                mount.mountpoint,
+                mount.fstype,
+                mount.source,
+            )
+            return [], [], True
     if not sessions_dir.exists():
         return [], [], False
     if not sessions_dir.is_dir():
@@ -657,29 +716,41 @@ def _is_under_failed_path(file_path: str, failed_paths: list[str]) -> bool:
     return any(_is_under_dir(file_path, failed) for failed in failed_paths)
 
 
+def _normalized_path_forms(
+    path: Path | str,
+    *,
+    resolve_cache: dict[str, Path] | None = None,
+    mount_cache: dict[str, Any | None] | None = None,
+) -> tuple[str, ...]:
+    """Return normalized lexical and resolved path forms for containment comparisons."""
+    raw = str(path).strip()
+    if not raw:
+        return ()
+    norm_raw = os.path.normpath(raw)
+    try:
+        norm_res = os.path.normpath(
+            str(_safe_resolve_or_lexical(raw, resolve_cache=resolve_cache, mount_cache=mount_cache))
+        )
+    except OSError:
+        return (norm_raw,)
+    return (norm_raw,) if norm_res == norm_raw else (norm_raw, norm_res)
+
+
 def _path_is_inside_sandbox(
     candidate: str,
     sandbox_dir: Path,
     sandboxes_dir: Path | None = None,
+    *,
+    resolve_cache: dict[str, Path] | None = None,
+    mount_cache: dict[str, Any | None] | None = None,
 ) -> bool:
     raw = (candidate or "").strip()
     if not raw:
         return False
-    roots: set[str] = {str(sandbox_dir)}
+    roots: set[str] = set(_normalized_path_forms(sandbox_dir, resolve_cache=resolve_cache, mount_cache=mount_cache))
     if sandboxes_dir is not None:
-        roots.add(str(sandboxes_dir))
-    for base in (sandbox_dir, sandboxes_dir):
-        if base is None:
-            continue
-        try:
-            roots.add(str(_safe_resolve_or_lexical(base)))
-        except OSError:
-            pass
-    candidates = {raw}
-    try:
-        candidates.add(str(_safe_resolve_or_lexical(raw)))
-    except OSError:
-        pass
+        roots.update(_normalized_path_forms(sandboxes_dir, resolve_cache=resolve_cache, mount_cache=mount_cache))
+    candidates = _normalized_path_forms(raw, resolve_cache=resolve_cache, mount_cache=mount_cache)
     return any(_is_under_dir(c, r) for c in candidates for r in roots)
 
 
@@ -802,11 +873,15 @@ def _is_verified_project_key(project_key: str) -> bool:
     return True
 
 
-def _load_coms_peer_records(peers_dir: Path | None) -> list[dict[str, Any]]:
+def _load_coms_peer_records(
+    peers_dir: Path | None,
+    *,
+    mount_cache: dict[str, Any | None] | None = None,
+) -> list[dict[str, Any]]:
     """Load supervision JSON records from ``<coms_dir>/peers/*.json`` safely."""
     if peers_dir is None:
         return []
-    mount = _unavailable_network_mount(peers_dir)
+    mount = _unavailable_network_mount(peers_dir, mount_cache=mount_cache)
     if mount is not None:
         log.warning(
             "network_mount_unavailable action=skip_coms_peers path=%s mountpoint=%s fstype=%s source=%s",
@@ -895,7 +970,12 @@ def _is_ts_before(first_ts: str, boundary_ts: str) -> bool:
     return first_ts < boundary_ts
 
 
-def _build_peer_attribution_index(peers_dirs: list[Path]) -> dict[str, Any]:
+def _build_peer_attribution_index(
+    peers_dirs: list[Path],
+    *,
+    resolve_cache: dict[str, Path] | None = None,
+    mount_cache: dict[str, Any | None] | None = None,
+) -> dict[str, Any]:
     """Build a unified attribution index from ``~/.pi/coms/peers/*.json`` supervision records only."""
     all_records: list[dict[str, Any]] = []
     by_session_id: dict[str, str] = {}
@@ -904,7 +984,7 @@ def _build_peer_attribution_index(peers_dirs: list[Path]) -> dict[str, Any]:
     parent_by_session_path: dict[str, str] = {}
 
     for peers_dir in peers_dirs:
-        all_records.extend(_load_coms_peer_records(peers_dir))
+        all_records.extend(_load_coms_peer_records(peers_dir, mount_cache=mount_cache))
 
     def _register_sid(sid: str, cname: str, parent_sid: str) -> None:
         if not sid:
@@ -928,7 +1008,7 @@ def _build_peer_attribution_index(peers_dirs: list[Path]) -> dict[str, Any]:
             s = raw_sess.strip()
             if s.endswith(".jsonl") or os.sep in s or "/" in s:
                 try:
-                    resolved_s = str(_safe_resolve_or_lexical(s))
+                    resolved_s = str(_safe_resolve_or_lexical(s, resolve_cache=resolve_cache, mount_cache=mount_cache))
                 except OSError:
                     resolved_s = os.path.normpath(s)
                 by_session_path.setdefault(resolved_s, cname)
@@ -968,6 +1048,7 @@ def _build_peer_attribution_index(peers_dirs: list[Path]) -> dict[str, Any]:
 
     return {
         "records": all_records,
+        "sorted_records": sorted_records,
         "by_session_id": by_session_id,
         "by_session_path": by_session_path,
         "parent_by_session_id": parent_by_session_id,
@@ -978,6 +1059,9 @@ def _build_peer_attribution_index(peers_dirs: list[Path]) -> dict[str, Any]:
 def _match_coms_peer_record(
     sandbox_dir: Path,
     peers_records: list[dict[str, Any]],
+    *,
+    resolve_cache: dict[str, Path] | None = None,
+    mount_cache: dict[str, Any | None] | None = None,
 ) -> dict[str, Any] | None:
     """Match a ``~/.pi/coms/peers/*.json`` record to ``sandbox_dir`` by container name or workspace path."""
     sandbox_name = sandbox_dir.name
@@ -985,7 +1069,10 @@ def _match_coms_peer_record(
     for rec in peers_records:
         container = str(rec.get("container") or "").strip()
         rec_cwd = str(rec.get("cwd") or "").strip()
-        if container == sandbox_name or (rec_cwd and _path_is_inside_sandbox(rec_cwd, sandbox_dir)):
+        if container == sandbox_name or (
+            rec_cwd
+            and _path_is_inside_sandbox(rec_cwd, sandbox_dir, resolve_cache=resolve_cache, mount_cache=mount_cache)
+        ):
             matches.append(rec)
     if not matches:
         return None
@@ -999,7 +1086,51 @@ def _match_coms_peer_record(
     return matches[0]
 
 
-def _resolve_existing_path_from_coms_slug(base_slug: str) -> str | None:
+def _match_coms_peer_from_index(
+    sandbox_dir: Path,
+    peer_index: dict[str, Any],
+    *,
+    resolve_cache: dict[str, Path] | None = None,
+    mount_cache: dict[str, Any | None] | None = None,
+) -> dict[str, Any] | None:
+    """Match the highest-priority peer record for ``sandbox_dir`` using cached normalized paths."""
+    sorted_records = peer_index.get("sorted_records")
+    if sorted_records is None:
+        return _match_coms_peer_record(
+            sandbox_dir, peer_index["records"], resolve_cache=resolve_cache, mount_cache=mount_cache
+        )
+
+    match_entries = peer_index.get("_match_entries")
+    if match_entries is None:
+        match_entries = []
+        for rec in sorted_records:
+            container = str(rec.get("container") or "").strip()
+            rec_cwd = str(rec.get("cwd") or "").strip()
+            cwd_forms = (
+                _normalized_path_forms(rec_cwd, resolve_cache=resolve_cache, mount_cache=mount_cache) if rec_cwd else ()
+            )
+            match_entries.append((rec, container, cwd_forms))
+        peer_index["_match_entries"] = match_entries
+
+    sandbox_name = sandbox_dir.name
+    sb_forms = _normalized_path_forms(sandbox_dir, resolve_cache=resolve_cache, mount_cache=mount_cache)
+    sb_prefixes = tuple((r, os.sep if r == os.sep else r + os.sep) for r in sb_forms)
+    for rec, container, cwd_forms in match_entries:
+        if container == sandbox_name:
+            return rec
+        if cwd_forms:
+            for c in cwd_forms:
+                for r, r_sep in sb_prefixes:
+                    if (r == os.sep and c.startswith(os.sep)) or c == r or c.startswith(r_sep):
+                        return rec
+    return None
+
+
+def _resolve_existing_path_from_coms_slug(
+    base_slug: str,
+    *,
+    mount_cache: dict[str, Any | None] | None = None,
+) -> str | None:
     """Resolve a COMS ``__``-separated slug against actual host directories without splitting literal ``__`` names."""
     parts = [p for p in base_slug.split("__") if p]
     if not parts:
@@ -1007,7 +1138,7 @@ def _resolve_existing_path_from_coms_slug(base_slug: str) -> str | None:
 
     def _walk(cur: Path, idx: int) -> Path | None:
         if idx == len(parts):
-            if _unavailable_network_mount(cur) is not None:
+            if _unavailable_network_mount(cur, mount_cache=mount_cache) is not None:
                 return None
             return cur if cur.is_dir() else None
         for end in range(len(parts), idx, -1):
@@ -1015,7 +1146,7 @@ def _resolve_existing_path_from_coms_slug(base_slug: str) -> str | None:
             if seg in (".", "..") or os.sep in seg or "/" in seg:
                 continue
             nxt = cur / seg
-            mount = _unavailable_network_mount(nxt)
+            mount = _unavailable_network_mount(nxt, mount_cache=mount_cache)
             if mount is not None:
                 log.warning(
                     "network_mount_unavailable action=skip_coms_slug_probe path=%s mountpoint=%s fstype=%s source=%s",
@@ -1041,6 +1172,8 @@ def _resolve_existing_path_from_coms_slug(base_slug: str) -> str | None:
 def _project_from_coms_slug(
     project: str,
     known_slug_to_project: dict[str, tuple[str, str]] | None = None,
+    *,
+    mount_cache: dict[str, Any | None] | None = None,
 ) -> tuple[str, str]:
     """Resolve a COMS project slug to a verified host project or a clearly-marked ``coms:`` fallback."""
     raw = (project or "").strip()
@@ -1054,10 +1187,16 @@ def _project_from_coms_slug(
     if raw.startswith(("/", "\\")):
         return normalize_project(raw)
     if "__" in raw:
-        existing_host_path = _resolve_existing_path_from_coms_slug(base_slug)
+        existing_host_path = _resolve_existing_path_from_coms_slug(base_slug, mount_cache=mount_cache)
         if existing_host_path is not None:
-            return normalize_project(existing_host_path)
-        return f"coms:{base_slug}", base_slug
+            resolved = normalize_project(existing_host_path)
+            if known_slug_to_project is not None:
+                known_slug_to_project[base_slug] = resolved
+            return resolved
+        fallback = (f"coms:{base_slug}", base_slug)
+        if known_slug_to_project is not None:
+            known_slug_to_project[base_slug] = fallback
+        return fallback
     return normalize_project(raw)
 
 
@@ -1067,6 +1206,8 @@ def _resolve_sandbox_attribution(
     *,
     sandboxes_dir: Path | None = None,
     known_slug_to_project: dict[str, tuple[str, str]] | None = None,
+    resolve_cache: dict[str, Path] | None = None,
+    mount_cache: dict[str, Any | None] | None = None,
 ) -> dict[str, Any]:
     """Resolve host ``(project_key, project_name, session_cwd, cname, parent_session_id)`` for a Podman sandbox."""
     meta = _read_json_dict_safe(sandbox_dir / "sandbox-meta.json")
@@ -1093,13 +1234,17 @@ def _resolve_sandbox_attribution(
     source_cwd = ""
     for src in (meta, source_meta):
         candidate = _pick_str(src, key="sourceCwd")
-        if candidate and not _path_is_inside_sandbox(candidate, sandbox_dir, sandboxes_dir):
+        if candidate and not _path_is_inside_sandbox(
+            candidate, sandbox_dir, sandboxes_dir, resolve_cache=resolve_cache, mount_cache=mount_cache
+        ):
             source_cwd = candidate
             break
 
     if not source_cwd or not cname or not parent_session_id:
         peer_index = peer_index_loader()
-        matched_peer = _match_coms_peer_record(sandbox_dir, peer_index["records"])
+        matched_peer = _match_coms_peer_from_index(
+            sandbox_dir, peer_index, resolve_cache=resolve_cache, mount_cache=mount_cache
+        )
         if matched_peer is not None:
             if not cname:
                 cname = _pick_str(matched_peer, key="cname")
@@ -1110,7 +1255,9 @@ def _resolve_sandbox_attribution(
             if not source_cwd:
                 for key in ("sourceCwd", "cwd"):
                     candidate = _pick_str(matched_peer, key=key)
-                    if candidate and not _path_is_inside_sandbox(candidate, sandbox_dir, sandboxes_dir):
+                    if candidate and not _path_is_inside_sandbox(
+                        candidate, sandbox_dir, sandboxes_dir, resolve_cache=resolve_cache, mount_cache=mount_cache
+                    ):
                         source_cwd = candidate
                         break
 
@@ -1118,7 +1265,7 @@ def _resolve_sandbox_attribution(
         project_key, project_name = normalize_project(source_cwd)
         resolved_cwd = source_cwd
     elif project:
-        project_key, project_name = _project_from_coms_slug(project, known_slug_to_project)
+        project_key, project_name = _project_from_coms_slug(project, known_slug_to_project, mount_cache=mount_cache)
         resolved_cwd = project_key if project_key.startswith("/") else ""
     else:
         project_key = f"sandbox:{sandbox_dir.name}"
@@ -1137,14 +1284,44 @@ def _resolve_sandbox_attribution(
     }
 
 
+def _is_unchanged_fully_attributed_sandbox_row(
+    prev: tuple[Any, ...] | None,
+    st: os.stat_result,
+) -> bool:
+    """Return True when an existing sandbox DB row matches ``st`` and needs no re-attribution."""
+    if prev is None:
+        return False
+    if prev[1] != st.st_ino or prev[2] != st.st_mtime_ns or prev[3] != st.st_size:
+        return False
+    if str(prev[13] or "host") != "sandbox":
+        return False
+    if not bool(int(prev[14] or 0)):
+        return False
+    prev_pk = str(prev[6] or "")
+    prev_sid = str(prev[8] or "").strip()
+    prev_name = str(prev[10] or "").strip()
+    prev_parent_raw = str(prev[15] or "")
+    prev_parent = prev_parent_raw.strip()
+    return (
+        _is_verified_project_key(prev_pk)
+        and bool(prev_name)
+        and bool(prev_parent)
+        and prev_parent_raw == prev_parent
+        and prev_parent != prev_sid
+    )
+
+
 def _discover_sandbox_session_files(
     sandboxes_dir: Path,
     peer_index_loader: Any,
     *,
     known_slug_to_project: dict[str, tuple[str, str]] | None = None,
-) -> list[tuple[str, str, os.stat_result, dict[str, str], tuple[str, ...]]]:
-    """Scan ``<sandboxes_dir>/*/agent-dir/sessions/*/*.jsonl`` with resolved host attribution."""
-    mount = _unavailable_network_mount(sandboxes_dir)
+    existing: dict[str, tuple[Any, ...]] | None = None,
+    resolve_cache: dict[str, Path] | None = None,
+    mount_cache: dict[str, Any | None] | None = None,
+) -> list[tuple[str, str, os.stat_result, dict[str, Any] | None, tuple[str, ...]]]:
+    """Scan ``<sandboxes_dir>/*/agent-dir/sessions/*/*.jsonl`` with lazy host attribution."""
+    mount = _unavailable_network_mount(sandboxes_dir, mount_cache=mount_cache)
     if mount is not None:
         log.warning(
             "network_mount_unavailable action=skip_sandboxes_scan path=%s mountpoint=%s fstype=%s source=%s",
@@ -1157,7 +1334,11 @@ def _discover_sandbox_session_files(
     if not sandboxes_dir.exists() or not sandboxes_dir.is_dir():
         return []
 
-    discovered: list[tuple[str, str, os.stat_result, dict[str, str], tuple[str, ...]]] = []
+    skip_sub_mount_check = not _has_network_mount_under(
+        sandboxes_dir, resolve_cache=resolve_cache, mount_cache=mount_cache
+    )
+
+    discovered: list[tuple[str, str, os.stat_result, dict[str, Any] | None, tuple[str, ...]]] = []
     try:
         with os.scandir(sandboxes_dir) as root_it:
             for entry in root_it:
@@ -1175,14 +1356,28 @@ def _discover_sandbox_session_files(
                         continue
                 except OSError:
                     continue
-                sub_files, _sub_failed, sub_root_failed = _discover_session_files(sessions_sub)
+                sub_files, _sub_failed, sub_root_failed = _discover_session_files(
+                    sessions_sub,
+                    skip_mount_check=skip_sub_mount_check,
+                    mount_cache=mount_cache,
+                )
                 if sub_root_failed or not sub_files:
                     continue
-                attr = _resolve_sandbox_attribution(
-                    sandbox_dir,
-                    peer_index_loader,
-                    sandboxes_dir=sandboxes_dir,
-                    known_slug_to_project=known_slug_to_project,
+                needs_attr = existing is None or any(
+                    not _is_unchanged_fully_attributed_sandbox_row(existing.get(fp), st)
+                    for fp, _parent_name, st in sub_files
+                )
+                attr = (
+                    _resolve_sandbox_attribution(
+                        sandbox_dir,
+                        peer_index_loader,
+                        sandboxes_dir=sandboxes_dir,
+                        known_slug_to_project=known_slug_to_project,
+                        resolve_cache=resolve_cache,
+                        mount_cache=mount_cache,
+                    )
+                    if needs_attr
+                    else None
                 )
                 for file_path, parent_name, st in sub_files:
                     leaf = os.path.basename(file_path)
@@ -1578,16 +1773,30 @@ def sync_usage_db(
 
     Returns ``{"files_indexed": int, "files_updated": int, "files_pruned": int, "sync_ms": float}``.
     """
+    resolve_cache: dict[str, Path] = {}
+    mount_cache: dict[str, Any | None] = {}
     resolved_db = Path(db_path).expanduser().resolve() if db_path is not None else default_db_path().resolve()
-    resolved_sessions = _safe_resolve_or_lexical(sessions_dir if sessions_dir is not None else default_sessions_dir())
+    resolved_sessions = _safe_resolve_or_lexical(
+        sessions_dir if sessions_dir is not None else default_sessions_dir(),
+        resolve_cache=resolve_cache,
+        mount_cache=mount_cache,
+    )
     if sandboxes_dir is not None:
-        resolved_sandboxes: Path | None = _safe_resolve_or_lexical(sandboxes_dir)
+        resolved_sandboxes: Path | None = _safe_resolve_or_lexical(
+            sandboxes_dir, resolve_cache=resolve_cache, mount_cache=mount_cache
+        )
     elif sessions_dir is None:
-        resolved_sandboxes = _safe_resolve_or_lexical(default_sandboxes_dir())
+        resolved_sandboxes = _safe_resolve_or_lexical(
+            default_sandboxes_dir(), resolve_cache=resolve_cache, mount_cache=mount_cache
+        )
     else:
         resolved_sandboxes = None
 
-    explicit_peers_dir: Path | None = _safe_resolve_or_lexical(coms_peers_dir) if coms_peers_dir is not None else None
+    explicit_peers_dir: Path | None = (
+        _safe_resolve_or_lexical(coms_peers_dir, resolve_cache=resolve_cache, mount_cache=mount_cache)
+        if coms_peers_dir is not None
+        else None
+    )
     should_load_default_coms = explicit_peers_dir is None and (sessions_dir is None or resolved_sandboxes is not None)
 
     thread_lock = _get_sync_lock(str(resolved_db))
@@ -1617,11 +1826,14 @@ def sync_usage_db(
 
                 known_slug_to_project: dict[str, tuple[str, str]] = {}
                 known_project_roots: list[str] = []
+                seen_project_roots: set[str] = set()
                 for row in existing.values():
                     pk = str(row[6] or "")
                     pn = str(row[7] or "")
                     if pk.startswith("/") and pn and pn != "workspace":
-                        known_project_roots.append(pk)
+                        if pk not in seen_project_roots:
+                            seen_project_roots.add(pk)
+                            known_project_roots.append(pk)
                         slug = pk.lstrip("/").replace("/", "__")
                         if slug:
                             known_slug_to_project[slug] = (pk, pn)
@@ -1634,25 +1846,34 @@ def sync_usage_db(
                         if explicit_peers_dir is not None:
                             peers_dirs = [explicit_peers_dir]
                         elif should_load_default_coms:
-                            peers_dirs = [d / "peers" for d in default_coms_dirs(known_project_roots)]
+                            peers_dirs = [
+                                d / "peers" for d in default_coms_dirs(known_project_roots, mount_cache=mount_cache)
+                            ]
                         else:
                             peers_dirs = []
-                        peer_index_cache = _build_peer_attribution_index(peers_dirs)
+                        peer_index_cache = _build_peer_attribution_index(
+                            peers_dirs, resolve_cache=resolve_cache, mount_cache=mount_cache
+                        )
                     return peer_index_cache
 
-                discovered_host, failed_subdirs, root_scan_failed = _discover_session_files(resolved_sessions)
+                discovered_host, failed_subdirs, root_scan_failed = _discover_session_files(
+                    resolved_sessions, mount_cache=mount_cache
+                )
                 discovered_sandbox = (
                     _discover_sandbox_session_files(
                         resolved_sandboxes,
                         _get_peer_index,
                         known_slug_to_project=known_slug_to_project,
+                        existing=existing,
+                        resolve_cache=resolve_cache,
+                        mount_cache=mount_cache,
                     )
                     if resolved_sandboxes is not None
                     else []
                 )
                 discovered_map: dict[
                     str,
-                    tuple[str, os.stat_result, dict[str, str] | None, str, Path, tuple[str, ...]],
+                    tuple[str, os.stat_result, dict[str, Any] | None, str, Path, tuple[str, ...]],
                 ] = {}
                 for p, parent_name, st in discovered_host:
                     leaf = os.path.basename(p)
@@ -1695,6 +1916,7 @@ def sync_usage_db(
                 ] = []
 
                 has_peer_index_sources = explicit_peers_dir is not None or should_load_default_coms
+                peer_idx: dict[str, Any] | None = None
 
                 for file_path, (
                     parent_dir_name,
@@ -1717,10 +1939,38 @@ def sync_usage_db(
                         and prev[2] == st.st_mtime_ns
                         and prev[3] == st.st_size
                     ):
+                        # Unchanged fully-attributed sandbox rows skipped attribution in discovery.
+                        if source_kind == "sandbox" and sandbox_attr is None:
+                            continue
+                        prev_source_kind = str(prev[13] or "host")
+                        prev_sid = str(prev[8] or "")
+                        if source_kind == "host" and prev_source_kind == "host":
+                            sid_clean = prev_sid.strip()
+                            parent_clean = prev_parent_sid.strip()
+                            parent_is_clean = prev_parent_sid == parent_clean and (
+                                not parent_clean or (prev_is_peer and parent_clean != sid_clean)
+                            )
+                            if not has_peer_index_sources and parent_is_clean:
+                                continue
+                            if has_peer_index_sources and parent_is_clean:
+                                peer_idx = _get_peer_index()
+                                norm_fp = os.path.normpath(file_path)
+                                by_sid = peer_idx["by_session_id"]
+                                by_path = peer_idx["by_session_path"]
+                                has_cname_hint = bool(
+                                    by_sid.get(sid_clean) or by_path.get(file_path) or by_path.get(norm_fp)
+                                )
+                                has_parent_hint = not parent_clean and bool(
+                                    peer_idx.get("parent_by_session_id", {}).get(sid_clean)
+                                    or peer_idx.get("parent_by_session_path", {}).get(file_path)
+                                    or peer_idx.get("parent_by_session_path", {}).get(norm_fp)
+                                )
+                                if not has_cname_hint and not has_parent_hint:
+                                    continue
                         prev_meta = {
                             "project_key": prev_pk,
                             "project_name": prev_pn,
-                            "session_id": str(prev[8] or ""),
+                            "session_id": prev_sid,
                             "session_cwd": prev_cwd,
                             "session_name": str(prev[10] or ""),
                             "first_ts": str(prev[11] or ""),
@@ -1739,7 +1989,6 @@ def sync_usage_db(
                             sandbox_attr=sandbox_attr,
                             peer_index=peer_idx,
                         )
-                        prev_source_kind = str(prev[13] or "host")
                         if (
                             refreshed_meta == prev_meta
                             and prev_source_kind == source_kind
