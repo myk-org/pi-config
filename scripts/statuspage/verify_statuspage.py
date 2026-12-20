@@ -260,6 +260,13 @@ def _pr_has_provider(pr: dict, target: str) -> bool:
     return prov == target or prov == "both"
 
 
+def _pr_has_unresolved_qodo_probe(pr: dict) -> bool:
+    ai = pr.get("ai_reviewer")
+    if not isinstance(ai, dict) or ai.get("active"):
+        return False
+    return str(ai.get("provider") or "") == "unknown" or bool(ai.get("skipped")) or bool(ai.get("probe_failed"))
+
+
 def _pr_coderabbit_approved(pr: dict) -> bool:
     ai = pr.get("ai_reviewer")
     if not isinstance(ai, dict) or not ai.get("active"):
@@ -468,6 +475,7 @@ def main(argv: list[str] | None = None) -> int:
     prs = data["prs"]
     gates = data.get("gates") or {}
     qodo_prs = [p for p in prs if _pr_has_provider(p, "qodo")]
+    qodo_probe_unresolved = [p for p in prs if _pr_has_unresolved_qodo_probe(p)]
     approved = [p for p in qodo_prs if p.get("qodo_approved")]
     cr_prs = [p for p in prs if _pr_has_provider(p, "coderabbit")]
     cr_approved = [p for p in cr_prs if _pr_coderabbit_approved(p)]
@@ -627,11 +635,12 @@ def main(argv: list[str] | None = None) -> int:
         ),
         (
             "non-green Qodo pills == non-approved Qodo-gated PRs",
-            len([t for t in qodo if not t.startswith("Qodo clean")]) == len(qodo_prs) - len(approved),
+            len([t for t in qodo if not t.startswith("Qodo clean")])
+            == (len(qodo_prs) - len(approved)) + len(qodo_probe_unresolved),
         ),
         (
             "no Qodo pills rendered when AI reviewer gate is inactive",
-            bool(qodo_prs) or not qodo,
+            bool(qodo_prs or qodo_probe_unresolved) or not qodo,
         ),
         (
             "'CodeRabbit clean' pills == CodeRabbit-approved PRs",
