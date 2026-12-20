@@ -39,7 +39,11 @@ import {
   type ConfirmDomainHandler,
 } from "./ws-hub/coms-handler.ts";
 import { createWsHub, type WsHub, type WsHubDomainHandler } from "./ws-hub/hub.ts";
-import { createSessionsHandler, type SessionsDomainHandler } from "./ws-hub/sessions-handler.ts";
+import {
+  createSessionsHandler,
+  parseSessionReloadParams,
+  type SessionsDomainHandler,
+} from "./ws-hub/sessions-handler.ts";
 import { readGlobalPiWsBind } from "./daemon-shared.ts";
 
 const log = createLogger("pi-ws-server");
@@ -260,6 +264,7 @@ export async function startPiWsServer(opts: StartPiWsServerOptions = {}): Promis
   const hub = createWsHub({ serverId: opts.serverId });
   const sessionsHandler = createSessionsHandler({
     broadcastEvent: (ev) => hub.broadcastEvent(ev),
+    callPeerRpc: hub.callPeerRpc,
   });
   const comsHandler = createComsHandler({
     hub,
@@ -456,6 +461,32 @@ export async function startPiWsServer(opts: StartPiWsServerOptions = {}): Promis
       }
 
       sendJson(res, 405, { error: "Method not allowed" });
+      return;
+    }
+
+    if (url.pathname === "/api/reload") {
+      if (method !== "POST") {
+        sendJson(res, 405, { error: "Method not allowed" });
+        return;
+      }
+      const auth = authorizeRequest(req);
+      if (!auth.ok) {
+        sendJson(res, auth.status, { error: auth.error });
+        return;
+      }
+      const bodyRes = await readJsonBody(req);
+      if (!bodyRes.ok) {
+        sendJson(res, bodyRes.status, { error: bodyRes.error });
+        return;
+      }
+      try {
+        const result = await sessionsHandler.reloadSessions(parseSessionReloadParams(bodyRes.data));
+        sendJson(res, 200, result);
+      } catch (err: any) {
+        const code = typeof err?.code === "string" ? err.code : "reload_failed";
+        const status = code === "invalid_request" ? 400 : 500;
+        sendJson(res, status, { error: err instanceof Error ? err.message : String(err), code });
+      }
       return;
     }
 

@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { ChevronDown, ChevronRight, RefreshCw } from "lucide-react";
+import { ChevronDown, ChevronRight, RefreshCw, RotateCw } from "lucide-react";
 import { cn } from "@/lib/utils";
 import type { ComsPeer, ComsQueueItem, SessionInfo } from "@/types";
 import { createLogger } from "@/lib/create-logger";
@@ -12,6 +12,7 @@ type ComsScope = "project" | "all";
 
 interface Props {
   sendCmd: (command: string, extra?: Record<string, unknown>) => void;
+  sendRaw?: (data: object) => void;
   onMessage: (handler: (data: any) => void) => () => void;
   notify: (msg: string, level?: string) => void;
   /** Sessions known to this daemon — used to jump from a coms peer to its session. */
@@ -58,7 +59,7 @@ function formatQueueItemCopyText(item: ComsQueueItem): string {
 }
 
 /** #968 C / #1481 — coms peer list with scope toggle, supervised Kill, inbound queue, and Copy buttons. */
-export function ComsPanel({ sendCmd, onMessage, notify, sessions = [], onWatch }: Props) {
+export function ComsPanel({ sendCmd, sendRaw, onMessage, notify, sessions = [], onWatch }: Props) {
   const [scope, setScope] = useState<ComsScope>("project");
   const [rawPeers, setRawPeers] = useState<ComsPeer[]>([]);
   const [ownProject, setOwnProject] = useState<string>("");
@@ -69,6 +70,8 @@ export function ComsPanel({ sendCmd, onMessage, notify, sessions = [], onWatch }
   const [buildStatus, setBuildStatus] = useState<{ state: string; targetTag?: string | null; logPath?: string } | null>(null);
   const [confirmKillKey, setConfirmKillKey] = useState<string | null>(null);
   const [killingKey, setKillingKey] = useState<string | null>(null);
+  const [reloadingKey, setReloadingKey] = useState<string | null>(null);
+  const [reloadingAll, setReloadingAll] = useState(false);
   const [queueItems, setQueueItems] = useState<ComsQueueItem[]>([]);
   const [queueOpen, setQueueOpen] = useState(false);
   const [expandedQueueIds, setExpandedQueueIds] = useState<Set<string>>(() => new Set());
@@ -166,6 +169,13 @@ export function ComsPanel({ sendCmd, onMessage, notify, sessions = [], onWatch }
           notify(ev.error || "Cancel failed", "error");
         }
       }
+      if (ev.type === "session-reload-result") {
+        setReloadingKey(null);
+        setReloadingAll(false);
+        if (typeof ev.message === "string" && ev.message) {
+          notify(ev.message, ev.ok ? "info" : "error");
+        }
+      }
     });
   }, [onMessage, notify]);
 
@@ -192,6 +202,39 @@ export function ComsPanel({ sendCmd, onMessage, notify, sessions = [], onWatch }
       ...(p.project ? { project: p.project } : {}),
       scope: scopeRef.current,
       requestId: `kill-${Date.now()}`,
+    });
+  };
+
+  const reloadPeer = (p: ComsPeer, peerSession?: SessionInfo) => {
+    if (!sendRaw) return;
+    const key = peerKey(p);
+    const targetProject = p.project || self?.project;
+    setReloadingKey(key);
+    log.debug("coms_peer_reload_dispatched", {
+      name: p.name,
+      project: targetProject ?? null,
+      sessionId: peerSession?.sessionId ?? null,
+    });
+    sendRaw({
+      type: "session-reload",
+      ...(peerSession ? { sessionId: peerSession.sessionId } : {}),
+      name: p.name,
+      ...(targetProject ? { project: targetProject } : {}),
+      requestId: `reload-${Date.now()}`,
+    });
+  };
+
+  const reloadAllPeers = () => {
+    if (!sendRaw) return;
+    const targetProject = scopeRef.current === "project" ? (ownProject || self?.project || undefined) : undefined;
+    setReloadingAll(true);
+    log.debug("coms_peers_reload_all_dispatched", { scope: scopeRef.current, project: targetProject ?? null });
+    sendRaw({
+      type: "session-reload",
+      all: true,
+      includeSessions: false,
+      ...(targetProject ? { project: targetProject } : {}),
+      requestId: `reload-all-${Date.now()}`,
     });
   };
 
@@ -259,15 +302,30 @@ export function ComsPanel({ sendCmd, onMessage, notify, sessions = [], onWatch }
             </span>
           )}
         </div>
-        <button
-          type="button"
-          className="inline-flex items-center gap-1 px-2 py-0.5 text-[10px] rounded border border-border bg-muted/40 text-muted-foreground hover:text-foreground hover:bg-muted shrink-0"
-          onClick={refresh}
-          title="Refresh coms peers and inbound queue"
-        >
-          <RefreshCw className={cn("h-2.5 w-2.5", refreshing && "animate-spin")} />
-          <span>Refresh</span>
-        </button>
+        <div className="flex items-center gap-1 shrink-0">
+          {sendRaw && peers.length > 0 && (
+            <button
+              type="button"
+              data-testid="coms-reload-all-btn"
+              disabled={reloadingAll}
+              className="inline-flex items-center gap-1 px-2 py-0.5 text-[10px] rounded border border-border bg-muted/40 text-muted-foreground hover:text-foreground hover:bg-muted disabled:opacity-50 shrink-0"
+              onClick={reloadAllPeers}
+              title="Reload all connected peers in current scope via pi-ws-server"
+            >
+              <RotateCw className={cn("h-2.5 w-2.5", reloadingAll && "animate-spin")} />
+              <span>{reloadingAll ? "Reloading…" : "Reload all"}</span>
+            </button>
+          )}
+          <button
+            type="button"
+            className="inline-flex items-center gap-1 px-2 py-0.5 text-[10px] rounded border border-border bg-muted/40 text-muted-foreground hover:text-foreground hover:bg-muted shrink-0"
+            onClick={refresh}
+            title="Refresh coms peers and inbound queue"
+          >
+            <RefreshCw className={cn("h-2.5 w-2.5", refreshing && "animate-spin")} />
+            <span>Refresh</span>
+          </button>
+        </div>
       </div>
 
       {buildStatus && (buildStatus.state === "building" || buildStatus.state === "ready") && (
@@ -456,6 +514,19 @@ export function ComsPanel({ sendCmd, onMessage, notify, sessions = [], onWatch }
                   title={`Copy peer ${p.name}`}
                   onCopied={() => notify(`Copied peer ${p.name}`)}
                 />
+                {sendRaw && (
+                  <button
+                    type="button"
+                    data-reload-peer={p.name}
+                    disabled={reloadingKey === key || reloadingAll}
+                    title={`Reload peer ${p.name} via pi-ws-server`}
+                    className="inline-flex items-center gap-1 px-1.5 py-0.5 text-[10px] rounded border border-border bg-muted/40 text-muted-foreground hover:text-primary hover:bg-muted disabled:opacity-50"
+                    onClick={() => reloadPeer(p, peerSession)}
+                  >
+                    <RotateCw className={cn("h-2.5 w-2.5", reloadingKey === key && "animate-spin")} />
+                    <span>{reloadingKey === key ? "Reloading…" : "Reload"}</span>
+                  </button>
+                )}
                 {p.supervised && !isConfirmingKill && (
                   <button
                     type="button"

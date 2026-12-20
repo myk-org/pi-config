@@ -4,21 +4,65 @@
  * Zero `@earendil-works/*` or `typebox` runtime imports.
  */
 
+import { createLogger } from "../../extensions/shared/logger.ts";
 import {
   redactSessionForRemote,
+  type WsHubDomain,
   type WsHubRpcRequestMessage,
   type WsHubSessionPatch,
   type WsHubSessionRecord,
 } from "../../extensions/shared/ws-hub-protocol.ts";
 import type { WsHubDomainHandler, WsHubEventInput, WsHubRpcContext } from "./hub.ts";
 
+const log = createLogger("pi-ws-sessions");
+
+const DEFAULT_RELOAD_RPC_TIMEOUT_MS = 10_000;
+const MAX_RELOAD_RPC_TIMEOUT_MS = 30_000;
+
+export type PeerRpcCaller = <T = unknown>(
+  targetSessionId: string,
+  domain: WsHubDomain,
+  method: string,
+  params?: Record<string, unknown>,
+  opts?: { timeoutMs?: number },
+) => Promise<T>;
+
 export interface SessionsHandlerOptions {
   broadcastEvent?: (ev: WsHubEventInput) => void;
+  callPeerRpc?: PeerRpcCaller;
 }
 
 export interface SessionQueryOptions {
   remoteCaller?: boolean;
   project?: string;
+}
+
+export interface SessionReloadParams {
+  target?: string;
+  sessionId?: string;
+  name?: string;
+  project?: string;
+  all?: boolean;
+  force?: boolean;
+  includeSessions?: boolean;
+  excludeSessionId?: string;
+  timeoutMs?: number;
+}
+
+export interface SessionReloadItemResult {
+  sessionId: string;
+  cname?: string;
+  project: string;
+  ok: boolean;
+  reloaded: boolean;
+  queued?: boolean;
+  mode?: string;
+  reason?: string;
+}
+
+export interface SessionReloadResponse {
+  ok: true;
+  results: SessionReloadItemResult[];
 }
 
 export interface SessionsDomainHandler extends WsHubDomainHandler {
@@ -27,6 +71,37 @@ export interface SessionsDomainHandler extends WsHubDomainHandler {
   getSession(sessionId: string, opts?: { remoteCaller?: boolean }): WsHubSessionRecord | null;
   getSessions(opts?: SessionQueryOptions): WsHubSessionRecord[];
   getPeers(opts?: SessionQueryOptions): WsHubSessionRecord[];
+  reloadSessions(params: SessionReloadParams, callPeerRpcOverride?: PeerRpcCaller): Promise<SessionReloadResponse>;
+}
+
+function makeRpcError(code: string, message: string): Error & { code: string } {
+  const err = new Error(message) as Error & { code: string };
+  err.code = code;
+  return err;
+}
+
+function cleanStr(v: unknown): string | undefined {
+  if (typeof v !== "string") return undefined;
+  const trimmed = v.trim();
+  return trimmed.length > 0 ? trimmed : undefined;
+}
+
+export function parseSessionReloadParams(raw: Record<string, unknown> | undefined): SessionReloadParams {
+  const p = raw ?? {};
+  const includeRaw = p.includeSessions !== undefined ? p.includeSessions : p.include_sessions;
+  return {
+    target: cleanStr(p.target),
+    sessionId: cleanStr(p.sessionId),
+    name: cleanStr(p.name),
+    project: cleanStr(p.project),
+    all: p.all === true,
+    force: p.force === true,
+    ...(typeof includeRaw === "boolean" ? { includeSessions: includeRaw } : {}),
+    excludeSessionId: cleanStr(p.excludeSessionId),
+    ...(typeof p.timeoutMs === "number" && Number.isFinite(p.timeoutMs) && p.timeoutMs > 0
+      ? { timeoutMs: p.timeoutMs }
+      : {}),
+  };
 }
 
 export function createSessionsHandler(opts: SessionsHandlerOptions = {}): SessionsDomainHandler {
@@ -54,6 +129,126 @@ export function createSessionsHandler(opts: SessionsHandlerOptions = {}): Sessio
     return out;
   }
 
+  async function reloadSessions(
+    params: SessionReloadParams,
+    callPeerRpcOverride?: PeerRpcCaller,
+  ): Promise<SessionReloadResponse> {
+    const rpcCaller = callPeerRpcOverride ?? opts.callPeerRpc;
+    if (!rpcCaller) {
+      throw makeRpcError("unavailable", "Peer RPC dispatcher is not configured on sessions handler");
+    }
+
+    const sessionId = cleanStr(params.sessionId);
+    const name = cleanStr(params.name);
+    const rawTarget = cleanStr(params.target);
+    const project = cleanStr(params.project);
+    const excludeSessionId = cleanStr(params.excludeSessionId);
+    const targetIsAll = rawTarget === "all" || rawTarget === "*";
+    const target = targetIsAll ? undefined : rawTarget;
+    const all = params.all === true || targetIsAll;
+    const force = params.force === true;
+    const includeSessions = params.includeSessions;
+
+    if (!sessionId && !name && !target && !all && !project) {
+      throw makeRpcError(
+        "invalid_request",
+        "Specify target, sessionId, name, project, or all: true for session.reload",
+      );
+    }
+
+    const matchesProject = (record: WsHubSessionRecord): boolean =>
+      !project || project === "*" || record.project === project;
+
+    const matched: WsHubSessionRecord[] = [];
+    for (const record of sessions.values()) {
+      if (excludeSessionId && record.sessionId === excludeSessionId) continue;
+      if (sessionId) {
+        if (record.sessionId === sessionId) matched.push(record);
+        continue;
+      }
+      if (name) {
+        if (record.cname === name && matchesProject(record)) matched.push(record);
+        continue;
+      }
+      if (target) {
+        if ((record.sessionId === target || record.cname === target) && matchesProject(record)) {
+          matched.push(record);
+        }
+        continue;
+      }
+      if (all || project) {
+        if (!matchesProject(record)) continue;
+        if (includeSessions === false && !record.cname && !record.supervised) continue;
+        matched.push(record);
+      }
+    }
+
+    const timeoutMs =
+      typeof params.timeoutMs === "number" && Number.isFinite(params.timeoutMs) && params.timeoutMs > 0
+        ? Math.min(Math.max(200, params.timeoutMs), MAX_RELOAD_RPC_TIMEOUT_MS)
+        : DEFAULT_RELOAD_RPC_TIMEOUT_MS;
+
+    const results = await Promise.all(
+      matched.map(async (record): Promise<SessionReloadItemResult> => {
+        const base = {
+          sessionId: record.sessionId,
+          ...(record.cname ? { cname: record.cname } : {}),
+          project: record.project,
+        };
+        try {
+          const ack = await rpcCaller<Record<string, unknown> | null | undefined>(
+            record.sessionId,
+            "session",
+            "reload",
+            { force },
+            { timeoutMs },
+          );
+          const ok = ack?.ok !== false;
+          const reloaded = ack?.reloaded === true;
+          const queued = typeof ack?.queued === "boolean" ? ack.queued : undefined;
+          const mode = typeof ack?.mode === "string" && ack.mode ? ack.mode : undefined;
+          const reason = typeof ack?.reason === "string" && ack.reason ? ack.reason : undefined;
+          return {
+            ...base,
+            ok,
+            reloaded,
+            ...(queued !== undefined ? { queued } : {}),
+            ...(mode ? { mode } : {}),
+            ...(reason ? { reason } : {}),
+          };
+        } catch (err: any) {
+          const reason =
+            (typeof err?.code === "string" && err.code) ||
+            (err instanceof Error ? err.message : String(err)) ||
+            "reload_failed";
+          log.warn("session_reload_peer_rpc_failed", {
+            sessionId: record.sessionId,
+            cname: record.cname ?? null,
+            project: record.project,
+            reason,
+          });
+          return {
+            ...base,
+            ok: false,
+            reloaded: false,
+            reason,
+          };
+        }
+      }),
+    );
+
+    log.info("session_reload_dispatched", {
+      matched: matched.length,
+      reloaded: results.filter((r) => r.reloaded).length,
+      failed: results.filter((r) => !r.ok).length,
+      force,
+      all,
+      project: project ?? null,
+    });
+
+    return { ok: true, results };
+  }
+
   return {
     domain: "session",
 
@@ -73,6 +268,8 @@ export function createSessionsHandler(opts: SessionsHandlerOptions = {}): Sessio
     getPeers(queryOpts?: SessionQueryOptions): WsHubSessionRecord[] {
       return queryRecords(queryOpts);
     },
+
+    reloadSessions,
 
     getStatusSnapshot(ctx: { remoteCaller: boolean }): unknown {
       const list = queryRecords({ remoteCaller: ctx.remoteCaller });
@@ -145,10 +342,14 @@ export function createSessionsHandler(opts: SessionsHandlerOptions = {}): Sessio
             peers: queryRecords({ remoteCaller: ctx.remoteCaller, project }),
           };
 
+        case "reload":
+        case "session.reload": {
+          const reloadParams = parseSessionReloadParams(req.params);
+          return await reloadSessions(reloadParams, ctx.callPeerRpc);
+        }
+
         default: {
-          const err = new Error(`Unknown session RPC method: ${req.method}`) as Error & { code?: string };
-          err.code = "method_not_found";
-          throw err;
+          throw makeRpcError("method_not_found", `Unknown session RPC method: ${req.method}`);
         }
       }
     },

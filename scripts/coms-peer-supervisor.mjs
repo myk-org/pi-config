@@ -157,6 +157,8 @@ const STOP_TIMEOUT_MS = (() => {
   const raw = Number(process.env.PI_COMS_STOP_TIMEOUT_MS ?? STOP_TIMEOUT_DEFAULT_MS);
   return Number.isFinite(raw) && raw > 0 ? raw : STOP_TIMEOUT_DEFAULT_MS;
 })();
+/** Exit code emitted by supervised COMS peers requesting a clean `--continue` reload restart (matches WS_HUB_PEER_RELOAD_EXIT_CODE). */
+const PEER_RELOAD_EXIT_CODE = 75;
 
 /** Per-launch instance identity sent to `pi-ws-server` (`instance_id`) so an old supervisor never stops or erases a replacement peer.
  *  Honors `PI_COMS_SPAWN_INSTANCE_ID` when provided by `coms_peer_spawn` so the spawning session can match its exact child on join (#1680). */
@@ -363,23 +365,6 @@ async function startPodmanPeer() {
     process.exit(1);
   }
 
-  const {
-    agentDir,
-    hostAuthJsonPath,
-    hostModelsJsonPath,
-    hostSkillsDir,
-    hostAgentsSkillsDir,
-    hostAgentsDir,
-    hostPromptsDir,
-    hostPackageMounts,
-    hostGlobalPiMounts,
-  } = prepareSandboxAgentDir({
-    sandboxDir,
-    hostAgentDir,
-    workspacePath,
-    piConfigDir: pkgRoot,
-    logger: log,
-  });
   const gitconfigSeedPath = writeGitconfigSeed(sandboxDir, cwd, {
     hostGlobalGitignorePath: mountableGlobalGitignorePath,
   });
@@ -436,30 +421,35 @@ async function startPodmanPeer() {
   // Connect Podman peer directly to host pi-ws-server over host.containers.internal + minted bearer token (#1891).
   let wsHubTarget = null;
   let mintedWsToken = null;
-  try {
-    wsHubTarget = await resolveHostPiWsTarget({ homeDir: os.homedir(), env: process.env });
-    if (wsHubTarget) {
-      mintedWsToken = await mintHostPiWsPeerToken(wsHubTarget, {
-        label: `podman:${cname}@${project}`,
-        machine: containerName,
-      });
-      if (mintedWsToken) {
-        containerEnv.PI_WS_TOKEN = mintedWsToken.token;
-        log.info("podman_ws_hub_token_minted", {
-          containerName,
-          port: wsHubTarget.port,
-          tokenId: mintedWsToken.tokenId,
-        });
-      } else {
-        log.warn("podman_ws_hub_token_mint_failed", { containerName, port: wsHubTarget.port });
-        wsHubTarget = null;
-      }
-    }
-  } catch (err) {
-    log.warn("podman_ws_hub_probe_failed", { containerName, error: err?.message ?? String(err) });
+  const ensureWsHubToken = async () => {
+    delete containerEnv.PI_WS_TOKEN;
     wsHubTarget = null;
     mintedWsToken = null;
-  }
+    try {
+      wsHubTarget = await resolveHostPiWsTarget({ homeDir: os.homedir(), env: process.env });
+      if (wsHubTarget) {
+        mintedWsToken = await mintHostPiWsPeerToken(wsHubTarget, {
+          label: `podman:${cname}@${project}`,
+          machine: containerName,
+        });
+        if (mintedWsToken) {
+          containerEnv.PI_WS_TOKEN = mintedWsToken.token;
+          log.info("podman_ws_hub_token_minted", {
+            containerName,
+            port: wsHubTarget.port,
+            tokenId: mintedWsToken.tokenId,
+          });
+        } else {
+          log.warn("podman_ws_hub_token_mint_failed", { containerName, port: wsHubTarget.port });
+          wsHubTarget = null;
+        }
+      }
+    } catch (err) {
+      log.warn("podman_ws_hub_probe_failed", { containerName, error: err?.message ?? String(err) });
+      wsHubTarget = null;
+      mintedWsToken = null;
+    }
+  };
 
   const revokeWsTokenIfNeeded = () => {
     if (wsHubTarget && mintedWsToken?.tokenId) {
@@ -470,69 +460,13 @@ async function startPodmanPeer() {
     }
   };
 
-  const runArgs = buildPodmanRunArgs({
-    containerName,
-    imageTag,
-    uid: typeof process.getuid === "function" ? process.getuid() : 1000,
-    gid: typeof process.getgid === "function" ? process.getgid() : 1000,
-    selinuxEnforcing: isSelinuxEnforcing(),
-    cpus,
-    memory,
-    pidsLimit,
-    piConfigDir: pkgRoot,
-    agentDir,
-    hostAuthJsonPath,
-    hostModelsJsonPath,
-    hostSkillsDir,
-    hostAgentsSkillsDir,
-    hostAgentsDir,
-    hostPromptsDir,
-    hostPackageMounts,
-    hostGlobalPiMounts,
-    hostGlobalMemoryDir,
-    hostGlobalDataDir,
-    hostProjectMemoryDir,
-    hostProjectDataDir,
-    entrypointPath,
-    gitconfigSeedPath,
-    hostGlobalGitignorePath: mountableGlobalGitignorePath,
-    hostQodoDir,
-    hostQodoLauncher,
-    workspacePath,
-    comsDir: comsBase,
-    cname,
-    project,
-    purpose,
-    session,
-    ...(peerProvider ? { provider: peerProvider } : {}),
-    ...(peerModel ? { model: peerModel } : {}),
-    parentSessionId: parentSessionId || undefined,
-    pidashPort,
-    ...(wsHubTarget && mintedWsToken
-      ? { wsHubPort: wsHubTarget.port, wsHubHost: DEFAULT_PI_WS_HOST, wsHubTokenEnv: true }
-      : {}),
-    env: containerEnv,
-  });
-
-  let cid = "";
-  try {
-    cid = execFileSync("podman", runArgs, { encoding: "utf8", env: containerEnv, timeout: 60_000 }).trim();
-    if (!cid) throw new Error("podman run returned an empty container ID");
-  } catch (err) {
-    revokeWsTokenIfNeeded();
-    const msg = err?.stderr ? String(err.stderr).trim() : (err?.message ?? String(err));
-    log.error("podman_run_failed", { containerName, imageTag, error: msg });
-    writeStateRecord(
-      { childPid: null, cwd: workspacePath, sourceCwd: workspaceSourceCwd, container: containerName, image: imageTag, sandbox: "podman", resources: podmanResources },
-      { failedAt: new Date().toISOString(), failure: msg },
-    );
-    process.exit(1);
-  }
   // Retain the exact container ID returned by THIS supervisor's `podman run` so stop/wait/rm
   // can NEVER affect a replacement container that later reuses `containerName`.
-  const containerId = cid;
-
+  let containerId = "";
   let hostPid = null;
+  let reloadCount = 0;
+  let lastReloadedAt = null;
+  let reloading = false;
   const getBaseFields = () => ({
     childPid: hostPid,
     cwd: workspacePath,
@@ -542,6 +476,7 @@ async function startPodmanPeer() {
     image: imageTag,
     sandbox: "podman",
     resources: podmanResources,
+    ...(reloadCount > 0 ? { reloadCount, reloadedAt: lastReloadedAt } : {}),
   });
 
   let stopping = false;
@@ -585,6 +520,7 @@ async function startPodmanPeer() {
   };
 
   const isContainerGone = () => {
+    if (!containerId) return true;
     try {
       execFileSync("podman", ["inspect", "-f", "{{.Id}}", "--", containerId], { stdio: "ignore", timeout: 5000 });
       return false;
@@ -594,7 +530,7 @@ async function startPodmanPeer() {
   };
 
   const removeOwnContainer = () => {
-    if (containerRemoved) return true;
+    if (containerRemoved || !containerId) return true;
     let lastError = null;
     for (let attempt = 1; attempt <= 2; attempt++) {
       try {
@@ -665,6 +601,10 @@ async function startPodmanPeer() {
   const escalateToPodmanStop = (signal) => {
     if (exited || podmanStopStarted) return;
     podmanStopStarted = true;
+    if (!containerId) {
+      finalize(0, signal);
+      return;
+    }
     const stopSeconds = Math.max(1, Math.ceil(STOP_TIMEOUT_MS / 1000));
     log.info("podman_peer_stopping_graceful", { containerName, cid: containerId.slice(0, 12), signal, stopSeconds });
 
@@ -756,7 +696,7 @@ async function startPodmanPeer() {
       escalateToPodmanStop(signal);
     };
 
-    if (wsHubTarget) {
+    if (wsHubTarget && containerId) {
       void tryGracefulPodmanShutdown();
       return;
     }
@@ -765,26 +705,17 @@ async function startPodmanPeer() {
     escalateToPodmanStop(signal);
   };
 
-  // Register termination handlers and attach `podman wait` before inspecting hostPid or
-  // writing statePath so early signals, crashes, or failed probes without host bridges never
-  // let the supervisor exit prematurely or orphan the container (#1756).
+  // Register termination handlers ONCE before launching any container so early signals,
+  // crashes, or reload restarts never orphan a container (#1756).
   process.on("SIGTERM", () => stopContainer("SIGTERM"));
   process.on("SIGINT", () => stopContainer("SIGINT"));
   process.on("SIGHUP", () => stopContainer("SIGHUP"));
 
-  waiter = spawn("podman", ["wait", "--", containerId], { stdio: ["ignore", "pipe", "ignore"] });
-  let waitOut = "";
-  waiter.stdout.on("data", (d) => { waitOut += String(d); });
-  waiter.on("exit", () => {
-    if (podmanStopStarted) return; // escalateToPodmanStop finalizes after container removal
-    const parsedCode = Number.parseInt(waitOut.trim(), 10);
-    finalize(Number.isInteger(parsedCode) ? parsedCode : null, null);
-  });
-  waiter.on("error", () => {
-    // Fall back to hostPid poll if `podman wait` fails to spawn
-  });
-
   const inspectHostPidOnce = () => new Promise((resolve) => {
+    if (!containerId) {
+      resolve(null);
+      return;
+    }
     try {
       const proc = execFile(
         "podman",
@@ -807,52 +738,188 @@ async function startPodmanPeer() {
     }
   });
 
-  // Async PID discovery yields to the event loop so signals arriving during slow/failing
-  // `podman inspect` probes run `stopContainer` immediately instead of stalling up to ~100s.
-  // Keep `inspectDelayTimer` referenced (cleared by `abortHostPidInspect`) so Node stays alive
-  // across retries even when no host bridges are running and `podman wait` fails to spawn.
-  for (let attempt = 0; attempt < 20 && !stopping && !exited; attempt++) {
-    const parsed = await inspectHostPidOnce();
+  const launchPodmanContainer = async ({ isReload, resumeSession }) => {
     if (stopping || exited) return;
-    if (parsed !== null) {
-      hostPid = parsed;
-      break;
-    }
-    await new Promise((resolve) => {
-      inspectDelayResolve = resolve;
-      inspectDelayTimer = setTimeout(() => {
-        inspectDelayTimer = null;
-        inspectDelayResolve = null;
-        resolve();
-      }, 100);
+    // Re-run `prepareSandboxAgentDir` on every start AND reload so Podman peers pick up
+    // freshly deployed host extensions, skills, prompts, and settings without re-cloning workspace.
+    const {
+      agentDir,
+      hostAuthJsonPath,
+      hostModelsJsonPath,
+      hostSkillsDir,
+      hostAgentsSkillsDir,
+      hostAgentsDir,
+      hostPromptsDir,
+      hostPackageMounts,
+      hostGlobalPiMounts,
+    } = prepareSandboxAgentDir({
+      sandboxDir,
+      hostAgentDir,
+      workspacePath,
+      piConfigDir: pkgRoot,
+      logger: log,
     });
-    if (stopping || exited) return;
-  }
-  if (stopping || exited) return;
 
-  pollTimer = setInterval(() => {
-    if (!stopping && hostPid && !isPidAlive(hostPid)) {
-      finalize(null, null);
+    await ensureWsHubToken();
+    if (stopping || exited) {
+      revokeWsTokenIfNeeded();
+      return;
     }
-  }, 5000);
-  pollTimer.unref?.();
 
-  writeStateRecord(getBaseFields());
-  log.info("podman_peer_started", {
-    cname,
-    project,
-    containerName,
-    cid: containerId.slice(0, 12),
-    hostPid,
-    imageTag,
-    provider: peerProvider || null,
-    model: peerModel || null,
-    resources: podmanResources,
-    workspacePath,
-    pidashPort,
-    hostGlobalGitignore: Boolean(mountableGlobalGitignorePath),
-    hostQodo: Boolean(hostQodoDir),
-  });
+    const runArgs = buildPodmanRunArgs({
+      containerName,
+      imageTag,
+      uid: typeof process.getuid === "function" ? process.getuid() : 1000,
+      gid: typeof process.getgid === "function" ? process.getgid() : 1000,
+      selinuxEnforcing: isSelinuxEnforcing(),
+      cpus,
+      memory,
+      pidsLimit,
+      piConfigDir: pkgRoot,
+      agentDir,
+      hostAuthJsonPath,
+      hostModelsJsonPath,
+      hostSkillsDir,
+      hostAgentsSkillsDir,
+      hostAgentsDir,
+      hostPromptsDir,
+      hostPackageMounts,
+      hostGlobalPiMounts,
+      hostGlobalMemoryDir,
+      hostGlobalDataDir,
+      hostProjectMemoryDir,
+      hostProjectDataDir,
+      entrypointPath,
+      gitconfigSeedPath,
+      hostGlobalGitignorePath: mountableGlobalGitignorePath,
+      hostQodoDir,
+      hostQodoLauncher,
+      workspacePath,
+      comsDir: comsBase,
+      cname,
+      project,
+      purpose,
+      ...(resumeSession ? { session: resumeSession } : {}),
+      ...(isReload && !resumeSession ? { continueSession: true } : {}),
+      ...(peerProvider ? { provider: peerProvider } : {}),
+      ...(peerModel ? { model: peerModel } : {}),
+      parentSessionId: parentSessionId || undefined,
+      pidashPort,
+      ...(wsHubTarget && mintedWsToken
+        ? { wsHubPort: wsHubTarget.port, wsHubHost: DEFAULT_PI_WS_HOST, wsHubTokenEnv: true }
+        : {}),
+      env: containerEnv,
+    });
+
+    let cid = "";
+    try {
+      cid = execFileSync("podman", runArgs, { encoding: "utf8", env: containerEnv, timeout: 60_000 }).trim();
+      if (!cid) throw new Error("podman run returned an empty container ID");
+    } catch (err) {
+      revokeWsTokenIfNeeded();
+      const msg = err?.stderr ? String(err.stderr).trim() : (err?.message ?? String(err));
+      log.error("podman_run_failed", { containerName, imageTag, isReload, error: msg });
+      writeStateRecord(
+        { childPid: null, cwd: workspacePath, sourceCwd: workspaceSourceCwd, container: containerName, image: imageTag, sandbox: "podman", resources: podmanResources },
+        { failedAt: new Date().toISOString(), failure: msg },
+      );
+      process.exit(1);
+    }
+
+    containerId = cid;
+    containerRemoved = false;
+    hostPid = null;
+    reloading = false;
+
+    const currentCid = cid;
+    waiter = spawn("podman", ["wait", "--", currentCid], { stdio: ["ignore", "pipe", "ignore"] });
+    let waitOut = "";
+    waiter.stdout.on("data", (d) => { waitOut += String(d); });
+    waiter.on("exit", () => {
+      if (podmanStopStarted || containerId !== currentCid) return;
+      const parsedCode = Number.parseInt(waitOut.trim(), 10);
+      if (parsedCode === PEER_RELOAD_EXIT_CODE && !stopping && !exited) {
+        reloading = true;
+        abortHostPidInspect();
+        if (pollTimer) {
+          clearInterval(pollTimer);
+          pollTimer = null;
+        }
+        removeOwnContainer();
+        revokeWsTokenIfNeeded();
+        const { owned, preservedSessionId } = preserveSessionAndCheckOwner();
+        if (!owned) process.exit(0);
+        reloadCount += 1;
+        lastReloadedAt = new Date().toISOString();
+        const nextSession = preservedSessionId.piSessionId || session || null;
+        log.info("podman_peer_reloading", {
+          cname,
+          project,
+          containerName,
+          reloadCount,
+          resumeSession: nextSession,
+        });
+        void launchPodmanContainer({ isReload: true, resumeSession: nextSession }).catch((err) => {
+          log.error("podman_peer_reload_failed", { containerName, error: err?.message ?? String(err) });
+          finalize(1, null);
+        });
+        return;
+      }
+      finalize(Number.isInteger(parsedCode) ? parsedCode : null, null);
+    });
+    waiter.on("error", () => {
+      // Fall back to hostPid poll if `podman wait` fails to spawn
+    });
+
+    // Async PID discovery yields to the event loop so signals arriving during slow/failing
+    // `podman inspect` probes run `stopContainer` immediately instead of stalling up to ~100s.
+    for (let attempt = 0; attempt < 20 && !stopping && !exited && !reloading && containerId === currentCid; attempt++) {
+      const parsed = await inspectHostPidOnce();
+      if (stopping || exited || reloading || containerId !== currentCid) return;
+      if (parsed !== null) {
+        hostPid = parsed;
+        break;
+      }
+      await new Promise((resolve) => {
+        inspectDelayResolve = resolve;
+        inspectDelayTimer = setTimeout(() => {
+          inspectDelayTimer = null;
+          inspectDelayResolve = null;
+          resolve();
+        }, 100);
+      });
+      if (stopping || exited || reloading || containerId !== currentCid) return;
+    }
+    if (stopping || exited || reloading || containerId !== currentCid) return;
+
+    if (pollTimer) clearInterval(pollTimer);
+    pollTimer = setInterval(() => {
+      if (!stopping && !reloading && hostPid && !isPidAlive(hostPid)) {
+        finalize(null, null);
+      }
+    }, 5000);
+    pollTimer.unref?.();
+
+    writeStateRecord(getBaseFields());
+    log.info(isReload ? "podman_peer_reloaded" : "podman_peer_started", {
+      cname,
+      project,
+      containerName,
+      cid: containerId.slice(0, 12),
+      hostPid,
+      imageTag,
+      reloadCount,
+      provider: peerProvider || null,
+      model: peerModel || null,
+      resources: podmanResources,
+      workspacePath,
+      pidashPort,
+      hostGlobalGitignore: Boolean(mountableGlobalGitignorePath),
+      hostQodo: Boolean(hostQodoDir),
+    });
+  };
+
+  await launchPodmanContainer({ isReload: false, resumeSession: session || null });
 }
 
 // ── Native host process mode (default) ────────────────────────────────
@@ -870,10 +937,14 @@ function startNativePeer() {
   env.PI_PEER_PROJECT = project;
   if (purpose) env.PI_PEER_PURPOSE = purpose;
 
-  const args = ["--mode", "rpc", "--coms", "--cname", cname, "--project", project];
-  if (session) args.push("--session", session);
-  if (peerProvider) args.push("--provider", peerProvider);
-  if (peerModel) args.push("--model", peerModel);
+  const buildNativeArgs = ({ isReload, resumeSession }) => {
+    const nextArgs = ["--mode", "rpc", "--coms", "--cname", cname, "--project", project];
+    if (resumeSession) nextArgs.push("--session", resumeSession);
+    else if (isReload) nextArgs.push("--continue");
+    if (peerProvider) nextArgs.push("--provider", peerProvider);
+    if (peerModel) nextArgs.push("--model", peerModel);
+    return nextArgs;
+  };
 
   // Provisional startup slot before child spawn completes so cross-process cap checks count it immediately.
   writeSupervisorStartupSlot();
@@ -888,8 +959,14 @@ function startNativePeer() {
   let childExited = false;
   let graceTimer = null;
   let stopTimer = null;
+  let reloadCount = 0;
+  let lastReloadedAt = null;
 
-  const baseFields = () => ({ childPid: child?.pid ?? null, cwd });
+  const baseFields = () => ({
+    childPid: child?.pid ?? null,
+    cwd,
+    ...(reloadCount > 0 ? { reloadCount, reloadedAt: lastReloadedAt } : {}),
+  });
 
   const escalateToSignal = (remainingMs) => {
     if (childExited || !child) return;
@@ -963,62 +1040,83 @@ function startNativePeer() {
   process.on("SIGINT", () => stop("SIGINT"));
   process.on("SIGHUP", () => stop("SIGHUP"));
 
-  try {
-    child = spawn("pi", args, { cwd, env, stdio: ["pipe", "pipe", "pipe"] });
-  } catch (error) {
-    log.error("native_peer_start_failed", { cname, error: error?.message ?? String(error) });
-    process.exit(1);
-  }
-
-  child.once("error", (error) => {
-    childExited = true;
-    if (graceTimer) clearTimeout(graceTimer);
-    if (stopTimer) clearTimeout(stopTimer);
-    log.error("native_peer_spawn_error", { cname, error: error?.message ?? String(error) });
-    writeStateRecord(baseFields(), { failedAt: new Date().toISOString(), failure: String(error?.message ?? error) });
-    process.exit(1);
-  });
-  child.once("spawn", () => {
-    if (childExited) return;
-    writeStateRecord(baseFields());
-    log.info("native_peer_started", {
-      cname,
-      supervisorPid: process.pid,
-      childPid: child.pid,
-      provider: peerProvider || null,
-      model: peerModel || null,
-    });
-  });
-
-  child.stderr.on("data", (data) => {
-    const text = String(data);
-    if (/bind failed|Unknown option|error/i.test(text)) {
-      log.warn("native_peer_stderr", { cname, text: text.slice(0, 200).trim() });
+  const spawnNativeChild = ({ isReload, resumeSession }) => {
+    const spawnArgs = buildNativeArgs({ isReload, resumeSession });
+    childExited = false;
+    let nextChild;
+    try {
+      nextChild = spawn("pi", spawnArgs, { cwd, env, stdio: ["pipe", "pipe", "pipe"] });
+    } catch (error) {
+      log.error("native_peer_start_failed", { cname, isReload, error: error?.message ?? String(error) });
+      process.exit(1);
     }
-  });
-  child.stdout.on("data", () => { /* protocol stream: kept drained so the peer never blocks */ });
+    child = nextChild;
 
-  child.on("exit", (code, signal) => {
-    childExited = true;
-    if (graceTimer) clearTimeout(graceTimer);
-    if (stopTimer) clearTimeout(stopTimer);
-    log.info("native_peer_exited", { cname, code, signal, shutdownMode });
-    const { owned, preservedSessionId } = preserveSessionAndCheckOwner();
-    if (!owned) process.exit(0);
-    const sessionField = preservedSessionId.piSessionId
-      ? preservedSessionId
-      : (capturedSessionId ? { piSessionId: capturedSessionId } : {});
-    writeStateRecord(baseFields(), {
-      ...sessionField,
-      ...(stopping ? { stoppedAt, stopSignal } : {}),
-      ...(shutdownMode ? { shutdownMode } : {}),
-      exitedAt: new Date().toISOString(),
-      exitCode: code,
-      exitSignal: signal,
-      ...(forced ? { forced: true } : {}),
+    nextChild.once("error", (error) => {
+      if (child !== nextChild) return;
+      childExited = true;
+      if (graceTimer) clearTimeout(graceTimer);
+      if (stopTimer) clearTimeout(stopTimer);
+      log.error("native_peer_spawn_error", { cname, isReload, error: error?.message ?? String(error) });
+      writeStateRecord(baseFields(), { failedAt: new Date().toISOString(), failure: String(error?.message ?? error) });
+      process.exit(1);
     });
-    process.exit(0);
-  });
+    nextChild.once("spawn", () => {
+      if (child !== nextChild || childExited) return;
+      writeStateRecord(baseFields());
+      log.info(isReload ? "native_peer_reloaded" : "native_peer_started", {
+        cname,
+        supervisorPid: process.pid,
+        childPid: nextChild.pid,
+        reloadCount,
+        provider: peerProvider || null,
+        model: peerModel || null,
+      });
+    });
+
+    nextChild.stderr.on("data", (data) => {
+      const text = String(data);
+      if (/bind failed|Unknown option|error/i.test(text)) {
+        log.warn("native_peer_stderr", { cname, text: text.slice(0, 200).trim() });
+      }
+    });
+    nextChild.stdout.on("data", () => { /* protocol stream: kept drained so the peer never blocks */ });
+
+    nextChild.on("exit", (code, signal) => {
+      if (child !== nextChild) return;
+      childExited = true;
+      if (graceTimer) clearTimeout(graceTimer);
+      if (stopTimer) clearTimeout(stopTimer);
+      if (code === PEER_RELOAD_EXIT_CODE && !stopping) {
+        const { owned, preservedSessionId } = preserveSessionAndCheckOwner();
+        if (!owned) process.exit(0);
+        reloadCount += 1;
+        lastReloadedAt = new Date().toISOString();
+        const nextSession = preservedSessionId.piSessionId || session || null;
+        log.info("native_peer_reloading", { cname, reloadCount, resumeSession: nextSession });
+        spawnNativeChild({ isReload: true, resumeSession: nextSession });
+        return;
+      }
+      log.info("native_peer_exited", { cname, code, signal, shutdownMode });
+      const { owned, preservedSessionId } = preserveSessionAndCheckOwner();
+      if (!owned) process.exit(0);
+      const sessionField = preservedSessionId.piSessionId
+        ? preservedSessionId
+        : (capturedSessionId ? { piSessionId: capturedSessionId } : {});
+      writeStateRecord(baseFields(), {
+        ...sessionField,
+        ...(stopping ? { stoppedAt, stopSignal } : {}),
+        ...(shutdownMode ? { shutdownMode } : {}),
+        exitedAt: new Date().toISOString(),
+        exitCode: code,
+        exitSignal: signal,
+        ...(forced ? { forced: true } : {}),
+      });
+      process.exit(0);
+    });
+  };
+
+  spawnNativeChild({ isReload: false, resumeSession: session || null });
 }
 
 if (sandbox === "podman") {

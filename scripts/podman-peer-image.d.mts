@@ -141,6 +141,7 @@ export interface PodmanRunArgsOptions {
   project: string;
   purpose?: string;
   session?: string;
+  continueSession?: boolean;
   provider?: string;
   model?: string;
   parentSessionId?: string;

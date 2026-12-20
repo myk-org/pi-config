@@ -4330,6 +4330,8 @@ export function buildPodmanRunArgs(opts) {
   }
   if (opts.session) {
     envFlags.push("-e", `PI_PEER_SESSION=${opts.session}`);
+  } else if (opts.continueSession === true) {
+    envFlags.push("-e", "PI_PEER_CONTINUE=1");
   }
   const hasProvider = opts.provider !== undefined && opts.provider !== null && opts.provider !== "";
   const hasModel = opts.model !== undefined && opts.model !== null && opts.model !== "";
