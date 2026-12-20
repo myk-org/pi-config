@@ -268,6 +268,40 @@ export function createMachinesHandler(opts: MachinesHandlerOptions = {}): Machin
     return buildRexRecommendation({ enabled, backend, target: sampleTarget });
   }
 
+  /**
+   * Resolve live caller `REX_BLOCK` without relying on the detached hub daemon's stale `process.env.REX_BLOCK`:
+   * 1. Explicit caller-supplied `explicitBlock` (e.g. from PiDash active session or TUI caller)
+   * 2. Calling Pi session's registered `rexBlock` (via `sessionsHandler`)
+   * 3. Any live local interactive Pi session's registered `rexBlock` (most recently connected)
+   * 4. Explicit test-injected `opts.rexDeps?.env?.REX_BLOCK` (only when `opts.rexDeps?.env` was explicitly supplied)
+   */
+  function resolveLiveCallerRexBlock(optsArg?: { explicitBlock?: unknown; callerSessionId?: string | null }): string | null {
+    if (optsArg && optsArg.explicitBlock !== undefined) {
+      const s = typeof optsArg.explicitBlock === "string" ? optsArg.explicitBlock.trim() : "";
+      return s && /^[A-Za-z0-9._:-]{1,128}$/.test(s) ? s : null;
+    }
+    if (optsArg?.callerSessionId && opts.sessionsHandler) {
+      const caller = opts.sessionsHandler.getSession(optsArg.callerSessionId, { remoteCaller: false });
+      if (caller && caller.remote !== true && !caller.supervised && caller.rexBlock) {
+        return caller.rexBlock;
+      }
+    }
+    if (opts.sessionsHandler) {
+      const sessions = opts.sessionsHandler.getSessions({ remoteCaller: false });
+      for (let i = sessions.length - 1; i >= 0; i--) {
+        const s = sessions[i]!;
+        if (s.remote !== true && !s.supervised && !s.subagentChild && s.rexBlock) {
+          return s.rexBlock;
+        }
+      }
+    }
+    if (opts.rexDeps?.env && typeof opts.rexDeps.env.REX_BLOCK === "string") {
+      const s = opts.rexDeps.env.REX_BLOCK.trim();
+      return s && /^[A-Za-z0-9._:-]{1,128}$/.test(s) ? s : null;
+    }
+    return null;
+  }
+
   function resolveHubWsUrl(): { ok: true; wsUrl: string } | { ok: false; error: string } {
     const bind = opts.getHubBind?.() ?? "127.0.0.1";
     const port = opts.getHubPort?.() ?? 19192;
@@ -573,7 +607,7 @@ export function createMachinesHandler(opts: MachinesHandlerOptions = {}): Machin
       const isRemote = ctx.remoteCaller || ctx.isLoopback === false;
       const machines = listMachines({ remoteCaller: isRemote });
       const wsRes = resolveHubWsUrl();
-      const inRex = Boolean((rexDeps.env ?? process.env).REX_BLOCK?.trim());
+      const inRex = Boolean(resolveLiveCallerRexBlock());
       return {
         enabled,
         backend,
@@ -605,7 +639,7 @@ export function createMachinesHandler(opts: MachinesHandlerOptions = {}): Machin
       const rexRecommendation = getRexRecommendation();
       const isRemote = ctx.remoteCaller || ctx.isLoopback === false;
       const wsRes = resolveHubWsUrl();
-      const inRex = Boolean((rexDeps.env ?? process.env).REX_BLOCK?.trim());
+      const inRex = Boolean(resolveLiveCallerRexBlock());
       sendJson(res, 200, {
         enabled,
         backend,
@@ -636,7 +670,7 @@ export function createMachinesHandler(opts: MachinesHandlerOptions = {}): Machin
           const rexRecommendation = getRexRecommendation();
           const isRemote = ctx.remoteCaller || ctx.isLoopback === false;
           const wsRes = resolveHubWsUrl();
-          const inRex = Boolean((rexDeps.env ?? process.env).REX_BLOCK?.trim());
+          const inRex = Boolean(resolveLiveCallerRexBlock({ callerSessionId: ctx.callerSessionId }));
           return {
             enabled,
             backend,
@@ -792,10 +826,17 @@ export function createMachinesHandler(opts: MachinesHandlerOptions = {}): Machin
           const isRemote = ctx.remoteCaller || ctx.isLoopback === false;
           const effTransport = resolveEffectiveMachineTransport(machine, getBackendFn());
           if (effTransport === "rex") {
+            const liveRexBlock = isRemote
+              ? null
+              : resolveLiveCallerRexBlock({
+                  explicitBlock: "rexBlock" in p ? p.rexBlock : undefined,
+                  callerSessionId: ctx.callerSessionId,
+                });
             const plan = buildRexAttachPlan(machine, {
               containerName: typeof p.containerName === "string" ? p.containerName : undefined,
               workspaceDir: typeof p.workspaceDir === "string" ? p.workspaceDir : undefined,
               preferMode: p.preferMode === "window" ? "window" : "split",
+              rexBlock: liveRexBlock,
               remoteCaller: isRemote,
               env: rexDeps.env,
             });

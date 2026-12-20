@@ -79,6 +79,7 @@ import {
     createPeerSlotWaitlist,
     filterRegistry,
     formatPeerTable,
+    inspectRemotePeerViaRex,
     isSupervisorProcess,
     isValidPeerModelToken,
     killRemoteSupervisedPeer,
@@ -2439,7 +2440,7 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
                 getHubWsUrl(),
                 getGlobalBackend(),
             ]);
-            try { ctx?.ui?.notify?.(formatComsMachinesPlainText(machines, hubToken, hubWsUrl, globalBackend), "info"); } catch {}
+            try { ctx?.ui?.notify?.(formatComsMachinesPlainText(machines, hubToken, hubWsUrl, globalBackend, isRemoteMachinesEnabled(cwd)), "info"); } catch {}
             return;
         }
 
@@ -2447,7 +2448,58 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
             listMachines,
             getHubToken,
             getHubWsUrl,
+            isEnabled: () => isRemoteMachinesEnabled(cwd),
             getGlobalBackend,
+            inspectRexPeers: async (alias: string) => {
+                const records = readSupervisionRecords().filter(
+                    (r) =>
+                        r.remote === true &&
+                        r.machine === alias &&
+                        r.remoteTransport === "rex" &&
+                        typeof r.rexBlockId === "string" &&
+                        r.rexBlockId.trim().length > 0 &&
+                        !r.stoppedAt,
+                );
+                const hub = getHub();
+                const results = [];
+                for (const rec of records.slice(0, 6)) {
+                    const blockId = rec.rexBlockId!.trim();
+                    if (hub) {
+                        try {
+                            const res = await hub.rpc<{
+                                ok?: boolean;
+                                capture?: { ok?: boolean; text?: string; error?: string };
+                                process?: { ok?: boolean; running?: boolean; lastExit?: number | null; error?: string };
+                            }>("machines", "peer_logs", { alias, blockId, tailLines: 20 }, { timeoutMs: 12_000 });
+                            results.push({
+                                name: rec.cname,
+                                project: rec.project,
+                                rexBlockId: blockId,
+                                running: res?.process?.ok ? Boolean(res.process.running) : null,
+                                lastExit: res?.process?.ok && typeof res.process.lastExit === "number" ? res.process.lastExit : null,
+                                scrollbackTail: res?.capture?.ok ? String(res.capture.text ?? "") : null,
+                                error: !res?.capture?.ok ? (res?.capture?.error ?? null) : null,
+                            });
+                            continue;
+                        } catch {
+                            /* fall through to direct Rex inspect */
+                        }
+                    }
+                    const machineRec = readConfiguredRemoteMachines(cwd).find((m) => m.alias === alias);
+                    if (!machineRec) continue;
+                    const inspected = await inspectRemotePeerViaRex(machineRec, blockId, { tailLines: 20 }, { logger: log });
+                    results.push({
+                        name: rec.cname,
+                        project: rec.project,
+                        rexBlockId: blockId,
+                        running: inspected.process.ok ? inspected.process.running : null,
+                        lastExit: inspected.process.ok ? inspected.process.lastExit : null,
+                        scrollbackTail: inspected.capture.ok ? inspected.capture.text : null,
+                        error: !inspected.capture.ok ? inspected.capture.error : !inspected.process.ok ? inspected.process.error : null,
+                    });
+                }
+                return results;
+            },
             setMachineTransport: async (alias: string, transport: RemoteMachineTransport | null) => {
                 const hub = getHub();
                 if (hub) {

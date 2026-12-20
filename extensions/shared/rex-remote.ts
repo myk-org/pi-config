@@ -17,6 +17,8 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import * as crypto from "node:crypto";
 import * as fs from "node:fs";
+import * as http from "node:http";
+import * as net from "node:net";
 import * as os from "node:os";
 import * as path from "node:path";
 import { isLoopbackBindAddress } from "./lan-host.js";
@@ -327,6 +329,253 @@ function validateBlockId(blockId: string): string {
   return trimmed;
 }
 
+// ── Per-Machine Identity File Shim for Rex (`ssh://` uses system `ssh` on PATH) ──
+
+function resolveSystemSshPath(env: NodeJS.ProcessEnv): string {
+  const pathVal = env.PATH ?? process.env.PATH ?? "/usr/bin:/bin";
+  for (const dir of pathVal.split(path.delimiter)) {
+    if (!dir) continue;
+    const candidate = path.join(dir, "ssh");
+    try {
+      fs.accessSync(candidate, fs.constants.X_OK);
+      return candidate;
+    } catch {
+      /* try next */
+    }
+  }
+  return "/usr/bin/ssh";
+}
+
+/**
+ * Create an ephemeral `0o700` PATH shim dir containing an `ssh` wrapper that passes
+ * `-i <identityFile>` to the real system `ssh` so Rex's `ssh://` transport honors
+ * configured per-machine `identityFile` without modifying ambient `~/.ssh/config`.
+ */
+export function createRexIdentityFileEnv(
+  machine: Pick<RemoteMachineRecord, "identityFile">,
+  baseEnv?: NodeJS.ProcessEnv,
+): { env: NodeJS.ProcessEnv; cleanup: () => void } {
+  const effectiveEnv = baseEnv ?? process.env;
+  const rawIdentity = typeof machine.identityFile === "string" ? machine.identityFile.trim() : "";
+  if (!rawIdentity) {
+    return { env: effectiveEnv, cleanup: () => {} };
+  }
+  if (CONTROL_CHAR_RE.test(rawIdentity) || rawIdentity.startsWith("-")) {
+    throw new Error(`Invalid SSH identityFile for Rex target: "${machine.identityFile}"`);
+  }
+  const realSsh = resolveSystemSshPath(effectiveEnv);
+  const shimDir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-rex-ssh-id-"));
+  try {
+    fs.chmodSync(shimDir, 0o700);
+  } catch {
+    /* best-effort */
+  }
+  const shimPath = path.join(shimDir, "ssh");
+  const script = `#!/bin/sh\nexec ${shellQuotePosix(realSsh)} -i ${shellQuotePosix(rawIdentity)} "$@"\n`;
+  fs.writeFileSync(shimPath, script, { mode: 0o700 });
+  try {
+    fs.chmodSync(shimPath, 0o700);
+  } catch {
+    /* best-effort */
+  }
+  const prevPath = effectiveEnv.PATH ?? process.env.PATH ?? "";
+  const nextEnv: NodeJS.ProcessEnv = {
+    ...effectiveEnv,
+    PATH: prevPath ? `${shimDir}${path.delimiter}${prevPath}` : shimDir,
+  };
+  return {
+    env: nextEnv,
+    cleanup: () => {
+      try {
+        fs.rmSync(shimDir, { recursive: true, force: true });
+      } catch {
+        /* best-effort */
+      }
+    },
+  };
+}
+
+async function withRexIdentityFileEnv<T>(
+  machine: Pick<RemoteMachineRecord, "identityFile">,
+  baseEnv: NodeJS.ProcessEnv | undefined,
+  fn: (env: NodeJS.ProcessEnv) => Promise<T>,
+): Promise<T> {
+  const { env, cleanup } = createRexIdentityFileEnv(machine, baseEnv);
+  try {
+    return await fn(env);
+  } finally {
+    cleanup();
+  }
+}
+
+// ── Scoped Local Proxy for `rex forward share` (Blocks Untrusted Loopback Access) ──
+
+export interface ScopedRexHubProxyHandle {
+  port: number;
+  close: () => void;
+}
+
+function timingSafeBearerMatch(headerVal: string | undefined, expectedToken: string): boolean {
+  if (typeof headerVal !== "string") return false;
+  const match = /^Bearer\s+(\S+)$/i.exec(headerVal.trim());
+  if (!match) return false;
+  const candidate = crypto.createHash("sha256").update(match[1]!, "utf8").digest();
+  const expected = crypto.createHash("sha256").update(expectedToken, "utf8").digest();
+  return crypto.timingSafeEqual(candidate, expected);
+}
+
+/**
+ * Local loopback-only HTTP/WebSocket guard proxy placed in front of `rex forward share`:
+ * - Allows ONLY `GET /api/health` (read-only health probe) and `Upgrade: websocket` on `/ws/peer`
+ *   carrying the exact per-peer `Authorization: Bearer <allowedBearerToken>` (constant-time check).
+ * - Rejects EVERY other route (`/api/machines`, `/api/tokens`, `/api/sessions`, `/api/reload`,
+ *   `/ws/client`, or unauthenticated `/ws/peer`) with HTTP 403 Forbidden so remote hosts reaching
+ *   a `--bind '*'` Rex forward can NEVER bypass `pi-ws-server` loopback auth.
+ */
+export async function createScopedRexHubProxy(opts: {
+  targetPort: number;
+  allowedBearerToken: string;
+  targetHost?: string;
+}): Promise<ScopedRexHubProxyHandle> {
+  const targetHost = opts.targetHost ?? "127.0.0.1";
+  const targetPort = opts.targetPort;
+  const allowedToken = opts.allowedBearerToken.trim();
+  if (!allowedToken) {
+    throw new Error("createScopedRexHubProxy requires a non-empty allowedBearerToken");
+  }
+
+  const sockets = new Set<net.Socket>();
+  const server = http.createServer((req, res) => {
+    const method = (req.method || "GET").toUpperCase();
+    const rawUrl = req.url || "/";
+    let pathname = "/";
+    try {
+      pathname = new URL(rawUrl, "http://127.0.0.1").pathname;
+    } catch {
+      res.writeHead(400, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ error: "Invalid request URL" }));
+      return;
+    }
+
+    if (method !== "GET" || pathname !== "/api/health") {
+      defaultLog.warn("rex_forward_proxy_blocked_http", { method, pathname });
+      res.writeHead(403, { "Content-Type": "application/json", "Cache-Control": "no-store" });
+      res.end(JSON.stringify({ error: "Forbidden via Rex peer forward proxy" }));
+      return;
+    }
+
+    const upstream = http.request(
+      {
+        hostname: targetHost,
+        port: targetPort,
+        path: "/api/health",
+        method: "GET",
+        headers: { Host: `${targetHost}:${targetPort}` },
+        timeout: 5_000,
+      },
+      (upRes) => {
+        res.writeHead(upRes.statusCode ?? 502, {
+          "Content-Type": upRes.headers["content-type"] || "application/json",
+          "Cache-Control": "no-store",
+        });
+        upRes.pipe(res);
+      },
+    );
+    upstream.on("error", () => {
+      if (!res.headersSent) {
+        res.writeHead(502, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ error: "Upstream hub health check failed" }));
+      }
+    });
+    upstream.end();
+  });
+
+  server.on("upgrade", (req, clientSocket: net.Socket, head) => {
+    sockets.add(clientSocket);
+    clientSocket.on("close", () => sockets.delete(clientSocket));
+
+    let pathname = "/";
+    try {
+      pathname = new URL(req.url || "/", "http://127.0.0.1").pathname;
+    } catch {
+      clientSocket.end("HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n");
+      return;
+    }
+
+    if (pathname !== "/ws/peer" || !timingSafeBearerMatch(req.headers.authorization, allowedToken)) {
+      defaultLog.warn("rex_forward_proxy_blocked_upgrade", {
+        pathname,
+        hasAuth: Boolean(req.headers.authorization),
+      });
+      clientSocket.end("HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n");
+      return;
+    }
+
+    const upstream = net.connect({ host: targetHost, port: targetPort }, () => {
+      sockets.add(upstream);
+      upstream.on("close", () => sockets.delete(upstream));
+      const headerLines: string[] = [`GET /ws/peer HTTP/1.1`, `Host: ${targetHost}:${targetPort}`];
+      for (let i = 0; i < req.rawHeaders.length; i += 2) {
+        const name = req.rawHeaders[i]!;
+        const value = req.rawHeaders[i + 1] ?? "";
+        if (name.toLowerCase() === "host") continue;
+        headerLines.push(`${name}: ${value}`);
+      }
+      upstream.write(`${headerLines.join("\r\n")}\r\n\r\n`);
+      if (head.length > 0) upstream.write(head);
+      upstream.pipe(clientSocket);
+      clientSocket.pipe(upstream);
+    });
+    upstream.on("error", () => {
+      try {
+        clientSocket.end("HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n");
+      } catch {
+        /* ignore */
+      }
+    });
+    clientSocket.on("error", () => {
+      try {
+        upstream.destroy();
+      } catch {
+        /* ignore */
+      }
+    });
+  });
+
+  await new Promise<void>((resolve, reject) => {
+    server.once("error", reject);
+    server.listen(0, "127.0.0.1", () => {
+      server.off("error", reject);
+      resolve();
+    });
+  });
+
+  const addr = server.address();
+  if (!addr || typeof addr === "string") {
+    server.close();
+    throw new Error("Failed to bind scoped Rex hub proxy");
+  }
+
+  return {
+    port: addr.port,
+    close: () => {
+      for (const sock of sockets) {
+        try {
+          sock.destroy();
+        } catch {
+          /* ignore */
+        }
+      }
+      sockets.clear();
+      try {
+        server.close();
+      } catch {
+        /* ignore */
+      }
+    },
+  };
+}
+
 // ── Default Subprocess Runner ───────────────────────────────────────
 
 export function defaultRunRex(
@@ -459,7 +708,7 @@ export async function probeLocalRex(deps: RexDeps = {}): Promise<RexLocalProbeRe
 
 /** Probe whether the remote machine runs `rex server` (`rex -S ssh://<target> whoami --json`). */
 export async function probeRemoteRex(
-  machine: Pick<RemoteMachineRecord, "user" | "host" | "port">,
+  machine: Pick<RemoteMachineRecord, "user" | "host" | "port" | "identityFile">,
   deps: RexDeps = {},
 ): Promise<RexRemoteProbeResult> {
   const bin = deps.rexBin ?? REX_DEFAULT_BIN;
@@ -467,7 +716,9 @@ export async function probeRemoteRex(
   const target = formatRexSshTarget(machine);
   const args = ["-S", target, "whoami", "--json"] as const;
   const command = formatRexCommand(bin, args);
-  const res = await runRex(bin, args, { timeoutMs: deps.timeoutMs ?? 12_000, env: deps.env });
+  const res = await withRexIdentityFileEnv(machine, deps.env, (env) =>
+    runRex(bin, args, { timeoutMs: deps.timeoutMs ?? 12_000, env }),
+  );
   const ok = res.exitCode === 0 && !res.notFound;
   const parsed = ok ? parseFirstJsonObject(res.stdout) : null;
   const serverObj =
@@ -509,7 +760,7 @@ export async function probeRemoteRex(
  * and an actionable error string on failure.
  */
 export async function probeRexBothEnds(
-  machine: Pick<RemoteMachineRecord, "user" | "host" | "port">,
+  machine: Pick<RemoteMachineRecord, "user" | "host" | "port" | "identityFile">,
   deps: RexDeps & {
     /** Optional override to explicitly know remote status when local CLI is missing (used in tests/diagnostics). */
     checkRemoteWhenLocalMissing?: () => Promise<boolean>;
@@ -637,7 +888,7 @@ export function buildRexRunArgs(
 
 /** Launch a command in a remote Rex block (`rex -S ssh://<target> run --focus=false --keep-open --json -- ...`). */
 export async function rexRunBlock(
-  machine: Pick<RemoteMachineRecord, "user" | "host" | "port">,
+  machine: Pick<RemoteMachineRecord, "user" | "host" | "port" | "identityFile">,
   command: readonly string[],
   opts: RexRunOptions = {},
   deps: RexDeps = {},
@@ -648,10 +899,12 @@ export async function rexRunBlock(
   const args = buildRexRunArgs(machine, command, opts);
   const displayCmd = formatRexCommand(bin, args);
 
-  const res = await runRex(bin, args, {
-    timeoutMs: opts.timeoutMs ?? deps.timeoutMs ?? DEFAULT_REX_TIMEOUT_MS,
-    env: deps.env,
-  });
+  const res = await withRexIdentityFileEnv(machine, deps.env, (env) =>
+    runRex(bin, args, {
+      timeoutMs: opts.timeoutMs ?? deps.timeoutMs ?? DEFAULT_REX_TIMEOUT_MS,
+      env,
+    }),
+  );
   const parsed = parseFirstJsonObject(res.stdout);
   const blockObj =
     parsed?.block && typeof parsed.block === "object" && !Array.isArray(parsed.block)
@@ -713,7 +966,7 @@ export async function rexRunBlock(
 
 /** Capture live screen + scrollback of a remote Rex block (`rex -S ssh://<target> capture -b <blockId> --trim`). */
 export async function rexCaptureBlock(
-  machine: Pick<RemoteMachineRecord, "user" | "host" | "port">,
+  machine: Pick<RemoteMachineRecord, "user" | "host" | "port" | "identityFile">,
   blockId: string,
   opts: { tailLines?: number; timeoutMs?: number } = {},
   deps: RexDeps = {},
@@ -725,11 +978,13 @@ export async function rexCaptureBlock(
   const args = ["-S", target, "capture", "-b", safeBlock, "--trim"];
   const displayCmd = formatRexCommand(bin, args);
 
-  const res = await runRex(bin, args, {
-    timeoutMs: opts.timeoutMs ?? deps.timeoutMs ?? 12_000,
-    env: deps.env,
-    maxBuffer: 4 * 1024 * 1024,
-  });
+  const res = await withRexIdentityFileEnv(machine, deps.env, (env) =>
+    runRex(bin, args, {
+      timeoutMs: opts.timeoutMs ?? deps.timeoutMs ?? 12_000,
+      env,
+      maxBuffer: 4 * 1024 * 1024,
+    }),
+  );
   if (res.exitCode !== 0 || res.notFound) {
     return {
       ok: false,
@@ -765,7 +1020,7 @@ export async function rexCaptureBlock(
 
 /** Query live process & `last_exit` status of a remote Rex block (`rex -S ssh://<target> block call -b <blockId> process`). */
 export async function rexBlockProcessStatus(
-  machine: Pick<RemoteMachineRecord, "user" | "host" | "port">,
+  machine: Pick<RemoteMachineRecord, "user" | "host" | "port" | "identityFile">,
   blockId: string,
   deps: RexDeps = {},
 ): Promise<RexProcessStatus | RexProcessStatusError> {
@@ -776,10 +1031,12 @@ export async function rexBlockProcessStatus(
   const args = ["-S", target, "block", "call", "-b", safeBlock, "process"];
   const displayCmd = formatRexCommand(bin, args);
 
-  const res = await runRex(bin, args, {
-    timeoutMs: deps.timeoutMs ?? 10_000,
-    env: deps.env,
-  });
+  const res = await withRexIdentityFileEnv(machine, deps.env, (env) =>
+    runRex(bin, args, {
+      timeoutMs: deps.timeoutMs ?? 10_000,
+      env,
+    }),
+  );
   if (res.exitCode !== 0 || res.notFound) {
     return {
       ok: false,
@@ -823,7 +1080,7 @@ export async function rexBlockProcessStatus(
  * 2. Closes the block via `rex -S ssh://<target> block close <blockId>`
  */
 export async function rexCloseBlock(
-  machine: Pick<RemoteMachineRecord, "user" | "host" | "port">,
+  machine: Pick<RemoteMachineRecord, "user" | "host" | "port" | "identityFile">,
   blockId: string,
   opts: { sendCtrlC?: boolean; ctrlCDelayMs?: number } = {},
   deps: RexDeps = {},
@@ -834,43 +1091,45 @@ export async function rexCloseBlock(
   const target = formatRexSshTarget(machine);
   let ctrlCSent = false;
 
-  if (opts.sendCtrlC !== false) {
-    const keyArgs = ["-S", target, "send-key", "-b", safeBlock, "ctrl+c"];
-    const keyRes = await runRex(bin, keyArgs, { timeoutMs: deps.timeoutMs ?? 8_000, env: deps.env });
-    ctrlCSent = keyRes.exitCode === 0 && !keyRes.notFound;
-    if (ctrlCSent && (opts.ctrlCDelayMs ?? 0) > 0) {
-      await new Promise((r) => setTimeout(r, opts.ctrlCDelayMs));
+  return await withRexIdentityFileEnv(machine, deps.env, async (env) => {
+    if (opts.sendCtrlC !== false) {
+      const keyArgs = ["-S", target, "send-key", "-b", safeBlock, "ctrl+c"];
+      const keyRes = await runRex(bin, keyArgs, { timeoutMs: deps.timeoutMs ?? 8_000, env });
+      ctrlCSent = keyRes.exitCode === 0 && !keyRes.notFound;
+      if (ctrlCSent && (opts.ctrlCDelayMs ?? 0) > 0) {
+        await new Promise((r) => setTimeout(r, opts.ctrlCDelayMs));
+      }
     }
-  }
 
-  const closeArgs = ["-S", target, "block", "close", safeBlock];
-  const closeCmd = formatRexCommand(bin, closeArgs);
-  const closeRes = await runRex(bin, closeArgs, { timeoutMs: deps.timeoutMs ?? 10_000, env: deps.env });
-  if (closeRes.exitCode !== 0 || closeRes.notFound) {
-    return {
-      ok: false,
-      ctrlCSent,
-      command: closeCmd,
-      exitCode: closeRes.exitCode,
-      stderr: closeRes.stderr.trim(),
-      error: formatRexFailureMessage({
-        action: `block close (${safeBlock})`,
-        target,
+    const closeArgs = ["-S", target, "block", "close", safeBlock];
+    const closeCmd = formatRexCommand(bin, closeArgs);
+    const closeRes = await runRex(bin, closeArgs, { timeoutMs: deps.timeoutMs ?? 10_000, env });
+    if (closeRes.exitCode !== 0 || closeRes.notFound) {
+      return {
+        ok: false,
+        ctrlCSent,
         command: closeCmd,
         exitCode: closeRes.exitCode,
         stderr: closeRes.stderr.trim(),
-        missing: closeRes.notFound ? "local" : undefined,
-      }),
+        error: formatRexFailureMessage({
+          action: `block close (${safeBlock})`,
+          target,
+          command: closeCmd,
+          exitCode: closeRes.exitCode,
+          stderr: closeRes.stderr.trim(),
+          missing: closeRes.notFound ? "local" : undefined,
+        }),
+      };
+    }
+    (deps.logger ?? defaultLog).info?.("rex_block_closed", { target, blockId: safeBlock, ctrlCSent });
+    return {
+      ok: true,
+      ctrlCSent,
+      command: closeCmd,
+      exitCode: 0,
+      stderr: "",
     };
-  }
-  (deps.logger ?? defaultLog).info?.("rex_block_closed", { target, blockId: safeBlock, ctrlCSent });
-  return {
-    ok: true,
-    ctrlCSent,
-    command: closeCmd,
-    exitCode: 0,
-    stderr: "",
-  };
+  });
 }
 
 /**
@@ -878,7 +1137,7 @@ export async function rexCloseBlock(
  * Preserves POSIX file modes (including `0o600` for secret/config files) without placing contents in argv or `--env`.
  */
 export async function rexCopyToRemote(
-  machine: Pick<RemoteMachineRecord, "user" | "host" | "port">,
+  machine: Pick<RemoteMachineRecord, "user" | "host" | "port" | "identityFile">,
   localPaths: readonly string[],
   remoteDest: string,
   opts: { recursive?: boolean; timeoutMs?: number } = {},
@@ -898,10 +1157,12 @@ export async function rexCopyToRemote(
   const args = ["-S", target, "cp", ...(opts.recursive ? ["-r"] : []), ...localPaths, remoteArg];
   const displayCmd = formatRexCommand(bin, args);
 
-  const res = await runRex(bin, args, {
-    timeoutMs: opts.timeoutMs ?? deps.timeoutMs ?? 60_000,
-    env: deps.env,
-  });
+  const res = await withRexIdentityFileEnv(machine, deps.env, (env) =>
+    runRex(bin, args, {
+      timeoutMs: opts.timeoutMs ?? deps.timeoutMs ?? 60_000,
+      env,
+    }),
+  );
   if (res.exitCode !== 0 || res.notFound) {
     return {
       ok: false,
@@ -924,11 +1185,11 @@ export async function rexCopyToRemote(
 /**
  * Run a one-shot POSIX `/bin/sh` script on a remote machine via Rex:
  * 1. Launches `rex -S ssh://<target> run --focus=false --keep-open --wait --json -- /bin/sh -c <script>`
- * 2. Captures output via `rex capture -b <blockId> --trim`
+ * 2. Requires a valid `blockId` and captures output via `rex capture -b <blockId> --trim` (failing loud if capture fails)
  * 3. Closes the ephemeral block via `rex block close <blockId>`
  */
 export async function rexExecScript(
-  machine: Pick<RemoteMachineRecord, "user" | "host" | "port">,
+  machine: Pick<RemoteMachineRecord, "user" | "host" | "port" | "identityFile">,
   script: string,
   opts: { label?: string; timeoutMs?: number; captureOutput?: boolean } = {},
   deps: RexDeps = {},
@@ -947,27 +1208,35 @@ export async function rexExecScript(
     shell: "none",
   });
   const displayCmd = formatRexCommand(bin, args);
-  const res = await runRex(bin, args, {
-    timeoutMs: opts.timeoutMs ?? deps.timeoutMs ?? DEFAULT_REX_TIMEOUT_MS,
-    env: deps.env,
-  });
+  const res = await withRexIdentityFileEnv(machine, deps.env, (env) =>
+    runRex(bin, args, {
+      timeoutMs: opts.timeoutMs ?? deps.timeoutMs ?? DEFAULT_REX_TIMEOUT_MS,
+      env,
+    }),
+  );
   const parsed = parseFirstJsonObject(res.stdout);
   const blockObj =
     parsed?.block && typeof parsed.block === "object" && !Array.isArray(parsed.block)
       ? (parsed.block as Record<string, unknown>)
       : null;
-  const blockId =
+  const rawBlockId =
     (typeof parsed?.block_id === "string" && parsed.block_id.trim()) ||
     (typeof parsed?.blockId === "string" && parsed.blockId.trim()) ||
     (typeof blockObj?.id === "string" && blockObj.id.trim()) ||
     (typeof parsed?.id === "string" && parsed.id.trim()) ||
     "";
+  const blockId = SAFE_BLOCK_ID_RE.test(rawBlockId) ? rawBlockId : "";
 
   let capturedText = "";
+  let captureError: { exitCode: number; stderr: string; error: string } | null = null;
   try {
     if (blockId && opts.captureOutput !== false) {
       const cap = await rexCaptureBlock(machine, blockId, { timeoutMs: 10_000 }, deps);
-      if (cap.ok) capturedText = cap.text;
+      if (cap.ok) {
+        capturedText = cap.text;
+      } else {
+        captureError = { exitCode: cap.exitCode, stderr: cap.stderr, error: cap.error };
+      }
     }
   } finally {
     if (blockId) {
@@ -993,6 +1262,36 @@ export async function rexExecScript(
       }),
     };
   }
+
+  if (!blockId) {
+    const detail = `Missing or invalid block_id in rex run --wait --json output: ${res.stdout.slice(0, 200)}`;
+    return {
+      ok: false,
+      stdout: "",
+      stderr: detail,
+      exitCode: 1,
+      command: displayCmd,
+      error: formatRexFailureMessage({
+        action: opts.label ? `exec (${opts.label})` : "exec",
+        target,
+        command: displayCmd,
+        exitCode: 1,
+        stderr: detail,
+      }),
+    };
+  }
+
+  if (captureError) {
+    return {
+      ok: false,
+      stdout: "",
+      stderr: captureError.stderr,
+      exitCode: captureError.exitCode,
+      command: displayCmd,
+      error: captureError.error,
+    };
+  }
+
   return { ok: true, stdout: capturedText, command: displayCmd, blockId };
 }
 
@@ -1003,23 +1302,32 @@ export interface StartRexForwardOptions {
   bindAddress?: string;
   /** Local hub host on this machine (default `"127.0.0.1"`). */
   localHubHost?: string;
+  /**
+   * Required when exposing to non-loopback remote interfaces (`--bind '*'`) or whenever a per-peer
+   * bearer token is minted: places a local scoped proxy (`createScopedRexHubProxy`) in front of
+   * `pi-ws-server` so ONLY `GET /api/health` and authenticated `WS /ws/peer` (with this exact token)
+   * can traverse the Rex tunnel — blocking `/api/machines`, `/api/tokens`, `/api/sessions`, `/ws/client`.
+   */
+  allowedBearerToken?: string;
   timeoutMs?: number;
   /** Injectable process spawner for unit tests. */
   spawnForward?: (
     bin: string,
     args: readonly string[],
+    env?: NodeJS.ProcessEnv,
   ) => Pick<ChildProcess, "stdout" | "stderr" | "kill" | "on">;
 }
 
 /**
  * Open a reverse hub tunnel on a remote Rex server via:
- *   `rex -S ssh://<target> forward share --bind <bindAddress> http://127.0.0.1:<localHubPort>`
+ *   `rex -S ssh://<target> forward share --bind <bindAddress> http://127.0.0.1:<port>`
  *
- * Waits for Rex to print the listening URL on stdout, then returns a handle with
- * direct & container-reachable (`host.containers.internal`) WS/health URLs and `close()`.
+ * When `opts.allowedBearerToken` is supplied (required for `--bind '*'`), fronts the local
+ * `pi-ws-server` with `createScopedRexHubProxy` so remote network clients can NEVER gain
+ * unauthenticated loopback access to hub admin/control-plane routes.
  */
 export async function startRexForwardShare(
-  machine: Pick<RemoteMachineRecord, "user" | "host" | "port" | "backend">,
+  machine: Pick<RemoteMachineRecord, "user" | "host" | "port" | "backend" | "identityFile">,
   localHubPort: number,
   opts: StartRexForwardOptions = {},
   deps: RexDeps = {},
@@ -1031,15 +1339,35 @@ export async function startRexForwardShare(
   const target = formatRexSshTarget(machine);
   const bindAddress = opts.bindAddress ?? (machine.backend === "podman" ? "*" : "127.0.0.1");
   const localHost = opts.localHubHost ?? "127.0.0.1";
-  const localUrl = `http://${localHost}:${localHubPort}`;
+  const bearerToken = typeof opts.allowedBearerToken === "string" ? opts.allowedBearerToken.trim() : "";
+
+  if (bindAddress !== "127.0.0.1" && !bearerToken && !opts.spawnForward) {
+    throw new Error(
+      `Refusing to start rex forward share with --bind ${bindAddress} without allowedBearerToken (would expose loopback pi-ws-server without auth).`,
+    );
+  }
+
+  let scopedProxy: ScopedRexHubProxyHandle | null = null;
+  let forwardTargetPort = localHubPort;
+  if (bearerToken) {
+    scopedProxy = await createScopedRexHubProxy({
+      targetHost: localHost,
+      targetPort: localHubPort,
+      allowedBearerToken: bearerToken,
+    });
+    forwardTargetPort = scopedProxy.port;
+  }
+
+  const localUrl = `http://${localHost}:${forwardTargetPort}`;
   const args = ["-S", target, "forward", "share", "--bind", bindAddress, localUrl];
   const displayCmd = formatRexCommand(bin, args);
   const timeoutMs = opts.timeoutMs ?? deps.timeoutMs ?? 15_000;
+  const idShim = createRexIdentityFileEnv(machine, deps.env);
 
   return new Promise<RexForwardHandle>((resolve, reject) => {
     const child = opts.spawnForward
-      ? opts.spawnForward(bin, args)
-      : spawn(bin, args, { stdio: ["ignore", "pipe", "pipe"], env: deps.env ?? process.env });
+      ? opts.spawnForward(bin, args, idShim.env)
+      : spawn(bin, args, { stdio: ["ignore", "pipe", "pipe"], env: idShim.env });
 
     let stdoutBuf = "";
     let stderrBuf = "";
@@ -1051,6 +1379,8 @@ export async function startRexForwardShare(
       } catch {
         /* ignore */
       }
+      scopedProxy?.close();
+      idShim.cleanup();
     };
 
     const fail = (exitCode: number, stderr: string, missing?: RexMissingEnd) => {
@@ -1141,17 +1471,19 @@ export function buildRexMachineConnectCommand(
 }
 
 export interface BuildRexAttachPlanOptions extends BuildRemoteAttachOptions {
-  /** `"split"` (default when `$REX_BLOCK` is set) or `"window"` (`rex window new`). */
+  /** `"split"` (default when `rexBlock` / `$REX_BLOCK` is set) or `"window"` (`rex window new`). */
   preferMode?: "split" | "window";
+  /** Explicit caller `REX_BLOCK` ID (takes precedence over `env.REX_BLOCK`; pass `null` to disable split/window). */
+  rexBlock?: string | null;
   /** Omit local `$REX_BLOCK` targeting when rendering for remote callers. */
   remoteCaller?: boolean;
-  /** Optional env override (defaults to `process.env`). */
+  /** Optional env override (defaults to `process.env` only when `rexBlock` is omitted). */
   env?: NodeJS.ProcessEnv;
 }
 
 /**
  * Build a pure Rex interactive Attach plan for a remote peer (ZERO SSH fallback):
- * - When running inside Rex (`$REX_BLOCK` is set and caller is local): uses
+ * - When running inside Rex (`opts.rexBlock` or `$REX_BLOCK` is set and caller is local): uses
  *   `rex split -b "$REX_BLOCK" -- rex -S ssh://<target> run --focus=true -- ...`
  *   (or `rex window new -- rex -S ssh://<target> run --focus=true -- ...` when `preferMode === "window"`).
  * - When `$REX_BLOCK` is absent (or remote caller): returns `mode: "rex_remote"` with the
@@ -1180,8 +1512,15 @@ export function buildRexAttachPlan(
   assertNoRexSecretEnvFlags(remoteRexArgs);
   const rexRemoteCommand = formatRexCommand(REX_DEFAULT_BIN, remoteRexArgs);
 
-  const env = opts.remoteCaller ? {} : (opts.env ?? process.env);
-  const rawRexBlock = typeof env.REX_BLOCK === "string" ? env.REX_BLOCK.trim() : "";
+  let rawRexBlock = "";
+  if (!opts.remoteCaller) {
+    if (opts.rexBlock !== undefined) {
+      rawRexBlock = typeof opts.rexBlock === "string" ? opts.rexBlock.trim() : "";
+    } else {
+      const env = opts.env ?? process.env;
+      rawRexBlock = typeof env.REX_BLOCK === "string" ? env.REX_BLOCK.trim() : "";
+    }
+  }
   const rexBlock = rawRexBlock && SAFE_BLOCK_ID_RE.test(rawRexBlock) ? rawRexBlock : null;
 
   if (!rexBlock) {
@@ -1532,7 +1871,13 @@ export async function provisionRemoteHubConfigViaRex(
       return { ok: false, error: execRes.error };
     }
     const kv = parseKeyValues(execRes.stdout);
-    const remoteSettingsPath = kv.get("REMOTE_SETTINGS_PATH") || "~/.pi/pi-config-settings.json";
+    const remoteSettingsPath = kv.get("REMOTE_SETTINGS_PATH")?.trim() || "";
+    if (!remoteSettingsPath) {
+      return {
+        ok: false,
+        error: `Rex config provisioning on "${machine.alias}" did not confirm REMOTE_SETTINGS_PATH in captured output (refusing to assume success).`,
+      };
+    }
     return { ok: true, remoteSettingsPath, hubWsUrl: normalizedUrl };
   } finally {
     try {

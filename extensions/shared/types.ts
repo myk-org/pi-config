@@ -45,6 +45,8 @@ export interface SessionInfo {
   remote?: boolean;
   /** Configured remote machine alias when `remote === true` (#1895). */
   machine?: string | null;
+  /** Caller's live local Rex terminal block ID (`$REX_BLOCK`) when running inside Rex (#1928; omitted for remote callers). */
+  rexBlock?: string | null;
   /** True when the session is a supervised headless COMS RPC peer (localhost-only watch/control). */
   supervisedPeer?: boolean;
   /** True when watching or receiving broadcasts for this session is restricted to localhost clients (e.g. a subagent spawned by a supervised peer) (#1610). */

@@ -185,6 +185,7 @@ export function SidePanel({ session, activeTab, onTabChange, onClose, send, onMe
         notify={notify}
         sendRaw={send}
         onMessage={onMessage}
+        activeRexBlock={session.rexBlock ?? null}
         open={machinesOpen}
         onOpenChange={setMachinesOpen}
       />

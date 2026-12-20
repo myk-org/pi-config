@@ -13,6 +13,7 @@ interface Props {
   notify: (msg: string, level?: string) => void;
   sendRaw?: (data: object) => void;
   onMessage?: (handler: (data: any) => void) => () => void;
+  activeRexBlock?: string | null;
   open?: boolean;
   onOpenChange?: (open: boolean) => void;
 }
@@ -73,7 +74,7 @@ function formatMachinesCopyText(
  * Collapsible-by-default Remote Machines inventory backed by `GET /api/machines` and
  * `pi-ws-server` `machines.*` RPCs (#1895, #1928).
  */
-export function MachinesPanel({ notify, sendRaw, onMessage, open: controlledOpen, onOpenChange }: Props) {
+export function MachinesPanel({ notify, sendRaw, onMessage, activeRexBlock, open: controlledOpen, onOpenChange }: Props) {
   const [uncontrolledOpen, setUncontrolledOpen] = useState(false);
   const open = controlledOpen ?? uncontrolledOpen;
   const setOpen = (next: boolean) => {
@@ -238,6 +239,7 @@ export function MachinesPanel({ notify, sendRaw, onMessage, open: controlledOpen
       alias,
       containerName: peer.container ?? undefined,
       preferMode,
+      ...(activeRexBlock ? { rexBlock: activeRexBlock } : {}),
       execute: true,
     });
     if (res.ok && res.data?.ok) {
@@ -556,7 +558,7 @@ export function MachinesPanel({ notify, sendRaw, onMessage, open: controlledOpen
                                   {logsOpen ? "Hide logs" : "Logs"}
                                 </button>
                               )}
-                              {peer.remoteTransport === "rex" && inRex && sendRaw && (
+                              {peer.remoteTransport === "rex" && (Boolean(activeRexBlock) || inRex) && sendRaw && (
                                 <button
                                   type="button"
                                   onClick={() => void triggerRexAttach(m.alias, peer, "split")}

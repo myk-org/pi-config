@@ -1500,19 +1500,20 @@ def test_workflow_cli_tools_step_wiring_and_detection(monkeypatch: pytest.Monkey
     assert len(steps) == install.TOTAL_STEPS == 6
     assert steps[5].title == "Workflow CLI Tools"
     tools = {t.name: t for t in steps[5].tools}
-    assert set(tools.keys()) == {"qodo", "rtk", "gh"}
+    assert set(tools.keys()) == {"qodo", "rtk", "gh", "rex"}
     assert tools["qodo"].install_fn is install.install_qodo
     assert tools["rtk"].install_fn is install.install_rtk
     assert tools["gh"].install_fn is install.install_gh
+    assert tools["rex"].install_fn is install.install_rex
     assert tools["gh"].install_cmd == "brew install gh"
-    for name in ("qodo", "rtk", "gh"):
+    for name in ("qodo", "rtk", "gh", "rex"):
         assert tools[name].installed is False
         assert tools[name].disabled == ""
         assert tools[name] in install.auto_select_all(steps)
 
-    # Installed binaries under HOME: all three detected, none auto-selected.
+    # Installed binaries under HOME: all four detected, none auto-selected.
     home = tmp_path / "home"
-    for rel in (".qodo/bin/qodo", ".local/bin/rtk", ".local/bin/gh"):
+    for rel in (".qodo/bin/qodo", ".local/bin/rtk", ".local/bin/gh", ".local/bin/rex"):
         p = home / rel
         p.parent.mkdir(parents=True, exist_ok=True)
         p.write_text("#!/bin/sh\n")
@@ -1521,11 +1522,12 @@ def test_workflow_cli_tools_step_wiring_and_detection(monkeypatch: pytest.Monkey
     monkeypatch.setattr(install, "HOME", home)
     monkeypatch.setattr(install.shutil, "which", lambda _name: None)
     monkeypatch.setattr(install, "_is_rust_token_killer", lambda _candidate: True)
+    monkeypatch.setattr(install, "_is_superlogical_rex", lambda _candidate: True)
 
     steps = install.build_steps(_prereqs())
     tools = {t.name: t for t in steps[5].tools}
     selected = install.auto_select_all(steps)
-    for name in ("qodo", "rtk", "gh"):
+    for name in ("qodo", "rtk", "gh", "rex"):
         assert tools[name].installed is True
         assert tools[name] not in selected
 
@@ -1566,7 +1568,7 @@ def test_workflow_cli_tools_are_optional_and_platform_gated(monkeypatch: pytest.
     monkeypatch.setattr(install.questionary, "checkbox", lambda *_a, **_kw: _FakePrompt([rtk_label]))
     assert install.run_step(5, wf_step) == [rtk_tool]
 
-    # Unsupported platform: qodo/rtk are disabled and never auto-selected.
+    # Unsupported platform: qodo/rtk/rex are disabled and never auto-selected.
     monkeypatch.setattr(install, "SYSTEM", "FreeBSD")
     monkeypatch.setattr(install, "ARCH", "riscv64")
     monkeypatch.setattr(install.shutil, "which", lambda _name: None)
@@ -1575,9 +1577,11 @@ def test_workflow_cli_tools_are_optional_and_platform_gated(monkeypatch: pytest.
     tools = {t.name: t for t in steps[5].tools}
     assert "unsupported OS" in tools["qodo"].disabled
     assert "unsupported platform" in tools["rtk"].disabled
+    assert "unsupported platform" in tools["rex"].disabled
     selected = install.auto_select_all(steps)
     assert tools["qodo"] not in selected
     assert tools["rtk"] not in selected
+    assert tools["rex"] not in selected
 
     # Missing package manager: gh is disabled with a manual-install hint.
     monkeypatch.setattr(install, "SYSTEM", "Linux")
@@ -1591,6 +1595,18 @@ def test_workflow_cli_tools_are_optional_and_platform_gated(monkeypatch: pytest.
     gh_tool = next(t for t in steps[5].tools if t.name == "gh")
     assert "install manually" in gh_tool.disabled
     assert gh_tool not in install.auto_select_all(steps)
+
+
+def test_find_rex_bin_ignores_unrelated_perl_rex(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    install = importlib.import_module("install")
+    monkeypatch.setattr(install, "HOME", tmp_path)
+    monkeypatch.setattr(install.shutil, "which", lambda name: "/usr/bin/rex" if name == "rex" else None)
+    monkeypatch.setattr(
+        install.subprocess,
+        "run",
+        lambda cmd, **_kwargs: subprocess.CompletedProcess(cmd, 0, stdout="(R)?ex 1.14.3\n", stderr=""),
+    )
+    assert install._find_rex_bin() is None
 
 
 def test_find_rtk_bin_ignores_unrelated_rust_type_kit(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:

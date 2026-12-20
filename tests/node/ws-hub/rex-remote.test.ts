@@ -2,6 +2,7 @@ import { describe, it, afterEach } from "node:test";
 import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
 import * as fs from "node:fs";
+import * as http from "node:http";
 import * as os from "node:os";
 import * as path from "node:path";
 import {
@@ -24,24 +25,32 @@ import {
   buildRexAttachPlan,
   buildRexRecommendation,
   buildRexRunArgs,
+  createRexIdentityFileEnv,
+  createScopedRexHubProxy,
   executeRexAttach,
+  formatRexFailureMessage,
   formatRexSshTarget,
   probeRemoteMachineViaRex,
   probeRexBothEnds,
+  provisionRemoteHubConfigViaRex,
   rexBlockProcessStatus,
   rexCaptureBlock,
   rexCloseBlock,
   rexCopyToRemote,
+  rexExecScript,
   rexRunBlock,
   startRexForwardShare,
   type RexRunner,
 } from "../../../extensions/shared/rex-remote.ts";
 import {
+  buildRemotePodmanLaunchScript,
   killRemoteSupervisedPeer,
   resolveRemoteAttachCommand,
   sanitizeBundledPiConfigSettings,
   spawnRemoteSupervisedPeer,
 } from "../../../extensions/coms/coms-peers.ts";
+import { formatComsMachinesPlainText } from "../../../extensions/coms/coms-machines-ui.ts";
+import { createSessionsHandler } from "../../../scripts/ws-hub/sessions-handler.ts";
 import { resolveStartupRexRecommendation } from "../../../extensions/ws-hub/index.ts";
 import { createMachinesHandler } from "../../../scripts/ws-hub/machines-handler.ts";
 import { collectMachines } from "../../../scripts/pidash-api.ts";
@@ -800,5 +809,290 @@ describe("PiDash /api/machines schema", () => {
     assert.equal(snap.machines[0]?.effectiveTransport, "rex");
     assert.equal(snap.machines[0]?.sshCommand, undefined);
     assert.match(snap.machines[0]?.rexCommand ?? "", /^rex -S ssh:\/\/dev@10\.0\.0\.42 /);
+  });
+
+  it("exposes rexStatus, scrollbackTail, exitStatus to loopback callers while hiding them from remote callers", () => {
+    const { repoDir } = setupIsolatedSettings("pi-rex-api-logs-");
+    const m = makeMachine({ transport: "rex" });
+    assert.equal(updateSetting(repoDir, "global", "remote_machines_enabled", true).ok, true);
+    assert.equal(updateSetting(repoDir, "global", "remote_machines", [m]).ok, true);
+    clearSettingsCache();
+
+    const comsDir = makeTempDir("pi-rex-coms-dir-");
+    const peersDir = path.join(comsDir, "peers");
+    fs.mkdirSync(peersDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(peersDir, "w1@demo.json"),
+      JSON.stringify({
+        cname: "w1",
+        project: "demo",
+        remote: true,
+        machine: m.alias,
+        remoteTransport: "rex",
+        rexBlockId: "blk-live-7",
+        container: "pi-peer-demo-w1",
+      }),
+    );
+
+    const deps = {
+      getPort: () => 19190,
+      getPiClients: () => new Map(),
+      getBrowserCount: () => 0,
+      getAsyncAgents: () => [],
+      comsDir,
+      getLivePeers: () => [
+        {
+          name: "w1",
+          project: "demo",
+          endpoint: "ws-hub://s1",
+          cwd: "/ws",
+          purpose: "",
+          busy: false,
+          queueDepth: 0,
+          contextUsedPct: 0,
+          startedAt: new Date().toISOString(),
+          pid: null,
+          container: "pi-peer-demo-w1",
+          remote: true,
+          machine: m.alias,
+          heartbeatAt: new Date().toISOString(),
+        },
+      ],
+      getRexStatus: () => ({
+        local: { ok: true, version: "rex 1.0.2" },
+        machines: {
+          [m.alias]: {
+            ok: true,
+            target: formatRexSshTarget(m),
+            localOk: true,
+            remoteOk: true,
+            missing: "none" as const,
+            localVersion: "rex 1.0.2",
+            remoteVersion: "1.0.2",
+            apiRev: 31,
+            error: null,
+          },
+        },
+      }),
+      getRexPeerLogs: () => ({
+        [`${m.alias}::blk-live-7`]: {
+          scrollbackTail: "peer ready\n",
+          exitStatus: { running: true, lastExit: null, pid: 1234 },
+        },
+      }),
+    };
+
+    const localSnap = collectMachines(deps, repoDir, { remoteCaller: false });
+    assert.equal(localSnap.localRex?.ok, true);
+    assert.equal(localSnap.machines[0]?.rexStatus?.ok, true);
+    assert.equal(localSnap.machines[0]?.livePeers[0]?.scrollbackTail, "peer ready\n");
+    assert.equal(localSnap.machines[0]?.livePeers[0]?.exitStatus?.running, true);
+
+    const remoteSnap = collectMachines(deps, repoDir, { remoteCaller: true });
+    assert.equal("localRex" in remoteSnap, false);
+    assert.equal(remoteSnap.machines[0]?.rexStatus, undefined);
+    assert.equal(remoteSnap.machines[0]?.livePeers[0]?.rexBlockId, null);
+    assert.equal(remoteSnap.machines[0]?.livePeers[0]?.scrollbackTail, undefined);
+    assert.equal(remoteSnap.machines[0]?.livePeers[0]?.exitStatus, undefined);
+  });
+});
+
+describe("Qodo review hardening helpers", () => {
+  it("formats loud failure diagnostics in formatRexFailureMessage", () => {
+    const msg = formatRexFailureMessage({
+      action: "run",
+      target: "ssh://dev@10.0.0.42",
+      command: "rex -S ssh://dev@10.0.0.42 run -- id",
+      exitCode: 127,
+      stderr: "rex: not found",
+      missing: "both",
+    });
+    assert.match(msg, /exit 127/);
+    assert.match(msg, /rex: not found/);
+    assert.match(msg, /BOTH ends/);
+    assert.match(msg, /rex server install ssh:\/\/dev@10\.0\.0\.42/);
+    assert.match(msg, /No automatic fallback to SSH/);
+  });
+
+  it("captures stdout via rexExecScript closing its ephemeral block", async () => {
+    const machine = makeMachine();
+    const calls: string[][] = [];
+    const runRex: RexRunner = async (_bin, args) => {
+      calls.push([...args]);
+      if (args.includes("run")) return { exitCode: 0, stdout: JSON.stringify({ block_id: "blk-ephem-1" }), stderr: "" };
+      if (args.includes("capture")) return { exitCode: 0, stdout: "HELLO=world\n", stderr: "" };
+      return { exitCode: 0, stdout: "", stderr: "" };
+    };
+    const res = await rexExecScript(machine, "echo HELLO=world", { label: "test" }, { runRex });
+    assert.equal(res.ok, true);
+    if (res.ok) {
+      assert.equal(res.stdout, "HELLO=world");
+      assert.equal(res.blockId, "blk-ephem-1");
+    }
+    assert.equal(calls.some((c) => c.includes("block") && c.includes("close")), true);
+  });
+
+  it("fails loud in rexExecScript when rex run omits block_id", async () => {
+    const machine = makeMachine();
+    const runRex: RexRunner = async () => ({ exitCode: 0, stdout: "{}", stderr: "" });
+    const res = await rexExecScript(machine, "echo ok", {}, { runRex });
+    assert.equal(res.ok, false);
+    if (!res.ok) assert.match(res.error, /Missing or invalid block_id/);
+  });
+
+  it("fails loud in rexExecScript when rex capture fails", async () => {
+    const machine = makeMachine();
+    const runRex: RexRunner = async (_bin, args) => {
+      if (args.includes("run")) return { exitCode: 0, stdout: JSON.stringify({ block_id: "blk-cap-err" }), stderr: "" };
+      if (args.includes("capture")) return { exitCode: 1, stdout: "", stderr: "capture refused" };
+      return { exitCode: 0, stdout: "", stderr: "" };
+    };
+    const res = await rexExecScript(machine, "echo ok", {}, { runRex });
+    assert.equal(res.ok, false);
+    if (!res.ok) assert.match(res.error, /capture refused/);
+  });
+
+  it("provisions remote hub config via provisionRemoteHubConfigViaRex when REMOTE_SETTINGS_PATH is confirmed", async () => {
+    const machine = makeMachine();
+    const seenArgs: string[][] = [];
+    const runRex: RexRunner = async (_bin, args) => {
+      seenArgs.push([...args]);
+      if (args[0] === "--version") return { exitCode: 0, stdout: "rex 1.0.2\n", stderr: "" };
+      if (args.includes("whoami")) return { exitCode: 0, stdout: JSON.stringify({ version: "1.0.2", api_rev: 31 }), stderr: "" };
+      if (args.includes("cp")) return { exitCode: 0, stdout: "", stderr: "" };
+      if (args.includes("run")) return { exitCode: 0, stdout: JSON.stringify({ block_id: "blk-sync-1" }), stderr: "" };
+      if (args.includes("capture")) return { exitCode: 0, stdout: "REMOTE_SETTINGS_PATH=/home/dev/.pi/pi-config-settings.json\n", stderr: "" };
+      return { exitCode: 0, stdout: "", stderr: "" };
+    };
+    const res = await provisionRemoteHubConfigViaRex(machine, "ws://10.0.0.1:19192", "pihub_tok_123", { runRex });
+    assert.equal(res.ok, true);
+    if (res.ok) {
+      assert.equal(res.remoteSettingsPath, "/home/dev/.pi/pi-config-settings.json");
+    }
+    const allJoined = seenArgs.map((a) => a.join(" ")).join("\n");
+    assert.equal(allJoined.includes("pihub_tok_123"), false);
+  });
+
+  it("fails loud in provisionRemoteHubConfigViaRex when REMOTE_SETTINGS_PATH marker is missing", async () => {
+    const machine = makeMachine();
+    const runRex: RexRunner = async (_bin, args) => {
+      if (args[0] === "--version") return { exitCode: 0, stdout: "rex 1.0.2\n", stderr: "" };
+      if (args.includes("whoami")) return { exitCode: 0, stdout: JSON.stringify({ version: "1.0.2", api_rev: 31 }), stderr: "" };
+      if (args.includes("cp")) return { exitCode: 0, stdout: "", stderr: "" };
+      if (args.includes("run")) return { exitCode: 0, stdout: JSON.stringify({ block_id: "blk-sync-2" }), stderr: "" };
+      if (args.includes("capture")) return { exitCode: 0, stdout: "", stderr: "" };
+      return { exitCode: 0, stdout: "", stderr: "" };
+    };
+    const res = await provisionRemoteHubConfigViaRex(machine, "ws://10.0.0.1:19192", "pihub_tok_123", { runRex });
+    assert.equal(res.ok, false);
+    if (!res.ok) assert.match(res.error, /REMOTE_SETTINGS_PATH/);
+  });
+
+  it("blocks admin hub HTTP routes through createScopedRexHubProxy while allowing GET /api/health", async () => {
+    const upstream = http.createServer((req, res) => {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ ok: true, path: req.url }));
+    });
+    await new Promise<void>((r) => upstream.listen(0, "127.0.0.1", r));
+    const upPort = (upstream.address() as any).port as number;
+    const proxy = await createScopedRexHubProxy({
+      targetPort: upPort,
+      allowedBearerToken: "pirm_expected_token_xyz", // pragma: allowlist secret
+    });
+    try {
+      const healthRes = await fetch(`http://127.0.0.1:${proxy.port}/api/health`);
+      assert.equal(healthRes.status, 200);
+      const machinesRes = await fetch(`http://127.0.0.1:${proxy.port}/api/machines`);
+      assert.equal(machinesRes.status, 403);
+      const tokensRes = await fetch(`http://127.0.0.1:${proxy.port}/api/tokens`, { method: "POST" });
+      assert.equal(tokensRes.status, 403);
+    } finally {
+      proxy.close();
+      upstream.close();
+    }
+  });
+
+  it("injects 0o700 ssh identity shim in createRexIdentityFileEnv", () => {
+    const { env, cleanup } = createRexIdentityFileEnv({ identityFile: "/home/dev/.ssh/custom_key" }, { PATH: "/usr/bin:/bin" });
+    try {
+      const shimDir = env.PATH!.split(path.delimiter)[0]!;
+      const shimPath = path.join(shimDir, "ssh");
+      const content = fs.readFileSync(shimPath, "utf8");
+      assert.match(content, /-i .*custom_key/);
+    } finally {
+      cleanup();
+    }
+  });
+
+  it("arms hub-lease watchdog in buildRemotePodmanLaunchScript for foregroundForRex", () => {
+    const script = buildRemotePodmanLaunchScript({
+      containerName: "pi-peer-demo-w1",
+      podmanImage: "localhost/pi-peer:abc123456789", // pragma: allowlist secret
+      cpus: 2,
+      memory: "2g",
+      pidsLimit: 256,
+      envFile: "/tmp/peer.env",
+      workspaceDir: "/tmp/ws",
+      agentDir: "/tmp/agent",
+      piArgs: ["--mode", "rpc"],
+      probeUrl: "http://host.containers.internal:45123/api/health",
+      hubLeaseMs: 60_000,
+      foregroundForRex: true,
+    });
+    assert.match(script, /WATCH_URL=/);
+    assert.match(script, /WATCH_PID=\$!/);
+    assert.match(script, /trap 'cleanup_rex_podman; exit 130' INT TERM HUP/);
+  });
+
+  it("suppresses Rex recommendation in formatComsMachinesPlainText when pool is disabled", () => {
+    const view = { ...redactRemoteMachine(makeMachine()), activePeers: 0 };
+    const text = formatComsMachinesPlainText([view], "", null, "ssh", false);
+    assert.equal(text.includes("superlogical.com/rex/docs/installation"), false);
+  });
+
+  it("uses caller session rexBlock in machines.attach instead of detached daemon env", async () => {
+    const sessionsHandler = createSessionsHandler();
+    sessionsHandler.onPeerHello!({
+      sessionId: "sess-interactive-1",
+      project: "demo",
+      cwd: "/tmp/demo",
+      machine: "local",
+      backend: "native",
+      supervised: false,
+      rexBlock: "blk-caller-live",
+      status: "idle",
+      capabilities: ["session"],
+      connectedAt: new Date().toISOString(),
+      lastSeenAt: new Date().toISOString(),
+    });
+    const handler = createMachinesHandler({
+      isEnabled: () => true,
+      getBackend: () => "rex",
+      loadMachines: () => [makeMachine({ transport: "rex" })],
+      sessionsHandler,
+    });
+    const out = (await handler.onRpc!(
+      {
+        callerRole: "client",
+        callerSessionId: "sess-interactive-1",
+        remoteCaller: false,
+        isLoopback: true,
+        token: null,
+        remoteMachine: null,
+        broadcastEvent: () => {},
+        callPeerRpc: (async () => ({})) as any,
+        forwardToPeer: (async () => ({})) as any,
+      },
+      {
+        type: "rpc.request",
+        msgId: "attach-1",
+        domain: "machines",
+        method: "attach",
+        params: { alias: "gpu-box", containerName: "pi-peer-demo-w1" },
+      },
+    )) as any;
+    assert.equal(out.ok, true);
+    assert.equal(out.plan.mode, "rex_split");
+    assert.equal(out.plan.rexBlock, "blk-caller-live");
   });
 });

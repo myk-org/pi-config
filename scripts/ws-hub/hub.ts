@@ -356,6 +356,7 @@ function buildSessionRecord(
     ...(msg.parentSessionId !== undefined ? { parentSessionId: msg.parentSessionId } : {}),
     ...(msg.subagentAgent !== undefined ? { subagentAgent: msg.subagentAgent } : {}),
     ...(msg.subagentName !== undefined ? { subagentName: msg.subagentName } : {}),
+    ...(msg.rexBlock !== undefined && !authoritativeRemoteAlias && !msg.supervised ? { rexBlock: msg.rexBlock } : {}),
     status: "idle",
     capabilities: msg.capabilities && msg.capabilities.length > 0 ? [...msg.capabilities] : ["session"],
     connectedAt: nowIso,

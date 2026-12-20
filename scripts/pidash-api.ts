@@ -216,6 +216,13 @@ export interface PidashApiDeps {
   statuspagePort?: number;
   piWsPort?: number;
   getRexStatus?: () => { local?: { ok: boolean; version: string | null }; machines?: Record<string, RemoteMachineRexStatus> } | null;
+  getRexPeerLogs?: () => Record<
+    string,
+    {
+      scrollbackTail: string | null;
+      exitStatus: { running: boolean; lastExit: number | null; pid: number | null } | null;
+    }
+  > | null;
   env?: NodeJS.ProcessEnv;
   interfaces?: Parameters<typeof resolveReachableUrl>[0]["interfaces"];
   now?: () => number;
@@ -711,6 +718,8 @@ export interface PidashMachineLivePeerView {
   rexBlockId: string | null;
   attachCommand: string;
   attachMode: "rex_split" | "rex_window" | "rex_remote" | "ssh";
+  scrollbackTail?: string | null;
+  exitStatus?: { running: boolean; lastExit: number | null; pid: number | null } | null;
 }
 
 export interface PidashMachineView extends RedactedRemoteMachineRecord {
@@ -741,7 +750,6 @@ export function collectMachines(
 } {
   const enabled = isRemoteMachinesEnabled(cwd);
   const backend = getRemoteMachineBackend(cwd);
-  const env = deps.env ?? process.env;
   const now = (deps.now ?? Date.now)();
   const configured = loadNormalizedRemoteMachines(cwd);
   const comsDir = deps.comsDir ?? resolveComsDir(cwd);
@@ -752,6 +760,20 @@ export function collectMachines(
       return [];
     }
   })();
+  // Resolve live interactive session REX_BLOCK (never read the detached daemon's stale process.env.REX_BLOCK).
+  const activeLocalRexBlock = (() => {
+    if (opts.remoteCaller) return null;
+    for (const client of deps.getPiClients().values()) {
+      const s = client?.session;
+      if (!s || !s.active || s.remote === true || s.supervisedPeer === true || s.subagentChild === true) continue;
+      if (typeof s.rexBlock === "string" && s.rexBlock.trim()) return s.rexBlock.trim();
+    }
+    if (deps.env && typeof deps.env.REX_BLOCK === "string" && deps.env.REX_BLOCK.trim()) {
+      return deps.env.REX_BLOCK.trim();
+    }
+    return null;
+  })();
+  const peerLogsMap = !opts.remoteCaller ? (deps.getRexPeerLogs?.() ?? null) : null;
   const peerCounts = new Map<string, number>();
   const peersByMachine = new Map<string, PidashMachineLivePeerView[]>();
   const machineByAlias = new Map(configured.map((m) => [m.alias, m]));
@@ -786,8 +808,8 @@ export function collectMachines(
             const plan = buildRexAttachPlan(m, {
               containerName: container ?? undefined,
               workspaceDir: row.cwd || undefined,
+              rexBlock: activeLocalRexBlock,
               remoteCaller: opts.remoteCaller,
-              env: opts.remoteCaller ? {} : env,
             });
             attachCommand = plan.command;
             attachMode = plan.mode;
@@ -807,6 +829,7 @@ export function collectMachines(
             /* keep base ssh command */
           }
         }
+        const peerLogSnap = !opts.remoteCaller && rexBlockId ? peerLogsMap?.[`${row.machine}::${rexBlockId}`] : undefined;
         const list = peersByMachine.get(row.machine) ?? [];
         list.push({
           name: row.name,
@@ -816,6 +839,12 @@ export function collectMachines(
           rexBlockId,
           attachCommand,
           attachMode,
+          ...(peerLogSnap
+            ? {
+                scrollbackTail: peerLogSnap.scrollbackTail,
+                exitStatus: peerLogSnap.exitStatus,
+              }
+            : {}),
         });
         peersByMachine.set(row.machine, list);
       }
@@ -854,7 +883,7 @@ export function collectMachines(
   const hubBind = String(getSetting(cwd, "pi_ws_bind") || DEFAULT_BIND_ADDRESS);
   const hubPort = Number(getSetting(cwd, "pi_ws_port")) || 19192;
   const probeTarget = resolveHubProbeUrlForRemote({ bind: hubBind, port: hubPort });
-  const inRex = Boolean(env.REX_BLOCK?.trim());
+  const inRex = Boolean(activeLocalRexBlock);
   return {
     enabled,
     backend,
@@ -974,11 +1003,24 @@ export function collectPeers(
                 );
           try {
             if (effPeerTransport === "rex") {
+              let peerRexBlock: string | null = null;
+              if (!opts.remoteCaller) {
+                for (const client of piClients.values()) {
+                  const s = client?.session;
+                  if (s && s.active && s.remote !== true && !s.supervisedPeer && !s.subagentChild && s.rexBlock?.trim()) {
+                    peerRexBlock = s.rexBlock.trim();
+                    break;
+                  }
+                }
+                if (!peerRexBlock && deps.env && typeof deps.env.REX_BLOCK === "string" && deps.env.REX_BLOCK.trim()) {
+                  peerRexBlock = deps.env.REX_BLOCK.trim();
+                }
+              }
               attachCommand = buildRexAttachPlan(machineRec, {
                 containerName: container ?? undefined,
                 workspaceDir: row.cwd || undefined,
+                rexBlock: peerRexBlock,
                 remoteCaller: opts.remoteCaller,
-                env: opts.remoteCaller ? {} : (deps.env ?? process.env),
               }).command;
             } else {
               const targetMachine = opts.remoteCaller ? { ...machineRec, identityFile: undefined } : machineRec;

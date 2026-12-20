@@ -30,6 +30,8 @@ export interface WsHubSessionRecord {
   machine: string;
   /** Authoritatively stamped `true` by the hub when authenticated via a remote machine token. */
   remote?: boolean;
+  /** Caller's live local Rex terminal block ID (`$REX_BLOCK`) for interactive local sessions only (omitted for remote callers). */
+  rexBlock?: string;
   backend: WsHubBackend;
   supervised: boolean;
   pid?: number;
@@ -68,6 +70,7 @@ export interface WsHubHelloMessage {
   parentSessionId?: string;
   subagentAgent?: string;
   subagentName?: string;
+  rexBlock?: string;
   capabilities?: WsHubDomain[];
 }
 
@@ -214,6 +217,9 @@ export function parseWsHubMessage(raw: string): WsHubMessage | null {
       }
       if (typeof parsed.subagentName === "string" && parsed.subagentName.trim()) {
         msg.subagentName = parsed.subagentName.trim();
+      }
+      if (typeof parsed.rexBlock === "string" && /^[A-Za-z0-9._:-]{1,128}$/.test(parsed.rexBlock.trim())) {
+        msg.rexBlock = parsed.rexBlock.trim();
       }
       if (parsed.capabilities !== undefined) msg.capabilities = parseCapabilities(parsed.capabilities)!;
       return msg;
@@ -366,7 +372,7 @@ export function parseWsHubMessage(raw: string): WsHubMessage | null {
  * reduces absolute host `cwd` to its final directory basename and omits host `pid`.
  */
 export function redactSessionForRemote(s: WsHubSessionRecord): WsHubSessionRecord {
-  const { pid: _pid, ...rest } = s;
+  const { pid: _pid, rexBlock: _rexBlock, ...rest } = s;
   const trimmed = s.cwd.replace(/[\\/]+$/, "");
   const safeCwd = trimmed ? path.posix.basename(trimmed.replaceAll("\\", "/")) || "." : "";
   return {

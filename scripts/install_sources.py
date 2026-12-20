@@ -22,6 +22,9 @@ QODO_BIN_DIR_REL = ".qodo/bin"
 RTK_GITHUB_REPO = "rtk-ai/rtk"
 RTK_BIN_DIR_REL = ".local/bin"
 RTK_LIBEXEC_DIR_REL = ".local/libexec/pi-config"
+REX_INSTALLER_URL = "https://pkgs.superlogical.com/rex/install.sh"
+REX_DOCS_URL = "https://www.superlogical.com/rex/docs/installation"
+REX_BIN_DIR_REL = ".local/bin"
 # Live npm install tree (pi unpacks packages here — not a git clone).
 PI_NPM_PKG_DIR = "$HOME/.pi/agent/npm/node_modules/pi-orchestrator-config"
 # Explicit paths — directory globs like extensions/pidash/ pack nested

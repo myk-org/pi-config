@@ -25,7 +25,8 @@ import { createLogger } from "../extensions/shared/logger.ts";
 import type { SessionInfo, SessionSnapshotPayload } from "../extensions/shared/types.ts";
 import { createWsHubClient, resolveWsHubConnection, type WsHubClient } from "../extensions/shared/ws-hub-client.ts";
 import { DEFAULT_PI_WS_PORT, type WsHubEventMessage } from "../extensions/shared/ws-hub-protocol.ts";
-import { wsHubPeersToRegistryRows, type RegistryEntry } from "../extensions/coms/coms-registry.ts";
+import type { RemoteMachineRexStatus } from "../extensions/shared/remote-machines.ts";
+import { ComsRegistry, resolveComsDir, wsHubPeersToRegistryRows, type RegistryEntry } from "../extensions/coms/coms-registry.ts";
 import type { RegistryRow } from "../extensions/coms/coms-registry-core.ts";
 import { loadMergedDiscordEnv } from "../extensions/pidash/discord-config.ts";
 import { resolveVoiceSttConfig } from "../extensions/pidash/discord-voice.ts";
@@ -429,6 +430,76 @@ export async function startPidashServer(opts: StartPidashServerOptions = {}): Pr
   }
 
   const ALLOWED_MACHINES_ACTIONS = new Set(["rex_status", "peer_logs", "attach", "set_transport", "probe"]);
+  const rexStatusCache: {
+    local?: { ok: boolean; version: string | null };
+    machines: Record<string, RemoteMachineRexStatus>;
+  } = { machines: {} };
+  const rexPeerLogsCache: Record<
+    string,
+    {
+      scrollbackTail: string | null;
+      exitStatus: { running: boolean; lastExit: number | null; pid: number | null } | null;
+    }
+  > = {};
+  let rexRefreshInFlight = false;
+
+  async function refreshRexStateFromHub(): Promise<void> {
+    if (rexRefreshInFlight || !hubClient.isConnected()) return;
+    rexRefreshInFlight = true;
+    try {
+      const listRes = await hubClient
+        .rpc<{ enabled?: boolean; machines?: Array<{ alias?: string; effectiveTransport?: string }> }>("machines", "list", {})
+        .catch(() => null);
+      if (!listRes || listRes.enabled !== true) return;
+      const localRes = await hubClient
+        .rpc<{ local?: { ok?: boolean; version?: string | null } }>("machines", "rex_status", {})
+        .catch(() => null);
+      if (localRes?.local && typeof localRes.local.ok === "boolean") {
+        rexStatusCache.local = { ok: localRes.local.ok, version: localRes.local.version ?? null };
+      }
+      const machines = Array.isArray(listRes.machines) ? listRes.machines : [];
+      for (const m of machines) {
+        if (!m?.alias) continue;
+        const st = await hubClient
+          .rpc<{ machine?: RemoteMachineRexStatus }>("machines", "rex_status", { alias: m.alias }, { timeoutMs: 12_000 })
+          .catch(() => null);
+        if (st?.machine) {
+          rexStatusCache.machines[m.alias] = st.machine;
+        }
+      }
+      // Refresh live Rex peer scrollback tail & exit status for active Rex-supervised peers
+      try {
+        const records = new ComsRegistry(resolveComsDir(process.cwd())).readSupervisionRecords();
+        for (const rec of records) {
+          if (rec.remote !== true || rec.remoteTransport !== "rex" || !rec.machine || !rec.rexBlockId || rec.stoppedAt) {
+            continue;
+          }
+          const logRes = await hubClient
+            .rpc<{
+              capture?: { ok?: boolean; text?: string };
+              process?: { ok?: boolean; running?: boolean; lastExit?: number | null; pid?: number | null };
+            }>("machines", "peer_logs", { alias: rec.machine, blockId: rec.rexBlockId, tailLines: 50 }, { timeoutMs: 10_000 })
+            .catch(() => null);
+          if (logRes) {
+            rexPeerLogsCache[`${rec.machine}::${rec.rexBlockId}`] = {
+              scrollbackTail: logRes.capture?.ok ? String(logRes.capture.text ?? "") : null,
+              exitStatus: logRes.process?.ok
+                ? {
+                    running: Boolean(logRes.process.running),
+                    lastExit: typeof logRes.process.lastExit === "number" ? logRes.process.lastExit : null,
+                    pid: typeof logRes.process.pid === "number" ? logRes.process.pid : null,
+                  }
+                : null,
+            };
+          }
+        }
+      } catch {
+        /* best-effort */
+      }
+    } finally {
+      rexRefreshInFlight = false;
+    }
+  }
 
   function handleBrowserMachinesAction(ws: any, parsed: any): void {
     const requestId = typeof parsed?.requestId === "string" ? parsed.requestId : null;
@@ -457,7 +528,26 @@ export async function startPidashServer(opts: StartPidashServerOptions = {}): Pr
     }
     void hubClient
       .rpc("machines", action, params, { timeoutMs: 25_000 })
-      .then((data) => {
+      .then((data: any) => {
+        if (action === "rex_status") {
+          if (data?.local && typeof data.local.ok === "boolean") {
+            rexStatusCache.local = { ok: data.local.ok, version: data.local.version ?? null };
+          }
+          if (data?.machine && typeof params.alias === "string") {
+            rexStatusCache.machines[params.alias] = data.machine as RemoteMachineRexStatus;
+          }
+        } else if (action === "peer_logs" && typeof params.alias === "string" && typeof params.blockId === "string") {
+          rexPeerLogsCache[`${params.alias}::${params.blockId}`] = {
+            scrollbackTail: data?.capture?.ok ? String(data.capture.text ?? "") : null,
+            exitStatus: data?.process?.ok
+              ? {
+                  running: Boolean(data.process.running),
+                  lastExit: typeof data.process.lastExit === "number" ? data.process.lastExit : null,
+                  pid: typeof data.process.pid === "number" ? data.process.pid : null,
+                }
+              : null,
+          };
+        }
         sendReply({ ok: true, data });
       })
       .catch((err: any) => {
@@ -506,6 +596,8 @@ export async function startPidashServer(opts: StartPidashServerOptions = {}): Pr
     getLiveCrons: () => sessionCronSnapshots.values(),
     getStartupError: () => getStartupError(),
     getDiscordStatus: (cwd?: string | null) => discordBotHandle?.getStatus(cwd) ?? null,
+    getRexStatus: () => (rexStatusCache.local || Object.keys(rexStatusCache.machines).length > 0 ? rexStatusCache : null),
+    getRexPeerLogs: () => (Object.keys(rexPeerLogsCache).length > 0 ? rexPeerLogsCache : null),
   };
 
   const pidashApiRouter = createPidashApiRouter(pidashApiDeps);
@@ -1115,6 +1207,7 @@ export async function startPidashServer(opts: StartPidashServerOptions = {}): Pr
   }
 
   hubClient.onWelcome((welcome) => {
+    void refreshRexStateFromHub();
     log(`connected to pi-ws-server (${piWsUrl})`);
     hubHasComs = Array.isArray(welcome?.capabilities) && welcome.capabilities.includes("coms");
     hydrateGeneration++;

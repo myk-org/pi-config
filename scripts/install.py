@@ -55,6 +55,9 @@ try:
         QODO_BIN_DIR_REL,
         QODO_INSTALLER_SHA256,
         QODO_INSTALLER_URL,
+        REX_BIN_DIR_REL,
+        REX_DOCS_URL,
+        REX_INSTALLER_URL,
         RTK_BIN_DIR_REL,
         RTK_GITHUB_REPO,
         RTK_LIBEXEC_DIR_REL,
@@ -81,6 +84,9 @@ except ModuleNotFoundError:
     RTK_GITHUB_REPO = "rtk-ai/rtk"
     RTK_BIN_DIR_REL = ".local/bin"
     RTK_LIBEXEC_DIR_REL = ".local/libexec/pi-config"
+    REX_INSTALLER_URL = "https://pkgs.superlogical.com/rex/install.sh"
+    REX_DOCS_URL = "https://www.superlogical.com/rex/docs/installation"
+    REX_BIN_DIR_REL = ".local/bin"
 
     def create_logger(name: str = "install") -> logging.Logger:
         return logging.getLogger(name)
@@ -1095,6 +1101,74 @@ def install_gh() -> None:
     log.info("gh installation verified bin=%s", gh_bin)
 
 
+def _is_superlogical_rex(candidate: str) -> bool:
+    """Confirm candidate is Superlogical Rex CLI, not the unrelated Perl (R)?ex automation tool."""
+    try:
+        probe = subprocess.run([candidate, "--version"], capture_output=True, text=True, timeout=5)
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    combined = f"{probe.stdout}\n{probe.stderr}".lower()
+    if "(r)?ex" in combined or "rexify" in combined:
+        log.debug("ignoring unrelated Perl (R)?ex binary candidate=%s", candidate)
+        return False
+    return probe.returncode == 0 and "rex" in combined
+
+
+def _find_rex_bin() -> str | None:
+    candidates: list[str] = []
+    found = shutil.which("rex")
+    if found:
+        candidates.append(found)
+    local_candidate = HOME / REX_BIN_DIR_REL / "rex"
+    if local_candidate.is_file() and os.access(local_candidate, os.X_OK):
+        candidates.append(str(local_candidate))
+    for candidate in candidates:
+        if _is_superlogical_rex(candidate):
+            return candidate
+    return None
+
+
+def _rex_manual_hint() -> str:
+    return f"install manually: {REX_DOCS_URL}"
+
+
+def _rex_supported_linux_arch() -> bool:
+    return SYSTEM == "Linux" and ARCH.lower() in {"x86_64", "amd64", "aarch64", "arm64"}
+
+
+def install_rex() -> None:
+    if not _rex_supported_linux_arch():
+        raise RuntimeError(f"rex automatic installation is unsupported on {SYSTEM}/{ARCH}; {_rex_manual_hint()}")
+    if not (shutil.which("curl") or shutil.which("wget")):
+        raise RuntimeError("rex installer requires curl or wget")
+    try:
+        script_bytes = _https_get(REX_INSTALLER_URL, timeout=60, max_bytes=2 * 1024 * 1024)
+    except (urllib.error.URLError, TimeoutError, OSError) as exc:
+        raise _OptionalToolUnavailableError(f"rex installer download unavailable: {exc}") from exc
+    with tempfile.TemporaryDirectory(prefix="pi-rex-install-") as tmp_raw:
+        installer_path = Path(tmp_raw) / "install.sh"
+        installer_path.write_bytes(script_bytes)
+        installer_path.chmod(0o700)
+        # `--user` installs only the unprivileged rex binary into ~/.local/bin without sudo.
+        result = subprocess.run(
+            ["sh", str(installer_path), "--user"],
+            capture_output=True,
+            text=True,
+            timeout=300,
+            env=os.environ.copy(),
+        )
+    if result.returncode != 0:
+        err_output = (result.stderr or result.stdout or "").strip()
+        if any(tok in err_output.lower() for tok in ("resolve", "timeout", "connection", "network", "download")):
+            raise _OptionalToolUnavailableError(f"rex installer download failed: {err_output}")
+        raise _CommandFailedError("rex installer failed", err_output)
+    rex_bin = _find_rex_bin()
+    if not rex_bin:
+        raise RuntimeError(f"rex binary not found in {HOME / REX_BIN_DIR_REL} after installation")
+    _prepend_to_path(Path(rex_bin).parent)
+    log.info("rex installation verified bin=%s", rex_bin)
+
+
 # ── Prerequisites ──────────────────────────────────────────────────────────
 
 
@@ -1344,10 +1418,20 @@ def build_steps(prereqs: dict[str, bool]) -> list[Step]:
     gh_cmd = None if gh_installed else _gh_install_cmd()
     gh_disabled = "" if (gh_installed or gh_cmd) else _gh_manual_hint()
 
+    rex_installed = bool(_find_rex_bin())
+    if rex_installed:
+        rex_disabled = ""
+    elif not _rex_supported_linux_arch():
+        rex_disabled = f"unsupported platform ({SYSTEM}/{ARCH}) — {_rex_manual_hint()}"
+    elif not (shutil.which("curl") or shutil.which("wget")):
+        rex_disabled = "requires curl or wget"
+    else:
+        rex_disabled = ""
+
     step6 = Step(
         "🛠️",
         "Workflow CLI Tools",
-        "Optional CLIs for reviews, output compaction, and GitHub workflows",
+        "Optional CLIs for reviews, output compaction, remote machines, and GitHub workflows",
         [
             Tool(
                 "qodo",
@@ -1370,6 +1454,13 @@ def build_steps(prereqs: dict[str, bool]) -> list[Step]:
                 disabled=gh_disabled,
                 install_cmd=" ".join(gh_cmd) if gh_cmd else "",
                 install_fn=install_gh if gh_cmd else None,
+            ),
+            Tool(
+                "rex",
+                "Rex CLI & server transport for remote machine peers",
+                installed=rex_installed,
+                disabled=rex_disabled,
+                install_fn=install_rex,
             ),
         ],
     )

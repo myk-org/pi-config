@@ -180,6 +180,8 @@ export interface RemoteMachineLivePeer {
   rexBlockId: string | null;
   attachCommand: string;
   attachMode: "rex_split" | "rex_window" | "rex_remote" | "ssh";
+  scrollbackTail?: string | null;
+  exitStatus?: { running: boolean; lastExit: number | null; pid: number | null } | null;
 }
 
 export interface RemoteMachineSummary {

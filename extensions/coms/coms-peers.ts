@@ -2254,10 +2254,17 @@ export function buildRemotePodmanLaunchScript(opts: RemotePodmanLaunchScriptOpti
   if (opts.foregroundForRex) {
     return [
       ...baseLines,
+      // Arm hub-lease orphan watchdog + signal cleanup so Rex block teardown or hub disconnect always removes the container.
+      `WATCH_URL=${shellQuotePosix(opts.probeUrl)}`,
+      `LEASE_SEC=$(( (${safeLeaseMs} + 999) / 1000 ))`,
+      `/bin/sh -c ${shellQuotePosix(podmanWatchdogBody)} _ ${quotedContainer} "$WATCH_URL" "$LEASE_SEC" </dev/null >/dev/null 2>&1 &`,
+      `WATCH_PID=$!`,
       `podman logs -f "$CID" &`,
       `LOG_PID=$!`,
+      `cleanup_rex_podman() { kill "$WATCH_PID" "$LOG_PID" 2>/dev/null || true; podman rm -f -- ${quotedContainer} >/dev/null 2>&1 || true; }`,
+      `trap 'cleanup_rex_podman; exit 130' INT TERM HUP`,
       `RC=$(podman wait "$CID" 2>/dev/null || echo 1)`,
-      `kill "$LOG_PID" 2>/dev/null || true`,
+      `kill "$WATCH_PID" "$LOG_PID" 2>/dev/null || true`,
       `exit "$RC"`,
     ].join("\n");
   }
@@ -2452,68 +2459,25 @@ async function spawnRemotePeerViaRex(
     }
   }
 
-  // Resolve hub connectivity: direct LAN URL if non-loopback, otherwise Rex `forward share` reverse tunnel.
+  // Resolve hub connectivity: direct LAN URL if non-loopback, otherwise Rex `forward share` reverse tunnel
+  // fronted by a per-peer token-authenticating local proxy (`createScopedRexHubProxy`).
   const directHub = resolveHubProbeUrlForRemote({ bind: args.hubBind, port: args.hubPort });
-  let effectiveProbeUrl: string;
-  let effectiveWsPeerUrl: string;
-  let usedRexForward = false;
-
-  if (directHub.ok) {
-    effectiveProbeUrl = directHub.probeUrl;
-    effectiveWsPeerUrl = directHub.wsPeerUrl;
-  } else {
-    // First run both-ends Rex probe before trying `rex forward share` so missing binaries produce exact diagnostics.
-    const earlyProbe = await probeRemoteMachineViaRex(
-      machine,
-      `http://127.0.0.1:${args.hubPort}/api/health`,
-      { ...rexDeps, minPiVersion: MIN_PI_VERSION, podmanImage },
-    );
-    if (!earlyProbe.ok) {
-      return {
-        ok: false,
-        pid: null,
-        message: `Remote machine "${machine.alias}" Rex preflight failed:\n${earlyProbe.errors.join("\n")}`,
-      };
-    }
-    try {
-      const startForward = args.deps?.startRexForward ?? startRexForwardShare;
-      forwardHandle = await startForward(
-        machine,
-        args.hubPort,
-        { bindAddress: machine.backend === "podman" ? "*" : "127.0.0.1" },
-        rexDeps,
-      );
-      usedRexForward = true;
-      effectiveProbeUrl = machine.backend === "podman" ? forwardHandle.containerProbeUrl : forwardHandle.probeUrl;
-      effectiveWsPeerUrl = machine.backend === "podman" ? forwardHandle.containerWsPeerUrl : forwardHandle.wsPeerUrl;
-    } catch (err: unknown) {
-      return {
-        ok: false,
-        pid: null,
-        message: err instanceof Error ? err.message : String(err),
-      };
-    }
-  }
-
-  // If hub was directly reachable, run full Rex preflight (both-ends + remote tools + reverse hub).
-  if (!usedRexForward) {
-    const probeFn =
-      args.deps?.probeRemoteMachine ??
-      ((m: RemoteMachineRecord, url: string) =>
-        probeRemoteMachineViaRex(m, url, { ...rexDeps, minPiVersion: MIN_PI_VERSION, podmanImage }));
-    const probe = await probeFn(machine, effectiveProbeUrl);
-    if (!probe.ok) {
-      return {
-        ok: false,
-        pid: null,
-        message: `Remote machine "${machine.alias}" Rex preflight failed:\n${probe.errors.join("\n")}`,
-      };
-    }
+  const preflightUrl = directHub.ok ? directHub.probeUrl : `http://127.0.0.1:${args.hubPort}/api/health`;
+  const probeFn =
+    args.deps?.probeRemoteMachine ??
+    ((m: RemoteMachineRecord, url: string) =>
+      probeRemoteMachineViaRex(m, url, { ...rexDeps, minPiVersion: MIN_PI_VERSION, podmanImage }));
+  const probe = await probeFn(machine, preflightUrl);
+  if (!probe.ok) {
+    return {
+      ok: false,
+      pid: null,
+      message: `Remote machine "${machine.alias}" Rex preflight failed:\n${probe.errors.join("\n")}`,
+    };
   }
 
   const gitRes = (args.deps?.resolveGitSpec ?? resolveGitHttpsCloneSpec)(args.cwd);
   if (!gitRes.ok) {
-    forwardHandle?.close();
     return { ok: false, pid: null, message: gitRes.error };
   }
 
@@ -2524,12 +2488,47 @@ async function spawnRemotePeerViaRex(
     label: `remote-rex:${machine.alias}:${cname}@${project}`,
   });
   if (!minted) {
-    forwardHandle?.close();
     return {
       ok: false,
       pid: null,
       message: `Failed to mint hub bearer token for remote peer "${cname}" on "${machine.alias}" (is pi-ws-server running?).`,
     };
+  }
+
+  let effectiveProbeUrl: string;
+  let effectiveWsPeerUrl: string;
+  let usedRexForward = false;
+
+  if (directHub.ok) {
+    effectiveProbeUrl = directHub.probeUrl;
+    effectiveWsPeerUrl = directHub.wsPeerUrl;
+  } else {
+    try {
+      const startForward = args.deps?.startRexForward ?? startRexForwardShare;
+      forwardHandle = await startForward(
+        machine,
+        args.hubPort,
+        {
+          bindAddress: machine.backend === "podman" ? "*" : "127.0.0.1",
+          allowedBearerToken: minted.token,
+        },
+        rexDeps,
+      );
+      usedRexForward = true;
+      effectiveProbeUrl = machine.backend === "podman" ? forwardHandle.containerProbeUrl : forwardHandle.probeUrl;
+      effectiveWsPeerUrl = machine.backend === "podman" ? forwardHandle.containerWsPeerUrl : forwardHandle.wsPeerUrl;
+    } catch (err: unknown) {
+      try {
+        await revokeFn(args.localHubHttpBaseUrl, minted.tokenId);
+      } catch {
+        /* best-effort */
+      }
+      return {
+        ok: false,
+        pid: null,
+        message: err instanceof Error ? err.message : String(err),
+      };
+    }
   }
 
   let launchedBlockId: string | null = null;
