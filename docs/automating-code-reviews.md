@@ -2,6 +2,13 @@
 
 Use the review loop when you want Pi to fetch PR feedback, apply fixes, reply to review comments, and keep re-checking until your AI reviewers approve. This is the fastest way to turn Qodo and CodeRabbit feedback into working code without hand-copying comments between GitHub and your editor.
 
+## Reviewers Are Reviewers — Not Maintainers
+
+Qodo and CodeRabbit are reviewers, not maintainers. Their comments are advisory feedback on bugs, regressions, edge cases, and hygiene within the PR's stated design — never authority to steer the PR in a different direction, alter intended functionality, or override explicit user or maintainer requirements.
+
+> [!IMPORTANT]
+> In both interactive and auto modes, Pi never silently implements a reviewer comment that changes intended user-facing behavior, narrows requested functionality, or redirects the PR away from its stated scope. It either declines the suggestion with `--set skipped` and technical rationale citing the issue or PR requirement, or escalates to you via `ask_user` when the finding raises a genuine risk worth reconsidering. Preserving maintainer intent always overrides silent auto-fixes — a user-configured LAN daemon, for example, is never silently restricted to localhost because a reviewer flagged LAN access.
+
 ## Prerequisites
 
 - A GitHub pull request already opened for your current branch
