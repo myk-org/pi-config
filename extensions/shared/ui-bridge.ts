@@ -41,11 +41,13 @@ const log = createLogger("ui-bridge");
 export const FILTER_AUTO_SHOW_THRESHOLD = 6;
 
 export function computeQuestionViewportCap(termRows: number): number {
-  return Math.max(6, Math.min(18, Math.floor(termRows * 0.4)));
+  const rows = Math.floor(termRows);
+  return Math.max(2, Math.min(18, Math.floor(rows * 0.4), rows - 8));
 }
 
 export function computeBoxHeightBudget(termRows: number): number {
-  return Math.max(12, Math.floor(termRows * 0.7));
+  const rows = Math.max(1, Math.floor(termRows));
+  return Math.min(rows, Math.max(10, Math.floor(rows * 0.7)));
 }
 
 export function computeSelectMaxVisible(
@@ -78,6 +80,43 @@ export function createMinimizedBar(theme: PromptTheme, label: string): Component
   };
 }
 
+/**
+ * Strip matched CommonMark backtick fence delimiter lines for plain-text TUI rendering
+ * while preserving inner lines verbatim and leaving unclosed fences untouched.
+ */
+export function stripPromptCodeFences(text: string): string {
+  const lines = text.replace(/\r\n?/g, "\n").split("\n");
+  const out: string[] = [];
+  let i = 0;
+  while (i < lines.length) {
+    const openMatch = /^(`{3,})[a-zA-Z0-9_-]*[ \t]*$/.exec(lines[i]);
+    if (openMatch) {
+      const fenceLen = openMatch[1].length;
+      let closeIdx = -1;
+      for (let j = i + 1; j < lines.length; j++) {
+        const closeMatch = /^(`{3,})[ \t]*$/.exec(lines[j]);
+        if (closeMatch && closeMatch[1].length >= fenceLen) {
+          closeIdx = j;
+          break;
+        }
+      }
+      if (closeIdx !== -1) {
+        if (out.length > 0 && out[out.length - 1] === "") {
+          out.pop();
+        }
+        for (let k = i + 1; k < closeIdx; k++) {
+          out.push(lines[k]);
+        }
+        i = closeIdx + 1;
+        continue;
+      }
+    }
+    out.push(lines[i]);
+    i++;
+  }
+  return out.join("\n");
+}
+
 export class QuestionViewport implements Component {
   private scrollOffset = 0;
   private lastWidth = 0;
@@ -102,7 +141,7 @@ export class QuestionViewport implements Component {
       this.cachedWrapped =
         this.question.trim() === ""
           ? []
-          : wrapTextWithAnsi(this.question.replace(/\t/g, "   "), contentWidth);
+          : wrapTextWithAnsi(stripPromptCodeFences(this.question).replace(/\t/g, "   "), contentWidth);
     }
     return { wrapped: this.cachedWrapped, pad, contentWidth };
   }

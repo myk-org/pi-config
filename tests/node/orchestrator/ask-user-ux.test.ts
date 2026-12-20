@@ -127,23 +127,33 @@ describe("ask_user tool registration & sizing helpers", () => {
     assert.equal(tool.executionMode, "sequential");
   });
 
-  it("caps question viewport to ~40% of terminal height clamped to 6..18", () => {
-    assert.equal(computeQuestionViewportCap(10), 6);
-    assert.equal(computeQuestionViewportCap(20), 8);
-    assert.equal(computeQuestionViewportCap(24), 9);
-    assert.equal(computeQuestionViewportCap(30), 12);
-    assert.equal(computeQuestionViewportCap(35), 14);
-    assert.equal(computeQuestionViewportCap(40), 16);
-    assert.equal(computeQuestionViewportCap(50), 18);
-    assert.equal(computeQuestionViewportCap(60), 18);
+  it("caps question viewport to ~40% clamped to 2..18 while reserving 8 control rows", () => {
+    for (const [rows, expected] of [
+      [10, 2],
+      [12, 4],
+      [20, 8],
+      [24, 9],
+      [30, 12],
+      [35, 14],
+      [40, 16],
+      [50, 18],
+      [60, 18],
+    ] as const) {
+      assert.equal(computeQuestionViewportCap(rows), expected, `rows=${rows}`);
+    }
   });
 
-  it("caps total box height budget to ~70% of terminal height with a 12-row floor", () => {
-    assert.equal(computeBoxHeightBudget(10), 12);
-    assert.equal(computeBoxHeightBudget(20), 14);
-    assert.equal(computeBoxHeightBudget(24), 16);
-    assert.equal(computeBoxHeightBudget(35), 24);
-    assert.equal(computeBoxHeightBudget(50), 35);
+  it("caps total box height budget to ~70% bounded by terminal height", () => {
+    for (const [rows, expected] of [
+      [8, 8],
+      [10, 10],
+      [20, 14],
+      [24, 16],
+      [35, 24],
+      [50, 35],
+    ] as const) {
+      assert.equal(computeBoxHeightBudget(rows), expected, `rows=${rows}`);
+    }
   });
 
   it("sizes SelectList maxVisible dynamically to terminal height", () => {

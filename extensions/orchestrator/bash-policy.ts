@@ -13337,6 +13337,14 @@ function canTrustProjectTmpDirVar(statements: readonly string[]): boolean {
   return true;
 }
 
+/** Wrap command text in a Markdown shell code fence wide enough to avoid inner-backtick breakout. */
+function fenceShellBlock(text: string): string {
+  const runs = text.match(/`+/g);
+  const maxRun = runs ? Math.max(...runs.map((r) => r.length)) : 0;
+  const fence = "`".repeat(Math.max(3, maxRun + 1));
+  return `${fence}sh\n${text}\n${fence}`;
+}
+
 /** Dangerous command evaluation + interactive UI / allowlist / session-grant loop. */
 async function checkDangerousCommands(
   command: string,
@@ -13496,7 +13504,11 @@ async function checkDangerousCommands(
         const stdinFed = isStdinFedShellStatement(stmt)
           ? "\n    ↳ reads its script from stdin — run-once only, never approvable beyond this run"
           : "";
-        return `  ${stmt}\n${rules}${stdinFed}`;
+        const indentedStmt = stmt
+          .split("\n")
+          .map((line) => `  ${line}`)
+          .join("\n");
+        return `${indentedStmt}\n${rules}${stdinFed}`;
       })
       .join("\n");
     const scopeNote = projectTrustable
@@ -13532,11 +13544,8 @@ async function checkDangerousCommands(
         : []),
       "No",
     ];
-    const body =
-      remaining.length > 1
-        ? `${remaining.map((stmt) => `  ${stmt}`).join("\n")}\n\n${list}`
-        : list;
-    const promptTitle = `⚠️ Dangerous statement${remaining.length > 1 ? "s" : ""} (of the full command):\n${body}${scopeNote}\n\nWhat each answer grants:\n${grants}\n\nAllow?`;
+    const commandBlock = fenceShellBlock(remaining.join("\n"));
+    const promptTitle = `⚠️ Dangerous statement${remaining.length > 1 ? "s" : ""} (of the full command):\n${commandBlock}\n\n${list}${scopeNote}\n\nWhat each answer grants:\n${grants}\n\nAllow?`;
     const ok = await ui.select(promptTitle, options);
     if (ok === "No" || ok === undefined) {
       return {
@@ -13715,10 +13724,7 @@ export async function handleDecisionFlaggedDangerousBash(opts: {
   }
 
   const projectTrustable = projectSettingsTrust(opts.cwd) === "untracked";
-  const indentedCommand = opts.command
-    .split("\n")
-    .map((line) => `  ${line}`)
-    .join("\n");
+  const commandBlock = fenceShellBlock(opts.command);
   const options = [
     "Yes — run once",
     ...(opts.sessionId ? ["Allow for this session"] : []),
@@ -13728,7 +13734,7 @@ export async function handleDecisionFlaggedDangerousBash(opts: {
   ];
   const promptTitle =
     `⚠️ Potentially dangerous bash command flagged (confidence=${confidenceStr}) ${askAttr}\n` +
-    `${indentedCommand}\n\nAllow?`;
+    `${commandBlock}\n\nAllow?`;
   const ok = await opts.ui.select(promptTitle, options);
   if (ok === "No" || ok === undefined) {
     return {

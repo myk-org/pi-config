@@ -11,7 +11,9 @@ import {
   hasInteractiveTui,
   isBrowserDispatch,
   markBrowserDispatch,
+  stripPromptCodeFences,
 } from "../../../extensions/shared/ui-bridge.ts";
+import { evaluateBashPolicy } from "../../../extensions/orchestrator/bash-policy.ts";
 import { registerEnforcement } from "../../../extensions/orchestrator/enforcement.ts";
 import { clearSettingsCache, getGlobalSettingsPath, setGlobalSettingsPath } from "../../../extensions/orchestrator/project-settings.ts";
 import { makeTempDir } from "../helpers/temp-dirs.js";
@@ -634,6 +636,10 @@ describe("question viewport approval UX (#1931)", () => {
     const prompt = [
       "[Subagent: git-expert · async · /repo]",
       "⚠️ Dangerous statement (of the full command):",
+      "```sh",
+      "git -C .worktrees/feat-issue-1895-remote-machines reset --hard HEAD",
+      "```",
+      "",
       "  git -C .worktrees/feat-issue-1895-remote-machines reset --hard HEAD",
       "    ↳ git reset --hard — discards uncommitted changes",
       "      · can be lost: uncommitted edits",
@@ -657,6 +663,92 @@ describe("question viewport approval UX (#1931)", () => {
     const joined = viewport.render(80).join("\n");
     assert.ok(joined.includes("git -C .worktrees/feat-issue-1895-remote-machines reset --hard HEAD"));
     assert.ok(joined.includes("--hard HEAD"));
+    assert.equal(joined.includes("```"), false);
+  });
+
+  it("strips matched shell fences while preserving inner backticks", () => {
+    assert.equal(
+      stripPromptCodeFences("Header:\n\n```sh\nrm -rf /tmp/x\n```\n\nAllow?"),
+      "Header:\nrm -rf /tmp/x\n\nAllow?",
+    );
+    assert.equal(
+      stripPromptCodeFences("Header:\n````sh\n```\nprintf 'hi'\n````\n\nAllow?"),
+      "Header:\n```\nprintf 'hi'\n\nAllow?",
+    );
+    const unclosed = "Header:\n```sh\nrm -rf /tmp/x\nAllow?";
+    assert.equal(stripPromptCodeFences(unclosed), unclosed);
+  });
+
+  it("keeps 10-row confirm dialog within terminal height", async () => {
+    const pi = fakePi();
+    const ctx = fakeCtxWithRows(10);
+    const bridged = createBridgedUi(pi as any);
+    const longTitle = Array.from({ length: 20 }, (_, i) => `Prompt line ${i + 1}`).join("\n");
+    const p = bridged.select(ctx as any, longTitle, ["Yes", "No"]);
+    const comp = ctx.calls[0].component;
+
+    const lines = comp.render(80);
+    const joined = lines.join("\n");
+    assert.ok(lines.length <= 10, `expected rendered height <= 10 rows, got ${lines.length}`);
+    assert.ok(joined.includes("Yes"));
+    assert.ok(joined.includes("No"));
+    assert.ok(joined.includes("esc cancel"));
+
+    comp.handleInput("\x1b");
+    assert.equal(await p, undefined);
+  });
+
+  it("renders real bash-policy subagent command above the fold across 24 to 40 rows", async () => {
+    const tmpDir = makeTempDir("pi-ui-bridge-1931-");
+    const prevGlobalSettings = getGlobalSettingsPath();
+    setGlobalSettingsPath(join(tmpDir, "global-settings.json"));
+    clearSettingsCache();
+    try {
+      let promptTitle = "";
+      let options: string[] = [];
+      const res = await evaluateBashPolicy({
+        command: "git -C .worktrees/feat-issue-1895-remote-machines reset --hard HEAD",
+        cwd: tmpDir,
+        ui: {
+          select: async (title, opts) => {
+            promptTitle = title;
+            options = opts;
+            return "No";
+          },
+          notify: () => {},
+        },
+      });
+      assert.equal(res.action, "block");
+      assert.ok(promptTitle.length > 0 && options.length > 0);
+
+      const subagentTitle = `[Subagent: git-expert · async · /repo]\n${promptTitle}`;
+      for (const rows of [24, 30, 40]) {
+        const pi = fakePi();
+        const ctx = fakeCtxWithRows(rows);
+        const bridged = createBridgedUi(pi as any);
+        const p = bridged.select(ctx as any, subagentTitle, options);
+        const comp = ctx.calls[0].component;
+
+        const lines = comp.render(80);
+        const joined = lines.join("\n");
+        assert.ok(lines.length <= rows, `rows=${rows}: expected rendered height <= ${rows}, got ${lines.length}`);
+        assert.ok(
+          joined.includes("git -C .worktrees/feat-issue-1895-remote-machines reset --hard HEAD"),
+          `rows=${rows}: missing full command`,
+        );
+        assert.ok(joined.includes("--hard HEAD"), `rows=${rows}: missing --hard HEAD`);
+        assert.equal(joined.includes("```"), false, `rows=${rows}: unexpected fence delimiter`);
+        assert.ok(joined.includes("Yes — run once"), `rows=${rows}: missing Yes — run once`);
+        assert.ok(joined.includes("esc cancel"), `rows=${rows}: missing esc cancel`);
+
+        comp.handleInput("\x1b");
+        assert.equal(await p, undefined);
+      }
+    } finally {
+      setGlobalSettingsPath(prevGlobalSettings);
+      clearSettingsCache();
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
   });
 
   it("keeps options visible below expanded question viewport on a 24-row terminal", async () => {
