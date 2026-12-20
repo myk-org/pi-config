@@ -2200,6 +2200,7 @@ def collect_stage(
     repo_path: str,
     out: Path,
     prs: list[dict[str, Any]] | None = None,
+    no_pr: list[dict[str, Any]] | None = None,
     *,
     default_branch: str = "main",
     stage_branch: str = "stage",
@@ -2214,12 +2215,15 @@ def collect_stage(
     if code != 0:
         for pr in prs or []:
             pr["stage_status"] = None
+        for wt in no_pr or []:
+            wt["stage_status"] = None
         return {
             "available": False,
             "branch": stage_branch,
             "error": f"no {stage_branch} branch in {repo_path}",
             "repo_path": repo_path,
             "prs": [],
+            "worktrees": [],
             "checks": {"suites": [], "stale_reason": f"{stage_branch} not found"},
         }
     head = out_txt.strip()
@@ -2282,16 +2286,19 @@ def collect_stage(
             )
         return deployed_side_commits, deployed_reflog_subjects or []
 
-    inclusion = []
-    for pr in prs or []:
-        if pr.get("error"):
-            pr["stage_status"] = None
-            continue
-        pr_head = str(pr.get("head") or "").strip()
-        pr_branch = str(pr.get("branch") or "").strip()
-        pr_number = pr.get("number")
-        pr_head_local = _local_commit_exists(git, pr_head) if _HEX_SHA_RE.fullmatch(pr_head) else None
-        in_stage = _is_ancestor_of_local(git, pr_head, head, pr_head_local=pr_head_local)
+    def _compute_entry_stage_status(
+        entry_head: str,
+        entry_branch: str,
+        pr_number: Any = None,
+        *,
+        head_local: bool | None = None,
+    ) -> dict[str, Any]:
+        entry_head_local = (
+            head_local
+            if head_local is not None
+            else (_local_commit_exists(git, entry_head) if _HEX_SHA_RE.fullmatch(entry_head) else None)
+        )
+        in_stage = _is_ancestor_of_local(git, entry_head, head, pr_head_local=entry_head_local)
         if in_stage is True:
             stage_state = "latest"
         elif in_stage is None:
@@ -2304,27 +2311,27 @@ def collect_stage(
                     git,
                     base_ref,
                     head,
-                    pr_head,
-                    pr_branch,
+                    entry_head,
+                    entry_branch,
                     pr_number,
                     default_branch=default_branch,
-                    pr_head_local=pr_head_local,
+                    pr_head_local=entry_head_local,
                     target_side_commits=s_side,
                     target_reflog_subjects=s_reflog,
                 )
                 else "absent"
             )
 
-        pr_deployed = (
+        entry_deployed = (
             False
             if not deployed_sha_full
-            else _is_ancestor_of_local(git, pr_head, deployed_sha_full, pr_head_local=pr_head_local)
+            else _is_ancestor_of_local(git, entry_head, deployed_sha_full, pr_head_local=entry_head_local)
         )
         if not deployed_sha_full:
             deploy_state = "absent"
-        elif pr_deployed is True:
+        elif entry_deployed is True:
             deploy_state = "latest"
-        elif pr_deployed is None:
+        elif entry_deployed is None:
             deploy_state = "unknown"
         else:
             d_side, d_reflog = _ensure_deployed_history()
@@ -2334,33 +2341,79 @@ def collect_stage(
                     git,
                     base_ref,
                     deployed_sha_full,
-                    pr_head,
-                    pr_branch,
+                    entry_head,
+                    entry_branch,
                     pr_number,
                     default_branch=default_branch,
-                    pr_head_local=pr_head_local,
+                    pr_head_local=entry_head_local,
                     target_side_commits=d_side,
                     target_reflog_subjects=d_reflog,
                 )
                 else "absent"
             )
 
-        pr["stage_status"] = {
+        return {
             "branch": stage_branch,
             "in_stage": in_stage,
             "stage_state": stage_state,
-            "deployed": pr_deployed,
+            "deployed": entry_deployed,
             "deploy_state": deploy_state,
             "deployed_sha": deployed_sha_short,
             "deployed_at": deployed_at,
         }
+
+    inclusion = []
+    for pr in prs or []:
+        if pr.get("error"):
+            pr["stage_status"] = None
+            continue
+        pr_head = str(pr.get("head") or "").strip()
+        pr_branch = str(pr.get("branch") or "").strip()
+        pr_number = pr.get("number")
+        st = _compute_entry_stage_status(pr_head, pr_branch, pr_number)
+        pr["stage_status"] = st
         inclusion.append({
             "number": pr_number,
             "head": pr_head[:8],
-            "in_stage": in_stage,
-            "stage_state": stage_state,
-            "deployed": pr_deployed,
-            "deploy_state": deploy_state,
+            "in_stage": st["in_stage"],
+            "stage_state": st["stage_state"],
+            "deployed": st["deployed"],
+            "deploy_state": st["deploy_state"],
+        })
+
+    wt_inclusion = []
+    for wt in no_pr or []:
+        wt_branch = str(wt.get("branch") or "").strip()
+        if wt.get("detached") or not wt_branch:
+            wt["stage_status"] = None
+            continue
+        wt_head = ""
+        wt_head_local: bool | None = None
+        raw_head = str(wt.get("head") or wt.get("local_sha") or "").strip()
+        if _HEX_SHA_RE.fullmatch(raw_head):
+            wt_head = raw_head
+        elif not wt_branch.startswith("-"):
+            rc_wt, out_wt, err_wt = git("rev-parse", "--verify", "--quiet", f"refs/heads/{wt_branch}^{{commit}}")
+            if rc_wt == 0 and out_wt.strip():
+                wt_head = out_wt.strip()
+                wt_head_local = True
+            elif rc_wt == 1 and not err_wt.strip():
+                raw_short = str(wt.get("head_short") or "").strip()
+                if _HEX_SHA_RE.fullmatch(raw_short):
+                    wt_head = raw_short
+        else:
+            raw_short = str(wt.get("head_short") or "").strip()
+            if _HEX_SHA_RE.fullmatch(raw_short):
+                wt_head = raw_short
+        st = _compute_entry_stage_status(wt_head, wt_branch, wt.get("pr"), head_local=wt_head_local)
+        wt["stage_status"] = st
+        wt_inclusion.append({
+            "branch": wt_branch,
+            "head": (wt_head or str(wt.get("head_short") or ""))[:8],
+            "in_stage": st["in_stage"],
+            "stage_state": st["stage_state"],
+            "deployed": st["deployed"],
+            "deploy_state": st["deploy_state"],
         })
 
     merge = merge_status(git, default_branch=default_branch, stage_branch=stage_branch)
@@ -2400,6 +2453,7 @@ def collect_stage(
             }
         suites.append(row)
 
+    log.debug("collect_stage branch=%s prs=%d worktrees=%d", stage_branch, len(inclusion), len(wt_inclusion))
     return {
         "available": True,
         "branch": stage_branch,
@@ -2415,6 +2469,7 @@ def collect_stage(
         "position": {"behind": behind, "ahead": ahead, "line": f"{behind}/{ahead}"},
         "deployed": stage_deployed,
         "prs": inclusion,
+        "worktrees": wt_inclusion,
         "merge": merge,
         "checks": {
             "sha": (record.get("sha") or "")[:12],
@@ -5051,15 +5106,19 @@ def _run_refresh(
 
         def row(m: dict[str, Any], reason_text: str) -> dict[str, Any]:
             branch = m.get("branch") or ""
-            return {
+            entry: dict[str, Any] = {
                 "branch": branch,
                 "detached": not branch,
                 "worktree": m.get("worktree") or "",
                 "reason": reason_text,
+                "head": str(m.get("local_sha") or ""),
                 "head_short": (m.get("local_sha") or "")[:8],
                 "dirty": bool(m.get("dirty")),
                 "changed_files": int(m.get("changed_files") or 0),
             }
+            if m.get("pr") is not None:
+                entry["pr"] = m.get("pr")
+            return entry
 
         prs = sorted({m["pr"] for m in members if m.get("pr") and (m.get("pr_state") or "").upper() == "OPEN"})
         no_pr = [
@@ -5262,9 +5321,11 @@ def _run_refresh(
                         f"PR #{r.get('number')} unreadable "
                         f"({r.get('stale_reason') or r.get('error') or 'GitHub lookup failed'}) — status unknown"
                     ),
+                    "head": str((by_pr.get(r.get("number")) or {}).get("local_sha") or ""),
                     "head_short": str((by_pr.get(r.get("number")) or {}).get("local_sha") or "")[:8],
                     "dirty": bool((by_pr.get(r.get("number")) or {}).get("dirty")),
                     "changed_files": int((by_pr.get(r.get("number")) or {}).get("changed_files") or 0),
+                    **({"pr": r.get("number")} if r.get("number") is not None else {}),
                 }
                 for r in unreadable_worktrees
                 if (by_pr.get(r.get("number")) or {}).get("branch")
@@ -5280,9 +5341,11 @@ def _run_refresh(
                         f"PR #{r.get('number')} is no longer open "
                         f"({r.get('state') or 'merged or closed'}) — worktree due for cleanup"
                     ),
+                    "head": str((by_pr.get(r.get("number")) or {}).get("local_sha") or ""),
                     "head_short": str((by_pr.get(r.get("number")) or {}).get("local_sha") or "")[:8],
                     "dirty": bool((by_pr.get(r.get("number")) or {}).get("dirty")),
                     "changed_files": int((by_pr.get(r.get("number")) or {}).get("changed_files") or 0),
+                    **({"pr": r.get("number")} if r.get("number") is not None else {}),
                 }
                 for r in gone_for_cleanup
                 if (by_pr.get(r.get("number")) or {}).get("branch")
@@ -5304,16 +5367,26 @@ def _run_refresh(
     open_issues_enabled = bool(cfg.get("open_issues_enabled", True)) and not bool(args.only)
     open_issues = collect_open_issues(repo, reports, coms_peers) if open_issues_enabled else []
 
+    active_no_pr = no_pr if not args.only else []
     stage_setting = cfg.get("stage_branch", cfg.get("stage_enabled", "auto"))
     resolved_stage_branch = _resolve_stage_branch(stage_setting, repo_path, out)
     stage_data = (
-        collect_stage(repo_path, out, reports, default_branch=default_branch, stage_branch=resolved_stage_branch)
+        collect_stage(
+            repo_path,
+            out,
+            reports,
+            active_no_pr,
+            default_branch=default_branch,
+            stage_branch=resolved_stage_branch,
+        )
         if resolved_stage_branch
         else None
     )
     if not (stage_data and stage_data.get("available")):
         for report in reports:
             report["stage_status"] = None
+        for wt in active_no_pr:
+            wt["stage_status"] = None
 
     ai_mode = _normalize_ai_reviewer_mode(cfg.get("ai_reviewer")) or "auto"
     if cfg.get("qodo_enabled") is False and ai_mode == "auto":
@@ -5429,7 +5502,7 @@ def _run_refresh(
             "merged_enabled": merged_enabled,
         },
         "prs": reports,
-        "no_pr": no_pr if not args.only else [],
+        "no_pr": active_no_pr,
         "scratch": scratch if not args.only else [],
         "merged": merged_rows,
         "coms_peers": coms_peers,

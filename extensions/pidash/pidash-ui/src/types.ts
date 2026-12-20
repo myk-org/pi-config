@@ -150,6 +150,17 @@ export interface ComsPeer {
   attachCommand?: string | null;
 }
 
+export interface RemoteMachineImageStatus {
+  targetImage: string | null;
+  imagePresent: boolean | null;
+  remoteImages?: string[];
+  syncState: "idle" | "syncing" | "ready" | "missing" | "error";
+  syncMethod?: "already_present" | "remote_build" | null;
+  lastCheckedAt?: string | null;
+  lastSyncedAt?: string | null;
+  error?: string | null;
+}
+
 export interface RemoteMachineSummary {
   alias: string;
   host: string;
@@ -164,6 +175,7 @@ export interface RemoteMachineSummary {
   createdAt: string;
   activePeers: number;
   sshCommand?: string;
+  imageStatus?: RemoteMachineImageStatus;
 }
 
 export interface ComsQueueItem {
