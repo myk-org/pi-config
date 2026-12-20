@@ -3131,13 +3131,14 @@ def test_read_sandbox_source_metadata_rejects_fifo_without_blocking(tmp_path: Pa
 def test_collect_coms_peers_pi_ws_filters_interactive_tui_sessions(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """pi-ws-server /api/peers keeps supervised peers (native, podman, legacy container) and drops interactive TUIs."""
+    """pi-ws-server /api/coms/peers keeps supervised peers (native, podman, legacy
+    container) and drops interactive TUIs."""
     repo = tmp_path / "demo-repo"
     repo.mkdir()
     slug = sp.coms_cwd_slugs(repo)[0]
 
     def fake_fetch(url_path: str, **_kw: Any) -> Any:
-        if url_path.startswith("/api/peers?"):
+        if url_path.startswith("/api/coms/peers?"):
             return {
                 "project": slug,
                 "peers": [

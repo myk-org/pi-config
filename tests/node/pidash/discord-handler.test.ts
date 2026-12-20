@@ -12,9 +12,10 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { createRequire } from "node:module";
-import { after, beforeEach, describe, it, mock } from "node:test";
+import { after, afterEach, beforeEach, describe, it, mock } from "node:test";
 
 import { setupDiscordBot } from "../../../extensions/pidash/discord-bot.ts";
+import { createTestDiscordWsHubBridge, type RecordedDiscordWsRpc } from "../helpers/discord-ws-hub-harness.ts";
 import { readGlobalAfkPresence } from "../../../extensions/shared/afk-presence.ts";
 import { clearPendingLogLines, getLastFileLogError, getPiLogPath, setLogLevelPin } from "../../../extensions/shared/file-logger.ts";
 
@@ -137,13 +138,22 @@ process.env.DISCORD_GUILD_ID = GUILD_ID;
 // Default immediate delivery for existing handler routing tests; dedicated delay tests override this explicitly.
 process.env.PI_DISCORD_ASK_DELAY_MINUTES = "0";
 
+const activeBotHandles: Array<{ stop?: () => void }> = [];
+
 interface Sent { sessionId: string; type: string; command?: string; id?: string; cancelled?: boolean; confirmed?: boolean }
 
 interface Bot {
   handler: (m: any) => Promise<void>;
   interaction: (i: any) => Promise<void>;
   sends: Sent[];
-  clients: Map<string, any>;
+  /** Emit a real `session.left` event through `createWsHubDiscordBridge`. */
+  leaveSession: (sessionId: string) => void;
+  /** Emit a real `session.updated` working-state patch through `createWsHubDiscordBridge`. */
+  setWorking: (sessionId: string, working: boolean) => void;
+  /** Toggle the in-memory `WsHubClient` transport connection state. */
+  setConnected: (connected: boolean) => void;
+  /** Intercept real `wsClient.rpc(...)` calls emitted by `createWsHubDiscordBridge`. */
+  onRpc: (fn: (rpc: RecordedDiscordWsRpc) => Promise<unknown> | unknown) => () => void;
   /** pi -> bot events, as the daemon feeds them. */
   hooks: Array<(sessionId: string, event: any) => void>;
   getStatus: (cwd?: string | null) => ReturnType<ReturnType<typeof setupDiscordBot>["getStatus"]>;
@@ -196,27 +206,41 @@ function startBot(opts: {
     }));
   }
   const sends: Sent[] = [];
-  const piClients = new Map<string, any>();
-  for (const sessionId of opts.live) {
-    piClients.set(sessionId, {
-      session: { sessionId, active: true, cwd: opts.cwd ?? "/work", supportsImages: true, lastActivity: opts.lastActivity?.[sessionId] ?? Date.now() },
-      ws: { send: (raw: string) => sends.push({ sessionId, ...JSON.parse(raw) }) },
-      replaying: false,
-    });
-  }
   const hooks: Array<(sessionId: string, event: any) => void> = [];
+  const wsHarness = createTestDiscordWsHubBridge({
+    homeDir: tmp,
+    piEventHooks: hooks,
+    sessions: opts.live.map((sessionId) => ({
+      sessionId,
+      cwd: opts.cwd ?? "/work",
+      supportsImages: true,
+      lastActivity: opts.lastActivity?.[sessionId] ?? Date.now(),
+    })),
+    onRpc: (rpc) => {
+      const sessionId = rpc.targetSessionId ?? String(rpc.params.sessionId ?? "");
+      if (rpc.domain === "runtime" && rpc.method === "prompt") {
+        sends.push({ sessionId, type: "prompt", ...rpc.params } as Sent);
+      } else if (rpc.domain === "runtime" && rpc.method === "uiResponse") {
+        sends.push({ sessionId, ...rpc.params } as Sent);
+      } else if (rpc.domain === "runtime" && rpc.method === "abort") {
+        sends.push({ sessionId, type: "pidash-command", command: "abort", ...rpc.params } as Sent);
+      } else {
+        sends.push({ sessionId, type: "pidash-command", ...rpc.params } as Sent);
+      }
+    },
+  });
   const before = built.length;
   const signals = ["beforeExit", "SIGTERM", "SIGINT"] as const;
   const emitter: NodeJS.EventEmitter = process;
   const previousListeners = new Map(signals.map((signal) => [signal, new Set(emitter.listeners(signal))] as const));
   const handle = setupDiscordBot({
-    piClients,
-    piEventHooks: hooks,
-    wsHub: false,
+    wsHub: wsHarness.bridge,
+    allowDuplicate: true,
     log: () => {},
     ...(opts.worktreeOps ? { worktreeOps: opts.worktreeOps } : {}),
     ...(opts.getUsage ? { getUsage: opts.getUsage } : {}),
   });
+  activeBotHandles.push(handle);
   for (const signal of signals) {
     for (const listener of emitter.listeners(signal)) {
       if (!previousListeners.get(signal)!.has(listener)) process.removeListener(signal, listener as (...args: unknown[]) => void);
@@ -227,7 +251,10 @@ function startBot(opts: {
     handler: built[built.length - 1]!.listeners("messageCreate")[0] as (m: any) => Promise<void>,
     interaction: built[built.length - 1]!.listeners("interactionCreate")[0] as (i: any) => Promise<void>,
     sends,
-    clients: piClients,
+    leaveSession: wsHarness.leaveSession,
+    setWorking: (sessionId: string, working: boolean) => wsHarness.updateSession(sessionId, { status: working ? "working" : "idle" }),
+    setConnected: wsHarness.setConnected,
+    onRpc: wsHarness.onRpc,
     hooks,
     getStatus: (cwd?: string | null) => handle.getStatus(cwd),
   };
@@ -292,7 +319,16 @@ function slash(name: string, replies: string[], opts: { channelId?: string; guil
   };
 }
 
+afterEach(() => {
+  while (activeBotHandles.length > 0) {
+    try { activeBotHandles.pop()!.stop?.(); } catch {}
+  }
+});
+
 after(() => {
+  while (activeBotHandles.length > 0) {
+    try { activeBotHandles.pop()!.stop?.(); } catch {}
+  }
   process.env = savedEnv;
   fs.rmSync(tmp, { recursive: true, force: true });
 });
@@ -1090,15 +1126,13 @@ describe("discord messageCreate routing (dedicated server mode)", () => {
     bot.hooks[0]!("s9", { type: "extension_ui_request", id: "q9", method: "confirm", title: "Proceed?" });
     await settle();
 
-    const client = bot.clients.get("s9")!;
-    const savedWs = client.ws;
-    client.ws = null;
+    bot.setConnected(false);
     const cancelReplies: string[] = [];
     await bot.handler(message("cancel-offline", "/cancel", cancelReplies, { channelId: PLAIN }));
     assert.deepEqual(cancelReplies, ["The session is not connected."]);
     assert.equal(bot.sends.length, 0);
 
-    client.ws = savedWs;
+    bot.setConnected(true);
     const answerReplies: string[] = [];
     await bot.handler(message("answer-reconnected", "yes", answerReplies, { channelId: PLAIN }));
     assert.deepEqual(bot.sends.map((s) => [s.sessionId, s.id, s.confirmed]), [["s9", "q9", true]]);
@@ -1147,7 +1181,7 @@ describe("discord messageCreate routing (dedicated server mode)", () => {
     const bot = startBot({ live: ["s1", "s9"], watchedSessionId: null, threads: {}, responseChannelId: PLAIN });
     bot.hooks[0]!("s9", { type: "extension_ui_request", id: "q9", method: "confirm", title: "Proceed?" });
     await settle();
-    bot.clients.delete("s9");
+    bot.leaveSession("s9");
     bot.hooks[0]!("s9", { type: "ui-dismiss", id: "q9" });
 
     const replies: string[] = [];
@@ -1160,7 +1194,7 @@ describe("discord messageCreate routing (dedicated server mode)", () => {
     const bot = startBot({ live: ["s1", "s9"], watchedSessionId: null, threads: {}, responseChannelId: PLAIN });
     bot.hooks[0]!("s9", { type: "extension_ui_request", id: "q9", method: "confirm", title: "Proceed?" });
     await settle();
-    bot.clients.delete("s9");
+    bot.leaveSession("s9");
     bot.hooks[0]!("s9", { type: "ui-dismiss", id: "q9" });
 
     const replies: string[] = [];
@@ -1173,7 +1207,7 @@ describe("discord messageCreate routing (dedicated server mode)", () => {
     const bot = startBot({ live: ["s1", "s9"], watchedSessionId: null, threads: {}, responseChannelId: PLAIN });
     bot.hooks[0]!("s9", { type: "extension_ui_request", id: "q9", method: "confirm", title: "Proceed?" });
     await settle();
-    bot.clients.delete("s9");
+    bot.leaveSession("s9");
     bot.hooks[0]!("s9", { type: "ui-dismiss", id: "q9" });
 
     const replies: string[] = [];
@@ -2022,17 +2056,13 @@ describe("discord messageCreate routing (dedicated server mode)", () => {
         s1: { channelId: GUILD_CHAN, channelName: "s1", guildId: GUILD_ID, status: "active", updatedAt: Date.now() },
       },
     });
-    const client = bot.clients.get("s1")!;
-    const origSend = client.ws.send;
-    client.ws.send = (raw: string) => {
-      origSend(raw);
-      const parsed = JSON.parse(raw);
-      if (parsed.command === "list-models") {
+    bot.onRpc((rpc) => {
+      if (rpc.params.command === "list-models") {
         setImmediate(() => {
           for (const hook of bot.hooks) {
             hook("s1", {
               type: "models-list",
-              requestId: parsed.requestId,
+              requestId: rpc.params.requestId,
               models: [
                 { id: "claude-sonnet-4-5", provider: "anthropic" },
                 ...Array.from({ length: 30 }, (_, i) => ({ id: `gemini-model-${i}`, provider: "google" })),
@@ -2041,7 +2071,7 @@ describe("discord messageCreate routing (dedicated server mode)", () => {
           }
         });
       }
-    };
+    });
 
     const responded: any[] = [];
     await bot.interaction({
@@ -2087,12 +2117,8 @@ describe("discord messageCreate routing (dedicated server mode)", () => {
         s1: { channelId: GUILD_CHAN, channelName: "s1", guildId: GUILD_ID, status: "active", updatedAt: Date.now() },
       },
     });
-    const client = bot.clients.get("s1")!;
-    const origSend = client.ws.send;
-    client.ws.send = (raw: string) => {
-      origSend(raw);
-      const parsed = JSON.parse(raw);
-      if (parsed.command === "tasks-list") {
+    bot.onRpc((rpc) => {
+      if (rpc.params.command === "tasks-list") {
         setImmediate(() => {
           for (const hook of bot.hooks) {
             hook("s1", {
@@ -2105,7 +2131,7 @@ describe("discord messageCreate routing (dedicated server mode)", () => {
           }
         });
       }
-    };
+    });
 
     const edited: string[] = [];
     const tasksSlash = slash("tasks", []);
@@ -2211,7 +2237,7 @@ describe("discord messageCreate routing (dedicated server mode)", () => {
         s1: { channelId: GUILD_CHAN, channelName: "s1", guildId: GUILD_ID, status: "active", updatedAt: Date.now() },
       },
     });
-    bot.clients.get("s1")!.session.working = true;
+    bot.setWorking("s1", true);
 
     const replies: Array<{ content: string; ephemeral?: boolean }> = [];
     const cmd = slash("steer", []);
@@ -2239,7 +2265,7 @@ describe("discord messageCreate routing (dedicated server mode)", () => {
         s1: { channelId: GUILD_CHAN, channelName: "s1", guildId: GUILD_ID, status: "active", updatedAt: Date.now() },
       },
     });
-    bot.clients.get("s1")!.session.working = false;
+    bot.setWorking("s1", false);
 
     const replies: string[] = [];
     const cmd = slash("steer", replies);
@@ -2259,7 +2285,7 @@ describe("discord messageCreate routing (dedicated server mode)", () => {
         s1: { channelId: GUILD_CHAN, channelName: "s1", guildId: GUILD_ID, status: "active", updatedAt: Date.now() },
       },
     });
-    bot.clients.get("s1")!.session.working = true;
+    bot.setWorking("s1", true);
 
     const replies: Array<{ content: string; ephemeral?: boolean }> = [];
     const cmd = slash("followup", []);
@@ -2287,17 +2313,13 @@ describe("discord messageCreate routing (dedicated server mode)", () => {
         s1: { channelId: GUILD_CHAN, channelName: "s1", guildId: GUILD_ID, status: "active", updatedAt: Date.now() },
       },
     });
-    const client = bot.clients.get("s1")!;
-    const origSend = client.ws.send;
-    client.ws.send = (raw: string) => {
-      origSend(raw);
-      const parsed = JSON.parse(raw);
-      if (parsed.command === "undo") {
+    bot.onRpc((rpc) => {
+      if (rpc.params.command === "undo") {
         setImmediate(() => {
           for (const hook of bot.hooks) {
             hook("s1", {
               type: "snapshot-op-result",
-              requestId: parsed.requestId,
+              requestId: rpc.params.requestId,
               action: "undo",
               ok: true,
               level: "info",
@@ -2306,7 +2328,7 @@ describe("discord messageCreate routing (dedicated server mode)", () => {
           }
         });
       }
-    };
+    });
 
     const edited: string[] = [];
     const cmd = slash("undo", []);
@@ -2328,17 +2350,13 @@ describe("discord messageCreate routing (dedicated server mode)", () => {
         s1: { channelId: GUILD_CHAN, channelName: "s1", guildId: GUILD_ID, status: "active", updatedAt: Date.now() },
       },
     });
-    const client = bot.clients.get("s1")!;
-    const origSend = client.ws.send;
-    client.ws.send = (raw: string) => {
-      origSend(raw);
-      const parsed = JSON.parse(raw);
-      if (parsed.command === "redo") {
+    bot.onRpc((rpc) => {
+      if (rpc.params.command === "redo") {
         setImmediate(() => {
           for (const hook of bot.hooks) {
             hook("s1", {
               type: "snapshot-op-result",
-              requestId: parsed.requestId,
+              requestId: rpc.params.requestId,
               action: "redo",
               ok: false,
               level: "info",
@@ -2347,7 +2365,7 @@ describe("discord messageCreate routing (dedicated server mode)", () => {
           }
         });
       }
-    };
+    });
 
     const edited: string[] = [];
     const cmd = slash("redo", []);
@@ -2368,7 +2386,7 @@ describe("discord messageCreate routing (dedicated server mode)", () => {
         s1: { channelId: GUILD_CHAN, channelName: "s1", guildId: GUILD_ID, status: "active", updatedAt: Date.now() },
       },
     });
-    bot.clients.get("s1")!.session.working = true;
+    bot.setWorking("s1", true);
 
     const replies: string[] = [];
     await bot.interaction(slash("undo", replies));
@@ -2388,28 +2406,24 @@ describe("discord messageCreate routing (dedicated server mode)", () => {
         s1: { channelId: GUILD_CHAN, channelName: "proj-new-session", guildId: GUILD_ID, status: "active", updatedAt: Date.now() },
       },
     });
-    const client = bot.clients.get("s1")!;
-    const origSend = client.ws.send;
-    client.ws.send = (raw: string) => {
-      origSend(raw);
-      const parsed = JSON.parse(raw);
-      if (parsed.command === "new-session") {
+    bot.onRpc((rpc) => {
+      if (rpc.params.command === "new-session") {
         setImmediate(() => {
           for (const hook of bot.hooks) {
             hook("s1", {
               type: "new-session-result",
-              requestId: parsed.requestId,
+              requestId: rpc.params.requestId,
               ok: true,
               cancelled: false,
               sessionId: "s1",
               cwd: projDir,
-              model: parsed.modelId,
-              promptSent: Boolean(parsed.prompt),
+              model: rpc.params.modelId,
+              promptSent: Boolean(rpc.params.prompt),
             });
           }
         });
       }
-    };
+    });
 
     const edited: string[] = [];
     const cmd = slash("new-session", []);
@@ -2487,17 +2501,13 @@ describe("discord messageCreate routing (dedicated server mode)", () => {
         s1: { channelId: GUILD_CHAN, channelName: "pi-config", guildId: GUILD_ID, status: "active", updatedAt: Date.now() },
       },
     });
-    const client = bot.clients.get("s1")!;
-    const origSend = client.ws.send;
-    client.ws.send = (raw: string) => {
-      origSend(raw);
-      const parsed = JSON.parse(raw);
-      if (parsed.command === "list-models") {
+    bot.onRpc((rpc) => {
+      if (rpc.params.command === "list-models") {
         setImmediate(() => {
           for (const hook of bot.hooks) {
             hook("s1", {
               type: "models-list",
-              requestId: parsed.requestId,
+              requestId: rpc.params.requestId,
               models: [
                 { id: "claude-sonnet-4-5", provider: "anthropic", name: "Claude Sonnet 4.5" },
                 { id: "gemini-2.5-pro", provider: "google", name: "Gemini 2.5 Pro" },
@@ -2506,7 +2516,7 @@ describe("discord messageCreate routing (dedicated server mode)", () => {
           }
         });
       }
-    };
+    });
 
     const responded: any[] = [];
     await bot.interaction({
@@ -2638,17 +2648,13 @@ describe("discord messageCreate routing (dedicated server mode)", () => {
         s2: { channelId: replacementChan, channelName: "new-sess", guildId: GUILD_ID, status: "active", updatedAt: Date.now() },
       },
     });
-    const client = bot.clients.get("s1")!;
-    const origSend = client.ws.send;
-    client.ws.send = (raw: string) => {
-      origSend(raw);
-      const parsed = JSON.parse(raw);
-      if (parsed.command === "new-session") {
+    bot.onRpc((rpc) => {
+      if (rpc.params.command === "new-session") {
         setImmediate(() => {
           for (const hook of bot.hooks) {
             hook("s1", {
               type: "new-session-result",
-              requestId: parsed.requestId,
+              requestId: rpc.params.requestId,
               ok: true,
               cancelled: false,
               sessionId: "s2",
@@ -2658,7 +2664,7 @@ describe("discord messageCreate routing (dedicated server mode)", () => {
           }
         });
       }
-    };
+    });
 
     const edited: string[] = [];
     const cmd = slash("new-session", []);
@@ -2682,17 +2688,13 @@ describe("discord messageCreate routing (dedicated server mode)", () => {
         s1: { channelId: GUILD_CHAN, channelName: "proj-echo-fail", guildId: GUILD_ID, status: "active", updatedAt: Date.now() },
       },
     });
-    const client = bot.clients.get("s1")!;
-    const origSend = client.ws.send;
-    client.ws.send = (raw: string) => {
-      origSend(raw);
-      const parsed = JSON.parse(raw);
-      if (parsed.command === "new-session") {
+    bot.onRpc((rpc) => {
+      if (rpc.params.command === "new-session") {
         setImmediate(() => {
           for (const hook of bot.hooks) {
             hook("s1", {
               type: "new-session-result",
-              requestId: parsed.requestId,
+              requestId: rpc.params.requestId,
               ok: false,
               cancelled: false,
               error: "new-session unavailable in this runtime",
@@ -2700,7 +2702,7 @@ describe("discord messageCreate routing (dedicated server mode)", () => {
           }
         });
       }
-    };
+    });
 
     const cmd = slash("new-session", []);
     cmd.options = { getString: (k: string) => (k === "prompt" ? "same prompt text" : null) };
@@ -2764,25 +2766,22 @@ describe("discord messageCreate routing (dedicated server mode)", () => {
 
   it("forwards /mcp reconnect to watched session with requestId correlation", async () => {
     const bot = guildSessionBot();
-    const origSend = bot.clients.get("s1").ws.send;
-    bot.clients.get("s1").ws.send = (raw: string) => {
-      origSend(raw);
-      const parsed = JSON.parse(raw);
-      if (parsed.command === "mcp-reconnect") {
+    bot.onRpc((rpc) => {
+      if (rpc.params.command === "mcp-reconnect") {
         setImmediate(() => {
           for (const hook of bot.hooks) {
             hook("s1", {
               type: "mcp-op-result",
-              requestId: parsed.requestId,
+              requestId: rpc.params.requestId,
               op: "reconnect",
-              server: parsed.server,
+              server: rpc.params.server,
               ok: true,
-              output: `Reconnected to MCP server "${parsed.server}".`,
+              output: `Reconnected to MCP server "${rpc.params.server}".`,
             });
           }
         });
       }
-    };
+    });
 
     const { interaction, edits } = makeSlash("mcp", { action: "reconnect", server: "jira" });
     await bot.interaction(interaction);
@@ -2794,22 +2793,19 @@ describe("discord messageCreate routing (dedicated server mode)", () => {
 
   it("attaches Reconnect buttons on /mcp list reply", async () => {
     const bot = guildSessionBot();
-    const origSend = bot.clients.get("s1").ws.send;
-    bot.clients.get("s1").ws.send = (raw: string) => {
-      origSend(raw);
-      const parsed = JSON.parse(raw);
-      if (parsed.command === "mcp-list") {
+    bot.onRpc((rpc) => {
+      if (rpc.params.command === "mcp-list") {
         setImmediate(() => {
           for (const hook of bot.hooks) {
             hook("s1", {
               type: "mcp-list",
-              requestId: parsed.requestId,
+              requestId: rpc.params.requestId,
               servers: [{ name: "jira", status: "failed", error: "connection reset" }],
             });
           }
         });
       }
-    };
+    });
 
     const { interaction, edits } = makeSlash("mcp", {});
     await bot.interaction(interaction);
@@ -2820,25 +2816,22 @@ describe("discord messageCreate routing (dedicated server mode)", () => {
 
   it("handles mcp-reconnect button clicks by forwarding live mcp-reconnect", async () => {
     const bot = guildSessionBot();
-    const origSend = bot.clients.get("s1").ws.send;
-    bot.clients.get("s1").ws.send = (raw: string) => {
-      origSend(raw);
-      const parsed = JSON.parse(raw);
-      if (parsed.command === "mcp-reconnect") {
+    bot.onRpc((rpc) => {
+      if (rpc.params.command === "mcp-reconnect") {
         setImmediate(() => {
           for (const hook of bot.hooks) {
             hook("s1", {
               type: "mcp-op-result",
-              requestId: parsed.requestId,
+              requestId: rpc.params.requestId,
               op: "reconnect",
-              server: parsed.server,
+              server: rpc.params.server,
               ok: true,
               output: "Reconnected all.",
             });
           }
         });
       }
-    };
+    });
 
     const edits: string[] = [];
     await bot.interaction({
@@ -2870,16 +2863,13 @@ describe("discord messageCreate routing (dedicated server mode)", () => {
 
   it("inspects queued items via /coms queue", async () => {
     const bot = guildSessionBot();
-    const origSend = bot.clients.get("s1").ws.send;
-    bot.clients.get("s1").ws.send = (raw: string) => {
-      origSend(raw);
-      const parsed = JSON.parse(raw);
-      if (parsed.command === "coms-queue") {
+    bot.onRpc((rpc) => {
+      if (rpc.params.command === "coms-queue") {
         setImmediate(() => {
           for (const hook of bot.hooks) {
             hook("s1", {
               type: "coms-queue",
-              requestId: parsed.requestId,
+              requestId: rpc.params.requestId,
               active: true,
               items: [{ msg_id: "in-42", sender_name: "peer-a", status: "pending", prompt: "ping" }],
               outbound: [{ msg_id: "out-9", target_name: "peer-b", status: "pending" }],
@@ -2887,7 +2877,7 @@ describe("discord messageCreate routing (dedicated server mode)", () => {
           }
         });
       }
-    };
+    });
 
     const { interaction, edits } = makeSlash("coms", { action: "queue" });
     await bot.interaction(interaction);
@@ -2898,18 +2888,15 @@ describe("discord messageCreate routing (dedicated server mode)", () => {
 
   it("forwards /coms send to the watched session", async () => {
     const bot = guildSessionBot();
-    const origSend = bot.clients.get("s1").ws.send;
-    bot.clients.get("s1").ws.send = (raw: string) => {
-      origSend(raw);
-      const parsed = JSON.parse(raw);
-      if (parsed.command === "coms-send") {
+    bot.onRpc((rpc) => {
+      if (rpc.params.command === "coms-send") {
         setImmediate(() => {
           for (const hook of bot.hooks) {
-            hook("s1", { type: "coms-send-result", requestId: parsed.requestId, ok: true, target: parsed.target, msg_id: "m-1" });
+            hook("s1", { type: "coms-send-result", requestId: rpc.params.requestId, ok: true, target: rpc.params.target, msg_id: "m-1" });
           }
         });
       }
-    };
+    });
 
     const sendCall = makeSlash("coms", { action: "send", peer: "worker-1", message: "status?" });
     await bot.interaction(sendCall.interaction);
@@ -2918,18 +2905,15 @@ describe("discord messageCreate routing (dedicated server mode)", () => {
 
   it("omits literal project all when forwarding /coms send", async () => {
     const bot = guildSessionBot();
-    const origSend = bot.clients.get("s1").ws.send;
-    bot.clients.get("s1").ws.send = (raw: string) => {
-      origSend(raw);
-      const parsed = JSON.parse(raw);
-      if (parsed.command === "coms-send") {
+    bot.onRpc((rpc) => {
+      if (rpc.params.command === "coms-send") {
         setImmediate(() => {
           for (const hook of bot.hooks) {
-            hook("s1", { type: "coms-send-result", requestId: parsed.requestId, ok: true, target: parsed.target, msg_id: "m-2" });
+            hook("s1", { type: "coms-send-result", requestId: rpc.params.requestId, ok: true, target: rpc.params.target, msg_id: "m-2" });
           }
         });
       }
-    };
+    });
 
     const sendCall = makeSlash("coms", { action: "send", peer: "worker-1", message: "hi", project: "all" });
     await bot.interaction(sendCall.interaction);
@@ -2940,16 +2924,13 @@ describe("discord messageCreate routing (dedicated server mode)", () => {
 
   it("filters /coms list by explicit project option", async () => {
     const bot = guildSessionBot();
-    const origSend = bot.clients.get("s1").ws.send;
-    bot.clients.get("s1").ws.send = (raw: string) => {
-      origSend(raw);
-      const parsed = JSON.parse(raw);
-      if (parsed.command === "coms-peers") {
+    bot.onRpc((rpc) => {
+      if (rpc.params.command === "coms-peers") {
         setImmediate(() => {
           for (const hook of bot.hooks) {
             hook("s1", {
               type: "coms-peers",
-              requestId: parsed.requestId,
+              requestId: rpc.params.requestId,
               ownProject: "proj-a",
               peers: [
                 { name: "peer-a", project: "proj-a", busy: false },
@@ -2960,7 +2941,7 @@ describe("discord messageCreate routing (dedicated server mode)", () => {
           }
         });
       }
-    };
+    });
 
     const listCall = makeSlash("coms", { action: "list", project: "proj-b" });
     await bot.interaction(listCall.interaction);
@@ -2970,18 +2951,15 @@ describe("discord messageCreate routing (dedicated server mode)", () => {
 
   it("forwards /coms kill to the watched session", async () => {
     const bot = guildSessionBot();
-    const origSend = bot.clients.get("s1").ws.send;
-    bot.clients.get("s1").ws.send = (raw: string) => {
-      origSend(raw);
-      const parsed = JSON.parse(raw);
-      if (parsed.command === "coms-kill") {
+    bot.onRpc((rpc) => {
+      if (rpc.params.command === "coms-kill") {
         setImmediate(() => {
           for (const hook of bot.hooks) {
-            hook("s1", { type: "coms-kill-result", requestId: parsed.requestId, ok: true, message: `Stopped ${parsed.name}` });
+            hook("s1", { type: "coms-kill-result", requestId: rpc.params.requestId, ok: true, message: `Stopped ${rpc.params.name}` });
           }
         });
       }
-    };
+    });
 
     const killCall = makeSlash("coms", { action: "kill", peer: "worker-1" });
     await bot.interaction(killCall.interaction);
@@ -2990,18 +2968,15 @@ describe("discord messageCreate routing (dedicated server mode)", () => {
 
   it("forwards /coms revive to the watched session", async () => {
     const bot = guildSessionBot();
-    const origSend = bot.clients.get("s1").ws.send;
-    bot.clients.get("s1").ws.send = (raw: string) => {
-      origSend(raw);
-      const parsed = JSON.parse(raw);
-      if (parsed.command === "coms-revive") {
+    bot.onRpc((rpc) => {
+      if (rpc.params.command === "coms-revive") {
         setImmediate(() => {
           for (const hook of bot.hooks) {
-            hook("s1", { type: "coms-revive-result", requestId: parsed.requestId, ok: true, message: `Reviving ${parsed.name}` });
+            hook("s1", { type: "coms-revive-result", requestId: rpc.params.requestId, ok: true, message: `Reviving ${rpc.params.name}` });
           }
         });
       }
-    };
+    });
 
     const reviveCall = makeSlash("coms", { action: "revive", peer: "worker-1" });
     await bot.interaction(reviveCall.interaction);
@@ -3010,18 +2985,15 @@ describe("discord messageCreate routing (dedicated server mode)", () => {
 
   it("forwards /memory search to the watched session", async () => {
     const bot = guildSessionBot();
-    const origSend = bot.clients.get("s1").ws.send;
-    bot.clients.get("s1").ws.send = (raw: string) => {
-      origSend(raw);
-      const parsed = JSON.parse(raw);
-      if (parsed.command === "memory-search") {
+    bot.onRpc((rpc) => {
+      if (rpc.params.command === "memory-search") {
         setImmediate(() => {
           for (const hook of bot.hooks) {
-            hook("s1", { type: "memory-search-result", requestId: parsed.requestId, ok: true, query: parsed.query, results: [{ id: "h1", category: "lesson", text: "Use signoff" }] });
+            hook("s1", { type: "memory-search-result", requestId: rpc.params.requestId, ok: true, query: rpc.params.query, results: [{ id: "h1", category: "lesson", text: "Use signoff" }] });
           }
         });
       }
-    };
+    });
 
     const searchCall = makeSlash("memory", { action: "search", query: "signoff" });
     await bot.interaction(searchCall.interaction);
@@ -3030,18 +3002,15 @@ describe("discord messageCreate routing (dedicated server mode)", () => {
 
   it("forwards /memory add to the watched session", async () => {
     const bot = guildSessionBot();
-    const origSend = bot.clients.get("s1").ws.send;
-    bot.clients.get("s1").ws.send = (raw: string) => {
-      origSend(raw);
-      const parsed = JSON.parse(raw);
-      if (parsed.command === "memory-add") {
+    bot.onRpc((rpc) => {
+      if (rpc.params.command === "memory-add") {
         setImmediate(() => {
           for (const hook of bot.hooks) {
-            hook("s1", { type: "memory-add-result", requestId: parsed.requestId, ok: true, status: "added", message: "Added lesson" });
+            hook("s1", { type: "memory-add-result", requestId: rpc.params.requestId, ok: true, status: "added", message: "Added lesson" });
           }
         });
       }
-    };
+    });
 
     const addCall = makeSlash("memory", { action: "add", text: "Prefer pure helpers", category: "pattern" });
     await bot.interaction(addCall.interaction);
@@ -3050,18 +3019,15 @@ describe("discord messageCreate routing (dedicated server mode)", () => {
 
   it("forwards /memory forget to the watched session", async () => {
     const bot = guildSessionBot();
-    const origSend = bot.clients.get("s1").ws.send;
-    bot.clients.get("s1").ws.send = (raw: string) => {
-      origSend(raw);
-      const parsed = JSON.parse(raw);
-      if (parsed.command === "memory-forget") {
+    bot.onRpc((rpc) => {
+      if (rpc.params.command === "memory-forget") {
         setImmediate(() => {
           for (const hook of bot.hooks) {
-            hook("s1", { type: "memory-forget-result", requestId: parsed.requestId, ok: true, message: "Removed [lesson] Use signoff" });
+            hook("s1", { type: "memory-forget-result", requestId: rpc.params.requestId, ok: true, message: "Removed [lesson] Use signoff" });
           }
         });
       }
-    };
+    });
 
     const forgetCall = makeSlash("memory", { action: "forget", query: "h1" });
     await bot.interaction(forgetCall.interaction);
@@ -3070,18 +3036,15 @@ describe("discord messageCreate routing (dedicated server mode)", () => {
 
   it("forwards /memory dream status to the watched session", async () => {
     const bot = guildSessionBot();
-    const origSend = bot.clients.get("s1").ws.send;
-    bot.clients.get("s1").ws.send = (raw: string) => {
-      origSend(raw);
-      const parsed = JSON.parse(raw);
-      if (parsed.command === "memory-dream") {
+    bot.onRpc((rpc) => {
+      if (rpc.params.command === "memory-dream") {
         setImmediate(() => {
           for (const hook of bot.hooks) {
-            hook("s1", { type: "memory-dream-result", requestId: parsed.requestId, ok: true, action: parsed.action, message: "Auto-dreaming: enabled" });
+            hook("s1", { type: "memory-dream-result", requestId: rpc.params.requestId, ok: true, action: rpc.params.action, message: "Auto-dreaming: enabled" });
           }
         });
       }
-    };
+    });
 
     const dreamCall = makeSlash("memory", { action: "dream", dream_action: "status" });
     await bot.interaction(dreamCall.interaction);
@@ -3168,11 +3131,8 @@ describe("interactive /tasks, /worktrees, and /usage handlers (#1846)", () => {
     tasks: Array<{ id: string; subject: string; status: string; assignee: string }>,
     onComplete?: (parsed: any) => { ok: boolean; error?: string },
   ) {
-    const client = bot.clients.get("s1")!;
-    const origSend = client.ws.send;
-    client.ws.send = (raw: string) => {
-      origSend(raw);
-      const parsed = JSON.parse(raw);
+    bot.onRpc((rpc) => {
+      const parsed = rpc.params;
       if (parsed.command === "tasks-list") {
         setImmediate(() => {
           for (const hook of bot.hooks) hook("s1", { type: "tasks-list", tasks });
@@ -3204,7 +3164,7 @@ describe("interactive /tasks, /worktrees, and /usage handlers (#1846)", () => {
           }
         });
       }
-    };
+    });
   }
 
   it("attaches Complete buttons only for open user-assigned tasks on /tasks list", async () => {
@@ -3278,27 +3238,24 @@ describe("interactive /tasks, /worktrees, and /usage handlers (#1846)", () => {
         s2: { channelId: CHAN_S2, channelName: "s2", guildId: GUILD_ID, status: "active", updatedAt: Date.now() },
       },
     });
-    for (const sid of ["s1", "s2"]) {
-      const client = bot.clients.get(sid)!;
-      const origSend = client.ws.send;
-      client.ws.send = (raw: string) => {
-        origSend(raw);
-        const parsed = JSON.parse(raw);
-        if (parsed.command === "tasks-list") {
-          setImmediate(() => {
-            for (const hook of bot.hooks) {
-              hook(sid, { type: "tasks-list", tasks: [{ id: "1", subject: `Task in ${sid}`, status: "pending", assignee: "user" }] });
-            }
-          });
-        } else if (parsed.command === "task-op" && parsed.op === "complete") {
-          setImmediate(() => {
-            for (const hook of bot.hooks) {
-              hook(sid, { type: "task-op-result", requestId: parsed.requestId, op: "complete", taskId: parsed.taskId, ok: true });
-            }
-          });
-        }
-      };
-    }
+    bot.onRpc((rpc) => {
+      const sid = rpc.targetSessionId;
+      if (!sid) return;
+      const parsed = rpc.params;
+      if (parsed.command === "tasks-list") {
+        setImmediate(() => {
+          for (const hook of bot.hooks) {
+            hook(sid, { type: "tasks-list", tasks: [{ id: "1", subject: `Task in ${sid}`, status: "pending", assignee: "user" }] });
+          }
+        });
+      } else if (parsed.command === "task-op" && parsed.op === "complete") {
+        setImmediate(() => {
+          for (const hook of bot.hooks) {
+            hook(sid, { type: "task-op-result", requestId: parsed.requestId, op: "complete", taskId: parsed.taskId, ok: true });
+          }
+        });
+      }
+    });
 
     const modalsS1: any[] = [];
     await bot.interaction({
@@ -4258,17 +4215,13 @@ describe("interactive /tasks, /worktrees, and /usage handlers (#1846)", () => {
         s1: { channelId: GUILD_CHAN, channelName: "s1", guildId: GUILD_ID, status: "active", updatedAt: Date.now() },
       },
     });
-    const client = bot.clients.get("s1")!;
-    const origSend = client.ws.send;
-    client.ws.send = (raw: string) => {
-      origSend(raw);
-      const parsed = JSON.parse(raw);
-      if (parsed.command === "worktrees-list") {
+    bot.onRpc((rpc) => {
+      if (rpc.params.command === "worktrees-list") {
         setImmediate(() => {
           for (const hook of bot.hooks) {
             hook("s1", {
               type: "worktrees-list",
-              requestId: parsed.requestId,
+              requestId: rpc.params.requestId,
               cwd: "/repo",
               linkedCount: 0,
               dirtyCount: 0,
@@ -4278,7 +4231,7 @@ describe("interactive /tasks, /worktrees, and /usage handlers (#1846)", () => {
           }
         });
       }
-    };
+    });
 
     await bot.interaction({
       user: { id: USER, username: "tester" },
@@ -4360,17 +4313,13 @@ describe("interactive /tasks, /worktrees, and /usage handlers (#1846)", () => {
         s1: { channelId: GUILD_CHAN, channelName: "s1", guildId: GUILD_ID, status: "active", updatedAt: Date.now() },
       },
     });
-    const client = bot.clients.get("s1")!;
-    const origSend = client.ws.send;
-    client.ws.send = (raw: string) => {
-      origSend(raw);
-      const parsed = JSON.parse(raw);
-      if (parsed.command === "worktrees-prune") {
+    bot.onRpc((rpc) => {
+      if (rpc.params.command === "worktrees-prune") {
         setImmediate(() => {
           for (const hook of bot.hooks) {
             hook("s1", {
               type: "worktrees-op-result",
-              requestId: parsed.requestId,
+              requestId: rpc.params.requestId,
               op: "prune",
               ok: true,
               message: "Pruned via session RPC.",
@@ -4381,7 +4330,7 @@ describe("interactive /tasks, /worktrees, and /usage handlers (#1846)", () => {
           }
         });
       }
-    };
+    });
 
     const edited: string[] = [];
     const cmd = slash("worktrees", []);
