@@ -230,16 +230,23 @@ describe("killDaemon", () => {
     assert.ok(logs.some((m) => m.includes("kill_daemon_skipped_in_test_context")));
   });
 
-  it("runs exec when allowInTestContext is true", () => {
+  it("runs injected exec outside test context", () => {
     const logs: string[] = [];
     const cmds: string[] = [];
     killDaemon("test-daemon-pattern", (msg) => logs.push(msg), {
-      env: { NODE_TEST_CONTEXT: "child-v8" },
-      allowInTestContext: true,
+      env: {},
       exec: (cmd) => { cmds.push(cmd); },
     });
     assert.deepEqual(cmds, ['pkill -f "test-daemon-pattern"']);
     assert.ok(logs.some((m) => m.includes("killed processes matching: test-daemon-pattern")));
+  });
+
+  it("skips default pkill inside a test process despite empty env override", () => {
+    const logs: string[] = [];
+    killDaemon("scripts/pi-ws-server.ts", (msg) => logs.push(msg), {
+      env: {},
+    });
+    assert.ok(logs.some((m) => m.includes("kill_daemon_skipped_in_test_context")));
   });
 });
 
