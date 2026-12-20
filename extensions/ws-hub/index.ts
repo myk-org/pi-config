@@ -314,6 +314,13 @@ export function stopPiWsProcess(
     }
     return false;
   }
+  const defaultLockfilePath = path.resolve(path.join(os.homedir(), ".pi", "pi-ws-server.lock"));
+  const isCustomLockfile =
+    Boolean(process.env.PI_WS_LOCKFILE?.trim()) || path.resolve(lockfilePath) !== defaultLockfilePath;
+  if (isCustomLockfile) {
+    log.debug("pi_ws_kill_fallback_skipped_custom_lockfile", { lockfilePath });
+    return false;
+  }
   if (deps?.killFallback) {
     deps.killFallback();
   } else {
