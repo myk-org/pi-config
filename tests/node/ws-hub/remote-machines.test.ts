@@ -960,6 +960,7 @@ describe("remote-machines security & lifecycle regressions (#1895)", () => {
       localHubHttpBaseUrl: "http://127.0.0.1:19192",
       agentDir: tmp,
       peersDir,
+      remoteMachinesEnabled: true,
     };
 
     const p1 = spawnRemoteSupervisedPeer({
@@ -2172,5 +2173,143 @@ describe("remote_machines_enabled master toggle", () => {
 
     assert.equal(res.statusCode, 200);
     assert.equal(res.json().enabled, true);
+  });
+
+  function sendHelloAndWaitWelcome(ws: WebSocket, sessionId: string): Promise<void> {
+    return new Promise<void>((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error(`timed out waiting for welcome (${sessionId})`)), 3_000);
+      const onMsg = (raw: WebSocket.RawData) => {
+        const msg = JSON.parse(String(raw));
+        if (msg.type === "welcome") {
+          clearTimeout(timer);
+          ws.off("message", onMsg);
+          resolve();
+        }
+      };
+      ws.on("message", onMsg);
+      ws.send(
+        JSON.stringify({
+          type: "hello",
+          role: "peer",
+          protocolVersion: 1,
+          sessionId,
+          project: "demo",
+          cwd: "/remote/demo",
+        }),
+      );
+    });
+  }
+
+  it("machines.enforce_disabled disconnects already-connected remote peers with 4003 and revokes remote tokens while keeping local peers connected", async () => {
+    let enabled = true;
+    const rec = makeMachine({ alias: "gpu-enforce", host: "127.0.0.1", enabled: true });
+    const server = await startServer({
+      machinesOptions: {
+        isEnabled: () => enabled,
+        loadMachines: () => [rec.machine],
+      },
+    });
+
+    const remoteTok = server.tokenStore.mint({ role: "peer", remote: true, machine: rec.machine.alias });
+    const localTok = server.tokenStore.mint({ role: "peer" });
+
+    const remoteConn = await connectWsPeer(server.port, remoteTok.token);
+    assert.equal(remoteConn.ok, true);
+    if (!remoteConn.ok) return;
+    await sendHelloAndWaitWelcome(remoteConn.ws, "remote-enforce-peer");
+
+    const localPeer = createWsHubClient({
+      url: `ws://127.0.0.1:${server.port}/ws/peer`,
+      reconnect: false,
+      hello: { sessionId: "local-enforce-peer", project: "demo", cwd: "/local/demo" },
+    });
+    wsClients.push(localPeer);
+    await new Promise<void>((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error("timed out waiting for local peer welcome")), 3_000);
+      localPeer.onWelcome(() => {
+        clearTimeout(timer);
+        resolve();
+      });
+      localPeer.connect();
+    });
+
+    const remoteCloseCode = new Promise<number>((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error("timed out waiting for remote peer close 4003")), 3_000);
+      remoteConn.ws.once("close", (code) => {
+        clearTimeout(timer);
+        resolve(code);
+      });
+    });
+
+    enabled = false;
+    const enforceRes = await localPeer.rpc<{
+      ok: boolean;
+      enabled: boolean;
+      revokedTokens: number;
+      disconnectedPeers: number;
+    }>("machines", "enforce_disabled", {});
+
+    assert.equal(enforceRes.ok, true);
+    assert.equal(enforceRes.enabled, false);
+    assert.equal(enforceRes.disconnectedPeers, 1);
+    assert.equal(enforceRes.revokedTokens, 1);
+    assert.equal(await remoteCloseCode, 4003);
+    assert.equal(server.tokenStore.verify(remoteTok.token, "peer"), null);
+    assert.ok(server.tokenStore.verify(localTok.token, "peer"));
+    assert.equal(localPeer.isConnected(), true);
+    assert.equal(server.hub.isPeerConnected("local-enforce-peer"), true);
+  });
+
+  it("closes an already-connected remote peer with 4003 and drops its inbound WS frame when isEnabled flips to false without enforce_disabled", async () => {
+    let enabled = true;
+    let rpcCalls = 0;
+    const rec = makeMachine({ alias: "gpu-inbound-drop", host: "127.0.0.1", enabled: true });
+    const server = await startServer({
+      machinesOptions: {
+        isEnabled: () => enabled,
+        loadMachines: () => [rec.machine],
+      },
+      handlers: [
+        {
+          domain: "runtime",
+          onRpc: async () => {
+            rpcCalls++;
+            return { ok: true };
+          },
+        },
+      ],
+    });
+
+    const conn = await connectWsPeer(server.port, rec.plaintextToken);
+    assert.equal(conn.ok, true);
+    if (!conn.ok) return;
+    await sendHelloAndWaitWelcome(conn.ws, "remote-inbound-drop-peer");
+
+    const receivedAfterDisable: string[] = [];
+    conn.ws.on("message", (raw) => {
+      receivedAfterDisable.push(String(raw));
+    });
+    const closeCodePromise = new Promise<number>((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error("timed out waiting for close 4003")), 3_000);
+      conn.ws.once("close", (code) => {
+        clearTimeout(timer);
+        resolve(code);
+      });
+    });
+
+    enabled = false;
+    conn.ws.send(
+      JSON.stringify({
+        type: "rpc.request",
+        msgId: "drop-inbound-1",
+        domain: "runtime",
+        method: "runtime.ping",
+        params: {},
+      }),
+    );
+
+    assert.equal(await closeCodePromise, 4003);
+    assert.equal(rpcCalls, 0);
+    assert.deepEqual(receivedAfterDisable, []);
   });
 });

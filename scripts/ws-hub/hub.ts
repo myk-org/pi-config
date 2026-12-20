@@ -144,6 +144,8 @@ export interface WsHubOptions {
   serverId?: string;
   defaultRpcTimeoutMs?: number;
   maxRpcTimeoutMs?: number;
+  /** Optional predicate checking whether remote machines pool is currently enabled (fail-closed on live remote sockets). */
+  isRemoteMachinesEnabled?: () => boolean;
   /** Resolve a configured `remote_machines` entry matching a static-hub-token peer's IP or hello hostname. */
   resolveStaticHubMachine?: (info: {
     remoteAddress?: string;
@@ -156,6 +158,7 @@ interface PeerConn {
   ws: WsHubSocketLike;
   meta: WsHubConnectionMeta;
   sessionId: string | null;
+  session?: WsHubSessionRecord | null;
 }
 
 interface ClientConn {
@@ -201,6 +204,7 @@ export interface WsHub {
   isPeerConnected(sessionId: string): boolean;
   getPeerSessionIds(): string[];
   disconnectPeersByMachine(machineAlias: string, reason?: string): number;
+  disconnectAllRemotePeers(reason?: string): number;
   handleHttpRoute(url: URL, req: IncomingMessage, res: ServerResponse, ctx: WsHubHttpContext): Promise<boolean>;
   getPeerCount(): number;
   getClientCount(): number;
@@ -376,6 +380,34 @@ export function createWsHub(opts: WsHubOptions = {}): WsHub {
     return err;
   }
 
+  function isRemoteMachinesDisabled(): boolean {
+    return Boolean(opts.isRemoteMachinesEnabled && !opts.isRemoteMachinesEnabled());
+  }
+
+  function isRemotePeerConn(conn: PeerConn): boolean {
+    return (
+      Boolean(conn.meta.remoteMachine) ||
+      conn.meta.staticHubAuth === true ||
+      conn.meta.token?.remote === true ||
+      (conn.sessionId ? peers.get(conn.sessionId)?.session?.remote === true : false)
+    );
+  }
+
+  function closeDisabledRemotePeer(conn: PeerConn, reason = "Remote machines pool disabled"): void {
+    log.warn("ws_hub_remote_peer_closed_pool_disabled", {
+      sessionId: conn.sessionId,
+      machine: conn.meta.remoteMachine?.alias ?? conn.meta.token?.machine ?? null,
+      reason,
+    });
+    try {
+      conn.ws.close(4003, reason);
+    } catch {
+      try {
+        conn.ws.terminate?.();
+      } catch {}
+    }
+  }
+
   function getDomains(): WsHubDomain[] {
     return Array.from(handlers.keys());
   }
@@ -456,6 +488,10 @@ export function createWsHub(opts: WsHubOptions = {}): WsHub {
   function sendEventToPeer(sessionId: string, ev: WsHubEventInput): boolean {
     const peer = peers.get(sessionId);
     if (!peer || peer.ws.readyState !== WS_OPEN) return false;
+    if (isRemoteMachinesDisabled() && isRemotePeerConn(peer)) {
+      closeDisabledRemotePeer(peer);
+      return false;
+    }
     const baseMsg = makeEventMessage(ev);
     if (peer.meta.remoteCaller) {
       return safeSend(peer.ws, redactEventForRemote(baseMsg));
@@ -469,6 +505,10 @@ export function createWsHub(opts: WsHubOptions = {}): WsHub {
     for (const [sid, peer] of peers) {
       if (opts?.excludeSessionId && sid === opts.excludeSessionId) continue;
       if (peer.ws.readyState !== WS_OPEN) continue;
+      if (isRemoteMachinesDisabled() && isRemotePeerConn(peer)) {
+        closeDisabledRemotePeer(peer);
+        continue;
+      }
       if (peer.meta.remoteCaller) {
         if (!redactedMsg) {
           redactedMsg = redactEventForRemote(baseMsg);
@@ -490,6 +530,10 @@ export function createWsHub(opts: WsHubOptions = {}): WsHub {
     const target = peers.get(targetSessionId);
     if (!target || target.ws.readyState !== WS_OPEN) {
       return Promise.reject(makeRpcError("peer_offline", `Peer session "${targetSessionId}" is offline`));
+    }
+    if (isRemoteMachinesDisabled() && isRemotePeerConn(target)) {
+      closeDisabledRemotePeer(target);
+      return Promise.reject(makeRpcError("disabled", "Remote machines pool disabled"));
     }
     const cap = domain === "confirm" ? Math.max(maxRpcTimeoutMs, MAX_CONFIRM_RPC_TIMEOUT_MS) : maxRpcTimeoutMs;
     const timeoutMs = Math.min(Math.max(100, callOpts?.timeoutMs ?? defaultRpcTimeoutMs), cap);
@@ -765,6 +809,10 @@ export function createWsHub(opts: WsHubOptions = {}): WsHub {
     allPeerSockets.add(conn);
 
     ws.on("message", (rawData: unknown) => {
+      if (isRemoteMachinesDisabled() && isRemotePeerConn(conn)) {
+        closeDisabledRemotePeer(conn);
+        return;
+      }
       if (handleOversizedIfNeeded(ws, rawData, "peer", conn.sessionId)) return;
       const msg = decodeRaw(rawData);
       if (!msg) {
@@ -855,6 +903,7 @@ export function createWsHub(opts: WsHubOptions = {}): WsHub {
               return;
             }
             existing.sessionId = null;
+            existing.session = null;
             try { existing.ws.close(1000, "Replaced by newer connection"); } catch {}
           }
 
@@ -867,10 +916,10 @@ export function createWsHub(opts: WsHubOptions = {}): WsHub {
             }
           }
 
-          conn.sessionId = msg.sessionId;
-          peers.set(msg.sessionId, conn);
-
           const sessionRecord = buildSessionRecord(msg, meta);
+          conn.sessionId = msg.sessionId;
+          conn.session = sessionRecord;
+          peers.set(msg.sessionId, conn);
           for (const handler of handlers.values()) {
             try {
               handler.onPeerHello?.(sessionRecord, meta);
@@ -985,6 +1034,7 @@ export function createWsHub(opts: WsHubOptions = {}): WsHub {
       clearForwardedForCaller(ws);
       const sessionId = conn.sessionId;
       conn.sessionId = null;
+      conn.session = null;
       if (sessionId && peers.get(sessionId) === conn) {
         peers.delete(sessionId);
         failForwardedForTarget(sessionId, "peer_offline", `Peer session "${sessionId}" disconnected`);
@@ -1113,6 +1163,10 @@ export function createWsHub(opts: WsHubOptions = {}): WsHub {
     getPeerSessionIds: () => Array.from(peers.keys()),
 
     disconnectPeersByMachine(machineAlias: string, reason = "Remote machine revoked or token rotated"): number {
+      const safeReason =
+        Buffer.byteLength(reason, "utf8") <= 123
+          ? reason
+          : Buffer.from(reason, "utf8").subarray(0, 123).toString("utf8").replace(/\uFFFD+$/, "");
       let count = 0;
       for (const conn of allPeerSockets) {
         const alias =
@@ -1121,13 +1175,34 @@ export function createWsHub(opts: WsHubOptions = {}): WsHub {
         if (alias !== machineAlias) continue;
         count++;
         try {
-          conn.ws.close(4003, reason);
+          conn.ws.close(4003, safeReason);
         } catch {
           try { conn.ws.terminate?.(); } catch {}
         }
       }
       if (count > 0) {
         log.info("ws_hub_disconnected_remote_machine_peers", { machine: machineAlias, count, reason });
+      }
+      return count;
+    },
+
+    disconnectAllRemotePeers(reason = "Remote machines pool disabled"): number {
+      const safeReason =
+        Buffer.byteLength(reason, "utf8") <= 123
+          ? reason
+          : Buffer.from(reason, "utf8").subarray(0, 123).toString("utf8").replace(/\uFFFD+$/, "");
+      let count = 0;
+      for (const conn of Array.from(allPeerSockets)) {
+        if (!isRemotePeerConn(conn)) continue;
+        count++;
+        try {
+          conn.ws.close(4003, safeReason);
+        } catch {
+          try { conn.ws.terminate?.(); } catch {}
+        }
+      }
+      if (count > 0) {
+        log.info("ws_hub_disconnected_all_remote_peers", { count, reason });
       }
       return count;
     },

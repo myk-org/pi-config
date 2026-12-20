@@ -298,6 +298,7 @@ export async function startPiWsServer(opts: StartPiWsServerOptions = {}): Promis
   let machinesHandlerRef: MachinesDomainHandler | null = null;
   const hub = createWsHub({
     serverId: opts.serverId,
+    isRemoteMachinesEnabled: () => machinesHandlerRef?.isEnabled() ?? true,
     resolveStaticHubMachine: (info) => {
       const m = machinesHandlerRef?.findMatchingMachine(info) ?? null;
       return m ? { alias: m.alias, host: m.host, backend: m.backend } : null;
@@ -330,7 +331,9 @@ export async function startPiWsServer(opts: StartPiWsServerOptions = {}): Promis
     getHubBind: () => bind,
     getHubPort: () => actualPort,
     disconnectPeersByMachine: (alias, reason) => hub.disconnectPeersByMachine(alias, reason),
+    disconnectAllRemotePeers: (reason) => hub.disconnectAllRemotePeers(reason),
     revokeTokensByMachine: (alias) => tokenStore.revokeByMachine(alias),
+    revokeAllRemoteTokens: () => tokenStore.revokeAllRemote(),
   });
   machinesHandlerRef = machinesHandler;
   // Auto-generate static pi_ws_hub_token once on server startup if unset (only when remote machines are enabled or an explicit hubToken is provided).

@@ -54,7 +54,14 @@ import {
   publishedWsHubRpcHandlers,
   resolveBridgeSessionKey,
 } from "../shared/session-bridge.js";
-import { getPiWsHubToken, getRemoteHubConfig, getSetting, isRemoteHubMode } from "../orchestrator/project-settings.js";
+import {
+  clearSettingsCache,
+  getPiWsHubToken,
+  getRemoteHubConfig,
+  getSetting,
+  isRemoteHubMode,
+  isRemoteMachinesEnabled,
+} from "../orchestrator/project-settings.js";
 import { tryResolveMainCheckoutRoot } from "../orchestrator/utils.js";
 
 const log = createLogger("ws-hub");
@@ -1175,6 +1182,25 @@ export function registerWsHub(pi: ExtensionAPI, opts: WsHubExtensionOptions = {}
     { isDisposed: () => disposed, getCtx: () => lastCtx },
   );
 
+  const unsubRemoteMachinesSettings = subscribeDaemonSettingsChanged(
+    pi,
+    new Set(["remote_machines_enabled"]),
+    async () => {
+      if (disposed || !lastCtx) return;
+      clearSettingsCache();
+      if (isRemoteMachinesEnabled(currentCwd(lastCtx))) return;
+      if (!client?.isConnected()) return;
+      try {
+        await client.rpc("machines", "enforce_disabled", {});
+      } catch (err: any) {
+        log.debug("pi_ws_enforce_remote_machines_disabled_failed", {
+          error: err?.message ?? String(err),
+        });
+      }
+    },
+    { isDisposed: () => disposed, getCtx: () => lastCtx },
+  );
+
   pi.on("session_start", async (event, ctx) => {
     disposed = false;
     userStopped = false;
@@ -1260,6 +1286,7 @@ export function registerWsHub(pi: ExtensionAPI, opts: WsHubExtensionOptions = {}
     inFlightConnect = null;
     lastHealth = null;
     unsubSettings();
+    unsubRemoteMachinesSettings();
     unregisterBridgeClient?.();
     unregisterBridgeClient = null;
     disconnectClient();

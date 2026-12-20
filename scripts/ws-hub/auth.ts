@@ -341,6 +341,21 @@ export class WsHubTokenStore {
     return count;
   }
 
+  revokeAllRemote(): number {
+    let count = 0;
+    for (const [tokenId, record] of this.records) {
+      if (record.meta.remote === true) {
+        this.records.delete(tokenId);
+        count++;
+      }
+    }
+    if (count > 0) {
+      this.persistToDisk();
+      log.info("ws_hub_tokens_revoked_all_remote", { count });
+    }
+    return count;
+  }
+
   list(): WsHubTokenMetadata[] {
     const nowMs = this.now();
     const out: WsHubTokenMetadata[] = [];

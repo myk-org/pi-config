@@ -20,6 +20,7 @@ import {
   isGitHubHttpsUrl,
   mintHubRemotePeerToken,
   normalizeGitUrlToHttps,
+  planPeerKills,
   resolveGitHttpsCloneSpec,
   resolveRemoteAttachCommand,
   revokeHubRemotePeerToken,
@@ -27,6 +28,7 @@ import {
   spawnRemoteSupervisedPeer,
   type SpawnRemotePeerArgs,
 } from "../../../extensions/coms/coms-peers.js";
+import type { RegistryRow } from "../../../extensions/coms/coms-registry-core.js";
 import {
   buildMachineSshCommand,
   type RemoteMachineProbeResult,
@@ -487,6 +489,7 @@ describe("isGitHubHttpsUrl & non-GitHub origin token isolation", () => {
 
     const result = await spawnRemoteSupervisedPeer(
       makeSpawnArgs(machine, "/home/worker", "https://evil.example/org/repo.git", sshCalls, {
+        remoteMachinesEnabled: true,
         deps: {
           probeRemoteMachine: async (m) => makeProbeOk(m),
           mintToken: async () => ({ tokenId: "tok_test_1", token: "piws_secret_token" }),
@@ -533,7 +536,9 @@ describe("isGitHubHttpsUrl & non-GitHub origin token isolation", () => {
     const sshCalls: CapturedSshCall[] = [];
 
     const result = await spawnRemoteSupervisedPeer(
-      makeSpawnArgs(machine, "/home/worker", "https://github.com/org/repo.git", sshCalls),
+      makeSpawnArgs(machine, "/home/worker", "https://github.com/org/repo.git", sshCalls, {
+        remoteMachinesEnabled: true,
+      }),
     );
 
     assert.equal(result.ok, true);
@@ -564,6 +569,102 @@ describe("spawnRemoteSupervisedPeer remote_machines_enabled gate", () => {
     assert.match(result.message, /remote_machines_enabled/);
     assert.equal(sshCalls.length, 0);
   });
+
+  it("fails closed with an actionable remote_machines_enabled hint when remoteMachinesEnabled is omitted and default setting is false", async () => {
+    const machine = makeMachine({ backend: "podman" });
+    const sshCalls: CapturedSshCall[] = [];
+    const prevEnv = process.env.PI_REMOTE_MACHINES_ENABLED;
+    delete process.env.PI_REMOTE_MACHINES_ENABLED;
+    try {
+      const result = await spawnRemoteSupervisedPeer(
+        makeSpawnArgs(machine, "/home/worker", "https://github.com/org/repo.git", sshCalls),
+      );
+
+      assert.equal(result.ok, false);
+      assert.equal(result.pid, null);
+      assert.match(result.message, /remote_machines_enabled/);
+      assert.equal(sshCalls.length, 0);
+    } finally {
+      if (prevEnv === undefined) delete process.env.PI_REMOTE_MACHINES_ENABLED;
+      else process.env.PI_REMOTE_MACHINES_ENABLED = prevEnv;
+    }
+  });
+});
+
+describe("planPeerKills remote supervision guardrails", () => {
+  function makeRow(overrides: Partial<RegistryRow> = {}): RegistryRow {
+    return {
+      project: "demo",
+      name: "worker1",
+      pid: 54321,
+      cwd: "/workspace",
+      purpose: "test",
+      endpoint: "ws-hub://sess-1",
+      busy: false,
+      queueDepth: 0,
+      contextUsedPct: null,
+      startedAt: "2026-01-01T00:00:00.000Z",
+      heartbeatAt: "2026-01-01T00:00:05.000Z",
+      ...overrides,
+    };
+  }
+
+  it("falls through to reason 'peer' with live row.pid when a matching remote record is retired", () => {
+    for (const retiredField of ["stoppedAt", "exitedAt", "failedAt"] as const) {
+      const plan = planPeerKills({
+        rows: [makeRow({ remote: true, machine: "gpu-box", pid: 54321 })],
+        supervisedKeys: new Set(["demo::worker1"]),
+        records: [
+          {
+            cname: "worker1",
+            project: "demo",
+            remote: true,
+            machine: "gpu-box",
+            remotePid: 43210,
+            wsTokenId: "tok_retired",
+            [retiredField]: "2026-01-01T01:00:00.000Z",
+          },
+        ],
+        request: { name: "worker1", project: "demo" },
+        isAlive: () => true,
+      });
+
+      assert.deepEqual(
+        plan,
+        [{ name: "worker1", project: "demo", signalPid: 54321, reason: "peer" }],
+        `expected fallthrough to local peer kill when ${retiredField} is set`,
+      );
+    }
+  });
+
+  it("does not return reason 'remote' when an active remote record matches a live local peer", () => {
+    for (const remoteFlag of [false, undefined] as const) {
+      const plan = planPeerKills({
+        rows: [makeRow({ remote: remoteFlag, pid: 54321 })],
+        supervisedKeys: new Set(["demo::worker1"]),
+        records: [
+          {
+            cname: "worker1",
+            project: "demo",
+            pid: 0,
+            childPid: null,
+            remote: true,
+            machine: "gpu-box",
+            remotePid: 43210,
+            wsTokenId: "tok_active",
+          },
+        ],
+        request: { name: "worker1", project: "demo" },
+        isAlive: () => true,
+      });
+
+      assert.deepEqual(
+        plan,
+        [{ name: "worker1", project: "demo", signalPid: 54321, reason: "peer" }],
+        `expected local peer kill when row.remote is ${String(remoteFlag)}`,
+      );
+    }
+  });
 });
 
 describe("spawnRemoteSupervisedPeer native launch fail-fast", () => {
@@ -573,7 +674,9 @@ describe("spawnRemoteSupervisedPeer native launch fail-fast", () => {
     const sshCalls: CapturedSshCall[] = [];
 
     const result = await spawnRemoteSupervisedPeer(
-      makeSpawnArgs(machine, remoteHome, "https://github.com/org/repo.git", sshCalls),
+      makeSpawnArgs(machine, remoteHome, "https://github.com/org/repo.git", sshCalls, {
+        remoteMachinesEnabled: true,
+      }),
     );
     assert.equal(result.ok, true);
 

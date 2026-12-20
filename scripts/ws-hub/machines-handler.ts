@@ -58,7 +58,9 @@ export interface MachinesHandlerOptions {
   getHubBind?: () => string;
   getHubPort?: () => number;
   disconnectPeersByMachine?: (alias: string, reason?: string) => number;
+  disconnectAllRemotePeers?: (reason?: string) => number;
   revokeTokensByMachine?: (alias: string) => number;
+  revokeAllRemoteTokens?: () => number;
   /** Optional custom reader (tests). Defaults to global `remote_machines` setting. */
   loadMachines?: () => RemoteMachineRecord[];
   /** Optional custom writer (tests). Defaults to global `remote_machines` setting via `updateSetting`. */
@@ -404,6 +406,18 @@ export function createMachinesHandler(opts: MachinesHandlerOptions = {}): Machin
     }
   }
 
+  function enforceDisabledIfNeeded(): { revokedTokens: number; disconnectedPeers: number } {
+    if (isEnabledFn()) {
+      return { revokedTokens: 0, disconnectedPeers: 0 };
+    }
+    const revokedTokens = opts.revokeAllRemoteTokens?.() ?? 0;
+    const disconnectedPeers = opts.disconnectAllRemotePeers?.(REMOTE_MACHINES_DISABLED_HINT) ?? 0;
+    if (revokedTokens > 0 || disconnectedPeers > 0) {
+      log.info("remote_machines_disabled_enforced", { revokedTokens, disconnectedPeers });
+    }
+    return { revokedTokens, disconnectedPeers };
+  }
+
   function assertTrustedCaller(ctx: WsHubRpcContext, action: string): void {
     if (ctx.remoteMachine || ctx.token?.remote === true) {
       log.warn("machines_rpc_forbidden_remote_machine", {
@@ -455,6 +469,9 @@ export function createMachinesHandler(opts: MachinesHandlerOptions = {}): Machin
 
     getStatusSnapshot(ctx: { remoteCaller: boolean; isLoopback?: boolean }): unknown {
       const enabled = isEnabledFn();
+      if (!enabled) {
+        enforceDisabledIfNeeded();
+      }
       const isRemote = ctx.remoteCaller || ctx.isLoopback === false;
       const machines = listMachines({ remoteCaller: isRemote });
       const wsRes = resolveHubWsUrl();
@@ -479,6 +496,9 @@ export function createMachinesHandler(opts: MachinesHandlerOptions = {}): Machin
         return true;
       }
       const enabled = isEnabledFn();
+      if (!enabled) {
+        enforceDisabledIfNeeded();
+      }
       const isRemote = ctx.remoteCaller || ctx.isLoopback === false;
       const wsRes = resolveHubWsUrl();
       sendJson(res, 200, {
@@ -501,6 +521,9 @@ export function createMachinesHandler(opts: MachinesHandlerOptions = {}): Machin
         case "list":
         case "machines.list": {
           const enabled = isEnabledFn();
+          if (!enabled) {
+            enforceDisabledIfNeeded();
+          }
           const isRemote = ctx.remoteCaller || ctx.isLoopback === false;
           const wsRes = resolveHubWsUrl();
           return {
@@ -512,6 +535,17 @@ export function createMachinesHandler(opts: MachinesHandlerOptions = {}): Machin
                   hubWsUrl: wsRes.ok ? wsRes.wsUrl : null,
                 }
               : {}),
+          };
+        }
+
+        case "enforce_disabled":
+        case "machines.enforce_disabled": {
+          assertTrustedCaller(ctx, "machines.enforce_disabled");
+          const counts = enforceDisabledIfNeeded();
+          return {
+            ok: true,
+            enabled: isEnabledFn(),
+            ...counts,
           };
         }
 

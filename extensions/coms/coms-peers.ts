@@ -50,7 +50,7 @@ import {
   type ActivityCategory,
   type ActivityEvent,
 } from "../orchestrator/overlay-activity-log.js";
-import { REMOTE_MACHINES_DISABLED_HINT } from "../orchestrator/project-settings.js";
+import { REMOTE_MACHINES_DISABLED_HINT, isRemoteMachinesEnabled } from "../orchestrator/project-settings.js";
 import {
   isFreshHeartbeat,
   isPeerBusy,
@@ -512,8 +512,23 @@ export function planPeerKills(args: {
         const verifiedContainer = verifyPeerContainer(row.project, row.name, record.container);
         const isContainerized = Boolean(verifiedContainer);
 
-        // #1895: remote supervised peer — kill over SSH -F /dev/null and/or WS shutdown RPC.
-        if (record.remote === true && typeof record.machine === "string" && record.machine.trim()) {
+        if (record.stoppedAt || record.exitedAt || record.failedAt) {
+          // A retired record is leftover bookkeeping, not a reason to leave a LIVE peer running.
+          entry = {
+            name: row.name,
+            project: row.project,
+            signalPid: isContainerized ? null : (row.pid ?? null),
+            ...(verifiedContainer ? { container: verifiedContainer } : {}),
+            reason: "peer",
+          };
+        } else if (
+          record.remote === true &&
+          typeof record.machine === "string" &&
+          record.machine.trim() &&
+          row.remote === true &&
+          (!row.machine || row.machine === record.machine.trim())
+        ) {
+          // #1895: remote supervised peer — kill over SSH -F /dev/null and/or WS shutdown RPC.
           entry = {
             name: row.name,
             project: row.project,
@@ -524,15 +539,6 @@ export function planPeerKills(args: {
             ...(verifiedContainer ? { container: verifiedContainer } : {}),
             ...(typeof record.wsTokenId === "string" && record.wsTokenId ? { wsTokenId: record.wsTokenId } : {}),
             reason: "remote" as const,
-          };
-        } else if (record.stoppedAt || record.exitedAt || record.failedAt) {
-          // A retired record is leftover bookkeeping, not a reason to leave a LIVE peer running.
-          entry = {
-            name: row.name,
-            project: row.project,
-            signalPid: isContainerized ? null : (row.pid ?? null),
-            ...(verifiedContainer ? { container: verifiedContainer } : {}),
-            reason: "peer",
           };
         } else if (Number.isInteger(record.pid) && (record.childPid === row.pid || Boolean(verifiedContainer))) {
           // Signal the host supervisor when its recorded child matches or it owns the verified container.
@@ -2245,7 +2251,8 @@ export type SpawnRemotePeerResult =
  * 7. Persists a host-side supervision record for `coms_peer_kill` and attach commands.
  */
 export async function spawnRemoteSupervisedPeer(args: SpawnRemotePeerArgs): Promise<SpawnRemotePeerResult> {
-  if (args.remoteMachinesEnabled === false) {
+  const remoteEnabled = args.remoteMachinesEnabled ?? isRemoteMachinesEnabled(args.cwd);
+  if (!remoteEnabled) {
     return { ok: false, pid: null, message: REMOTE_MACHINES_DISABLED_HINT };
   }
   const cname = args.cname.trim();
