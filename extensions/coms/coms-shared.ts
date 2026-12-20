@@ -7,7 +7,6 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import * as crypto from "node:crypto";
 import { createLogger } from "../shared/logger.js";
-import { resolveStorePath } from "../pitasks/task-store.js";
 import { WsHubRpcError, type WsHubClient } from "../shared/ws-hub-client.js";
 import { isPeerBusy, type PeerSandboxResources } from "./coms-registry-core.js";
 import type { PeerWorkloadCounts } from "./coms-workload.js";
@@ -822,53 +821,6 @@ export interface ComsOrigin {
 	sender_endpoint?: string;
 }
 
-export interface PeerTaskTarget {
-	name?: string;
-	cwd?: string;
-	coms_session_id?: string;
-	pi_session_id?: string;
-	task_store_path?: string | null;
-}
-
-/**
- * Resolve the exact TaskStore file path a target peer reads.
- * Never falls back to `coms_session_id`: a peer's TaskStore keys session files by `pi_session_id`
- * (or `PI_TASKS` / project scope advertised in `task_store_path`), so guessing from `coms_session_id`
- * writes an orphaned file the peer never sees (#1080).
- */
-export function resolvePeerTaskStorePath(target: PeerTaskTarget | null | undefined): string | undefined {
-	if (!target) {
-		log.debug("peer_task_store_unresolved", { reason: "missing_target" });
-		return undefined;
-	}
-	if (target.task_store_path === null) {
-		log.debug("peer_task_store_unresolved", { peer: target.name ?? "?", reason: "peer_tasks_disabled_or_uninitialized" });
-		return undefined;
-	}
-	if (typeof target.task_store_path === "string" && target.task_store_path.trim().length > 0) {
-		const trimmed = target.task_store_path.trim();
-		if (path.isAbsolute(trimmed) && !/[\x00-\x1f\x7f]/.test(trimmed)) {
-			log.debug("peer_task_store_resolved", { peer: target.name ?? "?", source: "registry_task_store_path", storePath: trimmed });
-			return trimmed;
-		}
-		log.warn("peer_task_store_invalid_path", { peer: target.name ?? "?", reason: "non_absolute_or_control_chars" });
-		return undefined;
-	}
-	const piSessionId = typeof target.pi_session_id === "string" ? target.pi_session_id.trim() : "";
-	const targetCwd = typeof target.cwd === "string" ? target.cwd.trim() : "";
-	if (!piSessionId || !targetCwd) {
-		log.debug("peer_task_store_unresolved", {
-			peer: target.name ?? "?",
-			reason: !piSessionId ? "missing_pi_session_id" : "missing_cwd",
-			hasComsSessionId: Boolean(target.coms_session_id),
-		});
-		return undefined;
-	}
-	const resolved = resolveStorePath(piSessionId, { cwd: targetCwd, piTasks: undefined, taskScope: "session" });
-	log.debug("peer_task_store_resolved", { peer: target.name ?? "?", source: "pi_session_id", storePath: resolved });
-	return resolved;
-}
-
 /** Max tasks accepted from a single inbound message to prevent abuse. */
 const MAX_INBOUND_TASKS = 20;
 /** Max length for task subject/description fields. */
@@ -1233,64 +1185,26 @@ export function isPeerCardActive(
   return isPeerBusy(card) || (typeof queueDepth === "number" && Number.isFinite(queueDepth) && queueDepth > 0);
 }
 
-const MAX_PEER_TASK_STORE_BYTES = 2 * 1024 * 1024;
-
 /**
- * Synchronously count unfinished (`pending` or `in_progress`) tasks in a peer's TaskStore file
+ * Count unfinished (`pending` or `in_progress`) tasks from a `pi-ws-server` task snapshot
  * created by `senderSession` (`createdBy.type === "coms"` + `createdBy.session === senderSession`,
- * or legacy `metadata.coms_origin.sender_session === senderSession`). Read-only and fail-soft (#1682).
- *
- * Returns `null` (indeterminate) when a regular file exceeds `MAX_PEER_TASK_STORE_BYTES` so callers
- * do not conflate an unread oversized store with zero unfinished tasks; returns `0` for missing or
- * non-regular paths.
+ * or legacy `metadata.coms_origin.sender_session === senderSession`). Zero local-disk reads (#1933).
  */
 export function countUnfinishedComsOriginTasks(
-  storePath: string | null | undefined,
+  tasks: ReadonlyArray<Record<string, any>> | null | undefined,
   senderSession: string | null | undefined,
-): number | null {
-  const normalizedPath = typeof storePath === "string" ? storePath.trim() : "";
+): number {
   const normalizedSession = typeof senderSession === "string" ? senderSession.trim() : "";
-  if (!normalizedPath || !normalizedSession) return 0;
-  try {
-    const stat = fs.statSync(normalizedPath);
-    if (!stat.isFile()) {
-      log.warn("count_unfinished_coms_origin_tasks_rejected", {
-        storePath: normalizedPath,
-        isFile: false,
-        size: stat.size,
-      });
-      return 0;
-    }
-    if (stat.size > MAX_PEER_TASK_STORE_BYTES) {
-      log.warn("count_unfinished_coms_origin_tasks_oversized", {
-        storePath: normalizedPath,
-        size: stat.size,
-        limit: MAX_PEER_TASK_STORE_BYTES,
-      });
-      return null;
-    }
-    const raw = fs.readFileSync(normalizedPath, "utf-8");
-    const parsed = JSON.parse(raw);
-    const tasks = Array.isArray(parsed?.tasks) ? parsed.tasks : [];
-    let count = 0;
-    for (const task of tasks) {
-      if (!task || (task.status !== "pending" && task.status !== "in_progress")) continue;
-      const ownedByCreatedBy = task.createdBy?.type === "coms" && task.createdBy.session === normalizedSession;
-      const ownedByLegacy = task.metadata?.coms_origin?.sender_session === normalizedSession;
-      if (ownedByCreatedBy || ownedByLegacy) count++;
-    }
-    if (log.isDebugEnabled()) {
-      log.debug("count_unfinished_coms_origin_tasks", { storePath: normalizedPath, count });
-    }
-    return count;
-  } catch (err) {
-    const code = (err as NodeJS.ErrnoException)?.code;
-    if (code !== "ENOENT") {
-      log.debug("count_unfinished_coms_origin_tasks_failed", {
-        storePath: normalizedPath,
-        error: err instanceof Error ? err.message : String(err),
-      });
-    }
-    return 0;
+  if (!Array.isArray(tasks) || tasks.length === 0 || !normalizedSession) return 0;
+  let count = 0;
+  for (const task of tasks) {
+    if (!task || (task.status !== "pending" && task.status !== "in_progress")) continue;
+    const ownedByCreatedBy = task.createdBy?.type === "coms" && task.createdBy.session === normalizedSession;
+    const ownedByLegacy = task.metadata?.coms_origin?.sender_session === normalizedSession;
+    if (ownedByCreatedBy || ownedByLegacy) count++;
   }
+  if (log.isDebugEnabled()) {
+    log.debug("count_unfinished_coms_origin_tasks", { total: tasks.length, count });
+  }
+  return count;
 }

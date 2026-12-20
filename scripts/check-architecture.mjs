@@ -19,6 +19,10 @@
  *   5. Runtime files under `extensions/` and `scripts/` must not instantiate
  *      new WebSocket servers (`new WebSocketServer(...)` / `new <ws>.Server(...)`)
  *      outside the explicit `SINGLE_WS_HUB_ALLOWLIST`.
+ *   6. `extensions/coms/*` and `scripts/pidash-api*.ts` must never reference
+ *      `resolvePeerTaskStorePath`, import cross-session disk `TaskStore`
+ *      readers, or read `.pi/tasks` directly from disk — all cross-session
+ *      task queries must route through `pi-ws-server` (`task` domain).
  *
  * Usage:
  *   node scripts/check-architecture.mjs [--root <dir>]
@@ -130,6 +134,15 @@ export const SHARED_TO_HIGHER_ALLOWLIST = new Map([
 const PIDASH_API_FILE_RE = /^scripts\/pidash-api(?:-[^/]+)?\.(?:ts|tsx|mts|cts|js|mjs|cjs)$/;
 const WS_HUB_SERVER_FILE_RE = /^scripts\/(?:pi-ws-server|ws-hub\/[^/]+)\.(?:ts|tsx|mts|cts|js|mjs|cjs)$/;
 const WS_SERVER_MEMBER_NAMES = new Set(["Server", "WebSocketServer"]);
+const PI_TASKS_PATH_RE = /\.pi[\\/]+tasks(?:$|[\\/])/;
+const COMS_FORBIDDEN_TASK_STORE_EXPORTS = new Set([
+  "TaskStore",
+  "createTasksAtStorePath",
+  "getTaskAtStorePath",
+  "listTasksAtStorePath",
+  "updateTaskAtStorePath",
+  "deleteTaskAtStorePath",
+]);
 
 /**
  * Explicit allowlist of runtime files permitted to instantiate a WebSocket server.
@@ -521,6 +534,131 @@ function checkSingleWsHubBoundary(sf, relFile, ts, reqBindings, violations) {
   visit(sf);
 }
 
+/**
+ * Rule 6 (#1933): Forbid cross-session task disk reads (`resolvePeerTaskStorePath`,
+ * `.pi/tasks` path construction, or `pitasks/task-store` disk readers) in
+ * `extensions/coms/*` and `scripts/pidash-api*.ts`.
+ */
+function checkNoCrossSessionTaskDiskReads(sf, relFile, absRoot, fileAbs, specs, ts, violations) {
+  const isPidashApi = PIDASH_API_FILE_RE.test(relFile);
+  const isComs = relFile.startsWith("extensions/coms/");
+  if (!isPidashApi && !isComs) return;
+
+  function pushViolation(node, reason) {
+    const line = sf.getLineAndCharacterOfPosition(node.getStart(sf)).line + 1;
+    violations.push({
+      rule: "no-cross-session-task-disk-reads",
+      file: relFile,
+      line,
+      reason,
+    });
+  }
+
+  function isPathJoinOrResolveCall(callee) {
+    if (ts.isIdentifier(callee)) {
+      return callee.text === "join" || callee.text === "resolve";
+    }
+    if (ts.isPropertyAccessExpression(callee)) {
+      return callee.name.text === "join" || callee.name.text === "resolve";
+    }
+    return false;
+  }
+
+  if (isPidashApi) {
+    for (const imp of specs) {
+      if (imp.isTypeOnly) continue;
+      const cleanSpec = stripQueryAndHash(imp.specifier);
+      const targetRel = resolveRelativeTargetRel(absRoot, fileAbs, cleanSpec);
+      const targetNoExt = targetRel ? stripKnownExtension(targetRel) : "";
+      const hitsTaskStore =
+        targetNoExt === "extensions/pitasks/task-store" ||
+        /(?:^|\/)pitasks\/task-store(?:\.[a-z]+)?$/.test(cleanSpec);
+      if (hitsTaskStore) {
+        violations.push({
+          rule: "no-cross-session-task-disk-reads",
+          file: relFile,
+          line: imp.line,
+          reason: `scripts/pidash-api* must not import "${imp.specifier}" — route /api/tasks exclusively through pi-ws-server`,
+        });
+      }
+    }
+  }
+
+  function visit(node) {
+    if (ts.isIdentifier(node) && node.text === "resolvePeerTaskStorePath") {
+      pushViolation(
+        node,
+        'Do not reference "resolvePeerTaskStorePath" — route peer task lookups exclusively through pi-ws-server',
+      );
+    }
+
+    if (isComs && ts.isImportDeclaration(node) && !node.importClause?.isTypeOnly) {
+      if (isStaticStringNode(node.moduleSpecifier, ts)) {
+        const cleanSpec = stripQueryAndHash(node.moduleSpecifier.text);
+        const targetRel = resolveRelativeTargetRel(absRoot, fileAbs, cleanSpec);
+        const targetNoExt = targetRel ? stripKnownExtension(targetRel) : "";
+        const hitsTaskStore =
+          targetNoExt === "extensions/pitasks/task-store" ||
+          /(?:^|\/)pitasks\/task-store(?:\.[a-z]+)?$/.test(cleanSpec);
+        const named = node.importClause?.namedBindings;
+        if (hitsTaskStore && named && ts.isNamedImports(named)) {
+          for (const el of named.elements) {
+            if (el.isTypeOnly) continue;
+            const importedName = el.propertyName ? el.propertyName.text : el.name.text;
+            if (COMS_FORBIDDEN_TASK_STORE_EXPORTS.has(importedName)) {
+              pushViolation(
+                el,
+                `extensions/coms/ must not import "${importedName}" from "${cleanSpec}" — route peer tasks exclusively through pi-ws-server`,
+              );
+            }
+          }
+        }
+      }
+    }
+
+    if (
+      (ts.isStringLiteral(node) || ts.isNoSubstitutionTemplateLiteral(node)) &&
+      PI_TASKS_PATH_RE.test(node.text)
+    ) {
+      pushViolation(
+        node,
+        `Direct ".pi/tasks" disk path access ("${node.text}") is forbidden — route tasks exclusively through pi-ws-server`,
+      );
+    } else if (ts.isTemplateExpression(node)) {
+      const fullStatic = [node.head.text, ...node.templateSpans.map((s) => s.literal.text)].join("");
+      if (PI_TASKS_PATH_RE.test(fullStatic)) {
+        pushViolation(
+          node,
+          'Direct ".pi/tasks" template path access is forbidden — route tasks exclusively through pi-ws-server',
+        );
+      }
+    }
+
+    if (ts.isCallExpression(node) && isPathJoinOrResolveCall(unwrapExpression(node.expression, ts))) {
+      for (let i = 0; i + 1 < node.arguments.length; i += 1) {
+        const a = unwrapExpression(node.arguments[i], ts);
+        const b = unwrapExpression(node.arguments[i + 1], ts);
+        if (
+          isStaticStringNode(a, ts) &&
+          isStaticStringNode(b, ts) &&
+          a.text === ".pi" &&
+          b.text === "tasks"
+        ) {
+          pushViolation(
+            node,
+            'Direct path construction for ".pi/tasks" is forbidden — route tasks exclusively through pi-ws-server',
+          );
+          break;
+        }
+      }
+    }
+
+    ts.forEachChild(node, visit);
+  }
+
+  visit(sf);
+}
+
 function stripQueryAndHash(specifier) {
   return specifier.split(/[?#]/, 1)[0];
 }
@@ -629,6 +767,11 @@ export function checkArchitecture(rootDir) {
     // Rule 5: Single WS hub boundary for runtime files under extensions/ and scripts/.
     if (relFile.startsWith("extensions/") || relFile.startsWith("scripts/")) {
       checkSingleWsHubBoundary(sf, relFile, ts, reqBindings, violations);
+    }
+
+    // Rule 6: No cross-session task disk reads in extensions/coms/* or scripts/pidash-api*.ts (#1933).
+    if (relFile.startsWith("extensions/coms/") || PIDASH_API_FILE_RE.test(relFile)) {
+      checkNoCrossSessionTaskDiskReads(sf, relFile, absRoot, fileAbs, specs, ts, violations);
     }
 
     // Rule 1 entry collection: scripts/pidash-api.ts and scripts/pidash-api-*.ts

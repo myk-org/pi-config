@@ -368,50 +368,94 @@ describe("pidash loopback /api/* surface", () => {
     assert.equal(plainRes.count, 0);
   });
 
-  it("serves /api/tasks with redaction, assignee filter/400, PI_TASK_SCOPE, and PI_TASKS overrides", async () => {
-    const projDir = path.join(tmpRoot, "proj-tasks");
+  it("serves /api/tasks exclusively from pi-ws-server ignoring stale local .pi/tasks disk files", async () => {
+    const projDir = path.join(tmpRoot, "proj-tasks-disk-ignored");
     const tasksDir = path.join(projDir, ".pi", "tasks");
     fs.mkdirSync(tasksDir, { recursive: true });
     fs.writeFileSync(
-      path.join(tasksDir, "tasks-sess1.json"),
-      JSON.stringify({
-        nextId: 5,
-        tasks: [
-          { id: "1", subject: "Merge PR", description: "SECRET_DESC", status: "pending", assignee: "user", blockedBy: [] },
-          { id: "2", subject: "Run tests", description: "PRIVATE", status: "in_progress", assignee: "llm", blockedBy: ["1"] },
-          { id: "3", subject: "Done item", status: "completed", assignee: "llm", blockedBy: [] },
-          { id: "4", subject: "Removed", status: "deleted", assignee: "user", blockedBy: [] },
+      path.join(tasksDir, "tasks-stale.json"),
+      JSON.stringify({ nextId: 2, tasks: [{ id: "99", subject: "Stale disk task", status: "pending", assignee: "llm", blockedBy: [] }] }),
+    );
+
+    const liveTasks = [
+      { id: "1", subject: "Merge PR", description: "SECRET_DESC", status: "pending", assignee: "user", blockedBy: [], sessionId: "remote-sess1", project: "/home/dev/repo", cname: "remote-worker" } as any,
+      { id: "2", subject: "Run tests", description: "PRIVATE", status: "in_progress", assignee: "llm", blockedBy: ["1"], sessionId: "remote-sess1", project: "/home/dev/repo", cname: "remote-worker" } as any,
+      { id: "3", subject: "Done item", status: "completed", assignee: "llm", blockedBy: [], sessionId: "remote-sess1", project: "/home/dev/repo" },
+      { id: "4", subject: "Removed", status: "deleted", assignee: "user", blockedBy: [], sessionId: "remote-sess1", project: "/home/dev/repo" },
+    ];
+
+    const router = createPidashApiRouter(
+      makeBaseDeps(tmpRoot, {
+        fetchLiveTasks: async () => liveTasks,
+      }),
+    );
+    const res = await invokeRouter(router, { urlPath: `/api/tasks?cwd=${encodeURIComponent(projDir)}&session=remote-sess1` });
+    assert.equal(res.response.statusCode, 200);
+    const body = res.response.json();
+    assert.equal(body.total, 3);
+    assert.equal(body.open, 2);
+    assert.equal(body.userPending, 1);
+    assert.equal(res.response.bodyText.includes("Stale disk task"), false);
+    assert.equal(res.response.bodyText.includes("SECRET_DESC"), false);
+    assert.equal(body.tasks[0].cname, "remote-worker");
+  });
+
+  it("filters /api/tasks by assignee/project/session while rejecting invalid params", async () => {
+    const router = createPidashApiRouter(
+      makeBaseDeps(tmpRoot, {
+        getLiveTasks: () => [
+          { id: "1", subject: "User task", status: "pending", assignee: "user", blockedBy: [], sessionId: "s1", project: "proj-a" },
+          { id: "2", subject: "LLM task", status: "in_progress", assignee: "llm", blockedBy: [], sessionId: "s2", project: "proj-b" },
         ],
       }),
     );
-    fs.writeFileSync(
-      path.join(tasksDir, "tasks.json"),
-      JSON.stringify({ nextId: 2, tasks: [{ id: "1", subject: "Shared task", status: "pending", assignee: "llm", blockedBy: [] }] }),
+    const byAssignee = (await invokeRouter(router, { urlPath: "/api/tasks?assignee=user" })).response.json();
+    assert.equal(byAssignee.total, 1);
+    assert.equal(byAssignee.tasks[0].subject, "User task");
+
+    const byProject = (await invokeRouter(router, { urlPath: "/api/tasks?project=proj-b" })).response.json();
+    assert.equal(byProject.total, 1);
+    assert.equal(byProject.tasks[0].sessionId, "s2");
+
+    assert.equal((await invokeRouter(router, { urlPath: "/api/tasks?assignee=admin" })).response.statusCode, 400);
+    assert.equal((await invokeRouter(router, { urlPath: "/api/tasks?session=../escape" })).response.statusCode, 400);
+  });
+
+  it("redacts host paths on /api/tasks for non-loopback remote callers", async () => {
+    const router = createPidashApiRouter(
+      makeBaseDeps(tmpRoot, {
+        getBind: () => "0.0.0.0",
+        getLiveTasks: () => [
+          { id: "1", subject: "Remote visible", status: "pending", assignee: "llm", blockedBy: [], sessionId: "s1", project: "/home/secret/my-repo" },
+        ],
+      }),
     );
-
-    const router = createPidashApiRouter(makeBaseDeps(tmpRoot));
-    const res = await invokeRouter(router, { urlPath: `/api/tasks?cwd=${encodeURIComponent(projDir)}&session=sess1` });
+    const res = await invokeRouter(router, {
+      urlPath: "/api/tasks",
+      remoteAddress: "192.168.1.44",
+      host: "192.168.1.10:19190",
+    });
     assert.equal(res.response.statusCode, 200);
-    assert.equal(res.response.json().open, 2);
-    assert.equal(res.response.json().userPending, 1);
-    assert.equal(res.response.bodyText.includes("SECRET_DESC"), false);
+    const body = res.response.json();
+    assert.equal("cwd" in body, false);
+    assert.equal(body.tasks[0].project, "my-repo");
+    assert.equal(res.response.bodyText.includes("/home/secret"), false);
+  });
 
-    const filtered = (await invokeRouter(router, { urlPath: `/api/tasks?cwd=${encodeURIComponent(projDir)}&session=sess1&assignee=user` })).response.json();
-    assert.equal(filtered.total, 1);
-    assert.equal((await invokeRouter(router, { urlPath: `/api/tasks?cwd=${encodeURIComponent(projDir)}&assignee=admin` })).response.statusCode, 400);
-
-    const sharedRouter = createPidashApiRouter(makeBaseDeps(tmpRoot, { env: { PI_TASK_SCOPE: "project" } }));
-    const shared = (await invokeRouter(sharedRouter, { urlPath: `/api/tasks?cwd=${encodeURIComponent(projDir)}&session=sess1` })).response.json();
-    assert.equal(shared.tasks[0].subject, "Shared task");
-    assert.equal(shared.tasks[0].sessionId, null);
-
-    const customPath = path.join(tmpRoot, "custom-tasks.json");
-    fs.writeFileSync(customPath, JSON.stringify({ nextId: 2, tasks: [{ id: "1", subject: "Custom", status: "pending", assignee: "user", blockedBy: [] }] }));
-    const customRouter = createPidashApiRouter(makeBaseDeps(tmpRoot, { env: { PI_TASKS: customPath } }));
-    assert.equal((await invokeRouter(customRouter, { urlPath: `/api/tasks?cwd=${encodeURIComponent(projDir)}` })).response.json().tasks[0].subject, "Custom");
-
-    const offRouter = createPidashApiRouter(makeBaseDeps(tmpRoot, { env: { PI_TASKS: "off" } }));
-    assert.equal((await invokeRouter(offRouter, { urlPath: `/api/tasks?cwd=${encodeURIComponent(projDir)}` })).response.json().total, 0);
+  it("falls back to cached pi-ws-server task snapshots when live RPC fails", async () => {
+    const router = createPidashApiRouter(
+      makeBaseDeps(tmpRoot, {
+        fetchLiveTasks: async () => {
+          throw new Error("hub reconnecting");
+        },
+        getLiveTasks: () => [
+          { id: "7", subject: "Cached hub task", status: "in_progress", assignee: "llm", blockedBy: [], sessionId: "podman-1" },
+        ],
+      }),
+    );
+    const res = await invokeRouter(router, { urlPath: "/api/tasks" });
+    assert.equal(res.response.statusCode, 200);
+    assert.equal(res.response.json().tasks[0].subject, "Cached hub task");
   });
 
   it("serves running sync+async /api/agents and /api/crons without leaking private task/output text", async () => {

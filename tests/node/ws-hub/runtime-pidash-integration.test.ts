@@ -1442,4 +1442,52 @@ describe("pi-ws-server runtime-handler <-> pidash-server real contract (#1893)",
       ["fresh-peer"],
     );
   });
+
+  it("routes PiDash /api/tasks exclusively through pi-ws-server for sandboxed peers without local disk files", async () => {
+    const { dir, wsServer, pidash } = await startStack();
+    // Write a stale local .pi/tasks file to prove PiDash ignores host disk completely.
+    const staleDir = path.join(dir, ".pi", "tasks");
+    fs.mkdirSync(staleDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(staleDir, "tasks-stale-host.json"),
+      JSON.stringify({ nextId: 2, tasks: [{ id: "99", subject: "Stale host file", status: "pending", assignee: "llm", blockedBy: [] }] }),
+    );
+
+    const peerTasks: Array<Record<string, unknown>> = [
+      { id: "1", subject: "Build remote artifact", description: "SECRET_BODY", status: "in_progress", assignee: "llm", blockedBy: [] },
+      { id: "2", subject: "Approve deploy", status: "pending", assignee: "user", blockedBy: ["1"] },
+    ];
+    const peer = createWsHubClient({
+      url: `ws://127.0.0.1:${wsServer.port}/ws/peer`,
+      hello: {
+        sessionId: "remote-peer-task-1",
+        project: "remote-proj",
+        cwd: "/sandbox/nonexistent-workspace",
+        cname: "sandbox-worker",
+        capabilities: ["session", "task"],
+      },
+      reconnect: false,
+    });
+    cleanups.push(() => peer.close());
+    peer.handleRpc("task", "list", () => ({ tasks: peerTasks }));
+    const welcomed = new Promise<void>((res) => { peer.onWelcome(() => res()); });
+    peer.connect();
+    await welcomed;
+    peer.emitEvent("task", "task.changed", { sessionId: "remote-peer-task-1", action: "snapshot", tasks: peerTasks }, "remote-peer-task-1");
+
+    const res = await httpJson(pidash.port, `/api/tasks?cwd=${encodeURIComponent(dir)}&project=remote-proj`);
+    assert.equal(res.status, 200);
+    assert.equal(res.body.total, 2);
+    assert.equal(res.body.open, 2);
+    assert.equal(res.body.userPending, 1);
+    assert.deepEqual(
+      res.body.tasks.map((t: any) => ({ id: t.id, subject: t.subject, sessionId: t.sessionId, cname: t.cname })),
+      [
+        { id: "1", subject: "Build remote artifact", sessionId: "remote-peer-task-1", cname: "sandbox-worker" },
+        { id: "2", subject: "Approve deploy", sessionId: "remote-peer-task-1", cname: "sandbox-worker" },
+      ],
+    );
+    assert.equal(JSON.stringify(res.body).includes("Stale host file"), false);
+    assert.equal(JSON.stringify(res.body).includes("SECRET_BODY"), false);
+  });
 });
