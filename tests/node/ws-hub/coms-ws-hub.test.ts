@@ -1180,23 +1180,26 @@ describe("COMS & Confirm bridge over pi-ws-server (#1891)", () => {
     );
   });
 
-  it("completes hello -> welcome with PI_COMS_CONTAINER_NAME when bearer token pins machine (#1918)", async () => {
-    const tmp = makeTmpDir("coms-ws-podman-machine-");
+  async function connectRegisteredWsHubPeer(opts: {
+    tmpPrefix: string;
+    sessionId: string;
+    tokenLabel: string;
+    tokenMachine: string;
+    containerName?: string;
+  }): Promise<{ client: WsHubClient; welcome: any; record: any }> {
+    const tmp = makeTmpDir(opts.tmpPrefix);
     const server = await startServer();
-    const containerName = "pi-peer-demo-worker-1918";
-    const sessionId = "podman-peer-1918";
-    assert.notEqual(containerName, os.hostname());
-
     const minted = server.tokenStore.mint({
       role: "peer",
-      label: "podman:worker@demo",
-      machine: containerName,
+      label: opts.tokenLabel,
+      machine: opts.tokenMachine,
     });
 
     const envKeys = [
       "PI_WS_URL",
       "PI_WS_TOKEN",
       "PI_COMS_CONTAINER_NAME",
+      "PI_PODMAN_PEER",
       "PI_COMS_SUPERVISED_PEER",
       "PI_SUBAGENT_CHILD",
       "PI_ONESHOT",
@@ -1224,7 +1227,9 @@ describe("COMS & Confirm bridge over pi-ws-server (#1891)", () => {
 
     process.env.PI_WS_URL = `ws://127.0.0.1:${server.port}/ws/peer`;
     process.env.PI_WS_TOKEN = minted.token;
-    process.env.PI_COMS_CONTAINER_NAME = containerName;
+    if (opts.containerName === undefined) delete process.env.PI_COMS_CONTAINER_NAME;
+    else process.env.PI_COMS_CONTAINER_NAME = opts.containerName;
+    delete process.env.PI_PODMAN_PEER;
     process.env.PI_COMS_SUPERVISED_PEER = "1";
     delete process.env.PI_SUBAGENT_CHILD;
     delete process.env.PI_ONESHOT;
@@ -1252,19 +1257,65 @@ describe("COMS & Confirm bridge over pi-ws-server (#1891)", () => {
         hasUI: false,
         mode: "rpc",
         ui: { notify: () => {} },
-        sessionManager: { getSessionId: () => sessionId },
+        sessionManager: { getSessionId: () => opts.sessionId },
       },
     );
 
     const { client, welcome } = await connected;
-    assert.equal(welcome.sessionId, sessionId);
-    assert.equal(client.isConnected(), true);
-
     const sessionsRes = await httpJson(server.port, "GET", "/api/sessions");
     assert.equal(sessionsRes.status, 200);
-    const record = (sessionsRes.body?.sessions ?? []).find((s: any) => s.sessionId === sessionId);
-    assert.ok(record, "connected Podman peer should appear in /api/sessions");
+    const record = (sessionsRes.body?.sessions ?? []).find((s: any) => s.sessionId === opts.sessionId);
+    assert.ok(record, `connected peer ${opts.sessionId} should appear in /api/sessions`);
+    return { client, welcome, record };
+  }
+
+  it("completes hello -> welcome with PI_COMS_CONTAINER_NAME when bearer token pins machine (#1918)", async () => {
+    const containerName = "pi-peer-demo-worker-1918";
+    const sessionId = "podman-peer-1918";
+    assert.notEqual(containerName, os.hostname());
+
+    const { client, welcome, record } = await connectRegisteredWsHubPeer({
+      tmpPrefix: "coms-ws-podman-machine-",
+      sessionId,
+      tokenLabel: "podman:worker@demo",
+      tokenMachine: containerName,
+      containerName,
+    });
+
+    assert.equal(welcome.sessionId, sessionId);
+    assert.equal(client.isConnected(), true);
     assert.equal(record.machine, containerName);
     assert.equal(record.backend, "podman");
+  });
+
+  it("falls back to os.hostname() and native backend when PI_COMS_CONTAINER_NAME is unset (#1918)", async () => {
+    const sessionId = "native-peer-unset-1918";
+    const { client, welcome, record } = await connectRegisteredWsHubPeer({
+      tmpPrefix: "coms-ws-native-unset-",
+      sessionId,
+      tokenLabel: "native:worker@unset",
+      tokenMachine: os.hostname(),
+    });
+
+    assert.equal(welcome.sessionId, sessionId);
+    assert.equal(client.isConnected(), true);
+    assert.equal(record.machine, os.hostname());
+    assert.equal(record.backend, "native");
+  });
+
+  it("falls back to os.hostname() and native backend when PI_COMS_CONTAINER_NAME is whitespace-only (#1918)", async () => {
+    const sessionId = "native-peer-whitespace-1918";
+    const { client, welcome, record } = await connectRegisteredWsHubPeer({
+      tmpPrefix: "coms-ws-native-whitespace-",
+      sessionId,
+      tokenLabel: "native:worker@whitespace",
+      tokenMachine: os.hostname(),
+      containerName: "   \t  ",
+    });
+
+    assert.equal(welcome.sessionId, sessionId);
+    assert.equal(client.isConnected(), true);
+    assert.equal(record.machine, os.hostname());
+    assert.equal(record.backend, "native");
   });
 });
