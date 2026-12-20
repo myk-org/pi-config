@@ -1879,6 +1879,96 @@ export async function syncConfigBundleToRemote(
   }
 }
 
+export interface RemotePodmanLaunchScriptOptions {
+  containerName: string;
+  podmanImage: string;
+  cpus: number;
+  memory: string;
+  pidsLimit: number;
+  envFile: string;
+  workspaceDir: string;
+  agentDir: string;
+  piArgs: readonly string[];
+  probeUrl: string;
+  hubLeaseMs: number;
+}
+
+/**
+ * Build the POSIX `/bin/sh` launch script for a remote Podman COMS peer.
+ * Mirrors `buildPodmanRunArgs` in `scripts/podman-peer-image.mjs`:
+ * - Non-root SSH users (rootless Podman): maps host UID/GID to container `peer` (1000:1000) via
+ *   `--userns=keep-id:uid=1000,gid=1000` so UID 1000 can read mode-700 `agent-dir` and mode-600 `auth.json`.
+ * - Root SSH users (rootful Podman, where `keep-id` is unsupported): `chown -hR 1000:1000` the
+ *   remote agent dir and workspace before launch so container UID 1000 owns the bind mounts.
+ * - Enforcing SELinux hosts: disables container label confinement (`--security-opt label=disable`)
+ *   without relabeling host paths (`:Z`/`:z`).
+ */
+export function buildRemotePodmanLaunchScript(opts: RemotePodmanLaunchScriptOptions): string {
+  const safeLeaseMs = Math.max(1_000, Math.floor(opts.hubLeaseMs));
+  const podmanWatchdogBody = [
+    "probe_hub() {",
+    '  if command -v curl >/dev/null 2>&1; then curl -fsS --max-time 4 "$1" >/dev/null 2>&1;',
+    '  elif command -v wget >/dev/null 2>&1; then wget -qO- -T 4 "$1" >/dev/null 2>&1;',
+    '  elif command -v python3 >/dev/null 2>&1; then python3 -c "import sys,urllib.request;urllib.request.urlopen(sys.argv[1],timeout=4).read()" "$1" >/dev/null 2>&1;',
+    '  elif command -v node >/dev/null 2>&1; then node -e "fetch(process.argv[1],{signal:AbortSignal.timeout(4000)}).then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))" "$1" >/dev/null 2>&1;',
+    "  else return 127; fi",
+    "}",
+    "fail_since=0; backoff=2",
+    'while podman inspect -f "{{.State.Running}}" -- "$1" 2>/dev/null | grep -q true; do',
+    '  if probe_hub "$2"; then',
+    "    fail_since=0; backoff=2; sleep 15",
+    "  else",
+    "    now=$(date +%s)",
+    '    [ "$fail_since" -eq 0 ] && fail_since=$now',
+    '    if [ $((now - fail_since)) -ge "$3" ]; then',
+    '      podman rm -f -- "$1" >/dev/null 2>&1 || true',
+    "      exit 0",
+    "    fi",
+    '    sleep "$backoff"',
+    "    backoff=$((backoff * 2))",
+    '    [ "$backoff" -gt 30 ] && backoff=30',
+    "  fi",
+    "done",
+  ].join("\n");
+
+  const quotedContainer = shellQuotePosix(opts.containerName);
+  const quotedImage = shellQuotePosix(opts.podmanImage);
+  const quotedAgentDir = shellQuotePosix(opts.agentDir);
+  const quotedWorkspaceDir = shellQuotePosix(opts.workspaceDir);
+
+  return [
+    "set -eu",
+    `ENV_FILE=${shellQuotePosix(opts.envFile)}`,
+    `trap 'rm -f -- "$ENV_FILE"' EXIT`,
+    `if ! podman image exists ${quotedImage} >/dev/null 2>&1; then`,
+    `  printf 'Podman image %s not found on remote host. Build with: podman build -t %s -f Containerfile.peer --build-arg PI_VERSION=%s .\\n' ${quotedImage} ${quotedImage} ${shellQuotePosix(MIN_PI_VERSION)} >&2`,
+    `  exit 1`,
+    `fi`,
+    `podman rm -f -- ${quotedContainer} >/dev/null 2>&1 || true`,
+    `set -- --init --cpus ${shellQuotePosix(String(opts.cpus))} --memory ${shellQuotePosix(opts.memory)} --pids-limit ${shellQuotePosix(String(opts.pidsLimit))}`,
+    `if [ "$(id -u)" -ne 0 ]; then`,
+    `  set -- "$@" --userns=keep-id:uid=1000,gid=1000`,
+    `else`,
+    `  chown -hR 1000:1000 -- ${quotedAgentDir} ${quotedWorkspaceDir}`,
+    `fi`,
+    `if [ -r /sys/fs/selinux/enforce ] && [ "$(cat /sys/fs/selinux/enforce 2>/dev/null || true)" = "1" ]; then`,
+    `  set -- "$@" --security-opt label=disable`,
+    `fi`,
+    `CID=$(podman run -d --name ${quotedContainer} "$@" ` +
+      `--env-file "$ENV_FILE" ` +
+      `-v ${shellQuotePosix(`${opts.workspaceDir}:/workspace:rw`)} ` +
+      `-v ${shellQuotePosix(`${opts.agentDir}:${PODMAN_CONTAINER_AGENT_DIR}:rw`)} ` +
+      `-w /workspace ${quotedImage} ` +
+      `pi ${opts.piArgs.map(shellQuotePosix).join(" ")})`,
+    `rm -f -- "$ENV_FILE"`,
+    // Arm detached orphan lease watchdog on the remote host to remove the container if hub stays unreachable past hubLeaseMs
+    `WATCH_URL=${shellQuotePosix(opts.probeUrl)}`,
+    `LEASE_SEC=$(( (${safeLeaseMs} + 999) / 1000 ))`,
+    `nohup /bin/sh -c ${shellQuotePosix(podmanWatchdogBody)} _ ${quotedContainer} "$WATCH_URL" "$LEASE_SEC" </dev/null >/dev/null 2>&1 &`,
+    `printf "REMOTE_PID=%s\\n" "$!"`,
+  ].join("\n");
+}
+
 export interface SpawnRemotePeerArgs {
   cname: string;
   project: string;
@@ -2179,54 +2269,19 @@ export async function spawnRemoteSupervisedPeer(args: SpawnRemotePeerArgs): Prom
         if (args.provider && args.model) {
           piArgs.push("--provider", args.provider, "--model", args.model);
         }
-        const podmanWatchdogBody = [
-          "probe_hub() {",
-          '  if command -v curl >/dev/null 2>&1; then curl -fsS --max-time 4 "$1" >/dev/null 2>&1;',
-          '  elif command -v wget >/dev/null 2>&1; then wget -qO- -T 4 "$1" >/dev/null 2>&1;',
-          '  elif command -v python3 >/dev/null 2>&1; then python3 -c "import sys,urllib.request;urllib.request.urlopen(sys.argv[1],timeout=4).read()" "$1" >/dev/null 2>&1;',
-          '  elif command -v node >/dev/null 2>&1; then node -e "fetch(process.argv[1],{signal:AbortSignal.timeout(4000)}).then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))" "$1" >/dev/null 2>&1;',
-          "  else return 127; fi",
-          "}",
-          "fail_since=0; backoff=2",
-          'while podman inspect -f "{{.State.Running}}" -- "$1" 2>/dev/null | grep -q true; do',
-          '  if probe_hub "$2"; then',
-          "    fail_since=0; backoff=2; sleep 15",
-          "  else",
-          "    now=$(date +%s)",
-          '    [ "$fail_since" -eq 0 ] && fail_since=$now',
-          '    if [ $((now - fail_since)) -ge "$3" ]; then',
-          '      podman rm -f -- "$1" >/dev/null 2>&1 || true',
-          "      exit 0",
-          "    fi",
-          '    sleep "$backoff"',
-          "    backoff=$((backoff * 2))",
-          '    [ "$backoff" -gt 30 ] && backoff=30',
-          "  fi",
-          "done",
-        ].join("\n");
-        const launchPodmanScript = [
-          "set -eu",
-          `ENV_FILE=${shellQuotePosix(absRemoteEnvFile)}`,
-          `trap 'rm -f -- "$ENV_FILE"' EXIT`,
-          `if ! podman image exists ${shellQuotePosix(podmanImage)} >/dev/null 2>&1; then`,
-          `  printf 'Podman image %s not found on remote host. Build with: podman build -t %s -f Containerfile.peer --build-arg PI_VERSION=%s .\\n' ${shellQuotePosix(podmanImage)} ${shellQuotePosix(podmanImage)} ${shellQuotePosix(MIN_PI_VERSION)} >&2`,
-          `  exit 1`,
-          `fi`,
-          `podman rm -f -- ${shellQuotePosix(containerName!)} >/dev/null 2>&1 || true`,
-          `CID=$(podman run -d --name ${shellQuotePosix(containerName!)} ` +
-            `--cpus ${shellQuotePosix(String(cpus))} --memory ${shellQuotePosix(memory)} --pids-limit ${shellQuotePosix(String(pidsLimit))} ` +
-            `--env-file "$ENV_FILE" ` +
-            `-v ${shellQuotePosix(`${absRemoteWorkspace}:/workspace:rw`)} ` +
-            `-v ${shellQuotePosix(`${absRemoteAgentDir}:${PODMAN_CONTAINER_AGENT_DIR}:rw`)} ` +
-            `-w /workspace ${shellQuotePosix(podmanImage)} ` +
-            `pi ${piArgs.map(shellQuotePosix).join(" ")})`,
-          `rm -f -- "$ENV_FILE"`,
-          // Arm detached orphan lease watchdog on the remote host to remove the container if hub stays unreachable past hubLeaseMs
-          `WATCH_URL=${shellQuotePosix(hubTarget.probeUrl)}`,
-          `LEASE_SEC=$(( (${hubLeaseMs} + 999) / 1000 ))`,
-          `nohup /bin/sh -c ${shellQuotePosix(podmanWatchdogBody)} _ ${shellQuotePosix(containerName!)} "$WATCH_URL" "$LEASE_SEC" </dev/null >/dev/null 2>&1 &`,
-          `printf "REMOTE_PID=%s\\n" "$!"`,
-        ].join("\n");
+        const launchPodmanScript = buildRemotePodmanLaunchScript({
+          containerName: containerName!,
+          podmanImage,
+          cpus,
+          memory,
+          pidsLimit,
+          envFile: absRemoteEnvFile,
+          workspaceDir: absRemoteWorkspace,
+          agentDir: absRemoteAgentDir,
+          piArgs,
+          probeUrl: hubTarget.probeUrl,
+          hubLeaseMs,
+        });
         launchedContainerName = containerName;
         const launchRes = await runSsh(machine, "/bin/sh", `${launchPodmanScript}\n`, 60_000);
         envFileWritten = false;

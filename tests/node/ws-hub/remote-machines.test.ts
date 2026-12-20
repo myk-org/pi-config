@@ -4,6 +4,7 @@
 
 import { afterEach, describe, it } from "node:test";
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import * as fs from "node:fs";
 import * as http from "node:http";
 import type { IncomingMessage, ServerResponse } from "node:http";
@@ -23,6 +24,7 @@ import {
   type RemoteMachineRecord,
 } from "../../../extensions/shared/remote-machines.ts";
 import {
+  buildRemotePodmanLaunchScript,
   formatPodmanEnvFile,
   spawnRemoteSupervisedPeer,
 } from "../../../extensions/coms/coms-peers.ts";
@@ -895,5 +897,85 @@ describe("remote-machines security & lifecycle regressions (#1895)", () => {
     assert.equal(revokedOnFail, true);
     assert.equal(removedContainerOnFail, true);
     assert.ok(buildMachineSshCommand(machine, { includeIdentityFile: true }).startsWith("ssh -F /dev/null "));
+  });
+
+  it("buildRemotePodmanLaunchScript applies keep-id userns mapping for non-root SSH users and chown 1000:1000 for root SSH users", () => {
+    const tmp = makeTmpDir("pi-rm-podman-uid-");
+    const agentDir = path.join(tmp, "agent");
+    const workspaceDir = path.join(tmp, "workspace");
+    const envFile = path.join(tmp, "peer.env");
+    fs.mkdirSync(agentDir, { mode: 0o700 });
+    fs.writeFileSync(path.join(agentDir, "auth.json"), '{"apiKey":"secret"}\n', { mode: 0o600 }); // pragma: allowlist secret
+    fs.mkdirSync(workspaceDir, { mode: 0o755 });
+
+    const script = buildRemotePodmanLaunchScript({
+      containerName: "pi-peer-demo-worker-12345678",
+      podmanImage: "localhost/pi-peer:latest",
+      cpus: 4,
+      memory: "4g",
+      pidsLimit: 512,
+      envFile,
+      workspaceDir,
+      agentDir,
+      piArgs: ["--mode", "rpc", "--coms", "--cname", "worker", "--project", "demo"],
+      probeUrl: "http://10.0.0.1:19192/api/health",
+      hubLeaseMs: 60_000,
+    });
+
+    const runWithSimulatedUid = (simulatedUid: string) => {
+      const binDir = path.join(tmp, `bin-${simulatedUid}`);
+      const logFile = path.join(tmp, `calls-${simulatedUid}.log`);
+      fs.mkdirSync(binDir, { recursive: true });
+      fs.writeFileSync(envFile, "PI_WS_TOKEN=tok\n", { mode: 0o600 });
+      fs.writeFileSync(
+        path.join(binDir, "id"),
+        `#!/bin/sh\necho ${simulatedUid}\n`,
+        { mode: 0o755 },
+      );
+      fs.writeFileSync(
+        path.join(binDir, "chown"),
+        `#!/bin/sh\nprintf 'CHOWN:%s\\n' "$*" >> ${JSON.stringify(logFile)}\n`,
+        { mode: 0o755 },
+      );
+      fs.writeFileSync(
+        path.join(binDir, "podman"),
+        [
+          "#!/bin/sh",
+          'case "$1" in',
+          "  image|rm) exit 0 ;;",
+          "  inspect) exit 1 ;;",
+          "  run)",
+          `    printf 'PODMAN:%s\\n' "$*" >> ${JSON.stringify(logFile)}`,
+          "    echo fake-cid-123",
+          "    exit 0 ;;",
+          "esac",
+          "exit 0",
+        ].join("\n") + "\n",
+        { mode: 0o755 },
+      );
+
+      execFileSync("/bin/sh", [], {
+        input: `${script}\n`,
+        encoding: "utf8",
+        env: { ...process.env, PATH: `${binDir}:${process.env.PATH || "/usr/bin:/bin"}` },
+      });
+      return fs.readFileSync(logFile, "utf8").trim().split("\n");
+    };
+
+    // Non-root SSH user (rootless Podman): maps host user to container UID/GID 1000 via keep-id, no chown
+    const nonRootCalls = runWithSimulatedUid("1001");
+    assert.equal(nonRootCalls.some((l) => l.startsWith("CHOWN:")), false);
+    const nonRootPodman = nonRootCalls.find((l) => l.startsWith("PODMAN:")) ?? "";
+    assert.ok(nonRootPodman.includes("--init"));
+    assert.ok(nonRootPodman.includes("--userns=keep-id:uid=1000,gid=1000"));
+    assert.ok(nonRootPodman.includes(`${agentDir}:/home/peer/.pi/agent:rw`));
+
+    // Root SSH user (rootful Podman): omits keep-id and chowns agent-dir + workspace to 1000:1000 before podman run
+    const rootCalls = runWithSimulatedUid("0");
+    const chownIdx = rootCalls.findIndex((l) => l.startsWith("CHOWN:"));
+    const podmanIdx = rootCalls.findIndex((l) => l.startsWith("PODMAN:"));
+    assert.ok(chownIdx >= 0 && podmanIdx > chownIdx);
+    assert.equal(rootCalls[chownIdx], `CHOWN:-hR 1000:1000 -- ${agentDir} ${workspaceDir}`);
+    assert.ok(!rootCalls[podmanIdx].includes("--userns=keep-id"));
   });
 });
