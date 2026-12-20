@@ -3371,6 +3371,7 @@ const REMOTE_EXEC_REASON = "\u26d4 Remote script execution is forbidden. Downloa
 const REMOTE_PIPE_SHELL_RE = /\b(curl|wget)\b.*\|(?!\|)\s*(?:sudo\s+(?:-\S+\s+)*|env\s+(?:-\S+\s+)*|uv\s+run\s+)*(?:\/\S+\/)*(ba|c|da|[akz]|fi|tc)?sh\b/;
 const REMOTE_PIPE_INTERP_RE = /\b(curl|wget)\b.*\|(?!\|)\s*(?:sudo\s+(?:-\S+\s+)*|env\s+(?:-\S+\s+)*|uv\s+run\s+)*(?:\/\S+\/)*(python[23]?|perl|ruby|node|deno|bun)\b/;
 const REMOTE_PIPE_INTERP_BROAD_RE = /\b(curl|wget)\b[\s\S]*\|(?!\|)[\s\S]*\b(python[23]?|perl|ruby|node|deno|bun)\b/;
+const REMOTE_PIPE_SHELL_BROAD_RE = /\b(curl|wget)\b[\s\S]*\|(?!\|)[\s\S]*(?:\b(?:ba|c|da|[akz]|fi|tc)?sh\b|\bsource\b|(?:^|[\s;(&{])\.\s)/;
 const REMOTE_PROCSUB_CMD_RE = /\b(?:(?:ba|c|da|[akz]|fi|tc)?sh|python[23]?|perl|ruby|node|deno|bun)\b.*<\((?:"[^"]*"|'[^']*'|[^)"'])*\b(curl|wget)\b/;
 const REMOTE_PROCSUB_SRC_RE = /\bsource\s+<\((?:"[^"]*"|'[^']*'|[^)"'])*\b(curl|wget)\b/;
 const REMOTE_PROCSUB_DOT_RE = /(?:^|[\s;&|])\.\s+<\((?:"[^"]*"|'[^']*'|[^)"'])*\b(curl|wget)\b/;
@@ -3440,6 +3441,20 @@ const SAFE_PIPE_INTERPRETERS = new Set([
   "deno",
   "bun",
 ]);
+const PIPE_SHELL_BINS = new Set([
+  "sh",
+  "bash",
+  "dash",
+  "ash",
+  "ksh",
+  "zsh",
+  "csh",
+  "tcsh",
+  "fish",
+  "source",
+  ".",
+]);
+const SHELL_PARAM_START_RE = /[a-zA-Z_@#?*!0-9${-]/;
 const HARMLESS_SINGLE_REDIRS = new Set([
   "2>&1",
   "1>&2",
@@ -3468,16 +3483,27 @@ const UNSAFE_INLINE_SCRIPT_PATTERNS: readonly RegExp[] = [
   /\bnew\s+function\s*\(/i,
   /\bfunction\s*\([^){]*\)\s*(?!\{)/i,
   /\.function\b/i,
-  /\.constructor\b/i,
+  /\bconstructor\b/i,
+  /['"]\s*\]\s*\(/i,
+  /\[\s*['"][^'"]*['"]\s*\+/i,
+  /\[\s*['"]function['"]\s*\]/i,
+  /\b(?:__proto__|prototype)\b/i,
+  /\bobject\.getprototypeof\s*\(/i,
+  /\bstring\.fromcharcode\b/i,
   /['"](?:node:)?vm['"]/i,
   /\bvm\.(?:runin\w*|script|compilefunction|sourcetextmodule)\b/i,
   /\brunin(?:this|new)?context\b/i,
   /\bchild_process\b/i,
   /\bworker_threads\b/i,
   /\bnew\s+worker\s*\(/i,
-  /\b(?:execsync|spawnsync|execfile|execfilesync|fork|spawn)\s*\(/i,
+  /\b(?:execsync|spawnsync|execfile|execfilesync|fork|syscall)\s*(?:\(|['"$%])/i,
+  /\bspawn\s*(?:\(|['"$%])/i,
+  /\b(?:kernel|process|pty|os|bun)\.spawn\b/i,
   /\bimport\s*\(/i,
   /\brequire\s*\(\s*(?!['"](?:node:)?(?:fs|path|url|util|querystring|crypto|zlib|stream|buffer|readline|string_decoder)['"]\s*\))/i,
+  /\brequire\s+['"$%]/i,
+  /\brequire_relative\b/i,
+  /(?<!\.)\bload\s*(?:\(|['"$%])/i,
   /\b(?:globalthis|global|window)\s*\[/i,
   /\bprocess\.(?:binding|dlopen|mainmodule)\b/i,
   /\breflect\.(?:apply|construct|get)\b/i,
@@ -3486,13 +3512,12 @@ const UNSAFE_INLINE_SCRIPT_PATTERNS: readonly RegExp[] = [
   /\bimport\s+(?:[\w.]+\s*(?:as\s+\w+\s*)?,\s*)*(?:os|subprocess|importlib|pty|ctypes|runpy|code|shlex|pipes|commands)\b/i,
   /\bfrom\s+(?:os|subprocess|importlib|pty|ctypes|runpy|code)\b/i,
   /\bos\.(?:system|popen|exec\w*|spawn\w*)\b/i,
-  /\bsystem\s*(?:\(|['"$])/i,
-  /\bpopen\s*\(/i,
-  /\bsyscall\s*\(/i,
-  /\bopen\s*\(\s*['"]\s*\|/i,
-  /\bopen\s*\([^)]*,\s*['"]\s*\|/i,
-  /\bopen\s*\([^)]*\|\s*['"]/i,
-  /\bopen\s*\([^)]*,\s*['"](?:-\||\|-)['"]/i,
+  /\bsystem\s*(?:\(|['"$%])/i,
+  /\b(?:popen|popen2|popen2e|popen3|open3|capture2|capture2e|capture3)\b/i,
+  /%x[^\w\s]/i,
+  /\bopen\s*(?:\(|\s+)[^;\n]*['"]\s*\|/i,
+  /\bopen\s*(?:\(|\s+)[^;\n]*\|\s*['"]/i,
+  /\bopen\s*(?:\(|\s+)[^;\n]*['"](?:-\||\|-)['"]/i,
   /\bqx\s*[^\w\s]/i,
   /\bkernel\.(?:system|exec|spawn|open|eval|load|require)\b/i,
   /\b(?:__send__|public_send)\b/i,
@@ -3750,6 +3775,12 @@ function tokenizeRemotePipeSegment(segment: string): PipeShellToken[] | null {
           i = close + 1;
           continue;
         }
+        if (dch === "$" && i + 1 < segment.length && SHELL_PARAM_START_RE.test(segment[i + 1])) {
+          hasShellExpansionRisk = true;
+          value += dch;
+          i += 1;
+          continue;
+        }
         if (dch === "`") {
           hasShellExpansionRisk = true;
           value += dch;
@@ -3787,6 +3818,13 @@ function tokenizeRemotePipeSegment(segment: string): PipeShellToken[] | null {
       i = close + 1;
       continue;
     }
+    if (ch === "$" && i + 1 < segment.length && SHELL_PARAM_START_RE.test(segment[i + 1])) {
+      hasToken = true;
+      hasShellExpansionRisk = true;
+      value += ch;
+      i += 1;
+      continue;
+    }
     if (ch === "`") {
       const close = scanBacktickEnd(segment, i);
       if (close === null) return null;
@@ -3811,10 +3849,16 @@ function tokenizeRemotePipeSegment(segment: string): PipeShellToken[] | null {
   return tokens;
 }
 
-function isSafeInlineScript(code: string, hasShellExpansionRisk: boolean): boolean {
+function isSafeInlineScript(code: string, hasShellExpansionRisk: boolean, interp?: string): boolean {
   if (!code.trim() || hasShellExpansionRisk) return false;
   for (const re of UNSAFE_INLINE_SCRIPT_PATTERNS) {
     if (re.test(code)) return false;
+  }
+  if (interp === "perl" && (/\bdo\s*(?:\(|['"$%])|\bdo\s+qq?\s*[^\w\s]/i.test(code) || /\brequire\b/i.test(code))) {
+    return false;
+  }
+  if (interp === "ruby" && /\brequire\b/i.test(code)) {
+    return false;
   }
   return true;
 }
@@ -3883,7 +3927,7 @@ function isSafeInlineInterpTokens(interp: string, tokens: PipeShellToken[], used
     } else {
       return false;
     }
-    if (!isSafeInlineScript(code, risk)) return false;
+    if (!isSafeInlineScript(code, risk, interp)) return false;
     while (i < tokens.length) {
       const step = isSafeNodeFlag(tokens, i);
       if (step > 0) {
@@ -3924,7 +3968,7 @@ function isSafeInlineInterpTokens(interp: string, tokens: PipeShellToken[], used
         risk = tok.hasShellExpansionRisk;
         i += 1;
       }
-      if (!isSafeInlineScript(code, risk)) return false;
+      if (!isSafeInlineScript(code, risk, interp)) return false;
       for (; i < tokens.length; i += 1) {
         if (tokens[i].hasShellExpansionRisk) return false;
       }
@@ -3965,7 +4009,7 @@ function isSafeInlineInterpTokens(interp: string, tokens: PipeShellToken[], used
 
   if (interp === "ruby") {
     if (usedUvRun) return false;
-    return isSafeDashEInterp(tokens, (toks, idx) => {
+    return isSafeDashEInterp(interp, tokens, (toks, idx) => {
       const tok = toks[idx];
       if (tok.hasShellExpansionRisk) return 0;
       const low = tok.value.toLowerCase();
@@ -3980,7 +4024,7 @@ function isSafeInlineInterpTokens(interp: string, tokens: PipeShellToken[], used
 
   if (interp === "perl") {
     if (usedUvRun) return false;
-    return isSafeDashEInterp(tokens, (toks, idx) => {
+    return isSafeDashEInterp(interp, tokens, (toks, idx) => {
       const tok = toks[idx];
       const low = tok.value.toLowerCase();
       return !tok.hasShellExpansionRisk && (low === "-l" || low === "-0777") ? 1 : 0;
@@ -4005,13 +4049,14 @@ function isSafeInlineInterpTokens(interp: string, tokens: PipeShellToken[], used
       if (codeTok !== null) return false;
       codeTok = tok;
     }
-    return codeTok !== null && isSafeInlineScript(codeTok.value, codeTok.hasShellExpansionRisk);
+    return codeTok !== null && isSafeInlineScript(codeTok.value, codeTok.hasShellExpansionRisk, interp);
   }
 
   return false;
 }
 
 function isSafeDashEInterp(
+  interp: string,
   tokens: PipeShellToken[],
   matchSafeFlag: (tokens: PipeShellToken[], idx: number) => number,
 ): boolean {
@@ -4028,13 +4073,13 @@ function isSafeDashEInterp(
     if (low === "-e") {
       if (tok.hasShellExpansionRisk || i + 1 >= tokens.length) return false;
       const codeTok = tokens[i + 1];
-      if (!isSafeInlineScript(codeTok.value, codeTok.hasShellExpansionRisk)) return false;
+      if (!isSafeInlineScript(codeTok.value, codeTok.hasShellExpansionRisk, interp)) return false;
       sawCode = true;
       i += 2;
       continue;
     }
     if (low.startsWith("-e") && tok.value.length > 2) {
-      if (!isSafeInlineScript(tok.value.slice(2), tok.hasShellExpansionRisk)) return false;
+      if (!isSafeInlineScript(tok.value.slice(2), tok.hasShellExpansionRisk, interp)) return false;
       sawCode = true;
       i += 1;
       continue;
@@ -4044,7 +4089,7 @@ function isSafeDashEInterp(
   return sawCode;
 }
 
-const INTERP_WORD_RE = /\b(?:python[23]?|perl|ruby|node|deno|bun)\b/i;
+const EXEC_TARGET_WORD_RE = /\b(?:python[23]?|perl|ruby|node|deno|bun|(?:ba|c|da|[akz]|fi|tc)?sh|source)\b/i;
 const DISALLOWED_PIPE_WRAPPERS = new Set([
   "sudo",
   "xargs",
@@ -4058,9 +4103,10 @@ const DISALLOWED_PIPE_WRAPPERS = new Set([
 ]);
 const BARE_REDIR_OP_RE = /^(?:\d*(?:<<-|<<<|<<|<>|>>|>&|<&|>\||[<>])|&>>?)$/;
 
-function hasAnyInterpToken(tokens: PipeShellToken[], fromIdx: number): boolean {
+function hasAnyExecTargetToken(tokens: PipeShellToken[], fromIdx: number): boolean {
   for (let i = fromIdx; i < tokens.length; i += 1) {
-    if (SAFE_PIPE_INTERPRETERS.has(pipeCmdBasename(tokens[i].value))) return true;
+    const base = pipeCmdBasename(tokens[i].value);
+    if (SAFE_PIPE_INTERPRETERS.has(base) || PIPE_SHELL_BINS.has(base)) return true;
   }
   return false;
 }
@@ -4127,8 +4173,8 @@ function analyzeRemotePipeInterp(cmd: string): "safe" | "unsafe" | "none" {
       const base = pipeCmdBasename(tok.value);
       if (DISALLOWED_PIPE_WRAPPERS.has(base)) {
         if (
-          hasAnyInterpToken(tokens, idx + 1) ||
-          (base === "eval" && tokens.slice(idx + 1).some((t) => INTERP_WORD_RE.test(t.value)))
+          hasAnyExecTargetToken(tokens, idx + 1) ||
+          (base === "eval" && tokens.slice(idx + 1).some((t) => EXEC_TARGET_WORD_RE.test(t.value)))
         ) {
           return "unsafe";
         }
@@ -4137,7 +4183,7 @@ function analyzeRemotePipeInterp(cmd: string): "safe" | "unsafe" | "none" {
       if (base === "command") {
         idx += 1;
         if (idx < tokens.length && tokens[idx].value.startsWith("-")) {
-          if (hasAnyInterpToken(tokens, idx + 1)) return "unsafe";
+          if (hasAnyExecTargetToken(tokens, idx + 1)) return "unsafe";
           break;
         }
         continue;
@@ -4158,7 +4204,7 @@ function analyzeRemotePipeInterp(cmd: string): "safe" | "unsafe" | "none" {
           break;
         }
         if (sawBadEnvFlag) {
-          if (hasAnyInterpToken(tokens, idx + 1) || tokens.slice(idx).some((t) => INTERP_WORD_RE.test(t.value))) {
+          if (hasAnyExecTargetToken(tokens, idx + 1) || tokens.slice(idx).some((t) => EXEC_TARGET_WORD_RE.test(t.value))) {
             return "unsafe";
           }
           break;
@@ -4186,13 +4232,13 @@ function analyzeRemotePipeInterp(cmd: string): "safe" | "unsafe" | "none" {
             break;
           }
           if (sawBadUvFlag) {
-            if (hasAnyInterpToken(tokens, idx + 1)) return "unsafe";
+            if (hasAnyExecTargetToken(tokens, idx + 1)) return "unsafe";
             break;
           }
           usedUvRun = true;
           continue;
         }
-        if (hasAnyInterpToken(tokens, idx + 1)) return "unsafe";
+        if (hasAnyExecTargetToken(tokens, idx + 1)) return "unsafe";
         break;
       }
       break;
@@ -4202,6 +4248,7 @@ function analyzeRemotePipeInterp(cmd: string): "safe" | "unsafe" | "none" {
     const cmdTok = tokens[idx];
     if (cmdTok.hasShellExpansionRisk) return "unsafe";
     const interp = pipeCmdBasename(cmdTok.value);
+    if (PIPE_SHELL_BINS.has(interp)) return "unsafe";
     if (SAFE_PIPE_INTERPRETERS.has(interp)) {
       if (sawLeadingUnstrippedRedir || sawUnsafePrefix || tokens.some((t) => t.hasUnquotedInputRedir)) {
         return "unsafe";
@@ -4232,7 +4279,10 @@ export function checkRemoteExecBlock(cmdLower: string): EnforcementResult {
       return { block: true, reason: REMOTE_EXEC_REASON };
     }
     enfLog.debug("remote_exec_allow", "safe-inline-pipe-parser");
-  } else if (REMOTE_PIPE_INTERP_BROAD_RE.test(cmdForExecCheck)) {
+  } else if (
+    REMOTE_PIPE_INTERP_BROAD_RE.test(cmdForExecCheck) ||
+    REMOTE_PIPE_SHELL_BROAD_RE.test(cmdForExecCheck)
+  ) {
     const pipeVerdict = analyzeRemotePipeInterp(cmdForExecCheck);
     if (pipeVerdict === "unsafe") {
       enfLog.debug("remote_exec_block", "pipe-interp");
