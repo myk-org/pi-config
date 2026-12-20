@@ -671,7 +671,7 @@ export function collectPeers(deps: PidashApiDeps, projectParam: string | null, c
   const now = (deps.now ?? Date.now)();
   const comsDir = deps.comsDir ?? resolveComsDir(cwd);
   const reg = new ComsRegistry(comsDir);
-  const allRows = deps.getLivePeers ? deps.getLivePeers() : reg.readRows();
+  const allRows = deps.getLivePeers ? deps.getLivePeers() : [];
   const supervisionRecords = reg.readSupervisionRecords();
 
   const normalizedProject = projectParam && projectParam !== "*" ? projectParam.trim() : null;

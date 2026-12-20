@@ -10,11 +10,6 @@ export declare const MIN_PODMAN_PIDS_LIMIT: number;
 export declare const MAX_PODMAN_PIDS_LIMIT: number;
 export declare const DEFAULT_PIDASH_PORT: number;
 export declare const DEFAULT_PIDASH_HOST: string;
-export declare const DEFAULT_PIDIFF_HOST: string;
-export declare const CONTAINER_PIDASH_BRIDGE_DIR: string;
-export declare const CONTAINER_PIDASH_BRIDGE_SOCK: string;
-export declare const CONTAINER_PIDIFF_BRIDGE_DIR: string;
-export declare const CONTAINER_PIDIFF_BRIDGE_SOCK: string;
 export declare const CONTAINER_GLOBAL_GITIGNORE_PATH: string;
 export declare const CONTAINER_HOST_QODO_DIR: string;
 export declare const MAX_SANDBOX_BACKUPS: number;
@@ -150,11 +145,11 @@ export interface PodmanRunArgsOptions {
   model?: string;
   parentSessionId?: string;
   pidashHost?: string;
-  pidiffHost?: string;
   pidashPort?: number;
-  pidashBridgeDir?: string;
-  pidiffPort?: number;
-  pidiffBridgeDir?: string;
+  wsHubPort?: number;
+  wsHubHost?: string;
+  wsHubEnabled?: boolean;
+  wsHubTokenEnv?: boolean;
   passthroughEnvKeys?: string[];
   env?: Record<string, string | undefined>;
 }
@@ -355,66 +350,6 @@ export declare function resolveHostPidashTarget(
     logger?: ReturnType<typeof createPodmanLogger>;
   },
 ): HostDaemonDialTarget;
-export declare function resolveHostPidiffTarget(
-  sourceCwd?: string,
-  opts?: {
-    projectRoots?: string[];
-    bind?: string | null;
-    homeDir?: string;
-    globalSettingsPath?: string;
-    env?: Record<string, string | undefined>;
-    fallbackPort?: number;
-    pidAliveFn?: (pid: number) => boolean;
-    execFileSync?: (...args: any[]) => any;
-    logger?: ReturnType<typeof createPodmanLogger>;
-  },
-): HostDaemonDialTarget | null;
-export declare function probeLoopbackPidiffHealth(port: number, timeoutMs?: number, host?: string): Promise<boolean>;
-export declare function resolveHostPidiffPort(
-  sourceCwd: string,
-  opts?: {
-    bind?: string | null;
-    homeDir?: string;
-    globalSettingsPath?: string;
-    env?: Record<string, string | undefined>;
-    execFileSync?: (...args: any[]) => any;
-    pidAliveFn?: (pid: number) => boolean;
-    probeHealthFn?: (port: number, host?: string) => Promise<boolean>;
-    logger?: ReturnType<typeof createPodmanLogger>;
-  },
-): Promise<number | null>;
-export declare function startHostPidiffBridge(
-  pidiffPort: number,
-  opts?: {
-    tmpDir?: string;
-    workspacePath?: string;
-    sourceCwd?: string;
-    bind?: string | null;
-    homeDir?: string;
-    globalSettingsPath?: string;
-    env?: Record<string, string | undefined>;
-    pidAliveFn?: (pid: number) => boolean;
-    execFileSync?: (...args: any[]) => any;
-    resolveTarget?: () => { host: string; port: number } | null;
-    logger?: ReturnType<typeof createPodmanLogger>;
-  },
-): Promise<{ bridgeDir: string; socketPath: string; close: () => void }>;
-export declare function startHostPidashBridge(
-  pidashPort?: number,
-  opts?: {
-    tmpDir?: string;
-    containerName?: string;
-    workspacePath?: string;
-    sourceCwd?: string;
-    bind?: string | null;
-    homeDir?: string;
-    globalSettingsPath?: string;
-    env?: Record<string, string | undefined>;
-    execFileSync?: (...args: any[]) => any;
-    resolveTarget?: () => { host: string; port: number } | null;
-    logger?: ReturnType<typeof createPodmanLogger>;
-  },
-): Promise<{ bridgeDir: string; socketPath: string; close: () => void }>;
 export declare function syncProjectPiResources(opts: {
   sandboxDir: string;
   workspaceDir: string;
@@ -478,3 +413,23 @@ export declare function resolveImageForSpawn(opts?: Record<string, any>): Resolv
 export declare function resolveImageForSpawnAsync(opts?: Record<string, any>): Promise<ResolveImageForSpawnResult>;
 export declare function runPeerImageBuildWorker(opts: Record<string, any>): { ok: boolean; skipped: boolean; targetTag: string; logPath: string; error?: string };
 export declare function isCliEntrypoint(argv1: string | undefined, moduleUrl?: string): boolean;
+export declare function isLoopbackBindAddress(bind: unknown): boolean;
+export declare function validatePodmanWsHubBind(
+  wsHubTarget: { bind: string; port: number } | null | undefined,
+): { ok: true } | { ok: false; bind: string; error: string };
+export declare function revokeHostPiWsPeerToken(
+  target: { probeHost: string; port: number } | null | undefined,
+  tokenId: string,
+): Promise<boolean>;
+export declare function requestHostPiWsPeerShutdown(
+  target: { probeHost: string; port: number } | null | undefined,
+  opts?: {
+    instanceId?: string;
+    name?: string;
+    project?: string;
+    senderSession?: string;
+    reason?: string;
+    shutdownToken?: string;
+    timeoutMs?: number;
+  },
+): Promise<{ ok: boolean; busy?: boolean; alreadyShuttingDown?: boolean; reason?: string; error?: string }>;

@@ -6,6 +6,9 @@ import { afterEach, describe, it } from "node:test";
 import { mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { withIsolatedComsEnv } from "../helpers/isolated-env.js";
+import { useTestComsHub } from "../helpers/coms-ws-hub.js";
+
+useTestComsHub();
 import type { Theme } from "@earendil-works/pi-coding-agent";
 import { visibleWidth } from "@earendil-works/pi-tui";
 import type { CompactCustomMessage, CompactMessageRenderOptions } from "../../../extensions/shared/compact-message-renderer.js";

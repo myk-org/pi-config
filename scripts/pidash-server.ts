@@ -23,6 +23,8 @@ import { createLogger } from "../extensions/shared/logger.ts";
 import type { SessionInfo, SessionSnapshotPayload } from "../extensions/shared/types.ts";
 import { createWsHubClient, type WsHubClient } from "../extensions/shared/ws-hub-client.ts";
 import { DEFAULT_PI_WS_PORT, type WsHubEventMessage } from "../extensions/shared/ws-hub-protocol.ts";
+import { wsHubPeersToRegistryRows, type RegistryEntry } from "../extensions/coms/coms-registry.ts";
+import type { RegistryRow } from "../extensions/coms/coms-registry-core.ts";
 import { loadMergedDiscordEnv } from "../extensions/pidash/discord-config.ts";
 import { resolveVoiceSttConfig } from "../extensions/pidash/discord-voice.ts";
 import { createVoiceSessionTokenStore, createVoiceTranscribeRouter } from "../extensions/pidash/voice-route.ts";
@@ -180,6 +182,8 @@ export async function startPidashServer(opts: StartPidashServerOptions = {}): Pr
   const sessionSyncAgentsMap = new Map<string, ActiveAsyncAgentInfo[]>();
   const sessionCronSnapshots = new Map<string, RuntimeCronSnapshot>();
   const sessionRepoRootMap = new Map<string, string>();
+  const liveComsPeers = new Map<string, RegistryRow>();
+  let hubHasComs = false;
   const browserRemoteAddrMap = new WeakMap<any, string>();
 
   const hubClient = createWsHubClient({
@@ -358,6 +362,7 @@ export async function startPidashServer(opts: StartPidashServerOptions = {}): Pr
     getPort: () => daemon.getPort(),
     getBind: () => listenAddress,
     getPiClients: () => piClients,
+    getLivePeers: () => [...liveComsPeers.values()],
     getBrowserCount: () => browserClients.size,
     getAsyncAgents: () => activeAsyncAgents.values(),
     getSyncAgents: () => Array.from(sessionSyncAgentsMap.values()).flat(),
@@ -608,6 +613,21 @@ export async function startPidashServer(opts: StartPidashServerOptions = {}): Pr
         }
       }
 
+      liveComsPeers.clear();
+      if (hubHasComs) {
+        try {
+          const peerSnap = await hubClient.rpc<{ peers?: Array<RegistryEntry & { project: string }> }>("coms", "peers", {});
+          const peerRows = wsHubPeersToRegistryRows(
+            (peerSnap?.peers ?? []).filter((p) => p && typeof p.coms_session_id === "string" && typeof p.name === "string"),
+          );
+          for (const row of peerRows) {
+            if (row.comsSessionId) liveComsPeers.set(row.comsSessionId, row);
+          }
+        } catch {
+          // best-effort: hub may not expose coms domain in isolated unit tests
+        }
+      }
+
       hydratedOnce = true;
       for (const resolve of hubReadyWaiters.splice(0)) resolve();
       serverLog.info("hub_hydrated", {
@@ -648,6 +668,20 @@ export async function startPidashServer(opts: StartPidashServerOptions = {}): Pr
   }
 
   function handleRuntimeEvent(ev: WsHubEventMessage): void {
+    if (ev.domain === "coms") {
+      const payload = ev.payload as any;
+      if (ev.event === "coms.peer.joined" || ev.event === "coms.peer.updated") {
+        const p = payload?.peer;
+        if (p && typeof p === "object" && typeof p.coms_session_id === "string" && typeof p.name === "string") {
+          const [row] = wsHubPeersToRegistryRows([p as RegistryEntry & { project: string }]);
+          if (row?.comsSessionId) liveComsPeers.set(row.comsSessionId, row);
+        }
+      } else if (ev.event === "coms.peer.left") {
+        const leftSid = typeof payload?.sessionId === "string" ? payload.sessionId : ev.sessionId;
+        if (leftSid) liveComsPeers.delete(leftSid);
+      }
+      return;
+    }
     if (ev.domain !== "runtime") return;
     const payload = ev.payload as any;
     const sid = ev.sessionId ?? payload?.sessionId ?? payload?.session?.sessionId;
@@ -876,14 +910,16 @@ export async function startPidashServer(opts: StartPidashServerOptions = {}): Pr
     }
   }
 
-  hubClient.onWelcome(() => {
+  hubClient.onWelcome((welcome) => {
     log(`connected to pi-ws-server (${piWsUrl})`);
+    hubHasComs = Array.isArray(welcome?.capabilities) && welcome.capabilities.includes("coms");
     hydrateGeneration++;
     clearHydrateRetry();
     void hydrateFromHub(hydrateGeneration, 0);
   });
   hubClient.onEvent(handleRuntimeEvent);
   hubClient.onDisconnect(() => {
+    hubHasComs = false;
     hydrateGeneration++;
     clearHydrateRetry();
     serverLog.debug("pi_ws_hub_disconnected", { piWsUrl });
@@ -894,11 +930,13 @@ export async function startPidashServer(opts: StartPidashServerOptions = {}): Pr
       hubClient.connect();
       if (enableDiscord) {
         discordBotHandle = setupDiscordBot({
-          piClients,
-          piEventHooks,
-          getActiveSessions,
+          wsHub: {
+            url: piWsUrl,
+            token: piWsToken,
+          },
           log,
           bind: listenAddress,
+          ownerMode: "pidash",
           getUsage: ({ period }) => collectUsage(pidashApiDeps, period),
         });
       }
@@ -933,6 +971,7 @@ export async function startPidashServer(opts: StartPidashServerOptions = {}): Pr
     async stop(): Promise<void> {
       hydrateGeneration++;
       clearHydrateRetry();
+      discordBotHandle?.stop?.();
       hubClient.close();
       await daemon.stop();
     },

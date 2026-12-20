@@ -1,8 +1,7 @@
 import assert from "node:assert/strict";
-import { readFileSync, rmSync } from "node:fs";
+import { readFileSync } from "node:fs";
 import { join } from "node:path";
-import * as net from "node:net";
-import { describe, it, afterEach } from "node:test";
+import { describe, it } from "node:test";
 
 import {
   collectWorkload,
@@ -21,7 +20,7 @@ import {
 } from "../../../extensions/coms/coms-workload.js";
 import { classifyNack, requestDescribe, validateDetail, DESCRIBE_MAX_ENTRIES } from "../../../extensions/coms/coms-describe.js";
 import { sanitizePeerText } from "../../../extensions/coms/peer-text.js";
-import { makeTempDir } from "../helpers/temp-dirs.js";
+import { startTestComsHub } from "../helpers/coms-ws-hub.js";
 
 const agent = (over: Partial<{ id: string; agent: string; name: string; task: string; status: string; startedAt: number }> = {}) => ({
   id: "a1", agent: "python-expert", task: "fix", status: "running", startedAt: 1_000, ...over,
@@ -103,63 +102,65 @@ describe("workload counts, projection, sanitization & validation (#1083, #1084, 
 
 describe("coms_describe is the only source of workload (#1083)", () => {
   const root = join(import.meta.dirname, "../../../extensions");
-  let server: net.Server | undefined;
-  let tmpDir: string | undefined;
-  const sockets = new Set<net.Socket>();
 
-  afterEach(async () => {
-    for (const s of sockets) s.destroy();
-    sockets.clear();
-    if (server) { await new Promise<void>((r) => server!.close(() => r())).catch(() => {}); server = undefined; }
-    if (tmpDir) { try { rmSync(tmpDir, { recursive: true, force: true }); } catch { /* ignore */ } tmpDir = undefined; }
-  });
-
-  const listen = async (onConn: (s: net.Socket) => void): Promise<string> => {
-    tmpDir = makeTempDir("coms-describe-");
-    const p = join(tmpDir, "peer.sock");
-    server = net.createServer((s) => { sockets.add(s); s.once("close", () => sockets.delete(s)); onConn(s); });
-    await new Promise<void>((r) => server!.listen(p, () => r()));
-    return p;
-  };
-
-  it("keeps workload modules free of filesystem access and handles describe replies, errors, timeouts, and oversize caps", async (t) => {
+  it("keeps workload modules free of filesystem access and handles describe replies, errors, timeouts, and oversize caps", async () => {
     for (const file of ["coms/coms-workload.ts", "coms/coms-describe.ts"]) {
       const src = readFileSync(join(root, file), "utf-8");
       assert.equal(/from\s+"node:fs|\bstatSync\b|\breadFileSync\b|\bexistsSync\b/.test(src), false);
     }
     assert.deepEqual(await requestDescribe(""), { ok: false, reason: "not-reported" });
-    if (process.platform === "win32") return t.skip("unix sockets only");
 
-    let nextReply: unknown = null;
-    let staySilent = false;
-    const ep = await listen((sock) => {
-      sock.on("data", () => { if (!staySilent) sock.write(JSON.stringify(nextReply) + "\n"); });
-    });
+    const hub = await startTestComsHub();
+    try {
+      let nextReply: unknown = null;
+      let staySilent = false;
+      const target = await hub.registerPeer({
+        sessionId: "desc-target",
+        name: "desc-target",
+        project: "desc-proj",
+        rpcHandlers: {
+          describe: async () => {
+            if (staySilent) return await new Promise(() => {});
+            return nextReply;
+          },
+        },
+      });
+      const caller = await hub.registerPeer({
+        sessionId: "desc-caller",
+        name: "desc-caller",
+        project: "desc-proj",
+      });
+      const ep = target.endpoint;
+      const wsHubClient = caller.client;
 
-    const answered = detail({ agents: [{ id: "a1", name: "w", state: "running", elapsed: "1m", purpose: "p" }] });
-    nextReply = { type: "describe_reply", msg_id: "x", detail: answered };
-    assert.deepEqual(await requestDescribe(ep, { timeoutMs: 1_000 }), { ok: true, detail: answered, truncated: { agents: 0, tasks: 0, crons: 0 } });
+      const answered = detail({ agents: [{ id: "a1", name: "w", state: "running", elapsed: "1m", purpose: "p" }] });
+      nextReply = { type: "describe_reply", msg_id: "x", detail: answered };
+      assert.deepEqual(await requestDescribe(ep, { timeoutMs: 1_000, wsHubClient }), { ok: true, detail: answered, truncated: { agents: 0, tasks: 0, crons: 0 } });
 
-    nextReply = { type: "describe_reply", msg_id: "x", detail: { tasks: Array.from({ length: DESCRIBE_MAX_ENTRIES + 2 }, (_, i) => ({ id: String(i), status: "pending", subject: "s", blockedBy: [] })) } };
-    const truncRes = await requestDescribe(ep, { timeoutMs: 1_000 });
-    assert.equal(truncRes.ok && truncRes.truncated.tasks, 2);
+      nextReply = { type: "describe_reply", msg_id: "x", detail: { tasks: Array.from({ length: DESCRIBE_MAX_ENTRIES + 2 }, (_, i) => ({ id: String(i), status: "pending", subject: "s", blockedBy: [] })) } };
+      const truncRes = await requestDescribe(ep, { timeoutMs: 1_000, wsHubClient });
+      assert.equal(truncRes.ok && truncRes.truncated.tasks, 2);
 
-    for (const bad of [{ type: "describe_reply", msg_id: "x", detail: { agents: 3 } }, { type: "describe_reply", msg_id: "x" }, { type: "describe_reply", msg_id: "x", detail: "nope" }, {}]) {
-      nextReply = bad;
-      assert.deepEqual(await requestDescribe(ep, { timeoutMs: 1_000 }), { ok: false, reason: "malformed" });
+      for (const bad of [{ type: "describe_reply", msg_id: "x", detail: { agents: 3 } }, { type: "describe_reply", msg_id: "x" }, { type: "describe_reply", msg_id: "x", detail: "nope" }, {}]) {
+        nextReply = bad;
+        assert.deepEqual(await requestDescribe(ep, { timeoutMs: 1_000, wsHubClient }), { ok: false, reason: "malformed" });
+      }
+
+      nextReply = { type: "nack", msg_id: "x", error: "unknown type" };
+      assert.deepEqual(await requestDescribe(ep, { timeoutMs: 1_000, wsHubClient }), { ok: false, reason: "not-reported" });
+      nextReply = { type: "describe_reply", msg_id: "x", detail: null };
+      assert.deepEqual(await requestDescribe(ep, { timeoutMs: 1_000, wsHubClient }), { ok: false, reason: "not-reported" });
+      nextReply = { type: "nack", msg_id: "x", error: "malformed envelope" };
+      assert.deepEqual(await requestDescribe(ep, { timeoutMs: 1_000, wsHubClient }), { ok: false, reason: "peer-error", code: "malformed-envelope" });
+      nextReply = { type: "describe_reply", msg_id: "x", detail: { agents: [], tasks: [], crons: [], pad: "x".repeat(1024 * 1024 + 16) } };
+      assert.deepEqual(await requestDescribe(ep, { timeoutMs: 2_000, wsHubClient }), { ok: false, reason: "oversize" });
+
+      staySilent = true;
+      assert.deepEqual(await requestDescribe(ep, { timeoutMs: 50, wsHubClient }), { ok: false, reason: "timeout" });
+      assert.deepEqual(await requestDescribe("ws-hub://offline-peer", { timeoutMs: 500, wsHubClient }), { ok: false, reason: "unreachable" });
+      assert.deepEqual(await requestDescribe("/tmp/legacy.sock", { timeoutMs: 500, wsHubClient }), { ok: false, reason: "unreachable" });
+    } finally {
+      await hub.stop();
     }
-
-    nextReply = { type: "nack", msg_id: "x", error: "unknown type" };
-    assert.deepEqual(await requestDescribe(ep, { timeoutMs: 1_000 }), { ok: false, reason: "not-reported" });
-    nextReply = { type: "describe_reply", msg_id: "x", detail: null };
-    assert.deepEqual(await requestDescribe(ep, { timeoutMs: 1_000 }), { ok: false, reason: "not-reported" });
-    nextReply = { type: "nack", msg_id: "x", error: "malformed envelope" };
-    assert.deepEqual(await requestDescribe(ep, { timeoutMs: 1_000 }), { ok: false, reason: "peer-error", code: "malformed-envelope" });
-    nextReply = { type: "describe_reply", msg_id: "x", detail: { agents: [], tasks: [], crons: [], pad: "x".repeat(1024 * 1024 + 16) } };
-    assert.deepEqual(await requestDescribe(ep, { timeoutMs: 2_000 }), { ok: false, reason: "oversize" });
-
-    staySilent = true;
-    assert.deepEqual(await requestDescribe(ep, { timeoutMs: 50 }), { ok: false, reason: "timeout" });
-    assert.deepEqual(await requestDescribe(join(tmpDir!, "absent.sock"), { timeoutMs: 500 }), { ok: false, reason: "unreachable" });
   });
 });

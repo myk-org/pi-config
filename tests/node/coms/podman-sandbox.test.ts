@@ -28,7 +28,7 @@ import {
   startBackgroundPeerImageBuild,
   validateBaseImage,
 } from "../../../scripts/podman-peer-image.mjs";
-import { ComsRegistry, isRegistryRowAlive } from "../../../extensions/coms/coms-registry.ts";
+import { isRegistryRowAlive, wsHubPeersToRegistryRows } from "../../../extensions/coms/coms-registry.ts";
 import {
   buildPeerSpawn,
   listStoppedSupervisedPeers,
@@ -254,7 +254,7 @@ describe("Host-agnostic Podman run argv builder", () => {
     assert.ok(argv.includes(`${path.join(baseRunOpts.comsDir, "projects", "my-project")}:${path.join(baseRunOpts.comsDir, "projects", "my-project")}:rw`));
     assert.ok(argv.includes(`${path.join(baseRunOpts.comsDir, "sockets")}:${path.join(baseRunOpts.comsDir, "sockets")}:rw`));
     assert.ok(argv.includes("PI_PIDASH_HOST=host.containers.internal"));
-    assert.ok(argv.includes("PI_PIDIFF_HOST=host.containers.internal"));
+    assert.equal(argv.some((a) => a.startsWith("PI_PIDIFF_")), false);
     assert.ok(argv.includes(`PI_COMS_CONTAINER_NAME=${expectedContainer}`));
     assert.ok(argv.includes("GITHUB_TOKEN"));
     for (const arg of argv) {
@@ -791,22 +791,17 @@ describe("File-locked background pre-warm & image resolution", () => {
 describe("COMS registry container liveness & container-aware peer kill", () => {
   const verifiedBoxContainer = buildPeerContainerName("proj", "box");
 
-  it("evaluates containerized row liveness (pid 0 / live hostPid / dead hostPid) and round-trips registry fields", () => {
-    const dir = makeTempDir("pi-reg-");
-    const sock = path.join(dir, "peer.sock");
-    fs.writeFileSync(sock, "");
-    assert.equal(isRegistryRowAlive(makeRegistryRow({ endpoint: sock, container: verifiedBoxContainer, hostPid: null })), true);
-    assert.equal(isRegistryRowAlive(makeRegistryRow({ endpoint: sock, container: verifiedBoxContainer, hostPid: process.pid })), true);
-    assert.equal(isRegistryRowAlive(makeRegistryRow({ endpoint: sock, container: verifiedBoxContainer, hostPid: 99999999 })), false);
+  it("evaluates containerized row liveness over ws-hub:// and round-trips container/hostPid fields", () => {
+    assert.equal(isRegistryRowAlive(makeRegistryRow({ endpoint: "ws-hub://box-1", container: verifiedBoxContainer, hostPid: null })), true);
+    assert.equal(isRegistryRowAlive(makeRegistryRow({ endpoint: "ws-hub://box-2", container: verifiedBoxContainer, hostPid: process.pid })), true);
+    assert.equal(isRegistryRowAlive(makeRegistryRow({ endpoint: "/tmp/legacy.sock", container: verifiedBoxContainer, hostPid: process.pid })), false);
 
-    const reg = new ComsRegistry(dir);
-    reg.writeEntryAtomic({
-      coms_session_id: "sess-1", name: "box-peer", purpose: "sandbox", model: "m", color: "#fff",
-      pid: 0, endpoint: path.join(dir, "sockets", "sess-1.sock"), cwd: "/tmp/work",
+    const rows = wsHubPeersToRegistryRows([{
+      coms_session_id: "sess-1", name: "box-peer", project: "demo", purpose: "sandbox", model: "m", color: "#fff",
+      pid: 0, endpoint: "ws-hub://sess-1", cwd: "/tmp/work",
       started_at: new Date().toISOString(), explicit: false, version: 1,
       container: verifiedBoxContainer, host_pid: process.pid,
-    }, "demo");
-    const rows = reg.readRows();
+    }]);
     assert.equal(rows[0].container, verifiedBoxContainer);
     assert.equal(rows[0].hostPid, process.pid);
   });

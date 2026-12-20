@@ -5,6 +5,7 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { mkdirSync, rmSync, writeFileSync } from "node:fs";
+import * as http from "node:http";
 import { join } from "node:path";
 import { describe, it, beforeEach, afterEach } from "node:test";
 import { hyperlink } from "@earendil-works/pi-tui";
@@ -34,7 +35,6 @@ import {
   attachPeersToWorktrees,
   canRemoveWorktree,
   copyTextToClipboard,
-  defaultIsPidAlive,
   fetchOpenPrsByBranchAsync,
   formatPruneResult,
   formatWorktreeStatusSummary,
@@ -227,134 +227,111 @@ describe("COMS peer matching & cleanup guards (#1316)", () => {
     rmSync(tmpDir, { recursive: true, force: true });
   });
 
-  it("reads only live COMS peers and matches them by longest worktree prefix", () => {
-    const agentsDir = join(tmpDir, "projects", "proj-a", "agents");
-    mkdirSync(agentsDir, { recursive: true });
-    const now = Date.now();
-    const freshIso = new Date(now - 5_000).toISOString();
-    const staleIso = new Date(now - 300_000).toISOString();
-
-    writeFileSync(
-      join(agentsDir, "peer-live.json"),
-      JSON.stringify({
-        name: "peer-live",
-        pid: 12345,
-        cwd: "/repo/.worktrees/feat-a/sub",
-        endpoint: "/tmp/live.sock",
-        busy: true,
-        purpose: "working on #1316",
-        heartbeat_at: freshIso,
-      }),
-    );
-    writeFileSync(
-      join(agentsDir, "peer-stale.json"),
-      JSON.stringify({
-        name: "peer-stale",
-        pid: 12346,
-        cwd: "/repo/.worktrees/feat-a",
-        endpoint: "/tmp/stale.sock",
-        heartbeat_at: staleIso,
-      }),
-    );
-    writeFileSync(
-      join(agentsDir, "peer-dead-pid.json"),
-      JSON.stringify({
-        name: "peer-dead",
-        pid: 99999,
-        cwd: "/repo",
-        endpoint: "/tmp/dead.sock",
-        heartbeat_at: freshIso,
-      }),
-    );
-
-    const peers = readLiveComsPeers("/repo", {
-      comsDir: tmpDir,
-      now,
-      isPidAlive: (pid) => pid === 12345,
-      endpointExists: (ep) => ep === "/tmp/live.sock",
+  it("queries live peers from pi-ws-server GET /api/peers and matches by longest worktree prefix", async () => {
+    let seenAuth = "";
+    const srv = http.createServer((req, res) => {
+      if (req.url === "/api/peers") {
+        seenAuth = String(req.headers.authorization ?? "");
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(
+          JSON.stringify({
+            peers: [
+              {
+                sessionId: "sess-1",
+                cname: "peer-live",
+                project: "proj-a",
+                cwd: "/repo/.worktrees/feat-a/sub",
+                status: "working",
+                pid: 12345,
+                purpose: "working on #1316",
+              },
+            ],
+          }),
+        );
+        return;
+      }
+      res.writeHead(404).end();
     });
-    assert.equal(peers.length, 1);
-    assert.equal(peers[0].name, "peer-live");
+    await new Promise<void>((resolve) => srv.listen(0, "127.0.0.1", resolve));
+    const port = (srv.address() as { port: number }).port;
+    try {
+      const peers = await readLiveComsPeers("/repo", {
+        wsHubUrl: `ws://127.0.0.1:${port}`,
+        wsHubToken: "tok-secret",
+      });
+      assert.equal(seenAuth, "Bearer tok-secret");
+      assert.equal(peers.length, 1);
+      assert.equal(peers[0].name, "peer-live");
+      assert.equal(peers[0].busy, true);
+      assert.equal(peers[0].pid, 12345);
 
-    const entries = parseWorktreePorcelain(SAMPLE_PORCELAIN, "/repo");
-    const views = attachPeersToWorktrees(entries, peers);
-    assert.equal(views[0].peers.length, 0, "main worktree must not steal nested linked-worktree peer");
-    assert.equal(views[1].peers.length, 1);
-    assert.equal(views[1].peers[0].name, "peer-live");
+      const entries = parseWorktreePorcelain(SAMPLE_PORCELAIN, "/repo");
+      const views = attachPeersToWorktrees(entries, peers);
+      assert.equal(views[0].peers.length, 0, "main worktree must not steal nested linked-worktree peer");
+      assert.equal(views[1].peers.length, 1);
+      assert.equal(views[1].peers[0].name, "peer-live");
+    } finally {
+      await new Promise<void>((resolve) => srv.close(() => resolve()));
+    }
   });
 
-  it("treats EPERM as alive in defaultIsPidAlive", () => {
-    const alive = defaultIsPidAlive(4242, () => {
-      const err: NodeJS.ErrnoException = new Error("operation not permitted");
-      err.code = "EPERM";
-      throw err;
-    });
-    assert.equal(alive, true);
-  });
-
-  it("treats ESRCH as dead in defaultIsPidAlive", () => {
-    const alive = defaultIsPidAlive(4242, () => {
-      const err: NodeJS.ErrnoException = new Error("no such process");
-      err.code = "ESRCH";
-      throw err;
-    });
-    assert.equal(alive, false);
-  });
-
-  it("marks absent COMS registry as verified", () => {
-    const res = inspectLiveComsPeers("/repo", {
-      comsDir: join(tmpDir, "does-not-exist"),
+  it("returns unverified result when pi-ws-server is unconfigured", async () => {
+    const unconfigured = await inspectLiveComsPeers("/repo", {
+      env: { NODE_TEST_CONTEXT: "1" },
       strict: true,
     });
-    assert.equal(res.verified, true);
-    assert.deepEqual(res.peers, []);
+    assert.equal(unconfigured.verified, false);
+    assert.deepEqual(unconfigured.peers, []);
+    assert.ok(unconfigured.error);
   });
 
-  it("marks malformed COMS peer entries as unverified", () => {
-    const agentsDir = join(tmpDir, "projects", "proj-a", "agents");
-    mkdirSync(agentsDir, { recursive: true });
-    writeFileSync(join(agentsDir, "corrupt.json"), "{not-valid-json");
-
-    const res = inspectLiveComsPeers("/repo", { comsDir: tmpDir, strict: true });
-    assert.equal(res.verified, false);
-    assert.match(res.error ?? "", /corrupt\.json/);
-  });
-
-  it("keeps stale-heartbeat peers with live PID and socket in strict mode", () => {
-    const agentsDir = join(tmpDir, "projects", "proj-a", "agents");
-    mkdirSync(agentsDir, { recursive: true });
-    const now = Date.now();
-    const staleIso = new Date(now - 600_000).toISOString();
-
-    writeFileSync(
-      join(agentsDir, "peer-stale-live.json"),
-      JSON.stringify({
-        name: "peer-stale-live",
-        pid: 7777,
-        cwd: "/repo/.worktrees/feat-a",
-        endpoint: "/tmp/still-there.sock",
-        heartbeat_at: staleIso,
-      }),
-    );
-
-    const display = readLiveComsPeers("/repo", {
-      comsDir: tmpDir,
-      now,
-      isPidAlive: (pid) => pid === 7777,
-      endpointExists: (ep) => ep === "/tmp/still-there.sock",
-    });
-    assert.equal(display.length, 0, "best-effort display skips stale heartbeats");
-
-    const strict = inspectLiveComsPeers("/repo", {
-      comsDir: tmpDir,
-      now,
+  it("returns unverified result when pi-ws-server is unreachable", async () => {
+    const unreachable = await inspectLiveComsPeers("/repo", {
+      wsHubUrl: "ws://127.0.0.1:1",
+      timeoutMs: 300,
       strict: true,
-      isPidAlive: (pid) => pid === 7777,
-      endpointExists: (ep) => ep === "/tmp/still-there.sock",
     });
-    assert.equal(strict.verified, true);
-    assert.equal(strict.peers.length, 1);
-    assert.equal(strict.peers[0].name, "peer-stale-live");
+    assert.equal(unreachable.verified, false);
+    assert.deepEqual(unreachable.peers, []);
+    assert.ok(unreachable.error);
+  });
+
+  it("returns unverified result when /api/peers responds with non-200 status", async () => {
+    const srv = http.createServer((_req, res) => {
+      res.writeHead(503, { "content-type": "application/json" });
+      res.end(JSON.stringify({ error: "unavailable" }));
+    });
+    await new Promise<void>((resolve) => srv.listen(0, "127.0.0.1", resolve));
+    const port = (srv.address() as { port: number }).port;
+    try {
+      const res = await inspectLiveComsPeers("/repo", {
+        wsHubUrl: `ws://127.0.0.1:${port}`,
+      });
+      assert.equal(res.verified, false);
+      assert.deepEqual(res.peers, []);
+      assert.match(res.error ?? "", /http_503/);
+    } finally {
+      await new Promise<void>((resolve) => srv.close(() => resolve()));
+    }
+  });
+
+  it("marks malformed /api/peers responses as unverified in strict mode", async () => {
+    const srv = http.createServer((_req, res) => {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end("{not-valid-json");
+    });
+    await new Promise<void>((resolve) => srv.listen(0, "127.0.0.1", resolve));
+    const port = (srv.address() as { port: number }).port;
+    try {
+      const res = await inspectLiveComsPeers("/repo", {
+        wsHubUrl: `ws://127.0.0.1:${port}`,
+        strict: true,
+      });
+      assert.equal(res.verified, false);
+      assert.match(res.error ?? "", /malformed/);
+    } finally {
+      await new Promise<void>((resolve) => srv.close(() => resolve()));
+    }
   });
 
   describe("canRemoveWorktree guards", () => {

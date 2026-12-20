@@ -1,30 +1,37 @@
 /**
- * Parent-child security confirmation bridge for subagents (#1879).
+ * Parent-child security confirmation bridge for subagents (#1879, #1891).
  *
  * Bridges blocking security confirmation prompts (`select` / `notify`) from
  * sync and async subagent child processes (`PI_SUBAGENT_CHILD=1`) back to an
- * interactive parent TUI over a local-only, 0o600 Unix domain socket guarded by
- * per-spawn 32-byte constant-time-verified tokens.
+ * interactive parent TUI 100% over `pi-ws-server` (`confirm.*` RPC) guarded by
+ * per-spawn 32-byte constant-time-verified tokens — zero local `.sock` files.
  *
  * Security invariants:
- * - Zero new dependencies: pure Node (`node:net`, `node:crypto`, `node:fs`, `node:path`).
  * - Tokens are issued ONLY by an interactive parent TUI (`hasInteractiveTui(ctx)`),
  *   never for fireAndForget/cron/dream/retro workers, and scrubbed from nested children.
  * - Parent re-checks `hasInteractiveTui(parentCtx)` and `getAfkState(parentCtx)` live
  *   for every prompt and serializes concurrent subagent dialogs via a FIFO queue.
- * - Child always fails closed (`undefined`) on missing env, error, timeout, disconnect,
- *   `unauthorized`, `no_ui`, or `afk`.
+ * - Child always fails closed (`undefined`) on missing/non-WS env, error, timeout,
+ *   disconnect, `unauthorized`, `no_ui`, or `afk`.
  */
 
 import * as crypto from "node:crypto";
-import * as fs from "node:fs";
-import * as net from "node:net";
-import * as os from "node:os";
-import * as path from "node:path";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { hasInteractiveTui } from "../shared/live-ctx.js";
 import { createLogger } from "../shared/logger.js";
+import {
+  DEFAULT_BRIDGE_SESSION_KEY,
+  publishedWsHubClient,
+  registerWsHubRpcHandler,
+  resolveBridgeSessionKey,
+} from "../shared/session-bridge.js";
 import { createBridgedUi, type BridgedUi } from "../shared/ui-bridge.js";
+import {
+  createWsHubClient,
+  resolveWsHubConnection,
+  type WsHubClient,
+  type WsHubRpcHandler,
+} from "../shared/ws-hub-client.js";
 import { buildAfkDeferredApprovalNote, getAfkState } from "./afk-state.js";
 import type { BashPolicyUi } from "./bash-policy.js";
 import { CONFIRM_BRIDGE_SOCK_ENV, CONFIRM_BRIDGE_TOKEN_ENV } from "./subagent-child-spec.js";
@@ -33,17 +40,13 @@ const log = createLogger("subagent_confirm_bridge");
 
 export { CONFIRM_BRIDGE_SOCK_ENV, CONFIRM_BRIDGE_TOKEN_ENV };
 
-const MAX_LINE_BYTES = 64 * 1024;
 const MAX_TITLE_CHARS = 4096;
 const MAX_OPTIONS_COUNT = 16;
 const MAX_OPTION_CHARS = 256;
-const SERVER_HEADER_TIMEOUT_MS = 5_000;
 const DEFAULT_SELECT_TIMEOUT_MS = 300_000;
 const DEFAULT_NOTIFY_TIMEOUT_MS = 5_000;
-const CONNECT_RETRY_DELAY_MS = 15;
-const MAX_CONNECT_RETRIES = 4;
-/** Safe margin under macOS (104) and Linux (108) `sockaddr_un.sun_path` limits. */
-const UNIX_SOCK_MAX_BYTES = 95;
+const INITIAL_AUTH_RETRY_DELAY_MS = 100;
+const INITIAL_AUTH_RETRY_WINDOW_MS = 2_000;
 
 export interface SubagentConfirmTokenInput {
   agentName: string;
@@ -57,6 +60,8 @@ export interface IssuedConfirmBridgeToken {
     [CONFIRM_BRIDGE_SOCK_ENV]: string;
     [CONFIRM_BRIDGE_TOKEN_ENV]: string;
   };
+  /** Resolves once `confirm.issue_token` registration on `pi-ws-server` has settled (never rejects). */
+  tokenReady?: Promise<void>;
   revoke: () => void;
 }
 
@@ -65,19 +70,21 @@ export interface SubagentConfirmBridgeServerOptions {
   getLiveCtx: () => any | null;
   /** Optional shared BridgedUi instance (defaults to `createBridgedUi(pi)`). */
   bridgedUi?: BridgedUi;
-  /** Optional socket directory override (defaults to parent session `<cwd>/.pi/run`). */
-  socketDir?: string;
-  /** Optional parent process environment override for `hasInteractiveTui` checks (defaults to `process.env`). */
+  /** Optional parent process environment override for `hasInteractiveTui` / `resolveWsHubConnection`. */
   parentEnv?: NodeJS.ProcessEnv;
+  /** Optional explicit connected `WsHubClient` (defaults to the session-bridge peer client). */
+  wsClient?: WsHubClient;
+  /** Optional explicit `pi-ws-server` `/ws/client` URL for children (defaults to `resolveWsHubConnection`). */
+  wsClientUrl?: string;
+  /** Optional session bridge key override. */
+  sessionKey?: string;
 }
 
 export interface SubagentConfirmBridgeServer {
   issueToken(input: SubagentConfirmTokenInput): IssuedConfirmBridgeToken;
-  /** Resolves once the listening socket is bound (or immediately if not yet started). */
+  /** Resolves once any pending `confirm.issue_token` / `confirm.revoke_token` RPCs settle. */
   whenReady(): Promise<void>;
-  /** Current socket path if lazily started, else null. */
-  getSocketPath(): string | null;
-  /** Close server, abort active prompts, revoke tokens, and unlink socket file. */
+  /** Detach handlers, abort active prompts, and revoke all issued tokens. */
   close(): void;
 }
 
@@ -95,6 +102,8 @@ export interface ParentConfirmBridgeUiOptions {
   selectTimeoutMs?: number;
   /** Timeout for `notify` round-trip in ms (default 5_000). */
   notifyTimeoutMs?: number;
+  /** Optional bearer token when forwarding confirmations over `pi-ws-server` (`ws://` / `wss://`). */
+  wsHubToken?: string;
 }
 
 export interface ParentConfirmBridgeUi extends BashPolicyUi {
@@ -105,26 +114,13 @@ export interface ParentConfirmBridgeUi extends BashPolicyUi {
   ): Promise<string | undefined>;
 }
 
-interface TokenRecord {
-  token: string;
-  tokenBuf: Buffer;
-  agentName: string;
-  mode: "sync" | "async";
-  cwd: string;
-  revoked: boolean;
-  activeSelects: number;
-  sockets: Set<net.Socket>;
-  abortControllers: Set<AbortController>;
-  detachAbort?: () => void;
-}
-
 type BridgeResponse =
   | { ok: true; value?: string | null }
   | { ok: false; error: string; afkNote?: string };
 
-interface ResolvedSocketLocation {
-  socketPath: string;
-  ownedFallbackDir: string | null;
+interface PromptHandlerState {
+  isDisposed: () => boolean;
+  activePrompts: Set<{ tokenId?: string; ac: AbortController }>;
 }
 
 /** Strip ASCII control chars (preserving `\n` when allowed). */
@@ -140,537 +136,373 @@ function sanitizeBridgeText(raw: string, maxChars: number, allowNewline: boolean
   return stripBridgeControlChars(raw, allowNewline).slice(0, maxChars);
 }
 
-function resolveSocketPath(baseDir: string): ResolvedSocketLocation {
-  const hex6 = crypto.randomBytes(6).toString("hex");
-  if (process.platform === "win32") {
-    return {
-      socketPath: `\\\\.\\pipe\\pi-subagent-confirm-${process.pid}-${hex6}`,
-      ownedFallbackDir: null,
-    };
-  }
-
-  const primary = path.join(baseDir, `subagent-confirm-${process.pid}-${hex6}.sock`);
-  if (Buffer.byteLength(primary, "utf8") <= UNIX_SOCK_MAX_BYTES) {
-    fs.mkdirSync(baseDir, { recursive: true, mode: 0o700 });
-    return { socketPath: primary, ownedFallbackDir: null };
-  }
-
-  const compact = path.join(baseDir, `scb-${process.pid}-${hex6.slice(0, 8)}.sock`);
-  if (Buffer.byteLength(compact, "utf8") <= UNIX_SOCK_MAX_BYTES) {
-    fs.mkdirSync(baseDir, { recursive: true, mode: 0o700 });
-    return { socketPath: compact, ownedFallbackDir: null };
-  }
-
-  // Deep worktree paths can exceed sun_path limits (~104-108 bytes); create an
-  // exclusive randomized 0o700 temp directory instead of a predictable /tmp path.
-  const fallbackDir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-scb-"));
-  try {
-    fs.chmodSync(fallbackDir, 0o700);
-  } catch {
-    /* best-effort */
-  }
-  return {
-    socketPath: path.join(fallbackDir, "b.sock"),
-    ownedFallbackDir: fallbackDir,
-  };
+function isWsHubConfirmUrl(raw: string): boolean {
+  return /^wss?:\/\//i.test(raw);
 }
 
-function sendJsonLine(socket: net.Socket, payload: BridgeResponse): void {
-  if (socket.destroyed || !socket.writable) return;
-  try {
-    socket.end(`${JSON.stringify(payload)}\n`);
-  } catch {
-    try {
-      socket.destroy();
-    } catch {
-      /* best-effort */
-    }
-  }
-}
-
-export function createSubagentConfirmBridgeServer(
-  pi: ExtensionAPI,
+function createConfirmPromptHandler(
+  bridgedUi: BridgedUi,
   options: SubagentConfirmBridgeServerOptions,
-): SubagentConfirmBridgeServer {
-  const bridgedUi = options.bridgedUi ?? createBridgedUi(pi);
-  const activeTokens = new Map<string, TokenRecord>();
-  const allSockets = new Set<net.Socket>();
-  let server: net.Server | null = null;
-  let socketPath: string | null = null;
-  let ownedFallbackDir: string | null = null;
-  let readyPromise: Promise<void> = Promise.resolve();
-  let closed = false;
-  let exitListenerAttached = false;
+  state: PromptHandlerState,
+): WsHubRpcHandler {
   let selectQueue: Promise<void> = Promise.resolve();
 
-  function findTokenConstantTime(provided: unknown): TokenRecord | null {
-    if (typeof provided !== "string" || provided.length === 0) return null;
-    const providedBuf = Buffer.from(provided, "utf8");
-    let matched: TokenRecord | null = null;
-    for (const rec of activeTokens.values()) {
-      if (
-        !rec.revoked &&
-        providedBuf.length === rec.tokenBuf.length &&
-        crypto.timingSafeEqual(providedBuf, rec.tokenBuf)
-      ) {
-        matched = rec;
-      }
-    }
-    return matched;
-  }
+  return async (params): Promise<BridgeResponse> => {
+    if (state.isDisposed()) return { ok: false, error: "closed" };
+    const p = (params ?? {}) as Record<string, unknown>;
+    const agentName = typeof p.agentName === "string" && p.agentName.trim() ? p.agentName.trim() : "subagent";
+    const mode = p.mode === "async" ? "async" : "sync";
+    const cwd = typeof p.cwd === "string" ? p.cwd : "";
+    const tokenId = typeof p.tokenId === "string" && p.tokenId.trim() ? p.tokenId.trim() : undefined;
 
-  function cleanupSocketArtifacts(): void {
-    if (socketPath && process.platform !== "win32") {
-      try {
-        fs.unlinkSync(socketPath);
-      } catch (err: unknown) {
-        if ((err as NodeJS.ErrnoException)?.code !== "ENOENT") {
-          log.debug("confirm_bridge_unlink_failed", {
-            socketPath,
-            error: err instanceof Error ? err.message : String(err),
-          });
-        }
-      }
-    }
-    if (ownedFallbackDir) {
-      const dirToRemove = ownedFallbackDir;
-      ownedFallbackDir = null;
-      try {
-        fs.rmSync(dirToRemove, { recursive: true, force: true });
-      } catch (err: unknown) {
-        log.debug("confirm_bridge_fallback_rmdir_failed", {
-          dir: dirToRemove,
-          error: err instanceof Error ? err.message : String(err),
-        });
-      }
-    }
-  }
-
-  function revokeRecord(rec: TokenRecord): void {
-    if (rec.revoked) return;
-    rec.revoked = true;
-    activeTokens.delete(rec.token);
-    rec.detachAbort?.();
-    rec.detachAbort = undefined;
-    for (const ac of [...rec.abortControllers]) {
-      try {
-        ac.abort();
-      } catch {
-        /* best-effort */
-      }
-    }
-    rec.abortControllers.clear();
-    for (const sock of [...rec.sockets]) {
-      try {
-        sock.destroy();
-      } catch {
-        /* best-effort */
-      }
-    }
-    rec.sockets.clear();
-  }
-
-  function close(): void {
-    if (closed) return;
-    closed = true;
-    for (const rec of [...activeTokens.values()]) {
-      revokeRecord(rec);
-    }
-    for (const sock of [...allSockets]) {
-      try {
-        sock.destroy();
-      } catch {
-        /* best-effort */
-      }
-    }
-    allSockets.clear();
-    if (server) {
-      const srv = server;
-      server = null;
-      try {
-        srv.close();
-      } catch {
-        /* best-effort */
-      }
-    }
-    cleanupSocketArtifacts();
-    if (exitListenerAttached) {
-      exitListenerAttached = false;
-      process.removeListener("exit", onProcessExit);
-    }
-  }
-
-  function onProcessExit(): void {
-    close();
-  }
-
-  function enqueueSelect(task: () => Promise<void>): void {
-    const next = selectQueue.then(task, task);
-    selectQueue = next.catch((err) => {
-      log.warn("confirm_bridge_queue_error", {
-        error: err instanceof Error ? err.message : String(err),
-      });
-    });
-  }
-
-  function handleMessage(socket: net.Socket, rawLine: string): void {
-    let parsed: unknown;
-    try {
-      parsed = JSON.parse(rawLine);
-    } catch {
-      sendJsonLine(socket, { ok: false, error: "invalid_json" });
-      return;
-    }
-
-    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-      sendJsonLine(socket, { ok: false, error: "invalid_request" });
-      return;
-    }
-
-    const msg = parsed as Record<string, unknown>;
-    const rec = findTokenConstantTime(msg.token);
-    if (!rec) {
-      log.warn("confirm_bridge_unauthorized_request");
-      sendJsonLine(socket, { ok: false, error: "unauthorized" });
-      return;
-    }
-
-    rec.sockets.add(socket);
-    socket.once("close", () => {
-      rec.sockets.delete(socket);
-    });
-
-    if (msg.type === "notify") {
+    if (p.type === "notify") {
       const message =
-        typeof msg.message === "string" ? sanitizeBridgeText(msg.message, MAX_TITLE_CHARS, true) : "";
-      const rawLevel = msg.level;
+        typeof p.message === "string" ? sanitizeBridgeText(p.message, MAX_TITLE_CHARS, true) : "";
       const level: "info" | "warning" | "error" =
-        rawLevel === "warning" || rawLevel === "error" ? rawLevel : "info";
+        p.level === "warning" || p.level === "error" ? p.level : "info";
       const parentCtx = options.getLiveCtx();
       if (hasInteractiveTui(parentCtx, options.parentEnv) && typeof parentCtx?.ui?.notify === "function" && message) {
         try {
-          parentCtx.ui.notify(`[${sanitizeBridgeText(rec.agentName, 128, false)}] ${message}`, level);
+          parentCtx.ui.notify(`[${sanitizeBridgeText(agentName, 128, false)}] ${message}`, level);
         } catch (err) {
-          log.debug("confirm_bridge_notify_failed", {
-            agent: rec.agentName,
+          log.debug("ws_confirm_bridge_notify_failed", {
+            agent: agentName,
             error: err instanceof Error ? err.message : String(err),
           });
         }
       }
-      sendJsonLine(socket, { ok: true });
-      return;
+      return { ok: true };
     }
 
-    if (msg.type === "select") {
-      if (
-        typeof msg.title !== "string" ||
-        !Array.isArray(msg.options) ||
-        msg.options.length === 0 ||
-        !msg.options.every((opt) => typeof opt === "string")
-      ) {
-        sendJsonLine(socket, { ok: false, error: "invalid_request" });
-        return;
-      }
+    if (p.type !== "select") {
+      return { ok: false, error: "unknown_type" };
+    }
 
-      const rawTitle = stripBridgeControlChars(msg.title, true);
-      const rawOptions = (msg.options as string[]).map((opt) => stripBridgeControlChars(opt, false));
-      // Fail closed on oversized select prompts rather than silently truncating destructive command suffixes.
-      if (
-        rawTitle.length > MAX_TITLE_CHARS ||
-        rawOptions.length > MAX_OPTIONS_COUNT ||
-        rawOptions.some((opt) => opt.length > MAX_OPTION_CHARS)
-      ) {
-        log.warn("confirm_bridge_oversized_select_rejected", {
-          agent: rec.agentName,
-          titleLength: rawTitle.length,
-          optionCount: rawOptions.length,
-        });
-        sendJsonLine(socket, { ok: false, error: "invalid_request" });
-        return;
-      }
+    if (
+      typeof p.title !== "string" ||
+      !Array.isArray(p.options) ||
+      p.options.length === 0 ||
+      !p.options.every((opt) => typeof opt === "string")
+    ) {
+      return { ok: false, error: "invalid_request" };
+    }
 
-      const selectOptions = rawOptions.filter((opt) => opt.length > 0);
-      if (selectOptions.length === 0) {
-        sendJsonLine(socket, { ok: false, error: "invalid_request" });
-        return;
-      }
+    const rawTitle = stripBridgeControlChars(p.title, true);
+    const rawOptions = (p.options as string[]).map((opt) => stripBridgeControlChars(opt, false));
+    // Fail closed on oversized select prompts rather than silently truncating destructive command suffixes.
+    if (
+      rawTitle.length > MAX_TITLE_CHARS ||
+      rawOptions.length > MAX_OPTIONS_COUNT ||
+      rawOptions.some((opt) => opt.length > MAX_OPTION_CHARS)
+    ) {
+      log.warn("confirm_bridge_oversized_select_rejected", {
+        agent: agentName,
+        titleLength: rawTitle.length,
+        optionCount: rawOptions.length,
+      });
+      return { ok: false, error: "invalid_request" };
+    }
+    const selectOptions = rawOptions.filter((opt) => opt.length > 0);
+    if (selectOptions.length === 0) {
+      return { ok: false, error: "invalid_request" };
+    }
 
-      if (rec.activeSelects >= 1) {
-        log.warn("confirm_bridge_concurrent_select_rejected", { agent: rec.agentName });
-        sendJsonLine(socket, { ok: false, error: "busy" });
-        return;
-      }
-      rec.activeSelects++;
+    const requestTimeoutMs =
+      typeof p.timeoutMs === "number" && Number.isFinite(p.timeoutMs) && p.timeoutMs > 0
+        ? p.timeoutMs
+        : DEFAULT_SELECT_TIMEOUT_MS;
+    const expiresAt =
+      typeof p.expiresAt === "number" && Number.isFinite(p.expiresAt)
+        ? p.expiresAt
+        : Date.now() + requestTimeoutMs;
 
-      const title = rawTitle;
-      let disconnected = socket.destroyed;
-      const promptAc = new AbortController();
-      rec.abortControllers.add(promptAc);
-
-      let resolveDisconnect: (() => void) | null = null;
-      const disconnectPromise = new Promise<"__disconnected__">((resolve) => {
-        if (disconnected) {
-          resolve("__disconnected__");
+    return await new Promise<BridgeResponse>((resolve) => {
+      const run = async () => {
+        if (state.isDisposed()) {
+          resolve({ ok: false, error: "closed" });
           return;
         }
-        resolveDisconnect = () => resolve("__disconnected__");
-      });
-
-      const onDisconnect = () => {
-        if (disconnected) return;
-        disconnected = true;
-        try {
-          promptAc.abort();
-        } catch {
-          /* best-effort */
+        if (Date.now() >= expiresAt) {
+          log.debug("ws_confirm_bridge_select_expired_in_queue", { agent: agentName });
+          resolve({ ok: false, error: "timeout" });
+          return;
         }
-        resolveDisconnect?.();
-      };
-      socket.once("close", onDisconnect);
-      socket.once("error", onDisconnect);
+        const parentCtx = options.getLiveCtx();
+        if (!hasInteractiveTui(parentCtx, options.parentEnv)) {
+          resolve({ ok: false, error: "no_ui" });
+          return;
+        }
+        const afkBefore = getAfkState(parentCtx);
+        if (afkBefore.afkActive) {
+          resolve({ ok: false, error: "afk", afkNote: buildAfkDeferredApprovalNote(afkBefore) });
+          return;
+        }
 
-      enqueueSelect(async () => {
+        const headerAgent = sanitizeBridgeText(agentName, 128, false);
+        const headerCwd = sanitizeBridgeText(cwd, 512, false);
+        const prefixedTitle = `[Subagent: ${headerAgent} · ${mode} · ${headerCwd}]\n${rawTitle}`;
+        const promptAc = new AbortController();
+        const promptEntry = { tokenId, ac: promptAc };
+        state.activePrompts.add(promptEntry);
+        let expired = false;
+        const remainingMs = expiresAt - Date.now();
+        if (remainingMs <= 0) {
+          state.activePrompts.delete(promptEntry);
+          resolve({ ok: false, error: "timeout" });
+          return;
+        }
+        const expiryTimer = setTimeout(() => {
+          expired = true;
+          try {
+            promptAc.abort();
+          } catch {
+            /* best-effort */
+          }
+        }, remainingMs);
+        expiryTimer.unref?.();
+
         try {
-          if (closed || disconnected || rec.revoked) {
-            return;
-          }
-
-          const parentCtx = options.getLiveCtx();
-          if (!hasInteractiveTui(parentCtx, options.parentEnv)) {
-            sendJsonLine(socket, { ok: false, error: "no_ui" });
-            return;
-          }
-
-          const afkBefore = getAfkState(parentCtx);
-          if (afkBefore.afkActive) {
-            sendJsonLine(socket, {
-              ok: false,
-              error: "afk",
-              afkNote: buildAfkDeferredApprovalNote(afkBefore),
-            });
-            return;
-          }
-
-          const headerAgent = sanitizeBridgeText(rec.agentName, 128, false);
-          const headerCwd = sanitizeBridgeText(rec.cwd, 512, false);
-          const prefixedTitle = `[Subagent: ${headerAgent} · ${rec.mode} · ${headerCwd}]\n${title}`;
-          const selectPromise = Promise.resolve(
+          const outcome = await Promise.resolve(
             bridgedUi.select(parentCtx, prefixedTitle, selectOptions, {
               blockedKind: "permission",
               signal: promptAc.signal,
             }),
           );
-          // Prevent unhandled rejection if disconnect wins the race and select later rejects.
-          selectPromise.catch(() => {});
-
-          const outcome = await Promise.race([selectPromise, disconnectPromise]);
-          if (outcome === "__disconnected__" || closed || disconnected || rec.revoked) {
+          if (expired) {
+            resolve({ ok: false, error: "timeout" });
             return;
           }
-
+          if (state.isDisposed() || promptAc.signal.aborted) {
+            resolve({ ok: false, error: "closed" });
+            return;
+          }
           // Re-check interactive TUI and AFK state even when a selection resolved.
           const liveCtxAfter = options.getLiveCtx();
           if (!hasInteractiveTui(liveCtxAfter, options.parentEnv)) {
-            sendJsonLine(socket, { ok: false, error: "no_ui" });
+            resolve({ ok: false, error: "no_ui" });
             return;
           }
-
           const afkAfter = getAfkState(liveCtxAfter);
           if (afkAfter.afkActive) {
-            sendJsonLine(socket, {
-              ok: false,
-              error: "afk",
-              afkNote: buildAfkDeferredApprovalNote(afkAfter),
-            });
+            resolve({ ok: false, error: "afk", afkNote: buildAfkDeferredApprovalNote(afkAfter) });
             return;
           }
-
-          sendJsonLine(socket, { ok: true, value: outcome ?? null });
+          resolve({ ok: true, value: outcome ?? null });
         } catch (err) {
-          log.warn("confirm_bridge_select_failed", {
-            agent: rec.agentName,
+          if (expired) {
+            resolve({ ok: false, error: "timeout" });
+            return;
+          }
+          log.warn("ws_confirm_bridge_select_failed", {
+            agent: agentName,
             error: err instanceof Error ? err.message : String(err),
           });
-          if (!disconnected && !closed) {
-            sendJsonLine(socket, { ok: false, error: "prompt_failed" });
-          }
+          resolve({ ok: false, error: "prompt_failed" });
         } finally {
-          rec.activeSelects = Math.max(0, rec.activeSelects - 1);
-          rec.abortControllers.delete(promptAc);
-          socket.removeListener("close", onDisconnect);
-          socket.removeListener("error", onDisconnect);
+          clearTimeout(expiryTimer);
+          state.activePrompts.delete(promptEntry);
         }
-      });
-      return;
-    }
-
-    sendJsonLine(socket, { ok: false, error: "unknown_type" });
-  }
-
-  function handleConnection(socket: net.Socket): void {
-    if (closed) {
-      socket.destroy();
-      return;
-    }
-    allSockets.add(socket);
-    socket.once("close", () => {
-      allSockets.delete(socket);
-    });
-    socket.on("error", () => {
-      /* handled via close */
-    });
-
-    const chunks: Buffer[] = [];
-    let totalBytes = 0;
-    let handled = false;
-
-    const headerTimer = setTimeout(() => {
-      if (handled) return;
-      handled = true;
-      sendJsonLine(socket, { ok: false, error: "timeout" });
-    }, SERVER_HEADER_TIMEOUT_MS);
-    headerTimer.unref();
-
-    const finishLine = (lineBuf: Buffer) => {
-      if (handled) return;
-      handled = true;
-      clearTimeout(headerTimer);
-      socket.removeListener("data", onData);
-      socket.removeListener("end", onEnd);
-      if (lineBuf.length > MAX_LINE_BYTES) {
-        sendJsonLine(socket, { ok: false, error: "payload_too_large" });
-        return;
-      }
-      handleMessage(socket, lineBuf.toString("utf8").trim());
-    };
-
-    const onData = (chunk: Buffer) => {
-      if (handled) return;
-      const newlineIdx = chunk.indexOf(0x0a);
-      if (newlineIdx !== -1) {
-        const lineLen = totalBytes + newlineIdx;
-        if (lineLen > MAX_LINE_BYTES) {
-          handled = true;
-          clearTimeout(headerTimer);
-          sendJsonLine(socket, { ok: false, error: "payload_too_large" });
-          return;
-        }
-        chunks.push(chunk.subarray(0, newlineIdx));
-        finishLine(Buffer.concat(chunks, lineLen));
-        return;
-      }
-
-      totalBytes += chunk.length;
-      if (totalBytes > MAX_LINE_BYTES) {
-        handled = true;
-        clearTimeout(headerTimer);
-        sendJsonLine(socket, { ok: false, error: "payload_too_large" });
-        return;
-      }
-      chunks.push(chunk);
-    };
-
-    const onEnd = () => {
-      if (handled) return;
-      if (totalBytes === 0) {
-        handled = true;
-        clearTimeout(headerTimer);
-        return;
-      }
-      finishLine(Buffer.concat(chunks, totalBytes));
-    };
-
-    socket.on("data", onData);
-    socket.once("end", onEnd);
-    socket.once("close", () => {
-      clearTimeout(headerTimer);
-    });
-  }
-
-  function ensureListening(): string {
-    if (server && socketPath) return socketPath;
-    if (closed) {
-      throw new Error("Subagent confirm bridge server is closed");
-    }
-
-    const parentCwd = options.getLiveCtx()?.cwd || process.cwd();
-    const baseDir = options.socketDir ?? path.join(parentCwd, ".pi", "run");
-    const resolved = resolveSocketPath(baseDir);
-    const resolvedPath = resolved.socketPath;
-    socketPath = resolvedPath;
-    ownedFallbackDir = resolved.ownedFallbackDir;
-
-    const srv = net.createServer((socket) => handleConnection(socket));
-    server = srv;
-
-    readyPromise = new Promise<void>((resolve) => {
-      let settled = false;
-      const settle = () => {
-        if (settled) return;
-        settled = true;
-        resolve();
       };
-      srv.once("listening", () => {
-        if (process.platform !== "win32") {
-          try {
-            fs.chmodSync(resolvedPath, 0o600);
-          } catch (err) {
-            log.warn("confirm_bridge_chmod_failed", {
-              socketPath: resolvedPath,
-              error: err instanceof Error ? err.message : String(err),
-            });
-          }
-        }
-        log.debug("confirm_bridge_listening", { socketPath: resolvedPath });
-        settle();
-      });
-      srv.once("error", (err) => {
-        log.warn("confirm_bridge_server_error", {
-          socketPath: resolvedPath,
-          error: err.message,
-        });
-        settle();
-      });
+      selectQueue = selectQueue.then(run, run);
     });
+  };
+}
 
-    try {
-      srv.listen(resolvedPath);
-      srv.unref();
-    } catch (err) {
-      server = null;
-      cleanupSocketArtifacts();
-      socketPath = null;
-      throw err;
+/**
+ * Attach a parent-side `confirm:prompt` RPC handler on a connected `pi-ws-server` peer client
+ * so child/peer `confirm.request` calls flow through the interactive parent TUI with strict
+ * FIFO serialization, AFK, and fail-closed guarantees (#1891).
+ */
+export function attachWsHubConfirmBridge(
+  client: WsHubClient,
+  pi: ExtensionAPI,
+  options: SubagentConfirmBridgeServerOptions,
+): () => void {
+  const bridgedUi = options.bridgedUi ?? createBridgedUi(pi);
+  const activePrompts = new Set<{ tokenId?: string; ac: AbortController }>();
+  let disposed = false;
+
+  const handler = createConfirmPromptHandler(bridgedUi, options, {
+    isDisposed: () => disposed,
+    activePrompts,
+  });
+
+  client.addCapabilities?.(["confirm"]);
+  const off = client.handleRpc("confirm", "prompt", handler);
+
+  const detach = () => {
+    if (disposed) return;
+    disposed = true;
+    for (const entry of [...activePrompts]) {
+      try {
+        entry.ac.abort();
+      } catch {
+        /* best-effort */
+      }
     }
+    activePrompts.clear();
+    off();
+  };
+  pi.on("session_shutdown", detach);
+  return detach;
+}
 
-    if (!exitListenerAttached) {
-      exitListenerAttached = true;
-      process.once("exit", onProcessExit);
-    }
+interface TrackedIssuedToken {
+  confirmToken: string;
+  tokenId: string | null;
+  revoked: boolean;
+  client: WsHubClient;
+  detachAbort?: () => void;
+}
 
-    return resolvedPath;
+/**
+ * Parent-side confirmation bridge backed 100% by `pi-ws-server` (`confirm.*` RPC).
+ * Zero local Unix domain sockets or `.sock` files.
+ */
+export function createSubagentConfirmBridgeServer(
+  pi: ExtensionAPI,
+  options: SubagentConfirmBridgeServerOptions,
+): SubagentConfirmBridgeServer {
+  const bridgedUi = options.bridgedUi ?? createBridgedUi(pi);
+  const activePrompts = new Set<{ tokenId?: string; ac: AbortController }>();
+  const issuedTokens = new Set<TrackedIssuedToken>();
+  const pendingOps = new Set<Promise<void>>();
+  let closed = false;
+
+  const handler = createConfirmPromptHandler(bridgedUi, options, {
+    isDisposed: () => closed,
+    activePrompts,
+  });
+
+  const resolveKey = (): string => {
+    if (options.sessionKey) return options.sessionKey;
+    const ctx = options.getLiveCtx();
+    return ctx ? resolveBridgeSessionKey(ctx) : DEFAULT_BRIDGE_SESSION_KEY;
+  };
+
+  const cleanupFns: Array<() => void> = [];
+
+  if (options.wsClient) {
+    options.wsClient.addCapabilities?.(["confirm"]);
+    cleanupFns.push(options.wsClient.handleRpc("confirm", "prompt", handler));
+  } else {
+    cleanupFns.push(registerWsHubRpcHandler("confirm", "prompt", handler, resolveKey()));
+    const emitRegister = () => {
+      if (closed) return;
+      try {
+        pi.events?.emit("ws-hub:register-rpc", { domain: "confirm", method: "prompt", handler });
+      } catch (err) {
+        log.debug("confirm_bridge_event_register_failed", {
+          error: err instanceof Error ? err.message : String(err),
+        });
+      }
+    };
+    emitRegister();
+    const offReq = pi.events?.on?.("ws-hub:request-handlers", emitRegister);
+    if (typeof offReq === "function") cleanupFns.push(offReq);
   }
 
-  pi.on("session_shutdown", () => {
-    close();
-  });
+  function trackOp(p: Promise<unknown>): void {
+    const tracked = p.then(
+      () => {},
+      () => {},
+    );
+    pendingOps.add(tracked);
+    void tracked.finally(() => {
+      pendingOps.delete(tracked);
+    });
+  }
+
+  function abortPromptsForToken(tokenId: string | null): void {
+    if (!tokenId) return;
+    for (const entry of [...activePrompts]) {
+      if (entry.tokenId !== tokenId) continue;
+      try {
+        entry.ac.abort();
+      } catch {
+        /* best-effort */
+      }
+    }
+  }
+
+  function revokeRecord(rec: TrackedIssuedToken): void {
+    if (rec.revoked) return;
+    rec.revoked = true;
+    issuedTokens.delete(rec);
+    rec.detachAbort?.();
+    rec.detachAbort = undefined;
+    abortPromptsForToken(rec.tokenId);
+    if (rec.tokenId && rec.client.isConnected()) {
+      const tid = rec.tokenId;
+      trackOp(
+        rec.client.rpc("confirm", "revoke_token", { tokenId: tid }).catch((err) => {
+          log.debug("confirm_bridge_revoke_rpc_failed", {
+            tokenId: tid,
+            error: err instanceof Error ? err.message : String(err),
+          });
+        }),
+      );
+    }
+  }
+
+  function close(): void {
+    if (closed) return;
+    closed = true;
+    for (const rec of [...issuedTokens]) {
+      revokeRecord(rec);
+    }
+    for (const entry of [...activePrompts]) {
+      try {
+        entry.ac.abort();
+      } catch {
+        /* best-effort */
+      }
+    }
+    activePrompts.clear();
+    for (const fn of cleanupFns.splice(0)) {
+      try {
+        fn();
+      } catch {
+        /* best-effort */
+      }
+    }
+  }
+
+  pi.on("session_shutdown", close);
+
+  function resolveLiveClient(): WsHubClient | null {
+    if (options.wsClient) return options.wsClient;
+    const key = resolveKey();
+    return publishedWsHubClient(key) ?? publishedWsHubClient(DEFAULT_BRIDGE_SESSION_KEY);
+  }
+
+  function resolveChildWsUrl(): string | null {
+    if (options.wsClientUrl && isWsHubConfirmUrl(options.wsClientUrl.trim())) {
+      return options.wsClientUrl.trim();
+    }
+    const conn = resolveWsHubConnection({ env: options.parentEnv });
+    return conn?.wsClientUrl ?? null;
+  }
 
   return {
     issueToken(input: SubagentConfirmTokenInput): IssuedConfirmBridgeToken {
-      const sock = ensureListening();
-      const token = crypto.randomBytes(32).toString("hex");
-      const rec: TokenRecord = {
-        token,
-        tokenBuf: Buffer.from(token, "utf8"),
-        agentName: input.agentName,
-        mode: input.mode,
-        cwd: input.cwd,
+      if (closed) {
+        throw new Error("Subagent confirm bridge server is closed");
+      }
+      const client = resolveLiveClient();
+      const wsUrl = resolveChildWsUrl();
+      if (!client || !wsUrl) {
+        throw new Error("pi-ws-server confirmation bridge unavailable");
+      }
+
+      const confirmToken = crypto.randomBytes(32).toString("hex");
+      const rec: TrackedIssuedToken = {
+        confirmToken,
+        tokenId: null,
         revoked: false,
-        activeSelects: 0,
-        sockets: new Set(),
-        abortControllers: new Set(),
+        client,
       };
-      activeTokens.set(token, rec);
+      issuedTokens.add(rec);
 
       if (input.abortSignal) {
         if (input.abortSignal.aborted) {
@@ -684,6 +516,33 @@ export function createSubagentConfirmBridgeServer(
         }
       }
 
+      let tokenReady: Promise<void> = Promise.resolve();
+      if (!rec.revoked) {
+        tokenReady = client
+          .rpc<{ confirmToken: string; tokenId: string }>("confirm", "issue_token", {
+            confirmToken,
+            agentName: input.agentName,
+            mode: input.mode,
+            cwd: input.cwd,
+          })
+          .then(async (res) => {
+            const tokenId = typeof res?.tokenId === "string" ? res.tokenId : null;
+            rec.tokenId = tokenId;
+            if ((rec.revoked || closed) && tokenId && client.isConnected()) {
+              abortPromptsForToken(tokenId);
+              await client.rpc("confirm", "revoke_token", { tokenId }).catch(() => {});
+            }
+          })
+          .catch((err) => {
+            log.warn("confirm_bridge_issue_rpc_failed", {
+              agent: input.agentName,
+              mode: input.mode,
+              error: err instanceof Error ? err.message : String(err),
+            });
+          });
+        trackOp(tokenReady);
+      }
+
       log.debug("confirm_bridge_token_issued", {
         agent: input.agentName,
         mode: input.mode,
@@ -691,9 +550,10 @@ export function createSubagentConfirmBridgeServer(
 
       return {
         env: {
-          [CONFIRM_BRIDGE_SOCK_ENV]: sock,
-          [CONFIRM_BRIDGE_TOKEN_ENV]: token,
+          [CONFIRM_BRIDGE_SOCK_ENV]: wsUrl,
+          [CONFIRM_BRIDGE_TOKEN_ENV]: confirmToken,
         },
+        tokenReady,
         revoke: () => {
           revokeRecord(rec);
           log.debug("confirm_bridge_token_revoked", {
@@ -704,143 +564,81 @@ export function createSubagentConfirmBridgeServer(
       };
     },
 
-    whenReady(): Promise<void> {
-      return readyPromise;
-    },
-
-    getSocketPath(): string | null {
-      return socketPath;
+    async whenReady(): Promise<void> {
+      while (pendingOps.size > 0) {
+        await Promise.all([...pendingOps]);
+      }
     },
 
     close,
   };
 }
 
-function sendBridgeRequest(
-  sockPath: string,
+/**
+ * Forward a single `confirm.request` (`select` or `notify`) over `pi-ws-server`.
+ * Always fails closed (`null`) on connection failure, timeout, or invalid response.
+ */
+export function sendWsHubConfirmRequest(
+  wsUrl: string,
   payload: Record<string, unknown>,
   timeoutMs: number,
-  attempt = 0,
+  wsToken?: string,
 ): Promise<BridgeResponse | null> {
   return new Promise((resolve) => {
     let settled = false;
-    const chunks: Buffer[] = [];
-    let totalBytes = 0;
-
-    const socket = net.createConnection(sockPath);
-
-    const finish = (result: BridgeResponse | null) => {
+    const client = createWsHubClient({
+      url: wsUrl,
+      token: wsToken,
+      reconnect: false,
+      defaultRpcTimeoutMs: timeoutMs,
+      unrefSocket: true,
+    });
+    const finish = (res: BridgeResponse | null) => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
       try {
-        socket.destroy();
+        client.close();
       } catch {
-        /* best-effort */
+        /* ignore */
       }
-      resolve(result);
+      resolve(res);
     };
-
     const timer = setTimeout(() => {
-      log.warn("confirm_bridge_client_timeout", {
-        type: payload.type,
-        timeoutMs,
-      });
+      log.warn("ws_confirm_bridge_client_timeout", { type: payload.type, timeoutMs });
       finish(null);
-    }, timeoutMs);
-    timer.unref();
+    }, timeoutMs + 1_000);
+    timer.unref?.();
 
-    socket.once("connect", () => {
-      try {
-        socket.write(`${JSON.stringify(payload)}\n`);
-      } catch {
-        finish(null);
-      }
+    client.onClose(() => finish(null));
+    client.onWelcome(() => {
+      void client
+        .rpc<BridgeResponse>(
+          "confirm",
+          "request",
+          { ...payload, confirmToken: payload.token, timeoutMs },
+          { timeoutMs },
+        )
+        .then((resp) => {
+          if (resp && typeof resp === "object" && typeof resp.ok === "boolean") {
+            finish(resp);
+          } else {
+            finish(null);
+          }
+        })
+        .catch(() => finish(null));
     });
-
-    const parseResponse = (buf: Buffer) => {
-      try {
-        const parsed = JSON.parse(buf.toString("utf8").trim());
-        if (parsed && typeof parsed === "object" && typeof parsed.ok === "boolean") {
-          finish(parsed as BridgeResponse);
-          return;
-        }
-      } catch {
-        /* fail closed */
-      }
-      finish(null);
-    };
-
-    socket.on("data", (chunk: Buffer) => {
-      if (settled) return;
-      const newlineIdx = chunk.indexOf(0x0a);
-      if (newlineIdx !== -1) {
-        const lineLen = totalBytes + newlineIdx;
-        if (lineLen > MAX_LINE_BYTES) {
-          finish(null);
-          return;
-        }
-        chunks.push(chunk.subarray(0, newlineIdx));
-        parseResponse(Buffer.concat(chunks, lineLen));
-        return;
-      }
-      totalBytes += chunk.length;
-      if (totalBytes > MAX_LINE_BYTES) {
-        finish(null);
-        return;
-      }
-      chunks.push(chunk);
-    });
-
-    socket.once("end", () => {
-      if (settled) return;
-      if (totalBytes > 0) {
-        parseResponse(Buffer.concat(chunks, totalBytes));
-      } else {
-        finish(null);
-      }
-    });
-
-    socket.once("error", (err: NodeJS.ErrnoException) => {
-      if (settled) return;
-      // Retry briefly if the parent socket is still completing async bind on the immediate tick.
-      if (
-        (err.code === "ENOENT" || err.code === "ECONNREFUSED") &&
-        attempt < MAX_CONNECT_RETRIES
-      ) {
-        settled = true;
-        clearTimeout(timer);
-        try {
-          socket.destroy();
-        } catch {
-          /* best-effort */
-        }
-        const retryTimer = setTimeout(() => {
-          void sendBridgeRequest(sockPath, payload, timeoutMs, attempt + 1).then(resolve);
-        }, CONNECT_RETRY_DELAY_MS);
-        retryTimer.unref();
-        return;
-      }
-      log.debug("confirm_bridge_client_error", {
-        type: payload.type,
-        code: err.code ?? null,
-        error: err.message,
-      });
-      finish(null);
-    });
-
-    socket.once("close", () => {
-      if (!settled) finish(null);
-    });
+    client.connect();
   });
 }
 
 /**
  * Child-side `BashPolicyUi` adapter that forwards security confirmation prompts
- * to the interactive parent over the local Unix socket bridge.
+ * to the interactive parent 100% over `pi-ws-server` (`ws://`/`wss://`).
  *
  * Returns `null` unless running inside a subagent child (`PI_SUBAGENT_CHILD === "1"`)
- * with both `__PI_CONFIRM_BRIDGE_SOCK` and `__PI_CONFIRM_BRIDGE_TOKEN` populated.
+ * with `__PI_CONFIRM_BRIDGE_SOCK` set to a `ws://`/`wss://` URL and
+ * `__PI_CONFIRM_BRIDGE_TOKEN` populated.
  */
 export function createParentConfirmBridgeUi(
   options?: ParentConfirmBridgeUiOptions,
@@ -848,14 +646,15 @@ export function createParentConfirmBridgeUi(
   const env = options?.env ?? process.env;
   if (env.PI_SUBAGENT_CHILD !== "1") return null;
 
-  const sockPath = (env[CONFIRM_BRIDGE_SOCK_ENV] ?? "").trim();
+  const wsUrl = (env[CONFIRM_BRIDGE_SOCK_ENV] ?? "").trim();
   const token = (env[CONFIRM_BRIDGE_TOKEN_ENV] ?? "").trim();
+  const wsHubToken = (options?.wsHubToken ?? env.PI_WS_TOKEN ?? "").trim() || undefined;
   const shouldConsume = options?.consumeEnv ?? (options?.env === undefined || env === process.env);
   if (shouldConsume) {
     delete env[CONFIRM_BRIDGE_SOCK_ENV];
     delete env[CONFIRM_BRIDGE_TOKEN_ENV];
   }
-  if (!sockPath || !token) return null;
+  if (!wsUrl || !token || !isWsHubConfirmUrl(wsUrl)) return null;
 
   const selectTimeoutMs =
     typeof options?.selectTimeoutMs === "number" && options.selectTimeoutMs > 0
@@ -865,6 +664,34 @@ export function createParentConfirmBridgeUi(
     typeof options?.notifyTimeoutMs === "number" && options.notifyTimeoutMs > 0
       ? options.notifyTimeoutMs
       : DEFAULT_NOTIFY_TIMEOUT_MS;
+  const initializedAt = Date.now();
+
+  async function sendWithInitialAuthRetry(
+    payload: Record<string, unknown>,
+    timeoutMs: number,
+  ): Promise<BridgeResponse | null> {
+    const first = await sendWsHubConfirmRequest(wsUrl, payload, timeoutMs, wsHubToken);
+    if (
+      first &&
+      !first.ok &&
+      first.error === "unauthorized" &&
+      Date.now() - initializedAt <= INITIAL_AUTH_RETRY_WINDOW_MS &&
+      timeoutMs > INITIAL_AUTH_RETRY_DELAY_MS
+    ) {
+      // Async parent spawn may still be finishing confirm.issue_token registration; retry once.
+      await new Promise<void>((resolve) => {
+        const t = setTimeout(resolve, INITIAL_AUTH_RETRY_DELAY_MS);
+        t.unref?.();
+      });
+      return await sendWsHubConfirmRequest(
+        wsUrl,
+        payload,
+        Math.max(1, timeoutMs - INITIAL_AUTH_RETRY_DELAY_MS),
+        wsHubToken,
+      );
+    }
+    return first;
+  }
 
   return {
     async select(
@@ -872,8 +699,7 @@ export function createParentConfirmBridgeUi(
       selectOptions: string[],
       callOpts?: { onAfkNote?: (note: string) => void },
     ): Promise<string | undefined> {
-      const resp = await sendBridgeRequest(
-        sockPath,
+      const resp = await sendWithInitialAuthRetry(
         { token, type: "select", title, options: selectOptions },
         selectTimeoutMs,
       );
@@ -895,8 +721,7 @@ export function createParentConfirmBridgeUi(
     },
 
     async notify(message: string, level: "info" | "warning" | "error"): Promise<void> {
-      await sendBridgeRequest(
-        sockPath,
+      await sendWithInitialAuthRetry(
         { token, type: "notify", message, level },
         notifyTimeoutMs,
       );

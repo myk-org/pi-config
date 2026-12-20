@@ -4,19 +4,19 @@
 import assert from "node:assert/strict";
 import { afterEach, describe, it } from "node:test";
 import { mkdirSync, rmSync, writeFileSync } from "node:fs";
-import * as net from "node:net";
 import { join } from "node:path";
 
 import comsP2p from "../../../extensions/coms/coms-p2p.js";
 import { formatComsResponseBody, formatComsResponseText } from "../../../extensions/coms/coms-shared.js";
-import { ComsRegistry } from "../../../extensions/coms/coms-registry.js";
 import { resetSessionBridge } from "../../../extensions/shared/session-bridge.js";
 import { withIsolatedComsEnv } from "../helpers/isolated-env.js";
 import { withSubagentChildEnv } from "../helpers/subagent-env.js";
 import { makeTempDir } from "../helpers/temp-dirs.js";
 import { useSupportedPiVersion } from "../helpers/pi-version-env.js";
+import { useTestComsHub } from "../helpers/coms-ws-hub.js";
 
 useSupportedPiVersion();
+const { getHub } = useTestComsHub();
 
 type Handler = (...args: any[]) => any;
 const cleanupDirs: string[] = [];
@@ -112,11 +112,16 @@ describe("COMS empty/whitespace response & inbound guard (#1442)", { concurrency
 		comsEnvRestorers.push(withIsolatedComsEnv(comsDir));
 
 		const receiver = await startPeer("receiver", "r-1442-in", "p-1442-in", workspace);
-		const endpoint = new ComsRegistry(comsDir).readEntries("p-1442-in").find((e) => e.name === "receiver")!.endpoint;
-		await new Promise<void>((res, rej) => {
-			const sock = net.createConnection(endpoint, () => sock.write(`${JSON.stringify({ type: "prompt", msg_id: "m-empty-in", sender_session: "", sender_endpoint: "", sender_name: "", sender_cwd: "", hops: 0, timestamp: new Date().toISOString(), prompt: "  \n\t " })}\n`));
-			let buf = "";
-			sock.on("data", (c) => { buf += c.toString(); if (buf.includes("\n")) { sock.end(); res(); } }).on("error", rej);
+		await getHub().server.hub.callPeerRpc("r-1442-in", "coms", "deliver", {
+			type: "prompt",
+			msg_id: "m-empty-in",
+			sender_session: "",
+			sender_endpoint: "",
+			sender_name: "",
+			sender_cwd: "",
+			hops: 0,
+			timestamp: new Date().toISOString(),
+			prompt: "  \n\t ",
 		});
 		await waitUntil(() => receiver.sent.some((s) => s.msg?.details?.msg_id === "m-empty-in"));
 		const guarded = receiver.sent.find((s) => s.msg?.details?.msg_id === "m-empty-in")!;

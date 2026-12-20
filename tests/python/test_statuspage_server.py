@@ -4,10 +4,14 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import os
 import subprocess
 import sys
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
+from urllib.parse import parse_qs, urlparse
 
 import pytest
 
@@ -115,24 +119,31 @@ def test_collect_daemons_uses_lan_url_from_pidash_api(tmp_path: Path, monkeypatc
     assert daemons["pidiff"]["url"] == "http://192.168.10.25:19290"
 
 
-def test_collect_daemons_fallback_diffport_resolves_wildcard_with_lan_host(
+def test_collect_daemons_pidiff_lockfile_resolves_wildcard_with_lan_host(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    _isolate_pi_ws_env(monkeypatch, tmp_path)
     repo_dir = tmp_path / "repo"
     repo_dir.mkdir()
-    monkeypatch.setattr(
-        sp,
-        "_fetch_pidash_json",
-        lambda _path: {
-            "lanHost": "192.168.10.25",
-            "pidash": {"running": True, "healthy": True, "port": 19190, "bind": "0.0.0.0"},
-            "pidiff": {"running": False, "healthy": False, "port": None, "bind": "0.0.0.0"},
-        },
-    )
-    sessions = [{"active": True, "cwd": str(repo_dir.resolve()), "diffPort": 19290}]
-    daemons = sp.collect_daemons(str(repo_dir), sessions_data=sessions)
+    pidiff_srv = _FakePidiffServer(bind="0.0.0.0").start()
+    try:
+        pidiff_srv.write_lockfile(tmp_path / ".pi" / "pidiff-server.lock")
+        monkeypatch.setattr(
+            sp,
+            "_fetch_pidash_json",
+            lambda _path: {
+                "lanHost": "192.168.10.25",
+                "pidash": {"running": True, "healthy": True, "port": 19190, "bind": "0.0.0.0"},
+                "pidiff": {"running": False, "healthy": False, "port": None, "bind": "0.0.0.0"},
+            },
+        )
+        daemons = sp.collect_daemons(str(repo_dir))
+    finally:
+        pidiff_srv.stop()
     assert daemons is not None
-    assert daemons["pidiff"]["url"] == "http://192.168.10.25:19290"
+    assert daemons["pidiff"]["running"] is True
+    assert daemons["pidiff"]["port"] == pidiff_srv.port
+    assert daemons["pidiff"]["url"] == f"http://192.168.10.25:{pidiff_srv.port}"
 
 
 def _eval_rewrite_url(raw_url: str, port: int, bind: str, browser_host: str) -> str:
@@ -215,3 +226,636 @@ def test_try_register_remote_bypasses_http_proxy(tmp_path: Path, monkeypatch: py
     assert len(seen_handlers) == 1
     assert isinstance(seen_handlers[0], sp_srv.ProxyHandler)
     assert seen_handlers[0].proxies == {}
+
+
+# --- pi-ws-server discovery & live-hub contracts (#1894) -------------------------------
+
+_PI_WS_ENV_VARS = ("PI_WS_URL", "PI_WS_PORT", "PI_WS_BIND", "PI_WS_TOKEN", "PI_WS_LOCKFILE")
+
+
+def _isolate_pi_ws_env(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Path:
+    """Point every pi-ws-server discovery input at an isolated temp home; returns the lockfile path."""
+    for var in _PI_WS_ENV_VARS:
+        monkeypatch.delenv(var, raising=False)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    lock_path = tmp_path / "pi-ws-server.lock"
+    monkeypatch.setenv("PI_WS_LOCKFILE", str(lock_path))
+    return lock_path
+
+
+class _FakePiWsServer:
+    """Real ThreadingHTTPServer standing in for pi-ws-server /api/health|sessions|peers|agents.
+
+    Enforces `Authorization: Bearer <token>` on every endpoint when a token is configured.
+    """
+
+    def __init__(
+        self,
+        *,
+        token: str,
+        sessions: list[dict[str, Any]],
+        peers_by_project: dict[str, list[dict[str, Any]]],
+        coms_peers_by_project: dict[str, list[dict[str, Any]]] | None = None,
+        agents: list[dict[str, Any]] | None = None,
+        subagent_sessions: list[dict[str, Any]] | None = None,
+    ) -> None:
+        self._token = token
+        self._sessions = sessions
+        self._peers_by_project = peers_by_project
+        self._coms_peers_by_project = coms_peers_by_project
+        self._agents = agents or []
+        self._subagent_sessions = subagent_sessions or []
+        self.requested_paths: list[str] = []
+        self._stopped = False
+        outer = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def _respond(self, status: int, body: Any) -> None:
+                raw = json.dumps(body).encode("utf-8")
+                self.send_response(status)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+            def do_GET(self) -> None:
+                if outer._token and self.headers.get("Authorization") != f"Bearer {outer._token}":
+                    self._respond(401, {"error": "Bearer token required"})
+                    return
+                parsed = urlparse(self.path)
+                outer.requested_paths.append(parsed.path)
+                if parsed.path == "/api/health":
+                    body: Any = outer.health
+                elif parsed.path == "/api/sessions":
+                    body = {"sessions": outer._sessions}
+                elif parsed.path == "/api/coms/peers":
+                    if outer._coms_peers_by_project is None:
+                        self._respond(404, {"error": "Not found"})
+                        return
+                    slug = (parse_qs(parsed.query).get("project") or [""])[0]
+                    body = {"peers": outer._coms_peers_by_project.get(slug, [])}
+                elif parsed.path == "/api/peers":
+                    slug = (parse_qs(parsed.query).get("project") or [""])[0]
+                    body = {"peers": outer._peers_by_project.get(slug, [])}
+                elif parsed.path == "/api/agents":
+                    body = {"agents": outer._agents, "subagentSessions": outer._subagent_sessions}
+                else:
+                    self._respond(404, {"error": "Not found"})
+                    return
+                self._respond(200, body)
+
+            def log_message(self, _format: str, *_args: object) -> None:
+                pass
+
+        self.httpd = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.httpd.daemon_threads = True
+        self.port = self.httpd.server_address[1]
+        self.health = {
+            "status": "ok",
+            "service": "pi-ws-server",
+            "protocolVersion": 3,
+            "port": self.port,
+            "bind": "127.0.0.1",
+            "sessions": len(sessions),
+            "peers": sum(len(peers) for peers in peers_by_project.values()),
+            "clients": 1,
+            "domains": ["session"],
+            "uptime": 1.0,
+        }
+        self._thread = threading.Thread(target=self.httpd.serve_forever, daemon=True)
+
+    def start(self) -> _FakePiWsServer:
+        self._thread.start()
+        return self
+
+    def stop(self) -> None:
+        if self._stopped:
+            return
+        self._stopped = True
+        self.httpd.shutdown()
+        self.httpd.server_close()
+
+    def write_lockfile(self, lock_path: Path) -> None:
+        lock_path.parent.mkdir(parents=True, exist_ok=True)
+        lock_path.write_text(json.dumps({"pid": os.getpid(), "port": self.port, "bind": "0.0.0.0"}), encoding="utf-8")
+
+
+class _FakePidiffServer:
+    """Minimal loopback HTTP server mimicking pidiff-server /api/health."""
+
+    def __init__(self, *, bind: str = "127.0.0.1", status: str = "ok") -> None:
+        self._bind = bind
+        self._status = status
+        self._stopped = False
+        outer = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self) -> None:
+                if urlparse(self.path).path != "/api/health":
+                    self.send_response(404)
+                    self.end_headers()
+                    return
+                raw = json.dumps({"status": outer._status, "port": outer.port, "bind": outer._bind}).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+            def log_message(self, _format: str, *_args: object) -> None:
+                pass
+
+        self.httpd = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.httpd.daemon_threads = True
+        self.port = self.httpd.server_address[1]
+        self._thread = threading.Thread(target=self.httpd.serve_forever, daemon=True)
+
+    def start(self) -> _FakePidiffServer:
+        self._thread.start()
+        return self
+
+    def stop(self) -> None:
+        if self._stopped:
+            return
+        self._stopped = True
+        self.httpd.shutdown()
+        self.httpd.server_close()
+
+    def write_lockfile(self, lock_path: Path) -> None:
+        lock_path.parent.mkdir(parents=True, exist_ok=True)
+        lock_path.write_text(json.dumps({"pid": os.getpid(), "port": self.port, "bind": self._bind}), encoding="utf-8")
+
+
+@pytest.mark.parametrize(
+    "mode",
+    ["lockfile", "env_port_bind", "project_settings", "global_settings", "env_url", "symlink_lockfile"],
+)
+def test_pi_ws_api_base_discovery(mode: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    server = _FakePiWsServer(token="disc-tok", sessions=[], peers_by_project={}).start()
+    lock_path = _isolate_pi_ws_env(monkeypatch, tmp_path)
+    try:
+        repo_arg: str | None = None
+        if mode == "lockfile":
+            server.write_lockfile(lock_path)
+            expected = f"http://127.0.0.1:{server.port}"
+        elif mode == "env_port_bind":
+            monkeypatch.setenv("PI_WS_PORT", str(server.port))
+            monkeypatch.setenv("PI_WS_BIND", "0.0.0.0")
+            expected = f"http://127.0.0.1:{server.port}"
+        elif mode == "project_settings":
+            repo_dir = tmp_path / "repo"
+            (repo_dir / ".pi").mkdir(parents=True)
+            (repo_dir / ".pi" / "pi-config-settings.json").write_text(
+                json.dumps({"pi_ws_port": server.port, "pi_ws_bind": "0.0.0.0"}), encoding="utf-8"
+            )
+            repo_arg = str(repo_dir)
+            expected = f"http://127.0.0.1:{server.port}"
+        elif mode == "global_settings":
+            settings_dir = tmp_path / ".pi"
+            settings_dir.mkdir()
+            (settings_dir / "pi-config-settings.json").write_text(
+                json.dumps({"pi_ws_port": server.port, "pi_ws_bind": "::"}), encoding="utf-8"
+            )
+            expected = f"http://[::1]:{server.port}"
+        elif mode == "env_url":
+            server.write_lockfile(lock_path)  # explicit PI_WS_URL must win over a live lockfile
+            monkeypatch.setenv("PI_WS_URL", "http://127.0.0.1:19999")
+            expected = "http://127.0.0.1:19999"
+        else:  # symlink_lockfile
+            real_lock = tmp_path / "real.lock"
+            real_lock.write_text(json.dumps({"port": server.port, "bind": "0.0.0.0"}), encoding="utf-8")
+            os.symlink(real_lock, lock_path)
+            monkeypatch.setenv("PI_WS_PORT", "19443")
+            expected = "http://127.0.0.1:19443"
+
+        assert sp._pi_ws_api_base(repo_arg) == expected
+    finally:
+        server.stop()
+
+
+def test_collect_daemons_reads_live_pi_ws_health(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    lock_path = _isolate_pi_ws_env(monkeypatch, tmp_path)
+    monkeypatch.setenv("PI_WS_TOKEN", "test-token")
+    monkeypatch.setattr(sp, "_fetch_pidash_json", lambda _path: None)  # PiDash completely disabled
+    repo_dir = tmp_path / "repo"
+    repo_dir.mkdir()
+    sessions = [{"sessionId": "s1", "active": True, "cwd": str(repo_dir.resolve())}]
+    server = _FakePiWsServer(token="test-token", sessions=sessions, peers_by_project={}).start()
+    try:
+        server.write_lockfile(lock_path)
+        daemons = sp.collect_daemons(str(repo_dir))
+    finally:
+        server.stop()
+
+    assert daemons is not None
+    ws = daemons["piWs"]
+    assert ws["running"] is True
+    assert ws["healthy"] is True
+    assert ws["port"] == server.port
+    assert ws["sessions"] == 1
+    assert ws["peers"] == 0
+    assert ws["clients"] == 1
+    assert ws["domains"] == ["session"]
+    assert ws["protocolVersion"] == 3
+
+
+def test_collect_daemons_probes_pidiff_lockfile_health_without_pidash(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _isolate_pi_ws_env(monkeypatch, tmp_path)
+    monkeypatch.setattr(sp, "_fetch_pidash_json", lambda _path: None)
+    repo_dir = tmp_path / "repo"
+    repo_dir.mkdir()
+    pidiff_srv = _FakePidiffServer(bind="127.0.0.1").start()
+    try:
+        pidiff_srv.write_lockfile(tmp_path / ".pi" / "pidiff-server.lock")
+        daemons = sp.collect_daemons(str(repo_dir))
+    finally:
+        pidiff_srv.stop()
+
+    assert daemons is not None
+    pidiff = daemons["pidiff"]
+    assert pidiff["running"] is True
+    assert pidiff["healthy"] is True
+    assert pidiff["port"] == pidiff_srv.port
+    assert pidiff["bind"] == "127.0.0.1"
+
+
+def test_collect_daemons_ignores_sessions_diffport_without_pidiff_lockfile(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    lock_path = _isolate_pi_ws_env(monkeypatch, tmp_path)
+    monkeypatch.setenv("PI_WS_TOKEN", "test-token")
+    monkeypatch.setattr(sp, "_fetch_pidash_json", lambda _path: None)
+    repo_dir = tmp_path / "repo"
+    repo_dir.mkdir()
+    sessions = [{"sessionId": "s1", "active": True, "cwd": str(repo_dir.resolve()), "diffPort": 19290}]
+    server = _FakePiWsServer(token="test-token", sessions=sessions, peers_by_project={}).start()
+    try:
+        server.write_lockfile(lock_path)
+        daemons = sp.collect_daemons(str(repo_dir))
+    finally:
+        server.stop()
+
+    assert daemons is not None
+    assert "pidiff" not in daemons
+
+
+@pytest.mark.parametrize("breakage", ["stopped", "wrong_token"])
+def test_collect_daemons_falls_back_to_pidash_when_pi_ws_unavailable(
+    breakage: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    lock_path = _isolate_pi_ws_env(monkeypatch, tmp_path)
+    repo_dir = tmp_path / "repo"
+    repo_dir.mkdir()
+    pidash_payload = {
+        "piWs": {"running": True, "healthy": True, "port": 19192, "bind": "127.0.0.1"},
+    }
+    monkeypatch.setattr(sp, "_fetch_pidash_json", lambda _path: pidash_payload)
+    server = _FakePiWsServer(token="test-token", sessions=[], peers_by_project={}).start()
+    try:
+        server.write_lockfile(lock_path)
+        monkeypatch.setenv("PI_WS_TOKEN", "wrong-token" if breakage == "wrong_token" else "test-token")
+        if breakage == "stopped":
+            server.stop()
+        daemons = sp.collect_daemons(str(repo_dir))
+    finally:
+        server.stop()
+
+    assert daemons is not None
+    ws = daemons["piWs"]
+    assert ws["running"] is True
+    assert ws["healthy"] is True
+    assert ws["port"] == 19192
+
+
+def test_collect_coms_peers_reads_supervised_peers_from_live_pi_ws(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    lock_path = _isolate_pi_ws_env(monkeypatch, tmp_path)
+    monkeypatch.setenv("PI_WS_TOKEN", "coms-token")
+    monkeypatch.setattr(sp, "_fetch_pidash_json", lambda _path: None)  # PiDash completely disabled
+    repo_dir = tmp_path / "repo"
+    repo_dir.mkdir()
+    slugs = sp.coms_cwd_slugs(str(repo_dir))
+    live_peers = [
+        {
+            "alive": True,
+            "supervised": True,
+            "cname": "native-worker",
+            "project": slugs[0],
+            "sessionId": "s-native",
+            "status": "working",
+            "branch": "feat/ws",
+            "cwd": str(repo_dir),
+            "model": "model-x",
+            "purpose": "discord ws",
+            "contextUsedPct": 42,
+            "queueDepth": 1,
+            "workload": {"tasks": 2, "agents": 1, "crons": 0},
+            "lastSeenAt": "2026-04-18T10:00:00.000Z",
+        },
+        {
+            "alive": True,
+            "supervised": True,
+            "cname": "pod-worker",
+            "project": slugs[0],
+            "backend": "podman",
+            "machine": "pi-peer-abc123",
+            "sessionId": "s-pod",
+            "status": "idle",
+            "branch": "main",
+            "cwd": str(repo_dir),
+            "workload": {},
+        },
+        {"alive": True, "supervised": False, "cname": "tui-peer", "project": slugs[0], "sessionId": "s-tui"},
+        {"alive": False, "supervised": True, "cname": "gone-peer", "project": slugs[0], "sessionId": "s-gone"},
+    ]
+    peers_by_project = {slug: live_peers for slug in slugs}
+    server = _FakePiWsServer(token="coms-token", sessions=[], peers_by_project=peers_by_project).start()
+    try:
+        server.write_lockfile(lock_path)
+        peers = sp.collect_coms_peers(repo_dir)
+    finally:
+        server.stop()
+
+    # Non-supervised TUIs and dead peers are filtered; working peers sort first.
+    assert [p["name"] for p in peers] == ["native-worker", "pod-worker"]
+    native = peers[0]
+    assert native["busy"] is True  # status="working" -> busy
+    assert native["session_id"] == "s-native"
+    assert native["branch"] == "feat/ws"
+    assert native["context_used_pct"] == 42
+    assert native["workload"] == {"tasks": 2, "agents": 1, "crons": 0}
+    assert "container" not in native
+    pod = peers[1]
+    assert pod["busy"] is False
+    assert pod["container"] == "pi-peer-abc123"  # podman backend + pi-peer-* machine -> container
+
+
+def test_collect_coms_peers_returns_empty_when_pi_ws_stopped(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    lock_path = _isolate_pi_ws_env(monkeypatch, tmp_path)
+    repo_dir = tmp_path / "repo"
+    repo_dir.mkdir()
+
+    def forbid_pidash(_path: str) -> Any:
+        raise AssertionError("PiDash fallback must not be called for live COMS peers")
+
+    monkeypatch.setattr(sp, "_fetch_pidash_json", forbid_pidash)
+    server = _FakePiWsServer(token="coms-token", sessions=[], peers_by_project={}).start()
+    try:
+        server.write_lockfile(lock_path)
+        server.stop()
+        peers = sp.collect_coms_peers(repo_dir)
+    finally:
+        server.stop()
+
+    assert peers == []
+
+
+def test_collect_coms_peers_prefers_api_coms_peers_telemetry(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    lock_path = _isolate_pi_ws_env(monkeypatch, tmp_path)
+    monkeypatch.setenv("PI_WS_TOKEN", "coms-token")
+    monkeypatch.setattr(sp, "_fetch_pidash_json", lambda _path: None)
+    repo_dir = tmp_path / "repo"
+    repo_dir.mkdir()
+    slugs = sp.coms_cwd_slugs(str(repo_dir))
+    rich_peers = [
+        {
+            "alive": True,
+            "supervised": True,
+            "cname": "rich-worker",
+            "project": slugs[0],
+            "sessionId": "s-rich",
+            "status": "working",
+            "contextUsedPct": 67,
+            "queueDepth": 3,
+            "container": "pi-peer-rich-123",
+            "workload": {"tasks": 4, "agents": 2, "crons": 1},
+        }
+    ]
+    server = _FakePiWsServer(
+        token="coms-token",
+        sessions=[],
+        peers_by_project={slug: [] for slug in slugs},
+        coms_peers_by_project={slug: rich_peers for slug in slugs},
+    ).start()
+    try:
+        server.write_lockfile(lock_path)
+        peers = sp.collect_coms_peers(repo_dir)
+    finally:
+        server.stop()
+
+    assert [p["name"] for p in peers] == ["rich-worker"]
+    assert peers[0]["context_used_pct"] == 67
+    assert peers[0]["queue_depth"] == 3
+    assert peers[0]["container"] == "pi-peer-rich-123"
+    assert peers[0]["workload"] == {"tasks": 4, "agents": 2, "crons": 1}
+    assert "/api/coms/peers" in server.requested_paths
+    assert "/api/peers" not in server.requested_paths
+
+
+def test_collect_coms_peers_warns_when_pi_ws_unreachable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    lock_path = _isolate_pi_ws_env(monkeypatch, tmp_path)
+    repo_dir = tmp_path / "repo"
+    repo_dir.mkdir()
+    monkeypatch.setattr(sp, "_fetch_pidash_json", lambda _path: None)
+    server = _FakePiWsServer(token="coms-token", sessions=[], peers_by_project={}).start()
+    try:
+        server.write_lockfile(lock_path)
+        server.stop()
+        with caplog.at_level("WARNING", logger="statuspage"):
+            peers = sp.collect_coms_peers(repo_dir)
+    finally:
+        server.stop()
+
+    assert peers == []
+    assert any("/pi-ws start" in rec.getMessage() for rec in caplog.records)
+
+
+def test_fetch_sessions_reads_only_from_live_pi_ws(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    lock_path = _isolate_pi_ws_env(monkeypatch, tmp_path)
+    monkeypatch.setenv("PI_WS_TOKEN", "live-token")
+    repo_dir = tmp_path / "repo"
+    repo_dir.mkdir()
+    slug = sp.coms_cwd_slugs(repo_dir.resolve())[0]
+
+    def forbid_pidash(path: str, *_a: Any, **_kw: Any) -> Any:
+        raise AssertionError(f"PiDash must not be called when stopped ({path})")
+
+    monkeypatch.setattr(sp, "_fetch_pidash_json", forbid_pidash)
+    server = _FakePiWsServer(
+        token="live-token",
+        sessions=[{"sessionId": "s-1", "cwd": str(repo_dir.resolve()), "project": slug, "cname": "worker-1"}],
+        peers_by_project={},
+    ).start()
+    try:
+        server.write_lockfile(lock_path)
+        sessions = sp._fetch_sessions_json(repo_path=repo_dir)
+    finally:
+        server.stop()
+
+    assert sessions is not None and len(sessions) == 1
+    assert sessions[0]["sessionId"] == "s-1"
+    assert sessions[0]["active"] is True
+    assert sessions[0]["comsProject"] == slug
+    assert sessions[0]["comsName"] == "worker-1"
+
+
+def test_collect_running_agents_reads_only_from_live_pi_ws(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    lock_path = _isolate_pi_ws_env(monkeypatch, tmp_path)
+    monkeypatch.setenv("PI_WS_TOKEN", "live-token")
+    repo_dir = tmp_path / "repo"
+    repo_dir.mkdir()
+
+    def forbid_pidash(path: str, *_a: Any, **_kw: Any) -> Any:
+        raise AssertionError(f"PiDash must not be called when stopped ({path})")
+
+    monkeypatch.setattr(sp, "_fetch_pidash_json", forbid_pidash)
+    server = _FakePiWsServer(
+        token="live-token",
+        sessions=[],
+        peers_by_project={},
+        agents=[
+            {
+                "id": "ag-1",
+                "name": "python-expert",
+                "agent": "python-expert",
+                "mode": "async",
+                "status": "running",
+                "elapsedMs": 1200,
+                "currentTool": "bash",
+                "cwd": str(repo_dir.resolve()),
+                "sessionId": "s-1",
+            },
+            {
+                "id": "ag-other",
+                "name": "other",
+                "status": "running",
+                "cwd": str(tmp_path / "other-repo"),
+            },
+        ],
+    ).start()
+    try:
+        server.write_lockfile(lock_path)
+        agents = sp.collect_running_agents(repo_dir, worktrees_data=None)
+    finally:
+        server.stop()
+
+    assert [a["id"] for a in agents] == ["ag-1"]
+    assert agents[0]["current_tool"] == "bash"
+
+
+def test_fetch_sessions_never_falls_back_to_pidash_when_pi_ws_stopped(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    lock_path = _isolate_pi_ws_env(monkeypatch, tmp_path)
+    repo_dir = tmp_path / "repo"
+    repo_dir.mkdir()
+
+    def forbid_pidash(path: str, *_a: Any, **_kw: Any) -> Any:
+        raise AssertionError(f"PiDash fallback must not be called for {path}")
+
+    monkeypatch.setattr(sp, "_fetch_pidash_json", forbid_pidash)
+    server = _FakePiWsServer(token="live-token", sessions=[], peers_by_project={}).start()
+    try:
+        server.write_lockfile(lock_path)
+        server.stop()
+        assert sp._fetch_sessions_json(repo_path=repo_dir) is None
+    finally:
+        server.stop()
+
+
+def test_collect_running_agents_never_falls_back_to_pidash_when_pi_ws_stopped(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    lock_path = _isolate_pi_ws_env(monkeypatch, tmp_path)
+    repo_dir = tmp_path / "repo"
+    repo_dir.mkdir()
+
+    def forbid_pidash(path: str, *_a: Any, **_kw: Any) -> Any:
+        raise AssertionError(f"PiDash fallback must not be called for {path}")
+
+    monkeypatch.setattr(sp, "_fetch_pidash_json", forbid_pidash)
+    server = _FakePiWsServer(token="live-token", sessions=[], peers_by_project={}).start()
+    try:
+        server.write_lockfile(lock_path)
+        server.stop()
+        assert sp.collect_running_agents(repo_dir, worktrees_data=None) == []
+    finally:
+        server.stop()
+
+
+def test_statuspage_server_bind_default_precedence(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.delenv("PI_STATUSPAGE_BIND", raising=False)
+    monkeypatch.delenv("PI_WS_BIND", raising=False)
+    assert sp_srv.build_parser().parse_args([]).bind == "127.0.0.1"
+
+    global_dir = tmp_path / ".pi"
+    global_dir.mkdir()
+    settings_path = global_dir / "pi-config-settings.json"
+    settings_path.write_text(json.dumps({"pi_ws_bind": "not-an-ip", "statuspage_bind": "100.64.1.9"}), encoding="utf-8")
+    assert sp_srv.build_parser().parse_args([]).bind == "127.0.0.1"
+
+    settings_path.write_text(json.dumps({"statuspage_bind": "100.64.1.9"}), encoding="utf-8")
+    assert sp_srv.build_parser().parse_args([]).bind == "100.64.1.9"
+
+    monkeypatch.setenv("PI_STATUSPAGE_BIND", "100.64.1.10")
+    assert sp_srv.build_parser().parse_args([]).bind == "100.64.1.10"
+
+    # Global pi_ws_bind strictly overrides PI_STATUSPAGE_BIND and retired statuspage_bind.
+    settings_path.write_text(
+        json.dumps({"pi_ws_bind": "100.64.1.2", "statuspage_bind": "100.64.1.9"}), encoding="utf-8"
+    )
+    assert sp_srv.build_parser().parse_args([]).bind == "100.64.1.2"
+
+    # PI_WS_BIND strictly overrides global pi_ws_bind and PI_STATUSPAGE_BIND.
+    monkeypatch.setenv("PI_WS_BIND", "0.0.0.0")
+    assert sp_srv.build_parser().parse_args([]).bind == "0.0.0.0"
+    assert sp_srv.build_parser().parse_args(["--bind", "::1"]).bind == "::1"
+
+
+@pytest.mark.parametrize(
+    ("raw_url", "expected"),
+    [
+        ("ws://127.0.0.1:19192/ws/client", "http://127.0.0.1:19192"),
+        ("wss://hub.example:8443/ws/peer/", "https://hub.example:8443"),
+        ("wss://hub.example:8443/sub/ws/client", "https://hub.example:8443/sub"),
+        ("ws://[::1]:19555/ws/peer", "http://[::1]:19555"),
+        ("http://127.0.0.1:19999/ws/client", "http://127.0.0.1:19999"),
+    ],
+)
+def test_pi_ws_api_base_normalizes_ws_urls(
+    raw_url: str, expected: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _isolate_pi_ws_env(monkeypatch, tmp_path)
+    monkeypatch.setenv("PI_WS_URL", raw_url)
+    assert sp._pi_ws_api_base() == expected
+
+
+def test_pi_ws_api_base_ignores_project_pi_ws_bind(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _isolate_pi_ws_env(monkeypatch, tmp_path)
+    repo_dir = tmp_path / "repo"
+    (repo_dir / ".pi").mkdir(parents=True)
+    (repo_dir / ".pi" / "pi-config-settings.json").write_text(
+        json.dumps({"pi_ws_port": 19555, "pi_ws_bind": "198.51.100.9"}), encoding="utf-8"
+    )
+    assert sp._pi_ws_api_base(repo_dir) == "http://127.0.0.1:19555"
+
+
+def test_pidash_api_base_resolves_unified_bind(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _isolate_pi_ws_env(monkeypatch, tmp_path)
+    monkeypatch.delenv("PI_PIDASH_PORT", raising=False)
+    global_dir = tmp_path / ".pi"
+    global_dir.mkdir(exist_ok=True)
+    (global_dir / "pi-config-settings.json").write_text(json.dumps({"pi_ws_bind": "::"}), encoding="utf-8")
+    assert sp._pidash_api_base() == f"http://[::1]:{sp.DEFAULT_PIDASH_PORT}"
+
+    monkeypatch.setenv("PI_WS_BIND", "100.64.1.5")
+    assert sp._pidash_api_base() == f"http://100.64.1.5:{sp.DEFAULT_PIDASH_PORT}"
+
+    (global_dir / "pidash.lock").write_text(json.dumps({"port": 19191, "bind": "0.0.0.0"}), encoding="utf-8")
+    assert sp._pidash_api_base() == "http://127.0.0.1:19191"

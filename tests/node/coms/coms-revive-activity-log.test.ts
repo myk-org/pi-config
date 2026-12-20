@@ -24,6 +24,9 @@ import { createTailHistoryReader, readRecentHistoryRecords, type HistoryRecord }
 import { fakeCommandCtx, fakeCustom, type FakeCustomFactory } from "../helpers/fake-extension-ctx.js";
 import { isolatedChildEnv } from "../helpers/isolated-env.js";
 import { makeTempDir } from "../helpers/temp-dirs.js";
+import { useTestComsHub } from "../helpers/coms-ws-hub.js";
+
+useTestComsHub();
 
 const tempDirs: string[] = [];
 const spawnedChildren: ChildProcess[] = [];

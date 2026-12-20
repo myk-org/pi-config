@@ -236,25 +236,19 @@ describe("pidash loopback /api/* surface", () => {
     const now = 1_750_000_000_000;
     const deps = makeBaseDeps(tmpRoot, { now: () => now });
     const reg = new ComsRegistry(deps.comsDir!);
-    const mkSock = (n: string) => {
-      const p = path.join(deps.comsDir!, "sockets", `${n}.sock`);
-      fs.mkdirSync(path.dirname(p), { recursive: true });
-      fs.writeFileSync(p, "");
-      return p;
-    };
     const base = {
       model: "m",
-      color: "#fff",
       pid: process.pid,
       cwd: tmpRoot,
-      started_at: new Date(now - 30_000).toISOString(),
-      heartbeat_at: new Date(now - 5_000).toISOString(),
+      startedAt: new Date(now - 30_000).toISOString(),
+      heartbeatAt: new Date(now - 5_000).toISOString(),
       explicit: true,
-      version: 1,
     };
-    reg.writeEntryAtomic({ ...base, coms_session_id: "s-a", name: "alpha", purpose: "build", endpoint: mkSock("a"), busy: false, context_used_pct: 42, queue_depth: 1, workload: { agents: 1, tasks: 2, crons: 0 } }, "proj-a");
-    reg.writeEntryAtomic({ ...base, coms_session_id: "s-b", name: "beta", purpose: "idle", endpoint: mkSock("b"), busy: false, workload: { agents: 0, tasks: 3, crons: 1 } }, "proj-b");
-    reg.writeEntryAtomic({ ...base, coms_session_id: "s-dead", name: "ghost", purpose: "stale", endpoint: mkSock("dead"), heartbeat_at: new Date(now - 300_000).toISOString(), busy: false }, "proj-a");
+    deps.getLivePeers = () => [
+      { ...base, project: "proj-a", comsSessionId: "s-a", name: "alpha", purpose: "build", endpoint: "ws-hub://s-a", busy: false, contextUsedPct: 42, queueDepth: 1, workload: { agents: 1, tasks: 2, crons: 0 } },
+      { ...base, project: "proj-b", comsSessionId: "s-b", name: "beta", purpose: "idle", endpoint: "ws-hub://s-b", busy: false, contextUsedPct: null, queueDepth: null, workload: { agents: 0, tasks: 3, crons: 1 } },
+      { ...base, project: "proj-a", comsSessionId: "s-dead", name: "ghost", purpose: "stale", endpoint: "ws-hub://s-dead", heartbeatAt: new Date(now - 300_000).toISOString(), busy: false, contextUsedPct: null, queueDepth: null },
+    ];
 
     fs.mkdirSync(reg.peersDir(), { recursive: true });
     fs.writeFileSync(path.join(reg.peersDir(), "alpha@proj-a.json"), JSON.stringify({ cname: "alpha", project: "proj-a", childPid: process.pid, container: "pi-peer-proj-a-alpha" }));
@@ -289,27 +283,23 @@ describe("pidash loopback /api/* surface", () => {
     const now = 1_750_000_000_000;
     const deps = makeBaseDeps(tmpRoot, { now: () => now });
     const reg = new ComsRegistry(deps.comsDir!);
-    const mkSock = (n: string) => {
-      const p = path.join(deps.comsDir!, "sockets", `${n}.sock`);
-      fs.mkdirSync(path.dirname(p), { recursive: true });
-      fs.writeFileSync(p, "");
-      return p;
-    };
     const base = {
       model: "m",
-      color: "#fff",
       cwd: tmpRoot,
-      started_at: new Date(now - 10_000).toISOString(),
-      heartbeat_at: new Date(now - 1_000).toISOString(),
+      startedAt: new Date(now - 10_000).toISOString(),
+      heartbeatAt: new Date(now - 1_000).toISOString(),
       explicit: true,
-      version: 1,
       busy: false,
+      contextUsedPct: null,
+      queueDepth: null,
     };
-    reg.writeEntryAtomic({ ...base, coms_session_id: "s-nat", name: "native-sup", purpose: "p", pid: process.pid, endpoint: mkSock("nat") }, "proj-a");
-    reg.writeEntryAtomic({ ...base, coms_session_id: "s-reuse", name: "reused", purpose: "p", pid: process.pid, pi_session_id: "new-sess", endpoint: mkSock("reuse") }, "proj-a");
-    reg.writeEntryAtomic({ ...base, coms_session_id: "s-ret", name: "retired", purpose: "p", pid: process.pid, endpoint: mkSock("ret") }, "proj-a");
-    reg.writeEntryAtomic({ ...base, coms_session_id: "s-sh-sup", name: "shared", purpose: "sup", pid: process.pid, pi_session_id: "sess-sup", endpoint: mkSock("sh1") }, "proj-a");
-    reg.writeEntryAtomic({ ...base, coms_session_id: "s-sh-tui", name: "shared", purpose: "tui", pid: process.ppid, pi_session_id: "sess-tui", endpoint: mkSock("sh2") }, "proj-a");
+    deps.getLivePeers = () => [
+      { ...base, project: "proj-a", comsSessionId: "s-nat", name: "native-sup", purpose: "p", pid: process.pid, endpoint: "ws-hub://s-nat" },
+      { ...base, project: "proj-a", comsSessionId: "s-reuse", name: "reused", purpose: "p", pid: process.pid, piSessionId: "new-sess", endpoint: "ws-hub://s-reuse" },
+      { ...base, project: "proj-a", comsSessionId: "s-ret", name: "retired", purpose: "p", pid: process.pid, endpoint: "ws-hub://s-ret" },
+      { ...base, project: "proj-a", comsSessionId: "s-sh-sup", name: "shared", purpose: "sup", pid: process.pid, piSessionId: "sess-sup", endpoint: "ws-hub://s-sh-sup" },
+      { ...base, project: "proj-a", comsSessionId: "s-sh-tui", name: "shared", purpose: "tui", pid: process.ppid, piSessionId: "sess-tui", endpoint: "ws-hub://s-sh-tui" },
+    ];
 
     fs.mkdirSync(reg.peersDir(), { recursive: true });
     fs.writeFileSync(path.join(reg.peersDir(), "native-sup@proj-a.json"), JSON.stringify({ cname: "native-sup", project: "proj-a", childPid: process.pid, sandbox: "off" }));
@@ -339,12 +329,27 @@ describe("pidash loopback /api/* surface", () => {
     fs.writeFileSync(path.join(linkedWt, "dirty.txt"), "untracked\n", "utf8");
     fs.mkdirSync(path.join(repoDir, ".worktrees", "stale-ghost"), { recursive: true });
 
-    const deps = makeBaseDeps(tmpRoot, { now: () => now });
-    const reg = new ComsRegistry(deps.comsDir!);
-    const sock = path.join(deps.comsDir!, "sockets", "wt.sock");
-    fs.mkdirSync(path.dirname(sock), { recursive: true });
-    fs.writeFileSync(sock, "");
-    reg.writeEntryAtomic({ coms_session_id: "s-wt", name: "peer-x", purpose: "wt", model: "m", color: "#fff", pid: process.pid, endpoint: sock, cwd: linkedWt, started_at: new Date(now - 10_000).toISOString(), heartbeat_at: new Date(now - 1_000).toISOString(), explicit: true, version: 1, busy: true }, "repo");
+    const deps = makeBaseDeps(tmpRoot, {
+      now: () => now,
+      getLivePeers: () => [
+        {
+          project: "repo",
+          comsSessionId: "s-wt",
+          name: "peer-x",
+          purpose: "wt",
+          model: "m",
+          pid: process.pid,
+          endpoint: "ws-hub://s-wt",
+          cwd: linkedWt,
+          startedAt: new Date(now - 10_000).toISOString(),
+          heartbeatAt: new Date(now - 1_000).toISOString(),
+          explicit: true,
+          busy: true,
+          contextUsedPct: null,
+          queueDepth: null,
+        },
+      ],
+    });
 
     const router = createPidashApiRouter(deps);
     const gitRes = (await invokeRouter(router, { urlPath: `/api/worktrees?cwd=${encodeURIComponent(repoDir)}` })).response.json();
