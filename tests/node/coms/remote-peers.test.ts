@@ -100,6 +100,7 @@ function makeSpawnArgs(
     hubPort: 7878,
     localHubHttpBaseUrl: "http://127.0.0.1:7878",
     agentDir,
+    podmanImage: "localhost/pi-peer:8f00d03ffecf",
     ...restOverrides,
     deps: {
       probeRemoteMachine: async (m) => makeProbeOk(m),

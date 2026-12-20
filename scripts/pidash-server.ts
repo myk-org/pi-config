@@ -18,10 +18,13 @@ import { fileURLToPath } from "node:url";
 import {
   DEFAULT_BIND_ADDRESS,
   formatHostForUrl,
+  isAllowedDaemonOrigin,
+  isLocalHostClient,
   parseBindAddress,
   resolveLocalProbeHost,
 } from "../extensions/shared/lan-host.ts";
 import { createLogger } from "../extensions/shared/logger.ts";
+import { validateRemoteMachineAlias } from "../extensions/shared/remote-machines.ts";
 import type { SessionInfo, SessionSnapshotPayload } from "../extensions/shared/types.ts";
 import { createWsHubClient, resolveWsHubConnection, type WsHubClient } from "../extensions/shared/ws-hub-client.ts";
 import { DEFAULT_PI_WS_PORT, type WsHubEventMessage } from "../extensions/shared/ws-hub-protocol.ts";
@@ -478,6 +481,98 @@ export async function startPidashServer(opts: StartPidashServerOptions = {}): Pr
     verifyToken: (token, remoteAddress) => voiceTokenStore.verify(token, remoteAddress),
   });
 
+  const handleMachineImageSyncRoute = (
+    url: URL,
+    req: http.IncomingMessage,
+    res: http.ServerResponse,
+  ): boolean => {
+    if (url.pathname !== "/api/machines/sync-image") return false;
+    const sendJson = (status: number, body: unknown) => {
+      const payload = JSON.stringify(body);
+      res.writeHead(status, {
+        "Content-Type": "application/json; charset=utf-8",
+        "Cache-Control": "no-store",
+        "Content-Length": Buffer.byteLength(payload, "utf8"),
+      });
+      res.end(payload);
+    };
+    if ((req.method || "GET").toUpperCase() !== "POST") {
+      sendJson(405, { ok: false, error: "Method not allowed" });
+      return true;
+    }
+    const origin = req.headers.origin;
+    if (origin && !isAllowedDaemonOrigin(origin, req.headers.host, listenAddress)) {
+      serverLog.warn("pidash_machine_sync_image_rejected_origin", { origin, host: req.headers.host });
+      sendJson(403, { ok: false, error: "Forbidden Origin header" });
+      return true;
+    }
+    if (!isLocalHostClient(req.socket.remoteAddress, listenAddress, req.socket.localAddress)) {
+      serverLog.warn("pidash_machine_sync_image_rejected_remote", { remoteAddress: req.socket.remoteAddress ?? null });
+      sendJson(403, { ok: false, error: "Remote Podman image sync is restricted to local callers" });
+      return true;
+    }
+    const contentType = String(req.headers["content-type"] ?? "").trim().toLowerCase();
+    if (!/^application\/json(?:\s*;|$)/.test(contentType)) {
+      sendJson(415, { ok: false, error: "Content-Type must be application/json" });
+      return true;
+    }
+    const chunks: Buffer[] = [];
+    let total = 0;
+    let done = false;
+    req.on("data", (chunk: Buffer) => {
+      if (done) return;
+      total += chunk.length;
+      if (total > 16 * 1024) {
+        done = true;
+        sendJson(413, { ok: false, error: "Request body too large" });
+        return;
+      }
+      chunks.push(chunk);
+    });
+    req.on("end", () => {
+      if (done) return;
+      done = true;
+      let parsed: Record<string, unknown>;
+      try {
+        const raw = Buffer.concat(chunks).toString("utf8").trim();
+        const obj = raw ? JSON.parse(raw) : {};
+        if (!obj || typeof obj !== "object" || Array.isArray(obj)) {
+          sendJson(400, { ok: false, error: "JSON body must be an object" });
+          return;
+        }
+        parsed = obj as Record<string, unknown>;
+      } catch {
+        sendJson(400, { ok: false, error: "Invalid JSON body" });
+        return;
+      }
+      const aliasCheck = validateRemoteMachineAlias(parsed.alias);
+      if (!aliasCheck.ok) {
+        sendJson(400, { ok: false, error: aliasCheck.error });
+        return;
+      }
+      if (!hubClient.isConnected()) {
+        sendJson(503, { ok: false, error: "pi-ws-server is currently unavailable" });
+        return;
+      }
+      void hubClient
+        .rpc<Record<string, unknown>>("machines", "sync_image", { alias: aliasCheck.value }, { timeoutMs: 1_800_000 })
+        .then((result) => {
+          sendJson(result?.ok ? 200 : 502, result);
+        })
+        .catch((err: any) => {
+          const msg = err instanceof Error ? err.message : String(err);
+          serverLog.warn("pidash_machine_sync_image_rpc_failed", { alias: aliasCheck.value, error: msg });
+          sendJson(502, { ok: false, error: msg });
+        });
+    });
+    req.on("error", () => {
+      if (done) return;
+      done = true;
+      sendJson(400, { ok: false, error: "Failed to read request body" });
+    });
+    return true;
+  };
+
   const daemon = createDaemonServer({
     port: requestedPort,
     uiDir:
@@ -490,7 +585,9 @@ export async function startPidashServer(opts: StartPidashServerOptions = {}): Pr
     registerSignalHandlers,
 
     extraApiRoutes: (url, req, res) =>
-      pidashApiRouter(url, req, res) || voiceTranscribeRouter(url, req, res),
+      handleMachineImageSyncRoute(url, req, res) ||
+      pidashApiRouter(url, req, res) ||
+      voiceTranscribeRouter(url, req, res),
 
     onPiMessage: () => {},
     onPiClose: () => {},
