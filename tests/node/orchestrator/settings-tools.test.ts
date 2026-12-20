@@ -259,6 +259,22 @@ describe("settings_set tool (#1473)", () => {
     assert.equal(evilPrompt.split("\n").find((l) => l.trim().startsWith('+ "forged"')), undefined);
   });
 
+  it("marks protected_branches_exclude as a protected setting key with security approval banner", () => {
+    assert.equal(PROTECTED_SETTING_KEYS.has("protected_branches_exclude"), true);
+    const prompt = buildSettingsApprovalPrompt({
+      action: "set",
+      key: "protected_branches_exclude",
+      scope: "project",
+      scopeFile: "/tmp/proj/.pi/pi-config-settings.json",
+      def: SETTINGS_KEYS.protected_branches_exclude,
+      hadOld: false,
+      oldValue: undefined,
+      newValue: ["dev"],
+    });
+    assert.match(prompt, /SECURITY-SENSITIVE SETTING CHANGE/);
+    assert.match(prompt, /\+ "dev"/);
+  });
+
   it("persists approved set/reset/JSON-encoded structured settings, emits settings-changed, and redacts credentials in response", async () => {
     const { tools, emitted } = createToolHarness();
     const tool = tools.get("settings_set");

@@ -231,6 +231,54 @@ describe("evaluateBashPolicy quoting, dangerous commands & workflow guards", () 
     assert.match(pushRes.reason, /Cannot push to 'main'/);
   });
 
+  it("allows commits on a protected branch listed in protected_branches_exclude", async () => {
+    const dir = makeTempDir("pi-bash-policy-exclude-commit-");
+    initRepo(dir, "master");
+    writeProjectSettings(dir, { protected_branches_exclude: ["master"] });
+    const res = await evaluateBashPolicy({ command: "git commit -m 'allowed'", cwd: dir, agentName: "git-expert" });
+    assert.equal(res.action, "allow");
+  });
+
+  it("allows pushes on and targeting an excluded protected branch while keeping main blocked", async () => {
+    const masterDir = makeTempDir("pi-bash-policy-exclude-push-master-");
+    initRepo(masterDir, "master");
+    writeProjectSettings(masterDir, { protected_branches_exclude: ["master"] });
+    assert.equal((await evaluateBashPolicy({ command: "git push origin master", cwd: masterDir, agentName: "git-expert" })).action, "allow");
+    const pushToMainFromMaster = await evaluateBashPolicy({ command: "git push origin HEAD:main", cwd: masterDir, agentName: "git-expert" });
+    assert.equal(pushToMainFromMaster.action, "block");
+    assert.match(pushToMainFromMaster.reason, /Cannot push to 'main'/);
+
+    const featDir = makeTempDir("pi-bash-policy-exclude-push-feat-");
+    initRepo(featDir, "feat/test");
+    writeProjectSettings(featDir, { protected_branches_exclude: ["master"] });
+    assert.equal((await evaluateBashPolicy({ command: "git push origin HEAD:master", cwd: featDir, agentName: "git-expert" })).action, "allow");
+    const pushToMainFromFeat = await evaluateBashPolicy({ command: "git push origin HEAD:main", cwd: featDir, agentName: "git-expert" });
+    assert.equal(pushToMainFromFeat.action, "block");
+    assert.match(pushToMainFromFeat.reason, /Cannot push to 'main'/);
+  });
+
+  it("keeps non-excluded protected branch main blocked on commit when another branch is excluded", async () => {
+    const mainDir = makeTempDir("pi-bash-policy-exclude-main-blocked-");
+    initRepo(mainDir, "main");
+    writeProjectSettings(mainDir, { protected_branches_exclude: ["master"] });
+    const res = await evaluateBashPolicy({ command: "git commit -m 'blocked'", cwd: mainDir, agentName: "git-expert" });
+    assert.equal(res.action, "block");
+    assert.match(res.reason, /Cannot commit to 'main'/);
+  });
+
+  it("trims whitespace in protected_branches_exclude and preserves cached protected branches", async () => {
+    const dir = makeTempDir("pi-bash-policy-exclude-trim-");
+    initRepo(dir, "master");
+    writeProjectSettings(dir, { protected_branches_exclude: ["  master  ", "   "] });
+    const allowed = await evaluateBashPolicy({ command: "git commit -m 'trimmed'", cwd: dir, agentName: "git-expert" });
+    assert.equal(allowed.action, "allow");
+
+    writeProjectSettings(dir, { protected_branches_exclude: [] });
+    const blocked = await evaluateBashPolicy({ command: "git commit -m 'blocked again'", cwd: dir, agentName: "git-expert" });
+    assert.equal(blocked.action, "block");
+    assert.match(blocked.reason, /Cannot commit to 'master'/);
+  });
+
   it("invokes checkReviewLoopCommit gate for git-expert commits", async () => {
     const featDir = makeTempDir("pi-bash-policy-review-");
     initRepo(featDir, "feat/test");

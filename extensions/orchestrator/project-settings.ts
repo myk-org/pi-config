@@ -94,6 +94,7 @@ export type ToolPermissions = Record<string, ToolPermissionRuleValue>;
 type SpecialSettingValueMap = {
   commit_trailer: boolean | string;
   dangerous_command_allowlist: string[];
+  protected_branches_exclude: string[];
   restricted_folders: string[];
   outside_cwd_access: OutsideCwdAccessMode;
   outside_cwd_allowlist: string[];

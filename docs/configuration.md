@@ -92,6 +92,22 @@ export PI_COMMIT_TRAILER="Assisted-by"
 export PI_ALLOW_PUSH_TO_PROTECTED_BRANCHES=true
 ```
 
+### `protected_branches_exclude`
+
+| Parameter | Type | Default | Environment variable | Description | Effect |
+|---|---|---|---|---|---|
+| `protected_branches_exclude` | string[] | `[]` | `PI_PROTECTED_BRANCHES_EXCLUDE` | Exact branch names excluded from protected-branch commit and push blocks. | Removes exact trimmed branch names from the protected-branch set checked on `git commit` and `git push` while keeping all other protected branches (such as `main`) blocked (whitespace-only entries are ignored; `allow_push_to_protected_branches: true` supersedes exclusions; detached-HEAD, merged-branch, and merged-PR checks remain active). Follows standard replace-on-override precedence (`nearest project > ancestor project > env > global > default`, matching `allow_push_to_protected_branches`, rather than unioning global and project lists) so repositories can share branch exemptions in `.pi/pi-config-settings.json`. Security-sensitive setting (triggers the protected-key approval warning in `settings_set`). Env var accepts a comma-separated list or a JSON string array. |
+
+```json
+{
+  "protected_branches_exclude": ["dev"]
+}
+```
+
+```bash
+export PI_PROTECTED_BRANCHES_EXCLUDE="dev"
+```
+
 ### `use_worktrees`
 
 | Parameter | Type | Default | Environment variable | Description | Effect |
