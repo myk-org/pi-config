@@ -2801,6 +2801,38 @@ export function createGuildChannelManager(port: GuildChannelPort): GuildChannelM
       const threadName = formatSubagentThreadName(subagent);
       const startLine = `⚡ **${threadName}** started`;
 
+      // Reuse an existing active subagent thread in the same parent channel with the same name
+      // (e.g. reconnect/reload under a new sessionId) instead of spawning duplicate threads.
+      const normalizedThreadName = threadName.trim().toLowerCase();
+      for (const [prevSid, prevEntry] of [...subagentsMap.entries()]) {
+        if (
+          prevSid !== sessionId &&
+          prevEntry.status === "active" &&
+          prevEntry.parentChannelId === parentChannelId &&
+          prevEntry.threadId &&
+          prevEntry.threadName.trim().toLowerCase() === normalizedThreadName &&
+          !port.isSessionLive(prevSid)
+        ) {
+          subagentsMap.delete(prevSid);
+          const reused: DiscordMappedSubagentView = {
+            ...prevEntry,
+            sessionId,
+            parentSessionId,
+          };
+          subagentsMap.set(sessionId, reused);
+          subagentThreadIds.set(prevEntry.threadId, sessionId);
+          persistSubagents();
+          log.info("reused existing active subagent thread on reconnect", {
+            sessionId,
+            previousSessionId: prevSid,
+            parentChannelId,
+            threadId: prevEntry.threadId,
+            threadName,
+          });
+          return { ...reused };
+        }
+      }
+
       if (threadPermissionDenied || !port.createPublicThread) {
         await port.sendChannelMessage?.(parentChannelId, startLine).catch((err: unknown) => {
           log.debug("subagent fallback start line failed", { sessionId, parentChannelId, error: String(err) });
@@ -3550,12 +3582,12 @@ export function formatWorkThreadThinking(
 export interface TurnWorkThreadPort {
   /** Start a Public Thread attached directly to an existing message in the session channel. */
   startThreadFromMessage: (channelId: string, messageId: string, name: string) => Promise<{ threadId: string }>;
-  /** Send a compact starter message in the session channel and start a Public Thread on it. */
+  /** Send a compact starter message in the session channel and start a Public Thread on it (or reuse an active Work Thread with `messageId: null`). */
   sendStarterAndStartThread: (
     channelId: string,
     starterText: string,
     name: string,
-  ) => Promise<{ messageId: string; threadId: string }>;
+  ) => Promise<{ messageId: string | null; threadId: string }>;
   /** Post a formatted message inside the turn's Public Thread. */
   sendThreadMessage: (threadId: string, text: string) => Promise<void>;
   /** Optional attachment upload inside the turn's Public Thread (reuses `discord-outbound-files`). */
@@ -3768,7 +3800,7 @@ export function createTurnWorkThreadManager(port: TurnWorkThreadPort): TurnWorkT
       if (state.cancelled) return null;
       try {
         const started = await port.sendStarterAndStartThread(state.channelId, DEFAULT_WORK_STARTER_TEXT, name);
-        state.starterMessageId = started.messageId;
+        state.starterMessageId = started.messageId ?? null;
         state.threadId = started.threadId;
         rememberThread(started.threadId);
         return state.cancelled ? null : started.threadId;

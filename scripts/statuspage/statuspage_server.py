@@ -291,20 +291,6 @@ def _parse_repo_spec(spec: str) -> tuple[str, Path]:
     return resolved.name, resolved
 
 
-def _coms_slugs(repo_dir: Path) -> list[str]:
-    if _unavailable_network_mount(repo_dir) is not None:
-        resolved = str(_safe_lexical_path(repo_dir))
-    else:
-        resolved = str(repo_dir.resolve())
-    regex_slug = re.sub(r"[^A-Za-z0-9]+", "__", resolved).strip("_")
-    slash_slug = resolved.lstrip("/").replace("/", "__")
-    slugs: list[str] = []
-    for slug in (regex_slug, slash_slug):
-        if slug and slug not in slugs:
-            slugs.append(slug)
-    return slugs
-
-
 def _resolve_git_dir(repo_dir: Path) -> Path | None:
     if _unavailable_network_mount(repo_dir) is not None or _repo_git_unavailable_mount(repo_dir) is not None:
         return None
@@ -472,10 +458,8 @@ def _stat_entry(key: str, path: Path) -> tuple[str, int, int] | None:
 def compute_local_fingerprint(
     repo_dir: Path,
     out_dir: Path,
-    *,
-    coms_root: Path | None = None,
 ) -> tuple[tuple[str, int, int], ...]:
-    """Stat-only fingerprint of local git refs, worktrees, COMS agents, and status inputs."""
+    """Stat-only fingerprint of local git refs, worktrees, and status inputs."""
     if _unavailable_network_mount(repo_dir) is not None or _unavailable_network_mount(out_dir) is not None:
         return ()
     entries: list[tuple[str, int, int]] = []
@@ -511,19 +495,6 @@ def compute_local_fingerprint(
                 if not wt_dir.is_dir():
                     continue
                 item = _stat_entry(f"wt:{wt_dir.name}/HEAD", wt_dir / "HEAD")
-                if item is not None:
-                    entries.append(item)
-
-    base_coms = coms_root if coms_root is not None else (Path.home() / ".pi" / "coms" / "projects")
-    for slug in _coms_slugs(repo_dir):
-        agents_dir = base_coms / slug / "agents"
-        if agents_dir.is_dir():
-            try:
-                agent_files = list(agents_dir.glob("*.json"))
-            except OSError:
-                agent_files = []
-            for agent_file in agent_files:
-                item = _stat_entry(f"coms:{slug}/{agent_file.name}", agent_file)
                 if item is not None:
                     entries.append(item)
 
@@ -1898,7 +1869,7 @@ class StatusPageHandler(BaseHTTPRequestHandler):
         self._send_bytes(status, "application/json; charset=utf-8", body)
 
     def _reject_disallowed_request(self) -> bool:
-        """Honor configured statuspage_bind across all routes with Host and Origin validation."""
+        """Honor configured pi_ws_bind across all routes with Host and Origin validation."""
         client_ip = self.client_address[0] if self.client_address else ""
         host = self.headers.get("Host")
         origin = self.headers.get("Origin")
@@ -2340,13 +2311,55 @@ class StatusPageHandler(BaseHTTPRequestHandler):
         self._serve_file(primary.out_dir, route, fallback_target=primary)
 
 
+def _read_global_pi_ws_bind(settings_dir: Path | None = None) -> str | None:
+    """Read global ``pi_ws_bind`` (with ``statuspage_bind`` fallback) from ``~/.pi/pi-config-settings.json(c)``."""
+    base_dir = settings_dir if settings_dir is not None else (Path.home() / ".pi")
+    if _unavailable_network_mount(base_dir) is not None:
+        return None
+    for path in _settings_file_candidates(base_dir):
+        try:
+            st = os.stat(path)
+        except OSError:
+            continue
+        if not stat.S_ISREG(st.st_mode) or st.st_size > AUTO_REFRESH_SETTINGS_MAX_BYTES:
+            continue
+        try:
+            with path.open("r", encoding="utf-8") as fh:
+                raw = fh.read(AUTO_REFRESH_SETTINGS_MAX_BYTES + 1)
+            if len(raw.encode("utf-8")) > AUTO_REFRESH_SETTINGS_MAX_BYTES:
+                continue
+            parsed = json.loads(_strip_jsonc_comments(raw))
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError, ValueError):
+            continue
+        if not isinstance(parsed, dict):
+            continue
+        for key in ("pi_ws_bind", "statuspage_bind"):
+            if key not in parsed:
+                continue
+            val = _parse_bind_address(parsed.get(key))
+            if val is not None:
+                return val
+            log.warning("ignoring invalid %s in path=%s", key, path)
+            return None
+    return None
+
+
+def _resolve_default_bind(settings_dir: Path | None = None) -> str:
+    """Resolve default bind address: PI_STATUSPAGE_BIND > PI_WS_BIND > global pi_ws_bind/statuspage_bind > 127.0.0.1."""
+    for env_key in ("PI_STATUSPAGE_BIND", "PI_WS_BIND"):
+        raw_env = os.environ.get(env_key)
+        if raw_env is not None and raw_env.strip() != "":
+            return raw_env
+    return _read_global_pi_ws_bind(settings_dir) or "127.0.0.1"
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--port", type=int, default=47145, help="Port to listen on (default: 47145)")
     parser.add_argument(
         "--bind",
-        default=os.environ.get("PI_STATUSPAGE_BIND", "127.0.0.1"),
-        help="Bind address (default: PI_STATUSPAGE_BIND or 127.0.0.1)",
+        default=_resolve_default_bind(),
+        help="Bind address (default: PI_STATUSPAGE_BIND, PI_WS_BIND, global pi_ws_bind/statuspage_bind, or 127.0.0.1)",
     )
     parser.add_argument("--out", "--out-dir", dest="out", default="", help="Output directory (single-repo mode)")
     parser.add_argument(

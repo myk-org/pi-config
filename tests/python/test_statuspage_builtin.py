@@ -2120,6 +2120,7 @@ def _stub_isolated_main_env(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> 
     monkeypatch.setenv("HOME", str(tmp_path / "home"))
     for key in ("PI_STATUSPAGE_AI_REVIEWER", "PI_STATUSPAGE_E2E_GATE", "PI_STATUSPAGE_STAGE_BRANCH"):
         monkeypatch.delenv(key, raising=False)
+    monkeypatch.setattr(sp, "_fetch_pi_ws_json", lambda *_a, **_kw: None)
     monkeypatch.setattr(sp, "_fetch_pidash_json", lambda *_a, **_kw: None)
     monkeypatch.setattr(sp, "collect_coms_peers", lambda *_a, **_kw: [])
     monkeypatch.setattr(sp, "collect_open_issues", lambda *_a, **_kw: [])
@@ -2882,23 +2883,29 @@ def _agent(
     return {"id": agent_id, "name": agent_id, "cwd": cwd, "status": status, "sessionId": session_id}
 
 
-def _stub_pidash(
+def _stub_pi_ws(
     monkeypatch: pytest.MonkeyPatch,
     agents: list[dict[str, Any]],
     *,
     subagent_sessions: list[dict[str, Any]] | None = None,
     sessions: list[dict[str, Any]] | None = None,
 ) -> None:
-    """Route every PiDash endpoint collect_running_agents may hit to deterministic fixtures."""
+    """Route pi-ws-server endpoints collect_running_agents hits; forbid PiDash live-state fallbacks."""
 
-    def fake_fetch(path: str, _timeout: float = 2.0) -> Any:
+    def fake_pi_ws(path: str, **_kw: Any) -> Any:
         if path == "/api/agents":
             return {"agents": agents, "subagentSessions": subagent_sessions or []}
         if path == "/api/sessions":
-            return sessions
+            return {"sessions": sessions} if sessions is not None else None
         return None
 
-    monkeypatch.setattr(sp, "_fetch_pidash_json", fake_fetch)
+    def fake_pidash(path: str, *_a: Any, **_kw: Any) -> Any:
+        if path in ("/api/agents", "/api/sessions"):
+            raise AssertionError(f"PiDash fallback must not be called for {path}")
+        return None
+
+    monkeypatch.setattr(sp, "_fetch_pi_ws_json", fake_pi_ws)
+    monkeypatch.setattr(sp, "_fetch_pidash_json", fake_pidash)
 
 
 def test_collect_running_agents_scopes_to_repo_paths_and_worktrees(
@@ -2924,7 +2931,7 @@ def test_collect_running_agents_scopes_to_repo_paths_and_worktrees(
     nested_wt = worktree / "nested"
     nested_wt.mkdir()
 
-    _stub_pidash(
+    _stub_pi_ws(
         monkeypatch,
         [
             _agent(str(repo), agent_id="mine"),
@@ -2968,7 +2975,7 @@ def test_collect_running_agents_ignores_available_catalog_entries(
     repo = tmp_path / "pi-config"
     repo.mkdir()
 
-    def fake_fetch(path: str) -> Any:
+    def fake_fetch(path: str, **_kw: Any) -> Any:
         if path == "/api/agents":
             return {
                 "agents": [_agent(str(repo), agent_id="live-e2e")],
@@ -2990,7 +2997,8 @@ def test_collect_running_agents_ignores_available_catalog_entries(
             }
         return None
 
-    monkeypatch.setattr(sp, "_fetch_pidash_json", fake_fetch)
+    monkeypatch.setattr(sp, "_fetch_pi_ws_json", fake_fetch)
+    monkeypatch.setattr(sp, "_fetch_pidash_json", lambda *_a, **_kw: None)
     running = sp.collect_running_agents(repo, sessions_data=[])
     assert [a["id"] for a in running] == ["live-e2e"]
 
@@ -3018,7 +3026,7 @@ def test_collect_running_agents_attributed_podman_sandboxes(tmp_path: Path, monk
     meta_workspace = base / "pi-peer-home__dev__git-worker-87654321" / "workspace"
     meta_workspace.mkdir(parents=True)
 
-    _stub_pidash(
+    _stub_pi_ws(
         monkeypatch,
         [
             _agent(str(slug_workspace), agent_id="by-slug"),
@@ -3082,7 +3090,7 @@ def test_collect_running_agents_rejects_foreign_and_untrusted_sandboxes(
     )
     foreign_workspace.mkdir(parents=True)
 
-    _stub_pidash(
+    _stub_pi_ws(
         monkeypatch,
         [
             _agent(str(named_workspace), agent_id="source-mismatch"),
@@ -3111,15 +3119,15 @@ def test_read_sandbox_source_metadata_rejects_fifo_without_blocking(tmp_path: Pa
 # ── COMS peers interactive TUI filtering (#1687) ──────────────────────────
 
 
-def test_collect_coms_peers_pidash_filters_interactive_tui_sessions(
+def test_collect_coms_peers_pi_ws_filters_interactive_tui_sessions(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """PiDash /api/peers keeps supervised peers (native, podman, legacy container) and drops interactive TUIs."""
+    """pi-ws-server /api/peers keeps supervised peers (native, podman, legacy container) and drops interactive TUIs."""
     repo = tmp_path / "demo-repo"
     repo.mkdir()
     slug = sp.coms_cwd_slugs(repo)[0]
 
-    def fake_fetch(url_path: str, _timeout: float = 2.0) -> Any:
+    def fake_fetch(url_path: str, **_kw: Any) -> Any:
         if url_path.startswith("/api/peers?"):
             return {
                 "project": slug,
@@ -3170,9 +3178,9 @@ def test_collect_coms_peers_pidash_filters_interactive_tui_sessions(
                     },
                 ],
             }
-        return []
+        return None
 
-    monkeypatch.setattr(sp, "_fetch_pidash_json", fake_fetch)
+    monkeypatch.setattr(sp, "_fetch_pi_ws_json", fake_fetch)
     peers = sp.collect_coms_peers(repo)
     assert sorted(p["name"] for p in peers) == ["legacy-podman", "native-worker", "podman-worker"]
     native = next(p for p in peers if p["name"] == "native-worker")
@@ -3181,112 +3189,19 @@ def test_collect_coms_peers_pidash_filters_interactive_tui_sessions(
     assert podman["container"] == "pi-peer-demo-worker-12345678"
 
 
-def test_collect_coms_peers_disk_fallback_keeps_supervised_peers(tmp_path: Path) -> None:
-    """Disk fallback keeps native, podman, and explicitly supervised peers."""
-    repo = tmp_path / "disk-repo"
+def test_collect_coms_peers_returns_empty_when_pi_ws_unreachable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """When pi-ws-server is unreachable, collect_coms_peers returns [] without PiDash or disk fallback."""
+    repo = tmp_path / "demo-repo"
     repo.mkdir()
-    slug = sp.coms_cwd_slugs(repo)[0]
-    coms_dir = tmp_path / "coms"
-    coms_projects = coms_dir / "projects"
-    agents_dir = coms_projects / slug / "agents"
-    peers_dir = coms_dir / "peers"
-    agents_dir.mkdir(parents=True)
-    peers_dir.mkdir(parents=True)
-
-    (agents_dir / "native.json").write_text(
-        json.dumps({"name": "native-worker", "pid": os.getpid(), "cwd": str(repo), "busy": False}),
-        encoding="utf-8",
+    monkeypatch.setattr(sp, "_fetch_pi_ws_json", lambda *_a, **_kw: None)
+    monkeypatch.setattr(
+        sp,
+        "_fetch_pidash_json",
+        lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("PiDash fallback must not be called")),
     )
-    (peers_dir / f"native-worker@{slug}.json").write_text(
-        json.dumps({"cname": "native-worker", "project": slug, "pid": 999990, "childPid": os.getpid()}),
-        encoding="utf-8",
-    )
-    (agents_dir / "podman.json").write_text(
-        json.dumps({
-            "name": "podman-worker",
-            "pid": 1,
-            "host_pid": os.getpid(),
-            "container": "pi-peer-disk-podman-worker-abcdef12",
-            "cwd": str(repo),
-            "busy": True,
-        }),
-        encoding="utf-8",
-    )
-    (agents_dir / "explicit.json").write_text(
-        json.dumps({"name": "explicit-worker", "pid": os.getpid(), "supervised": True, "cwd": str(repo)}),
-        encoding="utf-8",
-    )
-
-    peers = sp.collect_coms_peers(repo, coms_root=coms_projects)
-    assert sorted(p["name"] for p in peers) == ["explicit-worker", "native-worker", "podman-worker"]
-    podman = next(p for p in peers if p["name"] == "podman-worker")
-    assert podman["container"] == "pi-peer-disk-podman-worker-abcdef12"
-
-
-def test_collect_coms_peers_disk_fallback_excludes_interactive_and_retired_sessions(tmp_path: Path) -> None:
-    """Disk fallback excludes interactive TUI agents, retired supervision records, and name-sharing mismatches."""
-    repo = tmp_path / "disk-excl-repo"
-    repo.mkdir()
-    slug = sp.coms_cwd_slugs(repo)[0]
-    coms_dir = tmp_path / "coms"
-    coms_projects = coms_dir / "projects"
-    agents_dir = coms_projects / slug / "agents"
-    peers_dir = coms_dir / "peers"
-    agents_dir.mkdir(parents=True)
-    peers_dir.mkdir(parents=True)
-
-    # Live interactive TUI COMS agent with no supervision record or container
-    (agents_dir / "tui.json").write_text(
-        json.dumps({
-            "coms_session_id": "s-tui",
-            "name": "disk-excl-repo",
-            "pid": os.getpid(),
-            "cwd": str(repo),
-            "origin": "auto",
-            "busy": False,
-        }),
-        encoding="utf-8",
-    )
-
-    # Retired supervision record whose name matches an interactive TUI session
-    (agents_dir / "retired-name.json").write_text(
-        json.dumps({"name": "retired-name", "pid": os.getpid(), "cwd": str(repo), "origin": "auto"}),
-        encoding="utf-8",
-    )
-    (peers_dir / f"retired-name@{slug}.json").write_text(
-        json.dumps({
-            "cname": "retired-name",
-            "project": slug,
-            "pid": os.getpid(),
-            "childPid": os.getpid(),
-            "stoppedAt": "2026-01-01T00:00:00Z",
-        }),
-        encoding="utf-8",
-    )
-
-    # Interactive agent sharing a name with a live supervisor but with mismatched PID/session
-    (agents_dir / "interactive.json").write_text(
-        json.dumps({
-            "name": "shared-name",
-            "pid": os.getpid(),
-            "pi_session_id": "tui-sess",
-            "cwd": str(repo),
-            "origin": "auto",
-        }),
-        encoding="utf-8",
-    )
-    (peers_dir / f"shared-name@{slug}.json").write_text(
-        json.dumps({
-            "cname": "shared-name",
-            "project": slug,
-            "pid": os.getppid(),
-            "childPid": 999997,
-            "piSessionId": "supervised-sess",
-        }),
-        encoding="utf-8",
-    )
-
-    assert sp.collect_coms_peers(repo, coms_root=coms_projects) == []
+    assert sp.collect_coms_peers(repo) == []
 
 
 # ── Resilient gh_json(), Last-Known-Good Preservation & Stale UI (#1699) ──
@@ -4257,9 +4172,9 @@ def test_statuspage_server_fingerprint_tracks_deployed_json(tmp_path: Path) -> N
     out = tmp_path / "out"
     out.mkdir()
 
-    fp_before = sp_srv.compute_local_fingerprint(repo_dir, out, coms_root=tmp_path / "coms")
+    fp_before = sp_srv.compute_local_fingerprint(repo_dir, out)
     (out / "deployed.json").write_text('{"sha":"1234567"}\n', encoding="utf-8")
-    fp_after = sp_srv.compute_local_fingerprint(repo_dir, out, coms_root=tmp_path / "coms")
+    fp_after = sp_srv.compute_local_fingerprint(repo_dir, out)
     assert fp_before != fp_after
 
 
@@ -4498,11 +4413,11 @@ def test_statuspage_server_fingerprint_tracks_repo_default_deployed_json_for_cus
     custom_out = tmp_path / "custom-out"
     custom_out.mkdir()
 
-    fp_before = sp_srv.compute_local_fingerprint(repo_dir, custom_out, coms_root=tmp_path / "coms")
+    fp_before = sp_srv.compute_local_fingerprint(repo_dir, custom_out)
     default_stamp = repo_dir / ".pi" / "tmp" / "statuspage" / "deployed.json"
     default_stamp.parent.mkdir(parents=True, exist_ok=True)
     default_stamp.write_text('{"sha":"1234567"}\n', encoding="utf-8")
-    fp_after = sp_srv.compute_local_fingerprint(repo_dir, custom_out, coms_root=tmp_path / "coms")
+    fp_after = sp_srv.compute_local_fingerprint(repo_dir, custom_out)
     assert fp_before != fp_after
 
 

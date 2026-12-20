@@ -2820,7 +2820,6 @@ describe("setupDiscordBot dedicated guild channel mode wiring", () => {
       const handle = setupDiscordBot({
         piClients,
         piEventHooks,
-        getActiveSessions: () => [...piClients.values()].map((c) => c.session),
       });
 
       assert.ok(clientInstance);
@@ -3995,7 +3994,6 @@ describe("Session Header Card edge cases from Qodo review (#1828)", () => {
       setupDiscordBot({
         piClients,
         piEventHooks: [],
-        getActiveSessions: () => [...piClients.values()].map((c) => c.session),
       });
       for (const listener of clientInstance.listeners("ready")) {
         await listener(clientInstance);
@@ -4628,7 +4626,6 @@ describe("setupDiscordBot #ask-user mirror clearing (#1831)", () => {
     const handle = setupDiscordBot({
       piClients,
       piEventHooks,
-      getActiveSessions: () => [...piClients.values()].map((c) => c.session),
     });
     for (const listener of clientInstance.listeners("ready")) {
       await listener(clientInstance);
@@ -4645,6 +4642,7 @@ describe("setupDiscordBot #ask-user mirror clearing (#1831)", () => {
     return {
       clientInstance,
       piEventHooks,
+      guildChannelsMap,
       sentByChannel,
       editedMessages,
       deletedMessages,
@@ -4809,6 +4807,88 @@ describe("setupDiscordBot #ask-user mirror clearing (#1831)", () => {
           (e) => e.channelId === harness.sessionChannelId && e.messageId === sessMsg.id && settledText(e).includes("❌ Cancelled") && Array.isArray(e.components) && e.components.length === 0,
         ),
       );
+    } finally {
+      harness.cleanup();
+    }
+  });
+
+  it("reuses existing active subagent thread across reconnect under a new sessionId without creating duplicates", async () => {
+    const liveSessions = new Set<string>(["15:/git/pi-config", "sub-old"]);
+    const fake = createFakeGuildPort({ liveSessions });
+    const mgr = createGuildChannelManager(fake.port);
+
+    await mgr.ensureSessionChannel({ sessionId: "15:/git/pi-config", cwd: "/git/pi-config", gitBranch: "main" });
+    const first = await mgr.ensureSubagentThread({
+      sessionId: "sub-old",
+      parentSessionId: "15:/git/pi-config",
+      subagentAgent: "worker",
+      subagentName: "Code review",
+    });
+    assert.ok(first?.threadId);
+    assert.equal(fake.createdThreads.length, 1);
+
+    // Previous subagent session disconnects and reconnects with a new sessionId
+    liveSessions.delete("sub-old");
+    liveSessions.add("sub-new");
+    const second = await mgr.ensureSubagentThread({
+      sessionId: "sub-new",
+      parentSessionId: "15:/git/pi-config",
+      subagentAgent: "worker",
+      subagentName: "Code review",
+    });
+    assert.equal(second?.threadId, first.threadId);
+    assert.equal(fake.createdThreads.length, 1, "must reuse existing active thread instead of creating duplicate");
+    mgr.dispose();
+  });
+
+  it("reuses an existing active unarchived Work Thread and archives duplicates instead of spawning a new thread", async () => {
+    const harness = await bootGuildHarness();
+    try {
+      const archivedIds: string[] = [];
+      const primaryThread = {
+        id: "th-existing-1",
+        name: "Work · 10:00",
+        parentId: harness.sessionChannelId,
+        guildId: "guild-1831",
+        archived: false,
+        isTextBased: () => true,
+        send: async (p: any) => {
+          const list = harness.sentByChannel.get("th-existing-1") ?? [];
+          list.push(p);
+          harness.sentByChannel.set("th-existing-1", list);
+          return { id: "m-th-1" };
+        },
+        setArchived: async () => { archivedIds.push("th-existing-1"); },
+      };
+      const duplicateThread = {
+        id: "th-dup-2",
+        name: "Work · 10:01",
+        parentId: harness.sessionChannelId,
+        guildId: "guild-1831",
+        archived: false,
+        setArchived: async () => { archivedIds.push("th-dup-2"); },
+      };
+      harness.guildChannelsMap.set(primaryThread.id, primaryThread);
+      harness.guildChannelsMap.set(duplicateThread.id, duplicateThread);
+      const sessionCh = harness.guildChannelsMap.get(harness.sessionChannelId);
+      const starterSendsBefore = (harness.sentByChannel.get(harness.sessionChannelId) ?? []).length;
+      sessionCh.threads = {
+        fetchActive: async () => ({
+          threads: new Map([
+            [primaryThread.id, primaryThread],
+            [duplicateThread.id, duplicateThread],
+          ]),
+        }),
+      };
+
+      for (const hook of harness.piEventHooks) {
+        hook("201:/work/beta", { type: "tool_execution_start", toolName: "bash", args: { command: "npm test" } });
+      }
+      await new Promise((r) => setTimeout(r, 30));
+
+      assert.equal((harness.sentByChannel.get(harness.sessionChannelId) ?? []).length, starterSendsBefore, "must not post a new starter message when reusing an active Work Thread");
+      assert.ok((harness.sentByChannel.get("th-existing-1") ?? []).some((m: any) => String(m.content ?? "").includes("bash")));
+      assert.deepEqual(archivedIds, ["th-dup-2"]);
     } finally {
       harness.cleanup();
     }

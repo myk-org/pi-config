@@ -853,13 +853,6 @@ def test_usage_db_skips_unreachable_explicit_peers_dir(tmp_path: Path, monkeypat
     assert usage_db._load_coms_peer_records(Path("/mnt/nfs/mediaserver/coms/peers")) == []
 
 
-def test_usage_db_skips_unreachable_projects_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """usage_db._load_supervised_registry_entries skips unreachable NFS projects directories without stat()."""
-    _mock_unreachable_nfs_mounts(tmp_path, monkeypatch)
-    _install_nfs_traps(monkeypatch)
-    assert usage_db._load_supervised_registry_entries(Path("/mnt/nfs/mediaserver/coms"), set()) == []
-
-
 def test_statuspage_safe_resolve_path_avoids_resolve_on_unreachable_nfs(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
