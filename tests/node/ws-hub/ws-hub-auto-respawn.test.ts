@@ -483,8 +483,7 @@ describe("extensions/ws-hub mid-session auto-respawn (#1889)", () => {
       }),
     );
 
-    let spawnEnteredResolve!: () => void;
-    const spawnEntered = new Promise<void>((r) => { spawnEnteredResolve = r; });
+    let spawnEntered = false;
     let allowRespawnHealth = false;
     const stoppedPids: Array<number | null> = [];
 
@@ -524,7 +523,7 @@ describe("extensions/ws-hub mid-session auto-respawn (#1889)", () => {
           : null;
       },
       spawnDaemonFn: () => {
-        spawnEnteredResolve();
+        spawnEntered = true;
       },
       stopProcessFn: (_lockPath, pid) => {
         stoppedPids.push(pid);
@@ -546,7 +545,7 @@ describe("extensions/ws-hub mid-session auto-respawn (#1889)", () => {
 
     // Crash server to trigger in-flight auto-respawn.
     await first.stop();
-    await spawnEntered;
+    await waitUntil(() => spawnEntered, 3_000, "auto-respawn entered");
 
     // Issue `/pi-ws stop` while spawnAndWaitForDaemon is still polling health.
     await pi.commands.get("pi-ws")?.handler("stop", ctx);
