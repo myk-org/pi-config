@@ -4786,33 +4786,55 @@ def _setup_auto_pr_env(
     return repo_dir, effective_head, cfg
 
 
-def test_detect_ai_reviewers_uses_qodo_pr_reviews_without_check_runs(tmp_path: Path) -> None:
+def test_detect_ai_reviewers_uses_qodo_bot_review_without_check_runs(tmp_path: Path) -> None:
     repo = tmp_path / "repo"
     repo.mkdir()
     assert sp.detect_ai_reviewers(
         str(repo),
         [],
         "auto",
-        pr_reviews=[{"author": {"login": "qodo-code-review[bot]"}, "body": "LGTM"}],
+        pr_reviews=[{"author": {"login": "Qodo-Code-Review[bot]"}, "body": "LGTM"}],
     ) == ["qodo"]
+
+
+def test_detect_ai_reviewers_uses_qodo_bot_comment_without_check_runs(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    repo.mkdir()
     assert sp.detect_ai_reviewers(
         str(repo),
         [],
         "auto",
         pr_comments=[{"author": {"login": "qodo-merge-pro"}, "body": "Reviewed"}],
     ) == ["qodo"]
-    assert sp.detect_ai_reviewers(
-        str(repo),
-        [],
-        "auto",
-        pr_comments=[{"author": {"login": "github-actions"}, "body": "<h3>Code Review by Qodo</h3>"}],
-    ) == ["qodo"]
+
+
+def test_detect_ai_reviewers_uses_review_probe_cli_evidence(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    repo.mkdir()
     assert sp.detect_ai_reviewers(
         str(repo),
         [],
         "auto",
         review_probe={"available": True, "approved": True, "reviewed_sha": "abc12345"},
     ) == ["qodo"]
+
+
+def test_detect_ai_reviewers_ignores_non_bot_comment_with_qodo_markers(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    assert (
+        sp.detect_ai_reviewers(
+            str(repo),
+            [],
+            "auto",
+            pr_reviews=[{"author": {"login": "alice"}, "body": "PR Reviewer Guide <!-- pr-agent -->"}],
+            pr_comments=[
+                {"author": {"login": "bob"}, "body": "<h3>Code Review by Qodo</h3>"},
+                {"author": {"login": "github-actions"}, "body": "<!-- qodo --> PR Code Suggestions"},
+            ],
+        )
+        == []
+    )
 
 
 def test_pr_report_detects_qodo_from_bot_review_without_check_runs(
@@ -4831,9 +4853,21 @@ def test_pr_report_detects_qodo_from_bot_review_without_check_runs(
     assert report["ai_reviewer"]["provider"] == "qodo"
     assert report["ai_reviewer"]["providers"] == ["qodo"]
     assert report["qodo"]["provider"] == "qodo"
-    assert report["qodo"]["skipped"] is True
+    assert report["qodo"]["skipped"] is False
+    assert report["qodo"]["probe_failed"] is True
+    assert report["qodo_verdict"] == "Qodo unavailable"
     assert report["qodo"]["error"] == "Qodo probe unavailable (timed out)"
     assert report["qodo"]["error"] != "AI reviewer inactive"
+
+    rendered, rc = _render_and_verify(
+        monkeypatch,
+        tmp_path / "out-qodo-failed",
+        _make_payload("acme/repo", [report], ai_reviewer="qodo"),
+    )
+    assert rc == 0
+    dom = rendered.split("<script>", 1)[0]
+    assert ">Qodo: unavailable</span>" in dom
+    assert ">Qodo: skipped</span>" not in dom
 
 
 def test_pr_report_skip_qodo_surfaces_probe_skipped_status(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -4851,10 +4885,49 @@ def test_pr_report_skip_qodo_surfaces_probe_skipped_status(tmp_path: Path, monke
 
     assert probe_called is False
     assert report["qodo"]["skipped"] is True
+    assert report["qodo"]["probe_failed"] is False
     assert report["qodo"]["error"] == "Qodo probe skipped"
     assert report["qodo"]["provider"] != "off"
-    assert report["ai_reviewer"]["provider"] != "off"
+    assert report["ai_reviewer"]["provider"] == "unknown"
     assert report["ai_reviewer"]["skipped"] is True
+    assert report["ai_reviewer"]["probe_failed"] is False
+
+    rendered, rc = _render_and_verify(
+        monkeypatch,
+        tmp_path / "out-qodo-skipped",
+        _make_payload("acme/repo", [report], ai_reviewer="off"),
+    )
+    assert rc == 0
+    dom = rendered.split("<script>", 1)[0]
+    assert ">Qodo probe: skipped</span>" in dom
+    assert "<dt>Qodo probe</dt><dd>Qodo probe skipped</dd>" in dom
+
+
+def test_pr_report_failed_qodo_probe_without_other_signals_surfaces_unavailable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo_dir, _head, cfg = _setup_auto_pr_env(tmp_path, monkeypatch)
+    monkeypatch.setattr(sp, "qodo_review", lambda *_a, **_kw: {"available": False, "error": "timed out"})
+
+    report = sp.pr_report("acme/repo", 1898, {}, str(repo_dir), cfg=cfg)
+
+    assert report["ai_reviewer"]["active"] is False
+    assert report["ai_reviewer"]["provider"] == "unknown"
+    assert report["ai_reviewer"]["skipped"] is False
+    assert report["ai_reviewer"]["probe_failed"] is True
+    assert report["qodo"]["skipped"] is False
+    assert report["qodo"]["probe_failed"] is True
+    assert report["qodo"]["error"] == "Qodo probe unavailable (timed out)"
+
+    rendered, rc = _render_and_verify(
+        monkeypatch,
+        tmp_path / "out-qodo-probe-failed",
+        _make_payload("acme/repo", [report], ai_reviewer="off"),
+    )
+    assert rc == 0
+    dom = rendered.split("<script>", 1)[0]
+    assert ">Qodo probe: unavailable</span>" in dom
+    assert "<dt>Qodo probe</dt><dd>Qodo probe unavailable (timed out)</dd>" in dom
 
 
 def test_pr_report_skip_qodo_keeps_qodo_active_from_pr_comments(

@@ -146,14 +146,6 @@ _QODO_BOT_LOGINS = frozenset({
     "qodo-merge",
     "qodo-merge[bot]",
 })
-_QODO_COMMENT_MARKERS = (
-    "code review by qodo",
-    "pr reviewer guide",
-    "pr code suggestions",
-    "<!-- qodo",
-    "<!-- pr_agent",
-    "<!-- pr-agent",
-)
 E2E_GATE_MODES = frozenset({"auto", "required", "advisory", "off"})
 GITHUB_BLOCKING_REVIEW_DECISIONS = frozenset({"CHANGES_REQUESTED", "REVIEW_REQUIRED"})
 GITHUB_ALLOWED_MERGE_STATES = frozenset({"CLEAN", "HAS_HOOKS"})
@@ -824,7 +816,7 @@ def _pr_has_qodo_evidence(
     pr_reviews: Sequence[dict[str, Any]] | None = None,
     pr_comments: Sequence[dict[str, Any]] | None = None,
 ) -> bool:
-    """Return True when PR reviews or comments show Qodo bot or sticky-marker activity."""
+    """Return True when PR reviews or comments were authored by a known Qodo bot login."""
     for items in (pr_reviews or (), pr_comments or ()):
         if not isinstance(items, Sequence) or isinstance(items, (str, bytes)):
             continue
@@ -833,9 +825,6 @@ def _pr_has_qodo_evidence(
                 continue
             login = _extract_author_login(item.get("author") or item.get("user")).lower()
             if login in _QODO_BOT_LOGINS:
-                return True
-            body = str(item.get("body") or "").lower()
-            if body and any(marker in body for marker in _QODO_COMMENT_MARKERS):
                 return True
     return False
 
@@ -3824,6 +3813,7 @@ def pr_report(
             qodo_data = {
                 "available": False,
                 "skipped": True,
+                "probe_failed": False,
                 "provider": "qodo",
                 "threads_open": threads_open,
                 "error": "Qodo probe skipped",
@@ -3831,7 +3821,7 @@ def pr_report(
         else:
             qodo_data = {
                 "available": False,
-                "skipped": True,
+                "skipped": False,
                 "probe_failed": True,
                 "provider": "qodo",
                 "threads_open": threads_open,
@@ -3854,6 +3844,7 @@ def pr_report(
         review = {
             "available": False,
             "skipped": True,
+            "probe_failed": False,
             "provider": "unknown",
             "threads_open": threads_open,
             "error": "Qodo probe skipped",
@@ -3861,7 +3852,7 @@ def pr_report(
     elif qodo_probe_failed:
         review = {
             "available": False,
-            "skipped": True,
+            "skipped": False,
             "probe_failed": True,
             "provider": "unknown",
             "threads_open": threads_open,
@@ -4120,7 +4111,8 @@ def pr_report(
         "coderabbit": cr_state_summary,
     }
     if ai_probe_unresolved:
-        ai_reviewer_block["skipped"] = True
+        ai_reviewer_block["skipped"] = qodo_probe_skipped
+        ai_reviewer_block["probe_failed"] = qodo_probe_failed
 
     report: dict[str, Any] = {
         "number": pr["number"],
@@ -4475,6 +4467,12 @@ def summary_lines(payload: dict[str, Any], *, strict_behind_blocks: bool = False
                 gaps.append(f"{ai_provider}: {pr.get('qodo_verdict')}")
             elif (pr.get("qodo") or {}).get("reviewed_sha_kind") != "at_head":
                 gaps.append(f"{ai_provider}: not reviewed at head")
+        elif isinstance(ai_info, dict) and (
+            ai_info.get("provider") == "unknown" or ai_info.get("skipped") or ai_info.get("probe_failed")
+        ):
+            probe_msg = str(ai_info.get("verdict") or (pr.get("qodo") or {}).get("error") or "").strip()
+            if probe_msg:
+                gaps.append(probe_msg)
         decision = str(pr.get("review_decision") or "").strip().upper()
         if decision in GITHUB_BLOCKING_REVIEW_DECISIONS:
             gaps.append(f"review: {decision.lower().replace('_', ' ')}")
