@@ -1761,6 +1761,7 @@ describe("per-machine provisioning, auth revocation, remote-hub guard, and remot
       spawnDaemonFn: () => {
         spawnCalls++;
       },
+      stopProcessFn: () => false,
     });
     cleanupCallbacks.push(() => {
       for (const fn of eventHandlers.get("session_shutdown") ?? []) fn();

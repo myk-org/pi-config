@@ -1248,7 +1248,7 @@ describe("COMS & Confirm bridge over pi-ws-server (#1891)", () => {
       });
     });
 
-    registerWsHub(pi);
+    registerWsHub(pi, { stopProcessFn: () => false });
 
     await handlers.get("session_start")?.(
       { reason: "startup" },

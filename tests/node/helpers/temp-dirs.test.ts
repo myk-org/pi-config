@@ -104,11 +104,16 @@ it("resolveTestTmpBase falls back to a per-UID directory under /tmp for oversize
 });
 
 it("resolveTestTmpBase avoids a shared pi-config-tests directory owned by another UID (#1670)", () => {
-  const base = makeTempDir("uid-fallback-");
-  const shared = path.join(base, "pi-config-tests");
-  fs.mkdirSync(shared, { recursive: true });
-  const otherUid = (typeof process.getuid === "function" ? process.getuid() : 1000) + 1;
-  assert.equal(resolveTestTmpBase({}, base, otherUid), path.join(base, `pi-config-tests-${otherUid}`));
+  // Keep fixture base <= MAX_SAFE_TMPDIR_BYTES so resolveTestTmpBase exercises UID collision, not length fallback.
+  const base = fs.mkdtempSync(path.join(os.tmpdir(), "uid-"));
+  try {
+    const shared = path.join(base, "pi-config-tests");
+    fs.mkdirSync(shared, { recursive: true });
+    const otherUid = (typeof process.getuid === "function" ? process.getuid() : 1000) + 1;
+    assert.equal(resolveTestTmpBase({}, base, otherUid), path.join(base, `pi-config-tests-${otherUid}`));
+  } finally {
+    fs.rmSync(base, { recursive: true, force: true });
+  }
 });
 
 it("normalizeTmpEnv rewrites oversized TMPDIR/TEMP/TMP to /tmp (#1670)", () => {

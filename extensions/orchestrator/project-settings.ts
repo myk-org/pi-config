@@ -186,9 +186,15 @@ function isWithinDir(targetPath: string, baseDir: string): boolean {
   return realTarget === realBase || realTarget.startsWith(realBase + sep);
 }
 
+const INITIAL_ISOLATED_TMPDIR =
+  process.env.NODE_TEST_CONTEXT !== undefined && process.env.PI_TEST_ISOLATED === "1"
+    ? tmpdir()
+    : null;
+
 function isInsideTempTree(targetPath: string): boolean {
   if (isWithinDir(targetPath, tmpdir())) return true;
   if (process.env.NODE_TEST_CONTEXT !== undefined) {
+    if (INITIAL_ISOLATED_TMPDIR && isWithinDir(targetPath, INITIAL_ISOLATED_TMPDIR)) return true;
     if (isWithinDir(targetPath, "/tmp/pi-config-tests")) return true;
     if (typeof process.getuid === "function") {
       return isWithinDir(targetPath, `/tmp/pi-config-tests-${process.getuid()}`);

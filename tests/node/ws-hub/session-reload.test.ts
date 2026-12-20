@@ -640,7 +640,7 @@ describe("pi-ws-server session.reload (#1897)", () => {
       PI_COMS_SUPERVISED_PEER: undefined,
     });
 
-    registerWsHub(pi, { reloadDispatchDelayMs: 5 });
+    registerWsHub(pi, { reloadDispatchDelayMs: 5, stopProcessFn: () => false });
     const ctx = {
       cwd,
       hasUI: true,
@@ -676,7 +676,7 @@ describe("pi-ws-server session.reload (#1897)", () => {
       PI_COMS_SUPERVISED_PEER: undefined,
     });
 
-    registerWsHub(pi, { reloadDispatchDelayMs: 5 });
+    registerWsHub(pi, { reloadDispatchDelayMs: 5, stopProcessFn: () => false });
     let idle = false;
     const ctx = {
       cwd,
@@ -711,7 +711,7 @@ describe("pi-ws-server session.reload (#1897)", () => {
       PI_ONESHOT: undefined,
     });
 
-    registerWsHub(pi, { reloadDispatchDelayMs: 5 });
+    registerWsHub(pi, { reloadDispatchDelayMs: 5, stopProcessFn: () => false });
     let reloadCalled = false;
     const ctx = {
       cwd: makeTmpDir("pi-ws-reload-cmd-"),
@@ -749,6 +749,7 @@ describe("pi-ws-server session.reload (#1897)", () => {
     const exitCodes: number[] = [];
     registerWsHub(pi, {
       reloadDispatchDelayMs: 5,
+      stopProcessFn: () => false,
       onSupervisedReloadExit: (code) => exitCodes.push(code),
     });
     const ctx = {
@@ -790,6 +791,7 @@ describe("pi-ws-server session.reload (#1897)", () => {
     const exitCodes: number[] = [];
     registerWsHub(pi, {
       reloadDispatchDelayMs: 5,
+      stopProcessFn: () => false,
       onSupervisedReloadExit: (code) => exitCodes.push(code),
     });
     const ctx = {

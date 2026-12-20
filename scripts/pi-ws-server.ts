@@ -56,6 +56,7 @@ import {
   parseSessionReloadParams,
   type SessionsDomainHandler,
 } from "./ws-hub/sessions-handler.ts";
+import { createTasksHandler, type TasksDomainHandler } from "./ws-hub/tasks-handler.ts";
 import { readGlobalPiWsBind } from "./daemon-shared.ts";
 
 const log = createLogger("pi-ws-server");
@@ -93,6 +94,7 @@ export interface PiWsServerHandle {
   readonly tokenStore: WsHubTokenStore;
   readonly sessionsHandler: SessionsDomainHandler;
   readonly runtimeHandler: RuntimeDomainHandler;
+  readonly tasksHandler: TasksDomainHandler;
   readonly comsHandler: ComsDomainHandler;
   readonly confirmHandler: ConfirmDomainHandler;
   readonly machinesHandler: MachinesDomainHandler;
@@ -335,6 +337,12 @@ export async function startPiWsServer(opts: StartPiWsServerOptions = {}): Promis
   machinesHandler.ensureHubToken();
   hub.registerHandler(sessionsHandler);
   hub.registerHandler(runtimeHandler);
+  const tasksHandler = createTasksHandler({
+    callPeerRpc: hub.callPeerRpc,
+    broadcastEvent: (ev) => hub.broadcastEvent(ev),
+    sessionsHandler,
+  });
+  hub.registerHandler(tasksHandler);
   hub.registerHandler(createDiffHandler({ broadcastEvent: (ev) => hub.broadcastEvent(ev), listenAddress: bind }));
   hub.registerHandler(comsHandler);
   hub.registerHandler(confirmHandler);
@@ -879,6 +887,7 @@ export async function startPiWsServer(opts: StartPiWsServerOptions = {}): Promis
     tokenStore,
     sessionsHandler,
     runtimeHandler,
+    tasksHandler,
     comsHandler,
     confirmHandler,
     machinesHandler,

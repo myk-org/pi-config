@@ -28,6 +28,14 @@
  *      staging explicit paths inside `makeTempDir(...)` / `tmp_path`.
  *   6. `unisolated-coms-dir`: writing `.pi/pi-config-settings.json` with
  *      `coms_dir` without clearing `PI_COMS_CONTAINER_NAME` / using `withIsolatedComsEnv`.
+ *   7. `unguarded-process-kill`: spawning `pkill` / `killall` (directly, via
+ *      `sh`/`bash -c`, or via `exec`/`execSync`/`subprocess.*`/`os.system`/`os.popen`)
+ *      from unit tests, which can terminate live host or sibling-peer daemons.
+ *   8. `unguarded-ws-hub-register`: calling `registerWsHub(...)` or
+ *      `wsHubExtension(...)` without a non-null `stopProcessFn` override or
+ *      scoped isolated `PI_WS_LOCKFILE` env isolation.
+ *   9. `real-reload-flag-write`: mutating a real-repo or relative
+ *      `.pi/(run|tmp)/reload.flag` path instead of staging inside a temp dir.
  *
  * Escape hatch (audited, non-empty reason required):
  *   JS/TS:  // test-isolation-ok: <reason>
@@ -51,6 +59,9 @@ export const RULES = Object.freeze({
   UNISOLATED_GIT_SUBPROCESS: "unisolated-git-subprocess",
   REAL_REPO_WRITE: "real-repo-write",
   UNISOLATED_COMS_DIR: "unisolated-coms-dir",
+  UNGUARDED_PROCESS_KILL: "unguarded-process-kill",
+  UNGUARDED_WS_HUB_REGISTER: "unguarded-ws-hub-register",
+  REAL_RELOAD_FLAG_WRITE: "real-reload-flag-write",
   INVALID_ESCAPE_HATCH: "invalid-escape-hatch",
 });
 
@@ -153,7 +164,12 @@ const JS_HOME_CALL_RE = /\b(?:os\.)?homedir\s*\(\s*\)/;
 const PY_HOME_CALL_RE = /\bPath\.home\s*\(\s*\)|\b(?:os\.path\.)?expanduser\s*\(\s*(?:[frFR]{1,2})?["']~/;
 const PY_MUTATING_METHOD_RE =
   /\.(?:write_text|write_bytes|mkdir|unlink|rmdir|symlink_to|rename|replace|touch)\s*\(/;
+const PY_RELOAD_FLAG_METHOD_RE = /\.(?:write_text|write_bytes|touch|unlink|rename|replace)\s*\(/;
 const PY_OPEN_WRITE_MODE_RE = /(?:,\s*|mode\s*=\s*)["'][^"']*[wax+][^"']*["']/;
+
+const PROCESS_KILL_CMD_RE = /(?:^|\/)(?:pkill|killall)$/;
+const SHELL_CMD_RE = /(?:^|\/)(?:sh|bash)$/;
+const PROCESS_KILL_WORD_RE = /\b(?:pkill|killall)\b/;
 
 const RESTORE_IDENT_RE = /^(?:prev|saved|orig|original|old|initial|prior|backup)/i;
 
@@ -770,6 +786,231 @@ function hasIsolatedChildGuards(expr, lang) {
 }
 
 /**
+ * Extract raw string literal contents (single, double, JS template, or Python
+ * triple-quoted) from an expression snippet, preserving escaped characters.
+ */
+function extractStringLiterals(expr, lang = "js") {
+  const literals = [];
+  for (let i = 0; i < expr.length; i += 1) {
+    const ch = expr[i];
+    if (lang === "py" && (ch === "'" || ch === '"') && expr[i + 1] === ch && expr[i + 2] === ch) {
+      const delim = ch + ch + ch;
+      let buf = "";
+      i += 3;
+      while (i < expr.length) {
+        if (expr[i] === "\\" && i + 1 < expr.length) {
+          buf += expr[i] + expr[i + 1];
+          i += 2;
+          continue;
+        }
+        if (expr.slice(i, i + 3) === delim) {
+          i += 2;
+          break;
+        }
+        buf += expr[i];
+        i += 1;
+      }
+      literals.push(buf);
+      continue;
+    }
+    if (ch === "'" || ch === '"' || (lang === "js" && ch === "`")) {
+      const quote = ch;
+      let buf = "";
+      i += 1;
+      while (i < expr.length) {
+        if (expr[i] === "\\" && i + 1 < expr.length) {
+          buf += expr[i] + expr[i + 1];
+          i += 2;
+          continue;
+        }
+        if (expr[i] === quote) break;
+        buf += expr[i];
+        i += 1;
+      }
+      literals.push(buf);
+    }
+  }
+  return literals;
+}
+
+/**
+ * Extract the expression value following `:` in an object property on a single line,
+ * respecting nested parens/brackets/braces and quoted strings.
+ */
+function extractPropValue(line, colonIdx) {
+  let depth = 0;
+  let quote = null;
+  let start = colonIdx + 1;
+  while (start < line.length && /\s/.test(line[start])) start += 1;
+  for (let i = start; i < line.length; i += 1) {
+    const ch = line[i];
+    if (quote) {
+      if (ch === "\\") {
+        i += 1;
+        continue;
+      }
+      if (ch === quote) quote = null;
+      continue;
+    }
+    if (ch === "'" || ch === '"' || ch === "`") {
+      quote = ch;
+      continue;
+    }
+    if (ch === "(" || ch === "[" || ch === "{") {
+      depth += 1;
+    } else if (ch === ")" || ch === "]" || ch === "}") {
+      if (depth === 0) return line.slice(start, i).trim();
+      depth -= 1;
+    } else if ((ch === "," || ch === ";") && depth === 0) {
+      return line.slice(start, i).trim();
+    }
+  }
+  return line.slice(start).trim();
+}
+
+function isIsolatedWsLockfileValue(rawVal) {
+  const val = rawVal.trim().replace(/;$/, "").trim();
+  if (!val) return false;
+  if (/^(?:undefined|null|""|''|``)$/.test(val)) return false;
+  if (/^(?:string|unknown|any)\b/.test(val)) return false;
+  if (/\bprocess\.env\b/.test(val)) return false;
+  if (JS_HARDCODED_HOME_QUOTED_RE.test(val)) return false;
+  if (RESTORE_IDENT_RE.test(val)) return false;
+  return true;
+}
+
+/**
+ * Return true if `objExpr` is a JS object literal with a top-level (depth-0)
+ * property `propName` whose value is not `undefined` or `null`.
+ */
+function hasTopLevelNonNullProp(objExpr, propName) {
+  const trimmed = objExpr.trim();
+  if (!trimmed.startsWith("{") || !trimmed.endsWith("}")) return false;
+  const entries = splitTopLevelArgs(`(${trimmed.slice(1, -1)})`);
+  const propRe = new RegExp(
+    `^(?:["']?${propName}["']?\\s*:(?!\\s*(?:undefined|null)\\b)\\s*\\S|${propName}\\s*$)`,
+  );
+  return entries.some((entry) => propRe.test(entry.trim()));
+}
+
+/**
+ * Return true when a `PI_WS_LOCKFILE: ...` object property sits inside an
+ * env-setup context (`withSavedEnv`, `isolatedChildEnv`, `env:`, `Object.assign(process.env, ...)`).
+ */
+function hasWsLockfileEnvContext(codeLines, lineIdx) {
+  const start = Math.max(0, lineIdx - 12);
+  const windowText = codeLines.slice(start, lineIdx + 1).join("\n");
+  return /\b(?:withSavedEnv|isolatedChildEnv|isolatedGitEnv)\s*\(|\benv\s*[:=]|\bObject\.assign\s*\(\s*process\.env\b/.test(
+    windowText,
+  );
+}
+
+/**
+ * Return true if a JS/TS path expression targets a relative or real-repo
+ * `reload.flag` path (without false-positiving on temp-dir paths like
+ * `path.join(tmpDir, ".pi", "run", "reload.flag")` or
+ * `path.join(tmpDir, path.join(".pi", "run", "reload.flag"))`).
+ */
+function isJsRealReloadFlagExpr(rawExpr) {
+  const expr = rawExpr.trim().replace(/;$/, "").trim();
+  if (!/reload\.flag/.test(expr)) return false;
+  if (/^["'`](?:\.\/)?\.pi\/(?:run|tmp)\/reload\.flag["'`]$/.test(expr)) return true;
+  if (/^(?:path\.)?(?:join|resolve)\s*\(\s*["'`](?:\.\/)?\.pi(?:\/(?:run|tmp))?["'`]/.test(expr)) {
+    return true;
+  }
+  const exprNoStrings = stripStringContents(expr);
+  if (
+    /\bprocess\.cwd\s*\(\s*\)/.test(exprNoStrings) ||
+    /\bREPO_ROOT\b/.test(exprNoStrings) ||
+    /\$\{\s*(?:REPO_ROOT|process\.cwd\s*\(\s*\))\s*\}/.test(expr)
+  ) {
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Return true if a Python RHS expression builds a relative or real-repo
+ * `reload.flag` path (not joined under `tmp_path` or a temp directory variable).
+ */
+function isPyRealReloadFlagRhs(rawRhs) {
+  const rhs = rawRhs.trim();
+  if (!/reload\.flag/.test(rhs)) return false;
+  if (/^(?:[frFR]{1,2})?["'](?:\.\/)?\.pi\/(?:run|tmp)\/reload\.flag["']$/.test(rhs)) return true;
+  if (
+    /^(?:pathlib\.)?Path\s*\(\s*(?:[frFR]{1,2})?["'](?:\.\/)?\.pi(?:\/(?:run|tmp)(?:\/reload\.flag)?)?["']/.test(
+      rhs,
+    )
+  ) {
+    return true;
+  }
+  if (/^os\.path\.join\s*\(\s*(?:[frFR]{1,2})?["'](?:\.\/)?\.pi(?:\/(?:run|tmp))?["']/.test(rhs)) {
+    return true;
+  }
+  if (/\bREPO_ROOT\b|\b(?:pathlib\.)?Path\.cwd\s*\(\s*\)|\bos\.getcwd\s*\(\s*\)/.test(rhs)) {
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Return true if a Python line directly mutates a relative or real-repo
+ * `reload.flag` path without going through a tracked variable.
+ */
+function isPyDirectReloadFlagMutation(line) {
+  if (!/reload\.flag/.test(line)) return false;
+  const hasRealTarget =
+    /(?<![/,]\s*)\b(?:pathlib\.)?Path\s*\(\s*(?:[frFR]{1,2})?["'](?:\.\/)?\.pi(?:\/(?:run|tmp)(?:\/reload\.flag)?)?["']/.test(
+      line,
+    ) ||
+    /(?<!,\s*)\bos\.path\.join\s*\(\s*(?:[frFR]{1,2})?["'](?:\.\/)?\.pi(?:\/(?:run|tmp))?["']/.test(line) ||
+    /\bREPO_ROOT\b|\b(?:pathlib\.)?Path\.cwd\s*\(\s*\)|\bos\.getcwd\s*\(\s*\)/.test(line);
+
+  if (hasRealTarget) {
+    if (PY_RELOAD_FLAG_METHOD_RE.test(line)) return true;
+    if (/\.open\s*\(/.test(line) && PY_OPEN_WRITE_MODE_RE.test(line)) return true;
+    if (/\bopen\s*\(/.test(line) && PY_OPEN_WRITE_MODE_RE.test(line)) return true;
+    if (/\b(?:os\.remove|os\.unlink)\s*\(/.test(line)) return true;
+    if (
+      /\b(?:shutil\.copy\w*|shutil\.move)\s*\([^,]+,[^)]*(?:\bREPO_ROOT\b|Path\.cwd\(\)|os\.getcwd\(\)|\.pi)/.test(
+        line,
+      )
+    ) {
+      return true;
+    }
+    if (/\bshutil\.move\s*\(\s*(?:[^,]*reload\.flag)/.test(line)) return true;
+  }
+
+  // Relative string literal passed directly to open / os.remove / os.unlink / shutil.copy* / shutil.move
+  if (
+    /\bopen\s*\(\s*(?:[frFR]{1,2})?["'](?:\.\/)?\.pi\/(?:run|tmp)\/reload\.flag["']/.test(line) &&
+    PY_OPEN_WRITE_MODE_RE.test(line)
+  ) {
+    return true;
+  }
+  if (
+    /\b(?:os\.remove|os\.unlink)\s*\(\s*(?:[frFR]{1,2})?["'](?:\.\/)?\.pi\/(?:run|tmp)\/reload\.flag["']/.test(
+      line,
+    )
+  ) {
+    return true;
+  }
+  if (
+    /\b(?:shutil\.copy\w*|shutil\.move)\s*\([^,]+,\s*(?:[frFR]{1,2})?["'](?:\.\/)?\.pi\/(?:run|tmp)\/reload\.flag["']/.test(
+      line,
+    )
+  ) {
+    return true;
+  }
+  if (
+    /\bshutil\.move\s*\(\s*(?:[frFR]{1,2})?["'](?:\.\/)?\.pi\/(?:run|tmp)\/reload\.flag["']/.test(line)
+  ) {
+    return true;
+  }
+  return false;
+}
+
+/**
  * Find named JS/TS helper functions in `joined` whose own body performs a real
  * COMS isolation operation (`withIsolatedComsEnv` or clearing `PI_COMS_CONTAINER_NAME`).
  */
@@ -799,7 +1040,7 @@ function collectJsComsHelperFns(joined) {
 }
 
 /**
- * Check a JavaScript / TypeScript test file for all 6 isolation rules.
+ * Check a JavaScript / TypeScript test file for all isolation rules.
  */
 function checkJsSource(relPath, codeLines, validEscapeLines, commentOnlyLines, templateContentLines) {
   const violations = [];
@@ -848,8 +1089,11 @@ function checkJsSource(relPath, codeLines, validEscapeLines, commentOnlyLines, t
       isBeforeHook,
       hasHomeIsolation: false,
       hasComsIsolation: false,
+      wsLockfileSetAtOffset: Infinity,
       homedirVars: new Set(),
       realRepoVars: new Set(),
+      reloadFlagVars: new Set(),
+      processKillVars: new Set(),
       resolvedProjectVars: new Set(),
       hardcodedHomeVars: new Set(),
       projectSettingsVars: new Set(),
@@ -868,6 +1112,8 @@ function checkJsSource(relPath, codeLines, validEscapeLines, commentOnlyLines, t
   const lineHomeIsolatedAtEnd = new Array(codeLines.length).fill(false);
   const lineHomedirVars = new Array(codeLines.length);
   const lineRealRepoVars = new Array(codeLines.length);
+  const lineReloadFlagVars = new Array(codeLines.length);
+  const lineProcessKillVars = new Array(codeLines.length);
   const lineResolvedProjectVars = new Array(codeLines.length);
   const lineHardcodedHomeVars = new Array(codeLines.length);
   const lineProjectSettingsVars = new Array(codeLines.length);
@@ -880,6 +1126,24 @@ function checkJsSource(relPath, codeLines, validEscapeLines, commentOnlyLines, t
       cur = scopes[cur].parentId;
     }
     return false;
+  };
+
+  const isWsLockfileIsolatedAtOffset = (scopeId, offset) => {
+    let cur = scopeId;
+    while (cur >= 0) {
+      if (scopes[cur].wsLockfileSetAtOffset < offset) return true;
+      cur = scopes[cur].parentId;
+    }
+    return false;
+  };
+
+  const markWsLockfileOffset = (scopeId, offset) => {
+    const sc = scopes[scopeId];
+    if (offset < sc.wsLockfileSetAtOffset) sc.wsLockfileSetAtOffset = offset;
+    if (sc.isBeforeHook && sc.parentId >= 0) {
+      const parent = scopes[sc.parentId];
+      if (offset < parent.wsLockfileSetAtOffset) parent.wsLockfileSetAtOffset = offset;
+    }
   };
 
   const unionScopeProp = (scopeId, prop) => {
@@ -985,6 +1249,34 @@ function checkJsSource(relPath, codeLines, validEscapeLines, commentOnlyLines, t
       }
     }
 
+    // WS lockfile isolation (`process.env.PI_WS_LOCKFILE = <val>` or env-context `PI_WS_LOCKFILE: <val>`)
+    const wsLockAssignMatch =
+      /\bprocess\.env(?:\.PI_WS_LOCKFILE|\[\s*["']PI_WS_LOCKFILE["']\s*\])\s*=\s*([^;\n}]+)/.exec(line);
+    if (
+      wsLockAssignMatch &&
+      !isInsideInlineQuote(line, wsLockAssignMatch.index) &&
+      isIsolatedWsLockfileValue(wsLockAssignMatch[1])
+    ) {
+      markWsLockfileOffset(
+        scopeAtColumn(i, wsLockAssignMatch.index),
+        lineStarts[i] + wsLockAssignMatch.index,
+      );
+    }
+    const wsLockPropMatch = /(?:^|[,{\s])["']?PI_WS_LOCKFILE["']?\s*:/.exec(line);
+    if (wsLockPropMatch && !isInsideInlineQuote(line, wsLockPropMatch.index)) {
+      const colonIdx = wsLockPropMatch.index + wsLockPropMatch[0].length - 1;
+      const propVal = extractPropValue(line, colonIdx);
+      if (isIsolatedWsLockfileValue(propVal) && hasWsLockfileEnvContext(codeLines, i)) {
+        const propScopeId = scopeAtColumn(i, colonIdx);
+        const propScope = scopes[propScopeId];
+        // Mark the enclosing block scope when inside an env object literal like `withSavedEnv({ PI_WS_LOCKFILE: ... })`.
+        markWsLockfileOffset(
+          propScope.parentId >= 0 ? propScope.parentId : propScopeId,
+          lineStarts[i] + colonIdx,
+        );
+      }
+    }
+
     // Collect RHS text for single-line or multi-line declarations/reassignments
     const collectMultilineRhs = (initialRhs, lineIdx) => {
       let combined = initialRhs;
@@ -1009,6 +1301,8 @@ function checkJsSource(relPath, codeLines, validEscapeLines, commentOnlyLines, t
 
       declScope.homedirVars.delete(varName);
       declScope.realRepoVars.delete(varName);
+      declScope.reloadFlagVars.delete(varName);
+      declScope.processKillVars.delete(varName);
       declScope.resolvedProjectVars.delete(varName);
       declScope.hardcodedHomeVars.delete(varName);
       declScope.projectSettingsVars.delete(varName);
@@ -1023,6 +1317,21 @@ function checkJsSource(relPath, codeLines, validEscapeLines, commentOnlyLines, t
         /`\$\{REPO_ROOT\}\//.test(rhs)
       ) {
         declScope.realRepoVars.add(varName);
+      }
+      if (
+        isJsRealReloadFlagExpr(rhs) ||
+        matchesAnyIdentifier(stripStringContents(rhs), unionScopeProp(declScopeId, "reloadFlagVars")) ||
+        (/reload\.flag/.test(rhs) &&
+          matchesAnyIdentifier(stripStringContents(rhs), unionScopeProp(declScopeId, "realRepoVars")))
+      ) {
+        declScope.reloadFlagVars.add(varName);
+      }
+      const rhsLits = extractStringLiterals(rhs, "js");
+      if (
+        rhsLits.some((s) => PROCESS_KILL_CMD_RE.test(s.trim()) || PROCESS_KILL_WORD_RE.test(s)) ||
+        matchesAnyIdentifier(stripStringContents(rhs), unionScopeProp(declScopeId, "processKillVars"))
+      ) {
+        declScope.processKillVars.add(varName);
       }
       if (
         JS_RESOLVED_PROJECT_PATH_RE.test(rhs) ||
@@ -1057,6 +1366,23 @@ function checkJsSource(relPath, codeLines, validEscapeLines, commentOnlyLines, t
         const rhs = collectMultilineRhs(rawRhs, i);
         const assignScopeId = scopeAtColumn(i, bareAssign.index);
         const sc = scopes[assignScopeId];
+        sc.reloadFlagVars.delete(varName);
+        sc.processKillVars.delete(varName);
+        if (
+          isJsRealReloadFlagExpr(rhs) ||
+          matchesAnyIdentifier(stripStringContents(rhs), unionScopeProp(assignScopeId, "reloadFlagVars")) ||
+          (/reload\.flag/.test(rhs) &&
+            matchesAnyIdentifier(stripStringContents(rhs), unionScopeProp(assignScopeId, "realRepoVars")))
+        ) {
+          sc.reloadFlagVars.add(varName);
+        }
+        const bareRhsLits = extractStringLiterals(rhs, "js");
+        if (
+          bareRhsLits.some((s) => PROCESS_KILL_CMD_RE.test(s.trim()) || PROCESS_KILL_WORD_RE.test(s)) ||
+          matchesAnyIdentifier(stripStringContents(rhs), unionScopeProp(assignScopeId, "processKillVars"))
+        ) {
+          sc.processKillVars.add(varName);
+        }
         if (
           JS_RESOLVED_PROJECT_PATH_RE.test(rhs) ||
           matchesAnyIdentifier(stripStringContents(rhs), unionScopeProp(assignScopeId, "resolvedProjectVars"))
@@ -1070,6 +1396,8 @@ function checkJsSource(relPath, codeLines, validEscapeLines, commentOnlyLines, t
     lineHomeIsolatedAtEnd[i] = isScopeOrAncestor(endScopeId, "hasHomeIsolation");
     lineHomedirVars[i] = unionScopeProp(endScopeId, "homedirVars");
     lineRealRepoVars[i] = unionScopeProp(endScopeId, "realRepoVars");
+    lineReloadFlagVars[i] = unionScopeProp(endScopeId, "reloadFlagVars");
+    lineProcessKillVars[i] = unionScopeProp(endScopeId, "processKillVars");
     lineResolvedProjectVars[i] = unionScopeProp(endScopeId, "resolvedProjectVars");
     lineHardcodedHomeVars[i] = unionScopeProp(endScopeId, "hardcodedHomeVars");
     lineProjectSettingsVars[i] = unionScopeProp(endScopeId, "projectSettingsVars");
@@ -1278,6 +1606,18 @@ function checkJsSource(relPath, codeLines, validEscapeLines, commentOnlyLines, t
       }
     }
 
+    // Rule 9: mutating a real-repo / relative reload.flag path (checked before Rule 5 to avoid duplicate real-repo-write)
+    const reloadFlagCandidateArgs =
+      opName === "renameSync" || opName === "rename" ? [args[0] ?? "", args[1] ?? ""] : [targetArg];
+    const writesRealReloadFlag = reloadFlagCandidateArgs.some((arg) => {
+      const argNoStrings = stripStringContents(arg);
+      return (
+        isJsRealReloadFlagExpr(arg) ||
+        matchesAnyIdentifier(argNoStrings, lineReloadFlagVars[callLine - 1]) ||
+        (/reload\.flag/.test(arg) && matchesAnyIdentifier(argNoStrings, lineRealRepoVars[callLine - 1]))
+      );
+    });
+
     // Rule 5: writing under process.cwd()/.pi, REPO_ROOT, or resolved repo/settings paths
     const writesCwdPi = /\bprocess\.cwd\s*\(\s*\)/.test(targetArg) && /["'`]\.pi\b/.test(targetArg);
     const writesRepoRoot =
@@ -1292,7 +1632,13 @@ function checkJsSource(relPath, codeLines, validEscapeLines, commentOnlyLines, t
     const writesResolvedProjectPath =
       JS_RESOLVED_PROJECT_PATH_RE.test(targetArgNoStrings) ||
       matchesAnyIdentifier(targetArgNoStrings, lineResolvedProjectVars[callLine - 1]);
-    if (writesCwdPi || writesRepoRoot || writesTrackedRepoVar) {
+    if (writesRealReloadFlag) {
+      addViolation(
+        RULES.REAL_RELOAD_FLAG_WRITE,
+        callLine,
+        `${opName}() mutates a real-repo or relative reload.flag path; stage reload flags inside makeTempDir() instead`,
+      );
+    } else if (writesCwdPi || writesRepoRoot || writesTrackedRepoVar) {
       addViolation(
         RULES.REAL_REPO_WRITE,
         callLine,
@@ -1356,6 +1702,89 @@ function checkJsSource(relPath, codeLines, validEscapeLines, commentOnlyLines, t
         RULES.UNISOLATED_GIT_SUBPROCESS,
         callLine,
         "git subprocess spawned without `isolatedGitEnv()` / `GIT_CONFIG_GLOBAL` isolation",
+      );
+    }
+  }
+
+  // ── Rule 7: unguarded-process-kill (JS/TS) ────────────────────────────
+  const jsProcessCallRe = /\b(execFileSync|execFile|spawnSync|spawn|execSync|exec)\s*\(/g;
+  for (const m of joined.matchAll(jsProcessCallRe)) {
+    const callLine = lineForOffset(lineStarts, m.index);
+    const colOnLine = m.index - lineStarts[callLine - 1];
+    const lineText = codeLines[callLine - 1];
+    if (isInsideInlineQuote(lineText, colOnLine)) continue;
+    if (/^\s*(?:import|export|async\s+function|function)\b/.test(lineText)) continue;
+
+    const fnName = m[1];
+    // Avoid false-positiving on RegExp.prototype.exec(...) or db.exec(...)
+    if (fnName === "exec") {
+      const prefix = lineText.slice(0, colOnLine);
+      if (/\.\s*$/.test(prefix) && !/\b(?:child_process|childProcess|cp)\s*\.\s*$/.test(prefix)) {
+        continue;
+      }
+    }
+
+    const openParenIdx = m.index + m[0].length - 1;
+    const callText = extractBalanced(joined, openParenIdx, "(", ")");
+    const args = splitTopLevelArgs(callText);
+    const firstArg = (args[0] ?? "").trim();
+
+    const scopedKillVars = lineProcessKillVars[callLine - 1];
+    let killsProcesses = false;
+    if (fnName === "execSync" || fnName === "exec") {
+      const lits = extractStringLiterals(firstArg, "js");
+      killsProcesses =
+        lits.some((s) => PROCESS_KILL_WORD_RE.test(s)) ||
+        matchesAnyIdentifier(stripStringContents(firstArg), scopedKillVars);
+    } else {
+      const firstStrMatch = /^["'`]([\s\S]*)["'`]$/.exec(firstArg);
+      const cmd = firstStrMatch ? firstStrMatch[1].trim() : "";
+      if (
+        PROCESS_KILL_CMD_RE.test(cmd) ||
+        matchesAnyIdentifier(stripStringContents(firstArg), scopedKillVars)
+      ) {
+        killsProcesses = true;
+      } else if (SHELL_CMD_RE.test(cmd)) {
+        const restArgsText = args.slice(1).join(" ");
+        const lits = extractStringLiterals(restArgsText, "js");
+        if (
+          lits.some((s) => s === "-c") &&
+          (lits.some((s) => PROCESS_KILL_WORD_RE.test(s)) ||
+            matchesAnyIdentifier(stripStringContents(restArgsText), scopedKillVars))
+        ) {
+          killsProcesses = true;
+        }
+      }
+    }
+
+    if (killsProcesses) {
+      addViolation(
+        RULES.UNGUARDED_PROCESS_KILL,
+        callLine,
+        `${fnName}() invokes pkill/killall in a test, which can kill live host or sibling-peer daemons; track and stop spawned child PIDs directly instead`,
+      );
+    }
+  }
+
+  // ── Rule 8: unguarded-ws-hub-register (JS/TS) ─────────────────────────
+  const wsHubRegisterRe = /\b(?:registerWsHub|wsHubExtension)\s*\(/g;
+  for (const m of joined.matchAll(wsHubRegisterRe)) {
+    const startLine = lineForOffset(lineStarts, m.index);
+    const colOnLine = m.index - lineStarts[startLine - 1];
+    const lineText = codeLines[startLine - 1];
+    if (isInsideInlineQuote(lineText, colOnLine)) continue;
+    if (/^\s*(?:import|export|async\s+function|function)\b/.test(lineText)) continue;
+
+    const openParenIdx = m.index + m[0].length - 1;
+    const callArgs = extractBalanced(joined, openParenIdx, "(", ")");
+    const callArgList = splitTopLevelArgs(callArgs);
+    const hasStopProcessFn = hasTopLevelNonNullProp(callArgList[1] ?? "", "stopProcessFn");
+    const callScopeId = scopeAtColumn(startLine - 1, colOnLine);
+    if (!hasStopProcessFn && !isWsLockfileIsolatedAtOffset(callScopeId, m.index)) {
+      addViolation(
+        RULES.UNGUARDED_WS_HUB_REGISTER,
+        startLine,
+        "registerWsHub()/wsHubExtension() called without `stopProcessFn` override or isolated `PI_WS_LOCKFILE`; pass `stopProcessFn: () => false` or isolate `PI_WS_LOCKFILE` to a temp path",
       );
     }
   }
@@ -1487,6 +1916,9 @@ function checkPySource(relPath, codeLines, validEscapeLines, commentOnlyLines) {
   let blockComsIsoSeen = false;
   let homeVars = new Set();
   let realRepoVars = new Set();
+  let reloadFlagVars = new Set();
+  let processKillVars = new Set();
+  const linePyKillVars = new Array(codeLines.length);
 
   for (let i = 0; i < codeLines.length; i += 1) {
     const line = codeLines[i];
@@ -1499,6 +1931,8 @@ function checkPySource(relPath, codeLines, validEscapeLines, commentOnlyLines) {
       blockComsIsoSeen = false;
       homeVars = new Set();
       realRepoVars = new Set();
+      reloadFlagVars = new Set();
+      processKillVars = new Set();
     }
 
     if (PY_HOME_ISOLATION_OP_RE.test(line)) {
@@ -1528,12 +1962,14 @@ function checkPySource(relPath, codeLines, validEscapeLines, commentOnlyLines) {
       );
     }
 
-    // Track local variable bindings for Rule 2 & Rule 5 within the current block
+    // Track local variable bindings for Rule 2, Rule 5 & Rule 9 within the current block
     const assignMatch = /^\s*([A-Za-z_]\w*)\s*(?::[^=]+)?=\s*(.+)$/.exec(line);
     if (assignMatch) {
       const [, varName, rhs] = assignMatch;
       homeVars.delete(varName);
       realRepoVars.delete(varName);
+      reloadFlagVars.delete(varName);
+      processKillVars.delete(varName);
       if (PY_HOME_CALL_RE.test(rhs) && !homeIsolatedHere) {
         homeVars.add(varName);
       }
@@ -1542,6 +1978,20 @@ function checkPySource(relPath, codeLines, validEscapeLines, commentOnlyLines) {
         (/\b(?:Path\.cwd\(\)|os\.getcwd\(\))/.test(rhs) && /["']\.pi\b/.test(rhs))
       ) {
         realRepoVars.add(varName);
+      }
+      const pyRhsLits = extractStringLiterals(rhs, "py");
+      if (
+        pyRhsLits.some((s) => PROCESS_KILL_CMD_RE.test(s.trim()) || PROCESS_KILL_WORD_RE.test(s)) ||
+        matchesAnyIdentifier(stripStringContents(rhs), processKillVars)
+      ) {
+        processKillVars.add(varName);
+      }
+      if (
+        isPyRealReloadFlagRhs(rhs) ||
+        matchesAnyIdentifier(stripStringContents(rhs), reloadFlagVars) ||
+        (/reload\.flag/.test(rhs) && matchesAnyIdentifier(stripStringContents(rhs), realRepoVars))
+      ) {
+        reloadFlagVars.add(varName);
       }
     }
 
@@ -1586,6 +2036,36 @@ function checkPySource(relPath, codeLines, validEscapeLines, commentOnlyLines) {
       }
     }
 
+    // ── Rule 9: real-reload-flag-write (checked before Rule 5 to avoid duplicate real-repo-write) ──
+    const lineNoStrings = stripStringContents(line);
+    let lineMutatesReloadFlagVar = false;
+    for (const v of reloadFlagVars) {
+      const methodOnVar = new RegExp(
+        `\\b${v}\\s*(?:\\.(?:write_text|write_bytes|touch|unlink|rename|replace)\\s*\\(|\\.open\\s*\\()`,
+      );
+      const funcOnVar = new RegExp(
+        `\\b(?:os\\.remove|os\\.unlink)\\s*\\(\\s*${v}\\b|\\b(?:shutil\\.copy\\w*|shutil\\.move)\\s*\\([^,]+,[^)]*\\b${v}\\b|\\bshutil\\.move\\s*\\(\\s*${v}\\b|\\bopen\\s*\\(\\s*${v}\\b`,
+      );
+      if (methodOnVar.test(lineNoStrings) && (!/\.open\s*\(/.test(line) || PY_OPEN_WRITE_MODE_RE.test(line))) {
+        lineMutatesReloadFlagVar = true;
+        break;
+      }
+      if (funcOnVar.test(lineNoStrings) && (!/\bopen\s*\(/.test(line) || PY_OPEN_WRITE_MODE_RE.test(line))) {
+        lineMutatesReloadFlagVar = true;
+        break;
+      }
+    }
+    const lineMutatesRepoVarReloadFlag =
+      !lineMutatesReloadFlagVar &&
+      /reload\.flag/.test(line) &&
+      matchesAnyIdentifier(lineNoStrings, realRepoVars) &&
+      (PY_RELOAD_FLAG_METHOD_RE.test(line) ||
+        (/\.open\s*\(/.test(line) && PY_OPEN_WRITE_MODE_RE.test(line)) ||
+        (/\bopen\s*\(/.test(line) && PY_OPEN_WRITE_MODE_RE.test(line)) ||
+        /\b(?:os\.remove|os\.unlink|shutil\.copy\w*|shutil\.move)\s*\(/.test(line));
+    const lineMutatesReloadFlag =
+      isPyDirectReloadFlagMutation(line) || lineMutatesReloadFlagVar || lineMutatesRepoVarReloadFlag;
+
     // ── Rule 5: real-repo-write ──────────────────────────────────────────
     const directRepoExpr =
       /\bREPO_ROOT\s*\//.test(line) ||
@@ -1601,7 +2081,6 @@ function checkPySource(relPath, codeLines, validEscapeLines, commentOnlyLines) {
         ));
 
     let lineMutatesRepoVar = false;
-    const lineNoStrings = stripStringContents(line);
     for (const v of realRepoVars) {
       const methodOnVar = new RegExp(
         `\\b${v}\\s*(?:\\.parent\\s*)?(?:\\.(?:write_text|write_bytes|mkdir|unlink|rmdir|symlink_to|rename|replace|touch)\\s*\\(|\\.open\\s*\\()`,
@@ -1619,7 +2098,13 @@ function checkPySource(relPath, codeLines, validEscapeLines, commentOnlyLines) {
       }
     }
 
-    if (lineMutatesDirect || lineMutatesRepoVar) {
+    if (lineMutatesReloadFlag) {
+      addViolation(
+        RULES.REAL_RELOAD_FLAG_WRITE,
+        lineNum,
+        "mutates a real-repo or relative reload.flag path; stage reload flags under tmp_path instead",
+      );
+    } else if (lineMutatesDirect || lineMutatesRepoVar) {
       addViolation(
         RULES.REAL_REPO_WRITE,
         lineNum,
@@ -1627,6 +2112,7 @@ function checkPySource(relPath, codeLines, validEscapeLines, commentOnlyLines) {
       );
     }
 
+    linePyKillVars[i] = new Set(processKillVars);
     // ── Rule 6: unisolated-coms-dir ──────────────────────────────────────
     if (
       !comsIsolatedHere &&
@@ -1672,6 +2158,82 @@ function checkPySource(relPath, codeLines, validEscapeLines, commentOnlyLines) {
         RULES.UNISOLATED_CHILD_HOME,
         startLine,
         `${varName} copies os.environ and overrides HOME without isolating XDG_CONFIG_HOME / GIT_CONFIG_*`,
+      );
+    }
+  }
+
+  // ── Rule 7: unguarded-process-kill (Python) ───────────────────────────
+  const pySubprocessRe = /\bsubprocess\.(run|Popen|call|check_call|check_output)\s*\(/g;
+  for (const m of joined.matchAll(pySubprocessRe)) {
+    const startLine = lineForOffset(lineStarts, m.index);
+    const colOnLine = m.index - lineStarts[startLine - 1];
+    if (isInsideInlineQuote(codeLines[startLine - 1], colOnLine)) continue;
+
+    const openParenIdx = m.index + m[0].length - 1;
+    const callText = extractBalanced(joined, openParenIdx, "(", ")");
+    const args = splitTopLevelArgs(callText);
+    const cmdArg = (args[0] ?? "").trim().replace(/^args\s*=\s*/, "").trim();
+
+    const pyKillVars = linePyKillVars[startLine - 1] ?? new Set();
+    let killsProcesses = false;
+    if (cmdArg.startsWith("[") || cmdArg.startsWith("(")) {
+      const inner = cmdArg.slice(1, -1);
+      const items = splitTopLevelArgs(`(${inner})`);
+      const firstElem = (items[0] ?? "").trim();
+      const firstMatch = /^(?:[frbuFRBU]{1,2})?(["'])([\s\S]*)\1$/.exec(firstElem);
+      const cmd = firstMatch ? firstMatch[2].trim() : "";
+      if (
+        PROCESS_KILL_CMD_RE.test(cmd) ||
+        matchesAnyIdentifier(stripStringContents(firstElem), pyKillVars)
+      ) {
+        killsProcesses = true;
+      } else if (SHELL_CMD_RE.test(cmd)) {
+        const restText = items.slice(1).join(" ");
+        const restLits = extractStringLiterals(restText, "py");
+        if (
+          restLits.some((s) => s === "-c") &&
+          (restLits.some((s) => PROCESS_KILL_WORD_RE.test(s)) ||
+            matchesAnyIdentifier(stripStringContents(restText), pyKillVars))
+        ) {
+          killsProcesses = true;
+        }
+      }
+    } else {
+      const lits = extractStringLiterals(cmdArg, "py");
+      killsProcesses =
+        lits.some((s) => PROCESS_KILL_WORD_RE.test(s)) ||
+        matchesAnyIdentifier(stripStringContents(cmdArg), pyKillVars);
+    }
+
+    if (killsProcesses) {
+      addViolation(
+        RULES.UNGUARDED_PROCESS_KILL,
+        startLine,
+        `subprocess.${m[1]}() invokes pkill/killall in a test, which can kill live host or sibling-peer daemons; terminate spawned process handles directly instead`,
+      );
+    }
+  }
+
+  const pyOsKillRe = /\bos\.(system|popen)\s*\(/g;
+  for (const m of joined.matchAll(pyOsKillRe)) {
+    const startLine = lineForOffset(lineStarts, m.index);
+    const colOnLine = m.index - lineStarts[startLine - 1];
+    if (isInsideInlineQuote(codeLines[startLine - 1], colOnLine)) continue;
+
+    const openParenIdx = m.index + m[0].length - 1;
+    const callText = extractBalanced(joined, openParenIdx, "(", ")");
+    const args = splitTopLevelArgs(callText);
+    const firstArg = args[0] ?? "";
+    const lits = extractStringLiterals(firstArg, "py");
+    const pyKillVars = linePyKillVars[startLine - 1] ?? new Set();
+    if (
+      lits.some((s) => PROCESS_KILL_WORD_RE.test(s)) ||
+      matchesAnyIdentifier(stripStringContents(firstArg), pyKillVars)
+    ) {
+      addViolation(
+        RULES.UNGUARDED_PROCESS_KILL,
+        startLine,
+        `os.${m[1]}() invokes pkill/killall in a test, which can kill live host or sibling-peer daemons; terminate spawned process handles directly instead`,
       );
     }
   }

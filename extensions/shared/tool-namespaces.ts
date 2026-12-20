@@ -10,13 +10,15 @@ import type { ToolAnnotations, ToolNamespace } from "@earendil-works/pi-coding-a
 export const TOOL_NAMESPACES = {
   memory: {
     name: "memory",
-    description: "Project memory search, storage, reinforcement, editing, and consolidation.",
+    description:
+      "Project memory search, reflection, topics, storage, reinforcement, editing, removal, consolidation, and dreaming.",
     instructions:
       'Call via codemode (`await tools.memory_search(...)`). Use `memory_search` / `memory_reflect` before answering questions about past decisions; `memory_add` for standing one-line rules; `memory_edit` / `memory_remove` to fix stale entries. Rare admin tools (`memory_consolidate`, `memory_dream`) are deferred — discover via `searchTools` or `describeNamespace("memory")`.',
   },
   coms: {
     name: "coms",
-    description: "Peer-to-peer inter-agent communication, peer supervision, queue recovery, and remote tasks.",
+    description:
+      "Peer-to-peer inter-agent communication, peer supervision, peer and Pi session reload, queue recovery, and remote tasks.",
     instructions:
       "Call via codemode (`await tools.coms_peers(...)`, `await tools.coms_send(...)`). Call `coms_start` before using gated P2P tools (`coms_send`, `coms_broadcast`, `coms_tasks_create`, etc.). Never call `coms_send` to reply to an inbound `[from <peer>]` message — your final assistant text auto-replies.",
   },
@@ -28,14 +30,14 @@ export const TOOL_NAMESPACES = {
   },
   trail: {
     name: "trail",
-    description: "Local Trail code-graph search, API skeletons, call tracing, repo map, and blast radius.",
+    description: "Local Trail code-graph search, API skeletons, call tracing, repo map, blast radius, and graph refresh.",
     instructions:
       "Call via codemode (`await tools.trail_find_code({ query })`). Describe concepts rather than raw identifiers; call `trail_find_code` before reading/grepping indexed code files to satisfy the Trail navigation gate.",
   },
   runtime: {
     name: "runtime",
     description:
-      "Session diagnostics, async subagent status, git worktrees, daemons, scheduled crons, model discovery, settings inspection, and past session search.",
+      "Session diagnostics, async subagent status, git worktrees, daemons, scheduled crons, model discovery, settings inspection, past session search, skill adoption, and review status.",
     instructions:
       'Call via codemode (`await tools.session_status({})`, `await tools.async_status({})`, `await tools.list_models({})`, `await tools.settings_get({})`). Rare admin tools (`skill_adopt`, `review_status`) are deferred — discover via `searchTools` or `describeNamespace("runtime")`.',
   },
