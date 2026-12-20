@@ -61,7 +61,7 @@ export interface SessionReloadItemResult {
 }
 
 export interface SessionReloadResponse {
-  ok: true;
+  ok: boolean;
   results: SessionReloadItemResult[];
 }
 
@@ -159,11 +159,41 @@ export function createSessionsHandler(opts: SessionsHandlerOptions = {}): Sessio
     const matchesProject = (record: WsHubSessionRecord): boolean =>
       !project || project === "*" || record.project === project;
 
+    const refuseSubagent = (record: WsHubSessionRecord): SessionReloadResponse => {
+      log.warn("session_reload_subagent_refused", {
+        sessionId: record.sessionId,
+        cname: record.cname ?? null,
+        project: record.project,
+      });
+      return {
+        ok: false,
+        results: [
+          {
+            sessionId: record.sessionId,
+            ...(record.cname ? { cname: record.cname } : {}),
+            project: record.project,
+            ok: false,
+            reloaded: false,
+            reason: "subagent_read_only",
+          },
+        ],
+      };
+    };
+
     const matched: WsHubSessionRecord[] = [];
     for (const record of sessions.values()) {
       if (excludeSessionId && record.sessionId === excludeSessionId) continue;
       if (sessionId) {
-        if (record.sessionId === sessionId && matchesProject(record)) matched.push(record);
+        if (record.sessionId === sessionId && matchesProject(record)) {
+          if (record.subagentChild === true) return refuseSubagent(record);
+          matched.push(record);
+        }
+        continue;
+      }
+      if (record.subagentChild === true) {
+        if (target && record.sessionId === target && matchesProject(record)) {
+          return refuseSubagent(record);
+        }
         continue;
       }
       if (name) {
@@ -360,6 +390,9 @@ export function createSessionsHandler(opts: SessionsHandlerOptions = {}): Sessio
             }
           }
           if (typeof req.targetSessionId === "string" && req.targetSessionId.length > 0) {
+            if (sessions.get(req.targetSessionId)?.subagentChild === true) {
+              return { ok: false, reloaded: false, reason: "subagent_read_only" };
+            }
             return await ctx.forwardToPeer(req.targetSessionId, {
               domain: req.domain,
               method: req.method,

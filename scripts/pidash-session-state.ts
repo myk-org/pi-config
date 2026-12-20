@@ -545,12 +545,22 @@ export function handlePidashBrowserSessionReload(opts: {
       return;
     }
     if (!res.ok) {
+      const error =
+        "error" in res
+          ? res.error
+          : (res.results.find((r) => !r.ok && r.reason)?.reason ?? "reload_failed");
       log.warn("browser_session_reload_failed", {
         sessionId: sessionId ?? null,
         name: name ?? null,
-        error: res.error,
+        error,
       });
-      reply({ ok: false, sessionId, name, message: `Reload failed: ${res.error}` });
+      reply({
+        ok: false,
+        sessionId,
+        name,
+        ...("results" in res ? { results: res.results } : {}),
+        message: `Reload failed: ${error}`,
+      });
       return;
     }
     const results = Array.isArray(res.results) ? res.results : [];

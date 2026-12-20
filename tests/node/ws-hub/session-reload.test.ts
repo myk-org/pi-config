@@ -94,7 +94,15 @@ async function startHub(opts: StartPiWsServerOptions = {}): Promise<PiWsServerHa
 
 async function connectPeerClient(
   port: number,
-  hello: { sessionId: string; project: string; cwd: string; cname?: string; supervised?: boolean; machine?: string },
+  hello: {
+    sessionId: string;
+    project: string;
+    cwd: string;
+    cname?: string;
+    supervised?: boolean;
+    subagentChild?: boolean;
+    machine?: string;
+  },
   opts: { token?: string } = {},
 ): Promise<WsHubClient> {
   const client = createWsHubClient({
@@ -414,6 +422,81 @@ describe("pi-ws-server session.reload (#1897)", () => {
     assert.equal(rightProj.results.length, 1);
     assert.equal(rightProj.results[0].reloaded, true);
     assert.equal(called, 1);
+  });
+
+  it("reloadSessions skips subagentChild sessions when reloading with all: true or project selector", async () => {
+    const hub = await startHub();
+    const regularPeer = await connectPeerClient(hub.port, {
+      sessionId: "sess-regular-1",
+      project: "proj-sub",
+      cwd: "/tmp/proj-sub",
+      cname: "alpha",
+      supervised: true,
+    });
+    const childPeer = await connectPeerClient(hub.port, {
+      sessionId: "sess-child-1",
+      project: "proj-sub",
+      cwd: "/tmp/proj-sub",
+      cname: "child-worker",
+      subagentChild: true,
+    });
+
+    let regularCalls = 0;
+    let childCalls = 0;
+    regularPeer.handleRpc("session", "reload", async () => {
+      regularCalls += 1;
+      return { ok: true, reloaded: true, mode: "supervisor-restart" };
+    });
+    childPeer.handleRpc("session", "reload", async () => {
+      childCalls += 1;
+      return { ok: true, reloaded: true, mode: "reload" };
+    });
+
+    const byAll = await hub.sessionsHandler.reloadSessions({ all: true });
+    assert.equal(byAll.ok, true);
+    assert.deepEqual(
+      byAll.results.map((r) => r.sessionId),
+      ["sess-regular-1"],
+    );
+
+    const byProject = await hub.sessionsHandler.reloadSessions({ project: "proj-sub" });
+    assert.equal(byProject.ok, true);
+    assert.deepEqual(
+      byProject.results.map((r) => r.sessionId),
+      ["sess-regular-1"],
+    );
+
+    const byName = await hub.sessionsHandler.reloadSessions({ name: "child-worker" });
+    assert.equal(byName.ok, true);
+    assert.deepEqual(byName.results, []);
+
+    assert.equal(regularCalls, 2);
+    assert.equal(childCalls, 0);
+  });
+
+  it("reloadSessions refuses direct sessionId reload targeting a subagentChild", async () => {
+    const hub = await startHub();
+    const childPeer = await connectPeerClient(hub.port, {
+      sessionId: "sess-child-direct",
+      project: "proj-sub",
+      cwd: "/tmp/proj-sub",
+      subagentChild: true,
+    });
+
+    let childCalls = 0;
+    childPeer.handleRpc("session", "reload", async () => {
+      childCalls += 1;
+      return { ok: true, reloaded: true, mode: "reload" };
+    });
+
+    const res = await hub.sessionsHandler.reloadSessions({ sessionId: "sess-child-direct" });
+    assert.equal(res.ok, false);
+    assert.equal(res.results.length, 1);
+    assert.equal(res.results[0].sessionId, "sess-child-direct");
+    assert.equal(res.results[0].ok, false);
+    assert.equal(res.results[0].reloaded, false);
+    assert.equal(res.results[0].reason, "subagent_read_only");
+    assert.equal(childCalls, 0);
   });
 
   it("reloadSessions maps rejected or timed-out peer RPC to { ok: false, reason }", async () => {
