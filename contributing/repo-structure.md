@@ -277,7 +277,7 @@ pi-config/
 │   ├── check-test-isolation.mjs     # Zero-dependency static unit-test sandbox isolation gate (`npm run check:test-isolation`, issue #1627)
 │   ├── run-guarded-tests.mjs        # Pre-commit test wrapper stripping host/TMPDIR env and verifying real settings files remain untouched (issue #1659)
 │   ├── httpd.py                     # HTTP file server for file preview (used by rules/45-file-preview.md)
-│   ├── pidash-server.ts             # Pidash daemon (WebSocket hub for all pi sessions + Discord bot)
+│   ├── pidash-server.ts             # Pidash UI & `/api/*` daemon (subscribes to `pi-ws-server` `/ws/client` + serves `/ws/browser` + Discord bot) (#1893)
 │   ├── pidash-discord.ts            # Standalone/embedded Discord bot entry point consuming `pi-ws-server` directly (#1894)
 │   ├── pidash-api.ts                # Loopback-only read-only HTTP JSON /api/* surface for pidash (16 endpoints incl. /api/discord + /api/podman-build-status)
 │   ├── pidiff-server.ts             # Thin browser UI server consuming `pi-ws-server` `/ws/client` (`diff.*` RPCs & `diff.changed` events; `/ws/browser` only) (#1892)
@@ -293,11 +293,12 @@ pi-config/
 │   │   ├── verify_statuspage.py     # Invariant verifier (generic + strict gated repos)
 │   │   └── e2e-checks.schema.json   # Local E2E check record schema
 │   ├── pi-ws-server.ts             # Zero-UI control-plane WebSocket & HTTP hub daemon (bearer-token auth, lockfile ~/.pi/pi-ws-server.lock) (#1889)
-│   ├── ws-hub/                     # Pluggable pi-ws-server domain handlers (#1889, #1890, #1891, #1892)
+│   ├── ws-hub/                     # Pluggable pi-ws-server domain handlers (#1889, #1890, #1891, #1892, #1893)
 │   │   ├── auth.ts                 # Bearer token store (SHA-256 digests, constant-time verify, TTL mint/revoke)
 │   │   ├── coms-handler.ts         # COMS routing, durable FIFO/priority queues, msg_id dedup, shutdown & confirm.* bridge (#1891)
 │   │   ├── diff-handler.ts         # `diff` domain handler routing `diff.{status,changes,file,worktrees,commits,review}` RPCs and `diff.changed` events (#1892)
 │   │   ├── hub.ts                  # Domain handler registry, RPC router (`callPeerRpc`), and event broadcaster
+│   │   ├── runtime-handler.ts      # Live SessionViewState, streaming deltas, async subagent registry, cron snapshots, & browser→session RPCs (#1893)
 │   │   ├── sessions-handler.ts     # Live session & peer registry domain handler
 │   │   └── tasks-handler.ts        # Cross-session `task.{create,list,get,update,delete}` RPC handler, `task.changed` events, and `GET /api/tasks` (#1890)
 │   ├── serve-ui.ts                  # Shared static UI serving + auto-build for daemon servers

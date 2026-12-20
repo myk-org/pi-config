@@ -75,7 +75,11 @@ Declares what is actually code-enforced versus prompt-only. A tier is about
 - Remote script exec blocks (`checkRemoteExecBlock` in `bash-policy.ts`): blocks `curl \| bash`,
   `eval $(curl)`, nested `$(bash -c "$(curl)")`, prefix assignments (`VAR=$(curl) cmd`), and path-prefixed exec
   (`/bin/bash -c`), while allowing a safe `VAR=$(curl ...)` capture followed by an unrelated interpreter/`eval` call
-  (still blocking if exec consumes the captured var or reads untrackable stdin/file input)
+  (still blocking if exec consumes the captured var or reads untrackable stdin/file input), and allowing `curl`/`wget`
+  piped into inline data parsers (`node -e/--eval/-p/--print`, `python[23]? -c/-m json.tool`, `ruby -e`, `perl -e/-E`,
+  `bun -e/-p`, `deno eval`) when the inline code is statically free of dynamic-execution or process-spawn constructs
+  (still blocking bare stdin execution, `sudo`, shell pipes, process substitutions, and inline `eval`/`exec`/`Function`/
+  `vm`/`subprocess`/`child_process`/backtick/pipe-`open` bypasses)
 - Working-directory boundary (`outside_cwd_access`, `outside_cwd_allowlist`, `outside_symlinks_cwd_allowlist`
   in `cwd-boundary.ts`, wired through `enforcement.ts`, `bash-decision-stage.ts`, and `subagent-child-spec.ts`): governed by
   `outside_cwd_access` (`"allow"` default, `"ask"`, `"deny"`, env `PI_OUTSIDE_CWD_ACCESS`; most-restrictive-wins

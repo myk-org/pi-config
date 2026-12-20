@@ -582,7 +582,7 @@ describe("pidash-session-state worktree fields (#1427)", () => {
       { allowed: true },
     );
 
-    // Non-loopback LAN client: mutations blocked, read-only list on watched session allowed
+    // Non-loopback LAN client on loopback bind: mutations blocked; on non-loopback bind: full mutation access
     const lanRemove = authorizeWorktreeBrowserCommand({
       command: "worktrees-remove",
       targetSessionId: "s1",
@@ -599,6 +599,27 @@ describe("pidash-session-state worktree fields (#1427)", () => {
       remoteAddress: "10.0.0.12",
     });
     assert.equal(lanPrune.allowed, false);
+
+    assert.deepEqual(
+      authorizeWorktreeBrowserCommand({
+        command: "worktrees-remove",
+        targetSessionId: "s1",
+        watchedSessionId: "s1",
+        remoteAddress: "192.168.1.50",
+        listenAddress: "192.168.10.198",
+      }),
+      { allowed: true },
+    );
+    assert.deepEqual(
+      authorizeWorktreeBrowserCommand({
+        command: "worktrees-prune",
+        targetSessionId: "s1",
+        watchedSessionId: "s1",
+        remoteAddress: "10.0.0.12",
+        listenAddress: "0.0.0.0",
+      }),
+      { allowed: true },
+    );
 
     assert.deepEqual(
       authorizeWorktreeBrowserCommand({

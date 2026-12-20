@@ -49,7 +49,7 @@ async function withPidashHarness(
 ): Promise<void> {
   const dir = makeTempDir("pidash-ui-fwd-");
   const server = createServer((_req, res) => { res.end(JSON.stringify({ status: "ok" })); });
-  const sockets = new WebSocketServer({ server, path: "/ws/pi" });
+  const sockets = new WebSocketServer({ server, path: "/ws/peer" });
   const previousChild = process.env.PI_SUBAGENT_CHILD;
   const previousSupervised = process.env.PI_COMS_SUPERVISED_PEER;
   const previousPidashHost = process.env.PI_PIDASH_HOST;
@@ -86,7 +86,12 @@ async function withPidashHarness(
     connections++;
     activeSocket = socket;
     socket.on("message", (raw) => {
-      frames.push(JSON.parse(raw.toString()) as Record<string, unknown>);
+      const outer = JSON.parse(raw.toString()) as Record<string, unknown>;
+      const parsed =
+        outer.type === "event" && outer.domain === "runtime" && outer.event === "pi.frame" && outer.payload && typeof outer.payload === "object"
+          ? (outer.payload as Record<string, unknown>)
+          : outer;
+      frames.push(parsed);
     });
   });
 

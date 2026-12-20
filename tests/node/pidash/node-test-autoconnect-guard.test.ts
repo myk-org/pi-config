@@ -105,50 +105,6 @@ describe("NODE_TEST_CONTEXT PiDash auto-connect guard (#1653)", () => {
     }
   });
 
-  it("blocks registerPidash when PI_PIDASH_BRIDGE_URL or PI_PIDASH_BRIDGE_TOKEN is set under NODE_TEST_CONTEXT", async () => {
-    const dir = makeTempDir("pidash-guard-url-");
-    const restoreEnv = saveAndSetEnv({
-      NODE_TEST_CONTEXT: "child-v8",
-      PI_SUBAGENT_CHILD: undefined,
-      PI_PIDASH_DISABLE: undefined,
-      PI_COMS_SUPERVISED_PEER: "1",
-      PI_PIDASH_BRIDGE_SOCK: undefined,
-      PI_PIDASH_BRIDGE_URL: "http://127.0.0.1:19255",
-      PI_PIDASH_BRIDGE_TOKEN: "test-bridge-token",
-      PI_PIDASH_PORT: "19255",
-    });
-    const { pi, emit } = createHarness();
-    let probeCalls = 0;
-    const ctx = {
-      mode: "rpc",
-      hasUI: false,
-      cwd: dir,
-      model: null,
-      sessionManager: { getEntries: () => [], getSessionFile: () => "" },
-    };
-
-    try {
-      setGlobalSettingsPath(join(dir, "empty-global.json"));
-      clearSettingsCache();
-
-      registerPidash(pi, {
-        reconnectPollIntervalMs: 25,
-        probeHealthFn: async () => { probeCalls++; return true; },
-        createWebSocketFn: () => { throw new Error("unexpected websocket dial"); },
-      });
-
-      emit("session_start", { reason: "startup" }, ctx);
-      await new Promise((r) => setTimeout(r, 60));
-      assert.equal(probeCalls, 0);
-    } finally {
-      emit("session_shutdown", {}, ctx);
-      setGlobalSettingsPath(null);
-      clearSettingsCache();
-      restoreEnv();
-      rmSync(dir, { recursive: true, force: true });
-    }
-  });
-
   it("blocks default-port TUI auto-connection under NODE_TEST_CONTEXT when no isolated port is configured", async () => {
     const dir = makeTempDir("pidash-guard-default-");
     const restoreEnv = saveAndSetEnv({
@@ -198,7 +154,7 @@ describe("NODE_TEST_CONTEXT PiDash auto-connect guard (#1653)", () => {
   it("connects to an explicitly passed isolated test port even when ambient Podman bridge env is inherited", async () => {
     const dir = makeTempDir("pidash-guard-explicit-port-");
     const server = createServer((_req, res) => { res.end(JSON.stringify({ status: "ok" })); });
-    const sockets = new WebSocketServer({ server, path: "/ws/pi" });
+    const sockets = new WebSocketServer({ server, path: "/ws/peer" });
     const restoreEnv = saveAndSetEnv({
       NODE_TEST_CONTEXT: "child-v8",
       PI_SUBAGENT_CHILD: undefined,
@@ -230,7 +186,11 @@ describe("NODE_TEST_CONTEXT PiDash auto-connect guard (#1653)", () => {
         timer.unref();
         sockets.once("connection", (ws) => {
           ws.on("message", (raw) => {
-            const parsed = JSON.parse(raw.toString()) as Record<string, unknown>;
+            const outer = JSON.parse(raw.toString()) as Record<string, unknown>;
+            const parsed =
+              outer.type === "event" && outer.domain === "runtime" && outer.event === "pi.frame" && outer.payload && typeof outer.payload === "object"
+                ? (outer.payload as Record<string, unknown>)
+                : outer;
             if (parsed.type === "register") {
               clearTimeout(timer);
               resolve(parsed);
@@ -262,7 +222,7 @@ describe("NODE_TEST_CONTEXT PiDash auto-connect guard (#1653)", () => {
   it("prefers isolated temp settings pidash_port over inherited Podman bridge sock under NODE_TEST_CONTEXT", async () => {
     const dir = makeTempDir("pidash-guard-temp-settings-");
     const server = createServer((_req, res) => { res.end(JSON.stringify({ status: "ok" })); });
-    const sockets = new WebSocketServer({ server, path: "/ws/pi" });
+    const sockets = new WebSocketServer({ server, path: "/ws/peer" });
     const restoreEnv = saveAndSetEnv({
       NODE_TEST_CONTEXT: "child-v8",
       PI_SUBAGENT_CHILD: undefined,
@@ -296,7 +256,11 @@ describe("NODE_TEST_CONTEXT PiDash auto-connect guard (#1653)", () => {
         timer.unref();
         sockets.once("connection", (ws) => {
           ws.on("message", (raw) => {
-            const parsed = JSON.parse(raw.toString()) as Record<string, unknown>;
+            const outer = JSON.parse(raw.toString()) as Record<string, unknown>;
+            const parsed =
+              outer.type === "event" && outer.domain === "runtime" && outer.event === "pi.frame" && outer.payload && typeof outer.payload === "object"
+                ? (outer.payload as Record<string, unknown>)
+                : outer;
             if (parsed.type === "register") {
               clearTimeout(timer);
               resolve(parsed);
@@ -333,11 +297,9 @@ describe("NODE_TEST_CONTEXT PiDash auto-connect guard (#1653)", () => {
         cwd: dir,
         env: {
           NODE_TEST_CONTEXT: "child-v8",
-          PI_PIDASH_BRIDGE_SOCK: "/opt/pidash-bridge/bridge.sock",
           PI_PIDASH_PORT: "19222",
         },
         initialPidashPort: "19222",
-        initialBridgeSock: "/opt/pidash-bridge/bridge.sock",
       });
       assert.equal(port, null);
     } finally {
@@ -350,7 +312,7 @@ describe("NODE_TEST_CONTEXT PiDash auto-connect guard (#1653)", () => {
   it("ignores an inherited non-loopback PI_PIDASH_HOST when given an explicit isolated test port", async () => {
     const dir = makeTempDir("pidash-guard-explicit-host-");
     const server = createServer((_req, res) => { res.end(JSON.stringify({ status: "ok" })); });
-    const sockets = new WebSocketServer({ server, path: "/ws/pi" });
+    const sockets = new WebSocketServer({ server, path: "/ws/peer" });
     const restoreEnv = saveAndSetEnv({
       NODE_TEST_CONTEXT: "child-v8",
       PI_SUBAGENT_CHILD: undefined,
@@ -382,7 +344,11 @@ describe("NODE_TEST_CONTEXT PiDash auto-connect guard (#1653)", () => {
         timer.unref();
         sockets.once("connection", (ws) => {
           ws.on("message", (raw) => {
-            const parsed = JSON.parse(raw.toString()) as Record<string, unknown>;
+            const outer = JSON.parse(raw.toString()) as Record<string, unknown>;
+            const parsed =
+              outer.type === "event" && outer.domain === "runtime" && outer.event === "pi.frame" && outer.payload && typeof outer.payload === "object"
+                ? (outer.payload as Record<string, unknown>)
+                : outer;
             if (parsed.type === "register") {
               clearTimeout(timer);
               resolve(parsed);
@@ -452,29 +418,6 @@ describe("NODE_TEST_CONTEXT PiDash auto-connect guard (#1653)", () => {
       setGlobalSettingsPath(null);
       clearSettingsCache();
       restoreEnv();
-      rmSync(dir, { recursive: true, force: true });
-    }
-  });
-
-  it("allows an isolated UDS bridge socket located inside os.tmpdir()", () => {
-    const dir = makeTempDir("pidash-guard-tmp-bridge-");
-    try {
-      setGlobalSettingsPath(join(dir, "empty.json"));
-      clearSettingsCache();
-      const port = resolveIsolatedNodeTestPidashPort({
-        cwd: dir,
-        env: {
-          NODE_TEST_CONTEXT: "child-v8",
-          PI_PIDASH_BRIDGE_SOCK: join(dir, "bridge.sock"),
-          PI_PIDASH_PORT: "41234",
-        },
-        initialPidashPort: "19190",
-        initialBridgeSock: "/opt/pidash-bridge/bridge.sock",
-      });
-      assert.equal(port, 41234);
-    } finally {
-      setGlobalSettingsPath(null);
-      clearSettingsCache();
       rmSync(dir, { recursive: true, force: true });
     }
   });
