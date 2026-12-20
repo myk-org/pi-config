@@ -6,7 +6,9 @@ import { join } from "node:path";
 import comsP2p from "../../../extensions/coms/coms-p2p.js";
 import { registerComs } from "../../../extensions/coms/coms-wrapper.js";
 import { isComsInboundCustomType, loadPitasks, summarizeTaskList } from "../../../extensions/coms/coms-shared.js";
-import { publishTaskStore, publishWorkloadSources, resetSessionBridge } from "../../../extensions/shared/session-bridge.js";
+import { publishTaskStore, publishWorkloadSources, publishWsHubClient, resetSessionBridge } from "../../../extensions/shared/session-bridge.js";
+import { createWsHubClient } from "../../../extensions/shared/ws-hub-client.js";
+import { createSessionTaskRpcHandlers } from "../../../extensions/pitasks/index.js";
 import { TaskStore } from "../../../extensions/pitasks/task-store.js";
 import { withIsolatedComsEnv } from "../helpers/isolated-env.js";
 import { withSubagentChildEnv } from "../helpers/subagent-env.js";
@@ -15,7 +17,7 @@ import { useSupportedPiVersion } from "../helpers/pi-version-env.js";
 import { useTestComsHub } from "../helpers/coms-ws-hub.js";
 
 useSupportedPiVersion();
-useTestComsHub();
+const testHub = useTestComsHub();
 
 interface FakePi {
 	tools: Map<string, any>;
@@ -233,25 +235,57 @@ describe("WT-13 coms & tasks performance/correctness", { concurrency: false }, (
 		const tUser = store.create("User", "du", senderCreator, undefined, undefined, "user");
 		const tActive = store.create("Active", "da", senderCreator);
 		store.update(tActive.id, { status: "in_progress" });
-		store.close();
 
-		const sender = await startP2pPeer({ name: "sender", sessionId: "sender-1246", project: "p-1246", cwd: workspace });
-		await startP2pPeer({ name: "receiver", sessionId: "receiver-1246", project: "p-1246", cwd: workspace, piTasks: receiverStorePath });
+		const wsUrl = testHub.getHub().wsPeerUrl;
+		const receiverWs = createWsHubClient({
+			url: wsUrl,
+			hello: { sessionId: "receiver-1246", project: "p-1246", cwd: workspace, cname: "receiver", capabilities: ["session", "task"] },
+			reconnect: false,
+		});
+		const senderWs = createWsHubClient({
+			url: wsUrl,
+			hello: { sessionId: "sender-1246", project: "p-1246", cwd: workspace, cname: "sender", capabilities: ["session", "task"] },
+			reconnect: false,
+		});
+		let unpublishSenderWs: (() => void) | undefined;
+		let unpublishReceiverWs: (() => void) | undefined;
+		try {
+			const taskHandlers = createSessionTaskRpcHandlers({ getStore: () => store, getScopeId: () => "receiver-1246" });
+			for (const [method, fn] of Object.entries(taskHandlers)) receiverWs.handleRpc("task", method, fn);
+			const receiverReady = new Promise<void>((res) => { receiverWs.onWelcome(() => res()); });
+			receiverWs.connect();
+			await receiverReady;
+			unpublishReceiverWs = publishWsHubClient(() => receiverWs, "receiver-1246");
 
-		const listRes = await sender.tools.get("coms_task_list").execute("list", { target: "receiver" });
-		const t3Line = String(listRes.content[0].text).split("\n").find((l) => l.startsWith(`#${t3.id} `))!;
-		assert.match(t3Line, new RegExp(`\\[blocked by #${t2.id}\\]`));
-		assert.doesNotMatch(t3Line, new RegExp(`#${t1.id}\\b`));
-		assert.deepEqual(listRes.details.taskIds, [t2.id, t3.id, t4.id, tForeign.id, tUser.id, tActive.id, t1.id]);
+			const senderReady = new Promise<void>((res) => { senderWs.onWelcome(() => res()); });
+			senderWs.connect();
+			await senderReady;
+			unpublishSenderWs = publishWsHubClient(() => senderWs, "sender-1246");
 
-		const getText = String((await sender.tools.get("coms_task_get").execute("get", { target: "receiver", task_id: t3.id })).content[0].text);
-		assert.match(getText, new RegExp(`Blocked by: #${t2.id}\\n`));
-		assert.doesNotMatch(getText, new RegExp(`Blocked by:.*#${t1.id}\\b`));
+			const sender = await startP2pPeer({ name: "sender", sessionId: "sender-1246", project: "p-1246", cwd: workspace });
+			await startP2pPeer({ name: "receiver", sessionId: "receiver-1246", project: "p-1246", cwd: workspace, piTasks: receiverStorePath });
 
-		await assert.rejects(sender.tools.get("coms_task_delete").execute("df", { target: "receiver", task_id: tForeign.id }), /Ownership denied/);
-		await assert.rejects(sender.tools.get("coms_task_update").execute("uf", { target: "receiver", task_id: tForeign.id, subject: "x" }), /Ownership denied/);
-		assert.deepEqual((await sender.tools.get("coms_task_delete").execute("da", { target: "receiver", task_id: tActive.id })).details, { blocked: true, reason: "in_progress" });
-		assert.deepEqual((await sender.tools.get("coms_task_update").execute("ua", { target: "receiver", task_id: tActive.id, subject: "x" })).details, { blocked: true, reason: "in_progress" });
+			const listRes = await sender.tools.get("coms_task_list").execute("list", { target: "receiver" });
+			const t3Line = String(listRes.content[0].text).split("\n").find((l) => l.startsWith(`#${t3.id} `))!;
+			assert.match(t3Line, new RegExp(`\\[blocked by #${t2.id}\\]`));
+			assert.doesNotMatch(t3Line, new RegExp(`#${t1.id}\\b`));
+			assert.deepEqual(listRes.details.taskIds, [t2.id, t3.id, t4.id, tForeign.id, tUser.id, tActive.id, t1.id]);
+
+			const getText = String((await sender.tools.get("coms_task_get").execute("get", { target: "receiver", task_id: t3.id })).content[0].text);
+			assert.match(getText, new RegExp(`Blocked by: #${t2.id}\\n`));
+			assert.doesNotMatch(getText, new RegExp(`Blocked by:.*#${t1.id}\\b`));
+
+			await assert.rejects(sender.tools.get("coms_task_delete").execute("df", { target: "receiver", task_id: tForeign.id }), /Ownership denied/);
+			await assert.rejects(sender.tools.get("coms_task_update").execute("uf", { target: "receiver", task_id: tForeign.id, subject: "x" }), /Ownership denied/);
+			assert.deepEqual((await sender.tools.get("coms_task_delete").execute("da", { target: "receiver", task_id: tActive.id })).details, { blocked: true, reason: "in_progress" });
+			assert.deepEqual((await sender.tools.get("coms_task_update").execute("ua", { target: "receiver", task_id: tActive.id, subject: "x" })).details, { blocked: true, reason: "in_progress" });
+		} finally {
+			unpublishSenderWs?.();
+			unpublishReceiverWs?.();
+			senderWs.close();
+			receiverWs.close();
+			store.close();
+		}
 	});
 
 	it("#1403: injects ask_user-blocked guidance for RPC and supervised peers, but never interactive TUI peers", async () => {
