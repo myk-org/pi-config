@@ -708,7 +708,7 @@ describe("compact custom message reducer (#1546)", () => {
     const server = createServer((_req, res) => {
       res.end(JSON.stringify({ status: "ok" }));
     });
-    const sockets = new WebSocketServer({ server, path: "/ws/pi" });
+    const sockets = new WebSocketServer({ server, path: "/ws/peer" });
     const previousChild = process.env.PI_SUBAGENT_CHILD;
     const previousHost = process.env.PI_PIDASH_HOST;
     const handlers = new Map<string, Array<(event: unknown, ctx: unknown) => void>>();
@@ -741,7 +741,12 @@ describe("compact custom message reducer (#1546)", () => {
 
     sockets.on("connection", (socket) => {
       socket.on("message", (raw) => {
-        frames.push(JSON.parse(raw.toString()) as Record<string, unknown>);
+        const outer = JSON.parse(raw.toString()) as Record<string, unknown>;
+        const parsed =
+          outer.type === "event" && outer.domain === "runtime" && outer.event === "pi.frame" && outer.payload && typeof outer.payload === "object"
+            ? (outer.payload as Record<string, unknown>)
+            : outer;
+        frames.push(parsed);
       });
     });
 

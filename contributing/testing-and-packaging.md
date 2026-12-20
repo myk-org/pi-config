@@ -26,6 +26,25 @@ No test suite may depend on ambient environment variables for asserted behavior:
 - Never wrap async test bodies in `withSubagentChildEnv`.
 - Cover `PI_SUBAGENT_CHILD=1` behavior in its own dedicated test.
 
+### 4-Layer Mechanical Test Isolation
+
+Unit tests run under a 4-layer host-isolation harness (`scripts/run-guarded-tests.mjs`, `tests/python/conftest.py`,
+and `scripts/check-test-isolation.mjs`) so missing mocks can never touch real host resources or kill live daemons:
+
+1. **Ephemeral `HOME` / `XDG_*` + scrubbed host env:** Every guarded Node run and pytest session gets a fresh
+   temporary `HOME`, `USERPROFILE`, `XDG_CONFIG_HOME`, `XDG_DATA_HOME`, `XDG_CACHE_HOME`, `PI_CONFIG_DIR`, and
+   `TMPDIR` (cleaned on exit), sets `PI_TEST_ISOLATED=1`, strips all `PI_WS_*`, `PI_STATUSPAGE_*`, `PI_COMS_*`,
+   `PI_PEER_*`, `PI_PIDASH_*`, and `PI_PIDIFF_*` host env vars, and preserves `PATH` and `UV_CACHE_DIR`.
+2. **Hard `pkill`/`killall` PATH blocker:** A temporary `bin/` directory prepended to `PATH` replaces `pkill` and
+   `killall` with shims that print `BLOCKED BY TEST ISOLATION` to stderr and exit `126`.
+3. **Before/after host tripwires:** Before and after execution, the harness snapshots real settings files
+   (`pi-config-settings.{json,jsonc}`), live host daemon lockfiles (`~/.pi/{pi-ws-server,pidash-server,pidash,pidiff-server,statuspage-server}.lock`
+   PIDs and liveness), and `<repo>/.pi/run/reload.flag`. Any mutation, daemon death, or PID change fails loudly.
+4. **Static gate (`npm run check:test-isolation`):** Scans all unit tests for hardcoded home paths, direct
+   `homedir()` writes, unisolated child envs/git subprocesses, real-repo writes, `unguarded-process-kill`
+   (`pkill`/`killall`), `unguarded-ws-hub-register` (`registerWsHub`/`wsHubExtension` lacking `stopProcessFn`
+   and isolated `PI_WS_LOCKFILE`), and `real-reload-flag-write` (honoring `test-isolation-ok: <reason>`).
+
 ## Packaging & Published-Install Invariants
 
 - **`npm pack` (`package.json` `files`):** Keep explicit daemon scripts (`scripts/pidash-server.ts`,

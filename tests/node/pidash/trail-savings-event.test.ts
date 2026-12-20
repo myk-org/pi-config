@@ -37,7 +37,7 @@ const INVALID_PAYLOADS: unknown[] = [
 it("forwards validated trail savings to the session projection and drops invalid payloads", async () => {
   const dir = makeTempDir("pidash-trail-savings-");
   const server = createServer((_req, res) => { res.end(JSON.stringify({ status: "ok" })); });
-  const sockets = new WebSocketServer({ server, path: "/ws/pi" });
+  const sockets = new WebSocketServer({ server, path: "/ws/peer" });
   const handlers = new Map<string, (event: unknown, ctx: unknown) => void>();
   const events = new EventEmitter();
   const frames: any[] = [];
@@ -90,7 +90,10 @@ it("forwards validated trail savings to the session projection and drops invalid
 
     const connection = new Promise<import("ws").WebSocket>((resolve) => {
       sockets.once("connection", (socket) => {
-        socket.on("message", (raw) => frames.push(JSON.parse(raw.toString())));
+        socket.on("message", (raw) => {
+          const outer = JSON.parse(raw.toString());
+          frames.push(outer?.type === "event" && outer?.domain === "runtime" && outer?.event === "pi.frame" ? outer.payload : outer);
+        });
         resolve(socket);
       });
     });

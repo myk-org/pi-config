@@ -671,6 +671,17 @@ export function publishWsHubClient(
   };
 }
 
+/** Return true when a `ws-hub` client provider is registered for `sessionKey` or the default process slot. */
+export function hasPublishedWsHubClientProvider(sessionKey?: string): boolean {
+  const key = normalizeBridgeSessionKey(sessionKey);
+  const exactBinding = getSessionSlot(key)?.wsHub?.client;
+  if (exactBinding) return true;
+  if (key !== DEFAULT_BRIDGE_SESSION_KEY) {
+    return Boolean(getSessionSlot(DEFAULT_BRIDGE_SESSION_KEY)?.wsHub?.client);
+  }
+  return false;
+}
+
 /** Return the published `WsHubClient` for `sessionKey`, or null when absent for that exact key. */
 export function publishedWsHubClient(sessionKey?: string): WsHubClient | null {
   const key = normalizeBridgeSessionKey(sessionKey);

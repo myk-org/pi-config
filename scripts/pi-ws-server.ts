@@ -40,6 +40,7 @@ import {
 } from "./ws-hub/coms-handler.ts";
 import { createDiffHandler } from "./ws-hub/diff-handler.ts";
 import { createWsHub, type WsHub, type WsHubDomainHandler } from "./ws-hub/hub.ts";
+import { createRuntimeHandler, type RuntimeDomainHandler } from "./ws-hub/runtime-handler.ts";
 import {
   createSessionsHandler,
   parseSessionReloadParams,
@@ -75,6 +76,7 @@ export interface PiWsServerHandle {
   readonly hub: WsHub;
   readonly tokenStore: WsHubTokenStore;
   readonly sessionsHandler: SessionsDomainHandler;
+  readonly runtimeHandler: RuntimeDomainHandler;
   readonly comsHandler: ComsDomainHandler;
   readonly confirmHandler: ConfirmDomainHandler;
   stop(): Promise<void>;
@@ -267,12 +269,17 @@ export async function startPiWsServer(opts: StartPiWsServerOptions = {}): Promis
     broadcastEvent: (ev) => hub.broadcastEvent(ev),
     callPeerRpc: hub.callPeerRpc,
   });
+  const runtimeHandler = createRuntimeHandler({
+    broadcastEvent: (ev) => hub.broadcastEvent(ev),
+    listenBind: bind,
+  });
   const comsHandler = createComsHandler({
     hub,
     queueStorePath: opts.comsQueuePath !== undefined ? opts.comsQueuePath : lockfilePath === null ? null : undefined,
   });
   const confirmHandler = createConfirmHandler({ hub });
   hub.registerHandler(sessionsHandler);
+  hub.registerHandler(runtimeHandler);
   hub.registerHandler(createDiffHandler({ broadcastEvent: (ev) => hub.broadcastEvent(ev), listenAddress: bind }));
   hub.registerHandler(comsHandler);
   hub.registerHandler(confirmHandler);
@@ -685,6 +692,7 @@ export async function startPiWsServer(opts: StartPiWsServerOptions = {}): Promis
     hub,
     tokenStore,
     sessionsHandler,
+    runtimeHandler,
     comsHandler,
     confirmHandler,
     stop,

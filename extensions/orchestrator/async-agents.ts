@@ -5,6 +5,7 @@
 import { createAsyncStreamParser, formatStreamChunkText } from "./async-status-parse.js";
 import { isProcessAlive, signalAndReportSurvivors } from "./async-kill-signal.js";
 import { createLogger } from "../shared/logger.js";
+import { publishedWsHubClient } from "../shared/session-bridge.js";
 import { READ_ONLY_LOCAL_ANNOTATIONS, TOOL_NAMESPACES } from "../shared/tool-namespaces.js";
 import { execFileSync, execSync, spawn, spawnSync } from "node:child_process";
 import * as fs from "node:fs";
@@ -2026,6 +2027,11 @@ export function registerAsyncAgents(
     let jitiProbes: string[];
     let runnerPath: string;
     let startedAt: number;
+    const liveParentSessionId =
+      publishedWsHubClient(resolvedSessionId || undefined)?.getSessionId()?.trim() ||
+      publishedWsHubClient()?.getSessionId()?.trim() ||
+      resolvedSessionId ||
+      `${process.pid}:${process.cwd()}`;
     try {
       spec = buildSubagentChildSpec({
         mode: "async",
@@ -2041,7 +2047,7 @@ export function registerAsyncAgents(
         parentThinkingLevel: resolvedParentThinkingLevel,
         parentSessionId,
         displayName: options?.name,
-        parentPidashSessionId: `${process.pid}:${process.cwd()}`,
+        parentPidashSessionId: liveParentSessionId,
         disablePidash: options?.disablePidash === true,
         explicit: options?.explicit,
         extraEnv,
@@ -2081,7 +2087,7 @@ export function registerAsyncAgents(
           ? reviewerOutputArchivePath(PROJECT_TMP_DIR, id)
           : undefined,
         workerDir,
-        sessionId: `${process.pid}:${process.cwd()}`,
+        sessionId: liveParentSessionId,
         piSessionId: resolvedSessionId || null,
         piCommand: inv.command,
         piArgs: inv.args,

@@ -496,18 +496,6 @@ describe("isRmInProjectTmp", () => {
   });
 
   it("enforces home-scratch ~/.pi/tmp boundaries, symlink safety, .. traversal, and missing HOME", (t) => {
-    const home = homedir();
-    for (const stmt of [
-      `rm -rf ${home}/.pi/logs/x`,
-      `rm -rf ${home}/.pi/tmp/../config`,
-      `rm -rf ${home}/.pi/tmp/*`,
-      `sudo rm -rf ${home}/.pi/tmp/x`,
-      `rm -rf ${home}/.pi/tmp/link/\\.\\./.ssh/authorized_keys`,
-      `rm -rf ${home}/.pi/tmp/\\*`,
-    ]) {
-      assert.equal(isRmInProjectTmp(stmt, testDir), false, stmt);
-    }
-
     // Missing HOME falls back cleanly without throwing
     const realHome = process.env.HOME;
     process.env.HOME = join(testDir, "never-created", "home");
@@ -527,13 +515,24 @@ describe("isRmInProjectTmp", () => {
 
     const fakeHome = mkdtempSync(join(neutral, "rm-home-scratch-"));
     try {
+      process.env.HOME = fakeHome;
+      for (const stmt of [
+        `rm -rf ${fakeHome}/.pi/logs/x`,
+        `rm -rf ${fakeHome}/.pi/tmp/../config`,
+        `rm -rf ${fakeHome}/.pi/tmp/*`,
+        `sudo rm -rf ${fakeHome}/.pi/tmp/x`,
+        `rm -rf ${fakeHome}/.pi/tmp/link/\\.\\./.ssh/authorized_keys`,
+        `rm -rf ${fakeHome}/.pi/tmp/\\*`,
+      ]) {
+        assert.equal(isRmInProjectTmp(stmt, testDir), false, stmt);
+      }
+
       // Real ~/.pi/tmp scratch + symlinked decoy + .. traversal
       mkdirSync(join(fakeHome, ".pi", "tmp", ".ssh"), { recursive: true });
       mkdirSync(join(fakeHome, ".ssh"), { recursive: true });
       writeFileSync(join(fakeHome, ".pi", "tmp", ".ssh", "authorized_keys"), "");
       writeFileSync(join(fakeHome, ".ssh", "authorized_keys"), "");
       symlinkSync(join(fakeHome, ".ssh"), join(fakeHome, ".pi", "tmp", "link"), "dir");
-      process.env.HOME = fakeHome;
 
       assert.equal(isRmInProjectTmp(`rm -rf ${fakeHome}/.pi/tmp/build-scratch`, testDir), true);
       assert.equal(isRmInProjectTmp(`rm -rf ${fakeHome}/.ssh`, testDir), false);

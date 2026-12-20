@@ -10,6 +10,11 @@ import { createRequire } from "node:module";
 import { join, resolve } from "node:path";
 import { after, afterEach, before, describe, it } from "node:test";
 import { registerAsyncAgents } from "../../../extensions/orchestrator/async-agents.ts";
+import {
+  resolveAsyncRunnerSessionId,
+  resolvePiWsClientUrl,
+} from "../../../extensions/orchestrator/async-runner.ts";
+import { publishWsHubClient, resetSessionBridge } from "../../../extensions/shared/session-bridge.ts";
 import { setGlobalSessionId } from "../../../extensions/shared/file-logger.ts";
 import { fakeAgent, fakeSpawnProcess } from "../helpers/fake-async-runtime.ts";
 import { withIsolatedHome } from "../helpers/isolated-env.ts";
@@ -112,7 +117,7 @@ async function runAsyncRunnerScenario(opts: {
       stdio: ["ignore", "pipe", "pipe"],
       env: {
         ...process.env,
-        PI_PIDASH_PORT: String(wsPort),
+        PI_WS_PORT: String(wsPort),
       },
     });
     child.stderr.on("data", (d) => { stderr += d.toString(); });
@@ -190,13 +195,13 @@ describe("async-runner terminal stopReason error/aborted handling (#1865)", () =
     assert.match(out.result.output, /✗ Error: 502 Bad Gateway: BadGatewayError/);
     assert.match(out.result.output, /✗ Retry failed after 3 attempts: 502 Bad Gateway: BadGatewayError/);
 
-    const completeMsg = out.wsMessages.find((m) => m.type === "async_complete");
-    assert.ok(completeMsg, "expected async_complete WS message");
+    const completeMsg = out.wsMessages.find((m) => m.type === "event" && m.domain === "runtime" && m.event === "async.complete")?.payload;
+    assert.ok(completeMsg, "expected runtime async.complete WS message");
     assert.equal(completeMsg.success, false);
     assert.equal(completeMsg.error, "502 Bad Gateway: BadGatewayError");
     assert.ok(
-      out.wsMessages.some((m) => m.type === "async_event" && m.event?.type === "auto_retry_start"),
-      "expected auto_retry_start forwarded to PiDash WS",
+      out.wsMessages.some((m) => m.type === "event" && m.domain === "runtime" && m.event === "async.event" && m.payload?.event?.type === "auto_retry_start"),
+      "expected auto_retry_start forwarded to pi-ws-server",
     );
   });
 
@@ -236,7 +241,7 @@ describe("async-runner terminal stopReason error/aborted handling (#1865)", () =
     assert.equal(out.result.error, undefined);
     assert.equal(out.result.output, "All checks passed after retry.");
 
-    const completeMsg = out.wsMessages.find((m) => m.type === "async_complete");
+    const completeMsg = out.wsMessages.find((m) => m.type === "event" && m.domain === "runtime" && m.event === "async.complete")?.payload;
     assert.ok(completeMsg);
     assert.equal(completeMsg.success, true);
     assert.equal(completeMsg.error, undefined);
@@ -388,7 +393,7 @@ describe("async-runner terminal stopReason error/aborted handling (#1865)", () =
       const child = spawn(process.execPath, ["--import", "tsx", RUNNER_PATH, configPath], {
         cwd: process.cwd(),
         stdio: ["ignore", "pipe", "pipe"],
-        env: { ...process.env, PI_PIDASH_PORT: String(wsPort) },
+        env: { ...process.env, PI_WS_PORT: String(wsPort) },
       });
       child.stderr.on("data", (d) => { stderr += d.toString(); });
       child.on("error", rejectExit);
@@ -410,8 +415,8 @@ describe("async-runner terminal stopReason error/aborted handling (#1865)", () =
     assert.equal(result.error, "503 Service Unavailable");
     assert.match(result.output, /503 Service Unavailable/);
 
-    const completeMsg = wsMessages.find((m) => m.type === "async_complete");
-    assert.ok(completeMsg, "expected async_complete after reviewer retry finished");
+    const completeMsg = wsMessages.find((m) => m.type === "event" && m.domain === "runtime" && m.event === "async.complete")?.payload;
+    assert.ok(completeMsg, "expected runtime async.complete after reviewer retry finished");
     assert.equal(completeMsg.success, false);
     assert.equal(completeMsg.error, "503 Service Unavailable");
   });
@@ -512,5 +517,63 @@ describe("async-agents task non-completion on failed exit-0 stopReason=error res
     assert.match(messages[0].content, /build-check ❌ failed/);
     assert.match(messages[0].content, /502 Bad Gateway: BadGatewayError/);
     assert.equal(messages[0].details?.status, "failed");
+  });
+});
+
+describe("async-runner sessionId and PI_WS_HOST resolution (#1893)", () => {
+  afterEach(() => {
+    resetSessionBridge({ all: true });
+  });
+
+  it("resolveAsyncRunnerSessionId prefers config.piSessionId over legacy config.sessionId", () => {
+    const sid = resolveAsyncRunnerSessionId(
+      { sessionId: "1234:/repo", piSessionId: "550e8400-e29b-41d4-a716-446655440000" },
+      { PI_PIDASH_PARENT_SESSION_ID: "env-parent" },
+    );
+    assert.equal(sid, "550e8400-e29b-41d4-a716-446655440000");
+  });
+
+  it("resolveAsyncRunnerSessionId falls back to PI_PIDASH_PARENT_SESSION_ID when piSessionId is absent", () => {
+    const sid = resolveAsyncRunnerSessionId(
+      { sessionId: "1234:/repo", piSessionId: null },
+      { PI_PIDASH_PARENT_SESSION_ID: "env-parent-uuid" },
+    );
+    assert.equal(sid, "env-parent-uuid");
+  });
+
+  it("resolveAsyncRunnerSessionId falls back to publishedWsHubClient when config.piSessionId and env are absent", () => {
+    const unreg = publishWsHubClient(() => ({ getSessionId: () => "hub-published-uuid" }) as any);
+    try {
+      const sid = resolveAsyncRunnerSessionId({ sessionId: "1234:/repo", piSessionId: null }, {});
+      assert.equal(sid, "hub-published-uuid");
+    } finally {
+      unreg();
+    }
+  });
+
+  it("resolveAsyncRunnerSessionId falls back to config.sessionId when no live session ID exists", () => {
+    const sid = resolveAsyncRunnerSessionId({ sessionId: "1234:/repo", piSessionId: null }, {});
+    assert.equal(sid, "1234:/repo");
+  });
+
+  it("resolvePiWsClientUrl honors PI_WS_HOST when PI_WS_URL is unset", () => {
+    const dir = makeTempDir("async-runner-ws-host-");
+    tempDirs.push(dir);
+    const url = resolvePiWsClientUrl(dir, {
+      PI_WS_HOST: "host.containers.internal",
+      PI_WS_PORT: "19444",
+    });
+    assert.equal(url, "ws://host.containers.internal:19444/ws/client");
+  });
+
+  it("resolvePiWsClientUrl prefers explicit PI_WS_URL over PI_WS_HOST", () => {
+    const dir = makeTempDir("async-runner-ws-url-");
+    tempDirs.push(dir);
+    const url = resolvePiWsClientUrl(dir, {
+      PI_WS_URL: "ws://10.0.0.5:19555/ws/client",
+      PI_WS_HOST: "host.containers.internal",
+      PI_WS_PORT: "19444",
+    });
+    assert.equal(url, "ws://10.0.0.5:19555/ws/client");
   });
 });
