@@ -15,6 +15,7 @@ import { clearLogLevelCache, getPiLogPath, setGlobalSessionId } from "../../../e
 import { publishWsHubClient, resetSessionBridge } from "../../../extensions/shared/session-bridge.js";
 import { createWsHubClient } from "../../../extensions/shared/ws-hub-client.js";
 import pitasks, {
+	createSessionTaskRpcHandlers,
 	createTasksAtStorePath,
 	deleteTaskAtStorePath,
 	getTaskAtStorePath,
@@ -411,5 +412,69 @@ describe("coms peer task lifecycle regression (#1080 / #1890)", { concurrency: f
 			/no pi_session_id registered on pi-ws-server/,
 		);
 		assert.equal(existsSync(join(legDir, ".pi", "tasks")), false);
+	});
+
+	it("attaches sender-scoped task reminders over ws-hub on subsequent coms_send", async () => {
+		const root = makeTempDir("c1890-reminder-");
+		const comsDir = join(root, "coms");
+		const peerDir = join(root, "peer");
+		const senderDir = join(root, "sender");
+
+		const peerLiveStore = await bootPeerPitasks({ cwd: peerDir, piSessionId: "worker-pi", piTaskScope: "project" });
+		const workerWs = createWsHubClient({
+			url: getHub().wsPeerUrl,
+			hello: { sessionId: "worker-pi", project: "test-proj", cwd: peerDir, cname: "worker", capabilities: ["session", "task"] },
+			reconnect: false,
+		});
+		cleanups.push(() => workerWs.close());
+		const taskHandlers = createSessionTaskRpcHandlers({ getStore: () => peerLiveStore, getScopeId: () => "worker-pi" });
+		for (const [method, fn] of Object.entries(taskHandlers)) workerWs.handleRpc("task", method, fn);
+		const workerReady = new Promise<void>((res) => { workerWs.onWelcome(() => res()); });
+		workerWs.connect();
+		await workerReady;
+
+		const senderWs = createWsHubClient({
+			url: getHub().wsPeerUrl,
+			hello: { sessionId: "lead-pi", project: "test-proj", cwd: senderDir, cname: "lead", capabilities: ["session", "task"] },
+			reconnect: false,
+		});
+		cleanups.push(() => senderWs.close());
+		const senderReady = new Promise<void>((res) => { senderWs.onWelcome(() => res()); });
+		senderWs.connect();
+		await senderReady;
+		cleanups.push(publishWsHubClient(() => senderWs, "lead-pi"));
+
+		const worker = await startComsPeer({ name: "worker", cwd: peerDir, comsDir, piSessionId: "worker-pi", presetGlobalSessionId: null, piTaskScope: "project" });
+		const sender = await startComsPeer({ name: "lead", cwd: senderDir, comsDir, piSessionId: "lead-pi" });
+
+		await sender.tools.get("coms_send").execute("s1", {
+			target: "worker",
+			prompt: "Initial work",
+			tasks: [{ subject: "Delegated task", description: "d" }],
+		});
+		assert.equal(peerLiveStore.get("1")?.subject, "Delegated task");
+
+		peerLiveStore.create("Unrelated task", "other", { type: "coms", origin: "other", session: "other-session", project: "test-proj" });
+
+		await sender.tools.get("coms_send").execute("s2", { target: "worker", prompt: "Status check" });
+
+		const firstInbound = worker.messages.find((m) => String(m.content).includes("Initial work"));
+		assert.ok(firstInbound);
+		await worker.handlers.get("message_start")!({ message: { role: "custom", ...firstInbound } });
+		await worker.handlers.get("agent_end")!({}, {
+			cwd: peerDir,
+			sessionManager: {
+				getSessionId: () => "worker-pi",
+				getEntries: () => [],
+				getBranch: () => [{ type: "message", message: { role: "assistant", content: [{ type: "text", text: "ack" }] } }],
+			},
+		});
+
+		const secondInbound = worker.messages.find((m) => String(m.content).includes("Status check"));
+		assert.ok(secondInbound);
+		const secondText = String(secondInbound.content);
+		assert.match(secondText, /Status check/);
+		assert.match(secondText, /Reminder - Tasks assigned to you by lead:\n#1 \[pending\] Delegated task/);
+		assert.doesNotMatch(secondText, /Unrelated task/);
 	});
 });
