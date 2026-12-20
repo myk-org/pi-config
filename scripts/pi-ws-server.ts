@@ -38,6 +38,7 @@ import {
   type ComsDomainHandler,
   type ConfirmDomainHandler,
 } from "./ws-hub/coms-handler.ts";
+import { createDiffHandler } from "./ws-hub/diff-handler.ts";
 import {
   createWsHub,
   type WsHub,
@@ -327,6 +328,7 @@ export async function startPiWsServer(opts: StartPiWsServerOptions = {}): Promis
   // Auto-generate static pi_ws_hub_token once on server startup if unset.
   machinesHandler.ensureHubToken();
   hub.registerHandler(sessionsHandler);
+  hub.registerHandler(createDiffHandler({ broadcastEvent: (ev) => hub.broadcastEvent(ev), listenAddress: bind }));
   hub.registerHandler(comsHandler);
   hub.registerHandler(confirmHandler);
   hub.registerHandler(machinesHandler);
