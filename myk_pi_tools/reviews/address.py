@@ -469,16 +469,19 @@ def _sticky_status_error(entry: dict[str, Any], status: str, reply: str) -> str 
     """
     if entry.get("type") not in QODO_STICKY_TYPES or status == "addressed":
         return None
-    from myk_pi_tools.reviews.post import is_linked_issue_spec_resolution
+    from myk_pi_tools.reviews.post import is_linked_issue_spec_resolution, is_requirement_backed_skip
 
-    if status == "skipped" and is_linked_issue_spec_resolution(str(reply or "")):
+    reply_text = str(reply or "")
+    if status == "skipped" and (is_linked_issue_spec_resolution(reply_text) or is_requirement_backed_skip(reply_text)):
         return None
     location = f"{entry.get('path', 'unknown')}:{entry.get('line', '')}"
     log.debug("sticky status '%s' rejected for %s (%s)", status, location, entry.get("type"))
     return (
         f"{location}: cannot set status '{status}' on Qodo sticky finding ({entry.get('type')}) — "
-        "post only allows 'addressed', or 'skipped' with a reply that documents "
-        "an issue-spec update referencing an internal or GitHub issue"
+        "post only allows 'addressed', or 'skipped' with a reply that either documents "
+        "an issue-spec update referencing an internal or GitHub issue, or states that the finding "
+        "contradicts/conflicts with/would alter an explicit issue (#<number>), PR (PR #<number>), "
+        "GitHub issue/PR URL, or explicit user/maintainer requirement"
     )
 
 
