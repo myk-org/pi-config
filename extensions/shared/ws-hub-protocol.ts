@@ -8,14 +8,14 @@ import * as path from "node:path";
 
 export const WS_HUB_PROTOCOL_VERSION = 1;
 export const DEFAULT_PI_WS_PORT = 19192;
-export const MAX_WS_HUB_FRAME_BYTES = 2 * 1024 * 1024;
+export const MAX_WS_HUB_FRAME_BYTES = 16 * 1024 * 1024;
 
-export type WsHubDomain = "session" | "task" | "coms" | "diff" | "confirm";
+export type WsHubDomain = "session" | "runtime" | "task" | "coms" | "diff" | "confirm";
 export type WsHubBackend = "native" | "podman";
 export type WsHubRole = "peer" | "client";
 export type WsHubSessionStatus = "idle" | "working" | "waiting_for_input";
 
-export const WS_HUB_DOMAINS: readonly WsHubDomain[] = ["session", "task", "coms", "diff", "confirm"] as const;
+export const WS_HUB_DOMAINS: readonly WsHubDomain[] = ["session", "runtime", "task", "coms", "diff", "confirm"] as const;
 const WS_HUB_DOMAIN_SET = new Set<string>(WS_HUB_DOMAINS);
 const WS_HUB_STATUS_SET = new Set<string>(["idle", "working", "waiting_for_input"]);
 
@@ -31,6 +31,10 @@ export interface WsHubSessionRecord {
   pid?: number;
   branch?: string;
   model?: string;
+  subagentChild?: boolean;
+  parentSessionId?: string;
+  subagentAgent?: string;
+  subagentName?: string;
   status: WsHubSessionStatus;
   capabilities: WsHubDomain[];
   connectedAt: string;
@@ -55,6 +59,10 @@ export interface WsHubHelloMessage {
   pid?: number;
   branch?: string;
   model?: string;
+  subagentChild?: boolean;
+  parentSessionId?: string;
+  subagentAgent?: string;
+  subagentName?: string;
   capabilities?: WsHubDomain[];
 }
 
@@ -126,9 +134,9 @@ export function isValidWsHubDomain(v: unknown): v is WsHubDomain {
   return typeof v === "string" && WS_HUB_DOMAIN_SET.has(v);
 }
 
-/** Valid session ID: 1–128 chars, no control characters or whitespace. */
+/** Valid session ID: 1–512 chars, no control characters or whitespace. */
 export function isValidSessionId(v: unknown): v is string {
-  if (typeof v !== "string" || v.length < 1 || v.length > 128) return false;
+  if (typeof v !== "string" || v.length < 1 || v.length > 512) return false;
   return !/[\x00-\x1f\x7f\s]/.test(v);
 }
 
@@ -190,6 +198,16 @@ export function parseWsHubMessage(raw: string): WsHubMessage | null {
       if (typeof parsed.pid === "number") msg.pid = parsed.pid;
       if (typeof parsed.branch === "string") msg.branch = parsed.branch;
       if (typeof parsed.model === "string") msg.model = parsed.model;
+      if (typeof parsed.subagentChild === "boolean") msg.subagentChild = parsed.subagentChild;
+      if (typeof parsed.parentSessionId === "string" && parsed.parentSessionId.trim()) {
+        msg.parentSessionId = parsed.parentSessionId.trim();
+      }
+      if (typeof parsed.subagentAgent === "string" && parsed.subagentAgent.trim()) {
+        msg.subagentAgent = parsed.subagentAgent.trim();
+      }
+      if (typeof parsed.subagentName === "string" && parsed.subagentName.trim()) {
+        msg.subagentName = parsed.subagentName.trim();
+      }
       if (parsed.capabilities !== undefined) msg.capabilities = parseCapabilities(parsed.capabilities)!;
       return msg;
     }

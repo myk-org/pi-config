@@ -74,6 +74,14 @@ export function createSessionsHandler(opts: SessionsHandlerOptions = {}): Sessio
       return queryRecords(queryOpts);
     },
 
+    getStatusSnapshot(ctx: { remoteCaller: boolean }): unknown {
+      const list = queryRecords({ remoteCaller: ctx.remoteCaller });
+      return {
+        count: list.length,
+        sessions: list,
+      };
+    },
+
     onPeerHello(session: WsHubSessionRecord): void {
       const stored: WsHubSessionRecord = {
         ...session,

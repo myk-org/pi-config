@@ -27,6 +27,7 @@ import {
   type WsHubClient,
 } from "../../../extensions/shared/ws-hub-client.ts";
 import {
+  MAX_WS_HUB_FRAME_BYTES,
   WS_HUB_PROTOCOL_VERSION,
   type WsHubWelcomeMessage,
 } from "../../../extensions/shared/ws-hub-protocol.ts";
@@ -514,5 +515,146 @@ describe("pi-ws-server", () => {
 
     await server.stop();
     assert.equal(fs.existsSync(lockfilePath), false);
+  });
+
+  it("GET /api/status returns combined domain snapshots from all registered handlers", async () => {
+    const server = await startServer({
+      handlers: [
+        {
+          domain: "task",
+          getStatusSnapshot: ({ remoteCaller }) => ({
+            remoteCaller,
+            items: 2,
+          }),
+        },
+      ],
+    });
+    const peer = await connectWs(`ws://127.0.0.1:${server.port}/ws/peer`);
+    peer.send({
+      type: "hello",
+      protocolVersion: WS_HUB_PROTOCOL_VERSION,
+      sessionId: "sess-status-1",
+      project: "home__dev__repo",
+      cwd: "/home/dev/repo",
+      machine: "devbox",
+      pid: 4242,
+      subagentChild: true,
+      parentSessionId: "sess-parent-1",
+      subagentAgent: "developer",
+      subagentName: "worker-1",
+      capabilities: ["session", "task"],
+    });
+    await peer.next();
+
+    const res = await httpJson(server.port, "GET", "/api/status");
+    assert.equal(res.status, 200);
+    assert.equal(res.body.status, "ok");
+    assert.equal(res.body.service, "pi-ws-server");
+    assert.equal(res.body.protocolVersion, WS_HUB_PROTOCOL_VERSION);
+    assert.equal(res.body.port, server.port);
+    assert.equal(res.body.bind, "127.0.0.1");
+    assert.equal(res.body.pid, process.pid);
+    assert.equal(res.body.sessions, 1);
+    assert.equal(res.body.peers, 1);
+    assert.equal(res.body.domains.session.count, 1);
+    assert.equal(res.body.domains.session.sessions[0].cwd, "/home/dev/repo");
+    assert.equal(res.body.domains.session.sessions[0].subagentChild, true);
+    assert.equal(res.body.domains.session.sessions[0].parentSessionId, "sess-parent-1");
+    assert.equal(res.body.domains.session.sessions[0].subagentAgent, "developer");
+    assert.equal(res.body.domains.session.sessions[0].subagentName, "worker-1");
+    assert.deepEqual(res.body.domains.task, { remoteCaller: false, items: 2 });
+  });
+
+  it("honors non-loopback pi_ws_bind (0.0.0.0) without redaction for LAN callers", async () => {
+    const server = await startServer({
+      bind: "0.0.0.0",
+      isLocalClient: () => false,
+    });
+    const peerToken = server.tokenStore.mint({ role: "peer" });
+    const clientToken = server.tokenStore.mint({ role: "client" });
+    const auth = (t: { token: string }) => ({ Authorization: `Bearer ${t.token}` });
+
+    const peer = await connectWs(`ws://127.0.0.1:${server.port}/ws/peer`, auth(peerToken));
+    peer.send({
+      type: "hello",
+      protocolVersion: WS_HUB_PROTOCOL_VERSION,
+      sessionId: "sess-lan-1",
+      project: "home__dev__repo",
+      cwd: "/home/dev/repo",
+      machine: "lanbox",
+      pid: 7777,
+    });
+    await peer.next();
+
+    const status = await httpJson(server.port, "GET", "/api/status", { headers: auth(clientToken) });
+    assert.equal(status.status, 200);
+    assert.equal(status.body.bind, "0.0.0.0");
+    const rec = status.body.domains.session.sessions.find((s: { sessionId: string }) => s.sessionId === "sess-lan-1");
+    assert.equal(rec.cwd, "/home/dev/repo");
+    assert.equal(rec.pid, 7777);
+  });
+
+  it("returns structured frame_too_large rpc.response when a frame exceeds MAX_WS_HUB_FRAME_BYTES", () => {
+    const sent: string[] = [];
+    let onMsg: ((raw: unknown) => void) | undefined;
+    const fakeWs = {
+      readyState: 1,
+      send: (d: string) => sent.push(d),
+      close: () => {},
+      on: (ev: string, fn: (...args: any[]) => void) => {
+        if (ev === "message") onMsg = fn;
+      },
+    };
+    const serverPromise = startServer();
+    return serverPromise.then((server) => {
+      server.hub.attachClientSocket(fakeWs, { remoteCaller: false });
+      sent.length = 0; // discard welcome
+      const huge = `{"type":"rpc.request","msgId":"oversized-1","domain":"session","method":"list","params":{"blob":"${"x".repeat(MAX_WS_HUB_FRAME_BYTES + 64)}"}}`;
+      onMsg?.(huge);
+      assert.equal(sent.length, 1);
+      const resp = JSON.parse(sent[0]);
+      assert.equal(resp.type, "rpc.response");
+      assert.equal(resp.msgId, "oversized-1");
+      assert.equal(resp.ok, false);
+      assert.equal(resp.error.code, "frame_too_large");
+    });
+  });
+
+  it("persists minted SHA-256 token digests to default pi-ws-tokens.json across restart and prunes on DELETE", async () => {
+    const tmp = makeTmpDir("pi-ws-token-persist-");
+    const lockfilePath = path.join(tmp, ".pi", "pi-ws-server.lock");
+    const expectedTokensPath = path.join(tmp, ".pi", "pi-ws-tokens.json");
+
+    const first = await startServer({ lockfilePath });
+    assert.equal(first.tokenStorePath, expectedTokensPath);
+    const port = first.port;
+
+    const mintedRes = await httpJson(port, "POST", "/api/tokens", {
+      body: { role: "peer", label: "podman-w1", sessionId: "sess-podman-1" },
+    });
+    assert.equal(mintedRes.status, 201);
+    const { token, tokenId } = mintedRes.body;
+    assert.ok(typeof token === "string" && token.startsWith("piws_"));
+
+    const diskRaw = fs.readFileSync(expectedTokensPath, "utf8");
+    assert.equal(diskRaw.includes(token), false, "raw bearer token must never be persisted");
+    if (process.platform !== "win32") {
+      assert.equal(fs.statSync(expectedTokensPath).mode & 0o777, 0o600);
+    }
+
+    await first.stop();
+    const second = await startServer({ port, lockfilePath, isLocalClient: () => false });
+
+    const authed = await httpJson(second.port, "GET", "/api/sessions", {
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    assert.equal(authed.status, 200);
+
+    // Revoke over loopback and confirm persisted file is pruned.
+    await second.stop();
+    const third = await startServer({ port, lockfilePath });
+    const delRes = await httpJson(third.port, "DELETE", `/api/tokens/${encodeURIComponent(tokenId)}`);
+    assert.equal(delRes.status, 200);
+    assert.deepEqual(JSON.parse(fs.readFileSync(expectedTokensPath, "utf8")).tokens, []);
   });
 });

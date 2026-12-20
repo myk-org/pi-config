@@ -17,8 +17,10 @@ import {
   DEFAULT_BIND_ADDRESS,
   extractHostnameFromHostHeader,
   isLocalHostClient,
+  isLoopbackBindAddress,
   isValidDaemonHostHeader,
   parseBindAddress,
+  resolveLocalProbeHost,
 } from "../extensions/shared/lan-host.ts";
 import { createLogger } from "../extensions/shared/logger.ts";
 import {
@@ -31,6 +33,7 @@ import {
 import { WsHubTokenStore, extractBearerToken, type WsHubTokenMetadata } from "./ws-hub/auth.ts";
 import { createWsHub, type WsHub, type WsHubDomainHandler } from "./ws-hub/hub.ts";
 import { createSessionsHandler, type SessionsDomainHandler } from "./ws-hub/sessions-handler.ts";
+import { readGlobalPiWsBind } from "./daemon-shared.ts";
 
 const log = createLogger("pi-ws-server");
 const _require = createRequire(import.meta.url);
@@ -42,6 +45,7 @@ export interface StartPiWsServerOptions {
   port?: number;
   bind?: string;
   lockfilePath?: string | null;
+  tokenStorePath?: string | null;
   serverId?: string;
   handlers?: WsHubDomainHandler[];
   registerSignalHandlers?: boolean;
@@ -53,6 +57,7 @@ export interface PiWsServerHandle {
   readonly bind: string;
   readonly serverId: string;
   readonly lockfilePath: string | null;
+  readonly tokenStorePath: string | null;
   readonly hub: WsHub;
   readonly tokenStore: WsHubTokenStore;
   readonly sessionsHandler: SessionsDomainHandler;
@@ -196,17 +201,27 @@ function cleanupLockfile(lockfilePath: string, expectedPid: number): void {
   } catch {}
 }
 
-function isAllowedHostHeader(hostHeader: string | undefined, bind: string, pathname: string): boolean {
+function isContainerHostHeader(hostHeader: string | undefined): boolean {
+  return extractHostnameFromHostHeader(hostHeader) === "host.containers.internal";
+}
+
+function isAllowedHostHeader(
+  hostHeader: string | undefined,
+  bind: string,
+  pathname: string,
+  hasBearerAuth = false,
+): boolean {
   if (isValidDaemonHostHeader(hostHeader, bind)) return true;
-  if (pathname === "/api/health") {
-    const hostname = extractHostnameFromHostHeader(hostHeader);
-    if (hostname === "host.containers.internal") return true;
+  if (isContainerHostHeader(hostHeader)) {
+    if (pathname === "/api/health") return true;
+    // Allow rootless Podman peers/clients over `host.containers.internal` only when presenting a Bearer token.
+    if (hasBearerAuth && pathname === "/ws/peer") return true;
   }
   return false;
 }
 
 export async function startPiWsServer(opts: StartPiWsServerOptions = {}): Promise<PiWsServerHandle> {
-  const rawBind = opts.bind ?? process.env.PI_WS_BIND ?? DEFAULT_BIND_ADDRESS;
+  const rawBind = opts.bind ?? process.env.PI_WS_BIND ?? readGlobalPiWsBind() ?? DEFAULT_BIND_ADDRESS;
   const parsedBind = parseBindAddress(rawBind);
   if (!parsedBind) {
     throw new Error(`Invalid PI_WS_BIND address: "${rawBind}"`);
@@ -217,12 +232,20 @@ export async function startPiWsServer(opts: StartPiWsServerOptions = {}): Promis
       ? opts.port
       : parsePortValue(process.env.PI_WS_PORT, DEFAULT_PI_WS_PORT);
   const lockfilePath = opts.lockfilePath === undefined ? defaultLockfilePath() : opts.lockfilePath;
+  const tokenStorePath =
+    opts.tokenStorePath !== undefined
+      ? opts.tokenStorePath
+      : process.env.PI_WS_TOKENS_PATH?.trim()
+        ? process.env.PI_WS_TOKENS_PATH.trim()
+        : lockfilePath !== null
+          ? path.join(path.dirname(lockfilePath), "pi-ws-tokens.json")
+          : null;
   const checkLocal =
     opts.isLocalClient ??
     ((req: IncomingMessage, listenBind: string) =>
       isLocalHostClient(req.socket.remoteAddress, listenBind, req.socket.localAddress));
 
-  const tokenStore = new WsHubTokenStore();
+  const tokenStore = new WsHubTokenStore({ storePath: tokenStorePath });
   const hub = createWsHub({ serverId: opts.serverId });
   const sessionsHandler = createSessionsHandler({
     broadcastEvent: (ev) => hub.broadcastEvent(ev),
@@ -239,6 +262,9 @@ export async function startPiWsServer(opts: StartPiWsServerOptions = {}): Promis
 
   let actualPort = requestedPort;
   const startedAt = new Date().toISOString();
+  // Only enforce loopback-only redaction/restrictions when listenBind itself IS loopback.
+  // When explicitly bound non-loopback (0.0.0.0, ::, LAN IP), clients reaching that bind get full data.
+  const loopbackOnly = isLoopbackBindAddress(bind);
 
   function authorizeRequest(
     req: IncomingMessage,
@@ -256,10 +282,10 @@ export async function startPiWsServer(opts: StartPiWsServerOptions = {}): Promis
       if (!verified) {
         return { ok: false, status: 401, error: "Invalid or unauthorized bearer token" };
       }
-      return { ok: true, remoteCaller: !isLocal, token: verified };
+      return { ok: true, remoteCaller: loopbackOnly && !isLocal, token: verified };
     }
 
-    if (isLocal) {
+    if (isLocal && !isContainerHostHeader(req.headers.host)) {
       return { ok: true, remoteCaller: false, token: null };
     }
 
@@ -275,7 +301,7 @@ export async function startPiWsServer(opts: StartPiWsServerOptions = {}): Promis
       return;
     }
 
-    if (!isAllowedHostHeader(req.headers.host, bind, url.pathname)) {
+    if (!isAllowedHostHeader(req.headers.host, bind, url.pathname, Boolean(extractBearerToken(req)))) {
       log.warn("ws_server_rejected_host_header", {
         host: req.headers.host,
         pathname: url.pathname,
@@ -299,6 +325,28 @@ export async function startPiWsServer(opts: StartPiWsServerOptions = {}): Promis
         clients: hub.getClientCount(),
         domains: hub.getDomains(),
         uptime: process.uptime(),
+      });
+      return;
+    }
+
+    if (method === "GET" && url.pathname === "/api/status") {
+      const auth = authorizeRequest(req);
+      if (!auth.ok) {
+        sendJson(res, auth.status, { error: auth.error });
+        return;
+      }
+      sendJson(res, 200, {
+        status: "ok",
+        service: "pi-ws-server",
+        protocolVersion: WS_HUB_PROTOCOL_VERSION,
+        port: actualPort,
+        bind,
+        pid: process.pid,
+        uptime: process.uptime(),
+        sessions: sessionsHandler.count(),
+        peers: hub.getPeerCount(),
+        clients: hub.getClientCount(),
+        domains: hub.getDomainSnapshots({ remoteCaller: auth.remoteCaller }),
       });
       return;
     }
@@ -419,7 +467,7 @@ export async function startPiWsServer(opts: StartPiWsServerOptions = {}): Promis
       return;
     }
 
-    if (!isAllowedHostHeader(req.headers.host, bind, url.pathname)) {
+    if (!isAllowedHostHeader(req.headers.host, bind, url.pathname, Boolean(extractBearerToken(req)))) {
       log.warn("ws_server_rejected_upgrade_host", { host: req.headers.host, pathname: url.pathname });
       rejectUpgrade(socket, 403, "Forbidden", "Invalid Host header");
       return;
@@ -474,6 +522,16 @@ export async function startPiWsServer(opts: StartPiWsServerOptions = {}): Promis
 
   if (lockfilePath) {
     try {
+      fs.unlinkSync(`${lockfilePath}.stopped`);
+    } catch (err: any) {
+      if (err?.code !== "ENOENT") {
+        log.warn("ws_server_stop_marker_clear_failed", {
+          stoppedMarkerPath: `${lockfilePath}.stopped`,
+          error: err?.message ?? String(err),
+        });
+      }
+    }
+    try {
       writeLockfileAtomic(lockfilePath, {
         pid: process.pid,
         port: actualPort,
@@ -527,6 +585,7 @@ export async function startPiWsServer(opts: StartPiWsServerOptions = {}): Promis
     bind,
     serverId: hub.serverId,
     lockfilePath,
+    tokenStorePath,
     hub,
     tokenStore,
     sessionsHandler,
@@ -544,6 +603,44 @@ function isDirectExecution(): boolean {
   }
 }
 
+function probeExistingPiWsHealth(port: number, bind: string): Promise<{ pid?: number } | null> {
+  const host = resolveLocalProbeHost(bind);
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = (val: { pid?: number } | null) => {
+      if (settled) return;
+      settled = true;
+      resolve(val);
+    };
+    const req = http.request(
+      { hostname: host, port, path: "/api/health", method: "GET", timeout: 1500, agent: false },
+      (res) => {
+        let body = "";
+        res.setEncoding("utf8");
+        res.on("data", (chunk: string) => {
+          if (body.length < 8192) body += chunk;
+        });
+        res.on("end", () => {
+          try {
+            const parsed = JSON.parse(body);
+            if (res.statusCode === 200 && parsed?.service === "pi-ws-server" && parsed?.status === "ok") {
+              finish({ pid: typeof parsed.pid === "number" ? parsed.pid : undefined });
+              return;
+            }
+          } catch {}
+          finish(null);
+        });
+      },
+    );
+    req.on("error", () => finish(null));
+    req.on("timeout", () => {
+      req.destroy();
+      finish(null);
+    });
+    req.end();
+  });
+}
+
 if (isDirectExecution()) {
   const cli = parseCliOptions(process.argv);
   void startPiWsServer({
@@ -551,7 +648,20 @@ if (isDirectExecution()) {
     bind: cli.bind,
     lockfilePath: cli.lockfilePath,
     registerSignalHandlers: true,
-  }).catch((err: any) => {
+  }).catch(async (err: any) => {
+    if (err?.code === "EADDRINUSE") {
+      const targetPort = cli.port ?? DEFAULT_PI_WS_PORT;
+      const targetBind = cli.bind ?? process.env.PI_WS_BIND ?? readGlobalPiWsBind() ?? DEFAULT_BIND_ADDRESS;
+      const existing = await probeExistingPiWsHealth(targetPort, targetBind);
+      if (existing) {
+        log.info("ws_server_already_running", {
+          port: targetPort,
+          bind: targetBind,
+          existingPid: existing.pid ?? null,
+        });
+        process.exit(0);
+      }
+    }
     log.error("ws_server_fatal", { error: err?.message ?? String(err) });
     process.exit(1);
   });

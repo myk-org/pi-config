@@ -929,7 +929,7 @@ export function InfoBar({ session, model, tokens, send, onMessage, activePanel, 
                 <span aria-hidden="true">{daemonPiWs.running ? "●" : "○"}</span>
                 <span>ws{daemonPiWs.running ? ` · ${daemonPiWs.sessions}` : ""}</span>
               </PopoverTrigger>
-              <PopoverContent className="w-72 whitespace-normal">
+              <PopoverContent className="w-72 whitespace-normal bg-popover text-popover-foreground border border-border shadow-xl">
                 <div data-testid="pidash-piws-popover" className="text-xs space-y-2">
                   <div className="flex items-center justify-between gap-2">
                     <span className="font-bold text-foreground">pi-ws-server</span>

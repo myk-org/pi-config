@@ -228,4 +228,19 @@ describe("createAsyncDebugLogWriter", () => {
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  it("rotates the debug log to .1 when written bytes exceed maxBytes", async () => {
+    const dir = makeTempDir("dbg-log-rotate-");
+    const logPath = path.join(dir, "debug.log");
+    try {
+      const writer = createAsyncDebugLogWriter(logPath, () => {}, { maxBytes: 24 });
+      writer.write("first-line-12345678\n"); // 20 bytes
+      writer.write("second-line-1234567\n"); // exceeds 24 -> rotates first to .1
+      await writer.flush(2000);
+      assert.equal(readFileSync(`${logPath}.1`, "utf-8"), "first-line-12345678\n");
+      assert.equal(readFileSync(logPath, "utf-8"), "second-line-1234567\n");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

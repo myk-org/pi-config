@@ -7,6 +7,7 @@
 import * as fs from "node:fs";
 import { createServer, IncomingMessage, ServerResponse } from "node:http";
 import { createRequire } from "node:module";
+import * as os from "node:os";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
 import * as net from "node:net";
@@ -15,6 +16,7 @@ import {
   formatHostForUrl,
   isAllowedDaemonOrigin,
   isLocalHostClient,
+  isLoopbackBindAddress,
   isValidDaemonHostHeader,
   isWildcardBindAddress,
   normalizeIpAddress,
@@ -26,9 +28,13 @@ import { serveUi } from "./serve-ui.ts";
 
 const daemonLog = createLogger("daemon-shared");
 
+export const DEFAULT_DEBUG_LOG_MAX_BYTES = 5 * 1024 * 1024;
+
 export interface AsyncDebugLogWriterOptions {
   /** Minimum delay before attempting to reopen after a stream error (default: 5000ms). */
   reopenBackoffMs?: number;
+  /** Maximum log file size in bytes before rotating `.log` -> `.log.1` (default: 5 MB). */
+  maxBytes?: number;
   /** Injectable stream factory for testing. */
   createStream?: (logPath: string) => fs.WriteStream;
   /** Injectable clock for testing. */
@@ -59,14 +65,34 @@ export function createAsyncDebugLogWriter(
   opts: AsyncDebugLogWriterOptions = {},
 ): AsyncDebugLogWriter {
   const reopenBackoffMs = opts.reopenBackoffMs ?? 5000;
+  const maxBytes = opts.maxBytes ?? DEFAULT_DEBUG_LOG_MAX_BYTES;
   const now = opts.now ?? Date.now;
-  const makeStream = opts.createStream ?? ((p: string) => fs.createWriteStream(p, { flags: "a" }));
+  const makeStream =
+    opts.createStream ??
+    ((p: string) => {
+      // Open fd synchronously so the file exists immediately on disk (preventing
+      // missed rotation if two writes exceed maxBytes in the same tick).
+      const fd = fs.openSync(p, "a");
+      return fs.createWriteStream(p, { fd, autoClose: true });
+    });
 
   let stream: fs.WriteStream | null = null;
+  let rotatingStreams: Set<fs.WriteStream> = new Set();
   let backpressured = false;
   let droppedCount = 0;
   let nextReopenAt = 0;
   let closing = false;
+  let bytesWritten = 0;
+
+  function rotateFileIfPresent(): void {
+    try {
+      if (fs.existsSync(logPath)) {
+        fs.renameSync(logPath, `${logPath}.1`);
+      }
+    } catch (error) {
+      onWarn("could not rotate debug log", error);
+    }
+  }
 
   function openStream(): fs.WriteStream | null {
     if (closing) return null;
@@ -74,6 +100,16 @@ export function createAsyncDebugLogWriter(
     if (now() < nextReopenAt) return null;
     try {
       fs.mkdirSync(path.dirname(logPath), { recursive: true });
+      let existingSize = 0;
+      try {
+        existingSize = fs.statSync(logPath).size;
+      } catch {}
+      if (maxBytes > 0 && existingSize >= maxBytes) {
+        rotateFileIfPresent();
+        bytesWritten = 0;
+      } else {
+        bytesWritten = existingSize;
+      }
       const created = makeStream(logPath);
       stream = created;
       backpressured = false;
@@ -123,6 +159,20 @@ export function createAsyncDebugLogWriter(
     },
     write(line: string) {
       if (closing) return;
+      const lineBytes = Buffer.byteLength(line);
+      if (maxBytes > 0 && stream && !stream.destroyed && bytesWritten > 0 && bytesWritten + lineBytes > maxBytes) {
+        const prev = stream;
+        stream = null;
+        backpressured = false;
+        rotatingStreams.add(prev);
+        const untrack = () => { rotatingStreams.delete(prev); };
+        prev.once("finish", untrack);
+        prev.once("close", untrack);
+        prev.once("error", untrack);
+        try { prev.end(); } catch { untrack(); }
+        rotateFileIfPresent();
+        bytesWritten = 0;
+      }
       const target = openStream();
       if (!target) return;
       if (backpressured) {
@@ -131,6 +181,7 @@ export function createAsyncDebugLogWriter(
       }
       try {
         const ok = target.write(line);
+        bytesWritten += lineBytes;
         if (!ok) armDrain(target);
       } catch (error) {
         onWarn("could not write debug log", error);
@@ -145,26 +196,49 @@ export function createAsyncDebugLogWriter(
       const target = stream;
       stream = null;
       backpressured = false;
-      if (!target || target.destroyed || target.writableEnded) {
+      const pending: fs.WriteStream[] = [...rotatingStreams];
+      if (target && !target.destroyed && !target.writableEnded) {
+        pending.push(target);
+      }
+      if (pending.length === 0) {
         return Promise.resolve();
       }
       return new Promise<void>((resolve) => {
         let settled = false;
-        const done = () => {
+        let remaining = pending.length;
+        const finishAll = () => {
           if (settled) return;
           settled = true;
           clearTimeout(timer);
           resolve();
         };
-        const timer = setTimeout(done, Math.max(0, timeoutMs));
+        const onOneDone = () => {
+          remaining--;
+          if (remaining <= 0) finishAll();
+        };
+        const timer = setTimeout(finishAll, Math.max(0, timeoutMs));
         if (timer.unref) timer.unref();
-        target.once("finish", done);
-        target.once("close", done);
-        target.once("error", done);
-        try {
-          target.end();
-        } catch {
-          done();
+        for (const s of pending) {
+          if (s.destroyed || s.writableFinished) {
+            onOneDone();
+            continue;
+          }
+          let oneDone = false;
+          const done = () => {
+            if (oneDone) return;
+            oneDone = true;
+            onOneDone();
+          };
+          s.once("finish", done);
+          s.once("close", done);
+          s.once("error", done);
+          if (s === target) {
+            try {
+              s.end();
+            } catch {
+              done();
+            }
+          }
         }
       });
     },
@@ -182,9 +256,97 @@ const WebSocket = _require("ws");
 
 // ── Types ───────────────────────────────────────────────────────────
 
+/** Strip JSONC comments (`//`, `/* ... *\/`) and trailing commas outside string literals. */
+function stripJsonc(raw: string): string {
+  let out = "";
+  let inStr = false;
+  let escaped = false;
+  for (let i = 0; i < raw.length; i++) {
+    const ch = raw[i];
+    const next = raw[i + 1];
+    if (inStr) {
+      out += ch;
+      if (escaped) {
+        escaped = false;
+      } else if (ch === "\\") {
+        escaped = true;
+      } else if (ch === '"') {
+        inStr = false;
+      }
+      continue;
+    }
+    if (ch === '"') {
+      inStr = true;
+      out += ch;
+      continue;
+    }
+    if (ch === "/" && next === "/") {
+      i += 2;
+      while (i < raw.length && raw[i] !== "\n") i++;
+      if (i < raw.length) out += "\n";
+      continue;
+    }
+    if (ch === "/" && next === "*") {
+      i += 2;
+      while (i < raw.length && !(raw[i] === "*" && raw[i + 1] === "/")) i++;
+      i++;
+      continue;
+    }
+    out += ch;
+  }
+  return out.replace(/,(\s*[}\]])/g, "$1");
+}
+
+function isInsideTmpDir(dirPath: string): boolean {
+  const resolved = path.resolve(dirPath);
+  const tmp = path.resolve(os.tmpdir());
+  return resolved === tmp || resolved.startsWith(`${tmp}${path.sep}`);
+}
+
+/**
+ * Read global `pi_ws_bind` from `~/.pi/pi-config-settings.json(c)`, honoring
+ * `PI_CONFIG_HOME` / `HOME`. Under `NODE_TEST_CONTEXT`, ignores a real non-temp
+ * `HOME` when `PI_CONFIG_HOME` is unset so unit tests stay isolated.
+ */
+export function readGlobalPiWsBind(env: NodeJS.ProcessEnv = process.env): string | undefined {
+  const configHome = (env.PI_CONFIG_HOME || "").trim();
+  const candidates: string[] = [];
+  if (configHome) {
+    candidates.push(
+      path.join(configHome, "pi-config-settings.json"),
+      path.join(configHome, "pi-config-settings.jsonc"),
+      path.join(configHome, ".pi", "pi-config-settings.json"),
+      path.join(configHome, ".pi", "pi-config-settings.jsonc"),
+    );
+  } else {
+    const home = (env.HOME || "").trim() || os.homedir();
+    if (env.NODE_TEST_CONTEXT !== undefined && !isInsideTmpDir(home)) {
+      return undefined;
+    }
+    candidates.push(
+      path.join(home, ".pi", "pi-config-settings.json"),
+      path.join(home, ".pi", "pi-config-settings.jsonc"),
+    );
+  }
+  for (const filePath of candidates) {
+    try {
+      const st = fs.lstatSync(filePath);
+      if (!st.isFile() || st.size > 256 * 1024) continue;
+      const parsed = JSON.parse(stripJsonc(fs.readFileSync(filePath, "utf8")));
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) continue;
+      const bind = parseBindAddress((parsed as Record<string, unknown>).pi_ws_bind);
+      if (bind) return bind;
+    } catch {
+      continue;
+    }
+  }
+  return undefined;
+}
+
 /**
  * Parse a daemon listen address from CLI `--bind <addr>` / `--bind=<addr>`,
- * falling back to `envValue` and `defaultBind` (`"127.0.0.1"`).
+ * falling back to `envValue`, global `~/.pi/pi-config-settings.json(c)` `pi_ws_bind`,
+ * and `defaultBind` (`"127.0.0.1"`).
  */
 export function parseBindArgFromArgv(
   argv: readonly string[],
@@ -203,6 +365,8 @@ export function parseBindArgFromArgv(
   }
   const fromEnv = parseBindAddress(envValue);
   if (fromEnv) return fromEnv;
+  const fromGlobal = readGlobalPiWsBind();
+  if (fromGlobal) return fromGlobal;
   return parseBindAddress(defaultBind) ?? DEFAULT_BIND_ADDRESS;
 }
 
@@ -253,6 +417,10 @@ export interface DaemonServerOptions {
   originPattern?: RegExp;
   /** When true, restrict `/ws/pi` upgrades strictly to loopback clients even when bound non-loopback. */
   loopbackOnlyPiWs?: boolean;
+  /** When true, disable the legacy `/ws/pi` WebSocket endpoint (used when `pi-ws-server` is the live source). */
+  disablePiWs?: boolean;
+  /** Register process signal handlers in `start()` (default: true; set false in tests). */
+  registerSignalHandlers?: boolean;
   /** Optional async cleanup hook awaited on SIGTERM/SIGINT (bounded by shutdownTimeoutMs). */
   onShutdown?: () => Promise<void> | void;
   /** Max time to wait for onShutdown before exiting on SIGTERM/SIGINT (default: 2000ms). */
@@ -271,9 +439,13 @@ export function createDaemonServer(opts: DaemonServerOptions) {
     listenAddress = DEFAULT_BIND_ADDRESS,
     originPattern,
     loopbackOnlyPiWs = false,
+    disablePiWs = false,
+    registerSignalHandlers = true,
     onShutdown,
     shutdownTimeoutMs = 2000,
   } = opts;
+
+  let actualPort = port;
 
   const piClients = new Map<string, any>();
   const browserClients = new Set<any>();
@@ -322,19 +494,21 @@ export function createDaemonServer(opts: DaemonServerOptions) {
       res.end(JSON.stringify({
         status: startupError ? "degraded" : "ok",
         ...(startupError ? { startupError } : {}),
-        port, bind: listenAddress, sessions: piClients.size, browsers: browserClients.size, uptime: process.uptime(),
+        port: actualPort, bind: listenAddress, sessions: piClients.size, browsers: browserClients.size, uptime: process.uptime(),
       }));
       return;
     }
 
     if (url.pathname === "/api/sessions") {
+      const loopbackBind = isLoopbackBindAddress(listenAddress);
       const normalizedRemote = normalizeIpAddress(req.socket?.remoteAddress);
       const isLoopbackRemote =
         normalizedRemote === "::1" || (net.isIPv4(normalizedRemote) && normalizedRemote.startsWith("127."));
+      const stripPrivateFields = loopbackBind && !isLoopbackRemote;
       const sessions = Array.from(piClients.values()).map((c: any) => {
         const s = c.session;
         if (
-          !isLoopbackRemote &&
+          stripPrivateFields &&
           s &&
           typeof s === "object" &&
           (s.supervisedPeer === true || s.localhostOnly === true) &&
@@ -357,8 +531,8 @@ export function createDaemonServer(opts: DaemonServerOptions) {
 
   // ── Pi WebSocket ────────────────────────────────────────────────
 
-  const piWss = new WebSocket.Server({ noServer: true });
-  piWss.on("connection", (ws: any, req?: IncomingMessage) => {
+  const piWss = disablePiWs ? null : new WebSocket.Server({ noServer: true });
+  piWss?.on("connection", (ws: any, req?: IncomingMessage) => {
     let piClient: any = null;
     if (onPiConnect) onPiConnect(ws, req);
 
@@ -446,7 +620,7 @@ export function createDaemonServer(opts: DaemonServerOptions) {
       socket.destroy();
       return;
     }
-    if (url.pathname === "/ws/pi") {
+    if (url.pathname === "/ws/pi" && piWss) {
       if (
         loopbackOnlyPiWs &&
         !isLocalHostClient(req.socket?.remoteAddress, listenAddress, req.socket?.localAddress)
@@ -458,6 +632,15 @@ export function createDaemonServer(opts: DaemonServerOptions) {
       }
       piWss.handleUpgrade(req, socket, head, (ws: any) => piWss.emit("connection", ws, req));
     } else if (url.pathname === "/ws/browser") {
+      if (
+        isLoopbackBindAddress(listenAddress) &&
+        !isLocalHostClient(req.socket?.remoteAddress, listenAddress, req.socket?.localAddress)
+      ) {
+        log(`rejected non-local /ws/browser upgrade on loopback bind from ${req.socket?.remoteAddress || "unknown"}`);
+        socket.write("HTTP/1.1 403 Forbidden\r\n\r\n");
+        socket.destroy();
+        return;
+      }
       browserWss.handleUpgrade(req, socket, head, (ws: any) => browserWss.emit("connection", ws, req));
     } else if (extraUpgrades && extraUpgrades(url.pathname, req, socket, head)) {
       // handled by caller
@@ -468,12 +651,14 @@ export function createDaemonServer(opts: DaemonServerOptions) {
 
   // ── Ping interval ──────────────────────────────────────────────
 
-  const pingInterval = setInterval(() => {
-    for (const [, client] of piClients) {
-      if (client.ws) { try { client.ws.ping(); } catch {} }
-    }
-  }, 30000);
-  if (pingInterval.unref) pingInterval.unref();
+  const pingInterval = disablePiWs
+    ? null
+    : setInterval(() => {
+        for (const [, client] of piClients) {
+          if (client.ws && typeof client.ws.ping === "function") { try { client.ws.ping(); } catch {} }
+        }
+      }, 30000);
+  if (pingInterval?.unref) pingInterval.unref();
 
   // ── Broadcast helpers ──────────────────────────────────────────
 
@@ -511,8 +696,10 @@ export function createDaemonServer(opts: DaemonServerOptions) {
   function start(afterListen?: () => void) {
     onListening = afterListen ?? null;
     server.listen(port, listenAddress, () => {
-      const listenUrl = `http://${formatHostForUrl(listenAddress)}:${port}`;
-      const reachable = resolveReachableUrl({ bind: listenAddress, port });
+      const addr = server.address();
+      if (addr && typeof addr === "object") actualPort = addr.port;
+      const listenUrl = `http://${formatHostForUrl(listenAddress)}:${actualPort}`;
+      const reachable = resolveReachableUrl({ bind: listenAddress, port: actualPort });
       const logLine = isWildcardBindAddress(listenAddress)
         ? `listening on ${listenUrl} (reachable at ${reachable.url})`
         : `listening on ${listenUrl}`;
@@ -538,30 +725,55 @@ export function createDaemonServer(opts: DaemonServerOptions) {
       return;
     });
 
-    let shuttingDown = false;
-    const handleShutdownSignal = () => {
-      if (shuttingDown) return;
-      shuttingDown = true;
-      server.close();
-      const finish = () => { process.exit(0); };
-      if (!onShutdown) {
-        finish();
-        return;
-      }
-      const forceExitTimer = setTimeout(finish, Math.max(0, shutdownTimeoutMs));
-      if (forceExitTimer.unref) forceExitTimer.unref();
-      Promise.resolve()
-        .then(() => onShutdown())
-        .catch((error: any) => { daemonLog.warn("onShutdown error", error); })
-        .finally(() => {
-          clearTimeout(forceExitTimer);
+    if (registerSignalHandlers) {
+      let shuttingDown = false;
+      const handleShutdownSignal = () => {
+        if (shuttingDown) return;
+        shuttingDown = true;
+        server.close();
+        const finish = () => { process.exit(0); };
+        if (!onShutdown) {
           finish();
-        });
-    };
+          return;
+        }
+        const forceExitTimer = setTimeout(finish, Math.max(0, shutdownTimeoutMs));
+        if (forceExitTimer.unref) forceExitTimer.unref();
+        Promise.resolve()
+          .then(() => onShutdown())
+          .catch((error: any) => { daemonLog.warn("onShutdown error", error); })
+          .finally(() => {
+            clearTimeout(forceExitTimer);
+            finish();
+          });
+      };
 
-    process.on("SIGHUP", () => {});
-    process.on("SIGTERM", handleShutdownSignal);
-    process.on("SIGINT", handleShutdownSignal);
+      process.on("SIGHUP", () => {});
+      process.on("SIGTERM", handleShutdownSignal);
+      process.on("SIGINT", handleShutdownSignal);
+    }
+  }
+
+  async function stop(): Promise<void> {
+    if (pingInterval) clearInterval(pingInterval);
+    for (const browser of browserClients) {
+      try { browser.close(1001, "Server shutting down"); } catch {}
+    }
+    browserClients.clear();
+    await new Promise<void>((resolve) => {
+      const closeServer = () => {
+        if (server.listening) server.close(() => resolve());
+        else resolve();
+      };
+      browserWss.close(() => {
+        if (piWss) piWss.close(closeServer);
+        else closeServer();
+      });
+    });
+    if (onShutdown) {
+      await Promise.resolve(onShutdown()).catch((error: any) => {
+        daemonLog.warn("onShutdown error", error);
+      });
+    }
   }
 
   return {
@@ -573,7 +785,9 @@ export function createDaemonServer(opts: DaemonServerOptions) {
     sendToMatchingBrowsers,
     piWss,
     browserWss,
+    getPort: () => actualPort,
     getStartupError: () => startupError,
     start,
+    stop,
   };
 }

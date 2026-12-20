@@ -34,11 +34,11 @@ const DEFAULT_RECONNECT_POLL_INTERVAL_MS = 15_000;
 const DEFAULT_RESTART_WAIT_MS = 1_000;
 
 let cachedWsCtor: any = null;
-function defaultCreateWebSocket(url: string): any {
+function defaultCreateWebSocket(url: string, wsOpts?: Record<string, unknown>): any {
   if (!cachedWsCtor) {
     cachedWsCtor = createRequire(import.meta.url)("ws");
   }
-  return new cachedWsCtor(url);
+  return wsOpts ? new cachedWsCtor(url, wsOpts) : new cachedWsCtor(url);
 }
 
 // ── Health check ────────────────────────────────────────────────────
@@ -660,13 +660,23 @@ export interface DaemonClientAdapter<TConnectData = void> {
   /** If true, unknown `/<name> <arg>` shows usage instead of falling through to status. */
   strictCommandUsage?: boolean;
 
+  /** WebSocket endpoint path when connecting (default `"/ws/pi"`). */
+  wsPath?: string;
+  /** Optional override for the WebSocket target (host/port/path/headers) when separate from the managed UI daemon. */
+  getWsTarget?: (
+    ctx: any,
+    daemonPort: number,
+  ) => { url?: string; host?: string; port?: number; path?: string; headers?: Record<string, string> } | null;
+  /** Optional outbound serializer applied by `client.send()` before writing to the WebSocket. */
+  formatOutbound?: (payload: string | object) => string;
+
   // ── Tuning & test injection seams ────────────────────────────────
   reconnectDelayMs?: number;
   heartbeatDeadReconnectDelayMs?: number;
   reconnectPollIntervalMs?: number;
   heartbeatIntervalMs?: number;
   restartWaitMs?: number;
-  createWebSocket?: (url: string) => any;
+  createWebSocket?: (url: string, wsOpts?: Record<string, unknown>) => any;
   probeHealth?: (port: number) => Promise<boolean>;
   waitReady?: (port: number, maxWaitSeconds: number, onLog: (msg: string) => void) => Promise<boolean>;
   sleep?: (ms: number) => Promise<void>;
@@ -897,7 +907,11 @@ export function createDaemonClient<TConnectData = void>(
   function send(payload: string | object): boolean {
     if (!ws || !connected) return false;
     try {
-      const raw = typeof payload === "string" ? payload : JSON.stringify(payload);
+      const raw = adapter.formatOutbound
+        ? adapter.formatOutbound(payload)
+        : typeof payload === "string"
+          ? payload
+          : JSON.stringify(payload);
       ws.send(raw);
       return true;
     } catch (e: any) {
@@ -964,8 +978,14 @@ export function createDaemonClient<TConnectData = void>(
       }
 
       const activeHost = resolveHost(ctx);
-      adapter.log.debug(`connecting WebSocket to ${activeHost}:${port}...`);
-      const wsClient = createWs(`ws://${formatHostForUrl(activeHost)}:${port}/ws/pi`);
+      const customTarget = adapter.getWsTarget?.(ctx, port) ?? null;
+      const wsPath = customTarget?.path ?? adapter.wsPath ?? "/ws/pi";
+      const wsUrl =
+        customTarget?.url ??
+        `ws://${formatHostForUrl(customTarget?.host ?? activeHost)}:${customTarget?.port ?? port}${wsPath}`;
+      const wsOpts = customTarget?.headers ? { headers: customTarget.headers } : undefined;
+      adapter.log.debug(`connecting WebSocket to ${wsUrl}...`);
+      const wsClient = wsOpts ? createWs(wsUrl, wsOpts) : createWs(wsUrl);
       if (unrefSocket) {
         // Unref the underlying socket BEFORE TCP handshake completes so a blackholed/stale
         // PI_PIDASH_HOST can never keep a finished json/print subagent alive until connect timeout.

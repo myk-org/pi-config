@@ -11,10 +11,10 @@ import * as os from "node:os";
 export const DEFAULT_BIND_ADDRESS = "127.0.0.1";
 
 /**
- * Validate and normalize a daemon listen/bind address (`pidash_bind`, `pidiff_bind`,
- * `statuspage_bind`). Accepts trimmed non-empty IPv4, IPv6 (with optional `[...]`
- * brackets), and wildcard addresses (`0.0.0.0`, `::`). Rejects whitespace, control
- * characters, zone IDs, hostnames, and malformed IPs.
+ * Validate and normalize a daemon listen/bind address (`pi_ws_bind`, `pidash_bind`,
+ * `pidiff_bind`, `statuspage_bind`). Accepts trimmed non-empty IPv4, IPv6 (with optional
+ * `[...]` brackets), and wildcard addresses (`0.0.0.0`, `::`). Rejects whitespace,
+ * control characters, zone IDs, hostnames, and malformed IPs.
  */
 export function parseBindAddress(raw: unknown): string | null {
   if (typeof raw !== "string") return null;
