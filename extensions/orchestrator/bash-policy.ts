@@ -3370,10 +3370,11 @@ export function checkPythonPipBlock(command: string, cmdLower: string): Enforcem
 const REMOTE_EXEC_REASON = "\u26d4 Remote script execution is forbidden. Download the script first, audit it with security-auditor, then run if safe.";
 const REMOTE_PIPE_SHELL_RE = /\b(curl|wget)\b.*\|(?!\|)\s*(?:sudo\s+(?:-\S+\s+)*|env\s+(?:-\S+\s+)*|uv\s+run\s+)*(?:\/\S+\/)*(ba|c|da|[akz]|fi|tc)?sh\b/;
 const REMOTE_PIPE_INTERP_RE = /\b(curl|wget)\b.*\|(?!\|)\s*(?:sudo\s+(?:-\S+\s+)*|env\s+(?:-\S+\s+)*|uv\s+run\s+)*(?:\/\S+\/)*(python[23]?|perl|ruby|node|deno|bun)\b/;
+const REMOTE_PIPE_INTERP_BROAD_RE = /\b(curl|wget)\b[\s\S]*\|(?!\|)[\s\S]*\b(python[23]?|perl|ruby|node|deno|bun)\b/;
 const REMOTE_PROCSUB_CMD_RE = /\b(?:(?:ba|c|da|[akz]|fi|tc)?sh|python[23]?|perl|ruby|node|deno|bun)\b.*<\((?:"[^"]*"|'[^']*'|[^)"'])*\b(curl|wget)\b/;
 const REMOTE_PROCSUB_SRC_RE = /\bsource\s+<\((?:"[^"]*"|'[^']*'|[^)"'])*\b(curl|wget)\b/;
 const REMOTE_PROCSUB_DOT_RE = /(?:^|[\s;&|])\.\s+<\((?:"[^"]*"|'[^']*'|[^)"'])*\b(curl|wget)\b/;
-const REMOTE_HEREDOC_TAIL_RE = /<<-?\s*['"]?(\w+)['"]?[\s\S]*/m;
+const REMOTE_HEREDOC_TAIL_RE = /(?<!<)<<(?!<)-?\s*['"]?(\w+)['"]?[\s\S]*/m;
 
 const REMOTE_SAFE_ASSIGN_SRC = (() => {
   const qDouble = /"(?:(?!\$\()[^"`])*"/.source;
@@ -3429,13 +3430,817 @@ const REMOTE_ENV_VAR_SUB_RE = /\benv\s+.*[a-z_]\w*=(?:\$\(|`).*\b(curl|wget)\b/;
 const REMOTE_SAFE_ASSIGN_BARE_RE = /(?:^|(?<=[;&|\n({])\s*)(?:export\s+|declare\s+|local\s+|readonly\s+|typeset\s+)?[a-z_]\w*=(?:\$\((?:"[^"]*"|'[^']*'|(?!\$\()(?!`)[^)])*\)|`(?:(?!\$\()[^`])*`)(?=\s*(?:$|[;&|#\n)}]))/gi;
 const REMOTE_WORD_RE = /\b(curl|wget)\b/;
 
+const SAFE_PIPE_INTERPRETERS = new Set([
+  "python",
+  "python2",
+  "python3",
+  "perl",
+  "ruby",
+  "node",
+  "deno",
+  "bun",
+]);
+const HARMLESS_SINGLE_REDIRS = new Set([
+  "2>&1",
+  "1>&2",
+  "2>/dev/null",
+  "1>/dev/null",
+  ">/dev/null",
+  "&>/dev/null",
+]);
+const HARMLESS_SPLIT_REDIRS = new Set(["2>", "1>", ">", "&>"]);
+const PIPE_ENV_ASSIGN_RE = /^[a-z_]\w*=/;
+const PYTHON_JSON_TOOL_FLAGS = new Set([
+  "--sort-keys",
+  "--no-ensure-ascii",
+  "--json-lines",
+  "--tab",
+  "--no-indent",
+  "--compact",
+]);
+const DENO_SAFE_FLAGS = new Set(["-q", "--quiet", "--no-lock", "--ext=js", "--ext=ts"]);
+
+const UNSAFE_INLINE_SCRIPT_PATTERNS: readonly RegExp[] = [
+  /`/,
+  /(?:\beval\b|_eval\b)/i,
+  /\bexec\b/i,
+  /(?<!\.)\bcompile\s*\(/i,
+  /\bnew\s+function\s*\(/i,
+  /\bfunction\s*\([^){]*\)\s*(?!\{)/i,
+  /\.function\b/i,
+  /\.constructor\b/i,
+  /['"](?:node:)?vm['"]/i,
+  /\bvm\.(?:runin\w*|script|compilefunction|sourcetextmodule)\b/i,
+  /\brunin(?:this|new)?context\b/i,
+  /\bchild_process\b/i,
+  /\bworker_threads\b/i,
+  /\bnew\s+worker\s*\(/i,
+  /\b(?:execsync|spawnsync|execfile|execfilesync|fork|spawn)\s*\(/i,
+  /\bimport\s*\(/i,
+  /\brequire\s*\(\s*(?!['"](?:node:)?(?:fs|path|url|util|querystring|crypto|zlib|stream|buffer|readline|string_decoder)['"]\s*\))/i,
+  /\b(?:globalthis|global|window)\s*\[/i,
+  /\bprocess\.(?:binding|dlopen|mainmodule)\b/i,
+  /\breflect\.(?:apply|construct|get)\b/i,
+  /\b(?:importlib|__import__|__builtins__|builtins|subprocess)\b/i,
+  /\bgetattr\s*\(/i,
+  /\bimport\s+(?:[\w.]+\s*(?:as\s+\w+\s*)?,\s*)*(?:os|subprocess|importlib|pty|ctypes|runpy|code|shlex|pipes|commands)\b/i,
+  /\bfrom\s+(?:os|subprocess|importlib|pty|ctypes|runpy|code)\b/i,
+  /\bos\.(?:system|popen|exec\w*|spawn\w*)\b/i,
+  /\bsystem\s*(?:\(|['"$])/i,
+  /\bpopen\s*\(/i,
+  /\bsyscall\s*\(/i,
+  /\bopen\s*\(\s*['"]\s*\|/i,
+  /\bopen\s*\([^)]*,\s*['"]\s*\|/i,
+  /\bopen\s*\([^)]*\|\s*['"]/i,
+  /\bopen\s*\([^)]*,\s*['"](?:-\||\|-)['"]/i,
+  /\bqx\s*[^\w\s]/i,
+  /\bkernel\.(?:system|exec|spawn|open|eval|load|require)\b/i,
+  /\b(?:__send__|public_send)\b/i,
+  /\bbun\.(?:spawn\b|spawnsync\b|\$)/i,
+  /\bdeno\.(?:command|run)\b/i,
+];
+
+interface PipeSegment {
+  text: string;
+  inPipeRhs: boolean;
+}
+
+interface PipeShellToken {
+  value: string;
+  hasShellExpansionRisk: boolean;
+  wasQuoted: boolean;
+  hasUnquotedInputRedir: boolean;
+  isUnquotedLeadingRedir: boolean;
+}
+
+function pipeCmdBasename(word: string): string {
+  const slash = word.lastIndexOf("/");
+  return (slash >= 0 ? word.slice(slash + 1) : word).toLowerCase();
+}
+
+function splitPipeSegments(cmd: string, depth = 0): PipeSegment[] | null {
+  if (depth > 16) return null;
+  const segments: PipeSegment[] = [];
+  const pipeRhsStack: boolean[] = [false];
+  const groupKinds: Array<"paren" | "brace"> = [];
+  let cur = "";
+
+  const flush = (): void => {
+    const trimmed = cur.trim();
+    if (trimmed) {
+      segments.push({ text: trimmed, inPipeRhs: pipeRhsStack.some(Boolean) });
+    }
+    cur = "";
+  };
+
+  let i = 0;
+  while (i < cmd.length) {
+    const ch = cmd[i];
+    if (ch === "\\") {
+      if (i + 1 >= cmd.length) return null;
+      if (cmd[i + 1] === "\n") {
+        i += 2;
+        continue;
+      }
+      cur += ch + cmd[i + 1];
+      i += 2;
+      continue;
+    }
+    if (ch === "$" && cmd[i + 1] === "'") {
+      const close = scanAnsiCQuoteEnd(cmd, i + 1);
+      if (close === null) return null;
+      cur += cmd.slice(i, close + 1);
+      i = close + 1;
+      continue;
+    }
+    if (ch === "'") {
+      const close = cmd.indexOf("'", i + 1);
+      if (close < 0) return null;
+      cur += cmd.slice(i, close + 1);
+      i = close + 1;
+      continue;
+    }
+    if (ch === '"') {
+      const close = scanDoubleQuoteEnd(cmd, i);
+      if (close === null) return null;
+      cur += cmd.slice(i, close + 1);
+      i = close + 1;
+      continue;
+    }
+    if (ch === "`") {
+      const close = scanBacktickEnd(cmd, i);
+      if (close === null) return null;
+      const sub = splitPipeSegments(cmd.slice(i + 1, close), depth + 1);
+      if (!sub) return null;
+      segments.push(...sub);
+      cur += cmd.slice(i, close + 1);
+      i = close + 1;
+      continue;
+    }
+    if (ch === "$" && cmd[i + 1] === "(") {
+      const close = matchingSubstParenIndex(cmd, i + 1);
+      if (close === null) return null;
+      const sub = splitPipeSegments(cmd.slice(i + 2, close), depth + 1);
+      if (!sub) return null;
+      segments.push(...sub);
+      cur += cmd.slice(i, close + 1);
+      i = close + 1;
+      continue;
+    }
+    if ((ch === "<" || ch === ">") && cmd[i + 1] === "(") {
+      const close = matchingSubstParenIndex(cmd, i + 1);
+      if (close === null) return null;
+      const sub = splitPipeSegments(cmd.slice(i + 2, close), depth + 1);
+      if (!sub) return null;
+      segments.push(...sub);
+      cur += cmd.slice(i, close + 1);
+      i = close + 1;
+      continue;
+    }
+    if (ch === "#" && (i === 0 || /[\s;&|({\n]/.test(cmd[i - 1]))) {
+      while (i < cmd.length && cmd[i] !== "\n") i += 1;
+      continue;
+    }
+    if (ch === "|") {
+      flush();
+      if (cmd[i + 1] === "|") {
+        pipeRhsStack[pipeRhsStack.length - 1] = false;
+        i += 2;
+      } else {
+        pipeRhsStack[pipeRhsStack.length - 1] = true;
+        i += cmd[i + 1] === "&" ? 2 : 1;
+      }
+      continue;
+    }
+    if (ch === "&") {
+      const prev = i > 0 ? cmd[i - 1] : "";
+      const next = cmd[i + 1] ?? "";
+      if (prev === ">" || next === ">") {
+        cur += ch;
+        i += 1;
+      } else {
+        flush();
+        pipeRhsStack[pipeRhsStack.length - 1] = false;
+        i += next === "&" ? 2 : 1;
+      }
+      continue;
+    }
+    if (ch === ";" || ch === "\n") {
+      flush();
+      pipeRhsStack[pipeRhsStack.length - 1] = false;
+      i += 1;
+      continue;
+    }
+    if (ch === "(") {
+      flush();
+      pipeRhsStack.push(false);
+      groupKinds.push("paren");
+      i += 1;
+      continue;
+    }
+    if (ch === ")") {
+      flush();
+      if (groupKinds.length === 0 || groupKinds[groupKinds.length - 1] !== "paren") return null;
+      groupKinds.pop();
+      pipeRhsStack.pop();
+      i += 1;
+      continue;
+    }
+    if (ch === "{" && cur.trim() === "" && i + 1 < cmd.length && /[\s\n]/.test(cmd[i + 1])) {
+      pipeRhsStack.push(false);
+      groupKinds.push("brace");
+      i += 1;
+      continue;
+    }
+    if (
+      ch === "}" &&
+      groupKinds.length > 0 &&
+      groupKinds[groupKinds.length - 1] === "brace" &&
+      (cur.trim() === "" || (i > 0 && /[\s;\n]/.test(cmd[i - 1])))
+    ) {
+      flush();
+      groupKinds.pop();
+      pipeRhsStack.pop();
+      i += 1;
+      continue;
+    }
+    cur += ch;
+    i += 1;
+  }
+
+  flush();
+  if (groupKinds.length > 0) return null;
+  return segments;
+}
+
+function tokenizeRemotePipeSegment(segment: string): PipeShellToken[] | null {
+  const tokens: PipeShellToken[] = [];
+  let value = "";
+  let hasToken = false;
+  let hasShellExpansionRisk = false;
+  let wasQuoted = false;
+  let hasUnquotedInputRedir = false;
+  let isUnquotedLeadingRedir = false;
+
+  const pushToken = (): void => {
+    if (!hasToken) return;
+    tokens.push({ value, hasShellExpansionRisk, wasQuoted, hasUnquotedInputRedir, isUnquotedLeadingRedir });
+    value = "";
+    hasToken = false;
+    hasShellExpansionRisk = false;
+    wasQuoted = false;
+    hasUnquotedInputRedir = false;
+    isUnquotedLeadingRedir = false;
+  };
+
+  let i = 0;
+  while (i < segment.length) {
+    const ch = segment[i];
+    if (ch === " " || ch === "\t" || ch === "\r") {
+      pushToken();
+      i += 1;
+      continue;
+    }
+    if (ch === "$" && segment[i + 1] === "'") {
+      const close = scanAnsiCQuoteEnd(segment, i + 1);
+      if (close === null) return null;
+      hasToken = true;
+      hasShellExpansionRisk = true;
+      wasQuoted = true;
+      value += segment.slice(i, close + 1);
+      i = close + 1;
+      continue;
+    }
+    if (ch === "'") {
+      const close = segment.indexOf("'", i + 1);
+      if (close < 0) return null;
+      hasToken = true;
+      wasQuoted = true;
+      value += segment.slice(i + 1, close);
+      i = close + 1;
+      continue;
+    }
+    if (ch === '"') {
+      hasToken = true;
+      wasQuoted = true;
+      i += 1;
+      let closed = false;
+      while (i < segment.length) {
+        const dch = segment[i];
+        if (dch === "\\") {
+          if (i + 1 >= segment.length) return null;
+          const next = segment[i + 1];
+          if (next === "\n") {
+            i += 2;
+            continue;
+          }
+          if (next === '"' || next === "\\" || next === "$" || next === "`") {
+            value += next;
+          } else {
+            value += "\\" + next;
+          }
+          i += 2;
+          continue;
+        }
+        if (dch === "$" && segment[i + 1] === "(") {
+          const close = matchingSubstParenIndex(segment, i + 1);
+          if (close === null) return null;
+          hasShellExpansionRisk = true;
+          value += segment.slice(i, close + 1);
+          i = close + 1;
+          continue;
+        }
+        if (dch === "`") {
+          hasShellExpansionRisk = true;
+          value += dch;
+          i += 1;
+          continue;
+        }
+        if (dch === '"') {
+          closed = true;
+          i += 1;
+          break;
+        }
+        value += dch;
+        i += 1;
+      }
+      if (!closed) return null;
+      continue;
+    }
+    if (ch === "\\") {
+      if (i + 1 >= segment.length) return null;
+      if (segment[i + 1] === "\n") {
+        i += 2;
+        continue;
+      }
+      hasToken = true;
+      value += segment[i + 1];
+      i += 2;
+      continue;
+    }
+    if (ch === "$" && segment[i + 1] === "(") {
+      const close = matchingSubstParenIndex(segment, i + 1);
+      if (close === null) return null;
+      hasToken = true;
+      hasShellExpansionRisk = true;
+      value += segment.slice(i, close + 1);
+      i = close + 1;
+      continue;
+    }
+    if (ch === "`") {
+      const close = scanBacktickEnd(segment, i);
+      if (close === null) return null;
+      hasToken = true;
+      hasShellExpansionRisk = true;
+      value += segment.slice(i, close + 1);
+      i = close + 1;
+      continue;
+    }
+    if (ch === "<" || ch === ">") {
+      if (ch === "<") hasUnquotedInputRedir = true;
+      if (!wasQuoted && (value === "" || /^\d+$/.test(value) || (ch === ">" && value === "&"))) {
+        isUnquotedLeadingRedir = true;
+      }
+    }
+    hasToken = true;
+    value += ch;
+    i += 1;
+  }
+
+  pushToken();
+  return tokens;
+}
+
+function isSafeInlineScript(code: string, hasShellExpansionRisk: boolean): boolean {
+  if (!code.trim() || hasShellExpansionRisk) return false;
+  for (const re of UNSAFE_INLINE_SCRIPT_PATTERNS) {
+    if (re.test(code)) return false;
+  }
+  return true;
+}
+
+function isSafeNodeFlag(tokens: PipeShellToken[], idx: number): number {
+  const tok = tokens[idx];
+  if (tok.hasShellExpansionRisk) return 0;
+  const low = tok.value.toLowerCase();
+  if (low === "--no-warnings" || low === "--input-type=module" || low === "--input-type=commonjs") {
+    return 1;
+  }
+  if (low === "--input-type" && idx + 1 < tokens.length) {
+    const next = tokens[idx + 1];
+    const nextLow = next.value.toLowerCase();
+    if (!next.hasShellExpansionRisk && (nextLow === "module" || nextLow === "commonjs")) {
+      return 2;
+    }
+  }
+  return 0;
+}
+
+function isSafeInlineInterpTokens(interp: string, tokens: PipeShellToken[], usedUvRun: boolean): boolean {
+  if (interp === "node" || interp === "bun") {
+    if (usedUvRun) return false;
+    let i = 0;
+    while (i < tokens.length) {
+      const step = isSafeNodeFlag(tokens, i);
+      if (step > 0) {
+        i += step;
+        continue;
+      }
+      const low = tokens[i].value.toLowerCase();
+      if (
+        (low === "-p" || low === "--print") &&
+        !tokens[i].hasShellExpansionRisk &&
+        i + 1 < tokens.length
+      ) {
+        const nextLow = tokens[i + 1].value.toLowerCase();
+        if (nextLow === "-e" || nextLow === "--eval" || nextLow.startsWith("--eval=")) {
+          i += 1;
+          continue;
+        }
+      }
+      break;
+    }
+    if (i >= tokens.length) return false;
+    const tok = tokens[i];
+    const low = tok.value.toLowerCase();
+    let code: string;
+    let risk: boolean;
+    if (low === "-e" || low === "--eval" || low === "-p" || low === "--print") {
+      if (tok.hasShellExpansionRisk || i + 1 >= tokens.length) return false;
+      const codeTok = tokens[i + 1];
+      if (!codeTok.wasQuoted && codeTok.value.startsWith("-")) return false;
+      code = codeTok.value;
+      risk = codeTok.hasShellExpansionRisk;
+      i += 2;
+    } else if (low.startsWith("--eval=") || low.startsWith("--print=")) {
+      code = tok.value.slice(tok.value.indexOf("=") + 1);
+      risk = tok.hasShellExpansionRisk;
+      i += 1;
+    } else if ((low.startsWith("-e") || low.startsWith("-p")) && tok.value.length > 2) {
+      code = tok.value.slice(2);
+      risk = tok.hasShellExpansionRisk;
+      i += 1;
+    } else {
+      return false;
+    }
+    if (!isSafeInlineScript(code, risk)) return false;
+    while (i < tokens.length) {
+      const step = isSafeNodeFlag(tokens, i);
+      if (step > 0) {
+        i += step;
+        continue;
+      }
+      if (tokens[i].hasShellExpansionRisk || tokens[i].value.startsWith("-")) return false;
+      i += 1;
+    }
+    return true;
+  }
+
+  if (interp === "python" || interp === "python2" || interp === "python3") {
+    let i = 0;
+    while (i < tokens.length) {
+      const low = tokens[i].value.toLowerCase();
+      if ((low === "-u" || low === "-q") && !tokens[i].hasShellExpansionRisk) {
+        i += 1;
+        continue;
+      }
+      break;
+    }
+    if (i >= tokens.length) return false;
+    const tok = tokens[i];
+    const low = tok.value.toLowerCase();
+    // Mode 1: -c <code> or -c<code>
+    if (low === "-c" || (low.startsWith("-c") && tok.value.length > 2)) {
+      let code: string;
+      let risk: boolean;
+      if (low === "-c") {
+        if (tok.hasShellExpansionRisk || i + 1 >= tokens.length) return false;
+        const codeTok = tokens[i + 1];
+        code = codeTok.value;
+        risk = codeTok.hasShellExpansionRisk;
+        i += 2;
+      } else {
+        code = tok.value.slice(2);
+        risk = tok.hasShellExpansionRisk;
+        i += 1;
+      }
+      if (!isSafeInlineScript(code, risk)) return false;
+      for (; i < tokens.length; i += 1) {
+        if (tokens[i].hasShellExpansionRisk) return false;
+      }
+      return true;
+    }
+    // Mode 2: -m json.tool or -mjson.tool
+    if (low === "-m" || low === "-mjson.tool") {
+      if (tok.hasShellExpansionRisk) return false;
+      if (low === "-m") {
+        if (i + 1 >= tokens.length) return false;
+        const modTok = tokens[i + 1];
+        if (modTok.hasShellExpansionRisk || modTok.value.toLowerCase() !== "json.tool") return false;
+        i += 2;
+      } else {
+        i += 1;
+      }
+      while (i < tokens.length) {
+        const argTok = tokens[i];
+        if (argTok.hasShellExpansionRisk) return false;
+        const argLow = argTok.value.toLowerCase();
+        if (PYTHON_JSON_TOOL_FLAGS.has(argLow) || /^--indent=\d+$/.test(argLow)) {
+          i += 1;
+          continue;
+        }
+        if (argLow === "--indent" && i + 1 < tokens.length) {
+          const valTok = tokens[i + 1];
+          if (!valTok.hasShellExpansionRisk && /^\d+$/.test(valTok.value)) {
+            i += 2;
+            continue;
+          }
+        }
+        return false;
+      }
+      return true;
+    }
+    return false;
+  }
+
+  if (interp === "ruby") {
+    if (usedUvRun) return false;
+    return isSafeDashEInterp(tokens, (toks, idx) => {
+      const tok = toks[idx];
+      if (tok.hasShellExpansionRisk) return 0;
+      const low = tok.value.toLowerCase();
+      if (low === "-rjson") return 1;
+      if (low === "-r" && idx + 1 < toks.length) {
+        const modTok = toks[idx + 1];
+        if (!modTok.hasShellExpansionRisk && modTok.value.toLowerCase() === "json") return 2;
+      }
+      return 0;
+    });
+  }
+
+  if (interp === "perl") {
+    if (usedUvRun) return false;
+    return isSafeDashEInterp(tokens, (toks, idx) => {
+      const tok = toks[idx];
+      const low = tok.value.toLowerCase();
+      return !tok.hasShellExpansionRisk && (low === "-l" || low === "-0777") ? 1 : 0;
+    });
+  }
+
+  if (interp === "deno") {
+    if (usedUvRun) return false;
+    if (tokens.length < 2) return false;
+    if (tokens[0].hasShellExpansionRisk || tokens[0].value.toLowerCase() !== "eval") return false;
+    let codeTok: PipeShellToken | null = null;
+    for (let i = 1; i < tokens.length; i += 1) {
+      const tok = tokens[i];
+      const low = tok.value.toLowerCase();
+      if (DENO_SAFE_FLAGS.has(low)) {
+        if (tok.hasShellExpansionRisk) return false;
+        continue;
+      }
+      if (low === "-a" || low.startsWith("--allow-") || low.startsWith("-")) {
+        return false;
+      }
+      if (codeTok !== null) return false;
+      codeTok = tok;
+    }
+    return codeTok !== null && isSafeInlineScript(codeTok.value, codeTok.hasShellExpansionRisk);
+  }
+
+  return false;
+}
+
+function isSafeDashEInterp(
+  tokens: PipeShellToken[],
+  matchSafeFlag: (tokens: PipeShellToken[], idx: number) => number,
+): boolean {
+  let sawCode = false;
+  let i = 0;
+  while (i < tokens.length) {
+    const step = matchSafeFlag(tokens, i);
+    if (step > 0) {
+      i += step;
+      continue;
+    }
+    const tok = tokens[i];
+    const low = tok.value.toLowerCase();
+    if (low === "-e") {
+      if (tok.hasShellExpansionRisk || i + 1 >= tokens.length) return false;
+      const codeTok = tokens[i + 1];
+      if (!isSafeInlineScript(codeTok.value, codeTok.hasShellExpansionRisk)) return false;
+      sawCode = true;
+      i += 2;
+      continue;
+    }
+    if (low.startsWith("-e") && tok.value.length > 2) {
+      if (!isSafeInlineScript(tok.value.slice(2), tok.hasShellExpansionRisk)) return false;
+      sawCode = true;
+      i += 1;
+      continue;
+    }
+    return false;
+  }
+  return sawCode;
+}
+
+const INTERP_WORD_RE = /\b(?:python[23]?|perl|ruby|node|deno|bun)\b/i;
+const DISALLOWED_PIPE_WRAPPERS = new Set([
+  "sudo",
+  "xargs",
+  "timeout",
+  "nice",
+  "nohup",
+  "time",
+  "stdbuf",
+  "exec",
+  "eval",
+]);
+const BARE_REDIR_OP_RE = /^(?:\d*(?:<<-|<<<|<<|<>|>>|>&|<&|>\||[<>])|&>>?)$/;
+
+function hasAnyInterpToken(tokens: PipeShellToken[], fromIdx: number): boolean {
+  for (let i = fromIdx; i < tokens.length; i += 1) {
+    if (SAFE_PIPE_INTERPRETERS.has(pipeCmdBasename(tokens[i].value))) return true;
+  }
+  return false;
+}
+
+function analyzeRemotePipeInterp(cmd: string): "safe" | "unsafe" | "none" {
+  const segments = splitPipeSegments(cmd);
+  if (!segments) return "unsafe";
+
+  let sawSafeInterp = false;
+  for (const seg of segments) {
+    if (!seg.inPipeRhs) continue;
+    const rawTokens = tokenizeRemotePipeSegment(seg.text);
+    if (!rawTokens) return "unsafe";
+    if (rawTokens.length === 0) continue;
+
+    // Strip leading `{` and trailing `}` tokens if present.
+    let start = 0;
+    let end = rawTokens.length;
+    while (start < end && !rawTokens[start].wasQuoted && rawTokens[start].value === "{") start += 1;
+    while (end > start && !rawTokens[end - 1].wasQuoted && rawTokens[end - 1].value === "}") end -= 1;
+
+    // Strip harmless output-only redirections.
+    const tokens: PipeShellToken[] = [];
+    for (let i = start; i < end; ) {
+      const tok = rawTokens[i];
+      if (!tok.wasQuoted && !tok.hasShellExpansionRisk) {
+        if (HARMLESS_SINGLE_REDIRS.has(tok.value)) {
+          i += 1;
+          continue;
+        }
+        if (
+          HARMLESS_SPLIT_REDIRS.has(tok.value) &&
+          i + 1 < end &&
+          !rawTokens[i + 1].hasShellExpansionRisk &&
+          rawTokens[i + 1].value === "/dev/null"
+        ) {
+          i += 2;
+          continue;
+        }
+      }
+      tokens.push(tok);
+      i += 1;
+    }
+    if (tokens.length === 0) continue;
+
+    // Unwrap leading redirections, env assignments, and safe prefixes (command, env KEY=VAL, uv run [-q|--quiet]).
+    let idx = 0;
+    let usedUvRun = false;
+    let sawLeadingUnstrippedRedir = false;
+    let sawUnsafePrefix = false;
+    while (idx < tokens.length) {
+      const tok = tokens[idx];
+      if (tok.isUnquotedLeadingRedir) {
+        sawLeadingUnstrippedRedir = true;
+        idx += !tok.wasQuoted && BARE_REDIR_OP_RE.test(tok.value) ? 2 : 1;
+        continue;
+      }
+      if (!usedUvRun && PIPE_ENV_ASSIGN_RE.test(tok.value)) {
+        if (tok.hasShellExpansionRisk) sawUnsafePrefix = true;
+        idx += 1;
+        continue;
+      }
+      if (tok.hasShellExpansionRisk) break;
+      const base = pipeCmdBasename(tok.value);
+      if (DISALLOWED_PIPE_WRAPPERS.has(base)) {
+        if (
+          hasAnyInterpToken(tokens, idx + 1) ||
+          (base === "eval" && tokens.slice(idx + 1).some((t) => INTERP_WORD_RE.test(t.value)))
+        ) {
+          return "unsafe";
+        }
+        break;
+      }
+      if (base === "command") {
+        idx += 1;
+        if (idx < tokens.length && tokens[idx].value.startsWith("-")) {
+          if (hasAnyInterpToken(tokens, idx + 1)) return "unsafe";
+          break;
+        }
+        continue;
+      }
+      if (base === "env") {
+        idx += 1;
+        let sawBadEnvFlag = false;
+        while (idx < tokens.length) {
+          const envTok = tokens[idx];
+          if (PIPE_ENV_ASSIGN_RE.test(envTok.value)) {
+            if (envTok.hasShellExpansionRisk) sawUnsafePrefix = true;
+            idx += 1;
+            continue;
+          }
+          if (envTok.value.startsWith("-")) {
+            sawBadEnvFlag = true;
+          }
+          break;
+        }
+        if (sawBadEnvFlag) {
+          if (hasAnyInterpToken(tokens, idx + 1) || tokens.slice(idx).some((t) => INTERP_WORD_RE.test(t.value))) {
+            return "unsafe";
+          }
+          break;
+        }
+        continue;
+      }
+      if (base === "uv") {
+        if (
+          idx + 1 < tokens.length &&
+          !tokens[idx + 1].hasShellExpansionRisk &&
+          tokens[idx + 1].value.toLowerCase() === "run"
+        ) {
+          idx += 2;
+          let sawBadUvFlag = false;
+          while (idx < tokens.length) {
+            const uvTok = tokens[idx];
+            const uvLow = uvTok.value.toLowerCase();
+            if ((uvLow === "-q" || uvLow === "--quiet") && !uvTok.hasShellExpansionRisk) {
+              idx += 1;
+              continue;
+            }
+            if (uvTok.value.startsWith("-")) {
+              sawBadUvFlag = true;
+            }
+            break;
+          }
+          if (sawBadUvFlag) {
+            if (hasAnyInterpToken(tokens, idx + 1)) return "unsafe";
+            break;
+          }
+          usedUvRun = true;
+          continue;
+        }
+        if (hasAnyInterpToken(tokens, idx + 1)) return "unsafe";
+        break;
+      }
+      break;
+    }
+
+    if (idx >= tokens.length) continue;
+    const cmdTok = tokens[idx];
+    if (cmdTok.hasShellExpansionRisk) return "unsafe";
+    const interp = pipeCmdBasename(cmdTok.value);
+    if (SAFE_PIPE_INTERPRETERS.has(interp)) {
+      if (sawLeadingUnstrippedRedir || sawUnsafePrefix || tokens.some((t) => t.hasUnquotedInputRedir)) {
+        return "unsafe";
+      }
+      if (!isSafeInlineInterpTokens(interp, tokens.slice(idx + 1), usedUvRun)) return "unsafe";
+      sawSafeInterp = true;
+    }
+  }
+
+  return sawSafeInterp ? "safe" : "none";
+}
+
+function isSafeRemotePipeInterp(cmd: string): boolean {
+  return analyzeRemotePipeInterp(cmd) === "safe";
+}
+
 /** Block remote script execution (pipe to shell, process substitution, command substitution/eval) */
 export function checkRemoteExecBlock(cmdLower: string): EnforcementResult {
   if (!cmdLower.includes("curl") && !cmdLower.includes("wget")) return undefined;
   const cmdForExecCheck = cmdLower.replace(REMOTE_HEREDOC_TAIL_RE, "");
-  if (REMOTE_PIPE_SHELL_RE.test(cmdForExecCheck) || REMOTE_PIPE_INTERP_RE.test(cmdForExecCheck)) {
+  if (REMOTE_PIPE_SHELL_RE.test(cmdForExecCheck)) {
     enfLog.debug("remote_exec_block", "pipe");
     return { block: true, reason: REMOTE_EXEC_REASON };
+  }
+  if (REMOTE_PIPE_INTERP_RE.test(cmdForExecCheck)) {
+    if (!isSafeRemotePipeInterp(cmdForExecCheck)) {
+      enfLog.debug("remote_exec_block", "pipe-interp");
+      return { block: true, reason: REMOTE_EXEC_REASON };
+    }
+    enfLog.debug("remote_exec_allow", "safe-inline-pipe-parser");
+  } else if (REMOTE_PIPE_INTERP_BROAD_RE.test(cmdForExecCheck)) {
+    const pipeVerdict = analyzeRemotePipeInterp(cmdForExecCheck);
+    if (pipeVerdict === "unsafe") {
+      enfLog.debug("remote_exec_block", "pipe-interp");
+      return { block: true, reason: REMOTE_EXEC_REASON };
+    }
+    if (pipeVerdict === "safe") {
+      enfLog.debug("remote_exec_allow", "safe-inline-pipe-parser");
+    }
   }
   if (REMOTE_PROCSUB_CMD_RE.test(cmdForExecCheck) ||
       REMOTE_PROCSUB_SRC_RE.test(cmdForExecCheck) ||
