@@ -752,6 +752,7 @@ export async function startPidashServer(opts: StartPidashServerOptions = {}): Pr
   let hydrateRetryTimer: ReturnType<typeof setTimeout> | null = null;
   let comsHydrateRetryTimer: ReturnType<typeof setTimeout> | null = null;
   let activeComsFetchTouched: Set<string> | null = null;
+  let comsEventVersion = 0;
   let hydrateGeneration = 0;
 
   function clearComsHydrateRetry(): void {
@@ -779,6 +780,7 @@ export async function startPidashServer(opts: StartPidashServerOptions = {}): Pr
     }
     const touched = new Set<string>();
     activeComsFetchTouched = touched;
+    const startComsEventVersion = comsEventVersion;
     try {
       const peerSnap = await hubClient.rpc<{
         peers?: Array<RegistryEntry & { project: string }>;
@@ -804,18 +806,20 @@ export async function startPidashServer(opts: StartPidashServerOptions = {}): Pr
           liveComsPeers.delete(existingId);
         }
       }
-      if (Array.isArray(peerSnap?.supervisionRecords)) {
-        comsSupervisionRecords = peerSnap.supervisionRecords;
-      }
-      if (Array.isArray(peerSnap?.spawnSlots)) {
-        comsSpawnSlots = peerSnap.spawnSlots;
-      }
-      if (Array.isArray(peerSnap?.waiters)) {
-        comsSpawnWaiters = peerSnap.waiters;
+      if (comsEventVersion === startComsEventVersion) {
+        if (Array.isArray(peerSnap?.supervisionRecords)) {
+          comsSupervisionRecords = peerSnap.supervisionRecords;
+        }
+        if (Array.isArray(peerSnap?.spawnSlots)) {
+          comsSpawnSlots = peerSnap.spawnSlots;
+        }
+        if (Array.isArray(peerSnap?.waiters)) {
+          comsSpawnWaiters = peerSnap.waiters;
+        }
       }
     } catch (err: any) {
       const detail = err?.message ?? String(err);
-      if (gen !== hydrateGeneration || !hubClient.isConnected()) {
+      if (gen !== hydrateGeneration || !hubClient.isConnected() || comsEventVersion !== startComsEventVersion) {
         serverLog.warn("hub_coms_peers_hydrate_failed", { attempt, error: detail });
         return;
       }
@@ -831,15 +835,17 @@ export async function startPidashServer(opts: StartPidashServerOptions = {}): Pr
         clearComsHydrateRetry();
         comsHydrateRetryTimer = setTimeout(() => {
           comsHydrateRetryTimer = null;
-          if (gen !== hydrateGeneration || !hubClient.isConnected()) return;
+          if (gen !== hydrateGeneration || !hubClient.isConnected() || comsEventVersion !== startComsEventVersion) return;
           void hydrateComsPeers(gen, nextAttempt);
         }, delayMs);
         if (typeof comsHydrateRetryTimer.unref === "function") comsHydrateRetryTimer.unref();
       } else {
-        liveComsPeers.clear();
-        comsSupervisionRecords = [];
-        comsSpawnSlots = [];
-        comsSpawnWaiters = [];
+        if (comsEventVersion === startComsEventVersion) {
+          liveComsPeers.clear();
+          comsSupervisionRecords = [];
+          comsSpawnSlots = [];
+          comsSpawnWaiters = [];
+        }
         serverLog.warn("hub_coms_peers_hydrate_failed_exhausted", {
           attempts: attempt,
           maxRetries: MAX_HYDRATE_RETRIES,
@@ -949,6 +955,7 @@ export async function startPidashServer(opts: StartPidashServerOptions = {}): Pr
     if (ev.domain === "coms") {
       const payload = ev.payload as any;
       if (ev.event === "coms.peer.joined" || ev.event === "coms.peer.updated") {
+        comsEventVersion++;
         const p = payload?.peer;
         if (p && typeof p === "object" && typeof p.coms_session_id === "string" && typeof p.name === "string") {
           const [row] = wsHubPeersToRegistryRows([p as RegistryEntry & { project: string }]);
@@ -958,6 +965,7 @@ export async function startPidashServer(opts: StartPidashServerOptions = {}): Pr
           }
         }
       } else if (ev.event === "coms.peer.left") {
+        comsEventVersion++;
         const leftSid = typeof payload?.sessionId === "string" ? payload.sessionId : ev.sessionId;
         if (leftSid) {
           liveComsPeers.delete(leftSid);
@@ -969,6 +977,7 @@ export async function startPidashServer(opts: StartPidashServerOptions = {}): Pr
         ev.event === "coms.waiter.updated" ||
         ev.event === "coms.supervision.updated"
       ) {
+        comsEventVersion++;
         if (ev.event === "coms.supervision.updated" && payload?.record?.cname) {
           const rec = payload.record as SupervisionRecord;
           const proj = rec.project ?? "default";

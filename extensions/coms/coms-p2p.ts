@@ -6382,11 +6382,12 @@ Do not respond to this message.`;
 	/** Best-effort persist own piSessionId to our supervision record on `pi-ws-server` so `/coms` `r` revive can resume after graceful self-exit (#1934). */
 	async function persistOwnSessionForRevive(ident: typeof identity): Promise<void> {
 		if (process.env.PI_COMS_SUPERVISED_PEER !== "1" || !ident?.pi_session_id) return;
+		const inContainer = Boolean(process.env.container);
 		const payload = {
 			name: ident.name,
 			project: ident.project,
 			piSessionId: ident.pi_session_id,
-			expectedChildPid: process.pid,
+			...(inContainer ? {} : { expectedChildPid: process.pid }),
 		};
 		try {
 			if (wsHubClient?.isConnected()) {

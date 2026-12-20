@@ -789,8 +789,17 @@ async function clearSupervisorStartupSlot() {
 }
 
 let stateRecordWritten = false;
+let terminalStateQueued = false;
+let stateWriteChain = Promise.resolve();
 
-async function writeStateRecord(baseFields, extra = {}) {
+function writeStateRecord(baseFields, extra = {}) {
+  const isTerminal = Boolean(extra && (extra.exitedAt || extra.failedAt));
+  if (isTerminal) {
+    terminalStateQueued = true;
+  } else if (terminalStateQueued) {
+    // Drop late non-terminal startup writes once a terminal exit/failure write has been queued.
+    return stateWriteChain.then(() => null);
+  }
   const state = {
     cname,
     instanceId,
@@ -808,43 +817,49 @@ async function writeStateRecord(baseFields, extra = {}) {
     ...baseFields,
     ...extra,
   };
-  let lastTarget = null;
-  let lastError = null;
-  for (let attempt = 0; attempt < 2; attempt++) {
-    try {
-      const target = await getLocalWsHubTarget(attempt > 0);
-      lastTarget = target;
-      if (target) {
-        const res = await upsertHostPiWsSupervisionRecord(target, {
-          record: state,
-          checkOwnerPid: process.pid,
-          stateRecordWritten,
-          preserveSession: true,
-        });
-        if (res?.ok) {
-          if (res.owned !== false) {
-            stateRecordWritten = true;
-            await clearSupervisorStartupSlot();
-          } else {
-            log.info("state_upsert_skipped_not_owner", { cname, project });
+  const run = async () => {
+    if (!isTerminal && terminalStateQueued) return null;
+    let lastTarget = null;
+    let lastError = null;
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try {
+        const target = await getLocalWsHubTarget(attempt > 0);
+        lastTarget = target;
+        if (target) {
+          const res = await upsertHostPiWsSupervisionRecord(target, {
+            record: state,
+            checkOwnerPid: process.pid,
+            stateRecordWritten,
+            preserveSession: true,
+          });
+          if (res?.ok) {
+            if (res.owned !== false) {
+              stateRecordWritten = true;
+              await clearSupervisorStartupSlot();
+            } else {
+              log.info("state_upsert_skipped_not_owner", { cname, project });
+            }
+            return state;
           }
-          return state;
         }
+      } catch (error) {
+        lastError = error?.message ?? String(error);
       }
-    } catch (error) {
-      lastError = error?.message ?? String(error);
+      if (attempt === 0) {
+        await new Promise((r) => setTimeout(r, 150));
+      }
     }
-    if (attempt === 0) {
-      await new Promise((r) => setTimeout(r, 150));
-    }
-  }
-  log.warn("state_upsert_unavailable", {
-    cname,
-    project,
-    hasTarget: Boolean(lastTarget),
-    ...(lastError ? { error: lastError } : {}),
-  });
-  return state;
+    log.warn("state_upsert_unavailable", {
+      cname,
+      project,
+      hasTarget: Boolean(lastTarget),
+      ...(lastError ? { error: lastError } : {}),
+    });
+    return state;
+  };
+  const next = stateWriteChain.then(run, run);
+  stateWriteChain = next.then(() => {}, () => {});
+  return next;
 }
 
 async function preserveSessionAndCheckOwner() {

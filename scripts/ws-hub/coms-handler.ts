@@ -464,7 +464,7 @@ export function createComsHandler(opts: ComsHandlerOptions): ComsDomainHandler {
   }
 
   function requireInteractiveOrHostCaller(ctx: WsHubRpcContext, action: string): void {
-    if (ctx.remoteCaller || isSupervisedPeerCaller(ctx)) {
+    if (!ctx.isLoopback || ctx.remoteCaller || isSupervisedPeerCaller(ctx)) {
       throw makeRpcError("unauthorized", `${action} is restricted to local interactive sessions and host supervisors`);
     }
   }
@@ -1801,7 +1801,10 @@ export function createComsHandler(opts: ComsHandlerOptions): ComsDomainHandler {
     if (!existing) {
       return { ok: true, updated: false };
     }
+    // Podman containers run in an isolated PID namespace where process.pid does not match host childPid;
+    // they are already bound to their container/peer token, so only enforce expectedChildPid for native peers.
     if (
+      existing.sandbox !== "podman" &&
       typeof params.expectedChildPid === "number" &&
       Number.isInteger(params.expectedChildPid) &&
       params.expectedChildPid > 0 &&
@@ -2146,7 +2149,7 @@ export function createComsHandler(opts: ComsHandlerOptions): ComsDomainHandler {
           sendJson(res, bodyRes.status, { error: bodyRes.error });
           return true;
         }
-        if (ctx.remoteCaller || ctx.token?.role === "peer") {
+        if (!ctx.isLoopback || ctx.remoteCaller || ctx.token?.role === "peer") {
           // Allow an authenticated peer bearer token (e.g. Podman peer during WS-offline shutdown)
           // strictly for its own supervision record matching its minted label or container machine.
           const reqName = sanitizeCoordinationText(bodyRes.data.name ?? bodyRes.data.cname, 64);
@@ -2437,7 +2440,11 @@ export function createComsHandler(opts: ComsHandlerOptions): ComsDomainHandler {
 
         case "supervision.set_session":
         case "coms.supervision.set_session": {
-          return setSupervisionSession(params, callerSid, ctx.remoteCaller || isSupervisedPeerCaller(ctx));
+          return setSupervisionSession(
+            params,
+            callerSid,
+            !ctx.isLoopback || ctx.remoteCaller || isSupervisedPeerCaller(ctx),
+          );
         }
 
         case "supervision.mark_stopped":
