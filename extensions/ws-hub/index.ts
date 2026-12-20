@@ -846,7 +846,8 @@ export function registerWsHub(pi: ExtensionAPI, opts: WsHubExtensionOptions = {}
       : undefined;
     const subagentAgent = isSubagentChild ? ((process.env.PI_AGENT_NAME || "").trim() || undefined) : undefined;
     const subagentName = isSubagentChild ? ((process.env.PI_SUBAGENT_NAME || "").trim() || undefined) : undefined;
-    const isPodmanPeer = Boolean((process.env.PI_COMS_CONTAINER_NAME || "").trim() || process.env.PI_PODMAN_PEER === "1");
+    const containerName = (process.env.PI_COMS_CONTAINER_NAME || "").trim() || undefined;
+    const isPodmanPeer = Boolean(containerName || process.env.PI_PODMAN_PEER === "1");
     const isSupervisedPeer = !isSubagentChild && (process.env.PI_COMS_SUPERVISED_PEER === "1" || process.env.PI_COMS_SUPERVISED === "1");
 
     const connectedClient = createWsHubClient({
@@ -858,7 +859,7 @@ export function registerWsHub(pi: ExtensionAPI, opts: WsHubExtensionOptions = {}
         cwd,
         ...(cname ? { cname } : {}),
         ...(purpose ? { purpose } : {}),
-        machine: os.hostname(),
+        machine: containerName || os.hostname(),
         backend: isPodmanPeer ? "podman" : "native",
         supervised: isSupervisedPeer,
         pid: process.pid,
