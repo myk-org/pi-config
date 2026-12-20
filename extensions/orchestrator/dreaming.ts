@@ -49,6 +49,7 @@ import { runPromotionPassAsync } from "./memory-promotion.js";
 import { mergeProvenancePending } from "./memory-provenance.js";
 import { drainProcedureCandidates, snapshotProcedureQueueLines } from "./skill-maintenance.js";
 import { formatLintSummary, loadLastLintSummary, runMemoryLint } from "./memory-lint.js";
+import { getProjectSessionsDir } from "./session-search.js";
 import { getProjectMemoryDir, getProjectDataDir, shouldSkipOneshotShutdownDream } from "./utils.js";
 import { fileLog } from "../shared/file-logger.js";
 
@@ -66,7 +67,16 @@ const REBUILD_INTERVAL_MS = 30 * 60 * 1000;
 export const WORTH_DREAMING_THRESHOLD = 0.5;
 const DEFAULT_DREAM_EXCERPT_MAX_CHARS = 4000;
 const MAX_DREAM_SESSION_READ_BYTES = 64 * 1024;
-const MAX_DREAM_TAIL_LINES = 120;
+export const MAX_DREAM_TAIL_LINES = 120;
+const DREAM_CANDIDATE_QUEUES = [
+  "preference-candidates.jsonl",
+  "procedure-candidates.jsonl",
+] as const;
+// Linux kernel mtime uses CLOCK_REALTIME_COARSE (~1-4ms behind Date.now());
+// tolerate a tiny skew window before treating an unmodified file as pre-watermark.
+const MTIME_COARSE_SKEW_MS = 10;
+// Cap tail probes for older-mtime sibling/project sessions (matches dream prompt's 5 sessions/cycle).
+const MAX_OLDER_MTIME_SESSION_PROBES = 5;
 
 export interface DreamSessionDeltaExcerpt {
   excerpt: string;
@@ -77,9 +87,9 @@ export interface DreamSessionDeltaExcerpt {
 }
 
 /** Read at most the last `maxBytes` of a file without loading multi-MB sessions into memory. */
-function readTailUtf8Bounded(filePath: string, maxBytes: number): { text: string; truncated: boolean } {
+function readTailUtf8Bounded(filePath: string, maxBytes: number): { text: string; truncated: boolean; mtimeMs: number } {
   const stat = fs.statSync(filePath);
-  if (stat.size <= 0) return { text: "", truncated: false };
+  if (stat.size <= 0) return { text: "", truncated: false, mtimeMs: stat.mtimeMs };
   const truncated = stat.size > maxBytes;
   const readSize = truncated ? maxBytes : stat.size;
   const startOffset = truncated ? stat.size - readSize : 0;
@@ -98,27 +108,61 @@ function readTailUtf8Bounded(filePath: string, maxBytes: number): { text: string
       const nl = text.indexOf("\n");
       if (nl >= 0) text = text.slice(nl + 1);
     }
-    return { text, truncated };
+    return { text, truncated, mtimeMs: stat.mtimeMs };
   } finally {
     fs.closeSync(fd);
   }
 }
 
-/** Check if sibling `.jsonl` sessions in the same directory were modified after `watermarkMs`. */
-function hasSiblingNewerSessions(sessionFile: string, watermarkMs: number): boolean {
+/** Return true when a session file's bounded tail contains any JSONL record timestamped strictly after `watermarkMs`. */
+function hasExplicitPostWatermarkTimestamp(filePath: string, watermarkMs: number): boolean {
   try {
-    const dir = path.dirname(sessionFile);
-    const currentBase = path.basename(sessionFile);
-    for (const name of fs.readdirSync(dir)) {
-      if (name === currentBase || !name.endsWith(".jsonl")) continue;
+    const { text } = readTailUtf8Bounded(filePath, MAX_DREAM_SESSION_READ_BYTES);
+    for (const line of text.split("\n")) {
+      const trimmed = line.trim();
+      if (!trimmed) continue;
+      let parsed: any;
       try {
-        const st = fs.statSync(path.join(dir, name));
+        parsed = JSON.parse(trimmed);
+      } catch {
+        continue;
+      }
+      const tsMs = parseSessionLineTimestampMs(parsed);
+      if (Number.isFinite(tsMs) && tsMs > watermarkMs) {
+        return true;
+      }
+    }
+  } catch {
+    /* ignore unreadable session file */
+  }
+  return false;
+}
+
+/** Check if `.jsonl` sessions in `dir` have activity newer than `watermarkMs` (by mtime or post-watermark timestamps). */
+function hasNewerSessionsInDir(dir: string, watermarkMs: number, excludeBase?: string): boolean {
+  try {
+    const olderCandidates: Array<{ fullPath: string; mtimeMs: number }> = [];
+    for (const name of fs.readdirSync(dir)) {
+      if ((excludeBase && name === excludeBase) || !name.endsWith(".jsonl")) continue;
+      const fullPath = path.join(dir, name);
+      try {
+        const st = fs.statSync(fullPath);
         if (!st.isFile() || st.size === 0) continue;
         if (!Number.isFinite(watermarkMs) || st.mtimeMs > watermarkMs) {
           return true;
         }
+        olderCandidates.push({ fullPath, mtimeMs: st.mtimeMs });
       } catch {
         /* ignore disappearing file */
+      }
+    }
+    if (olderCandidates.length > 0 && Number.isFinite(watermarkMs)) {
+      // Probe recent older-mtime files so restored/copied or coarse-mtime sessions with post-watermark records are not skipped.
+      olderCandidates.sort((a, b) => b.mtimeMs - a.mtimeMs);
+      for (const candidate of olderCandidates.slice(0, MAX_OLDER_MTIME_SESSION_PROBES)) {
+        if (hasExplicitPostWatermarkTimestamp(candidate.fullPath, watermarkMs)) {
+          return true;
+        }
       }
     }
   } catch {
@@ -127,9 +171,27 @@ function hasSiblingNewerSessions(sessionFile: string, watermarkMs: number): bool
   return false;
 }
 
+/** Check sibling `.jsonl` sessions alongside `sessionFile` and in the project's pi sessions directory. */
+function hasProjectNewerSessions(cwd: string, watermarkMs: number, sessionFile?: string): boolean {
+  const checkedDirs = new Set<string>();
+  if (sessionFile) {
+    const dir = path.resolve(path.dirname(sessionFile));
+    checkedDirs.add(dir);
+    if (hasNewerSessionsInDir(dir, watermarkMs, path.basename(sessionFile))) {
+      return true;
+    }
+  }
+  const projectDir = path.resolve(getProjectSessionsDir(cwd));
+  if (!checkedDirs.has(projectDir) && hasNewerSessionsInDir(projectDir, watermarkMs)) {
+    return true;
+  }
+  return false;
+}
+
 export interface WorthDreamingResult {
   worthDreaming: boolean;
   decisionUsed: boolean;
+  reason?: string;
   provider?: string;
   model?: string;
   probability?: number;
@@ -140,6 +202,45 @@ export interface WorthDreamingResult {
 
 function dreamWatermarkPath(cwd: string): string {
   return path.join(getProjectMemoryDir(cwd), ".dream-watermark");
+}
+
+function readDreamWatermark(cwd: string): { watermarkIso: string | null; watermarkMs: number } {
+  const wmPath = dreamWatermarkPath(cwd);
+  try {
+    if (fs.existsSync(wmPath)) {
+      const raw = fs.readFileSync(wmPath, "utf-8").trim();
+      if (raw) {
+        return { watermarkIso: raw, watermarkMs: Date.parse(raw) };
+      }
+    }
+  } catch {
+    /* ignore unreadable watermark */
+  }
+  return { watermarkIso: null, watermarkMs: Number.NaN };
+}
+
+function parseSessionLineTimestampMs(parsed: any): number {
+  const tsRaw = parsed?.timestamp ?? parsed?.message?.timestamp;
+  if (tsRaw === undefined || tsRaw === null) return Number.NaN;
+  return typeof tsRaw === "number" ? tsRaw : Date.parse(String(tsRaw));
+}
+
+function hasPendingCandidateEntries(cwd: string): boolean {
+  const memDir = getProjectMemoryDir(cwd);
+  for (const queueFile of DREAM_CANDIDATE_QUEUES) {
+    const qPath = path.join(memDir, queueFile);
+    try {
+      const st = fs.statSync(qPath);
+      if (!st.isFile() || st.size <= 0) continue;
+      const { text: qRaw } = readTailUtf8Bounded(qPath, 16 * 1024);
+      if (qRaw.split("\n").some((l) => l.trim().length > 0)) {
+        return true;
+      }
+    } catch {
+      /* ignore missing/unreadable queue */
+    }
+  }
+  return false;
 }
 
 /** Advance `.dream-watermark` to an ISO timestamp cleanly on skipped trivial dreams (#1855). */
@@ -171,56 +272,65 @@ export function extractDreamSessionDeltaExcerpt(
   options?: { sessionFile?: string; maxChars?: number },
 ): DreamSessionDeltaExcerpt {
   const maxChars = Math.max(200, options?.maxChars ?? DEFAULT_DREAM_EXCERPT_MAX_CHARS);
-  const wmPath = dreamWatermarkPath(cwd);
-  let watermarkIso: string | null = null;
-  let watermarkMs = Number.NaN;
-  try {
-    if (fs.existsSync(wmPath)) {
-      const raw = fs.readFileSync(wmPath, "utf-8").trim();
-      if (raw) {
-        watermarkIso = raw;
-        watermarkMs = Date.parse(raw);
-      }
-    }
-  } catch {
-    /* ignore unreadable watermark */
-  }
+  const { watermarkIso, watermarkMs } = readDreamWatermark(cwd);
 
   const lines: string[] = [];
-  let hasUnexaminedWork = false;
+  let hasUnexaminedWork = hasProjectNewerSessions(cwd, watermarkMs, options?.sessionFile);
   if (options?.sessionFile && fs.existsSync(options.sessionFile)) {
     try {
-      const { text: tailRaw, truncated: truncatedByBytes } = readTailUtf8Bounded(
+      const { text: tailRaw, truncated: truncatedByBytes, mtimeMs } = readTailUtf8Bounded(
         options.sessionFile,
         MAX_DREAM_SESSION_READ_BYTES,
       );
-      if (truncatedByBytes) hasUnexaminedWork = true;
-      if (hasSiblingNewerSessions(options.sessionFile, watermarkMs)) {
-        hasUnexaminedWork = true;
-      }
+      const mtimeAfterWatermark = !Number.isFinite(watermarkMs) || mtimeMs > watermarkMs - MTIME_COARSE_SKEW_MS;
       const jsonlLines = tailRaw.split("\n").filter((l) => l.trim().length > 0);
-      if (jsonlLines.length > MAX_DREAM_TAIL_LINES) {
-        hasUnexaminedWork = true;
-      }
-      const tail = jsonlLines.slice(-MAX_DREAM_TAIL_LINES);
-      for (const line of tail) {
+      const postWatermarkDialogue: Array<{ role: string; text: string }> = [];
+      let sawPreWatermarkLine = false;
+      let sawPostWatermarkLine = false;
+      for (const line of jsonlLines) {
         let parsed: any;
         try {
           parsed = JSON.parse(line);
         } catch {
           continue;
         }
-        const tsRaw = parsed?.timestamp ?? parsed?.message?.timestamp;
-        if (Number.isFinite(watermarkMs) && tsRaw !== undefined) {
-          const tsMs = typeof tsRaw === "number" ? tsRaw : Date.parse(String(tsRaw));
-          if (Number.isFinite(tsMs) && tsMs <= watermarkMs) continue;
+        const tsMs = parseSessionLineTimestampMs(parsed);
+        if (Number.isFinite(watermarkMs)) {
+          if (Number.isFinite(tsMs) && tsMs <= watermarkMs) {
+            sawPreWatermarkLine = true;
+            continue;
+          }
+          if (!Number.isFinite(tsMs) && !mtimeAfterWatermark) {
+            continue;
+          }
+        }
+        if (Number.isFinite(tsMs)) {
+          sawPostWatermarkLine = true;
         }
         const msg = parsed?.message && typeof parsed.message === "object" ? parsed.message : parsed;
         const role = typeof msg?.role === "string" ? msg.role : "";
         if (role !== "user" && role !== "assistant") continue;
         const text = extractTextFromSessionContent(msg.content);
         if (!text) continue;
-        lines.push(`[${role}]: ${text.slice(0, 400)}`);
+        postWatermarkDialogue.push({ role, text });
+      }
+
+      // Only flag unexamined work when lines NEWER than watermarkMs were truncated (or an oversized
+      // >64 KiB final record in a modified session prevented parsing any complete line) —
+      // never when historical pre-watermark lines exceed MAX_DREAM_TAIL_LINES or read bytes (#1899).
+      if (postWatermarkDialogue.length > MAX_DREAM_TAIL_LINES) {
+        hasUnexaminedWork = true;
+      }
+      if (
+        truncatedByBytes &&
+        !sawPreWatermarkLine &&
+        (postWatermarkDialogue.length > 0 || sawPostWatermarkLine || mtimeAfterWatermark)
+      ) {
+        hasUnexaminedWork = true;
+      }
+      const tail = postWatermarkDialogue.slice(-MAX_DREAM_TAIL_LINES);
+      for (const entry of tail) {
+        lines.push(`[${entry.role}]: ${entry.text.slice(0, 400)}`);
       }
     } catch (err) {
       log.debug("dream_excerpt_session_read_failed", { error: String((err as Error)?.message ?? err).slice(0, 120) });
@@ -229,7 +339,7 @@ export function extractDreamSessionDeltaExcerpt(
 
   // Include compact summary of pending preference/procedure queues if present
   const memDir = getProjectMemoryDir(cwd);
-  for (const queueFile of ["preference-candidates.jsonl", "procedure-candidates.jsonl"]) {
+  for (const queueFile of DREAM_CANDIDATE_QUEUES) {
     const qPath = path.join(memDir, queueFile);
     try {
       if (!fs.existsSync(qPath)) continue;
@@ -257,9 +367,38 @@ export function extractDreamSessionDeltaExcerpt(
 }
 
 /**
+ * Cheap `$0` pre-check (#1899): returns `false` when nothing changed since
+ * `.dream-watermark` (no session/sibling `.jsonl` modified after `watermarkMs`
+ * with newer lines, and no pending preference/procedure candidate entries).
+ */
+export function hasDreamActivitySinceWatermark(
+  cwd: string,
+  sessionFile?: string,
+): boolean {
+  // Any non-empty pending candidate queue entry warrants dreaming even if mtime <= watermarkMs.
+  if (hasPendingCandidateEntries(cwd)) {
+    return true;
+  }
+
+  const { watermarkMs } = readDreamWatermark(cwd);
+  if (!Number.isFinite(watermarkMs) && !sessionFile) {
+    // Without a watermark or sessionFile we cannot prove a fresh project is idle.
+    return true;
+  }
+
+  if (!sessionFile) {
+    return hasProjectNewerSessions(cwd, watermarkMs);
+  }
+
+  const delta = extractDreamSessionDeltaExcerpt(cwd, { sessionFile });
+  return delta.hasDelta || Boolean(delta.hasUnexaminedWork);
+}
+
+/**
  * Evaluate whether the current session delta warrants spawning a background
  * dreaming worker agent (`worth_dreaming` bool question, #1855).
  *
+ * - If nothing changed since `.dream-watermark` → returns `{ worthDreaming: false, reason: "no_activity_since_watermark" }` at `$0` (#1899).
  * - If `decision_model_enabled: false` → `{ worthDreaming: true, decisionUsed: false }`
  * - If decision returns `false` → skips spawn, advances `.dream-watermark` cleanly,
  *   increments `skippedTrivialDreams` telemetry, and logs `info` with attribution.
@@ -274,6 +413,22 @@ export async function evaluateWorthDreaming(
     decisionOpts?: DecisionCallOptions;
   },
 ): Promise<WorthDreamingResult> {
+  // Cheap $0 pre-check before reading session files or calling classifyDecision (#1899).
+  if (
+    options?.excerpt === undefined &&
+    !hasDreamActivitySinceWatermark(cwd, options?.sessionFile)
+  ) {
+    log.info("dream_skipped_no_activity", {
+      cwd,
+      ...(options?.sessionFile ? { sessionFile: path.basename(options.sessionFile) } : {}),
+    });
+    return {
+      worthDreaming: false,
+      decisionUsed: false,
+      reason: "no_activity_since_watermark",
+    };
+  }
+
   const dmConfig = resolveDecisionModelConfig(
     cwd,
     options?.decisionOpts?.config,
@@ -297,6 +452,24 @@ export async function evaluateWorthDreaming(
       worthDreaming: true,
       decisionUsed: false,
       fallbackReason: "unexamined_session_work",
+    };
+  }
+
+  // Skip immediately at $0 when no new delta exists (preserving pre-watermark first-run
+  // evaluation when neither watermark nor sessionFile/excerpt was provided).
+  const canConfirmIdle =
+    options?.excerpt !== undefined ||
+    delta.watermarkIso !== null ||
+    Boolean(options?.sessionFile);
+  if (!delta.hasDelta && !delta.hasUnexaminedWork && canConfirmIdle) {
+    log.info("dream_skipped_no_activity", {
+      cwd,
+      ...(options?.sessionFile ? { sessionFile: path.basename(options.sessionFile) } : {}),
+    });
+    return {
+      worthDreaming: false,
+      decisionUsed: false,
+      reason: "no_activity_since_watermark",
     };
   }
 
@@ -536,6 +709,7 @@ export function registerDreaming(
   type DreamRunOutcome = {
     started: boolean;
     skipped?: boolean;
+    reason?: string;
     id: string;
     error?: string;
     attribution?: string;
@@ -697,12 +871,39 @@ export function registerDreaming(
   function runDreamSyncOrAsync(
     cwd: string,
     lastSessionFile?: string,
+    runOpts?: { force?: boolean },
   ): DreamRunOutcome | Promise<DreamRunOutcome> {
     if (dreamInFlight) return { started: false, id: "", error: "Dream already running" }; // Prevent concurrent dreams
 
-    const sessionFile = lastSessionFile || lastCtx?.sessionManager?.getSessionFile?.() || undefined;
+    const ctxSessionFile =
+      !lastCtx?.cwd || path.resolve(lastCtx.cwd) === path.resolve(cwd)
+        ? lastCtx?.sessionManager?.getSessionFile?.()
+        : undefined;
+    const sessionFile = lastSessionFile || ctxSessionFile || undefined;
+
+    // Cheap $0 idle skip before calling decision model or spawning dream worker (#1899).
+    // Applies to both decision_model_enabled: true and decision_model_enabled: false.
+    if (!runOpts?.force && !hasDreamActivitySinceWatermark(cwd, sessionFile)) {
+      log.info("dream_skipped_no_activity", {
+        cwd,
+        ...(sessionFile ? { sessionFile: path.basename(sessionFile) } : {}),
+      });
+      fileLog("dreaming", "info", "dreaming", "skipped idle session (no activity since last dream watermark)");
+      return {
+        started: false,
+        skipped: true,
+        reason: "no_activity_since_watermark",
+        id: "",
+        message: "Skipped background memory consolidation (no new activity since last dream watermark).",
+      };
+    }
+
     dreamInFlight = true;
     updateDreamStatus();
+
+    if (runOpts?.force) {
+      return spawnDreamWorkerSync(cwd, sessionFile);
+    }
 
     const dmConfig = resolveDecisionModelConfig(cwd, opts?.decisionOpts?.config, opts?.decisionOpts?.env);
     if (!dmConfig.enabled) {
@@ -725,13 +926,17 @@ export function registerDreaming(
           dreamInFlight = false;
           currentDreamId = "";
           updateDreamStatus();
+          const isIdleSkip = preGate.reason === "no_activity_since_watermark";
           return {
             started: false,
             skipped: true,
+            ...(preGate.reason ? { reason: preGate.reason } : {}),
             id: "",
             attribution: preGate.attribution,
             watermarkAdvancedTo: preGate.watermarkAdvancedTo,
-            message: `Skipped background memory consolidation (trivial session delta — watermark advanced). ${preGate.attribution ?? ""}`.trim(),
+            message: isIdleSkip
+              ? "Skipped background memory consolidation (no new activity since last dream watermark)."
+              : `Skipped background memory consolidation (trivial session delta — watermark advanced). ${preGate.attribution ?? ""}`.trim(),
           };
         }
         return spawnDreamWorkerSync(cwd, sessionFile, preGate.attribution);
@@ -759,8 +964,9 @@ export function registerDreaming(
   async function runDreamAsync(
     cwd: string,
     lastSessionFile?: string,
+    runOpts?: { force?: boolean },
   ): Promise<DreamRunOutcome> {
-    return await runDreamSyncOrAsync(cwd, lastSessionFile);
+    return await runDreamSyncOrAsync(cwd, lastSessionFile, runOpts);
   }
 
   let rebuildTimer: ReturnType<typeof setInterval> | null = null;
@@ -845,6 +1051,12 @@ export function registerDreaming(
             "'status' to inspect dreaming state, 'run' to trigger background consolidation now, 'auto_on' / 'auto_off' to enable or disable automatic dreaming.",
         },
       ),
+      force: Type.Optional(
+        Type.Boolean({
+          description:
+            "When action is 'run', bypass the idle no-activity and trivial-session skip checks and start consolidation anyway.",
+        }),
+      ),
     }),
     async execute(_callId, params, _signal, _onUpdate, ctx) {
       const cwd = ctx?.cwd || lastCwd || process.cwd();
@@ -876,15 +1088,20 @@ export function registerDreaming(
         }
         lastCwd = cwd;
         if (ctx) lastCtx = ctx;
-        const res = await runDreamAsync(cwd);
+        const res = await runDreamAsync(cwd, undefined, { force: params.force === true });
         if (res.skipped) {
-          log.info("memory_dream_tool_skipped", { attribution: res.attribution, watermark: res.watermarkAdvancedTo });
+          log.info("memory_dream_tool_skipped", {
+            reason: res.reason,
+            attribution: res.attribution,
+            watermark: res.watermarkAdvancedTo,
+          });
           return {
-            content: [{ type: "text" as const, text: res.message || "Skipped background memory consolidation (trivial session)." }],
+            content: [{ type: "text" as const, text: res.message || "Skipped background memory consolidation (no new activity since last dream watermark)." }],
             details: {
               action: "run",
               ok: true,
               skipped: true,
+              ...(res.reason ? { reason: res.reason } : {}),
               attribution: res.attribution,
               watermarkAdvancedTo: res.watermarkAdvancedTo,
             },
@@ -970,6 +1187,7 @@ export function registerDreaming(
           cwd?: unknown;
           requestId?: unknown;
           action?: unknown;
+          force?: unknown;
         };
         const requestId = typeof payload.requestId === "string" ? payload.requestId : undefined;
         const cwd = typeof payload.cwd === "string" && payload.cwd ? payload.cwd : (lastCwd || process.cwd());
@@ -1015,15 +1233,16 @@ export function registerDreaming(
         lastCwd = cwd;
         const emitDreamResult = (res: DreamRunOutcome) => {
           if (res.skipped) {
-            log.info("pidash_memory_dream_skipped", { attribution: res.attribution });
+            log.info("pidash_memory_dream_skipped", { reason: res.reason, attribution: res.attribution });
             pi.events.emit("pidash:memory-dream-result", {
               requestId,
               action: "run",
               ok: true,
               skipped: true,
+              ...(res.reason ? { reason: res.reason } : {}),
               attribution: res.attribution,
               watermarkAdvancedTo: res.watermarkAdvancedTo,
-              message: res.message || "Skipped background memory consolidation (trivial session).",
+              message: res.message || "Skipped background memory consolidation (no new activity since last dream watermark).",
             });
           } else if (res.started) {
             log.info("pidash_memory_dream_started", { id: res.id, attribution: res.attribution });
@@ -1049,7 +1268,7 @@ export function registerDreaming(
             });
           }
         };
-        const maybeRes = runDreamSyncOrAsync(cwd);
+        const maybeRes = runDreamSyncOrAsync(cwd, undefined, { force: payload.force === true });
         if (maybeRes instanceof Promise) {
           void maybeRes.then(emitDreamResult).catch((err) => {
             log.warn("pidash_memory_dream_failed", { error: err instanceof Error ? err.message : String(err) });

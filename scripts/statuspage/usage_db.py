@@ -831,73 +831,14 @@ def _load_coms_peer_records(peers_dir: Path | None) -> list[dict[str, Any]]:
                     continue
                 parsed = _read_json_dict_safe(Path(entry.path))
                 if parsed is not None:
+                    if not (parsed.get("cname") or parsed.get("name")) and "@" in entry.name:
+                        inferred = entry.name.split("@", 1)[0].strip()
+                        if inferred:
+                            parsed = {**parsed, "cname": inferred}
                     records.append(parsed)
     except OSError as exc:
         log.debug("scandir_coms_peers_failed path=%s error=%s", peers_dir, exc)
     return records
-
-
-def _load_supervised_registry_entries(
-    coms_root: Path,
-    supervised_keys: set[tuple[str, str]],
-) -> list[dict[str, Any]]:
-    """Load live supervised peer entries from ``<coms_root>/projects/*/agents/*.json``.
-
-    Strictly excludes interactive user TUI sessions (only entries backed by a supervision
-    record in ``peers/*.json`` or carrying ``supervised=True`` / ``container``).
-    """
-    projects_dir = coms_root / "projects"
-    mount = _unavailable_network_mount(projects_dir)
-    if mount is not None:
-        log.warning(
-            "network_mount_unavailable action=skip_coms_projects path=%s mountpoint=%s fstype=%s source=%s",
-            projects_dir,
-            mount.mountpoint,
-            mount.fstype,
-            mount.source,
-        )
-        return []
-    if not projects_dir.is_dir():
-        return []
-    entries: list[dict[str, Any]] = []
-    try:
-        with os.scandir(projects_dir) as proj_it:
-            for proj_entry in proj_it:
-                try:
-                    if not proj_entry.is_dir(follow_symlinks=False):
-                        continue
-                except OSError:
-                    continue
-                agents_dir = Path(proj_entry.path) / "agents"
-                if agents_dir.is_symlink() or not agents_dir.is_dir():
-                    continue
-                proj_name = proj_entry.name
-                try:
-                    with os.scandir(agents_dir) as agent_it:
-                        for agent_entry in agent_it:
-                            if not agent_entry.name.endswith(".json"):
-                                continue
-                            try:
-                                if not agent_entry.is_file(follow_symlinks=False):
-                                    continue
-                            except OSError:
-                                continue
-                            parsed = _read_json_dict_safe(Path(agent_entry.path))
-                            if parsed is None:
-                                continue
-                            cname = str(parsed.get("name") or "").strip()
-                            is_supervised = (
-                                parsed.get("supervised") is True
-                                or bool(str(parsed.get("container") or "").strip())
-                                or (cname, proj_name) in supervised_keys
-                            )
-                            if is_supervised and cname:
-                                entries.append({"cname": cname, "project": proj_name, **parsed})
-                except OSError:
-                    continue
-    except OSError as exc:
-        log.debug("scandir_coms_projects_failed path=%s error=%s", projects_dir, exc)
-    return entries
 
 
 def _extract_parent_session_id(rec: dict[str, Any] | None) -> str:
@@ -905,11 +846,17 @@ def _extract_parent_session_id(rec: dict[str, Any] | None) -> str:
 
     Deliberately ignores ``parentSessionId`` (PiDash ``${pid}:${cwd}`` identifier),
     reading only Pi session UUID keys (``parentPiSessionId``, ``createdBySession``,
-    ``parent_session_id``).
+    ``parent_session_id``, ``parent_pi_session_id``, ``created_by_session``).
     """
     if not isinstance(rec, dict):
         return ""
-    for key in ("parentPiSessionId", "createdBySession", "parent_session_id"):
+    for key in (
+        "parentPiSessionId",
+        "createdBySession",
+        "parent_session_id",
+        "parent_pi_session_id",
+        "created_by_session",
+    ):
         val = rec.get(key)
         if isinstance(val, str) and val.strip():
             return val.strip()
@@ -948,60 +895,24 @@ def _is_ts_before(first_ts: str, boundary_ts: str) -> bool:
     return first_ts < boundary_ts
 
 
-def _registry_entry_matches_supervision_record(entry: dict[str, Any], rec: dict[str, Any]) -> bool:
-    """Verify a live COMS registry entry describes the same launch as an active supervision record."""
-    if not _is_supervision_record_live(rec):
-        return False
-    rec_inst = str(rec.get("instanceId") or rec.get("instance_id") or "").strip()
-    ent_inst = str(entry.get("instance_id") or entry.get("instanceId") or "").strip()
-    if rec_inst and ent_inst:
-        return rec_inst == ent_inst
-    rec_container = str(rec.get("container") or "").strip()
-    ent_container = str(entry.get("container") or "").strip()
-    if rec_container and ent_container and rec_container != ent_container:
-        return False
-    if rec_container and not ent_container and entry.get("supervised") is not True:
-        return False
-    rec_sid = str(rec.get("piSessionId") or rec.get("sessionId") or "").strip()
-    ent_sid = str(entry.get("pi_session_id") or entry.get("piSessionId") or "").strip()
-    if rec_sid and ent_sid and rec_sid != ent_sid:
-        return False
-    rec_child_pid = rec.get("childPid")
-    if isinstance(rec_child_pid, int) and rec_child_pid > 0:
-        ent_pids = {p for p in (entry.get("pid"), entry.get("host_pid")) if isinstance(p, int) and p > 0}
-        if ent_pids and rec_child_pid not in ent_pids:
-            return False
-    if rec_inst and not ent_inst and entry.get("supervised") is not True and not ent_container:
-        return False
-    return True
-
-
 def _build_peer_attribution_index(peers_dirs: list[Path]) -> dict[str, Any]:
-    """Build a unified attribution index covering both native and Podman supervised peers."""
+    """Build a unified attribution index from ``~/.pi/coms/peers/*.json`` supervision records only."""
     all_records: list[dict[str, Any]] = []
     by_session_id: dict[str, str] = {}
     by_session_path: dict[str, str] = {}
     parent_by_session_id: dict[str, str] = {}
     parent_by_session_path: dict[str, str] = {}
-    live_records_by_key: dict[tuple[str, str], list[dict[str, Any]]] = {}
-    active_supervised_keys: set[tuple[str, str]] = set()
-    coms_roots: list[Path] = []
-    seen_roots: set[str] = set()
 
     for peers_dir in peers_dirs:
-        recs = _load_coms_peer_records(peers_dir)
-        all_records.extend(recs)
-        for rec in recs:
-            cname = str(rec.get("cname") or "").strip()
-            proj = str(rec.get("project") or "default").strip() or "default"
-            if cname and _is_supervision_record_live(rec):
-                active_supervised_keys.add((cname, proj))
-        if peers_dir.name == "peers":
-            root = peers_dir.parent
-            key = str(root)
-            if key not in seen_roots:
-                seen_roots.add(key)
-                coms_roots.append(root)
+        all_records.extend(_load_coms_peer_records(peers_dir))
+
+    def _register_sid(sid: str, cname: str, parent_sid: str) -> None:
+        if not sid:
+            return
+        if cname:
+            by_session_id.setdefault(sid, cname)
+        if parent_sid and parent_sid != sid:
+            parent_by_session_id.setdefault(sid, parent_sid)
 
     def _register_session_hints(cname: str, rec: dict[str, Any], parent_sid: str = "") -> None:
         if not cname:
@@ -1009,12 +920,11 @@ def _build_peer_attribution_index(peers_dirs: list[Path]) -> dict[str, Any]:
         for key in ("piSessionId", "sessionId", "pi_session_id", "session_id"):
             val = rec.get(key)
             if isinstance(val, str) and val.strip():
-                sid = val.strip()
-                by_session_id.setdefault(sid, cname)
-                if parent_sid and parent_sid != sid:
-                    parent_by_session_id.setdefault(sid, parent_sid)
-        raw_sess = rec.get("session")
-        if isinstance(raw_sess, str) and raw_sess.strip():
+                _register_sid(val.strip(), cname, parent_sid)
+        for path_key in ("session", "sessionPath", "session_path", "sessionFile", "session_file"):
+            raw_sess = rec.get(path_key)
+            if not isinstance(raw_sess, str) or not raw_sess.strip():
+                continue
             s = raw_sess.strip()
             if s.endswith(".jsonl") or os.sep in s or "/" in s:
                 try:
@@ -1026,13 +936,22 @@ def _build_peer_attribution_index(peers_dirs: list[Path]) -> dict[str, Any]:
                     parent_by_session_path.setdefault(resolved_s, parent_sid)
                 stem = Path(s).stem
                 if stem:
-                    by_session_id.setdefault(stem, cname)
-                    if parent_sid and parent_sid != stem:
-                        parent_by_session_id.setdefault(stem, parent_sid)
+                    _register_sid(stem, cname, parent_sid)
+                    if "_" in stem:
+                        suffix = stem.rsplit("_", 1)[1].strip()
+                        if suffix:
+                            _register_sid(suffix, cname, parent_sid)
             else:
-                by_session_id.setdefault(s, cname)
-                if parent_sid and parent_sid != s:
-                    parent_by_session_id.setdefault(s, parent_sid)
+                _register_sid(s, cname, parent_sid)
+        session_parents = rec.get("sessionParents")
+        if isinstance(session_parents, dict):
+            for raw_sid, raw_parent in session_parents.items():
+                if not isinstance(raw_sid, str) or not isinstance(raw_parent, str):
+                    continue
+                sid = raw_sid.strip()
+                psid = raw_parent.strip()
+                if sid:
+                    _register_sid(sid, cname, psid or parent_sid)
 
     sorted_records = sorted(
         all_records,
@@ -1043,31 +962,9 @@ def _build_peer_attribution_index(peers_dirs: list[Path]) -> dict[str, Any]:
         reverse=True,
     )
     for rec in sorted_records:
-        cname = str(rec.get("cname") or "").strip()
-        proj = str(rec.get("project") or "default").strip() or "default"
+        cname = str(rec.get("cname") or rec.get("name") or "").strip()
         parent_sid = _extract_parent_session_id(rec)
-        if cname and _is_supervision_record_live(rec):
-            live_records_by_key.setdefault((cname, proj), []).append(rec)
         _register_session_hints(cname, rec, parent_sid)
-
-    for root in coms_roots:
-        for entry in _load_supervised_registry_entries(root, active_supervised_keys):
-            cname = str(entry.get("cname") or "").strip()
-            proj = str(entry.get("project") or "default").strip() or "default"
-            candidates = live_records_by_key.get((cname, proj), [])
-            matched_rec = next(
-                (r for r in candidates if _registry_entry_matches_supervision_record(entry, r)),
-                None,
-            )
-            explicitly_supervised = entry.get("supervised") is True or bool(str(entry.get("container") or "").strip())
-            if not explicitly_supervised and matched_rec is None:
-                # Name-only match against a live supervision record whose launch identity disagrees
-                # (e.g. an interactive session reusing a peer name) must not be attributed as a peer.
-                continue
-            parent_sid = _extract_parent_session_id(entry) or (
-                _extract_parent_session_id(matched_rec) if matched_rec is not None else ""
-            )
-            _register_session_hints(cname, entry, parent_sid)
 
     return {
         "records": all_records,

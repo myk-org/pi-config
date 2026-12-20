@@ -142,7 +142,8 @@ pi-config/
 │   │   ├── index.ts                 # Entry point
 │   │   ├── pidash.ts                # Dashboard logic (connects to pidash daemon, read-only attach for live subagent children, forwards provider response info)
 │   │   ├── browser-ops.ts           # #968/#1427 browser operations — settings read/write (project-settings), pi mcp CLI, and worktrees list/detail/prune/guarded-remove (reusing orchestrator/worktree.ts)
-│   │   ├── discord-bot.ts           # Thin Discord.js transport adapter wired to discord-session-routing + shared chat bridge
+│   │   ├── discord-bot.ts           # Thin Discord.js transport adapter wired to discord-ws-hub + discord-session-routing + shared chat bridge
+│   │   ├── discord-ws-hub.ts        # Direct `pi-ws-server` `/ws/client` + `/api/*` bridge for Discord (silent replay hydration, zero PiDash fallback) (#1894)
 │   │   ├── discord-session-routing.ts # Deep Discord session-routing module (inbound/interaction routing, prompt targets, watch switching, reactions, state hydration, unified session RPC)
 │   │   ├── discord-config.ts        # Discord bot env/config resolution, guild-channel settings, and allowlist parsing
 │   │   ├── discord-guild-channels.ts # Pure Discord server channel-per-session planner & lifecycle manager (slugging, disambiguation, topic codec, private overwrites, #ask-user & #pr-ready protection, 50-channel cap, in-flight lock, grace timer)
@@ -276,6 +277,7 @@ pi-config/
 │   ├── run-guarded-tests.mjs        # Pre-commit test wrapper stripping host/TMPDIR env and verifying real settings files remain untouched (issue #1659)
 │   ├── httpd.py                     # HTTP file server for file preview (used by rules/45-file-preview.md)
 │   ├── pidash-server.ts             # Pidash daemon (WebSocket hub for all pi sessions + Discord bot)
+│   ├── pidash-discord.ts            # Standalone/embedded Discord bot entry point consuming `pi-ws-server` directly (#1894)
 │   ├── pidash-api.ts                # Loopback-only read-only HTTP JSON /api/* surface for pidash (16 endpoints incl. /api/discord + /api/podman-build-status)
 │   ├── pidiff-server.ts             # Pidiff per-project server (diff hub with review comments, one per project cwd)
 │   ├── pidiff-git-diff.ts           # Batched git cat-file blob reader, diff status parser, and worktree list parser

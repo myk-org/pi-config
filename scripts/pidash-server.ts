@@ -874,11 +874,9 @@ if (cleanupInterval.unref) cleanupInterval.unref();
 
 start(() => {
   discordBotHandle = setupDiscordBot({
-    piClients,
-    piEventHooks,
-    getActiveSessions,
     log,
     bind: listenAddress,
+    ownerMode: "pidash",
     getUsage: ({ period }) => collectUsage(pidashApiDeps, period),
   });
 });

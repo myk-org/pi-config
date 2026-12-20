@@ -2,6 +2,8 @@
 
 The pidash daemon runs a built-in Discord bot in **dedicated server channel-per-session mode** (`DISCORD_GUILD_ID` required): every top-level Pi session gets its own private text channel grouped under collapsible per-project categories, tool calls live in lazy per-turn Work Threads, subagents stream in nested read-only Public Threads, interactive prompts mirror to `#ask-user`, and Status Page merge-ready PR alerts post to `#pr-ready`. There is no separate Discord service — the bot runs inside the pidash daemon and stays off unless `DISCORD_BOT_TOKEN`, `DISCORD_GUILD_ID`, and `DISCORD_ALLOWED_USERS` (or `DISCORD_ALLOW_ALL=true`) are configured.
 
+The bot consumes `pi-ws-server` directly (`/ws/client` + `/api/*`, honoring `PI_WS_URL`, `PI_WS_LOCKFILE`, `PI_WS_PORT`, `PI_WS_BIND`, and `PI_WS_TOKEN`) with zero PiDash WebSocket fallback, silently hydrates replayed transcript state, suppresses top-level channels for `subagentChild` sessions, deduplicates active threads, and can run standalone (`node --import tsx scripts/pidash-discord.ts`) even when `pidash-server` is stopped. See [Daemon & Websocket Networking](daemon-and-websockets.html).
+
 ## Prerequisites
 
 - A running pidash daemon (`/pidash start`) — see [Using the Web Dashboard](using-the-web-dashboard.html)
