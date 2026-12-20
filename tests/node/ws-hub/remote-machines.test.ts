@@ -1490,6 +1490,34 @@ describe("static pi_ws_hub_token & automatic SSH remote provisioning (#1895)", (
     );
   });
 
+  it("parseWsHubMessage enforces the 64-entry cap on welcome capability arrays", () => {
+    const atCap = parseWsHubMessage(
+      JSON.stringify({
+        type: "welcome",
+        protocolVersion: 1,
+        serverId: "hub-1",
+        role: "peer",
+        sessionId: "sess-cap",
+        capabilities: ["session", ...Array.from({ length: 63 }, (_, i) => `future-${i}`)],
+      }),
+    );
+    assert.ok(atCap);
+    assert.equal(atCap.type, "welcome");
+    assert.deepEqual(atCap.capabilities, ["session"]);
+
+    const overCap = parseWsHubMessage(
+      JSON.stringify({
+        type: "welcome",
+        protocolVersion: 1,
+        serverId: "hub-1",
+        role: "peer",
+        sessionId: "sess-cap",
+        capabilities: ["session", ...Array.from({ length: 64 }, (_, i) => `future-${i}`)],
+      }),
+    );
+    assert.equal(overCap, null);
+  });
+
   it("omits machines from welcome.capabilities for legacy peers and clients while keeping /api/health domains and machines RPC routable", async () => {
     const server = await startServer({ machinesOptions: { loadMachines: () => [] } });
 
