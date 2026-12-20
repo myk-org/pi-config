@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from "react";
-import { ChevronDown, ChevronRight, RefreshCw, Server } from "lucide-react";
+import { ChevronDown, ChevronRight, Download, RefreshCw, Server } from "lucide-react";
 import { cn } from "@/lib/utils";
 import type { RemoteMachineSummary } from "@/types";
 import { CopyButton } from "@/components/CopyButton";
@@ -39,14 +39,31 @@ function buildMachineSshCommand(m: RemoteMachineSummary): string {
   return parts.join(" ");
 }
 
-function formatMachinesCopyText(machines: readonly RemoteMachineSummary[]): string {
-  if (machines.length === 0) return "No remote machines configured.";
-  return machines
+function formatMachinesCopyText(
+  machines: readonly RemoteMachineSummary[],
+  podmanTargetImage?: string | null,
+): string {
+  const header = podmanTargetImage ? `Target Podman image: ${podmanTargetImage}\n` : "";
+  if (machines.length === 0) return `${header}No remote machines configured.`.trim();
+  const rows = machines
     .map((m) => {
       const status = m.enabled ? "enabled" : "disabled";
-      return `${m.alias} (${m.backend}, ${status}, ${m.activePeers}/${m.maxPeers} peers) — ${m.user}@${m.host}:${m.port}`;
+      const img =
+        m.backend === "podman" && m.imageStatus
+          ? `, image=${m.imageStatus.syncState}${m.imageStatus.targetImage ? ` (${m.imageStatus.targetImage})` : ""}`
+          : "";
+      return `${m.alias} (${m.backend}, ${status}, ${m.activePeers}/${m.maxPeers} peers${img}) — ${m.user}@${m.host}:${m.port}`;
     })
     .join("\n");
+  return `${header}${rows}`;
+}
+
+function imageStateBadgeClass(state: string): string {
+  if (state === "ready") return "border-green-500/30 bg-green-500/10 text-green-600 dark:text-green-400";
+  if (state === "missing") return "border-amber-500/30 bg-amber-500/10 text-amber-700 dark:text-amber-300";
+  if (state === "syncing") return "border-blue-500/30 bg-blue-500/10 text-blue-600 dark:text-blue-400";
+  if (state === "error") return "border-red-500/30 bg-red-500/10 text-red-600 dark:text-red-400";
+  return "border-border bg-muted text-muted-foreground";
 }
 
 /**
@@ -61,9 +78,11 @@ export function MachinesPanel({ notify, open: controlledOpen, onOpenChange }: Pr
   };
   const [enabled, setEnabled] = useState(true);
   const [machines, setMachines] = useState<RemoteMachineSummary[]>([]);
+  const [podmanTargetImage, setPodmanTargetImage] = useState<string | null>(null);
   const [hubToken, setHubToken] = useState<string | null>(null);
   const [hubWsUrl, setHubWsUrl] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
+  const [syncingAlias, setSyncingAlias] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
   const loadMachines = useCallback(async () => {
@@ -79,6 +98,11 @@ export function MachinesPanel({ notify, open: controlledOpen, onOpenChange }: Pr
       setEnabled(typeof data?.enabled === "boolean" ? data.enabled : true);
       const list = Array.isArray(data?.machines) ? (data.machines as RemoteMachineSummary[]) : [];
       setMachines(list);
+      setPodmanTargetImage(
+        typeof data?.podmanTargetImage === "string" && data.podmanTargetImage.trim()
+          ? data.podmanTargetImage.trim()
+          : null,
+      );
       setHubToken(typeof data?.hubToken === "string" && data.hubToken.trim() ? data.hubToken.trim() : null);
       setHubWsUrl(typeof data?.hubWsUrl === "string" && data.hubWsUrl.trim() ? data.hubWsUrl.trim() : null);
     } catch {
@@ -87,6 +111,31 @@ export function MachinesPanel({ notify, open: controlledOpen, onOpenChange }: Pr
       setLoading(false);
     }
   }, []);
+
+  const syncMachineImage = useCallback(
+    async (alias: string) => {
+      setSyncingAlias(alias);
+      try {
+        const res = await fetch("/api/machines/sync-image", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ alias }),
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok || !data?.ok) {
+          notify(`Podman image sync failed for ${alias}: ${data?.error || `HTTP ${res.status}`}`, "error");
+        } else {
+          notify(`Synced ${data.targetImage || "Podman image"} to ${alias} (${data.method || "ok"})`);
+        }
+      } catch {
+        notify(`Podman image sync request failed for ${alias}`, "error");
+      } finally {
+        setSyncingAlias(null);
+        await loadMachines();
+      }
+    },
+    [loadMachines, notify],
+  );
 
   useEffect(() => {
     void loadMachines();
@@ -120,7 +169,7 @@ export function MachinesPanel({ notify, open: controlledOpen, onOpenChange }: Pr
           </span>
         </button>
         <CopyButton
-          text={formatMachinesCopyText(machines)}
+          text={formatMachinesCopyText(machines, podmanTargetImage)}
           label="Copy"
           title="Copy remote machines summary"
           onCopied={() => notify("Copied remote machines summary")}
@@ -146,6 +195,28 @@ export function MachinesPanel({ notify, open: controlledOpen, onOpenChange }: Pr
               className="rounded border border-amber-500/30 bg-amber-500/10 px-2 py-1.5 text-[10px] text-amber-700 dark:text-amber-300"
             >
               Remote machine pool is disabled. Enable <code>remote_machines_enabled</code> in Settings → Remote Machines (or <code>PI_REMOTE_MACHINES_ENABLED=1</code>).
+            </div>
+          )}
+          {podmanTargetImage && (
+            <div
+              data-testid="remote-podman-target-image-box"
+              className="rounded border border-border bg-card/80 p-1.5 text-[10px] space-y-1 min-w-0"
+            >
+              <div className="flex items-center justify-between gap-1.5 min-w-0">
+                <span className="font-medium text-foreground">Target Podman Image</span>
+                <CopyButton
+                  text={podmanTargetImage}
+                  label="Copy tag"
+                  title="Copy content-hashed target Podman image tag"
+                  onCopied={() => notify("Copied target Podman image tag")}
+                />
+              </div>
+              <div
+                data-testid="remote-podman-target-image-value"
+                className="font-mono text-[9.5px] text-muted-foreground break-all select-all"
+              >
+                {podmanTargetImage}
+              </div>
             </div>
           )}
           {hubToken && (
@@ -219,14 +290,75 @@ export function MachinesPanel({ notify, open: controlledOpen, onOpenChange }: Pr
                 </span>
               </div>
               <div className="flex items-center justify-between gap-1.5 text-muted-foreground min-w-0">
-                <span className="truncate font-mono" title={`${m.user}@${m.host}:${m.port}`}>
+                <span className="font-mono break-all" title={`${m.user}@${m.host}:${m.port}`}>
                   {m.user}@{m.host}:{m.port}
                 </span>
                 <span className="shrink-0">
                   peers: {m.activePeers}/{m.maxPeers}
                 </span>
               </div>
-              <div className="flex items-center justify-end">
+              {m.backend === "podman" && (m.imageStatus || podmanTargetImage) && (
+                <div
+                  data-testid="remote-machine-image-status"
+                  className="rounded border border-border/70 bg-muted/30 px-1.5 py-1 space-y-1 text-[9.5px] min-w-0"
+                >
+                  <div className="flex items-center justify-between gap-1.5 flex-wrap">
+                    <span className="text-muted-foreground">Podman image</span>
+                    <span
+                      className={cn(
+                        "px-1 py-0 rounded border text-[9px] shrink-0",
+                        imageStateBadgeClass(syncingAlias === m.alias ? "syncing" : (m.imageStatus?.syncState ?? "idle")),
+                      )}
+                    >
+                      {syncingAlias === m.alias
+                        ? "syncing"
+                        : m.imageStatus?.imagePresent === true
+                          ? "ready"
+                          : m.imageStatus?.imagePresent === false && m.imageStatus.syncState === "missing"
+                            ? "missing"
+                            : (m.imageStatus?.syncState ?? "unchecked")}
+                      {m.imageStatus?.syncMethod && syncingAlias !== m.alias ? ` · ${m.imageStatus.syncMethod}` : ""}
+                    </span>
+                  </div>
+                  {(m.imageStatus?.targetImage ?? podmanTargetImage) && (
+                    <div className="flex items-start justify-between gap-1.5 min-w-0">
+                      <span className="font-mono text-foreground break-all select-all">
+                        {m.imageStatus?.targetImage ?? podmanTargetImage}
+                      </span>
+                      <CopyButton
+                        text={m.imageStatus?.targetImage ?? podmanTargetImage ?? ""}
+                        label="Copy"
+                        title={`Copy target image for ${m.alias}`}
+                        onCopied={() => notify(`Copied target image for ${m.alias}`)}
+                      />
+                    </div>
+                  )}
+                  {Array.isArray(m.imageStatus?.remoteImages) && m.imageStatus.remoteImages.length > 0 && (
+                    <div className="text-muted-foreground break-all">
+                      Remote tags: <span className="font-mono">{m.imageStatus.remoteImages.join(", ")}</span>
+                    </div>
+                  )}
+                  {m.imageStatus?.error && (
+                    <div className="text-red-500 dark:text-red-400 break-all whitespace-pre-wrap">
+                      {m.imageStatus.error}
+                    </div>
+                  )}
+                </div>
+              )}
+              <div className="flex items-center justify-end gap-1.5 flex-wrap">
+                {enabled && hubToken && m.backend === "podman" && (
+                  <button
+                    type="button"
+                    data-testid="remote-machine-sync-image-btn"
+                    disabled={syncingAlias !== null}
+                    onClick={() => void syncMachineImage(m.alias)}
+                    className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded border border-border bg-background hover:bg-muted text-[9.5px] text-foreground disabled:opacity-50"
+                    title={`Sync target Podman image to ${m.alias}`}
+                  >
+                    <Download className={cn("h-2.5 w-2.5", syncingAlias === m.alias && "animate-bounce")} />
+                    <span>{syncingAlias === m.alias ? "Syncing…" : "Sync image"}</span>
+                  </button>
+                )}
                 <CopyButton
                   text={buildMachineSshCommand(m)}
                   label="Copy SSH"

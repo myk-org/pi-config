@@ -22,11 +22,32 @@ import { createHash, randomBytes } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { getPiLogsDir } from "../shared/file-logger.js";
 import { createLogger, type Logger } from "../shared/logger.js";
 import { MIN_PI_VERSION } from "../shared/pi-version.js";
+import {
+  DEFAULT_BASE_IMAGE,
+  IMAGE_REPO,
+  buildPeerImageTag,
+  clearCachedHostPiVersion,
+  compareSemver,
+  computePeerImageHash,
+  detectHostPiVersionAsync,
+  detectHostPiVersionSync,
+  isPodmanAvailableAsync,
+  listCachedPeerImageTagsAsync,
+  parsePeerImageLines,
+  parseSemver,
+  podmanImageExistsAsync,
+  resolvePackageRoot,
+  resolveTargetPeerImageAsync,
+  resolveTargetPeerImageSync,
+  tryResolveTargetPeerImageSync,
+  validateBaseImage,
+  type PodmanImageTargetOptions,
+  type TargetPeerImage,
+} from "../shared/podman-image-target.js";
 
 const execFileAsync = promisify(execFile);
 const sessionLog = createLogger("podman-peer");
@@ -80,9 +101,29 @@ function createPodmanBuildLogger(logPath: string): PodmanImageLogger {
   };
 }
 
-export { MIN_PI_VERSION };
-export const DEFAULT_BASE_IMAGE = "registry.fedoraproject.org/fedora:45";
-export const IMAGE_REPO = "localhost/pi-peer";
+export {
+  DEFAULT_BASE_IMAGE,
+  IMAGE_REPO,
+  MIN_PI_VERSION,
+  buildPeerImageTag,
+  clearCachedHostPiVersion,
+  compareSemver,
+  computePeerImageHash,
+  detectHostPiVersionAsync,
+  detectHostPiVersionSync,
+  isPodmanAvailableAsync,
+  listCachedPeerImageTagsAsync,
+  parsePeerImageLines,
+  parseSemver,
+  podmanImageExistsAsync,
+  resolvePackageRoot,
+  resolveTargetPeerImageAsync,
+  resolveTargetPeerImageSync,
+  tryResolveTargetPeerImageSync,
+  validateBaseImage,
+  type PodmanImageTargetOptions,
+  type TargetPeerImage,
+};
 export const DEFAULT_PODMAN_CPUS = 4;
 export const MIN_PODMAN_CPUS = 1;
 export const MAX_PODMAN_CPUS = 128;
@@ -107,16 +148,6 @@ export interface BuildPaths {
   lockPath: string;
   statusPath: string;
   logPath: string;
-}
-
-export interface TargetPeerImage {
-  baseImage: string;
-  piVersion: string;
-  hash: string;
-  tag: string;
-  containerfilePath: string;
-  installPyPath: string;
-  installSourcesPath: string;
 }
 
 export interface BuildStatusSnapshot {
@@ -171,12 +202,6 @@ export interface PodmanImageBuildOptions {
   logger?: PodmanImageLogger;
 }
 
-let cachedHostPiVersion: string | null = null;
-
-export function clearCachedHostPiVersion(): void {
-  cachedHostPiVersion = null;
-}
-
 export function resolveDefaultBuildPaths(homeDir?: string): BuildPaths {
   const resolvedHome = homeDir ?? os.homedir();
   const logPath =
@@ -190,37 +215,8 @@ export function resolveDefaultBuildPaths(homeDir?: string): BuildPaths {
   };
 }
 
-export function resolvePackageRoot(moduleUrl: string = import.meta.url): string {
-  return path.resolve(path.dirname(fileURLToPath(moduleUrl)), "..", "..");
-}
-
 export function isValidPeerContainerName(value: unknown): value is string {
   return typeof value === "string" && VALID_PEER_CONTAINER_RE.test(value);
-}
-
-export function validateBaseImage(baseImage: unknown): { ok: true; value: string } | { ok: false; error: string } {
-  if (typeof baseImage !== "string" || !baseImage.trim()) {
-    return { ok: false, error: "coms_peer_sandbox_base_image must be a non-empty pinned image reference" };
-  }
-  const ref = baseImage.trim();
-  if (/[\s"'`$;|&<>\\\x00-\x1f]/.test(ref)) {
-    return { ok: false, error: `Invalid base image reference: "${ref}"` };
-  }
-  if (ref.includes("@sha256:")) {
-    return /^.+@sha256:[a-f0-9]{64}$/i.test(ref)
-      ? { ok: true, value: ref }
-      : { ok: false, error: `Invalid digest-pinned base image reference: "${ref}"` };
-  }
-  const lastSlash = ref.lastIndexOf("/");
-  const lastColon = ref.lastIndexOf(":");
-  if (lastColon <= lastSlash) {
-    return { ok: false, error: `Base image "${ref}" must specify an explicit pinned tag (never untagged or :latest)` };
-  }
-  const tag = ref.slice(lastColon + 1);
-  if (!tag || tag.toLowerCase() === "latest") {
-    return { ok: false, error: `Base image "${ref}" must not use floating :latest tag` };
-  }
-  return { ok: true, value: ref };
 }
 
 export function validatePodmanMemory(raw: unknown): { ok: true; value: string } | { ok: false; error: string } {
@@ -240,148 +236,6 @@ export function validatePodmanMemory(raw: unknown): { ok: true; value: string } 
     return { ok: false, error: `memory "${trimmed}" out of allowed range (128m–512g)` };
   }
   return { ok: true, value: `${amount}${unit}` };
-}
-
-export function parseSemver(raw: unknown): { version: string; major: number; minor: number; patch: number } | null {
-  if (typeof raw !== "string") return null;
-  const match = raw.trim().match(/(\d+)\.(\d+)\.(\d+)/);
-  if (!match) return null;
-  return {
-    version: `${match[1]}.${match[2]}.${match[3]}`,
-    major: Number.parseInt(match[1]!, 10),
-    minor: Number.parseInt(match[2]!, 10),
-    patch: Number.parseInt(match[3]!, 10),
-  };
-}
-
-export function compareSemver(a: string, b: string): number | null {
-  const pa = parseSemver(a);
-  const pb = parseSemver(b);
-  if (!pa || !pb) return null;
-  if (pa.major !== pb.major) return pa.major - pb.major;
-  if (pa.minor !== pb.minor) return pa.minor - pb.minor;
-  return pa.patch - pb.patch;
-}
-
-function readPiVersionFromEnvPackageDir(): string | null {
-  const dir = (process.env.PI_PACKAGE_DIR || "").trim();
-  if (!dir) return null;
-  try {
-    const pkg = JSON.parse(fs.readFileSync(path.join(dir, "package.json"), "utf8")) as { name?: unknown; version?: unknown };
-    if (pkg?.name === "@earendil-works/pi-coding-agent" && typeof pkg.version === "string") {
-      return pkg.version;
-    }
-  } catch { /* fall through */ }
-  return null;
-}
-
-function validateParsedPiVersion(raw: string, minVersion: string): string {
-  const parsed = parseSemver(raw);
-  if (!parsed) {
-    throw new Error(
-      `Could not parse host Pi version "${raw}"; requires >= ${minVersion}. Run \`pi update\` and restart Pi.`,
-    );
-  }
-  const cmp = compareSemver(parsed.version, minVersion);
-  if (cmp === null || cmp < 0) {
-    throw new Error(
-      `Host Pi version ${parsed.version} is below required minimum ${minVersion}. Run \`pi update\` and restart Pi.`,
-    );
-  }
-  return parsed.version;
-}
-
-export async function detectHostPiVersionAsync(opts: {
-  piVersion?: string;
-  minVersion?: string;
-  execFile?: (...args: any[]) => Promise<any>;
-} = {}): Promise<string> {
-  const minVersion = opts.minVersion ?? MIN_PI_VERSION;
-  const hasCustomOverride = Boolean(opts.piVersion || opts.execFile);
-  if (!hasCustomOverride && cachedHostPiVersion) {
-    return validateParsedPiVersion(cachedHostPiVersion, minVersion);
-  }
-
-  let raw = opts.piVersion;
-  if (!raw && !opts.execFile) {
-    raw = readPiVersionFromEnvPackageDir() ?? undefined;
-  }
-  if (!raw) {
-    const execFn = opts.execFile ?? execFileAsync;
-    try {
-      const out = await execFn("pi", ["--version"], { encoding: "utf8", timeout: 5000 });
-      raw = String(typeof out === "string" ? out : out?.stdout ?? "").trim();
-    } catch (err: unknown) {
-      const msg = err instanceof Error ? err.message : String(err);
-      throw new Error(
-        `Could not detect host Pi version via \`pi --version\`: ${msg}. Run \`pi update\` and restart Pi.`,
-      );
-    }
-  }
-  const version = validateParsedPiVersion(raw, minVersion);
-  if (!hasCustomOverride) cachedHostPiVersion = version;
-  return version;
-}
-
-export function computePeerImageHash(inputs: {
-  containerfileContent?: string;
-  installPyContent?: string;
-  installSourcesContent?: string;
-  baseImage: string;
-  piVersion: string;
-}): string {
-  const payload = JSON.stringify({
-    containerfile: inputs.containerfileContent ?? "",
-    installPy: inputs.installPyContent ?? "",
-    installSourcesPy: inputs.installSourcesContent ?? "",
-    baseImage: inputs.baseImage,
-    piVersion: inputs.piVersion,
-  });
-  return createHash("sha256").update(payload).digest("hex").slice(0, 12);
-}
-
-export function buildPeerImageTag(hash: string): string {
-  return `${IMAGE_REPO}:${hash}`;
-}
-
-export async function resolveTargetPeerImageAsync(opts: PodmanImageBuildOptions = {}): Promise<TargetPeerImage> {
-  const baseImageInput = opts.baseImage ?? DEFAULT_BASE_IMAGE;
-  const baseCheck = validateBaseImage(baseImageInput);
-  if (!baseCheck.ok) {
-    throw new Error(baseCheck.error);
-  }
-  const piVersion = await detectHostPiVersionAsync({
-    piVersion: opts.piVersion,
-    minVersion: opts.minVersion,
-    execFile: opts.execFile,
-  });
-
-  const pkgRoot = opts.packageRoot ?? resolvePackageRoot();
-  const containerfilePath = opts.containerfilePath ?? path.join(pkgRoot, "Containerfile.peer");
-  const installPyPath = opts.installPyPath ?? path.join(pkgRoot, "scripts", "install.py");
-  const installSourcesPath = opts.installSourcesPath ?? path.join(pkgRoot, "scripts", "install_sources.py");
-
-  const containerfileContent = opts.containerfileContent ?? fs.readFileSync(containerfilePath, "utf8");
-  const installPyContent = opts.installPyContent ?? fs.readFileSync(installPyPath, "utf8");
-  const installSourcesContent = opts.installSourcesContent
-    ?? (fs.existsSync(installSourcesPath) ? fs.readFileSync(installSourcesPath, "utf8") : "");
-
-  const hash = computePeerImageHash({
-    containerfileContent,
-    installPyContent,
-    installSourcesContent,
-    baseImage: baseCheck.value,
-    piVersion,
-  });
-  return {
-    baseImage: baseCheck.value,
-    piVersion,
-    hash,
-    tag: buildPeerImageTag(hash),
-    containerfilePath,
-    installPyPath,
-    installSourcesPath,
-  };
 }
 
 export function sanitizeContainerToken(value: unknown, maxLen: number = 20): string {
@@ -492,59 +346,6 @@ export function readBuildStatus(opts: {
   }
 
   return { state: "idle", targetTag: null, logPath };
-}
-
-export async function isPodmanAvailableAsync(execFn: (...args: any[]) => Promise<any> = execFileAsync): Promise<boolean> {
-  try {
-    await execFn("podman", ["--version"], { timeout: 5000 });
-    return true;
-  } catch {
-    return false;
-  }
-}
-
-export async function podmanImageExistsAsync(
-  imageTag: string,
-  execFn: (...args: any[]) => Promise<any> = execFileAsync,
-): Promise<boolean> {
-  try {
-    await execFn("podman", ["image", "exists", imageTag], { timeout: 5000 });
-    return true;
-  } catch {
-    return false;
-  }
-}
-
-function parsePeerImageLines(out: unknown): string[] {
-  const seen = new Set<string>();
-  const tags: string[] = [];
-  for (const line of String(out ?? "").split(/\r?\n/)) {
-    const trimmed = line.trim();
-    if (!trimmed || !trimmed.startsWith(`${IMAGE_REPO}:`)) continue;
-    const tagPart = trimmed.slice(IMAGE_REPO.length + 1);
-    if (!tagPart || tagPart === "<none>") continue;
-    if (!seen.has(trimmed)) {
-      seen.add(trimmed);
-      tags.push(trimmed);
-    }
-  }
-  return tags;
-}
-
-export async function listCachedPeerImageTagsAsync(opts: {
-  execFile?: (...args: any[]) => Promise<any>;
-} = {}): Promise<string[]> {
-  const execFn = opts.execFile ?? execFileAsync;
-  try {
-    const out = await execFn(
-      "podman",
-      ["images", "--format", "{{.Repository}}:{{.Tag}}", IMAGE_REPO],
-      { encoding: "utf8", timeout: 5000 },
-    );
-    return parsePeerImageLines(typeof out === "string" ? out : out?.stdout);
-  } catch {
-    return [];
-  }
 }
 
 function spawnBuildWorker(
