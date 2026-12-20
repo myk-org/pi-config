@@ -112,7 +112,7 @@ async function runAsyncRunnerScenario(opts: {
       stdio: ["ignore", "pipe", "pipe"],
       env: {
         ...process.env,
-        PI_PIDASH_PORT: String(wsPort),
+        PI_WS_PORT: String(wsPort),
       },
     });
     child.stderr.on("data", (d) => { stderr += d.toString(); });
@@ -190,13 +190,13 @@ describe("async-runner terminal stopReason error/aborted handling (#1865)", () =
     assert.match(out.result.output, /✗ Error: 502 Bad Gateway: BadGatewayError/);
     assert.match(out.result.output, /✗ Retry failed after 3 attempts: 502 Bad Gateway: BadGatewayError/);
 
-    const completeMsg = out.wsMessages.find((m) => m.type === "async_complete");
-    assert.ok(completeMsg, "expected async_complete WS message");
+    const completeMsg = out.wsMessages.find((m) => m.type === "event" && m.domain === "runtime" && m.event === "async.complete")?.payload;
+    assert.ok(completeMsg, "expected runtime async.complete WS message");
     assert.equal(completeMsg.success, false);
     assert.equal(completeMsg.error, "502 Bad Gateway: BadGatewayError");
     assert.ok(
-      out.wsMessages.some((m) => m.type === "async_event" && m.event?.type === "auto_retry_start"),
-      "expected auto_retry_start forwarded to PiDash WS",
+      out.wsMessages.some((m) => m.type === "event" && m.domain === "runtime" && m.event === "async.event" && m.payload?.event?.type === "auto_retry_start"),
+      "expected auto_retry_start forwarded to pi-ws-server",
     );
   });
 
@@ -236,7 +236,7 @@ describe("async-runner terminal stopReason error/aborted handling (#1865)", () =
     assert.equal(out.result.error, undefined);
     assert.equal(out.result.output, "All checks passed after retry.");
 
-    const completeMsg = out.wsMessages.find((m) => m.type === "async_complete");
+    const completeMsg = out.wsMessages.find((m) => m.type === "event" && m.domain === "runtime" && m.event === "async.complete")?.payload;
     assert.ok(completeMsg);
     assert.equal(completeMsg.success, true);
     assert.equal(completeMsg.error, undefined);
@@ -388,7 +388,7 @@ describe("async-runner terminal stopReason error/aborted handling (#1865)", () =
       const child = spawn(process.execPath, ["--import", "tsx", RUNNER_PATH, configPath], {
         cwd: process.cwd(),
         stdio: ["ignore", "pipe", "pipe"],
-        env: { ...process.env, PI_PIDASH_PORT: String(wsPort) },
+        env: { ...process.env, PI_WS_PORT: String(wsPort) },
       });
       child.stderr.on("data", (d) => { stderr += d.toString(); });
       child.on("error", rejectExit);
@@ -410,8 +410,8 @@ describe("async-runner terminal stopReason error/aborted handling (#1865)", () =
     assert.equal(result.error, "503 Service Unavailable");
     assert.match(result.output, /503 Service Unavailable/);
 
-    const completeMsg = wsMessages.find((m) => m.type === "async_complete");
-    assert.ok(completeMsg, "expected async_complete after reviewer retry finished");
+    const completeMsg = wsMessages.find((m) => m.type === "event" && m.domain === "runtime" && m.event === "async.complete")?.payload;
+    assert.ok(completeMsg, "expected runtime async.complete after reviewer retry finished");
     assert.equal(completeMsg.success, false);
     assert.equal(completeMsg.error, "503 Service Unavailable");
   });

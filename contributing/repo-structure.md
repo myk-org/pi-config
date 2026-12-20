@@ -276,7 +276,7 @@ pi-config/
 │   ├── check-test-isolation.mjs     # Zero-dependency static unit-test sandbox isolation gate (`npm run check:test-isolation`, issue #1627)
 │   ├── run-guarded-tests.mjs        # Pre-commit test wrapper stripping host/TMPDIR env and verifying real settings files remain untouched (issue #1659)
 │   ├── httpd.py                     # HTTP file server for file preview (used by rules/45-file-preview.md)
-│   ├── pidash-server.ts             # Pidash daemon (WebSocket hub for all pi sessions + Discord bot)
+│   ├── pidash-server.ts             # Pidash UI & `/api/*` daemon (subscribes to `pi-ws-server` `/ws/client` + serves `/ws/browser` + Discord bot) (#1893)
 │   ├── pidash-api.ts                # Loopback-only read-only HTTP JSON /api/* surface for pidash (16 endpoints incl. /api/discord + /api/podman-build-status)
 │   ├── pidiff-server.ts             # Pidiff per-project server (diff hub with review comments, one per project cwd)
 │   ├── pidiff-git-diff.ts           # Batched git cat-file blob reader, diff status parser, and worktree list parser
@@ -291,9 +291,10 @@ pi-config/
 │   │   ├── verify_statuspage.py     # Invariant verifier (generic + strict gated repos)
 │   │   └── e2e-checks.schema.json   # Local E2E check record schema
 │   ├── pi-ws-server.ts             # Zero-UI control-plane WebSocket & HTTP hub daemon (bearer-token auth, lockfile ~/.pi/pi-ws-server.lock) (#1889)
-│   ├── ws-hub/                     # Pluggable pi-ws-server domain handlers (#1889)
+│   ├── ws-hub/                     # Pluggable pi-ws-server domain handlers (#1889, #1893)
 │   │   ├── auth.ts                 # Bearer token store (SHA-256 digests, constant-time verify, TTL mint/revoke)
 │   │   ├── hub.ts                  # Domain handler registry, RPC router, and event broadcaster
+│   │   ├── runtime-handler.ts      # Live SessionViewState, streaming deltas, async subagent registry, cron snapshots, & browser→session RPCs (#1893)
 │   │   └── sessions-handler.ts     # Live session & peer registry domain handler
 │   ├── serve-ui.ts                  # Shared static UI serving + auto-build for daemon servers
 │   ├── pr-retro-collect.mjs         # Deterministic $0 PR + session + check-config telemetry collector (issue #1343)

@@ -10,7 +10,7 @@ import type {
   SessionSnapshotPayload,
   TokenUsage,
 } from "../extensions/shared/types.ts";
-import { isLocalHostClient, normalizeIpAddress } from "../extensions/shared/lan-host.ts";
+import { isLocalHostClient, isLoopbackBindAddress, normalizeIpAddress } from "../extensions/shared/lan-host.ts";
 import {
   appendAsyncAgentEventText,
   applyTranscriptEvent,
@@ -38,6 +38,23 @@ export function isLoopbackAddress(addr: string | undefined | null): boolean {
   const normalized = normalizeIpAddress(addr);
   if (!normalized) return false;
   return normalized === "::1" || (net.isIPv4(normalized) && normalized.startsWith("127."));
+}
+
+/**
+ * True when a client reaching the daemon is authorized for full access under the
+ * configured `listenAddress`:
+ * - Non-loopback bind (e.g. `0.0.0.0`, `::`, or a LAN/Tailscale IP): the user
+ *   explicitly exposed the daemon on that interface, so all clients reaching it
+ *   have full watch, control, mutation, and telemetry access.
+ * - Loopback bind (default `127.0.0.1` / `::1`, or omitted): only loopback clients
+ *   are authorized.
+ */
+export function isClientAuthorizedForListenAddress(
+  remoteAddress: string | undefined | null,
+  listenAddress?: string | null,
+): boolean {
+  if (listenAddress && !isLoopbackBindAddress(listenAddress)) return true;
+  return isLoopbackAddress(remoteAddress);
 }
 
 /** Detect actual test-runner failure summaries/statuses without false-positives on test names. */
@@ -99,22 +116,22 @@ export function buildSessionNotification(
 /**
  * Authorize browser watch or control actions targeting a Pi session.
  *
- * Supervised headless COMS RPC peers remain visible in the sidebar for all
- * browsers, but watching their snapshot or forwarding prompts, UI responses,
- * or commands is restricted to localhost clients because PiDash binds to
- * 0.0.0.0 without browser authentication.
+ * Honors the daemon's configured `listenAddress`: when bound non-loopback (e.g. `0.0.0.0`
+ * or a LAN IP), all clients reaching that bind have full watch and control access; when
+ * bound loopback (`127.0.0.1` / `::1`), non-loopback clients are rejected.
  */
 export function authorizeSupervisedPeerBrowserAccess(opts: {
   targetSession: Pick<SessionInfo, "supervisedPeer" | "localhostOnly"> | null | undefined;
   remoteAddress: string | undefined | null;
+  listenAddress?: string | null;
 }): { allowed: true } | { allowed: false; reason: string } {
   if (opts.targetSession?.supervisedPeer !== true && opts.targetSession?.localhostOnly !== true) {
     return { allowed: true };
   }
-  if (!isLoopbackAddress(opts.remoteAddress)) {
+  if (!isClientAuthorizedForListenAddress(opts.remoteAddress, opts.listenAddress)) {
     return {
       allowed: false,
-      reason: "Supervised headless peers can only be watched or controlled from localhost clients.",
+      reason: "PiDash is bound to localhost; non-loopback access is forbidden.",
     };
   }
   return { allowed: true };
@@ -127,32 +144,36 @@ export function authorizeSupervisedPeerBrowserAccess(opts: {
 export function shouldDeliverSupervisedPeerBroadcast(opts: {
   session: Pick<SessionInfo, "supervisedPeer" | "localhostOnly"> | null | undefined;
   remoteAddress: string | undefined | null;
+  listenAddress?: string | null;
 }): boolean {
   return authorizeSupervisedPeerBrowserAccess({
     targetSession: opts.session,
     remoteAddress: opts.remoteAddress,
+    listenAddress: opts.listenAddress,
   }).allowed;
 }
 
 /**
  * Decide how a session-aware broadcast payload should be delivered to a browser socket:
  * - `"full"`: send event unmodified
- * - `"sanitized_session"`: send with `sanitizeSessionForRemoteViewer(ev.session, remoteAddress)`
- * - `"drop"`: do not send (session-scoped payload such as `async_agent_*` for a protected or missing session)
+ * - `"sanitized_session"`: send with `sanitizeSessionForRemoteViewer(ev.session, remoteAddress, listenAddress)`
+ * - `"drop"`: do not send (only on loopback-bound daemons when accessed from a non-loopback client)
  */
 export function classifyBrowserBroadcastAccess(opts: {
   event: unknown;
   remoteAddress: string | undefined | null;
+  listenAddress?: string | null;
   resolveSession: (sessionId: string) => Pick<SessionInfo, "supervisedPeer" | "localhostOnly"> | undefined;
 }): "full" | "sanitized_session" | "drop" {
-  const { event, remoteAddress, resolveSession } = opts;
+  const { event, remoteAddress, listenAddress, resolveSession } = opts;
   if (!event || typeof event !== "object") return "full";
+  if (isClientAuthorizedForListenAddress(remoteAddress, listenAddress)) return "full";
   const ev = event as Record<string, unknown>;
 
   if (ev.session && typeof ev.session === "object") {
     const sess = ev.session as Pick<SessionInfo, "supervisedPeer" | "localhostOnly">;
     if (sess.supervisedPeer === true || sess.localhostOnly === true) {
-      return shouldDeliverSupervisedPeerBroadcast({ session: sess, remoteAddress })
+      return shouldDeliverSupervisedPeerBroadcast({ session: sess, remoteAddress, listenAddress })
         ? "full"
         : "sanitized_session";
     }
@@ -162,12 +183,12 @@ export function classifyBrowserBroadcastAccess(opts: {
   if (ev.type !== "session_removed" && typeof ev.sessionId === "string" && ev.sessionId.trim()) {
     const sess = resolveSession(ev.sessionId);
     if (!sess) {
-      return shouldDeliverSupervisedPeerBroadcast({ session: { localhostOnly: true }, remoteAddress })
+      return shouldDeliverSupervisedPeerBroadcast({ session: { localhostOnly: true }, remoteAddress, listenAddress })
         ? "full"
         : "drop";
     }
     if (sess.supervisedPeer === true || sess.localhostOnly === true) {
-      return shouldDeliverSupervisedPeerBroadcast({ session: sess, remoteAddress })
+      return shouldDeliverSupervisedPeerBroadcast({ session: sess, remoteAddress, listenAddress })
         ? "full"
         : "drop";
     }
@@ -177,17 +198,19 @@ export function classifyBrowserBroadcastAccess(opts: {
 }
 
 /**
- * Redact private spend/usage telemetry (`sessionCostUsd`, `sessionUsageTotals`)
- * from supervised or localhost-only sessions when serialized for non-loopback
- * viewers who are not authorized to watch those sessions (#1769).
+ * Redact private spend/usage telemetry (`sessionCostUsd`, `sessionUsageTotals`,
+ * `decisionModelStats`) only when a loopback-bound daemon receives a non-loopback
+ * caller; when `listenAddress` is non-loopback, returns `session` unmodified.
  */
 export function sanitizeSessionForRemoteViewer<T extends object>(
   session: T,
   remoteAddress: string | undefined | null,
+  listenAddress?: string | null,
 ): T {
   const access = authorizeSupervisedPeerBrowserAccess({
     targetSession: session as Pick<SessionInfo, "supervisedPeer" | "localhostOnly">,
     remoteAddress,
+    listenAddress,
   });
   if (access.allowed) return session;
   const record = session as Record<string, unknown>;
@@ -239,14 +262,16 @@ export function handlePidashBrowserWatch(opts: {
   watchId: string | null;
   client: PiClient | null;
   remoteAddress: string | undefined | null;
+  listenAddress?: string | null;
   onLog?: (msg: string) => void;
 }): string | null {
-  const { ws, watchId, client, remoteAddress, onLog } = opts;
+  const { ws, watchId, client, remoteAddress, listenAddress, onLog } = opts;
   if (!client) return watchId;
 
   const auth = authorizeSupervisedPeerBrowserAccess({
     targetSession: client.session,
     remoteAddress,
+    listenAddress,
   });
   if (!auth.allowed) {
     log.warn("supervised_peer_watch_rejected", {
@@ -282,9 +307,10 @@ export function handlePidashBrowserMessage(opts: {
   piClients: Map<string, PiClient>;
   watchedSessionId: string | null | undefined;
   remoteAddress: string | undefined | null;
+  listenAddress?: string | null;
   onLog?: (msg: string) => void;
 }): boolean {
-  const { ws, parsed, piClients, watchedSessionId, remoteAddress, onLog } = opts;
+  const { ws, parsed, piClients, watchedSessionId, remoteAddress, listenAddress, onLog } = opts;
 
   if (parsed.type === "prompt" && (parsed.text || parsed.images) && parsed.sessionId) {
     const piClient = piClients.get(parsed.sessionId);
@@ -298,6 +324,7 @@ export function handlePidashBrowserMessage(opts: {
     const peerAuth = authorizeSupervisedPeerBrowserAccess({
       targetSession: piClient?.session,
       remoteAddress,
+      listenAddress,
     });
     if (!peerAuth.allowed) {
       log.warn("supervised_peer_prompt_rejected", {
@@ -332,6 +359,7 @@ export function handlePidashBrowserMessage(opts: {
     const peerAuth = authorizeSupervisedPeerBrowserAccess({
       targetSession: piClient?.session,
       remoteAddress,
+      listenAddress,
     });
     if (!peerAuth.allowed) {
       log.warn("supervised_peer_ui_response_rejected", {
@@ -372,6 +400,7 @@ export function handlePidashBrowserMessage(opts: {
     const peerAuth = authorizeSupervisedPeerBrowserAccess({
       targetSession: piClient?.session,
       remoteAddress,
+      listenAddress,
     });
     if (!peerAuth.allowed) {
       log.warn("supervised_peer_command_rejected", {
@@ -393,7 +422,7 @@ export function handlePidashBrowserMessage(opts: {
       } catch {}
       return false;
     }
-    if (parsed.command === "settings-set" && !isLoopbackAddress(remoteAddress)) {
+    if (parsed.command === "settings-set" && !isClientAuthorizedForListenAddress(remoteAddress, listenAddress)) {
       log.warn("settings_mutation_rejected_non_loopback", {
         sessionId: parsed.sessionId,
         key: parsed.key,
@@ -405,7 +434,7 @@ export function handlePidashBrowserMessage(opts: {
             type: "settings-error",
             scope: parsed.scope,
             key: parsed.key,
-            error: "Settings edits are restricted to localhost clients.",
+            error: "Settings edits are restricted to localhost clients when PiDash is bound to localhost.",
           }),
         );
       } catch {}
@@ -425,6 +454,7 @@ export function handlePidashBrowserMessage(opts: {
         targetSessionId: parsed.sessionId,
         watchedSessionId,
         remoteAddress,
+        listenAddress,
       });
       if (!auth.allowed) {
         log.warn("worktree_command_rejected", {
@@ -515,21 +545,25 @@ export function isWorktreeMutationCommand(command: unknown): boolean {
 /**
  * Authorize a browser worktree command before forwarding it to a Pi session:
  * - Browser must currently be watching the target `sessionId` (prevents arbitrary cross-session targeting).
- * - Destructive mutations (`worktrees-prune`, `worktrees-remove`) are restricted to loopback clients
- *   because PiDash binds to 0.0.0.0 without browser authentication.
+ * - Honors `listenAddress`: when bound non-loopback (`0.0.0.0` / LAN IP), all clients reaching
+ *   the bind can run worktree mutations; when bound loopback, only loopback clients are allowed.
  */
 export function authorizeWorktreeBrowserCommand(opts: {
   command: unknown;
   targetSessionId: unknown;
   watchedSessionId: unknown;
   remoteAddress: string | undefined | null;
+  listenAddress?: string | null;
 }): { allowed: true } | { allowed: false; reason: string } {
   const target = typeof opts.targetSessionId === "string" ? opts.targetSessionId : "";
   if (!target || opts.watchedSessionId !== target) {
     return { allowed: false, reason: "Worktree command rejected: browser is not watching this session." };
   }
-  if (isWorktreeMutationCommand(opts.command) && !isLoopbackAddress(opts.remoteAddress)) {
-    return { allowed: false, reason: "Worktree mutations are restricted to localhost clients." };
+  if (
+    isWorktreeMutationCommand(opts.command) &&
+    !isClientAuthorizedForListenAddress(opts.remoteAddress, opts.listenAddress)
+  ) {
+    return { allowed: false, reason: "Worktree mutations are restricted to localhost clients when PiDash is bound to localhost." };
   }
   return { allowed: true };
 }

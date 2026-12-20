@@ -37,7 +37,7 @@ function createHarness() {
 it("drops turn_start, tool_result, and after_provider_response while forwarding consumed events", async () => {
   const dir = makeTempDir("pidash-fwd-");
   const server = createServer((_req, res) => { res.end(JSON.stringify({ status: "ok" })); });
-  const sockets = new WebSocketServer({ server, path: "/ws/pi" });
+  const sockets = new WebSocketServer({ server, path: "/ws/peer" });
   const frames: Array<Record<string, unknown>> = [];
   const previousChild = process.env.PI_SUBAGENT_CHILD;
   const { pi, emitPi } = createHarness();
@@ -63,7 +63,11 @@ it("drops turn_start, tool_result, and after_provider_response while forwarding 
     const connected = new Promise<void>((resolve) => {
       sockets.once("connection", (socket) => {
         socket.on("message", (raw) => {
-          const parsed = JSON.parse(raw.toString()) as Record<string, unknown>;
+          const outer = JSON.parse(raw.toString()) as Record<string, unknown>;
+          const parsed =
+            outer.type === "event" && outer.domain === "runtime" && outer.event === "pi.frame" && outer.payload && typeof outer.payload === "object"
+              ? (outer.payload as Record<string, unknown>)
+              : outer;
           frames.push(parsed);
           if (parsed.type === "replay_complete") resolve();
         });
@@ -111,7 +115,7 @@ it("drops turn_start, tool_result, and after_provider_response while forwarding 
 it("retains tool_result reconnect fallback when disconnected", async () => {
   const dir = makeTempDir("pidash-reconnect-");
   const server = createServer((_req, res) => { res.end(JSON.stringify({ status: "ok" })); });
-  const sockets = new WebSocketServer({ server, path: "/ws/pi" });
+  const sockets = new WebSocketServer({ server, path: "/ws/peer" });
   const previousChild = process.env.PI_SUBAGENT_CHILD;
   const { pi, emitPi } = createHarness();
   const ctx = {

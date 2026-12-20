@@ -998,7 +998,7 @@ describe("standalone voiceSttConfigured on /api/discord", () => {
     assert.ok(!localRes.bodyText.includes("standalone-gemini-secret"));
   });
 
-  it("redacts voiceSttModel on /api/discord for remote callers when Discord bot is disabled", async () => {
+  it("exposes voiceSttModel on /api/discord for LAN callers when bound to 0.0.0.0 without leaking API keys", async () => {
     const router = makeStandaloneRouter();
     const remoteRes = await invokeApiRouter(router, {
       urlPath: "/api/discord",
@@ -1007,7 +1007,8 @@ describe("standalone voiceSttConfigured on /api/discord", () => {
     });
     assert.equal(remoteRes.statusCode, 200);
     assert.equal(remoteRes.json().voiceSttConfigured, true);
-    assert.equal(remoteRes.json().voiceSttModel, null);
+    assert.equal(remoteRes.json().voiceSttModel, "gemini-2.5-flash");
+    assert.ok(!remoteRes.bodyText.includes("standalone-gemini-secret"));
   });
 });
 

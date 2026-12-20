@@ -33,6 +33,7 @@ import {
 } from "../extensions/shared/ws-hub-protocol.ts";
 import { WsHubTokenStore, extractBearerToken, type WsHubTokenMetadata } from "./ws-hub/auth.ts";
 import { createWsHub, type WsHub, type WsHubDomainHandler } from "./ws-hub/hub.ts";
+import { createRuntimeHandler, type RuntimeDomainHandler } from "./ws-hub/runtime-handler.ts";
 import { createSessionsHandler, type SessionsDomainHandler } from "./ws-hub/sessions-handler.ts";
 import { readGlobalPiWsBind } from "./daemon-shared.ts";
 
@@ -63,6 +64,7 @@ export interface PiWsServerHandle {
   readonly hub: WsHub;
   readonly tokenStore: WsHubTokenStore;
   readonly sessionsHandler: SessionsDomainHandler;
+  readonly runtimeHandler: RuntimeDomainHandler;
   stop(): Promise<void>;
 }
 
@@ -252,7 +254,12 @@ export async function startPiWsServer(opts: StartPiWsServerOptions = {}): Promis
   const sessionsHandler = createSessionsHandler({
     broadcastEvent: (ev) => hub.broadcastEvent(ev),
   });
+  const runtimeHandler = createRuntimeHandler({
+    broadcastEvent: (ev) => hub.broadcastEvent(ev),
+    listenBind: bind,
+  });
   hub.registerHandler(sessionsHandler);
+  hub.registerHandler(runtimeHandler);
   for (const extraHandler of opts.handlers ?? []) {
     hub.registerHandler(extraHandler);
   }
@@ -616,6 +623,7 @@ export async function startPiWsServer(opts: StartPiWsServerOptions = {}): Promis
     hub,
     tokenStore,
     sessionsHandler,
+    runtimeHandler,
     stop,
   };
 }

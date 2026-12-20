@@ -44,6 +44,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { fileURLToPath } from "node:url";
+import type { RuntimeCronSnapshot } from "./ws-hub/runtime-handler.ts";
 
 import {
   DEFAULT_BIND_ADDRESS,
@@ -69,6 +70,7 @@ import {
   readActiveSpawnReservations,
   readActiveSpawnWaiters,
   supervisionRecordMatchesRow,
+  type RegistryRow,
 } from "../extensions/coms/coms-registry-core.ts";
 import { readBuildStatus } from "../extensions/coms/podman-peer-helpers.ts";
 import { isGitRepo, listWorktreesCheckedAsync, matchPathToWorktrees, type WorktreeEntry } from "../extensions/orchestrator/git-helpers.ts";
@@ -171,9 +173,11 @@ export interface PidashApiDeps {
   getPort: () => number;
   getBind?: () => string;
   getPiClients: () => Map<string, PiClient>;
+  getLivePeers?: () => RegistryRow[];
   getBrowserCount: () => number;
   getAsyncAgents: () => Iterable<ActiveAsyncAgentInfo>;
   getSyncAgents?: () => Iterable<ActiveAsyncAgentInfo>;
+  getLiveCrons?: () => Iterable<RuntimeCronSnapshot>;
   getStartupError?: () => string | null;
   getDiscordStatus?: (cwd?: string | null) => DiscordGuildStatusSnapshot | null;
   getDecisionModelStats?: () => DecisionModelRuntimeStats | null;
@@ -666,7 +670,7 @@ export function collectPeers(deps: PidashApiDeps, projectParam: string | null, c
   const now = (deps.now ?? Date.now)();
   const comsDir = deps.comsDir ?? resolveComsDir(cwd);
   const reg = new ComsRegistry(comsDir);
-  const allRows = reg.readRows();
+  const allRows = deps.getLivePeers ? deps.getLivePeers() : reg.readRows();
   const supervisionRecords = reg.readSupervisionRecords();
 
   const normalizedProject = projectParam && projectParam !== "*" ? projectParam.trim() : null;
@@ -1387,32 +1391,94 @@ export function collectAgents(
   };
 }
 
-export function collectCrons(cwd: string) {
+function canonicalCronId(id: string): string {
+  return id.replace(/^(?:persist|project|session):/, "");
+}
+
+export function collectCrons(cwd: string, liveSnapshots?: Iterable<RuntimeCronSnapshot>) {
   const storePath = path.join(cwd, ".pi", "cron", "crons.json");
   const outcome = readDurableCronStoreOutcome(storePath);
   const rawTasks = outcome.status === "ok" ? outcome.tasks : [];
+  const rawByCanonical = new Map(rawTasks.map((t) => [canonicalCronId(t.id), t]));
 
-  const crons = rawTasks.map((t) => ({
-    id: t.id,
-    description: t.description,
-    intervalSeconds: typeof t.intervalMs === "number" ? Math.round(t.intervalMs / 1000) : null,
-    atHour: typeof t.atHour === "number" ? t.atHour : null,
-    atMinute: typeof t.atMinute === "number" ? t.atMinute : null,
-    persist: t.scope === "project",
-    paused: Boolean(t.paused),
-    quietOnNoop: Boolean(t.quiet_on_noop),
-    lastOutcome: t.lastOutcome ?? null,
-    lastRunAt: typeof t.lastRun === "number" ? new Date(t.lastRun).toISOString() : null,
-    runCount: typeof t.runCount === "number" ? t.runCount : 0,
-  }));
+  const seenCanonicalIds = new Set<string>();
+  const crons: Array<{
+    id: string;
+    description: string;
+    intervalSeconds: number | null;
+    atHour: number | null;
+    atMinute: number | null;
+    persist: boolean;
+    paused: boolean;
+    quietOnNoop: boolean;
+    lastOutcome: string | null;
+    lastRunAt: string | null;
+    runCount: number;
+    schedule?: string;
+    scope?: string;
+    sessionId?: string;
+  }> = [];
+
+  // Prefer live pi-ws-server cron snapshots so IDs (e.g. `persist:<uuid>`) and counts
+  // match `pi-ws-server` `/api/crons` 1-to-1 without duplicating raw disk entries.
+  if (liveSnapshots) {
+    const resolvedCwd = path.resolve(cwd);
+    for (const snap of liveSnapshots) {
+      if (!snap || path.resolve(snap.cwd) !== resolvedCwd) continue;
+      for (const t of snap.tasks) {
+        if (!t?.id) continue;
+        const canonical = canonicalCronId(t.id);
+        if (seenCanonicalIds.has(canonical)) continue;
+        seenCanonicalIds.add(canonical);
+        const diskMatch = rawByCanonical.get(canonical);
+        crons.push({
+          id: t.id,
+          description: t.description ?? diskMatch?.description ?? "",
+          intervalSeconds: typeof diskMatch?.intervalMs === "number" ? Math.round(diskMatch.intervalMs / 1000) : null,
+          atHour: typeof diskMatch?.atHour === "number" ? diskMatch.atHour : null,
+          atMinute: typeof diskMatch?.atMinute === "number" ? diskMatch.atMinute : null,
+          persist: t.scope === "project" || t.id.startsWith("persist:") || t.id.startsWith("project:"),
+          paused: Boolean(t.paused),
+          quietOnNoop: Boolean(t.quiet_on_noop ?? diskMatch?.quiet_on_noop),
+          lastOutcome: t.lastOutcome ?? diskMatch?.lastOutcome ?? null,
+          lastRunAt: typeof t.lastRun === "number" ? new Date(t.lastRun).toISOString() : null,
+          runCount: typeof t.runCount === "number" ? t.runCount : (typeof diskMatch?.runCount === "number" ? diskMatch.runCount : 0),
+          ...(t.schedule ? { schedule: t.schedule } : {}),
+          ...(t.scope ? { scope: t.scope } : {}),
+          sessionId: snap.sessionId,
+        });
+      }
+    }
+  }
+
+  for (const t of rawTasks) {
+    const canonical = canonicalCronId(t.id);
+    if (seenCanonicalIds.has(canonical)) continue;
+    seenCanonicalIds.add(canonical);
+    crons.push({
+      id: t.id,
+      description: t.description,
+      intervalSeconds: typeof t.intervalMs === "number" ? Math.round(t.intervalMs / 1000) : null,
+      atHour: typeof t.atHour === "number" ? t.atHour : null,
+      atMinute: typeof t.atMinute === "number" ? t.atMinute : null,
+      persist: t.scope === "project",
+      paused: Boolean(t.paused),
+      quietOnNoop: Boolean(t.quiet_on_noop),
+      lastOutcome: t.lastOutcome ?? null,
+      lastRunAt: typeof t.lastRun === "number" ? new Date(t.lastRun).toISOString() : null,
+      runCount: typeof t.runCount === "number" ? t.runCount : 0,
+    });
+  }
 
   const paused = crons.filter((c) => c.paused).length;
   return {
     cwd,
     total: crons.length,
+    count: crons.length,
     active: crons.length - paused,
     paused,
     crons,
+    tasks: crons,
   };
 }
 
@@ -2114,10 +2180,10 @@ export async function collectDaemons(deps: PidashApiDeps, cwd: string, opts: { r
   const probe = deps.probeLocalHttp ?? defaultProbeLocalHttp;
   const env = deps.env ?? process.env;
   const pidashPort = deps.getPort();
-  const pidashBind = deps.getBind?.() || String(getSetting(cwd, "pidash_bind") || "127.0.0.1");
+  const configuredPiWsBind = String(getSetting(cwd, "pi_ws_bind") || "127.0.0.1");
+  const pidashBind = deps.getBind?.() || String(getSetting(cwd, "pidash_bind") || configuredPiWsBind);
   const configuredPidiffBind = String(getSetting(cwd, "pidiff_bind") || "127.0.0.1");
   const configuredStatuspageBind = String(getSetting(cwd, "statuspage_bind") || "127.0.0.1");
-  const configuredPiWsBind = String(getSetting(cwd, "pi_ws_bind") || "127.0.0.1");
   const startupError = deps.getStartupError?.() ?? null;
   const piClients = deps.getPiClients();
 
@@ -3565,7 +3631,10 @@ export function createPidashApiRouter(deps: PidashApiDeps) {
         return;
       }
 
-      const remoteCaller = !isLoopbackAddress(remoteAddress);
+      // Honor configured pi_ws_bind: when explicitly bound non-loopback, LAN callers
+      // reaching that bind receive full peer/session/cost/telemetry data (secrets/tokens/
+      // auth.json/HMAC keys are always excluded regardless of caller).
+      const remoteCaller = loopbackOnly && !isLoopbackAddress(remoteAddress);
 
       if (pathname === "/api/discord") {
         let discordCwd: string | null = null;
@@ -3625,7 +3694,7 @@ export function createPidashApiRouter(deps: PidashApiDeps) {
           return;
         }
         case "/api/crons": {
-          sendJson(res, 200, collectCrons(cwd));
+          sendJson(res, 200, collectCrons(cwd, deps.getLiveCrons?.()));
           return;
         }
         case "/api/settings": {
@@ -3669,7 +3738,7 @@ export function createPidashApiRouter(deps: PidashApiDeps) {
           const sessionParam = url.searchParams.get("session");
           const rawSessions = Array.from(deps.getPiClients().values()).map((c) => c.session);
           const allSessions = remoteCaller
-            ? rawSessions.map((s) => sanitizeSessionForRemoteViewer(s, remoteAddress))
+            ? rawSessions.map((s) => sanitizeSessionForRemoteViewer(s, remoteAddress, listenAddress))
             : rawSessions;
           const activeSessions = allSessions.filter((s) => s.active);
 
@@ -3682,7 +3751,7 @@ export function createPidashApiRouter(deps: PidashApiDeps) {
           const peers = collectPeers(deps, projectParam, cwd);
           const tasksRes = collectTasks(cwd, sessionParam, "all", env);
           const agents = collectAgents(deps, sessionParam, cwd, { remoteCaller });
-          const crons = collectCrons(cwd);
+          const crons = collectCrons(cwd, deps.getLiveCrons?.());
           const settingsAll = collectSettings(cwd, null, null);
           const settingsOverrides = settingsAll.settings.filter((s) => s.source !== "D");
           const memory = collectMemory(cwd, deps, { remoteCaller });

@@ -329,7 +329,7 @@ describe("parentSessionId propagation & disconnect preservation (#1527)", () => 
   it("sends parentSessionId on register while ignoring null coms-identity clear for supervised peers", async () => {
     const dir = mkdtempSync(path.join(tmpdir(), "pidash-parent-sid-"));
     const server = createHttpServer((_req, res) => { res.end(JSON.stringify({ status: "ok" })); });
-    const sockets = new WebSocketServer({ server, path: "/ws/pi" });
+    const sockets = new WebSocketServer({ server, path: "/ws/peer" });
     const prevEnv = {
       PI_SUBAGENT_CHILD: process.env.PI_SUBAGENT_CHILD,
       PI_COMS_SUPERVISED_PEER: process.env.PI_COMS_SUPERVISED_PEER,
@@ -375,7 +375,11 @@ describe("parentSessionId propagation & disconnect preservation (#1527)", () => 
         timer.unref();
         sockets.on("connection", (socket) => {
           socket.on("message", (raw) => {
-            const parsed = JSON.parse(raw.toString()) as Record<string, unknown>;
+            const outer = JSON.parse(raw.toString()) as Record<string, unknown>;
+            const parsed =
+              outer.type === "event" && outer.domain === "runtime" && outer.event === "pi.frame" && outer.payload && typeof outer.payload === "object"
+                ? (outer.payload as Record<string, unknown>)
+                : outer;
             received.push(parsed);
             if (parsed.type === "register") { clearTimeout(timer); resolve(parsed); }
           });

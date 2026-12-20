@@ -133,7 +133,11 @@ function waitForFrame(sockets: WebSocketServer, predicate: (p: Record<string, un
     timer.unref();
     const attach = (socket: { on: (ev: string, fn: (raw: Buffer) => void) => void }) => {
       socket.on("message", (raw) => {
-        const parsed = JSON.parse(raw.toString()) as Record<string, unknown>;
+        const outer = JSON.parse(raw.toString()) as Record<string, unknown>;
+        const parsed =
+          outer.type === "event" && outer.domain === "runtime" && outer.event === "pi.frame" && outer.payload && typeof outer.payload === "object"
+            ? (outer.payload as Record<string, unknown>)
+            : outer;
         if (predicate(parsed)) { clearTimeout(timer); resolve(parsed); }
       });
     };
@@ -323,7 +327,7 @@ describe("pidash read-only subagent attach client (#1610)", () => {
   it("registers subagent metadata over WS and drops inbound control frames and outbound ui-requests", async () => {
     const dir = makeTempDir("pidash-subagent-ws-");
     const server = createServer((_req, res) => { res.end(JSON.stringify({ status: "ok" })); });
-    const sockets = new WebSocketServer({ server, path: "/ws/pi" });
+    const sockets = new WebSocketServer({ server, path: "/ws/peer" });
     const prevArgv = process.argv;
     const restore = saveAndSetEnv({
       PI_SUBAGENT_CHILD: "1", PI_PIDASH_DISABLE: undefined, PI_AGENT_NAME: "code-reviewer-quality", PI_SUBAGENT_NAME: "Quality Review",
@@ -350,7 +354,17 @@ describe("pidash read-only subagent attach client (#1610)", () => {
 
       const frames: Array<Record<string, unknown>> = [];
       let serverSocket: any = null;
-      sockets.on("connection", (ws) => { serverSocket = ws; ws.on("message", (raw) => frames.push(JSON.parse(raw.toString()))); });
+      sockets.on("connection", (ws) => {
+        serverSocket = ws;
+        ws.on("message", (raw) => {
+          const outer = JSON.parse(raw.toString()) as Record<string, unknown>;
+          frames.push(
+            outer.type === "event" && outer.domain === "runtime" && outer.event === "pi.frame" && outer.payload && typeof outer.payload === "object"
+              ? (outer.payload as Record<string, unknown>)
+              : outer,
+          );
+        });
+      });
       registerPidash(pi);
       const regP = waitForFrame(sockets, (p) => p.type === "register");
       const replayP = waitForFrame(sockets, (p) => p.type === "replay_complete");
@@ -361,14 +375,14 @@ describe("pidash read-only subagent attach client (#1610)", () => {
       assert.equal(reg.subagentChild, true);
       assert.equal(reg.subagentAgent, "code-reviewer-quality");
       assert.equal(reg.subagentName, "Quality Review");
-      assert.equal(reg.localhostOnly, true);
+      assert.equal(reg.localhostOnly, undefined);
       assert.equal(reg.projectRoot, "/home/dev/git/pi-config");
       assert.equal(reg.projectSlug, "home__dev__git__pi-config");
       assert.equal(reg.comsProject, undefined);
 
-      serverSocket.send(JSON.stringify({ type: "prompt", text: "hijack" }));
-      serverSocket.send(JSON.stringify({ type: "extension_ui_response", id: "u1", value: "ok" }));
-      serverSocket.send(JSON.stringify({ type: "pidash-command", command: "abort" }));
+      serverSocket.send(JSON.stringify({ type: "rpc.request", msgId: "sub-1", domain: "runtime", method: "peer.message", params: { message: { type: "prompt", text: "hijack" } } }));
+      serverSocket.send(JSON.stringify({ type: "rpc.request", msgId: "sub-2", domain: "runtime", method: "peer.message", params: { message: { type: "extension_ui_response", id: "u1", value: "ok" } } }));
+      serverSocket.send(JSON.stringify({ type: "rpc.request", msgId: "sub-3", domain: "runtime", method: "peer.message", params: { message: { type: "pidash-command", command: "abort" } } }));
       events.emit("pidash:ui-request", { type: "extension_ui_request", id: "ask-sub", method: "select", title: "No" });
       await new Promise((r) => setTimeout(r, 50));
 
@@ -400,10 +414,13 @@ describe("pidash-session-state & /api/* subagent lifecycle (#1610)", () => {
     assert.equal(fallbackSub.session.parentSessionId, "100:/repo");
     assert.equal(peerSub.session.localhostOnly, true);
     assert.equal(authorizeSupervisedPeerBrowserAccess({ targetSession: peerSub.session, remoteAddress: "192.168.1.50" }).allowed, false);
+    assert.equal(authorizeSupervisedPeerBrowserAccess({ targetSession: peerSub.session, remoteAddress: "192.168.1.50", listenAddress: "0.0.0.0" }).allowed, true);
     assert.equal(shouldDeliverSupervisedPeerBroadcast({ session: peerSub.session, remoteAddress: "192.168.1.50" }), false);
+    assert.equal(shouldDeliverSupervisedPeerBroadcast({ session: peerSub.session, remoteAddress: "192.168.1.50", listenAddress: "0.0.0.0" }), true);
     assert.equal(handlePidashBrowserWatch({ ws: { send: () => {} }, watchId: peerSub.session.sessionId, client: peerSub, remoteAddress: "192.168.1.50" }), null);
+    assert.equal(handlePidashBrowserWatch({ ws: { send: () => {} }, watchId: peerSub.session.sessionId, client: peerSub, remoteAddress: "192.168.1.50", listenAddress: "0.0.0.0" }), peerSub.session.sessionId);
 
-    // Protected session async_agent_* broadcasts (including async_agent_complete.error) are dropped for remote browsers (#1865)
+    // Loopback bind drops remote async_agent_* for protected sessions; non-loopback bind delivers full events
     const resolveSession = (sid: string) => state.sessions.get(sid)?.session;
     const asyncCompleteErr = {
       type: "async_agent_complete",
@@ -413,6 +430,7 @@ describe("pidash-session-state & /api/* subagent lifecycle (#1610)", () => {
       sessionId: "200:/repo/.worktrees/p",
     };
     assert.equal(classifyBrowserBroadcastAccess({ event: asyncCompleteErr, remoteAddress: "192.168.1.50", resolveSession }), "drop");
+    assert.equal(classifyBrowserBroadcastAccess({ event: asyncCompleteErr, remoteAddress: "192.168.1.50", listenAddress: "0.0.0.0", resolveSession }), "full");
     assert.equal(classifyBrowserBroadcastAccess({ event: asyncCompleteErr, remoteAddress: "127.0.0.1", resolveSession }), "full");
     assert.equal(
       classifyBrowserBroadcastAccess({

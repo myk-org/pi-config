@@ -179,7 +179,7 @@ describe("PiDash session container metadata", () => {
     });
     const wss = new WebSocketServer({ noServer: true });
     server.on("upgrade", (req, socket, head) => {
-      if (req.url === "/ws/pi") {
+      if (req.url === "/ws/peer") {
         wsHostHeader = String(req.headers.host || "");
         wss.handleUpgrade(req, socket, head, (ws) => wss.emit("connection", ws, req));
       } else {
@@ -196,7 +196,11 @@ describe("PiDash session container metadata", () => {
       timer.unref();
       wss.on("connection", (ws) => {
         ws.on("message", (raw) => {
-          const parsed = JSON.parse(raw.toString()) as Record<string, unknown>;
+          const outer = JSON.parse(raw.toString()) as Record<string, unknown>;
+          const parsed =
+            outer.type === "event" && outer.domain === "runtime" && outer.event === "pi.frame" && outer.payload && typeof outer.payload === "object"
+              ? (outer.payload as Record<string, unknown>)
+              : outer;
           if (parsed.type === "register") {
             clearTimeout(timer);
             resolve(parsed);
@@ -380,26 +384,25 @@ describe("PiDash container badges", () => {
   });
 });
 
-describe("PiDash extension reconnect over PI_PIDASH_BRIDGE_SOCK (#1633)", () => {
-  it("routes registerPidash through 127.0.0.1:$PI_PIDASH_PORT, skips auto-spawn, and reconnects after host rebind", async () => {
-    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-pidash-bridge-ext-"));
+describe("PiDash extension reconnect over pi-ws-server /ws/peer (#1893)", () => {
+  it("routes registerPidash through pi-ws-server /ws/peer, skips auto-spawn, and reconnects after restart", async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-pidash-ws-ext-"));
     const prevEnv: Record<string, string | undefined> = {
       PI_SUBAGENT_CHILD: process.env.PI_SUBAGENT_CHILD,
       PI_COMS_SUPERVISED_PEER: process.env.PI_COMS_SUPERVISED_PEER,
       PI_PIDASH_HOST: process.env.PI_PIDASH_HOST,
       PI_PIDASH_PORT: process.env.PI_PIDASH_PORT,
       PI_PIDASH_BRIDGE_SOCK: process.env.PI_PIDASH_BRIDGE_SOCK,
+      PI_WS_HOST: process.env.PI_WS_HOST,
+      PI_WS_PORT: process.env.PI_WS_PORT,
       PI_COMS_CONTAINER_NAME: process.env.PI_COMS_CONTAINER_NAME,
     };
 
-    const { startHostPidashBridge } = await import("../../../scripts/podman-peer-image.mjs");
-    const net = await import("node:net");
-
-    const startTarget = async (host: string, label: string) => {
+    const startTarget = async (port: number, label: string) => {
       const server: Server = createServer((req, res) => {
         if (req.url === "/api/health") {
           res.writeHead(200, { "Content-Type": "application/json" });
-          res.end(JSON.stringify({ status: "ok", label }));
+          res.end(JSON.stringify({ status: "ok", service: "pi-ws-server", label }));
           return;
         }
         res.writeHead(404);
@@ -407,13 +410,13 @@ describe("PiDash extension reconnect over PI_PIDASH_BRIDGE_SOCK (#1633)", () => 
       });
       const wss = new WebSocketServer({ noServer: true });
       server.on("upgrade", (req, socket, head) => {
-        if (req.url === "/ws/pi") {
+        if (req.url === "/ws/peer") {
           wss.handleUpgrade(req, socket, head, (ws) => wss.emit("connection", ws, req));
         } else {
           socket.destroy();
         }
       });
-      await new Promise<void>((resolve) => server.listen(0, host, resolve));
+      await new Promise<void>((resolve) => server.listen(port, "127.0.0.1", resolve));
       const addr = server.address();
       assert.ok(addr && typeof addr !== "string");
       return {
@@ -426,7 +429,11 @@ describe("PiDash extension reconnect over PI_PIDASH_BRIDGE_SOCK (#1633)", () => 
             timer.unref();
             wss.once("connection", (ws) => {
               ws.on("message", (raw) => {
-                const parsed = JSON.parse(raw.toString()) as Record<string, unknown>;
+                const outer = JSON.parse(raw.toString()) as Record<string, unknown>;
+                const parsed =
+                  outer.type === "event" && outer.domain === "runtime" && outer.event === "pi.frame" && outer.payload && typeof outer.payload === "object"
+                    ? (outer.payload as Record<string, unknown>)
+                    : outer;
                 if (parsed.type === "register") {
                   clearTimeout(timer);
                   resolve(parsed);
@@ -444,42 +451,9 @@ describe("PiDash extension reconnect over PI_PIDASH_BRIDGE_SOCK (#1633)", () => 
       };
     };
 
-    const target1 = await startTarget("127.0.0.1", "host-1");
-    let target2Host = "127.0.0.2";
-    try {
-      const probe = net.createServer();
-      await new Promise<void>((res, rej) => {
-        probe.once("error", rej);
-        probe.listen(0, "127.0.0.2", () => probe.close(() => res()));
-      });
-    } catch {
-      target2Host = "127.0.0.1";
-    }
-    const target2 = await startTarget(target2Host, "host-2");
-
-    const hostSettingsPath = path.join(tmpDir, "host-settings.json");
-    fs.writeFileSync(hostSettingsPath, JSON.stringify({ pidash_bind: "127.0.0.1", pidash_port: target1.port }));
-
-    const bridge = await startHostPidashBridge(target1.port, {
-      globalSettingsPath: hostSettingsPath,
-      env: {},
-    });
-    const containerProxy = net.createServer((localSock) => {
-      const uds = net.connect(bridge.socketPath);
-      const done = () => {
-        if (!localSock.destroyed) localSock.destroy();
-        if (!uds.destroyed) uds.destroy();
-      };
-      localSock.on("error", done);
-      uds.on("error", done);
-      localSock.on("close", done);
-      uds.on("close", done);
-      localSock.pipe(uds);
-      uds.pipe(localSock);
-    });
-    await new Promise<void>((r) => containerProxy.listen(0, "127.0.0.1", r));
-    const proxyAddr = containerProxy.address();
-    assert.ok(proxyAddr && typeof proxyAddr !== "string");
+    const target1 = await startTarget(0, "hub-1");
+    const hubPort = target1.port;
+    let target2: Awaited<ReturnType<typeof startTarget>> | null = null;
 
     const handlers = new Map<string, Array<(event: unknown, ctx: unknown) => void>>();
     const pi = {
@@ -496,17 +470,15 @@ describe("PiDash extension reconnect over PI_PIDASH_BRIDGE_SOCK (#1633)", () => 
 
     let spawnCalls = 0;
     try {
-      // Container's local settings disagree on port/bind — PI_PIDASH_BRIDGE_SOCK must pin to 127.0.0.1:$PI_PIDASH_PORT.
       const containerGlobalSettings = path.join(tmpDir, "container-global.json");
-      fs.writeFileSync(containerGlobalSettings, JSON.stringify({ pidash_bind: "192.0.2.99", pidash_port: 19999 }));
+      fs.writeFileSync(containerGlobalSettings, JSON.stringify({ pi_ws_bind: "192.0.2.99", pidash_port: 19999 }));
       setGlobalSettingsPath(containerGlobalSettings);
       clearSettingsCache();
 
       delete process.env.PI_SUBAGENT_CHILD;
       process.env.PI_COMS_SUPERVISED_PEER = "1";
-      process.env.PI_PIDASH_HOST = "127.0.0.1";
-      process.env.PI_PIDASH_PORT = String(proxyAddr.port);
-      process.env.PI_PIDASH_BRIDGE_SOCK = bridge.socketPath;
+      process.env.PI_WS_HOST = "127.0.0.1";
+      process.env.PI_WS_PORT = String(hubPort);
       process.env.PI_COMS_CONTAINER_NAME = "pi-peer-demo-bridge-12345678";
 
       registerPidash(pi, {
@@ -530,10 +502,10 @@ describe("PiDash extension reconnect over PI_PIDASH_BRIDGE_SOCK (#1633)", () => 
       assert.equal(reg1.containerName, "pi-peer-demo-bridge-12345678");
       assert.equal(spawnCalls, 0);
 
-      // Rebind host PiDash to target2 (different bind & port) and close target1 — extension reconnects via bridge!
-      const reg2Promise = target2.waitRegister();
-      fs.writeFileSync(hostSettingsPath, JSON.stringify({ pidash_bind: target2Host, pidash_port: target2.port }));
+      // Restart pi-ws-server on the same port — extension reconnects via /ws/peer!
       await target1.close();
+      target2 = await startTarget(hubPort, "hub-2");
+      const reg2Promise = target2.waitRegister();
 
       // Trigger immediate reconnect via tool_result (same mechanism as live peer turn)
       for (const h of handlers.get("tool_result") ?? []) h({}, ctx);
@@ -549,22 +521,20 @@ describe("PiDash extension reconnect over PI_PIDASH_BRIDGE_SOCK (#1633)", () => 
       }
       setGlobalSettingsPath(null);
       clearSettingsCache();
-      await new Promise<void>((r) => containerProxy.close(() => r()));
-      bridge.close();
       await target1.close().catch(() => {});
-      await target2.close().catch(() => {});
+      await target2?.close().catch(() => {});
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
   });
 
-  it("never auto-spawns a local pidash daemon in TUI mode when PI_PIDASH_BRIDGE_SOCK is set", async () => {
-    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-pidash-bridge-nospawn-"));
+  it("never auto-spawns a local pidash daemon in TUI mode when PI_COMS_CONTAINER_NAME is set", async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-pidash-container-nospawn-"));
     const prevEnv: Record<string, string | undefined> = {
       PI_SUBAGENT_CHILD: process.env.PI_SUBAGENT_CHILD,
       PI_COMS_SUPERVISED_PEER: process.env.PI_COMS_SUPERVISED_PEER,
       PI_PIDASH_HOST: process.env.PI_PIDASH_HOST,
       PI_PIDASH_PORT: process.env.PI_PIDASH_PORT,
-      PI_PIDASH_BRIDGE_SOCK: process.env.PI_PIDASH_BRIDGE_SOCK,
+      PI_COMS_CONTAINER_NAME: process.env.PI_COMS_CONTAINER_NAME,
     };
     const handlers = new Map<string, Array<(event: unknown, ctx: unknown) => void>>();
     const pi = {
@@ -587,7 +557,7 @@ describe("PiDash extension reconnect over PI_PIDASH_BRIDGE_SOCK (#1633)", () => 
       delete process.env.PI_COMS_SUPERVISED_PEER;
       process.env.PI_PIDASH_HOST = "127.0.0.1";
       process.env.PI_PIDASH_PORT = "19190";
-      process.env.PI_PIDASH_BRIDGE_SOCK = "/opt/pidash-bridge/bridge.sock";
+      process.env.PI_COMS_CONTAINER_NAME = "pi-peer-demo-worker-12345678";
 
       registerPidash(pi, {
         probeHealthFn: async () => false,
