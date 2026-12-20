@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { ExternalLink, GitBranch, GitFork, Brain, Bot, Check, ChevronDown, Folder, ListTodo, Radio, Database, Plug, Settings2, Archive, MessageSquareText, BarChart3 } from "lucide-react";
 import { Popover, PopoverContent, PopoverTrigger } from "@ui/popover";
+import { CopyButton } from "@/components/CopyButton";
 import { cn } from "@/lib/utils";
 import type { SessionInfo, TokenUsage } from "@/types";
 import type { PanelTab } from "@/components/SidePanel";
@@ -72,6 +73,20 @@ export function buildPidiffUrl(
 
 
 
+interface DaemonPiWsInfo {
+  running: boolean;
+  healthy: boolean;
+  status: string;
+  port: number | null;
+  bind: string;
+  pid: number | null;
+  sessions: number;
+  peers: number;
+  clients: number;
+  protocolVersion: number | null;
+  url: string | null;
+}
+
 export function InfoBar({ session, model, tokens, send, onMessage, activePanel, onOpenPanel, onCompact }: Props) {
   const inactive = !session.active;
   const isReadOnlySubagent = session.subagentChild === true;
@@ -103,6 +118,8 @@ export function InfoBar({ session, model, tokens, send, onMessage, activePanel, 
   } | null>(null);
   const [daemonPidiffBind, setDaemonPidiffBind] = useState<string | null>(null);
   const [daemonLanHost, setDaemonLanHost] = useState<string | null>(null);
+  const [daemonPiWs, setDaemonPiWs] = useState<DaemonPiWsInfo | null>(null);
+  const [piWsOpen, setPiWsOpen] = useState(false);
   const browserHostname = typeof window !== "undefined" ? window.location?.hostname : undefined;
   const lastDaemonFetchAtRef = useRef<number>(0);
   const daemonFetchSeqRef = useRef<number>(0);
@@ -145,6 +162,24 @@ export function InfoBar({ session, model, tokens, send, onMessage, activePanel, 
         const pd = data?.pidiff;
         setDaemonPidiffBind(typeof pd?.bind === "string" && pd.bind ? pd.bind : null);
         setDaemonLanHost(typeof data?.lanHost === "string" && data.lanHost ? data.lanHost : null);
+        const ws = data?.piWs;
+        if (ws && typeof ws === "object") {
+          setDaemonPiWs({
+            running: Boolean(ws.running),
+            healthy: Boolean(ws.healthy),
+            status: typeof ws.status === "string" ? ws.status : ws.running ? "ok" : "stopped",
+            port: typeof ws.port === "number" ? ws.port : null,
+            bind: typeof ws.bind === "string" ? ws.bind : "127.0.0.1",
+            pid: typeof ws.pid === "number" ? ws.pid : null,
+            sessions: typeof ws.sessions === "number" ? ws.sessions : 0,
+            peers: typeof ws.peers === "number" ? ws.peers : 0,
+            clients: typeof ws.clients === "number" ? ws.clients : 0,
+            protocolVersion: typeof ws.protocolVersion === "number" ? ws.protocolVersion : null,
+            url: typeof ws.url === "string" ? ws.url : null,
+          });
+        } else {
+          setDaemonPiWs(null);
+        }
       })
       .catch(() => {
         if (!mountedRef.current || seq !== daemonFetchSeqRef.current) return;
@@ -153,6 +188,7 @@ export function InfoBar({ session, model, tokens, send, onMessage, activePanel, 
         setDaemonStatuspageAutoRefresh(null);
         setDaemonPidiffBind(null);
         setDaemonLanHost(null);
+        setDaemonPiWs(null);
       });
   }, [session.cwd]);
 
@@ -868,6 +904,72 @@ export function InfoBar({ session, model, tokens, send, onMessage, activePanel, 
           >
             status <ExternalLink className="h-3 w-3" />
           </a>
+        )}
+
+        {/* pi-ws-server control-plane hub status — collapsed by default, details + Copy in popover (#1889). */}
+        {daemonPiWs && (
+          <div
+            data-testid="pidash-piws-status"
+            className={cn("relative inline-block shrink-0", !pidiffUrl && !statuspageUrl && "border-l border-border pl-2.5")}
+            title={`pi-ws-server: ${daemonPiWs.running ? `running on ${daemonPiWs.bind}:${daemonPiWs.port}` : "stopped"}`}
+          >
+            <Popover
+              open={piWsOpen}
+              onOpenChange={(next) => {
+                setPiWsOpen(next);
+                if (next) fetchDaemons({ minIntervalMs: 1500 });
+              }}
+            >
+              <PopoverTrigger
+                className={cn(
+                  "inline-flex items-center gap-1 text-xs cursor-pointer hover:text-foreground transition-colors",
+                  daemonPiWs.running ? "text-emerald-600 dark:text-emerald-400" : "text-muted-foreground/75",
+                )}
+              >
+                <span aria-hidden="true">{daemonPiWs.running ? "●" : "○"}</span>
+                <span>ws{daemonPiWs.running ? ` · ${daemonPiWs.sessions}` : ""}</span>
+              </PopoverTrigger>
+              <PopoverContent className="w-72 whitespace-normal bg-popover text-popover-foreground border border-border shadow-xl">
+                <div data-testid="pidash-piws-popover" className="text-xs space-y-2">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="font-bold text-foreground">pi-ws-server</span>
+                    <div className="flex items-center gap-1.5">
+                      <span
+                        className={cn(
+                          "px-1.5 py-0.5 rounded text-[10px] font-medium",
+                          daemonPiWs.running
+                            ? "bg-emerald-500/15 text-emerald-600 dark:text-emerald-400"
+                            : "bg-muted text-muted-foreground",
+                        )}
+                      >
+                        {daemonPiWs.running ? "running" : "stopped"}
+                      </span>
+                      <CopyButton
+                        text={JSON.stringify(daemonPiWs, null, 2)}
+                        label="Copy"
+                        title="Copy pi-ws-server status JSON"
+                      />
+                    </div>
+                  </div>
+                  <div className="space-y-1 text-[11px] font-mono text-muted-foreground break-all">
+                    <div>bind: <span className="text-foreground">{daemonPiWs.bind}</span></div>
+                    <div>port: <span className="text-foreground">{daemonPiWs.port ?? "—"}</span></div>
+                    {daemonPiWs.url && (
+                      <div>url: <span className="text-foreground">{daemonPiWs.url}</span></div>
+                    )}
+                    <div>
+                      sessions: <span className="text-foreground">{daemonPiWs.sessions}</span>
+                      {" · "}peers: <span className="text-foreground">{daemonPiWs.peers}</span>
+                      {" · "}clients: <span className="text-foreground">{daemonPiWs.clients}</span>
+                    </div>
+                    {daemonPiWs.protocolVersion !== null && (
+                      <div>protocol: <span className="text-foreground">v{daemonPiWs.protocolVersion}</span></div>
+                    )}
+                  </div>
+                </div>
+              </PopoverContent>
+            </Popover>
+          </div>
         )}
 
         {/* AFK mode indicator (#1540, #1784) — mount only when session AFK mode is active. */}

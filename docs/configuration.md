@@ -568,6 +568,22 @@ See [Using the Web Dashboard](using-the-web-dashboard.html) for details.
 }
 ```
 
+### `pi_ws_port` and `pi_ws_bind`
+
+| Parameter | Type | Default | Environment variable | Scope | Description |
+|---|---|---|---|---|---|
+| `pi_ws_port` | integer | `19192` | `PI_WS_PORT` | Project | HTTP and WebSocket port for the `pi-ws-server` control-plane hub daemon. |
+| `pi_ws_bind` | string | `"127.0.0.1"` | `PI_WS_BIND` | Global-only | Listen address for `pi-ws-server.ts` (IPv4, IPv6, or wildcard such as `127.0.0.1`, `0.0.0.0`, `::1`, `::`, or a specific interface IP). |
+
+> **Note:** Only valid IPv4/IPv6/wildcard addresses (no whitespace or control characters) are accepted for `pi_ws_bind`, which is `global_only` (stored in `~/.pi/pi-config-settings.json`, ignored in project scope). Changing either key via `/pi-config-settings` or `settings_set` auto-restarts the `pi-ws-server` daemon on the new port/bind in interactive sessions. See [Daemon and WebSockets](daemon-and-websockets.html) for the hub's endpoints and token auth.
+
+```json
+{
+  "pi_ws_port": 19192,
+  "pi_ws_bind": "127.0.0.1"
+}
+```
+
 ### `statuspage_refresh_interval_minutes`
 
 | Parameter | Type | Default | Environment variable | Scope | Description |

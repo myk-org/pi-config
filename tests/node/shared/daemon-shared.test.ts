@@ -3,6 +3,7 @@ import { EventEmitter } from "node:events";
 import { readFileSync, rmSync, writeFileSync } from "node:fs";
 import * as path from "node:path";
 import { describe, it } from "node:test";
+import { WebSocket } from "ws";
 import { createAsyncDebugLogWriter, createDaemonServer, resolveUiDir } from "../../../scripts/daemon-shared.ts";
 import { buildUiDist } from "../../../scripts/serve-ui.ts";
 import { makeTempDir } from "../helpers/temp-dirs.js";
@@ -60,6 +61,40 @@ describe("daemon browser fanout helpers (#1265, #1283)", () => {
     daemon.broadcastToBrowsers('{"broadcast":1}');
     assert.deepEqual(receivedA, ['{"type":"ping"}', '{"broadcast":1}']);
     assert.deepEqual(receivedB, ['{"raw":true}', '{"broadcast":1}']);
+  });
+
+  it("stop() terminates connected /ws/pi peers without hanging", async () => {
+    const daemon = createDaemonServer({
+      port: 0,
+      uiDir: "/nonexistent",
+      uiName: "test",
+      log: () => {},
+      registerSignalHandlers: false,
+      onPiMessage: () => {},
+      onPiClose: () => {},
+    });
+
+    await new Promise<void>((resolve) => daemon.start(resolve));
+    const ws = new WebSocket(`ws://127.0.0.1:${daemon.getPort()}/ws/pi`);
+    try {
+      await new Promise<void>((resolve, reject) => {
+        ws.once("open", () => resolve());
+        ws.once("error", reject);
+      });
+      assert.equal(daemon.piWss?.clients.size, 1);
+
+      const closed = new Promise<void>((resolve) => ws.once("close", () => resolve()));
+      await Promise.race([
+        daemon.stop(),
+        new Promise<never>((_, reject) =>
+          setTimeout(() => reject(new Error("daemon.stop() hung with connected /ws/pi peer")), 2_000),
+        ),
+      ]);
+      await closed;
+      assert.equal(daemon.piWss?.clients.size, 0);
+    } finally {
+      try { ws.terminate(); } catch {}
+    }
   });
 });
 
@@ -224,6 +259,21 @@ describe("createAsyncDebugLogWriter", () => {
       }
       assert.ok(Date.now() - start < 500);
       assert.equal(stalled.writableEnded, true);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("rotates the debug log to .1 when written bytes exceed maxBytes", async () => {
+    const dir = makeTempDir("dbg-log-rotate-");
+    const logPath = path.join(dir, "debug.log");
+    try {
+      const writer = createAsyncDebugLogWriter(logPath, () => {}, { maxBytes: 24 });
+      writer.write("first-line-12345678\n"); // 20 bytes
+      writer.write("second-line-1234567\n"); // exceeds 24 -> rotates first to .1
+      await writer.flush(2000);
+      assert.equal(readFileSync(`${logPath}.1`, "utf-8"), "first-line-12345678\n");
+      assert.equal(readFileSync(logPath, "utf-8"), "second-line-1234567\n");
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

@@ -688,6 +688,9 @@ copy_glob "$PI_PKG_DIR/extensions/pidiff" "$REPO_DIR"/extensions/pidiff/*.ts
 # Pi-tasks (owned task system)
 copy_glob "$PI_PKG_DIR/extensions/pitasks" "$REPO_DIR"/extensions/pitasks/*.ts
 
+# WS Hub (pi-ws-server lifecycle & peer client)
+copy_glob "$PI_PKG_DIR/extensions/ws-hub" "$REPO_DIR"/extensions/ws-hub/*.ts
+
 # Reload flag (agent-triggered extension reload)
 copy_glob "$PI_PKG_DIR/extensions/reload-flag" "$REPO_DIR"/extensions/reload-flag/*.ts
 
@@ -718,20 +721,41 @@ copy_glob "$PI_PKG_DIR/scripts" \
 if [ -d "$REPO_DIR/scripts/statuspage" ]; then
   copy_glob "$PI_PKG_DIR/scripts/statuspage" "$REPO_DIR"/scripts/statuspage/*
 fi
+# WS Hub daemon modules (scripts/pi-ws-server.ts imports these; the server
+# itself is covered by the scripts/*.ts glob above)
+copy_glob "$PI_PKG_DIR/scripts/ws-hub" "$REPO_DIR"/scripts/ws-hub/*.ts
 rm -f -- "$PI_PKG_DIR/scripts/symlink-cli-specialists.sh"
 
 # Prune after copying, so the comparison sees the final source state.
 for dir in orchestrator coms acpx-provider cli-provider providers \
-           openai-compatible-discovery image-gen pidash pidiff pitasks reload-flag statuspage shared; do
+           openai-compatible-discovery image-gen pidash pidiff pitasks ws-hub reload-flag statuspage shared; do
   [ -d "$REPO_DIR/extensions/$dir" ] || rm -rf -- "$PI_PKG_DIR/extensions/$dir"
   prune_ts "$PI_PKG_DIR/extensions/$dir" "$REPO_DIR/extensions/$dir"
 done
 rm -rf -- "$PI_PKG_DIR/extensions/litellm-discovery"
+prune_ts "$PI_PKG_DIR/scripts/ws-hub" "$REPO_DIR/scripts/ws-hub"
 
 # Restart the host statuspage_server.py so it serves the freshly deployed
 # sources. Runs BEFORE the reload-flag block so it also fires when
 # deploy-all.sh invokes us mid-sequence with RELOAD_FLAG_DEFERRED=1.
 restart_host_statuspage
+
+# Stop any pi-ws-server.ts running from this package so sessions respawn it
+# (with the fresh sources) on their next reload. Matching the resolved package
+# path leaves daemons from other checkouts alone, and no match is not an
+# error. Sleep only after a kill so no-match deploys don't pay the wait.
+echo "Restarting pi-ws-server for $PI_PKG_DIR..."
+WS_SERVER_SCRIPT="$RESOLVED_PKG_DIR/scripts/pi-ws-server.ts"
+ws_killed=0
+while IFS= read -r pid; do
+  if [ -n "$pid" ] && [ "$pid" != "$$" ]; then
+    kill "$pid" 2>/dev/null || true
+    ws_killed=1
+  fi
+done < <(ps -eo pid=,args= | awk -v target="$WS_SERVER_SCRIPT" '$2 ~ /(^|\/)node$/ && index($0, target) > 0 { print $1 }')
+if [ "$ws_killed" -eq 1 ]; then
+  sleep 1
+fi
 
 # Ask a live pi session in this checkout to reload its extensions.
 # Skipped when deploy-all.sh runs us mid-sequence — it touches the flag at the

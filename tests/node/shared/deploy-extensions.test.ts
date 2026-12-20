@@ -126,6 +126,46 @@ describe("development/deploy-extensions.sh copy_glob and target guards", () => {
     assert.equal(existsSync(join(fixture.pkgDir, "extensions", "shared", "ui")), false);
   });
 
+  it("deploys ws-hub extension files into the installed package", () => {
+    const fixture = createDeployFixture();
+    mkdirSync(join(fixture.repoDir, "extensions", "ws-hub"));
+    writeFileSync(join(fixture.repoDir, "extensions", "ws-hub", "index.ts"), "// ws-hub ext\n", "utf8");
+
+    const res = runDeploy(fixture);
+    assert.equal(res.status, 0, res.stderr || res.stdout);
+    assert.equal(readFileSync(join(fixture.pkgDir, "extensions", "ws-hub", "index.ts"), "utf8"), "// ws-hub ext\n");
+  });
+
+  it("deploys pi-ws-server daemon scripts into the installed package", () => {
+    const fixture = createDeployFixture();
+    const hubSrc = join(fixture.repoDir, "scripts", "ws-hub");
+    mkdirSync(hubSrc, { recursive: true });
+    writeFileSync(join(hubSrc, "hub.ts"), "// hub\n", "utf8");
+    writeFileSync(join(fixture.repoDir, "scripts", "pi-ws-server.ts"), "// ws server\n", "utf8");
+
+    const res = runDeploy(fixture);
+    assert.equal(res.status, 0, res.stderr || res.stdout);
+    assert.equal(readFileSync(join(fixture.pkgDir, "scripts", "pi-ws-server.ts"), "utf8"), "// ws server\n");
+    assert.equal(readFileSync(join(fixture.pkgDir, "scripts", "ws-hub", "hub.ts"), "utf8"), "// hub\n");
+  });
+
+  it("prunes stale .ts files from ws-hub install directories during deploy", () => {
+    const fixture = createDeployFixture();
+    mkdirSync(join(fixture.repoDir, "extensions", "ws-hub"));
+    writeFileSync(join(fixture.repoDir, "extensions", "ws-hub", "index.ts"), "// ws-hub ext\n", "utf8");
+    mkdirSync(join(fixture.repoDir, "scripts", "ws-hub"), { recursive: true });
+    writeFileSync(join(fixture.repoDir, "scripts", "ws-hub", "hub.ts"), "// hub\n", "utf8");
+    mkdirSync(join(fixture.pkgDir, "extensions", "ws-hub"));
+    writeFileSync(join(fixture.pkgDir, "extensions", "ws-hub", "stale.ts"), "// stale\n", "utf8");
+    mkdirSync(join(fixture.pkgDir, "scripts", "ws-hub"), { recursive: true });
+    writeFileSync(join(fixture.pkgDir, "scripts", "ws-hub", "stale.ts"), "// stale\n", "utf8");
+
+    const res = runDeploy(fixture);
+    assert.equal(res.status, 0, res.stderr || res.stdout);
+    assert.equal(existsSync(join(fixture.pkgDir, "extensions", "ws-hub", "stale.ts")), false);
+    assert.equal(existsSync(join(fixture.pkgDir, "scripts", "ws-hub", "stale.ts")), false);
+  });
+
   it("refuses to deploy when PI_PKG_DIR resolves to a git worktree", () => {
     const fixture = createDeployFixture();
     writeFileSync(join(fixture.pkgDir, ".git"), "gitdir: /tmp/fake-worktree\n", "utf8");

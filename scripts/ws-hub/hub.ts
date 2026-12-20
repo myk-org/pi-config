@@ -1,0 +1,1081 @@
+/**
+ * Pluggable domain handler registry, RPC router, and event broadcaster for `pi-ws-server`.
+ *
+ * Zero `@earendil-works/*` or `typebox` runtime imports.
+ */
+
+import * as crypto from "node:crypto";
+import type { IncomingMessage, ServerResponse } from "node:http";
+import * as os from "node:os";
+import * as path from "node:path";
+import { createLogger } from "../../extensions/shared/logger.ts";
+import {
+  MAX_WS_HUB_FRAME_BYTES,
+  WS_HUB_PROTOCOL_VERSION,
+  parseWsHubMessage,
+  redactSessionForRemote,
+  type WsHubDomain,
+  type WsHubEventMessage,
+  type WsHubHelloMessage,
+  type WsHubMessage,
+  type WsHubRole,
+  type WsHubRpcRequestMessage,
+  type WsHubRpcResponseMessage,
+  type WsHubSessionPatch,
+  type WsHubSessionRecord,
+} from "../../extensions/shared/ws-hub-protocol.ts";
+import type { WsHubTokenMetadata } from "./auth.ts";
+
+const log = createLogger("pi-ws-hub");
+
+const DEFAULT_RPC_TIMEOUT_MS = 15_000;
+const MAX_RPC_TIMEOUT_MS = 60_000;
+const MAX_CONFIRM_RPC_TIMEOUT_MS = 360_000;
+const WS_OPEN = 1;
+
+export interface WsHubSocketLike {
+  readyState: number;
+  send(data: string): void;
+  close(code?: number, reason?: string): void;
+  terminate?(): void;
+  on(event: string, listener: (...args: any[]) => void): void;
+}
+
+export interface WsHubConnectionMeta {
+  remoteCaller: boolean;
+  isLoopback?: boolean;
+  token?: WsHubTokenMetadata | null;
+  remoteAddress?: string;
+}
+
+export interface WsHubEventInput {
+  domain: WsHubDomain;
+  event: string;
+  sessionId?: string;
+  payload?: unknown;
+  ts?: string;
+  /**
+   * Optional per-client delivery/redaction hook for non-loopback subscribers.
+   * When omitted, remote callers receive `redactPayloadForRemote(payload)`.
+   */
+  filterForClient?: (meta: WsHubConnectionMeta) => "full" | "drop" | { payload: unknown };
+}
+
+export interface WsHubForwardRpcOptions {
+  domain: WsHubDomain;
+  method: string;
+  params?: Record<string, unknown>;
+  timeoutMs?: number;
+}
+
+export interface WsHubForwardRpcInput {
+  domain: WsHubDomain;
+  method: string;
+  params?: Record<string, unknown>;
+  timeoutMs?: number;
+}
+
+export interface WsHubRpcContext {
+  callerRole: WsHubRole;
+  callerSessionId?: string;
+  callerConnId?: string;
+  remoteCaller: boolean;
+  token?: WsHubTokenMetadata | null;
+  broadcastEvent: (ev: WsHubEventInput) => void;
+  callPeerRpc: <T = unknown>(
+    targetSessionId: string,
+    domain: WsHubDomain,
+    method: string,
+    params?: Record<string, unknown>,
+    opts?: { timeoutMs?: number },
+  ) => Promise<T>;
+  forwardToPeer: <T = unknown>(targetSessionId: string, req: WsHubForwardRpcInput) => Promise<T>;
+}
+
+export interface WsHubEventContext {
+  callerRole: WsHubRole;
+  callerSessionId?: string;
+  callerConnId?: string;
+  remoteCaller: boolean;
+  token?: WsHubTokenMetadata | null;
+}
+
+export interface WsHubHttpContext {
+  remoteCaller: boolean;
+  token?: WsHubTokenMetadata | null;
+}
+
+export interface WsHubDomainHandler {
+  readonly domain: WsHubDomain;
+  onRpc?(ctx: WsHubRpcContext, req: WsHubRpcRequestMessage): Promise<unknown> | unknown;
+  /** Return `true` to indicate the handler handled broadcasting and suppress raw hub echo. */
+  onEvent?(ctx: WsHubEventContext, ev: WsHubEventMessage): boolean | void;
+  onPeerHello?(session: WsHubSessionRecord, meta?: WsHubConnectionMeta): void;
+  onSessionUpdate?(sessionId: string, patch: WsHubSessionPatch): void;
+  onPeerDisconnect?(sessionId: string): void;
+  onClientDisconnect?(connId: string): void;
+  redactEventPayload?(payload: unknown): unknown;
+  getStatusSnapshot?(ctx: { remoteCaller: boolean }): unknown;
+  close?(): void;
+  onHttpRoute?(
+    url: URL,
+    req: IncomingMessage,
+    res: ServerResponse,
+    ctx: WsHubHttpContext,
+  ): boolean | Promise<boolean>;
+}
+
+export interface WsHubOptions {
+  serverId?: string;
+  defaultRpcTimeoutMs?: number;
+  maxRpcTimeoutMs?: number;
+}
+
+interface PeerConn {
+  connId: string;
+  ws: WsHubSocketLike;
+  meta: WsHubConnectionMeta;
+  sessionId: string | null;
+}
+
+interface ClientConn {
+  connId: string;
+  ws: WsHubSocketLike;
+  meta: WsHubConnectionMeta;
+}
+
+interface HubPendingRpc {
+  callerWs?: WsHubSocketLike;
+  targetSessionId: string;
+  resolve: (value: unknown) => void;
+  reject: (err: Error & { code?: string }) => void;
+  timer: ReturnType<typeof setTimeout>;
+}
+
+export interface WsHub {
+  readonly serverId: string;
+  registerHandler(handler: WsHubDomainHandler): void;
+  getDomains(): WsHubDomain[];
+  getDomainSnapshots(ctx: { remoteCaller: boolean }): Record<string, unknown>;
+  attachPeerSocket(ws: WsHubSocketLike, meta: WsHubConnectionMeta): void;
+  attachClientSocket(ws: WsHubSocketLike, meta: WsHubConnectionMeta): void;
+  broadcastEvent(ev: WsHubEventInput): void;
+  sendEventToPeer(sessionId: string, ev: WsHubEventInput): boolean;
+  broadcastEventToPeers(ev: WsHubEventInput, opts?: { excludeSessionId?: string }): void;
+  callPeerRpc<T = unknown>(
+    targetSessionId: string,
+    domain: WsHubDomain,
+    method: string,
+    params?: Record<string, unknown>,
+    opts?: { timeoutMs?: number },
+  ): Promise<T>;
+  invokePeerRpc<T = unknown>(
+    targetSessionId: string,
+    domain: WsHubDomain,
+    method: string,
+    params?: Record<string, unknown>,
+    timeoutMs?: number,
+  ): Promise<T>;
+  forwardToPeer<T = unknown>(targetSessionId: string, req: WsHubForwardRpcInput): Promise<T>;
+  hasPeer(sessionId: string): boolean;
+  isPeerConnected(sessionId: string): boolean;
+  getPeerSessionIds(): string[];
+  handleHttpRoute(url: URL, req: IncomingMessage, res: ServerResponse, ctx: WsHubHttpContext): Promise<boolean>;
+  getPeerCount(): number;
+  getClientCount(): number;
+  close(): void;
+}
+
+function safeSend(ws: WsHubSocketLike, msg: WsHubMessage): boolean {
+  if (ws.readyState !== WS_OPEN) return false;
+  try {
+    ws.send(JSON.stringify(msg));
+    return true;
+  } catch (err: any) {
+    log.debug("ws_hub_socket_send_failed", { type: msg.type, error: err?.message ?? String(err) });
+    return false;
+  }
+}
+
+function isSessionRecordLike(v: unknown): v is WsHubSessionRecord {
+  if (!v || typeof v !== "object" || Array.isArray(v)) return false;
+  const r = v as Record<string, unknown>;
+  return (
+    typeof r.sessionId === "string" &&
+    typeof r.project === "string" &&
+    typeof r.cwd === "string" &&
+    typeof r.machine === "string"
+  );
+}
+
+function redactPatchForRemote(patch: Record<string, unknown>): Record<string, unknown> {
+  let changed = false;
+  const next: Record<string, unknown> = { ...patch };
+  if (typeof next.cwd === "string") {
+    const trimmed = next.cwd.replace(/[\\/]+$/, "");
+    next.cwd = trimmed ? path.posix.basename(trimmed.replaceAll("\\", "/")) || "." : "";
+    changed = true;
+  }
+  if ("pid" in next) {
+    delete next.pid;
+    changed = true;
+  }
+  if ("machine" in next) {
+    delete next.machine;
+    changed = true;
+  }
+  return changed ? next : patch;
+}
+
+function redactPayloadForRemote(payload: unknown): unknown {
+  if (!payload || typeof payload !== "object") return payload;
+  if (isSessionRecordLike(payload)) {
+    return redactSessionForRemote(payload);
+  }
+  if (Array.isArray(payload)) {
+    return payload.map((item) => (isSessionRecordLike(item) ? redactSessionForRemote(item) : item));
+  }
+  const obj = payload as Record<string, unknown>;
+  let changed = false;
+  const next: Record<string, unknown> = { ...obj };
+  if (isSessionRecordLike(obj.session)) {
+    next.session = redactSessionForRemote(obj.session);
+    changed = true;
+  }
+  if (obj.patch && typeof obj.patch === "object" && !Array.isArray(obj.patch)) {
+    const redactedPatch = redactPatchForRemote(obj.patch as Record<string, unknown>);
+    if (redactedPatch !== obj.patch) {
+      next.patch = redactedPatch;
+      changed = true;
+    }
+  }
+  if (Array.isArray(obj.sessions)) {
+    next.sessions = obj.sessions.map((item) => (isSessionRecordLike(item) ? redactSessionForRemote(item) : item));
+    changed = true;
+  }
+  if (Array.isArray(obj.peers)) {
+    next.peers = obj.peers.map((item) => (isSessionRecordLike(item) ? redactSessionForRemote(item) : item));
+    changed = true;
+  }
+  return changed ? next : payload;
+}
+
+function canReplaceExistingPeer(
+  existing: PeerConn,
+  incomingMeta: WsHubConnectionMeta,
+  sessionId: string,
+): boolean {
+  const existingToken = existing.meta.token ?? null;
+  const incomingToken = incomingMeta.token ?? null;
+  if (incomingToken?.sessionId === sessionId) return true;
+  if (existingToken && incomingToken && existingToken.tokenId === incomingToken.tokenId) {
+    return true;
+  }
+  const existingLoopback = (existing.meta.isLoopback ?? !existing.meta.remoteCaller) && !existingToken;
+  const incomingLoopback = (incomingMeta.isLoopback ?? !incomingMeta.remoteCaller) && !incomingToken;
+  return existingLoopback && incomingLoopback;
+}
+
+function buildSessionRecord(msg: WsHubHelloMessage, meta: WsHubConnectionMeta): WsHubSessionRecord {
+  const nowIso = new Date().toISOString();
+  return {
+    sessionId: msg.sessionId,
+    project: msg.project,
+    cwd: msg.cwd,
+    ...(msg.cname !== undefined ? { cname: msg.cname } : {}),
+    ...(msg.purpose !== undefined ? { purpose: msg.purpose } : {}),
+    machine: meta.token?.machine || msg.machine || os.hostname(),
+    backend: msg.backend ?? "native",
+    supervised: Boolean(msg.supervised),
+    ...(msg.pid !== undefined ? { pid: msg.pid } : {}),
+    ...(msg.branch !== undefined ? { branch: msg.branch } : {}),
+    ...(msg.model !== undefined ? { model: msg.model } : {}),
+    ...(msg.subagentChild === true ? { subagentChild: true } : {}),
+    ...(msg.parentSessionId !== undefined ? { parentSessionId: msg.parentSessionId } : {}),
+    ...(msg.subagentAgent !== undefined ? { subagentAgent: msg.subagentAgent } : {}),
+    ...(msg.subagentName !== undefined ? { subagentName: msg.subagentName } : {}),
+    status: "idle",
+    capabilities: msg.capabilities && msg.capabilities.length > 0 ? [...msg.capabilities] : ["session"],
+    connectedAt: nowIso,
+    lastSeenAt: nowIso,
+  };
+}
+
+export function createWsHub(opts: WsHubOptions = {}): WsHub {
+  const serverId = opts.serverId ?? `pi-ws-${crypto.randomBytes(4).toString("hex")}`;
+  const defaultRpcTimeoutMs = opts.defaultRpcTimeoutMs ?? DEFAULT_RPC_TIMEOUT_MS;
+  const maxRpcTimeoutMs = opts.maxRpcTimeoutMs ?? MAX_RPC_TIMEOUT_MS;
+
+  const handlers = new Map<WsHubDomain, WsHubDomainHandler>();
+  const peers = new Map<string, PeerConn>();
+  const allPeerSockets = new Set<PeerConn>();
+  const clients = new Set<ClientConn>();
+  const hubPendingRpcs = new Map<string, HubPendingRpc>();
+
+  function makeRpcError(code: string, message: string): Error & { code: string } {
+    const err = new Error(message) as Error & { code: string };
+    err.code = code;
+    return err;
+  }
+
+  function getDomains(): WsHubDomain[] {
+    return Array.from(handlers.keys());
+  }
+
+  function getDomainSnapshots(ctx: { remoteCaller: boolean }): Record<string, unknown> {
+    const out: Record<string, unknown> = {};
+    for (const handler of handlers.values()) {
+      if (!handler.getStatusSnapshot) continue;
+      try {
+        out[handler.domain] = handler.getStatusSnapshot(ctx);
+      } catch (err: any) {
+        log.warn("ws_hub_domain_snapshot_error", {
+          domain: handler.domain,
+          error: err?.message ?? String(err),
+        });
+      }
+    }
+    return out;
+  }
+
+  function makeEventMessage(ev: WsHubEventInput): WsHubEventMessage {
+    return {
+      type: "event",
+      domain: ev.domain,
+      event: ev.event,
+      ...(ev.sessionId ? { sessionId: ev.sessionId } : {}),
+      ...(ev.payload !== undefined ? { payload: ev.payload } : {}),
+      ts: ev.ts ?? new Date().toISOString(),
+    };
+  }
+
+  function redactEventForRemote(baseMsg: WsHubEventMessage): WsHubEventMessage {
+    const domainHandler = handlers.get(baseMsg.domain);
+    let redactedPayload =
+      baseMsg.payload !== undefined ? redactPayloadForRemote(baseMsg.payload) : undefined;
+    if (redactedPayload !== undefined && domainHandler?.redactEventPayload) {
+      redactedPayload = domainHandler.redactEventPayload(redactedPayload);
+    }
+    return {
+      ...baseMsg,
+      ...(redactedPayload !== undefined ? { payload: redactedPayload } : {}),
+    };
+  }
+
+  function broadcastEvent(ev: WsHubEventInput): void {
+    const baseMsg = makeEventMessage(ev);
+    let redactedMsg: WsHubEventMessage | null = null;
+    for (const client of clients) {
+      if (ev.filterForClient) {
+        const decision = ev.filterForClient(client.meta);
+        if (decision === "drop") continue;
+        if (decision === "full") {
+          safeSend(client.ws, baseMsg);
+        } else {
+          safeSend(client.ws, {
+            ...baseMsg,
+            ...(decision.payload !== undefined ? { payload: decision.payload } : {}),
+          });
+        }
+        continue;
+      }
+      if (client.meta.remoteCaller) {
+        if (!redactedMsg) {
+          redactedMsg = redactEventForRemote(baseMsg);
+        }
+        safeSend(client.ws, redactedMsg);
+      } else {
+        safeSend(client.ws, baseMsg);
+      }
+    }
+  }
+
+  function isPeerConnected(sessionId: string): boolean {
+    const peer = peers.get(sessionId);
+    return Boolean(peer && peer.ws.readyState === WS_OPEN);
+  }
+
+  function sendEventToPeer(sessionId: string, ev: WsHubEventInput): boolean {
+    const peer = peers.get(sessionId);
+    if (!peer || peer.ws.readyState !== WS_OPEN) return false;
+    const baseMsg = makeEventMessage(ev);
+    if (peer.meta.remoteCaller) {
+      return safeSend(peer.ws, redactEventForRemote(baseMsg));
+    }
+    return safeSend(peer.ws, baseMsg);
+  }
+
+  function broadcastEventToPeers(ev: WsHubEventInput, opts?: { excludeSessionId?: string }): void {
+    const baseMsg = makeEventMessage(ev);
+    let redactedMsg: WsHubEventMessage | null = null;
+    for (const [sid, peer] of peers) {
+      if (opts?.excludeSessionId && sid === opts.excludeSessionId) continue;
+      if (peer.ws.readyState !== WS_OPEN) continue;
+      if (peer.meta.remoteCaller) {
+        if (!redactedMsg) {
+          redactedMsg = redactEventForRemote(baseMsg);
+        }
+        safeSend(peer.ws, redactedMsg);
+      } else {
+        safeSend(peer.ws, baseMsg);
+      }
+    }
+  }
+
+  function callPeerRpcInternal<T = unknown>(
+    targetSessionId: string,
+    domain: WsHubDomain,
+    method: string,
+    params?: Record<string, unknown>,
+    callOpts?: { timeoutMs?: number; callerWs?: WsHubSocketLike },
+  ): Promise<T> {
+    const target = peers.get(targetSessionId);
+    if (!target || target.ws.readyState !== WS_OPEN) {
+      return Promise.reject(makeRpcError("peer_offline", `Peer session "${targetSessionId}" is offline`));
+    }
+    const cap = domain === "confirm" ? Math.max(maxRpcTimeoutMs, MAX_CONFIRM_RPC_TIMEOUT_MS) : maxRpcTimeoutMs;
+    const timeoutMs = Math.min(Math.max(100, callOpts?.timeoutMs ?? defaultRpcTimeoutMs), cap);
+    const msgId = crypto.randomUUID();
+    return new Promise<T>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        const entry = hubPendingRpcs.get(msgId);
+        if (!entry) return;
+        hubPendingRpcs.delete(msgId);
+        entry.reject(
+          makeRpcError(
+            "timeout",
+            `RPC ${domain}.${method} to "${targetSessionId}" timed out after ${timeoutMs}ms`,
+          ),
+        );
+      }, timeoutMs);
+      if (typeof timer.unref === "function") timer.unref();
+
+      hubPendingRpcs.set(msgId, {
+        callerWs: callOpts?.callerWs,
+        targetSessionId,
+        resolve: resolve as (value: unknown) => void,
+        reject,
+        timer,
+      });
+
+      const reqMsg: WsHubRpcRequestMessage = {
+        type: "rpc.request",
+        msgId,
+        domain,
+        method,
+        targetSessionId,
+        ...(params !== undefined ? { params } : {}),
+        timeoutMs,
+      };
+      if (!safeSend(target.ws, reqMsg)) {
+        clearTimeout(timer);
+        hubPendingRpcs.delete(msgId);
+        reject(makeRpcError("peer_offline", `Failed to send RPC to peer "${targetSessionId}"`));
+      }
+    });
+  }
+
+  function callPeerRpc<T = unknown>(
+    targetSessionId: string,
+    domain: WsHubDomain,
+    method: string,
+    params?: Record<string, unknown>,
+    callOpts?: { timeoutMs?: number },
+  ): Promise<T> {
+    return callPeerRpcInternal<T>(targetSessionId, domain, method, params, callOpts);
+  }
+
+  function invokePeerRpc<T = unknown>(
+    targetSessionId: string,
+    domain: WsHubDomain,
+    method: string,
+    params?: Record<string, unknown>,
+    requestedTimeoutMs?: number,
+  ): Promise<T> {
+    return callPeerRpc<T>(
+      targetSessionId,
+      domain,
+      method,
+      params,
+      requestedTimeoutMs !== undefined ? { timeoutMs: requestedTimeoutMs } : undefined,
+    );
+  }
+
+  function forwardToPeer<T = unknown>(
+    targetSessionId: string,
+    req: WsHubForwardRpcInput,
+    callerWs?: WsHubSocketLike,
+  ): Promise<T> {
+    return callPeerRpcInternal<T>(targetSessionId, req.domain, req.method, req.params, {
+      timeoutMs: req.timeoutMs,
+      callerWs,
+    });
+  }
+
+  function failForwardedForTarget(targetSessionId: string, code: string, message: string): void {
+    for (const [msgId, pending] of hubPendingRpcs) {
+      if (pending.targetSessionId !== targetSessionId) continue;
+      clearTimeout(pending.timer);
+      hubPendingRpcs.delete(msgId);
+      pending.reject(makeRpcError(code, message));
+    }
+  }
+
+  function clearForwardedForCaller(callerWs: WsHubSocketLike): void {
+    for (const [msgId, pending] of hubPendingRpcs) {
+      if (pending.callerWs !== callerWs) continue;
+      clearTimeout(pending.timer);
+      hubPendingRpcs.delete(msgId);
+      pending.reject(makeRpcError("caller_disconnected", "Caller WebSocket disconnected"));
+    }
+  }
+
+  async function handleRpcRequest(
+    callerWs: WsHubSocketLike,
+    callerRole: WsHubRole,
+    callerSessionId: string | undefined,
+    callerConnId: string,
+    meta: WsHubConnectionMeta,
+    req: WsHubRpcRequestMessage,
+  ): Promise<void> {
+    if (typeof req.targetSessionId === "string" && req.targetSessionId.length > 0) {
+      try {
+        const result = await forwardToPeer(
+          req.targetSessionId,
+          {
+            domain: req.domain,
+            method: req.method,
+            params: req.params,
+            timeoutMs: req.timeoutMs,
+          },
+          callerWs,
+        );
+        safeSend(callerWs, {
+          type: "rpc.response",
+          msgId: req.msgId,
+          ok: true,
+          result,
+        });
+      } catch (err: any) {
+        const code = typeof err?.code === "string" && err.code ? err.code : "rpc_error";
+        const message = err instanceof Error ? err.message : String(err);
+        safeSend(callerWs, {
+          type: "rpc.response",
+          msgId: req.msgId,
+          ok: false,
+          error: { code, message },
+        });
+      }
+      return;
+    }
+
+    const handler = handlers.get(req.domain);
+    if (handler?.onRpc) {
+      const ctx: WsHubRpcContext = {
+        callerRole,
+        callerSessionId,
+        callerConnId,
+        remoteCaller: meta.remoteCaller,
+        token: meta.token,
+        broadcastEvent,
+        callPeerRpc,
+        forwardToPeer: (targetSessionId, fwdReq) =>
+          forwardToPeer(targetSessionId, fwdReq, callerWs),
+      };
+      try {
+        const result = await handler.onRpc(ctx, req);
+        safeSend(callerWs, {
+          type: "rpc.response",
+          msgId: req.msgId,
+          ok: true,
+          result,
+        });
+      } catch (err: any) {
+        const code = typeof err?.code === "string" && err.code ? err.code : "rpc_error";
+        const message = err instanceof Error ? err.message : String(err);
+        safeSend(callerWs, {
+          type: "rpc.response",
+          msgId: req.msgId,
+          ok: false,
+          error: { code, message },
+        });
+      }
+      return;
+    }
+
+    safeSend(callerWs, {
+      type: "rpc.response",
+      msgId: req.msgId,
+      ok: false,
+      error: {
+        code: "unhandled_domain",
+        message: `No handler registered for domain "${req.domain}" and no targetSessionId specified`,
+      },
+    });
+  }
+
+  function handleForwardedResponse(resp: WsHubRpcResponseMessage): void {
+    const hubPending = hubPendingRpcs.get(resp.msgId);
+    if (!hubPending) return;
+    hubPendingRpcs.delete(resp.msgId);
+    clearTimeout(hubPending.timer);
+    if (resp.ok) {
+      hubPending.resolve(resp.result);
+    } else {
+      const code = resp.error?.code ?? "rpc_error";
+      const message = resp.error?.message ?? "Peer RPC failed";
+      hubPending.reject(makeRpcError(code, message));
+    }
+  }
+
+  function measureRawBytes(rawData: unknown): number {
+    if (Buffer.isBuffer(rawData)) return rawData.byteLength;
+    if (typeof rawData === "string") return Buffer.byteLength(rawData, "utf8");
+    if (rawData instanceof Uint8Array) return rawData.byteLength;
+    return Buffer.byteLength(String(rawData), "utf8");
+  }
+
+  function extractMsgIdFromOversized(rawData: unknown): string | null {
+    const sliceWindow = 4096;
+    const chunks: string[] = [];
+    if (Buffer.isBuffer(rawData)) {
+      chunks.push(rawData.subarray(0, sliceWindow).toString("utf8"));
+      if (rawData.byteLength > sliceWindow) {
+        chunks.push(rawData.subarray(Math.max(0, rawData.byteLength - sliceWindow)).toString("utf8"));
+      }
+    } else if (typeof rawData === "string") {
+      chunks.push(rawData.slice(0, sliceWindow));
+      if (rawData.length > sliceWindow) {
+        chunks.push(rawData.slice(-sliceWindow));
+      }
+    } else {
+      const s = String(rawData);
+      chunks.push(s.slice(0, sliceWindow));
+      if (s.length > sliceWindow) chunks.push(s.slice(-sliceWindow));
+    }
+    for (const part of chunks) {
+      const m = /"msgId"\s*:\s*"([^"\\]{1,256})"/.exec(part);
+      if (m?.[1]) return m[1];
+    }
+    return null;
+  }
+
+  function handleOversizedIfNeeded(
+    ws: WsHubSocketLike,
+    rawData: unknown,
+    role: WsHubRole,
+    sessionId?: string | null,
+  ): boolean {
+    const bytes = measureRawBytes(rawData);
+    if (bytes <= MAX_WS_HUB_FRAME_BYTES) return false;
+    const msgId = extractMsgIdFromOversized(rawData);
+    log.warn("ws_hub_frame_too_large", {
+      role,
+      ...(sessionId ? { sessionId } : {}),
+      bytes,
+      maxBytes: MAX_WS_HUB_FRAME_BYTES,
+      ...(msgId ? { msgId } : {}),
+    });
+    if (msgId) {
+      safeSend(ws, {
+        type: "rpc.response",
+        msgId,
+        ok: false,
+        error: {
+          code: "frame_too_large",
+          message: `Frame size ${bytes} exceeds maximum ${MAX_WS_HUB_FRAME_BYTES} bytes`,
+        },
+      });
+    }
+    return true;
+  }
+
+  function decodeRaw(rawData: unknown): WsHubMessage | null {
+    const raw =
+      typeof rawData === "string"
+        ? rawData
+        : Buffer.isBuffer(rawData)
+          ? rawData.toString("utf8")
+          : String(rawData);
+    return parseWsHubMessage(raw);
+  }
+
+  function attachPeerSocket(ws: WsHubSocketLike, meta: WsHubConnectionMeta): void {
+    const conn: PeerConn = { connId: crypto.randomUUID(), ws, meta, sessionId: null };
+    allPeerSockets.add(conn);
+
+    ws.on("message", (rawData: unknown) => {
+      if (handleOversizedIfNeeded(ws, rawData, "peer", conn.sessionId)) return;
+      const msg = decodeRaw(rawData);
+      if (!msg) {
+        log.debug("ws_hub_peer_invalid_frame", { sessionId: conn.sessionId });
+        return;
+      }
+
+      switch (msg.type) {
+        case "ping":
+          safeSend(ws, { type: "pong", ts: msg.ts });
+          break;
+
+        case "pong":
+          break;
+
+        case "hello": {
+          if (msg.protocolVersion !== WS_HUB_PROTOCOL_VERSION) {
+            log.warn("ws_hub_protocol_mismatch", {
+              got: msg.protocolVersion,
+              expected: WS_HUB_PROTOCOL_VERSION,
+            });
+            ws.close(1008, "Unsupported protocol version");
+            return;
+          }
+          if (meta.token?.sessionId && meta.token.sessionId !== msg.sessionId) {
+            log.warn("ws_hub_token_session_mismatch", {
+              tokenSessionId: meta.token.sessionId,
+              helloSessionId: msg.sessionId,
+            });
+            ws.close(1008, "Token session mismatch");
+            return;
+          }
+          if (meta.token?.machine && msg.machine && msg.machine !== meta.token.machine) {
+            log.warn("ws_hub_token_machine_mismatch", {
+              tokenMachine: meta.token.machine,
+              helloMachine: msg.machine,
+            });
+            safeSend(ws, {
+              type: "event",
+              domain: "session",
+              event: "session.error",
+              sessionId: msg.sessionId,
+              payload: { code: "token_machine_mismatch", message: "Token machine mismatch" },
+              ts: new Date().toISOString(),
+            });
+            ws.close(4003, "Token machine mismatch");
+            return;
+          }
+
+          const existing = peers.get(msg.sessionId);
+          if (existing && existing !== conn) {
+            if (!canReplaceExistingPeer(existing, meta, msg.sessionId)) {
+              log.warn("ws_hub_session_hijack_rejected", {
+                sessionId: msg.sessionId,
+                incomingTokenId: meta.token?.tokenId ?? null,
+                existingTokenId: existing.meta.token?.tokenId ?? null,
+              });
+              safeSend(ws, {
+                type: "event",
+                domain: "session",
+                event: "session.error",
+                sessionId: msg.sessionId,
+                payload: {
+                  code: "session_in_use",
+                  message: `Session "${msg.sessionId}" is already connected with a different identity`,
+                },
+                ts: new Date().toISOString(),
+              });
+              ws.close(4003, "Session already connected with different identity");
+              return;
+            }
+            existing.sessionId = null;
+            try { existing.ws.close(1000, "Replaced by newer connection"); } catch {}
+          }
+
+          if (conn.sessionId && conn.sessionId !== msg.sessionId && peers.get(conn.sessionId) === conn) {
+            const oldId = conn.sessionId;
+            peers.delete(oldId);
+            failForwardedForTarget(oldId, "peer_offline", `Peer session "${oldId}" disconnected`);
+            for (const handler of handlers.values()) {
+              handler.onPeerDisconnect?.(oldId);
+            }
+          }
+
+          conn.sessionId = msg.sessionId;
+          peers.set(msg.sessionId, conn);
+
+          const sessionRecord = buildSessionRecord(msg, meta);
+          for (const handler of handlers.values()) {
+            try {
+              handler.onPeerHello?.(sessionRecord, meta);
+            } catch (err: any) {
+              log.warn("ws_hub_handler_hello_error", {
+                domain: handler.domain,
+                error: err?.message ?? String(err),
+              });
+            }
+          }
+
+          safeSend(ws, {
+            type: "welcome",
+            protocolVersion: WS_HUB_PROTOCOL_VERSION,
+            serverId,
+            role: "peer",
+            sessionId: msg.sessionId,
+            capabilities: getDomains(),
+          });
+          log.info("ws_hub_peer_registered", { sessionId: msg.sessionId, project: msg.project });
+          break;
+        }
+
+        case "session.update": {
+          if (!conn.sessionId || conn.sessionId !== msg.sessionId) {
+            log.debug("ws_hub_session_update_ignored", {
+              boundSessionId: conn.sessionId,
+              msgSessionId: msg.sessionId,
+            });
+            break;
+          }
+          for (const handler of handlers.values()) {
+            try {
+              handler.onSessionUpdate?.(conn.sessionId, msg.patch);
+            } catch (err: any) {
+              log.warn("ws_hub_handler_update_error", {
+                domain: handler.domain,
+                error: err?.message ?? String(err),
+              });
+            }
+          }
+          break;
+        }
+
+        case "rpc.request":
+          if (!conn.sessionId) {
+            log.warn("ws_hub_peer_rpc_before_hello", { domain: msg.domain, method: msg.method });
+            safeSend(ws, {
+              type: "rpc.response",
+              msgId: msg.msgId,
+              ok: false,
+              error: {
+                code: "hello_required",
+                message: "Peer must complete hello handshake before sending RPC requests",
+              },
+            });
+            break;
+          }
+          void handleRpcRequest(ws, "peer", conn.sessionId, conn.connId, meta, msg);
+          break;
+
+        case "rpc.response":
+          if (!conn.sessionId) break;
+          handleForwardedResponse(msg);
+          break;
+
+        case "event": {
+          if (!conn.sessionId) {
+            log.warn("ws_hub_peer_event_before_hello", { domain: msg.domain, event: msg.event });
+            break;
+          }
+          const handler = handlers.get(msg.domain);
+          let handled = false;
+          try {
+            handled =
+              handler?.onEvent?.(
+                {
+                  callerRole: "peer",
+                  callerSessionId: conn.sessionId,
+                  callerConnId: conn.connId,
+                  remoteCaller: meta.remoteCaller,
+                  token: meta.token,
+                },
+                msg,
+              ) === true;
+          } catch (err: any) {
+            log.warn("ws_hub_handler_event_error", {
+              domain: msg.domain,
+              event: msg.event,
+              error: err?.message ?? String(err),
+            });
+          }
+          if (!handled) {
+            broadcastEvent({
+              domain: msg.domain,
+              event: msg.event,
+              sessionId: conn.sessionId,
+              payload: msg.payload,
+              ts: msg.ts,
+            });
+          }
+          break;
+        }
+
+        default:
+          break;
+      }
+    });
+
+    ws.on("close", () => {
+      allPeerSockets.delete(conn);
+      clearForwardedForCaller(ws);
+      const sessionId = conn.sessionId;
+      conn.sessionId = null;
+      if (sessionId && peers.get(sessionId) === conn) {
+        peers.delete(sessionId);
+        failForwardedForTarget(sessionId, "peer_offline", `Peer session "${sessionId}" disconnected`);
+        for (const handler of handlers.values()) {
+          try {
+            handler.onPeerDisconnect?.(sessionId);
+          } catch (err: any) {
+            log.warn("ws_hub_handler_disconnect_error", {
+              domain: handler.domain,
+              error: err?.message ?? String(err),
+            });
+          }
+        }
+        log.info("ws_hub_peer_disconnected", { sessionId });
+      }
+    });
+
+    ws.on("error", (err: any) => {
+      log.debug("ws_hub_peer_socket_error", {
+        sessionId: conn.sessionId,
+        error: err?.message ?? String(err),
+      });
+    });
+  }
+
+  function attachClientSocket(ws: WsHubSocketLike, meta: WsHubConnectionMeta): void {
+    const conn: ClientConn = { connId: crypto.randomUUID(), ws, meta };
+    clients.add(conn);
+
+    safeSend(ws, {
+      type: "welcome",
+      protocolVersion: WS_HUB_PROTOCOL_VERSION,
+      serverId,
+      role: "client",
+      capabilities: getDomains(),
+    });
+
+    ws.on("message", (rawData: unknown) => {
+      if (handleOversizedIfNeeded(ws, rawData, "client")) return;
+      const msg = decodeRaw(rawData);
+      if (!msg) {
+        log.debug("ws_hub_client_invalid_frame");
+        return;
+      }
+
+      switch (msg.type) {
+        case "ping":
+          safeSend(ws, { type: "pong", ts: msg.ts });
+          break;
+
+        case "pong":
+          break;
+
+        case "rpc.request":
+          void handleRpcRequest(ws, "client", undefined, conn.connId, meta, msg);
+          break;
+
+        case "event": {
+          const handler = handlers.get(msg.domain);
+          try {
+            handler?.onEvent?.(
+              {
+                callerRole: "client",
+                callerConnId: conn.connId,
+                remoteCaller: meta.remoteCaller,
+                token: meta.token,
+              },
+              msg,
+            );
+          } catch (err: any) {
+            log.warn("ws_hub_client_event_error", {
+              domain: msg.domain,
+              event: msg.event,
+              error: err?.message ?? String(err),
+            });
+          }
+          break;
+        }
+
+        default:
+          break;
+      }
+    });
+
+    ws.on("close", () => {
+      clients.delete(conn);
+      clearForwardedForCaller(ws);
+      for (const handler of handlers.values()) {
+        try {
+          handler.onClientDisconnect?.(conn.connId);
+        } catch (err: any) {
+          log.warn("ws_hub_handler_client_disconnect_error", {
+            domain: handler.domain,
+            error: err?.message ?? String(err),
+          });
+        }
+      }
+    });
+
+    ws.on("error", (err: any) => {
+      log.debug("ws_hub_client_socket_error", { error: err?.message ?? String(err) });
+    });
+  }
+
+  return {
+    serverId,
+
+    registerHandler(handler: WsHubDomainHandler) {
+      handlers.set(handler.domain, handler);
+      log.debug("ws_hub_handler_registered", { domain: handler.domain });
+    },
+
+    getDomains,
+    getDomainSnapshots,
+    attachPeerSocket,
+    attachClientSocket,
+    broadcastEvent,
+    sendEventToPeer,
+    broadcastEventToPeers,
+    callPeerRpc,
+    invokePeerRpc,
+    forwardToPeer: <T = unknown>(targetSessionId: string, req: WsHubForwardRpcInput) =>
+      forwardToPeer<T>(targetSessionId, req),
+    hasPeer: isPeerConnected,
+    isPeerConnected,
+    getPeerSessionIds: () => Array.from(peers.keys()),
+
+    async handleHttpRoute(
+      url: URL,
+      req: IncomingMessage,
+      res: ServerResponse,
+      ctx: WsHubHttpContext,
+    ): Promise<boolean> {
+      for (const handler of handlers.values()) {
+        if (!handler.onHttpRoute) continue;
+        const handled = await handler.onHttpRoute(url, req, res, ctx);
+        if (handled) return true;
+      }
+      return false;
+    },
+
+    getPeerCount: () => peers.size,
+    getClientCount: () => clients.size,
+
+    close() {
+      for (const handler of handlers.values()) {
+        try {
+          handler.close?.();
+        } catch (err: any) {
+          log.warn("ws_hub_handler_close_error", {
+            domain: handler.domain,
+            error: err?.message ?? String(err),
+          });
+        }
+      }
+      for (const [msgId, pending] of hubPendingRpcs) {
+        clearTimeout(pending.timer);
+        hubPendingRpcs.delete(msgId);
+        pending.reject(makeRpcError("connection_closed", "Server shutting down"));
+      }
+      for (const conn of allPeerSockets) {
+        try { conn.ws.close(1001, "Server shutting down"); } catch {}
+      }
+      allPeerSockets.clear();
+      peers.clear();
+      for (const conn of clients) {
+        try { conn.ws.close(1001, "Server shutting down"); } catch {}
+      }
+      clients.clear();
+    },
+  };
+}

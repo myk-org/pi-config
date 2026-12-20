@@ -241,6 +241,22 @@
     "global_only": true,
     "group": "Dashboard"
   },
+  "pi_ws_port": {
+    "description": "Port for pi-ws-server control-plane WebSocket hub daemon",
+    "type": "port",
+    "env": "PI_WS_PORT",
+    "default": 19192,
+    "min": 1,
+    "group": "Dashboard"
+  },
+  "pi_ws_bind": {
+    "description": "Bind address for pi-ws-server control-plane hub (IPv4/IPv6/wildcard such as 127.0.0.1, 0.0.0.0, ::1, ::, or a specific interface IP)",
+    "type": "string",
+    "env": "PI_WS_BIND",
+    "default": "127.0.0.1",
+    "global_only": true,
+    "group": "Dashboard"
+  },
   "statuspage_refresh_interval_minutes": {
     "description": "Interval in minutes for automatic zero-LLM Status Page background refresh (0 disables auto-refresh)",
     "type": "int",

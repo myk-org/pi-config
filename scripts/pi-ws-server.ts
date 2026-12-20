@@ -1,0 +1,695 @@
+#!/usr/bin/env node
+/**
+ * `pi-ws-server` — Dedicated zero-UI control-plane WebSocket & HTTP hub daemon.
+ *
+ * Zero `@earendil-works/*` or `typebox` runtime imports.
+ */
+
+import * as fs from "node:fs";
+import * as http from "node:http";
+import type { IncomingMessage, ServerResponse } from "node:http";
+import { createRequire } from "node:module";
+import * as os from "node:os";
+import * as path from "node:path";
+import type { Duplex } from "node:stream";
+import { fileURLToPath } from "node:url";
+import {
+  DEFAULT_BIND_ADDRESS,
+  extractHostnameFromHostHeader,
+  isAllowedDaemonOrigin,
+  isLocalHostClient,
+  isLoopbackBindAddress,
+  isValidDaemonHostHeader,
+  parseBindAddress,
+  resolveLocalProbeHost,
+} from "../extensions/shared/lan-host.ts";
+import { createLogger } from "../extensions/shared/logger.ts";
+import {
+  DEFAULT_PI_WS_PORT,
+  MAX_WS_HUB_FRAME_BYTES,
+  WS_HUB_PROTOCOL_VERSION,
+  isValidSessionId,
+  type WsHubRole,
+} from "../extensions/shared/ws-hub-protocol.ts";
+import { WsHubTokenStore, extractBearerToken, type WsHubTokenMetadata } from "./ws-hub/auth.ts";
+import { createWsHub, type WsHub, type WsHubDomainHandler } from "./ws-hub/hub.ts";
+import { createSessionsHandler, type SessionsDomainHandler } from "./ws-hub/sessions-handler.ts";
+import { readGlobalPiWsBind } from "./daemon-shared.ts";
+
+const log = createLogger("pi-ws-server");
+const _require = createRequire(import.meta.url);
+const { WebSocketServer } = _require("ws");
+
+const MAX_JSON_BODY_BYTES = 16 * 1024;
+const MAX_TOKEN_TTL_MS = 365 * 24 * 60 * 60 * 1000;
+
+export interface StartPiWsServerOptions {
+  port?: number;
+  bind?: string;
+  lockfilePath?: string | null;
+  tokenStorePath?: string | null;
+  serverId?: string;
+  handlers?: WsHubDomainHandler[];
+  registerSignalHandlers?: boolean;
+  isLocalClient?: (req: IncomingMessage, bind: string) => boolean;
+}
+
+export interface PiWsServerHandle {
+  readonly port: number;
+  readonly bind: string;
+  readonly serverId: string;
+  readonly lockfilePath: string | null;
+  readonly tokenStorePath: string | null;
+  readonly hub: WsHub;
+  readonly tokenStore: WsHubTokenStore;
+  readonly sessionsHandler: SessionsDomainHandler;
+  stop(): Promise<void>;
+}
+
+function defaultLockfilePath(): string {
+  const envPath = process.env.PI_WS_LOCKFILE?.trim();
+  if (envPath) return envPath;
+  return path.join(os.homedir(), ".pi", "pi-ws-server.lock");
+}
+
+function parsePortValue(raw: string | undefined, fallback: number): number {
+  if (!raw) return fallback;
+  const n = Number(raw);
+  if (Number.isInteger(n) && n >= 0 && n <= 65535) return n;
+  return fallback;
+}
+
+function parseCliOptions(argv: readonly string[]): { port?: number; bind?: string; lockfilePath?: string } {
+  const out: { port?: number; bind?: string; lockfilePath?: string } = {};
+  for (let i = 2; i < argv.length; i++) {
+    const arg = argv[i];
+    if (arg === "--port" && i + 1 < argv.length) {
+      const p = Number(argv[++i]);
+      if (Number.isInteger(p) && p >= 0 && p <= 65535) out.port = p;
+    } else if (arg.startsWith("--port=")) {
+      const p = Number(arg.slice("--port=".length));
+      if (Number.isInteger(p) && p >= 0 && p <= 65535) out.port = p;
+    } else if (arg === "--bind" && i + 1 < argv.length) {
+      out.bind = argv[++i];
+    } else if (arg.startsWith("--bind=")) {
+      out.bind = arg.slice("--bind=".length);
+    } else if (arg === "--lockfile" && i + 1 < argv.length) {
+      out.lockfilePath = argv[++i];
+    } else if (arg.startsWith("--lockfile=")) {
+      out.lockfilePath = arg.slice("--lockfile=".length);
+    }
+  }
+  return out;
+}
+
+function sendJson(res: ServerResponse, statusCode: number, body: unknown): void {
+  const payload = JSON.stringify(body);
+  res.writeHead(statusCode, {
+    "Content-Type": "application/json; charset=utf-8",
+    "Cache-Control": "no-store",
+    "Content-Length": Buffer.byteLength(payload, "utf8"),
+  });
+  res.end(payload);
+}
+
+function rejectUpgrade(socket: Duplex, statusCode: number, statusText: string, message: string): void {
+  const body = JSON.stringify({ error: message });
+  try {
+    socket.write(
+      `HTTP/1.1 ${statusCode} ${statusText}\r\n` +
+        "Content-Type: application/json; charset=utf-8\r\n" +
+        `Content-Length: ${Buffer.byteLength(body, "utf8")}\r\n` +
+        "Connection: close\r\n\r\n" +
+        body,
+    );
+  } catch {}
+  try {
+    socket.destroy();
+  } catch {}
+}
+
+function readJsonBody(req: IncomingMessage): Promise<{ ok: true; data: Record<string, unknown> } | { ok: false; status: number; error: string }> {
+  return new Promise((resolve) => {
+    const chunks: Buffer[] = [];
+    let total = 0;
+    let settled = false;
+    const done = (result: { ok: true; data: Record<string, unknown> } | { ok: false; status: number; error: string }) => {
+      if (settled) return;
+      settled = true;
+      resolve(result);
+    };
+
+    req.on("data", (chunk: Buffer | string) => {
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk, "utf8");
+      total += buf.length;
+      if (total > MAX_JSON_BODY_BYTES) {
+        req.destroy();
+        done({ ok: false, status: 413, error: "Request body too large" });
+        return;
+      }
+      chunks.push(buf);
+    });
+
+    req.on("end", () => {
+      if (total === 0) {
+        done({ ok: true, data: {} });
+        return;
+      }
+      try {
+        const parsed = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+        if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+          done({ ok: false, status: 400, error: "JSON object body required" });
+          return;
+        }
+        done({ ok: true, data: parsed as Record<string, unknown> });
+      } catch {
+        done({ ok: false, status: 400, error: "Invalid JSON body" });
+      }
+    });
+
+    req.on("error", () => {
+      done({ ok: false, status: 400, error: "Request stream error" });
+    });
+  });
+}
+
+function writeLockfileAtomic(
+  lockfilePath: string,
+  info: { pid: number; port: number; bind: string; startedAt: string; protocolVersion: number },
+): void {
+  const dir = path.dirname(lockfilePath);
+  fs.mkdirSync(dir, { recursive: true });
+  const tmpPath = `${lockfilePath}.${process.pid}.${Date.now()}.tmp`;
+  const payload = JSON.stringify(info, null, 2) + "\n";
+  fs.writeFileSync(tmpPath, payload, { encoding: "utf8", mode: 0o600 });
+  try {
+    fs.chmodSync(tmpPath, 0o600);
+  } catch {}
+  fs.renameSync(tmpPath, lockfilePath);
+}
+
+function cleanupLockfile(lockfilePath: string, expectedPid: number): void {
+  try {
+    const raw = fs.readFileSync(lockfilePath, "utf8");
+    const parsed = JSON.parse(raw);
+    if (parsed && typeof parsed === "object" && Number(parsed.pid) !== expectedPid) {
+      return;
+    }
+  } catch {
+    return;
+  }
+  try {
+    fs.unlinkSync(lockfilePath);
+  } catch {}
+}
+
+function isContainerHostHeader(hostHeader: string | undefined): boolean {
+  return extractHostnameFromHostHeader(hostHeader) === "host.containers.internal";
+}
+
+function isAllowedHostHeader(
+  hostHeader: string | undefined,
+  bind: string,
+  pathname: string,
+  hasBearerAuth = false,
+): boolean {
+  if (isValidDaemonHostHeader(hostHeader, bind)) return true;
+  if (isContainerHostHeader(hostHeader)) {
+    if (pathname === "/api/health") return true;
+    // Allow rootless Podman peers/clients over `host.containers.internal` only when presenting a Bearer token.
+    if (hasBearerAuth && pathname === "/ws/peer") return true;
+  }
+  return false;
+}
+
+export async function startPiWsServer(opts: StartPiWsServerOptions = {}): Promise<PiWsServerHandle> {
+  const rawBind = opts.bind ?? process.env.PI_WS_BIND ?? readGlobalPiWsBind() ?? DEFAULT_BIND_ADDRESS;
+  const parsedBind = parseBindAddress(rawBind);
+  if (!parsedBind) {
+    throw new Error(`Invalid PI_WS_BIND address: "${rawBind}"`);
+  }
+  const bind = parsedBind;
+  const requestedPort =
+    opts.port !== undefined
+      ? opts.port
+      : parsePortValue(process.env.PI_WS_PORT, DEFAULT_PI_WS_PORT);
+  const lockfilePath = opts.lockfilePath === undefined ? defaultLockfilePath() : opts.lockfilePath;
+  const tokenStorePath =
+    opts.tokenStorePath !== undefined
+      ? opts.tokenStorePath
+      : process.env.PI_WS_TOKENS_PATH?.trim()
+        ? process.env.PI_WS_TOKENS_PATH.trim()
+        : lockfilePath !== null
+          ? path.join(path.dirname(lockfilePath), "pi-ws-tokens.json")
+          : null;
+  const checkLocal =
+    opts.isLocalClient ??
+    ((req: IncomingMessage, listenBind: string) =>
+      isLocalHostClient(req.socket.remoteAddress, listenBind, req.socket.localAddress));
+
+  const tokenStore = new WsHubTokenStore({ storePath: tokenStorePath });
+  const hub = createWsHub({ serverId: opts.serverId });
+  const sessionsHandler = createSessionsHandler({
+    broadcastEvent: (ev) => hub.broadcastEvent(ev),
+  });
+  hub.registerHandler(sessionsHandler);
+  for (const extraHandler of opts.handlers ?? []) {
+    hub.registerHandler(extraHandler);
+  }
+
+  const wss = new WebSocketServer({
+    noServer: true,
+    maxPayload: MAX_WS_HUB_FRAME_BYTES,
+  });
+
+  let actualPort = requestedPort;
+  const startedAt = new Date().toISOString();
+  // Only enforce loopback-only redaction/restrictions when listenBind itself IS loopback.
+  // When explicitly bound non-loopback (0.0.0.0, ::, LAN IP), clients reaching that bind get full data.
+  const loopbackOnly = isLoopbackBindAddress(bind);
+
+  function authorizeRequest(
+    req: IncomingMessage,
+    requiredRole?: WsHubRole,
+  ):
+    | { ok: true; remoteCaller: boolean; isLoopback: boolean; token: WsHubTokenMetadata | null }
+    | { ok: false; status: number; error: string } {
+    const isLocal = checkLocal(req, bind);
+    const isContainerHost = isContainerHostHeader(req.headers.host);
+    const hasAuthHeader = typeof req.headers.authorization === "string" && req.headers.authorization.trim().length > 0;
+    const rawBearer = extractBearerToken(req);
+
+    if (hasAuthHeader) {
+      if (!rawBearer) {
+        return { ok: false, status: 401, error: "Invalid Authorization header (Bearer token required)" };
+      }
+      const verified = tokenStore.verify(rawBearer, requiredRole);
+      if (!verified) {
+        return { ok: false, status: 401, error: "Invalid or unauthorized bearer token" };
+      }
+      return {
+        ok: true,
+        remoteCaller: loopbackOnly && !isLocal,
+        isLoopback: isLocal && !isContainerHost,
+        token: verified,
+      };
+    }
+
+    if (isLocal && !isContainerHost) {
+      return { ok: true, remoteCaller: false, isLoopback: true, token: null };
+    }
+
+    return { ok: false, status: 401, error: "Bearer token required for non-loopback requests" };
+  }
+
+  const server = http.createServer(async (req, res) => {
+    let url: URL;
+    try {
+      url = new URL(req.url || "/", "http://localhost");
+    } catch {
+      sendJson(res, 400, { error: "Invalid request URL" });
+      return;
+    }
+
+    if (!isAllowedHostHeader(req.headers.host, bind, url.pathname, Boolean(extractBearerToken(req)))) {
+      log.warn("ws_server_rejected_host_header", {
+        host: req.headers.host,
+        pathname: url.pathname,
+      });
+      sendJson(res, 403, { error: "Invalid Host header" });
+      return;
+    }
+
+    const method = (req.method || "GET").toUpperCase();
+
+    if (method === "GET" && url.pathname === "/api/health") {
+      sendJson(res, 200, {
+        status: "ok",
+        service: "pi-ws-server",
+        protocolVersion: WS_HUB_PROTOCOL_VERSION,
+        port: actualPort,
+        bind,
+        pid: process.pid,
+        sessions: sessionsHandler.count(),
+        peers: hub.getPeerCount(),
+        clients: hub.getClientCount(),
+        domains: hub.getDomains(),
+        uptime: process.uptime(),
+      });
+      return;
+    }
+
+    if (method === "GET" && url.pathname === "/api/status") {
+      const auth = authorizeRequest(req);
+      if (!auth.ok) {
+        sendJson(res, auth.status, { error: auth.error });
+        return;
+      }
+      sendJson(res, 200, {
+        status: "ok",
+        service: "pi-ws-server",
+        protocolVersion: WS_HUB_PROTOCOL_VERSION,
+        port: actualPort,
+        bind,
+        pid: process.pid,
+        uptime: process.uptime(),
+        sessions: sessionsHandler.count(),
+        peers: hub.getPeerCount(),
+        clients: hub.getClientCount(),
+        domains: hub.getDomainSnapshots({ remoteCaller: auth.remoteCaller }),
+      });
+      return;
+    }
+
+    // Token management endpoints are strictly loopback-only.
+    if (url.pathname === "/api/tokens" || url.pathname.startsWith("/api/tokens/")) {
+      if (!checkLocal(req, bind)) {
+        sendJson(res, 403, { error: "Token management is restricted to loopback clients" });
+        return;
+      }
+
+      if (url.pathname === "/api/tokens" && method === "GET") {
+        sendJson(res, 200, { tokens: tokenStore.list() });
+        return;
+      }
+
+      if (url.pathname === "/api/tokens" && method === "POST") {
+        const bodyRes = await readJsonBody(req);
+        if (!bodyRes.ok) {
+          sendJson(res, bodyRes.status, { error: bodyRes.error });
+          return;
+        }
+        const body = bodyRes.data;
+        const role = body.role;
+        if (role !== "peer" && role !== "client") {
+          sendJson(res, 400, { error: "role must be \"peer\" or \"client\"" });
+          return;
+        }
+        if (body.sessionId !== undefined && !isValidSessionId(body.sessionId)) {
+          sendJson(res, 400, { error: "Invalid sessionId" });
+          return;
+        }
+        if (body.label !== undefined && typeof body.label !== "string") {
+          sendJson(res, 400, { error: "label must be a string" });
+          return;
+        }
+        if (body.machine !== undefined && typeof body.machine !== "string") {
+          sendJson(res, 400, { error: "machine must be a string" });
+          return;
+        }
+        if (
+          body.ttlMs !== undefined &&
+          (typeof body.ttlMs !== "number" ||
+            !Number.isFinite(body.ttlMs) ||
+            body.ttlMs <= 0 ||
+            body.ttlMs > MAX_TOKEN_TTL_MS)
+        ) {
+          sendJson(res, 400, { error: "Invalid ttlMs" });
+          return;
+        }
+        const minted = tokenStore.mint({
+          role,
+          label: body.label as string | undefined,
+          sessionId: body.sessionId as string | undefined,
+          machine: body.machine as string | undefined,
+          ttlMs: body.ttlMs as number | undefined,
+        });
+        sendJson(res, 201, minted);
+        return;
+      }
+
+      if (url.pathname.startsWith("/api/tokens/") && method === "DELETE") {
+        let tokenId: string;
+        try {
+          tokenId = decodeURIComponent(url.pathname.slice("/api/tokens/".length));
+        } catch {
+          sendJson(res, 400, { error: "Invalid token ID encoding" });
+          return;
+        }
+        if (!tokenId || tokenId.includes("/")) {
+          sendJson(res, 400, { error: "Invalid tokenId" });
+          return;
+        }
+        const revoked = tokenStore.revoke(tokenId);
+        if (!revoked) {
+          sendJson(res, 404, { error: "Token not found" });
+          return;
+        }
+        sendJson(res, 200, { ok: true, revoked: true, tokenId });
+        return;
+      }
+
+      sendJson(res, 405, { error: "Method not allowed" });
+      return;
+    }
+
+    if (method === "GET" && (url.pathname === "/api/sessions" || url.pathname === "/api/peers")) {
+      const auth = authorizeRequest(req);
+      if (!auth.ok) {
+        sendJson(res, auth.status, { error: auth.error });
+        return;
+      }
+      const project = url.searchParams.get("project") ?? undefined;
+      if (url.pathname === "/api/sessions") {
+        sendJson(res, 200, {
+          sessions: sessionsHandler.getSessions({ remoteCaller: auth.remoteCaller, project }),
+        });
+      } else {
+        sendJson(res, 200, {
+          peers: sessionsHandler.getPeers({ remoteCaller: auth.remoteCaller, project }),
+        });
+      }
+      return;
+    }
+
+    // Delegate remaining routes to registered domain handlers after auth.
+    const auth = authorizeRequest(req);
+    if (!auth.ok) {
+      sendJson(res, auth.status, { error: auth.error });
+      return;
+    }
+    const handled = await hub.handleHttpRoute(url, req, res, {
+      remoteCaller: auth.remoteCaller,
+      token: auth.token,
+    });
+    if (!handled && !res.writableEnded) {
+      sendJson(res, 404, { error: "Not found" });
+    }
+  });
+
+  server.on("upgrade", (req, socket, head) => {
+    let url: URL;
+    try {
+      url = new URL(req.url || "/", "http://localhost");
+    } catch {
+      rejectUpgrade(socket, 400, "Bad Request", "Invalid request URL");
+      return;
+    }
+
+    if (!isAllowedHostHeader(req.headers.host, bind, url.pathname, Boolean(extractBearerToken(req)))) {
+      log.warn("ws_server_rejected_upgrade_host", { host: req.headers.host, pathname: url.pathname });
+      rejectUpgrade(socket, 403, "Forbidden", "Invalid Host header");
+      return;
+    }
+
+    const origin = req.headers.origin;
+    if (origin && !isAllowedDaemonOrigin(origin, req.headers.host, bind)) {
+      log.warn("ws_server_rejected_upgrade_origin", { origin, host: req.headers.host, pathname: url.pathname });
+      rejectUpgrade(socket, 403, "Forbidden", "Forbidden Origin header");
+      return;
+    }
+
+    let role: WsHubRole | null = null;
+    if (url.pathname === "/ws/peer") role = "peer";
+    else if (url.pathname === "/ws/client") role = "client";
+
+    if (!role) {
+      rejectUpgrade(socket, 404, "Not Found", "Unknown WebSocket endpoint");
+      return;
+    }
+
+    const auth = authorizeRequest(req, role);
+    if (!auth.ok) {
+      rejectUpgrade(socket, auth.status, "Unauthorized", auth.error);
+      return;
+    }
+
+    wss.handleUpgrade(req, socket, head, (ws: any) => {
+      const meta = {
+        remoteCaller: auth.remoteCaller,
+        isLoopback: auth.isLoopback,
+        token: auth.token,
+        remoteAddress: req.socket.remoteAddress,
+      };
+      if (role === "peer") {
+        hub.attachPeerSocket(ws, meta);
+      } else {
+        hub.attachClientSocket(ws, meta);
+      }
+    });
+  });
+
+  await new Promise<void>((resolve, reject) => {
+    const onError = (err: Error) => {
+      server.off("listening", onListening);
+      reject(err);
+    };
+    const onListening = () => {
+      server.off("error", onError);
+      const addr = server.address();
+      if (addr && typeof addr === "object") {
+        actualPort = addr.port;
+      }
+      resolve();
+    };
+    server.once("error", onError);
+    server.once("listening", onListening);
+    server.listen(requestedPort, bind);
+  });
+
+  if (lockfilePath) {
+    try {
+      fs.unlinkSync(`${lockfilePath}.stopped`);
+    } catch (err: any) {
+      if (err?.code !== "ENOENT") {
+        log.warn("ws_server_stop_marker_clear_failed", {
+          stoppedMarkerPath: `${lockfilePath}.stopped`,
+          error: err?.message ?? String(err),
+        });
+      }
+    }
+    try {
+      writeLockfileAtomic(lockfilePath, {
+        pid: process.pid,
+        port: actualPort,
+        bind,
+        startedAt,
+        protocolVersion: WS_HUB_PROTOCOL_VERSION,
+      });
+    } catch (err: any) {
+      log.warn("ws_server_lockfile_write_failed", {
+        lockfilePath,
+        error: err?.message ?? String(err),
+      });
+    }
+  }
+
+  log.info("ws_server_listening", {
+    port: actualPort,
+    bind,
+    pid: process.pid,
+    serverId: hub.serverId,
+    lockfilePath,
+  });
+
+  let stopped = false;
+  const stop = async (): Promise<void> => {
+    if (stopped) return;
+    stopped = true;
+    log.info("ws_server_stopping", { port: actualPort, bind, pid: process.pid });
+    hub.close();
+    await new Promise<void>((resolve) => {
+      wss.close(() => {
+        server.close(() => resolve());
+      });
+    });
+    if (lockfilePath) {
+      cleanupLockfile(lockfilePath, process.pid);
+    }
+  };
+
+  if (opts.registerSignalHandlers) {
+    const onSignal = (sig: string) => {
+      log.info("ws_server_signal", { signal: sig });
+      void stop().finally(() => process.exit(0));
+    };
+    process.once("SIGTERM", () => onSignal("SIGTERM"));
+    process.once("SIGINT", () => onSignal("SIGINT"));
+  }
+
+  return {
+    port: actualPort,
+    bind,
+    serverId: hub.serverId,
+    lockfilePath,
+    tokenStorePath,
+    hub,
+    tokenStore,
+    sessionsHandler,
+    stop,
+  };
+}
+
+function isDirectExecution(): boolean {
+  if (!process.argv[1]) return false;
+  const selfPath = fileURLToPath(import.meta.url);
+  try {
+    return fs.realpathSync(process.argv[1]) === fs.realpathSync(selfPath);
+  } catch {
+    return path.resolve(process.argv[1]) === selfPath;
+  }
+}
+
+function probeExistingPiWsHealth(port: number, bind: string): Promise<{ pid?: number } | null> {
+  const host = resolveLocalProbeHost(bind);
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = (val: { pid?: number } | null) => {
+      if (settled) return;
+      settled = true;
+      resolve(val);
+    };
+    const req = http.request(
+      { hostname: host, port, path: "/api/health", method: "GET", timeout: 1500, agent: false },
+      (res) => {
+        let body = "";
+        res.setEncoding("utf8");
+        res.on("data", (chunk: string) => {
+          if (body.length < 8192) body += chunk;
+        });
+        res.on("end", () => {
+          try {
+            const parsed = JSON.parse(body);
+            if (res.statusCode === 200 && parsed?.service === "pi-ws-server" && parsed?.status === "ok") {
+              finish({ pid: typeof parsed.pid === "number" ? parsed.pid : undefined });
+              return;
+            }
+          } catch {}
+          finish(null);
+        });
+      },
+    );
+    req.on("error", () => finish(null));
+    req.on("timeout", () => {
+      req.destroy();
+      finish(null);
+    });
+    req.end();
+  });
+}
+
+if (isDirectExecution()) {
+  const cli = parseCliOptions(process.argv);
+  void startPiWsServer({
+    port: cli.port,
+    bind: cli.bind,
+    lockfilePath: cli.lockfilePath,
+    registerSignalHandlers: true,
+  }).catch(async (err: any) => {
+    if (err?.code === "EADDRINUSE") {
+      const targetPort = cli.port ?? DEFAULT_PI_WS_PORT;
+      const targetBind = cli.bind ?? process.env.PI_WS_BIND ?? readGlobalPiWsBind() ?? DEFAULT_BIND_ADDRESS;
+      const existing = await probeExistingPiWsHealth(targetPort, targetBind);
+      if (existing) {
+        log.info("ws_server_already_running", {
+          port: targetPort,
+          bind: targetBind,
+          existingPid: existing.pid ?? null,
+        });
+        process.exit(0);
+      }
+    }
+    log.error("ws_server_fatal", { error: err?.message ?? String(err) });
+    process.exit(1);
+  });
+}
