@@ -9,6 +9,8 @@ import * as path from "node:path";
 export const WS_HUB_PROTOCOL_VERSION = 1;
 export const DEFAULT_PI_WS_PORT = 19192;
 export const MAX_WS_HUB_FRAME_BYTES = 16 * 1024 * 1024;
+/** Exit code emitted by supervised COMS peers when requesting a clean supervisor `--continue` restart on `session.reload`. */
+export const WS_HUB_PEER_RELOAD_EXIT_CODE = 75;
 
 export type WsHubDomain = "session" | "runtime" | "task" | "coms" | "diff" | "confirm";
 export type WsHubBackend = "native" | "podman";

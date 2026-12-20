@@ -1027,4 +1027,419 @@ describe("pi-ws-server runtime-handler <-> pidash-server real contract (#1893)",
     assert.ok(stops >= 1);
     assert.ok(spawns >= 1);
   });
+
+  function makeMockComsPeer(sessionId: string, name: string, project = "test-proj", purpose = "mock peer") {
+    const nowIso = new Date().toISOString();
+    return {
+      coms_session_id: sessionId,
+      name,
+      project,
+      purpose,
+      model: "gemini-4-neon",
+      color: "#88c0d0",
+      pid: process.pid,
+      endpoint: `ws-hub://${sessionId}`,
+      cwd: "/tmp/test-proj",
+      started_at: nowIso,
+      heartbeat_at: nowIso,
+      explicit: false,
+      version: 1,
+      busy: false,
+      queue_depth: 0,
+      context_used_pct: 0,
+      online: true,
+    };
+  }
+
+  async function connectComsPeer(wsPort: number, sessionId: string, cwd: string) {
+    const peer = createWsHubClient({
+      url: `ws://127.0.0.1:${wsPort}/ws/peer`,
+      hello: { sessionId, project: "test-proj", cwd, capabilities: ["coms"] },
+      reconnect: false,
+    });
+    cleanups.push(() => peer.close());
+    const welcomed = new Promise<void>((resolve) => peer.onWelcome(() => resolve()));
+    peer.connect();
+    await welcomed;
+    return peer;
+  }
+
+  async function startMockComsHub(onClient: (ws: WebSocket) => void): Promise<number> {
+    const mockHub = http.createServer();
+    const wss = new WebSocketServer({ noServer: true });
+    mockHub.on("upgrade", (req, socket, head) => {
+      if (req.url === "/ws/client") {
+        wss.handleUpgrade(req, socket, head, onClient);
+      } else {
+        socket.destroy();
+      }
+    });
+    await new Promise<void>((resolve) => mockHub.listen(0, "127.0.0.1", resolve));
+    const addr = mockHub.address();
+    assert.ok(addr && typeof addr !== "string");
+    cleanups.push(() => {
+      for (const c of wss.clients) { try { c.terminate(); } catch {} }
+      wss.close();
+      mockHub.close();
+    });
+    return addr.port;
+  }
+
+  it("hydrates existing COMS peers from pi-ws-server into /api/peers", async () => {
+    const dir = makeTmpDir("ws-pidash-coms-hydrate-");
+    const wsServer = await startPiWsServer({ port: 0, bind: "127.0.0.1", lockfilePath: null });
+    wsServers.push(wsServer);
+
+    const peer = await connectComsPeer(wsServer.port, "coms-hydrate-1", dir);
+    await peer.rpc("coms", "register", {
+      name: "alpha",
+      project: "test-proj",
+      cwd: dir,
+      purpose: "initial peer",
+    });
+
+    const pidash = await startPidashServer({
+      port: 0,
+      bind: "127.0.0.1",
+      piWsUrl: `ws://127.0.0.1:${wsServer.port}/ws/client`,
+      enableDiscord: false,
+      registerSignalHandlers: false,
+      enableDebugLogFile: false,
+    });
+    pidashServers.push(pidash);
+    await pidash.waitForHubReady();
+
+    const res = await httpJson(pidash.port, "/api/peers?project=test-proj");
+    assert.equal(res.status, 200);
+    const alpha = res.body?.peers?.find((p: any) => p.name === "alpha");
+    assert.ok(alpha, "alpha should be hydrated into /api/peers");
+    assert.equal(alpha.purpose, "initial peer");
+  });
+
+  it("reflects live coms.peer.joined and coms.peer.updated events in /api/peers", async () => {
+    const { dir, wsServer, pidash } = await startStack();
+    const peer = await connectComsPeer(wsServer.port, "coms-live-1", dir);
+
+    await peer.rpc("coms", "register", {
+      name: "beta",
+      project: "test-proj",
+      cwd: dir,
+      purpose: "initial purpose",
+    });
+
+    await waitUntil(async () => {
+      const res = await httpJson(pidash.port, "/api/peers?project=test-proj");
+      return res.status === 200 && res.body?.peers?.some((p: any) => p.name === "beta" && p.purpose === "initial purpose");
+    }, "beta joined in /api/peers");
+
+    await peer.rpc("coms", "card.update", { purpose: "updated purpose" });
+
+    await waitUntil(async () => {
+      const res = await httpJson(pidash.port, "/api/peers?project=test-proj");
+      return res.status === 200 && res.body?.peers?.some((p: any) => p.name === "beta" && p.purpose === "updated purpose");
+    }, "beta updated in /api/peers");
+
+    const res = await httpJson(pidash.port, "/api/peers?project=test-proj");
+    assert.equal(res.status, 200);
+    const beta = res.body?.peers?.find((p: any) => p.name === "beta");
+    assert.equal(beta?.purpose, "updated purpose");
+  });
+
+  it("removes COMS peer from /api/peers on coms.peer.left", async () => {
+    const { dir, wsServer, pidash } = await startStack();
+    const peer = await connectComsPeer(wsServer.port, "coms-leave-1", dir);
+
+    await peer.rpc("coms", "register", {
+      name: "gamma",
+      project: "test-proj",
+      cwd: dir,
+      purpose: "leaving peer",
+    });
+
+    await waitUntil(async () => {
+      const res = await httpJson(pidash.port, "/api/peers?project=test-proj");
+      return res.status === 200 && res.body?.peers?.some((p: any) => p.name === "gamma");
+    }, "gamma registered in /api/peers");
+
+    await peer.rpc("coms", "unregister", {});
+
+    await waitUntil(async () => {
+      const res = await httpJson(pidash.port, "/api/peers?project=test-proj");
+      return res.status === 200 && !res.body?.peers?.some((p: any) => p.name === "gamma");
+    }, "gamma removed from /api/peers");
+
+    const res = await httpJson(pidash.port, "/api/peers?project=test-proj");
+    assert.equal(res.status, 200);
+    assert.equal(res.body?.peers?.some((p: any) => p.name === "gamma"), false);
+  });
+
+  it("preserves existing COMS peers and retries coms.peers on transient hub error", async () => {
+    const existingPeer = makeMockComsPeer("coms-existing-1", "existing-peer");
+    const recoveredPeer = makeMockComsPeer("coms-recovered-1", "recovered-peer");
+    let snapshotAttempts = 0;
+    let comsPeersAttempts = 0;
+    let resolveFirstFail!: () => void;
+    const firstFailSent = new Promise<void>((r) => { resolveFirstFail = r; });
+    let releaseSecondReply!: () => void;
+    const secondReplyGate = new Promise<void>((r) => { releaseSecondReply = r; });
+    cleanups.push(() => releaseSecondReply());
+
+    const mockPort = await startMockComsHub((ws) => {
+      ws.send(JSON.stringify({
+        type: "welcome",
+        protocolVersion: 1,
+        serverId: "mock-hub",
+        role: "client",
+        capabilities: ["runtime", "coms"],
+      }));
+      ws.on("message", (raw) => {
+        const msg = JSON.parse(String(raw));
+        if (msg.type === "rpc.request" && msg.domain === "runtime" && msg.method === "snapshot.all") {
+          snapshotAttempts++;
+          if (snapshotAttempts === 1) {
+            ws.send(JSON.stringify({
+              type: "event",
+              domain: "coms",
+              event: "coms.peer.joined",
+              sessionId: existingPeer.coms_session_id,
+              payload: { peer: existingPeer },
+              ts: new Date().toISOString(),
+            }));
+          }
+          ws.send(JSON.stringify({
+            type: "rpc.response",
+            msgId: msg.msgId,
+            ok: true,
+            result: { sessions: [], asyncAgents: [], syncAgents: {}, crons: [], repoRoots: {} },
+          }));
+          return;
+        }
+        if (msg.type === "rpc.request" && msg.domain === "coms" && msg.method === "peers") {
+          comsPeersAttempts++;
+          if (comsPeersAttempts === 1) {
+            ws.send(JSON.stringify({
+              type: "rpc.response",
+              msgId: msg.msgId,
+              ok: false,
+              error: { code: "internal_error", message: "transient coms error" },
+            }));
+            resolveFirstFail();
+          } else {
+            void secondReplyGate.then(() => {
+              if (ws.readyState !== WebSocket.OPEN) return;
+              ws.send(JSON.stringify({
+                type: "rpc.response",
+                msgId: msg.msgId,
+                ok: true,
+                result: { peers: [existingPeer, recoveredPeer] },
+              }));
+            });
+          }
+        }
+      });
+    });
+
+    const pidash = await startPidashServer({
+      port: 0,
+      bind: "127.0.0.1",
+      piWsUrl: `ws://127.0.0.1:${mockPort}/ws/client`,
+      enableDiscord: false,
+      registerSignalHandlers: false,
+      enableDebugLogFile: false,
+    });
+    pidashServers.push(pidash);
+
+    await firstFailSent;
+    await new Promise<void>((r) => {
+      const t = setTimeout(r, 30);
+      t.unref();
+    });
+
+    const afterFail = await httpJson(pidash.port, "/api/peers?project=test-proj");
+    assert.equal(afterFail.status, 200);
+    assert.ok(
+      afterFail.body?.peers?.some((p: any) => p.name === "existing-peer"),
+      "existing-peer must remain visible after a transient coms.peers failure",
+    );
+
+    releaseSecondReply();
+    await waitUntil(async () => {
+      if (comsPeersAttempts !== 2) return false;
+      const res = await httpJson(pidash.port, "/api/peers?project=test-proj");
+      const names = (res.body?.peers ?? []).map((p: any) => p.name);
+      return names.includes("existing-peer") && names.includes("recovered-peer");
+    }, "coms.peers retry populates existing-peer and recovered-peer");
+
+    const finalRes = await httpJson(pidash.port, "/api/peers?project=test-proj");
+    assert.equal(comsPeersAttempts, 2);
+    assert.deepEqual(
+      finalRes.body.peers.map((p: any) => p.name).sort(),
+      ["existing-peer", "recovered-peer"],
+    );
+  });
+
+  it("does not restore a peer that left while coms.peers hydration was in flight", async () => {
+    const leavingPeer = makeMockComsPeer("coms-leaving-1", "leaving-peer");
+    const stayingPeer = makeMockComsPeer("coms-staying-1", "staying-peer");
+
+    const mockPort = await startMockComsHub((ws) => {
+      ws.send(JSON.stringify({
+        type: "welcome",
+        protocolVersion: 1,
+        serverId: "mock-hub",
+        role: "client",
+        capabilities: ["runtime", "coms"],
+      }));
+      ws.on("message", (raw) => {
+        const msg = JSON.parse(String(raw));
+        if (msg.type === "rpc.request" && msg.domain === "runtime" && msg.method === "snapshot.all") {
+          ws.send(JSON.stringify({
+            type: "rpc.response",
+            msgId: msg.msgId,
+            ok: true,
+            result: { sessions: [], asyncAgents: [], syncAgents: {}, crons: [], repoRoots: {} },
+          }));
+          return;
+        }
+        if (msg.type === "rpc.request" && msg.domain === "coms" && msg.method === "peers") {
+          ws.send(JSON.stringify({
+            type: "event",
+            domain: "coms",
+            event: "coms.peer.left",
+            sessionId: leavingPeer.coms_session_id,
+            payload: {
+              sessionId: leavingPeer.coms_session_id,
+              name: leavingPeer.name,
+              project: leavingPeer.project,
+              reason: "stop",
+            },
+            ts: new Date().toISOString(),
+          }));
+          ws.send(JSON.stringify({
+            type: "rpc.response",
+            msgId: msg.msgId,
+            ok: true,
+            result: { peers: [leavingPeer, stayingPeer] },
+          }));
+        }
+      });
+    });
+
+    const pidash = await startPidashServer({
+      port: 0,
+      bind: "127.0.0.1",
+      piWsUrl: `ws://127.0.0.1:${mockPort}/ws/client`,
+      enableDiscord: false,
+      registerSignalHandlers: false,
+      enableDebugLogFile: false,
+    });
+    pidashServers.push(pidash);
+
+    await pidash.waitForHubReady(3_000);
+    await waitUntil(async () => {
+      const res = await httpJson(pidash.port, "/api/peers?project=test-proj");
+      return res.status === 200 && res.body?.peers?.some((p: any) => p.name === "staying-peer");
+    }, "staying-peer hydrated in /api/peers");
+
+    const res = await httpJson(pidash.port, "/api/peers?project=test-proj");
+    assert.equal(res.status, 200);
+    assert.deepEqual(
+      res.body.peers.map((p: any) => p.name),
+      ["staying-peer"],
+    );
+  });
+
+  it("ignores stale coms.peers response from a prior hydration generation", async () => {
+    const stalePeer = makeMockComsPeer("coms-stale-1", "stale-peer");
+    const freshPeer = makeMockComsPeer("coms-fresh-1", "fresh-peer");
+    let comsMsgId1: string | null = null;
+    let clientWs: WebSocket | null = null;
+
+    const mockPort = await startMockComsHub((ws) => {
+      clientWs = ws;
+      ws.send(JSON.stringify({
+        type: "welcome",
+        protocolVersion: 1,
+        serverId: "mock-hub",
+        role: "client",
+        capabilities: ["runtime", "coms"],
+      }));
+      ws.on("message", (raw) => {
+        const msg = JSON.parse(String(raw));
+        if (msg.type === "rpc.request" && msg.domain === "runtime" && msg.method === "snapshot.all") {
+          ws.send(JSON.stringify({
+            type: "rpc.response",
+            msgId: msg.msgId,
+            ok: true,
+            result: { sessions: [], asyncAgents: [], syncAgents: {}, crons: [], repoRoots: {} },
+          }));
+          return;
+        }
+        if (msg.type === "rpc.request" && msg.domain === "coms" && msg.method === "peers") {
+          if (!comsMsgId1) {
+            comsMsgId1 = msg.msgId;
+            ws.send(JSON.stringify({
+              type: "welcome",
+              protocolVersion: 1,
+              serverId: "mock-hub",
+              role: "client",
+              capabilities: ["runtime", "coms"],
+            }));
+          } else {
+            ws.send(JSON.stringify({
+              type: "rpc.response",
+              msgId: msg.msgId,
+              ok: true,
+              result: { peers: [freshPeer] },
+            }));
+          }
+        }
+      });
+    });
+
+    const pidash = await startPidashServer({
+      port: 0,
+      bind: "127.0.0.1",
+      piWsUrl: `ws://127.0.0.1:${mockPort}/ws/client`,
+      enableDiscord: false,
+      registerSignalHandlers: false,
+      enableDebugLogFile: false,
+    });
+    pidashServers.push(pidash);
+
+    await waitUntil(async () => {
+      const res = await httpJson(pidash.port, "/api/peers?project=test-proj");
+      return res.status === 200 && res.body?.peers?.some((p: any) => p.name === "fresh-peer");
+    }, "fresh-peer hydrated from generation 2");
+
+    assert.ok(comsMsgId1, "first coms.peers msgId should be held");
+    assert.ok(clientWs, "mock hub client socket should be active");
+    const activeWs: WebSocket = clientWs;
+    activeWs.send(JSON.stringify({
+      type: "rpc.response",
+      msgId: comsMsgId1,
+      ok: true,
+      result: { peers: [stalePeer] },
+    }));
+    activeWs.send(JSON.stringify({
+      type: "event",
+      domain: "coms",
+      event: "coms.peer.updated",
+      sessionId: freshPeer.coms_session_id,
+      payload: { peer: { ...freshPeer, purpose: "confirmed-fresh" } },
+      ts: new Date().toISOString(),
+    }));
+
+    await waitUntil(async () => {
+      const res = await httpJson(pidash.port, "/api/peers?project=test-proj");
+      return res.status === 200 && res.body?.peers?.some((p: any) => p.name === "fresh-peer" && p.purpose === "confirmed-fresh");
+    }, "post-stale event processed");
+
+    const res = await httpJson(pidash.port, "/api/peers?project=test-proj");
+    assert.equal(res.status, 200);
+    assert.deepEqual(
+      res.body.peers.map((p: any) => p.name),
+      ["fresh-peer"],
+    );
+  });
 });

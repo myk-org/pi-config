@@ -8,6 +8,8 @@
  */
 
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import * as http from "node:http";
+import * as https from "node:https";
 import * as path from "node:path";
 import { buildPidashComsPeersPayload, parseFlags, persistState, syncComsActiveTools } from "./coms-shared.js";
 import {
@@ -18,7 +20,8 @@ import {
 } from "./coms-p2p.js";
 import { ComsRegistry, fetchWsHubComsPeers, isRegistryRowAlive, isValidProjectNamespace, resolveComsDir, wsHubPeersToRegistryRows, type RegistryEntry } from "./coms-registry.js";
 import { isPeerBusy } from "./coms-registry-core.js";
-import { resolveBridgeSessionKey, setComsActive } from "../shared/session-bridge.js";
+import { publishedWsHubClient, resolveBridgeSessionKey, setComsActive, waitForPublishedWsHubClient } from "../shared/session-bridge.js";
+import { resolveWsHubConnection } from "../shared/ws-hub-client.js";
 import { resolvePiAgentDir, withPropagatedPiAgentDirEnv } from "../shared/pi-agent-dir.js";
 import { createLogger } from "../shared/logger.js";
 import { acquireTokenFileLock } from "../shared/file-lock.js";
@@ -1769,6 +1772,232 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
         handler: comsCmdHandler,
     });
 
+    interface SessionReloadResultItem {
+        sessionId: string;
+        cname?: string;
+        project: string;
+        ok: boolean;
+        reloaded: boolean;
+        queued?: boolean;
+        mode?: string;
+        reason?: string;
+    }
+
+    const postWsHubReloadHttp = (
+        payload: Record<string, unknown>,
+    ): Promise<{ ok: boolean; results?: SessionReloadResultItem[]; error?: string } | null> => {
+        const target = resolveWsHubConnection({
+            wsHubUrl: options.wsHubUrl,
+            wsHubToken: options.wsHubToken,
+        });
+        if (!target) return Promise.resolve(null);
+        return new Promise((resolve) => {
+            const body = JSON.stringify(payload);
+            const headers: Record<string, string | number> = {
+                "Content-Type": "application/json",
+                "Content-Length": Buffer.byteLength(body, "utf8"),
+                ...(target.token ? { Authorization: `Bearer ${target.token}` } : {}),
+            };
+            const reqFn = target.httpBaseUrl.startsWith("https:") ? https.request : http.request;
+            const req = reqFn(
+                {
+                    hostname: target.host,
+                    port: target.port,
+                    path: "/api/reload",
+                    method: "POST",
+                    headers,
+                    timeout: 12_000,
+                    agent: false,
+                },
+                (res) => {
+                    let raw = "";
+                    res.setEncoding("utf8");
+                    res.on("data", (chunk: string) => {
+                        if (raw.length < 256_000) raw += chunk;
+                    });
+                    res.on("end", () => {
+                        try {
+                            const parsed = JSON.parse(raw);
+                            if (res.statusCode && res.statusCode >= 200 && res.statusCode < 300) {
+                                resolve(parsed);
+                                return;
+                            }
+                            resolve({ ok: false, error: parsed?.error ?? `HTTP ${res.statusCode}` });
+                        } catch {
+                            resolve({ ok: false, error: `HTTP ${res.statusCode ?? 0}` });
+                        }
+                    });
+                },
+            );
+            req.on("error", (err) => resolve({ ok: false, error: err?.message ?? String(err) }));
+            req.on("timeout", () => {
+                req.destroy();
+                resolve({ ok: false, error: "timeout" });
+            });
+            req.write(body);
+            req.end();
+        });
+    };
+
+    const formatReloadResults = (results: SessionReloadResultItem[]): string => {
+        if (results.length === 0) {
+            return "No matching connected peers or sessions found to reload.";
+        }
+        const lines = results.map((r) => {
+            const label = r.cname ? `${r.cname}·${r.project}` : `${r.sessionId} (${r.project})`;
+            if (!r.ok) return `- ${label}: failed (${r.reason ?? "unknown"})`;
+            if (r.queued) return `- ${label}: queued until idle${r.mode ? ` (${r.mode})` : ""}`;
+            return `- ${label}: reloading${r.mode ? ` (${r.mode})` : ""}`;
+        });
+        const okCount = results.filter((r) => r.ok && r.reloaded).length;
+        const failCount = results.length - okCount;
+        const header = `Reload requested for ${results.length} target(s): ${okCount} accepted${failCount > 0 ? `, ${failCount} failed` : ""}.`;
+        return `${header}\n${lines.join("\n")}`;
+    };
+
+    const reloadPeersViaWsHub = async (
+        params: {
+            name?: string;
+            all?: boolean;
+            project?: string;
+            includeSessions?: boolean;
+            force?: boolean;
+        },
+        useCtx?: any,
+    ): Promise<{ ok: boolean; results: SessionReloadResultItem[]; text: string }> => {
+        const ctxRef = useCtx ?? liveCtx;
+        const name = typeof params.name === "string" && params.name.trim() ? params.name.trim() : undefined;
+        const all = params.all === true;
+        const rawProject = typeof params.project === "string" && params.project.trim() ? params.project.trim() : undefined;
+        const scopedProject =
+            rawProject === "*" || rawProject?.toLowerCase() === "all"
+                ? undefined
+                : (rawProject ?? ownProject(ctxRef));
+        if (!name && !all) {
+            return {
+                ok: false,
+                results: [],
+                text: "Specify peer `name` or `all: true` to reload peers.",
+            };
+        }
+        const selfSessionId =
+            (typeof ctxRef?.sessionManager?.getSessionId === "function" ? ctxRef.sessionManager.getSessionId() : null) ||
+            process.env.PI_SESSION_ID ||
+            runtime.getSelf()?.sessionId ||
+            undefined;
+
+        const rpcParams: Record<string, unknown> = {
+            ...(name ? { name } : {}),
+            ...(all ? { all: true } : {}),
+            ...(scopedProject ? { project: scopedProject } : {}),
+            includeSessions: params.includeSessions === true,
+            ...(params.force === true ? { force: true } : {}),
+            ...(selfSessionId ? { excludeSessionId: selfSessionId } : {}),
+        };
+
+        const bridgeKey = resolveBridgeSessionKey(ctxRef);
+        const hubClient =
+            runtime.getWsHubClient() ??
+            publishedWsHubClient(bridgeKey) ??
+            (await waitForPublishedWsHubClient(bridgeKey, 1500, ctxRef));
+
+        try {
+            let response: { ok?: boolean; results?: SessionReloadResultItem[]; error?: string } | null = null;
+            if (hubClient?.isConnected()) {
+                response = await hubClient.rpc<{ ok: boolean; results: SessionReloadResultItem[] }>(
+                    "session",
+                    "reload",
+                    rpcParams,
+                );
+            } else {
+                response = await postWsHubReloadHttp(rpcParams);
+            }
+            if (!response) {
+                return {
+                    ok: false,
+                    results: [],
+                    text: "pi-ws-server is not connected or reachable; cannot reload peers.",
+                };
+            }
+            if (response.ok === false) {
+                return {
+                    ok: false,
+                    results: [],
+                    text: `Reload failed: ${response.error ?? "unknown error"}`,
+                };
+            }
+            const results = Array.isArray(response.results) ? response.results : [];
+            const anyOk = results.some((r) => r.ok && r.reloaded);
+            log.info("coms_peer_reload", {
+                name: name ?? null,
+                all,
+                project: scopedProject ?? null,
+                includeSessions: params.includeSessions === true,
+                force: params.force === true,
+                matched: results.length,
+                okCount: results.filter((r) => r.ok && r.reloaded).length,
+            });
+            return {
+                ok: results.length > 0 && anyOk,
+                results,
+                text: formatReloadResults(results),
+            };
+        } catch (err: any) {
+            const msg = err instanceof Error ? err.message : String(err);
+            log.warn("coms_peer_reload_failed", { name: name ?? null, all, error: msg });
+            return { ok: false, results: [], text: `Reload failed: ${msg}` };
+        }
+    };
+
+    pi.registerCommand("reload-peers", {
+        description: "Reload connected COMS peers via pi-ws-server (/reload-peers [name|all] [--project <p|*>] [--sessions] [--force])",
+        handler: async (args: string, ctx: any) => {
+            if (isHeadlessChildSession()) {
+                log.warn("coms_reload_peers_supervised_peer_blocked", { args: (args || "").trim() || null });
+                if (ctx?.hasUI && typeof ctx?.ui?.notify === "function") {
+                    ctx.ui.notify(
+                        "Refused: /reload-peers is blocked inside supervised COMS peers and subagent children. Ask the host orchestrator to reload peers.",
+                        "warning",
+                    );
+                }
+                return;
+            }
+            const tokens = (args || "").trim().split(/\s+/).filter(Boolean);
+            let targetName: string | undefined;
+            let all = false;
+            let includeSessions = false;
+            let force = false;
+            let project: string | undefined;
+            for (let i = 0; i < tokens.length; i++) {
+                const tok = tokens[i];
+                if (tok === "--sessions" || tok === "--include-sessions") {
+                    includeSessions = true;
+                } else if (tok === "--force" || tok === "-f") {
+                    force = true;
+                } else if (tok === "--project" && i + 1 < tokens.length) {
+                    project = tokens[++i];
+                } else if (tok.startsWith("--project=")) {
+                    project = tok.slice("--project=".length);
+                } else if (tok === "all" || tok === "*") {
+                    all = true;
+                } else if (!tok.startsWith("-") && !targetName) {
+                    targetName = tok;
+                }
+            }
+            if (!targetName && !all) {
+                all = true;
+            }
+            if (!project) project = ownProject(ctx);
+            const res = await reloadPeersViaWsHub(
+                { name: targetName, all, project, includeSessions, force },
+                ctx,
+            );
+            if (ctx?.hasUI && typeof ctx?.ui?.notify === "function") {
+                ctx.ui.notify(res.text, res.ok ? "info" : "warning");
+            }
+        },
+    });
+
     // ── Agent-facing activation ──────────────────────────────────────────
     try {
         pi.registerTool({
@@ -1832,7 +2061,7 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
     const attachCreatedBy = (rows: RegistryRow[], records = readSupervisionRecords()): RegistryRow[] =>
         attachSupervisionMeta(rows, records);
 
-    const ownProject = (): string => {
+    const ownProject = (ctxOverride?: any): string => {
         const selfProj = runtime.getSelf()?.project;
         if (selfProj) {
             log.debug("coms_own_project", { project: selfProj, source: "runtime-self" });
@@ -1843,7 +2072,7 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
             log.debug("coms_own_project", { project: activeProj, source: "active-flag" });
             return activeProj;
         }
-        const cwd = liveCtx?.cwd || process.cwd();
+        const cwd = ctxOverride?.cwd || liveCtx?.cwd || process.cwd();
         const derived = cwd.replace(/^[\\/]+/, "").replace(/[\\/]+/g, "__");
         log.debug("coms_own_project", { project: derived, source: "cwd" });
         return derived;
@@ -2443,6 +2672,46 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
                     const hubRows = await fetchHubRows(scope.project ?? undefined);
                     const result = killPeers(scope, hubRows);
                     return { content: [{ type: "text" as const, text: result.text }], details: { ok: result.killed > 0, killed: result.killed } as { ok: boolean; killed: number; blocked?: boolean } };
+                },
+            });
+            pi.registerTool({
+                name: "coms_peer_reload",
+                label: "coms peer reload",
+                exposure: "codemode",
+                namespace: TOOL_NAMESPACES.coms,
+                annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+                description: "Reload one or all connected COMS peers (and optionally interactive Pi sessions via include_sessions:true) over pi-ws-server. Defaults to this project; pass project:\"*\" for all projects. Excludes the caller session by default. Busy peers queue the reload until idle unless force:true.",
+                parameters: Type.Object({
+                    name: Type.Optional(Type.String({ description: "Peer name (cname) to reload" })),
+                    all: Type.Optional(Type.Boolean({ description: "Reload all connected peers in scope" })),
+                    project: Type.Optional(Type.String({ description: "Project namespace filter, or \"*\" for all projects (default: this project)" })),
+                    include_sessions: Type.Optional(Type.Boolean({ description: "When all:true, also reload interactive non-peer Pi sessions (default false)" })),
+                    force: Type.Optional(Type.Boolean({ description: "Force immediate reload even if target is mid-turn (default false)" })),
+                }),
+                async execute(_id: string, params: any, _signal?: any, _onUpdate?: any, ctx?: any) {
+                    if (isHeadlessChildSession()) {
+                        log.warn("coms_peer_reload_supervised_peer_blocked", { name: params?.name ?? null, all: Boolean(params?.all) });
+                        return {
+                            content: [{ type: "text" as const, text: "Refused: coms_peer_reload is blocked inside supervised COMS peers and subagent children. Ask the host orchestrator to reload peers." }],
+                            details: { ok: false, results: [], blocked: true } as { ok: boolean; results: SessionReloadResultItem[]; blocked?: boolean },
+                            isError: true,
+                        };
+                    }
+                    const res = await reloadPeersViaWsHub(
+                        {
+                            name: params?.name,
+                            all: params?.all === true,
+                            project: params?.project,
+                            includeSessions: params?.include_sessions === true,
+                            force: params?.force === true,
+                        },
+                        ctx ?? liveCtx,
+                    );
+                    return {
+                        content: [{ type: "text" as const, text: res.text }],
+                        details: { ok: res.ok, results: res.results } as { ok: boolean; results: SessionReloadResultItem[]; blocked?: boolean },
+                        ...(!res.ok && res.results.length === 0 ? { isError: true } : {}),
+                    };
                 },
             });
         }

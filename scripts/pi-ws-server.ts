@@ -38,9 +38,14 @@ import {
   type ComsDomainHandler,
   type ConfirmDomainHandler,
 } from "./ws-hub/coms-handler.ts";
+import { createDiffHandler } from "./ws-hub/diff-handler.ts";
 import { createWsHub, type WsHub, type WsHubDomainHandler } from "./ws-hub/hub.ts";
 import { createRuntimeHandler, type RuntimeDomainHandler } from "./ws-hub/runtime-handler.ts";
-import { createSessionsHandler, type SessionsDomainHandler } from "./ws-hub/sessions-handler.ts";
+import {
+  createSessionsHandler,
+  parseSessionReloadParams,
+  type SessionsDomainHandler,
+} from "./ws-hub/sessions-handler.ts";
 import { readGlobalPiWsBind } from "./daemon-shared.ts";
 
 const log = createLogger("pi-ws-server");
@@ -262,6 +267,7 @@ export async function startPiWsServer(opts: StartPiWsServerOptions = {}): Promis
   const hub = createWsHub({ serverId: opts.serverId });
   const sessionsHandler = createSessionsHandler({
     broadcastEvent: (ev) => hub.broadcastEvent(ev),
+    callPeerRpc: hub.callPeerRpc,
   });
   const runtimeHandler = createRuntimeHandler({
     broadcastEvent: (ev) => hub.broadcastEvent(ev),
@@ -274,6 +280,7 @@ export async function startPiWsServer(opts: StartPiWsServerOptions = {}): Promis
   const confirmHandler = createConfirmHandler({ hub });
   hub.registerHandler(sessionsHandler);
   hub.registerHandler(runtimeHandler);
+  hub.registerHandler(createDiffHandler({ broadcastEvent: (ev) => hub.broadcastEvent(ev), listenAddress: bind }));
   hub.registerHandler(comsHandler);
   hub.registerHandler(confirmHandler);
   for (const extraHandler of opts.handlers ?? []) {
@@ -463,6 +470,52 @@ export async function startPiWsServer(opts: StartPiWsServerOptions = {}): Promis
       }
 
       sendJson(res, 405, { error: "Method not allowed" });
+      return;
+    }
+
+    if (url.pathname === "/api/reload") {
+      if (method !== "POST") {
+        sendJson(res, 405, { error: "Method not allowed" });
+        return;
+      }
+      const origin = req.headers.origin;
+      if (origin && !isAllowedDaemonOrigin(origin, req.headers.host, bind)) {
+        log.warn("ws_server_rejected_reload_origin", { origin, host: req.headers.host });
+        sendJson(res, 403, { error: "Forbidden Origin header" });
+        return;
+      }
+      const auth = authorizeRequest(req);
+      if (!auth.ok) {
+        sendJson(res, auth.status, { error: auth.error });
+        return;
+      }
+      if (auth.token ? auth.token.role !== "client" : !auth.isLoopback) {
+        log.warn("ws_server_rejected_reload_role", {
+          role: auth.token?.role ?? null,
+          tokenId: auth.token?.tokenId ?? null,
+          isLoopback: auth.isLoopback,
+        });
+        sendJson(res, 403, { error: "Reload requires a loopback request or client-role bearer token" });
+        return;
+      }
+      const contentType = String(req.headers["content-type"] ?? "").trim().toLowerCase();
+      if (!/^application\/json(?:\s*;|$)/.test(contentType)) {
+        sendJson(res, 415, { error: "Content-Type must be application/json" });
+        return;
+      }
+      const bodyRes = await readJsonBody(req);
+      if (!bodyRes.ok) {
+        sendJson(res, bodyRes.status, { error: bodyRes.error });
+        return;
+      }
+      try {
+        const result = await sessionsHandler.reloadSessions(parseSessionReloadParams(bodyRes.data));
+        sendJson(res, 200, result);
+      } catch (err: any) {
+        const code = typeof err?.code === "string" ? err.code : "reload_failed";
+        const status = code === "invalid_request" ? 400 : 500;
+        sendJson(res, status, { error: err instanceof Error ? err.message : String(err), code });
+      }
       return;
     }
 

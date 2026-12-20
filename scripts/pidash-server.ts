@@ -10,6 +10,8 @@
  */
 
 import * as fs from "node:fs";
+import * as http from "node:http";
+import * as https from "node:https";
 import * as os from "node:os";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -21,7 +23,7 @@ import {
 } from "../extensions/shared/lan-host.ts";
 import { createLogger } from "../extensions/shared/logger.ts";
 import type { SessionInfo, SessionSnapshotPayload } from "../extensions/shared/types.ts";
-import { createWsHubClient, type WsHubClient } from "../extensions/shared/ws-hub-client.ts";
+import { createWsHubClient, resolveWsHubConnection, type WsHubClient } from "../extensions/shared/ws-hub-client.ts";
 import { DEFAULT_PI_WS_PORT, type WsHubEventMessage } from "../extensions/shared/ws-hub-protocol.ts";
 import { wsHubPeersToRegistryRows, type RegistryEntry } from "../extensions/coms/coms-registry.ts";
 import type { RegistryRow } from "../extensions/coms/coms-registry-core.ts";
@@ -36,6 +38,7 @@ import {
   classifyBrowserBroadcastAccess,
   createSessionViewState,
   handlePidashBrowserMessage,
+  handlePidashBrowserSessionReload,
   sanitizeSessionForRemoteViewer,
   shouldDeliverSupervisedPeerBroadcast,
   shouldNotifyWorktreeChange,
@@ -43,6 +46,7 @@ import {
   type PiClient,
 } from "./pidash-session-state.ts";
 import type { RuntimeCronSnapshot, SerializedAsyncAgentInfo } from "./ws-hub/runtime-handler.ts";
+import type { SessionReloadResponse } from "./ws-hub/sessions-handler.ts";
 
 const serverLog = createLogger("pidash-server");
 
@@ -96,11 +100,28 @@ const DIRECT_WATCHER_PANEL_TYPES = new Set([
   "new-session-result",
 ]);
 
+function normalizeExplicitWsClientUrl(raw: string): string {
+  try {
+    const parsed = new URL(raw);
+    const isHttp = parsed.protocol === "http:" || parsed.protocol === "https:";
+    const isWs = parsed.protocol === "ws:" || parsed.protocol === "wss:";
+    if (isHttp || (isWs && (parsed.pathname === "/" || parsed.pathname === ""))) {
+      const wsProto = parsed.protocol === "https:" || parsed.protocol === "wss:" ? "wss:" : "ws:";
+      const host = formatHostForUrl(parsed.hostname.replace(/^\[|\]$/g, ""));
+      const portPart = parsed.port ? `:${parsed.port}` : "";
+      return `${wsProto}//${host}${portPart}/ws/client`;
+    }
+  } catch {
+    // preserve raw string if unparseable
+  }
+  return raw;
+}
+
 export function resolvePiWsClientUrl(opts: { piWsUrl?: string; piWsLockfilePath?: string; env?: NodeJS.ProcessEnv } = {}): string {
   const env = opts.env ?? process.env;
-  if (opts.piWsUrl?.trim()) return opts.piWsUrl.trim();
+  if (opts.piWsUrl?.trim()) return normalizeExplicitWsClientUrl(opts.piWsUrl.trim());
   const explicit = env.PI_WS_URL?.trim();
-  if (explicit) return explicit;
+  if (explicit) return normalizeExplicitWsClientUrl(explicit);
 
   const envHost = env.PI_WS_HOST?.trim() || "";
   const envPort = Number(env.PI_WS_PORT);
@@ -338,9 +359,81 @@ export async function startPidashServer(opts: StartPidashServerOptions = {}): Pr
     }
   }
 
+  function postWsHubReload(
+    payload: Record<string, unknown>,
+  ): Promise<SessionReloadResponse | { ok: false; error: string } | null> {
+    const target = resolveWsHubConnection({
+      wsHubUrl: piWsUrl,
+      wsHubToken: piWsToken,
+      lockfilePath: opts.piWsLockfilePath,
+    });
+    if (!target) return Promise.resolve(null);
+    return new Promise((resolve) => {
+      const body = JSON.stringify(payload);
+      const headers: Record<string, string | number> = {
+        "Content-Type": "application/json",
+        "Content-Length": Buffer.byteLength(body, "utf8"),
+        ...(target.token ? { Authorization: `Bearer ${target.token}` } : {}),
+      };
+      const reqFn = target.httpBaseUrl.startsWith("https:") ? https.request : http.request;
+      const req = reqFn(
+        {
+          hostname: target.host,
+          port: target.port,
+          path: "/api/reload",
+          method: "POST",
+          headers,
+          timeout: 12_000,
+          agent: false,
+        },
+        (res) => {
+          let raw = "";
+          res.setEncoding("utf8");
+          res.on("data", (chunk: string) => {
+            if (raw.length < 256_000) raw += chunk;
+          });
+          res.on("end", () => {
+            try {
+              const parsed = JSON.parse(raw);
+              if (res.statusCode && res.statusCode >= 200 && res.statusCode < 300) {
+                resolve(parsed as SessionReloadResponse);
+                return;
+              }
+              resolve({ ok: false, error: parsed?.error ?? `HTTP ${res.statusCode}` });
+            } catch {
+              resolve({ ok: false, error: `HTTP ${res.statusCode ?? 0}` });
+            }
+          });
+        },
+      );
+      req.on("error", (err) => resolve({ ok: false, error: err?.message ?? String(err) }));
+      req.on("timeout", () => {
+        req.destroy();
+        resolve({ ok: false, error: "timeout" });
+      });
+      req.write(body);
+      req.end();
+    });
+  }
+
+  function handleBrowserSessionReload(ws: any, parsed: any): void {
+    handlePidashBrowserSessionReload({
+      ws,
+      parsed,
+      listenAddress,
+      remoteAddress: browserRemoteAddrMap.get(ws),
+      piClients,
+      postReload: postWsHubReload,
+    });
+  }
+
   function handleBrowserMessage(ws: any, parsed: any): void {
     if (parsed?.type === "voice-capabilities") {
       sendVoiceCapabilities(ws, browserRemoteAddrMap.get(ws));
+      return;
+    }
+    if (parsed?.type === "session-reload") {
+      handleBrowserSessionReload(ws, parsed);
       return;
     }
     handlePidashBrowserMessage({
@@ -489,6 +582,7 @@ export async function startPidashServer(opts: StartPidashServerOptions = {}): Pr
     onShutdown: async () => {
       hydrateGeneration++;
       clearHydrateRetry();
+      activeComsFetchTouched = null;
       hubClient.close();
       if (debugLogWriter) await debugLogWriter.flush();
     },
@@ -553,12 +647,83 @@ export async function startPidashServer(opts: StartPidashServerOptions = {}): Pr
   const MAX_HYDRATE_RETRIES = 5;
   const HYDRATE_RETRY_BASE_MS = 250;
   let hydrateRetryTimer: ReturnType<typeof setTimeout> | null = null;
+  let comsHydrateRetryTimer: ReturnType<typeof setTimeout> | null = null;
+  let activeComsFetchTouched: Set<string> | null = null;
   let hydrateGeneration = 0;
+
+  function clearComsHydrateRetry(): void {
+    if (comsHydrateRetryTimer) {
+      clearTimeout(comsHydrateRetryTimer);
+      comsHydrateRetryTimer = null;
+    }
+  }
 
   function clearHydrateRetry(): void {
     if (hydrateRetryTimer) {
       clearTimeout(hydrateRetryTimer);
       hydrateRetryTimer = null;
+    }
+    clearComsHydrateRetry();
+  }
+
+  async function hydrateComsPeers(gen: number, attempt = 0): Promise<void> {
+    if (!hubHasComs) {
+      liveComsPeers.clear();
+      return;
+    }
+    const touched = new Set<string>();
+    activeComsFetchTouched = touched;
+    try {
+      const peerSnap = await hubClient.rpc<{ peers?: Array<RegistryEntry & { project: string }> }>("coms", "peers", {});
+      if (gen !== hydrateGeneration) return;
+      clearComsHydrateRetry();
+      const peerRows = wsHubPeersToRegistryRows(
+        (peerSnap?.peers ?? []).filter((p) => p && typeof p.coms_session_id === "string" && typeof p.name === "string"),
+      );
+      const seenPeerIds = new Set<string>();
+      for (const row of peerRows) {
+        if (!row.comsSessionId) continue;
+        seenPeerIds.add(row.comsSessionId);
+        if (!touched.has(row.comsSessionId)) {
+          liveComsPeers.set(row.comsSessionId, row);
+        }
+      }
+      for (const existingId of Array.from(liveComsPeers.keys())) {
+        if (!seenPeerIds.has(existingId) && !touched.has(existingId)) {
+          liveComsPeers.delete(existingId);
+        }
+      }
+    } catch (err: any) {
+      const detail = err?.message ?? String(err);
+      if (gen !== hydrateGeneration || !hubClient.isConnected()) {
+        serverLog.warn("hub_coms_peers_hydrate_failed", { attempt, error: detail });
+        return;
+      }
+      if (attempt < MAX_HYDRATE_RETRIES) {
+        const nextAttempt = attempt + 1;
+        const delayMs = HYDRATE_RETRY_BASE_MS * 2 ** attempt;
+        serverLog.warn("hub_coms_peers_hydrate_failed", {
+          attempt: nextAttempt,
+          maxRetries: MAX_HYDRATE_RETRIES,
+          retryInMs: delayMs,
+          error: detail,
+        });
+        clearComsHydrateRetry();
+        comsHydrateRetryTimer = setTimeout(() => {
+          comsHydrateRetryTimer = null;
+          if (gen !== hydrateGeneration || !hubClient.isConnected()) return;
+          void hydrateComsPeers(gen, nextAttempt);
+        }, delayMs);
+        if (typeof comsHydrateRetryTimer.unref === "function") comsHydrateRetryTimer.unref();
+      } else {
+        serverLog.warn("hub_coms_peers_hydrate_failed_exhausted", {
+          attempts: attempt,
+          maxRetries: MAX_HYDRATE_RETRIES,
+          error: detail,
+        });
+      }
+    } finally {
+      if (activeComsFetchTouched === touched) activeComsFetchTouched = null;
     }
   }
 
@@ -613,20 +778,8 @@ export async function startPidashServer(opts: StartPidashServerOptions = {}): Pr
         }
       }
 
-      liveComsPeers.clear();
-      if (hubHasComs) {
-        try {
-          const peerSnap = await hubClient.rpc<{ peers?: Array<RegistryEntry & { project: string }> }>("coms", "peers", {});
-          const peerRows = wsHubPeersToRegistryRows(
-            (peerSnap?.peers ?? []).filter((p) => p && typeof p.coms_session_id === "string" && typeof p.name === "string"),
-          );
-          for (const row of peerRows) {
-            if (row.comsSessionId) liveComsPeers.set(row.comsSessionId, row);
-          }
-        } catch {
-          // best-effort: hub may not expose coms domain in isolated unit tests
-        }
-      }
+      await hydrateComsPeers(gen, 0);
+      if (gen !== hydrateGeneration) return;
 
       hydratedOnce = true;
       for (const resolve of hubReadyWaiters.splice(0)) resolve();
@@ -634,6 +787,7 @@ export async function startPidashServer(opts: StartPidashServerOptions = {}): Pr
         sessions: piClients.size,
         asyncAgents: activeAsyncAgents.size,
         crons: sessionCronSnapshots.size,
+        peers: liveComsPeers.size,
       });
     } catch (err: any) {
       const detail = err?.message ?? String(err);
@@ -674,11 +828,17 @@ export async function startPidashServer(opts: StartPidashServerOptions = {}): Pr
         const p = payload?.peer;
         if (p && typeof p === "object" && typeof p.coms_session_id === "string" && typeof p.name === "string") {
           const [row] = wsHubPeersToRegistryRows([p as RegistryEntry & { project: string }]);
-          if (row?.comsSessionId) liveComsPeers.set(row.comsSessionId, row);
+          if (row?.comsSessionId) {
+            liveComsPeers.set(row.comsSessionId, row);
+            activeComsFetchTouched?.add(row.comsSessionId);
+          }
         }
       } else if (ev.event === "coms.peer.left") {
         const leftSid = typeof payload?.sessionId === "string" ? payload.sessionId : ev.sessionId;
-        if (leftSid) liveComsPeers.delete(leftSid);
+        if (leftSid) {
+          liveComsPeers.delete(leftSid);
+          activeComsFetchTouched?.add(leftSid);
+        }
       }
       return;
     }
@@ -922,6 +1082,7 @@ export async function startPidashServer(opts: StartPidashServerOptions = {}): Pr
     hubHasComs = false;
     hydrateGeneration++;
     clearHydrateRetry();
+    activeComsFetchTouched = null;
     serverLog.debug("pi_ws_hub_disconnected", { piWsUrl });
   });
 
@@ -971,6 +1132,7 @@ export async function startPidashServer(opts: StartPidashServerOptions = {}): Pr
     async stop(): Promise<void> {
       hydrateGeneration++;
       clearHydrateRetry();
+      activeComsFetchTouched = null;
       discordBotHandle?.stop?.();
       hubClient.close();
       await daemon.stop();

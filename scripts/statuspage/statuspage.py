@@ -138,6 +138,14 @@ OPEN = {"pending", "partial_implementation", "not_implemented", "focus_areas_edi
 
 AI_REVIEWER_MODES = frozenset({"auto", "qodo", "coderabbit", "both", "off"})
 _QODO_NON_EVIDENCE_STATUSES = frozenset({"", "none", "no_review", "no review", "not_found", "not_run"})
+_QODO_BOT_LOGINS = frozenset({
+    "qodo-code-review",
+    "qodo-code-review[bot]",
+    "qodo-merge-pro",
+    "qodo-merge-pro[bot]",
+    "qodo-merge",
+    "qodo-merge[bot]",
+})
 E2E_GATE_MODES = frozenset({"auto", "required", "advisory", "off"})
 GITHUB_BLOCKING_REVIEW_DECISIONS = frozenset({"CHANGES_REQUESTED", "REVIEW_REQUIRED"})
 GITHUB_ALLOWED_MERGE_STATES = frozenset({"CLEAN", "HAS_HOOKS"})
@@ -780,20 +788,82 @@ def _normalize_ai_reviewer_mode(raw: Any) -> str | None:
     return None
 
 
+def _qodo_state_has_evidence(state: dict[str, Any]) -> bool:
+    """Return True when a Qodo review/CLI state dict contains positive Qodo activity."""
+    if state.get("approved") or state.get("findings") or state.get("reviewed_sha") or state.get("commit_sha"):
+        return True
+    status = str(state.get("status") or "").strip().lower()
+    if status and status not in _QODO_NON_EVIDENCE_STATUSES:
+        return True
+    for count_key in ("total", "total_findings", "unresolved", "unresolved_count", "open", "implemented", "dismissed"):
+        val = state.get(count_key)
+        if isinstance(val, int) and not isinstance(val, bool) and val > 0:
+            return True
+    return False
+
+
 def _review_has_qodo_evidence(review: dict[str, Any] | None) -> bool:
     """Return True when a ``qodo_review()`` payload shows Qodo activity on the PR."""
     if not isinstance(review, dict) or not review.get("available"):
         return False
-    if review.get("approved") or review.get("findings") or review.get("reviewed_sha"):
+    if _qodo_state_has_evidence(review):
         return True
-    status = str(review.get("status") or "").strip().lower()
-    if status and status not in _QODO_NON_EVIDENCE_STATUSES:
-        return True
-    total = review.get("total")
-    if isinstance(total, int) and total > 0:
-        return True
-    unresolved = review.get("unresolved")
-    return isinstance(unresolved, int) and unresolved > 0
+    cli_state = review.get("qodo_cli_state")
+    return isinstance(cli_state, dict) and _qodo_state_has_evidence(cli_state)
+
+
+def _pr_has_qodo_evidence(
+    pr_reviews: Sequence[dict[str, Any]] | None = None,
+    pr_comments: Sequence[dict[str, Any]] | None = None,
+) -> bool:
+    """Return True when PR reviews or comments were authored by a known Qodo bot login."""
+    for items in (pr_reviews or (), pr_comments or ()):
+        if not isinstance(items, Sequence) or isinstance(items, (str, bytes)):
+            continue
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            login = _extract_author_login(item.get("author") or item.get("user")).lower()
+            if login in _QODO_BOT_LOGINS:
+                return True
+    return False
+
+
+def _preserved_head_qodo_review(previous_card: dict[str, Any] | None, head: str) -> dict[str, Any] | None:
+    """Return last-known exact-HEAD Qodo review state from ``previous_card``, or None."""
+    if not head or not isinstance(previous_card, dict) or previous_card.get("error"):
+        return None
+    prev_head = str(previous_card.get("head") or "")
+    if prev_head and not sha_matches(prev_head, head):
+        return None
+
+    prev_ai = previous_card.get("ai_reviewer")
+    prev_ai_qodo = prev_ai.get("qodo") if isinstance(prev_ai, dict) else None
+    prev_qodo = previous_card.get("qodo")
+    if isinstance(prev_qodo, dict) and prev_qodo.get("provider") == "coderabbit":
+        prev_qodo = None
+
+    if isinstance(prev_ai, dict):
+        prev_providers = prev_ai.get("providers")
+        prev_provider = str(prev_ai.get("provider") or "")
+        had_qodo = (
+            (isinstance(prev_ai_qodo, dict) and bool(prev_ai_qodo.get("active", True)))
+            or (isinstance(prev_providers, list) and "qodo" in prev_providers)
+            or prev_provider in ("qodo", "both")
+        )
+        if not had_qodo:
+            return None
+
+    candidate: dict[str, Any] | None = None
+    if isinstance(prev_qodo, dict) and prev_qodo.get("available") and _review_has_qodo_evidence(prev_qodo):
+        candidate = dict(prev_qodo)
+    elif isinstance(prev_ai_qodo, dict) and prev_ai_qodo.get("available") and _review_has_qodo_evidence(prev_ai_qodo):
+        candidate = dict(prev_ai_qodo)
+    if candidate is None:
+        return None
+    if not sha_matches(str(candidate.get("reviewed_sha") or ""), head):
+        return None
+    return candidate
 
 
 def _review_has_coderabbit_evidence(review: dict[str, Any] | None) -> bool:
@@ -831,32 +901,36 @@ def detect_ai_reviewers(
     *,
     skip_qodo: bool = False,
     review_probe: dict[str, Any] | None = None,
+    pr_reviews: Sequence[dict[str, Any]] | None = None,
+    pr_comments: Sequence[dict[str, Any]] | None = None,
 ) -> list[str]:
     """Detect ALL active AI reviewer providers independently in canonical order ``["qodo", "coderabbit"]``.
 
-    In ``auto`` mode, detection relies strictly on live PR evidence (check runs and PR review/comment
-    data from ``review_probe``) — never on repository config files on disk, which may be stale
+    In ``auto`` mode, detection relies strictly on live PR evidence (check runs, PR reviews/comments,
+    and ``review_probe`` session state) — never on repository config files on disk, which may be stale
     leftovers from an uninstalled or disabled bot. Explicit ``mode`` overrides (``qodo``,
-    ``coderabbit``, ``both``, ``off``) force the selected provider(s).
+    ``coderabbit``, ``both``, ``off``) force the selected provider(s). ``skip_qodo`` only skips
+    running the Qodo CLI probe and never suppresses live Qodo PR evidence or explicit ``mode``.
     """
-    _ = repo_path
+    _ = repo_path, skip_qodo
     normalized = _normalize_ai_reviewer_mode(mode) or "auto"
     if normalized == "off":
         return []
     if normalized == "qodo":
-        return [] if skip_qodo else ["qodo"]
+        return ["qodo"]
     if normalized == "coderabbit":
         return ["coderabbit"]
     if normalized == "both":
-        return ["coderabbit"] if skip_qodo else ["qodo", "coderabbit"]
+        return ["qodo", "coderabbit"]
 
     # "auto": inspect live PR evidence for each provider independently (never mutually exclusive).
     providers: list[str] = []
     check_names = [str(c.get("name") or "").lower() for c in (checks or []) if isinstance(c, dict)]
 
-    if not skip_qodo and (
+    if (
         any(tok in name for name in check_names for tok in ("qodo", "pr-agent", "codium"))
         or _review_has_qodo_evidence(review_probe)
+        or _pr_has_qodo_evidence(pr_reviews, pr_comments)
     ):
         providers.append("qodo")
 
@@ -873,10 +947,20 @@ def detect_ai_reviewer_provider(
     *,
     skip_qodo: bool = False,
     review_probe: dict[str, Any] | None = None,
+    pr_reviews: Sequence[dict[str, Any]] | None = None,
+    pr_comments: Sequence[dict[str, Any]] | None = None,
 ) -> str:
     """Resolve active AI reviewer summary (``qodo`` | ``coderabbit`` | ``both`` | ``off``)."""
     return ai_provider_label(
-        detect_ai_reviewers(repo_path, checks, mode, skip_qodo=skip_qodo, review_probe=review_probe)
+        detect_ai_reviewers(
+            repo_path,
+            checks,
+            mode,
+            skip_qodo=skip_qodo,
+            review_probe=review_probe,
+            pr_reviews=pr_reviews,
+            pr_comments=pr_comments,
+        )
     )
 
 
@@ -1469,6 +1553,8 @@ def skip_verdict(
 def qodo_verdict(review: dict[str, Any], head: str) -> tuple[bool, str]:
     """Approval is Qodo's ``approved`` boolean. Nothing is re-derived from counts."""
     if not review.get("available"):
+        if review.get("probe_failed"):
+            return False, "Qodo unavailable"
         if review.get("skipped"):
             return False, "Qodo skipped"
         return False, "Qodo unavailable"
@@ -3582,7 +3668,7 @@ def pr_report(
         "--repo",
         repo,
         "--json",
-        "number,title,url,headRefName,headRefOid,isDraft,mergeable,mergeStateStatus,reviewDecision,updatedAt,body,state,mergedAt,author,mergeCommit",
+        "number,title,url,headRefName,headRefOid,isDraft,mergeable,mergeStateStatus,reviewDecision,updatedAt,body,state,mergedAt,author,mergeCommit,reviews,comments",
     ])
     if not isinstance(pr, dict) or not pr:
         reason = pr_err or "could not read PR"
@@ -3648,12 +3734,42 @@ def pr_report(
     if active_cfg.get("qodo_enabled") is False and ai_mode == "auto":
         ai_mode = "off"
 
-    review_probe: dict[str, Any] | None = None
-    if not skip_qodo and ai_mode in ("auto", "qodo", "both"):
-        review_probe = qodo_review(
-            pr_url,
-            qodo_dir=(out / "qodo") if out is not None else None,
-        )
+    pr_reviews = pr.get("reviews") if isinstance(pr.get("reviews"), list) else []
+    pr_comments = pr.get("comments") if isinstance(pr.get("comments"), list) else []
+
+    qodo_probe_desired = ai_mode in ("auto", "qodo", "both")
+    raw_review_probe: dict[str, Any] | None = None
+    qodo_probe_skipped = False
+    qodo_probe_failed = False
+    qodo_probe_error = ""
+    if qodo_probe_desired:
+        if skip_qodo:
+            qodo_probe_skipped = True
+        else:
+            raw_review_probe = qodo_review(
+                pr_url,
+                qodo_dir=(out / "qodo") if out is not None else None,
+            )
+            if not (isinstance(raw_review_probe, dict) and raw_review_probe.get("available")):
+                qodo_probe_failed = True
+                raw_err = str((raw_review_probe or {}).get("error") or "").strip()
+                qodo_probe_error = (
+                    f"Qodo probe unavailable ({raw_err})"
+                    if raw_err and not raw_err.lower().startswith("qodo probe unavailable")
+                    else (raw_err or "Qodo probe unavailable")
+                )
+
+    preserved_qodo = (
+        _preserved_head_qodo_review(previous_card, head) if (qodo_probe_failed or qodo_probe_skipped) else None
+    )
+    if preserved_qodo is not None:
+        effective_review_probe: dict[str, Any] | None = {
+            **preserved_qodo,
+            "preserved": True,
+            **({"skipped": True} if qodo_probe_skipped else {"probe_error": qodo_probe_error}),
+        }
+    else:
+        effective_review_probe = raw_review_probe
 
     latest_cr_run = latest_coderabbit_check_run(check_runs)
     checks_for_ai = (
@@ -3667,7 +3783,9 @@ def pr_report(
         checks_for_ai,
         ai_mode,
         skip_qodo=skip_qodo,
-        review_probe=review_probe,
+        review_probe=effective_review_probe,
+        pr_reviews=pr_reviews,
+        pr_comments=pr_comments,
     )
     ai_provider = ai_provider_label(ai_providers)
     qodo_active = "qodo" in ai_providers
@@ -3675,10 +3793,10 @@ def pr_report(
     ai_active = bool(ai_providers)
 
     dedup = None
-    probe_threads = review_probe.get("threads_open") if isinstance(review_probe, dict) else None
+    probe_threads = raw_review_probe.get("threads_open") if isinstance(raw_review_probe, dict) else None
     if isinstance(probe_threads, int):
         threads_open: int | None = probe_threads
-    elif isinstance(review_probe, dict) and review_probe.get("available"):
+    elif isinstance(raw_review_probe, dict) and raw_review_probe.get("available"):
         threads_open = None
     else:
         threads_open = unresolved_threads(pr_url)
@@ -3687,11 +3805,28 @@ def pr_report(
     qodo_ok = False
     qodo_verdict_str = ""
     if qodo_active:
-        qodo_data = (
-            review_probe
-            if isinstance(review_probe, dict)
-            else {"available": False, "skipped": skip_qodo, "error": "Qodo unavailable"}
-        )
+        if isinstance(effective_review_probe, dict) and effective_review_probe.get("available"):
+            qodo_data = dict(effective_review_probe)
+            if preserved_qodo is not None:
+                qodo_data["threads_open"] = threads_open
+        elif qodo_probe_skipped:
+            qodo_data = {
+                "available": False,
+                "skipped": True,
+                "probe_failed": False,
+                "provider": "qodo",
+                "threads_open": threads_open,
+                "error": "Qodo probe skipped",
+            }
+        else:
+            qodo_data = {
+                "available": False,
+                "skipped": False,
+                "probe_failed": True,
+                "provider": "qodo",
+                "threads_open": threads_open,
+                "error": qodo_probe_error or "Qodo probe unavailable",
+            }
         qodo_ok, qodo_verdict_str = qodo_verdict(qodo_data, head)
         annotate_reviewed(qodo_data, dedup, head)
 
@@ -3705,6 +3840,24 @@ def pr_report(
         review = qodo_data
     elif cr_active and cr_data is not None:
         review = cr_data
+    elif qodo_probe_skipped:
+        review = {
+            "available": False,
+            "skipped": True,
+            "probe_failed": False,
+            "provider": "unknown",
+            "threads_open": threads_open,
+            "error": "Qodo probe skipped",
+        }
+    elif qodo_probe_failed:
+        review = {
+            "available": False,
+            "skipped": False,
+            "probe_failed": True,
+            "provider": "unknown",
+            "threads_open": threads_open,
+            "error": qodo_probe_error or "Qodo probe unavailable",
+        }
     else:
         review = {
             "available": False,
@@ -3946,6 +4099,21 @@ def pr_report(
         merge_state_status=merge_state_status,
     )
 
+    ai_probe_unresolved = not ai_active and (qodo_probe_skipped or qodo_probe_failed)
+    ai_reviewer_block: dict[str, Any] = {
+        "active": ai_active,
+        "provider": "unknown" if ai_probe_unresolved else ai_provider,
+        "providers": list(ai_providers),
+        "approved": approved if ai_active else None,
+        "verdict": str(review.get("error") or "") if ai_probe_unresolved else verdict,
+        "recommended_command": recommended_review_command(ai_providers),
+        "qodo": qodo_state_summary,
+        "coderabbit": cr_state_summary,
+    }
+    if ai_probe_unresolved:
+        ai_reviewer_block["skipped"] = qodo_probe_skipped
+        ai_reviewer_block["probe_failed"] = qodo_probe_failed
+
     report: dict[str, Any] = {
         "number": pr["number"],
         "title": pr["title"],
@@ -3976,16 +4144,7 @@ def pr_report(
         "updated": pr.get("updatedAt"),
         "issues": [f"#{i}" for i in issues],
         "jira": jira,
-        "ai_reviewer": {
-            "active": ai_active,
-            "provider": ai_provider,
-            "providers": list(ai_providers),
-            "approved": approved if ai_active else None,
-            "verdict": verdict,
-            "recommended_command": recommended_review_command(ai_providers),
-            "qodo": qodo_state_summary,
-            "coderabbit": cr_state_summary,
-        },
+        "ai_reviewer": ai_reviewer_block,
         "qodo": review,
         "qodo_approved": qodo_ok if qodo_active else False,
         "qodo_verdict": qodo_verdict_str if qodo_active else verdict,
@@ -4308,6 +4467,12 @@ def summary_lines(payload: dict[str, Any], *, strict_behind_blocks: bool = False
                 gaps.append(f"{ai_provider}: {pr.get('qodo_verdict')}")
             elif (pr.get("qodo") or {}).get("reviewed_sha_kind") != "at_head":
                 gaps.append(f"{ai_provider}: not reviewed at head")
+        elif isinstance(ai_info, dict) and (
+            ai_info.get("provider") == "unknown" or ai_info.get("skipped") or ai_info.get("probe_failed")
+        ):
+            probe_msg = str(ai_info.get("verdict") or (pr.get("qodo") or {}).get("error") or "").strip()
+            if probe_msg:
+                gaps.append(probe_msg)
         decision = str(pr.get("review_decision") or "").strip().upper()
         if decision in GITHUB_BLOCKING_REVIEW_DECISIONS:
             gaps.append(f"review: {decision.lower().replace('_', ' ')}")

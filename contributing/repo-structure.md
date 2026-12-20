@@ -160,7 +160,8 @@ pi-config/
 │   │       └── dist/               # Built output (generated, gitignored)
 │   ├── pidiff/                      # Diff viewer extension (standalone)
 │   │   ├── index.ts                 # Entry point
-│   │   ├── pidiff.ts                # Thin adapter over createDaemonClient + lockfile.ts (per-project diff server)
+│   │   ├── pidiff.ts                # Thin UI daemon lifecycle manager + ws-hub `diff.*` RPC & `diff.changed` registration (#1892)
+│   │   ├── diff-ops.ts              # Peer-side hardened git diff/status/file/worktrees/commits executor (#1892)
 │   │   ├── lockfile.ts              # Dedicated pidiff PID, port-probe, `.pi/run` lockfile, server-PID, and spawn-lock module
 │   │   └── pidiff-ui/               # React diff viewer UI (@pierre/diffs + @pierre/trees; deep DiffSessionController in src/lib/diff-session-controller.ts)
 │   ├── openai-compatible-discovery/ # Config-gated /v1/models discovery on configured providers
@@ -279,7 +280,7 @@ pi-config/
 │   ├── pidash-server.ts             # Pidash UI & `/api/*` daemon (subscribes to `pi-ws-server` `/ws/client` + serves `/ws/browser` + Discord bot) (#1893)
 │   ├── pidash-discord.ts            # Standalone/embedded Discord bot entry point consuming `pi-ws-server` directly (#1894)
 │   ├── pidash-api.ts                # Loopback-only read-only HTTP JSON /api/* surface for pidash (16 endpoints incl. /api/discord + /api/podman-build-status)
-│   ├── pidiff-server.ts             # Pidiff per-project server (diff hub with review comments, one per project cwd)
+│   ├── pidiff-server.ts             # Thin browser UI server consuming `pi-ws-server` `/ws/client` (`diff.*` RPCs & `diff.changed` events; `/ws/browser` only) (#1892)
 │   ├── pidiff-git-diff.ts           # Batched git cat-file blob reader, diff status parser, and worktree list parser
 │   ├── pidiff-git-ignore.ts         # Chokidar gitignore filter (top-level dirs vs nested prefixes)
 │   ├── statuspage/                  # Built-in general-purpose 2-layer Status Page (Python stdlib + Node SSR)
@@ -292,9 +293,10 @@ pi-config/
 │   │   ├── verify_statuspage.py     # Invariant verifier (generic + strict gated repos)
 │   │   └── e2e-checks.schema.json   # Local E2E check record schema
 │   ├── pi-ws-server.ts             # Zero-UI control-plane WebSocket & HTTP hub daemon (bearer-token auth, lockfile ~/.pi/pi-ws-server.lock) (#1889)
-│   ├── ws-hub/                     # Pluggable pi-ws-server domain handlers (#1889, #1891, #1893)
+│   ├── ws-hub/                     # Pluggable pi-ws-server domain handlers (#1889, #1891, #1892, #1893)
 │   │   ├── auth.ts                 # Bearer token store (SHA-256 digests, constant-time verify, TTL mint/revoke)
 │   │   ├── coms-handler.ts         # COMS routing, durable FIFO/priority queues, msg_id dedup, shutdown & confirm.* bridge (#1891)
+│   │   ├── diff-handler.ts         # `diff` domain handler routing `diff.{status,changes,file,worktrees,commits,review}` RPCs and `diff.changed` events (#1892)
 │   │   ├── hub.ts                  # Domain handler registry, RPC router, and event broadcaster
 │   │   ├── runtime-handler.ts      # Live SessionViewState, streaming deltas, async subagent registry, cron snapshots, & browser→session RPCs (#1893)
 │   │   └── sessions-handler.ts     # Live session & peer registry domain handler

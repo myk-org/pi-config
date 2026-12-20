@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import contextlib
 import importlib.util
 import json
 import logging
@@ -10,6 +11,7 @@ import sqlite3
 import stat
 import sys
 import threading
+from collections.abc import Generator
 from datetime import UTC, date, datetime
 from pathlib import Path
 from typing import Any
@@ -2964,3 +2966,556 @@ def test_peer_attribution_index_reads_supervision_records_without_scanning_proje
     assert idx["parent_by_session_id"]["peer-sid-b"] == "parent-uuid-b"
     assert "legacy-sid-ignored" not in idx["by_session_id"]
     assert "legacy-sid-ignored" not in idx["parent_by_session_id"]
+
+
+_AUDIT_IO_LOCK = threading.Lock()
+_AUDIT_IO_INSTALLED = False
+_AUDIT_IO_CAPTURE: list[tuple[str, str]] | None = None
+
+
+def _audit_io_hook(event: str, args: tuple[Any, ...]) -> None:
+    capture = _AUDIT_IO_CAPTURE
+    if capture is None:
+        return
+    if event in ("open", "os.scandir", "os.listdir") and args and isinstance(args[0], (str, bytes, os.PathLike)):
+        capture.append((event, os.fsdecode(args[0])))
+
+
+@contextlib.contextmanager
+def _capture_fs_io() -> Generator[list[tuple[str, str]]]:
+    """Capture OS-level file opens and directory listings via CPython's audit hook."""
+    global _AUDIT_IO_INSTALLED, _AUDIT_IO_CAPTURE
+    events: list[tuple[str, str]] = []
+    with _AUDIT_IO_LOCK:
+        if not _AUDIT_IO_INSTALLED:
+            sys.addaudithook(_audit_io_hook)
+            _AUDIT_IO_INSTALLED = True
+        prev = _AUDIT_IO_CAPTURE
+        _AUDIT_IO_CAPTURE = events
+    try:
+        yield events
+    finally:
+        with _AUDIT_IO_LOCK:
+            _AUDIT_IO_CAPTURE = prev
+
+
+def _path_under(candidate: str, root: Path) -> bool:
+    norm_cand = os.path.normpath(candidate)
+    for base in {os.path.normpath(str(root)), os.path.normpath(str(root.resolve()))}:
+        if norm_cand == base or norm_cand.startswith(base + os.sep):
+            return True
+    return False
+
+
+def test_default_coms_dirs_deduplicates_repeated_project_roots(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Duplicate project roots return deduplicated COMS dirs without repeated settings reads."""
+    fake_home = tmp_path / "home"
+    (fake_home / ".pi").mkdir(parents=True)
+    proj_root = tmp_path / "repo-dup"
+    (proj_root / ".pi").mkdir(parents=True)
+    custom_coms = tmp_path / "custom-coms"
+    custom_coms.mkdir()
+    (proj_root / ".pi" / "pi-config-settings.json").write_text(
+        json.dumps({"coms_dir": str(custom_coms)}),
+        encoding="utf-8",
+    )
+    monkeypatch.delenv("PI_COMS_DIR", raising=False)
+    monkeypatch.setattr(Path, "home", lambda: fake_home)
+
+    with _capture_fs_io() as single_io:
+        single_dirs = usage_db.default_coms_dirs(extra_project_roots=[str(proj_root)])
+
+    roots = [str(proj_root), f"{proj_root}/", f"{proj_root}/."] * 100
+    with _capture_fs_io() as duped_io:
+        duped_dirs = usage_db.default_coms_dirs(extra_project_roots=roots)
+
+    assert duped_dirs == single_dirs
+    assert custom_coms in duped_dirs
+    assert duped_dirs.count(custom_coms) == 1
+    single_opens = [p for ev, p in single_io if ev == "open" and _path_under(p, proj_root / ".pi")]
+    duped_opens = [p for ev, p in duped_io if ev == "open" and _path_under(p, proj_root / ".pi")]
+    assert single_opens
+    assert len(duped_opens) == len(single_opens)
+
+
+def test_incremental_sync_skips_unchanged_sandbox_attribution(tmp_path: Path) -> None:
+    """Incremental sync preserves totals and peer attribution while skipping reads and DB writes on unchanged files."""
+    sessions_dir = tmp_path / "sessions"
+    host_dir = sessions_dir / "--home-alice-demo--"
+    host_dir.mkdir(parents=True)
+    sandboxes_dir = tmp_path / "sandboxes"
+    peers_dir = tmp_path / "coms" / "peers"
+    peers_dir.mkdir(parents=True)
+    db_path = tmp_path / "usage.db"
+
+    (host_dir / "host.jsonl").write_text(
+        _session_header("host-1", "/home/alice/demo", "2026-05-10T08:00:00Z")
+        + _assistant_turn(
+            ts="2026-05-10T08:01:00Z", provider="anthropic", model="claude-sonnet-4-5", inp=100, out=50, cost_total=0.20
+        ),
+        encoding="utf-8",
+    )
+    sandbox_count = 15
+    for idx in range(sandbox_count):
+        sb_dir = sandboxes_dir / f"pi-peer-demo-w{idx}-1111{idx:04d}"
+        sb_sess = sb_dir / "agent-dir" / "sessions" / "--workspace--"
+        sb_sess.mkdir(parents=True)
+        (sb_dir / "sandbox-meta.json").write_text(
+            json.dumps({
+                "cname": f"w{idx}",
+                "project": "home__alice__demo",
+                "sourceCwd": "/home/alice/demo",
+                "containerName": sb_dir.name,
+                "parentPiSessionId": "host-1",
+            }),
+            encoding="utf-8",
+        )
+        (sb_sess / f"s{idx}.jsonl").write_text(
+            _session_header(f"peer-{idx}", str(sb_dir / "workspace"), "2026-05-10T09:00:00Z")
+            + _assistant_turn(
+                ts="2026-05-10T09:01:00Z", provider="google", model="gemini-4-neon", inp=100, out=50, cost_total=0.10
+            ),
+            encoding="utf-8",
+        )
+
+    first = usage_db.sync_usage_db(
+        db_path=db_path,
+        sessions_dir=sessions_dir,
+        sandboxes_dir=sandboxes_dir,
+        coms_peers_dir=peers_dir,
+        force=True,
+    )
+    assert first["files_updated"] == 1 + sandbox_count
+    assert first["files_indexed"] == 1 + sandbox_count
+
+    before = usage_db.query_usage(period="all", db_path=db_path)
+    assert before["totals"]["sessions"] == 1 + sandbox_count
+    assert before["totals"]["cost_usd"] == pytest.approx(0.20 + sandbox_count * 0.10)
+    before_parents = {s["session_id"]: s["parent_session_id"] for p in before["projects"] for s in p["sessions"]}
+    assert all(before_parents[f"peer-{idx}"] == "host-1" for idx in range(sandbox_count))
+
+    observer = sqlite3.connect(str(db_path))
+    try:
+        version_before = observer.execute("PRAGMA data_version").fetchone()[0]
+        with _capture_fs_io() as io_events:
+            second = usage_db.sync_usage_db(
+                db_path=db_path,
+                sessions_dir=sessions_dir,
+                sandboxes_dir=sandboxes_dir,
+                coms_peers_dir=peers_dir,
+                force=True,
+            )
+        version_after = observer.execute("PRAGMA data_version").fetchone()[0]
+    finally:
+        observer.close()
+
+    assert second["files_updated"] == 0
+    assert second["files_indexed"] == 1 + sandbox_count
+    assert second["files_pruned"] == 0
+    assert version_after == version_before
+    assert [p for ev, p in io_events if ev == "open" and _path_under(p, sandboxes_dir)] == []
+    assert [p for ev, p in io_events if ev == "open" and _path_under(p, sessions_dir)] == []
+
+    after = usage_db.query_usage(period="all", db_path=db_path)
+    assert after["totals"] == before["totals"]
+    after_parents = {s["session_id"]: s["parent_session_id"] for p in after["projects"] for s in p["sessions"]}
+    assert after_parents == before_parents
+
+
+def test_sandbox_discovery_skips_workspace_tree(tmp_path: Path) -> None:
+    """Sandbox discovery ignores cloned workspace trees so decoy transcripts never inflate usage."""
+    sessions_dir = tmp_path / "sessions"
+    sessions_dir.mkdir(parents=True)
+    sandboxes_dir = tmp_path / "sandboxes"
+    sb_dir = sandboxes_dir / "pi-peer-demo-w1-aaaabbbb"
+    sb_sess = sb_dir / "agent-dir" / "sessions" / "--workspace--"
+    sb_sess.mkdir(parents=True)
+    workspace_nested = sb_dir / "workspace" / "src" / "deep"
+    workspace_nested.mkdir(parents=True)
+    workspace_fake_sess = sb_dir / "workspace" / "agent-dir" / "sessions" / "--workspace--"
+    workspace_fake_sess.mkdir(parents=True)
+    (sb_dir / "sandbox-meta.json").write_text(
+        json.dumps({
+            "cname": "w1",
+            "project": "home__alice__demo",
+            "sourceCwd": "/home/alice/demo",
+            "containerName": sb_dir.name,
+            "parentPiSessionId": "parent-1",
+        }),
+        encoding="utf-8",
+    )
+    (sb_sess / "real.jsonl").write_text(
+        _session_header("real-peer", str(sb_dir / "workspace"), "2026-05-10T10:00:00Z")
+        + _assistant_turn(
+            ts="2026-05-10T10:01:00Z", provider="google", model="gemini-4-neon", inp=100, out=50, cost_total=0.25
+        ),
+        encoding="utf-8",
+    )
+    (workspace_nested / "decoy.jsonl").write_text(
+        _session_header("decoy", str(sb_dir / "workspace"), "2026-05-10T10:00:00Z")
+        + _assistant_turn(
+            ts="2026-05-10T10:01:00Z", provider="google", model="gemini-4-neon", inp=999, out=999, cost_total=9.99
+        ),
+        encoding="utf-8",
+    )
+    (workspace_fake_sess / "nested-decoy.jsonl").write_text(
+        _session_header("nested-decoy", str(sb_dir / "workspace"), "2026-05-10T10:00:00Z")
+        + _assistant_turn(
+            ts="2026-05-10T10:01:00Z", provider="google", model="gemini-4-neon", inp=500, out=500, cost_total=5.00
+        ),
+        encoding="utf-8",
+    )
+
+    with _capture_fs_io() as io_events:
+        res = usage_db.sync_and_query_usage(
+            period="all",
+            db_path=tmp_path / "usage.db",
+            sessions_dir=sessions_dir,
+            sandboxes_dir=sandboxes_dir,
+            coms_peers_dir=tmp_path / "empty-peers",
+            force=True,
+        )
+    assert res["totals"]["sessions"] == 1
+    assert res["totals"]["turns"] == 1
+    assert res["totals"]["cost_usd"] == pytest.approx(0.25)
+    assert [(ev, p) for ev, p in io_events if _path_under(p, sb_dir / "workspace")] == []
+
+
+def test_incremental_sandbox_sync_updates_only_dirty_sandboxes(tmp_path: Path) -> None:
+    """Modified or new sandbox files update SQLite accurately without reopening clean sandboxes."""
+    sessions_dir = tmp_path / "sessions"
+    sessions_dir.mkdir(parents=True)
+    sandboxes_dir = tmp_path / "sandboxes"
+    peers_dir = tmp_path / "coms" / "peers"
+    peers_dir.mkdir(parents=True)
+    db_path = tmp_path / "usage.db"
+
+    sb_clean = sandboxes_dir / "pi-peer-demo-clean-11111111"
+    sb_dirty = sandboxes_dir / "pi-peer-demo-dirty-22222222"
+    for name, sb_dir, sid in (("clean", sb_clean, "s-clean"), ("dirty", sb_dirty, "s-dirty")):
+        sb_sess = sb_dir / "agent-dir" / "sessions" / "--workspace--"
+        sb_sess.mkdir(parents=True)
+        (sb_dir / "sandbox-meta.json").write_text(
+            json.dumps({
+                "cname": name,
+                "project": "home__alice__demo",
+                "sourceCwd": "/home/alice/demo",
+                "containerName": sb_dir.name,
+                "parentPiSessionId": "main-1",
+            }),
+            encoding="utf-8",
+        )
+        (sb_sess / f"{sid}.jsonl").write_text(
+            _session_header(sid, str(sb_dir / "workspace"), "2026-05-10T10:00:00Z")
+            + _assistant_turn(
+                ts="2026-05-10T10:01:00Z", provider="google", model="gemini-4-neon", inp=100, out=50, cost_total=0.30
+            ),
+            encoding="utf-8",
+        )
+
+    usage_db.sync_usage_db(
+        db_path=db_path,
+        sessions_dir=sessions_dir,
+        sandboxes_dir=sandboxes_dir,
+        coms_peers_dir=peers_dir,
+        force=True,
+    )
+
+    # Append a turn to sb_dirty and add a brand-new sandbox sb_new
+    dirty_file = sb_dirty / "agent-dir" / "sessions" / "--workspace--" / "s-dirty.jsonl"
+    with open(dirty_file, "ab") as fh:
+        fh.write(
+            _assistant_turn(
+                ts="2026-05-10T10:05:00Z", provider="google", model="gemini-4-neon", inp=200, out=80, cost_total=0.45
+            ).encode("utf-8")
+        )
+    sb_new = sandboxes_dir / "pi-peer-demo-new-33333333"
+    sb_new_sess = sb_new / "agent-dir" / "sessions" / "--workspace--"
+    sb_new_sess.mkdir(parents=True)
+    (sb_new / "sandbox-meta.json").write_text(
+        json.dumps({
+            "cname": "fresh",
+            "project": "home__alice__demo",
+            "sourceCwd": "/home/alice/demo",
+            "containerName": sb_new.name,
+            "parentPiSessionId": "main-2",
+        }),
+        encoding="utf-8",
+    )
+    (sb_new_sess / "s-new.jsonl").write_text(
+        _session_header("s-new", str(sb_new / "workspace"), "2026-05-10T11:00:00Z")
+        + _assistant_turn(
+            ts="2026-05-10T11:01:00Z", provider="google", model="gemini-4-neon", inp=150, out=50, cost_total=0.25
+        ),
+        encoding="utf-8",
+    )
+
+    with _capture_fs_io() as io_events:
+        res = usage_db.sync_and_query_usage(
+            period="all",
+            db_path=db_path,
+            sessions_dir=sessions_dir,
+            sandboxes_dir=sandboxes_dir,
+            coms_peers_dir=peers_dir,
+            force=True,
+        )
+
+    assert [p for ev, p in io_events if ev == "open" and _path_under(p, sb_clean)] == []
+    assert [p for ev, p in io_events if ev == "open" and _path_under(p, sb_dirty)]
+    assert [p for ev, p in io_events if ev == "open" and _path_under(p, sb_new)]
+    assert res["totals"]["sessions"] == 3
+    assert res["totals"]["turns"] == 4
+    assert res["totals"]["cost_usd"] == pytest.approx(1.30)
+    by_sid = {s["session_id"]: s for p in res["projects"] for s in p["sessions"]}
+    assert by_sid["s-clean"]["parent_session_id"] == "main-1"
+    assert by_sid["s-clean"]["cost_usd"] == pytest.approx(0.30)
+    assert by_sid["s-dirty"]["parent_session_id"] == "main-1"
+    assert by_sid["s-dirty"]["cost_usd"] == pytest.approx(0.75)
+    assert by_sid["s-new"]["parent_session_id"] == "main-2"
+    assert by_sid["s-new"]["cost_usd"] == pytest.approx(0.25)
+
+
+def test_sandbox_discovery_checks_nested_network_mount(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A network mount nested under sandboxes_dir is still checked and skipped safely."""
+    sessions_dir = tmp_path / "sessions"
+    sessions_dir.mkdir(parents=True)
+    sandboxes_dir = tmp_path / "sandboxes"
+
+    sb_good = sandboxes_dir / "pi-peer-good-11111111"
+    (sb_good / "agent-dir" / "sessions" / "--workspace--").mkdir(parents=True)
+    (sb_good / "sandbox-meta.json").write_text(
+        json.dumps({"cname": "good", "sourceCwd": "/home/alice/good", "parentPiSessionId": "p1"}),
+        encoding="utf-8",
+    )
+    (sb_good / "agent-dir" / "sessions" / "--workspace--" / "good.jsonl").write_text(
+        _session_header("good-1", str(sb_good / "workspace"), "2026-05-10T10:00:00Z")
+        + _assistant_turn(
+            ts="2026-05-10T10:01:00Z", provider="google", model="gemini-4-neon", inp=100, out=50, cost_total=0.20
+        ),
+        encoding="utf-8",
+    )
+
+    sb_nfs = sandboxes_dir / "pi-peer-nfs-22222222"
+    nfs_sess = sb_nfs / "agent-dir" / "sessions"
+    (nfs_sess / "--workspace--").mkdir(parents=True)
+    (nfs_sess / "--workspace--" / "bad.jsonl").write_text(
+        _session_header("bad-1", str(sb_nfs / "workspace"), "2026-05-10T10:00:00Z")
+        + _assistant_turn(
+            ts="2026-05-10T10:01:00Z", provider="google", model="gemini-4-neon", inp=100, out=50, cost_total=9.99
+        ),
+        encoding="utf-8",
+    )
+
+    nm_mod = usage_db._load_network_mounts_mod()
+    nested_entry = nm_mod.MountEntry(
+        mountpoint=str(nfs_sess.resolve()),
+        fstype="nfs4",
+        source="192.0.2.1:/export",
+        options="rw",
+        is_network=True,
+    )
+    monkeypatch.setattr(nm_mod, "load_mounts", lambda *_a, **_kw: (nested_entry,))
+
+    def _fake_unavail(path: Path | str, **_kw: Any) -> Any:
+        if os.path.normpath(str(path)) == os.path.normpath(str(nfs_sess.resolve())):
+            return nested_entry.to_network_mount()
+        return None
+
+    monkeypatch.setattr(nm_mod, "get_unreachable_network_mount", _fake_unavail)
+
+    res = usage_db.sync_and_query_usage(
+        period="all",
+        db_path=tmp_path / "usage.db",
+        sessions_dir=sessions_dir,
+        sandboxes_dir=sandboxes_dir,
+        coms_peers_dir=tmp_path / "empty-peers",
+        force=True,
+    )
+    assert res["totals"]["sessions"] == 1
+    assert res["totals"]["cost_usd"] == pytest.approx(0.20)
+
+
+def test_peer_record_fallback_attributes_sandboxes_in_single_pass(tmp_path: Path) -> None:
+    """Peer-record fallback reads each peer record once to attribute all sandboxes, then skips on unchanged sync."""
+    sessions_dir = tmp_path / "sessions"
+    sessions_dir.mkdir(parents=True)
+    sandboxes_dir = tmp_path / "sandboxes"
+    peers_dir = tmp_path / "coms" / "peers"
+    peers_dir.mkdir(parents=True)
+    db_path = tmp_path / "usage.db"
+
+    sandbox_count = 30
+    unmatched_peers = 30
+    peer_record_count = unmatched_peers + sandbox_count
+    for idx in range(peer_record_count):
+        container = (
+            f"pi-peer-other-{idx:04d}"
+            if idx < unmatched_peers
+            else f"pi-peer-demo-w{idx - unmatched_peers}-0000{idx - unmatched_peers:04d}"
+        )
+        (peers_dir / f"p{idx}@repo.json").write_text(
+            json.dumps({
+                "cname": f"p{idx}",
+                "project": "home__alice__demo",
+                "cwd": str(tmp_path / f"repo-{idx}"),
+                "container": container,
+                "createdBySession": f"main-{idx}",
+                "startedAt": f"2026-05-10T10:{idx % 60:02d}:{idx // 60:02d}Z",
+            }),
+            encoding="utf-8",
+        )
+
+    for idx in range(sandbox_count):
+        sb_dir = sandboxes_dir / f"pi-peer-demo-w{idx}-0000{idx:04d}"
+        sb_sess = sb_dir / "agent-dir" / "sessions" / "--workspace--"
+        sb_sess.mkdir(parents=True)
+        # Deliberately omit parentPiSessionId so sandbox attribution exercises peer_index fallback.
+        (sb_dir / "sandbox-meta.json").write_text(
+            json.dumps({
+                "cname": f"p{idx + unmatched_peers}",
+                "project": "home__alice__demo",
+                "sourceCwd": "/home/alice/demo",
+                "containerName": sb_dir.name,
+            }),
+            encoding="utf-8",
+        )
+        (sb_sess / f"s{idx}.jsonl").write_text(
+            _session_header(f"sb-{idx}", str(sb_dir / "workspace"), "2026-05-10T10:00:00Z")
+            + _assistant_turn(
+                ts="2026-05-10T10:01:00Z", provider="google", model="gemini-4-neon", inp=100, out=50, cost_total=0.10
+            ),
+            encoding="utf-8",
+        )
+
+    with _capture_fs_io() as cold_io:
+        first = usage_db.sync_usage_db(
+            db_path=db_path,
+            sessions_dir=sessions_dir,
+            sandboxes_dir=sandboxes_dir,
+            coms_peers_dir=peers_dir,
+            force=True,
+        )
+    assert first["files_updated"] == sandbox_count
+    cold_peer_opens = [p for ev, p in cold_io if ev == "open" and _path_under(p, peers_dir)]
+    assert len(cold_peer_opens) == peer_record_count
+
+    queried = usage_db.query_usage(period="all", db_path=db_path)
+    assert queried["totals"]["sessions"] == sandbox_count
+    assert queried["totals"]["cost_usd"] == pytest.approx(sandbox_count * 0.10)
+    parents = {s["session_id"]: s["parent_session_id"] for p in queried["projects"] for s in p["sessions"]}
+    for idx in range(sandbox_count):
+        assert parents[f"sb-{idx}"] == f"main-{idx + unmatched_peers}"
+
+    observer = sqlite3.connect(str(db_path))
+    try:
+        version_before = observer.execute("PRAGMA data_version").fetchone()[0]
+        with _capture_fs_io() as warm_io:
+            second = usage_db.sync_usage_db(
+                db_path=db_path,
+                sessions_dir=sessions_dir,
+                sandboxes_dir=sandboxes_dir,
+                coms_peers_dir=peers_dir,
+                force=True,
+            )
+        version_after = observer.execute("PRAGMA data_version").fetchone()[0]
+    finally:
+        observer.close()
+
+    assert second["files_updated"] == 0
+    assert version_after == version_before
+    assert [p for ev, p in warm_io if ev == "open" and _path_under(p, sandboxes_dir)] == []
+    assert [p for ev, p in warm_io if ev == "open" and _path_under(p, peers_dir)] == []
+
+
+def test_statuspage_server_usage_refresh_skips_unchanged_sandboxes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """GET /api/usage?refresh=1 preserves totals and attribution without reopening unchanged sandbox files."""
+    fake_home = tmp_path / "home"
+    (fake_home / ".pi").mkdir(parents=True)
+    agent_dir = tmp_path / "agent"
+    host_dir = agent_dir / "sessions" / "--home-alice-demo--"
+    host_dir.mkdir(parents=True)
+    sandboxes_dir = tmp_path / "sandboxes"
+    coms_dir = tmp_path / "coms"
+    (coms_dir / "peers").mkdir(parents=True)
+    db_path = tmp_path / "usage.db"
+
+    (host_dir / "host.jsonl").write_text(
+        _session_header("host-1", "/home/alice/demo", "2026-05-10T08:00:00Z")
+        + _assistant_turn(
+            ts="2026-05-10T08:01:00Z", provider="anthropic", model="claude-sonnet-4-5", inp=100, out=50, cost_total=0.20
+        ),
+        encoding="utf-8",
+    )
+    sandbox_count = 15
+    for idx in range(sandbox_count):
+        sb_dir = sandboxes_dir / f"pi-peer-demo-w{idx}-2222{idx:04d}"
+        sb_sess = sb_dir / "agent-dir" / "sessions" / "--workspace--"
+        sb_sess.mkdir(parents=True)
+        (sb_dir / "sandbox-meta.json").write_text(
+            json.dumps({
+                "cname": f"w{idx}",
+                "project": "home__alice__demo",
+                "sourceCwd": "/home/alice/demo",
+                "containerName": sb_dir.name,
+                "parentPiSessionId": "host-1",
+            }),
+            encoding="utf-8",
+        )
+        (sb_sess / f"s{idx}.jsonl").write_text(
+            _session_header(f"peer-{idx}", str(sb_dir / "workspace"), "2026-05-10T09:00:00Z")
+            + _assistant_turn(
+                ts="2026-05-10T09:01:00Z", provider="google", model="gemini-4-neon", inp=100, out=50, cost_total=0.10
+            ),
+            encoding="utf-8",
+        )
+
+    monkeypatch.setattr(Path, "home", lambda: fake_home)
+    monkeypatch.setenv("PI_CODING_AGENT_DIR", str(agent_dir))
+    monkeypatch.setenv("PI_COMS_SANDBOX_DIR", str(sandboxes_dir))
+    monkeypatch.setenv("PI_COMS_DIR", str(coms_dir))
+
+    stop_event = threading.Event()
+    server = statuspage_server.StatusPageHTTPServer(
+        ("127.0.0.1", 0),
+        statuspage_server.StatusPageHandler,
+        targets=[],
+        multi_repo=True,
+        hub_mode=True,
+        stop_event=stop_event,
+        usage_db_path=db_path,
+        usage_sessions_dir=None,
+    )
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        url = f"http://127.0.0.1:{server.server_port}/api/usage?period=all&refresh=1"
+        with urlopen(url, timeout=10) as resp:
+            assert resp.status == 200
+            cold = json.loads(resp.read().decode("utf-8"))
+        assert cold["totals"]["sessions"] == 1 + sandbox_count
+        assert cold["totals"]["cost_usd"] == pytest.approx(0.20 + sandbox_count * 0.10)
+
+        observer = sqlite3.connect(str(db_path))
+        try:
+            version_before = observer.execute("PRAGMA data_version").fetchone()[0]
+            with _capture_fs_io() as warm_io:
+                with urlopen(url, timeout=10) as resp:
+                    assert resp.status == 200
+                    warm = json.loads(resp.read().decode("utf-8"))
+            version_after = observer.execute("PRAGMA data_version").fetchone()[0]
+        finally:
+            observer.close()
+
+        assert warm["totals"] == cold["totals"]
+        warm_parents = {s["session_id"]: s["parent_session_id"] for p in warm["projects"] for s in p["sessions"]}
+        assert all(warm_parents[f"peer-{idx}"] == "host-1" for idx in range(sandbox_count))
+        assert version_after == version_before
+        assert [p for ev, p in warm_io if ev == "open" and _path_under(p, sandboxes_dir)] == []
+        assert [p for ev, p in warm_io if ev == "open" and _path_under(p, agent_dir / "sessions")] == []
+    finally:
+        stop_event.set()
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2)
