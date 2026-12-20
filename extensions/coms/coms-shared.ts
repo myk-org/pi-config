@@ -876,24 +876,20 @@ export function isWsHubUnavailableError(err: unknown): boolean {
 }
 
 /**
- * Auto-create tasks on a peer's task store.
- * Primary transport: `pi-ws-server` `task.create` RPC when a connected `wsClient` and
- * `targetSessionId` are available (works across native, Podman, and remote peers with zero
- * local filesystem access). Falls back to direct TaskStore file writes only when the hub
- * is unavailable during transition.
+ * Auto-create tasks on a peer's task store strictly via `pi-ws-server` `task.create` RPC.
+ * Fails closed with an actionable `/pi-ws start` error whenever `wsClient` is absent/disconnected,
+ * `targetSessionId` is missing, or the `task.create` RPC fails/times out (never writes local disk).
  */
 export async function createComsInboundTasks(
 	tasks: Array<{ subject: string; description: string }>,
 	origin: ComsOrigin,
 	targetSessionId: string,
-	targetCwd?: string,
-	targetStorePath?: string,
 	wsClient?: WsHubClient | null,
 ): Promise<number> {
+	const trimmedTarget = typeof targetSessionId === "string" ? targetSessionId.trim() : "";
 	log.debug("create_coms_inbound_tasks", {
-		targetSessionId,
-		hasStorePath: Boolean(targetStorePath),
-		viaWsHub: Boolean(wsClient?.isConnected() && targetSessionId),
+		targetSessionId: trimmedTarget,
+		viaWsHub: Boolean(wsClient?.isConnected() && trimmedTarget),
 		count: tasks?.length ?? 0,
 	});
 	if (!tasks || tasks.length === 0) return 0;
@@ -918,56 +914,49 @@ export async function createComsInboundTasks(
 	}
 	if (defs.length === 0) return 0;
 
-	if (wsClient?.isConnected() && targetSessionId) {
-		try {
-			const res = await wsClient.rpc<{ created?: unknown[] }>(
-				"task",
-				"create",
-				{ tasks: defs },
-				{ targetSessionId },
+	if (!wsClient?.isConnected()) {
+		log.warn("create_coms_inbound_tasks_unavailable", {
+			targetSessionId: trimmedTarget,
+			count: defs.length,
+			reason: "ws_hub_not_connected",
+		});
+		throw new Error("pi-ws-server is not running — run /pi-ws start");
+	}
+	if (!trimmedTarget) {
+		log.warn("create_coms_inbound_tasks_unavailable", {
+			count: defs.length,
+			reason: "missing_target_session_id",
+		});
+		throw new Error("Target peer has no pi_session_id registered on pi-ws-server — run /pi-ws start");
+	}
+
+	try {
+		const res = await wsClient.rpc<{ created?: unknown[] }>(
+			"task",
+			"create",
+			{ tasks: defs },
+			{ targetSessionId: trimmedTarget },
+		);
+		return Array.isArray(res?.created) ? res.created.length : defs.length;
+	} catch (error) {
+		const code = error instanceof WsHubRpcError ? error.code : undefined;
+		const message = error instanceof Error ? error.message : String(error);
+		log.error("create_coms_inbound_tasks_rpc_failed", {
+			targetSessionId: trimmedTarget,
+			count: defs.length,
+			code,
+			error: message,
+		});
+		if (isWsHubUnavailableError(error)) {
+			throw new Error(
+				`pi-ws-server is not running or peer "${trimmedTarget}" is unreachable (${code}) — run /pi-ws start`,
+				{ cause: error },
 			);
-			return Array.isArray(res?.created) ? res.created.length : defs.length;
-		} catch (error) {
-			if (!isWsHubUnavailableError(error)) {
-				log.error("create_coms_inbound_tasks_rpc_failed", {
-					targetSessionId,
-					count: defs.length,
-					error: error instanceof Error ? error.message : String(error),
-				});
-				return 0;
-			}
-			log.warn("create_coms_inbound_tasks_ws_fallback", {
-				targetSessionId,
-				code: (error as WsHubRpcError).code,
-				error: error instanceof Error ? error.message : String(error),
-			});
 		}
-	}
-
-	const storePath = targetStorePath || (
-		targetSessionId
-			? resolveStorePath(targetSessionId, { cwd: targetCwd, piTasks: undefined, taskScope: "session" })
-			: undefined
-	);
-	if (!storePath) {
-		log.debug("create_coms_inbound_tasks_skipped", { reason: "store_path_unresolved", hasSessionId: Boolean(targetSessionId) });
-		return 0;
-	}
-
-	let createTasksAtStorePath: ((path: string, defs: any[]) => any[]) | undefined;
-	try {
-		createTasksAtStorePath = (await loadPitasks()).createTasksAtStorePath;
-	} catch (error) {
-		log.error("create_coms_inbound_tasks_import_failed", { storePath, error: error instanceof Error ? error.message : String(error) });
-		return 0;
-	}
-	if (!createTasksAtStorePath) return 0;
-
-	try {
-		return createTasksAtStorePath(storePath, defs).length;
-	} catch (error) {
-		log.error("create_coms_inbound_tasks_failed", { storePath, count: defs.length, error: error instanceof Error ? error.message : String(error) });
-		return 0;
+		throw new Error(
+			`pi-ws-server task.create RPC failed for "${trimmedTarget}": ${message} — ensure pi-ws-server is running (/pi-ws start)`,
+			{ cause: error },
+		);
 	}
 }
 

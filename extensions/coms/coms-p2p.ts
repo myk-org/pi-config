@@ -4450,7 +4450,7 @@ Do not respond to this message.`;
 		// Append sender's active tasks for this peer to the prompt via `pi-ws-server` RPC only.
 		let promptText = params.prompt;
 		try {
-			const rpcList = await tryPeerTaskRpc<{ tasks?: any[] }>(target, "list", {}, { timeoutMs: 3_000 });
+			const rpcList = await tryPeerTaskRpc<{ tasks?: any[] }>(target, "list", {}, { timeoutMs: 500 });
 			const allTasks = rpcList.ok && Array.isArray(rpcList.result?.tasks) ? rpcList.result.tasks : null;
 			if (allTasks) {
 				const myTasks = allTasks.filter((t: any) =>
@@ -4557,8 +4557,6 @@ Do not respond to this message.`;
 						params.tasks,
 						{ sender_session: identity.coms_session_id, sender_name: identity.name, sender_endpoint: identity.endpoint },
 						target.pi_session_id ?? "",
-						target.cwd,
-						undefined,
 						wsClient,
 					);
 					if (count > 0) {
@@ -5523,20 +5521,58 @@ Do not respond to this message.`;
 						if (!repRes.ok) throw new Error(formatPeerTaskRpcError(target, repRes.reason));
 					}
 				} catch (reportErr) {
-					if (createdIds.length > 0) {
+					const idsToDelete = [...createdIds];
+					if (!existingReport && createdIds.length > 0) {
+						// Report-task creation may have succeeded on the peer before failing ambiguously (e.g. timeout);
+						// best-effort check so any orphaned report task blocking createdIds is cleaned up too.
 						try {
-							await tryPeerTaskRpc(target, "delete", {
-								taskIds: createdIds,
+							const checkList = await tryPeerTaskRpc<{ tasks?: any[] }>(target, "list", {}, { timeoutMs: 2_000 });
+							if (checkList.ok && Array.isArray(checkList.result?.tasks)) {
+								const createdIdSet = new Set(createdIds);
+								for (const t of checkList.result.tasks) {
+									if (
+										t?.createdBy?.session === identity!.coms_session_id &&
+										t?.subject === "Report completion to sender" &&
+										Array.isArray(t?.blockedBy) &&
+										t.blockedBy.some((bid: unknown) => createdIdSet.has(String(bid)))
+									) {
+										const repId = String(t.id);
+										if (!idsToDelete.includes(repId)) idsToDelete.push(repId);
+									}
+								}
+							}
+						} catch {
+							// Best-effort probe; proceed with rolling back createdIds.
+						}
+					}
+					let rollbackFailure: string | null = null;
+					if (idsToDelete.length > 0) {
+						try {
+							const rollbackRes = await tryPeerTaskRpc(target, "delete", {
+								taskIds: idsToDelete,
 								callerSession: identity!.coms_session_id,
 								enforceOwnership: true,
 							});
+							if (!rollbackRes.ok) {
+								rollbackFailure = formatPeerTaskRpcError(target, rollbackRes.reason);
+							}
 						} catch (rollbackErr: any) {
-							log.error("coms_tasks_create_rpc_rollback_failed", {
+							rollbackFailure = rollbackErr?.message ?? String(rollbackErr);
+						}
+						if (rollbackFailure) {
+							log.warn("coms_tasks_create_rpc_rollback_failed", {
 								target: target.name,
-								createdIds,
-								error: rollbackErr?.message ?? String(rollbackErr),
+								taskIds: idsToDelete,
+								error: rollbackFailure,
 							});
 						}
+					}
+					if (rollbackFailure) {
+						const baseMsg = reportErr instanceof Error ? reportErr.message : String(reportErr);
+						throw new Error(
+							`${baseMsg} (rollback failed for tasks [${idsToDelete.join(", ")}]: ${rollbackFailure})`,
+							{ cause: reportErr },
+						);
 					}
 					throw reportErr;
 				}

@@ -7,6 +7,7 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { isAbsolute } from "node:path";
 import { TaskStore, resolveStorePath, type ResolveStorePathOptions } from "./task-store.js";
+import type { Task } from "./types.js";
 import { TaskWidget } from "./task-widget.js";
 import { registerTaskTools } from "./task-tools.js";
 import { createLogger } from "../shared/logger.js";
@@ -33,7 +34,7 @@ import {
 	resolveBridgeSessionKey,
 	type TaskTelemetryActiveCallback,
 } from "../shared/session-bridge.js";
-import type { WsHubRpcHandler } from "../shared/ws-hub-client.js";
+import type { WsHubClient, WsHubRpcHandler } from "../shared/ws-hub-client.js";
 import { openTasksOverlay } from "./tasks-ui.js";
 import {
 	COMPLETION_NOTE_MAX,
@@ -292,12 +293,44 @@ function makeTaskRpcError(code: string, message: string): Error & { code: string
 }
 
 function isComsTaskOwner(createdBy: any, callerSession: unknown): boolean {
-	return (
-		typeof callerSession === "string" &&
-		callerSession.length > 0 &&
-		createdBy?.type === "coms" &&
-		createdBy?.session === callerSession
-	);
+	if (typeof callerSession !== "string" || callerSession.length === 0) return false;
+	if (createdBy?.type !== "coms") return false;
+	if (typeof createdBy.hubSession === "string" && createdBy.hubSession.length > 0) {
+		return createdBy.hubSession === callerSession;
+	}
+	return createdBy.session === callerSession;
+}
+
+/**
+ * Emit a `task.changed` (`action: "snapshot"`) event whenever a peer `WsHubClient`
+ * connects or reconnects (`welcome`), and immediately if already connected.
+ */
+export function attachTaskSnapshotSync(
+	wsClient: WsHubClient,
+	getTasks: () => unknown[],
+	sessionId?: string,
+): () => void {
+	const emitSnapshot = (resolvedSid?: string): void => {
+		if (!wsClient.isConnected()) return;
+		const sid = resolvedSid || wsClient.getSessionId() || sessionId;
+		wsClient.emitEvent(
+			"task",
+			"task.changed",
+			{
+				...(sid ? { sessionId: sid } : {}),
+				action: "snapshot",
+				tasks: getTasks().filter((t: any) => t?.status !== "deleted"),
+			},
+			sid,
+		);
+	};
+	const offWelcome = wsClient.onWelcome((w) => {
+		emitSnapshot(w.sessionId ?? sessionId);
+	});
+	if (wsClient.isConnected()) {
+		emitSnapshot(sessionId);
+	}
+	return offWelcome;
 }
 
 const VALID_TASK_SORT_ORDERS = new Set(["id", "status", "recent", "oldest"]);
@@ -354,6 +387,34 @@ export function createSessionTaskRpcHandlers(opts: {
 		create: (params) => {
 			const s = requireStore();
 			const defaultCreatedBy = { type: "local" as const, origin: "system", session: "", project: "" };
+			const hubCallerSession =
+				typeof params?.callerSession === "string" &&
+				params.callerSession.length > 0 &&
+				params.callerSession !== "client"
+					? params.callerSession
+					: undefined;
+			const resolveCreatedBy = (raw: unknown): Task["createdBy"] => {
+				if (raw && typeof raw === "object" && !Array.isArray(raw)) {
+					const r = raw as Record<string, unknown>;
+					return {
+						type: r.type === "coms" ? "coms" : "local",
+						origin: typeof r.origin === "string" ? r.origin : defaultCreatedBy.origin,
+						session: typeof r.session === "string" ? r.session : "",
+						project: typeof r.project === "string" ? r.project : "",
+						...(hubCallerSession ? { hubSession: hubCallerSession } : {}),
+					};
+				}
+				if (hubCallerSession && hubCallerSession !== opts.getScopeId()) {
+					return {
+						type: "coms",
+						origin: hubCallerSession,
+						session: hubCallerSession,
+						project: "",
+						hubSession: hubCallerSession,
+					};
+				}
+				return defaultCreatedBy;
+			};
 			const rawTasks = Array.isArray(params?.tasks) ? params.tasks : null;
 			if (rawTasks && rawTasks.length > 0) {
 				const defs = rawTasks.map((t: any) => {
@@ -362,7 +423,7 @@ export function createSessionTaskRpcHandlers(opts: {
 					return {
 						subject,
 						description: typeof t?.description === "string" ? t.description : "",
-						createdBy: t?.createdBy && typeof t.createdBy === "object" ? t.createdBy : defaultCreatedBy,
+						createdBy: resolveCreatedBy(t?.createdBy),
 						...(Array.isArray(t?.blockedBy) ? { blockedBy: t.blockedBy.map(String) } : {}),
 						...(typeof t?.activeForm === "string" ? { activeForm: t.activeForm } : {}),
 						...(t?.metadata && typeof t.metadata === "object" && !Array.isArray(t.metadata) ? { metadata: t.metadata } : {}),
@@ -374,8 +435,7 @@ export function createSessionTaskRpcHandlers(opts: {
 			}
 			const subject = typeof params?.subject === "string" ? params.subject.trim() : "";
 			if (!subject) throw makeTaskRpcError("invalid_params", "task.create requires subject or non-empty tasks[]");
-			const createdBy =
-				params?.createdBy && typeof params.createdBy === "object" ? (params.createdBy as any) : defaultCreatedBy;
+			const createdBy = resolveCreatedBy(params?.createdBy);
 			const created = runMutation(() =>
 				s.createTasks([
 					{
@@ -617,19 +677,19 @@ export default function (pi: ExtensionAPI) {
 		if (suppressWsHubBroadcastDepth === 0) {
 			const wsClient = publishedWsHubClient(bridgeSessionKey);
 			if (wsClient?.isConnected()) {
-				const sid = bridgeSessionKey !== DEFAULT_BRIDGE_SESSION_KEY ? bridgeSessionKey : undefined;
-				wsClient.send({
-					type: "event",
-					domain: "task",
-					event: "task.changed",
-					...(sid ? { sessionId: sid } : {}),
-					payload: {
+				const sid =
+					wsClient.getSessionId() ??
+					(bridgeSessionKey !== DEFAULT_BRIDGE_SESSION_KEY ? bridgeSessionKey : undefined);
+				wsClient.emitEvent(
+					"task",
+					"task.changed",
+					{
 						...(sid ? { sessionId: sid } : {}),
 						action: "sync",
 						tasks: store.list().filter((t: any) => t.status !== "deleted"),
 					},
-					ts: new Date().toISOString(),
-				});
+					sid,
+				);
 			}
 		}
 		const nextFp = openTasksFingerprint(store.list());
@@ -672,6 +732,36 @@ export default function (pi: ExtensionAPI) {
 		log.debug("task_telemetry_active_bridged", { taskId, active, hasWidget: Boolean(!shuttingDown && widget) });
 		if (!shuttingDown) widget.setActiveTask(taskId, active);
 	};
+	let unsubWsClientReady: (() => void) | undefined;
+	let unsubWsWelcome: (() => void) | undefined;
+	let boundSnapshotClient: WsHubClient | null = null;
+	const bindWsHubSnapshot = (wsClient: WsHubClient | null | undefined, sessionId?: string): void => {
+		if (shuttingDown || !wsClient) return;
+		if (boundSnapshotClient === wsClient) return;
+		try { unsubWsWelcome?.(); } catch {}
+		unsubWsWelcome = undefined;
+		boundSnapshotClient = wsClient;
+		const fallbackSid = sessionId || (bridgeSessionKey !== DEFAULT_BRIDGE_SESSION_KEY ? bridgeSessionKey : undefined);
+		unsubWsWelcome = attachTaskSnapshotSync(
+			wsClient,
+			() => (shuttingDown ? [] : store.list()),
+			fallbackSid,
+		);
+	};
+	const subscribeWsClientReady = (): void => {
+		try { unsubWsClientReady?.(); } catch {}
+		unsubWsClientReady = undefined;
+		try {
+			unsubWsClientReady = pi.events.on("ws-hub:client-ready", (data: unknown) => {
+				if (shuttingDown) return;
+				const payload = data as { client?: WsHubClient; sessionId?: string } | undefined;
+				if (payload?.client) bindWsHubSnapshot(payload.client, payload.sessionId);
+			});
+		} catch (e: any) {
+			log.warn("ws_hub_client_ready_subscribe_failed", { error: e?.message });
+		}
+	};
+	subscribeWsClientReady();
 	const syncTaskBridge = (ctx?: any, preserveNamedOnMissingId = false): void => {
 		const resolvedKey = ctx ? resolveBridgeSessionKey(ctx) : bridgeSessionKey;
 		const nextKey =
@@ -680,7 +770,11 @@ export default function (pi: ExtensionAPI) {
 			bridgeSessionKey !== DEFAULT_BRIDGE_SESSION_KEY
 				? bridgeSessionKey
 				: resolvedKey;
-		if (unregisterTaskStore && unregisterTaskTelemetry && unregisterWsHubTaskRpcs.length > 0 && nextKey === bridgeSessionKey) return;
+		if (unregisterTaskStore && unregisterTaskTelemetry && unregisterWsHubTaskRpcs.length > 0 && nextKey === bridgeSessionKey) {
+			const existingWsClient = publishedWsHubClient(bridgeSessionKey);
+			if (existingWsClient) bindWsHubSnapshot(existingWsClient);
+			return;
+		}
 		unregisterTaskStore?.();
 		unregisterTaskTelemetry?.();
 		clearWsHubTaskRpcs();
@@ -690,6 +784,8 @@ export default function (pi: ExtensionAPI) {
 		for (const [method, handler] of Object.entries(taskRpcHandlers)) {
 			unregisterWsHubTaskRpcs.push(registerWsHubRpcHandler("task", method, handler, bridgeSessionKey));
 		}
+		const existingWsClient = publishedWsHubClient(bridgeSessionKey);
+		if (existingWsClient) bindWsHubSnapshot(existingWsClient);
 	};
 	syncTaskBridge();
 	const instanceId = Math.random().toString(36).slice(2, 8);
@@ -1091,6 +1187,11 @@ export default function (pi: ExtensionAPI) {
 		unregisterTaskTelemetry?.();
 		unregisterTaskTelemetry = null;
 		clearWsHubTaskRpcs();
+		try { unsubWsClientReady?.(); } catch {}
+		unsubWsClientReady = undefined;
+		try { unsubWsWelcome?.(); } catch {}
+		unsubWsWelcome = undefined;
+		boundSnapshotClient = null;
 		turnTaskRefs.clear();
 		if (gcTimer) { clearInterval(gcTimer); gcTimer = null; }
 		if (reminderTimer) { clearInterval(reminderTimer); reminderTimer = null; }
@@ -1224,6 +1325,7 @@ export default function (pi: ExtensionAPI) {
 		// Re-subscribe after session_shutdown so /new, /resume, and /fork still receive toggle-all and async status updates.
 		subscribeToggleAll();
 		subscribeAsyncStatus();
+		subscribeWsClientReady();
 		setWidgetShortcutActive("widget_tasks_shortcut", true, onTasksWidgetShortcut);
 		// Always advertise the shortcut binding accepted at registration (never an unbound edit).
 		widget.setShortcutHint(getRegisteredWidgetShortcut("widget_tasks_shortcut"));

@@ -224,7 +224,10 @@ describe("resolveStorePath, store-path helpers & resolvePeerTaskStorePath (#1080
 		assert.equal(resolvePeerTaskStorePath({ name: "i", cwd: "/w", coms_session_id: "u1", pi_session_id: "" }), undefined);
 
 		const emptyDir = makeTempDir("inbound-unres-");
-		assert.equal(await createComsInboundTasks([{ subject: "Orphan", description: "" }], { sender_session: "s", sender_name: "p" }, "", emptyDir), 0);
+		await assert.rejects(
+			createComsInboundTasks([{ subject: "Orphan", description: "" }], { sender_session: "s", sender_name: "p" }, "", null),
+			/\/pi-ws start/,
+		);
 		assert.equal(existsSync(join(emptyDir, ".pi", "tasks")), false);
 	});
 });

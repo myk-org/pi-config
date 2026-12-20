@@ -30,6 +30,8 @@ export interface Task {
 		origin: string;
 		session: string;
 		project: string;
+		/** Hub-verified peer sessionId stamped on cross-session `task.create` RPCs (#1890). */
+		hubSession?: string;
 	};
 	createdAt: number;
 	updatedAt: number;

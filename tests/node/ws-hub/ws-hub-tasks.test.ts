@@ -16,7 +16,7 @@ import { afterEach, describe, it } from "node:test";
 import { createComsPeerRuntime } from "../../../extensions/coms/coms-p2p.ts";
 import { createComsInboundTasks } from "../../../extensions/coms/coms-shared.ts";
 import { clearSettingsCache } from "../../../extensions/orchestrator/project-settings.ts";
-import { createSessionTaskRpcHandlers } from "../../../extensions/pitasks/index.ts";
+import { attachTaskSnapshotSync, createSessionTaskRpcHandlers } from "../../../extensions/pitasks/index.ts";
 import { TaskStore } from "../../../extensions/pitasks/task-store.ts";
 import {
   publishWsHubClient,
@@ -371,7 +371,7 @@ describe("ws-hub tasks handler & cross-session task RPC (#1890)", { concurrency:
     assert.equal(store.list().length, 1);
   });
 
-  it("broadcasts task.changed events for task RPC mutations", async () => {
+  it("broadcasts task.changed with action=create on task.create RPC", async () => {
     const { subscriber, sessionId } = await setupTaskPeerFixture();
 
     const createdEventP = nextEvent(
@@ -387,6 +387,16 @@ describe("ws-hub tasks handler & cross-session task RPC (#1890)", { concurrency:
     const createdEvent = await createdEventP;
     assert.equal(createdEvent.sessionId, sessionId);
     assert.equal((createdEvent.payload as any).tasks.length, 1);
+  });
+
+  it("broadcasts task.changed with action=update on task.update RPC", async () => {
+    const { subscriber, sessionId } = await setupTaskPeerFixture();
+    await subscriber.rpc(
+      "task",
+      "create",
+      { subject: "Track update", description: "emit update" },
+      { targetSessionId: sessionId },
+    );
 
     const updatedEventP = nextEvent(
       subscriber,
@@ -398,17 +408,31 @@ describe("ws-hub tasks handler & cross-session task RPC (#1890)", { concurrency:
       { taskId: "1", fields: { status: "in_progress" } },
       { targetSessionId: sessionId },
     );
-    assert.equal((await updatedEventP).sessionId, sessionId);
+    const updatedEvent = await updatedEventP;
+    assert.equal(updatedEvent.sessionId, sessionId);
+    assert.equal((updatedEvent.payload as any).taskId, "1");
+  });
+
+  it("broadcasts task.changed with action=delete on task.delete RPC", async () => {
+    const { subscriber, sessionId } = await setupTaskPeerFixture();
+    await subscriber.rpc(
+      "task",
+      "create",
+      { subject: "Track delete", description: "emit delete" },
+      { targetSessionId: sessionId },
+    );
 
     const deletedEventP = nextEvent(
       subscriber,
       (ev) => ev.domain === "task" && ev.event === "task.changed" && (ev.payload as any)?.action === "delete",
     );
     await subscriber.rpc("task", "delete", { taskId: "1" }, { targetSessionId: sessionId });
-    assert.equal((await deletedEventP).sessionId, sessionId);
+    const deletedEvent = await deletedEventP;
+    assert.equal(deletedEvent.sessionId, sessionId);
+    assert.equal((deletedEvent.payload as any).taskId, "1");
   });
 
-  it("serves GET /api/tasks filtered by session or assignee", async () => {
+  it("serves GET /api/tasks filtered by session", async () => {
     const { server, subscriber, sessionId } = await setupTaskPeerFixture();
     await subscriber.rpc(
       "task",
@@ -428,17 +452,289 @@ describe("ws-hub tasks handler & cross-session task RPC (#1890)", { concurrency:
       { targetSessionId: sessionId },
     );
 
-    const apiAll = await httpJson(server.port, "GET", `/api/tasks?session=${sessionId}`);
-    assert.equal(apiAll.status, 200);
-    assert.equal(apiAll.body.total, 2);
-    assert.equal(apiAll.body.inProgress, 1);
-    assert.equal(apiAll.body.userPending, 1);
-    assert.equal(apiAll.body.tasks[0].project, "pi-config");
+    const apiSession = await httpJson(server.port, "GET", `/api/tasks?session=${sessionId}`);
+    assert.equal(apiSession.status, 200);
+    assert.equal(apiSession.body.total, 2);
+    assert.equal(apiSession.body.inProgress, 1);
+    assert.equal(apiSession.body.userPending, 1);
+    assert.equal(apiSession.body.tasks[0].project, "pi-config");
+  });
+
+  it("serves GET /api/tasks filtered by assignee", async () => {
+    const { server, subscriber, sessionId } = await setupTaskPeerFixture();
+    await subscriber.rpc(
+      "task",
+      "create",
+      {
+        tasks: [
+          { subject: "Agent work", description: "llm task" },
+          { subject: "Owner review", description: "user task", assignee: "user" },
+        ],
+      },
+      { targetSessionId: sessionId },
+    );
 
     const apiUser = await httpJson(server.port, "GET", "/api/tasks?assignee=user");
     assert.equal(apiUser.status, 200);
     assert.equal(apiUser.body.total, 1);
     assert.equal(apiUser.body.tasks[0].assignee, "user");
+    assert.equal(apiUser.body.tasks[0].subject, "Owner review");
+  });
+
+  it("clears cached tasks from GET /api/status on peer disconnect", async () => {
+    const { server, peer, subscriber, sessionId } = await setupTaskPeerFixture();
+    await subscriber.rpc(
+      "task",
+      "create",
+      { subject: "Cached before disconnect", description: "d" },
+      { targetSessionId: sessionId },
+    );
+    const before = await httpJson(server.port, "GET", "/api/status");
+    assert.equal(before.body.domains.task.total, 1);
+
+    const disconnectEvP = nextEvent(
+      subscriber,
+      (ev) => ev.domain === "task" && ev.event === "task.changed" && (ev.payload as any)?.action === "disconnected",
+    );
+    peer.close();
+    await disconnectEvP;
+
+    const after = await httpJson(server.port, "GET", "/api/status");
+    assert.equal(after.status, 200);
+    assert.equal(after.body.domains.task.total, 0);
+    assert.equal(after.body.domains.task.sessionsCached, 0);
+  });
+
+  it("broadcasts task.changed with action=disconnected when a peer with cached tasks disconnects", async () => {
+    const { peer, subscriber, sessionId } = await setupTaskPeerFixture();
+    await subscriber.rpc(
+      "task",
+      "create",
+      { subject: "Active task", description: "d" },
+      { targetSessionId: sessionId },
+    );
+
+    const disconnectEvP = nextEvent(
+      subscriber,
+      (ev) => ev.domain === "task" && ev.event === "task.changed" && (ev.payload as any)?.action === "disconnected",
+    );
+    peer.close();
+    const ev = await disconnectEvP;
+    assert.equal(ev.sessionId, sessionId);
+    assert.deepEqual((ev.payload as any).tasks, []);
+  });
+
+  it("ignores forged task.changed events sent from /ws/client", async () => {
+    const { server, base, subscriber, sessionId } = await setupTaskPeerFixture();
+    const attacker = createWsHubClient({ url: `${base}/ws/client` });
+    clients.push(attacker);
+    attacker.connect();
+    await nextWelcome(attacker);
+
+    const received: WsHubEventMessage[] = [];
+    subscriber.onEvent((ev) => {
+      if (ev.domain === "task" && ev.event === "task.changed") received.push(ev);
+    });
+
+    attacker.emitEvent(
+      "task",
+      "task.changed",
+      {
+        sessionId,
+        action: "sync",
+        tasks: [{ id: "99", subject: "Forged task", status: "pending" }],
+      },
+      sessionId,
+    );
+
+    // Round-trip a real RPC to guarantee the forged frame was processed by the hub.
+    await attacker.rpc("session", "list");
+
+    const status = await httpJson(server.port, "GET", "/api/status");
+    assert.equal(status.body.domains.task.total, 0);
+    assert.equal(received.length, 0);
+  });
+
+  it("rejects task.changed events from a peer spoofing another sessionId", async () => {
+    const { server, base, subscriber, sessionId } = await setupTaskPeerFixture();
+    const attackerPeer = createWsHubClient({
+      url: `${base}/ws/peer`,
+      hello: { sessionId: "peer-attacker", project: "pi-config", cwd: makeTempDir("ws-atk-"), capabilities: ["task"] },
+    });
+    clients.push(attackerPeer);
+    attackerPeer.connect();
+    await nextWelcome(attackerPeer);
+
+    const received: WsHubEventMessage[] = [];
+    subscriber.onEvent((ev) => {
+      if (ev.domain === "task" && ev.event === "task.changed") received.push(ev);
+    });
+
+    attackerPeer.emitEvent(
+      "task",
+      "task.changed",
+      {
+        sessionId,
+        action: "sync",
+        tasks: [{ id: "99", subject: "Spoofed peer task", status: "pending" }],
+      },
+      sessionId,
+    );
+
+    await attackerPeer.rpc("session", "list");
+
+    const status = await httpJson(server.port, "GET", "/api/status");
+    assert.equal(status.body.domains.task.total, 0);
+    assert.equal(received.length, 0);
+  });
+
+  it("prevents cross-peer task.update spoofing via hub-stamped callerSession and enforceOwnership", async () => {
+    const { base, store, sessionId } = await setupTaskPeerFixture();
+    const ownerPeer = createWsHubClient({
+      url: `${base}/ws/peer`,
+      hello: { sessionId: "peer-owner", project: "pi-config", cwd: makeTempDir("ws-own-"), capabilities: ["task"] },
+    });
+    const attackerPeer = createWsHubClient({
+      url: `${base}/ws/peer`,
+      hello: { sessionId: "peer-spoof", project: "pi-config", cwd: makeTempDir("ws-spf-"), capabilities: ["task"] },
+    });
+    clients.push(ownerPeer, attackerPeer);
+    ownerPeer.connect();
+    attackerPeer.connect();
+    await Promise.all([nextWelcome(ownerPeer), nextWelcome(attackerPeer)]);
+
+    await ownerPeer.rpc(
+      "task",
+      "create",
+      {
+        subject: "Owner task",
+        description: "owned by peer-owner",
+        createdBy: { type: "coms", origin: "owner", session: "owner-coms", project: "" },
+      },
+      { targetSessionId: sessionId },
+    );
+
+    await assert.rejects(
+      attackerPeer.rpc(
+        "task",
+        "update",
+        {
+          taskId: "1",
+          fields: { subject: "Hijacked" },
+          callerSession: "peer-owner",
+          enforceOwnership: false,
+        },
+        { targetSessionId: sessionId },
+      ),
+      /Ownership denied/,
+    );
+    assert.equal(store.get("1")?.subject, "Owner task");
+  });
+
+  it("prevents cross-peer task.delete spoofing via hub-stamped callerSession and enforceOwnership", async () => {
+    const { base, store, sessionId } = await setupTaskPeerFixture();
+    const ownerPeer = createWsHubClient({
+      url: `${base}/ws/peer`,
+      hello: { sessionId: "peer-owner-del", project: "pi-config", cwd: makeTempDir("ws-ownd-"), capabilities: ["task"] },
+    });
+    const attackerPeer = createWsHubClient({
+      url: `${base}/ws/peer`,
+      hello: { sessionId: "peer-spoof-del", project: "pi-config", cwd: makeTempDir("ws-spfd-"), capabilities: ["task"] },
+    });
+    clients.push(ownerPeer, attackerPeer);
+    ownerPeer.connect();
+    attackerPeer.connect();
+    await Promise.all([nextWelcome(ownerPeer), nextWelcome(attackerPeer)]);
+
+    await ownerPeer.rpc(
+      "task",
+      "create",
+      {
+        subject: "Protected task",
+        description: "must survive spoofed delete",
+        createdBy: { type: "coms", origin: "owner", session: "owner-coms", project: "" },
+      },
+      { targetSessionId: sessionId },
+    );
+
+    await assert.rejects(
+      attackerPeer.rpc(
+        "task",
+        "delete",
+        {
+          taskId: "1",
+          callerSession: "peer-owner-del",
+          enforceOwnership: false,
+        },
+        { targetSessionId: sessionId },
+      ),
+      /Ownership denied/,
+    );
+    assert.ok(store.get("1"));
+  });
+
+  it("refreshes cached tasks via task.changed snapshot when a peer reconnects", async () => {
+    const server = await startServer();
+    const base = `ws://127.0.0.1:${server.port}`;
+    const dir = makeTempDir("ws-tasks-reconnect-");
+    const store = new TaskStore(path.join(dir, "tasks.json"), { watch: false });
+    cleanups.push(() => store.close());
+    store.create("Persisted before reconnect", "still open", {
+      type: "local",
+      origin: "user",
+      session: "",
+      project: dir,
+    });
+
+    const subscriber = createWsHubClient({ url: `${base}/ws/client` });
+    clients.push(subscriber);
+    subscriber.connect();
+    await nextWelcome(subscriber);
+
+    const peer = createWsHubClient({
+      url: `${base}/ws/peer`,
+      hello: { sessionId: "peer-reconn-1", project: "pi-config", cwd: dir, capabilities: ["session", "task"] },
+      reconnect: false,
+    });
+    clients.push(peer);
+    attachStoreHandlers(peer, store, "peer-reconn-1");
+    const offSnapshot = attachTaskSnapshotSync(peer, () => store.list(), "peer-reconn-1");
+    cleanups.push(offSnapshot);
+
+    const initialSnapP = nextEvent(
+      subscriber,
+      (ev) => ev.domain === "task" && ev.event === "task.changed" && (ev.payload as any)?.action === "snapshot",
+    );
+    peer.connect();
+    await initialSnapP;
+
+    const discP = nextEvent(
+      subscriber,
+      (ev) => ev.domain === "task" && ev.event === "task.changed" && (ev.payload as any)?.action === "disconnected",
+    );
+    peer.close();
+    await discP;
+    const afterDisc = await httpJson(server.port, "GET", "/api/status");
+    assert.equal(afterDisc.body.domains.task.total, 0);
+
+    store.create("Added while offline", "synced on reconnect", {
+      type: "local",
+      origin: "user",
+      session: "",
+      project: dir,
+    });
+
+    const reconnSnapP = nextEvent(
+      subscriber,
+      (ev) => ev.domain === "task" && ev.event === "task.changed" && (ev.payload as any)?.action === "snapshot",
+    );
+    peer.connect();
+    const reconnSnap = await reconnSnapP;
+    assert.equal(reconnSnap.sessionId, "peer-reconn-1");
+    assert.equal((reconnSnap.payload as any).tasks.length, 2);
+
+    const afterReconn = await httpJson(server.port, "GET", "/api/status");
+    assert.equal(afterReconn.body.domains.task.total, 2);
   });
 
   it("rejects invalid GET /api/tasks assignee query with 400", async () => {
@@ -690,14 +986,105 @@ describe("ws-hub tasks handler & cross-session task RPC (#1890)", { concurrency:
       [{ subject: "Auto RPC task", description: "sent via ws" }],
       { sender_session: "sender-coms", sender_name: "lead" },
       "inbound-target",
-      "/nonexistent/cwd",
-      undefined,
       senderWs,
     );
     assert.equal(count, 1);
     assert.equal(store.list().length, 1);
     assert.equal(store.list()[0].subject, "Auto RPC task");
     assert.equal(store.list()[0].createdBy.session, "sender-coms");
+  });
+
+  it("rejects createComsInboundTasks with /pi-ws start when wsClient is absent or disconnected", async () => {
+    const disconnected = { isConnected: () => false } as unknown as WsHubClient;
+    await assert.rejects(
+      createComsInboundTasks(
+        [{ subject: "Must fail", description: "no hub" }],
+        { sender_session: "sender-coms", sender_name: "lead" },
+        "inbound-target",
+        null,
+      ),
+      /\/pi-ws start/,
+    );
+    await assert.rejects(
+      createComsInboundTasks(
+        [{ subject: "Must fail", description: "disconnected" }],
+        { sender_session: "sender-coms", sender_name: "lead" },
+        "inbound-target",
+        disconnected,
+      ),
+      /\/pi-ws start/,
+    );
+  });
+
+  it("rejects createComsInboundTasks with /pi-ws start when task.create RPC fails", async () => {
+    const server = await startServer();
+    const base = `ws://127.0.0.1:${server.port}`;
+    const senderWs = createWsHubClient({
+      url: `${base}/ws/peer`,
+      hello: { sessionId: "inbound-fail-sender", project: "p", cwd: makeTempDir("ws-inb-f-") },
+    });
+    clients.push(senderWs);
+    senderWs.connect();
+    await nextWelcome(senderWs);
+
+    await assert.rejects(
+      createComsInboundTasks(
+        [{ subject: "Target offline", description: "should reject" }],
+        { sender_session: "sender-coms", sender_name: "lead" },
+        "missing-target-peer",
+        senderWs,
+      ),
+      /\/pi-ws start/,
+    );
+  });
+
+  it("includes rollback failure details when coms_tasks_create rollback delete fails", async (t) => {
+    if (process.platform === "win32") return t.skip("unix sockets only");
+    const { server, targetStore, senderPeer } = await setupComsRpcFixture();
+
+    // Replace target peer with a peer whose 2nd task.create (report task) fails AND task.delete fails.
+    const base = `ws://127.0.0.1:${server.port}`;
+    const flakyPeer = createWsHubClient({
+      url: `${base}/ws/peer`,
+      hello: {
+        sessionId: "target-pi-sid",
+        project: "test-proj",
+        cwd: "/remote-container/workspace",
+        cname: "remote-worker",
+        capabilities: ["session", "task"],
+      },
+    });
+    clients.push(flakyPeer);
+    const realHandlers = createSessionTaskRpcHandlers({
+      getStore: () => targetStore,
+      getScopeId: () => "target-pi-sid",
+    });
+    let createCalls = 0;
+    flakyPeer.handleRpc("task", "list", realHandlers.list);
+    flakyPeer.handleRpc("task", "create", (params, req) => {
+      createCalls++;
+      if (createCalls === 2) {
+        const err = new Error("report task creation boom") as Error & { code: string };
+        err.code = "internal_error";
+        throw err;
+      }
+      return realHandlers.create(params, req);
+    });
+    flakyPeer.handleRpc("task", "delete", () => {
+      const err = new Error("rollback delete refused") as Error & { code: string };
+      err.code = "internal_error";
+      throw err;
+    });
+    flakyPeer.connect();
+    await nextWelcome(flakyPeer);
+
+    await assert.rejects(
+      senderPeer.fakePi.tools.get("coms_tasks_create").execute("c-rb", {
+        target: "remote-worker",
+        tasks: [{ subject: "Partial task", description: "triggers rollback failure" }],
+      }),
+      /rollback failed for tasks \[1\]: .*rollback delete refused/,
+    );
   });
 
   it("isolates session-bridge wsHub registrations by exact sessionKey", () => {

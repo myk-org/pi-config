@@ -132,7 +132,7 @@ export function createTasksHandler(opts: TasksHandlerOptions): TasksDomainHandle
         return tasks;
       }
     } catch (err: any) {
-      log.debug("ws_tasks_live_fetch_fallback", {
+      log.warn("ws_tasks_live_fetch_fallback", {
         sessionId,
         code: err?.code,
         error: err?.message ?? String(err),
@@ -262,14 +262,40 @@ export function createTasksHandler(opts: TasksHandlerOptions): TasksDomainHandle
       return redactTaskPayload(payload);
     },
 
-    onEvent(ctx: WsHubEventContext, ev: WsHubEventMessage): void {
+    onEvent(ctx: WsHubEventContext, ev: WsHubEventMessage): boolean | void {
       if (ev.event !== "task.changed") return;
-      const sessionId = ev.sessionId ?? ctx.callerSessionId;
-      if (!sessionId) return;
+      if (ctx.callerRole !== "peer" || !ctx.callerSessionId) {
+        log.warn("ws_tasks_event_rejected", {
+          callerRole: ctx.callerRole,
+          reason: "peer_session_required",
+        });
+        return true;
+      }
+      const payloadSessionId =
+        isPlainObject(ev.payload) && typeof ev.payload.sessionId === "string"
+          ? ev.payload.sessionId
+          : undefined;
+      if (
+        (ev.sessionId !== undefined && ev.sessionId !== ctx.callerSessionId) ||
+        (payloadSessionId !== undefined && payloadSessionId !== ctx.callerSessionId)
+      ) {
+        log.warn("ws_tasks_event_rejected", {
+          callerSessionId: ctx.callerSessionId,
+          eventSessionId: ev.sessionId,
+          payloadSessionId,
+          reason: "session_mismatch",
+        });
+        return true;
+      }
+      const sessionId = ctx.callerSessionId;
       const tasks = extractTaskArray(ev.payload);
       if (tasks) {
         sessionTasks.set(sessionId, tasks);
-        log.debug("ws_tasks_cache_updated_from_event", { sessionId, count: tasks.length });
+        log.debug("ws_tasks_cache_updated_from_event", {
+          sessionId,
+          action: isPlainObject(ev.payload) && typeof ev.payload.action === "string" ? ev.payload.action : undefined,
+          count: tasks.length,
+        });
       }
     },
 
@@ -333,7 +359,11 @@ export function createTasksHandler(opts: TasksHandlerOptions): TasksDomainHandle
           if (!hasBatch && !hasSingle) {
             throw makeRpcError("invalid_params", "task.create requires subject or non-empty tasks[]");
           }
-          const rawRes = await opts.callPeerRpc(targetSessionId, "task", "create", params, rpcOpts);
+          const forwardedParams: Record<string, unknown> = {
+            ...params,
+            callerSession: ctx.callerSessionId ?? "client",
+          };
+          const rawRes = await opts.callPeerRpc(targetSessionId, "task", "create", forwardedParams, rpcOpts);
           const updatedTasks = extractTaskArray(rawRes);
           if (updatedTasks) {
             sessionTasks.set(targetSessionId, updatedTasks);
@@ -369,7 +399,12 @@ export function createTasksHandler(opts: TasksHandlerOptions): TasksDomainHandle
           if (typeof params.taskId !== "string" || !params.taskId.trim()) {
             throw makeRpcError("invalid_params", "task.update requires a non-empty taskId");
           }
-          const rawRes = await opts.callPeerRpc(targetSessionId, "task", "update", params, rpcOpts);
+          const forwardedParams: Record<string, unknown> = {
+            ...params,
+            callerSession: ctx.callerSessionId ?? "client",
+            enforceOwnership: Boolean(ctx.callerSessionId && ctx.callerSessionId !== targetSessionId),
+          };
+          const rawRes = await opts.callPeerRpc(targetSessionId, "task", "update", forwardedParams, rpcOpts);
           const updatedTasks = extractTaskArray(rawRes);
           if (updatedTasks) {
             sessionTasks.set(targetSessionId, updatedTasks);
@@ -406,7 +441,12 @@ export function createTasksHandler(opts: TasksHandlerOptions): TasksDomainHandle
           if (!hasId && !hasIds) {
             throw makeRpcError("invalid_params", "task.delete requires taskId or non-empty taskIds[]");
           }
-          const rawRes = await opts.callPeerRpc(targetSessionId, "task", "delete", params, rpcOpts);
+          const forwardedParams: Record<string, unknown> = {
+            ...params,
+            callerSession: ctx.callerSessionId ?? "client",
+            enforceOwnership: Boolean(ctx.callerSessionId && ctx.callerSessionId !== targetSessionId),
+          };
+          const rawRes = await opts.callPeerRpc(targetSessionId, "task", "delete", forwardedParams, rpcOpts);
           const updatedTasks = extractTaskArray(rawRes);
           if (updatedTasks) {
             sessionTasks.set(targetSessionId, updatedTasks);
