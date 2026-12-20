@@ -117,15 +117,15 @@ pi-config/
 │   │   ├── project-settings.ts        # Deep settings store — schema-driven validation/parsing (settings-keys.json), legacy .jsonc migration, single coordinated cache, source detection, and locked atomic persistence with backups
 │   │   ├── situation-report.ts        # Token-budgeted memory context for system prompts and pre-compaction standing memory context
 │   │   ├── subagent-child-spec.ts     # Shared sync/async subagent child CLI args, prompt, and env builder
-│   │   ├── subagent-confirm-bridge.ts # Token-authenticated 0o600 Unix-socket bridge forwarding subagent enforcement confirmations to interactive parent UI (#1879)
+│   │   ├── subagent-confirm-bridge.ts # Token-authenticated `pi-ws-server` (`confirm.*` RPC) confirmation bridge forwarding subagent enforcement prompts to interactive parent UI (#1879, #1891)
 │   │   ├── subagent-tool.ts         # Subagent tool + runSingleAgent (async-only enforcement for reviewers)
 │   │   └── utils.ts                 # Shared utilities (getProjectTmpDir, tryGetSystemPromptOptions, etc.)
 │   ├── coms/                        # Inter-agent communication extension (standalone)
 │   │   ├── index.ts                 # Entry point — registers coms
 │   │   ├── coms-wrapper.ts          # On-demand `/coms` controller — drives `ComsPeerRuntime` and `ComsRegistry` directly (lifecycle, reload, inventory, pidash)
 │   │   ├── coms-registry-core.ts    # Pure zero-TUI registry types and helpers (`RegistryRow`, `SupervisionRecord`, `isFreshHeartbeat`, `pickSupervisionRecord`) safe for standalone daemons
-│   │   ├── coms-registry.ts         # Unified peer registry, supervision inventory, socket probes (`probeStaleSocket`, `probeAlive`), and stale/orphan pruning
-│   │   ├── coms-p2p.ts              # Instantiable P2P peer runtime (`createComsPeerRuntime`, sockets, queue drain, tools incl. `coms_local_queue`, inbound queue overlay)
+│   │   ├── coms-registry.ts         # Unified peer registry (`pi-ws-server` peer query + supervision inventory) and stale/orphan record cleanup
+│   │   ├── coms-p2p.ts              # Instantiable P2P peer runtime (`createComsPeerRuntime`, `pi-ws-server` RPC transport, queue drain, tools incl. `coms_local_queue`, inbound queue overlay)
 │   │   ├── coms-shared.ts           # Shared utilities: flag parser, state persistence, active-tool sync, response formatting, inbound bundling
 │   │   ├── coms-peers.ts            # Peer inventory filtering, stopped supervised peer listing, activity log aggregation, table/detail formatting, spawn/kill planning
 │   │   ├── podman-peer-helpers.ts   # Reload-safe TypeScript Podman peer constants, validators, container naming, build status, and async image-resolution helpers (#1568; parity-tested against scripts/podman-peer-image.mjs)

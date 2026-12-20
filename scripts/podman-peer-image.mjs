@@ -5138,6 +5138,34 @@ export async function resolveHostPiWsTarget(opts = {}) {
   return null;
 }
 
+/** Return true if `bind` is a loopback-only address (`127.0.0.0/8`, `::1`, or `localhost`). */
+export function isLoopbackBindAddress(bind) {
+  const canonical = normalizeIpAddress(String(bind || ""));
+  if (!canonical || canonical === "localhost" || canonical === "::1") return true;
+  if (net.isIPv4(canonical) && canonical.startsWith("127.")) return true;
+  return false;
+}
+
+/**
+ * Validate whether a resolved host `pi-ws-server` target is reachable from a rootless
+ * Podman container via `host.containers.internal`. Loopback-only binds (`127.0.0.1`, `::1`)
+ * are unreachable from inside the container network namespace.
+ */
+export function validatePodmanWsHubBind(wsHubTarget) {
+  if (!wsHubTarget) return { ok: true };
+  if (isLoopbackBindAddress(wsHubTarget.bind)) {
+    return {
+      ok: false,
+      bind: wsHubTarget.bind,
+      error:
+        `pi-ws-server is bound to loopback (${wsHubTarget.bind}:${wsHubTarget.port}), which is unreachable ` +
+        `from Podman containers via ${DEFAULT_PI_WS_HOST}. Set pi_ws_bind to "0.0.0.0" (or a LAN IP) ` +
+        `in ~/.pi/pi-config-settings.json (or PI_WS_BIND=0.0.0.0) and restart pi-ws-server.`,
+    };
+  }
+  return { ok: true };
+}
+
 /** Mint a scoped `role: "peer"` bearer token on host `pi-ws-server` over loopback `/api/tokens`. */
 export async function mintHostPiWsPeerToken(target, meta = {}) {
   if (!target?.probeHost || !target?.port) return null;

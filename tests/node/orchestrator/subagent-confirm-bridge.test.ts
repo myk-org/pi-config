@@ -569,4 +569,129 @@ describe("async subagent confirmation bridge gating (#1879)", () => {
 
     for (const h of hooks.get("session_shutdown") ?? []) h({ reason: "quit" }, ctx);
   });
+
+  it("exposes tokenReady promise on issueToken that resolves once hub registration completes", async () => {
+    const tmpDir = makeTempDir("scb-ws-ready-");
+    const { pi } = createMockPi();
+    const { ctx } = createInteractiveCtx(tmpDir, "parent-token-ready");
+    const wsClient = await connectParentPeer("parent-token-ready", tmpDir);
+
+    const bridge = createSubagentConfirmBridgeServer(pi, {
+      getLiveCtx: () => ctx,
+      bridgedUi: createMockBridgedUi(async (_c, _t, opts) => opts[0]),
+      parentEnv: {},
+      wsClient,
+      wsClientUrl: `${wsBaseUrl}/ws/client`,
+    });
+    openBridges.push(bridge);
+
+    const issued = bridge.issueToken({ agentName: "sync-child", mode: "sync", cwd: tmpDir });
+    assert.ok(issued.tokenReady instanceof Promise);
+    await issued.tokenReady;
+
+    const childUi = createParentConfirmBridgeUi({
+      env: { PI_SUBAGENT_CHILD: "1", ...issued.env },
+      selectTimeoutMs: 3_000,
+    })!;
+    assert.equal(await childUi.select("Proceed?", ["Allow", "Deny"]), "Allow");
+    issued.revoke();
+  });
+
+  it("retries once after 100ms when child confirm.request hits initial unauthorized registration race", async () => {
+    const tmpDir = makeTempDir("scb-ws-auth-retry-");
+    const { pi } = createMockPi();
+    const { ctx } = createInteractiveCtx(tmpDir, "parent-auth-retry");
+    const wsClient = await connectParentPeer("parent-auth-retry", tmpDir);
+
+    // Delay the parent's confirm.issue_token RPC by 50ms to simulate a fast async child
+    // calling confirm.request before the hub finishes registering the token.
+    const rawRpc = wsClient.rpc.bind(wsClient);
+    const delayedClient: WsHubClient = {
+      ...wsClient,
+      rpc: (<T = unknown>(domain: any, method: string, params?: Record<string, unknown>, rpcOpts?: any): Promise<T> => {
+        if (domain === "confirm" && method === "issue_token") {
+          return new Promise<T>((resolve, reject) => {
+            setTimeout(() => {
+              rawRpc<T>(domain, method, params, rpcOpts).then(resolve, reject);
+            }, 50);
+          });
+        }
+        return rawRpc<T>(domain, method, params, rpcOpts);
+      }) as WsHubClient["rpc"],
+    };
+
+    const bridge = createSubagentConfirmBridgeServer(pi, {
+      getLiveCtx: () => ctx,
+      bridgedUi: createMockBridgedUi(async (_c, _t, opts) => opts[0]),
+      parentEnv: {},
+      wsClient: delayedClient,
+      wsClientUrl: `${wsBaseUrl}/ws/client`,
+    });
+    openBridges.push(bridge);
+
+    const issued = bridge.issueToken({ agentName: "fast-async", mode: "async", cwd: tmpDir });
+    // Immediately invoke child select BEFORE waiting for issued.tokenReady.
+    const childUi = createParentConfirmBridgeUi({
+      env: { PI_SUBAGENT_CHILD: "1", ...issued.env },
+      selectTimeoutMs: 3_000,
+    })!;
+    assert.equal(await childUi.select("Fast child?", ["Allow", "Deny"]), "Allow");
+    issued.revoke();
+  });
+
+  it("skips displaying queued confirm.prompt requests whose expiresAt passed while waiting", async () => {
+    const tmpDir = makeTempDir("scb-ws-expiry-");
+    const { pi } = createMockPi();
+    const { ctx } = createInteractiveCtx(tmpDir, "parent-expiry");
+    const wsClient = await connectParentPeer("parent-expiry", tmpDir);
+
+    const shownTitles: string[] = [];
+    let notifyFirstShown!: () => void;
+    const firstShown = new Promise<void>((r) => { notifyFirstShown = r; });
+    let releaseFirst!: () => void;
+    const firstGate = new Promise<void>((r) => { releaseFirst = r; });
+
+    const bridge = createSubagentConfirmBridgeServer(pi, {
+      getLiveCtx: () => ctx,
+      bridgedUi: createMockBridgedUi(async (_c, title, opts) => {
+        shownTitles.push(title);
+        if (title.includes("first-blocking")) {
+          notifyFirstShown();
+          await firstGate;
+        }
+        return opts[0];
+      }),
+      parentEnv: {},
+      wsClient,
+      wsClientUrl: `${wsBaseUrl}/ws/client`,
+    });
+    openBridges.push(bridge);
+
+    const tok1 = bridge.issueToken({ agentName: "child-1", mode: "async", cwd: tmpDir });
+    const tok2 = bridge.issueToken({ agentName: "child-2", mode: "async", cwd: tmpDir });
+    await Promise.all([tok1.tokenReady, tok2.tokenReady]);
+
+    const ui1 = createParentConfirmBridgeUi({
+      env: { PI_SUBAGENT_CHILD: "1", ...tok1.env },
+      selectTimeoutMs: 5_000,
+    })!;
+    const ui2 = createParentConfirmBridgeUi({
+      env: { PI_SUBAGENT_CHILD: "1", ...tok2.env },
+      selectTimeoutMs: 120,
+    })!;
+
+    const p1 = ui1.select("first-blocking", ["Allow", "Deny"]);
+    await firstShown;
+    const p2 = ui2.select("expired-second", ["Allow", "Deny"]);
+    await new Promise((r) => setTimeout(r, 220));
+    releaseFirst();
+
+    assert.equal(await p1, "Allow");
+    assert.equal(await p2, undefined);
+    await new Promise((r) => setTimeout(r, 50));
+    assert.equal(shownTitles.some((t) => t.includes("first-blocking")), true);
+    assert.equal(shownTitles.some((t) => t.includes("expired-second")), false);
+    tok1.revoke();
+    tok2.revoke();
+  });
 });

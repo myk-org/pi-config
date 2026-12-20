@@ -21,7 +21,7 @@ import { isolatedChildEnv, isolatedGitEnv, withIsolatedComsEnv } from "../helper
 import { makeTempDir } from "../helpers/temp-dirs.js";
 import { useTestComsHub } from "../helpers/coms-ws-hub.js";
 
-const { getHub } = useTestComsHub();
+const { getHub } = useTestComsHub({ bind: "0.0.0.0" });
 const SUPERVISOR_SCRIPT = join(process.cwd(), "scripts", "coms-peer-supervisor.mjs");
 
 const activeRuntimes: ComsPeerRuntime[] = [];
@@ -205,7 +205,7 @@ function spawnSupervisor(
 		env: isolatedChildEnv(home, {
 			PI_COMS_DIR: coms,
 			PI_WS_PORT: String(getHub().port),
-			PI_WS_BIND: "127.0.0.1",
+			PI_WS_BIND: "0.0.0.0",
 			PI_WS_URL: getHub().wsPeerUrl,
 			PATH: `${bin}:${process.env.PATH}`,
 			PI_COMS_STOP_TIMEOUT_MS: String(timeoutMs),

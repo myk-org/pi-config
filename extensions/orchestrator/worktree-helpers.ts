@@ -272,7 +272,9 @@ function fetchWsHubPeersRaw(
 
 /**
  * Query live peers from `pi-ws-server` (`GET /api/peers` via `resolveWsHubConnection()`).
- * Zero legacy disk scanning; returns empty cleanly when unreachable.
+ * Zero legacy disk scanning; returns `{ peers: [], verified: false }` whenever the hub
+ * is unconfigured, unreachable, returns a non-200 status, or returns a malformed payload
+ * so destructive worktree cleanup guards fail closed during a hub outage.
  */
 export async function inspectLiveComsPeers(
   _cwd: string,
@@ -287,7 +289,7 @@ export async function inspectLiveComsPeers(
     allowAmbientInNodeTest: opts.allowAmbientInNodeTest,
   });
   if (!conn) {
-    return { peers: [], verified: true };
+    return { peers: [], verified: false, error: "pi-ws-server unavailable" };
   }
 
   const timeoutMs =
@@ -297,7 +299,7 @@ export async function inspectLiveComsPeers(
   const fetched = await fetchWsHubPeersRaw(conn.httpBaseUrl, conn.token, timeoutMs);
   if (!fetched.ok) {
     log.debug("ws_hub_peers_unreachable", { httpBaseUrl: conn.httpBaseUrl, reason: fetched.reason });
-    return { peers: [], verified: true };
+    return { peers: [], verified: false, error: `pi-ws-server unreachable (${fetched.reason})` };
   }
 
   let parsed: unknown;
@@ -306,17 +308,13 @@ export async function inspectLiveComsPeers(
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
     log.debug("ws_hub_peers_invalid_json", { httpBaseUrl: conn.httpBaseUrl, error: msg });
-    return opts.strict
-      ? { peers: [], verified: false, error: "malformed /api/peers response" }
-      : { peers: [], verified: true };
+    return { peers: [], verified: false, error: "malformed /api/peers response" };
   }
 
   const rawPeers = (parsed as { peers?: unknown } | null)?.peers;
   if (!Array.isArray(rawPeers)) {
     log.debug("ws_hub_peers_missing_array", { httpBaseUrl: conn.httpBaseUrl });
-    return opts.strict
-      ? { peers: [], verified: false, error: "malformed /api/peers response" }
-      : { peers: [], verified: true };
+    return { peers: [], verified: false, error: "malformed /api/peers response" };
   }
 
   const peers: WorktreePeerInfo[] = [];

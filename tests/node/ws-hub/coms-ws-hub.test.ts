@@ -38,7 +38,12 @@ import {
   attachWsHubConfirmBridge,
   createParentConfirmBridgeUi,
 } from "../../../extensions/orchestrator/subagent-confirm-bridge.ts";
-import { buildPodmanRunArgs } from "../../../scripts/podman-peer-image.mjs";
+import {
+  buildPodmanRunArgs,
+  revokeHostPiWsPeerToken,
+  validatePodmanWsHubBind,
+} from "../../../scripts/podman-peer-image.mjs";
+import { createComsHandler } from "../../../scripts/ws-hub/coms-handler.ts";
 import { withIsolatedComsEnv } from "../helpers/isolated-env.js";
 
 const servers: PiWsServerHandle[] = [];
@@ -265,11 +270,32 @@ afterEach(async () => {
   }
 });
 
+async function connectPeerClient(
+  port: number,
+  sessionId: string,
+  opts: { name?: string; project?: string; cwd?: string; register?: boolean } = {},
+): Promise<WsHubClient> {
+  const name = opts.name ?? sessionId;
+  const project = opts.project ?? "demo";
+  const cwd = opts.cwd ?? "/tmp/coms-test";
+  const client = createWsHubClient({
+    url: `ws://127.0.0.1:${port}/ws/peer`,
+    hello: { sessionId, project, cwd, cname: name },
+  });
+  clients.push(client);
+  client.connect();
+  await nextWelcome(client);
+  if (opts.register !== false) {
+    await client.rpc("coms", "register", { name, project, cwd });
+  }
+  return client;
+}
+
 describe("COMS & Confirm bridge over pi-ws-server (#1891)", () => {
-  it("routes coms_peers (incl. when inactive & include_explicit), coms_send, and auto-captured replies over pi-ws-server without UDS sockets", async () => {
+  it("lists live peers via coms_peers even when local COMS is inactive", async () => {
     const server = await startServer();
     const wsUrl = `ws://127.0.0.1:${server.port}/ws/peer`;
-    const workspace = makeTmpDir("coms-ws-send-");
+    const workspace = makeTmpDir("coms-ws-peers-");
     const comsDir = path.join(workspace, "coms");
     const prevWsUrl = process.env.PI_WS_URL;
     envRestorers.push(withIsolatedComsEnv(comsDir), () => {
@@ -286,7 +312,6 @@ describe("COMS & Confirm bridge over pi-ws-server (#1891)", () => {
     assert.equal(isWsHubEndpoint(receiver.runtime.getSelf()?.endpoint), true);
     assert.equal(fs.existsSync(path.join(comsDir, "sockets")), false);
 
-    // Consolidated coms_peers works even from an inactive session, returns session_id/model/status, and honors include_explicit.
     const observerTools = new Map<string, any>();
     const observerPi: any = {
       events: new EventEmitter(),
@@ -303,15 +328,29 @@ describe("COMS & Confirm bridge over pi-ws-server (#1891)", () => {
     const obs = registerComs(observerPi, { comsDir, allowSubagentChild: true, registerSignalHandlers: false });
     runtimes.push(obs.runtime);
     assert.equal(observerTools.has("coms_list"), false);
+
     const defaultPeers = await observerTools.get("coms_peers").execute("p1", { project: "demo" });
     assert.match(defaultPeers.content[0].text, /beta/);
     assert.match(defaultPeers.content[0].text, /id:ws-beta/);
     assert.match(defaultPeers.content[0].text, /model:test\/test-model/);
     assert.doesNotMatch(defaultPeers.content[0].text, /secret-peer/);
+
     const withExplicit = await observerTools.get("coms_peers").execute("p2", { project: "demo", include_explicit: true });
     assert.match(withExplicit.content[0].text, /secret-peer/);
+
     const hubFetched = await fetchWsHubComsPeers({ project: "demo", wsHubUrl: wsUrl });
     assert.equal(hubFetched?.length, 3);
+  });
+
+  it("delivers coms_send prompts with auto-captured replies over pi-ws-server", async () => {
+    const server = await startServer();
+    const wsUrl = `ws://127.0.0.1:${server.port}/ws/peer`;
+    const workspace = makeTmpDir("coms-ws-send-");
+    const comsDir = path.join(workspace, "coms");
+    envRestorers.push(withIsolatedComsEnv(comsDir));
+
+    const sender = await bootWsPeer({ name: "alpha", sessionId: "ws-alpha-s", project: "demo", cwd: workspace, comsDir, wsHubUrl: wsUrl });
+    const receiver = await bootWsPeer({ name: "beta", sessionId: "ws-beta-s", project: "demo", cwd: workspace, comsDir, wsHubUrl: wsUrl });
 
     const sendRes = await sender.tools.get("coms_send").execute("c2", { target: "beta", prompt: "ping over ws" });
     assert.equal(sendRes.details.target, "beta");
@@ -328,7 +367,7 @@ describe("COMS & Confirm bridge over pi-ws-server (#1891)", () => {
     assert.match(String(reply.msg.content), /pong over ws/);
   });
 
-  it("delivers mid-turn steer=true and returns a terminal steered receipt over pi-ws-server", async () => {
+  it("delivers mid-turn steer=true with a terminal steered receipt", async () => {
     const server = await startServer();
     const wsUrl = `ws://127.0.0.1:${server.port}/ws/peer`;
     const workspace = makeTmpDir("coms-ws-steer-");
@@ -358,75 +397,43 @@ describe("COMS & Confirm bridge over pi-ws-server (#1891)", () => {
     assert.equal(getRes.details.error, "steered");
   });
 
-  it("preserves durable priority-FIFO queue and idempotent msg_id dedup across pi-ws-server restarts", async () => {
+  it("preserves durable priority-FIFO queue order across pi-ws-server restarts", async () => {
     const tmp = makeTmpDir("coms-ws-durable-");
     const queuePath = path.join(tmp, "ws-hub-queue.json");
     const first = await startServer({ comsQueuePath: queuePath });
     const port = first.port;
 
-    const sender = createWsHubClient({
-      url: `ws://127.0.0.1:${port}/ws/peer`,
-      hello: { sessionId: "dur-sender", project: "demo", cwd: tmp, cname: "dur-sender" },
-    });
-    clients.push(sender);
-    sender.connect();
-    await nextWelcome(sender);
+    // Register dur-target once so it is a known peer, then disconnect it offline.
+    const initialTarget = await connectPeerClient(port, "dur-target", { cwd: tmp });
+    initialTarget.close();
+    await waitFor(() => !first.hub.isPeerConnected("dur-target"));
+
+    const sender = await connectPeerClient(port, "dur-sender", { cwd: tmp });
 
     const r1 = await sender.rpc<any>("coms", "send", {
       msg_id: "m-normal-1",
       targetSessionId: "dur-target",
       prompt: "first normal",
-      sender_name: "dur-sender",
     });
     assert.equal(r1.delivery, "queued");
     assert.equal(r1.deduplicated, false);
-
-    // Duplicate retry before restart must deduplicate.
-    const dup1 = await sender.rpc<any>("coms", "send", {
-      msg_id: "m-normal-1",
-      targetSessionId: "dur-target",
-      prompt: "first normal",
-      sender_name: "dur-sender",
-    });
-    assert.equal(dup1.deduplicated, true);
 
     await sender.rpc("coms", "send", {
       msg_id: "m-normal-2",
       targetSessionId: "dur-target",
       prompt: "second normal",
-      sender_name: "dur-sender",
     });
     await sender.rpc("coms", "send", {
       msg_id: "m-urgent",
       targetSessionId: "dur-target",
       prompt: "urgent priority",
-      sender_name: "dur-sender",
       priority: true,
     });
 
     sender.close();
     await first.stop();
 
-    // Restart pi-ws-server on the same durable queue file.
     const second = await startServer({ port, comsQueuePath: queuePath });
-    const sender2 = createWsHubClient({
-      url: `ws://127.0.0.1:${second.port}/ws/peer`,
-      hello: { sessionId: "dur-sender", project: "demo", cwd: tmp, cname: "dur-sender" },
-    });
-    clients.push(sender2);
-    sender2.connect();
-    await nextWelcome(sender2);
-
-    // Dedup survives server restart.
-    const dupAfterRestart = await sender2.rpc<any>("coms", "send", {
-      msg_id: "m-normal-1",
-      targetSessionId: "dur-target",
-      prompt: "first normal",
-      sender_name: "dur-sender",
-    });
-    assert.equal(dupAfterRestart.deduplicated, true);
-
-    // Connect offline target peer and assert priority-FIFO flush order.
     const receivedOrder: string[] = [];
     const target = createWsHubClient({
       url: `ws://127.0.0.1:${second.port}/ws/peer`,
@@ -445,7 +452,45 @@ describe("COMS & Confirm bridge over pi-ws-server (#1891)", () => {
     assert.deepEqual(receivedOrder, ["m-urgent", "m-normal-1", "m-normal-2"]);
   });
 
-  it("broadcasts to all non-explicit project peers and supports queue inspect/edit/prioritize/clear over pi-ws-server", async () => {
+  it("deduplicates retried msg_id across pi-ws-server restarts", async () => {
+    const tmp = makeTmpDir("coms-ws-dedup-");
+    const queuePath = path.join(tmp, "ws-hub-queue.json");
+    const first = await startServer({ comsQueuePath: queuePath });
+    const port = first.port;
+
+    const target = await connectPeerClient(port, "dedup-target", { cwd: tmp });
+    target.close();
+    await waitFor(() => !first.hub.isPeerConnected("dedup-target"));
+
+    const sender = await connectPeerClient(port, "dedup-sender", { cwd: tmp });
+    const firstSend = await sender.rpc<any>("coms", "send", {
+      msg_id: "m-dup-1",
+      targetSessionId: "dedup-target",
+      prompt: "idempotent payload",
+    });
+    assert.equal(firstSend.deduplicated, false);
+
+    const dupBeforeRestart = await sender.rpc<any>("coms", "send", {
+      msg_id: "m-dup-1",
+      targetSessionId: "dedup-target",
+      prompt: "idempotent payload",
+    });
+    assert.equal(dupBeforeRestart.deduplicated, true);
+
+    sender.close();
+    await first.stop();
+
+    const second = await startServer({ port, comsQueuePath: queuePath });
+    const sender2 = await connectPeerClient(second.port, "dedup-sender", { cwd: tmp });
+    const dupAfterRestart = await sender2.rpc<any>("coms", "send", {
+      msg_id: "m-dup-1",
+      targetSessionId: "dedup-target",
+      prompt: "idempotent payload",
+    });
+    assert.equal(dupAfterRestart.deduplicated, true);
+  });
+
+  it("broadcasts to all non-explicit same-project peers", async () => {
     const server = await startServer();
     const wsUrl = `ws://127.0.0.1:${server.port}/ws/peer`;
     const workspace = makeTmpDir("coms-ws-bcast-");
@@ -465,8 +510,21 @@ describe("COMS & Confirm bridge over pi-ws-server (#1891)", () => {
       w2.sentMessages.some((m) => m.msg.customType === "coms-inbound"),
     );
     assert.equal(exp.sentMessages.filter((m) => m.msg.customType === "coms-inbound").length, 0);
+  });
 
-    // Queue two more prompts onto busy w1, then inspect, edit, prioritize, and clear them over WS hub.
+  it("supports queue inspect, edit, prioritize, and clear over pi-ws-server", async () => {
+    const server = await startServer();
+    const wsUrl = `ws://127.0.0.1:${server.port}/ws/peer`;
+    const workspace = makeTmpDir("coms-ws-qmanage-");
+    const comsDir = path.join(workspace, "coms");
+    envRestorers.push(withIsolatedComsEnv(comsDir));
+
+    const hub = await bootWsPeer({ name: "hub", sessionId: "ws-hub-q", project: "demo", cwd: workspace, comsDir, wsHubUrl: wsUrl });
+    const w1 = await bootWsPeer({ name: "w1", sessionId: "ws-w1-q", project: "demo", cwd: workspace, comsDir, wsHubUrl: wsUrl });
+
+    await hub.tools.get("coms_send").execute("q0", { target: "w1", prompt: "active prompt" });
+    await waitFor(() => w1.sentMessages.some((m) => m.msg.customType === "coms-inbound"));
+
     const q1 = await hub.tools.get("coms_send").execute("q1", { target: "w1", prompt: "queued one" });
     const q2 = await hub.tools.get("coms_send").execute("q2", { target: "w1", prompt: "queued two" });
 
@@ -483,8 +541,7 @@ describe("COMS & Confirm bridge over pi-ws-server (#1891)", () => {
       target: "w1",
       msg_id: q2.details.msg_id,
     });
-    const localAfter = w1.runtime.listLocalInboundQueue();
-    const pendingItems = localAfter.filter((i) => i.status === "pending");
+    const pendingItems = w1.runtime.listLocalInboundQueue().filter((i) => i.status === "pending");
     assert.equal(pendingItems[0]?.msg_id, q2.details.msg_id);
     assert.equal(pendingItems[0]?.prompt, "queued two edited");
 
@@ -494,10 +551,10 @@ describe("COMS & Confirm bridge over pi-ws-server (#1891)", () => {
     assert.ok(q1.details.msg_id);
   });
 
-  it("enforces constant-time shutdown token on /api/coms/shutdown and runs ctx.shutdown() on supervised RPC peers", async () => {
+  it("rejects /api/coms/shutdown with an invalid shutdown token", async () => {
     const server = await startServer();
     const wsUrl = `ws://127.0.0.1:${server.port}/ws/peer`;
-    const workspace = makeTmpDir("coms-ws-shut-");
+    const workspace = makeTmpDir("coms-ws-shut-bad-");
     const comsDir = path.join(workspace, "coms");
     const prevSup = process.env.PI_COMS_SUPERVISED_PEER;
     const prevTok = process.env.PI_COMS_SHUTDOWN_TOKEN;
@@ -509,12 +566,12 @@ describe("COMS & Confirm bridge over pi-ws-server (#1891)", () => {
     });
 
     process.env.PI_COMS_SUPERVISED_PEER = "1";
-    process.env.PI_COMS_SHUTDOWN_TOKEN = "secret-shutdown-token-12345";
-    process.env.PI_COMS_INSTANCE_ID = "inst-ws-shutdown-1";
+    process.env.PI_COMS_SHUTDOWN_TOKEN = "secret-shutdown-token-bad";
+    process.env.PI_COMS_INSTANCE_ID = "inst-ws-shutdown-bad";
 
     const peer = await bootWsPeer({
-      name: "worker-rpc",
-      sessionId: "ws-shut-1",
+      name: "worker-rpc-bad",
+      sessionId: "ws-shut-bad",
       project: "demo",
       cwd: workspace,
       comsDir,
@@ -523,20 +580,49 @@ describe("COMS & Confirm bridge over pi-ws-server (#1891)", () => {
     });
 
     const bad = await httpJson(server.port, "POST", "/api/coms/shutdown", {
-      body: { instanceId: "inst-ws-shutdown-1", shutdownToken: "wrong-token" },
+      body: { instanceId: "inst-ws-shutdown-bad", shutdownToken: "wrong-token" },
     });
     assert.equal(bad.status, 403);
     assert.equal(peer.shutdownCalls(), 0);
+  });
+
+  it("runs ctx.shutdown() on supervised RPC peers with a valid shutdown token", async () => {
+    const server = await startServer();
+    const wsUrl = `ws://127.0.0.1:${server.port}/ws/peer`;
+    const workspace = makeTmpDir("coms-ws-shut-ok-");
+    const comsDir = path.join(workspace, "coms");
+    const prevSup = process.env.PI_COMS_SUPERVISED_PEER;
+    const prevTok = process.env.PI_COMS_SHUTDOWN_TOKEN;
+    const prevInst = process.env.PI_COMS_INSTANCE_ID;
+    envRestorers.push(withIsolatedComsEnv(comsDir), () => {
+      if (prevSup === undefined) delete process.env.PI_COMS_SUPERVISED_PEER; else process.env.PI_COMS_SUPERVISED_PEER = prevSup;
+      if (prevTok === undefined) delete process.env.PI_COMS_SHUTDOWN_TOKEN; else process.env.PI_COMS_SHUTDOWN_TOKEN = prevTok;
+      if (prevInst === undefined) delete process.env.PI_COMS_INSTANCE_ID; else process.env.PI_COMS_INSTANCE_ID = prevInst;
+    });
+
+    process.env.PI_COMS_SUPERVISED_PEER = "1";
+    process.env.PI_COMS_SHUTDOWN_TOKEN = "secret-shutdown-token-ok";
+    process.env.PI_COMS_INSTANCE_ID = "inst-ws-shutdown-ok";
+
+    const peer = await bootWsPeer({
+      name: "worker-rpc-ok",
+      sessionId: "ws-shut-ok",
+      project: "demo",
+      cwd: workspace,
+      comsDir,
+      wsHubUrl: wsUrl,
+      mode: "rpc",
+    });
 
     const good = await httpJson(server.port, "POST", "/api/coms/shutdown", {
-      body: { instanceId: "inst-ws-shutdown-1", shutdownToken: "secret-shutdown-token-12345", reason: "supervisor_SIGTERM" },
+      body: { instanceId: "inst-ws-shutdown-ok", shutdownToken: "secret-shutdown-token-ok", reason: "supervisor_SIGTERM" },
     });
     assert.equal(good.status, 200);
     assert.equal(good.body.ok, true);
     await waitFor(() => peer.shutdownCalls() === 1);
   });
 
-  it("forwards confirm.request/confirm.response through pi-ws-server and fails closed on bad token or disconnect", async () => {
+  it("forwards confirm.request select and notify prompts to the interactive parent TUI", async () => {
     const server = await startServer();
     const base = `ws://127.0.0.1:${server.port}`;
 
@@ -546,10 +632,6 @@ describe("COMS & Confirm bridge over pi-ws-server (#1891)", () => {
     });
     clients.push(parentClient);
 
-    const fakeParentPi: any = {
-      events: new EventEmitter(),
-      on() {},
-    };
     const notifications: string[] = [];
     const liveParentCtx: any = {
       cwd: "/tmp/parent",
@@ -560,13 +642,9 @@ describe("COMS & Confirm bridge over pi-ws-server (#1891)", () => {
         select: async (_title: string, opts: string[]) => opts[0],
       },
     };
-    const bridgedUi: any = {
-      select: async (_ctx: any, _title: string, opts: string[]) => opts[0],
-    };
-
-    attachWsHubConfirmBridge(parentClient, fakeParentPi, {
+    attachWsHubConfirmBridge(parentClient, { events: new EventEmitter(), on() {} } as any, {
       getLiveCtx: () => liveParentCtx,
-      bridgedUi,
+      bridgedUi: { select: async (_ctx: any, _title: string, opts: string[]) => opts[0] } as any,
       parentEnv: {},
     });
     parentClient.connect();
@@ -577,8 +655,6 @@ describe("COMS & Confirm bridge over pi-ws-server (#1891)", () => {
       mode: "async",
       cwd: "/tmp/parent",
     });
-    assert.ok(issued.confirmToken);
-
     const childUi = createParentConfirmBridgeUi({
       env: {
         PI_SUBAGENT_CHILD: "1",
@@ -587,14 +663,16 @@ describe("COMS & Confirm bridge over pi-ws-server (#1891)", () => {
       },
       selectTimeoutMs: 5_000,
     })!;
-    assert.ok(childUi);
 
-    const picked = await childUi.select("Allow git push?", ["Allow once", "Deny"]);
-    assert.equal(picked, "Allow once");
+    assert.equal(await childUi.select("Allow git push?", ["Allow once", "Deny"]), "Allow once");
     await childUi.notify("Pushed branch", "info");
     assert.ok(notifications.some((n) => n.includes("git-expert") && n.includes("Pushed branch")));
+  });
 
-    // Wrong token fails closed.
+  it("fails closed when confirm.request uses an invalid token", async () => {
+    const server = await startServer();
+    const base = `ws://127.0.0.1:${server.port}`;
+
     const badUi = createParentConfirmBridgeUi({
       env: {
         PI_SUBAGENT_CHILD: "1",
@@ -604,25 +682,52 @@ describe("COMS & Confirm bridge over pi-ws-server (#1891)", () => {
       selectTimeoutMs: 3_000,
     })!;
     assert.equal(await badUi.select("Allow?", ["Yes", "No"]), undefined);
+  });
 
-    // Parent disconnect revokes token and fails closed.
+  it("revokes confirm tokens when the parent session disconnects", async () => {
+    const server = await startServer();
+    const base = `ws://127.0.0.1:${server.port}`;
+
+    const parentClient = createWsHubClient({
+      url: `${base}/ws/peer`,
+      hello: { sessionId: "parent-tui-disc", project: "demo", cwd: "/tmp/parent", capabilities: ["session", "confirm"] },
+    });
+    clients.push(parentClient);
+    parentClient.connect();
+    await nextWelcome(parentClient);
+
+    const issued = await parentClient.rpc<{ confirmToken: string; tokenId: string }>("confirm", "issue_token", {
+      agentName: "git-expert",
+      mode: "async",
+      cwd: "/tmp/parent",
+    });
+    const childUi = createParentConfirmBridgeUi({
+      env: {
+        PI_SUBAGENT_CHILD: "1",
+        [CONFIRM_BRIDGE_SOCK_ENV]: `${base}/ws/client`,
+        [CONFIRM_BRIDGE_TOKEN_ENV]: issued.confirmToken,
+      },
+      selectTimeoutMs: 3_000,
+    })!;
+
     parentClient.close();
     await waitFor(() => server.confirmHandler.activeTokenCount() === 0);
     assert.equal(await childUi.select("After disconnect?", ["Yes", "No"]), undefined);
   });
 
-  it("configures Podman containers for host.containers.internal + bearer token and retires COMS socket bind mounts", async () => {
+  it("rejects host.containers.internal /ws/peer upgrades without a bearer token", async () => {
     const server = await startServer();
-    const peerToken = server.tokenStore.mint({ role: "peer", label: "podman:w1" });
-
-    // Without bearer token, host.containers.internal on /ws/peer is rejected (403).
     assert.equal(
       await upgradeStatus(`ws://127.0.0.1:${server.port}/ws/peer`, {
         Host: `host.containers.internal:${server.port}`,
       }),
       403,
     );
-    // With minted peer bearer token, host.containers.internal on /ws/peer upgrades (101).
+  });
+
+  it("accepts host.containers.internal /ws/peer upgrades with a minted peer bearer token", async () => {
+    const server = await startServer();
+    const peerToken = server.tokenStore.mint({ role: "peer", label: "podman:w1" });
     assert.equal(
       await upgradeStatus(`ws://127.0.0.1:${server.port}/ws/peer`, {
         Host: `host.containers.internal:${server.port}`,
@@ -630,6 +735,11 @@ describe("COMS & Confirm bridge over pi-ws-server (#1891)", () => {
       }),
       101,
     );
+  });
+
+  it("configures Podman run args for host.containers.internal without legacy COMS socket mounts", async () => {
+    const server = await startServer();
+    const peerToken = server.tokenStore.mint({ role: "peer", label: "podman:w1" });
 
     const argv = buildPodmanRunArgs({
       containerName: "pi-peer-demo-w1-deadbeef",
@@ -647,14 +757,424 @@ describe("COMS & Confirm bridge over pi-ws-server (#1891)", () => {
       env: { PI_WS_TOKEN: peerToken.token },
     });
 
-    // Legacy COMS UDS socket & project registry mounts are retired when pi-ws-server is active.
     assert.equal(argv.some((a: string) => a.includes("/tmp/coms/sockets")), false);
     assert.equal(argv.some((a: string) => a.includes("/tmp/coms/projects/demo")), false);
-    // Podman container receives host.containers.internal target and env-inherited PI_WS_TOKEN (secret never in argv).
     assert.ok(argv.includes("PI_WS_HOST=host.containers.internal"));
     assert.ok(argv.includes(`PI_WS_PORT=${server.port}`));
     assert.ok(argv.includes(`PI_WS_URL=ws://host.containers.internal:${server.port}/ws/peer`));
     assert.ok(argv.includes("PI_WS_TOKEN"));
     assert.equal(argv.some((a: string) => a.includes(peerToken.token)), false);
+  });
+
+  // ── Focused regression tests for PR #1909 review fixes ────────────────
+
+  it("returns queue_full when offline sender reply queue reaches MAX_QUEUE_PER_PEER", async () => {
+    const server = await startServer();
+    const sender = await connectPeerClient(server.port, "rep-sender");
+    const target = await connectPeerClient(server.port, "rep-target");
+    target.handleRpc("coms", "deliver", () => ({ ok: true }));
+
+    // Send 501 messages to establish reply routes, then disconnect sender so replies buffer.
+    for (let i = 0; i < 501; i++) {
+      await sender.rpc("coms", "send", {
+        msg_id: `rep-msg-${i}`,
+        targetSessionId: "rep-target",
+        prompt: `p-${i}`,
+      });
+    }
+    sender.close();
+    await waitFor(() => !server.hub.isPeerConnected("rep-sender"));
+
+    for (let i = 0; i < 500; i++) {
+      const okRes = await target.rpc<any>("coms", "reply", {
+        msg_id: `rep-msg-${i}`,
+        response: `ans-${i}`,
+      });
+      assert.equal(okRes.ok, true);
+      assert.equal(okRes.queued, true);
+    }
+
+    const overflow = await target.rpc<any>("coms", "reply", {
+      msg_id: "rep-msg-500",
+      response: "ans-500",
+    });
+    assert.equal(overflow.ok, false);
+    assert.equal(overflow.queued, false);
+    assert.equal(overflow.reason, "queue_full");
+  });
+
+  it("deduplicates duplicate msg_id delivery on recipient coms-p2p runtime", async () => {
+    const server = await startServer();
+    const wsUrl = `ws://127.0.0.1:${server.port}/ws/peer`;
+    const workspace = makeTmpDir("coms-ws-recv-dedup-");
+    const comsDir = path.join(workspace, "coms");
+    envRestorers.push(withIsolatedComsEnv(comsDir));
+
+    const receiver = await bootWsPeer({ name: "recv-dup", sessionId: "ws-recv-dup", project: "demo", cwd: workspace, comsDir, wsHubUrl: wsUrl });
+
+    const payload = {
+      msg_id: "dup-deliver-1",
+      sender_session: "ws-sender-x",
+      sender_name: "sender-x",
+      sender_cwd: workspace,
+      sender_endpoint: `${WS_HUB_ENDPOINT_PREFIX}ws-sender-x`,
+      hops: 0,
+      prompt: "run once only",
+      origin: "peer",
+    };
+
+    const firstAck = await server.hub.invokePeerRpc<any>("ws-recv-dup", "coms", "deliver", payload, 5_000);
+    assert.equal(firstAck.ok, true);
+    assert.notEqual(firstAck.deduplicated, true);
+
+    // Simulate reconnect flush re-delivering the exact same msg_id after a delivery timeout.
+    const secondAck = await server.hub.invokePeerRpc<any>("ws-recv-dup", "coms", "deliver", payload, 5_000);
+    assert.equal(secondAck.ok, true);
+    assert.equal(secondAck.deduplicated, true);
+
+    const inboundMsgs = receiver.sentMessages.filter((m) => m.msg.customType === "coms-inbound");
+    assert.equal(inboundMsgs.length, 1);
+  });
+
+  it("rejects loopback pi-ws-server bind addresses for Podman peers with an actionable error", () => {
+    const v4 = validatePodmanWsHubBind({ bind: "127.0.0.1", port: 8420 });
+    assert.equal(v4.ok, false);
+    assert.match(v4.error ?? "", /pi_ws_bind/);
+    assert.match(v4.error ?? "", /0\.0\.0\.0/);
+
+    const v6 = validatePodmanWsHubBind({ bind: "::1", port: 8420 });
+    assert.equal(v6.ok, false);
+
+    assert.equal(validatePodmanWsHubBind({ bind: "0.0.0.0", port: 8420 }).ok, true);
+    assert.equal(validatePodmanWsHubBind({ bind: "192.168.1.50", port: 8420 }).ok, true);
+    assert.equal(validatePodmanWsHubBind(null).ok, true);
+  });
+
+  it("propagates persist_failed when durable queue file write fails", async () => {
+    const tmp = makeTmpDir("coms-ws-persist-fail-");
+    // Pointing comsQueuePath to an existing directory makes atomic rename over it fail deterministically (EISDIR).
+    const unwritableFilePath = path.join(tmp, "queue-is-a-dir");
+    fs.mkdirSync(unwritableFilePath);
+
+    const server = await startServer({ comsQueuePath: unwritableFilePath });
+    const target = await connectPeerClient(server.port, "pf-target", { cwd: tmp });
+    target.close();
+    await waitFor(() => !server.hub.isPeerConnected("pf-target"));
+
+    const sender = await connectPeerClient(server.port, "pf-sender", { cwd: tmp });
+    await assert.rejects(
+      () =>
+        sender.rpc("coms", "send", {
+          msg_id: "m-persist-fail",
+          targetSessionId: "pf-target",
+          prompt: "must not falsely queue",
+        }),
+      /persist_failed|Failed to persist/i,
+    );
+    assert.equal(server.comsHandler.getQueuedCount("pf-target"), 0);
+    assert.equal(server.comsHandler.getSeenRecord("m-persist-fail"), null);
+  });
+
+  it("preserves concurrently enqueued messages while flushing durable queue across await boundaries", async () => {
+    let connected = false;
+    const delivered: string[] = [];
+    let notifyFirstInFlight!: () => void;
+    const firstInFlight = new Promise<void>((r) => { notifyFirstInFlight = r; });
+    let releaseFirst!: () => void;
+    const firstGate = new Promise<void>((r) => { releaseFirst = r; });
+
+    const fakeHub: any = {
+      isPeerConnected: (sid: string) => sid === "flush-target" && connected,
+      invokePeerRpc: async (_sid: string, _domain: string, _method: string, params: any) => {
+        const id = String(params?.msg_id);
+        if (id === "m-flush-1") {
+          notifyFirstInFlight();
+          await firstGate;
+        }
+        delivered.push(id);
+        return { ok: true };
+      },
+      broadcastEvent() {},
+      broadcastEventToPeers() {},
+    };
+    const handler = createComsHandler({ hub: fakeHub, queueStorePath: null });
+
+    const rpcCtx = (callerSessionId: string): any => ({
+      callerRole: "peer",
+      callerSessionId,
+      remoteCaller: false,
+      broadcastEvent() {},
+      callPeerRpc: async () => ({}),
+      forwardToPeer: async () => ({}),
+    });
+
+    // Register target, then disconnect so m-flush-1 enters the durable queue.
+    await handler.onRpc!(
+      rpcCtx("flush-target"),
+      { type: "rpc.request", msgId: "reg", domain: "coms", method: "register", params: { name: "flush-target", project: "demo" } },
+    );
+    handler.onPeerDisconnect?.("flush-target");
+
+    await handler.onRpc!(
+      rpcCtx("flush-sender"),
+      { type: "rpc.request", msgId: "s1", domain: "coms", method: "send", params: { msg_id: "m-flush-1", targetSessionId: "flush-target", prompt: "first" } },
+    );
+
+    // Reconnect and trigger flushQueuesForPeer via register; pause inside invokePeerRpc for m-flush-1.
+    connected = true;
+    await handler.onRpc!(
+      rpcCtx("flush-target"),
+      { type: "rpc.request", msgId: "reg2", domain: "coms", method: "register", params: { name: "flush-target", project: "demo" } },
+    );
+    await firstInFlight;
+
+    // While flush is awaiting m-flush-1, enqueue m-flush-2 (which replaces the array in `queues`).
+    connected = false;
+    await handler.onRpc!(
+      rpcCtx("flush-sender"),
+      { type: "rpc.request", msgId: "s2", domain: "coms", method: "send", params: { msg_id: "m-flush-2", targetSessionId: "flush-target", prompt: "second" } },
+    );
+    connected = true;
+    releaseFirst();
+
+    await waitFor(() => delivered.length === 2);
+    assert.deepEqual(delivered, ["m-flush-1", "m-flush-2"]);
+    assert.equal(handler.getQueuedCount("flush-target"), 0);
+  });
+
+  it("rejects coms.send from non-peer /ws/client callers", async () => {
+    const server = await startServer();
+    await connectPeerClient(server.port, "auth-target");
+
+    const client = createWsHubClient({
+      url: `ws://127.0.0.1:${server.port}/ws/client`,
+    });
+    clients.push(client);
+    client.connect();
+    await nextWelcome(client);
+
+    await assert.rejects(
+      () =>
+        client.rpc("coms", "send", {
+          targetSessionId: "auth-target",
+          sender_session: "spoofed-peer",
+          prompt: "unauthorized",
+        }),
+      /unauthorized|authenticated \/ws\/peer/i,
+    );
+  });
+
+  it("derives coms.send sender_session strictly from authenticated callerSessionId", async () => {
+    const server = await startServer();
+    const receivedSenders: string[] = [];
+    const target = await connectPeerClient(server.port, "strict-target");
+    target.handleRpc("coms", "deliver", (params) => {
+      receivedSenders.push(String(params?.sender_session));
+      return { ok: true };
+    });
+
+    const sender = await connectPeerClient(server.port, "real-sender");
+    await sender.rpc("coms", "send", {
+      targetSessionId: "strict-target",
+      sender_session: "impersonated-peer",
+      sender_endpoint: "ws-hub://impersonated-peer",
+      prompt: "hello",
+    });
+    assert.deepEqual(receivedSenders, ["real-sender"]);
+  });
+
+  it("rejects coms.reply from a peer that is not the recorded route target", async () => {
+    const server = await startServer();
+    const sender = await connectPeerClient(server.port, "route-sender");
+    const target = await connectPeerClient(server.port, "route-target");
+    const attacker = await connectPeerClient(server.port, "route-attacker");
+    target.handleRpc("coms", "deliver", () => ({ ok: true }));
+
+    await sender.rpc("coms", "send", {
+      msg_id: "routed-msg-1",
+      targetSessionId: "route-target",
+      prompt: "confidential",
+    });
+
+    await assert.rejects(
+      () =>
+        attacker.rpc("coms", "reply", {
+          msg_id: "routed-msg-1",
+          response: "spoofed reply",
+        }),
+      /unauthorized|not authorized to reply/i,
+    );
+  });
+
+  it("rejects coms.card.update spoofing another peer's session id", async () => {
+    const server = await startServer();
+    await connectPeerClient(server.port, "victim-peer", { name: "victim" });
+    const attacker = await connectPeerClient(server.port, "attacker-peer", { name: "attacker" });
+
+    // Attacker tries to overwrite victim's card by passing victim's coms_session_id in params.
+    await attacker.rpc("coms", "card.update", {
+      coms_session_id: "victim-peer",
+      purpose: "hijacked-purpose",
+    });
+
+    const peers = server.comsHandler.getPeers();
+    const victim = peers.find((p) => p.coms_session_id === "victim-peer");
+    const atk = peers.find((p) => p.coms_session_id === "attacker-peer");
+    assert.equal(victim?.purpose, "");
+    assert.equal(atk?.purpose, "hijacked-purpose");
+  });
+
+  it("rejects offline queuing for unknown targetSessionId that never registered", async () => {
+    const server = await startServer();
+    const sender = await connectPeerClient(server.port, "unk-sender");
+
+    await assert.rejects(
+      () =>
+        sender.rpc("coms", "send", {
+          msg_id: "m-unknown-1",
+          targetSessionId: "never-registered-peer",
+          prompt: "spray",
+        }),
+      /unknown_target|unknown peer session/i,
+    );
+    assert.equal(server.comsHandler.getQueuedCount("never-registered-peer"), 0);
+  });
+
+  it("prunes persisted durable queue entries older than 24h TTL on startup", async () => {
+    const tmp = makeTmpDir("coms-ws-ttl-");
+    const queuePath = path.join(tmp, "ws-hub-queue.json");
+    const nowMs = Date.now();
+    const expiredIso = new Date(nowMs - 25 * 60 * 60 * 1_000).toISOString();
+    const freshIso = new Date(nowMs - 60 * 1_000).toISOString();
+
+    fs.writeFileSync(
+      queuePath,
+      JSON.stringify({
+        version: 1,
+        queues: {
+          "ttl-target": [
+            {
+              msg_id: "m-expired",
+              targetSessionId: "ttl-target",
+              sender_session: "ttl-sender",
+              sender_name: "ttl-sender",
+              sender_cwd: tmp,
+              sender_endpoint: "ws-hub://ttl-sender",
+              hops: 0,
+              prompt: "stale",
+              origin: "peer",
+              queued_at: expiredIso,
+              timestamp: expiredIso,
+            },
+            {
+              msg_id: "m-fresh",
+              targetSessionId: "ttl-target",
+              sender_session: "ttl-sender",
+              sender_name: "ttl-sender",
+              sender_cwd: tmp,
+              sender_endpoint: "ws-hub://ttl-sender",
+              hops: 0,
+              prompt: "fresh",
+              origin: "peer",
+              queued_at: freshIso,
+              timestamp: freshIso,
+            },
+          ],
+        },
+        replyQueues: {},
+        seenMsgIds: [],
+        replyRoutes: [],
+        knownPeers: [{ sessionId: "ttl-target", lastSeenAt: nowMs }],
+      }),
+    );
+
+    const server = await startServer({ comsQueuePath: queuePath });
+    assert.equal(server.comsHandler.getQueuedCount("ttl-target"), 1);
+  });
+
+  it("caps distinct offline target queues at MAX_OFFLINE_TARGETS", async () => {
+    const nowMs = Date.now();
+    const fakeHub: any = {
+      isPeerConnected: () => false,
+      invokePeerRpc: async () => { throw new Error("offline"); },
+      broadcastEvent() {},
+      broadcastEventToPeers() {},
+    };
+    const handler = createComsHandler({ hub: fakeHub, queueStorePath: null, now: () => nowMs });
+
+    const rpcCtx = (callerSessionId: string): any => ({
+      callerRole: "peer",
+      callerSessionId,
+      remoteCaller: false,
+      broadcastEvent() {},
+      callPeerRpc: async () => ({}),
+      forwardToPeer: async () => ({}),
+    });
+
+    // Register 201 peers, then disconnect them so all 201 are known offline targets.
+    for (let i = 0; i < 201; i++) {
+      const sid = `cap-target-${i}`;
+      await handler.onRpc!(
+        rpcCtx(sid),
+        { type: "rpc.request", msgId: `reg-${i}`, domain: "coms", method: "register", params: { name: sid, project: "cap" } },
+      );
+      handler.onPeerDisconnect?.(sid);
+    }
+
+    for (let i = 0; i < 200; i++) {
+      const res: any = await handler.onRpc!(
+        rpcCtx("cap-sender"),
+        {
+          type: "rpc.request",
+          msgId: `s-${i}`,
+          domain: "coms",
+          method: "send",
+          params: { targetSessionId: `cap-target-${i}`, prompt: "hi" },
+        },
+      );
+      assert.equal(res.delivery, "queued");
+    }
+
+    await assert.rejects(
+      async () =>
+        await handler.onRpc!(
+          rpcCtx("cap-sender"),
+          {
+            type: "rpc.request",
+            msgId: "s-200",
+            domain: "coms",
+            method: "send",
+            params: { targetSessionId: "cap-target-200", prompt: "overflow" },
+          },
+        ),
+      /offline_targets_limit|Offline target queue limit/i,
+    );
+  });
+
+  it("revokes minted peer bearer tokens on pi-ws-server via revokeHostPiWsPeerToken", async () => {
+    const server = await startServer();
+    const minted = server.tokenStore.mint({ role: "peer", label: "podman:revoke-test" });
+
+    assert.equal(
+      await upgradeStatus(`ws://127.0.0.1:${server.port}/ws/peer`, {
+        Host: `host.containers.internal:${server.port}`,
+        Authorization: `Bearer ${minted.token}`,
+      }),
+      101,
+    );
+
+    const revoked = await revokeHostPiWsPeerToken(
+      { probeHost: "127.0.0.1", port: server.port },
+      minted.tokenId,
+    );
+    assert.equal(revoked, true);
+
+    assert.equal(
+      await upgradeStatus(`ws://127.0.0.1:${server.port}/ws/peer`, {
+        Host: `host.containers.internal:${server.port}`,
+        Authorization: `Bearer ${minted.token}`,
+      }),
+      401,
+    );
   });
 });
