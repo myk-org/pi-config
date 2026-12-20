@@ -18,7 +18,10 @@ import {
   type StartPiWsServerOptions,
 } from "../../../scripts/pi-ws-server.ts";
 import { buildPodmanRunArgs } from "../../../scripts/podman-peer-image.mjs";
-import { runPodmanReloadCycle } from "../../../scripts/coms-peer-supervisor.mjs";
+import {
+  createWsHubTokenLifecycle,
+  runPodmanReloadCycle,
+} from "../../../scripts/coms-peer-supervisor.mjs";
 import { handlePidashBrowserSessionReload } from "../../../scripts/pidash-session-state.ts";
 import { createWsHubClient, type WsHubClient } from "../../../extensions/shared/ws-hub-client.ts";
 import { WS_HUB_PEER_RELOAD_EXIT_CODE } from "../../../extensions/shared/ws-hub-protocol.ts";
@@ -924,6 +927,106 @@ describe("pi-ws-server session.reload (#1897)", () => {
       "warn:podman_peer_reload_remove_retry",
       "error:podman_peer_reload_remove_failed",
     ]);
+  });
+
+  it("runPodmanReloadCycle retries a transient replacement launch failure once and succeeds", async () => {
+    let launchCalls = 0;
+    let revokeCalls = 0;
+    const sleepDelays: number[] = [];
+    const logged: string[] = [];
+
+    const result = await runPodmanReloadCycle({
+      containerName: "pi-peer-retry-1234",
+      cname: "retry-peer",
+      project: "proj-r",
+      removeOwnContainer: () => true,
+      revokeWsToken: () => {
+        revokeCalls += 1;
+      },
+      preserveSessionAndCheckOwner: () => ({ owned: true, preservedSessionId: {} }),
+      prepareAgentDir: () => ({ agentDir: "/tmp" }),
+      mintWsToken: async () => ({
+        wsHubTarget: { port: 19192 },
+        mintedWsToken: { tokenId: "tok-retry-1", token: "sec-retry-1" },
+      }),
+      buildRunArgs: () => ["run", "-d", "localhost/pi-peer:latest"],
+      launchContainer: async () => {
+        launchCalls += 1;
+        if (launchCalls === 1) throw new Error("transient podman run failure");
+        return "cid-retry-ok";
+      },
+      retryDelayMs: 5,
+      sleepFn: async (ms: number) => {
+        sleepDelays.push(ms);
+      },
+      logger: {
+        warn: (ev: string) => logged.push(`warn:${ev}`),
+        error: (ev: string) => logged.push(`error:${ev}`),
+        info: (ev: string) => logged.push(`info:${ev}`),
+      },
+    });
+
+    assert.equal(result.ok, true);
+    assert.equal(result.cid, "cid-retry-ok");
+    assert.equal(launchCalls, 2);
+    assert.equal(revokeCalls, 1);
+    assert.deepEqual(sleepDelays, [5]);
+    assert.ok(logged.includes("warn:podman_peer_reload_launch_retry"));
+  });
+
+  it("createWsHubTokenLifecycle awaits in-flight mint on shutdown and immediately revokes the freshly minted token", async () => {
+    let shuttingDown = false;
+    let mintedCallbackCalls = 0;
+    const revoked: Array<{ target: any; tokenId: string }> = [];
+    const target = { port: 19192, bind: "0.0.0.0" };
+
+    let resolveMint!: (val: { tokenId: string; token: string } | null) => void;
+    let mintStarted!: () => void;
+    const mintStartedPromise = new Promise<void>((resolve) => {
+      mintStarted = resolve;
+    });
+
+    const lifecycle = createWsHubTokenLifecycle({
+      resolveTarget: async () => target,
+      mintToken: () => {
+        mintStarted();
+        return new Promise((resolve) => {
+          resolveMint = resolve;
+        });
+      },
+      revokeToken: async (revTarget, tokenId) => {
+        revoked.push({ target: revTarget, tokenId });
+        return true;
+      },
+      isShuttingDown: () => shuttingDown,
+      onTokenMinted: () => {
+        mintedCallbackCalls += 1;
+      },
+      containerName: "pi-peer-race-1234",
+    });
+
+    const ensurePromise = lifecycle.ensureToken();
+    await mintStartedPromise;
+
+    shuttingDown = true;
+    let revokeSettled = false;
+    const revokePromise = lifecycle.revokeIfNeeded(2_000).then((ok) => {
+      revokeSettled = true;
+      return ok;
+    });
+
+    // Give microtasks a turn: revokeIfNeeded must wait for the in-flight mint before settling.
+    await Promise.resolve();
+    assert.equal(revokeSettled, false);
+
+    resolveMint({ tokenId: "tok-race-99", token: "sec-race-99" });
+
+    const [ensureResult, revokeResult] = await Promise.all([ensurePromise, revokePromise]);
+    assert.equal(ensureResult, null);
+    assert.equal(revokeResult, true);
+    assert.equal(mintedCallbackCalls, 0);
+    assert.deepEqual(revoked, [{ target, tokenId: "tok-race-99" }]);
+    assert.deepEqual(lifecycle.getState(), { wsHubTarget: null, mintedWsToken: null });
   });
 
   it("buildPodmanRunArgs sets PI_PEER_CONTINUE=1 when continueSession is true", () => {
