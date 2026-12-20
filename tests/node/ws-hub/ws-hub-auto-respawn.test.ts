@@ -13,6 +13,7 @@ import {
   registerWsHub,
   stopPiWsProcess,
 } from "../../../extensions/ws-hub/index.ts";
+import { killDaemon } from "../../../extensions/shared/daemon-manager.ts";
 import {
   publishedWsHubClient,
   resetSessionBridge,
@@ -149,6 +150,7 @@ describe("extensions/ws-hub mid-session auto-respawn (#1889)", () => {
       spawnDaemonFn: () => {
         spawnCount++;
       },
+      stopProcessFn: () => false,
     });
 
     const ctx = {
@@ -553,5 +555,64 @@ describe("extensions/ws-hub mid-session auto-respawn (#1889)", () => {
 
     await waitUntil(() => stoppedPids.includes(55555), 3_000, "in-flight respawned daemon stopped");
     assert.ok(stoppedPids.includes(55555));
+  });
+
+  it("stopPiWsProcess returns false for a custom lockfile when no PID candidates exist", () => {
+    const dir = makeTempDir("ws-hub-custom-lock-");
+    const lockfilePath = path.join(dir, "pi-ws-server.lock");
+
+    cleanups.push(
+      withSavedEnv({
+        PI_WS_URL: undefined,
+        PI_WS_HOST: undefined,
+        PI_WS_LOCKFILE: undefined,
+      }),
+    );
+
+    let fallbackCalled = false;
+    const stopped = stopPiWsProcess(lockfilePath, null, {
+      killFallback: () => {
+        fallbackCalled = true;
+      },
+    });
+
+    assert.equal(stopped, false);
+    assert.equal(fallbackCalled, false);
+  });
+
+  it("killDaemon is a no-op under NODE_TEST_CONTEXT", () => {
+    const logs: string[] = [];
+    let execCalled = false;
+    killDaemon(
+      "scripts/pi-ws-server.ts",
+      (msg) => logs.push(msg),
+      {
+        env: { NODE_TEST_CONTEXT: "child-v8" },
+        exec: () => {
+          execCalled = true;
+        },
+      },
+    );
+
+    assert.equal(execCalled, false);
+    assert.ok(logs.some((m) => m.includes("kill_daemon_skipped_in_test_context")));
+  });
+
+  it("killDaemon is a no-op when PI_TEST_ISOLATED is 1", () => {
+    const logs: string[] = [];
+    let execCalled = false;
+    killDaemon(
+      "scripts/pi-ws-server.ts",
+      (msg) => logs.push(msg),
+      {
+        env: { PI_TEST_ISOLATED: "1" },
+        exec: () => {
+          execCalled = true;
+        },
+      },
+    );
+
+    assert.equal(execCalled, false);
+    assert.ok(logs.some((m) => m.includes("kill_daemon_skipped_in_test_context")));
   });
 });
