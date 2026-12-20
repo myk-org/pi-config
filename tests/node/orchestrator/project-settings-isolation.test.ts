@@ -440,7 +440,7 @@ describe("test temp-tree repo-root ceiling (issue #1659)", () => {
     }
   });
 
-  it("runGuardedTests fails loudly when a live host daemon PID dies or changes PID (#1916)", () => {
+  it("runGuardedTests fails loudly when a live host daemon PID dies, changes PID, or lockfile content mutates (#1916)", () => {
     const cases = [
       {
         name: "dies",
@@ -457,6 +457,13 @@ describe("test temp-tree repo-root ceiling (issue #1659)", () => {
           writeFileSync(lockPath, JSON.stringify({ pid: 424243 }), "utf-8");
         },
       },
+      {
+        name: "mutates lockfile metadata",
+        expectedReason: /daemon lockfile content mutated/,
+        mutate: (_alivePids: Set<number>, lockPath: string) => {
+          writeFileSync(lockPath, JSON.stringify({ pid: 424242, port: 19999 }), "utf-8");
+        },
+      },
     ] as const;
 
     for (const tc of cases) {
@@ -467,7 +474,7 @@ describe("test temp-tree repo-root ceiling (issue #1659)", () => {
       mkdirSync(path.join(fakeHome, ".pi"), { recursive: true });
 
       const lockPath = path.join(fakeHome, ".pi", "pi-ws-server.lock");
-      writeFileSync(lockPath, JSON.stringify({ pid: 424242 }), "utf-8");
+      writeFileSync(lockPath, JSON.stringify({ pid: 424242, port: 19192 }), "utf-8");
       const alivePids = new Set<number>([424242]);
 
       let errOut = "";

@@ -244,17 +244,26 @@ export function readLockfilePid(filePath) {
   return null;
 }
 
-/** Snapshot host daemon lockfile presence, PID, and liveness. */
+/** Snapshot host daemon lockfile presence, PID, liveness, and content hash. */
 export function snapshotDaemonLockfiles(lockPaths, isPidAliveFn = isProcessAlive) {
   const snapshot = {};
   for (const filePath of lockPaths) {
     if (!fs.existsSync(filePath)) {
-      snapshot[filePath] = { exists: false, pid: null, alive: false };
+      snapshot[filePath] = { exists: false, pid: null, alive: false, hash: null };
       continue;
     }
     const pid = readLockfilePid(filePath);
     const alive = pid !== null ? Boolean(isPidAliveFn(pid)) : false;
-    snapshot[filePath] = { exists: true, pid, alive };
+    let hash = null;
+    try {
+      const st = fs.lstatSync(filePath);
+      if (st.isFile() && st.size <= 8192) {
+        hash = crypto.createHash("sha256").update(fs.readFileSync(filePath)).digest("hex");
+      }
+    } catch {
+      hash = null;
+    }
+    snapshot[filePath] = { exists: true, pid, alive, hash };
   }
   return snapshot;
 }
@@ -264,8 +273,8 @@ export function diffDaemonSnapshots(before, after, isPidAliveFn = isProcessAlive
   const changes = [];
   const allPaths = Array.from(new Set([...Object.keys(before), ...Object.keys(after)])).sort();
   for (const filePath of allPaths) {
-    const b = before[filePath] ?? { exists: false, pid: null, alive: false };
-    const a = after[filePath] ?? { exists: false, pid: null, alive: false };
+    const b = before[filePath] ?? { exists: false, pid: null, alive: false, hash: null };
+    const a = after[filePath] ?? { exists: false, pid: null, alive: false, hash: null };
     if (b.alive && ((b.pid !== null && !isPidAliveFn(b.pid)) || !a.exists || !a.alive)) {
       changes.push({ path: filePath, reason: "live daemon died", before: b, after: a });
     } else if (b.alive && a.pid !== b.pid) {
@@ -276,6 +285,8 @@ export function diffDaemonSnapshots(before, after, isPidAliveFn = isProcessAlive
       changes.push({ path: filePath, reason: "daemon lockfile deleted", before: b, after: a });
     } else if (b.pid !== a.pid) {
       changes.push({ path: filePath, reason: "daemon lockfile PID mutated", before: b, after: a });
+    } else if (b.exists && a.exists && b.hash !== a.hash) {
+      changes.push({ path: filePath, reason: "daemon lockfile content mutated", before: b, after: a });
     }
   }
   return changes;

@@ -68,6 +68,16 @@ def test_autouse_fixture_sets_pi_isolation_env() -> None:
     assert expected_pi_dir.is_dir()
 
 
+def test_session_isolates_tmpdir_for_tempfile() -> None:
+    """Session configure points TMPDIR/TEMP/TMP and tempfile.gettempdir() at the isolated session temp dir."""
+    session_tmp = Path(os.environ["TMPDIR"]).resolve()
+    assert session_tmp.is_dir()
+    assert os.environ["TEMP"] == os.environ["TMPDIR"]
+    assert os.environ["TMP"] == os.environ["TMPDIR"]
+    assert Path(tempfile.gettempdir()).resolve() == session_tmp
+    assert "pi-pytest-iso-" in str(session_tmp)
+
+
 def test_autouse_fixture_clears_ambient_host_env() -> None:
     """Ambient git/qodo/statuspage override variables are stripped before each test."""
     for cleared in (
@@ -179,8 +189,9 @@ def test_path_blocker_shims_block_process_kill_commands(command: str) -> None:
     """``pkill`` and ``killall`` resolve to session blocker shims and exit 126."""
     resolved = shutil.which(command)
     assert resolved is not None
-    temp_root = Path(tempfile.gettempdir()).resolve()
-    assert Path(resolved).resolve().is_relative_to(temp_root)
+    session_root = Path(tempfile.gettempdir()).resolve().parent
+    assert Path(resolved).resolve().is_relative_to(session_root)
+    assert Path(resolved).parent.name == "bin"
 
     proc = subprocess.run(  # test-isolation-ok: tests conftest pkill/killall blocker shim
         [command, "-f", "nonexistent-test-pattern"],
@@ -193,38 +204,46 @@ def test_path_blocker_shims_block_process_kill_commands(command: str) -> None:
 
 
 @pytest.mark.parametrize(
-    ("lock_name", "before_pid", "after_pid", "before_alive", "after_alive", "expected_fragment"),
+    ("lock_name", "before_payload", "after_payload", "before_alive", "after_alive", "expected_fragment"),
     [
-        ("pi-ws-server.lock", 12345, 12345, frozenset({12345}), frozenset(), "died"),
-        ("pidash-server.lock", 111, 222, frozenset({111}), frozenset({111, 222}), "111 -> 222"),
-        ("pidiff-server.lock", None, 333, frozenset(), frozenset(), "created"),
-        ("statuspage-server.lock", 444, None, frozenset(), frozenset(), "deleted"),
-        ("pidash.lock", 555, 555, frozenset({555}), frozenset({555}), None),
+        ("pi-ws-server.lock", {"pid": 12345}, {"pid": 12345}, frozenset({12345}), frozenset(), "died"),
+        ("pidash-server.lock", {"pid": 111}, {"pid": 222}, frozenset({111}), frozenset({111, 222}), "111 -> 222"),
+        (
+            "pi-ws-server.lock",
+            {"pid": 111, "port": 19192},
+            {"pid": 111, "port": 19999},
+            frozenset({111}),
+            frozenset({111}),
+            "content mutated",
+        ),
+        ("pidiff-server.lock", None, {"pid": 333}, frozenset(), frozenset(), "created"),
+        ("statuspage-server.lock", {"pid": 444}, None, frozenset(), frozenset(), "deleted"),
+        ("pidash.lock", {"pid": 555}, {"pid": 555}, frozenset({555}), frozenset({555}), None),
     ],
-    ids=["live_daemon_death", "pid_change", "lockfile_created", "lockfile_deleted", "unchanged"],
+    ids=["live_daemon_death", "pid_change", "content_mutated", "lockfile_created", "lockfile_deleted", "unchanged"],
 )
-def test_daemon_lockfile_snapshot_and_diff(
+def test_daemon_lockfile_tripwire_detects_mutations(
     tmp_path: Path,
     lock_name: str,
-    before_pid: int | None,
-    after_pid: int | None,
+    before_payload: dict[str, int] | None,
+    after_payload: dict[str, int] | None,
     before_alive: frozenset[int],
     after_alive: frozenset[int],
     expected_fragment: str | None,
 ) -> None:
-    """``snapshot_daemon_lockfiles`` and ``diff_daemon_snapshots`` detect host daemon mutations."""
+    """Daemon lockfile tripwire detects daemon death, PID change, metadata edits, creation, and deletion."""
     pi_dir = tmp_path / ".pi"
     pi_dir.mkdir()
     lock_path = pi_dir / lock_name
 
-    if before_pid is not None:
-        lock_path.write_text(json.dumps({"pid": before_pid}), encoding="utf-8")
+    if before_payload is not None:
+        lock_path.write_text(json.dumps(before_payload), encoding="utf-8")
     before = conftest.snapshot_daemon_lockfiles(tmp_path, is_pid_alive_fn=lambda pid: pid in before_alive)
 
-    if after_pid is None:
+    if after_payload is None:
         lock_path.unlink(missing_ok=True)
     else:
-        lock_path.write_text(json.dumps({"pid": after_pid}), encoding="utf-8")
+        lock_path.write_text(json.dumps(after_payload), encoding="utf-8")
     after = conftest.snapshot_daemon_lockfiles(tmp_path, is_pid_alive_fn=lambda pid: pid in after_alive)
 
     violations = conftest.diff_daemon_snapshots(before, after, is_pid_alive_fn=lambda pid: pid in after_alive)
@@ -246,13 +265,13 @@ def test_daemon_lockfile_snapshot_and_diff(
     ],
     ids=["created", "modified", "deleted", "unchanged"],
 )
-def test_reload_flag_snapshot_and_diff(
+def test_reload_flag_tripwire_detects_mutations(
     tmp_path: Path,
     before_content: str | None,
     after_content: str | None,
     expect_violation: bool,
 ) -> None:
-    """``snapshot_reload_flags`` and ``diff_reload_flags`` detect creation, modification, and deletion."""
+    """Reload-flag tripwire detects creation, modification, and deletion."""
     flag_path = tmp_path / ".pi" / "run" / "reload.flag"
     flag_path.parent.mkdir(parents=True)
 
@@ -272,6 +291,37 @@ def test_reload_flag_snapshot_and_diff(
         assert str(flag_path) in violations[0]
     else:
         assert violations == []
+
+
+def test_import_time_code_runs_under_isolated_home(tmp_path: Path) -> None:
+    """Module-level code evaluated during pytest collection already sees isolated HOME and TMPDIR."""
+    fake_home = tmp_path / "real-host-home"
+    fake_home.mkdir()
+    child_test = tmp_path / "test_import_time_iso.py"
+    child_test.write_text(
+        "import os\n"
+        "IMPORT_HOME = os.environ['HOME']\n"
+        "IMPORT_ISOLATED = os.environ.get('PI_TEST_ISOLATED')\n"
+        "def test_import_time_saw_isolation() -> None:\n"
+        f"    assert IMPORT_HOME != {str(fake_home)!r}\n"
+        "    assert 'pi-pytest-iso-' in IMPORT_HOME\n"
+        "    assert IMPORT_ISOLATED == '1'\n",
+        encoding="utf-8",
+    )
+
+    conftest_dir = str(REPO_ROOT / "tests" / "python")
+    existing_pythonpath = os.environ.get("PYTHONPATH", "")
+    pythonpath = f"{conftest_dir}{os.pathsep}{existing_pythonpath}" if existing_pythonpath else conftest_dir
+    child_env = os.environ | {"HOME": str(fake_home), "PYTHONPATH": pythonpath}
+    proc = subprocess.run(
+        [sys.executable, "-m", "pytest", "-q", "-p", "conftest", str(child_test)],
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        env=child_env,
+        check=False,
+    )
+    assert proc.returncode == 0, f"import-time isolation check failed:\n{proc.stdout}\n{proc.stderr}"
 
 
 def test_session_teardown_fails_when_test_mutates_real_home_daemon_lockfile(tmp_path: Path) -> None:
