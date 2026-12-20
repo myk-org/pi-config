@@ -1,0 +1,1544 @@
+/**
+ * Rex server transport backend for the Remote Machine Pool (#1928).
+ *
+ * Pure shared module — zero imports from higher extension layers (`orchestrator`,
+ * `coms`, `pidash`, etc.), `@earendil-works/*`, or `typebox`.
+ *
+ * Design invariants:
+ * - **Strict zero silent fallback:** when `"rex"` is selected (globally or per-machine),
+ *   NEVER fall back to SSH on any error or missing binary — fail loud with the exact Rex
+ *   command, exit code, stderr, missing-end diagnosis, and both-ends install steps.
+ * - **Zero secrets in `rex --env`:** Rex persists terminal `--env` values. Secret values
+ *   (`PI_WS_TOKEN`, `PI_WS_REMOTE_TOKEN`, `GITHUB_TOKEN`, etc.) are NEVER passed via
+ *   `rex --env` — they are transferred via `0o600` temp files (`rex cp`) and deleted
+ *   immediately on launch.
+ */
+
+import { spawn, type ChildProcess } from "node:child_process";
+import * as crypto from "node:crypto";
+import * as fs from "node:fs";
+import * as os from "node:os";
+import * as path from "node:path";
+import { isLoopbackBindAddress } from "./lan-host.js";
+import { createLogger } from "./logger.js";
+import {
+  DEFAULT_SSH_PORT,
+  REMOTE_MIN_PI_VERSION,
+  parseRemoteWsUrl,
+  shellQuotePosix,
+  type BuildRemoteAttachOptions,
+  type ProvisionRemoteHubConfigResult,
+  type RemoteMachineBackend,
+  type RemoteMachineProbeResult,
+  type RemoteMachineProbeVersions,
+  type RemoteMachineRecord,
+  type RemoteMachineRexStatus,
+  type RemoteMachineTransport,
+  type RemoteMachinesLogger,
+  type RexMissingEnd,
+} from "./remote-machines.js";
+
+const defaultLog = createLogger("rex-remote");
+
+export const REX_INSTALL_DOCS_URL = "https://www.superlogical.com/rex/docs/installation";
+export const REX_DEFAULT_BIN = "rex";
+export const DEFAULT_REX_TIMEOUT_MS = 20_000;
+
+const CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/;
+const SAFE_BLOCK_ID_RE = /^[A-Za-z0-9._:-]{1,128}$/;
+
+export interface RexExecResult {
+  exitCode: number;
+  stdout: string;
+  stderr: string;
+  /** True when the `rex` binary itself could not be spawned (e.g. ENOENT). */
+  notFound?: boolean;
+}
+
+export type RexRunner = (
+  bin: string,
+  args: readonly string[],
+  opts?: { stdin?: string | Buffer; timeoutMs?: number; env?: NodeJS.ProcessEnv; maxBuffer?: number },
+) => Promise<RexExecResult>;
+
+export interface RexDeps {
+  rexBin?: string;
+  runRex?: RexRunner;
+  timeoutMs?: number;
+  logger?: RemoteMachinesLogger;
+  env?: NodeJS.ProcessEnv;
+}
+
+export interface RexRecommendation {
+  recommendedBackend: "rex";
+  activeBackend: "ssh";
+  headline: string;
+  localInstallUrl: string;
+  remoteInstallCommand: string;
+  switchInstructions: string;
+  message: string;
+}
+
+export interface RexLocalProbeResult {
+  ok: boolean;
+  version: string | null;
+  command: string;
+  exitCode: number;
+  stderr: string;
+  notFound: boolean;
+}
+
+export interface RexRemoteProbeResult {
+  ok: boolean;
+  target: string;
+  version: string | null;
+  apiRev: number | null;
+  serverId: string | null;
+  command: string;
+  exitCode: number;
+  stderr: string;
+  notFound: boolean;
+}
+
+export interface RexBothEndsProbeResult extends RemoteMachineRexStatus {
+  command: string;
+  exitCode: number;
+  stderr: string;
+}
+
+export interface RexRunOptions {
+  keepOpen?: boolean;
+  wait?: boolean;
+  focus?: boolean;
+  label?: string;
+  cwd?: string;
+  shell?: string;
+  extraFlags?: readonly string[];
+  timeoutMs?: number;
+}
+
+export type RexRunResult =
+  | {
+      ok: true;
+      blockId: string;
+      sessionId: string | null;
+      windowId: string | null;
+      raw: Record<string, unknown>;
+      command: string;
+      exitCode: number;
+    }
+  | {
+      ok: false;
+      command: string;
+      exitCode: number;
+      stderr: string;
+      error: string;
+    };
+
+export type RexCaptureResult =
+  | { ok: true; text: string; lines: string[]; command: string }
+  | { ok: false; command: string; exitCode: number; stderr: string; error: string };
+
+export interface RexProcessStatus {
+  ok: true;
+  running: boolean;
+  lastExit: number | null;
+  pid: number | null;
+  raw: Record<string, unknown>;
+  command: string;
+}
+
+export interface RexProcessStatusError {
+  ok: false;
+  command: string;
+  exitCode: number;
+  stderr: string;
+  error: string;
+}
+
+export interface RexCloseResult {
+  ok: boolean;
+  ctrlCSent: boolean;
+  command: string;
+  exitCode: number;
+  stderr: string;
+  error?: string;
+}
+
+export interface RexForwardHandle {
+  sharedUrl: string;
+  host: string;
+  port: number;
+  wsPeerUrl: string;
+  probeUrl: string;
+  /** Container-reachable URL via `host.containers.internal:<port>` when sharing for Podman. */
+  containerWsPeerUrl: string;
+  containerProbeUrl: string;
+  command: string;
+  close: () => void;
+}
+
+export interface RexAttachPlan {
+  mode: "rex_split" | "rex_window" | "rex_remote";
+  inRex: boolean;
+  rexBlock: string | null;
+  command: string;
+  args: string[];
+  rexRemoteCommand: string;
+}
+
+// ── Target & Command Formatting ─────────────────────────────────────
+
+function formatArgForDisplay(arg: string): string {
+  return /^[A-Za-z0-9._/:=@-]+$/.test(arg) ? arg : shellQuotePosix(arg);
+}
+
+/** Format a safe human-readable Rex command line (for diagnostics/error reporting). */
+export function formatRexCommand(bin: string, args: readonly string[]): string {
+  return [bin, ...args.map(formatArgForDisplay)].join(" ");
+}
+
+/** Format a machine's SSH endpoint for `rex -S ssh://...` and `rex server install ssh://...`. */
+export function formatRexSshTarget(
+  machine: Pick<RemoteMachineRecord, "user" | "host" | "port">,
+): string {
+  const user = machine.user.trim();
+  const rawHost = machine.host.trim();
+  if (!user || CONTROL_CHAR_RE.test(user) || /\s/.test(user)) {
+    throw new Error(`Invalid SSH user for Rex target: "${machine.user}"`);
+  }
+  if (!rawHost || CONTROL_CHAR_RE.test(rawHost) || /\s/.test(rawHost)) {
+    throw new Error(`Invalid SSH host for Rex target: "${machine.host}"`);
+  }
+  const stripped = rawHost.startsWith("[") && rawHost.endsWith("]") ? rawHost.slice(1, -1) : rawHost;
+  const formattedHost = stripped.includes(":") ? `[${stripped}]` : stripped;
+  const port = Number.isInteger(machine.port) && machine.port > 0 ? machine.port : DEFAULT_SSH_PORT;
+  return port === DEFAULT_SSH_PORT
+    ? `ssh://${user}@${formattedHost}`
+    : `ssh://${user}@${formattedHost}:${port}`;
+}
+
+/** Format the remote `rex server install ssh://<target>` command. */
+export function formatRexInstallCommand(target?: string | null): string {
+  const trimmed = typeof target === "string" ? target.trim() : "";
+  if (!trimmed) return "rex server install ssh://<target>";
+  return `rex server install ${trimmed.startsWith("ssh://") ? trimmed : `ssh://${trimmed}`}`;
+}
+
+/**
+ * Build the startup/activation Rex recommendation when `remote_machines_enabled === true`
+ * AND `remote_machine_backend === "ssh"`. Returns `null` otherwise.
+ */
+export function buildRexRecommendation(opts: {
+  enabled: boolean;
+  backend: RemoteMachineTransport;
+  target?: string | null;
+}): RexRecommendation | null {
+  if (!opts.enabled || opts.backend !== "ssh") return null;
+  const remoteInstallCommand = formatRexInstallCommand(opts.target);
+  const headline =
+    "Rex server is recommended as the remote machine backend (persistent 64 MiB scrollback, real exit codes, native reverse hub tunneling, and live Rex tab/split attach).";
+  const switchInstructions =
+    'Switch backend to "rex": set remote_machine_backend to "rex" in /pi-config-settings (Remote Machines) or PiDash Settings, or ask Pi to switch it for you (settings_set).';
+  const message = [
+    `[Remote Machines] ${headline}`,
+    `  1. Install rex CLI on this local hub: ${REX_INSTALL_DOCS_URL}`,
+    `  2. Install rex server on each remote machine: ${remoteInstallCommand}`,
+    `  3. ${switchInstructions}`,
+  ].join("\n");
+  return {
+    recommendedBackend: "rex",
+    activeBackend: "ssh",
+    headline,
+    localInstallUrl: REX_INSTALL_DOCS_URL,
+    remoteInstallCommand,
+    switchInstructions,
+    message,
+  };
+}
+
+/** Classify which end(s) of a both-ends Rex probe are missing. */
+export function classifyRexMissingEnds(localOk: boolean, remoteOk: boolean | null): RexMissingEnd {
+  if (localOk && remoteOk === true) return "none";
+  if (localOk && remoteOk !== true) return "remote";
+  if (!localOk && remoteOk === false) return "both";
+  return "local";
+}
+
+/**
+ * Format a loud, actionable Rex failure message with zero silent SSH fallback.
+ * Always includes the exact command, exit code, stderr, missing-end diagnosis, and both-ends install steps.
+ */
+export function formatRexFailureMessage(opts: {
+  action: string;
+  target?: string | null;
+  command: string;
+  exitCode: number;
+  stderr: string;
+  missing?: RexMissingEnd;
+}): string {
+  const remoteInstallCmd = formatRexInstallCommand(opts.target);
+  const trimmedStderr = opts.stderr.trim();
+  const missingLine =
+    opts.missing === "both"
+      ? "Missing on BOTH ends: local `rex` CLI and remote `rex server` are unavailable."
+      : opts.missing === "local"
+        ? "Missing on LOCAL hub: `rex` CLI was not found or failed to run."
+        : opts.missing === "remote"
+          ? `Missing or unreachable on REMOTE machine (${opts.target ?? "target"}): \`rex server\` is not installed or not reachable.`
+          : null;
+
+  const lines = [
+    `Rex ${opts.action} failed (exit ${opts.exitCode}).`,
+    `Command: ${opts.command}`,
+    ...(trimmedStderr ? [`Stderr: ${trimmedStderr.slice(0, 600)}`] : []),
+    ...(missingLine ? [missingLine] : []),
+    `Install Rex on BOTH ends:`,
+    `  - Local hub CLI: ${REX_INSTALL_DOCS_URL}`,
+    `  - Remote server: ${remoteInstallCmd}`,
+    `No automatic fallback to SSH was performed (Rex backend is selected). To use SSH instead, set remote_machine_backend to "ssh" in /pi-config-settings or ask Pi.`,
+  ];
+  return lines.join("\n");
+}
+
+// ── Security Guard: Zero Secrets in `rex --env` ─────────────────────
+
+/**
+ * Enforce that no `--env` / `-e` flags are passed to `rex run` / `rex new` / `rex split` / `rex window new`.
+ * Rex saves `--env` values inside terminal metadata; secrets MUST use `0o600` file provisioning instead.
+ */
+export function assertNoRexSecretEnvFlags(args: readonly string[]): void {
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i]!;
+    if (arg === "--") break;
+    if (arg === "--env" || arg.startsWith("--env=") || arg === "-e") {
+      throw new Error(
+        'Refusing to pass "--env" to Rex: Rex persists terminal env vars (not safe for secrets). Provision env/tokens via 0o600 file transfer instead.',
+      );
+    }
+  }
+}
+
+function validateBlockId(blockId: string): string {
+  const trimmed = typeof blockId === "string" ? blockId.trim() : "";
+  if (!trimmed || !SAFE_BLOCK_ID_RE.test(trimmed)) {
+    throw new Error(`Invalid Rex block ID: "${blockId}"`);
+  }
+  return trimmed;
+}
+
+// ── Default Subprocess Runner ───────────────────────────────────────
+
+export function defaultRunRex(
+  bin: string,
+  args: readonly string[],
+  opts: { stdin?: string | Buffer; timeoutMs?: number; env?: NodeJS.ProcessEnv; maxBuffer?: number } = {},
+): Promise<RexExecResult> {
+  const timeoutMs = opts.timeoutMs ?? DEFAULT_REX_TIMEOUT_MS;
+  const maxBytes = opts.maxBuffer ?? 2 * 1024 * 1024;
+  return new Promise((resolve) => {
+    const child = spawn(bin, [...args], {
+      stdio: ["pipe", "pipe", "pipe"],
+      env: opts.env ?? process.env,
+    });
+    const stdoutChunks: Buffer[] = [];
+    const stderrChunks: Buffer[] = [];
+    let totalStdout = 0;
+    let totalStderr = 0;
+    let settled = false;
+
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      try {
+        child.kill("SIGTERM");
+      } catch {
+        /* ignore */
+      }
+      resolve({
+        exitCode: 124,
+        stdout: Buffer.concat(stdoutChunks).toString("utf8"),
+        stderr: `Rex command timed out after ${timeoutMs}ms`,
+      });
+    }, timeoutMs);
+    if (typeof timer.unref === "function") timer.unref();
+
+    child.stdout.on("data", (chunk: Buffer) => {
+      if (totalStdout < maxBytes) {
+        stdoutChunks.push(chunk);
+        totalStdout += chunk.length;
+      }
+    });
+    child.stderr.on("data", (chunk: Buffer) => {
+      if (totalStderr < maxBytes) {
+        stderrChunks.push(chunk);
+        totalStderr += chunk.length;
+      }
+    });
+    child.on("error", (err: NodeJS.ErrnoException) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      const isNotFound = err?.code === "ENOENT";
+      resolve({
+        exitCode: isNotFound ? 127 : 1,
+        stdout: "",
+        stderr: err instanceof Error ? err.message : String(err),
+        notFound: isNotFound,
+      });
+    });
+    child.on("close", (code) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve({
+        exitCode: code ?? 1,
+        stdout: Buffer.concat(stdoutChunks).toString("utf8"),
+        stderr: Buffer.concat(stderrChunks).toString("utf8"),
+      });
+    });
+    child.stdin.on("error", () => {
+      /* handled via close/error */
+    });
+    if (opts.stdin !== undefined) {
+      child.stdin.end(opts.stdin);
+    } else {
+      child.stdin.end();
+    }
+  });
+}
+
+// ── Both-Ends Rex Detection ─────────────────────────────────────────
+
+function parseFirstJsonObject(raw: string): Record<string, unknown> | null {
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  try {
+    const parsed = JSON.parse(trimmed);
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+      return parsed as Record<string, unknown>;
+    }
+  } catch {
+    // Try line-by-line JSON (e.g. `rex run --wait --json` prints JSON creation line first)
+    for (const line of trimmed.split(/\r?\n/)) {
+      const candidate = line.trim();
+      if (!candidate.startsWith("{")) continue;
+      try {
+        const parsed = JSON.parse(candidate);
+        if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+          return parsed as Record<string, unknown>;
+        }
+      } catch {
+        /* continue */
+      }
+    }
+  }
+  return null;
+}
+
+/** Probe whether the local `rex` CLI is installed (`rex --version`). */
+export async function probeLocalRex(deps: RexDeps = {}): Promise<RexLocalProbeResult> {
+  const bin = deps.rexBin ?? REX_DEFAULT_BIN;
+  const runRex = deps.runRex ?? defaultRunRex;
+  const args = ["--version"] as const;
+  const command = formatRexCommand(bin, args);
+  const res = await runRex(bin, args, { timeoutMs: deps.timeoutMs ?? 8_000, env: deps.env });
+  const ok = res.exitCode === 0 && !res.notFound;
+  const firstLine = res.stdout.trim().split(/\r?\n/)[0]?.trim() || null;
+  const log = deps.logger ?? defaultLog;
+  log.debug?.("rex_local_probe", { ok, version: firstLine, exitCode: res.exitCode, notFound: Boolean(res.notFound) });
+  return {
+    ok,
+    version: ok ? firstLine : null,
+    command,
+    exitCode: res.exitCode,
+    stderr: res.stderr.trim(),
+    notFound: Boolean(res.notFound) || res.exitCode === 127,
+  };
+}
+
+/** Probe whether the remote machine runs `rex server` (`rex -S ssh://<target> whoami --json`). */
+export async function probeRemoteRex(
+  machine: Pick<RemoteMachineRecord, "user" | "host" | "port">,
+  deps: RexDeps = {},
+): Promise<RexRemoteProbeResult> {
+  const bin = deps.rexBin ?? REX_DEFAULT_BIN;
+  const runRex = deps.runRex ?? defaultRunRex;
+  const target = formatRexSshTarget(machine);
+  const args = ["-S", target, "whoami", "--json"] as const;
+  const command = formatRexCommand(bin, args);
+  const res = await runRex(bin, args, { timeoutMs: deps.timeoutMs ?? 12_000, env: deps.env });
+  const ok = res.exitCode === 0 && !res.notFound;
+  const parsed = ok ? parseFirstJsonObject(res.stdout) : null;
+  const serverObj =
+    parsed?.server && typeof parsed.server === "object" && !Array.isArray(parsed.server)
+      ? (parsed.server as Record<string, unknown>)
+      : null;
+  const version =
+    (typeof parsed?.version === "string" && parsed.version.trim()) ||
+    (typeof serverObj?.version === "string" && serverObj.version.trim()) ||
+    null;
+  const rawApiRev = parsed?.api_rev ?? parsed?.apiRev ?? serverObj?.api_rev ?? serverObj?.apiRev;
+  const apiRev = typeof rawApiRev === "number" && Number.isFinite(rawApiRev) ? rawApiRev : null;
+  const serverId =
+    (typeof parsed?.server_id === "string" && parsed.server_id.trim()) ||
+    (typeof serverObj?.id === "string" && serverObj.id.trim()) ||
+    (typeof parsed?.id === "string" && parsed.id.trim()) ||
+    null;
+  const log = deps.logger ?? defaultLog;
+  log.debug?.("rex_remote_probe", { target, ok, version, apiRev, exitCode: res.exitCode });
+  return {
+    ok,
+    target,
+    version,
+    apiRev,
+    serverId,
+    command,
+    exitCode: res.exitCode,
+    stderr: res.stderr.trim(),
+    notFound: Boolean(res.notFound),
+  };
+}
+
+/**
+ * Verify Rex is installed and reachable on BOTH ends:
+ * 1. Local hub `rex --version`
+ * 2. Remote machine `rex -S ssh://<target> whoami --json`
+ *
+ * Never falls back to SSH. Returns structured missing-end diagnosis (`none | local | remote | both`)
+ * and an actionable error string on failure.
+ */
+export async function probeRexBothEnds(
+  machine: Pick<RemoteMachineRecord, "user" | "host" | "port">,
+  deps: RexDeps & {
+    /** Optional override to explicitly know remote status when local CLI is missing (used in tests/diagnostics). */
+    checkRemoteWhenLocalMissing?: () => Promise<boolean>;
+  } = {},
+): Promise<RexBothEndsProbeResult> {
+  const target = formatRexSshTarget(machine);
+  const local = await probeLocalRex(deps);
+  if (local.ok) {
+    const remote = await probeRemoteRex(machine, deps);
+    if (remote.ok) {
+      return {
+        ok: true,
+        target,
+        localOk: true,
+        remoteOk: true,
+        missing: "none",
+        localVersion: local.version,
+        remoteVersion: remote.version,
+        apiRev: remote.apiRev,
+        command: remote.command,
+        exitCode: 0,
+        stderr: "",
+        error: null,
+      };
+    }
+    const missing: RexMissingEnd = "remote";
+    const error = formatRexFailureMessage({
+      action: "remote server probe (whoami)",
+      target,
+      command: remote.command,
+      exitCode: remote.exitCode,
+      stderr: remote.stderr || "Remote rex server did not respond to whoami --json",
+      missing,
+    });
+    (deps.logger ?? defaultLog).warn?.("rex_both_ends_remote_missing", {
+      target,
+      exitCode: remote.exitCode,
+      stderr: remote.stderr.slice(0, 200),
+    });
+    return {
+      ok: false,
+      target,
+      localOk: true,
+      remoteOk: false,
+      missing,
+      localVersion: local.version,
+      remoteVersion: null,
+      apiRev: null,
+      command: remote.command,
+      exitCode: remote.exitCode,
+      stderr: remote.stderr,
+      error,
+    };
+  }
+
+  let remoteOk: boolean | null = null;
+  if (deps.checkRemoteWhenLocalMissing) {
+    try {
+      remoteOk = await deps.checkRemoteWhenLocalMissing();
+    } catch {
+      remoteOk = false;
+    }
+  } else if (!local.notFound) {
+    // Local binary exists but `--version` failed; still probe remote to distinguish local-only vs both.
+    const remote = await probeRemoteRex(machine, deps);
+    remoteOk = remote.ok;
+  }
+
+  const missing = classifyRexMissingEnds(false, remoteOk);
+  const error = formatRexFailureMessage({
+    action: "local CLI probe (--version)",
+    target,
+    command: local.command,
+    exitCode: local.exitCode,
+    stderr: local.stderr || "rex binary not found on PATH",
+    missing,
+  });
+  (deps.logger ?? defaultLog).warn?.("rex_both_ends_local_missing", {
+    target,
+    missing,
+    exitCode: local.exitCode,
+    stderr: local.stderr.slice(0, 200),
+  });
+  return {
+    ok: false,
+    target,
+    localOk: false,
+    remoteOk,
+    missing,
+    localVersion: null,
+    remoteVersion: null,
+    apiRev: null,
+    command: local.command,
+    exitCode: local.exitCode,
+    stderr: local.stderr,
+    error,
+  };
+}
+
+// ── Rex Block Operations (run / capture / process / close / cp) ─────
+
+/** Build argv for `rex -S ssh://<target> run ... -- <command...>`. Enforces zero `--env` flags. */
+export function buildRexRunArgs(
+  machine: Pick<RemoteMachineRecord, "user" | "host" | "port">,
+  command: readonly string[],
+  opts: RexRunOptions = {},
+): string[] {
+  if (!Array.isArray(command) || command.length === 0) {
+    throw new Error("buildRexRunArgs requires a non-empty command array");
+  }
+  const target = formatRexSshTarget(machine);
+  const args: string[] = ["-S", target, "run", `--focus=${opts.focus === true ? "true" : "false"}`];
+  if (opts.keepOpen !== false) args.push("--keep-open");
+  if (opts.wait === true) args.push("--wait");
+  if (opts.label && opts.label.trim()) args.push("--label", opts.label.trim());
+  if (opts.cwd && opts.cwd.trim()) args.push("--cwd", opts.cwd.trim());
+  if (opts.shell && opts.shell.trim()) args.push(`--shell=${opts.shell.trim()}`);
+  if (opts.extraFlags && opts.extraFlags.length > 0) {
+    args.push(...opts.extraFlags);
+  }
+  args.push("--json", "--", ...command);
+  assertNoRexSecretEnvFlags(args);
+  return args;
+}
+
+/** Launch a command in a remote Rex block (`rex -S ssh://<target> run --focus=false --keep-open --json -- ...`). */
+export async function rexRunBlock(
+  machine: Pick<RemoteMachineRecord, "user" | "host" | "port">,
+  command: readonly string[],
+  opts: RexRunOptions = {},
+  deps: RexDeps = {},
+): Promise<RexRunResult> {
+  const bin = deps.rexBin ?? REX_DEFAULT_BIN;
+  const runRex = deps.runRex ?? defaultRunRex;
+  const target = formatRexSshTarget(machine);
+  const args = buildRexRunArgs(machine, command, opts);
+  const displayCmd = formatRexCommand(bin, args);
+
+  const res = await runRex(bin, args, {
+    timeoutMs: opts.timeoutMs ?? deps.timeoutMs ?? DEFAULT_REX_TIMEOUT_MS,
+    env: deps.env,
+  });
+  const parsed = parseFirstJsonObject(res.stdout);
+  const blockObj =
+    parsed?.block && typeof parsed.block === "object" && !Array.isArray(parsed.block)
+      ? (parsed.block as Record<string, unknown>)
+      : null;
+  const blockId =
+    (typeof parsed?.block_id === "string" && parsed.block_id.trim()) ||
+    (typeof parsed?.blockId === "string" && parsed.blockId.trim()) ||
+    (typeof blockObj?.id === "string" && blockObj.id.trim()) ||
+    (typeof parsed?.id === "string" && parsed.id.trim()) ||
+    "";
+
+  if (res.exitCode !== 0 || res.notFound || !blockId) {
+    const missing: RexMissingEnd | undefined = res.notFound ? "local" : undefined;
+    const stderr =
+      res.stderr.trim() ||
+      (!blockId && res.exitCode === 0 ? `Missing block_id in rex run --json output: ${res.stdout.slice(0, 200)}` : "");
+    return {
+      ok: false,
+      command: displayCmd,
+      exitCode: res.exitCode === 0 ? 1 : res.exitCode,
+      stderr,
+      error: formatRexFailureMessage({
+        action: "run",
+        target,
+        command: displayCmd,
+        exitCode: res.exitCode === 0 ? 1 : res.exitCode,
+        stderr,
+        missing,
+      }),
+    };
+  }
+
+  const sessionId =
+    (typeof parsed?.session_id === "string" && parsed.session_id.trim()) ||
+    (typeof parsed?.sessionId === "string" && parsed.sessionId.trim()) ||
+    null;
+  const windowId =
+    (typeof parsed?.window_id === "string" && parsed.window_id.trim()) ||
+    (typeof parsed?.windowId === "string" && parsed.windowId.trim()) ||
+    null;
+
+  (deps.logger ?? defaultLog).info?.("rex_block_started", {
+    target,
+    blockId,
+    label: opts.label ?? null,
+    keepOpen: opts.keepOpen !== false,
+  });
+  return {
+    ok: true,
+    blockId,
+    sessionId,
+    windowId,
+    raw: parsed ?? {},
+    command: displayCmd,
+    exitCode: res.exitCode,
+  };
+}
+
+/** Capture live screen + scrollback of a remote Rex block (`rex -S ssh://<target> capture -b <blockId> --trim`). */
+export async function rexCaptureBlock(
+  machine: Pick<RemoteMachineRecord, "user" | "host" | "port">,
+  blockId: string,
+  opts: { tailLines?: number; timeoutMs?: number } = {},
+  deps: RexDeps = {},
+): Promise<RexCaptureResult> {
+  const safeBlock = validateBlockId(blockId);
+  const bin = deps.rexBin ?? REX_DEFAULT_BIN;
+  const runRex = deps.runRex ?? defaultRunRex;
+  const target = formatRexSshTarget(machine);
+  const args = ["-S", target, "capture", "-b", safeBlock, "--trim"];
+  const displayCmd = formatRexCommand(bin, args);
+
+  const res = await runRex(bin, args, {
+    timeoutMs: opts.timeoutMs ?? deps.timeoutMs ?? 12_000,
+    env: deps.env,
+    maxBuffer: 4 * 1024 * 1024,
+  });
+  if (res.exitCode !== 0 || res.notFound) {
+    return {
+      ok: false,
+      command: displayCmd,
+      exitCode: res.exitCode,
+      stderr: res.stderr.trim(),
+      error: formatRexFailureMessage({
+        action: `capture (${safeBlock})`,
+        target,
+        command: displayCmd,
+        exitCode: res.exitCode,
+        stderr: res.stderr.trim(),
+        missing: res.notFound ? "local" : undefined,
+      }),
+    };
+  }
+  const allLines = res.stdout.replace(/\r\n/g, "\n").split("\n");
+  // Drop trailing single newline split artifact
+  if (allLines.length > 0 && allLines[allLines.length - 1] === "") {
+    allLines.pop();
+  }
+  const lines =
+    typeof opts.tailLines === "number" && Number.isInteger(opts.tailLines) && opts.tailLines > 0
+      ? allLines.slice(-opts.tailLines)
+      : allLines;
+  return {
+    ok: true,
+    text: lines.join("\n"),
+    lines,
+    command: displayCmd,
+  };
+}
+
+/** Query live process & `last_exit` status of a remote Rex block (`rex -S ssh://<target> block call -b <blockId> process`). */
+export async function rexBlockProcessStatus(
+  machine: Pick<RemoteMachineRecord, "user" | "host" | "port">,
+  blockId: string,
+  deps: RexDeps = {},
+): Promise<RexProcessStatus | RexProcessStatusError> {
+  const safeBlock = validateBlockId(blockId);
+  const bin = deps.rexBin ?? REX_DEFAULT_BIN;
+  const runRex = deps.runRex ?? defaultRunRex;
+  const target = formatRexSshTarget(machine);
+  const args = ["-S", target, "block", "call", "-b", safeBlock, "process"];
+  const displayCmd = formatRexCommand(bin, args);
+
+  const res = await runRex(bin, args, {
+    timeoutMs: deps.timeoutMs ?? 10_000,
+    env: deps.env,
+  });
+  if (res.exitCode !== 0 || res.notFound) {
+    return {
+      ok: false,
+      command: displayCmd,
+      exitCode: res.exitCode,
+      stderr: res.stderr.trim(),
+      error: formatRexFailureMessage({
+        action: `block call process (${safeBlock})`,
+        target,
+        command: displayCmd,
+        exitCode: res.exitCode,
+        stderr: res.stderr.trim(),
+        missing: res.notFound ? "local" : undefined,
+      }),
+    };
+  }
+  const parsed = parseFirstJsonObject(res.stdout) ?? {};
+  const rawLastExit = parsed.last_exit ?? parsed.lastExit ?? parsed.exit_code ?? parsed.exitCode;
+  const lastExit = typeof rawLastExit === "number" && Number.isFinite(rawLastExit) ? rawLastExit : null;
+  const rawPid = parsed.pid ?? parsed.child_pid;
+  const pid = typeof rawPid === "number" && Number.isInteger(rawPid) && rawPid > 0 ? rawPid : null;
+  const running =
+    typeof parsed.running === "boolean"
+      ? parsed.running
+      : typeof parsed.alive === "boolean"
+        ? parsed.alive
+        : lastExit === null;
+  return {
+    ok: true,
+    running,
+    lastExit,
+    pid,
+    raw: parsed,
+    command: displayCmd,
+  };
+}
+
+/**
+ * Cleanly tear down a remote Rex block:
+ * 1. Sends `rex -S ssh://<target> send-key -b <blockId> ctrl+c` (unless `sendCtrlC: false`)
+ * 2. Closes the block via `rex -S ssh://<target> block close <blockId>`
+ */
+export async function rexCloseBlock(
+  machine: Pick<RemoteMachineRecord, "user" | "host" | "port">,
+  blockId: string,
+  opts: { sendCtrlC?: boolean; ctrlCDelayMs?: number } = {},
+  deps: RexDeps = {},
+): Promise<RexCloseResult> {
+  const safeBlock = validateBlockId(blockId);
+  const bin = deps.rexBin ?? REX_DEFAULT_BIN;
+  const runRex = deps.runRex ?? defaultRunRex;
+  const target = formatRexSshTarget(machine);
+  let ctrlCSent = false;
+
+  if (opts.sendCtrlC !== false) {
+    const keyArgs = ["-S", target, "send-key", "-b", safeBlock, "ctrl+c"];
+    const keyRes = await runRex(bin, keyArgs, { timeoutMs: deps.timeoutMs ?? 8_000, env: deps.env });
+    ctrlCSent = keyRes.exitCode === 0 && !keyRes.notFound;
+    if (ctrlCSent && (opts.ctrlCDelayMs ?? 0) > 0) {
+      await new Promise((r) => setTimeout(r, opts.ctrlCDelayMs));
+    }
+  }
+
+  const closeArgs = ["-S", target, "block", "close", safeBlock];
+  const closeCmd = formatRexCommand(bin, closeArgs);
+  const closeRes = await runRex(bin, closeArgs, { timeoutMs: deps.timeoutMs ?? 10_000, env: deps.env });
+  if (closeRes.exitCode !== 0 || closeRes.notFound) {
+    return {
+      ok: false,
+      ctrlCSent,
+      command: closeCmd,
+      exitCode: closeRes.exitCode,
+      stderr: closeRes.stderr.trim(),
+      error: formatRexFailureMessage({
+        action: `block close (${safeBlock})`,
+        target,
+        command: closeCmd,
+        exitCode: closeRes.exitCode,
+        stderr: closeRes.stderr.trim(),
+        missing: closeRes.notFound ? "local" : undefined,
+      }),
+    };
+  }
+  (deps.logger ?? defaultLog).info?.("rex_block_closed", { target, blockId: safeBlock, ctrlCSent });
+  return {
+    ok: true,
+    ctrlCSent,
+    command: closeCmd,
+    exitCode: 0,
+    stderr: "",
+  };
+}
+
+/**
+ * Copy files or directories to a remote machine via `rex -S ssh://<target> cp [-r] <local...> :<remoteDest>`.
+ * Preserves POSIX file modes (including `0o600` for secret/config files) without placing contents in argv or `--env`.
+ */
+export async function rexCopyToRemote(
+  machine: Pick<RemoteMachineRecord, "user" | "host" | "port">,
+  localPaths: readonly string[],
+  remoteDest: string,
+  opts: { recursive?: boolean; timeoutMs?: number } = {},
+  deps: RexDeps = {},
+): Promise<{ ok: true; command: string } | { ok: false; command: string; exitCode: number; stderr: string; error: string }> {
+  if (!Array.isArray(localPaths) || localPaths.length === 0) {
+    throw new Error("rexCopyToRemote requires at least one local source path");
+  }
+  const dest = remoteDest.trim();
+  if (!dest || CONTROL_CHAR_RE.test(dest) || dest.startsWith("-")) {
+    throw new Error(`Invalid remote destination for rex cp: "${remoteDest}"`);
+  }
+  const bin = deps.rexBin ?? REX_DEFAULT_BIN;
+  const runRex = deps.runRex ?? defaultRunRex;
+  const target = formatRexSshTarget(machine);
+  const remoteArg = dest.startsWith(":") ? dest : `:${dest}`;
+  const args = ["-S", target, "cp", ...(opts.recursive ? ["-r"] : []), ...localPaths, remoteArg];
+  const displayCmd = formatRexCommand(bin, args);
+
+  const res = await runRex(bin, args, {
+    timeoutMs: opts.timeoutMs ?? deps.timeoutMs ?? 60_000,
+    env: deps.env,
+  });
+  if (res.exitCode !== 0 || res.notFound) {
+    return {
+      ok: false,
+      command: displayCmd,
+      exitCode: res.exitCode,
+      stderr: res.stderr.trim(),
+      error: formatRexFailureMessage({
+        action: "cp",
+        target,
+        command: displayCmd,
+        exitCode: res.exitCode,
+        stderr: res.stderr.trim(),
+        missing: res.notFound ? "local" : undefined,
+      }),
+    };
+  }
+  return { ok: true, command: displayCmd };
+}
+
+/**
+ * Run a one-shot POSIX `/bin/sh` script on a remote machine via Rex:
+ * 1. Launches `rex -S ssh://<target> run --focus=false --keep-open --wait --json -- /bin/sh -c <script>`
+ * 2. Captures output via `rex capture -b <blockId> --trim`
+ * 3. Closes the ephemeral block via `rex block close <blockId>`
+ */
+export async function rexExecScript(
+  machine: Pick<RemoteMachineRecord, "user" | "host" | "port">,
+  script: string,
+  opts: { label?: string; timeoutMs?: number; captureOutput?: boolean } = {},
+  deps: RexDeps = {},
+): Promise<
+  | { ok: true; stdout: string; command: string; blockId: string }
+  | { ok: false; stdout: string; stderr: string; exitCode: number; command: string; error: string }
+> {
+  const bin = deps.rexBin ?? REX_DEFAULT_BIN;
+  const runRex = deps.runRex ?? defaultRunRex;
+  const target = formatRexSshTarget(machine);
+  const args = buildRexRunArgs(machine, ["/bin/sh", "-c", script], {
+    focus: false,
+    keepOpen: true,
+    wait: true,
+    label: opts.label,
+    shell: "none",
+  });
+  const displayCmd = formatRexCommand(bin, args);
+  const res = await runRex(bin, args, {
+    timeoutMs: opts.timeoutMs ?? deps.timeoutMs ?? DEFAULT_REX_TIMEOUT_MS,
+    env: deps.env,
+  });
+  const parsed = parseFirstJsonObject(res.stdout);
+  const blockObj =
+    parsed?.block && typeof parsed.block === "object" && !Array.isArray(parsed.block)
+      ? (parsed.block as Record<string, unknown>)
+      : null;
+  const blockId =
+    (typeof parsed?.block_id === "string" && parsed.block_id.trim()) ||
+    (typeof parsed?.blockId === "string" && parsed.blockId.trim()) ||
+    (typeof blockObj?.id === "string" && blockObj.id.trim()) ||
+    (typeof parsed?.id === "string" && parsed.id.trim()) ||
+    "";
+
+  let capturedText = "";
+  try {
+    if (blockId && opts.captureOutput !== false) {
+      const cap = await rexCaptureBlock(machine, blockId, { timeoutMs: 10_000 }, deps);
+      if (cap.ok) capturedText = cap.text;
+    }
+  } finally {
+    if (blockId) {
+      await rexCloseBlock(machine, blockId, { sendCtrlC: false }, deps).catch(() => {});
+    }
+  }
+
+  if (res.exitCode !== 0 || res.notFound) {
+    const stderrDetail = res.stderr.trim() || capturedText.trim();
+    return {
+      ok: false,
+      stdout: capturedText,
+      stderr: stderrDetail,
+      exitCode: res.exitCode,
+      command: displayCmd,
+      error: formatRexFailureMessage({
+        action: opts.label ? `exec (${opts.label})` : "exec",
+        target,
+        command: displayCmd,
+        exitCode: res.exitCode,
+        stderr: stderrDetail,
+        missing: res.notFound ? "local" : undefined,
+      }),
+    };
+  }
+  return { ok: true, stdout: capturedText, command: displayCmd, blockId };
+}
+
+// ── Rex Reverse Hub Tunnel (`rex forward share`) ────────────────────
+
+export interface StartRexForwardOptions {
+  /** Bind address on remote server (`"127.0.0.1"` for native, `"*"` for Podman containers). */
+  bindAddress?: string;
+  /** Local hub host on this machine (default `"127.0.0.1"`). */
+  localHubHost?: string;
+  timeoutMs?: number;
+  /** Injectable process spawner for unit tests. */
+  spawnForward?: (
+    bin: string,
+    args: readonly string[],
+  ) => Pick<ChildProcess, "stdout" | "stderr" | "kill" | "on">;
+}
+
+/**
+ * Open a reverse hub tunnel on a remote Rex server via:
+ *   `rex -S ssh://<target> forward share --bind <bindAddress> http://127.0.0.1:<localHubPort>`
+ *
+ * Waits for Rex to print the listening URL on stdout, then returns a handle with
+ * direct & container-reachable (`host.containers.internal`) WS/health URLs and `close()`.
+ */
+export async function startRexForwardShare(
+  machine: Pick<RemoteMachineRecord, "user" | "host" | "port" | "backend">,
+  localHubPort: number,
+  opts: StartRexForwardOptions = {},
+  deps: RexDeps = {},
+): Promise<RexForwardHandle> {
+  if (!Number.isInteger(localHubPort) || localHubPort < 1 || localHubPort > 65535) {
+    throw new Error(`Invalid local hub port for rex forward share: ${localHubPort}`);
+  }
+  const bin = deps.rexBin ?? REX_DEFAULT_BIN;
+  const target = formatRexSshTarget(machine);
+  const bindAddress = opts.bindAddress ?? (machine.backend === "podman" ? "*" : "127.0.0.1");
+  const localHost = opts.localHubHost ?? "127.0.0.1";
+  const localUrl = `http://${localHost}:${localHubPort}`;
+  const args = ["-S", target, "forward", "share", "--bind", bindAddress, localUrl];
+  const displayCmd = formatRexCommand(bin, args);
+  const timeoutMs = opts.timeoutMs ?? deps.timeoutMs ?? 15_000;
+
+  return new Promise<RexForwardHandle>((resolve, reject) => {
+    const child = opts.spawnForward
+      ? opts.spawnForward(bin, args)
+      : spawn(bin, args, { stdio: ["ignore", "pipe", "pipe"], env: deps.env ?? process.env });
+
+    let stdoutBuf = "";
+    let stderrBuf = "";
+    let settled = false;
+
+    const cleanup = () => {
+      try {
+        child.kill("SIGTERM");
+      } catch {
+        /* ignore */
+      }
+    };
+
+    const fail = (exitCode: number, stderr: string, missing?: RexMissingEnd) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      cleanup();
+      reject(
+        new Error(
+          formatRexFailureMessage({
+            action: "forward share",
+            target,
+            command: displayCmd,
+            exitCode,
+            stderr,
+            missing,
+          }),
+        ),
+      );
+    };
+
+    const timer = setTimeout(() => {
+      fail(124, stderrBuf.trim() || `Timed out after ${timeoutMs}ms waiting for rex forward share URL`);
+    }, timeoutMs);
+    if (typeof timer.unref === "function") timer.unref();
+
+    child.stdout?.on("data", (chunk: Buffer | string) => {
+      if (settled) return;
+      stdoutBuf += String(chunk);
+      const urlMatch = /https?:\/\/[^\s]+/i.exec(stdoutBuf);
+      if (!urlMatch) return;
+      let parsed: URL;
+      try {
+        parsed = new URL(urlMatch[0]);
+      } catch {
+        return;
+      }
+      const fwdPort = parsed.port ? Number(parsed.port) : parsed.protocol === "https:" ? 443 : 80;
+      const fwdHost = parsed.hostname.replace(/^\[|\]$/g, "");
+      const wsProto = parsed.protocol === "https:" ? "wss:" : "ws:";
+      const hostFmt = fwdHost.includes(":") ? `[${fwdHost}]` : fwdHost;
+      const authority = `${hostFmt}:${fwdPort}`;
+      settled = true;
+      clearTimeout(timer);
+      (deps.logger ?? defaultLog).info?.("rex_forward_share_ready", {
+        target,
+        sharedUrl: parsed.origin,
+        bindAddress,
+      });
+      resolve({
+        sharedUrl: parsed.origin,
+        host: fwdHost,
+        port: fwdPort,
+        wsPeerUrl: `${wsProto}//${authority}/ws/peer`,
+        probeUrl: `${parsed.protocol}//${authority}/api/health`,
+        containerWsPeerUrl: `${wsProto}//host.containers.internal:${fwdPort}/ws/peer`,
+        containerProbeUrl: `${parsed.protocol}//host.containers.internal:${fwdPort}/api/health`,
+        command: displayCmd,
+        close: cleanup,
+      });
+    });
+
+    child.stderr?.on("data", (chunk: Buffer | string) => {
+      stderrBuf += String(chunk);
+    });
+
+    child.on("error", (err: NodeJS.ErrnoException) => {
+      const isNotFound = err?.code === "ENOENT";
+      fail(isNotFound ? 127 : 1, err instanceof Error ? err.message : String(err), isNotFound ? "local" : undefined);
+    });
+
+    child.on("close", (code: number | null) => {
+      if (!settled) {
+        fail(code ?? 1, stderrBuf.trim() || "rex forward share exited before printing a forwarded URL");
+      }
+    });
+  });
+}
+
+// ── Live Rex Attach Plan (`rex split` / `rex window new` / `rex -S ...` — ZERO SSH fallback) ──
+
+/** Build a pure Rex interactive shell command for a remote machine (`rex -S ssh://<target> run --focus=true -- /bin/sh -l`). */
+export function buildRexMachineConnectCommand(
+  machine: Pick<RemoteMachineRecord, "user" | "host" | "port">,
+): string {
+  const target = formatRexSshTarget(machine);
+  return formatRexCommand(REX_DEFAULT_BIN, ["-S", target, "run", "--focus=true", "--", "/bin/sh", "-l"]);
+}
+
+export interface BuildRexAttachPlanOptions extends BuildRemoteAttachOptions {
+  /** `"split"` (default when `$REX_BLOCK` is set) or `"window"` (`rex window new`). */
+  preferMode?: "split" | "window";
+  /** Omit local `$REX_BLOCK` targeting when rendering for remote callers. */
+  remoteCaller?: boolean;
+  /** Optional env override (defaults to `process.env`). */
+  env?: NodeJS.ProcessEnv;
+}
+
+/**
+ * Build a pure Rex interactive Attach plan for a remote peer (ZERO SSH fallback):
+ * - When running inside Rex (`$REX_BLOCK` is set and caller is local): uses
+ *   `rex split -b "$REX_BLOCK" -- rex -S ssh://<target> run --focus=true -- ...`
+ *   (or `rex window new -- rex -S ssh://<target> run --focus=true -- ...` when `preferMode === "window"`).
+ * - When `$REX_BLOCK` is absent (or remote caller): returns `mode: "rex_remote"` with the
+ *   copyable `rex -S ssh://<target> run --focus=true -- ...` command — NEVER falls back to raw `ssh -t`.
+ */
+export function buildRexAttachPlan(
+  machine: Pick<RemoteMachineRecord, "host" | "port" | "user" | "backend">,
+  opts: BuildRexAttachPlanOptions = {},
+): RexAttachPlan {
+  const target = formatRexSshTarget(machine);
+  const remoteRexArgs: string[] = ["-S", target, "run", "--focus=true"];
+
+  if (machine.backend === "podman") {
+    const container = (opts.containerName ?? "").trim();
+    if (!container || !/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(container)) {
+      throw new Error(`Invalid container name for podman Rex attach: "${opts.containerName ?? ""}"`);
+    }
+    remoteRexArgs.push("--", "podman", "exec", "-it", container, "bash");
+  } else {
+    const ws = (opts.workspaceDir ?? "").trim();
+    if (ws && !CONTROL_CHAR_RE.test(ws)) {
+      remoteRexArgs.push("--cwd", ws);
+    }
+    remoteRexArgs.push("--", "/bin/sh", "-l");
+  }
+  assertNoRexSecretEnvFlags(remoteRexArgs);
+  const rexRemoteCommand = formatRexCommand(REX_DEFAULT_BIN, remoteRexArgs);
+
+  const env = opts.remoteCaller ? {} : (opts.env ?? process.env);
+  const rawRexBlock = typeof env.REX_BLOCK === "string" ? env.REX_BLOCK.trim() : "";
+  const rexBlock = rawRexBlock && SAFE_BLOCK_ID_RE.test(rawRexBlock) ? rawRexBlock : null;
+
+  if (!rexBlock) {
+    return {
+      mode: "rex_remote",
+      inRex: false,
+      rexBlock: null,
+      command: rexRemoteCommand,
+      args: remoteRexArgs,
+      rexRemoteCommand,
+    };
+  }
+
+  const mode = opts.preferMode === "window" ? "rex_window" : "rex_split";
+  const args =
+    mode === "rex_window"
+      ? ["window", "new", "--", REX_DEFAULT_BIN, ...remoteRexArgs]
+      : ["split", "-b", rexBlock, "--", REX_DEFAULT_BIN, ...remoteRexArgs];
+  assertNoRexSecretEnvFlags(args);
+
+  return {
+    mode,
+    inRex: true,
+    rexBlock,
+    command: formatRexCommand(REX_DEFAULT_BIN, args),
+    args,
+    rexRemoteCommand,
+  };
+}
+
+/** Execute a live Rex tab/split attach plan when `$REX_BLOCK` is present. Fails loud on error (zero SSH fallback). */
+export async function executeRexAttach(
+  plan: RexAttachPlan,
+  deps: RexDeps = {},
+): Promise<{ ok: true; command: string } | { ok: false; command: string; exitCode: number; stderr: string; error: string }> {
+  if (!plan.inRex || plan.mode === "rex_remote") {
+    return {
+      ok: false,
+      command: plan.rexRemoteCommand,
+      exitCode: 1,
+      stderr: "Not running inside a Rex terminal ($REX_BLOCK is unset).",
+      error: [
+        "Cannot open a live Rex split/tab: not running inside a Rex terminal ($REX_BLOCK is unset).",
+        `Run via Rex CLI directly:\n  ${plan.rexRemoteCommand}`,
+        "No automatic fallback to raw SSH was performed (Rex backend is selected).",
+      ].join("\n"),
+    };
+  }
+  const bin = deps.rexBin ?? REX_DEFAULT_BIN;
+  const runRex = deps.runRex ?? defaultRunRex;
+  const res = await runRex(bin, plan.args, { timeoutMs: deps.timeoutMs ?? 12_000, env: deps.env });
+  if (res.exitCode !== 0 || res.notFound) {
+    return {
+      ok: false,
+      command: plan.command,
+      exitCode: res.exitCode,
+      stderr: res.stderr.trim(),
+      error: formatRexFailureMessage({
+        action: `attach (${plan.mode})`,
+        command: plan.command,
+        exitCode: res.exitCode,
+        stderr: res.stderr.trim(),
+        missing: res.notFound ? "local" : undefined,
+      }),
+    };
+  }
+  return { ok: true, command: plan.command };
+}
+
+// ── Rex Preflight Probe & Hub Config Provisioning ───────────────────
+
+function extractSemverToken(raw: string | null | undefined): string | null {
+  if (!raw) return null;
+  const match = /\bv?(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)\b/.exec(raw);
+  return match ? match[1]! : null;
+}
+
+function parseKeyValues(stdout: string): Map<string, string> {
+  const map = new Map<string, string>();
+  for (const line of stdout.split(/\r?\n/)) {
+    const eq = line.indexOf("=");
+    if (eq <= 0) continue;
+    map.set(line.slice(0, eq).trim(), line.slice(eq + 1).trim());
+  }
+  return map;
+}
+
+function buildRexRemoteProbeScript(
+  backend: RemoteMachineBackend,
+  hubProbeUrl: string,
+  podmanImage: string,
+  skipDirectHubCheck: boolean,
+): string {
+  const quotedUrl = shellQuotePosix(hubProbeUrl);
+  const quotedImage = shellQuotePosix(podmanImage);
+  const backendLines =
+    backend === "podman"
+      ? [
+          'printf "PODMAN_VER=%s\\n" "$(podman --version 2>/dev/null | head -n 1 || true)"',
+          `if command -v podman >/dev/null 2>&1 && podman image exists ${quotedImage} >/dev/null 2>&1; then printf "PODMAN_IMAGE_OK=1\\n"; else printf "PODMAN_IMAGE_OK=0\\n"; fi`,
+        ]
+      : [
+          'printf "NODE_VER=%s\\n" "$(node -v 2>/dev/null | head -n 1 || true)"',
+          'printf "PI_VER=%s\\n" "$(pi --version 2>/dev/null | head -n 1 || true)"',
+          'printf "GIT_VER=%s\\n" "$(git --version 2>/dev/null | head -n 1 || true)"',
+          'printf "UV_VER=%s\\n" "$(uv --version 2>/dev/null | head -n 1 || true)"',
+        ];
+
+  const reverseProbe = skipDirectHubCheck
+    ? ['printf "HUB_RC=0\\n"', 'printf "HUB_BODY={\\"ok\\":true,\\"via\\":\\"rex_forward\\"}\\n"']
+    : [
+        `HUB_URL=${quotedUrl}`,
+        'HUB_BODY=""',
+        "HUB_RC=1",
+        'if command -v curl >/dev/null 2>&1; then HUB_BODY=$(curl -fsS --max-time 5 "$HUB_URL" 2>/dev/null) && HUB_RC=0 || HUB_RC=$?;',
+        'elif command -v wget >/dev/null 2>&1; then HUB_BODY=$(wget -qO- -T 5 "$HUB_URL" 2>/dev/null) && HUB_RC=0 || HUB_RC=$?;',
+        'elif command -v node >/dev/null 2>&1; then HUB_BODY=$(node -e "fetch(process.argv[1],{signal:AbortSignal.timeout(5000)}).then(r=>r.ok?r.text():Promise.reject(r.status)).then(t=>process.stdout.write(t)).catch(()=>process.exit(1))" "$HUB_URL" 2>/dev/null) && HUB_RC=0 || HUB_RC=$?;',
+        "else HUB_RC=127; fi",
+        'HUB_ONE_LINE=$(printf "%s" "$HUB_BODY" | tr "\\r\\n" "  " | cut -c1-1024)',
+        'printf "HUB_RC=%s\\n" "$HUB_RC"',
+        'printf "HUB_BODY=%s\\n" "$HUB_ONE_LINE"',
+      ];
+
+  return ['printf "REX_OK=1\\n"', ...backendLines, ...reverseProbe].join("\n");
+}
+
+/**
+ * Run bidirectional remote machine preflight strictly over Rex (NEVER falls back to SSH):
+ * 1. Verifies BOTH local `rex` CLI and remote `rex server` (`whoami --json`).
+ * 2. Verifies remote runtime tools (`podman` + image, or `node`/`pi`/`git`/`uv`).
+ * 3. Verifies reverse hub connectivity (allowing loopback hub via Rex `forward share` reverse tunneling).
+ */
+export async function probeRemoteMachineViaRex(
+  machine: RemoteMachineRecord,
+  hubProbeUrl: string,
+  deps: RexDeps & { minPiVersion?: string; podmanImage?: string } = {},
+): Promise<RemoteMachineProbeResult> {
+  const startedAt = Date.now();
+  const minPiVersion = deps.minPiVersion ?? REMOTE_MIN_PI_VERSION;
+  const podmanImage = (deps.podmanImage || "").trim();
+  const versions: RemoteMachineProbeVersions = {};
+  const errors: string[] = [];
+
+  const bothEnds = await probeRexBothEnds(machine, deps);
+  if (!bothEnds.ok) {
+    return {
+      ok: false,
+      alias: machine.alias,
+      backend: machine.backend,
+      transport: "rex",
+      rexStatus: bothEnds,
+      sshOk: false,
+      backendOk: false,
+      reverseHubOk: false,
+      hubProbeUrl,
+      versions,
+      errors: [bothEnds.error ?? "Rex both-ends probe failed"],
+      latencyMs: Date.now() - startedAt,
+    };
+  }
+
+  if (machine.backend === "podman" && !podmanImage) {
+    return {
+      ok: false,
+      alias: machine.alias,
+      backend: machine.backend,
+      transport: "rex",
+      rexStatus: bothEnds,
+      sshOk: true,
+      backendOk: false,
+      reverseHubOk: false,
+      hubProbeUrl,
+      versions,
+      errors: [
+        `Target Podman image tag (localhost/pi-peer:<hash>) is required for Rex probe on "${machine.alias}" (never falls back to localhost/pi-peer:latest).`,
+      ],
+      latencyMs: Date.now() - startedAt,
+    };
+  }
+
+  let isLoopbackHub = false;
+  try {
+    const parsed = new URL(hubProbeUrl);
+    isLoopbackHub = isLoopbackBindAddress(parsed.hostname.replace(/^\[|\]$/g, ""));
+  } catch {
+    isLoopbackHub = false;
+  }
+
+  const probeScript = buildRexRemoteProbeScript(machine.backend, hubProbeUrl, podmanImage, isLoopbackHub);
+  const execRes = await rexExecScript(machine, probeScript, { label: `probe-${machine.alias}` }, deps);
+  if (!execRes.ok) {
+    errors.push(execRes.error);
+    return {
+      ok: false,
+      alias: machine.alias,
+      backend: machine.backend,
+      transport: "rex",
+      rexStatus: bothEnds,
+      sshOk: true,
+      backendOk: false,
+      reverseHubOk: false,
+      hubProbeUrl,
+      versions,
+      errors,
+      latencyMs: Date.now() - startedAt,
+    };
+  }
+
+  const kv = parseKeyValues(execRes.stdout);
+  let backendOk = true;
+  if (machine.backend === "podman") {
+    const podmanVer = kv.get("PODMAN_VER") || null;
+    versions.podman = podmanVer;
+    if (!podmanVer) {
+      backendOk = false;
+      errors.push(`Remote machine "${machine.alias}" (podman backend): "podman" was not found on PATH.`);
+    } else if (kv.get("PODMAN_IMAGE_OK") !== "1") {
+      backendOk = false;
+      errors.push(`Remote machine "${machine.alias}" (podman backend): image "${podmanImage}" not found.`);
+    }
+  } else {
+    versions.node = kv.get("NODE_VER") || null;
+    versions.pi = kv.get("PI_VER") || null;
+    versions.git = kv.get("GIT_VER") || null;
+    versions.uv = kv.get("UV_VER") || null;
+    if (!versions.node) {
+      backendOk = false;
+      errors.push(`Remote machine "${machine.alias}" (native backend): "node" was not found on PATH.`);
+    }
+    if (!versions.pi) {
+      backendOk = false;
+      errors.push(
+        `Remote machine "${machine.alias}" (native backend): "pi" was not found on PATH (requires >= ${minPiVersion}).`,
+      );
+    } else if (!extractSemverToken(versions.pi)) {
+      backendOk = false;
+      errors.push(`Remote machine "${machine.alias}" (native backend): could not parse pi version "${versions.pi}".`);
+    }
+    if (!versions.git) {
+      backendOk = false;
+      errors.push(`Remote machine "${machine.alias}" (native backend): "git" was not found on PATH.`);
+    }
+  }
+
+  const hubRc = Number(kv.get("HUB_RC") ?? "1");
+  const hubBody = kv.get("HUB_BODY") ?? "";
+  let reverseHubOk = false;
+  if (isLoopbackHub) {
+    reverseHubOk = true;
+  } else if (hubRc === 0 && hubBody.includes('"ok"')) {
+    reverseHubOk = true;
+  } else {
+    errors.push(
+      `Reverse hub probe from "${machine.alias}" to ${hubProbeUrl} failed (rc=${hubRc}). Rex can tunnel loopback hubs via \`rex forward share\`.`,
+    );
+  }
+
+  return {
+    ok: backendOk && reverseHubOk && errors.length === 0,
+    alias: machine.alias,
+    backend: machine.backend,
+    transport: "rex",
+    rexStatus: bothEnds,
+    sshOk: true,
+    backendOk,
+    reverseHubOk,
+    hubProbeUrl,
+    versions,
+    errors,
+    latencyMs: Date.now() - startedAt,
+  };
+}
+
+/**
+ * Provision remote `~/.pi/pi-config-settings.json` strictly over Rex (NEVER falls back to SSH).
+ * Stages `{ url, token }` in a local `0o600` temp file, copies via `rex cp`, atomically merges
+ * into `0o600` `~/.pi/pi-config-settings.json`, and deletes the temp file on exit (zero secrets in argv or `--env`).
+ */
+export async function provisionRemoteHubConfigViaRex(
+  machine: Pick<RemoteMachineRecord, "alias" | "host" | "port" | "user" | "identityFile">,
+  hubWsUrl: string,
+  hubToken: string,
+  deps: RexDeps = {},
+): Promise<ProvisionRemoteHubConfigResult> {
+  const normalizedUrl = parseRemoteWsUrl(hubWsUrl);
+  if (!normalizedUrl) {
+    return {
+      ok: false,
+      error: `Invalid hub WebSocket URL "${hubWsUrl}".`,
+    };
+  }
+  const trimmedToken = typeof hubToken === "string" ? hubToken.trim() : "";
+  if (!trimmedToken || CONTROL_CHAR_RE.test(trimmedToken) || /\s/.test(trimmedToken)) {
+    return { ok: false, error: "Hub token must be a non-empty token without whitespace" };
+  }
+
+  const bothEnds = await probeRexBothEnds(machine, deps);
+  if (!bothEnds.ok) {
+    return { ok: false, error: bothEnds.error ?? "Rex both-ends check failed" };
+  }
+
+  const stageDir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-rex-hub-cfg-"));
+  const tokenNonce = crypto.randomBytes(8).toString("hex");
+  const localPayloadPath = path.join(stageDir, `hub-cfg-${tokenNonce}.json`);
+  const remoteTmpRel = `.pi-rex-hub-cfg-${tokenNonce}.json`;
+  try {
+    fs.writeFileSync(localPayloadPath, `${JSON.stringify({ url: normalizedUrl, token: trimmedToken })}\n`, {
+      mode: 0o600,
+    });
+    try {
+      fs.chmodSync(localPayloadPath, 0o600);
+    } catch {
+      /* ignore */
+    }
+    const cpRes = await rexCopyToRemote(machine, [localPayloadPath], remoteTmpRel, {}, deps);
+    if (!cpRes.ok) {
+      return { ok: false, error: cpRes.error };
+    }
+
+    const mergeNodeCode = [
+      "const fs=require('fs'),os=require('os'),path=require('path');",
+      `const src=path.join(os.homedir(),${JSON.stringify(remoteTmpRel)});`,
+      "try{",
+      "const p=JSON.parse(fs.readFileSync(src,'utf8'));",
+      "const dir=path.join(os.homedir(),'.pi');",
+      "fs.mkdirSync(dir,{recursive:true,mode:0o700});try{fs.chmodSync(dir,0o700);}catch{}",
+      "const dst=path.join(dir,'pi-config-settings.json');",
+      "let obj={};",
+      "if(fs.existsSync(dst)){const raw=fs.readFileSync(dst,'utf8').trim();if(raw){const parsed=JSON.parse(raw);if(!parsed||typeof parsed!=='object'||Array.isArray(parsed))throw new Error('Existing pi-config-settings.json is not a JSON object');obj=parsed;}}",
+      "obj.pi_ws_remote_url=p.url;obj.pi_ws_remote_token=p.token;",
+      "const tmp=dst+'.'+process.pid+'.'+Date.now()+'.tmp';",
+      "fs.writeFileSync(tmp,JSON.stringify(obj,null,2)+'\\n',{encoding:'utf8',mode:0o600,flag:'wx'});",
+      "try{fs.chmodSync(tmp,0o600);}catch{}fs.renameSync(tmp,dst);",
+      "process.stdout.write('REMOTE_SETTINGS_PATH='+dst+'\\n');",
+      "}finally{try{fs.unlinkSync(src);}catch{}}",
+    ].join("");
+
+    const mergeScript = [
+      `TMP_SRC="$HOME/${remoteTmpRel}"`,
+      'trap \'rm -f -- "$TMP_SRC"\' EXIT',
+      `chmod 600 "$TMP_SRC" 2>/dev/null || true`,
+      `if command -v node >/dev/null 2>&1; then node -e ${shellQuotePosix(mergeNodeCode)};`,
+      `else echo 'node is required on the remote machine for Rex config provisioning' >&2; exit 127; fi`,
+    ].join("\n");
+
+    const execRes = await rexExecScript(machine, mergeScript, { label: `sync-${machine.alias}` }, deps);
+    if (!execRes.ok) {
+      return { ok: false, error: execRes.error };
+    }
+    const kv = parseKeyValues(execRes.stdout);
+    const remoteSettingsPath = kv.get("REMOTE_SETTINGS_PATH") || "~/.pi/pi-config-settings.json";
+    return { ok: true, remoteSettingsPath, hubWsUrl: normalizedUrl };
+  } finally {
+    try {
+      fs.rmSync(stageDir, { recursive: true, force: true });
+    } catch {
+      /* ignore */
+    }
+  }
+}

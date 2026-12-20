@@ -119,6 +119,10 @@ export interface SupervisionRecord {
   machine?: string | null;
   /** Backend used on the remote machine (`"podman"` | `"native"`). */
   remoteBackend?: "podman" | "native" | null;
+  /** Transport used to launch & supervise this remote peer (`"ssh"` | `"rex"`). */
+  remoteTransport?: "ssh" | "rex" | null;
+  /** Rex block ID on the remote Rex server when `remoteTransport === "rex"`. */
+  rexBlockId?: string | null;
   /** Supervisor/container PID on the remote machine when known. */
   remotePid?: number | null;
   /** Workspace directory path on the remote machine. */

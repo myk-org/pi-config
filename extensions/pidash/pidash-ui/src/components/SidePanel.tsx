@@ -181,7 +181,13 @@ export function SidePanel({ session, activeTab, onTabChange, onClose, send, onMe
           />
         )}
       </div>
-      <MachinesPanel notify={notify} open={machinesOpen} onOpenChange={setMachinesOpen} />
+      <MachinesPanel
+        notify={notify}
+        sendRaw={send}
+        onMessage={onMessage}
+        open={machinesOpen}
+        onOpenChange={setMachinesOpen}
+      />
       {toast && (
         <div className={cn(
           "px-3 py-1.5 text-xs border-t",

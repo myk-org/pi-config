@@ -28,13 +28,31 @@ import {
   collectPlatformSafeConfigBundle,
   formatSshDestination,
   probeRemoteMachine,
+  resolveEffectiveMachineTransport,
   resolveHubProbeUrlForRemote,
   shellQuotePosix,
   validateRemoteMachineAlias,
   type ConfigBundleManifest,
   type RemoteMachineProbeResult,
   type RemoteMachineRecord,
+  type RemoteMachineTransport,
 } from "../shared/remote-machines.js";
+import {
+  buildRexAttachPlan,
+  probeRemoteMachineViaRex,
+  rexBlockProcessStatus,
+  rexCaptureBlock,
+  rexCloseBlock,
+  rexCopyToRemote,
+  rexExecScript,
+  rexRunBlock,
+  startRexForwardShare,
+  type RexCaptureResult,
+  type RexDeps,
+  type RexForwardHandle,
+  type RexProcessStatus,
+  type RexProcessStatusError,
+} from "../shared/rex-remote.js";
 import type { HistoryRecord } from "./coms-history.js";
 import {
   MAX_PODMAN_CPUS,
@@ -43,6 +61,7 @@ import {
   MIN_PODMAN_PIDS_LIMIT,
   buildPeerContainerName,
   isValidPeerContainerName,
+  resolveTargetPeerImageAsync,
   validatePodmanMemory,
 } from "./podman-peer-helpers.js";
 import {
@@ -50,7 +69,11 @@ import {
   type ActivityCategory,
   type ActivityEvent,
 } from "../orchestrator/overlay-activity-log.js";
-import { REMOTE_MACHINES_DISABLED_HINT, isRemoteMachinesEnabled } from "../orchestrator/project-settings.js";
+import {
+  REMOTE_MACHINES_DISABLED_HINT,
+  getRemoteMachineBackend,
+  isRemoteMachinesEnabled,
+} from "../orchestrator/project-settings.js";
 import {
   isFreshHeartbeat,
   isPeerBusy,
@@ -145,17 +168,28 @@ export function formatRemotePeerBadge(row: Pick<RegistryRow, "remote" | "machine
   return alias ? `[remote · ${alias}]` : "[remote]";
 }
 
-/** Resolve a copyable SSH attach command for a remote peer using configured `remote_machines`. */
+/** Resolve a copyable attach command for a remote peer (pure Rex when transport is `"rex"`, SSH only when `"ssh"`). */
 export function resolveRemoteAttachCommand(
   row: Pick<RegistryRow, "remote" | "machine" | "container" | "cwd">,
   machines?: readonly RemoteMachineRecord[],
+  globalBackend?: RemoteMachineTransport,
 ): string | null {
   if (row.remote !== true || !row.machine || !Array.isArray(machines) || machines.length === 0) {
     return null;
   }
   const machine = machines.find((m) => m.alias === row.machine);
   if (!machine) return null;
+  const effTransport = resolveEffectiveMachineTransport(
+    machine,
+    globalBackend ?? getRemoteMachineBackend(process.cwd()),
+  );
   try {
+    if (effTransport === "rex") {
+      return buildRexAttachPlan(machine, {
+        containerName: row.container?.trim() || undefined,
+        workspaceDir: row.cwd?.trim() || undefined,
+      }).command;
+    }
     return buildRemoteAttachCommand(machine, {
       containerName: row.container?.trim() || undefined,
       workspaceDir: row.cwd?.trim() || undefined,
@@ -283,6 +317,10 @@ export interface KillPlanEntry {
   remote?: boolean;
   /** Remote machine alias when `remote === true`. */
   machine?: string | null;
+  /** Transport used to manage this remote peer (`"ssh"` | `"rex"`). */
+  remoteTransport?: RemoteMachineTransport | null;
+  /** Rex block ID when `remoteTransport === "rex"`. */
+  rexBlockId?: string | null;
   /** Remote supervisor/container PID when `remote === true`. */
   remotePid?: number | null;
   /** Hub token ID to revoke when stopping a remote peer. */
@@ -426,6 +464,8 @@ export function planPeerKills(args: {
     container?: string | null;
     remote?: boolean;
     machine?: string | null;
+    remoteTransport?: RemoteMachineTransport | null;
+    rexBlockId?: string | null;
     remotePid?: number | null;
     wsTokenId?: string | null;
     stoppedAt?: string;
@@ -535,6 +575,12 @@ export function planPeerKills(args: {
             signalPid: null,
             remote: true,
             machine: record.machine.trim(),
+            ...(record.remoteTransport === "rex" || record.remoteTransport === "ssh"
+              ? { remoteTransport: record.remoteTransport }
+              : {}),
+            ...(typeof record.rexBlockId === "string" && record.rexBlockId.trim()
+              ? { rexBlockId: record.rexBlockId.trim() }
+              : {}),
             remotePid: typeof record.remotePid === "number" && Number.isInteger(record.remotePid) ? record.remotePid : null,
             ...(verifiedContainer ? { container: verifiedContainer } : {}),
             ...(typeof record.wsTokenId === "string" && record.wsTokenId ? { wsTokenId: record.wsTokenId } : {}),
@@ -2046,6 +2092,7 @@ export function sanitizeBundledPiConfigSettings(rawText: string): string {
       // Never sync host-only pool secrets/hashes or remote tokens into a remote peer's settings file.
       delete clean.remote_machines;
       delete clean.remote_machines_enabled;
+      delete clean.remote_machine_backend;
       delete clean.pi_ws_hub_token;
       delete clean.pi_ws_remote_token;
       delete clean.pi_ws_remote_url;
@@ -2122,6 +2169,10 @@ export interface RemotePodmanLaunchScriptOptions {
   piArgs: readonly string[];
   probeUrl: string;
   hubLeaseMs: number;
+  /** Extra flags appended to `podman run` (e.g. `--add-host=host.containers.internal:host-gateway` for Rex forward). */
+  extraPodmanFlags?: readonly string[];
+  /** When true (Rex persistent block), delete envFile immediately after `podman run -d`, follow logs, and exit with container exit code (no `nohup`). */
+  foregroundForRex?: boolean;
 }
 
 /**
@@ -2167,7 +2218,12 @@ export function buildRemotePodmanLaunchScript(opts: RemotePodmanLaunchScriptOpti
   const quotedAgentDir = shellQuotePosix(opts.agentDir);
   const quotedWorkspaceDir = shellQuotePosix(opts.workspaceDir);
 
-  return [
+  const extraFlagsLine =
+    opts.extraPodmanFlags && opts.extraPodmanFlags.length > 0
+      ? `set -- "$@" ${opts.extraPodmanFlags.map(shellQuotePosix).join(" ")}`
+      : null;
+
+  const baseLines = [
     "set -eu",
     `ENV_FILE=${shellQuotePosix(opts.envFile)}`,
     `trap 'rm -f -- "$ENV_FILE"' EXIT`,
@@ -2177,6 +2233,7 @@ export function buildRemotePodmanLaunchScript(opts: RemotePodmanLaunchScriptOpti
     `fi`,
     `podman rm -f -- ${quotedContainer} >/dev/null 2>&1 || true`,
     `set -- --init --cpus ${shellQuotePosix(String(opts.cpus))} --memory ${shellQuotePosix(opts.memory)} --pids-limit ${shellQuotePosix(String(opts.pidsLimit))}`,
+    ...(extraFlagsLine ? [extraFlagsLine] : []),
     `if [ "$(id -u)" -ne 0 ]; then`,
     `  set -- "$@" --userns=keep-id:uid=1000,gid=1000`,
     `else`,
@@ -2192,6 +2249,21 @@ export function buildRemotePodmanLaunchScript(opts: RemotePodmanLaunchScriptOpti
       `-w /workspace ${quotedImage} ` +
       `pi ${opts.piArgs.map(shellQuotePosix).join(" ")})`,
     `rm -f -- "$ENV_FILE"`,
+  ];
+
+  if (opts.foregroundForRex) {
+    return [
+      ...baseLines,
+      `podman logs -f "$CID" &`,
+      `LOG_PID=$!`,
+      `RC=$(podman wait "$CID" 2>/dev/null || echo 1)`,
+      `kill "$LOG_PID" 2>/dev/null || true`,
+      `exit "$RC"`,
+    ].join("\n");
+  }
+
+  return [
+    ...baseLines,
     // Arm detached orphan lease watchdog on the remote host to remove the container if hub stays unreachable past hubLeaseMs
     `WATCH_URL=${shellQuotePosix(opts.probeUrl)}`,
     `LEASE_SEC=$(( (${safeLeaseMs} + 999) / 1000 ))`,
@@ -2199,6 +2271,9 @@ export function buildRemotePodmanLaunchScript(opts: RemotePodmanLaunchScriptOpti
     `printf "REMOTE_PID=%s\\n" "$!"`,
   ].join("\n");
 }
+
+/** Active Rex `forward share` reverse tunnel handles keyed by `${project}::${cname}`. */
+const activeRexForwards = new Map<string, RexForwardHandle>();
 
 export interface SpawnRemotePeerArgs {
   cname: string;
@@ -2221,6 +2296,10 @@ export interface SpawnRemotePeerArgs {
   podmanMemory?: string;
   podmanPidsLimit?: number;
   remoteMachinesEnabled?: boolean;
+  /** Global `remote_machine_backend` fallback (`"ssh" | "rex"`). Overridden by `machine.transport` when set. */
+  remoteBackendTransport?: RemoteMachineTransport;
+  /** Optional local file/dir paths copied into remote workspace via `rex cp` (Rex transport only). */
+  workspaceExtras?: readonly string[];
   createdBy?: string | null;
   parentSessionId?: string | null;
   /** Injectable hooks for unit tests. */
@@ -2233,12 +2312,545 @@ export interface SpawnRemotePeerArgs {
     collectBundle?: (agentDir: string) => ConfigBundleManifest;
     syncBundle?: typeof syncConfigBundleToRemote;
     runSsh?: typeof runSshWithStdin;
+    rexDeps?: RexDeps;
+    startRexForward?: typeof startRexForwardShare;
+    resolveTargetPeerImage?: typeof resolveTargetPeerImageAsync;
   };
 }
 
 export type SpawnRemotePeerResult =
-  | { ok: true; pid: number | null; machine: string; attachCommand: string; message: string }
+  | {
+      ok: true;
+      pid: number | null;
+      machine: string;
+      transport?: RemoteMachineTransport;
+      rexBlockId?: string | null;
+      attachCommand: string;
+      message: string;
+    }
   | { ok: false; pid: null; message: string };
+
+/**
+ * Inspect live scrollback and process exit status of a Rex-supervised remote peer.
+ */
+export async function inspectRemotePeerViaRex(
+  machine: Pick<RemoteMachineRecord, "user" | "host" | "port">,
+  rexBlockId: string,
+  opts: { tailLines?: number } = {},
+  deps: RexDeps = {},
+): Promise<{
+  capture: RexCaptureResult;
+  process: RexProcessStatus | RexProcessStatusError;
+}> {
+  const [capture, proc] = await Promise.all([
+    rexCaptureBlock(machine, rexBlockId, { tailLines: opts.tailLines }, deps),
+    rexBlockProcessStatus(machine, rexBlockId, deps),
+  ]);
+  return { capture, process: proc };
+}
+
+/**
+ * Stage platform-safe config bundle locally and copy to `remoteAgentDir` strictly via `rex cp -r`.
+ * Strips host-only settings from `pi-config-settings.json` and enforces `0o600` on `auth.json`.
+ */
+async function syncConfigBundleViaRex(
+  machine: Pick<RemoteMachineRecord, "user" | "host" | "port">,
+  manifest: ConfigBundleManifest,
+  remoteAgentDir: string,
+  extraFiles: Array<{ relPath: string; content: Buffer | string; mode: number }>,
+  rexDeps: RexDeps,
+): Promise<void> {
+  const stageDir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-rex-cfg-"));
+  const payloadDir = path.join(stageDir, "agent");
+  fs.mkdirSync(payloadDir, { recursive: true, mode: 0o700 });
+  try {
+    for (const entry of manifest.files) {
+      const destPath = path.join(payloadDir, ...entry.relPath.split("/"));
+      fs.mkdirSync(path.dirname(destPath), { recursive: true, mode: 0o700 });
+      if (entry.relPath === "pi-config-settings.json") {
+        const raw = fs.readFileSync(entry.sourcePath, "utf8");
+        fs.writeFileSync(destPath, sanitizeBundledPiConfigSettings(raw), { mode: entry.mode });
+      } else {
+        fs.copyFileSync(entry.sourcePath, destPath);
+        try {
+          fs.chmodSync(destPath, entry.mode);
+        } catch {
+          /* ignore */
+        }
+      }
+    }
+    for (const extra of extraFiles) {
+      const destPath = path.join(payloadDir, ...extra.relPath.split("/"));
+      fs.mkdirSync(path.dirname(destPath), { recursive: true, mode: 0o700 });
+      fs.writeFileSync(destPath, extra.content, { mode: extra.mode });
+      try {
+        fs.chmodSync(destPath, extra.mode);
+      } catch {
+        /* ignore */
+      }
+    }
+
+    const prepRes = await rexExecScript(
+      machine,
+      `mkdir -p ${shellQuotePosix(path.posix.dirname(remoteAgentDir))} && chmod 700 ${shellQuotePosix(path.posix.dirname(remoteAgentDir))}`,
+      { label: "prepare-agent-dir" },
+      rexDeps,
+    );
+    if (!prepRes.ok) {
+      throw new Error(prepRes.error);
+    }
+
+    const cpRes = await rexCopyToRemote(machine, [payloadDir], path.posix.dirname(remoteAgentDir), { recursive: true }, rexDeps);
+    if (!cpRes.ok) {
+      throw new Error(cpRes.error);
+    }
+
+    const chmodRes = await rexExecScript(
+      machine,
+      `chmod 700 ${shellQuotePosix(remoteAgentDir)} && if [ -f ${shellQuotePosix(`${remoteAgentDir}/auth.json`)} ]; then chmod 600 ${shellQuotePosix(`${remoteAgentDir}/auth.json`)}; fi`,
+      { label: "chmod-agent-dir" },
+      rexDeps,
+    );
+    if (!chmodRes.ok) {
+      throw new Error(chmodRes.error);
+    }
+  } finally {
+    try {
+      fs.rmSync(stageDir, { recursive: true, force: true });
+    } catch {
+      /* ignore */
+    }
+  }
+}
+
+/**
+ * Spawn a supervised COMS peer on a remote machine strictly via the Rex server backend (#1928).
+ * NEVER silently falls back to SSH on any error or missing binary.
+ */
+async function spawnRemotePeerViaRex(
+  args: SpawnRemotePeerArgs,
+  machine: RemoteMachineRecord,
+  cname: string,
+  project: string,
+): Promise<SpawnRemotePeerResult> {
+  const rexDeps: RexDeps = { logger: remotePeerLog, ...(args.deps?.rexDeps ?? {}) };
+  let forwardHandle: RexForwardHandle | null = null;
+  const forwardKey = `${project}::${cname}`;
+
+  // Resolve content-hashed localhost/pi-peer:<hash> via resolveTargetPeerImageAsync() — NEVER hardcode :latest!
+  let podmanImage = (args.podmanImage || "").trim();
+  if (machine.backend === "podman" && !podmanImage) {
+    try {
+      const targetImg = await (args.deps?.resolveTargetPeerImage ?? resolveTargetPeerImageAsync)();
+      podmanImage = targetImg.tag;
+    } catch (err: unknown) {
+      return {
+        ok: false,
+        pid: null,
+        message: `Failed to resolve target Podman peer image for Rex launch on "${machine.alias}": ${err instanceof Error ? err.message : String(err)}`,
+      };
+    }
+  }
+
+  // Resolve hub connectivity: direct LAN URL if non-loopback, otherwise Rex `forward share` reverse tunnel.
+  const directHub = resolveHubProbeUrlForRemote({ bind: args.hubBind, port: args.hubPort });
+  let effectiveProbeUrl: string;
+  let effectiveWsPeerUrl: string;
+  let usedRexForward = false;
+
+  if (directHub.ok) {
+    effectiveProbeUrl = directHub.probeUrl;
+    effectiveWsPeerUrl = directHub.wsPeerUrl;
+  } else {
+    // First run both-ends Rex probe before trying `rex forward share` so missing binaries produce exact diagnostics.
+    const earlyProbe = await probeRemoteMachineViaRex(
+      machine,
+      `http://127.0.0.1:${args.hubPort}/api/health`,
+      { ...rexDeps, minPiVersion: MIN_PI_VERSION, podmanImage },
+    );
+    if (!earlyProbe.ok) {
+      return {
+        ok: false,
+        pid: null,
+        message: `Remote machine "${machine.alias}" Rex preflight failed:\n${earlyProbe.errors.join("\n")}`,
+      };
+    }
+    try {
+      const startForward = args.deps?.startRexForward ?? startRexForwardShare;
+      forwardHandle = await startForward(
+        machine,
+        args.hubPort,
+        { bindAddress: machine.backend === "podman" ? "*" : "127.0.0.1" },
+        rexDeps,
+      );
+      usedRexForward = true;
+      effectiveProbeUrl = machine.backend === "podman" ? forwardHandle.containerProbeUrl : forwardHandle.probeUrl;
+      effectiveWsPeerUrl = machine.backend === "podman" ? forwardHandle.containerWsPeerUrl : forwardHandle.wsPeerUrl;
+    } catch (err: unknown) {
+      return {
+        ok: false,
+        pid: null,
+        message: err instanceof Error ? err.message : String(err),
+      };
+    }
+  }
+
+  // If hub was directly reachable, run full Rex preflight (both-ends + remote tools + reverse hub).
+  if (!usedRexForward) {
+    const probeFn =
+      args.deps?.probeRemoteMachine ??
+      ((m: RemoteMachineRecord, url: string) =>
+        probeRemoteMachineViaRex(m, url, { ...rexDeps, minPiVersion: MIN_PI_VERSION, podmanImage }));
+    const probe = await probeFn(machine, effectiveProbeUrl);
+    if (!probe.ok) {
+      return {
+        ok: false,
+        pid: null,
+        message: `Remote machine "${machine.alias}" Rex preflight failed:\n${probe.errors.join("\n")}`,
+      };
+    }
+  }
+
+  const gitRes = (args.deps?.resolveGitSpec ?? resolveGitHttpsCloneSpec)(args.cwd);
+  if (!gitRes.ok) {
+    forwardHandle?.close();
+    return { ok: false, pid: null, message: gitRes.error };
+  }
+
+  const mintFn = args.deps?.mintToken ?? mintHubRemotePeerToken;
+  const revokeFn = args.deps?.revokeToken ?? revokeHubRemotePeerToken;
+  const minted = await mintFn(args.localHubHttpBaseUrl, {
+    machine: machine.alias,
+    label: `remote-rex:${machine.alias}:${cname}@${project}`,
+  });
+  if (!minted) {
+    forwardHandle?.close();
+    return {
+      ok: false,
+      pid: null,
+      message: `Failed to mint hub bearer token for remote peer "${cname}" on "${machine.alias}" (is pi-ws-server running?).`,
+    };
+  }
+
+  let launchedBlockId: string | null = null;
+  let launchedContainerName: string | null = null;
+  let absRemoteEnvFile = "";
+  let envFileWritten = false;
+
+  try {
+    const safeSlug = `${cname}@${project}`.replace(/[^A-Za-z0-9._@-]/g, "_");
+    const hubLeaseMs = Math.max(10_000, Math.floor(args.hubLeaseMs ?? DEFAULT_REMOTE_HUB_LEASE_MS));
+    const instanceId = randomUUID();
+    const containerName = machine.backend === "podman" ? buildPeerContainerName(project, cname) : null;
+
+    // 1. Resolve concrete remote $HOME via Rex
+    const homeRes = await rexExecScript(machine, 'printf "REMOTE_HOME=%s\\n" "$HOME"', { label: "resolve-home" }, rexDeps);
+    if (!homeRes.ok) {
+      throw new Error(homeRes.error);
+    }
+    const homeMatch = /REMOTE_HOME=(\/[^\r\n]*)/.exec(homeRes.stdout);
+    const remoteHome = homeMatch ? homeMatch[1]!.trim() : "";
+    if (!remoteHome || !remoteHome.startsWith("/")) {
+      throw new Error(`Could not resolve remote $HOME on "${machine.alias}" via Rex`);
+    }
+
+    const absRemoteBase = `${remoteHome}/.pi/remote-peers/${safeSlug}`;
+    const absRemoteAgentDir = `${absRemoteBase}/agent`;
+    const absRemoteWorkspace = `${absRemoteBase}/workspace`;
+    absRemoteEnvFile = `${absRemoteBase}/peer.env`;
+    const absRemoteAskpass = `${absRemoteBase}/git-askpass.sh`;
+
+    // 2. Collect & copy platform-safe config bundle (+ native runtime files) strictly via `rex cp`
+    const bundle = (args.deps?.collectBundle ?? collectPlatformSafeConfigBundle)(args.agentDir);
+    const extraFiles: Array<{ relPath: string; content: Buffer | string; mode: number }> = [];
+    if (machine.backend === "native") {
+      const here = path.dirname(fileURLToPath(import.meta.url));
+      const runtimeSyncFiles: Array<{ src: string; relPath: string; mode: number }> = [
+        { src: path.resolve(here, "..", "..", "scripts", "coms-peer-supervisor.mjs"), relPath: "_runtime/scripts/coms-peer-supervisor.mjs", mode: 0o700 },
+        { src: path.resolve(here, "..", "..", "scripts", "podman-peer-image.mjs"), relPath: "_runtime/scripts/podman-peer-image.mjs", mode: 0o644 },
+        { src: path.resolve(here, "..", "shared", "logger-core.mjs"), relPath: "_runtime/extensions/shared/logger-core.mjs", mode: 0o644 },
+        { src: path.resolve(here, "..", "shared", "install-logger.mjs"), relPath: "_runtime/extensions/shared/install-logger.mjs", mode: 0o644 },
+        { src: path.resolve(here, "..", "shared", "pi-agent-dir-parser.mjs"), relPath: "_runtime/extensions/shared/pi-agent-dir-parser.mjs", mode: 0o644 },
+      ];
+      for (const item of runtimeSyncFiles) {
+        if (fs.existsSync(item.src)) {
+          extraFiles.push({ relPath: item.relPath, content: fs.readFileSync(item.src), mode: item.mode });
+        }
+      }
+    }
+    await syncConfigBundleViaRex(machine, bundle, absRemoteAgentDir, extraFiles, rexDeps);
+
+    // 3. Provision 0o600 peer.env via `rex cp` (NEVER via `rex --env` or CLI argv!)
+    const githubOrigin = isGitHubHttpsUrl(gitRes.spec.httpsUrl);
+    const githubToken = githubOrigin.ok ? (args.deps?.resolveGithubToken ?? resolveGithubTokenFromHost)() : "";
+    const effectiveAgentDir = machine.backend === "podman" ? PODMAN_CONTAINER_AGENT_DIR : absRemoteAgentDir;
+    const envEntries: Array<readonly [string, string]> = [
+      ["PI_WS_REMOTE_URL", effectiveWsPeerUrl],
+      ["PI_WS_REMOTE_TOKEN", minted.token],
+      ["PI_WS_URL", effectiveWsPeerUrl],
+      ["PI_WS_TOKEN", minted.token],
+      ["PI_WS_HUB_LEASE_MS", String(hubLeaseMs)],
+      ["PI_COMS_SUPERVISED_PEER", "1"],
+      ["PI_COMS_SUPERVISED", "1"],
+      ["PI_COMS_INSTANCE_ID", instanceId],
+      ["PI_PEER_CNAME", cname],
+      ["PI_PEER_PROJECT", project],
+      ["PI_CODING_AGENT_DIR", effectiveAgentDir],
+    ];
+    const cleanedPurpose = args.purpose?.replace(/[\r\n\0]+/g, " ").trim();
+    if (cleanedPurpose) envEntries.push(["PI_PEER_PURPOSE", cleanedPurpose]);
+    if (githubOrigin.ok && githubToken) envEntries.push(["GITHUB_TOKEN", githubToken]);
+    if (containerName) {
+      envEntries.push(["PI_COMS_CONTAINER_NAME", containerName]);
+      envEntries.push(["PI_PODMAN_PEER", "1"]);
+    }
+    const envFileContent = formatPodmanEnvFile(envEntries);
+
+    const localEnvDir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-rex-env-"));
+    const localEnvFile = path.join(localEnvDir, "peer.env");
+    try {
+      fs.writeFileSync(localEnvFile, envFileContent, { mode: 0o600 });
+      try {
+        fs.chmodSync(localEnvFile, 0o600);
+      } catch {
+        /* ignore */
+      }
+      const cpEnvRes = await rexCopyToRemote(machine, [localEnvFile], absRemoteEnvFile, {}, rexDeps);
+      if (!cpEnvRes.ok) {
+        throw new Error(cpEnvRes.error);
+      }
+      envFileWritten = true;
+    } finally {
+      try {
+        fs.rmSync(localEnvDir, { recursive: true, force: true });
+      } catch {
+        /* ignore */
+      }
+    }
+
+    // 4. Clone/refresh git repo via Rex + copy optional workspaceExtras via `rex cp`
+    const refreshBranchCmd = gitRes.spec.branch
+      ? `  git -C ${shellQuotePosix(absRemoteWorkspace)} checkout -B ${shellQuotePosix(gitRes.spec.branch)} FETCH_HEAD`
+      : `  git -C ${shellQuotePosix(absRemoteWorkspace)} checkout --detach FETCH_HEAD`;
+    const askpassBlock =
+      githubOrigin.ok && githubOrigin.host && githubToken
+        ? [
+            `if [ -n "\${GITHUB_TOKEN:-}" ]; then`,
+            `  umask 077`,
+            `  printf '#!/bin/sh\\ncase "$1" in *${githubOrigin.host}*) case "$1" in *Username*) echo x-access-token;; *) printf "%%s\\\\n" "$GITHUB_TOKEN";; esac;; *) exit 1;; esac\\n' > ${shellQuotePosix(absRemoteAskpass)}`,
+            `  chmod 700 ${shellQuotePosix(absRemoteAskpass)}`,
+            `  export GIT_ASKPASS=${shellQuotePosix(absRemoteAskpass)}`,
+            `fi`,
+          ]
+        : [];
+    const cloneScript = [
+      "set -eu",
+      `chmod 600 ${shellQuotePosix(absRemoteEnvFile)}`,
+      ...buildPosixLoadEnvFileLines(absRemoteEnvFile),
+      "export GIT_TERMINAL_PROMPT=0",
+      ...askpassBlock,
+      `cleanup() { rm -f ${shellQuotePosix(absRemoteAskpass)}; }`,
+      "trap cleanup EXIT",
+      `if [ -d ${shellQuotePosix(`${absRemoteWorkspace}/.git`)} ]; then`,
+      `  git -C ${shellQuotePosix(absRemoteWorkspace)} remote set-url origin ${shellQuotePosix(gitRes.spec.httpsUrl)}`,
+      `  git -C ${shellQuotePosix(absRemoteWorkspace)} fetch --depth 1 origin ${shellQuotePosix(gitRes.spec.branch || "HEAD")}`,
+      refreshBranchCmd,
+      `  git -C ${shellQuotePosix(absRemoteWorkspace)} reset --hard FETCH_HEAD`,
+      "else",
+      `  rm -rf ${shellQuotePosix(absRemoteWorkspace)}`,
+      `  git clone --depth 1 ${gitRes.spec.branch ? `--branch ${shellQuotePosix(gitRes.spec.branch)} ` : ""}${shellQuotePosix(gitRes.spec.httpsUrl)} ${shellQuotePosix(absRemoteWorkspace)}`,
+      "fi",
+    ].join("\n");
+    const cloneRes = await rexExecScript(machine, cloneScript, { label: `clone-${cname}`, timeoutMs: 120_000 }, rexDeps);
+    if (!cloneRes.ok) {
+      throw new Error(cloneRes.error);
+    }
+
+    if (args.workspaceExtras && args.workspaceExtras.length > 0) {
+      const existingExtras = args.workspaceExtras.filter((p) => typeof p === "string" && p.trim().length > 0);
+      if (existingExtras.length > 0) {
+        const cpExtras = await rexCopyToRemote(machine, existingExtras, absRemoteWorkspace, { recursive: true }, rexDeps);
+        if (!cpExtras.ok) {
+          throw new Error(cpExtras.error);
+        }
+      }
+    }
+
+    // 5. Launch remote peer in a persistent Rex block (`--focus=false --keep-open --json`), deleting peer.env immediately
+    let launchScript: string;
+    if (machine.backend === "podman") {
+      const cpus = args.podmanCpus ?? 4;
+      const memory = args.podmanMemory || "4g";
+      const pidsLimit = args.podmanPidsLimit ?? 512;
+      const piArgs = ["--mode", "rpc", "--coms", "--cname", cname, "--project", project];
+      if (args.provider && args.model) {
+        piArgs.push("--provider", args.provider, "--model", args.model);
+      }
+      launchScript = buildRemotePodmanLaunchScript({
+        containerName: containerName!,
+        podmanImage,
+        cpus,
+        memory,
+        pidsLimit,
+        envFile: absRemoteEnvFile,
+        workspaceDir: absRemoteWorkspace,
+        agentDir: absRemoteAgentDir,
+        piArgs,
+        probeUrl: effectiveProbeUrl,
+        hubLeaseMs,
+        extraPodmanFlags: usedRexForward ? ["--add-host=host.containers.internal:host-gateway"] : [],
+        foregroundForRex: true,
+      });
+      launchedContainerName = containerName;
+    } else {
+      const supArgs = [
+        cname,
+        "--project",
+        project,
+        "--cwd",
+        absRemoteWorkspace,
+        "--agent-dir",
+        absRemoteAgentDir,
+        "--hub-lease-ms",
+        String(hubLeaseMs),
+      ];
+      if (cleanedPurpose) supArgs.push("--purpose", cleanedPurpose);
+      if (args.provider && args.model) supArgs.push("--provider", args.provider, "--model", args.model);
+      const absSyncedSup = `${absRemoteAgentDir}/_runtime/scripts/coms-peer-supervisor.mjs`;
+      launchScript = [
+        "set -eu",
+        `ENV_FILE=${shellQuotePosix(absRemoteEnvFile)}`,
+        `trap 'rm -f -- "$ENV_FILE"' EXIT`,
+        ...buildPosixLoadEnvFileLines(absRemoteEnvFile),
+        `rm -f -- "$ENV_FILE"`,
+        `if ! [ -f ${shellQuotePosix(absSyncedSup)} ]; then`,
+        `  printf 'Synced supervisor %s not found on remote host\\n' ${shellQuotePosix(absSyncedSup)} >&2`,
+        `  exit 1`,
+        `fi`,
+        `exec node ${shellQuotePosix(absSyncedSup)} ${supArgs.map(shellQuotePosix).join(" ")}`,
+      ].join("\n");
+    }
+
+    const runRes = await rexRunBlock(
+      machine,
+      ["/bin/sh", "-c", launchScript],
+      {
+        focus: false,
+        keepOpen: true,
+        label: `pi-peer:${cname}@${project}`,
+        shell: "none",
+      },
+      rexDeps,
+    );
+    if (!runRes.ok) {
+      throw new Error(runRes.error);
+    }
+    launchedBlockId = runRes.blockId;
+    envFileWritten = false;
+
+    if (forwardHandle) {
+      activeRexForwards.get(forwardKey)?.close();
+      activeRexForwards.set(forwardKey, forwardHandle);
+    }
+
+    const attachPlan = buildRexAttachPlan(machine, {
+      ...(containerName ? { containerName } : { workspaceDir: absRemoteWorkspace }),
+      env: rexDeps.env,
+    });
+
+    // 6. Persist host-side supervision record with Rex block ID & transport
+    fs.mkdirSync(args.peersDir, { recursive: true, mode: 0o700 });
+    const recordPath = path.join(args.peersDir, `${cname}@${project}.json`);
+    const supervisionRecord: SupervisionRecord = {
+      cname,
+      project,
+      cwd: absRemoteWorkspace,
+      sourceCwd: args.cwd,
+      purpose: cleanedPurpose || "",
+      provider: args.provider ?? null,
+      model: args.model ?? null,
+      instanceId,
+      remote: true,
+      machine: machine.alias,
+      remoteBackend: machine.backend,
+      remoteTransport: "rex",
+      rexBlockId: runRes.blockId,
+      remotePid: null,
+      remoteWorkspace: absRemoteWorkspace,
+      ...(containerName ? { container: containerName } : {}),
+      ...(podmanImage ? { image: podmanImage } : {}),
+      wsTokenId: minted.tokenId,
+      attachCommand: attachPlan.command,
+      createdBy: args.createdBy ?? "agent",
+      ...(args.parentSessionId ? { parentSessionId: args.parentSessionId } : {}),
+      startedAt: new Date().toISOString(),
+    };
+    fs.writeFileSync(recordPath, `${JSON.stringify(supervisionRecord, null, 2)}\n`, { mode: 0o600 });
+
+    remotePeerLog.info("remote_peer_spawned_rex", {
+      cname,
+      project,
+      machine: machine.alias,
+      backend: machine.backend,
+      rexBlockId: runRes.blockId,
+      container: containerName,
+      podmanImage: podmanImage || null,
+      usedRexForward,
+      hubLeaseMs,
+      configFilesSynced: bundle.files.length,
+    });
+
+    return {
+      ok: true,
+      pid: null,
+      machine: machine.alias,
+      transport: "rex",
+      rexBlockId: runRes.blockId,
+      attachCommand: attachPlan.command,
+      message:
+        `Spawned remote peer "${cname}" on "${machine.alias}" via Rex (${machine.backend}, block ${runRes.blockId}, lease ${Math.round(hubLeaseMs / 1000)}s). ` +
+        `Attach: ${attachPlan.command}`,
+    };
+  } catch (err: unknown) {
+    try {
+      await revokeFn(args.localHubHttpBaseUrl, minted.tokenId);
+    } catch {
+      /* best-effort */
+    }
+    if (launchedBlockId) {
+      await rexCloseBlock(machine, launchedBlockId, { sendCtrlC: true }, rexDeps).catch(() => {});
+    }
+    if (launchedContainerName && isValidPeerContainerName(launchedContainerName)) {
+      await rexExecScript(
+        machine,
+        `podman rm -f -- ${shellQuotePosix(launchedContainerName)} >/dev/null 2>&1 || true`,
+        { label: "cleanup-container", captureOutput: false },
+        rexDeps,
+      ).catch(() => {});
+    }
+    if (envFileWritten && absRemoteEnvFile) {
+      await rexExecScript(
+        machine,
+        `rm -f -- ${shellQuotePosix(absRemoteEnvFile)} >/dev/null 2>&1 || true`,
+        { label: "cleanup-env", captureOutput: false },
+        rexDeps,
+      ).catch(() => {});
+    }
+    forwardHandle?.close();
+    const detail = err instanceof Error ? err.message : String(err);
+    remotePeerLog.error("remote_peer_spawn_rex_failed", {
+      cname,
+      project,
+      machine: machine.alias,
+      error: detail,
+    });
+    return {
+      ok: false,
+      pid: null,
+      message: `Remote peer spawn via Rex on "${machine.alias}" failed:\n${detail}`,
+    };
+  }
+}
 
 /**
  * Spawn a supervised COMS peer on a configured remote machine (`podman` or `native`) over SSH `-F /dev/null`:
@@ -2312,9 +2924,16 @@ export async function spawnRemoteSupervisedPeer(args: SpawnRemotePeerArgs): Prom
     return { ok: false, pid: null, message: limitCheck.message };
   }
 
-  // Reserve an in-flight slot atomically before any async SSH/network I/O.
+  // Reserve an in-flight slot atomically before any async SSH/Rex/network I/O.
   inFlightRemoteSpawns.set(machine.alias, inFlightCount + 1);
   try {
+    const globalBackend = args.remoteBackendTransport ?? getRemoteMachineBackend(args.cwd);
+    const effectiveTransport = resolveEffectiveMachineTransport(machine, globalBackend);
+    if (effectiveTransport === "rex") {
+      // Strict zero silent fallback: route 100% through Rex and never fall back to SSH.
+      return await spawnRemotePeerViaRex(args, machine, cname, project);
+    }
+
     const hubTarget = resolveHubProbeUrlForRemote({ bind: args.hubBind, port: args.hubPort });
     if (!hubTarget.ok) {
       return { ok: false, pid: null, message: hubTarget.error };
@@ -2585,6 +3204,7 @@ export async function spawnRemoteSupervisedPeer(args: SpawnRemotePeerArgs): Prom
         remote: true,
         machine: machine.alias,
         remoteBackend: machine.backend,
+        remoteTransport: "ssh",
         remotePid,
         remoteWorkspace: absRemoteWorkspace,
         ...(containerName ? { container: containerName } : {}),
@@ -2658,8 +3278,9 @@ export async function spawnRemoteSupervisedPeer(args: SpawnRemotePeerArgs): Prom
 }
 
 /**
- * Cleanly terminate a remote peer over SSH `-F /dev/null` (`podman rm -f` or remote supervisor `kill -TERM`)
- * and revoke its hub bearer token.
+ * Cleanly terminate a remote peer over Rex (`send-key ctrl+c` + `block close`) or SSH `-F /dev/null`
+ * (`podman rm -f` or remote supervisor `kill -TERM`) and revoke its hub bearer token.
+ * Strict zero silent fallback: Rex peers NEVER fall back to SSH on error.
  */
 export async function killRemoteSupervisedPeer(
   entry: KillPlanEntry,
@@ -2667,11 +3288,20 @@ export async function killRemoteSupervisedPeer(
   opts: {
     localHubHttpBaseUrl?: string | null;
     peersDir?: string;
+    globalBackend?: RemoteMachineTransport;
+    rexDeps?: RexDeps;
     execFileFn?: (file: string, args: readonly string[], execOpts?: { timeout?: number }) => Promise<unknown>;
     revokeTokenFn?: typeof revokeHubRemotePeerToken;
   } = {},
 ): Promise<boolean> {
   let stopped = false;
+
+  const forwardKey = `${entry.project}::${entry.name}`;
+  const activeForward = activeRexForwards.get(forwardKey);
+  if (activeForward) {
+    activeForward.close();
+    activeRexForwards.delete(forwardKey);
+  }
 
   if (entry.wsTokenId && opts.localHubHttpBaseUrl) {
     try {
@@ -2683,30 +3313,72 @@ export async function killRemoteSupervisedPeer(
   }
 
   if (machine) {
-    const execFn =
-      opts.execFileFn ??
-      ((file: string, args: readonly string[], execOpts?: { timeout?: number }) =>
-        execFileAsync(file, [...args], { timeout: execOpts?.timeout ?? 15_000 }));
+    const effectiveTransport: RemoteMachineTransport =
+      entry.remoteTransport === "rex" || entry.remoteTransport === "ssh"
+        ? entry.remoteTransport
+        : resolveEffectiveMachineTransport(machine, opts.globalBackend ?? "ssh");
     const validContainer = entry.container && isValidPeerContainerName(entry.container) ? entry.container : null;
-    let remoteCmd = "";
-    if (validContainer) {
-      remoteCmd = `podman rm -f -- ${shellQuotePosix(validContainer)}`;
-    } else if (typeof entry.remotePid === "number" && Number.isInteger(entry.remotePid) && entry.remotePid > 0) {
-      remoteCmd = `kill -TERM ${entry.remotePid} 2>/dev/null || true`;
-    }
-    if (remoteCmd) {
-      try {
-        await execFn("ssh", [...buildSshBaseArgs(machine), formatSshDestination(machine), remoteCmd], {
-          timeout: 15_000,
-        });
-        stopped = true;
-      } catch (err: unknown) {
-        remotePeerLog.warn("remote_peer_ssh_kill_failed", {
-          name: entry.name,
-          project: entry.project,
-          machine: machine.alias,
-          error: err instanceof Error ? err.message : String(err),
-        });
+
+    if (effectiveTransport === "rex") {
+      const rexDeps: RexDeps = { logger: remotePeerLog, ...(opts.rexDeps ?? {}) };
+      if (entry.rexBlockId) {
+        const closeRes = await rexCloseBlock(machine, entry.rexBlockId, { sendCtrlC: true }, rexDeps);
+        if (closeRes.ok) {
+          stopped = true;
+        } else {
+          remotePeerLog.warn("remote_peer_rex_kill_failed", {
+            name: entry.name,
+            project: entry.project,
+            machine: machine.alias,
+            rexBlockId: entry.rexBlockId,
+            error: closeRes.error ?? closeRes.stderr,
+          });
+        }
+      }
+      if (validContainer) {
+        const rmRes = await rexExecScript(
+          machine,
+          `podman rm -f -- ${shellQuotePosix(validContainer)}`,
+          { label: `kill-${entry.name}`, captureOutput: false },
+          rexDeps,
+        );
+        if (rmRes.ok) {
+          stopped = true;
+        } else {
+          remotePeerLog.warn("remote_peer_rex_podman_rm_failed", {
+            name: entry.name,
+            project: entry.project,
+            machine: machine.alias,
+            container: validContainer,
+            error: rmRes.error,
+          });
+        }
+      }
+    } else {
+      const execFn =
+        opts.execFileFn ??
+        ((file: string, args: readonly string[], execOpts?: { timeout?: number }) =>
+          execFileAsync(file, [...args], { timeout: execOpts?.timeout ?? 15_000 }));
+      let remoteCmd = "";
+      if (validContainer) {
+        remoteCmd = `podman rm -f -- ${shellQuotePosix(validContainer)}`;
+      } else if (typeof entry.remotePid === "number" && Number.isInteger(entry.remotePid) && entry.remotePid > 0) {
+        remoteCmd = `kill -TERM ${entry.remotePid} 2>/dev/null || true`;
+      }
+      if (remoteCmd) {
+        try {
+          await execFn("ssh", [...buildSshBaseArgs(machine), formatSshDestination(machine), remoteCmd], {
+            timeout: 15_000,
+          });
+          stopped = true;
+        } catch (err: unknown) {
+          remotePeerLog.warn("remote_peer_ssh_kill_failed", {
+            name: entry.name,
+            project: entry.project,
+            machine: machine.alias,
+            error: err instanceof Error ? err.message : String(err),
+          });
+        }
       }
     }
   }

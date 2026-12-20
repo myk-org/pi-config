@@ -18,6 +18,7 @@ import {
   clearSettingsCache,
   ensurePiWsHubToken,
   getPiWsHubToken,
+  getRemoteMachineBackend,
   getSetting,
   isRemoteMachinesEnabled,
   updateSetting,
@@ -27,12 +28,14 @@ import { MIN_PI_VERSION } from "../../extensions/shared/pi-version.ts";
 import {
   DEFAULT_REMOTE_MAX_PEERS,
   DEFAULT_SSH_PORT,
+  buildRemoteAttachCommand,
   mintRemoteMachineToken,
   normalizeRemoteMachineEntry,
   normalizeRemoteMachinesList,
   probeRemoteMachine,
   provisionRemoteHubConfig,
   redactRemoteMachine,
+  resolveEffectiveMachineTransport,
   resolveHubProbeUrlForRemote,
   validateRemoteMachineAlias,
   verifyMachineSourceIp,
@@ -42,8 +45,24 @@ import {
   type RedactedRemoteMachineRecord,
   type RemoteMachineProbeResult,
   type RemoteMachineRecord,
+  type RemoteMachineTransport,
 } from "../../extensions/shared/remote-machines.ts";
+import {
+  buildRexAttachPlan,
+  buildRexRecommendation,
+  executeRexAttach,
+  formatRexSshTarget,
+  probeLocalRex,
+  probeRemoteMachineViaRex,
+  probeRexBothEnds,
+  provisionRemoteHubConfigViaRex,
+  rexBlockProcessStatus,
+  rexCaptureBlock,
+  type RexDeps,
+  type RexRecommendation,
+} from "../../extensions/shared/rex-remote.ts";
 import type { WsHubRpcRequestMessage } from "../../extensions/shared/ws-hub-protocol.ts";
+import { resolveTargetPeerImageAsync } from "../podman-peer-image.mjs";
 import type { WsHubDomainHandler, WsHubHttpContext, WsHubRpcContext } from "./hub.ts";
 import type { SessionsDomainHandler } from "./sessions-handler.ts";
 
@@ -51,6 +70,7 @@ const log = createLogger("pi-ws-machines");
 
 export interface MachineListEntry extends RedactedRemoteMachineRecord {
   activePeers: number;
+  effectiveTransport: RemoteMachineTransport;
 }
 
 export interface MachinesHandlerOptions {
@@ -65,10 +85,18 @@ export interface MachinesHandlerOptions {
   loadMachines?: () => RemoteMachineRecord[];
   /** Optional custom writer (tests). Defaults to global `remote_machines` setting via `updateSetting`. */
   saveMachines?: (machines: RemoteMachineRecord[]) => { ok: true } | { ok: false; error: string };
-  /** Optional override for `probeRemoteMachine` (tests). */
+  /** Optional override for `probeRemoteMachine` (SSH, tests). */
   probeMachineFn?: (machine: RemoteMachineRecord, hubProbeUrl: string) => Promise<RemoteMachineProbeResult>;
-  /** Optional override for `provisionRemoteHubConfig` (tests). */
+  /** Optional override for `probeRemoteMachineViaRex` (Rex, tests). */
+  probeRexMachineFn?: (machine: RemoteMachineRecord, hubProbeUrl: string) => Promise<RemoteMachineProbeResult>;
+  /** Optional override for `provisionRemoteHubConfig` (SSH, tests). */
   provisionMachineFn?: (
+    machine: RemoteMachineRecord,
+    hubWsUrl: string,
+    hubToken: string,
+  ) => Promise<ProvisionRemoteHubConfigResult>;
+  /** Optional override for `provisionRemoteHubConfigViaRex` (Rex, tests). */
+  provisionRexMachineFn?: (
     machine: RemoteMachineRecord,
     hubWsUrl: string,
     hubToken: string,
@@ -80,11 +108,19 @@ export interface MachinesHandlerOptions {
   lookupHostIps?: (host: string) => Promise<string[]>;
   /** Optional feature-gate override (tests). Defaults to `remote_machines_enabled` setting. */
   isEnabled?: () => boolean;
+  /** Optional backend override (tests). Defaults to global `remote_machine_backend` setting. */
+  getBackend?: () => RemoteMachineTransport;
+  /** Optional injectable Rex runner/env deps (tests). */
+  rexDeps?: RexDeps;
+  /** Optional override for `resolveTargetPeerImageAsync` when probing Podman machines via Rex (tests). */
+  resolveTargetPeerImage?: typeof resolveTargetPeerImageAsync;
 }
 
 export interface MachinesDomainHandler extends WsHubDomainHandler {
   readonly domain: "machines";
   isEnabled(): boolean;
+  getBackend(): RemoteMachineTransport;
+  getRexRecommendation(): RexRecommendation | null;
   getMachines(): RemoteMachineRecord[];
   listMachines(opts?: { remoteCaller?: boolean }): MachineListEntry[];
   getHubToken(): string;
@@ -155,14 +191,51 @@ async function defaultLookupHostIps(host: string): Promise<string[]> {
 export function createMachinesHandler(opts: MachinesHandlerOptions = {}): MachinesDomainHandler {
   const loadMachines = opts.loadMachines ?? defaultLoadMachines;
   const saveMachines = opts.saveMachines ?? defaultSaveMachines;
+  const rexDeps: RexDeps = { logger: log, ...(opts.rexDeps ?? {}) };
   const probeFn =
     opts.probeMachineFn ??
     ((machine: RemoteMachineRecord, hubProbeUrl: string) =>
       probeRemoteMachine(machine, hubProbeUrl, { minPiVersion: MIN_PI_VERSION, logger: log }));
+  const resolvePeerImageFn = opts.resolveTargetPeerImage ?? resolveTargetPeerImageAsync;
+  const probeRexFn =
+    opts.probeRexMachineFn ??
+    (async (machine: RemoteMachineRecord, hubProbeUrl: string) => {
+      let podmanImage: string | undefined;
+      if (machine.backend === "podman") {
+        try {
+          const targetImg = await resolvePeerImageFn();
+          podmanImage = targetImg.tag;
+        } catch (err: unknown) {
+          const detail = err instanceof Error ? err.message : String(err);
+          return {
+            ok: false,
+            alias: machine.alias,
+            backend: machine.backend,
+            transport: "rex" as const,
+            sshOk: false,
+            backendOk: false,
+            reverseHubOk: false,
+            hubProbeUrl,
+            versions: {},
+            errors: [`Failed to resolve content-hashed Podman peer image for Rex probe on "${machine.alias}": ${detail}`],
+            latencyMs: 0,
+          };
+        }
+      }
+      return await probeRemoteMachineViaRex(machine, hubProbeUrl, {
+        ...rexDeps,
+        minPiVersion: MIN_PI_VERSION,
+        ...(podmanImage ? { podmanImage } : {}),
+      });
+    });
   const provisionFn =
     opts.provisionMachineFn ??
     ((machine: RemoteMachineRecord, hubWsUrl: string, hubToken: string) =>
       provisionRemoteHubConfig(machine, hubWsUrl, hubToken, { logger: log }));
+  const provisionRexFn =
+    opts.provisionRexMachineFn ??
+    ((machine: RemoteMachineRecord, hubWsUrl: string, hubToken: string) =>
+      provisionRemoteHubConfigViaRex(machine, hubWsUrl, hubToken, rexDeps));
   const loadHubTokenFn =
     opts.loadHubToken ??
     (() => {
@@ -179,6 +252,21 @@ export function createMachinesHandler(opts: MachinesHandlerOptions = {}): Machin
       clearSettingsCache();
       return isRemoteMachinesEnabled(process.cwd());
     });
+  const getBackendFn =
+    opts.getBackend ??
+    (() => {
+      clearSettingsCache();
+      return getRemoteMachineBackend(process.cwd());
+    });
+
+  function getRexRecommendation(): RexRecommendation | null {
+    const enabled = isEnabledFn();
+    const backend = getBackendFn();
+    if (!enabled || backend !== "ssh") return null;
+    const machines = loadMachines();
+    const sampleTarget = machines.length > 0 ? formatRexSshTarget(machines[0]!) : null;
+    return buildRexRecommendation({ enabled, backend, target: sampleTarget });
+  }
 
   function resolveHubWsUrl(): { ok: true; wsUrl: string } | { ok: false; error: string } {
     const bind = opts.getHubBind?.() ?? "127.0.0.1";
@@ -196,6 +284,10 @@ export function createMachinesHandler(opts: MachinesHandlerOptions = {}): Machin
     const wsTarget = resolveHubWsUrl();
     if (!wsTarget.ok) {
       return { ok: false, error: wsTarget.error };
+    }
+    const effTransport = resolveEffectiveMachineTransport(machine, getBackendFn());
+    if (effTransport === "rex") {
+      return await provisionRexFn(machine, wsTarget.wsUrl, token);
     }
     return await provisionFn(machine, wsTarget.wsUrl, token);
   }
@@ -308,9 +400,11 @@ export function createMachinesHandler(opts: MachinesHandlerOptions = {}): Machin
   function listMachines(listOpts: { remoteCaller?: boolean } = {}): MachineListEntry[] {
     const machines = loadMachines();
     const peerCounts = countActivePeersByMachine();
+    const globalBackend = getBackendFn();
     return machines.map((m) => ({
       ...redactRemoteMachine(m, { remoteCaller: listOpts.remoteCaller }),
       activePeers: peerCounts.get(m.alias) ?? 0,
+      effectiveTransport: resolveEffectiveMachineTransport(m, globalBackend),
     }));
   }
 
@@ -453,6 +547,8 @@ export function createMachinesHandler(opts: MachinesHandlerOptions = {}): Machin
     domain: "machines",
 
     isEnabled: () => isEnabledFn(),
+    getBackend: () => getBackendFn(),
+    getRexRecommendation,
 
     getMachines(): RemoteMachineRecord[] {
       return loadMachines();
@@ -472,17 +568,23 @@ export function createMachinesHandler(opts: MachinesHandlerOptions = {}): Machin
       if (!enabled) {
         enforceDisabledIfNeeded();
       }
+      const backend = getBackendFn();
+      const rexRecommendation = getRexRecommendation();
       const isRemote = ctx.remoteCaller || ctx.isLoopback === false;
       const machines = listMachines({ remoteCaller: isRemote });
       const wsRes = resolveHubWsUrl();
+      const inRex = Boolean((rexDeps.env ?? process.env).REX_BLOCK?.trim());
       return {
         enabled,
+        backend,
+        rexRecommendation,
         count: machines.length,
         machines,
         ...(!isRemote
           ? {
               ...(enabled ? { hubToken: loadHubTokenFn() } : {}),
               hubWsUrl: wsRes.ok ? wsRes.wsUrl : null,
+              inRex,
             }
           : {}),
       };
@@ -499,15 +601,21 @@ export function createMachinesHandler(opts: MachinesHandlerOptions = {}): Machin
       if (!enabled) {
         enforceDisabledIfNeeded();
       }
+      const backend = getBackendFn();
+      const rexRecommendation = getRexRecommendation();
       const isRemote = ctx.remoteCaller || ctx.isLoopback === false;
       const wsRes = resolveHubWsUrl();
+      const inRex = Boolean((rexDeps.env ?? process.env).REX_BLOCK?.trim());
       sendJson(res, 200, {
         enabled,
+        backend,
+        rexRecommendation,
         machines: listMachines({ remoteCaller: isRemote }),
         ...(!isRemote
           ? {
               ...(enabled ? { hubToken: loadHubTokenFn() } : {}),
               hubWsUrl: wsRes.ok ? wsRes.wsUrl : null,
+              inRex,
             }
           : {}),
       });
@@ -524,15 +632,21 @@ export function createMachinesHandler(opts: MachinesHandlerOptions = {}): Machin
           if (!enabled) {
             enforceDisabledIfNeeded();
           }
+          const backend = getBackendFn();
+          const rexRecommendation = getRexRecommendation();
           const isRemote = ctx.remoteCaller || ctx.isLoopback === false;
           const wsRes = resolveHubWsUrl();
+          const inRex = Boolean((rexDeps.env ?? process.env).REX_BLOCK?.trim());
           return {
             enabled,
+            backend,
+            rexRecommendation,
             machines: listMachines({ remoteCaller: isRemote }),
             ...(!isRemote
               ? {
                   ...(enabled ? { hubToken: loadHubTokenFn() } : {}),
                   hubWsUrl: wsRes.ok ? wsRes.wsUrl : null,
+                  inRex,
                 }
               : {}),
           };
@@ -566,7 +680,149 @@ export function createMachinesHandler(opts: MachinesHandlerOptions = {}): Machin
           const port = opts.getHubPort?.() ?? 19192;
           const probeTarget = resolveHubProbeUrlForRemote({ bind, port });
           const hubProbeUrl = probeTarget.ok ? probeTarget.probeUrl : `http://${bind}:${port}/api/health`;
+          const effTransport = resolveEffectiveMachineTransport(machine, getBackendFn());
+          if (effTransport === "rex") {
+            return await probeRexFn(machine, hubProbeUrl);
+          }
           return await probeFn(machine, hubProbeUrl);
+        }
+
+        case "set_transport":
+        case "machines.set_transport": {
+          assertMachinesEnabled("machines.set_transport");
+          assertTrustedCaller(ctx, "machines.set_transport");
+          const aliasCheck = validateRemoteMachineAlias(p.alias);
+          if (!aliasCheck.ok) {
+            throw makeRpcError("invalid_request", aliasCheck.error);
+          }
+          const rawTransport = p.transport;
+          let nextTransport: RemoteMachineTransport | undefined;
+          if (rawTransport !== undefined && rawTransport !== null && rawTransport !== "") {
+            if (rawTransport !== "ssh" && rawTransport !== "rex") {
+              throw makeRpcError("invalid_request", 'transport must be "ssh", "rex", or null');
+            }
+            nextTransport = rawTransport;
+          }
+          const current = loadMachines();
+          const idx = current.findIndex((m) => m.alias === aliasCheck.value);
+          if (idx === -1) {
+            throw makeRpcError("not_found", `Remote machine "${aliasCheck.value}" not found`);
+          }
+          const updated: RemoteMachineRecord = { ...current[idx]! };
+          if (nextTransport) updated.transport = nextTransport;
+          else delete updated.transport;
+          const next = [...current];
+          next[idx] = updated;
+          const saved = saveMachines(next);
+          if (!saved.ok) {
+            throw makeRpcError("persist_failed", saved.error);
+          }
+          log.info("remote_machine_transport_changed", {
+            alias: aliasCheck.value,
+            transport: nextTransport ?? null,
+          });
+          const globalBackend = getBackendFn();
+          return {
+            ok: true,
+            machine: {
+              ...redactRemoteMachine(updated, { remoteCaller: ctx.remoteCaller || ctx.isLoopback === false }),
+              effectiveTransport: resolveEffectiveMachineTransport(updated, globalBackend),
+            },
+          };
+        }
+
+        case "rex_status":
+        case "machines.rex_status": {
+          assertTrustedCaller(ctx, "machines.rex_status");
+          const local = await probeLocalRex(rexDeps);
+          if (typeof p.alias === "string" && p.alias.trim()) {
+            const aliasCheck = validateRemoteMachineAlias(p.alias);
+            if (!aliasCheck.ok) {
+              throw makeRpcError("invalid_request", aliasCheck.error);
+            }
+            const machine = loadMachines().find((m) => m.alias === aliasCheck.value);
+            if (!machine) {
+              throw makeRpcError("not_found", `Remote machine "${aliasCheck.value}" not found`);
+            }
+            const bothEnds = await probeRexBothEnds(machine, rexDeps);
+            return { ok: bothEnds.ok, local, machine: bothEnds };
+          }
+          return { ok: local.ok, local };
+        }
+
+        case "peer_logs":
+        case "machines.peer_logs": {
+          assertMachinesEnabled("machines.peer_logs");
+          assertTrustedCaller(ctx, "machines.peer_logs");
+          const aliasCheck = validateRemoteMachineAlias(p.alias);
+          if (!aliasCheck.ok) {
+            throw makeRpcError("invalid_request", aliasCheck.error);
+          }
+          const blockId = typeof p.blockId === "string" ? p.blockId.trim() : "";
+          if (!blockId) {
+            throw makeRpcError("invalid_request", "blockId is required");
+          }
+          const machine = loadMachines().find((m) => m.alias === aliasCheck.value);
+          if (!machine) {
+            throw makeRpcError("not_found", `Remote machine "${aliasCheck.value}" not found`);
+          }
+          const tailLines =
+            typeof p.tailLines === "number" && Number.isInteger(p.tailLines) && p.tailLines > 0
+              ? Math.min(p.tailLines, 5000)
+              : undefined;
+          const [capture, proc] = await Promise.all([
+            rexCaptureBlock(machine, blockId, { tailLines }, rexDeps),
+            rexBlockProcessStatus(machine, blockId, rexDeps),
+          ]);
+          return { ok: capture.ok && proc.ok, alias: machine.alias, blockId, capture, process: proc };
+        }
+
+        case "attach":
+        case "machines.attach": {
+          assertMachinesEnabled("machines.attach");
+          assertTrustedCaller(ctx, "machines.attach");
+          const aliasCheck = validateRemoteMachineAlias(p.alias);
+          if (!aliasCheck.ok) {
+            throw makeRpcError("invalid_request", aliasCheck.error);
+          }
+          const machine = loadMachines().find((m) => m.alias === aliasCheck.value);
+          if (!machine) {
+            throw makeRpcError("not_found", `Remote machine "${aliasCheck.value}" not found`);
+          }
+          const isRemote = ctx.remoteCaller || ctx.isLoopback === false;
+          const effTransport = resolveEffectiveMachineTransport(machine, getBackendFn());
+          if (effTransport === "rex") {
+            const plan = buildRexAttachPlan(machine, {
+              containerName: typeof p.containerName === "string" ? p.containerName : undefined,
+              workspaceDir: typeof p.workspaceDir === "string" ? p.workspaceDir : undefined,
+              preferMode: p.preferMode === "window" ? "window" : "split",
+              remoteCaller: isRemote,
+              env: rexDeps.env,
+            });
+            if (p.execute === true) {
+              if (isRemote) {
+                throw makeRpcError("forbidden", "Executing local Rex attach is only allowed for loopback callers");
+              }
+              const execRes = await executeRexAttach(plan, rexDeps);
+              return { ok: execRes.ok, transport: "rex", plan, ...(execRes.ok ? {} : { error: execRes.error }) };
+            }
+            return { ok: true, transport: "rex", plan };
+          }
+          const targetMachine = isRemote ? { ...machine, identityFile: undefined } : machine;
+          const sshCmd = buildRemoteAttachCommand(targetMachine, {
+            containerName: typeof p.containerName === "string" ? p.containerName : undefined,
+            workspaceDir: typeof p.workspaceDir === "string" ? p.workspaceDir : undefined,
+          });
+          return {
+            ok: true,
+            transport: "ssh",
+            plan: {
+              mode: "ssh" as const,
+              inRex: false,
+              rexBlock: null,
+              command: sshCmd,
+            },
+          };
         }
 
         case "add":
@@ -581,6 +837,7 @@ export function createMachinesHandler(opts: MachinesHandlerOptions = {}): Machin
             user: p.user,
             ...(p.identityFile !== undefined ? { identityFile: p.identityFile } : {}),
             backend: p.backend,
+            ...(p.transport !== undefined ? { transport: p.transport } : {}),
             maxPeers: p.maxPeers ?? DEFAULT_REMOTE_MAX_PEERS,
             enabled: p.enabled ?? true,
             tokenHash,

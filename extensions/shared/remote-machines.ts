@@ -72,6 +72,22 @@ function compareSemverStrings(a: string, b: string): number {
 
 export type RemoteMachineBackend = "podman" | "native";
 
+export type RemoteMachineTransport = "ssh" | "rex";
+
+export type RexMissingEnd = "none" | "local" | "remote" | "both";
+
+export interface RemoteMachineRexStatus {
+  ok: boolean;
+  target: string;
+  localOk: boolean;
+  remoteOk: boolean | null;
+  missing: RexMissingEnd;
+  localVersion: string | null;
+  remoteVersion: string | null;
+  apiRev: number | null;
+  error: string | null;
+}
+
 export interface RemoteMachineRecord {
   alias: string;
   host: string;
@@ -79,6 +95,8 @@ export interface RemoteMachineRecord {
   user: string;
   identityFile?: string;
   backend: RemoteMachineBackend;
+  /** Optional per-machine transport override (`"ssh" | "rex"`). When omitted, inherits global `remote_machine_backend`. */
+  transport?: RemoteMachineTransport;
   maxPeers: number;
   enabled: boolean;
   tokenHash: string;
@@ -93,11 +111,24 @@ export interface RedactedRemoteMachineRecord {
   user: string;
   identityFile?: string;
   backend: RemoteMachineBackend;
+  /** Optional per-machine transport override (`"ssh" | "rex"`). When omitted, inherits global `remote_machine_backend`. */
+  transport?: RemoteMachineTransport;
   maxPeers: number;
   enabled: boolean;
   hasToken: boolean;
   verifySourceIp?: boolean;
   createdAt: string;
+}
+
+/** Resolve effective transport (`"ssh" | "rex"`) for a machine, preferring per-machine override over global setting. */
+export function resolveEffectiveMachineTransport(
+  machine: Pick<RemoteMachineRecord, "transport"> | null | undefined,
+  globalBackend: RemoteMachineTransport = "ssh",
+): RemoteMachineTransport {
+  if (machine?.transport === "rex" || machine?.transport === "ssh") {
+    return machine.transport;
+  }
+  return globalBackend === "rex" ? "rex" : "ssh";
 }
 
 export interface BuildRemoteAttachOptions {
@@ -119,6 +150,8 @@ export interface RemoteMachineProbeResult {
   ok: boolean;
   alias: string;
   backend: RemoteMachineBackend;
+  transport?: RemoteMachineTransport;
+  rexStatus?: RemoteMachineRexStatus;
   sshOk: boolean;
   backendOk: boolean;
   reverseHubOk: boolean;
@@ -408,6 +441,14 @@ export function normalizeRemoteMachineEntry(
     return { ok: false, error: `Machine "${aliasCheck.value}": backend must be "podman" or "native"` };
   }
 
+  let transport: RemoteMachineTransport | undefined;
+  if (obj.transport !== undefined && obj.transport !== null && obj.transport !== "") {
+    if (obj.transport !== "ssh" && obj.transport !== "rex") {
+      return { ok: false, error: `Machine "${aliasCheck.value}": transport must be "ssh" or "rex"` };
+    }
+    transport = obj.transport;
+  }
+
   const rawMaxPeers = obj.maxPeers === undefined ? DEFAULT_REMOTE_MAX_PEERS : obj.maxPeers;
   if (
     typeof rawMaxPeers !== "number" ||
@@ -464,6 +505,7 @@ export function normalizeRemoteMachineEntry(
       user,
       ...(identityFile ? { identityFile } : {}),
       backend: obj.backend,
+      ...(transport ? { transport } : {}),
       maxPeers: rawMaxPeers,
       enabled,
       tokenHash,
@@ -521,6 +563,7 @@ export function redactRemoteMachine(
     user: machine.user,
     ...(!opts.remoteCaller && machine.identityFile ? { identityFile: machine.identityFile } : {}),
     backend: machine.backend,
+    ...(machine.transport ? { transport: machine.transport } : {}),
     maxPeers: machine.maxPeers,
     enabled: machine.enabled,
     hasToken: Boolean(machine.tokenHash),

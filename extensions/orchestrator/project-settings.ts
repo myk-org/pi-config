@@ -49,6 +49,7 @@ import {
   normalizeRemoteMachinesList,
   parseRemoteWsUrl,
   type RemoteMachineRecord,
+  type RemoteMachineTransport,
 } from "../shared/remote-machines.js";
 import { isThinkingLevel, THINKING_LEVELS, type ThinkingLevel } from "../shared/thinking-levels.js";
 type SettingsKeysSchema = typeof import("../../settings-keys.json");
@@ -103,6 +104,7 @@ type SpecialSettingValueMap = {
   tool_permissions: ToolPermissions;
   agent_overrides: AgentOverrides;
   remote_machines: RemoteMachineRecord[];
+  remote_machine_backend: RemoteMachineTransport;
 };
 
 export type SettingValue<K extends SettingKey> =
@@ -2432,6 +2434,12 @@ export const REMOTE_MACHINES_DISABLED_HINT =
 /** Return true when the global `remote_machines_enabled` gate is turned on. */
 export function isRemoteMachinesEnabled(cwd: string = process.cwd()): boolean {
   return getSetting(cwd, "remote_machines_enabled") === true;
+}
+
+/** Return the global remote machine transport backend (`"ssh"` or `"rex"`, default `"ssh"`). */
+export function getRemoteMachineBackend(cwd: string = process.cwd()): RemoteMachineTransport {
+  const val = getSetting(cwd, "remote_machine_backend");
+  return val === "rex" ? "rex" : "ssh";
 }
 
 /** Return the configured static hub bearer token (`pi_ws_hub_token` / `PI_WS_HUB_TOKEN`), or `""` if unset. */

@@ -115,6 +115,7 @@ describe("detectSource & CATEGORIES schema integrity", () => {
     assert.ok(remoteCat, "Remote Machines category should exist");
     assert.deepEqual(remoteCat.keys, [
       "remote_machines_enabled",
+      "remote_machine_backend",
       "remote_machines",
       "pi_ws_hub_token",
       "pi_ws_remote_url",

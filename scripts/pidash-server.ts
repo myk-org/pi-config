@@ -38,6 +38,7 @@ import {
   classifyBrowserBroadcastAccess,
   createSessionViewState,
   handlePidashBrowserMessage,
+  isLoopbackAddress,
   handlePidashBrowserSessionReload,
   sanitizeSessionForRemoteViewer,
   shouldDeliverSupervisedPeerBroadcast,
@@ -427,6 +428,45 @@ export async function startPidashServer(opts: StartPidashServerOptions = {}): Pr
     });
   }
 
+  const ALLOWED_MACHINES_ACTIONS = new Set(["rex_status", "peer_logs", "attach", "set_transport", "probe"]);
+
+  function handleBrowserMachinesAction(ws: any, parsed: any): void {
+    const requestId = typeof parsed?.requestId === "string" ? parsed.requestId : null;
+    const action = typeof parsed?.action === "string" ? parsed.action : "";
+    const params = parsed?.params && typeof parsed.params === "object" && !Array.isArray(parsed.params) ? parsed.params : {};
+    const remoteAddress = browserRemoteAddrMap.get(ws);
+    const sendReply = (reply: Record<string, unknown>) => {
+      try {
+        ws.send(JSON.stringify({ type: "machines-action-result", requestId, action, ...reply }));
+      } catch {
+        /* closing socket */
+      }
+    };
+    if (!ALLOWED_MACHINES_ACTIONS.has(action)) {
+      sendReply({ ok: false, error: `Unsupported machines action: ${action}` });
+      return;
+    }
+    if (!isLoopbackAddress(remoteAddress)) {
+      serverLog.warn("machines_action_rejected_non_loopback", { action, remoteAddress: remoteAddress ?? "unknown" });
+      sendReply({ ok: false, error: "Remote machine actions are restricted to local loopback browsers." });
+      return;
+    }
+    if (!hubClient.isConnected()) {
+      sendReply({ ok: false, error: "pi-ws-server hub is not connected." });
+      return;
+    }
+    void hubClient
+      .rpc("machines", action, params, { timeoutMs: 25_000 })
+      .then((data) => {
+        sendReply({ ok: true, data });
+      })
+      .catch((err: any) => {
+        const msg = err instanceof Error ? err.message : String(err);
+        serverLog.warn("machines_action_rpc_failed", { action, error: msg });
+        sendReply({ ok: false, error: msg });
+      });
+  }
+
   function handleBrowserMessage(ws: any, parsed: any): void {
     if (parsed?.type === "voice-capabilities") {
       sendVoiceCapabilities(ws, browserRemoteAddrMap.get(ws));
@@ -434,6 +474,10 @@ export async function startPidashServer(opts: StartPidashServerOptions = {}): Pr
     }
     if (parsed?.type === "session-reload") {
       handleBrowserSessionReload(ws, parsed);
+      return;
+    }
+    if (parsed?.type === "machines-action") {
+      handleBrowserMachinesAction(ws, parsed);
       return;
     }
     handlePidashBrowserMessage({

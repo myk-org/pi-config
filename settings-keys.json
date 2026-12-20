@@ -258,10 +258,22 @@
     "group": "Dashboard"
   },
   "remote_machines_enabled": {
-    "description": "Enable the remote machine pool for SSH peer spawning and remote /ws/peer hub connections (global-only)",
+    "description": "Enable the remote machine pool for SSH/Rex peer spawning and remote /ws/peer hub connections (global-only)",
     "type": "bool",
     "env": "PI_REMOTE_MACHINES_ENABLED",
     "default": false,
+    "global_only": true,
+    "group": "Remote Machines"
+  },
+  "remote_machine_backend": {
+    "description": "Transport backend for remote machine pool operations: \"ssh\" (default) or \"rex\" (Rex server; requires rex CLI locally and rex server on remote — never silently falls back to SSH; global-only)",
+    "type": "string",
+    "enum": [
+      "ssh",
+      "rex"
+    ],
+    "env": "PI_REMOTE_MACHINE_BACKEND",
+    "default": "ssh",
     "global_only": true,
     "group": "Remote Machines"
   },

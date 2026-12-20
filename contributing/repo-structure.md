@@ -201,6 +201,7 @@ pi-config/
 │   │   ├── qr-unicode.ts            # Shared zero-dep QR Code Byte-mode encoder (ECC Level L, Versions 1–6, GF(256) 0x11d RS, BCH(15,5), 8-mask) with Unicode half-block ANSI and grayscale PNG renderers (#1614, #1822)
 │   │   ├── lan-host.ts              # Shared daemon bind-address validator (`parseBindAddress`), LAN IPv4 discovery (`resolveLanIpv4`), and reachable-URL builder (`resolveReachableUrl`) used by daemon servers, Discord bot, and footer QR tooltips (#1614)
 │   │   ├── remote-machines.ts       # Remote machine pool validation, SHA-256 constant-time token hashing/verify, SSH `-F /dev/null` preflight/attach builders, and platform-safe config bundling (#1895)
+│   │   ├── rex-remote.ts            # Rex server remote machine transport backend: both-ends probe, strict zero silent SSH fallback, `run`/`capture`/`block call process`/`block close`/`cp`/`forward share`, live Rex Attach plan, and startup Rex recommendation (#1928)
 │   │   ├── ws-hub-protocol.ts       # Shared pi-ws-server wire protocol types, frame validation, and remote-caller redaction (#1889)
 │   │   ├── ws-hub-client.ts         # Reconnecting WsHub WebSocket client for `/ws/peer` and `/ws/client` (hello handshake, session updates, RPC, events) (#1889)
 │   │   ├── thinking-levels.ts       # Zero-dependency canonical Pi thinking levels (`THINKING_LEVELS`, `ThinkingLevel`, `isThinkingLevel`) shared across settings, frontmatter, subagents, providers, and TUI (#1657)

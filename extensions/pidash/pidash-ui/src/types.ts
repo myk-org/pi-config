@@ -150,6 +150,38 @@ export interface ComsPeer {
   attachCommand?: string | null;
 }
 
+export interface RexRecommendationSummary {
+  recommendedBackend: "rex";
+  activeBackend: "ssh";
+  headline: string;
+  localInstallUrl: string;
+  remoteInstallCommand: string;
+  switchInstructions: string;
+  message: string;
+}
+
+export interface RemoteMachineRexStatusSummary {
+  ok: boolean;
+  target: string;
+  localOk: boolean;
+  remoteOk: boolean | null;
+  missing: "none" | "local" | "remote" | "both";
+  localVersion: string | null;
+  remoteVersion: string | null;
+  apiRev: number | null;
+  error: string | null;
+}
+
+export interface RemoteMachineLivePeer {
+  name: string;
+  project: string;
+  container: string | null;
+  remoteTransport: "ssh" | "rex" | null;
+  rexBlockId: string | null;
+  attachCommand: string;
+  attachMode: "rex_split" | "rex_window" | "rex_remote" | "ssh";
+}
+
 export interface RemoteMachineSummary {
   alias: string;
   host: string;
@@ -157,6 +189,12 @@ export interface RemoteMachineSummary {
   user: string;
   identityFile?: string;
   backend: "podman" | "native";
+  transport?: "ssh" | "rex";
+  effectiveTransport?: "ssh" | "rex";
+  rexTarget?: string;
+  rexInstallCommand?: string;
+  rexCommand?: string;
+  rexStatus?: RemoteMachineRexStatusSummary | null;
   maxPeers: number;
   enabled: boolean;
   hasToken: boolean;
@@ -164,6 +202,7 @@ export interface RemoteMachineSummary {
   createdAt: string;
   activePeers: number;
   sshCommand?: string;
+  livePeers?: RemoteMachineLivePeer[];
 }
 
 export interface ComsQueueItem {

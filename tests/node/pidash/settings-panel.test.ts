@@ -91,6 +91,7 @@ describe("PiDash settings payload scope isolation (#1473)", () => {
       remoteCat.keys.map((k) => k.key),
       [
         "remote_machines_enabled",
+        "remote_machine_backend",
         "remote_machines",
         "pi_ws_hub_token",
         "pi_ws_remote_url",
