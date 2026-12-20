@@ -2964,3 +2964,410 @@ def test_peer_attribution_index_reads_supervision_records_without_scanning_proje
     assert idx["parent_by_session_id"]["peer-sid-b"] == "parent-uuid-b"
     assert "legacy-sid-ignored" not in idx["by_session_id"]
     assert "legacy-sid-ignored" not in idx["parent_by_session_id"]
+
+
+def test_default_coms_dirs_deduplicates_repeated_project_roots(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Duplicate project roots are probed only once when resolving COMS directories."""
+    fake_home = tmp_path / "home"
+    (fake_home / ".pi").mkdir(parents=True)
+    proj_root = tmp_path / "repo-dup"
+    (proj_root / ".pi").mkdir(parents=True)
+    monkeypatch.delenv("PI_COMS_DIR", raising=False)
+    monkeypatch.setattr(Path, "home", lambda: fake_home)
+
+    mount_probes: list[str] = []
+    orig_mount = usage_db._unavailable_network_mount
+
+    def _spy_mount(path: Path | str, **kwargs: Any) -> Any:
+        mount_probes.append(str(path))
+        return orig_mount(path, **kwargs)
+
+    settings_reads: list[Path] = []
+    orig_read = usage_db._read_coms_dir_from_settings_file
+
+    def _spy_read(settings_path: Path) -> Path | None:
+        settings_reads.append(settings_path)
+        return orig_read(settings_path)
+
+    monkeypatch.setattr(usage_db, "_unavailable_network_mount", _spy_mount)
+    monkeypatch.setattr(usage_db, "_read_coms_dir_from_settings_file", _spy_read)
+
+    roots = [str(proj_root), f"{proj_root}/"] * 25
+    usage_db.default_coms_dirs(extra_project_roots=roots)
+
+    assert mount_probes.count(str(proj_root)) == 1
+    assert sum(1 for p in settings_reads if p.parent == proj_root / ".pi") == 2
+
+
+def test_incremental_sync_skips_unchanged_sandbox_attribution(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Incremental sync performs zero parses, zero sandbox attributions, and zero per-sandbox mount probes."""
+    sessions_dir = tmp_path / "sessions"
+    host_dir = sessions_dir / "--home-alice-demo--"
+    host_dir.mkdir(parents=True)
+    sandboxes_dir = tmp_path / "sandboxes"
+    peers_dir = tmp_path / "coms" / "peers"
+    peers_dir.mkdir(parents=True)
+    db_path = tmp_path / "usage.db"
+
+    (host_dir / "host.jsonl").write_text(
+        _session_header("host-1", "/home/alice/demo", "2026-05-10T08:00:00Z")
+        + _assistant_turn(
+            ts="2026-05-10T08:01:00Z", provider="anthropic", model="claude-sonnet-4-5", inp=100, out=50, cost_total=0.20
+        ),
+        encoding="utf-8",
+    )
+    for idx in range(5):
+        sb_dir = sandboxes_dir / f"pi-peer-demo-w{idx}-1111000{idx}"
+        sb_sess = sb_dir / "agent-dir" / "sessions" / "--workspace--"
+        sb_sess.mkdir(parents=True)
+        (sb_dir / "sandbox-meta.json").write_text(
+            json.dumps({
+                "cname": f"w{idx}",
+                "project": "home__alice__demo",
+                "sourceCwd": "/home/alice/demo",
+                "containerName": sb_dir.name,
+                "parentPiSessionId": "host-1",
+            }),
+            encoding="utf-8",
+        )
+        (sb_sess / f"s{idx}.jsonl").write_text(
+            _session_header(f"peer-{idx}", str(sb_dir / "workspace"), "2026-05-10T09:00:00Z")
+            + _assistant_turn(
+                ts="2026-05-10T09:01:00Z", provider="google", model="gemini-4-neon", inp=100, out=50, cost_total=0.10
+            ),
+            encoding="utf-8",
+        )
+
+    first = usage_db.sync_usage_db(
+        db_path=db_path,
+        sessions_dir=sessions_dir,
+        sandboxes_dir=sandboxes_dir,
+        coms_peers_dir=peers_dir,
+        force=True,
+    )
+    assert first["files_updated"] == 6
+
+    attr_calls: list[Path] = []
+    parse_calls: list[str] = []
+    mount_calls: list[str] = []
+    orig_attr = usage_db._resolve_sandbox_attribution
+    orig_parse = usage_db._parse_file_delta
+    orig_mount = usage_db._unavailable_network_mount
+
+    def _spy_attr(sandbox_dir: Path, *args: Any, **kwargs: Any) -> dict[str, Any]:
+        attr_calls.append(sandbox_dir)
+        return orig_attr(sandbox_dir, *args, **kwargs)
+
+    def _spy_parse(file_path: str, *args: Any, **kwargs: Any) -> Any:
+        parse_calls.append(file_path)
+        return orig_parse(file_path, *args, **kwargs)
+
+    def _spy_mount(path: Path | str, *args: Any, **kwargs: Any) -> Any:
+        mount_calls.append(str(path))
+        return orig_mount(path, *args, **kwargs)
+
+    monkeypatch.setattr(usage_db, "_resolve_sandbox_attribution", _spy_attr)
+    monkeypatch.setattr(usage_db, "_parse_file_delta", _spy_parse)
+    monkeypatch.setattr(usage_db, "_unavailable_network_mount", _spy_mount)
+
+    second = usage_db.sync_usage_db(
+        db_path=db_path,
+        sessions_dir=sessions_dir,
+        sandboxes_dir=sandboxes_dir,
+        coms_peers_dir=peers_dir,
+        force=True,
+    )
+    assert second["files_updated"] == 0
+    assert attr_calls == []
+    assert parse_calls == []
+    assert not any("agent-dir/sessions" in p for p in mount_calls)
+
+
+def test_sandbox_discovery_skips_workspace_tree(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Sandbox discovery scans agent-dir/sessions directly without touching cloned workspace trees."""
+    sessions_dir = tmp_path / "sessions"
+    sessions_dir.mkdir(parents=True)
+    sandboxes_dir = tmp_path / "sandboxes"
+    sb_dir = sandboxes_dir / "pi-peer-demo-w1-aaaabbbb"
+    sb_sess = sb_dir / "agent-dir" / "sessions" / "--workspace--"
+    sb_sess.mkdir(parents=True)
+    workspace_nested = sb_dir / "workspace" / "src" / "deep"
+    workspace_nested.mkdir(parents=True)
+    (sb_dir / "sandbox-meta.json").write_text(
+        json.dumps({
+            "cname": "w1",
+            "project": "home__alice__demo",
+            "sourceCwd": "/home/alice/demo",
+            "containerName": sb_dir.name,
+            "parentPiSessionId": "parent-1",
+        }),
+        encoding="utf-8",
+    )
+    (sb_sess / "real.jsonl").write_text(
+        _session_header("real-peer", str(sb_dir / "workspace"), "2026-05-10T10:00:00Z")
+        + _assistant_turn(
+            ts="2026-05-10T10:01:00Z", provider="google", model="gemini-4-neon", inp=100, out=50, cost_total=0.25
+        ),
+        encoding="utf-8",
+    )
+    (workspace_nested / "decoy.jsonl").write_text(
+        _session_header("decoy", str(sb_dir / "workspace"), "2026-05-10T10:00:00Z")
+        + _assistant_turn(
+            ts="2026-05-10T10:01:00Z", provider="google", model="gemini-4-neon", inp=999, out=999, cost_total=9.99
+        ),
+        encoding="utf-8",
+    )
+
+    scanned_paths: list[str] = []
+    orig_scandir = os.scandir
+
+    def _spy_scandir(path: Any = ".") -> Any:
+        scanned_paths.append(str(path))
+        return orig_scandir(path)
+
+    monkeypatch.setattr(os, "scandir", _spy_scandir)
+
+    res = usage_db.sync_and_query_usage(
+        period="all",
+        db_path=tmp_path / "usage.db",
+        sessions_dir=sessions_dir,
+        sandboxes_dir=sandboxes_dir,
+        coms_peers_dir=tmp_path / "empty-peers",
+        force=True,
+    )
+    assert res["totals"]["sessions"] == 1
+    assert res["totals"]["cost_usd"] == pytest.approx(0.25)
+    assert not any(str(sb_dir / "workspace") in p for p in scanned_paths)
+
+
+def test_incremental_sandbox_sync_updates_only_dirty_sandboxes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Modified or new sandbox files re-attribute only their own sandboxes while updating SQLite accurately."""
+    sessions_dir = tmp_path / "sessions"
+    sessions_dir.mkdir(parents=True)
+    sandboxes_dir = tmp_path / "sandboxes"
+    peers_dir = tmp_path / "coms" / "peers"
+    peers_dir.mkdir(parents=True)
+    db_path = tmp_path / "usage.db"
+
+    sb_clean = sandboxes_dir / "pi-peer-demo-clean-11111111"
+    sb_dirty = sandboxes_dir / "pi-peer-demo-dirty-22222222"
+    for name, sb_dir, sid in (("clean", sb_clean, "s-clean"), ("dirty", sb_dirty, "s-dirty")):
+        sb_sess = sb_dir / "agent-dir" / "sessions" / "--workspace--"
+        sb_sess.mkdir(parents=True)
+        (sb_dir / "sandbox-meta.json").write_text(
+            json.dumps({
+                "cname": name,
+                "project": "home__alice__demo",
+                "sourceCwd": "/home/alice/demo",
+                "containerName": sb_dir.name,
+                "parentPiSessionId": "main-1",
+            }),
+            encoding="utf-8",
+        )
+        (sb_sess / f"{sid}.jsonl").write_text(
+            _session_header(sid, str(sb_dir / "workspace"), "2026-05-10T10:00:00Z")
+            + _assistant_turn(
+                ts="2026-05-10T10:01:00Z", provider="google", model="gemini-4-neon", inp=100, out=50, cost_total=0.30
+            ),
+            encoding="utf-8",
+        )
+
+    usage_db.sync_usage_db(
+        db_path=db_path,
+        sessions_dir=sessions_dir,
+        sandboxes_dir=sandboxes_dir,
+        coms_peers_dir=peers_dir,
+        force=True,
+    )
+
+    # Append a turn to sb_dirty and add a brand-new sandbox sb_new
+    dirty_file = sb_dirty / "agent-dir" / "sessions" / "--workspace--" / "s-dirty.jsonl"
+    with open(dirty_file, "ab") as fh:
+        fh.write(
+            _assistant_turn(
+                ts="2026-05-10T10:05:00Z", provider="google", model="gemini-4-neon", inp=200, out=80, cost_total=0.45
+            ).encode("utf-8")
+        )
+    sb_new = sandboxes_dir / "pi-peer-demo-new-33333333"
+    sb_new_sess = sb_new / "agent-dir" / "sessions" / "--workspace--"
+    sb_new_sess.mkdir(parents=True)
+    (sb_new / "sandbox-meta.json").write_text(
+        json.dumps({
+            "cname": "fresh",
+            "project": "home__alice__demo",
+            "sourceCwd": "/home/alice/demo",
+            "containerName": sb_new.name,
+            "parentPiSessionId": "main-2",
+        }),
+        encoding="utf-8",
+    )
+    (sb_new_sess / "s-new.jsonl").write_text(
+        _session_header("s-new", str(sb_new / "workspace"), "2026-05-10T11:00:00Z")
+        + _assistant_turn(
+            ts="2026-05-10T11:01:00Z", provider="google", model="gemini-4-neon", inp=150, out=50, cost_total=0.25
+        ),
+        encoding="utf-8",
+    )
+
+    attributed: list[str] = []
+    orig_attr = usage_db._resolve_sandbox_attribution
+
+    def _spy_attr(sandbox_dir: Path, *args: Any, **kwargs: Any) -> dict[str, Any]:
+        attributed.append(sandbox_dir.name)
+        return orig_attr(sandbox_dir, *args, **kwargs)
+
+    monkeypatch.setattr(usage_db, "_resolve_sandbox_attribution", _spy_attr)
+
+    res = usage_db.sync_and_query_usage(
+        period="all",
+        db_path=db_path,
+        sessions_dir=sessions_dir,
+        sandboxes_dir=sandboxes_dir,
+        coms_peers_dir=peers_dir,
+        force=True,
+    )
+    assert set(attributed) == {sb_dirty.name, sb_new.name}
+    assert sb_clean.name not in attributed
+    assert res["totals"]["sessions"] == 3
+    assert res["totals"]["turns"] == 4
+    assert res["totals"]["cost_usd"] == pytest.approx(1.30)
+
+
+def test_sandbox_discovery_checks_nested_network_mount(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A network mount nested under sandboxes_dir is still checked and skipped safely."""
+    sessions_dir = tmp_path / "sessions"
+    sessions_dir.mkdir(parents=True)
+    sandboxes_dir = tmp_path / "sandboxes"
+
+    sb_good = sandboxes_dir / "pi-peer-good-11111111"
+    (sb_good / "agent-dir" / "sessions" / "--workspace--").mkdir(parents=True)
+    (sb_good / "sandbox-meta.json").write_text(
+        json.dumps({"cname": "good", "sourceCwd": "/home/alice/good", "parentPiSessionId": "p1"}),
+        encoding="utf-8",
+    )
+    (sb_good / "agent-dir" / "sessions" / "--workspace--" / "good.jsonl").write_text(
+        _session_header("good-1", str(sb_good / "workspace"), "2026-05-10T10:00:00Z")
+        + _assistant_turn(
+            ts="2026-05-10T10:01:00Z", provider="google", model="gemini-4-neon", inp=100, out=50, cost_total=0.20
+        ),
+        encoding="utf-8",
+    )
+
+    sb_nfs = sandboxes_dir / "pi-peer-nfs-22222222"
+    nfs_sess = sb_nfs / "agent-dir" / "sessions"
+    (nfs_sess / "--workspace--").mkdir(parents=True)
+    (nfs_sess / "--workspace--" / "bad.jsonl").write_text(
+        _session_header("bad-1", str(sb_nfs / "workspace"), "2026-05-10T10:00:00Z")
+        + _assistant_turn(
+            ts="2026-05-10T10:01:00Z", provider="google", model="gemini-4-neon", inp=100, out=50, cost_total=9.99
+        ),
+        encoding="utf-8",
+    )
+
+    nm_mod = usage_db._load_network_mounts_mod()
+    nested_entry = nm_mod.MountEntry(
+        mountpoint=str(nfs_sess.resolve()),
+        fstype="nfs4",
+        source="192.0.2.1:/export",
+        options="rw",
+        is_network=True,
+    )
+    monkeypatch.setattr(nm_mod, "load_mounts", lambda *_a, **_kw: (nested_entry,))
+
+    def _fake_unavail(path: Path | str, **_kw: Any) -> Any:
+        if os.path.normpath(str(path)) == os.path.normpath(str(nfs_sess.resolve())):
+            return nested_entry.to_network_mount()
+        return None
+
+    monkeypatch.setattr(usage_db, "_unavailable_network_mount", _fake_unavail)
+
+    res = usage_db.sync_and_query_usage(
+        period="all",
+        db_path=tmp_path / "usage.db",
+        sessions_dir=sessions_dir,
+        sandboxes_dir=sandboxes_dir,
+        coms_peers_dir=tmp_path / "empty-peers",
+        force=True,
+    )
+    assert res["totals"]["sessions"] == 1
+    assert res["totals"]["cost_usd"] == pytest.approx(0.20)
+
+
+def test_peer_record_matching_avoids_quadratic_path_resolution(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Fallback matching across many sandboxes and peer records resolves paths linearly, not quadratically."""
+    sessions_dir = tmp_path / "sessions"
+    sessions_dir.mkdir(parents=True)
+    sandboxes_dir = tmp_path / "sandboxes"
+    peers_dir = tmp_path / "coms" / "peers"
+    peers_dir.mkdir(parents=True)
+    db_path = tmp_path / "usage.db"
+
+    sandbox_count = 30
+    peer_record_count = 40
+    for idx in range(peer_record_count):
+        (peers_dir / f"p{idx}@repo.json").write_text(
+            json.dumps({
+                "cname": f"p{idx}",
+                "project": "home__alice__demo",
+                "cwd": str(tmp_path / f"repo-{idx}"),
+                "container": f"pi-peer-demo-w{idx}-0000{idx:04d}",
+                "createdBySession": f"main-{idx}",
+                "startedAt": f"2026-05-10T10:{idx:02d}:00Z",
+            }),
+            encoding="utf-8",
+        )
+
+    for idx in range(sandbox_count):
+        sb_dir = sandboxes_dir / f"pi-peer-demo-w{idx}-0000{idx:04d}"
+        sb_sess = sb_dir / "agent-dir" / "sessions" / "--workspace--"
+        sb_sess.mkdir(parents=True)
+        # Deliberately omit parentPiSessionId so sandbox attribution exercises peer_index fallback.
+        (sb_dir / "sandbox-meta.json").write_text(
+            json.dumps({
+                "cname": f"p{idx}",
+                "project": "home__alice__demo",
+                "sourceCwd": "/home/alice/demo",
+                "containerName": sb_dir.name,
+            }),
+            encoding="utf-8",
+        )
+        (sb_sess / f"s{idx}.jsonl").write_text(
+            _session_header(f"sb-{idx}", str(sb_dir / "workspace"), "2026-05-10T10:00:00Z")
+            + _assistant_turn(
+                ts="2026-05-10T10:01:00Z", provider="google", model="gemini-4-neon", inp=100, out=50, cost_total=0.10
+            ),
+            encoding="utf-8",
+        )
+
+    mount_checks = 0
+    orig_get_unavail = usage_db._load_network_mounts_mod().get_unreachable_network_mount
+
+    def _spy_get_unavail(path: Path | str, *args: Any, **kwargs: Any) -> Any:
+        nonlocal mount_checks
+        mount_checks += 1
+        return orig_get_unavail(path, *args, **kwargs)
+
+    monkeypatch.setattr(usage_db._load_network_mounts_mod(), "get_unreachable_network_mount", _spy_get_unavail)
+
+    first = usage_db.sync_usage_db(
+        db_path=db_path,
+        sessions_dir=sessions_dir,
+        sandboxes_dir=sandboxes_dir,
+        coms_peers_dir=peers_dir,
+        force=True,
+    )
+    assert first["files_updated"] == sandbox_count
+    # Quadratic matching would exceed sandbox_count * peer_record_count (1200+) mount checks.
+    assert mount_checks < (sandbox_count + peer_record_count + 20)
+
+    # Incremental refresh with 0 modified files skips every sandbox attribution cleanly.
+    mount_checks = 0
+    second = usage_db.sync_usage_db(
+        db_path=db_path,
+        sessions_dir=sessions_dir,
+        sandboxes_dir=sandboxes_dir,
+        coms_peers_dir=peers_dir,
+        force=True,
+    )
+    assert second["files_updated"] == 0
+    assert mount_checks <= 5
