@@ -545,11 +545,7 @@ export async function startPidashServer(opts: StartPidashServerOptions = {}): Pr
           },
           { timeoutMs: 3_000 },
         );
-        const tasks = Array.isArray(res?.tasks) ? res.tasks : [];
-        if (!query.session && !query.project && query.assignee === "all") {
-          replaceSessionTasksSnapshot(tasks, activeTasksFetchTouched);
-        }
-        return tasks;
+        return Array.isArray(res?.tasks) ? res.tasks : [];
       } catch (err: any) {
         serverLog.warn("hub_tasks_fetch_failed", {
           session: query.session,
@@ -999,9 +995,13 @@ export async function startPidashServer(opts: StartPidashServerOptions = {}): Pr
       }
       if (Array.isArray(payload?.tasks)) {
         const meta = resolveSessionTaskMeta(sid);
+        const eventProject =
+          typeof payload?.project === "string" && payload.project.trim() ? payload.project.trim() : null;
+        const eventCname =
+          typeof payload?.cname === "string" && payload.cname.trim() ? payload.cname.trim() : null;
         liveSessionTasks.set(sid, {
-          project: meta.project,
-          cname: meta.cname,
+          project: eventProject ?? meta.project,
+          cname: eventCname ?? meta.cname,
           tasks: payload.tasks as LiveTaskRecord[],
         });
         activeTasksFetchTouched?.add(sid);

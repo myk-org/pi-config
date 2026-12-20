@@ -619,4 +619,21 @@ describe("AST architecture boundary gate (scripts/check-architecture.mjs, #1581)
     assert.equal(cli.status, 1);
     assert.match(cli.stderr, /extensions\/coms\/bad-disk-reader\.ts:1:.*no-cross-session-task-disk-reads/);
   });
+
+  it("forbids dynamic or namespace imports of pitasks/task-store in extensions/coms/", () => {
+    const root = createFixtureRoot({
+      "extensions/coms/bad-ns-import.ts": [
+        'import * as storeMod from "../pitasks/task-store.js";',
+        "export const m = storeMod;",
+      ].join("\n"),
+      "extensions/coms/bad-dynamic-import.ts": [
+        'export async function load() { return await import("../pitasks/task-store.js"); }',
+      ].join("\n"),
+    });
+
+    const cli = runCli(["--root", root]);
+    assert.equal(cli.status, 1);
+    assert.match(cli.stderr, /extensions\/coms\/bad-ns-import\.ts:1:.*no-cross-session-task-disk-reads/);
+    assert.match(cli.stderr, /extensions\/coms\/bad-dynamic-import\.ts:1:.*no-cross-session-task-disk-reads/);
+  });
 });

@@ -400,7 +400,7 @@ describe("pidash loopback /api/* surface", () => {
     assert.equal(body.tasks[0].cname, "remote-worker");
   });
 
-  it("filters /api/tasks by assignee/project/session while rejecting invalid params", async () => {
+  it("filters /api/tasks by assignee", async () => {
     const router = createPidashApiRouter(
       makeBaseDeps(tmpRoot, {
         getLiveTasks: () => [
@@ -412,13 +412,71 @@ describe("pidash loopback /api/* surface", () => {
     const byAssignee = (await invokeRouter(router, { urlPath: "/api/tasks?assignee=user" })).response.json();
     assert.equal(byAssignee.total, 1);
     assert.equal(byAssignee.tasks[0].subject, "User task");
+  });
 
+  it("filters /api/tasks by project", async () => {
+    const router = createPidashApiRouter(
+      makeBaseDeps(tmpRoot, {
+        getLiveTasks: () => [
+          { id: "1", subject: "User task", status: "pending", assignee: "user", blockedBy: [], sessionId: "s1", project: "proj-a" },
+          { id: "2", subject: "LLM task", status: "in_progress", assignee: "llm", blockedBy: [], sessionId: "s2", project: "proj-b" },
+        ],
+      }),
+    );
     const byProject = (await invokeRouter(router, { urlPath: "/api/tasks?project=proj-b" })).response.json();
     assert.equal(byProject.total, 1);
     assert.equal(byProject.tasks[0].sessionId, "s2");
+  });
 
+  it("rejects invalid assignee on /api/tasks with 400", async () => {
+    const router = createPidashApiRouter(makeBaseDeps(tmpRoot, { getLiveTasks: () => [] }));
     assert.equal((await invokeRouter(router, { urlPath: "/api/tasks?assignee=admin" })).response.statusCode, 400);
+  });
+
+  it("rejects invalid session path separators on /api/tasks with 400", async () => {
+    const router = createPidashApiRouter(makeBaseDeps(tmpRoot, { getLiveTasks: () => [] }));
     assert.equal((await invokeRouter(router, { urlPath: "/api/tasks?session=../escape" })).response.statusCode, 400);
+  });
+
+  it("scopes /api/tasks to repo project when cwd is provided without project", async () => {
+    const repoA = path.join(tmpRoot, "repo-alpha");
+    fs.mkdirSync(repoA, { recursive: true });
+    const router = createPidashApiRouter(
+      makeBaseDeps(tmpRoot, {
+        getLiveTasks: () => [
+          { id: "1", subject: "Alpha host task", status: "pending", assignee: "llm", blockedBy: [], sessionId: "s-a", project: "repo-alpha" },
+          { id: "2", subject: "Beta other repo task", status: "pending", assignee: "llm", blockedBy: [], sessionId: "s-b", project: "repo-beta" },
+        ],
+      }),
+    );
+    const scoped = (await invokeRouter(router, { urlPath: `/api/tasks?cwd=${encodeURIComponent(repoA)}` })).response.json();
+    assert.equal(scoped.total, 1);
+    assert.equal(scoped.tasks[0].subject, "Alpha host task");
+
+    const allRepos = (await invokeRouter(router, { urlPath: `/api/tasks?cwd=${encodeURIComponent(repoA)}&project=*` })).response.json();
+    assert.equal(allRepos.total, 2);
+  });
+
+  it("serves /api/tasks from live cache without calling fetchLiveTasks unless refresh is requested", async () => {
+    let liveFetchCalls = 0;
+    const router = createPidashApiRouter(
+      makeBaseDeps(tmpRoot, {
+        fetchLiveTasks: async () => {
+          liveFetchCalls++;
+          return [{ id: "2", subject: "Refreshed task", status: "pending", assignee: "llm", blockedBy: [], sessionId: "s1" }];
+        },
+        getLiveTasks: () => [
+          { id: "1", subject: "Cached hub task", status: "in_progress", assignee: "llm", blockedBy: [], sessionId: "s1" },
+        ],
+      }),
+    );
+    const cachedRes = (await invokeRouter(router, { urlPath: "/api/tasks" })).response.json();
+    assert.equal(cachedRes.tasks[0].subject, "Cached hub task");
+    assert.equal(liveFetchCalls, 0);
+
+    const refreshRes = (await invokeRouter(router, { urlPath: "/api/tasks?refresh=1" })).response.json();
+    assert.equal(refreshRes.tasks[0].subject, "Refreshed task");
+    assert.equal(liveFetchCalls, 1);
   });
 
   it("redacts host paths on /api/tasks for non-loopback remote callers", async () => {
@@ -442,7 +500,7 @@ describe("pidash loopback /api/* surface", () => {
     assert.equal(res.response.bodyText.includes("/home/secret"), false);
   });
 
-  it("falls back to cached pi-ws-server task snapshots when live RPC fails", async () => {
+  it("falls back to cached pi-ws-server task snapshots when live refresh RPC fails", async () => {
     const router = createPidashApiRouter(
       makeBaseDeps(tmpRoot, {
         fetchLiveTasks: async () => {
@@ -453,7 +511,7 @@ describe("pidash loopback /api/* surface", () => {
         ],
       }),
     );
-    const res = await invokeRouter(router, { urlPath: "/api/tasks" });
+    const res = await invokeRouter(router, { urlPath: "/api/tasks?refresh=1" });
     assert.equal(res.response.statusCode, 200);
     assert.equal(res.response.json().tasks[0].subject, "Cached hub task");
   });

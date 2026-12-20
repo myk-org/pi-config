@@ -16,7 +16,7 @@ import {
 	loadPitasks,
 } from "../../../extensions/coms/coms-shared.js";
 import { createComsPeerRuntime, type ComsPeerRuntime, type ComsPeerStopOptions } from "../../../extensions/coms/coms-p2p.js";
-import { hasBusyComsPeers, publishTaskStore, publishWorkloadSources, resetSessionBridge } from "../../../extensions/shared/session-bridge.js";
+import { hasBusyComsPeers, publishTaskStore, publishWorkloadSources, publishWsHubClient, resetSessionBridge } from "../../../extensions/shared/session-bridge.js";
 import { createWsHubClient, type WsHubClient } from "../../../extensions/shared/ws-hub-client.js";
 import { withIsolatedComsEnv } from "../helpers/isolated-env.js";
 import { makeTempDir } from "../helpers/temp-dirs.js";
@@ -346,5 +346,156 @@ describe("COMS push-wake helpers & runtime (#1682)", () => {
 		await waitFor(() => hasBusyComsPeers(parentSid) === true);
 		await parent.runtime.stop({ reason: "stop" });
 		assert.equal(hasBusyComsPeers(parentSid), false);
+	});
+
+	it("discards stale task.list RPC response when newer task.changed event arrives in flight", async () => {
+		const { workspace, comsDir, project } = setupWorkspace("stale-rpc");
+		const parentSid = "sess-parent-stale", workerSid = "sess-worker-stale";
+		const parent = await bootPeer({ name: "parent", sessionId: parentSid, project, cwd: workspace, comsDir, stalledIdleWakeMs: 120 });
+
+		let resolveSlowList: ((res: { tasks: Array<Record<string, unknown>> }) => void) | null = null;
+		let listCallCount = 0;
+		const client = createWsHubClient({
+			url: getHub().wsPeerUrl,
+			hello: { sessionId: workerSid, project, cwd: "/remote/stale", cname: "worker-stale", capabilities: ["session", "coms", "task"] },
+			reconnect: false,
+		});
+		simClients.push(client);
+		client.handleRpc("task", "list", () => {
+			listCallCount++;
+			if (listCallCount === 1) {
+				return new Promise((resolve) => { resolveSlowList = resolve; });
+			}
+			return { tasks: [{ id: "1", status: "completed", createdBy: { type: "coms", session: parentSid, origin: "parent" } }] };
+		});
+		const welcomed = new Promise<void>((res) => { client.onWelcome(() => res()); });
+		client.connect();
+		await welcomed;
+		await client.rpc("coms", "register", {
+			coms_session_id: workerSid, name: "worker-stale", purpose: "worker", color: "#00ffaa", project, explicit: false,
+			cwd: "/remote/stale", model: "test-model", endpoint: `ws-hub://${workerSid}`, pid: process.pid,
+			started_at: new Date().toISOString(), pi_session_id: workerSid,
+		});
+		await client.rpc("coms", "heartbeat", { busy: false, queue_depth: 0, workload: { agents: 0, tasks: 1, crons: 0 } });
+		await waitFor(() => resolveSlowList !== null);
+
+		// Newer task.changed completion arrives BEFORE the slow task.list RPC resolves with stale pending task.
+		client.emitEvent("task", "task.changed", {
+			sessionId: workerSid,
+			action: "sync",
+			tasks: [{ id: "1", status: "completed", createdBy: { type: "coms", session: parentSid, origin: "parent" } }],
+		}, workerSid);
+		await sleep(30);
+		resolveSlowList!({ tasks: [{ id: "1", status: "pending", createdBy: { type: "coms", session: parentSid, origin: "parent" } }] });
+
+		await sleep(220);
+		assert.equal(parent.sent.filter((s) => s.msg.customType === COMS_PEER_STALLED_CUSTOM_TYPE).length, 0);
+	});
+
+	it("aborts stalled-idle wake when live task verification RPC fails", async () => {
+		const { workspace, comsDir, project } = setupWorkspace("rpc-fail");
+		const parentSid = "sess-parent-fail", workerSid = "sess-worker-fail";
+		const sharedParentClient = createWsHubClient({
+			url: getHub().wsPeerUrl,
+			hello: { sessionId: parentSid, project, cwd: workspace, cname: "parent", capabilities: ["session", "coms"] },
+			reconnect: false,
+		});
+		simClients.push(sharedParentClient);
+		const parentWelcomed = new Promise<void>((res) => { sharedParentClient.onWelcome(() => res()); });
+		sharedParentClient.connect();
+		await parentWelcomed;
+		const origRpc = sharedParentClient.rpc.bind(sharedParentClient);
+		let failTaskList = false;
+		let failedTaskListCalls = 0;
+		(sharedParentClient as any).rpc = (domain: string, method: string, params?: any, opts?: any) => {
+			if (failTaskList && domain === "task" && method === "list") {
+				failedTaskListCalls++;
+				return Promise.reject(new Error("simulated hub task.list failure"));
+			}
+			return origRpc(domain as any, method, params, opts);
+		};
+		publishWsHubClient(() => sharedParentClient, parentSid);
+
+		const parent = await bootPeer({ name: "parent", sessionId: parentSid, project, cwd: workspace, comsDir, stalledIdleWakeMs: 90 });
+
+		const client = createWsHubClient({
+			url: getHub().wsPeerUrl,
+			hello: { sessionId: workerSid, project, cwd: "/remote/fail", cname: "worker-fail", capabilities: ["session", "coms", "task"] },
+			reconnect: false,
+		});
+		simClients.push(client);
+		client.handleRpc("task", "list", () => ({
+			tasks: [{ id: "1", status: "in_progress", createdBy: { type: "coms", session: parentSid, origin: "parent" } }],
+		}));
+		const welcomed = new Promise<void>((res) => { client.onWelcome(() => res()); });
+		client.connect();
+		await welcomed;
+		await client.rpc("coms", "register", {
+			coms_session_id: workerSid, name: "worker-fail", purpose: "worker", color: "#00ffaa", project, explicit: false,
+			cwd: "/remote/fail", model: "test-model", endpoint: `ws-hub://${workerSid}`, pid: process.pid,
+			started_at: new Date().toISOString(), pi_session_id: workerSid,
+		});
+		// Push initial snapshot so timer arms, then fail subsequent task.list verification when timer fires.
+		client.emitEvent("task", "task.changed", {
+			sessionId: workerSid,
+			action: "snapshot",
+			tasks: [{ id: "1", status: "in_progress", createdBy: { type: "coms", session: parentSid, origin: "parent" } }],
+		}, workerSid);
+		await client.rpc("coms", "heartbeat", { busy: false, queue_depth: 0, workload: { agents: 0, tasks: 1, crons: 0 } });
+		await waitFor(() => parent.runtime.getPeerCards().some((c) => c.name === "worker-fail"));
+		failTaskList = true;
+
+		await waitFor(() => failedTaskListCalls >= 1);
+		await sleep(80);
+		assert.equal(parent.sent.filter((s) => s.msg.customType === COMS_PEER_STALLED_CUSTOM_TYPE).length, 0);
+	});
+
+	it("wakes on unexpected Peer left when tasks were delegated before first snapshot arrives", async () => {
+		const { workspace, comsDir, project } = setupWorkspace("delegated-early-drop");
+		const parentSid = "sess-parent-deleg", workerSid = "sess-worker-deleg";
+		const sharedParentClient = createWsHubClient({
+			url: getHub().wsPeerUrl,
+			hello: { sessionId: parentSid, project, cwd: workspace, cname: "parent", capabilities: ["session", "coms"] },
+			reconnect: false,
+		});
+		simClients.push(sharedParentClient);
+		const parentWelcomed = new Promise<void>((res) => { sharedParentClient.onWelcome(() => res()); });
+		sharedParentClient.connect();
+		await parentWelcomed;
+		publishWsHubClient(() => sharedParentClient, parentSid);
+
+		const parent = await bootPeer({ name: "parent", sessionId: parentSid, project, cwd: workspace, comsDir, stalledIdleWakeMs: 250 });
+
+		const client = createWsHubClient({
+			url: getHub().wsPeerUrl,
+			hello: { sessionId: workerSid, project, cwd: "/remote/deleg", cname: "worker-deleg", capabilities: ["session", "coms", "task"] },
+			reconnect: false,
+		});
+		simClients.push(client);
+		// Block task.list indefinitely so peerTaskSnapshots stays unpopulated on parent; return task.create without tasks[].
+		client.handleRpc("task", "list", () => new Promise(() => {}));
+		client.handleRpc("task", "create", () => ({ created: [{ id: "1", subject: "Early drop work", status: "pending" }] }));
+		client.handleRpc("coms", "deliver", () => ({ ok: true, queue_depth: 1 }));
+		const welcomed = new Promise<void>((res) => { client.onWelcome(() => res()); });
+		client.connect();
+		await welcomed;
+		await client.rpc("coms", "register", {
+			coms_session_id: workerSid, name: "worker-deleg", purpose: "worker", color: "#00ffaa", project, explicit: false,
+			cwd: "/remote/deleg", model: "test-model", endpoint: `ws-hub://${workerSid}`, pid: process.pid,
+			started_at: new Date().toISOString(), pi_session_id: workerSid,
+		});
+		await client.rpc("coms", "heartbeat", { busy: true, queue_depth: 0, workload: { agents: 0, tasks: 0, crons: 0 } });
+		await waitFor(() => parent.runtime.getPeerCards().some((c) => c.name === "worker-deleg"));
+
+		await parent.tools.get("coms_send").execute("c-early", {
+			target: "worker-deleg",
+			prompt: "Start work",
+			tasks: [{ subject: "Early drop work", description: "must wake on crash" }],
+		});
+		client.close();
+		await waitFor(() => parent.sent.some((s) => s.msg.customType === COMS_PEER_LEFT_CUSTOM_TYPE && s.msg.content.includes("worker-deleg")));
+		const leftEv = parent.sent.find((s) => s.msg.customType === COMS_PEER_LEFT_CUSTOM_TYPE && s.msg.content.includes("worker-deleg"))!;
+		assert.deepEqual(leftEv.opts, { deliverAs: "followUp", triggerTurn: true });
+		assert.match(leftEv.msg.content, /1 unfinished task/);
 	});
 });

@@ -1211,6 +1211,9 @@ export function createComsPeerRuntime(
 	/** #1933: peer `pi_session_id` & cached `pi-ws-server` task snapshots (zero local-disk fallback). */
 	const peerPiSessionIds = new Map<string, string>();
 	const peerTaskSnapshots = new Map<string, Array<Record<string, any>>>();
+	const peerTaskEventSeq = new Map<string, number>();
+	/** Delegated task count tracked until the peer's first authoritative `pi-ws-server` snapshot arrives (#1933). */
+	const delegatedPendingTasks = new Map<string, number>();
 	const peerTaskRefreshInFlight = new Map<string, Promise<Array<Record<string, any>> | null>>();
 	/** #1682: per-peer debounced stalled-idle wake state (one-shot per idle episode). */
 	interface PeerIdleWakeState {
@@ -1963,6 +1966,7 @@ export function createComsPeerRuntime(
 		}
 		const targetPiSid = peerPiSessionIds.get(sid) || sid;
 		const gen = sessionGeneration;
+		const seqBefore = peerTaskEventSeq.get(sid) ?? 0;
 		const req = client
 			.rpc<{ tasks?: Array<Record<string, any>> }>(
 				"task",
@@ -1974,12 +1978,17 @@ export function createComsPeerRuntime(
 				if (shuttingDown || sessionGeneration !== gen) return null;
 				if (!peerCards.has(sid) && !knownPeerSessions.has(sid)) return null;
 				const tasks = Array.isArray(res?.tasks) ? res.tasks : [];
+				if ((peerTaskEventSeq.get(sid) ?? 0) !== seqBefore) {
+					log.debug("peer_task_snapshot_stale_rpc_discarded", { sid, targetPiSid, seqBefore });
+					return peerTaskSnapshots.get(sid) ?? tasks;
+				}
 				peerTaskSnapshots.set(sid, tasks);
+				delegatedPendingTasks.delete(sid);
 				log.debug("peer_task_snapshot_refreshed", { sid, targetPiSid, count: tasks.length });
 				return tasks;
 			})
 			.catch((err) => {
-				log.debug("peer_task_refresh_failed", {
+				log.warn("peer_task_refresh_failed", {
 					sid,
 					targetPiSid,
 					error: err instanceof Error ? err.message : String(err),
@@ -1997,7 +2006,10 @@ export function createComsPeerRuntime(
 
 	function getPeerUnfinishedOwnTaskCount(sid: string): number {
 		if (!identity) return 0;
-		return countUnfinishedComsOriginTasks(peerTaskSnapshots.get(sid), identity.coms_session_id);
+		if (peerTaskSnapshots.has(sid)) {
+			return countUnfinishedComsOriginTasks(peerTaskSnapshots.get(sid), identity.coms_session_id);
+		}
+		return delegatedPendingTasks.get(sid) ?? 0;
 	}
 
 	function evaluatePeerIdleWake(sid: string, opts?: { forceTaskCheck?: boolean; skipFetch?: boolean }): void {
@@ -2082,8 +2094,12 @@ export function createComsPeerRuntime(
 				log.debug("peer_stalled_idle_wake_aborted", { sid, peer: preCard.name, reason: "already_woke" });
 				return;
 			}
-			await refreshPeerTasksFromHub(sid);
+			const refreshed = await refreshPeerTasksFromHub(sid);
 			if (shuttingDown || !identity || sessionGeneration !== gen) return;
+			if (refreshed === null) {
+				log.warn("peer_stalled_idle_wake_aborted", { sid, peer: preCard.name, reason: "task_refresh_failed" });
+				return;
+			}
 			const liveCard = peerCards.get(sid);
 			const liveState = peerIdleWakeStates.get(sid);
 			if (!liveCard) return;
@@ -2201,6 +2217,8 @@ export function createComsPeerRuntime(
 		if (!knownPeerSessions.has(sid)) {
 			peerPiSessionIds.delete(sid);
 			peerTaskSnapshots.delete(sid);
+			peerTaskEventSeq.delete(sid);
+			delegatedPendingTasks.delete(sid);
 			peerTaskRefreshInFlight.delete(sid);
 			return false;
 		}
@@ -2214,6 +2232,8 @@ export function createComsPeerRuntime(
 				: 0;
 		peerPiSessionIds.delete(sid);
 		peerTaskSnapshots.delete(sid);
+		peerTaskEventSeq.delete(sid);
+		delegatedPendingTasks.delete(sid);
 		peerTaskRefreshInFlight.delete(sid);
 		const shouldWake = !shuttingDown && !wasExplicitlyKilled && !expectedLeave && unfinishedCount > 0;
 		if (!shouldWake && !shouldAnnouncePeerLeft(peerCards.values(), name)) return false;
@@ -3326,6 +3346,8 @@ export function createComsPeerRuntime(
 		clearAllPeerIdleWakes("start");
 		peerPiSessionIds.clear();
 		peerTaskSnapshots.clear();
+		peerTaskEventSeq.clear();
+		delegatedPendingTasks.clear();
 		peerTaskRefreshInFlight.clear();
 		explicitlyKilledSessions.clear();
 		explicitlyKilledNames.clear();
@@ -3999,7 +4021,9 @@ Do not respond to this message.`;
 			const sid = resolvePeerComsSessionId(hubSid);
 			if (!sid || sid === identity.coms_session_id) return;
 			if (!Array.isArray(payload?.tasks)) return;
+			peerTaskEventSeq.set(sid, (peerTaskEventSeq.get(sid) ?? 0) + 1);
 			peerTaskSnapshots.set(sid, payload.tasks);
+			delegatedPendingTasks.delete(sid);
 			log.debug("peer_task_snapshot_updated_from_event", {
 				sid,
 				hubSid,
@@ -4595,6 +4619,12 @@ Do not respond to this message.`;
 						wsClient,
 					);
 					if (count > 0) {
+						if (!peerTaskSnapshots.has(target.coms_session_id)) {
+							delegatedPendingTasks.set(
+								target.coms_session_id,
+								(delegatedPendingTasks.get(target.coms_session_id) ?? 0) + count,
+							);
+						}
 						void refreshPeerTasksFromHub(target.coms_session_id).then((tasks) => {
 							if (tasks !== null && !shuttingDown) evaluatePeerIdleWake(target.coms_session_id, { forceTaskCheck: true, skipFetch: true });
 						});
@@ -5442,6 +5472,12 @@ Do not respond to this message.`;
 				}
 				const detailsExtra: Record<string, unknown> = { transport: "ws-hub" };
 
+				if (created.length > 0 && !peerTaskSnapshots.has(target.coms_session_id)) {
+					delegatedPendingTasks.set(
+						target.coms_session_id,
+						(delegatedPendingTasks.get(target.coms_session_id) ?? 0) + created.length,
+					);
+				}
 				void refreshPeerTasksFromHub(target.coms_session_id).then((tasks) => {
 					if (tasks !== null && !shuttingDown) evaluatePeerIdleWake(target.coms_session_id, { forceTaskCheck: true, skipFetch: true });
 				});
@@ -6924,6 +6960,8 @@ Do not respond to this message.`;
 		clearAllPeerIdleWakes("shutdown");
 		peerPiSessionIds.clear();
 		peerTaskSnapshots.clear();
+		peerTaskEventSeq.clear();
+		delegatedPendingTasks.clear();
 		peerTaskRefreshInFlight.clear();
 		explicitlyKilledSessions.clear();
 		explicitlyKilledNames.clear();

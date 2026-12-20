@@ -1475,6 +1475,11 @@ describe("pi-ws-server runtime-handler <-> pidash-server real contract (#1893)",
     await welcomed;
     peer.emitEvent("task", "task.changed", { sessionId: "remote-peer-task-1", action: "snapshot", tasks: peerTasks }, "remote-peer-task-1");
 
+    await waitUntil(async () => {
+      const probe = await httpJson(pidash.port, `/api/tasks?project=remote-proj`);
+      return probe.status === 200 && probe.body?.total === 2;
+    }, "pidash-server live task.changed cache hydrated");
+
     const res = await httpJson(pidash.port, `/api/tasks?cwd=${encodeURIComponent(dir)}&project=remote-proj`);
     assert.equal(res.status, 200);
     assert.equal(res.body.total, 2);
@@ -1489,5 +1494,10 @@ describe("pi-ws-server runtime-handler <-> pidash-server real contract (#1893)",
     );
     assert.equal(JSON.stringify(res.body).includes("Stale host file"), false);
     assert.equal(JSON.stringify(res.body).includes("SECRET_BODY"), false);
+
+    // cwd-only query without project excludes unrelated project tasks
+    const cwdOnlyRes = await httpJson(pidash.port, `/api/tasks?cwd=${encodeURIComponent(dir)}`);
+    assert.equal(cwdOnlyRes.status, 200);
+    assert.equal(cwdOnlyRes.body.total, 0);
   });
 });

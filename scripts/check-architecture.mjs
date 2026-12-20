@@ -135,14 +135,7 @@ const PIDASH_API_FILE_RE = /^scripts\/pidash-api(?:-[^/]+)?\.(?:ts|tsx|mts|cts|j
 const WS_HUB_SERVER_FILE_RE = /^scripts\/(?:pi-ws-server|ws-hub\/[^/]+)\.(?:ts|tsx|mts|cts|js|mjs|cjs)$/;
 const WS_SERVER_MEMBER_NAMES = new Set(["Server", "WebSocketServer"]);
 const PI_TASKS_PATH_RE = /\.pi[\\/]+tasks(?:$|[\\/])/;
-const COMS_FORBIDDEN_TASK_STORE_EXPORTS = new Set([
-  "TaskStore",
-  "createTasksAtStorePath",
-  "getTaskAtStorePath",
-  "listTasksAtStorePath",
-  "updateTaskAtStorePath",
-  "deleteTaskAtStorePath",
-]);
+const COMS_ALLOWED_TASK_STORE_EXPORTS = new Set(["resolveStorePath"]);
 
 /**
  * Explicit allowlist of runtime files permitted to instantiate a WebSocket server.
@@ -564,16 +557,24 @@ function checkNoCrossSessionTaskDiskReads(sf, relFile, absRoot, fileAbs, specs, 
     return false;
   }
 
+  function isTaskStoreSpecifier(cleanSpec) {
+    const targetRel = resolveRelativeTargetRel(absRoot, fileAbs, cleanSpec);
+    const targetNoExt = targetRel ? stripKnownExtension(targetRel) : "";
+    return (
+      targetNoExt === "extensions/pitasks/task-store" ||
+      /(?:^|\/)pitasks\/task-store(?:\.[a-z]+)?$/.test(cleanSpec)
+    );
+  }
+
+  // Lines already checked via static ImportDeclaration in extensions/coms/, so every other
+  // import form (dynamic `import()`, `require()`, `createRequire`, `export ... from`) is caught below.
+  const handledComsStaticImportLines = new Set();
+
   if (isPidashApi) {
     for (const imp of specs) {
       if (imp.isTypeOnly) continue;
       const cleanSpec = stripQueryAndHash(imp.specifier);
-      const targetRel = resolveRelativeTargetRel(absRoot, fileAbs, cleanSpec);
-      const targetNoExt = targetRel ? stripKnownExtension(targetRel) : "";
-      const hitsTaskStore =
-        targetNoExt === "extensions/pitasks/task-store" ||
-        /(?:^|\/)pitasks\/task-store(?:\.[a-z]+)?$/.test(cleanSpec);
-      if (hitsTaskStore) {
+      if (isTaskStoreSpecifier(cleanSpec)) {
         violations.push({
           rule: "no-cross-session-task-disk-reads",
           file: relFile,
@@ -595,21 +596,26 @@ function checkNoCrossSessionTaskDiskReads(sf, relFile, absRoot, fileAbs, specs, 
     if (isComs && ts.isImportDeclaration(node) && !node.importClause?.isTypeOnly) {
       if (isStaticStringNode(node.moduleSpecifier, ts)) {
         const cleanSpec = stripQueryAndHash(node.moduleSpecifier.text);
-        const targetRel = resolveRelativeTargetRel(absRoot, fileAbs, cleanSpec);
-        const targetNoExt = targetRel ? stripKnownExtension(targetRel) : "";
-        const hitsTaskStore =
-          targetNoExt === "extensions/pitasks/task-store" ||
-          /(?:^|\/)pitasks\/task-store(?:\.[a-z]+)?$/.test(cleanSpec);
-        const named = node.importClause?.namedBindings;
-        if (hitsTaskStore && named && ts.isNamedImports(named)) {
-          for (const el of named.elements) {
-            if (el.isTypeOnly) continue;
-            const importedName = el.propertyName ? el.propertyName.text : el.name.text;
-            if (COMS_FORBIDDEN_TASK_STORE_EXPORTS.has(importedName)) {
-              pushViolation(
-                el,
-                `extensions/coms/ must not import "${importedName}" from "${cleanSpec}" — route peer tasks exclusively through pi-ws-server`,
-              );
+        if (isTaskStoreSpecifier(cleanSpec)) {
+          const line = sf.getLineAndCharacterOfPosition(node.getStart(sf)).line + 1;
+          handledComsStaticImportLines.add(line);
+          const clause = node.importClause;
+          const named = clause?.namedBindings;
+          if (!clause || clause.name || !named || !ts.isNamedImports(named)) {
+            pushViolation(
+              node,
+              `extensions/coms/ must not import "${cleanSpec}" via default/namespace/side-effect import — route peer tasks exclusively through pi-ws-server`,
+            );
+          } else {
+            for (const el of named.elements) {
+              if (el.isTypeOnly) continue;
+              const importedName = el.propertyName ? el.propertyName.text : el.name.text;
+              if (!COMS_ALLOWED_TASK_STORE_EXPORTS.has(importedName)) {
+                pushViolation(
+                  el,
+                  `extensions/coms/ must not import "${importedName}" from "${cleanSpec}" — route peer tasks exclusively through pi-ws-server`,
+                );
+              }
             }
           }
         }
@@ -657,6 +663,22 @@ function checkNoCrossSessionTaskDiskReads(sf, relFile, absRoot, fileAbs, specs, 
   }
 
   visit(sf);
+
+  if (isComs) {
+    for (const imp of specs) {
+      if (imp.isTypeOnly) continue;
+      if (handledComsStaticImportLines.has(imp.line)) continue;
+      const cleanSpec = stripQueryAndHash(imp.specifier);
+      if (isTaskStoreSpecifier(cleanSpec)) {
+        violations.push({
+          rule: "no-cross-session-task-disk-reads",
+          file: relFile,
+          line: imp.line,
+          reason: `extensions/coms/ must not dynamically load or re-export "${imp.specifier}" — route peer tasks exclusively through pi-ws-server`,
+        });
+      }
+    }
+  }
 }
 
 function stripQueryAndHash(specifier) {
