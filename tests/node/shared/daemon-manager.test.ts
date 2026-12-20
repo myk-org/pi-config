@@ -15,6 +15,7 @@ import {
   findJitiPath,
   findJitiUnder,
   getGitBranch,
+  killDaemon,
   parseHealth,
   registerDaemonCommand,
   registerDaemonManageTool,
@@ -203,6 +204,49 @@ describe("spawnDaemon", () => {
     });
     assert.ok(logs.some((m) => m.includes("jiti-cli.mjs not found")));
     assert.ok(!logs.some((m) => m.startsWith("spawning daemon:")));
+  });
+});
+
+describe("killDaemon", () => {
+  it("skips pkill under NODE_TEST_CONTEXT", () => {
+    const logs: string[] = [];
+    let ran = false;
+    killDaemon("scripts/pi-ws-server.ts", (msg) => logs.push(msg), {
+      env: { NODE_TEST_CONTEXT: "child-v8" },
+      exec: () => { ran = true; },
+    });
+    assert.equal(ran, false);
+    assert.ok(logs.some((m) => m.includes("kill_daemon_skipped_in_test_context")));
+  });
+
+  it("skips pkill when PI_TEST_ISOLATED is 1", () => {
+    const logs: string[] = [];
+    let ran = false;
+    killDaemon("scripts/pi-ws-server.ts", (msg) => logs.push(msg), {
+      env: { PI_TEST_ISOLATED: "1" },
+      exec: () => { ran = true; },
+    });
+    assert.equal(ran, false);
+    assert.ok(logs.some((m) => m.includes("kill_daemon_skipped_in_test_context")));
+  });
+
+  it("runs injected exec outside test context", () => {
+    const logs: string[] = [];
+    const cmds: string[] = [];
+    killDaemon("test-daemon-pattern", (msg) => logs.push(msg), {
+      env: {},
+      exec: (cmd) => { cmds.push(cmd); },
+    });
+    assert.deepEqual(cmds, ['pkill -f "test-daemon-pattern"']);
+    assert.ok(logs.some((m) => m.includes("killed processes matching: test-daemon-pattern")));
+  });
+
+  it("skips default pkill inside a test process despite empty env override", () => {
+    const logs: string[] = [];
+    killDaemon("scripts/pi-ws-server.ts", (msg) => logs.push(msg), {
+      env: {},
+    });
+    assert.ok(logs.some((m) => m.includes("kill_daemon_skipped_in_test_context")));
   });
 });
 
