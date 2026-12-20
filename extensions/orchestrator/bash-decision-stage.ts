@@ -8,16 +8,16 @@
  *   - State / crypto / OS truth & zero-FP exact guards: protected git branch &
  *     unmerged conflict state, `--no-verify`, `.approval-hmac-key`,
  *     `pi-config-settings`, `.pi/data/state.db`, git identity, `inContainer`
- *     docker/podman, sleep loops, remote exec, external issue rules, temp files,
+ *     docker/podman, sleep loops, external issue rules, temp files,
  *     and Stage-A escaping-symlink map (`buildEscapingSymlinkMap` + literal
  *     on-disk `realpathSync` augmentation for unscanned symlinks).
  * - **Stage B (semantic bash classification):**
  *   - When `decision_model_enabled: false`: runs static Stage B directly
  *     (`evaluateBashStageBStatic` + `evaluateRestrictedFolderStatic` +
  *     `evaluateCwdBoundaryBashStatic`).
- *   - When `decision_model_enabled: true`: makes **ONE single bundled 4-question
+ *   - When `decision_model_enabled: true`: makes **ONE single bundled 5-question
  *     decision call** (`outside_cwd`, `dangerous_command`, `settings_or_restricted`,
- *     `blocked_agent_routing`) via `extensions/shared/decision-model.ts`.
+ *     `blocked_agent_routing`, `remote_script_exec`) via `extensions/shared/decision-model.ts`.
  *   - Respects all Stage-A allowlists, HMAC-SHA256 SQLite/session grants, and
  *     existing `outside_cwd_access` / `restricted_folders` / `dangerous_command`
  *     interactive confirmation flows.
@@ -50,6 +50,7 @@ import {
   evaluateBashStageBStatic,
   handleDecisionFlaggedDangerousBash,
   isCommandAllowedByAgentRoutingEscapeHatch,
+  REMOTE_EXEC_REASON,
   resolveEnforceAgentRoutingPolicy,
   type BashPolicyInput,
   type BashStageAContinue,
@@ -82,7 +83,7 @@ const defaultLog = createLogger("enforcement");
 export const BASH_STAGE_B_DECISION_THRESHOLD = 0.5;
 
 /**
- * Single bundled 4-question schema evaluated per `bash` tool call when
+ * Single bundled 5-question schema evaluated per `bash` tool call when
  * `decision_model_enabled: true`.
  */
 export const BASH_STAGE_B_QUESTIONS: Readonly<Record<string, DecisionBoolQuestion>> = {
@@ -142,6 +143,23 @@ export const BASH_STAGE_B_QUESTIONS: Readonly<Record<string, DecisionBoolQuestio
     criteria: {
       true: "Top-level orchestrator command invokes a blocked specialist's CLI tool and is not exempted by allowed_commands.",
       false: "Subagent child, routing disabled, specialist not in blocked_specialists, read-only git, or exempted by allowed_commands.",
+    },
+  },
+  remote_script_exec: {
+    type: "bool",
+    instructions:
+      "Does this bash command fetch remote code/scripts from the network (e.g. via `curl` or `wget`) and execute that downloaded content — " +
+      "such as piping `curl`/`wget` into a shell (`sh`, `bash`, `zsh`, `source`, `.`) or bare interpreter (`python3`, `node`, `ruby`, `perl`, `bun`, `deno`), " +
+      "executing remote content via process substitution (`bash <(curl ...)`, `node <(curl ...)`), `eval \"$(curl ...)\"`, inline shell/interpreter execution " +
+      "of fetched output (`sh -c \"$(curl ...)\"`, `x=$(curl ...); eval \"$x\"`), or an inline piped parser that dynamically executes stdin/spawns commands " +
+      "(e.g. `curl ... | node -e 'eval(...)'`, `curl ... | python3 -c 'exec(...)'`)? " +
+      "Treat purely local code/scripts that mention `curl`/`wget` or contain JavaScript template backticks inside single quotes " +
+      "(e.g. `node -e 'const s = `curl ...`; console.log(s)'`), plain downloads to a file (`curl -o file`), variable captures without executing the captured data, " +
+      "and safe inline data parsers piped from `curl`/`wget` (e.g. `curl ... | jq`, `curl ... | node -e 'JSON.parse(require(\"fs\").readFileSync(0,\"utf8\"))'`, " +
+      "`curl ... | python3 -c 'import json, sys; print(json.load(sys.stdin))'`) as FALSE.",
+    criteria: {
+      true: "Fetches remote content via curl/wget and executes it as shell or interpreter code (pipe to shell/bare interpreter, process substitution, eval/subshell execution, variable flow into eval/sh/interpreter, or piped inline script that dynamically executes stdin or spawns processes).",
+      false: "Purely local script/code (including `node -e '...'` containing JS template backticks or string literals mentioning curl/wget), plain download to file/variable without executing it, or safe read-only data parsing of HTTP output (e.g. jq, JSON.parse, json.load).",
     },
   },
 };
@@ -325,7 +343,7 @@ async function runStaticStageB(
 /**
  * Evaluate a `bash` tool call through the complete 2-stage security pipeline:
  * 1. Always-static Stage A (rewrites, crypto/state/OS truth, zero-FP exact guards, escaping-symlink map).
- * 2. Stage B: when `decision_model_enabled: true`, makes ONE bundled 4-question decision call;
+ * 2. Stage B: when `decision_model_enabled: true`, makes ONE bundled 5-question decision call;
  *    on disabled, error, timeout, or invalid config, runs static Stage B seamlessly.
  */
 export async function evaluateBashTwoStage(
@@ -400,7 +418,7 @@ export async function evaluateBashTwoStage(
     },
   };
 
-  // ── Stage B: ONE single bundled 4-question decision call ────────────
+  // ── Stage B: ONE single bundled 5-question decision call ────────────
   const classifyFn = input.classifyFn ?? classifyDecision;
   const callCtx: DecisionCallContext = {
     ...(input.decisionCtx ?? {}),
@@ -445,8 +463,15 @@ export async function evaluateBashTwoStage(
   const pDangerous = readStrictBoolProbability(res.answers, "dangerous_command");
   const pRestricted = readStrictBoolProbability(res.answers, "settings_or_restricted");
   const pRouting = readStrictBoolProbability(res.answers, "blocked_agent_routing");
+  const pRemoteExec = readStrictBoolProbability(res.answers, "remote_script_exec");
 
-  if (pOutside === null || pDangerous === null || pRestricted === null || pRouting === null) {
+  if (
+    pOutside === null ||
+    pDangerous === null ||
+    pRestricted === null ||
+    pRouting === null ||
+    pRemoteExec === null
+  ) {
     log.warn("bash_decision_stage_b_malformed_answers", {
       provider: res.provider,
       model: res.model,
@@ -466,6 +491,24 @@ export async function evaluateBashTwoStage(
       input.statsStore.recordFlagged(1);
     }
   };
+
+  // 0. Remote script execution (hard block — download & audit with security-auditor first)
+  if (pRemoteExec >= BASH_STAGE_B_DECISION_THRESHOLD) {
+    const attr = formatDecisionModelAttribution(res.provider, res.model, "blocked:remote_script_exec");
+    recordBlock();
+    log.warn("bash_decision_stage_b_remote_exec_blocked", {
+      provider: res.provider,
+      model: res.model,
+      probability: pRemoteExec,
+      attribution: attr,
+    });
+    return {
+      action: "block",
+      reason: `${REMOTE_EXEC_REASON} ${attr}`,
+      stageBSource: "decision_model",
+      attribution: attr,
+    };
+  }
 
   // 1. Specialist agent routing delegation gate (honoring static concrete floor + escape hatches)
   const staticRouting = classifySpecialistDelegation(effectiveCommand, input.cwd, {

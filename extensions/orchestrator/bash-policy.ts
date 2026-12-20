@@ -3367,7 +3367,7 @@ export function checkPythonPipBlock(command: string, cmdLower: string): Enforcem
   return undefined;
 }
 
-const REMOTE_EXEC_REASON = "\u26d4 Remote script execution is forbidden. Download the script first, audit it with security-auditor, then run if safe.";
+export const REMOTE_EXEC_REASON = "\u26d4 Remote script execution is forbidden. Download the script first, audit it with security-auditor, then run if safe.";
 const REMOTE_PIPE_SHELL_RE = /\b(curl|wget)\b.*\|(?!\|)\s*(?:sudo\s+(?:-\S+\s+)*|env\s+(?:-\S+\s+)*|uv\s+run\s+)*(?:\/\S+\/)*(ba|c|da|[akz]|fi|tc)?sh\b/;
 const REMOTE_PIPE_INTERP_RE = /\b(curl|wget)\b.*\|(?!\|)\s*(?:sudo\s+(?:-\S+\s+)*|env\s+(?:-\S+\s+)*|uv\s+run\s+)*(?:\/\S+\/)*(python[23]?|perl|ruby|node|deno|bun)\b/;
 const REMOTE_PIPE_INTERP_BROAD_RE = /\b(curl|wget)\b[\s\S]*\|(?!\|)[\s\S]*\b(python[23]?|perl|ruby|node|deno|bun)\b/;
@@ -4269,11 +4269,14 @@ function isSafeRemotePipeInterp(cmd: string): boolean {
 export function checkRemoteExecBlock(cmdLower: string): EnforcementResult {
   if (!cmdLower.includes("curl") && !cmdLower.includes("wget")) return undefined;
   const cmdForExecCheck = cmdLower.replace(REMOTE_HEREDOC_TAIL_RE, "");
-  if (REMOTE_PIPE_SHELL_RE.test(cmdForExecCheck)) {
+  // Strip single-quoted bash literal content so JS template backticks (`curl ...`)
+  // or literal strings inside `node -e '...'` never trigger shell-level pipe/sub checks.
+  const cmdNoSingleQuotes = stripSingleQuotedRegions(cmdForExecCheck);
+  if (REMOTE_PIPE_SHELL_RE.test(cmdNoSingleQuotes)) {
     enfLog.debug("remote_exec_block", "pipe");
     return { block: true, reason: REMOTE_EXEC_REASON };
   }
-  if (REMOTE_PIPE_INTERP_RE.test(cmdForExecCheck)) {
+  if (REMOTE_PIPE_INTERP_RE.test(cmdNoSingleQuotes)) {
     if (!isSafeRemotePipeInterp(cmdForExecCheck)) {
       enfLog.debug("remote_exec_block", "pipe-interp");
       return { block: true, reason: REMOTE_EXEC_REASON };
@@ -4292,18 +4295,18 @@ export function checkRemoteExecBlock(cmdLower: string): EnforcementResult {
       enfLog.debug("remote_exec_allow", "safe-inline-pipe-parser");
     }
   }
-  if (REMOTE_PROCSUB_CMD_RE.test(cmdForExecCheck) ||
-      REMOTE_PROCSUB_SRC_RE.test(cmdForExecCheck) ||
-      REMOTE_PROCSUB_DOT_RE.test(cmdForExecCheck)) {
+  if (REMOTE_PROCSUB_CMD_RE.test(cmdNoSingleQuotes) ||
+      REMOTE_PROCSUB_SRC_RE.test(cmdNoSingleQuotes) ||
+      REMOTE_PROCSUB_DOT_RE.test(cmdNoSingleQuotes)) {
     enfLog.debug("remote_exec_block", "proc-sub");
     return { block: true, reason: REMOTE_EXEC_REASON };
   }
   const curlVars = new Set<string>();
   REMOTE_SAFE_ASSIGN_RE.lastIndex = 0;
-  for (const m of cmdForExecCheck.matchAll(REMOTE_SAFE_ASSIGN_RE)) {
+  for (const m of cmdNoSingleQuotes.matchAll(REMOTE_SAFE_ASSIGN_RE)) {
     if (REMOTE_WORD_RE.test(m[2])) curlVars.add(m[1]);
   }
-  const strippedForSub = cmdForExecCheck.replace(REMOTE_SAFE_ASSIGN_RE, " ");
+  const strippedForSub = cmdNoSingleQuotes.replace(REMOTE_SAFE_ASSIGN_RE, " ");
   const hasCurlSub = REMOTE_CURL_DOLLAR_SUB_RE.test(strippedForSub) || REMOTE_CURL_BACKTICK_SUB_RE.test(strippedForSub);
   if (hasCurlSub || curlVars.size > 0) {
     if (hasCurlSub && (
@@ -4327,12 +4330,12 @@ export function checkRemoteExecBlock(cmdLower: string): EnforcementResult {
       }
     }
   }
-  if (REMOTE_BARE_SUB_DOLLAR_RE.test(cmdForExecCheck) || REMOTE_BARE_SUB_BACKTICK_RE.test(cmdForExecCheck)) {
-    if (REMOTE_ENV_VAR_SUB_RE.test(cmdForExecCheck)) {
+  if (REMOTE_BARE_SUB_DOLLAR_RE.test(cmdNoSingleQuotes) || REMOTE_BARE_SUB_BACKTICK_RE.test(cmdNoSingleQuotes)) {
+    if (REMOTE_ENV_VAR_SUB_RE.test(cmdNoSingleQuotes)) {
       enfLog.debug("remote_exec_block", "env-var-sub");
       return { block: true, reason: REMOTE_EXEC_REASON };
     }
-    const stripped = cmdForExecCheck.replace(REMOTE_SAFE_ASSIGN_BARE_RE, " ");
+    const stripped = cmdNoSingleQuotes.replace(REMOTE_SAFE_ASSIGN_BARE_RE, " ");
     if (REMOTE_BARE_SUB_DOLLAR_RE.test(stripped) || REMOTE_BARE_SUB_BACKTICK_RE.test(stripped)) {
       enfLog.debug("remote_exec_block", "bare-sub");
       return { block: true, reason: REMOTE_EXEC_REASON };
@@ -13429,7 +13432,7 @@ export async function handleDecisionFlaggedDangerousBash(opts: {
  * - State / crypto / OS / exact zero-FP hard guards: review/enforcement storage
  *   (`.pi/data/state.db`, `.approval-hmac-key`, `pi-config-settings`, git identity),
  *   `--no-verify` & `core.hooksPath=/dev/null`, exact protected branch & unmerged
- *   conflict state, `inContainer` docker/podman, sleep loops, remote exec, memory
+ *   conflict state, `inContainer` docker/podman, sleep loops, memory
  *   write guard, external issue rules pre-flight gate, and temp file enforcement.
  */
 export async function evaluateBashStageA(input: BashPolicyInput): Promise<BashStageAResult> {
@@ -15563,11 +15566,6 @@ export async function evaluateBashStageA(input: BashPolicyInput): Promise<BashSt
     };
   }
 
-  const remoteCheck = checkRemoteExecBlock(cmdLower);
-  if (remoteCheck && "block" in remoteCheck) {
-    return { action: "block", reason: remoteCheck.reason };
-  }
-
   // comment_signature: inject Assisted-by footer into gh pr/issue create|comment|edit bodies.
   if (getSetting(input.cwd, "comment_signature")) {
     const modelId = resolveCommentSignatureModelId(input.ctxModelId);
@@ -15719,8 +15717,8 @@ export async function evaluateBashStageA(input: BashPolicyInput): Promise<BashSt
 }
 
 /**
- * Stage B (static) — Semantic-fallback static bash checks (`enforce_agent_routing`
- * delegation gate and static `DANGEROUS_RULES` confirmation flow).
+ * Stage B (static) — Semantic-fallback static bash checks (`checkRemoteExecBlock`,
+ * `enforce_agent_routing` delegation gate, and static `DANGEROUS_RULES` confirmation flow).
  * Runs directly when `decision_model_enabled` is false or as automatic fallback when
  * the Stage-B decision model fails or times out.
  */
@@ -15728,6 +15726,11 @@ export async function evaluateBashStageBStatic(
   input: BashPolicyInput,
   stageA: BashStageAContinue,
 ): Promise<BashPolicyDecision> {
+  const remoteCheck = checkRemoteExecBlock(input.command.trim().toLowerCase());
+  if (remoteCheck && "block" in remoteCheck) {
+    return { action: "block", reason: remoteCheck.reason };
+  }
+
   const delegationCheck = checkSpecialistDelegationBlock(input.command, input.cwd, {
     isSubagentChild: stageA.isSubagentChild,
   });
