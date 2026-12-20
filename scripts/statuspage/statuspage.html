@@ -1207,6 +1207,14 @@ function card(pr, daemons, strictBehind, dirtyWorktrees) {
     : qReviewedKind === "at_head" ? " (at head)"
     : "";
 
+  const aiProbeUnresolved = !aiActive && (
+    ai.provider === "unknown" || Boolean(ai.probe_failed) || Boolean(ai.skipped)
+  );
+  const aiProbeFailed = aiProbeUnresolved && (Boolean(ai.probe_failed) || Boolean(q.probe_failed));
+  const aiProbeReason = aiProbeUnresolved
+    ? (ai.verdict || q.error || (aiProbeFailed ? "Qodo probe unavailable" : "Qodo probe skipped"))
+    : "";
+
   let qodoPill = "";
   if (hasQodo) {
     const qVerdict = qInfo.verdict || pr.qodo_verdict || "not approved";
@@ -1218,7 +1226,19 @@ function card(pr, daemons, strictBehind, dirtyWorktrees) {
          : offHead ? pill(false, `Qodo off head · ${reviewedShort}`, "warn")
          : /NOT on latest main/.test(qVerdict) ? pill(false, `Qodo: ${qVerdict}`, "warn")
          : pill(false, `Qodo: ${qVerdict}`, "no"))
-      : pill(false, q.skipped ? "Qodo: skipped" : "Qodo: unavailable", "mute");
+      : pill(
+          false,
+          q.probe_failed ? "Qodo: unavailable" : (q.skipped ? "Qodo: skipped" : "Qodo: unavailable"),
+          "mute",
+          q.error || ""
+        );
+  } else if (aiProbeUnresolved) {
+    qodoPill = pill(
+      false,
+      aiProbeFailed ? "Qodo probe: unavailable" : "Qodo probe: skipped",
+      aiProbeFailed ? "warn" : "mute",
+      aiProbeReason
+    );
   }
   const crRl = pr.coderabbit_rate_limit || {};
   const crRlLabel = crRl.waived ? (crRl.label || "CodeRabbit: rate-limited (Qodo approved)") : "CodeRabbit: rate-limited";
@@ -1378,6 +1398,7 @@ function card(pr, daemons, strictBehind, dirtyWorktrees) {
           <h3>GitHub review</h3>
           <dl>
             <dt>Decision</dt><dd>${esc(pr.review_decision || "none required")}</dd>
+            ${aiProbeUnresolved ? `<dt>Qodo probe</dt><dd>${esc(aiProbeReason)}</dd>` : ""}
             <dt>Mergeable</dt><dd>${esc(pr.mergeable || "UNKNOWN")}${pr.merge_state_status ? ` (${esc(pr.merge_state_status)})` : ""}</dd>
             <dt>Threads</dt><dd>${pr.threads_open === null ? "unknown" : `${esc(String(pr.threads_open ?? 0))} open`}</dd>
             <dt>Head</dt><dd><code>${esc(pr.head_short || "—")}</code></dd>

@@ -212,7 +212,7 @@ function startBot(opts: {
   const handle = setupDiscordBot({
     piClients,
     piEventHooks: hooks,
-    getActiveSessions: () => [...piClients.values()].map((client) => client.session),
+    wsHub: false,
     log: () => {},
     ...(opts.worktreeOps ? { worktreeOps: opts.worktreeOps } : {}),
     ...(opts.getUsage ? { getUsage: opts.getUsage } : {}),

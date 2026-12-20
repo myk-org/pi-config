@@ -1080,7 +1080,7 @@ export function createComsHandler(opts: ComsHandlerOptions): ComsDomainHandler {
       }
 
       if (method === "POST" && url.pathname === "/api/coms/shutdown") {
-        if (ctx.remoteCaller || ctx.isLoopback === false || ctx.token?.role === "peer") {
+        if (ctx.remoteCaller || ctx.token?.role === "peer") {
           sendJson(res, 403, { error: "COMS HTTP shutdown endpoint is restricted to loopback clients" });
           return true;
         }
