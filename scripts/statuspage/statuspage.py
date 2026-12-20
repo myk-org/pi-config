@@ -2475,7 +2475,7 @@ def _is_supervised_peer(raw: dict[str, Any]) -> bool:
     supervised = raw.get("supervised")
     if isinstance(supervised, bool):
         return supervised
-    return bool(str(raw.get("container") or "").strip())
+    return bool(str(raw.get("container") or "").strip()) or raw.get("remote") is True
 
 
 DEFAULT_PIDASH_PORT = 19190
@@ -2812,6 +2812,12 @@ def _collect_coms_peers_from_pi_ws(
             }
             if container:
                 peer["container"] = container
+            is_remote = raw.get("remote") is True
+            machine = str(raw.get("machine") or "").strip()
+            if is_remote:
+                peer["remote"] = True
+            if machine:
+                peer["machine"] = machine
             peers.append(peer)
 
     if not api_reachable:
@@ -3426,6 +3432,10 @@ def match_peers_to_prs(
                 matched_pr["peer"] = peer["name"]
                 matched_pr["peer_busy"] = bool(peer.get("busy"))
                 matched_pr["peer_sandbox"] = bool(peer.get("container"))
+                if peer.get("remote") is True:
+                    matched_pr["peer_remote"] = True
+                if peer.get("machine"):
+                    matched_pr["peer_machine"] = str(peer.get("machine"))
                 if cwd:
                     matched_pr["peer_cwd"] = cwd
                 peer_session_id = str(peer.get("session_id") or "")
@@ -3503,6 +3513,8 @@ def collect_open_issues(
             "pr": {"number": matched_pr["number"], "url": matched_pr.get("url") or ""} if matched_pr else None,
             "peer": matched_peer["name"] if matched_peer else None,
             "peer_sandbox": bool(matched_peer.get("container")) if matched_peer else False,
+            "peer_remote": bool(matched_peer.get("remote")) if matched_peer else False,
+            "peer_machine": str(matched_peer.get("machine") or "") if matched_peer else "",
         })
     return issues
 
@@ -3674,7 +3686,15 @@ def pr_report(
         reason = pr_err or "could not read PR"
         if isinstance(previous_card, dict) and not previous_card.get("error"):
             preserved = dict(previous_card)
-            for peer_key in ("peer", "peer_busy", "peer_sandbox", "peer_cwd", "peer_session_id"):
+            for peer_key in (
+                "peer",
+                "peer_busy",
+                "peer_sandbox",
+                "peer_remote",
+                "peer_machine",
+                "peer_cwd",
+                "peer_session_id",
+            ):
                 preserved.pop(peer_key, None)
             preserved["stale"] = True
             preserved["stale_reason"] = reason

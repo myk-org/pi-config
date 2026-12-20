@@ -124,10 +124,11 @@ describe("pidash loopback /api/* surface", () => {
   });
 
   it("enforces loopback-only access, GET-only 405, Origin/Host DNS-rebinding guards, and route table", async () => {
-    assert.equal(PIDASH_API_ROUTES.size, 18);
+    assert.equal(PIDASH_API_ROUTES.size, 19);
     assert.equal(PIDASH_API_ROUTES.has("/api/usage"), true);
     assert.equal(PIDASH_API_ROUTES.has("/api/discord"), true);
     assert.equal(PIDASH_API_ROUTES.has("/api/decision-model"), true);
+    assert.equal(PIDASH_API_ROUTES.has("/api/machines"), true);
     assert.equal(PIDASH_API_ROUTES.has("/api/podman-build-status"), true);
 
     const router = createPidashApiRouter(

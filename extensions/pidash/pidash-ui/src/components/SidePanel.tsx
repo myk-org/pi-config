@@ -13,6 +13,7 @@ import { McpPanel } from "./McpPanel";
 import { QaPanel } from "./QaPanel";
 import { UsagePanel } from "./UsagePanel";
 import { SettingsPanel } from "./SettingsPanel";
+import { MachinesPanel } from "./MachinesPanel";
 
 export type PanelTab = "tasks" | "worktrees" | "coms" | "memory" | "mcp" | "qa" | "usage" | "settings";
 
@@ -48,6 +49,7 @@ export function SidePanel({ session, activeTab, onTabChange, onClose, send, onMe
   // Stable identity: panels use notify in effect deps — a new function per
   // render would restart their fetch effects on every session_updated re-render.
   const [toast, setToast] = useState<{ msg: string; level: string } | null>(null);
+  const [machinesOpen, setMachinesOpen] = useState(false);
   useEffect(() => {
     if (!toast) return;
     const t = setTimeout(() => setToast(null), 4000);
@@ -169,8 +171,17 @@ export function SidePanel({ session, activeTab, onTabChange, onClose, send, onMe
         {activeTab === "mcp" && <McpPanel sendCmd={sendCmd} onMessage={onMessage} notify={notify} />}
         {activeTab === "qa" && <QaPanel sendCmd={sendCmd} onMessage={onMessage} notify={notify} />}
         {activeTab === "usage" && <UsagePanel session={session} notify={notify} />}
-        {activeTab === "settings" && <SettingsPanel sendCmd={sendCmd} onMessage={onMessage} notify={notify} cwd={session.cwd} />}
+        {activeTab === "settings" && (
+          <SettingsPanel
+            sendCmd={sendCmd}
+            onMessage={onMessage}
+            notify={notify}
+            cwd={session.cwd}
+            onOpenRemoteMachines={() => setMachinesOpen(true)}
+          />
+        )}
       </div>
+      <MachinesPanel notify={notify} open={machinesOpen} onOpenChange={setMachinesOpen} />
       {toast && (
         <div className={cn(
           "px-3 py-1.5 text-xs border-t",

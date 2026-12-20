@@ -35,6 +35,7 @@ import {
 import {
   clearSettingsCache,
   getSetting,
+  isRemoteHubMode,
   resolveSetting,
   resolveSettingForScope,
   tryResolveMainCheckoutRoot,
@@ -350,6 +351,10 @@ function spawnDaemon(
   bind = DEFAULT_BIND_ADDRESS,
   extraEnv: Record<string, string> = {},
 ): void {
+  if (isRemoteHubMode()) {
+    log.info("pidash_spawn_skipped_remote_hub_mode", { port, bind });
+    return;
+  }
   ensureUiBuilt(import.meta.url, "pidash-ui", debugLog);
   spawnDaemonGeneric({
     serverScript: "pidash-server.ts",
@@ -2618,6 +2623,7 @@ export function registerPidash(
     getBind: (ctx) => getPidashBind(ctx),
     getDisplayUrl: (port, ctx) => getPidashDisplayUrl(port, ctx),
     isEnabled: (ctx) => isPidashEnabled(ctx),
+    isRemoteHubMode: (ctx) => isRemoteHubMode(ctx?.cwd || process.cwd()),
     unrefSocket: isSubagentChild,
     startFailureHint: " — check ~/.pi/pidash-server.log",
     strictCommandUsage: true,
@@ -2670,7 +2676,7 @@ export function registerPidash(
         const WebSocket = _pidashRequire("ws");
         return wsOpts ? new WebSocket(url, wsOpts) : new WebSocket(url);
       }),
-    shouldConnectCtx: (ctx) => isPidashEnabled(ctx) && canConnectCtx(ctx),
+    shouldConnectCtx: (ctx) => !isRemoteHubMode(ctx?.cwd || process.cwd()) && isPidashEnabled(ctx) && canConnectCtx(ctx),
     // Only interactive TUI sessions targeting the local host auto-spawn pidash-server; supervised
     // COMS RPC peers, live subagent children (#1610), containerized peers (`PI_COMS_CONTAINER_NAME`,
     // `PI_WS_HOST=...`, or `PI_PIDASH_HOST=...`), and `node:test` runs (#1653) never auto-spawn locally.
@@ -2678,6 +2684,7 @@ export function registerPidash(
       (!isNodeTest || Boolean(opts.probeHealthDetailsFn)) &&
       !isSubagentChild &&
       !isContainerizedPeer &&
+      !isRemoteHubMode(ctx?.cwd || process.cwd()) &&
       isPidashEnabled(ctx) &&
       ctx?.mode === "tui" &&
       (!hasExplicitHostEnv || isLocalDaemonHost(getPidashHost(ctx))),

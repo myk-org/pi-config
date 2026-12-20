@@ -55,6 +55,8 @@ export interface WsHubClientOptions {
   defaultRpcTimeoutMs?: number;
   /** Unref the underlying TCP socket so short-lived child processes can exit cleanly. */
   unrefSocket?: boolean;
+  /** Invoked when auth is permanently revoked (HTTP 401/403 on upgrade or WS close 4003); stops reconnect. */
+  onAuthRevoked?: (info: { code?: number; statusCode?: number; reason?: string }) => void;
   /** Injectable WebSocket constructor for tests. */
   createWebSocket?: (url: string, wsOpts?: Record<string, unknown>) => any;
 }
@@ -505,10 +507,71 @@ export function createWsHubClient(opts: WsHubClientOptions): WsHubClient {
       log.debug("ws_hub_socket_error", { url: opts.url, error: err?.message ?? String(err) });
     });
 
-    socket.on("close", () => {
+    if (opts.onAuthRevoked) {
+      socket.on("unexpected-response", (req: any, res: any) => {
+        if (ws !== socket) return;
+        const statusCode = typeof res?.statusCode === "number" ? res.statusCode : undefined;
+        if (statusCode === 401 || statusCode === 403) {
+          closed = true;
+          ws = null;
+          clearReconnectTimer();
+          clearHeartbeat();
+          rejectAllPending(`Authentication revoked (HTTP ${statusCode})`);
+          try { res?.resume?.(); } catch {}
+          try { req?.destroy?.(); } catch {}
+          try {
+            socket.terminate?.();
+          } catch {
+            try { socket.close?.(); } catch {}
+          }
+          try {
+            opts.onAuthRevoked?.({
+              statusCode,
+              reason: typeof res?.statusMessage === "string" ? res.statusMessage : undefined,
+            });
+          } catch (err: any) {
+            log.warn("ws_hub_auth_revoked_listener_error", { error: err?.message ?? String(err) });
+          }
+          return;
+        }
+        // Non-auth unexpected HTTP response: abort handshake and allow reconnect.
+        ws = null;
+        clearHeartbeat();
+        rejectAllPending(`Unexpected HTTP response (${statusCode ?? "unknown"})`);
+        try { res?.resume?.(); } catch {}
+        try { req?.destroy?.(); } catch {}
+        try {
+          socket.terminate?.();
+        } catch {
+          try { socket.close?.(); } catch {}
+        }
+        scheduleReconnect();
+      });
+    }
+
+    socket.on("close", (code?: number, reason?: Buffer | string) => {
       if (ws !== socket) return;
       ws = null;
       clearHeartbeat();
+      if (opts.onAuthRevoked && code === 4003) {
+        closed = true;
+        clearReconnectTimer();
+        const reasonStr =
+          typeof reason === "string"
+            ? reason
+            : Buffer.isBuffer(reason)
+              ? reason.toString("utf8")
+              : typeof (reason as any)?.toString === "function"
+                ? String((reason as any).toString("utf8"))
+                : undefined;
+        rejectAllPending(reasonStr || "Authentication revoked (close 4003)");
+        try {
+          opts.onAuthRevoked({ code, reason: reasonStr || undefined });
+        } catch (err: any) {
+          log.warn("ws_hub_auth_revoked_listener_error", { error: err?.message ?? String(err) });
+        }
+        return;
+      }
       rejectAllPending("WebSocket disconnected");
       for (const fn of closeListeners) {
         try { fn(); } catch (err: any) {

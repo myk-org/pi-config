@@ -635,6 +635,17 @@ export function SessionSidebar({
               {s.afkScope === "local" ? "AFK (local)" : "AFK"}
             </span>
           )}
+          {s.remote && (
+            <Badge
+              variant="outline"
+              data-testid="sidebar-peer-remote-badge"
+              data-machine={s.machine ?? ""}
+              className="text-[8px] px-1 py-0 h-3 shrink-0 border-indigo-500/40 text-indigo-700 dark:text-indigo-300"
+              title={s.machine ? `Remote machine: ${s.machine}` : "Remote session"}
+            >
+              {s.machine ? `remote · ${s.machine}` : "remote"}
+            </Badge>
+          )}
           {s.container || containerName ? (
             <Badge
               variant="outline"

@@ -29,6 +29,7 @@ export interface WsHubTokenMintOptions {
   label?: string;
   sessionId?: string;
   machine?: string;
+  remote?: boolean;
   ttlMs?: number;
 }
 
@@ -38,6 +39,7 @@ export interface WsHubTokenMetadata {
   label?: string;
   sessionId?: string;
   machine?: string;
+  remote?: boolean;
   createdAt: string;
   expiresAt?: string;
 }
@@ -59,6 +61,7 @@ interface PersistedTokenEntry {
   sessionId?: string;
   label?: string;
   machine?: string;
+  remote?: boolean;
   createdAt: string;
   expiresAt: string | null;
 }
@@ -163,6 +166,7 @@ export class WsHubTokenStore {
         ...(typeof entry.label === "string" && entry.label ? { label: entry.label } : {}),
         ...(typeof entry.sessionId === "string" && entry.sessionId ? { sessionId: entry.sessionId } : {}),
         ...(typeof entry.machine === "string" && entry.machine ? { machine: entry.machine } : {}),
+        ...(entry.remote === true ? { remote: true } : {}),
         createdAt: entry.createdAt,
         ...(expiresAt ? { expiresAt } : {}),
       };
@@ -195,6 +199,7 @@ export class WsHubTokenStore {
         ...(record.meta.sessionId ? { sessionId: record.meta.sessionId } : {}),
         ...(record.meta.label ? { label: record.meta.label } : {}),
         ...(record.meta.machine ? { machine: record.meta.machine } : {}),
+        ...(record.meta.remote === true ? { remote: true } : {}),
         createdAt: record.meta.createdAt,
         expiresAt: record.meta.expiresAt ?? null,
       });
@@ -242,6 +247,7 @@ export class WsHubTokenStore {
       ...(opts.label ? { label: opts.label } : {}),
       ...(opts.sessionId ? { sessionId: opts.sessionId } : {}),
       ...(opts.machine ? { machine: opts.machine } : {}),
+      ...(opts.remote === true ? { remote: true } : {}),
       createdAt,
       ...(expiresAt ? { expiresAt } : {}),
     };
@@ -316,6 +322,36 @@ export class WsHubTokenStore {
     if (count > 0) {
       this.persistToDisk();
       log.info("ws_hub_tokens_revoked_by_session", { sessionId, count });
+    }
+    return count;
+  }
+
+  revokeByMachine(machineAlias: string): number {
+    let count = 0;
+    for (const [tokenId, record] of this.records) {
+      if (record.meta.remote === true && record.meta.machine === machineAlias) {
+        this.records.delete(tokenId);
+        count++;
+      }
+    }
+    if (count > 0) {
+      this.persistToDisk();
+      log.info("ws_hub_tokens_revoked_by_machine", { machine: machineAlias, count });
+    }
+    return count;
+  }
+
+  revokeAllRemote(): number {
+    let count = 0;
+    for (const [tokenId, record] of this.records) {
+      if (record.meta.remote === true) {
+        this.records.delete(tokenId);
+        count++;
+      }
+    }
+    if (count > 0) {
+      this.persistToDisk();
+      log.info("ws_hub_tokens_revoked_all_remote", { count });
     }
     return count;
   }

@@ -82,6 +82,28 @@ describe("PiDash settings payload scope isolation (#1473)", () => {
     assert.equal(categories[categories.length - 1].name, "Session");
   });
 
+  it("groups remote machine schema keys into Remote Machines while keeping hub port/bind in Dashboard", () => {
+    const payload = buildSettingsPayload(projectDir, "project");
+    const categories = buildSettingsCategories(payload.keys);
+    const remoteCat = categories.find((c) => c.name === "Remote Machines");
+    assert.ok(remoteCat, "Remote Machines category should exist");
+    assert.deepEqual(
+      remoteCat.keys.map((k) => k.key),
+      [
+        "remote_machines_enabled",
+        "remote_machines",
+        "pi_ws_hub_token",
+        "pi_ws_remote_url",
+        "pi_ws_remote_token",
+      ],
+    );
+    const dashboardCat = categories.find((c) => c.name === "Dashboard");
+    assert.ok(dashboardCat, "Dashboard category should exist");
+    const dashboardKeys = dashboardCat.keys.map((k) => k.key);
+    assert.ok(dashboardKeys.includes("pi_ws_port"));
+    assert.ok(dashboardKeys.includes("pi_ws_bind"));
+  });
+
   it("filters real schema keys across all categories", () => {
     const payload = buildSettingsPayload(projectDir, "project");
     const sandboxMatches = filterSettingsKeys(payload.keys, "coms_peer_sandbox");
@@ -880,5 +902,44 @@ describe("PiDash SettingsPanel global_only parity (#1491)", () => {
     assert.equal(view.sent.length, sentBefore + 1);
     assert.equal(view.sent.at(-1)?.command, "settings-get");
     assert.deepEqual(view.sent.at(-1)?.extra, { scope: "project", refreshReason: "ancestor" });
+  });
+
+  it("renders remote_machines as a concise summary with Copy button and panel action (never raw input or [object Object])", async () => {
+    const view = await mountWithPayload({
+      type: "settings-data",
+      scope: "project",
+      keys: [
+        {
+          key: "remote_machines",
+          type: "remote_machines",
+          default: [],
+          stored: undefined,
+          effective: [
+            { alias: "gpu-box", host: "100.64.0.12", port: 22, user: "dev", backend: "podman" },
+            { alias: "arm-node", host: "100.64.0.13", port: 22, user: "dev", backend: "native" },
+          ],
+          source: "G",
+          globalOnly: true,
+          description: "Remote machine pool",
+          group: "Coms",
+        },
+      ],
+    });
+    const summaryEl = elements(view.container, "div").find(
+      (el) => el.getAttribute("data-testid") === "remote-machines-setting-remote_machines",
+    );
+    assert.ok(summaryEl, "remote_machines summary card must render");
+    assert.match(summaryEl!.textContent, /2 configured: gpu-box, arm-node/);
+    assert.match(summaryEl!.textContent, /\/coms-machines/);
+    assert.doesNotMatch(view.container.textContent ?? "", /\[object Object\]/);
+    assert.equal(
+      elements(view.container, "input").some((el) => el.getAttribute("aria-label") === "remote_machines"),
+      false,
+      "remote_machines must not render a raw <input>",
+    );
+    assert.ok(
+      elements(view.container, "button").some((el) => el.getAttribute("aria-label") === "Copy remote_machines value"),
+      "Copy button must remain visible for remote_machines",
+    );
   });
 });

@@ -257,6 +257,46 @@
     "global_only": true,
     "group": "Dashboard"
   },
+  "remote_machines_enabled": {
+    "description": "Enable the remote machine pool for SSH peer spawning and remote /ws/peer hub connections (global-only)",
+    "type": "bool",
+    "env": "PI_REMOTE_MACHINES_ENABLED",
+    "default": false,
+    "global_only": true,
+    "group": "Remote Machines"
+  },
+  "remote_machines": {
+    "description": "Explicit remote machine pool for SSH -F /dev/null peer spawning and hashed bearer-token authentication (stores only sha256 tokenHash, never raw tokens; global-only)",
+    "type": "remote_machines",
+    "default": [],
+    "global_only": true,
+    "group": "Remote Machines"
+  },
+  "pi_ws_hub_token": {
+    "description": "Reusable static hub bearer token accepted by pi-ws-server /ws/peer for zero-registration remote Pi connections (auto-generated once on first use; viewable locally; global-only)",
+    "type": "string",
+    "env": "PI_WS_HUB_TOKEN",
+    "default": "",
+    "global_only": true,
+    "group": "Remote Machines"
+  },
+  "pi_ws_remote_url": {
+    "description": "Remote pi-ws-server WebSocket hub URL (ws:// or wss://). When configured, Pi connects directly as a /ws/peer and skips spawning all local daemons (global-only)",
+    "type": "string",
+    "env": "PI_WS_REMOTE_URL",
+    "default": "",
+    "global_only": true,
+    "group": "Remote Machines"
+  },
+  "pi_ws_remote_token": {
+    "description": "Bearer token for authenticating to pi_ws_remote_url in remote-hub mode (secret; masked in logs and /api/settings; global-only)",
+    "type": "string",
+    "env": "PI_WS_REMOTE_TOKEN",
+    "default": "",
+    "global_only": true,
+    "secret": true,
+    "group": "Remote Machines"
+  },
   "statuspage_refresh_interval_minutes": {
     "description": "Interval in minutes for automatic zero-LLM Status Page background refresh (0 disables auto-refresh)",
     "type": "int",

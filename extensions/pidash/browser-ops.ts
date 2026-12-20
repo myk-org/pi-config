@@ -61,7 +61,9 @@ import {
   type SettingsScope,
 } from "../orchestrator/project-settings.js";
 import {
+  isSecretSettingKey,
   isUnionedSecurityListKey,
+  maskSettingValue,
   resolveUnionedSecurityList,
 } from "../orchestrator/settings-tui-helpers.js";
 
@@ -127,6 +129,10 @@ export function buildSettingsPayload(cwd: string, scope: unknown): SettingsPaylo
               project: (snapshot.project ?? {}) as Record<string, unknown>,
             })
           : resolveSettingForScope(cwd, key, scope, snapshot);
+      const rawStored = key in stored ? stored[key] : undefined;
+      const rawEffective = resolved?.value;
+      const maskedStored = isSecretSettingKey(key, def) ? maskSettingValue(key, rawStored, def) : rawStored;
+      const maskedEffective = isSecretSettingKey(key, def) ? maskSettingValue(key, rawEffective, def) : rawEffective;
       return {
         key,
         description: def.description,
@@ -139,8 +145,8 @@ export function buildSettingsPayload(cwd: string, scope: unknown): SettingsPaylo
         max: def.max,
         allow_zero: def.allow_zero,
         ...(def.global_only ? { globalOnly: true } : {}),
-        stored: key in stored ? stored[key] : undefined,
-        effective: resolved?.value,
+        stored: maskedStored,
+        effective: maskedEffective,
         source: resolved?.source ?? "D",
       };
     });

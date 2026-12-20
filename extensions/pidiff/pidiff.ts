@@ -36,7 +36,7 @@ import { createLogger } from "../shared/logger.js";
 import { markHumanRelayedPrompt, resolveBridgeSessionKey } from "../shared/session-bridge.js";
 import { hasInteractiveTui, isHeadlessChildSession, isLiveExtensionCtx } from "../shared/live-ctx.js";
 import { shouldSkipOneshotRegister } from "../shared/oneshot.js";
-import { clearSettingsCache, getSetting } from "../orchestrator/project-settings.js";
+import { clearSettingsCache, getSetting, isRemoteHubMode } from "../orchestrator/project-settings.js";
 import { buildDaemonQrTooltip, clearSlotTooltip, setSlotTooltip } from "../orchestrator/status-bar.js";
 import { getProjectLegacyRunDir, getProjectRunDir, resolveRepoRoot } from "../orchestrator/utils.js";
 import { createPeerDiffRpcHandlers } from "./diff-ops.js";
@@ -271,6 +271,10 @@ export function registerPidiff(pi: ExtensionAPI, opts: PidiffRegisterOptions = {
   }
 
   function doSpawn(port: number, cwd: string, bind?: string): void {
+    if (isRemoteHubMode(cwd)) {
+      log.info("pidiff_spawn_skipped_remote_hub_mode", { port, cwd });
+      return;
+    }
     ensureUiBuilt(import.meta.url, "pidiff-ui", debugLog);
     const effectiveBind = bind ?? getPidiffBind({ cwd });
     spawnDaemon({
@@ -284,6 +288,7 @@ export function registerPidiff(pi: ExtensionAPI, opts: PidiffRegisterOptions = {
   const spawnPidiffServer = opts.spawnServerFn ?? doSpawn;
 
   function shouldAutoSpawn(ctx: any): boolean {
+    if (isRemoteHubMode(getPidiffCwd(ctx))) return false;
     if (!isPidiffEnabled(ctx)) return false;
     if (ctx?.mode !== "tui") return false;
     if (!hasExplicitHostEnv) return true;
@@ -308,7 +313,15 @@ export function registerPidiff(pi: ExtensionAPI, opts: PidiffRegisterOptions = {
   function startPoll(): void {
     if (pollTimer || shuttingDown || pollIntervalMs <= 0) return;
     pollTimer = setInterval(() => {
-      if (shuttingDown || !lastCtx || !isPidiffEnabled(lastCtx) || !canConnectCtx(lastCtx)) return;
+      if (
+        shuttingDown ||
+        !lastCtx ||
+        isRemoteHubMode(getPidiffCwd(lastCtx)) ||
+        !isPidiffEnabled(lastCtx) ||
+        !canConnectCtx(lastCtx)
+      ) {
+        return;
+      }
       if (getScopedActivePort()) return;
       void ensureDaemonPort(lastCtx, !userStopped);
     }, pollIntervalMs);
@@ -382,6 +395,7 @@ export function registerPidiff(pi: ExtensionAPI, opts: PidiffRegisterOptions = {
 
   async function ensureDaemonPort(ctx: any, allowSpawn: boolean): Promise<number | null> {
     if (shuttingDown || !ctx) return null;
+    if (isRemoteHubMode(getPidiffCwd(ctx))) return null;
     if (attachLockDirs.length === 0 && !pidiffPortOverride) return null;
     if (inFlightConnect) return inFlightConnect;
 
@@ -463,6 +477,39 @@ export function registerPidiff(pi: ExtensionAPI, opts: PidiffRegisterOptions = {
         port: getScopedActivePort() || null,
         text: "Supervised COMS peers cannot start, stop, or restart pidiff.",
       };
+    }
+
+    if (isRemoteHubMode(getPidiffCwd(effectiveCtx))) {
+      if (action === "stop") {
+        userStopped = true;
+        connectGen++;
+        inFlightConnect = null;
+        stopPoll();
+        stopDaemonProcess();
+        const text = "pidiff stopped (remote_hub_mode).";
+        notify(text, "info");
+        return { ok: true, running: false, connected: false, port: null, disabled: true, text };
+      }
+      if (action === "restart") {
+        connectGen++;
+        inFlightConnect = null;
+        stopPoll();
+        stopDaemonProcess();
+        log.info("pidiff_action_skipped_remote_hub_mode", { action });
+        const text =
+          'pidiff: stopped any lingering local daemon; "restart" is disabled in remote_hub_mode (connected to remote pi-ws-server hub).';
+        notify(text, "info");
+        return { ok: false, running: false, connected: false, port: null, disabled: true, text };
+      }
+      log.info("pidiff_action_skipped_remote_hub_mode", { action });
+      if (action === "status") {
+        const text =
+          "pidiff: disabled (remote_hub_mode — connected to remote pi-ws-server hub; local daemons are not spawned).";
+        return { ok: true, running: false, connected: false, port: null, disabled: true, text };
+      }
+      const text = `pidiff: "${action}" skipped in remote_hub_mode (connected to remote pi-ws-server hub; local daemons are disabled).`;
+      notify(text, "info");
+      return { ok: false, running: false, connected: false, port: null, disabled: true, text };
     }
 
     if (action === "status") {
@@ -630,6 +677,7 @@ export function registerPidiff(pi: ExtensionAPI, opts: PidiffRegisterOptions = {
       if (isHeadlessChildSession(registrationEnv) || (ctx != null && !hasInteractiveTui(ctx, registrationEnv))) return;
       clearSettingsCache();
       const effectiveCtx = ctx ?? { cwd, hasUI: false, mode: "tui" };
+      if (isRemoteHubMode(getPidiffCwd(effectiveCtx))) return;
 
       if (!isPidiffEnabled(effectiveCtx)) {
         await executeAction("stop", effectiveCtx, { notifyProgress: false });
@@ -736,7 +784,7 @@ export function registerPidiff(pi: ExtensionAPI, opts: PidiffRegisterOptions = {
       attachLockDirs = [lockDir, legacyLockDir];
     }
 
-    if (isPidiffEnabled(ctx) && canConnectCtx(ctx)) {
+    if (!isRemoteHubMode(ctx.cwd) && isPidiffEnabled(ctx) && canConnectCtx(ctx)) {
       void ensureDaemonPort(ctx, shouldAutoSpawn(ctx));
     }
   });

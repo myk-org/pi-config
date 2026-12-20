@@ -19,6 +19,8 @@
 import { execFile, execFileSync, spawn } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
+import http from "node:http";
+import https from "node:https";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -58,6 +60,198 @@ import {
 
 /** Exit code emitted by supervised COMS peers requesting a clean `--continue` reload restart (matches WS_HUB_PEER_RELOAD_EXIT_CODE). */
 export const PEER_RELOAD_EXIT_CODE = 75;
+
+/** Minimum allowed hub lease window (10s) to avoid false kills on brief reconnects. */
+export const MIN_HUB_LEASE_MS = 10_000;
+
+/**
+ * Derive an HTTP(S) `/api/health` URL from a `ws://`, `wss://`, `http://`, or `https://` hub URL
+ * and probe it with a bounded timeout. Returns `true` iff `pi-ws-server` responds `status: "ok"`.
+ */
+export function probeHubHealthUrl(hubUrl, timeoutMs = 4_000) {
+  return new Promise((resolve) => {
+    let parsed;
+    try {
+      const normalized = String(hubUrl || "").trim()
+        .replace(/^wss:/i, "https:")
+        .replace(/^ws:/i, "http:");
+      parsed = new URL("/api/health", normalized);
+    } catch {
+      resolve(false);
+      return;
+    }
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+      resolve(false);
+      return;
+    }
+    const transport = parsed.protocol === "https:" ? https : http;
+    let settled = false;
+    const finish = (ok) => {
+      if (settled) return;
+      settled = true;
+      resolve(ok);
+    };
+    const req = transport.request(
+      {
+        hostname: parsed.hostname.replace(/^\[|\]$/g, ""),
+        port: parsed.port ? Number(parsed.port) : (parsed.protocol === "https:" ? 443 : 80),
+        path: parsed.pathname,
+        method: "GET",
+        timeout: timeoutMs,
+        agent: false,
+      },
+      (res) => {
+        let body = "";
+        res.setEncoding("utf8");
+        res.on("data", (chunk) => {
+          if (body.length < 8192) body += chunk;
+        });
+        res.on("end", () => {
+          try {
+            const json = JSON.parse(body);
+            finish(res.statusCode === 200 && json?.service === "pi-ws-server" && json?.status === "ok");
+          } catch {
+            finish(false);
+          }
+        });
+      },
+    );
+    req.on("error", () => finish(false));
+    req.on("timeout", () => {
+      try { req.destroy(); } catch {}
+      finish(false);
+    });
+    req.end();
+  });
+}
+
+/**
+ * Orphan lease watchdog for remote supervised peers (`--hub-lease-ms`).
+ *
+ * Probes hub liveness periodically; on failure, retries with exponential backoff so transient
+ * network drops recover cleanly, and triggers `onLeaseExpired` if the hub stays unreachable
+ * past `leaseMs`.
+ *
+ * @param {object} opts
+ * @param {number} opts.leaseMs
+ * @param {() => Promise<boolean> | boolean} opts.probeHub
+ * @param {(info: { unreachableForMs: number; consecutiveFailures: number }) => void} opts.onLeaseExpired
+ * @param {number} [opts.healthyIntervalMs]
+ * @param {number} [opts.initialBackoffMs]
+ * @param {number} [opts.maxBackoffMs]
+ * @param {() => number} [opts.now]
+ * @param {{ info?: (ev: string, meta?: any) => void; warn?: (ev: string, meta?: any) => void; debug?: (ev: string, meta?: any) => void } | null} [opts.logger]
+ */
+export function createHubLeaseWatchdog({
+  leaseMs,
+  probeHub,
+  onLeaseExpired,
+  healthyIntervalMs = undefined,
+  initialBackoffMs = 2_000,
+  maxBackoffMs = 30_000,
+  now = Date.now,
+  logger = null,
+}) {
+  const effectiveLeaseMs = Number.isFinite(leaseMs) && leaseMs > 0 ? Math.floor(leaseMs) : 0;
+  const effectiveHealthyMs =
+    healthyIntervalMs !== undefined
+      ? Math.max(50, Math.floor(healthyIntervalMs))
+      : Math.min(30_000, Math.max(2_000, Math.floor(effectiveLeaseMs / 4)));
+  const effectiveInitialBackoff = Math.max(50, Math.floor(initialBackoffMs));
+  const effectiveMaxBackoff = Math.max(effectiveInitialBackoff, Math.floor(maxBackoffMs));
+
+  let stopped = false;
+  let timer = null;
+  let firstUnreachableAt = null;
+  let consecutiveFailures = 0;
+  let backoffMs = effectiveInitialBackoff;
+  let inFlight = false;
+
+  const clearTimer = () => {
+    if (timer) {
+      clearTimeout(timer);
+      timer = null;
+    }
+  };
+
+  const schedule = (delayMs) => {
+    if (stopped) return;
+    clearTimer();
+    timer = setTimeout(() => {
+      timer = null;
+      void tick();
+    }, Math.max(10, Math.floor(delayMs)));
+    timer.unref?.();
+  };
+
+  const tick = async () => {
+    if (stopped || inFlight || effectiveLeaseMs <= 0) return;
+    inFlight = true;
+    let reachable = false;
+    try {
+      reachable = Boolean(await probeHub());
+    } catch {
+      reachable = false;
+    } finally {
+      inFlight = false;
+    }
+    if (stopped) return;
+
+    if (reachable) {
+      if (consecutiveFailures > 0) {
+        logger?.info?.("hub_lease_recovered", {
+          consecutiveFailures,
+          unreachableForMs: firstUnreachableAt !== null ? Math.max(0, now() - firstUnreachableAt) : 0,
+        });
+      }
+      firstUnreachableAt = null;
+      consecutiveFailures = 0;
+      backoffMs = effectiveInitialBackoff;
+      schedule(effectiveHealthyMs);
+      return;
+    }
+
+    const currentNow = now();
+    if (firstUnreachableAt === null) {
+      firstUnreachableAt = currentNow;
+    }
+    consecutiveFailures += 1;
+    const unreachableForMs = Math.max(0, currentNow - firstUnreachableAt);
+    if (unreachableForMs >= effectiveLeaseMs) {
+      stopped = true;
+      clearTimer();
+      logger?.warn?.("hub_lease_expired", {
+        leaseMs: effectiveLeaseMs,
+        unreachableForMs,
+        consecutiveFailures,
+      });
+      onLeaseExpired({ unreachableForMs, consecutiveFailures });
+      return;
+    }
+
+    const remainingMs = Math.max(10, effectiveLeaseMs - unreachableForMs);
+    const delay = Math.min(backoffMs, remainingMs);
+    backoffMs = Math.min(backoffMs * 2, effectiveMaxBackoff);
+    logger?.debug?.("hub_lease_probe_failed_retrying", {
+      consecutiveFailures,
+      unreachableForMs,
+      nextRetryMs: delay,
+    });
+    schedule(delay);
+  };
+
+  return {
+    start() {
+      if (stopped || effectiveLeaseMs <= 0) return;
+      schedule(effectiveHealthyMs);
+    },
+    stop() {
+      stopped = true;
+      clearTimer();
+    },
+    tick,
+  };
+}
 
 /**
  * Manage a Podman peer's WS hub bearer token across initial startup, reloads, and concurrent
@@ -406,6 +600,7 @@ const SUPERVISOR_VALUE_FLAGS = new Set([
   "--cpus",
   "--memory",
   "--pids-limit",
+  "--hub-lease-ms",
 ]);
 // Parse argv sequentially so option values (e.g. `--purpose --model`) are never mistaken for flags (#1770).
 const parsedFlags = new Map();
@@ -447,6 +642,13 @@ if (Boolean(peerProvider) !== Boolean(peerModel)) {
 }
 const sandbox = flag("sandbox", "off");
 const imageTag = flag("image", "");
+const rawHubLeaseMs = flag("hub-lease-ms", process.env.PI_WS_HUB_LEASE_MS || "");
+const parsedHubLeaseMs = rawHubLeaseMs ? Number(rawHubLeaseMs) : 0;
+const hubLeaseMs =
+  Number.isFinite(parsedHubLeaseMs) && parsedHubLeaseMs >= MIN_HUB_LEASE_MS
+    ? Math.floor(parsedHubLeaseMs)
+    : 0;
+const remoteHubWatchUrl = (process.env.PI_WS_REMOTE_URL || process.env.PI_WS_URL || "").trim();
 const resourceArgv = [];
 for (const rFlag of ["--cpus", "--memory", "--pids-limit"]) {
   if (parsedFlags.has(rFlag)) resourceArgv.push(rFlag, parsedFlags.get(rFlag));
@@ -816,6 +1018,7 @@ async function startPodmanPeer() {
   let exited = false;
   let containerRemoved = false;
   let cleanupError = null;
+  let podmanLeaseWatchdog = null;
 
   const stopWaiter = () => {
     if (waiter && waiter.exitCode === null && waiter.signalCode === null) {
@@ -890,6 +1093,7 @@ async function startPodmanPeer() {
   const finalize = async (code, signal) => {
     if (exited) return;
     exited = true;
+    podmanLeaseWatchdog?.stop();
     abortHostPidInspect();
     stopWaiter();
     if (pollTimer) clearInterval(pollTimer);
@@ -953,6 +1157,7 @@ async function startPodmanPeer() {
   const stopContainer = (signal) => {
     if (stopping) return;
     stopping = true;
+    podmanLeaseWatchdog?.stop();
     stopSignal = signal;
     stoppedAt = new Date().toISOString();
     const stopStartedAt = Date.now();
@@ -1291,6 +1496,17 @@ async function startPodmanPeer() {
     return cid;
   };
 
+  if (hubLeaseMs > 0 && remoteHubWatchUrl) {
+    podmanLeaseWatchdog = createHubLeaseWatchdog({
+      leaseMs: hubLeaseMs,
+      probeHub: () => probeHubHealthUrl(remoteHubWatchUrl),
+      onLeaseExpired: () => stopContainer("LEASE_EXPIRED"),
+      logger: log,
+    });
+    podmanLeaseWatchdog.start();
+    log.info("podman_peer_hub_lease_watchdog_armed", { cname, containerName, hubLeaseMs });
+  }
+
   await launchPodmanContainer({ isReload: false, resumeSession: session || null });
 }
 
@@ -1331,6 +1547,7 @@ function startNativePeer() {
   let childExited = false;
   let graceTimer = null;
   let stopTimer = null;
+  let leaseWatchdog = null;
   let reloadCount = 0;
   let lastReloadedAt = null;
 
@@ -1357,6 +1574,7 @@ function startNativePeer() {
   const stop = (signal) => {
     if (stopping) return;
     stopping = true;
+    leaseWatchdog?.stop();
     stopSignal = signal;
     stoppedAt = new Date().toISOString();
     const stopStartedAt = Date.now();
@@ -1487,6 +1705,17 @@ function startNativePeer() {
       process.exit(0);
     });
   };
+
+  if (hubLeaseMs > 0 && remoteHubWatchUrl) {
+    leaseWatchdog = createHubLeaseWatchdog({
+      leaseMs: hubLeaseMs,
+      probeHub: () => probeHubHealthUrl(remoteHubWatchUrl),
+      onLeaseExpired: () => stop("LEASE_EXPIRED"),
+      logger: log,
+    });
+    leaseWatchdog.start();
+    log.info("native_peer_hub_lease_watchdog_armed", { cname, hubLeaseMs });
+  }
 
   spawnNativeChild({ isReload: false, resumeSession: session || null });
 }

@@ -377,10 +377,11 @@ export function createSessionsHandler(opts: SessionsHandlerOptions = {}): Sessio
         case "session.reload": {
           if (ctx.callerRole === "peer") {
             const callerSession = ctx.callerSessionId ? sessions.get(ctx.callerSessionId) : undefined;
-            if (ctx.token || callerSession?.supervised === true) {
+            if (ctx.token || ctx.remoteMachine || callerSession?.supervised === true) {
               log.warn("session_reload_rpc_forbidden", {
                 callerSessionId: ctx.callerSessionId ?? null,
                 hasToken: Boolean(ctx.token),
+                remoteMachine: ctx.remoteMachine?.alias ?? null,
                 supervised: callerSession?.supervised === true,
               });
               throw makeRpcError(

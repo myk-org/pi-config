@@ -36,7 +36,7 @@ import {
 } from "../shared/lan-host.js";
 import { createLogger } from "../shared/logger.js";
 import { shouldSkipOneshotRegister } from "../shared/oneshot.js";
-import { clearSettingsCache, getSetting, resolveSetting } from "../orchestrator/project-settings.js";
+import { clearSettingsCache, getSetting, isRemoteHubMode, resolveSetting } from "../orchestrator/project-settings.js";
 import {
   buildDaemonQrTooltip,
   clearSlot,
@@ -683,6 +683,16 @@ export function registerStatuspage(pi: ExtensionAPI, opts: StatuspageRegisterOpt
     expectedGen?: number,
   ): Promise<DaemonActionResult> {
     const cwd = ctx?.cwd || process.cwd();
+    if (isRemoteHubMode(cwd)) {
+      log.info("statuspage_spawn_skipped_remote_hub_mode", { cwd });
+      return {
+        ok: false,
+        running: false,
+        port: null,
+        disabled: true,
+        text: "statuspage: skipped in remote_hub_mode (local daemons are disabled).",
+      };
+    }
     stateEpoch++;
     const isStale = () => shutDown || (expectedGen !== undefined && expectedGen !== sessionGen);
     const existing = await detectRunning();
@@ -808,6 +818,35 @@ export function registerStatuspage(pi: ExtensionAPI, opts: StatuspageRegisterOpt
       return {
         ok: false,
         text: `Refused: statuspage "${action}" is blocked inside supervised COMS peers. Only read-only "status" is permitted.`,
+      };
+    }
+    const actionCwd = ctx?.cwd || process.cwd();
+    if (isRemoteHubMode(actionCwd)) {
+      if (action === "stop") {
+        const stopRes = await stopDaemon(ctx);
+        return { ...stopRes, disabled: true };
+      }
+      if (action === "restart") {
+        await stopDaemon(ctx);
+        log.info("statuspage_action_skipped_remote_hub_mode", { action, cwd: actionCwd });
+        return {
+          ok: false,
+          running: false,
+          port: null,
+          disabled: true,
+          text: 'statuspage: stopped any lingering local daemon; "restart" is disabled in remote_hub_mode (local daemons are disabled).',
+        };
+      }
+      log.info("statuspage_action_skipped_remote_hub_mode", { action, cwd: actionCwd });
+      return {
+        ok: action === "status",
+        running: false,
+        port: null,
+        disabled: true,
+        text:
+          action === "status"
+            ? "statuspage: disabled (remote_hub_mode — local daemons are not spawned)."
+            : `statuspage: "${action}" skipped in remote_hub_mode (local daemons are disabled).`,
       };
     }
     const notifyProgress = actionOpts?.notifyProgress ?? false;
@@ -1074,8 +1113,13 @@ export function registerStatuspage(pi: ExtensionAPI, opts: StatuspageRegisterOpt
     const gen = ++sessionGen;
     stateEpoch++;
     lastCtx = ctx;
-    if (!isStatuspageEnabled(ctx)) return;
     const cwd = getSpCwd(ctx);
+    if (isRemoteHubMode(cwd)) {
+      log.info("statuspage_sync_skipped_remote_hub_mode", { cwd });
+      clearActiveState(ctx);
+      return;
+    }
+    if (!isStatuspageEnabled(ctx)) return;
     const isInteractiveTui = hasInteractiveTui(ctx);
     if (isInteractiveTui) {
       startExternalSync(ctx, gen);

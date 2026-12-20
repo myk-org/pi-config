@@ -34,8 +34,10 @@ import {
   type WsHubSessionRecord,
 } from "../extensions/shared/ws-hub-protocol.ts";
 import { findRunningPidiffPort, readLockfile, registerServerPidFile } from "../extensions/pidiff/lockfile.ts";
+import { getSetting } from "../extensions/orchestrator/project-settings.ts";
 import { checkHealth } from "../extensions/shared/daemon-manager.ts";
 import { isPidAlive } from "../extensions/shared/file-lock.ts";
+import { buildRemoteAttachCommand, normalizeRemoteMachinesList } from "../extensions/shared/remote-machines.ts";
 import { parseBindArgFromArgv, resolveUiDir } from "./daemon-shared.ts";
 import {
   createRepoCheckoutMatcher,
@@ -67,6 +69,9 @@ export interface PiDiffSessionInfo {
   sandbox?: "podman";
   containerName?: string;
   peerName?: string;
+  remote?: boolean;
+  machine?: string | null;
+  remoteAttachCommand?: string | null;
 }
 
 interface TrackedSession {
@@ -193,9 +198,39 @@ function worktreesFingerprint(worktrees: readonly WorktreeInfo[]): string {
     .join("|");
 }
 
+function resolveSessionRemoteAttachCommand(
+  machineAlias: string | null,
+  containerName: string | undefined,
+  workspaceDir: string,
+  includeIdentityFile: boolean,
+): string | null {
+  if (!machineAlias) return null;
+  try {
+    const raw = getSetting(process.cwd(), "remote_machines");
+    const normalized = normalizeRemoteMachinesList(raw, { mode: "lenient" });
+    if (!normalized.ok) return null;
+    const machine = normalized.value.find((m) => m.alias === machineAlias);
+    if (!machine) return null;
+    return buildRemoteAttachCommand(
+      includeIdentityFile ? machine : { ...machine, identityFile: undefined },
+      {
+        containerName: containerName?.trim() || undefined,
+        workspaceDir: workspaceDir.trim() || undefined,
+      },
+    );
+  } catch {
+    return null;
+  }
+}
+
 function buildFallbackSession(record: WsHubSessionRecord): { session: PiDiffSessionInfo; ownWorktrees: WorktreeInfo[] } {
   const isPodman = record.backend === "podman";
   const peerName = isPodman ? (record.cname || record.sessionId) : record.cname;
+  const isRemote = record.remote === true;
+  const remoteMachine = isRemote && typeof record.machine === "string" && record.machine.trim() ? record.machine.trim() : null;
+  const remoteAttachCommand = isRemote
+    ? resolveSessionRemoteAttachCommand(remoteMachine, undefined, record.cwd, true)
+    : null;
   const wt: WorktreeInfo = {
     path: record.cwd,
     branch: record.branch || "(unknown)",
@@ -212,6 +247,9 @@ function buildFallbackSession(record: WsHubSessionRecord): { session: PiDiffSess
       repo: record.project || path.basename(record.cwd) || "workspace",
       worktrees: [wt],
       ...(isPodman ? { sandbox: "podman" as const, peerName } : {}),
+      ...(isRemote ? { remote: true } : {}),
+      ...(remoteMachine ? { machine: remoteMachine } : {}),
+      ...(remoteAttachCommand ? { remoteAttachCommand } : {}),
     },
   };
 }
@@ -229,7 +267,12 @@ export async function startPidiffServer(opts: StartPidiffServerOptions = {}): Pr
   const uiDir =
     opts.uiDir ?? resolveUiDir(process.argv[1], import.meta.url, "..", "extensions", "pidiff", "pidiff-ui", "dist");
   const wsHubUrl = resolveWsHubUrl(opts);
-  const wsHubToken = opts.wsHubToken ?? (process.env.PI_WS_TOKEN?.trim() || undefined);
+  const wsHubToken =
+    opts.wsHubToken !== undefined
+      ? opts.wsHubToken.trim() || undefined
+      : opts.wsHubUrl !== undefined
+        ? undefined
+        : process.env.PI_WS_TOKEN?.trim() || undefined;
   const autoExitWhenEmpty = opts.autoExitWhenEmpty ?? false;
   const checkLocalClient =
     opts.isLocalClient ??
@@ -276,10 +319,48 @@ export async function startPidiffServer(opts: StartPidiffServerOptions = {}): Pr
     }
   }
 
+  function isBrowserLocal(ws: any): boolean {
+    const sockAddr = browserRemoteAddrMap.get(ws);
+    return checkLocalClient(sockAddr?.remote, listenAddress, sockAddr?.local);
+  }
+
+  function sanitizeSessionForClient(session: PiDiffSessionInfo, isLocal: boolean): PiDiffSessionInfo {
+    if (isLocal || session.remote !== true || !session.machine) return session;
+    const redactedCmd = resolveSessionRemoteAttachCommand(
+      session.machine,
+      session.containerName,
+      session.cwd,
+      false,
+    );
+    if (redactedCmd === session.remoteAttachCommand) return session;
+    if (redactedCmd) {
+      return { ...session, remoteAttachCommand: redactedCmd };
+    }
+    const { remoteAttachCommand: _omitted, ...rest } = session;
+    return rest;
+  }
+
   function broadcastToBrowsers(payload: object): void {
     const json = JSON.stringify(payload);
     for (const browser of browserClients) {
       if (browser.readyState !== WS_OPEN) continue;
+      try {
+        browser.send(json);
+      } catch {
+        browserClients.delete(browser);
+      }
+    }
+  }
+
+  function broadcastPerClient(buildPayload: (isLocal: boolean) => object): void {
+    let localJson: string | undefined;
+    let remoteJson: string | undefined;
+    for (const browser of browserClients) {
+      if (browser.readyState !== WS_OPEN) continue;
+      const isLocal = isBrowserLocal(browser);
+      const json = isLocal
+        ? (localJson ??= JSON.stringify(buildPayload(true)))
+        : (remoteJson ??= JSON.stringify(buildPayload(false)));
       try {
         browser.send(json);
       } catch {
@@ -326,7 +407,10 @@ export async function startPidiffServer(opts: StartPidiffServerOptions = {}): Pr
       if (worktreesFingerprint(entry.session.worktrees) !== worktreesFingerprint(merged)) {
         entry.session.worktrees = merged;
         if (entry.session.sessionId !== skipBroadcastSessionId) {
-          broadcastToBrowsers({ type: "session_updated", session: entry.session });
+          broadcastPerClient((isLocal) => ({
+            type: "session_updated",
+            session: sanitizeSessionForClient(entry.session, isLocal),
+          }));
         }
       }
     }
@@ -618,9 +702,15 @@ export async function startPidiffServer(opts: StartPidiffServerOptions = {}): Pr
       );
       if (!isStillActive()) return;
       ownWorktrees = Array.isArray(wtRes.worktrees) ? wtRes.worktrees : [];
+      const isRemote = record.remote === true;
+      const remoteMachine = isRemote && typeof record.machine === "string" && record.machine.trim() ? record.machine.trim() : null;
+      const sessionCwd = wtRes.cwd || record.cwd;
+      const remoteAttachCommand = isRemote
+        ? resolveSessionRemoteAttachCommand(remoteMachine, wtRes.containerName, sessionCwd, true)
+        : null;
       sessionInfo = {
         sessionId: record.sessionId,
-        cwd: wtRes.cwd || record.cwd,
+        cwd: sessionCwd,
         ...(wtRes.canonicalPath ? { canonicalPath: wtRes.canonicalPath } : {}),
         branch: wtRes.branch || record.branch || "",
         repo: wtRes.repo || record.project || path.basename(record.cwd) || "workspace",
@@ -628,6 +718,9 @@ export async function startPidiffServer(opts: StartPidiffServerOptions = {}): Pr
         ...(wtRes.sandbox ? { sandbox: wtRes.sandbox } : record.backend === "podman" ? { sandbox: "podman" as const } : {}),
         ...(wtRes.containerName ? { containerName: wtRes.containerName } : {}),
         ...(wtRes.peerName ? { peerName: wtRes.peerName } : record.cname ? { peerName: record.cname } : {}),
+        ...(isRemote ? { remote: true } : {}),
+        ...(remoteMachine ? { machine: remoteMachine } : {}),
+        ...(remoteAttachCommand ? { remoteAttachCommand } : {}),
       };
     } catch (err: any) {
       // Never resurrect a session that disconnected while diff.worktrees was in flight.
@@ -662,14 +755,20 @@ export async function startPidiffServer(opts: StartPidiffServerOptions = {}): Pr
     syncMergedWorktrees(record.sessionId);
 
     if (existed) {
-      broadcastToBrowsers({ type: "session_updated", session: entry.session });
+      broadcastPerClient((isLocal) => ({
+        type: "session_updated",
+        session: sanitizeSessionForClient(entry.session, isLocal),
+      }));
     } else {
       slog.info("pidiff_session_added", {
         sessionId: record.sessionId,
         project: record.project,
         backend: record.backend,
       });
-      broadcastToBrowsers({ type: "session_added", session: entry.session });
+      broadcastPerClient((isLocal) => ({
+        type: "session_added",
+        session: sanitizeSessionForClient(entry.session, isLocal),
+      }));
       for (const browser of browserClients) {
         const watchInfo = browserWatchMap.get(browser);
         if (!watchInfo?.sessionId) {
@@ -758,10 +857,10 @@ export async function startPidiffServer(opts: StartPidiffServerOptions = {}): Pr
           removeTrackedSession(existingId);
         }
       }
-      broadcastToBrowsers({
+      broadcastPerClient((isLocal) => ({
         type: "sessions-list",
-        sessions: Array.from(sessions.values()).map((e) => e.session),
-      });
+        sessions: Array.from(sessions.values()).map((e) => sanitizeSessionForClient(e.session, isLocal)),
+      }));
       if (sessions.size === 0) scheduleEmptyShutdownIfNeeded();
     } catch (err: any) {
       slog.warn("pidiff_hub_session_sync_failed", { error: err?.message ?? String(err) });
@@ -851,8 +950,13 @@ export async function startPidiffServer(opts: StartPidiffServerOptions = {}): Pr
     }
 
     if (url.pathname === "/api/sessions") {
+      const isLocal = checkLocalClient(req.socket?.remoteAddress, listenAddress, req.socket?.localAddress);
       res.writeHead(200, { "Content-Type": "application/json" });
-      res.end(JSON.stringify(Array.from(sessions.values()).map((e) => e.session)));
+      res.end(
+        JSON.stringify(
+          Array.from(sessions.values()).map((e) => sanitizeSessionForClient(e.session, isLocal)),
+        ),
+      );
       return;
     }
 
@@ -871,7 +975,8 @@ export async function startPidiffServer(opts: StartPidiffServerOptions = {}): Pr
     browserWatchMap.set(ws, { sessionId: null, targetSessionId: null, worktreePath: null });
     slog.debug("pidiff_browser_connected", { total: browserClients.size });
 
-    const sessionList = Array.from(sessions.values()).map((e) => e.session);
+    const isLocal = isBrowserLocal(ws);
+    const sessionList = Array.from(sessions.values()).map((e) => sanitizeSessionForClient(e.session, isLocal));
     safeBrowserSend(ws, { type: "sessions-list", sessions: sessionList });
 
     if (projectCwd && sessionList.length > 0) {

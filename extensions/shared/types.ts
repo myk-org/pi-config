@@ -41,6 +41,10 @@ export interface SessionInfo {
   comsName?: string;
   comsPurpose?: string;
   comsProject?: string;
+  /** True when the session runs on a configured remote machine (#1895). */
+  remote?: boolean;
+  /** Configured remote machine alias when `remote === true` (#1895). */
+  machine?: string | null;
   /** True when the session is a supervised headless COMS RPC peer (localhost-only watch/control). */
   supervisedPeer?: boolean;
   /** True when watching or receiving broadcasts for this session is restricted to localhost clients (e.g. a subagent spawned by a supervised peer) (#1610). */

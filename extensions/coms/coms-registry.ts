@@ -48,6 +48,8 @@ export interface RegistryEntry {
 	pi_session_id?: string;
 	/** #1080: exact TaskStore file path this peer reads, or null when peer task persistence is disabled/unavailable. */
 	task_store_path?: string | null;
+	machine?: string;
+	remote?: boolean;
 	/** #1083: active-only workload counted by the peer itself; absent on older entries. */
 	workload?: PeerWorkloadCounts | null;
 	/** #1512: rootless Podman container name when peer runs inside a sandbox container. */
@@ -314,6 +316,8 @@ export function fetchWsHubComsPeers(opts?: {
 								...(typeof p.container === "string" ? { container: p.container } : {}),
 								...(Number.isInteger(p.host_pid) ? { host_pid: p.host_pid } : {}),
 								...(typeof p.instance_id === "string" ? { instance_id: p.instance_id } : {}),
+								...(typeof p.machine === "string" && p.machine.trim() ? { machine: p.machine.trim() } : {}),
+								...(p.remote === true ? { remote: true } : {}),
 								busy: p.busy === true,
 								queue_depth: typeof p.queue_depth === "number" ? p.queue_depth : 0,
 								context_used_pct: typeof p.context_used_pct === "number" ? p.context_used_pct : 0,
@@ -360,6 +364,8 @@ export function wsHubPeersToRegistryRows(entries: Array<RegistryEntry & { projec
 		hostPid: Number.isInteger(entry.host_pid) && (entry.host_pid as number) > 0 ? (entry.host_pid as number) : null,
 		instanceId: typeof entry.instance_id === "string" && entry.instance_id.trim() ? entry.instance_id.trim() : null,
 		comsSessionId: typeof entry.coms_session_id === "string" && entry.coms_session_id.trim() ? entry.coms_session_id.trim() : null,
+		machine: typeof entry.machine === "string" && entry.machine.trim() ? entry.machine.trim() : null,
+		...(entry.remote === true ? { remote: true } : {}),
 		explicit: entry.explicit === true,
 	}));
 }

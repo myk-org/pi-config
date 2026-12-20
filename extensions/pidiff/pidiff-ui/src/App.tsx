@@ -127,12 +127,16 @@ export function groupOpenFormsByFile(openForms: readonly OpenCommentForm[]): Map
 }
 
 export function formatSessionRepoLabel(
-  session: Pick<PiSession, "repo" | "sandbox" | "peerName" | "containerName">,
+  session: Pick<PiSession, "repo" | "sandbox" | "peerName" | "containerName" | "remote" | "machine">,
 ): string {
-  if (session.sandbox === "podman" && (!session.repo || session.repo === "workspace")) {
-    return session.peerName || session.containerName || "podman";
+  const base =
+    session.sandbox === "podman" && (!session.repo || session.repo === "workspace")
+      ? (session.peerName || session.containerName || "podman")
+      : (session.repo || session.peerName || session.containerName || "workspace");
+  if (session.remote === true) {
+    return session.machine ? `${base} [remote · ${session.machine}]` : `${base} [remote]`;
   }
-  return session.repo || session.peerName || session.containerName || "workspace";
+  return base;
 }
 
 export function formatWorktreeLabel(
@@ -210,6 +214,35 @@ export function App() {
   const [hunkSeparators, setHunkSeparators] = useState<"line-info" | "line-info-basic" | "metadata" | "simple">("line-info");
   const [fontSize, setFontSize] = useState(13);
   const [theme, setTheme] = useState<string>("pierre-dark");
+  const [copiedAttachCmd, setCopiedAttachCmd] = useState(false);
+  const copiedAttachTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => {
+    setCopiedAttachCmd(false);
+    if (copiedAttachTimerRef.current) {
+      clearTimeout(copiedAttachTimerRef.current);
+      copiedAttachTimerRef.current = null;
+    }
+    return () => {
+      if (copiedAttachTimerRef.current) {
+        clearTimeout(copiedAttachTimerRef.current);
+        copiedAttachTimerRef.current = null;
+      }
+    };
+  }, [activeSession?.sessionId, activeSession?.remoteAttachCommand]);
+
+  const handleCopyAttachCmd = useCallback(() => {
+    const cmd = activeSession?.remoteAttachCommand;
+    if (!cmd) return;
+    navigator.clipboard?.writeText(cmd).then(() => {
+      setCopiedAttachCmd(true);
+      if (copiedAttachTimerRef.current) clearTimeout(copiedAttachTimerRef.current);
+      copiedAttachTimerRef.current = setTimeout(() => {
+        setCopiedAttachCmd(false);
+        copiedAttachTimerRef.current = null;
+      }, 1500);
+    }).catch(() => {});
+  }, [activeSession?.remoteAttachCommand]);
 
   const scrollRef = useRef<HTMLDivElement>(null);
   const explorer = useExplorerWidth(280, 180, 600);
@@ -283,10 +316,48 @@ export function App() {
       <header className="w-full min-w-0 flex-shrink-0 border-b border-border">
         <div className="flex w-full min-w-0 items-center justify-between gap-2 px-4 h-11 bg-card">
           <div className="flex min-w-0 items-center gap-3 h-full">
-            {activeSession ? (
+            {sessions.length > 1 && activeSession ? (
+              <select
+                aria-label="Select Pi session"
+                data-pidiff-session-picker="true"
+                value={activeSession.sessionId}
+                onChange={(e) => {
+                  const next = sessions.find((s) => s.sessionId === e.target.value);
+                  if (next) controller.switchSession(next);
+                }}
+                className="h-7 max-w-[16rem] rounded-md border border-border bg-background px-2 text-xs font-medium text-foreground outline-none"
+              >
+                {sessions.map((s) => (
+                  <option key={s.sessionId} value={s.sessionId}>
+                    {formatSessionRepoLabel(s)}{s.branch ? ` (${s.branch})` : ""}
+                  </option>
+                ))}
+              </select>
+            ) : activeSession ? (
               <span className="text-xs font-medium text-foreground">{formatSessionRepoLabel(activeSession)}</span>
             ) : (
               <span className="text-xs text-muted-foreground">Waiting for session...</span>
+            )}
+            {activeSession?.remote === true && (
+              <span
+                data-pidiff-remote="true"
+                data-pidiff-machine={activeSession.machine ?? ""}
+                className="inline-flex items-center gap-1 rounded border border-indigo-500/40 bg-indigo-500/10 px-1.5 py-0.5 text-[10px] font-medium text-indigo-400"
+                title={activeSession.machine ? `Remote machine: ${activeSession.machine}` : "Remote session"}
+              >
+                {activeSession.machine ? `remote · ${activeSession.machine}` : "remote"}
+              </span>
+            )}
+            {activeSession?.remote === true && activeSession.remoteAttachCommand && (
+              <button
+                type="button"
+                data-pidiff-remote-attach={activeSession.remoteAttachCommand}
+                title={activeSession.remoteAttachCommand}
+                onClick={handleCopyAttachCmd}
+                className="inline-flex items-center gap-1 rounded border border-indigo-500/40 bg-indigo-500/10 hover:bg-indigo-500/20 px-1.5 py-0.5 text-[10px] font-medium text-indigo-300 transition-colors cursor-pointer"
+              >
+                {copiedAttachCmd ? "Copied" : "Copy SSH"}
+              </button>
             )}
             {activeSession && (
               <div className="flex items-center gap-1.5">

@@ -12,12 +12,12 @@ export const MAX_WS_HUB_FRAME_BYTES = 16 * 1024 * 1024;
 /** Exit code emitted by supervised COMS peers when requesting a clean supervisor `--continue` restart on `session.reload`. */
 export const WS_HUB_PEER_RELOAD_EXIT_CODE = 75;
 
-export type WsHubDomain = "session" | "runtime" | "task" | "coms" | "diff" | "confirm";
+export type WsHubDomain = "session" | "runtime" | "task" | "coms" | "diff" | "confirm" | "machines";
 export type WsHubBackend = "native" | "podman";
 export type WsHubRole = "peer" | "client";
 export type WsHubSessionStatus = "idle" | "working" | "waiting_for_input";
 
-export const WS_HUB_DOMAINS: readonly WsHubDomain[] = ["session", "runtime", "task", "coms", "diff", "confirm"] as const;
+export const WS_HUB_DOMAINS: readonly WsHubDomain[] = ["session", "runtime", "task", "coms", "diff", "confirm", "machines"] as const;
 const WS_HUB_DOMAIN_SET = new Set<string>(WS_HUB_DOMAINS);
 const WS_HUB_STATUS_SET = new Set<string>(["idle", "working", "waiting_for_input"]);
 
@@ -28,6 +28,8 @@ export interface WsHubSessionRecord {
   cname?: string;
   purpose?: string;
   machine: string;
+  /** Authoritatively stamped `true` by the hub when authenticated via a remote machine token. */
+  remote?: boolean;
   backend: WsHubBackend;
   supervised: boolean;
   pid?: number;
@@ -56,6 +58,7 @@ export interface WsHubHelloMessage {
   cname?: string;
   purpose?: string;
   machine?: string;
+  hostname?: string;
   backend?: WsHubBackend;
   supervised?: boolean;
   pid?: number;
@@ -143,10 +146,11 @@ export function isValidSessionId(v: unknown): v is string {
 }
 
 function parseCapabilities(v: unknown): WsHubDomain[] | null {
-  if (!Array.isArray(v)) return null;
+  if (!Array.isArray(v) || v.length > 64) return null;
   const out: WsHubDomain[] = [];
   for (const item of v) {
-    if (!isValidWsHubDomain(item)) return null;
+    if (typeof item !== "string" || !item.trim()) return null;
+    if (!isValidWsHubDomain(item)) continue;
     if (!out.includes(item)) out.push(item);
   }
   return out;
@@ -195,6 +199,7 @@ export function parseWsHubMessage(raw: string): WsHubMessage | null {
       if (typeof parsed.cname === "string") msg.cname = parsed.cname;
       if (typeof parsed.purpose === "string") msg.purpose = parsed.purpose;
       if (typeof parsed.machine === "string") msg.machine = parsed.machine;
+      if (typeof parsed.hostname === "string") msg.hostname = parsed.hostname;
       if (parsed.backend) msg.backend = parsed.backend;
       if (typeof parsed.supervised === "boolean") msg.supervised = parsed.supervised;
       if (typeof parsed.pid === "number") msg.pid = parsed.pid;

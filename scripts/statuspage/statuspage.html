@@ -1067,6 +1067,9 @@ function comsPeersSection(peers, daemons, enabled = true) {
         const containerBadge = p.container
           ? ` <span title="Podman sandbox: ${esc(p.container)}">🐳</span>`
           : ` <span title="Host process">💻</span>`;
+        const remoteBadge = p.remote
+          ? ` <span class="pill info" data-remote-machine="${esc(p.machine || "")}" title="Remote machine: ${esc(p.machine || "remote")}">remote${p.machine ? ` · ${esc(p.machine)}` : ""}</span>`
+          : "";
         let peerHref = "";
         if (pidashUrl) {
           const qs = [];
@@ -1079,7 +1082,7 @@ function comsPeersSection(peers, daemons, enabled = true) {
           ? `<b><a href="${esc(peerHref)}" target="_blank" rel="noopener" title="Open in PiDash">${esc(p.name || "?")}</a></b>`
           : `<b>${esc(p.name || "?")}</b>`;
         return `<tr>
-      <td>${peerLabel}${containerBadge}</td>
+      <td>${peerLabel}${containerBadge}${remoteBadge}</td>
       <td>${statePill}</td>
       <td>${prCell}</td>
       <td><code>${esc(p.model || "—")}</code></td>
@@ -1114,7 +1117,7 @@ function openIssuesSection(issues, enabled = true) {
         const statusPill = iss.pr
           ? pill(true, `PR #${iss.pr.number}`, "info")
           : iss.peer
-            ? pill(false, `${iss.peer_sandbox ? "🐳" : "💻"} peer: ${iss.peer}`, "warn")
+            ? pill(false, `${iss.peer_sandbox ? "🐳" : "💻"} peer: ${iss.peer}${iss.peer_remote ? ` [remote${iss.peer_machine ? ` · ${iss.peer_machine}` : ""}]` : ""}`, "warn")
             : pill(false, "open", "mute");
         const labels = (iss.labels || []).map((l) => `<code>${esc(l.name || l)}</code>`).join(" ");
         return `<tr>
@@ -1281,7 +1284,7 @@ function card(pr, daemons, strictBehind, dirtyWorktrees) {
       : pill(false, `dev: ${dev.label || dev.container || "?"} stopped`, "mute");
 
   const peerPill = pr.peer
-    ? pill(!!pr.peer_busy, `${pr.peer_sandbox ? "🐳" : "💻"} peer: ${pr.peer}`, pr.peer_busy ? "info" : "mute")
+    ? pill(!!pr.peer_busy, `${pr.peer_sandbox ? "🐳" : "💻"} peer: ${pr.peer}${pr.peer_remote ? ` [remote${pr.peer_machine ? ` · ${pr.peer_machine}` : ""}]` : ""}`, pr.peer_busy ? "info" : "mute")
     : "";
 
   const pidiff = daemons && daemons.pidiff;
