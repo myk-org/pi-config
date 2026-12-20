@@ -4727,3 +4727,245 @@ def test_stage_status_ignores_branch_reset_reflog_at_base(tmp_path: Path, monkey
     rendered, rc = _render_and_verify(monkeypatch, out, _stage_payload([pr], stage_data))
     assert rc == 0
     assert ">not in stage</span>" in rendered
+
+
+# ── Qodo PR Comment / CLI Detection & Probe Resilience (#1900) ────────────
+
+
+def _setup_auto_pr_env(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    head: str | None = None,
+    reviews: list[dict[str, Any]] | None = None,
+    comments: list[dict[str, Any]] | None = None,
+    checks: list[dict[str, Any]] | None = None,
+) -> tuple[Path, str, dict[str, Any]]:
+    repo_dir = tmp_path / "repo"
+    repo_head = _init_git_repo(repo_dir, with_stage=False) if not repo_dir.exists() else head or ""
+    effective_head = head or repo_head
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    for k in ("PI_STATUSPAGE_AI_REVIEWER", "PI_STATUSPAGE_E2E_GATE", "PI_STATUSPAGE_STAGE_BRANCH"):
+        monkeypatch.delenv(k, raising=False)
+    cfg = sp.load_config(repo_dir)
+
+    def fake_gh(args: list[str], cwd: str | None = None) -> Any:
+        _ = cwd
+        if args[:2] == ["pr", "view"]:
+            return {
+                "number": 1898,
+                "title": "Qodo-reviewed PR without check-runs",
+                "url": "https://github.com/acme/repo/pull/1898",
+                "headRefName": "feat/qodo-fix",
+                "headRefOid": effective_head,
+                "isDraft": False,
+                "mergeable": "MERGEABLE",
+                "mergeStateStatus": "CLEAN",
+                "reviewDecision": "APPROVED",
+                "updatedAt": "2026-06-01T00:00:00Z",
+                "body": "",
+                "state": "OPEN",
+                "mergedAt": None,
+                "author": {"login": "alice"},
+                "mergeCommit": None,
+                "reviews": reviews or [],
+                "comments": comments or [],
+            }
+        if args[:2] == ["pr", "checks"]:
+            return (
+                checks
+                if checks is not None
+                else [{"name": "ci / test", "state": "SUCCESS", "bucket": "pass", "link": ""}]
+            )
+        if args[:1] == ["api"]:
+            return {"check_runs": []}
+        return None
+
+    _patch_gh_json(monkeypatch, fake_gh)
+    monkeypatch.setattr(sp, "unresolved_threads", lambda _url: 0)
+    return repo_dir, effective_head, cfg
+
+
+def test_detect_ai_reviewers_uses_qodo_pr_reviews_without_check_runs(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    assert sp.detect_ai_reviewers(
+        str(repo),
+        [],
+        "auto",
+        pr_reviews=[{"author": {"login": "qodo-code-review[bot]"}, "body": "LGTM"}],
+    ) == ["qodo"]
+    assert sp.detect_ai_reviewers(
+        str(repo),
+        [],
+        "auto",
+        pr_comments=[{"author": {"login": "qodo-merge-pro"}, "body": "Reviewed"}],
+    ) == ["qodo"]
+    assert sp.detect_ai_reviewers(
+        str(repo),
+        [],
+        "auto",
+        pr_comments=[{"author": {"login": "github-actions"}, "body": "<h3>Code Review by Qodo</h3>"}],
+    ) == ["qodo"]
+    assert sp.detect_ai_reviewers(
+        str(repo),
+        [],
+        "auto",
+        review_probe={"available": True, "approved": True, "reviewed_sha": "abc12345"},
+    ) == ["qodo"]
+
+
+def test_pr_report_detects_qodo_from_bot_review_without_check_runs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo_dir, _head, cfg = _setup_auto_pr_env(
+        tmp_path,
+        monkeypatch,
+        reviews=[{"author": {"login": "qodo-code-review[bot]"}, "body": "Approved"}],
+    )
+    monkeypatch.setattr(sp, "qodo_review", lambda *_a, **_kw: {"available": False, "error": "timed out"})
+
+    report = sp.pr_report("acme/repo", 1898, {}, str(repo_dir), cfg=cfg)
+
+    assert report["ai_reviewer"]["active"] is True
+    assert report["ai_reviewer"]["provider"] == "qodo"
+    assert report["ai_reviewer"]["providers"] == ["qodo"]
+    assert report["qodo"]["provider"] == "qodo"
+    assert report["qodo"]["skipped"] is True
+    assert report["qodo"]["error"] == "Qodo probe unavailable (timed out)"
+    assert report["qodo"]["error"] != "AI reviewer inactive"
+
+
+def test_pr_report_skip_qodo_surfaces_probe_skipped_status(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    repo_dir, _head, cfg = _setup_auto_pr_env(tmp_path, monkeypatch)
+    probe_called = False
+
+    def fail_if_called(*_a: Any, **_kw: Any) -> dict[str, Any]:
+        nonlocal probe_called
+        probe_called = True
+        return {}
+
+    monkeypatch.setattr(sp, "qodo_review", fail_if_called)
+
+    report = sp.pr_report("acme/repo", 1898, {}, str(repo_dir), cfg=cfg, skip_qodo=True)
+
+    assert probe_called is False
+    assert report["qodo"]["skipped"] is True
+    assert report["qodo"]["error"] == "Qodo probe skipped"
+    assert report["qodo"]["provider"] != "off"
+    assert report["ai_reviewer"]["provider"] != "off"
+    assert report["ai_reviewer"]["skipped"] is True
+
+
+def test_pr_report_skip_qodo_keeps_qodo_active_from_pr_comments(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo_dir, _head, cfg = _setup_auto_pr_env(
+        tmp_path,
+        monkeypatch,
+        comments=[{"author": {"login": "qodo-code-review[bot]"}, "body": "<h3>Code Review by Qodo</h3>"}],
+    )
+
+    report = sp.pr_report("acme/repo", 1898, {}, str(repo_dir), cfg=cfg, skip_qodo=True)
+
+    assert report["ai_reviewer"]["active"] is True
+    assert report["ai_reviewer"]["provider"] == "qodo"
+    assert report["qodo"]["skipped"] is True
+    assert report["qodo"]["provider"] == "qodo"
+    assert report["qodo"]["error"] == "Qodo probe skipped"
+
+
+def test_pr_report_transient_probe_failure_preserves_exact_head_qodo_approval(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo_dir, head, cfg = _setup_auto_pr_env(tmp_path, monkeypatch)
+    monkeypatch.setattr(
+        sp,
+        "qodo_review",
+        lambda *_a, **_kw: {
+            "available": True,
+            "approved": True,
+            "status": "completed",
+            "reviewed_sha": head,
+            "unresolved": 0,
+            "open": 0,
+            "total": 2,
+            "implemented": 2,
+            "dismissed": 0,
+            "findings": [{"id": 1, "attribution_status": "implemented"}],
+            "coderabbit_comments": [],
+            "threads_open": 0,
+        },
+    )
+    prior = sp.pr_report("acme/repo", 1898, {}, str(repo_dir), cfg=cfg)
+    assert prior["qodo_approved"] is True
+    assert prior["ai_reviewer"]["provider"] == "qodo"
+
+    monkeypatch.setattr(sp, "qodo_review", lambda *_a, **_kw: {"available": False, "error": "reviews fetch timed out"})
+    report = sp.pr_report("acme/repo", 1898, {}, str(repo_dir), cfg=cfg, previous_card=prior)
+
+    assert report["ai_reviewer"]["active"] is True
+    assert report["ai_reviewer"]["provider"] == "qodo"
+    assert report["qodo_approved"] is True
+    assert report["qodo"]["available"] is True
+    assert report["qodo"]["preserved"] is True
+    assert report["qodo"]["reviewed_sha"] == head
+    assert report["ready_for_user"] is True
+
+
+def test_pr_report_transient_probe_failure_rejects_stale_head_approval(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo_dir, old_head, cfg = _setup_auto_pr_env(tmp_path, monkeypatch)
+    monkeypatch.setattr(
+        sp,
+        "qodo_review",
+        lambda *_a, **_kw: {
+            "available": True,
+            "approved": True,
+            "status": "completed",
+            "reviewed_sha": old_head,
+            "unresolved": 0,
+            "open": 0,
+            "total": 1,
+            "implemented": 1,
+            "dismissed": 0,
+            "findings": [],
+            "coderabbit_comments": [],
+            "threads_open": 0,
+        },
+    )
+    prior = sp.pr_report("acme/repo", 1898, {}, str(repo_dir), cfg=cfg)
+    assert prior["qodo_approved"] is True
+
+    new_head = "9" * 40 if old_head != "9" * 40 else "8" * 40
+    _setup_auto_pr_env(
+        tmp_path,
+        monkeypatch,
+        head=new_head,
+        reviews=[{"author": {"login": "qodo-code-review[bot]"}, "body": "Previous review"}],
+    )
+    monkeypatch.setattr(sp, "qodo_review", lambda *_a, **_kw: {"available": False, "error": "timeout"})
+    report = sp.pr_report("acme/repo", 1898, {}, str(repo_dir), cfg=cfg, previous_card=prior)
+
+    assert report["ai_reviewer"]["active"] is True
+    assert report["ai_reviewer"]["provider"] == "qodo"
+    assert report["qodo_approved"] is False
+    assert report["ready_for_user"] is False
+    assert report["qodo"]["error"] == "Qodo probe unavailable (timeout)"
+
+
+def test_pr_report_unreviewed_pr_without_ai_evidence_reports_inactive(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo_dir, _head, cfg = _setup_auto_pr_env(tmp_path, monkeypatch)
+    monkeypatch.setattr(sp, "qodo_review", lambda *_a, **_kw: _empty_review_probe())
+
+    report = sp.pr_report("acme/repo", 1898, {}, str(repo_dir), cfg=cfg)
+
+    assert report["ai_reviewer"]["active"] is False
+    assert report["ai_reviewer"]["provider"] == "off"
+    assert report["ai_reviewer"]["providers"] == []
+    assert report["qodo"]["provider"] == "off"
+    assert report["qodo"]["error"] == "AI reviewer inactive"
+    assert report["ready_for_user"] is True
