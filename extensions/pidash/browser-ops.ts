@@ -54,12 +54,15 @@ import {
   nearestRealPath,
   resolveProjectSettingsRoots,
   resolveSettingForScope,
-  updateSetting,
   validateSetting,
   type HostResources,
   type SettingSource,
   type SettingsScope,
 } from "../orchestrator/project-settings.js";
+import {
+  mutateSetting,
+  type SettingsMutationProof,
+} from "../orchestrator/settings-authority.js";
 import {
   isSecretSettingKey,
   isUnionedSecurityListKey,
@@ -181,12 +184,13 @@ export function validateSettingValue(key: string, value: unknown, scope?: Settin
   return result.ok ? null : result.error;
 }
 
-/** Apply one setting to a scope's file. value === null removes the key. */
+/** Apply one setting to a scope's file using a verified authorization proof. value === null removes the key. */
 export function applySetting(
   cwd: string,
   scope: unknown,
   key: string,
   value: unknown,
+  opts?: { proof?: SettingsMutationProof },
 ): { ok: boolean; error?: string } {
   if (!isSettingsScope(scope)) return { ok: false, error: "invalid scope" };
   const validationError = validateSettingValue(key, value, scope);
@@ -194,9 +198,11 @@ export function applySetting(
     log.warn("browser_setting_rejected", { scope, key, error: validationError });
     return { ok: false, error: validationError };
   }
-  const result = updateSetting(cwd, scope, key, value);
+  const result = mutateSetting(opts?.proof as SettingsMutationProof, cwd, scope, key, value);
   if (!result.ok) {
-    if (result.reason === "corrupt") {
+    if (result.reason === "forbidden") {
+      log.warn("browser_setting_forbidden", { scope, key, error: result.error });
+    } else if (result.reason === "corrupt") {
       log.warn("browser_setting_save_refused_malformed_file", { scope, key, filePath: result.file });
     } else {
       log.error("browser_setting_apply_failed", { scope, key, error: result.error });

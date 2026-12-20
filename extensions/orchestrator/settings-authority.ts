@@ -1,0 +1,631 @@
+/**
+ * Unified Settings Mutation Authority (Issue #1941).
+ *
+ * Single non-forgeable authorization gate governing ALL runtime mutations to
+ * `pi-config-settings.json(c)` across interactive TUI overlays, `settings_set`,
+ * interactive confirmation allowlists, PiDash browser UI, and `pi-ws-server` RPCs.
+ *
+ * Zero `@earendil-works/*` or `typebox` runtime imports so standalone daemons
+ * (`scripts/pi-ws-server.ts`, `scripts/pidash-server.ts`, `scripts/ws-hub/*`)
+ * can share the exact same authority without violating architecture boundaries.
+ */
+
+import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
+import { lstatSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
+import { homedir, tmpdir } from "node:os";
+import { dirname, join, relative, resolve } from "node:path";
+import { hasInteractiveTui, isBrowserDispatch, isHeadlessChildSession } from "../shared/live-ctx.js";
+import { createLogger } from "../shared/logger.js";
+import {
+  getGlobalSettingsPath,
+  getSettingsPath,
+  updateSettingsTransaction,
+  type SettingMutation,
+  type SettingsScope,
+  type UpdateSettingOptions,
+  type UpdateSettingResult,
+} from "./project-settings.js";
+
+const log = createLogger("settings-authority");
+
+/**
+ * Private non-registered symbol brand (never `Symbol.for`).
+ * External modules, JSON payloads, and RPC callers cannot forge a proof object.
+ */
+const SETTINGS_AUTH_BRAND = Symbol("pi-config.settingsMutationAuthority");
+
+export type SettingsMutationChannel =
+  | "interactive_tui"
+  | "settings_set_tool"
+  | "pidash_browser_ui"
+  | "interactive_confirm_allowlist"
+  | "ws_hub_authorized";
+
+export type SettingsRpcAuthChannel = "interactive_tui" | "pidash_browser_ui";
+
+export interface SettingsMutationProof {
+  readonly [SETTINGS_AUTH_BRAND]: true;
+  readonly channel: SettingsMutationChannel;
+  readonly source: string;
+}
+
+export type SettingsMutationAuthResult =
+  | { ok: true; proof: SettingsMutationProof }
+  | { ok: false; reason: "forbidden"; error: string };
+
+/** Minimal structural subset of `WsHubRpcContext` to avoid coupling to `scripts/ws-hub/hub.ts`. */
+export interface WsHubSettingsCallerContext {
+  readonly callerRole: "peer" | "client";
+  readonly callerSessionId?: string;
+  readonly remoteCaller: boolean;
+  readonly isLoopback?: boolean;
+  readonly token?: {
+    readonly role?: "peer" | "client";
+    readonly remote?: boolean;
+    readonly machine?: string;
+  } | null;
+  readonly remoteMachine?: { readonly alias?: string } | null;
+}
+
+export const SETTINGS_RPC_ACTION_RUNTIME_SETTINGS_SET = "runtime.command.settings-set";
+
+const APPROVAL_HMAC_KEY_FILENAME = ".approval-hmac-key";
+const SETTINGS_KEY_DERIVATION_DOMAIN = "pi-config:settings-authority-key:v1";
+const RPC_PROOF_VERSION = "v1";
+const DEFAULT_RPC_PROOF_TTL_MS = 60_000;
+const MAX_CLOCK_SKEW_MS = 5_000;
+const MAX_REPLAY_ENTRIES_PER_SCOPE = 4096;
+
+let settingsAuthSecretPathOverride: string | null = null;
+let fallbackProcessSecret: Buffer | null = null;
+
+/** Per-scope single-use nonce store preventing replay within the proof TTL window. */
+const seenNoncesByScope = new Map<string, Map<string, number>>();
+
+/** Test hook: redirect the daemon-internal settings auth key file into a temp directory. */
+export function setSettingsAuthSecretPathForTests(filePath: string | null): void {
+  settingsAuthSecretPathOverride = filePath;
+}
+
+/** Test hook: clear in-memory replay nonce caches. */
+export function clearSettingsAuthReplayCacheForTests(): void {
+  seenNoncesByScope.clear();
+}
+
+export function resolveSettingsAuthSecretPath(homeDir = homedir()): string {
+  if (settingsAuthSecretPathOverride) return settingsAuthSecretPathOverride;
+  return join(homeDir, ".pi", "agent", APPROVAL_HMAC_KEY_FILENAME);
+}
+
+function isPathInsideTempTree(targetPath: string): boolean {
+  const realTmp = (() => {
+    try {
+      return realpathSync(tmpdir());
+    } catch {
+      return resolve(tmpdir());
+    }
+  })();
+  const resolved = resolve(targetPath);
+  const rel = relative(realTmp, resolved);
+  return rel !== "" && !rel.startsWith("..") && !rel.startsWith("/");
+}
+
+function readHexSecretFile(filePath: string): Buffer | null {
+  try {
+    const st = lstatSync(filePath);
+    if (!st.isFile() || st.isSymbolicLink() || st.size > 4096) return null;
+    const raw = readFileSync(filePath, "utf8").trim();
+    if (!raw || raw.length % 2 !== 0 || !/^[a-f0-9]+$/i.test(raw)) return null;
+    const buf = Buffer.from(raw, "hex");
+    return buf.length >= 16 ? buf : null;
+  } catch {
+    return null;
+  }
+}
+
+function loadOrCreateRawSettingsSecret(opts?: {
+  secret?: Buffer | string;
+  secretPath?: string;
+  homeDir?: string;
+}): Buffer | null {
+  if (opts?.secret !== undefined) {
+    const buf = Buffer.isBuffer(opts.secret) ? opts.secret : Buffer.from(String(opts.secret), "utf8");
+    return buf.length > 0 ? buf : null;
+  }
+
+  const keyPath = opts?.secretPath ?? resolveSettingsAuthSecretPath(opts?.homeDir);
+  const existing = readHexSecretFile(keyPath);
+  if (existing) return existing;
+
+  // Under unguarded NODE_TEST_CONTEXT outside tmpdir, never create files in real ~/.pi.
+  if (process.env.NODE_TEST_CONTEXT !== undefined && !isPathInsideTempTree(keyPath)) {
+    if (!fallbackProcessSecret) fallbackProcessSecret = randomBytes(32);
+    return fallbackProcessSecret;
+  }
+
+  const generated = randomBytes(32);
+  try {
+    mkdirSync(dirname(keyPath), { recursive: true, mode: 0o700 });
+    writeFileSync(keyPath, generated.toString("hex"), { mode: 0o600, flag: "wx" });
+    return generated;
+  } catch (err: any) {
+    if (err?.code === "EEXIST") {
+      return readHexSecretFile(keyPath);
+    }
+    log.warn("settings_auth_secret_create_failed", {
+      keyPath,
+      error: err instanceof Error ? err.message : String(err),
+    });
+    return null;
+  }
+}
+
+function deriveSettingsAuthKey(opts?: {
+  secret?: Buffer | string;
+  secretPath?: string;
+  homeDir?: string;
+}): Buffer | null {
+  const raw = loadOrCreateRawSettingsSecret(opts);
+  if (!raw) return null;
+  return createHmac("sha256", raw).update(SETTINGS_KEY_DERIVATION_DOMAIN).digest();
+}
+
+function makeProof(channel: SettingsMutationChannel, source: string): SettingsMutationProof {
+  return Object.freeze({
+    [SETTINGS_AUTH_BRAND]: true as const,
+    channel,
+    source,
+  });
+}
+
+/** Runtime verification that `value` was minted by this authority module. */
+export function isValidSettingsMutationProof(value: unknown): value is SettingsMutationProof {
+  return (
+    typeof value === "object" &&
+    value !== null &&
+    (value as Record<symbol, unknown>)[SETTINGS_AUTH_BRAND] === true &&
+    typeof (value as SettingsMutationProof).channel === "string" &&
+    typeof (value as SettingsMutationProof).source === "string"
+  );
+}
+
+/**
+ * Mint a short-lived, action-bound HMAC-SHA256 capability token for `pi-ws-server`
+ * settings mutations (interactive TUI `/coms-machines` and PiDash browser UI).
+ * Never reads any secret from `process.env`.
+ */
+export function mintSettingsRpcAuth(opts: {
+  channel: SettingsRpcAuthChannel;
+  action: string;
+  secret?: Buffer | string;
+  secretPath?: string;
+  homeDir?: string;
+  now?: number;
+}): string {
+  const key = deriveSettingsAuthKey(opts);
+  if (!key) {
+    throw new Error("Unable to derive daemon-internal settings authorization key");
+  }
+  const tsMs = String(Math.floor(opts.now ?? Date.now()));
+  const nonceHex = randomBytes(16).toString("hex");
+  const payload = `${RPC_PROOF_VERSION}\0${opts.channel}\0${opts.action}\0${tsMs}\0${nonceHex}`;
+  const sigHex = createHmac("sha256", key).update(payload).digest("hex");
+  return `${RPC_PROOF_VERSION}.${opts.channel}.${tsMs}.${nonceHex}.${sigHex}`;
+}
+
+function recordNonceOnce(scope: string, nonce: string, expiresAtMs: number, nowMs: number): boolean {
+  let store = seenNoncesByScope.get(scope);
+  if (!store) {
+    store = new Map();
+    seenNoncesByScope.set(scope, store);
+  }
+  if (store.size >= MAX_REPLAY_ENTRIES_PER_SCOPE) {
+    for (const [k, exp] of store) {
+      if (exp <= nowMs) store.delete(k);
+    }
+    while (store.size >= MAX_REPLAY_ENTRIES_PER_SCOPE) {
+      const oldestKey = store.keys().next().value;
+      if (oldestKey === undefined) break;
+      store.delete(oldestKey);
+    }
+  }
+  const existingExp = store.get(nonce);
+  if (existingExp !== undefined && existingExp > nowMs) {
+    return false;
+  }
+  store.set(nonce, expiresAtMs);
+  return true;
+}
+
+/**
+ * Verify a short-lived action-bound HMAC-SHA256 capability token.
+ * Fails closed on malformed, expired, replayed, wrong-channel, or wrong-action tokens.
+ */
+export function verifySettingsRpcAuth(
+  token: unknown,
+  opts: {
+    action: string;
+    allowedChannels: readonly SettingsRpcAuthChannel[];
+    replayScope?: string;
+    secret?: Buffer | string;
+    secretPath?: string;
+    homeDir?: string;
+    now?: number;
+    ttlMs?: number;
+  },
+): { ok: true; channel: SettingsRpcAuthChannel } | { ok: false; error: string } {
+  if (typeof token !== "string" || token.length === 0 || token.length > 512) {
+    return { ok: false, error: "Missing or invalid settings authorization proof" };
+  }
+  const parts = token.split(".");
+  if (parts.length !== 5) {
+    return { ok: false, error: "Malformed settings authorization proof" };
+  }
+  const [version, channelRaw, tsRaw, nonceHex, sigHex] = parts as [string, string, string, string, string];
+  if (version !== RPC_PROOF_VERSION) {
+    return { ok: false, error: "Unsupported settings authorization proof version" };
+  }
+  if (channelRaw !== "interactive_tui" && channelRaw !== "pidash_browser_ui") {
+    return { ok: false, error: "Invalid settings authorization channel" };
+  }
+  if (!opts.allowedChannels.includes(channelRaw)) {
+    return { ok: false, error: `Settings authorization channel "${channelRaw}" is not permitted for ${opts.action}` };
+  }
+  if (!/^\d{1,16}$/.test(tsRaw) || !/^[a-f0-9]{32}$/i.test(nonceHex) || !/^[a-f0-9]{64}$/i.test(sigHex)) {
+    return { ok: false, error: "Malformed settings authorization proof fields" };
+  }
+  const tsMs = Number(tsRaw);
+  const nowMs = opts.now ?? Date.now();
+  const ttlMs = opts.ttlMs ?? DEFAULT_RPC_PROOF_TTL_MS;
+  if (!Number.isFinite(tsMs) || nowMs - tsMs > ttlMs || tsMs - nowMs > MAX_CLOCK_SKEW_MS) {
+    return { ok: false, error: "Expired settings authorization proof" };
+  }
+
+  const key = deriveSettingsAuthKey(opts);
+  if (!key) {
+    return { ok: false, error: "Settings authorization secret is unavailable" };
+  }
+  const payload = `${RPC_PROOF_VERSION}\0${channelRaw}\0${opts.action}\0${tsRaw}\0${nonceHex}`;
+  const expectedHex = createHmac("sha256", key).update(payload).digest("hex");
+  const actualBuf = Buffer.from(sigHex, "hex");
+  const expectedBuf = Buffer.from(expectedHex, "hex");
+  if (actualBuf.length !== expectedBuf.length || !timingSafeEqual(actualBuf, expectedBuf)) {
+    return { ok: false, error: "Invalid settings authorization proof signature" };
+  }
+
+  const replayScope = opts.replayScope ?? "default";
+  if (!recordNonceOnce(replayScope, nonceHex, tsMs + ttlMs, nowMs)) {
+    return { ok: false, error: "Replayed settings authorization proof" };
+  }
+
+  return { ok: true, channel: channelRaw };
+}
+
+/** Authorize a settings mutation initiated from an interactive local TUI slash command. */
+export function authorizeInteractiveTuiSettingsMutation(
+  ctx: unknown,
+  source: string,
+  env: NodeJS.ProcessEnv = process.env,
+): SettingsMutationAuthResult {
+  if (isHeadlessChildSession(env)) {
+    log.warn("settings_auth_denied_headless", { channel: "interactive_tui", source });
+    return {
+      ok: false,
+      reason: "forbidden",
+      error: "Headless subagent and supervised peer sessions are not authorized to mutate settings",
+    };
+  }
+  if (isBrowserDispatch(ctx) || !hasInteractiveTui(ctx, env)) {
+    log.warn("settings_auth_denied_non_tui", {
+      channel: "interactive_tui",
+      source,
+      browserDispatch: isBrowserDispatch(ctx),
+    });
+    return {
+      ok: false,
+      reason: "forbidden",
+      error: `${source} settings mutations require a local interactive TUI session`,
+    };
+  }
+  return { ok: true, proof: makeProof("interactive_tui", source) };
+}
+
+/** Authorize a settings mutation approved via the code-enforced `settings_set` local terminal prompt. */
+export function authorizeSettingsSetToolMutation(
+  ctx: unknown,
+  approval: { approved: boolean },
+  source = "settings_set",
+  env: NodeJS.ProcessEnv = process.env,
+): SettingsMutationAuthResult {
+  if (isHeadlessChildSession(env)) {
+    log.warn("settings_auth_denied_headless", { channel: "settings_set_tool", source });
+    return {
+      ok: false,
+      reason: "forbidden",
+      error: "Headless subagent and supervised peer sessions cannot execute settings_set",
+    };
+  }
+  if (isBrowserDispatch(ctx) || !hasInteractiveTui(ctx, env)) {
+    log.warn("settings_auth_denied_non_tui", {
+      channel: "settings_set_tool",
+      source,
+      browserDispatch: isBrowserDispatch(ctx),
+    });
+    return {
+      ok: false,
+      reason: "forbidden",
+      error: "settings_set requires local interactive TUI approval",
+    };
+  }
+  if (approval?.approved !== true) {
+    log.warn("settings_auth_denied_unapproved", { channel: "settings_set_tool", source });
+    return {
+      ok: false,
+      reason: "forbidden",
+      error: "settings_set requires explicit user approval",
+    };
+  }
+  return { ok: true, proof: makeProof("settings_set_tool", source) };
+}
+
+/** Authorize an interactive confirmation allowlist persistence (dangerous command / outside-CWD allowlists). */
+export function authorizeInteractiveConfirmAllowlistMutation(
+  source: string,
+  opts?: { ctx?: unknown; env?: NodeJS.ProcessEnv },
+): SettingsMutationAuthResult {
+  const env = opts?.env ?? process.env;
+  if (isHeadlessChildSession(env)) {
+    log.warn("settings_auth_denied_headless", { channel: "interactive_confirm_allowlist", source });
+    return {
+      ok: false,
+      reason: "forbidden",
+      error: "Headless subagent and supervised peer sessions cannot persist allowlist settings",
+    };
+  }
+  if (opts?.ctx !== undefined && (isBrowserDispatch(opts.ctx) || !hasInteractiveTui(opts.ctx, env))) {
+    log.warn("settings_auth_denied_non_tui", { channel: "interactive_confirm_allowlist", source });
+    return {
+      ok: false,
+      reason: "forbidden",
+      error: "Allowlist persistence requires a local interactive TUI session",
+    };
+  }
+  return { ok: true, proof: makeProof("interactive_confirm_allowlist", source) };
+}
+
+/**
+ * Authorize a PiDash browser UI settings mutation inside a live Pi session.
+ * Requires a valid daemon-internal HMAC proof stamped by `pidash-server` and
+ * fails closed in headless subagent/supervised-peer sessions.
+ */
+export function authorizePidashBrowserSettingsMutation(opts: {
+  proofToken: unknown;
+  action?: string;
+  ctx?: unknown;
+  env?: NodeJS.ProcessEnv;
+  secret?: Buffer | string;
+  secretPath?: string;
+  homeDir?: string;
+  replayScope?: string;
+  source?: string;
+}): SettingsMutationAuthResult {
+  const env = opts.env ?? process.env;
+  const source = opts.source ?? "pidash-browser-ui";
+  if (isHeadlessChildSession(env)) {
+    log.warn("settings_auth_denied_headless", { channel: "pidash_browser_ui", source });
+    return {
+      ok: false,
+      reason: "forbidden",
+      error: "Headless subagent and supervised peer sessions cannot mutate settings",
+    };
+  }
+  const verified = verifySettingsRpcAuth(opts.proofToken, {
+    action: opts.action ?? SETTINGS_RPC_ACTION_RUNTIME_SETTINGS_SET,
+    allowedChannels: ["pidash_browser_ui"],
+    replayScope: opts.replayScope ?? "pidash-peer",
+    secret: opts.secret,
+    secretPath: opts.secretPath,
+    homeDir: opts.homeDir,
+  });
+  if (!verified.ok) {
+    log.warn("settings_auth_denied_pidash_browser", { source, error: verified.error });
+    return { ok: false, reason: "forbidden", error: verified.error };
+  }
+  return { ok: true, proof: makeProof("pidash_browser_ui", source) };
+}
+
+/**
+ * Unified `pi-ws-server` settings-mutation gate for ALL settings-mutating RPCs
+ * (`machines.{add,remove,set_enabled,rotate_token,sync}`, `runtime.command` `settings-set`,
+ * and any future settings RPC).
+ *
+ * Fails closed (`reason: "forbidden"`) for:
+ * - remote machine peers and remote callers
+ * - supervised COMS peers and subagent children
+ * - unauthenticated loopback `/ws/client` or `/ws/peer` sockets (e.g. `node -e` scripts)
+ * - missing, expired, wrong-action, wrong-channel, replayed, or invalid-HMAC proofs
+ */
+export function authorizeWsHubSettingsMutation(
+  ctx: WsHubSettingsCallerContext,
+  action: string,
+  proofToken: unknown,
+  opts?: {
+    allowedChannels?: readonly SettingsRpcAuthChannel[];
+    isCallerSessionRestricted?: (sessionId: string) => boolean;
+    secret?: Buffer | string;
+    secretPath?: string;
+    homeDir?: string;
+    replayScope?: string;
+    now?: number;
+    ttlMs?: number;
+  },
+): SettingsMutationAuthResult {
+  if (ctx.remoteMachine || ctx.token?.remote === true) {
+    log.warn("ws_hub_settings_auth_denied_remote_machine", {
+      action,
+      machine: ctx.remoteMachine?.alias ?? ctx.token?.machine ?? null,
+    });
+    return {
+      ok: false,
+      reason: "forbidden",
+      error: `Remote machine peers are not authorized to run ${action}`,
+    };
+  }
+
+  if (ctx.remoteCaller || ctx.isLoopback === false) {
+    log.warn("ws_hub_settings_auth_denied_non_loopback", {
+      action,
+      callerRole: ctx.callerRole,
+      remoteCaller: ctx.remoteCaller,
+      isLoopback: ctx.isLoopback ?? null,
+    });
+    return {
+      ok: false,
+      reason: "forbidden",
+      error: `Non-loopback callers are not authorized to run ${action}`,
+    };
+  }
+
+  if (ctx.callerRole === "peer") {
+    const restrictedSession = Boolean(
+      ctx.callerSessionId && opts?.isCallerSessionRestricted?.(ctx.callerSessionId),
+    );
+    if (ctx.token || restrictedSession) {
+      log.warn("ws_hub_settings_auth_denied_peer", {
+        action,
+        callerSessionId: ctx.callerSessionId ?? null,
+        hasToken: Boolean(ctx.token),
+        restrictedSession,
+      });
+      return {
+        ok: false,
+        reason: "forbidden",
+        error: `Supervised or token-scoped peers are not authorized to run ${action}`,
+      };
+    }
+  }
+
+  const roleChannel: SettingsRpcAuthChannel =
+    ctx.callerRole === "client" ? "pidash_browser_ui" : "interactive_tui";
+  const allowedChannels: readonly SettingsRpcAuthChannel[] = opts?.allowedChannels
+    ? opts.allowedChannels.filter((c) => c === roleChannel)
+    : [roleChannel];
+
+  if (allowedChannels.length === 0) {
+    log.warn("ws_hub_settings_auth_denied_role_channel", {
+      action,
+      callerRole: ctx.callerRole,
+      roleChannel,
+    });
+    return {
+      ok: false,
+      reason: "forbidden",
+      error: `Forbidden: caller role "${ctx.callerRole}" is not permitted to run ${action}`,
+    };
+  }
+
+  const verified = verifySettingsRpcAuth(proofToken, {
+    action,
+    allowedChannels,
+    replayScope: opts?.replayScope ?? "ws-hub",
+    secret: opts?.secret,
+    secretPath: opts?.secretPath,
+    homeDir: opts?.homeDir,
+    now: opts?.now,
+    ttlMs: opts?.ttlMs,
+  });
+  if (!verified.ok) {
+    log.warn("ws_hub_settings_auth_denied_proof", {
+      action,
+      callerRole: ctx.callerRole,
+      callerSessionId: ctx.callerSessionId ?? null,
+      error: verified.error,
+    });
+    return {
+      ok: false,
+      reason: "forbidden",
+      error: `Forbidden: ${action} requires verified settings authorization (${verified.error})`,
+    };
+  }
+
+  return {
+    ok: true,
+    proof: makeProof("ws_hub_authorized", `ws-hub:${verified.channel}:${action}`),
+  };
+}
+
+function candidateSettingsFileForDenial(scope: SettingsScope, cwd: string): string {
+  try {
+    return scope === "global" ? getGlobalSettingsPath() : getSettingsPath(cwd);
+  } catch {
+    return "";
+  }
+}
+
+/**
+ * Single authorized transactional settings-mutation entrypoint for ALL runtime writers.
+ * Requires a non-forgeable `SettingsMutationProof` minted by this authority module
+ * and fails closed in headless subagent / supervised COMS peer sessions.
+ */
+export function mutateSettingsTransaction(
+  proof: SettingsMutationProof,
+  cwd: string,
+  scope: SettingsScope,
+  mutations: readonly SettingMutation[],
+  options: { dedupeBackup?: boolean; expectedFilePath?: string; expectedRealPath?: string } = {},
+): UpdateSettingResult {
+  if (!isValidSettingsMutationProof(proof)) {
+    log.warn("settings_mutation_rejected_invalid_proof", {
+      scope,
+      keys: mutations.map((m) => m.key),
+    });
+    return {
+      ok: false,
+      reason: "forbidden",
+      file: candidateSettingsFileForDenial(scope, cwd),
+      error: "Forbidden: settings mutation requires a verified SettingsMutationProof",
+    };
+  }
+  if (isHeadlessChildSession()) {
+    log.warn("settings_mutation_rejected_headless_child", {
+      scope,
+      keys: mutations.map((m) => m.key),
+      channel: proof.channel,
+      source: proof.source,
+    });
+    return {
+      ok: false,
+      reason: "forbidden",
+      file: candidateSettingsFileForDenial(scope, cwd),
+      error: "Forbidden: headless subagent and supervised peer sessions cannot mutate settings",
+    };
+  }
+  log.debug("settings_mutation_authorized", {
+    scope,
+    keys: mutations.map((m) => m.key),
+    channel: proof.channel,
+    source: proof.source,
+  });
+  return updateSettingsTransaction(cwd, scope, mutations, options);
+}
+
+/**
+ * Single authorized single-key settings-mutation entrypoint for ALL runtime writers.
+ * Passing `undefined` or `null` deletes the key from `scope`'s settings file.
+ */
+export function mutateSetting(
+  proof: SettingsMutationProof,
+  cwd: string,
+  scope: SettingsScope,
+  key: string,
+  value: unknown,
+  options: UpdateSettingOptions = {},
+): UpdateSettingResult {
+  return mutateSettingsTransaction(
+    proof,
+    cwd,
+    scope,
+    [{ key, value, expected: options.expected }],
+    { dedupeBackup: options.dedupeBackup },
+  );
+}

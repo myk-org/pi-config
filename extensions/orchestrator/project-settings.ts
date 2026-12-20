@@ -7,7 +7,9 @@
  * - Legacy `.jsonc` one-time migration (`findSettingsFile`, `migrateLegacySettingsFile`)
  * - Single coordinated layer cache (`layerCache`, `clearSettingsCache`, `resolveSetting`, `getSetting`)
  * - Locked atomic persistence with backup rotation and TUI visit snapshots (`readSettingsFile`,
- *   `writeSettingsFile`, `updateSetting`, `beginSettingsEditSession`, `endSettingsEditSession`)
+ *   `writeSettingsFile`, `updateSettingsTransaction`, `beginSettingsEditSession`, `endSettingsEditSession`).
+ *   All runtime mutations MUST go through `extensions/orchestrator/settings-authority.ts`
+ *   (`mutateSetting` / `mutateSettingsTransaction`), mechanically enforced by `scripts/check-architecture.mjs`.
  *
  * Cycle-free by design: imports only Node built-ins and `strip-json-comments` so
  * `extensions/shared/file-logger.ts` can read `log_*` settings through the exact
@@ -2441,6 +2443,10 @@ export function getPiWsHubToken(cwd: string = process.cwd()): string {
 
 let inMemoryFallbackHubToken: string | null = null;
 
+function isHeadlessSettingsChildEnv(env: NodeJS.ProcessEnv = process.env): boolean {
+  return env.PI_SUBAGENT_CHILD === "1" || env.PI_COMS_SUPERVISED_PEER === "1";
+}
+
 /**
  * Return the reusable static hub token (`pi_ws_hub_token`), auto-generating and persisting it
  * ONCE to global `~/.pi/pi-config-settings.json` (`0o600`) when unset.
@@ -2453,6 +2459,11 @@ export function ensurePiWsHubToken(cwd: string = process.cwd()): string {
     return existing;
   }
   const generated = mintStaticHubToken();
+  if (isHeadlessSettingsChildEnv()) {
+    log.debug("pi_ws_hub_token_persist_skipped", { reason: "headless_child" });
+    if (!inMemoryFallbackHubToken) inMemoryFallbackHubToken = generated;
+    return inMemoryFallbackHubToken;
+  }
   // First attempt CAS insert when key is absent; if key exists as "", replace empty value.
   let saved = updateSettingsTransaction(cwd, "global", [
     { key: "pi_ws_hub_token", value: generated, expected: { exists: false } },
@@ -2802,6 +2813,10 @@ export function writeSettingsFile(
   data: Record<string, unknown>,
   options: { dedupeBackup?: boolean; changedKey?: string; scope?: SettingsScope; cwd?: string; lockHeld?: boolean } = {},
 ): void {
+  if (isHeadlessSettingsChildEnv()) {
+    log.warn("settings_write_forbidden_headless_child", { filePath });
+    throw new Error("Headless subagent and supervised peer sessions are not authorized to write settings");
+  }
   const dir = dirname(filePath);
 
   if (process.env.NODE_TEST_CONTEXT !== undefined && !isInsideTempTree(filePath)) {
@@ -2876,7 +2891,13 @@ export function writeSettingsFile(
 
 export type UpdateSettingResult =
   | { ok: true; file: string; changed?: boolean }
-  | { ok: false; reason: "invalid" | "corrupt" | "write_error" | "conflict"; file: string; error: string; cause?: unknown };
+  | {
+      ok: false;
+      reason: "invalid" | "corrupt" | "write_error" | "conflict" | "forbidden";
+      file: string;
+      error: string;
+      cause?: unknown;
+    };
 
 export interface UpdateSettingOptions {
   dedupeBackup?: boolean;
@@ -2960,6 +2981,16 @@ export function updateSettingsTransaction(
   mutations: readonly SettingMutation[],
   options: { dedupeBackup?: boolean; expectedFilePath?: string; expectedRealPath?: string } = {},
 ): UpdateSettingResult {
+  if (isHeadlessSettingsChildEnv()) {
+    const candidateFile = scope === "global" ? getGlobalSettingsPath() : join(resolveRepoRoot(cwd), ".pi", SETTINGS_FILENAMES[0]);
+    log.warn("settings_transaction_forbidden_headless_child", { scope, keys: mutations.map((m) => m.key) });
+    return {
+      ok: false,
+      reason: "forbidden",
+      file: candidateFile,
+      error: "Headless subagent and supervised peer sessions are not authorized to mutate settings",
+    };
+  }
   // Check project-scope isolation boundaries BEFORE calling getFilePathForScope so a refused
   // save can never trigger legacy `.jsonc` migration or edit an enclosing/external repository.
   if (scope === "project") {
@@ -3130,25 +3161,9 @@ export function updateSettingsTransaction(
   }
 }
 
-/**
- * Validate and persist one setting in `scope`. Passing `undefined` or `null` deletes
- * the key from that scope's file. Preserves unknown keys, rotates backups, and
- * invalidates the unified cache under the cross-process settings lock.
- */
-export function updateSetting(
-  cwd: string,
-  scope: SettingsScope,
-  key: string,
-  value: unknown,
-  options: UpdateSettingOptions = {},
-): UpdateSettingResult {
-  return updateSettingsTransaction(
-    cwd,
-    scope,
-    [{ key, value, expected: options.expected }],
-    { dedupeBackup: options.dedupeBackup },
-  );
-}
+// Note: `updateSetting` is intentionally NOT exported from `project-settings.ts`.
+// All runtime settings writes MUST pass through `mutateSetting` / `mutateSettingsTransaction`
+// in `extensions/orchestrator/settings-authority.ts` (enforced by `scripts/check-architecture.mjs`).
 
 // ── Startup global defaults seeding ─────────────────────────────────
 

@@ -14,8 +14,8 @@ import {
   clearSettingsCache,
   setGlobalSettingsPath,
   SETTINGS_KEYS,
-  updateSetting,
 } from "../../../extensions/orchestrator/project-settings.js";
+import { testMutateSetting as updateSetting } from "../helpers/settings-auth.js";
 import {
   addPersistentApproval,
   addSessionApproval,

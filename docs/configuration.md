@@ -56,6 +56,14 @@ nearest project file -> ancestor project files -> environment variable -> global
 
 Use `/pi-config-settings` (or PiDash's **Settings** drawer tab) when you would rather not guess an env var name or a numeric range — typing immediately searches across all categories. For the internals — source indicators, smart pickers, and how writes are performed — see [Project Settings Internals](project-settings.html).
 
+### Unified settings-mutation authority
+
+Every runtime write to `pi-config-settings.json` — whether from `/pi-config-settings`, `/coms-machines`, `settings_set`, interactive confirmation allowlists, PiDash browser UI (`settings-set`), or `pi-ws-server` RPCs (`machines.{add,remove,set_enabled,rotate_token,sync}`) — passes through a single authorized mutation interface in `extensions/orchestrator/settings-authority.ts` (`mutateSetting()` / `mutateSettingsTransaction()`).
+
+- **Non-forgeable in-process proof:** Every mutation requires a private-symbol `SettingsMutationProof` minted by an explicit authorization factory (`authorizeInteractiveTuiSettingsMutation`, `authorizeSettingsSetToolMutation`, `authorizeInteractiveConfirmAllowlistMutation`, `authorizePidashBrowserSettingsMutation`, or `authorizeWsHubSettingsMutation`).
+- **Daemon-internal RPC capability proof:** `pi-ws-server` settings-mutating RPCs (`machines.{add,remove,set_enabled,rotate_token,sync}` and `runtime.command` `settings-set`) require a short-lived, action-bound, single-use HMAC-SHA256 `_settingsAuth` proof derived from `~/.pi/agent/.approval-hmac-key` (`0o600`, never exported to `process.env`). Unauthenticated loopback `/ws/client` or `/ws/peer` sockets, headless/subagent/supervised-peer sessions, and remote callers fail closed with `forbidden`.
+- **Mechanical architecture gate:** `npm run check:arch` rejects any direct `updateSetting()`, `updateSettingsTransaction()`, or `writeSettingsFile()` call or direct `pi-config-settings.json(c)` filesystem write anywhere outside the single settings authority.
+
 ## Git & Workflow Keys
 
 ### `commit_trailer`

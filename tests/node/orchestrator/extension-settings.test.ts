@@ -28,9 +28,9 @@ import {
 	setGlobalSettingsPath,
 	setSettingsLogger,
 	settingsBackupPath,
-	updateSetting,
 	validateSetting,
 } from "../../../extensions/orchestrator/project-settings.js";
+import { testMutateSetting as updateSetting } from "../helpers/settings-auth.js";
 import { resolveRepoRoot as utilsResolveRepoRoot } from "../../../extensions/orchestrator/utils.js";
 import { makeTempDir } from "../helpers/temp-dirs.js";
 

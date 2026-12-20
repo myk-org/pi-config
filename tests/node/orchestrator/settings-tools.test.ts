@@ -13,10 +13,10 @@ import {
   clearSettingsCache,
   endSettingsEditSession,
   setGlobalSettingsPath,
-  updateSetting,
   updateSettingsTransaction,
   getEffectiveSettingsLayers,
 } from "../../../extensions/orchestrator/project-settings.js";
+import { testMutateSetting as updateSetting } from "../helpers/settings-auth.js";
 import { clearTrackedSettingsCache } from "../../../extensions/orchestrator/bash-policy.js";
 import { clearRestrictedFoldersFloor, loadRestrictedFolders } from "../../../extensions/orchestrator/restricted-folders.js";
 import {

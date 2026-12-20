@@ -39,10 +39,13 @@ import {
   isOrderSensitiveDeepEqual,
   nearestRealPath,
   readSettingsFile,
-  updateSettingsTransaction,
   validateProjectSettingsWriteTarget,
   validateSetting,
 } from "./project-settings.js";
+import {
+  authorizeSettingsSetToolMutation,
+  mutateSettingsTransaction,
+} from "./settings-authority.js";
 import {
   CATEGORIES,
   buildSettingBreakdown,
@@ -753,7 +756,13 @@ export function registerSettingsTools(pi: ExtensionAPI): void {
             });
           }
 
-          const result = updateSettingsTransaction(cwd, scope, mutations, {
+          const auth = authorizeSettingsSetToolMutation(ctx, { approved: true }, "settings_set");
+          if (!auth.ok) {
+            log.warn("settings_set_auth_denied", { key, scope, action, error: auth.error });
+            return errorResult(`Forbidden: ${auth.error}`);
+          }
+
+          const result = mutateSettingsTransaction(auth.proof, cwd, scope, mutations, {
             expectedFilePath: scopeFile,
             expectedRealPath: approvedRealPath,
           });

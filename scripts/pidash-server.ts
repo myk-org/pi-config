@@ -26,6 +26,10 @@ import {
 import { createLogger } from "../extensions/shared/logger.ts";
 import { validateRemoteMachineAlias } from "../extensions/shared/remote-machines.ts";
 import type { SessionInfo, SessionSnapshotPayload } from "../extensions/shared/types.ts";
+import {
+  SETTINGS_RPC_ACTION_RUNTIME_SETTINGS_SET,
+  mintSettingsRpcAuth,
+} from "../extensions/orchestrator/settings-authority.ts";
 import { createWsHubClient, resolveWsHubConnection, type WsHubClient } from "../extensions/shared/ws-hub-client.ts";
 import { DEFAULT_PI_WS_PORT, type WsHubEventMessage } from "../extensions/shared/ws-hub-protocol.ts";
 import { wsHubPeersToRegistryRows, type RegistryEntry } from "../extensions/coms/coms-registry.ts";
@@ -65,6 +69,8 @@ export interface StartPidashServerOptions {
   enableDiscord?: boolean;
   registerSignalHandlers?: boolean;
   enableDebugLogFile?: boolean;
+  /** Optional explicit daemon-internal settings auth secret override (tests). */
+  settingsAuthSecret?: Buffer | string;
 }
 
 export interface PidashServerHandle {
@@ -270,11 +276,19 @@ export async function startPidashServer(opts: StartPidashServerOptions = {}): Pr
         }
 
         if (parsed.type === "pidash-command") {
+          const cmdParams: Record<string, unknown> = { ...parsed, sessionId };
+          if (parsed.command === "settings-set") {
+            cmdParams._settingsAuth = mintSettingsRpcAuth({
+              channel: "pidash_browser_ui",
+              action: SETTINGS_RPC_ACTION_RUNTIME_SETTINGS_SET,
+              secret: opts.settingsAuthSecret,
+            });
+          }
           void hubClient
             .rpc(
               "runtime",
               "command",
-              { ...parsed, sessionId },
+              cmdParams,
               { targetSessionId: sessionId },
             )
             .catch((err: any) => {

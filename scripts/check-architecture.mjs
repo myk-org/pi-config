@@ -19,6 +19,12 @@
  *   5. Runtime files under `extensions/` and `scripts/` must not instantiate
  *      new WebSocket servers (`new WebSocketServer(...)` / `new <ws>.Server(...)`)
  *      outside the explicit `SINGLE_WS_HUB_ALLOWLIST`.
+ *   6. Runtime files under `extensions/`, `scripts/`, and `packages/pi-sidecar/src/`
+ *      must not call low-level settings persistence functions (`updateSetting`,
+ *      `updateSettingsTransaction`, `writeSettingsFile`) or write directly to
+ *      `pi-config-settings.json(c)` outside `SINGLE_SETTINGS_AUTHORITY_ALLOWLIST`
+ *      (`extensions/orchestrator/project-settings.ts` and
+ *      `extensions/orchestrator/settings-authority.ts`).
  *
  * Usage:
  *   node scripts/check-architecture.mjs [--root <dir>]
@@ -145,6 +151,37 @@ export const SINGLE_WS_HUB_ALLOWLIST = new Map([
   ["scripts/pidash-server.ts", "Legacy PiDash server until #1893 completes."],
   ["scripts/pidiff-server.ts", "Legacy PiDiff server until #1892 completes."],
 ]);
+
+/**
+ * Explicit allowlist of runtime files permitted to invoke low-level settings persistence
+ * functions (`extensions/orchestrator/project-settings.ts` owns persistence;
+ * `extensions/orchestrator/settings-authority.ts` is the sole authorized mutation gate).
+ */
+export const SINGLE_SETTINGS_AUTHORITY_ALLOWLIST = new Map([
+  ["extensions/orchestrator/project-settings.ts", "Owns low-level locked atomic settings persistence."],
+  [
+    "extensions/orchestrator/settings-authority.ts",
+    "Sole authorized settings-mutation interface delegating to updateSettingsTransaction().",
+  ],
+]);
+
+const FORBIDDEN_SETTINGS_MUTATOR_NAMES = new Set([
+  "updateSetting",
+  "updateSettingsTransaction",
+  "writeSettingsFile",
+]);
+
+const FS_SETTINGS_WRITE_METHODS = new Set([
+  "writeFileSync",
+  "writeFile",
+  "appendFileSync",
+  "appendFile",
+  "createWriteStream",
+  "renameSync",
+  "rename",
+]);
+
+const SETTINGS_FILENAME_LITERAL_RE = /(?:^|[\\/"'`\s])pi-config-settings\.jsonc?(?:$|[\\/"'`\s])/i;
 
 function toPosix(p) {
   return p.replaceAll("\\", "/");
@@ -521,6 +558,164 @@ function checkSingleWsHubBoundary(sf, relFile, ts, reqBindings, violations) {
   visit(sf);
 }
 
+function expressionMentionsSettingsFilename(node, ts) {
+  let found = false;
+  function scan(n) {
+    if (found) return;
+    if (isStaticStringNode(n, ts)) {
+      if (SETTINGS_FILENAME_LITERAL_RE.test(n.text)) {
+        found = true;
+        return;
+      }
+    } else if (ts.isTemplateExpression(n)) {
+      if (SETTINGS_FILENAME_LITERAL_RE.test(n.head.text)) {
+        found = true;
+        return;
+      }
+      for (const span of n.templateSpans) {
+        if (SETTINGS_FILENAME_LITERAL_RE.test(span.literal.text)) {
+          found = true;
+          return;
+        }
+        scan(span.expression);
+        if (found) return;
+      }
+      return;
+    }
+    ts.forEachChild(n, scan);
+  }
+  scan(node);
+  return found;
+}
+
+/**
+ * Rule 6: Enforce one unified authorized settings-mutation interface (Issue #1941).
+ *
+ * Forbids importing or calling low-level settings persistence helpers (`updateSetting`,
+ * `updateSettingsTransaction`, `writeSettingsFile`) or performing direct filesystem writes
+ * targeting `pi-config-settings.json(c)` anywhere outside the single settings authority.
+ */
+function checkSingleSettingsAuthorityBoundary(sf, relFile, ts, violations) {
+  if (relFile === "extensions/orchestrator/project-settings.ts") return;
+
+  const isAuthorityModule = relFile === "extensions/orchestrator/settings-authority.ts";
+  const forbiddenNames = isAuthorityModule
+    ? new Set(["updateSetting", "writeSettingsFile"])
+    : FORBIDDEN_SETTINGS_MUTATOR_NAMES;
+
+  const forbiddenLocalAliases = new Map();
+  const projectSettingsNamespaces = new Set();
+
+  function collectAliases(node) {
+    if (ts.isImportDeclaration(node) && !node.importClause?.isTypeOnly) {
+      const specText = isStaticStringNode(node.moduleSpecifier, ts) ? node.moduleSpecifier.text : "";
+      const isProjectSettingsImport = /(?:^|\/)project-settings(?:\.[cm]?[jt]sx?)?$/.test(
+        stripQueryAndHash(specText),
+      );
+      const bindings = node.importClause?.namedBindings;
+      if (bindings && ts.isNamespaceImport(bindings) && isProjectSettingsImport) {
+        projectSettingsNamespaces.add(bindings.name.text);
+      } else if (bindings && ts.isNamedImports(bindings)) {
+        for (const el of bindings.elements) {
+          if (el.isTypeOnly) continue;
+          const imported = el.propertyName ? el.propertyName.text : el.name.text;
+          if (forbiddenNames.has(imported)) {
+            forbiddenLocalAliases.set(el.name.text, imported);
+            if (isProjectSettingsImport) {
+              const line = sf.getLineAndCharacterOfPosition(el.getStart(sf)).line + 1;
+              violations.push({
+                rule: "single-settings-authority",
+                file: relFile,
+                line,
+                reason: `Do not import low-level settings mutator "${imported}" from "${specText}"; route all settings writes through extensions/orchestrator/settings-authority.ts (mutateSetting / mutateSettingsTransaction).`,
+              });
+            }
+          }
+        }
+      }
+    } else if (ts.isVariableDeclaration(node) && node.initializer) {
+      const init = unwrapExpression(node.initializer, ts);
+      if (ts.isIdentifier(node.name)) {
+        if (ts.isIdentifier(init) && (forbiddenNames.has(init.text) || forbiddenLocalAliases.has(init.text))) {
+          forbiddenLocalAliases.set(node.name.text, forbiddenLocalAliases.get(init.text) ?? init.text);
+        } else if (
+          ts.isPropertyAccessExpression(init) &&
+          ts.isIdentifier(init.expression) &&
+          projectSettingsNamespaces.has(init.expression.text) &&
+          forbiddenNames.has(init.name.text)
+        ) {
+          forbiddenLocalAliases.set(node.name.text, init.name.text);
+        }
+      }
+    }
+    ts.forEachChild(node, collectAliases);
+  }
+  collectAliases(sf);
+
+  function visit(node) {
+    if (ts.isCallExpression(node)) {
+      const callee = unwrapExpression(node.expression, ts);
+      if (ts.isIdentifier(callee)) {
+        const directForbidden = forbiddenNames.has(callee.text)
+          ? callee.text
+          : forbiddenLocalAliases.get(callee.text);
+        if (directForbidden) {
+          const line = sf.getLineAndCharacterOfPosition(node.getStart(sf)).line + 1;
+          violations.push({
+            rule: "single-settings-authority",
+            file: relFile,
+            line,
+            reason: `Do not call "${directForbidden}()" directly outside extensions/orchestrator/settings-authority.ts; use mutateSetting() / mutateSettingsTransaction() with a verified SettingsMutationProof.`,
+          });
+        } else if (
+          FS_SETTINGS_WRITE_METHODS.has(callee.text) &&
+          node.arguments.some((arg) => expressionMentionsSettingsFilename(arg, ts))
+        ) {
+          const line = sf.getLineAndCharacterOfPosition(node.getStart(sf)).line + 1;
+          violations.push({
+            rule: "single-settings-authority",
+            file: relFile,
+            line,
+            reason: `Do not write pi-config-settings.json(c) directly via ${callee.text}(); route all settings mutations through extensions/orchestrator/settings-authority.ts.`,
+          });
+        }
+      } else if (ts.isPropertyAccessExpression(callee)) {
+        const memberName = callee.name.text;
+        const recv = unwrapExpression(callee.expression, ts);
+        if (
+          forbiddenNames.has(memberName) &&
+          (memberName === "updateSetting" ||
+            memberName === "updateSettingsTransaction" ||
+            memberName === "writeSettingsFile") &&
+          (!ts.isIdentifier(recv) || projectSettingsNamespaces.has(recv.text) || memberName === "updateSetting")
+        ) {
+          const line = sf.getLineAndCharacterOfPosition(node.getStart(sf)).line + 1;
+          violations.push({
+            rule: "single-settings-authority",
+            file: relFile,
+            line,
+            reason: `Do not call "${callee.getText(sf)}()" directly outside extensions/orchestrator/settings-authority.ts; use mutateSetting() / mutateSettingsTransaction() with a verified SettingsMutationProof.`,
+          });
+        } else if (
+          FS_SETTINGS_WRITE_METHODS.has(memberName) &&
+          node.arguments.some((arg) => expressionMentionsSettingsFilename(arg, ts))
+        ) {
+          const line = sf.getLineAndCharacterOfPosition(node.getStart(sf)).line + 1;
+          violations.push({
+            rule: "single-settings-authority",
+            file: relFile,
+            line,
+            reason: `Do not write pi-config-settings.json(c) directly via ${callee.getText(sf)}(); route all settings mutations through extensions/orchestrator/settings-authority.ts.`,
+          });
+        }
+      }
+    }
+    ts.forEachChild(node, visit);
+  }
+
+  visit(sf);
+}
+
 function stripQueryAndHash(specifier) {
   return specifier.split(/[?#]/, 1)[0];
 }
@@ -630,6 +825,9 @@ export function checkArchitecture(rootDir) {
     if (relFile.startsWith("extensions/") || relFile.startsWith("scripts/")) {
       checkSingleWsHubBoundary(sf, relFile, ts, reqBindings, violations);
     }
+
+    // Rule 6: Single authorized settings-mutation interface for all runtime files.
+    checkSingleSettingsAuthorityBoundary(sf, relFile, ts, violations);
 
     // Rule 1 entry collection: scripts/pidash-api.ts and scripts/pidash-api-*.ts
     if (PIDASH_API_FILE_RE.test(relFile)) {

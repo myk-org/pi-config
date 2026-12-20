@@ -11,6 +11,10 @@
 
 import type { IncomingMessage, ServerResponse } from "node:http";
 import * as path from "node:path";
+import {
+  SETTINGS_RPC_ACTION_RUNTIME_SETTINGS_SET,
+  authorizeWsHubSettingsMutation,
+} from "../../extensions/orchestrator/settings-authority.ts";
 import { applyActivityEvent, shouldAcceptActivityEvent } from "../../extensions/pidash/activity-state.ts";
 import { isLoopbackBindAddress } from "../../extensions/shared/lan-host.ts";
 import { createLogger } from "../../extensions/shared/logger.ts";
@@ -99,6 +103,8 @@ export interface RuntimeHandlerOptions {
   listenBind?: string;
   now?: () => number;
   cleanupIntervalMs?: number;
+  /** Optional explicit daemon-internal settings auth secret override (tests). */
+  settingsAuthSecret?: Buffer | string;
 }
 
 export interface RuntimeDomainHandler extends WsHubDomainHandler {
@@ -1230,6 +1236,21 @@ export function createRuntimeHandler(opts: RuntimeHandlerOptions = {}): RuntimeD
           const sessionId = typeof params.sessionId === "string" ? params.sessionId : req.targetSessionId || "";
           const command = typeof params.command === "string" ? params.command : "";
           if (!sessionId || !command) throw makeCodedError("invalid_params", "sessionId and command are required");
+          if (command === "settings-set") {
+            const auth = authorizeWsHubSettingsMutation(
+              ctx,
+              SETTINGS_RPC_ACTION_RUNTIME_SETTINGS_SET,
+              params._settingsAuth,
+              {
+                allowedChannels: ["pidash_browser_ui"],
+                secret: opts.settingsAuthSecret,
+                replayScope: "ws-hub-runtime",
+              },
+            );
+            if (!auth.ok) {
+              throw makeCodedError("forbidden", auth.error);
+            }
+          }
           const msg: Record<string, unknown> = {
             ...params,
             type: "pidash-command",
