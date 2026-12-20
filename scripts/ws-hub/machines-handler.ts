@@ -22,26 +22,37 @@ import {
   isRemoteMachinesEnabled,
   updateSetting,
 } from "../../extensions/orchestrator/project-settings.ts";
+import { isAllowedDaemonOrigin } from "../../extensions/shared/lan-host.ts";
 import { createLogger } from "../../extensions/shared/logger.ts";
 import { MIN_PI_VERSION } from "../../extensions/shared/pi-version.ts";
 import {
+  tryResolveTargetPeerImageSync,
+  type TargetPeerImage,
+} from "../../extensions/shared/podman-image-target.ts";
+import {
   DEFAULT_REMOTE_MAX_PEERS,
   DEFAULT_SSH_PORT,
+  buildRemoteMachineImageStatusView,
   mintRemoteMachineToken,
   normalizeRemoteMachineEntry,
   normalizeRemoteMachinesList,
   probeRemoteMachine,
   provisionRemoteHubConfig,
+  readRemoteMachineImageStatuses,
   redactRemoteMachine,
   resolveHubProbeUrlForRemote,
+  syncRemotePodmanImage,
+  updateRemoteMachineImageStatus,
   validateRemoteMachineAlias,
   verifyMachineSourceIp,
   verifyMachineToken,
   verifyStaticHubToken as verifyStaticHubTokenDigest,
   type ProvisionRemoteHubConfigResult,
   type RedactedRemoteMachineRecord,
+  type RemoteMachineImageStatus,
   type RemoteMachineProbeResult,
   type RemoteMachineRecord,
+  type SyncRemotePodmanImageResult,
 } from "../../extensions/shared/remote-machines.ts";
 import type { WsHubRpcRequestMessage } from "../../extensions/shared/ws-hub-protocol.ts";
 import type { WsHubDomainHandler, WsHubHttpContext, WsHubRpcContext } from "./hub.ts";
@@ -51,6 +62,7 @@ const log = createLogger("pi-ws-machines");
 
 export interface MachineListEntry extends RedactedRemoteMachineRecord {
   activePeers: number;
+  imageStatus?: RemoteMachineImageStatus;
 }
 
 export interface MachinesHandlerOptions {
@@ -67,6 +79,12 @@ export interface MachinesHandlerOptions {
   saveMachines?: (machines: RemoteMachineRecord[]) => { ok: true } | { ok: false; error: string };
   /** Optional override for `probeRemoteMachine` (tests). */
   probeMachineFn?: (machine: RemoteMachineRecord, hubProbeUrl: string) => Promise<RemoteMachineProbeResult>;
+  /** Optional override for `syncRemotePodmanImage` (tests). */
+  syncImageFn?: (machine: RemoteMachineRecord) => Promise<SyncRemotePodmanImageResult>;
+  /** Optional override for resolving the target Podman peer image tag (tests). */
+  resolveTargetImage?: () => TargetPeerImage | null;
+  /** Optional custom path for persisted remote machine image sync/probe status (tests). */
+  imageStatusPath?: string;
   /** Optional override for `provisionRemoteHubConfig` (tests). */
   provisionMachineFn?: (
     machine: RemoteMachineRecord,
@@ -124,6 +142,62 @@ function sendJson(res: ServerResponse, statusCode: number, body: unknown): void 
   res.end(payload);
 }
 
+const MAX_JSON_BODY_BYTES = 16 * 1024;
+
+function readJsonBody(
+  req: IncomingMessage,
+): Promise<{ ok: true; data: Record<string, unknown> } | { ok: false; status: number; error: string }> {
+  return new Promise((resolve) => {
+    const chunks: Buffer[] = [];
+    let total = 0;
+    let settled = false;
+    req.on("data", (chunk: Buffer) => {
+      if (settled) return;
+      total += chunk.length;
+      if (total > MAX_JSON_BODY_BYTES) {
+        settled = true;
+        resolve({ ok: false, status: 413, error: "Request body too large" });
+        return;
+      }
+      chunks.push(chunk);
+    });
+    req.on("end", () => {
+      if (settled) return;
+      settled = true;
+      const raw = Buffer.concat(chunks).toString("utf8").trim();
+      if (!raw) {
+        resolve({ ok: true, data: {} });
+        return;
+      }
+      try {
+        const parsed = JSON.parse(raw);
+        if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+          resolve({ ok: false, status: 400, error: "JSON body must be an object" });
+          return;
+        }
+        resolve({ ok: true, data: parsed as Record<string, unknown> });
+      } catch {
+        resolve({ ok: false, status: 400, error: "Invalid JSON body" });
+      }
+    });
+    req.on("error", () => {
+      if (settled) return;
+      settled = true;
+      resolve({ ok: false, status: 400, error: "Failed to read request body" });
+    });
+  });
+}
+
+function defaultLoadPodmanBaseImage(): string | undefined {
+  try {
+    const raw = getSetting(process.cwd(), "coms_peer_sandbox_base_image");
+    const trimmed = typeof raw === "string" ? raw.trim() : "";
+    return trimmed || undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 function defaultLoadMachines(): RemoteMachineRecord[] {
   clearSettingsCache();
   const raw = getSetting(process.cwd(), "remote_machines");
@@ -155,10 +229,36 @@ async function defaultLookupHostIps(host: string): Promise<string[]> {
 export function createMachinesHandler(opts: MachinesHandlerOptions = {}): MachinesDomainHandler {
   const loadMachines = opts.loadMachines ?? defaultLoadMachines;
   const saveMachines = opts.saveMachines ?? defaultSaveMachines;
+  const resolveTargetImageTag = (): string | null => {
+    if (opts.resolveTargetImage) {
+      return opts.resolveTargetImage()?.tag ?? null;
+    }
+    const baseImage = defaultLoadPodmanBaseImage();
+    return tryResolveTargetPeerImageSync({
+      ...(baseImage ? { baseImage } : {}),
+      minVersion: MIN_PI_VERSION,
+    })?.tag ?? null;
+  };
   const probeFn =
     opts.probeMachineFn ??
-    ((machine: RemoteMachineRecord, hubProbeUrl: string) =>
-      probeRemoteMachine(machine, hubProbeUrl, { minPiVersion: MIN_PI_VERSION, logger: log }));
+    ((machine: RemoteMachineRecord, hubProbeUrl: string) => {
+      const baseImage = defaultLoadPodmanBaseImage();
+      return probeRemoteMachine(machine, hubProbeUrl, {
+        minPiVersion: MIN_PI_VERSION,
+        ...(baseImage ? { baseImage } : {}),
+        logger: log,
+      });
+    });
+  const syncImageFn =
+    opts.syncImageFn ??
+    ((machine: RemoteMachineRecord) => {
+      const baseImage = defaultLoadPodmanBaseImage();
+      return syncRemotePodmanImage(machine, {
+        minPiVersion: MIN_PI_VERSION,
+        ...(baseImage ? { baseImage } : {}),
+        logger: log,
+      });
+    });
   const provisionFn =
     opts.provisionMachineFn ??
     ((machine: RemoteMachineRecord, hubWsUrl: string, hubToken: string) =>
@@ -308,10 +408,86 @@ export function createMachinesHandler(opts: MachinesHandlerOptions = {}): Machin
   function listMachines(listOpts: { remoteCaller?: boolean } = {}): MachineListEntry[] {
     const machines = loadMachines();
     const peerCounts = countActivePeersByMachine();
+    const persistedStatuses = readRemoteMachineImageStatuses(opts.imageStatusPath);
+    const targetTag = machines.some((m) => m.backend === "podman") ? resolveTargetImageTag() : null;
     return machines.map((m) => ({
       ...redactRemoteMachine(m, { remoteCaller: listOpts.remoteCaller }),
       activePeers: peerCounts.get(m.alias) ?? 0,
+      ...(m.backend === "podman"
+        ? {
+            imageStatus: buildRemoteMachineImageStatusView(m.alias, targetTag, persistedStatuses, {
+              remoteCaller: listOpts.remoteCaller,
+            }),
+          }
+        : {}),
     }));
+  }
+
+  async function runSyncMachineImage(aliasRaw: unknown): Promise<SyncRemotePodmanImageResult> {
+    const aliasCheck = validateRemoteMachineAlias(aliasRaw);
+    if (!aliasCheck.ok) {
+      throw makeRpcError("invalid_request", aliasCheck.error);
+    }
+    const machines = loadMachines();
+    const machine = machines.find((m) => m.alias === aliasCheck.value);
+    if (!machine) {
+      throw makeRpcError("not_found", `Remote machine "${aliasCheck.value}" not found`);
+    }
+    if (machine.backend !== "podman") {
+      throw makeRpcError(
+        "invalid_request",
+        `Remote machine "${machine.alias}" uses backend "${machine.backend}", not "podman".`,
+      );
+    }
+    const prev = readRemoteMachineImageStatuses(opts.imageStatusPath)[machine.alias];
+    const targetTag = resolveTargetImageTag();
+    updateRemoteMachineImageStatus(
+      machine.alias,
+      {
+        targetImage: targetTag ?? prev?.targetImage ?? null,
+        imagePresent: prev?.imagePresent ?? null,
+        ...(prev?.remoteImages ? { remoteImages: prev.remoteImages } : {}),
+        syncState: "syncing",
+        lastCheckedAt: new Date().toISOString(),
+        error: null,
+      },
+      opts.imageStatusPath,
+    );
+
+    const res = await syncImageFn(machine);
+    const nowIso = new Date().toISOString();
+    if (res.ok) {
+      const nextImages = Array.from(new Set([...(prev?.remoteImages ?? []), res.targetImage]));
+      updateRemoteMachineImageStatus(
+        machine.alias,
+        {
+          targetImage: res.targetImage,
+          imagePresent: true,
+          remoteImages: nextImages,
+          syncState: "ready",
+          syncMethod: res.method,
+          lastCheckedAt: nowIso,
+          lastSyncedAt: nowIso,
+          error: null,
+        },
+        opts.imageStatusPath,
+      );
+    } else {
+      updateRemoteMachineImageStatus(
+        machine.alias,
+        {
+          targetImage: res.targetImage ?? targetTag ?? prev?.targetImage ?? null,
+          imagePresent: false,
+          ...(prev?.remoteImages ? { remoteImages: prev.remoteImages } : {}),
+          syncState: "error",
+          syncMethod: res.method ?? null,
+          lastCheckedAt: nowIso,
+          error: res.error,
+        },
+        opts.imageStatusPath,
+      );
+    }
+    return res;
   }
 
   async function checkSourceIp(machine: RemoteMachineRecord, remoteAddress?: string): Promise<boolean> {
@@ -475,9 +651,11 @@ export function createMachinesHandler(opts: MachinesHandlerOptions = {}): Machin
       const isRemote = ctx.remoteCaller || ctx.isLoopback === false;
       const machines = listMachines({ remoteCaller: isRemote });
       const wsRes = resolveHubWsUrl();
+      const podmanTargetImage = resolveTargetImageTag();
       return {
         enabled,
         count: machines.length,
+        podmanTargetImage,
         machines,
         ...(!isRemote
           ? {
@@ -488,7 +666,58 @@ export function createMachinesHandler(opts: MachinesHandlerOptions = {}): Machin
       };
     },
 
-    onHttpRoute(url: URL, req: IncomingMessage, res: ServerResponse, ctx: WsHubHttpContext): boolean {
+    onHttpRoute(url: URL, req: IncomingMessage, res: ServerResponse, ctx: WsHubHttpContext): boolean | Promise<boolean> {
+      if (url.pathname === "/api/machines/sync-image") {
+        const method = (req.method || "GET").toUpperCase();
+        if (method !== "POST") {
+          sendJson(res, 405, { error: "Method not allowed" });
+          return true;
+        }
+        const origin = req.headers.origin;
+        if (origin && !isAllowedDaemonOrigin(origin, req.headers.host, opts.getHubBind?.() ?? "127.0.0.1")) {
+          log.warn("machines_sync_image_rejected_origin", { origin, host: req.headers.host });
+          sendJson(res, 403, { error: "Forbidden Origin header" });
+          return true;
+        }
+        const isAllowedCaller = ctx.token
+          ? ctx.token.role === "client" && ctx.token.remote !== true
+          : ctx.isLoopback === true;
+        if (!isAllowedCaller) {
+          log.warn("machines_sync_image_rejected_caller", {
+            role: ctx.token?.role ?? null,
+            remote: ctx.token?.remote ?? null,
+            isLoopback: ctx.isLoopback,
+          });
+          sendJson(res, 403, { error: "Image sync requires a loopback request or client-role bearer token" });
+          return true;
+        }
+        if (!isEnabledFn()) {
+          sendJson(res, 403, { error: REMOTE_MACHINES_DISABLED_HINT, code: "disabled" });
+          return true;
+        }
+        const contentType = String(req.headers["content-type"] ?? "").trim().toLowerCase();
+        if (!/^application\/json(?:\s*;|$)/.test(contentType)) {
+          sendJson(res, 415, { error: "Content-Type must be application/json" });
+          return true;
+        }
+        return (async () => {
+          const bodyRes = await readJsonBody(req);
+          if (!bodyRes.ok) {
+            sendJson(res, bodyRes.status, { error: bodyRes.error });
+            return true;
+          }
+          try {
+            const result = await runSyncMachineImage(bodyRes.data.alias);
+            sendJson(res, result.ok ? 200 : 502, result);
+          } catch (err: any) {
+            const code = typeof err?.code === "string" ? err.code : "sync_failed";
+            const status = code === "invalid_request" ? 400 : code === "not_found" ? 404 : 500;
+            sendJson(res, status, { ok: false, error: err instanceof Error ? err.message : String(err), code });
+          }
+          return true;
+        })();
+      }
+
       if (url.pathname !== "/api/machines") return false;
       const method = (req.method || "GET").toUpperCase();
       if (method !== "GET") {
@@ -503,6 +732,7 @@ export function createMachinesHandler(opts: MachinesHandlerOptions = {}): Machin
       const wsRes = resolveHubWsUrl();
       sendJson(res, 200, {
         enabled,
+        podmanTargetImage: resolveTargetImageTag(),
         machines: listMachines({ remoteCaller: isRemote }),
         ...(!isRemote
           ? {
@@ -528,6 +758,7 @@ export function createMachinesHandler(opts: MachinesHandlerOptions = {}): Machin
           const wsRes = resolveHubWsUrl();
           return {
             enabled,
+            podmanTargetImage: resolveTargetImageTag(),
             machines: listMachines({ remoteCaller: isRemote }),
             ...(!isRemote
               ? {
@@ -566,7 +797,37 @@ export function createMachinesHandler(opts: MachinesHandlerOptions = {}): Machin
           const port = opts.getHubPort?.() ?? 19192;
           const probeTarget = resolveHubProbeUrlForRemote({ bind, port });
           const hubProbeUrl = probeTarget.ok ? probeTarget.probeUrl : `http://${bind}:${port}/api/health`;
-          return await probeFn(machine, hubProbeUrl);
+          const probeRes = await probeFn(machine, hubProbeUrl);
+          if (machine.backend === "podman") {
+            const prev = readRemoteMachineImageStatuses(opts.imageStatusPath)[machine.alias];
+            updateRemoteMachineImageStatus(
+              machine.alias,
+              {
+                targetImage: probeRes.targetImage ?? resolveTargetImageTag() ?? prev?.targetImage ?? null,
+                imagePresent: probeRes.imagePresent ?? null,
+                remoteImages: probeRes.remoteImages ?? prev?.remoteImages ?? [],
+                syncState:
+                  probeRes.imagePresent === true
+                    ? "ready"
+                    : probeRes.sshOk && Boolean(probeRes.versions.podman)
+                      ? "missing"
+                      : "error",
+                syncMethod: prev?.syncMethod ?? null,
+                lastCheckedAt: new Date().toISOString(),
+                lastSyncedAt: prev?.lastSyncedAt ?? null,
+                error: probeRes.ok ? null : (probeRes.errors[0] ?? null),
+              },
+              opts.imageStatusPath,
+            );
+          }
+          return probeRes;
+        }
+
+        case "sync_image":
+        case "machines.sync_image": {
+          assertMachinesEnabled("machines.sync_image");
+          assertTrustedCaller(ctx, "machines.sync_image");
+          return await runSyncMachineImage(p.alias);
         }
 
         case "add":

@@ -21,6 +21,15 @@ import {
   parseBindAddress,
   resolveReachableUrl,
 } from "./lan-host.js";
+import {
+  IMAGE_REPO,
+  isPodmanAvailableAsync,
+  parsePeerImageLines,
+  podmanImageExistsAsync,
+  resolvePackageRoot,
+  resolveTargetPeerImageAsync,
+  type TargetPeerImage,
+} from "./podman-image-target.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -115,6 +124,21 @@ export interface RemoteMachineProbeVersions {
   uv?: string | null;
 }
 
+export type RemotePodmanImageSyncMethod = "already_present" | "local_stream" | "remote_build";
+
+export type RemoteImageSyncState = "idle" | "syncing" | "ready" | "missing" | "error";
+
+export interface RemoteMachineImageStatus {
+  targetImage: string | null;
+  imagePresent: boolean | null;
+  remoteImages?: string[];
+  syncState: RemoteImageSyncState;
+  syncMethod?: RemotePodmanImageSyncMethod | null;
+  lastCheckedAt?: string | null;
+  lastSyncedAt?: string | null;
+  error?: string | null;
+}
+
 export interface RemoteMachineProbeResult {
   ok: boolean;
   alias: string;
@@ -124,6 +148,12 @@ export interface RemoteMachineProbeResult {
   reverseHubOk: boolean;
   hubProbeUrl: string;
   versions: RemoteMachineProbeVersions;
+  /** Resolved content-hashed target image tag (e.g. `localhost/pi-peer:<hash>`) for `podman` backend. */
+  targetImage?: string | null;
+  /** Whether `targetImage` exists on the remote Podman host (`podman` backend only). */
+  imagePresent?: boolean;
+  /** Existing `localhost/pi-peer:*` tags found on the remote Podman host (`podman` backend only). */
+  remoteImages?: string[];
   errors: string[];
   latencyMs: number;
 }
@@ -137,6 +167,10 @@ export interface ProbeRemoteMachineDeps {
   timeoutMs?: number;
   minPiVersion?: string;
   podmanImage?: string;
+  baseImage?: string;
+  piVersion?: string;
+  packageRoot?: string;
+  resolveTargetImage?: () => Promise<TargetPeerImage>;
   logger?: RemoteMachinesLogger;
 }
 
@@ -164,7 +198,103 @@ export const DEFAULT_REMOTE_MAX_PEERS = 4;
 export const MAX_REMOTE_MAX_PEERS = 128;
 export const DEFAULT_REMOTE_PROBE_TIMEOUT_MS = 20_000;
 export const DEFAULT_REMOTE_HUB_LEASE_MS = 300_000;
-export const DEFAULT_REMOTE_PODMAN_IMAGE = "localhost/pi-peer:latest";
+
+const FLOATING_LATEST_TAG_RE = /:latest$/i;
+const SAFE_PODMAN_IMAGE_REF_RE = /^[A-Za-z0-9][A-Za-z0-9._/:@-]{0,255}$/;
+
+export function resolveRemoteMachineImageStatusPath(homeDir?: string): string {
+  return path.join(homeDir ?? os.homedir(), ".pi", "run", "remote-machine-images.json");
+}
+
+export function readRemoteMachineImageStatuses(
+  statusPath: string = resolveRemoteMachineImageStatusPath(),
+): Record<string, RemoteMachineImageStatus> {
+  try {
+    const raw = fs.readFileSync(statusPath, "utf8");
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return {};
+    return parsed as Record<string, RemoteMachineImageStatus>;
+  } catch {
+    return {};
+  }
+}
+
+export function updateRemoteMachineImageStatus(
+  alias: string,
+  status: RemoteMachineImageStatus,
+  statusPath: string = resolveRemoteMachineImageStatusPath(),
+  logger?: RemoteMachinesLogger,
+): void {
+  try {
+    const current = readRemoteMachineImageStatuses(statusPath);
+    current[alias] = status;
+    fs.mkdirSync(path.dirname(statusPath), { recursive: true, mode: 0o700 });
+    const tmpPath = `${statusPath}.${process.pid}.${Date.now()}.tmp`;
+    fs.writeFileSync(tmpPath, `${JSON.stringify(current, null, 2)}\n`, { mode: 0o600 });
+    fs.renameSync(tmpPath, statusPath);
+  } catch (err: unknown) {
+    logger?.debug?.("remote_machine_image_status_persist_failed", {
+      alias,
+      error: err instanceof Error ? err.message : String(err),
+    });
+  }
+}
+
+export function buildRemoteMachineImageStatusView(
+  alias: string,
+  targetTag: string | null,
+  persistedMap: Record<string, RemoteMachineImageStatus>,
+  opts: { remoteCaller?: boolean } = {},
+): RemoteMachineImageStatus {
+  const persisted = persistedMap[alias];
+  if (!persisted) {
+    return {
+      targetImage: targetTag,
+      imagePresent: null,
+      syncState: "idle",
+    };
+  }
+  const sameTarget = !targetTag || persisted.targetImage === targetTag;
+  const remoteImages = Array.isArray(persisted.remoteImages) ? persisted.remoteImages : undefined;
+  const imagePresent = sameTarget
+    ? (persisted.imagePresent ?? null)
+    : remoteImages && targetTag
+      ? remoteImages.includes(targetTag)
+      : null;
+  const syncState = sameTarget
+    ? persisted.syncState
+    : persisted.syncState === "syncing"
+      ? "syncing"
+      : imagePresent === true
+        ? "ready"
+        : imagePresent === false
+          ? "missing"
+          : "idle";
+  return {
+    targetImage: targetTag ?? persisted.targetImage ?? null,
+    imagePresent,
+    ...(remoteImages ? { remoteImages } : {}),
+    syncState,
+    ...(persisted.syncMethod !== undefined ? { syncMethod: persisted.syncMethod } : {}),
+    ...(persisted.lastCheckedAt !== undefined ? { lastCheckedAt: persisted.lastCheckedAt } : {}),
+    ...(persisted.lastSyncedAt !== undefined ? { lastSyncedAt: persisted.lastSyncedAt } : {}),
+    ...(!opts.remoteCaller && persisted.error ? { error: persisted.error } : {}),
+  };
+}
+
+function validateExplicitRemotePodmanImage(raw: string): { ok: true; value: string } | { ok: false; error: string } {
+  const trimmed = raw.trim();
+  if (!trimmed || !SAFE_PODMAN_IMAGE_REF_RE.test(trimmed)) {
+    return { ok: false, error: `Invalid remote Podman image reference "${raw}"` };
+  }
+  if (FLOATING_LATEST_TAG_RE.test(trimmed) || !trimmed.includes(":")) {
+    return {
+      ok: false,
+      error: `Remote Podman image "${trimmed}" must use an explicit content-hashed tag (never untagged or :latest)`,
+    };
+  }
+  return { ok: true, value: trimmed };
+}
 
 const CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/;
 const SAFE_HOST_RE = /^[A-Za-z0-9._:\[\]-]{1,253}$/;
@@ -709,10 +839,10 @@ export interface ProvisionRemoteHubConfigDeps {
   ) => Promise<{ exitCode: number; stdout: string; stderr: string }>;
 }
 
-function defaultRunSshWithStdin(
+function defaultRunSshWithBinaryStdin(
   sshBin: string,
   args: readonly string[],
-  stdinData: string,
+  stdinData: Buffer | string,
   timeoutMs: number,
 ): Promise<{ exitCode: number; stdout: string; stderr: string }> {
   return new Promise((resolve, reject) => {
@@ -728,7 +858,7 @@ function defaultRunSshWithStdin(
       if (settled) return;
       settled = true;
       try { child.kill("SIGTERM"); } catch {}
-      reject(new Error(`SSH provisioning timed out after ${timeoutMs}ms`));
+      reject(new Error(`SSH command timed out after ${timeoutMs}ms`));
     }, timeoutMs);
     if (typeof timer.unref === "function") timer.unref();
 
@@ -761,8 +891,21 @@ function defaultRunSshWithStdin(
       });
     });
     child.stdin.on("error", () => { /* handled via close/error */ });
-    child.stdin.end(stdinData, "utf8");
+    if (Buffer.isBuffer(stdinData)) {
+      child.stdin.end(stdinData);
+    } else {
+      child.stdin.end(stdinData, "utf8");
+    }
   });
+}
+
+function defaultRunSshWithStdin(
+  sshBin: string,
+  args: readonly string[],
+  stdinData: string,
+  timeoutMs: number,
+): Promise<{ exitCode: number; stdout: string; stderr: string }> {
+  return defaultRunSshWithBinaryStdin(sshBin, args, stdinData, timeoutMs);
 }
 
 function buildRemoteProvisionHubConfigScript(): string {
@@ -913,15 +1056,23 @@ function extractSemverToken(raw: string | null | undefined): string | null {
 function buildRemoteProbeScript(
   backend: RemoteMachineBackend,
   hubProbeUrl: string,
-  podmanImage: string = DEFAULT_REMOTE_PODMAN_IMAGE,
+  podmanImage?: string,
 ): string {
   const quotedUrl = shellQuotePosix(hubProbeUrl);
-  const quotedImage = shellQuotePosix(podmanImage);
+  const quotedImage = shellQuotePosix(podmanImage || "");
+  const quotedRepo = shellQuotePosix(IMAGE_REPO);
   const backendLines =
     backend === "podman"
       ? [
           'printf "PODMAN_VER=%s\\n" "$(podman --version 2>/dev/null | head -n 1 || true)"',
-          `if command -v podman >/dev/null 2>&1 && podman image exists ${quotedImage} >/dev/null 2>&1; then printf "PODMAN_IMAGE_OK=1\\n"; else printf "PODMAN_IMAGE_OK=0\\n"; fi`,
+          `if command -v podman >/dev/null 2>&1; then`,
+          `  if podman image exists ${quotedImage} >/dev/null 2>&1; then printf "PODMAN_IMAGE_OK=1\\n"; else printf "PODMAN_IMAGE_OK=0\\n"; fi`,
+          `  PODMAN_TAGS=$(podman images --format '{{.Repository}}:{{.Tag}}' ${quotedRepo} 2>/dev/null | tr '\\r\\n' ',' | sed 's/,$//' || true)`,
+          `  printf "PODMAN_IMAGES=%s\\n" "$PODMAN_TAGS"`,
+          `else`,
+          `  printf "PODMAN_IMAGE_OK=0\\n"`,
+          `  printf "PODMAN_IMAGES=\\n"`,
+          `fi`,
         ]
       : [
           'printf "NODE_VER=%s\\n" "$(node -v 2>/dev/null | head -n 1 || true)"',
@@ -977,8 +1128,8 @@ export async function probeRemoteMachine(
   deps: ProbeRemoteMachineDeps = {},
 ): Promise<RemoteMachineProbeResult> {
   const startedAt = Date.now();
+  const logger = deps.logger;
   const minPiVersion = deps.minPiVersion ?? REMOTE_MIN_PI_VERSION;
-  const podmanImage = (deps.podmanImage || DEFAULT_REMOTE_PODMAN_IMAGE).trim();
   const timeoutMs = deps.timeoutMs ?? DEFAULT_REMOTE_PROBE_TIMEOUT_MS;
   const execFn =
     deps.execFile ??
@@ -991,6 +1142,70 @@ export async function probeRemoteMachine(
 
   const errors: string[] = [];
   const versions: RemoteMachineProbeVersions = {};
+  let resolvedTarget: TargetPeerImage | null = null;
+  let podmanImage: string | undefined;
+
+  if (machine.backend === "podman") {
+    if (deps.podmanImage !== undefined) {
+      const check = validateExplicitRemotePodmanImage(deps.podmanImage);
+      if (!check.ok) {
+        logger?.warn?.("remote_machine_probe_invalid_podman_image", {
+          alias: machine.alias,
+          podmanImage: deps.podmanImage,
+          error: check.error,
+        });
+        return {
+          ok: false,
+          alias: machine.alias,
+          backend: machine.backend,
+          sshOk: false,
+          backendOk: false,
+          reverseHubOk: false,
+          hubProbeUrl,
+          versions,
+          targetImage: null,
+          imagePresent: false,
+          remoteImages: [],
+          errors: [check.error],
+          latencyMs: Date.now() - startedAt,
+        };
+      }
+      podmanImage = check.value;
+    } else {
+      try {
+        resolvedTarget = await (deps.resolveTargetImage
+          ? deps.resolveTargetImage()
+          : resolveTargetPeerImageAsync({
+              ...(deps.baseImage ? { baseImage: deps.baseImage } : {}),
+              ...(deps.piVersion ? { piVersion: deps.piVersion } : {}),
+              minVersion: minPiVersion,
+              ...(deps.packageRoot ? { packageRoot: deps.packageRoot } : {}),
+            }));
+        podmanImage = resolvedTarget.tag;
+      } catch (err: unknown) {
+        const msg = err instanceof Error ? err.message : String(err);
+        logger?.warn?.("remote_machine_probe_target_image_resolve_failed", {
+          alias: machine.alias,
+          error: msg,
+        });
+        return {
+          ok: false,
+          alias: machine.alias,
+          backend: machine.backend,
+          sshOk: false,
+          backendOk: false,
+          reverseHubOk: false,
+          hubProbeUrl,
+          versions,
+          targetImage: null,
+          imagePresent: false,
+          remoteImages: [],
+          errors: [`Failed to resolve target Podman peer image tag: ${msg}`],
+          latencyMs: Date.now() - startedAt,
+        };
+      }
+    }
+  }
 
   // Fast fail when hubProbeUrl is missing, malformed, or loopback.
   let parsedProbeUrl: URL | null = null;
@@ -1012,6 +1227,7 @@ export async function probeRemoteMachine(
       reverseHubOk: false,
       hubProbeUrl,
       versions,
+      ...(machine.backend === "podman" ? { targetImage: podmanImage ?? null, imagePresent: false, remoteImages: [] } : {}),
       errors,
       latencyMs: Date.now() - startedAt,
     };
@@ -1030,6 +1246,7 @@ export async function probeRemoteMachine(
       reverseHubOk: false,
       hubProbeUrl,
       versions,
+      ...(machine.backend === "podman" ? { targetImage: podmanImage ?? null, imagePresent: false, remoteImages: [] } : {}),
       errors,
       latencyMs: Date.now() - startedAt,
     };
@@ -1051,7 +1268,7 @@ export async function probeRemoteMachine(
     errors.push(
       `SSH connection to "${machine.alias}" (${formatSshDestination(machine)}:${machine.port}) failed: ${detail.slice(0, 300)}`,
     );
-    deps.logger?.warn?.("remote_machine_probe_ssh_failed", {
+    logger?.warn?.("remote_machine_probe_ssh_failed", {
       alias: machine.alias,
       host: machine.host,
       port: machine.port,
@@ -1066,6 +1283,7 @@ export async function probeRemoteMachine(
       reverseHubOk: false,
       hubProbeUrl,
       versions,
+      ...(machine.backend === "podman" ? { targetImage: podmanImage ?? null, imagePresent: false, remoteImages: [] } : {}),
       errors,
       latencyMs: Date.now() - startedAt,
     };
@@ -1078,19 +1296,30 @@ export async function probeRemoteMachine(
   }
 
   let backendOk = true;
+  let imagePresent: boolean | undefined;
+  let remoteImages: string[] | undefined;
   if (machine.backend === "podman") {
     const podmanVer = kv.get("PODMAN_VER") || null;
     versions.podman = podmanVer;
+    const rawTags = kv.get("PODMAN_IMAGES") || "";
+    remoteImages = parsePeerImageLines(rawTags.replace(/,/g, "\n"));
     if (!podmanVer) {
       backendOk = false;
+      imagePresent = false;
       errors.push(`Remote machine "${machine.alias}" (podman backend): "podman" was not found on PATH.`);
     } else if (kv.get("PODMAN_IMAGE_OK") !== "1") {
       backendOk = false;
+      imagePresent = false;
+      const existingNote =
+        remoteImages.length > 0 ? ` (found remote tag(s): ${remoteImages.join(", ")})` : "";
+      const piVersionArg = resolvedTarget?.piVersion ?? minPiVersion;
       errors.push(
-        `Remote machine "${machine.alias}" (podman backend): required image "${podmanImage}" was not found. ` +
-          `Build it on the remote host (\`podman build -t ${podmanImage} -f Containerfile.peer --build-arg PI_VERSION=${minPiVersion} .\`) ` +
-          `or transfer an existing local image (\`podman save <local-image> | ssh ${formatSshDestination(machine)} podman load && podman tag <local-image> ${podmanImage}\`).`,
+        `Remote machine "${machine.alias}" (podman backend): required image "${podmanImage}" was not found${existingNote}. ` +
+          `It will be auto-synced on spawn or via machines.sync_image / /coms-machines ` +
+          `(manual fallback: \`podman build -t ${podmanImage} -f Containerfile.peer --build-arg PI_VERSION=${piVersionArg} .\`).`,
       );
+    } else {
+      imagePresent = true;
     }
   } else {
     const nodeVer = kv.get("NODE_VER") || null;
@@ -1150,13 +1379,14 @@ export async function probeRemoteMachine(
   }
 
   const ok = sshOk && backendOk && reverseHubOk;
-  deps.logger?.info?.("remote_machine_probe_complete", {
+  logger?.info?.("remote_machine_probe_complete", {
     alias: machine.alias,
     backend: machine.backend,
     ok,
     sshOk,
     backendOk,
     reverseHubOk,
+    ...(machine.backend === "podman" ? { targetImage: podmanImage ?? null, imagePresent } : {}),
     latencyMs: Date.now() - startedAt,
   });
 
@@ -1169,8 +1399,683 @@ export async function probeRemoteMachine(
     reverseHubOk,
     hubProbeUrl,
     versions,
+    ...(machine.backend === "podman"
+      ? {
+          targetImage: podmanImage ?? null,
+          imagePresent: imagePresent ?? false,
+          remoteImages: remoteImages ?? [],
+        }
+      : {}),
     errors,
     latencyMs: Date.now() - startedAt,
+  };
+}
+
+// ── Remote Podman Image Auto-Sync / Build (#1930) ───────────────────
+
+export type SyncRemotePodmanImageResult =
+  | {
+      ok: true;
+      alias: string;
+      targetImage: string;
+      method: RemotePodmanImageSyncMethod;
+      builtLocally?: boolean;
+      durationMs: number;
+    }
+  | {
+      ok: false;
+      alias: string;
+      targetImage: string | null;
+      method?: RemotePodmanImageSyncMethod;
+      command?: string;
+      exitCode?: number | null;
+      stderr?: string;
+      error: string;
+      durationMs: number;
+    };
+
+export interface SyncRemotePodmanImageDeps {
+  targetImage?: string;
+  baseImage?: string;
+  piVersion?: string;
+  minPiVersion?: string;
+  packageRoot?: string;
+  skipRemoteCheck?: boolean;
+  verifyTimeoutMs?: number;
+  localBuildTimeoutMs?: number;
+  streamTimeoutMs?: number;
+  remoteBuildTimeoutMs?: number;
+  resolveTargetImage?: () => Promise<TargetPeerImage>;
+  checkRemoteImageExists?: (
+    machine: RemoteMachineRecord,
+    tag: string,
+  ) => Promise<{ exists: boolean; exitCode: number; stderr: string; command: string }>;
+  isLocalPodmanAvailable?: () => Promise<boolean>;
+  localImageExists?: (tag: string) => Promise<boolean>;
+  buildLocalImage?: (
+    target: TargetPeerImage,
+  ) => Promise<{ ok: true; command: string } | { ok: false; command: string; exitCode: number | null; stderr: string }>;
+  streamImageToRemote?: (
+    machine: RemoteMachineRecord,
+    targetTag: string,
+  ) => Promise<{ ok: true; command: string } | { ok: false; command: string; exitCode: number | null; stderr: string }>;
+  createBuildContextTar?: (target: TargetPeerImage, packageRoot: string) => Promise<Buffer>;
+  runRemoteBuild?: (
+    machine: RemoteMachineRecord,
+    target: TargetPeerImage,
+    tarBuf: Buffer,
+  ) => Promise<{ ok: true; command: string } | { ok: false; command: string; exitCode: number | null; stderr: string }>;
+  logger?: RemoteMachinesLogger;
+}
+
+const DEFAULT_VERIFY_TIMEOUT_MS = 20_000;
+const DEFAULT_LOCAL_BUILD_TIMEOUT_MS = 15 * 60_000;
+const DEFAULT_STREAM_TIMEOUT_MS = 10 * 60_000;
+const DEFAULT_REMOTE_BUILD_TIMEOUT_MS = 20 * 60_000;
+
+function formatCommandFailure(label: string, command: string, exitCode: number | null, stderr: string): string {
+  const codeText = exitCode === null ? "unknown" : String(exitCode);
+  const trimmedStderr = stderr.trim();
+  const stderrSuffix = trimmedStderr ? `\nstderr: ${trimmedStderr.slice(0, 1000)}` : "";
+  return `${label} failed (exit ${codeText})\ncommand: ${command}${stderrSuffix}`;
+}
+
+async function defaultCheckRemoteImageExists(
+  machine: RemoteMachineRecord,
+  tag: string,
+  timeoutMs: number,
+): Promise<{ exists: boolean; exitCode: number; stderr: string; command: string }> {
+  const remoteCmd = `podman image exists ${shellQuotePosix(tag)}`;
+  const sshArgs = [...buildSshBaseArgs(machine), formatSshDestination(machine), remoteCmd];
+  const command = `ssh ${sshArgs.map((a) => (/^[A-Za-z0-9._/:=-]+$/.test(a) ? a : shellQuotePosix(a))).join(" ")}`;
+  try {
+    await execFileAsync("ssh", sshArgs, { timeout: timeoutMs, maxBuffer: 64 * 1024, encoding: "utf8" });
+    return { exists: true, exitCode: 0, stderr: "", command };
+  } catch (err: any) {
+    const exitCode = typeof err?.code === "number" ? err.code : 1;
+    const stderr = typeof err?.stderr === "string" ? err.stderr.trim() : (err instanceof Error ? err.message : String(err));
+    return { exists: false, exitCode, stderr, command };
+  }
+}
+
+async function defaultBuildLocalImage(
+  target: TargetPeerImage,
+  packageRoot: string,
+  timeoutMs: number,
+): Promise<{ ok: true; command: string } | { ok: false; command: string; exitCode: number | null; stderr: string }> {
+  const scriptPath = path.join(packageRoot, "scripts", "podman-peer-image.mjs");
+  const args = [
+    scriptPath,
+    "build",
+    "--base-image",
+    target.baseImage,
+    "--pi-version",
+    target.piVersion,
+    "--target-tag",
+    target.tag,
+    "--package-root",
+    packageRoot,
+  ];
+  const command = `${process.execPath} ${args.map((a) => (/^[A-Za-z0-9._/:=-]+$/.test(a) ? a : shellQuotePosix(a))).join(" ")}`;
+  return new Promise((resolve) => {
+    const child = spawn(process.execPath, args, { stdio: ["ignore", "pipe", "pipe"], env: { ...process.env } });
+    const errChunks: Buffer[] = [];
+    let totalErr = 0;
+    const maxBytes = 64 * 1024;
+    let settled = false;
+
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      try { child.kill("SIGTERM"); } catch {}
+      resolve({
+        ok: false,
+        command,
+        exitCode: null,
+        stderr: `Local podman image build timed out after ${timeoutMs}ms`,
+      });
+    }, timeoutMs);
+    if (typeof timer.unref === "function") timer.unref();
+
+    const capture = (chunk: Buffer) => {
+      if (totalErr < maxBytes) {
+        errChunks.push(chunk);
+        totalErr += chunk.length;
+      }
+    };
+    child.stdout.on("data", capture);
+    child.stderr.on("data", capture);
+    child.on("error", (err) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve({ ok: false, command, exitCode: null, stderr: err.message });
+    });
+    child.on("close", (code) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (code === 0) {
+        resolve({ ok: true, command });
+      } else {
+        resolve({
+          ok: false,
+          command,
+          exitCode: code,
+          stderr: Buffer.concat(errChunks).toString("utf8").trim(),
+        });
+      }
+    });
+  });
+}
+
+async function defaultStreamImageToRemote(
+  machine: RemoteMachineRecord,
+  targetTag: string,
+  timeoutMs: number,
+): Promise<{ ok: true; command: string } | { ok: false; command: string; exitCode: number | null; stderr: string }> {
+  const sshArgs = [...buildSshBaseArgs(machine), formatSshDestination(machine), "podman load"];
+  const command =
+    `podman save ${shellQuotePosix(targetTag)} | ssh ` +
+    sshArgs.map((a) => (/^[A-Za-z0-9._/:=-]+$/.test(a) ? a : shellQuotePosix(a))).join(" ");
+
+  return new Promise((resolve) => {
+    const saveChild = spawn("podman", ["save", targetTag], { stdio: ["ignore", "pipe", "pipe"] });
+    const sshChild = spawn("ssh", sshArgs, { stdio: ["pipe", "pipe", "pipe"] });
+    const saveErrChunks: Buffer[] = [];
+    const sshErrChunks: Buffer[] = [];
+    let saveErrBytes = 0;
+    let sshErrBytes = 0;
+    const maxBytes = 64 * 1024;
+    let saveDone = false;
+    let sshDone = false;
+    let saveCode: number | null = null;
+    let sshCode: number | null = null;
+    let spawnErr: string | null = null;
+    let settled = false;
+
+    const finish = () => {
+      if (settled) return;
+      if (!saveDone || !sshDone) return;
+      settled = true;
+      clearTimeout(timer);
+      if (!spawnErr && saveCode === 0 && sshCode === 0) {
+        resolve({ ok: true, command });
+        return;
+      }
+      const parts: string[] = [];
+      if (spawnErr) parts.push(spawnErr);
+      const saveStderr = Buffer.concat(saveErrChunks).toString("utf8").trim();
+      const sshStderr = Buffer.concat(sshErrChunks).toString("utf8").trim();
+      if (saveStderr) parts.push(`podman save: ${saveStderr}`);
+      if (sshStderr) parts.push(`ssh podman load: ${sshStderr}`);
+      resolve({
+        ok: false,
+        command,
+        exitCode: sshCode !== 0 && sshCode !== null ? sshCode : saveCode,
+        stderr: parts.join("\n"),
+      });
+    };
+
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      try { saveChild.kill("SIGTERM"); } catch {}
+      try { sshChild.kill("SIGTERM"); } catch {}
+      resolve({
+        ok: false,
+        command,
+        exitCode: null,
+        stderr: `Image stream timed out after ${timeoutMs}ms`,
+      });
+    }, timeoutMs);
+    if (typeof timer.unref === "function") timer.unref();
+
+    saveChild.stderr.on("data", (chunk: Buffer) => {
+      if (saveErrBytes < maxBytes) {
+        saveErrChunks.push(chunk);
+        saveErrBytes += chunk.length;
+      }
+    });
+    sshChild.stderr.on("data", (chunk: Buffer) => {
+      if (sshErrBytes < maxBytes) {
+        sshErrChunks.push(chunk);
+        sshErrBytes += chunk.length;
+      }
+    });
+    // Drain ssh stdout so child never blocks on pipe buffer.
+    sshChild.stdout.resume();
+    sshChild.stdin.on("error", () => { /* EPIPE handled via child exit */ });
+    saveChild.stdout.on("error", () => { /* handled via child exit */ });
+
+    saveChild.on("error", (err) => {
+      spawnErr = spawnErr ? `${spawnErr}; podman save: ${err.message}` : `podman save: ${err.message}`;
+      saveDone = true;
+      try { sshChild.stdin.end(); } catch {}
+      finish();
+    });
+    sshChild.on("error", (err) => {
+      spawnErr = spawnErr ? `${spawnErr}; ssh: ${err.message}` : `ssh: ${err.message}`;
+      sshDone = true;
+      try { saveChild.kill("SIGTERM"); } catch {}
+      finish();
+    });
+    saveChild.on("close", (code) => {
+      saveCode = code;
+      saveDone = true;
+      finish();
+    });
+    sshChild.on("close", (code) => {
+      sshCode = code;
+      sshDone = true;
+      if (code !== 0 && !saveDone) {
+        try { saveChild.kill("SIGTERM"); } catch {}
+      }
+      finish();
+    });
+
+    saveChild.stdout.pipe(sshChild.stdin);
+  });
+}
+
+async function defaultCreateBuildContextTar(target: TargetPeerImage, packageRoot: string): Promise<Buffer> {
+  const stageDir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-remote-podman-ctx-"));
+  try {
+    fs.copyFileSync(target.containerfilePath, path.join(stageDir, "Containerfile.peer"));
+    fs.copyFileSync(target.installPyPath, path.join(stageDir, "install.py"));
+    if (fs.existsSync(target.installSourcesPath)) {
+      fs.copyFileSync(target.installSourcesPath, path.join(stageDir, "install_sources.py"));
+    }
+    const entrypointPath = path.join(packageRoot, "scripts", "podman-peer-entrypoint.sh");
+    if (fs.existsSync(entrypointPath)) {
+      fs.mkdirSync(path.join(stageDir, "scripts"), { recursive: true });
+      fs.copyFileSync(entrypointPath, path.join(stageDir, "scripts", "podman-peer-entrypoint.sh"));
+    }
+    const tarRes = await execFileAsync("tar", ["-cf", "-", "-C", stageDir, "."], {
+      encoding: "buffer",
+      maxBuffer: 16 * 1024 * 1024,
+      timeout: 30_000,
+    });
+    return Buffer.isBuffer(tarRes.stdout) ? tarRes.stdout : Buffer.from(tarRes.stdout);
+  } finally {
+    try { fs.rmSync(stageDir, { recursive: true, force: true }); } catch {}
+  }
+}
+
+export function buildRemotePodmanImageBuildScript(target: Pick<TargetPeerImage, "tag" | "baseImage" | "piVersion">): string {
+  const quotedTag = shellQuotePosix(target.tag);
+  const quotedBase = shellQuotePosix(target.baseImage);
+  const quotedPiVer = shellQuotePosix(target.piVersion);
+  return [
+    "set -eu",
+    'BUILD_DIR=$(mktemp -d "${TMPDIR:-/tmp}/pi-peer-build-XXXXXX")',
+    `trap 'rm -rf -- "$BUILD_DIR"' EXIT INT TERM`,
+    'tar -xf - -C "$BUILD_DIR"',
+    'cd "$BUILD_DIR"',
+    `podman build --format docker -t ${quotedTag} -f Containerfile.peer --build-arg BASE_IMAGE=${quotedBase} --build-arg PI_VERSION=${quotedPiVer} . </dev/null`,
+    `podman image exists ${quotedTag}`,
+  ].join("\n");
+}
+
+async function defaultRunRemoteBuild(
+  machine: RemoteMachineRecord,
+  target: TargetPeerImage,
+  tarBuf: Buffer,
+  timeoutMs: number,
+): Promise<{ ok: true; command: string } | { ok: false; command: string; exitCode: number | null; stderr: string }> {
+  const remoteScript = buildRemotePodmanImageBuildScript(target);
+  const sshArgs = [...buildSshBaseArgs(machine), formatSshDestination(machine), remoteScript];
+  const command =
+    `ssh ${buildSshBaseArgs(machine).join(" ")} ${formatSshDestination(machine)} ` +
+    `'podman build --format docker -t ${target.tag} -f Containerfile.peer --build-arg BASE_IMAGE=${target.baseImage} --build-arg PI_VERSION=${target.piVersion} .'`;
+  try {
+    const res = await defaultRunSshWithBinaryStdin("ssh", sshArgs, tarBuf, timeoutMs);
+    if (res.exitCode !== 0) {
+      const detail = (res.stderr || res.stdout || "").trim();
+      return { ok: false, command, exitCode: res.exitCode, stderr: detail };
+    }
+    return { ok: true, command };
+  } catch (err: unknown) {
+    return {
+      ok: false,
+      command,
+      exitCode: null,
+      stderr: err instanceof Error ? err.message : String(err),
+    };
+  }
+}
+
+/**
+ * Automatically ensure the content-hashed `localhost/pi-peer:<hash>` Podman image exists on a remote host:
+ * 1. If already present on the remote host, returns immediately (`method: "already_present"`).
+ * 2. Primary path: when local `podman` is available, ensures `<targetTag>` exists locally (building via
+ *    `scripts/podman-peer-image.mjs` if missing), streams `podman save <targetTag> | ssh ... podman load`,
+ *    and verifies `podman image exists <targetTag>` on the remote host.
+ * 3. Fallback path: when local `podman` is unavailable, streams the minimal build context over SSH into
+ *    a `mktemp -d` directory (cleaned up via `trap`) and runs `podman build -t <targetTag> ...` remotely.
+ *
+ * Never silently falls back to `:latest` or unverified images. Fails loud with exact command, exit code, and stderr.
+ */
+export async function syncRemotePodmanImage(
+  machine: RemoteMachineRecord,
+  deps: SyncRemotePodmanImageDeps = {},
+): Promise<SyncRemotePodmanImageResult> {
+  const startedAt = Date.now();
+  const logger = deps.logger;
+
+  if (machine.backend !== "podman") {
+    return {
+      ok: false,
+      alias: machine.alias,
+      targetImage: null,
+      error: `Remote machine "${machine.alias}" uses backend "${machine.backend}", not "podman".`,
+      durationMs: Date.now() - startedAt,
+    };
+  }
+
+  const minPiVersion = deps.minPiVersion ?? REMOTE_MIN_PI_VERSION;
+  const packageRoot = deps.packageRoot ?? resolvePackageRoot();
+  let explicitTag: string | undefined;
+  if (deps.targetImage !== undefined) {
+    const check = validateExplicitRemotePodmanImage(deps.targetImage);
+    if (!check.ok) {
+      return {
+        ok: false,
+        alias: machine.alias,
+        targetImage: null,
+        error: check.error,
+        durationMs: Date.now() - startedAt,
+      };
+    }
+    explicitTag = check.value;
+  }
+
+  let resolvedTarget: TargetPeerImage | null = null;
+  const ensureTargetMetadata = async (): Promise<TargetPeerImage> => {
+    if (resolvedTarget) return resolvedTarget;
+    resolvedTarget = await (deps.resolveTargetImage
+      ? deps.resolveTargetImage()
+      : resolveTargetPeerImageAsync({
+          ...(deps.baseImage ? { baseImage: deps.baseImage } : {}),
+          ...(deps.piVersion ? { piVersion: deps.piVersion } : {}),
+          minVersion: minPiVersion,
+          packageRoot,
+        }));
+    if (explicitTag && resolvedTarget.tag !== explicitTag) {
+      resolvedTarget = { ...resolvedTarget, tag: explicitTag };
+    }
+    return resolvedTarget;
+  };
+
+  let targetTag: string;
+  if (explicitTag) {
+    targetTag = explicitTag;
+  } else {
+    try {
+      const t = await ensureTargetMetadata();
+      targetTag = t.tag;
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : String(err);
+      logger?.error?.("remote_podman_image_sync_resolve_failed", { alias: machine.alias, error: msg });
+      return {
+        ok: false,
+        alias: machine.alias,
+        targetImage: null,
+        error: `Failed to resolve target Podman peer image: ${msg}`,
+        durationMs: Date.now() - startedAt,
+      };
+    }
+  }
+
+  const verifyTimeoutMs = deps.verifyTimeoutMs ?? DEFAULT_VERIFY_TIMEOUT_MS;
+  const localBuildTimeoutMs = deps.localBuildTimeoutMs ?? DEFAULT_LOCAL_BUILD_TIMEOUT_MS;
+  const streamTimeoutMs = deps.streamTimeoutMs ?? DEFAULT_STREAM_TIMEOUT_MS;
+  const remoteBuildTimeoutMs = deps.remoteBuildTimeoutMs ?? DEFAULT_REMOTE_BUILD_TIMEOUT_MS;
+
+  const checkRemote =
+    deps.checkRemoteImageExists ??
+    ((m: RemoteMachineRecord, tag: string) => defaultCheckRemoteImageExists(m, tag, verifyTimeoutMs));
+
+  if (!deps.skipRemoteCheck) {
+    const preCheck = await checkRemote(machine, targetTag);
+    if (preCheck.exists) {
+      logger?.info?.("remote_podman_image_sync_already_present", {
+        alias: machine.alias,
+        targetImage: targetTag,
+      });
+      return {
+        ok: true,
+        alias: machine.alias,
+        targetImage: targetTag,
+        method: "already_present",
+        durationMs: Date.now() - startedAt,
+      };
+    }
+  }
+
+  const localPodmanAvailable = await (deps.isLocalPodmanAvailable ?? (() => isPodmanAvailableAsync()))();
+  if (localPodmanAvailable) {
+    const localExistsFn = deps.localImageExists ?? ((tag: string) => podmanImageExistsAsync(tag));
+    let builtLocally = false;
+
+    if (!(await localExistsFn(targetTag))) {
+      let target: TargetPeerImage;
+      try {
+        target = await ensureTargetMetadata();
+      } catch (err: unknown) {
+        const msg = err instanceof Error ? err.message : String(err);
+        return {
+          ok: false,
+          alias: machine.alias,
+          targetImage: targetTag,
+          method: "local_stream",
+          error: `Failed to resolve build metadata for local Podman build of "${targetTag}": ${msg}`,
+          durationMs: Date.now() - startedAt,
+        };
+      }
+      logger?.info?.("remote_podman_image_sync_local_build_start", {
+        alias: machine.alias,
+        targetImage: targetTag,
+      });
+      const buildLocal =
+        deps.buildLocalImage ??
+        ((t: TargetPeerImage) => defaultBuildLocalImage(t, packageRoot, localBuildTimeoutMs));
+      const buildRes = await buildLocal(target);
+      if (!buildRes.ok) {
+        const error = formatCommandFailure(
+          `Local Podman image build for "${targetTag}"`,
+          buildRes.command,
+          buildRes.exitCode,
+          buildRes.stderr,
+        );
+        logger?.error?.("remote_podman_image_sync_local_build_failed", {
+          alias: machine.alias,
+          targetImage: targetTag,
+          exitCode: buildRes.exitCode,
+          error,
+        });
+        return {
+          ok: false,
+          alias: machine.alias,
+          targetImage: targetTag,
+          method: "local_stream",
+          command: buildRes.command,
+          exitCode: buildRes.exitCode,
+          stderr: buildRes.stderr,
+          error,
+          durationMs: Date.now() - startedAt,
+        };
+      }
+      builtLocally = true;
+    }
+
+    logger?.info?.("remote_podman_image_sync_stream_start", {
+      alias: machine.alias,
+      targetImage: targetTag,
+      builtLocally,
+    });
+    const streamFn =
+      deps.streamImageToRemote ??
+      ((m: RemoteMachineRecord, tag: string) => defaultStreamImageToRemote(m, tag, streamTimeoutMs));
+    const streamRes = await streamFn(machine, targetTag);
+    if (!streamRes.ok) {
+      const error = formatCommandFailure(
+        `Streaming Podman image "${targetTag}" to "${machine.alias}"`,
+        streamRes.command,
+        streamRes.exitCode,
+        streamRes.stderr,
+      );
+      logger?.error?.("remote_podman_image_sync_stream_failed", {
+        alias: machine.alias,
+        targetImage: targetTag,
+        exitCode: streamRes.exitCode,
+        error,
+      });
+      return {
+        ok: false,
+        alias: machine.alias,
+        targetImage: targetTag,
+        method: "local_stream",
+        command: streamRes.command,
+        exitCode: streamRes.exitCode,
+        stderr: streamRes.stderr,
+        error,
+        durationMs: Date.now() - startedAt,
+      };
+    }
+
+    const postCheck = await checkRemote(machine, targetTag);
+    if (!postCheck.exists) {
+      const error = formatCommandFailure(
+        `Post-load verification of "${targetTag}" on "${machine.alias}"`,
+        postCheck.command,
+        postCheck.exitCode,
+        postCheck.stderr || `podman image exists ${targetTag} returned false after podman load`,
+      );
+      logger?.error?.("remote_podman_image_sync_verify_failed", {
+        alias: machine.alias,
+        targetImage: targetTag,
+        exitCode: postCheck.exitCode,
+        error,
+      });
+      return {
+        ok: false,
+        alias: machine.alias,
+        targetImage: targetTag,
+        method: "local_stream",
+        command: postCheck.command,
+        exitCode: postCheck.exitCode,
+        stderr: postCheck.stderr,
+        error,
+        durationMs: Date.now() - startedAt,
+      };
+    }
+
+    const durationMs = Date.now() - startedAt;
+    logger?.info?.("remote_podman_image_sync_complete", {
+      alias: machine.alias,
+      targetImage: targetTag,
+      method: "local_stream",
+      builtLocally,
+      durationMs,
+    });
+    return {
+      ok: true,
+      alias: machine.alias,
+      targetImage: targetTag,
+      method: "local_stream",
+      ...(builtLocally ? { builtLocally: true } : {}),
+      durationMs,
+    };
+  }
+
+  // Fallback path when local podman is unavailable: stream minimal build context & build remotely over SSH.
+  let target: TargetPeerImage;
+  try {
+    target = await ensureTargetMetadata();
+  } catch (err: unknown) {
+    const msg = err instanceof Error ? err.message : String(err);
+    return {
+      ok: false,
+      alias: machine.alias,
+      targetImage: targetTag,
+      method: "remote_build",
+      error: `Failed to resolve build metadata for remote Podman build of "${targetTag}": ${msg}`,
+      durationMs: Date.now() - startedAt,
+    };
+  }
+
+  logger?.info?.("remote_podman_image_sync_remote_build_start", {
+    alias: machine.alias,
+    targetImage: target.tag,
+    baseImage: target.baseImage,
+    piVersion: target.piVersion,
+  });
+
+  let tarBuf: Buffer;
+  try {
+    const packTar = deps.createBuildContextTar ?? defaultCreateBuildContextTar;
+    tarBuf = await packTar(target, packageRoot);
+  } catch (err: unknown) {
+    const msg = err instanceof Error ? err.message : String(err);
+    logger?.error?.("remote_podman_image_sync_tar_failed", {
+      alias: machine.alias,
+      targetImage: target.tag,
+      error: msg,
+    });
+    return {
+      ok: false,
+      alias: machine.alias,
+      targetImage: target.tag,
+      method: "remote_build",
+      error: `Failed to pack Podman build context for "${target.tag}": ${msg}`,
+      durationMs: Date.now() - startedAt,
+    };
+  }
+
+  const runBuild =
+    deps.runRemoteBuild ??
+    ((m: RemoteMachineRecord, t: TargetPeerImage, buf: Buffer) => defaultRunRemoteBuild(m, t, buf, remoteBuildTimeoutMs));
+  const buildRes = await runBuild(machine, target, tarBuf);
+  if (!buildRes.ok) {
+    const error = formatCommandFailure(
+      `Remote Podman image build for "${target.tag}" on "${machine.alias}"`,
+      buildRes.command,
+      buildRes.exitCode,
+      buildRes.stderr,
+    );
+    logger?.error?.("remote_podman_image_sync_remote_build_failed", {
+      alias: machine.alias,
+      targetImage: target.tag,
+      exitCode: buildRes.exitCode,
+      error,
+    });
+    return {
+      ok: false,
+      alias: machine.alias,
+      targetImage: target.tag,
+      method: "remote_build",
+      command: buildRes.command,
+      exitCode: buildRes.exitCode,
+      stderr: buildRes.stderr,
+      error,
+      durationMs: Date.now() - startedAt,
+    };
+  }
+
+  const durationMs = Date.now() - startedAt;
+  logger?.info?.("remote_podman_image_sync_complete", {
+    alias: machine.alias,
+    targetImage: target.tag,
+    method: "remote_build",
+    durationMs,
+  });
+  return {
+    ok: true,
+    alias: machine.alias,
+    targetImage: target.tag,
+    method: "remote_build",
+    durationMs,
   };
 }
 

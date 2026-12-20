@@ -24,7 +24,9 @@ import {
   type ProvisionRemoteHubConfigResult,
   type RedactedRemoteMachineRecord,
   type RemoteMachineBackend,
+  type RemoteMachineImageStatus,
   type RemoteMachineProbeResult,
+  type SyncRemotePodmanImageResult,
 } from "../shared/remote-machines.js";
 import { sanitizePeerText } from "./peer-text.js";
 
@@ -32,6 +34,7 @@ const log = createLogger("coms-machines-ui");
 
 export interface RemoteMachineView extends RedactedRemoteMachineRecord {
   activePeers: number;
+  imageStatus?: RemoteMachineImageStatus;
 }
 
 export interface AddRemoteMachineInput {
@@ -80,8 +83,10 @@ export interface ComsMachinesOverlayDeps {
   listMachines: () => RemoteMachineView[] | Promise<RemoteMachineView[]>;
   addMachine: (input: AddRemoteMachineInput) => Promise<AddMachineOutcome>;
   syncMachine?: (alias: string) => Promise<SyncMachineOutcome>;
+  syncMachineImage?: (alias: string) => Promise<SyncRemotePodmanImageResult>;
   getHubToken?: () => string | Promise<string>;
   getHubWsUrl?: () => string | null | Promise<string | null>;
+  getPodmanTargetImage?: () => string | null | Promise<string | null>;
   probeMachine: (alias: string) => Promise<RemoteMachineProbeResult>;
   setMachineEnabled: (alias: string, enabled: boolean) => Promise<ToggleMachineOutcome>;
   rotateMachineToken: (alias: string) => Promise<RotateMachineTokenOutcome>;
@@ -96,8 +101,12 @@ export function formatComsMachinesPlainText(
   machines: readonly RemoteMachineView[],
   hubToken?: string,
   hubWsUrl?: string | null,
+  podmanTargetImage?: string | null,
 ): string {
   const tokenLines: string[] = [];
+  if (podmanTargetImage) {
+    tokenLines.push(`Target Podman image: ${podmanTargetImage}`);
+  }
   if (hubToken) {
     tokenLines.push(`Hub token (pi_ws_hub_token): ${hubToken}`);
   }
@@ -112,7 +121,11 @@ export function formatComsMachinesPlainText(
     const status = m.enabled ? "enabled" : "disabled";
     const icon = m.backend === "podman" ? "🐳" : "💻";
     const target = `${sanitizePeerText(m.user, 40)}@${sanitizePeerText(m.host, 80)}:${m.port}`;
-    return `${m.enabled ? "●" : "○"} ${sanitizePeerText(m.alias, 32)} (${status} · ${icon} ${m.backend} · peers ${m.activePeers}/${m.maxPeers}) — ${target}`;
+    const imgSummary =
+      m.backend === "podman" && m.imageStatus
+        ? ` · img:${m.imageStatus.syncState}${m.imageStatus.targetImage ? ` (${sanitizePeerText(m.imageStatus.targetImage, 64)})` : ""}`
+        : "";
+    return `${m.enabled ? "●" : "○"} ${sanitizePeerText(m.alias, 32)} (${status} · ${icon} ${m.backend} · peers ${m.activePeers}/${m.maxPeers}${imgSummary}) — ${target}`;
   });
   return `${machines.length} remote machine(s):\n${lines.join("\n")}${suffix}`;
 }
@@ -126,6 +139,17 @@ function formatProbeSummaryLines(res: RemoteMachineProbeResult): string[] {
     `Hub reverse ${res.reverseHubOk ? "ok" : "failed"} (${sanitizePeerText(res.hubProbeUrl, 120)})`,
     `Latency     ${res.latencyMs}ms`,
   ];
+  if (res.backend === "podman") {
+    if (res.targetImage) {
+      lines.push(`Target img  ${sanitizePeerText(res.targetImage, 120)}`);
+    }
+    if (typeof res.imagePresent === "boolean") {
+      lines.push(`Image ok    ${res.imagePresent ? "present on remote" : "missing (auto-synced on spawn or press i)"}`);
+    }
+    if (Array.isArray(res.remoteImages) && res.remoteImages.length > 0) {
+      lines.push(`Remote imgs ${res.remoteImages.map((t) => sanitizePeerText(t, 80)).join(", ")}`);
+    }
+  }
   const verParts: string[] = [];
   if (res.versions.podman) verParts.push(`podman: ${sanitizePeerText(res.versions.podman, 60)}`);
   if (res.versions.node) verParts.push(`node: ${sanitizePeerText(res.versions.node, 40)}`);
@@ -207,6 +231,45 @@ async function showMachineDetailModal(
     ["Verify IP", machine.verifySourceIp ? "yes" : "no"],
     ["Created", sanitizePeerText(machine.createdAt, 40)],
     ["SSH base", sanitizePeerText(sshPreview, 200)],
+    ...(machine.backend === "podman"
+      ? [
+          ...(machine.imageStatus?.targetImage || lastProbe?.targetImage
+            ? [
+                [
+                  "Target img",
+                  sanitizePeerText(lastProbe?.targetImage ?? machine.imageStatus?.targetImage ?? "", 120),
+                ] as [string, string],
+              ]
+            : []),
+          ...(machine.imageStatus
+            ? [
+                [
+                  "Img status",
+                  `${machine.imageStatus.syncState}${
+                    machine.imageStatus.imagePresent === true
+                      ? " (present)"
+                      : machine.imageStatus.imagePresent === false
+                        ? " (missing)"
+                        : ""
+                  }${machine.imageStatus.syncMethod ? ` · ${machine.imageStatus.syncMethod}` : ""}`,
+                ] as [string, string],
+              ]
+            : []),
+          ...((lastProbe?.remoteImages?.length || machine.imageStatus?.remoteImages?.length)
+            ? [
+                [
+                  "Remote imgs",
+                  (lastProbe?.remoteImages ?? machine.imageStatus?.remoteImages ?? [])
+                    .map((t) => sanitizePeerText(t, 80))
+                    .join(", "),
+                ] as [string, string],
+              ]
+            : []),
+          ...(machine.imageStatus?.error
+            ? [["Img err", sanitizePeerText(machine.imageStatus.error, 200)] as [string, string]]
+            : []),
+        ]
+      : []),
     ...(lastProbe
       ? [
           ["Last probe", `${lastProbe.ok ? "OK" : "FAILED"} (${lastProbe.latencyMs}ms)`] as [string, string],
@@ -294,12 +357,13 @@ export async function openComsMachinesOverlay(
 ): Promise<void> {
   const openOverlay = deps.openOverlay ?? openListDetailOverlay;
   if (!hasInteractiveTui(ctx)) {
-    const [machines, hubToken, hubWsUrl] = await Promise.all([
+    const [machines, hubToken, hubWsUrl, podmanTargetImage] = await Promise.all([
       deps.listMachines(),
       deps.getHubToken ? deps.getHubToken() : Promise.resolve(""),
       deps.getHubWsUrl ? deps.getHubWsUrl() : Promise.resolve(null),
+      deps.getPodmanTargetImage ? deps.getPodmanTargetImage() : Promise.resolve(null),
     ]);
-    try { ctx.ui?.notify?.(formatComsMachinesPlainText(machines, hubToken, hubWsUrl), "info"); } catch {}
+    try { ctx.ui?.notify?.(formatComsMachinesPlainText(machines, hubToken, hubWsUrl, podmanTargetImage), "info"); } catch {}
     return;
   }
 
@@ -311,6 +375,7 @@ export async function openComsMachinesOverlay(
     | { kind: "add" }
     | { kind: "token" }
     | { kind: "sync"; machine: MachineRow }
+    | { kind: "sync_image"; machine: MachineRow }
     | { kind: "probe"; machine: MachineRow }
     | { kind: "toggle"; machine: MachineRow }
     | { kind: "rotate"; machine: MachineRow }
@@ -351,10 +416,21 @@ export async function openComsMachinesOverlay(
           hubToken
             ? `No remote machines configured. Press a to add one (auto-configures via SSH) or t to view hub token.`
             : "No remote machines configured. Press a to add one.",
-        footerHints: "↑↓/jk navigate · Enter details · a add · s sync · p probe · t token · e enable/disable · r rotate · x remove · Esc close",
+        footerHints: "↑↓/jk navigate · Enter details · a add · s sync · i sync image · p probe · t token · e enable/disable · r rotate · x remove · Esc close",
         listItems: () => rows,
         rowParts: (row, theme: Theme) => {
           const probe = probeCache.get(row.alias);
+          const imgState = row.backend === "podman" ? row.imageStatus?.syncState : undefined;
+          const imgBadge =
+            imgState === "ready"
+              ? theme.fg("success", "img:ok")
+              : imgState === "missing"
+                ? theme.fg("warning", "img:missing")
+                : imgState === "syncing"
+                  ? theme.fg("accent", "img:syncing")
+                  : imgState === "error"
+                    ? theme.fg("error", "img:err")
+                    : null;
           return {
             glyph: row.enabled ? theme.fg("success", "●") : theme.fg("muted", "○"),
             title: sanitizePeerText(row.alias, 40),
@@ -363,6 +439,7 @@ export async function openComsMachinesOverlay(
               row.enabled ? theme.fg("success", "enabled") : theme.fg("muted", "disabled"),
               theme.fg("accent", row.backend === "podman" ? "🐳 podman" : "💻 native"),
               theme.fg("dim", `peers:${row.activePeers}/${row.maxPeers}`),
+              ...(imgBadge ? [imgBadge] : []),
               ...(probe ? [probe.ok ? theme.fg("success", "probe:ok") : theme.fg("error", "probe:fail")] : []),
             ],
           };
@@ -380,6 +457,11 @@ export async function openComsMachinesOverlay(
           if (matchesOverlayKey(key, "s") && row) {
             reselectId = row.id;
             action = { kind: "sync", machine: row };
+            return "close";
+          }
+          if (matchesOverlayKey(key, "i") && row) {
+            reselectId = row.id;
+            action = { kind: "sync_image", machine: row };
             return "close";
           }
           if (matchesOverlayKey(key, "p") && row) {
@@ -469,6 +551,34 @@ export async function openComsMachinesOverlay(
         pendingNotice = {
           message: `SSH config sync failed for ${pending.machine.alias}: ${sanitizePeerText(syncRes.error, 200)}`,
           level: "warning",
+        };
+      }
+      continue;
+    }
+
+    if (pending.kind === "sync_image") {
+      if (pending.machine.backend !== "podman") {
+        pendingNotice = {
+          message: `Machine "${pending.machine.alias}" uses backend "${pending.machine.backend}" (image sync applies to podman machines only).`,
+          level: "warning",
+        };
+        continue;
+      }
+      if (!deps.syncMachineImage) {
+        pendingNotice = { message: "Podman image sync is unavailable in this environment.", level: "warning" };
+        continue;
+      }
+      try { ctx.ui?.notify?.(`Syncing Podman image to "${pending.machine.alias}"…`, "info"); } catch {}
+      const syncImgRes = await deps.syncMachineImage(pending.machine.alias);
+      if (syncImgRes.ok) {
+        pendingNotice = {
+          message: `Synced ${syncImgRes.targetImage} to ${pending.machine.alias} (${syncImgRes.method}, ${Math.round(syncImgRes.durationMs / 1000)}s).`,
+          level: "info",
+        };
+      } else {
+        pendingNotice = {
+          message: `Podman image sync failed for ${pending.machine.alias}: ${sanitizePeerText(syncImgRes.error, 220)}`,
+          level: "error",
         };
       }
       continue;

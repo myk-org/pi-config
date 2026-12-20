@@ -50,11 +50,15 @@ import {
     normalizeRemoteMachinesList,
     probeRemoteMachine,
     provisionRemoteHubConfig,
+    readRemoteMachineImageStatuses,
     redactRemoteMachine,
     resolveHubProbeUrlForRemote,
+    syncRemotePodmanImage,
+    updateRemoteMachineImageStatus,
     type ProvisionRemoteHubConfigResult,
     type RemoteMachineProbeResult,
     type RemoteMachineRecord,
+    type SyncRemotePodmanImageResult,
 } from "../shared/remote-machines.js";
 import {
     buildPeerContainerName,
@@ -62,6 +66,7 @@ import {
     readBuildStatus,
     resolveImageForSpawnAsync,
     startBackgroundPeerImageBuildAsync,
+    tryResolveTargetPeerImageSync,
 } from "./podman-peer-helpers.js";
 import {
     PEER_SLOT_WAITLIST_ERROR_SUFFIX,
@@ -2365,9 +2370,23 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
                     counts.set(row.machine, (counts.get(row.machine) ?? 0) + 1);
                 }
             }
+            const persistedImgStatuses = readRemoteMachineImageStatuses();
+            const baseImage = String(getSetting(cwd, "coms_peer_sandbox_base_image") || "").trim() || undefined;
+            const localTargetTag = configured.some((m) => m.backend === "podman")
+                ? (tryResolveTargetPeerImageSync({ ...(baseImage ? { baseImage } : {}), minVersion: MIN_PI_VERSION })?.tag ?? null)
+                : null;
             return configured.map((m) => ({
                 ...redactRemoteMachine(m, { remoteCaller: false }),
                 activePeers: counts.get(m.alias) ?? 0,
+                ...(m.backend === "podman"
+                    ? {
+                        imageStatus: persistedImgStatuses[m.alias] ?? {
+                            targetImage: localTargetTag,
+                            imagePresent: null,
+                            syncState: "idle" as const,
+                        },
+                    }
+                    : {}),
             }));
         };
 
@@ -2409,9 +2428,28 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
             return resolveLocalHubWsUrl();
         };
 
+        const getPodmanTargetImage = async (): Promise<string | null> => {
+            const hub = getHub();
+            if (hub) {
+                try {
+                    const res = await hub.rpc<{ podmanTargetImage?: string | null }>("machines", "list", {});
+                    if (typeof res?.podmanTargetImage === "string" && res.podmanTargetImage.trim()) {
+                        return res.podmanTargetImage.trim();
+                    }
+                } catch { /* fallback to local resolution */ }
+            }
+            const baseImage = String(getSetting(cwd, "coms_peer_sandbox_base_image") || "").trim() || undefined;
+            return tryResolveTargetPeerImageSync({ ...(baseImage ? { baseImage } : {}), minVersion: MIN_PI_VERSION })?.tag ?? null;
+        };
+
         if (!hasInteractiveTui(ctx) || isBrowserDispatch(ctx)) {
-            const [machines, hubToken, hubWsUrl] = await Promise.all([listMachines(), getHubToken(), getHubWsUrl()]);
-            try { ctx?.ui?.notify?.(formatComsMachinesPlainText(machines, hubToken, hubWsUrl), "info"); } catch {}
+            const [machines, hubToken, hubWsUrl, podmanTargetImage] = await Promise.all([
+                listMachines(),
+                getHubToken(),
+                getHubWsUrl(),
+                getPodmanTargetImage(),
+            ]);
+            try { ctx?.ui?.notify?.(formatComsMachinesPlainText(machines, hubToken, hubWsUrl, podmanTargetImage), "info"); } catch {}
             return;
         }
 
@@ -2419,6 +2457,7 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
             listMachines,
             getHubToken,
             getHubWsUrl,
+            getPodmanTargetImage,
             addMachine: async (input: AddRemoteMachineInput) => {
                 const hub = getHub();
                 if (hub) {
@@ -2490,6 +2529,47 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
                 if (!res.ok) return { ok: false, error: res.error };
                 return { ok: true, alias, remoteSettingsPath: res.remoteSettingsPath, hubWsUrl: res.hubWsUrl };
             },
+            syncMachineImage: async (alias: string): Promise<SyncRemotePodmanImageResult> => {
+                const hub = getHub();
+                if (hub) {
+                    try {
+                        return await hub.rpc<SyncRemotePodmanImageResult>("machines", "sync_image", { alias }, { timeoutMs: 600_000 });
+                    } catch { /* fallback to local sync */ }
+                }
+                clearSettingsCache();
+                const machine = readConfiguredRemoteMachines(cwd).find((m) => m.alias === alias);
+                if (!machine) {
+                    return { ok: false, alias, targetImage: null, error: `Remote machine "${alias}" not found`, durationMs: 0 };
+                }
+                const baseImage = String(getSetting(cwd, "coms_peer_sandbox_base_image") || "").trim() || undefined;
+                const syncRes = await syncRemotePodmanImage(machine, {
+                    minPiVersion: MIN_PI_VERSION,
+                    ...(baseImage ? { baseImage } : {}),
+                    logger: log,
+                });
+                const nowIso = new Date().toISOString();
+                if (syncRes.ok) {
+                    updateRemoteMachineImageStatus(machine.alias, {
+                        targetImage: syncRes.targetImage,
+                        imagePresent: true,
+                        syncState: "ready",
+                        syncMethod: syncRes.method,
+                        lastCheckedAt: nowIso,
+                        lastSyncedAt: nowIso,
+                        error: null,
+                    });
+                } else {
+                    updateRemoteMachineImageStatus(machine.alias, {
+                        targetImage: syncRes.targetImage,
+                        imagePresent: false,
+                        syncState: "error",
+                        syncMethod: syncRes.method ?? null,
+                        lastCheckedAt: nowIso,
+                        error: syncRes.error,
+                    });
+                }
+                return syncRes;
+            },
             probeMachine: async (alias: string): Promise<RemoteMachineProbeResult> => {
                 const hub = getHub();
                 if (hub) {
@@ -2517,7 +2597,12 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
                         latencyMs: 0,
                     };
                 }
-                return await probeRemoteMachine(machine, hubProbeUrl, { minPiVersion: MIN_PI_VERSION, logger: log });
+                const baseImage = String(getSetting(cwd, "coms_peer_sandbox_base_image") || "").trim() || undefined;
+                return await probeRemoteMachine(machine, hubProbeUrl, {
+                    minPiVersion: MIN_PI_VERSION,
+                    ...(baseImage ? { baseImage } : {}),
+                    logger: log,
+                });
             },
             setMachineEnabled: async (alias: string, enabled: boolean) => {
                 const hub = getHub();
@@ -3058,6 +3143,7 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
                 localHubHttpBaseUrl,
                 agentDir: resolvePiAgentDir(),
                 peersDir: getRegistry().peersDir(),
+                podmanBaseImage: String(getSetting(resolvedCwd, "coms_peer_sandbox_base_image") || "").trim() || undefined,
                 podmanCpus: Number(getSetting(resolvedCwd, "coms_peer_sandbox_cpus")) || 4,
                 podmanMemory: String(getSetting(resolvedCwd, "coms_peer_sandbox_memory") || "4g"),
                 podmanPidsLimit: Number(getSetting(resolvedCwd, "coms_peer_sandbox_pids_limit")) || 512,

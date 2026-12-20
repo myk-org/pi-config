@@ -22,7 +22,6 @@ import { createLogger } from "../shared/logger.js";
 import { MIN_PI_VERSION } from "../shared/pi-version.js";
 import {
   DEFAULT_REMOTE_HUB_LEASE_MS,
-  DEFAULT_REMOTE_PODMAN_IMAGE,
   buildRemoteAttachCommand,
   buildSshBaseArgs,
   collectPlatformSafeConfigBundle,
@@ -30,10 +29,14 @@ import {
   probeRemoteMachine,
   resolveHubProbeUrlForRemote,
   shellQuotePosix,
+  syncRemotePodmanImage,
+  updateRemoteMachineImageStatus,
   validateRemoteMachineAlias,
   type ConfigBundleManifest,
   type RemoteMachineProbeResult,
   type RemoteMachineRecord,
+  type SyncRemotePodmanImageDeps,
+  type SyncRemotePodmanImageResult,
 } from "../shared/remote-machines.js";
 import type { HistoryRecord } from "./coms-history.js";
 import {
@@ -43,7 +46,9 @@ import {
   MIN_PODMAN_PIDS_LIMIT,
   buildPeerContainerName,
   isValidPeerContainerName,
+  resolveTargetPeerImageAsync,
   validatePodmanMemory,
+  type TargetPeerImage,
 } from "./podman-peer-helpers.js";
 import {
   formatActivityEventPlain,
@@ -2217,6 +2222,7 @@ export interface SpawnRemotePeerArgs {
   peersDir: string;
   hubLeaseMs?: number;
   podmanImage?: string;
+  podmanBaseImage?: string;
   podmanCpus?: number;
   podmanMemory?: string;
   podmanPidsLimit?: number;
@@ -2226,6 +2232,11 @@ export interface SpawnRemotePeerArgs {
   /** Injectable hooks for unit tests. */
   deps?: {
     probeRemoteMachine?: (m: RemoteMachineRecord, probeUrl: string) => Promise<RemoteMachineProbeResult>;
+    resolveTargetImage?: () => Promise<TargetPeerImage>;
+    syncRemotePodmanImage?: (
+      m: RemoteMachineRecord,
+      opts?: SyncRemotePodmanImageDeps,
+    ) => Promise<SyncRemotePodmanImageResult>;
     mintToken?: typeof mintHubRemotePeerToken;
     revokeToken?: typeof revokeHubRemotePeerToken;
     resolveGitSpec?: (cwd: string) => { ok: true; spec: GitHttpsCloneSpec } | { ok: false; error: string };
@@ -2320,18 +2331,141 @@ export async function spawnRemoteSupervisedPeer(args: SpawnRemotePeerArgs): Prom
       return { ok: false, pid: null, message: hubTarget.error };
     }
 
-    const podmanImage = (args.podmanImage || DEFAULT_REMOTE_PODMAN_IMAGE).trim();
+    let podmanImage = "";
+    let resolvedTarget: TargetPeerImage | null = null;
+    if (machine.backend === "podman") {
+      if (args.podmanImage?.trim()) {
+        const candidate = args.podmanImage.trim();
+        if (/:latest$/i.test(candidate) || !candidate.includes(":")) {
+          return {
+            ok: false,
+            pid: null,
+            message: `Remote Podman image "${candidate}" must use an explicit content-hashed tag (never untagged or :latest).`,
+          };
+        }
+        podmanImage = candidate;
+      } else {
+        try {
+          resolvedTarget = await (args.deps?.resolveTargetImage
+            ? args.deps.resolveTargetImage()
+            : resolveTargetPeerImageAsync({
+                ...(args.podmanBaseImage?.trim() ? { baseImage: args.podmanBaseImage.trim() } : {}),
+                minVersion: MIN_PI_VERSION,
+              }));
+          podmanImage = resolvedTarget.tag;
+        } catch (err: unknown) {
+          const detail = err instanceof Error ? err.message : String(err);
+          remotePeerLog.error("remote_peer_podman_target_image_resolve_failed", {
+            machine: machine.alias,
+            error: detail,
+          });
+          return {
+            ok: false,
+            pid: null,
+            message: `Failed to resolve target Podman peer image for "${machine.alias}": ${detail}`,
+          };
+        }
+      }
+    }
+
     const probeFn =
       args.deps?.probeRemoteMachine ??
       ((m: RemoteMachineRecord, url: string) =>
-        probeRemoteMachine(m, url, { minPiVersion: MIN_PI_VERSION, podmanImage, logger: remotePeerLog }));
+        probeRemoteMachine(m, url, {
+          minPiVersion: MIN_PI_VERSION,
+          ...(podmanImage ? { podmanImage } : {}),
+          ...(args.podmanBaseImage?.trim() ? { baseImage: args.podmanBaseImage.trim() } : {}),
+          logger: remotePeerLog,
+        }));
     const probe = await probeFn(machine, hubTarget.probeUrl);
     if (!probe.ok) {
-      return {
-        ok: false,
-        pid: null,
-        message: `Remote machine "${machine.alias}" preflight failed:\n- ${probe.errors.join("\n- ")}`,
-      };
+      const canAutoSyncMissingImage =
+        machine.backend === "podman" &&
+        probe.sshOk &&
+        probe.reverseHubOk &&
+        Boolean(probe.versions?.podman) &&
+        probe.imagePresent === false;
+
+      if (!canAutoSyncMissingImage) {
+        return {
+          ok: false,
+          pid: null,
+          message: `Remote machine "${machine.alias}" preflight failed:\n- ${probe.errors.join("\n- ")}`,
+        };
+      }
+
+      const syncTargetTag = probe.targetImage || podmanImage;
+      remotePeerLog.info("remote_peer_podman_image_auto_sync_start", {
+        machine: machine.alias,
+        targetImage: syncTargetTag,
+        remoteImages: probe.remoteImages ?? [],
+      });
+      updateRemoteMachineImageStatus(machine.alias, {
+        targetImage: syncTargetTag,
+        imagePresent: false,
+        remoteImages: probe.remoteImages ?? [],
+        syncState: "syncing",
+        lastCheckedAt: new Date().toISOString(),
+        error: null,
+      });
+
+      const syncFn = args.deps?.syncRemotePodmanImage ?? syncRemotePodmanImage;
+      const syncRes = await syncFn(machine, {
+        targetImage: syncTargetTag,
+        ...(args.podmanBaseImage?.trim() ? { baseImage: args.podmanBaseImage.trim() } : {}),
+        minPiVersion: MIN_PI_VERSION,
+        ...(resolvedTarget ? { resolveTargetImage: async () => resolvedTarget! } : {}),
+        skipRemoteCheck: true,
+        logger: remotePeerLog,
+      });
+      if (!syncRes.ok) {
+        updateRemoteMachineImageStatus(machine.alias, {
+          targetImage: syncTargetTag,
+          imagePresent: false,
+          remoteImages: probe.remoteImages ?? [],
+          syncState: "error",
+          syncMethod: syncRes.method ?? null,
+          lastCheckedAt: new Date().toISOString(),
+          error: syncRes.error,
+        });
+        remotePeerLog.error("remote_peer_podman_image_auto_sync_failed", {
+          machine: machine.alias,
+          targetImage: syncTargetTag,
+          error: syncRes.error,
+        });
+        return {
+          ok: false,
+          pid: null,
+          message: `Remote machine "${machine.alias}" auto-sync of Podman image "${syncTargetTag}" failed:\n${syncRes.error}`,
+        };
+      }
+      podmanImage = syncRes.targetImage;
+      updateRemoteMachineImageStatus(machine.alias, {
+        targetImage: syncRes.targetImage,
+        imagePresent: true,
+        remoteImages: Array.from(new Set([...(probe.remoteImages ?? []), syncRes.targetImage])),
+        syncState: "ready",
+        syncMethod: syncRes.method,
+        lastCheckedAt: new Date().toISOString(),
+        lastSyncedAt: new Date().toISOString(),
+        error: null,
+      });
+      remotePeerLog.info("remote_peer_podman_image_auto_sync_complete", {
+        machine: machine.alias,
+        targetImage: syncRes.targetImage,
+        method: syncRes.method,
+        durationMs: syncRes.durationMs,
+      });
+    } else if (machine.backend === "podman") {
+      if (probe.targetImage) podmanImage = probe.targetImage;
+      updateRemoteMachineImageStatus(machine.alias, {
+        targetImage: podmanImage,
+        imagePresent: true,
+        remoteImages: probe.remoteImages ?? [podmanImage],
+        syncState: "ready",
+        lastCheckedAt: new Date().toISOString(),
+        error: null,
+      });
     }
 
     const gitRes = (args.deps?.resolveGitSpec ?? resolveGitHttpsCloneSpec)(args.cwd);
