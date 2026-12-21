@@ -6,7 +6,7 @@
 import { describe, it, afterEach } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdirSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import {
@@ -32,6 +32,7 @@ import {
   type BashPolicyUi,
 } from "../../../extensions/orchestrator/bash-policy.js";
 import { clearSettingsCache } from "../../../extensions/orchestrator/project-settings.js";
+import { clearLogLevelCache, getPiLogPath, setGlobalSessionId } from "../../../extensions/shared/file-logger.js";
 import { isolatedGitEnv } from "../helpers/isolated-env.js";
 import { makeTempDir } from "../helpers/temp-dirs.js";
 
@@ -239,22 +240,38 @@ describe("evaluateBashPolicy quoting, dangerous commands & workflow guards", () 
     assert.equal(res.action, "allow");
   });
 
-  it("allows pushes on and targeting an excluded protected branch while keeping main blocked", async () => {
+  it("allows pushing from an excluded protected branch", async () => {
     const masterDir = makeTempDir("pi-bash-policy-exclude-push-master-");
     initRepo(masterDir, "master");
     writeProjectSettings(masterDir, { protected_branches_exclude: ["master"] });
-    assert.equal((await evaluateBashPolicy({ command: "git push origin master", cwd: masterDir, agentName: "git-expert" })).action, "allow");
-    const pushToMainFromMaster = await evaluateBashPolicy({ command: "git push origin HEAD:main", cwd: masterDir, agentName: "git-expert" });
-    assert.equal(pushToMainFromMaster.action, "block");
-    assert.match(pushToMainFromMaster.reason, /Cannot push to 'main'/);
+    const res = await evaluateBashPolicy({ command: "git push origin master", cwd: masterDir, agentName: "git-expert" });
+    assert.equal(res.action, "allow");
+  });
 
+  it("blocks pushing to non-excluded main from an excluded protected branch", async () => {
+    const masterDir = makeTempDir("pi-bash-policy-exclude-push-master-main-");
+    initRepo(masterDir, "master");
+    writeProjectSettings(masterDir, { protected_branches_exclude: ["master"] });
+    const res = await evaluateBashPolicy({ command: "git push origin HEAD:main", cwd: masterDir, agentName: "git-expert" });
+    assert.equal(res.action, "block");
+    assert.match(res.reason, /Cannot push to 'main'/);
+  });
+
+  it("allows pushing from a feature branch to an excluded protected branch", async () => {
     const featDir = makeTempDir("pi-bash-policy-exclude-push-feat-");
     initRepo(featDir, "feat/test");
     writeProjectSettings(featDir, { protected_branches_exclude: ["master"] });
-    assert.equal((await evaluateBashPolicy({ command: "git push origin HEAD:master", cwd: featDir, agentName: "git-expert" })).action, "allow");
-    const pushToMainFromFeat = await evaluateBashPolicy({ command: "git push origin HEAD:main", cwd: featDir, agentName: "git-expert" });
-    assert.equal(pushToMainFromFeat.action, "block");
-    assert.match(pushToMainFromFeat.reason, /Cannot push to 'main'/);
+    const res = await evaluateBashPolicy({ command: "git push origin HEAD:master", cwd: featDir, agentName: "git-expert" });
+    assert.equal(res.action, "allow");
+  });
+
+  it("blocks pushing from a feature branch to non-excluded main when another branch is excluded", async () => {
+    const featDir = makeTempDir("pi-bash-policy-exclude-push-feat-main-");
+    initRepo(featDir, "feat/test");
+    writeProjectSettings(featDir, { protected_branches_exclude: ["master"] });
+    const res = await evaluateBashPolicy({ command: "git push origin HEAD:main", cwd: featDir, agentName: "git-expert" });
+    assert.equal(res.action, "block");
+    assert.match(res.reason, /Cannot push to 'main'/);
   });
 
   it("keeps non-excluded protected branch main blocked on commit when another branch is excluded", async () => {
@@ -266,17 +283,66 @@ describe("evaluateBashPolicy quoting, dangerous commands & workflow guards", () 
     assert.match(res.reason, /Cannot commit to 'main'/);
   });
 
-  it("trims whitespace in protected_branches_exclude and preserves cached protected branches", async () => {
+  it("trims whitespace and ignores blank entries in protected_branches_exclude", async () => {
     const dir = makeTempDir("pi-bash-policy-exclude-trim-");
     initRepo(dir, "master");
     writeProjectSettings(dir, { protected_branches_exclude: ["  master  ", "   "] });
     const allowed = await evaluateBashPolicy({ command: "git commit -m 'trimmed'", cwd: dir, agentName: "git-expert" });
+    assert.equal(allowed.action, "allow");
+  });
+
+  it("preserves cached protected branches after protected_branches_exclude is cleared", async () => {
+    const dir = makeTempDir("pi-bash-policy-exclude-cache-");
+    initRepo(dir, "master");
+    writeProjectSettings(dir, { protected_branches_exclude: ["master"] });
+    const allowed = await evaluateBashPolicy({ command: "git commit -m 'allowed'", cwd: dir, agentName: "git-expert" });
     assert.equal(allowed.action, "allow");
 
     writeProjectSettings(dir, { protected_branches_exclude: [] });
     const blocked = await evaluateBashPolicy({ command: "git commit -m 'blocked again'", cwd: dir, agentName: "git-expert" });
     assert.equal(blocked.action, "block");
     assert.match(blocked.reason, /Cannot commit to 'master'/);
+  });
+
+  it("emits a debug log when protected_branches_exclude removes a protected branch", async () => {
+    const savedHome = process.env.HOME;
+    const savedUserProfile = process.env.USERPROFILE;
+    const savedLogLevel = process.env.PI_LOG_ENFORCEMENT;
+    const savedEnvSid = process.env.__PI_CONFIG_SESSION_ID;
+    const savedGlobalSid = (globalThis as any).__piConfigSessionId;
+    const tmpHome = makeTempDir("pi-bash-policy-exclude-log-");
+    const dir = makeTempDir("pi-bash-policy-exclude-log-repo-");
+    try {
+      process.env.HOME = tmpHome;
+      process.env.USERPROFILE = tmpHome;
+      process.env.PI_LOG_ENFORCEMENT = "debug";
+      setGlobalSessionId("bash-policy-exclude-log-test");
+      clearLogLevelCache();
+
+      initRepo(dir, "master");
+      writeProjectSettings(dir, { protected_branches_exclude: ["master"] });
+      const res = await evaluateBashPolicy({ command: "git commit -m 'allowed'", cwd: dir, agentName: "git-expert" });
+      assert.equal(res.action, "allow");
+
+      const logPath = getPiLogPath("enforcement");
+      assert.ok(logPath, "the enforcement log path must resolve");
+      assert.ok(existsSync(logPath), "the exclusion debug log must be written");
+      const logBody = readFileSync(logPath, "utf-8");
+      assert.ok(logBody.includes("checkGitProtection: excluded protected branches"));
+      assert.ok(logBody.includes("master"));
+    } finally {
+      if (savedHome === undefined) delete process.env.HOME;
+      else process.env.HOME = savedHome;
+      if (savedUserProfile === undefined) delete process.env.USERPROFILE;
+      else process.env.USERPROFILE = savedUserProfile;
+      if (savedLogLevel === undefined) delete process.env.PI_LOG_ENFORCEMENT;
+      else process.env.PI_LOG_ENFORCEMENT = savedLogLevel;
+      if (savedEnvSid === undefined) delete process.env.__PI_CONFIG_SESSION_ID;
+      else process.env.__PI_CONFIG_SESSION_ID = savedEnvSid;
+      if (savedGlobalSid === undefined) delete (globalThis as any).__piConfigSessionId;
+      else (globalThis as any).__piConfigSessionId = savedGlobalSid;
+      clearLogLevelCache();
+    }
   });
 
   it("invokes checkReviewLoopCommit gate for git-expert commits", async () => {
