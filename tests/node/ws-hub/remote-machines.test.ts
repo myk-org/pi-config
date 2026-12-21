@@ -3297,13 +3297,124 @@ describe("machines-handler activePeers SSOT & subagent-child filtering (#1985)",
     return { statusCode, body: JSON.parse(bodyText) };
   }
 
-  it("excludes remote subagent children and non-supervised sessions in standalone sessionsHandler fallback", async () => {
+  async function listMachinesRpcAndHttp(
+    handler: ReturnType<typeof createMachinesHandler>,
+    msgId: string,
+  ): Promise<{ rpc: any; http: any }> {
+    const rpc: any = await handler.onRpc!(loopbackRpcCtx, {
+      type: "rpc.request",
+      msgId,
+      domain: "machines",
+      method: "machines.list",
+    });
+    const httpRes = await invokeMachinesHttpGet(handler);
+    assert.equal(httpRes.statusCode, 200);
+    return { rpc, http: httpRes.body };
+  }
+
+  function makeNoisySsotFixture() {
+    const m1 = makeMachine({ alias: "mediaserver", maxPeers: 8, enabled: true }).machine;
+    const m2 = makeMachine({ alias: "gpu-2", maxPeers: 4, enabled: true }).machine;
+    const noisySessions: WsHubSessionRecord[] = [
+      makeSession({ sessionId: "s-1", remote: true, machine: "mediaserver", supervised: true }),
+      makeSession({ sessionId: "s-2", remote: true, machine: "mediaserver", supervised: true, subagentChild: true }),
+      makeSession({ sessionId: "s-3", remote: true, machine: "mediaserver", supervised: true, subagentChild: true }),
+      makeSession({ sessionId: "s-4", remote: true, machine: "gpu-2", supervised: true }),
+      makeSession({ sessionId: "s-5", remote: true, machine: "gpu-2", supervised: true }),
+      makeSession({ sessionId: "s-6", remote: true, machine: "gpu-2", supervised: true }),
+    ];
+    return { machines: [m1, m2], noisySessions };
+  }
+
+  function makePidashCollectFixture() {
+    const tmp = makeTmpDir("pi-pidash-ssot-");
+    const globalPath = path.join(tmp, "global-settings.json");
+    const { machine } = makeMachine({ alias: "mediaserver", maxPeers: 8, enabled: true });
+    fs.writeFileSync(
+      globalPath,
+      JSON.stringify({
+        remote_machines_enabled: true,
+        remote_machines: [machine],
+      }),
+      "utf8",
+    );
+    setGlobalSettingsPath(globalPath);
+    clearSettingsCache();
+
+    const piClients = new Map<string, any>([
+      [
+        "rt-sup-1",
+        {
+          session: {
+            sessionId: "rt-sup-1",
+            active: true,
+            remote: true,
+            machine: "mediaserver",
+            supervisedPeer: true,
+            subagentChild: false,
+          },
+        },
+      ],
+      [
+        "rt-sub-1",
+        {
+          session: {
+            sessionId: "rt-sub-1",
+            active: true,
+            remote: true,
+            machine: "mediaserver",
+            supervisedPeer: true,
+            subagentChild: true,
+          },
+        },
+      ],
+      [
+        "rt-unsup-1",
+        {
+          session: {
+            sessionId: "rt-unsup-1",
+            active: true,
+            remote: true,
+            machine: "mediaserver",
+            supervisedPeer: false,
+            subagentChild: false,
+          },
+        },
+      ],
+    ]);
+
+    return { tmp, piClients };
+  }
+
+  it("excludes remote subagent child sessions in standalone sessionsHandler fallback", async () => {
     const { machine } = makeMachine({ alias: "mediaserver", maxPeers: 8, enabled: true });
     const sessions: WsHubSessionRecord[] = [
       makeSession({ sessionId: "r-sup-1", remote: true, machine: "mediaserver", supervised: true, subagentChild: false }),
       makeSession({ sessionId: "r-sup-2", remote: true, machine: "mediaserver", supervised: true, subagentChild: false }),
       makeSession({ sessionId: "r-sub-1", remote: true, machine: "mediaserver", supervised: false, subagentChild: true }),
       makeSession({ sessionId: "r-sub-def", remote: true, machine: "mediaserver", supervised: true, subagentChild: true }),
+    ];
+
+    const handler = createMachinesHandler({
+      isEnabled: () => true,
+      loadMachines: () => [machine],
+      sessionsHandler: makeSessionsHandlerStub(sessions),
+      resolveTargetImage: () => null,
+    });
+
+    const { rpc, http } = await listMachinesRpcAndHttp(handler, "req-list-fallback-subagents");
+    for (const view of [rpc, http]) {
+      assert.equal(view.machines[0].alias, "mediaserver");
+      assert.equal(view.machines[0].activePeers, 2);
+      assert.equal(view.remote.active, 2);
+    }
+  });
+
+  it("excludes non-supervised remote sessions in standalone sessionsHandler fallback", async () => {
+    const { machine } = makeMachine({ alias: "mediaserver", maxPeers: 8, enabled: true });
+    const sessions: WsHubSessionRecord[] = [
+      makeSession({ sessionId: "r-sup-1", remote: true, machine: "mediaserver", supervised: true, subagentChild: false }),
+      makeSession({ sessionId: "r-sup-2", remote: true, machine: "mediaserver", supervised: true, subagentChild: false }),
       makeSession({ sessionId: "r-unsup-1", remote: true, machine: "mediaserver", supervised: false }),
       makeSession({ sessionId: "l-sup-1", remote: false, machine: "local", supervised: true }),
     ];
@@ -3315,66 +3426,38 @@ describe("machines-handler activePeers SSOT & subagent-child filtering (#1985)",
       resolveTargetImage: () => null,
     });
 
-    const rpcRes: any = await handler.onRpc!(loopbackRpcCtx, {
-      type: "rpc.request",
-      msgId: "req-list-fallback",
-      domain: "machines",
-      method: "machines.list",
-    });
-    assert.equal(rpcRes.machines[0].alias, "mediaserver");
-    assert.equal(rpcRes.machines[0].activePeers, 2);
-    assert.equal(rpcRes.remote.active, 2);
-
-    const httpRes = await invokeMachinesHttpGet(handler);
-    assert.equal(httpRes.statusCode, 200);
-    assert.equal(httpRes.body.machines[0].alias, "mediaserver");
-    assert.equal(httpRes.body.machines[0].activePeers, 2);
-    assert.equal(httpRes.body.remote.active, 2);
+    const { rpc, http } = await listMachinesRpcAndHttp(handler, "req-list-fallback-unsupervised");
+    for (const view of [rpc, http]) {
+      assert.equal(view.machines[0].alias, "mediaserver");
+      assert.equal(view.machines[0].activePeers, 2);
+      assert.equal(view.remote.active, 2);
+    }
   });
 
-  it("prefers authoritative getActivePeersByMachine and getPoolCapacity SSOT over sessionsHandler", async () => {
-    const m1 = makeMachine({ alias: "mediaserver", maxPeers: 8, enabled: true }).machine;
-    const m2 = makeMachine({ alias: "gpu-2", maxPeers: 4, enabled: true }).machine;
-    const noisySessions: WsHubSessionRecord[] = [
-      makeSession({ sessionId: "s-1", remote: true, machine: "mediaserver", supervised: true }),
-      makeSession({ sessionId: "s-2", remote: true, machine: "mediaserver", supervised: true, subagentChild: true }),
-      makeSession({ sessionId: "s-3", remote: true, machine: "mediaserver", supervised: true, subagentChild: true }),
-      makeSession({ sessionId: "s-4", remote: true, machine: "gpu-2", supervised: true }),
-      makeSession({ sessionId: "s-5", remote: true, machine: "gpu-2", supervised: true }),
-      makeSession({ sessionId: "s-6", remote: true, machine: "gpu-2", supervised: true }),
-    ];
-
-    // 1. Wired getActivePeersByMachine SSOT (never leaks "local" into machine counts)
-    const byMachineHandler = createMachinesHandler({
+  it("prefers authoritative getActivePeersByMachine SSOT over sessionsHandler and excludes local", async () => {
+    const { machines, noisySessions } = makeNoisySsotFixture();
+    const handler = createMachinesHandler({
       isEnabled: () => true,
-      loadMachines: () => [m1, m2],
+      loadMachines: () => machines,
       sessionsHandler: makeSessionsHandlerStub(noisySessions),
       getActivePeersByMachine: () => ({ local: 3, mediaserver: 2, "gpu-2": 1 }),
       resolveTargetImage: () => null,
     });
 
-    const rpcByMachine: any = await byMachineHandler.onRpc!(loopbackRpcCtx, {
-      type: "rpc.request",
-      msgId: "req-ssot-by-machine",
-      domain: "machines",
-      method: "machines.list",
-    });
-    const byAliasRpc = Object.fromEntries(rpcByMachine.machines.map((m: any) => [m.alias, m.activePeers]));
-    assert.deepEqual(byAliasRpc, { mediaserver: 2, "gpu-2": 1 });
-    assert.equal("local" in byAliasRpc, false);
-    assert.equal(rpcByMachine.remote.active, 3);
+    const { rpc, http } = await listMachinesRpcAndHttp(handler, "req-ssot-by-machine");
+    for (const view of [rpc, http]) {
+      const byAlias = Object.fromEntries(view.machines.map((m: any) => [m.alias, m.activePeers]));
+      assert.deepEqual(byAlias, { mediaserver: 2, "gpu-2": 1 });
+      assert.equal("local" in byAlias, false);
+      assert.equal(view.remote.active, 3);
+    }
+  });
 
-    const httpByMachine = await invokeMachinesHttpGet(byMachineHandler);
-    assert.equal(httpByMachine.statusCode, 200);
-    const byAliasHttp = Object.fromEntries(httpByMachine.body.machines.map((m: any) => [m.alias, m.activePeers]));
-    assert.deepEqual(byAliasHttp, { mediaserver: 2, "gpu-2": 1 });
-    assert.equal("local" in byAliasHttp, false);
-    assert.equal(httpByMachine.body.remote.active, 3);
-
-    // 2. Wired getPoolCapacity-only SSOT (ignores inflated sessionsHandler)
-    const poolCapOnlyHandler = createMachinesHandler({
+  it("prefers authoritative getPoolCapacity SSOT over sessionsHandler when getActivePeersByMachine is omitted", async () => {
+    const { machines, noisySessions } = makeNoisySsotFixture();
+    const handler = createMachinesHandler({
       isEnabled: () => true,
-      loadMachines: () => [m1, m2],
+      loadMachines: () => machines,
       sessionsHandler: makeSessionsHandlerStub(noisySessions),
       getPoolCapacity: () => ({
         local: { active: 1, max: 5 },
@@ -3389,15 +3472,12 @@ describe("machines-handler activePeers SSOT & subagent-child filtering (#1985)",
       resolveTargetImage: () => null,
     });
 
-    const rpcPoolOnly: any = await poolCapOnlyHandler.onRpc!(loopbackRpcCtx, {
-      type: "rpc.request",
-      msgId: "req-ssot-pool-only",
-      domain: "machines",
-      method: "machines.list",
-    });
-    const byAliasPoolOnly = Object.fromEntries(rpcPoolOnly.machines.map((m: any) => [m.alias, m.activePeers]));
-    assert.deepEqual(byAliasPoolOnly, { mediaserver: 2, "gpu-2": 1 });
-    assert.equal(rpcPoolOnly.remote.active, 3);
+    const { rpc, http } = await listMachinesRpcAndHttp(handler, "req-ssot-pool-only");
+    for (const view of [rpc, http]) {
+      const byAlias = Object.fromEntries(view.machines.map((m: any) => [m.alias, m.activePeers]));
+      assert.deepEqual(byAlias, { mediaserver: 2, "gpu-2": 1 });
+      assert.equal(view.remote.active, 3);
+    }
   });
 
   it("wires comsHandler + sessionsHandler + machinesHandler end-to-end on startPiWsServer without inflating activePeers", async () => {
@@ -3534,64 +3614,9 @@ describe("machines-handler activePeers SSOT & subagent-child filtering (#1985)",
     assert.equal(rpcMachRes.machines[0].activePeers, server.comsHandler.getActivePeersByMachine().mediaserver);
   });
 
-  it("keeps PiDash collectMachines activePeers aligned with hub poolCapacity and filters remote subagent children", () => {
-    const tmp = makeTmpDir("pi-pidash-ssot-");
-    const globalPath = path.join(tmp, "global-settings.json");
-    const { machine } = makeMachine({ alias: "mediaserver", maxPeers: 8, enabled: true });
-    fs.writeFileSync(
-      globalPath,
-      JSON.stringify({
-        remote_machines_enabled: true,
-        remote_machines: [machine],
-      }),
-      "utf8",
-    );
-    setGlobalSettingsPath(globalPath);
-    clearSettingsCache();
+  it("excludes remote subagent children and non-supervised sessions in PiDash collectMachines fallback", () => {
+    const { tmp, piClients } = makePidashCollectFixture();
 
-    const piClients = new Map<string, any>([
-      [
-        "rt-sup-1",
-        {
-          session: {
-            sessionId: "rt-sup-1",
-            active: true,
-            remote: true,
-            machine: "mediaserver",
-            supervisedPeer: true,
-            subagentChild: false,
-          },
-        },
-      ],
-      [
-        "rt-sub-1",
-        {
-          session: {
-            sessionId: "rt-sub-1",
-            active: true,
-            remote: true,
-            machine: "mediaserver",
-            supervisedPeer: true,
-            subagentChild: true,
-          },
-        },
-      ],
-      [
-        "rt-unsup-1",
-        {
-          session: {
-            sessionId: "rt-unsup-1",
-            active: true,
-            remote: true,
-            machine: "mediaserver",
-            supervisedPeer: false,
-            subagentChild: false,
-          },
-        },
-      ],
-    ]);
-
-    // Without hubPoolCapacity: subagent children and non-supervised remote sessions never inflate activePeers
     const fallbackView = collectMachines(
       {
         defaultCwd: tmp,
@@ -3606,8 +3631,10 @@ describe("machines-handler activePeers SSOT & subagent-child filtering (#1985)",
     assert.equal(fallbackView.machines[0].alias, "mediaserver");
     assert.equal(fallbackView.machines[0].activePeers, 1);
     assert.equal(fallbackView.remote.active, 1);
+  });
 
-    // With authoritative getPoolCapacity: matches poolCapacity.machines[0].active / poolCapacity.remote.active 1-to-1
+  it("aligns PiDash collectMachines activePeers with hub getPoolCapacity SSOT", () => {
+    const { tmp, piClients } = makePidashCollectFixture();
     const hubCap = {
       local: { active: 0, max: 5 },
       remote: { active: 2, max: 8 },
@@ -3615,6 +3642,7 @@ describe("machines-handler activePeers SSOT & subagent-child filtering (#1985)",
       placementPreference: "remote" as const,
       machines: [{ alias: "mediaserver", active: 2, max: 8, enabled: true }],
     };
+
     const ssotView = collectMachines(
       {
         defaultCwd: tmp,
