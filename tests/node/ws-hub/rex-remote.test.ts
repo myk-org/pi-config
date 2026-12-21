@@ -1891,6 +1891,7 @@ describe("Rex hardening helpers", () => {
     });
     const handler = createMachinesHandler({
       isEnabled: () => true,
+      rexHostRegistrySync: false,
       loadMachines: () => [makeMachine()],
       sessionsHandler,
     });

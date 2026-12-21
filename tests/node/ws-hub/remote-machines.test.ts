@@ -178,6 +178,7 @@ async function startServer(opts: StartPiWsServerOptions = {}): Promise<PiWsServe
     ...opts,
     machinesOptions: {
       isEnabled: () => true,
+      rexHostRegistrySync: false,
       ...opts.machinesOptions,
     },
   });
@@ -1737,6 +1738,7 @@ describe("per-machine provisioning, auth revocation, remote-hub guard, and remot
 
     const handler = createMachinesHandler({
       isEnabled: () => true,
+      rexHostRegistrySync: false,
       loadMachines: () => machines,
       saveMachines: (next) => {
         machines = next;
@@ -1783,6 +1785,7 @@ describe("per-machine provisioning, auth revocation, remote-hub guard, and remot
 
     const handler = createMachinesHandler({
       isEnabled: () => true,
+      rexHostRegistrySync: false,
       loadMachines: () => machines,
       saveMachines: (next) => {
         machines = next;
@@ -1829,6 +1832,7 @@ describe("per-machine provisioning, auth revocation, remote-hub guard, and remot
 
     const handler = createMachinesHandler({
       isEnabled: () => true,
+      rexHostRegistrySync: false,
       loadMachines: () => machines,
       saveMachines: (next) => {
         machines = next;
@@ -2389,6 +2393,7 @@ describe("remote_machines_enabled master toggle", () => {
   it("rejects machines.add RPC with disabled error when remote machines are disabled", async () => {
     const handler = createMachinesHandler({
       isEnabled: () => false,
+      rexHostRegistrySync: false,
       loadMachines: () => [],
       saveMachines: () => ({ ok: true }),
     });
@@ -3109,6 +3114,7 @@ describe("remote-machines Podman-only fail-closed (#1962)", () => {
     let probeFnCalled = false;
     const handler = createMachinesHandler({
       isEnabled: () => true,
+      rexHostRegistrySync: false,
       loadMachines: () => [legacyNative],
       probeMachineFn: async () => {
         probeFnCalled = true;
@@ -3331,6 +3337,7 @@ describe("remote-machines Podman-only fail-closed (#1962)", () => {
     let machines: RemoteMachineRecord[] = [];
     const handler = createMachinesHandler({
       isEnabled: () => true,
+      rexHostRegistrySync: true,
       loadMachines: () => machines,
       saveMachines: (next) => {
         machines = next;
@@ -3532,6 +3539,194 @@ describe("remote-machines Podman-only fail-closed (#1962)", () => {
     })) as any;
     assert.equal(addRes.ok, true);
     assert.equal(rexCalled, false);
+  });
+
+  describe("machines-handler Rex host registry sync isolation under PI_TEST_ISOLATED=1 (#2000)", () => {
+    const authSecret = "test-rex-iso-fail-closed"; // pragma: allowlist secret
+    const localSessionBinding = buildSettingsRpcSessionBinding("tui-iso-fail-closed");
+    const rpcCtx = {
+      callerRole: "peer" as const,
+      callerSessionId: "tui-iso-fail-closed",
+      remoteCaller: false,
+      isLoopback: true,
+      token: null,
+      remoteMachine: null,
+      broadcastEvent: () => {},
+      callPeerRpc: async () => { throw new Error("unused"); },
+      forwardToPeer: async () => { throw new Error("unused"); },
+    };
+
+    function createIsolatedRexTrap() {
+      const prevIsolated = process.env.PI_TEST_ISOLATED;
+      const prevPath = process.env.PATH;
+      const trapDir = makeTmpDir("pi-2000-rex-trap-");
+      const trapMarker = path.join(trapDir, "rex-was-invoked.txt");
+      const trapRexBin = path.join(trapDir, "rex");
+      fs.writeFileSync(
+        trapRexBin,
+        `#!/bin/sh\necho "$@" >> "${trapMarker}"\necho '{"hosts":[],"hash":"h"}'\nexit 0\n`,
+        { encoding: "utf8", mode: 0o755 },
+      );
+      fs.chmodSync(trapRexBin, 0o755);
+      process.env.PI_TEST_ISOLATED = "1";
+      process.env.PATH = `${trapDir}${path.delimiter}${prevPath ?? ""}`;
+      cleanupCallbacks.push(() => {
+        if (prevIsolated === undefined) delete process.env.PI_TEST_ISOLATED;
+        else process.env.PI_TEST_ISOLATED = prevIsolated;
+        if (prevPath === undefined) delete process.env.PATH;
+        else process.env.PATH = prevPath;
+      });
+      return { trapMarker, trapRexBin };
+    }
+
+    function createIsolatedHandler(extraOpts: Partial<Parameters<typeof createMachinesHandler>[0]> = {}) {
+      let machines: RemoteMachineRecord[] = [];
+      const handler = createMachinesHandler({
+        isEnabled: () => true,
+        loadMachines: () => machines,
+        saveMachines: (next) => {
+          machines = next;
+          return { ok: true };
+        },
+        settingsAuthSecret: authSecret,
+        getHubBind: () => "10.0.0.1",
+        getHubPort: () => 19192,
+        ensureHubToken: () => "pihub_iso_tok",
+        provisionMachineFn: async (_m, hubWsUrl) => ({
+          ok: true,
+          remoteSettingsPath: "/home/dev/.pi/pi-config-settings.json",
+          hubWsUrl,
+        }),
+        ...extraOpts,
+      });
+      return handler;
+    }
+
+    async function addAndRemoveMachine(
+      handler: ReturnType<typeof createMachinesHandler>,
+      alias: string,
+      host: string,
+    ) {
+      const addRes = (await handler.onRpc!(rpcCtx, {
+        type: "rpc.request",
+        msgId: `add-${alias}`,
+        domain: "machines",
+        method: "machines.add",
+        params: {
+          alias,
+          host,
+          port: 22,
+          user: "dev",
+          backend: "podman",
+          _settingsAuth: mintSettingsRpcAuth(testTuiSettingsProof("coms-machines"), {
+            action: "machines.add",
+            binding: localSessionBinding,
+            secret: authSecret,
+          }),
+        },
+      })) as any;
+      assert.equal(addRes.ok, true);
+      const rmRes = (await handler.onRpc!(rpcCtx, {
+        type: "rpc.request",
+        msgId: `rm-${alias}`,
+        domain: "machines",
+        method: "machines.remove",
+        params: {
+          alias,
+          _settingsAuth: mintSettingsRpcAuth(testTuiSettingsProof("coms-machines"), {
+            action: "machines.remove",
+            binding: localSessionBinding,
+            secret: authSecret,
+          }),
+        },
+      })) as any;
+      assert.equal(rmRes.ok, true);
+    }
+
+    it("skips default rex when rexHostRegistrySync is omitted", async () => {
+      const { trapMarker } = createIsolatedRexTrap();
+      const handler = createIsolatedHandler();
+      await addAndRemoveMachine(handler, "iso-default-box", "192.168.10.71");
+      assert.equal(fs.existsSync(trapMarker), false, "must never spawn default rex when PI_TEST_ISOLATED=1");
+    });
+
+    it("skips default rex when rexHostRegistrySync is true without an injected runner", async () => {
+      const { trapMarker } = createIsolatedRexTrap();
+      const handler = createIsolatedHandler({ rexHostRegistrySync: true });
+      await addAndRemoveMachine(handler, "iso-optin-nomock-box", "192.168.10.72");
+      assert.equal(
+        fs.existsSync(trapMarker),
+        false,
+        "rexHostRegistrySync: true without an injected runner must skip default rex under PI_TEST_ISOLATED=1",
+      );
+    });
+
+    it("skips rex when rexHostRegistrySync is true with only an absolute rexBin path", async () => {
+      const { trapMarker, trapRexBin } = createIsolatedRexTrap();
+      const handler = createIsolatedHandler({
+        rexHostRegistrySync: true,
+        rexDeps: { rexBin: trapRexBin },
+      });
+      await addAndRemoveMachine(handler, "iso-abs-bin-box", "192.168.10.75");
+      assert.equal(
+        fs.existsSync(trapMarker),
+        false,
+        "an absolute rexBin path alone must not bypass PI_TEST_ISOLATED=1 fail-closed isolation",
+      );
+    });
+
+    it("skips mocked rexDeps.runRex when rexHostRegistrySync is omitted", async () => {
+      createIsolatedRexTrap();
+      let mockCalls = 0;
+      const handler = createIsolatedHandler({
+        rexDeps: {
+          runRex: async () => {
+            mockCalls += 1;
+            return { exitCode: 0, stdout: JSON.stringify({ hosts: [], hash: "h" }), stderr: "" };
+          },
+        },
+      });
+      await addAndRemoveMachine(handler, "iso-mock-nooptin-box", "192.168.10.73");
+      assert.equal(mockCalls, 0);
+    });
+
+    it("runs mocked rexDeps.runRex for add and remove when rexHostRegistrySync is true", async () => {
+      const { trapMarker } = createIsolatedRexTrap();
+      const calledMethods: string[] = [];
+      const stored: Array<{ id: string; label: string; endpoints: string[]; managed_by: string }> = [];
+      const handler = createIsolatedHandler({
+        rexHostRegistrySync: true,
+        rexDeps: {
+          runRex: async (_bin, args) => {
+            const method = args[2] ?? "";
+            calledMethods.push(method);
+            if (method === "hosts.list") {
+              return { exitCode: 0, stdout: JSON.stringify({ hosts: stored, hash: "h" }), stderr: "" };
+            }
+            if (method === "hosts.put") {
+              const body = JSON.parse(args[3] ?? "{}") as { host: { label: string; endpoints: string[] } };
+              const entry = {
+                id: "host:iso-4",
+                label: body.host.label,
+                endpoints: body.host.endpoints,
+                managed_by: "pi-config",
+              };
+              stored.push(entry);
+              return { exitCode: 0, stdout: JSON.stringify({ host: entry, hash: "h" }), stderr: "" };
+            }
+            if (method === "hosts.remove") {
+              stored.length = 0;
+              return { exitCode: 0, stdout: JSON.stringify({ removed: true, hash: "h" }), stderr: "" };
+            }
+            return { exitCode: 0, stdout: "", stderr: "" };
+          },
+        },
+      });
+      await addAndRemoveMachine(handler, "iso-mocked-box", "192.168.10.74");
+      assert.ok(calledMethods.includes("hosts.put"), "expected mocked hosts.put when opted in with runRex");
+      assert.ok(calledMethods.includes("hosts.remove"), "expected mocked hosts.remove when opted in with runRex");
+      assert.equal(fs.existsSync(trapMarker), false, "default trap rex must never be invoked");
+    });
   });
 });
 
@@ -4177,6 +4372,9 @@ describe("machines.update RPC & PiDash machines_update relay (#1977)", () => {
         ensureHubToken: () => "pihub_test_static_token",
         loadHubToken: () => "pihub_test_static_token",
         rexHostRegistrySync: false,
+        rexDeps: {
+          runRex: async () => ({ exitCode: 1, stdout: "", stderr: "mocked in test" }),
+        },
       },
     });
     const clientToken = server.tokenStore.mint({ role: "client" }).token;

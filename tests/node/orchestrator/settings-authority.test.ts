@@ -190,6 +190,7 @@ describe("unified settings mutation authority (#1941)", () => {
       settingsAuthSecret: secret,
       machinesOptions: {
         isEnabled: () => true,
+        rexHostRegistrySync: false,
         loadMachines: () => machines,
         saveMachines: (next) => {
           machines = next;

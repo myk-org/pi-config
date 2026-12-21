@@ -5,7 +5,7 @@
  */
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, readFileSync, realpathSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, realpathSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { describe, it } from "node:test";
 import {
@@ -365,6 +365,117 @@ describe("test temp-tree repo-root ceiling (issue #1659)", () => {
     for (const key of Object.keys(stripped)) {
       assert.equal(guarded[key], undefined, `expected ${key} to be stripped`);
     }
+  });
+
+  it("buildGuardedEnv scrubs ambient REX_* environment variables (#2000)", () => {
+    const stripped = {
+      REX_BLOCK: "block:live-host-1",
+      REX_SERVER: "ssh://user@live-host",
+      REX_SOCKET: "/run/user/1000/rex/server.sock",
+      REX_SESSION: "session:live-1",
+      REX_STATE_DIR: "/home/user/.local/state/rex",
+      REX_CUSTOM_FLAG: "1",
+    };
+    const guarded = buildGuardedEnv({ PATH: process.env.PATH, ...stripped });
+    assert.equal(guarded.PI_TEST_ISOLATED, "1");
+    for (const key of Object.keys(stripped)) {
+      assert.equal(guarded[key], undefined, `expected ${key} to be stripped`);
+    }
+  });
+
+  it("buildGuardedEnv strips ambient XDG_RUNTIME_DIR without an isolation workspace (#2000)", () => {
+    const guarded = buildGuardedEnv({ PATH: process.env.PATH, XDG_RUNTIME_DIR: "/run/user/1000" });
+    assert.equal(guarded.XDG_RUNTIME_DIR, undefined);
+  });
+
+  it("runGuardedTests isolates XDG_RUNTIME_DIR with 0o700 permissions (#2000)", () => {
+    const base = makeTempDir("issue-2000-xdg-runtime-");
+    const fakeRepo = path.join(base, "repo");
+    const fakeHome = path.join(base, "home");
+    mkdirSync(fakeRepo, { recursive: true });
+    mkdirSync(fakeHome, { recursive: true });
+
+    let runtimeDirDuringRun = "";
+    let isoRoot = "";
+    const exitCode = runGuardedTests(["fake-cmd"], {
+      cwd: fakeRepo,
+      homeDir: fakeHome,
+      env: {
+        PATH: process.env.PATH,
+        XDG_RUNTIME_DIR: "/run/user/99999",
+      },
+      guardedPaths: [],
+      daemonLockPaths: [],
+      reloadFlagPaths: [],
+      spawnSyncFn: (_c: string, _a: string[], opts: { env: NodeJS.ProcessEnv }) => {
+        isoRoot = path.dirname(String(opts.env.HOME ?? ""));
+        runtimeDirDuringRun = String(opts.env.XDG_RUNTIME_DIR ?? "");
+        assert.ok(runtimeDirDuringRun.startsWith(`${isoRoot}${path.sep}`), `expected XDG_RUNTIME_DIR inside ${isoRoot}`);
+        assert.notEqual(runtimeDirDuringRun, "/run/user/99999");
+        assert.equal(existsSync(runtimeDirDuringRun), true);
+        if (process.platform !== "win32") {
+          assert.equal(statSync(runtimeDirDuringRun).mode & 0o777, 0o700, "XDG_RUNTIME_DIR must be 0o700");
+        }
+        return { status: 0 } as any;
+      },
+    });
+    assert.equal(exitCode, 0);
+    assert.ok(runtimeDirDuringRun);
+    assert.equal(existsSync(runtimeDirDuringRun), false, "ephemeral XDG_RUNTIME_DIR must be removed on exit");
+  });
+
+  it("runGuardedTests strips ambient REX_* env vars from child processes (#2000)", () => {
+    const base = makeTempDir("issue-2000-rex-env-");
+    const fakeRepo = path.join(base, "repo");
+    const fakeHome = path.join(base, "home");
+    mkdirSync(fakeRepo, { recursive: true });
+    mkdirSync(fakeHome, { recursive: true });
+
+    const exitCode = runGuardedTests(["fake-cmd"], {
+      cwd: fakeRepo,
+      homeDir: fakeHome,
+      env: {
+        PATH: process.env.PATH,
+        REX_BLOCK: "block:live-should-be-scrubbed",
+        REX_SERVER: "ssh://user@live-should-be-scrubbed",
+        REX_SOCKET: "/run/user/1000/rex/server.sock",
+      },
+      guardedPaths: [],
+      daemonLockPaths: [],
+      reloadFlagPaths: [],
+      spawnSyncFn: (_c: string, _a: string[], opts: { env: NodeJS.ProcessEnv }) => {
+        assert.equal(opts.env.REX_BLOCK, undefined);
+        assert.equal(opts.env.REX_SERVER, undefined);
+        assert.equal(opts.env.REX_SOCKET, undefined);
+        return { status: 0 } as any;
+      },
+    });
+    assert.equal(exitCode, 0);
+  });
+
+  it("runGuardedTests blocks rex with an exit-126 PATH shim (#2000)", () => {
+    const base = makeTempDir("issue-2000-rex-shim-");
+    const fakeRepo = path.join(base, "repo");
+    const fakeHome = path.join(base, "home");
+    mkdirSync(fakeRepo, { recursive: true });
+    mkdirSync(fakeHome, { recursive: true });
+
+    let childStderr = "";
+    const exitCode = runGuardedTests(["rex", "api", "call", "hosts.list"], {
+      cwd: fakeRepo,
+      homeDir: fakeHome,
+      env: { PATH: process.env.PATH },
+      guardedPaths: [],
+      daemonLockPaths: [],
+      reloadFlagPaths: [],
+      spawnSyncFn: (c: string, a: string[], opts: { cwd: string; env: NodeJS.ProcessEnv }) => {
+        const res = spawnSync(c, a, { ...opts, stdio: "pipe", encoding: "utf8" });
+        childStderr = String(res.stderr ?? "");
+        return res;
+      },
+    });
+    assert.equal(exitCode, 126, "rex shim must exit 126");
+    assert.match(childStderr, /BLOCKED BY TEST ISOLATION/, "rex shim must emit isolation error on stderr");
   });
 
   it("runGuardedTests gives child ephemeral HOME/XDG/TMPDIR/PI_CONFIG_DIR and removes workspace on exit (#1916)", () => {

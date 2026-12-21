@@ -502,6 +502,7 @@ describe("machines-handler & pidash-api image state exposure (#1930)", () => {
     const handler = createMachinesHandler({
       loadMachines: () => [machine],
       isEnabled: () => true,
+      rexHostRegistrySync: false,
       loadHubToken: () => "pihub_test_token",
       getHubBind: () => "10.0.0.1",
       getHubPort: () => 19192,
@@ -592,6 +593,7 @@ describe("machines-handler & pidash-api image state exposure (#1930)", () => {
     const handler = createMachinesHandler({
       loadMachines: () => [machine],
       isEnabled: () => true,
+      rexHostRegistrySync: false,
       loadHubToken: () => "pihub_test_token",
       getHubBind: () => "10.0.0.1",
       getHubPort: () => 19192,
@@ -668,6 +670,7 @@ describe("machines-handler & pidash-api image state exposure (#1930)", () => {
     const handler = createMachinesHandler({
       loadMachines: () => [machine],
       isEnabled: () => true,
+      rexHostRegistrySync: false,
       loadHubToken: () => "pihub_test_token",
       getHubBind: () => "10.0.0.1",
       getHubPort: () => 19192,
@@ -725,6 +728,7 @@ describe("machines-handler & pidash-api image state exposure (#1930)", () => {
     const handler = createMachinesHandler({
       loadMachines: () => [machine],
       isEnabled: () => true,
+      rexHostRegistrySync: false,
       loadHubToken: () => "pihub_test_token",
       getHubBind: () => "10.0.0.1",
       getHubPort: () => 19192,

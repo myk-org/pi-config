@@ -799,6 +799,7 @@ describe("ws-hub machines.sync_rex RPC", () => {
       sessionsHandler,
       loadMachines: () => [machine],
       isEnabled: () => opts.enabled ?? true,
+      rexHostRegistrySync: false,
       syncRexFn:
         opts.syncRexFn ??
         (async (m, syncOpts): Promise<SyncRemoteRexResult> => {
