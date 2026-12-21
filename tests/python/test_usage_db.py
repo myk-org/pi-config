@@ -1513,6 +1513,46 @@ def test_resolve_existing_path_from_coms_slug_returns_none_for_invalid_or_missin
     assert usage_db._resolve_existing_path_from_coms_slug(slug.format(existing=existing_slug)) is None
 
 
+def test_coms_slug_rejects_oversized_slug_without_probing() -> None:
+    slug = "tmp__" + "_" * (usage_db._COMS_SLUG_MAX_LEN + 100)
+    mount_cache: dict[str, Any | None] = {}
+
+    assert usage_db._resolve_existing_path_from_coms_slug(slug, mount_cache=mount_cache) is None
+    assert mount_cache == {}
+    assert usage_db._project_from_coms_slug(slug, mount_cache=mount_cache) == (f"coms:{slug}", slug)
+    assert mount_cache == {}
+
+
+def test_coms_slug_bounds_probes_and_segment_length_on_underscore_heavy_slug(tmp_path: Path) -> None:
+    (tmp_path / "_" / "_").mkdir(parents=True)
+    existing_slug = str(tmp_path).lstrip("/").replace("/", "__")
+    suffix_len = min(2000, usage_db._COMS_SLUG_MAX_LEN - len(existing_slug) - 3)
+    assert suffix_len > usage_db._COMS_SLUG_MAX_SEGMENT_BYTES
+    slug = f"{existing_slug}__{'_' * suffix_len}"
+    mount_cache: dict[str, Any | None] = {}
+
+    assert usage_db._resolve_existing_path_from_coms_slug(slug, mount_cache=mount_cache) is None
+    assert 0 < len(mount_cache) <= usage_db._COMS_SLUG_MAX_PROBES
+    assert all(
+        len(part.encode("utf-8")) <= usage_db._COMS_SLUG_MAX_SEGMENT_BYTES
+        for cached_path in mount_cache
+        for part in Path(cached_path).parts
+    )
+
+
+def test_coms_slug_respects_probe_budget_limit(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    (tmp_path / "_" / "_").mkdir(parents=True)
+    existing_slug = str(tmp_path).lstrip("/").replace("/", "__")
+    suffix_len = min(200, usage_db._COMS_SLUG_MAX_LEN - len(existing_slug) - 3)
+    assert suffix_len > 0
+    slug = f"{existing_slug}__{'_' * suffix_len}"
+    mount_cache: dict[str, Any | None] = {}
+    monkeypatch.setattr(usage_db, "_COMS_SLUG_MAX_PROBES", 5)
+
+    assert usage_db._resolve_existing_path_from_coms_slug(slug, mount_cache=mount_cache) is None
+    assert 0 < len(mount_cache) <= 5
+
+
 def test_default_coms_dirs_reads_global_settings_coms_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     fake_home = tmp_path / "home"
     pi_dir = fake_home / ".pi"

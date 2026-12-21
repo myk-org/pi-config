@@ -26,6 +26,7 @@ import stat
 import sys
 import threading
 import time
+from bisect import bisect_right
 from collections.abc import Generator
 from contextlib import contextmanager
 from datetime import UTC, date, datetime, timedelta
@@ -1126,6 +1127,11 @@ def _match_coms_peer_from_index(
     return None
 
 
+_COMS_SLUG_MAX_LEN = 8192
+_COMS_SLUG_MAX_SEGMENT_BYTES = 255
+_COMS_SLUG_MAX_PROBES = 1024
+
+
 def _resolve_existing_path_from_coms_slug(
     base_slug: str,
     *,
@@ -1135,24 +1141,53 @@ def _resolve_existing_path_from_coms_slug(
     if not base_slug:
         return None
     slug_len = len(base_slug)
+    if slug_len > _COMS_SLUG_MAX_LEN:
+        log.debug("coms_slug_too_long slug_len=%d max_len=%d", slug_len, _COMS_SLUG_MAX_LEN)
+        return None
     sep_positions = [i for i in range(1, slug_len - 2) if base_slug[i : i + 2] == "__"]
+    probes = 0
+    limit_logged = False
 
     def _walk(cur: Path, pos: int) -> Path | None:
+        nonlocal probes, limit_logged
         if pos == slug_len:
-            if _unavailable_network_mount(cur, mount_cache=mount_cache) is not None:
-                return None
-            return cur if cur.is_dir() else None
-        candidates: list[tuple[int, int]] = [(slug_len, slug_len)]
-        for end in reversed(sep_positions):
-            if end <= pos:
-                break
+            return cur
+        candidates: list[tuple[int, int]] = []
+        if slug_len - pos <= _COMS_SLUG_MAX_SEGMENT_BYTES:
+            candidates.append((slug_len, slug_len))
+        max_end = min(slug_len, pos + _COMS_SLUG_MAX_SEGMENT_BYTES)
+        idx = bisect_right(sep_positions, max_end) - 1
+        while idx >= 0 and sep_positions[idx] > pos:
+            end = sep_positions[idx]
             candidates.append((end, end + 2))
+            idx -= 1
         for end, next_pos in candidates:
+            if probes >= _COMS_SLUG_MAX_PROBES:
+                if not limit_logged:
+                    limit_logged = True
+                    log.debug(
+                        "coms_slug_probe_limit_exceeded slug_len=%d max_probes=%d",
+                        slug_len,
+                        _COMS_SLUG_MAX_PROBES,
+                    )
+                return None
             seg = base_slug[pos:end]
-            if not seg or seg in (".", "..") or os.sep in seg or "/" in seg or "\x00" in seg:
+            if (
+                not seg
+                or seg in (".", "..")
+                or os.sep in seg
+                or "/" in seg
+                or "\x00" in seg
+                or len(seg.encode("utf-8")) > _COMS_SLUG_MAX_SEGMENT_BYTES
+            ):
                 continue
+            probes += 1
             nxt = cur / seg
-            mount = _unavailable_network_mount(nxt, mount_cache=mount_cache)
+            try:
+                mount = _unavailable_network_mount(nxt, mount_cache=mount_cache)
+                is_dir = mount is None and nxt.is_dir()
+            except OSError:
+                continue
             if mount is not None:
                 log.warning(
                     "network_mount_unavailable action=skip_coms_slug_probe path=%s mountpoint=%s fstype=%s source=%s",
@@ -1162,13 +1197,13 @@ def _resolve_existing_path_from_coms_slug(
                     mount.source,
                 )
                 continue
-            try:
-                if nxt.is_dir():
-                    found = _walk(nxt, next_pos)
-                    if found is not None:
-                        return found
-            except OSError:
+            if not is_dir:
                 continue
+            found = _walk(nxt, next_pos)
+            if found is not None:
+                return found
+            if probes >= _COMS_SLUG_MAX_PROBES:
+                return None
         return None
 
     matched = _walk(Path(os.sep), 0)
